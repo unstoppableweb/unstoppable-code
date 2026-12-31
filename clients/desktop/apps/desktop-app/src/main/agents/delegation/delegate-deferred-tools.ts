@@ -17,7 +17,6 @@ export interface DelegateDeferredToolsSourceOptions extends DelegateCapabilityDi
   readonly scope: DeferredToolsReloadScopeKey;
   readonly providerType: 'claude' | 'codex';
   readonly interfaceMode?: ChatInterfaceMode;
-  /** The child's effective selection, read live for every tool call. */
   readonly pluginSelections: () => ChatTabPluginSelections;
   readonly reload: DeferredToolsReloadSink;
 }
@@ -33,27 +32,4 @@ export function delegateCapabilityDiscoveryAllowed(
   return (
     options.rootDeferredToolsAllowed() === true && options.grantDiscovery()
   );
-}
-
-export function createDelegateDeferredToolsSource(
-  options: DelegateDeferredToolsSourceOptions,
-): DelegateDeferredToolsSource {
-  const allowed = (): boolean =>
-    delegateCapabilityDiscoveryAllowed({
-      rootDeferredToolsAllowed: options.rootDeferredToolsAllowed,
-      grantDiscovery: options.grantDiscovery,
-    });
-
-  const runtime = (): DeferredToolsExecutorRuntime => ({
-    scope: options.scope,
-    providerType: options.providerType,
-    ...(options.interfaceMode !== undefined
-      ? { interfaceMode: options.interfaceMode }
-      : {}),
-    pluginSelections: options.pluginSelections(),
-    allowed: allowed(),
-    reloadSink: options.reload,
-  });
-
-  return { allowed, runtime };
 }

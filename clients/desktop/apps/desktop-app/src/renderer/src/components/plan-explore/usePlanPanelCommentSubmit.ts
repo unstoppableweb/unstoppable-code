@@ -12,15 +12,19 @@ import type {
   PlanCommentSubmitOutcome,
   UsePlanComments,
 } from '@/components/plan-explore/usePlanComments';
+import { useOpenEdits } from '@/components/shared/openEdits';
 import { OWNING_CHAT_UNAVAILABLE_MESSAGE } from '@/lib/chat/owningWorktreeChat';
 import { revealWorktreeChatPanel } from '@/lib/panels/plan-panel-open';
-import { useGitHubStore } from '@/stores/githubStore';
+import { planViewKey } from '@/stores/planViewStore';
+import {
+  chatFailurePlace,
+  raiseActionFailure,
+  raisePlanFailure,
+} from '@/stores/actionFailureStore';
 
-/** Shown when the owning chat refuses submitted plan comments. */
 export const PLAN_COMMENTS_SEND_REJECTED_MESSAGE =
   "Couldn't send comments to chat. Try again.";
 
-/** The error toast for a submit that ended without an accepted dispatch. */
 function rejectedSubmitMessage(
   dispatch: WorkspaceCommentDispatchResult | null,
 ): string {
@@ -29,21 +33,6 @@ function rejectedSubmitMessage(
     : PLAN_COMMENTS_SEND_REJECTED_MESSAGE;
 }
 
-/**
- * Submit a plan panel's pending comments to the ordinary chat of the worktree
- * that owns the plan (creating one when it has none), never a special plan
- * chat. The owning scope is captured when the submit starts, so switching
- * panels or worktrees meanwhile cannot retarget it. An accepted dispatch
- * brings that chat's panel forward; a refused one leaves every comment pending
- * and shows a recoverable error.
- *
- * The message carries this plan as its active plan, with `viewedRevision`
- * (the older revision on screen, or `null` for the latest) as captured when
- * the submit starts, so the agent is pointed at the plan's working file.
- *
- * `targetChatId`, when given, names the chat to send to (the chat waiting on
- * the plan) instead of the worktree's active editable chat.
- */
 export function usePlanPanelCommentSubmit(
   plan: Pick<TrackedPlanData, 'projectId' | 'worktreeId' | 'id'>,
   submit: UsePlanComments['submit'],
@@ -51,7 +40,6 @@ export function usePlanPanelCommentSubmit(
   targetChatId?: string,
 ): () => void {
   const { projectId, worktreeId, id: planId } = plan;
-  const addToast = useGitHubStore((state) => state.addToast);
 
   return useCallback((): void => {
     const scope = { projectId, worktreeId };
@@ -75,16 +63,19 @@ export function usePlanPanelCommentSubmit(
           : { activePlan },
       );
       dispatch.current = result;
-      // A refused dispatch acknowledges nothing: every comment stays pending.
       return result.ok;
     };
     const showError = (message: string): void => {
-      addToast(message, 'error', undefined, {
-        category: 'Chat',
-        projectId,
-        worktreeId,
-      });
+      const failure = { source: 'plan-comments-send', message };
+      if (targetChatId === undefined) raisePlanFailure(plan, failure);
+      else
+        raiseActionFailure(
+          chatFailurePlace({ projectId, worktreeId, chatId: targetChatId }),
+          failure,
+        );
     };
+    if (useOpenEdits.getState()[planViewKey(projectId, worktreeId, planId)])
+      return;
     const settle = (outcome: PlanCommentSubmitOutcome): void => {
       if (outcome === 'sent') {
         if (dispatch.current?.ok) {
@@ -92,11 +83,14 @@ export function usePlanPanelCommentSubmit(
         }
         return;
       }
+      if (
+        dispatch.current?.ok === false &&
+        dispatch.current.reason === 'owner-changed'
+      )
+        return;
       if (outcome === 'rejected') {
         showError(rejectedSubmitMessage(dispatch.current));
       }
-      // `empty` has nothing to send, and `busy` means an earlier submit of
-      // this plan is still settling and reports its own outcome.
     };
     void submit(send).then(settle, () => {
       showError(PLAN_COMMENTS_SEND_REJECTED_MESSAGE);
@@ -108,6 +102,6 @@ export function usePlanPanelCommentSubmit(
     viewedRevision,
     targetChatId,
     submit,
-    addToast,
+    plan,
   ]);
 }

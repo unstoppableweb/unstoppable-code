@@ -1,6 +1,7 @@
 /** @jest-environment jsdom */
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { deserialize, serialize } from 'node:v8';
 import { act, type JSX } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type {
@@ -28,17 +29,31 @@ jest.mock('@/lib/navigation/settings-destinations', () => ({
 jest.mock('@/client/interface-tools-client', () => ({
   contributeInterfaceTools: (): (() => void) => (): undefined => undefined,
 }));
-// The model picker reads the account's models over IPC, which jsdom lacks;
-// an Ask an agent step's Setup mounts it (CAN-7836 phase 03).
 jest.mock('@/components/chat/ModelPicker', () => ({
-  ModelPicker: (): null => null,
+  ModelPicker: ({ currentModel }: { currentModel: string }): JSX.Element => (
+    <span data-testid="model-button" data-model={currentModel} />
+  ),
 }));
 
+import { registerMessageBoxSendsSuite } from '@/components/chat/__tests__/message-box-sends-suite';
+import { registerPinnedPromptRedrawSuite } from '@/components/chat/__tests__/pinned-prompt-redraw-suite';
+import { registerStopShortcutOpenPanelSuite } from '@/components/chat/__tests__/stop-shortcut-open-panel-suite';
+import { registerFirstChatMessageSuite } from '@/lib/app-actions/__tests__/first-chat-message-suite';
+import { registerSubagentStopQueueSuite } from '@/components/subagents/__tests__/subagent-stop-queue-suite';
+import { registerFileTabFillSuite } from '@/lib/panels/__tests__/file-tab-fill-suite';
+import { registerJiraSettingsSuite } from '../renderer/src/components/settings/__tests__/jira-settings-suite';
+import { registerGuestSignInSuite } from '@/stores/chat/__tests__/guest-signin-suite';
+import { registerManagedDelegationUnavailableSuite } from '../renderer/src/components/settings/__tests__/managed-delegation-unavailable-suite';
+import { registerToolApprovalFileNameSuite } from '../renderer/src/components/settings/__tests__/tool-approval-file-name-suite';
+import { registerLinkedIssueChoicesSuite } from '../renderer/src/components/home/__tests__/linked-issue-choices-suite';
+import { registerPastedIssueLinkSuite } from '../renderer/src/components/home/__tests__/pasted-issue-link-suite';
+import { registerCreateTaskIssueSearchSuite } from '../renderer/src/components/worktree/__tests__/create-task-issue-search-suite';
 import {
   usePipelineEditorSession,
   type PipelineEditorSession,
 } from '../renderer/src/components/pipeline/usePipelineEditorSession';
 import { PipelineEditorBody } from '../renderer/src/components/pipeline/PipelineEditorBody';
+import { registerPlanImportNoticeSuite } from '@/components/chat/__tests__/plan-import-notice-suite';
 import {
   ACTION_SETUP_SPECS,
   ASK_AN_AGENT_TOOLS_LABELS,
@@ -111,9 +126,17 @@ import {
   type FormState,
 } from '../renderer/src/components/automations/form/automationFormState';
 import { withBotPrimaryTaskChoice } from '../renderer/src/lib/workflowTaskChoices';
+import { registerMovedSavedPromptsSuite } from '../renderer/src/lib/__tests__/moved-saved-prompts-suite';
+import { registerOneHomeEntryPerSendSuite } from '../renderer/src/lib/__tests__/one-home-entry-per-send-suite';
+import { registerRefusedItemSaveSuite } from '../renderer/src/components/activity/__tests__/refused-item-save-suite';
+import { registerPromptMentionProblemGolden } from '../renderer/src/lib/__tests__/prompt-mention-problem-suite';
 
 Reflect.set(globalThis, 'IS_REACT_ACT_ENVIRONMENT', true);
-// The editor opens in Flow, whose canvas measures itself; jsdom cannot.
+if (!('structuredClone' in globalThis))
+  Reflect.set(globalThis, 'structuredClone', (value: unknown): unknown => {
+    const copy: unknown = deserialize(serialize(value));
+    return copy;
+  });
 Reflect.set(
   globalThis,
   'ResizeObserver',
@@ -124,11 +147,6 @@ Reflect.set(
   },
 );
 
-/**
- * Each card's step type, in the order the designer numbers its cards: a
- * step's action, a script, or an empty job. A task label can cover several
- * actions (the hello-world samples are all "Sample step").
- */
 function cardTypes(
   nodes: readonly WorkflowStackNode[],
   types: string[] = [],
@@ -160,7 +178,6 @@ const CORPUS_DIRS = [
   'example-pipelines',
 ];
 
-/** Brand tokens rendered as for the canopy brand, as the corpus golden does. */
 function renderBrandTokens(text: string): string {
   return text
     .replaceAll('{{BRAND_EXPRESSION_ROOT}}', 'canopy')
@@ -169,10 +186,6 @@ function renderBrandTokens(text: string): string {
     .replace(/\{\{BRAND_[A-Z_]+\}\}/g, 'BRAND');
 }
 
-/**
- * The bundled model catalog, as the app loads it at startup: the corpus
- * names its models by these aliases (`opus`), which draft validation reads.
- */
 const MODEL_CONFIG = parseModelPackageConfig(
   JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')),
 );
@@ -265,9 +278,6 @@ describe('workflow designer in the editor (CAN-4224)', () => {
   it.each(corpus)(
     'opens %s in the designer, selects one card of each kind, and saves it unchanged',
     async (_file, text) => {
-      // The editor gets its own parse, so nothing it does can reach `pipeline`.
-      // It opens an editable copy without the `readonly` marker, as it always
-      // has, so that is what an unedited save writes.
       const pipeline = parsePipelineText(text);
       delete pipeline.readonly;
       const info = infoFor(pipeline);
@@ -288,19 +298,11 @@ describe('workflow designer in the editor (CAN-4224)', () => {
       expect(
         container.querySelector('[data-testid="workflow-designer"]'),
       ).not.toBeNull();
-      // A valid corpus workflow's cards warn about nothing (CAN-7836
-      // phase 08): warnings are its draft validation's, and it has none.
       expect(
         container.querySelector(
           '[data-testid="workflow-designer-card-warning"]',
         ),
       ).toBeNull();
-      // Selecting a card opens its details panel, which must not edit it,
-      // on either of its tabs (CAN-7836). One card of each kind, keyed by
-      // its step type and task label: each select renders the whole stack
-      // again, so every card of a 69-card workflow took longer than Jest's
-      // 5 s on a busy runner (CAN-8361). Every kind is still opened in every
-      // workflow.
       const cards = [
         ...container.querySelectorAll<HTMLElement>(
           '[data-testid="workflow-designer-card"]',
@@ -329,7 +331,6 @@ describe('workflow designer in the editor (CAN-4224)', () => {
           act(() => settings.click());
         }
       }
-      // Every corpus workflow has a step that isn't a split, with Settings.
       expect(settingsTabs).toBeGreaterThan(0);
       act(() => {
         current().editor.setSelection({ type: 'none' });
@@ -352,10 +353,6 @@ describe('workflow designer in the editor (CAN-4224)', () => {
   );
 });
 
-/**
- * Card lines (CAN-7836 phase 08): a card's detail comes from the reader its
- * Setup panel uses, and its warning only from draft validation.
- */
 describe('workflow designer card lines', () => {
   let detailedTotal = 0;
   it.each(corpus)(
@@ -371,7 +368,6 @@ describe('workflow designer card lines', () => {
           const detail = line?.detail;
           const layout = workflowSetupLayout(step.uses);
           if (step.run === undefined && layout === null) {
-            // No layout: the card keeps its action ref.
             expect(detail).toBeUndefined();
             return;
           }
@@ -381,7 +377,6 @@ describe('workflow designer card lines', () => {
           const inputs = step.with ?? {};
           if (layout === 'ask-an-agent') {
             const setup = readAskAnAgentSetup(inputs);
-            // A model set by an expression is left out.
             if (setup.model.kind === 'other')
               expect(detail.text).not.toContain(setup.model.text);
             if (setup.tools.kind === 'value')
@@ -394,7 +389,6 @@ describe('workflow designer card lines', () => {
               (candidate) =>
                 candidate.action === builtinActionId(step.uses ?? ''),
             );
-            // Each text part is a value its panel's fields read.
             const values = (spec?.fields ?? []).map((field) =>
               readActionSetupValue(field, inputs),
             );
@@ -402,7 +396,6 @@ describe('workflow designer card lines', () => {
               if (value.kind === 'held')
                 expect(parts).not.toContain(value.text.trim());
           }
-          // A script names its shell and working directory, as Setup shows them.
           if (step.run !== undefined && step.uses === undefined)
             for (const part of parts)
               expect([
@@ -411,13 +404,11 @@ describe('workflow designer card lines', () => {
               ]).toContain(part);
         });
       }
-      // Counted across the corpus below.
       detailedTotal += detailed;
     },
   );
 
   it('the corpus draws a detail line for each layout it holds', () => {
-    // Per layout: steps that set a field the line names, and those with a line.
     const named = new Map<string, number>();
     const lined = new Map<string, number>();
     for (const [, text] of corpus) {
@@ -431,8 +422,6 @@ describe('workflow designer card lines', () => {
               : workflowSetupLayout(step.uses);
           if (layout === null) return;
           const inputs = step.with ?? {};
-          // A field the line names, set to a value its panel shows (an
-          // expression is left out of the line, as it is from the picker).
           const setup = readAskAnAgentSetup(inputs);
           const setsNamedField =
             layout === 'script'
@@ -448,11 +437,8 @@ describe('workflow designer card lines', () => {
             lined.set(layout, (lined.get(layout) ?? 0) + 1);
         });
     }
-    // The corpus holds Ask an agent steps and scripts with a shell.
     expect(named.get('ask-an-agent') ?? 0).toBeGreaterThan(0);
     expect(named.get('script') ?? 0).toBeGreaterThan(0);
-    // Every Ask an agent step and script that sets one has its line; every
-    // other layout the corpus holds draws at least one.
     for (const layout of ['ask-an-agent', 'script'])
       expect([layout, lined.get(layout) ?? 0]).toEqual([
         layout,
@@ -602,14 +588,7 @@ jobs:
   });
 });
 
-/**
- * A Bot's Schedules tab (CAN-10510), shared by desktop and the web Portal and
- * not yet mounted (CAN-10489 slice 5 mounts it). Rows come from S1's real
- * `botScheduleRows` over stored records. Times are named in the computer's
- * zone, which here is Asia/Tokyo, never the zone this test runs in.
- */
 describe("A Bot's Schedules tab (CAN-10510)", () => {
-  // 20:00 UTC is 05:00 the next day in Tokyo.
   const now = Date.parse('2026-12-18T20:00:00.000Z');
   const zone = 'Asia/Tokyo';
   let root: Root;
@@ -631,19 +610,16 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
       },
       createdAt: '2026-12-01T00:00:00.000Z',
       updatedAt: '2026-12-01T00:00:00.000Z',
-      // 09:00 on Dec 19 in Tokyo: today there, tomorrow in UTC.
       nextRunAt: '2026-12-19T00:00:00.000Z',
       failureCount: 0,
       ...fields,
     };
   }
 
-  /** A record as stored, with values this build's types don't name. */
   function stored(fields: Partial<BotScheduleSource>): BotScheduleSource {
     return { ...activity(), ...fields };
   }
 
-  /** Every kind of row the tab shows, through S1's real reader. */
   function storedRows(): BotScheduleRow[] {
     return botScheduleRows(
       [
@@ -713,7 +689,6 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
           name: 'Workflow run',
           action: { type: 'worktree_pipeline', pipelineId: 'p1' },
         }),
-        // A send with a purpose (here a Home send) isn't the Bot's.
         activity({
           id: 'composer',
           name: 'Composer send',
@@ -809,7 +784,6 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
       onRetry: jest.fn(),
       testIdPrefix: 'bot',
     });
-    // The chat's own scheduled message isn't listed.
     expect(byId(row('composer'))).toBeNull();
     expect(text(row('routine-1'))).toContain('Morning summary');
     expect(text(`${row('routine-1')}-when`)).toBe('Every weekday at 09:00');
@@ -824,24 +798,19 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
       'Off · Came with the Bot’s template',
     );
     expect(text(`${row('held-other')}-status`)).toBe('Off · Needs your review');
-    // S1 leaves the next run out while it waits for a usage limit.
     expect(text(`${row('waiting')}-status`)).toBe(
       'Waiting for usage limits to reset',
     );
-    // A cron that isn't a preset also shows itself.
     expect(text(`${row('custom')}-when`)).toContain('*/7 * * * *');
     expect(text(`${row('once')}-when`)).toBe('Once, Dec 31 at 9:30 AM');
     expect(text(`${row('once')}-status`)).toBe('On · Next: Dec 31, 9:30 AM');
-    // A trigger this build can't read: shown, with no switch.
     expect(text(`${row('unknown')}-when`)).toBe(
       'This schedule can’t be shown here',
     );
     expect(text(`${row('unknown')}-status`)).toContain('On');
     expect(byId(`${row('unknown')}-switch`)).toBeNull();
-    // Nothing from the prompt or the run's message reaches the tab.
     expect(document.body.textContent).not.toContain('SECRET');
 
-    // A browser that doesn't know the zone names no time at all.
     render({
       schedules: { status: 'ok', rows: storedRows() },
       timeZone: 'Not/AZone',
@@ -880,12 +849,6 @@ describe("A Bot's Schedules tab (CAN-10510)", () => {
   });
 });
 
-/**
- * The schedule editor's preset picker (CAN-10511), shown while Bots are on.
- * The cron text is the schedule: each preset writes it through S1's real
- * `cronForPreset`, and a stored cron opens on the preset it reads as, or as
- * Custom with its text unchanged.
- */
 describe('Bot schedule preset picker (CAN-10511)', () => {
   let root: Root;
   let container: HTMLDivElement;
@@ -933,16 +896,13 @@ describe('Bot schedule preset picker (CAN-10511)', () => {
     );
     if (option === null) throw new Error(`no option ${value} in ${id}`);
     act(() => option.click());
-    // The host keeps the text; render what it now holds.
     render();
   }
 
-  /** Types `next` into the host's cron field, as a person's keystroke does. */
   function typeCron(next: string): HTMLInputElement {
     const input = byId('pick-cron');
     if (!(input instanceof HTMLInputElement)) throw new Error('no cron field');
     act(() => {
-      // The prototype's setter, as a keystroke sets it, so React sees a change.
       Reflect.set(HTMLInputElement.prototype, 'value', next, input);
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
@@ -981,7 +941,6 @@ describe('Bot schedule preset picker (CAN-10511)', () => {
     expect(byId('pick-time-zone')?.textContent).toBe(
       'Times are in Asia/Tokyo.',
     );
-    // Times follow where the schedule runs, never assumed to be here.
     expect(scheduleTimeZoneNote({ kind: 'local' })).toBe(
       'Times are in this computer’s time zone.',
     );
@@ -1034,7 +993,6 @@ describe('Bot schedule preset picker (CAN-10511)', () => {
     expect(shown('pick-time')).toBe('09:00');
     expect(byId('pick-cron')).toBeNull();
 
-    // Off the quarter hour, the saved time stays selected.
     expression = '7 9 * * 1-5';
     render();
     expect(shown('pick-time')).toBe('09:07');
@@ -1055,7 +1013,6 @@ describe('Bot schedule preset picker (CAN-10511)', () => {
     expect(written).toEqual([]);
     expect(shown('pick-kind')).toBe('custom');
     expect(byId('pick-cron')?.getAttribute('value')).toBe('0 9 * * 1-5');
-    // A preset-shaped cron typed in Custom stays Custom.
     expression = '0 10 * * *';
     render();
     expect(shown('pick-kind')).toBe('custom');
@@ -1074,19 +1031,16 @@ describe('Bot schedule preset picker (CAN-10511)', () => {
     for (const typed of ['0 9 * * 1', '0 9 * * 1,', '0 9 * * 1,3']) {
       const input = typeCron(typed);
       expect(shown('pick-kind')).toBe('custom');
-      // The same field, still focused: no keystroke is lost.
       expect(byId('pick-cron')).toBe(input);
       expect(document.activeElement).toBe(input);
       expect(input.value).toBe(typed);
     }
     expect(written).toEqual([]);
-    // Picking a preset still switches.
     choose('pick-kind', 'daily');
     expect(expression).toBe('0 9 * * *');
     expect(shown('pick-kind')).toBe('daily');
     expect(byId('pick-cron')).toBeNull();
 
-    // A new schedule starts on its preset and switches when one is picked.
     act(() => root.unmount());
     root = createRoot(container);
     expression = '0 9 * * *';
@@ -1098,11 +1052,6 @@ describe('Bot schedule preset picker (CAN-10511)', () => {
   });
 });
 
-/**
- * The Triggers tab's template suggestion (CAN-10493), kept here by
- * CAN-10494: a source not set up on a Bot made from a template names the
- * template and its events, and Turn on sends exactly those events.
- */
 describe('Triggers tab template suggestion (CAN-10493)', () => {
   let root: Root;
   let container: HTMLDivElement;
@@ -1240,6 +1189,8 @@ describe('Triggers tab template suggestion (CAN-10493)', () => {
   });
 });
 
+registerPlanImportNoticeSuite();
+
 describe('A Bot schedule posts to its Primary chat (CAN-10659)', () => {
   const customBot = 'bot_01m98b4882hae2b6y7ck6c7q5g';
 
@@ -1279,7 +1230,6 @@ describe('A Bot schedule posts to its Primary chat (CAN-10659)', () => {
     const seeded = automationDraftFromSeed({ botId: customBot });
     expect(automationFormCustomBotId(seeded)).toBe(customBot);
     expect(automationFormChatRunMode(seeded)).toBe('primary_chat');
-    // A new Work Entry each run stays available, and a Bot pick keeps it.
     const perRun = applyAppAdvisorRunModeSelection(custom, 'new_chat');
     expect(saved(perRun)).toEqual({
       type: 'app_advisor_prompt',
@@ -1326,7 +1276,6 @@ describe('A Bot schedule posts to its Primary chat (CAN-10659)', () => {
       if (action?.type !== 'app_advisor_prompt') throw new Error('no action');
       expect(getAutomationChatRunMode(action)).toBe('primary_chat');
       expect(getAutomationExistingChatTarget(action)).toBeUndefined();
-      // The converted workflow posts to the same home the resolver takes.
       const { pipeline, inputs } = chatAutomationToPipeline(routine(action));
       expect(inputs).toEqual({ bot_id: botId, task_id: BOT_PRIMARY_SCOPE_ID });
       expect(ownedPipelineToChatAction(pipeline, inputs, () => false)).toEqual(
@@ -1338,7 +1287,6 @@ describe('A Bot schedule posts to its Primary chat (CAN-10659)', () => {
       expect(automationFormCustomBotId(reopened)).toBe(
         botId === customBot ? customBot : undefined,
       );
-      // A saved Primary chat stays listed even while Bots are off.
       expect(botRunInModes(false, reopened)[0]).toBe('primary_chat');
       expect(saved(reopened)).toEqual(action);
     }
@@ -1355,3 +1303,22 @@ describe('A Bot schedule posts to its Primary chat (CAN-10659)', () => {
     ]);
   });
 });
+
+registerFileTabFillSuite();
+registerGuestSignInSuite();
+registerMessageBoxSendsSuite();
+registerPinnedPromptRedrawSuite();
+registerStopShortcutOpenPanelSuite();
+registerPromptMentionProblemGolden();
+registerMovedSavedPromptsSuite();
+registerOneHomeEntryPerSendSuite();
+registerFirstChatMessageSuite();
+registerManagedDelegationUnavailableSuite();
+registerJiraSettingsSuite();
+registerToolApprovalFileNameSuite();
+registerSubagentStopQueueSuite();
+registerCreateTaskIssueSearchSuite();
+registerPastedIssueLinkSuite();
+
+registerLinkedIssueChoicesSuite();
+registerRefusedItemSaveSuite();

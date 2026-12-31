@@ -34,15 +34,8 @@ import {
   waitForWindowsRenameRetry,
 } from '../rename-replacing';
 
-/*
- * The v1 file-annotations state file of one worktree. Electron main is its
- * only writer: the host resolves the file's path with its canonical helper and
- * owns the one engine that writes it (CAN-4104).
- */
-
 const writeLocks = new Map<string, Promise<void>>();
 
-/** Serializes read-modify-write cycles on one state file in this process. */
 export async function withAnnotationStateLock<T>(
   statePath: string,
   fn: () => Promise<T>,
@@ -65,7 +58,6 @@ export async function withAnnotationStateLock<T>(
 }
 
 function isMissingFile(error: unknown): boolean {
-  // Not `instanceof Error`: fs errors can come from another realm.
   return (
     typeof error === 'object' &&
     error !== null &&
@@ -74,7 +66,6 @@ function isMissingFile(error: unknown): boolean {
   );
 }
 
-/** The state file's bytes, or null before the first write. */
 export async function readAnnotationStateBytes(
   statePath: string,
 ): Promise<Buffer | null> {
@@ -86,25 +77,17 @@ export async function readAnnotationStateBytes(
   }
 }
 
-/** The raw state text, or null before the first write. */
 export async function readAnnotationStateText(
   statePath: string,
 ): Promise<string | null> {
   return (await readAnnotationStateBytes(statePath))?.toString('utf8') ?? null;
 }
 
-/** Optional host/platform behavior for durable annotation state writes. */
 interface AnnotationStateWriteOptions {
   readonly platform?: PlatformOperatingSystem;
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
-/**
- * Keeps a copy of a state file's bytes beside it (`<file>.damaged-<ms>`), and
- * only the newest few copies. The bytes are written as they were read, so a
- * file that is not valid UTF-8 is copied exactly. Best effort: answers
- * whether the copy was written, and never throws.
- */
 export async function keepDamagedAnnotationStateCopy(
   statePath: string,
   content: Uint8Array,
@@ -166,12 +149,6 @@ async function readRegularFileNoFollow(
   }
 }
 
-/**
- * Keeps a version 1 state file's bytes beside it (`<file>.v1-<ms>`) before
- * the daemon's first write turns it into version 2: the file is one the owner
- * flip didn't back up. Durable before it resolves; any failure rejects. The
- * damaged-copy cleanup never matches the name.
- */
 export async function keepVersionOneAnnotationStateCopy(
   statePath: string,
   content: Uint8Array,
@@ -183,16 +160,12 @@ export async function keepVersionOneAnnotationStateCopy(
     flush ??
     ((directoryPath: string): Promise<void> =>
       syncDirectory(directoryPath, options?.platform));
-  // A retry after a failed upgrade keeps the copy it already made.
   const folder = dirname(statePath);
   const prefix = `${basename(statePath)}.v1-`;
   for (const entry of await readdir(folder, { withFileTypes: true })) {
     if (!entry.name.startsWith(prefix) || !entry.isFile()) continue;
-    // A link is never taken for a copy (including on Windows without
-    // O_NOFOLLOW), and a named pipe never blocks.
     const kept = await readRegularFileNoFollow(join(folder, entry.name));
     if (kept !== undefined && Buffer.compare(kept, content) === 0) {
-      // Its bytes were synced before its rename; its folder entry may not be.
       await resolveFlush(folder);
       return;
     }
@@ -206,14 +179,8 @@ export async function keepVersionOneAnnotationStateCopy(
   );
 }
 
-/** A host's folder flush: rejects when the folder's entries may not persist. */
 export type AnnotationFolderFlush = (directoryPath: string) => Promise<unknown>;
 
-/**
- * The default folder flush; any open, flush or close failure rejects.
- * Windows `FlushFileBuffers` refuses a read-only handle, so Windows opens
- * directories with `'r+'` (matching `@canopy/core-platform/directory-flush`).
- */
 async function syncDirectory(
   directoryPath: string,
   platform?: PlatformOperatingSystem,
@@ -229,7 +196,6 @@ async function syncDirectory(
   await handle.close();
 }
 
-/** Folders this process confirmed durable (`ensureFolderChainDurable`). */
 const confirmedFolders: ConfirmedFolders = new Map();
 
 const folderChainPorts: Omit<FolderChainPorts, 'flush'> = {
@@ -273,18 +239,6 @@ async function assertPathLinkFreeBelow(
   }
 }
 
-/**
- * Replaces the state file atomically and durably (CAN-4735). Its folder is
- * made durable up to `dataRoot` first, the complete temporary file is synced
- * before it is renamed over the state file, and the folder is flushed after
- * (POSIX `fsync`; Windows API-level `FlushFileBuffers` over `'r+'`, whose
- * namespace ordering is undocumented by Microsoft). On Windows, transient
- * rename sharing violations (`EPERM`/`EBUSY`/`EACCES`) retry with bounded
- * linear backoff after re-verifying symlink confinement and the staged file's
- * identity. A flush that fails after the rename rejects with
- * `StorageOutcomeUnknownError`: the new content is visible, but either
- * version may remain after a crash. All async.
- */
 export async function writeAnnotationStateText(
   statePath: string,
   content: string | Uint8Array,
@@ -360,9 +314,7 @@ export async function writeAnnotationStateText(
       try {
         await assertPathLinkFreeBelow(dataRoot, directory);
         await unlink(tempPath);
-      } catch {
-        // Ignore cleanup failure or a parent replaced by a symlink.
-      }
+      } catch {}
     }
     throw error;
   }

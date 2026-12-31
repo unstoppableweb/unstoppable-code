@@ -30,12 +30,7 @@ export interface GitHubScheduleOptions {
   operation: GitHubRequestOperation;
   timeoutMs: number;
   signal?: AbortSignal;
-  /** Quota bucket the request spends; defaults to `core`. */
   resource?: string;
-  /**
-   * Checked before the request is queued and again right before it starts.
-   * Returns when the request may be sent again, or null to send it now.
-   */
   admit?: () => number | null;
 }
 
@@ -59,12 +54,6 @@ function refusalError(
   );
 }
 
-/**
- * Serial GitHub request scheduler. Interactive requests wait out a pause;
- * watcher and background requests are refused while their bucket is paused or
- * below its reserve, so they never reach GitHub and their callers learn when
- * to come back.
- */
 export class GitHubRequestScheduler {
   private queues: Record<GitHubRequestPriority, ScheduledEntry[]> = {
     interactive: [],
@@ -145,10 +134,6 @@ export class GitHubRequestScheduler {
     });
   }
 
-  /**
-   * Pause starts until `timestampMs`: one bucket when `resource` is given (a
-   * primary limit), every bucket otherwise (secondary throttling).
-   */
   pauseUntil(timestampMs: number, resource?: string): void {
     if (this.stopped || !Number.isFinite(timestampMs)) return;
     const now = Date.now();
@@ -186,7 +171,6 @@ export class GitHubRequestScheduler {
     this.drain();
   }
 
-  /** When starts for `resource` may resume; 0 when it is not paused. */
   getPauseUntil(resource: string = DEFAULT_RESOURCE): number {
     return this.pauseEndFor(resource);
   }
@@ -311,7 +295,6 @@ export class GitHubRequestScheduler {
       });
   }
 
-  /** First entry of a queue whose own bucket is not paused. */
   private headOf(
     queue: readonly ScheduledEntry[],
     now: number,

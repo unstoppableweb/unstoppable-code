@@ -2,15 +2,8 @@ import { isPersistedChatMessage } from '@canopy/agent-transcript/lib/transcript-
 import { sanitizePairedMessage } from '@/stores/chat/paired-computer/translate';
 import type { ChatMessage } from '@/stores/chat/types';
 
-/** The device id paired sanitizing qualifies question ids with. */
 const LIVE_SHARE_SANITIZE_SCOPE = 'live-share';
 
-/**
- * Rows from the owner's computer, which is another account's: each block is
- * rebuilt from Remote Control's per-type allowlist (unknown kinds, keys and
- * external refs dropped), and an image keeps its place but never a path or
- * inline bytes, so nothing is read on this computer.
- */
 export function toViewerMessages(values: readonly unknown[]): ChatMessage[] {
   return values.filter(isPersistedChatMessage).map((row) => {
     const message = sanitizePairedMessage(LIVE_SHARE_SANITIZE_SCOPE, row);
@@ -25,7 +18,6 @@ export function toViewerMessages(values: readonly unknown[]): ChatMessage[] {
   });
 }
 
-/** A live change to the selected chat, kept while its page loads. */
 export type LiveChange =
   | { readonly type: 'upsert'; readonly message: ChatMessage }
   | { readonly type: 'remove'; readonly messageId: string }
@@ -42,7 +34,6 @@ export function applyLive(
   return changes.reduce(applyChange, messages);
 }
 
-/** One live change applied to the messages shown. */
 export function applyChange(
   messages: ChatMessage[],
   change: LiveChange,
@@ -62,7 +53,6 @@ export function applyChange(
   }
 }
 
-/** Replaces the message with the same id, or adds it at the end. */
 export function upsert(
   messages: ChatMessage[],
   next: ChatMessage,

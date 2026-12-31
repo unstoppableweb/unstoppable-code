@@ -1,31 +1,42 @@
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import type { CanopyHandlerContext } from '@canopy/core-runtime';
 import type { CanopyQueryHandlerMap } from '@canopy/protocol/canopy-core';
 import { canonicalDaemonRoutedChatScope } from '../lib/cowork-migration-map';
 
-/**
- * CAN-9909 8a-H SC-2: the scope a daemon chat route sends and answers under.
- * A legacy standalone-chat scope is sent as its cowork workspace's `home`
- * scope (the daemon refuses the raw alias), and an answer naming that scope
- * answers under the caller's own. The route files keep every daemon call.
- */
-
 interface ChatScope {
   readonly workspaceId: string;
   readonly worktreeId: string;
+  readonly authorityId?: string;
+  readonly targetId?: string;
 }
 type SnapshotQuery =
   CanopyQueryHandlerMap<CanopyHandlerContext>['core.chat.queue.snapshot.get'];
 type SnapshotParams = Parameters<SnapshotQuery>[0];
 type SnapshotResult = Awaited<ReturnType<SnapshotQuery>>;
 
-/**
- * A routed chat read's daemon scope, and its answer under the caller's
- * `scope`; the answer is the daemon's own when the scope is canonical.
- */
+function refuseExternalChatSelector(scope: ChatScope): void {
+  if (
+    scope.targetId !== undefined ||
+    (scope.authorityId !== undefined &&
+      scope.authorityId !== LOCAL_DESKTOP_AUTHORITY_ID)
+  )
+    throw new CanopyOperationError({
+      kind: 'capability_unavailable',
+      message: 'The selected chat authority or target is unavailable.',
+      retry: { kind: 'never' },
+    });
+}
+
 export function daemonChatReadScope<Scope extends ChatScope>(
-  localScope: Scope,
-  scope: ChatScope,
-): { readonly daemonScope: Scope; readonly answer: <T>(result: T) => T } {
+  scope: Scope,
+): {
+  readonly daemonScope: Omit<Scope, 'authorityId'>;
+  readonly answer: <T>(result: T) => T;
+} {
+  refuseExternalChatSelector(scope);
+  const { authorityId: _localAuthority, ...localScope } = scope;
+  void _localAuthority;
   const daemonScope = canonicalDaemonRoutedChatScope(localScope);
   return {
     daemonScope,
@@ -36,11 +47,6 @@ export function daemonChatReadScope<Scope extends ChatScope>(
   };
 }
 
-/**
- * A result that names the daemon's canonical scope, under the caller's: the
- * result itself, and each `items` row of a list (its cursor kept). A row of
- * another scope keeps the scope the daemon sent.
- */
 function answerUnderCallerScope<T>(
   result: T,
   daemonScope: { workspaceId: string; worktreeId: string },
@@ -66,11 +72,6 @@ function answerUnderCallerScope<T>(
     : answered;
 }
 
-/**
- * A queue snapshot read's daemon scope: a legacy standalone-chat scope is sent
- * as its cowork workspace's `home` scope, and the rows of that scope answer
- * under the caller's own.
- */
 export function daemonChatQueueSnapshotScope(params: SnapshotParams): {
   readonly sent: SnapshotParams;
   readonly answer: (result: SnapshotResult) => SnapshotResult;

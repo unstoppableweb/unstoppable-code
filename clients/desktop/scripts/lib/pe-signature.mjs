@@ -8,7 +8,6 @@ const CERTIFICATE_DIRECTORY_INDEX = 4;
 
 const IMAGE_FILE_MACHINE_AMD64 = 0x8664;
 const IMAGE_FILE_MACHINE_ARM64 = 0xaa64;
-// e_lfanew bound for the header read; real images keep it far below this.
 export const PE_HEADER_SEARCH_BYTES = 4096;
 
 function isPe32PlusMachine(bytes, expectedMachine) {
@@ -25,17 +24,14 @@ function isPe32PlusMachine(bytes, expectedMachine) {
   );
 }
 
-/** Whether `bytes` begin an x64 (AMD64, PE32+) executable or DLL image. */
 export function isX64PeImage(bytes) {
   return isPe32PlusMachine(bytes, IMAGE_FILE_MACHINE_AMD64);
 }
 
-/** Whether `bytes` begin an ARM64 (PE32+) executable or DLL image. */
 export function isArm64PeImage(bytes) {
   return isPe32PlusMachine(bytes, IMAGE_FILE_MACHINE_ARM64);
 }
 
-/** Whether `bytes` begin a PE32+ image matching `arch` (`'x64'` or `'arm64'`). */
 export function isPeImageForArch(bytes, arch) {
   if (arch === 'x64') return isX64PeImage(bytes);
   if (arch === 'arm64') return isArm64PeImage(bytes);
@@ -48,14 +44,6 @@ function requireRange(buffer, offset, length, description) {
   }
 }
 
-/**
- * Remove an Authenticode certificate table from a PE executable.
- *
- * Distributed Node.js Windows binaries are already signed. Node's SEA flow
- * injects a resource into a copy of that binary, so the inherited signature
- * must be removed first or the resource rewrite leaves a stale certificate
- * directory that SignTool cannot replace.
- */
 export function stripPeAuthenticodeSignature(input) {
   const buffer = Buffer.isBuffer(input) ? input : Buffer.from(input);
   requireRange(buffer, 0, DOS_HEADER_PE_OFFSET + 4, 'DOS header');

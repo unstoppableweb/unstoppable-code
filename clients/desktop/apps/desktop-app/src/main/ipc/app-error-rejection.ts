@@ -1,14 +1,31 @@
+import { AGENT_STOPPING_REASON } from '../canopy-runtime/main-hosted-stopping-agents';
+import { MessageRefusedBeforeSaveError } from '../lib/message-refusal';
 import { isNativeError } from 'node:util/types';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import { W5RecordOverloadedError } from '@canopy/core-runtime/node/w5/file-store';
 import {
+  COWORK_FOLDER_NOT_ANSWERING_MESSAGE,
+  COWORK_FOLDER_NOT_ANSWERING_REASON,
+} from '@canopy/core-runtime/node/workspace/cowork-folder';
+import {
+  ExecutionSecretSourceUnavailableError,
+  MCP_SERVER_PROBE_SECRETS_UNAVAILABLE_REPAIR,
+} from '@canopy/core-runtime/node/execution-secrets';
+import {
   RetiredChatScopeError,
   retiredChatScopeCopy,
 } from '../lib/retired-chat-scope-guard';
+import { CombineRefusedError } from '../lib/combine-refusal';
+import { OtherProjectRefusedError } from '../lib/other-project-refusal';
+import {
+  CHAT_STEER_NOTICES,
+  type ChatSteerNotice,
+} from '@canopy/protocol/remote-control/shell/input-delivery';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { readCoworkFolderMissing } from '@canopy/protocol/canopy-core';
 import { OrchestratorInstructionsConflictError } from '@canopy/protocol/remote-control/shell';
 import { PAIRED_SESSION_REFRESH_RESOURCE } from '@canopy/protocol/remote-control';
+import { isCreditHeldPressRefusal } from '@canopy/desktop-shared/lib/ai-credits-funding';
 import { SHARED_PLUGIN_PIN_UNAVAILABLE } from '@canopy/desktop-shared/lib/shared-import/port';
 import { ACCOUNT_MCP_SIGN_IN_MESSAGE } from '@canopy/protocol/mcp-servers';
 import {
@@ -48,6 +65,7 @@ import {
   CANOPY_OUTCOME_UNKNOWN_CODE,
   ORGANIZATION_WORK_UNSERVED_MESSAGE,
   UNKNOWN_SEND_OWNER_MESSAGE,
+  isBotOwnerRefusalMessage,
   CanopyErrorReferenceIdSchema,
 } from '@canopy/protocol/canopy-core';
 import {
@@ -66,6 +84,7 @@ import { carriedDaemonError } from '../canopy-runtime/daemon-error-carrier';
 import { recordIpcRequestFailure } from './ipc-failure-diagnostics';
 import { IpcReplyTooLargeError } from './ipc-reply-limit';
 import { preservesLegacyErrorText } from './legacy-error-text-contracts';
+import { WorkspaceDeletionRefusedError } from '../lib/workspace-deletion-refusal';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
 const SAFE_FALLBACK =
@@ -88,13 +107,6 @@ const defectLogState = new Map<
   { loggedAt: number; suppressed: number }
 >();
 
-/**
- * One `main.log` line per IPC defect (CAN-6895), so a bundle without telemetry
- * still names the failing channel. Only sanitized identity is written: never
- * the message, stack, legacy text or raw channel (CAN-7096). At most one line
- * per code, source and name each minute; the next line carries the count of
- * occurrences skipped in between.
- */
 function logIpcDefect(error: AppError): void {
   try {
     const now = Date.now();
@@ -118,15 +130,9 @@ function logIpcDefect(error: AppError): void {
       operationCode: error.detail.operationCode,
       suppressed: previous?.suppressed ?? 0,
     });
-  } catch {
-    /* Logging must never change the rejection. */
-  }
+  } catch {}
 }
 
-/**
- * An MCP account write main sent without a definite answer (CAN-9913
- * 7.11ap): its code, and the fixed refresh-first copy stable shows for it.
- */
 export const MCP_ACCOUNT_UNCERTAIN_WRITE = {
   code: 'core.catalog.mcpAccount.daemonUnavailable',
   copy: {
@@ -135,23 +141,33 @@ export const MCP_ACCOUNT_UNCERTAIN_WRITE = {
   },
 } as const;
 
-/**
- * An account MCP probe or tools discovery refused for login (CAN-10372's D1
- * refusal, by main or the daemon): its code, and the fixed login copy stable
- * shows for it. The catalog's `external.sign_in_required` copy says the login
- * expired, but the refusal also covers another account's login. Keyed on the
- * code, so an older daemon's message never reaches the copy.
- */
 const MCP_ACCOUNT_SIGN_IN_REQUIRED = {
   code: 'core.catalog.mcpServer.accountSignInRequired',
   copy: { title: ACCOUNT_MCP_SIGN_IN_MESSAGE },
 } as const;
 
-/**
- * An Orchestrator (App Advisor) instructions or settings save main sent to
- * core-daemon without a definite answer (CAN-9910): fixed refresh-first copy
- * preserved through stable IPC presentation.
- */
+const MCP_SERVER_SECRETS_UNAVAILABLE = {
+  codes: new Set<string>([
+    'core.catalog.mcpServer.serverSecretsUnavailable',
+    'core.integration.mcpOAuth.serverSecretsUnavailable',
+  ]),
+  copy: { title: MCP_SERVER_PROBE_SECRETS_UNAVAILABLE_REPAIR },
+} as const;
+
+function mcpServerSecretsRefusal(
+  thrown: unknown,
+  operationFailure: IpcOperationFailure | undefined,
+): boolean {
+  return operationFailure
+    ? operationFailure.code !== undefined &&
+        MCP_SERVER_SECRETS_UNAVAILABLE.codes.has(operationFailure.code)
+    : findInIpcErrorChain(
+        thrown,
+        (value): value is ExecutionSecretSourceUnavailableError =>
+          value instanceof ExecutionSecretSourceUnavailableError,
+      ) !== undefined;
+}
+
 export const APP_ADVISOR_UNCERTAIN_WRITE = {
   code: CANOPY_OUTCOME_UNKNOWN_CODE,
   copy: {
@@ -160,11 +176,6 @@ export const APP_ADVISOR_UNCERTAIN_WRITE = {
   },
 } as const;
 
-/**
- * A worktree create main sent to core-daemon without a definite answer
- * (CAN-9912): fixed check-first copy preserved through stable IPC presentation
- * while main retains the submission's daemon idempotency key for replay.
- */
 export const WORKTREE_CREATE_UNCERTAIN_WRITE = {
   code: 'core.worktree.create.outcomeUnknown',
   copy: {
@@ -173,11 +184,6 @@ export const WORKTREE_CREATE_UNCERTAIN_WRITE = {
   },
 } as const;
 
-/**
- * A window's worktree repair main sent to core-daemon without a definite
- * answer (CAN-10428): fixed check-first copy, since the repair may have
- * landed and main keeps no key to replay it.
- */
 export const WORKTREE_REPAIR_UNCERTAIN_WRITE = {
   code: 'core.worktree.repair.outcomeUnknown',
   copy: {
@@ -186,11 +192,21 @@ export const WORKTREE_REPAIR_UNCERTAIN_WRITE = {
   },
 } as const;
 
-/**
- * A retired chat scope's fixed copy, when its own classification presents
- * the rejection: the catalog's input copy would ask the person to check what
- * they entered, and nothing they enter brings the scope back.
- */
+const PIPELINE_ENABLEMENT_DELETED = {
+  code: 'core.pipeline.definitionNotFound',
+  copy: { title: 'This workflow no longer exists.' },
+} as const;
+
+function pipelineEnablementCopy(
+  channel: string,
+  operationFailure: IpcOperationFailure | undefined,
+): AppError['copy'] | undefined {
+  return channel === IPC_CHANNELS.preferencesSetPipelineDisabled &&
+    operationFailure?.code === PIPELINE_ENABLEMENT_DELETED.code
+    ? PIPELINE_ENABLEMENT_DELETED.copy
+    : undefined;
+}
+
 function retiredScopeCopy(
   thrown: unknown,
   code: AppErrorCode,
@@ -209,6 +225,27 @@ function retiredScopeCopy(
   return retiredChatScopeCopy(retired);
 }
 
+function messageRefusalCopy(
+  channel: string,
+  thrown: unknown,
+): AppError['copy'] | undefined {
+  return channel === IPC_CHANNELS.chatSendMessage &&
+    thrown instanceof MessageRefusedBeforeSaveError
+    ? thrown.shownCopy
+    : undefined;
+}
+
+function creditHeldPressCopy(
+  channel: string,
+  thrown: unknown,
+): AppError['copy'] | undefined {
+  return channel === IPC_CHANNELS.chatQueueForce &&
+    thrown instanceof Error &&
+    isCreditHeldPressRefusal(thrown.message)
+    ? { title: thrown.message }
+    : undefined;
+}
+
 function custodyRefusalCopy(
   channel: string,
   thrown: unknown,
@@ -218,6 +255,12 @@ function custodyRefusalCopy(
     isDaemonSelfCustodyHelperError(thrown)
   )
     return { title: SELF_CUSTODY_HELPER_MESSAGE };
+  if (
+    thrown instanceof CanopyOperationError &&
+    safeErrorProperty(thrown.payload.details, 'reason') ===
+      AGENT_STOPPING_REASON
+  )
+    return { title: thrown.payload.message };
   if (
     channel === IPC_CHANNELS.chatSendMessage &&
     thrown instanceof CanopyOperationError &&
@@ -232,8 +275,22 @@ function custodyRefusalCopy(
       return { title: ORGANIZATION_WORK_UNSERVED_MESSAGE };
     if (safeErrorProperty(thrown.payload.details, 'sendOwnerUnknown') === true)
       return { title: UNKNOWN_SEND_OWNER_MESSAGE };
+    const botOwner = safeErrorProperty(
+      thrown.payload.details,
+      'botOwnerRefusal',
+    );
+    if (isBotOwnerRefusalMessage(botOwner)) return { title: botOwner };
   }
   return undefined;
+}
+
+function coworkFolderNotAnswering(channel: string, thrown: unknown): boolean {
+  return (
+    channel === IPC_CHANNELS.workEntriesCreate &&
+    thrown instanceof CanopyOperationError &&
+    safeErrorProperty(thrown.payload.details, 'reason') ===
+      COWORK_FOLDER_NOT_ANSWERING_REASON
+  );
 }
 
 function legacyCopyText(copy: AppError['copy']): string {
@@ -264,7 +321,6 @@ function wireError(
   });
 }
 
-/** Only a named W5 admission refusal qualifies on these read surfaces. */
 function workspaceReadOverload(
   channel: string,
   thrown: unknown,
@@ -279,16 +335,6 @@ function workspaceReadOverload(
   return cause instanceof W5RecordOverloadedError ? cause : undefined;
 }
 
-/**
- * A named, trusted refusal caused by an unavailable background service (Core),
- * on any channel (CAN-7137): the degraded W5 startup handoff, which only a
- * relaunch recovers, or a save whose window loaded while Core was unreachable.
- * The latter clears on the reload that follows recovery, but `projects:save`
- * rejections are only logged by the renderer, so it changes the local record,
- * never visible copy. Only these classes qualify; any other daemon failure
- * presents by its operation code (CAN-8603). The degraded store rejects every
- * call with one shared handoff error, so the match is read, never marked.
- */
 function backgroundServiceRefusal(
   thrown: unknown,
 ): W5DaemonHandoffError | ProjectsReloadRequiredError | undefined {
@@ -300,13 +346,6 @@ function backgroundServiceRefusal(
   );
 }
 
-/**
- * Expected share-install refusals (CAN-10090): a closed list of fixed
- * sentences, each with its catalog code. Only the exact sentence qualifies, so
- * nothing a person typed is ever matched or echoed. On the daemon path only
- * the message crosses (`unwrapAgentSharingError`), so the sentence is the
- * refusal's identity here; a classification already on the value wins.
- */
 const SHARE_INSTALL_REFUSALS: ReadonlyMap<string, AppErrorCode> = new Map([
   [SHARED_PLUGIN_PIN_UNAVAILABLE, 'external.shared_plugin_version_unavailable'],
 ]);
@@ -320,12 +359,6 @@ function shareInstallRefusal(thrown: unknown): AppErrorCode | undefined {
     : undefined;
 }
 
-/**
- * A paired computer's advice on a failed call (CAN-8603): status and retry
- * only. Its code and effects never cross, so effects read as unknown, and
- * `after_refresh` advice, sent without its resource, names the paired
- * session's (CAN-8569 part 3b-1). A miss proves nothing.
- */
 function remoteOperationFailure(
   thrown: unknown,
 ): IpcOperationFailure | undefined {
@@ -334,8 +367,6 @@ function remoteOperationFailure(
   const { status, retry } = thrown.operationFailure;
   const parsed = IpcOperationFailureSchema.safeParse({
     status,
-    // The session never carries the host's resource: a refresh rereads what
-    // this window shows from that computer (CAN-8569 part 3b-1).
     retry:
       retry.kind === 'after_refresh'
         ? { ...retry, resource: PAIRED_SESSION_REFRESH_RESOURCE }
@@ -345,20 +376,30 @@ function remoteOperationFailure(
   return parsed.success ? parsed.data : undefined;
 }
 
-/**
- * This computer's code for a paired computer's app error code. The host's
- * background-service outage becomes the controller's own code (CAN-10254):
- * its Restart app would relaunch this computer, and its copy says "Restart
- * the app" without saying where.
- */
 function controllerAppErrorCode(code: AppErrorCode): AppErrorCode {
   return code === 'external.background_service_unavailable'
     ? 'external.remote_background_service_unavailable'
     : code;
 }
 
-/** Rejection conversion must never replace an application failure with a
- * conversion failure or leak detail when stable policy cannot be evaluated. */
+function steerNoticeOf(
+  channel: string,
+  thrown: unknown,
+  failure: IpcOperationFailure | undefined,
+): ChatSteerNotice | undefined {
+  if (
+    channel !== IPC_CHANNELS.chatCommand ||
+    failure?.status !== 'failed_precondition' ||
+    failure.code !== undefined
+  )
+    return undefined;
+  const reason = safeErrorProperty(
+    safeErrorProperty(safeErrorProperty(thrown, 'payload'), 'details'),
+    'reason',
+  );
+  return CHAT_STEER_NOTICES.find((notice) => notice.reason === reason);
+}
+
 export function toIpcRejection(
   channel: string,
   thrown: unknown,
@@ -367,9 +408,7 @@ export function toIpcRejection(
   let raw = false;
   try {
     raw = ipcShowsRawErrorDetail();
-  } catch {
-    /* Safe policy by default. */
-  }
+  } catch {}
   const originalText = safeLegacyErrorText(thrown);
   let legacy = originalText;
   let operationFailure: IpcOperationFailure | undefined;
@@ -379,6 +418,39 @@ export function toIpcRejection(
     if (thrown instanceof IpcAppErrorRejection) return thrown;
     operationFailure =
       readIpcOperationFailure(thrown) ?? remoteOperationFailure(thrown);
+    if (
+      (channel === IPC_CHANNELS.chatCommand ||
+        channel === IPC_CHANNELS.chatArchiveTab ||
+        channel === IPC_CHANNELS.chatRestoreArchive) &&
+      (operationFailure?.status === 'unavailable' ||
+        operationFailure?.status === 'capability_unavailable') &&
+      !operationFailure.code
+    ) {
+      const details = safeErrorProperty(
+        safeErrorProperty(thrown, 'payload'),
+        'details',
+      );
+      switch (safeErrorProperty(details, 'reason')) {
+        case 'chat_still_closing':
+          operationFailure.code = 'core.chat.close.stillClosing';
+          break;
+        case 'close_owner_update_required':
+          operationFailure.code = 'core.chat.close.updateRequired';
+          break;
+        case 'secret_revocation_full':
+          operationFailure.code = 'core.chat.close.cleanupPending';
+          break;
+        case 'secret_revocation_unreadable':
+          operationFailure.code = 'core.chat.close.storageUnavailable';
+          break;
+        case 'secret_revocation_damaged':
+          operationFailure.code = 'core.chat.close.storageDamaged';
+          break;
+      }
+    }
+    const steerNotice = steerNoticeOf(channel, thrown, operationFailure);
+    if (operationFailure && steerNotice)
+      operationFailure = { ...operationFailure, code: steerNotice.code };
     const missingFolder = readCoworkFolderMissing(thrown);
     if (missingFolder)
       return new IpcAppErrorRejection(
@@ -388,14 +460,24 @@ export function toIpcRejection(
         operationFailure,
         missingFolder,
       );
+    if (coworkFolderNotAnswering(channel, thrown))
+      return new IpcAppErrorRejection(
+        `Error: ${COWORK_FOLDER_NOT_ANSWERING_MESSAGE}`,
+        {
+          ...createAppError('external.service_unavailable', {
+            source: ipcSource(channel),
+          }),
+          copy: { title: COWORK_FOLDER_NOT_ANSWERING_MESSAGE },
+        },
+        thrown,
+        operationFailure,
+      );
     if (thrown instanceof RpcClosedError)
       return new IpcAppErrorRejection(
         'RpcClosedError: The connection to the other computer closed.',
         undefined,
         thrown,
       );
-    // A paired window's call the other computer never answered (CAN-8536):
-    // a code the renderer can tell apart from a refusal.
     if (
       channel === IPC_CHANNELS.remoteControlComputerInvoke &&
       thrown instanceof RpcRemoteError &&
@@ -409,8 +491,6 @@ export function toIpcRejection(
         thrown,
         operationFailure,
       );
-    // The host sent a code with catalog copy: report this computer's view of
-    // it by code. Protocol codes (remote_*, timeout) are not app codes.
     let remoteError: AppError | undefined;
     if (thrown instanceof RpcRemoteError && isAppErrorCode(thrown.code)) {
       remoteError = createAppError(controllerAppErrorCode(thrown.code), {
@@ -426,18 +506,10 @@ export function toIpcRejection(
           reportMainAppError(remoteError, {
             thrownType: getAppErrorThrownType(thrown),
           })?.error ?? remoteError;
-      } catch {
-        /* Reporting is best effort. */
-      }
-      // A report merged with a matching one returns that one's reference;
-      // this failure keeps the host's own (CAN-8606).
+      } catch {}
       if (hostReference.success)
         remoteError = { ...remoteError, referenceId: hostReference.data };
     }
-    // Only codes safe to show here get this computer's copy (CAN-8365): a
-    // code that acts here keeps the host's text, except the outage mapped
-    // above. The recorded shape goes along, so the renderer doesn't record
-    // it again.
     if (
       remoteError !== undefined &&
       remoteDisplayAppErrorCode(remoteError.code) !== undefined
@@ -448,8 +520,6 @@ export function toIpcRejection(
         thrown,
         operationFailure,
       );
-    // Raw-text privacy exceptions: cancellation is caller-owned, and remote
-    // text has already passed the controlled host's own policy.
     if (
       thrown instanceof RpcRemoteError ||
       isAppCancellation(thrown) ||
@@ -467,13 +537,6 @@ export function toIpcRejection(
         thrown,
         operationFailure,
       );
-    // A daemon failure presents by its operation code, status, retry and
-    // effects (CAN-8603), never its message or kind alone. A miss stays
-    // `app.unexpected`, so no nested transport evidence can present it as a
-    // generic Try again. A code-free failure main classified itself keeps
-    // that marker, which a daemon's reply can't carry: such as a window's
-    // call refused before anything reached a daemon it could not use, as the
-    // service's retryable Try again (CAN-9913 7.11be).
     const overload = workspaceReadOverload(channel, thrown);
     const refusal = overload ? undefined : backgroundServiceRefusal(thrown);
     if (
@@ -487,9 +550,6 @@ export function toIpcRejection(
         operationFailurePresentation(operationFailure)?.appErrorCode ??
           'app.unexpected',
       );
-    // W5's error carries a `kind` and isn't an AppError payload. Project it
-    // into the shared shape while retaining the original operation metadata.
-    // A background-service refusal wins over any marker on the thrown value.
     const shareRefusal =
       operationFailure || overload || refusal
         ? undefined
@@ -524,18 +584,12 @@ export function toIpcRejection(
     ) {
       error = toAppError(classifySystemError(thrown)) ?? error;
     }
-    // A shape recorded at its origin keeps that origin's identity untouched.
     if (error.recordedBy === undefined)
       error = { ...error, source: error.source ?? ipcSource(channel) };
-    // The daemon's reference for its own failure, so this report, the
-    // renderer and the daemon's record name one failure (CAN-8606).
     const daemonReference =
       error.recordedBy === undefined ? daemonErrorReference(thrown) : undefined;
     if (daemonReference !== undefined)
       error = { ...error, referenceId: daemonReference };
-    // The daemon's dotted code, already grammar-checked by the payload schema;
-    // this adds the length cap. Telemetry re-applies its reviewed allowlist.
-    // A shape recorded at its origin stays untouched.
     const operationCode = AppErrorDetailSchema.shape.operationCode.safeParse(
       operationFailure?.code,
     );
@@ -548,8 +602,6 @@ export function toIpcRejection(
         ...error,
         detail: { ...error.detail, operationCode: operationCode.data },
       };
-    // An unexpected daemon failure's class, code and frames; the telemetry
-    // builder re-applies its allowlists. A recorded shape stays untouched.
     const diagnostic =
       error.recordedBy === undefined
         ? readIpcOperationDiagnostic(thrown)
@@ -563,9 +615,6 @@ export function toIpcRejection(
           ...(diagnostic.code === undefined ? {} : { errno: diagnostic.code }),
         },
       };
-    // A typed failure, local or from the daemon, carries its system code in
-    // `details.errno` (CAN-7114); only an allowlisted code is kept, and only
-    // when the diagnostic above supplied none.
     const errno = AppErrorDetailSchema.shape.errno.safeParse(
       safeErrorProperty(
         safeErrorProperty(safeErrorProperty(thrown, 'payload'), 'details'),
@@ -588,37 +637,20 @@ export function toIpcRejection(
             ? { nativeError }
             : { thrownType: getAppErrorThrownType(thrown) }),
         })?.error ?? error;
-    } catch {
-      /* Leave shape unrecorded. */
-    }
-    // A report merged with a matching one returns that one's reference;
-    // this failure keeps the daemon's own (CAN-8606).
+    } catch {}
     if (daemonReference !== undefined)
       error = { ...error, referenceId: daemonReference };
-    // Logged whether or not the report was sent, so local-only and
-    // telemetry-off builds still get the line.
     logIpcDefect(error);
-    // The local record exists with telemetry off; it never changes or delays
-    // the rejection (CAN-7137).
     try {
       recordIpcRequestFailure({ error, thrown, operationFailure });
-    } catch {
-      /* Recording is best effort. */
-    }
-    // These expected refusals carry fixed recovery copy, as does a retired
-    // chat scope's permanent refusal. Stable keeps the cause and all
-    // caller-supplied copy subject to the usual redaction. An Orchestrator
-    // (App Advisor) save or an MCP account write lost after its send may
-    // have completed: reload or refresh first (CAN-9910, CAN-9913 7.11ap).
-    // An account MCP probe refused for login asks for a login (CAN-10372).
-    const stableCopy =
-      channel === IPC_CHANNELS.appAdvisorSaveClaudeMd &&
-      thrown instanceof OrchestratorInstructionsConflictError
+    } catch {}
+    const stableCopy = steerNotice
+      ? { title: steerNotice.message }
+      : channel === IPC_CHANNELS.appAdvisorSaveClaudeMd &&
+          thrown instanceof OrchestratorInstructionsConflictError
         ? OrchestratorInstructionsConflictError.copy
         : (channel === IPC_CHANNELS.appAdvisorSaveClaudeMd ||
               channel === IPC_CHANNELS.appAdvisorSettingsSave ||
-              // Remote Control's settings save (CAN-5985) carries the same
-              // instructions and settings writes.
               channel === IPC_CHANNELS.appAdvisorSettingsPatch) &&
             operationFailure?.code === APP_ADVISOR_UNCERTAIN_WRITE.code
           ? APP_ADVISOR_UNCERTAIN_WRITE.copy
@@ -626,17 +658,31 @@ export function toIpcRejection(
             ? MCP_ACCOUNT_UNCERTAIN_WRITE.copy
             : operationFailure?.code === MCP_ACCOUNT_SIGN_IN_REQUIRED.code
               ? MCP_ACCOUNT_SIGN_IN_REQUIRED.copy
-              : operationFailure?.code === WORKTREE_CREATE_UNCERTAIN_WRITE.code
-                ? WORKTREE_CREATE_UNCERTAIN_WRITE.copy
+              : mcpServerSecretsRefusal(thrown, operationFailure)
+                ? MCP_SERVER_SECRETS_UNAVAILABLE.copy
                 : operationFailure?.code ===
-                    WORKTREE_REPAIR_UNCERTAIN_WRITE.code
-                  ? WORKTREE_REPAIR_UNCERTAIN_WRITE.copy
-                  : (custodyRefusalCopy(channel, thrown) ??
-                    retiredScopeCopy(thrown, error.code) ??
-                    (thrown instanceof IpcReplyTooLargeError
-                      ? IpcReplyTooLargeError.copy
-                      : undefined) ??
-                    getAppErrorDefinition(error.code).copy);
+                    WORKTREE_CREATE_UNCERTAIN_WRITE.code
+                  ? WORKTREE_CREATE_UNCERTAIN_WRITE.copy
+                  : operationFailure?.code ===
+                      WORKTREE_REPAIR_UNCERTAIN_WRITE.code
+                    ? WORKTREE_REPAIR_UNCERTAIN_WRITE.copy
+                    : (custodyRefusalCopy(channel, thrown) ??
+                      pipelineEnablementCopy(channel, operationFailure) ??
+                      retiredScopeCopy(thrown, error.code) ??
+                      (thrown instanceof CombineRefusedError ||
+                      thrown instanceof OtherProjectRefusedError
+                        ? thrown.fixedCopy
+                        : undefined) ??
+                      (thrown instanceof WorkspaceDeletionRefusedError &&
+                      thrown.reason === 'protected'
+                        ? { title: thrown.message }
+                        : undefined) ??
+                      messageRefusalCopy(channel, thrown) ??
+                      creditHeldPressCopy(channel, thrown) ??
+                      (thrown instanceof IpcReplyTooLargeError
+                        ? IpcReplyTooLargeError.copy
+                        : undefined) ??
+                      getAppErrorDefinition(error.code).copy);
     return new IpcAppErrorRejection(
       raw || preservesLegacyErrorText(channel, legacy)
         ? legacy
@@ -646,7 +692,6 @@ export function toIpcRejection(
       operationFailure,
     );
   } catch {
-    // No serialization/reporting/property-access failure may expose stable raw text.
     try {
       return new IpcAppErrorRejection(
         raw ? legacy : SAFE_FALLBACK,
@@ -660,13 +705,6 @@ export function toIpcRejection(
   }
 }
 
-/**
- * The reference the daemon gave a failure it reported (CAN-8606). Only a
- * daemon client keeps one, and only main's verified daemon connection asks
- * for them; a reference from anywhere else, or a malformed one, is ignored.
- * A daemon route or legacy handler that rebuilds the refusal carries the
- * client error along on its own key, read here and nowhere else.
- */
 function daemonErrorReference(thrown: unknown): string | undefined {
   const failure = carriedDaemonError(
     findInIpcErrorChain(

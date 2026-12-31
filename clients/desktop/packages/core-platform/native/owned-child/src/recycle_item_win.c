@@ -1,16 +1,3 @@
-// Recycle Bin moves for PlatformServices.trash (CAN-4726, Windows).
-//
-// IFileOperation::DeleteItem with FOFX_RECYCLEONDELETE, as Electron's
-// shell.trashItem does. FOF_NO_UI answers every prompt yes, including
-// "delete permanently?", so the progress sink, like Electron's, aborts any
-// delete the shell does not mark TSF_DELETE_RECYCLE_IF_POSSIBLE and lets
-// every other notification through: an entry that cannot be
-// recycled (network and removable volumes, a full or disabled Recycle Bin)
-// is refused, never deleted. PostDeleteItem names the item now in the
-// Recycle Bin; a success without one is reported as "deleted". The shell
-// item is parsed from the lexical path, so a link or junction is recycled
-// itself. Each call runs on a thread of its own in a fresh STA, off the JS
-// thread. Results are fixed strings; errors carry fixed text.
 #ifndef _WIN32
 #error "core-owned-child (Windows) supports Windows only"
 #endif
@@ -39,7 +26,6 @@
 
 #include "recycle_item_win.h"
 
-// Windows 8 and later; older SDK version macros hide the definitions.
 #ifndef FOFX_RECYCLEONDELETE
 #define FOFX_RECYCLEONDELETE 0x00080000
 #endif
@@ -57,12 +43,10 @@
   (FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR)
 #endif
 
-// One path, in UTF-16 code units, without its terminating NUL.
 #define RI_MAX_PATH_CHARS 32767
 
 typedef struct {
   IFileOperationProgressSink iface;
-  // The shell offered a delete it could not recycle; the sink aborted it.
   bool refused;
   bool reported;
   HRESULT deleted_result;
@@ -93,7 +77,6 @@ static HRESULT STDMETHODCALLTYPE ri_query_interface(
   return E_NOINTERFACE;
 }
 
-// The request owns the sink and outlives the operation, so counting is moot.
 static ULONG STDMETHODCALLTYPE ri_add_ref(IFileOperationProgressSink *self) {
   (void)self;
   return 2;
@@ -211,8 +194,6 @@ static IFileOperationProgressSinkVtbl RI_SINK_VTBL = {
     .ResumeTimer = ri_ok,
 };
 
-// A refusal wins: the item is in place. Then any failure, then the shell's
-// own report of where the item went.
 static const char *ri_perform(ri_request *request) {
   IFileOperation *operation = NULL;
   IShellItem *item = NULL;
@@ -256,7 +237,6 @@ static DWORD WINAPI ri_thread(LPVOID data) {
   return 0;
 }
 
-// A thread of its own, so no pool thread's apartment is changed or inherited.
 static void ri_execute(napi_env env, void *data) {
   (void)env;
   ri_request *request = data;
@@ -340,7 +320,6 @@ napi_value recycle_item(napi_env env, napi_callback_info info) {
   } else if (napi_queue_async_work(env, request->work) == napi_ok) {
     return promise;
   }
-  // The promise exists, so it is rejected rather than left pending.
   napi_value code = NULL;
   napi_value message = NULL;
   napi_value error = NULL;

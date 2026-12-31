@@ -19,21 +19,6 @@ import {
 } from './sync-host';
 import './host-ports';
 
-/*
- * Main's answers to the daemon's Ledger lifecycle, sweep, sync and Feed
- * read-backs (CAN-9905 LG-3b1, LG-3b2, LG-4). Container persistence,
- * workspace ownership and the Feed's work names are read with main's own
- * readers (TRANSITIONAL, Ruling 16:18 Q3: until L6 moves those stores).
- * IDs, timestamps, counts, chat labels and display names only; never entry
- * or message text.
- *
- * Gap fix 2, the two-phase lease: on `admissionAcquire` main enters the real
- * admission fence (a delegate's sweep, or a pipeline execution) and holds it,
- * answering with a lease id and its expiry; the daemon writes, then sends
- * `admissionRelease`, and main leaves the fence and reports its outcome. A
- * lease not released by its expiry ends `unknown`.
- */
-
 type Target = { readonly projectId: string; readonly worktreeId: string };
 type LeaseOutcome = 'applied' | 'superseded' | 'unknown';
 type Admission =
@@ -50,7 +35,6 @@ type Admission =
       readonly key: { readonly executionId: string };
     };
 
-/** How long main holds a fence for the daemon's write. */
 export const LEDGER_LEASE_MS = 10_000;
 
 const leases = new Map<
@@ -61,7 +45,6 @@ const leases = new Map<
 function acquire(admission: Admission): Promise<unknown> {
   return new Promise((answer) => {
     const leaseId = randomUUID();
-    // Assigned below; a fence may enter `hold` before that returns.
     let fence: Promise<LeaseOutcome> = Promise.resolve('unknown');
     const hold = (signal?: AbortSignal): Promise<void> =>
       new Promise<void>((resolve, reject) => {
@@ -94,7 +77,6 @@ function acquire(admission: Admission): Promise<unknown> {
               (): LeaseOutcome => 'applied',
               (): LeaseOutcome => 'unknown',
             );
-    // A fence that settles without granting (superseded) answers that.
     void fence.then((outcome) => answer({ granted: false, outcome }));
   });
 }
@@ -109,10 +91,6 @@ async function release(request: {
   return lease.fence();
 }
 
-/**
- * Main's answer to one of LG-3b's host-request ports, or undefined when the
- * port is not one of them.
- */
 export function answerLedgerLifecycleHostRequest(
   port: string,
   args: unknown,
@@ -120,7 +98,6 @@ export function answerLedgerLifecycleHostRequest(
   const a = args as Record<string, never>;
   switch (port) {
     case 'chatTabs':
-      // The fields the Ledger's actor directory reads: no messages.
       return readChatTabsFile(a.projectId, a.worktreeId).then(({ tabs }) => ({
         tabs: tabs.map((tab) => ({
           kind: tab.kind,

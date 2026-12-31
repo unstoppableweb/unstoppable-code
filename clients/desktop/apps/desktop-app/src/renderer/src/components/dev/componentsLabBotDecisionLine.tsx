@@ -11,15 +11,12 @@ interface DecisionState {
   readonly overriddenLabel: string | null;
   readonly pending: boolean;
   readonly problem: string | null;
-  /** False when the host cannot answer, so the row offers no Override. */
   readonly canOverride: boolean;
 }
 
 const WHAT = 'Merged the docs fix';
 const REASON = 'Checks were green';
 
-// Copy mirrors botDecisionOverrideLabel in @canopy/desktop-shared and the
-// problem lines in the desktop BotDecisionToolLine.
 const states: readonly DecisionState[] = [
   {
     label: 'Override offered',

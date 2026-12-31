@@ -5,7 +5,6 @@ import { useRowToggleClick } from './settings/SettingsRows';
 
 export const DEFAULT_KEEP_LOCAL_BRANCH = true;
 
-/** The shared branch choice for single and bulk worktree removal. */
 export function KeepLocalBranchToggle({
   checked,
   onChange,
@@ -20,7 +19,6 @@ export function KeepLocalBranchToggle({
   readonly noteTestId?: string;
 }): JSX.Element {
   const noteId = useId();
-  // A click on the row's text flips the switch, as in a Settings row.
   const { controlRef, onRowClick } = useRowToggleClick();
   return (
     <Surface variant="subtle" onClick={onRowClick}>

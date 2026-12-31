@@ -3,15 +3,6 @@ import * as path from 'node:path';
 import { resolveNativePipelineModel } from '@canopy/protocol/canopy-core';
 import type { DaemonPipelineModelSelection } from '@canopy/execution-engine/node/pipelines/daemon-eligibility';
 
-/*
- * The model catalog a daemon run's launch carried (CAN-9909). The daemon
- * resolves the run's models against that catalog, again on every control
- * (it replays the retained launch), not against the app's current one. So
- * a control that must know which harness a model step will run on in the
- * daemon reads this saved copy. It sits beside the run's daemon mark in the
- * main-owned host folder.
- */
-
 const DAEMON_LAUNCH_CATALOG = 'daemon-launch-catalog.json';
 
 export type DaemonLaunchCatalog = Readonly<Record<string, string>>;
@@ -20,11 +11,12 @@ function catalogPath(executionsDir: string, executionId: string): string {
   return path.join(executionsDir, executionId, 'host', DAEMON_LAUNCH_CATALOG);
 }
 
-/** Saves a launch's catalog for a run the daemon took; none clears it. */
 export async function recordDaemonLaunchCatalog(
   executionsDir: string,
   executionId: string,
   catalog: Readonly<Record<string, string | undefined>> | undefined,
+  claudeWorkerStrictMcp = false,
+  listsAppTurns = false,
 ): Promise<void> {
   const file = catalogPath(executionsDir, executionId);
   if (!catalog) {
@@ -37,19 +29,55 @@ export async function recordDaemonLaunchCatalog(
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(
     file,
-    `${JSON.stringify({ version: 1, catalog: entries })}\n`,
+    `${JSON.stringify({
+      version: 1,
+      catalog: entries,
+      ...(claudeWorkerStrictMcp && { claudeWorkerStrictMcp }),
+      ...(listsAppTurns && { listsAppTurns }),
+    })}\n`,
     { mode: 0o600 },
   );
 }
 
-/**
- * A run's saved launch catalog, or null when there is none or it can't be
- * read as one this app writes. Null never proves a harness.
- */
-export async function readDaemonLaunchCatalog(
+async function readLaunchText(
   executionsDir: string,
   executionId: string,
-): Promise<DaemonLaunchCatalog | null> {
+): Promise<string | null> {
+  try {
+    return await readFile(catalogPath(executionsDir, executionId), 'utf8');
+  } catch (error) {
+    if (
+      typeof error === 'object' &&
+      error !== null &&
+      Reflect.get(error, 'code') === 'ENOENT'
+    )
+      return null;
+    throw error;
+  }
+}
+
+export async function unsettleDaemonLaunch(
+  executionsDir: string,
+  executionId: string,
+): Promise<() => Promise<void>> {
+  const file = catalogPath(executionsDir, executionId);
+  const before = await readLaunchText(executionsDir, executionId);
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(
+    file,
+    `${JSON.stringify({ version: 1, unsettled: true })}\n`,
+    { mode: 0o600 },
+  );
+  return () =>
+    before === null
+      ? rm(file, { force: true })
+      : writeFile(file, before, { mode: 0o600 });
+}
+
+async function readSavedLaunch(
+  executionsDir: string,
+  executionId: string,
+): Promise<object | null> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(
@@ -58,12 +86,39 @@ export async function readDaemonLaunchCatalog(
   } catch {
     return null;
   }
-  if (
-    typeof parsed !== 'object' ||
-    parsed === null ||
-    Reflect.get(parsed, 'version') !== 1
-  )
-    return null;
+  return typeof parsed === 'object' &&
+    parsed !== null &&
+    Reflect.get(parsed, 'version') === 1
+    ? parsed
+    : null;
+}
+
+export async function readDaemonLaunchStrictMcp(
+  executionsDir: string,
+  executionId: string,
+): Promise<boolean | null> {
+  const text = await readLaunchText(executionsDir, executionId).catch(() => '');
+  if (text === null) return false;
+  const saved = await readSavedLaunch(executionsDir, executionId);
+  return saved === null || Reflect.get(saved, 'unsettled') !== undefined
+    ? null
+    : Reflect.get(saved, 'claudeWorkerStrictMcp') === true;
+}
+
+export async function readDaemonLaunchListsAppTurns(
+  executionsDir: string,
+  executionId: string,
+): Promise<boolean> {
+  const saved = await readSavedLaunch(executionsDir, executionId);
+  return saved !== null && Reflect.get(saved, 'listsAppTurns') === true;
+}
+
+export async function readDaemonLaunchCatalog(
+  executionsDir: string,
+  executionId: string,
+): Promise<DaemonLaunchCatalog | null> {
+  const parsed = await readSavedLaunch(executionsDir, executionId);
+  if (parsed === null) return null;
   const catalog: unknown = Reflect.get(parsed, 'catalog');
   if (typeof catalog !== 'object' || catalog === null || Array.isArray(catalog))
     return null;
@@ -75,26 +130,29 @@ export async function readDaemonLaunchCatalog(
   return entries;
 }
 
-/** A control that starts a new execution keeps its source run's catalog. */
 export async function copyDaemonLaunchCatalog(
   executionsDir: string,
   fromExecutionId: string,
   toExecutionId: string,
 ): Promise<void> {
+  const strict = await readDaemonLaunchStrictMcp(
+    executionsDir,
+    fromExecutionId,
+  );
+  if (strict === null) {
+    await unsettleDaemonLaunch(executionsDir, toExecutionId);
+    return;
+  }
   await recordDaemonLaunchCatalog(
     executionsDir,
     toExecutionId,
     (await readDaemonLaunchCatalog(executionsDir, fromExecutionId)) ??
       undefined,
+    strict,
+    await readDaemonLaunchListsAppTurns(executionsDir, fromExecutionId),
   );
 }
 
-/**
- * Whether an agent step may run in the daemon without a Claude terminal
- * worker's strict fallback: only when its model resolves to Codex in the
- * launch's own catalog. A model-free step runs on Claude; a missing catalog
- * or a model it can't resolve proves nothing.
- */
 export function isCodexInLaunchCatalog(
   selection: Pick<DaemonPipelineModelSelection, 'model'>,
   catalog: DaemonLaunchCatalog | null,

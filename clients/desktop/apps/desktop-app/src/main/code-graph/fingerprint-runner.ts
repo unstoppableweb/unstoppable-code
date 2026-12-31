@@ -14,10 +14,6 @@ import {
   lowerSpawnedProcessPriority,
 } from '../lib/background-process';
 
-// The fingerprint host queue lives in `@canopy/code-graph/host`. This module
-// composes it for Electron main: utility-process fingerprint hosts with the
-// Git the app resolved, and the generation timeout preference.
-
 export type {
   CodeGraphFingerprintWorkerRequest,
   CodeGraphFingerprintWorkerResponse,

@@ -1,5 +1,6 @@
 import type { PersistedChatTab } from '@canopy/desktop-shared/types';
 import { isDeepStrictEqual } from 'node:util';
+import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
 import { enqueueChatTabMutation } from './chat-tab-mutation-queue';
 import { readChatTabsFile } from './chat-tabs-reader';
 import { writeChatTabsFile } from './chat-tabs';
@@ -50,17 +51,13 @@ function clearPersistedBannerFields(
   return updatedTab;
 }
 
-/**
- * Clears persisted recovery-banner state without relying on a live renderer.
- * The mutation queue prevents this metadata-only write from racing transcript
- * or renderer-driven chat-tab persistence.
- */
 export async function clearPersistedUsageLimitBanner(input: {
   projectId: string;
   worktreeId: string;
   chatId: string;
   expectedBannerState: PersistedUsageLimitBannerSnapshot;
 }): Promise<void> {
+  if (!isChatStateConstructionAdmitted()) return;
   await enqueueChatTabMutation(
     input.projectId,
     input.worktreeId,

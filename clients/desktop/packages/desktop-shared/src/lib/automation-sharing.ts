@@ -56,29 +56,6 @@ import {
 import { parsePipelineText } from '@canopy/pipeline-interop/parse-pipeline';
 import { stableStringify } from './stable-hash';
 
-/**
- * Desktop-side snapshot builder for CAN-1581 automation sharing.
- *
- * Converts a local {@link ScheduledActivity} into the portable
- * `SharedAutomationDocument` wire format, enforcing the redaction matrix at
- * the share boundary:
- *
- * - **Blocked** conditions include unavailable Agent references, execution-bound
- *   actions and invalid portable documents.
- * - **Stripped** fields are removed with an author-facing notice so the
- *   author can see exactly what will not travel (run-condition command,
- *   pipeline input values, machine bindings, model alias preferences, the
- *   approval mode, plan mode on App Advisor and Cowork prompts).
- * - Runtime state (`id`, `enabled`, timestamps, run history, failure counts)
- *   is silently omitted — it is inherent to snapshotting, not informative.
- *
- * The built document is re-validated through the protocol validator before
- * being returned, so this module can never emit a document the server would
- * reject and the validator's field rebuild acts as defense in depth against
- * fields leaking through the mapping.
- */
-
-/** Typed reasons a share is refused. Rendered via the messages map. */
 export const AUTOMATION_SHARE_BLOCK_REASONS = [
   'action_execution_bound',
   'document_invalid',
@@ -94,7 +71,6 @@ export const AUTOMATION_SHARE_BLOCK_REASONS = [
 export type AutomationShareBlockReason =
   (typeof AUTOMATION_SHARE_BLOCK_REASONS)[number];
 
-/** Typed notices for fields stripped from an otherwise shareable snapshot. */
 export const AUTOMATION_SHARE_NOTICES = [
   'workspace_binding_stripped',
   'run_condition_stripped',
@@ -118,11 +94,6 @@ export const AUTOMATION_SHARE_NOTICES = [
 
 export type AutomationShareNotice = (typeof AUTOMATION_SHARE_NOTICES)[number];
 
-/**
- * Soft warnings about an included run-condition command. Heuristic only: false
- * positives are acceptable and false negatives are expected. Declaration order
- * is display order, so `possible_secret` wins a collapsed single-line hint.
- */
 export const AUTOMATION_RUN_CONDITION_SHARE_WARNINGS = [
   'possible_secret',
   'local_file',
@@ -149,11 +120,8 @@ export const AUTOMATION_RUN_CONDITION_SHARE_WARNING_SHORT_LABELS: Record<
   local_file: 'References a local file',
 };
 
-// A token starts at the beginning of the command or after whitespace, a quote,
-// `=` or `(`. URL paths (`https://host/path`) never qualify.
 const TOKEN_START = String.raw`(?:^|[\s"'=(])`;
 const RUN_CONDITION_LOCAL_FILE_PATTERNS: readonly RegExp[] = [
-  // Absolute paths, except device files such as /dev/null.
   new RegExp(String.raw`${TOKEN_START}\/(?!dev\/)[\w.~-]`),
   new RegExp(String.raw`${TOKEN_START}(?:~|\.\.?|\$HOME|\$\{HOME\})\/`),
   /[^\s"'|;&()<>]\.(?:sh|py|js|mjs|ts|rb)(?=$|[\s"'|;&()<>])/,
@@ -174,11 +142,6 @@ function hasLongMixedToken(command: string): boolean {
   );
 }
 
-/**
- * Flag a run-condition command that likely embeds a secret or depends on a
- * file on the author's machine. Returns deduplicated warnings in declaration
- * order.
- */
 export function detectRunConditionShareWarnings(
   command: string,
 ): AutomationRunConditionShareWarning[] {
@@ -199,11 +162,6 @@ export function detectRunConditionShareWarnings(
   );
 }
 
-/**
- * Return the first If Command output variable name that the action's prompt
- * references as a `{{ NAME }}` token, or `null`. Pipeline actions carry no
- * prompt and always return `null`.
- */
 export function automationActionUsesIfCommandOutput(
   action: AutomationAction,
 ): string | null {
@@ -229,7 +187,6 @@ export function automationActionUsesIfCommandOutput(
   }
 }
 
-/** User-facing copy for each block reason, keyed for the share modal. */
 export const AUTOMATION_SHARE_BLOCK_MESSAGES: Record<
   AutomationShareBlockReason,
   string
@@ -254,7 +211,6 @@ export const AUTOMATION_SHARE_BLOCK_MESSAGES: Record<
     'This workflow uses a local-only or unavailable Agent. Choose a shared or organization Agent and a model before sharing.',
 };
 
-/** User-facing copy for each stripped-field notice. */
 export const AUTOMATION_SHARE_NOTICE_MESSAGES: Record<
   AutomationShareNotice,
   string
@@ -289,10 +245,8 @@ export const AUTOMATION_SHARE_NOTICE_MESSAGES: Record<
     'Plan mode stays on this machine. Recipients get a copy that runs without planning first.',
   shared_connection_writes_stripped:
     'The write actions this workflow may take on shared connections stay on this machine. Recipients choose their own, and until they do, scheduled runs can only read.',
-  // CAN-8019: a grant is bound to this automation and this account.
   artifact_republish_stripped:
     'The artifact this workflow keeps updated stays with you. Recipients choose their own artifact.',
-  // BOTS-15: the shared action has no botId, so a copy runs in the default Bot.
   bot_target_stripped: `The Bot this workflow runs in stays on this machine. Recipients' copies run in ${ORCHESTRATOR_LABEL}.`,
 };
 
@@ -303,45 +257,18 @@ export interface ResolvedAutomationPlugins {
 
 export interface BuildSharedAutomationDocumentOptions {
   resolvedAgent?: ResolvedAutomationAgent;
-  /** Container packages only: the matching Agent travels separately as `uses.agent`. */
   packagedAgentId?: string;
   sessionTargetKind?: AutomationSessionTargetKind;
   declaredTargetContexts?: TargetContext[];
-  /** Scopes from the exact parsed definition selected for publication. */
   pipelineResolution?: AutomationPipelineResolution;
-  /** Description authored in the share flow; empty string is allowed. */
   description: string;
-  /**
-   * Pre-resolved portable plugin refs for the action's local
-   * `pluginSelections`. Entries that cannot travel as references are named in
-   * `dropped`; packageable entries may instead travel in `capabilityPackage`.
-   * When omitted, local plugin selections are stripped with a notice; the
-   * deprecated portable `plugins` field is used only when there are none.
-   */
   resolvedPlugins?: ShareablePluginRef[] | ResolvedAutomationPlugins;
   curatedPipelineKey?: string;
   sharedPipelineInstallPin?: PipelineShareInstallPin;
   pipelineRawContent?: string;
   pipelineContentHash?: string;
   capabilityPackage?: PipelinePackageRef;
-  /**
-   * Pipelines the capability package carries as `automation_pipeline`
-   * resources, from the analysis summary's `packagedPipelines`. The caller
-   * passes only the entries that ship: the required ones plus the optional
-   * (name-matched) ones the author selected, and the same package must be
-   * passed as `capabilityPackage`. The `isActionPipeline` entry turns a user
-   * or project `worktree_pipeline` ref into `{ source: 'packaged', key:
-   * 'action' }` instead of an inline copy; the other entries become a prompt
-   * action's `pipelineDependencies`. Either makes the document version 5;
-   * without them the document keeps its older version.
-   */
   packagedPipelines?: PipelinePackagePackagedPipeline[];
-  /**
-   * Include the source's `ifCommand` as a v4 `runCondition`. Only the desktop
-   * share modal sets this, from a checkbox beside the command that the author
-   * can uncheck; every other caller (including agent shares) keeps the default
-   * and strips it.
-   */
   includeRunCondition?: boolean;
 }
 
@@ -354,10 +281,6 @@ export type BuildSharedAutomationDocumentResult =
   | {
       ok: false;
       reasons: AutomationShareBlockReason[];
-      /**
-       * Validator error text with `document_invalid`; the stale span or hash
-       * with `pipeline_dependencies_stale`.
-       */
       detail?: string;
     };
 
@@ -378,11 +301,6 @@ function isNonEmptyRecord(value: Record<string, unknown> | undefined): boolean {
   return value !== undefined && Object.keys(value).length > 0;
 }
 
-/**
- * Merge the local `model` / `modelConfig` / deprecated `thinking` fields into
- * the portable model config. Returns `undefined` when nothing is set so the
- * document omits the key entirely.
- */
 function buildSharedModelConfig(
   action: PromptAction,
   agent: ResolvedAutomationAgent | undefined,
@@ -405,7 +323,6 @@ function buildSharedModelConfig(
         contentHash: agent.contentHash,
       };
   }
-  // Session prompts never had the deprecated `thinking` field.
   const thinkingLevel =
     action.modelConfig?.thinkingLevel ??
     ('thinking' in action ? action.thinking : undefined);
@@ -414,8 +331,6 @@ function buildSharedModelConfig(
   }
   const speed: unknown = action.modelConfig?.speed;
   if (isCodexSpeed(speed)) {
-    // Share the exact speed; the legacy boolean is its derived projection
-    // (never `true` for Ultra fast).
     config.speed = speed;
     config.fastMode = speed === 'fast';
   } else if (action.modelConfig?.fastMode !== undefined) {
@@ -424,23 +339,12 @@ function buildSharedModelConfig(
   return Object.keys(config).length > 0 ? config : undefined;
 }
 
-/**
- * The portable model config of a prompt action with no Agent to carry, as a
- * shared Bot's chat routine sends it (CAN-9528).
- */
 export function sharedPromptModelConfig(
   action: PromptAction,
 ): SharedAutomationModelConfig | undefined {
   return buildSharedModelConfig(action, undefined, false);
 }
 
-/**
- * Resolve the portable plugin list for a prompt action. Local
- * `pluginSelections` are only representable through the caller-supplied
- * resolution (the share flow runs the shareable-ref resolver); when
- * selections that do not resolve to portable references are named in a
- * notice rather than silently disappearing.
- */
 function resolveSharedPlugins(
   action: PromptAction,
   resolvedPlugins: ShareablePluginRef[] | ResolvedAutomationPlugins | undefined,
@@ -581,14 +485,6 @@ function rangesOverlap(
   );
 }
 
-/**
- * Turn the shipped non-action packaged pipelines into a prompt action's
- * `pipelineDependencies`. Spans are checked against the canonical prompt the
- * document carries; a span that no longer matches means the prompt changed
- * after analysis, so the share is refused rather than shifted. A span inside
- * a configured prompt reference's display text is left out: the reference
- * names a file or plugin, so the installer must not rewrite it.
- */
 function buildSharedPipelineDependencies(
   prompt: string,
   promptReferences: readonly ConfiguredPromptReference[] | undefined,
@@ -627,16 +523,6 @@ function buildSharedPipelineDependencies(
   return { ok: true, dependencies };
 }
 
-/**
- * The parts of a local automation its shared copy is built from, as a stable
- * string (CAN-8242). Main hashes it when a share lands and keeps the hash with
- * the share link; the share panel hashes the automation it shows and says
- * "Changes not published" when the two differ. The shared document itself
- * can't be compared: it embeds the package committed at share time and the
- * cloud canonicalizes it. Run state, timestamps, the share link and the action
- * fields a share never carries (see {@link LOCAL_ONLY_ACTION_FIELDS}) stay
- * out, so an edit to those doesn't read as unpublished.
- */
 export function automationShareContentKey(
   activity: Pick<
     ScheduledActivity,
@@ -649,19 +535,11 @@ export function automationShareContentKey(
     name: activity.name.trim(),
     schedule: activity.schedule,
     action,
-    // The share dialog decides whether the run condition travels, so an edit
-    // to it may change the shared copy.
     ifCommand: activity.ifCommand?.trim() ?? '',
     targetRequirement: activity.targetRequirement ?? null,
   });
 }
 
-/**
- * Action fields {@link buildSharedAutomationDocument} never puts in the shared
- * document: the approval mode and connection writes each person chooses for
- * their own runs, and this machine's workspace, worktree, chat, sidebar and
- * attachment bindings (its stripped-field notices name each one).
- */
 const LOCAL_ONLY_ACTION_FIELDS = [
   'approvalMode',
   'sharedConnectionWrites',
@@ -679,15 +557,6 @@ const LOCAL_ONLY_ACTION_FIELDS = [
   'usageResumeInterruption',
 ] as const;
 
-/**
- * Build the portable share snapshot for a local automation.
- *
- * Returns `{ ok: true, document, notices }` when every field either travels
- * or strips cleanly, or `{ ok: false, reasons }` with every applicable typed
- * block reason (the modal lists them all at once rather than one per
- * attempt). Machine-bound action types short-circuit with their single
- * reason since no other field of such an action is meaningful to report.
- */
 export function buildSharedAutomationDocument(
   activity: ScheduledActivity,
   options: BuildSharedAutomationDocumentOptions,
@@ -705,9 +574,6 @@ export function buildSharedAutomationDocument(
   if (action.type === 'pipeline_execution_resume') {
     return { ok: false, reasons: ['action_execution_bound'] };
   }
-  // An installed copy re-shares its installed package by reference, which
-  // carries no prompt spans for the pipelines in it: recipients would get
-  // this machine's pipeline IDs in the prompt and never install them.
   if ((activity.installedFrom?.pipelineDependencies?.length ?? 0) > 0) {
     return { ok: false, reasons: ['installed_pipeline_dependencies'] };
   }
@@ -773,7 +639,6 @@ export function buildSharedAutomationDocument(
       return { ok: false, reasons: ['local_agent_unavailable'] };
     }
     if (packagedAgent) notices.push('local_agent_model_stripped');
-    // The shared action has no botId (BOTS-15): a custom Bot stays behind.
     if (
       action.type === 'app_advisor_prompt' &&
       action.botId !== undefined &&
@@ -785,20 +650,12 @@ export function buildSharedAutomationDocument(
     if (plugins.stripped) {
       notices.push('local_plugins_stripped');
     }
-    // The approval mode never travels, whichever one it is: a recipient's
-    // copy follows their own default instead of a mode someone else picked.
     if (action.approvalMode !== undefined) {
       notices.push('approval_mode_stripped');
     }
-    // The writes a scheduled run may take never travel (CAN-6252): each
-    // person chooses what their own runs may change.
     if (action.sharedConnectionWrites !== undefined) {
       notices.push('shared_connection_writes_stripped');
     }
-    // Only the worktree_prompt wire shape has a planMode field, so a
-    // plan-only App Advisor or Cowork prompt reaches recipients as one that
-    // acts. The notice tells the publisher; carrying it for recipients needs
-    // planMode on those two wire shapes in a new document version.
     if (
       (action.type === 'app_advisor_prompt' ||
         action.type === 'standalone_prompt' ||
@@ -911,14 +768,10 @@ export function buildSharedAutomationDocument(
       };
     }
   } else {
-    // Local project and task ids never travel; a destination with no project
-    // has none to strip.
     if (action.target?.kind !== 'global')
       notices.push('workspace_binding_stripped');
     const pipelineRef = buildSharedPipelineRef(action, options);
     if (pipelineRef.ref.source === 'packaged') {
-      // The analysis packaged one exact pipeline; a different key or newer
-      // local bytes mean the package no longer matches what is shared.
       if (pipelineRef.ref.key !== SHARED_AUTOMATION_ACTION_PIPELINE_KEY) {
         return {
           ok: false,
@@ -947,8 +800,6 @@ export function buildSharedAutomationDocument(
     if (isNonEmptyRecord(action.pluginCollectionPreferences)) {
       notices.push('plugin_collection_preferences_stripped');
     }
-    // A converted chat automation's allowed writes (CAN-6252) aren't an
-    // input a recipient supplies: they choose their own.
     const allInputKeys = Object.keys(action.inputs ?? {});
     const inputKeys = allInputKeys
       .filter((key) => key !== SHARED_CONNECTION_WRITES_INPUT)
@@ -993,8 +844,6 @@ export function buildSharedAutomationDocument(
   if (hasRunCondition && !includesRunCondition) {
     notices.push('run_condition_stripped');
   }
-  // CAN-8019: the republish grant never travels; the document is built
-  // field by field, so this only tells the sharer.
   if (activity.artifactRepublish !== undefined)
     notices.push('artifact_republish_stripped');
 
@@ -1059,8 +908,6 @@ export function buildSharedAutomationDocument(
   const sharesPipelineDestination =
     sharedAction.type === 'worktree_pipeline' &&
     sharedAction.target.kind !== 'workspace';
-  // Only documents that carry packaged pipelines need version 5, so an
-  // automation without them still reaches recipients on older clients.
   const usesPackagedPipelines =
     sharedAction.type === 'worktree_pipeline'
       ? sharedAction.pipeline.source === 'packaged'

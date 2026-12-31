@@ -13,23 +13,8 @@ import {
   runCodeGraphMigrations,
 } from './migrations';
 
-/**
- * The cross-process writer lease for one worktree graph database. Every
- * process that writes a worktree `graph.db` (the build host for builds, seeds,
- * summary repairs, derived analysis and the end-of-build fingerprint; the CLI
- * for builds, snapshot imports and schema migrations) holds this lease for the
- * whole write, so one writer owns the database at a time.
- *
- * The lease is a reserved lock on a sidecar SQLite file beside the graph. The
- * operating system drops the lock when its process exits, so a crashed holder
- * never leaves a stale lease behind. The sidecar is never written or deleted:
- * replacing it while it is held would let a second process lock the new file.
- * Immutable published base generations and private staging databases have a
- * single writer by construction and take no lease.
- */
 export interface CodeGraphWriterLease {
   readonly dbPath: string;
-  /** Ends the lease. Safe to call more than once. */
   release(): void;
 }
 
@@ -44,16 +29,9 @@ export class CodeGraphWriterLeaseBusyError extends Error {
 }
 
 export interface AcquireCodeGraphWriterLeaseOptions {
-  /** How long to wait for another holder; unbounded when omitted. */
   waitMs?: number;
   signal?: AbortSignal;
-  /** Called once, when the lease is not immediately available. */
   onWait?: () => void;
-  /**
-   * Called before the lease is acquired, so before anything is written; a
-   * throw refuses the write. A host passes its storage ownership admission
-   * here (CAN-6985); graph hosts that own the store pass none.
-   */
   admit?: () => void;
 }
 
@@ -99,26 +77,6 @@ function leaseFor(
   };
 }
 
-/** Takes the lease if no other connection holds it; null when one does. */
-export function tryAcquireCodeGraphWriterLease(
-  dbPath: string,
-): CodeGraphWriterLease | null {
-  const connection = openLeaseConnection(dbPath);
-  try {
-    if (lockOrNull(connection)) return leaseFor(dbPath, connection);
-  } catch (error) {
-    connection.close();
-    throw error;
-  }
-  connection.close();
-  return null;
-}
-
-/**
- * Waits for the lease, polling with backoff. Rejects with
- * {@link CodeGraphWriterLeaseBusyError} when `waitMs` runs out, or with the
- * signal's reason when it aborts.
- */
 export async function acquireCodeGraphWriterLease(
   dbPath: string,
   options: AcquireCodeGraphWriterLeaseOptions = {},
@@ -152,7 +110,6 @@ export async function acquireCodeGraphWriterLease(
   }
 }
 
-/** Runs `fn` while holding the lease, releasing it however `fn` settles. */
 export async function withCodeGraphWriterLease<T>(
   dbPath: string,
   fn: () => Promise<T> | T,
@@ -166,12 +123,6 @@ export async function withCodeGraphWriterLease<T>(
   }
 }
 
-/**
- * Whether opening the graph for reads would write it: it is missing, not yet
- * in WAL mode, or behind the current schema. A newer schema is refused here,
- * as the migrations would refuse it, because a reader may open the graph
- * without running them.
- */
 function openingWouldWrite(dbPath: string): boolean {
   if (!existsSync(dbPath)) return true;
   const db = new DatabaseSync(dbPath, {
@@ -207,12 +158,6 @@ function openingWouldWrite(dbPath: string): boolean {
   }
 }
 
-/**
- * Prepares a worktree graph for a reader that opens it with the engine or a
- * plain connection: when opening would create, convert or migrate it, that
- * write runs here under the writer lease. A current graph is left alone, so
- * readers never wait for a build that holds the lease.
- */
 export async function ensureCodeGraphDatabaseCurrent(
   dbPath: string,
   options?: AcquireCodeGraphWriterLeaseOptions,

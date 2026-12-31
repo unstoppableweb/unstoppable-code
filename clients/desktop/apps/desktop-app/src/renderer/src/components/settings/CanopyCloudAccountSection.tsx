@@ -30,65 +30,13 @@ import {
 import { SettingsGroup, SettingsRow } from './SettingsLayout';
 
 export interface CanopyCloudAccountSectionProps {
-  /**
-   * Notifies the host whenever the authoritative connection state changes.
-   * The first notification is sent after the initial account load resolves,
-   * so hosts can keep controls safely disabled without showing disconnected
-   * copy during the loading state.
-   * The connection signal is mode-independent and remains true when a saved
-   * OAuth credential exists while the user is viewing the API-key editor.
-   */
   onConnectedChange?: (connected: boolean) => void;
-  /**
-   * `row` (the default) names the cloud account with its mark and status,
-   * for Accounts and Privacy. `switch-account` is the Account page's last
-   * Profile row: the email above already says who is signed in, so while
-   * connected it reads "Switch account" with Change account alone (signing
-   * out is in the account menu), and otherwise "Sign in". A guest, an ended
-   * sign-in, or a host that reports signed out (`signInNeeded`) also reads
-   * "Sign in": the page has no email to show then.
-   */
   presentation?: 'row' | 'switch-account';
-  /**
-   * The host's account pages could not use this computer's sign-in (the
-   * server answered signed out), so the Switch account row asks to sign in.
-   */
   signInNeeded?: boolean;
-  /**
-   * With `switch-account`, under the Account page's profile header: one
-   * "Switch account" button while signed in and idle, and the full row in a
-   * box of its own as soon as it has something to say or ask (waiting for
-   * the browser, an error, an API key, a sign-in that ended).
-   */
   underProfile?: boolean;
-  /**
-   * With `switch-account`, where this row is the whole page (the Account
-   * page, signed out): nobody is signed in and nothing else is going on, so
-   * the sign-in is the page's centered state (art, what signing in gives,
-   * Sign in and the API key fallback) instead of a row named "Not signed
-   * in". Waiting for the browser and a failed sign-in stay in that state.
-   * Anything it has no room for (an API key, a guest, an ended sign-in,
-   * storage that needs repair) is the row, in its box.
-   */
   standalone?: boolean;
 }
 
-/**
- * The cloud account as one settings row, for a `SettingsGroup` on Settings →
- * Accounts and Privacy: mark, name, and status dot as the label, the account
- * state as the hint, and every action as a capsule in the row's control: the
- * sign-in actions, and the switch between browser sign-in and an API key.
- * The API-key field sits under the row while that mode is active.
- *
- * The mode switch is a quiet (ghost) capsule, not a peer of the sign-in
- * action: on a surface whose whole job is one decision, presenting the manual
- * fallback with equal weight split the user's attention between the method
- * and the action.
- *
- * The blocking sign-in splash and the cloud-connect modal do not render this
- * row: they share `components/auth/CloudAuthPanel`, which is built for a
- * single conversion decision rather than for sitting among account rows.
- */
 export function CanopyCloudAccountSection({
   onConnectedChange,
   presentation = 'row',
@@ -135,9 +83,6 @@ export function CanopyCloudAccountSection({
   const previousUnreadableRef = useRef(accountUnreadable);
   const guestAccount = isGuestAccount(auth.account);
 
-  // After a successful reset the tile swaps from the recovery notice back to
-  // the OAuth pane; put focus on the login CTA the user is now expected to
-  // press instead of leaving it on the removed button's former position.
   useLayoutEffect(() => {
     const wasUnreadable = previousUnreadableRef.current;
     previousUnreadableRef.current = accountUnreadable;
@@ -167,8 +112,6 @@ export function CanopyCloudAccountSection({
     }
   }, [oauthPending]);
 
-  // Session replay blocks the account's name and email, not the copy around
-  // them.
   const signedInAs: ReactNode = accountInfo ? (
     <>
       Signed in as{' '}
@@ -177,14 +120,12 @@ export function CanopyCloudAccountSection({
     </>
   ) : null;
 
-  // The row's one status line: what the account is doing right now.
   let statusLine: ReactNode = null;
   if (loading) {
     statusLine = <>Checking {cloudName} account&hellip;</>;
   } else if (!accountUnreadable && mode === 'oauth') {
     let oauthStatus: ReactNode;
     if (oauthPending) {
-      // The button already says it is waiting: this line says what to do.
       oauthStatus = 'Finish logging in from your browser.';
     } else if (disconnecting) {
       oauthStatus = <>Disconnecting&hellip;</>;
@@ -227,15 +168,11 @@ export function CanopyCloudAccountSection({
 
   const switchAccount = presentation === 'switch-account';
   const connected = oauthConnected || apiKeyConnected;
-  // A guest or an ended sign-in is connected on this computer but has no
-  // account for the page to show, so the Switch account row asks to sign in.
   const sessionEnded =
     connected &&
     !guestAccount &&
     (auth.account?.sessionExpired === true || signInNeeded);
   const signedIn = connected && !guestAccount && !sessionEnded;
-  // Switch account: the row says what it does, not who is signed in (the
-  // Email row above does), until something needs saying.
   const switchAccountIdle =
     switchAccount &&
     !loading &&
@@ -246,10 +183,6 @@ export function CanopyCloudAccountSection({
     !errorMessage;
   let switchAccountHint: ReactNode = null;
   if (switchAccountIdle && guestAccount) {
-    // A guest credential never counts as connected (neither OAuth nor an API
-    // key), so the guest line does not wait for `connected`.
-    // Says where the work is now and what logging in adds; a guest's work
-    // comes with them when they log in, so nothing is at risk.
     switchAccountHint =
       'Your work stays on this computer. Log in to sync it and share it with your team.';
   } else if (switchAccountIdle && connected) {
@@ -261,10 +194,8 @@ export function CanopyCloudAccountSection({
     signedIn ? (
       'Switch account'
     ) : sessionEnded ? (
-      // The row's button already says Sign in: the title says what happened.
       'Your login ended'
     ) : (
-      // A guest and no account at all look the same to the person.
       'Not logged in'
     )
   ) : (
@@ -336,9 +267,6 @@ export function CanopyCloudAccountSection({
                   </Button>
                 ) : (
                   <>
-                    {/* Signing in is all this page offers while signed out,
-                        so it is the one primary button; the API key is the
-                        secondary way in (Daniil, 2026-11-26). */}
                     <Button
                       size="compact"
                       ref={oauthLoginRef}
@@ -377,10 +305,6 @@ export function CanopyCloudAccountSection({
         control={
           oauthActive ? (
             <>
-              {/* A manual key overwrites the guest credential without a
-                  guest-link ticket, so it cannot preserve guest work. Keep the
-                  fallback hidden until that destructive transition has
-                  confirmation and recovery semantics. */}
               {!guestAccount && !(switchAccount && oauthConnected) && (
                 <Button
                   size="compact"
@@ -403,8 +327,6 @@ export function CanopyCloudAccountSection({
                   Cancel
                 </Button>
               )}
-              {/* Disconnect is the quieter account action beside the main
-                  "Change account". */}
               {oauthConnected && !oauthPending && !switchAccount && (
                 <Button
                   size="compact"
@@ -436,7 +358,6 @@ export function CanopyCloudAccountSection({
               </Button>
             </>
           ) : apiKeyActive ? (
-            // API-key mode connects through its field under the row.
             <Button
               size="compact"
               variant="secondary"
@@ -455,9 +376,6 @@ export function CanopyCloudAccountSection({
           onRetry={(): void => void auth.retrySecureStorage()}
         />
 
-        {/* Recovery replaces both sign-in panes. Saving a new credential next
-            to an entry this build cannot decrypt would leave the user in the
-            same state, so the reset has to come first. */}
         {!loading && accountUnreadable && (
           <div data-testid="settings-account-canopy-cloud-recovery">
             <CloudAccountRecoveryNotice
@@ -490,6 +408,5 @@ export function CanopyCloudAccountSection({
         <SettingsGroup>{row}</SettingsGroup>
       </div>
     );
-  // On its own page the row is its own box; in a caller's group it is a row.
   return standalone ? <SettingsGroup>{row}</SettingsGroup> : row;
 }

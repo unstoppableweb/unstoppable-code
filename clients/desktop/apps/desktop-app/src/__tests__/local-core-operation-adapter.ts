@@ -12,16 +12,8 @@ import {
 } from '@canopy/core-runtime/node/pipeline/store';
 import type { CoreOperationAdapter } from '../main/canopy-runtime/core-operation-adapter';
 
-/*
- * Test-only (CAN-9905): the daemon owns the operation ledger on every
- * platform, so production Electron main never opens one. Jest has no daemon,
- * so suites that build the desktop runtime use this SQLite-backed ledger
- * under the isolated data directory instead.
- */
-
 async function assertLedgerWritable(ledgerFile: string): Promise<void> {
   try {
-    // The owner record sits under the data root, beside operations/.
     await assertRowWritable(
       dirname(dirname(ledgerFile)),
       'operation_ledger',

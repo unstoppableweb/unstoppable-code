@@ -33,13 +33,9 @@ interface PipelineStepRowProps {
   iteration: number;
   source: SelectedStepSource;
   onViewWorker?: (workerId: string) => void;
-  /** Read-only archived source; the expanded detail reads its archive log. */
   archivedSource?: ArchivedPipelineSource;
-  /** The detail's visibility gate for live log interests. */
   logsEnabled?: boolean;
-  /** Aggregate cost for this agent step, including all retry attempts. */
   costAmount?: string;
-  /** Personal or organization owner of the run, for the billing line. */
   ownerKind?: PipelineStepBillingOwnerKind;
 }
 
@@ -50,15 +46,6 @@ function hasTimingData(
   return startedAt !== undefined || completedAt !== undefined;
 }
 
-/**
- * One row in the GitHub-Actions-style job-view step accordion. Collapsed by
- * default unless the step is running (`isStepDefaultExpanded`); a user click
- * toggles and overrides the default. When expanded, the row renders its own
- * `PipelineStepDetail` so collapsed rows allocate no detail element and the
- * memoized row only re-renders when its own stable data props change. The
- * expanded detail subscribes to the streaming output buffer itself, so buffer
- * ticks do not re-render this row.
- */
 function PipelineStepRowComponent({
   stepDef,
   stepResult,
@@ -81,8 +68,6 @@ function PipelineStepRowComponent({
     attempt,
     iteration,
   });
-  // A panel keeps the user's own expand/collapse choice across remounts;
-  // without one, running steps expand by default.
   const retainedExpanded = useRetainedSessionValue(
     (session) => session.stepExpanded[sessionKey],
   );

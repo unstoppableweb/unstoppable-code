@@ -1,103 +1,3 @@
-// GitHub REST surface for the shared UI-automation mock server (WP-MOCK-GITHUB,
-// per Doc 8 `08-github-api-mocking-options.md`).
-//
-// The Canopy desktop app's real GitHub API traffic (Channel B in Doc 8) runs
-// through Octokit at `github-client.ts` and `github-permissions.ts`. Under an
-// E2E build those constructors honor `CANOPY_GITHUB_API_BASE_URL` (the literal
-// `if (__CANOPY_E2E__)` seam) and point here. This module answers the
-// GitHub-REST-compatible routes the app actually calls so the auto-firing PR
-// poller and the Settings permissions probe render deterministic state with no
-// live GitHub.
-//
-// The shared server (see ../start.mjs) runs ONCE for the whole Playwright suite
-// (Doc 4 §0) under `--workers=2`, so every response is keyed off the request's
-// Authorization token (Bearer or Octokit's classic-PAT `token` scheme: the mock
-// GH token a test registers its scenario under) to keep concurrent tests from
-// colliding. An unregistered key resolves to the benign default scenario, which
-// behaves as "no PR / empty" so untouched surfaces stay inert.
-//
-// Scenario slice shape (`scenario.github`), all optional:
-//   {
-//     // One of the named presets below, applied when the explicit fields are
-//     // absent. Defaults to 'no-pr'.
-//     variant?: 'open-pr' | 'merged' | 'checks-failing' | 'no-pr',
-//     // Explicit overrides (take precedence over `variant`):
-//     pulls?:      object[],                 // GET .../pulls   + GET .../pulls/:n
-//     checkRuns?:  object[],                 // GET .../commits/:sha/check-runs
-//     reviews?:    object[],                 // GET .../pulls/:n/reviews
-//     comments?:   object[],                 // GET .../pulls/:n/comments (review comments)
-//     issueComments?: object[],              // GET .../issues/:n/comments
-//     user?:       object,                   // GET /user
-//     userScopes?: string,                   // x-oauth-scopes header for GET /user
-//     repos?:      object[],                 // GET /user/repos
-//     workflowRuns?: {                       // GET .../actions/runs/:id
-//       'owner/repo/runId': {
-//         status: string,
-//         conclusion: string | null,
-//         run_attempt: number,
-//         html_url: string,
-//         name?: string,
-//         run_number?: number,
-//         responseStatus?: number,            // HTTP status, defaults to 200
-//         responseHeaders?: object,           // ETag/rate/poll headers
-//         responseDelayMs?: number,            // deterministic in-flight test
-//       }
-//     },
-//     workflowJobs?: {                       // GET .../actions/jobs/:id
-//       'owner/repo/jobId': { id, run_id, run_url, ... }
-//     },
-//     workflowRunJobs?: {                    // GET .../runs/:id/attempts/:n/jobs
-//       'owner/repo/runId/attempt': {
-//         jobs: object[],
-//         total_count?: number,
-//         responseStatus?: number,
-//         responseHeaders?: object,
-//       }
-//     },
-//     repositoryContents?: {                 // GET /repos/:owner/:repo/contents/:path?ref=
-//       'owner/repo/path@ref': {
-//         content: string,                    // raw file text; served base64
-//         responseStatus?: number,
-//         responseHeaders?: object,
-//       }
-//     },
-//     commits?: {                            // GET /repos/:owner/:repo/commits/:sha
-//       'owner/repo/sha': {
-//         sha?: string,
-//         responseStatus?: number,
-//         responseHeaders?: object,
-//       }
-//     },
-//     mergeQueue?: {                         // POST /graphql pull-request fields
-//       enabled: boolean,                     //   isMergeQueueEnabled
-//       inQueue?: boolean,                    //   isInMergeQueue
-//       position?: number,                    //   mergeQueueEntry.position
-//       state?: string,                       //   mergeQueueEntry.state
-//     },
-//     graphqlPullRequests?: {                 // POST /graphql, keyed by PR number
-//       '101': { isMergeQueueEnabled?: boolean, isInMergeQueue?: boolean,
-//                mergeQueueEntry?: object | null, reviewThreads?: object }
-//     },                                      // defaults: empty threads, false flags
-//     mergeRequests?: object[],                // populated by PUT .../pulls/:n/merge
-//     workflowRunRequests?: object[],          // populated by this mock
-//     workflowRunJobRequests?: object[],       // populated by this mock
-//     contentsRequests?: object[],             // populated by this mock
-//     issues?: {                             // GET /repos/:owner/:repo/issues/:n
-//       'owner/repo/number': { title, state, html_url, updated_at, ...,
-//         responseStatus?: number, responseHeaders?: object }
-//     },                                      // unlisted: 404
-//     repositories?: {                       // GET /repos/:owner/:repo, merged
-//       'owner/repo': { description, html_url, private, archived, ... }
-//     },                                      // over the merge-capability body
-//   }
-//
-// Reference preview reads (issues and configured repositories) record
-// `githubIssue:<owner>/<repo>/<n>` or `githubRepository:<owner>/<repo>`
-// scenario activity on arrival. `POST /__mock/github/reference-holds/:key`
-// with `{ held: true }` makes that key's reference reads wait until
-// `{ held: false }` releases them; `GET` on the same path reports
-// `{ held, waiting }`, so a spec can observe an in-flight read without timing.
-
 import { randomBytes } from 'node:crypto';
 import {
   getScenario,
@@ -106,15 +6,8 @@ import {
   recordScenarioActivity,
 } from '../control-plane.mjs';
 
-// ── GitHub App device flow (Copilot sign-in) ───────────────────────────────
-//
-// Per-flow state lives in these maps keyed by device code, never in the
-// frozen default scenario. The access token issued on approval is the
-// scenario `key` the test chose (`ghu_e2e_<login>`), so later `GET /user`
-// calls resolve the same scenario and the fake Copilot CLI can derive the
-// login from the token without any shared state.
-const deviceFlows = new Map(); // deviceCode -> { userCode, status, key }
-const deviceFlowsByUserCode = new Map(); // userCode -> deviceCode
+const deviceFlows = new Map();
+const deviceFlowsByUserCode = new Map();
 const externalOpens = [];
 
 function userCode() {
@@ -145,11 +38,8 @@ function grantFor(key) {
   };
 }
 
-// Opt-in rotation controls leave the default device-flow fixture stateless.
-// Retirement happens on arrival, so killing a held response models I1b rather
-// than pretending GitHub undid the rotation when the client disappeared.
-const refreshControls = new Map(); // scenario key -> rotation state
-const refreshTokens = new Map(); // issued refresh token -> rotation state
+const refreshControls = new Map();
+const refreshTokens = new Map();
 
 async function handleRefreshControl(request, response, url) {
   const match = /^\/__mock\/github\/refresh\/(.+)$/.exec(url.pathname);
@@ -353,10 +243,6 @@ async function handleDeviceFlow(request, response, url) {
   return false;
 }
 
-// Opt-in key for specs that relaunch Electron after storing a PAT. macOS
-// safeStorage keeps the credential opaque to the Node-side test driver, so
-// those specs cannot reliably register under the exact Authorization value.
-// The fallback is inert unless a test explicitly registers this key.
 export const GITHUB_FALLBACK_SCENARIO_KEY = '__github-rest-fallback__';
 
 const DEFAULT_USER = Object.freeze({
@@ -369,8 +255,6 @@ const DEFAULT_USER = Object.freeze({
 });
 
 const DEFAULT_USER_SCOPES = 'repo, read:org, workflow';
-
-// ── Canned PR/check/review building blocks ──────────────────────────────────
 
 function actor(login) {
   return {
@@ -503,8 +387,6 @@ function approvedReview() {
   };
 }
 
-// ── Scenario resolution ─────────────────────────────────────────────────────
-
 function resolveGithubSlice(request) {
   const key = keyFromBearer(request);
   const scenario = getScenario(key);
@@ -513,8 +395,6 @@ function resolveGithubSlice(request) {
   );
 }
 
-// Resolve the PR list for a repo from the slice (explicit `pulls` win, else the
-// named variant). Returns `[]` for the default / no-pr cases.
 function resolvePulls(slice, owner, repo) {
   if (Array.isArray(slice.pulls)) {
     return slice.pulls;
@@ -533,7 +413,6 @@ function resolvePulls(slice, owner, repo) {
 
 function pullBelongsToRepository(pr, owner, repo) {
   const repository = pr.base?.repo?.full_name;
-  // Older fixtures omit base.repo and are scoped by their requested route.
   return (
     !repository || repository.toLowerCase() === `${owner}/${repo}`.toLowerCase()
   );
@@ -568,8 +447,6 @@ function resolveReviews(slice) {
   }
 }
 
-// GraphQL `pullRequest` fields the PR status poller reads: merge queue state
-// plus an empty, fully resolved review-thread page.
 function graphqlPullRequest(slice, overrides = {}) {
   const queue = slice.mergeQueue ?? { enabled: false };
   const inQueue = queue.inQueue === true;
@@ -596,11 +473,6 @@ function identifiedPull(slice, owner, repo, number) {
   );
 }
 
-// One pull request's lifecycle read by number: the watcher's
-// `WATCHED_PULL_REQUEST_QUERY` or the shared `PULL_REQUEST_STATUS_QUERY`. Both
-// read the head commit; the PR status poller's query and the read model's
-// continuation pages do not, and the branch sweep and list queries read
-// `pullRequests` connections.
 function isWatchedPullRequestQuery(query) {
   return (
     typeof query === 'string' &&
@@ -609,8 +481,6 @@ function isWatchedPullRequestQuery(query) {
   );
 }
 
-// Older merge queue timeline pages (`PULL_REQUEST_QUEUE_HISTORY_QUERY`): a
-// `before:` timeline page without the lifecycle fields.
 function isQueueHistoryQuery(query) {
   return (
     typeof query === 'string' &&
@@ -646,8 +516,6 @@ function queueTimelineNode(event) {
       };
 }
 
-// GitHub's `last: pageSize, before:` semantics: `filteredCount` counts the
-// items before the cursor, and `startCursor` names the first returned item.
 function queueEventsConnection(timeline, end, pageSize) {
   const start = Math.max(0, end - pageSize);
   return {
@@ -660,10 +528,6 @@ function queueEventsConnection(timeline, end, pageSize) {
   };
 }
 
-/**
- * The `queueEvents` field for one read: `{ omit }`, `{ value }`, and any
- * field errors. `before` is undefined for the newest window.
- */
 function queueEventsField(config, before, pageSize) {
   if (config.queueTimelineOmit === true) return { omit: true, errors: [] };
   if (Array.isArray(config.queueTimelineErrors)) {
@@ -700,8 +564,6 @@ function queueEventsField(config, before, pageSize) {
 
 const WATCHED_PULL_REQUEST_TERMINAL_AT = '2026-07-20T00:05:00Z';
 
-// The shared status query's projection fields (`PULL_REQUEST_FIELDS`), so the
-// read model's canonical detail is complete: no threads, comments or checks.
 function statusProjectionFields(number) {
   return {
     number,
@@ -719,8 +581,6 @@ function statusProjectionFields(number) {
   };
 }
 
-// A GitHub-shaped `pullRequest` node whose lifecycle fields agree with `state`
-// unless the configured fields override them.
 function watchedPullRequestNode(owner, repo, number, fields, query) {
   const state = fields.state ?? 'OPEN';
   const merged = state === 'MERGED';
@@ -743,10 +603,6 @@ function watchedPullRequestNode(owner, repo, number, fields, query) {
   };
 }
 
-/**
- * Response for one watcher PR read. Unconfigured PRs answer as GitHub does for
- * a missing number: `pullRequest: null` plus a NOT_FOUND error, with HTTP 200.
- */
 function watchedPullRequestResponse(slice, variables, query) {
   const owner = String(variables?.owner ?? '');
   const repo = String(variables?.name ?? '');
@@ -816,10 +672,6 @@ function watchedPullRequestResponse(slice, variables, query) {
   };
 }
 
-/**
- * Response for one older-timeline page read. Unconfigured or missing PRs
- * answer like the watcher read; the lifecycle fields are never included.
- */
 function queueHistoryResponse(slice, variables, query) {
   const owner = String(variables?.owner ?? '');
   const repo = String(variables?.name ?? '');
@@ -880,9 +732,7 @@ async function respondConfigured(response, configured) {
   );
 }
 
-// ── Reference preview reads ────────────────────────────────────────────────
-
-const referenceHolds = new Map(); // key -> Set of release callbacks
+const referenceHolds = new Map();
 
 function waitWhileHeld(key) {
   const waiters = key ? referenceHolds.get(key) : undefined;
@@ -922,7 +772,6 @@ async function handleReferenceHoldControl(request, response, url) {
   return true;
 }
 
-/** Answers once the key's hold lifts; a client that gave up gets nothing. */
 async function respondReference(request, response, activity, configured) {
   const key = keyFromBearer(request);
   recordScenarioActivity(key, activity);
@@ -935,8 +784,6 @@ async function respondReference(request, response, activity, configured) {
   const { responseStatus = 200, responseHeaders = {}, ...body } = configured;
   jsonResponse(response, responseStatus, body, responseHeaders);
 }
-
-// ── HTTP helpers ────────────────────────────────────────────────────────────
 
 function jsonResponse(response, status, body, extraHeaders) {
   response.writeHead(status, {
@@ -966,17 +813,6 @@ function workflowRunResponse(slice, owner, repo, runId, attempt) {
   return { key, responseStatus, responseHeaders, responseDelayMs, body };
 }
 
-// ── Router ──────────────────────────────────────────────────────────────────
-
-/**
- * Handle a GitHub REST request. Returns `true` if the request matched a GitHub
- * route (and a response was written), `false` otherwise.
- *
- * @param {import('node:http').IncomingMessage} request
- * @param {import('node:http').ServerResponse} response
- * @param {URL} url
- * @returns {boolean}
- */
 export async function handleGithubRequest(request, response, url) {
   const { pathname } = url;
   const method = request.method;
@@ -989,9 +825,6 @@ export async function handleGithubRequest(request, response, url) {
     return true;
   }
 
-  // POST /graphql — the PR status poller's review-thread + merge queue query.
-  // Answers only Octokit requests (Linear shares the path) and only when the
-  // scenario opts in with `mergeQueue`, `graphqlPullRequests`, or watcher `pullRequests`.
   if (
     method === 'POST' &&
     pathname === '/graphql' &&
@@ -999,8 +832,6 @@ export async function handleGithubRequest(request, response, url) {
   ) {
     const slice = resolveGithubSlice(request);
     const body = (await readJsonBody(request)) ?? {};
-    // Match only this operation; viewer and reconcile ISSUE searches retain
-    // their own routing and response shapes.
     if (/\bquery\s+PrPickerSearch\b/.test(body.query ?? '')) {
       const q = body.variables?.q ?? '';
       slice.prPickerSearchRequests ??= [];
@@ -1119,7 +950,6 @@ export async function handleGithubRequest(request, response, url) {
           })
         : null;
     } else {
-      // Compatibility for pre-existing queue scenarios.
       pullRequest = graphqlPullRequest(slice);
     }
     jsonResponse(response, 200, {
@@ -1208,7 +1038,6 @@ export async function handleGithubRequest(request, response, url) {
 
   const slice = resolveGithubSlice(request);
 
-  // GET /user
   if (pathname === '/user') {
     const user = slice.user ?? DEFAULT_USER;
     const scopes = slice.userScopes ?? DEFAULT_USER_SCOPES;
@@ -1216,13 +1045,11 @@ export async function handleGithubRequest(request, response, url) {
     return true;
   }
 
-  // GET /user/repos
   if (pathname === '/user/repos') {
     jsonResponse(response, 200, slice.repos ?? []);
     return true;
   }
 
-  // GET /repos/:owner/:repo/actions/jobs/:jobId
   const workflowJobMatch =
     /^\/repos\/([^/]+)\/([^/]+)\/actions\/jobs\/(\d+)$/.exec(pathname);
   if (workflowJobMatch) {
@@ -1242,7 +1069,6 @@ export async function handleGithubRequest(request, response, url) {
     return true;
   }
 
-  // GET /repos/:owner/:repo/contents/:path?ref=
   const contentsMatch = /^\/repos\/([^/]+)\/([^/]+)\/contents\/(.+)$/.exec(
     pathname,
   );
@@ -1251,9 +1077,7 @@ export async function handleGithubRequest(request, response, url) {
     let filePath = rawPath;
     try {
       filePath = decodeURIComponent(rawPath);
-    } catch {
-      // Keep the raw path; the lookup below simply misses.
-    }
+    } catch {}
     const ref = url.searchParams.get('ref') ?? '';
     const key = `${owner}/${repo}/${filePath}@${ref}`;
     slice.contentsRequests ??= [];
@@ -1292,7 +1116,6 @@ export async function handleGithubRequest(request, response, url) {
     return true;
   }
 
-  // GET /repos/:owner/:repo/actions/runs/:runId/attempts/:attempt/jobs
   const workflowRunJobsMatch =
     /^\/repos\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs$/.exec(
       pathname,
@@ -1343,7 +1166,6 @@ export async function handleGithubRequest(request, response, url) {
     return true;
   }
 
-  // GET /repos/:owner/:repo/actions/runs/:runId/attempts/:attempt
   const workflowRunAttemptMatch =
     /^\/repos\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)\/attempts\/(\d+)$/.exec(
       pathname,
@@ -1377,7 +1199,6 @@ export async function handleGithubRequest(request, response, url) {
     return true;
   }
 
-  // GET /repos/:owner/:repo/actions/runs/:runId
   const workflowRunMatch =
     /^\/repos\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)$/.exec(pathname);
   if (workflowRunMatch) {
@@ -1413,7 +1234,6 @@ export async function handleGithubRequest(request, response, url) {
     return true;
   }
 
-  // GET /repos/:owner/:repo/commits/:sha
   const commitMatch = /^\/repos\/([^/]+)\/([^/]+)\/commits\/([^/]+)$/.exec(
     pathname,
   );
@@ -1432,7 +1252,6 @@ export async function handleGithubRequest(request, response, url) {
     return true;
   }
 
-  // GET /repos/:owner/:repo/commits/:sha/check-runs
   const checkRunsMatch =
     /^\/repos\/([^/]+)\/([^/]+)\/commits\/([^/]+)\/check-runs$/.exec(pathname);
   if (checkRunsMatch) {
@@ -1445,7 +1264,6 @@ export async function handleGithubRequest(request, response, url) {
     return true;
   }
 
-  // GET /repos/:owner/:repo/pulls/:number/reviews
   const reviewsMatch =
     /^\/repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)\/reviews$/.exec(pathname);
   if (reviewsMatch) {
@@ -1453,7 +1271,6 @@ export async function handleGithubRequest(request, response, url) {
     return true;
   }
 
-  // GET /repos/:owner/:repo/pulls/:number/comments  (review comments)
   const reviewCommentsMatch =
     /^\/repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)\/comments$/.exec(pathname);
   if (reviewCommentsMatch) {
@@ -1461,7 +1278,6 @@ export async function handleGithubRequest(request, response, url) {
     return true;
   }
 
-  // GET /repos/:owner/:repo/issues/:number/comments  (issue comments on the PR)
   const issueCommentsMatch =
     /^\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)\/comments$/.exec(pathname);
   if (issueCommentsMatch) {
@@ -1469,7 +1285,6 @@ export async function handleGithubRequest(request, response, url) {
     return true;
   }
 
-  // GET /repos/:owner/:repo/issues/:number  (issues and pull requests)
   const issueMatch = /^\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)$/.exec(
     pathname,
   );
@@ -1486,7 +1301,6 @@ export async function handleGithubRequest(request, response, url) {
     return true;
   }
 
-  // GET /repos/:owner/:repo/pulls/:number
   const pullMatch = /^\/repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)$/.exec(pathname);
   if (pullMatch) {
     const owner = pullMatch[1];
@@ -1502,7 +1316,6 @@ export async function handleGithubRequest(request, response, url) {
     return true;
   }
 
-  // GET /repos/:owner/:repo/pulls
   const pullsMatch = /^\/repos\/([^/]+)\/([^/]+)\/pulls$/.exec(pathname);
   if (pullsMatch) {
     const owner = pullsMatch[1];

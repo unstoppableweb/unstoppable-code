@@ -1,4 +1,3 @@
-/** Cheap projection; checking a catalog must never start the provider. */
 let availability: boolean | undefined;
 let revision = 0;
 export function peekOpenCodeRuntimeAvailability(): boolean | undefined {

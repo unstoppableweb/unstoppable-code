@@ -12,7 +12,6 @@ import { formatCpuPercent } from './format';
 import { TITLEBAR_CORNER_TRAILING_PX } from '../sidebar-layout';
 
 export interface ResourceDiagnosticsPillProps {
-  /** True once the resource monitor store has received its first snapshot. */
   ready: boolean;
 }
 
@@ -23,7 +22,6 @@ function formatMemoryGigabytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
-/** CPU and memory in the sidebar's title bar, as much as the width allows. */
 export function ResourceDiagnosticsControl({
   ready,
 }: ResourceDiagnosticsPillProps): JSX.Element {
@@ -31,15 +29,11 @@ export function ResourceDiagnosticsControl({
   const error = useResourceMonitorStore((s) => s.error);
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
-  // The trigger: measured for the compact layout, and where focus returns
-  // when the panel closes (the anchor is the wrapper, which takes no focus).
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const iconRef = useRef<HTMLSpanElement | null>(null);
   const cpuSegmentRef = useRef<HTMLSpanElement | null>(null);
   const memoryRef = useRef<HTMLSpanElement | null>(null);
   const measureRef = useRef<(() => void) | null>(null);
-  // Opening focuses the panel itself, not its first control: the settings
-  // button's tooltip would otherwise open over the readings on every open.
   const panelRef = useRef<HTMLDivElement | null>(null);
   const [layout, setLayout] = useState<CompactResourceLayout>('icon');
 
@@ -62,8 +56,6 @@ export function ResourceDiagnosticsControl({
     primaryText = 'Resource metrics unavailable';
     title = 'Resource metrics unavailable';
   } else if (error !== null) {
-    // We have a snapshot but the latest sample failed; show the error tone
-    // while still surfacing the prior CPU/memory readings to the user.
     tone = 'error';
     const cpu = formatCpuPercent(snapshot.cpuPercent);
     const mem = formatMemoryGigabytes(snapshot.memoryRssBytes);
@@ -106,9 +98,6 @@ export function ResourceDiagnosticsControl({
       setLayout(
         selectCompactResourceLayout({
           buttonRight: button.getBoundingClientRect().right,
-          // The resource host starts immediately after the shared titlebar
-          // corner spacer. Its exported trailing token is the exact rendered
-          // distance from Forward's right edge to this host's left edge.
           forwardRight:
             host.getBoundingClientRect().left - TITLEBAR_CORNER_TRAILING_PX,
           paddingRight,
@@ -213,7 +202,8 @@ export function ResourceDiagnosticsControl({
         anchorRef={rootRef}
         returnFocusRef={buttonRef}
         initialFocusRef={panelRef}
-        width="lg"
+        width="xl"
+        inset="flush"
         aria-label="Resources"
         data-testid="resource-diagnostics-popover"
       >

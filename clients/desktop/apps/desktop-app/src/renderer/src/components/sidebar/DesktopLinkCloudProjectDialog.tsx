@@ -8,11 +8,6 @@ import {
 } from '@/stores/linkCloudProjectModalStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 
-/**
- * Desktop host for the shared Link to cloud project dialog (CAN-5190).
- * Mounted once by the sidebar host; the project menu opens it through the
- * store.
- */
 export function DesktopLinkCloudProjectDialog(): JSX.Element | null {
   const { workspaceId, state, busy, error } = useLinkCloudProjectModalStore(
     useShallow((store) => ({

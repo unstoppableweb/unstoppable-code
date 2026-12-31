@@ -8,24 +8,13 @@ import type {
 } from '@canopy/protocol/settings';
 
 export interface UseSettingsCreditPoolSubscriptionParams {
-  /** `null` disables the subscription (state `disabled`). */
   readonly client: AccountOrganizationSettingsClient | null;
-  /** Omit for the personal wallet. */
   readonly organizationId?: string;
-  /** When `false`, no connection is opened and the state is `disabled`. */
   readonly enabled?: boolean;
-  /** The wallet changed; read it again. Never carries a balance. */
   readonly onSignal: () => void;
-  /** The stream reconnected; read the wallet again to fill the gap. */
   readonly onReconnect?: () => void;
 }
 
-/**
- * A wallet's `credit.pool` signals through `CanopyClient.settings.subscribe`,
- * with the contract of the web credit-pool hook: re-subscribes only when the
- * wallet or `enabled` change, and reads the latest callbacks through refs.
- * A signal is a reason to read the authoritative wallet, never its balance.
- */
 export function useSettingsCreditPoolSubscription(
   params: UseSettingsCreditPoolSubscriptionParams,
 ): SettingsSubscriptionState {

@@ -1,22 +1,3 @@
-/**
- * Catalog of platform-dependent UI strings.
- *
- * Each entry is either a plain string (same on every platform) or a
- * `PlatformText<string>` object with a `default` plus per-platform overrides.
- * Resolve entries with `pt(uiText...)` from `./platform-text`.
- *
- * Rules of thumb:
- * - Use native platform terminology ("Finder" vs "File Explorer") rather than
- *   generic wording.
- * - Each visible string must be a complete sentence per platform — never
- *   assemble sentences from fragments at runtime.
- * - Only platform-dependent copy belongs here. Generic strings stay in the
- *   call site they originated from.
- * - Brand-aware copy reads `brandText.appName` / `brandText.cliName` from
- *   `@/lib/brand`. Entries are exposed as object getters so the resolution
- *   happens lazily at access time and stays compatible with `pt(...)`.
- */
-
 import type { PlatformText } from './platform-text';
 import { brandText } from './brand';
 
@@ -190,8 +171,6 @@ export const uiText = {
     } satisfies UiTextEntry,
   },
   launchAtLogin: {
-    // Says "sign in", never "log in": the sign-in copy check rejects the
-    // other wording in anything rendered (docs/ux-writing.md).
     get toggleLabel(): UiTextEntry {
       return {
         darwin: `Open ${brandText.appName} when you log in to your Mac`,

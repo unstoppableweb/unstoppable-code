@@ -185,7 +185,6 @@ interface TriggerLabels {
   emptyMessage: string;
 }
 
-/** A shared workflow's detail as the picker's pipeline data. */
 function sharedPipelineData(
   detail: SharedPipelineDetail,
   localId: string,
@@ -213,18 +212,8 @@ function sharedPipelineData(
   return { info, content: parsePipelineText(detail.rawPipeline) };
 }
 
-/**
- * Plugin-collection draft snapshot carried out of the trigger modal alongside
- * the run payload. The executor receives both fields so a draft (unsaved)
- * collection edit applies to this run only.
- */
 export interface PipelinePluginCollectionRunContext {
   preferences: Record<string, PipelinePluginCollectionPreference>;
-  /**
-   * Draft per-alias model preferences carried alongside the plugin-collection
-   * draft. Sent to the executor as `modelAliasPreferences` so an unsaved alias
-   * customization applies to this run only. May carry `reset` markers.
-   */
   modelAliasPreferences?: Record<string, PipelineModelAliasPreference>;
   pipelinePreferenceLocator?: PipelinePreferenceLocator;
   modelConfig?: AgentModelConfig;
@@ -236,70 +225,17 @@ export interface PipelineTriggerModalProps {
   cwd?: string;
   repoChoices?: PipelineRepoChoice[];
   defaultRepoId?: string;
-  /**
-   * Reports the selected working directory, initially and on each change, for
-   * callers whose discovery `cwd` depends on it.
-   */
   onRepoChange?: (repoId: string | undefined) => void;
-  /**
-   * Execution scope of the surface opening the modal. Worktree surfaces pass
-   * `worktree`, directory-only surfaces pass `directory`, global surfaces pass
-   * `global`. Selectable pipelines are filtered with the capability relation
-   * (`pipelineSupportsExecutionScope`), NOT strict membership — a `worktree`
-   * surface still lists `directory`/legacy no-`scope` pipelines. Defaults to
-   * `directory` so callers that omit it keep the conservative behavior of
-   * hiding `worktree`-only pipelines.
-   */
   executionScope?: PipelineExecutionScope;
-  /**
-   * Every execution scope the surface can run in, when it can run in more
-   * than one (Workflows: no project, plus the current task's scope). A row is
-   * listed when it supports any of them. Overrides {@link executionScope}.
-   */
   executionScopes?: readonly PipelineExecutionScope[];
-  /**
-   * The surface's folder and scope are still resolving. The list waits, so it
-   * loads once for the final surface instead of again when they settle.
-   */
   contextPending?: boolean;
-  /**
-   * Resolves the selected pipeline's destination and owner fields. Omitted on
-   * task surfaces, which keep running in their task.
-   */
   runContextReview?: (
     pipeline: PipelineData,
   ) => PipelineRunContextReview | null;
-  /** Changing it re-reads the pipelines, such as after a refused start. */
   reloadToken?: number;
-  /**
-   * Preselects this pipeline in the select step once the list loads
-   * (CAN-2361 PR2b: the share landing's "Try now" opens the dispatch modal
-   * with the saved pipeline highlighted). Preselect ONLY — the modal never
-   * auto-advances, because Continue runs immediately for input-less
-   * pipelines and nothing on this surface may execute without an explicit
-   * click. Ignored when the id is not in the loaded list.
-   */
   initialPipelineId?: string;
-  /**
-   * Set when `initialPipelineId` is a pick remembered from earlier (the New
-   * task + menu, CAN-7261), not an explicit request: the source of the
-   * definition that was picked. It is preselected only while this runner
-   * lists that exact definition (same id and source), turned on and able to
-   * run here. An explicit id, such as the editor's Run, leaves this unset
-   * and is preselected even when turned off.
-   */
   initialPipelineSource?: PipelineInfo['source'];
-  /**
-   * Seed values for the configure step's inputs, applied only while the
-   * selected pipeline is `initialPipelineId` and only for input names that
-   * pipeline declares; the user can still change everything before running.
-   */
   initialInputs?: Record<string, string>;
-  /**
-   * Opens on `initialPipelineId`'s run settings once it loads, as the Run of
-   * that workflow's own editor does (CAN-6406). It never runs by itself:
-   * the settings step always waits for Run.
-   */
   startOnSettings?: boolean;
   onClose: () => void;
   onRun: (
@@ -310,29 +246,13 @@ export interface PipelineTriggerModalProps {
     pluginCollectionContext: PipelinePluginCollectionRunContext,
   ) => Promise<void>;
   isRunning?: boolean;
-  /**
-   * A started run is waiting (a cloud worktree being set up, CAN-6869): its
-   * settings, Back and Run stay off, since a resend carries what was sent,
-   * while Cancel and close stay available.
-   */
   settingsLocked?: boolean;
   runError?: string | null;
   runErrorRecorded?: boolean;
   onClearError?: () => void;
   runLabel?: string;
-  /** Leads the footer, before Cancel: a secondary way out of the dialog. */
   leadingAction?: ReactNode;
-  /**
-   * Whether the main action saves the model choices as the workflow's
-   * defaults once it is done, as a run does. An action that only records the
-   * settings (Attach a workflow's Insert, CAN-7513) passes `false`.
-   */
   saveModelDefaultsOnSubmit?: boolean;
-  /**
-   * Settings chosen earlier for `initialPipelineId` (an attached workflow
-   * under review): its model overrides and plugin-collection choices over the
-   * saved ones, its Fast mode, and its watcher.
-   */
   initialRunSettings?: {
     modelAliasPreferences?: Record<string, PipelineModelAliasPreference>;
     pluginCollectionPreferences?: Record<
@@ -342,57 +262,22 @@ export interface PipelineTriggerModalProps {
     modelConfig?: AgentModelConfig;
     watcher?: PipelineWatcherSelection | null;
   };
-  /**
-   * The repositories a code review run here may publish to, under the run's
-   * owner (CAN-7162). A selected workflow that publishes a review shows the
-   * "Link GitHub" notice above Run when the person's reviews can't approve.
-   * It never disables or delays Run.
-   */
   reviewApprovalInputs?: readonly ReviewApprovalReadinessInput[];
   runLoadingLabel?: string;
   ownerDocument?: Document;
-  /**
-   * When provided (and non-empty), renders a watcher toggle in the footer that
-   * lets the user pick a chat to notify when the launched pipeline completes.
-   * The selected recipient (or `null` when the toggle is off) is reported via
-   * {@link onWatcherSelectionChange}; the caller creates the watcher once the
-   * execution has an id.
-   */
   watcherRecipientGroups?: WatcherRecipientGroup[];
-  /**
-   * Reports the current watcher selection (destination chat plus optional
-   * follow-up instruction), or `null` when the watcher toggle is off.
-   */
   onWatcherSelectionChange?: (
     selection: PipelineWatcherSelection | null,
   ) => void;
 }
 
-/**
- * Where and as whom the selected pipeline runs (CAN-4542), as the host
- * resolves it for one pipeline.
- */
 export interface PipelineRunContextReview {
-  /** Fields the configure step shows above the inputs. */
   fields: ReactNode;
-  /** A choice is shown, so Continue opens the configure step even without inputs. */
   needsReview: boolean;
-  /** Run stays disabled: owners are loading, failed, or none is chosen. */
   runBlocked: boolean;
-  /** Why Run is off when nothing in the dialog can turn it on. */
   blockedReason?: string;
-  /** The run targets the current task, so repository and watcher controls apply. */
   targeted: boolean;
-  /**
-   * The run goes with one of the task's repositories even when it doesn't
-   * run here (a task's cloud run, CAN-6869), so the repository choice
-   * shows. Defaults to `targeted`.
-   */
   repositoryApplies?: boolean;
-  /**
-   * The run executes off this computer (Run on: Cloud, CAN-6187), so this
-   * computer's model settings, such as Fast mode, don't apply to it.
-   */
   executesElsewhere?: boolean;
 }
 
@@ -409,11 +294,6 @@ function arePreferencesEqual(a: unknown, b: unknown): boolean {
 
 interface SharedPipelineSelectorProps {
   state: ReturnType<typeof useSharedPipelineList>;
-  /**
-   * Shared rows already filtered by the surface's execution scope. The
-   * selector renders these, while `state` still drives loading/error status
-   * and the "are there any rows at all" distinction for the empty state.
-   */
   rows: PipelineInfo[];
   onSelect: (remoteId: string, localId: string) => Promise<void>;
   onScroll: (event: React.UIEvent<HTMLDivElement>) => void;
@@ -424,13 +304,6 @@ interface SharedPipelineSelectorProps {
   containerRef: React.MutableRefObject<HTMLDivElement | null>;
 }
 
-/**
- * Shared-pipeline list rendered inside the trigger modal when the user
- * selects the `Shared` filter. Infinite scroll and live loading/error states
- * are driven by the singleton {@link useSharedPipelineList}. The desktop app
- * is bound to a single Canopy Cloud backend, so the selector renders one
- * list with no server tabs.
- */
 function SharedPipelineSelector({
   state,
   rows,
@@ -498,8 +371,6 @@ function SharedPipelineSelector({
           const isHydrating = info.id === hydrating;
           return (
             <Tooltip
-              // The tip restores the description, so only a clipped
-              // description opens it.
               whenClipped="[data-list-row-description]"
               key={info.id}
               label={info.description}
@@ -569,29 +440,19 @@ function InputField({
   error: string | undefined;
   onChange: (name: string, value: string) => void;
   disabled: boolean;
-  /** The project kind the workflow's creation steps need, when they settle it. */
   projectKind: PipelineProjectKind | undefined;
-  /** Where a task input's steps post, when they all post to one place. */
   taskPlace: PipelineInputTaskPlace | undefined;
-  /** Another input's value as a run takes it (its default while blank). */
   placeValue: (input: string) => string;
-  /**
-   * A run on this computer. A cloud run takes a cloud project or task id the
-   * local lists don't hold, so its project and task inputs stay text boxes.
-   */
   projectPickerAllowed: boolean;
 }): JSX.Element {
   const inputType = def.type ?? 'string';
   const projectInput =
     inputType === 'string' && def['hint-picker'] === 'project';
   const taskInput = inputType === 'string' && def['hint-picker'] === 'task';
-  // `null` (no list, or no project fits) keeps the text box.
   const projectEntries = usePipelineProjectEntries(
     projectInput && projectPickerAllowed,
     { value, required: def.required === true, projectKind },
   );
-  // A task picker lists the tasks of the place the input's steps post to;
-  // `null` (no place, or no tasks there) keeps the text box.
   const taskChoices = useWorkflowTaskChoices(
     taskInput && projectPickerAllowed
       ? workflowTaskProjectId(taskPlace, placeValue)
@@ -616,8 +477,6 @@ function InputField({
           ? PIPELINE_TASK_INPUT_LABEL
           : name;
   const label = def.required ? `${fieldName} *` : fieldName;
-  // Structured inputs get an explicit helper line; the declared description
-  // still wins when the pipeline author supplied one.
   const hint =
     inputType === 'json'
       ? (def.description ?? JSON_INPUT_HELPER_TEXT)
@@ -802,7 +661,6 @@ export function PipelineTriggerModal({
   onWatcherSelectionChange,
 }: PipelineTriggerModalProps): JSX.Element {
   const [loadState, setLoadState] = useState<LoadState>({ status: 'loading' });
-  // Callers pass a stable `executionScopes`; the list reloads when it changes.
   const surfaceScopes = useMemo(
     () => executionScopes ?? [executionScope],
     [executionScope, executionScopes],
@@ -811,7 +669,6 @@ export function PipelineTriggerModal({
     (info: PipelineInfo): boolean =>
       surfaceScopes.some(
         (scope) =>
-          // A project file only runs in its checkout, never with no project.
           (scope !== 'global' || info.source !== 'project') &&
           pipelineSupportsExecutionScope(info, scope),
       ),
@@ -828,8 +685,6 @@ export function PipelineTriggerModal({
   );
   const [fastMode, setFastMode] = useState(false);
 
-  // Watcher toggle state (only relevant when `watcherRecipientGroups` is set).
-  // Read once: the settings an attached workflow was inserted with.
   const earlierRunSettings = useRef(initialRunSettings);
   const [watcherEnabled, setWatcherEnabled] = useState(
     () => (initialRunSettings?.watcher ?? null) !== null,
@@ -842,14 +697,9 @@ export function PipelineTriggerModal({
     () => initialRunSettings?.watcher?.followUpInstruction ?? '',
   );
 
-  // Plugin-collection state
   const [collectionDraft, setCollectionDraft] = useState<
     Record<string, PipelinePluginCollectionPreference>
   >({});
-  // Baseline the draft was seeded from (the persisted/effective defaults), used
-  // to detect whether the user has actually changed plugin selections so the
-  // Save-plugin-selections-as-defaults button can enable only when there is a
-  // change to persist.
   const [collectionDefaultsBaseline, setCollectionDefaultsBaseline] = useState<
     Record<string, PipelinePluginCollectionPreference>
   >({});
@@ -865,9 +715,6 @@ export function PipelineTriggerModal({
     string | null
   >(null);
 
-  // Model-alias state, parallel to the plugin-collection draft/baseline. The
-  // draft is seeded from `loadModelAliasPreferences` and may carry `reset`
-  // markers; it is sent to the executor as `modelAliasPreferences`.
   const [aliasDraft, setAliasDraft] = useState<
     Record<string, PipelineModelAliasPreference>
   >({});
@@ -878,8 +725,6 @@ export function PipelineTriggerModal({
     null,
   );
 
-  // Local Agents power the Agent-mode alias picker and the run-blocking
-  // validation (an Agent preference that is not available locally blocks Run).
   const agents = useAgentsStore((s) => s.agents);
   const agentsLoaded = useAgentsStore((s) => s.loaded);
   const loadAgents = useAgentsStore((s) => s.load);
@@ -913,9 +758,6 @@ export function PipelineTriggerModal({
     };
   }, []);
 
-  // Shared pipelines: lazy-loaded from the configured Canopy Cloud backend
-  // with cursor pagination. We also cache hydrated shared `PipelineData`
-  // here so selecting a row never re-fetches the same pipeline twice.
   const sharedList = useSharedPipelineList({ triggerType });
   const {
     loadMoreShared,
@@ -938,8 +780,6 @@ export function PipelineTriggerModal({
     [sharedRows, triggerType, disabledPipelineIds],
   );
 
-  // Shared rows for the dedicated Shared tab are rendered directly (not through
-  // `buildCombinedTriggerRows`), so apply the same scope filter to them.
   const scopedSharedRows = useMemo(
     (): PipelineInfo[] => triggerScopedSharedRows.filter(supportsSurface),
     [triggerScopedSharedRows, supportsSurface],
@@ -961,8 +801,6 @@ export function PipelineTriggerModal({
     null,
   );
   const selectionGeneration = useRef(0);
-  // Bumped when the selected workflow's defaults are reseeded, so a save that
-  // finishes afterwards leaves the newly selected workflow's state alone.
   const defaultsGeneration = useRef(0);
   useEffect(() => {
     selectionGeneration.current += 1;
@@ -984,9 +822,6 @@ export function PipelineTriggerModal({
   const debouncedSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
-  // Counts defaults saves still waiting for the store. Edits reset
-  // `saveDefaultsState`, so this alone keeps a second save (which would
-  // send a baseline the first save is about to replace) from starting.
   const [defaultsSavesInFlight, setDefaultsSavesInFlight] = useState(0);
   const [saveDefaultsState, setSaveDefaultsState] = useState<
     | { status: 'idle' }
@@ -1034,7 +869,6 @@ export function PipelineTriggerModal({
           cwd
             ? window.pipelines.discoverProject(cwd)
             : Promise.resolve({ success: true, data: [] }),
-          // Read with the list, so a remembered pick is checked against them.
           initialPipelineId && initialPipelineSource !== undefined
             ? loadDisabledPipelineIdsBestEffort()
             : Promise.resolve(new Set<string>()),
@@ -1079,10 +913,6 @@ export function PipelineTriggerModal({
           pipelines: loaded,
           curated: allInfos.filter((info) => info.source === 'curated'),
         });
-        // A remembered pick must be one this runner lists: turned on and
-        // able to run here (CAN-7261: it may since have been turned off, or
-        // not fit a Cowork folder). Otherwise none is preselected and the
-        // person chooses.
         if (
           initialPipelineId &&
           loaded.some(
@@ -1143,9 +973,6 @@ export function PipelineTriggerModal({
               setSharedHydrating(null);
           }
         } else if (initialPipelineId && initialPipelineSource === 'shared') {
-          // An attached shared workflow, opened again or for review
-          // (CAN-7513): hydrated here as a manual pick would be, so it opens
-          // selected with the settings it was inserted with.
           const shared = parseSharedPipelineLocalId(initialPipelineId);
           if (shared === null) return;
           const generation = ++selectionGeneration.current;
@@ -1227,15 +1054,9 @@ export function PipelineTriggerModal({
     [selectedPipeline],
   );
 
-  // Local readiness of the selected pipeline's packaged content. Resolves to
-  // null when the pipeline has no package (or the running build predates the
-  // readiness IPC), so Run gating is unchanged for every existing pipeline.
   const readinessLookup = useMemo((): PipelineLookupRequest | null => {
     if (!selectedPipeline) return null;
     if (selectedPipeline.info.source === 'shared') {
-      // Only a `package` share carries requirements to probe. Main reports
-      // `invalid` for every other share and `runPipeline` never gates them
-      // (CAN-3021), so probing one here would block a runnable pipeline.
       return selectedPipeline.info.remoteId &&
         selectedPipeline.info.distributionMode === 'package'
         ? { source: 'shared', remoteId: selectedPipeline.info.remoteId }
@@ -1323,23 +1144,14 @@ export function PipelineTriggerModal({
     supportsSurface,
   ]);
 
-  // Filter the unified list by the surface's execution scope using the
-  // capability relation (NOT strict membership): a `worktree` surface still
-  // lists `directory`/legacy no-`scope` pipelines, while a `directory`/`global`
-  // surface hides `worktree`-only pipelines.
   const scopedRows = useMemo(
     (): PipelineTriggerRow[] =>
       combinedRows.filter((row) => supportsSurface(row.info)),
     [combinedRows, supportsSurface],
   );
 
-  // Distinguish "no rows match the search" from "rows exist but none are valid
-  // in this execution context" so the empty state can show the right copy.
   const hiddenOnlyByScope = combinedRows.length > 0 && scopedRows.length === 0;
 
-  // Whether the configured Cloud account still has loaded rows (or is
-  // loading them). Used so the All-view empty state doesn't misreport
-  // "no pipelines" while shared rows are still streaming in.
   const sharedHasPendingOrRows = useMemo((): boolean => {
     if (!shouldIncludeSharedRows(sourceFilter)) return false;
     if (!cloudReady) return false;
@@ -1355,9 +1167,6 @@ export function PipelineTriggerModal({
     sourceFilter,
   ]);
 
-  // Driven by infinite-scroll: true when the cloud list is paginating
-  // beyond its first page. Used to render the inline "Loading more..."
-  // indicator below the unified list.
   const anySharedLoadingMore = sharedLoadingMore;
 
   const sourceFilterOptions = useMemo((): SourceFilter[] => {
@@ -1369,9 +1178,6 @@ export function PipelineTriggerModal({
           ])
         : new Set<PipelineInfo['source']>();
     const hasSharedAccount = cloudReady;
-    // Always show the bar when the Cloud account is configured (so the
-    // user can switch to the Shared tab even before any local pipelines
-    // load), or when there's more than one local source available.
     if (localSources.size <= 1 && !hasSharedAccount) return [];
     const options: SourceFilter[] = ['all'];
     if (localSources.has('user')) options.push('user');
@@ -1382,27 +1188,14 @@ export function PipelineTriggerModal({
     return options;
   }, [loadState, cloudReady]);
 
-  // Kick off the first-page fetch for the configured Cloud account as soon
-  // as the modal opens — the All view interleaves shared rows alongside
-  // locals, so we cannot wait for the user to enter the Shared tab.
   useEffect(() => {
     if (!cloudReady) return;
     if (sharedLoaded || sharedLoading) return;
     void refreshShared();
   }, [cloudReady, refreshShared, sharedLoaded, sharedLoading]);
 
-  // Debounce the search query when feeding it to the shared list (300ms
-  // per the plan). Local pipelines continue to filter live in-memory via
-  // `combinedRows`. Shared rows are filtered server-side through
-  // `sharedList.setFilters({ q })`, which fires whenever shared rows are
-  // visible — i.e. on the All filter (blends locals + shared) and on the
-  // Shared filter (shared-only).
   useEffect(() => {
     if (!shouldIncludeSharedRows(sourceFilter)) {
-      // Clear any pending debounce. We do NOT reset shared filters here
-      // because the user may switch back to All and expect the current
-      // query to keep applying to shared rows; leaving the filter intact
-      // lets the next All-mode search continue without an extra round-trip.
       if (debouncedSearchTimerRef.current) {
         clearTimeout(debouncedSearchTimerRef.current);
         debouncedSearchTimerRef.current = null;
@@ -1426,10 +1219,6 @@ export function PipelineTriggerModal({
     };
   }, [searchQuery, setSharedFilters, sourceFilter, triggerType]);
 
-  // Bottom-of-list scroll handler. The shared list paginates the singleton
-  // Cloud-backed state; `useSharedPipelineList.loadMoreShared` guards against
-  // double-firing via the `loading || loadingMore || !nextCursor` check, so
-  // calling it eagerly is safe.
   const handleListScroll = useCallback(
     (event: React.UIEvent<HTMLDivElement>): void => {
       const target = event.currentTarget;
@@ -1500,9 +1289,6 @@ export function PipelineTriggerModal({
     async (remoteId: string, localId: string): Promise<void> => {
       const generation = ++selectionGeneration.current;
       setSelectedId(null);
-      // Hydrate first if we don't already have the parsed pipeline. The
-      // executor needs `pipeline.content` available before launching, so
-      // this must complete before `handleSelectPipeline` is called.
       if (!sharedHydratedById[localId]) {
         setSharedHydrating(localId);
         setSharedHydrateError(null);
@@ -1532,8 +1318,6 @@ export function PipelineTriggerModal({
       }
       handleSelectPipeline(localId);
     },
-    // handleSelectPipeline is declared below; lint-disable to keep the
-    // declaration order readable. The handler doesn't capture stale refs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [sharedHydratedById],
   );
@@ -1549,14 +1333,10 @@ export function PipelineTriggerModal({
     () => getVisibleTriggerInputDefs(selectedInputState.inputDefs),
     [selectedInputState.inputDefs],
   );
-  // The project kind each project input's creation steps need.
   const selectedInputPickers = useMemo(
     () => inferPipelineInputPickers(selectedPipeline?.content ?? null),
     [selectedPipeline],
   );
-  // Another input's value as a run takes it: what the form holds, else its
-  // declared default (a hidden input keeps its default). The name comes from
-  // the workflow, so only own entries are read, never inherited ones.
   const placeValue = useCallback(
     (input: string): string => {
       const held = Object.prototype.hasOwnProperty.call(inputValues, input)
@@ -1591,8 +1371,6 @@ export function PipelineTriggerModal({
     selectedPipeline && runContextReview
       ? runContextReview(selectedPipeline)
       : null;
-  // A destination or owner to confirm keeps an input-less pipeline from
-  // running on Continue.
   const needsRunContextReview = runContext?.needsReview ?? false;
   const runContextBlocked = runContext?.runBlocked ?? false;
   const runContextBlockedReason = runContextBlocked
@@ -1601,8 +1379,6 @@ export function PipelineTriggerModal({
   const showTargetControls = runContext?.targeted ?? true;
   const showRepositoryChoice =
     runContext?.repositoryApplies ?? showTargetControls;
-  // A run off this computer (Run on: Cloud) takes neither this computer's
-  // model settings nor its package setup; the cloud checks its own.
   const runsOnThisComputer = runContext?.executesElsewhere !== true;
   const localSetupBlocked = packageSetupBlocked && runsOnThisComputer;
   const hasConfigurationStep =
@@ -1612,12 +1388,6 @@ export function PipelineTriggerModal({
     packageNeedsReview ||
     needsRunContextReview;
 
-  // ---------------------------------------------------------------------
-  // Plugin collection lifecycle
-  // ---------------------------------------------------------------------
-
-  // Seed local draft state when a pipeline is selected. Project pipelines
-  // (with a locator) seed from stored prefs; inline pipelines start empty.
   useEffect(() => {
     let cancelled = false;
     defaultsGeneration.current += 1;
@@ -1641,9 +1411,6 @@ export function PipelineTriggerModal({
     async function seed(): Promise<void> {
       setCollectionResolving(true);
       try {
-        // Initial resolve: omit `draftPreferences` so the response carries
-        // stored prefs (effective merged with stored). Use those as the
-        // starting draft so user edits apply on top of the stored defaults.
         const result = await window.pipelines.resolvePluginCollections({
           pipeline: selectedPipelineContent,
           ...(selectedPipelineLocator
@@ -1662,8 +1429,6 @@ export function PipelineTriggerModal({
           return;
         }
         const effective = result.data.effectivePreferences;
-        // Choices made earlier for this workflow sit over the saved ones,
-        // for the collections it still has; the saved ones stay the baseline.
         const earlier =
           selectedPipelineId === initialPipelineId
             ? earlierRunSettings.current?.pluginCollectionPreferences
@@ -1713,10 +1478,6 @@ export function PipelineTriggerModal({
     initialPipelineId,
   ]);
 
-  // Seed the model-alias draft from stored per-pipeline preferences whenever
-  // the selected pipeline (or its locator) changes. Mirrors the plugin-
-  // collection seeding above. The pipeline `alias.defaults` are overlaid on top
-  // of the stored prefs at render time (inside each alias editor).
   useEffect(() => {
     let cancelled = false;
     setAliasDraftSeededFor(null);
@@ -1745,8 +1506,6 @@ export function PipelineTriggerModal({
           result.success && result.data ? result.data.preferences : {},
           selectedPipelineAliases,
         );
-        // Overrides chosen earlier for this workflow sit over the saved
-        // ones; the saved ones stay the baseline.
         const earlier =
           selectedPipelineId === initialPipelineId
             ? earlierRunSettings.current?.modelAliasPreferences
@@ -1783,9 +1542,6 @@ export function PipelineTriggerModal({
     initialPipelineId,
   ]);
 
-  // Re-resolve preview when the user edits the draft.
-  // Also re-resolve when local catalogs change; the main process owns matching
-  // semantics, so renderer catalog changes must trigger a fresh preview.
   useEffect(() => {
     let cancelled = false;
     if (!selectedPipeline || !hasCollections || !collectionDraftSeeded) return;
@@ -1903,17 +1659,12 @@ export function PipelineTriggerModal({
 
   const handleSaveDefaults = useCallback(async (): Promise<void> => {
     if (!selectedPipelineLocator) return;
-    // A reseed (another workflow selected, or the list reloaded) only stops
-    // this save from updating the view; both writes still complete.
     const generation = defaultsGeneration.current;
     const reseeded = (): boolean => generation !== defaultsGeneration.current;
     setSaveDefaultsState({ status: 'saving' });
     setDefaultsSavesInFlight((count) => count + 1);
     let failure: string | null = null;
     try {
-      // Persist plugin-collection and model-alias defaults independently — they
-      // live in separate stores. Either store may reject with `missing-locator`
-      // for an inline pipeline, in which case "save as defaults" is disabled.
       if (hasCollections) {
         const result = await window.pipelines.savePluginCollectionPreferences({
           pipelinePreferenceLocator: selectedPipelineLocator,
@@ -1925,21 +1676,16 @@ export function PipelineTriggerModal({
         } else if (result.data.ok === false) {
           failure = 'This workflow cannot save defaults locally.';
         } else if (!reseeded()) {
-          // Another writer changed the stored defaults since this view loaded
-          // them; show what was saved, keeping edits made while it saved.
           const merged = result.data.merged ? result.data.preferences : null;
           if (merged) {
             setCollectionDraft((current) =>
               rebaseDraftOnSaved(current, collectionDraft, merged),
             );
           }
-          // The saved value is no longer a pending change.
           setCollectionDefaultsBaseline(merged ?? collectionDraft);
         }
       }
       if (failure === null && hasAliases) {
-        // The draft may carry `reset` markers; the backend store strips them on
-        // write, which deletes that alias's saved default.
         const submittedAliases = filterAliasPreferencesToAliases(
           aliasDraft,
           pipelineAliases,
@@ -1955,9 +1701,6 @@ export function PipelineTriggerModal({
         } else if (aliasResult.data.ok === false) {
           failure = 'This workflow cannot save defaults locally.';
         } else if (!reseeded()) {
-          // The store's answer has no reset markers and includes any newer
-          // values it kept; a draft still holding saved resets would remove
-          // those values again on its next save.
           const saved = aliasResult.data.preferences
             ? filterAliasPreferencesToAliases(
                 aliasResult.data.preferences,
@@ -1992,14 +1735,11 @@ export function PipelineTriggerModal({
     selectedPipelineLocator,
   ]);
 
-  // Whether the user's plugin-collection selections differ from the saved
-  // defaults. Drives whether the Save button is enabled.
   const collectionDefaultsDirty = useMemo(
     () => !arePreferencesEqual(collectionDraft, collectionDefaultsBaseline),
     [collectionDraft, collectionDefaultsBaseline],
   );
 
-  // Whether the model-alias draft differs from the saved defaults.
   const aliasDefaultsDirty = useMemo(
     () => !arePreferencesEqual(aliasDraft, aliasDefaultsBaseline),
     [aliasDraft, aliasDefaultsBaseline],
@@ -2010,9 +1750,6 @@ export function PipelineTriggerModal({
     watcherRecipientGroups !== undefined &&
     watcherRecipientGroups.some((group) => group.options.length > 0);
 
-  // Preferred default recipient when the watcher toggle is first enabled: the
-  // active chat in the relevant worktree, falling back to the first worktree
-  // chat, then the first available recipient overall.
   const defaultWatcherRecipient =
     useMemo<AppAdvisorWatcherDestination | null>(() => {
       if (!watcherRecipientGroups) return null;
@@ -2029,9 +1766,6 @@ export function PipelineTriggerModal({
       return allOptions[0]?.destination ?? null;
     }, [watcherRecipientGroups]);
 
-  // Report the effective watcher selection — destination plus optional
-  // follow-up instruction — (null when the toggle is off or no recipient is
-  // chosen) so the caller can create the watcher after launch.
   useEffect(() => {
     if (!onWatcherSelectionChange) return;
     if (watcherEnabled && watcherRecipient) {
@@ -2049,10 +1783,6 @@ export function PipelineTriggerModal({
     watcherFollowUp,
     onWatcherSelectionChange,
   ]);
-
-  // ---------------------------------------------------------------------
-  // Run handlers
-  // ---------------------------------------------------------------------
 
   const buildCollectionContext =
     useCallback((): PipelinePluginCollectionRunContext => {
@@ -2152,14 +1882,12 @@ export function PipelineTriggerModal({
     onClearError?.();
   };
 
-  // A waiting run keeps what it sent: nothing here changes meanwhile.
   const settingsOff = isRunning || settingsLocked;
 
   const handleContinue = (): void => {
     if (!selectedPipeline || selectedPipelineError || settingsOff) return;
     if (packageReadinessLoading) return;
     if (!collectionReadyToRun || !aliasReadyToRun) return;
-    // With no configure step, Run starts right away, so a blocked run waits.
     if (!hasConfigurationStep && runContextBlocked) return;
 
     if (!hasConfigurationStep) {
@@ -2174,8 +1902,6 @@ export function PipelineTriggerModal({
     }
 
     if (hasInputs) {
-      // Caller-provided seeds apply only to the pipeline they were staged
-      // for, and only to inputs it declares — everything stays editable.
       setInputValues(
         seedInitialInputValues(
           selectedInputDefs,
@@ -2277,8 +2003,6 @@ export function PipelineTriggerModal({
         ? `Configure inputs for ${selectedPipeline.info.name}`
         : '';
 
-  // The working directory shows with the workflow list and with a
-  // workflow's run settings, which a run can open on (CAN-6406).
   const repoSelector =
     showRepoDropdown && showRepositoryChoice && repoChoices ? (
       <div data-testid="pipeline-trigger-modal-repo-select">
@@ -2428,8 +2152,6 @@ export function PipelineTriggerModal({
                                 };
                                 return (
                                   <Tooltip
-                                    // The tip restores the description, so
-                                    // only a clipped description opens it.
                                     whenClipped="[data-list-row-description]"
                                     key={row.info.id}
                                     label={row.info.description}
@@ -2696,7 +2418,6 @@ export function PipelineTriggerModal({
         )}
       </div>
 
-      {/* Footer */}
       <Surface
         variant="section"
         boundary="top"
@@ -2807,8 +2528,6 @@ export function PipelineTriggerModal({
                           !watcherRecipient &&
                           defaultWatcherRecipient
                         ) {
-                          // Default to the active chat in the relevant worktree
-                          // so enabling the toggle immediately has an effect.
                           setWatcherRecipient(defaultWatcherRecipient);
                         }
                         return next;

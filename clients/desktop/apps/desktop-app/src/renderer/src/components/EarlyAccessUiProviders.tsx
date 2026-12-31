@@ -16,7 +16,6 @@ import { isMacPlatform } from '@canopy/ui-shared/lib/shortcut-platform';
 import { usePanelTabLiveReorder } from '@canopy/ui-shared/components/panels/use-panel-tab-live-reorder';
 import type { JSX, ReactNode } from 'react';
 
-/** Standard presentation for every desktop window; chat detail follows Appearance. */
 export function EarlyAccessUiProviders({
   children,
 }: {

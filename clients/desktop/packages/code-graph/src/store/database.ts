@@ -7,6 +7,7 @@ export type CodeGraphSqlValue = string | number | bigint | null;
 export interface CodeGraphStatement {
   all(...params: CodeGraphSqlValue[]): unknown[];
   get(...params: CodeGraphSqlValue[]): unknown;
+  iterate(...params: CodeGraphSqlValue[]): Iterable<unknown>;
   run(...params: CodeGraphSqlValue[]): { changes: number | bigint };
 }
 
@@ -23,12 +24,6 @@ const statementCaches = new WeakMap<
   Map<string, CodeGraphStatement>
 >();
 
-/**
- * Prepares `sql` once per connection and reuses the statement afterwards.
- * Only for the fixed SQL texts of hot writers and lookups, never for
- * caller-supplied or data-dependent SQL; the cache lives as long as the
- * connection. Statements always see the current transaction state.
- */
 export function cachedStatement(
   db: CodeGraphDatabase,
   sql: string,
@@ -46,19 +41,12 @@ export function cachedStatement(
   return statement;
 }
 
-/** Whether a shared immediate-transaction wrapper currently owns this writer. */
 export function hasActiveCodeGraphWriteTransaction(
   db: CodeGraphDatabase,
 ): boolean {
   return activeWriteTransactions.has(db);
 }
 
-/**
- * How long a code-graph connection waits for another connection's lock. Pass
- * it as the `timeout` open option, never as a later `PRAGMA busy_timeout`: a
- * statement that runs first (the WAL switch included) would otherwise fail at
- * once with "database is locked" when another process holds the file.
- */
 export const CODE_GRAPH_BUSY_TIMEOUT_MS = 5_000;
 
 const WAL_SWITCH_RETRY_MS = 10;
@@ -84,13 +72,6 @@ export function openCodeGraphDatabase(dbPath: string): CodeGraphDatabase {
   return db;
 }
 
-/**
- * Converting a rollback-journal file to WAL upgrades a read lock to a write
- * lock. When two processes convert at once, SQLite skips the busy handler for
- * one of them to avoid a deadlock and fails it with SQLITE_BUSY, so the switch
- * is retried until the busy timeout runs out. A file already in WAL mode needs
- * only a read lock, which the busy handler covers.
- */
 function switchToWriteAheadLog(db: DatabaseSync): void {
   const deadline = Date.now() + CODE_GRAPH_BUSY_TIMEOUT_MS;
   for (;;) {
@@ -126,15 +107,12 @@ export function withImmediateTransaction<T>(
   } catch (error) {
     try {
       db.exec('ROLLBACK;');
-    } catch {
-      // The transaction may already be gone; the original error matters more.
-    }
+    } catch {}
     activeWriteTransactions.delete(db);
     throw error;
   }
 }
 
-/** Holds one SQLite write transaction across asynchronous build work. */
 export async function withImmediateTransactionAsync<T>(
   db: CodeGraphDatabase,
   fn: () => Promise<T>,
@@ -152,9 +130,7 @@ export async function withImmediateTransactionAsync<T>(
   } catch (error) {
     try {
       db.exec('ROLLBACK;');
-    } catch {
-      // Preserve the build failure.
-    }
+    } catch {}
     activeWriteTransactions.delete(db);
     throw error;
   }
@@ -241,25 +217,12 @@ export function getMetadataValue(
   return requireString(requireRow(row), 'value');
 }
 
-/**
- * The metadata the code-graph scheduler compares before deciding whether a
- * worktree graph is stale, plus whether any build ever completed.
- */
 export interface CodeGraphFingerprintMetadata {
   fingerprint: string | null;
   schemaVersion: number | null;
   extractorVersion: number | null;
-  /** A completed (or legacy last-build) marker exists. */
   completed: boolean;
-  /**
-   * A build published without its derived analysis, and no derive has
-   * answered it yet (its worker was superseded, canceled or stopped).
-   */
   derivedPending?: boolean;
-  /**
-   * The last build's stamp: distinct for every build and seed of this
-   * database, unchanged by deferred derived analysis.
-   */
   lastBuildAt?: string | null;
 }
 
@@ -271,15 +234,6 @@ function parseMetadataVersion(value: string | null): number | null {
   return Number.isInteger(parsed) ? parsed : null;
 }
 
-/**
- * Reads the staleness-comparison metadata from an already-open graph database.
- *
- * Shared by the read worker and the fingerprint module so both agree on how
- * the version columns are parsed. Callers on the Electron main thread must go
- * through the read worker rather than opening the database themselves: these
- * graphs reach hundreds of megabytes, and a synchronous open plus three
- * `StatementSync.get()` calls blocks the main thread on `pread`.
- */
 export function readCodeGraphFingerprintMetadata(
   db: CodeGraphDatabase,
 ): CodeGraphFingerprintMetadata {

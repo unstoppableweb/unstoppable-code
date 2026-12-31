@@ -32,7 +32,11 @@ import { useAppAdvisorWatchersStore } from '@/stores/appAdvisorWatchersStore';
 import { useChatStore } from '@/stores/chatStore';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
-import { useGitHubStore } from '@/stores/githubStore';
+import {
+  chatFailurePlace,
+  failureDetails,
+  type ActionFailureInput,
+} from '@/stores/actionFailureStore';
 import {
   isExecutionRecordMissing,
   usePipelineRunsStore,
@@ -47,6 +51,7 @@ import {
   type OpenTrackedPlanOptions,
 } from '@/lib/plans/open-tracked-plan';
 import { collectVisibleExecutionTreeNodes } from '@/lib/executionTree';
+import type { PipelineRunRowState } from '@/lib/pipelineRunRowState';
 import { revealChatPanel } from '@/lib/panels/reveal-chat-panel';
 import { detectChatStoreSurface } from '@/stores/chat/surface';
 import { AdvisorEtaStatus } from '@/components/activity/AdvisorEtaBadge';
@@ -55,9 +60,26 @@ import type { PipelinePluginCollectionRunContext } from '@/components/activity/P
 import { WatcherManagementButton } from '@/components/watchers/WatcherManagementButton';
 import { watchersForPipelineExecution } from '@/components/watchers/watcherFilters';
 import { PlanReadyPipelineModal } from './PlanReadyPipelineModal';
-import { openAgentArtifactNavigation } from './agent-artifact-navigation';
+import {
+  openAgentArtifactNavigation,
+  raiseCardFailure,
+} from './agent-artifact-navigation';
 
 const requestedExecutionRows = new Set<string>();
+
+type RowStatesById = Readonly<Record<string, PipelineRunRowState>>;
+
+function pickRowStates(
+  rowStatesById: RowStatesById,
+  executionIds: readonly string[],
+): RowStatesById {
+  const picked: Record<string, PipelineRunRowState> = {};
+  for (const executionId of executionIds) {
+    const row = rowStatesById[executionId];
+    if (row) picked[executionId] = row;
+  }
+  return picked;
+}
 
 function executionPlanPath(state: ExecutionState): string | undefined {
   return (
@@ -71,10 +93,6 @@ interface PipelineRunArtifactCardProps {
   chatTarget?: { projectId: string; worktreeId: string; chatId: string };
 }
 
-/**
- * A run's plan opens beside the chat showing this card when both belong to
- * the same worktree; otherwise beside that worktree's active chat.
- */
 function planOpenOptionsForChat(
   chatTarget: PipelineRunArtifactCardProps['chatTarget'],
   projectId: string,
@@ -92,8 +110,6 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
 }: PipelineRunArtifactCardProps): JSX.Element {
   const {
     summaries,
-    rowStatesById,
-    statesById,
     loadDetails,
     loadRowState,
     retryExecution,
@@ -103,8 +119,6 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
   } = usePipelineRunsStore(
     useShallow((state) => ({
       summaries: state.summaries,
-      rowStatesById: state.rowStatesById,
-      statesById: state.statesById,
       loadDetails: state.loadExecutionDetails,
       loadRowState: state.loadExecutionRowState,
       retryExecution: state.retryExecution,
@@ -113,11 +127,6 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
       advisorSnapshots: state.advisorSnapshotsByExecutionId,
     })),
   );
-  // Main has no record of this run (deleted with its worktree, say): the
-  // card says so instead of the receipt's stale status (CAN-9866). The
-  // marker is live-only: an archived transcript's runs live in its archive,
-  // which the live store never reads, so they never show as "not found".
-  // Archived containers and archived standalone chats both count.
   const transcriptSource = useContext(DelegationTranscriptSourceContext);
   const inArchivedTranscript =
     transcriptSource?.archivedContainerId !== undefined ||
@@ -135,7 +144,6 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
   const canExecutePipelines =
     scopeCapabilities.pipelines === 'execute' &&
     !(chatTarget && isPairedComputerId(chatTarget.projectId));
-  const addToast = useGitHubStore((state) => state.addToast);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [resumingId, setResumingId] = useState<string | null>(null);
@@ -153,7 +161,9 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
   const [pipelineRunning, setPipelineRunning] = useState(false);
   const [pipelineRunError, setPipelineRunError] = useState<string | null>(null);
   const remoteControlHostRef = useRef<HTMLDivElement>(null);
-  const rowExecutionState = rowStatesById[receipt.executionId];
+  const rowExecutionState = usePipelineRunsStore(
+    (state) => state.rowStatesById[receipt.executionId],
+  );
 
   const liveOverride = useMemo(():
     | PipelineRunReceiptLiveOverride
@@ -181,21 +191,26 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
     () => visibleNodes.map((visibleNode) => visibleNode.summary.id),
     [visibleNodes],
   );
-  // A lightweight summary interest keeps these rows live under execution
-  // events and across run-list scope changes, even when the card sits outside
-  // the selected worktree. Cards never take detail or log interest.
   usePipelineExecutionSummaryInterest(visibleExecutionIds);
+  const visibleRowStates = usePipelineRunsStore(
+    useShallow((state) =>
+      pickRowStates(state.rowStatesById, visibleExecutionIds),
+    ),
+  );
+  const rowsWhileMissing = usePipelineRunsStore((state) =>
+    visibleExecutionIds.every((id) => state.rowStatesById[id])
+      ? null
+      : state.rowStatesById,
+  );
 
-  // Runs this card has read. A run main has no record of is read again only
-  // when a card mounts anew (its record may be back), not each time another
-  // run's row loads.
   const readExecutionIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
+    if (rowsWhileMissing === null) return;
     const { missingExecutionIds } = usePipelineRunsStore.getState();
     for (const visibleNode of visibleNodes) {
       const executionId = visibleNode.summary.id;
       if (
-        rowStatesById[executionId] ||
+        rowsWhileMissing[executionId] ||
         requestedExecutionRows.has(executionId) ||
         (missingExecutionIds[executionId] !== undefined &&
           readExecutionIdsRef.current.has(executionId))
@@ -208,15 +223,11 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
         requestedExecutionRows.delete(executionId);
       });
     }
-  }, [loadRowState, rowStatesById, visibleNodes]);
+  }, [loadRowState, rowsWhileMissing, visibleNodes]);
 
-  const showError = (message: string): void =>
-    addToast(message, 'error', undefined, { category: 'Pipeline' });
-  // Opens a run from this card: the root with its breadcrumb stack and job.
-  // In the main window the run's panel opens beside this card's chat when
-  // the run belongs to the chat's worktree or task; the opener checks the
-  // owner. The App Advisor window hands off to the main window, which cannot
-  // carry a breadcrumb stack, so a child row opens that child's own panel.
+  const origin = chatTarget && chatFailurePlace(chatTarget);
+  const showError = (failure: Omit<ActionFailureInput, 'source'>): void =>
+    raiseCardFailure(origin, { source: 'chat-run', ...failure });
   const openExecution = (
     rootId: string,
     viewStack: readonly PipelineRunBreadcrumbEntry[] = [],
@@ -229,8 +240,6 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
     if (detectChatStoreSurface() === 'main') {
       void openPipelineExecutionFromUi({
         executionId: rootId,
-        // The card's owner describes its own run tree; a rerun source is
-        // resolved from its own record.
         ...(rootId === displaySummary.id ? { owner } : {}),
         target: {
           viewStack: viewStack.map((entry) => ({
@@ -252,12 +261,15 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
     }
     const leaf =
       viewStack.length > 0 ? viewStack[viewStack.length - 1] : undefined;
-    void openAgentArtifactNavigation({
-      kind: 'pipeline_execution',
-      executionId: leaf?.executionId ?? rootId,
-      ...owner,
-      ...(jobId ? { jobId } : {}),
-    });
+    void openAgentArtifactNavigation(
+      {
+        kind: 'pipeline_execution',
+        executionId: leaf?.executionId ?? rootId,
+        ...owner,
+        ...(jobId ? { jobId } : {}),
+      },
+      origin,
+    );
   };
   const setPending = (
     setter: (
@@ -278,9 +290,17 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
     try {
       const result = await window.pipelines.cancelExecution(executionId);
       if (!result.success)
-        showError(result.error ?? 'Failed to cancel execution');
+        showError({
+          message: "Couldn't stop this run.",
+          details: result.error,
+          retry: () => handleCancel(executionId),
+        });
     } catch (error: unknown) {
-      showError(extractIpcErrorMessage(error));
+      showError({
+        message: "Couldn't stop this run.",
+        ...failureDetails(error),
+        retry: () => handleCancel(executionId),
+      });
     } finally {
       setCancellingId(null);
     }
@@ -291,9 +311,17 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
     try {
       const result = await retryExecution(executionId);
       if (!result.success)
-        showError(result.error ?? 'Failed to retry execution');
+        showError({
+          message: "Couldn't try this run again.",
+          details: result.error,
+          retry: () => handleRetry(executionId),
+        });
     } catch (error: unknown) {
-      showError(extractIpcErrorMessage(error));
+      showError({
+        message: "Couldn't try this run again.",
+        ...failureDetails(error),
+        retry: () => handleRetry(executionId),
+      });
     } finally {
       setPending(setRetryingIds, executionId, false);
     }
@@ -310,9 +338,17 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
         pauseResponses?.length ? { pauseResponses } : {},
       );
       if (!result.success)
-        showError(result.error ?? 'Failed to resume execution');
+        showError({
+          message: "Couldn't resume this run.",
+          details: result.error,
+          retry: () => handleResume(executionId, pauseResponses),
+        });
     } catch (error: unknown) {
-      showError(extractIpcErrorMessage(error));
+      showError({
+        message: "Couldn't resume this run.",
+        ...failureDetails(error),
+        retry: () => handleResume(executionId, pauseResponses),
+      });
     } finally {
       setResumingId((current) => (current === executionId ? null : current));
     }
@@ -322,9 +358,18 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
     setPending(setRerunningIds, executionId, true);
     try {
       const result = await rerunExecution(executionId);
-      if (!result.success) showError(result.error ?? 'Failed to start over');
+      if (!result.success)
+        showError({
+          message: "Couldn't start this run over.",
+          details: result.error,
+          retry: () => handleRerun(executionId),
+        });
     } catch (error: unknown) {
-      showError(extractIpcErrorMessage(error));
+      showError({
+        message: "Couldn't start this run over.",
+        ...failureDetails(error),
+        retry: () => handleRerun(executionId),
+      });
     } finally {
       setPending(setRerunningIds, executionId, false);
     }
@@ -335,13 +380,14 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
       return;
     }
     const fullState =
-      statesById[executionId] ?? (await loadDetails(executionId));
+      usePipelineRunsStore.getState().statesById[executionId] ??
+      (await loadDetails(executionId));
     const summary = summaryLookup[executionId];
     const planId = fullState?.planId ?? summary?.planId;
     const projectId = fullState?.project_id ?? summary?.project_id;
     const worktreeId = fullState?.worktree_id ?? summary?.worktree_id;
     if (!planId || !projectId || !worktreeId) {
-      showError('This workflow run is not linked to a tracked plan');
+      showError({ message: "This run isn't linked to a plan." });
       return;
     }
     await openTrackedPlan(
@@ -358,9 +404,10 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
       return;
     }
     const fullState =
-      statesById[executionId] ?? (await loadDetails(executionId));
+      usePipelineRunsStore.getState().statesById[executionId] ??
+      (await loadDetails(executionId));
     if (!fullState) {
-      showError('Failed to load workflow execution details');
+      showError({ message: "Couldn't load this run's details." });
       return;
     }
     const filePath =
@@ -369,11 +416,9 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
         : (fullState.report_outputs?.report_file ??
           fullState.report_outputs?.report_json_file);
     if (!filePath) {
-      showError(`This workflow run does not have a saved ${kind} file`);
+      showError({ message: `This run has no saved ${kind} file.` });
       return;
     }
-    // The chat that receives the message may sit behind another tab, in a
-    // collapsed or covered group, or in a popped-out window.
     void revealChatPanel(chatTarget);
     await useChatStore
       .getState()
@@ -385,18 +430,20 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
       return;
     }
     const fullState =
-      statesById[executionId] ?? (await loadDetails(executionId));
+      usePipelineRunsStore.getState().statesById[executionId] ??
+      (await loadDetails(executionId));
     if (!fullState) {
-      showError('Failed to load workflow execution details');
+      showError({ message: "Couldn't load this run's details." });
       return;
     }
     if (!executionPlanPath(fullState)) {
-      showError('This workflow run does not have a saved plan file');
+      showError({ message: 'This run has no saved plan file.' });
       return;
     }
-    // A run with no project starts only by dispatch, never from a plan.
     if ((fullState.scope ?? fullState.target?.scope) === 'global') {
-      showError("A run with no project can't start a follow-up pipeline.");
+      showError({
+        message: "A run with no project can't start a follow-up workflow.",
+      });
       return;
     }
     setPipelineRunError(null);
@@ -512,15 +559,21 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
         action: { type: 'pipeline.debug_run', executionId },
       });
       if (!response.ok)
-        showError(response.error?.message ?? 'Failed to debug execution');
+        showError({
+          message: "Couldn't start debugging this run.",
+          details: response.error?.message,
+          retry: () => handleDebug(executionId),
+        });
     } catch (error: unknown) {
-      showError(extractIpcErrorMessage(error));
+      showError({
+        message: "Couldn't start debugging this run.",
+        ...failureDetails(error),
+        retry: () => handleDebug(executionId),
+      });
     } finally {
       setDebuggingFailureId(null);
     }
   };
-  // The shared card is memoized: its actions stay stable and call the latest
-  // handlers, which close over this render's state.
   const latestActions = useRef<Required<PipelineRunReceiptActions> | null>(
     null,
   );
@@ -642,7 +695,7 @@ export const PipelineRunArtifactCard = memo(function PipelineRunArtifactCard({
         <PipelineRunReceiptCard
           receipt={receipt}
           summaries={summaries}
-          statesById={rowStatesById}
+          statesById={visibleRowStates}
           liveOverride={liveOverride}
           recordMissing={recordMissing}
           expandedIds={expandedIds}

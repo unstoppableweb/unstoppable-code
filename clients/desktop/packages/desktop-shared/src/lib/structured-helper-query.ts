@@ -32,13 +32,6 @@ import type {
   TransientAgentRetryOptions,
 } from '@canopy/execution-engine/agent-failures/transient-retry';
 
-/*
- * The structured helper query for Electron main and pipeline steps. The
- * Claude query itself lives in execution-engine (CAN-9909 B2), where the
- * core daemon's agent host runs it too; this module adds main's Mod
- * admission provider and the Codex runner seam.
- */
-
 export {
   formatClaudeStreamError,
   getStructuredHelperQueryErrorUsage,
@@ -64,12 +57,6 @@ interface StructuredHelperQueryOptions<T> {
   model: string;
   systemPrompt: string;
   userMessage: string;
-  /**
-   * Resolved opt-in local memory preference (CAN-1969). When `true`,
-   * harness-native memory is suppressed on the helper launch; when `false`,
-   * provider defaults apply. Electron-main callers read the preferences file;
-   * subprocess callers resolve it via `localMemoryEnabledFromEnv()`.
-   */
   localMemoryEnabled: boolean;
   thinkingLevel?: ThinkingLevel;
   modelConfig?: AgentModelConfig;
@@ -90,24 +77,15 @@ export interface ClaudeStructuredHelperQueryOptions<
   maxTurns: number;
   abortController?: AbortController;
   claudeEnvOverride?: Record<string, string>;
-  /** Names removed from the child env after every other source. */
   omitEnv?: (name: string) => boolean;
   tools?: string[];
   allowedTools?: string[];
   disallowedTools?: string[];
   settingSources?: SettingSource[];
-  /** Host-resolved launch restrictions. When absent, the installed host provider is used. */
   claudeModAdmission?: ClaudeModAdmissionLaunch;
-  /**
-   * Restrict the launch to the MCP servers passed in `pluginRuntime`, ignoring
-   * every other source, including the signed-in account's connectors, which
-   * `settingSources` does not govern.
-   */
   strictMcpConfig?: boolean;
   spawnClaudeCodeProcess?: (options: SpawnOptions) => SpawnedProcess;
-  /** The displaced Claude launch gate for each attempt (CAN-9909); see the engine query. */
   admitDisplacedLaunch?: AdmitDisplacedClaudeHelper;
-  /** Run as a connector read (CAN-10503); see execution-engine's launch. */
   connectorRead?: ClaudeConnectorRead;
 }
 
@@ -115,19 +93,8 @@ export interface CodexStructuredHelperQueryOptions<
   T,
 > extends StructuredHelperQueryOptions<T> {
   combinedPrompt: string;
-  /**
-   * `report-only` keeps structured generation available while denying the
-   * model access to workspace/user files, network tools, MCP servers, and
-   * selected capabilities. Defaults to the normal read-only helper posture.
-   */
   permissionMode?: 'read-only' | 'report-only';
-  /**
-   * Thread-scoped Codex provider config used when AI Credits routing is
-   * active. Plain data resolved in the main process — no
-   * boundary violation. When set, `model` should already be the gateway slug.
-   */
   codexConfigOverride?: CodexConfig;
-  /** Gateway bearer-token env for the routed Codex path. */
   abortController?: AbortController;
   runner: CodexStructuredHelperRunner;
 }
@@ -143,14 +110,6 @@ export interface CodexStructuredHelperRunner {
   ): Promise<StructuredHelperQueryResult<T>>;
 }
 
-/**
- * Provider for helper transcript/runner purposes; never throws.
- *
- * AI Credits routing hands helpers a gateway slug (for example
- * `anthropic/claude-sonnet-5.5`) that is not a registry model id, so
- * `requireProviderForModel` would reject it before the first attempt. Gateway
- * slugs are attributed to the harness that runs them instead (CAN-3866).
- */
 export function resolveHelperTranscriptProvider(
   model: string,
   executionHarness?: 'claude' | 'codex',

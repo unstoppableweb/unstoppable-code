@@ -25,7 +25,6 @@ function receipt(value: unknown): string | undefined {
     : undefined;
 }
 
-/** Only a completed result paired with the app-owned Load tool can acknowledge. */
 export function openCodeDeferredResultReceipts(
   event: unknown,
   appServer: string,
@@ -66,7 +65,6 @@ export function openCodeDeferredResultReceipts(
     const output = parse(block.output);
     const direct = receipt(output);
     if (direct) receipts.add(direct);
-    // Pinned OpenCode 1.18.34 completedToolRawOutput wraps the MCP text.
     if (
       isRecord(output) &&
       output.isError !== true &&
@@ -75,7 +73,6 @@ export function openCodeDeferredResultReceipts(
       const native = receipt(parse(output.output));
       if (native) receipts.add(native);
     }
-    // Native MCP output is either a result envelope or ACP content blocks.
     const content =
       isRecord(output) && output.isError !== true ? output.content : output;
     if (!Array.isArray(content) || content.length > 100) continue;

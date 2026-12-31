@@ -27,7 +27,6 @@ export const ENVIRONMENT_MAX_CURSOR_LENGTH = 2048;
 export const ENVIRONMENT_MAX_LABEL_LENGTH = 200;
 
 const idSchema = z.string().trim().min(1).max(ENVIRONMENT_MAX_ID_LENGTH);
-// Nonblank, sent with its whitespace, as the project actions send text.
 const messageSchema = z
   .string()
   .min(1)
@@ -59,10 +58,6 @@ const worktreeListActionSchema = z.strictObject({
   cursor: cursorSchema.optional(),
 });
 
-/**
- * `inWorktreeId` names the worktree to list: the dispatch envelope strips a
- * caller-supplied `worktreeId` because it is the trusted scope field.
- */
 const chatListActionSchema = z.strictObject({
   type: z.literal('chat.list'),
   inWorktreeId: idSchema.optional(),
@@ -82,7 +77,6 @@ const chatCreateActionSchema = z.strictObject({
   placement: z.enum(ENVIRONMENT_CHAT_CREATE_PLACEMENTS).default('current'),
   model: idSchema.optional(),
   thinkingLevel: z.enum(THINKING_LEVELS).optional(),
-  /** The model's own harness or one of its models.list harnessChoices. */
   executionHarness: agentExecutionHarnessSchema.optional(),
   title: labelSchema.optional(),
   watchers: inlineWatchersSchema.optional(),

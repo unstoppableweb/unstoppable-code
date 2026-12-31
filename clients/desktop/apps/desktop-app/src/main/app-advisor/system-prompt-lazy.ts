@@ -1,11 +1,3 @@
-/**
- * Main's one way to the Orchestrator's system prompt and Slack guidance
- * (`system-prompt.ts`): text with no state, built as `out/main/system-prompt.js`
- * and loaded with the first Orchestrator turn, so startup doesn't parse it.
- *
- * Use `import type` for `system-prompt.ts` elsewhere in main: a static import
- * puts the text back into main's bundle.
- */
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import type * as SystemPrompt from './system-prompt';
@@ -21,7 +13,6 @@ function isSystemPrompt(value: unknown): value is typeof SystemPrompt {
   );
 }
 
-/** The prompt texts; a load that throws keeps nothing, so the next call retries. */
 export function orchestratorPrompts(): typeof SystemPrompt {
   if (loaded) return loaded;
   const built: unknown = createRequire(__filename)(

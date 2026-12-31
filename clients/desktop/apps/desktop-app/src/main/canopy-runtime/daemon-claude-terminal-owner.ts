@@ -5,19 +5,6 @@ import type {
 import { redeemClaudeTerminalLaunch } from '../terminal/daemon-claude-terminal-hook-route';
 import type { ClaudeTerminalSessionService } from '../integration/claude-terminal-session-service';
 
-/*
- * Electron main's answers to a daemon-owned Claude terminal session's
- * requests (CAN-9905, `claudeTerminal.*` on `worker.agent.hostRequests`).
- * None of them decides a tool call by main's approval policy:
- * - credentials: the launch's route token, for a launch main started and
- *   vouched for, once;
- * - approval card: shows the card the daemon asked for and returns the click;
- * - Code Graph context and prompt facts: read-only text and facts;
- * - Bot mode check: Bot modes stay main's (CAN-10155), asked only for a turn
- *   they govern;
- * - hook observed: main's presentation of a hook the daemon answered.
- */
-
 type ClaudeTerminalRequest = Extract<
   WorkerAgentHostActionRequest,
   { kind: `claudeTerminal.${string}` }
@@ -36,7 +23,6 @@ export async function answerDaemonClaudeTerminalRequest(
   switch (request.kind) {
     case 'claudeTerminal.launch.credentials': {
       const token = redeemClaudeTerminalLaunch(request);
-      // Never logged; the refusal names no token.
       return token === null
         ? {
             status: 'failure',

@@ -25,25 +25,13 @@ export interface RuntimeOperation {
   kind: 'query' | 'instruction' | 'stream';
   plane: 'core' | 'worker';
   owner: string;
-  /** The params schema declares `_meta`, so a framed host keeps it in params. */
   declaresMeta: boolean;
-  /**
-   * The error schema declares `core.runtime.notAdmitted`, so a refusal
-   * before admission carries it.
-   */
   declaresNotAdmitted: boolean;
-  /** Error schema declares `core.runtime.outcomeUnknown`. */
   declaresOutcomeUnknown?: boolean;
-  /** Instruction idempotency mode; absent for queries and streams. */
   idempotency?: CanopyInstructionDefinition['idempotency'];
-  /**
-   * The schema-valid refusal kind and retry the control plane answers with
-   * when a connection is saturated.
-   */
   overload?: CanopyOverloadShape;
 }
 
-/** The kind and retry of a connection-overload refusal. */
 export interface CanopyOverloadShape {
   readonly kind: 'resource_exhausted' | 'unavailable';
   readonly retry: Readonly<CanopyRetryDirective>;
@@ -83,9 +71,6 @@ function overloadFor(
     idempotency === 'keyed'
       ? [OVERLOAD_SAME_KEY, OVERLOAD_NEVER]
       : [OVERLOAD_SAME_REQUEST, OVERLOAD_NEVER];
-  // A schema that reserves `resource_exhausted` for its own refusal (a
-  // hosted cap, say) still declares a plain `unavailable` for refusals
-  // before anything ran; the overload is one of those.
   for (const kind of OVERLOAD_KINDS)
     for (const retry of retries) {
       const shape = Object.freeze({ kind, retry });
@@ -107,10 +92,6 @@ export interface OperationRegistryOptions {
   owners: readonly RuntimeOperationOwner[];
 }
 
-/**
- * Validates operation ownership metadata. Handler admission stays with the
- * dispatcher; this holds no handlers.
- */
 export function createOperationRegistry(
   options: OperationRegistryOptions,
 ): readonly RuntimeOperation[] {
@@ -167,7 +148,6 @@ export function createOperationRegistry(
     idempotency: CanopyInstructionDefinition['idempotency'] | undefined,
     declaresNotAdmitted: boolean,
   ): CanopyOverloadShape => {
-    // Legacy clients pin a same-request refusal before admission.
     if (
       idempotency === 'keyed' &&
       CANOPY_LEGACY_SAME_REQUEST_OVERLOAD_OPERATIONS.has(name)

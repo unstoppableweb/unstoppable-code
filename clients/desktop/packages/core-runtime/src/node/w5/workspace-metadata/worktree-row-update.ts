@@ -7,57 +7,28 @@ import {
   type WorktreeListRepository,
 } from '../worktree-list-repository';
 
-/*
- * One worktree row, decided and written under its list's W5 lock (CAN-10303):
- * the daemon's writer for the lifecycle decisions a wire call makes after its
- * Git work, as the desktop's `updateWorkspaceWorktree` is for its own. Each
- * call is one unkeyed commit; it adds no writer beside the daemon's W5
- * authority.
- */
-
-/** A list row with the lifecycle fields these decisions write. */
 export type W5WorktreeLifecycleRow = W5WorktreeListReadRow & {
   setupPhase?: unknown;
   creation?: unknown;
 };
 
-/** The row fields a lifecycle decision may clear. */
 export const W5_WORKTREE_LIFECYCLE_ROW_FIELDS: ReadonlySet<string> = new Set([
   'setupPhase',
   'creation',
 ]);
 
 export interface W5WorktreeRowUpdate {
-  /**
-   * Applies `apply` to the row at `worktreeId` and writes what it answers;
-   * `null`, or the row itself, writes nothing. No list is no row. A list it
-   * cannot read, or one missing rows it cannot read when the row is not
-   * among those it can, is refused: no answer would be trustworthy.
-   */
   update(
     workspaceId: string,
     worktreeId: string,
     operation: string,
     apply: (row: W5WorktreeLifecycleRow) => W5WorktreeLifecycleRow | null,
   ): Promise<{ found: boolean; row: W5WorktreeLifecycleRow | null }>;
-  /**
-   * The row at `worktreeId` as stored now, without the list's lock;
-   * `undefined` when the list has none. Refused as `update` refuses, and,
-   * with `complete`, when the list left out rows it could not read.
-   */
   read(
     workspaceId: string,
     worktreeId: string,
     options?: { readonly complete?: boolean },
   ): Promise<W5WorktreeLifecycleRow | undefined>;
-  /**
-   * CAN-10304: applies `apply` to the whole list and writes the rows it
-   * answers, in one commit under the list's lock; `rows: null` writes
-   * nothing. An absent list reads as empty. A list it cannot read, or one
-   * missing rows it cannot read, is refused: a create can't prove a name or
-   * path free. `beforeWrite` runs just before the write. `expectedRevisions`
-   * is checked by the same commit, under the list's lock (CAN-10304).
-   */
   updateList<R>(
     workspaceId: string,
     operation: string,
@@ -71,7 +42,6 @@ export interface W5WorktreeRowUpdate {
   ): Promise<R>;
 }
 
-/** A whole-list decision: the rows to write (`null` writes nothing) and its answer. */
 export interface ListDecision<R> {
   readonly rows: W5WorktreeLifecycleRow[] | null;
   readonly result: R;
@@ -81,10 +51,6 @@ type ListRead = Awaited<
   ReturnType<WorktreeListRepository<W5WorktreeLifecycleRow>['read']>
 >;
 
-/**
- * The row at `worktreeId`, `undefined` when the list (or an absent one) has
- * none, or a refusal when the answer can't be trusted.
- */
 function rowOf(
   list: ListRead,
   workspaceId: string,
@@ -106,10 +72,6 @@ function rowOf(
   return row;
 }
 
-/**
- * Every row of the list, or the desktop's own refusal (U2) when the list
- * can't prove absence, so both hosts answer an unreadable list alike.
- */
 function wholeListOf(list: ListRead): readonly W5WorktreeLifecycleRow[] {
   if (list.authority === 'absent') return [];
   if (list.authority !== 'ok' || !list.complete)
@@ -121,13 +83,11 @@ function wholeListOf(list: ListRead): readonly W5WorktreeLifecycleRow[] {
 
 export function createW5WorktreeRowUpdate(deps: {
   readonly store: Pick<W5CommitLogFileStore, 'withCommit'>;
-  /** Admits the call to the list's storage. */
   readonly admit: <T>(run: () => Promise<T>) => Promise<T>;
   readonly list: Pick<
     WorktreeListRepository<W5WorktreeLifecycleRow>,
     'read' | 'replace'
   >;
-  /** The list file's lock path. */
   readonly lockPath: (workspaceId: string) => string;
 }): W5WorktreeRowUpdate {
   return {

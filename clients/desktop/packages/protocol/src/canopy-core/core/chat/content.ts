@@ -19,19 +19,11 @@ const scope = CanopyWorkspaceScopeSchema.safeExtend({
   chatId: safeId,
 });
 
-/**
- * Serialized bytes of one bounded block page. Every wrapper it crosses (the
- * renderer relay, the Portal reply, its completed event, a batch and the
- * browser poll) caps at {@link TRANSCRIPT_READ_WRAPPER_BYTES}.
- */
 export const TRANSCRIPT_BOUNDED_BLOCK_PAGE_BYTES = 768 * 1024;
 export const TRANSCRIPT_READ_WRAPPER_BYTES = 1024 * 1024;
-/** The most blocks one page names, in either projection. */
 export const TRANSCRIPT_BLOCK_PAGE_LIMIT = 512;
-/** Characters of a readable field a bounded preview keeps. */
 export const TRANSCRIPT_BLOCK_PREVIEW_CHARS = 4_000;
 
-/** Body fields a content read may select; never a digest or path. */
 export const TranscriptContentFieldSchema = z.enum([
   'output',
   'input',
@@ -43,15 +35,27 @@ export type TranscriptContentField = z.infer<
   typeof TranscriptContentFieldSchema
 >;
 
-/**
- * `stored` (the default) reads only a body stored apart from its row.
- * `logical` reads the stored body when there is one and otherwise the inline
- * field, so a field shortened for display reads in full.
- */
 export const TranscriptFieldSourceSchema = z.enum(['stored', 'logical']);
 export type TranscriptFieldSource = z.infer<typeof TranscriptFieldSourceSchema>;
 
-/** Archive and target rules shared by both reads of one stored row. */
+export const CHAT_TURN_RECORD_MAX_IDS = 512;
+export const CHAT_TURN_RECORD_MAX_NEWEST = 16;
+
+export const CoreChatTurnRecordSelectorSchema = z.union([
+  z.strictObject({
+    messageIds: z
+      .array(z.string().min(1).max(512))
+      .min(1)
+      .max(CHAT_TURN_RECORD_MAX_IDS),
+  }),
+  z.strictObject({
+    newest: z.number().int().min(1).max(CHAT_TURN_RECORD_MAX_NEWEST),
+  }),
+]);
+export type CoreChatTurnRecordSelector = z.output<
+  typeof CoreChatTurnRecordSelectorSchema
+>;
+
 function checkRowRead(
   params: {
     scope: { worktreeId?: string; chatId?: string };
@@ -92,23 +96,20 @@ export const CoreChatContentReadParamsSchema = z
     scope,
     archivedContainerId: safeId.optional(),
     standaloneHistory: z.literal(true).optional(),
-    /** Absent or `primary`: the chat's transcript; `delegation`: a child stream. */
     target: TranscriptTargetSchema.optional(),
     messageId: z.string().min(1).max(512),
-    /** The block's ordinal in the row's logical block list. */
     blockOrdinal: ordinal,
     field: TranscriptContentFieldSchema,
     fieldSource: TranscriptFieldSourceSchema.optional(),
-    /** Byte offset in the stored encoding of the field's body. */
     offset: ordinal,
     limit: ordinal.min(4).max(65_536),
+    turnRecords: CoreChatTurnRecordSelectorSchema.optional(),
   })
   .superRefine(checkRowRead);
 export type CoreChatContentReadParams = z.output<
   typeof CoreChatContentReadParamsSchema
 >;
 
-/** The same byte-range result `core.chat.toolOutput.read` returns. */
 export const CoreChatContentReadResultSchema = z.object({
   text: z.string(),
   nextOffset: ordinal.optional(),
@@ -134,23 +135,11 @@ export const CoreChatTranscriptBlocksPageParamsSchema = z
     scope,
     archivedContainerId: safeId.optional(),
     standaloneHistory: z.literal(true).optional(),
-    /** Absent or `primary`: the chat's transcript; `delegation`: a child stream. */
     target: TranscriptTargetSchema.optional(),
     messageId: z.string().min(1).max(512),
-    /** First logical block ordinal of a first page. */
     firstBlockOrdinal: ordinal.optional(),
-    /**
-     * A later page continues with the opaque cursor the previous page
-     * returned; it binds scope, archive, target, message, revision and
-     * position, and a cursor from any other read fails.
-     */
     cursor: z.string().min(1).max(2048).optional(),
     limit: ordinal.min(1).max(TRANSCRIPT_BLOCK_PAGE_LIMIT),
-    /**
-     * `bounded-v1` returns typed entries within
-     * {@link TRANSCRIPT_BOUNDED_BLOCK_PAGE_BYTES}; absent returns the raw
-     * blocks, whose size is not bounded.
-     */
     projection: z.literal('bounded-v1').optional(),
   })
   .superRefine(checkRowRead)
@@ -163,20 +152,13 @@ export type CoreChatTranscriptBlocksPageParams = z.output<
   typeof CoreChatTranscriptBlocksPageParamsSchema
 >;
 
-/**
- * One ordinal page of a row's logical block list, whether the row stores
- * its blocks inline or in block pages.
- */
 export const CoreChatTranscriptRawBlocksPageResultSchema = z
   .object({
     messageId: z.string(),
     firstBlockOrdinal: ordinal,
     blocks: z.array(z.unknown()),
-    /** Total logical blocks in the row. */
     blockCount: ordinal,
-    /** Absent once the page reaches the last block. */
     nextBlockOrdinal: ordinal.optional(),
-    /** The next page's cursor, present exactly when `nextBlockOrdinal` is. */
     cursor: z.string().min(1).max(2048).optional(),
     transcriptRevision: ordinal,
     runTruncated: z.literal(true).optional(),
@@ -189,7 +171,6 @@ export type CoreChatTranscriptRawBlocksPageResult = z.output<
   typeof CoreChatTranscriptRawBlocksPageResultSchema
 >;
 
-/** Block types a bounded page carries; any other block is a `notice`. */
 export const TRANSCRIPT_BOUNDED_BLOCK_TYPES = [
   'text',
   'thinking',
@@ -207,11 +188,6 @@ const BoundedBlockSchema = z
     'A bounded block carries no body reference or host path.',
   );
 
-/**
- * One block of a bounded page. `preview` lists the readable fields it cut or
- * stores apart; each reads in full with `fieldSource: 'logical'`. `notice`
- * stands for a block the page cannot carry.
- */
 export const TranscriptBoundedBlockEntrySchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('block'),
@@ -249,11 +225,6 @@ export type TranscriptBoundedBlockEntry = z.output<
   typeof TranscriptBoundedBlockEntrySchema
 >;
 
-/**
- * Entries name consecutive ordinals from `firstBlockOrdinal`; a cursor and the
- * next ordinal continue exactly where they end, and only a page at the row's
- * end may be empty.
- */
 function checkBoundedPage(
   page: {
     firstBlockOrdinal: number;
@@ -327,7 +298,6 @@ export type CoreChatTranscriptBoundedBlocksPageResult = z.output<
   typeof CoreChatTranscriptBoundedBlocksPageResultSchema
 >;
 
-/** Raw blocks, or bounded entries when the request asked for `bounded-v1`. */
 export const CoreChatTranscriptBlocksPageResultSchema = z.union([
   CoreChatTranscriptRawBlocksPageResultSchema,
   CoreChatTranscriptBoundedBlocksPageResultSchema,

@@ -37,12 +37,19 @@ function record(value: unknown): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value));
 }
 
+function shownAccountId(value: unknown): string | null {
+  const id = record(value).accountId;
+  if (id !== null && typeof id !== 'string') {
+    throw new Error('Invalid memory sync request.');
+  }
+  return id;
+}
+
 function mode(value: unknown): 'sync' | 'device_only' {
   if (value === 'sync' || value === 'device_only') return value;
   throw new Error('Invalid memory sync request.');
 }
 
-/** Only the fields a person can change, each checked. */
 function settingsPatch(value: unknown): MemorySyncSettingsPatch {
   const request = record(value);
   const patch: MemorySyncSettingsPatch = {};
@@ -86,12 +93,6 @@ function previewId(value: unknown): string {
   return id;
 }
 
-/**
- * The workspace whose bound cloud project a control acts on, when one is
- * named; undefined means the memories saved for every project. Main
- * resolves it to a project scope through the workspace's own binding, so an
- * ID no workspace of the account is bound by maps to no scope.
- */
 function optionalWorkspaceId(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined;
   const id = record(value).workspaceId;
@@ -131,7 +132,8 @@ export function registerMemorySyncHandlers(): void {
   );
   registerIpcHandler<[unknown], MemorySyncControlResult>(
     IPC_CHANNELS.memorySyncUpdateSettings,
-    (_event, value) => updateMemorySyncSettings(settingsPatch(value)),
+    (_event, value) =>
+      updateMemorySyncSettings(settingsPatch(value), shownAccountId(value)),
   );
   registerIpcHandler<[unknown], MemorySyncPreviewResult>(
     IPC_CHANNELS.memorySyncPreviewMerge,
@@ -153,7 +155,11 @@ export function registerMemorySyncHandlers(): void {
       if (action !== 'restore' && action !== 'dismiss') {
         throw new Error('Invalid memory sync request.');
       }
-      return settleMemorySyncConflict(documentPath(value), action);
+      return settleMemorySyncConflict(
+        documentPath(value),
+        action,
+        shownAccountId(value),
+      );
     },
   );
   registerIpcHandler<[unknown], MemorySyncHistoryResult>(
@@ -168,7 +174,10 @@ export function registerMemorySyncHandlers(): void {
   registerIpcHandler<[unknown], MemorySyncControlResult>(
     IPC_CHANNELS.memorySyncRestore,
     (_event, value) =>
-      restoreMemorySyncRevision(revisionNumber(value, 'revision')),
+      restoreMemorySyncRevision(
+        revisionNumber(value, 'revision'),
+        shownAccountId(value),
+      ),
   );
   registerIpcHandler<[unknown], MemorySyncControlResult>(
     IPC_CHANNELS.memorySyncDeleteFromCloud,
@@ -176,7 +185,7 @@ export function registerMemorySyncHandlers(): void {
       if (record(value).confirmed !== true) {
         throw new Error('Invalid memory sync request.');
       }
-      return deleteMemorySyncFromCloud();
+      return deleteMemorySyncFromCloud(shownAccountId(value));
     },
   );
   registerIpcHandler<[unknown], MemorySyncControlResult>(
@@ -186,7 +195,11 @@ export function registerMemorySyncHandlers(): void {
       if (typeof keepOnThisComputer !== 'boolean') {
         throw new Error('Invalid memory sync request.');
       }
-      return setMemorySyncProjectMemory(workspaceId(value), keepOnThisComputer);
+      return setMemorySyncProjectMemory(
+        workspaceId(value),
+        keepOnThisComputer,
+        shownAccountId(value),
+      );
     },
   );
 }

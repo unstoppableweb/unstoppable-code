@@ -1,18 +1,9 @@
-/**
- * Browser-safe contract for the `create-worktree` host step.
- *
- * The executor parses inputs with {@link parseCreateWorktreeInputs}; desktop
- * main creates the worktree through its canonical creation boundary. The CLI
- * injects a routed creation host when W5 ownership selects it, and otherwise
- * keeps the Node fallback. Both CLI paths refuse desktop-only inputs.
- */
 import { presentInput, SAFE_ID_RE, type HostInputParse } from './host-actions';
 
 export const WORKTREE_SETUP_MODES = ['skip', 'run', 'run_and_wait'] as const;
 
 export type WorktreeSetupMode = (typeof WORKTREE_SETUP_MODES)[number];
 
-/** `setup_state` values; the output stays `''` before setup is admitted. */
 export type WorktreeSetupState =
   | 'skipped'
   | 'started'
@@ -32,17 +23,11 @@ export interface CreateWorktreeInputs {
   baseBranch?: string;
   baseTaskId?: string;
   repair: boolean;
-  /** Absent when omitted, so the boundary keeps its own default. */
   restoreClaudeMd?: boolean;
   setup: WorktreeSetupMode;
-  /** A group name; creation never removes or addresses a group by id. */
   group?: string;
 }
 
-/**
- * Every output the action declares except `failure_reason`, which the
- * executor (or the CLI fallback) adds.
- */
 export const CREATE_WORKTREE_OUTPUTS = [
   'project_id',
   'task_id',
@@ -63,7 +48,6 @@ export const CREATE_WORKTREE_OUTPUTS = [
 
 export type CreateWorktreeOutputName = (typeof CREATE_WORKTREE_OUTPUTS)[number];
 
-/** Every output `''` except `grouped`/`group_created: 'false'`. */
 export function emptyCreateWorktreeOutputs(): Record<string, string> {
   const outputs: Record<string, string> = {};
   for (const name of CREATE_WORKTREE_OUTPUTS) {
@@ -74,7 +58,6 @@ export function emptyCreateWorktreeOutputs(): Record<string, string> {
   return outputs;
 }
 
-/** Both identifier pairs, so YAML written against either name keeps working. */
 export function createWorktreeIdentifierOutputs(
   projectId: string,
   taskId: string,
@@ -97,7 +80,6 @@ function conflictMessage(input: string, other: string): string {
   return `${ACTION} "${input}" can't be combined with "${other}"`;
 }
 
-/** Two alias inputs: either may be set; both must agree after trimming. */
 function parseAliasedId(
   inputs: Record<string, string | undefined>,
   primary: string,
@@ -205,10 +187,6 @@ function parseBranchSelection(
   };
 }
 
-/**
- * Validates in input order so the first failure is deterministic. Branch-name
- * validity (Git ref rules, collisions) is left to the creation boundary.
- */
 export function parseCreateWorktreeInputs(
   inputs: Record<string, string | undefined>,
 ): HostInputParse<CreateWorktreeInputs> {
@@ -228,8 +206,6 @@ export function parseCreateWorktreeInputs(
   if (!restoreClaudeMd.ok) return restoreClaudeMd;
   const setup = parseSetupMode(inputs);
   if (!setup.ok) return setup;
-  // Creating never removes a group: `none` is a name to join here, and means
-  // "remove" only to move-to-group (CAN-5479).
   const group = presentInput(inputs, 'group');
   return {
     ok: true,

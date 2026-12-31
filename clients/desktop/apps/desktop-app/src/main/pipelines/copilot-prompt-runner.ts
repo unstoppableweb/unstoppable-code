@@ -56,11 +56,9 @@ export async function runDesktopCopilotPipelinePrompt(
         projectId: request.projectId ?? 'pipeline',
         worktreeId: request.executionId,
         chatId: sessionKey,
-        // A pipeline step: its step port decides it (CAN-10162 C4).
         chatTurn: false,
         provider: 'copilot',
         workspaceRoot: request.cwd,
-        // The preset is a ceiling below. Full Access still honors saved denies.
         mode:
           request.permissionPreset === 'dangerous_all' ? 'full-access' : 'ask',
         sessionRules: [],
@@ -106,7 +104,6 @@ export async function runDesktopCopilotPipelinePrompt(
             mcpHttpProxyService: proxy,
             sessionId: sessionKey,
             packageOverlay: request.packageOverlay,
-            // A workflow prompt has no one to pick an account (CAN-6232).
             accountResolution: 'unattended',
             inheritedCursorCapabilities: inherited,
             inheritedPluginRefs,
@@ -148,7 +145,6 @@ export async function runDesktopCopilotPipelinePrompt(
           ) {
             return { decision: 'deny' };
           }
-          // Use the trusted structured MCP identity, never a flattened tool name.
           const target = {
             kind: 'mcp',
             server: call.server,

@@ -23,7 +23,6 @@ import type {
 } from '@canopy/desktop-shared/types/code-graph-tools';
 
 import { recordCodeGraphReadRoute } from '@canopy/desktop-shared/node/work-counters';
-import { getCodeGraphSourceBuildState } from '../code-graph/build-runner';
 import {
   repairWorktreeCodeGraphSummary,
   worktreeCodeGraphBuildState,
@@ -56,7 +55,6 @@ import {
   type DaemonCodeGraphSenderSurface,
 } from '../code-graph/daemon-code-graph-route-context';
 import {
-  combinedCodeGraphBuildState,
   noteDaemonCodeGraphBuildSettled,
   selectDaemonCodeGraphExclusion,
   type DaemonCodeGraphRouteContext,
@@ -109,10 +107,6 @@ function baseOutcomeMessage(
   return 'Generation failed for this repository. Try again.';
 }
 
-/**
- * The `worker.codeGraph.build` refusal code, when the build was refused, in
- * process or by the daemon (CAN-5089).
- */
 function workerBuildRefusal(error: unknown): string | undefined {
   return error instanceof CanopyOperationError ||
     error instanceof CanopyClientError
@@ -172,14 +166,13 @@ async function resolveWorkspace(
   workspaceRead?: WorkspaceReadIpcOptions,
 ): Promise<{
   item: Exclude<SidebarItem, { type: 'cowork' }>;
-  items: SidebarItem[];
 }> {
   const items = await readSidebarItemsForIpc('ipc-code-graph', workspaceRead);
   const item = items.find((candidate) => candidate.id === workspaceId);
   if (item === undefined || item.type === 'cowork') {
     throw new Error('workspace-not-found');
   }
-  return { item, items };
+  return { item };
 }
 
 function repositoryName(
@@ -246,7 +239,6 @@ function aggregateRepositories(
   };
 }
 
-/** No snapshot is an actionable empty state, not a failed read. */
 function missingSummary(
   scope: CodeGraphUiSummary['scope'],
   workspaceId: string,
@@ -263,11 +255,6 @@ function missingSummary(
   };
 }
 
-/**
- * A retained graph whose summary is not measured, in a project where Code
- * Graph is off. No repair or build runs for that project, so a pending result
- * could never become ready. Report the disabled empty state instead.
- */
 function disabledUnmeasuredSummary(
   scope: CodeGraphUiSummary['scope'],
   buildState: CodeGraphBuildState,
@@ -286,7 +273,6 @@ type RequiredRepositoryOutcome =
       state: 'ready';
       repoId: string;
       summary: CodeGraphRepositoryUiSummary;
-      projection: CodeGraphSummaryProjectionV1;
     }
   | { state: 'pending' | 'missing'; repoId: string; lastBuildAt: number | null }
   | {
@@ -296,7 +282,6 @@ type RequiredRepositoryOutcome =
       lastBuildAt: number | null;
     };
 
-/** Safe failure messages from the refresh that preceded a read, by repository. */
 interface RefreshFailures {
   item: Exclude<SidebarItem, { type: 'cowork' }>;
   messages: ReadonlyMap<string, string>;
@@ -359,7 +344,6 @@ function completeRequiredRepositorySummary(
   buildState: CodeGraphBuildState,
   refreshFailures?: RefreshFailures,
 ): CodeGraphUiSummaryResponse {
-  // Retain successes and each unavailable identity internally. Never publish partial totals as complete.
   recordCodeGraphSummaryFanoutDiagnostic({
     projectId: workspaceId,
     worktreeId,
@@ -400,9 +384,6 @@ function completeRequiredRepositorySummary(
     );
   if (outcomes.every((outcome) => outcome.state === 'missing'))
     return missingSummary(scope, workspaceId, buildState);
-  // A refresh that just failed for a repository with no published base
-  // leaves nothing to read for it. That is a reported failure, not a summary
-  // that is still being prepared.
   const refreshFailure = (
     outcome: RequiredRepositoryOutcome,
   ): string | undefined =>
@@ -499,13 +480,8 @@ async function loadWorktreeSummary(
           state,
           read.observed.lastBuildAt,
         );
-      // No build or seed has committed, so there is no summary to repair.
-      // Generation is the way forward.
       if (read.reason === 'build-incomplete')
         return missingSummary('worktree', request.workspaceId, state);
-      // Pending means a repair or a build is working on the summary. A repair
-      // that was refused, or is cooling down after a failure, will not make it
-      // ready: report it as unreadable, which keeps Update available.
       const repairing = await repairWorktreeCodeGraphSummary(
         request.workspaceId,
         request.worktreeId,
@@ -544,7 +520,6 @@ async function loadWorktreeSummary(
         state: 'ready',
         repoId: repo.repoId,
         summary: repositorySummary(item, read.projection, repo),
-        projection: read.projection,
       })),
       state,
     );
@@ -565,8 +540,6 @@ async function loadWorkspaceSummary(
   workspaceRead?: WorkspaceReadIpcOptions,
 ): Promise<CodeGraphUiSummaryResponse> {
   const { item } = await resolveWorkspace(request.workspaceId, workspaceRead);
-  // Only the daemon reads workspace bases (CAN-5621): with no daemon to
-  // answer, the summary is unavailable, never an empty list.
   const route: { outcome?: DaemonCodeGraphRouteOutcome } = {};
   let bases: Awaited<ReturnType<typeof readWorkspaceBaseCodeGraphSummaries>>;
   try {
@@ -586,15 +559,7 @@ async function loadWorkspaceSummary(
   const sourceStates: CodeGraphBuildState[] = [];
   const outcomes = bases.repositories.map((base): RequiredRepositoryOutcome => {
     const { repoId } = base;
-    if (base.buildState !== null)
-      sourceStates.push(
-        base.buildKey === undefined
-          ? base.buildState
-          : combinedCodeGraphBuildState(
-              getCodeGraphSourceBuildState(base.buildKey),
-              base.buildState,
-            ),
-      );
+    if (base.buildState !== null) sourceStates.push(base.buildState);
     if (base.state === 'failed')
       return {
         state: 'error',
@@ -602,8 +567,6 @@ async function loadWorkspaceSummary(
         lastBuildAt: null,
         readFailure: base.failure,
       };
-    // Nothing is published, or Code Graph was never prepared for this
-    // project: an empty state, not a summary that is being prepared.
     if (!base.published) return { state: 'missing', repoId, lastBuildAt: null };
     const read = base.summary;
     if (read.state === 'error')
@@ -615,11 +578,9 @@ async function loadWorkspaceSummary(
       };
     if (read.state === 'missing')
       return { state: 'missing', repoId, lastBuildAt: null };
-    // No build or seed has committed: there is no summary to repair.
     if (read.state === 'pending' && read.reason === 'build-incomplete')
       return { state: 'missing', repoId, lastBuildAt: null };
     if (read.state === 'pending') {
-      // Immutable generation: maintenance stages a successor through the existing base writer.
       void repairWorkspaceBaseCodeGraphSummary({
         workspaceId: request.workspaceId,
         repoId,
@@ -644,7 +605,6 @@ async function loadWorkspaceSummary(
     return {
       state: 'ready',
       repoId,
-      projection: read.projection,
       summary: repositorySummary(
         item,
         read.projection,
@@ -733,7 +693,6 @@ function broadcastQueue(snapshot: CodeGraphGenerationQueueSnapshot): void {
   }
 }
 
-/** The renderer page a window stands for: itself, or the view it hosts. */
 function rendererSurfaceOf(
   window: BrowserWindow | null,
 ): DaemonCodeGraphSenderSurface | null {
@@ -753,20 +712,13 @@ export function registerCodeGraphHandlers(
   windows: {
     getMainWindow: () => BrowserWindow | null;
     getAppAdvisorWindow: () => BrowserWindow | null;
-  } = {
-    getMainWindow: () => null,
-    getAppAdvisorWindow: () => null,
   },
 ): void {
-  // Registration replaces the broadcast, as the scheduler's one listener did.
   unsubscribeQueueBroadcast?.();
   unsubscribeQueueBroadcast = getDesktopGenerationQueue().subscribe((queue) =>
     broadcastQueue(generationQueueSnapshot(queue)),
   );
 
-  // CAN-5089: only this app's own windows read on the daemon route; the
-  // remote-control bridge and Portal read in process. Builds run in the
-  // daemon for every caller (CAN-9905).
   const routeContext = (
     event: Pick<IpcMainInvokeEvent, 'sender'> | null | undefined,
   ): DaemonCodeGraphRouteContext => ({
@@ -774,7 +726,6 @@ export function registerCodeGraphHandlers(
       event !== null &&
       event !== undefined &&
       resolveRemoteBridgeSender(event.sender) === null &&
-      // App Advisor's page may be a view its window hosts (CAN-5870).
       isOwnRendererSender(event.sender, [
         rendererSurfaceOf(windows.getMainWindow()),
         rendererSurfaceOf(windows.getAppAdvisorWindow()),
@@ -806,7 +757,6 @@ export function registerCodeGraphHandlers(
   });
   registerIpcHandler(
     IPC_CHANNELS.codeGraphBuildWorktree,
-    // worker.codeGraph.build (CAN-4149).
     async (event, raw) => {
       const caller = runtime.resolveCaller(event);
       const workspaceRead: WorkspaceReadIpcOptions = {
@@ -843,8 +793,6 @@ export function registerCodeGraphHandlers(
         mode: 'verified' as const,
       };
       try {
-        // Every caller's build goes to the daemon, the remote-control bridge
-        // and Portal's too (CAN-9905); the dispatcher's build takes the route.
         const { daemon } = await withDaemonCodeGraphRoute(
           true,
           () =>
@@ -860,7 +808,6 @@ export function registerCodeGraphHandlers(
         const code = workerBuildRefusal(error);
         if (
           code === 'worker.codeGraph.unavailable' ||
-          // Cancelled because Code Graph turned off, as in process (CAN-5840).
           (code === 'worker.codeGraph.buildCanceled' &&
             !isCodeGraphAvailableForWorkspace(request.workspaceId)) ||
           (error instanceof CanopyOperationError &&
@@ -944,7 +891,6 @@ export function registerCodeGraphHandlers(
   );
   registerIpcHandler(
     IPC_CHANNELS.codeGraphBuildWorkspace,
-    // worker.codeGraph.build (CAN-4149).
     async (event, raw) => {
       const caller = runtime.resolveCaller(event);
       const workspaceRead: WorkspaceReadIpcOptions = {
@@ -1032,13 +978,11 @@ export function registerCodeGraphHandlers(
       }
     },
   );
-  // worker.codeGraph.buildQueue.get (CAN-4149).
   registerIpcHandler(IPC_CHANNELS.codeGraphGetGenerationQueue, async (event) =>
     readGenerationQueue(runtime.dispatcher, runtime.resolveCaller(event)),
   );
   registerIpcHandler(
     IPC_CHANNELS.codeGraphReorderGenerationQueue,
-    // worker.codeGraph.buildQueue.update (CAN-4149).
     async (event, raw) => {
       if (
         !isRecord(raw) ||

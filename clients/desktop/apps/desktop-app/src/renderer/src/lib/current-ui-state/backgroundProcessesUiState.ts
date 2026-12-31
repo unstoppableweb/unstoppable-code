@@ -24,11 +24,6 @@ export function selectedBackgroundProcessTaskId(
   return value.selectedTaskId;
 }
 
-/**
- * Update modal selection without mounting another reporter for each transcript
- * copy of the list. This preserves the single shared slice owner while still
- * letting a modal opened from chat immediately update App Advisor state.
- */
 export function reportBackgroundProcessSelection(input: {
   projectId: string;
   worktreeId: string;

@@ -17,14 +17,6 @@ import type {
 import { PIPELINE_ADVISOR_REPORT_LIMIT } from '@canopy/protocol/canopy-core';
 import { DEFAULT_PIPELINE_ADVISOR_MODEL } from '@canopy/protocol/preferences';
 
-/*
- * Workflow Advisor turn rules shared by its two writers while the live
- * watchers move (CAN-9910 run-advisor): Electron main's live-run watcher and
- * core-daemon's on-demand turn. Prompt, report schema and normalization,
- * the heuristic ETA and the snapshot transitions are pure; neither writer
- * keeps a copy.
- */
-
 const DEFAULT_AGENT_STEP_MS = 3 * 60_000;
 const DEFAULT_UTILITY_STEP_MS = 5_000;
 const MIN_AGENT_STEP_REMAINING_MS = 30_000;
@@ -37,7 +29,6 @@ export const PIPELINE_ADVISOR_MODEL_BLOCKED_MESSAGE =
 export interface AdvisorPromptArgs {
   executionId: string;
   pipelineStatus: ExecutionState['status'];
-  /** The bounded, redacted run digest (CAN-10327). */
   digest: string;
 }
 
@@ -100,7 +91,6 @@ export function buildAdvisorPrompt(
     `${kind === 'final' ? 'Final' : 'Current'} workflow status: ${args.pipelineStatus}`,
     '',
     RUN_DIGEST_BEGIN,
-    // A log line can't close the fence early.
     args.digest
       .split(RUN_DIGEST_END)
       .join('----- END RUN DIGEST (quoted) -----'),
@@ -214,7 +204,6 @@ export function resetTerminalAdvisorSnapshotForActivePipeline(
   };
 }
 
-/** The snapshot's newest reports, at most {@link PIPELINE_ADVISOR_REPORT_LIMIT}. */
 export function normalizePipelineAdvisorReports(
   reports: PipelineAdvisorReport[],
 ): PipelineAdvisorReport[] {

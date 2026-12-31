@@ -4,10 +4,6 @@ import {
   type BrowserProfilePatch,
 } from '@canopy/protocol/browser-profiles';
 
-/**
- * A tab's failure message after its page closed with no live view left in
- * main: the renderer opens such a tab again in a new view.
- */
 export const BROWSER_PAGE_CLOSED_MESSAGE =
   'The page closed. Try again to reopen it.';
 
@@ -21,7 +17,6 @@ export class BrowserProfileError extends Error {
   }
 }
 
-/** Reject unknown configuration fields; agents cannot use this user-only shape. */
 export function validateProfilePatch(
   value: unknown,
 ): asserts value is BrowserProfilePatch {

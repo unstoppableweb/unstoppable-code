@@ -25,18 +25,12 @@ import type {
 
 type Entry = Record<string, unknown>;
 
-/**
- * Runs `apply` under the definitions writer lock (CAN-9910 O3a), after
- * checking presence for a first owner binding or an exact revision when
- * supplied, so a metadata write and a definition commit never interleave.
- */
 export type PipelineLocalMetadataFence = <T>(
   definitionId: string,
   expectedRevision: number | 'stored' | undefined,
   apply: () => T,
 ) => T | 'unreadable' | 'newer_revision';
 
-/** The fence over the daemon's own definitions store. */
 export function createPipelineLocalMetadataFence(
   store: Pick<
     PipelineDefinitionStore,
@@ -74,7 +68,6 @@ const READ_FIELDS = {
   provenance: ['workflowProvenance'],
 } as const;
 
-/** The daemon's reads and writes of user definitions' local metadata. */
 export interface PipelineLocalMetadataService {
   read(
     definitionIds?: readonly string[],
@@ -94,7 +87,6 @@ function without(entry: Entry, ...keys: string[]): Entry {
   return next;
 }
 
-/** A takeover's provenance, migrating a legacy agent author first. */
 function takeoverProvenance(
   entry: Entry,
   event: WorkflowProvenanceEvent,
@@ -125,7 +117,6 @@ function takeoverProvenance(
   return appendWorkflowProvenanceEvent(log, event);
 }
 
-/** One patch over an entry, as main's standalone writers applied it. */
 function applyPatch(
   entry: Entry,
   patch: PipelineDefinitionMetadataPatch,
@@ -154,6 +145,8 @@ function applyPatch(
       return { ...without(entry, 'lastScheduleValues'), workflowPage: true };
     case 'agentHidden':
       return { ...entry, agentHidden: true };
+    case 'installedCopy':
+      return { ...entry, installedCopy: true };
     case 'nativeGrant':
       return patch.grant === null
         ? without(entry, 'nativeGrant')
@@ -166,6 +159,8 @@ function applyPatch(
       return patch.approval === null
         ? without(entry, 'personApprovedDigest')
         : { ...entry, personApprovedDigest: patch.approval };
+    case 'browserStepApproval':
+      return { ...entry, browserStepApproval: patch.approval };
     case 'personAuthored':
       return {
         ...entry,
@@ -175,7 +170,6 @@ function applyPatch(
     case 'clearPersonAuthored':
       return without(entry, 'personAuthoredAt', 'personAuthoredContentHash');
     case 'restorePersonAuthored':
-      // Anything written since the clear keeps what it wrote.
       return entry.personAuthoredAt !== undefined || entry.agentAuthor
         ? entry
         : {
@@ -204,13 +198,6 @@ function applyPatch(
   }
 }
 
-/**
- * The daemon's service over the pipeline local metadata file (CAN-9910 O3a).
- * Every update reads, patches and installs the whole file under the
- * definitions writer lock, which Electron main's remaining TRANSITIONAL
- * writes take too, and the entry is read back through the codec, so a
- * field it can't trust is dropped and fails closed.
- */
 export function createPipelineLocalMetadataService(options: {
   readonly store: PipelineLocalMetadataStore<Record<string, unknown>>;
   readonly codec: PipelineLocalMetadataCodec<Record<string, unknown>>;
@@ -230,8 +217,6 @@ export function createPipelineLocalMetadataService(options: {
         if (!key.startsWith(prefix)) continue;
         const id = key.slice(prefix.length);
         if (wanted && !wanted.has(id)) continue;
-        // Project before wire validation. A legacy schedule's inputs alone
-        // can exceed the per-entry limit and must not break unrelated rows.
         const selected = fields
           ? Object.fromEntries(
               fields
@@ -246,8 +231,6 @@ export function createPipelineLocalMetadataService(options: {
             selected,
           );
         if (!checked.success) {
-          // A maker list can omit an unknown maker. Never treat a failed
-          // owner read as evidence that the workflow has no owner.
           if (projection === 'provenance') continue;
           return { readable: false, entries: {} };
         }
@@ -256,7 +239,6 @@ export function createPipelineLocalMetadataService(options: {
       return { readable: true, entries };
     },
     update({ definitionId, expectedRevision, patches }) {
-      // A definition deleted during authorization must not regain a sidecar.
       const binding = patches.some(
         (patch) => patch.kind === 'bindOwnerIfAbsent',
       );

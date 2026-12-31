@@ -49,7 +49,6 @@ import {
 
 export { withGitSelectionSettlement } from './selection';
 export type { GitCandidateRejection, GitCandidateVerdict } from './selection';
-/** The host's own absolute-path rule, for callers that check a path first. */
 export { GIT_DIRECTORY_ENTRY_FAILURE, isHostAbsolute } from './commands';
 
 export interface GitReadHostCleanupReport {
@@ -59,33 +58,22 @@ export interface GitReadHostCleanupReport {
 
 export interface GitReadHostOptions {
   readonly os: PlatformOperatingSystem;
-  /** Trusted Windows host staging path, never a request or environment field. */
   readonly nativePath?: string;
-  /**
-   * Daemon's own startup env after claim-marker removal. Copied once;
-   * undefined dropped. Never a client's: a repository read's own
-   * `environment` replaces it for that read only (CAN-5496).
-   */
   readonly environment: Readonly<Record<string, string | undefined>>;
-  /** Trusted absolute directory: cwd for validation/discovery probes. L2 passes the canonical data root (0700). */
   readonly probeDirectory: string;
   readonly onCleanupReport?: (report: GitReadHostCleanupReport) => void;
 }
 
-/** A Git a `check-ignore` or `ls-files` process started with; `version` is null when unvalidated. */
 export interface GitReadSelected {
   readonly executable: string;
   readonly version: string | null;
 }
 
-/** Every distinct Git a started `check-ignore` or `ls-files` ran, in first-start order. */
 export interface GitReadSelections {
   readonly selections: readonly GitReadSelected[];
-  /** A further distinct Git, or one with an over-long field, was not kept. */
   readonly overflow: boolean;
 }
 
-/** Bounds on the selections a host keeps, so its report stays bounded. */
 export const GIT_READ_SELECTION_LIMITS = Object.freeze({
   selections: 4,
   executableLength: 4096,
@@ -94,35 +82,19 @@ export const GIT_READ_SELECTION_LIMITS = Object.freeze({
 
 export interface GitReadHost {
   readonly port: GitIgnoreHostPort;
-  /**
-   * The `worker.git.*` repository reads and executable
-   * selection facts, over the same selection, runner and stop as `port`.
-   */
   readonly repository: GitRepositoryReadPort;
-  /**
-   * The executable this host's selection chose, for the daemon's Git write
-   * host (CAN-4108), so one daemon selects Git once. The path stays in
-   * process. Rejects as `readRepository`'s selection does.
-   */
   selectWriteExecutable(
     this: void,
     readSavedExecutablePath: (signal: AbortSignal) => Promise<string>,
     signal: AbortSignal,
   ): Promise<string>;
-  /**
-   * Settings' Browse (CAN-9912): validates one chosen file with this host's
-   * selection rules, runner and stop, keeping nothing. Rejects as
-   * `selectWriteExecutable` does when the host can't select.
-   */
   validateExecutable(
     this: void,
     candidate: string,
     signal: AbortSignal,
   ): Promise<GitCandidateVerdict>;
-  /** macOS and Linux x64/arm64: start the login-PATH refresh; otherwise a no-op. Never throws. */
   prewarm(this: void): void;
   lastFailure(this: void): GitIgnoreHostFailureCode | null;
-  /** A snapshot of the Gits `check-ignore` and `ls-files` have started with so far. Never throws. */
   selections(this: void): GitReadSelections;
   stop(
     this: void,
@@ -131,20 +103,16 @@ export interface GitReadHost {
 }
 
 export interface GitReadHostTiming extends SelectionTiming {
-  /** One deadline across a request's selections and chunks (U1's 30 s). */
   readonly requestDeadlineMs: number;
 }
 
-/** Private seams, reachable only by relative import (tests). */
 export interface GitReadHostSeams {
   readonly arch?: string;
   readonly io?: SelectionIo;
-  /** Monotonic clock for the rejection and login-PATH TTLs. */
   readonly now?: () => number;
   readonly timing?: Partial<GitReadHostTiming>;
   readonly userInfo?: () => SelectionAccount;
   readonly uid?: () => number | undefined;
-  /** The runner's test seams; the host always sets os, signal and reporters. */
   readonly runner?: Pick<
     GitReadRunnerOptions,
     'operations' | 'timing' | 'scratch' | 'isExecutable'
@@ -152,7 +120,6 @@ export interface GitReadHostSeams {
   readonly createRunner?: (options: GitReadRunnerOptions) => GitReadRunner;
 }
 
-/** One caller field, read once; a throwing getter reads as absent. */
 function fieldOf(source: unknown, key: string): unknown {
   try {
     return Reflect.get(Object(source), key);
@@ -161,7 +128,6 @@ function fieldOf(source: unknown, key: string): unknown {
   }
 }
 
-/** The startup snapshot, copied once; `null` when it cannot be read. */
 function copyEnvironment(source: unknown): Record<string, unknown> | null {
   try {
     if (typeof source !== 'object' || source === null) return null;
@@ -187,12 +153,6 @@ function defaultAccount(): SelectionAccount {
   return { username: info.username, shell: info.shell };
 }
 
-/**
- * Read-only Git selection, `check-ignore` and the ignored listing for a
- * long-lived daemon, over the private runner. Construction does no I/O and
- * never throws; a request with an unusable snapshot or probe directory
- * rejects `invalid_request`.
- */
 export function createGitReadHost(options: GitReadHostOptions): GitReadHost {
   return createGitReadHostWith(options, {});
 }
@@ -220,7 +180,6 @@ export function createGitReadHostWith(
   const selected: GitReadSelected[] = [];
   let selectionOverflow = false;
 
-  /** Keeps `chosen` once, within GIT_READ_SELECTION_LIMITS. */
   function recordSelected({ executable, version }: SelectedGit): void {
     const entry = { executable, version: version ?? null };
     if (
@@ -244,9 +203,7 @@ export function createGitReadHostWith(
     try {
       if (typeof reporter === 'function')
         Reflect.apply(reporter, undefined, [Object.freeze(outcome)]);
-    } catch {
-      // A failing reporter must not change a request or surface as unhandled.
-    }
+    } catch {}
   }
 
   interface Ready {
@@ -257,10 +214,6 @@ export function createGitReadHostWith(
   }
   let ready: Ready | undefined;
 
-  /**
-   * Validated on use until it succeeds, then kept; a failure is answered
-   * with its code and never kept (CAN-7113).
-   */
   function readiness(): Ready | 'invalid_request' | 'environment_invalid' {
     if (ready !== undefined) return ready;
     const supported = os === 'darwin' || os === 'linux' || os === 'win32';
@@ -322,8 +275,6 @@ export function createGitReadHostWith(
       return error.code === 'command_not_found'
         ? 'git_unavailable'
         : error.code;
-    // A raw spawn error (no pid) means the executable could not start; other
-    // raw errors (a stdin EPIPE) are Git failing the request.
     return isSpawnFailure(error) ? 'git_unavailable' : 'exit_status';
   }
 
@@ -331,7 +282,6 @@ export function createGitReadHostWith(
     request: GitIgnoreCheckRequest,
   ): Promise<Set<string>> {
     checkClosureContext?.();
-    // Each field is read once: an untyped caller's getters run no later.
     const signal = fieldOf(request, 'signal');
     if (signal instanceof AbortSignal) signal.throwIfAborted();
     if (stopped) failWith('stopped');
@@ -371,7 +321,6 @@ export function createGitReadHostWith(
             throw new GitIgnoreHostError('git_unavailable');
           }
         },
-        // Not on selection: an aborted or unspawned chunk ran no Git.
         onChunkStarted: (_chunk, started) => recordSelected(started),
       });
       failure = null;
@@ -382,7 +331,6 @@ export function createGitReadHostWith(
     }
   }
 
-  /** `work`, or the first abort of `signals`, rethrowing its reason. */
   async function untilAborted<T>(
     work: Promise<T>,
     signals: readonly AbortSignal[],
@@ -442,8 +390,6 @@ export function createGitReadHostWith(
     const host = readiness();
     if (typeof host === 'string') return failRead(host);
     if (!isHostAbsolute(host.os, cwd)) return failRead('invalid_request');
-    // Validated per request and used for this command only; selection keeps
-    // the snapshot (D2).
     let environment = host.environment;
     if (forwarded !== undefined) {
       const copied = copyEnvironment(forwarded);
@@ -454,7 +400,6 @@ export function createGitReadHostWith(
       }
     }
     const deadlineAt = performance.now() + timing.requestDeadlineMs;
-    // The deadline also ends a selection still waiting on detection.
     const deadline = new AbortController();
     const timer = setTimeout(
       () => deadline.abort(new GitReadError('deadline_exceeded')),
@@ -471,7 +416,6 @@ export function createGitReadHostWith(
         host.selection.select(readSavedExecutablePath, selectionSignal),
         [selectionSignal, stopping.signal],
       ).catch((error: unknown) => {
-        // As check-ignore: a failed saved-preference read is no usable Git.
         if (
           error instanceof GitIgnoreHostError ||
           selectionSignal.aborted ||
@@ -497,8 +441,6 @@ export function createGitReadHostWith(
         throw new GitRepositoryReadError('exit_status', {
           exitCode: output.code,
           lazyFetchBlocked: lazyFetchRefused(output.stderr),
-          // Git could not enter the -C folder: its own outcome, never Git's
-          // answer about the folder (CAN-9912).
           directoryUnentered,
           notGitRepository:
             unsignaledExit128 &&
@@ -515,15 +457,12 @@ export function createGitReadHostWith(
         throw error;
       }
       const code = codeOf(error);
-      // The exit code alone: `rev-parse --verify` exits 1 for an absent object.
       if (code === 'exit_status' && error instanceof GitReadError)
         throw new GitRepositoryReadError(code, {
           exitCode: error.exitCode,
           lazyFetchBlocked: error.lazyFetchBlocked,
           directoryUnentered: error.directoryUnentered,
         });
-      // A command that ran out of time stays out of time when its cleanup
-      // could not be confirmed (CAN-9912).
       if (
         code === 'cleanup_unconfirmed' &&
         error instanceof GitReadError &&
@@ -536,11 +475,6 @@ export function createGitReadHostWith(
     }
   }
 
-  /**
-   * One repository read: selection, then the fixed command, under one request
-   * deadline from the call, as `check-ignore`. The runner's limits, group kill
-   * and host stop apply to the command.
-   */
   async function readRepository(
     request: GitRepositoryReadRequest,
   ): Promise<string> {
@@ -606,7 +540,6 @@ export function createGitReadHostWith(
     request: GitIgnoredListingRequest,
   ): Promise<string[]> {
     checkClosureContext?.();
-    // Each field is read once: an untyped caller's getters run no later.
     const signal = fieldOf(request, 'signal');
     if (signal instanceof AbortSignal) signal.throwIfAborted();
     if (stopped) failWith('stopped');
@@ -642,7 +575,6 @@ export function createGitReadHostWith(
             throw new GitIgnoreHostError('git_unavailable');
           }
         },
-        // Not on selection: an aborted or unspawned listing ran no Git.
         onStarted: recordSelected,
       });
       failure = null;
@@ -684,9 +616,7 @@ export function createGitReadHostWith(
     try {
       const host = stopped ? undefined : readiness();
       if (typeof host === 'object') host.selection.prewarm();
-    } catch {
-      // Prewarming is advisory.
-    }
+    } catch {}
   }
 
   async function stop(

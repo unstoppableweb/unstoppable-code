@@ -1,38 +1,13 @@
 import { FAILED_TURN_RETRY_PREFIX } from '@canopy/protocol/remote-control';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { computeUsageLimitResumePrompt } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
+import { useChatHere } from '@/components/chat/resolve-chat-target';
 import { useChatStore, useChatTabRenderState } from '@/stores/chatStore';
 import type { ChatTab } from '@/stores/chat/types';
+import { newComposerMessageId } from '@/stores/chat/ids';
+import { resendSentDraft, sentDraftOutcome } from '@/stores/chat/local-refusal';
 
-interface RecoveryTarget {
-  projectId: string;
-  worktreeId: string;
-  chatId: string;
-}
-
-function resolveTarget(chatId: string | undefined): RecoveryTarget | null {
-  if (!chatId) return null;
-  for (const [key, scope] of Object.entries(
-    useChatStore.getState().worktreeChats,
-  )) {
-    if (!scope.tabs.some((tab) => tab.id === chatId)) continue;
-    const separator = key.indexOf('/');
-    if (separator <= 0) continue;
-    return {
-      projectId: key.slice(0, separator),
-      worktreeId: key.slice(separator + 1),
-      chatId,
-    };
-  }
-  return null;
-}
-
-// One dispatch per chat even when the same dependency appears in multiple
-// transcript cards.
 const dispatching = new Set<string>();
-// A failed dispatch keeps its user message in the transcript beside the error.
-// That message is not a resumed turn, so it must not retire the card and take
-// the retry with it.
 const failedResumeMessageIds = new Set<string>();
 
 function hasMovedPastFailure(
@@ -70,7 +45,7 @@ export function useAuthRecoveryResume(
   chatId: string | undefined,
   messageId: string | undefined,
 ): AuthRecoveryResume {
-  const target = useMemo(() => resolveTarget(chatId), [chatId]);
+  const { target } = useChatHere(chatId);
   const key = target ? `${target.projectId}/${target.worktreeId}` : '';
   const tab = useChatTabRenderState(target, (entry) => entry.tab);
   const [resuming, setResuming] = useState(false);
@@ -104,11 +79,22 @@ export function useAuthRecoveryResume(
     dispatching.add(lock);
     setResuming(true);
     setError(null);
+    let uncertain = false;
     const previousMessageIds = new Set(
       current.messages.map((message) => message.id),
     );
     try {
       const prompt = computeUsageLimitResumePrompt(current.messages);
+      const userMessageId = newComposerMessageId(
+        `${FAILED_TURN_RETRY_PREFIX}-${crypto.randomUUID()}`,
+      );
+      const refused = prompt.resendsUserMessage
+        ? [...current.messages]
+            .reverse()
+            .find((message) => message.role === 'user')
+        : undefined;
+      if (refused) resendSentDraft(refused.id, userMessageId);
+      const sentDraft = sentDraftOutcome(userMessageId);
       await useChatStore
         .getState()
         .sendMessage(
@@ -117,13 +103,19 @@ export function useAuthRecoveryResume(
           target,
           prompt.inputMode ?? 'typed',
           {
-            userMessageId: `${FAILED_TURN_RETRY_PREFIX}-${crypto.randomUUID()}`,
+            userMessageId,
             attachmentPaths: prompt.attachmentPaths,
             attachmentPromptContexts: prompt.attachmentPromptContexts,
             throwOnDispatchFailure: true,
+            onDispatchAccepted: sentDraft.accepted,
+            onQueuedWithoutDispatch: sentDraft.queued,
+            onDispatchUncertain: () => {
+              uncertain = true;
+            },
           },
         );
     } catch {
+      if (uncertain) return;
       for (const message of findTab(key, target.chatId)?.messages ?? []) {
         if (message.role === 'user' && !previousMessageIds.has(message.id))
           failedResumeMessageIds.add(message.id);

@@ -1,10 +1,3 @@
-// CAN-9910 (Audit #430): the desktop route for
-// `core.pipeline.packageInstalls.*`, served in process for goldens that drive
-// install flows without a daemon. Each sender runs the same locked ledger
-// writer the daemon composes, against the ledger path the test's `paths`
-// (mocked or not) resolves at call time, so flows still observe real rows.
-// Use as: jest.mock('<route path>', () =>
-//   jest.requireActual('<this path>').packageInstallRouteInProcess());
 import type * as PackageRoute from '../../lib/daemon-pipeline-package-route';
 import type * as InstallStore from './package-install-writer';
 import type * as Paths from '../../lib/paths';
@@ -24,8 +17,6 @@ export function packageInstallRouteInProcess(): typeof PackageRoute {
   const actual = jest.requireActual<typeof PackageRoute>(
     '../../lib/daemon-pipeline-package-route',
   );
-  // An ES module record, so `import()` in a test answers this same object
-  // and a spy on it reaches every importer.
   const route: typeof PackageRoute & { __esModule: true } = {
     __esModule: true,
     ...actual,

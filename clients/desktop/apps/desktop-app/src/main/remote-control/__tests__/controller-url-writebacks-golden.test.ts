@@ -1,11 +1,3 @@
-/**
- * CAN-7082: start page URLs a remote-control controller sends back. Drives
- * the real host session over an encrypted session pair. The controller gets
- * each start page URL without its credential parts; one it sends back
- * exactly as it got it reaches main as the stored value, byte for byte, and
- * any other reaches main as sent, never carrying the old credential. Only the
- * bridge window (main) and the store read are fakes.
- */
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ProjectStartPage } from '@canopy/protocol/start-page';
@@ -50,20 +42,17 @@ const VERSION = {
 const PROJECT = 'project-a';
 const OTHER_PROJECT = 'project-b';
 
-/** A stored start page URL, and the secret part of it a controller never sees. */
 const STORED_FORMS: ReadonlyArray<readonly [string, string]> = [
   ['https://user:pa55word@pages.example.invalid/p', 'pa55word'],
   ['https://pages.example.invalid/p?token=t0k3n', 't0k3n'],
   ['https://pages.example.invalid/p?access_token=t0k3n', 't0k3n'],
   ['https://pages.example.invalid/p?token=t%2F0k3n%3D', 't%2F0k3n'],
   ['https://pages.example.invalid/p?ref=main&token=t0k3n#frag', 't0k3n'],
-  // A cut-short password with an `@` left after it fails closed to `''`.
   ['https://user:pa/ss@pages.example.invalid/p@q', 'pa/ss'],
 ];
 
 type Request = (url: string) => unknown[];
 
-/** Each channel a controller writes a start page through, and where main reads it. */
 const WRITES: ReadonlyArray<
   readonly [string, Request, (args: readonly unknown[]) => unknown]
 > = [
@@ -131,15 +120,10 @@ function urlPage(url: string): ProjectStartPage {
 interface Harness {
   controller: RpcPeer;
   session: RemoteHostSession;
-  /** Every call that reached main, in order. */
   received: Array<{ channel: string; args: unknown[] }>;
-  /** The start pages each project stores. */
   stored: Map<string, ProjectStartPage[]>;
-  /** A project's start pages by field, in place of `stored`'s one for all. */
   fields: Map<string, StoredStartPageFields>;
-  /** Projects `projects:load` delivers, by id. */
   items: Map<string, ProjectStartPage | undefined>;
-  /** What main's replies held before the controller got them. */
   replies: unknown[];
   reads: Array<[string, string | undefined]>;
   close: () => void;
@@ -150,7 +134,6 @@ async function harness(
     reader?: boolean;
     revoke?: () => Promise<void>;
     answers?: Readonly<Record<string, unknown>>;
-    /** Holds main's reply to a call until the promise it returns settles. */
     hold?: (channel: string) => Promise<void> | undefined;
   } = {},
 ): Promise<Harness> {
@@ -258,7 +241,6 @@ async function harness(
   };
 }
 
-/** Everything a test logged, as text, to check it holds no secret. */
 function logged(spies: ReadonlyArray<jest.SpyInstance>): string {
   const calls: unknown[] = spies.map((spy): unknown => spy.mock.calls);
   return JSON.stringify([...calls, diagnostics]);
@@ -284,7 +266,6 @@ describe('start page URLs a paired controller sends back (CAN-7082)', () => {
     return current.controller.request(REMOTE_METHODS.invoke, { channel, args });
   };
 
-  /** What main got for the last call on `channel`. */
   const lastReceived = (channel: string): unknown[] => {
     const calls = current?.received.filter((call) => call.channel === channel);
     const last = calls?.[calls.length - 1];
@@ -403,15 +384,12 @@ describe('start page URLs a paired controller sends back (CAN-7082)', () => {
       'url',
     );
     if (typeof got !== 'string') throw new Error('no start page URL');
-    // The person changes the start page on this computer meanwhile.
     current.stored.set(PROJECT, [
       urlPage('https://elsewhere.example.invalid/q?token=l0cal'),
     ]);
     const [, request, sentUrl] = WRITES[0] ?? [];
     if (!request || !sentUrl) throw new Error('no projects:save');
     await invoke(IPC_CHANNELS.projectsSave, request(got));
-    // Main gets what it delivered, so its save finds no edit and keeps the
-    // newer stored page; the save's items are the next save's baseline.
     expect(sentUrl(lastReceived(IPC_CHANNELS.projectsSave))).toBe(delivered);
     current.stored.set(PROJECT, []);
     await invoke(IPC_CHANNELS.projectsSave, request(got));
@@ -431,7 +409,7 @@ describe('start page URLs a paired controller sends back (CAN-7082)', () => {
       (channel) => !channel.startsWith('mcp-servers:'),
     );
     expect(channels).not.toContain('standalone-chat:import-project');
-    expect(channels).toHaveLength(22);
+    expect(channels).toHaveLength(20);
     current = await harness({
       answers: Object.fromEntries(channels.map((channel) => [channel, reply])),
     });
@@ -484,7 +462,6 @@ describe('start page URLs a paired controller sends back (CAN-7082)', () => {
     current.stored.set(PROJECT, [urlPage(old)]);
     const older = invoke(IPC_CHANNELS.projectsLoad);
     await waitFor(1);
-    // The token is rotated on this computer before the newer load runs.
     current.items.set(PROJECT, urlPage(rotated));
     current.stored.set(PROJECT, [urlPage(rotated)]);
     const newer = invoke(IPC_CHANNELS.projectsLoad);
@@ -503,7 +480,6 @@ describe('start page URLs a paired controller sends back (CAN-7082)', () => {
     ).not.toContain('0ldtoken');
   });
 
-  /** The stored field each write channel replaces, as WRITES sends it. */
   const OWN_FIELD: Readonly<Record<string, keyof StoredStartPageFields>> = {
     [IPC_CHANNELS.projectsSave]: 'local',
     [IPC_CHANNELS.workspaceSetStartPage]: 'local',
@@ -543,7 +519,6 @@ describe('start page URLs a paired controller sends back (CAN-7082)', () => {
           urlPage(TOKENED),
         ]),
       );
-      // A turned-off local setting beside a source canopy.json with a token.
       current.fields.set(
         PROJECT,
         own === 'local' ? { ...others, local: null } : others,
@@ -559,12 +534,10 @@ describe('start page URLs a paired controller sends back (CAN-7082)', () => {
     current.items.set(PROJECT, urlPage(PLAIN));
     current.fields.set(PROJECT, { local: urlPage(PLAIN) });
     await invoke(IPC_CHANNELS.projectsLoad);
-    // A token is added to the setting on this computer after the load.
     current.fields.set(PROJECT, { local: urlPage(TOKENED) });
     const [, request, sentUrl] = WRITES[0] ?? [];
     if (!request || !sentUrl) throw new Error('no projects:save');
     await invoke(IPC_CHANNELS.projectsSave, request(PLAIN));
-    // Main gets what it delivered, finds no edit, and keeps the stored token.
     expect(sentUrl(lastReceived(IPC_CHANNELS.projectsSave))).toBe(PLAIN);
     expect(mergeControllerUrl(PLAIN, [PLAIN, TOKENED])).toEqual({
       kind: 'as-sent',
@@ -604,7 +577,6 @@ describe('start page URLs a paired controller sends back (CAN-7082)', () => {
       ]),
     ).rejects.toThrow(CONTROLLER_START_PAGE_UNREADABLE);
     expect(current.received).toEqual([]);
-    // A URL the controller typed a credential into needs no check.
     await invoke(IPC_CHANNELS.workspaceSetStartPage, [
       {
         workspaceId: PROJECT,

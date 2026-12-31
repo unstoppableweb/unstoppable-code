@@ -35,12 +35,6 @@ interface LoadedSource {
     | { ok: false; failure: SettingsFailure };
 }
 
-/**
- * The transcript for the `?source=` the viewer selected. Page data carries
- * the transcript of the source its loader read: the selected one on web, the
- * first one when a host's page data has no query. Any other selection is
- * read through `organization.memory.factSource`.
- */
 function useSelectedTranscript(
   orgId: string,
   factId: string,
@@ -50,8 +44,6 @@ function useSelectedTranscript(
   const client = useSettingsClient();
   const errorCopy = useMemoryErrorCopy();
   const needsRead = sourceId !== null && pageTranscript?.source.id !== sourceId;
-  // Retry bumps the attempt, which changes the key: the failed result no
-  // longer matches, so the view shows its loading placeholder and reads again.
   const [attempt, setAttempt] = useState(0);
   const key = `${orgId}/${factId}/${sourceId ?? ''}/${attempt}`;
   const [loaded, setLoaded] = useState<LoadedSource | null>(null);
@@ -87,18 +79,12 @@ function useSelectedTranscript(
       };
 }
 
-/**
- * `/organization/[orgId]/memory/fact/[factId]`: the fact's provenance beside
- * one source's transcript, selected with `?source=`.
- */
 export function OrganizationMemoryFactPage({
   route,
   page,
 }: SettingsPageProps<'organization.memory.fact'>): JSX.Element {
   const orgId = memoryOrganizationId(route);
   const { data } = page;
-  // A fact is a drill-down under Facts: that view stays selected, and the
-  // content leads with the way back to the list.
   return (
     <OrganizationMemoryLayout
       orgId={orgId}

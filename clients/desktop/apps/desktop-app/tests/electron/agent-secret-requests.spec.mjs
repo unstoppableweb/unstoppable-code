@@ -13,24 +13,11 @@ import {
 import { withBundledBinaryOverridesScrubbed } from './seeders/bundledBinaryOverrides.mjs';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 
-// ---------------------------------------------------------------------------
-// Agent secret requests (RequestSecrets) end to end: the bundled Claude SDK
-// calls RequestSecrets against the mock LLM, the person answers the composer
-// form with canary values (one of 5 characters), and the turn finishes.
-//
-// Values must reach only the chat's secret store. The spec proves that no
-// form of a canary (raw, base64, hex) appears in any provider request body
-// (the mock's request text observers), nor anywhere in the app data
-// directory once the app has closed: the canonical transcript, output
-// artifacts, observability sidecars, pending-question records and logs. The
-// store's own file holds only safe storage ciphertext, or does not exist
-// when secure storage is unavailable.
-// ---------------------------------------------------------------------------
-
 const WORKSPACE_ID = 'demo-ts-pnpm-vite';
 const WORKTREE_ID = 'demo-main';
 const WORKTREE_BRANCH = 'demo-main';
 const MARKER = 'Canopy-CSECRETREQ';
+const REQUEST_TOOL = 'mcp__canopy__RequestSecrets';
 const FOLLOW_UP = 'Both secrets are available by name now';
 const CANARY = `canary-${process.pid}-7f3e1b29-long-value`;
 const SHORT_CANARY = 'cnr5x';
@@ -49,6 +36,106 @@ function* filesUnder(dir) {
     if (entry.isDirectory()) yield* filesUnder(full);
     else if (entry.isFile()) yield full;
   }
+}
+
+const probeCommand = (label, name) =>
+  `echo "${label}_$( [ -n "$${name}" ] && echo SET || echo NONE )_\${#${name}}"`;
+
+const slowProbeCommand = (label, name) =>
+  `${probeCommand(label, name)}; sleep 5`;
+
+const codexCommand = (cmd, yieldMs = 10_000) => ({
+  toolCalls: [{ name: 'exec_command', input: { cmd, yield_time_ms: yieldMs } }],
+  stopReason: 'tool_use',
+});
+
+const codexRequest = (name) => ({
+  toolCalls: [
+    {
+      name: 'canopy_request_secrets',
+      input: {
+        reason: 'Run the checkout integration tests.',
+        secrets: [{ name, label: name }],
+      },
+    },
+  ],
+  stopReason: 'tool_use',
+});
+
+const codexChat = (id, title) => ({
+  id,
+  title,
+  providerType: 'codex',
+  model: 'gpt-5.5',
+  messages: [],
+});
+
+async function startCodexSecretChat({ marker, steps, observers }) {
+  const userDataDir = createApprovalTestDataDir('canopy-codex-secret-');
+  seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
+  seedWorkspaceApprovals({
+    userDataDir,
+    workspaceId: WORKSPACE_ID,
+    defaultMode: 'full-access',
+  });
+  seedWorktreeChat({
+    userDataDir,
+    workspaceId: WORKSPACE_ID,
+    worktreeId: WORKTREE_ID,
+    providerType: 'codex',
+    activeTabId: 't1',
+    tabs: [codexChat('t1', 'Chat'), codexChat('t2', 'Another chat')],
+  });
+  await registerScenario(DEFAULT_MOCK_BASE_URL, marker, {
+    llm: {
+      requestTextObservers: observers,
+      steps,
+    },
+  });
+  const { electronApp } = await withBundledBinaryOverridesScrubbed(() =>
+    launchCanopy({ userDataDir }),
+  );
+  const app = await electronApp.firstWindow();
+  const driver = new CanopyAppDriver(app);
+  await driver.waitForShell({ timeout: 30_000 });
+  await driver.openMainPage();
+  await driver.selectWorktree(WORKTREE_BRANCH);
+  const panel = app.getByTestId('panel-content-chat');
+  return {
+    app,
+    electronApp,
+    panel,
+    chip: app.getByTestId('chat-secrets'),
+    say: async (tag, text) => {
+      const composer = app.getByRole('textbox').first();
+      await composer.click();
+      await composer.fill(`[${marker}] ${text} [Canopy-Mock-Request:${tag}]`);
+      await app.getByRole('button', { name: 'Send message' }).click();
+    },
+    reply: (text) =>
+      expect(panel.getByText(text).first()).toBeVisible({ timeout: 120_000 }),
+    counters: () => mockCounters(marker),
+    closed: async () => {
+      await closeCanopy(electronApp, userDataDir);
+      rmSync(userDataDir, { recursive: true, force: true });
+    },
+  };
+}
+
+async function provideSecret(app, name, value) {
+  await expect(app.getByTestId('chat-secret-request-prompt')).toBeVisible({
+    timeout: 120_000,
+  });
+  await app.getByTestId(`chat-secret-request-input-${name}`).fill(value);
+  await app.getByTestId('chat-secret-request-provide').click();
+}
+
+async function revokeSecret(app, name) {
+  await app.getByTestId('chat-secrets-chip').click();
+  const popover = app.getByTestId('chat-secrets-popover');
+  await popover.getByRole('button', { name: `Revoke ${name}` }).click();
+  await expect(popover).toContainText('No secrets.');
+  await app.keyboard.press('Escape');
 }
 
 test.describe('agent secret requests', () => {
@@ -80,9 +167,7 @@ test.describe('agent secret requests', () => {
         key: `canary-short-${index}`,
         text,
       })),
-      // Positive controls: the tool is advertised, and its names-only result
-      // reaches the model.
-      { key: 'tool-advertised', scope: 'tools', text: 'RequestSecrets' },
+      { key: 'tool-advertised', scope: 'tools', text: REQUEST_TOOL },
       { key: 'result-provided', text: 'STRIPE_SECRET_KEY' },
       { key: 'result-usage', text: 'Values are hidden from you' },
     ];
@@ -93,7 +178,7 @@ test.describe('agent secret requests', () => {
           {
             toolCalls: [
               {
-                name: 'mcp__canopy_ui__RequestSecrets',
+                name: REQUEST_TOOL,
                 input: {
                   reason: 'Run the checkout integration tests.',
                   secrets: [
@@ -130,7 +215,6 @@ test.describe('agent secret requests', () => {
       await composer.fill(`[${MARKER}] Run the checkout tests.`);
       await window.getByRole('button', { name: 'Send message' }).click();
 
-      // The form replaces the composer while the agent waits.
       const form = window.getByTestId('chat-secret-request-prompt');
       await expect(form).toBeVisible({ timeout: 90_000 });
       await expect(form).toContainText('Claude needs 2 secrets');
@@ -146,13 +230,10 @@ test.describe('agent secret requests', () => {
       await expect(form).toContainText('Short values may not be redacted');
       await window.getByTestId('chat-secret-request-provide').click();
 
-      // The turn resumes with names only, and the row says what happened.
       await expect(panel.getByText(FOLLOW_UP).first()).toBeVisible({
         timeout: 90_000,
       });
       await expect(form).toBeHidden();
-      // Compact folds the finished turn, then keeps this one call as a
-      // closed "Requested secrets" line (PR #14099).
       await openCompactRun(panel, /^Requested secrets$/);
       await expect(
         panel.getByTestId('request-secrets-status').first(),
@@ -160,7 +241,6 @@ test.describe('agent secret requests', () => {
       await expect(panel).not.toContainText(CANARY);
       await expect(panel).not.toContainText(SHORT_CANARY);
 
-      // The Secrets chip lists both by name only; Revoke takes one away.
       const chip = window.getByTestId('chat-secrets-chip');
       await expect(chip).toContainText('2 secrets');
       await chip.click();
@@ -188,8 +268,6 @@ test.describe('agent secret requests', () => {
       await closeCanopy(electronApp, userDataDir, { keepUserData: true });
       closed = true;
 
-      // Every file the app wrote: transcripts, artifacts, sidecars, pending
-      // records, the store and logs.
       const forms = [...CANARY_FORMS(CANARY), ...CANARY_FORMS(SHORT_CANARY)];
       let scanned = 0;
       for (const file of filesUnder(userDataDir)) {
@@ -206,10 +284,6 @@ test.describe('agent secret requests', () => {
     }
   });
 
-  // Stop cancels a request the form left waiting (PLAN section 12): closing
-  // the form keeps the request, but Stop (the composer's Stop button, over
-  // chat:cancel) settles it, so nothing stays answerable and a value typed
-  // before the Stop is never stored.
   test('Stop cancels a waiting request so no late answer can store a value', async () => {
     test.setTimeout(240_000);
     const marker = 'Canopy-CSECRETSTOP';
@@ -233,7 +307,7 @@ test.describe('agent secret requests', () => {
           {
             toolCalls: [
               {
-                name: 'mcp__canopy_ui__RequestSecrets',
+                name: REQUEST_TOOL,
                 input: {
                   reason: 'Run the checkout integration tests.',
                   secrets: [
@@ -270,7 +344,6 @@ test.describe('agent secret requests', () => {
       await window
         .getByTestId('chat-secret-request-input-STRIPE_SECRET_KEY')
         .fill(CANARY);
-      // Close keeps the request waiting and brings back the composer's Stop.
       await window.getByTestId('chat-secret-request-close').click();
       await expect(form).toBeHidden();
       const pending = window.getByRole('button', { name: /^Question/ });
@@ -282,7 +355,6 @@ test.describe('agent secret requests', () => {
         .first()
         .click();
 
-      // Nothing is left to answer, so nothing can be stored.
       await expect(pending).toHaveCount(0, { timeout: 30_000 });
       await expect(form).toBeHidden();
       await expect(window.getByTestId('chat-secrets-chip')).toHaveCount(0);
@@ -301,9 +373,6 @@ test.describe('agent secret requests', () => {
     }
   });
 
-  // Full access (U3): the secret reaches the agent's own Bash command
-  // directly, revoking it from the Secrets chip takes it away from the next
-  // command, and nothing on disk keeps it once revoked.
   test("in Full access a Claude chat's own commands read a provided secret until it is revoked", async () => {
     test.setTimeout(300_000);
     const marker = 'Canopy-CSECRETAMBIENT';
@@ -323,8 +392,6 @@ test.describe('agent secret requests', () => {
       providerType: 'claude',
       tabs: [{ id: 't1', title: 'Chat' }],
     });
-    // The command's own text never contains what it prints, so an observed
-    // `AMBIENT_SET_<length>` can only come from the command's environment.
     const probe =
       'echo "AMBIENT_$( [ -n "$STRIPE_SECRET_KEY" ] && echo SET || echo NONE )_${#STRIPE_SECRET_KEY}"';
     const observers = [
@@ -342,7 +409,7 @@ test.describe('agent secret requests', () => {
           {
             toolCalls: [
               {
-                name: 'mcp__canopy_ui__RequestSecrets',
+                name: REQUEST_TOOL,
                 input: {
                   reason: 'Run the checkout integration tests.',
                   secrets: [
@@ -410,8 +477,6 @@ test.describe('agent secret requests', () => {
       await popover
         .getByRole('button', { name: 'Revoke STRIPE_SECRET_KEY' })
         .click();
-      // The open list stays until closed; then the chip goes with the last
-      // secret.
       await expect(popover).toContainText('No secrets.');
       await window.keyboard.press('Escape');
       await expect(chip).toBeHidden();
@@ -429,8 +494,6 @@ test.describe('agent secret requests', () => {
       const counters = activity.activity ?? {};
       expect(counters['llmObserved:ambient-set']).toBeGreaterThan(0);
       expect(counters['llmObserved:ambient-none']).toBeGreaterThan(0);
-      // Full access lets the agent print a value it reads; this probe prints
-      // only its length, so no form of the canary may reach the provider.
       for (const observer of observers.filter((entry) =>
         entry.key.startsWith('canary-'),
       ))
@@ -438,8 +501,6 @@ test.describe('agent secret requests', () => {
 
       await closeCanopy(electronApp, userDataDir, { keepUserData: true });
       closed = true;
-      // Revoked, so no env file kept it; the launch directory went with the
-      // session.
       for (const file of filesUnder(userDataDir)) {
         if (statSync(file).size > 64 * 1024 * 1024) continue;
         const text = readFileSync(file).toString('latin1');
@@ -452,125 +513,237 @@ test.describe('agent secret requests', () => {
     }
   });
 
-  // Codex fixes its commands' environment when its process starts: a secret
-  // provided mid-thread offers Restart to apply, which keeps the thread.
-  test('a Codex chat in Full access offers Restart to apply for a secret provided mid-thread', async () => {
-    test.setTimeout(300_000);
-    const marker = 'Canopy-CSECRETRESTART';
-    const userDataDir = createApprovalTestDataDir(
-      'canopy-agent-secret-restart-',
-    );
-    seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
-    seedWorkspaceApprovals({
-      userDataDir,
-      workspaceId: WORKSPACE_ID,
-      defaultMode: 'full-access',
-    });
-    seedWorktreeChat({
-      userDataDir,
-      workspaceId: WORKSPACE_ID,
-      worktreeId: WORKTREE_ID,
-      providerType: 'codex',
-      tabs: [
-        {
-          id: 't1',
-          title: 'Chat',
-          providerType: 'codex',
-          model: 'gpt-5.5',
-          messages: [],
-        },
-      ],
-    });
-    await registerScenario(DEFAULT_MOCK_BASE_URL, marker, {
-      llm: {
+  test("a Codex chat's commands read a secret provided mid-reply from the next message, and stop once it is revoked", async () => {
+    test.setTimeout(420_000);
+    const { app, chip, closed, counters, panel, reply, say } =
+      await startCodexSecretChat({
+        marker: 'Canopy-CSECRETNEXT',
         steps: [
-          {
-            toolCalls: [
-              {
-                name: 'canopy_request_secrets',
-                input: {
-                  reason: 'Run the checkout integration tests.',
-                  secrets: [
-                    { name: 'STRIPE_SECRET_KEY', label: 'Stripe secret key' },
-                  ],
-                },
-              },
-            ],
-            stopReason: 'tool_use',
-          },
+          codexCommand(probeCommand('FIRST', 'STRIPE_SECRET_KEY')),
+          codexRequest('STRIPE_SECRET_KEY'),
+          codexCommand(probeCommand('SAME_REPLY', 'STRIPE_SECRET_KEY')),
           { text: 'Got the key name', stopReason: 'end_turn' },
-          { text: 'Running with the new environment', stopReason: 'end_turn' },
+          codexCommand(slowProbeCommand('SECOND', 'STRIPE_SECRET_KEY')),
+          { text: 'Running with the new key', stopReason: 'end_turn' },
+          codexCommand(probeCommand('THIRD', 'STRIPE_SECRET_KEY')),
+          { text: 'The key is gone', stopReason: 'end_turn' },
+        ],
+        observers: [
+          { key: 'first', text: 'FIRST_NONE_0' },
+          { key: 'same-reply', text: 'SAME_REPLY_NONE_0' },
+          { key: 'second', text: `SECOND_SET_${CANARY.length}` },
+          { key: 'third', text: 'THIRD_NONE_0' },
+          { key: 'history', requestTag: 'second', text: 'Got the key name' },
+          { key: 'value', text: CANARY },
+        ],
+      });
+    try {
+      const notice = app.getByTestId('chat-secrets-restart-notice');
+      await say('first', 'Run the checkout tests.');
+      await provideSecret(app, 'STRIPE_SECRET_KEY', CANARY);
+      await expect(chip).toHaveAttribute('data-ambient', 'next-message', {
+        timeout: 30_000,
+      });
+      await expect(chip).toContainText('from your next message');
+      await reply('Got the key name');
+      await expect(chip).toHaveAttribute('data-ambient', 'next-message');
+      await expect(notice).toHaveCount(0);
+
+      await say('second', 'Carry on.');
+      await expect(chip).toHaveAttribute('data-ambient', 'live', {
+        timeout: 60_000,
+      });
+      await expect(panel.getByText('Running with the new key')).toHaveCount(0);
+      await reply('Running with the new key');
+      await expect(panel.getByText('Got the key name').first()).toBeVisible();
+      await expect(chip).toHaveAttribute('data-ambient', 'next-message');
+      await expect(chip).toContainText('from your next message');
+      await expect(notice).toHaveCount(0);
+
+      await revokeSecret(app, 'STRIPE_SECRET_KEY');
+      await expect(chip).toHaveCount(0);
+      await say('third', 'Once more.');
+      await reply('The key is gone');
+      await expect(chip).toHaveCount(0);
+
+      const seen = await counters();
+      for (const key of ['first', 'same-reply', 'second', 'third', 'history'])
+        expect(seen[`llmObserved:${key}`] ?? 0, key).toBeGreaterThan(0);
+      expect(seen['llmObserved:value'] ?? 0).toBe(0);
+    } finally {
+      await closed();
+    }
+  });
+
+  test('a secret provided while a command of an earlier reply still runs reaches the next message', async () => {
+    test.setTimeout(420_000);
+    const { app, chip, closed, counters, panel, reply, say } =
+      await startCodexSecretChat({
+        marker: 'Canopy-CSECRETLEFT',
+        steps: [
+          codexCommand('echo LEFT_RUNNING; sleep 240', 500),
+          codexRequest('STRIPE_SECRET_KEY'),
+          { text: 'Got the key name', stopReason: 'end_turn' },
+          codexCommand(slowProbeCommand('SECOND', 'STRIPE_SECRET_KEY')),
+          { text: 'Running with the new key', stopReason: 'end_turn' },
+        ],
+        observers: [
+          { key: 'second', text: `SECOND_SET_${CANARY.length}` },
+          { key: 'history', requestTag: 'second', text: 'Got the key name' },
+        ],
+      });
+    try {
+      await say('first', 'Start the server.');
+      await provideSecret(app, 'STRIPE_SECRET_KEY', CANARY);
+      await reply('Got the key name');
+      await expect(chip).toHaveAttribute('data-ambient', 'next-message');
+      await say('second', 'Carry on.');
+      await expect(chip).toHaveAttribute('data-ambient', 'live', {
+        timeout: 60_000,
+      });
+      await expect(panel.getByText('Running with the new key')).toHaveCount(0);
+      await reply('Running with the new key');
+      await expect(panel.getByText('Got the key name').first()).toBeVisible();
+      await expect(chip).toHaveAttribute('data-ambient', 'next-message');
+      const seen = await counters();
+      for (const key of ['second', 'history'])
+        expect(seen[`llmObserved:${key}`] ?? 0, key).toBeGreaterThan(0);
+    } finally {
+      await closed();
+    }
+  });
+
+  test('another Codex chat still answers while a secret is kept only for this session', async () => {
+    test.setTimeout(420_000);
+    const { app, closed, electronApp, reply, say } = await startCodexSecretChat(
+      {
+        marker: 'Canopy-CSECRETSESSION',
+        steps: [
+          codexRequest('STRIPE_SECRET_KEY'),
+          { text: 'Got the key name', stopReason: 'end_turn' },
+        ],
+        observers: [],
+      },
+    );
+    const otherMarker = 'Canopy-CSECRETOTHER';
+    await registerScenario(DEFAULT_MOCK_BASE_URL, otherMarker, {
+      llm: {
+        requestTextObservers: [
+          { key: 'no-value', text: 'OTHER_NONE_0' },
+          { key: 'value', text: CANARY },
+        ],
+        steps: [
+          codexCommand(probeCommand('OTHER', 'STRIPE_SECRET_KEY')),
+          { text: 'The other chat answered', stopReason: 'end_turn' },
         ],
       },
     });
-    const { electronApp } = await withBundledBinaryOverridesScrubbed(() =>
-      launchCanopy({
-        userDataDir,
-      }),
-    );
     try {
-      const window = await electronApp.firstWindow();
-      const app = new CanopyAppDriver(window);
-      await app.waitForShell({ timeout: 30_000 });
-      await app.openMainPage();
-      await app.selectWorktree(WORKTREE_BRANCH);
-      const panel = window.getByTestId('panel-content-chat');
-      const composer = window.getByRole('textbox').first();
-      await composer.click();
-      await composer.fill(`[${marker}] Run the checkout tests.`);
-      await window.getByRole('button', { name: 'Send message' }).click();
-      await expect(
-        window.getByTestId('chat-secret-request-prompt'),
-      ).toBeVisible({
-        timeout: 120_000,
+      await electronApp.evaluate(({ safeStorage }) => {
+        safeStorage.isEncryptionAvailable = () => false;
+        if (safeStorage.getSelectedStorageBackend)
+          safeStorage.getSelectedStorageBackend = () => 'basic_text';
       });
-      await window
-        .getByTestId('chat-secret-request-input-STRIPE_SECRET_KEY')
-        .fill(CANARY);
-      await window.getByTestId('chat-secret-request-provide').click();
-      await expect(panel.getByText('Got the key name').first()).toBeVisible({
-        timeout: 120_000,
-      });
-
-      const notice = window.getByTestId('chat-secrets-restart-notice');
-      await expect(notice).toBeVisible({ timeout: 30_000 });
-      await expect(notice).toContainText('Restart to apply');
-      await expect(window.getByTestId('chat-secrets')).toHaveAttribute(
-        'data-ambient',
-        'restart',
+      await say('first', 'Run the checkout tests.');
+      await expect(app.getByTestId('chat-secret-request-prompt')).toContainText(
+        'Only available in this session.',
+        { timeout: 120_000 },
       );
-      await window.getByTestId('chat-secrets-restart-notice-button').click();
-      await expect(notice).toBeHidden({ timeout: 30_000 });
+      await provideSecret(app, 'STRIPE_SECRET_KEY', CANARY);
+      await reply('Got the key name');
 
-      // The next message respawns Codex in the same thread, with the key in
-      // its environment.
+      await app.getByTestId('panel-tab-panel-chat-t2').click();
+      const other = app
+        .locator('[data-testid="panel-content-chat"]:visible')
+        .first();
+      await expect(other.getByText('Got the key name')).toHaveCount(0);
+      const composer = other.getByRole('textbox').first();
       await composer.click();
-      await composer.fill('Carry on.');
-      await window.getByRole('button', { name: 'Send message' }).click();
+      await composer.fill(`[${otherMarker}] Say hello.`);
+      await other.getByRole('button', { name: 'Send message' }).click();
       await expect(
-        panel.getByText('Running with the new environment').first(),
+        other.getByText('The other chat answered').first(),
       ).toBeVisible({ timeout: 120_000 });
-      await expect(panel.getByText('Got the key name').first()).toBeVisible();
-      await expect(window.getByTestId('chat-secrets')).toHaveAttribute(
-        'data-ambient',
-        'live',
-      );
-      await expect(notice).toBeHidden();
+      const seen = await mockCounters(otherMarker);
+      expect(seen['llmObserved:no-value'] ?? 0).toBeGreaterThan(0);
+      expect(seen['llmObserved:value'] ?? 0).toBe(0);
     } finally {
-      await closeCanopy(electronApp, userDataDir);
-      rmSync(userDataDir, { recursive: true, force: true });
+      await closed();
+    }
+  });
+
+  test('a second secret in a Codex chat reaches the next message alongside the first without a restart', async () => {
+    test.setTimeout(420_000);
+    const secondValue = `second-key-${process.pid}-44bc`;
+    const { app, chip, closed, counters, panel, reply, say } =
+      await startCodexSecretChat({
+        marker: 'Canopy-CSECRETADDED',
+        steps: [
+          codexRequest('STRIPE_SECRET_KEY'),
+          { text: 'Got the first name', stopReason: 'end_turn' },
+          codexRequest('SENTRY_DSN'),
+          codexCommand(
+            [
+              probeCommand('FIRST_KEY', 'STRIPE_SECRET_KEY'),
+              probeCommand('SECOND', 'SENTRY_DSN'),
+            ].join('; '),
+          ),
+          { text: 'Got the second name', stopReason: 'end_turn' },
+          codexCommand(
+            [
+              probeCommand('BOTH', 'STRIPE_SECRET_KEY'),
+              slowProbeCommand('THIRD', 'SENTRY_DSN'),
+            ].join('; '),
+          ),
+          { text: 'Running with the new environment', stopReason: 'end_turn' },
+        ],
+        observers: [
+          { key: 'first-key', text: `FIRST_KEY_SET_${CANARY.length}` },
+          { key: 'second', text: 'SECOND_NONE_0' },
+          { key: 'both', text: `BOTH_SET_${CANARY.length}` },
+          { key: 'value', text: CANARY },
+          { key: 'second-value', text: secondValue },
+          { key: 'history', requestTag: 'third', text: 'Got the first name' },
+          { key: 'third', text: `THIRD_SET_${secondValue.length}` },
+        ],
+      });
+    try {
+      const notice = app.getByTestId('chat-secrets-restart-notice');
+      await say('first', 'Run the checkout tests.');
+      await provideSecret(app, 'STRIPE_SECRET_KEY', CANARY);
+      await reply('Got the first name');
+      await say('second', 'Report errors too.');
+      await expect(
+        app.getByTestId('chat-secret-request-input-SENTRY_DSN'),
+      ).toBeVisible({ timeout: 120_000 });
+      await expect(chip).toHaveAttribute('data-ambient', 'live');
+      await provideSecret(app, 'SENTRY_DSN', secondValue);
+      await reply('Got the second name');
+
+      await expect(notice).toHaveCount(0);
+      await expect(chip).toHaveAttribute('data-ambient', 'next-message');
+
+      await say('third', 'Carry on.');
+      await expect(chip).toHaveAttribute('data-ambient', 'live', {
+        timeout: 60_000,
+      });
+      await expect(
+        panel.getByText('Running with the new environment'),
+      ).toHaveCount(0);
+      await reply('Running with the new environment');
+      await expect(panel.getByText('Got the first name').first()).toBeVisible();
+      await expect(chip).toHaveAttribute('data-ambient', 'next-message');
+      await expect(notice).toBeHidden();
+      const seen = await counters();
+      for (const key of ['first-key', 'second', 'both', 'third', 'history'])
+        expect(seen[`llmObserved:${key}`] ?? 0, key).toBeGreaterThan(0);
+      expect(seen['llmObserved:value'] ?? 0).toBe(0);
+      expect(seen['llmObserved:second-value'] ?? 0).toBe(0);
+    } finally {
+      await closed();
     }
   });
 });
-
-// ---------------------------------------------------------------------------
-// RunWithSecrets and WriteSecretsFile (U2b-1, U2b-2). After the person
-// provides the canaries, the agent runs a command that echoes them raw and in
-// base64, then writes one to a .env file. In Ask mode each use shows the
-// secrets approval card first; in Full access there is none. Either way the
-// model gets only `[secret:NAME]`, and no form of a canary reaches a provider
-// request body or any file the app wrote, except the approved .env file.
-// ---------------------------------------------------------------------------
 
 const RUN_COMMAND =
   'printf "%s\\n" "$STRIPE"; printf %s "$STRIPE" | base64; printf "pin:%s\\n" "$PIN"';
@@ -580,7 +753,7 @@ function requestStep() {
   return {
     toolCalls: [
       {
-        name: 'mcp__canopy_ui__RequestSecrets',
+        name: REQUEST_TOOL,
         input: {
           reason: 'Run the checkout integration tests.',
           secrets: [
@@ -669,7 +842,6 @@ async function startSecretChat({ marker, mode, steps, observers }) {
   return { userDataDir, electronApp, window };
 }
 
-/** The turn whose header this is. A head turn's header is portaled into the sticky prompt. */
 async function turnOfHeader(scope, header) {
   const turnId = await header.evaluate((button) => {
     const sticky = button.closest('[data-sticky-user-message-id]');
@@ -683,13 +855,6 @@ async function turnOfHeader(scope, header) {
   );
 }
 
-/**
- * Compact detail folds a finished turn under its Worked header
- * (`turn-work-header`, accessible name "Agent steps: …") and keeps each run
- * as one closed line. Open the turn, then that line, so the tool rows show.
- * PR #14099 changed the default from recent to compact and folds every
- * finished turn.
- */
 async function openCompactRun(scope, lineName) {
   const turn = scope
     .getByTestId('turn-work-header')
@@ -710,10 +875,7 @@ async function openCompactRun(scope, lineName) {
   await expect(line).toHaveAttribute('aria-expanded', 'true');
 }
 
-/** Opens the settled turn's collapsed steps, which hold the tool rows. */
 async function expandSteps(panel) {
-  // The summary counts RunWithSecrets as a command and WriteSecretsFile as
-  // an edit. That line sits inside the folded turn.
   await openCompactRun(panel, /ran \d+ commands?/);
 }
 
@@ -724,11 +886,6 @@ async function mockCounters(marker) {
   return activity.activity ?? {};
 }
 
-/**
- * Scans every file the app wrote, the provider's own session history
- * included (the model only ever saw names), except the approved secrets
- * file, which it returns.
- */
 function expectNoCanaryOnDisk(userDataDir) {
   const forms = [...CANARY_FORMS(CANARY), ...CANARY_FORMS(SHORT_CANARY)];
   let scanned = 0;
@@ -745,7 +902,6 @@ function expectNoCanaryOnDisk(userDataDir) {
       expect(text.includes(form), `${form} in ${file}`).toBe(false);
   }
   expect(scanned).toBeGreaterThan(0);
-  // The approved file holds the value, owner-only.
   expect(secretsFile).not.toBeNull();
   expect(statSync(secretsFile).mode & 0o777).toBe(0o600);
   expect(readFileSync(secretsFile, 'utf8')).toBe(
@@ -767,7 +923,6 @@ test.describe('agent secret use', () => {
         text,
       })),
       { key: 'run-advertised', scope: 'tools', text: 'RunWithSecrets' },
-      // The tool's own name: RequestSecrets' description mentions it.
       {
         key: 'write-advertised',
         scope: 'tools',
@@ -790,7 +945,6 @@ test.describe('agent secret use', () => {
     });
     let closed = false;
     try {
-      // The command asks first, naming the command or file and the secrets.
       const card = window.getByTestId('tool-approval-card');
       await expect(card).toBeVisible({ timeout: 90_000 });
       await expect(card).toContainText('Run a command with secrets?');
@@ -798,12 +952,10 @@ test.describe('agent secret use', () => {
       await expect(details).toContainText('STRIPE_SECRET_KEY');
       await expect(details).toContainText('SHORT_PIN');
       await expect(card).not.toContainText(CANARY);
-      // No rule can remember a use of secrets.
       await expect(
         window.getByRole('button', { name: 'More allow options' }),
       ).toHaveCount(0);
       await window.getByTestId('tool-approval-allow').click();
-      // Then the file, naming its path and the secret.
       await expect(card).toContainText('Write a secrets file?', {
         timeout: 90_000,
       });

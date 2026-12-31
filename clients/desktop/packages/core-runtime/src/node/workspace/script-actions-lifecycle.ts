@@ -7,7 +7,6 @@ export interface ScriptActionsRepositoryAdd {
 }
 const addListeners = new Set<(event: ScriptActionsRepositoryAdd) => void>();
 const closeListeners = new Set<(context: ScriptActionsContext) => void>();
-/** Called only by successful host add services, never by rescan RPCs. */
 export function notifyScriptActionsRepositoryAdd(
   projectId: string,
   repoIds: string[],

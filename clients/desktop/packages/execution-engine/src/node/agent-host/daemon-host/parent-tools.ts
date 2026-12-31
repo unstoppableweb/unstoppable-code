@@ -11,23 +11,10 @@ import type { DynamicToolSpec } from '../../codex-runtime/generated/v2/DynamicTo
 import { isJsonValue } from '../../codex-runtime/rollout-seed';
 import type { CodexHostToolPolicy } from '../../codex-runtime/thread-handle';
 
-/*
- * CAN-9909 B5a: a serving host's end of a parent turn's delegation tools.
- * The Codex thread runs here; the delegation parent and its broker live in
- * the daemon. A harness asks for the run's tools once, before it starts the
- * thread, and sends each tool call to the daemon. Every request is bounded
- * in time and ends with its turn: an unanswered open means no tools, an
- * unanswered call a failed tool result, never a wait past the turn.
- */
-
-/** How long the daemon may take to open a parent's tools. */
 export const DAEMON_PARENT_TOOLS_OPEN_TIMEOUT_MS = 15_000;
-/** How long one delegation tool call may wait for the daemon. */
-export const DAEMON_PARENT_TOOL_CALL_TIMEOUT_MS = 120_000;
+export const DAEMON_PARENT_TOOL_CALL_TIMEOUT_MS = 12 * 60_000;
 
-/** What a harness uses to reach its run's delegation parent in the daemon. */
 export interface DaemonTurnDelegationPort {
-  /** The run's tools and guidance; null when the daemon offers none. */
   open(signal: AbortSignal): Promise<{
     readonly tools: readonly DaemonAgentParentTool[];
     readonly guidance: string | null;
@@ -36,7 +23,6 @@ export interface DaemonTurnDelegationPort {
     call: DaemonAgentParentToolCall,
     signal: AbortSignal,
   ): Promise<DaemonAgentParentToolResponse>;
-  /** The provider took a successful result. */
   ack(
     call: Pick<DaemonAgentParentToolCall, 'threadId' | 'turnId' | 'callId'>,
   ): void;
@@ -50,7 +36,6 @@ function failed(text: string): DaemonAgentParentToolResponse {
   return { contentItems: [{ type: 'inputText', text }], success: false };
 }
 
-/** One serving host's pending parent tool requests, keyed by request id. */
 export class DaemonParentToolRequests {
   private readonly pending = new Map<
     string,
@@ -69,7 +54,6 @@ export class DaemonParentToolRequests {
     return this.pending.size;
   }
 
-  /** Settles a request with the daemon's answer; a stray one changes nothing. */
   settle(
     message:
       | Omit<DaemonAgentHostTurnToolsReply, 'protocol'>
@@ -112,7 +96,6 @@ export class DaemonParentToolRequests {
     });
   }
 
-  /** The port of one run; its requests end with `turnSignal`. */
   port(turnRunId: string, turnSignal: AbortSignal): DaemonTurnDelegationPort {
     return {
       open: async (signal) => {
@@ -158,7 +141,6 @@ export class DaemonParentToolRequests {
   }
 }
 
-/** The daemon's tools as Codex dynamic tools; null when any is not JSON. */
 export function parentDynamicTools(
   tools: readonly DaemonAgentParentTool[],
 ): DynamicToolSpec[] | null {
@@ -176,13 +158,6 @@ export function parentDynamicTools(
   return specs;
 }
 
-/**
- * A delegating thread's capability snapshot: no roots or servers, and the
- * daemon's delegation tool family, whose calls the daemon answers. It names
- * the family rather than one tool set, so a thread started under one
- * delegation mode resumes under another (or with Subagents off) instead of
- * failing every later turn of its chat.
- */
 export const PARENT_DELEGATION_CAPABILITY_SNAPSHOT_ID = createHash('sha256')
   .update(
     JSON.stringify({
@@ -193,12 +168,6 @@ export const PARENT_DELEGATION_CAPABILITY_SNAPSHOT_ID = createHash('sha256')
   )
   .digest('hex');
 
-/**
- * The turn's host tool policy over the advertised tools. The daemon is the
- * approval authority: it answers each call, refusing any its rules would not
- * admit without a prompt, before its broker sees it. A successful result is
- * acknowledged once the host hands it back.
- */
 export function parentToolPolicy(
   tools: readonly DynamicToolSpec[],
   port: DaemonTurnDelegationPort,

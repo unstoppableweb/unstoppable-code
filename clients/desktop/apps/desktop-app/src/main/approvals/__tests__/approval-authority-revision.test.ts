@@ -1,3 +1,24 @@
+/**
+ * @jest-environment-options {"releaseFinishedTests": true}
+ */
+import type * as StartedServiceModule from '../../canopy-runtime/__tests__/message-login-started-service';
+import { registerDaemonBotSendRouteSuite } from '../../canopy-runtime/__tests__/daemon-bot-send-route-suite';
+import { registerDaemonBotTabEgressSuite } from '../../canopy-runtime/__tests__/daemon-bot-tab-egress-suite';
+import { registerDaemonChatLaunchReasonSuite } from '../../canopy-runtime/__tests__/daemon-chat-launch-reason-suite';
+import { registerDaemonChatTurnAuditRouteSuite } from '../../canopy-runtime/__tests__/daemon-chat-turn-audit-route-suite';
+import { registerAsyncQuestionAnswerRouteSuite } from '../../canopy-runtime/__tests__/async-question-answer-route-suite';
+import { registerBotQuestionAnswerRouteSuite } from '../../canopy-runtime/__tests__/bot-question-answer-route-suite';
+import { registerDaemonPairedDismissSuite } from '../../canopy-runtime/__tests__/daemon-paired-dismiss-suite';
+import { registerOutsideAgentSendRouteSuite } from '../../canopy-runtime/__tests__/outside-agent-send-route-suite';
+import { registerPairedDirectSendRouteSuite } from '../../canopy-runtime/__tests__/paired-direct-send-route-suite';
+import { registerPairedQuestionAnswerRouteSuite } from '../../canopy-runtime/__tests__/paired-question-answer-route-suite';
+import { registerPlanApprovalRouteSuite } from '../../canopy-runtime/__tests__/plan-approval-route-suite';
+import { registerTerminalPlanApprovalSuite } from '../../canopy-runtime/__tests__/terminal-plan-approval-suite';
+import { registerSplitAgentDaemonSendSuite } from '../../canopy-tools/__tests__/split-agent-daemon-send-suite';
+import { registerClaudeTerminalTurnRecoveryGolden } from '../../terminal/__tests__/claude-terminal-turn-recovery-suite';
+import { registerDaemonClaudeTerminalChatRouteGolden } from '../../terminal/__tests__/daemon-claude-terminal-chat-route-suite';
+import { registerMainHostedStoppingAgentsSuite } from '../../canopy-runtime/__tests__/main-hosted-stopping-agents-suite';
+import { registerReopenedTerminalRecoveryGolden } from '../../terminal/__tests__/reopened-terminal-recovery-suite';
 import {
   beginApprovalModeTransition,
   clearLiveApprovalMode,
@@ -14,8 +35,24 @@ import {
   trackPreferencesAuthoritySave,
   trackWorkspaceApprovalRulesSave,
 } from '../rule-revisions';
+import { registerPairedPlanApprovalSuite } from './paired-plan-approval-suite';
 
-/** Resolves after the listener batch the markers queued with queueMicrotask. */
+jest.mock('../../canopy-runtime/daemon-message-login', () =>
+  jest
+    .requireActual<typeof StartedServiceModule>(
+      '../../canopy-runtime/__tests__/message-login-started-service',
+    )
+    .messageLoginWithStartedService(
+      jest.requireActual('../../canopy-runtime/daemon-message-login'),
+    ),
+);
+
+jest.mock('../../services/files-service', () => ({
+  listFileTreeRoots: jest.fn(),
+}));
+
+jest.setTimeout(120_000);
+
 function nextMicrotask(): Promise<void> {
   return new Promise((resolve) => {
     queueMicrotask(resolve);
@@ -27,6 +64,8 @@ async function advancesRevision(mark: () => unknown): Promise<void> {
   await mark();
   expect(getApprovalAuthorityRevision()).toBeGreaterThan(before);
 }
+
+registerMainHostedStoppingAgentsSuite();
 
 describe('approval authority revision', () => {
   it('every authority mark advances the revision', async () => {
@@ -148,13 +187,10 @@ describe('approval authority revision', () => {
       cowork: 'auto' as const,
       appAdvisor: 'auto' as const,
     };
-    // An earlier uncertain save latched a snapshot holding both allows.
     revisions.markPreferencesAuthorityUnconfirmed({
       globalApprovalRules: [allowA, allowB],
       approvalDefaults: defaults,
     });
-    // A later uncertain removal of allow-b (with a new deny and a narrower
-    // default) must still take effect rather than being ignored.
     revisions.markPreferencesAuthorityUnconfirmed({
       globalApprovalRules: [allowA, denyC],
       approvalDefaults: { ...defaults, worktree: 'ask' },
@@ -166,3 +202,21 @@ describe('approval authority revision', () => {
     expect(confirmed?.approvalDefaults.worktree).toBe('ask');
   });
 });
+
+registerDaemonBotTabEgressSuite();
+registerSplitAgentDaemonSendSuite();
+registerDaemonBotSendRouteSuite();
+registerDaemonChatTurnAuditRouteSuite();
+registerDaemonChatLaunchReasonSuite();
+registerTerminalPlanApprovalSuite();
+registerPlanApprovalRouteSuite();
+registerPairedDirectSendRouteSuite();
+registerOutsideAgentSendRouteSuite();
+registerPairedQuestionAnswerRouteSuite();
+registerAsyncQuestionAnswerRouteSuite();
+registerBotQuestionAnswerRouteSuite();
+registerDaemonPairedDismissSuite();
+registerPairedPlanApprovalSuite();
+registerDaemonClaudeTerminalChatRouteGolden();
+registerClaudeTerminalTurnRecoveryGolden();
+registerReopenedTerminalRecoveryGolden();

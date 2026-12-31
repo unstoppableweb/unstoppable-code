@@ -26,40 +26,18 @@ import {
   type LiveShareHostGrantStore,
 } from './host-grant-store';
 
-/**
- * `core.liveShareHost.*` (CAN-10120): the host's grant list, viewer
- * admission and a viewer's scoped file reads. Every viewer operation admits
- * the relay attestation again against the list and checks that the shared
- * entry still exists, so a removed grant, a removed share or a deleted or
- * archived entry ends access on the next call (D3, P7). A file watch is
- * admitted again every 15 seconds and ends when that fails, so it doesn't
- * outlive the grant even when nothing tells the transport.
- */
-
 export interface LiveShareHostModuleOptions {
   readonly store: LiveShareHostGrantStore;
   readonly files: LiveShareFileScope;
-  /** Shared with the comment module; built from `store` and `files` if absent. */
   readonly admit?: LiveShareAdmit;
   readonly now?: () => number;
-  /** How often an open stream is admitted again; 15 seconds by default. */
   readonly readmitIntervalMs?: number;
-  /** The shares' followed layouts (CAN-10565); built from `files` if absent. */
   readonly layouts?: LiveShareLayoutHub;
-  /**
-   * How long an entry must stay gone, across two sweeps, before
-   * `shares.endMissing` ends its share; a minute by default.
-   */
   readonly missingConfirmMs?: number;
 }
 
 export const LIVE_SHARE_READMIT_INTERVAL_MS = 15_000;
 
-/**
- * Admits a viewer's open stream again on a timer, one admission at a time,
- * and ends it the first time admission fails. Returns the stop function to
- * run when the stream closes.
- */
 export function readmitWhileOpen(params: {
   readonly admit: () => Promise<unknown>;
   readonly intervalMs: number;
@@ -89,7 +67,6 @@ export function readmitWhileOpen(params: {
   return stop;
 }
 
-/** An error's `code`, wherever the error type keeps it. */
 function errorCode(error: unknown): unknown {
   if (typeof error !== 'object' || error === null) return undefined;
   const payload: unknown =
@@ -101,11 +78,6 @@ function errorCode(error: unknown): unknown {
     : undefined;
 }
 
-/**
- * The payload a stream ends with when admission fails. Only a refusal says
- * the viewer isn't admitted; anything else (core-daemon unreachable, a
- * store or disk failure) ends it as unavailable, so the viewer reconnects.
- */
 export function liveShareStreamEndError(
   error: unknown,
 ): CanopyOperationError['payload'] {
@@ -118,7 +90,6 @@ export function liveShareStreamEndError(
   };
 }
 
-/** A sliding one-second window per viewer device (D13: 20 reads a second). */
 function createReadLimiter(now: () => number): (key: string) => boolean {
   const windows = new Map<string, number[]>();
   return (key) => {
@@ -138,13 +109,6 @@ function createReadLimiter(now: () => number): (key: string) => boolean {
   };
 }
 
-/**
- * Range reads per viewer device (CAN-10565), apart from the 20 whole-file
- * reads: at most 32 a second, and a byte bucket of 16 MiB that refills at
- * 8 MiB a second, charged the asked length before the read. A video then
- * streams at up to 8 MiB a second and never takes the reads chat and file
- * views need.
- */
 function createRangeLimiter(
   now: () => number,
 ): (key: string, bytes: number) => boolean {
@@ -186,16 +150,10 @@ function createRangeLimiter(
   };
 }
 
-/** Admits a viewer by the relay's attestation; refuses with `notAdmitted`. */
 export type LiveShareAdmit = (
   viewer: LiveShareViewerIdentity,
 ) => Promise<LiveShareHostScope>;
 
-/**
- * Admission against the host's grant list, refused too once the shared
- * entry is gone (existence rechecked at most once a second). Every
- * `core.liveShareHost.*` and `core.liveShareComment.*` viewer call runs it.
- */
 export function createLiveShareAdmission(options: {
   readonly store: LiveShareHostGrantStore;
   readonly files: Pick<LiveShareFileScope, 'exists'>;
@@ -237,16 +195,7 @@ export function createLiveShareHostModule(
   const clock = options.now ?? Date.now;
   const missingConfirmMs =
     options.missingConfirmMs ?? LIVE_SHARE_HOST_MISSING_CONFIRM_MS;
-  /**
-   * When each share's entry first read as gone, and last did, until it
-   * reads present. In memory only: a daemon restart starts every wait over,
-   * which can only delay an end, never cause one.
-   */
   const missing = new Map<string, { since: number; last: number }>();
-  /**
-   * A sighting this long after the last starts the wait over. The owner's
-   * confirming sweep lands a second after the interval, well inside it.
-   */
   const missingStaleAfterMs = 2 * missingConfirmMs + 5_000;
 
   const limited = (viewer: LiveShareViewerIdentity): void => {
@@ -295,12 +244,12 @@ export function createLiveShareHostModule(
           viewer,
           fileRootId,
           relativePath,
+          unredacted,
         }) => {
           const scope = await admit(viewer);
           limited(viewer);
-          return files.read(scope, fileRootId, relativePath);
+          return files.read(scope, fileRootId, relativePath, unredacted);
         },
-        // Admitted on every chunk, so a removed viewer's next chunk fails.
         'core.liveShareHost.files.readRange': async ({
           viewer,
           ...request
@@ -321,13 +270,11 @@ export function createLiveShareHostModule(
       instructions: {
         'core.liveShareHost.share.put': async (params) => {
           const share = await store.putShare(params);
-          // A share back under an id that ended follows again (CAN-10565).
           layouts.reviveShare(share.shareId);
           return share;
         },
         'core.liveShareHost.share.remove': async ({ shareId }) => {
           const removed = await store.removeShare(shareId);
-          // Its followed layout goes with it (CAN-10565).
           layouts.forgetShare(shareId);
           return { removed };
         },
@@ -336,14 +283,6 @@ export function createLiveShareHostModule(
           for (const share of ended) layouts.forgetShare(share.shareId);
           return { ended };
         },
-        // A share whose entry is gone, left behind when the entry went
-        // without ending it (CAN-10738). It kept this computer advertising
-        // live share and its viewers' rows listed, while admission refused
-        // them. Only a definite absence counts: the entry missing from
-        // records that read in full (an absent workspace index, manifest or
-        // list reads as unknown). It must hold on two sweeps at least
-        // missingConfirmMs apart, and close together: a sighting long after
-        // the last starts the wait over.
         'core.liveShareHost.shares.endMissing': async () => {
           const at = clock();
           const ended: LiveShareHostShare[] = [];
@@ -462,8 +401,6 @@ export function createLiveShareHostModule(
           context,
           sink,
         ) => {
-          // Not a file read: the session's 16 streams bound it, and a
-          // refused open would leave the viewer not following.
           const scope = await admit(viewer);
           let ended = false;
           const unwatch = layouts.watch(scope.shareId, (layout) => {

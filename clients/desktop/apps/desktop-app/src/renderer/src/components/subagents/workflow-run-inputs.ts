@@ -16,7 +16,6 @@ export {
   type WorkflowRunInputStatus,
 } from '@canopy/ui-app/workflow-run';
 
-/** Map a desktop run projection to the portable subagent tree input. */
 export function workflowRunSubagentInput(
   location: Pick<WorkflowRunLocation, 'runId' | 'name' | 'launchedAt'>,
   state: WorkflowRunState | null,

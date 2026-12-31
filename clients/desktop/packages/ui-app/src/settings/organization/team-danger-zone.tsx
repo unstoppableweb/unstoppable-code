@@ -10,10 +10,8 @@ import { deleteOrganization } from './team-api';
 import { DeleteOrganizationRow } from './team-danger-zone-row';
 import type { SettingsFailure } from '../errors';
 
-/** Failures of `organization.delete` that have their own copy. */
 const DELETE_ORGANIZATION_KNOWN_ERRORS: readonly KnownSettingsError[] = [
   {
-    // A live (active, past-due or unpaid) subscription blocks the delete.
     status: 409,
     copy: "Couldn't delete this organization while it has a live subscription. Cancel the subscription in Billing, then try again.",
   },
@@ -21,16 +19,9 @@ const DELETE_ORGANIZATION_KNOWN_ERRORS: readonly KnownSettingsError[] = [
 
 interface TeamDangerZoneProps {
   detail: OrganizationDetail;
-  /** Called after the org is deleted so the page can navigate away. */
   onDeleted: () => void;
 }
 
-/**
- * OWNER-only row at the bottom of General for deleting the organization, in
- * a box of its own with no heading.
- * Returns `null` for non-owners so the destructive action is never rendered
- * for members or admins.
- */
 export function TeamDangerZone({
   detail,
   onDeleted,
@@ -50,8 +41,6 @@ export function TeamDangerZone({
       setDeleting(true);
       setError(null);
       await deleteOrganization(client, detail.id);
-      // Closed here, not by leaving the page: desktop keeps a page it
-      // leaves mounted, so its dialog would stay on "Deleting…".
       setConfirmingDelete(false);
       setDeleting(false);
       onDeleted();
@@ -63,9 +52,6 @@ export function TeamDangerZone({
         }),
       );
       setDeleting(false);
-      // Close the dialog on failure. The ErrorBanner renders in the section
-      // behind the modal, so leaving the dialog open hides the reason the
-      // delete was refused (e.g. the 409 for a live subscription).
       setConfirmingDelete(false);
     }
   };

@@ -13,11 +13,6 @@ const AUTHORITY: CanopyCoreRelayAuthority = 'web-core';
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/**
- * The cowork store's invoker over the renderer relay. Every request, stream
- * read and close names `authority: 'web-core'`, so main routes it to the web
- * core and never to the local core (CAN-4185 D4, D6).
- */
 export function createRelayCoreCoworkInvoker(
   relay: CanopyCoreRelayApi,
 ): CoreCoworkInvoker {
@@ -58,8 +53,6 @@ export function createRelayCoreCoworkInvoker(
               return read.value === null
                 ? { done: true }
                 : { done: false, value: read.value };
-            // The relay keeps the pending pull past its read deadline, so a
-            // quiet stream is read again rather than treated as ended.
             if (read.error.kind === 'deadline_exceeded') continue;
             return {
               done: false,

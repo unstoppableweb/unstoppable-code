@@ -7,7 +7,6 @@ import { toArchivedChatsListItem } from './archivedChatItems';
 
 export interface ArchivedChatsModalProps {
   summaries: ArchivedChatSummary[];
-  /** Open the read-only transcript viewer for a chat (row click). */
   onOpenChat: (chatId: string) => void;
   onRestore: (chatId: string) => void;
   restoreDisabled?: boolean;
@@ -19,7 +18,6 @@ export interface ArchivedChatsModalProps {
   restoringIds: ReadonlySet<string>;
 }
 
-/** `66 archived chats · 12 unread`: totals, whatever the search or filter. */
 function archivedChatsSubtitle(total: number, unread: number): string {
   const unit = (
     total === 1 ? CHAT_UNIT_LABEL : CHAT_UNIT_LABEL_PLURAL
@@ -28,12 +26,6 @@ function archivedChatsSubtitle(total: number, unread: number): string {
   return unread > 0 ? `${count} · ${String(unread)} unread` : count;
 }
 
-/**
- * Every archived chat for the worktree in the shared `ArchivedChatsList`:
- * search, sort, an All / Unread / Restorable filter, and the same Restore /
- * Summarize actions as the hover card. Opened from the archive icon (click)
- * or the card's "N more…" row.
- */
 export function ArchivedChatsModal({
   summaries,
   onOpenChat,
@@ -63,9 +55,7 @@ export function ArchivedChatsModal({
     <DialogModal
       inset="flush"
       scrollableBody={false}
-      // The list's toolbar sits under the header, and rows scroll beneath it.
       headerBorder={false}
-      // Keeps the card from shrinking with each keystroke or filter change.
       minHeight="min(28rem, 80vh, 85dvh)"
       onClose={onClose}
       title={`Archived ${CHAT_UNIT_LABEL_PLURAL.toLowerCase()}`}

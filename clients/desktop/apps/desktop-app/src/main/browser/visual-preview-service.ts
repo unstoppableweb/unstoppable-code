@@ -75,7 +75,6 @@ interface Run {
   readonly stop: (status: VisualPreviewStatus) => void;
   dispose: () => void;
   ended: boolean;
-  /** Why the run was stopped, kept for the check before the next step. */
   stopStatus?: VisualPreviewStatus;
   queuedMs: number;
   window?: BrowserWindow;
@@ -87,7 +86,6 @@ function createRun(deadlineMs: number, signal?: AbortSignal): Run {
   const stopped = new Promise<never>((_resolve, reject) => {
     rejectStopped = reject;
   });
-  // A rejected stop promise is normal even when work completes first.
   void stopped.catch(() => undefined);
   const run: Run = {
     started,
@@ -136,7 +134,6 @@ function clamp(value: number, low: number, high: number): number {
   return Math.min(high, Math.max(low, Math.ceil(value)));
 }
 
-/** The frame in the agent's place: the relay frame's child, whatever it shows. */
 function findAgentSlot(window: BrowserWindow): WebFrameMain | null {
   const main = window.webContents.mainFrame;
   for (const frame of main.framesInSubtree) {
@@ -154,9 +151,6 @@ function findAgentFrame(window: BrowserWindow): WebFrameMain | null {
   return frame?.url === 'about:srcdoc' ? frame : null;
 }
 
-// The page controls `Promise`, `document.fonts`, and `requestAnimationFrame`.
-// An async function's own result is a native promise for its return value, so
-// each program hands main only `true`, or never settles and hits the deadline.
 const FRAME_SETTLE = `(async () => {
   try { await document.fonts.ready; } catch {}
   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -170,11 +164,6 @@ const MEASURE = `(() => { ${AGENT_VISUAL_DOCUMENT_HEIGHT_SOURCE}; const h = docu
 
 const AGENT_FRAME_WATCH_MS = 25;
 
-/**
- * Runs a program in the agent frame. A frame that navigates away never
- * answers, so the frame is checked while the program runs, and the wait ends
- * as soon as it is no longer the agent's document.
- */
 async function runInAgentFrame(
   run: Run,
   window: BrowserWindow,
@@ -192,16 +181,13 @@ async function runInAgentFrame(
       let current: WebFrameMain | null = null;
       try {
         current = findAgentFrame(window);
-      } catch {
-        // A destroyed window has no frames; the run ends through its own event.
-      }
+      } catch {}
       if (current?.frameTreeNodeId !== frameId) {
         clearInterval(timer);
         reject(new Error('Agent frame navigated'));
       }
     }, AGENT_FRAME_WATCH_MS);
   });
-  // The run can stop first, which leaves this rejection with no listener.
   void navigated.catch(() => undefined);
   try {
     return await step(
@@ -216,9 +202,6 @@ async function runInAgentFrame(
 async function settle(run: Run, window: BrowserWindow): Promise<WebFrameMain> {
   let frame = findAgentFrame(window);
   while (!frame) {
-    // A visual that navigated itself (the relay's CSP blocks the load and
-    // leaves an error page) has no document to measure; fail now rather
-    // than wait out the deadline.
     const slot = findAgentSlot(window);
     if (slot && slot.url !== '' && slot.url !== 'about:blank')
       throw new Error('Agent frame navigated');
@@ -253,9 +236,6 @@ async function measureHeight(
 
 function pinZoom(window: BrowserWindow): void {
   window.webContents.setZoomFactor(1);
-  // Electron 45 rejects while the main frame's renderer is not live yet (as
-  // right after window creation); the limits are already saved in the
-  // window's preferences, so later loads still get them.
   window.webContents.setVisualZoomLevelLimits(1, 1).catch(() => undefined);
 }
 
@@ -277,7 +257,6 @@ async function loadDocument(
     { title, width, height },
   );
   await step(run, window.loadURL('about:blank'));
-  // Markup is a string literal in the injected program, never executable code.
   await step(
     run,
     window.webContents.executeJavaScript(
@@ -302,11 +281,6 @@ function imageCandidate(
 
 const IMAGE_OMITTED_BY_BUDGET = 'Image omitted by provider budget.';
 
-/**
- * `image` as PNG at the first of `sizes` that fits `maxBytes`, scaled down
- * to fit within that size with its aspect kept (CAN-8231). Null when none
- * fits. Each attempt is one synchronous resize and encode of a small image.
- */
 export function encodePngWithin(
   image: NativeImage,
   sizes: VisualFirstScreenRequest['sizes'],
@@ -335,7 +309,6 @@ export function encodePngWithin(
   return null;
 }
 
-/** At most four synchronous encodes; omit rather than exceed a provider budget. */
 export function encodeForBudget(
   source: NativeImage,
   budget: number,
@@ -348,8 +321,6 @@ export function encodeForBudget(
   const minWidth = Math.min(240, cssWidth);
   const smallBudget = budget < 128 * 1024;
   if (smallBudget) {
-    // JPEG at quality 80 is roughly a fifth of a byte per pixel for charts
-    // and text; an over-budget first try is shrunk from its real size.
     const estimatedScale = Math.min(
       1,
       Math.sqrt(budget / Math.max(1, cssWidth * cssHeight * 0.2)),
@@ -394,11 +365,6 @@ export function encodeForBudget(
   return { image: null, reason: 'Screenshot exceeds the image budget.' };
 }
 
-/**
- * Decodes the page's one image, scales it within the first size whose PNG
- * fits the byte cap, its aspect kept, and answers that PNG's bytes, or null.
- * It runs in the render; main sends it only numbers it checked.
- */
 function scaleImageProgram(
   sizes: VisualScaledImageRequest['sizes'],
   maxBytes: number,
@@ -412,7 +378,6 @@ function scaleImageProgram(
   if (!image) return null;
   await image.decode();
   for (const [boxWidth, boxHeight] of boxes) {
-    // An SVG without its own size fills the box.
     const width = image.naturalWidth || boxWidth;
     const height = image.naturalHeight || boxHeight;
     const scale = Math.min(1, boxWidth / width, boxHeight / height);
@@ -433,11 +398,6 @@ function scaleImageProgram(
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
-/**
- * The render's answer when it is a PNG within the byte cap whose header
- * declares a size inside the largest box, else null. Only its header is
- * read: main never decodes it.
- */
 export function checkedScaledPng(
   value: unknown,
   sizes: VisualScaledImageRequest['sizes'],
@@ -465,13 +425,6 @@ function boundedMessage(value: string): string {
   return value.slice(0, VISUAL_PREVIEW_LIMITS.diagnostics.chars);
 }
 
-/**
- * Chromium's console text for a CSP violation, in its current wording
- * ("Loading the image '<url>' violates the following Content Security Policy
- * directive: "img-src data:"…") and its older one ("Refused to load '<url>'
- * because it violates…"). Best effort: the text is browser-authored, but the
- * page controls the URL in it.
- */
 function parseCsp(message: string): VisualCspViolation | null {
   const directive = message.match(
     /violates the following Content Security Policy directive:?\s*["']([^"]+)["']/,
@@ -495,9 +448,7 @@ function destroyRunWindow(window: BrowserWindow): void {
     window.removeAllListeners('unresponsive');
     window.removeAllListeners('closed');
     if (!window.isDestroyed()) window.destroy();
-  } catch {
-    // Electron may already have torn down webContents after a crash or close.
-  }
+  } catch {}
 }
 
 class PreviewRenderer implements VisualPreviewService {
@@ -535,17 +486,12 @@ class PreviewRenderer implements VisualPreviewService {
     } catch (error) {
       const index = this.waiters.indexOf(waiter);
       if (index >= 0) this.waiters.splice(index, 1);
-      // A slot handed over as this run stopped goes to the next in line.
       if (waiter.granted) this.release();
       throw error;
     }
     run.queuedMs = Date.now() - run.started;
   }
 
-  /**
-   * A freed slot passes straight to the waiter and stays counted, so a caller
-   * arriving before the waiter resumes cannot take it too.
-   */
   private release(): void {
     const next = this.waiters.shift();
     if (next) next.grant();
@@ -614,16 +560,10 @@ class PreviewRenderer implements VisualPreviewService {
     window.on('closed', () => run.stop('error'));
     let lastMessage = '';
     window.webContents.on('console-message', (details) => {
-      // Electron attributes console API calls in the visual to the relay
-      // frame and Chromium's own messages (CSP, uncaught errors) to the agent
-      // frame. The shell and anything else in the window are not page output.
-      // The slot, not only a live document: a blocked navigation is reported
-      // after the agent frame has left about:srcdoc.
       let agent: WebFrameMain | null;
       try {
         agent = findAgentSlot(window);
       } catch {
-        // A disposed frame throws on access; a throw here would be uncaught.
         return;
       }
       const source = details.frame?.frameTreeNodeId;
@@ -634,8 +574,6 @@ class PreviewRenderer implements VisualPreviewService {
           source !== agent.parent?.frameTreeNodeId)
       )
         return;
-      // The relay's CSP and the document's own both report a violation, so
-      // Chromium logs it twice in a row.
       const key = `${details.level}\u0000${String(details.lineNumber)}\u0000${details.message}`;
       if (key === lastMessage) return;
       lastMessage = key;
@@ -712,8 +650,6 @@ class PreviewRenderer implements VisualPreviewService {
       const secondSettle = Date.now();
       await settle(run, window);
       settleMs += Date.now() - secondSettle;
-      // A provider with no image budget gets diagnostics only, so the page
-      // is not captured for it.
       let encoded: ReturnType<typeof encodeForBudget> = {
         image: null,
         reason: IMAGE_OMITTED_BY_BUDGET,
@@ -817,11 +753,6 @@ class PreviewRenderer implements VisualPreviewService {
         80,
         VISUAL_PREVIEW_LIMITS.captureMaxHeight,
       );
-      // The page lays out at the full viewport, but renders scaled down to
-      // the largest encoded size: the captured bitmap (four bytes a device
-      // pixel, twice per side on a Retina display) then holds only what the
-      // poster keeps, so each capture leaves main a quarter of the native
-      // memory to collect at a 1280 viewport and a 640 poster.
       const largest = request.sizes.reduce(
         (big, size) => (size.width > big.width ? size : big),
         { width: 1, height: 1 },
@@ -885,12 +816,6 @@ class PreviewRenderer implements VisualPreviewService {
     }
   }
 
-  /**
-   * An image's poster (CAN-8322). The render loads the image from the
-   * preview session's image scheme and decodes, scales and encodes it in a
-   * canvas, so main sends it the bytes as they are, builds no document from
-   * them and decodes nothing; it only checks the PNG header that comes back.
-   */
   async scaledImage(
     request: VisualScaledImageRequest,
   ): Promise<VisualFirstScreenResult> {
@@ -902,18 +827,12 @@ class PreviewRenderer implements VisualPreviewService {
     try {
       await this.acquire(run);
       acquired = true;
-      // The caller has just hashed and base64-encoded up to 8 MiB on main;
-      // creating the window is a long native step, so start it in a task of
-      // its own and let input waiting behind that work be answered first. A
-      // timer, not setImmediate: Electron runs an immediate queued here in
-      // the same loop pass, before Chromium delivers any waiting IPC.
       await step(
         run,
         new Promise<void>((resolve) => {
           setTimeout(resolve, 0);
         }),
       );
-      // Nothing is captured from the window, so its size doesn't matter.
       instance = this.createWindow(
         run,
         VISUAL_PREVIEW_LIMITS.minWidth,

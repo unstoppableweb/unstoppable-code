@@ -20,7 +20,10 @@ import { useCoworkChatList } from '../sidebar/useCoworkChatList';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useDesktopSidebarSections } from '@/stores/sidebarSectionsStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
-import { openCoworkWorkEntryOnClick } from '@/lib/openCoworkWorkEntryFromSidebar';
+import {
+  openCoworkWorkEntryOnClick,
+  setDesktopWorkEntryPinned,
+} from '@/lib/openCoworkWorkEntryFromSidebar';
 import { EarlierChatRemovalDialog } from './EarlierChatRemovalDialog';
 import { useSidebarScopingContext } from '../sidebar/useSidebarScopingContext';
 import { isWorkspaceInContext } from '@/lib/automationContextScope';
@@ -33,47 +36,28 @@ const NO_EARLIER_CHATS: readonly CoworkEarlierChat[] = [];
 
 interface EarlierChatMoreItemsInput {
   readonly workspaceId: string;
-  /** The project's deletion-retention window, named in the Delete dialog. */
   readonly retentionDays: number;
-  /** Leaves the More page before a chat opens. */
   readonly onBeforeOpen: () => void;
   readonly testIdPrefix: string;
 }
 
 interface EarlierChatMoreItems {
   readonly items: readonly MoreWorktreeItem[];
-  /** The Rename and the Archive or Delete dialog behind a card's menu. */
   readonly dialogs: JSX.Element | null;
-  /** The project's chats failed to load, so its Earlier chats are unknown. */
   readonly loadFailed: boolean;
-  /** Loads the project's chats again after a failure. */
   readonly retryLoad: () => void;
 }
 
-/**
- * A chat project's Earlier chats as More page cards. Each card's menu runs
- * the commands its sidebar row would, through the same store commands and
- * dialogs (a failed one leaves the list as it was; a failed pin shows the
- * row's toast):
- * Open, Pin to top, Rename and Mark done, then Archive and Delete.
- */
 export function useEarlierChatMoreItems({
   workspaceId,
   retentionDays,
   onBeforeOpen,
   testIdPrefix,
 }: EarlierChatMoreItemsInput): EarlierChatMoreItems {
-  // The same list the sidebar row renders, built from the stores, so a
-  // rename, pin or archive shows here (and moves a chat across the cap) even
-  // with Activity in place of the sidebar. Until the row has published how
-  // its list is built, nothing is capped and nothing is Earlier.
   const settings = useCoworkChatListSettings(workspaceId);
   const workspace = useProjectsStore((state) =>
     state.projects.find((project) => project.id === workspaceId),
   );
-  // The sidebar's scoping rule: a project outside the selected Personal or
-  // organization context (its organization access ended, for example) shows
-  // no Earlier chats, even while its entries are still cached.
   const scopingContext = useSidebarScopingContext();
   const linkedPersonalIds = useLinkedPersonalWorkspacesStore((state) =>
     linkedPersonalWorkspaceIdsForContext(state, scopingContext),
@@ -81,10 +65,6 @@ export function useEarlierChatMoreItems({
   const inScope =
     workspace !== undefined &&
     isWorkspaceInContext(workspace, scopingContext, new Set(linkedPersonalIds));
-  // The cap is the Chats section's policy, not only what a mounted row last
-  // published: the context's default chat project is capped at the Chats
-  // section's size even while that section is collapsed and its row is not
-  // mounted (opening an archived chat from the palette, say).
   const defaultChatsWorkspaceId =
     defaultCoworkWorkspaceIdForContext(scopingContext);
   const hasChatsWorkspace = useProjectsStore((state) =>
@@ -110,11 +90,6 @@ export function useEarlierChatMoreItems({
       maxEntries,
       excludePinned: chatsSectionHoistsPinned,
     });
-  // An inactive project's entries load when its sidebar row expands, and the
-  // active project's when the chat page initializes. More can open without
-  // either (from the archive action, its row collapsed, or after the chat
-  // page's load failed), so it loads them itself: otherwise there is nothing
-  // to cap.
   const loadSidebarProjectEntries = useStandaloneChatStore(
     (s) => s.loadSidebarProjectEntries,
   );
@@ -124,8 +99,6 @@ export function useEarlierChatMoreItems({
     inScope &&
     maxEntries !== undefined &&
     (isActive ? !activeEntriesLoaded : !storedSidebarEntriesLoaded);
-  // A failed load says so on the page, with a way to try again; a retry
-  // bumps the attempt so the load runs once more.
   const [failedLoad, setFailedLoad] = useState<{
     readonly workspaceId: string;
     readonly attempt: number;
@@ -134,7 +107,6 @@ export function useEarlierChatMoreItems({
   useEffect(() => {
     if (!needsEntries) return undefined;
     let active = true;
-    // `initialize` is single-flight and runs again after a failure.
     (isActive
       ? initializeActiveProject()
       : loadSidebarProjectEntries(workspaceId)
@@ -201,19 +173,12 @@ export function useEarlierChatMoreItems({
               id: 'pin',
               label: chat.pinned ? 'Unpin' : 'Pin to top',
               icon: 'pin',
-              // The sidebar row's Pin, with its failure toast. Loaded on
-              // use: a static import would pull the lazily loaded sidebar
-              // host into the main window's startup chunk.
               onSelect: (): void =>
-                void import('../sidebar/DesktopSharedSidebarHost')
-                  .then(({ setDesktopWorkEntryPinned }) =>
-                    setDesktopWorkEntryPinned(
-                      workspaceId,
-                      chat.id,
-                      !chat.pinned,
-                    ),
-                  )
-                  .catch(reportClientAppError),
+                void setDesktopWorkEntryPinned(
+                  workspaceId,
+                  chat.id,
+                  !chat.pinned,
+                ),
               testId: `${testIdPrefix}-pin-action-${chat.id}`,
             },
             {
@@ -268,7 +233,6 @@ export function useEarlierChatMoreItems({
           const trimmed = value.trim();
           setRenaming(null);
           if (trimmed === renaming.title) return;
-          // An emptied title clears the rename (the chat's own title shows).
           void renameWorkEntry(
             renaming.id,
             trimmed.length > 0 ? trimmed : null,
@@ -281,7 +245,6 @@ export function useEarlierChatMoreItems({
       />
     ) : removing !== null ? (
       <EarlierChatRemovalDialog
-        // One confirmation per chat and mode: its state never carries over.
         key={`${removing.chat.id}:${removing.mode}`}
         workspaceId={workspaceId}
         chat={removing.chat}

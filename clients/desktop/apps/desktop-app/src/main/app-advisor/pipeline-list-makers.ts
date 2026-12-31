@@ -1,9 +1,3 @@
-/**
- * Orchestrator's `pipeline.list` lists in the renderer, which cannot read
- * the local workflow history. Main adds each user workflow's `createdBy`
- * and applies the `createdBy` filter to the renderer's rows (BOTS-17
- * phase 02), so the renderer's request and result shapes are unchanged.
- */
 import type { AgentJson } from '@canopy/agent-actions';
 import type {
   AppAdvisorAction,
@@ -16,7 +10,6 @@ import {
   withWorkflowMakers,
 } from '../pipelines/workflow-provenance-reads';
 
-/** The renderer's own bounds for `pipeline.list`. */
 const RENDERER_PIPELINE_LIST_DEFAULT_LIMIT = 50;
 const RENDERER_PIPELINE_LIST_MAX_LIMIT = 200;
 
@@ -66,8 +59,6 @@ export async function dispatchAppAdvisorPipelineList(
     !Array.isArray(result.pipelines)
   )
     return response;
-  // Only the renderer's rows are decorated, and a maker's chat address
-  // stays only when the caller may read that chat.
   const rows = await withReadableMakerChats(
     await withWorkflowMakers(result.pipelines.filter(isRow), createdBy, caller),
     callerProvenanceChatReadDecider(caller),

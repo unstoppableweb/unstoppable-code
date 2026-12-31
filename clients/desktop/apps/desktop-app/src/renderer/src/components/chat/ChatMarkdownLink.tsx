@@ -20,6 +20,7 @@ import {
   openFileInBrowserPanel,
 } from '@/lib/openFileInBrowserPanel';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
+import { openChatWebLink } from './chat-message-link-actions';
 import {
   ChatMarkdownFileTargetContext,
   type ChatMarkdownFileTarget,
@@ -35,23 +36,19 @@ import { isAmbiguousDeliverable } from '@/lib/files/saved-deliverables';
 import { chatIdOf } from '@/lib/files/web-core-file-source';
 import { scopedFileOperationsFor } from '@/lib/files/workspace-file-source';
 import { isLocalFileActionAvailable } from '@/lib/file-reveal';
+import { pt } from '@/lib/platform-text';
+import { uiText } from '@/lib/ui-text';
 import {
   supportedAppLink,
   type ChatLinkDefaultAppResult,
 } from '@canopy/desktop-shared/lib/default-app-links';
 
-/** A link that didn't open, and why (CAN-6665). */
 class LinkNotOpened extends Error {
   constructor(readonly failure: FileLinkFailure) {
     super(failure.kind);
   }
 }
 
-/**
- * A cloud chat's link, resolved on the web core for the task's sandbox
- * (CAN-6587): the file it names in the task folder, as the viewer opens a
- * cloud file, or a refusal. It never reaches this computer's file IPC.
- */
 async function resolveCloudFileLink(
   target: { readonly projectId: string; readonly worktreeId: string },
   href: string,
@@ -78,30 +75,38 @@ async function resolveCloudFileLink(
   };
 }
 
-/**
- * Whether this window may hand a chat's link to this computer's default
- * apps (CAN-10318): a local chat in a window showing this computer. A paired
- * computer's or a cloud task's paths name files somewhere else.
- */
-function opensInDefaultApp(
+function hasLocalFileAction(
   target: ChatMarkdownFileTarget | null,
+  action: Parameters<typeof isLocalFileActionAvailable>[0],
 ): target is ChatMarkdownFileTarget {
   return (
     target !== null &&
     !isPairedComputerId(target.projectId) &&
     !isWebCoreScope(target.worktreeId) &&
-    isLocalFileActionAvailable('openChatLinkInDefaultApp')
+    isLocalFileActionAvailable(action)
   );
 }
 
-/** What a default-app answer says beside the link, or null once it opened. */
+function opensInDefaultApp(
+  target: ChatMarkdownFileTarget | null,
+): target is ChatMarkdownFileTarget {
+  return hasLocalFileAction(target, 'openChatLinkInDefaultApp');
+}
+
+function isUserActivationActive(): boolean {
+  return 'userActivation' in navigator && navigator.userActivation.isActive;
+}
+
 function defaultAppFailure(
   result: ChatLinkDefaultAppResult,
 ): FileLinkFailure | null {
   switch (result.kind) {
     case 'available':
       return { kind: 'outside' };
+    case 'folder':
+      return { kind: 'outside-folder' };
     case 'opened':
+    case 'cancelled':
       return null;
     case 'missing':
     case 'not-allowed':
@@ -111,11 +116,6 @@ function defaultAppFailure(
   }
 }
 
-/**
- * Hands a chat link to this computer's default app. Only a person's click
- * reaches it: a launch outside a user gesture is refused here, and main
- * checks the link again before anything opens.
- */
 async function openLinkInDefaultApp(
   target: ChatMarkdownFileTarget,
   href: string,
@@ -131,11 +131,21 @@ async function openLinkInDefaultApp(
   );
 }
 
-/**
- * A supported app link such as `obsidian://open?…` (CAN-10318): a link
- * whose click opens its app, with the target in its tooltip, or says why it
- * didn't. It never navigates this window.
- */
+async function revealLinkedFolder(
+  target: ChatMarkdownFileTarget,
+  href: string,
+): Promise<FileLinkFailure | null> {
+  return defaultAppFailure(
+    await window.api.openChatLinkInDefaultApp({
+      href,
+      projectId: target.projectId,
+      worktreeId: target.worktreeId,
+      intent: 'open',
+      expectedKind: 'folder',
+    }),
+  );
+}
+
 function ChatAppLink({
   href,
   target,
@@ -167,7 +177,6 @@ function ChatAppLink({
             if (opening) return;
             setOpening(true);
             setFailure(null);
-            // An app link that didn't open says so as a link, not a file.
             const asLink = (failure: FileLinkFailure | null): void =>
               setFailure(
                 failure === null || failure.kind === 'no-handler'
@@ -187,9 +196,19 @@ function ChatAppLink({
   );
 }
 
-/** A local path or `file:` URL that names a file anywhere on this computer. */
 function isAbsoluteLocalHref(href: string): boolean {
   return /^(?:\/(?!\/)|[a-zA-Z]:[\\/]|file:)/i.test(href);
+}
+
+const mountedLinkCounts = new Map<string, number>();
+
+function registerMountedLink(key: string): () => void {
+  mountedLinkCounts.set(key, (mountedLinkCounts.get(key) ?? 0) + 1);
+  return () => {
+    const remaining = (mountedLinkCounts.get(key) ?? 0) - 1;
+    if (remaining > 0) mountedLinkCounts.set(key, remaining);
+    else mountedLinkCounts.delete(key);
+  };
 }
 
 interface ChatMarkdownLinkProps extends ComponentPropsWithoutRef<'a'> {
@@ -201,7 +220,7 @@ export function ChatMarkdownLink({
   href,
   children,
   originChatTabId,
-  onWebLinkClick,
+  onWebLinkClick = openChatWebLink,
 }: ChatMarkdownLinkProps): JSX.Element {
   const target = useContext(ChatMarkdownFileTargetContext);
   const [error, setError] = useState<FileLinkFailure | null>(null);
@@ -209,18 +228,22 @@ export function ChatMarkdownLink({
   const [openingDefaultApp, setOpeningDefaultApp] = useState(false);
   const openRequestRef = useRef(0);
   const targetSettledRef = useRef(false);
+  const pendingFolderRef = useRef<number | null>(null);
+  const linkKey = JSON.stringify([
+    target?.projectId,
+    target?.worktreeId,
+    originChatTabId,
+    href,
+  ]);
   useEffect(() => {
-    // A new target supersedes an open still in flight. Mounting and
-    // unmounting do not: a transcript can remount its links around a click,
-    // and that click must still open its file, even if its chat is left
-    // meanwhile. Each mounted link has its own counter; a newer click in the
-    // same chat supersedes this one through beginTranscriptOpen.
+    pendingFolderRef.current = null;
     if (targetSettledRef.current) openRequestRef.current += 1;
     targetSettledRef.current = true;
     setOpening(false);
     setOpeningDefaultApp(false);
     setError(null);
-  }, [href, target?.projectId, target?.worktreeId, originChatTabId]);
+    return registerMountedLink(linkKey);
+  }, [linkKey]);
   if (typeof href !== 'string') return <span>{children}</span>;
   if (/^(https?:|mailto:)/i.test(href))
     return (
@@ -237,7 +260,6 @@ export function ChatMarkdownLink({
   const appLink = supportedAppLink(href);
   if (appLink !== null)
     return opensInDefaultApp(target) ? (
-      // Keyed by link and chat, so a reason never outlives its link.
       <ChatAppLink
         key={`${target.projectId}/${target.worktreeId}/${appLink}`}
         href={appLink}
@@ -255,9 +277,6 @@ export function ChatMarkdownLink({
     location !== null &&
     !fileHref.includes(':') &&
     !/^[a-z][a-z0-9+-]*$/i.test(fileHref);
-  // Local file links resolve through the scope's file roots, so they stay
-  // active in read-only scopes too. Remote images are not gated anywhere; they
-  // load as in any chat (CAN-4785).
   if (
     !target ||
     isPairedComputerId(target.projectId) ||
@@ -272,7 +291,12 @@ export function ChatMarkdownLink({
   )
     return <span>{children}</span>;
 
+  const releaseFolder = (requestRevision: number): void => {
+    if (pendingFolderRef.current === requestRevision)
+      pendingFolderRef.current = null;
+  };
   const open = async (): Promise<void> => {
+    if (pendingFolderRef.current !== null) return;
     const requestRevision = ++openRequestRef.current;
     const isMountedRequest = (): boolean =>
       requestRevision === openRequestRef.current;
@@ -299,7 +323,6 @@ export function ChatMarkdownLink({
           requestFilePanelPlacementBesideChat(tabId, originChatTabId);
         return;
       }
-      // URL resolution otherwise mistakes a Windows drive for a URI scheme.
       const resolverHref = /^[a-zA-Z]:[\\/]/.test(fileHref)
         ? `/${fileHref.replace(/\\/g, '/')}`
         : fileHref;
@@ -309,7 +332,6 @@ export function ChatMarkdownLink({
         ? []
         : (await window.api.getFileTreeRoots(target)).roots;
       if (!isCurrent()) return;
-      // A relative path in a multi-repo workspace must resolve unambiguously.
       const bases = absolute
         ? [fileHref]
         : roots.map((root) => `${root.absolutePath}/.chat-link`);
@@ -333,23 +355,38 @@ export function ChatMarkdownLink({
         isAbsoluteLocalHref(fileHref) &&
         opensInDefaultApp(target)
       ) {
-        // Not in the chat's folder, so the viewer can't show it. Say whether
-        // it could open in its default app; nothing launches until the
-        // person asks with Open in default app (CAN-10318).
         const checked = await window.api.openChatLinkInDefaultApp({
           href: fileHref,
           projectId: target.projectId,
           worktreeId: target.worktreeId,
           intent: 'check',
         });
-        if (isCurrent()) setError(defaultAppFailure(checked));
+        if (!isCurrent()) return;
+        if (checked.kind !== 'folder' || !isUserActivationActive()) {
+          setError(defaultAppFailure(checked));
+          return;
+        }
+        if (!mountedLinkCounts.has(linkKey)) return;
+        pendingFolderRef.current = requestRevision;
+        const failure = await revealLinkedFolder(target, fileHref);
+        if (isCurrent()) setError(failure);
         return;
       }
       if (unique.size !== 1)
         throw new Error('File target is unavailable or ambiguous');
       const resolved = Array.from(unique.values())[0];
-      // A linked page opens rendered in the browser beside the chat. A link
-      // to one of its lines is about the source, so that keeps the viewer.
+      if (resolved.kind === 'directory') {
+        if (!hasLocalFileAction(target, 'showInFinder'))
+          throw new LinkNotOpened({ kind: 'not-allowed' });
+        if (!mountedLinkCounts.has(linkKey)) return;
+        pendingFolderRef.current = requestRevision;
+        await window.api.showInFinder({
+          absolutePath: resolved.absolutePath,
+          projectId: target.projectId,
+          worktreeId: target.worktreeId,
+        });
+        return;
+      }
       if (location === null && isBrowserRenderedFile(resolved.filename)) {
         const browserId = await openFileInBrowserPanel(
           target.projectId,
@@ -360,8 +397,6 @@ export function ChatMarkdownLink({
         if (browserId === null) throw new Error('Browser unavailable');
         return;
       }
-      // The store picks the view: a remembered choice, else the file kind's
-      // default, unless the file is already open elsewhere.
       const tabId = useChatStore.getState().openFileTab(resolved, target);
       if (!tabId) throw new Error('File panel unavailable');
       useAgentFilePresentationStore.getState().present(tabId, location ?? {});
@@ -372,31 +407,36 @@ export function ChatMarkdownLink({
         setError(
           cause instanceof LinkNotOpened
             ? cause.failure
-            : // Only a sleeping sandbox's saved copies can share a name, and
-              // the refusal says what to do (CAN-6587).
-              isAmbiguousDeliverable(cause) &&
+            : isAmbiguousDeliverable(cause) &&
                 cause instanceof CoreCoworkRequestError
               ? { kind: 'not-awake', message: cause.payload.message }
               : { kind: 'failed' },
         );
     } finally {
-      // A superseded link remains mounted and can be tried again.
+      releaseFolder(requestRevision);
       if (isMountedRequest()) setOpening(false);
     }
   };
+  const isFolderRetry = error?.kind === 'outside-folder';
   const openInDefaultApp = (): void => {
+    if (pendingFolderRef.current !== null) return;
     const requestRevision = openRequestRef.current;
+    if (isFolderRetry) pendingFolderRef.current = requestRevision;
     setOpeningDefaultApp(true);
-    void openLinkInDefaultApp(target, fileHref)
+    void (
+      isFolderRetry
+        ? revealLinkedFolder(target, fileHref)
+        : openLinkInDefaultApp(target, fileHref)
+    )
       .then(
         (failure) => failure,
         (): FileLinkFailure => ({ kind: 'failed' }),
       )
       .then((failure) => {
-        // A newer click on the link owns the message; the button is free
-        // again either way.
-        setOpeningDefaultApp(false);
-        if (requestRevision === openRequestRef.current) setError(failure);
+        const isCurrent = requestRevision === openRequestRef.current;
+        releaseFolder(requestRevision);
+        if (isCurrent || !isFolderRetry) setOpeningDefaultApp(false);
+        if (isCurrent) setError(failure);
       });
   };
   return (
@@ -407,6 +447,9 @@ export function ChatMarkdownLink({
             defaultApp: {
               onOpen: openInDefaultApp,
               opening: openingDefaultApp,
+              ...(isFolderRetry
+                ? { label: pt(uiText.fileManager.showItem) }
+                : {}),
             },
           }
         : {})}

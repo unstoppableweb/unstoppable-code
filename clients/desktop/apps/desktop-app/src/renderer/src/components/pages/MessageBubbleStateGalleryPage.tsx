@@ -30,18 +30,7 @@ import {
   Surface,
 } from '@canopy/ui-shared/components';
 
-/**
- * Dev-only reference page rendering the real chat message components
- * (`ChatMessageItem` → shared `UserBubble`, and `QueuedMessageBubble`) in
- * every visual state they can express, via direct props — no live sessions,
- * stores, or seeded chats. Reachable from the sidebar More menu in dev and
- * E2E builds only; the page itself stays mounted-on-demand in all builds so
- * navigation can never dead-end. Mirrors `WorktreeStateGalleryPage`.
- */
-
-const noopAsync = async (): Promise<void> => {
-  // Gallery rows are inert — revert affordances render but do nothing.
-};
+const noopAsync = async (): Promise<void> => {};
 
 interface MessageStateRowProps {
   state: MessageGalleryState;
@@ -74,16 +63,12 @@ interface QueuedStateRowProps {
 }
 
 function QueuedStateRow({ state }: QueuedStateRowProps): JSX.Element {
-  const noop = useCallback((): void => {
-    // Inert gallery handlers.
-  }, []);
+  const noop = useCallback((): void => {}, []);
   const scheduled: ScheduledMessageBubbleDescriptor | undefined =
     state.scheduled
       ? {
           automationId: 'demo-automation',
           activityName: 'Nightly summary',
-          // Fixed offset from the fixture epoch, so the rendered
-          // "Sends …" stamp is stable across capture runs.
           scheduledAt: new Date(GALLERY_FIXED_NOW + 3_600_000).toISOString(),
           onEdit: noop,
           onClear: noop,
@@ -92,8 +77,6 @@ function QueuedStateRow({ state }: QueuedStateRowProps): JSX.Element {
           ...(state.scheduledWorkflow ? { onOpenWorkflow: noop } : {}),
         }
       : undefined;
-  // Same mapping as the live transcript; gallery rows never sit behind a
-  // running turn, and a local row shows the failed-launch Retry.
   const forceAction = queuedRowForceAction(state.message, 'recoverable');
   const turnPhase = queuedRowTurnPhase(state.message, 'recoverable');
   return (
@@ -116,6 +99,7 @@ function QueuedStateRow({ state }: QueuedStateRowProps): JSX.Element {
         onForce={forceAction === 'interrupt' ? noop : undefined}
         onRetry={forceAction === 'retry' ? noop : undefined}
         onRunNow={forceAction === 'run-now' ? noop : undefined}
+        onStartNow={forceAction === 'start-now' ? noop : undefined}
         onSteer={state.steerable ? noop : undefined}
         steeringSupported={state.steerable}
         settingsHeld={state.message.restartHeldChanges}
@@ -152,9 +136,7 @@ function SteerDeliveryRow({ state }: SteerDeliveryRowProps): JSX.Element {
 const inertMutation = (): Promise<AutomationMutationResponse> =>
   Promise.resolve({ ok: true });
 
-const inertHandler = (): void => {
-  // Inert gallery handlers.
-};
+const inertHandler = (): void => {};
 
 interface RecurringNoticeRowProps {
   state: RecurringNoticeGalleryState;
@@ -214,13 +196,6 @@ function GallerySection({
   );
 }
 
-/**
- * Flag gate at the PAGE, not just the sidebar entry. `message-bubble-states`
- * stays in `NavigationPage` and the route dispatcher so the More-menu item can
- * reach it, which means an App Advisor `navigation.go_to_page` action could
- * otherwise land on this fixture gallery in a packaged build. Gating here
- * closes that route at the render boundary. Mirrors `HeaderStateGalleryPage`.
- */
 export function MessageBubbleStateGalleryPage(): JSX.Element {
   if (!isMessageBubbleStatesPageEnabled()) {
     return (

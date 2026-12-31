@@ -58,9 +58,6 @@ import {
   type SharedCloudRouteSpec,
 } from './daemon-plugin-shared-route';
 
-// CAN-9911 S2: shared skills on core-daemon on all three OSes (CAN-10540 adds
-// the delete, create and update). Main keeps its checks and installed copies;
-// nothing here writes `<data>/skills`.
 export const DAEMON_SKILL_SHARED_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -82,32 +79,18 @@ const bind = (account: string): object => ({
   _meta: { expectedCloudAccountId: account },
 });
 
-/** A window's capability gate (CAN-9913 7.11aq); Remote Control checks first. */
 async function gateFor(event: Sender): Promise<Gate> {
   if (!isRemoteBridgeSender(event.sender)) return assertSharedSkillsSupported;
   await assertSharedSkillsSupported();
   return undefined;
 }
 
-/** How a create or update was called (CAN-10585). */
 interface SharedSkillShareOptions {
-  /**
-   * The caller already checked `skills-crud-v1` under the share's
-   * credentials, as the share dialog's IPC handlers do, so the route probes
-   * nothing more.
-   */
   readonly capabilityChecked?: boolean;
 }
 
-/** Checked by the caller: nothing more to probe. */
 const CHECKED_GATE = (): Promise<void> => Promise.resolve();
 
-/**
- * A create's or update's gate. With the capability already checked, a window
- * keeps a gate that probes nothing, since a gate is what marks a window for
- * the 7.11aq fail-closed outage policy, and Remote Control probes nothing
- * more.
- */
 async function shareGateFor(
   event: Sender,
   { capabilityChecked = false }: SharedSkillShareOptions,
@@ -116,7 +99,6 @@ async function shareGateFor(
   return isRemoteBridgeSender(event.sender) ? undefined : CHECKED_GATE;
 }
 
-/** The daemon's typed failure as main's in-process cloud client throws it. */
 function cloudError(error: unknown): unknown {
   if (!(error instanceof CanopyOperationError) || !error.payload.code)
     return error;
@@ -180,13 +162,11 @@ async function route<T>(
   }
 }
 
-/** `skills:shared-list`: one page, or the selected context's lanes merged. */
 export async function listSharedSkillsViaDaemon(
   event: Sender,
   request: ListSharedSkillsRequest,
 ): Promise<ListSharedSkillsResponse> {
   const gate = await gateFor(event);
-  // Main's query, in its order; a lane adds its audience.
   const params = (cursor?: string, lane?: object): Record<string, unknown> =>
     Object.fromEntries(
       Object.entries({
@@ -245,11 +225,6 @@ export async function listSharedSkillsViaDaemon(
   });
 }
 
-/**
- * One share's detail, checked as main's `getSharedSkill` does. With
- * `withCopies`, it is also annotated with its installed copies, as
- * `getSharedSkillWithInstallState` does.
- */
 async function readSharedSkill(
   skillId: string,
   gate: Gate,
@@ -283,7 +258,6 @@ async function readSharedSkill(
     : { ...detail, installedCopyIds: Array.from(copies).sort() };
 }
 
-/** `skills:shared-get`. */
 export async function getSharedSkillViaDaemon(
   event: Sender,
   skillId: string,
@@ -296,15 +270,6 @@ export async function getSharedSkillViaDaemon(
   );
 }
 
-/**
- * Main's resource-context check before a public-link change or a delete (the
- * outer call's gate already ran): the owner and the selected context, as
- * main's in-process `getSharedSkill` checks them. It never reads the installed
- * copies, so a receipt that needs recovery does not block the hosted change
- * (CAN-10540). Its read keeps the outer caller's kind: a window's refuses
- * during a daemon outage, and Remote Control's falls back to main's read, so
- * the outer call can still run in process.
- */
 const accessCheck =
   (skillId: string, gate: Gate) => async (): Promise<void> => {
     if (skillResourceContextEnabled())
@@ -316,7 +281,6 @@ const accessCheck =
       );
   };
 
-/** `skills:shared-publish-public`. */
 export async function publishSkillPublicShareViaDaemon(
   event: Sender,
   skillId: string,
@@ -339,15 +303,13 @@ export async function publishSkillPublicShareViaDaemon(
     : routed.result;
 }
 
-/**
- * `skills:shared-delete` (CAN-10540). The caller then clears its installed
- * copies' remote metadata, which stays main's.
- */
 export async function deleteSharedSkillViaDaemon(
   event: Sender,
   skillId: string,
+  assertCanRemove?: () => void,
 ): Promise<void> {
   const gate = await gateFor(event);
+  const checkAccess = accessCheck(skillId, gate);
   await route(
     'delete',
     (client, signal, account) =>
@@ -356,13 +318,15 @@ export async function deleteSharedSkillViaDaemon(
         { skillId, ...bind(account) },
         { signal },
       ),
-    () => deleteSharedSkill({ skillId }),
+    () => deleteSharedSkill({ skillId }, assertCanRemove),
     gate,
-    accessCheck(skillId, gate),
+    async () => {
+      await checkAccess();
+      assertCanRemove?.();
+    },
   );
 }
 
-/** `skills:shared-revoke-public`. */
 export async function revokeSkillPublicShareViaDaemon(
   event: Sender,
   skillId: string,
@@ -382,7 +346,6 @@ export async function revokeSkillPublicShareViaDaemon(
   );
 }
 
-/** Main's link credentials for a share from a local skill. */
 type ShareCredentials =
   | {
       readonly credentialContext: CanopyCloudCredentialContext;
@@ -392,7 +355,6 @@ type ShareCredentials =
 
 const ACCOUNT_MISMATCH = 'core.catalog.skill.shared.accountMismatch';
 
-/** Main's checks build the body in `beforeSend`, which always runs first. */
 function preparedBody<T>(body: T | undefined, op: string): T {
   if (body === undefined)
     throw new Error(`The shared skill ${op} was sent before its checks ran.`);
@@ -417,7 +379,6 @@ function isShareScope(value: unknown): value is SkillShareScope {
   return SKILL_SHARE_SCOPES.some((scope) => scope === value);
 }
 
-/** Every field `SharedSkillDetail` requires, checked on a daemon reply. */
 function isSharedSkillDetail(value: unknown): value is SharedSkillDetail {
   if (!isFields(value)) return false;
   const { owner, createdBy, publicShare } = value;
@@ -442,12 +403,6 @@ function isSharedSkillDetail(value: unknown): value is SharedSkillDetail {
   );
 }
 
-/**
- * A daemon reply as the share detail main returns and links from. An
- * incomplete one fails as a plain error: after a create or update the write
- * may have landed, so the share classifier reports an unknown outcome rather
- * than a definite refusal.
- */
 function sharedSkillDetailOf(value: unknown): SharedSkillDetail {
   if (isSharedSkillDetail(value)) return value;
   throw new Error(
@@ -455,12 +410,6 @@ function sharedSkillDetailOf(value: unknown): SharedSkillDetail {
   );
 }
 
-/**
- * A create or update (CAN-10540), with its failures as main's share
- * classifier reads them. A window's pre-send outage and a changed account
- * both refuse before anything is sent: the outage as a retryable connection
- * failure, as for shared plugins (CAN-9913 7.11aq).
- */
 async function routeShare<T>(
   op: 'create' | 'update',
   send: Send,
@@ -490,11 +439,6 @@ async function routeShare<T>(
   }
 }
 
-/**
- * Main links the local skill under `credentials.accountId`, so the share
- * must go to that account: refused before the send when the call's account
- * is another, or signed out (null).
- */
 function assertShareAccount(
   credentials: ShareCredentials,
   account: string | null,
@@ -508,10 +452,6 @@ function assertShareAccount(
     });
 }
 
-/**
- * `skills:shared-create` (CAN-10540). Main's checks run just before the send
- * and build the body; the caller keeps the audience check and the link.
- */
 export async function createSharedSkillViaDaemon(
   event: Sender,
   request: CreateSharedSkillRequest,
@@ -528,8 +468,6 @@ export async function createSharedSkillViaDaemon(
         { ...preparedBody(body, 'create'), ...bind(account) },
         { signal },
       ),
-    // CAN-10585: an in-process send uses the credentials the handler captured
-    // before its capability check; main must still be on their account.
     async () => {
       assertShareAccount(credentials, await currentCloudAccountId());
       return credentials
@@ -546,11 +484,6 @@ export async function createSharedSkillViaDaemon(
   return sharedSkillDetailOf(routed.result);
 }
 
-/**
- * `skills:shared-update` (CAN-10540). Under resource contexts its read of the
- * share and the transition check run in process just before the send, as
- * main's in-process update runs them just before its PUT.
- */
 export async function updateSharedSkillViaDaemon(
   event: Sender,
   request: UpdateSharedSkillRequest,
@@ -568,7 +501,6 @@ export async function updateSharedSkillViaDaemon(
         {
           skillId: request.skillId,
           ...fields,
-          // A copy: the params type is an open record, which an interface isn't.
           ...(revokePublicShare && {
             revokePublicShare: { ...revokePublicShare },
           }),

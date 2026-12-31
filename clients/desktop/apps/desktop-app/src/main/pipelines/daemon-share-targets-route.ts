@@ -10,27 +10,15 @@ import { CanopyCloudClientError } from '../canopy-cloud/client';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { route, type Binding } from './daemon-shared-route';
 
-/*
- * CAN-9910: every share dialog's organization and team pickers and the Run
- * dialog's cloud runs availability, read by core-daemon on its Cloud account
- * (core.pipeline.shared.organizations.list, core.pipeline.shared.teams.list,
- * core.pipeline.cloudRuns.availability.get). Each read is admitted exactly as
- * the shared workflow reads are (the same account, credential and custody
- * checks, retries and refusal projection); main keeps no copy of the answer.
- */
-
-/** A dialog's bound (`withDialogReadBound`, CAN-9628). */
 export interface DialogReadBound {
   readonly timeoutMs: number;
   readonly signal: AbortSignal;
-  /** When `signal` ends the read, in epoch milliseconds. */
   readonly deadlineAt?: number;
 }
 
 const CLOUD_DISPLAY_NAME = `${BRAND.displayName} Cloud`;
 const LOAD_FAILED = "Couldn't load teams or organizations. Try again.";
 
-/** What a failed list says in any share dialog: skills, plugins, Agents... */
 function neutralMessage(error: CanopyCloudClientError): string {
   switch (error.code) {
     case 'missing-api-key':
@@ -48,13 +36,7 @@ function neutralMessage(error: CanopyCloudClientError): string {
   }
 }
 
-/**
- * The shared workflow route words its failures for workflows; these lists
- * serve every share dialog. The code, status and validation, which the share
- * failure classifier reads, stay as they were.
- */
 function neutral(error: unknown): unknown {
-  // The base URL's own configuration message names no resource.
   if (
     !(error instanceof CanopyCloudClientError) ||
     error.code === 'cloud-not-configured'
@@ -82,7 +64,6 @@ function timedOut(): CanopyCloudClientError {
   return error;
 }
 
-/** The daemon got a list this build cannot read: the Cloud was reached. */
 function unreadable(): CanopyCloudClientError {
   const error = new CanopyCloudClientError('invalid-response', LOAD_FAILED);
   error.failedRead = true;
@@ -106,22 +87,15 @@ type Send<T> = (
   signal: AbortSignal,
 ) => Promise<T>;
 
-/**
- * One routed list read. A dialog's signal ends all of it: connecting, the
- * custody check and the route's retry waits as well as the daemon call. An
- * admission that outlives the dialog sends nothing.
- */
 async function readList<T>(send: Send<T>, bound?: DialogReadBound): Promise<T> {
   const signal = bound?.signal;
   if (signal?.aborted) throw timedOut();
-  // Listening before the route starts, so no abort during it is missed.
   let end: (error: Error) => void = () => undefined;
   const ended = new Promise<never>((_resolve, reject) => {
     end = reject;
   });
   const onAbort = (): void => end(timedOut());
   signal?.addEventListener('abort', onAbort, { once: true });
-  // The route projects this refusal as an outage, so it is noted here.
   const last = { unreadable: false };
   const read = route<T>(
     undefined,
@@ -150,12 +124,10 @@ async function readList<T>(send: Send<T>, bound?: DialogReadBound): Promise<T> {
   }
 }
 
-/** The daemon ends each Cloud attempt at the dialog's limit and retries it. */
 function attemptLimit(bound?: DialogReadBound): { attemptTimeoutMs?: number } {
   return bound ? { attemptTimeoutMs: bound.timeoutMs } : {};
 }
 
-/** The admitted binding, with the dialog's end as the call's deadline. */
 function bindingOf(
   binding: Binding,
   bound?: DialogReadBound,
@@ -209,7 +181,6 @@ export const pipelineShareTargetsDaemon = {
         ),
       bound,
     ),
-  /** Fails closed: any refusal or outage reads as no cloud runs. */
   cloudRunsAvailability: (): Promise<{ pipelineCloudRuns: boolean }> =>
     route(undefined, { write: false }, (client, binding, signal) =>
       client.query('core.pipeline.cloudRuns.availability.get', binding, {

@@ -83,13 +83,6 @@ export async function withVerifiedInstalledItemScope<T>(
   return result;
 }
 
-/**
- * The account, context revision and scope a device MCP delete was admitted
- * under (CAN-10242), read right after `validateCurrent` passes, and the
- * calling project's saved owner it also checks. The route adds the core's
- * context instance and account epoch, read next on the daemon session, and
- * the core refuses the delete at its commit if any of them moved.
- */
 export function installedItemDeleteScope(
   requestedScope: WorkspaceContext | null,
   project?: CatalogMcpServerDeleteProjectOwner,

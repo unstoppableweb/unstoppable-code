@@ -17,12 +17,6 @@ import {
 import { runLocalMemoryStructuredHelper } from './structured-helper';
 import { isHelperNoBillingSourceError } from '@canopy/desktop-shared/node/agent/helper-no-billing-source';
 
-/**
- * Asks the user's local memory model what their chat titles support, as a
- * report-only structured helper recorded in the audit trail. The caller
- * validates the output and finalizes the observed task once the profile is
- * saved (or not).
- */
 export const generateChatHistoryProfile: ChatHistoryProfileGenerator = async (
   prepared,
   helperModel,
@@ -53,7 +47,6 @@ export const generateChatHistoryProfile: ChatHistoryProfileGenerator = async (
   } catch (error) {
     finalizeObservedHelperTask(
       taskKey,
-      // Refused before any spawn (CAN-7062); the refresh maps it to a skip.
       isHelperNoBillingSourceError(error) ? 'cancelled' : 'failure',
       error instanceof Error ? error.message : String(error),
       getStructuredHelperQueryErrorUsage(error),

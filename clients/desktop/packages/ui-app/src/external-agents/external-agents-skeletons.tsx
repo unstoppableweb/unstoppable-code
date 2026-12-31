@@ -9,13 +9,6 @@ import {
   SettingsSection,
 } from './external-agents-parts';
 
-/**
- * Loading states for the External agents pages. Each renders the page's own
- * parts with sample data inside `Skeleton`, so skullet measures them into
- * bars and blocks and the loaded page replaces the skeleton in place. The
- * samples never show: skullet draws over them, unseen and inert.
- */
-
 const noop = (): void => undefined;
 
 const SAMPLE_CONNECTIONS: readonly ExternalAgentConnectionSummary[] = [
@@ -77,7 +70,6 @@ function SampleSettingsSection(): JSX.Element {
   );
 }
 
-/** The agents list: a section of agent rows. */
 export function ExternalAgentsOverviewSkeleton(): JSX.Element {
   return (
     <Skeleton
@@ -101,7 +93,6 @@ export function ExternalAgentsOverviewSkeleton(): JSX.Element {
   );
 }
 
-/** One agent: the back row and its actions, the agent, and its access. */
 export function ExternalAgentSkeleton(): JSX.Element {
   const [sample] = SAMPLE_CONNECTIONS;
   return (
@@ -138,7 +129,6 @@ export function ExternalAgentSkeleton(): JSX.Element {
   );
 }
 
-/** A request waiting for confirmation: the agent and what it asks for. */
 export function ExternalAgentConfirmationSkeleton(): JSX.Element {
   const [sample] = SAMPLE_CONNECTIONS;
   return (

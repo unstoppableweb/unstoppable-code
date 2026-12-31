@@ -47,6 +47,7 @@ export function WorkspacePanelToggles({
           aria-description={terminal.status}
           title={terminal.status ?? 'Toggle bottom drawer'}
           aria-pressed={terminal.shown}
+          stateFill="subtle"
           onClick={terminal.toggle}
         />
       )}
@@ -57,6 +58,7 @@ export function WorkspacePanelToggles({
         aria-label="Toggle side panel"
         title="Toggle side panel"
         aria-pressed={side.shown}
+        stateFill="subtle"
         onClick={side.toggle}
       />
     </div>

@@ -20,10 +20,6 @@ import {
 import type { PipelineInfo } from '@canopy/protocol/pipelines';
 import { measureSerializedBytes } from '../../serialized-size-budget';
 
-/**
- * Segment-aware containment check (unlike `startsWith('..')`, does not reject
- * valid filenames such as `..draft.yml` directly inside `parentDir`).
- */
 function isPathInside(parentDir: string, childPath: string): boolean {
   const relative = path.relative(
     path.resolve(parentDir),
@@ -37,21 +33,8 @@ function isPathInside(parentDir: string, childPath: string): boolean {
   );
 }
 
-/*
- * Project workflow discovery over a checkout's pipelines folders (moved from
- * Electron main, CAN-9910 S1). Everything here only reads. The writing
- * variants, which reconcile the project share-link catalog
- * (./share-links-store), run in the core daemon
- * (`core.pipeline.project.discover`); Electron main reaches them over the
- * daemon route and binds the read-only scans through execution-engine's
- * node/pipelines/project-discovery.
- */
-
-/** What a host supplies: its brand's folders and its platform's shell. */
 export interface ProjectPipelineDiscoveryHost {
-  /** The brand's project pipelines folders under a checkout root. */
   readonly projectPipelinesDirCandidates: (root: string) => string[];
-  /** The default shell a run's normalization assumes on this host. */
   readonly defaultShell: () => ShellType;
 }
 
@@ -91,33 +74,13 @@ export function getProjectPipelineId(relativeFilePath: string): string {
   return `${PROJECT_PIPELINE_ID_PREFIX}${idPath}`;
 }
 
-/**
- * Bounds for unattended discovery (the cloud inventory sync scans every
- * worktree in the background, on repository-controlled trees). Every bound
- * is enforced during enumeration or before a file is read, never after the
- * fact, so a hostile or merely huge checkout costs at most this much work.
- */
 export interface DiscoverProjectPipelinesLimits {
-  /** Directory entries visited, across every candidate root, before the walk stops. */
   maxEntries: number;
-  /** YAML candidates read and parsed before the rest are skipped. */
   maxFiles: number;
-  /** Cumulative bytes read; a file that would exceed it is skipped. */
   maxBytes: number;
-  /**
-   * Scan-wide budget for parsed documents' serialized size, charged (for
-   * the measuring work, fit or not) before normalization, so alias
-   * amplification is caught before anything copies a document and cannot
-   * be multiplied across files.
-   */
   maxSerializedBytes: number;
 }
 
-/**
- * The bounds every unattended scan of a checkout uses: the cloud inventory
- * sync across worktrees, and a core listing that asks for `bounded` project
- * discovery (the Workflows Library's other-worktree count, CAN-965).
- */
 export const UNATTENDED_PROJECT_DISCOVERY_LIMITS: DiscoverProjectPipelinesLimits =
   {
     maxEntries: 5_000,
@@ -128,33 +91,19 @@ export const UNATTENDED_PROJECT_DISCOVERY_LIMITS: DiscoverProjectPipelinesLimits
 
 export interface BoundedProjectPipelineDiscovery {
   pipelines: PipelineInfo[];
-  /**
-   * True when a bound skipped at least one candidate, cut the walk short,
-   * or a pipelines directory was refused because it resolves outside the
-   * checkout: the list may be missing pipelines the live path would show.
-   */
   truncated: boolean;
 }
 
 export interface ProjectPipelineDiscovery extends BoundedProjectPipelineDiscovery {
-  /** Existing YAML candidates, including files that did not parse. */
   existingFilePaths: string[];
 }
 
 interface EnumeratedYamlFiles {
-  /** Relative to the pipelines directory, in a deterministic order. */
   files: string[];
   truncated: boolean;
-  /** Entries consumed from the budget the caller passed. */
   visited: number;
 }
 
-/**
- * Metadata bounds for unattended discovery. js-yaml keeps aliases as shared
- * references, so a small file can carry a `name` or `description` that is
- * an enormous (or alias-amplified) value; the synced summary only ever
- * carries bounded strings.
- */
 const MAX_BOUNDED_PIPELINE_NAME_LENGTH = 256;
 const MAX_BOUNDED_PIPELINE_DESCRIPTION_LENGTH = 2_048;
 const MAX_BOUNDED_PIPELINE_ICON_LENGTH = 64;
@@ -163,15 +112,6 @@ function boundedString(value: unknown, maxLength: number): string {
   return typeof value === 'string' ? value.slice(0, maxLength) : '';
 }
 
-/**
- * Walk one pipelines directory breadth-first without following symlinked
- * directories (a symlinked file is still listed and validated by the
- * caller), stopping once `maxEntries` entries were visited. Directories are
- * streamed one entry at a time through `opendir`, so a directory with a
- * flood of immediate children is never materialized past the remaining
- * budget; only the bounded set that was read is sorted, which keeps the
- * order deterministic for the files that made it in.
- */
 async function resolveExcludedRootForms(
   excludedDescendantRoots: readonly string[] | undefined,
 ): Promise<string[]> {
@@ -184,9 +124,7 @@ async function resolveExcludedRootForms(
     forms.add(resolved);
     try {
       forms.add(await realpath(resolved));
-    } catch {
-      // Missing excluded root still keeps its lexical form.
-    }
+    } catch {}
   }
   return Array.from(forms);
 }
@@ -225,9 +163,7 @@ async function enumerateYamlFiles(
     }
     const entries: Dirent[] = [];
     let exhausted = false;
-    // Breaking out of the iteration closes the directory handle.
     for await (const entry of dir) {
-      // A flooded directory is streamed entry by entry; stop it promptly.
       signal?.throwIfAborted();
       if (maxEntries !== undefined && visited >= maxEntries) {
         exhausted = true;
@@ -237,7 +173,6 @@ async function enumerateYamlFiles(
       entries.push(entry);
     }
     if (exhausted) {
-      // Keep what was read: the files already listed are still valid.
       entries.sort((left, right) => left.name.localeCompare(right.name));
       for (const entry of entries) {
         if (entry.isFile() || entry.isSymbolicLink()) {
@@ -272,26 +207,10 @@ async function enumerateYamlFiles(
   return { files, truncated, visited };
 }
 
-/**
- * `full` runs each document through `normalizePipeline`, rejecting any it
- * refuses. `scope` reads only the declared scopes, for a listing: full
- * normalization expands static matrices, so a size-bounded document could
- * still cost a lot of synchronous work (CAN-965).
- */
 export type DiscoveryValidation = 'full' | 'scope';
 
-/**
- * One scan of `cwd`'s pipelines folders, writing nothing. `existingFilePaths`
- * lists every YAML candidate that exists, parsed or not, for the share-link
- * reconcile that the daemon runs after it.
- */
 export interface DiscoverProjectPipelinesOptions {
-  /** Descendant roots (e.g. child repos of a workspace root) that must never be scanned. */
   readonly excludedDescendantRoots?: readonly string[];
-  /**
-   * Ends the scan between directories and files once aborted, so a caller
-   * that was answered as cancelled leaves no read running past its slot.
-   */
   readonly signal?: AbortSignal;
 }
 
@@ -314,14 +233,8 @@ export async function discoverProjectPipelineFiles(
   let truncated = false;
   let filesSeen = 0;
   let bytesRead = 0;
-  // One entry budget and one serialized-size budget for the whole scan,
-  // shared across candidate roots and files.
   let remainingEntries = limits?.maxEntries;
   let remainingSerializedBytes = limits?.maxSerializedBytes;
-  // Bounded discovery is unattended, so a pipelines directory must resolve
-  // inside the real checkout: a repository-controlled symlink must not point
-  // the scan at arbitrary paths. The live, user-initiated path is not
-  // contained this way, so a refusal is reported as truncation.
   const realCwd = limits ? await realpath(cwd) : null;
   const excludedRoots = await resolveExcludedRootForms(
     options?.excludedDescendantRoots,
@@ -384,7 +297,6 @@ export async function discoverProjectPipelineFiles(
         break;
       }
       filesSeen += 1;
-      // Outside the per-file catch, which skips errors without a code.
       signal?.throwIfAborted();
 
       try {
@@ -446,17 +358,8 @@ export async function discoverProjectPipelineFiles(
         }
 
         const pipeline: Pipeline = parsePipelineText(raw);
-        // Unattended: js-yaml keeps aliases as shared references, so a
-        // document within the raw byte budget can still be exponentially
-        // larger once anything copies it. Bound its serialized size before
-        // normalization or metadata projection touch it; the check stops
-        // at the budget instead of expanding the aliases.
         let serializedBytes = 0;
         if (remainingSerializedBytes !== undefined) {
-          // The walk's cost is charged to one scan-wide budget whether or
-          // not the document fit, so many amplified files cannot multiply
-          // the work: once the budget is spent every further document is
-          // skipped at no cost and reported as truncation.
           const measured = measureSerializedBytes(
             pipeline,
             remainingSerializedBytes,
@@ -478,9 +381,6 @@ export async function discoverProjectPipelineFiles(
                 defaultShell: host.defaultShell(),
               });
         if (limits) {
-          // Unattended: metadata must be bounded strings. A name that is
-          // not one is a pipeline the summary cannot carry, so it is
-          // skipped and reported; description and icon are clamped.
           if (
             typeof pipeline.name !== 'string' ||
             pipeline.name.length > MAX_BOUNDED_PIPELINE_NAME_LENGTH
@@ -549,29 +449,14 @@ export async function discoverProjectPipelineFiles(
 }
 
 export interface BoundedProjectPipelineDocument {
-  /** The parsed document as discovery read and bounded it, before normalization. */
   pipeline: Pipeline;
-  /** Its serialized size as discovery measured it. */
   serializedBytes: number;
 }
 
-/**
- * Bounded discovery that writes nothing and does no normalization work: no
- * share-link metadata is attached or reconciled, so a read of a checkout
- * nobody opened (the Library's count of other worktrees' project pipelines,
- * CAN-965) never moves a published workflow's saved binding, and only each
- * document's declared scopes are validated, so no static matrix is
- * expanded. Rows carry no author-side share link, and a document that
- * parses with valid scopes is listed even where a run would refuse it.
- */
 export async function readProjectPipelinesWithinBounds(
   host: ProjectPipelineDiscoveryHost,
   cwd: string,
   limits: DiscoverProjectPipelinesLimits,
-  /**
-   * `full` lists only documents that pass the run's own normalization, as
-   * the scheduler's discovery does, still writing nothing (CAN-5782).
-   */
   validation: DiscoveryValidation = 'scope',
   options?: DiscoverProjectPipelinesOptions,
 ): Promise<BoundedProjectPipelineDiscovery> {
@@ -586,15 +471,6 @@ export async function readProjectPipelinesWithinBounds(
   return { pipelines, truncated };
 }
 
-/**
- * Validates that a checkout root resolves cleanly to its expected directory
- * without symlink redirection: the root itself is a real directory (not a
- * link), its realpath equals its real parent joined with its name, and a
- * checkout under `dataRoot` resolves inside the real `dataRoot`. OS-level
- * parent links (e.g. `/var` -> `/private/var`) stay allowed. Shared by the
- * daemon's worktree list and main's compatibility reader so both scan only a
- * checkout that passes the same checks.
- */
 export async function validateProjectCheckoutRoot(
   absolutePath: string,
   dataRoot: string,
@@ -640,7 +516,6 @@ export async function validateProjectCheckoutRoot(
   return { valid: true, realCheckoutRoot };
 }
 
-/** Read a uniquely named document without normalizing or reopening it. */
 export async function readProjectPipelineWithinBounds(
   host: ProjectPipelineDiscoveryHost,
   cwd: string,
@@ -656,8 +531,6 @@ export async function readProjectPipelineWithinBounds(
     'scope',
     (info, pipeline) => {
       if (!matches(info)) return;
-      // Dispatch normalizes candidates before choosing the first match.
-      // A scope-only scan cannot determine which of several matches will run.
       if (match) ambiguous = true;
       else match = pipeline;
     },
@@ -672,11 +545,8 @@ export async function loadProjectPipelineFromDisk(
   return parsePipelineText(raw);
 }
 
-/** Bounds for reading one repository pipeline file. */
 export interface ProjectPipelineFileLimits {
-  /** Bytes on disk; a larger file is refused before it is read in full. */
   maxBytes: number;
-  /** Serialized size of the parsed document, measured before anyone copies it. */
   maxSerializedBytes: number;
 }
 
@@ -706,11 +576,6 @@ const PROJECT_PIPELINE_FILE_REFUSAL_MESSAGES: Record<
   'invalid-yaml': 'Workflow file is not valid YAML',
 };
 
-/**
- * A repository pipeline file the bounded loader would not read. The message
- * names only the reason (and, for a YAML syntax error, its line and column):
- * never the path, a link target or the file's content.
- */
 export class ProjectPipelineFileRefusal extends Error {
   readonly reason: ProjectPipelineFileRefusalReason;
 
@@ -722,15 +587,9 @@ export class ProjectPipelineFileRefusal extends Error {
   }
 }
 
-// Neither flag exists on Windows, where both are `undefined` at runtime
-// although Node's types declare numbers: OR in 0 there, never NaN. The
-// identity check after the open still refuses a swapped file, and a FIFO is
-// still refused by the regular-file check.
 const OPEN_NO_FOLLOW: number = fsConstants.O_NOFOLLOW ?? 0;
-// A FIFO opened for reading without it blocks until a writer appears.
 const OPEN_NON_BLOCKING: number = fsConstants.O_NONBLOCK ?? 0;
 
-/** The pipelines directory that lexically holds `filePath`, resolved. */
 async function realPipelinesDirectoryFor(
   host: ProjectPipelineDiscoveryHost,
   cwd: string,
@@ -747,15 +606,12 @@ async function realPipelinesDirectoryFor(
     realpath(cwd),
     realpath(pipelinesDir),
   ]);
-  // A repository-controlled symlink must not move the directory itself out
-  // of the checkout.
   if (!isPathInside(realCwd, realDir)) {
     throw new ProjectPipelineFileRefusal('outside-pipelines-directory');
   }
   return realDir;
 }
 
-/** Read at most `min(size, maxBytes) + 1` bytes, refusing anything larger. */
 async function readBoundedText(
   handle: FileHandle,
   size: number,
@@ -774,7 +630,6 @@ async function readBoundedText(
     filled += bytesRead;
   }
   if (filled > maxBytes) throw new ProjectPipelineFileRefusal('too-large');
-  // More bytes than the open file reported: it grew while being read.
   if (filled > size) {
     throw new ProjectPipelineFileRefusal('changed-during-read');
   }
@@ -800,7 +655,6 @@ function yamlErrorPosition(error: unknown): string | undefined {
   return `line ${mark.line + 1}, column ${mark.column + 1}`;
 }
 
-/** Parse without letting a YAML syntax error quote the file's lines. */
 function parseBoundedPipelineText(raw: string): Pipeline {
   try {
     return parsePipelineText(raw);
@@ -811,26 +665,6 @@ function parseBoundedPipelineText(raw: string): Pipeline {
   }
 }
 
-/**
- * Read one repository pipeline file the caller already named by path,
- * contained to the project pipelines directory that holds it and bounded
- * like discovery. Unlike {@link readProjectPipelineWithinBounds}, which
- * scans the checkout for a match, this opens exactly `filePath`; it is the
- * read for every repository pipeline path a caller holds, and
- * {@link loadProjectPipelineFromDisk} stays for the app's own store files.
- *
- * - The real file must be inside the real pipelines directory, which must be
- *   inside the real checkout. A symlinked file that resolves inside it still
- *   loads, as discovery lists it.
- * - The real path is opened without following a final symlink (one swapped
- *   in is refused) and without blocking (a FIFO is refused as not a file).
- *   With the file held open, a fresh real path of `filePath` must still be
- *   inside the directory and name the same file, so a swap between the check
- *   and the open is refused.
- * - The byte bound is checked on the held file and enforced while reading
- *   it, then the parsed document's serialized size is bounded before any
- *   caller normalizes or copies it.
- */
 async function openAndReadBoundedFile(
   absolutePath: string,
   realDir: string,
@@ -855,15 +689,10 @@ async function openAndReadBoundedFile(
     realFile = await realpath(resolvedFile);
   } catch (error) {
     const code = getErrorCode(error);
-    // A vanished file or a dangling link names no workflow and is skipped as
-    // before; a link loop is a candidate the scan could not read, so the
-    // list is reported partial.
     if (code === 'ENOENT' || code === 'ENOTDIR') return { outcome: 'skip' };
     if (code === 'ELOOP') return { outcome: 'skip', truncated: true };
     throw error;
   }
-  // A link leading out of the pipelines folder is a standing policy refusal,
-  // skipped as before rather than reported as a failed read.
   if (!isPathInside(realDir, realFile)) {
     return { outcome: 'skip' };
   }
@@ -893,8 +722,6 @@ async function openAndReadBoundedFile(
   try {
     const opened = await handle.stat({ bigint: true });
     if (!opened.isFile()) return { outcome: 'skip' };
-    // Past this point the path checked out before the open: a different
-    // answer now is a swap mid-read, reported as partial.
     const reachedPath = await realpath(resolvedFile);
     if (!isPathInside(realDir, reachedPath)) {
       return { outcome: 'skip', truncated: true };
@@ -942,11 +769,6 @@ export interface LoadedBoundedProjectPipelineDocument {
   readonly serializedBytes: number;
 }
 
-/**
- * Same open-and-verify bounded read as {@link loadProjectPipelineWithinBounds},
- * also returning the verified raw YAML text and measured serialized size so
- * callers never reopen the file.
- */
 export async function loadProjectPipelineDocumentWithinBounds(
   host: ProjectPipelineDiscoveryHost,
   cwd: string,
@@ -989,10 +811,7 @@ export async function loadProjectPipelineDocumentWithinBounds(
     throw error;
   }
   let raw: string;
-  // Closed on every path: refusal, read error or success.
   try {
-    // BigInt stats: Windows file ids can exceed 2^53, where number stats
-    // would round two different files to the same `ino`.
     const opened = await handle.stat({ bigint: true });
     if (!opened.isFile()) throw new ProjectPipelineFileRefusal('not-a-file');
     const reachedPath = await realpath(resolvedFile);
@@ -1013,7 +832,6 @@ export async function loadProjectPipelineDocumentWithinBounds(
   } finally {
     await handle.close();
   }
-  // An abort that landed during the open or read returns nothing.
   options?.signal?.throwIfAborted();
 
   const pipeline = parseBoundedPipelineText(raw);

@@ -6,7 +6,6 @@ import {
   Button,
   ExecutionActionButton,
   Notice,
-  PauseResumeIcon,
 } from '@canopy/ui-shared/components';
 import {
   canRerunExecution,
@@ -30,23 +29,16 @@ import {
 } from './PipelineRunDetailModel';
 import { PipelineRunPauseForm } from './PipelineRunPauseForm';
 import { PipelineRunBackgroundNotice } from './PipelineRunBackgroundNotice';
+import { PipelineRunResumeButton } from './PipelineRunResumeButton';
 import { PipelineRunStepTree } from './PipelineRunStepTree';
 import { PipelineStepBillingLine } from './PipelineStepBillingLine';
 import { Surface } from '@canopy/ui-shared/components';
 
 export interface PipelineRunDetailLog {
-  /**
-   * Step output, oldest first. The Portal splits the bounded ~2 KB
-   * `output_tail`; a cloud run's host reads the whole log by position.
-   */
   readonly lines: readonly string[];
-  /** Only the end of the output is shown. */
   readonly truncated?: boolean;
-  /** The host is reading more of this step's log. */
   readonly loading?: boolean;
-  /** More lines follow than are shown; the host reads them on request. */
   readonly onLoadMore?: () => void;
-  /** Why the log could not be read, in the host's words. */
   readonly error?: string;
 }
 
@@ -57,30 +49,16 @@ export interface PipelineRunDetailStepSelection {
 
 export interface PipelineRunDetailProps {
   readonly run: PipelineRunDetailView;
-  /** Whether background support is assessed against loss of the app owner. */
   readonly appDependencyApplicable: boolean;
-  /** The host's row summary; drives the shared action guards. */
   readonly summary: PipelineRunSummary;
-  /** Drives the DAG bar and the rerun-replay gate. Omit when the host has none. */
   readonly executionState?: PipelineRunExecutionState;
 
   readonly selectedStep: PipelineRunDetailStepSelection | null;
   readonly onSelectStep: (selection: PipelineRunDetailStepSelection) => void;
   readonly log: PipelineRunDetailLog;
 
-  /**
-   * Host geometry. `'overlay'` fills its dialog host with two independent
-   * scroll panes; `'panel'` sits in normal flow. A typed flag rather than a
-   * `className` override: both variants emit height and padding, so which one
-   * won would come down to stylesheet order (see `PipelineReadDetail.flushTop`).
-   */
   readonly layout?: 'overlay' | 'panel';
 
-  /**
-   * Each action renders ONLY when its handler is present AND its guard passes.
-   * A host with no command behind an action renders no control rather than a
-   * permanently disabled one (CAN-2865; see `PipelineRunRows.tsx`).
-   */
   readonly onCancel?: (executionId: string) => void;
   readonly onRetry?: (executionId: string) => void;
   readonly onRerun?: (executionId: string) => void;
@@ -95,31 +73,10 @@ export interface PipelineRunDetailProps {
   readonly resuming?: boolean;
   readonly mutationPending?: boolean;
   readonly errorMessage?: string;
-  /**
-   * Opens a step's child run in a full view of its own (CAN-6868). A step's
-   * child shows under it either way.
-   */
   readonly onOpenChild?: (executionId: string) => void;
-  /**
-   * Host facts drawn between the controls and the steps, such as who started
-   * the run, where it ran, why it paused and what it saved.
-   */
   readonly children?: ReactNode;
 }
 
-/**
- * The shared pipeline run detail surface (CAN-3020).
- *
- * Props-only and host-agnostic — no store, no fetch, no `window.api`. The web
- * portal mounts it inside a full-viewport `DialogModal`, and so does a cloud
- * run's detail (`CloudPipelineRunDetail`, CAN-6326) on desktop; desktop's own
- * runs keep their modal until CAN-1965 migrates it.
- *
- * The job tree and the log pane are two INDEPENDENT scrollers at `md` and up.
- * `min-w-0` on the log column is mandatory: without it the flex item floors at
- * the widest unwrapped log line and crushes the tree — the same defect this
- * ticket fixes, relocated.
- */
 export function PipelineRunDetail({
   run,
   appDependencyApplicable,
@@ -160,8 +117,6 @@ export function PipelineRunDetail({
   const showCancel =
     onCancel !== undefined && isPipelineExecutionActiveStatus(summary.status);
   const canResume = onResume !== undefined && canResumeExecution(summary);
-  // The pause form's submit IS the resume affordance; a second bare chip
-  // beside it would discard typed answers.
   const showResume = canResume && checkpoints.length === 0;
   const showRetry = onRetry !== undefined && canRetryExecution(summary);
   const showRerun =
@@ -184,23 +139,17 @@ export function PipelineRunDetail({
             ariaLabel="Stop workflow run"
             variant="destructive-chip"
             disabled={mutationPending || cancelling}
-            // Every action inside the overlay must let Escape reach the
-            // dialog's document-level close listener.
             stopKeyDownPropagation={false}
             dataTestId="pipeline-run-detail-cancel"
             onClick={(): void => onCancel(summary.id)}
           />
         )}
         {showResume && (
-          <ExecutionActionButton
-            label={resuming ? 'Resuming…' : 'Resume'}
-            icon={<PauseResumeIcon paused />}
-            ariaLabel="Resume run"
-            variant="warning"
-            disabled={mutationPending || resuming}
-            stopKeyDownPropagation={false}
-            dataTestId="pipeline-run-detail-resume"
-            onClick={(): void => onResume(summary.id)}
+          <PipelineRunResumeButton
+            placement="actions"
+            resuming={resuming}
+            disabled={mutationPending}
+            onResume={(): void => onResume(summary.id)}
           />
         )}
         {showRetry && (
@@ -266,10 +215,6 @@ export function PipelineRunDetail({
           This run has no steps yet.
         </p>
       ) : (
-        // `md:` (768px), not `sm:`. At `sm` the log pane is ~420px after a
-        // 12rem rail — still too narrow for wrapped shell output, which is
-        // the complaint. On a phone this is a true single column: the tree on
-        // top, capped with its own scroller, and the log taking the rest.
         <div className="flex min-h-0 flex-1 flex-col gap-3 md:flex-row">
           <Surface
             variant="outline"
@@ -289,9 +234,6 @@ export function PipelineRunDetail({
           </Surface>
           <div
             className="flex min-h-0 min-w-0 flex-1 flex-col gap-1"
-            // `portal-*` testids are preserved verbatim from the inline
-            // detail this replaces so existing web and Electron coverage
-            // keeps selecting the same surfaces.
             data-testid="remote-control-pipeline-step-log"
           >
             <PipelineStepBillingLine

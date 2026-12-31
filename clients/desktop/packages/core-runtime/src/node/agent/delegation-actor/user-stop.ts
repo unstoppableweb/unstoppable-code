@@ -4,7 +4,6 @@ import type {
   AgentDelegationSnapshot,
 } from '@canopy/protocol/delegation';
 
-/** The broker calls a user stop makes. */
 export interface UserStopBroker {
   inspect(
     parent: DelegationParentContext,
@@ -22,13 +21,6 @@ export interface UserStopBroker {
   ): Promise<AgentDelegationResult<AgentDelegationSnapshot>>;
 }
 
-/**
- * Stop a delegation and its subtree for the user, retiring their watchers.
- * With `expectedRunGeneration`, a delegation that has moved to another
- * generation is left running and the stop answers success (CAN-4112); the
- * broker stop is bound to that generation too, so a continuation that starts
- * during the stop's waits keeps running (CAN-5867).
- */
 export async function stopDelegationForUser(options: {
   broker: UserStopBroker;
   parent: DelegationParentContext;
@@ -52,7 +44,6 @@ export async function stopDelegationForUser(options: {
         .list(parent, { underDelegationId: delegationId })
         .map((snapshot) => snapshot.delegationId),
     ]);
-  /** Each subtree member's run generation and parent, as the broker reports. */
   const members = (): ReadonlyMap<
     string,
     { readonly runGeneration?: number; readonly parentId?: string }
@@ -79,10 +70,7 @@ export async function stopDelegationForUser(options: {
   const before = moved();
   if (before) return { ok: true, value: before };
   const known = broker.inspect(parent, delegationId) !== undefined;
-  // Before the stop, so no task it ends wakes the subtree; after, for any
-  // watch registered while it was being stopped.
   if (known) await options.retireWatchers(subtree());
-  // No await between this check and the stop, so the generation cannot move.
   const after = moved();
   if (after) return { ok: true, value: after };
   if (expectedRunGeneration === undefined) {
@@ -100,9 +88,6 @@ export async function stopDelegationForUser(options: {
     expectedRunGeneration,
   });
   if (!result.ok) return result;
-  // The bound stop leaves running any delegation whose generation moved
-  // during it, so only the others lose their watchers (CAN-5867). One that
-  // appeared meanwhile follows its nearest ancestor that existed before.
   const current = members();
   const unmoved = (id: string, depth = 0): boolean => {
     const before = stopped.get(id);

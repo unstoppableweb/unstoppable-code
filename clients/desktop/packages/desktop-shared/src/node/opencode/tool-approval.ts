@@ -28,30 +28,24 @@ export interface OpenCodeApprovalPort {
       toolUseId?: string;
     },
   ): Promise<OpenCodeApprovalOutcome>;
-  /** The Bot mode refusal for one Claude-shaped call (CAN-10173), or null. */
   botModeToolRefusal(
     tool: string,
     input: unknown,
   ): Promise<string | null> | null;
 }
 
-/**
- * The raw path argument behind a read, read the way
- * `openCodeNativeOperations` reads it: `read` takes `path`, then `filePath`,
- * and `grep`/`glob` take `path` or search the cwd. Conflicting keys, or a key
- * the mapper ignores for that tool, yield a non-string so the read prompts.
- */
 function openCodeRawPaths(
   toolName: string,
   args: Record<string, unknown>,
 ): unknown[] {
+  if (toolName === 'patch' || toolName === 'apply_patch') return [];
   const { path, filePath } = args;
-  if (toolName === 'read') {
+  if (toolName === 'read' || toolName === 'write' || toolName === 'edit') {
     if (path !== undefined && filePath !== undefined && path !== filePath)
-      return [null];
+      return [path, null];
     return [path ?? filePath];
   }
-  if (filePath !== undefined) return [null];
+  if (filePath !== undefined) return [path, null];
   return path === undefined ? [] : [path];
 }
 
@@ -68,8 +62,6 @@ export async function authorizeOpenCodeNativeTool(
   context: OpenCodeNativeToolContext,
 ): Promise<OpenCodeApprovalOutcome> {
   if (context.signal.aborted) return { decision: 'deny' };
-  // Allowed before mapping, but still under the Bot mode gate by a fixed
-  // Claude name (CAN-10173 R10).
   if (input.toolName === 'todowrite' || input.toolName === 'todoread')
     return withBotModeCheck(
       context.approval,
@@ -87,10 +79,6 @@ export async function authorizeOpenCodeNativeTool(
       message:
         'This OpenCode tool is not supported. Use the supplied app tools.',
     };
-  // Every op of the call (a patch may name several files) passes the Bot
-  // mode gate before plan mode and any card, and again after an allow
-  // (CAN-10173 R9). The gate classes writes against the session's own
-  // folder, never the model's `workdir`.
   return withBotModeCheck(context.approval, operations, () =>
     authorizeOpenCodeOperations(input, operations, context),
   );
@@ -108,8 +96,6 @@ async function authorizeOpenCodeOperations(
       operation.tool === 'Bash' && typeof operation.input.cwd === 'string'
         ? operation.input.cwd
         : context.cwd;
-    // The native schema has no enforceable domain filter. Broad-grant semantics
-    // preserve every narrower network denial, including in Full Access.
     const normalized: ReturnType<typeof approvalCheckForClaudeTool> =
       operation.tool === 'WebSearch'
         ? {
@@ -121,8 +107,7 @@ async function authorizeOpenCodeOperations(
             },
             suggestedTarget: { kind: 'network', host: '*' },
           }
-        : // The mapper already resolved the native path, so judge the raw one.
-          guardMappedReadPath(
+        : guardMappedReadPath(
             approvalCheckForClaudeTool(
               operation.tool,
               operation.input,

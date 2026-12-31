@@ -38,22 +38,9 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
 import {
   createPersonalUpgradeHostResponder,
   type PersonalUpgradeHostResponder,
-  type PersonalUpgradeHostResponderDeps,
 } from '../services/personal-upgrade-host-responder';
 import { getDataDir, isSameDataRoot } from './paths';
 
-/*
- * CAN-9912 L6: Electron main's daemon-access client and peer host responder
- * bridge for personal-to-organization project conversion
- * (`core.workspace.personalUpgrade.convert`) and status / terminal
- * acknowledgement (`core.workspace.personalUpgrade.status`).
- *
- * Core-daemon owns `<data>/personal-organization-upgrade.json` across macOS,
- * Linux, and Windows (`win32: true`). All status and convert IPC calls route
- * fail-closed to core-daemon with zero in-process fallback.
- */
-
-/** Platforms that route personal-upgrade conversion & status to core-daemon. */
 export const DAEMON_PERSONAL_UPGRADE_CONVERSION_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -62,9 +49,7 @@ export const DAEMON_PERSONAL_UPGRADE_CONVERSION_PLATFORMS: Readonly<
   win32: true,
 };
 
-/** Default request deadline for status inspection and terminal acknowledgement. */
 export const PERSONAL_UPGRADE_STATUS_DEADLINE_MS = 10_000;
-/** Default request deadline for multi-project conversion batches. */
 export const PERSONAL_UPGRADE_CONVERT_DEADLINE_MS = 15 * 60_000;
 const PERSONAL_UPGRADE_HOST_REPLY_DEADLINE_MS = 30_000;
 
@@ -81,12 +66,6 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/**
- * Whether this host selects daemon-served personal-upgrade status & conversion:
- * requires both the host platform flag (`darwin`, `linux`, and `win32` are all
- * enabled) and compiled storage ownership assigning
- * `personal_organization_upgrade` to `daemon`.
- */
 export function selectDaemonPersonalUpgradeConversion(
   ownership: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP,
 ): boolean {
@@ -176,7 +155,6 @@ async function acquirePersonalUpgradeConversionSession(): Promise<ConversionConn
 
 async function ensureHostBridge(
   connection: ConversionConnection,
-  responderDeps?: PersonalUpgradeHostResponderDeps,
 ): Promise<void> {
   const client = connection.client;
   if (
@@ -206,7 +184,7 @@ async function ensureHostBridge(
   }
   const open = (async (): Promise<void> => {
     detachHostBridge();
-    const responder = createPersonalUpgradeHostResponder(responderDeps);
+    const responder = createPersonalUpgradeHostResponder();
     const handle = await client.openStream(OP_HOST_REQUESTS, {
       cursor: null,
     });
@@ -303,21 +281,14 @@ async function ensureHostBridge(
   }
 }
 
-/**
- * Best-effort startup attach for the personal-upgrade peer host responder so
- * daemon-side startup recovery (`resume()`) can materialize pending operations
- * as soon as the daemon is up and re-attach whenever a new daemon lease starts.
- */
-export function startPersonalUpgradeHostBridge(
-  responderDeps?: PersonalUpgradeHostResponderDeps,
-): void {
+export function startPersonalUpgradeHostBridge(): void {
   const attach = (): void => {
     if (!selectDaemonPersonalUpgradeConversion()) return;
     if (getElectronDaemonHealth().isLatched()) return;
     void acquirePersonalUpgradeConversionSession()
       .then((connection) => {
         if (isAdmittedAnotherBuildDaemon(connection.client.identity)) return;
-        return ensureHostBridge(connection, responderDeps);
+        return ensureHostBridge(connection);
       })
       .catch((): void => undefined);
   };
@@ -382,19 +353,12 @@ async function runPersonalUpgradeOnDaemon<Result>(
   }
 }
 
-/**
- * Queries or acknowledges terminal status via
- * `core.workspace.personalUpgrade.status` on `core-daemon`, or returns `null`
- * when not selected (platform/ownership) or unadvertised.
- */
 export async function getPersonalUpgradeStatusOnDaemon(params: {
   readonly operationId: string;
   readonly acknowledgeTerminal?: true;
-  readonly deadlineMs?: number;
   readonly ownership?: readonly StorageOwnershipRow[];
 }): Promise<CoreWorkspacePersonalUpgradeStatusResult | null> {
   if (!selectDaemonPersonalUpgradeConversion(params.ownership)) return null;
-  const deadlineMs = params.deadlineMs ?? PERSONAL_UPGRADE_STATUS_DEADLINE_MS;
   const result = await runPersonalUpgradeOnDaemon(OP_STATUS, (client) =>
     client.instruction(
       OP_STATUS,
@@ -406,7 +370,9 @@ export async function getPersonalUpgradeStatusOnDaemon(params: {
       },
       {
         metadata: {
-          deadlineAt: new Date(Date.now() + deadlineMs).toISOString(),
+          deadlineAt: new Date(
+            Date.now() + PERSONAL_UPGRADE_STATUS_DEADLINE_MS,
+          ).toISOString(),
         },
       },
     ),
@@ -418,25 +384,19 @@ export async function getPersonalUpgradeStatusOnDaemon(params: {
   return parsed.data;
 }
 
-/**
- * Runs personal-to-organization project conversion via
- * `core.workspace.personalUpgrade.convert` on `core-daemon`, ensuring the
- * peer host materialization responder is attached first, or returns `null`
- * when not selected (platform/ownership) or unadvertised.
- */
 export async function convertPersonalProjectsOnDaemon(params: {
   readonly request: PersonalProjectConversionRequest;
+  readonly assertCanRemove?: () => void;
   readonly retry?: boolean;
   readonly background?: boolean;
-  readonly deadlineMs?: number;
   readonly ownership?: readonly StorageOwnershipRow[];
 }): Promise<CoreWorkspacePersonalUpgradeConvertResult | null> {
   if (!selectDaemonPersonalUpgradeConversion(params.ownership)) return null;
-  const deadlineMs = params.deadlineMs ?? PERSONAL_UPGRADE_CONVERT_DEADLINE_MS;
   const result = await runPersonalUpgradeOnDaemon(
     OP_CONVERT,
     async (client, connection) => {
       await ensureHostBridge(connection);
+      params.assertCanRemove?.();
       return client.instruction(
         OP_CONVERT,
         {
@@ -459,7 +419,9 @@ export async function convertPersonalProjectsOnDaemon(params: {
         },
         {
           metadata: {
-            deadlineAt: new Date(Date.now() + deadlineMs).toISOString(),
+            deadlineAt: new Date(
+              Date.now() + PERSONAL_UPGRADE_CONVERT_DEADLINE_MS,
+            ).toISOString(),
           },
         },
       );

@@ -4,7 +4,6 @@ import type {
   VoiceSpeechModels,
 } from '@canopy/protocol/remote-control';
 
-/** A speech model's status, as `core.dictation.model.*` and `core.voice.model.*` report it. */
 export interface SpeechModelStatusView {
   readonly state:
     | 'unsupported'
@@ -22,40 +21,29 @@ export interface SpeechModelStatusView {
   readonly sourceConfigured: boolean;
 }
 
-/** One model's status and install, on the desktop dispatcher. */
 export interface SpeechModelActions {
   status(): Promise<SpeechModelStatusView>;
   install(): Promise<SpeechModelStatusView>;
 }
 
-/** A phone session that hears the download's progress. */
 export interface SpeechModelWatcher {
-  /** Identifies the session, so asking twice adds it once. */
   readonly key: string;
   push(event: VoiceCallEvent): void;
-  /** Calls `listener` once the session is gone; returns its removal. */
   onGone(listener: () => void): () => void;
 }
 
 export interface SpeechModelPreparerDeps {
-  /** The recognition model (`core.dictation.model.*`). */
   readonly recognition: SpeechModelActions;
-  /** The voices (`core.voice.model.*`). */
   readonly voices: SpeechModelActions;
   readonly timers: {
     setTimeout(callback: () => void, ms: number): unknown;
   };
-  readonly pollMs?: number;
-  /**
-   * How long a download may report no progress before it counts as failed
-   * (`network`), so a stalled install doesn't hold every later ask.
-   */
-  readonly stallMs?: number;
   log?(message: string, fields?: Record<string, unknown>): void;
 }
 
-const DEFAULT_POLL_MS = 500;
-const DEFAULT_STALL_MS = 5 * 60_000;
+const POLL_MS = 500;
+const STALL_MS = 5 * 60_000;
+const STALL_POLLS = Math.ceil(STALL_MS / POLL_MS);
 
 const FAILURE_CODES: Readonly<Record<string, VoiceSpeechModelFailure>> = {
   sourceUnavailable: 'source_unavailable',
@@ -64,7 +52,6 @@ const FAILURE_CODES: Readonly<Record<string, VoiceSpeechModelFailure>> = {
   storage: 'storage',
 };
 
-/** Why a model is not getting installed, or null while it is (or is done). */
 function failureOf(
   status: SpeechModelStatusView,
 ): { failure?: VoiceSpeechModelFailure } | null {
@@ -81,12 +68,10 @@ function failureOf(
       return failure === undefined ? {} : { failure };
     }
     case 'notInstalled':
-      // After an install: no download location, or someone stopped it.
       return {
         failure: status.sourceConfigured ? 'cancelled' : 'source_unavailable',
       };
     case 'unsupported':
-      // Voice features turned off; the next capabilities answer `disabled`.
       return {};
   }
 }
@@ -104,14 +89,6 @@ function sameProgress(a: VoiceSpeechModels, b: VoiceSpeechModels): boolean {
   );
 }
 
-/**
- * Gets the speech models for a phone's call (CAN-8781): the recognition
- * model, then the voices, installed and verified by core as desktop voice
- * mode installs them. One download at a time on this computer; every phone
- * session that asks while it runs hears its progress as `speech-models`
- * events, ending with `installed` or `failed`. A later ask after it ends
- * starts again, so a failed download is retried when the phone asks again.
- */
 export class SpeechModelPreparer {
   private readonly watchers = new Map<
     string,
@@ -119,19 +96,12 @@ export class SpeechModelPreparer {
   >();
   private run: Promise<VoiceSpeechModels> | null = null;
   private latest: VoiceSpeechModels | null = null;
-  /** Settles once the current download reports its first progress. */
   private firstProgress: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: SpeechModelPreparerDeps) {}
 
-  /**
-   * Starts getting the models unless a download already runs, adds
-   * `watcher` to the sessions that hear it, and answers its progress once
-   * the download has started (or failed to).
-   */
   async prepare(watcher: SpeechModelWatcher): Promise<VoiceSpeechModels> {
     this.addWatcher(watcher);
-    // Never rejects: a failure ends the download as `failed`.
     this.run ??= this.start();
     await this.firstProgress;
     return this.latest ?? (await this.run);
@@ -169,16 +139,9 @@ export class SpeechModelPreparer {
   }
 
   private async download(started: () => void): Promise<VoiceSpeechModels> {
-    // A paired phone's ask downloads here, as main's own caller: a deliberate
-    // exception to core refusing remote callers' installs (CAN-8781). Settings
-    // → Voice shows the download as it runs; this log records who started it.
     this.deps.log?.('[voice-call] Getting the speech models for a phone call', {
       sessions: this.watchers.size,
     });
-    const pollMs = this.deps.pollMs ?? DEFAULT_POLL_MS;
-    const stallPolls = Math.ceil(
-      (this.deps.stallMs ?? DEFAULT_STALL_MS) / pollMs,
-    );
     const models = [this.deps.recognition, this.deps.voices];
     const statuses = await Promise.all(models.map((model) => model.status()));
     const totalBytes = statuses.reduce(
@@ -206,7 +169,7 @@ export class SpeechModelPreparer {
           const seen = `${status.state}:${String(status.progress?.receivedBytes ?? 0)}`;
           stalled = seen === last ? stalled + 1 : 0;
           last = seen;
-          if (stalled >= stallPolls)
+          if (stalled >= STALL_POLLS)
             return {
               state: 'failed',
               receivedBytes: doneBytes + (status.progress?.receivedBytes ?? 0),
@@ -219,7 +182,7 @@ export class SpeechModelPreparer {
             totalBytes,
           });
           started();
-          await this.wait(pollMs);
+          await this.wait(POLL_MS);
           status = await model.status();
         }
       }

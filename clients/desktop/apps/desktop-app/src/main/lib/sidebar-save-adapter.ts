@@ -39,26 +39,12 @@ export interface SidebarSaveRequest {
   source: 'projects_save';
   items: SidebarItem[];
   options?: SidebarItemsSaveOptions;
-  /** Host-held projection delivered to this window, never a writer option. */
   previousItems?: readonly SidebarItem[];
-  /**
-   * Each workspace's metadata update (D10): `core.workspace.update`, which
-   * only the daemon decides (CAN-9912 C1). The save never reads its outcome.
-   */
   updateWorkspaceMetadata: (
     request: WorkspaceMetadataUpdateRequest,
   ) => Promise<unknown>;
-  /**
-   * The whole order of `replaceWorkspaceOrder`: `core.workspace.reorder`
-   * schema revision 2, which only the daemon decides (CAN-9912 C1).
-   */
   saveWorkspaceOrder: (workspaceOrder: readonly string[]) => Promise<unknown>;
-  /**
-   * Each worktree's patch (`core.worktree.update`). The save never reads its
-   * outcome.
-   */
   updateWorktree: (request: WorktreeUpdateRequest) => Promise<unknown>;
-  /** Daemon-only `core.worktree.pipelineResults.markSeen` (CAN-9912). */
   markPipelineResultsSeen: (request: {
     workspaceId: string;
     worktreeId: string;
@@ -70,11 +56,6 @@ export interface SidebarSaveRequest {
 
 export type SidebarSaveRefusal = 'invalid-request' | 'index-unavailable';
 
-/**
- * The daemon refused a workspace's update, nothing written, because the
- * workspace as stored can't be returned (a stored name over 256 characters):
- * the save keeps that workspace as stored rather than failing the others.
- */
 function isResultUnavailable(error: unknown): boolean {
   if (!(error instanceof CanopyOperationError)) return false;
   const { details } = error.payload;
@@ -102,9 +83,6 @@ function metadataPatch(
   current: SidebarItem,
 ): WorkspaceMetadataPatch {
   const patch: WorkspaceMetadataPatch = {};
-  // Only client-editable metadata is admitted. Scripts, repositories, ownership,
-  // Cowork settings and all observer/lifecycle fields already have their own
-  // commands; their presence in a display projection is not an edit.
   if (incoming.name !== before.name && incoming.name !== current.name)
     patch.name = incoming.name;
   if (incoming.color !== before.color && incoming.color !== current.color)
@@ -158,13 +136,6 @@ function metadataPatch(
   return patch;
 }
 
-/**
- * A field is an edit only when the save differs from both the window's
- * delivered projection and the stored row: targeted commands and observers
- * change these fields without refreshing the delivered projection, and
- * replaying them would revert newer values (and a base would clear a merge
- * retarget's grouping parent).
- */
 function worktreePatch(
   incoming: WorktreeData,
   before: WorktreeData,
@@ -206,7 +177,6 @@ export interface SidebarPipelineResultsSeenRequest {
   markPipelineResultsSeen: SidebarSaveRequest['markPipelineResultsSeen'];
 }
 
-/** Applies only the seen/unseen delta to the same incarnation on the daemon. */
 export async function recordSidebarPipelineResultsSeen(
   request: SidebarPipelineResultsSeenRequest,
 ): Promise<void> {
@@ -230,14 +200,6 @@ export async function recordSidebarPipelineResultsSeen(
     ]);
 }
 
-/**
- * CAN-3818 part B: `projects:save` is a compatibility projection over typed
- * in-process commands, never a create, delete or whole-sidebar writer. The
- * host's last delivered projection supplies edit intent without a revision;
- * comparing it to current disk state alone cannot distinguish a stale seen
- * set from an explicit clear. Without a delivered projection only additive
- * seen changes are safe. Revisions/receipts remain CAN-3805.
- */
 export async function saveSidebarItems(
   request: SidebarSaveRequest,
 ): Promise<SidebarItemsFile> {
@@ -248,9 +210,6 @@ export async function saveSidebarItems(
         'invalid-request',
         'Unknown sidebar save source',
       );
-    // Delivered legacy and duplicate-id rows are admitted but never written
-    // (CAN-7357): the targeted writers address a workspace by a valid, unique
-    // id. They are skipped below and reported in `preservedWorkspaceIds`.
     admitted = admitSidebarItems(
       request.items,
       request.previousItems,
@@ -263,7 +222,6 @@ export async function saveSidebarItems(
       throw new SidebarSaveRefusedError('invalid-request', error.message);
     throw error;
   }
-  // Pick only D10's declared options. Private repository options are discarded.
   const preserve = new Set([
     ...(request.options?.preserveWorkspaceIds ?? []),
     ...admitted,
@@ -359,8 +317,6 @@ export async function saveSidebarItems(
       } catch (error) {
         if (
           error instanceof WorktreeRegistryUnreadableError ||
-          // A list the daemon couldn't read (CAN-9912) is preserved as an
-          // unreadable registry is in process.
           (error instanceof WorktreeUpdateRefusedError &&
             (error.reason === 'not-found' ||
               error.reason === 'worktrees-unavailable')) ||

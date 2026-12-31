@@ -7,12 +7,6 @@ import {
   TelegramIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 
-/**
- * A messaging channel's mark at the 16px mark size, for its rows in
- * Settings → Connections and its conversations entry in the Orchestrator
- * sidebar (CAN-9004). Slack keeps its own colors, as on its Connect row;
- * the others follow the text color.
- */
 export function MessagingChannelMark({
   channel,
   className = 'shrink-0',

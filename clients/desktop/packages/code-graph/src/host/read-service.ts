@@ -27,59 +27,36 @@ import {
   type CodeGraphReadScheduler,
 } from './read-scheduler';
 
-/*
- * The worker-owned code-graph read service: every read and
- * language validation a caller asks of one worktree's graph. It resolves the
- * worktree to its database, repositories and resources through the host, runs
- * graph work on the read scheduler's hosts, and reports the graph's presence
- * and source build state beside every answer, so a missing or rebuilding
- * graph is explicit. It holds no graph connection of its own.
- */
-
 export interface CodeGraphWorktreeScope {
   workspaceId: string;
   worktreeId: string;
 }
 
-/** A workspace's published base graphs (CAN-5621). */
 export interface CodeGraphWorkspaceBaseScope {
   kind: 'workspace_base';
   workspaceId: string;
 }
 
-/** Where the host keeps one repository's workspace base graph. */
 export interface CodeGraphWorkspaceBaseGraph {
-  /** The base's source build key, which also keys its reads. */
   key: string;
   buildState: CodeGraphBuildState;
-  /** The compatible published base, or null when none is published. */
   published: {
     dbPath: string;
-    /** Whether the base trails its repository shadow checkout. */
     behindCheckout(): Promise<boolean>;
   } | null;
 }
 
-/** One repository of a workspace, as the host resolves its base graph. */
 export interface CodeGraphWorkspaceBaseRepository {
   repoId: string;
-  /** Rejects when the repository cannot be resolved. */
   graph(): Promise<CodeGraphWorkspaceBaseGraph>;
 }
 
-/** One repository's base summary, or why it could not be read. */
 export type CodeGraphWorkspaceBaseRepositorySummary =
   | {
       repoId: string;
       state: 'read';
-      /**
-       * The base's source build key, when it resolved: a host that builds no
-       * bases answers `idle`, and its client overlays its own build state.
-       */
       buildKey?: string;
-      /** Null when the workspace has not prepared its bases. */
       buildState: CodeGraphBuildState | null;
-      /** Whether a compatible base is published; if not, it reads as `missing`. */
       published: boolean;
       behindCheckout: boolean;
       summary: ReadCodeGraphSummaryProjectionResult;
@@ -87,9 +64,7 @@ export type CodeGraphWorkspaceBaseRepositorySummary =
   | {
       repoId: string;
       state: 'failed';
-      /** The base's source build key, when it resolved before the failure. */
       buildKey?: string;
-      /** Null when the failure came before the base was resolved. */
       buildState: CodeGraphBuildState | null;
       failure: CodeGraphReadFailure;
     };
@@ -100,10 +75,8 @@ export interface CodeGraphWorkspaceBaseSummary {
 
 export interface CodeGraphReadServiceHost {
   scheduler: Pick<CodeGraphReadScheduler, 'run'>;
-  /** The worktree graph's database path. */
   dbPath(scope: CodeGraphWorktreeScope): string;
   hasGraph(scope: CodeGraphWorktreeScope): boolean;
-  /** Source generation for the worktree: queued, running or idle. */
   buildState(scope: CodeGraphWorktreeScope): CodeGraphBuildState;
   worktreeRoot(scope: CodeGraphWorktreeScope): string;
   repositories(
@@ -111,11 +84,6 @@ export interface CodeGraphReadServiceHost {
   ): Promise<readonly CodeGraphRepositoryInput[]>;
   resourcesDir(): string;
   now(): Date;
-  /**
-   * The workspace's repositories with base graphs, or just their IDs when
-   * the workspace has not prepared its bases. A host without it serves no
-   * workspace base.
-   */
   workspaceBases?(scope: CodeGraphWorkspaceBaseScope): Promise<
     | {
         prepared: true;
@@ -125,7 +93,6 @@ export interface CodeGraphReadServiceHost {
   >;
 }
 
-/** The reads a caller may ask for; the service supplies every host path. */
 export type CodeGraphServiceRead =
   | { kind: 'calls'; calls: readonly CodeGraphReadCall[] }
   | { kind: 'summary' }
@@ -154,7 +121,6 @@ export type CodeGraphReadServiceErrorReason =
   | 'not-found'
   | 'failed-precondition';
 
-/** A request the service refuses before any graph work starts. */
 export class CodeGraphReadServiceError extends Error {
   public constructor(
     public readonly reason: CodeGraphReadServiceErrorReason,
@@ -173,20 +139,12 @@ export interface CodeGraphReadService {
     read: CodeGraphServiceRead;
     signal?: AbortSignal;
   }): Promise<CodeGraphServiceQueryResult>;
-  /**
-   * `static` (the default) reads the config without loading anything; `load`
-   * also loads each grammar and compiles its tags queries in a read host.
-   */
   validateLanguages(
     scope: CodeGraphWorktreeScope,
     options?: { check?: 'static' | 'load'; signal?: AbortSignal },
   ): Promise<CodeGraphLanguagesValidation>;
 }
 
-/**
- * Workspace and worktree IDs name directories on the host, so one that could
- * act as a path segment is refused before any host path is built.
- */
 export function assertScope(scope: CodeGraphWorktreeScope): void {
   for (const id of [scope.workspaceId, scope.worktreeId])
     if (id.length === 0 || id === '.' || id === '..' || /[\\/\0]/.test(id))
@@ -414,7 +372,6 @@ export function createCodeGraphReadService(
       if ('kind' in scope)
         return queryWorkspaceBases(scope, queryKind, read, signal);
       assertScope(scope);
-      // The read host answers a missing graph itself, exactly as before.
       const state = status(scope);
       const task = await taskFor(scope, read);
       const result = await runCodeGraphReadTask(
@@ -432,7 +389,6 @@ export function createCodeGraphReadService(
       try {
         worktreeRoot = host.worktreeRoot(scope);
       } catch {
-        // A scope with no checkout configures no custom languages.
         return { config: 'absent', languages: [], diagnostics: [] };
       }
       if (options?.check !== 'load')
@@ -455,11 +411,6 @@ export function createCodeGraphReadService(
   };
 }
 
-/**
- * Static validation of a worktree's custom-language configuration: the config
- * is read within its byte bound and each entry checked, without loading any
- * grammar. An unreadable or unparseable config is `invalid`.
- */
 export async function validateCodeGraphCustomLanguages(
   worktreeRoot: string,
 ): Promise<CodeGraphLanguagesValidation> {

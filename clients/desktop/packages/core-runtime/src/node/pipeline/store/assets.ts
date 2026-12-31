@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { Stats } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { PIPELINE_ASSET_ID_PATTERN } from '@canopy/pipeline-interop/assets';
@@ -11,150 +12,96 @@ import type {
   PipelinePackageResource,
 } from '@canopy/protocol/pipelines';
 
-/** `<data>/pipeline-data/<id>/assets.json`. */
 export interface PipelineAssetsManifestV1 {
   version: 1;
   assets: Record<
     string,
     {
       installMode: PipelineAssetInstallMode;
-      /** sha256 of each file install wrote, by asset-relative path. */
       files: Record<string, string>;
     }
   >;
 }
 
-/** A file an install writes, under the asset dir. */
 export interface PipelineAssetFileWrite {
-  /** `<assetId>/<path>`, relative to the pipeline's asset dir. */
   path: string;
   sha256: string;
   executable: boolean;
 }
 
-/**
- * What an install is about to write into a local pipeline's asset dir,
- * worked out before its first write.
- */
 export interface PipelineAssetInstallPlan {
   files: PipelineAssetFileWrite[];
-  /**
-   * Every folder it makes sure of, relative to the asset dir (`.` is the
-   * asset dir itself), parents first.
-   */
   directories: string[];
-  /** The ones of {@link directories} that do not exist yet. */
   createdDirectories: string[];
   manifest: PipelineAssetsManifestV1;
-  /** The `assets.json` it writes. */
   manifestText: string;
-  /**
-   * The fresh `.install-<uuid>` folder name each file is staged in, inside
-   * its own destination folder. An install journal records it, so a
-   * rollback removes only this install's staging folders.
-   */
   stagingName: string;
 }
 
-/** How installing changes the files one packaged asset put on this computer. */
 export interface PipelineAssetChanges {
   assetId: string;
   installMode: PipelineAssetInstallMode;
-  /** Missing here, so install writes them. Asset-relative paths. */
   added: string[];
-  /** The share changed them and install overwrites them (`replace`). */
   updated: string[];
-  /** Edited here since they were installed, and install overwrites them (`replace`). */
   overwritten: string[];
-  /** Differ from the share and stay as they are here (`seed`). */
   kept: string[];
 }
 
-/**
- * Where a host keeps a local pipeline's assets and how it writes them. Each
- * write names the pipeline and an asset-relative path, so a host resolves
- * the location itself. An install stages every file in a fresh folder under
- * the asset dir, then moves each one into place.
- */
 export interface PipelineAssetEnvironment {
-  /** `<data>/pipeline-data/<id>/assets`, for reads. */
   readonly assetsDir: (localPipelineId: string) => string;
-  /** `<data>/pipeline-data/<id>/assets.json`, for reads. */
   readonly manifestPath: (localPipelineId: string) => string;
-  /**
-   * Refuses, before anything is written, when this host may not write the
-   * pipeline's assets. Electron main admits its writes at each install.
-   */
   readonly assertWritable?: () => void;
-  /**
-   * Creates one folder under the asset dir, never its parents, and fails
-   * with EEXIST when anything is already there. `.` is the asset dir, whose
-   * own parents the host creates.
-   */
   readonly createAssetFolder: (
     localPipelineId: string,
     relativeFolder: string,
   ) => Promise<void>;
-  /** Installs one file atomically and durably, with `mode` when it must stay executable. */
   readonly writeAssetFile: (
     localPipelineId: string,
     relativePath: string,
     bytes: Uint8Array,
     mode: number | undefined,
   ) => Promise<void>;
-  /** Renames a staged file over its destination, then flushes the destination folder. */
   readonly moveAssetFile: (
     localPipelineId: string,
     fromRelativePath: string,
     toRelativePath: string,
   ) => Promise<void>;
-  /** Removes a staging folder and everything in it. */
   readonly removeAssetFolder: (
     localPipelineId: string,
     relativeFolder: string,
   ) => Promise<void>;
-  /** Installs `assets.json`, creating its folder. */
   readonly writeManifest: (
     localPipelineId: string,
     text: string,
   ) => Promise<void>;
 }
 
-/** The pipeline asset store over a host's environment (CAN-7058). */
 export interface PipelineAssetStore {
-  /** The recorded install hashes, or an empty record when none are readable. */
   readonly readManifest: (
     localPipelineId: string,
   ) => Promise<PipelineAssetsManifestV1>;
-  /**
-   * What installing the package's `file_asset` resources would write,
-   * without writing. `seed` writes only missing files; `replace` overwrites.
-   */
   readonly plan: (input: {
     localPipelineId: string;
     resources: readonly PipelinePackageResource[];
   }) => Promise<PipelineAssetInstallPlan>;
-  /**
-   * Copies each `file_asset` resource from the cached package as
-   * {@link plan} plans, then writes `assets.json`. A newer manifest and a
-   * cached file that fails verification are refused. `beforeWrite` receives
-   * the plan before the first write. Idempotent.
-   */
   readonly install: (input: {
     localPipelineId: string;
-    /**
-     * The cached package's file with this sha256, from the host's package
-     * cache. The store verifies every file it returns before writing.
-     */
     readBlob: (sha256: string) => Promise<Uint8Array>;
     resources: readonly PipelinePackageResource[];
     beforeWrite?: (plan: PipelineAssetInstallPlan) => Promise<void>;
   }) => Promise<PipelineAssetsManifestV1>;
-  /** What an install would do to the files already here, without writing. */
   readonly preview: (input: {
     localPipelineId: string;
     resources: readonly PipelinePackageResource[];
   }) => Promise<PipelineAssetChanges[]>;
+  readonly inspectRequiredLayout: (input: {
+    localPipelineId: string;
+    resources: readonly PipelinePackageResource[];
+    checkModes: boolean;
+  }) => Promise<{
+    complete: boolean;
+    modeChanges: Array<{ relativePath: string; mode: number }>;
+  }>;
 }
 
 const LINK_MESSAGE =
@@ -192,15 +139,17 @@ function parseAssetsManifest(value: unknown): PipelineAssetsManifestV1 {
   return { version: 1, assets };
 }
 
-/** Whether something exists at `target`, without following a symlink. */
-async function pathExists(target: string): Promise<boolean> {
+async function statIfPresent(target: string): Promise<Stats | undefined> {
   try {
-    await lstat(target);
-    return true;
+    return await lstat(target);
   } catch (error) {
-    if (errorCode(error) === 'ENOENT') return false;
+    if (errorCode(error) === 'ENOENT') return undefined;
     throw error;
   }
+}
+
+async function pathExists(target: string): Promise<boolean> {
+  return (await statIfPresent(target)) !== undefined;
 }
 
 async function fileSha256(target: string): Promise<string | undefined> {
@@ -215,12 +164,6 @@ async function fileSha256(target: string): Promise<string | undefined> {
   }
 }
 
-/**
- * Refuses an install that would write through a link: the pipeline's data
- * folder, its asset dir, or any folder or file the install writes. Both
- * hosts write a temporary file beside the destination and rename it, so a
- * linked folder would place the file wherever the link points.
- */
 async function refuseLinks(
   assetsRoot: string,
   relativePaths: readonly string[],
@@ -245,17 +188,10 @@ async function refuseLinks(
   }
 }
 
-/** A name as macOS and Windows compare it: case-folded and NFC-normalized. */
 function filesystemKey(relativePath: string): string {
   return relativePath.normalize('NFC').toLowerCase().normalize('NFC');
 }
 
-/**
- * Refuses a package where two files, a file and a folder, or two spellings
- * of one folder would land on the same name on a case-insensitive or
- * normalizing filesystem, so a later file can't overwrite an earlier one and
- * the package installs the same way on every system.
- */
 function refuseCollisions(
   filePaths: readonly string[],
   folderPaths: readonly string[],
@@ -280,8 +216,6 @@ function refuseCollisions(
         `The workflow package has a file and a folder with the same name (${earlier}).`,
       );
     }
-    // Two spellings of one folder would be two folders on some systems and
-    // one on others, so the package couldn't install the same way everywhere.
     const spelled = folders.get(key);
     if (spelled !== undefined && spelled !== folder) {
       throw new Error(
@@ -292,17 +226,12 @@ function refuseCollisions(
   }
 }
 
-/** Refuses unless `target` is a real folder, not a link or a file. */
 async function assertRealFolder(target: string): Promise<void> {
   const stats = await lstat(target);
   if (stats.isSymbolicLink() || !stats.isDirectory())
     throw new Error(LINK_MESSAGE);
 }
 
-/**
- * Creates one folder unless it is already there, then refuses unless it is a
- * real folder.
- */
 async function createFolderIfMissing(
   environment: PipelineAssetEnvironment,
   localPipelineId: string,
@@ -317,7 +246,6 @@ async function createFolderIfMissing(
   await assertRealFolder(target);
 }
 
-/** The validated asset id of a `file_asset` resource. */
 function fileAssetId(resource: PipelinePackageResource): string {
   const assetId = resource.assetId;
   if (
@@ -330,7 +258,6 @@ function fileAssetId(resource: PipelinePackageResource): string {
   return assetId;
 }
 
-/** Where a packaged asset file goes under its asset dir; refuses escapes. */
 function assetFileDestination(assetRoot: string, entryPath: string): string {
   if (!isSafeCapabilityRelativePath(entryPath)) {
     throw new Error('The workflow package has an unsafe file path.');
@@ -345,7 +272,6 @@ function assetFileDestination(assetRoot: string, entryPath: string): string {
   return destination;
 }
 
-/** The folder chain from the asset dir down to `relativeDir`, parents first. */
 function folderChain(relativeDir: string): string[] {
   const chain = ['.'];
   if (relativeDir === '.') return chain;
@@ -356,11 +282,6 @@ function folderChain(relativeDir: string): string[] {
   return chain;
 }
 
-/**
- * The pipeline asset store's read, plan, install and preview policy over a
- * host's environment (CAN-7058). The package cache keeps the reviewed,
- * immutable copy; the asset dir is the recipient's working copy.
- */
 export function createPipelineAssetStore(
   environment: PipelineAssetEnvironment,
 ): PipelineAssetStore {
@@ -398,8 +319,6 @@ export function createPipelineAssetStore(
       const assetRoot = path.join(assetsRoot, assetId);
       const previousFiles = previous.assets[assetId]?.files ?? {};
       const assetFiles: Record<string, string> = {};
-      // An asset with no files (empty, or every file withheld) still installs
-      // its folder, so runs resolve it here instead of the author's path.
       folderChain(assetId).forEach((folder) => folders.add(folder));
       for (const tree of resource.trees) {
         for (const entry of tree.entries) {
@@ -471,8 +390,6 @@ export function createPipelineAssetStore(
       if (errorCode(error) !== 'ENOENT' && !(error instanceof SyntaxError))
         throw error;
     }
-    // Every cached file is verified before the first write, so a tampered
-    // file leaves nothing behind. The package caps total bytes at 32 MiB.
     const verified: { file: PipelineAssetFileWrite; bytes: Uint8Array }[] = [];
     for (const file of installPlan.files) {
       const bytes = CAPABILITY_FILE_SHA256_PATTERN.test(file.sha256)
@@ -495,23 +412,15 @@ export function createPipelineAssetStore(
       relative === '.'
         ? assetsRoot
         : path.resolve(assetsRoot, ...relative.split('/'));
-    // The asset dir and the folder above it must be real folders.
     const pipelineFolder = path.dirname(assetsRoot);
     if (await pathExists(pipelineFolder))
       await assertRealFolder(pipelineFolder);
     await createFolderIfMissing(environment, id, '.', at('.'));
     await assertRealFolder(pipelineFolder);
-    // Every destination folder exists, created one at a time, and is a real
-    // folder before anything is staged.
     for (const folder of installPlan.directories) {
       if (folder === '.') continue;
       await createFolderIfMissing(environment, id, folder, at(folder));
     }
-    // Each file is staged in a fresh folder inside its own destination
-    // folder, then renamed beside it. The staged copy and its destination
-    // share every folder above them, so a folder swapped for a link after
-    // staging takes the staged copy with it, and the rename fails instead of
-    // writing through the link.
     const token = installPlan.stagingName;
     const stagingOf = (folder: string): string =>
       folder === '.' ? token : `${folder}/${token}`;
@@ -529,7 +438,6 @@ export function createPipelineAssetStore(
         await assertRealFolder(at(stagingOf(folder)));
       }
       for (const { file, bytes } of verified) {
-        // A script the analyzer accepted as executable stays runnable.
         await environment.writeAssetFile(
           id,
           stagedPathOf(file.path),
@@ -537,7 +445,6 @@ export function createPipelineAssetStore(
           file.executable ? 0o755 : undefined,
         );
       }
-      // Nothing moves until every destination checks out again.
       for (const folder of installPlan.directories)
         await assertRealFolder(at(folder));
       for (const { file } of verified) {
@@ -604,5 +511,49 @@ export function createPipelineAssetStore(
     return changes;
   };
 
-  return { readManifest, plan, install, preview };
+  const inspectRequiredLayout: PipelineAssetStore['inspectRequiredLayout'] =
+    async ({ localPipelineId, resources, checkModes }) => {
+      const root = environment.assetsDir(localPipelineId);
+      const modeChanges: Array<{ relativePath: string; mode: number }> = [];
+      if (resources.length === 0) return { complete: true, modeChanges };
+      const directories = new Set(['.']);
+      const files = new Map<string, boolean>();
+      for (const resource of resources) {
+        const assetId = fileAssetId(resource);
+        const assetRoot = path.join(root, assetId);
+        directories.add(assetId);
+        if (!resource.required) continue;
+        for (const { entries } of resource.trees) {
+          for (const entry of entries) {
+            assetFileDestination(assetRoot, entry.path);
+            const relativePath = `${assetId}/${entry.path}`;
+            for (const folder of folderChain(path.posix.dirname(relativePath)))
+              directories.add(folder);
+            files.set(relativePath, entry.mode === 'execute');
+          }
+        }
+      }
+      if (!(await statIfPresent(path.dirname(root)))?.isDirectory())
+        return { complete: false, modeChanges };
+      for (const folder of directories) {
+        if (!(await statIfPresent(path.resolve(root, folder)))?.isDirectory())
+          return { complete: false, modeChanges };
+      }
+      for (const [relativePath, executable] of files) {
+        const stats = await statIfPresent(path.resolve(root, relativePath));
+        if (!stats?.isFile()) return { complete: false, modeChanges };
+        if (
+          checkModes &&
+          (executable ? (stats.mode & 0o100) === 0 : (stats.mode & 0o111) !== 0)
+        ) {
+          modeChanges.push({
+            relativePath,
+            mode: (stats.mode & 0o666) | (executable ? 0o111 : 0),
+          });
+        }
+      }
+      return { complete: true, modeChanges };
+    };
+
+  return { readManifest, plan, install, preview, inspectRequiredLayout };
 }

@@ -6,40 +6,17 @@ import type {
   ResolveSkillShareNudgeRequest,
 } from '@canopy/desktop-shared/lib/skill-share-nudge';
 
-/**
- * The one pending chat-side share request (CAN-3611).
- *
- * Entry points never open a share dialog themselves: they ask this store, and
- * the mounted `ChatShareHost` runs the sign-in gate, resolves the target and
- * renders the common dialog. One request is active at a time; a newer request
- * replaces it, and every continuation checks the request id so a stale load,
- * gate or callback cannot open or clear its replacement.
- *
- * Documents stay in renderer memory only and never cross IPC.
- */
-
-/** The nudge a request came from, so a completed share can be routed back. */
 export interface ShareRequestNudgeOrigin extends SkillShareNudgeOrigin {
   pendingId: string;
 }
 
-/**
- * What a chat-side request can share. Skills and plugins are the installed
- * identities the usage nudge counts; a pipeline is a saved-item locator from
- * an artifact tile (CAN-3488) and never comes from a nudge.
- */
 export type ChatShareTarget = ShareTarget;
 
 export interface ShareRequest {
   id: string;
   target: ChatShareTarget;
   source: ShareRequestSource;
-  /** Document of the element that asked; pop-outs open the dialog there. */
   ownerDocument?: Document;
-  /**
-   * The Share button that asked (CAN-8230), for share panel v2 to anchor
-   * to. Absent: the panel opens centered.
-   */
   anchor?: HTMLElement;
   origin?: ShareRequestNudgeOrigin;
 }
@@ -51,34 +28,23 @@ export interface ShareRequestOptions {
   origin?: ShareRequestNudgeOrigin;
 }
 
-/**
- * What a mounted host serves. The Orchestrator window serves artifacts only:
- * the skill, plugin and pipeline dialogs need the main window's inventory,
- * settings and editors.
- */
 export type ShareHostScope = 'all' | 'artifacts';
 
 interface ShareRequestState {
-  /** Mounted hosts that serve every kind. */
   hostCount: number;
-  /** Mounted hosts that serve artifacts only. */
   artifactHostCount: number;
   request: ShareRequest | null;
-  /** Renderer-memory intents survive composer remounts until main acknowledges. */
   nudgeResolutions: Readonly<Record<string, NudgeResolutionIntent>>;
   registerHost: (scope: ShareHostScope) => () => void;
-  /** Returns the request id, or `null` when no host can serve it. */
   requestShare: (
     target: ChatShareTarget,
     options: ShareRequestOptions,
   ) => string | null;
-  /** Clears the request only while `id` is still the current one. */
   clearRequest: (id: string) => void;
 }
 
 let nextRequestId = 0;
 
-/** Whether a mounted host can serve `target`: any kind, or artifacts only. */
 export function canServeShare(
   state: Pick<ShareRequestState, 'hostCount' | 'artifactHostCount'>,
   target: Pick<ChatShareTarget, 'kind'>,
@@ -112,7 +78,6 @@ export const useShareRequestStore = create<ShareRequestState>((set, get) => ({
       registered = false;
       set((state) => {
         const next = counts(state, -1);
-        // A request no remaining host can serve is dropped.
         return state.request !== null &&
           !canServeShare(next, state.request.target)
           ? { ...next, request: null }
@@ -149,7 +114,6 @@ interface NudgeResolutionIntent {
   timer?: number;
 }
 
-/** Send once at a time and retry failures even when the composer unmounts. */
 export function reportSkillShareNudgeResolution(
   request: ResolveSkillShareNudgeRequest,
 ): void {
@@ -188,14 +152,12 @@ export function reportSkillShareNudgeResolution(
         retry();
         return;
       }
-      // data=false is a stale pending id: main already replaced or cleared it.
       intent.acknowledged = true;
     }, retry);
   };
   send(1);
 }
 
-/** Release acknowledged intents once an authoritative read moves past them. */
 export function forgetAcknowledgedNudgeResolutions(
   origin: SkillShareNudgeOrigin,
   pendingId: string | null,
@@ -220,12 +182,10 @@ export function forgetAcknowledgedNudgeResolutions(
   });
 }
 
-/** Whether this window can open the skill, plugin and pipeline share dialogs. */
 export function useShareHostAvailable(): boolean {
   return useShareRequestStore((state) => state.hostCount > 0);
 }
 
-/** Whether this window can open the artifact share dialog. */
 export function useArtifactShareHostAvailable(): boolean {
   return useShareRequestStore(
     (state) => state.hostCount > 0 || state.artifactHostCount > 0,
@@ -242,7 +202,6 @@ export function requestShare(
 type ShareCompletedListener = (request: ShareRequest) => void;
 const completedListeners = new Set<ShareCompletedListener>();
 
-/** Fires only after a share actually completed, never on close or cancel. */
 export function subscribeShareCompleted(
   listener: ShareCompletedListener,
 ): () => void {

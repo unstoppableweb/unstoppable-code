@@ -2,8 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
+  ensurePrivateLockDirectory,
+  withOwnerLockFile,
+} from '@canopy/core-platform/owner-lock-file';
+import {
   MIGRATION_LEDGER_VERSION,
   readMigrationLedgerFile,
+  recordMigration,
+  withMigrationRecordLock,
   type MigrationLedgerState,
 } from '@canopy/core-runtime/node/preferences/migration-ledger';
 import { pruneDamagedCopies } from '@canopy/execution-engine/node/lib/damaged-copies';
@@ -30,13 +36,10 @@ const MIGRATIONS_WRITER: AdmittedWriterTarget = {
   module: 'main/lib/migrations',
 };
 
+const RECORD_LOCK_WAIT_MS = 30_000;
+
 export type MigrationLedgerUnavailableReason = 'damaged' | 'newer_version';
 
-/**
- * The ledger cannot be trusted this run: it was written by a newer version,
- * or it is unreadable with no usable last-good copy. Gated migrations are
- * skipped rather than run again, and nothing is written.
- */
 export class MigrationLedgerUnavailableError extends Error {
   public readonly reason: MigrationLedgerUnavailableReason;
 
@@ -62,9 +65,6 @@ function writeLedgerFile(
   });
 }
 
-// Every read and write runs in turn, so a mark never drops another mark and
-// a read sees every earlier mark from this process. Electron's
-// single-instance lock keeps other desktop processes out.
 let ledgerQueue: Promise<void> = Promise.resolve();
 
 function serialized<T>(task: () => Promise<T>): Promise<T> {
@@ -76,9 +76,7 @@ function serialized<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-/** Last-good content this process has confirmed, per ledger path. */
 const confirmedLastGood = new Map<string, Buffer>();
-/** Completions whose marker write failed or had an unknown outcome. */
 const unrecordedCompletions = new Set<string>();
 const reportedUnavailable = new Set<string>();
 
@@ -96,7 +94,6 @@ function unavailable(
       '[migrations] Migration ledger unavailable; skipping gated migrations',
       { reason },
     );
-    // Reported once per ledger path with its closed reason; the source names it.
     reportStartupStepFailure(
       reason === 'damaged'
         ? 'migration.ledger_unavailable.damaged'
@@ -125,7 +122,6 @@ async function confirmLastGood(filePath: string, bytes: Buffer): Promise<void> {
   }
 }
 
-/** Keeps `bytes` once as a damaged copy, with at most the newest five. */
 async function keepDamagedCopy(filePath: string, bytes: Buffer): Promise<void> {
   const folder = dirname(filePath);
   for (const name of await readdir(folder)) {
@@ -151,11 +147,6 @@ async function keepDamagedCopy(filePath: string, bytes: Buffer): Promise<void> {
   });
 }
 
-/**
- * The trusted ledger, restoring last-good over a damaged or missing primary.
- * A damaged primary stays in place until the restore is installed, so a
- * restart never reads an empty ledger in its place.
- */
 async function loadLedger(filePath: string): Promise<MigrationLedgerState> {
   const primary = await readMigrationLedgerFile(filePath);
   if (primary.kind === 'ready') {
@@ -183,49 +174,114 @@ async function loadLedger(filePath: string): Promise<MigrationLedgerState> {
   return lastGood.state;
 }
 
-/**
- * Whether `migrationKey` completed. Rejects with
- * {@link MigrationLedgerUnavailableError} when the ledger cannot be trusted,
- * so the caller skips its migration for this run.
- */
+export interface HeldMigrationRecord {
+  readonly hasRun: (migrationKey: string) => Promise<boolean>;
+  readonly markRun: (migrationKey: string) => Promise<void>;
+}
+
+async function hasRunIn(
+  filePath: string,
+  migrationKey: string,
+): Promise<boolean> {
+  if (unrecordedCompletions.has(completionKey(filePath, migrationKey)))
+    return true;
+  const state = await loadLedger(filePath);
+  return state[migrationKey] === true;
+}
+
+async function markRunIn(
+  filePath: string,
+  migrationKey: string,
+): Promise<void> {
+  const state = await loadLedger(filePath);
+  if (state[migrationKey] === true) return;
+  confirmedLastGood.set(
+    filePath,
+    await recordMigration(filePath, state, migrationKey, writeLedgerFile),
+  );
+}
+
+async function withRecordLock<T>(
+  filePath: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const folder = dirname(filePath);
+  await createDirectoryDurably(folder, { dataRoot: folder });
+  return withMigrationRecordLock(
+    folder,
+    { ensurePrivateLockDirectory, withOwnerLockFile },
+    RECORD_LOCK_WAIT_MS,
+    operation,
+  );
+}
+
+async function rememberUnrecorded(
+  filePath: string,
+  migrationKey: string,
+  mark: () => Promise<void>,
+): Promise<void> {
+  try {
+    await mark();
+  } catch (error) {
+    unrecordedCompletions.add(completionKey(filePath, migrationKey));
+    throw error;
+  }
+}
+
+function assertMigrationKey(migrationKey: string): void {
+  if (migrationKey === 'version')
+    throw new TypeError('"version" is not a migration key');
+}
+
 export async function hasMigrationRun(migrationKey: string): Promise<boolean> {
   if (migrationKey === 'version') {
     return false;
   }
   const filePath = getMigrationsFilePath();
-  const key = completionKey(filePath, migrationKey);
-  return serialized(async (): Promise<boolean> => {
-    if (unrecordedCompletions.has(key)) return true;
+  return serialized(() => hasRunIn(filePath, migrationKey));
+}
+
+export async function completedMigrationKeys(
+  prefix: string,
+): Promise<string[]> {
+  const filePath = getMigrationsFilePath();
+  return serialized(async (): Promise<string[]> => {
     const state = await loadLedger(filePath);
-    return state[migrationKey] === true;
+    const unrecorded = [...unrecordedCompletions]
+      .filter((key) => key.startsWith(completionKey(filePath, prefix)))
+      .map((key) => key.slice(completionKey(filePath, '').length));
+    const recorded = Object.keys(state).filter(
+      (key) => key.startsWith(prefix) && state[key] === true,
+    );
+    return [...new Set([...recorded, ...unrecorded])];
   });
 }
 
-/**
- * Record that `migrationKey` completed. Call only after the migration
- * succeeds. Last-good is written first, so it never lacks a marker the
- * primary has. If either write fails, the completion is still remembered
- * for this process and the error is rethrown.
- */
 export async function markMigrationRun(migrationKey: string): Promise<void> {
-  if (migrationKey === 'version') {
-    throw new TypeError('"version" is not a migration key');
-  }
+  assertMigrationKey(migrationKey);
   const filePath = getMigrationsFilePath();
-  await serialized(async (): Promise<void> => {
-    try {
-      const state = await loadLedger(filePath);
-      if (state[migrationKey] === true) return;
-      const content = `${JSON.stringify({ ...state, [migrationKey]: true }, null, 2)}\n`;
-      const folder = dirname(filePath);
-      await createDirectoryDurably(folder, { dataRoot: folder });
-      await writeLedgerFile(createMigrationsLastGoodPath(filePath), content);
-      await writeLedgerFile(filePath, content);
-      confirmedLastGood.set(filePath, Buffer.from(content, 'utf8'));
-    } catch (error) {
-      // Inside the queue, so a read queued behind this mark sees it.
-      unrecordedCompletions.add(completionKey(filePath, migrationKey));
-      throw error;
-    }
-  });
+  await serialized(() =>
+    rememberUnrecorded(filePath, migrationKey, () =>
+      withRecordLock(filePath, () => markRunIn(filePath, migrationKey)),
+    ),
+  );
+}
+
+export async function withMigrationRecordHeld<T>(
+  operation: (record: HeldMigrationRecord) => Promise<T>,
+): Promise<T> {
+  const filePath = getMigrationsFilePath();
+  return serialized(() =>
+    withRecordLock(filePath, () =>
+      operation({
+        hasRun: (migrationKey) => hasRunIn(filePath, migrationKey),
+        markRun: async (migrationKey) => {
+          assertMigrationKey(migrationKey);
+          await rememberUnrecorded(filePath, migrationKey, () =>
+            markRunIn(filePath, migrationKey),
+          );
+        },
+      }),
+    ),
+  );
 }

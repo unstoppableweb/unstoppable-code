@@ -17,15 +17,7 @@ import {
   readResourceContextAccount,
 } from './resource-context-ports';
 
-/*
- * CAN-9913 L7: compose `core.share.resolve` for the daemon. Public shares go
- * out with no credential; team and organization shares with the daemon's own
- * cloud account, checked by its resource context guard over its workspace
- * context. Only the build's Cloud origin is ever contacted.
- */
-
 const REQUEST_TIMEOUT_MS = 30_000;
-/** No larger snapshot fits the answer frame, so none is read. */
 const MAX_SNAPSHOT_BYTES = CORE_SHARE_SNAPSHOT_MAX_BYTES;
 
 async function boundedJson(response: Response): Promise<unknown> {
@@ -40,7 +32,6 @@ async function boundedJson(response: Response): Promise<unknown> {
   try {
     return text.length > 0 ? (JSON.parse(text) as unknown) : null;
   } catch {
-    // An error body that is not JSON carries no code; a 2xx one is refused.
     if (response.ok) throw new Error('Cloud returned invalid JSON.');
     return null;
   }
@@ -77,7 +68,6 @@ export function createDaemonShareModule(options: {
       const response = await fetcher(`${cloud.baseUrl}${path}`, {
         method: 'GET',
         headers,
-        // The credential never follows a redirect off the Cloud origin.
         redirect: 'error',
         signal: AbortSignal.any([
           signal,
@@ -90,8 +80,6 @@ export function createDaemonShareModule(options: {
     contextSnapshot: () => store.get(),
     assertOwner: (owner, before, signal) =>
       guard.assertRemoteOwner(owner, before, signal),
-    // main's organizationSwitchFor: one of the reader's own organizations,
-    // never the personal one, and not the one already active.
     async organizationSwitch(owner) {
       const organizationId = ownerOrganizationId(owner);
       if (organizationId === null) return null;

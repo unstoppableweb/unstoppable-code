@@ -2,11 +2,6 @@
 
 import { useEffect, useState, type JSX } from 'react';
 
-/**
- * A raster artifact (PNG, JPEG, GIF, WebP) in an `<img>` from a blob URL,
- * revoked on unmount and on change. SVG never comes here: it renders in the
- * sandbox.
- */
 export function ImageArtifact({
   bytes,
   mediaType,

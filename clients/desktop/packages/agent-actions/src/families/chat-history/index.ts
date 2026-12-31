@@ -24,7 +24,6 @@ export {
   type ChatHistoryAction,
 } from './actions';
 
-/** A host supplies trusted caller scope; model arguments never name a project or chat. */
 export interface AgentChatHistoryPort<H> {
   search(
     input: { query: string; limit: number },
@@ -159,8 +158,6 @@ export function createChatHistoryActionFamily<H>(
             'timeout',
             'Chat history retrieval was cancelled.',
           );
-        // These protocol DTOs contain only bounded persisted chat text. Paths
-        // within that text are reference data, not host-local metadata.
         return {
           requestId: call.toolUseId ?? '',
           ok: true,

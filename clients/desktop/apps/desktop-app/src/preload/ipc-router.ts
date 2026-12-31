@@ -20,23 +20,8 @@ import {
 
 export type { RemoteWindowContext };
 
-/**
- * The preload's IPC entry point. Every preload API imports `ipcRenderer` from
- * here instead of from Electron.
- *
- * In a normal window it forwards straight to Electron. In a window that
- * shows another computer (device-to-device remote control), it routes each
- * channel by its remote disposition: `local` channels stay on this computer,
- * everything else goes through this computer's main process to the
- * controlled one, and pushes from the controlled computer arrive on one
- * multiplexed channel and are dispatched to the matching listeners.
- */
 type Listener = Parameters<IpcRenderer['on']>[1];
 
-/**
- * The part of Electron's `IpcRenderer` the router forwards to, typed without
- * `any` so forwarded values stay `unknown` inside the router.
- */
 export interface IpcRendererTransport {
   invoke(channel: string, ...args: unknown[]): Promise<unknown>;
   send(channel: string, ...args: unknown[]): void;
@@ -57,14 +42,6 @@ export interface PreloadIpcRenderer {
   removeAllListeners(channel: string): void;
 }
 
-/**
- * IPC for a window of this computer. A call whose arguments address a paired
- * computer's project, task or chat never reaches main (CAN-8065): this
- * computer serves only its own ids, and a paired computer's chats go through
- * the remote-control channels with its own local ids. An invoke rejects as
- * unavailable, a send is dropped (nothing awaits it, and main ignores it
- * too), and a synchronous send throws.
- */
 export function createLocalIpcRenderer(
   ipc: IpcRendererTransport,
 ): PreloadIpcRenderer {
@@ -97,7 +74,6 @@ export function createLocalIpcRenderer(
   };
 }
 
-/** Preload harness hooks must be eliminated from normal builds. */
 const PRELOAD_REMOTE_DISPOSITIONS: Readonly<
   Record<string, RemoteChannelDisposition>
 > = {
@@ -115,7 +91,6 @@ function isLocal(channel: string): boolean {
   );
 }
 
-/** Routes IPC for a window that shows another computer. */
 export function createRemoteIpcRenderer(
   ipc: IpcRendererTransport,
 ): PreloadIpcRenderer {
@@ -151,9 +126,6 @@ export function createRemoteIpcRenderer(
     if (listeners.size === 0) remoteListeners.delete(channel);
   };
 
-  // The same refusal as a window of this computer (CAN-8065): a remote
-  // window's own ids are the other computer's local ones, never qualified,
-  // and main still refuses whatever reaches it.
   return {
     invoke: (channel: string, ...args: unknown[]): Promise<unknown> =>
       refusesPairedComputerIds(channel, args)
@@ -170,8 +142,6 @@ export function createRemoteIpcRenderer(
         ipc.send(IPC_CHANNELS.remoteControlSend, channel, args);
       }
     },
-    // Synchronous IPC cannot cross machines; the only caller seeds a cache
-    // that the asynchronous registry load replaces.
     sendSync: (channel: string, ...args: unknown[]): unknown => {
       if (refusesPairedComputerIds(channel, args))
         throw pairedComputerLocalIpcError(channel);

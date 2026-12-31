@@ -1,17 +1,12 @@
-// Must load first: it installs this file's data root before any owner loads.
 import { dataRoot, previousDataDir } from './fixtures/work-entry-registry-root';
-/**
- * CAN-4476 equivalence golden: the Work Entry registry's bytes, order,
- * signals and refusals, captured on develop through the real owner under all
- * three roots (`workspaces/<cowork>`, `app-workspaces/app-advisor` and
- * `app-workspaces/bot--*`). Later CAN-4476 PRs add cases; they never edit
- * these assertions.
- */
 import { randomUUID } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import type * as NodeFsPromises from 'node:fs/promises';
 import {
   access,
+  chmod,
   cp,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -24,7 +19,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { z } from 'zod';
 import {
   IPC_CHANNELS,
@@ -32,6 +27,7 @@ import {
   type ChatTabsFile,
   type CoworkWorkEntryReorderRequest,
   type PersistedChatTab,
+  type PersistedPendingApproval,
 } from '@canopy/desktop-shared/types';
 import type * as LegacyStorage from './fixtures/w5-legacy-storage';
 import type * as BotsGate from '../../bots/gate';
@@ -54,6 +50,7 @@ import {
   createWorkEntryLifecycleHandlers,
   createWorkEntryRepository,
   workEntryRegistryRevision,
+  workEntryReuseFingerprint,
   WorkEntryRegistryRevisionConflictError,
   WorkEntryRemovalRefusedError,
   WorkEntryRowIncarnationConflictError,
@@ -71,13 +68,19 @@ import {
 } from '../w5-workspace-directory-removal';
 import type * as CorePlatform from '@canopy/core-platform';
 import { CanopyClientError } from '@canopy/core-client';
-import { markCanopyAnswer } from '@canopy/core-client/outcome';
+import {
+  CanopyOutcomeUnknownError,
+  markCanopyAnswer,
+} from '@canopy/core-client/outcome';
 import * as DaemonAccess from '../../canopy-runtime/electron-daemon-access';
+import * as ChatStateIpc from '../../ipc/chat-state';
+import * as MemoryImportJob from '../../memory/local/import/import-job';
 import {
   daemonUnreachableReason,
   markUnreachable,
 } from '../../canopy-runtime/electron-daemon-connection';
 import * as DaemonHealth from '../../canopy-runtime/electron-daemon-health';
+import * as AgentHostRoute from '@canopy/desktop-shared/node/agent-host-route/selector';
 import * as AtomicFile from '../atomic-file';
 import * as BotEntryGuard from '../../bots/bot-entry-guard';
 import * as SidebarItemGroups from '../sidebar-item-groups';
@@ -102,6 +105,7 @@ import {
   removeUnstartedWorkEntry,
   removeWorkEntryRow,
   reorderWorkEntries,
+  resolveWorkEntryForChat,
   setWorkEntryRegistryReconciler,
   syncWorkEntrySummaryFromWrite,
   touchAllWorkEntries,
@@ -111,11 +115,21 @@ import {
   workEntryRegistryExists,
 } from '../cowork-work-entries';
 import { migrateAppManagedChatWorkspaces } from '../app-managed-workspaces';
-import { getWorkspacesRootDir, getWorktreePanelLayoutFilePath } from '../paths';
+import { serializeChatProjectOperation } from '../chat-project-operation-queue';
+import { createCoworkWorkspace } from '../cowork-workspace-crud';
+import {
+  getMigrationsFilePath,
+  getWorkspaceChatTabsFilePath,
+  getWorkspacesRootDir,
+  getWorktreePanelLayoutFilePath,
+} from '../paths';
+import {
+  getCoworkArtifactsIndexFilePath,
+  getCoworkManagedSubdir,
+} from '@canopy/desktop-shared/node/lib/cowork-managed-dir';
 import { registerIpcHandler } from '../../ipc/register';
 import { ChatStateV2Backend } from '../../services/chat-state-v2-backend';
 import { ChatStorageV2 } from '../chat-storage-v2';
-import { readChatTranscript } from '../chat-tabs-reader';
 import { readArchiveSnapshot } from '../standalone-history';
 import {
   exportProject,
@@ -124,6 +138,7 @@ import {
 } from '../../ipc/standalone-chat';
 import {
   coworkMigrationMapTestExports,
+  getCoworkWorkspaceIdForLegacyChatProject,
   writeCoworkMigrationMap,
 } from '../cowork-migration-map';
 import {
@@ -152,6 +167,7 @@ import * as ArchiveCapture from '../archived-container-capture';
 import * as ArchiveRetention from '../archived-container-retention';
 import * as ChatQueue from '../../services/chat-queue-service';
 import * as ChatState from '../../services/chat-state-service';
+import { setDesktopCanopyRuntime } from '../../canopy-runtime/desktop-runtime-access';
 import * as WorkspaceRegistry from '../workspace-registry';
 import { StorageWriteRefusedError } from '@canopy/core-runtime/storage';
 import { archiveWorkEntry } from '../work-entry-archive';
@@ -161,6 +177,18 @@ import {
   runWithWorktreeArchiveDeletionLifecycle,
 } from '../worktree-service';
 import { createChatScopeRoute } from '../../canopy-runtime/daemon-chat-scope-route';
+import { CORE_CHAT_HISTORY_ARCHIVE_QUERY_DEFINITIONS } from '@canopy/protocol/canopy-core/core/chat/history-archive';
+import { createDaemonChatBundleModule } from '../../../../../core-daemon/src/chat-host-bundle';
+import { DAEMON_CHAT_REPOSITORY_OPTIONS } from '../../../../../core-daemon/src/chat-host-repository-options';
+import {
+  addFormat4OnlyContent,
+  FORMAT_4_ONLY_CONTENT,
+  FORMAT_4_ONLY_TEXT,
+  readFormat4OnlyContent,
+} from '../../../../../core-daemon/src/__tests__/format4-archive-fixtures';
+import * as DaemonChatPorts from '../../../../../core-daemon/src/chat-host-ports';
+import { createDaemonChatReadsModule } from '../../../../../core-daemon/src/chat-host-reads';
+import * as DesktopRuntime from '../../canopy-runtime/desktop-runtime';
 import {
   keepPortableEvidence,
   portableChatMessage as coreRuntimePortableChatMessage,
@@ -168,14 +196,54 @@ import {
   projectPortableChatIndexes,
 } from '@canopy/core-runtime/node/chat/storage/portable-chat-filter';
 import { chatEvidenceFileHasVerification } from '../../feedback/feedback-chat-evidence';
-import { portableChatMessage as developPortableChatMessage } from '../portable-chat-message';
+import { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import { DESKTOP_DISPATCH_TAG_PRINCIPAL } from '@canopy/core-runtime/runtime/dispatch-tag-scope';
+import {
+  createDaemonChatHistoryArchiveModule,
+  createDaemonChatHistoryArchiveStorage,
+} from '../../../../../core-daemon/src/chat-host-history-archive';
+import { historyDaemonForGolden } from '../../__tests__/helpers/chat-history-daemon';
+import {
+  historyRecords,
+  historyMayHoldSharedRun,
+  historyMessages,
+  DAEMON_CHAT_HISTORY_READ_PLATFORMS,
+} from '../../canopy-runtime/daemon-chat-history-reads';
+import {
+  scaffoldChatHistoryOnDaemon,
+  migrateChatHistoryOnDaemon,
+  pruneChatHistoryOnDaemon,
+  pruneChatHistorySelectionsOnDaemon,
+  DAEMON_CHAT_HISTORY_WRITE_PLATFORMS,
+} from '../../canopy-runtime/daemon-chat-history-route';
+import { ensureCoworkHomeScaffold } from '../chat-project-utils';
+import { setAwaitedCoworkTabs } from '../cowork-late-tabs';
+import * as CoworkMigrationMap from '../cowork-migration-map';
+import {
+  COWORK_WORKSPACES_MIGRATION_KEY,
+  migrateStandaloneChatToCowork,
+  moveHistoryDirs,
+} from '../cowork-migration';
+import * as CoworkRecords from '../cowork-workspace-records';
+import * as ChatPluginRoute from '../daemon-chat-plugin-route';
+import * as MainLogging from '../main-process-logging';
+import { hasMigrationRun } from '../migrations';
+import { createMigrationsLastGoodPath } from '../migrations-file-paths';
+import {
+  moveHistoryChatToDaemon,
+  restoreRetiredHistory,
+  type LegacyHistoryFolder,
+} from '../legacy-history-retirement';
 import { createChatStateServiceFixture } from '../../__tests__/helpers/chat-state-service-fixture';
 import * as BrowserLifecycle from '../../browser/browser-profile-lifecycle';
 import * as Watchers from '../../app-advisor/watchers';
 import * as LedgerLifecycle from '../../ledger/lifecycle';
+import { getFeatureFlagService } from '../../feature-flags';
+import { getLedgerEntryForView } from '../../ipc/ledger';
 import * as StandaloneChatService from '../../services/standalone-chat-service';
 import * as WorkspaceTargetExclusion from '../workspace-target-exclusion';
 import * as CoworkWorkEntries from '../cowork-work-entries';
+import * as HistoryIndex from '../standalone-history-index';
 import { PrimaryChatProtectedError } from '../../bots/primary-chat';
 import { READ_ONLY_SCOPE_ERROR } from '../read-only-scope';
 import {
@@ -223,6 +291,7 @@ import {
   WORK_ENTRY_REORDER_SETTLE,
 } from '../../canopy-runtime/daemon-work-entry-route';
 import { createDesktopPipelineHostActions } from '../../pipelines/host-actions';
+import { dispatchSidebarItemGroupAction } from '../../canopy-tools/sidebar-item-group-actions';
 import { W5CommitRefusedError } from '@canopy/core-runtime/node/w5/commit-log/errors';
 import { createW5WorkEntryHost } from '@canopy/core-runtime/node/work-entries/daemon-host';
 import { removeWorkspaceTarget } from '../auto-archive';
@@ -240,8 +309,10 @@ import {
   type RemovalRoute,
 } from './fixtures/work-entry-removal-trace';
 import { legacyW5StorageControls } from './fixtures/w5-legacy-storage';
+import { registerChatHistoryLegacySuite } from './fixtures/chat-history-legacy-suite';
+import { registerFlatChatSplitSuite } from './fixtures/flat-chat-split-suite';
+import { registerCoworkCreateFolderLimitSuite } from './cowork-create-folder-limit-suite';
 
-// Workspace creation for import only: W5 rows on the historical Electron writer.
 jest.mock('@canopy/core-runtime/storage', () =>
   jest
     .requireActual<typeof LegacyStorage>('./fixtures/w5-legacy-storage')
@@ -251,6 +322,9 @@ jest.mock('../../observability', () => ({
   getObservabilityService: (): object => ({
     recordAppDiagnostic: (): void => undefined,
     recordUsageMetricEvent: (): void => undefined,
+    recordSessionDiagnostic: (): void => undefined,
+    interruptMatchingEntries: (): void => undefined,
+    appendFinalizedChatTranscriptRecord: (): Promise<void> => Promise.resolve(),
   }),
 }));
 jest.mock('electron', () => ({
@@ -259,8 +333,6 @@ jest.mock('electron', () => ({
   dialog: { showOpenDialog: jest.fn() },
 }));
 jest.mock('../../ipc/register', () => ({ registerIpcHandler: jest.fn() }));
-// CAN-10110: a Bot's work limit at its one admission boundary. `refuse`
-// models a Bot at its limit; `calls` counts admissions asked.
 const mockBotAdmission = { calls: 0, refuse: false };
 jest.mock('../../bots/bot-work-limit', () => ({
   admitBotStart: <T>(
@@ -273,8 +345,6 @@ jest.mock('../../bots/bot-work-limit', () => ({
       : start();
   },
 }));
-// Bot-project Work Entry writes are admission-gated (CAN-7722): each `bot`
-// workspace below belongs to an active custom Bot with the Bots gate on.
 const mockAdmittedBots: { botId: string; kind: 'custom'; deletedAt: null }[] =
   [];
 jest.mock('../../bots/gate', () => ({
@@ -284,7 +354,6 @@ jest.mock('../../bots/gate', () => ({
 jest.mock('../../bots/store-runtime', () => ({
   ...jest.requireActual<typeof BotRegistryStore>('../../bots/store-runtime'),
   getBotRegistryStore: (): unknown => ({
-    // The Bot storage guard (CAN-7448) loads the registry before it reads.
     loadForRead: (): Promise<void> => Promise.resolve(),
     snapshot: (): readonly object[] => mockAdmittedBots,
   }),
@@ -292,9 +361,6 @@ jest.mock('../../bots/store-runtime', () => ({
 jest.mock('../../services/desktop-structure-signal', () => ({
   scheduleDesktopStructureChanged: (): void => undefined,
 }));
-// CAN-4727: the daemon getters and the platform fall through to the real
-// ones. Only the CAN-4727 channel blocks override them, per test
-// (silenceDaemon and the reorder platform cases).
 jest.mock('../../canopy-runtime/electron-daemon-access', () => {
   const actual = jest.requireActual<typeof DaemonAccess>(
     '../../canopy-runtime/electron-daemon-access',
@@ -302,6 +368,9 @@ jest.mock('../../canopy-runtime/electron-daemon-access', () => {
   return {
     ...actual,
     getElectronDaemonConnections: jest.fn(actual.getElectronDaemonConnections),
+    getElectronDaemonFilesContext: jest.fn(
+      actual.getElectronDaemonFilesContext,
+    ),
   };
 });
 jest.mock('../../canopy-runtime/electron-daemon-health', () => {
@@ -326,8 +395,6 @@ jest.mock('@canopy/core-platform', () => {
 const T0 = '2026-11-20T10:00:00.000Z';
 const T1 = '2026-11-20T11:00:00.000Z';
 
-// The retirement traces exercise the desktop hold and rollback order. Supply
-// the commit port against the fixture registry, including injected I/O faults.
 function installFixtureRemoval(): void {
   jest
     .spyOn(WorkEntryRoute, 'prepareWorkEntryRemovalOnDaemon')
@@ -344,10 +411,10 @@ function installFixtureRemoval(): void {
 }
 
 const mockDaemonConnect = jest.fn<Promise<never>, [unknown]>();
-/**
- * CAN-4727 channel blocks: no daemon contact. Each test overrides the real
- * daemon services' connection and health surface and restores them after.
- */
+
+function inProcessScopeRoute(): ReturnType<typeof createChatScopeRoute> {
+  return createChatScopeRoute({ route: () => 'in_process' });
+}
 function silenceDaemon(): void {
   const restores: (() => void)[] = [];
   beforeEach(() => {
@@ -385,7 +452,6 @@ const MISSING_SUMMARY = {
   sourceMtimeNs: 'missing',
 };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-// main's own pre-send refusal when the daemon session cannot open (CAN-9912).
 const DAEMON_OUTAGE = {
   kind: 'unavailable',
   code: WORKTREE_SETTINGS_DAEMON_UNAVAILABLE_CODE,
@@ -394,11 +460,6 @@ const DAEMON_OUTAGE = {
   retry: { kind: 'same_request' },
 };
 
-/**
- * `unregistered`: a workspace directory with no registry row, so no
- * workspace type and no registry or daemon scope serves it (CAN-9199
- * CQ-2c-0, Ruling 23:05 Q3).
- */
 type Kind = 'cowork' | 'app-advisor' | 'bot' | 'unregistered';
 interface Workspace {
   id: string;
@@ -456,7 +517,6 @@ async function rejection(promise: Promise<unknown>): Promise<string> {
   }
   throw new Error('Expected a rejection');
 }
-/** Temp files the owner left beside the registry. */
 async function strays(ws: Workspace): Promise<string[]> {
   return (await readdir(ws.root)).filter((name) => name.endsWith('.tmp'));
 }
@@ -470,8 +530,6 @@ const reconciler: {
   plan?: ReconcilerPlan;
 } = { calls: [] };
 const listChanged: string[] = [];
-// Every installed registry write publishes once, so this also counts writes,
-// including rewrites of unchanged bytes.
 let groupPublishes: string[] = [];
 
 function setClock(iso: string): void {
@@ -514,6 +572,7 @@ beforeEach(async () => {
 afterEach(() => {
   jest.useRealTimers();
   jest.restoreAllMocks();
+  legacyW5StorageControls().setAgentHostInProcessForTest(false);
 });
 afterAll(async () => {
   registerWorkspaceTypes(new Map());
@@ -535,6 +594,24 @@ describe('before a group reconciler is installed', () => {
     });
     expect(listChanged).toEqual([]);
   });
+});
+
+test('saving a first summary keeps an empty Task reusable until it has two chats', () => {
+  const fingerprint = (chatCount?: number): string =>
+    workEntryReuseFingerprint([
+      {
+        id: 'empty',
+        createdAt: T0,
+        ...(chatCount === undefined
+          ? {}
+          : {
+              summary: { version: 1, title: 'New Chat', chatCount, chats: [] },
+            }),
+      },
+    ]);
+  expect(fingerprint(0)).toBe(fingerprint());
+  expect(fingerprint(1)).toBe(fingerprint());
+  expect(fingerprint(2)).not.toBe(fingerprint());
 });
 
 describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
@@ -576,8 +653,6 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
       lastTouchedAt: T0,
     };
     expect(await raw(ws)).toBe(bytes([alpha]));
-    // Named deviation (CAN-7722): a Bot root's create re-checks its Bot
-    // admission before the install; other roots pass none.
     const botAdmissionCheck: unknown = expect.any(Function);
     expect(reconciler.calls).toEqual([
       {
@@ -593,7 +668,6 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
     expect(groupPublishes).toEqual([ws.id]);
     expect(listChanged).toEqual([ws.id]);
 
-    // An existing id answers the row without writing or signalling.
     const again = await createWorkEntry(ws.id, { id: 'alpha' });
     expect(again.reusedExistingEmpty).toBe(true);
     expect(again.entry.id).toBe('alpha');
@@ -608,7 +682,6 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
     expect(fresh.reusedExistingEmpty).toBe(false);
     expect(fresh.entry.id).toMatch(UUID);
     const freshRow = { id: fresh.entry.id, createdAt: T1, lastTouchedAt: T1 };
-    // A default create persists the summaries its reuse scan hydrated.
     const alphaSummarized = { ...alpha, summary: MISSING_SUMMARY };
     expect(await raw(ws)).toBe(bytes([freshRow, alphaSummarized]));
 
@@ -648,7 +721,6 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
       reusedExistingEmpty: true,
       entry: { id: 'older' },
     });
-    // The skipped candidate's in-place marker rides along in the reuse write.
     expect(await raw(ws)).toBe(
       bytes([
         { ...older, summary: MISSING_SUMMARY, lastTouchedAt: T2 },
@@ -659,9 +731,6 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
   });
 
   test('reuse never takes an empty Task a Bot made (CAN-8689)', async () => {
-    // New chat reaches this default create through
-    // IPC_CHANNELS.workEntriesCreate, which forwards no id; New chat sends no
-    // title.
     const made = {
       id: 'made',
       createdAt: T1,
@@ -717,7 +786,6 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
         pinned: true,
       }),
     ).resolves.toBe(true);
-    // New keys follow the row's existing keys.
     const updated = {
       id: 'one',
       createdAt: T0,
@@ -742,7 +810,6 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
       hasUserChanges: true,
     };
     expect(await raw(ws)).toBe(bytes([cleared, two]));
-    // An already customized row is not rewritten for the marker alone.
     await expect(
       updateWorkEntry(ws.id, 'one', { hasUserChanges: true }),
     ).resolves.toBe(false);
@@ -756,7 +823,6 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
     const twoChanged = { ...two, hasUserChanges: true };
     expect(await raw(ws)).toBe(bytes([cleared, twoChanged]));
 
-    // Touch keeps the later watermark; touch-all overwrites every row.
     await touchWorkEntry(ws.id, 'one', T0);
     expect(await raw(ws)).toBe(bytes([cleared, twoChanged]));
     await touchWorkEntry(ws.id, 'two', T2);
@@ -776,7 +842,6 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
         { ...twoChanged, lastTouchedAt: '2026-11-21T00:00:00.000Z' },
       ]),
     );
-    // The earlier-watermark touch still rewrites the unchanged row.
     expect(groupPublishes).toHaveLength(6);
     expect(listChanged).toEqual([]);
   });
@@ -826,7 +891,6 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
     expect(groupPublishes).toEqual([ws.id, ws.id, ws.id]);
     expect(listChanged).toEqual([ws.id]);
 
-    // A failed caller afterWrite still invalidates the committed change.
     expect(
       await rejection(
         updateWorkEntryRegistry(
@@ -841,7 +905,6 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
     expect(await raw(ws)).toBe(bytes([added]));
     expect(listChanged).toEqual([ws.id, ws.id]);
 
-    // So does a failed reconciler afterWrite.
     reconciler.plan = {
       afterWrite: (): Promise<void> =>
         Promise.reject(new Error('group afterWrite')),
@@ -855,12 +918,11 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
     ).toBe('group afterWrite');
     expect(await raw(ws)).toBe(bytes([added, ...rows]));
     expect(listChanged).toEqual([ws.id, ws.id, ws.id]);
-    // Only the caller afterWrite case reached the writer's publish.
     expect(groupPublishes).toEqual([ws.id, ws.id, ws.id, ws.id]);
   });
 
-  test('removes rows, and unstarted rows only for their incarnation', async () => {
-    const rows = ['a', 'b', 'c', 'd'].map((id) => ({ id, createdAt: T0 }));
+  test('removes rows, and never an unstarted row of another incarnation', async () => {
+    const rows = ['a', 'b', 'c'].map((id) => ({ id, createdAt: T0 }));
     await seed(ws, bytes(rows));
     await removeWorkEntryRow(ws.id, 'a');
     await removeWorkEntryRow(ws.id, 'missing');
@@ -871,24 +933,60 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
     await removeUnstartedWorkEntry(ws.id, 'missing', T0);
     expect(await raw(ws)).toBe(bytes(rows.slice(1)));
     expect(listChanged).toEqual([ws.id, ws.id]);
-    await mkdir(join(ws.root, 'chats'), { recursive: true });
-    const tabs: ChatTabsFile = {
-      version: 1,
-      activeTabId: 'chat-c',
-      tabs: [{ id: 'chat-c', title: 'Started', createdAt: T0, messages: [] }],
-    };
-    await writeFile(
-      join(ws.root, 'chats', 'c.json'),
-      JSON.stringify(tabs),
-      'utf8',
+    expect(groupPublishes).toHaveLength(2);
+  });
+
+  test('an unstarted removal reads its chat scope through core.chat.snapshot.get (CAN-9908)', async () => {
+    const rows = ['b', 'c', 'd'].map((id) => ({ id, createdAt: T0 }));
+    await seed(ws, bytes(rows));
+    const started = new Set(['c']);
+    let failing = false;
+    const query = jest.fn(
+      (
+        operation: string,
+        params: { scope: { workspaceId: string; worktreeId: string } },
+      ) => {
+        if (failing) return Promise.reject(new Error('daemon unavailable'));
+        const live = started.has(params.scope.worktreeId);
+        return Promise.resolve({
+          tabs: {
+            activeTabId: live ? 'chat-c' : '',
+            items: live ? [{ chatId: 'chat-c', title: 'Started' }] : [],
+          },
+          archives: [],
+        });
+      },
     );
-    await removeUnstartedWorkEntry(ws.id, 'c', T0);
-    expect(await raw(ws)).toBe(bytes(rows.slice(1)));
-    await removeUnstartedWorkEntry(ws.id, 'b', T0);
-    expect(await raw(ws)).toBe(bytes(rows.slice(2)));
-    expect(listChanged).toEqual([ws.id, ws.id, ws.id]);
-    // Removing an unknown row still rewrites; unstarted refusals do not.
-    expect(groupPublishes).toHaveLength(3);
+    setDesktopCanopyRuntime({ query } as unknown as Parameters<
+      typeof setDesktopCanopyRuntime
+    >[0]);
+    try {
+      await removeUnstartedWorkEntry(ws.id, 'c', T0);
+      expect(await raw(ws)).toBe(bytes(rows));
+      failing = true;
+      await expect(removeUnstartedWorkEntry(ws.id, 'd', T0)).rejects.toThrow(
+        'daemon unavailable',
+      );
+      expect(await raw(ws)).toBe(bytes(rows));
+      failing = false;
+      await removeUnstartedWorkEntry(ws.id, 'b', T0);
+      expect(await raw(ws)).toBe(bytes(rows.slice(1)));
+    } finally {
+      setDesktopCanopyRuntime(null);
+    }
+    expect(query.mock.calls).toEqual(
+      ['c', 'd', 'b'].map((worktreeId) => [
+        'core.chat.snapshot.get',
+        { scope: { workspaceId: expect.any(String) as unknown, worktreeId } },
+        {
+          caller: expect.objectContaining({
+            clientInstanceId: 'desktop-main:work-entry-unstarted-rollback',
+            grants: ['core.chat.read'],
+          }) as unknown,
+        },
+      ]),
+    );
+    expect(ChatState.getAdmittedChatStateService()).toBeNull();
   });
 
   test('appends only unknown, first-seen rows', async () => {
@@ -1007,7 +1105,6 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
     ]);
     expect(await settled).toEqual([deleted, deleted]);
     await cleared;
-    // The installed write stays and its group is still rolled back.
     expect(await raw(ws)).toBe(
       bytes([{ ...a, hasUserChanges: true, pinned: true }]),
     );
@@ -1036,7 +1133,6 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
     };
     await syncWorkEntrySummaryFromWrite(ws.id, 'missing', tabs);
     await syncWorkEntrySummaryFromWrite(ws.id, 'a', tabs, () => false);
-    // Superseded at the install check: swallowed, nothing installed.
     let checks = 0;
     await syncWorkEntrySummaryFromWrite(ws.id, 'a', tabs, () => ++checks < 4);
     expect(checks).toBe(4);
@@ -1098,7 +1194,6 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
   });
 
   test('a create compensates a post-install refusal with its parsed read', async () => {
-    // Normalizing parse: `pinned: false` and the trailing newline are dropped.
     const a = { id: 'a', createdAt: T0, pinned: false };
     await seed(ws, `${bytes([a])}\n`);
     let calls = 0;
@@ -1193,6 +1288,45 @@ describe.each<Kind>(['cowork', 'app-advisor', 'bot'])('%s registry', (kind) => {
       { entryId: 'a', title: 'Kept', order: 0, createdAt: T0, chats: [] },
     ]);
   });
+
+  test("CAN-6995: backfills a daemon-written chat scope's summary from its committed indexes, without main's chat state", async () => {
+    await seed(ws, bytes([{ id: 'a', createdAt: T0 }]));
+    const chats = createChatStateServiceFixture({
+      canonicalPaths: true,
+      daemonStorage: true,
+      stubDaemonScope: true,
+    });
+    try {
+      await chats.createChat({ projectId: ws.id, worktreeId: 'a' });
+      await expect(listWorkEntries(ws.id)).resolves.toEqual([
+        {
+          id: 'a',
+          title: 'Durable chat',
+          createdAt: T0,
+          providerType: 'claude',
+          chatCount: 1,
+        },
+      ]);
+      const [row] = z
+        .object({
+          entries: z.array(
+            z.object({
+              summary: z.object({
+                chatCount: z.number(),
+                chats: z.array(z.object({ id: z.string() })),
+                sourceMtimeNs: z.string(),
+              }),
+            }),
+          ),
+        })
+        .parse(JSON.parse(await raw(ws))).entries;
+      expect(row?.summary.chatCount).toBe(1);
+      expect(row?.summary.chats.map((chat) => chat.id)).toEqual(['chat-1']);
+      expect(row?.summary.sourceMtimeNs).not.toBe('missing');
+    } finally {
+      await chats.dispose();
+    }
+  });
 });
 
 test('the home migration moves the advisor registry byte for byte', async () => {
@@ -1203,7 +1337,6 @@ test('the home migration moves the advisor registry byte for byte', async () => 
   await writeFile(join(legacy, 'work-entries.json'), registry, 'utf8');
   await writeFile(join(legacy, stray), 'partial', 'utf8');
   await writeFile(join(legacy, 'notes.md'), 'user file', 'utf8');
-  // A destination conflict keeps both registries where they are.
   const conflictLegacy = join(
     dataRoot,
     'workspaces',
@@ -1247,6 +1380,1322 @@ test('the home migration moves the advisor registry byte for byte', async () => 
 });
 
 describe('bundle export and import', () => {
+  let bundleRepository: ChatStateV2Repository | undefined;
+  let bundleClient:
+    | {
+        instruction: (
+          operation: string,
+          params: unknown,
+          options?: { metadata?: { idempotencyKey?: string } },
+        ) => Promise<unknown>;
+        query: (operation: string, params: unknown) => Promise<unknown>;
+      }
+    | undefined;
+  beforeEach(() => {
+    const repository = new ChatStateV2Repository({
+      ...DAEMON_CHAT_REPOSITORY_OPTIONS,
+      writerPrincipal: 'daemon',
+    });
+    bundleRepository = repository;
+    const bundleModule = createDaemonChatBundleModule({
+      dataRoot,
+      getRepository: () => repository,
+    });
+    const daemon = createCanopyDispatcher({
+      profile: 'core',
+      definitions: bundleModule.definitions,
+      handlers: bundleModule.handlers,
+    });
+    const historyModule = createDaemonChatHistoryArchiveModule({
+      storage: createDaemonChatHistoryArchiveStorage({
+        dataRoot,
+        getRepository: () => repository,
+      }),
+    });
+    const historyDaemon = createCanopyDispatcher({
+      profile: 'core',
+      definitions: historyModule.definitions,
+      handlers: historyModule.handlers,
+    });
+    const caller: CanopyCallerDescriptor = {
+      principalId: 'local-desktop-user',
+      clientInstanceId: 'electron-main:chat-reads',
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      interfaceKind: 'desktop',
+      grants: ['core.chat.read'],
+    };
+    const history = historyDaemonForGolden(dataRoot);
+    const query = async (
+      operation: string,
+      params: unknown,
+    ): Promise<unknown> => {
+      if (operation !== 'core.chat.history.archive.get')
+        return history.query(operation, params);
+      try {
+        return await historyDaemon.query(
+          'core.chat.history.archive.get',
+          CORE_CHAT_HISTORY_ARCHIVE_QUERY_DEFINITIONS[
+            'core.chat.history.archive.get'
+          ].params.parse(params),
+          { caller },
+        );
+      } catch (error) {
+        throw error instanceof CanopyOperationError
+          ? new CanopyClientError(error.payload)
+          : error;
+      } finally {
+        expect(operation).toBe('core.chat.history.archive.get');
+      }
+    };
+    const instruction = async (
+      operation: string,
+      params: unknown,
+      options: { metadata?: { idempotencyKey?: string } } = {},
+    ): Promise<unknown> => {
+      if (operation.startsWith('core.chat.history.'))
+        return history.instruction(operation, params, options);
+      try {
+        return await daemon.instruction(
+          operation as 'core.chat.bundle.export',
+          params,
+          {
+            caller: {
+              principalId: 'local-desktop-user',
+              clientInstanceId: 'electron-main:chat-lifecycle',
+              authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+              interfaceKind: 'desktop',
+              grants: ['core.chat.write'],
+              dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
+            },
+            metadata: {
+              idempotencyKey: options.metadata?.idempotencyKey ?? randomUUID(),
+            },
+          },
+        );
+      } catch (error) {
+        throw error instanceof CanopyOperationError
+          ? new CanopyClientError(error.payload)
+          : error;
+      }
+    };
+    bundleClient = { instruction, query };
+    jest.mocked(DaemonAccess.getElectronDaemonConnections).mockReturnValue({
+      get: jest.fn().mockResolvedValue({ client: { instruction, query } }),
+    } as unknown as ReturnType<
+      typeof DaemonAccess.getElectronDaemonConnections
+    >);
+    jest.mocked(DaemonAccess.getElectronDaemonFilesContext).mockResolvedValue({
+      authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    } as unknown as Awaited<
+      ReturnType<typeof DaemonAccess.getElectronDaemonFilesContext>
+    >);
+  });
+  afterEach(async () => {
+    await bundleRepository?.drainAll();
+    bundleRepository = undefined;
+    bundleClient = undefined;
+    const actual = jest.requireActual<typeof DaemonAccess>(
+      '../../canopy-runtime/electron-daemon-access',
+    );
+    jest
+      .mocked(DaemonAccess.getElectronDaemonConnections)
+      .mockImplementation(actual.getElectronDaemonConnections);
+    jest
+      .mocked(DaemonAccess.getElectronDaemonFilesContext)
+      .mockImplementation(actual.getElectronDaemonFilesContext);
+  });
+
+  async function collectHistory<T>(rows: AsyncIterable<T>): Promise<T[]> {
+    const result: T[] = [];
+    for await (const row of rows) result.push(row);
+    return result;
+  }
+
+  test('legacy history sends scaffold, migration, selections, paging and retention to the daemon', async () => {
+    await mkdir(dataRoot, { recursive: true });
+    const ws = workspace('cowork');
+    const workspaceId = ws.id;
+    const chatId = 'history-chat';
+    const root = join(ws.root, 'chat-history');
+    const legacyId = ws.id;
+    const source = join(
+      dataRoot,
+      'standalone-chat',
+      'projects',
+      legacyId,
+      'history',
+      chatId,
+    );
+    expect(DAEMON_CHAT_HISTORY_READ_PLATFORMS).toEqual({
+      darwin: true,
+      linux: true,
+      win32: true,
+    });
+    expect(DAEMON_CHAT_HISTORY_WRITE_PLATFORMS).toEqual(
+      DAEMON_CHAT_HISTORY_READ_PLATFORMS,
+    );
+    await scaffoldChatHistoryOnDaemon({ workspaceId });
+    await scaffoldChatHistoryOnDaemon({ workspaceId });
+    expect(await readdir(root)).toEqual([]);
+    expect(await historyMayHoldSharedRun(workspaceId)).toBe(false);
+    await mkdir(source, { recursive: true });
+    const meta = {
+      version: 1,
+      id: chatId,
+      title: 'Archive',
+      customTitle: 'Kept title',
+      description: 'Summary',
+      createdAt: T0,
+      archived: true,
+      settings: {
+        pluginRefs: [{ marketplaceId: 'old', pluginName: 'removed' }],
+        collectionIds: ['remove', 'keep'],
+      },
+    };
+    await writeFile(join(source, 'meta.json'), JSON.stringify(meta));
+    const snapshot = {
+      version: 1,
+      projectId: workspaceId,
+      chatId,
+      archivedAt: '2000-01-02T00:00:00Z',
+      tab: {
+        id: chatId,
+        title: 'Archive',
+        createdAt: T0,
+        messages: [
+          {
+            id: 'one',
+            role: 'user',
+            timestamp: 1,
+            blocks: [{ type: 'text', text: 'Question' }],
+          },
+        ],
+      },
+    };
+    await writeFile(
+      join(source, 'conversation.json'),
+      JSON.stringify(snapshot),
+    );
+    await expect(
+      migrateChatHistoryOnDaemon({ workspaceId, chatId, legacyId }),
+    ).resolves.toEqual({ complete: true });
+    await writeFile(join(source, 'meta.json'), 'different');
+    await expect(
+      migrateChatHistoryOnDaemon({ workspaceId, chatId, legacyId }),
+    ).resolves.toEqual({ complete: false });
+    expect(await readFile(join(source, 'meta.json'), 'utf8')).toBe('different');
+    await pruneChatHistorySelectionsOnDaemon({
+      workspaceId,
+      chatId,
+      removal: { kind: 'marketplace', marketplaceId: 'old' },
+    });
+    await pruneChatHistorySelectionsOnDaemon({
+      workspaceId,
+      chatId,
+      removal: {
+        kind: 'item',
+        ref: { kind: 'collection', collectionId: 'remove' },
+      },
+    });
+    expect(
+      JSON.parse(await readFile(join(root, chatId, 'meta.json'), 'utf8')),
+    ).toEqual({
+      ...meta,
+      settings: { pluginRefs: [], collectionIds: ['keep'] },
+    });
+    const stamps = await collectHistory(
+      historyRecords(workspaceId, 'fingerprint'),
+    );
+    const files = await Promise.all(
+      ['', 'meta.json', 'conversation.json'].map((name) =>
+        stat(join(root, chatId, name)),
+      ),
+    );
+    expect(stamps).toEqual([
+      {
+        chatId,
+        fingerprint: {
+          mtimeMs: Math.max(...files.map((file) => Math.trunc(file.mtimeMs))),
+          sizeBytes: files.reduce((total, file) => total + file.size, 0),
+        },
+      },
+    ]);
+    const records = await collectHistory(
+      historyRecords(workspaceId, 'metadata'),
+    );
+    expect(records).toEqual([
+      {
+        chatId,
+        metadata: {
+          version: 1,
+          id: chatId,
+          title: 'Archive',
+          customTitle: 'Kept title',
+          description: 'Summary',
+          createdAt: T0,
+          archived: true,
+        },
+      },
+    ]);
+    expect(
+      await collectHistory(historyRecords(workspaceId, 'index')),
+    ).toMatchObject([
+      {
+        chatId,
+        index: {
+          chatId,
+          title: 'Archive',
+          messageCount: 1,
+          hasConversationSnapshot: true,
+        },
+      },
+    ]);
+    expect(await historyMayHoldSharedRun(workspaceId)).toBe(true);
+    expect(
+      await readFile(join(root, chatId, 'conversation.json'), 'utf8'),
+    ).toBe(JSON.stringify(snapshot));
+    expect(
+      await collectHistory(historyMessages(workspaceId, chatId)),
+    ).toMatchObject([{ id: 'one', role: 'user' }]);
+    expect(await historyMayHoldSharedRun(workspaceId)).toBe(false);
+    await mkdir(join(root, 'broken'));
+    await writeFile(join(root, 'broken', 'conversation.json'), '{');
+    await expect(pruneChatHistoryOnDaemon({ workspaceId })).resolves.toEqual({
+      removed: 0,
+    });
+    await writeFile(
+      join(ws.root, 'workspace.json'),
+      JSON.stringify({
+        version: 1,
+        type: 'cowork',
+        cowork: { archiveRetentionDays: 1 },
+      }),
+    );
+    await expect(pruneChatHistoryOnDaemon({ workspaceId })).resolves.toEqual({
+      removed: 1,
+    });
+    expect(await readdir(root)).toEqual(['broken']);
+  });
+
+  describe('a legacy archive on its way to core-daemon (CAN-9908)', () => {
+    const CHAT_ID = 'retire-chat';
+    const NEWER = '{"newer":"yes"}';
+    const OLD = '{"old":true}';
+    const project = (): string => join(dataRoot, 'standalone-chat', 'default');
+    const historyDir = (): string => join(project(), 'history');
+    const place = (): string => join(historyDir(), CHAT_ID);
+    const legacy = (): LegacyHistoryFolder => ({
+      historyDir: historyDir(),
+      parents: [join(dataRoot, 'standalone-chat'), project()],
+    });
+    let ws: ReturnType<typeof workspace>;
+    const target = (
+      chatId = CHAT_ID,
+    ): { workspaceId: string; legacyId: string; chatId: string } => ({
+      workspaceId: ws.id,
+      legacyId: 'default',
+      chatId,
+    });
+    const seed = async (dir: string, text = OLD): Promise<void> => {
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'meta.json'), text);
+    };
+    const meta = (dir: string): Promise<string> =>
+      readFile(join(dir, 'meta.json'), 'utf8');
+    const copyOf = (chatId = CHAT_ID): string =>
+      join(ws.root, 'chat-history', chatId);
+    const moveProject = (): Promise<number> =>
+      moveHistoryDirs('default', ws.id, project(), join(ws.root, 'home'));
+    const fsModule = (): typeof NodeFsPromises =>
+      jest.requireActual<typeof NodeFsPromises>('node:fs/promises');
+    const beforeMovedAside = (act: () => Promise<void>): jest.SpyInstance => {
+      const realFs = fsModule();
+      const actualRename = realFs.rename.bind(realFs);
+      let acted = false;
+      return jest
+        .spyOn(realFs, 'rename')
+        .mockImplementation(
+          async (...args: Parameters<typeof actualRename>) => {
+            if (!acted && args[0] === place()) {
+              acted = true;
+              await act();
+            }
+            await actualRename(...args);
+          },
+        );
+    };
+    const clear = async (): Promise<void> => {
+      for (const name of ['standalone-chat', 'outside', 'moved-history'])
+        await rm(join(dataRoot, name), { recursive: true, force: true });
+    };
+    beforeEach(async () => {
+      await clear();
+      ws = workspace('cowork');
+    });
+    afterEach(clear);
+
+    test.each([
+      ['changed', 'meta.json'],
+      ['added', 'late.json'],
+    ])('stays when a file is %s after the copy', async (_what, name) => {
+      await seed(place());
+      const spy = beforeMovedAside(() => writeFile(join(place(), name), NEWER));
+      try {
+        await expect(
+          moveHistoryChatToDaemon(target(), legacy()),
+        ).rejects.toThrow('changed while it was copied');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await readdir(historyDir())).toEqual([CHAT_ID]);
+      expect(await readFile(join(place(), name), 'utf8')).toBe(NEWER);
+    });
+
+    test('stays when an edit of the same size leaves the same times', async () => {
+      await seed(place());
+      const realFs = fsModule();
+      const actualLstat = realFs.lstat.bind(realFs);
+      const coarse = jest
+        .spyOn(realFs, 'lstat')
+        .mockImplementation(async (...args: Parameters<typeof actualLstat>) => {
+          const info = await actualLstat(...args);
+          return 'mtimeNs' in info
+            ? Object.assign(info, { mtimeNs: 0n, ctimeNs: 0n })
+            : info;
+        });
+      const spy = beforeMovedAside(() =>
+        writeFile(join(place(), 'meta.json'), '{"new":true}'),
+      );
+      try {
+        await expect(
+          moveHistoryChatToDaemon(target(), legacy()),
+        ).rejects.toThrow('changed while it was copied');
+      } finally {
+        spy.mockRestore();
+        coarse.mockRestore();
+      }
+      expect(await meta(place())).toBe('{"new":true}');
+    });
+
+    test.each([209, 210])(
+      'is moved and removed with an ID of %i characters',
+      async (length) => {
+        const chatId = 'a'.repeat(length);
+        await seed(join(historyDir(), chatId));
+        await moveHistoryChatToDaemon(target(chatId), legacy());
+        expect(await readdir(historyDir())).toEqual([]);
+        expect(await meta(copyOf(chatId))).toBe(OLD);
+      },
+    );
+
+    test('keeps both when it is written again between the lookup and the restore', async () => {
+      const aside = join(
+        historyDir(),
+        '.retired-0b0f6a52-3d0c-4d53-9a35-6f0a3a1c7e11',
+      );
+      await seed(join(aside, CHAT_ID));
+      const realFs = fsModule();
+      const actualLstat = realFs.lstat.bind(realFs);
+      let wrote = false;
+      const spy = jest
+        .spyOn(realFs, 'lstat')
+        .mockImplementation(async (...args: Parameters<typeof actualLstat>) => {
+          try {
+            return await actualLstat(...args);
+          } finally {
+            if (!wrote && args[0] === place()) {
+              wrote = true;
+              await seed(place(), NEWER);
+            }
+          }
+        });
+      try {
+        await expect(restoreRetiredHistory(legacy())).resolves.toEqual([
+          CHAT_ID,
+        ]);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(wrote).toBe(true);
+      expect(await meta(place())).toBe(NEWER);
+      expect(await meta(join(aside, CHAT_ID))).toBe(OLD);
+      await expect(moveProject()).resolves.toBe(1);
+      expect(await meta(place())).toBe(NEWER);
+      expect(await meta(join(aside, CHAT_ID))).toBe(OLD);
+    });
+
+    test('is restored after an interrupted restore, then moved', async () => {
+      const aside = join(
+        historyDir(),
+        '.retired-0b0f6a52-3d0c-4d53-9a35-6f0a3a1c7e11',
+      );
+      await seed(join(aside, CHAT_ID));
+      const spy = jest
+        .spyOn(fsModule(), 'rename')
+        .mockRejectedValueOnce(new Error('EIO: rename'));
+      try {
+        await expect(restoreRetiredHistory(legacy())).resolves.toEqual([
+          CHAT_ID,
+        ]);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await meta(join(aside, CHAT_ID))).toBe(OLD);
+      await mkdir(
+        join(historyDir(), '.retired-1b0f6a52-3d0c-4d53-9a35-6f0a3a1c7e11'),
+      );
+      await expect(restoreRetiredHistory(legacy())).resolves.toEqual([]);
+      expect(await readdir(historyDir())).toEqual([CHAT_ID]);
+      await moveHistoryChatToDaemon(target(), legacy());
+      expect(await readdir(historyDir())).toEqual([]);
+      expect(await meta(copyOf())).toBe(OLD);
+    });
+
+    test('leaves names that are no chat ID alone and never follows a link', async () => {
+      const outside = join(dataRoot, 'outside');
+      await mkdir(outside, { recursive: true });
+      const odd = [
+        join(
+          historyDir(),
+          '.retired-2b0f6a52-3d0c-4d53-9a35-6f0a3a1c7e11',
+          'Not A Chat',
+        ),
+        join(
+          historyDir(),
+          '.retired-3b0f6a52-3d0c-4d53-9a35-6f0a3a1c7e11',
+          'aux',
+        ),
+        join(historyDir(), '.retired-unrelated', 'nested'),
+        join(
+          historyDir(),
+          '.retired-retire-chat.0b0f6a52-3d0c-4d53-9a35-6f0a3a1c7e11',
+          'blobs',
+        ),
+      ];
+      for (const dir of odd) await seed(dir);
+      await expect(restoreRetiredHistory(legacy())).resolves.toEqual([]);
+      for (const dir of odd) expect(await meta(dir)).toBe(OLD);
+
+      const aside = join(
+        historyDir(),
+        '.retired-4b0f6a52-3d0c-4d53-9a35-6f0a3a1c7e11',
+      );
+      await seed(join(aside, CHAT_ID));
+      await symlink(outside, place(), 'junction');
+      await expect(restoreRetiredHistory(legacy())).resolves.toEqual([CHAT_ID]);
+      expect(await meta(join(aside, CHAT_ID))).toBe(OLD);
+      expect(await readdir(outside)).toEqual([]);
+
+      await rename(historyDir(), join(dataRoot, 'moved-history'));
+      await symlink(join(dataRoot, 'moved-history'), historyDir(), 'junction');
+      await expect(restoreRetiredHistory(legacy())).rejects.toThrow('Unsafe');
+    });
+
+    test('waits when the copy already there differs, and the other archives still move', async () => {
+      await seed(place());
+      await seed(copyOf(), NEWER);
+      await seed(join(historyDir(), 'other-chat'));
+      await expect(moveProject()).resolves.toBe(1);
+      expect(await readdir(historyDir())).toEqual([CHAT_ID]);
+      expect(JSON.parse(await meta(place()))).toEqual({ old: true });
+      expect(await meta(copyOf())).toBe(NEWER);
+      expect(JSON.parse(await meta(copyOf('other-chat')))).toEqual({
+        old: true,
+      });
+    });
+
+    test('is not rewritten over a change made since it was read', async () => {
+      await seed(place());
+      const realFs = fsModule();
+      const actualWrite = realFs.writeFile.bind(realFs);
+      let wrote = false;
+      const spy = jest
+        .spyOn(realFs, 'writeFile')
+        .mockImplementation(async (...args: Parameters<typeof actualWrite>) => {
+          await actualWrite(...args);
+          if (
+            !wrote &&
+            typeof args[0] === 'string' &&
+            args[0].endsWith('.migrate-tmp')
+          ) {
+            wrote = true;
+            await actualWrite(join(place(), 'meta.json'), NEWER);
+          }
+        });
+      try {
+        await expect(moveProject()).resolves.toBe(1);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(wrote).toBe(true);
+      expect(await readdir(place())).toEqual(['meta.json']);
+      expect(await meta(place())).toBe(NEWER);
+    });
+
+    describe('and the rest of its project, over whole starts', () => {
+      const home = (): string => join(ws.root, 'home');
+      const managed = (name: 'notes' | 'attachments'): string =>
+        getCoworkManagedSubdir(home(), name);
+      const tabs = (): string => join(project(), 'chat-tabs.json');
+      const put = async (path: string, text: string): Promise<void> => {
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, text);
+      };
+      const text = (path: string): Promise<string> => readFile(path, 'utf8');
+      const start = (): Promise<void> => migrateStandaloneChatToCowork();
+      const finished = (): Promise<boolean> =>
+        hasMigrationRun(COWORK_WORKSPACES_MIGRATION_KEY);
+      let recorded: jest.SpyInstance;
+      let warned: jest.SpyInstance;
+
+      beforeEach(async () => {
+        const reset = async (): Promise<void> => {
+          for (const path of [
+            getMigrationsFilePath(),
+            createMigrationsLastGoodPath(getMigrationsFilePath()),
+          ])
+            await rm(path, { force: true });
+          await writeCoworkMigrationMap({});
+        };
+        await reset();
+        recorded = jest
+          .spyOn(CoworkRecords, 'recordMigratedCoworkWorkspace')
+          .mockResolvedValue(ws.id);
+        jest
+          .spyOn(ChatPluginRoute, 'relocateChatPluginDir')
+          .mockResolvedValue('absent');
+        warned = jest
+          .spyOn(MainLogging, 'logMainProcessWarn')
+          .mockImplementation(() => undefined);
+        await put(join(project(), 'workspace', 'notes', 'note.md'), 'a note');
+        await put(join(project(), 'workspace', 'attachments', 'a.txt'), 'file');
+        await put(join(project(), '.git', 'HEAD'), 'old repository');
+        await put(join(project(), 'project.json'), '{"version":1}');
+        await put(
+          tabs(),
+          JSON.stringify({ version: 1, activeTabId: 't', tabs: [{ id: 't' }] }),
+        );
+      });
+      afterEach(async () => {
+        setAwaitedCoworkTabs();
+        await writeCoworkMigrationMap({});
+      });
+
+      test('one archive that differs waits alone, and a later start touches nothing else', async () => {
+        await seed(place());
+        await seed(copyOf(), NEWER);
+        await seed(join(historyDir(), 'other-chat'));
+        await start();
+
+        expect(await text(join(managed('notes'), 'note.md'))).toBe('a note');
+        expect(await text(join(managed('attachments'), 'a.txt'))).toBe('file');
+        expect(getCoworkWorkspaceIdForLegacyChatProject('default')).toBe(ws.id);
+        expect(await readdir(historyDir())).toEqual([CHAT_ID]);
+        expect(await readdir(home())).not.toContain('history');
+        expect(await readdir(home())).not.toContain('.git');
+        expect(await finished()).toBe(false);
+        expect(warned).toHaveBeenCalledWith(expect.any(String), {
+          legacyId: 'default',
+          archives: 1,
+        });
+
+        const own: Record<string, string> = {
+          [join(home(), '.git', 'HEAD')]: 'my repository',
+          [join(home(), 'project.json')]: 'my file',
+          [join(home(), 'derived', 'x')]: 'my folder',
+          [join(home(), 'workspace', 'notes', 'n.md')]: 'my own workspace',
+          [join(home(), 'new.txt')]: 'new',
+        };
+        for (const [path, content] of Object.entries(own))
+          await put(path, content);
+        const homeTabs = getWorkspaceChatTabsFilePath(ws.id, 'home');
+        await put(homeTabs, 'tabs as they are now');
+        recorded.mockClear();
+        await start();
+        for (const [path, content] of Object.entries(own))
+          expect(await text(path)).toBe(content);
+        expect(await text(homeTabs)).toBe('tabs as they are now');
+        expect(recorded).not.toHaveBeenCalled();
+        expect(await finished()).toBe(false);
+
+        await rm(copyOf(), { recursive: true });
+        await start();
+        expect(await finished()).toBe(true);
+        await expect(readdir(historyDir())).rejects.toThrow('ENOENT');
+        for (const [path, content] of Object.entries(own))
+          expect(await text(path)).toBe(content);
+      });
+
+      test('archives wait on a disk without hard links, and the rest moves', async () => {
+        await seed(place());
+        const links = jest
+          .spyOn(fsModule(), 'link')
+          .mockRejectedValue(
+            Object.assign(new Error('no links'), { code: 'ENOTSUP' }),
+          );
+        try {
+          await start();
+        } finally {
+          links.mockRestore();
+        }
+        expect(await text(join(managed('notes'), 'note.md'))).toBe('a note');
+        expect(await readdir(historyDir())).toEqual([CHAT_ID]);
+        expect(await finished()).toBe(false);
+        await start();
+        expect(await finished()).toBe(true);
+        expect(JSON.parse(await meta(copyOf()))).toEqual({ old: true });
+      });
+
+      test('a first move that stops partway is finished, beside a home already in use', async () => {
+        await put(join(home(), '.git', 'HEAD'), 'my repository');
+        const realFs = fsModule();
+        const actualRename = realFs.rename.bind(realFs);
+        const spy = jest
+          .spyOn(realFs, 'rename')
+          .mockImplementation(
+            async (...args: Parameters<typeof actualRename>) => {
+              if (args[0] === join(project(), 'workspace', 'attachments'))
+                throw new Error('EIO: stopped');
+              await actualRename(...args);
+            },
+          );
+        try {
+          await start();
+        } finally {
+          spy.mockRestore();
+        }
+        expect(await text(join(managed('notes'), 'note.md'))).toBe('a note');
+        expect(await finished()).toBe(false);
+        await start();
+        expect(await text(join(managed('attachments'), 'a.txt'))).toBe('file');
+        expect(await text(join(home(), '.git', 'HEAD'))).toBe('my repository');
+        expect(await finished()).toBe(true);
+      });
+
+      test.each([
+        ['the default project', 'default', ['default']],
+        ['a listed project', 'p1', ['projects', 'p1']],
+        ['the projects folder, with an archive', 'p1', ['projects']],
+      ])(
+        'a link in place of %s is refused at every start',
+        async (_what, id, linked) => {
+          const root = join(dataRoot, 'standalone-chat');
+          const outside = join(dataRoot, 'outside');
+          const folder =
+            id === 'default' ? project() : join(root, 'projects', id);
+          await seed(place());
+          if (id !== 'default') {
+            await mkdir(join(root, 'projects'));
+            await rename(project(), folder);
+            await put(
+              join(root, 'projects.json'),
+              JSON.stringify({ version: 1, projects: [{ id, name: id }] }),
+            );
+          }
+          await rename(join(root, ...linked), outside);
+          await symlink(outside, join(root, ...linked), 'junction');
+          const kept = [
+            '.git/HEAD',
+            'project.json',
+            'chat-tabs.json',
+            'workspace/notes/note.md',
+            `history/${CHAT_ID}/meta.json`,
+          ].map((name) => join(folder, name));
+          const before = await Promise.all(kept.map(text));
+          await start();
+          await start();
+          expect(await Promise.all(kept.map(text))).toEqual(before);
+          await expect(readdir(home())).rejects.toThrow('ENOENT');
+          expect(await finished()).toBe(false);
+        },
+      );
+
+      test('an artifact index that differs is kept, on both sides', async () => {
+        const index = getCoworkArtifactsIndexFilePath(home());
+        await put(index, '{"version":1,"items":{"home":{}}}');
+        await put(join(home(), 'artifacts-index.json'), 'my own file');
+        const old = join(project(), 'artifacts-index.json');
+        await put(old, '{"version":1,"items":{"old":{}}}');
+        await start();
+        expect(await text(index)).toContain('home');
+        expect(await text(join(home(), 'artifacts-index.json'))).toBe(
+          'my own file',
+        );
+        expect(await text(old)).toContain('old');
+      });
+
+      describe('what a move never takes or drops (row 227)', () => {
+        const oldIndex = (): string => join(project(), 'artifacts-index.json');
+        const managedIndex = (): string =>
+          getCoworkArtifactsIndexFilePath(home());
+        const denied = (): Error =>
+          Object.assign(new Error('EACCES'), { code: 'EACCES' });
+
+        const root = (): string => join(dataRoot, 'standalone-chat');
+        const listed = (): string => join(root(), 'projects', 'p1');
+        const outside = (): string => join(dataRoot, 'outside');
+        const KEPT = [
+          '.git/HEAD',
+          'project.json',
+          'chat-tabs.json',
+          'top.txt',
+          'workspace/notes/note.md',
+        ];
+        const textOf = (folder: string): Promise<string[]> =>
+          Promise.all(KEPT.map((name) => text(join(folder, name))));
+        const listProject = async (): Promise<void> => {
+          await mkdir(join(root(), 'projects'));
+          await put(join(project(), 'top.txt'), 'a file');
+          await rename(project(), listed());
+          await put(
+            join(root(), 'projects.json'),
+            JSON.stringify({
+              version: 1,
+              projects: [{ id: 'p1', name: 'p1' }],
+            }),
+          );
+        };
+        const linkProjects = async (): Promise<void> => {
+          await rename(join(root(), 'projects'), outside());
+          await symlink(outside(), join(root(), 'projects'), 'junction');
+        };
+        const unlinkProjects = async (): Promise<void> => {
+          await rm(join(root(), 'projects'));
+          await rename(outside(), join(root(), 'projects'));
+        };
+        const deny = (
+          call: 'access' | 'readdir' | 'rename' | 'rmdir' | 'unlink',
+          on: (path: unknown) => boolean,
+        ): jest.SpyInstance => {
+          const realFs = fsModule() as unknown as Record<
+            string,
+            (...args: unknown[]) => Promise<unknown>
+          >;
+          const actual = realFs[call]?.bind(realFs);
+          return jest
+            .spyOn(realFs, call)
+            .mockImplementation((...args) =>
+              on(args[0]) || !actual
+                ? Promise.reject(denied())
+                : actual(...args),
+            );
+        };
+        const expectUntouched = async (before: string[]): Promise<void> => {
+          expect(await textOf(listed())).toEqual(before);
+          await expect(readdir(home())).rejects.toThrow('ENOENT');
+          expect(getCoworkWorkspaceIdForLegacyChatProject('p1')).toBeNull();
+          expect(await finished()).toBe(false);
+        };
+        test.each([
+          ['a real parent folder', 'the last move', false],
+          ['a real parent folder', 'the listing', false],
+          ['a linked parent folder', 'the last move', true],
+          ['a linked parent folder', 'the listing', true],
+        ])(
+          'under %s, a project keeps its repository when %s fails, and a later start finishes it',
+          async (_where, what, linked) => {
+            await listProject();
+            if (linked) await linkProjects();
+            const before = await textOf(listed());
+            const spy =
+              what === 'the listing'
+                ? deny('readdir', (path) => path === listed())
+                : deny('unlink', (path) => path === join(listed(), 'top.txt'));
+            await start();
+            await start();
+            if (linked) await expectUntouched(before);
+            for (const [index, name] of KEPT.slice(0, 2).entries())
+              expect(await text(join(listed(), name))).toBe(before[index]);
+            expect(await text(join(listed(), 'top.txt'))).toBe('a file');
+            expect(await finished()).toBe(false);
+
+            spy.mockRestore();
+            if (linked) await unlinkProjects();
+            await start();
+            expect(await finished()).toBe(true);
+            expect(await text(join(home(), 'top.txt'))).toBe('a file');
+            expect(await text(join(managed('notes'), 'note.md'))).toBe(
+              'a note',
+            );
+            expect(await readdir(home())).not.toContain('.git');
+            expect((await readdir(listed())).sort()).toEqual([
+              '.git',
+              'project.json',
+            ]);
+          },
+        );
+
+        test.each([
+          ['a link to an archive', 'archive'],
+          ['a link that points nowhere', 'nowhere'],
+          ['a plain file', undefined],
+        ])(
+          'behind a linked projects folder, nothing moves with %s in the history',
+          async (_what, target) => {
+            const archive = join(dataRoot, 'moved-history', 'archive');
+            await seed(archive);
+            await listProject();
+            const entry = join(listed(), 'history', CHAT_ID);
+            await mkdir(dirname(entry));
+            if (target === undefined) await writeFile(entry, 'mine');
+            else
+              await symlink(join(dirname(archive), target), entry, 'junction');
+            await linkProjects();
+            const before = await textOf(listed());
+            await start();
+            await start();
+            await expectUntouched(before);
+            expect((await lstat(entry)).isSymbolicLink()).toBe(
+              target !== undefined,
+            );
+            expect(await meta(archive)).toBe(OLD);
+            expect(warned).toHaveBeenCalledWith(expect.any(String), {
+              legacyId: 'p1',
+              reason:
+                'A folder above the old project is a link. Put the real folder in its place.',
+            });
+          },
+        );
+
+        test('a history that is a link to nowhere waits', async () => {
+          await symlink(outside(), historyDir(), 'junction');
+          await start();
+          expect((await lstat(historyDir())).isSymbolicLink()).toBe(true);
+          expect(await finished()).toBe(false);
+          expect(warned).toHaveBeenCalledWith(expect.any(String), {
+            legacyId: 'default',
+            archives: 1,
+          });
+        });
+
+        test('nothing moves out of a folder that does not allow it', async () => {
+          await listProject();
+          const archive = join(listed(), 'history', CHAT_ID);
+          await seed(archive);
+          const before = await textOf(listed());
+          const parent = join(root(), 'projects');
+          const asked = deny('access', (path) => path === parent);
+          for (const call of ['rename', 'rmdir'] as const)
+            deny(call, (path) => path === listed());
+          await start();
+          await start();
+          await expectUntouched(before);
+          expect(await meta(archive)).toBe(OLD);
+          expect(asked).toHaveBeenCalledWith(
+            parent,
+            fsConstants.W_OK | fsConstants.X_OK,
+          );
+          expect(warned).toHaveBeenCalledWith(expect.any(String), {
+            legacyId: 'p1',
+            reason: 'The folder above the old project does not allow changes.',
+          });
+        });
+
+        test('an empty old folder that cannot be removed holds nothing up', async () => {
+          await listProject();
+          for (const name of ['.git', 'project.json'])
+            await rm(join(listed(), name), { recursive: true });
+          deny('rmdir', (path) => path === listed());
+          await start();
+          expect(await readdir(listed())).toEqual([]);
+          expect(await text(join(home(), 'top.txt'))).toBe('a file');
+          expect(await finished()).toBe(true);
+        });
+
+        test('a plain file in place of a project is not called a link', async () => {
+          await rm(project(), { recursive: true });
+          await writeFile(project(), 'mine');
+          await start();
+          expect(await text(project())).toBe('mine');
+          expect(await finished()).toBe(false);
+          expect(warned).toHaveBeenCalledWith(expect.any(String), {
+            legacyId: 'default',
+            reason:
+              'The old project folder is not a folder. Put the real folder in its place.',
+          });
+        });
+
+        const tab = (id: string, ...replies: string[]): object => ({
+          id,
+          title: id,
+          messages: replies.map((reply) => ({ id: reply, blocks: [reply] })),
+        });
+        const putTabs = (path: string, ...tabsOf: object[]): Promise<void> =>
+          put(
+            path,
+            JSON.stringify({ version: 1, activeTabId: 't', tabs: tabsOf }),
+          );
+        const homeTabs = (): string =>
+          getWorkspaceChatTabsFilePath(ws.id, 'home');
+
+        test.each([
+          ['came with the artifacts', 'derived', false],
+          ['was in the home before', 'derived', true],
+          ['was in the home before, to the repository', '.git', true],
+        ])(
+          'nothing is moved through a link that %s',
+          async (_what, target, inHome) => {
+            await put(join(project(), 'derived', 'x'), 'x');
+            const only = join(project(), 'personal', 'record');
+            await put(only, 'the only copy');
+            const at = inHome
+              ? join(home(), 'personal')
+              : join(project(), 'workspace', 'artifacts', 'personal');
+            await mkdir(dirname(at), { recursive: true });
+            await symlink(join(project(), target), at, 'junction');
+            await start();
+            await start();
+            const arrived = join(home(), 'personal', 'record');
+            const kept = await text(only).catch(() => text(arrived));
+            expect(kept).toBe('the only copy');
+            expect(await readdir(join(project(), target))).not.toContain(
+              'record',
+            );
+          },
+        );
+
+        test.each([
+          ['the home', (): string => home()],
+          ['the chats folder', (): string => dirname(homeTabs())],
+        ])('%s being a link is refused', async (_what, folder) => {
+          await mkdir(outside(), { recursive: true });
+          await mkdir(dirname(folder()), { recursive: true });
+          await rm(folder(), { recursive: true, force: true });
+          await symlink(outside(), folder(), 'junction');
+          await start();
+          expect(await readdir(outside())).toEqual([]);
+          expect(await finished()).toBe(false);
+          expect(warned).toHaveBeenCalledWith(expect.any(String), {
+            legacyId: 'default',
+            reason: 'A folder in the workspace is a link or no folder.',
+          });
+        });
+
+        test('an archive that is a link is counted as waiting', async () => {
+          await mkdir(historyDir(), { recursive: true });
+          await symlink(outside(), place(), 'junction');
+          await start();
+          expect((await lstat(place())).isSymbolicLink()).toBe(true);
+          expect(await finished()).toBe(false);
+          expect(warned).toHaveBeenCalledWith(expect.any(String), {
+            legacyId: 'default',
+            archives: 1,
+          });
+        });
+
+        test('old chats stay when the home gets newer storage before they are in place', async () => {
+          const manifest = join(ws.root, 'chat-storage-manifests', 'home.json');
+          const realFs = fsModule();
+          const actualRename = realFs.rename.bind(realFs);
+          const spy = jest
+            .spyOn(realFs, 'rename')
+            .mockImplementation(
+              async (...args: Parameters<typeof actualRename>) => {
+                if (args[1] === homeTabs())
+                  await put(
+                    manifest,
+                    JSON.stringify({
+                      version: 2,
+                      scopeId: 'home',
+                      migrationId: '4b0f6a52-3d0c-4d53-9a35-6f0a3a1c7e11',
+                      sourceRevision: 0,
+                      sourceDigest: 'a'.repeat(64),
+                      cleanupComplete: true,
+                    }),
+                  );
+                await actualRename(...args);
+              },
+            );
+          try {
+            await start();
+          } finally {
+            spy.mockRestore();
+          }
+          expect(await text(tabs())).toContain('"t"');
+          expect(await finished()).toBe(false);
+        });
+
+        test('a chat both sides have in another version stays on both sides', async () => {
+          await putTabs(homeTabs(), tab('t', 'm1'));
+          await putTabs(tabs(), tab('t', 'm1', 'the only reply'));
+          await start();
+          await start();
+          expect(await text(tabs())).toContain('the only reply');
+          expect(await text(homeTabs())).not.toContain('the only reply');
+          expect(await text(join(project(), '.git', 'HEAD'))).toBe(
+            'old repository',
+          );
+          expect(await finished()).toBe(false);
+          expect(warned).toHaveBeenCalledWith(expect.any(String), {
+            legacyId: 'default',
+            reason: 'The workspace has another version of an old chat.',
+          });
+        });
+
+        test('a chat the workspace holds in full is not doubled', async () => {
+          await putTabs(homeTabs(), tab('t', 'm1', 'm2'), tab('own', 'x'));
+          await putTabs(tabs(), tab('t', 'm1'), tab('new', 'y'));
+          await start();
+          expect(await finished()).toBe(true);
+          expect(JSON.parse(await text(homeTabs()))).toEqual({
+            version: 1,
+            activeTabId: 't',
+            tabs: [tab('t', 'm1', 'm2'), tab('own', 'x'), tab('new', 'y')],
+          });
+        });
+
+        test('a damaged chats file of the workspace is not replaced', async () => {
+          await put(homeTabs(), '{"tabs":[');
+          await start();
+          expect(await text(homeTabs())).toBe('{"tabs":[');
+          expect(await text(tabs())).toContain('"t"');
+          expect(await finished()).toBe(false);
+        });
+
+        test('the mapping is stored before the old folder goes', async () => {
+          for (const name of ['.git', 'project.json'])
+            await rm(join(project(), name), { recursive: true });
+          const spy = jest
+            .spyOn(CoworkMigrationMap, 'writeCoworkMigrationMap')
+            .mockRejectedValue(new Error('EIO'));
+          await expect(start()).rejects.toThrow('EIO');
+          expect(await readdir(project())).toEqual([]);
+          spy.mockRestore();
+          await start();
+          expect(getCoworkWorkspaceIdForLegacyChatProject('default')).toBe(
+            ws.id,
+          );
+          await expect(readdir(project())).rejects.toThrow('ENOENT');
+          expect(await finished()).toBe(true);
+        });
+
+        const linkTest = process.platform === 'win32' ? test.skip : test;
+        linkTest(
+          "the old artifact index stays when the home's is a link to it",
+          async () => {
+            await put(oldIndex(), '{"version":1,"items":{"a":{}}}');
+            await mkdir(dirname(managedIndex()), { recursive: true });
+            await symlink(oldIndex(), managedIndex());
+            await start();
+            expect(await text(managedIndex())).toContain('"a"');
+            expect(await text(oldIndex())).toContain('"a"');
+          },
+        );
+
+        test('the old artifact index stays byte for byte beside another one', async () => {
+          const index = (byte: number): Buffer =>
+            Buffer.concat([
+              Buffer.from('{"version":1,"x":"'),
+              Buffer.from([byte]),
+              Buffer.from('"}'),
+            ]);
+          await put(oldIndex(), '');
+          await put(managedIndex(), '');
+          await writeFile(oldIndex(), index(0x80));
+          await writeFile(managedIndex(), index(0x81));
+          await start();
+          expect(await readFile(oldIndex())).toEqual(index(0x80));
+          expect(await readFile(managedIndex())).toEqual(index(0x81));
+          expect(await readdir(home())).not.toContain('artifacts-index.json');
+          expect(await finished()).toBe(true);
+        });
+
+        test('an artifact index that cannot be read holds nothing up', async () => {
+          await put(oldIndex(), 'old');
+          await put(managedIndex(), 'managed');
+          const realFs = fsModule();
+          const actualRead = realFs.readFile.bind(realFs);
+          const unreadable = jest
+            .spyOn(realFs, 'readFile')
+            .mockImplementation((...args: Parameters<typeof actualRead>) =>
+              args[0] === oldIndex() || args[0] === managedIndex()
+                ? Promise.reject(denied())
+                : actualRead(...args),
+            );
+          try {
+            await start();
+          } finally {
+            unreadable.mockRestore();
+          }
+          expect(await finished()).toBe(true);
+          expect(await text(join(managed('notes'), 'note.md'))).toBe('a note');
+          expect(await text(oldIndex())).toBe('old');
+          expect(await text(managedIndex())).toBe('managed');
+        });
+      });
+
+      test("the home's own artifact index is kept when the old folder is gone", async () => {
+        await put(
+          join(dataRoot, 'standalone-chat', 'projects.json'),
+          JSON.stringify({ version: 1, projects: [{ id: 'p1', name: 'p1' }] }),
+        );
+        await rm(project(), { recursive: true });
+        await put(getCoworkArtifactsIndexFilePath(home()), '{"version":1}');
+        await put(join(home(), 'artifacts-index.json'), 'my own file');
+        await start();
+        expect(await text(join(home(), 'artifacts-index.json'))).toBe(
+          'my own file',
+        );
+      });
+
+      const posixTest = process.platform === 'win32' ? test.skip : test;
+      posixTest('a new home is as private as the old folder', async () => {
+        await chmod(project(), 0o700);
+        await start();
+        expect((await stat(home())).mode & 0o777).toBe(0o700);
+      });
+
+      test('nothing moves when core-daemon is refused as the chat writer', async () => {
+        await seed(place());
+        const before = await text(tabs());
+        const refuse = (): Promise<never> =>
+          Promise.reject(
+            new CanopyClientError({
+              kind: 'unavailable',
+              message: 'The daemon chat host is not running.',
+              details: { reason: 'peer_chat_writer' },
+              retry: {
+                kind: 'after_refresh',
+                resource: 'core.runtime.manifest.get',
+              },
+            }),
+          );
+        jest.mocked(DaemonAccess.getElectronDaemonConnections).mockReturnValue({
+          get: jest.fn().mockResolvedValue({
+            client: { instruction: refuse, query: refuse },
+          }),
+        } as unknown as ReturnType<
+          typeof DaemonAccess.getElectronDaemonConnections
+        >);
+        await start();
+        expect(await text(tabs())).toBe(before);
+        expect(await meta(place())).toBe(OLD);
+        expect(await text(join(project(), '.git', 'HEAD'))).toBe(
+          'old repository',
+        );
+        await expect(readdir(home())).rejects.toThrow('ENOENT');
+        expect(getCoworkWorkspaceIdForLegacyChatProject('default')).toBeNull();
+        expect(await finished()).toBe(false);
+      });
+
+      test('tabs that change while they are read are neither replaced nor removed', async () => {
+        const homeTabs = getWorkspaceChatTabsFilePath(ws.id, 'home');
+        const realFs = fsModule();
+        const actualWrite = realFs.writeFile.bind(realFs);
+        let wrote = false;
+        const spy = jest
+          .spyOn(realFs, 'writeFile')
+          .mockImplementation(
+            async (...args: Parameters<typeof actualWrite>) => {
+              await actualWrite(...args);
+              if (
+                !wrote &&
+                typeof args[0] === 'string' &&
+                args[0].startsWith(homeTabs)
+              ) {
+                wrote = true;
+                await actualWrite(homeTabs, 'written meanwhile');
+              }
+            },
+          );
+        try {
+          await start();
+        } finally {
+          spy.mockRestore();
+        }
+        expect(wrote).toBe(true);
+        expect(await text(homeTabs)).toBe('written meanwhile');
+        expect(await text(tabs())).toContain('"t"');
+        expect(await finished()).toBe(false);
+      });
+    });
+  });
+
+  test('a Cowork home is still made when core-daemon is refused as the chat writer, and other failures still fail (CAN-9908)', async () => {
+    const ws = workspace('cowork');
+    const answer = (
+      payload: ConstructorParameters<typeof CanopyClientError>[0],
+    ): void => {
+      jest.mocked(DaemonAccess.getElectronDaemonConnections).mockReturnValue({
+        get: jest.fn().mockResolvedValue({
+          client: {
+            instruction: () => Promise.reject(new CanopyClientError(payload)),
+            query: () => Promise.reject(new CanopyClientError(payload)),
+          },
+        }),
+      } as unknown as ReturnType<
+        typeof DaemonAccess.getElectronDaemonConnections
+      >);
+    };
+    answer({
+      kind: 'failed_precondition',
+      code: 'core.chat.history.writeFailed',
+      message: 'Archived chat history could not be updated.',
+      retry: { kind: 'never' },
+    });
+    await expect(ensureCoworkHomeScaffold(ws.id)).rejects.toMatchObject({
+      payload: { code: 'core.chat.history.writeFailed' },
+    });
+    answer({
+      kind: 'unavailable',
+      message: 'The daemon chat host is not running.',
+      details: { reason: 'peer_chat_writer' },
+      retry: { kind: 'after_refresh', resource: 'core.runtime.manifest.get' },
+    });
+    await expect(ensureCoworkHomeScaffold(ws.id)).resolves.toBeUndefined();
+    expect(await readdir(join(ws.root, 'home'))).toContain('CLAUDE.md');
+  });
+
+  test('legacy history refuses an unproven reader, a wrong scope and linked storage', async () => {
+    const ws = workspace('cowork');
+    const workspaceId = ws.id;
+    const scope = { workspaceId, worktreeId: 'home' };
+    const daemon = historyDaemonForGolden(dataRoot);
+    await expect(
+      daemon.untrustedQuery('core.chat.history.records.page', {
+        scope,
+        view: 'ids',
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+    await expect(
+      daemon.query('core.chat.history.records.page', {
+        scope: { ...scope, worktreeId: 'wrong' },
+        view: 'ids',
+      }),
+    ).rejects.toMatchObject({ payload: { kind: 'permission_denied' } });
+    await mkdir(ws.root, { recursive: true });
+    const outside = join(ws.root, 'unrelated');
+    await mkdir(outside);
+    await symlink(outside, join(ws.root, 'chat-history'), 'junction');
+    await expect(
+      scaffoldChatHistoryOnDaemon({ workspaceId }),
+    ).rejects.toThrow();
+    await expect(historyMayHoldSharedRun(workspaceId)).resolves.toBe(true);
+    await expect(
+      HistoryIndex.listHistoryChatIds(workspaceId),
+    ).rejects.toThrow();
+    expect(await readdir(outside)).toEqual([]);
+  });
+
+  test('legacy history continues a full page and distinguishes corrupt metadata from absence', async () => {
+    await mkdir(dataRoot, { recursive: true });
+    const ws = workspace('cowork');
+    await scaffoldChatHistoryOnDaemon({ workspaceId: ws.id });
+    const ids = Array.from(
+      { length: 65 },
+      (_, i) => 'id-' + String(i).padStart(2, '0'),
+    );
+    for (const id of ids) await mkdir(join(ws.root, 'chat-history', id));
+    await writeFile(join(ws.root, 'chat-history', 'id-64', 'meta.json'), '{');
+    expect(await HistoryIndex.listHistoryChatIds(ws.id)).toEqual(ids);
+    expect(
+      await collectHistory(historyRecords(ws.id, 'metadata', 'id-64')),
+    ).toEqual([{ chatId: 'id-64', unreadable: true }]);
+    expect(
+      await collectHistory(historyRecords(ws.id, 'metadata', 'id-63')),
+    ).toEqual([{ chatId: 'id-63' }]);
+  });
+
   test('whole-project transfer keeps chat history but not account-bound verification links', async () => {
     const ws = workspace('cowork');
     const chatId = 'chat-one';
@@ -1328,8 +2777,6 @@ describe('bundle export and import', () => {
         destinationPath: destination,
       }),
     );
-    // Check all files: inactive log segments and migration backups are
-    // invisible to transcript reads, but still disclose an account link.
     async function expectPortableFiles(root: string): Promise<void> {
       const leaks: string[] = [];
       let keptEvidence = false;
@@ -1354,11 +2801,22 @@ describe('bundle export and import', () => {
         ?.messages.map((message) => message.blocks),
     ).toEqual(expectedBlocks);
 
+    async function storedTranscript(
+      projectId: string,
+    ): Promise<PersistedChatTab['messages'] | undefined> {
+      if (!bundleRepository) throw new Error('No daemon repository');
+      const state = await bundleRepository.getState(
+        { projectId, worktreeId: scope },
+        { chatIds: [chatId], fullTranscript: true },
+        { initializeIfMissing: false },
+      );
+      return state.tabsFile.tabs.find((entry) => entry.id === chatId)?.messages;
+    }
     async function transcripts(
       projectId: string,
     ): Promise<Array<PersistedChatTab['messages'] | undefined>> {
       return [
-        await readChatTranscript(projectId, scope, chatId),
+        await storedTranscript(projectId),
         (
           await readArchiveSnapshot(projectId, historyId, {
             chatIds: [historyId],
@@ -1387,7 +2845,6 @@ describe('bundle export and import', () => {
     }
     await checkImported(exportedPath);
 
-    // An older exporter copied both transcript stores without a projection.
     const older = join(destination, 'older-export');
     await mkdir(older);
     await cp(
@@ -1507,13 +2964,9 @@ describe('bundle export and import', () => {
     );
   });
 
-  // CAN-6995 (ruling 2a-1): the daemon's portable filter strips the union of
-  // develop's filter and #14172's (head bdf3bf8a462): every input either
-  // strips, the core-runtime filter strips too.
   test('the core-runtime portable filter strips the union of both filters', async () => {
     const url = 'https://accounts.google.com/v3/signin/continue?plt=fixture';
     const root = await mkdtemp(join(dataRoot, '..', 'filter-parity-'));
-    // `pr14172`: what #14172's chatEvidenceHasHostData returns for the input.
     const evidence: Array<{ name: string; text: string; pr14172: boolean }> = [
       {
         name: 'verification.json',
@@ -1564,7 +3017,6 @@ describe('bundle export and import', () => {
       ]);
       expect([name, await keepPortableEvidence(path)]).toEqual([name, !union]);
     }
-    // Messages: develop's projection, unchanged (#14172 does not change it).
     const verify = {
       id: 'verify',
       role: 'system' as const,
@@ -1584,20 +3036,29 @@ describe('bundle export and import', () => {
       timestamp: 2,
       blocks: [{ type: 'text' as const, text: 'Hello.' }],
     };
-    for (const message of [verify, plain])
-      expect(coreRuntimePortableChatMessage(message)).toEqual(
-        developPortableChatMessage(message),
-      );
+    expect(coreRuntimePortableChatMessage(verify)).toEqual({
+      ...verify,
+      blocks: [
+        {
+          type: 'text',
+          text: 'Verify your account.',
+          antigravityVerification: {},
+        },
+        { type: 'text', text: 'Plain text.' },
+      ],
+    });
+    expect(coreRuntimePortableChatMessage(plain)).toEqual(plain);
     expect(
       JSON.stringify(coreRuntimePortableChatMessage(verify)),
     ).not.toContain(url);
-    // Indexes: #14172's omitBoundAgentInputs strips host-bound inputs.
     const tab = {
       id: 'chat',
       title: 'Chat',
       createdAt: T0,
       messages: [],
       agentContextWindowChatId: 'window-chat',
+      remoteTurnLatch: 'remote-input',
+      remoteTurnPendingBind: { turnId: 'turn', inputId: 'input' },
       inputDelivery: {
         rows: [{ id: 'bound', agentWindowBinding: 'w' }, { id: 'free' }],
       },
@@ -1623,11 +3084,1174 @@ describe('bundle export and import', () => {
       indexes.archive.archived[0].tab,
     ]) {
       expect(projected).not.toHaveProperty('agentContextWindowChatId');
+      expect(projected).not.toHaveProperty('remoteTurnPendingBind');
+      expect(projected.remoteTurnLatch).toBe('remote-input');
       expect(projected.inputDelivery.rows).toEqual([{ id: 'free' }]);
     }
     expect(indexes.live.runtimeByChatId.chat.queuedMessages).toEqual([
       { id: 'q-free', request: {} },
     ]);
+  });
+
+  test('the daemon staging area is cleaned on success, on failure and at start', async () => {
+    const staging = join(dataRoot, 'chat-bundle-staging');
+    async function stagedFolders(): Promise<string[]> {
+      return readdir(staging).catch((): string[] => []);
+    }
+    const ws = workspace('cowork');
+    await seed(ws, bytes([{ id: 'a', createdAt: T0 }]));
+    await writeFile(
+      join(ws.root, 'workspace.json'),
+      JSON.stringify({ version: 1, type: 'cowork', repos: [] }),
+    );
+    const historyDir = join(ws.root, 'chat-history', 'archived');
+    await mkdir(historyDir, { recursive: true });
+    await writeFile(
+      join(historyDir, 'conversation.json'),
+      JSON.stringify({
+        version: 1,
+        projectId: ws.id,
+        chatId: 'archived',
+        archivedAt: T1,
+        tab: { id: 'archived', title: 'Archived', createdAt: T0, messages: [] },
+      }),
+    );
+    const destination = await mkdtemp(join(dataRoot, '..', 'staging-export-'));
+    const { exportedPath } = z.object({ exportedPath: z.string() }).parse(
+      await exportProject(undefined, {
+        projectId: ws.id,
+        destinationPath: destination,
+      }),
+    );
+    expect(await stagedFolders()).toEqual([]);
+    await importProject(undefined, { sourcePath: exportedPath });
+    expect(await stagedFolders()).toEqual([]);
+
+    await writeFile(
+      join(exportedPath, 'chat-history', 'archived', 'conversation.json'),
+      '{}',
+    );
+    await rm(
+      join(exportedPath, 'chat-history', 'archived', 'chat-storage-v2'),
+      { recursive: true, force: true },
+    );
+    await rm(
+      join(exportedPath, 'chat-history', 'archived', 'chat-storage-manifests'),
+      { recursive: true, force: true },
+    );
+    await expect(
+      importProject(undefined, { sourcePath: exportedPath }),
+    ).rejects.toThrow(/Invalid standalone archive snapshot: archived/);
+    expect(await stagedFolders()).toEqual([]);
+
+    const orphan = join(staging, randomUUID());
+    await mkdir(join(orphan, 'portable'), { recursive: true });
+    await writeFile(join(orphan, 'bundle.json'), '{}');
+    const restarted = createDaemonChatBundleModule({
+      dataRoot,
+      getRepository: () => undefined,
+    });
+    const daemon = createCanopyDispatcher({
+      profile: 'core',
+      definitions: restarted.definitions,
+      handlers: restarted.handlers,
+    });
+    await daemon.instruction(
+      'core.chat.bundle.discard',
+      { stagingId: randomUUID() },
+      {
+        caller: {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-main:chat-lifecycle',
+          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+          interfaceKind: 'desktop',
+          grants: ['core.chat.write'],
+          dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
+        },
+        metadata: { idempotencyKey: randomUUID() },
+      },
+    );
+    expect(await stagedFolders()).toEqual([]);
+  });
+
+  async function legacyBundle(chatIds: readonly string[]): Promise<string> {
+    await mkdir(dataRoot, { recursive: true });
+    const source = await mkdtemp(join(dataRoot, '..', 'legacy-bundle-'));
+    const tabs: PersistedChatTab[] = chatIds.map((id) => ({
+      id,
+      title: `Chat ${id}`,
+      createdAt: T0,
+      messages: [
+        {
+          id: `${id}-message`,
+          role: 'user',
+          timestamp: 1,
+          blocks: [{ type: 'text', text: `About ${id}` }],
+        },
+      ],
+    }));
+    await writeFile(
+      join(source, 'chat-tabs.json'),
+      JSON.stringify({
+        version: 1,
+        activeTabId: chatIds[0] ?? '',
+        tabs,
+      } satisfies ChatTabsFile),
+    );
+    return source;
+  }
+
+  test("a legacy bundle's flat home chats become Work Entries in daemon storage before the import succeeds (CAN-6995 push 5)", async () => {
+    const source = await legacyBundle(['first', 'second']);
+    const { project } = z
+      .object({ project: z.object({ id: z.string() }) })
+      .parse(await importProject(undefined, { sourcePath: source }));
+    const repository = bundleRepository;
+    if (!repository) throw new Error('No scripted daemon repository.');
+    expect((await listWorkEntryIds(project.id)).sort()).toEqual([
+      'first',
+      'second',
+    ]);
+    for (const id of ['first', 'second']) {
+      const { tabsFile } = await repository.getState(
+        { projectId: project.id, worktreeId: id },
+        { chatIds: [id], fullTranscript: true },
+        { initializeIfMissing: false },
+      );
+      expect(tabsFile.tabs.map((tab) => tab.id)).toEqual([id]);
+      expect(tabsFile.activeTabId).toBe(id);
+      expect(tabsFile.tabs[0]?.messages.map((message) => message.id)).toEqual([
+        `${id}-message`,
+      ]);
+    }
+    const home = await repository.getState({
+      projectId: project.id,
+      worktreeId: COWORK_HOME_WORKTREE_ID,
+    });
+    expect(home.tabsFile.tabs).toEqual([]);
+  });
+
+  test('an install whose outcome is unknown keeps its staging, and a discard waits for that install (CAN-6995 push 5)', async () => {
+    const staging = join(dataRoot, 'chat-bundle-staging');
+    const stagedFolders = (): Promise<string[]> =>
+      readdir(staging).catch((): string[] => []);
+    const scripted = bundleClient;
+    const repository = bundleRepository;
+    if (!scripted || !repository) throw new Error('No scripted daemon.');
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const importScope = repository.importScope.bind(repository);
+    jest
+      .spyOn(repository, 'importScope')
+      .mockImplementation(async (...args) => {
+        await held;
+        return importScope(...args);
+      });
+    const sent: string[] = [];
+    let installing: Promise<unknown> | undefined;
+    jest.mocked(DaemonAccess.getElectronDaemonConnections).mockReturnValue({
+      get: jest.fn().mockResolvedValue({
+        client: {
+          query: scripted.query,
+          instruction: (
+            operation: string,
+            params: unknown,
+            options?: { metadata?: { idempotencyKey?: string } },
+          ): Promise<unknown> => {
+            sent.push(operation);
+            if (operation !== 'core.chat.bundle.install')
+              return scripted.instruction(operation, params, options);
+            installing = scripted.instruction(operation, params, options);
+            return Promise.reject(new CanopyOutcomeUnknownError());
+          },
+        },
+      }),
+    } as unknown as ReturnType<
+      typeof DaemonAccess.getElectronDaemonConnections
+    >);
+
+    const source = await legacyBundle(['only']);
+    await expect(
+      importProject(undefined, { sourcePath: source }),
+    ).rejects.toBeInstanceOf(CanopyOutcomeUnknownError);
+    expect(sent).toEqual([
+      'core.chat.bundle.prepare',
+      'core.chat.history.scaffold',
+      'core.chat.bundle.install',
+    ]);
+    const [stagingId] = await stagedFolders();
+    expect(stagingId).toBeDefined();
+
+    let discarded = false;
+    const discard = scripted
+      .instruction('core.chat.bundle.discard', { stagingId })
+      .then((result) => {
+        discarded = true;
+        return result;
+      });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(discarded).toBe(false);
+    expect(await stagedFolders()).toEqual([stagingId]);
+    release();
+    await expect(installing).resolves.toMatchObject({
+      workEntries: [{ id: 'only', createdAt: T0 }],
+    });
+    await expect(discard).resolves.toEqual({ discarded: true });
+    expect(await stagedFolders()).toEqual([]);
+  });
+
+  async function stagedLegacy(chatIds: readonly string[]): Promise<{
+    stagingId: string;
+    workspaceId: string;
+  }> {
+    const scripted = bundleClient;
+    if (!scripted) throw new Error('No scripted daemon.');
+    const source = await legacyBundle(chatIds);
+    const { stagingId } = z.object({ stagingId: z.string() }).parse(
+      await scripted.instruction('core.chat.bundle.prepare', {
+        sourcePath: source,
+        layout: 'legacy',
+        storageClosure: false,
+      }),
+    );
+    const { id: workspaceId } = await createCoworkWorkspace('Staged', T0);
+    return { stagingId, workspaceId };
+  }
+
+  function holdImports(): {
+    release: () => void;
+    calls: () => number;
+  } {
+    const repository = bundleRepository;
+    if (!repository) throw new Error('No scripted daemon repository.');
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const importScope = repository.importScope.bind(repository);
+    const spy = jest
+      .spyOn(repository, 'importScope')
+      .mockImplementation(async (...args) => {
+        await held;
+        return importScope(...args);
+      });
+    return { release, calls: () => spy.mock.calls.length };
+  }
+
+  test('an install and a discard of one staging started together run one after the other (CAN-6995 push 6, S3b)', async () => {
+    const scripted = bundleClient;
+    if (!scripted) throw new Error('No scripted daemon.');
+    const staging = join(dataRoot, 'chat-bundle-staging');
+    const { stagingId, workspaceId } = await stagedLegacy(['only']);
+    const { release } = holdImports();
+    const install = scripted.instruction('core.chat.bundle.install', {
+      stagingId,
+      workspaceId,
+    });
+    const discard = scripted.instruction('core.chat.bundle.discard', {
+      stagingId,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await readdir(staging)).toContain(stagingId);
+    release();
+    await expect(install).resolves.toMatchObject({
+      workEntries: [{ id: 'only', createdAt: T0 }],
+    });
+    await expect(discard).resolves.toEqual({ discarded: true });
+    expect(await readdir(staging)).not.toContain(stagingId);
+  });
+
+  test('two installs of one staging started together import it once (CAN-6995 push 6, S3b)', async () => {
+    const scripted = bundleClient;
+    if (!scripted) throw new Error('No scripted daemon.');
+    const { stagingId, workspaceId } = await stagedLegacy(['only']);
+    const { release, calls } = holdImports();
+    const first = scripted.instruction('core.chat.bundle.install', {
+      stagingId,
+      workspaceId,
+    });
+    const second = scripted.instruction('core.chat.bundle.install', {
+      stagingId,
+      workspaceId,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    release();
+    await expect(first).resolves.toMatchObject({
+      workEntries: [{ id: 'only', createdAt: T0 }],
+    });
+    await expect(second).rejects.toMatchObject({
+      payload: { code: 'core.chat.bundle.stagingNotFound' },
+    });
+    expect(calls()).toBe(1);
+  });
+
+  test('a lost install reply still leaves the split chats their Work Entry rows (CAN-6995 push 6, S4)', async () => {
+    const scripted = bundleClient;
+    if (!scripted) throw new Error('No scripted daemon.');
+    let workspaceId: string | undefined;
+    jest.mocked(DaemonAccess.getElectronDaemonConnections).mockReturnValue({
+      get: jest.fn().mockResolvedValue({
+        client: {
+          query: scripted.query,
+          instruction: async (
+            operation: string,
+            params: unknown,
+            options?: { metadata?: { idempotencyKey?: string } },
+          ): Promise<unknown> => {
+            if (operation !== 'core.chat.bundle.install')
+              return scripted.instruction(operation, params, options);
+            workspaceId = z
+              .object({ workspaceId: z.string() })
+              .parse(params).workspaceId;
+            await scripted.instruction(operation, params, options);
+            throw new CanopyOutcomeUnknownError();
+          },
+        },
+      }),
+    } as unknown as ReturnType<
+      typeof DaemonAccess.getElectronDaemonConnections
+    >);
+    const source = await legacyBundle(['first', 'second']);
+    await expect(
+      importProject(undefined, { sourcePath: source }),
+    ).rejects.toBeInstanceOf(CanopyOutcomeUnknownError);
+    if (!workspaceId) throw new Error('The install never reached the daemon.');
+    expect((await listWorkEntryIds(workspaceId)).sort()).toEqual([
+      'first',
+      'second',
+    ]);
+  });
+
+  test("a split legacy bundle's scopes keep only their own chats' metadata, so later writes succeed (CAN-6995 push 6, M2)", async () => {
+    await mkdir(dataRoot, { recursive: true });
+    const source = await mkdtemp(join(dataRoot, '..', 'legacy-bundle-'));
+    const tab = (id: string): PersistedChatTab => ({
+      id,
+      title: `Chat ${id}`,
+      createdAt: T0,
+      messages: [
+        {
+          id: `${id}-message`,
+          role: 'user',
+          timestamp: 1,
+          blocks: [{ type: 'text', text: `About ${id}` }],
+        },
+      ],
+    });
+    await writeFile(
+      join(source, 'chat-tabs.json'),
+      JSON.stringify({
+        version: 1,
+        activeTabId: 'second',
+        lastActiveEditableChatId: 'second',
+        tabs: [tab('first'), tab('second')],
+        pendingQuestions: [
+          {
+            requestId: 'question-first',
+            chatId: 'first',
+            questions: [{ question: 'Which?', options: ['A', 'B'] }],
+          },
+        ],
+      } satisfies ChatTabsFile),
+    );
+    const { project } = z
+      .object({ project: z.object({ id: z.string() }) })
+      .parse(await importProject(undefined, { sourcePath: source }));
+    const repository = bundleRepository;
+    if (!repository) throw new Error('No scripted daemon repository.');
+    for (const id of ['first', 'second']) {
+      const scope = { projectId: project.id, worktreeId: id };
+      const { tabsFile } = await repository.getState(scope);
+      expect(tabsFile.activeTabId).toBe(id);
+      expect(tabsFile.lastActiveEditableChatId ?? id).toBe(id);
+      expect(
+        (tabsFile.pendingQuestions ?? []).map((question) => question.chatId),
+      ).toEqual(id === 'first' ? ['first'] : []);
+      await repository.transact(
+        scope,
+        [
+          {
+            type: 'message.upserted',
+            chatId: id,
+            message: {
+              id: `${id}-later`,
+              role: 'user',
+              timestamp: 2,
+              blocks: [{ type: 'text', text: 'Later' }],
+            },
+          },
+        ],
+        { source: 'migration' },
+      );
+    }
+  });
+
+  test("a bundle's founding home chat joins its entry when the staged entry scope doesn't hold it (CAN-6995 push 6, M3)", async () => {
+    const scripted = bundleClient;
+    const repository = bundleRepository;
+    if (!scripted || !repository) throw new Error('No scripted daemon.');
+    await mkdir(dataRoot, { recursive: true });
+    const source = await mkdtemp(join(dataRoot, '..', 'mixed-bundle-'));
+    const tab = (id: string): PersistedChatTab => ({
+      id,
+      title: `Chat ${id}`,
+      createdAt: T0,
+      messages: [
+        {
+          id: `${id}-message`,
+          role: 'user',
+          timestamp: 1,
+          blocks: [{ type: 'text', text: `About ${id}` }],
+        },
+      ],
+    });
+    const file = (tabs: PersistedChatTab[]): string =>
+      JSON.stringify({
+        version: 1,
+        activeTabId: tabs[0]?.id ?? '',
+        tabs,
+      } satisfies ChatTabsFile);
+    await mkdir(join(source, 'chats'));
+    await writeFile(
+      join(source, 'chats', 'home.json'),
+      file([tab('alpha'), tab('gamma')]),
+    );
+    await writeFile(join(source, 'chats', 'alpha.json'), file([tab('beta')]));
+    await writeFile(join(source, 'chats', 'gamma.json'), file([]));
+    const { stagingId } = z.object({ stagingId: z.string() }).parse(
+      await scripted.instruction('core.chat.bundle.prepare', {
+        sourcePath: source,
+        layout: 'bundle',
+        storageClosure: false,
+      }),
+    );
+    const { id: workspaceId } = await createCoworkWorkspace('Mixed', T0);
+    await scripted.instruction('core.chat.bundle.install', {
+      stagingId,
+      workspaceId,
+    });
+    const ids = async (worktreeId: string): Promise<string[]> =>
+      (
+        await repository.getState({ projectId: workspaceId, worktreeId })
+      ).tabsFile.tabs
+        .map(({ id }) => id)
+        .sort();
+    expect(await ids('alpha')).toEqual(['alpha', 'beta']);
+    expect(await ids('gamma')).toEqual(['gamma']);
+  });
+
+  test('a failure after a committed install keeps the split Work Entry rows (CAN-6995 push 7, S4)', async () => {
+    jest
+      .spyOn(HistoryIndex, 'rebuildHistoryIndex')
+      .mockRejectedValueOnce(new Error('history index unwritable'));
+    const repository = bundleRepository;
+    if (!repository) throw new Error('No scripted daemon repository.');
+    const installs: string[] = [];
+    const importScope = repository.importScope.bind(repository);
+    jest
+      .spyOn(repository, 'importScope')
+      .mockImplementation(async (scope, ...rest) => {
+        installs.push(scope.projectId);
+        return importScope(scope, ...rest);
+      });
+    const source = await legacyBundle(['first', 'second']);
+    await expect(
+      importProject(undefined, { sourcePath: source }),
+    ).rejects.toThrow('history index unwritable');
+    const [workspaceId] = installs;
+    if (!workspaceId) throw new Error('The install never committed.');
+    expect((await listWorkEntryIds(workspaceId)).sort()).toEqual([
+      'first',
+      'second',
+    ]);
+  });
+
+  test('a partially committed install keeps exactly the rows of the scopes it committed (CAN-6995 push 7, S4)', async () => {
+    const repository = bundleRepository;
+    if (!repository) throw new Error('No scripted daemon repository.');
+    let workspaceId: string | undefined;
+    const importScope = repository.importScope.bind(repository);
+    jest
+      .spyOn(repository, 'importScope')
+      .mockImplementation(async (scope, ...rest) => {
+        workspaceId = scope.projectId;
+        if (scope.worktreeId === 'second')
+          throw new Error('disk full on the second entry');
+        return importScope(scope, ...rest);
+      });
+    const source = await legacyBundle(['first', 'second']);
+    await expect(
+      importProject(undefined, { sourcePath: source }),
+    ).rejects.toMatchObject({
+      payload: {
+        code: 'core.chat.bundle.installFailed',
+        details: { committedWorkEntryIds: ['first'] },
+      },
+    });
+    if (!workspaceId) throw new Error('The install never reached the daemon.');
+    expect(await listWorkEntryIds(workspaceId)).toEqual(['first']);
+    const { tabsFile } = await repository.getState({
+      projectId: workspaceId,
+      worktreeId: 'first',
+    });
+    expect(tabsFile.tabs.map(({ id }) => id)).toEqual(['first']);
+  });
+
+  test("a failure right after an entry's journal is published keeps its row, which recovery may still apply (CAN-6995 push 8, S4)", async () => {
+    const repository = bundleRepository;
+    if (!repository) throw new Error('No scripted daemon repository.');
+    let workspaceId: string | undefined;
+    const importScope = repository.importScope.bind(repository);
+    jest
+      .spyOn(repository, 'importScope')
+      .mockImplementation(async (scope, source, metadata, options, guard) => {
+        workspaceId = scope.projectId;
+        if (scope.worktreeId !== 'second')
+          return importScope(scope, source, metadata, options, guard);
+        return importScope(
+          scope,
+          source,
+          metadata,
+          {
+            ...options,
+            onPublished: () => {
+              options?.onPublished?.();
+              throw new Error('apply failed after the journal was published');
+            },
+          },
+          guard,
+        );
+      });
+    const source = await legacyBundle(['first', 'second']);
+    await expect(
+      importProject(undefined, { sourcePath: source }),
+    ).rejects.toMatchObject({
+      payload: {
+        code: 'core.chat.bundle.installFailed',
+        details: { committedWorkEntryIds: ['first', 'second'] },
+      },
+    });
+    if (!workspaceId) throw new Error('The install never reached the daemon.');
+    expect((await listWorkEntryIds(workspaceId)).sort()).toEqual([
+      'first',
+      'second',
+    ]);
+  });
+
+  test('a rollback keeps a split row the user changed after the import inserted it (CAN-6995 push 8, S4)', async () => {
+    const repository = bundleRepository;
+    if (!repository) throw new Error('No scripted daemon repository.');
+    let workspaceId: string | undefined;
+    const importScope = repository.importScope.bind(repository);
+    jest
+      .spyOn(repository, 'importScope')
+      .mockImplementation(async (scope, ...rest) => {
+        workspaceId = scope.projectId;
+        if (scope.worktreeId === 'second') {
+          await updateWorkEntryRegistry(scope.projectId, (entries) =>
+            Promise.resolve(
+              entries.map((entry) =>
+                entry.id === 'second'
+                  ? { ...entry, title: 'Renamed while importing', hasUserChanges: true } // prettier-ignore
+                  : entry,
+              ),
+            ),
+          );
+          throw new Error('disk full on the second entry');
+        }
+        return importScope(scope, ...rest);
+      });
+    const source = await legacyBundle(['first', 'second']);
+    await expect(
+      importProject(undefined, { sourcePath: source }),
+    ).rejects.toMatchObject({
+      payload: {
+        code: 'core.chat.bundle.installFailed',
+        details: { committedWorkEntryIds: ['first'] },
+      },
+    });
+    if (!workspaceId) throw new Error('The install never reached the daemon.');
+    expect((await listWorkEntryIds(workspaceId)).sort()).toEqual([
+      'first',
+      'second',
+    ]);
+  });
+
+  test('a rollback keeps a split row another window reused as an empty entry before the refusal (CAN-6995 push 9, S4)', async () => {
+    const repository = bundleRepository;
+    if (!repository) throw new Error('No scripted daemon repository.');
+    let workspaceId: string | undefined;
+    const importScope = repository.importScope.bind(repository);
+    jest
+      .spyOn(repository, 'importScope')
+      .mockImplementation(async (scope, ...rest) => {
+        workspaceId = scope.projectId;
+        if (scope.worktreeId === 'second') {
+          await updateWorkEntryRegistry(scope.projectId, (entries) =>
+            Promise.resolve(
+              entries.map((entry) =>
+                entry.id === 'second'
+                  ? { ...entry, lastTouchedAt: '2099-01-01T00:00:00.000Z' }
+                  : entry,
+              ),
+            ),
+          );
+          throw new Error('disk full on the second entry');
+        }
+        return importScope(scope, ...rest);
+      });
+    const source = await legacyBundle(['first', 'second']);
+    await expect(
+      importProject(undefined, { sourcePath: source }),
+    ).rejects.toMatchObject({
+      payload: {
+        code: 'core.chat.bundle.installFailed',
+        details: { committedWorkEntryIds: ['first'] },
+      },
+    });
+    if (!workspaceId) throw new Error('The install never reached the daemon.');
+    expect((await listWorkEntryIds(workspaceId)).sort()).toEqual([
+      'first',
+      'second',
+    ]);
+  });
+
+  test('a rollback keeps a split row whose creator another window replaced, with its watermark unchanged (CAN-6995 push 10, S4)', async () => {
+    const repository = bundleRepository;
+    if (!repository) throw new Error('No scripted daemon repository.');
+    let workspaceId: string | undefined;
+    const importScope = repository.importScope.bind(repository);
+    jest
+      .spyOn(repository, 'importScope')
+      .mockImplementation(async (scope, ...rest) => {
+        workspaceId = scope.projectId;
+        if (scope.worktreeId === 'second') {
+          await updateWorkEntryRegistry(scope.projectId, (entries) =>
+            Promise.resolve(
+              entries.map((entry) =>
+                entry.id === 'second'
+                  ? {
+                      ...entry,
+                      createdBy: {
+                        kind: 'bot' as const,
+                        botId: 'bot_01hzx5k9m2n3p4q5r6s7t8v9wx' as const,
+                      },
+                    }
+                  : entry,
+              ),
+            ),
+          );
+          throw new Error('disk full on the second entry');
+        }
+        return importScope(scope, ...rest);
+      });
+    const source = await legacyBundle(['first', 'second']);
+    await expect(
+      importProject(undefined, { sourcePath: source }),
+    ).rejects.toMatchObject({
+      payload: {
+        code: 'core.chat.bundle.installFailed',
+        details: { committedWorkEntryIds: ['first'] },
+      },
+    });
+    if (!workspaceId) throw new Error('The install never reached the daemon.');
+    expect((await listWorkEntryIds(workspaceId)).sort()).toEqual([
+      'first',
+      'second',
+    ]);
+  });
+
+  test('a refused install rolls its rows back inside its own project operation, before a queued one runs (CAN-6995 push 9, S4)', async () => {
+    const repository = bundleRepository;
+    if (!repository) throw new Error('No scripted daemon repository.');
+    let workspaceId: string | undefined;
+    let reachedSecond: () => void = () => undefined;
+    const atSecond = new Promise<void>((resolve) => {
+      reachedSecond = resolve;
+    });
+    let releaseSecond: () => void = () => undefined;
+    const second = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    const importScope = repository.importScope.bind(repository);
+    jest
+      .spyOn(repository, 'importScope')
+      .mockImplementation(async (scope, ...rest) => {
+        workspaceId = scope.projectId;
+        if (scope.worktreeId === 'second') {
+          reachedSecond();
+          await second;
+          throw new Error('disk full on the second entry');
+        }
+        return importScope(scope, ...rest);
+      });
+    const source = await legacyBundle(['first', 'second']);
+    const imported = importProject(undefined, { sourcePath: source });
+    await atSecond;
+    const projectId = workspaceId;
+    if (!projectId) throw new Error('The install never reached the daemon.');
+    const queued = serializeChatProjectOperation(async () =>
+      (await listWorkEntryIds(projectId)).sort(),
+    );
+    releaseSecond();
+    await expect(imported).rejects.toMatchObject({
+      payload: { code: 'core.chat.bundle.installFailed' },
+    });
+    await expect(queued).resolves.toEqual(['first']);
+    expect((await listWorkEntryIds(projectId)).sort()).toEqual(['first']);
+  });
+
+  test('an install the daemon refuses as not ready, before any write, removes the rows main added (CAN-6995 push 8, S4)', async () => {
+    const scripted = bundleClient;
+    if (!scripted) throw new Error('No scripted daemon.');
+    const notReady = createDaemonChatBundleModule({
+      dataRoot,
+      getRepository: () => undefined,
+    });
+    const notReadyDaemon = createCanopyDispatcher({
+      profile: 'core',
+      definitions: notReady.definitions,
+      handlers: notReady.handlers,
+    });
+    let workspaceId: string | undefined;
+    const instruction = async (
+      operation: string,
+      params: unknown,
+      options: { metadata?: { idempotencyKey?: string } } = {},
+    ): Promise<unknown> => {
+      if (operation !== 'core.chat.bundle.install')
+        return scripted.instruction(operation, params, options);
+      workspaceId = z
+        .object({ workspaceId: z.string() })
+        .parse(params).workspaceId;
+      try {
+        return await notReadyDaemon.instruction(
+          'core.chat.bundle.install',
+          params,
+          {
+            caller: {
+              principalId: 'local-desktop-user',
+              clientInstanceId: 'electron-main:chat-lifecycle',
+              authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+              interfaceKind: 'desktop',
+              grants: ['core.chat.write'],
+              dispatchTagPrincipal: DESKTOP_DISPATCH_TAG_PRINCIPAL,
+            },
+            metadata: {
+              idempotencyKey: options.metadata?.idempotencyKey ?? randomUUID(),
+            },
+          },
+        );
+      } catch (error) {
+        throw error instanceof CanopyOperationError
+          ? new CanopyClientError(error.payload)
+          : error;
+      }
+    };
+    jest.mocked(DaemonAccess.getElectronDaemonConnections).mockReturnValue({
+      get: jest
+        .fn()
+        .mockResolvedValue({ client: { instruction, query: scripted.query } }),
+    } as unknown as ReturnType<
+      typeof DaemonAccess.getElectronDaemonConnections
+    >);
+    const source = await legacyBundle(['first', 'second']);
+    await expect(
+      importProject(undefined, { sourcePath: source }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        code: 'core.chat.bundle.hostNotReady',
+      },
+    });
+    if (!workspaceId) throw new Error('The install never reached the daemon.');
+    expect(await listWorkEntryIds(workspaceId)).toEqual([]);
+  });
+
+  async function mixedBundle(
+    scopes: Record<string, ChatTabsFile>,
+  ): Promise<string> {
+    await mkdir(dataRoot, { recursive: true });
+    const source = await mkdtemp(join(dataRoot, '..', 'mixed-bundle-'));
+    await mkdir(join(source, 'chats'));
+    for (const [scopeId, file] of Object.entries(scopes))
+      await writeFile(
+        join(source, 'chats', `${scopeId}.json`),
+        JSON.stringify(file),
+      );
+    return source;
+  }
+
+  const chatTab = (id: string, kind?: 'file'): PersistedChatTab => ({
+    id,
+    title: `Chat ${id}`,
+    createdAt: T0,
+    ...(kind && { kind }),
+    messages: kind
+      ? []
+      : [
+          {
+            id: `${id}-message`,
+            role: 'user',
+            timestamp: 1,
+            blocks: [{ type: 'text', text: `About ${id}` }],
+          },
+        ],
+  });
+
+  test("a founding home chat merged into its entry keeps both scopes' pending approvals (CAN-6995 push 7, I2)", async () => {
+    const scripted = bundleClient;
+    const repository = bundleRepository;
+    if (!scripted || !repository) throw new Error('No scripted daemon.');
+    const approval = (chatId: string): PersistedPendingApproval => ({
+      requestId: `approval-${chatId}`,
+      chatId,
+      event: {
+        requestId: `approval-${chatId}`,
+        projectId: 'staged',
+        worktreeId: 'staged',
+        chatId,
+        provider: 'claude',
+        title: 'Run a command',
+        details: { kind: 'command', command: 'ls' },
+      },
+    });
+    const source = await mixedBundle({
+      home: {
+        version: 1,
+        activeTabId: 'alpha',
+        tabs: [chatTab('alpha')],
+        pendingApprovals: [approval('alpha')],
+      },
+      alpha: {
+        version: 1,
+        activeTabId: 'beta',
+        tabs: [chatTab('beta')],
+        pendingApprovals: [approval('beta')],
+      },
+    });
+    const { stagingId } = z.object({ stagingId: z.string() }).parse(
+      await scripted.instruction('core.chat.bundle.prepare', {
+        sourcePath: source,
+        layout: 'bundle',
+        storageClosure: false,
+      }),
+    );
+    const { id: workspaceId } = await createCoworkWorkspace('Approvals', T0);
+    await scripted.instruction('core.chat.bundle.install', {
+      stagingId,
+      workspaceId,
+    });
+    const { tabsFile } = await repository.getState({
+      projectId: workspaceId,
+      worktreeId: 'alpha',
+    });
+    expect(tabsFile.tabs.map(({ id }) => id).sort()).toEqual(['alpha', 'beta']);
+    expect(
+      (tabsFile.pendingApprovals ?? [])
+        .map(({ requestId }) => requestId)
+        .sort(),
+    ).toEqual(['approval-alpha', 'approval-beta']);
+  });
+
+  test("a split two-chat legacy backup's recovery evidence stays with the home scope, never in a chat's entry (CAN-6995 push 7, M2)", async () => {
+    const scripted = bundleClient;
+    if (!scripted) throw new Error('No scripted daemon.');
+    const backup = JSON.stringify({
+      version: 1,
+      activeTabId: 'first',
+      tabs: [chatTab('first'), chatTab('second')],
+    });
+    const source = await mixedBundle({
+      home: {
+        version: 1,
+        activeTabId: 'first',
+        tabs: [chatTab('first'), chatTab('second')],
+      },
+    });
+    await writeFile(join(source, 'chats', 'home.json.previous'), backup);
+    const { stagingId } = z.object({ stagingId: z.string() }).parse(
+      await scripted.instruction('core.chat.bundle.prepare', {
+        sourcePath: source,
+        layout: 'bundle',
+        storageClosure: false,
+      }),
+    );
+    const { id: workspaceId } = await createCoworkWorkspace('Backup', T0);
+    await scripted.instruction('core.chat.bundle.install', {
+      stagingId,
+      workspaceId,
+    });
+    const evidenceScopes: string[] = [];
+    const walk = async (
+      directory: string,
+      inProject: boolean,
+    ): Promise<void> => {
+      for (const entry of await readdir(directory, { withFileTypes: true }))
+        if (entry.isDirectory()) {
+          const path = join(directory, entry.name);
+          if (entry.name === 'recovery-evidence') {
+            if (inProject) evidenceScopes.push(basename(directory));
+          } else await walk(path, inProject || entry.name === workspaceId);
+        }
+    };
+    await walk(dataRoot, false);
+    expect(evidenceScopes).toEqual([COWORK_HOME_WORKTREE_ID]);
+  });
+
+  test('an archived chat a bundle carries out or in loses its pending turn bind and keeps its remote mark (CAN-9907)', async () => {
+    const scripted = bundleClient;
+    if (!scripted) throw new Error('No scripted daemon.');
+    const remoteTurnLatch = 'remote-input';
+    const archiveIn = async (history: string): Promise<void> => {
+      await mkdir(join(history, 'archived'), { recursive: true });
+      await writeFile(
+        join(history, 'archived', 'conversation.json'),
+        JSON.stringify({
+          version: 1,
+          projectId: 'exported',
+          chatId: 'archived',
+          archivedAt: T1,
+          tab: {
+            ...chatTab('archived'),
+            remoteTurnLatch,
+            remoteTurnPendingBind: { turnId: 'turn', inputId: 'input' },
+          },
+        }),
+      );
+    };
+    const marksIn = async (history: string): Promise<unknown[]> => {
+      const { archive } = await new ChatStorageV2(
+        join(history, 'archived'),
+        'archived',
+      ).indexes();
+      return archive.archived.map(({ tab }) => ({
+        id: tab.id,
+        remoteTurnLatch: tab.remoteTurnLatch,
+        remoteTurnPendingBind: tab.remoteTurnPendingBind,
+      }));
+    };
+    const historyOf = (workspaceId: string): string =>
+      join(dataRoot, 'workspaces', workspaceId, 'chat-history');
+    await mkdir(dataRoot, { recursive: true });
+
+    const { id: exportedId } = await createCoworkWorkspace('Exported', T0);
+    await archiveIn(historyOf(exportedId));
+    const destinationPath = await mkdtemp(join(dataRoot, '..', 'exported-'));
+    await scripted.instruction('core.chat.bundle.export', {
+      workspaceId: exportedId,
+      destinationPath,
+      scopeIds: [],
+    });
+    expect(await marksIn(join(destinationPath, 'chat-history'))).toEqual([
+      { id: 'archived', remoteTurnLatch },
+    ]);
+
+    const sourcePath = await mixedBundle({
+      home: { version: 1, activeTabId: 'alpha', tabs: [chatTab('alpha')] },
+    });
+    await archiveIn(join(sourcePath, 'chat-history'));
+    const { stagingId } = z.object({ stagingId: z.string() }).parse(
+      await scripted.instruction('core.chat.bundle.prepare', {
+        sourcePath,
+        layout: 'bundle',
+        storageClosure: false,
+      }),
+    );
+    const { id: importedId } = await createCoworkWorkspace('Imported', T0);
+    await scripted.instruction('core.chat.bundle.install', {
+      stagingId,
+      workspaceId: importedId,
+    });
+    expect(await marksIn(historyOf(importedId))).toEqual([
+      { id: 'archived', remoteTurnLatch },
+    ]);
+  });
+
+  async function stagedExport(
+    scopes: readonly { id: string; chatId: string; format4: boolean }[],
+  ): Promise<{ stagingId: string; workspaceId: string }> {
+    const scripted = bundleClient;
+    const repository = bundleRepository;
+    if (!scripted || !repository) throw new Error('No scripted daemon.');
+    const { id: projectId } = await createCoworkWorkspace('Exported', T0);
+    const promoting = new ChatStateV2Repository({
+      ...DAEMON_CHAT_REPOSITORY_OPTIONS,
+      writerPrincipal: 'daemon',
+      format4Promotion: (): boolean => true,
+    });
+    try {
+      for (const { id, chatId, format4 } of scopes) {
+        const writer = format4 ? promoting : repository;
+        const scope = { projectId, worktreeId: id };
+        await writer.transact(
+          scope,
+          [{ type: 'tab.created', tab: chatTab(chatId) }],
+          { source: 'migration' },
+        );
+        if (format4)
+          for (const content of FORMAT_4_ONLY_CONTENT)
+            await addFormat4OnlyContent(content, {
+              repository: writer,
+              scope,
+              chatId,
+              directory: scopeDirectory(projectId, id),
+            });
+      }
+    } finally {
+      await promoting.drainAll();
+    }
+    const sourcePath = await mkdtemp(join(dataRoot, '..', 'exported-'));
+    await scripted.instruction('core.chat.bundle.export', {
+      workspaceId: projectId,
+      destinationPath: sourcePath,
+      scopeIds: scopes.map(({ id }) => id),
+    });
+    const { stagingId } = z.object({ stagingId: z.string() }).parse(
+      await scripted.instruction('core.chat.bundle.prepare', {
+        sourcePath,
+        layout: 'bundle',
+        storageClosure: true,
+      }),
+    );
+    const { id: workspaceId } = await createCoworkWorkspace('Imported', T0);
+    return { stagingId, workspaceId };
+  }
+  const scopeDirectory = (projectId: string, scopeId: string): string =>
+    join(dataRoot, 'workspaces', projectId, 'chat-storage-v2', scopeId);
+
+  test.each([
+    {
+      what: 'an entry',
+      scopes: [{ id: 'delta', chatId: 'delta', format4: true }],
+      entry: 'delta',
+      chat: 'delta',
+      holds: ['delta'],
+    },
+    {
+      what: 'a home chat that becomes an entry',
+      scopes: [{ id: COWORK_HOME_WORKTREE_ID, chatId: 'alpha', format4: true }],
+      entry: 'alpha',
+      chat: 'alpha',
+      holds: ['alpha'],
+    },
+    {
+      what: 'a home chat that joins an entry imported from format 3',
+      scopes: [
+        { id: 'alpha', chatId: 'beta', format4: false },
+        { id: COWORK_HOME_WORKTREE_ID, chatId: 'alpha', format4: true },
+      ],
+      entry: 'alpha',
+      chat: 'alpha',
+      holds: ['alpha', 'beta'],
+    },
+  ])(
+    'a format 4 bundle keeps the child stream and the paged message of $what (CAN-9912)',
+    async ({ scopes, entry, chat, holds }) => {
+      const scripted = bundleClient;
+      const repository = bundleRepository;
+      if (!scripted || !repository) throw new Error('No scripted daemon.');
+      await mkdir(dataRoot, { recursive: true });
+      const { stagingId, workspaceId } = await stagedExport(scopes);
+      const failures: string[] = [];
+      const importScope = repository.importScope.bind(repository);
+      jest
+        .spyOn(repository, 'importScope')
+        .mockImplementation(async (...args) => {
+          try {
+            await importScope(...args);
+          } catch (error) {
+            failures.push(String(error));
+            throw error;
+          }
+        });
+      await scripted
+        .instruction('core.chat.bundle.install', { stagingId, workspaceId })
+        .catch((error: unknown) => failures.push(String(error)));
+      expect(failures).toEqual([]);
+      const scope = { projectId: workspaceId, worktreeId: entry };
+      const { tabsFile } = await repository.getState(scope);
+      expect(tabsFile.tabs.map(({ id }) => id).sort()).toEqual(holds);
+      for (const content of FORMAT_4_ONLY_CONTENT)
+        expect(
+          await readFormat4OnlyContent(content, {
+            repository,
+            scope,
+            chatId: chat,
+            directory: scopeDirectory(workspaceId, entry),
+          }),
+        ).toEqual(FORMAT_4_ONLY_TEXT[content]);
+    },
+  );
+
+  test('a format 3 bundle leaves every imported scope in format 3 (CAN-9912)', async () => {
+    const scripted = bundleClient;
+    if (!scripted) throw new Error('No scripted daemon.');
+    await mkdir(dataRoot, { recursive: true });
+    const { stagingId, workspaceId } = await stagedExport([
+      { id: 'alpha', chatId: 'beta', format4: false },
+      { id: 'delta', chatId: 'delta', format4: false },
+      { id: COWORK_HOME_WORKTREE_ID, chatId: 'alpha', format4: false },
+    ]);
+    await scripted.instruction('core.chat.bundle.install', {
+      stagingId,
+      workspaceId,
+    });
+    await bundleRepository?.drainAll();
+    const restarted = new ChatStateV2Repository({
+      ...DAEMON_CHAT_REPOSITORY_OPTIONS,
+      writerPrincipal: 'daemon',
+    });
+    bundleRepository = restarted;
+    for (const [worktreeId, holds] of [
+      ['alpha', ['alpha', 'beta']],
+      ['delta', ['delta']],
+    ] as const) {
+      const scope = { projectId: workspaceId, worktreeId };
+      const { tabsFile } = await restarted.getState(scope);
+      expect(tabsFile.tabs.map(({ id }) => id).sort()).toEqual(holds);
+      expect(await restarted.generationStoreReadiness(scope)).toMatchObject({
+        formatVersion: 3,
+      });
+    }
+  });
+
+  test('a file tab sharing its id with a founding home chat refuses the install before anything is written (CAN-6995 push 7, M3)', async () => {
+    const scripted = bundleClient;
+    const repository = bundleRepository;
+    if (!scripted || !repository) throw new Error('No scripted daemon.');
+    const source = await mixedBundle({
+      home: { version: 1, activeTabId: 'alpha', tabs: [chatTab('alpha')] },
+      alpha: {
+        version: 1,
+        activeTabId: 'alpha',
+        tabs: [chatTab('alpha', 'file'), chatTab('beta')],
+      },
+    });
+    const { stagingId } = z.object({ stagingId: z.string() }).parse(
+      await scripted.instruction('core.chat.bundle.prepare', {
+        sourcePath: source,
+        layout: 'bundle',
+        storageClosure: false,
+      }),
+    );
+    const { id: workspaceId } = await createCoworkWorkspace('Collision', T0);
+    const imports = jest.spyOn(repository, 'importScope');
+    await expect(
+      scripted.instruction('core.chat.bundle.install', {
+        stagingId,
+        workspaceId,
+      }),
+    ).rejects.toMatchObject({
+      payload: {
+        kind: 'invalid_argument',
+        code: 'core.chat.bundle.invalidBundle',
+        details: { committedWorkEntryIds: [] },
+      },
+    });
+    expect(imports).not.toHaveBeenCalled();
   });
 });
 
@@ -1723,10 +4347,6 @@ describe('CAN-9912: desktop Work Entry lifecycle routes', () => {
 });
 
 describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
-  // Migration golden for the delete channel, captured on develop before the
-  // channel moved onto the desktop dispatcher: its result and commit order,
-  // every refusal the direct path gives, and what a failure before or after
-  // the archive capture leaves behind.
   describe('the work-entries:delete channel', () => {
     const deletion = { commit: jest.fn(), rollback: jest.fn() };
     const steps: string[] = [];
@@ -1763,9 +4383,6 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
 
     silenceDaemon();
     beforeEach(() => {
-      // CAN-6995: captured with main's own chat state and archive capture
-      // (both stubbed below), so it keeps the rows that kept chats in main;
-      // the file's afterEach restores the compiled rows.
       legacyW5StorageControls().setAgentHostInProcessForTest(true);
       installFixtureRemoval();
       deletion.commit.mockClear();
@@ -1871,6 +4488,106 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
       },
     );
 
+    async function removeInRuntime(workspaceId: string): Promise<unknown> {
+      const answer: unknown = await runtime?.instruction(
+        'core.workEntry.delete',
+        { workspaceId, entryId: 'a' },
+        {
+          caller: {
+            principalId: 'local-desktop-user',
+            clientInstanceId: 'agent-action:tasks',
+            authorityId: 'local-desktop',
+            interfaceKind: 'desktop',
+            grants: ['core.workEntry.write'],
+          },
+          metadata: { idempotencyKey: `remove-a-${workspaceId}` },
+        },
+      );
+      return answer;
+    }
+
+    test('keeps every Task of another project when the ID of this project is also the older ID of that one', async () => {
+      const ofProject = (id: string): Workspace => ({
+        id,
+        root: join(dataRoot, 'workspaces', id),
+      });
+      const chosen = ofProject('default');
+      const other = ofProject('cowork-default');
+      registerWorkspaceTypes(
+        new Map([
+          [chosen.id, 'cowork'],
+          [other.id, 'cowork'],
+        ]),
+      );
+      await seed(other, `${bytes(rows)}\n`);
+      await writeCoworkMigrationMap({ [chosen.id]: other.id });
+      try {
+        await Promise.allSettled([
+          remove({ projectId: chosen.id, entryId: 'a' }),
+        ]);
+        expect(await raw(other)).toBe(`${bytes(rows)}\n`);
+        expect(steps).toEqual([]);
+      } finally {
+        await writeCoworkMigrationMap({});
+        coworkMigrationMapTestExports.resetCache();
+        await rm(other.root, { recursive: true, force: true });
+      }
+    });
+
+    test('says that a Task belongs to another project, and deletes the Task there', async () => {
+      const chosen = workspace('cowork');
+      const other = workspace('cowork');
+      registerWorkspaceTypes(
+        new Map([
+          [chosen.id, 'cowork'],
+          [other.id, 'cowork'],
+        ]),
+      );
+      await seed(other, `${bytes(rows)}\n`);
+      await writeCoworkMigrationMap({ [chosen.id]: other.id });
+      const belongs =
+        "Couldn't change this because it belongs to another project. Change it there.";
+      try {
+        expect(
+          await rejection(remove({ projectId: chosen.id, entryId: 'a' })),
+        ).toBe(belongs);
+        expect(await rejection(removeInRuntime(chosen.id))).toBe(belongs);
+        await expect(
+          remove({ projectId: other.id, entryId: 'a' }),
+        ).resolves.toEqual({ browserCleanupPending: false });
+        expect(await raw(other)).toBe(bytes([rows[1]]));
+      } finally {
+        await writeCoworkMigrationMap({});
+        coworkMigrationMapTestExports.resetCache();
+      }
+    });
+
+    test('keeps every Task of “Chats” when a window still shows a deleted project with its older ID', async () => {
+      const other = {
+        id: 'cowork-default',
+        root: join(dataRoot, 'workspaces', 'cowork-default'),
+      };
+      registerWorkspaceTypes(new Map([[other.id, 'cowork']]));
+      await seed(other, `${bytes(rows)}\n`);
+      await writeCoworkMigrationMap({ default: other.id });
+      const belongs =
+        "Couldn't change this because it belongs to “Chats”. Change it there.";
+      try {
+        const [answer] = await Promise.allSettled([
+          remove({ projectId: 'default', entryId: 'a' }),
+        ]);
+        expect(await raw(other)).toBe(`${bytes(rows)}\n`);
+        expect(steps).toEqual([]);
+        expect(answer).toMatchObject({ reason: { message: belongs } });
+        expect(await rejection(removeInRuntime('default'))).toBe(belongs);
+        expect(await raw(other)).toBe(`${bytes(rows)}\n`);
+      } finally {
+        await writeCoworkMigrationMap({});
+        coworkMigrationMapTestExports.resetCache();
+        await rm(other.root, { recursive: true, force: true });
+      }
+    });
+
     test.each([
       [true, 'capture:a:locked'],
       [false, 'capture:a'],
@@ -1958,6 +4675,92 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
       expect(steps).toEqual([]);
     });
 
+    test('a paired device unpaired before its archive runs is refused and nothing is removed', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      jest.spyOn(BridgeWindow, 'listGoneRemoteBridgeIds').mockReturnValue([1]);
+      const dispatched = jest.spyOn(DESKTOP_WORK_ENTRY_HOST, 'delete');
+
+      expect(
+        await rejection(
+          remove({ projectId: ws.id, entryId: 'a', lockAfterArchive: true }),
+        ),
+      ).toBe(SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE);
+      expect(dispatched).not.toHaveBeenCalled();
+      expect(steps).toEqual([]);
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+    });
+
+    test('a paired device unpaired before the teardown is refused and nothing is removed', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      let paired = true;
+      jest
+        .spyOn(BridgeWindow, 'remoteBridgeCommitGuard')
+        .mockReturnValue(() => paired);
+      jest
+        .spyOn(ArchiveRetention, 'resolveContainerRetentionDays')
+        .mockImplementation(() => {
+          paired = false;
+          return Promise.resolve(7);
+        });
+
+      expect(
+        await rejection(
+          remove({ projectId: ws.id, entryId: 'a', lockAfterArchive: true }),
+        ),
+      ).toBe(SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE);
+      expect(steps).toEqual([]);
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(deletion.commit).not.toHaveBeenCalled();
+    });
+
+    test('a paired device unpaired before the first write is refused and nothing is removed', async () => {
+      const ws = workspace('cowork');
+      await seed(ws, `${bytes(rows)}\n`);
+      jest
+        .spyOn(BridgeWindow, 'remoteBridgeCommitGuard')
+        .mockReturnValue(() => !steps.includes('sessions'));
+
+      expect(
+        await rejection(
+          remove({ projectId: ws.id, entryId: 'a', lockAfterArchive: true }),
+        ),
+      ).toBe(SIDEBAR_CHANGE_AUTHORIZATION_REVOKED_MESSAGE);
+      expect(steps).toEqual(['sessions']);
+      expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
+      expect(deletion.rollback).toHaveBeenCalledTimes(1);
+      expect(deletion.commit).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      ['stays paired', (): boolean => true],
+      [
+        'is unpaired after the first write',
+        (): boolean => !steps.includes('capture:a:locked'),
+      ],
+    ])(
+      'an archive finishes when the paired device %s',
+      async (_name, isPaired) => {
+        const ws = workspace('cowork');
+        await seed(ws, `${bytes(rows)}\n`);
+        jest
+          .spyOn(BridgeWindow, 'remoteBridgeCommitGuard')
+          .mockReturnValue(isPaired);
+
+        await expect(
+          remove({ projectId: ws.id, entryId: 'a', lockAfterArchive: true }),
+        ).resolves.toEqual({ browserCleanupPending: false });
+        expect(steps).toEqual([
+          'sessions',
+          'capture:a:locked',
+          'cleanup',
+          'remove',
+        ]);
+        expect(await raw(ws)).toBe(bytes([rows[1]]));
+      },
+    );
+
     test('a row-removal failure keeps the archive and rolls the queue back', async () => {
       const ws = workspace('cowork');
       await seed(ws, `${bytes(rows)}\n`);
@@ -1974,9 +4777,6 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
     test('after a failure past the archive capture, a second delete captures again and removes the row', async () => {
       const ws = workspace('cowork');
       await seed(ws, `${bytes(rows)}\n`);
-      // The archive commit is the real one (the copies need the archive IO
-      // utility process, which jest has no Electron for), so the count of
-      // committed archives below is today's.
       jest
         .spyOn(ArchiveCapture, 'captureWorkEntryArchivedContainer')
         .mockImplementation(async (options) => {
@@ -2021,14 +4821,10 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
         'remove',
       ]);
       expect(await raw(ws)).toBe(bytes([rows[1]]));
-      // One archive, not two: the archive is keyed by the entry id, so the
-      // second capture replaces the first one's manifest in place.
       const manifests = await listArchivedContainerManifests(ws.id);
       expect(manifests.map((manifest) => manifest.id)).toEqual(['a']);
     });
 
-    // CAN-4727 PR B: the channel on core.workEntry.delete. These rows hold
-    // only once the channel dispatches.
     const DESKTOP_CALLER: CanopyCallerDescriptor = {
       principalId: 'local-desktop-user',
       clientInstanceId: 'work-entry-delete-test',
@@ -2061,7 +4857,6 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
       }
       throw new Error('Expected a typed refusal');
     }
-    /** Wraps the served host's hook so a row can see or break it. */
     function wrapArchiveCommitted(wrap: (committed: () => void) => void): void {
       const served = DESKTOP_WORK_ENTRY_HOST.delete.bind(
         DESKTOP_WORK_ENTRY_HOST,
@@ -2168,8 +4963,6 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
         code: 'core.workEntry.activeWork',
         retry: never,
       });
-      // The row changes while the call waits for the archive lock: the
-      // deletion's second read sees another incarnation.
       const list = CoworkWorkEntries.listWorkEntries;
       jest
         .spyOn(CoworkWorkEntries, 'listWorkEntries')
@@ -2284,7 +5077,6 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
       ).toBe('live-data cleanup failed');
       expect(steps).toEqual(['sessions', 'capture:a', 'cleanup']);
       expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
-      // Recovery is another delete under a new key.
       await expect(
         dispatch({ workspaceId: ws.id, entryId: 'a' }),
       ).resolves.toEqual({ browserCleanupPending: false });
@@ -2346,7 +5138,6 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
         ]),
       ],
       [
-        // As desktop-environment-port.ts agentActionCaller builds it.
         'an agent action (mcp) caller',
         {
           principalId: 'local-desktop-user',
@@ -2376,8 +5167,6 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
       expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
     });
     describe('main holds no chat queue under the daemon route (CAN-9199 CQ-2c-0)', () => {
-      // CQ-1: once compiled rows hand chats to core-daemon, main builds no
-      // queue and its getter refuses as it does in production.
       function daemonRoute(): jest.SpyInstance {
         jest.spyOn(ChatQueue, 'isMainChatQueueAdmitted').mockReturnValue(false);
         return jest
@@ -2409,11 +5198,6 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
         throw new Error('Expected a rejection');
       }
 
-      // Ruling 23:05 Q3: the refused scope is an unregistered workspace, one
-      // no registry serves, so serving cowork, plan explore or code review
-      // (CAN-9909 SC-2/SC-5) leaves these rows as they are. The channel's own
-      // workspace gate refuses an unregistered id first, so the delete row
-      // drives deleteWorkEntry, the entry the channel's host calls.
       test('refuses deleting an entry no daemon queue serves yet, typed, before any teardown', async () => {
         const queue = daemonRoute();
         const ws = workspace('unregistered');
@@ -2426,7 +5210,6 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
           unserved,
         );
         expect(queue).not.toHaveBeenCalled();
-        // Refused first: the entry's browser views are never disposed.
         expect(
           BrowserLifecycle.prepareTaskBrowserRetirement,
         ).not.toHaveBeenCalled();
@@ -2470,11 +5253,6 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
         expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
       });
 
-      // CAN-9908 fix round 1 (I2): the removal envelope's queue member is
-      // beginChatQueueScopeDeletion. Under the daemon route it never reaches
-      // main's queue getter: a scope core-daemon serves gets the no-op
-      // handle (the daemon's service fence freezes and settles its queue),
-      // and any other scope is refused typed before the member's work.
       test("the removal envelope's queue member hands a served scope to the daemon's fence and refuses any other scope, typed, before its work", async () => {
         const queue = daemonRoute();
         jest
@@ -2506,11 +5284,6 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
         expect(deletion.rollback).not.toHaveBeenCalled();
       });
 
-      // Through the real entry: main builds no chat state service under the
-      // daemon route (getAdmittedChatStateService is null), so a served scope
-      // runs the removal inside core-daemon's service fence, whose complete
-      // settles the daemon queue's half; an unserved scope is refused typed
-      // by the queue member before any teardown.
       test('a worktree removal through its real entry runs a served scope inside the daemon fence and settles it, and refuses any other scope typed before any work', async () => {
         const queue = daemonRoute();
         const workspaceType = (projectId: string): 'single-repo' | null =>
@@ -2561,7 +5334,6 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
         );
         try {
           const work = jest.fn((): Promise<string> => {
-            // The removal body runs while the daemon fence is held.
             expect(daemonCalls).toEqual(['core.chat.scope.deletion.begin']);
             return Promise.resolve('removed');
           });
@@ -2569,8 +5341,6 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
             runWithWorktreeArchiveDeletionLifecycle('cq2c0-repo', 'wt-1', work),
           ).resolves.toBe('removed');
           expect(work).toHaveBeenCalledTimes(1);
-          // The fence completes after the body: the daemon settles the
-          // scope's queue half on that applied complete.
           expect(daemonCalls).toEqual([
             'core.chat.scope.deletion.begin',
             'core.chat.scope.deletion.complete',
@@ -2763,11 +5533,6 @@ describe('CAN-4727: work-entries:delete through the desktop dispatcher', () => {
 });
 
 describe('CAN-9998: the automatic Work Entry archive, traced before it moves into core', () => {
-  // Pinned before `archiveWorkEntry`'s body moves into core-runtime, and left
-  // unchanged by the move. Each row pins the chat scope route and records
-  // the ordered effects, the result or error, and what stays on disk. The
-  // persisted-data cleanup is the trace's stand-in, which records every
-  // option the archive passes it.
   interface Row {
     readonly name: string;
     readonly route: RemovalRoute;
@@ -2777,7 +5542,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
     readonly faults?: RemovalFaults;
     readonly mainQueue?: boolean;
     readonly sessions?: readonly string[];
-    /** False for a refusal before the teardown: no live chats to keep. */
     readonly chats?: false;
     readonly setup?: () => void;
     readonly run: (
@@ -2785,7 +5549,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       entryId: string,
       record: (effect: string) => void,
     ) => Promise<unknown>;
-    /** One trace per attempt: a second one retries after the first. */
     readonly expected: readonly Trace[];
   }
   interface Trace {
@@ -2801,8 +5564,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
   const capture = (lock: boolean, routed: boolean): string =>
     `capture(retention=7,lock=${String(lock)},routed=${String(routed)})`;
   const PREFLIGHT = ['activeWork.check', 'retention.read'];
-  // In process: the body's own lifecycle, then the scope deletion, which
-  // holds the service's lifecycle once more inside it.
   const LOCAL_TEARDOWN = [
     'local.lifecycle{',
     'queue.begin',
@@ -2813,8 +5574,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
     'mode.suspend',
   ];
   const LOCAL_SCOPE_END = ['local.lifecycle}', 'local.scopeDeletion}'];
-  // The daemon route: a service fence per lifecycle; the scope deletion
-  // passes through and the storage fence opens at publication.
   const DAEMON_TEARDOWN = [
     'daemon.begin(service)',
     'queue.begin',
@@ -2889,7 +5648,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
     error: { class: string; message: string },
     disk: RemovalDisk = untouched(),
   ): Trace[] => [{ effects, outcome: { error }, disk }];
-  // Refused before the teardown: the trace seeds no live chats.
   const early = (
     effects: readonly string[],
     error: { class: string; message: string },
@@ -2929,8 +5687,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
     (ws: Workspace, entryId: string): Promise<unknown> =>
       archiveWorkEntry({ workspaceId: ws.id, entryId, ...options });
 
-  // The legacy migration's owner request, through main's real Bot owner
-  // handler, captured as it registers.
   type OwnerHandler = NonNullable<
     Parameters<typeof PipelineOwner.setDaemonPipelineOwnerScopeHandler>[1]
   >;
@@ -2944,7 +5700,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
     registerDaemonBotOwnerHandler();
     spy.mockRestore();
   });
-  // Its Labs, health and owner-closed listeners must not reach later blocks.
   afterAll(() => {
     resetDaemonBotsRouteForTesting();
   });
@@ -2984,7 +5739,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       },
     },
   });
-  /** The Bot registry's factory mock, which its importers share. */
   const botRegistryMock = (): typeof BotRegistryStore =>
     jest.requireMock<typeof BotRegistryStore>('../../bots/store-runtime');
   const activeLegacyBot = (): void => {
@@ -2998,7 +5752,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
 
   const rows: Row[] = [
     {
-      // The cleanup's warnings reach the Auto Delete outcome.
       name: 'Auto Delete in delete mode',
       route: 'in_process',
       kind: 'cowork',
@@ -3038,7 +5791,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       ],
     },
     {
-      // Its entry was touched after the candidate was read: no watermark.
       name: 'agent-armed removal, with no watermark',
       route: 'in_process',
       kind: 'cowork',
@@ -3094,8 +5846,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       ],
     },
     {
-      // The second admission runs after the session teardown: only the
-      // sessions have stopped.
       name: 'legacy migration refused at the second admission',
       route: 'in_process',
       kind: 'app-advisor',
@@ -3123,8 +5873,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       ],
     },
     {
-      // The body's own Primary check is unreachable through archiveWorkEntry:
-      // this outer one, which stays in Electron, refuses first.
       name: 'the protected Bot Primary',
       route: 'in_process',
       chats: false,
@@ -3209,7 +5957,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       ),
     },
     {
-      // A revalidator pins the watermark even with no expectedLastTouchedAt.
       name: 'a revalidator with a touched entry and no watermark',
       route: 'in_process',
       chats: false,
@@ -3316,7 +6063,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       ),
     },
     {
-      // Cause bookkeeping is best effort, per session and as a whole.
       name: 'cause marks that throw, for two sessions',
       route: 'in_process',
       kind: 'cowork',
@@ -3358,7 +6104,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       ],
     },
     {
-      // Before any session is known destroyed: the queue rollback says so.
       name: 'a session teardown that fails',
       route: 'in_process',
       kind: 'cowork',
@@ -3381,7 +6126,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       ),
     },
     {
-      // Capture releases its own watcher fence, then the archive releases it.
       name: 'a capture failure',
       route: 'in_process',
       kind: 'cowork',
@@ -3406,7 +6150,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       ),
     },
     {
-      // The manifest stays; the retry appends to it and removes the row.
       name: 'a failure after the capture, before row removal, then a retry',
       route: 'in_process',
       kind: 'cowork',
@@ -3445,8 +6188,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       ],
     },
     {
-      // Today's quirk: past row removal the error still propagates and the
-      // queue deletion rolls back, with no emit and no broadcast.
       name: 'a watcher commit failure after row removal',
       route: 'in_process',
       kind: 'cowork',
@@ -3489,8 +6230,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       ],
     },
     {
-      // The wipe is confirmed before the discard, the drain and the hold;
-      // the cleanup's warnings reach the result.
       name: 'the daemon route',
       route: 'daemon',
       kind: 'cowork',
@@ -3521,11 +6260,43 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       ],
     },
     {
-      // The storage fence aborts and nothing is wiped or captured.
       name: 'the daemon route, a capture the daemon refuses',
       route: 'daemon',
       kind: 'cowork',
       faults: { daemonCapture: 'refused' },
+      run: direct(),
+      expected: refused(
+        [
+          'daemon.begin(service)',
+          ...PREFLIGHT,
+          ...DAEMON_TEARDOWN,
+          'daemon.begin(storage)',
+          capture(false, true),
+          'watcher.cancel',
+          'daemon.capture',
+          'watcher.release',
+          'daemon.abort',
+          'mode.release',
+          'watcher.release',
+          'queue.rollback(sessionsDestroyed=true)',
+          'daemon.abort',
+          'daemon.abort',
+        ],
+        {
+          class: 'CanopyOperationError',
+          message: 'The capture was refused',
+        },
+      ),
+    },
+    {
+      name: 'the daemon route, a refused capture whose fence aborts and wakeup releases fail too',
+      route: 'daemon',
+      kind: 'cowork',
+      faults: {
+        daemonCapture: 'refused',
+        daemonAbort: new Error('Fence abort failed'),
+        watcherRelease: new Error('Watcher release failed'),
+      },
       run: direct(),
       expected: refused(
         [
@@ -3603,7 +6374,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       ),
     },
     {
-      // The quirk on the daemon route: both service fences abort.
       name: 'the daemon route, a watcher commit failure after row removal',
       route: 'daemon',
       kind: 'cowork',
@@ -3627,8 +6397,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       ),
     },
     {
-      // A lost complete is retried once; past a committed wipe its failure
-      // is only warned about.
       name: 'the daemon route, a service fence that fails to end after row removal',
       route: 'daemon',
       kind: 'cowork',
@@ -3661,7 +6429,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
       ],
     },
     {
-      // Refused at the queue half, outside the teardown's try.
       name: 'a scope no chat queue serves',
       route: 'in_process',
       chats: false,
@@ -3736,9 +6503,6 @@ describe('CAN-9998: the automatic Work Entry archive, traced before it moves int
 });
 
 describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => {
-  // Migration golden for the four group-write channels, captured on develop
-  // before they moved onto the desktop dispatcher: each answer, the group
-  // file and registry bytes it leaves, and the refusals they give today.
   describe('the sidebar-item-groups write channels', () => {
     type Channel =
       | typeof IPC_CHANNELS.sidebarItemGroupsCreate
@@ -3778,7 +6542,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
     }
     const groupsPath = (ws: Workspace): string =>
       join(ws.root, 'sidebar-item-groups.json');
-    /** The group file with each generated group id replaced by its order. */
     async function groupFile(ws: Workspace): Promise<string> {
       const text = await readFile(groupsPath(ws), 'utf8');
       const ids = [...new Set(text.match(/grp-[0-9a-f-]{36}/g) ?? [])];
@@ -3787,7 +6550,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
         text,
       );
     }
-    /** A Cowork project the sidebar service can read, as the UI fixtures seed it. */
     async function project(kind: 'cowork' | 'app-advisor'): Promise<Workspace> {
       const ws = workspace(kind);
       await seed(ws, `${bytes(rows)}\n`);
@@ -3833,7 +6595,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       initializeSidebarItemGroups();
     });
     afterAll(() => {
-      // Back to the recording reconciler the blocks after this one expect.
       setWorkEntryRegistryReconciler((workspaceId, entries, options) => {
         reconciler.calls.push({
           workspaceId,
@@ -3993,8 +6754,53 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       expect(await groupFile(ws)).toBe(groupBytes([group(['a'])]));
     });
 
-    // Captured on develop before move-group joined the dispatcher (CAN-4727
-    // slice G): the block and empty-slot moves and their refusals.
+    test('lets an agent list the groups of another project, but not change them', async () => {
+      const chosen = await project('cowork');
+      const other = await project('cowork');
+      registerWorkspaceTypes(
+        new Map([
+          [chosen.id, 'cowork'],
+          [other.id, 'cowork'],
+        ]),
+      );
+      const { id: groupId } =
+        await SidebarItemGroupsService.sidebarItemGroupsService.create({
+          scope: scopeOf(other),
+          itemId: 'a',
+        });
+      const before = await groupFile(other);
+      await writeCoworkMigrationMap({ [chosen.id]: other.id });
+      const agent = { projectId: chosen.id, worktreeId: 'b' };
+      const refused = {
+        ok: false,
+        error: {
+          message:
+            "Couldn't change this because it belongs to another project. Change it there.",
+        },
+      };
+      try {
+        const renamed = await dispatchSidebarItemGroupAction(
+          { type: 'sidebar.item_groups.update', groupId, name: 'Renamed' },
+          agent,
+        );
+        const moved = await dispatchSidebarItemGroupAction(
+          { type: 'sidebar.item_groups.set_item', groupId },
+          agent,
+        );
+        expect(await groupFile(other)).toBe(before);
+        expect([renamed, moved]).toMatchObject([refused, refused]);
+        expect(
+          await dispatchSidebarItemGroupAction(
+            { type: 'sidebar.item_groups.list' },
+            agent,
+          ),
+        ).toMatchObject({ ok: true, result: { groups: [{ id: groupId }] } });
+      } finally {
+        await writeCoworkMigrationMap({});
+        coworkMigrationMapTestExports.resetCache();
+      }
+    });
+
     test.each(['cowork', 'app-advisor'] as const)(
       'moves a %s group as one block, and a kept empty group by its slot',
       async (kind) => {
@@ -4027,7 +6833,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
           }),
         ).resolves.toBeUndefined();
         expect(await raw(ws)).toBe(bytes(rows));
-        // Neither anchor: nothing moves.
         await expect(
           send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, { scope, groupId }),
         ).resolves.toBeUndefined();
@@ -4055,7 +6860,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
           memberIds: [],
         });
         expect(await groupFile(ws)).toBe(groupBytes([kept('c')]));
-        // The empty group moves only its slot: past the last row, no anchor.
         await expect(
           send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, {
             scope,
@@ -4128,8 +6932,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       );
     });
 
-    // CAN-4727 slice C: the channels on core.sidebar.group. These rows hold
-    // only once the channels dispatch.
     const restores: Array<{ mockRestore: () => void }> = [];
     function track<S extends { mockRestore: () => void }>(spy: S): S {
       restores.push(spy);
@@ -4207,7 +7009,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       expect(host.create.mock.calls).toEqual([
         [{ scope: operationScope, itemId: 'c' }],
       ]);
-      // The collapse toggle never reaches core.sidebar.group.update.
       expect(host.update.mock.calls).toEqual([
         [{ scope: operationScope, groupId, name: 'Review' }],
       ]);
@@ -4232,7 +7033,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       const served = DESKTOP_SIDEBAR_GROUP_HOST.create.bind(
         DESKTOP_SIDEBAR_GROUP_HOST,
       );
-      // The bridge closes after the channel's entry check, before the lock.
       track(
         jest
           .spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'create')
@@ -4250,7 +7050,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
         code: 'ENOENT',
       });
       expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
-      // Typed for a caller that reads codes.
       expect(
         await typed(
           runWithSidebarGroupCommitOptions({ canCommit: () => false }, () =>
@@ -4271,8 +7070,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       });
     });
 
-    // CAN-4727 slice G: the move-group channel on core.sidebar.group.move.
-    /** A project with `a` grouped and `b`, `c` loose, in manual order. */
     async function groupedProject(): Promise<{
       ws: Workspace;
       scope: object;
@@ -4303,13 +7100,10 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       expect(host.mock.calls).toEqual([
         [{ scope: { workspaceId: ws.id }, groupId, after: 'c' }],
       ]);
-      // The host is the only way in: the service gets the operation's
-      // request and this computer's commit options.
       expect(moveGroup.mock.calls).toEqual([
         [{ scope: { workspaceLocalId: ws.id }, groupId, after: 'c' }, {}],
       ]);
 
-      // With the host stubbed, the channel never reaches the service.
       moveGroup.mockClear();
       host.mockResolvedValueOnce(undefined);
       await send(IPC_CHANNELS.sidebarItemGroupsMoveGroup, {
@@ -4320,7 +7114,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       expect(host).toHaveBeenCalledTimes(2);
       expect(moveGroup).not.toHaveBeenCalled();
 
-      // Both anchors match no branch of the operation schema.
       const written = await raw(ws);
       expect(
         await typed(
@@ -4349,7 +7142,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       const served = DESKTOP_SIDEBAR_GROUP_HOST.moveGroup.bind(
         DESKTOP_SIDEBAR_GROUP_HOST,
       );
-      // The bridge closes after the channel's entry check, before the lock.
       track(
         jest
           .spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'moveGroup')
@@ -4370,7 +7162,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       expect({ groups: await groupFile(ws), registry: await raw(ws) }).toEqual(
         before,
       );
-      // Typed for a caller that reads codes.
       expect(
         await typed(
           runWithSidebarGroupCommitOptions({ canCommit: () => false }, () =>
@@ -4440,7 +7231,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
           ),
         ),
       ).toEqual(INVALID_ANCHOR);
-      // An empty group's own slot is its anchor (moveEmptyGroup).
       await send(IPC_CHANNELS.sidebarItemGroupsUpdate, {
         scope,
         groupId,
@@ -4465,7 +7255,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
         emptied,
       );
 
-      // A refusal frees its key; the same key then moves once and replays.
       const host = track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'moveGroup'));
       const key = randomUUID();
       expect(
@@ -4508,8 +7297,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
     test('no window, peer or remote device reaches a group write', async () => {
       const ws = await project('cowork');
       const operationScope = { workspaceId: ws.id };
-      // The generated set names them for main's daemon peer (CAN-9912 B-1);
-      // no renderer relay surface may call them.
       const sidebarNames = Object.values(INTERFACE_RELAY_ALLOWLIST).flatMap(
         (kinds) =>
           Object.values(kinds)
@@ -4529,17 +7316,14 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
         track(jest.spyOn(DESKTOP_SIDEBAR_GROUP_HOST, 'moveGroup')),
       ];
       const callers: CanopyCallerDescriptor[] = [
-        // A desktop window through the renderer relay.
         {
           ...desktop(['core.workspace.read', 'core.worktree.read']),
           principalId: 'local-desktop-renderer:main',
           clientInstanceId: 'electron-web-contents:1',
         },
-        // A paired computer's session over Remote Control.
         createRemoteControlCaller({ sessionId: 'session-1' }, [
           'core.worktree.read',
         ]),
-        // A remote device's core access.
         {
           ...desktop(['core.update.read', 'core.update.write']),
           principalId: 'remote-device:device-1',
@@ -4704,8 +7488,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
 
     test('a refusal before any write frees the key; a failure after one keeps it', async () => {
       const runtime = getActiveDesktopRuntime();
-      // The project is not readable yet, then becomes readable: the same key
-      // runs again.
       const missing = workspace('cowork');
       const key = randomUUID();
       const params = { scope: { workspaceId: missing.id }, itemId: 'c' };
@@ -4746,8 +7528,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
         retry: NEVER,
       });
 
-      // The registry order lands before the group file: a group file failure
-      // is the key's outcome, and a new key recovers.
       const ws = await project('cowork');
       const failing = track(
         jest
@@ -4778,9 +7558,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
     });
 
     test('a version refusal after the registry write keeps its key', async () => {
-      // A Work Entry project's registry order is installed before the group
-      // file, whose write re-reads the file first: a newer version installed
-      // in between refuses after the registry write.
       const ws = await project('cowork');
       const runtime = getActiveDesktopRuntime();
       const failing = track(
@@ -4851,8 +7628,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       ).resolves.toEqual({});
       expect(update).toHaveBeenCalledTimes(2);
 
-      // The same class from the worktree list commit, after the group file
-      // landed, is the key's outcome.
       update.mockReset();
       update.mockRejectedValueOnce(
         new W5CommitRefusedError(
@@ -4877,8 +7652,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
     });
 
     test('passes a code project scope and its group through unchanged', async () => {
-      // No Electron golden drives a code project's group file and worktree
-      // list writes; this pins only the layer above the unchanged service.
       const runtime = getActiveDesktopRuntime();
       const service = SidebarItemGroupsService.sidebarItemGroupsService;
       const stored: SidebarItemGroup = {
@@ -4951,8 +7724,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
         [{ scope: serviceScope, groupId: 'grp-1f0c' }, {}],
       ]);
 
-      // A code project's worktree list commit refusing after the group file
-      // landed is the key's outcome.
       spies.update.mockReset();
       spies.update.mockRejectedValueOnce(
         new W5CommitRefusedError(
@@ -4993,12 +7764,13 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       });
       const step = (
         target: { kind: 'id'; groupId: string } | { kind: 'remove' },
+        projectId = ws.id,
       ): Promise<unknown> =>
         actions.run(
           {
             action: 'move-to-group',
             inputs: {
-              task: { kind: 'project', projectId: ws.id, taskId: 'a' },
+              task: { kind: 'project', projectId, taskId: 'a' },
               target,
             },
           },
@@ -5033,7 +7805,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
       expect(await step({ kind: 'remove' })).toEqual(
         outputs('', '', false, 'removed'),
       );
-      // A typed refusal is still a successful step that did not group (D12).
       expect(await step({ kind: 'id', groupId: 'grp-gone' })).toEqual(
         outputs('', '', false, 'group_not_found'),
       );
@@ -5051,6 +7822,16 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
           { scope, itemId: 'a', groupId: 'grp-gone' },
         ],
       ]);
+
+      await writeCoworkMigrationMap({ 'older-tasks': ws.id });
+      try {
+        expect(
+          await step({ kind: 'id', groupId: created.id }, 'older-tasks'),
+        ).toEqual(outputs(created.id, created.name, true, ''));
+      } finally {
+        await writeCoworkMigrationMap({});
+        coworkMigrationMapTestExports.resetCache();
+      }
     });
 
     test('B-3 publishes the sidebar change after a daemon reorder or assignment', async () => {
@@ -5230,7 +8011,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
         expect(instruction).not.toHaveBeenCalled();
         advertised = true;
 
-        // G3: Cowork and the Default Bot stay in process, as before.
         instruction.mockClear();
         for (const kind of ['cowork', 'app-advisor'] as const) {
           const ws = await project(kind);
@@ -5240,8 +8020,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
           });
         }
         expect(host[0]).toHaveBeenCalledTimes(2);
-        // A paired remote window's write keeps its pairing check in process
-        // (CAN-8398), even for a code project.
         track(
           jest
             .spyOn(BridgeWindow, 'remoteBridgeCommitGuard')
@@ -5261,12 +8039,6 @@ describe('CAN-4727: sidebar group writes through the desktop dispatcher', () => 
 });
 
 describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', () => {
-  // Captured on the pre-move bodies. Delete and Archive from the app, Remote
-  // Control and the Portal hooks all end in deleteWorkEntry. Each row records
-  // the effects at the module exports work-entry-delete.ts and the archive
-  // capture call, the result or error, and what is left, so moving the body
-  // must leave every row as it is. Each row pins its chat route, so a new
-  // default rewrites none.
   type ChatRoute = 'in_process' | 'daemon';
   type Fault =
     | 'capture'
@@ -5281,15 +8053,15 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     | 'structure'
     | 'standalone'
     | 'broadcast'
+    | 'browserAbort'
     | 'browserCommit'
+    | 'registryExists'
     | 'watcherCommit';
   interface Failure {
     class: string;
     message: string;
-    /** WorkEntryRemovalRefusedError: the adapter's refusal and its cause. */
     refusal?: string;
     cause?: string;
-    /** A typed core error. */
     kind?: string;
     code?: string;
   }
@@ -5305,13 +8077,10 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
   }));
   const trace: string[] = [];
   const faults = new Set<Fault>();
-  /** Which `assertWorktreeCanBeRemoved` call finds active work; 0 is none. */
   let activeWorkAtCheck = 0;
   let browserCleanupPending = false;
-  /** What the browser prepare answers: null when the entry has no browser. */
   let browserOperation: string | null = 'browser-op';
   let queueAdmitted = true;
-  /** Runs inside the browser retirement's prepare, after the preflight. */
   let duringPrepare: (() => Promise<void>) | undefined;
   let chatFixture: ReturnType<typeof createChatStateServiceFixture> | undefined;
   let daemonRoute = false;
@@ -5336,7 +8105,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
   };
   const describeError = (error: unknown): string => {
     const { class: name, message, kind, code } = errorOf(error);
-    // A typed error names its kind and code, so a trace tells them apart.
     const typed =
       kind === undefined
         ? ''
@@ -5359,7 +8127,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     }
   }
 
-  /** The prototype every FileHandle shares, `sync` among its methods. */
   let fileHandleMethods: NodeFsPromises.FileHandle | undefined;
   const sharesSync = (value: unknown): value is NodeFsPromises.FileHandle =>
     typeof value === 'object' &&
@@ -5375,8 +8142,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
 
   beforeEach(async () => {
     installFixtureRemoval();
-    // Rows pin effects, not durability: skip the ~120 fsyncs a row makes
-    // (~700 ms on a loaded host). The file's afterEach restores them.
     if (!fileHandleMethods) throw new Error('No FileHandle methods to stub');
     jest.spyOn(fileHandleMethods, 'sync').mockResolvedValue(undefined);
     trace.length = 0;
@@ -5402,6 +8167,7 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     jest
       .spyOn(CoworkWorkEntries, 'workEntryRegistryExists')
       .mockImplementation(async (workspaceId) => {
+        fail('registryExists');
         const found = await exists(workspaceId);
         trace.push(`registry.exists ${String(found)}`);
         return found;
@@ -5468,7 +8234,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
         };
       });
 
-    // The chat handle the body drives, as the deletion lifecycle hands it on.
     const ChatArchive = await import('../../services/work-entry-chat-archive');
     const chatArchive = ChatArchive.workEntryChatArchive;
     jest
@@ -5546,9 +8311,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
           : Promise.resolve([]);
       });
 
-    // The real capture, run as S27b runs it: archive IO in process, the cost
-    // index stubbed. Its watcher cancel, and its own fence release when it
-    // fails, are recorded; it fails at the provider-state copy.
     const capture = ArchiveCapture.captureWorkEntryArchivedContainer;
     jest
       .spyOn(ArchiveCapture, 'captureWorkEntryArchivedContainer')
@@ -5579,9 +8341,9 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     jest.spyOn(cost, 'prepareEntryCostArchive').mockResolvedValue(undefined);
     jest.spyOn(cost, 'finishEntryCostArchive').mockResolvedValue(undefined);
     jest.spyOn(cost, 'captureEntryCostArchive').mockResolvedValue(undefined);
-    const io = await import('../../archive/archive-io-runner');
+    const io = await import('../../archive/desktop-archive-io-runner');
     const { executeArchiveIoRequest } =
-      await import('../../archive/archive-io-engine');
+      await import('../../archive/desktop-archive-io-engine');
     jest.spyOn(io, 'runArchiveIoRequest').mockImplementation((request) =>
       executeArchiveIoRequest(request, new AbortController().signal, {
         progress: () => {},
@@ -5601,8 +8363,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
       .mockImplementation((params) => {
         trace.push(`liveShare.end ${params.entryId ?? 'project'}`);
       });
-    // This file mocks the module, so spy on the mock itself; an import()
-    // hands back a copy the body never calls.
     const Structure = jest.requireMock<{
       scheduleDesktopStructureChanged: (source: string) => void;
     }>('../../services/desktop-structure-signal');
@@ -5626,11 +8386,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
         fail('broadcast');
       });
 
-    // As the real prepare (browser-profile-lifecycle.ts): for an entry with a
-    // browser task, the hook runs before the views close and again as the
-    // browser service disposes them (no live views); a throw aborts this
-    // retirement inside prepare, through a call the export spy can't see, so
-    // it is recorded here. With no browser task it answers null, no hook.
     jest
       .spyOn(BrowserLifecycle, 'prepareTaskBrowserRetirement')
       .mockImplementation(
@@ -5654,7 +8409,9 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
       .spyOn(BrowserLifecycle, 'abortTaskBrowserRetirement')
       .mockImplementation((operationId) => {
         trace.push(`browser.abort ${String(operationId)}`);
-        return Promise.resolve();
+        return faults.has('browserAbort')
+          ? Promise.reject(failure('browserAbort'))
+          : Promise.resolve();
       });
     jest
       .spyOn(BrowserLifecycle, 'commitTaskBrowserRetirement')
@@ -5680,8 +8437,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
           : Promise.resolve();
       },
     } as unknown as ReturnType<typeof Watchers.getAppAdvisorWatcherService>);
-    // The host call, its keyed-replay mark (the onArchiveCommitted the body
-    // runs) and how the adapter maps a failure, before core types it.
     const served = DESKTOP_WORK_ENTRY_HOST.delete.bind(DESKTOP_WORK_ENTRY_HOST);
     jest
       .spyOn(DESKTOP_WORK_ENTRY_HOST, 'delete')
@@ -5705,7 +8460,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
       });
     const Secrets = await import('../../agent-secrets/lifecycle');
     jest.spyOn(Secrets, 'revokeScopeChatSecrets').mockImplementation(() => {
-      // The scripted daemon's own wipe revokes too; only main's call counts.
       if (!daemonWiping) trace.push('secrets.revoke');
       return Promise.resolve();
     });
@@ -5728,10 +8482,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     chatFixture = undefined;
   });
 
-  /**
-   * A workspace with rows a and b, a with a chat, on a pinned chat route:
-   * main's own chat state, or a scripted daemon over the same repository.
-   */
   async function setup(
     kind: 'cowork' | 'bot' | 'unregistered',
     route: ChatRoute,
@@ -5740,11 +8490,11 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     await seed(ws, `${bytes(rows)}\n`);
     const routes = await import('../../canopy-runtime/daemon-chat-scope-route');
     if (route === 'in_process') {
+      legacyW5StorageControls().setAgentHostInProcessForTest(true);
       const inProcess = routes.createChatScopeRoute({
         route: () => 'in_process',
       });
       jest.spyOn(routes, 'createChatScopeRoute').mockReturnValue(inProcess);
-      // A Bot's chats must sit inside its folder.
       const chats = createChatStateServiceFixture({
         ...(kind === 'bot' ? { canonicalPaths: true } : {}),
         scopeRoute: inProcess,
@@ -5768,12 +8518,12 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     jest.spyOn(ChatState, 'getChatStateService').mockImplementation(() => {
       throw new Error('Main cannot open chat state');
     });
-    const chats = createChatStateServiceFixture();
+    const chats = createChatStateServiceFixture({
+      daemonStorage: true,
+      scopeRoute: routes.createChatScopeRoute({ route: () => 'in_process' }),
+    });
     chatFixture = chats;
     await chats.createChat({ projectId: ws.id, worktreeId: 'a' });
-    // The daemon's own answer to a complete or abort whose fence it no longer
-    // holds (chat-host-scope.ts fenceNotFound). Parsed against both routes'
-    // declared errors, so an undeclared payload fails setup, never a row.
     const { CORE_CHAT_SCOPE_INSTRUCTION_DEFINITIONS: scopeDefinitions } =
       await import('@canopy/protocol/canopy-core');
     const fenceNotFound = scopeDefinitions[
@@ -5787,10 +8537,8 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     scopeDefinitions['core.chat.scope.deletion.abort'].error.parse(
       fenceNotFound,
     );
-    /** Thrown as the daemon client throws a declared error reply. */
     const noFence = (): CanopyClientError =>
       markCanopyAnswer(new CanopyClientError(fenceNotFound));
-    /** Fences a failed complete ended; the daemon holds none of them. */
     const ended = new Set<string>();
     let captures = 0;
     const daemon = routes.createChatScopeRoute({
@@ -5860,11 +8608,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     return ws;
   }
 
-  /**
-   * The registry rows, entry a's archive (its lock and captured chats) and,
-   * on the daemon route, whether a's chat is still live. Cleanup is stubbed,
-   * so main's own chat files are not a delete's effect here.
-   */
   async function left(ws: Workspace): Promise<Record<string, unknown>> {
     const registry = await readFile(registryPath(ws), 'utf8').then(
       (text) =>
@@ -5902,7 +8645,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     };
   }
 
-  /** core.workEntry.delete on the desktop host, as Delete and Archive call it. */
   const coreDelete = createCanopyDispatcher({
     profile: 'core',
     definitions: {
@@ -5923,7 +8665,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
       streams: {},
     },
   });
-  /** Delete or Archive through core.workEntry.delete on the desktop host. */
   function viaCore(
     ws: Workspace,
     lockAfterArchive?: boolean,
@@ -5948,7 +8689,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     );
   }
 
-  /** The Portal's three hooks; `refuse` names the call that throws. */
   function portalHooks(
     refuse: { beforeTeardown?: number; confirm?: boolean } = {},
   ): {
@@ -5982,9 +8722,7 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     'retention.read',
     'queue.assertDeletable',
   ];
-  /** The browser prepare for an entry with a browser task. */
   const PREPARE = [`browser.prepare ${T0}`, 'browser.disposeViews'];
-  /** At the archive lock, up to the session drain. */
   const AT_LOCK = [
     'registry.read strict',
     'sessions.assertRemovable',
@@ -5999,7 +8737,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
       archivedChatsWiped,
       modeWriteHoldHeld: true,
     })}`;
-  /** From the mode-hold discard to the row removal and both releases. */
   const REMOVAL = (archivedChatsWiped: boolean): string[] => [
     'modeHold.discard',
     'telemetry.drain',
@@ -6009,7 +8746,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     'dataHold.release',
     'modeHold.release',
   ];
-  /** The participants after the commit point, in delete's order. */
   const PARTICIPANTS = [
     'queue.commit',
     'ledger.archived {"retained":true}',
@@ -6020,14 +8756,12 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     'browser.commit owner_removed browser-op',
     'watchers.commitCancellation',
   ];
-  /** The retirement's settlement when the row is still the captured one. */
   const ABORTED = [
     'registry.exists true',
     'registry.read strict',
     'browser.abort browser-op',
     'watchers.releaseFence',
   ];
-  /** A delete that commits; `mark` is the caller's onArchiveCommitted. */
   function committed(
     route: ChatRoute,
     capture: string,
@@ -6064,12 +8798,10 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
           capture,
           'watchers.cancelScope',
           'daemon.capture storage',
-          // Inside publish, so before the daemon confirms the wipe.
           mark,
           'daemon.complete storage wipe=true',
           'secrets.revoke',
           'chats.publish.exit wiped=true',
-          // The wipe lands before the discard, drain and hold.
           ...REMOVAL(true),
           'chats.scopeDeletion.exit',
           ...PARTICIPANTS,
@@ -6080,7 +8812,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
   const KEPT = [`a@${T0}`, `b@${T0}`];
   const REMOVED = [`b@${T0}`];
   const DONE: Outcome = { result: { browserCleanupPending: false } };
-  /** core.workEntry.delete's answer to a failure the adapter doesn't map. */
   const INTERNAL: Outcome = {
     error: {
       class: 'CanopyOperationError',
@@ -6114,8 +8845,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     async (_name, route, lockAfterArchive, capture, archive) => {
       const ws = await setup('cowork', route);
       expect(await outcome(viaCore(ws, lockAfterArchive))).toEqual(DONE);
-      // core.workEntry.delete passes false for a plain delete; the capture
-      // gets no lock option at all then.
       expect(trace).toEqual([
         `host.delete lockAfterArchive=${String(lockAfterArchive === true)}`,
         ...committed(route, capture),
@@ -6211,7 +8940,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
           }),
         ),
       ).toEqual(DONE);
-      // The dispose point's two checks, the lock's, then the capture's.
       const steps = committed(
         route,
         'archive.capture',
@@ -6258,7 +8986,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
         `browser.prepare ${T0}`,
         'hook.beforeTeardown 1',
         'browser.prepare aborts browser-op',
-        // Never prepared: no registry read and no abort of delete's own.
         'watchers.releaseFence',
         'chats.lifecycle.exit',
       ],
@@ -6362,7 +9089,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     },
   };
   test.each<[string, string[] | 'missing', string[]]>([
-    // Another incarnation or no row: the retirement commits, never aborts.
     [
       'replaced',
       [`a@${T1}`, `b@${T0}`],
@@ -6381,14 +9107,11 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
         'browser.commit owner_removed browser-op',
       ],
     ],
-    // An unreadable registry proves nothing: no commit, abort or release.
     ['gone with its registry', 'missing', ['registry.exists false']],
   ])(
     'an entry %s between the preflight and the archive lock is refused',
     async (change, registry, settlement) => {
       const ws = await setup('cowork', 'in_process');
-      // Replaced by rename, as the registry writer publishes: a journal
-      // checkpoint's summary-stamp refresh can read it meanwhile.
       duringPrepare = async (): Promise<void> => {
         if (registry === 'missing') {
           await rm(registryPath(ws));
@@ -6456,14 +9179,12 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     expect(
       await outcome(deleteWorkEntry({ workspaceId: ws.id, entryId: 'a' })),
     ).toEqual(UNSERVED);
-    // No browser prepare, fence release or queue rollback.
     expect(trace).toEqual(PREFLIGHT);
     expect(await left(ws)).toEqual({ registry: KEPT, archive: 'none' });
   });
 
   test('a queue refusal at the archive lock rolls nothing back', async () => {
     const ws = await setup('unregistered', 'in_process');
-    // Admitted at the retirement, then not when the deletion begins.
     duringPrepare = (): Promise<void> => {
       queueAdmitted = false;
       return Promise.resolve();
@@ -6526,7 +9247,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
         return { other, first, again };
       },
     );
-    // Another entry's call leaves the retirement unspent.
     expect(runs).toEqual({ other: invalid, first: DONE, again: invalid });
     expect(trace).toEqual(
       committed('in_process', 'archive.capture').filter(
@@ -6539,30 +9259,73 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     });
   });
 
-  test('a capture failure rolls back, keeps no archive, and capture and the retirement each release the watcher fence', async () => {
-    faults.add('capture');
+  const UNSETTLED =
+    'log.warn Could not settle a failed Work Entry deletion.: string: "Error"';
+  test.each<[string, Fault | undefined, string[]]>([
+    [
+      'capture and the retirement each release the watcher fence',
+      undefined,
+      ABORTED,
+    ],
+    [
+      'a failed browser abort does not replace its error',
+      'browserAbort',
+      [...ABORTED.slice(0, -1), UNSETTLED, 'watchers.releaseFence'],
+    ],
+    [
+      'a failed registry check does not replace its error',
+      'registryExists',
+      [UNSETTLED],
+    ],
+  ])(
+    'a capture failure rolls back and keeps no archive: %s',
+    async (_name, second, settlement) => {
+      faults.add('capture');
+      if (second) faults.add(second);
+      const ws = await setup('cowork', 'in_process');
+      expect(await outcome(viaCore(ws))).toEqual(INTERNAL);
+      expect(trace).toEqual([
+        'host.delete lockAfterArchive=false',
+        ...PREFLIGHT,
+        'chats.lifecycle.enter',
+        ...PREPARE,
+        ...AT_LOCK,
+        'chats.scopeDeletion.enter',
+        'modeHold.suspend',
+        'chats.publish.enter',
+        'archive.capture',
+        'watchers.cancelScope',
+        'watchers.releaseFence',
+        'modeHold.release',
+        'queue.rollback {"sessionsDestroyed":true}',
+        ...settlement,
+        'chats.lifecycle.exit',
+        'host.error Error: capture failed',
+      ]);
+      expect(await left(ws)).toEqual({ registry: KEPT, archive: 'none' });
+    },
+  );
+
+  test('a failed browser abort still surfaces when the operation itself did not fail', async () => {
+    faults.add('browserAbort');
     const ws = await setup('cowork', 'in_process');
-    expect(await outcome(viaCore(ws))).toEqual(INTERNAL);
+    const { withWorkEntryDeletionRetirement } =
+      await import('../work-entry-delete');
+    expect(
+      await outcome(
+        withWorkEntryDeletionRetirement(
+          { workspaceId: ws.id, entryId: 'a' },
+          (): Promise<string> => Promise.resolve('kept'),
+        ),
+      ),
+    ).toEqual(refused('browserAbort failed'));
     expect(trace).toEqual([
-      'host.delete lockAfterArchive=false',
       ...PREFLIGHT,
       'chats.lifecycle.enter',
       ...PREPARE,
-      ...AT_LOCK,
-      'chats.scopeDeletion.enter',
-      'modeHold.suspend',
-      'chats.publish.enter',
-      'archive.capture',
-      'watchers.cancelScope',
-      // Capture's own release, before delete rolls back.
-      'watchers.releaseFence',
-      'modeHold.release',
-      'queue.rollback {"sessionsDestroyed":true}',
       ...ABORTED,
       'chats.lifecycle.exit',
-      'host.error Error: capture failed',
     ]);
-    expect(await left(ws)).toEqual({ registry: KEPT, archive: 'none' });
   });
 
   test.each<[Fault, string[]]>([
@@ -6657,7 +9420,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
       faults.add(fault);
       const ws = await setup('cowork', 'in_process');
       expect(await outcome(viaCore(ws, true))).toEqual({
-        // A failed browser commit leaves the cleanup pending.
         result: { browserCleanupPending: fault === 'browserCommit' },
       });
       const steps = [
@@ -6677,10 +9439,8 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     },
   );
 
-  /** How a trace line shows the scripted daemon's fenceNotFound. */
   const FENCE_NOT_FOUND =
     'CanopyOperationError(not_found core.chat.scope.fenceNotFound): No such deletion fence is held.';
-  /** A daemon delete that stops at the wipe, after the published capture. */
   const STOPPED_AT_WIPE = [
     'host.delete lockAfterArchive=false',
     ...PREFLIGHT,
@@ -6698,7 +9458,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
     'core.markPersisted',
     'daemon.complete storage wipe=true',
     'daemon.abort storage',
-    // No discard, drain or data hold before the daemon confirms the wipe.
     'modeHold.release',
     'queue.rollback {"sessionsDestroyed":true}',
     ...ABORTED,
@@ -6709,8 +9468,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
   test('a failed daemon wipe keeps the row, the chats and the published archive; a retry removes them', async () => {
     faults.add('wipe');
     const ws = await setup('cowork', 'daemon');
-    // The daemon's own error reaches the host as it sent it; its scope code
-    // is not one core.workEntry.delete declares, so core answers internal.
     expect(await outcome(viaCore(ws))).toEqual({
       error: {
         class: 'CanopyOperationError',
@@ -6744,7 +9501,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
   test('a daemon wipe it rejects is refused as protected through core.workEntry.delete', async () => {
     faults.add('wipeRejected');
     const ws = await setup('cowork', 'daemon');
-    // The route's refusal names a Bot's Primary chat even for a Cowork entry.
     const protectedMessage = "A Bot's Primary chat cannot be deleted.";
     expect(await outcome(viaCore(ws))).toEqual({
       error: {
@@ -6789,12 +9545,6 @@ describe('deleteWorkEntry, traced before its body moves into core (CAN-10574)', 
 });
 
 describe('CAN-4727: work-entries:update through the desktop dispatcher', () => {
-  // Migration golden for the update channel, captured on develop before the
-  // channel moved onto the desktop dispatcher: the registry bytes each patch
-  // leaves, every refusal the direct path gives, and when the standalone
-  // summary and the telemetry refresh fire. Since CAN-9912 L6 W5 a local
-  // window's update is core-daemon's, so these run as a paired remote window,
-  // which keeps every patch in process.
   describe('the work-entries:update channel', () => {
     let remoteWindow: jest.SpyInstance<boolean, [{ id: number }]>;
     beforeEach(() => {
@@ -6877,7 +9627,6 @@ describe('CAN-4727: work-entries:update through the desktop dispatcher', () => {
           status: 'done',
         };
         expect(await raw(ws)).toBe(bytes([renamed, rows[1]]));
-        // A pin alone leaves the activity watermark where it was.
         setClock(T2);
         await update({ projectId: ws.id, entryId: 'a', pinned: true });
         expect(await raw(ws)).toBe(
@@ -6900,7 +9649,6 @@ describe('CAN-4727: work-entries:update through the desktop dispatcher', () => {
         expect(await raw(ws)).toBe(
           bytes([
             { ...rows[0], lastTouchedAt: T2, hasUserChanges: true },
-            // New keys follow the row's existing keys.
             { ...rows[1], hasUserChanges: true, lastTouchedAt: T2 },
           ]),
         );
@@ -7017,8 +9765,6 @@ describe('CAN-4727: work-entries:update through the desktop dispatcher', () => {
       expect(signals).toEqual(['summary', 'telemetry:a']);
     });
 
-    // CAN-4727 PR D: the channel on core.workEntry.update. These rows hold
-    // only once the channel dispatches.
     const WRITER: CanopyCallerDescriptor = {
       principalId: 'local-desktop-user',
       clientInstanceId: 'work-entry-update-test',
@@ -7059,8 +9805,6 @@ describe('CAN-4727: work-entries:update through the desktop dispatcher', () => {
       await expect(
         update({ projectId: ws.id, entryId: 'a', title: 'Renamed' }),
       ).resolves.toBeUndefined();
-      // The host also gets the call's signal (CAN-9912 L6 W5); the desktop
-      // host does not use it.
       expect(served.mock.calls.map((call) => call.slice(0, 3))).toEqual([
         [ws.id, 'a', { title: 'Renamed' }],
       ]);
@@ -7261,8 +10005,6 @@ describe('CAN-4727: work-entries:update through the desktop dispatcher', () => {
 });
 
 describe("core-daemon's update deadline guard (CAN-9912 L6 W5)", () => {
-  // The daemon checks it before the registry write, the rename and each
-  // retry. The clock decides too: the signal's timer may run late.
   test('refuses past the absolute deadline even while the signal is live', () => {
     const live = new AbortController().signal;
     const at = Date.parse('2026-12-17T04:00:00.000Z');
@@ -7293,8 +10035,6 @@ describe("core-daemon's update deadline guard (CAN-9912 L6 W5)", () => {
 });
 
 describe("a local window's Work Entry update on core-daemon (CAN-9912 L6 W5)", () => {
-  // Main holds the lifecycle guards across a rename or status change and
-  // refreshes the summary and telemetry after the daemon answers.
   const platform = jest.requireMock<{
     hostPlatformOperatingSystem: jest.Mock<string, []>;
   }>('@canopy/core-platform');
@@ -7324,7 +10064,6 @@ describe("a local window's Work Entry update on core-daemon (CAN-9912 L6 W5)", (
     )(),
   );
   let offered = true;
-  // Revision 2 serves title and status; an older daemon serves only the pin.
   let updateRevision: number | undefined = 2;
   const session = jest.fn(() =>
     Promise.resolve({
@@ -7460,7 +10199,6 @@ describe("a local window's Work Entry update on core-daemon (CAN-9912 L6 W5)", (
       expect(instruction).toHaveBeenCalledTimes(1);
       expect(dispatched).not.toHaveBeenCalled();
       expect(groupSignals).toEqual([]);
-      // A Bot project republishes no standalone summary, as in process.
       expect(signals).toEqual(['telemetry:missing']);
     });
 
@@ -7647,7 +10385,6 @@ describe("a local window's Work Entry update on core-daemon (CAN-9912 L6 W5)", (
           ),
         ).toMatchObject({ kind: 'unavailable' });
         const [[, , call]] = instruction.mock.calls;
-        // The daemon starts it only before the pin's deadline.
         expect(
           Date.parse(
             (call.metadata as { deadlineAt?: string }).deadlineAt ?? '',
@@ -7657,8 +10394,6 @@ describe("a local window's Work Entry update on core-daemon (CAN-9912 L6 W5)", (
         expect(signals).toEqual([]);
         expect(groupSignals).toEqual([ws.id]);
         expect(listChanged).toEqual([ws.id]);
-        // The daemon's late commit, after main's first read: the next read
-        // sees it and refreshes.
         await new Promise((resolve) => setTimeout(resolve, 100));
         await seed(
           ws,
@@ -7667,7 +10402,6 @@ describe("a local window's Work Entry update on core-daemon (CAN-9912 L6 W5)", (
         for (let tick = 0; tick < 300 && listChanged.length < 3; tick += 1)
           await new Promise((resolve) => setTimeout(resolve, 5));
         expect(listChanged).toEqual([ws.id, ws.id, ws.id]);
-        // Each refresh also tells this computer's windows to reload the rows.
         expect(rendererSend.mock.calls).toEqual(
           Array.from({ length: 3 }, () => [
             IPC_CHANNELS.standaloneChatMetaUpdated,
@@ -7740,9 +10474,6 @@ describe("a local window's Work Entry update on core-daemon (CAN-9912 L6 W5)", (
 });
 
 describe('work-entries:list rows on core-daemon (CAN-9912 L6 W5)', () => {
-  // A local window's list projects the rows core-daemon read; a paired
-  // remote window, a daemon that cannot answer and rows main's codec rejects
-  // keep main's own read. A summary backfill answers main's own repository read.
   const platform = jest.requireMock<{
     hostPlatformOperatingSystem: jest.Mock<string, []>;
   }>('@canopy/core-platform');
@@ -7822,7 +10553,6 @@ describe('work-entries:list rows on core-daemon (CAN-9912 L6 W5)', () => {
         'core.workEntry.list',
         { workspaceId: ws.id },
       ]);
-      // Bounded by the list's deadline, in main and on the daemon.
       expect(options?.signal).toBeInstanceOf(AbortSignal);
       expect(Date.parse(options?.metadata.deadlineAt ?? '')).toBeGreaterThan(
         Date.now(),
@@ -7859,7 +10589,6 @@ describe('work-entries:list rows on core-daemon (CAN-9912 L6 W5)', () => {
         WORK_ENTRY_LIST_DEADLINE.ms = 5;
         daemon.mockReturnValue(new Promise<never>(() => undefined));
       }
-      // The query itself stalls: the deadline aborts it.
       const stalledQuery = jest.fn<
         Promise<never>,
         [string, unknown, { signal: AbortSignal }]
@@ -7890,11 +10619,6 @@ describe('work-entries:list rows on core-daemon (CAN-9912 L6 W5)', () => {
 });
 
 describe('CAN-4727: work-entries:reorder through the desktop dispatcher', () => {
-  // Migration golden for the channel: its bytes, order, signals and
-  // refusals under the Cowork, App Advisor and Bot roots, captured on develop
-  // before the channel moved onto the desktop dispatcher. Since CAN-9912 L6
-  // W5 only a paired remote window keeps that path, silent toward the
-  // daemon; a local window's reorder is decided by core-daemon.
   describe('the work-entries:reorder channel', () => {
     const platform = jest.requireMock<{
       hostPlatformOperatingSystem: jest.Mock<string, []>;
@@ -7962,8 +10686,6 @@ describe('CAN-4727: work-entries:reorder through the desktop dispatcher', () => 
       return 'resolved';
     }
 
-    // CAN-4727: a sparse array crosses IPC as a few bytes, and the
-    // dispatcher's schema check would cost one issue per hole in Electron main.
     describe('refuses an entryIds list main cannot validate cheaply', () => {
       const invalid = { kind: 'invalid_argument', retry: { kind: 'never' } };
 
@@ -8037,7 +10759,6 @@ describe('CAN-4727: work-entries:reorder through the desktop dispatcher', () => 
         } catch (error) {
           outage = error instanceof CanopyOperationError && error.payload;
         }
-        // No trusted host here: main refuses before opening a session.
         expect(outage).toEqual({
           ...DAEMON_OUTAGE,
           details: { reason: 'host_unavailable', effects: 'none' },
@@ -8237,7 +10958,6 @@ describe('CAN-4727: work-entries:reorder through the desktop dispatcher', () => 
               kind: 'unavailable',
               retry: { kind: 'after_refresh', resource: 'workspaces' },
             });
-            // Nothing is known yet: no refresh before the daemon answers.
             expect(listChanged).toEqual([]);
             const next = reorder({
               projectId: ws.id,
@@ -8301,7 +11021,6 @@ describe('CAN-4727: work-entries:reorder through the desktop dispatcher', () => 
           answers.push(
             typed('unavailable', 'core.workEntry.workspaceUnavailable'),
           );
-          // The window gets the typed refusal, not "may have been saved".
           expect(
             await refusal(
               reorder({ projectId: ws.id, entryIds: ['c', 'a', 'b'] }),
@@ -8432,10 +11151,6 @@ describe('CAN-4727: work-entries:reorder through the desktop dispatcher', () => 
     });
   });
 
-  // `core.workEntry.reorder` on a dispatcher, over the portable Work Entry
-  // repository with real files: the grant refusal before entry, each error
-  // code with its kind and retry, the revision compare-and-swap, and keyed
-  // replay.
   describe('core.workEntry.reorder on a dispatcher', () => {
     interface Row {
       id: string;
@@ -8998,8 +11713,6 @@ describe('CAN-4727: work-entries:reorder through the desktop dispatcher', () => 
   });
 });
 
-// CAN-9256: a work entry's id names its chat storage folder, so an explicit
-// id over 128 characters is refused before the registry is written.
 describe('explicit work entry ids over the 128-character cap (CAN-9256)', () => {
   beforeAll(() => {
     setWorkEntryRegistryReconciler((_workspaceId, entries) =>
@@ -9043,14 +11756,11 @@ describe("A Bot's planned entry is a replay only while it exists (CAN-10110)", (
     const ws = workspace('cowork');
     await createWorkEntry(ws.id, { id: 'planned', createdBy });
     expect(mockBotAdmission.calls).toBe(1);
-    // The Bot is now at its limit: a replay of its entry is still answered.
     mockBotAdmission.refuse = true;
     const replay = await createWorkEntry(ws.id, { id: 'planned', createdBy });
     expect(replay.entry.id).toBe('planned');
     expect(mockBotAdmission.calls).toBe(1);
 
-    // A removal holds the entry transaction while the replay's first read
-    // still sees the entry; the replay must not recreate it unadmitted.
     let release = (): void => undefined;
     const gate = new Promise<void>((done) => {
       release = done;
@@ -9071,11 +11781,6 @@ describe("A Bot's planned entry is a replay only while it exists (CAN-10110)", (
   });
 });
 
-// CAN-9488: the rows of the Work Entry repository test that the budget prune
-// deleted (packages/core-runtime/src/node/work-entries/__tests__/
-// work-entry-repository.test.ts at ba690578057^1), on the core repository
-// with injected roots and ports. Two rows are not restored; develop covers
-// them (see scripts/golden-why/CAN-9488.json).
 describe('the Work Entry repository on injected ports (restored)', () => {
   interface Row {
     id: string;
@@ -9159,7 +11864,6 @@ describe('the Work Entry repository on injected ports (restored)', () => {
       io: {
         readText: (path) =>
           readFile(path, 'utf8').catch((error: unknown) => {
-            // Not `instanceof Error`: fs errors can come from another realm.
             if (
               typeof error === 'object' &&
               error !== null &&
@@ -9264,7 +11968,6 @@ describe('the Work Entry repository on injected ports (restored)', () => {
           expect.objectContaining({ message: 'group rollback' }),
         ],
       });
-      // A refused grouped write without a reconciler never reaches the disk.
       reconciliation = undefined;
       renameHook = undefined;
       await expect(
@@ -9300,12 +12003,10 @@ describe('the Work Entry repository on injected ports (restored)', () => {
       const first = repository.transact(COWORK, (tx) =>
         tx.write({ version: 1, entries: [{ ...a, pinned: true }] }),
       );
-      // Queued behind the first write; the tombstone lands before it runs.
       const second = repository.removeRow(COWORK, 'a');
       await expect(first).rejects.toMatchObject(deleted);
       await expect(second).rejects.toMatchObject(deleted);
       await retired;
-      // The post-rename admission check: the install stays, the group rolls back.
       expect(await raw(COWORK)).toBe(bytes([{ ...a, pinned: true }]));
       expect(rollbacks).toEqual(['rollback']);
       expect(repository.isRetired(COWORK)).toBe(true);
@@ -9334,7 +12035,6 @@ describe('the Work Entry repository on injected ports (restored)', () => {
       expect(file.entries).toEqual([a, b]);
       expect(revision).toMatch(/^wer1-[0-9a-f]{32}$/);
       expect(revision).toBe(workEntryRegistryRevision([a, b]));
-      // Order and row identity change the revision; a new createdAt is a new row.
       expect(workEntryRegistryRevision([b, a])).not.toBe(revision);
       expect(
         workEntryRegistryRevision([{ id: 'a', createdAt: T1 }, b]),
@@ -9344,7 +12044,6 @@ describe('the Work Entry repository on injected ports (restored)', () => {
         revision: workEntryRegistryRevision([]),
       });
 
-      // A display-field write keeps the revision, so a guarded write still runs.
       await repository.transact(COWORK, (tx) =>
         tx.write({ version: 1, entries: [pinnedA, b] }),
       );
@@ -9389,7 +12088,6 @@ describe('the Work Entry repository on injected ports (restored)', () => {
       });
       expect(await raw(COWORK)).toBe(bytes([pinnedA, b]));
 
-      // An edit made on disk outside the repository is a conflict too.
       const beforeOutsideEdit = await repository.readWithRevision(COWORK);
       await seed(COWORK, bytes([pinnedA]));
       await expect(
@@ -9439,12 +12137,10 @@ describe('the Work Entry repository on injected ports (restored)', () => {
       expect(listChanged).toEqual([]);
       await repository.removeRow(COWORK, 'a', { expectedCreatedAt: T0 });
       expect(await raw(COWORK)).toBe(bytes([b]));
-      // An absent row is already gone; without the guard nothing is refused.
       await repository.removeRow(COWORK, 'a', { expectedCreatedAt: T0 });
       await repository.removeRow(COWORK, 'b');
       expect(await raw(COWORK)).toBe(bytes([]));
 
-      // A guarded removal queued behind a retire reports the deletion.
       await seed(COWORK, bytes([a]));
       let release = (): void => undefined;
       const gate = new Promise<void>((resolve) => {
@@ -9481,7 +12177,6 @@ describe('the Work Entry repository on injected ports (restored)', () => {
     });
 
     test('a raw install keeps the bytes, refuses an invalid file and skips the reconciler', async () => {
-      // Bytes that are not valid UTF-8 inside a string still parse, as cp kept them.
       const text = Buffer.concat([
         Buffer.from(
           `{"version":1,"entries":[{"id":"a","createdAt":"${T0}","t":"`,
@@ -9521,7 +12216,7 @@ describe('the Work Entry repository on injected ports (restored)', () => {
   });
 });
 
-describe('standalone-chat archive reads stay in process (CAN-9199 S37, CAN-8398)', () => {
+describe('standalone-chat archive reads go to core-daemon (CAN-9199 S37, CAN-8398, CAN-6995)', () => {
   const platform = jest.requireMock<{
     hostPlatformOperatingSystem: jest.Mock;
   }>('@canopy/core-platform');
@@ -9533,23 +12228,82 @@ describe('standalone-chat archive reads stay in process (CAN-9199 S37, CAN-8398)
   });
 
   test.each(['darwin', 'linux', 'win32'] as const)(
-    // CAN-6995 Path 2: the compiled rows keep chats with Electron main, so
-    // archive reads stay in process; the daemon route's read moves to the
-    // flip layer with those rows.
-    'reads the local archive and summary under the compiled route on %s',
+    'reads the local archive and summary through core-daemon on %s',
     async (os) => {
       platform.hostPlatformOperatingSystem.mockReturnValue(os);
+      jest
+        .spyOn(AgentHostRoute, 'selectAgentHostRoute')
+        .mockReturnValue('daemon');
+      const ws = workspace('cowork');
+      const chatId = 'archived-local';
+      const historyDir = join(ws.root, 'chat-history', chatId);
+      type Files = Record<string, string>;
+      async function archiveFiles(): Promise<Files> {
+        const files: Files = {};
+        for (const relative of await readdir(historyDir, { recursive: true })) {
+          const path = join(historyDir, relative);
+          if ((await stat(path)).isFile())
+            files[relative] = (await readFile(path)).toString('base64');
+        }
+        return files;
+      }
+      const daemonModule = createDaemonChatHistoryArchiveModule({
+        storage: createDaemonChatHistoryArchiveStorage({
+          dataRoot,
+          getRepository: () => undefined,
+        }),
+      });
+      const daemon = createCanopyDispatcher({
+        profile: 'core',
+        definitions: daemonModule.definitions,
+        handlers: daemonModule.handlers,
+      });
+      const atDaemon: { start?: Files; end?: Files } = {};
+      const query = jest.fn(
+        async (operation: string, params: unknown): Promise<unknown> => {
+          if (operation === 'core.chat.storedAttachments.get')
+            return {
+              messages: [{ messageId: 'prompt', attachments: [] }],
+              unknownMessageIds: [],
+            };
+          atDaemon.start = await archiveFiles();
+          const result: unknown = await daemon.query(
+            'core.chat.history.archive.get',
+            CORE_CHAT_HISTORY_ARCHIVE_QUERY_DEFINITIONS[
+              'core.chat.history.archive.get'
+            ].params.parse(params),
+            {
+              caller: {
+                principalId: 'local-desktop-user',
+                clientInstanceId: 'electron-main:chat-reads',
+                authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+                interfaceKind: 'desktop',
+                grants: ['core.chat.read'],
+              },
+            },
+          );
+          atDaemon.end = await archiveFiles();
+          expect(operation).toBe('core.chat.history.archive.get');
+          return result;
+        },
+      );
       const connections = jest.mocked(
         DaemonAccess.getElectronDaemonConnections,
       );
       connections.mockClear();
-      const filesContext = jest.spyOn(
-        DaemonAccess,
-        'getElectronDaemonFilesContext',
+      const get = jest.fn().mockResolvedValue({ client: { query } });
+      connections.mockReturnValue({ get } as unknown as ReturnType<
+        typeof DaemonAccess.getElectronDaemonConnections
+      >);
+      const filesContext = jest.mocked(
+        DaemonAccess.getElectronDaemonFilesContext,
       );
-      const ws = workspace('cowork');
-      const chatId = 'archived-local';
-      const historyDir = join(ws.root, 'chat-history', chatId);
+      filesContext.mockClear();
+      filesContext.mockResolvedValue({
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+      } as unknown as Awaited<
+        ReturnType<typeof DaemonAccess.getElectronDaemonFilesContext>
+      >);
       await mkdir(historyDir, { recursive: true });
       await writeFile(join(historyDir, 'summary.md'), 'Local summary');
       const tab: PersistedChatTab = {
@@ -9586,17 +12340,19 @@ describe('standalone-chat archive reads stay in process (CAN-9199 S37, CAN-8398)
           throw new Error(`No handler for ${channel}`);
         return (request) => {
           const reply: unknown = Reflect.apply(registered, undefined, [
-            undefined,
+            { sender: { id: 1 } },
             request,
           ]);
           return reply;
         };
       }
       const request = { projectId: ws.id, chatId };
+      const beforeRead = await archiveFiles();
 
       const archive = await handler(IPC_CHANNELS.standaloneChatReadArchive)(
         request,
       );
+      const afterRead = await archiveFiles();
       const localTab: unknown = expect.objectContaining({
         id: chatId,
         title: 'Local archive',
@@ -9618,8 +12374,27 @@ describe('standalone-chat archive reads stay in process (CAN-9199 S37, CAN-8398)
         summary: 'Local summary',
         legacySummaryOnly: false,
       });
-      expect(connections).not.toHaveBeenCalled();
-      expect(filesContext).not.toHaveBeenCalled();
+      expect(query.mock.calls).toEqual([
+        ['core.chat.history.archive.get', request],
+        [
+          'core.chat.storedAttachments.get',
+          expect.objectContaining({
+            messageIds: ['prompt'],
+            standaloneHistory: true,
+          }),
+        ],
+      ]);
+      expect(filesContext).toHaveBeenCalled();
+      expect(atDaemon.start).toEqual(beforeRead);
+      expect(afterRead).toEqual(atDaemon.end);
+      expect(afterRead).not.toEqual(beforeRead);
+      const actualAccess = jest.requireActual<typeof DaemonAccess>(
+        '../../canopy-runtime/electron-daemon-access',
+      );
+      filesContext.mockImplementation(
+        actualAccess.getElectronDaemonFilesContext,
+      );
+      connections.mockImplementation(actualAccess.getElectronDaemonConnections);
     },
   );
 });
@@ -9640,7 +12415,6 @@ describe('the cross-process registry lock in Electron main (CAN-9912)', () => {
     const gate = new Promise<void>((resolve) => (release = resolve));
     let entered = (): void => undefined;
     const holding = new Promise<void>((resolve) => (entered = resolve));
-    // core-daemon's registry writer: a second taker of the same lockfile.
     const peer = withWorkEntryRegistryLock(registryPath(ws), async (held) => {
       expect(held).toBe(true);
       entered();
@@ -9680,9 +12454,7 @@ describe('the cross-process registry lock in Electron main (CAN-9912)', () => {
     await writeFile(join(ws.root, staged), deadOwner);
     await writeFile(join(ws.root, 'notes.txt'), 'x');
     await removeWorkspaceNonW5Children(ws.id);
-    // A peer's lock is never pulled out from under its transaction.
     expect((await readdir(ws.root)).sort()).toEqual([LOCK, staged].sort());
-    // A crashed owner's staged record is its own leak; the dead lock is not.
     await rm(join(ws.root, staged));
     await removeWorkspaceDirectoryAfterRecordRemoval(ws.id);
     expect(
@@ -9693,7 +12465,6 @@ describe('the cross-process registry lock in Electron main (CAN-9912)', () => {
     ).toBe(false);
   });
 
-  // Cowork deletion's order: the durable marker, then the summaries clear.
   const retireAndClear = async (workspaceId: string): Promise<void> => {
     await retireWorkEntryWorkspaceDurably(workspaceId);
     await clearWorkEntrySummariesForWorkspace(workspaceId);
@@ -9709,7 +12480,6 @@ describe('the cross-process registry lock in Electron main (CAN-9912)', () => {
     );
     await writeFile(join(ws.root, 'notes.txt'), 'x');
     await removeWorkspaceNonW5Children(ws.id);
-    // Before the commit, another process's writer must still be fenced.
     expect(await readdir(ws.root)).toEqual([marker]);
     await removeWorkspaceDirectoryAfterRecordRemoval(ws.id);
     expect(
@@ -9748,7 +12518,6 @@ describe('the cross-process registry lock in Electron main (CAN-9912)', () => {
     const lifted = activateWorkEntryWorkspace(ws.id);
     await createWorkEntry(ws.id, { id: 'b' });
     await lifted;
-    // A lift still queued runs before a later deletion's marker.
     await retireAndClear(ws.id);
     const queued = activateWorkEntryWorkspace(ws.id);
     await retireAndClear(ws.id);
@@ -9759,13 +12528,6 @@ describe('the cross-process registry lock in Electron main (CAN-9912)', () => {
   });
 });
 
-/*
- * CAN-10387: core-daemon stamps the Cowork Auto Delete baseline before it
- * decides core.workspace.cowork.update (revision 3). Its touch-all writes
- * main's bytes, publishes nothing itself (main publishes once the save
- * settles, refused included), and refuses a deleted workspace with nothing
- * written.
- */
 describe('core-daemon Auto Delete stamp (core.workspace.cowork.update revision 3, CAN-10387)', () => {
   const daemonHost = (
     indexed: boolean | null,
@@ -9791,8 +12553,6 @@ describe('core-daemon Auto Delete stamp (core.workspace.cowork.update revision 3
     await seed(byDaemon, bytes(rows));
     await touchAllWorkEntries(byMain.id, '2026-11-21T00:00:00Z');
     expect(groupPublishes).toEqual([byMain.id]);
-    // The spy sees only main's re-export; the shared store's own publisher
-    // reaches its listeners directly.
     const notified: string[] = [];
     const stop = SidebarItemGroups.onSidebarItemGroupsChanged((id) =>
       notified.push(id),
@@ -9900,7 +12660,10 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
           containerId: 'a',
         };
         const root = join(ws.root, 'archived-containers', 'a');
-        const host = createChatStateServiceFixture();
+        const host = createChatStateServiceFixture({
+          daemonStorage: true,
+          scopeRoute: inProcessScopeRoute(),
+        });
         await host.createChat(scope);
         const calls: string[] = [];
         const denied = new CanopyOperationError({
@@ -9964,9 +12727,9 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
         });
         jest.spyOn(ChatQueue, 'isMainChatQueueAdmitted').mockReturnValue(false);
 
-        const io = await import('../../archive/archive-io-runner');
+        const io = await import('../../archive/desktop-archive-io-runner');
         const { executeArchiveIoRequest } =
-          await import('../../archive/archive-io-engine');
+          await import('../../archive/desktop-archive-io-engine');
         jest.spyOn(io, 'runArchiveIoRequest').mockImplementation((request) =>
           executeArchiveIoRequest(request, new AbortController().signal, {
             progress: () => {},
@@ -10058,7 +12821,10 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
       containerId: 'a',
     };
     const root = join(ws.root, 'archived-containers', 'a');
-    const host = createChatStateServiceFixture();
+    const host = createChatStateServiceFixture({
+      daemonStorage: true,
+      scopeRoute: inProcessScopeRoute(),
+    });
     await host.createChat(scope);
 
     let mcpServers: Array<{
@@ -10101,9 +12867,9 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
       throw new Error('Main cannot open chat state');
     });
     jest.spyOn(ChatQueue, 'isMainChatQueueAdmitted').mockReturnValue(false);
-    const io = await import('../../archive/archive-io-runner');
+    const io = await import('../../archive/desktop-archive-io-runner');
     const { executeArchiveIoRequest } =
-      await import('../../archive/archive-io-engine');
+      await import('../../archive/desktop-archive-io-engine');
     jest.spyOn(io, 'runArchiveIoRequest').mockImplementation((request) =>
       executeArchiveIoRequest(request, new AbortController().signal, {
         progress: () => {},
@@ -10147,9 +12913,6 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
             };
           });
           if (captureAttempt === 2) {
-            // Simulate a transport disconnect after the daemon selected and
-            // applied the retry append journal: runAgentHostWrite turns this
-            // post-dispatch error into CanopyOutcomeUnknownError.
             throw new Error('Dropped reply after append selection');
           }
           return result as never;
@@ -10172,8 +12935,6 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
       .mockReturnValue(route);
 
     try {
-      // 1. First attempt publishes container.json with chatCount: 1 and srv-a,
-      // then fails before wiping the live scope.
       await expect(
         archiveWorkEntry({ workspaceId: ws.id, entryId: 'a' }),
       ).rejects.toThrow('Wipe failed after initial publish');
@@ -10181,7 +12942,6 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
       expect(initialManifest.chatCount).toBe(1);
       expect(initialManifest.projectMcpServers).toEqual(mcpServers);
 
-      // 2. Live scope gains a second chat and project MCP defaults change.
       await host.repository.transact(
         scope,
         [
@@ -10199,13 +12959,10 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
       );
       mcpServers = [{ serverId: 'srv-b', configId: 'cfg-b' }];
 
-      // 3. Retry appends the second chat on the daemon, then loses the reply.
       await expect(
         archiveWorkEntry({ workspaceId: ws.id, entryId: 'a' }),
       ).rejects.toBeInstanceOf(CanopyOutcomeUnknownError);
 
-      // Live row remains, archive has both chats, AND container.json must be
-      // reconciled (chatCount: 2 and conflicting projectMcpServers dropped).
       expect(await raw(ws)).toBe(`${bytes(rows)}\n`);
       const stored = await new ChatStateV2Backend(
         new ChatStorageV2(root, 'a'),
@@ -10219,8 +12976,6 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
       expect(reconciled.archivedChatCount).toBe(0);
       expect(reconciled.projectMcpServers).toBeUndefined();
 
-      // Simulate an Electron hard crash right after daemon append: container.json
-      // still has the old count and MCP defaults while .append-intent.json remains.
       await writeFile(
         join(root, 'container.json'),
         `${JSON.stringify(initialManifest, null, 2)}\n`,
@@ -10240,9 +12995,6 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
       expect(crashRead.archivedChatCount).toBe(0);
       expect(crashRead.projectMcpServers).toBeUndefined();
 
-      // A retry whose daemon capture is refused MUST persist the earlier
-      // .append-intent.json reconciliation to raw container.json BEFORE
-      // replacing/clearing the intent, so container.json never reverts to stale.
       mcpServers = [{ serverId: 'srv-c', configId: 'cfg-c' }];
       const refusedRoute = createChatScopeRoute({
         route: () => 'daemon',
@@ -10283,10 +13035,6 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
       expect(persistedRaw.chatCount).toBe(2);
       expect(persistedRaw.projectMcpServers).toBeUndefined();
 
-      // A manifest-only update (e.g. lock/diskUsage) built from a stale pre-wait
-      // read while .append-intent.json is still present must merge the strictly
-      // reconciled counts/MCP defaults before clearing .append-intent.json, and
-      // must fail closed without clearing the intent if reading the intent hits EBUSY.
       await writeFile(
         join(root, 'container.json'),
         `${JSON.stringify(initialManifest, null, 2)}\n`,
@@ -10338,13 +13086,8 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
       expect(mergedRaw.lockedAt).toBe(T1);
       expect(mergedRaw.chatCount).toBe(2);
       expect(mergedRaw.projectMcpServers).toBeUndefined();
-      // Unlock again so the later expiry retention test can expire the container.
       await commitArchivedContainer(reconciled);
 
-      // Simulate an interrupted append where metadata-journal.jsonl is selected
-      // and apply() fails before updating live-index.json (with daemon owning
-      // chat storage): desktop manifest counts AND desktop chat readers MUST
-      // consistently see chat-3 and its message without writer admission.
       await host.repository.transact(
         scope,
         [
@@ -10448,9 +13191,6 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
         ]),
       );
 
-      // 4. Minor #1: retention sweep MUST protect an expired archive while its
-      // Work Entry generation's row is still pending in work-entries.json, even
-      // when the in-memory workspace cache does not recognize the workspace.
       const isWorkEntrySpy = jest
         .spyOn(WorkspaceRegistry, 'isWorkEntryWorkspace')
         .mockReturnValue(false);
@@ -10463,8 +13203,6 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
       ).resolves.toMatchObject({ id: 'a', chatCount: 3 });
       isWorkEntrySpy.mockRestore();
 
-      // Once the row is actually removed (or replaced by another generation),
-      // retention sweep may purge the expired archive.
       await CoworkWorkEntries.removeWorkEntryRow(ws.id, 'a');
       await expect(
         purgeExpiredArchivedContainersForWorkspace(ws.id, farFuture),
@@ -10487,9 +13225,9 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
     const McpDefaults =
       await import('../inherited-plugin-defaults-normalization');
     const cost = await import('../../cost-index/lifecycle');
-    const io = await import('../../archive/archive-io-runner');
+    const io = await import('../../archive/desktop-archive-io-runner');
     const { executeArchiveIoRequest } =
-      await import('../../archive/archive-io-engine');
+      await import('../../archive/desktop-archive-io-engine');
     const routes = await import('../../canopy-runtime/daemon-chat-scope-route');
 
     for (const operation of ['delete', 'archive'] as const) {
@@ -10511,7 +13249,10 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
         containerId: entryId,
       };
       const root = join(ws.root, 'archived-containers', entryId);
-      const host = createChatStateServiceFixture();
+      const host = createChatStateServiceFixture({
+        daemonStorage: true,
+        scopeRoute: inProcessScopeRoute(),
+      });
       await host.createChat(scope);
 
       const events: string[] = [];
@@ -10652,8 +13393,6 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
           : archiveWorkEntry({ workspaceId: ws.id, entryId });
 
       try {
-        // Attempt 1: container.json publishes, then daemon wipe fails.
-        // Ancillary destructive cleanup must NOT run yet.
         await expect(runOperation()).rejects.toThrow(
           'Wipe failed after container publish',
         );
@@ -10662,7 +13401,6 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
         expect(holdWorktreeData).not.toHaveBeenCalled();
         expect(releaseModeHold).toHaveBeenCalledTimes(1);
 
-        // Attempt 2: daemon wipe succeeds; ancillary cleanup runs AFTER wipe.
         events.length = 0;
         failWipe = false;
         await runOperation();
@@ -10680,4 +13418,666 @@ describe('Work Entry archived chat capture (CAN-9912 S27b)', () => {
       }
     }
   }, 30000);
+});
+
+registerChatHistoryLegacySuite();
+registerFlatChatSplitSuite(dataRoot);
+registerCoworkCreateFolderLimitSuite(dataRoot);
+
+describe('CAN-9908 standalone-chat:init and standalone-chat:resume-archive on core-daemon', () => {
+  const historyQuery = jest
+    .fn<Promise<unknown>, [string, unknown?]>()
+    .mockImplementation((operation: string) =>
+      operation === 'core.chat.history.records.page'
+        ? Promise.resolve({ records: [] })
+        : Promise.reject(new Error(`Unexpected daemon query: ${operation}`)),
+    );
+  const platformMock = jest.requireMock<{
+    hostPlatformOperatingSystem: jest.Mock;
+  }>('@canopy/core-platform');
+  let latchedSpy: jest.SpyInstance<boolean, []>;
+  beforeEach(() => {
+    latchedSpy = jest
+      .spyOn(DaemonHealth.getElectronDaemonHealth(), 'isLatched')
+      .mockReturnValue(false);
+  });
+  afterEach(() => {
+    latchedSpy.mockRestore();
+    platformMock.hostPlatformOperatingSystem.mockImplementation(
+      jest.requireActual<typeof CorePlatform>('@canopy/core-platform')
+        .hostPlatformOperatingSystem,
+    );
+  });
+
+  test.each(['darwin', 'linux', 'win32'] as const)(
+    'routes standalone-chat:init and standalone-chat:resume-archive through core-daemon on %s without in-process fallback',
+    async (platform) => {
+      const ws = workspace('cowork');
+      await seed(ws, bytes([{ id: 'entry-dest', createdAt: T0 }]));
+      const instruction = jest
+        .fn<Promise<unknown>, [string, unknown, unknown?]>()
+        .mockImplementation((operation: string) => {
+          if (operation === 'core.chat.standalone.init') {
+            return Promise.resolve({
+              workspaceId: ws.id,
+              workspaceType: 'cowork',
+              prunedLegacyCount: 0,
+              prunedUnifiedCount: 0,
+            });
+          }
+          if (operation === 'core.chat.history.scaffold') {
+            return Promise.resolve({ ready: true });
+          }
+          if (operation === 'core.chat.history.archive.resume') {
+            return Promise.resolve({
+              tab: {
+                id: 'resumed-tab-1',
+                title: 'Resumed archive',
+                createdAt: T1,
+                messages: [
+                  {
+                    id: 'msg-1',
+                    role: 'user',
+                    timestamp: Date.parse(T1),
+                    blocks: [{ type: 'text', text: 'hello' }],
+                  },
+                ],
+              },
+              installed: true,
+            });
+          }
+          return Promise.reject(
+            new Error(`Unexpected daemon instruction: ${operation}`),
+          );
+        });
+
+      platformMock.hostPlatformOperatingSystem.mockReturnValue(platform);
+      jest
+        .spyOn(AgentHostRoute, 'selectAgentHostRoute')
+        .mockReturnValue('daemon');
+      const daemonAccess = jest.requireActual<typeof DaemonAccess>(
+        '../../canopy-runtime/electron-daemon-access',
+      );
+      jest
+        .spyOn(DaemonAccess, 'getElectronDaemonFilesContext')
+        .mockResolvedValue({
+          authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+          canonicalDataRoot: dataRoot,
+        });
+      jest.spyOn(DaemonAccess, 'getElectronDaemonConnections').mockReturnValue({
+        get: jest.fn().mockResolvedValue({
+          client: { instruction, query: historyQuery },
+        }),
+      } as unknown as ReturnType<
+        typeof daemonAccess.getElectronDaemonConnections
+      >);
+      jest.spyOn(ChatState, 'getChatStateService').mockImplementation(() => {
+        throw new Error('Main must not open ChatStateService on daemon route');
+      });
+
+      try {
+        jest.mocked(registerIpcHandler).mockClear();
+        registerStandaloneChatHandlers();
+        const findHandler = (
+          channel: string,
+        ): ((req: unknown) => Promise<unknown>) => {
+          const call = jest
+            .mocked(registerIpcHandler)
+            .mock.calls.find(([registered]) => registered === channel);
+          const fn = call?.[1];
+          if (typeof fn !== 'function')
+            throw new Error(`No handler for ${channel}`);
+          return (req: unknown) =>
+            Reflect.apply(fn, undefined, [undefined, req]) as Promise<unknown>;
+        };
+
+        await findHandler(IPC_CHANNELS.standaloneChatInit)(ws.id);
+        expect(instruction).toHaveBeenCalledWith('core.chat.standalone.init', {
+          projectId: ws.id,
+        });
+
+        const resumed = await findHandler(
+          IPC_CHANNELS.standaloneChatResumeArchive,
+        )({
+          projectId: ws.id,
+          chatId: 'archived-chat-1',
+          mode: 'resume',
+          destinationEntryId: 'entry-dest',
+        });
+        expect(instruction).toHaveBeenCalledWith(
+          'core.chat.history.archive.resume',
+          expect.objectContaining({
+            projectId: ws.id,
+            chatId: 'archived-chat-1',
+            mode: 'resume',
+            destinationEntryId: 'entry-dest',
+          }),
+          expect.anything(),
+        );
+        expect(resumed).toMatchObject({
+          tab: {
+            id: 'resumed-tab-1',
+            title: 'Resumed archive',
+          },
+        });
+      } finally {
+        jest.restoreAllMocks();
+      }
+    },
+  );
+
+  test('fails closed with zero in-process fallback when core-daemon is unreachable', async () => {
+    const ws = workspace('cowork');
+    await seed(ws, bytes([{ id: 'entry-dest', createdAt: T0 }]));
+    platformMock.hostPlatformOperatingSystem.mockReturnValue('darwin');
+    jest
+      .spyOn(AgentHostRoute, 'selectAgentHostRoute')
+      .mockReturnValue('daemon');
+    jest.spyOn(DaemonAccess, 'getElectronDaemonFilesContext').mockRejectedValue(
+      new CanopyOperationError({
+        kind: 'unavailable',
+        message: 'Daemon unavailable',
+        retry: { kind: 'same_request' },
+      }),
+    );
+    const chatStateSpy = jest
+      .spyOn(ChatState, 'getChatStateService')
+      .mockImplementation(() => {
+        throw new Error('Main must not open ChatStateService on fallback');
+      });
+
+    try {
+      jest.mocked(registerIpcHandler).mockClear();
+      registerStandaloneChatHandlers();
+      const findHandler = (
+        channel: string,
+      ): ((req: unknown) => Promise<unknown>) => {
+        const call = jest
+          .mocked(registerIpcHandler)
+          .mock.calls.find(([registered]) => registered === channel);
+        const fn = call?.[1];
+        if (typeof fn !== 'function')
+          throw new Error(`No handler for ${channel}`);
+        return (req: unknown) =>
+          Reflect.apply(fn, undefined, [undefined, req]) as Promise<unknown>;
+      };
+
+      await expect(
+        findHandler(IPC_CHANNELS.standaloneChatInit)(ws.id),
+      ).rejects.toThrow();
+      await expect(
+        findHandler(IPC_CHANNELS.standaloneChatResumeArchive)({
+          projectId: ws.id,
+          chatId: 'archived-chat-1',
+          mode: 'resume',
+          destinationEntryId: 'entry-dest',
+        }),
+      ).rejects.toThrow();
+      expect(chatStateSpy).not.toHaveBeenCalled();
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  function standaloneDaemonHarness(
+    platform: 'darwin' | 'linux' | 'win32',
+    instruction: jest.Mock<Promise<unknown>, [string, unknown, unknown?]>,
+  ): (channel: string) => (req: unknown) => Promise<unknown> {
+    platformMock.hostPlatformOperatingSystem.mockReturnValue(platform);
+    jest
+      .spyOn(AgentHostRoute, 'selectAgentHostRoute')
+      .mockReturnValue('daemon');
+    const daemonAccess = jest.requireActual<typeof DaemonAccess>(
+      '../../canopy-runtime/electron-daemon-access',
+    );
+    jest
+      .spyOn(DaemonAccess, 'getElectronDaemonFilesContext')
+      .mockResolvedValue({
+        authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+        canonicalDataRoot: dataRoot,
+      });
+    jest.spyOn(DaemonAccess, 'getElectronDaemonConnections').mockReturnValue({
+      get: jest
+        .fn()
+        .mockResolvedValue({ client: { instruction, query: historyQuery } }),
+    } as unknown as ReturnType<
+      typeof daemonAccess.getElectronDaemonConnections
+    >);
+    jest.spyOn(ChatState, 'getChatStateService').mockImplementation(() => {
+      throw new Error('Main must not open ChatStateService on daemon route');
+    });
+    jest.mocked(registerIpcHandler).mockClear();
+    registerStandaloneChatHandlers();
+    return (channel) => {
+      const call = jest
+        .mocked(registerIpcHandler)
+        .mock.calls.find(([registered]) => registered === channel);
+      const fn = call?.[1];
+      if (typeof fn !== 'function')
+        throw new Error(`No handler for ${channel}`);
+      return (req) =>
+        Reflect.apply(fn, undefined, [undefined, req]) as Promise<unknown>;
+    };
+  }
+
+  const resumedPortable = {
+    id: 'resumed-tab-2',
+    title: 'Resumed archive',
+    createdAt: T1,
+    messages: [
+      {
+        id: 'msg-image',
+        role: 'user',
+        timestamp: Date.parse(T1),
+        blocks: [{ type: 'image', mediaType: 'image/png' }],
+      },
+    ],
+  };
+  const resumeRequest = (destinationEntryId: string): unknown => ({
+    projectId: 'placeholder',
+    chatId: 'archived-chat-2',
+    mode: 'resume',
+    destinationEntryId,
+  });
+
+  test('init seeds the managed home in main after core-daemon admits the workspace, and gates memory import on the registry only', async () => {
+    const ws = workspace('cowork');
+    const stranger = workspace('unregistered');
+    await mkdir(stranger.root, { recursive: true });
+    const instruction = jest
+      .fn<Promise<unknown>, [string, unknown, unknown?]>()
+      .mockImplementation((_operation: string, params: unknown) =>
+        Promise.resolve({
+          workspaceId: (params as { projectId: string }).projectId,
+          workspaceType: 'cowork',
+          prunedLegacyCount: 0,
+          prunedUnifiedCount: 0,
+        }),
+      );
+    const enqueue = jest
+      .spyOn(MemoryImportJob, 'enqueueWorkspaceLocalMemoryImportBatch')
+      .mockResolvedValue(undefined as never);
+    try {
+      const handler = standaloneDaemonHarness('linux', instruction);
+      await handler(IPC_CHANNELS.standaloneChatInit)(ws.id);
+      await expect(
+        readFile(join(ws.root, 'home', 'CLAUDE.md'), 'utf8'),
+      ).resolves.toEqual(expect.any(String));
+      await expect(
+        stat(join(ws.root, 'home', '.canopy', 'notes')),
+      ).resolves.toBeDefined();
+
+      enqueue.mockClear();
+      await handler(IPC_CHANNELS.standaloneChatInit)(stranger.id).catch(
+        () => undefined,
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(enqueue).not.toHaveBeenCalledWith(stranger.id);
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  test('init while core-daemon is marked down resolves without opening a session or writing', async () => {
+    const ws = workspace('cowork');
+    await mkdir(ws.root, { recursive: true });
+    const instruction = jest
+      .fn<Promise<unknown>, [string, unknown, unknown?]>()
+      .mockRejectedValue(
+        new CanopyClientError({
+          kind: 'unavailable',
+          message: 'Daemon unavailable',
+          retry: { kind: 'same_request' },
+        }),
+      );
+    const rebuild = jest.spyOn(HistoryIndex, 'rebuildHistoryIndex');
+    const enqueue = jest
+      .spyOn(MemoryImportJob, 'enqueueWorkspaceLocalMemoryImportBatch')
+      .mockResolvedValue(undefined as never);
+    jest
+      .spyOn(DaemonHealth.getElectronDaemonHealth(), 'isLatched')
+      .mockReturnValue(true);
+    try {
+      const handler = standaloneDaemonHarness('darwin', instruction);
+      jest.mocked(DaemonAccess.getElectronDaemonConnections).mockClear();
+      await expect(
+        handler(IPC_CHANNELS.standaloneChatInit)(ws.id),
+      ).resolves.toBeUndefined();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(DaemonAccess.getElectronDaemonConnections).not.toHaveBeenCalled();
+      expect(instruction).not.toHaveBeenCalled();
+      expect(rebuild).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+      await expect(readdir(ws.root)).resolves.toEqual([]);
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  test('init refused by core-daemon seeds no home and still rebuilds the history index', async () => {
+    const ws = workspace('cowork');
+    await mkdir(ws.root, { recursive: true });
+    const instruction = jest
+      .fn<Promise<unknown>, [string, unknown, unknown?]>()
+      .mockRejectedValue(
+        new CanopyClientError({
+          kind: 'failed_precondition',
+          code: 'core.chat.standalone.invalidState',
+          message: 'The workspace configuration must be a regular file.',
+          retry: { kind: 'never' },
+        }),
+      );
+    const rebuild = jest.spyOn(HistoryIndex, 'rebuildHistoryIndex');
+    try {
+      const handler = standaloneDaemonHarness('darwin', instruction);
+      await expect(
+        handler(IPC_CHANNELS.standaloneChatInit)(ws.id),
+      ).rejects.toMatchObject({
+        payload: { code: 'core.chat.standalone.invalidState' },
+      });
+      await expect(stat(join(ws.root, 'home'))).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      expect(rebuild).toHaveBeenCalledWith(ws.id);
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  test('resume returns the installed tab from canonical daemon state, with one idempotency key across the outcome-unknown replay', async () => {
+    const ws = workspace('cowork');
+    await seed(ws, bytes([{ id: 'entry-dest', createdAt: T0 }]));
+    let resumeCalls = 0;
+    const instruction = jest
+      .fn<Promise<unknown>, [string, unknown, unknown?]>()
+      .mockImplementation((operation: string) => {
+        if (operation !== 'core.chat.history.archive.resume')
+          return Promise.reject(new Error(`Unexpected ${operation}`));
+        resumeCalls += 1;
+        return resumeCalls === 1
+          ? Promise.reject(new CanopyOutcomeUnknownError())
+          : Promise.resolve({ tab: resumedPortable, installed: true });
+      });
+    const canonical = {
+      id: resumedPortable.id,
+      title: resumedPortable.title,
+      createdAt: T1,
+      messages: [],
+      transcriptLoaded: false,
+      model: 'claude-opus',
+      modelConfig: { speed: 'fast' },
+      approvalMode: 'auto',
+    };
+    const getState = jest.fn().mockResolvedValue({
+      tabsFile: { version: 1, activeTabId: canonical.id, tabs: [canonical] },
+    });
+    jest
+      .spyOn(ChatStateIpc, 'getChatStateCommandPort')
+      .mockReturnValue({ getState } as unknown as ReturnType<
+        typeof ChatStateIpc.getChatStateCommandPort
+      >);
+    try {
+      const handler = standaloneDaemonHarness('win32', instruction);
+      const resumed = await handler(IPC_CHANNELS.standaloneChatResumeArchive)({
+        ...(resumeRequest('entry-dest') as object),
+        projectId: ws.id,
+      });
+      expect(resumed).toEqual({ tab: canonical });
+      expect(getState).toHaveBeenCalledWith({
+        projectId: ws.id,
+        worktreeId: 'entry-dest',
+      });
+      const keys = instruction.mock.calls
+        .filter(
+          ([operation]) => operation === 'core.chat.history.archive.resume',
+        )
+        .map(
+          ([, , options]) =>
+            (options as { metadata: { idempotencyKey: string } }).metadata
+              .idempotencyKey,
+        );
+      expect(keys).toHaveLength(2);
+      expect(new Set(keys).size).toBe(1);
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
+  test('resume never fails once the daemon installed the tab, even when display projection and the canonical read fail', async () => {
+    const ws = workspace('cowork');
+    await seed(ws, bytes([{ id: 'entry-dest', createdAt: T0 }]));
+    const instruction = jest
+      .fn<Promise<unknown>, [string, unknown, unknown?]>()
+      .mockResolvedValue({
+        tab: { ...resumedPortable, messages: 'not-rows' },
+        installed: true,
+      });
+    jest.spyOn(ChatStateIpc, 'getChatStateCommandPort').mockReturnValue({
+      getState: jest.fn().mockRejectedValue(new Error('read failed')),
+    } as unknown as ReturnType<typeof ChatStateIpc.getChatStateCommandPort>);
+    try {
+      const handler = standaloneDaemonHarness('linux', instruction);
+      await expect(
+        handler(IPC_CHANNELS.standaloneChatResumeArchive)({
+          ...(resumeRequest('entry-dest') as object),
+          projectId: ws.id,
+        }),
+      ).resolves.toEqual({
+        tab: {
+          id: resumedPortable.id,
+          title: resumedPortable.title,
+          createdAt: T1,
+          messages: [],
+        },
+      });
+      expect(instruction).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+});
+
+describe("a chat's Work Entry once core-daemon owns chats (CAN-9913)", () => {
+  type Scope = { projectId: string; worktreeId: string };
+  let chats: ReturnType<typeof createChatStateServiceFixture>;
+  beforeEach(() => {
+    chats = createChatStateServiceFixture({
+      canonicalPaths: true,
+      daemonStorage: true,
+      stubDaemonScope: true,
+    });
+    jest
+      .spyOn(DaemonChatPorts, 'resolveDaemonChatTabsFilePath')
+      .mockImplementation(getWorkspaceChatTabsFilePath);
+    const reads = createDaemonChatReadsModule({
+      getRepository: () => chats.repository,
+      dataRoot,
+    });
+    const snapshot = reads.handlers.queries['core.chat.snapshot.get'];
+    if (!snapshot) throw new Error('Expected the snapshot read');
+    jest
+      .spyOn(DesktopRuntime, 'getActiveDesktopRuntimeIfAccepting')
+      .mockReturnValue({
+        daemonChatStatePort: {},
+        query: (
+          operation: string,
+          params: { scope: { workspaceId: string; worktreeId: string } },
+          { caller }: { caller: CanopyCallerDescriptor },
+        ): Promise<unknown> => {
+          expect(operation).toBe('core.chat.snapshot.get');
+          return Promise.resolve(
+            snapshot(params, {
+              caller,
+              requestId: randomUUID(),
+              metadata: {},
+              signal: new AbortController().signal,
+            }),
+          );
+        },
+      } as unknown as ReturnType<
+        typeof DesktopRuntime.getActiveDesktopRuntimeIfAccepting
+      >);
+  });
+  afterEach(() => chats.dispose());
+
+  const tab = (
+    id: string,
+  ): { id: string; title: string; createdAt: string; messages: never[] } => ({
+    id,
+    title: id,
+    createdAt: T0,
+    messages: [],
+  });
+  const addLive = (scope: Scope, id: string): Promise<unknown> =>
+    chats.repository.transact(scope, [{ type: 'tab.created', tab: tab(id) }], {
+      source: 'renderer-command',
+      mutationId: randomUUID(),
+    });
+  const addArchived = (scope: Scope, id: string): Promise<unknown> =>
+    chats.repository.transact(
+      scope,
+      [
+        {
+          type: 'archive.upserted',
+          entry: {
+            tab: { ...tab(id), providerType: 'claude' },
+            archivedAt: T1,
+            turnCount: 1,
+            unread: false,
+          },
+        },
+      ],
+      { source: 'renderer-command', mutationId: randomUUID() },
+    );
+
+  async function entries(): Promise<{
+    ws: Workspace;
+    first: Scope;
+    second: Scope;
+  }> {
+    const ws = workspace('cowork');
+    await seed(
+      ws,
+      bytes(['unused', 'first', 'second'].map((id) => ({ id, createdAt: T0 }))),
+    );
+    return {
+      ws,
+      first: { projectId: ws.id, worktreeId: 'first' },
+      second: { projectId: ws.id, worktreeId: 'second' },
+    };
+  }
+
+  test('counts an entry with no chat storage as empty', async () => {
+    const ws = workspace('cowork');
+    await seed(ws, bytes([{ id: 'unused', createdAt: T0 }]));
+    await expect(resolveWorkEntryForChat(ws.id, 'deleted')).resolves.toEqual({
+      entryId: null,
+      archivedInEntryId: null,
+    });
+  });
+
+  test('finds a live chat whose saved summary is out of date', async () => {
+    const { ws, first } = await entries();
+    await addLive(first, 'live');
+    await listWorkEntries(ws.id);
+    expect(await raw(ws)).toContain('"id": "live"');
+    await addLive(first, 'later');
+    await expect(resolveWorkEntryForChat(ws.id, 'live')).resolves.toEqual({
+      entryId: 'first',
+      archivedInEntryId: null,
+    });
+  });
+
+  test('prefers a live chat in a later entry to an archived one in an earlier entry', async () => {
+    const { ws, first, second } = await entries();
+    await addArchived(first, 'both');
+    await addLive(second, 'both');
+    await expect(resolveWorkEntryForChat(ws.id, 'both')).resolves.toEqual({
+      entryId: 'second',
+      archivedInEntryId: null,
+    });
+  });
+
+  test('fails the lookup when one entry cannot be read, never answering deleted', async () => {
+    const { ws, first } = await entries();
+    await addLive(first, 'live');
+    const none = { entryId: null, archivedInEntryId: null };
+    await expect(resolveWorkEntryForChat(ws.id, 'deleted')).resolves.toEqual(
+      none,
+    );
+    const manifest = join(ws.root, 'chat-storage-manifests', 'second.json');
+    await writeFile(manifest, '{"version":2}');
+    try {
+      await expect(resolveWorkEntryForChat(ws.id, 'deleted')).rejects.toThrow(
+        'Chat state read failed.',
+      );
+    } finally {
+      await unlink(manifest);
+    }
+  });
+});
+
+describe("an entry's source, as the window gets it from core-daemon", () => {
+  const ENTRY_ID = '00000000-0000-4000-8000-00000000e001';
+  const WINDOW: CanopyCallerDescriptor = {
+    principalId: 'local-desktop-user',
+    clientInstanceId: 'window-1',
+    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+    interfaceKind: 'desktop',
+    grants: [],
+  };
+  const entry = {
+    entry: { entryId: ENTRY_ID, origin: { kind: 'chat', chatId: 'chat-1' } },
+    sourceAvailability: 'archived',
+    history: null,
+  };
+
+  test.each([
+    [
+      'where it opens',
+      {
+        source: {
+          availability: 'archived',
+          target: {
+            kind: 'chat',
+            projectId: 'app-advisor',
+            worktreeId: 'advisor-1',
+            chatId: 'chat-1',
+            archived: true,
+          },
+        },
+      },
+    ],
+    ['nothing to open', { source: { availability: 'deleted', target: null } }],
+    ['one that could not be checked', { source: null }],
+    ['none, from an older core-daemon', {}],
+  ])('shows the entry and %s', async (_name, answered) => {
+    const ws = workspace('cowork');
+    await seed(ws, bytes([{ id: 'first', createdAt: T0 }]));
+    jest
+      .spyOn(LedgerLifecycle, 'ledgerDatabaseMayExist')
+      .mockResolvedValue(true);
+    jest.spyOn(getFeatureFlagService(), 'isEnabled').mockReturnValue(true);
+    const query = jest.fn().mockResolvedValue({ ...entry, ...answered });
+    await expect(
+      getLedgerEntryForView({ query }, WINDOW, {
+        scope: { projectId: ws.id, worktreeId: 'first' },
+        entryId: ENTRY_ID,
+      }),
+    ).resolves.toEqual({
+      status: 'ok',
+      value: { entry, source: 'source' in answered ? answered.source : null },
+    });
+    expect(query.mock.calls).toEqual([
+      [
+        'core.ledger.entry.get',
+        { entryId: ENTRY_ID, revision: 2, includeHistory: true },
+        {
+          caller: expect.objectContaining({
+            grants: ['core.ledger.read'],
+          }) as unknown,
+        },
+      ],
+    ]);
+  });
 });

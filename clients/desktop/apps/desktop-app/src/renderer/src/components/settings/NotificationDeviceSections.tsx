@@ -15,10 +15,15 @@ import {
   BranchIcon,
   ChatIcon,
   LaptopIcon,
+  LoginIcon,
   MessageIcon,
   PlayIcon,
+  RaisedHandIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { brandText } from '@/lib/brand';
+import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
+import { useIsPageAvailable } from '@/lib/navigation/page-availability';
 import { localPlatform } from '@/lib/local-platform';
 import {
   Notice,
@@ -41,18 +46,12 @@ import {
   type NotificationSettingsController,
 } from './notification-settings';
 
-// This computer's notification settings, shared by the local Notifications
-// tab and the hosted Notifications page (which places the rows among the
-// account's own). They live in their own module so both chunks share one
-// copy. Until the preferences load, every switch shows busy and off.
-
 interface NotificationRowsProps {
   settings: NotificationSettingsController;
 }
 
 interface KindEntry {
   kind: NotificationKind;
-  /** The row's leading mark, at the mark column's one size. */
   mark: ReactNode;
   label: string;
   description: string;
@@ -83,6 +82,18 @@ const KIND_ENTRIES: readonly KindEntry[] = [
     label: 'Comments',
     description: 'On runs you shared.',
   },
+  {
+    kind: 'botLogins',
+    mark: <LoginIcon size="md" className="shrink-0" />,
+    label: 'Bot needs you to log in',
+    description: 'A Bot skipped a site because it needs your login.',
+  },
+  {
+    kind: 'botDecisions',
+    mark: <RaisedHandIcon size="md" className="shrink-0" />,
+    label: 'Bot needs a decision',
+    description: 'A Bot is waiting for your answer.',
+  },
 ];
 
 const PLACE_LABELS: Readonly<Record<NotificationPlace, string>> = {
@@ -90,14 +101,8 @@ const PLACE_LABELS: Readonly<Record<NotificationPlace, string>> = {
   os: 'On this computer',
 };
 
-// The sentence other Settings rows say for a failed save. It has no button:
-// the control shows what is stored again, and changing it tries again.
 const SAVE_FAILED = "Couldn't save this setting. Try again.";
 
-/**
- * A row's one line of text: that the last change of `control` was not saved
- * while that stands, and `usual` otherwise.
- */
 function subtitleOrSaveFailure(
   settings: NotificationSettingsController,
   control: NotificationControl,
@@ -122,10 +127,6 @@ interface PromotionalChildEntry {
   testId: string;
 }
 
-/**
- * Children of the promotional master (CAN-3013). Campaigns are sent by main
- * as OS notifications only, so they are not a kind with places.
- */
 const PROMOTIONAL_CHILD_ENTRIES: PromotionalChildEntry[] = [
   {
     key: 'arbitrary',
@@ -143,11 +144,6 @@ const HOUR_OPTIONS: readonly SettingsSelectOption[] = Array.from(
   }),
 );
 
-/**
- * The places this computer notifies, the rows that lead "Show
- * notifications": in the app, and on this computer with its sound beside the
- * switch while it is on. Rows of a settings box.
- */
 export function ShowNotificationsDeviceRows({
   settings,
 }: NotificationRowsProps): JSX.Element {
@@ -229,14 +225,16 @@ export function ShowNotificationsDeviceRows({
   );
 }
 
-/**
- * "Notify me about": one row per kind of event, each a switch with a quiet
- * dropdown of its places beside it while it is on. Every kind plays the one
- * sound set beside "On this computer".
- */
 export function NotifyAboutSection({
   settings,
 }: NotificationRowsProps): JSX.Element {
+  const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
+  const decisionsEnabled = useIsPageAvailable('decisions') && botsEnabled;
+  const entries = KIND_ENTRIES.filter(
+    (entry) =>
+      (botsEnabled || entry.kind !== 'botLogins') &&
+      (decisionsEnabled || entry.kind !== 'botDecisions'),
+  );
   return (
     <SettingsSection
       title="Notify me about"
@@ -244,7 +242,7 @@ export function NotifyAboutSection({
       dataTestId="notifications-kinds-section"
     >
       <SettingsGroup>
-        {KIND_ENTRIES.map((entry) => (
+        {entries.map((entry) => (
           <NotificationKindRow
             key={entry.kind}
             entry={entry}
@@ -302,8 +300,6 @@ function NotificationKindRow({
                 aria-label={`Where ${entry.label.toLowerCase()} notifications show`}
                 summary={() => placesSummary(places)}
                 onValuesChange={(next) => {
-                  // No places left turns the kind off, and the dropdown goes
-                  // with the switch.
                   void settings.handleKindPlacesChange(entry.kind, next);
                 }}
                 data-testid={`notifications-kind-places-${entry.kind}`}
@@ -328,11 +324,6 @@ function NotificationKindRow({
   );
 }
 
-/**
- * Promotional notifications, with their quiet hours and, on Windows, whether
- * the app keeps running in the tray. Nothing while the activation journey is
- * dark or the preferences have not loaded.
- */
 export function PromotionalNotificationsSection({
   settings,
 }: NotificationRowsProps): JSX.Element | null {
@@ -433,13 +424,6 @@ export function PromotionalNotificationsSection({
             />
           </>
         ) : null}
-        {/*
-          Windows-only: closing the window quits the app there, which ends
-          every scheduled notification. macOS keeps the app alive on window
-          close by platform convention, so the toggle would be a no-op, and
-          Linux is excluded because tray support varies by desktop
-          environment.
-        */}
         {isWindows ? (
           <ToggleRow
             label="Keep running in the tray when the window closes"
@@ -466,14 +450,6 @@ interface SoundSelectProps {
   onChange: (next: OsNotificationTopLevelSound) => void;
 }
 
-/**
- * The one notification sound, a quiet dropdown beside "On this computer".
- * Every kind of notification plays it. The OS only plays the sounds its own
- * platform offers, so the list is the platform's. A saved sound from another
- * platform shows as System, which is what actually plays. The toast always
- * plays on this computer, so in a window that shows another computer the list
- * is still this one's.
- */
 function SoundSelect({ value, onChange }: SoundSelectProps): JSX.Element {
   const platform = localPlatform();
   return (
@@ -509,7 +485,6 @@ interface HourRowProps {
   testId: string;
 }
 
-/** An hour of the day, one dropdown in its own row. */
 function HourRow({
   label,
   description,
@@ -547,7 +522,6 @@ interface ToggleRowProps {
   testId?: string;
 }
 
-/** One on/off setting: a switch on the row's trailing edge. */
 function ToggleRow({
   label,
   description,

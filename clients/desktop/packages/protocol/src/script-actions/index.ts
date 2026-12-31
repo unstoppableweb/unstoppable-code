@@ -1,4 +1,3 @@
-/** Portable, human-reviewed terminal actions. Commands must never enter agent inventories. */
 export const SCRIPT_ACTION_SOURCE_KINDS = [
   'canopy',
   'local',
@@ -41,7 +40,6 @@ export interface ScriptAction {
   status: ScriptActionStatus;
   shortcut: string | null;
   pinned: boolean;
-  /** Stored preferences remain visible during review, but cannot execute. */
   unavailableReason?: string;
   shortcutConflict?: string;
 }
@@ -62,7 +60,6 @@ export interface ScriptActionsSnapshot {
   scanStatus: 'idle' | 'scanning' | 'complete' | 'incomplete' | 'failed';
   scannedAt: string | null;
   diagnostics: ScriptActionDiagnostic[];
-  /** Validation belongs to the executing host, including its current focus chord. */
   shortcutContext?: {
     platform: 'darwin' | 'win32' | 'linux';
     reserved: { accelerator: string; title: string }[];
@@ -98,7 +95,6 @@ export interface ScriptActionsReceiptRequest {
 }
 export interface ScriptActionsAddReceipt {
   projectId: string;
-  /** Null when repositories were added before the first worktree exists. */
   worktreeId: string | null;
   operationId: string;
   repoIds: string[];
@@ -119,11 +115,6 @@ export const SCRIPT_ACTIONS_ERROR_CODES = [
 ] as const;
 export type ScriptActionsErrorCode =
   (typeof SCRIPT_ACTIONS_ERROR_CODES)[number];
-export function isScriptActionsErrorCode(
-  value: unknown,
-): value is ScriptActionsErrorCode {
-  return SCRIPT_ACTIONS_ERROR_CODES.some((code) => code === value);
-}
 export type ScriptActionsResult<T> =
   | { ok: true; value: T }
   | { ok: false; error: { code: ScriptActionsErrorCode; message: string } };
@@ -242,7 +233,6 @@ export function isScriptActionsReceiptRequest(
     boundedString(value.operationId, 200)
   );
 }
-/** Strict POSIX path syntax shared by request guards and execution containment. */
 export function isScriptActionRelativePath(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -360,7 +350,6 @@ export function isScriptActionsAddReceipt(
   );
 }
 
-/** Shared CanopyClient operation definitions for host adapters. */
 export interface ScriptActionsQueryMap {
   'scriptActions.list': {
     args: ScriptActionsListRequest;

@@ -1,4 +1,4 @@
-import type { McpServer } from '@agentclientprotocol/sdk';
+import type { McpServer } from '@agentclientprotocol/sdk/unstable';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import {
   EFFECTIVE_CAPABILITY_SNAPSHOT_VERSION,
@@ -17,20 +17,12 @@ import { ANTIGRAVITY_RUNTIME_VERSION } from '@canopy/desktop-shared/node/antigra
 import type { AntigravityExtensionSnapshot } from './extensions';
 import { antigravityProfileDirectory } from '@canopy/desktop-shared/node/antigravity/runtime';
 
-/** The chat budget: a chat never waits on evidence. Workflow steps pass a longer one and do wait. */
 const DISCOVERY_BUDGET_MS = 10_000;
 const BUDGET_REASON = 'Not read within the evidence budget.';
 const UNREADABLE_REASON = 'The tool list could not be read.';
 
-/**
- * Tool lists of selected servers, reused within one session while the server
- * identity is unchanged, so each turn neither starts another stdio copy nor
- * calls an upstream tools/list again. A server that changes its tools without
- * changing identity keeps its first list for the rest of the session.
- */
 export type AntigravityToolListCache = Map<string, readonly Tool[]>;
 
-/** Reads one server's tool catalog; a failure leaves it recorded, not dropped. */
 async function discover(
   server: McpServer,
   role: EffectiveCapabilityMcpServer['role'],
@@ -39,7 +31,6 @@ async function discover(
   budget: AbortSignal,
   cache: AntigravityToolListCache | undefined,
   listedTools?: () => () => readonly Tool[] | undefined,
-  /** Bounds the catalog as a binding saved before source schemas did. */
   historical = false,
 ): Promise<EffectiveCapabilityMcpServer> {
   const transport = 'command' in server ? 'stdio' : 'http';
@@ -48,29 +39,20 @@ async function discover(
   if (cached)
     return { name: server.name, role, transport, identity, tools: [...cached] };
   try {
-    // Marked before listing, so the catalog read below is this listing's own.
     const listed = listedTools?.();
     const [entry] = await readOpenCodeMcpSnapshot(
       [server],
       { [server.name]: identity },
       budget,
-      // Selected stdio servers already run through this turn's broker route;
-      // listing never calls a tool, so the route's call gate is not reached.
       (stdio) => Promise.resolve(stdio),
       'Antigravity',
     );
-    // Discovery follows the route's upstream cursors, but sees only its two
-    // wrapper declarations. Read the completed catalog from that same route.
     const catalog = listed ? listed() : (entry?.tools ?? []);
     if (catalog === undefined) throw new Error(UNREADABLE_REASON);
     const tools = [...catalog];
     let cacheable = true;
     if (listed) {
       tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-      // Discovery bounded the wrapper declarations, not the evidence we cache.
-      // A resume of a binding saved before source schemas were recorded
-      // bounds the catalog as that binding recorded it; its comparison then
-      // uses the same representation. New snapshots keep the full bound.
       effectiveCapabilityDigest([
         {
           name: server.name,
@@ -78,8 +60,6 @@ async function discover(
           tools: historical ? withoutSourceInputSchemaTools(tools) : tools,
         },
       ]);
-      // A catalog only the historical bound admits is never reused by a
-      // capture that needs the full one.
       if (historical)
         try {
           effectiveCapabilityDigest([{ name: server.name, identity, tools }]);
@@ -91,7 +71,6 @@ async function discover(
     return { name: server.name, role, transport, identity, tools };
   } catch (error) {
     signal.throwIfAborted();
-    // The detail can name a route, token or command line: log it, never save it.
     if (!budget.aborted)
       antigravityHostPort().logging.warn(
         '[antigravity-snapshot] Tool list unreadable',
@@ -111,24 +90,14 @@ async function discover(
   }
 }
 
-/**
- * The turn's effective capabilities: the app route's and each selected
- * server's listed tools, the delivered content and the selection layers.
- * A chat runs it beside the native turn and never waits on it before sending
- * the prompt. A workflow step waits on it before Google opens and passes a
- * longer budget, still bounded by the step's own deadline.
- */
 export async function captureAntigravityCapabilitySnapshot(input: {
   appServers: readonly McpServer[];
   extensions: AntigravityExtensionSnapshot;
   grants: EffectiveCapabilityGrants;
   signal: AbortSignal;
-  /** Ends discovery early: what has not finished is recorded as unavailable. */
   stop?: AbortSignal;
   toolLists?: AntigravityToolListCache;
-  /** Defaults to the chat budget. */
   budgetMs?: number;
-  /** For a binding saved before source schemas were recorded. */
   historical?: boolean;
 }): Promise<EffectiveCapabilitySnapshot> {
   const budget = AbortSignal.any([
@@ -176,7 +145,6 @@ export async function captureAntigravityCapabilitySnapshot(input: {
       ),
     ]),
   ]);
-  // Record what the route actually listed, not what its allowlist permits.
   const app = mcp.filter((server) => server.role === 'app');
   const listed =
     app.length > 0 && app.every((server) => server.tools !== null)
@@ -208,12 +176,10 @@ export async function captureAntigravityCapabilitySnapshot(input: {
         : []),
     ],
     complete: 'files' in files && mcp.every((server) => server.tools !== null),
-    // Selected tools carry this host's source-schema records.
     sourceInputSchemas: 1,
   };
 }
 
-/** Bind the snapshot to the native conversation in the private profile. */
 export function saveAntigravityCapabilitySnapshot(
   nativeSessionId: string,
   snapshot: EffectiveCapabilitySnapshot,

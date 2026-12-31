@@ -63,8 +63,6 @@ export interface CollectionReservation {
   settle(rollback?: boolean): Promise<void>;
 }
 
-// One outstanding reservation for the single receipt writer. A replacement
-// stream cannot sweep an older reservation while its publication is draining.
 export class CollectionReceiptChannel {
   constructor(private readonly dataRoot: string) {}
   private peer?: Peer;
@@ -149,9 +147,7 @@ export class CollectionReceiptChannel {
     this.release();
     try {
       peer?.sink.end('error', refusal('unavailable').payload);
-    } catch {
-      // The transport can have closed before lease teardown.
-    }
+    } catch {}
   }
   available(context: CanopyHandlerContext): boolean {
     return this.matches(context);
@@ -198,9 +194,6 @@ export class CollectionReceiptChannel {
   ): Promise<CollectionReservation> {
     const peer = this.peer;
     if (!peer || !this.matches(context)) throw refusal('unavailable');
-    // Collections acquire the receipt slot before the skill mutation queue.
-    // A skill already holds that queue when it knows the dependency names.
-    // Never wait behind a Collection that needs this very queue to drain.
     if ('folders' in binding && (this.active || this.queued))
       throw refusal('unavailable');
     this.queued++;
@@ -218,8 +211,6 @@ export class CollectionReceiptChannel {
     this.active = revision;
     const settle = async (rollback = false): Promise<void> => {
       if (this.active !== revision) return;
-      // The durable config revision is the commit point. Losing this reply
-      // delays compaction only, and must never turn success into a retry.
       const compacted = await this.ask(
         peer,
         revision,
@@ -279,8 +270,6 @@ export class CollectionReceiptChannel {
       }
       if (!(await this.ask(peer, revision, binding)))
         throw refusal('unavailable');
-      // A stale responder or a success reply without a durable alias is
-      // insufficient. Check every field before any member is materialized.
       const file = join(this.dataRoot, RESOURCE_INSTALL_RECEIPTS_FILE_NAME);
       const { pendingCollection: pending } = await readReceipts(
         file,

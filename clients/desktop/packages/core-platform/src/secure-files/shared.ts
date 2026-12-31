@@ -20,7 +20,6 @@ export const secureFileError = (
 
 export const PRIVATE: PermissionResult = Object.freeze({ state: 'private' });
 
-/** One reason on every OS: daemon hosts retry it across atomic replacement. */
 export const PATH_CHANGED_DURING_CHECK = 'path changed during permission check';
 
 export const fail = (
@@ -29,7 +28,6 @@ export const fail = (
   cause: PermissionCause,
 ): PermissionResult => ({ state, reason, cause });
 
-// Structural, not instanceof: fs errors may come from another realm.
 export const errorCode = (error: unknown): string | undefined =>
   typeof error === 'object' &&
   error !== null &&
@@ -41,7 +39,6 @@ export const errorCode = (error: unknown): string | undefined =>
 export const sameNode = (a: BigIntStats, b: BigIntStats): boolean =>
   a.dev === b.dev && a.ino === b.ino;
 
-/** Rejects symbolic links (and junctions on Windows), wrong kinds and multiply linked files. */
 export function checkShape(
   stats: BigIntStats,
   kind: PermissionRequest['kind'],

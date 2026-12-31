@@ -1,21 +1,6 @@
-/*
- * The one wait lifecycle for chat requests that block a provider turn on a
- * person: ordinary questions (CAN-4128) and tool approvals (CAN-4129). It owns
- * open, first-wins settlement, the provider's timeout and abort, session
- * teardown, late-answer refusal and the shared no-client rule. Callers own the
- * canonical record and every notification. Only an explicit answer carries a
- * value: waiting never authorizes anything.
- */
-
 export const CHAT_WAIT_KINDS = ['question', 'approval'] as const;
 export type ChatWaitKind = (typeof CHAT_WAIT_KINDS)[number];
 export type ChatWaitNoClientMode = 'wait' | 'fail';
-/**
- * The shipped no-client rule for every chat wait kind (CAN-4128). 'fail'
- * since CAN-4129: approvals have no canonical record or core respond
- * instruction to wait on (rule 8), so a new question or approval with no
- * eligible client fails at once. A wait already open survives a disconnect.
- */
 export const CHAT_WAIT_NO_CLIENT_MODE: ChatWaitNoClientMode = 'fail';
 export const CHAT_WAIT_NO_CLIENT_REASON = 'no_client';
 
@@ -34,21 +19,11 @@ export type ChatWaitStatus = ChatWaitSettlement<unknown>['status'];
 export interface ChatWaitOpenRequest {
   readonly waitId: string;
   readonly kind: ChatWaitKind;
-  /** Absent only for legacy callers without a chat scope (tests); such waits never reach the turn seam. */
   readonly scope?: ChatWaitScope;
-  /** Provider session that owns the wait; cancelSession settles by it. */
   readonly sessionKey: string;
-  /**
-   * This wait's own no-client rule; the lifecycle's by default. `wait` holds
-   * it for a client that attaches later. Its timeout runs from the open and
-   * never restarts, so a caller that holds must set one.
-   */
   readonly noClientMode?: ChatWaitNoClientMode;
-  /** The provider's own timeout. Undefined or <= 0: none. */
   readonly timeoutMs?: number;
-  /** Runs synchronously when the timeout elapses, before the wait settles. */
   readonly onExpired?: () => void;
-  /** The provider's abort signal; abort settles cancelled with abortReason. */
   readonly signal?: AbortSignal;
   readonly abortReason?: string;
 }
@@ -56,7 +31,6 @@ export interface ChatWait<T> {
   readonly waitId: string;
   readonly kind: ChatWaitKind;
   readonly scope: ChatWaitScope | null;
-  /** Resolves once with the settlement. Never rejects. */
   readonly settled: Promise<ChatWaitSettlement<T>>;
 }
 export interface ChatWaitClientPresence {
@@ -74,6 +48,7 @@ export interface ChatWaitObserver {
     kind: ChatWaitKind;
     scope: ChatWaitScope | null;
     status: ChatWaitStatus;
+    reason?: string;
   }): void;
 }
 export class ChatWaitIdInUseError extends Error {
@@ -83,7 +58,6 @@ export class ChatWaitIdInUseError extends Error {
   }
 }
 
-// A method signature, so a wait's typed resolver fits every settlement path.
 interface SettlementSink {
   resolve(settlement: ChatWaitSettlement<unknown>): void;
 }
@@ -93,6 +67,7 @@ interface OpenWait {
   readonly scope: ChatWaitScope | null;
   readonly sessionKey: string;
   timer?: ReturnType<typeof setTimeout>;
+  timeout?: { readonly at: number; readonly expire: () => void };
   abort?: { readonly signal: AbortSignal; readonly listener: () => void };
   readonly sink: SettlementSink;
 }
@@ -168,7 +143,7 @@ export class ChatWaitLifecycle {
     };
     this.openWaits.set(waitId, entry);
     if (request.timeoutMs !== undefined && request.timeoutMs > 0) {
-      entry.timer = setTimeout(() => {
+      const expire = (): void => {
         if (this.openWaits.get(waitId) !== entry) return;
         this.openWaits.delete(waitId);
         try {
@@ -177,7 +152,9 @@ export class ChatWaitLifecycle {
           this.onError(error, 'chat wait expiry');
         }
         this.release(waitId, entry, { status: 'expired' });
-      }, request.timeoutMs);
+      };
+      entry.timeout = { at: Date.now() + request.timeoutMs, expire };
+      entry.timer = setTimeout(expire, request.timeoutMs);
     }
     if (request.signal) {
       const listener = (): void => {
@@ -226,6 +203,20 @@ export class ChatWaitLifecycle {
       if (this.cancel(waitId, options)) count += 1;
     }
     return count;
+  }
+
+  holdTimeout(waitId: string): () => void {
+    const entry = this.openWaits.get(waitId);
+    const timeout = entry?.timeout;
+    if (!entry || !timeout) return (): void => undefined;
+    clearTimeout(entry.timer);
+    delete entry.timer;
+    return (): void => {
+      if (this.openWaits.get(waitId) !== entry || entry.timer) return;
+      const left = timeout.at - Date.now();
+      if (left > 0) entry.timer = setTimeout(timeout.expire, left);
+      else timeout.expire();
+    };
   }
 
   isOpen(waitId: string): boolean {
@@ -288,7 +279,13 @@ export class ChatWaitLifecycle {
   ): void {
     sink.resolve(settlement);
     this.notify((observer) =>
-      observer.settled({ waitId, kind, scope, status: settlement.status }),
+      observer.settled({
+        waitId,
+        kind,
+        scope,
+        status: settlement.status,
+        ...('reason' in settlement && { reason: settlement.reason }),
+      }),
     );
   }
 

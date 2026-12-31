@@ -1,3 +1,4 @@
+import { sameJsonValue } from '@canopy/app-state';
 import type { OnBackgroundTurnNeedsPerson } from '@/lib/app-actions/request-presentation';
 import type { BranchSyncAction } from '@/lib/githubBranchActions';
 import { probeGitHubConnected } from '@/lib/githubConnection';
@@ -60,6 +61,7 @@ import {
   resolveClientAppError,
 } from '@canopy/desktop-instrumentation/client';
 import { inlineFailure, type InlineFailure } from '@/lib/inline-app-error';
+import { trackProductEvent } from '@canopy/ui-app/product-events';
 import { create, type StoreApi } from 'zustand';
 import {
   hasPendingGitHubConnectOffer,
@@ -85,19 +87,32 @@ type AgentResolutionMessageRepo = {
   kind: 'rebase_conflict' | 'stash_pop_conflict';
 };
 
-/** Who started a commit, PR or merge. Analytics only; main defaults to manual. */
 export type GitShippingSource = NonNullable<CreatePrRequest['source']>;
 
-/** A failed git or pull request action, scoped to its originating worktree. */
+function trackCommittedAndPushed(
+  response: CommitAndPushResponse,
+  details: {
+    source: GitShippingSource | undefined;
+    pullFirst: boolean;
+    reviewedMessages: boolean;
+  },
+): void {
+  const pushedCount = response.repos.filter(
+    (repo) => repo.operation === 'commit_and_push',
+  ).length;
+  if (pushedCount === 0) return;
+  trackProductEvent('Changes committed and pushed', {
+    repo_count: pushedCount,
+    failed_repo_count: response.failedRepos.length,
+    source: details.source ?? 'manual',
+    pull_first: details.pullFirst,
+    reviewed_messages: details.reviewedMessages,
+  });
+}
+
 export interface GitActionFailure extends InlineFailure {
   seq: number;
-  /** Main already recorded every failure behind this banner; it must not record it again. */
   errorRecordingDisabled?: boolean;
-  /**
-   * Runs the failed action again with the same inputs, for actions where that
-   * can fix the failure. The banner offers it as `Try again` or `Start over`,
-   * whichever the error's recovery names.
-   */
   retry?: () => void;
 }
 
@@ -109,7 +124,6 @@ export interface PrMergeWarningState {
   repoIds: string[] | undefined;
   prUrl: string;
   unresolvedReviewThreadCount?: number;
-  /** Repo backing the warned PR, for the triage chat marker. */
   repoId?: string;
   repoName?: string;
 }
@@ -180,16 +194,6 @@ export type GitActionCancellationResult =
 
 interface GitHubState {
   prStatuses: Record<string, WorktreePrStatus | null>;
-  /**
-   * Worktree keys whose `prStatuses[key]` value came from a genuine live
-   * signal (a `PrStatusEvent`, or an explicit branch-change clear that
-   * immediately requests a fresh poll) rather than
-   * `hydratePersistedPrStatuses`'s wholesale copy of the renderer's own
-   * (possibly stale) `worktree.lastKnownPrStatus`. A `null` value is only a
-   * confirmed "no PR" for a key in this set — see `deriveDesktopRowPr`'s
-   * caller, which falls back to the snapshot rather than clearing the badge
-   * for a hydration-only `null` (CAN-3053 finding 8).
-   */
   livePrStatusWorktreeKeys: ReadonlySet<string>;
   creatingPr: Set<string>;
   creationProgress: Record<string, PrCreationProgress>;
@@ -197,35 +201,20 @@ interface GitHubState {
   mergingLocalBranches: Set<string>;
   mergingPr: Set<string>;
   mergePrProgress: Record<string, MergePrProgress>;
-  /**
-   * Worktree keys whose just-completed git action is now running its local
-   * post-action stats refresh. Button-tooltip state only (relabels the button
-   * "Refreshing..."); never surfaced in the PR activity-panel card.
-   */
   gitStatsRefreshing: Set<string>;
-  /** Correlation id for the visible multi-phase Git action per worktree. */
   gitActionOperationIds: Record<string, string | undefined>;
-  /** Worktrees with a cancellable Git/GitHub IPC request currently in flight. */
   gitActionIpcPending: Set<string>;
-  /** Worktrees whose current Git action is settling at a safe cancel boundary. */
   gitActionCancellationRequested: Set<string>;
   activeBranchSyncAction: Record<string, BranchSyncAction | undefined>;
   commitPushProgress: Record<string, CommitPushProgress>;
   commitReviewPending: Record<string, CommitReviewPendingEntry>;
-  /** Unresolved-comment confirmations currently open, keyed by worktree. */
   prMergeWarnings: Record<string, PrMergeWarningState | undefined>;
 
-  /** Worktree keys with an in-flight `planSplitPr` request. */
   planningSplitPr: Set<string>;
-  /** Worktree keys with an in-flight `executeSplitPr` run. */
   splittingPr: Set<string>;
-  /** Most recent planned (not-yet-executed) split plan per worktree key. */
   splitPrPlans: Record<string, SplitPrPlanResponse>;
-  /** Ordered `executeSplitPr` progress events per worktree key. */
   splitPrProgress: Record<string, SplitPrProgressEvent[]>;
-  /** Most recent persisted split map (including cancelled runs) per worktree key. */
   splitPrResults: Record<string, SplitPrMap>;
-  /** Most recent `planSplitPr` refusal (if any) per worktree key. */
   splitPrRefusals: Record<
     string,
     {
@@ -234,14 +223,6 @@ interface GitHubState {
       issues?: SplitPlanIssue[];
     }
   >;
-  /**
-   * Most recent `executeSplitPr` `status: 'failed'` envelope (if any) per
-   * worktree key. Distinct from `splitPrRefusals` (which is planning-only):
-   * this captures classified execution failures — most notably
-   * `plan_mismatch`, which has no persisted map to key a Discard affordance
-   * off of, so it must be rendered from this structured failure directly
-   * rather than only via a toast.
-   */
   splitPrExecuteFailures: Record<
     string,
     {
@@ -251,39 +232,9 @@ interface GitHubState {
       verifyTail?: string;
     }
   >;
-  /** Leftover artifacts returned by the most recent successful split discard. */
   splitPrDiscardedArtifacts: Record<string, SplitPrDiscardResponse>;
-  /**
-   * The latest failed git or pull request action per worktree key, shown
-   * under that worktree's top bar until dismissed or a new attempt starts.
-   */
   gitActionFailures: Record<string, GitActionFailure>;
-  /**
-   * Worktree keys (`${projectId}/${worktreeId}`) currently under Split PR
-   * lockdown. Mirrored from the main process via `onSplitLockChange` so
-   * lock-aware affordances can render live.
-   */
   splitLockedWorktrees: Set<string>;
-  /**
-   * Renderer-side presentation sessions for the full-panel Split PR workflow.
-   * A session is opened when the workflow is (re)entered from ANY
-   * `startSplitWorkflow` mode and OUTLIVES the main-process lock: on a
-   * COMPLETED settle the lock releases but the session persists so the
-   * SplitWorkflowView stays mounted to render the Finalize finished page.
-   *
-   * The session ends only on:
-   *  - explicit user exit (Cancel paths / the Finalize "Done" button →
-   *    `closeSplitWorkflowSession`),
-   *  - a `status: 'failed'` execute settle (the failure modal over normal UX is
-   *    the designed surface; the session must END before that modal gate
-   *    evaluates so the two never double-stack), or
-   *  - a cancellation settle (returns to normal UX as before).
-   *
-   * The session is presentation-only. The lock itself is unchanged and still
-   * releases on every settle; guarded main-process operations become available
-   * again once unlocked even while the finished page is showing, which is
-   * intended.
-   */
   splitWorkflowSessions: Set<string>;
 
   createPr: (
@@ -296,27 +247,6 @@ interface GitHubState {
     projectId: string,
     worktreeId: string,
   ) => Promise<SplitPrPlanResult | null>;
-  /**
-   * Lockdown-aware launch entry point. Terminates the worktree's resources +
-   * acquires the lock in the main process, then branches on `options.mode`:
-   *
-   *  - `'plan'` (default): plans and stores the result exactly like
-   *    `planSplitPr`. Clears ALL stale per-key state (including
-   *    `splitPrExecuteFailures`) so every fresh-launch surface shares one reset
-   *    path.
-   *  - `'resume'`: SKIPS planning and executes the stored `plan`+`snapshot`
-   *    (passed in `options`) under the lock, handling the returned
-   *    `SplitPrExecuteResponse` exactly like `approveSplitWorkflow` — the failed
-   *    envelope repopulates `splitPrExecuteFailures[key]`, so the view swaps
-   *    back out and the failure surfaces re-render.
-   *  - `'review'`: SKIPS planning and just re-enters the lock; the store keeps
-   *    its stored `splitPrPlans[key]` so the Review step shows the STORED plan
-   *    (the per-key clearing is mode-aware and does NOT clear plans here).
-   *
-   * Returns `true` when the workflow was (re)entered under lockdown, `false`
-   * on an error/refusal that released the lock, so callers (the failure modal)
-   * know whether the view swapped in.
-   */
   startSplitWorkflow: (
     projectId: string,
     worktreeId: string,
@@ -326,43 +256,16 @@ interface GitHubState {
       snapshot?: PrDiffSnapshot;
     },
   ) => Promise<boolean>;
-  /**
-   * Approve + execute an approved plan under lockdown. Handles the
-   * `SplitPrExecuteResponse` envelope; the main process releases the lock on
-   * settle.
-   */
   approveSplitWorkflow: (
     projectId: string,
     worktreeId: string,
     plan: SplitPlan,
     snapshot: PrDiffSnapshot,
   ) => Promise<void>;
-  /**
-   * Open the renderer-side presentation session for a worktree's Split PR
-   * workflow. Idempotent. Called at the top of every `startSplitWorkflow`
-   * dispatch so the SplitWorkflowView keys on `session OR locked` and survives
-   * the COMPLETED-settle lock release.
-   */
   openSplitWorkflowSession: (projectId: string, worktreeId: string) => void;
-  /**
-   * Close the renderer-side presentation session for a worktree's Split PR
-   * workflow. Used by the Finalize "Done" button and internally on failure /
-   * cancellation settle so the SplitWorkflowView unmounts and normal worktree
-   * UX (plus any failure modal) takes over.
-   */
   closeSplitWorkflowSession: (projectId: string, worktreeId: string) => void;
-  /**
-   * Exit the workflow (user cancel/close during plan/review). Releases the
-   * main-process lock and cancels any in-flight execute.
-   */
   exitSplitWorkflow: (projectId: string, worktreeId: string) => Promise<void>;
   cancelSplitPr: (projectId: string, worktreeId: string) => Promise<void>;
-  /**
-   * Discard the persisted split map for a worktree (no destructive git/GitHub
-   * cleanup — the response lists leftover artifacts). On success, clears all
-   * per-worktree split state so the UI returns to the pre-split affordance.
-   * Returns the leftover artifacts (or null on failure).
-   */
   discardSplitPr: (
     projectId: string,
     worktreeId: string,
@@ -372,18 +275,7 @@ interface GitHubState {
     worktreeId: string,
   ) => void;
   clearSplitPlan: (projectId: string, worktreeId: string) => void;
-  /**
-   * Clears a previously stored `executeSplitPr` `status: 'failed'` structured
-   * failure for a worktree (dismiss affordance / cleared automatically at the
-   * start of the next `executeSplitPr` attempt).
-   */
   clearSplitExecuteFailure: (projectId: string, worktreeId: string) => void;
-  /**
-   * Replaces the stored planner response's `plan` with the user-approved
-   * (possibly edited) plan, so the store — not component-local state — is
-   * the single source of truth for Retry and "Edit plan" after an approval.
-   * No-op when there is no existing plan entry for the key.
-   */
   commitApprovedSplitPlan: (
     projectId: string,
     worktreeId: string,
@@ -426,11 +318,6 @@ interface GitHubState {
     worktreeId: string,
     options?: BackgroundGitActionOptions,
   ) => Promise<void>;
-  /**
-   * Run the one automatic continuation of a push or pull request that failed
-   * on GitHub authentication, after the user connected GitHub. Its own
-   * authentication failure shows the ordinary error, never a second offer.
-   */
   continueAfterGitHubConnect: (
     continuation: GitHubActionContinuation,
   ) => Promise<void>;
@@ -460,17 +347,12 @@ interface GitHubState {
     worktreeId: string,
   ) => Promise<boolean>;
   clearWorktreePrStatus: (projectId: string, worktreeId: string) => void;
-  /**
-   * Shows a git or pull request failure under the worktree it started in,
-   * never whichever worktree is selected when it settles.
-   */
   raiseGitActionFailure: (
     projectId: string,
     worktreeId: string,
     failure: RaisedGitActionFailure,
     attemptId?: string,
   ) => number | null;
-  /** Dismisses one failure; a newer failure (another `seq`) stays. */
   dismissGitActionFailure: (
     projectId: string,
     worktreeId: string,
@@ -478,7 +360,6 @@ interface GitHubState {
   ) => void;
   hydratePersistedPrStatuses: (items: SidebarItem[]) => void;
   subscribeToEvents: () => () => void;
-  /** Forwards to the neutral toast owner, so existing callers keep working. */
   addToast: typeof addToast;
 }
 
@@ -517,21 +398,33 @@ function clearPrCreationProgress(set: GitHubSetState, key: string): void {
   });
 }
 
+function settleEarlySplitCancel(
+  get: () => GitHubState,
+  set: GitHubSetState,
+  projectId: string,
+  worktreeId: string,
+): void {
+  const key = worktreeKey(projectId, worktreeId);
+  get().closeSplitWorkflowSession(projectId, worktreeId);
+  if (get().splitPrResults[key] === undefined) {
+    get().clearSplitPlan(projectId, worktreeId);
+  }
+  set((state) => {
+    const nextProgress = { ...state.splitPrProgress };
+    delete nextProgress[key];
+    return { splitPrProgress: nextProgress };
+  });
+}
+
 export function worktreeKey(projectId: string, worktreeId: string): string {
   return `${projectId}/${worktreeId}`;
 }
 
-/** Which pull request refresh to ask a paired task's computer for. */
 export type PairedPrRefresh =
   | { readonly kind: 'refresh' }
   | { readonly kind: 'fast'; readonly skipIfFresh?: boolean }
   | { readonly kind: 'known-pr' };
 
-/**
- * A paired task's pull request status, pushed by its computer and validated
- * (CAN-7778). It only shows: this computer's own follow-ups (a merged
- * parent's refresh, creation progress) belong to its own tasks.
- */
 export function deliverPairedPrStatus(push: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -548,13 +441,8 @@ export function deliverPairedPrStatus(push: {
   });
 }
 
-// The paired backend's pushes land here (CAN-7778).
 setPairedPrStatusDelivery(deliverPairedPrStatus);
 
-/**
- * A paired task's refresh, on its own computer, with that computer's
- * credentials and never this computer's GitHub; false when none is wired.
- */
 function refreshPairedPullRequest(
   projectId: string,
   worktreeId: string,
@@ -568,15 +456,8 @@ function refreshPairedPullRequest(
 
 let gitActionFailureSeq = 0;
 const gitFailureAttempts = new Map<string, string>();
-/** How to run each worktree's current attempt again, keyed like the attempts. */
 const gitFailureRetries = new Map<string, () => void>();
 
-/**
- * A new attempt supersedes the worktree's previous failure. `retry` runs this
- * attempt again with the same inputs; a failure the attempt raises offers it.
- * Merges and split workflows pass none: a partly finished merge is not safe
- * to repeat blindly, and splits have their own Retry and Resume.
- */
 function clearGitActionFailure(
   set: GitHubStoreSet,
   key: string,
@@ -595,10 +476,6 @@ function clearGitActionFailure(
   return attemptId;
 }
 
-/**
- * Once an attempt has done something that is not safe to replay (created
- * PRs), its failures stop offering a retry, including one already showing.
- */
 function dropGitActionRetry(
   set: GitHubStoreSet,
   key: string,
@@ -615,11 +492,6 @@ function dropGitActionRetry(
   });
 }
 
-/**
- * The worktree's latest git action attempt. A failure raised outside an
- * attempt (loading branches) compares it with the value it saw when it
- * started, and drops itself when a newer attempt began in between.
- */
 export function currentGitActionAttempt(
   projectId: string,
   worktreeId: string,
@@ -627,13 +499,6 @@ export function currentGitActionAttempt(
   return gitFailureAttempts.get(worktreeKey(projectId, worktreeId));
 }
 
-/**
- * For a failure raised outside a git action attempt (opening a link, loading
- * branches, starting a fix chat): call it when the work starts. The returned
- * raise drops the failure when a newer attempt began in between, so a late
- * rejection never replaces that attempt's failure or its Try again. Returns
- * the published sequence, or null if the failure was stale.
- */
 export function gitActionFailureRaiser(
   projectId: string,
   worktreeId: string,
@@ -667,19 +532,6 @@ function isGitActionCancellationRequested(
   );
 }
 
-/**
- * Pure eligibility check for offering the Split PR flow. Strict gating: the
- * toggle, single-repo, and open-PR requirements are all mandatory, and the
- * line-count threshold is inclusive (a PR exactly at the threshold is
- * eligible) since this only gates whether Split PR is *offered*, not a hard
- * ceiling.
- *
- * Line count prefers the live PR's own additions/deletions when BOTH are
- * defined; otherwise it falls back to the locally cached diff stats. A PR
- * with only one of additions/deletions defined is treated the same as
- * neither being defined, since a partial PR count cannot be trusted over the
- * cache.
- */
 export function isSplitPrEligible(args: {
   prState: string | undefined;
   prAdditions: number | undefined;
@@ -717,10 +569,6 @@ export function isSplitPrEligible(args: {
   return lineCount >= thresholdLines;
 }
 
-/**
- * Canonical forward order of commit/push phases. Used to keep the displayed
- * phase monotonic.
- */
 const COMMIT_PUSH_PHASE_ORDER: readonly CommitPushPhase[] = [
   'pulling',
   'generating_message',
@@ -730,13 +578,6 @@ const COMMIT_PUSH_PHASE_ORDER: readonly CommitPushPhase[] = [
   'done',
 ];
 
-/**
- * Pick the further-along of two commit/push phases so the UI never moves
- * backward. A late or out-of-order earlier-phase event — e.g. the backend
- * re-reporting `generating_message` after the flow optimistically advanced to
- * `staging`, or interleaved per-repo events in a multi-repo worktree — must not
- * regress the displayed phase. `error` always wins; once `error`, stay `error`.
- */
 export function furthestCommitPushPhase(
   previous: CommitPushPhase | undefined,
   next: CommitPushPhase,
@@ -753,14 +594,6 @@ function lookupWorkspaceName(projectId: string): string | undefined {
     ?.name;
 }
 
-/**
- * Fire an in-app toast + OS notification (via {@link GitHubState.addToast})
- * when a Split PR workflow enters an idle state — a proposed plan awaiting the
- * user's review, or a completed split awaiting acknowledgement — while its
- * worktree is NOT the one the user is currently viewing. Mirrors the chat
- * unread toast: a workflow already in the foreground gets no toast, because the
- * user is looking straight at the Review/Done step it would announce.
- */
 function maybeFireSplitIdleToast(
   get: GitHubStoreGet,
   projectId: string,
@@ -788,19 +621,13 @@ async function refreshGitHubWorktreeState(
   _api: CanopyApi,
   requestFastRefresh: GitHubState['requestFastRefresh'],
 ): Promise<void> {
-  // The scoped stats refresh also refreshes an already-loaded Changed Files
-  // projection before it settles, so every post-action git surface advances
-  // through one ordered worktree refresh.
   await useProjectsStore
     .getState()
     .refreshWorktreeDiffStats(projectId, worktreeId)
     .catch((error: unknown) => {
-      // Best effort: the fast refresh below still runs.
       reportClientAppError(error);
     });
 
-  // The main process only enqueues the fast refresh and returns immediately, so
-  // this does not extend the refresh window.
   await requestFastRefresh(projectId, worktreeId);
 }
 
@@ -1072,11 +899,6 @@ function buildFailedReposMessage<
   return `${actionLabel} failed for ${failedRepos.length} ${failedRepos.length === 1 ? 'repo' : 'repos'}: ${formatRepoEntries(failedRepos, (repo) => `${repo.repoName} (${repo.error})`)}`;
 }
 
-/**
- * Main reports each failed repo itself and returns the recorded error, so the
- * banner records nothing when every failure was recorded or is an expected
- * sign-in failure main deliberately skips. At least one must be recorded.
- */
 function recordedByMain(failedRepos: ReadonlyArray<{ appError?: AppError }>): {
   errorRecordingDisabled?: true;
 } {
@@ -1090,7 +912,6 @@ function recordedByMain(failedRepos: ReadonlyArray<{ appError?: AppError }>): {
     : {};
 }
 
-/** Preserve the complete partial-success reason without rendering command output. */
 function buildFailedReposFailure<
   T extends
     | RepoFailureResult
@@ -1112,17 +933,6 @@ function describeAgentResolutionKind(
     : 'stash-pop conflicts';
 }
 
-/**
- * The toast that announces a resolution chat is a shortcut back to it: the
- * chat comes forward when it starts, but the user may have moved on, or the
- * pull may have opened one chat per repo (the first is linked; the others
- * are named in the message and sit in the tab bar). The chat id stays out
- * of the toast metadata on purpose: with one present, the OS notification
- * gate keys on that exact chat instead of the worktree, so a focused window
- * could get a native banner on top of the toast. The dynamic import breaks
- * the module cycle: the chat notification helpers import this store for
- * their own toasts.
- */
 function openAgentResolutionChat(target: {
   projectId: string;
   worktreeId: string;
@@ -1165,38 +975,19 @@ function buildSkippedReposMessage<
 interface RunCommitFlowParams {
   projectId: string;
   worktreeId: string;
-  /**
-   * `commit-and-push` runs the existing remote-backed flow.
-   * `commit` is the local-only flow: skips push (`commitOnly: true`) and skips
-   * the `pullFirst` plumbing entirely.
-   */
   mode: 'commit-and-push' | 'commit';
-  /** Restrict the operation to a specific subset of repos (commit-only flow). */
   repoIds?: string[];
-  /** Rebase-pull before committing. Only meaningful for `commit-and-push`. */
   pullFirst?: boolean;
   source?: GitShippingSource;
   continuation?: GitHubActionContinuation;
-  /**
-   * Set by a Try again: called when a selected repository is already clean.
-   * Main then leaves that repository's pending commits for the bar's Push.
-   */
   onNothingToCommit?: () => void;
   onNeedsPerson?: OnBackgroundTurnNeedsPerson;
 }
 
-/**
- * CAN-10712: set only for a git action a Bot turn the person didn't start
- * asked for. The store calls `onNeedsPerson` instead of opening the commit
- * message review or the GitHub sign-in offer, and main starts any chat the
- * action launches without bringing it forward. A failure banner's Try again
- * is the person's, so retries never carry it.
- */
 interface BackgroundGitActionOptions {
   onNeedsPerson?: OnBackgroundTurnNeedsPerson;
 }
 
-/** The request field main reads: a chat it starts stays behind. */
 function backgroundChatField(
   onNeedsPerson: OnBackgroundTurnNeedsPerson | undefined,
 ): { activateChat?: false } {
@@ -1208,10 +999,6 @@ type CommitReviewResult = {
   messages?: CommitReviewMessage[];
 };
 
-/**
- * The one place the commit message review opens. A background turn's call
- * reports it instead and gets a declined review, so nothing is committed.
- */
 function requestCommitReview(
   set: GitHubStoreSet,
   key: string,
@@ -1297,7 +1084,6 @@ function hasReviewBlockingSkippedRepos(
   return skippedRepos.some((repo) => repo.reason !== 'no_uncommitted_changes');
 }
 
-/** Mark a worktree as running its post-action local Git stats refresh. */
 function markGitStatsRefreshing(set: GitHubStoreSet, key: string): void {
   set((state) => ({
     gitStatsRefreshing: new Set([...Array.from(state.gitStatsRefreshing), key]),
@@ -1349,7 +1135,6 @@ function isGitHubAuthFailure(repo: RepoFailureResult): boolean {
   return repo.failureCode === 'github_not_authenticated';
 }
 
-/** Multi-repo rows and single-repo aggregate state describe the same target. */
 function gitHubRepositorySnapshot(
   projectId: string,
   worktreeId: string,
@@ -1376,7 +1161,6 @@ function gitHubRepositorySnapshot(
   ];
 }
 
-/** The one branch every repository targets, or null when it is not known. */
 function gitHubContinuationBranch(
   projectId: string,
   worktreeId: string,
@@ -1394,12 +1178,6 @@ function gitHubContinuationBranch(
   return names.size === 1 && name ? name : null;
 }
 
-/**
- * Offer to connect GitHub for repositories that failed on GitHub
- * authentication. Returns true when the offer represents those failures, so
- * the caller leaves them out of its error toast. A continuation, or another
- * operation's pending offer, keeps the ordinary error.
- */
 function offerGitHubConnect(args: {
   kind: GitHubActionContinuation['kind'];
   source?: GitShippingSource;
@@ -1407,7 +1185,6 @@ function offerGitHubConnect(args: {
   projectId: string;
   worktreeId: string;
   failed: readonly RepoFailureResult[];
-  /** Omit to continue the original selection (see the continuation type). */
   repoIds?: string[];
   establishUpstream?: boolean;
   pullFirst?: boolean;
@@ -1419,7 +1196,6 @@ function offerGitHubConnect(args: {
   onNeedsPerson?: OnBackgroundTurnNeedsPerson;
 }): boolean {
   if (args.continuation || args.failed.length === 0) return false;
-  // CAN-10712: a background turn's failure keeps its ordinary path.
   if (args.onNeedsPerson) {
     args.onNeedsPerson('github_sign_in');
     return false;
@@ -1489,7 +1265,6 @@ function offerGitHubConnect(args: {
   return result !== 'busy';
 }
 
-/** Splits failures into those a connect offer now represents and the rest. */
 function takeGitHubAuthFailures<T extends RepoFailureResult>(
   failedRepos: T[],
   offer: Omit<Parameters<typeof offerGitHubConnect>[0], 'failed'>,
@@ -1501,13 +1276,17 @@ function takeGitHubAuthFailures<T extends RepoFailureResult>(
   return failedRepos.filter((repo) => !isGitHubAuthFailure(repo));
 }
 
-/** A new manual action waits for a pending connect offer on its worktree. */
 function rejectWhileGitHubConnectPending(
   get: GitHubStoreGet,
   projectId: string,
   worktreeId: string,
+  onNeedsPerson?: OnBackgroundTurnNeedsPerson,
 ): boolean {
   if (!useGitHubConnectOfferStore.getState().offer) return false;
+  if (onNeedsPerson) {
+    onNeedsPerson('github_connect_pending');
+    return true;
+  }
   get().addToast(
     'Finish connecting GitHub, then try again.',
     'info',
@@ -1522,7 +1301,6 @@ function rejectWhileGitHubConnectPending(
   return true;
 }
 
-/** Whether a continuation's project, worktree, repositories or branch changed. */
 function gitHubContinuationTargetChanged(
   continuation: GitHubActionContinuation,
 ): boolean {
@@ -1555,8 +1333,6 @@ function gitHubContinuationTargetChanged(
   });
 }
 
-// Reserve a worktree while its read-only PR preflight runs, before progress
-// starts. The ordinary activity sets take ownership once mutation begins.
 const startingGitHubActions = new Set<string>();
 
 function gitHubActionBusy(get: GitHubStoreGet, key: string): boolean {
@@ -1587,7 +1363,6 @@ async function selectedRepositoriesNeedGitHub(
         const slug = await window.api.getRepoSlug({ repoPath });
         return Boolean(slug?.owner && slug.repo);
       } catch (error: unknown) {
-        // Unknown metadata leaves main's structured errors as the safety net.
         reportClientAppError(error);
         return false;
       }
@@ -1631,20 +1406,21 @@ async function runCommitFlow(
     state.mergingLocalBranches.has(key) ||
     state.mergingPr.has(key)
   ) {
+    params.onNeedsPerson?.('git_action_busy');
     return false;
   }
   if (
     !continuation &&
-    rejectWhileGitHubConnectPending(get, projectId, worktreeId)
+    rejectWhileGitHubConnectPending(
+      get,
+      projectId,
+      worktreeId,
+      params.onNeedsPerson,
+    )
   ) {
     return false;
   }
   const operationId = createGitActionOperationId();
-  // A commit that landed before its push failed leaves nothing to commit.
-  // Running the flow again would then push those commits on its own (main
-  // pushes a clean repository's pending commits) or stop silently. Guessing
-  // which repositories to push is not safe here, so say what is left: the
-  // bar's Push sends the commits with its own checks.
   const settleNothingToCommit = (): void => {
     const settledAttemptId = clearGitActionFailure(set, key);
     if (isCommitOnly) return;
@@ -1659,7 +1435,6 @@ async function runCommitFlow(
     const verified = await useProjectsStore
       .getState()
       .refreshWorktreeDiffStatsVerified(projectId, worktreeId);
-    // A newer attempt owns the worktree now.
     if (gitFailureAttempts.get(key) !== failureAttemptId) return;
     if (gitHubActionBusy(get, key)) return;
     if (!verified) {
@@ -1675,19 +1450,14 @@ async function runCommitFlow(
       settleNothingToCommit();
       return;
     }
-    // The changes can still be gone by the time the flow reaches main: the
-    // review finds nothing to generate, or main leaves a clean repository's
-    // commits unpushed (`skipCleanPush`).
     let nothingToCommit = false;
     await runCommitFlow(set, get, {
       ...params,
-      // The person's Try again.
       onNeedsPerson: undefined,
       onNothingToCommit: (): void => {
         nothingToCommit = true;
       },
     });
-    // A failure the run raised for another repository stays, with its retry.
     if (nothingToCommit && !get().gitActionFailures[key])
       settleNothingToCommit();
   };
@@ -1734,8 +1504,6 @@ async function runCommitFlow(
     };
   });
 
-  // A commit that landed but whose push failed on GitHub authentication
-  // continues by pushing those commits, never by committing again.
   const withGitHubConnectOffer = (
     response: CommitAndPushResponse,
   ): CommitAndPushResponse =>
@@ -1760,8 +1528,6 @@ async function runCommitFlow(
 
   const skipCleanPushField =
     params.onNothingToCommit && !isCommitOnly ? { skipCleanPush: true } : {};
-  // A clean repository main left unpushed for this Try again is not a skip
-  // to report: the retry says the commits still need a push instead.
   const settleCleanSkips = (
     response: CommitAndPushResponse,
   ): CommitAndPushResponse => {
@@ -1834,7 +1600,6 @@ async function runCommitFlow(
       }
 
       if (generated.repos.length === 0) {
-        // Clean, not failed: a failed generation is not "nothing to commit".
         if (generated.failedRepos.length === 0) params.onNothingToCommit?.();
         return false;
       }
@@ -1846,7 +1611,6 @@ async function runCommitFlow(
         params.onNeedsPerson,
       );
 
-      // Clean up review state
       set((state) => {
         const next = { ...state.commitReviewPending };
         delete next[key];
@@ -1868,9 +1632,6 @@ async function runCommitFlow(
         return false;
       }
 
-      // The reviewed messages are passed to the backend, which skips
-      // generating_message, so the commit starts at staging (or pulling when
-      // pullFirst).
       set((state) => ({
         commitPushProgress: {
           ...state.commitPushProgress,
@@ -1916,6 +1677,12 @@ async function runCommitFlow(
           commitMeta,
           failureAttemptId,
         );
+        if (!isCommitOnly)
+          trackCommittedAndPushed(response, {
+            source,
+            pullFirst,
+            reviewedMessages: true,
+          });
       }
       if (
         response.cancelled ||
@@ -1951,6 +1718,12 @@ async function runCommitFlow(
           commitMeta,
           failureAttemptId,
         );
+        if (!isCommitOnly)
+          trackCommittedAndPushed(response, {
+            source,
+            pullFirst,
+            reviewedMessages: false,
+          });
       }
       if (
         response.cancelled ||
@@ -1991,7 +1764,6 @@ async function runCommitFlow(
       next.delete(key);
       const nextActiveAction = { ...state.activeBranchSyncAction };
       delete nextActiveAction[key];
-      // Clean up any lingering review state
       const nextReview = { ...state.commitReviewPending };
       delete nextReview[key];
       const nextRefreshing = new Set(state.gitStatsRefreshing);
@@ -2038,16 +1810,23 @@ async function runCreatePr(
       : {}),
   };
   const key = worktreeKey(projectId, worktreeId);
-  if (gitHubActionBusy(get, key)) return false;
+  if (gitHubActionBusy(get, key)) {
+    params.onNeedsPerson?.('git_action_busy');
+    return false;
+  }
   if (
     !continuation &&
-    rejectWhileGitHubConnectPending(get, projectId, worktreeId)
+    rejectWhileGitHubConnectPending(
+      get,
+      projectId,
+      worktreeId,
+      params.onNeedsPerson,
+    )
   ) {
     return false;
   }
   const operationId = createGitActionOperationId();
   const failureAttemptId = clearGitActionFailure(set, key, () => {
-    // The person's Try again.
     void runCreatePr(set, get, { ...params, onNeedsPerson: undefined });
   });
   const branches = gitHubRepositorySnapshot(projectId, worktreeId);
@@ -2093,7 +1872,12 @@ async function runCreatePr(
           onNeedsPerson,
         });
         if (!offered)
-          rejectWhileGitHubConnectPending(get, projectId, worktreeId);
+          rejectWhileGitHubConnectPending(
+            get,
+            projectId,
+            worktreeId,
+            onNeedsPerson,
+          );
         return false;
       }
     } finally {
@@ -2132,7 +1916,6 @@ async function runCreatePr(
       worktreeId,
     };
 
-    // Preflight has not prepared commits yet; preserve the review preference.
     if (
       prefs.reviewCommitMessage &&
       (!continuation || continuation.skipCommit === false)
@@ -2289,8 +2072,6 @@ async function runCreatePr(
           );
           return false;
         }
-        // Continue eligible authentication failures while preserving other
-        // repository outcomes and already-completed push stages.
         const commitAuthFailures =
           commitResponse.failedRepos.filter(isGitHubAuthFailure);
         const pushedRepoIds = commitResponse.repos.flatMap((repo) =>
@@ -2434,8 +2215,6 @@ async function runCreatePr(
     const prAuthFailures = (response.failedRepos ?? []).filter(
       isGitHubAuthFailure,
     );
-    // Main reports stages from its PR attempt; retain work completed by the
-    // earlier reviewed commit/push for these specific repositories.
     const authFailuresWithCompletedStages = prAuthFailures.map(
       (repo): RepoFailureResult =>
         repo.repoId && reviewedPushCompletedRepoIds.includes(repo.repoId)
@@ -2458,12 +2237,15 @@ async function runCreatePr(
       if (response.repos.length === 0) clearPrCreationProgress(set, key);
     }
 
-    // Some PRs were created: running the whole request again would replay
-    // them and fail on the PRs that now exist, so no failure of this attempt
-    // offers a retry, including an earlier partial one (a commit message that
-    // couldn't be generated). The bar's Create PR covers the rest.
-    if (response.repos.length > 0)
+    if (response.repos.length > 0) {
       dropGitActionRetry(set, key, failureAttemptId);
+      trackProductEvent('Pull request created', {
+        pr_count: response.repos.length,
+        failed_repo_count: response.failedRepos?.length ?? 0,
+        source: source ?? 'manual',
+        resumed_after_sign_in: continuation !== undefined,
+      });
+    }
 
     const remainingFailures = (response.failedRepos ?? []).filter(
       (repo) => !authFailuresOffered || !isGitHubAuthFailure(repo),
@@ -2482,7 +2264,6 @@ async function runCreatePr(
       );
     }
 
-    // Info toast for local-only repos that were committed (no remote push).
     if (response.localOnlyCommittedRepos.length > 0) {
       const repoNames = response.localOnlyCommittedRepos
         .map((repo) => repo.repoName)
@@ -2500,7 +2281,6 @@ async function runCreatePr(
       );
     }
 
-    // Info toast for local-only repos skipped due to missing origin remote.
     const noOriginSkipped = response.skippedRepos.filter(
       (entry) => entry.reason === 'no_remote_origin',
     );
@@ -2530,7 +2310,6 @@ async function runCreatePr(
   } catch (error: unknown) {
     const appError = toAppError(resolveClientAppError(error));
     const current = gitFailureAttempts.get(key) === failureAttemptId;
-    // A cancellation ends the progress as the other cancelled paths do.
     if (!appError) {
       if (current) clearPrCreationProgress(set, key);
       return false;
@@ -2587,16 +2366,23 @@ async function runPushOnly(
 ): Promise<boolean> {
   const { projectId, worktreeId, continuation } = params;
   const key = worktreeKey(projectId, worktreeId);
-  if (gitHubActionBusy(get, key)) return false;
+  if (gitHubActionBusy(get, key)) {
+    params.onNeedsPerson?.('git_action_busy');
+    return false;
+  }
   if (
     !continuation &&
-    rejectWhileGitHubConnectPending(get, projectId, worktreeId)
+    rejectWhileGitHubConnectPending(
+      get,
+      projectId,
+      worktreeId,
+      params.onNeedsPerson,
+    )
   ) {
     return false;
   }
   const operationId = createGitActionOperationId();
   const failureAttemptId = clearGitActionFailure(set, key, () => {
-    // The person's Try again.
     void runPushOnly(set, get, { ...params, onNeedsPerson: undefined });
   });
   const branches = gitHubRepositorySnapshot(projectId, worktreeId);
@@ -2912,43 +2698,13 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
     const key = worktreeKey(projectId, worktreeId);
     const mode: SplitWorkflowStartMode = options?.mode ?? 'plan';
 
-    // Double-dispatch guard: a resume (or any start) while an execute is
-    // already in flight for this key is a no-op. Both retry surfaces (the
-    // progress-overlay Retry and the result-view Resume) call this, and a
-    // rapid double-click could otherwise fire two resumes — the second would
-    // re-run the per-key clearing and race the main-side abort registry.
-    // Bail early (typed no-op) so only the first dispatch proceeds; the
-    // main-side acquire-race guard remains the authoritative backstop.
     if (get().splittingPr.has(key)) {
       return false;
     }
     const failureAttemptId = clearGitActionFailure(set, key);
 
-    // Open the renderer-side presentation session immediately (before the async
-    // main-process call). It outlives the lock so the SplitWorkflowView stays
-    // mounted across a COMPLETED settle to render the Finalize finished page.
-    // Failure/cancel/exit settles close it explicitly (see below).
     get().openSplitWorkflowSession(projectId, worktreeId);
 
-    // Mode-aware per-key clearing:
-    //  - `'plan'`: clear ALL stale per-key state (refusals, results, progress,
-    //    plans, execute-failures) so every fresh-launch surface — menu item,
-    //    status-bar button, panel button, post-failure button — gets a clean
-    //    slate. Sets `planningSplitPr` so the view shows the Plan step.
-    //  - `'review'`: KEEP `splitPrPlans[key]` (it IS the plan the Review step
-    //    renders) — only clear the failure/refusal/progress noise so the view
-    //    lands cleanly on Review. Does NOT set `planningSplitPr` (there is no
-    //    LLM re-plan).
-    //  - `'resume'`: clear the execute-failure + progress so the Execute step
-    //    starts fresh; KEEP the plan (the run resumes from it). Does NOT set
-    //    `planningSplitPr`.
-    //
-    // `splitPrResults[key]` is ONLY cleared for `'plan'`. For `'review'` and
-    // `'resume'` it is KEPT: a failed/executing map cannot satisfy the
-    // `status === 'completed'` finalize gate, so keeping it does not mis-render
-    // the workflow view, while dropping it would strand the user with no
-    // result view / Resume / Discard if they Cancel back out (review) — and
-    // resume's own settle overwrites it truthfully anyway.
     set((state) => {
       const nextRefusals = { ...state.splitPrRefusals };
       delete nextRefusals[key];
@@ -2997,11 +2753,10 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
       if (startResult.mode === 'resume') {
         const response = startResult.result;
         if (response.status === 'failed') {
-          // End the presentation session BEFORE recording the failure so the
-          // SplitWorkflowView unmounts (swap-back to normal UX) and the failure
-          // modal — which is gated on the worktree NOT being locked/in-session —
-          // becomes the single surface. Closing after would race the modal gate
-          // and could momentarily double-stack the modal under the workflow.
+          if (response.code === 'cancelled') {
+            settleEarlySplitCancel(get, set, projectId, worktreeId);
+            return true;
+          }
           get().closeSplitWorkflowSession(projectId, worktreeId);
           set((state) => ({
             splitPrExecuteFailures: {
@@ -3050,20 +2805,10 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         return true;
       }
       if (startResult.mode === 'review') {
-        // The lock is held and the renderer keeps its stored plan; the view
-        // lands on Review. Nothing else to store.
         return true;
       }
       const result: SplitPrPlanResult = startResult.result;
       if (result.status === 'ok') {
-        // Only store the plan if the lock is still held for this worktree.
-        // A plan-mode `exitSplitWorkflow` (Cancel) releases the lock
-        // immediately, before `planPrSplit` necessarily settles. If the user
-        // cancelled and the plan resolved ok afterward, storing it here would
-        // populate `splitPrPlans[key]` on an unlocked worktree, which hides
-        // the PR panel's Split PR button (`showSplitButton` requires no
-        // stored plan) while leaving the rest of the UI acting as if nothing
-        // is in progress. Drop the late-arriving plan instead.
         if (get().splitLockedWorktrees.has(key)) {
           set((state) => ({
             splitPrPlans: {
@@ -3087,9 +2832,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
       }));
       return false;
     } catch (error: unknown) {
-      // A start error released the main-side lock; close the presentation
-      // session too so the view swaps back rather than stranding the user on a
-      // dead workflow panel.
       get().closeSplitWorkflowSession(projectId, worktreeId);
       const appError = toAppError(resolveClientAppError(error));
       if (appError) {
@@ -3143,10 +2885,10 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         snapshot,
       });
       if (response.status === 'failed') {
-        // End the presentation session BEFORE recording the failure so the
-        // SplitWorkflowView unmounts and the failure modal (gated on the
-        // worktree NOT being locked/in-session) is the single surface — never
-        // stacked under a still-open workflow view.
+        if (response.code === 'cancelled') {
+          settleEarlySplitCancel(get, set, projectId, worktreeId);
+          return;
+        }
         get().closeSplitWorkflowSession(projectId, worktreeId);
         set((state) => ({
           splitPrExecuteFailures: {
@@ -3176,9 +2918,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         );
         return;
       }
-      // Completed settle: KEEP the presentation session open so the
-      // SplitWorkflowView stays mounted (even as the lock releases) to render
-      // the Finalize finished page. The Finalize "Done" button closes it.
       set((state) => {
         const nextPlans = { ...state.splitPrPlans };
         if (response.map.status === 'completed') {
@@ -3196,8 +2935,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         maybeFireSplitIdleToast(get, projectId, worktreeId, 'done');
       }
     } catch (error: unknown) {
-      // A thrown approve error released the lock; close the session so the view
-      // swaps back to normal UX rather than stranding a dead workflow panel.
       get().closeSplitWorkflowSession(projectId, worktreeId);
       const appError = toAppError(resolveClientAppError(error));
       if (appError) {
@@ -3221,9 +2958,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
     projectId: string,
     worktreeId: string,
   ): Promise<void> => {
-    // Explicit user exit (Cancel paths / plan-refusal auto-exit): end the
-    // presentation session up front so the view swaps back immediately, even if
-    // the main-side lock release is slow or the lock was never held.
     get().closeSplitWorkflowSession(projectId, worktreeId);
     try {
       const api: CanopyApi = window.api;
@@ -3238,12 +2972,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         );
       }
     }
-    // Belt-and-suspenders map refresh. The main-side exit releases the lock,
-    // whose RELEASE event already triggers a `loadSplitPrMap` in the store's
-    // lock subscription. But if the lock was NOT actually held (exit is a
-    // main-side no-op → no release event), that path never fires — so refresh
-    // here too. This restores the persisted result view (Resume/Discard) after
-    // a review-mode Cancel over a still-present failed map.
     void get().loadSplitPrMap(projectId, worktreeId);
   },
 
@@ -3251,9 +2979,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
     projectId: string,
     worktreeId: string,
   ): Promise<void> => {
-    // Note: this does not synchronously clear `splittingPr` for the key —
-    // the terminal `splitPrProgress` event (or `executeSplitPr`'s own
-    // resolution) is what clears it once the backend actually stops.
     try {
       const api: CanopyApi = window.api;
       await api.github.cancelSplitPr({ projectId, worktreeId });
@@ -3391,7 +3116,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         };
       });
     } catch (error: unknown) {
-      // The UI falls back to "no split in progress"; record why.
       reportClientAppError(error);
     }
   },
@@ -3438,7 +3162,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
   ): Promise<void> => {
     const key = worktreeKey(projectId, worktreeId);
     const operationId = createGitActionOperationId();
-    // No retry: a partly finished merge is not safe to run again blindly.
     const failureAttemptId = clearGitActionFailure(set, key);
     set((state) => {
       const nextCancellationRequested = new Set(
@@ -3592,9 +3315,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
       worktreeId,
     };
 
-    // Dry runs only re-verify GitHub state to drive the merge UI; they do not
-    // flip the merge busy state, but still expose an operation id so checking
-    // can be cancelled from the action button.
     set((state) => {
       const nextCancellationRequested = new Set(
         state.gitActionCancellationRequested,
@@ -3663,14 +3383,19 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         return response;
       }
 
-      // `mergedRepos` holds both outcomes: merged now, or added to the base
-      // branch's merge queue (GitHub merges those once the queue's checks pass).
       const mergedCount = response.mergedRepos.filter(
         (repo) => repo.status === 'merged',
       ).length;
       const enqueuedCount = response.mergedRepos.filter(
         (repo) => repo.status === 'enqueued',
       ).length;
+      if (mergedCount > 0)
+        trackProductEvent('Pull request merged', {
+          merged_count: mergedCount,
+          enqueued_count: enqueuedCount,
+          failed_repo_count: response.failedRepos.length,
+          source: options?.source ?? 'manual',
+        });
       if (mergedCount > 0) {
         get().addToast(
           `Merged ${mergedCount} pull ${
@@ -3710,13 +3435,8 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         );
       }
 
-      // A merge queue chat is a handoff, not a merge: the chat the main process
-      // focuses is the feedback, so it gets no success toast and no refresh.
       const mergeQueueChatCount = (response.mergeQueueChats ?? []).length;
 
-      // Surface a not-mergeable result only when nothing merged or was handed
-      // to a merge queue chat, and we are not waiting on the unresolved-comment
-      // confirmation modal — otherwise the modal is the user-facing signal.
       if (
         response.mergedRepos.length === 0 &&
         mergeQueueChatCount === 0 &&
@@ -3916,9 +3636,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
           failureAttemptId,
         );
       }
-      // Pull preflight and failure handling prune deleted origin/* refs. Refresh
-      // local branch stats even when the IPC rejects so a branch removed from
-      // the remote immediately loses its stale Pull action.
       markGitStatsRefreshing(set, key);
       await refreshGitHubWorktreeState(
         projectId,
@@ -3969,7 +3686,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
     continuation: GitHubActionContinuation,
   ): Promise<void> => {
     const { projectId, worktreeId } = continuation;
-    // Every target needs an original head, whether shared or per repository.
     const stopMessage =
       continuation.expectedHeadBranch === null &&
       !continuation.expectedHeadBranches
@@ -3988,26 +3704,22 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
       });
       return;
     }
-    // Each child reports a stopped operation before its cleanup clears the
-    // cancellation state. Never start a later repository after that outcome.
     const separateRepositories =
       continuation.expectedHeadBranch === null ||
       continuation.repoCommitPrepared !== undefined ||
       Boolean(continuation.pushCompletedRepoIds?.length);
     const continuations =
       separateRepositories && continuation.repoIds?.length
-        ? continuation.repoIds.map(
-            (repoId): GitHubActionContinuation => ({
-              ...continuation,
-              repoIds: [repoId],
-              expectedHeadBranch:
-                continuation.expectedHeadBranches?.[repoId] ??
-                continuation.expectedHeadBranch,
-              skipCommit:
-                continuation.repoCommitPrepared?.[repoId] ??
-                continuation.skipCommit,
-            }),
-          )
+        ? continuation.repoIds.map((repoId): GitHubActionContinuation => ({
+            ...continuation,
+            repoIds: [repoId],
+            expectedHeadBranch:
+              continuation.expectedHeadBranches?.[repoId] ??
+              continuation.expectedHeadBranch,
+            skipCommit:
+              continuation.repoCommitPrepared?.[repoId] ??
+              continuation.skipCommit,
+          }))
         : [continuation];
     for (const pending of continuations) {
       if (gitHubContinuationTargetChanged(pending)) {
@@ -4073,8 +3785,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
       return { accepted: false, reason: 'refreshing' };
     }
 
-    // A review modal is a renderer-owned pause between agent and Git stages.
-    // Resolve it as declined immediately so no subsequent mutation can start.
     state.commitReviewPending[key]?.resolve({ approved: false });
     set((current) => ({
       gitActionCancellationRequested: new Set([
@@ -4102,8 +3812,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
       }
       return response;
     } catch (error: unknown) {
-      // The renderer-side flag remains authoritative between chained IPC
-      // stages and still prevents the visible action from advancing.
       reportClientAppError(error);
       return { accepted: false, reason: 'request_failed' };
     }
@@ -4139,7 +3847,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         worktreeId,
       });
     } catch (error: unknown) {
-      // Background refresh: record it, but show nothing; the next poll retries.
       reportClientAppError(error);
     }
   },
@@ -4164,7 +3871,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         skipIfFresh,
       });
     } catch (error: unknown) {
-      // Background refresh: record it, but show nothing; the next poll retries.
       reportClientAppError(error);
     }
   },
@@ -4184,7 +3890,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         worktreeId,
       });
     } catch (error: unknown) {
-      // Background refresh: record it, but show nothing; the next poll retries.
       reportClientAppError(error);
       return false;
     }
@@ -4192,15 +3897,9 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
 
   clearWorktreePrStatus: (projectId, worktreeId): void => {
     const key = worktreeKey(projectId, worktreeId);
-    // A branch change drops the old branch's failure, but never the attempt
-    // still running: its failure (say, the branch changed) must still show.
     if (!gitHubActionBusy(get, key)) clearGitActionFailure(set, key);
     set((state) => {
       const livePrStatusWorktreeKeys = new Set(state.livePrStatusWorktreeKeys);
-      // An explicit clear (branch change) immediately requests a fresh poll,
-      // so its `null` is a deliberate "unknown for now" signal — trustworthy
-      // enough to badge as no-PR while the refresh is in flight, unlike a
-      // stale hydration copy.
       livePrStatusWorktreeKeys.add(key);
       return {
         prStatuses: { ...state.prStatuses, [key]: null },
@@ -4220,9 +3919,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
       return null;
     gitActionFailureSeq += 1;
     const seq = gitActionFailureSeq;
-    // Only the attempt that registered the retry may offer it, and it never
-    // starts while another git action (or this attempt's own cleanup) is
-    // still running on the worktree.
     const registered =
       attemptId === undefined ? undefined : gitFailureRetries.get(key);
     const retry = registered
@@ -4244,9 +3940,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
     const key = worktreeKey(projectId, worktreeId);
     set((state) => {
       if (state.gitActionFailures[key]?.seq !== seq) return {};
-      // Only the visible failure goes. The attempt keeps its id, so a later
-      // failure from the same run (a push after a partial commit message
-      // failure) still shows and still marks its progress as failed.
       const next = { ...state.gitActionFailures };
       delete next[key];
       return { gitActionFailures: next };
@@ -4255,8 +3948,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
 
   hydratePersistedPrStatuses: (items): void => {
     const prStatuses: Record<string, WorktreePrStatus | null> = {};
-    // Cowork and Bot chats list no work entries here, so their failures are
-    // kept per project: a chat's git failure shows on its own page.
     const coworkPrefixes: string[] = [];
     for (const item of items) {
       if (item.type === 'cowork') {
@@ -4270,12 +3961,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
       }
     }
 
-    // Wholesale replacement from the renderer's own (possibly stale)
-    // `worktree.lastKnownPrStatus` copy, not a live signal — reset the
-    // confirmed set so a `null` written here is not mistaken for a
-    // live-confirmed "no PR" until a fresh event actually arrives (CAN-3053
-    // finding 8).
-    // Any Bot: retain project-scoped failures outside the workspace index.
     const live = (key: string): boolean => {
       const separator = key.indexOf('/');
       return (
@@ -4290,8 +3975,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         gitFailureRetries.delete(key);
       }
     }
-    // A removed worktree's failure has nowhere to show; drop it. A paired
-    // task's status is that computer's push, not this list's (CAN-7778).
     const paired = (key: string): boolean =>
       isPairedComputerId(key.slice(0, Math.max(0, key.indexOf('/'))));
     set((state) => ({
@@ -4349,14 +4032,19 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         mergedRepoIds: newlyMergedRepoIds,
       });
       set((state) => {
-        const livePrStatusWorktreeKeys = new Set(
-          state.livePrStatusWorktreeKeys,
-        );
-        livePrStatusWorktreeKeys.add(key);
-        const nextState: Partial<GitHubState> = {
-          prStatuses: { ...state.prStatuses, [key]: event.status },
-          livePrStatusWorktreeKeys,
-        };
+        const nextState: Partial<GitHubState> = {};
+        const known = state.prStatuses[key];
+        if (
+          known === undefined ||
+          !sameJsonValue(known?.repos ?? null, event.status?.repos ?? null)
+        ) {
+          nextState.prStatuses = { ...state.prStatuses, [key]: event.status };
+        }
+        if (!state.livePrStatusWorktreeKeys.has(key)) {
+          nextState.livePrStatusWorktreeKeys = new Set(
+            state.livePrStatusWorktreeKeys,
+          ).add(key);
+        }
 
         const progress = state.creationProgress[key];
         if (
@@ -4371,7 +4059,7 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
           nextState.creationProgress = nextCreationProgress;
         }
 
-        return nextState;
+        return Object.keys(nextState).length === 0 ? state : nextState;
       });
       projectsStore.setWorktreeLastKnownPrStatus(
         event.projectId,
@@ -4434,12 +4122,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
         },
       ) ?? ((): void => undefined);
 
-    // Generic GitHub rate-limit event (supersedes the retired PR-specific
-    // rate-limit IPC path). The backend deduplicates emitted events per
-    // pause window; we deduplicate defensively here too, keyed on the pause
-    // window's resume time (`retryAt`) so one throttle/pause window never
-    // surfaces more than a single `GitHub`-category toast even if the event is
-    // redelivered. A fresh subscription session starts with an empty key.
     let lastRateLimitPauseKey: string | null = null;
     const unsubRateLimit =
       api.github.onGitHubRateLimitError?.((event: GitHubRateLimitEvent) => {
@@ -4472,14 +4154,10 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
             error: event.error,
             timestamp: Date.now(),
           };
-          // Per-repo terminal events (done/error with repoName) and skipped
-          // events should not override the overall currentPhase.
           const isPerRepoTerminal =
             (event.phase === 'done' || event.phase === 'error') &&
             !!event.repoName;
           const isSkipped = event.phase === 'skipped';
-          // When the global 'done' arrives, check if any repo had errors.
-          // If so, keep currentPhase as 'error' so the UI persists the error state.
           const allSteps = [...(existing?.steps ?? []), step];
           const hasPerRepoError = allSteps.some(
             (s) => s.phase === 'error' && s.repoName != null,
@@ -4517,13 +4195,9 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
             error: event.error,
             timestamp: Date.now(),
           };
-          // Per-repo terminal events (done/error with repoName) should not
-          // override the overall currentPhase.
           const isPerRepoTerminal =
             (event.phase === 'done' || event.phase === 'error') &&
             !!event.repoName;
-          // When the global 'done' arrives, check if any repo had errors.
-          // If so, keep currentPhase as 'error'.
           const allSteps = [...(existing?.steps ?? []), step];
           const hasPerRepoError = allSteps.some(
             (s) => s.phase === 'error' && s.repoName != null,
@@ -4535,8 +4209,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
             : isGlobalDone
               ? 'error'
               : event.phase;
-          // Keep the displayed phase monotonic so an out-of-order earlier-phase
-          // event cannot move the UI backward (e.g. "Staging" → "Generating").
           const nextPhase = furthestCommitPushPhase(
             existing?.currentPhase,
             candidatePhase,
@@ -4618,30 +4290,10 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
           return { splitLockedWorktrees: next };
         }
         next.delete(key);
-        // A release means the run settled main-side. Clear any lingering
-        // in-flight flag (including one seeded from a reload-during-execute
-        // hydration, which has no live approve/resume promise to clear it in
-        // its own `finally`) so the settled state renders correctly.
         const nextSplitting = new Set(state.splittingPr);
         nextSplitting.delete(key);
         return { splitLockedWorktrees: next, splittingPr: nextSplitting };
       });
-      // On a lock RELEASE, the split has settled main-side (success, failure,
-      // cancel, or exit). The renderer's in-memory `splitPrResults[key]` can be
-      // stale — e.g. a mid-execute reload seeded only the lock, so the map is
-      // still whatever was last read (often `executing`), and the settle that
-      // followed the reload happened without a live store handler to refresh
-      // it. Re-read the persisted map so the result view / interrupted-modal
-      // detection reflects the true terminal state rather than a stale entry.
-      //
-      // Presentation-session policy on release: KEEP the session iff the
-      // settled map is `completed` (so the SplitWorkflowView Finalize finished
-      // page stays up until the user hits Done); otherwise END it so a
-      // cancelled/failed/exited settle swaps back to normal UX (where the
-      // failure/interrupted modals and PR-panel result view live). Live
-      // approve/resume handlers already close the session synchronously on
-      // failure before their map re-read; this covers cancellation and
-      // reload-settle paths that have no live handler.
       if (!event.locked) {
         void get()
           .loadSplitPrMap(event.workspaceId, event.worktreeId)
@@ -4658,19 +4310,11 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
       }
     });
 
-    // Seed the mirrored lock set once from the main-side snapshot. The events
-    // above are edge-triggered, so after a reload/crash the renderer would
-    // otherwise start with an empty set even when a lock is genuinely still
-    // held (e.g. a split execute in flight). Merge the snapshot into the set so
-    // any lock-change events that arrive before this resolves are preserved.
     void api.github
       .getSplitLockState()
       .then((snapshot) => {
         set((state) => {
           const next = new Set(state.splitLockedWorktrees);
-          // Executing entries must ALSO seed `splittingPr`: after a reload during
-          // execute only the lock survives, so without this the workflow view
-          // would derive the Plan step (empty `splittingPr`) instead of Execute.
           const nextSplitting = new Set(state.splittingPr);
           for (const entry of snapshot.locked) {
             const key = worktreeKey(entry.workspaceId, entry.worktreeId);
@@ -4702,7 +4346,6 @@ export const useGitHubStore = create<GitHubState>((set, get) => ({
 }));
 
 interface E2eToastTestApi {
-  /** Raises a toast exactly as a feature would, with a no-op click target. */
   addToast: (input: {
     message: string;
     type: Toast['type'];
@@ -4717,10 +4360,8 @@ interface E2eToastTestApi {
       | 'projectId'
       | 'worktreeId'
     >;
-    /** Adds a labelled no-op action button. */
     actionLabel?: string;
   }) => void;
-  /** Removes every visible toast, so the next state starts empty. */
   clear: () => void;
 }
 
@@ -4730,8 +4371,6 @@ declare global {
   }
 }
 
-// E2E-only probe (same pattern as `__canopyProjectsTestApi`): toasts come from
-// many unrelated flows, so the notification stack spec raises them directly.
 if (__CANOPY_E2E__) {
   window.__canopyToastTestApi = {
     addToast: ({ message, type, clickable, meta, actionLabel }): void => {
@@ -4760,8 +4399,6 @@ if (__CANOPY_E2E__) {
   };
 }
 
-// A paired task's pull request status leaves with its pairing or account
-// (CAN-7778).
 registerPairedTeardown('github', (drops) => {
   useGitHubStore.setState((state) => ({
     prStatuses: Object.fromEntries(

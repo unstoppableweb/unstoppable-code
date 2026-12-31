@@ -6,7 +6,6 @@ import {
 } from './branch-writes';
 import { parseGitBranchName, type GitRefName } from './ref-name';
 
-/** Host-owned worktree handles never appear on the wire. No effect takes a signal. */
 export interface GitMergeWritePort {
   currentBranch(this: void): Promise<string>;
   repositoryRoot(this: void): Promise<string>;
@@ -51,15 +50,12 @@ export class GitMergeRefusal extends Error {
   }
 }
 
-/** Preserves the desktop's source-into-base direction and best-effort cleanup. */
 export async function mergeGitBranches(
   port: GitMergeWritePort,
   sourceName: string,
   baseName: string,
   expectedBranch?: string,
 ): Promise<WorkerGitMergeResult> {
-  // CAN-7169: a clone can name a local branch like an option, so only names
-  // Git would accept as branches reach the merge.
   const source = parseGitBranchName(sourceName);
   const base = parseGitBranchName(baseName);
   if (!source || !base)
@@ -97,15 +93,12 @@ export async function mergeGitBranches(
       await port.merge(path, source, base);
     } catch (error) {
       if (error instanceof GitBranchWriteInterrupted) throw error;
-      // Classification must precede abort; it must never replace Git's failure.
       const conflict = await port.hasUnmergedPaths(path).catch(() => false);
       const aborted = await port.abort(path).then(
         () => true,
         () => false,
       );
       if (!conflict) throw error;
-      // CAN-4731: a conflict answers "nothing was merged" only once the abort
-      // ran and left HEAD where it was, with no unmerged path.
       if (
         !aborted ||
         (await port.head(path).catch(() => null)) !== before ||

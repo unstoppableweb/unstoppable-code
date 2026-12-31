@@ -16,15 +16,12 @@ type DesktopInstanceEvent =
 
 let profileHash: string | undefined;
 
-/** Local lifecycle receipts: no URLs, argv, profile paths or credentials. */
 export function recordDesktopInstanceEvent(event: DesktopInstanceEvent): void {
   if (__CANOPY_E2E__) return;
   try {
     profileHash ??= createHash('sha256')
       .update(app.getPath('userData'))
       .digest('hex');
-    // stdout also works before logging starts, so a rejected contender never
-    // opens the owner's log or initializes a profile service to record its exit.
     writeSync(
       process.stdout.fd,
       `[desktop-instance] ${JSON.stringify({
@@ -36,7 +33,5 @@ export function recordDesktopInstanceEvent(event: DesktopInstanceEvent): void {
         profileHash,
       })}\n`,
     );
-  } catch {
-    // Diagnostics must never prevent protocol forwarding or startup.
-  }
+  } catch {}
 }

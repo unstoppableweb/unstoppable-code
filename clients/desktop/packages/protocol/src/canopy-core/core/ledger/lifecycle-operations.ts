@@ -13,20 +13,6 @@ import {
 import { LedgerQueryErrorSchema } from './operations';
 import { LedgerContainerSchema } from './schemas';
 
-/*
- * The Agent Ledger's lifecycle, session-end sweep and sync on core-daemon
- * (CAN-9905 LG-3b1/LG-3b2, boss Rulings 16:18, 16:56 and 17:31 UK Dec 14).
- * The daemon runs them over the store it alone writes. Electron main keeps
- * the participants its own services call (a container archived, moved,
- * restored or deleted, a session ended, sync turned on or off) and sends each
- * one here; the daemon reads what only main holds back over the Ledger host
- * channel.
- *
- * Every operation here needs `core.ledger.host`, which the daemon grants only
- * to the launching desktop's proven peer: never to a window, the renderer
- * relay or Remote Control. None carries entry text.
- */
-
 const InstantSchema = z.string().min(1).max(64);
 const HostIdSchema = z.string().min(1).max(256);
 
@@ -36,14 +22,12 @@ export const LedgerIncarnationSchema = z.strictObject({
 });
 export type LedgerIncarnation = z.output<typeof LedgerIncarnationSchema>;
 
-/** What workspace deletion captured, held by main across the deletion. */
 export const LedgerWorkspaceCaptureSchema = z.strictObject({
   incarnations: z.array(LedgerIncarnationSchema).max(10_000),
 });
 
 const ArchivedKindSchema = z.enum(['worktree', 'work-entry']);
 
-/** The fields of an archive manifest the Ledger reads, nothing else. */
 export const LedgerArchivedManifestSchema = z.strictObject({
   kind: ArchivedKindSchema,
   id: HostIdSchema,
@@ -64,7 +48,6 @@ export const LedgerArchivedManifestSchema = z.strictObject({
     .optional(),
 });
 
-/** A participant's notice; the daemon applies it later, in order. */
 export const LedgerLifecycleNoticeSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('archived'),
@@ -121,33 +104,24 @@ export const LedgerSessionEndSchema = z.strictObject({
   runGeneration: z.number().int().nonnegative().optional(),
 });
 
-/**
- * The sync facts only main holds (Ruling 16:18 Q7): this device's portal id
- * and installation generation, effective `summaries` sharing and the
- * organizations whose billing lapsed. The account itself is the daemon's
- * cloud custody (Ruling 12:00 R4).
- */
 export const LedgerSyncFactsSchema = z.strictObject({
   deviceId: HostIdSchema.nullable(),
   installationGeneration: z.number().int().nonnegative().nullable(),
   summaries: z.enum(['off', 'private', 'team', 'organization']),
   summariesProhibited: z.boolean(),
   lapsedOrganizationIds: z.array(HostIdSchema).max(1_000),
-  fastTiming: z.boolean(),
+  fastTiming: z.boolean().optional(),
 });
 export type LedgerSyncFacts = z.output<typeof LedgerSyncFactsSchema>;
 
 export const LedgerSyncControlSchema = z.discriminatedUnion('action', [
-  /** `canopy-ledger-enabled` changed; facts ride along when it turns on. */
   z.strictObject({
     action: z.literal('enable'),
     enabled: z.boolean(),
     facts: LedgerSyncFactsSchema.optional(),
   }),
-  /** The facts changed while sync is on. */
   z.strictObject({ action: z.literal('facts'), facts: LedgerSyncFactsSchema }),
   z.strictObject({ action: z.enum(['request', 'stop']) }),
-  /** Resolves once the rebind is durable, before it is applied. */
   z.strictObject({
     action: z.literal('rebindGuest'),
     fromAccountId: HostIdSchema,
@@ -156,14 +130,6 @@ export const LedgerSyncControlSchema = z.discriminatedUnion('action', [
 ]);
 export type LedgerSyncControl = z.output<typeof LedgerSyncControlSchema>;
 
-/**
- * Where a control stands in main's own send order (CAN-9905, Ruling 07:35
- * UK Dec 16): `epoch` names one run of main, `seq` counts up within it and
- * names one control. The daemon refuses an `enable` or `stop` older than the
- * last of them it admitted in the same epoch, so a late On cannot undo a
- * newer Off; another epoch (main restarted) is never refused. Other actions,
- * and a control without it, are applied as before.
- */
 export const LedgerSyncControlOrderSchema = z.strictObject({
   epoch: HostIdSchema,
   seq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
@@ -172,10 +138,8 @@ export type LedgerSyncControlOrder = z.output<
   typeof LedgerSyncControlOrderSchema
 >;
 
-/** The revision of `core.ledger.sync.control` that takes `order`. */
 export const LEDGER_SYNC_CONTROL_ORDER_SCHEMA_REVISION = 2;
 
-/** The revisions the daemon's Ledger lifecycle module serves above 1. */
 export const LEDGER_LIFECYCLE_SCHEMA_REVISIONS: Readonly<
   Record<string, number>
 > = {

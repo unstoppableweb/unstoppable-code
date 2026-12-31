@@ -59,7 +59,6 @@ function readCurrentScale(): number {
   return 100;
 }
 
-/** Theme names in the picker. The default theme's name is the brand's. */
 const THEME_LABELS: Record<ThemeName, string> = {
   default: brand.theme.default.label,
   unstoppable: 'Cobalt',
@@ -77,23 +76,17 @@ const COLOR_MODE_LABELS: Record<ColorMode, string> = {
   system: 'System',
 };
 
-/** Each color mode's glyph, before its name in the dropdown. */
 const COLOR_MODE_ICONS: Record<ColorMode, JSX.Element> = {
   light: <SunIcon size="sm" />,
   dark: <MoonIcon size="sm" />,
   system: <LaptopIcon size="sm" />,
 };
 
-/**
- * Every size the shared range offers: the same range and grid as the View
- * menu's zoom items and `normalizePreferences`.
- */
 const SCALES: readonly number[] = Array.from(
   { length: (UI_SCALE_MAX - UI_SCALE_MIN) / UI_SCALE_STEP + 1 },
   (_, index) => UI_SCALE_MIN + index * UI_SCALE_STEP,
 );
 
-/** The window controls the preview draws: this computer's own. */
 const PREVIEW_PLATFORM: AppWindowPreviewPlatform =
   window.platform === 'win32'
     ? 'windows'
@@ -101,32 +94,23 @@ const PREVIEW_PLATFORM: AppWindowPreviewPlatform =
       ? 'linux'
       : 'mac';
 
-/** Read once: the app shell is mounted before Settings can open. */
 const MIRROR_AVAILABLE = appWindowMirrorAvailable();
 
 function savePreference(patch: Partial<PreferencesData>): void {
   void window.api.savePreferences(patch).then(emitPreferencesUpdated);
 }
 
-/**
- * Settings → Appearance: color mode, theme, interface scale, chat detail and
- * sidebar style, each one dropdown in its row, under the app in a window that
- * changes with them (design decision, 2026-11-25).
- */
 export function DisplayTab(): JSX.Element {
   const [theme, setTheme] = useState<ThemeName>(readCurrentTheme);
   const [colorMode, setColorMode] = useState<ColorMode>(readCurrentColorMode);
   const [uiScale, setUiScale] = useState(readCurrentScale);
   const chatDetail = useChatDetailStore((state) => state.detail);
-  // The sidebar style is a Labs experiment: the preview copies the sidebar
-  // again when it flips.
   const sidebarStyle = useLabsExperimentsStore(
     (state) =>
       state.snapshot?.experiments.find(
         (experiment) => experiment.id === 'sidebar',
       )?.enabled === true,
   );
-  // Newest `uiScale` this component wrote and has not seen echoed back.
   const inFlightScaleRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -143,25 +127,8 @@ export function DisplayTab(): JSX.Element {
     if (typeof window.api.onPreferencesSynced !== 'function') {
       return undefined;
     }
-    // The tiles are not the only writer of `uiScale`: the View menu's Zoom
-    // In / Zoom Out / Actual Size items and ⌘+ / ⌘− step the same
-    // preference, and main broadcasts every save. Without this the row would
-    // keep showing the value it loaded on mount while the window around it
-    // was already zoomed. `applyUiScale` is not called here: the broadcast
-    // follows a commit that main has already applied to every window, and
-    // the renderer's own zoom watcher republishes `data-ui-scale` from it.
-    //
-    // An echo that arrived while a kept Settings page was hidden was not
-    // heard: nothing is waited for when the page listens again.
     inFlightScaleRef.current = null;
     return window.api.onPreferencesSynced((preferences) => {
-      // An echo of our own in-flight write must not fight the latest
-      // choice. Every choice saves, main commits saves one at a time and
-      // broadcasts each back, so choosing 100 then 130 produces a stream of
-      // older values while the chosen one is already past them. Ignore
-      // broadcasts until one carries the newest value we wrote: that one
-      // means main has caught up, and anything after it is an outside
-      // change. A lost save re-arms the gate on the next choice.
       if (inFlightScaleRef.current !== null) {
         if (preferences.uiScale === inFlightScaleRef.current) {
           inFlightScaleRef.current = null;
@@ -191,20 +158,14 @@ export function DisplayTab(): JSX.Element {
     savePreference({ uiScale: next });
   }
 
-  // Read at render: a color mode change re-renders this page, and System
-  // resolves to whichever mode the page is in now.
   const darkNow = readCurrentColorMode() === 'dark';
 
   return (
     <SettingsPage title="Appearance" dataTestId="settings-tab-display">
-      {/* The app in a window with this system's controls, changing as the
-          rows under it change. */}
       <AppWindowPreview
         platform={PREVIEW_PLATFORM}
         scale={uiScale}
         chatDetail={chatDetail}
-        // The picture is the app's own window, copied from under Settings;
-        // a surface with no app shell (a lab) keeps the built-in drawing.
         mirror={
           MIRROR_AVAILABLE ? (
             <AppWindowMirror refreshKey={`${uiScale}:${sidebarStyle}`} />
@@ -246,8 +207,6 @@ export function DisplayTab(): JSX.Element {
                 value: name,
                 label: THEME_LABELS[name],
                 preview:
-                  // The default theme is the page without `data-theme`, so
-                  // it has no scope to read: its dot is the brand's swatch.
                   name === 'default' ? (
                     <ThemeSwatchDot
                       color={

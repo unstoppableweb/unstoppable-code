@@ -11,7 +11,6 @@ import {
   readRecordedCheckouts,
 } from '../workspace/member-checkouts';
 
-/** A broken repository of a multi-repository worktree, as the host reports it. */
 export interface WorktreeHealthRepoIssue {
   repoId: string;
   repoName: string;
@@ -21,10 +20,6 @@ export interface WorktreeHealthRepoIssue {
   gitError?: string;
 }
 
-/**
- * The host's full health issue, with paths, names, messages and Git output.
- * It never crosses a portable boundary; the canonical result keeps its codes.
- */
 export interface WorktreeHealthIssue {
   status: 'broken';
   code: WorkerGitWorktreeHealthCode;
@@ -46,10 +41,6 @@ export interface WorktreeHealthPathKind {
   isFile(): boolean;
 }
 
-/**
- * The workspace facts the check needs; `type` is the workspace type. A null
- * `repoPath` is one the reader could not use; that member shares no checkout.
- */
 export interface WorktreeHealthWorkspace {
   readonly type: string;
   readonly repos: ReadonlyArray<{
@@ -60,28 +51,18 @@ export interface WorktreeHealthWorkspace {
   readonly hasSourceRepository: boolean;
 }
 
-/**
- * Host ports for one worktree's check. A rejected `stat`, `lstat` or
- * `readText` reads as absent, except a system error that does not mean a
- * missing path (`EACCES`, `EPERM`, `EIO`), which reads as unreadable; a
- * rejected Git confirmation is a Git error.
- */
 export interface WorktreeHealthSources {
   readonly worktreePath: string;
   readWorkspace(): Promise<WorktreeHealthWorkspace>;
-  /** The worktree root (when it is a checkout) and each directory under `repos/`. */
   listRepositoryEntries(): Promise<readonly WorktreeHealthRepoEntry[]>;
-  /** The worktree's row; rejects or resolves undefined without one. */
   readWorktreeRow(): Promise<WorktreeHealthRow | undefined>;
   stat(path: string): Promise<WorktreeHealthPathKind>;
   lstat(path: string): Promise<WorktreeHealthPathKind>;
   readText(path: string): Promise<string>;
-  /** `git rev-parse --is-inside-work-tree` in `path`: stdout, or the Git failure. */
   confirmWorkTree(path: string): Promise<string>;
   now(): Date;
 }
 
-/** The worktree row fields the check reads, as stored. */
 export interface WorktreeHealthRow {
   readonly includedRepoIds?: unknown;
   readonly creation?: unknown;
@@ -114,7 +95,6 @@ function failure(
   return { ok: false, code, message: MESSAGES[code], ...details };
 }
 
-/** Resolves a portable gitdir file relative to its checkout. */
 export function parseGitDirectoryFile(
   raw: string,
   repoPath: string,
@@ -128,7 +108,6 @@ type Probe<T> =
   | { kind: 'absent' }
   | { kind: 'unreadable' };
 
-/** Only a missing path (or an error without a system code) reads as absent. */
 async function probe<T>(read: Promise<T>): Promise<Probe<T>> {
   try {
     return { kind: 'present', value: await read };
@@ -197,8 +176,6 @@ async function validateRepoPath(
   return confirmWithGit(sources, repoPath);
 }
 
-// Property order and present-but-undefined properties are part of the legacy
-// response, which IPC delivers by structured clone.
 function toRepoIssue(
   entry: WorktreeHealthRepoEntry,
   result: RepoHealthFailure,
@@ -255,7 +232,6 @@ async function collectRepoIssues(
 ): Promise<WorktreeHealthRepoIssue[]> {
   const { worktreePath } = sources;
   const repoIssues: WorktreeHealthRepoIssue[] = [];
-  // An unreadable `repos/` hides every checkout; it is not a missing one.
   let entries: readonly WorktreeHealthRepoEntry[] = [];
   let listingUnreadable = false;
   try {
@@ -274,9 +250,6 @@ async function collectRepoIssues(
   const isExpected = (repoId: string): boolean =>
     !includedRepoIds || includedRepoIds.has(repoId);
   const recorded = readRecordedCheckouts(row?.creation);
-  // A row with no record keeps develop's rule: the group owner's folder (raw
-  // order), with the member's own folder also counting as present. A recorded
-  // row: the folder every reader resolves (`presentMemberCheckoutDirName`).
   const groupable = workspace.repos.flatMap(({ id, repoPath }) =>
     repoPath === null ? [] : [{ id, repoPath }],
   );
@@ -335,8 +308,6 @@ async function collectRepoIssues(
   }
 
   for (const entry of entries) {
-    // Explicitly scoped worktrees may carry user-owned payload directories
-    // beneath repos/. Only configured, included checkout ids are Git repos.
     if (
       entry.repoId === WORKSPACE_ROOT_REPO_ID ||
       !(isExpected(entry.repoId) || expectedCheckoutDirs.has(entry.repoId))
@@ -363,11 +334,6 @@ async function collectRepoIssues(
   return repoIssues;
 }
 
-/**
- * Checks one worktree's checkout, or a multi-repository worktree's root and
- * repository checkouts. Reads only: the caller records the issue. `null`
- * means healthy.
- */
 export async function inspectWorktreeHealth(
   sources: WorktreeHealthSources,
 ): Promise<WorktreeHealthIssue | null> {

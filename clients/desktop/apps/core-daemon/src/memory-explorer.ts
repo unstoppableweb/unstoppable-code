@@ -24,10 +24,6 @@ type BotOwner = Pick<
   'broker' | 'ownerSubscribed' | 'onOwnerEpochEnd'
 >;
 
-/**
- * Asks the desktop owner whether a Bot request's Labs generation is still
- * live (CAN-9910 M-Bot), for Explorer CRUD and Bot snapshot restore.
- */
 export function ownerBotGateGenerationCheck(
   owner: BotOwner,
 ): (generation: string) => Promise<boolean> {
@@ -40,8 +36,6 @@ export function ownerBotGateGenerationCheck(
       )
     )
       return false;
-    // A replacement can inherit a pending request even if the owner
-    // never looks disconnected. Only its original stream may confirm it.
     let current = true;
     const unsubscribe = owner.onOwnerEpochEnd(() => {
       current = false;
@@ -63,7 +57,6 @@ export function ownerBotGateGenerationCheck(
   };
 }
 
-/** `core.memory.document.*` and `core.memory.item.*` Explorer CRUD (CAN-9910 M1a). */
 export function createDaemonMemoryExplorerModuleForDaemon(
   dataRoot: string,
   loader?: CoreWorkspaceReadsLoader,

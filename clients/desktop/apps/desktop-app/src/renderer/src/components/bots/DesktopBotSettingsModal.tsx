@@ -1,9 +1,3 @@
-/**
- * Host adapter for a custom Bot's settings (CAN-7405, BOTS-26): the shared
- * `BotSettingsDialog` over this window's Bot registry snapshot, main's
- * person-only Bot settings route and the desktop plugin picker. Plugins save
- * as soon as they change, as the Orchestrator's do; the rest saves with Save.
- */
 import type { OrchestratorSettingsTab } from '@canopy/ui-app/orchestrator/OrchestratorSettingsModal';
 import {
   useCallback,
@@ -20,6 +14,7 @@ import {
 } from '@canopy/app-core';
 import { useOptionalCanopyClient } from '@canopy/app-state/CanopyClientProvider';
 import {
+  botPinsWithUnreadOwner,
   useBotSettingsDialog,
   useSharedBotsSnapshot,
   type BotSettingsDialogControls,
@@ -34,16 +29,24 @@ import {
   type BotDeleteStopSharing,
   type BotWorkAtOnceValue,
 } from '@canopy/ui-app/bots';
+import { DesktopBotModeSetting } from './DesktopBotModeControl';
 import { DesktopBotPausedNotice } from './DesktopBotPausedNotice';
+import { BotSavedRulesSection } from '@canopy/ui-app/bots';
+import {
+  botSavedRulesFor,
+  useDesktopBotSavedRules,
+} from '@/lib/bots/bot-saved-rules';
 import type { ChatTabPluginSelections } from '@canopy/desktop-shared/types';
 import type { BotSettingsFocusRequest } from '@/components/app-advisor/AppAdvisorWindowSettings';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
-  ORCHESTRATOR_PLUGINS_SELECTION_COPY,
-  type PluginPickerSelectionCopy,
+  BOT_PLUGINS_DESCRIPTION,
+  BOT_PLUGINS_LABEL,
+  BOT_PLUGINS_SELECTION_COPY,
 } from '@canopy/ui-shared/lib';
 import { SettingsPluginPicker } from '@/components/settings/SettingsPluginPicker';
 import { useBotPinProjects } from '@/components/bots/useBotPinProjects';
+import { useProjectsStore } from '@/stores/projectsStore';
 import { useDesktopBotsScope } from '@/components/bots/useDesktopBotsScope';
 import { DesktopBotScopeField } from '@/components/bots/DesktopBotScopeField';
 import {
@@ -59,7 +62,7 @@ import {
   saveDesktopBotWorkAtOnce,
 } from '@/lib/bots/desktop-bots-client';
 import { DesktopBotStartTab } from './DesktopBotStartTab';
-import { useDesktopBotWorkEnabled } from './DesktopBotWork';
+import { useDesktopBotWorkEnabled } from '@/lib/bots/bot-work-enabled';
 import {
   BotCheckInSettings,
   type BotCheckInSettingsValue,
@@ -68,24 +71,10 @@ import {
 export interface DesktopBotSettingsModalProps {
   readonly botId: string;
   readonly onClose: () => void;
-  /** After the Bot was deleted. */
   readonly onDeleted?: (bot: BotRecord) => void;
-  /**
-   * The control to scroll to and focus once it shows, again for each new
-   * request (CAN-10290).
-   */
   readonly focus?: BotSettingsFocusRequest;
-  /** The tab the settings open on; the first tab when absent. */
   readonly initialTab?: OrchestratorSettingsTab;
 }
-
-const BOT_PLUGINS_LABEL = 'Plugins';
-
-/** The Orchestrator's picker words, titled for any Bot. */
-const BOT_PLUGINS_SELECTION_COPY: PluginPickerSelectionCopy = {
-  ...ORCHESTRATOR_PLUGINS_SELECTION_COPY,
-  title: BOT_PLUGINS_LABEL,
-};
 
 const NO_PLUGINS: ChatTabPluginSelections = {
   collectionIds: [],
@@ -94,13 +83,11 @@ const NO_PLUGINS: ChatTabPluginSelections = {
   mcpServerRefs: [],
 };
 
-/** The Bot's plugin selections, read from and saved to its settings. */
 function BotPluginsPicker({ botId }: { readonly botId: string }): JSX.Element {
   const [selections, setSelections] = useState<ChatTabPluginSelections | null>(
     null,
   );
   const [saving, setSaving] = useState(false);
-  // Why the last save failed; the picker keeps the earlier selection.
   const [failure, setFailure] = useState<BotsWriteFailureReason | null>(null);
   useEffect(() => {
     let cancelled = false;
@@ -117,9 +104,10 @@ function BotPluginsPicker({ botId }: { readonly botId: string }): JSX.Element {
   return (
     <>
       <SettingsPluginPicker
+        layout="field"
         label={BOT_PLUGINS_LABEL}
         selectionCopy={BOT_PLUGINS_SELECTION_COPY}
-        description="Loaded when this Bot starts a new chat."
+        description={BOT_PLUGINS_DESCRIPTION}
         selections={selections ?? NO_PLUGINS}
         disabled={selections === null || saving}
         onChange={(next): void => {
@@ -143,12 +131,6 @@ function BotPluginsPicker({ botId }: { readonly botId: string }): JSX.Element {
   );
 }
 
-/**
- * CAN-10100: the Bot's Work at once, read from and saved to its settings
- * right away. The field stays disabled while a save runs and, after a failed
- * save, until the stored value is read again: an unknown outcome shows what
- * main actually holds, and no read can land over a later save.
- */
 function BotWorkAtOncePicker({
   botId,
   focusRequest,
@@ -206,11 +188,6 @@ function BotWorkAtOncePicker({
   );
 }
 
-/**
- * A custom Bot's Check-ins, Active hours and Suggestions, read from and
- * saved to its settings at once, as Work at once is. After a failed save it
- * reads the stored values again, so an unknown outcome shows what main holds.
- */
 function BotCheckInSettingsPicker({
   botId,
 }: {
@@ -294,11 +271,6 @@ function BotCheckInSettingsPicker({
   );
 }
 
-/**
- * CAN-10174: the Bot's Resume after usage limits, read from and saved to its
- * settings right away, as Work at once is. After a failed save it reads the
- * stored value again, so an unknown outcome shows what main holds.
- */
 function BotResumeAfterUsageLimitsPicker({
   botId,
 }: {
@@ -353,17 +325,6 @@ function BotResumeAfterUsageLimitsPicker({
   );
 }
 
-/**
- * CAN-9594: main stops a shared Bot's share itself before it deletes the
- * Bot, and refuses when it can't; this only says so. The confirm waits while
- * the share record is read, and a failed read says Delete also stops any
- * sharing. A refusal shows main's sentence in the share dialog's words (an
- * unreachable cloud reads as "Could not reach … Cloud", not "fetch failed").
- * After `share_unconfirmed`, Delete anyway forgets the share here first,
- * which only the person may choose: the one the record held when they
- * pressed Delete. Main forgets nothing when it holds another share by then
- * (rule N), and stops whatever share it still holds before deleting.
- */
 function useDeleteSharing(dialog: BotSettingsDialogControls): {
   dialog: BotSettingsDialogControls;
   stopSharing: BotDeleteStopSharing;
@@ -373,16 +334,12 @@ function useDeleteSharing(dialog: BotSettingsDialogControls): {
   const { reading, offer } = useBotShareRead(confirmingBotId);
   const { cancelDelete, requestDelete, confirmDelete: deleteNow } = dialog;
   const failure = dialog.deleteFailure;
-  // Before main's delete starts: the record read, or Forget.
   const [preparing, setPreparing] = useState(false);
   const inFlight = useRef(false);
   const [forgetError, setForgetError] = useState<string | null>(null);
-  // The share named at the last Delete; null for none, or an unreadable one.
   const named = useRef<string | null>(null);
   const forgetOffered =
     forgetError === null && failure?.reason === 'share_unconfirmed';
-  // The Bot confirming now; null once this unmounts. Checked after every
-  // await, so nothing is deleted for a confirm no longer on screen.
   const confirming = useRef<string | null>(null);
   useEffect(() => {
     confirming.current = confirmingBotId;
@@ -429,7 +386,6 @@ function useDeleteSharing(dialog: BotSettingsDialogControls): {
   const wrapped = useMemo(
     (): BotSettingsDialogControls => ({
       ...dialog,
-      // A new attempt shows no earlier refusal.
       deleteFailure: preparing ? null : dialog.deleteFailure,
       confirmDelete,
       requestDelete: (): void => {
@@ -473,9 +429,6 @@ export function DesktopBotSettingsModal({
   const client = useOptionalCanopyClient();
   const bots = client?.capabilities.bots === true ? client.bots : undefined;
   const raw = useSharedBotsSnapshot();
-  // CAN-10683: the form, its diff and Triggers read the Bot's pins in its
-  // scope, so a save that leaves pins alone sends none; the pins outside it
-  // come from the raw record, to name the ones a pin change drops.
   const botsScope = useDesktopBotsScope(raw);
   const { snapshot } = botsScope;
   const rawBot =
@@ -490,12 +443,16 @@ export function DesktopBotSettingsModal({
     () => bots?.botSettings?.(botId),
     [bots, botId],
   );
-  // The Bot window and the docked Bot page never load the sidebar list.
   const { offered: projects, all: allProjects } = useBotPinProjects(
     view?.scope ?? null,
   );
-  const pinsNote = useMemo((): string | undefined => {
-    if (view === null || view.scope === null || view.droppedPins.length === 0)
+  const outOfScopeNote = useMemo((): string | undefined => {
+    if (
+      projects.length === 0 ||
+      view === null ||
+      view.scope === null ||
+      view.droppedPins.length === 0
+    )
       return undefined;
     const names = view.droppedPins.flatMap((pin) => {
       const name = allProjects.find(
@@ -509,18 +466,53 @@ export function DesktopBotSettingsModal({
           botsScope.scopeLabel(view.scope),
           names.join(', '),
         );
-  }, [allProjects, botsScope, view]);
+  }, [allProjects, botsScope, projects, view]);
+  const loadWarnings = useProjectsStore((state) => state.projectLoadWarnings);
+  const ownerUnreadNote = useMemo((): string | undefined => {
+    if (rawBot === undefined || view === null) return undefined;
+    const unread = new Map(
+      loadWarnings.flatMap((warning) =>
+        warning.code === 'workspace-load-failed' && warning.settingsUnreadable
+          ? [[warning.workspaceId, warning.workspaceName] as const]
+          : [],
+      ),
+    );
+    const names = botPinsWithUnreadOwner(
+      rawBot,
+      view,
+      new Set(unread.keys()),
+    ).flatMap((pin) => unread.get(pin.projectId) ?? []);
+    return names.length === 0 ? undefined : NEW_BOT_COPY.pinsOwnerUnread(names);
+  }, [loadWarnings, rawBot, view]);
+  const pinsNote =
+    [outOfScopeNote, ownerUnreadNote]
+      .filter((note) => note !== undefined)
+      .join(' ') || undefined;
   const close = useCallback((): void => onClose(), [onClose]);
   const botWorkEnabled = useDesktopBotWorkEnabled();
   const bot = dialog.bot;
+  const savedRules = useDesktopBotSavedRules();
   return (
     <BotSettingsDialog
       dialog={dialog}
-      {...(initialTab === undefined ? {} : { initialTab })}
+      {...(focus?.control === 'workAtOnce'
+        ? { initialTab: 'advanced' as const }
+        : initialTab === undefined
+          ? {}
+          : { initialTab })}
       {...(settingsClient === undefined ? {} : { settingsClient })}
       projects={projects}
       {...(dialog.editable
-        ? { notice: <DesktopBotPausedNotice botId={botId} /> }
+        ? {
+            notice: <DesktopBotPausedNotice botId={botId} />,
+            mode: (
+              <DesktopBotModeSetting
+                botId={botId}
+                layout="field"
+                onClose={close}
+              />
+            ),
+          }
         : {})}
       {...(pinsNote === undefined ? {} : { pinsNote })}
       plugins={
@@ -545,6 +537,25 @@ export function DesktopBotSettingsModal({
           </>
         ) : null
       }
+      {...(dialog.editable && bot !== null && savedRules.enabled
+        ? {
+            savedRules: (
+              <BotSavedRulesSection
+                botName={bot.name}
+                rules={
+                  savedRules.listed === null
+                    ? savedRules.unavailable
+                      ? null
+                      : []
+                    : botSavedRulesFor(savedRules.listed, botId)
+                }
+                removing={savedRules.removing}
+                problem={savedRules.problem}
+                onRemove={savedRules.remove}
+              />
+            ),
+          }
+        : {})}
       {...(dialog.editable && bot !== null
         ? {
             triggers: (slack: ReactNode | null): JSX.Element => (

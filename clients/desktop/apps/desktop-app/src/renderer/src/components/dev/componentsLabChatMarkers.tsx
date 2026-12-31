@@ -6,6 +6,7 @@ import {
   ChatAppNoteSheet,
   DelegatedAgentCapabilitiesSheet,
   ForkContextNoticeSheet,
+  SessionRestartNoticeSheet,
   TranscriptEventSheet,
   TranscriptOriginMarkersSheet,
   UserBubbleCancelledNoteSheet,
@@ -22,7 +23,6 @@ import {
   MessageEditEntrySheet,
 } from './componentsLabChatMarkersEditing';
 
-/** Chat markers, notices, approvals and message editing, for the components lab. */
 export const CHAT_MARKERS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   {
     id: 'chat-transcript-event',
@@ -79,6 +79,15 @@ export const CHAT_MARKERS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: 'packages/ui-shared/src/components/chat/ChatAppNote.tsx',
     prs: [],
     View: ChatAppNoteSheet,
+  },
+  {
+    id: 'chat-session-restart-notice',
+    name: 'Session restart notice',
+    group: 'Unified',
+    note: 'The muted transcript marker when a Primary chat starts a new provider session in place: the history stays, but the model no longer remembers it.',
+    source: 'packages/ui-shared/src/components/chat/SessionRestartNotice.tsx',
+    prs: [],
+    View: SessionRestartNoticeSheet,
   },
   {
     id: 'chat-user-bubble-cancelled-note',

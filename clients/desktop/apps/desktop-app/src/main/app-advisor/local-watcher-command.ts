@@ -79,7 +79,6 @@ export async function readWatcherCommandResult(
   return isCommandResult(result, outputPath) ? result : undefined;
 }
 
-/** Kill the process tree asynchronously, including descendants holding pipes open. */
 type KillableChildProcess = Pick<ChildProcess, 'pid' | 'kill'>;
 type SpawnTaskkill = (
   command: string,
@@ -102,9 +101,7 @@ export async function terminateWindowsProcessTree(
     killer.once('error', (error) => {
       try {
         child.kill();
-      } catch {
-        // Preserve the taskkill failure below; it is the actionable root cause.
-      }
+      } catch {}
       reject(error instanceof Error ? error : new Error(String(error)));
     });
     killer.once('close', (exitCode) => {
@@ -114,9 +111,7 @@ export async function terminateWindowsProcessTree(
       }
       try {
         child.kill();
-      } catch {
-        // Preserve the taskkill failure below; it is the actionable root cause.
-      }
+      } catch {}
       reject(new Error(`taskkill failed with exit code ${String(exitCode)}`));
     });
   });
@@ -132,8 +127,6 @@ async function terminate(child: ChildProcess): Promise<void> {
     } catch (error) {
       if (isErrnoException(error) && error.code === 'ESRCH') return;
       if (isErrnoException(error) && error.code === 'EPERM') {
-        // On macOS an already-exited group can return EPERM before Node emits
-        // its exit event. Confirm exit; never hide a denial for a live child.
         await new Promise<void>((resolve) => setTimeout(resolve, 25));
         if (child.exitCode !== null || child.signalCode !== null) return;
       }
@@ -142,24 +135,20 @@ async function terminate(child: ChildProcess): Promise<void> {
   }
 }
 
-/** Bounded-memory, lossless capture of the terminal attempt (arrival-order merged streams). */
 export async function runWatcherCommand(options: {
   command: string;
   cwd: string;
   outputPath: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
-  timeoutMs?: number;
-  inlineBytes?: number;
-  maxBytes?: number;
 }): Promise<WatcherCommandResult> {
   options.signal?.throwIfAborted();
   const activePath = `${options.outputPath}.active`;
   const file = await open(activePath, 'wx', 0o600);
   let scriptPath: string | undefined;
   const merged = new PassThrough({ highWaterMark: 64 * 1024 });
-  const maxBytes = options.maxBytes ?? LOCAL_WATCHER_LIMITS.maxBytes;
-  const inlineBytes = options.inlineBytes ?? LOCAL_WATCHER_LIMITS.inlineBytes;
+  const maxBytes = LOCAL_WATCHER_LIMITS.maxBytes;
+  const inlineBytes = LOCAL_WATCHER_LIMITS.inlineBytes;
   let reason: string | undefined;
   let byteSize = 0;
   let newlines = 0;
@@ -215,9 +204,6 @@ export async function runWatcherCommand(options: {
         : ['/d', '/s', '/c', `"${scriptPath}"`];
       windowsVerbatimArguments = !powershell;
     } else {
-      // Approval rules use the POSIX command grammar. Execute with the matching
-      // fixed shell instead of a user-selected login shell whose extensions
-      // (for example zsh glob qualifiers) the approval matcher cannot model.
       shell = '/bin/sh';
       args = ['-c', options.command];
     }
@@ -252,16 +238,12 @@ export async function runWatcherCommand(options: {
     spawned.stderr.pipe(merged, { end: false });
     options.signal?.addEventListener('abort', abort, { once: true });
     if (options.signal?.aborted) abort();
-    timer = setTimeout(
-      () => stop('timeout'),
-      options.timeoutMs ?? LOCAL_WATCHER_LIMITS.timeoutMs,
-    );
+    timer = setTimeout(() => stop('timeout'), LOCAL_WATCHER_LIMITS.timeoutMs);
     for await (const chunk of merged) {
       const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       const bytes = incoming.subarray(0, Math.max(0, maxBytes - byteSize));
       if (bytes.length) {
-        // FileHandle.write may write fewer bytes than requested.
-        for (let offset = 0; offset < bytes.length; ) {
+        for (let offset = 0; offset < bytes.length;) {
           const written = await file.write(
             bytes,
             offset,
@@ -308,7 +290,6 @@ export async function runWatcherCommand(options: {
       output,
     };
     if (reason === 'cancelled') return terminalResult;
-    // Recover this exact result if the process dies before the watcher outbox commits.
     const checkpoint = await open(
       `${options.outputPath}.result.json.active`,
       'wx',
@@ -331,7 +312,6 @@ export async function runWatcherCommand(options: {
   } catch (error) {
     stop('capture_error');
     await termination;
-    // Preserve the .active prefix for recovery. Never report a successful capture.
     throw error;
   } finally {
     if (timer) clearTimeout(timer);

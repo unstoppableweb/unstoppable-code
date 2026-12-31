@@ -22,7 +22,6 @@ import {
 
 interface PipelineAssistantStartersProps {
   readonly onSelectPrompt: (prompt: string) => void;
-  /** The open saved workflow; absent for a new one. */
   readonly context?: PipelineAssistantContext;
 }
 
@@ -30,17 +29,8 @@ interface EmptyStateCopy {
   readonly variant: 'new' | 'read-only' | 'editable';
   readonly art: AppIcon;
   readonly heading: ReactNode;
-  /**
-   * Plain text: it is the shared `EmptyState` subtitle, so it never holds
-   * the workflow's name (which session replay masks).
-   */
   readonly description: string;
-  /**
-   * The visible label over the suggestions. Examples have none: the
-   * description says they are examples, which saves the list a line.
-   */
   readonly listLabel?: string;
-  /** What the suggestions are, for assistive technology. */
   readonly listName: string;
   readonly suggestions: readonly PipelineAssistantSuggestion[];
 }
@@ -90,15 +80,6 @@ function emptyStateCopy(
   };
 }
 
-/**
- * The empty assistant chat beside a workflow (CAN-4319): for a new one, what
- * to describe and examples; for a read-only one, what to ask and a way to an
- * editable copy; for an editable one, what to change, from the workflow's
- * own state. The shared `EmptyState` sits centered in the pane with the
- * suggestions under it, a block centered as a whole whose rows stay
- * left-aligned so their icons share one edge. A suggestion puts its prompt
- * in the composer for the person to edit and send; it never sends.
- */
 export function PipelineAssistantStarters({
   onSelectPrompt,
   context,
@@ -136,7 +117,6 @@ export function PipelineAssistantStarters({
       <div
         role="group"
         aria-label={copy.listName}
-        // Sized to the longest row and centered as a block.
         className="mx-auto flex w-fit max-w-full flex-col"
       >
         {copy.listLabel ? (

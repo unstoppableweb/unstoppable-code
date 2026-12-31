@@ -30,13 +30,6 @@ import type {
   PullRequestSectionReviewStatus,
 } from './PullRequestSectionBody';
 
-// The Activity card's form of the Pull requests section: per repository a
-// quiet group label, the pull request as one row, then one row each for the
-// checks that need attention, the passing checks as one row, reviews,
-// a merge conflict and comments. The host's rows (the desktop's Split PR,
-// single-repository only) follow the first pull request, and the review
-// approval notices close the section. The side panel keeps its rich body.
-
 const PR_STATE_LABELS: Readonly<Record<PullRequestSectionPrState, string>> = {
   open: 'Open',
   draft: 'Draft',
@@ -56,7 +49,6 @@ const REVIEW_ROWS: Readonly<
   none: { glyph: 'queued', label: 'No reviews' },
 };
 
-/** Opens a GitHub page the way the side panel's links do (a new window). */
 function openExternal(url: string): void {
   window.open(url, '_blank', 'noopener,noreferrer');
 }
@@ -69,7 +61,6 @@ function CheckRows({
   const attention = checks.filter(
     (check) => check.status === 'failing' || check.status === 'pending',
   );
-  // Failing first, then running, in GitHub's order within each.
   const ordered = [
     ...attention.filter((check) => check.status === 'failing'),
     ...attention.filter((check) => check.status === 'pending'),
@@ -277,7 +268,6 @@ export interface PullRequestCardBodyProps {
   readonly isCreating: boolean;
   readonly creationProgress?: PullRequestSectionCreationProgress;
   readonly renderReviewNotice?: (repo: PullRequestSectionRepo) => ReactNode;
-  /** Host rows under the first pull request (the desktop's Split PR). */
   readonly children?: ReactNode;
 }
 
@@ -298,14 +288,12 @@ export function PullRequestCardBody({
       .filter((group) => isCreating || group.currentPhase === 'error')
       .map((group) => group.repoName),
   );
-  // A single-repository creation replaces the pull request until it ends.
   const hideRepos = isCreating && groups.length === 0;
   const shownRepos = hideRepos
     ? []
     : (repos ?? []).filter(
         (repo) => repo.status !== null && !creatingRepoNames.has(repo.repoName),
       );
-  // A single-repository creation reports no repository names.
   const unnamedCreation =
     creating &&
     groups.length === 0 &&

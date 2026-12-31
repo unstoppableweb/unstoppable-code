@@ -2,8 +2,6 @@ import { z } from 'zod';
 import { isSafeCapabilityRelativePath } from '../capability-files';
 import type { PipelinePackageAnalysisSummary } from '../pipelines';
 
-// Locators must remain exact. Reject sensitive identities rather than silently
-// redacting them into a different item or analysis context.
 const safeLocator = (value: string): boolean =>
   sanitizeCapabilityRepairText(value) === value;
 const identity = z
@@ -48,7 +46,6 @@ export const capabilityRepairAnalysisContextSchema = z.strictObject({
     .array(capabilityRepairDismissalSchema)
     .max(100)
     .optional(),
-  /** A locator only. The host must match this against the calling chat. */
   worktree: z
     .strictObject({ worktreeId: identity, repoId: identity.optional() })
     .optional(),
@@ -137,7 +134,6 @@ export type CapabilityPackageAnalysisResult = z.output<
   typeof capabilityPackageAnalysisResultSchema
 >;
 
-/** Diagnostics are untrusted data. Never return dependency content or host paths. */
 export function sanitizeCapabilityRepairText(value: string): string {
   return value
     .replace(
@@ -180,7 +176,6 @@ export function sanitizeCapabilityRepairText(value: string): string {
     );
 }
 
-/** One bounded projection for action results and the later repair prompt. */
 export function projectCapabilityPackageAnalysis(
   summary: PipelinePackageAnalysisSummary,
 ): CapabilityPackageAnalysisResult {
@@ -223,7 +218,6 @@ export function projectCapabilityPackageAnalysis(
   const dismissals = summary.dismissedInvocations ?? [];
   const labels = summary.unpackageableSelectionLabels ?? [];
   const result: CapabilityPackageAnalysisResult = {
-    // Match the dialog's blocking semantics even for an inconsistent summary.
     state:
       summary.state === 'ready' && summary.blockers.length === 0
         ? 'ready'
@@ -287,7 +281,6 @@ export function projectCapabilityPackageAnalysis(
   };
   result.omitted.dismissedInvocations =
     dismissals.length - result.dismissedInvocations.length;
-  // Account for JSON escaping and structural overhead as well as text length.
   while (JSON.stringify(result).length > CAPABILITY_REPAIR_LIMITS.result) {
     const key = (
       [
@@ -329,11 +322,9 @@ export function failedCapabilityPackageAnalysis(
   };
 }
 
-/** Click-time context. Audience selection is descriptive, never an authorization grant. */
 export interface CapabilityPackageRepairRequest extends CapabilityPackageAnalyzeInput {
   displayName: string;
   audience: {
-    /** `null` until the author picks an audience; never a guessed default. */
     scope: 'private' | 'team' | 'organization' | 'public' | null;
     selected: { id: string; name: string } | null;
   };
@@ -358,7 +349,6 @@ export const capabilityPackageRepairRequestSchema = z
     'Repair context exceeds the total size limit.',
   );
 
-/** Portable locator for the frontend's pipeline Share dialog; never grants access. */
 export const pipelineRepairShareTargetSchema = z.discriminatedUnion('source', [
   z.strictObject({
     kind: z.literal('pipeline'),

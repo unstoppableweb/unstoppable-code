@@ -20,16 +20,6 @@ import type {
 } from './billing';
 import { settingsDtoSchema } from './operation-definition';
 
-/**
- * First-screen data for each personal (account) settings route: exactly the
- * props the route's web server page or loader passes to its client
- * components today, as plain DTOs. `settings.pageData` returns one of these
- * for an account route; hosts then render the shared component with it.
- *
- * Gates stay server-side: a route whose flag is off (billing, digests,
- * integrations) answers the page-data request with `not_found`/`forbidden`
- * rather than an empty DTO, matching the web page's redirect.
- */
 export const ACCOUNT_PAGE_DATA_KINDS = [
   'account.account',
   'account.profile',
@@ -55,7 +45,6 @@ export type AccountPageDataKind = (typeof ACCOUNT_PAGE_DATA_KINDS)[number];
 
 const nullableString = z.string().nullable();
 
-/** `/account` → `AccountPanel` props (session identity). */
 export const accountAccountPageDataSchema = z.looseObject({
   kind: z.literal('account.account'),
   data: z.looseObject({
@@ -66,10 +55,6 @@ export const accountAccountPageDataSchema = z.looseObject({
   }),
 });
 
-/**
- * `/account/profile` → `PublicProfileSection` props. `PersonalCatalogCard`
- * loads its own data client-side (`account.profile.projects.read`).
- */
 export const accountProfilePageDataSchema = z.looseObject({
   kind: z.literal('account.profile'),
   data: z.looseObject({
@@ -103,12 +88,6 @@ const digestArchiveItemShape = z.looseObject({
   createdAt: z.string(),
 });
 
-/**
- * `/account/digests` → the archive (`DigestList`), the on-demand request form
- * funding (`readDigestBillingForPage`), and the auto-refresh trigger, which
- * hosts derive from the rows' status. The brand name in the empty message
- * comes from the host brand port.
- */
 export const accountDigestsPageDataSchema = z.looseObject({
   kind: z.literal('account.digests'),
   data: z.looseObject({
@@ -132,11 +111,6 @@ export const accountDigestsPageDataSchema = z.looseObject({
   }),
 });
 
-/**
- * `/account/digests/[digestId]` → `DigestDetailHeader` share props,
- * `DigestReport`, and `DigestDetailNavigation`. Neighbors are ids rather than
- * hrefs; hosts build destinations through their navigation port.
- */
 export const accountDigestPageDataSchema = z.looseObject({
   kind: z.literal('account.digest'),
   data: z.looseObject({
@@ -170,26 +144,16 @@ export const accountDigestPageDataSchema = z.looseObject({
   }),
 });
 
-/**
- * `/account/notifications`. Both cards load their own state client-side; the
- * `?digestUnsubscribed=1` acknowledgement is a query flag the host reads from
- * its own location, not page data.
- */
 export const accountNotificationsPageDataSchema = z.looseObject({
   kind: z.literal('account.notifications'),
   data: z.looseObject({}),
 });
 
-/**
- * `/account/labs`. The section loads the experiments it lists client-side
- * through `account.labs.read`, so a switch reflects the latest saved choice.
- */
 export const accountLabsPageDataSchema = z.looseObject({
   kind: z.literal('account.labs'),
   data: z.looseObject({}),
 });
 
-/** Installed status is loaded through the host's installed-item snapshot port. */
 export const accountPluginsPageDataSchema = z.looseObject({
   kind: z.literal('account.plugins'),
   data: z.looseObject({}),
@@ -200,37 +164,16 @@ export const accountMcpPageDataSchema = z.looseObject({
   data: z.looseObject({}),
 });
 
-/**
- * `/account/appearance`. The page loads the saved chat detail level
- * client-side through `account.appearance.read`.
- */
 export const accountAppearancePageDataSchema = z.looseObject({
   kind: z.literal('account.appearance'),
   data: z.looseObject({}),
 });
 
-/**
- * `/account/delegation`. The page loads the saved cloud delegation limits
- * client-side through `account.settings.delegation.read`.
- */
 export const accountDelegationPageDataSchema = z.looseObject({
   kind: z.literal('account.delegation'),
   data: z.looseObject({}),
 });
 
-/**
- * `/account/integrations` (Connections) → the messaging apps and webhooks.
- * Every section flag is optional for version skew: a missing `slack` means
- * off. `githubCloud` says GitHub for cloud work is offered (missing means
- * on). `gitPage` says this server has the Git page (`/account/git`): the
- * page then only links there, while a server without it still serves the
- * GitHub card here, and shipped clients keep showing their card either way.
- * `messagingChannels` (CAN-9004) lists the messaging channels offered to
- * this person; a missing list means Slack
- * alone where `slack` is on. Channel ids this build doesn't know are kept
- * as strings here and dropped by the page, so a newer server can add one.
- * `slack` stays set beside it for older clients.
- */
 export const accountIntegrationsPageDataSchema = z.looseObject({
   kind: z.literal('account.integrations'),
   data: z.looseObject({
@@ -242,13 +185,6 @@ export const accountIntegrationsPageDataSchema = z.looseObject({
   }),
 });
 
-/**
- * `/account/git` (Git) → GitHub for cloud work: the linked GitHub account,
- * the app install and AI review approvals. Served only where this
- * deployment offers Cloud Git; elsewhere the read answers `forbidden`, as
- * the web page redirects. Desktop shows this computer's Git settings under
- * it in every state.
- */
 export const accountGitPageDataSchema = z.looseObject({
   kind: z.literal('account.git'),
   data: z.looseObject({
@@ -256,15 +192,6 @@ export const accountGitPageDataSchema = z.looseObject({
   }),
 });
 
-/**
- * `/account/security` → `SecurityPanel` props.
- *
- * `linkableProviders` (CAN-7959) lists the social providers the panel may
- * offer to link, in display order; absent means all of them (older servers).
- * It limits the link action only: a linked provider not listed stays shown
- * and can still be unlinked. Ids this build doesn't know are dropped rather
- * than failing the page, so a newer server can add one.
- */
 export const accountSecurityPageDataSchema = z.looseObject({
   kind: z.literal('account.security'),
   data: z.looseObject({
@@ -279,7 +206,6 @@ export const accountSecurityPageDataSchema = z.looseObject({
   }),
 });
 
-/** `/account/billing` → `BillingSection` props. */
 export const accountBillingPageDataSchema = z.looseObject({
   kind: z.literal('account.billing'),
   data: z.looseObject({
@@ -304,12 +230,10 @@ export const accountBillingPageDataSchema = z.looseObject({
         })
         .nullable(),
     ),
-    /** @deprecated Retained for shipped clients, which require it; the server always sends `true`. */
     freeAccess: z.boolean(),
   }),
 });
 
-/** `/account/billing/invoices/[invoiceId]` → `InvoiceDetailPage` props. */
 export const accountInvoicePageDataSchema = z.looseObject({
   kind: z.literal('account.invoice'),
   data: z.looseObject({
@@ -345,10 +269,6 @@ export const accountInvoicePageDataSchema = z.looseObject({
   }),
 });
 
-/**
- * `/account/model-providers`: the person's own Anthropic and OpenAI keys for
- * cloud chats, as status only. The key itself is write-only and never read.
- */
 export const accountModelProvidersPageDataSchema = z.looseObject({
   kind: z.literal('account.model-providers'),
   data: CoreIntegrationProviderKeyListResultSchema,
@@ -357,14 +277,6 @@ export type AccountModelProvidersPageData = z.infer<
   typeof accountModelProvidersPageDataSchema
 >;
 
-/**
- * `/account/cloud-chats`: the settings that apply only to cloud chats. Each
- * section follows its own gate, resolved server-side: `providerKeys` is the
- * Model providers key status while cloud provider keys are on (else `null`),
- * and `delegation` says the cloud delegation limits are on (the page reads
- * them client-side through `account.settings.delegation.read`). With both
- * off the request answers `not_found`.
- */
 export const accountCloudChatsPageDataSchema = z.looseObject({
   kind: z.literal('account.cloud-chats'),
   data: z.looseObject({
@@ -449,11 +361,6 @@ export type AccountAppearancePageData = z.infer<
 >;
 export type AccountPageData = z.infer<typeof accountPageDataSchema>;
 
-/**
- * The page-data kind an account route resolves to, or `null` for a route
- * outside the personal scope. Detail routes (a digest, an invoice) have their
- * own kinds because their loaders return different DTOs.
- */
 export function accountPageDataKindForRoute(
   route: SettingsRoute,
 ): AccountPageDataKind | null {
@@ -496,10 +403,4 @@ export function accountPageDataKindForRoute(
     case 'appearance':
       return 'account.appearance';
   }
-}
-
-/** Narrow an untrusted `settings.pageData` result to an account DTO. */
-export function parseAccountPageData(value: unknown): AccountPageData | null {
-  const parsed = accountPageDataSchema.safeParse(value);
-  return parsed.success ? parsed.data : null;
 }

@@ -51,6 +51,8 @@ import {
 } from './chat/sessions';
 import { CORE_CHAT_RESET_INSTRUCTION_DEFINITIONS } from './chat/reset';
 import { CORE_CHAT_BOT_DECISION_INSTRUCTION_DEFINITIONS } from './chat/bot-decision';
+import { CORE_CHAT_ADHOC_MIGRATE_INSTRUCTION_DEFINITIONS } from './chat/adhoc-migrate';
+import { CORE_CHAT_WORKTREE_FORK_INSTRUCTION_DEFINITIONS } from './chat/worktree-fork';
 import {
   ANNOTATION_INSTRUCTION_DEFINITIONS,
   ANNOTATION_QUERY_DEFINITIONS,
@@ -107,6 +109,7 @@ import {
   CORE_INTEGRATION_QUERIES,
 } from './integration/operations';
 import { CORE_PULL_REQUEST_MERGE_QUEUE_QUERY_DEFINITIONS } from './pullRequest/merge-queue';
+import { CORE_PULL_REQUEST_PICKER_QUERY_DEFINITIONS } from './pullRequest/picker';
 import { CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS } from './pullRequest/reference-preview';
 import {
   CORE_PULL_REQUEST_INSTRUCTION_DEFINITIONS,
@@ -151,6 +154,7 @@ export const CORE_QUERY_DEFINITIONS = defineCanopyQueryRegistry('core', {
   ...CORE_INTEGRATION_QUERIES,
   ...CORE_PULL_REQUEST_QUERY_DEFINITIONS,
   ...CORE_PULL_REQUEST_MERGE_QUEUE_QUERY_DEFINITIONS,
+  ...CORE_PULL_REQUEST_PICKER_QUERY_DEFINITIONS,
   ...CORE_PULL_REQUEST_REFERENCE_PREVIEW_QUERY_DEFINITIONS,
   ...CORE_TERMINAL_SETTINGS_QUERIES,
   ...CORE_CONFIG_USAGE_DATA_POLICY_QUERY_DEFINITIONS,
@@ -167,6 +171,8 @@ export const CORE_INSTRUCTION_DEFINITIONS = defineCanopyInstructionRegistry(
     ...CORE_CHAT_RETRY_INSTRUCTION_DEFINITIONS,
     ...CORE_CHAT_RESET_INSTRUCTION_DEFINITIONS,
     ...CORE_CHAT_BOT_DECISION_INSTRUCTION_DEFINITIONS,
+    ...CORE_CHAT_ADHOC_MIGRATE_INSTRUCTION_DEFINITIONS,
+    ...CORE_CHAT_WORKTREE_FORK_INSTRUCTION_DEFINITIONS,
     ...LEDGER_INSTRUCTION_DEFINITIONS,
     ...COST_INSTRUCTION_DEFINITIONS,
     ...BOT_INSTRUCTION_DEFINITIONS,
@@ -201,9 +207,6 @@ export const CORE_STREAM_DEFINITIONS = defineCanopyStreamRegistry('core', {
   ...BOT_STREAM_DEFINITIONS,
 });
 
-// Transport-level definitions (handshake, leases, events, health). The
-// dispatcher requires a handler for every definition it is given, so these stay
-// out of the maps above until the daemon lanes (CAN-3727/CAN-3728) wire handlers.
 export const CORE_TRANSPORT_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   { ...CORE_RUNTIME_QUERIES },

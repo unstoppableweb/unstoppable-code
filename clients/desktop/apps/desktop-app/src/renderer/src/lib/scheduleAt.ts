@@ -1,11 +1,5 @@
-/** `setTimeout` treats any delay above this (≈24.8 days) as 1 ms. */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
-/**
- * Run `callback` once the wall clock reaches `at` (ms since epoch). Delays
- * beyond the timer limit are clamped and re-armed until `at` passes, so a far
- * reset never fires early. Returns a disposer that cancels the pending timer.
- */
 export function scheduleAt(at: number, callback: () => void): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const arm = (): void => {

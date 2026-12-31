@@ -17,17 +17,9 @@ import { useMemberPagedResource } from './use-member-paged-resource';
 interface ProfileSharedRunsSectionProps {
   orgId: string;
   userId: string;
-  /** Display name of the subject, used in the empty-state copy. */
   memberName: string;
 }
 
-/**
- * The member's ORGANIZATION-shared runs (sessions) in this org, newest-updated
- * first. Each row links through to the standalone run viewer (`/runs/{id}`). The
- * list is gated by the same membership check the API enforces, so it is visible
- * to every org member regardless of the usage-stats threshold. This is the
- * "profile discovery" counterpart to the org feed's `run_shared` card.
- */
 export function ProfileSharedRunsSection({
   orgId,
   userId,

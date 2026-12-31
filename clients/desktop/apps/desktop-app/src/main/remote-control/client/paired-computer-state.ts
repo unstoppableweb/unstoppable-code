@@ -11,23 +11,14 @@ import { oneWindowHostCapabilities } from './one-window-session-policy';
 import type { PairedComputerConnectionState } from './paired-computer-connections';
 
 export interface PairedComputerStateInput {
-  /** The one-window switch, as main applies it. */
   oneWindowOn: boolean;
-  /** Remote Control is running here (on, signed in, relay started). */
   remoteControlOn: boolean;
   paired: boolean;
-  /** On the relay, or shown online through a session's presence grace. */
   online: boolean;
-  /** Null when nothing holds the computer. */
   connection: PairedComputerConnectionState | null;
   local: RemoteVersion;
 }
 
-/**
- * A paired computer's state for the main window (CAN-7761): why it can't be
- * used, with both versions when one of the two needs an update, or what it
- * serves once connected. Reasons that hold for every computer come first.
- */
 export function pairedComputerState(
   input: PairedComputerStateInput,
 ): PairedComputerState {
@@ -82,7 +73,6 @@ export function pairedComputerState(
   }
 }
 
-/** Which of the two computers is too old for the other, from its answer. */
 function updateReason(
   hello: HelloResult,
   local: RemoteVersion,

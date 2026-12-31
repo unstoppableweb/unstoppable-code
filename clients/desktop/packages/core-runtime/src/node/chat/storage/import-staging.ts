@@ -1,22 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import type { BigIntStats } from 'node:fs';
-import {
-  lstat,
-  mkdir,
-  mkdtemp,
-  realpath,
-  rename,
-  rm,
-  rmdir,
-} from 'node:fs/promises';
+import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { CanopyOperationError } from '../../../runtime/errors';
 import {
   assertDaemonStorageWriteAllowed,
   assertStorageWriteAllowed,
+  STORAGE_OWNERSHIP,
   type StorageOwnershipRow,
 } from '../../../storage';
 import { isWorkspaceId } from '../../identifiers';
+import { confinedFsAt } from './confined-fs';
 import { CoreChatStorageLocationSchema } from '@canopy/protocol/canopy-core';
 
 function isInside(root: string, candidate: string): boolean {
@@ -29,36 +23,12 @@ function isInside(root: string, candidate: string): boolean {
   );
 }
 
-/**
- * The row gate for a location under the staging parent: import staging needs
- * the daemon's own row, and split recovery admits the daemon as a co-writer
- * beside Electron main (CAN-9908), as the scope module's own check does.
- * Every writer calls it before it confines or touches a staging directory.
- */
-export function assertChatStagingWriter(
-  ownership: readonly StorageOwnershipRow[],
-  namespace: 'chat_import_staging' | 'split_recovery' = 'chat_import_staging',
-): void {
-  if (namespace === 'split_recovery')
-    assertDaemonStorageWriteAllowed('split_recovery', ownership);
-  else assertStorageWriteAllowed('chat_import_staging', 'daemon', ownership);
-}
-
-/**
- * Makes the chat import staging parent (`workspaces/<projectId>` under the
- * data root) one real directory at a time, and refuses before any staging
- * directory is made if a part of it is a link or not a directory, or if it
- * resolves outside the data root. A scope's own confinement checks that
- * scope's storage root, which for an app-managed scope (`app-workspaces`) is
- * not this parent (CAN-9909 S4-I). It checks paths only: its callers gate
- * the row first with `assertChatStagingWriter`, so the compiled rows, which
- * keep the chat rows with Electron main (CAN-6995 Path 2), refuse a daemon
- * write before this runs.
- */
 export async function confineDaemonChatStagingParent(
   dataRoot: string,
   projectId: string,
+  ownership: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP,
   mode: 'create' | 'existing' = 'create',
+  namespace: 'chat_import_staging' | 'split_recovery' = 'chat_import_staging',
 ): Promise<string> {
   const unconfined = (cause?: unknown): CanopyOperationError =>
     new CanopyOperationError(
@@ -70,6 +40,9 @@ export async function confineDaemonChatStagingParent(
       },
       cause,
     );
+  if (namespace === 'split_recovery')
+    assertDaemonStorageWriteAllowed('split_recovery', ownership);
+  else assertStorageWriteAllowed('chat_import_staging', 'daemon', ownership);
   if (!isWorkspaceId(projectId)) throw unconfined();
   const root = resolve(dataRoot);
   let parent = root;
@@ -85,7 +58,6 @@ export async function confineDaemonChatStagingParent(
     if (stats === undefined) {
       if (mode === 'existing') throw unconfined();
       try {
-        // Not recursive: each part is made, then checked, on its own.
         await mkdir(parent);
       } catch (error) {
         if (Reflect.get(Object(error), 'code') !== 'EEXIST')
@@ -103,8 +75,6 @@ export async function confineDaemonChatStagingParent(
   return parent;
 }
 
-/** A capture owns its fresh directory until it succeeds. Only an applied
- * import consumes an existing one. Never accept a path from the caller. */
 export function chatImportStaging(
   dataRoot: string,
   ownership: readonly StorageOwnershipRow[],
@@ -132,52 +102,49 @@ export function chatImportStaging(
       `chat-import-${stagingId}`,
     );
   };
+  const files = confinedFsAt(resolve(dataRoot));
   return {
     resolve: rootFor,
     async create(projectId) {
-      assertChatStagingWriter(ownership);
-      await confineDaemonChatStagingParent(dataRoot, projectId);
+      await confineDaemonChatStagingParent(dataRoot, projectId, ownership);
       const stagingId = randomUUID();
       const root = rootFor(projectId, stagingId);
-      // A collision must never grant cleanup rights to an existing directory.
-      await mkdir(root, { mode: 0o700 });
-      const identity = await lstat(root, { bigint: true });
+      await files.mkdir(root, { mode: 0o700 });
+      const identity = await files.lstat(root, { bigint: true });
       if (!identity.isDirectory()) throw new Error('Staging directory changed');
       return { root, stagingId, identity };
     },
     async discard(projectId, stagingId, identity) {
-      assertChatStagingWriter(ownership);
+      assertStorageWriteAllowed('chat_import_staging', 'daemon', ownership);
       const root = rootFor(projectId, stagingId);
-      // A failed cleanup must not mask a failed capture or undo an import.
       try {
         const confine = (): Promise<string> =>
-          confineDaemonChatStagingParent(dataRoot, projectId, 'existing');
+          confineDaemonChatStagingParent(
+            dataRoot,
+            projectId,
+            ownership,
+            'existing',
+          );
         const matches = (entry: BigIntStats): boolean =>
           entry.isDirectory() &&
           entry.dev === identity.dev &&
           entry.ino === identity.ino &&
           entry.birthtimeNs === identity.birthtimeNs;
         const parent = await confine();
-        if (!matches(await lstat(root, { bigint: true }))) return;
-        // Detach into a private directory whose leading dot after the prefix
-        // cannot be named by a staging id. A concurrent replacement of the
-        // public name must never become the target of recursive removal.
-        const holder = await mkdtemp(join(parent, 'chat-import-.discard-'));
+        if (!matches(await files.lstat(root, { bigint: true }))) return;
+        const holder = await files.mkdtemp(
+          join(parent, 'chat-import-.discard-'),
+        );
         const detached = join(holder, 'entry');
         try {
-          await rename(root, detached);
+          await files.rename(root, detached);
           await confine();
-          // A swap before rename leaves the unexpected entry intact. Never
-          // restore it over a potentially new capture at the original name.
-          if (!matches(await lstat(detached, { bigint: true }))) return;
-          await rm(detached, { recursive: true, force: true });
+          if (!matches(await files.lstat(detached, { bigint: true }))) return;
+          await files.rm(detached, { recursive: true, force: true });
         } finally {
-          // Non-recursive only, including after a failed identity check.
-          await rmdir(holder);
+          await files.rmdir(holder);
         }
-      } catch {
-        // Leave an absent or no-longer-confined location alone.
-      }
+      } catch {}
     },
   };
 }

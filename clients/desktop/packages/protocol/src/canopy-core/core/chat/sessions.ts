@@ -15,29 +15,19 @@ import {
 } from '../shared-messaging';
 import { CoreChatTurnCancelErrorSchema } from './commands-messaging';
 
-/*
- * CAN-9199 B2-B: live chat sessions, context usage and transient retries.
- * Every result is portable. No host working directory, executable, session
- * file path or raw provider error crosses the wire.
- */
-
-/**
- * The seed fields a daemon chat create serves (CAN-9199 B2-B): a plain seed
- * with an empty transcript. Any other seed stays with Electron main.
- */
 export const CORE_CHAT_DAEMON_SEED_FIELDS = [
   'id',
   'messages',
   'title',
 ] as const;
 
-// The renderer resolves one durable billing choice for a new empty chat.
-// Session routing, quota state and other opaque JSON are not creation settings.
-const replacementCredits = z.strictObject({
+const createCredits = z.strictObject({
   active: z.literal(true),
   scope: z.literal('persistent'),
   activatedAt: z.number().int().nonnegative(),
 });
+
+type CreateCredits = z.output<typeof createCredits>;
 
 type CloseAction = z.output<typeof CoreChatDeleteParamsSchema>['action'];
 
@@ -45,9 +35,19 @@ type ResolvedReplacement = Omit<
   NonNullable<CloseAction['replacementTab']>,
   'aiCreditsRouting'
 > & {
-  aiCreditsRouting?: z.output<typeof replacementCredits>;
+  aiCreditsRouting?: CreateCredits;
 };
-/** A resolved empty tab, undefined for an ID-only close, or false for an unsupported create. */
+
+export function daemonChatCreateCredits(action: {
+  readonly aiCreditsRouting?: unknown;
+  readonly subscriptionBillingOverride?: boolean;
+}): CreateCredits | false | undefined {
+  const credits = createCredits.optional().safeParse(action.aiCreditsRouting);
+  if (!credits.success || (credits.data && action.subscriptionBillingOverride))
+    return false;
+  return credits.data;
+}
+
 export function daemonChatReplacement(
   action: CloseAction,
 ): ResolvedReplacement | false | undefined {
@@ -63,10 +63,8 @@ export function daemonChatReplacement(
         .success)
   )
     return false;
-  const billing = replacementCredits.optional().safeParse(tab.aiCreditsRouting);
-  if (!billing.success || (billing.data && tab.subscriptionBillingOverride))
-    return false;
-  return { ...tab, aiCreditsRouting: billing.data };
+  const aiCreditsRouting = daemonChatCreateCredits(tab);
+  return aiCreditsRouting === false ? false : { ...tab, aiCreditsRouting };
 }
 
 const id = z.string().min(1).max(512);
@@ -87,7 +85,6 @@ const instructionError = CanopyErrorPayloadSchema.extend({
   retry: CoreChatTurnCancelErrorSchema.shape.retry,
 });
 
-/** One live session, as the desktop's `ChatActiveSessionInfo` minus its scope. */
 export const CoreChatActiveSessionSchema = z.strictObject({
   chatId: id,
   providerType: z.string().max(64),
@@ -109,7 +106,6 @@ export type CoreChatActiveSession = z.output<
   typeof CoreChatActiveSessionSchema
 >;
 
-/** What fills a chat's context window, as `ChatContextUsageBreakdown`. */
 export const CoreChatContextUsageSchema = z.strictObject({
   categories: z
     .array(
@@ -126,7 +122,6 @@ export const CoreChatContextUsageSchema = z.strictObject({
 });
 export type CoreChatContextUsage = z.output<typeof CoreChatContextUsageSchema>;
 
-/** One chat's transient-error retry, as the core retry scheduler reports it. */
 export const CoreChatTransientRetryEntrySchema = z.strictObject({
   projectId: id,
   worktreeId: id,
@@ -144,8 +139,6 @@ export type CoreChatTransientRetryEntry = z.output<
   typeof CoreChatTransientRetryEntrySchema
 >;
 
-// Each definition is written out in full (no helper) so the core-daemon
-// census reads it from the AST as a core contract.
 export const CORE_CHAT_SESSION_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -195,7 +188,6 @@ export const CORE_CHAT_SESSION_INSTRUCTION_DEFINITIONS =
 export const CORE_CHAT_RETRY_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
-    /** Without `scope`, every served scope's retries; workflow scopes never. */
     'core.chat.transientRetry.snapshot.get': defineCanopyQuery({
       plane: 'core',
       domain: 'chat',
@@ -212,6 +204,8 @@ export const CORE_CHAT_RETRY_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   },
 );
 
+export const CORE_CHAT_TRANSIENT_RETRY_CANCEL_RESUME_REVISION = 2;
+
 export const CORE_CHAT_RETRY_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.chat.transientRetry.cancel': defineCanopyInstruction({
@@ -222,12 +216,17 @@ export const CORE_CHAT_RETRY_INSTRUCTION_DEFINITIONS =
       idempotency: 'inherent',
       requiredGrants: ['core.chat.write'],
       params: writeTarget.extend({
-        /** Only Stop targets a dispatched provider. Dismissal omits this field. */
         stop: z
           .strictObject({ expectedUserMessageId: id.optional() })
           .optional(),
+        revision: z
+          .literal(CORE_CHAT_TRANSIENT_RETRY_CANCEL_RESUME_REVISION)
+          .optional(),
       }),
-      result: z.strictObject({ cancelled: z.boolean() }),
+      result: z.strictObject({
+        cancelled: z.boolean(),
+        resumableTurn: z.strictObject({ userMessageId: id }).optional(),
+      }),
       error: instructionError,
     }),
   });

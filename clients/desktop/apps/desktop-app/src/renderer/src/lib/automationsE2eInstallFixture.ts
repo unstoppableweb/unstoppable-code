@@ -3,12 +3,6 @@ import {
   type SharedAutomationDetail,
 } from '@canopy/protocol/automations';
 
-/**
- * E2E-only seam (dead code in production builds via `__CANOPY_E2E__`): the
- * offline UI-automation harness has no cloud account, so it injects a
- * fixture share directly and drives the real install wizard, mappers, IPC,
- * and persistence from there. Payload: `{ id, contentHash, document }`.
- */
 export const AUTOMATIONS_E2E_INSTALL_FIXTURE_EVENT =
   'canopy:automations-e2e-install-fixture';
 
@@ -17,11 +11,6 @@ function readStringField(value: object, key: string): string | null {
   return typeof entry === 'string' ? entry : null;
 }
 
-/**
- * The team share an install-fixture event describes, or `null` when the
- * payload is not `{ id, contentHash, document }` with a valid portable
- * document.
- */
 export function parseAutomationsE2eInstallFixture(
   payload: unknown,
 ): SharedAutomationDetail | null {

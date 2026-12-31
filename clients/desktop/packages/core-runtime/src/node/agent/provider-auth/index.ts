@@ -11,10 +11,8 @@ export {
   type CoreProviderAuthModuleOptions,
 } from './module';
 export { buildCodexAuthStatus } from './codex-status';
-export {
-  claudeCodeCredentialsKeychainService,
-  claudeCodeWindowsCredentialTargetName,
-} from './claude-keychain-service';
+export { claudeCodeCredentialsKeychainService } from './claude-keychain-service';
+export { readClaudeCredentialManagerLogin } from './claude-credential-manager';
 export {
   buildClaudeAuthStatusFromPayload,
   hasUserSuppliedClaudeCredentialInEnv,

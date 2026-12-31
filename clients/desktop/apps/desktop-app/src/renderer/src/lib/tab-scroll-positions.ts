@@ -12,16 +12,7 @@ export type ChatScrollPositionTarget =
 export interface SavedChatScrollPosition {
   chatId: string;
   top: number;
-  /**
-   * Dynamic row measurements captured by the transcript virtualizer. Pairing
-   * these with `top` makes a remount reconstruct the same variable-height
-   * scroll range before the raw offset is applied.
-   */
   measurements?: VirtualItem[];
-  /**
-   * The user was following the newest content. A reopen goes to the current
-   * bottom instead of `top`, so replies that arrived meanwhile are visible.
-   */
   atBottom?: boolean;
 }
 
@@ -81,15 +72,6 @@ export function clearChatScrollPosition(
   }
   chatScrollPositions.forEach((saved, key) => {
     if (saved.chatId === target) {
-      chatScrollPositions.delete(key);
-    }
-  });
-}
-
-export function clearChatScrollPositions(chatIds: readonly string[]): void {
-  const idSet = new Set(chatIds);
-  chatScrollPositions.forEach((saved, key) => {
-    if (idSet.has(saved.chatId)) {
       chatScrollPositions.delete(key);
     }
   });

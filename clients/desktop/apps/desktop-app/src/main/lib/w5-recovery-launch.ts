@@ -123,7 +123,6 @@ export function w5DiagnosisEntries(diagnosis: W5Diagnosis): W5RecoveryEntry[] {
   }));
 }
 
-/** Codes only; never publish an exception's message, paths or opaque details. */
 export function w5RecoveryFailureReason(error: unknown): W5RecoveryReason {
   const seen = new Set<unknown>();
   const inspect = (
@@ -207,7 +206,6 @@ function statusFor(
   };
 }
 
-/** No admission, normal startup or product writer may run until this settles. */
 export async function runW5RecoveryLaunch(
   ports: W5RecoveryLaunchPorts,
 ): Promise<W5RecoveryStatus> {
@@ -279,7 +277,6 @@ export async function runW5RecoveryLaunch(
       'W5 recovery result could not be recorded',
       w5FailureDiagnostics(error),
     );
-    // Uncertain release must remain fatal even when the support record fails.
     if (
       status.reason !== 'release-uncertain' &&
       status.reason !== 'writer-exit-unconfirmed'

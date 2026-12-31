@@ -45,12 +45,10 @@ export type ExecutionProcessErrorCode =
   | 'failed_precondition'
   | 'unavailable';
 
-/** Fixed messages only: no paths, arguments, environment, or output. */
 export class ExecutionProcessError extends Error {
   override readonly name = 'ExecutionProcessError';
   readonly code: ExecutionProcessErrorCode;
 
-  /** A failed spawn's allowlisted errno (CAN-7113). */
   readonly details: SpawnFailureDetails | undefined;
 
   constructor(
@@ -80,7 +78,6 @@ const fail = (
 
 const DEFAULT_WINDOW_BYTES = 64 * 1024;
 const MAX_WINDOW_BYTES = 1024 * 1024;
-// Windows NTSTATUS error severity: an exception, not a chosen exit code.
 const NTSTATUS_ERROR = 0xc0000000;
 
 export type ExecutionProcessRootExit = Pick<
@@ -88,43 +85,23 @@ export type ExecutionProcessRootExit = Pick<
   'kind' | 'code' | 'signal'
 >;
 
-/** Host-only custody observation and test seams. */
 export interface ExecutionProcessOperations {
-  /** Root exit before output drains; false includes lost custody, not just live members. */
   readonly onRootTreeEmpty?: (
     empty: boolean,
     exit: ExecutionProcessRootExit,
   ) => void;
-  /** darwin and linux children. */
   readonly spawn: (
     file: string,
     args: readonly string[],
     options: SpawnOptions,
   ) => ChildProcess;
-  /**
-   * win32: connects to one of a launched child's stdio pipes. The stdin pipe
-   * is write-only, so Node reports its readable side ended at once; `input`
-   * keeps the writable side open past that.
-   */
   readonly connect: (pipe: string, input: boolean) => Promise<Duplex>;
-  /** win32: whether a file exists and is not a directory, as libuv tests. */
   readonly isFile: (file: string) => boolean;
   readonly supervision: SupervisionOperations;
-  /** TERM-to-KILL escalation for graceful stops on POSIX. */
   readonly graceMs: number;
-  /**
-   * How long after its first KILL a stop may take to confirm that no member
-   * remains.
-   */
   readonly cleanupMs: number;
   readonly pollMs: number;
-  /** How often the tree of an exited root is checked for remaining members. */
   readonly survivorPollMs: number;
-  /**
-   * After the root is reaped, only a living member keeps the group's ID from
-   * reuse. A group not seen for this long can no longer be told apart from a
-   * new group under a recycled ID, so custody lapses rather than signal it.
-   */
   readonly reservationMs: number;
 }
 
@@ -160,12 +137,10 @@ const delay = (ms: number): Promise<void> =>
 const MESSAGES: Readonly<Record<ExecutionProcessErrorCode, string>> = {
   capability_unavailable: UNSUPPORTED,
   invalid_argument: INVALID,
-  // The shared custody refuses a child only when launching it.
   failed_precondition: NOT_STARTED,
   unavailable: UNCONFIRMED,
 };
 
-/** Maps the shared custody's typed failures onto this module's errors. */
 function translated(error: unknown): ExecutionProcessError {
   if (error instanceof ExecutionProcessError) return error;
   if (error instanceof OwnedChildError)
@@ -173,25 +148,12 @@ function translated(error: unknown): ExecutionProcessError {
   return fail('unavailable', UNCONFIRMED);
 }
 
-/**
- * The tree of one execution child. `settle` runs after the root's exit and
- * never signals; `stop` signals until no member remains.
- */
 interface TreeCustody {
   settle(): boolean;
-  /** Custody ended without confirming the tree was gone. */
   readonly lapsed: boolean;
-  /** Concurrent calls share one attempt; a failed attempt may be retried. */
   stop(mode: PlatformStopMode): Promise<void>;
 }
 
-/**
- * A POSIX process group led by the root, which Node spawned detached. Until
- * the root is reaped its PID reserves the group's ID; after that a member
- * seen within the reservation window does. Once a probe finds the group
- * empty, or the window passes unobserved, custody ends and nothing is
- * signaled again.
- */
 function groupCustody(
   pgid: number,
   custody: ExitCustody,
@@ -205,7 +167,6 @@ function groupCustody(
   let stopping: Promise<void> | undefined;
   let forceAt = Number.POSITIVE_INFINITY;
 
-  // Darwin answers EPERM while a member is exiting: still present.
   const send = (signal: 'SIGTERM' | 'SIGKILL' | 0): 'sent' | 'absent' => {
     try {
       return signalProcessGroup(pgid, signal, supervision);
@@ -242,8 +203,6 @@ function groupCustody(
 
   async function stop(): Promise<void> {
     let terminated = false;
-    // The cleanup window runs from the first KILL actually sent, so a poll
-    // that resumed late still leaves the KILL its whole window.
     let killedAt: number | undefined;
     for (;;) {
       if (absent()) {
@@ -251,7 +210,6 @@ function groupCustody(
         return;
       }
       const now = performance.now();
-      // Checked only after a probe, so the last KILL is always probed.
       if (killedAt !== undefined && now - killedAt >= ops.cleanupMs)
         throw fail('unavailable', UNCONFIRMED);
       if (now >= forceAt) {
@@ -266,7 +224,6 @@ function groupCustody(
   }
 
   return {
-    // Called first when the root's exit is observed, right after its reap.
     settle(): boolean {
       if (!rootGone) {
         rootGone = true;
@@ -282,7 +239,6 @@ function groupCustody(
         return lapsed
           ? Promise.reject(fail('unavailable', UNCONFIRMED))
           : Promise.resolve();
-      // A forced request escalates a graceful stop already under way.
       forceAt = Math.min(
         forceAt,
         performance.now() + (mode === 'force' ? 0 : ops.graceMs),
@@ -296,7 +252,6 @@ function groupCustody(
   };
 }
 
-/** A Windows job held by the owned-child addon; every stop is forced. */
 function jobCustody(tree: LaunchedTree): TreeCustody {
   return {
     settle: () => tree.settle(),
@@ -305,7 +260,6 @@ function jobCustody(tree: LaunchedTree): TreeCustody {
   };
 }
 
-/** One stdio stream, metered by credit. See PlatformExecutionOutput. */
 class CreditedOutput implements PlatformExecutionOutput {
   private readonly queue: Buffer[] = [];
   private queued = 0;
@@ -325,21 +279,17 @@ class CreditedOutput implements PlatformExecutionOutput {
     const end = (): void => this.end();
     stream.once('end', end);
     stream.once('close', end);
-    // A failed pipe ends the stream; the root's exit decides the outcome.
     stream.on('error', end);
   }
 
-  /** Everything delivered after the end, or discarded. */
   get settled(): boolean {
     return this.discarded || (this.ended && this.queued === 0);
   }
 
-  /** Whether a caller discarded output that was still undelivered. */
   get lost(): boolean {
     return this.dropped;
   }
 
-  /** Releases the pipe of a stream that will not be read to its end. */
   close(): void {
     if (!this.ended) this.stream.destroy();
   }
@@ -375,7 +325,6 @@ class CreditedOutput implements PlatformExecutionOutput {
     this.drain();
   }
 
-  /** Discards without counting anything lost: the request asked for it. */
   drain(): void {
     if (this.discarded) return;
     this.discarded = true;
@@ -414,17 +363,10 @@ class CreditedOutput implements PlatformExecutionOutput {
     this.queued -= out.byteLength;
     this.inFlight += out.byteLength;
     this.flow();
-    // After the caller has resumed from this read, so the outcome follows
-    // the last bytes it delivered.
     if (this.settled) setImmediate(this.changed);
     return out;
   }
 
-  /**
-   * Stops reading the pipe while bytes wait for a read or for credit. The
-   * stream's own state decides, not a cached flag: Node resumes an exited
-   * child's pipes to flush them, while descendants may still write to them.
-   */
   private flow(): void {
     const hold =
       !this.discarded && (this.queued > 0 || this.inFlight >= this.window);
@@ -439,7 +381,6 @@ class CreditedOutput implements PlatformExecutionOutput {
     wake?.();
   }
 
-  /** Waits for a change, or rejects with the abort reason. */
   private async next(signal?: AbortSignal): Promise<void> {
     await new Promise<void>((resolve) => {
       const done = (): void => {
@@ -459,7 +400,6 @@ class PipeInput implements PlatformExecutionInput {
   private ending: Promise<void> | undefined;
 
   constructor(private readonly stream: Writable) {
-    // A child that stopped reading fails the pending write, not the host.
     stream.on('error', () => {
       this.closed = true;
     });
@@ -470,7 +410,6 @@ class PipeInput implements PlatformExecutionInput {
       return Promise.reject(fail('invalid_argument', INVALID));
     if (this.closed || this.ending)
       return Promise.reject(fail('failed_precondition', INPUT_CLOSED));
-    // An empty write to a child that closed stdin fails though nothing is lost.
     if (bytes.byteLength === 0) return Promise.resolve();
     return new Promise((resolve, reject) => {
       this.stream.write(bytes, (error) => {
@@ -514,7 +453,6 @@ function validate(
     typeof environment === 'object' && environment !== null
       ? Object.entries(environment)
       : [['', undefined]];
-  // Windows treats names that differ only in case as one variable.
   const names = entries.map(([key]) =>
     os === 'win32' ? key.toUpperCase() : key,
   );
@@ -539,20 +477,12 @@ function validate(
   const copy: Record<string, string> = {};
   for (const [key, value] of entries)
     if (typeof value === 'string') copy[key] = value;
-  // As Node starts children: libuv would fill these from the host, so the
-  // addon receives each missing one empty and children see what they did.
   if (os === 'win32')
     for (const key of LIBUV_REQUIRED_KEYS)
       if (!names.includes(key)) copy[key] = '';
   return { environment: copy, window };
 }
 
-/**
- * The file a Windows start runs, as libuv's spawn picks it for a path with a
- * directory: the name itself when it has an extension, then `.com`, then
- * `.exe`. Batch files are refused, as Node refuses them without a shell,
- * trailing dots and spaces included, which CreateProcessW drops.
- */
 function windowsApplication(
   executable: string,
   isFile: (file: string) => boolean,
@@ -583,29 +513,15 @@ function classify(
   return 'exited';
 }
 
-/** Reports the root's exit, or that it can no longer be observed. */
 type ExitWatch = (
   exited: (code: number | null, signal: string | null) => void,
   lost: () => void,
 ) => void;
 
-/**
- * Execution children with stdio pipes, credit-metered output and owned
- * process trees: a detached process group on darwin and linux, and on win32
- * a kill-on-close job that forbids breakaway, held by the owned-child addon
- * at `nativePath` with the same custody and stop path as daemon roots. A
- * win32 child is created suspended inside its job, with stdio over named
- * pipes this process connects to, and runs only once they are connected. The
- * addon loads before the first win32 start; without it, or without its
- * `launch` method, starts fail with `capability_unavailable`. Trees still
- * owned when the host exits are force-stopped synchronously.
- */
 export function createExecutionProcessServices(
   options: {
     readonly os: PlatformOperatingSystem;
-    /** win32 only: the owned-child addon, fully qualified. */
     readonly nativePath?: string;
-    /** win32 only: share a host's lazy addon load, not its per-child jobs. */
     readonly windowsLauncher?: JobLauncher;
   },
   operations: Partial<ExecutionProcessOperations> = {},
@@ -626,7 +542,6 @@ export function createExecutionProcessServices(
           ? createJobLauncher({ os, nativePath })
           : undefined))
       : undefined;
-  /** Trees whose custody has not ended, for shutdown. */
   const live = new Set<(mode: PlatformStopMode) => Promise<void>>();
   let closing = false;
   let startupCleanupUnconfirmed = false;
@@ -656,7 +571,6 @@ export function createExecutionProcessServices(
     const { pid, stdout, stderr, stdin } = child;
     return new Promise((resolve, reject) => {
       if (pid === undefined || !stdout || !stderr) {
-        // libuv reports the failure as 'error' on a later turn.
         child.once('error', (error) =>
           reject(
             fail(
@@ -668,9 +582,7 @@ export function createExecutionProcessServices(
         );
         return;
       }
-      // A started child reports failures (a refused signal) here; its exit decides.
       child.on('error', () => undefined);
-      // Tracked at once, so a shutdown before 'spawn' still stops the tree.
       const tracked = track({
         watch: (exited) => child.once('exit', exited),
         pid,
@@ -685,11 +597,6 @@ export function createExecutionProcessServices(
     });
   }
 
-  /**
-   * Launched suspended inside its job, so nothing it starts escapes the job;
-   * it runs once this process is the client of each stdio pipe. A shutdown
-   * meanwhile stops it before it ever ran, and the start fails.
-   */
   function beginWindows(
     request: PlatformExecutionRequest,
     { environment, window }: Validated,
@@ -697,7 +604,6 @@ export function createExecutionProcessServices(
     if (!launcher) throw fail('capability_unavailable', UNSUPPORTED);
     let launched: LaunchedTree;
     try {
-      // Loads the addon before anything starts, so a missing one starts nothing.
       launcher.ready();
       launched = launcher.launch({
         executable: windowsApplication(request.executable, ops.isFile),
@@ -708,11 +614,9 @@ export function createExecutionProcessServices(
       });
     } catch (error) {
       const failure = translated(error);
-      // No handle was delivered; the launcher retains native records until host exit.
       if (failure.code === 'unavailable') startupCleanupUnconfirmed = true;
       throw failure;
     }
-    // Held by shutdown until the child is tracked or confirmed stopped.
     const pending = (): Promise<void> => launched.stop();
     live.add(pending);
     const { pipes } = launched;
@@ -793,7 +697,6 @@ export function createExecutionProcessServices(
     const stop = (mode: PlatformStopMode): Promise<void> => terminate({ mode });
     live.add(stop);
 
-    // Shutdown reaches a child until its tree is gone and its outcome settled.
     const retire = (): void => {
       if (released && settled && !tree.lapsed) live.delete(stop);
     };
@@ -807,9 +710,7 @@ export function createExecutionProcessServices(
       if (released) return !tree.lapsed;
       try {
         if (tree.settle()) endCustody();
-      } catch {
-        // Ownership could not be observed; a stop request reports it.
-      }
+      } catch {}
       return released && !tree.lapsed;
     };
 
@@ -820,7 +721,6 @@ export function createExecutionProcessServices(
       stderr.close();
       stdin?.close();
       retire();
-      // A `lost` outcome never observed the root's exit; it settles both.
       rootExited(
         Object.freeze({
           kind: result.kind,
@@ -849,10 +749,7 @@ export function createExecutionProcessServices(
         const empty = settle();
         try {
           ops.onRootTreeEmpty?.(empty, { kind, code, signal });
-        } catch {
-          // Evidence observers do not change process custody or results.
-        }
-        // Survivors of the root keep custody; check until they are gone.
+        } catch {}
         if (!released) {
           survivors = setInterval(settle, ops.survivorPollMs);
           survivors.unref();
@@ -886,9 +783,7 @@ export function createExecutionProcessServices(
         return tree.lapsed
           ? Promise.reject(fail('unavailable', UNCONFIRMED))
           : Promise.resolve();
-      // Concurrent callers share the custody's one attempt.
       const attempt = tree.stop(mode).then(endCustody, (error: unknown) => {
-        // No observed exit: the terminal outcome is that cleanup failed.
         if (!exit)
           finish({
             kind: 'lost',

@@ -18,7 +18,6 @@ const CONFIGURED_LOCATOR_PREFIX = 'configured://reference/';
 
 let nextReferenceNamespace = 0;
 
-/** Each editor owns its synthetic pill locators, including across windows. */
 export function createConfiguredReferenceNamespace(): string {
   const random =
     globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2);
@@ -29,7 +28,6 @@ function configuredLocator(namespace: string, index: number): string {
   return `${CONFIGURED_LOCATOR_PREFIX}${namespace}/${index}`;
 }
 
-/** Stable editor identities outlive array compaction after a pill is deleted. */
 export function configuredReferenceLocatorMap(
   references: readonly ConfiguredPromptReference[],
   namespace: string,
@@ -108,7 +106,6 @@ export function resolveConfiguredEditorReferences(args: {
   fileReferences: readonly SerializedFileReference[];
   repos: readonly RepoFileIndex[];
   target?: HomeDiscoveryTarget;
-  /** Editor-local stable identity, retained across deletes, undo, and target changes. */
   referenceByLocator?: Map<string, ConfiguredPromptReference>;
   portablePluginRef?: (
     marketplaceId: string,

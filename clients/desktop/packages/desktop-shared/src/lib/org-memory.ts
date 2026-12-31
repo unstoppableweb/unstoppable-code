@@ -2,7 +2,6 @@ import type { MemorySearchFact } from '@canopy/protocol/memory';
 import type { AppliedOrgMemoryTurn } from '../types';
 import { normalizeOrganizationExternalId } from '@canopy/protocol/canopy-server/account-snapshot';
 
-// Moved to protocol so other hosts parse the same way (CAN-6997).
 export {
   normalizeMemorySearchOrganizationExternalIds,
   normalizeOrganizationExternalId,
@@ -33,13 +32,11 @@ export function normalizeOrgMemoryFacts(value: unknown): MemorySearchFact[] {
       return [];
     }
     const sourceTurnIds = rawFact.sourceTurnIds
-      .filter((id): id is string => typeof id === 'string')
+      .filter((id): id is string => typeof id === 'string' && id.trim() !== '')
       .slice(0, MAX_SOURCE_TURN_IDS)
       .map((id) => id.slice(0, MAX_SOURCE_TURN_ID_LENGTH));
     return [
       {
-        // factId and the turn-level searchId gate per-occurrence feedback;
-        // facts persisted before ids were exposed stay read-only.
         ...(typeof rawFact.factId === 'string' &&
         rawFact.factId.trim().length > 0
           ? { factId: rawFact.factId.slice(0, MAX_FACT_ID_LENGTH) }
@@ -65,8 +62,6 @@ export function normalizeOrgMemoryTurn(
   );
   return facts.length > 0
     ? {
-        // The org that was searched (CAN-3457). Turns persisted before it was
-        // recorded keep their facts but lose feedback, which needs the org.
         ...(organizationExternalId === null ? {} : { organizationExternalId }),
         ...(typeof value.searchId === 'string' &&
         value.searchId.trim().length > 0

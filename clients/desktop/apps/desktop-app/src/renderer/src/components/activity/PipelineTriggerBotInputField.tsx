@@ -6,12 +6,6 @@ import {
 import { BotPickerField } from '@/components/automations/form/AutomationFormBotField';
 import { customBotOfInput } from '@/components/automations/form/automationFormState';
 
-/**
- * A workflow input a step takes as its Bot (`workflowBotInputs`) in the Run
- * dialog (CAN-8615): the Bot picker the schedule's Runs with shows, never a
- * raw `bot_id` text field. The value holds the picked Bot's id, the
- * Orchestrator's included.
- */
 export function PipelineTriggerBotInputField({
   name,
   value,

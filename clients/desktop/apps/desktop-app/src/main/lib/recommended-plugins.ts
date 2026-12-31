@@ -155,11 +155,6 @@ function normalizeRecommendedPluginRefs(
   return result;
 }
 
-/**
- * The daemon owns <data>/collections and converts a legacy bundle itself
- * (CAN-10233). An invalid id or an unreadable config is skipped; a store
- * outage throws.
- */
 async function readCollectionConfigs(
   collectionIds: readonly string[],
 ): Promise<Array<CollectionConfigFile | null>> {
@@ -245,7 +240,6 @@ function getInstallSpec(
       skillName: ref.skill_name,
     };
   }
-  // Built-in marketplace plugins are bundled locally and need no dependency install action.
   if (
     (ref.type === 'plugin' || ref.type === 'claude_plugin') &&
     ref.marketplace.type === 'github'
@@ -475,11 +469,6 @@ async function installRecommendedPlugin(
     pluginName,
   );
   if (lookup.state === 'missing') {
-    // Recovery refresh, not an incidental one: the entry is missing from the
-    // cache and the very next step hard-fails if it still is. Force the
-    // provider update past the 24h TTL so an upstream manifest change can
-    // actually be picked up - otherwise this self-healing path becomes a hard
-    // error for any user whose last refresh was under a day ago.
     const refreshed = await refreshMarketplaces(undefined, {
       providerUpdates: 'always',
     });
@@ -552,10 +541,6 @@ function normalizeKeyList(keys: readonly string[] | undefined): string[] {
   return result;
 }
 
-/**
- * `updatePlugins` is the boundary write; the IPC handler passes the
- * projection of the registered plugins operation (W7b-1c).
- */
 export async function applyRecommendedPlugins(
   request: ApplyRecommendedPluginsRequest,
   updatePlugins: (
@@ -564,8 +549,6 @@ export async function applyRecommendedPlugins(
 ): Promise<ApplyRecommendedPluginsResponse> {
   const inspection = await inspectRecommendedPlugins(request);
   const itemsByKey = new Map(inspection.items.map((item) => [item.key, item]));
-  // Installs reach the network, so the selections are merged into the
-  // defaults current when the boundary writes, not into a read from here.
   const selections: RecommendedPluginSelection[] = [];
   const selectedKeys = normalizeKeyList(request.selectedKeys);
   const selectedKeySet = new Set(selectedKeys);
@@ -639,7 +622,6 @@ export async function applyRecommendedPlugins(
       kind: 'selectRecommended',
       selections,
       optOutKeys: optOutKeys.filter((key) => !selectedKeySet.has(key)),
-      // A recommendation the user just selected is no longer opted out.
       clearOptOutKeys: [
         ...clearOptOutKeys,
         ...Array.from(successfulSelectedKeys),

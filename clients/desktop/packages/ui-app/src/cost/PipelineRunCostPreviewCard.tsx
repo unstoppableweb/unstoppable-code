@@ -29,12 +29,10 @@ export interface PipelineRunCostPreviewCardProps {
   readonly client: CostClient;
   readonly scope: CostScopeRef;
   readonly executionId: string;
-  /** Opens the job list's Cost entry. */
   readonly onOpen: () => void;
   readonly store?: PipelineRunCostStore;
 }
 
-/** A compact, single-action summary preview of a pipeline run's cost. */
 export function PipelineRunCostPreviewCard(
   props: PipelineRunCostPreviewCardProps,
 ): JSX.Element | null {

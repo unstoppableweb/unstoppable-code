@@ -9,28 +9,14 @@ import { normalizeGlobalInstructionsSection } from '../types/global-instructions
 
 export { normalizeGlobalInstructionsConfig } from '../types/global-instructions';
 
-/**
- * Pure resolution + validation logic for the Global Instructions feature
- * (Models settings page). Shared by the Electron main process, the renderer
- * (validation warnings), and builtin pipeline actions running as plain Node
- * subprocesses — keep this module free of Electron, Node, and app imports.
- */
-
-/** Session facts a scoped instruction is matched against. */
 export interface GlobalInstructionContext {
   harness: GlobalInstructionHarness;
   model: string;
-  /** Present for chat sessions only; pipeline agents have no workspace type. */
   workspaceType?: GlobalInstructionWorkspaceType;
 }
 
 export const USER_OVERALL_PREFERENCES_HEADER = '# User Overall Preferences';
 
-/**
- * The narrowing selections form one grouped multi-select, so an instruction
- * applies when the session matches ANY selected option. An item with no
- * selections applies to every session in its section.
- */
 export function scopedGlobalInstructionApplies(
   item: ScopedGlobalInstruction,
   context: GlobalInstructionContext,
@@ -51,15 +37,6 @@ export function scopedGlobalInstructionApplies(
   return false;
 }
 
-/**
- * Construct the effective global instruction text for one session.
- *
- * Items are processed in list order (the user-established priority). The
- * first applicable `replace` item fully overwrites the construction — the
- * overall text and any earlier appends are discarded and no later item is
- * processed. Otherwise the result is the overall text followed by every
- * applicable `append` item in order. Empty-text items are skipped entirely.
- */
 export function resolveGlobalInstructions(
   section: GlobalInstructionsSection,
   context: GlobalInstructionContext,
@@ -77,11 +54,6 @@ export function resolveGlobalInstructions(
   return parts.join('\n\n');
 }
 
-/**
- * Resolve a section into the "User Overall Preferences" system-prompt block
- * injected into newly created agent sessions. Empty string when nothing is
- * configured for the session.
- */
 export function buildUserOverallPreferencesBlock(
   section: GlobalInstructionsSection,
   context: GlobalInstructionContext,
@@ -91,12 +63,6 @@ export function buildUserOverallPreferencesBlock(
   return `${USER_OVERALL_PREFERENCES_HEADER}\n\n${text}`;
 }
 
-/**
- * Resolve the pipelines-section "User Overall Preferences" block from the
- * serialized section JSON carried on pipeline step environments
- * (`<BRAND>_PREF_GLOBAL_INSTRUCTIONS_PIPELINES`). Tolerates missing or
- * malformed payloads by resolving to an empty block.
- */
 export function buildPipelineGlobalInstructionsBlock(
   rawSectionJson: string | undefined,
   context: GlobalInstructionContext,
@@ -114,10 +80,6 @@ export function buildPipelineGlobalInstructionsBlock(
   return buildUserOverallPreferencesBlock(section, context);
 }
 
-/**
- * Append the resolved "User Overall Preferences" block to an existing system
- * prompt append. Returns the base unchanged when the block is empty.
- */
 export function appendUserOverallPreferencesBlock(
   base: string | undefined,
   block: string,
@@ -127,16 +89,9 @@ export function appendUserOverallPreferencesBlock(
   return trimmedBase ? `${trimmedBase}\n\n${block}` : block;
 }
 
-// ---------------------------------------------------------------------------
-// Overlap validation warnings
-// ---------------------------------------------------------------------------
-
-/** Non-blocking warning shown on the scoped item that loses to a replace. */
 export interface GlobalInstructionOverlapWarning {
-  /** The suppressed (losing) item. */
   itemId: string;
   itemIndex: number;
-  /** The replace item that takes priority. */
   winnerId: string;
   winnerIndex: number;
   message: string;
@@ -145,7 +100,6 @@ export interface GlobalInstructionOverlapWarning {
 interface ExpandedScope {
   matchesAll: boolean;
   harnesses: readonly GlobalInstructionHarness[];
-  /** Explicit models plus every model configured for a selected harness. */
   models: readonly string[];
   workspaceTypes: readonly GlobalInstructionWorkspaceType[];
 }
@@ -196,12 +150,6 @@ function formatList(values: string[], max = 3): string {
   return `${values.slice(0, max).join(', ')} +${values.length - max} more`;
 }
 
-/**
- * Human-readable description of where two expanded scopes overlap, or null
- * when they are disjoint. Sessions match an item on ANY selected option, so a
- * workspace-type selection on one item overlaps a harness/model selection on
- * the other (a single session can satisfy both).
- */
 function describeOverlap(a: ExpandedScope, b: ExpandedScope): string | null {
   if (a.matchesAll && b.matchesAll) return 'both apply to all sessions';
   if (a.matchesAll || b.matchesAll) return 'one applies to all sessions';
@@ -238,16 +186,6 @@ function describeOverlap(a: ExpandedScope, b: ExpandedScope): string | null {
   return null;
 }
 
-/**
- * Compute non-blocking warnings for scoped items suppressed by a `replace`
- * item wherever both apply. Harness selections are expanded to the models
- * configured for that harness so harness-vs-model overlaps are detected.
- *
- * Priority rules mirror {@link resolveGlobalInstructions}: the earliest
- * applicable replace wins over later replaces, and a replace wins over every
- * overlapping append regardless of order (earlier appends are discarded by
- * the full overwrite; later ones are never processed).
- */
 export function computeGlobalInstructionOverlapWarnings(
   section: GlobalInstructionsSection,
   modelsByHarness: Partial<Record<GlobalInstructionHarness, readonly string[]>>,
@@ -286,8 +224,6 @@ export function computeGlobalInstructionOverlapWarnings(
       if (!overlap) continue;
 
       if (earlier.mode === 'replace') {
-        // The earlier replace stops processing first, suppressing the later
-        // item (replace or append) wherever both apply.
         warnings.push({
           itemId: later.id,
           itemIndex: j,
@@ -299,8 +235,6 @@ export function computeGlobalInstructionOverlapWarnings(
               : `Replace #${i + 1} overrides this instruction wherever both apply (${overlap}).`,
         });
       } else {
-        // Earlier append vs later replace: the replace's full overwrite
-        // discards the earlier append wherever both apply.
         if (hasEarlierEffectiveReplace(i, j)) continue;
         warnings.push({
           itemId: earlier.id,

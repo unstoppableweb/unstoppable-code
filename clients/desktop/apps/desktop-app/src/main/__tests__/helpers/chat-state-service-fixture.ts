@@ -1,9 +1,3 @@
-/**
- * A real `ChatStateService` over a temp V2 repository, for integration tests
- * outside `services/__tests__/chat-state-service.test.ts` (whose helpers are
- * closure-local). The callbacks match that file's `serviceWithRepository`
- * stubs; each scope gets its own storage files.
- */
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,11 +23,8 @@ import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
 export interface ChatStateServiceFixture {
   service: ChatStateService;
   repository: ChatStateV2Repository;
-  /** Issues `chat.create_tab` for `chat-1` in the scope. */
   createChat(scope: ChatScopeKey): Promise<void>;
-  /** Appends a user message and records the provider's acceptance of it as its turn. */
   acceptTurn(scope: ChatScopeKey, userMessageId: string): Promise<void>;
-  /** Commits a provider runtime patch for `chat-1`. */
   setRuntime(
     scope: ChatScopeKey,
     status: ChatRuntimeStatus,
@@ -44,25 +35,9 @@ export interface ChatStateServiceFixture {
 
 export function createChatStateServiceFixture(options?: {
   canonicalPaths?: true;
-  /** The scope route the service fences through (default: its own). */
   scopeRoute?: ChatScopeRoute;
-  /**
-   * The compiled scope route, its daemon side answered in process: every
-   * deletion fence begins, completes and wipes nothing. For a test with no
-   * daemon process whose scopes the daemon owns under the compiled rows.
-   */
   stubDaemonScope?: true;
-  /**
-   * CAN-6995: the storage stands in for core-daemon's, which the compiled
-   * agent host rows hand the chats to: the repository writes as the daemon.
-   * Absent, it writes as Electron main, which only rows that keep chats in
-   * process admit.
-   */
   daemonStorage?: true;
-  /**
-   * The ownership rows the repository admits its writes under (default: the
-   * compiled rows), for a host whose rows keep chats in process.
-   */
   ownershipRows?: readonly StorageOwnershipRow[];
 }): ChatStateServiceFixture {
   const tempDir = mkdtempSync(join(tmpdir(), 'canopy-chat-state-fixture-'));
@@ -93,7 +68,6 @@ export function createChatStateServiceFixture(options?: {
     now: (): number => 1_786_104_000_000,
     createId: (): string => `event-${(ids += 1)}`,
     dispatch: (): Promise<void> => Promise.resolve(),
-    onInputPickup: (): Promise<void> => Promise.resolve(),
     authorizeSend: (): Promise<void> => Promise.resolve(),
     approvePlanReview: (): Promise<boolean> => Promise.resolve(true),
     withPlanReviewRevision: async <T>(
@@ -104,7 +78,6 @@ export function createChatStateServiceFixture(options?: {
       result: await commit(),
     }),
     cleanupSession: (): Promise<void> => Promise.resolve(),
-    // Fixture commands must not start the host's observability disk writer.
     recordDiagnostic: (): void => undefined,
     ...(options?.scopeRoute && { scopeRoute: options.scopeRoute }),
     ...(options?.stubDaemonScope && {
@@ -184,9 +157,6 @@ export function createChatStateServiceFixture(options?: {
       );
     },
     async dispose(): Promise<void> {
-      // Main builds its chat queue only while chats stay in process; once
-      // the compiled rows route chats to the daemon, getChatQueueService()
-      // refuses, and there is no main queue to reset.
       if (isMainChatQueueAdmitted()) getChatQueueService().resetForTests();
       await repository.drainAll();
       rmSync(tempDir, { recursive: true, force: true });
@@ -195,7 +165,6 @@ export function createChatStateServiceFixture(options?: {
 }
 
 let stubFences = 0;
-/** Answers each routed scope instruction as an applied no-op. */
 export const stubDaemonChatScopeWrite: DaemonChatScopeWrite = (
   operation,
   params,
@@ -213,9 +182,6 @@ export const stubDaemonChatScopeWrite: DaemonChatScopeWrite = (
         outcome: 'applied',
         removedChatIds: [],
       } as never);
-    // CAN-9912 L6: an archive capture inside a fence, of a scope with no
-    // chats on this stub daemon: like core-daemon, it publishes the empty
-    // chat storage into the archived container.
     case 'core.chat.scope.capture':
       return stubArchiveCapture(params);
     default:
@@ -237,7 +203,6 @@ async function stubArchiveCapture(params: unknown): Promise<never> {
         false,
         true,
         { check: () => {}, beforePublish: () => {}, checkCount: () => {} },
-        // As core-daemon stores it: under the container ID desktop reads.
         destination.containerId,
       );
     } finally {

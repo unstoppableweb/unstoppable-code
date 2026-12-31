@@ -13,28 +13,6 @@ import {
   type LedgerStatus,
 } from './schemas';
 
-/**
- * Pure Ledger policy: default statuses, the terminal lock, who may author and
- * own entries, which updates are permitted, and which entries a close or a
- * start revises with it. Every Ledger writer applies these rules inside its
- * own transaction: the desktop store (`LedgerRepository`) and the web core's
- * cloud writer (CAN-6422). Neither keeps a copy of them.
- *
- * Immutability is structural: an update can change only `status`, `owner` and
- * the entry's parent.
- * Title, content, type, highlights, references, author, author details,
- * origin, attribution and `createdAt` are never rewritten, so a correction is
- * a new entry with `supersedesEntryId`.
- */
-
-/** The only entry fields an Update may change; every other field is frozen. */
-export const LEDGER_MUTABLE_ENTRY_FIELDS = [
-  'status',
-  'owner',
-  'parentEntryId',
-] as const;
-
-/** Actor kinds that may author entries through Add (tools and the user UI). */
 export const LEDGER_ADD_AUTHOR_KINDS: readonly LedgerActorKind[] = [
   'user',
   'chat',
@@ -42,7 +20,6 @@ export const LEDGER_ADD_AUTHOR_KINDS: readonly LedgerActorKind[] = [
   'managed_delegation',
 ];
 
-/** Summary entries are authored by the generating background helper. */
 export const LEDGER_SUMMARY_AUTHOR_KIND: LedgerActorKind = 'background';
 
 export type LedgerEntryCreationPath = 'add' | 'summary';
@@ -56,7 +33,6 @@ export function defaultLedgerStatus(type: LedgerEntryType): LedgerStatus {
   return LEDGER_DEFAULT_STATUS_BY_TYPE[type];
 }
 
-/** Open entries accept status and owner changes; terminal entries never do. */
 export function isLedgerEntryOpen(status: LedgerStatus): boolean {
   return !isLedgerTerminalStatus(status);
 }
@@ -72,7 +48,6 @@ export function sameLedgerActor(
   );
 }
 
-/** `ledger_sidecar` is an executor identity only, never an author or owner. */
 export function canLedgerActorOwn(kind: LedgerActorKind): boolean {
   return kind !== 'ledger_sidecar';
 }
@@ -86,10 +61,6 @@ export function canLedgerActorAuthor(
     : LEDGER_ADD_AUTHOR_KINDS.includes(kind);
 }
 
-/**
- * Resolves the creation status. SUMMARY is always INFO; other types take the
- * requested status or their default.
- */
 export function resolveLedgerInitialStatus(
   type: LedgerEntryType,
   requested: LedgerStatus | undefined,
@@ -106,10 +77,6 @@ export function isLedgerPolicyViolation(
   return typeof value !== 'string';
 }
 
-/**
- * Sidecar attribution must be recorded by a sidecar on behalf of its primary;
- * every other attribution kind must not be recorded by a sidecar.
- */
 export function checkLedgerAttribution(
   attribution: LedgerAttribution,
 ): LedgerPolicyViolation | null {
@@ -138,11 +105,6 @@ export interface LedgerCreationPolicyInput {
   readonly attribution: LedgerAttribution;
 }
 
-/**
- * Checks who may create an entry. The creation's author must be its effective
- * actor; Summary entries are owned by their author; sidecars never author or
- * own.
- */
 export function checkLedgerCreation(
   input: LedgerCreationPolicyInput,
 ): LedgerPolicyViolation | null {
@@ -208,24 +170,12 @@ export interface LedgerUpdatePolicyInput {
   readonly expectedRevision: number;
   readonly requestedStatus?: LedgerStatus;
   readonly requestedOwner?: LedgerActorRef;
-  /** `null` detaches; `undefined` leaves the parent unchanged. */
   readonly requestedParentEntryId?: string | null;
-  /** The caller's attribution; its effective actor is the acting identity. */
   readonly attribution: LedgerAttribution;
-  /** Host-resolved owners in this chat's managed delegation subtree. */
   readonly delegateOwnerActorIds?: readonly string[];
-  /**
-   * Set only for the user UI, which may update any open entry in a scope it can
-   * write. Agents may update their own entries and host-resolved delegated owners.
-   */
   readonly mayUpdateAnyOpenEntry: boolean;
 }
 
-/**
- * True when this actor may update an entry with the current owner. Delegated
- * owners are an explicit host grant for chat and managed-delegation actors;
- * sidecar attribution continues to act only for its primary actor.
- */
 export function canLedgerActorUpdateOwnedEntry(
   attribution: LedgerAttribution,
   ownerActorId: string,
@@ -260,7 +210,6 @@ function checkUpdatePermission(
   ) {
     return { kind: 'reject', reason: 'FORBIDDEN', field: 'owner' };
   }
-  // Sidecars (deferred) may change status only, on behalf of their primary.
   if (
     input.attribution.kind === 'sidecar' &&
     (input.requestedOwner !== undefined ||
@@ -275,13 +224,6 @@ function checkUpdatePermission(
   return null;
 }
 
-/**
- * Decides an Update in the documented order: revision compare-and-swap, the
- * terminal lock (which rejects even exact no-ops), then the caller's
- * permission. A request that changes nothing on an open entry is a no-op.
- * The new owner's eligibility is checked by the caller afterwards, and only
- * when the owner actually changes.
- */
 export function evaluateLedgerUpdate(
   input: LedgerUpdatePolicyInput,
 ): LedgerUpdateDecision {
@@ -326,7 +268,6 @@ export function evaluateLedgerUpdate(
   return { kind: 'change', status, owner, parent };
 }
 
-/** What the cascade planners read of an entry: its holder's own wrapper. */
 export interface LedgerCascadeNode {
   readonly entry: {
     readonly entryId: string;
@@ -337,7 +278,6 @@ export interface LedgerCascadeNode {
   };
 }
 
-/** The open children a refusal names: at most the cap, with `limit` when more are open. */
 function namedOpenChildren(entryIds: readonly string[]): {
   readonly openChildEntryIds: readonly string[];
   readonly limit?: number;
@@ -350,43 +290,31 @@ function namedOpenChildren(entryIds: readonly string[]): {
     : { openChildEntryIds: entryIds };
 }
 
-/** What closing an entry does to the open entries under it (L05). */
 export type LedgerChildClosePlan<Node extends LedgerCascadeNode> =
-  /** Nothing under it is open, or the close leaves its children alone. */
   | { readonly kind: 'none' }
-  /** Refused `OPEN_CHILDREN`, naming these open entries. */
   | {
       readonly kind: 'refuse';
       readonly openChildEntryIds: readonly string[];
-      /** Set when more entries are open than the refusal names. */
       readonly limit?: number;
     }
-  /** The stored hierarchy has a cycle; the writer reports it as damage. */
   | { readonly kind: 'cycle' }
   | {
       readonly kind: 'plan';
       readonly choice: LedgerOpenChildrenChoice;
-      /** Detach targets: the nearest open entries at any depth. */
       readonly detachTargets: readonly Node[];
-      /** Open descendants in post-order, used by complete and fail. */
       readonly openDescendants: readonly Node[];
     };
 
 export interface LedgerChildClosePlanInput<Node extends LedgerCascadeNode> {
-  /** The entry being changed. */
   readonly entryId: string;
-  /** Its requested status; only a close plans anything. */
   readonly targetStatus: LedgerStatus | undefined;
   readonly choice: LedgerOpenChildrenChoice | undefined;
   readonly attribution: LedgerAttribution;
   readonly delegateOwnerActorIds?: readonly string[];
-  /** The person's close, which may revise any open entry. */
   readonly mayUpdateAnyOpenEntry: boolean;
-  /** The direct children of an entry, in the writer's stable order. */
   readonly childrenOf: (entryId: string) => readonly Node[];
 }
 
-/** Open entries under `entryId`, nearest first or in post-order; null on a cycle. */
 function openDescendants<Node extends LedgerCascadeNode>(
   entryId: string,
   childrenOf: (entryId: string) => readonly Node[],
@@ -399,8 +327,6 @@ function openDescendants<Node extends LedgerCascadeNode>(
       if (visited.has(child.entry.entryId)) return false;
       visited.add(child.entry.entryId);
       const isOpen = isLedgerEntryOpen(child.entry.status);
-      // Open entries can sit beneath children that are already closed (a
-      // person's close leaves its children open), so nearest looks past them.
       if (order === 'nearest' && isOpen) {
         open.push(child);
         continue;
@@ -413,15 +339,6 @@ function openDescendants<Node extends LedgerCascadeNode>(
   return visit(entryId) ? open : null;
 }
 
-/**
- * Plans what closing an entry (`COMPLETED`, `FAILED` or `INFO`) does to the
- * open entries under it, at any depth (L05). With no choice, an agent's close
- * is refused naming the nearest open entries, and the person's close leaves
- * them open and attached. `detach` moves those nearest entries to top level
- * with their subtrees; `complete` and `fail` close every open descendant,
- * deepest first. An agent's choice covers only entries it may update; any
- * other open entry refuses the close with its ID.
- */
 export function planLedgerChildClose<Node extends LedgerCascadeNode>(
   input: LedgerChildClosePlanInput<Node>,
 ): LedgerChildClosePlan<Node> {
@@ -442,8 +359,6 @@ export function planLedgerChildClose<Node extends LedgerCascadeNode>(
           ...namedOpenChildren(nearestOpen.map((child) => child.entry.entryId)),
         };
   }
-  // Detach moves the same nearest open entries the refusal names, so an open
-  // subtask under an already-closed task goes to top level with its subtree.
   const revised =
     input.choice === 'detach'
       ? nearestOpen
@@ -472,12 +387,6 @@ export function planLedgerChildClose<Node extends LedgerCascadeNode>(
   };
 }
 
-/**
- * The operation an entry moving to `IN_PROGRESS` starts (L04): the nearest
- * ancestor that is a `TODO` operation, or null. `'cycle'` when the stored
- * hierarchy loops. `entryOf` reads an ancestor and may throw when it is
- * missing.
- */
 export function findLedgerAutoStartOperation<Node extends LedgerCascadeNode>(
   child: LedgerCascadeNode['entry'],
   entryOf: (entryId: string) => Node,
@@ -495,7 +404,6 @@ export function findLedgerAutoStartOperation<Node extends LedgerCascadeNode>(
   return null;
 }
 
-/** What a parent check reads of the proposed parent. */
 export interface LedgerParentFacts {
   readonly type: LedgerEntryType;
   readonly status: LedgerStatus;
@@ -503,29 +411,13 @@ export interface LedgerParentFacts {
 
 export interface LedgerParentCheckInput {
   readonly childType: LedgerEntryType;
-  /** The proposed parent, or undefined when the scope has no such entry. */
   readonly parent: LedgerParentFacts | undefined;
-  /** A correction's inherited parent may be closed (L03). */
   readonly allowClosedParent?: boolean;
-  /**
-   * Whether the parent sits in the subtree of the entry being moved; only
-   * read for a move, after the parent itself is known to be valid.
-   */
   readonly parentInMovedSubtree?: () => boolean;
-  /** TASK ancestors of the parent, up to its operation; read for a TASK child. */
   readonly parentTaskDepth: () => number;
-  /** TASK levels beneath a task being moved; 0 for a new entry. */
   readonly movedTaskDepth?: () => number;
 }
 
-/**
- * Checks a parent in the documented order (L03): operations and summaries
- * take none; the parent must exist, be open (unless inherited by a
- * correction), and be an operation or a task; a move may not go under its
- * own subtree; and a task chain is at most operation › task › subtask. The
- * reads are the writer's own and run only when the check gets to them; they
- * may throw for damaged storage.
- */
 export function checkLedgerParent(
   input: LedgerParentCheckInput,
 ): LedgerPolicyViolation | null {
@@ -552,16 +444,11 @@ export function checkLedgerParent(
   return null;
 }
 
-/** Why a stored task chain cannot be measured: the hierarchy is damaged. */
 export type LedgerHierarchyDamage =
   | 'ledger_parent_cycle'
   | 'ledger_parent_type'
   | 'ledger_task_depth';
 
-/**
- * The TASK ancestors of an entry, counting the entry itself when it is a
- * task, up to its operation. Operations are a boundary, not a task level.
- */
 export function ledgerTaskAncestorDepth(
   entry: Pick<LedgerCascadeNode['entry'], 'entryId' | 'type' | 'parentEntryId'>,
   entryOf: (
@@ -583,14 +470,8 @@ export function ledgerTaskAncestorDepth(
   }
 }
 
-/**
- * The parent a new entry takes. A correction keeps the parent of the entry
- * it corrects, closed or not, and may only name that same parent; any other
- * entry takes the parent it asks for.
- */
 export function resolveLedgerCreationParent(input: {
   readonly requestedParentEntryId: string | undefined;
-  /** The entry a correction supersedes; undefined for any other entry. */
   readonly corrected: { readonly parentEntryId?: string } | undefined;
 }):
   | {
@@ -614,10 +495,6 @@ export function resolveLedgerCreationParent(input: {
   };
 }
 
-/**
- * Whether an entry's content suits its Ledger: a global Ledger has no
- * worktree for a reference file to be relative to, so its entries take none.
- */
 export function checkLedgerScopeContent(input: {
   readonly container: LedgerContainer;
   readonly referenceFileCount: number;

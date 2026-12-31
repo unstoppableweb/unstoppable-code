@@ -3,6 +3,7 @@ import type {
   GitHubCheckSnapshot,
   PersistedPrSnapshotFileV1,
 } from '@canopy/protocol/github-pr-state';
+import type { PullRequestActivityRow } from '@canopy/protocol/pull-requests';
 import type {
   RemoteControlPrMergeQueuePhase,
   RemoteControlPullRequestCheckExecutionState,
@@ -75,6 +76,7 @@ export interface PrStatusData {
   additions?: number;
   deletions?: number;
   changedFiles?: number;
+  relatedPullRequests?: PullRequestActivityRow[];
 }
 
 export interface RepoPrTrackingData {

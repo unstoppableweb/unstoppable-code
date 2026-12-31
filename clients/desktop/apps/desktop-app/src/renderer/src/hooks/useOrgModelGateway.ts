@@ -15,33 +15,16 @@ import { gatewayHostname } from '@canopy/protocol/model-gateway/discovery';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import { normalizeUuid } from '@canopy/execution-engine/lib/workspace-owner';
 
-/**
- * One organization's model gateway, flattened for renderer surfaces (the
- * credential blocks in Settings, the picker's own section, the composer
- * banner).
- */
 export interface OrgModelGateway {
   organizationId: string;
   organizationName: string;
   baseUrl: string;
-  /** True when this gateway is the ONLY route for that org's work. */
   enforced: boolean;
-  /** Selection ids of the models this org declared. */
   modelIds: string[];
-  /**
-   * The gateway in the owner's list (CAN-10012), when the account names it.
-   * Absent for a single gateway from an older server or this device's.
-   */
   gatewayId?: string;
-  /** False for an owner's gateway other than its default. */
   isDefault?: boolean;
 }
 
-/**
- * Every organization gateway, one entry per gateway (CAN-10012): each
- * organization's in its own order, the default first. A gateway other than
- * the default goes by its own name, else its host.
- */
 export function resolveOrgModelGatewayList(
   enforcedSettings: CanopyOrgEnforcedSettings[] | null | undefined,
 ): OrgModelGateway[] {
@@ -79,11 +62,6 @@ export function resolveOrgModelGatewayList(
   return gateways;
 }
 
-/**
- * Every switched-on Personal gateway, the default first (CAN-10012). The
- * account's list counts only while it starts with the routed default; the
- * device gateway and an older server give the one.
- */
 export function resolvePersonalModelGatewayList(
   personal: CanopyAccountResponse['personalModelGateway'] | null | undefined,
   list: CanopyAccountResponse['personalModelGateways'] | null | undefined,
@@ -108,15 +86,6 @@ export function resolvePersonalModelGatewayList(
   }));
 }
 
-/**
- * Every organization's gateway in an account's enforced settings, one per org
- * (its first declaration), in account order.
- *
- * Each gateway applies only to its own organization's work, so there is no
- * account-wide pick: callers choose by owner with {@link selectGatewayForOwner}.
- *
- * Exported for testing and for callers that already hold an account.
- */
 export function resolveOrgModelGateways(
   enforcedSettings: CanopyOrgEnforcedSettings[] | null | undefined,
 ): OrgModelGateway[] {
@@ -142,7 +111,6 @@ function flatten(
 ): OrgModelGateway {
   return {
     organizationId: org.organizationId,
-    // A gateway's own name wins over its organization's.
     organizationName: policy.displayName || org.organizationName,
     baseUrl: policy.baseUrl,
     enforced: policy.enforced === true,
@@ -150,11 +118,6 @@ function flatten(
   };
 }
 
-/**
- * The account's enabled Personal gateway, named by its display name or
- * hostname. Kept apart from the organization gateways: Personal only mode
- * applies to Personal work and never joins another organization's policy.
- */
 export function resolvePersonalModelGateway(
   personal: CanopyAccountResponse['personalModelGateway'] | null | undefined,
 ): OrgModelGateway | null {
@@ -175,7 +138,6 @@ function sameOrganization(left: string, right: string): boolean {
   );
 }
 
-/** The gateway of `organizationId`, or `null` when that org declares none. */
 export function findGatewayForOrganization(
   gateways: readonly OrgModelGateway[],
   organizationId: string,
@@ -187,15 +149,6 @@ export function findGatewayForOrganization(
   );
 }
 
-/**
- * The gateway that governs `owner`'s work.
- *
- * - Personal work: none. No org gateway applies to it.
- * - Organization work: that org's gateway, never another org's.
- * - Unknown owner (org projects off, context not hydrated): the first
- *   ENFORCING gateway, because under the legacy union every enforcing org
- *   applies. An additive gateway is not a requirement, so it is not picked.
- */
 export function selectGatewayForOwner(
   gateways: readonly OrgModelGateway[],
   owner: WorkOwner | undefined,
@@ -207,10 +160,6 @@ export function selectGatewayForOwner(
   return gateways.find((gateway) => gateway.enforced) ?? null;
 }
 
-/**
- * Settings order: the selected context's organization first, then the rest
- * by name, so the gateway the member is working under is the one on top.
- */
 export function orderGatewaysForContext(
   gateways: readonly OrgModelGateway[],
   selectedOrganizationId: string | undefined,
@@ -225,16 +174,6 @@ export function orderGatewaysForContext(
   });
 }
 
-/**
- * Read every org gateway the member has, re-reading whenever preferences
- * change — the same signal the model catalog store uses to notice a new
- * account snapshot.
- *
- * Returns `undefined` while the first read is in flight so callers can tell
- * "not loaded yet" from "no gateway", and `[]` once we know there is none. A
- * failed read is reported as `[]`: this hook drives affordances, never
- * enforcement, which lives in the main-process session guard.
- */
 export function useOrgModelGateways(): OrgModelGateway[] | undefined {
   const { account } = useCanopyCloudAccountState();
   return account
@@ -242,16 +181,6 @@ export function useOrgModelGateways(): OrgModelGateway[] | undefined {
     : undefined;
 }
 
-/**
- * {@link resolvePersonalModelGateway} for the current account, kept current:
- * the account's own, or the device AI gateway while the account names no
- * Personal organization (signed out or a guest).
- */
-/**
- * {@link usePersonalModelGateway}, without a gateway this computer opts out
- * of (CAN-7644). "Use only my AI gateway" keeps it. For surfaces about
- * sending here, such as the key banner; settings still show the gateway.
- */
 export function useRoutedPersonalModelGateway(): OrgModelGateway | null {
   const personal = usePersonalModelGateway();
   const optOuts = useModelGatewayDeviceOptOuts();
@@ -260,19 +189,16 @@ export function useRoutedPersonalModelGateway(): OrgModelGateway | null {
   return id !== null && optOuts?.has(id) ? null : personal;
 }
 
-/** Every organization gateway for the current account, one per gateway. */
 export function useOrgModelGatewayList(): OrgModelGateway[] | undefined {
   const { account } = useCanopyCloudAccountState();
   const enforcedSettings = account?.enforcedSettings;
   const signedIn = account !== null && account !== undefined;
-  // Stable across renders, so composer memos keyed on it hold.
   return useMemo(
     () => (signedIn ? resolveOrgModelGatewayList(enforcedSettings) : undefined),
     [signedIn, enforcedSettings],
   );
 }
 
-/** Every switched-on Personal gateway for the current account. */
 export function usePersonalModelGatewayList(): OrgModelGateway[] {
   const { account } = useCanopyCloudAccountState();
   const device = useLocalModelGateway();
@@ -281,7 +207,6 @@ export function usePersonalModelGatewayList(): OrgModelGateway[] {
     localModelGatewayProjection(device?.gateway, device?.gatewayKind),
   ).personalModelGateway;
   const list =
-    // Only the account's own list: the device gateway is single.
     routed && account?.personalModelGateway === routed
       ? account.personalModelGateways
       : undefined;

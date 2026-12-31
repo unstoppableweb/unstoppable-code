@@ -42,7 +42,6 @@ function relocatedPath(
   return join(identity.destination, relative(identity.source, value));
 }
 
-/** Cold-only: no existence probe of a tab target, and no reads or writes in the predecessor. */
 export async function rewriteInternalRootFileTabs(
   identity: InternalRootIdentity,
   workingRoot: string,
@@ -138,12 +137,10 @@ export async function rewriteInternalRootFileTabs(
     ): boolean =>
       entry.kind === 'file' &&
       relocatedPath(entry.filePath, identity) !== undefined;
-    // A pending V2 transaction can leave mixed index revisions. Let the backend recover it.
     const pending = await statIfPresent(
       join(store.directory, 'metadata-journal.jsonl'),
     );
     if (!pending?.size) {
-      // Clean, repaired scopes stay write-free: even recovery/checkpointing is a write.
       const indexes = await store.indexes();
       if (
         !indexes.live.tabs.some(needs) &&
@@ -155,6 +152,7 @@ export async function rewriteInternalRootFileTabs(
       enableFormat4: true,
       format4Promotion: (): boolean => false,
       deltaJournal: {},
+      writerPrincipal: 'daemon',
     });
     try {
       await backend.transact(
@@ -182,7 +180,6 @@ export async function rewriteInternalRootFileTabs(
                 type: 'archive.upserted',
                 entry: {
                   ...entry,
-                  // An empty reduced view is not a transcript replacement.
                   tab: { ...entry.tab, filePath: path, messages: [] },
                 },
               });
@@ -332,7 +329,6 @@ export async function repairCompletedInternalRootFileTabs(options: {
         'recovery-required',
         'File-tab repair requires a completed migration, including secure relocation. Preserve both roots and resume the migration first.',
       );
-    // Do not use the retained predecessor as live membership for cold proof.
     await worker.proveCold({ ...identity, source: identity.destination });
     await worker.validateSecureResume(journal);
     return await rewriteInternalRootFileTabs(

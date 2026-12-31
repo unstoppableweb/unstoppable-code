@@ -26,80 +26,32 @@ import {
   type HarnessInstallStoreDisk,
 } from './harness-install-record-store';
 
-// ---------------------------------------------------------------------------
-// One Add for every harness, for plugins and skills (CAN-6816), portable since
-// CAN-9911: the core daemon checks each harness and is the one writer of
-// `plugin-harness-installs.json`. Electron main only reads the file (rows it
-// serves, the Claude session resolver) and sends every change as a
-// `core.catalog.plugin.*` instruction.
-//
-// Canopy keeps the install it always made: the plugin's Claude and Codex
-// installs, or the skill's folder. Every harness session loads plugins and
-// skills from that install when it starts, through its own adapter: Claude
-// Code takes the plugin folder (and, for a Codex-only plugin one Add
-// installed for it, the plugin's skills), Codex takes its native facet or
-// the projection of the Claude one, and Cursor, Copilot and OpenCode project
-// the facet a Cursor session reads. Canopy writes no harness config file.
-//
-// Installing for a harness checks the install that harness's session would
-// read, exactly as the session reads it, and records whether it loads
-// anything and what it leaves out. The record lives in its own file: the
-// plugin cache, its ids and its provider installs are never rewritten, and
-// older app versions keep using the install as before.
-// ---------------------------------------------------------------------------
-
-/** Every harness a record can hold, in record order. */
 const PLUGIN_HARNESSES = ITEM_INSTALL_HARNESSES;
 
-/** An installed plugin, as each harness's session finds it on disk. */
 export interface StagedPlugin {
   readonly kind: 'plugin';
-  /** The Claude facet's installed folder, or `null`. */
   readonly claudePath: string | null;
-  /** The native Codex facet's installed folder, or `null`. */
   readonly codexPath: string | null;
-  /** Confined, readable members for converted sessions, counted once per facet. */
   readonly memberCounts: Readonly<Record<'claude' | 'codex', number>>;
-  /** The user turned the Claude plugin's Codex compatibility off. */
   readonly codexCompatDisabled: boolean;
-  /** The facet a Cursor-family session reads, as the session picks it. */
   readonly cursorProvider: 'claude' | 'codex';
-  /** OpenCode runs a Claude plugin's command hooks. */
   readonly opencodeCommandHooks: number;
   readonly compatibility: HarnessCompatibility | undefined;
-  /**
-   * The hosts of the http MCP servers each installed facet bundles, read
-   * from the installed copy (CAN-6818), so a harness that already loads the
-   * publisher's server is said to.
-   */
   readonly mcpHosts?: Readonly<Record<'claude' | 'codex', readonly string[]>>;
 }
 
-/** An installed skill, as each harness's session finds it on disk. */
 export interface StagedSkill {
   readonly kind: 'skill';
-  /** The skill folder holding `SKILL.md`, or `null`. */
   readonly dir: string | null;
-  /** The canonical folder a Cursor-family session copies, or `null`. */
   readonly cursorDir: string | null;
 }
 
 export type StagedItem = StagedPlugin | StagedSkill;
 
-/**
- * Checks one harness against the install its session reads. Returns whether
- * the publisher's own version or a converted one loads; throws why nothing
- * loads.
- */
 export type ItemHarnessStager = (
   item: StagedItem,
 ) => 'native' | 'converted' | Promise<'native' | 'converted'>;
 
-/**
- * Why a harness's session loads nothing from an item, in the stagers' own
- * words. Only these reasons are saved; any other failure is saved as a
- * generic one, so a file system error never puts a local path in a record.
- */
 export class ItemHarnessStageRefusal extends Error {
   constructor(message: string) {
     super(message);
@@ -118,8 +70,6 @@ function refused(
 
 const MISSING_FILES = "This plugin's installed files are missing.";
 
-/* Claude converts only Codex skills and MCP servers. The Cursor family
- * also loads commands when projecting a Claude facet. */
 export function createItemHarnessStagers(): Record<
   HarnessCompatibilityHarness,
   ItemHarnessStager
@@ -156,8 +106,6 @@ export function createItemHarnessStagers(): Record<
           harness,
           `Nothing in it runs in ${ITEM_HARNESS_LABELS[harness]}.`,
         );
-      // The session projects the Claude or Codex facet; it never loads a
-      // publisher's Cursor or Copilot manifest, so this is always converted.
       return 'converted';
     };
   return {
@@ -192,14 +140,8 @@ const CURSOR_FAMILY: readonly HarnessCompatibilityHarness[] = [
   'opencode',
 ];
 
-// ---------------------------------------------------------------------------
-// Record store: `plugin-harness-installs.json`.
-// ---------------------------------------------------------------------------
-
-/** The record file's name under the data root. */
 export const PLUGIN_HARNESS_INSTALLS_FILE = 'plugin-harness-installs.json';
 
-/** A newer app wrote the record file; this one only reads around it. */
 export class ItemHarnessInstallsNewerError extends Error {
   constructor() {
     super('A newer version of the app saved these install records.');
@@ -212,7 +154,6 @@ export type ItemHarnessInstallStore =
 export type ItemHarnessInstallReader =
   HarnessInstallRecordReader<ItemHarnessInstalls>;
 
-/** The core daemon's writer over the record file (CAN-9911). */
 export function createItemHarnessInstallStore(
   filePath: () => string,
   disk: HarnessInstallStoreDisk,
@@ -226,7 +167,6 @@ export function createItemHarnessInstallStore(
   });
 }
 
-/** A reader of the record file, for a process that never writes it. */
 export function createItemHarnessInstallReader(
   filePath: () => string,
 ): ItemHarnessInstallReader {
@@ -237,14 +177,8 @@ export function createItemHarnessInstallReader(
   });
 }
 
-// ---------------------------------------------------------------------------
-// Generations: work that started before an uninstall never writes after it.
-// ---------------------------------------------------------------------------
-
-/** Uninstalls this writer has seen, per record key, and when the last was. */
 export interface ItemHarnessGenerations {
   uninstall(key: string): number;
-  /** When this writer last saw the item uninstalled, as an ISO timestamp. */
   lastUninstalledAt(key: string): string | undefined;
   noteUninstalled(key: string): void;
 }
@@ -265,10 +199,6 @@ export function createItemHarnessGenerations(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Install, retry, resync, serve.
-// ---------------------------------------------------------------------------
-
 export interface ItemHarnessInstallDeps {
   readonly store: ItemHarnessInstallStore;
   readonly generations: ItemHarnessGenerations;
@@ -277,42 +207,16 @@ export interface ItemHarnessInstallDeps {
   ) => Promise<StagedItem | undefined>;
   readonly stagers: Record<HarnessCompatibilityHarness, ItemHarnessStager>;
   readonly now: () => string;
-  /**
-   * The version and digest of the copy a harness's session reads (CAN-6817),
-   * kept with its installed state so a later change outside the app shows.
-   * `undefined` when the copy cannot be read; nothing is flagged then.
-   */
   readonly describeCopy?: (
     copy: HarnessCopy,
   ) => Promise<HarnessCopyFacts | undefined>;
-  /** The publisher's MCP server for a ChatGPT app (CAN-6818). */
   readonly standIns?: ItemStandInHooks;
 }
 
-/**
- * The harnesses a verified native copy serves for an item instead of the
- * item itself (`companionServedHarnesses`, CAN-9832 fix 2). They are recorded
- * `skipped` and never staged, so the plugin is not converted for a harness
- * its Add hands to the copy. Electron main reads the rule; empty for a skill.
- */
 export type CompanionServed = ReadonlySet<HarnessCompatibilityHarness>;
 
-/**
- * Where one Add and Try again hand a plugin to its ChatGPT app's stand-in
- * (CAN-6818, `./plugin-stand-in-links.ts`). Neither throws: the plugin's own
- * record is already written, and a stand-in that fails shows on the row.
- */
 export interface ItemStandInHooks {
-  /**
-   * Taken before an install or Try again's first step and handed back to
-   * the calls below, so an uninstall at any point after it cancels the
-   * stand-in work.
-   */
   readonly begin: (key: string) => number;
-  /**
-   * After a plugin's record is written. `candidate` is the one the request
-   * carried; without one, the plugin's earlier stand-in is used.
-   */
   readonly afterInstall: (
     key: string,
     record: ItemHarnessInstalls,
@@ -320,37 +224,22 @@ export interface ItemStandInHooks {
     candidate: PluginStandInCandidate | undefined,
     token: number,
   ) => Promise<void>;
-  /** After an item is uninstalled: its link goes too. */
   readonly forget: (key: string) => Promise<boolean>;
 }
 
-/** The folder one harness's session reads an item from (CAN-6817). */
 export interface HarnessCopy {
   readonly folder: string;
-  /** The facet a plugin folder is read as; `skill` for a skill folder. */
   readonly provider: 'claude' | 'codex' | 'skill';
 }
 
-/** What {@link ItemHarnessInstallDeps.describeCopy} reads from a copy. */
 export interface HarnessCopyFacts {
   readonly version?: string;
   readonly fingerprint: string;
 }
 
-/**
- * The copy one harness's session reads, as the stagers pick it: a skill's
- * folder (the canonical one for the Cursor family), a plugin's native facet
- * first, otherwise the facet it converts, and for the Cursor family the facet
- * its session projects. `null` when that copy is not on disk.
- */
 export function harnessCopy(
   item: StagedItem,
   harness: HarnessCompatibilityHarness,
-  /**
-   * The copy a recorded state read: Claude Code and Codex read their own
-   * facet when `native` and the other one when `converted`, with no
-   * fallback, so a removed copy reads as removed.
-   */
   via?: 'native' | 'converted',
 ): HarnessCopy | null {
   const cursorFamily = CURSOR_FAMILY.includes(harness);
@@ -370,7 +259,6 @@ export function harnessCopy(
   return facet(own) ?? facet(other);
 }
 
-/** A refusal the writer states to the caller as it is (no internal detail). */
 export class ItemHarnessInstallRefusal extends Error {
   constructor(message: string) {
     super(message);
@@ -391,7 +279,6 @@ function compatibilityOf(item: StagedItem): HarnessCompatibility | undefined {
   return item.kind === 'plugin' ? item.compatibility : undefined;
 }
 
-/** Why a harness a native copy serves is not staged (`companionServed`). */
 function servedByCompanion(
   harness: HarnessCompatibilityHarness,
   now: string,
@@ -405,7 +292,6 @@ function servedByCompanion(
 
 const NO_HARNESSES: CompanionServed = new Set();
 
-/** A plugin's served harnesses; nothing for a skill. */
 function servedFor(
   item: HarnessInstallItemRef,
   served: CompanionServed | undefined,
@@ -417,10 +303,8 @@ async function stage(
   deps: ItemHarnessInstallDeps,
   harness: HarnessCompatibilityHarness,
   item: StagedItem,
-  /** Harnesses a native copy serves instead (`companionServed`). */
   served: CompanionServed,
 ): Promise<ItemHarnessInstallState> {
-  // The one place the rule holds: a harness a copy serves is never converted.
   if (served.has(harness)) return servedByCompanion(harness, deps.now());
   const plan = itemHarnessInstallPlan(compatibilityOf(item), harness);
   if (plan?.action === 'skip')
@@ -432,7 +316,6 @@ async function stage(
     const facts = copy === null ? undefined : await deps.describeCopy?.(copy);
     return {
       status: 'installed',
-      // The stager knows which install the session reads.
       via,
       ...(leftOut.length > 0 ? { leftOut } : {}),
       ...(facts?.version !== undefined ? { version: facts.version } : {}),
@@ -462,28 +345,13 @@ async function requireItem(
   return staged;
 }
 
-/**
- * Checks an installed plugin or skill against each set-up harness, one at a
- * time, then commits the record: installed (native or converted, with what
- * is left out), skipped with why when nothing useful loads, or failed with
- * why. No harness to record writes nothing. `request.harnesses` and
- * `request.pendingHarnesses` already hold what Electron main confirmed itself
- * (CAN-6815): the set-up checks probe harnesses only main reaches.
- */
 export async function installItemForHarnesses(
   deps: ItemHarnessInstallDeps,
   request: InstallItemForHarnessesRequest,
   companionServed?: CompanionServed,
-  /**
-   * When the caller's Add began, before work of its own (main's set-up
-   * checks): an uninstall this writer saw at or after it wins too. Never
-   * later than now.
-   */
   callerStartedAt?: string,
 ): Promise<ItemHarnessInstalls | null> {
   const key = harnessInstallItemKey(request.item);
-  // Checked again when the record is written: an uninstall while the
-  // harnesses are checked discards this Add rather than recreating it.
   const generation = deps.generations.uninstall(key);
   const standInToken = deps.standIns?.begin(key) ?? 0;
   const now0 = deps.now();
@@ -501,9 +369,6 @@ export async function installItemForHarnesses(
   };
   const staged = await requireItem(deps, request.item);
   const setUp = new Set(request.harnesses.filter(isItemInstallHarness));
-  // Catching up checks only harnesses the record has no state for: a
-  // recorded one (for example a copy flagged as changed outside the app)
-  // is neither checked again nor rewritten (CAN-6817).
   const recorded =
     request.mode === 'catch-up' ? (await deps.store.read())[key] : undefined;
   const absent = (harness: HarnessCompatibilityHarness): boolean =>
@@ -511,9 +376,6 @@ export async function installItemForHarnesses(
   const targets = PLUGIN_HARNESSES.filter(
     (harness) => setUp.has(harness) && absent(harness),
   );
-  // A harness whose setup check never answered is recorded as failed, not
-  // dropped, so its row offers Try again once it is ready. One that cannot
-  // load the item is skipped either way.
   const pending = PLUGIN_HARNESSES.filter(
     (harness) =>
       !setUp.has(harness) &&
@@ -540,19 +402,12 @@ export async function installItemForHarnesses(
           };
   }
   const now = deps.now();
-  // Merged into the latest record in one store step, so a concurrent Add or
-  // Try again for the same item keeps its own harnesses.
   let uninstalled = false;
   const record = await deps.store.update(key, (existing) => {
     if (uninstalledSince()) {
       uninstalled = true;
       return existing;
     }
-    // A new Add keeps only what changed after it started (a concurrent Add
-    // or Try again); anything older, such as a record a failed uninstall
-    // left behind, is replaced. Catching up a newly set-up harness only adds
-    // harnesses the latest record has no state for: a recorded state, such
-    // as one whose copy was removed outside the app, is never rewritten.
     const catchUp = request.mode === 'catch-up';
     const kept = catchUp ? existing : keepChangedSince(existing, startedAt);
     const added = catchUp
@@ -561,8 +416,6 @@ export async function installItemForHarnesses(
     return {
       version: ITEM_HARNESS_INSTALLS_VERSION,
       harnesses: { ...kept?.harnesses, ...added },
-      // Companion copies stay linked until an Add links new ones, so an
-      // uninstall still takes them along.
       ...(existing?.companions !== undefined
         ? { companions: existing.companions }
         : {}),
@@ -582,7 +435,6 @@ export async function installItemForHarnesses(
   return record;
 }
 
-/** The states in `fresh` for harnesses `recorded` has no state for. */
 function onlyAbsent<S>(
   fresh: Readonly<Partial<Record<HarnessCompatibilityHarness, S>>>,
   recorded:
@@ -598,7 +450,6 @@ function onlyAbsent<S>(
   return absent;
 }
 
-/** A record's harness states written at or after `since`, or `undefined`. */
 function keepChangedSince(
   record: ItemHarnessInstalls | undefined,
   since: string,
@@ -617,25 +468,12 @@ function keepChangedSince(
     : { ...record, harnesses };
 }
 
-/** What a sync after an update did for one item (CAN-6817). */
 export type ItemHarnessResyncOutcome =
   | { readonly kind: 'synced'; readonly record: ItemHarnessInstalls }
-  /** No record: the item was never installed for every harness. */
   | { readonly kind: 'no-record' }
-  /** The item is not on disk; its record is left as it is. */
   | { readonly kind: 'not-installed' }
-  /** It was uninstalled while the harnesses were checked. */
   | { readonly kind: 'uninstalled' };
 
-/**
- * After an item updates (CAN-6817): checks every harness its record lists
- * against the new version, the way one Add did, and records each result,
- * with the version and digest of the copy each one reads, so every harness
- * ends on the version now installed. Harnesses the record does not list are
- * left out; a harness changed by an Add or Try again while this ran keeps
- * that newer state. One record write at the end: quitting midway leaves the
- * old record, and the row then shows the change with Try again.
- */
 export async function resyncItemHarnessInstalls(
   deps: ItemHarnessInstallDeps,
   item: HarnessInstallItemRef,
@@ -647,8 +485,6 @@ export async function resyncItemHarnessInstalls(
   const startedAt = deps.now();
   const existing = (await deps.store.read())[key];
   if (existing === undefined) return { kind: 'no-record' };
-  // Not on disk right now (mid-update, or removed): unknown, not uninstalled,
-  // so the record stays as it is.
   const staged = await deps.loadItem(item);
   if (staged === undefined) return { kind: 'not-installed' };
   const fresh: Partial<
@@ -658,8 +494,6 @@ export async function resyncItemHarnessInstalls(
   for (const harness of PLUGIN_HARNESSES) {
     const state = existing.harnesses[harness];
     if (state === undefined) continue;
-    // A recorded copy removed outside the app keeps its state, so the row
-    // keeps offering its repair instead of the other copy taking its place.
     if (
       state.status === 'installed' &&
       harnessCopy(staged, harness, state.via) === null
@@ -682,16 +516,12 @@ export async function resyncItemHarnessInstalls(
       const state = fresh[harness];
       const current = latest.harnesses[harness];
       if (state === undefined) continue;
-      // Changed while this ran: the newer state wins.
       if (current !== undefined && current.updatedAt > startedAt) continue;
       harnesses[harness] = state;
     }
     return { ...latest, harnesses, updatedAt: now };
   });
   if (gone || record === undefined) return { kind: 'uninstalled' };
-  // The new version may no longer bundle the publisher's server (or may
-  // start to): each harness's stand-in route is worked out again from the
-  // synced record, with the plugin's stored candidate (CAN-6818).
   if (staged.kind === 'plugin')
     await deps.standIns?.afterInstall(
       key,
@@ -703,20 +533,11 @@ export async function resyncItemHarnessInstalls(
   return { kind: 'synced', record };
 }
 
-/** Why a harness's copy shows as changed outside the app. */
 const OUTSIDE_CHANGE_REASONS: Record<'changed' | 'removed', string> = {
   changed: 'Its files changed outside the app.',
   removed: 'Its files were removed outside the app.',
 };
 
-/**
- * The record a row is served (CAN-6817): each installed harness whose copy
- * was removed, or whose digest no longer matches the one recorded, is served
- * as failed with `outsideChange`, so the row warns and its Try again
- * repairs it. Never saved. A state without a digest (an older app's) and a
- * copy that cannot be read are served as recorded: unknown is not changed.
- * `staged` `undefined` means the item could not be read; nothing is flagged.
- */
 export async function servedItemHarnessInstalls(
   record: ItemHarnessInstalls,
   staged: StagedItem | undefined,
@@ -749,11 +570,6 @@ export async function servedItemHarnessInstalls(
   return changed ? { ...record, harnesses } : record;
 }
 
-/**
- * Whether Try again must put the recorded copy back before it checks again
- * (CAN-6817): the copy the recorded state read (native or converted, no
- * fallback) is not on disk, or the item is not.
- */
 export function retryNeedsRestore(
   record: ItemHarnessInstalls | undefined,
   harness: HarnessCompatibilityHarness,
@@ -765,17 +581,10 @@ export function retryNeedsRestore(
   return staged === undefined || harnessCopy(staged, harness, via) === null;
 }
 
-/**
- * Checks one harness of an earlier install again and records the result.
- * Putting back a copy removed outside the app (a fetch of the plugin's
- * source, which only the person at this desktop starts) is Electron main's,
- * before it sends Try again: this never fetches anything.
- */
 export async function retryItemHarnessInstall(
   deps: ItemHarnessInstallDeps,
   request: RetryItemHarnessInstallRequest,
   companionServed?: CompanionServed,
-  /** When the caller's Try again began, before its repair: a later uninstall wins. */
   callerStartedAt?: string,
 ): Promise<ItemHarnessInstalls> {
   if (!isItemInstallHarness(request.harness))
@@ -801,10 +610,6 @@ export async function retryItemHarnessInstall(
   const recordedVia =
     recorded?.status === 'installed' ? recorded.via : undefined;
   const staged = await requireItem(deps, request.item);
-  // Still missing: the recorded state stays as it is (the row keeps showing
-  // the removed copy, and the next Try again restores the same copy) rather
-  // than recording the other copy in its place, which would quietly trade
-  // the publisher's own version for a converted one.
   if (
     recordedVia !== undefined &&
     harnessCopy(staged, request.harness, recordedVia) === null
@@ -819,8 +624,6 @@ export async function retryItemHarnessInstall(
     servedFor(request.item, companionServed),
   );
   const now = deps.now();
-  // Only the retried harness changes, merged into the latest record, so a
-  // concurrent retry of another harness is never undone.
   let removed = false;
   const record = await deps.store.update(key, (latest) => {
     if (
@@ -840,8 +643,6 @@ export async function retryItemHarnessInstall(
     throw new ItemHarnessInstallRefusal(
       'This plugin or skill was uninstalled.',
     );
-  // The publisher's MCP server standing in for its ChatGPT app is checked
-  // again with it (CAN-6818).
   if (staged.kind === 'plugin' && state.status !== 'failed')
     await deps.standIns?.afterInstall(
       key,
@@ -853,16 +654,6 @@ export async function retryItemHarnessInstall(
   return record;
 }
 
-// ---------------------------------------------------------------------------
-// Companion links and uninstalls (CAN-9832), the record writes Electron
-// main's provider effects (installing and uninstalling copies) end with.
-// ---------------------------------------------------------------------------
-
-/**
- * Keeps the record's links `keep` accepts. A record that then has no harness
- * and no link says nothing, so it goes. Recomputed from the current record,
- * so a repeat is harmless. `itemUninstalled` empties its harnesses too.
- */
 function settleLinks(
   store: ItemHarnessInstallStore,
   recordKey: string,
@@ -885,10 +676,6 @@ function settleLinks(
   });
 }
 
-/**
- * A plugin added on its own (or uninstalled) is no item's copy: every other
- * record that links it lets go of it. Resolves how many records changed.
- */
 export async function releaseItemCompanionLinks(
   store: ItemHarnessInstallStore,
   item: HarnessInstallItemRef,
@@ -909,20 +696,10 @@ export async function releaseItemCompanionLinks(
   return released;
 }
 
-/**
- * Links the native copies one Add installed on the item's record, joined to
- * the ones an earlier Add linked, so adding one harness's copy later never
- * drops another's. Nothing is linked to an item with no record, or to one
- * whose record has no harness (an uninstalled item's leftover links).
- */
 export async function linkItemCompanions(
   store: ItemHarnessInstallStore,
   item: Extract<HarnessInstallItemRef, { kind: 'plugin' }>,
   companions: readonly ItemHarnessCompanion[],
-  /**
-   * The Add's start and this writer's marks: an item uninstalled at or after
-   * it links nothing, so a stale Add's copies never land on a newer install.
-   */
   guard?: {
     readonly generations: ItemHarnessGenerations;
     readonly startedAt: string;
@@ -963,16 +740,6 @@ export async function linkItemCompanions(
   return linked ? record : undefined;
 }
 
-/**
- * Ends an item's uninstall (CAN-6817, CAN-9832): checks still running for it
- * discard their results, its stand-in link goes, a plugin stops being any
- * other item's copy, and its record goes, unless it must keep links (`keep`:
- * copies that could not be removed, or `'all'` when Electron main could not
- * read the links). Then the record keeps only those links and no harness, so
- * each copy's own uninstall or a new Add of the item can still settle it. A
- * partial failure must retain the recovery receipt. Retry every step even
- * after the primary record is gone. Never discard intentionally kept links.
- */
 export async function forgetItemHarnessInstalls(
   deps: Required<
     Pick<ItemHarnessInstallDeps, 'store' | 'generations' | 'standIns'>
@@ -1006,11 +773,6 @@ export async function forgetItemHarnessInstalls(
   return settled && linksRemoved;
 }
 
-// ---------------------------------------------------------------------------
-// Serving: read-only helpers both the writer and Electron main use.
-// ---------------------------------------------------------------------------
-
-/** Whether a record lists this harness as installed. */
 export function itemInstalledFor(
   record: ItemHarnessInstalls | undefined,
   harness: HarnessCompatibilityHarness,
@@ -1018,10 +780,6 @@ export function itemInstalledFor(
   return record?.harnesses[harness]?.status === 'installed';
 }
 
-/**
- * Adds each plugin's record to the rows served to a window. Never written
- * into the plugin cache: the result is a fresh copy.
- */
 export function withPluginHarnessInstalls<
   T extends { marketplaces: MarketplaceInfo[] },
 >(cache: T, records: Readonly<Record<string, ItemHarnessInstalls>>): T {

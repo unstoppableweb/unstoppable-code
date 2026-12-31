@@ -11,16 +11,6 @@ import { destructiveFailureCode } from '../lib/destructive-failure-context';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import type { DaemonPipelineOwnerAnswer } from '../pipelines/daemon-pipeline-owner';
 
-/*
- * Electron main's answer to core-daemon's live-state requests (CAN-9912 D3-2,
- * CAN-10006), raised in the owner scope `core:w5`. Main owns a worktree's
- * browser tasks, agent sessions, terminals, pipelines and app-advisor
- * watchers, so it fences, drains, releases and commits them for the daemon.
- * A request's `holderId` names one fence holder (CAN-4989) that lives until
- * the daemon ends it or its owner session ends.
- */
-
-/** The most holders the daemon may keep open at once. */
 export const LIVE_STATE_HOLDERS_MAX = 64;
 
 type LiveStatePort = Pick<
@@ -46,7 +36,6 @@ export interface LiveStateOwnerResponder {
   answer(
     envelope: Pick<WorkerPipelineHostRequest, 'request'>,
   ): Promise<DaemonPipelineOwnerAnswer>;
-  /** The owner session ended: every holder ends and lifts its fences. */
   releaseAll(): void;
   holderCount(): number;
 }
@@ -87,15 +76,12 @@ export function createLiveStateOwnerResponder(
         },
       };
       if (worktree === null) {
-        // Ending the holder lifts its own fences; an unknown one already ended.
         holders.get(holderId)?.release();
         holders.delete(holderId);
         return done;
       }
       let holder = holders.get(holderId);
       if (!holder) {
-        // Only a fence starts a holder: a drain, release or commit for one
-        // main no longer holds would act outside the fence it relies on.
         if (step !== 'fence')
           return failure(`w5.liveState.${step}: holder-unknown`);
         if (holders.size >= LIVE_STATE_HOLDERS_MAX)
@@ -119,7 +105,6 @@ export function createLiveStateOwnerResponder(
                 : resolved.commitWorktreeFence(target),
         );
       } catch (error) {
-        // Only the failure's code leaves main: a message can name a path.
         const code = destructiveFailureCode(error);
         logMainProcessWarn('Live-state request failed', { step, code });
         return failure(`w5.liveState.${step}: ${code}`);
@@ -136,11 +121,6 @@ export function createLiveStateOwnerResponder(
 
 let registered: LiveStateOwnerResponder | null = null;
 
-/**
- * Registers main's answer to the daemon's `core:w5` live-state requests over
- * today's fences and drains; idempotent. Loaded on first use: the drain
- * reaches every live-state owner.
- */
 export async function registerDaemonLiveStateOwnerHandler(): Promise<void> {
   if (registered) return;
   const responder = createLiveStateOwnerResponder(async () => {

@@ -1,17 +1,12 @@
-/** Native OpenCode reports; no account quota or billed spend is inferred. */
 export interface OpenCodeReportedUsage {
-  /** Sum of new assistant calls in the latest turn, excluding resumed history. */
   turn?: {
-    /** Uncached input; cache reads and writes are separate. */
     inputTokens: number;
-    /** Output excluding reasoning, which is shown separately. */
     outputTokens: number;
     reasoningTokens: number;
     cacheReadTokens: number;
     cacheWriteTokens: number;
     estimatedCostUsd?: number;
   };
-  /** Latest runtime-reported context, independent of summed turn counters. */
   context?: { usedTokens: number; maxTokens: number };
 }
 
@@ -22,7 +17,6 @@ function counter(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-/** Shared validation for transcript replay and portable chat projections. */
 export function parseOpenCodeReportedUsage(
   value: unknown,
 ): OpenCodeReportedUsage | undefined {

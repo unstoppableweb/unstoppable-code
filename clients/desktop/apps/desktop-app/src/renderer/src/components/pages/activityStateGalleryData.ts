@@ -79,7 +79,6 @@ export interface ActivityGalleryState {
   readonly subtitle?: string;
   readonly action?: ActivityGalleryAction;
   readonly actionLabel?: string;
-  /** State selected when the primary card action is invoked. */
   readonly actionTargetStateId?: string;
   readonly tone?: ActivityGalleryTone;
   readonly defaultCollapsed?: boolean;

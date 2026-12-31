@@ -32,8 +32,6 @@ import {
   applyCompositionSourceRecordTo,
   applyCompositionSourceUndoTo,
   applyTemporaryCompositionManifestTo,
-  applyPipelineResultsSeenTo,
-  applySharedContainerForkStartPageTo,
   applyWorkspaceIndexDecisionTo,
   CompositionRecordRefusedError,
   removesCompositionRow,
@@ -45,8 +43,6 @@ import type {
   CompositionSourceRecordDecision,
   CompositionSourceRecorded,
   CompositionSourceRecordOutcome,
-  PipelineResultsSeenDecision,
-  PipelineResultsSeenOutcome,
   WorkspaceIndexDecision,
   WorkspaceIndexRemovalDecision,
   WorkspaceManifestDecision,
@@ -58,16 +54,6 @@ import type {
   WorktreeListUpdateOutcome,
 } from './worktree-record-decisions';
 
-// The list update and removal, manifest and index members of
-// `W5RecordDecisionPort` (W6d1), applied like the row and list members in
-// `worktree-record-decision-port.ts`; the repositories keep their refusal
-// diagnostics and admission. Kept apart so that module's importers do not
-// load the sidebar index writers' dependencies.
-
-/**
- * Applies one guarded list update under the list lock (X1). Recording kinds
- * report what the last pass that wrote read and wrote.
- */
 export async function applyWorktreeListUpdate(
   workspaceId: string,
   decision: CompositionJoinRecordDecision,
@@ -81,24 +67,18 @@ export async function applyWorktreeListUpdate(
 ): Promise<CompositionSourceRecordOutcome>;
 export async function applyWorktreeListUpdate(
   workspaceId: string,
-  decision: PipelineResultsSeenDecision,
-  preconditions: WorktreeListPreconditions,
-): Promise<PipelineResultsSeenOutcome>;
-export async function applyWorktreeListUpdate(
-  workspaceId: string,
   decision: WorktreeListUpdateDecision,
   preconditions: WorktreeListPreconditions,
   sandboxAdmission?: WorktreeSandboxAdmission,
 ): Promise<WorktreeListUpdateOutcome>;
 export async function applyWorktreeListUpdate(
   workspaceId: string,
-  decision: WorktreeListUpdateDecision | PipelineResultsSeenDecision,
+  decision: WorktreeListUpdateDecision,
   preconditions: WorktreeListPreconditions,
   sandboxAdmission?: WorktreeSandboxAdmission,
 ): Promise<
   | CompositionJoinRecordOutcome
   | CompositionSourceRecordOutcome
-  | PipelineResultsSeenOutcome
   | WorktreeListUpdateOutcome
 > {
   switch (decision.kind) {
@@ -123,20 +103,6 @@ export async function applyWorktreeListUpdate(
           preconditions,
         ),
       };
-    case 'pipelineResults.markSeen': {
-      // W5c2: only a pass that found the incarnation reports what it saw.
-      let newlySeen: string[] = [];
-      const worktrees = await updateWorkspaceWorktrees(
-        workspaceId,
-        (rows) => {
-          const pass = applyPipelineResultsSeenTo(rows, decision);
-          if (pass.newlySeen) newlySeen = pass.newlySeen;
-          return pass.worktrees;
-        },
-        preconditions,
-      );
-      return { worktrees, newlySeen };
-    }
     case 'composition.join.record': {
       let recorded: CompositionJoinRecorded | undefined;
       const worktrees = await updateWorkspaceWorktrees(
@@ -196,8 +162,6 @@ export async function applyWorktreeListUpdate(
         ),
       };
     case 'composition.temporary.create':
-      // The manifest is read and written under the list lock, so a list that
-      // appears meanwhile refuses the create before any manifest exists.
       return {
         worktrees: await updateWorkspaceWorktrees(
           workspaceId,
@@ -224,10 +188,6 @@ export async function applyWorktreeListUpdate(
   }
 }
 
-/**
- * Applies one guarded removal under the list lock (X2). It tombstones what it
- * removes, never notifies the Portal itself, and reports the ids it read.
- */
 export async function applyWorktreeListRemoval(
   workspaceId: string,
   decision: WorktreeListRemovalDecision,
@@ -254,11 +214,6 @@ export async function applyWorktreeListRemoval(
   return { rows, order };
 }
 
-/**
- * Applies one manifest decision in the manifest queue (X3). An unreadable
- * manifest is refused, with its diagnostic, before the decision applies; the
- * written manifest keeps the ownership on disk.
- */
 export async function applyWorkspaceManifestDecision(
   workspaceId: string,
   decision: WorkspaceManifestDecision,
@@ -292,16 +247,6 @@ export async function applyWorkspaceManifestDecision(
         { shouldWrite: Boolean },
       );
       return;
-    case 'sharedContainer.fork.start-page':
-      await updateWorkspaceConfig(workspaceId, (config, read) =>
-        applySharedContainerForkStartPageTo(
-          workspaceId,
-          config,
-          read.authority,
-          decision,
-        ),
-      );
-      return;
     case 'composition.repositories.undo':
       await updateWorkspaceConfig(
         workspaceId,
@@ -326,8 +271,6 @@ export async function applyWorkspaceManifestDecision(
       );
       return;
     case 'composition.promote':
-      // The index entry is renamed under the manifest queue, after the
-      // manifest's checks and before its change.
       await updateWorkspaceConfig(workspaceId, async (config, read) => {
         admitCompositionPromotion(workspaceId, config, read.authority);
         try {
@@ -346,11 +289,6 @@ export async function applyWorkspaceManifestDecision(
   }
 }
 
-/**
- * Applies one index update (X4) through the index repository, which admits
- * the index storage, refuses and reports a write over an unreadable index,
- * and schedules the Portal sync after its commit.
- */
 export async function applyWorkspaceIndexDecision(
   decision: WorkspaceIndexDecision,
 ): Promise<void> {
@@ -367,25 +305,18 @@ export async function applyWorkspaceIndexDecision(
   );
 }
 
-/**
- * Applies one targeted index entry removal (X4) through the index entry
- * writer, with its post-commit type registry, remembered sidebar ids and
- * Portal notification. Returns whether the entry was there.
- */
 export async function applyWorkspaceIndexRemoval(
   workspaceId: string,
   decision: WorkspaceIndexRemovalDecision,
 ): Promise<boolean> {
   switch (decision.kind) {
     case 'split.created-workspace.cleanup':
-    case 'sharedContainer.fork.hide':
     case 'composition.destination.cleanup':
     case 'workspace.delete.index':
       return removeWorkspaceIndexEntry(workspaceId);
   }
 }
 
-/** Commits both record removals as one W5 decision. */
 export async function applyWorkspaceRecordsRemoval(
   workspaceId: string,
   decision: {

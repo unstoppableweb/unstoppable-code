@@ -5,16 +5,6 @@ import type {
 } from '@canopy/execution-engine/types/pipeline';
 import { summaryFromState } from '@/stores/pipelineRunsStore';
 
-/**
- * Every retained pipeline execution, for the Workflows Runs feed and the
- * Library's Last run (CAN-3981). It sits beside the scoped `summaries` in
- * `pipelineRunsStore`, which follows the selected worktree and is left
- * untouched.
- *
- * Executions are keyed by id. An event patches its one entry in place and
- * keeps the list order; only a new execution changes the list's length, and
- * it is put first. Consumers sort their own rows, so nothing here re-sorts.
- */
 export interface ExecutionFeedState {
   readonly executions: readonly ExecutionSummary[];
   readonly loaded: boolean;
@@ -22,7 +12,6 @@ export interface ExecutionFeedState {
   readonly error: string | null;
   load: () => Promise<void>;
   applyEvent: (event: ExecutionEvent) => void;
-  /** Reflects a hide or unhide the user just made on one run. */
   setHidden: (executionId: string, hidden: boolean) => void;
 }
 
@@ -44,10 +33,6 @@ function sameSummary(a: ExecutionSummary, b: ExecutionSummary): boolean {
   );
 }
 
-/**
- * Patches one execution into the list. Returns the same array when nothing
- * the feed shows changed, so subscribers do not re-render for step output.
- */
 export function patchExecution(
   executions: readonly ExecutionSummary[],
   next: ExecutionSummary,
@@ -62,7 +47,6 @@ export function patchExecution(
 }
 
 let loadInFlight: Promise<void> | null = null;
-// Ids an event patched while a load is in flight; `null` between loads.
 let patchedDuringLoad: Set<string> | null = null;
 
 export const useExecutionFeedStore = create<ExecutionFeedState>((set, get) => ({
@@ -87,9 +71,6 @@ export const useExecutionFeedStore = create<ExecutionFeedState>((set, get) => ({
           return;
         }
         const listed = result.data;
-        // Events that arrived while the list was loading are newer than it.
-        // Anything else still held is from before the load, such as a visit
-        // that ended while a run was in progress, and the listing replaces it.
         const live = new Map(
           get()
             .executions.filter((entry) => patched.has(entry.id))
@@ -141,10 +122,6 @@ export const useExecutionFeedStore = create<ExecutionFeedState>((set, get) => ({
 let retainCount = 0;
 let releaseBridge: (() => void) | null = null;
 
-/**
- * Loads the feed and keeps it current while at least one surface holds it.
- * Ref-counted, so the Runs and Library tabs share one subscription.
- */
 export function retainExecutionFeed(): () => void {
   retainCount += 1;
   if (retainCount === 1) {

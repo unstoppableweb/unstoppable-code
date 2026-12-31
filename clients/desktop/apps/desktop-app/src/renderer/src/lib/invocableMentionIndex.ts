@@ -10,19 +10,7 @@ export interface InvocableMentionIndex {
   targets: InvocableMentionTarget[];
   aliases: Map<string, InvocableMentionTarget>;
   sortedAliases: string[];
-  /**
-   * Single compiled matcher for all aliases. Replaces the previous explicit
-   * textLength-by-aliasCount character walk with the JS regex engine's compiled
-   * alternation. `null` when there are no aliases (callers guard on
-   * `aliases.size === 0`).
-   */
   matcher: RegExp | null;
-  /**
-   * Candidate marker characters where every alias in this index contains at
-   * least one member of the list. When present, text without a syntactically
-   * viable marker cannot contain a mention, so streaming prose can bypass the
-   * large compiled matcher entirely.
-   */
   requiredMarkerCharacters: string[] | null;
 }
 
@@ -70,20 +58,12 @@ function aliasesForEntry(entry: InvocableInventoryEntry): string[] {
   });
 }
 
-// Characters that count as part of a token. Mentions only match on token
-// boundaries, not inside larger identifiers.
 const TOKEN_CHAR_CLASS = '[A-Za-z0-9_$:./-]';
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/**
- * Compile all aliases into one global, case-sensitive regex. `sortedAliases` is
- * longest-first, so the alternation prefers the longest alias matching at a
- * given position, mirroring the previous longest-match loop. Lookarounds
- * enforce the same token boundaries as the old `matchesAt` check.
- */
 function buildMentionMatcher(sortedAliases: readonly string[]): RegExp | null {
   if (sortedAliases.length === 0) return null;
   const pattern = sortedAliases.map(escapeRegExp).join('|');
@@ -179,11 +159,6 @@ const indexByEntries = new WeakMap<
   InvocableMentionIndex
 >();
 
-/**
- * The index for one inventory list, built once per list. Every transcript reads
- * the same cached list, so a chat that mounts (a chat or worktree switch) reuses
- * the index instead of sorting and compiling it again.
- */
 export function invocableMentionIndexFor(
   entries: readonly InvocableInventoryEntry[],
 ): InvocableMentionIndex {
@@ -194,13 +169,6 @@ export function invocableMentionIndexFor(
   return built;
 }
 
-/**
- * Resolves a bare skill or command name (as a `Skill` tool call reports it)
- * to its inventory target: the supplied alias first, then `/name`, then
- * `$name`. Each lookup uses the index's established alias precedence, so an
- * ambiguous name resolves the same way a typed mention does. Returns `null`
- * rather than guessing when the index does not know the name.
- */
 export function findInvocableMentionTarget(
   index: InvocableMentionIndex | null | undefined,
   name: string,
@@ -216,11 +184,6 @@ export function findInvocableMentionTarget(
   );
 }
 
-// Per-index memo of split results keyed by the source text. The markdown
-// renderer decorates the same text repeatedly (once per markdown element and on
-// every re-render, including the inventory-changed cascade), so caching keeps
-// those repeats O(1). Keyed by index identity via a WeakMap, so replacing the
-// index (entries changed) drops the stale cache for GC.
 const splitCache = new WeakMap<
   InvocableMentionIndex,
   Map<string, InvocableMentionPiece[]>
@@ -273,8 +236,6 @@ export function splitTextByInvocableMentions(
       pieces.push({ type: 'text', text: alias });
     }
     lastIndex = match.index + alias.length;
-    // Defensive guard against a zero-length match stalling the loop; aliases are
-    // always non-empty, so this should never trigger.
     if (matcher.lastIndex === match.index) {
       matcher.lastIndex += 1;
     }

@@ -14,7 +14,6 @@ import type { PipelineReadPort } from './port';
 
 const PIPELINE_UNREADABLE = 'The selected workflow could not be read.';
 
-/** Maps a project row's `type` to a session target kind; unknown → undefined. */
 export function projectTypeToSessionTargetKind(
   type: unknown,
 ): AutomationSessionTargetKind | undefined {
@@ -23,16 +22,10 @@ export function projectTypeToSessionTargetKind(
     : undefined;
 }
 
-/**
- * Resolve the kind of project a local session prompt is bound to. Missing or
- * unreadable projects return `undefined` so the share builder blocks with
- * `session_target_unresolved` instead of guessing a destination.
- */
 export async function resolveSessionTargetKind(
   port: PipelineReadPort,
   action: Extract<AutomationAction, { type: 'worktree_session_prompt' }>,
 ): Promise<AutomationSessionTargetKind | undefined> {
-  // Default Bot only: this workflow target kind has no Bot ID field.
   if (action.workspaceId === APP_ADVISOR_PROJECT_ID) return 'app_advisor';
   if (action.workspaceId === STANDALONE_CHAT_PROJECT_ID) return 'cowork';
   try {
@@ -55,7 +48,6 @@ function errorResolution(
   };
 }
 
-/** Parse raw pipeline YAML into a resolution; parse failures are errors. */
 export function pipelineResolutionFromRaw(
   rawPipeline: string,
 ): AutomationPipelineResolution {
@@ -66,10 +58,6 @@ export function pipelineResolutionFromRaw(
   }
 }
 
-/**
- * Read the scopes of the pipeline a local automation runs. Missing or
- * unreadable definitions are errors, never evidence of compatibility.
- */
 export async function resolveAutomationPipelineScopes(
   port: PipelineReadPort,
   action: Extract<AutomationAction, { type: 'worktree_pipeline' }>,

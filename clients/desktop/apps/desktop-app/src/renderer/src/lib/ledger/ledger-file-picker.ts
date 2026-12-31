@@ -7,15 +7,8 @@ import {
   withRetainedFileIndex,
 } from '@/stores/fileListStore';
 
-/** A scope's file index is reused this long before it is read again. */
 const INDEX_REUSE_MS = 30_000;
 
-/**
- * Files for a Ledger entry's references, from the scope's file index (the one
- * file search and mentions use). A pick is a root ID and a path relative to
- * that root; nothing is read from the file. A scope without an index, such as
- * one whose files could not be listed, finds nothing.
- */
 export const DESKTOP_LEDGER_FILE_PICKER: LedgerFilePicker = {
   searchFiles: async (
     scope,

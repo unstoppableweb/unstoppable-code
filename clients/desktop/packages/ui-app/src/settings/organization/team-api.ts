@@ -57,49 +57,13 @@ import type {
 import { SettingsOperationError } from '@canopy/protocol/settings/errors';
 import type { BotMode } from '@canopy/protocol/bots/bot-mode';
 
-/**
- * Organization settings data helpers. Each helper names a fixed
- * `SETTINGS_OPERATIONS` entry and runs it through the host's settings client
- * (`client.read` / `client.write`), which validates input before sending and
- * the response before resolving. Failures are rethrown as a
- * {@link TeamApiError} carrying the HTTP status and structured `code`; the
- * route's `{ error }` text rides along as `serverDetail` for logs only.
- * Callers pick their copy from `settings/errors` (status and code), never
- * from the server's text.
- *
- * Every mutation route returns the full {@link OrganizationDetail}, so callers
- * replace their local detail state from the resolved value rather than patching
- * it field-by-field.
- *
- * Financial calls (seat and plan-change quotes, subscription mutation, setup
- * intents, card mutation, credit top-ups, automatic top-up changes) are not
- * table operations; they live in the web-only
- * `apps/web/src/components/billing/team-billing-api.ts`.
- */
-/**
- * The message every {@link TeamApiError} carries. Generic on purpose: the
- * route's own text is never user copy, so `String(err)`, `${err}` and a stray
- * `err.message` render this instead of server text. Callers choose real copy
- * with `settingsActionErrorCopy` / `settingsLoadErrorCopy` from
- * `settings/errors`.
- */
 export const TEAM_API_ERROR_COPY = 'Something went wrong. Try again.';
 
 export class TeamApiError extends Error {
-  /**
-   * Structured code from the response's top-level `code`, when the route
-   * publishes one. Routes that share an HTTP status across states (the GitHub
-   * repository picker answers 409 for both a missing and a suspended
-   * connection) rely on it; most routes leave it undefined.
-   */
   public readonly code: string | undefined;
 
   public readonly status: number;
 
-  /**
-   * The route's `{ error }` text, or a local diagnostic such as
-   * `Invalid server response`. For logs only: never render it.
-   */
   public readonly serverDetail: string | undefined;
 
   constructor(status: number, serverDetail?: string, code?: string) {
@@ -115,15 +79,6 @@ export type { MemoryParticipationMember, OrgModelCatalogEntry };
 
 const INVALID_RESPONSE = 'Invalid server response';
 
-/**
- * The legacy {@link TeamApiError} for a failed settings call: its status and
- * the route's `code`, with the route's `{ error }` text (or `Invalid server
- * response` for a body that failed validation) as the log-only
- * `serverDetail`. A failure
- * without a response (offline, a write whose outcome is unknown, a host-side
- * input refusal) is rethrown unchanged: it is not a `TeamApiError`, so
- * callers keep showing their generic copy, as they did for a failed `fetch`.
- */
 export function toTeamApiError(error: unknown): unknown {
   if (!(error instanceof SettingsOperationError)) return error;
   if (error.code === 'invalid_response')
@@ -133,8 +88,6 @@ export function toTeamApiError(error: unknown): unknown {
       error.serverCode,
     );
   if (error.status === undefined) return error;
-  // The payload carries the route's text only when it sent one; it becomes
-  // the log-only `serverDetail`.
   return new TeamApiError(
     error.status,
     error.toPayload().message,
@@ -142,7 +95,6 @@ export function toTeamApiError(error: unknown): unknown {
   );
 }
 
-/** Run one settings call, rethrowing failures through {@link toTeamApiError}. */
 async function settle<T>(call: () => Promise<T>): Promise<T> {
   try {
     return await call();
@@ -151,7 +103,6 @@ async function settle<T>(call: () => Promise<T>): Promise<T> {
   }
 }
 
-/** `value` unless it is empty, so an empty filter is omitted like before. */
 function nonEmpty(value: string | null | undefined): string | undefined {
   return value === undefined || value === null || value === ''
     ? undefined
@@ -191,13 +142,6 @@ export async function renameOrganization(
   );
 }
 
-/**
- * Upload a new org logo: the host signs a GCS write URL, PUTs the bytes to it
- * without account credentials, then moderates and publishes the object,
- * resolving to the refreshed organization detail with the new `logoUrl`. A
- * moderation refusal is a 422 {@link TeamApiError} with the route's message;
- * a failed storage PUT rejects with the host's (non-`TeamApiError`) error.
- */
 export async function uploadOrgLogo(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -212,8 +156,6 @@ export async function uploadOrgLogo(
       file,
     });
   } catch (error: unknown) {
-    // The storage PUT answered, but it is not the route's refusal: keep the
-    // generic upload copy, as the direct PUT did.
     if (
       error instanceof SettingsOperationError &&
       error.serverCode === 'upload_failed'
@@ -223,10 +165,6 @@ export async function uploadOrgLogo(
   }
 }
 
-/**
- * Clear the org logo back to the initials placeholder via the org PATCH route
- * (`logoUrl: null`), returning the refreshed organization detail.
- */
 export async function clearOrgLogo(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -335,21 +273,15 @@ export async function setSubTeamMembership(
   );
 }
 
-/** Client-side query params for the team usage dashboard fetch. */
 export interface FetchTeamUsageParams {
   scope: 'organization' | 'team';
-  /** Required when `scope === 'team'`; the sub-team externalId. */
   teamId?: string;
   granularity: 'hour' | 'day' | 'week';
-  /** Inclusive ISO start of the reporting window. */
   startIso: string;
-  /** Exclusive ISO end of the reporting window. */
   endIso: string;
-  /** Optional attribution-user filter (member externalId). */
   userId?: string;
 }
 
-/** Fetch the rolled-up team usage & cost dashboard payload for a scope/range. */
 export async function fetchTeamUsage(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -370,7 +302,6 @@ export async function fetchTeamUsage(
   );
 }
 
-/** Read the org's usage-stats configuration (min viewer role). */
 export async function getOrganizationConfig(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -380,7 +311,6 @@ export async function getOrganizationConfig(
   );
 }
 
-/** Read per-member organization-memory participation for an org. */
 export async function fetchMemoryParticipation(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -393,11 +323,6 @@ export async function fetchMemoryParticipation(
   return { members: data.members };
 }
 
-/**
- * Read the viewer's own data-sharing evidence for an org (CAN-3383). The
- * response describes only the signed-in viewer; a malformed body is rejected
- * rather than trusted, so a hint never renders from a partial status.
- */
 export async function fetchViewerDataSharing(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -407,7 +332,6 @@ export async function fetchViewerDataSharing(
   );
 }
 
-/** Enable or disable one member's participation in organization memory. */
 export async function updateMemberMemoryParticipation(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -424,7 +348,6 @@ export async function updateMemberMemoryParticipation(
   return { memoryEnabled: data.memoryEnabled };
 }
 
-/** Update the minimum role required to view the usage dashboard. */
 export async function updateUsageStatsMinRole(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -438,11 +361,6 @@ export async function updateUsageStatsMinRole(
   );
 }
 
-/**
- * Read the org's observed subscription plan types joined with catalog defaults
- * and per-org price overrides. Member-visible; `canEdit` reflects whether the
- * caller may change overrides.
- */
 export async function getSubscriptionPlanPricing(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -454,12 +372,6 @@ export async function getSubscriptionPlanPricing(
   );
 }
 
-/**
- * Set (or, when `monthlyPriceUsd` is null, clear) a per-org monthly price
- * override for a plan key. Returns the refreshed pricing table. Admins/owners
- * only (server-enforced). These prices only feed cost estimates; nothing is
- * charged.
- */
 export async function setSubscriptionPlanPriceOverride(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -475,11 +387,6 @@ export async function setSubscriptionPlanPriceOverride(
   );
 }
 
-/**
- * Begin the org-level GitHub App connection (CAN-405). POSTs to start the flow;
- * the server sets a signed-nonce cookie and returns the GitHub install URL the
- * caller should navigate the browser to. Admins/owners only (server-enforced).
- */
 export async function startGitHubConnect(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -490,11 +397,6 @@ export async function startGitHubConnect(
   return { installUrl: data.installUrl };
 }
 
-/**
- * Page through the repositories the org's GitHub App installation can see
- * (CAN-2945). Admins/owners only (server-enforced); `query` filters the
- * returned page by full name.
- */
 export async function listOrganizationGitHubRepositories(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -511,7 +413,6 @@ export async function listOrganizationGitHubRepositories(
   );
 }
 
-/** Remove the org's GitHub App connection. Admins/owners only. */
 export async function disconnectGitHub(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -521,14 +422,6 @@ export async function disconnectGitHub(
   );
 }
 
-/**
- * Flip the master data-sharing enforcement switch.
- *
- * Sends ONLY `enforceMemberDataSharing`, never the scopes: the columns are
- * siblings on the same row, so omitting them preserves the admin's per-scope
- * configuration. Clearing them on the way off would silently discard the policy
- * and hand back an empty card when enforcement is turned on again.
- */
 export async function updateEnforceMemberDataSharing(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -542,12 +435,6 @@ export async function updateEnforceMemberDataSharing(
   );
 }
 
-/**
- * Set an organization's Bot modes (CAN-10152, UI CAN-10158): its default
- * and the highest mode members can use. Sends only the fields given (`null`
- * clears one), so the rest of the policies row is left untouched. The server
- * refuses a default above the maximum, checked on the row it reads.
- */
 export async function updateOrganizationBotModes(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -564,7 +451,6 @@ export async function updateOrganizationBotModes(
   );
 }
 
-/** One member usage-data prohibition the org admin can set. */
 export type MemberUsageDataPolicyField =
   | 'prohibitMemberProductAnalytics'
   | 'prohibitMemberErrorReports'
@@ -572,12 +458,6 @@ export type MemberUsageDataPolicyField =
   | 'prohibitMemberActiveUseSignal'
   | 'prohibitMemberFeatureFlagIdentity';
 
-/**
- * Turn one usage-data flow off (or back to the member's choice) for members'
- * desktop app while they work in this organization. Sends ONLY the changed
- * field, so the rest of the policies row, including the other prohibitions,
- * is left untouched. Narrowing only and not plan-gated.
- */
 export async function updateMemberUsageDataPolicy(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -592,10 +472,6 @@ export async function updateMemberUsageDataPolicy(
   );
 }
 
-/**
- * Whether members may turn on public links for this organization's shared
- * artifacts (CAN-8018). Turning it off pauses existing public links.
- */
 export async function updateAllowPublicArtifactSharing(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -609,15 +485,6 @@ export async function updateAllowPublicArtifactSharing(
   );
 }
 
-/**
- * Read the model catalog the org's policy is expressed against.
- *
- * Deliberately NOT the brand-scoped `ai-gateway/models` route: that one is
- * unauthenticated and CDN-cached with a content ETag, so it cannot vary per
- * org. This one is authed and unions the gateway catalog with the generated
- * native-only models, which is what makes a native-only model toggleable at
- * all.
- */
 export async function fetchOrgModelCatalog(
   client: AccountOrganizationSettingsClient,
 ): Promise<OrgModelCatalogEntry[]> {
@@ -627,13 +494,6 @@ export async function fetchOrgModelCatalog(
   return data.models;
 }
 
-/**
- * Flip the master model-policy enforcement switch.
- *
- * The displayed catalog accompanies every policy save as the reviewed
- * snapshot. The blocked list remains omitted so an off/on cycle preserves the
- * admin's curated denials.
- */
 export async function updateEnforceMemberModelPolicy(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -649,16 +509,6 @@ export async function updateEnforceMemberModelPolicy(
   );
 }
 
-/**
- * Persist the org's blocked-model list.
- *
- * `reviewedModelIds` is sent with EVERY save, and that is the whole mechanism
- * behind "new models are blocked until an admin reviews them": it records the
- * catalog this card actually displayed. A model absent from it is blocked at
- * runtime, so saving is what marks the catalog as reviewed. Omitting it here
- * would leave the snapshot frozen at whatever an older client last wrote and
- * silently keep newly-shipped models blocked forever.
- */
 export async function updateBlockedModelIds(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -674,11 +524,6 @@ export async function updateBlockedModelIds(
   );
 }
 
-/**
- * The gateway model fields the config route accepts. Rows read back from the
- * server may carry additive fields; the input schema is strict, so only the
- * contract fields are sent.
- */
 function modelGatewayModelInput(model: ModelGatewayModel): ModelGatewayModel {
   return {
     id: model.id,
@@ -691,16 +536,6 @@ function modelGatewayModelInput(model: ModelGatewayModel): ModelGatewayModel {
   };
 }
 
-/**
- * Persist the org's own model-gateway configuration in one PATCH.
- *
- * Every field is sent together on purpose. The server decides whether a write
- * TIGHTENS the policy by comparing the whole next state against the stored one
- * (`modelGatewayTightens` in `lib/teams/team-service.ts`), so a partial body
- * would have it diff against fields the card never intended to change — e.g.
- * dropping a model row would read as a tightening merely because the array
- * arrived short.
- */
 export async function updateModelGatewayConfig(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -725,10 +560,6 @@ export async function updateModelGatewayConfig(
   );
 }
 
-/**
- * Patch the organization's AI gateway. Only the fields present change; the
- * revision rejects a model list edited somewhere else since it was read.
- */
 export async function updateAiGatewayConfig(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -756,7 +587,6 @@ export async function updateAiGatewayConfig(
   );
 }
 
-/** Probe the organization's AI gateway and list the models it serves. */
 export async function connectOrganizationAiGateway(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -776,18 +606,6 @@ export async function connectOrganizationAiGateway(
   );
 }
 
-/**
- * Update the org-enforced telemetry-sync scopes. The PATCH route treats
- * `usageStatsMinRole` and `enforcedSync` independently, so this sends only the
- * enforced scopes and leaves the role untouched — no need to thread a
- * possibly-stale `usageStatsMinRole` through.
- *
- * `enforceMemberDataSharing` IS sent, and deliberately: it is the route's marker
- * that this body came from a client that understands `false` as a prohibition
- * rather than as "not required". Without it the route downgrades every `false`
- * to `null` to protect against stale bundles mid-deploy. It carries the value
- * the card is already rendering, so it re-asserts rather than changes state.
- */
 export async function updateEnforcedSync(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -808,25 +626,12 @@ export async function updateEnforcedSync(
   );
 }
 
-/**
- * Server-side feed filters serialized onto the feed fetch. All dimensions are
- * optional and combine with AND on the server:
- * - `q`: free-text query (ILIKE against each branch's primary text column)
- * - `types`: restrict to these activity types (empty = all types)
- * - `actorId`: member externalId (UUID) to filter by actor
- */
 export interface TeamFeedFilters {
   q?: string;
   types?: FeedItemType[];
   actorId?: string;
 }
 
-/**
- * Fetch one page of the team activity feed. Pass the previous page's
- * `nextCursor` to page toward older items; omit it for the newest page. The
- * current `filters` must be re-sent on every page fetch (same lifecycle as the
- * cursor) so server-side narrowing stays consistent across pages.
- */
 export async function getTeamFeed(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -851,10 +656,6 @@ export async function getTeamFeed(
   );
 }
 
-/**
- * Resolve a single feed item by its stable id, with a window of surrounding
- * items for permalink/deep-link rendering.
- */
 export async function getTeamFeedItem(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -865,11 +666,6 @@ export async function getTeamFeedItem(
   );
 }
 
-/**
- * Page a `worktree_updated` card's summary-snapshot timeline (newest-first).
- * The route resolves the worktree from the feed item id, enforcing owner scope,
- * so a 404 (surfaced as {@link TeamApiError}) means out-of-scope or unknown.
- */
 export async function getWorktreeSummaryHistory(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -888,11 +684,6 @@ export async function getWorktreeSummaryHistory(
   );
 }
 
-/**
- * Read the org's billing summary (plan, trial, seat math, next-billing info,
- * cached payment method, coverage notes). Member-viewable server-side, though
- * the Billing tab that consumes this is OWNER/ADMIN only.
- */
 export async function getOrgBillingSummary(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -902,13 +693,11 @@ export async function getOrgBillingSummary(
   );
 }
 
-/** `limit` / `cursor` paging options for a billing list. */
 export interface BillingPageOpts {
   limit?: number;
   cursor?: string | null;
 }
 
-/** Paging fields for an organization billing list, omitting empty values. */
 function orgPageInput(opts: BillingPageOpts): {
   limit?: number;
   cursor?: string;
@@ -920,10 +709,6 @@ function orgPageInput(opts: BillingPageOpts): {
   };
 }
 
-/**
- * Page the org's billing history (newest-first). Pass the previous page's
- * `nextCursor` to page toward older charges. OWNER/ADMIN only (server-enforced).
- */
 export async function getOrgChargeHistory(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -937,11 +722,6 @@ export async function getOrgChargeHistory(
   );
 }
 
-/**
- * One page of the org's derived billing-period invoices. OWNER/ADMIN only — the
- * route returns 403 for a MEMBER and 404 for a non-member, both surfaced as a
- * {@link TeamApiError}.
- */
 export async function getOrgInvoices(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -955,14 +735,6 @@ export async function getOrgInvoices(
   );
 }
 
-/* -------------------------------------------------------------------------- */
-/* AI credits (CAN-1040 / T17)                                                */
-/* -------------------------------------------------------------------------- */
-
-/**
- * Read the AI-credits wallet (personal, `orgId` omitted) or credit-pool (org)
- * summary.
- */
 export async function getCreditsBalance(
   client: AccountOrganizationSettingsClient,
   orgId?: string,
@@ -975,11 +747,6 @@ export async function getCreditsBalance(
   );
 }
 
-/**
- * Page the AI-credit ledger history (newest-first). Pass the previous page's
- * `nextCursor` to page toward older entries. For orgs, the route restricts the
- * ledger to OWNER/ADMIN (server-enforced).
- */
 export async function getCreditsLedger(
   client: AccountOrganizationSettingsClient,
   orgId?: string,
@@ -997,7 +764,6 @@ export async function getCreditsLedger(
   );
 }
 
-/** Pending team invitations bound to the viewer's verified email. */
 export async function listIncomingInvitations(
   client: AccountOrganizationSettingsClient,
 ): Promise<IncomingTeamInvitation[]> {
@@ -1007,10 +773,6 @@ export async function listIncomingInvitations(
   return data.invitations;
 }
 
-/**
- * Accept or decline a pending team invitation by its externalId. The route
- * replies 204 with no body, so the caller refreshes the panel afterwards.
- */
 export async function respondToInvitation(
   client: AccountOrganizationSettingsClient,
   inviteId: string,
@@ -1021,14 +783,6 @@ export async function respondToInvitation(
   );
 }
 
-// ---------------------------------------------------------------------------
-// Organization projects (CAN-2943)
-// ---------------------------------------------------------------------------
-
-/**
- * A grant in the strict shape the project routes accept. Grants read back
- * from the server may carry additive fields; only the contract fields go out.
- */
 function grantInput(grant: OrgProjectGrant): OrgProjectGrant {
   const principal = grant.principal;
   switch (principal.type) {
@@ -1050,11 +804,6 @@ function grantInput(grant: OrgProjectGrant): OrgProjectGrant {
   }
 }
 
-/**
- * The table checks each create outcome's required field; a `created` or
- * `exists` row that also carries an `error`, or an `error` row that also
- * carries a `project`, is still rejected, as the hand-written guard did.
- */
 function hasExclusiveOutcomeFields(
   response: CreateOrgProjectsResponse,
 ): boolean {
@@ -1207,14 +956,6 @@ export async function applyOrganizationProjectLifecycle(
   );
 }
 
-// ---------------------------------------------------------------------------
-// Admin Repositories on the Projects tab (CAN-3414)
-// ---------------------------------------------------------------------------
-
-/**
- * One page of the GitHub App's repositories with their hidden state and
- * existing project. Owners and admins only (server-enforced).
- */
 export async function listOrganizationRepositories(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -1230,7 +971,6 @@ export async function listOrganizationRepositories(
   );
 }
 
-/** Run seeding for the organization now ("Refresh from GitHub"). */
 export async function refreshOrganizationProjectsFromGitHub(
   client: AccountOrganizationSettingsClient,
   orgId: string,
@@ -1242,7 +982,6 @@ export async function refreshOrganizationProjectsFromGitHub(
   );
 }
 
-/** Hide a repository from seeding (archiving its seeded project) or unhide it. */
 export async function setOrganizationRepositoryHidden(
   client: AccountOrganizationSettingsClient,
   orgId: string,

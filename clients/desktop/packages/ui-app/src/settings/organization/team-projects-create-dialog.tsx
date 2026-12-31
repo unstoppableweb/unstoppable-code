@@ -42,12 +42,6 @@ type Repository = GitHubRepositoryMultiPickerItem;
 interface GitHubConnectionLinkProps {
   orgId: string;
 }
-/**
- * Opens the organization's Integrations tab through the host's link, so the
- * desktop settings overlay routes it in place instead of leaving the page.
- * A secondary capsule: it sits in a checklist row or a notice, never as a
- * dialog's primary action.
- */
 export function GitHubConnectionLink({
   orgId,
 }: GitHubConnectionLinkProps): JSX.Element {
@@ -62,25 +56,17 @@ export function GitHubConnectionLink({
   );
 }
 
-/** Route codes that the organization's GitHub connection page can fix. */
 const NEEDS_CONNECTION_CODES: ReadonlySet<string> = new Set([
   'github-not-connected',
   'github-installation-suspended',
 ]);
 
-/**
- * Logs scope for the Projects tab's GitHub and project requests, shared by
- * the create dialog, the repository picker and the Repositories dialog.
- */
 export const PROJECTS_ERROR_SCOPE = 'settings.organization.projects';
 
-/** A failed projects request as its notice shows it. Never server text. */
 export interface RequestFailure extends SettingsFailure {
-  /** The organization's GitHub connection needs fixing first. */
   readonly needsConnection: boolean;
 }
 
-/** The notice for a failed request, with its failure already chosen. */
 export function requestFailure(
   error: unknown,
   failure: SettingsFailure,
@@ -143,7 +129,6 @@ export function TeamProjectsCreateDialog({
   const [selected, setSelected] = useState<Repository[]>([]);
   const [names, setNames] = useState<Record<number, string>>({});
   const [grants, setGrants] = useState<OrgProjectGrant[]>([]);
-  // Off unless the admin chooses it; members inherit the definition's value.
   const [privateMemory, setPrivateMemory] = useState(false);
   const [results, setResults] = useState<CreateOrgProjectOutcome[]>([]);
   const [busy, setBusy] = useState(false);
@@ -171,10 +156,6 @@ export function TeamProjectsCreateDialog({
         grants,
         ...(privateMemory ? { privateMemory: true } : {}),
       });
-      // Applied whether or not the dialog's page is on screen: a desktop
-      // Settings page keeps it mounted while hidden and shows it again, and a
-      // dialog left on Create would invite a second run for the same
-      // repositories.
       setResults(response.results);
       onCreated(
         response.results.flatMap((result) =>
@@ -337,9 +318,7 @@ export function TeamProjectsCreateDialog({
                         ? 'Already exists'
                         : result.error === 'repository-not-in-installation'
                           ? 'Not in your GitHub installation'
-                          : // Any other per-repository reason is server
-                            // text, which settings never render.
-                            "Couldn't create this project."}
+                          : "Couldn't create this project."}
                   </span>
                 </li>
               ))}

@@ -8,7 +8,6 @@ import type {
   SessionDiagnosticRecord,
 } from '../observability/service';
 
-/** Local-only bounded code-graph read diagnostics; nothing is reported remotely. */
 const READ_DIAGNOSTIC_LIMIT = 256;
 const READ_DIAGNOSTIC_WINDOW_MS = 60_000;
 interface ReadDiagnosticBucket {
@@ -19,8 +18,6 @@ interface ReadDiagnosticBucket {
 const readDiagnosticBuckets = new Map<string, ReadDiagnosticBucket>();
 let omittedReadDiagnosticKeys = 0;
 let readDiagnosticTimer: ReturnType<typeof setTimeout> | null = null;
-type ReadDiagnosticRecorder = (record: SessionDiagnosticRecord) => void;
-let readDiagnosticRecorder: ReadDiagnosticRecorder | null = null;
 
 function safeDiagnosticDuration(value: number): number {
   return Number.isFinite(value) ? Math.max(0, Math.min(value, 86_400_000)) : 0;
@@ -38,14 +35,6 @@ function emitLocalReadDiagnostic(bucket: ReadDiagnosticBucket): void {
     sessionKey: `${bucket.projectId}/${bucket.worktreeId}/`,
     codeGraphRead: bucket.detail,
   };
-  if (readDiagnosticRecorder !== null) {
-    try {
-      readDiagnosticRecorder(record);
-    } catch {
-      /* Observability cannot affect reads. */
-    }
-    return;
-  }
   void import('../observability')
     .then(({ peekObservabilityService }) =>
       peekObservabilityService()?.recordSessionDiagnostic(record),
@@ -57,7 +46,6 @@ function readDiagnosticOwner(
   key: string,
 ): { projectId: string; worktreeId: string } | null {
   const [projectId, worktreeId = ''] = key.split('/');
-  // Canonical workspace/worktree IDs only. Never infer ownership from a path/base hash.
   if (
     projectId === undefined ||
     !/^[a-z0-9][a-z0-9-]{0,127}$/.test(projectId) ||
@@ -198,18 +186,4 @@ export function flushCodeGraphReadDiagnostics(): void {
     first.detail.omittedKeyCount = omittedReadDiagnosticKeys;
   omittedReadDiagnosticKeys = 0;
   for (const bucket of buckets) emitLocalReadDiagnostic(bucket);
-}
-
-export function setCodeGraphReadDiagnosticRecorderForTests(
-  recorder: ReadDiagnosticRecorder | null,
-): void {
-  readDiagnosticRecorder = recorder;
-}
-
-export function resetCodeGraphReadDiagnosticsForTests(): void {
-  if (readDiagnosticTimer !== null) clearTimeout(readDiagnosticTimer);
-  readDiagnosticTimer = null;
-  readDiagnosticBuckets.clear();
-  readDiagnosticRecorder = null;
-  omittedReadDiagnosticKeys = 0;
 }

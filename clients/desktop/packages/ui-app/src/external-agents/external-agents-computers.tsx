@@ -28,16 +28,11 @@ import {
 import { DESKTOP_DOWNLOAD_PATH } from './paths';
 import type { ExternalAgentComputersState } from './use-external-agent-computers';
 
-/**
- * Raises a confirmation through the host's notification stack, like
- * `ShareNotify`. Required, so no host mounts the page with a silent success.
- */
 export type ExternalAgentsNotify = (toast: {
   readonly tone: 'success';
   readonly message: string;
 }) => void;
 
-/** UX copy E1/E2 (CAN-5985). */
 const AGENT_LIMITS =
   'Agents can start and follow chats, read files and run pipelines. They can’t use terminals, answer approvals or delete work.';
 
@@ -93,7 +88,6 @@ export function ExternalAgentComputersSection({
   readonly state: ExternalAgentComputersState;
   readonly onOpenPath: (path: string) => void;
   readonly notify: ExternalAgentsNotify;
-  /** The host can link to the download page and the visit isn't from the app. */
   readonly desktopDownloadAvailable: boolean;
 }): JSX.Element {
   const { computers, problem, load, setPaused } = state;
@@ -105,9 +99,6 @@ export function ExternalAgentComputersSection({
   const [removeError, setRemoveError] = useState<string | null>(null);
   const [pendingNotice, setPendingNotice] = useState<string | null>(null);
 
-  // No new background refresh starts while the person acts on a row. A
-  // response already in flight still applies; the dialogs hold their own
-  // copy of the row, so a list change can't drop what they act on.
   const acting = connecting !== null || removing !== null || removeBusy;
   useEffect(() => {
     if (!acting) return undefined;
@@ -126,8 +117,6 @@ export function ExternalAgentComputersSection({
         chokePoint: 'notice',
         surface: 'inline',
         identifier: 'external-agent-computer-remove',
-        // A structured error reaches the handler each time, so repeats count
-        // instead of being dropped as duplicate text sightings.
         error: createAppError('app.unexpected'),
       });
       setRemoveError(`Couldn’t remove ${removing.name}. Try again.`);
@@ -269,7 +258,6 @@ export function ExternalAgentComputersSection({
           busyLabel="Removing…"
           busy={removeBusy}
           errorMessage={removeError}
-          // confirmRemove records this failure.
           errorRecordingDisabled
           destructive
           onConfirm={(): void => void confirmRemove()}
@@ -325,7 +313,6 @@ function ConnectComputerDialog({
         }
         setState({ phase: 'failed', status: outcome.status });
       });
-    // Closing the dialog cancels the request on the server.
     return (): void => abort.abort();
   }, [client, computer.deviceId, attempt]);
 

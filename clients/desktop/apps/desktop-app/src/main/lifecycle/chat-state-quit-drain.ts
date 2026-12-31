@@ -1,19 +1,35 @@
+import { session } from 'electron';
 import { drainChatStateBeforeRuntimeShutdown } from '../canopy-runtime/chat-state-shutdown';
+import { settleChatCommandsInFlight } from '../canopy-runtime/chat-commands-in-flight';
 import { getAdmittedChatStateService } from '../services/chat-state-service';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import type { RuntimeCleanupStages } from './runtime-cleanup';
 
-/**
- * Main's quit: drain the admitted chat state service (none on a full flip,
- * CAN-9909), resolved inside the guarded stage, then shut the runtime down.
- */
+function writeWindowDraftsToDisk(): void {
+  try {
+    session.defaultSession.flushStorageData();
+  } catch (error) {
+    logMainProcessWarn('[shutdown] Could not flush window storage', error);
+  }
+}
+
+export function settleQueuedChatCommands(
+  stages: Pick<RuntimeCleanupStages, 'bestEffort'>,
+): Promise<void> {
+  writeWindowDraftsToDisk();
+  return stages.bestEffort('daemon-chat-commands', settleChatCommandsInFlight);
+}
+
 export function drainChatStateThenShutdown(
-  stages: Pick<RuntimeCleanupStages, 'run'>,
+  stages: Pick<RuntimeCleanupStages, 'run' | 'bestEffort'>,
   shutdown: () => Promise<unknown>,
 ): Promise<void> {
   return drainChatStateBeforeRuntimeShutdown(
     () =>
       stages.run('chat-state', async (): Promise<void> => {
-        await getAdmittedChatStateService()?.drain();
+        const service = getAdmittedChatStateService();
+        if (service) await service.drain();
+        else await settleQueuedChatCommands(stages);
       }),
     shutdown,
   );

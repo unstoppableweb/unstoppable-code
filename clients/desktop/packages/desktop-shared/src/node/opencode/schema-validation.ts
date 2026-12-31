@@ -12,10 +12,6 @@ export type OpenCodeSchemaValidator = (
   signal: AbortSignal,
 ) => Promise<boolean>;
 
-/**
- * `unavailable`: cancelled, over its deadline or queue, input past the host
- * bound, or the worker failed. Callers must refuse.
- */
 export type McpSchemaInputCheck = McpSchemaInputClassification | 'unavailable';
 
 export type McpSchemaInputClassifier = (
@@ -24,7 +20,6 @@ export type McpSchemaInputClassifier = (
   signal: AbortSignal,
 ) => Promise<McpSchemaInputCheck>;
 
-/** Bound the host's serialization work before transferring untrusted JSON. */
 function boundedJson(value: unknown): string {
   let nodes = 0;
   let bytes = 0;
@@ -70,7 +65,6 @@ function boundedJson(value: unknown): string {
   return text;
 }
 
-/** One owned worker at a time; the host supplies a bundled, trusted entry path. */
 export function createOpenCodeSchemaValidator(
   workerPath: string,
   execution: { eval?: boolean; execArgv?: string[] } = {},
@@ -80,15 +74,9 @@ export function createOpenCodeSchemaValidator(
     (await classify(schema, input, signal)) === 'valid';
 }
 
-/**
- * Same bounded worker, reporting why an input did not validate so a caller can
- * tell an unenforceable schema from an invalid input. Each instance owns its
- * own queue.
- */
 export function createMcpSchemaInputClassifier(
   workerPath: string,
   options: {
-    /** Read PCRE-style identity escapes (`\_`, `\@`) as their literal character. */
     readonly lenientPatterns?: boolean;
   } = {},
   execution: { eval?: boolean; execArgv?: string[] } = {},
@@ -102,13 +90,11 @@ export function createMcpSchemaInputClassifier(
     try {
       boundedSchema = boundedJson(schema);
     } catch {
-      // A schema past the host bound cannot be enforced here.
       return 'unsupported';
     }
     try {
       boundedInput = boundedJson(input);
     } catch {
-      // Input past the bound is refused rather than left unchecked.
       return 'unavailable';
     }
     const payload = {
@@ -140,7 +126,6 @@ export function createMcpSchemaInputClassifier(
     });
     try {
       const result = await Promise.race([scheduled, stopped]);
-      // A running worker must exit before its slot or request is released.
       if (started) await scheduled;
       return deadline.aborted ? 'unavailable' : result;
     } catch {

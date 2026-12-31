@@ -119,7 +119,6 @@ function ToggleCell({
   readonly label: string;
   readonly variant: DisclosureToggleVariant;
   readonly open: boolean;
-  /** The row or card the variant expects around it. */
   readonly frameClassName: string;
   readonly children: ReactNode;
 }): JSX.Element {
@@ -304,7 +303,6 @@ function SidebarMoreRowSection(): JSX.Element {
   );
 }
 
-/** Every disclosure part, in every state it has. */
 export function DisclosuresSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

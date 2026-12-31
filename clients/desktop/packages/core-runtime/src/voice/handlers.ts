@@ -28,14 +28,11 @@ type VoiceInstructionHandlers = Pick<
 export interface CoreVoiceHandlers {
   queries: VoiceQueryHandlers;
   instructions: VoiceInstructionHandlers;
-  /** Settles when no install is running. For shutdown and tests. */
   idle(): Promise<void>;
 }
 
 export interface CoreVoiceHandlerOptions {
-  /** The model this version installs; defaults to the manifest's. */
   readonly model?: VoiceModelManifestEntry;
-  /** The signed-in account's hosted speech capability; absent without a web-core binding. */
   readonly cloudSpeechAvailable?: () => Promise<boolean>;
 }
 
@@ -59,12 +56,6 @@ function unsupported(): CanopyOperationError {
   });
 }
 
-/**
- * `core.voice.*` for one host (CAN-8467): the synthesis model read aloud
- * speaks with, in the speech model store `core.dictation.*` shares. The
- * host reports it supported only while voice features are on. Nothing
- * downloads until someone asks: a first read aloud or Download in Settings.
- */
 export function createCoreVoiceHandlers(
   host: CoreDictationHost,
   options: CoreVoiceHandlerOptions = {},
@@ -89,8 +80,8 @@ export function createCoreVoiceHandlers(
       'core.voice.model.status.get': async () => slot.status(),
     },
     instructions: {
-      'core.voice.model.install': (_params, context) =>
-        slot.install('user', context),
+      'core.voice.model.install': (params, context) =>
+        slot.install('user', context, params.proxies),
       'core.voice.model.install.cancel': (_params, context) =>
         slot.cancel(context),
       'core.voice.model.remove': (_params, context) => slot.remove(context),

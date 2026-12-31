@@ -1,4 +1,3 @@
-// Offline migration only. No process or credential-store access.
 #define WIN32_LEAN_AND_MEAN
 #define UNICODE
 #define _UNICODE
@@ -15,7 +14,6 @@
 #include <wchar.h>
 #include "migration_fs_win.h"
 
-// Long paths are deliberately refused until the entire repair composition is qualified.
 #define MF_LIMIT 240
 #define MF_SHARE FILE_SHARE_READ
 
@@ -44,7 +42,6 @@ static bool mf_string(napi_env env, napi_value value, wchar_t *out) {
       !length || length >= MF_LIMIT ||
       napi_get_value_string_utf16(env, value, (char16_t *)out, MF_LIMIT, &copied) != napi_ok ||
       copied != length || wcslen(out) != length) return false;
-  // Native canonical drive paths only, not UNC, device namespaces, ADS or aliases.
   if (!((out[0] >= L'A' && out[0] <= L'Z') || (out[0] >= L'a' && out[0] <= L'z')) ||
       out[1] != L':' || out[2] != L'\\') return false;
   for (size_t i = 3; i < length; i++) {
@@ -57,8 +54,6 @@ static bool mf_string(napi_env env, napi_value value, wchar_t *out) {
 
 static bool mf_case_insensitive(HANDLE directory) {
   struct { ULONG flags; } info;
-  // FileCaseSensitiveInfo (Windows 10+); pathname membership is deliberately
-  // conservative/insensitive, so case-sensitive NTFS directories are unsupported.
   return GetFileInformationByHandleEx(directory, (FILE_INFO_BY_HANDLE_CLASS)23,
     &info, sizeof info) && info.flags == 0;
 }
@@ -71,8 +66,6 @@ static bool mf_volume(const wchar_t *path) {
     wcscmp(format, L"NTFS") == 0;
 }
 
-// Parents stay open without delete sharing until the operation finishes. This
-// prevents an ancestor rename/reparse swap between checking and using the leaf.
 static bool mf_parents(wchar_t *path, mf_node *node) {
   if (!mf_volume(path)) return false;
   for (unsigned i = 3; path[i]; i++) {
@@ -164,8 +157,6 @@ static bool mf_private(mf_node *node) {
       goto done;
     }
   }
-  // Match secure-files/windows-acl: privileged trustees do not widen access.
-  // Source directories need not grant inheritable full control.
   valid = true;
 done:
   free(user);
@@ -178,7 +169,6 @@ static bool mf_admit(mf_node *node, bool privacy) {
   node->stage = "attributes-or-case";
   DWORD attributes = node->info.dwFileAttributes;
   if ((attributes & FILE_ATTRIBUTE_DIRECTORY) && !mf_case_insensitive(node->file)) return false;
-  // Readonly regular files are copied without changing the source. All other exclusions remain.
   if (attributes & ~(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL |
       FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED |
       ((attributes & FILE_ATTRIBUTE_DIRECTORY) ? 0 : FILE_ATTRIBUTE_READONLY))) return false;
@@ -189,7 +179,6 @@ static bool mf_admit(mf_node *node, bool privacy) {
   BYTE streams[65536] = {0};
   bool queried = GetFileInformationByHandleEx(node->file, FileStreamInfo, streams, sizeof streams) != 0;
   bool no_data = directory || (!node->info.nFileSizeHigh && !node->info.nFileSizeLow);
-  // Directories have no unnamed stream; NTFS may also omit it for empty files.
   if (!queried && !(no_data && GetLastError() == ERROR_HANDLE_EOF)) return false;
   FILE_STREAM_INFO *stream = (FILE_STREAM_INFO *)streams;
   if (stream->NextEntryOffset ||
@@ -255,7 +244,6 @@ static bool mf_copy(wchar_t *path, wchar_t *other, mf_node *source, mf_node *tar
   source->stage = "copy-parent-custody";
   if (!mf_parents(other, target)) return false;
   bool directory = (source->info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-  // Protect the copied source DACL from the construction parent's inheritance.
   source->stage = "copy-protect-security";
   if (!SetSecurityDescriptorControl(source->security, SE_DACL_PROTECTED, SE_DACL_PROTECTED)) return false;
   SECURITY_ATTRIBUTES security = { sizeof security, source->security, FALSE };
@@ -311,12 +299,10 @@ static bool mf_copy(wchar_t *path, wchar_t *other, mf_node *source, mf_node *tar
 static napi_value mf_observation(napi_env env, mf_node *node) {
   if (!GetFileInformationByHandle(node->file, &node->info)) return NULL;
   if (!node->security && !mf_private(node)) return NULL;
-  // NTFS IDs routinely exceed 2^53. Never project identity through a double.
   node->stage = "file-id-zero";
   uint64_t id = ((uint64_t)node->info.nFileIndexHigh << 32) | node->info.nFileIndexLow;
   if (!id) return NULL;
   LPWSTR sddl = NULL;
-  // Normalize only inherited/protected provenance, not effective rights or spelling.
   PACL acl = NULL;
   BOOL present, defaulted;
   node->stage = "inspect-dacl";
@@ -350,8 +336,6 @@ static napi_value mf_observation(napi_env env, mf_node *node) {
   return result;
 }
 
-// Deletion is restricted to a journaled construction/publication root. Every
-// descendant is opened relative to its retained parent, never by pathname.
 typedef NTSTATUS(NTAPI *mf_nt_create_fn)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
   PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
 
@@ -395,7 +379,7 @@ static bool mf_remove_node(mf_node *node, mf_nt_create_fn create, wchar_t *path)
           attributes.Length = sizeof attributes;
           attributes.RootDirectory = node->file;
           attributes.ObjectName = &name;
-          attributes.Attributes = 0x40; // OBJ_CASE_INSENSITIVE
+          attributes.Attributes = 0x40;
           IO_STATUS_BLOCK io = {0};
           mf_node child = {0};
           child.stage = "remove-child-open";
@@ -432,7 +416,6 @@ finished:
     free(buffer);
     if (!ok) return false;
   }
-  // Only transaction-created entries under the retained recorded root reach here.
   if (node->info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) {
     FILE_BASIC_INFO basic = {0};
     basic.FileAttributes = node->info.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY;
@@ -461,8 +444,6 @@ static bool mf_remove(napi_env env, napi_value expected, wchar_t *path, mf_node 
   return create && mf_remove_node(node, create, path);
 }
 
-// FileRenameInfoEx can replace readonly/hidden leaves without changing them.
-// Only the transaction's private copy is opened for writing/deletion.
 static bool mf_replace(wchar_t *path, wchar_t *other, mf_node *source, mf_node *target) {
   if (!mf_open_access(path, source, DELETE) || !mf_open(other, target) ||
       (source->info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
@@ -471,10 +452,9 @@ static bool mf_replace(wchar_t *path, wchar_t *other, mf_node *source, mf_node *
       source->info.dwVolumeSerialNumber != target->info.dwVolumeSerialNumber) return false;
   size_t length = wcslen(other) * sizeof(wchar_t);
   struct mf_rename_info { DWORD flags; HANDLE root; DWORD length; WCHAR name[MF_LIMIT]; } rename_info = {0};
-  rename_info.flags = 0x1 | 0x2 | 0x40; // replace, POSIX semantics, ignore readonly
+  rename_info.flags = 0x1 | 0x2 | 0x40;
   rename_info.length = (DWORD)length;
   memcpy(rename_info.name, other, length);
-  // The admitted destination's parents remain pinned across replacement.
   CloseHandle(target->file);
   target->file = NULL;
   source->stage = "replace-private-copy";
@@ -489,7 +469,6 @@ napi_value migration_filesystem(napi_env env, napi_callback_info info) {
   mf_node source = {0}, target = {0};
   bool ok = false;
   if (napi_get_cb_info(env, info, &argc, args, NULL, NULL) != napi_ok || argc < 2) goto done;
-  // Actions are short strings, not paths.
   size_t copied;
   if (napi_get_value_string_utf16(env, args[0], (char16_t *)action, MF_LIMIT, &copied) != napi_ok ||
       copied >= MF_LIMIT || !mf_string(env, args[1], path)) goto done;

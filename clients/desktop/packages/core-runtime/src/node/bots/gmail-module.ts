@@ -24,9 +24,6 @@ interface Pending {
   finish: (value: BotGmailAnswer) => void;
 }
 
-// Only the initiating peer receives a page request or a delivery batch.
-// Each answer consumes one random ticket before continuing the same poll.
-// Concurrent callers join completion and see only its closed status.
 type GmailOptions = Omit<GmailPollerDeps, 'host' | 'rearm'> & {
   refresh: () => Promise<boolean>;
 };

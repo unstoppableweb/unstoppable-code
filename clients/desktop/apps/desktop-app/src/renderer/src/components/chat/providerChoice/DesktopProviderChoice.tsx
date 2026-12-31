@@ -55,7 +55,6 @@ import {
   type DesktopProviderChoiceContext,
 } from './providerChoiceFacts';
 
-/** The credits purchase facts a notice adds from its own coverage read. */
 export interface DesktopCreditsChoiceFacts {
   readonly balance: CreditsBalanceState;
   readonly viewer: CreditsPromptViewer;
@@ -76,7 +75,6 @@ const SOURCE_NAMES: Readonly<Record<ProviderSourceId, string>> = {
   credits: brandText.appName,
 };
 
-/** A source's name in sentences: the configured gateway's own name. */
 function sourceName(source: ProviderSourceId, gatewayName?: string): string {
   return source === 'gateway' && gatewayName
     ? gatewayName
@@ -84,14 +82,11 @@ function sourceName(source: ProviderSourceId, gatewayName?: string): string {
 }
 
 function sourceIcon(source: ProviderSourceId): ReactNode {
-  // Credits are the brand's own, so their row carries the brand mark, as the
-  // first-run account row does.
   if (source === 'credits') return <BrandLogo size={16} aria-hidden />;
   if (source === 'gateway') return undefined;
   return <ModelProviderIcon provider={source} size={16} aria-hidden="true" />;
 }
 
-/** The desktop's names and marks for every source. */
 export const DESKTOP_PROVIDER_PRESENTATION: ProviderChoicePresentations = {
   claude: {
     name: SOURCE_NAMES.claude,
@@ -115,43 +110,20 @@ export interface DesktopProviderChoice {
   readonly open: boolean;
   readonly openDialog: () => void;
   readonly closeDialog: () => void;
-  /**
-   * The credits row is starting a purchase: the list closes once its
-   * hand-off is pending.
-   */
   readonly notePurchaseStart: () => void;
   readonly choose: (row: DesktopChoiceRow) => void;
-  /**
-   * A Needs setup subscription row's Connect: hands the sign-in to the
-   * window's sign-in host, then closes the list. A sign-in that can't open
-   * keeps the list open with the row's error.
-   */
   readonly connect: (row: DesktopChoiceRow) => void;
   readonly busy: boolean;
-  /**
-   * Why the last choice didn't move the chat, shown on that row. Cleared
-   * when the dialog closes, a new attempt starts or the condition changes.
-   */
   readonly rowError: ProviderChoiceRowError | null;
-  /** Why the notice is open, for the dialog's title and subtitle. */
   readonly condition: CreditsPromptCondition;
-  /** The credits balance, for the credits row's description. */
   readonly creditsBalance: CreditsBalanceState;
-  /** The notice's button, for `CreditsNotice`'s `providerChoice`. */
   readonly notice: (testId: string) => CreditsNoticeProviderChoice;
   readonly restoreFocusRef: RefObject<HTMLElement | null>;
-  /** `false` while a sign-in started here holds focus. */
   readonly restoreFocusWhen: () => boolean;
   readonly surface: CreditsRecoverySurface;
   readonly context: DesktopProviderChoiceContext;
 }
 
-/**
- * One notice's provider choice: the resolved rows, the dialog's open state
- * and the single handler both the dialog's `use` rows and the notice's
- * "Continue with X" run. Returns `null` without a context, so a notice
- * outside the composer keeps its earlier behavior.
- */
 export function useDesktopProviderChoice({
   context,
   condition,
@@ -188,10 +160,6 @@ export function useDesktopProviderChoice({
   }
   const busyRef = useRef(false);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
-  // A purchase started from this list's credits row closes it once its
-  // hand-off is pending; the notice's Check again then takes over. Nothing
-  // else closes it: not a list reopened mid-purchase, and not a hand-off
-  // started elsewhere on the same wallet.
   const purchaseStartedRef = useRef(false);
   useEffect(() => {
     if (credits.pending && purchaseStartedRef.current) {
@@ -221,7 +189,6 @@ export function useDesktopProviderChoice({
                 ...(context.credits.defaultModel !== undefined
                   ? { defaultModel: context.credits.defaultModel }
                   : {}),
-                // A blocked move never hides a purchase.
                 ...(credits.balance === 'spendable' &&
                 context.credits.useBlockedReason !== undefined
                   ? { blockedReason: context.credits.useBlockedReason }
@@ -258,8 +225,6 @@ export function useDesktopProviderChoice({
       mountedRef.current = false;
     };
   }, []);
-  // The list just handed focus to a sign-in: closing it must not pull focus
-  // back to the composer behind the sign-in.
   const signInHandoffRef = useRef(false);
   const stillInOrigin = useCallback(
     (): boolean =>
@@ -281,15 +246,11 @@ export function useDesktopProviderChoice({
       if (context === undefined || busyRef.current) return;
       busyRef.current = true;
       setBusy(true);
-      // A choice from the notice's Continue never opened the list, so keep
-      // where focus is now for the list a failure reopens.
       if (!open) {
         originChatKeyRef.current = context.chatKey;
         const active = document.activeElement;
         restoreFocusRef.current = active instanceof HTMLElement ? active : null;
       }
-      // Close first: the switch dialog may open next, and two modals never
-      // stack.
       setOpen(false);
       setRowError(null);
       trackCreditsRecoveryClick({
@@ -297,7 +258,6 @@ export function useDesktopProviderChoice({
         action: 'provider_use',
         provider: row.source,
       });
-      // A choice that didn't move the chat reopens the list and says so.
       const failed = (): void => {
         setRowError({
           kind: 'switch',
@@ -311,7 +271,6 @@ export function useDesktopProviderChoice({
         });
         setOpen(true);
       };
-      // Started inside the chain, so even a synchronous throw ends `busy`.
       void Promise.resolve()
         .then(() => context.onUse(row))
         .then((moved) => {
@@ -347,12 +306,8 @@ export function useDesktopProviderChoice({
           },
         });
       };
-      // Ask the window's host first: the list closes only once the sign-in
-      // is someone else's to keep open.
       const opened = openProviderSignIn(source, ({ startFailed }) => {
         signInHandoffRef.current = false;
-        // Only the list that started the sign-in, still showing the same
-        // chat, takes it back; never another chat's after navigation.
         const sameList =
           stillInOrigin() && originChatKeyRef.current === chatKey;
         if (!sameList) return;
@@ -385,8 +340,6 @@ export function useDesktopProviderChoice({
     restoreFocusRef.current = active instanceof HTMLElement ? active : null;
     trackCreditsRecoveryClick({ surface, action: 'provider_switch_open' });
     setRowError(null);
-    // A purchase that never started (a cancelled gate, a failed open) must
-    // not let a later hand-off close this new list.
     purchaseStartedRef.current = false;
     setOpen(true);
   }, [surface]);
@@ -422,8 +375,6 @@ export function useDesktopProviderChoice({
           ? sourceName(choices.primary.source, context.gatewayName)
           : '',
       onContinue: (): void => {
-        // Re-resolve at click time: a turn or a sign-in can change the
-        // facts after render. Anything but a usable row opens the list.
         const now = latest.current;
         const source =
           now?.primary.kind === 'continue-with' ? now.primary.source : null;
@@ -438,33 +389,16 @@ export function useDesktopProviderChoice({
   };
 }
 
-/**
- * The desktop's Switch provider dialog. Subscription rows connect through the
- * same sign-in modal as first run, rendered by the window's
- * `DesktopProviderSignInHost` so it outlives this list and its notice. After
- * a successful sign-in the row becomes `use`; it does not act on its own
- * (CAN-6860), and the AI gateway row's Set up opens the
- * same gateway setup as first run (`useDesktopAiGatewayEntry`); credits rows render the notice's own
- * purchase control (`renderCreditsAction`), so a purchase started here is
- * the notice's hand-off and its Check again takes over once the dialog
- * closes.
- */
 export function DesktopProviderChoiceDialog({
   choice,
   renderCreditsAction,
 }: {
   readonly choice: DesktopProviderChoice | null;
-  /** The credits row's buy, sign-in or Check again control. */
   readonly renderCreditsAction: (row: DesktopChoiceRow) => ReactNode;
 }): JSX.Element | null {
-  // AI gateway setup, as first run offers it. The list closes before the
-  // setup dialog opens, so two modals never stack, and reopens after a save
-  // so the configured gateway shows.
   const gateway = useDesktopAiGatewayEntry();
   const [gatewaySetupOpen, setGatewaySetupOpen] = useState(false);
   if (choice === null) {
-    // The notice went away: setup it opened must not reappear on its own
-    // when a notice shows again.
     if (gatewaySetupOpen) setGatewaySetupOpen(false);
     return null;
   }
@@ -477,10 +411,6 @@ export function DesktopProviderChoiceDialog({
     choice.closeDialog();
     setGatewaySetupOpen(true);
   };
-  // The gateway row's name, mark and description follow its setup: the
-  // option before setup, then the configured gateway and whether this
-  // computer can use it. The current gateway may be unlisted (the header
-  // explains it), so `current` counts too.
   const gatewayRowReady = [
     ...choice.choices.rows,
     ...(choice.choices.current !== null ? [choice.choices.current] : []),
@@ -490,8 +420,6 @@ export function DesktopProviderChoiceDialog({
     credits: {
       ...DESKTOP_PROVIDER_PRESENTATION.credits,
       name: SOURCE_NAMES.credits,
-      // A known empty balance replaces the description; an unknown one
-      // keeps it.
       description:
         choice.creditsBalance === 'empty'
           ? CREDITS_ROW_EMPTY_DESCRIPTION
@@ -571,7 +499,6 @@ export function DesktopProviderChoiceDialog({
           key={gateway.dialogKey}
           client={gateway.client}
           organizationId={gateway.organizationId}
-          // Cancel returns to the list setup was opened from.
           onClose={() => {
             setGatewaySetupOpen(false);
             choice.openDialog();

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { open, rm } from 'node:fs/promises';
+import { open, rm, stat } from 'node:fs/promises';
 import { constants as osConstants } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { flushDirectory } from '@canopy/core-platform/directory-flush';
 import { renameWithRetry } from '@canopy/core-platform/rename-with-retry';
@@ -32,60 +32,255 @@ import type {
   CopilotProcessSpawner,
 } from '@canopy/copilot-recipient/runtime';
 import {
+  DeviceFlowRefreshRejectedError,
+  refreshDeviceGrant,
+  type DeviceFlowGrant,
+} from '@canopy/desktop-shared/node/copilot/device-flow';
+import {
   copilotExecutableName,
   getCopilotRuntimeArtifact,
   type CopilotRuntimeArtifact,
 } from '@canopy/desktop-shared/node/copilot/runtime-metadata';
 import { verifyManagedExecutable } from '@canopy/desktop-shared/node/managed-runtime/verification';
 import type {
+  CanopyJsonValue,
+  CopilotPolicyProjection,
+} from '@canopy/protocol/canopy-core';
+import type {
   CopilotProbeFailure,
   CopilotVaultPilotOptions,
 } from './copilot-pilot';
+import type {
+  DaemonCopilotPolicyProjection,
+  DaemonCopilotPolicyStore,
+} from './copilot-vault-connection';
+import {
+  daemonCopilotRuntimeReceiptsDir,
+  daemonCopilotRuntimeStateDir,
+} from './copilot-runtime-folders';
 import {
   applyDaemonGuardedChildEnv,
   type DaemonEgressPolicy,
 } from './egress-policy';
 
-/*
- * CAN-10638 C2b-2: the daemon's Copilot runtime source for the vault pilot,
- * not yet composed (C2a wires it). Electron main keeps installing the pinned
- * CLI under <data>/copilot-runtime; the daemon only verifies it, and starts it
- * through its own execution process services. It keeps its own receipt and
- * state directories, so main's startup reaper never touches a daemon runtime.
- */
-
-/** The projected launch policy for one key, from the policy store (S1b/C2a). */
 export interface DaemonCopilotLaunch {
   readonly policy: CopilotLocalPolicy;
   readonly owner: CopilotProcessOwner;
-  /** The projected main environment; the runtime scrubs it before spawn. */
   readonly environment: Readonly<Record<string, string | undefined>>;
+}
+
+type JsonRecord = { readonly [key: string]: CanopyJsonValue };
+type CopilotMcpServer = NonNullable<CopilotLocalPolicy['mcpServers']>[string];
+type CopilotTool = NonNullable<CopilotLocalPolicy['tools']>[number];
+type ProjectedTool = NonNullable<CopilotPolicyProjection['tools']>[number];
+
+function unsupportedLaunch(): never {
+  throw new Error('Copilot launch policy is unsupported.');
+}
+
+function jsonRecord(value: CanopyJsonValue | undefined): JsonRecord {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return unsupportedLaunch();
+  return value;
+}
+
+function member(record: JsonRecord, key: string): CanopyJsonValue | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key)
+    ? record[key]
+    : undefined;
+}
+
+function onlyMembers(record: JsonRecord, allowed: ReadonlySet<string>): void {
+  if (Object.keys(record).some((key) => !allowed.has(key))) unsupportedLaunch();
+}
+
+function absoluteDirectory(value: string): string {
+  return isAbsolute(value) ? value : unsupportedLaunch();
+}
+
+function text(value: CanopyJsonValue | undefined): string {
+  return typeof value === 'string' ? value : unsupportedLaunch();
+}
+
+function optionalText(value: CanopyJsonValue | undefined): string | undefined {
+  return value === undefined ? undefined : text(value);
+}
+
+function optionalTexts(
+  value: CanopyJsonValue | undefined,
+): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) return unsupportedLaunch();
+  return value.map(text);
+}
+
+function optionalTextRecord(
+  value: CanopyJsonValue | undefined,
+): Record<string, string> | undefined {
+  if (value === undefined) return undefined;
+  return Object.fromEntries(
+    Object.entries(jsonRecord(value)).map(([key, entry]) => [key, text(entry)]),
+  );
+}
+
+const MCP_STDIO_MEMBERS: ReadonlySet<string> = new Set([
+  'type',
+  'command',
+  'args',
+  'env',
+  'workingDirectory',
+  'tools',
+  'timeout',
+]);
+const MCP_REMOTE_MEMBERS: ReadonlySet<string> = new Set([
+  'type',
+  'url',
+  'headers',
+  'tools',
+  'timeout',
+]);
+
+function mcpServer(value: CanopyJsonValue): CopilotMcpServer {
+  const server = jsonRecord(value);
+  const type = optionalText(member(server, 'type'));
+  const tools = optionalTexts(member(server, 'tools'));
+  const timeout = member(server, 'timeout');
+  if (timeout !== undefined && typeof timeout !== 'number')
+    return unsupportedLaunch();
+  const shared = {
+    ...(tools && { tools }),
+    ...(timeout !== undefined && { timeout }),
+  };
+  if (type === 'http' || type === 'sse') {
+    onlyMembers(server, MCP_REMOTE_MEMBERS);
+    const headers = optionalTextRecord(member(server, 'headers'));
+    return {
+      type,
+      url: text(member(server, 'url')),
+      ...(headers && { headers }),
+      ...shared,
+    };
+  }
+  const local =
+    type === undefined
+      ? undefined
+      : type === 'local' || type === 'stdio'
+        ? type
+        : unsupportedLaunch();
+  onlyMembers(server, MCP_STDIO_MEMBERS);
+  const args = optionalTexts(member(server, 'args'));
+  const env = optionalTextRecord(member(server, 'env'));
+  const workingDirectory = optionalText(member(server, 'workingDirectory'));
+  return {
+    ...(local && { type: local }),
+    command: text(member(server, 'command')),
+    ...(args && { args }),
+    ...(env && { env }),
+    ...(workingDirectory !== undefined && { workingDirectory }),
+    ...shared,
+  };
+}
+
+function toolDefinition(tool: ProjectedTool): CopilotTool {
+  return {
+    name: tool.name,
+    ...(tool.description !== undefined && { description: tool.description }),
+    ...(tool.parameters !== undefined && {
+      parameters: jsonRecord(tool.parameters),
+    }),
+    ...(tool.overridesBuiltInTool !== undefined && {
+      overridesBuiltInTool: tool.overridesBuiltInTool,
+    }),
+    ...(tool.skipPermission !== undefined && {
+      skipPermission: tool.skipPermission,
+    }),
+    ...(tool.defer !== undefined && { defer: tool.defer }),
+  };
+}
+
+export function daemonCopilotLaunchFrom(
+  projection: DaemonCopilotPolicyProjection,
+  stateDirectory: string,
+): DaemonCopilotLaunch {
+  const { policy, launch } = projection;
+  if (!launch.environment) return unsupportedLaunch();
+  const owner = { kind: launch.owner.kind, id: launch.owner.id };
+  const environment = { ...launch.environment };
+  const cwd =
+    launch.cwd === undefined ? undefined : absoluteDirectory(launch.cwd);
+  if (!policy)
+    return {
+      policy: {
+        workingDirectory: cwd ?? stateDirectory,
+        configDirectory: stateDirectory,
+      },
+      owner,
+      environment,
+    };
+  const workingDirectory = absoluteDirectory(policy.workingDirectory);
+  if (cwd !== undefined && resolve(cwd) !== resolve(workingDirectory))
+    return unsupportedLaunch();
+  const { mcpServers, tools } = policy;
+  return {
+    policy: {
+      workingDirectory,
+      configDirectory: policy.configDirectory,
+      ...(policy.systemPrompt !== undefined && {
+        systemPrompt: policy.systemPrompt,
+      }),
+      ...(mcpServers && {
+        mcpServers: Object.fromEntries(
+          Object.entries(mcpServers).map(([name, server]) => [
+            name,
+            mcpServer(server),
+          ]),
+        ),
+      }),
+      ...(policy.skillDirectories && {
+        skillDirectories: [...policy.skillDirectories],
+      }),
+      ...(policy.secretValues && { secretValues: [...policy.secretValues] }),
+      ...(policy.timeoutMs !== undefined && { timeoutMs: policy.timeoutMs }),
+      ...(tools && { tools: tools.map(toolDefinition) }),
+    },
+    owner,
+    environment,
+  };
+}
+
+export function daemonCopilotLaunchResolver(
+  policies: Pick<DaemonCopilotPolicyStore, 'resolve'>,
+  dataRoot: string,
+): (policyKey: string) => DaemonCopilotLaunch | undefined {
+  const stateDirectory = daemonCopilotRuntimeStateDir(dataRoot);
+  return (policyKey) => {
+    const projection = policies.resolve(policyKey);
+    return projection && daemonCopilotLaunchFrom(projection, stateDirectory);
+  };
 }
 
 export interface DaemonCopilotRuntimeOptions {
   readonly os: PlatformOperatingSystem;
   readonly arch: string;
   readonly dataRoot: string;
-  /** The daemon's own environment snapshot: the default launch's environment. */
   readonly environment: Readonly<Record<string, string | undefined>>;
   readonly executionProcesses: PlatformExecutionProcessServices;
   readonly egress: DaemonEgressPolicy;
-  /** Undefined when the store holds no launch for the key. */
   readonly resolveLaunch?: (
     policyKey: string,
   ) =>
     | DaemonCopilotLaunch
     | undefined
     | Promise<DaemonCopilotLaunch | undefined>;
-  /** Test seam; defaults to this build's pinned artifact for os/arch. */
   readonly artifact?: () =>
     | Pick<CopilotRuntimeArtifact, 'version' | 'executableSha256'>
     | undefined;
+  readonly gitHubBaseUrl?: string;
 }
 
 export type DaemonCopilotRuntimeSource = Pick<
   CopilotVaultPilotOptions,
-  'capable' | 'start' | 'classifyProbeFailure'
+  'capable' | 'start' | 'classifyProbeFailure' | 'refresh'
 > &
   Required<
     Pick<
@@ -99,21 +294,15 @@ const DEFAULT_OWNER: CopilotProcessOwner = Object.freeze({
   id: 'copilot-use-probe',
 });
 
-/** One recovery namespace per receipt directory, however many sources share it. */
 const receiptOwners = new Map<string, object>();
 
-export function daemonCopilotRuntimeReceiptsDir(dataRoot: string): string {
-  return join(dataRoot, 'daemon-copilot-runtime-receipts');
-}
-
-export function daemonCopilotRuntimeStateDir(dataRoot: string): string {
-  return join(dataRoot, 'daemon-copilot-runtime-state');
-}
+export { daemonCopilotRuntimeReceiptsDir, daemonCopilotRuntimeStateDir };
 
 export function createDaemonCopilotRuntimeSource(
   options: DaemonCopilotRuntimeOptions,
 ): DaemonCopilotRuntimeSource {
   const { os, dataRoot } = options;
+  const refresh = daemonCopilotGrantRefresh(options.gitHubBaseUrl);
   const artifact =
     options.artifact ??
     ((): CopilotRuntimeArtifact | undefined =>
@@ -132,8 +321,6 @@ export function createDaemonCopilotRuntimeSource(
   async function launchFor(
     policyKey: string | undefined,
   ): Promise<DaemonCopilotLaunch> {
-    // No key is setup or discovery. A key the store no longer holds fails
-    // closed: its turn must not widen to the daemon's own cwd and environment.
     if (policyKey === undefined)
       return {
         policy: { workingDirectory: stateDir, configDirectory: stateDir },
@@ -181,14 +368,69 @@ export function createDaemonCopilotRuntimeSource(
       );
     },
     classifyProbeFailure: classifyDaemonCopilotProbeFailure,
+    refresh,
   });
 }
 
-/**
- * The pilot's three probe outcomes from the shared Copilot refusal policy,
- * in main's order: network evidence, then a policy refusal, then any other
- * refusal, a 403 for a missing seat included.
- */
+type CopilotGrantRefresh = CopilotVaultPilotOptions['refresh'];
+type CopilotHeldGrant = Parameters<CopilotGrantRefresh>[0];
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+function gitHubOrigin(value: string): string {
+  const url = new URL(value);
+  const secure =
+    url.protocol === 'https:' ||
+    (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname));
+  if (
+    !secure ||
+    url.username !== '' ||
+    url.password !== '' ||
+    url.pathname !== '/' ||
+    url.search !== '' ||
+    url.hash !== ''
+  )
+    throw new Error('Copilot refresh origin is invalid.');
+  return url.origin;
+}
+
+export function daemonCopilotGrantRefresh(
+  gitHubBaseUrl?: string,
+): CopilotGrantRefresh {
+  const baseUrl =
+    gitHubBaseUrl === undefined ? undefined : gitHubOrigin(gitHubBaseUrl);
+  return async (grant: CopilotHeldGrant, signal: AbortSignal) => {
+    if (!grant.clientId || !grant.refreshToken)
+      throw new Error('Copilot grant cannot be refreshed.');
+    let next: DeviceFlowGrant;
+    try {
+      next = await refreshDeviceGrant(
+        { clientId: grant.clientId, ...(baseUrl && { baseUrl }) },
+        grant.refreshToken,
+        signal,
+      );
+    } catch (error) {
+      return error instanceof DeviceFlowRefreshRejectedError
+        ? { kind: 'rejected' }
+        : { kind: 'lost' };
+    }
+    return {
+      kind: 'success',
+      grant: {
+        version: grant.version,
+        host: grant.host,
+        login: grant.login,
+        id: grant.id,
+        clientId: grant.clientId,
+        accessToken: next.accessToken,
+        accessTokenExpiresAt: next.accessTokenExpiresAt,
+        refreshToken: next.refreshToken,
+        refreshTokenExpiresAt: next.refreshTokenExpiresAt,
+      },
+    };
+  };
+}
+
 function classifyDaemonCopilotProbeFailure(
   error: unknown,
 ): CopilotProbeFailure {
@@ -202,11 +444,24 @@ const notInstalled = (): CopilotRecipientFailure =>
     'not_installed',
   );
 
-/**
- * Verify before spawning: a missing Windows executable starts with no errno,
- * so the spawn cannot classify it. Any unusable runtime is `not_installed`,
- * which main repairs by installing again; a cancellation stays one.
- */
+export function daemonCopilotExecutable(
+  dataRoot: string,
+  version: string,
+  os: PlatformOperatingSystem,
+): string {
+  return join(dataRoot, 'copilot-runtime', version, copilotExecutableName(os));
+}
+
+export async function daemonCopilotInstalled(
+  dataRoot: string,
+  os: PlatformOperatingSystem,
+): Promise<boolean> {
+  const version = getCopilotRuntimeArtifact(os, process.arch)?.version;
+  if (version === undefined) return false;
+  const file = await stat(daemonCopilotExecutable(dataRoot, version, os));
+  return file.isFile();
+}
+
 async function verifiedExecutable(
   pinned:
     | Pick<CopilotRuntimeArtifact, 'version' | 'executableSha256'>
@@ -216,12 +471,7 @@ async function verifiedExecutable(
   signal: AbortSignal,
 ): Promise<{ readonly path: string; readonly version: string }> {
   if (!pinned || !/^\d+\.\d+\.\d+$/.test(pinned.version)) throw notInstalled();
-  const executable = join(
-    dataRoot,
-    'copilot-runtime',
-    pinned.version,
-    copilotExecutableName(os),
-  );
+  const executable = daemonCopilotExecutable(dataRoot, pinned.version, os);
   try {
     await verifyManagedExecutable(
       executable,
@@ -236,7 +486,6 @@ async function verifiedExecutable(
   return { path: executable, version: pinned.version };
 }
 
-/** tmp → fsync → rename → directory flush; the daemon has no shared durable writer. */
 export function daemonCopilotReceiptStorage(
   os: PlatformOperatingSystem,
 ): CopilotReceiptStorage {
@@ -267,11 +516,6 @@ export function daemonCopilotReceiptStorage(
   });
 }
 
-/**
- * The child's whole environment: defined values only. Windows keys appear
- * once each, the first in sorted order, as Node's spawn (main's) keeps them,
- * so the runtime's `NO_COLOR` beats an inherited `no_color`.
- */
 function daemonCopilotChildEnvironment(
   os: PlatformOperatingSystem,
   env: Readonly<Record<string, string | undefined>>,
@@ -303,10 +547,8 @@ const isSignal = (value: string): value is NodeJS.Signals =>
 const nodeSignal = (signal: string | null): NodeJS.Signals | null =>
   signal !== null && isSignal(signal) ? signal : null;
 
-/** Under the runtime's 1.5 s cleanup deadline, which waits for 'close'. */
 const OUTPUT_DRAIN_MS = 500;
 
-/** Whether the promise settles within `ms`; the timer never holds the process. */
 function settlesWithin(
   promise: Promise<unknown>,
   ms: number,
@@ -321,7 +563,6 @@ function settlesWithin(
   });
 }
 
-/** The errno a failed POSIX spawn carries, for the runtime's ENOENT check. */
 function spawnErrno(error: unknown): string | undefined {
   const details: unknown =
     error && typeof error === 'object'
@@ -334,20 +575,9 @@ function spawnErrno(error: unknown): string | undefined {
   return typeof errno === 'string' ? errno : undefined;
 }
 
-/**
- * A CopilotProcess over one execution process. It exists before its child:
- * `pid` stays undefined until `spawned` settles, and a start failure is one
- * 'error' then 'close'. 'exit' is the root's own exit, before survivors
- * release its pipes, so the runtime never snapshots a pid that may have
- * been reused. After it the runtime stops nothing, so the tree is stopped
- * here; 'close' follows the outcome, once every pipe is released or its
- * output discarded, after one 'error' when that stop is unconfirmed or
- * the root was lost.
- */
 class ExecutionCopilotProcess extends EventEmitter implements CopilotProcess {
   readonly stdin = null;
   readonly stdout = new PassThrough();
-  // The runtime only drains stderr; the request discards it at the source.
   readonly stderr = new PassThrough().end();
   readonly spawned: Promise<void>;
   private child: PlatformExecutionProcess | undefined;
@@ -361,7 +591,6 @@ class ExecutionCopilotProcess extends EventEmitter implements CopilotProcess {
     this.closed = new Promise<void>((resolveClosed) => {
       this.markClosed = resolveClosed;
     });
-    // Deferred, so the runtime attaches its listeners first.
     this.started = Promise.resolve()
       .then(start)
       .then(
@@ -375,15 +604,12 @@ class ExecutionCopilotProcess extends EventEmitter implements CopilotProcess {
     return this.child?.pid;
   }
 
-  /** TERM to the tree, KILL after its grace (graceful mode's own 2 s); resolves after close. */
   stop(): Promise<void> {
     this.stopping ??= (async (): Promise<void> => {
-      // A stop before the start resolves stops the child once it exists.
       const child = await this.started;
       if (child) await child.terminate({ mode: 'graceful' });
       await this.closed;
     })().catch((error: unknown) => {
-      // A failed stop may be retried; concurrent callers share one attempt.
       this.stopping = undefined;
       throw error;
     });
@@ -395,28 +621,17 @@ class ExecutionCopilotProcess extends EventEmitter implements CopilotProcess {
     const pumped = pump(child.stdout, this.stdout);
     void (child.exited ?? child.outcome).then(async (exit) => {
       this.emit('exit', exit.code, nodeSignal(exit.signal));
-      // The runtime stops snapshotting the pid on 'exit' and stops nothing
-      // after it, so the rest of the tree is stopped through custody now,
-      // pipe holders included. Forced, as main SIGKILLs leftovers: a TERM
-      // grace (2 s) would outlast the runtime's 1.5 s cleanup deadline.
       const stopped = await child
         .terminate({ mode: 'force', keepOutput: true })
         .then(
           () => true,
           () => false,
         );
-      // What custody's members wrote is still delivered. A holder outside
-      // custody (a POSIX setsid descendant) can keep the pipe open forever,
-      // so the output is discarded after a short drain and 'close' follows.
       if (!stopped || !(await settlesWithin(child.outcome, OUTPUT_DRAIN_MS)))
         await child.terminate({ mode: 'force' }).catch(() => undefined);
     });
     void child.outcome.then(async (outcome) => {
       await pumped;
-      // A retry. A tree the service cannot confirm stopped stays in its
-      // custody until shutdown. That, or a root never seen to end (`lost`,
-      // even if this retry empties the tree), is one 'error' before 'close':
-      // a startup then fails instead of reading as an exit.
       const failed = await child.terminate({ mode: 'force' }).then(
         () => undefined,
         (error: unknown) => ({ error }),
@@ -435,7 +650,6 @@ class ExecutionCopilotProcess extends EventEmitter implements CopilotProcess {
   }
 
   private fail(error: unknown): undefined {
-    // POSIX: the errno lets the runtime classify a missing executable.
     const errno = spawnErrno(error);
     this.stdout.end();
     this.emit(
@@ -452,14 +666,12 @@ class ExecutionCopilotProcess extends EventEmitter implements CopilotProcess {
   }
 }
 
-/** The runtime's synchronous spawner over asynchronous execution processes. */
 export function copilotProcessSpawner(
   os: PlatformOperatingSystem,
   processes: PlatformExecutionProcessServices,
 ): CopilotProcessSpawner {
   return (request): CopilotProcess =>
     new ExecutionCopilotProcess(() => {
-      // No owner field crosses PlatformExecutionRequest; it is only checked.
       const { owner } = request;
       if (
         owner.id.length === 0 ||
@@ -478,7 +690,6 @@ export function copilotProcessSpawner(
     });
 }
 
-/** Delivers credit-window output into a stream, acknowledging every read. */
 async function pump(
   output: PlatformExecutionOutput,
   sink: PassThrough,
@@ -489,8 +700,6 @@ async function pump(
       sink.write(bytes);
     }
   } catch {
-    // The outcome waits for every stream's delivery or discard; without the
-    // discard a failed read would hold 'exit' and 'close' back forever.
     output.discard();
   } finally {
     sink.end();

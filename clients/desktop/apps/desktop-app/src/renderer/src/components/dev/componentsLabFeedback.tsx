@@ -8,6 +8,7 @@ import {
   ErrorState,
   Notice,
   NoticeButton,
+  ToastCardNotice,
   ToastNotice,
   ToastStack,
   type NoticeIntent,
@@ -58,7 +59,6 @@ const INTENTS: readonly {
   },
 ];
 
-// A long path shortens in its middle; hover shows it and copy copies it.
 const LONG_PATH_BODY =
   'Branch "sam/thinking-lightbulb-restore" is already checked out at /Users/sam/.unstoppable-code/workspaces/canopy/worktrees/sloth';
 
@@ -68,10 +68,6 @@ const noop = (): void => undefined;
 
 const WAIT_SPECIMEN_DELAY_MS = 60 * 60 * 1000;
 
-/**
- * A failed operation as the banner receives it: a generic daemon failure, or
- * a rate limit an hour from now, with the advice its operation gave.
- */
 function useLabOperationFailure(
   shape: 'defect' | 'wait',
   advice: OperationRetryAdvice | undefined,
@@ -225,6 +221,10 @@ interface LabToast extends ToastStackItem {
 
 export function ToastSpecimen(): JSX.Element {
   const [toasts, setToasts] = useState<readonly LabToast[]>([]);
+  const [condition, setCondition] = useState<'off' | 'fixed' | 'dismissible'>(
+    'off',
+  );
+  const [serviceDown, setServiceDown] = useState(false);
   const push = (intent: NoticeIntent, longPath = false): void => {
     const sample = INTENTS.find((item) => item.intent === intent);
     if (!sample) return;
@@ -244,7 +244,7 @@ export function ToastSpecimen(): JSX.Element {
   return (
     <SpecimenPanel>
       <SpecimenCell
-        label="Live: toasts stack in the bottom-right corner, three at most"
+        label="Live: toasts stack in the bottom-right corner, three cards at most"
         wide
       >
         {INTENTS.map(({ intent }) => (
@@ -260,10 +260,67 @@ export function ToastSpecimen(): JSX.Element {
           Show a long path
         </Button>
       </SpecimenCell>
+      <SpecimenCell
+        label="Live: a condition card is never hidden by the limit. Toasts use the slots left, the newest always shows, and hover or focus spreads the stack to a condition under them"
+        wide
+      >
+        <Button
+          size="compact"
+          onClick={(): void => setCondition('dismissible')}
+        >
+          Show a condition that can be dismissed
+        </Button>
+        <Button size="compact" onClick={(): void => setCondition('fixed')}>
+          Show a condition that stays
+        </Button>
+        <Button size="compact" onClick={(): void => setCondition('off')}>
+          Clear the condition
+        </Button>
+        <Button
+          size="compact"
+          onClick={(): void => setServiceDown((shown) => !shown)}
+        >
+          {serviceDown ? 'Clear the second condition' : 'Show a second one'}
+        </Button>
+      </SpecimenCell>
       <ToastStack
         toasts={toasts}
         placement="bottom-right"
         onClose={close}
+        notices={
+          <>
+            {condition === 'off' ? null : (
+              <ToastCardNotice
+                intent="attention"
+                title="Some workspace changes are blocked"
+                {...(condition === 'dismissible'
+                  ? { onDismiss: (): void => setCondition('off') }
+                  : {})}
+                actions={<Button size="sm">Restart for recovery</Button>}
+              >
+                <p>
+                  Restart for recovery to inspect the records and choose what to
+                  do.
+                </p>
+                <p>Copy details lists 3 items.</p>
+              </ToastCardNotice>
+            )}
+            {serviceDown ? (
+              <ToastCardNotice
+                intent="attention"
+                title="Background service is not running"
+                onDismiss={(): void => setServiceDown(false)}
+                actions={
+                  <Button variant="primary" size="sm">
+                    Try again
+                  </Button>
+                }
+              >
+                <p>Chats and workflows are paused until it starts.</p>
+              </ToastCardNotice>
+            ) : null}
+          </>
+        }
         renderToast={(toast): JSX.Element => (
           <ToastNotice
             intent={toast.intent}

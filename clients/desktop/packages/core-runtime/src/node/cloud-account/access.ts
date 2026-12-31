@@ -18,7 +18,6 @@ import {
   isGuestCloudAccount,
 } from './record';
 
-/** Nonsecret decisions from one snapshot; the account record stays in custody. */
 export type CloudAccountAccessRead =
   | CloudAccountAuthorityFailure
   | {
@@ -54,7 +53,6 @@ export async function readCloudAccountAccess(
   return projectCloudAccountAccess(await authority.read());
 }
 
-/** Internal snapshot projection shared with the authorization port. */
 export function projectCloudAccountAccess(
   read: CloudAccountAuthorityRead,
 ): CloudAccountAccessRead {
@@ -82,7 +80,6 @@ export function projectCloudAccountAccess(
       scope: 'owner' | 'union',
     ): boolean | null => {
       const record = read.record;
-      // Same organization id normalization as evaluateCloudModelPolicy.
       const ownerOrganization =
         owner.kind === 'organization'
           ? owner.organizationId.trim().toLowerCase()

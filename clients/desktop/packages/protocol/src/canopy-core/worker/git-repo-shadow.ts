@@ -8,7 +8,6 @@ import { CanopyErrorPayloadSchema } from '../errors';
 import { WORKER_GIT_GRANTS } from './git';
 import { WorkerGitRecordedRepositoryScopeSchema } from './git-branch-writes';
 
-/** The most shadow keys one reconcile reports as reaped. */
 export const WORKER_GIT_REPO_SHADOW_MAX_REAPED = 1_000;
 
 export const WORKER_GIT_REPO_SHADOW_ERROR_CODES = [
@@ -26,12 +25,6 @@ export const WorkerGitRepoShadowErrorSchema = CanopyErrorPayloadSchema.extend({
   code: z.enum(WORKER_GIT_REPO_SHADOW_ERROR_CODES).optional(),
 });
 
-/**
- * Why a foreground caller needs the shadow. The daemon owns every freshness
- * and failure-cache decision: `discovery` retries a cached missing default
- * branch once after the remote's HEAD answers, and `health` always probes past
- * the failure cache. No caller supplies a path, an age or a callback.
- */
 export const WorkerGitRepoShadowPurposeSchema = z.enum([
   'discovery',
   'index',
@@ -49,7 +42,6 @@ export type WorkerGitRepoShadowEnsureParams = z.output<
   typeof WorkerGitCheckoutRepoShadowEnsureParamsSchema
 >;
 
-/** A detached checkout succeeded from local origin refs after fetch failed. */
 const staleSchema = z.strictObject({
   reason: z.literal('fetchFailed'),
   cause: z.enum(['authFailed', 'originUnavailable', 'exitStatus', 'timeout']),
@@ -66,35 +58,22 @@ export const WorkerGitCheckoutRepoShadowEnsureResultSchema =
       lastSyncAt: z.string().min(1).max(64),
       stale: staleSchema.optional(),
     }),
-    /** Discovery only: the remote names no HEAD, so there is no baseline. */
     z.strictObject({ outcome: z.literal('noDefaultBranch') }),
   ]);
 export type WorkerGitRepoShadowEnsureResult = z.output<
   typeof WorkerGitCheckoutRepoShadowEnsureResultSchema
 >;
 
-/**
- * `baselineRead`: refresh stale or missing shadows of the recorded workspace
- * source repositories. `workspaceDeleted`: reap shadows no recorded workspace
- * references any more, after their pins end.
- */
 export const WorkerGitRepoShadowReconcileParamsSchema = z.strictObject({
   reason: z.enum(['baselineRead', 'workspaceDeleted']),
 });
 
 export const WorkerGitRepoShadowReconcileResultSchema = z.strictObject({
-  /** Opaque shadow directory keys whose checkout and metadata were removed. */
   reapedShadowKeys: z
     .array(z.string().regex(/^[0-9a-f]{16}$/))
     .max(WORKER_GIT_REPO_SHADOW_MAX_REAPED),
 });
 
-/**
- * The repository shadow single writer on the core daemon (CAN-9912): every
- * shadow checkout, its metadata and its Git worktree registration change only
- * there, over recorded repository identities. Code Graph builds hold a shadow
- * through the owner-only `core.repoShadow.pin.*` instead.
- */
 export const WORKER_GIT_REPO_SHADOW_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('worker', {
     'worker.git.checkout.repoShadow.ensure': defineCanopyInstruction({

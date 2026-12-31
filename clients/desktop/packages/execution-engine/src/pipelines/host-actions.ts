@@ -1,22 +1,10 @@
-/**
- * Browser-safe contracts for pipeline host steps (`runs.using: host`).
- *
- * The shared executor (worker side) parses inputs and raises one typed request
- * through `ExecutionRuntime.pipelineHostActions`; the desktop host (core side)
- * applies policy and does the work. Hosts without the port fail the step with
- * `failure_reason: needs_desktop`; a port that doesn't declare the action
- * fails it with `needs_host` (CAN-6082). Either way, an action with a Node
- * `runs.fallback` runs that instead.
- */
 import {
   SIDEBAR_ITEM_GROUP_COLORS,
   type SidebarItemGroupColor,
 } from '@canopy/protocol/sidebar';
 
-/** Output key carrying the typed failure reason; `''` when the step succeeded. */
 export const PIPELINE_HOST_FAILURE_REASON_OUTPUT = 'failure_reason';
 
-/** Closed set of typed host-step failure codes. Later phases emit the rest. */
 export const PIPELINE_HOST_FAILURE_REASONS = [
   'not_found',
   'advisor_access_disabled',
@@ -31,8 +19,13 @@ export const PIPELINE_HOST_FAILURE_REASONS = [
   'setup_timed_out',
   'turn_failed',
   'reply_timed_out',
-  // CAN-5727: the watched turn was refused because its AI Credits ran out.
   'no_credits',
+  'needs_sign_in',
+  'navigation_blocked',
+  'action_failed',
+  'outcome_unknown',
+  'approval_required',
+  'upload_refused',
 ] as const;
 
 export type PipelineHostFailureReason =
@@ -41,10 +34,6 @@ export type PipelineHostFailureReason =
 export const PIPELINE_NEEDS_DESKTOP_MESSAGE =
   'This step needs the desktop app.';
 
-/**
- * The `needs_host` message: the step's action and the host that runs the
- * workflow, which names itself (for example "the desktop app").
- */
 export function pipelineNeedsHostMessage(
   actionId: PipelineHostActionId,
   hostName: string,
@@ -52,7 +41,6 @@ export function pipelineNeedsHostMessage(
   return `The ${actionId} step can't run in ${hostName}.`;
 }
 
-/** A typed refusal a host adapter (or the CAN-4541 owner check) throws; the adapter turns it into a failure result. */
 export class PipelineHostRefusal extends Error {
   constructor(
     readonly failureReason: PipelineHostFailureReason,
@@ -71,14 +59,11 @@ const PIPELINE_HOST_ACTION_IDS = [
   'send-agent-message',
   'wait-for-agent-reply',
   'github-publish-review',
+  'browser-actions',
 ] as const;
 
 export type PipelineHostActionId = (typeof PIPELINE_HOST_ACTION_IDS)[number];
 
-/**
- * Every host action. The desktop app, the daemon pipeline host and the routed
- * CLI each answer all of them, as before host ports declared support (CAN-6082).
- */
 export const EVERY_PIPELINE_HOST_ACTION: ReadonlySet<PipelineHostActionId> =
   new Set(PIPELINE_HOST_ACTION_IDS);
 
@@ -88,7 +73,6 @@ export function isPipelineHostActionId(
   return PIPELINE_HOST_ACTION_IDS.some((id) => id === value);
 }
 
-/** `group` is a name, `groupId` an existing `grp-*` id, `remove` clears membership. Exactly one. */
 export type MoveToGroupTarget =
   | { kind: 'name'; name: string; color?: SidebarItemGroupColor }
   | { kind: 'id'; groupId: string }
@@ -117,7 +101,6 @@ const MOVE_TO_GROUP_OUTPUTS = [
   'not_grouped_reason',
 ] as const;
 
-/** Every output `''` except `grouped: 'false'`; the shape every typed failure carries. */
 export function emptyMoveToGroupOutputs(): Record<string, string> {
   const outputs: Record<string, string> = {};
   for (const name of MOVE_TO_GROUP_OUTPUTS) {
@@ -131,14 +114,10 @@ export type HostInputParse<T> =
   | { ok: true; value: T }
   | { ok: false; message: string };
 
-// Same rule as `validateId` in `node/lib/validation.ts` and the desktop app's
-// `lib/validation.ts`; duplicated because this module must stay browser-safe.
 export const SAFE_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
-// Bot ids are snake_case (`app_advisor`), so they also allow underscores.
 export const SAFE_BOT_ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
 const GROUP_ID_PREFIX = 'grp-';
 
-/** The trimmed input, or `undefined` when it is missing or blank. */
 export function presentInput(
   inputs: Record<string, string | undefined>,
   name: string,
@@ -158,7 +137,6 @@ function parseColor(value: string): SidebarItemGroupColor | undefined {
 const COLOR_NEEDS_NAME_MESSAGE =
   'move-to-group "color" applies only when "group" names a group';
 
-/** A project or bot task address, shared by host steps that take one. */
 export function parseHostTaskAddress(
   inputs: Record<string, string | undefined>,
   actionName: string,
@@ -272,7 +250,6 @@ export interface PipelineHostIdempotencyParts {
   iteration: number;
 }
 
-/** `pipeline-host:<execution>:<job>:<child or ''>:<step>:<attempt>:<iteration>`. */
 export function buildPipelineHostIdempotencyKey(
   parts: PipelineHostIdempotencyParts,
 ): string {

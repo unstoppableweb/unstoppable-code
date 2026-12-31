@@ -4,11 +4,6 @@ import { getRemoteControlRuntime } from '../remote-control/electron-remote-contr
 import type { AdvisorCredentialActionHost } from './advisor-credential-actions';
 import { loadCanopyCloudAccountPublicState } from '../lib/canopy-cloud-account-store';
 
-/**
- * The owners the window's Settings IPC handlers call (CAN-6008), as App
- * Advisor's main executors. OpenCode and Ollama act for the main window, as
- * the window's own calls do.
- */
 export function mainAdvisorCredentialActionHost(options: {
   getMainWindow: () => BrowserWindow | null;
   revealOllamaSettings: () => Promise<void>;

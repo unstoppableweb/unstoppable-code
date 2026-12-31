@@ -10,49 +10,24 @@ export interface FileSearchResult {
   repoId: string;
   repoName: string;
   rootKind: RepoFileIndex['rootKind'];
-  /**
-   * Whether the entry is git-ignored. Carried through so the renderer can
-   * dim ignored matches; callers must not filter on this field.
-   */
   isIgnored: boolean;
   score: number;
   matchedIndices: number[];
 }
 
-// Search runs on every keystroke over file indexes of up to ~170k entries, so
-// work that doesn't depend on the query is done once per `repo.files` array
-// and cached: lowercased names, an ASCII character-presence mask per name and
-// the files in the relative-path order the empty query lists. Indexes are
-// replaced rather than edited, so a new array is a new index; the length check
-// guards against an in-place edit.
-
-// One bit per printable ASCII character (32-127): three 32-bit words a name.
 const MASK_WORDS = 3;
 const MASK_FIRST_CODE = 32;
 const MASK_END_CODE = 128;
 
-// The most one fuzzy match can add per query character: a match (10), a
-// consecutive match (18), a segment start (14) and the best-run bonus (20).
 const MAX_SCORE_PER_CHAR = 62;
 const FILENAME_BONUS = 250;
 const DIRECT_PATH_MATCH_SCORE = 1_000_000;
 
-// Larger limits (quick open passes Infinity) collect every match and sort once.
 const MAX_BOUNDED_LIMIT = 1000;
 
-// `a.localeCompare(b)` without locales or options compares as a default
-// `Intl.Collator` does (ECMA-402), so this orders exactly as it; reusing one
-// collator is faster.
 const collator = new Intl.Collator();
 const compareText = collator.compare;
 
-// The ranking compares distinct filenames by collation alone and identical
-// ones by path. When two distinct filenames collate equal (Unicode
-// equivalents, ignorable characters, or punctuation under a collation that
-// ignores it), that order is inconsistent, and only the original full sort
-// reproduces its result. Distinct printable-ASCII strings collate apart
-// unless the collation ignores punctuation or case, so a bounded search keeps
-// its shortcut only while every competing filename is printable ASCII.
 const collatesPrintableAsciiApart = ((): boolean => {
   const options = collator.resolvedOptions();
   return (
@@ -75,16 +50,13 @@ function isPrintableAscii(text: string): boolean {
 interface LoweredFiles {
   filenames: string[];
   paths: string[];
-  /** MASK_WORDS words per file for the filename, then MASK_WORDS for the path. */
   masks: Int32Array;
-  /** 1 where the filename can't collate equal to a different filename. */
   distinctFilenames: Uint8Array;
 }
 
 interface PreparedFiles {
   length: number;
   lowered: LoweredFiles | null;
-  /** The files sorted by relative path: the same array when already sorted. */
   byPath: FileIndexEntry[] | null;
 }
 
@@ -146,12 +118,10 @@ function getFilesByPath(files: FileIndexEntry[]): FileIndexEntry[] {
       break;
     }
   }
-  // Array sorting is stable, so equal paths keep their index order.
   prepared.byPath = sorted ? files : files.slice().sort(comparePaths);
   return prepared.byPath;
 }
 
-/** The number of items `items.slice(0, limit)` keeps from `total` items. */
 function sliceCount(limit: number, total: number): number {
   const end = Math.trunc(limit) || 0;
   return end < 0 ? Math.max(total + end, 0) : Math.min(end, total);
@@ -176,11 +146,6 @@ function toResult(
   };
 }
 
-/**
- * Every file sorted by relative path, cut to `limit`: each repo's files in
- * their cached path order, merged across repos with ties going to the earlier
- * repo, which is what a stable sort of the concatenated files returns.
- */
 function searchEmptyQuery(
   repos: RepoFileIndex[],
   limit: number,
@@ -196,8 +161,6 @@ function searchEmptyQuery(
   const cursors = repos.map(() => 0);
   const results: FileSearchResult[] = [];
   while (results.length < count) {
-    // The repo whose next file lists first, and the one whose next file
-    // lists after it; ties go to the earlier repo.
     let best = -1;
     let second = -1;
     for (let r = 0; r < repos.length; r += 1) {
@@ -215,8 +178,6 @@ function searchEmptyQuery(
     }
     if (best === -1) break;
 
-    // Take the run of `best`'s files that list before `second`'s next file,
-    // found by galloping and then a binary search.
     const end = repos[best].files.length;
     let runEnd = end;
     if (second !== -1) {
@@ -259,7 +220,6 @@ interface PreparedQuery {
   codePoints: string[];
   hasSurrogate: boolean;
   mask: Int32Array;
-  /** The highest score a match can earn on top of its base score. */
   maxCharScore: number;
 }
 
@@ -292,13 +252,11 @@ function containsQueryChars(
   );
 }
 
-/** An upper bound on {@link scoreMatch} for this target. */
 function maxMatchScore(
   query: PreparedQuery,
   target: string,
   normalizedTarget: string,
 ): number {
-  // Only an exact match scores 1000; any other match scores at most 400.
   const baseScore =
     normalizedTarget.length === query.normalized.length ? 1000 : 400;
   return baseScore + query.maxCharScore - target.length;
@@ -307,19 +265,11 @@ function maxMatchScore(
 function isSegmentStart(text: string, index: number): boolean {
   if (index === 0) return true;
   const previous = text.charCodeAt(index - 1);
-  // '/', '.', '-', '_'
   return (
     previous === 47 || previous === 46 || previous === 45 || previous === 95
   );
 }
 
-/**
- * `fuzzyMatch` from `@canopy/ui-shared/lib/fuzzy-match` over a pre-lowercased
- * target. It returns only the score, and collects the matched positions only
- * when given `indices`. It must score exactly as `fuzzyMatch` does; keep the
- * two in step. It also returns null, without walking the query, once the
- * match can't reach `floor`.
- */
 function scoreMatch(
   query: PreparedQuery,
   target: string,
@@ -385,7 +335,6 @@ function scoreMatch(
   return score + bestRun * 20 - target.length;
 }
 
-/** Which match a file ranks by, as `searchFiles` has always chosen it. */
 function filenameMatchWins(
   filenameScore: number | null,
   pathScore: number | null,
@@ -396,7 +345,6 @@ function filenameMatchWins(
   );
 }
 
-/** What `searchFiles` ranks by: score, then filename, then relative path. */
 interface Ranked {
   score: number;
   filename: string;
@@ -414,19 +362,9 @@ interface Candidate extends Ranked {
   file: FileIndexEntry;
   normalizedFilename: string;
   normalizedPath: string;
-  /**
-   * Whether the filename match rather than the path match supplies the
-   * highlighted positions; null until resolved for a direct path match,
-   * whose score doesn't depend on it.
-   */
   filenameWins: boolean | null;
 }
 
-/**
- * Keeps the first `limit` candidates in ranked order. A candidate that ties
- * goes after those already kept, so the result equals a stable sort of every
- * candidate cut to `limit`.
- */
 function insertBounded(
   top: Candidate[],
   candidate: Candidate,
@@ -491,13 +429,6 @@ function directPathMatchScore(query: string, file: FileIndexEntry): number {
   return DIRECT_PATH_MATCH_SCORE + query.length / file.relativePath.length;
 }
 
-/**
- * The best `limit` matches. Candidates below the current `limit`-th score are
- * rejected from an upper bound on their score, usually without scoring them,
- * and only the kept files get their highlighted positions. Returns null when a
- * candidate's filename might collate equal to a different one, which only the
- * full sort ranks as `searchFiles` always has.
- */
 function searchBounded(
   trimmed: string,
   query: PreparedQuery,
@@ -512,7 +443,6 @@ function searchBounded(
     const { filenames, paths, masks, distinctFilenames } = getLowered(files);
     for (let i = 0; i < files.length; i += 1) {
       const maskOffset = i * MASK_WORDS * 2;
-      // A name missing any ASCII character of the query can't match it.
       const filenameHasChars = containsQueryChars(query, masks, maskOffset);
       const pathHasChars = containsQueryChars(
         query,
@@ -531,8 +461,6 @@ function searchBounded(
       ) {
         score = directPathMatchScore(trimmed, file);
       } else {
-        // A side that can't reach the floor counts as no match: when it
-        // would win, the file scores below the floor and isn't kept either.
         const filenameFloor = scoreFloor - FILENAME_BONUS;
         const filenameScore =
           filenameHasChars &&
@@ -557,8 +485,6 @@ function searchBounded(
           : (pathScore ?? 0);
       }
       if (score < scoreFloor) continue;
-      // Every file that can still place passes here, so any pair that ties
-      // inconsistently is caught.
       if (!distinctFilenames[i]) return null;
 
       insertBounded(
@@ -581,7 +507,6 @@ function searchBounded(
   return top.map((candidate) => candidateResult(query, candidate));
 }
 
-/** Every match, ranked, cut to `limit`. */
 function searchAll(
   trimmed: string,
   query: PreparedQuery,
@@ -590,7 +515,6 @@ function searchAll(
   ranking: SearchRanking,
 ): FileSearchResult[] {
   const results: FileSearchResult[] = [];
-  // Positions are collected while scoring; only the winning side's are kept.
   const filenameIndices: number[] = [];
   const pathIndices: number[] = [];
   for (const repo of repos) {
@@ -648,10 +572,6 @@ export function searchFiles(
 ): FileSearchResult[] {
   const trimmed = query.trim();
   if (!trimmed) return searchEmptyQuery(repos, limit);
-  // Quick-open prioritizes direct path matches, then their relative-path
-  // coverage. Non-substring queries retain fuzzy match quality so acronym
-  // searches do not collapse to shortest-path ordering. Other search surfaces
-  // retain their existing fuzzy ranking.
   const prepared = prepareQuery(trimmed);
   if (Number.isFinite(limit) && limit > 0 && limit <= MAX_BOUNDED_LIMIT) {
     const boundedLimit = Math.trunc(limit);

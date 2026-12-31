@@ -3,14 +3,12 @@ import { isCodexConfig, type CodexConfig } from './codex-model-config';
 
 export { normalizeCodexMaxConcurrentSubagents };
 
-/** Apply desktop policy after provider config, preserving unrelated agent roles. */
 export function applyCodexMultiAgentConfig(
   base: CodexConfig,
   options: { enabled?: boolean; maxConcurrentSubagents?: number | null },
 ): CodexConfig {
   const config = { ...base };
   if (typeof options.enabled === 'boolean') {
-    // Mixed dotted/nested inputs must not override the desktop's choice.
     delete config['features.multi_agent'];
     delete config['features.multi_agent_v2'];
     delete config['agents.enabled'];

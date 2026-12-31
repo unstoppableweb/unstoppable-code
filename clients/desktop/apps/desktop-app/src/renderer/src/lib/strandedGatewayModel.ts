@@ -26,17 +26,10 @@ export interface StrandedGatewayModel {
   readonly reason: string;
 }
 
-/**
- * Why a chat on an AI gateway model can't send, when that model's gateway is
- * off or removed, or no longer lists it. `null` while the model still routes,
- * before the first account read, or when the gateway still lists the model:
- * a missing key on this computer is the key banner's job.
- */
 export function strandedGatewayModel(
   model: ChatModel | undefined,
   index: ModelGatewayIndex,
   organizations: readonly { id: string; name: string }[] | undefined,
-  /** This device's gateway id, which stays the user's own while it is off. */
   deviceOrganizationId?: string,
 ): StrandedGatewayModel | null {
   const parsed = parseOrgGatewayModelId(model);
@@ -50,7 +43,6 @@ export function strandedGatewayModel(
     organizationId !== null &&
     (organizationId === normalizeUuid(index.personalOrganizationId) ||
       organizationId === normalizeUuid(deviceOrganizationId));
-  // A degraded account read says nothing about the gateway.
   if (
     gateway?.unavailable === true ||
     (personal ? index.personalUnavailable === true : index.accountUnavailable)
@@ -64,8 +56,6 @@ export function strandedGatewayModel(
     : (gateway?.organizationName ??
       findOrganizationName(organizations, parsed.organizationId) ??
       undefined);
-  // The row is gone, so its own label is too; another gateway's row may
-  // answer to the bare id, so it is not resolved.
   const modelLabel = parsed.modelId;
   const reason =
     gateway && gateway.models.length > 0
@@ -80,11 +70,6 @@ export function strandedGatewayModel(
   return { modelLabel, reason };
 }
 
-/**
- * The default a stranded chat can switch to: a model that still exists and
- * that the chat's own harness can run, as main's model change checks it.
- * `undefined` when there is none, so the notice offers no dead button.
- */
 export function strandedSwitchTarget(
   tab: Parameters<typeof resolveChatModelChangeHarness>[0],
   defaultModel: ChatModel | undefined,
@@ -101,7 +86,6 @@ export function strandedSwitchTarget(
     : undefined;
 }
 
-/** {@link strandedGatewayModel} for the composer's model, kept current. */
 export function useStrandedGatewayModel(
   model: ChatModel | undefined,
 ): StrandedGatewayModel | null {

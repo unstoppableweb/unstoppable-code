@@ -38,11 +38,6 @@ function clearNativeTimer(handle: unknown): void {
   if (isNativeTimerHandle(handle)) clearTimeout(handle);
 }
 
-/**
- * Debounces completion notices independently for each parent delegation.
- * A throwing flush is propagated after its window and timer have been cleared,
- * so a failed delivery is not retried by a stale timer.
- */
 export class DelegationNoticeBatcher<T extends BatchableNotice> {
   private readonly windows = new Map<string, ParentWindow<T>>();
   private readonly fits: (batch: readonly T[]) => boolean;

@@ -26,10 +26,6 @@ const GENERIC_MESSAGE: Record<ShareFailureKind, string> = {
   unknown: "Couldn't share. Try again.",
 };
 
-/**
- * Error a share operation throws when it already knows the category and has a
- * user-safe message. Every other non-Cloud error is reported generically.
- */
 export class ShareOperationError extends Error {
   constructor(
     readonly kind: ShareFailureKind,
@@ -41,11 +37,6 @@ export class ShareOperationError extends Error {
   }
 }
 
-/**
- * A skill being shared or carried in a package looks like it holds a secret
- * (CAN-7226). It fails like any unavailable share, and lets a flow with its
- * own refusals (a cloud publish) tell it apart from an unreachable cloud.
- */
 export class SkillSecretDetectedError extends ShareOperationError {
   constructor(message: string, stage: ShareFailureStage) {
     super('unavailable', message, stage);
@@ -53,16 +44,7 @@ export class SkillSecretDetectedError extends ShareOperationError {
   }
 }
 
-/**
- * A blocked analysis: a file it can't take, or a dependency it can't
- * resolve. Still `dependency-review` for shares; a cloud copy tells it apart
- * from an analysis that went stale (CAN-6176).
- */
 export class PackageAnalysisBlockedError extends ShareOperationError {
-  /**
-   * Set when a cloud copy refused a SKILL.md or plugin.json that looks like
-   * it holds a secret (CAN-7226); the message then names it.
-   */
   readonly secretDetected: boolean;
   constructor(secretRefusal?: string) {
     super(
@@ -76,11 +58,6 @@ export class PackageAnalysisBlockedError extends ShareOperationError {
   }
 }
 
-/**
- * The analysis expired, or the package service no longer holds it. Still
- * `dependency-review` for shares; a collection commit tells it apart from an
- * analysis whose files changed (CAN-4170).
- */
 export class PackageAnalysisMissingError extends ShareOperationError {
   constructor() {
     super(
@@ -92,7 +69,6 @@ export class PackageAnalysisMissingError extends ShareOperationError {
   }
 }
 
-/** Tags an error with the share stage it escaped from. */
 export class ShareStageError extends Error {
   constructor(
     readonly stage: ShareFailureStage,
@@ -107,7 +83,6 @@ export class ShareStageError extends Error {
   }
 }
 
-/** Run `task`, tagging any failure with `stage` unless it already has one. */
 export async function withShareStage<T>(
   stage: ShareFailureStage,
   task: () => Promise<T>,
@@ -120,17 +95,11 @@ export async function withShareStage<T>(
   }
 }
 
-/**
- * Connection failures are retryable before resource publication. Once a
- * publish request may have reached the server, its outcome is uncertain, and
- * after publication the share has landed; repeating either could duplicate it.
- */
 function connectionFailureState(stage: ShareFailureStage): {
   commitState: ShareFailureCommitState;
   retryable: boolean;
 } {
   if (stage === 'publish') return { commitState: 'unknown', retryable: false };
-  // A landed share is never repeated: a retry could duplicate it.
   if (stage === 'finish') return { commitState: 'committed', retryable: false };
   return { commitState: 'not-committed', retryable: true };
 }
@@ -141,12 +110,7 @@ function isConnectionStatus(status: number | undefined): boolean {
   );
 }
 
-/** What the classifier knows about the operation a failure escaped from. */
 export interface ShareFailureContext {
-  /**
-   * Whether the operation sent a Cloud write before failing. Track it with
-   * {@link runClassifiedShare} rather than assuming nothing was written.
-   */
   writeSent: boolean;
 }
 
@@ -155,9 +119,6 @@ function cloudFailure(
   requestedStage: ShareFailureStage,
   writeSent: boolean,
 ): ShareFailure {
-  // A read that fails before any write (an owner lookup, a capability probe)
-  // is a pre-flight failure rather than an uncertain publication. After a
-  // write, a failed read (a rollback's pre-read) cannot prove that.
   const stage =
     requestedStage === 'publish' && error.failedRead && !writeSent
       ? 'access'
@@ -193,8 +154,6 @@ function cloudFailure(
   if (error.code === 'unsupported-capability')
     return definite('unavailable', GENERIC_MESSAGE.unavailable);
 
-  // A viewer role can read shared resources but not publish them; the
-  // dialog explains the role rather than the audience.
   if (error.serverReason === 'publisher_role_required')
     return definite('permission', serverMessage ?? GENERIC_MESSAGE.permission, {
       reason: 'publisher_role_required',
@@ -219,8 +178,6 @@ function cloudFailure(
       return definite('unknown', serverMessage ?? GENERIC_MESSAGE.unknown);
   }
 
-  // Network failures, timeouts, throttling, 5xx and unvalidated HTTP
-  // responses (gateways, captive portals) are all connection problems.
   return {
     version: 1,
     kind: 'connection',
@@ -235,11 +192,6 @@ function stripStatusPrefix(message: string): string {
   return message.replace(/^HTTP \d{3}: /, '');
 }
 
-/**
- * Classify a share failure for transport to a share dialog. Credentials,
- * local paths, file contents and stacks never leave: non-Cloud errors are
- * reported with a generic message unless they are a {@link ShareOperationError}.
- */
 export function shareFailureFromError(
   error: unknown,
   stage: ShareFailureStage,
@@ -271,11 +223,6 @@ export function shareFailureFromError(
     error instanceof Error &&
     RESOURCE_REFUSAL.test(error.message.trim())
   ) {
-    // Resource-context refusals are path-free by construction; before
-    // publication they are definite, and the share dialog maps their reason
-    // to a sentence. One raised while publishing after a write (recording a
-    // shared agent's install) may follow a share that landed, so it falls
-    // through to the uncertain outcome below.
     return {
       version: 1,
       kind: 'unavailable',
@@ -290,8 +237,6 @@ export function shareFailureFromError(
     kind: 'unknown',
     stage,
     message: GENERIC_MESSAGE.unknown,
-    // A non-Cloud failure during publication is uncertain only once a Cloud
-    // write may have reached the server; before that nothing was published.
     commitState:
       stage === 'publish' && writeSent
         ? 'unknown'
@@ -302,11 +247,6 @@ export function shareFailureFromError(
   };
 }
 
-/**
- * Run a share handler body and return its result as a
- * {@link ShareOperationResult}, so structured failures survive IPC (which
- * serializes rejections as message strings only).
- */
 export async function toShareOperationResult<T>(
   task: () => Promise<T>,
   stage: ShareFailureStage = 'publish',
@@ -317,11 +257,6 @@ export async function toShareOperationResult<T>(
     : { ok: false, failure: outcome.failure };
 }
 
-/**
- * Run a share handler body, classifying a failure with whether the body had
- * sent a Cloud write. For handlers that report failures in their own result
- * shape; the original error is kept for their legacy message.
- */
 export async function runClassifiedShare<T>(
   task: () => Promise<T>,
   stage: ShareFailureStage = 'publish',
@@ -334,8 +269,6 @@ export async function runClassifiedShare<T>(
   } catch (error) {
     const writeSent = tracked.writeSent();
     const failure = shareFailureFromError(error, stage, { writeSent });
-    // Handlers resolve failures instead of rejecting, so this is the only
-    // main-process trace. No messages, paths or contents.
     logMainProcessWarn('[sharing] Share failed', {
       stage: failure.stage,
       kind: failure.kind,

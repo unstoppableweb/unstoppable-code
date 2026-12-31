@@ -27,7 +27,6 @@ import { HOME_HEADINGS } from './homeHeadings';
 
 const noop = (): void => undefined;
 
-/** Home's display components without a live editor, project reads or requests. */
 export function HomeLoading(): JSX.Element | null {
   const slow = useDelayedFlag(true, SLOW_LOAD_NOTE_DELAY_MS);
   if (!useContext(PlaceholderVisibilityContext)) return null;
@@ -56,12 +55,9 @@ export function HomeLoading(): JSX.Element | null {
                 </div>
               }
               aboveContext={
-                // The real drawer tucks under the editor. Clip that extension
-                // so it can't show through the translucent loading surface.
                 <div className="overflow-hidden">
                   <ComposerDrawer edge="top">
                     <HomeComposerContextRow visible>
-                      {/* The project and branch pickers, as two bars. */}
                       <div className="flex gap-3">
                         <span className="flex h-8 items-center px-2">
                           Project
@@ -90,8 +86,6 @@ export function HomeLoading(): JSX.Element | null {
                     </p>
                   </div>
                   <div className="flex items-center justify-between gap-2 p-2">
-                    {/* The +'s own fill draws as a circle like send; the
-                        skeleton leaves out an unfilled icon. */}
                     <ControlButton
                       presentation="composer-plus"
                       appearance={{ tapTarget: 'desktop', active: false }}

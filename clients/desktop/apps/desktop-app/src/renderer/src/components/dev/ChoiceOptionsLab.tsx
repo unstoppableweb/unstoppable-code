@@ -8,13 +8,6 @@ import {
   Radio,
 } from '@canopy/ui-shared/components';
 
-/**
- * The shared `Checkbox`, `Radio`, and `ChoiceMark` (question forms lab,
- * "Choices" view) in every state, standalone and as option rows, on both
- * surfaces a choice lands on: inside the raised tertiary question card and on
- * an ordinary base page.
- */
-
 function States(): JSX.Element {
   return (
     <div className="flex flex-col gap-3">

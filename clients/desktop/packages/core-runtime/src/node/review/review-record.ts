@@ -9,22 +9,10 @@ import {
 import type { CodeReviewFile } from '../../review';
 import type { ReviewStateProjection } from './state-read';
 
-/*
- * The stored review as `core.review.get` answers it (CAN-8939). Electron
- * main's adapter and the daemon's read both shape it here, so the two answer
- * the same record for the same file.
- */
-
 type AnnotationsRecord = NonNullable<CodeReviewRecord['annotations']>;
 type DiagramsRecord = CodeReviewRecord['diagrams'];
 type DiagramRecord = NonNullable<DiagramsRecord['logicDiff']>;
 
-/**
- * The annotations as `core.review` answers them. A path is normalised before
- * the repository-relative check, so `./src/a.ts` names `src/a.ts`; one whose
- * path still isn't repository-relative is left out on its own and counted in
- * `skippedAnnotations`.
- */
 function annotationsRecord(
   artifact: NonNullable<CodeReviewFile['annotations']>,
 ): AnnotationsRecord | undefined {
@@ -55,11 +43,6 @@ function diagramRecord(artifact: unknown): DiagramRecord | undefined {
   return parsed.success ? parsed.data : undefined;
 }
 
-/**
- * The stored review as `core.review` answers it, and how many stored threads
- * that leaves out: one persistence reads whose anchor path isn't
- * repository-relative. Persistence keeps such a thread on disk.
- */
 export function reviewRecord(file: CodeReviewFile): {
   review: CodeReviewRecord;
   skippedCommentThreads: number;
@@ -87,17 +70,11 @@ export function reviewRecord(file: CodeReviewFile): {
   };
 }
 
-/** What `core.review.get` reads before it answers: the stored review. */
 export type ReviewGetStored = Pick<
   ReviewStateProjection,
   'review' | 'mutationFailure' | 'skippedCommentThreads'
 >;
 
-/**
- * `core.review.get`'s answer for a stored review and its fingerprint
- * (CAN-8939). Electron main's adapter and the daemon's read both answer
- * through it, so the two never shape the answer differently.
- */
 export function reviewGetResult(
   stored: ReviewGetStored,
   fingerprint: string,

@@ -2,12 +2,6 @@ import {
   antigravityAccountSnapshotSchema,
   openCodeAccountSnapshotSchema,
 } from '@canopy/protocol/remote-control/shell';
-/**
- * Remote Control projection of the desktop's provider plan usage (CAN-3635).
- * The observability service stays the only usage authority; this module maps
- * its cached overview, plus the multi-account proxy's accounts while the proxy
- * serves a provider, into the portable `provider_usage` singleton.
- */
 import type {
   AgentUsageOverview,
   ProviderUsageSummary,
@@ -42,10 +36,8 @@ const PROVIDER_LABELS: Record<RemoteControlProviderUsageProvider, string> = {
   copilot: 'Copilot',
 };
 
-/** The multi-account proxy state a projection reads, without provider I/O. */
 export interface RemoteControlProviderUsageAccountProxySource {
   readonly status: AccountProxyStatus | null;
-  /** AI Credits outrank the proxy for the device's new work. */
   readonly aiCreditsChosen: boolean;
 }
 
@@ -93,13 +85,16 @@ function projectEntry(
     }
   }
   if (errorKind !== undefined) {
-    // Only curated copy crosses the wire: never the raw provider message,
-    // its diagnostics detail or a credential-store explanation.
     return {
       ...base,
       ...account,
       authState: 'error',
-      error: projectProviderUsageError(errorKind, PROVIDER_LABELS[provider]),
+      error: {
+        ...projectProviderUsageError(errorKind, PROVIDER_LABELS[provider]),
+        ...(summary.errorInfo?.copilotRepair && summary.errorInfo.message
+          ? { message: summary.errorInfo.message }
+          : {}),
+      },
       windows: [],
     };
   }
@@ -118,22 +113,15 @@ function accountProxyHarness(
   return provider === 'claude' || provider === 'codex' ? provider : null;
 }
 
-/**
- * Whether the proxy serves a provider's new work on this device, as main
- * routes it: AI Credits chosen over the proxy come first, then the proxy's
- * connection, routing, and local runtime. The usage refresh
- * (`provider-usage-refresh.ts`) routes by the same rule.
- */
 export function isRemoteControlProviderUsageServedByAccountProxy(
   provider: RemoteControlProviderUsageProvider,
-  source: RemoteControlProviderUsageAccountProxySource | undefined,
+  source: RemoteControlProviderUsageAccountProxySource,
 ): source is RemoteControlProviderUsageAccountProxySource & {
   readonly status: AccountProxyStatus;
 } {
   const harness = accountProxyHarness(provider);
   return (
     harness !== null &&
-    source !== undefined &&
     source.status !== null &&
     !source.aiCreditsChosen &&
     resolveProviderAccountSource({
@@ -144,13 +132,9 @@ export function isRemoteControlProviderUsageServedByAccountProxy(
   );
 }
 
-/**
- * The proxy's accounts for a provider while the proxy serves its work on this
- * device; undefined when the native sign-in applies.
- */
 function projectAccounts(
   provider: RemoteControlProviderUsageProvider,
-  source: RemoteControlProviderUsageAccountProxySource | undefined,
+  source: RemoteControlProviderUsageAccountProxySource,
 ): RemoteControlProviderUsageAccount[] | undefined {
   const harness = accountProxyHarness(provider);
   if (
@@ -162,16 +146,9 @@ function projectAccounts(
   return projectAccountProxyPoolAccounts(source.status.accounts, harness);
 }
 
-/**
- * Map the desktop usage overview to the portable projection: the current
- * Claude and Codex accounts plus Copilot when its host gate supplies a summary.
- * While the multi-account proxy serves Claude or Codex, that entry also lists
- * the proxy's accounts. Excludes Cursor, retained accounts, plan tiers and
- * raw provider responses.
- */
 export function projectRemoteControlProviderUsage(
   overview: AgentUsageOverview,
-  accountProxy?: RemoteControlProviderUsageAccountProxySource,
+  accountProxy: RemoteControlProviderUsageAccountProxySource,
 ): RemoteControlProviderUsageProjection {
   return {
     updatedAt: overview.updatedAt,
@@ -198,7 +175,6 @@ export function projectRemoteControlProviderUsage(
   };
 }
 
-/** Plan metadata only; an invalid snapshot is withheld, never the quotas. */
 function antigravityAccountField(
   overview: AgentUsageOverview,
 ): Pick<RemoteControlProviderUsageProjection, 'antigravityAccount'> {
@@ -209,11 +185,6 @@ function antigravityAccountField(
   return parsed.success ? { antigravityAccount: parsed.data } : {};
 }
 
-/**
- * The proxy state the projection reads: the last account list and the
- * canonical usage merged into it, never a new read from the proxy or the
- * providers. A failed read withdraws the proxy's accounts.
- */
 export async function readRemoteControlProviderUsageAccountProxySource(): Promise<RemoteControlProviderUsageAccountProxySource> {
   let status: AccountProxyStatus | null = null;
   try {

@@ -84,13 +84,6 @@ interface ObservabilityState {
   refreshProviderUsageDetails: (
     provider: AgentProviderType,
   ) => Promise<AgentUsageOverview>;
-  /**
-   * Deterministic counterpart to {@link refreshProviderUsage}: refreshes the
-   * provider's usage, then synchronously loads the snapshot, sets store `usage`
-   * from it, and returns that overview. Avoids the race where the IPC refresh
-   * resolves before the async `onUpdate` 'usage' broadcast reaches the store —
-   * so callers (e.g. "Schedule Resume") never schedule from stale `usage`.
-   */
   refreshProviderUsageSnapshot: (
     provider: AgentProviderType,
   ) => Promise<AgentUsageOverview>;

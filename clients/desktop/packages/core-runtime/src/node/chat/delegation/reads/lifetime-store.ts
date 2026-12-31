@@ -12,10 +12,6 @@ export type DelegationLifetimeSnapshot =
       readonly reason: 'invalid_request' | 'scope_unavailable' | 'read_failed';
     };
 
-/**
- * Invalidation-fenced cached lifetime status per worktree, with microtask-
- * coalesced change notifications for `core.managedDelegation.lifetime.events`.
- */
 export class DelegationLifetimeTracker {
   private readonly scopes = new Map<string, DelegationLifetimeScope>();
   private readonly cache = new Map<
@@ -52,12 +48,6 @@ export class DelegationLifetimeTracker {
       projectId: scope.projectId,
       worktreeId: scope.worktreeId,
     });
-    // Limit changes and extensions land in Electron main and nothing here sees
-    // them, so a request never joins a read already in flight: it may have
-    // been asked after a change. Each request starts a read under a new
-    // generation, and a read that a newer one superseded resolves with that
-    // newer read's result instead of reading again, so overlapping requests
-    // all settle on the freshest snapshot and never restart each other.
     const generation = (this.generations.get(key) ?? 0) + 1;
     this.generations.set(key, generation);
     const pending = this.readStatus(scope, key, generation);
@@ -81,10 +71,8 @@ export class DelegationLifetimeTracker {
       snapshot = { kind: 'error', reason: 'read_failed' };
     }
     if (this.generations.get(key) !== generation) {
-      // Superseded: a newer request's read or a change came after this one.
       const latest = this.cache.get(key);
       if (latest && latest.generation > generation) return latest.promise;
-      // A change with no newer read in flight: read once more.
       return this.getLifetimeStatus(scope);
     }
     if (snapshot.kind !== 'available') return snapshot;
@@ -135,7 +123,6 @@ export class DelegationLifetimeTracker {
       worktreeId: scope.worktreeId,
     };
     this.scopes.set(key, target);
-    // Supersede every read in flight; with no newer read, each reads again.
     this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
     this.cache.delete(key);
     this.dirty.set(key, target);
@@ -149,9 +136,7 @@ export class DelegationLifetimeTracker {
         for (const listener of Array.from(this.listeners)) {
           try {
             listener(next);
-          } catch {
-            // An observer cannot affect admission or other subscribers.
-          }
+          } catch {}
         }
       }
     });

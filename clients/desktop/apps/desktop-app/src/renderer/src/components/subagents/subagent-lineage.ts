@@ -11,7 +11,6 @@ import {
 import { useSubagentViewStateStore } from '@canopy/ui-app/subagents';
 import { subagentScopeKey, type SubagentHostScope } from './subagent-scope';
 
-/** Opens the desktop panel or chat represented by one breadcrumb target. */
 export function openSubagentLineageTarget(
   scope: SubagentHostScope,
   rootChatId: string,

@@ -6,16 +6,6 @@ import {
   serializeAgentArtifactReceipts,
 } from '../lib/agent-artifacts';
 import { isArtifactDispatchTool } from '../lib/agent-artifact-projection';
-/**
- * Desktop-shared portal chat projection.
- *
- * The projection now lives in the browser-safe `@canopy/agent-transcript`
- * package so the hosted web run viewer (CAN-396) can reuse it. This module is
- * the thin desktop adapter: it injects the desktop's full `getRemoteControlChatToolFamily`
- * resolver so the desktop portal-sync output (with `toolFamily` stamped on
- * `tool_use` parts) is byte-for-byte unchanged, and re-exports the neutral
- * helpers at this path so existing importers are unaffected.
- */
 import {
   getModelDisplayName,
   type PersistedChatMessage,
@@ -69,7 +59,6 @@ function extractDesktopAgentArtifacts(
   return extractCanonicalAgentArtifacts(output);
 }
 
-/** Project a persisted message's blocks into portal parts, tool-family stamped. */
 export function persistedParts(
   message: PersistedChatMessage,
 ): RemoteControlChatPart[] {
@@ -82,12 +71,6 @@ export function persistedParts(
   });
 }
 
-/**
- * Project a persisted message into a neutral portal message, stamping the
- * canonical tool family on each `tool_use` part via `getRemoteControlChatToolFamily`.
- * The projection lives in `@canopy/agent-transcript`; see
- * {@link persistedMessageToRemoteControlWireMessage}.
- */
 export function persistedMessageToRemoteControlMessage(
   input: Parameters<typeof persistedMessageToRemoteControlWireMessage>[0],
   limits?: RemoteControlChatProjectionLimits,
@@ -103,12 +86,6 @@ export function persistedMessageToRemoteControlMessage(
   );
 }
 
-/**
- * The `turn_timer` data fields attributing a turn to the model Auto picked
- * (see {@link RemoteControlTurnTimerAutoRoutedModel}), or `undefined` when the turn
- * was not routed by Auto. `autoRoutedModels` is the chat tab's map of
- * user message id to routed model.
- */
 export function turnTimerAutoRoutedModelData(
   autoRoutedModels: Readonly<Record<string, string>> | undefined,
   userMessageId: string | undefined,
@@ -123,7 +100,6 @@ export function turnTimerAutoRoutedModelData(
       };
 }
 
-/** Stamp Auto-routing attribution onto a projected message's timer parts. */
 function withAutoRoutedModel(
   message: RemoteControlChatMessage,
   attribution: RemoteControlTurnTimerAutoRoutedModel | undefined,
@@ -139,13 +115,6 @@ function withAutoRoutedModel(
   };
 }
 
-/**
- * True when a persisted message is a turn-timer carrier: the renderer persists
- * each turn's timer as its own `system` message holding a completed
- * `turn_timer` block. Used by {@link projectPersistedChatTranscript} to re-key
- * those rows into the wire timer namespace. A canonical timer (one carrying
- * its turn id) already has the id the live projection uses, so it is left out.
- */
 function isCompletedTurnTimerMessage(message: PersistedChatMessage): boolean {
   return (
     message.role === 'system' &&
@@ -158,46 +127,14 @@ function isCompletedTurnTimerMessage(message: PersistedChatMessage): boolean {
   );
 }
 
-/**
- * Project a persisted transcript into neutral portal messages, converging each
- * turn's persisted timer row onto the LIVE wire timer id.
- *
- * The legacy live turn timer (`createPortalTurnTimer`, removed in turn-state
- * phases 42h and 43i) was emitted under `` `${userMessageId}:turn-timer` ``, while the renderer
- * persists its own timer row under a renderer-minted message id. Projecting
- * the persisted row under that minted id put the SAME logical timer on the
- * wire under two different messageIds, so the browser's upsert-by-id could not
- * collapse them — a refreshed portal transcript showed both a stale
- * "Working…" row (the cached live streaming frame) and the completed row (the
- * snapshot projection). Re-keying the first completed timer row of each turn
- * to `` `${userMessageId}:turn-timer` `` makes snapshot/history re-pushes
- * supersede the cached live frames instead of duplicating them.
- *
- * Only the FIRST completed timer per turn converges (the live path emits at
- * most one timer per turn); later continuation timers keep their persisted ids
- * so they never collide with each other.
- */
 export function projectPersistedChatTranscript(input: {
   scope: 'worktree' | 'standalone' | 'app_advisor';
   workspaceLocalId?: string;
   worktreeLocalId?: string;
   chatId: string;
   messages: PersistedChatMessage[];
-  /**
-   * `wire` (default) keeps the portal caps. `local` is the projection a host
-   * renders its own transcript from: nothing truncated, in-flight turn timers
-   * (with their message marked streaming) and local image sources included,
-   * so the shared transcript can stand in for the desktop's. Never publish a
-   * `local` projection.
-   */
   fidelity?: 'wire' | 'local';
-  /**
-   * The chat tab's `autoRoutedModels` (user message id → model Auto picked).
-   * Each turn's timer carries its routed model so remote transcripts show the
-   * same "Picked by model routing" chip as the desktop.
-   */
   autoRoutedModels?: Readonly<Record<string, string>>;
-  /** Main-owned outcomes, keyed by the turn's user message, retained on reload. */
   turnEnds?: PersistedChatTab['turnEnds'];
   unacceptedTurnEnds?: PersistedChatTab['unacceptedTurnEnds'];
   interruptedTurns?: PersistedChatTab['interruptedTurns'];
@@ -211,10 +148,6 @@ export function projectPersistedChatTranscript(input: {
           includeAntigravityVerification: true,
         }
       : { includeAssetReferences: input.scope !== 'app_advisor' };
-  // Only the LIVE turn — the messages after the last user message — may
-  // carry an in-flight timer and read as streaming. A persisted timer that
-  // never completed on an earlier turn (a crash, a killed process) is stale
-  // evidence, not a running turn, so it projects like any completed message.
   const visibleMessages = input.messages.filter(isVisiblePersistedChatMessage);
   const rootMessages = delegationRootMessages(visibleMessages);
   const liveTurnStart = rootMessages.reduce(
@@ -245,9 +178,6 @@ export function projectPersistedChatTranscript(input: {
         },
         messageLimits,
       ),
-      // A window that opens mid-turn has no user row yet, so that partial
-      // turn's timer carries no chip; the renderer-minted timer id cannot
-      // name its user message.
       turnTimerAutoRoutedModelData(input.autoRoutedModels, turnUserMessageId),
     );
     if (
@@ -268,23 +198,6 @@ export function projectPersistedChatTranscript(input: {
   );
 }
 
-/**
- * Converge renderer-suffixed persisted ids back onto one wire row (CAN-2608).
- *
- * The Claude stream-json path can emit several `assistant` events sharing one
- * SDK `message.id` (one per content block). The wire projector upserts them
- * all onto ONE portal row, but the renderer persists each event as its own
- * message with `ensureUniqueMessageId` suffixes (`base`, `base:2`, …). A
- * snapshot seed that re-pushed both verbatim put the SAME logical message on
- * the wire under two ids, so the browser rendered it twice (most visibly: a
- * duplicated ask-user tool row). Merging a suffixed row into its present base
- * row — parts appended in order, non-empty texts joined, terminal fields from
- * the later event — yields the renderer's complete view under the live id.
- *
- * Only rows whose suffix is `:<digits>` AND whose base id exists in the same
- * projection with the same role merge; anything else (e.g. `:turn-timer`
- * rows) passes through untouched.
- */
 function mergeSuffixedPersistedMessages(
   messages: RemoteControlChatMessage[],
 ): RemoteControlChatMessage[] {
@@ -294,17 +207,8 @@ function mergeSuffixedPersistedMessages(
     const match = /^(.+):\d+$/.exec(message.messageId);
     const base = match ? byId.get(match[1]) : undefined;
     if (base !== undefined && base.role === message.role) {
-      // A tool row after a text row keeps its place after the text.
       const parts = appendContinuedParts(base, message.parts ?? []);
       const text = [base.text, message.text].filter(Boolean).join('\n\n');
-      // Timestamps merge only across values that EXIST. Consumers resolve a
-      // message's display time as `updatedAtMs ?? createdAtMs`, and `0` is not
-      // nullish: folding absent timestamps into `Math.max(… ?? 0, … ?? 0)`
-      // stamped `updatedAtMs: 0` on every converged row, so
-      // `persistedMessageToRemoteControlMessage` (which sets `createdAtMs` only) sent
-      // each multi-block answer to the wire dated to the epoch. The cowork
-      // transcript sorts by that time, so those answers jumped above the whole
-      // conversation and read as missing.
       const createdCandidates = [base.createdAtMs, message.createdAtMs].filter(
         (value): value is number => typeof value === 'number',
       );

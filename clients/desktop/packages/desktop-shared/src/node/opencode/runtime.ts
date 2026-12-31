@@ -8,8 +8,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import type { SessionNotification } from '@agentclientprotocol/sdk';
-import { connectAcp, type AcpClient } from '../acp';
+import type { SessionNotification } from '@agentclientprotocol/sdk/unstable';
+import { connectAcp, type AcpClient, type AcpClientOptions } from '../acp';
 import {
   createCursorHookTransport,
   type CursorHookOutcome,
@@ -42,16 +42,13 @@ export interface OpenCodeToolInput {
 
 export interface OpenCodeRuntimeOptions {
   executable: string;
-  /** Starts the ACP process. Desktop passes the provider process host (CAN-4118); nothing here spawns directly (CAN-4120). */
   spawnProcess: ProviderProcessSpawner;
-  /** Attribution recorded by the provider process host. */
   processOwner: ProviderProcessRequest['owner'];
   runtimeIdentity?: {
     version: string;
     executableSha256?: string;
     platform?: string;
   };
-  /** Host-selected launcher prefix, used by deterministic subprocess fixtures. */
   prefix?: readonly string[];
   cwd: string;
   profileDir: string;
@@ -69,6 +66,7 @@ export interface OpenCodeRuntimeOptions {
     result: unknown,
   ): Promise<CursorHookOutcome>;
   onUpdate(update: SessionNotification): void | Promise<void>;
+  onPromptSuggestions?: AcpClientOptions['onPromptSuggestions'];
 }
 
 export interface OwnedOpenCodeRuntime {
@@ -100,7 +98,6 @@ function isToolInput(
   );
 }
 
-/** One owned ACP process; native tools must pass the authenticated pre-tool hook. */
 export async function startOpenCodeRuntime(
   options: OpenCodeRuntimeOptions,
 ): Promise<OwnedOpenCodeRuntime> {
@@ -168,7 +165,6 @@ export async function startOpenCodeRuntime(
         decisions.has(JSON.stringify([payload.sessionId, payload.toolCallId]))
       )
         return { decision: 'deny' };
-      // Reserve before yielding: duplicate deliveries may arrive while approval is pending.
       decisions.set(identity, 'deny');
       const before = await options.beforeTool?.(payload);
       if (
@@ -241,8 +237,6 @@ export async function startOpenCodeRuntime(
       { mode: 0o600 },
     );
     options.signal.throwIfAborted();
-    // Keep v2 provider credentials and sessions in the canonical native database.
-    // A per-turn database would lose credentials saved by native auth login.
     const env: NodeJS.ProcessEnv = {
       ...runtimeEnv,
       OPENCODE_CONFIG: '',
@@ -250,8 +244,6 @@ export async function startOpenCodeRuntime(
       OPENCODE_TEST_MANAGED_CONFIG_DIR: privateDir,
       OPENCODE_DB: openCodeNativeDatabase(options.env, options.cwd),
       OPENCODE_TEST_HOME: privateDir,
-      // The approval plugin restores the caller's roots only for shell tools;
-      // provider configuration and plugins remain isolated for the whole turn.
       XDG_CONFIG_HOME: privateDir,
       XDG_STATE_HOME: join(options.profileDir, 'state'),
       XDG_CACHE_HOME: join(options.profileDir, 'cache'),
@@ -292,7 +284,6 @@ export async function startOpenCodeRuntime(
     });
     child.stderr.resume();
     let stopping: Promise<void> | undefined;
-    // The seam's stop is today's group drain: SIGTERM, close or 1.5 s, SIGKILL, close.
     stopProcess = (): Promise<void> => (stopping ??= child.stop());
     child.once('error', () => {
       client?.close();
@@ -327,6 +318,9 @@ export async function startOpenCodeRuntime(
         }
         await options.onUpdate(notification);
       },
+      ...(options.onPromptSuggestions
+        ? { onPromptSuggestions: options.onPromptSuggestions }
+        : {}),
       onPermission: ({ request, signal }) =>
         Promise.resolve(
           !signal.aborted &&
@@ -343,9 +337,6 @@ export async function startOpenCodeRuntime(
         permissionMs: 65_000,
       },
     });
-    // V2 initializes location plugins lazily on session/new or session/load.
-    // Forks must read the source's grants BEFORE attaching it. Initialize the
-    // location using an empty owned session, then delete exactly that session.
     if (options.forkScope && !ready) {
       const bootstrap = await client.newSession({
         cwd: options.cwd,

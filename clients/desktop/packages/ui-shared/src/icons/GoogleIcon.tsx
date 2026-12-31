@@ -6,7 +6,6 @@ interface GoogleIconProps {
   size?: number;
 }
 
-/** Multicolor Google "G" glyph for Google sign-in buttons. */
 export function GoogleIcon({ size = 18 }: GoogleIconProps): JSX.Element {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">

@@ -12,8 +12,6 @@ function unavailable(error: unknown): false {
   return false;
 }
 
-// Never reuse eligibility from a different sidebar scope. Without a verified
-// Code capability, an eligible member can still create a plain project.
 export function useOrgProjectCreationEligibility(
   organizationId: string | null,
 ): {

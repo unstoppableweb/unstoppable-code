@@ -1,16 +1,3 @@
-/**
- * Helpers that turn Codex `dynamic_tool_call` `contentItems`
- * into a single text string for canonical transcripts or bounded previews.
- *
- * Rules (Frontend plan §F1.1):
- *   - join all `inputText.text` values with blank lines
- *   - each `inputImage` becomes the literal `[image output omitted]`
- *   - no content items: return `Done` on success, `Failed` otherwise
- *
- * Raster images are projected separately. Keep unsupported media placeholders
- * while never exposing encrypted content. Only preview output is bounded.
- */
-
 import {
   codexOutputChunks,
   codexOutputSequence,
@@ -96,7 +83,6 @@ export function previewCodexDynamicToolContent(options: {
   return previewCodexDynamicToolOutput(output, itemWasTruncated);
 }
 
-/** Lossless transcript text; media and encrypted content remain placeholders. */
 export function codexDynamicToolOutput(options: {
   contentItems: unknown;
   success: boolean | null;
@@ -129,7 +115,6 @@ export function codexDynamicToolOutput(options: {
       : 'Done';
 }
 
-/** The pieces of {@link codexDynamicToolOutput}'s text. */
 export function codexDynamicToolOutputSource(options: {
   contentItems: unknown;
   success: boolean | null;
@@ -165,10 +150,6 @@ export function codexDynamicToolOutputSource(options: {
   return codexOutputSequence(pieces);
 }
 
-/**
- * {@link codexDynamicToolOutput} as bounded chunks that join to the same
- * text, so a host can stream a large result without building it whole.
- */
 export function codexDynamicToolOutputChunks(options: {
   contentItems: unknown;
   success: boolean | null;

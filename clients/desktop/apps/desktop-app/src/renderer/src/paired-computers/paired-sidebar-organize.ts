@@ -26,15 +26,6 @@ import { isPairedCallTimeout } from '@/stores/chat/paired-call-timeout';
 import { pairedSidebarStore } from './paired-computers-sidebar-store';
 import { pairedRemoteWorkspaceId } from './usePairedComputersSidebar';
 
-/**
- * Edits to a paired computer's sidebar from the main window (CAN-8093): its
- * groups, pins and hidden tasks, sent to that computer on its `organize`
- * channels with its own ids. Nothing here reaches this computer's stores
- * or IPC, and an edit that can't reach that computer says why. Each edit is
- * fenced from its press, as a paired chat's Send is: one whose account or
- * pairing changes meanwhile is dropped unseen, its result and failure too.
- */
-
 export type PairedItemGroupCommands = NonNullable<
   ReturnType<
     NonNullable<WorkspacesSidebarSectionsProps['itemGroupCommandsFor']>
@@ -46,10 +37,8 @@ type GroupPatch = Pick<
   'name' | 'color' | 'collapsed' | 'labelHidden' | 'keepWhenEmpty'
 >;
 
-/** Shows the person why an edit didn't reach that computer. */
 export type ReportPairedEditRefusal = (message: string, error: unknown) => void;
 
-/** An edit that didn't reach that computer: the sentence shown, and why. */
 export class PairedEditFailure extends Error {
   constructor(
     message: string,
@@ -60,7 +49,6 @@ export class PairedEditFailure extends Error {
   }
 }
 
-/** An edit that can't be sent, with the sentence that says why. */
 class PairedEditRefusal extends Error {
   constructor(message: string) {
     super(message);
@@ -80,11 +68,6 @@ function targetOf(id: string): Target | null {
     : null;
 }
 
-/**
- * The computer an edit goes to, or the reason it can't: one that is
- * connecting or needs an update is shown read-only, and so is one released
- * before the capability.
- */
 function editableComputer(
   deviceId: string,
   { groups = false }: { readonly groups?: boolean } = {},
@@ -93,8 +76,6 @@ function editableComputer(
   if (computer === undefined)
     throw new PairedEditRefusal("That computer isn't connected.");
   if (computer.organize && (!groups || computer.organizeGroups)) return;
-  // A computer's name often holds its owner's, and session replay records a
-  // toast: the refusal says "that computer", as the row it came from shows.
   if (computer.status === 'connecting')
     throw new PairedEditRefusal(
       "That computer is connecting. Try again once it's connected.",
@@ -106,7 +87,6 @@ function editableComputer(
 
 function refusalMessage(error: unknown): string {
   if (error instanceof PairedEditRefusal) return error.message;
-  // It may still have been made there (CAN-8536).
   if (isPairedCallTimeout(error))
     return "That computer didn't answer in time. Its list shows whether the change was made.";
   const detail = error instanceof Error ? error.message.trim() : '';
@@ -119,7 +99,6 @@ function qualify(deviceId: string, localId: string): string {
   return `${authorityIdOf({ kind: 'paired-computer', deviceId })}:${localId}`;
 }
 
-/** The created group as the sidebar lists it, its ids qualified. */
 function qualifiedCreated(deviceId: string, value: unknown): SidebarItemGroup {
   const [group] = readProjectedSidebarItemGroups([value]);
   if (group === undefined)
@@ -141,13 +120,6 @@ export interface PairedOrganizeOptions {
   readonly report: ReportPairedEditRefusal;
 }
 
-/**
- * The group commands for one paired computer's groups in a sidebar
- * project. Each resolves the computer and its own project from the ids it
- * is given, refuses anything addressed elsewhere, and sends only the
- * fields the `organize` capability allows: no positions, so a move
- * appends, and whole groups never move from here.
- */
 export function pairedItemGroupCommands(
   sidebarWorkspaceId: string,
   deviceId: string,
@@ -155,7 +127,6 @@ export function pairedItemGroupCommands(
 ): Required<PairedItemGroupCommands> {
   const resolve = (
     target: { readonly taskId: string } | { readonly groupId: string },
-    // Creating or editing a group needs `organizeGroups` (CAN-8400).
     groups = false,
   ): { readonly scope: { workspaceLocalId: string }; readonly id: string } => {
     const id = 'taskId' in target ? target.taskId : target.groupId;
@@ -175,7 +146,6 @@ export function pairedItemGroupCommands(
       );
     return { scope: { workspaceLocalId }, id: parsed.localId };
   };
-  // Each command mints its fence as it is called: the person's press.
   const pressed = (): PairedFenceToken => mintPairedFenceToken(deviceId);
   const send = (
     fence: PairedFenceToken,
@@ -188,8 +158,6 @@ export function pairedItemGroupCommands(
     report(refusalMessage(error), toAppError(error));
   };
   return {
-    // A dropped create rejects with `PairedActionDroppedError`, which the
-    // sidebar's group error handler shows nothing for, so no editor opens.
     create: async (itemId: string): Promise<SidebarItemGroup> => {
       const fence = pressed();
       const { scope, id } = resolve({ taskId: itemId }, true);
@@ -197,8 +165,6 @@ export function pairedItemGroupCommands(
         scope,
         itemId: id,
       }).catch((error: unknown) => {
-        // Unanswered in time, the group may exist there: a retry could make
-        // a second one, so it says so and opens no editor (CAN-8536).
         if (!isPairedCallTimeout(error)) throw error;
         report(refusalMessage(error), toAppError(error));
         throw new PairedActionDroppedError();
@@ -219,14 +185,8 @@ export function pairedItemGroupCommands(
         });
         return undefined;
       } catch (error) {
-        // Dropped after a sign-out, switch, unpair or an account check
-        // that never settled: unseen. The edit may have landed on that
-        // computer, so the editor closes as after a save instead of
-        // showing a failure; that computer's next snapshot shows the
-        // outcome (CAN-8400).
         if (error instanceof PairedActionDroppedError) return undefined;
         report(refusalMessage(error), toAppError(error));
-        // Unanswered in time, it may have landed too: the editor closes.
         return isPairedCallTimeout(error) ? undefined : false;
       }
     },
@@ -261,8 +221,6 @@ export function pairedItemGroupCommands(
         })
         .catch(refuse);
     },
-    // Never offered: a paired list doesn't drag, and groups keep that
-    // computer's order.
     moveGroup: (): void => {
       refuse(
         new PairedEditRefusal(
@@ -273,17 +231,12 @@ export function pairedItemGroupCommands(
   };
 }
 
-/**
- * Pins, unpins, hides or shows a paired computer's task on that computer.
- * The sidebar updates once that computer's next snapshot lists it.
- */
 export function setPairedWorktreeFlags(
   sidebarWorkspaceId: string,
   worktreeId: string,
   patch: { readonly pinned?: boolean; readonly hidden?: boolean },
   { api, report }: PairedOrganizeOptions,
 ): void {
-  // Minted at the press; undefined for a task of this computer, refused below.
   const fence = mintFenceTokenFor(worktreeId);
   void Promise.resolve()
     .then(async () => {
@@ -322,17 +275,10 @@ export function setPairedWorktreeFlags(
     });
 }
 
-/**
- * The commands a paired computer's group list gets (CAN-8400): every edit
- * where that computer serves `organizeGroups`; otherwise membership only,
- * as #11333 offers, so its list shows no New group or Edit group and
- * collapses in this window only.
- */
 export function pairedListGroupCommands(
   sidebarWorkspaceId: string,
   deviceId: string,
   options: PairedOrganizeOptions,
-  // Read by the caller from `organizeGroups`, so a change re-renders it.
   editsGroups: boolean,
 ): PairedItemGroupCommands {
   const commands = pairedItemGroupCommands(
@@ -343,11 +289,4 @@ export function pairedListGroupCommands(
   if (editsGroups) return commands;
   const { ungroup, moveItem, moveGroup } = commands;
   return { ungroup, moveItem, moveGroup };
-}
-
-/** Whether that computer's groups and tasks can be edited from here now. */
-export function pairedComputerOrganizes(deviceId: string): boolean {
-  return (
-    pairedSidebarStore.getState().computers.get(deviceId)?.organize ?? false
-  );
 }

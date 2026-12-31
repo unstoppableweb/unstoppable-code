@@ -81,7 +81,6 @@ export function createPluginsAPI(): PluginsAPI {
         marketplaceId,
         pluginName,
         sourceUrl,
-        // After the Remote Control refresh token, which a window never sends.
         ...(fromShare === undefined ? [] : [undefined, fromShare]),
       ),
     prepareCodexCompatibilityPlugin: (

@@ -5,10 +5,6 @@ const OSC_SEQUENCE = new RegExp(
 const CSI_SEQUENCE = new RegExp(String.raw`\u001b\[[0-?]*[ -/]*[@-~]`, 'g');
 const LOGIN_FAILURE = /login failed: [^\r\n]+/gi;
 
-/**
- * The last `Login failed: …` line `claude auth login` printed, without
- * terminal styling. Claude Code ends a failed sign-in with this one line.
- */
 export function findClaudeLoginFailure(output: string): string | null {
   const plainText = output.replace(OSC_SEQUENCE, '').replace(CSI_SEQUENCE, '');
   const failures = plainText.match(LOGIN_FAILURE);

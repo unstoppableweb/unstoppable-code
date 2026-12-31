@@ -13,7 +13,6 @@ interface Call {
   decision?: 'allow' | 'deny';
 }
 
-/** Per-turn integrity backstop. A hook decision belongs to exactly one SDK call. */
 export class CopilotToolAuthorization {
   private readonly calls = new Map<string, Call>();
   private readonly ids = new Set<string>();
@@ -47,8 +46,6 @@ export class CopilotToolAuthorization {
           !event.data.mcpToolName &&
           !event.data.mcpServerName &&
           !event.data.mcpConfigServerName &&
-          // A fetch may send a message (a Slack URL), so it always needs
-          // the hook's decision (CAN-10173 R12).
           ((operations !== undefined &&
             operations.length > 0 &&
             operations.every(

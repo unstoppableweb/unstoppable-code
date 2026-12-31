@@ -13,7 +13,6 @@ function resultDigest(text: string): string | undefined {
   return createHash('sha256').update(text).digest('hex');
 }
 
-/** Only one native approval may await HTTP dispatch for an argument identity. */
 export class CopilotMcpApprovals {
   private readonly pending = new Map<string, string>();
   private readonly seen = new Set<string>();
@@ -22,8 +21,6 @@ export class CopilotMcpApprovals {
     if (!id || this.seen.has(id) || this.seen.size >= MAX_SEEN) return false;
     this.seen.add(id);
     const key = copilotMcpCallIdentity(server, tool, args);
-    // Native hooks do not carry an HTTP request id. Reject ambiguity before
-    // allowing either HTTP arrival order to consume another call's approval.
     if (this.pending.has(key) || this.pending.size >= MAX_PENDING) return false;
     this.pending.set(key, id);
     return true;
@@ -42,11 +39,6 @@ interface ExpectedReceipt {
   digest: string;
 }
 
-/**
- * A successful HTTP write is not a native receipt. Only the pinned runtime's
- * exact root tool completion can acknowledge a host result for a reload.
- * Instances are private to one turn/account generation and close on teardown.
- */
 export class CopilotToolReceipts {
   private readonly expected = new Map<string, ExpectedReceipt>();
   private readonly seen = new Set<string>();
@@ -64,7 +56,6 @@ export class CopilotToolReceipts {
     )
       return false;
     if (this.expected.has(nativeCallId)) {
-      // Ambiguous attribution must not acknowledge either response.
       this.expected.delete(nativeCallId);
       this.seen.add(nativeCallId);
       return false;
@@ -120,7 +111,6 @@ export class CopilotToolReceipts {
   }
 }
 
-/** Reload responses are one bounded text block. Images/errors cannot prove delivery. */
 export function copilotReceiptText(result: unknown): string | undefined {
   if (
     !isCopilotRecord(result) ||

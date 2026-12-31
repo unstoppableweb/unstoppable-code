@@ -33,7 +33,11 @@ import { useProjectsStore } from '@/stores/projectsStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useAutomationScope } from './useAutomationScope';
 import { useCollectionList } from './useCollectionList';
-import { usePipelineList } from './usePipelineList';
+import {
+  usePipelineList,
+  type PipelineEnabledOptions,
+  type PipelineEnabledResult,
+} from './usePipelineList';
 import { useSharedCollectionList } from './useSharedCollectionList';
 import { useSharedSkillList } from './useSharedSkillList';
 
@@ -54,15 +58,12 @@ export interface CapabilityMarketplaceInventory {
   removeSharedResource: (kind: MarketplaceUnshareKind, id: string) => void;
   ownershipAccountReady: boolean;
   viewerId: string | null;
-  /** The account shared skills read through; null while signed out. */
   skillCloudAccount: CanopyCloudAccountPublicState | null;
   ownedSharesLoading: boolean;
-  /** Re-reads the viewer's own automation shares, e.g. from Retry. */
   refreshOwnedShares: () => void;
   installedInventory: CustomizeInventoryState;
   pipelines: PipelineInfo[];
   curated: ReturnType<typeof useCuratedPipelines>;
-  /** The curated catalog can load: the cloud account is connected. */
   curatedReady: boolean;
   loadMoreSharedPipelines: () => Promise<void>;
   sharedPipelineNextCursor: string | null;
@@ -70,72 +71,39 @@ export interface CapabilityMarketplaceInventory {
   localCollections: CollectionIndexEntry[];
   sharedSkills: SharedSkillSummary[];
   sharedCollections: SharedCollectionSummary[];
-  /**
-   * Local automations in the sidebar's selected context, as Marketplace rows.
-   * The "Shared by me" facet keeps only the sources of the listed shares.
-   */
   localAutomations: UnifiedLocalAutomationInput[];
-  /**
-   * Every local automation, in or out of the selected context. Installed-copy
-   * detection reads the full list so an update still finds its copy.
-   */
   automationActivities: ScheduledActivity[];
-  /**
-   * Team and organization shares in the selected context. The "Shared by me"
-   * facet lists the viewer's own shares instead, public-link-only ones too.
-   */
   sharedAutomations: SharedAutomationSummary[];
   curatedAutomations: CuratedAutomationsController;
   loadMoreSharedAutomations: () => Promise<void>;
   sharedAutomationNextCursor: string | null;
   sharedAutomationsLoadingMore: boolean;
-  /**
-   * The complete local agent inventory, as Marketplace inputs. Empty while
-   * local agents are disabled; never a stand-in for a failed load.
-   */
   localAgents: UnifiedLocalAgentInput[];
-  /** The canonical definitions behind `localAgents`, for detail and editing. */
   localAgentDefinitions: AgentModelDefinition[];
-  /** True until the first local agent load settles. */
   localAgentsLoading: boolean;
-  /** True once a local load has settled, success or failure. */
   localAgentsLoaded: boolean;
-  /** The last local load failure, shown apart from shared failures. */
   localAgentsError: string | null;
   refreshLocalAgents: () => Promise<void>;
-  /** Agents shared with a team or organization, in the selected context. */
   sharedAgents: SharedAgentSummary[];
-  /** Reload shared agents after a share or public-link change. */
   refreshSharedAgents: () => void;
-  /** Plugin references shared with a team or organization, in the selected context. */
   sharedPlugins: SharedPluginSummary[];
-  /**
-   * The viewer's own plugin shares for Shared by you (CAN-4842): the deletable
-   * team/organization shares above plus link-only (private) shares.
-   */
   ownSharedPlugins: SharedPluginSummary[];
-  /** Project templates shared with a team or organization. */
   sharedBlueprints: WorkspaceTemplateShareSummary[];
   loading: boolean;
-  /** Every source's failure, one line each: `Shared skills: <message>`. */
   error: string | null;
-  /** The same failures, per source, for a summarized notice. */
   loadErrors: SourceLoadError[];
   refreshLocalCollections: () => Promise<void>;
   refreshPipelines: () => Promise<void>;
-  /** Pipelines switched off for launch, curated templates included. */
   disabledPipelineIds: ReadonlySet<string>;
-  setPipelineEnabled: (id: string, enabled: boolean) => Promise<void>;
-  /**
-   * Deletes a local pipeline; resolves false when it was not deleted.
-   * `callerShowsFailure`, while true as it fails, keeps the failure out of the
-   * list's load error.
-   */
+  setPipelineEnabled: (
+    id: string,
+    enabled: boolean,
+    options?: PipelineEnabledOptions,
+  ) => Promise<PipelineEnabledResult>;
   deletePipeline: (
     id: string,
     options?: { callerShowsFailure?: () => boolean },
   ) => Promise<boolean>;
-  /** Deletes a team-shared pipeline; resolves false when it was not deleted. */
   deleteSharedPipeline: (
     remoteId: string,
     options?: { callerShowsFailure?: () => boolean },
@@ -187,36 +155,17 @@ function canLoadCapability(
   );
 }
 
-/**
- * Loads the non-plugin inventories that participate in marketplace discovery.
- * Each source keeps its existing hook and transport contract; this hook only
- * composes their first pages into one read-only search inventory.
- */
 export function useCapabilityMarketplaceInventory(
   query: string,
   options: Omit<CuratedPipelineListQuery, 'q' | 'cursor' | 'limit'> & {
     curatedEnabled?: boolean;
-    /** False on tabs that never list automations, so their catalog stays unloaded. */
     curatedAutomationsEnabled?: boolean;
-    /** True on tabs that list shared agents. */
     sharedAgentsEnabled?: boolean;
-    /**
-     * True while local agents list or an agent detail/editor is pending,
-     * with the Agents flag on. Owns hydration and change subscriptions.
-     */
     localAgentsEnabled?: boolean;
-    /** True on tabs that list shared plugins. */
     sharedPluginsEnabled?: boolean;
-    /** True on tabs that list shared project templates. */
     sharedBlueprintsEnabled?: boolean;
-    /** Extra viewer-owned shares, in addition to the default catalog lane. */
     ownedAutomationSharesEnabled?: boolean;
-    /**
-     * Every viewer-owned agent share, beyond the catalog's first page, so
-     * "Shared by me" lists older shares too.
-     */
     ownedAgentSharesEnabled?: boolean;
-    /** Complete the skill/collection catalogs, which have no load-more control. */
     completeSharedCatalogs?: boolean;
   } = {},
 ): CapabilityMarketplaceInventory {
@@ -290,11 +239,8 @@ export function useCapabilityMarketplaceInventory(
     loadMoreShared: loadMoreSharedAutomations,
   } = useSharedAutomationList();
 
-  // Local automations follow the sidebar's Personal/organization context, the
-  // same rule the Automations page lists by.
   const automationActivities = useAutomationsStore((state) => state.activities);
   const automationRecentRuns = useAutomationsStore((state) => state.recentRuns);
-  // Unread counts as loading; a failed first read is an error, not loading.
   const automationsLoading = useAutomationsStore(
     (state) => !state.hydrated && state.error === null,
   );
@@ -377,8 +323,6 @@ export function useCapabilityMarketplaceInventory(
     loading: boolean;
     error: string | null;
   }>({ scope: '', rows: [], loading: false, error: null });
-  // Public-link changes and the page's Retry re-read the viewer's own shares;
-  // the scope alone never changes when a link is revoked.
   const [ownedRefresh, setOwnedRefresh] = useState(0);
   const refreshOwnedShares = useCallback((): void => {
     setOwnedRefresh((value) => value + 1);
@@ -398,7 +342,6 @@ export function useCapabilityMarketplaceInventory(
   useEffect(() => {
     let cancelled = false;
     if (!ownedEnabled) return undefined;
-    // A refresh in the same scope keeps the listed rows until it answers.
     setOwnedRead((previous) => ({
       scope: ownedScope,
       rows: previous.scope === ownedScope ? previous.rows : [],
@@ -444,7 +387,6 @@ export function useCapabilityMarketplaceInventory(
       cancelled = true;
     };
   }, [ownedEnabled, ownedScope, ownedRefresh, query]);
-  // A scope mismatch is hidden synchronously, before the next effect runs.
   const ownedRows = useMemo(
     () =>
       ownedEnabled && ownedRead.scope === ownedScope ? ownedRead.rows : [],
@@ -472,10 +414,6 @@ export function useCapabilityMarketplaceInventory(
     [sharedAutomationRows, ownedRows, viewerId, automationScope],
   );
 
-  // Local agents live in the shared renderer store; this hook owns their
-  // hydration and `agents:changed` / context subscriptions while enabled, so
-  // the page adds none of its own. The store discards a response from a
-  // context the user has since left.
   const localAgentsEnabled = options.localAgentsEnabled === true;
   const agentDefinitions = useAgentsStore((state) => state.agents);
   const agentsLoading = useAgentsStore((state) => state.loading);
@@ -504,9 +442,6 @@ export function useCapabilityMarketplaceInventory(
     [localAgentDefinitions],
   );
 
-  // Agents and plugin references ride on the account the automation list
-  // already loaded, so they add no account read of their own. Like shared
-  // automations, a personal (`private`) cloud copy is not a share with anyone.
   const sharedMarketplaceShares = useSharedMarketplaceShares({
     account: automationCloudAccount,
     agents: options.sharedAgentsEnabled === true,
@@ -514,8 +449,6 @@ export function useCapabilityMarketplaceInventory(
     templates: options.sharedBlueprintsEnabled === true,
     query,
   });
-  // The catalog and owned lanes page independently; the owned lane keeps
-  // the viewer's shares available when the catalog reaches its page cap.
   const ownedAgentShares = useSharedMarketplaceShares({
     account: automationCloudAccount,
     agents:
@@ -546,10 +479,6 @@ export function useCapabilityMarketplaceInventory(
       ownedAgentShares.sharedAgents,
     ],
   );
-  // Named scopes rather than "not private": plugin ownership is new on the
-  // wire, so a cloud that predates it answers with the caller's own rows and
-  // no `shareScope` or `createdBy`. Those are not shares with anyone, and a
-  // shared entry reads both fields.
   const sharedPlugins = useMemo(
     () =>
       sharedMarketplaceShares.sharedPlugins.filter(
@@ -595,9 +524,6 @@ export function useCapabilityMarketplaceInventory(
   );
   const automationCloudAccountId = automationCloudAccount?.account?.id;
 
-  // Installed-source freshness is independent of browse pagination. Resolve
-  // each source directly so the local row can show an update on the All tab
-  // and while a Marketplace query is active.
   useEffect(() => {
     let cancelled = false;
     const resolved = new Map<string, string>();
@@ -760,8 +686,6 @@ export function useCapabilityMarketplaceInventory(
     sharedCollectionsLoading,
   ]);
 
-  // Both sections consume one catalog; complete these otherwise unpaged lists
-  // without replacing Browse with an author-filtered read.
   useEffect(() => {
     if (
       options.completeSharedCatalogs &&
@@ -812,7 +736,7 @@ export function useCapabilityMarketplaceInventory(
         ownedEnabled && ownedRead.scope === ownedScope ? ownedRead.error : null,
       ],
       ['Workflows', pipelinesError],
-      ['Shared workflows', sharedPipelinesError],
+      ['Shared workflows', sharedPipelinesError, sharedPipelineRows.length > 0],
       ['Collections', collectionsError],
       ['Shared skills', sharedSkillsError],
       ['Shared collections', sharedCollectionsError],
@@ -823,13 +747,14 @@ export function useCapabilityMarketplaceInventory(
       ['Shared plugins', sharedMarketplaceShares.pluginsError],
       ['Shared project templates', sharedMarketplaceShares.templatesError],
     ] as const
-  ).flatMap(([source, message]): SourceLoadError[] =>
-    message ? [{ source, message }] : [],
-  );
+  ).flatMap((entry): SourceLoadError[] => {
+    const [source, message] = entry;
+    if (!message) return [];
+    return entry.length === 3 && entry[2]
+      ? [{ source, message, stale: true }]
+      : [{ source, message }];
+  });
 
-  // Keep projections stable between inventory updates. PluginsPage retains
-  // its selected entry in state; new arrays here would rebuild that entry on
-  // every render and make the retention effect schedule another render.
   const marketplacePipelines = useMemo(
     () => [
       ...pipelines.filter((pipeline) => pipeline.source !== 'curated'),
@@ -863,8 +788,6 @@ export function useCapabilityMarketplaceInventory(
         (plugin) =>
           plugin.canDelete === true &&
           !shareWasRemoved('plugin', plugin.externalId) &&
-          // A link-only share is the owner's own, not an organization's, so
-          // no selected-context rule applies to it.
           ((plugin.shareScope === 'private' && !!plugin.publicShare) ||
             ((plugin.shareScope === 'team' ||
               plugin.shareScope === 'organization') &&

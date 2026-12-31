@@ -91,28 +91,14 @@ export interface StoreOpenOptions {
     file: string,
     observed: BigIntStats,
   ) => Promise<void>;
-  /**
-   * Verify the ACL on the checked canonical path and bind the verdict to the
-   * observed file identity. Inspect it outside the SQLite host process, for
-   * example in a child process. Opening and closing a descriptor on the same
-   * inode in the host can release its SQLite POSIX locks across worker threads.
-   */
   readonly verifyDarwinFileAcl?: (
     file: string,
     observed: BigIntStats,
   ) => Promise<boolean>;
-  /** Copy route only: the process image grant, held for the copy. */
   readonly takeImageGrant?: TakeImageGrant;
-  /** Copy route only: the main-file copier port (the host owns the launch). */
   readonly copyMainFile?: CopyMainFile;
-  /** Copy route only: milliseconds left in the call's deadline. */
   readonly remainingMs?: () => number;
-  /** Copy route only: throws when the call is no longer live. */
   readonly requireCallLive?: () => void;
-  /**
-   * Store database names in the folder. Required on the copy route; the
-   * other routes default to `fileName` alone.
-   */
   readonly folderDatabaseNames?: ReadonlySet<string>;
 }
 
@@ -222,8 +208,6 @@ function requireSameFile(before: BigIntStats, after: BigIntStats): void {
   }
 }
 
-// Handles whose pre-close trust check failed are never closed explicitly and
-// stay referenced so GC cannot run native close on an untrusted path.
 const quarantinedProtectedStores = new Set<DatabaseSync>();
 
 async function closeProtectedStore(
@@ -344,9 +328,7 @@ async function createExclusive(
   } catch (error) {
     try {
       await handle.close();
-    } catch {
-      // Preserve the fstat failure if close also fails.
-    }
+    } catch {}
     throw error;
   }
   try {
@@ -366,7 +348,6 @@ function writeOwnershipMark(
   definition: SqliteStoreDefinition,
   batched: boolean,
 ): StoreDurability {
-  // DELETE mode removes the rollback journal at commit under normal locking.
   requireLockingMode(db, 'NORMAL');
   if (
     db.prepare('PRAGMA main.journal_mode = DELETE').get()?.['journal_mode'] !==
@@ -448,11 +429,6 @@ function configureWritable(
   db.exec('BEGIN IMMEDIATE; COMMIT');
 }
 
-/**
- * The open prefix. The same statements run on the private recovery copy and
- * on the original, so SQLite decides both from the same bytes. The first
- * pager operation is `BEGIN EXCLUSIVE`; `locking_mode` reads nothing.
- */
 function runOpenPrefix(
   db: DatabaseSync,
   definition: SqliteStoreDefinition,
@@ -478,9 +454,7 @@ function runOpenPrefix(
   } catch (error) {
     try {
       db.exec('ROLLBACK');
-    } catch {
-      // Preserve the classification refusal if rollback is unnecessary.
-    }
+    } catch {}
     throw error;
   }
   steps.afterCommit();
@@ -495,11 +469,6 @@ interface CopyRoute {
   readonly names: ReadonlySet<string>;
 }
 
-/**
- * Every copy-route option, or `copy_route_refused` before any effect. The
- * copy route needs the folder's full set of database names for its
- * side-file and sibling checks; the default is only the one name.
- */
 function requireCopyRoute(
   options: StoreOpenOptions,
   platform: PlatformOperatingSystem | undefined,
@@ -520,7 +489,6 @@ function requireLiveMetadata(
   recovered: boolean,
 ): asserts live is Extract<ExistingStoreMetadata, { kind: 'supported' }> {
   if (recovered) {
-    // The live classification must equal the proven copy result.
     if (live.kind !== 'supported' || live.schemaVersion !== schemaVersion) {
       throw new SqliteStoreError('STORE_DAMAGED', undefined, {
         step: 'recovery_live_mismatch',
@@ -681,8 +649,6 @@ export async function openSqliteStore(
     fileName === '..' ||
     basename(fileName) !== fileName ||
     !isLosslessAbsolutePath(file) ||
-    // Recovery folders carry this prefix and count toward the copy limit,
-    // so no store may live in one.
     file
       .split(sep)
       .some((part) => part.startsWith(SQLITE_STORE_RECOVERY_FOLDER_PREFIX))
@@ -702,7 +668,6 @@ export async function openSqliteStore(
     acl?: StoreOpenOptions['verifyDarwinFileAcl'],
   ): Promise<BigIntStats> => {
     await checkCleanPath();
-    // After the first check, compare against the ACL-verified snapshot.
     return trustedFile(file, acl);
   };
 
@@ -730,8 +695,6 @@ export async function openSqliteStore(
     }
     if (existingOnly && inventory?.route === 'copy')
       throw incarnationUnconfirmed();
-    // On a recovery route, every read or verification of the original maps a
-    // failure through the first snapshot.
     const snapshot: OriginalSnapshot | undefined =
       mainEntry !== undefined &&
       inventory !== undefined &&
@@ -782,15 +745,12 @@ export async function openSqliteStore(
         throw pathChanged();
       }
       before = await original('main_trust', () => inspectCleanFile(verifyAcl));
-      // The inventory `lstat` is the snapshot; later reads only compare.
       if (mainEntry === undefined || !sameFileFacts(mainEntry, before)) {
         throw inventory?.route === 'clean'
           ? pathChanged()
           : copySourceChanged();
       }
     }
-    // The copy route needs every option; they are checked before the
-    // identity grant, so this refusal reserves nothing.
     const copyRoute =
       !needsCreation && inventory?.route === 'copy'
         ? requireCopyRoute(options, platform, sides)
@@ -813,8 +773,6 @@ export async function openSqliteStore(
       });
       const { hooks, wal } = copyRoute;
       const bytes = before.size + wal.size;
-      // The one gate of every recovery step boundary: the snapshot, then the
-      // call liveness and the deadline in the same turn.
       recoveryGateNow = (): void => {
         requireSnapshotSync(file, before, sides, copySourceChanged);
         hooks.requireCallLive();
@@ -931,10 +889,6 @@ export async function openSqliteStore(
     const liveVersion = schemaVersion;
     const admittedProof = proof;
     if (admittedProof === undefined) throw incarnationUnconfirmed();
-    // No pager operation before `BEGIN EXCLUSIVE`, so SQLite reads the
-    // `-wal` there, after the final gate of the same turn: the deadline, the
-    // call liveness and the snapshot. `synchronous` loads the schema, so it
-    // runs after the live check.
     await original(
       recovered ? 'live_check' : 'live_open',
       (): Promise<void> => {
@@ -1008,8 +962,6 @@ export async function openSqliteStore(
       try {
         await closeProtected(refusal);
       } catch {
-        // The typed refusal stays the result. A failed protected close keeps
-        // its handle in quarantine.
         markOwnershipUncertain(refusal);
       }
       throw refusal;
@@ -1026,7 +978,6 @@ export async function openSqliteStore(
         requireSameFile(unmarkedFile, await lstat(file, { bigint: true }));
         await unlink(file);
       } catch {
-        // The file is absent, has changed, or cannot be removed safely.
         throw refusal;
       }
     }

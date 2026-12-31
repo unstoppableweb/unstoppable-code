@@ -88,11 +88,9 @@ export type CanopyInstructionDefinition<
   Params,
   Result
 > & {
-  /** Local cancellation after send cannot prove the effect was stopped. Keyed instructions only. */
   readonly abandonedRetry?: 'same_idempotency_key';
 };
 
-/** @deprecated Use CanopyInstructionDefinition. */
 export type CanopyCommandDefinition<
   Plane extends CanopyPlane = CanopyPlane,
   Domain extends string = string,
@@ -120,6 +118,7 @@ export interface CanopyStreamDefinition<
   readonly item: Item;
   readonly end: End;
   readonly openResult?: ZodType;
+  readonly opensAfterSetup?: true;
   readonly error: ZodType<CanopyErrorPayload>;
 }
 
@@ -181,9 +180,6 @@ export function defineCanopyInstruction<
 ): CanopyInstructionDefinition<Plane, Domain, Grants, Params, Result> {
   return { kind: 'instruction', ...definition };
 }
-
-/** @deprecated Use defineCanopyInstruction. */
-export const defineCanopyCommand = defineCanopyInstruction;
 
 export function defineCanopyStream<
   const Plane extends CanopyPlane,
@@ -433,7 +429,6 @@ export function composeCanopyStreamRegistries(
   return composed;
 }
 
-/** Compile-only helper for consumers that define their own closed registries. */
 export type CanopyRegistryName<
   Name extends string,
   Plane extends CanopyPlane,

@@ -10,7 +10,6 @@ export type SidebarItemGroupAction = Extract<
   { type: `sidebar.item_groups.${string}` }
 >;
 
-/** Validate untrusted action input before it reaches the existing owner bridge. */
 export function isSidebarItemGroupAction(
   value: unknown,
 ): value is SidebarItemGroupAction {
@@ -118,7 +117,6 @@ export function isSidebarItemGroupAction(
   }
 }
 
-/** Group order follows the canonical item registry, including whole-group moves. */
 export function orderedSidebarItemGroups(
   groups: readonly SidebarItemGroup[],
   itemOrder: readonly string[],
@@ -160,7 +158,6 @@ export function orderedSidebarItemGroups(
     .map(({ group }, order) => ({ ...group, order }));
 }
 
-/** Descendants project their root's membership without becoming independent members. */
 export function sidebarItemGroupIds(
   groups: readonly SidebarItemGroup[],
   stackUnits: readonly (readonly string[])[],

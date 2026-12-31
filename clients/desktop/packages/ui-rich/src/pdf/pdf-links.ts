@@ -32,13 +32,9 @@ export function pdfExternalLinks(annotations: unknown): PdfExternalLink[] {
     if (!isPdfRectangle(rect)) continue;
     try {
       const url = new URL(candidate.url);
-      // Use PDF.js sanitized URLs, never unsafeUrl or executable/local schemes.
-      // No PDF actions run; navigation requires an explicit link click.
       if (!['https:', 'http:', 'mailto:'].includes(url.protocol)) continue;
       links.push({ url: url.href, rect });
-    } catch {
-      /* Invalid annotations do not prevent previewing the page. */
-    }
+    } catch {}
   }
   return links;
 }

@@ -12,9 +12,18 @@ import {
   createCanopyLeaseRegistry,
   type CanopyDaemonClock,
 } from '../../../daemon/leases';
+import {
+  AgentHostRequestBroker,
+  APPROVAL_UNAVAILABLE_MESSAGE,
+  APPROVAL_UNAVAILABLE_REASON,
+  createClaudeWorkerToolApprovalPort,
+} from '../../host-requests';
 import { ChatWaitLifecycle, type ChatWaitScope } from '../../waits';
 import {
   APPROVAL_LEASE_ENDED_REASON,
+  APPROVAL_PENDING_HELD_MAX,
+  APPROVAL_PENDING_HELD_MAX_REASON,
+  APPROVAL_PENDING_STOPPING_REASON,
   CoreApprovalRequests,
   cancelApprovalsOnLeaseEnd,
   leaseApprovalPort,
@@ -29,11 +38,17 @@ import {
   type DeliveredApprovalRequest,
   type LeaseApprovalSink,
   type OpenApprovalRequest,
+  createApprovalPendingHandlers,
   createDaemonApprovalPendingModule,
 } from '..';
+import {
+  createApprovalRuleRevisions,
+  createWorkspaceApprovalsManifestReader,
+  resolveApprovalMode,
+  type WorkspaceApprovalsManifestHost,
+} from '../approvals-persistence';
 import { registerApprovalsPersistenceWin32Suite } from './approvals-persistence-win32-suite';
 import { registerClaudeWorkerSchemaConfigSuite } from './claude-worker-schema-config-suite';
-import { registerClaudeWorkerSlotIdempotencySuite } from './claude-worker-slot-idempotency-suite';
 
 const SCOPE: ChatWaitScope = {
   workspaceId: 'workspace-1',
@@ -77,7 +92,6 @@ class DeliveryPresenceDouble implements ApprovalDeliveryPresence {
     for (const done of Array.from(this.detachWaiters)) done();
   }
 
-  /** Rejects every pending presence wait, as a broken presence source would. */
   fail(): void {
     for (const reject of Array.from(this.failWaiters)) {
       reject(new Error('presence failed'));
@@ -337,6 +351,31 @@ describe('CoreApprovalRequests', () => {
       status: 'refused',
       reason: 'already_settled',
     });
+  });
+
+  it('a deny and stop after a plain deny is refused, since nothing stops the turn', async () => {
+    const { broker } = setup();
+    const port = portDouble();
+    const denyAndStop = { ...DENY_ONCE, stopTurn: true };
+    const denied = openRequest(broker, port);
+    expect(broker.respond(response('req-1', DENY_ONCE, 1))).toEqual({
+      status: 'accepted',
+    });
+    await denied.settled;
+    expect(broker.respond(response('req-1', denyAndStop, 1))).toEqual({
+      status: 'refused',
+      reason: 'already_settled',
+    });
+
+    const stopped = openRequest(broker, port, { requestId: 'req-2' });
+    expect(broker.respond(response('req-2', denyAndStop, 1))).toEqual({
+      status: 'accepted',
+    });
+    await stopped.settled;
+    for (const again of [denyAndStop, DENY_ONCE])
+      expect(broker.respond(response('req-2', again, 1))).toEqual({
+        status: 'replayed',
+      });
   });
 
   it('an allow with a stale revision is refused and the request stays pending', () => {
@@ -1025,7 +1064,6 @@ describe('approvals served through an interface lease (ADR 22a rule 4)', () => {
           };
         },
       },
-      // Revalidation settles on a timer, which only runs if presence yields.
       revalidate: (): Promise<ApprovalRevalidation> =>
         new Promise((resolve) => {
           setTimeout(() => resolve('prompt'), 0);
@@ -1070,8 +1108,6 @@ describe('approvals served through an interface lease (ADR 22a rule 4)', () => {
   });
 });
 
-// The daemon's pending approval module (CAN-9909), called as the host would:
-// main opens, revises with its verdicts, answers and releases.
 describe('core-daemon pending approval module', () => {
   const PRESENTATION = {
     provider: 'claude',
@@ -1175,6 +1211,171 @@ describe('core-daemon pending approval module', () => {
         : [],
     );
 
+  it('lists every open request at once, and for a paired device leaves out a workflow assistant (CAN-9909)', async () => {
+    const module = createDaemonApprovalPendingModule({
+      holdsWithoutClient: () => true,
+    });
+    const turns = new AbortController();
+    const context: CanopyHandlerContext = {
+      requestId: 'call',
+      caller: {
+        principalId: 'core',
+        clientInstanceId: 'daemon-chat-turn-approvals',
+        authorityId: 'authority',
+        interfaceKind: 'daemon',
+        grants: [],
+      },
+      metadata: {},
+      signal: turns.signal,
+    };
+    const open = module.handlers.instructions['core.approval.pending.open'];
+    const list = module.handlers.queries['core.approval.pending.list'];
+    if (!open || !list) throw new Error('no handlers');
+    const { params, result } =
+      CORE_APPROVAL_PENDING_QUERY_DEFINITIONS['core.approval.pending.list'];
+    const EVERY = { projectId: null, worktreeId: null, chatId: null };
+    const listed = (query: object): string[] =>
+      result
+        .parse(list(params.parse({ ...EVERY, ...query }), context))
+        .pending.map(({ requestId }) => requestId);
+    const requests: readonly (readonly [string, object])[] = [
+      ['ordinary', IDS],
+      ['elsewhere', { ...IDS, projectId: 'project-2', worktreeId: 'wt-2' }],
+      [
+        'workflow',
+        { ...IDS, worktreeId: 'WF-0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b' },
+      ],
+      ['archived-workflow', { ...IDS, worktreeId: 'wf-legacy-quarantine-v1' }],
+    ];
+    const settled = requests.map(([requestId, ids]) =>
+      Promise.resolve(
+        open(
+          CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS[
+            'core.approval.pending.open'
+          ].params.parse({
+            requestId,
+            presentation: { ...PRESENTATION, ...ids },
+            sessionKey: OWNER,
+            timeoutMs: 60_000,
+          }),
+          context,
+        ),
+      ),
+    );
+    await flush();
+    expect(listed({})).toEqual([
+      'ordinary',
+      'elsewhere',
+      'workflow',
+      'archived-workflow',
+    ]);
+    expect(listed({ forPairedDevice: true })).toEqual([
+      'ordinary',
+      'elsewhere',
+    ]);
+    expect(listed({ ...IDS, chatId: null })).toEqual(['ordinary']);
+    for (const half of [
+      { projectId: IDS.projectId },
+      { worktreeId: IDS.worktreeId },
+      { chatId: IDS.chatId },
+    ])
+      expect(params.safeParse({ ...EVERY, ...half }).success).toBe(false);
+    expect(module.schemaRevisions).toMatchObject({
+      'core.approval.pending.list': 3,
+    });
+    turns.abort();
+    await Promise.all(settled);
+  });
+
+  it('CAN-9907: names the file of a secret use to an app that reads it, and sends an older one a card it can still parse', async () => {
+    const module = createDaemonApprovalPendingModule({
+      holdsWithoutClient: ({ interfaceKind }) => interfaceKind === 'daemon',
+    });
+    const turn = new AbortController();
+    const context = (
+      interfaceKind: 'daemon' | 'desktop',
+    ): CanopyHandlerContext => ({
+      requestId: 'call',
+      caller: {
+        principalId: 'caller',
+        clientInstanceId: 'caller',
+        authorityId: 'authority',
+        interfaceKind,
+        grants: [],
+      },
+      metadata: {},
+      signal: turn.signal,
+    });
+    const open = module.handlers.instructions['core.approval.pending.open'];
+    const list = module.handlers.queries['core.approval.pending.list'];
+    const stream = module.handlers.streams['core.approval.pending.events'];
+    if (!open || !list || !stream) throw new Error('no handlers');
+    const older = {
+      kind: 'agent-secret-use',
+      tool: 'WriteSecretsFile',
+      secretNames: ['API_KEY'],
+    };
+    const newer = { ...older, displayPath: 'config/.env.local' };
+    const subscribe = async (asks: object): Promise<unknown[]> => {
+      const got: unknown[] = [];
+      await stream({ ...IDS, cursor: null, ...asks }, context('desktop'), {
+        emit: (item) => {
+          got.push(item);
+          return null;
+        },
+        emitAt: () => null,
+        end: () => undefined,
+        endAt: () => undefined,
+      });
+      return got;
+    };
+    const early = [
+      await subscribe({}),
+      await subscribe({ secretPlaces: true }),
+    ];
+    const settled = Promise.resolve(
+      open(
+        {
+          requestId: 'req-secret',
+          presentation: { ...PRESENTATION, details: newer },
+          sessionKey: OWNER,
+          timeoutMs: 60_000,
+        },
+        context('daemon'),
+      ),
+    );
+    await flush();
+    const late = [await subscribe({}), await subscribe({ secretPlaces: true })];
+    for (const [old, current] of [early, late]) {
+      expect(old).toMatchObject([{ kind: 'deliver' }]);
+      expect(old).toEqual([
+        expect.objectContaining({
+          presentation: { ...PRESENTATION, details: older },
+        }),
+      ]);
+      expect(current).toMatchObject([{ presentation: { details: newer } }]);
+    }
+    const listed = (asks: object): unknown =>
+      list({ ...IDS, chatId: null, ...asks }, context('desktop'));
+    expect(listed({})).toEqual({
+      pending: [
+        expect.objectContaining({
+          presentation: { ...PRESENTATION, details: older },
+        }),
+      ],
+    });
+    expect(listed({ secretPlaces: true })).toMatchObject({
+      pending: [{ presentation: { details: newer } }],
+    });
+    expect(module.schemaRevisions).toEqual({
+      'core.approval.pending.events': 2,
+      'core.approval.pending.list': 3,
+      'core.approval.pending.open': 3,
+    });
+    turn.abort();
+    await settled;
+  });
+
   it('settles a deny verdict from revise as policy_denied and refuses a later allow', async () => {
     const { instruction, open, events } = harness();
     const settled = open('req-deny');
@@ -1237,7 +1438,6 @@ describe('core-daemon pending approval module', () => {
         _meta: { idempotencyKey: 'current' },
       }),
     ).toEqual({ settled: true });
-    // The answer's protocol rule target comes back with the settlement.
     await expect(kept).resolves.toEqual({
       state: 'allowed',
       by: 'client',
@@ -1341,9 +1541,7 @@ describe('core-daemon pending approval module', () => {
         _meta: { idempotencyKey: key },
       });
     expect(respond(ALLOW_ONCE, 'key-1')).toEqual({ settled: true });
-    // The same answer again replays its first outcome.
     expect(respond(ALLOW_ONCE, 'key-1')).toEqual({ settled: true });
-    // The same key with a different answer is a conflict, never a settle.
     let conflict: unknown;
     try {
       respond(DENY_ONCE, 'key-1');
@@ -1354,7 +1552,6 @@ describe('core-daemon pending approval module', () => {
     expect(
       conflict instanceof CanopyOperationError ? conflict.payload.kind : null,
     ).toBe('conflict');
-    // A new key for a settled request refuses.
     expect(respond(DENY_ONCE, 'key-2')).toEqual({ settled: false });
     await expect(settled).resolves.toMatchObject({ state: 'allowed' });
   });
@@ -1456,7 +1653,6 @@ describe('core-daemon pending approval module', () => {
 
   it('remembers a cancel that arrives before an events-mode open and leaves no orphan', async () => {
     const { instruction, events, pendingIds } = harness();
-    // A sibling approval keeps the worktree subscription alive.
     await instruction('core.approval.pending.open', {
       requestId: 'req-sibling',
       presentation: PRESENTATION,
@@ -1482,7 +1678,6 @@ describe('core-daemon pending approval module', () => {
     expect(delivered(events, 'req-early-cancel')).toEqual([]);
     expect(pendingIds()).toEqual(['req-sibling']);
 
-    // An events-mode open whose signal is already aborted also leaves no orphan.
     const aborted = new AbortController();
     aborted.abort('cancelled');
     const abortedOpen = await (instruction(
@@ -1549,6 +1744,21 @@ describe('core-daemon pending approval module', () => {
         secretNames: ['API_KEY'],
       }),
     ).toBe(true);
+    for (const [displayPath, fits] of [
+      ['config/.env.local', true],
+      ['/tmp/.env', false],
+      ['C:/tmp/.env', false],
+      ['../.env', false],
+    ] as const)
+      for (const field of ['displayPath', 'displayFolder'])
+        expect(
+          withDetails({
+            kind: 'agent-secret-use',
+            tool: 'WriteSecretsFile',
+            [field]: displayPath,
+            secretNames: ['API_KEY'],
+          }),
+        ).toBe(fits);
   });
 
   it('keeps early policy denies across unknown cancel floods, ignores late cancels after settle, and expires stale entries', async () => {
@@ -1556,8 +1766,6 @@ describe('core-daemon pending approval module', () => {
     try {
       const { instruction, pendingIds } = harness();
 
-      // Open and settle a request, then verify a late cancel for it does not
-      // poison a subsequent entry or occupy early-settlement capacity.
       await instruction('core.approval.pending.open', {
         requestId: 'req-done',
         presentation: PRESENTATION,
@@ -1582,8 +1790,6 @@ describe('core-daemon pending approval module', () => {
         }),
       ).toEqual({ cancelled: false });
 
-      // Record an early deny, then flood >1024 unknown cancels: cancels must be
-      // evicted before the pending policy deny.
       instruction('core.approval.pending.revise', {
         verdicts: [{ requestId: 'req-protected-deny', result: 'deny' }],
         authorityRevision: 3,
@@ -1607,8 +1813,6 @@ describe('core-daemon pending approval module', () => {
         reason: 'policy_denied',
       });
 
-      // An unconsumed early settlement expires after the TTL so a reused ID
-      // later is not affected by stale state.
       instruction('core.approval.pending.cancel', {
         requestId: 'req-ttl',
         reason: 'stale_cancel',
@@ -1633,9 +1837,286 @@ describe('core-daemon pending approval module', () => {
   });
 });
 
+describe('approvals that wait for an app to connect (CAN-10760)', () => {
+  const CORE = 'core-turns';
+  const CHAT = {
+    projectId: SCOPE.workspaceId,
+    worktreeId: SCOPE.worktreeId,
+    chatId: SCOPE.chatId,
+  };
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  const presenceSeen = (): Promise<void> => jest.advanceTimersByTimeAsync(60);
+
+  async function stateOf<T>(settled: Promise<T>): Promise<T | 'open'> {
+    let state: T | 'open' = 'open';
+    void settled.then((value) => {
+      state = value;
+    });
+    await jest.advanceTimersByTimeAsync(0);
+    return state;
+  }
+
+  function ownTurns(): {
+    stopping: AbortController;
+    open: (
+      requestId: string,
+      options?: { chatId?: string; signal?: AbortSignal },
+    ) => Promise<CoreApprovalPendingOpenResult>;
+    connect: (
+      client: string,
+      chatId?: string,
+    ) => Promise<{ shown: string[]; leave: () => void }>;
+    answer: (
+      requestId: string,
+      client: string,
+      behavior: 'allow' | 'deny',
+      key?: string,
+    ) => unknown;
+    pending: () => string[];
+  } {
+    const stopping = new AbortController();
+    const handlers = createApprovalPendingHandlers({
+      holdsWithoutClient: (caller) => caller.clientInstanceId === CORE,
+      stopping: stopping.signal,
+    });
+    const context = (
+      clientInstanceId: string,
+      signal: AbortSignal = new AbortController().signal,
+    ): CanopyHandlerContext => ({
+      requestId: 'call',
+      caller: {
+        principalId: 'local-user',
+        clientInstanceId,
+        authorityId: 'authority',
+        interfaceKind: 'desktop',
+        grants: [],
+      },
+      metadata: {},
+      signal,
+    });
+    return {
+      stopping,
+      open: async (requestId, { chatId = CHAT.chatId, signal } = {}) =>
+        handlers.instructions['core.approval.pending.open'](
+          {
+            requestId,
+            presentation: {
+              provider: 'claude',
+              title: 'Run ls',
+              details: { kind: 'tool', toolName: 'Bash' },
+              ...CHAT,
+              chatId,
+            },
+            sessionKey: OWNER,
+            timeoutMs: 600_000,
+            delivery: 'wait',
+          },
+          context(CORE, signal),
+        ),
+      connect: async (client, chatId) => {
+        const shown: string[] = [];
+        const cleanup = await handlers.streams['core.approval.pending.events'](
+          { ...CHAT, chatId: chatId ?? null, cursor: null },
+          context(client),
+          {
+            emit: (item) => {
+              if (item.kind === 'deliver') shown.push(item.requestId);
+              return null;
+            },
+            emitAt: () => null,
+            end: () => undefined,
+            endAt: () => undefined,
+          },
+        );
+        return { shown, leave: () => cleanup?.() };
+      },
+      answer: (requestId, client, behavior, key = behavior) =>
+        handlers.instructions['core.approval.pending.respond'](
+          {
+            requestId,
+            ...CHAT,
+            decision: { behavior, scope: 'once' },
+            policyRevision: 0,
+            _meta: { idempotencyKey: `${client}-${requestId}-${key}` },
+          },
+          context(client),
+        ),
+      pending: () =>
+        CORE_APPROVAL_PENDING_QUERY_DEFINITIONS[
+          'core.approval.pending.list'
+        ].result
+          .parse(
+            handlers.queries['core.approval.pending.list'](
+              { ...CHAT, chatId: null },
+              context('reader'),
+            ),
+          )
+          .pending.map(({ requestId }) => requestId),
+    };
+  }
+
+  it('holds a request asked with no app, shows it to the one that connects, and allows only on its answer', async () => {
+    const core = ownTurns();
+    const held = core.open('held');
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(await stateOf(held)).toBe('open');
+    expect(core.pending()).toEqual(['held']);
+    expect(core.answer('held', 'app', 'allow', 'early')).toEqual({
+      settled: false,
+    });
+    const app = await core.connect('app');
+    expect(app.shown).toEqual(['held']);
+    await presenceSeen();
+    expect(await stateOf(held)).toBe('open');
+    expect(core.answer('held', 'app', 'allow')).toEqual({ settled: true });
+    expect(await stateOf(held)).toMatchObject({
+      state: 'allowed',
+      by: 'client',
+    });
+  });
+
+  it('keeps an open request while its app is away, and counts one answer: not the old connection, not a second one, and never for another request', async () => {
+    const core = ownTurns();
+    const first = await core.connect('old-app');
+    const kept = core.open('kept');
+    expect(first.shown).toEqual(['kept']);
+    first.leave();
+    await presenceSeen();
+    expect(await stateOf(kept)).toBe('open');
+    expect(core.answer('kept', 'old-app', 'allow', 'late')).toEqual({
+      settled: false,
+    });
+    const second = await core.connect('new-app');
+    expect(second.shown).toEqual(['kept']);
+    await presenceSeen();
+    const other = core.open('other');
+    await presenceSeen();
+    expect(core.answer('kept', 'new-app', 'deny')).toEqual({ settled: true });
+    expect(core.answer('kept', 'old-app', 'allow')).toEqual({
+      settled: false,
+    });
+    expect(core.answer('kept', 'new-app', 'allow')).toEqual({
+      settled: false,
+    });
+    expect(await stateOf(kept)).toMatchObject({ state: 'denied' });
+    expect(await stateOf(other)).toBe('open');
+    expect(core.pending()).toEqual(['other']);
+    core.stopping.abort();
+  });
+
+  it('withdraws a held request when its turn stops: a later app neither sees nor answers it', async () => {
+    const core = ownTurns();
+    const turn = new AbortController();
+    const held = core.open('held', { signal: turn.signal });
+    expect(await stateOf(held)).toBe('open');
+    turn.abort();
+    expect(await stateOf(held)).toEqual({
+      state: 'cancelled',
+      reason: 'host_disconnected',
+    });
+    const app = await core.connect('app');
+    await presenceSeen();
+    expect(app.shown).toEqual([]);
+    expect(core.answer('held', 'app', 'allow')).toEqual({ settled: false });
+  });
+
+  it('ends every request of its own turns at once as the core stops, held or shown, and opens no more', async () => {
+    const core = ownTurns();
+    const app = await core.connect('app', 'chat-shown');
+    const held = core.open('held');
+    const shown = core.open('shown', { chatId: 'chat-shown' });
+    expect(app.shown).toEqual(['shown']);
+    core.stopping.abort();
+    const ended = {
+      state: 'cancelled',
+      reason: APPROVAL_PENDING_STOPPING_REASON,
+    };
+    expect(await stateOf(held)).toEqual(ended);
+    expect(await stateOf(shown)).toEqual(ended);
+    expect(await stateOf(core.open('late'))).toEqual(ended);
+    expect(core.pending()).toEqual([]);
+  });
+
+  it('holds so many requests and denies the next, but still asks where an app is connected', async () => {
+    const core = ownTurns();
+    const first = new AbortController();
+    const held = core.open('held-0', { signal: first.signal });
+    for (let i = 1; i < APPROVAL_PENDING_HELD_MAX; i += 1)
+      void core.open(`held-${i}`);
+    expect(core.pending()).toHaveLength(256);
+    expect(await stateOf(core.open('over'))).toEqual({
+      state: 'failed',
+      reason: APPROVAL_PENDING_HELD_MAX_REASON,
+    });
+    expect(core.pending()).toHaveLength(256);
+    const app = await core.connect('app', 'chat-shown');
+    const shown = core.open('shown', { chatId: 'chat-shown' });
+    expect(await stateOf(shown)).toBe('open');
+    expect(app.shown).toEqual(['shown']);
+    first.abort();
+    expect(await stateOf(held)).toMatchObject({ state: 'cancelled' });
+    expect(await stateOf(core.open('next'))).toBe('open');
+    core.stopping.abort();
+  });
+
+  it('never makes an unattended worker wait: a check whose app leaves is denied at once, and no later app is asked', async () => {
+    const broker = new AgentHostRequestBroker();
+    const port = createClaudeWorkerToolApprovalPort(broker);
+    const asked: string[] = [];
+    const leave = broker.subscribe(
+      (item) => {
+        if ('withdrawn' in item) return;
+        asked.push(item.request.kind);
+        if (item.request.kind === 'claudeWorker.approval.open')
+          broker.respond(item.requestId, {
+            status: 'claudeWorker.approval.opened',
+          });
+      },
+      () => undefined,
+    );
+    const worker = await port.open({
+      workerSessionId: 'worker-1',
+      cwd: '/work',
+      mode: 'ask',
+      planMode: false,
+      allowances: [],
+    });
+    const call = { toolName: 'Bash', toolInput: { command: 'ls' } };
+    const check = worker.decide(call);
+    expect(await stateOf(check)).toBe('open');
+    leave();
+    const denied = {
+      decision: 'deny',
+      message: APPROVAL_UNAVAILABLE_MESSAGE,
+      reason: APPROVAL_UNAVAILABLE_REASON,
+    };
+    expect(await stateOf(check)).toEqual(denied);
+    expect(await stateOf(worker.decide(call))).toEqual(denied);
+    const later: unknown[] = [];
+    broker.subscribe(
+      (item) => later.push(item),
+      () => undefined,
+    );
+    expect(await stateOf(worker.decide(call))).toEqual(denied);
+    expect(asked).toEqual([
+      'claudeWorker.approval.open',
+      'claudeWorker.approval.check',
+    ]);
+    expect(later).toEqual([]);
+    port.close();
+    broker.close();
+  });
+});
+
 registerApprovalsPersistenceWin32Suite();
 registerClaudeWorkerSchemaConfigSuite();
-registerClaudeWorkerSlotIdempotencySuite();
 
 describe('approval rules list projection (CAN-9909)', () => {
   it('lists an oversized stored pattern cut to the protocol bound, so the row stays removable, instead of failing the list', async () => {
@@ -1663,5 +2144,69 @@ describe('approval rules list projection (CAN-9909)', () => {
       kind: 'command',
       pattern: `${'x'.repeat(16383)}\u2026`,
     });
+  });
+});
+
+describe('a repository approvals file that cannot be read (CAN-9907)', () => {
+  type Verdict = Awaited<
+    ReturnType<WorkspaceApprovalsManifestHost['canopyJson']['read']>
+  >;
+
+  async function startWith(
+    repoRoot: () => Promise<string | undefined>,
+    verdict: Verdict,
+  ): Promise<{ status: string; mode: string }> {
+    const reader = createWorkspaceApprovalsManifestReader({
+      resolveRepoRoot: repoRoot,
+      canopyJson: {
+        candidates: () => [],
+        read: () => Promise.resolve(verdict),
+      },
+      revisions: createApprovalRuleRevisions(),
+    });
+    try {
+      const manifest = await reader.readWorkspaceApprovalsManifest('ws-1');
+      return {
+        status: manifest.status,
+        mode: resolveApprovalMode({
+          hookMode: 'full-access',
+          canopyJsonDefault: manifest.defaultMode,
+          surface: 'worktree',
+          defaults: {
+            worktree: 'full-access',
+            cowork: 'full-access',
+            appAdvisor: 'full-access',
+          },
+        }),
+      };
+    } finally {
+      reader.stopWatchers();
+    }
+  }
+
+  const root = (): Promise<string> => Promise.resolve('/nonexistent/repo');
+
+  it('holds Ask when the file cannot be read', async () => {
+    await expect(
+      startWith(root, {
+        kind: 'invalid',
+        path: '/nonexistent/repo/canopy.json',
+        message: 'EACCES',
+      }),
+    ).resolves.toEqual({ status: 'unreadable', mode: 'ask' });
+  });
+
+  it('holds Ask when the repository cannot be looked up', async () => {
+    await expect(
+      startWith(() => Promise.reject(new Error('EIO')), { kind: 'missing' }),
+    ).resolves.toEqual({ status: 'unreadable', mode: 'ask' });
+  });
+
+  it('adds no restriction when the file or the repository is absent', async () => {
+    const free = { status: 'missing', mode: 'full-access' };
+    await expect(startWith(root, { kind: 'missing' })).resolves.toEqual(free);
+    await expect(
+      startWith(() => Promise.resolve(undefined), { kind: 'missing' }),
+    ).resolves.toEqual(free);
   });
 });

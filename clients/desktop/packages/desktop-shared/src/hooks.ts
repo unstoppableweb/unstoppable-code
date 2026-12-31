@@ -1,7 +1,3 @@
-// ---------------------------------------------------------------------------
-// Hook primitives and helpers — mirrors the scripts pattern but trigger-based.
-// ---------------------------------------------------------------------------
-
 import type {
   CommandHookAction,
   ChatHookAction,
@@ -20,7 +16,6 @@ import {
   normalizePluginSelections,
 } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 
-// The daemon fills the shared manifest normalizer's port from this module (CAN-8809).
 export { isChatTabPluginSelections, normalizePluginSelections };
 import { isThinkingLevel } from '@canopy/execution-engine/thinking';
 import {
@@ -170,14 +165,6 @@ const SUPPORTED_HOOK_PROMPT_VAR_NAMES = new Set<string>([
   'CONDUCTOR_WORKSPACE_NAME',
 ]);
 
-// ---------------------------------------------------------------------------
-// Supported triggers and stable ordering
-// ---------------------------------------------------------------------------
-
-/**
- * Deterministic dispatch order for PR hook triggers.
- * When a poll produces multiple triggers for one repo, they run in this order.
- */
 export const SUPPORTED_PR_HOOK_TRIGGERS = [
   ...PR_HOOK_TRIGGERS,
 ] satisfies readonly [HookTriggerName, ...HookTriggerName[]];
@@ -191,30 +178,14 @@ export const SUPPORTED_HOOK_TRIGGERS = [
   ...SUPPORTED_PR_HOOK_TRIGGERS,
 ] satisfies readonly [HookTriggerName, ...HookTriggerName[]];
 
-// ---------------------------------------------------------------------------
-// Trigger helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Compare two trigger names for deterministic ordering.
- * Known triggers are sorted by the SUPPORTED_HOOK_TRIGGERS order;
- * unknown triggers are sorted lexicographically after known ones.
- */
 export function compareTriggerNames(left: string, right: string): number {
   return compareIndexedNames(left, right, hookTriggerIndex);
 }
-
-// ---------------------------------------------------------------------------
-// Normalization
-// ---------------------------------------------------------------------------
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Normalize a trigger name string. Returns undefined for empty/blank inputs.
- */
 export function normalizeTriggerName(
   value: string | undefined,
 ): string | undefined {
@@ -225,18 +196,6 @@ export function normalizeTriggerName(
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-/**
- * Lenient normalization of in-memory / renderer-authored plugin refs.
- *
- * Drops obviously-empty entries (missing required name fields, null, or
- * undefined) so a half-built draft does not crash the editor, and dedupes
- * surviving entries by their canonical ref key.
- *
- * IMPORTANT: this helper is intentionally lenient. It must not be used as
- * the only line of defence when reading `canopy.json` from disk — the strict
- * `parseHookAction` parser in `src/main/lib/canopy-json.ts` must run first
- * and reject malformed or unsupported shapes (including bundle refs).
- */
 function normalizeLenientHookPlugins(
   value: unknown,
 ): ShareablePluginRef[] | undefined {
@@ -256,19 +215,12 @@ function normalizeLenientHookPlugins(
       }
       seen.add(key);
       normalized.push(ref);
-    } catch {
-      // Drop malformed draft entries; the strict canopy.json parser rejects
-      // invalid persisted data before it reaches this lenient normalizer.
-    }
+    } catch {}
   }
 
   return normalized.length > 0 ? normalized : undefined;
 }
 
-/**
- * Normalize a hook value (actions array or null).
- * Returns undefined if the value should be omitted (was undefined).
- */
 export function normalizeHookValue(
   value: HookAction[] | null | undefined,
 ): HookAction[] | null | undefined {
@@ -359,8 +311,6 @@ export function normalizeHookValue(
       }
       const chatSpeed: unknown = action.modelConfig?.speed;
       if (isCodexSpeed(chatSpeed)) {
-        // Speed is authoritative; the legacy boolean is re-derived so Ultra
-        // fast never persists as `fastMode: true`.
         modelConfig.speed = chatSpeed;
         modelConfig.fastMode = codexSpeedFastMode(chatSpeed);
       } else if (typeof action.modelConfig?.fastMode === 'boolean') {
@@ -405,20 +355,14 @@ export function normalizeHookValue(
         }
       }
 
-      // Only the literal `true` value is preserved. Absent and `false`
-      // values are omitted from normalized JSON so unchecked UI saves do
-      // not churn `canopy.json`.
       if (action.allowChatConcurrency === true) {
         normalized.allowChatConcurrency = true;
       }
 
-      // Same normalization contract as `allowChatConcurrency`: only the literal
-      // `true` survives so unchecked saves do not churn `canopy.json`.
       if (action.autoArchive === true) {
         normalized.autoArchive = true;
       }
 
-      // Machine-local: the strict canopy.json parser omits these fields.
       if (typeof action.executionContext === 'string')
         normalized.executionContext = action.executionContext;
       if (action.localExecutionContextOverlay === true)
@@ -446,7 +390,6 @@ export function normalizeHookValue(
         id,
       };
 
-      // Machine-local: node/lib/canopy-json.ts writeCanopyJson validates via parseHookAction, which omits executionContext.
       if (typeof action.executionContext === 'string')
         normalized.executionContext = action.executionContext;
       if (action.localExecutionContextOverlay === true)
@@ -461,9 +404,6 @@ export function normalizeHookValue(
         action.codexFastMode,
       );
       if (pipelineSpeed === 'ultrafast') {
-        // Pipeline hooks cannot run Ultra fast yet. Retain the exact request
-        // so execution rejects it explicitly instead of dropping it or
-        // silently running Fast/Regular.
         normalized.modelConfig = withCodexSpeed(undefined, pipelineSpeed);
       } else if (pipelineSpeed !== undefined) {
         normalized.modelConfig = {
@@ -471,9 +411,6 @@ export function normalizeHookValue(
         };
       }
 
-      // Only the literal `true` value is preserved; absent and `false`
-      // values are omitted from normalized JSON so unchecked UI saves do
-      // not churn `canopy.json`.
       if (action.allowPipelineConcurrency === true) {
         normalized.allowPipelineConcurrency = true;
       }
@@ -486,12 +423,6 @@ export function normalizeHookValue(
   return valid.length > 0 ? valid : undefined;
 }
 
-/**
- * Pipeline hooks keep boolean Fast mode authoring and cannot run Ultra fast.
- * Returns a user-facing rejection when a (shared or persisted) pipeline hook
- * requests Ultra fast; callers must reject before any pipeline side effect
- * rather than dropping the request or running at another speed.
- */
 export function pipelineHookUnsupportedSpeedError(
   action: Pick<PipelineHookAction, 'modelConfig' | 'codexFastMode'>,
 ): string | undefined {
@@ -501,11 +432,6 @@ export function pipelineHookUnsupportedSpeedError(
     : undefined;
 }
 
-/**
- * Produces the stable local-overlay identity for a chat hook action. Prompts
- * are source-controlled action identities; duplicate prompts are handled
- * fail-closed by the resolver rather than applying a selection ambiguously.
- */
 export function getChatHookActionOverlayKey(action: ChatHookAction): string {
   return `chat:${action.prompt.trim()}`;
 }
@@ -524,16 +450,6 @@ function isPipelineHookSource(value: unknown): value is PipelineHookSource {
   );
 }
 
-/**
- * Normalize pipeline hook inputs:
- *   - trims keys
- *   - drops empty keys
- *   - keeps only string values (drops anything else)
- *   - sorts keys alphabetically
- *
- * Returns `undefined` when the result has no entries so the caller can
- * omit the `inputs` field entirely.
- */
 function normalizePipelineHookInputs(
   value: unknown,
 ): Record<string, string> | undefined {
@@ -564,9 +480,6 @@ function normalizePipelineHookInputs(
   return Object.fromEntries(entries);
 }
 
-/**
- * Normalize a hook input map: trim keys, validate values, sort by trigger order.
- */
 export function normalizeHookInputMap(
   hooks: HookInputMap | HookOverrides | undefined,
 ): HookOverrides | undefined {
@@ -598,13 +511,6 @@ export function normalizeHookInputMap(
   return Object.fromEntries(normalizedEntries);
 }
 
-// ---------------------------------------------------------------------------
-// Key helpers — scope-based composite keys mirroring scripts
-// ---------------------------------------------------------------------------
-
-/**
- * Create a composite key identifying a hook at a specific scope.
- */
 export function createHookKey(
   scope: HookScope,
   triggerName: string,
@@ -624,10 +530,6 @@ export function createHookKey(
   return `project:${triggerName}`;
 }
 
-/**
- * Parse a composite hook key back into its parts.
- * Returns null if the key format is invalid.
- */
 export function parseHookKey(
   hookKey: string,
 ): { scope: HookScope; triggerName: string; repoId?: string } | null {
@@ -668,19 +570,11 @@ export function parseHookKey(
   return null;
 }
 
-// ---------------------------------------------------------------------------
-// Runnable hooks
-// ---------------------------------------------------------------------------
-
 export interface RunnableHookEntry {
   triggerName: string;
   actions: HookAction[];
 }
 
-/**
- * List all runnable hooks from a HookOverrides map.
- * Returns entries sorted by trigger order.
- */
 export function listRunnableHooks(
   hooks: HookOverrides | undefined,
 ): RunnableHookEntry[] {
@@ -705,13 +599,6 @@ export function listRunnableHooks(
   return entries;
 }
 
-// ---------------------------------------------------------------------------
-// Display helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Get a human-readable display label for a trigger name.
- */
 export function getHookTriggerDisplayName(triggerName: string): string {
   if (isHookTriggerName(triggerName)) {
     return HOOK_TRIGGER_DISPLAY_LABELS[triggerName];
@@ -720,9 +607,6 @@ export function getHookTriggerDisplayName(triggerName: string): string {
   return titleCaseIdentifier(triggerName);
 }
 
-/**
- * Get a short description of a hook action for display.
- */
 export function getHookActionLabel(action: HookAction): string {
   if (action.type === 'command') {
     return action.command;
@@ -741,24 +625,6 @@ export function getHookActionLabel(action: HookAction): string {
     : `Chat: ${firstLine}`;
 }
 
-/**
- * Get a safe log label for persisted hook run output.
- */
-export function getHookActionLogLabel(action: HookAction): string {
-  if (action.type === 'command') {
-    return action.command;
-  }
-
-  if (action.type === 'pipeline') {
-    return `Workflow action (${action.source}/${action.id})`;
-  }
-
-  const baseLabel = action.model
-    ? `Chat action (${action.model})`
-    : 'Chat action';
-  return action['if-command'] ? `${baseLabel} [if-command]` : baseLabel;
-}
-
 export function createCommandHookEnvVarToken(name: string): string {
   return `$${name}`;
 }
@@ -767,16 +633,6 @@ export function createPromptHookEnvVarToken(name: string): string {
   return `{{${name}}}`;
 }
 
-/**
- * Interpolate `{{CANOPY_...}}` style placeholders in a template string.
- *
- * Used by both chat-prompt interpolation (`interpolateHookPrompt`) and
- * pipeline-input interpolation for pipeline hook actions. Both share the
- * same set of supported variable names defined by
- * `SUPPORTED_HOOK_PROMPT_VAR_NAMES`. Unsupported placeholders are left
- * intact so authors can see typos rather than have them silently expand
- * to empty strings.
- */
 export function interpolateHookTemplate(
   value: string,
   env: Record<string, string | undefined>,
@@ -793,10 +649,6 @@ export function interpolateHookTemplate(
   );
 }
 
-/**
- * Backwards-compatible alias for chat-prompt callers. New code should use
- * `interpolateHookTemplate` directly.
- */
 export function interpolateHookPrompt(
   prompt: string,
   env: Record<string, string | undefined>,

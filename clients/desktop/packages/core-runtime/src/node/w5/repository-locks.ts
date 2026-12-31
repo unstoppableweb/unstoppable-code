@@ -9,7 +9,6 @@ interface Lease {
   active: boolean;
   writable: boolean;
   release: () => void;
-  /** Settles once the lease releases. */
   released: Promise<void>;
   taskTail: Promise<void>;
 }
@@ -27,19 +26,12 @@ const reservationContext = new AsyncLocalStorage<ReadonlyMap<string, Lease>>();
 const tails = new Map<string, Promise<void>>();
 const ranks = { index: 0, manifest: 1, list: 2 };
 
-/** A step that holds a manifest lock and must take no lock that orders before or with it. */
 interface LockFreeStep {
   active: boolean;
   readonly name: string;
 }
 const lockFreeStepContext = new AsyncLocalStorage<LockFreeStep>();
 
-/**
- * Runs `work`, which its caller awaits while holding a manifest lock, so
- * that taking the index or any manifest lock inside it, or any other lock
- * that calls {@link assertNoW5LockFreeStep}, throws at once instead of
- * waiting on the caller (CAN-7661). `name` says which step, for the error.
- */
 export async function withinW5LockFreeStep<T>(
   name: string,
   work: () => Promise<T>,
@@ -52,20 +44,17 @@ export async function withinW5LockFreeStep<T>(
   }
 }
 
-/** Throws when called inside {@link withinW5LockFreeStep}. */
 export function assertNoW5LockFreeStep(lock: string): void {
   const step = lockFreeStepContext.getStore();
   if (step?.active)
     throw new Error(`${lock} can't be taken while ${step.name}`);
 }
 
-/** A lock the caller doesn't hold yet: one that orders before lists may not wait in a lock-free step. */
 function assertMayWait(lock: W5RepositoryLock): void {
   if (lock.kind !== 'list')
     assertNoW5LockFreeStep(`The ${lock.kind} lock ${lock.path}`);
 }
 
-/** Work started now that its caller does not await: it may wait for locks. */
 export function outsideW5LockFreeStep<T>(work: () => T): T {
   return lockFreeStepContext.exit(work);
 }
@@ -85,21 +74,17 @@ export function ownsW5RepositoryLock(): boolean {
   ].some((lease) => lease.active);
 }
 
-// Read views refuse writes; explicit plain-read leases cannot commit either.
 let readOnlyContext: () => boolean = () => false;
 let writableLeases = 0;
 
-/** The host names where writes are refused; those locks never order a commit. */
 export function setW5ReadOnlyLockContext(test: () => boolean): void {
   readOnlyContext = test;
 }
 
-/** A lock that may order a commit is held or queued in this process. */
 export function hasW5WritableLocksInFlight(): boolean {
   return writableLeases > 0;
 }
 
-/** Per path, the release of each writer-capable lease held or queued on it. */
 const writers = new Map<
   string,
   { lock: W5RepositoryLock; released: Set<Promise<void>> }
@@ -121,15 +106,9 @@ function untrackWriter(lock: W5RepositoryLock, released: Promise<void>): void {
 
 export interface W5WriterInFlight {
   readonly lock: W5RepositoryLock;
-  /** Settles once every writer-capable lease on the lock at the call releases. */
   readonly released: Promise<void>;
 }
 
-/**
- * The locks `matches` accepts that a writer-capable lease holds or queues
- * for now; synchronous and empty while none does. Writers that arrive later
- * are not included, so a caller that waits cannot starve.
- */
 export function w5WritersInFlight(
   matches: (lock: W5RepositoryLock) => boolean,
 ): W5WriterInFlight[] {
@@ -171,13 +150,11 @@ async function acquire(
   return lease;
 }
 
-/** Same-file writers wait until a scope applies or aborts; pure reads remain ungated. */
 export async function withW5RepositoryLock<T>(
   lock: W5RepositoryLock,
   work: () => Promise<T>,
   options?: {
     join?: boolean;
-    /** The callback cannot write. Commit scopes still retain a writer lease. */
     readOnly?: boolean;
   },
 ): Promise<T> {
@@ -270,7 +247,6 @@ export async function acquireW5RepositoryLocks(
     await withW5RepositoryLock(lock, () => Promise.resolve());
 }
 
-/** Unscoped multi-file commands reserve their locks in the same order without changing commit behavior. */
 export async function withW5RepositoryLocks<T>(
   locks: readonly W5RepositoryLock[],
   work: () => Promise<T>,
@@ -311,15 +287,16 @@ export async function withW5RepositoryLocks<T>(
   return enter(0);
 }
 
-/**
- * Runs work as if no commit scope held its locks: leases the caller already
- * holds stay held, and new locks are taken and released as outside a scope.
- */
 export function outsideW5CommitLocks<T>(work: () => T): T {
   return scopeContext.exit(work);
 }
 
-/** A scope retains its leases through decision/application; nested scopes join. */
+export function outsideW5RepositoryLocks<T>(work: () => T): T {
+  return outsideW5CommitLocks(() =>
+    taskContext.exit(() => reservationContext.exit(work)),
+  );
+}
+
 export async function withW5CommitLocks<T>(
   locks: readonly W5RepositoryLock[],
   work: () => Promise<T>,
@@ -330,7 +307,6 @@ export async function withW5CommitLocks<T>(
   const leases = new Map<string, Lease>(
     Array.from(combined).filter(([, lease]) => lease.active),
   );
-  // A scope may inherit a plain reader's lease and then stage a decision.
   for (const lease of leases.values()) {
     if (!lease.writable && !readOnlyContext()) {
       lease.writable = true;

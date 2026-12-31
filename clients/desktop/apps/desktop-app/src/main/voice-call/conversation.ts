@@ -10,12 +10,6 @@ import {
   speakable,
 } from '@canopy/core-runtime/voice';
 
-/**
- * The voice agent model cannot run at all (its provider is signed out with no
- * other billing source, or policy refuses it), so every turn would fail the
- * same way. The call names where to fix it instead of the line for one bad
- * turn.
- */
 export class VoiceReplyModelUnavailableError extends Error {
   constructor(message: string) {
     super(message);
@@ -25,10 +19,8 @@ export class VoiceReplyModelUnavailableError extends Error {
 
 const REPLY_FAILED_LINE = "Sorry, I couldn't come up with a reply.";
 
-/** How every greeting is delivered by a cloud voice that can. */
 export const GREETING_CUE: VoiceDeliveryCue = 'warm';
 
-/** Events the conversation sends the phone, without the call ID. */
 export type ConversationEvent =
   | { kind: 'state'; state: VoiceCallState }
   | {
@@ -45,13 +37,8 @@ export type ConversationEvent =
       request?: string;
     };
 
-/**
- * A voice agent turn (CAN-8468): what core's voice agent said, and the
- * handoff it made or proposed. Core already saved both sides in the chat.
- */
 export interface VoiceAgentTurn {
   readonly say: string;
-  /** How `say` opens, for the cloud voice: given with its first phrase. */
   readonly delivery?: VoiceDeliveryCue;
   readonly handoff: {
     readonly handoffId: string;
@@ -61,14 +48,8 @@ export interface VoiceAgentTurn {
   } | null;
 }
 
-/**
- * The voice agent, which runs in core (`core.voice.agent.reply`,
- * `core.voice.handoff.answer`) for desktop voice mode and phone calls alike
- * (CAN-8781).
- */
 export interface VoiceAgentPort {
   reply(text: string, signal: AbortSignal): Promise<VoiceAgentTurn>;
-  /** `spoken`: what the person said, when they answered aloud. */
   answer(
     handoffId: string,
     send: boolean,
@@ -79,37 +60,17 @@ export interface VoiceAgentPort {
 
 export interface ConversationPorts {
   readonly agent: VoiceAgentPort;
-  /**
-   * Queues one phrase for speech; `utteranceId` comes back on its end.
-   * `cue` colors the cloud voice's delivery; `text` stays the words.
-   */
   speak(utteranceId: string, text: string, cue?: VoiceDeliveryCue): void;
-  /** Whether the voice speaking now performs cues (the cloud voice). */
   performsCues(): boolean;
-  /** Cancels synthesis and drops every queued and playing phrase. */
   stopSpeaking(): void;
   emit(event: ConversationEvent): void;
   newId(): string;
   now(): number;
 }
 
-export interface ConversationLimits {
-  /** Progress lines waiting for a pause. */
-  readonly pendingAnnouncements: number;
-  /** A partial this recent means the person is talking. */
-  readonly talkingWindowMs: number;
-}
+const MAX_PENDING_ANNOUNCEMENTS = 3;
+const TALKING_WINDOW_MS = 1_200;
 
-export const DEFAULT_CONVERSATION_LIMITS: ConversationLimits = {
-  pendingAnnouncements: 3,
-  talkingWindowMs: 1_200,
-};
-
-/**
- * Whether a partial transcript, heard while the call speaks, should
- * interrupt it. Echo cancellation and the echo guard remove our own voice;
- * a stray syllable left over must not cut the reply off.
- */
 export function isBargeIn(partial: string): boolean {
   const letters = partial.replace(/[^\p{L}]/gu, '');
   if (letters.length >= 6) return true;
@@ -120,26 +81,14 @@ export function isBargeIn(partial: string): boolean {
   return words.length >= 2;
 }
 
-/**
- * What the recognizer may hear of a cue's own sound (a chuckle), added to
- * the echo guard's words while a voice that performs it speaks, so the
- * call's laugh never becomes the person's turn or interrupts the call. Kept
- * narrow: the person's own "haha" right after a joke is still theirs.
- */
 const CUE_SOUNDS: Partial<Record<VoiceDeliveryCue, string>> = {
   amused: 'heh hehe',
 };
 
-/** A handoff the voice agent proposed, waiting for the person's answer. */
 interface Proposal {
   readonly handoffId: string;
 }
 
-/**
- * One call's conversation: the person's endpointed turns in, the voice
- * agent's replies spoken out. It holds no audio; core saves the turns in the
- * call's chat.
- */
 export class VoiceConversation {
   private state: VoiceCallState = 'listening';
   private muted = false;
@@ -148,48 +97,27 @@ export class VoiceConversation {
   private spokenThisTurn = '';
   private proposal: Proposal | null = null;
   private readonly announcements: string[] = [];
-  /** An utterance is being recognized (partials arrived, no final yet). */
   private inUtterance = false;
-  /** The current utterance began while the call spoke (or just after). */
   private overSpeech = false;
   private lastPartialAt = Number.NEGATIVE_INFINITY;
   private ended = false;
   private readonly echo = new EchoGuard();
 
-  constructor(
-    private readonly ports: ConversationPorts,
-    private readonly limits: ConversationLimits = DEFAULT_CONVERSATION_LIMITS,
-  ) {}
+  constructor(private readonly ports: ConversationPorts) {}
 
-  get currentState(): VoiceCallState {
-    return this.state;
-  }
-
-  /** The greeting that opens a call, said warmly. */
   greet(text: string): void {
     this.say(text, undefined, GREETING_CUE);
   }
 
-  /**
-   * A greeting whose audio was synthesized ahead as `utteranceId` (with
-   * {@link GREETING_CUE}) and starts playing now: reported and guarded
-   * against its echo as a spoken phrase, without asking for its speech
-   * again.
-   */
   greetPrepared(utteranceId: string, text: string): void {
     this.say(text, utteranceId, GREETING_CUE);
   }
 
-  /**
-   * Opens a call without a greeting: reports where the conversation stands
-   * (listening, or muted), so the window leaves its starting state.
-   */
   begin(): void {
     if (this.ended) return;
     this.ports.emit({ kind: 'state', state: this.state });
   }
 
-  /** A partial transcript of what the person is saying. */
   partial(text: string): void {
     if (this.ended || this.muted) return;
     if (!this.inUtterance) {
@@ -213,11 +141,8 @@ export class VoiceConversation {
       this.interrupt();
   }
 
-  /** An endpointed utterance: the person's turn. */
   async final(text: string): Promise<void> {
     if (this.ended || this.muted) return;
-    // An utterance that began over the call's voice starts with its echo,
-    // even when it ends well after the call went quiet.
     const overSpeech =
       this.overSpeech ||
       (!this.inUtterance && this.echo.active(this.ports.now()));
@@ -230,7 +155,6 @@ export class VoiceConversation {
         ? this.echo.withoutLeadingEcho(text)
         : text.trim();
     if (trimmed.replace(/[^\p{L}\p{N}]/gu, '').length < 2) return;
-    // The call's own voice from the speaker is never the person's turn.
     if (this.isOwnEcho(trimmed, overSpeech)) return;
     this.lastPartialAt = Number.NEGATIVE_INFINITY;
     this.ports.emit({
@@ -242,18 +166,15 @@ export class VoiceConversation {
     const proposal = this.proposal;
     if (proposal !== null) {
       const answer = classifyConfirmation(trimmed);
-      // The answer core saves in the chat is what the person said.
       if (answer === 'yes')
         return this.confirmHandoff(proposal.handoffId, trimmed);
       if (answer === 'no')
         return this.declineHandoff(proposal.handoffId, true, trimmed);
-      // Anything else moves on; the proposal lapses.
       this.declineHandoff(proposal.handoffId, false);
     }
     await this.reply(trimmed);
   }
 
-  /** A queued phrase finished playing (or was dropped). */
   utteranceDone(utteranceId: string): void {
     if (!this.outstanding.delete(utteranceId)) return;
     this.settleIfIdle();
@@ -266,13 +187,11 @@ export class VoiceConversation {
     this.setState(muted ? 'muted' : 'listening');
   }
 
-  /** The person asked the call to stop talking. Tasks keep running. */
   stopSpeaking(): void {
     if (this.ended) return;
     this.interrupt();
   }
 
-  /** A tap or spoken yes answering the voice agent's proposal: send it. */
   confirmHandoff(handoffId: string, spoken?: string): void {
     const proposal = this.proposal;
     if (proposal === null || proposal.handoffId !== handoffId) return;
@@ -284,14 +203,9 @@ export class VoiceConversation {
     const proposal = this.proposal;
     if (proposal === null || proposal.handoffId !== handoffId) return;
     this.proposal = null;
-    // Core lets a proposal lapse on the next turn by itself.
     if (acknowledge) void this.answer(handoffId, false, spoken);
   }
 
-  /**
-   * A progress line about handed-off work. Spoken at once when the call is
-   * quiet; otherwise it waits for the next pause (the oldest drop first).
-   */
   announce(text: string): void {
     if (this.ended) return;
     const line = speakable(text);
@@ -301,15 +215,10 @@ export class VoiceConversation {
       return;
     }
     this.announcements.push(line);
-    while (this.announcements.length > this.limits.pendingAnnouncements)
+    while (this.announcements.length > MAX_PENDING_ANNOUNCEMENTS)
       this.announcements.shift();
   }
 
-  /**
-   * Speaks the oldest waiting progress line once the call is quiet. A line
-   * queued while the person talked otherwise waits for the call's next
-   * phrase to finish, which may never come.
-   */
   speakPending(): void {
     if (
       this.ended ||
@@ -329,14 +238,13 @@ export class VoiceConversation {
     this.ended = true;
     this.announcements.length = 0;
     this.proposal = null;
-    // The call reports the end, with its reason.
     this.state = 'ended';
   }
 
   private quiet(): boolean {
     return (
       this.state === 'listening' &&
-      this.ports.now() - this.lastPartialAt > this.limits.talkingWindowMs
+      this.ports.now() - this.lastPartialAt > TALKING_WINDOW_MS
     );
   }
 
@@ -344,7 +252,6 @@ export class VoiceConversation {
     return this.agentTurn((signal) => this.ports.agent.reply(text, signal));
   }
 
-  /** The person's yes or no to the voice agent's proposal, through core. */
   private async answer(
     handoffId: string,
     send: boolean,
@@ -357,14 +264,8 @@ export class VoiceConversation {
     ).catch(() => undefined);
   }
 
-  /**
-   * One voice agent turn: speaks what core's voice agent said and reports
-   * its handoff. A proposal waits for the person's yes or no, which
-   * {@link final} hears.
-   */
   private async agentTurn(
     run: (signal: AbortSignal) => Promise<VoiceAgentTurn>,
-    /** The proposal a "yes" answered: core keeps it when the send fails. */
     confirmed?: Proposal,
   ): Promise<void> {
     this.interrupt();
@@ -387,11 +288,8 @@ export class VoiceConversation {
     }
     const handoff = turn.handoff;
     if (controller.signal.aborted) {
-      // The person spoke over the reply, but core may already have sent
-      // the work to the chat's agent: report it so it is still followed.
       if (handoff !== null && handoff.status !== 'proposed')
         this.emitHandoff(handoff);
-      // A confirmed send that failed stays open in core, so a yes retries.
       if (
         handoff?.status === 'failed' &&
         confirmed?.handoffId === handoff.handoffId
@@ -401,7 +299,6 @@ export class VoiceConversation {
     }
     this.generation = null;
     const chunker = new PhraseChunker();
-    // The cue opens the reply: only its first phrase carries it.
     this.sayAll([...chunker.take(turn.say), ...chunker.flush()], turn.delivery);
     if (handoff !== null) {
       if (handoff.status === 'proposed')
@@ -432,15 +329,6 @@ export class VoiceConversation {
     });
   }
 
-  /**
-   * Speech that is mostly the call's own recent words. A yes or no to a
-   * proposal is the person's, even when it repeats the question, unless it
-   * began while the call spoke or within its echo tail (recognition lags
-   * playback) and every word is the call's own: the question ends "Should I
-   * go ahead?", and its echo must never answer it. "Yes, go ahead" is still
-   * the person's; a bare "go ahead" right after the question needs saying
-   * again, or the Send button.
-   */
   private isOwnEcho(text: string, overSpeech: boolean): boolean {
     const now = this.ports.now();
     if (this.proposal !== null && classifyConfirmation(text) !== null)
@@ -448,7 +336,6 @@ export class VoiceConversation {
     return this.echo.isEcho(text, now);
   }
 
-  /** Speaks `phrases` in order, `cue` opening the first. */
   private sayAll(phrases: readonly string[], cue?: VoiceDeliveryCue): void {
     phrases.forEach((phrase, index) =>
       this.say(phrase, undefined, index === 0 ? cue : undefined),
@@ -480,7 +367,6 @@ export class VoiceConversation {
     this.setState('speaking');
   }
 
-  /** Stops generation and speech now (barge-in, mute, stop, hangup). */
   private interrupt(): void {
     this.generation?.abort();
     this.generation = null;

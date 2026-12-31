@@ -1,39 +1,3 @@
-/*
- * A multi-repository worktree create on core-daemon (CAN-10304 C1b): the
- * checks before the reservation (phase A), the reservation's checkouts and
- * the member checkouts `runMultiRepoCreation` adds. Daemon-only: Electron
- * main keeps its own path in worktree-service.ts until C2 routes it here.
- *
- * Every reservation, plan and recorded-checkout site below follows these
- * rules and names the one it uses. #14365 (repair on the daemon) lost most of
- * its review rounds where two sites disagreed on one of them.
- *
- * M1 Member provenance. Members, their repository paths and their groups
- *    come only from the daemon's own record of the project (its configured
- *    members), never from a request. `includedRepoIds` only filters
- *    configured members: a repeated or unknown id is refused before any
- *    effect.
- * M2 Group ownership. Members sharing a repository share one checkout per
- *    worktree (Git refuses one branch in two worktrees of a repository). The
- *    owner is the first member in config order across every configured
- *    member, not just the included ones, and the checkout's folder is
- *    `repos/<ownerId>` (`includedMemberCheckouts`). A value keyed by member
- *    id is read from the owner, then the group's included members in config
- *    order (`groupValue`), and copied back to every included member
- *    (`fanOutToGroupMembers`).
- * R1 Repositories. A checkout's recorded repository is the one the worker's
- *    `worker.git.worktree.add` resolves it from: a member group's owner's
- *    configured path text (`group.repoPath`), whose reference root the worker
- *    resolves at the add. The plan's member checkout carries the group's first *included*
- *    member's text (`repoPathText`), as the desktop's does: the two name one
- *    repository under `sameRepositoryPath`, the grouping rule, so anything
- *    comparing them must use it. The reservation's `creation.checkouts`, the
- *    probes and the plan's targets all take them from
- *    `PreparedMultiRepoCreate`, so create, the add and a later repair agree.
- *    The daemon serves only a project without a source repository (and a
- *    new branch in a non-empty selection): its root is an empty folder and
- *    records no checkout.
- */
 import { appendBranchSuffix } from '../git/branch-writes';
 import {
   includedMemberCheckouts,
@@ -47,40 +11,21 @@ import {
   type WorktreeCreateBase,
 } from './create-orchestration';
 
-/** A configured member, as the daemon's record of the project holds it (M1). */
 export interface MultiRepoMember extends MemberCheckoutRepo {
   readonly name: string;
 }
 
-/** A checkout the create makes: one per repository its included members use (M2). */
 export interface IncludedCheckoutGroup<Member extends MultiRepoMember> {
-  /** The owner's id across every configured member: the folder under `repos/`. */
   readonly dirName: string;
-  /** The owner's configured repository path text (R1). */
   readonly repoPath: string;
-  /** The group's included members in config order; never empty. */
   readonly members: readonly [Member, ...Member[]];
 }
 
-/**
- * The Git checks phase A runs before the reservation. Each refuses with a
- * typed `WorktreeCreationRefusedError` as the desktop's does. The daemon
- * binds them to worker reads under the call's caller. None is a keyed
- * attempt's first effect, fetches included: the desktop gives admission a
- * no-op `beforeEffects` (worktree-service.ts `creationPreparationAttempt`),
- * so a refusal here frees the key. The first effect is the metadata claim.
- */
 export interface MultiRepoPhaseAGit {
-  /** Refuses a branch name that is invalid or taken in any probed repository. */
   assertCreatable(
     probes: readonly MultiRepoProbe[],
     branch: string,
   ): Promise<void>;
-  /**
-   * Refuses an existing branch that no probed repository has, locally or on
-   * origin after a fetch, or that one of them has checked out. Answers
-   * whether each probe has it, by probe id.
-   */
   assertExistingUsable(
     probes: readonly MultiRepoProbe[],
     branch: string,
@@ -89,54 +34,35 @@ export interface MultiRepoPhaseAGit {
     probe: MultiRepoProbe,
     baseBranch: string,
   ): Promise<WorktreeCreateBase>;
-  /**
-   * Whether a new branch of this name could be created in the probe's
-   * repository: a valid name, no local branch, no hierarchy conflict (the
-   * host's `isBranchNameAvailable`; origin is not consulted).
-   */
   isNameAvailable(probe: MultiRepoProbe, branch: string): Promise<boolean>;
 }
 
 export interface MultiRepoCreateInput<Member extends MultiRepoMember> {
   readonly workspaceId: string;
-  /** Every configured member, in config order (M1). */
   readonly configuredRepos: readonly Member[];
   readonly includedRepoIds?: readonly string[];
-  /** The explicit new branch; null is the default name. */
   readonly explicitBranch: string | null;
-  /** The existing branch each member checks out where it has it. */
   readonly existingBranch: string | null;
-  /** One base branch for every repository; null is each one's default. */
   readonly baseBranch: string | null;
 }
 
-/** One repository a check probes: a group owner's (R1). */
 export interface MultiRepoProbe {
   readonly repoId: string;
   readonly repoPath: string;
+  readonly name: string;
 }
 
 export interface PreparedMultiRepoCreate<Member extends MultiRepoMember> {
   readonly includedRepos: readonly Member[];
   readonly groups: readonly IncludedCheckoutGroup<Member>[];
-  /** One per group (its owner's path). */
   readonly probes: readonly MultiRepoProbe[];
-  /** The explicit new branch; null is the default name. */
   readonly explicitBranch: string | null;
-  /** The existing branch each member checks out where it has it. */
   readonly existingBranch: string | null;
-  /** CAN-10719: whether each probe had the existing branch, by probe id. */
   readonly existingBranchFound: ReadonlyMap<string, boolean> | null;
-  /** By member id, fanned out to every group member (M2). */
   readonly baseResolutions: Readonly<Record<string, WorktreeCreateBase>> | null;
   readonly trackedRepoBaseBranches?: Readonly<Record<string, string>>;
 }
 
-/**
- * The included members (M1): every configured member, or the selection.
- * A repeated or unknown id is refused, as is a project with no members and
- * no selection.
- */
 export function selectIncludedRepos<Member extends MultiRepoMember>(
   workspaceId: string,
   configuredRepos: readonly Member[],
@@ -165,7 +91,6 @@ export function selectIncludedRepos<Member extends MultiRepoMember>(
   return configuredRepos.filter((repo) => requested.has(repo.id));
 }
 
-/** The checkouts the included members use, owned across every configured member (M2). */
 export function includedCheckoutGroups<Member extends MultiRepoMember>(
   configuredRepos: readonly Member[],
   includedRepos: readonly Member[],
@@ -199,7 +124,6 @@ function ownValue<T>(
     : undefined;
 }
 
-/** The first value the group's owner folder, then its included members, carries (M2). */
 export function groupValue<T>(
   group: IncludedCheckoutGroup<MultiRepoMember>,
   valueOf: (repoId: string) => T | undefined,
@@ -211,7 +135,6 @@ export function groupValue<T>(
   return undefined;
 }
 
-/** Copies each group's value to every included member of the group (M2). */
 export function fanOutToGroupMembers<T>(
   byRepoId: Readonly<Record<string, T>>,
   groups: readonly IncludedCheckoutGroup<MultiRepoMember>[],
@@ -225,11 +148,6 @@ export function fanOutToGroupMembers<T>(
   return result;
 }
 
-/**
- * `Promise.all` that settles every branch before it answers, rejecting with
- * the first rejection, as the desktop's `settleAll`: no started Git (a fetch,
- * a probe) outlives the call that owns it.
- */
 async function settleAll<T>(values: readonly Promise<T>[]): Promise<T[]> {
   const settled = await Promise.allSettled(values);
   const failed = settled.find(
@@ -241,7 +159,6 @@ async function settleAll<T>(values: readonly Promise<T>[]): Promise<T[]> {
   );
 }
 
-/** Resolves each probe's base. */
 async function resolveBases(
   git: MultiRepoPhaseAGit,
   probes: readonly MultiRepoProbe[],
@@ -256,11 +173,6 @@ async function resolveBases(
   return Object.fromEntries(resolved);
 }
 
-/**
- * Phase A of a multi-repository create: read-only, before the reservation,
- * in the desktop's order. Every refusal is typed, so a keyed attempt frees
- * its key.
- */
 export async function prepareMultiRepoCreate<Member extends MultiRepoMember>(
   input: MultiRepoCreateInput<Member>,
   git: MultiRepoPhaseAGit,
@@ -271,17 +183,13 @@ export async function prepareMultiRepoCreate<Member extends MultiRepoMember>(
     input.includedRepoIds,
   );
   const groups = includedCheckoutGroups(input.configuredRepos, includedRepos);
-  // One probe per checkout: members sharing a repository probe it once (M2, R1).
   const probes: MultiRepoProbe[] = groups.map((group) => ({
     repoId: group.members[0].id,
     repoPath: group.repoPath,
+    name: group.members[0].name,
   }));
   const { explicitBranch, existingBranch, baseBranch } = input;
   if (explicitBranch) await git.assertCreatable(probes, explicitBranch);
-  // INTENTIONAL DIVERGENCE (CAN-10717 slice 2): without a source, the
-  // desktop checks the branch nowhere up front, so a member that lacks it
-  // creates it and one that has it checked out fails after the reservation
-  // (CAN-10709). The daemon refuses both before the key.
   const existingBranchFound = existingBranch
     ? await git.assertExistingUsable(probes, existingBranch)
     : null;
@@ -312,13 +220,11 @@ export async function prepareMultiRepoCreate<Member extends MultiRepoMember>(
   };
 }
 
-/** Where the create puts each checkout; the daemon's path policy supplies them. */
 export interface MultiRepoCheckoutPaths {
   root(displayName: string): string;
   group(displayName: string, dirName: string): string;
 }
 
-/** The reservation's `creation.checkouts` (R1): each group's. */
 export function reservationCheckouts(
   prepared: PreparedMultiRepoCreate<MultiRepoMember>,
   displayName: string,
@@ -330,7 +236,6 @@ export function reservationCheckouts(
   }));
 }
 
-/** Whether a default branch name is free in every probed repository. */
 export async function nameFreeInEveryRepository(
   git: Pick<MultiRepoPhaseAGit, 'isNameAvailable'>,
   probes: readonly MultiRepoProbe[],
@@ -342,11 +247,6 @@ export async function nameFreeInEveryRepository(
   return free.every(Boolean);
 }
 
-/**
- * The `sharedAvailableName` branch fact: `name`, or `name-2` up to
- * `name-100`, the first `isFree` in every target; null when none is, or with
- * no targets. Phase B passes the reserved worktree's targets.
- */
 export async function sharedAvailableBranchName<Target>(
   targets: readonly Target[],
   name: string,
@@ -365,7 +265,6 @@ export async function sharedAvailableBranchName<Target>(
   return null;
 }
 
-/** A checkout's base, as the desktop's `startPointOf` gives it, by member id. */
 function checkoutBase(
   prepared: PreparedMultiRepoCreate<MultiRepoMember>,
   repoId: string,
@@ -381,10 +280,6 @@ function checkoutBase(
     : {};
 }
 
-/**
- * The plan's member checkouts, one per group in config order (M2). Each
- * carries the group's first included member's path text (R1).
- */
 export function multiRepoMemberCheckouts(
   prepared: PreparedMultiRepoCreate<MultiRepoMember>,
   workspaceId: string,
@@ -406,26 +301,14 @@ export function multiRepoMemberCheckouts(
   });
 }
 
-/**
- * The branches a cancelled multi-repo create deletes: each checkout group's
- * branch once (M2: members of a group share it), only where this attempt's
- * add created the branch. `createdTargets` maps those checkouts' target ids
- * (a group's `dirName`) to the commit each add made its branch at; the
- * daemon's add records a target when its mode creates a branch and the worker
- * answered that commit. The create only makes new branches, so one an add
- * didn't create predates it and is kept. Each entry carries its `tip`: the
- * delete runs only while the branch still points there (CAN-10710).
- */
 export function cancelledCreateBranches(
   prepared: PreparedMultiRepoCreate<MultiRepoMember>,
   createdRepoBranches: ReadonlyMap<string, string>,
   createdTargets: ReadonlyMap<string, string>,
 ): {
-  /** The checkout's target id: a group's `dirName`. */
   readonly repoId: string;
   readonly repoPath: string;
   readonly branchName: string;
-  /** The commit the group's add made the branch at. */
   readonly tip: string;
 }[] {
   const branches: {

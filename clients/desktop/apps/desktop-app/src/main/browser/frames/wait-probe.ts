@@ -13,20 +13,14 @@ import type {
   PageModelNode,
 } from './model-types';
 
-/** A `wait_for` condition on elements: a locator or text. */
 export interface WaitProbeRequest {
   locator?: string;
   text?: string;
-  /** A frameRef or an iframe CSS selector that scopes the locator or text. */
   frame?: string;
 }
 
 export type DocumentReadyState = 'loading' | 'interactive' | 'complete';
 
-/**
- * The deleted preload `isVisibleElement` rule on a captured node: a non-empty box,
- * not `display: none`, not `visibility: hidden` or `collapse`.
- */
 function isVisibleNode(node: PageModelNode): boolean {
   if (node.styleUnknown === true) return false;
   const display = node.computedStyles.display?.toLowerCase();
@@ -40,12 +34,6 @@ function isVisibleNode(node: PageModelNode): boolean {
   );
 }
 
-/**
- * Matches a `wait_for` locator (`allMatches`, invalid CSS rejected) or text
- * (`textLocatorMatches`) in every frame of the model, and counts the
- * visible ones. Throws `LocatorRequestError` for an invalid or unsupported
- * locator.
- */
 export async function probeMatches(
   deps: ActionTargetDeps,
   model: BrowserPageModel,
@@ -75,12 +63,6 @@ export async function probeMatches(
   return { matchCount: matches.length, visibleCount };
 }
 
-/**
- * The frames a wait looks in. A frame that is missing (not loaded yet, or
- * gone) has no matches, so the wait keeps polling or, for `detached`, is
- * satisfied; an unparsable selector is an invalid target, as for the
- * locator.
- */
 async function waitFrames(
   deps: ActionTargetDeps,
   model: BrowserPageModel,
@@ -108,7 +90,6 @@ function decodeReadyState(value: unknown): DocumentReadyState | undefined {
     : undefined;
 }
 
-/** The top document's `readyState`, read in its host world. */
 export async function readTopReadyState(
   deps: ActionTargetDeps,
 ): Promise<DocumentReadyState> {

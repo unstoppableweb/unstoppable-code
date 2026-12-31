@@ -1,17 +1,29 @@
-/** The Work panel's copy: one place for every string it shows. */
 export const BOT_WORK_COPY = {
   title: 'Work',
-  /** The header trigger's accessible name: a static word, never the Bot's name. */
-  open: 'Work',
-  close: 'Close work',
-  back: 'Back to work',
-  moreActions: 'More actions',
+  open: 'Activity',
+  view: 'View Bot work',
+  needsYou: 'Something needs you',
+  openWork: 'Open Work',
+  back: 'All work',
   filters: { all: 'All', open: 'Open', done: 'Done' },
   filterLabel: 'Show',
   emptyTitle: 'No work yet',
   emptyBody: 'Work this Bot takes on shows here with its progress and results.',
-  emptyFiltered: 'Nothing here',
+  emptyFiltered: {
+    all: 'No work yet',
+    open: 'No open work',
+    done: 'No finished work',
+  },
+  clearFilter: 'Clear filter',
   loadFailed: "Couldn't load this Bot's work.",
+  slow: 'Still loading work…',
+  itemGone: 'This item is no longer here',
+  unavailableTitle: "Bot work isn't available",
+  unavailableBody: 'It shows here when Bot work is turned on.',
+  answer: 'Answer',
+  completed: { show: 'Completed', hide: 'Hide completed' },
+  closed: { show: 'Closed', hide: 'Hide closed' },
+  moreActions: 'More actions',
   doneWhen: 'Done when',
   nextStep: 'Next step',
   nextCheck: 'Next check',
@@ -24,6 +36,13 @@ export const BOT_WORK_COPY = {
     count === 1
       ? 'Show 1 earlier update'
       : `Show ${String(count)} earlier updates`,
+  cancel: 'Cancel',
+  approve: 'Approve',
+  reply: 'Reply',
+  sendReply: 'Send reply',
+  writeReply: 'Write a reply…',
+  feedback: 'Suggest changes or ask a question…',
+  replyFailed: "Couldn't send your reply. Try again.",
   pause: 'Pause',
   resume: 'Resume',
   markDone: 'Mark as done',
@@ -31,17 +50,15 @@ export const BOT_WORK_COPY = {
   delete: 'Delete',
   deleteTitle: 'Delete this work item?',
   deleteMessage:
-    "It's removed from this Bot's Work panel with its progress. This can't be undone.",
+    "It's removed from this Bot's activity with its progress. This can't be undone.",
   saveFailed: "Couldn't save that change. Try again.",
   changed: 'This item changed, so it was reloaded. Try again.',
   repeats: 'Repeats',
   linkChat: 'Chat',
   linkFile: 'Bot files',
   linkPullRequest: 'Pull request',
-  itemGone: 'This item is no longer here.',
 } as const;
 
-/** The check-in rows on a Bot's settings General tab. */
 export const BOT_CHECK_IN_SETTINGS_COPY = {
   checkIns: 'Check-ins',
   checkInsDescription:
@@ -60,7 +77,6 @@ export const BOT_CHECK_IN_SETTINGS_COPY = {
   suggestionsOff: 'Off',
   suggestionsOne: 'Up to 1 a day',
   suggestionsThree: 'Up to 3 a day',
-  /** What the skeleton announces while the values are read. */
   loading: 'Loading check-in settings',
   loadFailed: "Couldn't load this Bot's check-in settings.",
   unreadable:

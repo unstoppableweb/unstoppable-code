@@ -1,10 +1,58 @@
-import { access, appendFile, readFile, writeFile } from 'node:fs/promises';
+import { promises as fsPromises } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import {
+  access,
+  appendFile,
+  readdir,
+  readFile,
+  writeFile,
+} from 'node:fs/promises';
+import { join } from 'node:path';
 import {
   loadExecutionState,
   saveExecutionState,
+  saveExecutionStateIfUnchanged,
   setExecutionHidden,
   isExecutionStateWriteRefusal,
 } from '../execution-state';
+import {
+  executePipeline,
+  resumePipeline,
+  retryMatrixJobExecution,
+  retryPipelineExecution,
+} from '../pipeline-executor';
+import {
+  ExecutionControlAlreadyAppliedError,
+  ExecutionRunChangedError,
+} from '../run-claim';
+import type { ExecutionHandle, ExecutionOptions } from '../types';
+
+async function execute(executionsDir: string): Promise<void> {
+  const handle = await executePipeline(
+    {
+      name: 'Another process',
+      on: 'dispatch',
+      jobs: { run: { steps: [{ id: 'wait', run: 'sleep 60' }] } },
+    },
+    {
+      cwd: executionsDir,
+      pipelineId: 'another-process',
+      scope: 'directory',
+      target: { scope: 'directory', path: executionsDir },
+      runtime: {
+        isModelBlockedByOrgPolicy: () => Promise.resolve(false),
+        isOrgModelPolicyActive: () => Promise.resolve(false),
+        executionsDir,
+        tempRootDir: join(executionsDir, '.tmp'),
+        bundledActionsDir: executionsDir,
+        getProjectActionsDir: (repoPath) => repoPath,
+        getProjectPipelinesDir: (repoPath) => repoPath,
+      },
+    },
+  );
+  process.stdout.write(`${handle.id}\n`);
+  await handle.waitForCompletion();
+}
 
 async function waitUntil(time: number): Promise<void> {
   await new Promise((resolve) =>
@@ -12,7 +60,6 @@ async function waitUntil(time: number): Promise<void> {
   );
 }
 
-/** Waits for a barrier file another writer process creates. */
 async function waitForFile(filePath: string): Promise<void> {
   const deadline = Date.now() + 30_000;
   for (;;) {
@@ -27,9 +74,72 @@ async function waitForFile(filePath: string): Promise<void> {
   }
 }
 
+async function claim(
+  control: string,
+  dir: string,
+  fixturePath: string,
+  startAt: number,
+): Promise<void> {
+  const fixture: unknown = JSON.parse(await readFile(fixturePath, 'utf8'));
+  if (
+    typeof fixture !== 'object' ||
+    fixture === null ||
+    !('id' in fixture) ||
+    typeof fixture.id !== 'string' ||
+    !('revision' in fixture) ||
+    typeof fixture.revision !== 'string'
+  )
+    throw new Error('Expected a claim fixture');
+  const { id, revision } = fixture;
+  const receipt = 'receipt' in fixture ? fixture.receipt : undefined;
+  const options: Omit<ExecutionOptions, 'pipelineId'> = {
+    cwd: dir,
+    claimRevision: revision,
+    portalCommandId:
+      typeof receipt === 'string' ? receipt : `local:${process.pid}`,
+    runtime: {
+      isModelBlockedByOrgPolicy: () => Promise.resolve(false),
+      isOrgModelPolicyActive: () => Promise.resolve(false),
+      executionsDir: dir,
+      tempRootDir: join(dir, 'tmp'),
+      bundledActionsDir: dir,
+      getProjectActionsDir: (repoPath: string) => repoPath,
+      getProjectPipelinesDir: (repoPath: string) => repoPath,
+    },
+  };
+  const begin = (): Promise<ExecutionHandle> => {
+    if (control === 'resume') return resumePipeline(id, options);
+    if (control === 'retry') return retryPipelineExecution(id, options);
+    return retryMatrixJobExecution(
+      { executionId: id, jobId: 'main', mode: 'failed' },
+      options,
+    );
+  };
+  await waitUntil(startAt);
+  try {
+    const handle = await begin();
+    const ended = await handle.waitForCompletion();
+    process.stdout.write(`${ended.status}\n`);
+  } catch (error) {
+    if (error instanceof ExecutionRunChangedError)
+      process.stdout.write('changed\n');
+    else if (error instanceof ExecutionControlAlreadyAppliedError)
+      process.stdout.write('applied\n');
+    else throw error;
+  }
+}
+
 async function main(): Promise<void> {
   const [role, dir, fixturePath, countText, startText, releaseText] =
     process.argv.slice(2);
+  if (role === 'execute') return execute(dir);
+  if (role.startsWith('claim-'))
+    return claim(
+      role.slice('claim-'.length),
+      dir,
+      fixturePath,
+      Number(startText),
+    );
   await waitUntil(Number(startText));
   const parsed: unknown = JSON.parse(await readFile(fixturePath, 'utf8'));
   if (
@@ -42,17 +152,36 @@ async function main(): Promise<void> {
   }
   const state = await loadExecutionState(parsed.id, dir);
   if (!state) throw new Error('Expected the installed execution fixture');
+  if (role === 'first-a' || role === 'first-b') {
+    let attempted = false;
+    Object.defineProperty(fsPromises, 'link', {
+      value: (): Promise<never> => {
+        attempted = true;
+        return Promise.reject(
+          Object.assign(new Error('No hard links'), { code: 'ENOTSUP' }),
+        );
+      },
+    });
+    syncBuiltinESMExports();
+    await writeFile(`${fixturePath}.${role}`, '');
+    await waitForFile(
+      `${fixturePath}.${role === 'first-a' ? 'first-b' : 'first-a'}`,
+    );
+    const installed = await saveExecutionStateIfUnchanged(
+      { ...state, id: 'competing', status: 'success', env: { WRITER: role } },
+      dir,
+      null,
+    );
+    if (installed && !attempted)
+      throw new Error('Expected a first install without hard links');
+    process.stdout.write(installed ? 'won' : 'lost');
+    return;
+  }
   Object.assign(state, parsed);
   state.status = 'running';
   state.owner_pid = process.pid;
   delete state.owner_start_identity;
   if (role === 'main-visibility' || role === 'daemon-visibility') {
-    // CAN-9910 #12836: main takes the run, hides it, waits until the daemon
-    // has been refused by the owner fence, settles the run and keeps hiding
-    // while the daemon unhides it. Barrier files order those phases, not
-    // wall-clock time. Each applied write appends to a log from inside the
-    // store's cross-process lock (where the daemon commits its visibility
-    // receipt), so the log is the lock order.
     const log = `${fixturePath}.visibility.log`;
     const mainOwned = `${fixturePath}.main-owned`;
     const daemonRefused = `${fixturePath}.daemon-refused`;
@@ -65,7 +194,6 @@ async function main(): Promise<void> {
     };
     const count = Number(countText);
     if (isMain) {
-      // Main starts the run: it records this process as the live owner.
       await saveExecutionState(state, dir);
       await writeFile(mainOwned, '');
       await setExecutionHidden(state.id, true, dir, record);
@@ -107,7 +235,15 @@ async function main(): Promise<void> {
       if (!isExecutionStateWriteRefusal(error)) throw error;
       process.stdout.write(`refused:${error.reason}\n`);
     }
-    await waitUntil(Number(releaseText));
+    await writeFile(join(dir, `${releaseText}.${process.pid}`), '');
+    const deadline = Date.now() + 40_000;
+    while (
+      (await readdir(dir)).filter((name) => name.startsWith(`${releaseText}.`))
+        .length < 2
+    ) {
+      if (Date.now() > deadline) throw new Error('The other never tried.');
+      await waitUntil(Date.now() + 20);
+    }
     return;
   }
   const results: {

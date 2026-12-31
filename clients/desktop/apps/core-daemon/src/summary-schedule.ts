@@ -35,7 +35,6 @@ const SUMMARY_CHECK_ADMISSION_REVISION =
 const SUMMARY_HAS_ACTIVE_TURNS_ACTION = 'owner.summary.hasActiveTurns';
 const SUMMARY_HAS_ACTIVE_TURNS_REVISION =
   WORKER_PIPELINE_OWNER_SERVED_REVISIONS[SUMMARY_HAS_ACTIVE_TURNS_ACTION];
-/** A worktree summary helper turn can wait behind other background helpers. */
 const DEFAULT_GENERATE_DEADLINE_MS = 300_000;
 const ADMISSION_CHECK_DEADLINE_MS = 15_000;
 const ACTIVE_TURNS_CHECK_DEADLINE_MS = 5_000;
@@ -63,13 +62,6 @@ export interface DaemonSummaryScheduleBundle {
   readonly close: () => Promise<void>;
 }
 
-/**
- * Core-daemon summary regeneration, manual refresh, automatic scheduling, and
- * cleanup cancellation bundle (CAN-9910). Owns `CoreSummarySchedule` against
- * the daemon's operation ledger and calls back to the connected desktop owner
- * over `worker.pipeline.hostRequests` (`core:summary`) to verify revocable
- * paired admission, check active turns, and run the generation helper.
- */
 export function createDaemonSummaryScheduleModule(
   options: DaemonSummaryScheduleOptions,
 ): DaemonSummaryScheduleBundle {
@@ -207,8 +199,6 @@ export function createDaemonSummaryScheduleModule(
   });
 
   schedule.registerHost({
-    // Recovery runs on daemon startup before Electron's owner stream attaches;
-    // keep scheduling enabled while not closing and gate execution on canStart().
     isAutomaticSchedulingEnabled: () => !closing,
     canStart: isCompatibleOwnerAttached,
     canRecoverScope: (scope) =>

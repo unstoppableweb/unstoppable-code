@@ -33,30 +33,11 @@ function unavailableError(): Error {
   );
 }
 
-export function selectDaemonOrgMemberMultiRepoCreate(
-  options: { readonly os?: PlatformOperatingSystem } = {},
-): boolean {
-  return DAEMON_ORG_MEMBER_MULTI_REPO_PLATFORMS[
-    options.os ?? hostPlatformOperatingSystem()
-  ];
+export function selectDaemonOrgMemberMultiRepoCreate(): boolean {
+  return DAEMON_ORG_MEMBER_MULTI_REPO_PLATFORMS[hostPlatformOperatingSystem()];
 }
 
-export interface OrgMemberMultiRepoDaemonRouteDeps {
-  readonly os?: () => PlatformOperatingSystem;
-  readonly withAttempt?: <T>(
-    request: CoreOrgProjectMemberMultiRepoCreateParams,
-    send: (attemptId: string) => Promise<T>,
-    recover?: (localWorkspaceId: string) => T,
-  ) => Promise<T>;
-  readonly isLatched?: () => boolean;
-  readonly getClient?: (
-    signal: AbortSignal,
-  ) => Promise<Pick<ElectronDaemonClient, 'instruction'>>;
-}
-
-async function connectDefault(
-  signal: AbortSignal,
-): Promise<ElectronDaemonClient> {
+async function connect(signal: AbortSignal): Promise<ElectronDaemonClient> {
   const health = getElectronDaemonHealth();
   if (health.isLatched()) throw unavailableError();
   const context = await getElectronDaemonFilesContext();
@@ -78,30 +59,16 @@ async function connectDefault(
 
 export async function createOrgMemberMultiRepoProjectInDaemon(
   request: CoreOrgProjectMemberMultiRepoCreateParams,
-  options: { readonly signal?: AbortSignal } = {},
-  deps: OrgMemberMultiRepoDaemonRouteDeps = {},
 ): Promise<CoreOrgProjectMemberMultiRepoCreateResult> {
-  const os = (deps.os ?? hostPlatformOperatingSystem)();
-  if (!selectDaemonOrgMemberMultiRepoCreate({ os })) throw unavailableError();
-  if (deps.isLatched?.() === true) {
-    throw unavailableError();
-  }
-  const signal = options.signal
-    ? AbortSignal.any([
-        lifetime.signal,
-        options.signal,
-        AbortSignal.timeout(CREATE_TIMEOUT_MS),
-      ])
-    : AbortSignal.any([
-        lifetime.signal,
-        AbortSignal.timeout(CREATE_TIMEOUT_MS),
-      ]);
-  const client = await (deps.getClient ?? connectDefault)(signal);
-  const withAttempt =
-    deps.withAttempt ??
-    (await import('../canopy-runtime/core-shared-multi-repo-host'))
-      .withMemberProjectAttempt;
-  return withAttempt(
+  if (!selectDaemonOrgMemberMultiRepoCreate()) throw unavailableError();
+  const signal = AbortSignal.any([
+    lifetime.signal,
+    AbortSignal.timeout(CREATE_TIMEOUT_MS),
+  ]);
+  const client = await connect(signal);
+  const { withMemberProjectAttempt } =
+    await import('../canopy-runtime/core-shared-multi-repo-host');
+  return withMemberProjectAttempt(
     request,
     (attemptId) =>
       client.instruction(
@@ -109,7 +76,6 @@ export async function createOrgMemberMultiRepoProjectInDaemon(
         { ...request, attemptId },
         { signal },
       ),
-    // A workspace added before a timeout or lost reply stays resumable.
     (localWorkspaceId): CoreOrgProjectMemberMultiRepoCreateResult => ({
       ok: false,
       code: 'setup-failed',

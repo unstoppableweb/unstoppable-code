@@ -5,23 +5,17 @@ import { resumeEffectDisclosure } from '@/lib/usage-limit/interrupted-work-copy'
 import type { InterruptedTurnResumePromptKind } from '@/stores/chat/interrupted-turn-resume';
 
 export interface InterruptedTurnResumeNoticeProps {
-  /** What Resume sends; absent when the history cannot tell. */
   promptKind?: InterruptedTurnResumePromptKind;
+  resumesAutomaticMessage?: boolean;
   busy: boolean;
   error?: string;
   onResume: () => void;
   onDismiss: () => void;
 }
 
-/**
- * The in-chat Resume offer for a turn cut off when the app closed (CAN-5177).
- *
- * Resume goes through main's trusted resume, the same one Home uses, so the
- * message it describes is the one that is sent. Dismiss hides the offer for
- * this session only; the chat stays on Home's interrupted list.
- */
 export function InterruptedTurnResumeNotice({
   promptKind,
+  resumesAutomaticMessage = false,
   busy,
   error,
   onResume,
@@ -35,6 +29,7 @@ export function InterruptedTurnResumeNotice({
           kind: 'chat',
           worktreeId: '',
           ...(promptKind ? { resumePromptKind: promptKind } : {}),
+          resumesAutomaticMessage,
         },
       },
     ]) ?? '';

@@ -68,35 +68,22 @@ import {
 import { problemCopy } from './ledger-problem-copy';
 import { Divider } from '@canopy/ui-shared/components';
 
-/** Typing settles this long before the search runs. */
 const SEARCH_DEBOUNCE_MS = 250;
 const SEARCH_INPUT_MAX_LENGTH = 256;
-/** The person, when the host does not name them. */
 const DEFAULT_PERSON_NAME = 'You';
-/** The panel's first page, shared with the host's scope view store. */
 export const LEDGER_PANEL_PAGE_SIZE = 20;
 
 export interface LedgerPanelActivityProps {
-  /** The scope's view state; it outlives the panel, so returning restores it. */
   readonly store: LedgerViewStore;
   readonly client: LedgerClient;
   readonly navigator: LedgerNavigator;
-  /** Finds files for an entry's references; without it none can be added. */
   readonly files?: LedgerFilePicker;
-  /** The person's name, for their avatar beside what they write. */
   readonly personName?: string;
-  /** Adds the Activity section heading used when this panel is composed. */
   readonly heading?: boolean;
-  /** Whether this panel or an ancestor owns list scrolling. */
   readonly scrollContainer?: 'own' | 'parent';
-  /** The ancestor scroller, when `scrollContainer` is `parent`. */
   readonly scrollElement?: () => HTMLElement | null;
 }
 
-/**
- * The panel's filters and search. It reads the search text itself, so
- * typing renders only the toolbar.
- */
 function PanelToolbar({
   store,
   onSearchChange,
@@ -136,11 +123,6 @@ function PanelToolbar({
   );
 }
 
-/**
- * The composer row above the entries: a prompt that opens a new entry's
- * form in its place, or `Continue draft` while a new-entry draft is set
- * aside. Corrections never block the prompt.
- */
 function PanelComposerRow({
   store,
   files,
@@ -178,15 +160,6 @@ function PanelComposerRow({
   );
 }
 
-/**
- * The Feed panel's Activity: one work scope's entries, with search and filters, then one column with
- * the composer on top and the entries below, newest first, each with its
- * corrections as replies. An entry opens in place to show its activity and
- * details; an open entry's status and owner change on its row, and a
- * correction is written in a box under the entry it corrects. The view
- * state lives in `store`, so leaving for a source and coming back finds the
- * same query, page, open entry, scroll position and draft.
- */
 export function LedgerPanelActivity({
   store,
   client,
@@ -211,7 +184,6 @@ export function LedgerPanelActivity({
       scope: state.scope,
       list: state.list,
       actors: state.actors,
-      // The panel's root chat picker narrows Activity too.
       filtered:
         isLedgerViewFiltered(state.filters) ||
         (state.filters.rootChat ?? null) !== null ||
@@ -225,12 +197,8 @@ export function LedgerPanelActivity({
   const rows = useLedgerScopeRowsState(store);
   const { selectedEntryId, detail, change, correctionIds } = rows;
   const [openError, setOpenError] = useState<LedgerOpenError | null>(null);
-  // Try again keeps the failed list on screen, its capsule spinning, until the
-  // read settles, instead of blanking to the loading line.
   const listRetry = useRetry(() => store.getState().load());
   const [retriedProblem, setRetriedProblem] = useState(list.problem);
-  // Only while the list is still loading: a newer read (a search, a filter)
-  // that settles first replaces the kept failure at once.
   const listRetrying = listRetry.retrying && list.status === 'loading';
   const shownProblem =
     list.status === 'problem' && list.problem !== null
@@ -244,10 +212,6 @@ export function LedgerPanelActivity({
   const listScrollRef = useRef<HTMLDivElement>(null);
   const now = useLedgerNow();
 
-  // The first mount reads the first page. A remount shows what the view kept
-  // at once and re-reads it in place, because changes committed while the
-  // panel was closed never reached it. A view that was reset (going idle
-  // again) starts over.
   const listIdle = list.status === 'idle';
   const revalidatedStore = useRef<LedgerViewStore | null>(null);
   useEffect(() => {
@@ -273,7 +237,6 @@ export function LedgerPanelActivity({
     [],
   );
 
-  // Restores the list's scroll position from before the panel unmounted.
   useLayoutEffect(() => {
     if (scrollContainer === 'parent') return;
     const element = listScrollRef.current;
@@ -476,7 +439,6 @@ export function LedgerPanelActivity({
     [files, unlisted],
   );
 
-  // An open entry that isn't listed yet shows how its read goes on top.
   const pendingOpen =
     openEntry !== null &&
     openEntry.view === null &&
@@ -527,12 +489,9 @@ export function LedgerPanelActivity({
       </>
     );
   } else if (!list.settled && list.entries.length === 0) {
-    // Only before the first read: later searches keep the last result.
     listBody = (
       <>
         {composer}
-        {/* The placeholder fills only the room under the composer, so the
-            pane never scrolls and the composer keeps its width. */}
         <div className="flex min-h-0 flex-1 flex-col">
           <DelayedLoadingPlaceholder slowNote="Still loading the Feed…">
             <LedgerThreadListSkeleton density="panel" />

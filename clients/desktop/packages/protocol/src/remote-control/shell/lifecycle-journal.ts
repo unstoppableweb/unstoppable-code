@@ -8,7 +8,6 @@ export {
   lifecycleJournalRefusalKind,
 } from './lifecycle-journal-refusal';
 
-/** The journal scanners' recognized names: a hashed slot or an operation id. */
 export const LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN =
   /^([a-f0-9]{64}|[a-f0-9-]{36})\.json$/;
 
@@ -16,7 +15,6 @@ const entryNameSchema = z
   .string()
   .regex(LIFECYCLE_JOURNAL_ENTRY_NAME_PATTERN, 'Unrecognized journal entry');
 
-/** A project or worktree named only when the hashed file name matches it. */
 export const LifecycleJournalEntryMatchSchema = z.discriminatedUnion('kind', [
   z
     .object({
@@ -43,9 +41,7 @@ export const LifecycleJournalUnreadableEntrySchema = z
   .object({
     name: entryNameSchema,
     kind: z.enum(['file', 'directory', 'other']),
-    /** Opaque physical identity the move re-checks. */
     identity: z.string().min(1),
-    /** False when the identity can't be proven unique; the move then refuses. */
     identityVerified: z.boolean(),
     match: LifecycleJournalEntryMatchSchema.optional(),
   })
@@ -54,12 +50,6 @@ export type LifecycleJournalUnreadableEntry = z.infer<
   typeof LifecycleJournalUnreadableEntrySchema
 >;
 
-/**
- * `*Label` fields are display text the trusted desktop host projects for the
- * confirmation. On the Portal they are path-free, relative to the desktop's
- * data folder (`<data>/w5/…`). They are never path input: no request accepts
- * them back, and a move names only the entry and identity.
- */
 const locationLabelSchema = z.string().max(4096);
 
 export const LifecycleJournalInspectionSchema = z.discriminatedUnion('status', [
@@ -125,19 +115,11 @@ export const journalSchema = z.object({
   operationId: z.string().uuid(),
   operation: operationSchema,
   trigger: archiveTriggerSchema.optional(),
-  /** Set on a child of {@link runStepFreeChildLifecycles}, which may resume it. */
   parentOperation: operationSchema.optional(),
-  /** A resumed pre-capture archive's successor retains this binding after replacing its slot. */
   supersedesArchives: z.array(z.string().uuid()).optional(),
   workspaceId: z.string(),
   worktreeId: z.string().optional(),
   createdAt: z.string().optional(),
-  /**
-   * The worktree's storage key and checkout name, captured from its row when
-   * the operation was admitted, so a resume after the row is gone uses the
-   * same paths. Absent in journals written while every key equaled the
-   * worktree ID, where the ID is the key.
-   */
   capturedKeys: z
     .object({ storageKey: z.string(), checkoutName: z.string() })
     .optional(),
@@ -147,18 +129,14 @@ export const journalSchema = z.object({
     z.object({
       phase: z.string(),
       state: z.enum(['pending', 'done', 'failed']),
-      /** Privacy-safe failure classification; raw step errors stay local. */
       code: z.string().optional(),
       error: z.string().optional(),
-      /** Taken by {@link resumableDestructiveStep} while it was step-free. */
       resumable: z.literal(true).optional(),
-      /** The teardown scripts' execution id (CAN-4737). */
       executionId: z.string().optional(),
     }),
   ),
   outcome: z.unknown().optional(),
   cleanupRequired: z.boolean().optional(),
-  /** Exact terminal lifetime intent, transferred durably to main's outbox. */
   terminalRecordRetirement: WorkerTerminalRecordRetireParamsSchema.optional(),
   archiveRecoveryCleanup: z
     .array(
@@ -174,7 +152,6 @@ export const journalSchema = z.object({
       }),
     )
     .optional(),
-  /** Retains bounded-repair scope across a caught failure; never generic archive replay. */
   cleanupRepair: z.object({ kind: z.literal('completed-cleanup') }).optional(),
   ownedPaths: z
     .array(z.object({ path: z.string(), identity: z.string().nullable() }))

@@ -1,14 +1,3 @@
-/**
- * The one opener behind every tracked-plan entry point (the plan list,
- * import, a chat's plan controls, pipeline runs, the command palette,
- * Overview, the Audit Trail, notifications, and App Advisor).
- *
- * It brings the plan's owning worktree on screen when asked (a global entry
- * point), picks the placement origin (the caller's chat, else the owning
- * worktree's active chat, read after navigation), and opens or reveals the
- * plan's document panel through `openPlanPanel`. Failures surface as one
- * error toast unless the caller reports them itself.
- */
 import type { TrackedPlanSource } from '@canopy/desktop-shared/types';
 import { dismissPageLikeViewers } from '@/lib/dismissPageLikeViewers';
 import type {
@@ -24,7 +13,11 @@ import { canNavigateToWorktreeFromSidebarItems } from '@/lib/worktreeNavigation'
 import { useActivityStore } from '@/stores/activityStore';
 import { waitForWorktreeHydration } from '@/stores/chat/hydration';
 import { useChatStore } from '@/stores/chatStore';
-import { useGitHubStore } from '@/stores/githubStore';
+import {
+  chatFailurePlace,
+  raiseActionFailure,
+  worktreeFailurePlace,
+} from '@/stores/actionFailureStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import {
   createTrackedPlan,
@@ -32,7 +25,6 @@ import {
 } from '@/client/desktop-plan-client';
 import { useProjectsStore } from '@/stores/projectsStore';
 
-/** A tracked plan and the worktree that owns it. */
 export interface TrackedPlanRef {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -40,36 +32,20 @@ export interface TrackedPlanRef {
 }
 
 export interface OpenTrackedPlanOptions {
-  /**
-   * Bring the owning worktree on screen first (the main page with that
-   * worktree selected). Defaults to `true`; callers already inside the
-   * owning worktree's surface pass `false`.
-   */
   readonly navigate?: boolean;
-  /**
-   * Where the open started, for placement. Defaults to the owning worktree's
-   * active chat.
-   */
   readonly origin?: ContentPanelOrigin;
-  /** Show an error toast when the plan cannot be opened. Defaults to `true`. */
   readonly reportFailure?: boolean;
 }
 
-/**
- * The panel open result, or `worktree-unavailable` when the owning worktree
- * cannot be brought on screen (deleted, archived, or a recipient's view).
- */
 export type OpenTrackedPlanResult =
   | ContentPanelOpenResult
   | { readonly status: 'worktree-unavailable' };
 
-/** A chat's pending plan (plan-mode exit) that may not be tracked yet. */
 export interface PendingPlanExitRef {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
   readonly source: TrackedPlanSource;
-  /** The pending plan's text, used when the plan must be created. */
   readonly content: string;
 }
 
@@ -88,7 +64,6 @@ function worktreeKeyOf(ref: TrackedPlanRef): string {
   return `${ref.projectId}/${ref.worktreeId}`;
 }
 
-/** Whether the main page already shows the owning worktree. */
 function isOwnerOnScreen(ref: TrackedPlanRef): boolean {
   const selected = useChatStore.getState().selectedWorktree;
   return (
@@ -108,16 +83,8 @@ function canNavigateToOwner(ref: TrackedPlanRef): boolean {
   );
 }
 
-/**
- * Put the owning worktree on screen: leave page-like viewers, switch to the
- * main page, load and hydrate the worktree's chats, then select it (the
- * unread-chat toast's navigation). `false` when the worktree cannot be
- * reached.
- */
 async function bringUpOwningWorktree(ref: TrackedPlanRef): Promise<boolean> {
   if (isOwnerOnScreen(ref)) {
-    // A page-like viewer (an archive) can cover the main page
-    // while the owner stays selected; close it so the panel is visible.
     dismissPageLikeViewers();
     return true;
   }
@@ -141,8 +108,6 @@ async function openWithoutReporting(
     if (options.navigate !== false && !(await bringUpOwningWorktree(ref))) {
       return WORKTREE_UNAVAILABLE;
     }
-    // Read the default origin after navigation: the owner's chats are only
-    // loaded (and its active chat known) once it is selected.
     const origin =
       options.origin ?? planPanelOriginForWorktree(worktreeKeyOf(ref));
     return await openPlanPanel(
@@ -170,39 +135,38 @@ function failureMessage(result: OpenTrackedPlanResult): string | null {
 
 function reportOpenFailure(
   ref: TrackedPlanRef,
+  options: OpenTrackedPlanOptions,
   result: OpenTrackedPlanResult,
 ): void {
   const message = failureMessage(result);
   if (message === null) return;
-  useGitHubStore.getState().addToast(message, 'error', undefined, {
-    projectId: ref.projectId,
-    worktreeId: ref.worktreeId,
-  });
+  const chatId = options.origin?.chatTabId;
+  raiseActionFailure(
+    chatId === undefined
+      ? worktreeFailurePlace(ref)
+      : chatFailurePlace({ ...ref, chatId }),
+    {
+      source: 'plan-open',
+      message,
+      ...(result.status === 'failed'
+        ? {
+            retry: (): Promise<OpenTrackedPlanResult> =>
+              openTrackedPlan(ref, options),
+          }
+        : {}),
+    },
+  );
 }
 
-/**
- * Open a tracked plan's Plan panel in its owning worktree, or reveal it
- * where it already is. Never rejects: failures resolve as `unavailable`
- * (the plan is gone, or the scope has no plans), `failed` (it could not be
- * placed), or `worktree-unavailable`, each reported as an error toast
- * unless `reportFailure` is `false`.
- */
 export async function openTrackedPlan(
   ref: TrackedPlanRef,
   options: OpenTrackedPlanOptions = {},
 ): Promise<OpenTrackedPlanResult> {
   const result = await openWithoutReporting(ref, options);
-  if (options.reportFailure !== false) reportOpenFailure(ref, result);
+  if (options.reportFailure !== false) reportOpenFailure(ref, options, result);
   return result;
 }
 
-/**
- * Open a chat's pending plan in its Plan panel beside that chat. A pending
- * plan can carry a `planId` that was never tracked (seeded tab state), so a
- * missing plan is created from the pending text under that same id (keeping
- * the chat's reference valid and repeat opens idempotent) before opening.
- * Rejects when reading or creating the plan fails; the caller reports it.
- */
 export async function openPendingPlanExit(
   exit: PendingPlanExitRef,
   planId: string,

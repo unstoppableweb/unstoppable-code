@@ -25,7 +25,6 @@ export {
   wireInstalledAt,
 } from './records';
 
-// A read never repairs or mutates the daemon-owned ledger.
 export const PIPELINE_PACKAGE_INSTALLS_FILE_NAME =
   'pipeline-package-installs.json';
 
@@ -37,11 +36,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Every readable row. A missing file, or one this build cannot parse at all
- * or from a newer version, reads as empty so package resolution keeps
- * working; rows of no known shape are skipped. Keyed by owner, last row wins.
- */
 export async function readCapabilityPackageInstalls(
   dataRoot: string,
 ): Promise<CapabilityPackageInstallRecord[]> {
@@ -139,11 +133,6 @@ function parsePipelineInstallRecord(
   return null;
 }
 
-/**
- * Reads all pipeline-owned install records from `<dataRoot>/pipeline-package-installs.json`.
- * Mirrors Electron main's `listPipelinePackageInstalls` (deduped by localPipelineId,
- * last writer wins; missing/unreadable/newer files degrade to empty without writing).
- */
 export async function readPipelinePackageInstalls(
   dataRoot: string,
 ): Promise<PipelinePackageInstallRecord[]> {
@@ -211,7 +200,6 @@ interface PackageInstallRecordSubset {
   localContentHash?: string;
 }
 
-/** Read-only Agent install lookup. */
 export async function findPackageInstallByAgentId(
   dataRoot: string,
   localId: string,
@@ -221,8 +209,6 @@ export async function findPackageInstallByAgentId(
     const raw = await readFile(storePath, 'utf8');
     const parsed: unknown = JSON.parse(raw);
     if (!isInstallLedger(parsed)) return null;
-    // CAN-9910: the daemon's ledger keeps the last valid row per owner, as its
-    // writer does; a row it cannot parse never answers.
     if (parsed.version === 2) {
       let matched: PackageInstallRecordSubset | null = null;
       for (const entry of parsed.records) {

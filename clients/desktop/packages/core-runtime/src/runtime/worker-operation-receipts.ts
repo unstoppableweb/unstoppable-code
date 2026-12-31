@@ -10,7 +10,6 @@ import { CanopyOperationError, canopyPermissionDeniedError } from './errors';
 import type { CanopyHandlerContext } from './types';
 import type { WorkerExecutorReceipts } from './worker-executor-receipts';
 
-/** The receipt operations themselves are never looked up or sealed. */
 export const OPERATION_RECEIPT_SEAL = 'worker.operation.receipt.seal';
 
 function refusal(
@@ -27,11 +26,6 @@ function refusal(
   });
 }
 
-/**
- * The looked-up instruction's definition, once the caller may read its
- * receipts: it must hold every grant that instruction requires. Undefined
- * when this worker serves no such instruction.
- */
 export function receiptTargetFor(
   instructions: CanopyInstructionDefinitionMap,
   operation: string,
@@ -49,15 +43,6 @@ export function receiptTargetFor(
   return definition;
 }
 
-/**
- * The instruction whose tag `caller` may seal (CAN-4733). A seal is a write
- * on one dispatch: it needs exactly the grants that dispatching the
- * instruction needs, so it never gives a caller more than it already has.
- * It is allowed only for a tag of an instruction, which the catalog
- * classifies as a write, that this worker serves, that is gated by at least
- * one grant, and whose every grant the caller holds. Anything else is
- * permission_denied, with nothing sealed.
- */
 export function sealTargetFor(
   instructions: CanopyInstructionDefinitionMap,
   operation: string,
@@ -69,10 +54,6 @@ export function sealTargetFor(
   return definition;
 }
 
-/**
- * The looked-up instruction for a lookup: an unknown name, a query or a
- * receipt operation is `worker.operation.receipt.unknownOperation`.
- */
 export function lookupTargetFor(
   instructions: CanopyInstructionDefinitionMap,
   operation: string,
@@ -93,12 +74,6 @@ interface ReceiptOptions {
   daemonEpoch: () => string;
 }
 
-/**
- * `worker.operation.receipt.get` over one worker's executor receipts
- * (CAN-4733). Never waits, runs, replays or records anything. The caller must
- * hold the looked-up instruction's own grants, and sees only dispatches made
- * under its own principal.
- */
 export function createWorkerOperationReceiptQuery(
   options: ReceiptOptions,
 ): (
@@ -129,15 +104,6 @@ export function createWorkerOperationReceiptQuery(
   };
 }
 
-/**
- * `worker.operation.receipt.seal` over one worker's executor receipts
- * (CAN-4733): a tag the worker never received is sealed, so its dispatch is
- * refused before it runs and absent is final for this worker run. Only a
- * tag of a served, grant-gated instruction whose every grant the caller holds
- * is sealed, and only among the caller's own dispatches. The core checks
- * `expectedEpoch` before forwarding; a worker cannot, since it does not know
- * its own incarnation.
- */
 export function createWorkerOperationReceiptSeal(
   options: ReceiptOptions,
 ): (

@@ -7,7 +7,6 @@ import { useItemStateMarks } from './ItemStateMark';
 interface PluginConfigurationButtonProps {
   onConfigure: () => void;
   disabled?: boolean;
-  /** `control` matches the 28px detail action bar beside Share. */
   size?: ButtonSize;
 }
 
@@ -16,7 +15,6 @@ export function PluginConfigurationButton({
   disabled = false,
   size,
 }: PluginConfigurationButtonProps): JSX.Element {
-  // New Customize (the `customize-discovery` Labs experiment) names it Edit.
   const newCustomize = useItemStateMarks();
   return (
     <Button

@@ -11,47 +11,33 @@ import {
   type OwnedExecutionHostPort,
   type ExecutionHostProcess,
   type ExecutionHostShellCommand,
-  type ExecutionHostShellEntries,
 } from '@canopy/core-platform/execution-host';
 import type { CanopyAgentCustodyMode } from '@canopy/protocol/canopy-core';
+import type { AgentHostProcesses } from '@canopy/core-runtime/node/agent/process-pid-files';
 import type { InProcessExecutionHostLauncher } from '@canopy/core-platform/execution-host/in-process-channel';
 import {
   launchInProcessDaemonAgentHost,
+  readDaemonCodexAccountModels,
   type DaemonAgentHostTestComposition,
+  type DaemonClaudePluginInputs,
   type DaemonClaudeTurnInputs,
+  type DaemonCodexTurnInputs,
+  type DaemonDelegatedChildInputs,
 } from './agent-host-in-process';
+import type { DaemonProviderTurnInputs } from './agent-provider-turn-harness';
 import {
-  DAEMON_BUNDLED_PIPELINES_DIRECTORY,
-  DAEMON_EXECUTION_HOST_ENTRIES,
-} from '@canopy/core-platform/execution-host/daemon-payload';
+  hasDaemonChatCodexBackgroundWork,
+  subscribeDaemonChatCodexBackgroundWork,
+} from './chat-codex-background-work';
+import { DAEMON_BUNDLED_PIPELINES_DIRECTORY } from '@canopy/core-platform/execution-host/daemon-payload';
 
-/** The daemon's staged host entries; a source checkout uses the host build's. */
-export function daemonExecutionHostEntries(): ExecutionHostShellEntries {
-  return {
-    directory: isSea()
-      ? join(dirname(process.execPath), 'execution-hosts')
-      : resolve(
-          dirname(process.argv[1] ?? ''),
-          '../../..',
-          'dist/core-daemon/execution-hosts',
-        ),
-    names: DAEMON_EXECUTION_HOST_ENTRIES,
-  };
-}
+export { daemonExecutionHostEntries } from './execution-host-entries';
 
-/**
- * The agent worker the daemon executable offers (CAN-9909 G0-2). It composes
- * only where the ownership rows hand the daemon every agent namespace, so
- * the compiled rows keep it inert. Its hosts are served in process (8a-H),
- * so it names no shell, and its launch references are the chat turn
- * hand-off's (AQ-5b2). Defaults stand for the reap and idle timeouts.
- */
 export const DAEMON_AGENT_WORKER: Readonly<{
   readonly reapTimeoutMs?: number;
   readonly idleTimeoutMs?: number;
 }> = Object.freeze({});
 
-/** The code-graph runtime `build:core-daemon` stages beside the executable. */
 export function daemonCodeGraphResourcesDir(): string {
   return isSea()
     ? join(dirname(process.execPath), 'resources', 'code-graph')
@@ -62,11 +48,6 @@ export function daemonCodeGraphResourcesDir(): string {
       );
 }
 
-/**
- * Relaunches this daemon executable in its execution host entry mode: the
- * single executable takes the shell arguments directly, and a source run
- * repeats its loader options and entry script.
- */
 export function daemonExecutionHostShell(): ExecutionHostShellCommand {
   return isSea()
     ? { executable: process.execPath, args: [] }
@@ -76,10 +57,6 @@ export function daemonExecutionHostShell(): ExecutionHostShellCommand {
       };
 }
 
-/**
- * The pipeline host's Codex MCP launcher (CAN-5095 D18): the command that
- * relaunches this daemon, which serves the launcher mode first (CAN-4117 D4).
- */
 export function daemonCodexMcpLauncher(shell?: ExecutionHostShellCommand): {
   readonly command: string;
   readonly args: readonly string[];
@@ -90,21 +67,18 @@ export function daemonCodexMcpLauncher(shell?: ExecutionHostShellCommand): {
 
 export interface DaemonExecutionHostPortOptions {
   readonly services: PlatformExecutionProcessServices;
-  /** Working directory for hosts, fully qualified. */
   readonly cwd: string;
   readonly environment: () => Readonly<Record<string, string | undefined>>;
   readonly diagnostics?: (
     stream: 'stdout' | 'stderr',
     bytes: Uint8Array,
   ) => void;
-  /** Relaunches this daemon by default; a test supplies its own shell runner. */
   readonly shell?: ExecutionHostShellCommand;
 }
 
 const AMBIENT_GITHUB_TOKEN_KEYS = new Set(['GITHUB_TOKEN', 'GH_TOKEN']);
 const VALID_AMBIENT_GITHUB_TOKEN = /^[\x21-\x7e]{1,4096}$/;
 
-/** Strips GITHUB_TOKEN and GH_TOKEN (case-insensitively) from a child env. */
 export function stripAmbientGitHubTokens(
   environment: Readonly<Record<string, string | undefined>>,
 ): Readonly<Record<string, string | undefined>> {
@@ -116,11 +90,6 @@ export function stripAmbientGitHubTokens(
   return sanitized;
 }
 
-/**
- * Extracts validated GITHUB_TOKEN / GH_TOKEN from `env` and deletes every case
- * variant in place (CAN-9911 M8) so daemon scripts, hooks, Git commands, and
- * execution hosts never inherit ambient GitHub credentials.
- */
 export function consumeAmbientGitHubTokens(
   env: Record<string, string | undefined>,
 ): Readonly<{ GITHUB_TOKEN?: string; GH_TOKEN?: string }> {
@@ -147,12 +116,6 @@ export function consumeAmbientGitHubTokens(
   return Object.freeze(captured);
 }
 
-/**
- * The daemon's execution host port: each host is this executable relaunched
- * in its entry mode, in its own owned process tree, under the budget its
- * launch names. Launches without a budget are refused. The composition calls
- * its `shutdown` before stopping the services, so hosts close their writers.
- */
 export function createDaemonExecutionHostPort(
   options: DaemonExecutionHostPortOptions,
 ): OwnedExecutionHostPort {
@@ -165,10 +128,6 @@ export function createDaemonExecutionHostPort(
   });
 }
 
-/**
- * The bundled pipeline definitions `build:core-daemon` stages beside the
- * executable (CAN-5092); a source run reads the host build's copy.
- */
 export function daemonBundledPipelinesDir(): string {
   return isSea()
     ? join(dirname(process.execPath), ...DAEMON_BUNDLED_PIPELINES_DIRECTORY)
@@ -178,6 +137,10 @@ export function daemonBundledPipelinesDir(): string {
         'dist/core-daemon',
         ...DAEMON_BUNDLED_PIPELINES_DIRECTORY,
       );
+}
+
+export function daemonBundledActionsDir(): string {
+  return join(dirname(daemonBundledPipelinesDir()), 'actions');
 }
 
 const POSIX_AGENT_KEYS = new Set([
@@ -216,10 +179,8 @@ const agentEnvironment = Symbol('agent environment');
 type AgentHostEnvironment = Readonly<Record<string, string>> & {
   readonly [agentEnvironment]: PlatformOperatingSystem;
 };
-// A copied symbol (or a type assertion) is not proof of filter provenance.
 const filtered = new WeakSet<AgentHostEnvironment>();
 
-/** This account's login name, or undefined when the OS can't say. */
 function accountName(): string | undefined {
   try {
     return userInfo().username || undefined;
@@ -245,11 +206,6 @@ export function agentHostEnvironment(
     } else if (!POSIX_AGENT_KEYS.has(name)) continue;
     if (value !== undefined) values[name] = value;
   }
-  // The daemon is launched without the account's names, which a GUI app
-  // inherits. On macOS, Claude Code finds its Keychain sign-in through
-  // $USER: without it a signed-in person's Claude runs answer "Not logged
-  // in". Named as git-read's probes are (`git-read/selection.ts`). Only a
-  // missing name is filled in; one the daemon inherited is kept.
   if (os === 'darwin' && (!values.USER || !values.LOGNAME)) {
     const account = accountName();
     if (account) {
@@ -262,15 +218,25 @@ export function agentHostEnvironment(
   return { ok: true, env };
 }
 
-/** One agent host launch: its filtered env and its diagnostic name. */
 export interface DaemonAgentHostLaunchRequest {
   readonly serviceName: string;
   readonly env: AgentHostEnvironment;
+  readonly processes?: AgentHostProcesses;
 }
 
 export interface DaemonAgentHostPort {
+  readonly resolveCwd?: Parameters<
+    typeof launchInProcessDaemonAgentHost
+  >[0]['resolveCwd'];
   launch(request: DaemonAgentHostLaunchRequest): ExecutionHostProcess;
   shutdown(): Promise<void>;
+  readonly backgroundWork?: {
+    held(): boolean;
+    subscribe(listener: () => void): () => void;
+  };
+  readonly codexAccountModels?: (
+    signal?: AbortSignal,
+  ) => Promise<ReadonlySet<string> | null>;
 }
 
 export class UnfilteredAgentEnvironmentError extends Error {
@@ -279,10 +245,6 @@ export class UnfilteredAgentEnvironmentError extends Error {
   }
 }
 
-/**
- * Throws unless `env` is one {@link agentHostEnvironment} returned for `os`:
- * a copy, a forged brand or another platform's env is refused.
- */
 export function assertAgentHostEnvironment(
   env: AgentHostEnvironment,
   os: PlatformOperatingSystem,
@@ -296,13 +258,8 @@ export type { DaemonAgentHostTestComposition } from './agent-host-in-process';
 declare const __CANOPY_COMPILED_RUNTIME__: boolean | undefined;
 
 let testComposition: DaemonAgentHostTestComposition | undefined;
-/** Every in-process agent host not yet exited, across ports. */
 const liveHosts = new Set<InProcessAgentHost>();
 
-/**
- * Installs a test composition for the agent hosts launched after it, until
- * `restore`. `live` counts the in-process agent hosts that have not exited.
- */
 export function installDaemonAgentHostTestComposition(
   composition: DaemonAgentHostTestComposition,
 ): { live(): number; restore(): void } {
@@ -320,14 +277,6 @@ export function installDaemonAgentHostTestComposition(
   };
 }
 
-/**
- * An agent host served inside the daemon, as an execution host process: it
- * starts on a later turn (`spawn`), and messages posted before then wait for
- * it. `kill` before `spawn` stops nothing, as for a process host; the caller
- * kills again from `spawn`, and a host killed there never receives what was
- * queued. Once started, `kill` disconnects its channel: the host stops its
- * runs, its Codex runtime and its CLIs, then `exit` follows.
- */
 class InProcessAgentHost extends ReportedExecutionHost {
   private launcher: InProcessExecutionHostLauncher | null = null;
   private readonly queued: unknown[] = [];
@@ -380,39 +329,46 @@ class InProcessAgentHost extends ReportedExecutionHost {
     if (this.killed) return true;
     this.killed = true;
     this.queued.length = 0;
-    // Still being set up on this turn: it reports its exit itself.
     this.launcher?.disconnect();
     return true;
   }
 }
 
-/**
- * The daemon's agent host port (CAN-9909 8a-H): each host is served inside
- * the daemon, never as a separate process, on an in-process channel. The
- * launch must carry an env {@link agentHostEnvironment} filtered for this
- * platform; the host builds every provider child's env from it. `cwd` is the
- * daemon's data root, which the host's Codex runtime keeps its capability
- * store under. `services` and `shell` are not used: nothing is launched.
- * `shutdown` stops every host still running and waits for its exit.
- */
 export function createDaemonAgentHostPort(
   options: Omit<DaemonExecutionHostPortOptions, 'environment'> & {
     readonly os: PlatformOperatingSystem;
-    /** The daemon's resolved secure data root, for the hosts' Codex denies. */
     readonly secureDataRoot?: string;
-    /** How turns resolve their worker root; absent, no turn harness. */
     readonly resolveCwd?: Parameters<
       typeof launchInProcessDaemonAgentHost
     >[0]['resolveCwd'];
-    /** Whose login the helpers run on; missing, they are held to `daemon`'s. */
     readonly agentCustody?: CanopyAgentCustodyMode;
-    /** What Claude turns need; absent, no Claude turn harness. */
     readonly claude?: DaemonClaudeTurnInputs;
+    readonly codexHistory?: Parameters<
+      typeof launchInProcessDaemonAgentHost
+    >[0]['codexHistory'];
+    readonly claudePlugins?: DaemonClaudePluginInputs;
+    readonly continuations?: Parameters<
+      typeof launchInProcessDaemonAgentHost
+    >[0]['continuations'];
+    readonly codex?: DaemonCodexTurnInputs;
+    readonly children?: DaemonDelegatedChildInputs;
+    readonly toolReloads?: Parameters<
+      typeof launchInProcessDaemonAgentHost
+    >[0]['toolReloads'];
+    readonly providers?: DaemonProviderTurnInputs;
   },
 ): DaemonAgentHostPort {
   const hosts = new Set<InProcessAgentHost>();
   return {
-    launch({ env }) {
+    codexAccountModels: readDaemonCodexAccountModels,
+    ...(options.resolveCwd && {
+      resolveCwd: options.resolveCwd,
+      backgroundWork: {
+        held: hasDaemonChatCodexBackgroundWork,
+        subscribe: subscribeDaemonChatCodexBackgroundWork,
+      },
+    }),
+    launch({ env, processes }) {
       assertAgentHostEnvironment(env, options.os);
       const environment: Record<string, string> = { ...env };
       const composition = testComposition;
@@ -427,6 +383,18 @@ export function createDaemonAgentHostPort(
           ...(options.resolveCwd && { resolveCwd: options.resolveCwd }),
           ...(options.agentCustody && { agentCustody: options.agentCustody }),
           ...(options.claude && { claude: options.claude }),
+          ...(processes && { processes }),
+          ...(options.codexHistory && { codexHistory: options.codexHistory }),
+          ...(options.codex && { codex: options.codex }),
+          ...(options.children && { children: options.children }),
+          ...(options.providers && { providers: options.providers }),
+          ...(options.claudePlugins && {
+            claudePlugins: options.claudePlugins,
+          }),
+          ...(options.continuations && {
+            continuations: options.continuations,
+          }),
+          ...(options.toolReloads && { toolReloads: options.toolReloads }),
           ...(composition && { composition }),
         }),
       );

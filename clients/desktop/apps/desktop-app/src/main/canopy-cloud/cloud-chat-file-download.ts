@@ -19,19 +19,6 @@ import {
 } from './cloud-chat-attachments';
 import type { WebCoreBindingOptions } from './web-core-connection';
 
-/**
- * Saving a cloud chat's file from Electron main (CAN-6587, from CAN-6175 R8d).
- *
- * The renderer names a cloud chat (its `web-core:` key) and one of its files:
- * an attachment or a deliverable of that chat, or a shared file of its
- * project. Main asks the user where to save it and writes the bytes there and
- * nowhere else, once it holds them all. It reads them with
- * `worker.artifact.download.read` on its own web core connection, as the
- * signed-in account, scoped to that chat or project, so the web core refuses
- * another account's file and another chat's. The renderer never names a path
- * and never sees a credential.
- */
-
 const DOWNLOAD_TIMEOUT_MS = 120_000;
 
 const targetSchema = z.strictObject({
@@ -48,32 +35,23 @@ const fileSchema = z.strictObject({
   filename: z.string().min(1).max(1024),
 });
 
-/** Reads one range of a file, or throws its protocol error. */
 export type CloudChatFileReader = (
   params: WorkerArtifactDownloadReadParams,
 ) => Promise<unknown>;
 
 export interface CloudChatFileDownloadOptions {
-  /** `canopyDesktopCloudChats`, evaluated in main. */
   readonly isEnabled: () => boolean;
-  /**
-   * Asks the user where to save a file, suggesting `filename`; answers the
-   * absolute path they chose, or null when they cancelled.
-   */
   readonly choosePath: (filename: string) => Promise<string | null>;
-  /** Runs `read` for each range on one connection, held for the download. */
   readonly withReader: <T>(
     read: (reader: CloudChatFileReader) => Promise<T>,
   ) => Promise<T>;
 }
 
-/** A name the save dialog may suggest: the last segment, never a path. */
 export function suggestedFilename(filename: string): string {
   const name = path.posix.basename(filename.split('\\').join('/')).trim();
   return name === '' || name === '.' || name === '..' ? 'download' : name;
 }
 
-/** The renderer-facing reason for a failed read. */
 function readFailure(
   error: unknown,
 ): Exclude<CloudChatFileDownloadResult, { ok: true }>['reason'] {
@@ -101,12 +79,6 @@ const invalidRange = (): CanopyClientError =>
     retry: { kind: 'never' },
   });
 
-/**
- * One download per call: validate the target, ask for a path, read the whole
- * file (at most 100 MiB) range by range, and only then write it to that path.
- * A failed read never touches the path, so a file the user chose to replace
- * survives it.
- */
 export function createCloudChatFileDownload(
   options: CloudChatFileDownloadOptions,
 ): (target: unknown, file: unknown) => Promise<CloudChatFileDownloadResult> {
@@ -139,8 +111,6 @@ export function createCloudChatFileDownload(
         while (offset !== null) {
           const value = await read({
             artifactId: `${parsed.data.kind}:${parsed.data.id}`,
-            // A chat's attachments and deliverables are its own; a shared
-            // file is its project's.
             scope:
               parsed.data.kind === 'workspace-file'
                 ? { workspaceId: parsedTarget.data.workspaceId }
@@ -160,8 +130,6 @@ export function createCloudChatFileDownload(
           const bytes = Buffer.from(range.data.data, 'base64');
           const end = offset + bytes.byteLength;
           const next = range.data.nextOffset;
-          // Each range continues the file and stays inside it; the last one
-          // ends it.
           if (
             end > sizeBytes ||
             (next === null
@@ -186,7 +154,6 @@ export function createCloudChatFileDownload(
   };
 }
 
-/** Reads ranges on a connection of its own, held for one download. */
 export function createWebCoreFileReader(
   binding: WebCoreBindingOptions,
   clientVersion: string,
@@ -200,7 +167,6 @@ export function createWebCoreFileReader(
         label: 'Desktop cloud chat download',
         definitions: {
           queries: WORKER_ARTIFACT_QUERY_DEFINITIONS,
-          // The lease the connection holds for the download.
           instructions: CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
         },
         signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),

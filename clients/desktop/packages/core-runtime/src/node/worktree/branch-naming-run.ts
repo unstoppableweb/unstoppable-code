@@ -30,19 +30,6 @@ import { isValidId } from '../identifiers';
 import { W5_SHARED_CONTAINER_VIEWER_WORKSPACE_ID } from '../w5/workspace-metadata/daemon-binding';
 import type { StructuredHelperService } from '../agent/helpers';
 
-/*
- * `core.worktree.branchNaming.run` (CAN-9912 L6): runs automatic task branch
- * naming (`worktree:schedule-task-branch-naming`) on core-daemon.
- *
- * Restricted to the launching desktop's proven peer. Deduplicates concurrent
- * runs per `(workspaceId, worktreeId)`, checks whether target checkouts still
- * carry the default worktree branch, reuses a sibling branch in multi-repo
- * worktrees when unambiguous, otherwise generates a branch name via the daemon
- * structured helper host (`branch_naming`), resolves local/remote collisions
- * with numeric and UUID suffixes, renames the checkout(s), and records the
- * updated branch name in W5.
- */
-
 export const CORE_WORKTREE_BRANCH_NAMING_OPERATIONS: readonly string[] = [
   'core.worktree.branchNaming.run',
 ];
@@ -67,7 +54,6 @@ const POLICY_REFUSED_MESSAGE =
   'Branch naming was skipped: this model is blocked by your organization policy.';
 
 export interface BranchNamingRepoCheckout {
-  /** Repository identifier (`undefined` for single-repo worktrees). */
   readonly repoId?: string;
   readonly repoPath: string;
 }
@@ -101,48 +87,34 @@ export interface BranchNamingRenameRequest {
 export type BranchNamingRenameOutcome = 'renamed' | 'head_changed';
 
 export interface CoreWorktreeBranchNamingHost {
-  /** Reads worktree metadata and checkout paths for the target worktree. */
   resolveWorktree(
     workspaceId: string,
     worktreeId: string,
     signal: AbortSignal,
   ): Promise<BranchNamingWorktreeContext | null>;
-  /** Reads branch-naming preference defaults from daemon preferences. */
   readPreferences(
     signal: AbortSignal,
   ): Promise<BranchNamingPreferencesSnapshot>;
-  /** Reads the authenticated GitHub CLI username when prefix mode is `'github'`. */
   readGitHubUsername(signal: AbortSignal): Promise<string | null>;
-  /** Reads the current branch name of a checkout (`''` if detached/unreadable). */
   readCurrentBranch(repoPath: string, signal: AbortSignal): Promise<string>;
-  /** Validates a candidate branch name with `git check-ref-format --branch`. */
   validateBranchName(
     repoPath: string,
     branchName: string,
     signal: AbortSignal,
   ): Promise<boolean>;
-  /** Checks whether a branch name is locally available (no exact/namespace conflict). */
   isLocalBranchAvailable(
     repoPath: string,
     branchName: string,
     signal: AbortSignal,
   ): Promise<boolean>;
-  /** Checks whether `origin/<branchName>`, a remote namespace, or remote PR history conflicts. */
   hasRemoteConflict(
     repoPath: string,
     branchName: string,
     signal: AbortSignal,
   ): Promise<boolean>;
-  /**
-   * Renames the checkout's branch under guarded W5 admission and mutation-fence
-   * protection, requiring `expectedBranch` right before Git runs and durably
-   * recording the updated W5 branch metadata on success. Returns `'head_changed'`
-   * when the checkout switched away from `expectedBranch` before mutation.
-   */
   renameBranch(
     request: BranchNamingRenameRequest,
   ): Promise<BranchNamingRenameOutcome>;
-  /** Optional post-rename hook for isolated tests; production records inside `renameBranch`. */
   recordBranchRename?(args: {
     readonly workspaceId: string;
     readonly worktreeId: string;
@@ -150,11 +122,8 @@ export interface CoreWorktreeBranchNamingHost {
     readonly renamedRepoIds: readonly string[] | undefined;
     readonly signal: AbortSignal;
   }): Promise<void>;
-  /** Returns the daemon's structured helper service, or `undefined` if unavailable. */
   helperService(): StructuredHelperService | undefined;
-  /** The daemon's canonical data root used as the isolated helper cwd. */
   readonly dataRoot: string;
-  /** Optional timeout override for tests. */
   readonly timeoutMs?: number;
 }
 
@@ -398,7 +367,6 @@ async function renameCheckoutsWithRetry(options: {
     if (candidate === undefined || pending.length === 0) break;
     if (options.signal.aborted) throw canopyCancelledError();
 
-    // Re-check local and remote availability on every suffix retry candidate.
     if (index > 0) {
       const available = await isCandidateAvailableAcrossRepos(
         options.host,
@@ -440,13 +408,8 @@ async function renameCheckoutsWithRetry(options: {
         continue;
       }
       if (result.value === 'head_changed') {
-        // Checkout switched away from the captured default branch while naming
-        // ran; skip it without retrying or mutating the user's selected branch.
         continue;
       }
-      // Verify the exact resulting branch matches the requested candidate.
-      // Use a fresh bounded signal so a cancellation arriving after Git started
-      // still reads the post-rename branch truth instead of triggering retries.
       const actualBranch = await options.host
         .readCurrentBranch(item.checkout.repoPath, AbortSignal.timeout(5_000))
         .catch(() => '');
@@ -493,7 +456,6 @@ async function renameCheckoutsWithRetry(options: {
   });
 }
 
-/** Core logic for `core.worktree.branchNaming.run`. */
 export async function runWorktreeBranchNaming(
   host: CoreWorktreeBranchNamingHost,
   inFlight: Set<string>,
@@ -566,8 +528,6 @@ export async function runWorktreeBranchNaming(
       return { status: 'skipped' };
     }
 
-    // In multi-repo worktrees, if non-matching sibling checkouts share a single
-    // non-default branch name, reuse it without invoking a helper model.
     let reusableSharedBranch: string | null = null;
     if (worktree.multiRepo) {
       const siblingBranches = new Set<string>();
@@ -766,7 +726,6 @@ export async function runWorktreeBranchNaming(
   }
 }
 
-/** `core.worktree.branchNaming.run` module for the launching desktop's proven peer. */
 export function createCoreWorktreeBranchNamingModule(
   host: CoreWorktreeBranchNamingHost,
 ): RuntimeModule {

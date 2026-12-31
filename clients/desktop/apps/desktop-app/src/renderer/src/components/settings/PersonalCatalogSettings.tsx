@@ -18,7 +18,6 @@ const TOGGLE_ID = 'personal-catalog-toggle';
 const TITLE = 'Show my Personal projects on the web';
 const DISCLOSURE =
   'Project ID, scrubbed name, kind, repository layout, local location, repository host, repository owner, repository name, repository folder names and list IDs, which repositories this device has, device ID, installation generation, local project ID, and a request to restore the list when you turn sharing on again.';
-/** Sign-in is this computer's cloud sign-in, on the Account page. */
 const SIGN_IN_NEEDED = 'Log in to sync your project list.';
 const NOTICES = {
   collision:
@@ -37,11 +36,6 @@ const REMOVE_LIST_ON_WEB =
 const REMOVE_LIST_ABOVE =
   'Turning this off stops updates. Remove the saved list in the Public profile card above.';
 
-/**
- * Where the row's saved list can be removed. On Public profile the shared
- * card above holds the removal, but only while signed in: signed out, that
- * page shows the sign-in instead, so the row points at the web.
- */
 function removeListDescription(
   placement: PersonalCatalogPlacement,
   signedIn: boolean,
@@ -53,39 +47,13 @@ function removeListDescription(
 
 interface PersonalCatalogRowsProps {
   placement: PersonalCatalogPlacement;
-  /** Places the switch row, with its payload disclosure, on the mounting page. */
   renderFrame: (row: JSX.Element) => JSX.Element;
-  /**
-   * A failure of the mounting page that belongs to this row, such as the
-   * list not being removed from the web. It takes the row's subtitle.
-   */
   failure?: SettingsRowFailure | null;
-  /**
-   * The row's name and state line where the mounting page words them
-   * itself (Public profile's "Personal projects"). Defaults to this
-   * section's own copy.
-   */
   label?: string;
   description?: (on: boolean) => string;
-  /**
-   * Called once turning the switch off saved, so the page can also remove
-   * the list from the web (Public profile: off removes them).
-   */
   onTurnedOff?: () => void;
 }
 
-/**
- * The personal-catalog choice: a standard switch row with the payload
- * disclosure one click away. Whatever the row has to say about its state
- * (sign in first, the list was removed or could not sync, the choice did not
- * save) is its one subtitle line, never a banner over it: a failure first,
- * then the sign-in, then the catalog's own notice, and the usual description
- * when there is none. The mounting page places the row through
- * `renderFrame`: Settings → Privacy, or the hosted Public profile page's
- * device card. Only one of those mounts it at a time, so the App
- * Advisor slice is reported once. Hidden (nothing at all) while the
- * host has no organization projects or preferences are still loading.
- */
 export function PersonalCatalogRows({
   placement,
   renderFrame,
@@ -99,8 +67,6 @@ export function PersonalCatalogRows({
   const [prefs, setPrefs] = useState<PreferencesData | null>(null);
   const [pending, setPending] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
-  // A read that failed, until a later read (the one made when Settings shows
-  // this page again, say) succeeds.
   const [readFailed, setReadFailed] = useState(false);
   const error = saveFailed || readFailed;
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -148,7 +114,6 @@ export function PersonalCatalogRows({
     try {
       await window.api.savePreferences({
         personalWorkspaceCatalogSync: on ? 'private' : 'off',
-        // No longer read; kept so persisted preferences keep their shape.
         personalCatalogOfferSeen: true,
         personalCatalogNotice: null,
       });
@@ -168,7 +133,6 @@ export function PersonalCatalogRows({
         testId: 'personal-catalog-save-error',
       }
     : hostFailure;
-  // One line: what stands in the way first, then the usual description.
   let subtitle: ReactNode;
   if (failure !== null) {
     subtitle = <SettingsRowFailureText failure={failure} />;
@@ -206,7 +170,6 @@ export function PersonalCatalogRows({
           {failure === null ? null : (
             <SettingsRowFailureActions failure={failure} />
           )}
-          {/* Beside the switch, like a row's other actions. */}
           <Button
             size="compact"
             variant="secondary"
@@ -272,11 +235,6 @@ function renderPrivacyFrame(row: JSX.Element): JSX.Element {
   );
 }
 
-/**
- * Settings → Privacy → "Personal projects on the web". A section of the
- * Privacy page: it returns the section itself, with its own group, and
- * nothing at all while hidden.
- */
 export function PersonalCatalogSettings(): JSX.Element | null {
   return (
     <PersonalCatalogRows placement="privacy" renderFrame={renderPrivacyFrame} />

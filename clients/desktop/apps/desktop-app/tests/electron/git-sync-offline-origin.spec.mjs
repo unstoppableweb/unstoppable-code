@@ -28,11 +28,6 @@ const GIT_IDENTITY = [
 const git = (args) =>
   execFileSync('git', args, { encoding: 'utf8', stdio: 'pipe' }).trim();
 
-/**
- * A seeded worktree tracking a file-path origin. `prepare` runs while the
- * origin is still online; the origin then goes offline, so every fetch, pull
- * and push the app runs fails.
- */
 function seedOfflineOrigin(userDataDir, prepare) {
   const seed = seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
   const workspace = seed.workspaces.find((entry) => entry.id === WORKSPACE_ID);
@@ -48,11 +43,6 @@ function seedOfflineOrigin(userDataDir, prepare) {
   return { branch, worktreePath };
 }
 
-/**
- * Installs the spec's `github:get-repo-slug` and `preferences:load` invoke
- * overrides in the Electron shell process via `ipcMain._invokeHandlers`.
- * Returns an idempotent `restore()` that removes both overrides cleanly.
- */
 async function installGitSyncInvokeOverrides(electronApp) {
   const token = `git-sync-override-${nextOverrideInstallId}`;
   nextOverrideInstallId += 1;
@@ -75,9 +65,7 @@ async function installGitSyncInvokeOverrides(electronApp) {
           for (let i = restores.length - 1; i >= 0; i -= 1) {
             try {
               restores[i]();
-            } catch {
-              // Best-effort rollback of already-installed overrides.
-            }
+            } catch {}
           }
         };
 
@@ -99,14 +87,12 @@ async function installGitSyncInvokeOverrides(electronApp) {
               }
             };
           };
-          // Deterministic GitHub metadata, rather than treating any origin as GitHub.
           restores.push(
             replaceLegacy('github:get-repo-slug', () => ({
               owner: 'acme',
               repo: 'app',
             })),
           );
-          // Commit straight away, without the commit-message review step.
           const load = ipcMain._invokeHandlers.get('preferences:load');
           if (typeof load !== 'function') {
             throw new Error("Missing ipcMain handler for 'preferences:load'");
@@ -206,10 +192,6 @@ async function teardownWorktree(
   }
 }
 
-/**
- * Launches with a logging Git shim and opens Activity in the worktree.
- * An open PR keeps live PR polling from replacing the branch-sync action.
- */
 async function openWorktree({ userDataDir, branch, commandLogPath }) {
   const shimPath = writeLoggingGitShim({
     userDataDir,
@@ -236,9 +218,7 @@ async function openWorktree({ userDataDir, branch, commandLogPath }) {
       await teardownWorktree(electronApp, userDataDir, restoreOverrides, {
         suppressRestoreError: true,
       });
-    } catch {
-      // Preserve the original setup error.
-    }
+    } catch {}
     throw error;
   }
 }
@@ -249,7 +229,6 @@ async function finishOpenWorktree(electronApp, { userDataDir, branch }) {
   await app.waitForShell({ timeout: 30_000 });
   await app.openMainPage();
   await app.selectWorktree(WORKTREE_NAME);
-  // PR status is keyed by the worktree's ID, its row UUID.
   const { id: worktreeId } = seededWorktreeIdentity(
     userDataDir,
     WORKSPACE_ID,
@@ -292,7 +271,6 @@ function loggedCommands(commandLogPath) {
   return readFileSync(commandLogPath, 'utf8').split('\n');
 }
 
-/** Logged argv whose Git subcommand, after any `-c`/`-C` options, is one of `names`. */
 function subcommands(commands, names) {
   const pattern = new RegExp(
     `^(?:-[cC] \\S+ )*(?:${names.join('|')})(?:\\s|$)`,
@@ -300,20 +278,12 @@ function subcommands(commands, names) {
   return commands.filter((command) => pattern.test(command));
 }
 
-/**
- * CAN-4108 PR0: Pull's preflight fetch must surface its failure. The worktree
- * is behind its origin, so Actions offers Pull, and then the origin goes
- * offline. Before the fix the failed fetch was swallowed and Pull went on from
- * the stale origin/* refs (pulling, or reporting nothing to pull); now the
- * repository fails on the fetch and nothing is pulled from stale refs.
- */
 test('Pull with an offline origin reports the failed fetch and pulls nothing', async () => {
   const userDataDir = mkdtempSync(
     path.join(os.tmpdir(), 'canopy-pull-offline-origin-'),
   );
   const commandLogPath = path.join(userDataDir, 'git-commands.log');
   writeFileSync(commandLogPath, '');
-  // An origin one commit ahead, already fetched: the stats show Pull.
   const { branch, worktreePath } = seedOfflineOrigin(
     userDataDir,
     ({ origin, branch: tracked, worktreePath: checkout }) => {
@@ -369,11 +339,6 @@ test('Pull with an offline origin reports the failed fetch and pulls nothing', a
   }
 });
 
-/**
- * CAN-4108 PR0: Commit & push fetches before committing. With the origin
- * offline the swallowed fetch let the commit land and only the push failed;
- * now the repository fails on the fetch and the changes stay uncommitted.
- */
 test('Commit & push with an offline origin fails before committing', async () => {
   const userDataDir = mkdtempSync(
     path.join(os.tmpdir(), 'canopy-commit-push-offline-origin-'),

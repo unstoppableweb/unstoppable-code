@@ -17,15 +17,8 @@ import {
   type BotWorkUpdate,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * The rules of a Bot's work record, as pure functions over the record: the
- * store runs one of these under its lock and writes what it returns. Every
- * rule about items lives here; nothing here reads a clock or a file.
- */
-
 const MINUTE_MS = 60_000;
 
-/** The local calendar day of `now`, as `YYYY-MM-DD`. */
 export function localBotWorkDate(now: Date): string {
   const month = String(now.getMonth() + 1).padStart(2, '0');
   const day = String(now.getDate()).padStart(2, '0');
@@ -50,7 +43,6 @@ export interface BotWorkIds {
   readonly suggestion: () => string;
 }
 
-/** Lowercase ULID-based IDs for items, updates and suggestions. */
 export function createBotWorkIds(now: () => Date): BotWorkIds {
   const next = createMemoryUlidFactory({ now: () => now().getTime() });
   return {
@@ -66,7 +58,6 @@ export type BotWorkApplyOutcome =
       readonly record: BotWorkFile;
       readonly item: BotWorkItem;
       readonly created: boolean;
-      /** False when the change left the record as it was. */
       readonly changed: boolean;
     }
   | {
@@ -82,7 +73,6 @@ function refuse(
   return { ok: false, reason, message };
 }
 
-/** Every text a change would store, for the secret screen. */
 function changeTexts(change: BotWorkChange): string[] {
   if (change.kind !== 'track') return [];
   const texts: (string | null | undefined)[] = [
@@ -103,7 +93,6 @@ function changeTexts(change: BotWorkChange): string[] {
   );
 }
 
-/** Whether any of `texts` holds a known secret signature. */
 export function holdsBotWorkSecret(texts: readonly string[]): boolean {
   return texts.some((value) => findSecretSpans(value).length > 0);
 }
@@ -112,7 +101,6 @@ function addMinutes(now: Date, minutes: number): string {
   return new Date(now.getTime() + minutes * MINUTE_MS).toISOString();
 }
 
-/** First update kept, then the newest, up to the cap. */
 function capUpdates(updates: readonly BotWorkUpdate[]): BotWorkUpdate[] {
   if (updates.length <= BOT_WORK_LIMITS.updates) return [...updates];
   const [first, ...rest] = updates;
@@ -131,10 +119,6 @@ function linkKey(link: BotWorkLink): string {
   }
 }
 
-/**
- * Adds `added` to `links`: a link already there takes its new label and
- * moves to the end, and only the newest links up to the cap are kept.
- */
 function mergeLinks(
   links: readonly BotWorkLink[],
   added: readonly BotWorkLink[],
@@ -149,7 +133,6 @@ function mergeLinks(
   return merged.slice(Math.max(0, merged.length - BOT_WORK_LIMITS.links));
 }
 
-/** Whether the person paused or stopped this item, which the Bot can't undo. */
 function heldByPerson(item: BotWorkItem): boolean {
   return (
     item.pausedBy === 'person' &&
@@ -157,11 +140,6 @@ function heldByPerson(item: BotWorkItem): boolean {
   );
 }
 
-/**
- * The next check after the Bot's change: what it asked for, else an hour for
- * active work with a finishing condition, else unchanged unless it cleared
- * it. Closed work has none.
- */
 function nextCheckAfterTrack(
   item: Pick<BotWorkItem, 'status' | 'doneWhen' | 'nextCheckAt'>,
   checkAgainInMinutes: number | null | undefined,
@@ -197,7 +175,6 @@ function closedAtFor(
   return now.toISOString();
 }
 
-/** Makes room for one more item: drops the oldest closed one when full. */
 function withRoomForOne(items: readonly BotWorkItem[]): BotWorkItem[] | null {
   if (items.length < BOT_WORK_LIMITS.items) return [...items];
   let oldest: BotWorkItem | null = null;
@@ -360,7 +337,7 @@ const PERSON_STATUS_TITLES: Readonly<
 
 function setStatus(
   record: BotWorkFile,
-  change: BotWorkSetStatusChange,
+  change: Extract<BotWorkChange, { kind: 'set_status' | 'question' }>,
   now: Date,
   ids: BotWorkIds,
 ): BotWorkApplyOutcome {
@@ -369,7 +346,21 @@ function setStatus(
     return refuse('item_not_found', 'There is no work item with that ID.');
   if (previous.revision !== change.expectedRevision)
     return refuse('revision_conflict', 'This item changed. Reload it.');
-  if (previous.status === change.status)
+  if (
+    change.kind === 'question' &&
+    previous.status !== (change.outcome === 'answered' ? 'needs_you' : 'active')
+  )
+    return refuse(
+      'not_allowed',
+      'This item cannot accept that question update.',
+    );
+  const status =
+    change.kind === 'set_status'
+      ? change.status
+      : change.outcome === 'answered'
+        ? 'active'
+        : 'paused';
+  if (previous.status === status)
     return {
       ok: true,
       record,
@@ -377,7 +368,6 @@ function setStatus(
       created: false,
       changed: false,
     };
-  const status = change.status;
   const nextCheckAt =
     status === 'active'
       ? previous.doneWhen !== null || previous.nextCheckAt !== null
@@ -389,7 +379,6 @@ function setStatus(
   const item: BotWorkItem = {
     ...previous,
     status,
-    // A pause or stop the person made wins over the Bot (see heldByPerson).
     pausedBy: status === 'paused' || status === 'stopped' ? 'person' : null,
     missedChecks: 0,
     nextCheckAt,
@@ -436,10 +425,6 @@ function deleteItem(
   };
 }
 
-/**
- * Applies one change to a Bot's record. The Bot only tracks; the person
- * only sets a status or deletes. A refusal leaves the record as it was.
- */
 export function applyBotWorkChange(
   record: BotWorkFile,
   request: { readonly actor: BotWorkActor; readonly change: BotWorkChange },
@@ -459,6 +444,7 @@ export function applyBotWorkChange(
       return change.itemId === undefined
         ? createItem(record, change, now, ids)
         : trackItem(record, { ...change, itemId: change.itemId }, now, ids);
+    case 'question':
     case 'set_status':
       if (actor !== 'person')
         return refuse(
@@ -473,7 +459,6 @@ export function applyBotWorkChange(
   }
 }
 
-/** Items by status filter, the most recently changed first. */
 export function filterBotWorkItems(
   items: readonly BotWorkItem[],
   status: 'open' | 'closed' | 'all',

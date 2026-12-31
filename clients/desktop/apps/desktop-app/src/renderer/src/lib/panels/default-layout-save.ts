@@ -1,8 +1,3 @@
-/**
- * Captures the worktree's current layout and persists it as the default
- * template for its surface (code worktrees vs cowork workspaces keep
- * independent defaults).
- */
 import type { SerializablePanelLayoutFile } from '@canopy/protocol';
 import {
   createNamedPanelLayouts,
@@ -25,7 +20,6 @@ export function namedLayoutsFor(worktreeKey: string): NamedPanelLayouts {
   );
 }
 
-// Both kinds of save use the same portable, worktree-independent template.
 export function captureLayoutTemplate(
   worktreeKey: string,
 ): SerializablePanelLayoutFile | null {
@@ -36,7 +30,6 @@ export function captureLayoutTemplate(
   if (file === null) {
     return null;
   }
-  // New tabs are never written (older builds reject the kind).
   const template = templatizeLayoutForDefault(withoutEphemeralPanels(file));
   return templateHasChatHost(template) ? template : null;
 }

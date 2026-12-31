@@ -1,6 +1,5 @@
 import type { CoreIntegrationCredentialValidateResult } from '@canopy/protocol/canopy-core';
 
-/** Production Linear GraphQL endpoint; never derived from caller input. */
 export const LINEAR_GRAPHQL_ENDPOINT = 'https://api.linear.app/graphql';
 
 const LINEAR_VIEWER_QUERY = 'query viewer { viewer { name displayName } }';
@@ -60,13 +59,10 @@ async function readBoundedBytes(
     if (onAbort) signal.removeEventListener('abort', onAbort);
     try {
       reader.releaseLock();
-    } catch {
-      // Pending read may still be unwinding after abort.
-    }
+    } catch {}
   }
 }
 
-/** Probes a candidate Linear API token against `viewer`; stores nothing. */
 export async function validateLinearApiToken(
   secret: string,
   options: {

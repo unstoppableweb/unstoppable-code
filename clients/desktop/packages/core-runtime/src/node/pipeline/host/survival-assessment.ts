@@ -13,7 +13,6 @@ type Blocker = WorkerPipelineSurvivalAssessment['blockers'][number]['code'];
 const EXPLANATIONS: Readonly<Record<Blocker, string>> = {
   policy:
     'Organization model policy could not be verified for running without the app.',
-  // Also a daemon gateway route that can't be admitted (CAN-10602).
   gateway:
     'The model uses an AI gateway that could not be confirmed for running without the app.',
   'account-proxy': 'The model uses the account proxy running in this app.',
@@ -113,15 +112,12 @@ const SETUP_EXPLANATIONS: Readonly<Record<WorkerPipelineSetupFailure, string>> =
       'The background service could not independently validate this workflow’s start-time setup.',
   };
 
-/** The setup failure an owner-bound launch without a granted assessment pauses with. */
 export function unadmittedPipelineSetupFailure(
   launch: Pick<
     WorkerPipelineHostLaunch,
     'nativeSetupFailure' | 'nativeStartSetup' | 'nativeRouteEvidence'
   >,
 ): WorkerPipelineSetupFailure | undefined {
-  // Without route evidence the app's route blockers explain the pause, and
-  // this service never validated the setup.
   return (
     launch.nativeSetupFailure ??
     (launch.nativeStartSetup && launch.nativeRouteEvidence
@@ -130,10 +126,6 @@ export function unadmittedPipelineSetupFailure(
   );
 }
 
-/**
- * A launch route as a V1 assessment records it: without the revision-2
- * `gateway` observation (CAN-10602), which the strict V1 route rejects.
- */
 export function assessedPipelineRoutes(
   routes: WorkerPipelineNativeRouteEvidence['routes'],
 ): WorkerPipelineSurvivalAssessment['routes'] {
@@ -144,7 +136,6 @@ export function assessedPipelineRoutes(
   });
 }
 
-/** A truthful persisted pause assessment, not an admission by negative inference. */
 export function pausedPipelineSurvivalAssessment(input: {
   readonly identity: PipelineOwnerRunIdentity;
   readonly evidence?: WorkerPipelineNativeRouteEvidence;

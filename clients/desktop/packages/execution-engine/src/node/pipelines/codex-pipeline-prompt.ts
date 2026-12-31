@@ -46,13 +46,6 @@ import type {
   PipelineAiCreditsRoutingOverride,
 } from '@canopy/execution-engine/node/pipelines/executor/types';
 
-/*
- * The Codex workflow step runner (CAN-5095 D19), shared by Electron main's
- * in-process runtime and the daemon's pipeline host. Each composition
- * supplies what Electron main used to call directly as ports.
- */
-
-/** A Codex step's Ledger tools (`PipelineLedgerCodexTools` in Electron main). */
 export interface CodexPipelineLedgerTools {
   readonly instructions: string;
   readonly specs: DynamicToolSpec[];
@@ -60,38 +53,27 @@ export interface CodexPipelineLedgerTools {
   dispose(): void;
 }
 
-/** What `resolvePlugins` returns that the runner reads. */
 export interface CodexPipelinePluginResolution {
   readonly warnings: readonly string[];
   readonly selectedCapabilityRoots: CodexSelectedCapabilityRoot[];
   readonly codexMcpServers: CodexConfig;
 }
 
-/** The run's Codex app-server environment (`resolveCodexRuntimeEnvironmentProfile`). */
 export interface CodexPipelineEnvironmentProfile {
   readonly environment: Readonly<Record<string, string>>;
   readonly logicalWorkspaceEnvironmentId: string;
   readonly secretVersionFingerprint?: string;
 }
 
-/** Where a composition's Codex workflow steps get what Electron main used to supply directly. */
 export interface CodexPipelinePromptPorts {
-  /** The composition's own Codex runtime; read once per step. */
   runtime(): CodexRuntimeService;
-  /** Absent where plugin selections and package overlays cannot resolve. */
   readonly resolvePlugins?: (
     request: CodexPromptRunnerRequest,
     routeSessionId: string,
     runtime: CodexRuntimeService,
   ) => Promise<CodexPipelinePluginResolution>;
-  /** MCP HTTP proxy authority ids for the resolved servers. */
   mcpCapabilityAuthorityIds(servers: CodexConfig): string[];
-  /**
-   * The ids fingerprint v1 named the same servers by, where they differ
-   * (CAN-6168); absent when they don't.
-   */
   legacyMcpCapabilityAuthorityIds?(servers: CodexConfig): string[];
-  /** Routing for a step that carries no harness invocation. */
   resolveRouting(
     model: string,
     routeSessionId: string,
@@ -104,7 +86,6 @@ export interface CodexPipelinePromptPorts {
     attemptKey: string | undefined,
     cwd: string,
   ): Promise<CodexPipelineLedgerTools | undefined>;
-  /** After the step: the MCP proxy and broker routes of its route session. */
   releaseSession(routeSessionId: string): Promise<void>;
 }
 
@@ -253,10 +234,7 @@ export async function runCodexPipelinePromptWith(
     transcript.push(line);
     try {
       request.onTranscriptLine?.(line);
-    } catch {
-      // Live forwarding is best-effort; the resolved transcript stays
-      // authoritative, and a listener failure must not fail the turn.
-    }
+    } catch {}
   };
   const routeSessionId = `pipeline:${request.executionId}:${request.jobId}${request.childId ? `:${request.childId}` : ''}:${request.stepId}:${request.attempt}`;
   let handle:
@@ -314,8 +292,6 @@ export async function runCodexPipelinePromptWith(
       : request.model
         ? await ports.resolveRouting(request.model, routeSessionId, request)
         : null;
-    // The account proxy brings its own provider route but bills a proxy
-    // account, so a proxy-routed step is not an AI Credits step.
     aiCreditsRouted =
       request.harnessInvocation?.aiCreditsRouted ??
       (aiCredits !== null && !aiCredits.accountProxyRouted);
@@ -341,9 +317,6 @@ export async function runCodexPipelinePromptWith(
         : {}),
       ...(mockOverride ? { mockProviderId: 'canopy-e2e' } : {}),
     };
-    // Global Instructions (Instructions settings), pipelines section: resolved from
-    // the step environment and carried as developer instructions so the block
-    // reaches the thread as a system-prompt addition.
     const globalInstructionsBlock = request.resumeSessionId
       ? ''
       : buildPipelineGlobalInstructionsBlock(
@@ -353,12 +326,6 @@ export async function runCodexPipelinePromptWith(
           ),
           { harness: failureProvider, model: request.model ?? '' },
         );
-    // The step's Ledger tools. Dynamic tools are fixed when a thread starts:
-    // a new thread gets them with the Ledger block, and a resumed thread
-    // keeps whatever it started with, which this attempt's binding serves.
-    // The capability snapshot leaves them out, so a resume matches its
-    // thread's lease whether or not the thread started with them. Their
-    // calls pass an approval session that ends with the step.
     ledgerCodex = await ports.openLedgerTools(
       request.ledgerAttemptKey,
       request.cwd,
@@ -381,10 +348,6 @@ export async function runCodexPipelinePromptWith(
       ...(Object.keys(mcpServers).length > 0
         ? { mcp_servers: mcpServers }
         : {}),
-      // Merged last so no override spread can drop the native-memory
-      // suppression applied while local memory is enabled (CAN-1969). The
-      // preference reaches pipeline steps through the branded
-      // `PREF_LOCAL_MEMORY_ENABLED` execution environment variable.
       ...codexNativeMemoryThreadConfig(
         localMemoryEnabledFromEnv(request.environment),
       ),
@@ -439,22 +402,10 @@ export async function runCodexPipelinePromptWith(
       request.schema,
     );
     let lastError: Error | undefined;
-    // ONE deadline for the whole step. Handing every structured-output
-    // retry the full `totalTimeoutMs` again let a step declaring
-    // `timeout_minutes: N` spend ~3N minutes in turns before failing. The
-    // Cursor runner enforces the same single deadline, so the declared
-    // timeout means the same thing on both providers.
     const deadline = Date.now() + request.totalTimeoutMs;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       const remainingTimeoutMs = deadline - Date.now();
       if (remainingTimeoutMs <= 0) {
-        // Report the timeout, not the previous attempt's schema-validation
-        // error. Preferring `lastError` explained a step that genuinely
-        // exhausted its wall clock as a content problem, and gave the same
-        // declared `timeout_minutes` two different user-facing explanations on
-        // Codex and Cursor. The last error is
-        // still visible in the step's own attempt logs, so nothing is lost by
-        // reporting the reason the step actually ended.
         throw new Error(stepTimedOutMessage(request.totalTimeoutMs));
       }
       const outcome = await handle.runTurn({
@@ -516,11 +467,6 @@ export async function runCodexPipelinePromptWith(
         if (outcome.status !== 'completed') {
           throw codexTurnOutcomeError(outcome, 'Codex workflow turn failed');
         }
-        // The shared safe parser, not `JSON.parse`: V8's message quotes the
-        // text it choked on, and that excerpt reached the retry prompt and the
-        // reported failure. `SyntaxError` is preserved so
-        // `isRetryableCodexStructuredOutputError` still retries malformed
-        // structured output.
         const structured = request.schema
           ? parseStructuredResponseText(outcome.finalText)
           : undefined;
@@ -563,10 +509,6 @@ export async function runCodexPipelinePromptWith(
         events: transcriptEvents,
         error,
       }) ??
-      // The local app-server transport failed (unanswered thread setup, a
-      // shared restart for another turn, a thread still closing). Pause as a
-      // temporary outage so the run resumes; never for an unanswered
-      // `turn/start`, which may already be running.
       classifyRetryableCodexTransportFailure(
         classifyCodexTransportError(error),
         { provider: failureProvider, accountScope, model: request.model },
@@ -581,9 +523,6 @@ export async function runCodexPipelinePromptWith(
         version: 1,
         provider: failureProvider,
         agent_harness: 'codex',
-        // A resume that failed during setup has no handle yet, but the step
-        // still belongs to that session. Activity reports only this attempt;
-        // the step runner carries over activity from a checkpoint it continued.
         ...(handle
           ? { session_id: handle.threadId }
           : request.resumeSessionId

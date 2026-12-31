@@ -1,18 +1,11 @@
-/**
- * The parts of desktop IPC request and reply shapes this adapter reads or
- * writes. Each is a structural subset of the desktop type named beside it
- * (`@canopy/desktop-shared/types`), which this browser-safe package cannot
- * import; the golden test checks these stay assignable. Replies are decoded
- * at the transport boundary (`./decoders`) before any field is read.
- */
 import type { CodexSpeed } from '@canopy/protocol/automations';
 import type {
   RemoteControlAskUserQuestion,
   RemoteControlAskUserQuestionAnswer,
 } from '@canopy/protocol/remote-control/shell';
+import type { PlanRecord, PlanSource } from '@canopy/protocol/canopy-core';
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
 
-/** `SidebarItem`: one entry of `projects:load` (`ProjectsFile.items`). */
 export interface WireSidebarItem {
   readonly id: string;
   readonly type: string;
@@ -21,43 +14,29 @@ export interface WireSidebarItem {
   readonly [field: string]: unknown;
 }
 
-/**
- * `WorktreeData`. Hosts before remote protocol 29 send only `id`, the
- * worktree's name; read the row through `hostWorktreeRowId` and
- * `hostWorktreeRowName`.
- */
 export interface WireWorktreeRef {
-  /** The worktree ID (`WorktreeData.uuid`). */
   readonly uuid?: string;
-  /** The worktree name; its checkout directory is named after it. */
   readonly displayName?: string;
-  /** An older host's worktree ID, which is also its name. */
   readonly id?: string;
-  /** The old name-keyed ID a row created before the UUID switch keeps. */
   readonly storageKey?: string;
   readonly createdAt?: string;
-  /** Hook keys paused for this worktree (`WorktreeData.pausedHookKeys`). */
   readonly pausedHookKeys?: readonly string[];
 }
 
-/** `ProjectsFile`. */
 export interface WireProjectsFile {
   readonly items: readonly WireSidebarItem[];
 }
 
-/** `FileTreeRoot`. */
 export interface WireFileTreeRoot {
   readonly repoId: string;
   readonly repoName: string;
   readonly absolutePath: string;
 }
 
-/** `FileTreeRootsResponse`. */
 export interface WireFileTreeRoots {
   readonly roots: readonly WireFileTreeRoot[];
 }
 
-/** `FileTreeDirectoryResponse`. */
 export interface WireFileTreeDirectory {
   readonly entries: readonly {
     readonly name: string;
@@ -66,7 +45,6 @@ export interface WireFileTreeDirectory {
   }[];
 }
 
-/** `FileIndexResponse`. */
 export interface WireFileIndex {
   readonly repos: readonly {
     readonly repoId: string;
@@ -75,7 +53,6 @@ export interface WireFileIndex {
   }[];
 }
 
-/** `ReadFileContentResponse`. */
 export interface WireFileContent {
   readonly kind: string;
   readonly content: string;
@@ -91,13 +68,11 @@ export interface WireFileContent {
   };
 }
 
-/** `SaveFileContentResponse`. */
 export interface WireFileSaved {
   readonly sizeBytes: number;
   readonly modifiedAtMs: number;
 }
 
-/** `ResolveFileReferenceResponse` (nullable). */
 export interface WireFileReference {
   readonly canonical?: {
     readonly kind: string;
@@ -106,7 +81,6 @@ export interface WireFileReference {
   };
 }
 
-/** `ActivityFileDiffResponse`. */
 export interface WireFileDiff {
   readonly oldValue: string;
   readonly newValue: string;
@@ -115,23 +89,6 @@ export interface WireFileDiff {
   readonly binary: boolean;
 }
 
-/** `TrackedPlanSource`. */
-export type WireTrackedPlanSource =
-  | 'copilot'
-  | 'antigravity'
-  | 'opencode'
-  | 'cursor'
-  | 'claude'
-  | 'codex'
-  | 'ollama'
-  | 'pipeline'
-  | 'imported'
-  | 'detected';
-
-/** `TrackedPlanReviewStatus`. */
-export type WireTrackedPlanReviewStatus = 'pending' | 'approved' | 'dismissed';
-
-/** `TrackedPlanData`. */
 export interface WireTrackedPlan {
   readonly id: string;
   readonly projectId: string;
@@ -155,19 +112,17 @@ export interface WireTrackedPlan {
   }[];
 }
 
-/** `UpdateTrackedPlanRequest`. */
 export interface WireUpdateTrackedPlanRequest {
   projectId: string;
   worktreeId: string;
   planId: string;
-  /** What the write was read against; a plan that moved on refuses it. */
   expectedRevision?: number;
-  expectedSource?: WireTrackedPlanSource;
-  expectedReviewStatus?: WireTrackedPlanReviewStatus;
+  expectedSource?: PlanSource;
+  expectedReviewStatus?: PlanRecord['reviewStatus'];
   content?: string;
   title?: string;
-  source?: WireTrackedPlanSource;
-  reviewStatus?: WireTrackedPlanReviewStatus;
+  source?: PlanSource;
+  reviewStatus?: PlanRecord['reviewStatus'];
   linkedExecutionId?: string;
   approvedAt?: string | null;
   dismissedAt?: string | null;
@@ -176,7 +131,6 @@ export interface WireUpdateTrackedPlanRequest {
   initiationSource?: 'user';
 }
 
-/** `ScriptRunRequest`. */
 export type WireScriptRunRequest =
   | {
       target: 'project';
@@ -198,7 +152,6 @@ export type WireScriptRunRequest =
       repoId: string;
     };
 
-/** `HookRunRequest`. */
 export type WireHookRunRequest =
   | {
       target: 'project';
@@ -220,14 +173,12 @@ export type WireHookRunRequest =
       repoId: string;
     };
 
-/** `AgentModelConfig` (the fields a Portal pipeline run carries). */
 export interface WireAgentModelConfig {
   thinkingLevel?: ThinkingLevel;
   speed?: CodexSpeed;
   fastMode?: boolean;
 }
 
-/** `ChatCommandResult`. */
 export interface WireChatCommandResult {
   readonly outcome: string;
   readonly reason?: string;
@@ -237,13 +188,11 @@ export interface WireChatCommandResult {
   readonly messageId?: string;
 }
 
-/** `ChatCancelResult`. */
 export interface WireChatCancelResult {
   readonly resumableTurn?: { readonly userMessageId: string };
   readonly outcome?: 'stop_requested' | 'turn_not_active';
 }
 
-/** `PersistedPendingQuestion` as read from the desktop chat snapshot. */
 export interface WirePendingQuestion {
   readonly requestId: string;
   readonly chatId: string;
@@ -255,18 +204,15 @@ export interface WirePendingQuestion {
   readonly toolUseId?: string;
 }
 
-/** `core.bots.list` fields the Orchestrator read uses (`bots:list`, CAN-7400). */
 export interface WireBotList {
   readonly bots: readonly {
     readonly botId: string;
     readonly kind?: string;
     readonly name?: string;
-    /** The registry's current Primary chat; null while a Bot has none. */
     readonly primaryChatId?: string | null;
   }[];
 }
 
-/** `ChatStateSnapshot` fields a tab close and the Orchestrator read (`chat:get-state`). */
 export interface WireChatState {
   readonly tabsFile: {
     readonly activeTabId?: string;
@@ -278,7 +224,6 @@ export interface WireChatState {
       readonly customTitle?: string;
       readonly createdAt?: string;
       readonly archivedAt?: string;
-      /** `primary` on a custom Bot's Primary chat (BOTS-04). */
       readonly role?: string;
       readonly model?: string;
       readonly providerType?: string;
@@ -302,12 +247,10 @@ export interface WireChatState {
   >;
 }
 
-/** One `ModelRegistrySnapshot` provider row (`model-registry:get`). */
 export interface WireModelRegistryEntry {
   readonly id: string;
 }
 
-/** `ModelRegistrySnapshot` fields a model's provider is read from. */
 export interface WireModelRegistry {
   readonly claude?: readonly WireModelRegistryEntry[];
   readonly codex?: readonly WireModelRegistryEntry[];
@@ -320,7 +263,6 @@ export interface WireModelRegistry {
     readonly id: string;
     readonly recommendedHarness: string;
   }[];
-  /** Custom Agents run on their base model's provider. */
   readonly agents?: readonly {
     readonly id: string;
     readonly baseModel: string;
@@ -328,12 +270,10 @@ export interface WireModelRegistry {
   readonly aliases?: Readonly<Record<string, string>>;
 }
 
-/** `CoworkWorkEntryCreateResponse` (`work-entries:create`). */
 export interface WireCreatedWorkEntry {
   readonly entry: { readonly id: string };
 }
 
-/** `CoworkWorkEntryMeta` fields the Orchestrator reads (`work-entries:list`). */
 export interface WireWorkEntry {
   readonly id: string;
   readonly title: string;
@@ -344,19 +284,16 @@ export interface WireWorkEntry {
   readonly unreadChats?: readonly { readonly chatId: string }[];
 }
 
-/** `CoworkWorkEntryListResponse`. */
 export interface WireWorkEntryList {
   readonly entries: readonly WireWorkEntry[];
 }
 
-/** `ChatSendMessageResult` fields a send reads (`chat:send-message`). */
 export interface WireChatSendResult {
   readonly disposition?: string;
   readonly refusedAuthDependencies?: unknown;
   readonly refusedSend?: unknown;
 }
 
-/** `editor:resolve-invocable` (`EditorResolveInvocableResult`). */
 export interface WireResolvedInvocable {
   readonly insertText: string;
   readonly invocationKey: string;
@@ -369,7 +306,6 @@ export interface WireResolvedInvocable {
   };
 }
 
-/** An `app-advisor:tool-request` push (`AppAdvisorRendererToolRequest`). */
 export interface WireAppAdvisorToolRequest {
   readonly requestId: string;
   readonly kind: string;
@@ -379,31 +315,26 @@ export interface WireAppAdvisorToolRequest {
   readonly payload?: unknown;
 }
 
-/** An `app-advisor:tool-request-cancelled` push. */
 export interface WireAppAdvisorToolCancellation {
   readonly requestId: string;
   readonly originChatId?: string;
 }
 
-/** `app-advisor:watcher-delete` reply. */
 export interface WireWatcherDeleteResult {
   readonly ok: boolean;
   readonly error?: string;
 }
 
-/** `script:read-run-log` reply (`ScriptRunLogResponse`). */
 export interface WireScriptRunLog {
   readonly lines: readonly string[];
 }
 
-/** `hook:change-pause` reply (`HookPauseChangeResponse`). */
 export interface WireHookPauseResult {
   readonly ok: boolean;
   readonly pausedHookKeys?: readonly string[];
   readonly error?: string;
 }
 
-/** `app-advisor:settings-patch` reply (`AppAdvisorSettingsPatchResponse`). */
 export interface WireSettingsPatchResult {
   readonly ok: boolean;
   readonly code?: string;
@@ -411,25 +342,21 @@ export interface WireSettingsPatchResult {
   readonly error?: string;
 }
 
-/** `IPCResult<T>` from the pipeline channels. */
 export interface WireIpcResult<T> {
   readonly success: boolean;
   readonly data?: T;
   readonly error?: string;
 }
 
-/** `PipelineInfo`. */
 export interface WirePipelineInfo {
   readonly id: string;
   readonly filePath?: string;
 }
 
-/** `PipelineData`. */
 export interface WirePipelineData {
   readonly content: string;
 }
 
-/** The created worktree from `worktree:create` / `workspace:create-worktree`. */
 export interface WireCreatedWorktree {
   readonly setupPhase?: 'git-pending' | 'git-ready';
   readonly id: string;
@@ -437,13 +364,11 @@ export interface WireCreatedWorktree {
   readonly needsRepair?: boolean;
 }
 
-/** `WorktreeRepoEntry`. */
 export interface WireWorktreeRepoEntry {
   readonly repoId: string;
   readonly repoName: string;
 }
 
-/** `CommitAndPushResponse`. */
 export interface WireCommitAndPushResponse {
   readonly failedRepos: readonly {
     readonly repoName: string;
@@ -455,22 +380,15 @@ export interface WireCommitAndPushResponse {
   }[];
 }
 
-/** `TurnFeedbackRateResponse`. */
 export interface WireTurnFeedbackRated {
   readonly feedbackId?: string;
 }
 
-/**
- * `{ id, scriptActionsOperationId? }` of the workspace
- * `workspace:add-from-remote` created; the operation is the post-add script
- * scan, as the Portal reply carries it.
- */
 export interface WireAddedWorkspace {
   readonly id: string;
   readonly scriptActionsOperationId?: string;
 }
 
-/** `Preferences` fields the adapter reads. */
 export interface WirePreferences {
   readonly __error?: unknown;
   readonly onboardingTipsDismissed?: unknown;

@@ -12,28 +12,12 @@ import { SAMPLE_CHAT_TITLE } from './AppWindowSampleChat';
 
 type SampleWorktree = SidebarSurfaceSnapshot['worktrees'][number];
 
-/** The project the preview's open chat belongs to. */
-export const SAMPLE_PROJECT_NAME = 'Atlas';
-/**
- * That project's badge color, set on the sample project itself, so the list
- * and the window's top row (`AppWindowChatPane`) draw the same icon instead
- * of one color each (Daniil, 2026-11-26).
- */
-export const SAMPLE_PROJECT_COLOR = PROJECT_COLORS[0];
-/**
- * The open worktree's branch and the branch it started from: the window's
- * top row names both, as the app's does.
- */
-export const SAMPLE_BRANCH = 'dark-mode-toggle';
-export const SAMPLE_BASE_BRANCH = 'main';
+const SAMPLE_PROJECT_NAME = 'Atlas';
+const SAMPLE_PROJECT_COLOR = PROJECT_COLORS[0];
+const SAMPLE_BRANCH = 'dark-mode-toggle';
 
 const WEBSITE = 'preview-website';
 const MOBILE = 'preview-mobile-app';
-/**
- * The list makes its Chats section from the workspace with this id, so the
- * sample chats take it. The preview's list is its own: nothing it holds
- * reaches the real workspace.
- */
 const CHATS = DEFAULT_COWORK_WORKSPACE_ID;
 const OPEN_WORKTREE = 'otter';
 
@@ -71,11 +55,6 @@ function openPullRequest(
   };
 }
 
-/**
- * Made-up projects and chats, with one worktree in each state a row can
- * show: at work (the open one, which is the chat beside it), unread, waiting
- * for an approval, a pull request with its checks green, done and idle.
- */
 function sampleSnapshot(now: number): SidebarSurfaceSnapshot {
   return {
     workspaces: [
@@ -193,11 +172,6 @@ const SELECTION: SidebarSelection = {
   worktreeLocalId: OPEN_WORKTREE,
 };
 
-/**
- * The Default sidebar style's rows: the focused status model, with each
- * row's last activity as its age, as `useDesktopWorktreeRowOverrides` gives
- * them.
- */
 const useCompactRowOverrides: UseWorktreeRowOverrides = ({ worktree }) => ({
   statusModel: 'focused',
   ...(worktree.lastActivityAt === undefined
@@ -205,18 +179,8 @@ const useCompactRowOverrides: UseWorktreeRowOverrides = ({ worktree }) => ({
     : { lastActivityAt: worktree.lastActivityAt }),
 });
 
-function ignoreSelect(): void {
-  // The preview is inert: nothing in it can be opened.
-}
+function ignoreSelect(): void {}
 
-/**
- * The chats and projects of the Appearance preview's sidebar: the app's own
- * list (`SidebarSurface`, as `DesktopSharedSidebarHost` mounts it) over
- * made-up data, so the picture carries no real chat or project name and
- * shows every row state at once. `compact` is the Sidebar style setting's
- * Default (Advanced is off), and sets the same props the desktop's sidebar
- * derives from it.
- */
 export function AppWindowSampleSidebar({
   compact,
 }: {
@@ -225,8 +189,6 @@ export function AppWindowSampleSidebar({
   const [snapshot] = useState(() => sampleSnapshot(Date.now()));
   return (
     <SidebarSurface
-      // The row hook must stay the same for a mounted list, so each style
-      // mounts its own.
       key={compact ? 'default' : 'advanced'}
       useWorktreeRowOverrides={compact ? useCompactRowOverrides : undefined}
       variant="drawer"
@@ -240,7 +202,6 @@ export function AppWindowSampleSidebar({
       contentState="ready"
       workspacesSectionCollapsible
       workspaceNameTogglesCollapse
-      showChatActivityAge={compact}
       chatsRowStatusPlacement={compact ? 'leading' : 'trailing'}
       hideWorkspaceCounts={compact}
       worktreeRowGap={compact ? 'hairline' : undefined}

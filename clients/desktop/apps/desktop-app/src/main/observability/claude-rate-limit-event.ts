@@ -128,12 +128,10 @@ interface ClaudeRateLimitWindowObservation {
 }
 
 interface ClaudeRateLimitObservation {
-  /** Null when no published values changed, even if a field was observed. */
   rateLimits: ProviderRateLimitSnapshot[] | null;
   windows: ClaudeRateLimitWindowObservation[];
 }
 
-/** Records supplied fields independently of whether their values changed. */
 export function observeClaudeRateLimitWindows(
   current: readonly ProviderRateLimitSnapshot[],
   info: unknown,
@@ -188,12 +186,4 @@ export function observeClaudeRateLimitWindows(
   return windows.length === 0
     ? null
     : { rateLimits: changed ? patched : null, windows };
-}
-
-/** Applies changed SDK values to existing windows; no-op updates return null. */
-export function patchClaudeRateLimitEvent(
-  current: readonly ProviderRateLimitSnapshot[],
-  info: unknown,
-): ProviderRateLimitSnapshot[] | null {
-  return observeClaudeRateLimitWindows(current, info)?.rateLimits ?? null;
 }

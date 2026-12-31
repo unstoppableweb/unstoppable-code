@@ -7,11 +7,6 @@ import {
 import type { AgentJson } from '../response';
 import type { AgentJsonSchema } from '../tools/definition';
 
-/**
- * Canonical project and bot chat watcher setup contracts: the triggers, the
- * strict entry schemas, mixed-batch parsing and their JSON schema.
- */
-
 export {
   CANONICAL_CHAT_WATCHER_TRIGGERS,
   LEGACY_CHAT_WATCHER_TRIGGERS,
@@ -31,12 +26,6 @@ export {
   type CanonicalChatWatcherTrigger,
 } from '@canopy/protocol/app-advisor-watchers/chat-watchers';
 
-/**
- * Whether watcher tools offering `triggers` offer canonical project and bot
- * chat watchers, which also page active watchers by canonical target.
- * Without a trigger list, as desktop's static tool definitions build them,
- * they do.
- */
 export function offersCanonicalChatWatchers(
   triggers: readonly string[] | undefined,
 ): boolean {
@@ -46,7 +35,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Detection only: parsing aliases here never grants them acceptance. */
 export function containsCanonicalChatWatcher(value: unknown): boolean {
   if (typeof value === 'string') {
     try {
@@ -65,11 +53,6 @@ export function containsCanonicalChatWatcher(value: unknown): boolean {
   );
 }
 
-/**
- * Canonical-bearing batches have a real strict envelope. The legacy-only path
- * deliberately retains its pre-phase stripping, limits and normalization.
- * The optional normalizer is invoked only on legacy entries of mixed batches.
- */
 export function chatWatcherSetupSchema<T extends z.ZodType>(
   legacyEntry: T,
   normalizeLegacyEntry: (entry: unknown) => unknown = (entry) => entry,
@@ -116,8 +99,6 @@ export function chatWatcherSetupSchema<T extends z.ZodType>(
           });
         return z.NEVER;
       }
-      // Validate every canonical entry before normalizing even the first legacy
-      // entry. A malformed canonical batch must never use the alias repair path.
       let invalid = false;
       for (const [index, entry] of Array.from(raw.data.watchers.entries())) {
         if (!containsCanonicalChatWatcher(entry)) continue;
@@ -147,7 +128,6 @@ export function chatWatcherSetupSchema<T extends z.ZodType>(
   });
 }
 
-/** JSON is generated from the very same strict schemas, not a second contract. */
 function schemaJson(value: unknown): AgentJson {
   if (
     value === null ||
@@ -169,7 +149,6 @@ const { $schema: _schema, ...entryJsonSchema } = z.toJSONSchema(
 void _schema;
 export const canonicalChatWatcherEntryJsonSchema = schemaJson(entryJsonSchema);
 
-/** Preserve the legacy JSON branch byte-for-byte; add only strict mixed batches. */
 export function extendChatWatcherSetupJsonSchema(
   legacy: unknown,
 ): AgentJsonSchema {

@@ -105,8 +105,6 @@ export {
   inspectPreferencesPayload,
   DESKTOP_PREFERENCES_CODEC,
 } from './desktop-preferences-codec';
-// The daemon's preferences record codec is `./record-codec`, so Electron main,
-// which never reads that record, does not load it through this entry.
 export {
   installPreferencesNormalizationEnvironment,
   preferencesNormalizationEnvironment,
@@ -116,6 +114,12 @@ export {
   normalizeDomainPreferences,
 } from './normalize-preferences';
 export { modelPreferenceFallbacks } from './model-fallbacks';
+export {
+  modelDefaultsScope,
+  readModelDefaults,
+  type ModelDefaultsScope,
+  type ModelDefaultsTarget,
+} from './model-defaults-scope';
 export {
   normalizeTerminalSettingsRevision,
   nextTerminalSettingsRevision,

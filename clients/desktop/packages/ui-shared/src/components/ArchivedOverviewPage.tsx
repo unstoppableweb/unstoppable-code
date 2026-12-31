@@ -12,8 +12,13 @@ import {
 import { ArchivedStateFilterDropdown } from './ArchivedStateFilterDropdown';
 import { DelayedLoadingPlaceholder } from './DelayedLoadingPlaceholder';
 import { HeaderActionButton } from './HeaderActionButton';
+import { PageColumn } from './PageColumn';
+import { PageSearchField, PageSearchRow } from './PageSearchRow';
+import { OverlayScrollArea } from '../primitives/OverlayScrollArea';
+import { PageHeader } from '../primitives/PageHeader';
 import { SearchEmptyState, SearchField } from '../primitives/SearchField';
 import { Skeleton } from '../primitives/Skeleton';
+import { Stack } from '../primitives/Stack';
 import { Surface } from '../primitives/Surface';
 
 export interface ArchivedOverviewPageProps {
@@ -51,7 +56,101 @@ export function ArchivedOverviewPage({
   emptyMessage = 'Restore archived or deleted items from this project here.',
   children,
 }: ArchivedOverviewPageProps): JSX.Element {
-  const header = (
+  const count = loaded ? (
+    <span data-testid="archived-overview-count">
+      <Count value={totalCount} /> {totalCount === 1 ? 'item' : 'items'}
+    </span>
+  ) : undefined;
+  const filter = (
+    <ArchivedStateFilterDropdown
+      hiddenStates={hiddenStates}
+      onChange={onHiddenStatesChange}
+    />
+  );
+  const list = !loaded ? (
+    <DelayedLoadingPlaceholder slowNote="Still loading archived and deleted items…">
+      <ArchivedOverviewListSkeleton />
+    </DelayedLoadingPlaceholder>
+  ) : totalCount === 0 ? (
+    <div
+      className="px-2 py-6 text-center text-xs fg-secondary"
+      data-testid="archived-overview-empty"
+    >
+      {emptyMessage}
+    </div>
+  ) : !hasMatches ? (
+    query.trim() ? (
+      <SearchEmptyState
+        title={<>No items match &ldquo;{query.trim()}&rdquo;</>}
+        actionLabel="Clear search"
+        onAction={(): void => onQueryChange('')}
+        testId="archived-overview-no-matches"
+      />
+    ) : (
+      <SearchEmptyState
+        title="No items match these filters"
+        actionLabel="Clear filters"
+        onAction={(): void => onHiddenStatesChange([])}
+        testId="archived-overview-no-matches"
+      />
+    )
+  ) : (
+    children
+  );
+  if (renderHeader === undefined)
+    return (
+      <Surface
+        data-testid="archived-overview-page"
+        data-workspace-id={workspaceId}
+        variant="pane"
+        extent="parent"
+        className="flex min-h-0 flex-col"
+      >
+        <OverlayScrollArea className="min-h-0 flex-1">
+          <PageColumn width="content">
+            <PageHeader
+              title="Archived and deleted"
+              titleTestId="archived-overview-title"
+              description={
+                <span
+                  className={REPLAY_MASK_CLASS}
+                  data-testid="archived-overview-workspace-name"
+                >
+                  {workspaceName}
+                </span>
+              }
+              back={{
+                label: 'Back',
+                onClick: onClose,
+                testId: 'archived-overview-back',
+              }}
+              badge={count}
+              actions={headerActions}
+            />
+            <Stack gap="section">
+              <PageSearchRow>
+                <PageSearchField
+                  value={query}
+                  onValueChange={onQueryChange}
+                  placeholder="Search archived and deleted"
+                  aria-label="Search archived and deleted"
+                  data-testid="archived-overview-search"
+                />
+                {filter}
+              </PageSearchRow>
+              {error ?? (
+                <div
+                  className={`${ARCHIVED_LIST_CONTAINER_CLASS_NAME} -mx-2 pb-8`}
+                >
+                  {list}
+                </div>
+              )}
+            </Stack>
+          </PageColumn>
+        </OverlayScrollArea>
+      </Surface>
+    );
+  const panelHeader = (
     <div className="flex flex-wrap items-center gap-3 px-4 py-2">
       <HeaderActionButton
         tone="neutral"
@@ -77,14 +176,9 @@ export function ArchivedOverviewPage({
           {workspaceName}
         </span>
       </div>
-      {loaded ? (
-        <span
-          data-testid="archived-overview-count"
-          className="text-xs fg-secondary"
-        >
-          <Count value={totalCount} /> {totalCount === 1 ? 'item' : 'items'}
-        </span>
-      ) : null}
+      {count === undefined ? null : (
+        <span className="text-xs fg-secondary">{count}</span>
+      )}
       {headerActions}
     </div>
   );
@@ -96,15 +190,7 @@ export function ArchivedOverviewPage({
       extent="parent"
       className="flex min-h-0 flex-col"
     >
-      {renderHeader ? (
-        renderHeader(header)
-      ) : (
-        <Surface variant="section" boundary="bottom" className="shrink-0">
-          <div className="shrink-0" data-testid="archived-overview-titlebar">
-            {header}
-          </div>
-        </Surface>
-      )}
+      {renderHeader(panelHeader)}
       <Surface variant="section" boundary="bottom" className="shrink-0">
         <div className="flex shrink-0 items-center gap-2 px-4 py-2">
           <SearchField
@@ -115,52 +201,18 @@ export function ArchivedOverviewPage({
             data-testid="archived-overview-search"
             className="min-w-0 flex-1"
           />
-          <ArchivedStateFilterDropdown
-            hiddenStates={hiddenStates}
-            onChange={onHiddenStatesChange}
-          />
+          {filter}
         </div>
       </Surface>
       <div
         className={`${ARCHIVED_LIST_CONTAINER_CLASS_NAME} min-h-0 flex-1 overflow-y-auto px-3 py-2`}
       >
-        {error ??
-          (!loaded ? (
-            <DelayedLoadingPlaceholder slowNote="Still loading archived and deleted items…">
-              <ArchivedOverviewListSkeleton />
-            </DelayedLoadingPlaceholder>
-          ) : totalCount === 0 ? (
-            <div
-              className="px-2 py-6 text-center text-xs fg-secondary"
-              data-testid="archived-overview-empty"
-            >
-              {emptyMessage}
-            </div>
-          ) : !hasMatches ? (
-            query.trim() ? (
-              <SearchEmptyState
-                title={<>No items match &ldquo;{query.trim()}&rdquo;</>}
-                actionLabel="Clear search"
-                onAction={(): void => onQueryChange('')}
-                testId="archived-overview-no-matches"
-              />
-            ) : (
-              <SearchEmptyState
-                title="No items match these filters"
-                actionLabel="Clear filters"
-                onAction={(): void => onHiddenStatesChange([])}
-                testId="archived-overview-no-matches"
-              />
-            )
-          ) : (
-            children
-          ))}
+        {error ?? list}
       </div>
     </Surface>
   );
 }
 
-/** Plain rows of the real shape: a name, a size, and a date each. */
 const SAMPLE_OVERVIEW_ROWS: ReadonlyArray<{
   readonly id: string;
   readonly state: ArchivedContainerState;
@@ -193,11 +245,6 @@ const SAMPLE_OVERVIEW_ROWS: ReadonlyArray<{
 
 const noop = (): void => undefined;
 
-/**
- * The retained items that have not arrived: the shared overview row itself,
- * rendered from plain samples inside the measured `Skeleton`, so the bars sit
- * where the rows will.
- */
 function ArchivedOverviewListSkeleton(): JSX.Element {
   return (
     <Skeleton
@@ -219,7 +266,6 @@ function ArchivedOverviewListSkeleton(): JSX.Element {
             }
             date={row.date}
             onOpen={noop}
-            // The ⋯ button's room, so the dates sit where the loaded ones will.
             actions={<span className="size-7" />}
           />
         ))}

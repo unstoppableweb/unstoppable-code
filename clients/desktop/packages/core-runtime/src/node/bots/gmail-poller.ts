@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Gmail poller (CAN-10505, Gmail Bots G4): every 10 minutes, at start
-// and on resume, one poll reads new mail through G3b's reader and hands each
-// Bot whose Gmail trigger matches its events through trigger delivery
-// (CAN-10217). A search's cursor moves only after every event from it is
-// settled, so a crash or a lost reply reads the same mail again and the
-// ledger dedupes it. Never two polls at once; each read and each delivery
-// checks the release switch, both Bot modes switches and the usage limit.
-// Nothing here keeps mail: the cursor file holds times, the status file
-// holds outcome kinds, and logs carry fixed text. G5 (CAN-10506) reads the
-// status file back through one closed shape and adds check now.
-// ---------------------------------------------------------------------------
-
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isRecord } from '../type-guards';
@@ -40,33 +27,22 @@ const MINUTE_MS = 60_000;
 const GMAIL_POLL_INTERVAL_MS = 10 * MINUTE_MS;
 const GMAIL_POLL_BACKOFF_MS = 30 * MINUTE_MS;
 const BACKOFF_AFTER_FAILURES = 3;
-/** A search re-reads this much before its cursor (decision 4). */
 const OVERLAP_MS = 10 * MINUTE_MS;
-/** A Bot not served this long catches up (decision 7). */
 const GMAIL_CAUGHT_UP_GAP_MS = 25 * MINUTE_MS;
-/** Delivery's own window: older mail is never taken. */
 const WINDOW_MS = 7 * 24 * 60 * MINUTE_MS;
 const MAX_PAGES = 3;
 const GMAIL_EVENTS_PER_BOT = 10;
 const GMAIL_LABELS_MAX = 5;
 
-/** Check now polls again only this long after any poll ended (G5). */
 const CHECK_NOW_COOLDOWN_MS = 2 * MINUTE_MS;
-/** A status this far past its interval, or ahead of the clock, is stale. */
 const STALE_MARGIN_MS = 5 * MINUTE_MS;
 const INBOX = 'inbox';
 const STATE_VERSION = 1;
 
-/** Why no poll may read or deliver now. */
 type GateRefusal = {
   readonly kind: 'off' | 'needs_bot_modes' | 'usage_limit';
 };
 
-/**
- * A poll's outcome. Every kind but `off` and `no_bots` is what the status
- * file keeps, typed by the schema G5 reads it back with, so a reader reason
- * the schema lacks fails to compile here. Never mail or filter text.
- */
 export type GmailPollOutcome =
   | GmailTriggerOutcome
   | { readonly kind: 'off' | 'no_bots' };
@@ -78,7 +54,6 @@ export interface GmailPollerDeps {
   readonly shellEnabled: () => boolean;
   readonly locked: () => boolean;
   readonly visible: () => Promise<readonly { kind: string; botId: BotId }[]>;
-  /** In daemon custody, the Bots allowed to use the person's own login now. */
   readonly personalBots?: () => Promise<ReadonlySet<BotId>>;
   readonly settings: (botId: BotId) => Promise<BotGmailTriggerSettings | null>;
   readonly host: (
@@ -109,17 +84,11 @@ interface Search {
 
 export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
   const controller = new AbortController();
-  // A poll replaces every cursor, and listeners on the same label share
-  // one. A Personal-only poll must neither drop nor advance desktop cursors.
   const stateDir = (): string =>
     join(deps.dataRoot, 'gmail-triggers', deps.personalBots ? 'personal' : '');
   const cursorPath = (): string => join(stateDir(), 'cursor.json');
   const statusPath = (): string => join(stateDir(), 'status.json');
 
-  /**
-   * The cursor file: `none` when missing or not valid JSON (rewritten),
-   * `keep` when a later app wrote it or reading it fails (never overwritten).
-   */
   async function readState<T>(
     path: string,
     schema: {
@@ -156,7 +125,6 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
     });
   }
 
-  /** Whether a poll may read or deliver now; the reason it can't otherwise. */
   function gate(): GateRefusal | null {
     if (!deps.enabled()) return { kind: 'off' };
     if (!deps.shellEnabled()) return { kind: 'needs_bot_modes' };
@@ -164,8 +132,6 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
     return null;
   }
 
-  // A Bot can disappear during the connector read. A failed strict read
-  // removes that listener without abandoning other Bots or label searches.
   async function readGmail(
     botId: BotId,
   ): Promise<BotGmailTriggerSettings | null> {
@@ -176,7 +142,6 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
     const bots: ListeningBot[] = [];
     const visible = await deps.visible();
     const personal = deps.personalBots ? await deps.personalBots() : undefined;
-    // CAN-10646: in desktop custody the default Bot listens too.
     for (const bot of visible) {
       if (personal && !personal.has(bot.botId)) continue;
       const gmail = await readGmail(bot.botId);
@@ -188,10 +153,6 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
   const searchKey = (label: string | null): string =>
     label === null ? INBOX : `label:${label}`;
 
-  /**
-   * The base search for Bots with no Label, then one per Label, at most 5:
-   * the first by their Bot's earliest `since`, ties by botId (CAN-10501).
-   */
   function planGmailSearches(bots: readonly ListeningBot[]): {
     readonly searches: Search[];
     readonly labelsOverLimit: boolean;
@@ -216,11 +177,6 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
     return { searches, labelsOverLimit: labels.length > GMAIL_LABELS_MAX };
   }
 
-  /**
-   * Gmail's `after:` (its receipt time) for a search: its oldest need, the
-   * cursor less the overlap but never before a Bot's `since`, so mail Gmail
-   * received before Turn on never returns, whatever date it carries.
-   */
   function gmailAfterSeconds(
     search: Search,
     state: SearchState | undefined,
@@ -236,10 +192,6 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
     return Math.floor(Math.max(need, startedAt - WINDOW_MS, 0) / 1000);
   }
 
-  /**
-   * The newest date seen, never moving back. A date G3b clamped to the
-   * poll's start (ahead of this computer) never moves it.
-   */
   function advanceGmailCursor(
     cursor: string | null,
     records: readonly GmailMailRecord[],
@@ -253,7 +205,6 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
     return Number.isFinite(best) ? new Date(best).toISOString() : null;
   }
 
-  /** From (any entry) and Subject (every word) as set; Label is the search. */
   function matchesGmailFilter(
     gmail: BotGmailTriggerSettings,
     record: GmailMailRecord,
@@ -298,9 +249,7 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
   let inFlight: Promise<GmailPollOutcome> | null = null;
 
   let failures = 0;
-  /** When the last poll that wrote a status ended, by `deps.now`. */
   let lastPollEndedAt: number | null = null;
-  /** The deny list for the next read (G3b): carried from every read. */
   let disallowedTools: readonly string[] = [];
 
   async function deliverForBot(
@@ -337,7 +286,6 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
     );
     const caughtUp = startedAt - reference > GMAIL_CAUGHT_UP_GAP_MS;
 
-    // A Bot can move while a page or the ledger lookup is in flight.
     if (deps.personalBots && !(await deps.personalBots()).has(bot.botId))
       return { settled: false, capped: false, caughtUp: false };
     const lookup = await deps.host(
@@ -385,7 +333,6 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
 
   interface PollResult {
     readonly outcome: GmailPollOutcome;
-    /** What the status file gets; null writes nothing (switch off, no Bot). */
     readonly status: Record<string, unknown> | null;
   }
 
@@ -414,8 +361,6 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
       let pageToken: string | null = null;
       let failed = false;
       for (let page = 0; page < MAX_PAGES && stop === null; page += 1) {
-        // A previous search or page may have taken minutes. Leave a stale
-        // search at its old cursor and plan it afresh on the next poll.
         if (deps.personalBots) {
           const personal = await deps.personalBots();
           if (search.bots.some((bot) => !personal.has(bot.botId))) {
@@ -448,12 +393,10 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
             status: null,
           };
         if (out.kind === 'error') {
-          // An unknown outcome for this search only; the others still run.
           failure ??= readOutcome(out);
           failed = true;
           break;
         }
-        // Not linked, no tool, or a usage limit: the same for every search.
         if (out.kind !== 'ok') stop = readOutcome(out);
         else {
           records.push(...out.messages);
@@ -481,11 +424,8 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
         skipped ||= done?.capped ?? false;
         caughtUp ||= done?.caughtUp ?? false;
       }
-      // Read again: a switch turned off during delivery may have dropped mail.
       stop = gate();
       if (signal.aborted) break;
-      // Read and delivered: live from here. The cursor moves only if every
-      // event settled.
       if (stop === null)
         next[search.key] = {
           cursor: settled
@@ -521,13 +461,11 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
     try {
       result = await pollOnce(signal);
     } catch (error) {
-      // Only the error's name: what it carries could quote mail.
       deps.log(
         `Gmail triggers: a poll failed (${error instanceof Error ? error.name : 'unknown'})`,
       );
       result = { outcome: { kind: 'error', reason: 'failed' }, status: {} };
     }
-    // A stopped poll's outcome changes nothing; a later start has its own.
     if (signal.aborted) return result.outcome;
     if (result.status !== null) lastPollEndedAt = deps.now();
     if (
@@ -536,7 +474,6 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
     )
       failures += 1;
     else if (result.outcome.kind === 'ok') failures = 0;
-    // The last outcome only, rewritten each poll (G5 reads it).
     if (result.status !== null)
       await writeState(statusPath(), {
         version: STATE_VERSION,
@@ -548,10 +485,6 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
     return result.outcome;
   }
 
-  /**
-   * Polls now, or joins the poll under way (single flight). G5's "check
-   * again" calls this; refused (`off`) until the poller has started.
-   */
   function pollGmailTriggers(): Promise<GmailPollOutcome> {
     if (inFlight !== null) return inFlight;
     const poll: Promise<GmailPollOutcome> = runPoll().finally(() => {
@@ -561,11 +494,6 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
     return poll;
   }
 
-  /**
-   * The last poll's status (G5), with the switches as they are now, read after
-   * the file so a switch turned off meanwhile wins. Anything off the file's
-   * schema is `unchecked`; nothing from the file is echoed but its fields.
-   */
   async function readGmailTriggerStatus(): Promise<GmailTriggerStatus> {
     const stored = await readState(statusPath(), BotGmailStatusFileSchema);
     const refusal = gate();
@@ -586,16 +514,9 @@ export function createGmailPoller(deps: GmailPollerDeps): GmailPoller {
     };
   }
 
-  /**
-   * Check now (G5): joins the poll under way, or polls once unless a switch
-   * refuses or a poll ended in the last 2 minutes (each poll is up to 18 paid
-   * reads), then answers the status. Its own poll re-arms the timer, so the
-   * next timer poll is a full interval later.
-   */
   async function checkGmailTriggersNow(): Promise<GmailTriggerStatus> {
     if (gate() === null) {
       const joined = inFlight !== null;
-      // A clock set back since the last poll ends the wait.
       const since =
         lastPollEndedAt === null ? null : deps.now() - lastPollEndedAt;
       if (

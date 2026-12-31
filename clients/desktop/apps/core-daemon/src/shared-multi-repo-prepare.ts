@@ -39,17 +39,6 @@ import {
 import { classifyPersistedWorkspaceOwner } from '@canopy/protocol/workspace-owner';
 import { desktopSharedCanopyJsonSource } from './canopy-json-source';
 
-/*
- * CAN-9912 L6: `core.workspace.sharedMultiRepo.prepare` on core-daemon, the
- * Create shared project dialog's preview. It reads the daemon's own Cloud
- * account record, the W5 workspace records, the workspace context, the
- * organization catalog (a forced fetch, as main's did) and each personal
- * checkout's origin through the daemon's Git reader. It writes nothing.
- *
- * Create, getCreation and listCreations stay in Electron main with the
- * creation journal and the setup materializer.
- */
-
 const PREPARE = 'core.workspace.sharedMultiRepo.prepare';
 
 const PREPARE_DEFINITIONS = {
@@ -75,12 +64,6 @@ function organizationsOf(
   });
 }
 
-/**
- * The preview reads the daemon's Cloud account and forces a catalog fetch, so
- * only a caller holding the peer-only org catalog read grant (the launching
- * desktop's proven peer) reaches it; core.workspace.read alone does not.
- * Refused before anything is read.
- */
 function requireCatalogPeer(caller: CanopyCallerDescriptor): void {
   if (caller.grants.includes(CORE_ORG_PROJECT_CATALOG_GRANTS.read)) return;
   throw new CanopyOperationError({
@@ -90,7 +73,6 @@ function requireCatalogPeer(caller: CanopyCallerDescriptor): void {
   });
 }
 
-/** Main's caller rule: a local desktop window, or a paired portal session. */
 function requireDesktopCaller(caller: CanopyCallerDescriptor): void {
   if (caller.interfaceKind === 'desktop') return;
   if (
@@ -118,14 +100,6 @@ export function selectedWorkspaceIdsOf(
   return ids;
 }
 
-/**
- * Reads W5 workspaces projected through the daemon's source checkout overlay
- * (`readOverlaidRepos`), matching Electron main's effective sidebar view
- * (`sidebar-items.ts:791-808`) for both `sharedMultiRepo.prepare` and
- * `sharedMultiRepo.create`. Unselected checkouts with unreadable overlays are
- * omitted (matching `sidebar-items.ts:1309-1335`) while selected unreadable
- * checkouts still fail closed with `SharedMultiRepoUnreadableError`.
- */
 export function createDaemonSharedMultiRepoWorkspacesReader(options: {
   readonly dataRoot: string;
   readonly git: () => Pick<GitRepositoryReader, 'read'> | undefined;
@@ -237,7 +211,6 @@ export function createDaemonSharedMultiRepoPrepareModule(options: {
     'get' | 'organizationProjectsAvailable'
   >;
   readonly dataRoot: string;
-  /** The bundled composition's Git reader; split mode has none. */
   readonly git: () => Pick<GitRepositoryReader, 'read'> | undefined;
   readonly gitTimeoutMs: number;
   readonly canopyJson?: CanopyJsonSourcePort;

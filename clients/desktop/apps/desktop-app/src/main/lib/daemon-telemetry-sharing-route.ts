@@ -28,22 +28,6 @@ import {
   syncPreferencesFromAuthority,
 } from './preferences-store';
 
-/**
- * Electron main's daemon route for `telemetry-sharing:enable-for-feature` via
- * `core.config.telemetrySharing.enable` (CAN-9905 / CAN-6997).
- *
- * Selected on macOS, Linux, and Windows (`win32: true`) over main's proven
- * launching desktop peer. Core-daemon owns both the cloud-account custody
- * policy check and the `preferences.json` write. Main binds its active account
- * identity (`expectedAccountId`), serializes dispatch after any pending
- * preference saves in main's outbox, refreshes a stale pre-handover session
- * once after verified owner handover, and has no in-process write fallback:
- * any daemon outage, mismatch, held outbox save, or refusal fails closed.
- * Inside the serialized step, right before dispatch, it drops the opt-in if a
- * newer Privacy (`telemetrySharing`) save landed since the request arrived,
- * and re-reads main's active account, refusing when it changed or is gone.
- */
-
 export const DAEMON_TELEMETRY_SHARING_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -60,7 +44,7 @@ type AcquiredTelemetrySession = {
   readonly recoveredOwnership: boolean;
 };
 
-let owner = new AbortController();
+const owner = new AbortController();
 let refreshedHandoverDaemonKey: string | null = null;
 let inFlightAcquire: Promise<AcquiredTelemetrySession | null> | null = null;
 
@@ -111,10 +95,7 @@ async function claimDaemonOwnership(): Promise<void> {
     const { getDaemonPipelineOwnerClient } =
       await import('../canopy-runtime/electron-daemon-owner');
     await getDaemonPipelineOwnerClient();
-  } catch {
-    // Another desktop owns the daemon, or owner handover failed; the caller
-    // rechecks `isVerifiedLaunchingPeer()` and fails closed when unproven.
-  }
+  } catch {}
 }
 
 function daemonIdentityKey(client: ElectronDaemonClient): string {
@@ -184,8 +165,6 @@ async function acquireSessionOnce(): Promise<AcquiredTelemetrySession | null> {
     if (!isVerifiedLaunchingPeer()) {
       return null;
     }
-    // Reopen once after verified owner handover so a session opened before or
-    // during handover does not stay stuck on an earlier grant-filtered manifest.
     recoveredOwnership = true;
     const previousKey = refreshedHandoverDaemonKey;
     refreshedHandoverDaemonKey = daemonKey;
@@ -246,10 +225,6 @@ export async function enableTelemetrySharingForFeatureInDaemon(
     return { status: 'refused', reason: 'save-failed' };
   }
 
-  // Acquire the daemon session — including any verified-handover ownership
-  // claim (whose takeover budget can wait up to 30s) — outside the shared
-  // preference write queue so unrelated preference saves (domain or
-  // client-local) are never blocked by ownership recovery.
   let acquired: AcquiredTelemetrySession | null;
   try {
     acquired = await acquireSession();
@@ -293,13 +268,9 @@ export async function enableTelemetrySharingForFeatureInDaemon(
           );
           return { status: 'refused', reason: 'save-failed' };
         }
-        // Final dispatch boundary, after every queue and outbox wait: the
-        // account must still be the one this request was bound to.
         if ((await readActiveMainAccountId()) !== expectedAccountId) {
           return { status: 'refused', reason: 'account-unavailable' };
         }
-        // A newer Privacy choice saved while this opt-in waited (ownership
-        // recovery, earlier saves, outbox drain) wins over the opt-in.
         if (readTelemetrySharingChoiceRevision() !== choiceRevision) {
           logMainProcessWarn('Telemetry sharing enable superseded', {
             operation: OP_ENABLE,
@@ -348,12 +319,4 @@ export async function enableTelemetrySharingForFeatureInDaemon(
     return { status: 'refused', reason: 'save-failed' };
   }
   return serialized.result;
-}
-
-/** Tests only: abort and reset the shared main-process telemetry-sharing session. */
-export function resetDaemonTelemetrySharingSessionForTests(): void {
-  owner.abort();
-  owner = new AbortController();
-  refreshedHandoverDaemonKey = null;
-  inFlightAcquire = null;
 }

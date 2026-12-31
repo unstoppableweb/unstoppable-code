@@ -7,24 +7,9 @@ import type {
 } from '@canopy/protocol/canopy-core';
 
 import { isPluginFreeClaudeTurn } from '../claude-worker-turn';
+import { pinnedConnectionIsRouted } from '../pinned-connection';
 import type { AdmittedTurnApprovalKey } from './admitted-turn-approvals';
 
-/*
- * The shared launch resolver (CAN-6995 S5c-1): what any host that serves a
- * turn from its portable launch checks before it starts anything. A host
- * resolves the launch's references through its own port: the worker root,
- * the core's admitted approval and the billing routes. A turn that carries
- * no launch, or whose references the host cannot resolve, is refused before
- * a provider process or session exists, so a host that cannot serve a turn
- * starts nothing for it. The daemon's agent worker serves only from the
- * launch: it has no staged closure to fall back to.
- */
-
-/**
- * A scope-bound snapshot from the daemon authorities, never supplied by
- * the caller. A missing, stale or not-yet-loaded view must return null.
- * Reads are synchronous so no queued update can interleave with the post.
- */
 export interface ClaudeTurnCapabilities {
   readonly preferencesRevision: number;
   readonly pluginDefaultsRevision: number;
@@ -35,32 +20,19 @@ export interface ClaudeTurnCapabilities {
   readonly ambient: 'none' | 'present' | 'unknown';
 }
 
-/** How a serving host resolves a launch's references. */
 export interface TurnLaunchReferencePort {
   readClaudeCapabilities?(
     scope: WorkerAgentTurnRunParams['scope'],
   ): ClaudeTurnCapabilities | null;
-  /** Whether this host serves the worker root. */
   hasRoot(cwdRootId: string): boolean;
-  /**
-   * Whether the core admitted this approval for this turn at this revision.
-   * The host reads the admitted rules by the id, never from the launch.
-   */
   hasAdmission(
     admissionId: string,
     key: AdmittedTurnApprovalKey,
     policyRevision: number,
   ): boolean;
-  /** Whether this host serves the billing route. */
   servesRoute(
     route: WorkerAgentTurnLaunch['billing']['routes'][number],
   ): boolean;
-  /**
-   * Whether the core admitted this approval for this subagent run at this
-   * revision (CAN-9909). Admitted turn approvals are keyed by turn run, so a
-   * subagent needs its own key. A port without it resolves no subagent
-   * admission, and every subagent run is refused `admission_unknown`.
-   */
   hasSubagentAdmission?(
     admissionId: string,
     key: SubagentApprovalKey,
@@ -68,7 +40,6 @@ export interface TurnLaunchReferencePort {
   ): boolean;
 }
 
-/** What a subagent run's admitted approval is keyed by. */
 export interface SubagentApprovalKey {
   readonly subagentRunId: string;
   readonly delegationId: string;
@@ -77,7 +48,6 @@ export interface SubagentApprovalKey {
 }
 
 export const TURN_LAUNCH_REFUSALS = [
-  /** The params carry no launch; only a host that staged the run serves it. */
   'launch_missing',
   'capability_unavailable',
   'root_unknown',
@@ -88,9 +58,7 @@ export const TURN_LAUNCH_REFUSALS = [
 
 export type TurnLaunchRefusal = (typeof TURN_LAUNCH_REFUSALS)[number];
 
-/** The provider session the turn starts in. */
 export interface ResolvedTurnSession {
-  /** The provider conversation to resume; null starts a new session. */
   readonly providerSessionId: string | null;
 }
 
@@ -108,8 +76,6 @@ export function claudeLaunchMatches(
 ): boolean {
   const projection = params.launch?.claude;
   if (!projection) {
-    // The existing generic harness has no capability authority. Once
-    // composed, a Claude send cannot bypass it by omitting the member.
     return (
       params.launch?.executionHarness !== 'claude' &&
       (params.providerId !== 'claude' ||
@@ -126,8 +92,6 @@ export function claudeLaunchMatches(
       current.pluginDefaultsRevision !== projection.pluginDefaultsRevision
     )
       return false;
-    // Without selection authority the only canonical pair list is [].
-    // Refuse every directory before examining manifests or resolving paths.
     for (const refs of [
       current.plugins,
       current.skills,
@@ -142,12 +106,10 @@ export function claudeLaunchMatches(
         .digest('hex') === projection.fingerprint
     );
   } catch {
-    // The authority's exception may contain private configuration.
     return false;
   }
 }
 
-/** Resolves a turn's launch through the serving host's port. */
 export function resolveTurnLaunchReferences(
   params: WorkerAgentTurnRunParams,
   port: TurnLaunchReferencePort,
@@ -155,8 +117,6 @@ export function resolveTurnLaunchReferences(
 ): TurnLaunchResolution {
   const launch = params.launch;
   if (!launch) return { ok: false, refusal: 'launch_missing' };
-  // A projected launch is checked against the current capabilities before
-  // anything else the host resolves for it.
   if (launch.claude && !claudeLaunchMatches(params, port))
     return { ok: false, refusal: 'capability_unavailable' };
   if (!port.hasRoot(launch.cwdRootId))
@@ -169,33 +129,39 @@ export function resolveTurnLaunchReferences(
     )
   )
     return { ok: false, refusal: 'admission_unknown' };
+  if (!pinnedConnectionIsRouted(params.providerId, launch))
+    return { ok: false, refusal: 'route_unserved' };
   if (launch.routing) {
     const { billing } = launch;
+    const native = launch.routing.route === 'native_subscription';
+    const ownCodexKey =
+      native && params.providerId === 'codex' && launch.routing.userCredential;
     if (
-      params.providerId !== 'claude' ||
-      launch.executionHarness !== 'claude' ||
-      launch.routing.route !== 'native_subscription' ||
+      (params.providerId !== 'claude' &&
+        (params.providerId !== 'codex' || (native && !ownCodexKey))) ||
+      launch.executionHarness !== params.providerId ||
       billing.routes.length !== 0 ||
       billing.accountProxy !== 'off' ||
-      billing.requiredAccountProxyConnectionId !== null ||
-      [params.model, launch.model.selectedModelId].some(
-        (id) => id !== null && (id.includes('@') || !isNativeClaudeModel?.(id)),
-      )
+      (native &&
+        [params.model, launch.model.selectedModelId].some(
+          (id) =>
+            id !== null &&
+            (id.includes('@') || (!ownCodexKey && !isNativeClaudeModel?.(id))),
+        )) ||
+      (!native && launch.routing.userCredential) ||
+      ((!native || ownCodexKey) && params.model === null)
     )
       return { ok: false, refusal: 'route_unserved' };
-    if (launch.routing.quota === 'reached')
+    if (native && launch.routing.quota === 'reached')
       return { ok: false, refusal: 'quota_reached' };
   }
   if (!launch.billing.routes.every((route) => port.servesRoute(route)))
     return { ok: false, refusal: 'route_unserved' };
-  // An unprojected Claude turn is refused last, so every other reference
-  // keeps its own answer and the refusal means only the missing projection.
   if (!launch.claude && !claudeLaunchMatches(params, port))
     return { ok: false, refusal: 'capability_unavailable' };
   return {
     ok: true,
     launch,
-    // The launch's id exactly: never another session the host remembers.
     session: { providerSessionId: launch.session.providerSessionId },
   };
 }
@@ -204,12 +170,6 @@ export type SubagentLaunchResolution =
   | { readonly ok: true; readonly launch: WorkerAgentSubagentLaunch }
   | { readonly ok: false; readonly refusal: TurnLaunchRefusal };
 
-/**
- * Resolves a subagent run's launch through the serving host's port, with the
- * same checks as a turn's (CAN-9909): the worker root, the core's admitted
- * approval for this run at its revision, and every billing route. A port
- * with no subagent admission lookup refuses every run.
- */
 export function resolveSubagentLaunchReferences(
   params: WorkerAgentSubagentRunParams,
   port: TurnLaunchReferencePort,
@@ -236,7 +196,6 @@ export function resolveSubagentLaunchReferences(
   return { ok: true, launch };
 }
 
-/** A port that resolves nothing, for a host composed with no references. */
 export const NO_TURN_LAUNCH_REFERENCES: TurnLaunchReferencePort = Object.freeze(
   {
     hasRoot: () => false,

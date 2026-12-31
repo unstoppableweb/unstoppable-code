@@ -15,17 +15,32 @@ import * as fs from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { normalizeInstalledAt } from '@canopy/protocol/installed-items';
 import { CanopyOperationError } from '../../runtime/errors';
+import {
+  ExecutionSecretSourceUnavailableError,
+  MCP_SERVER_SECRETS_UNAVAILABLE_REPAIR,
+} from '../execution-secrets/errors';
+import { realPathOrMissing } from '../path-safety';
 import { readMcpDefaultHttpAuthHandler } from './mcp-server-preferences';
-import type {
-  McpHttpAuthHandler,
-  McpOAuthConfigData,
-  McpServerConfigData,
-  McpServerConfigSummary,
-  McpServerCuratedMetadata,
-  McpServerData,
-  McpServerDefinitionData,
-  McpServerIndexEntry,
-  McpServerScope,
+import { mcpServerFileRevision } from './mcp-transport-digest';
+import {
+  hasMcpServerVaultSlots,
+  isMcpServerVaultSlot,
+  MCP_SERVER_VAULT_GENERATION_KEY,
+  MCP_SERVER_VAULT_SLOTS_KEY,
+  NO_MCP_SERVER_VAULT_SLOTS,
+  readMcpServerVaultGeneration,
+  readMcpServerVaultSlots,
+  type McpHttpAuthHandler,
+  type McpOAuthConfigData,
+  type McpServerConfigData,
+  type McpServerConfigSummary,
+  type McpServerCuratedMetadata,
+  type McpServerData,
+  type McpServerDefinitionData,
+  type McpServerIndexEntry,
+  type McpServerScope,
+  type McpServerVaultGeneration,
+  type McpServerVaultSlots,
 } from '@canopy/protocol/mcp-servers';
 import type {
   CatalogMcpServerDeletePrecondition,
@@ -36,6 +51,11 @@ import type {
   CatalogMcpServerSaveParams,
 } from '@canopy/protocol/canopy-core';
 import {
+  mapMcpServerStoredSecretValues,
+  mcpServerFileKeptSlots,
+  mcpServerHasUnfilledVaultSlot,
+  mcpServerStoredSecretSlots,
+  mcpServerStoredSecretSlotsLazy,
   mergeMcpControllerServerUrls,
   projectMcpServerFileView,
   resolveMcpServerSecretInputs,
@@ -48,9 +68,12 @@ import {
 import {
   heldMcpServerSecrets,
   MCP_SERVER_SECRETS_DOCUMENT_BASE_BYTES,
+  MCP_SERVER_SECRETS_STRIPPED_VERSION,
   mcpServerSecretsDocumentBytes,
   mcpServerSecretsEncodedEntryBytes,
+  mcpServerEntryGeneration,
   mcpServerSecretsEntry,
+  mcpServerVaultKey,
   mcpServerSecretsHeldEntryBytes,
   mergeMcpServerSecrets,
   sameMcpServerSecretsDocument,
@@ -145,12 +168,7 @@ export class McpRemovalRefusedError extends Error {
   }
 }
 
-/**
- * A delete failed before its definition was gone (the unlink itself or an
- * earlier step), so nothing was removed: not even the index row (CAN-10242).
- */
 export class McpServerUnlinkError extends Error {
-  // `declare`: only some programs' libs give Error a `cause`.
   declare readonly cause?: unknown;
 
   constructor(cause: unknown) {
@@ -160,23 +178,17 @@ export class McpServerUnlinkError extends Error {
   }
 }
 
-/**
- * A value read whose vault document could not be read (CAN-10581 M-1b). It
- * has no cause: the vault's failure stays in the vault.
- */
-export class McpServerSecretsUnavailableError extends Error {
+export class McpServerSecretsUnavailableError extends ExecutionSecretSourceUnavailableError {
   constructor() {
-    super('MCP server secrets are unavailable.');
+    super(
+      'MCP server secrets are unavailable.',
+      MCP_SERVER_SECRETS_UNAVAILABLE_REPAIR,
+    );
     this.name = 'McpServerSecretsUnavailableError';
   }
 }
 
-/**
- * A toggle that failed once its writes began: the definition or the index
- * may have changed, so it is not a rejection (CAN-10242).
- */
 export class McpPublicationUncertainError extends Error {
-  // `declare`: only some programs' libs give Error a `cause`.
   declare readonly cause?: unknown;
 
   constructor(cause: unknown) {
@@ -190,7 +202,6 @@ function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Whether a catalog's entry for `curatedKey` needs provider OAuth; undefined without one. */
 function curatedProviderRequirement(
   servers: readonly unknown[],
   curatedKey: string,
@@ -243,14 +254,13 @@ function isServerFileName(name: string): boolean {
   return /^server-.+\.json$/.test(name);
 }
 
-/** `document` without the entries of servers whose file `names` lacks. */
 function withListedMcpServerSecrets(
   document: McpServerSecretsDocument,
   names: readonly string[],
 ): McpServerSecretsDocument {
   const listed = new Set(names);
   return {
-    version: 1,
+    version: document.version,
     servers: Object.fromEntries(
       Object.entries(document.servers).filter(([id]) =>
         listed.has(`server-${id}.json`),
@@ -473,6 +483,11 @@ export function normalizePersistedMcpServerFile(
 }
 
 type DocumentRead = { text: string } | { error: unknown };
+
+export interface McpServerFileRead {
+  readonly file: McpServerFileDocument;
+  readonly revision: string;
+}
 type Classified<T> =
   | { kind: 'absent' }
   | { kind: 'valid'; value: T }
@@ -486,6 +501,8 @@ interface IndexDoc {
 interface ServerDoc {
   raw: JsonObject;
   file: McpServerFileDocument;
+  vaultSlots: McpServerVaultSlots;
+  vaultGeneration: McpServerVaultGeneration;
 }
 
 function parseEnvelope(read: DocumentRead): Classified<JsonObject> {
@@ -566,11 +583,6 @@ function isMcpHttpAuthHandler(value: unknown): value is McpHttpAuthHandler {
   return value === 'canopy' || value === 'provider' || value === 'account';
 }
 
-/**
- * One stored row as a `presentation` index lists it (CAN-10371): a row whose
- * core fields and configs are valid is kept, without only its invalid
- * optional fields; any other row is left out.
- */
 function salvageIndexEntry(value: unknown): McpServerIndexEntry | undefined {
   if (!isJsonObject(value)) return undefined;
   const {
@@ -598,12 +610,6 @@ function salvageIndexEntry(value: unknown): McpServerIndexEntry | undefined {
   };
 }
 
-/**
- * Every stored row's routing fields, read as main read them before the
- * daemon served the index: any object row with a string id, in file order,
- * each field kept only when valid. An id no server file can have is left
- * out, as {@link toProtocolIndexEntry} leaves it out: nothing routes it.
- */
 function lenientRoutingRows(
   rows: readonly unknown[],
 ): CatalogMcpServerIndexRoutingRow[] {
@@ -631,15 +637,6 @@ function lenientRoutingRows(
   });
 }
 
-/**
- * The presentation read behind `index.list` when the index can't be
- * classified (CAN-10371). Only an unreadable file or invalid JSON is
- * `unusable`, matching what Remote Control's list refused before it moved
- * to the daemon; any parsed document is `presentation`, listing each row
- * {@link salvageIndexEntry} keeps (a version other than 1 lists none). A
- * document with a `servers` array also carries every row's routing fields,
- * so a row left out still routes as it did.
- */
 function presentIndexDocument(read: DocumentRead): {
   index: McpServersIndexDocument;
   state: CatalogMcpServerIndexState;
@@ -671,10 +668,6 @@ function presentIndexDocument(read: DocumentRead): {
   return { index: { version: 1, servers }, state: 'presentation', routing };
 }
 
-/**
- * Leaves out rows whose server file is gone (`mcpIndexRowHasDefinition`);
- * `null` names (a directory that can't be listed) keep every row.
- */
 function keepPresentDefinitions(
   index: McpServersIndexDocument,
   definitionNames: readonly string[] | null,
@@ -699,20 +692,8 @@ async function readDocumentAt(path: string): Promise<DocumentRead> {
   }
 }
 
-// Each retry needs another publication to cross the two reads.
 const INDEX_LISTING_READ_ATTEMPTS = 3;
 
-/**
- * The device index as `index.list` lists it, read-only: no lock, journal
- * recovery or URL backfill. The daemon's plugin catalog reads it so its
- * picker classifies, projects and refuses an `unusable` index exactly as
- * main's catalog over `index.list` does (CAN-10371).
- *
- * The index and the directory are two reads. When a row is left out for a
- * missing file and `index.json` changed in between, a save and a delete may
- * have paired one index with another state's files, so it reads both again;
- * past the retries it lists the last pair.
- */
 export async function readMcpServerIndexListing(dataRoot: string): Promise<{
   readonly state: CatalogMcpServerIndexState;
   readonly servers: CatalogMcpServerIndexEntry[];
@@ -770,7 +751,15 @@ function classifyServerDocument(
   if (hasDuplicate(file.server.configs.map((config) => config.id))) {
     return { kind: 'malformed', detail: 'duplicate config ids' };
   }
-  return { kind: 'valid', value: { raw: parsed.value, file } };
+  return {
+    kind: 'valid',
+    value: {
+      raw: parsed.value,
+      file,
+      vaultSlots: readMcpServerVaultSlots(parsed.value),
+      vaultGeneration: readMcpServerVaultGeneration(parsed.value),
+    },
+  };
 }
 
 function requireMutableState<T>(
@@ -890,9 +879,17 @@ function child(value: unknown, key: string): unknown {
   return isJsonObject(value) ? value[key] : undefined;
 }
 
+type VaultSlotsMarker =
+  | 'keep'
+  | {
+      readonly slots: readonly string[];
+      readonly generation: 'kept' | 'none' | { readonly id: string };
+    };
+
 function overlayServerDocument(
   current: JsonObject | undefined,
   server: McpServerData,
+  marker: VaultSlotsMarker,
 ): JsonObject {
   const rawServer = child(current, 'server');
   const rawDefinition = child(rawServer, 'definition');
@@ -933,8 +930,22 @@ function overlayServerDocument(
     ...extensions(rawConfigs.get(config.id), CONFIG_FIELDS),
     ...config,
   }));
+  const kept = extensions(current, SERVER_FILE_FIELDS);
+  if (marker !== 'keep') {
+    delete kept[MCP_SERVER_VAULT_SLOTS_KEY];
+    if (marker.slots.length === 0 || marker.generation !== 'kept')
+      delete kept[MCP_SERVER_VAULT_GENERATION_KEY];
+  }
   return {
-    ...extensions(current, SERVER_FILE_FIELDS),
+    ...kept,
+    ...(marker !== 'keep' &&
+    marker.slots.length > 0 &&
+    typeof marker.generation === 'object'
+      ? { [MCP_SERVER_VAULT_GENERATION_KEY]: marker.generation.id }
+      : {}),
+    ...(marker !== 'keep' && marker.slots.length > 0
+      ? { [MCP_SERVER_VAULT_SLOTS_KEY]: [...marker.slots] }
+      : {}),
     version: 1,
     server: {
       ...extensions(rawServer, SERVER_FIELDS),
@@ -975,7 +986,11 @@ function overlayIndexEntry(
 function serializeServerOutput(
   value: JsonObject,
   id: string,
-): { text: string; file: McpServerFileDocument } {
+): {
+  text: string;
+  file: McpServerFileDocument;
+  vaultSlots: McpServerVaultSlots;
+} {
   const text = JSON.stringify(value, null, 2);
   const state = classifyServerDocument({ text }, id);
   if (state.kind !== 'valid') {
@@ -983,7 +998,166 @@ function serializeServerOutput(
       `Invalid MCP server: ${state.kind === 'absent' ? 'empty' : state.detail}`,
     );
   }
-  return { text, file: state.value.file };
+  return { text, file: state.value.file, vaultSlots: state.value.vaultSlots };
+}
+
+function strippedServer(
+  server: McpServerData,
+  slots: McpServerSecretsEntrySlots,
+  generation: string | undefined,
+  kept: ReadonlySet<string>,
+): {
+  server: McpServerData;
+  marker: string[];
+  collided: boolean;
+} {
+  const held = new Map(Object.entries(slots));
+  const seen = new Set<string>();
+  const collisions = new Set<string>();
+  for (const { slot } of mcpServerStoredSecretSlotsLazy(server)) {
+    if (seen.has(slot)) collisions.add(slot);
+    seen.add(slot);
+  }
+  const marker = new Set<string>();
+  const stripped = mapMcpServerStoredSecretValues(
+    server,
+    ({ slot, value, destination }) => {
+      if (value.length === 0 || collisions.has(slot) || kept.has(slot))
+        return value;
+      const key = mcpServerVaultKey(generation, slot);
+      const entry = key === undefined ? undefined : held.get(key);
+      if (entry?.value !== value || entry.destination !== destination)
+        return value;
+      marker.add(slot);
+      return '';
+    },
+  );
+  return {
+    server: stripped,
+    marker: [...marker],
+    collided: collisions.size > 0,
+  };
+}
+
+function setRawString(
+  target: unknown,
+  key: string,
+  value: string | undefined,
+): void {
+  if (
+    value !== undefined &&
+    isJsonObject(target) &&
+    typeof target[key] === 'string'
+  )
+    target[key] = value;
+}
+
+function withRawStoredSecretValues(
+  raw: JsonObject,
+  server: McpServerData,
+  marker: readonly string[],
+  keepGeneration: boolean,
+): JsonObject {
+  const next = structuredClone(raw);
+  const rawServer = child(next, 'server');
+  const rawDefinition = child(rawServer, 'definition');
+  const { definition } = server;
+  const rawHeaders = child(rawDefinition, 'headers');
+  for (const [name, value] of Object.entries(definition.headers ?? {}))
+    setRawString(rawHeaders, name, value);
+  setRawString(
+    child(rawDefinition, 'oauth'),
+    'clientSecret',
+    definition.oauth?.clientSecret,
+  );
+  const rawConfigs = objectsById(child(rawServer, 'configs'));
+  for (const config of server.configs) {
+    const rawConfig = rawConfigs.get(config.id);
+    const rawEnv = child(rawConfig, 'envVars');
+    for (const [key, value] of Object.entries(config.envVars))
+      setRawString(rawEnv, key, value);
+    const rawExtra = child(rawConfig, 'extraHeaders');
+    for (const [name, value] of Object.entries(config.extraHeaders))
+      setRawString(rawExtra, name, value);
+    setRawString(rawConfig, 'authToken', config.authToken);
+  }
+  if (marker.length > 0) next[MCP_SERVER_VAULT_SLOTS_KEY] = [...marker];
+  else delete next[MCP_SERVER_VAULT_SLOTS_KEY];
+  if (marker.length === 0 || !keepGeneration)
+    delete next[MCP_SERVER_VAULT_GENERATION_KEY];
+  return next;
+}
+
+function newVaultGeneration(held: McpServerSecretsEntrySlots): string {
+  const keys = Object.keys(held);
+  let generation: string;
+  do generation = randomUUID();
+  while (keys.some((key) => key.startsWith(`${generation}:`)));
+  return generation;
+}
+
+interface MarkedServerFile {
+  readonly file: McpServerFileDocument;
+  readonly vaultSlots: McpServerVaultSlots;
+  readonly vaultGeneration: McpServerVaultGeneration;
+}
+
+function parseServerRaw(text: string, id: string): MarkedServerFile {
+  const parsed: unknown = JSON.parse(text);
+  return {
+    file: normalizePersistedMcpServerFile(parsed, id),
+    vaultSlots: readMcpServerVaultSlots(parsed),
+    vaultGeneration: readMcpServerVaultGeneration(parsed),
+  };
+}
+
+export type StoredMcpServers = (
+  held: McpServerSecretsDocument | undefined,
+) => readonly McpServerData[];
+
+export type McpServerSlotsNeeded = (id: string, slot: string) => boolean;
+
+function mergeForValues(
+  id: string,
+  server: McpServerData,
+  held: McpServerSecretsDocument | undefined,
+  vaultSlots: McpServerVaultSlots,
+  vaultGeneration: McpServerVaultGeneration,
+  needs?: McpServerSlotsNeeded,
+): McpServerData {
+  if (!hasMcpServerVaultSlots(vaultSlots)) return server;
+  const merged =
+    held === undefined
+      ? server
+      : mergeMcpServerSecrets(id, server, held, vaultSlots, vaultGeneration);
+  if (
+    needs === undefined
+      ? mcpServerHasUnfilledVaultSlot(merged, vaultSlots)
+      : mcpServerStoredSecretSlots(merged).some(
+          ({ slot, value }) =>
+            value.length === 0 &&
+            isMcpServerVaultSlot(vaultSlots, slot) &&
+            needs(id, slot),
+        )
+  )
+    throw new McpServerSecretsUnavailableError();
+  return merged;
+}
+
+function hasLostVaultSlot(
+  { file: { server }, vaultSlots, vaultGeneration }: ServerDoc,
+  held: McpServerSecretsDocument | undefined,
+): boolean {
+  const inFile = new Map(
+    mcpServerStoredSecretSlots(server).map(({ slot, value }) => [slot, value]),
+  );
+  const saved = held && heldMcpServerSecrets(held, server.definition.id);
+  const inVault = new Map(Object.entries(saved ?? {}));
+  const marked = vaultSlots === 'every-empty-slot' ? inFile.keys() : vaultSlots;
+  return [...marked].some((slot) => {
+    const key = mcpServerVaultKey(vaultGeneration, slot);
+    return !inFile.get(slot) && !(key && inVault.get(key)?.value);
+  });
 }
 
 function serializeIndexOutput(value: JsonObject): string {
@@ -1022,8 +1196,6 @@ function lacksUrlIndexFields(entry: McpServerIndexEntry): boolean {
   );
 }
 
-// An id no server file can have has nothing to backfill from; naming its
-// path would fail the whole list (CAN-10371).
 function mayNeedUrlBackfill(entry: McpServerIndexEntry): boolean {
   return lacksUrlIndexFields(entry) && /^[a-f0-9-]{1,256}$/.test(entry.id);
 }
@@ -1086,16 +1258,9 @@ function sameIds(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((id) => right.includes(id));
 }
 
-/** Name and description bounds a save applies (`McpServerIndexEntrySchema`). */
 const INDEX_REPLY_NAME_MAX = 512;
 const INDEX_REPLY_DESCRIPTION_MAX = 16_384;
 
-/**
- * The reply carries every value the stored index holds (CAN-10371), except a
- * row whose id no server file can have (empty or over 256), which is left
- * out so it can't fail the whole list. Names and descriptions are truncated
- * to the save bounds, as `get` does.
- */
 function toProtocolIndexEntry(
   entry: McpServerIndexEntry,
 ): CatalogMcpServerIndexEntry | null {
@@ -1150,7 +1315,6 @@ async function retryTransientFs(work: () => Promise<void>): Promise<void> {
       await work();
       return;
     } catch (error) {
-      // Not instanceof Error: fs errors come from another realm under Jest.
       const code: unknown =
         error !== null && typeof error === 'object'
           ? Reflect.get(error, 'code')
@@ -1164,10 +1328,8 @@ async function retryTransientFs(work: () => Promise<void>): Promise<void> {
   }
 }
 
-// Outside the `.index.json.` temporary-file prefix and the server-file pattern.
 const PUBLICATION_JOURNAL_FILE = '.index-publication.json';
 
-/** The intent of a definition-and-index publication; holds no secrets. */
 type PublicationJournal = {
   version: 1;
   op: 'save';
@@ -1216,23 +1378,8 @@ function asRemovalRefusal(error: unknown): unknown {
     : new McpRemovalRefusedError(`${error.document}_${error.state}`);
 }
 
-/**
- * Wraps a delete's writes (CAN-10242): it checks scope the gate itself does
- * not hold, then runs `write`, and holds that scope until `write` settles,
- * so the check and the writes form one critical section. A throw before
- * `write` refuses with nothing written.
- */
 export type McpDeleteWriteGuard = (write: () => Promise<void>) => Promise<void>;
 
-/**
- * Runs `commit` only while a delete's admitted scope holds (CAN-10242), with
- * nothing able to change that scope until `commit` settles. When the scope
- * no longer holds it throws `McpRemovalRefusedError('scope_changed')`
- * without running `commit`. Other scope goes to `commit` as its write
- * guard, which `commit` runs its writes in after its last read (or runs
- * empty when it has nothing to write). Inside the guard, `commit` checks the
- * definition's identity again and refuses `state_changed` if it moved.
- */
 export type McpDeleteScopeGate = (
   commit: (guardWrite?: McpDeleteWriteGuard) => Promise<void>,
 ) => Promise<void>;
@@ -1250,33 +1397,19 @@ function abortReasonOf(signal: AbortSignal): Error {
 export interface McpServerDiskRepositoryOptions {
   readonly withProcessFileLock?: McpProcessFileLock;
   readonly rename?: (source: string, target: string) => Promise<void>;
-  /**
-   * The removal evidence store (CAN-10223). Without it, inspection and
-   * forced removal refuse; the other operations are unaffected.
-   */
   readonly removalEvidence?: McpRemovalEvidenceHost;
-  /**
-   * Failures that never fail the caller: journal writes and removal, and
-   * recovery during `index.list` or before a removal turn.
-   */
   readonly warn?: (message: string, error: unknown) => void;
-  /**
-   * The curated catalog's freshness-aware listing (a fresh cache, else
-   * Cloud, else the last cached copy), as main's in-process writer read it.
-   * Without it the provider-auth policy reads only the cached copy.
-   */
   readonly listCuratedCatalog?: () => Promise<{
     readonly servers: readonly unknown[];
   }>;
-  /**
-   * The `mcp-server` vault document (CAN-10581 M-1b), kept in step with the
-   * server files in their disk turns. Without it nothing is kept, and value
-   * reads read the files alone.
-   */
   readonly secrets?: McpServerSecretsStore;
+  readonly strip?: boolean;
+  readonly pendingRemovalServerIds?: () => Promise<{
+    readonly serverIds: ReadonlySet<string>;
+    readonly incomplete: boolean;
+  }>;
 }
 
-/** The vault document as a disk turn read it; `unavailable` when it couldn't be. */
 type SecretsRead = McpServerSecretsDocument | 'unavailable';
 
 const EMPTY_SECRETS_DOCUMENT: McpServerSecretsDocument = Object.freeze({
@@ -1284,9 +1417,118 @@ const EMPTY_SECRETS_DOCUMENT: McpServerSecretsDocument = Object.freeze({
   servers: Object.freeze({}),
 });
 
-// CAN-10581 M-1b: the files keep every value, so an empty slot was cleared
-// and the document never fills it. M-1d switches to 'stripped' with the strip.
-const EMPTY_FILE_SLOTS: 'cleared' | 'stripped' = 'cleared';
+type MarkedServer = readonly [
+  id: string,
+  server: McpServerData | undefined,
+  vaultSlots: McpServerVaultSlots,
+  vaultGeneration: McpServerVaultGeneration,
+];
+
+type StripOutcome =
+  | { readonly kind: 'unchanged' }
+  | { readonly kind: 'kept' }
+  | { readonly kind: 'stripped'; readonly text: string };
+
+type SecretsSync = 'committed' | 'failed';
+
+function planSecretsDocument(
+  held: McpServerSecretsDocument,
+  servers: readonly MarkedServer[],
+  maxBytes: number,
+): {
+  readonly next: McpServerSecretsDocument;
+  readonly skipped: ReadonlySet<string>;
+} {
+  const skipped = new Set<string>();
+  const growing: {
+    id: string;
+    slots: McpServerSecretsEntrySlots;
+    bytes: number;
+    heldBytes: number;
+  }[] = [];
+  let next = held;
+  for (const [id, server, vaultSlots, vaultGeneration] of servers) {
+    let slots: McpServerSecretsEntrySlots | undefined;
+    let bytes = 0;
+    if (server !== undefined) {
+      const generation = mcpServerEntryGeneration(held, vaultGeneration);
+      if (generation === null) continue;
+      const entry = mcpServerSecretsEntry(
+        id,
+        mergeMcpServerSecrets(id, server, held, vaultSlots, generation),
+        maxBytes,
+        generation,
+      );
+      if (entry === undefined) {
+        skipped.add(id);
+        continue;
+      }
+      if (entry.bytes > 0) ({ slots, bytes } = entry);
+    }
+    const current = heldMcpServerSecrets(next, id);
+    if (sameMcpServerSecretsEntry(current, slots)) continue;
+    const heldBytes =
+      current === undefined
+        ? 0
+        : mcpServerSecretsEncodedEntryBytes(id, current);
+    if (slots !== undefined && bytes > heldBytes)
+      growing.push({ id, slots, bytes, heldBytes });
+    else next = withMcpServerSecrets(next, id, slots);
+  }
+  if (growing.length > 0) {
+    let size = mcpServerSecretsDocumentBytes(next);
+    let entries = Object.keys(next.servers).length;
+    for (const { id, slots, bytes, heldBytes } of growing) {
+      const grows =
+        bytes - heldBytes + (heldBytes === 0 && entries > 0 ? 1 : 0);
+      if (size + grows > maxBytes) {
+        skipped.add(id);
+        continue;
+      }
+      size += grows;
+      if (heldBytes === 0) entries += 1;
+      next = withMcpServerSecrets(next, id, slots);
+    }
+  }
+  return { next, skipped };
+}
+
+function sameVaultSlots(
+  a: McpServerVaultSlots,
+  b: ReadonlySet<string>,
+): boolean {
+  if (a === 'every-empty-slot') return false;
+  return a.size === b.size && [...a].every((slot) => b.has(slot));
+}
+
+function sameStoredSecretSlots(a: McpServerData, b: McpServerData): boolean {
+  const left = mcpServerStoredSecretSlots(a);
+  const right = mcpServerStoredSecretSlots(b);
+  return (
+    left.length === right.length &&
+    left.every((slot, index) => {
+      const other = right[index];
+      return (
+        other !== undefined &&
+        slot.slot === other.slot &&
+        slot.value === other.value &&
+        slot.destination === other.destination
+      );
+    })
+  );
+}
+
+function hasStripCandidate(server: McpServerData): boolean {
+  const kept = mcpServerFileKeptSlots(server);
+  const seen = new Set<string>();
+  let candidate = false;
+  for (const { slot, value } of mcpServerStoredSecretSlotsLazy(server)) {
+    if (seen.has(slot)) return false;
+    seen.add(slot);
+    if (value.length > 0 && !kept.has(slot)) candidate = true;
+  }
+  return candidate;
+}
 
 const VALID_REMOVAL_CONFIG_ID = /^[a-f0-9-]{1,256}$/;
 
@@ -1305,6 +1547,15 @@ export class McpServerDiskRepository {
     | McpServerDiskRepositoryOptions['listCuratedCatalog']
     | undefined;
   private readonly secrets: McpServerSecretsStore | undefined;
+  private readonly strip: boolean;
+  private readonly pendingRemovalServerIds:
+    | McpServerDiskRepositoryOptions['pendingRemovalServerIds']
+    | undefined;
+  private readonly stripSkipped = new Map<string, string>();
+  private stripQueued = false;
+  private queuedStrip: Promise<void> = Promise.resolve();
+  private stripRetryAt = 0;
+  private stripSignal: AbortSignal | undefined;
 
   constructor(
     readonly dataRoot: string,
@@ -1320,6 +1571,8 @@ export class McpServerDiskRepository {
     this.warn = options?.warn ?? ((): void => undefined);
     this.listCuratedCatalog = options?.listCuratedCatalog;
     this.secrets = options?.secrets;
+    this.strip = options?.strip === true;
+    this.pendingRemovalServerIds = options?.pendingRemovalServerIds;
   }
 
   serverPath(id: string): string {
@@ -1354,7 +1607,6 @@ export class McpServerDiskRepository {
     return this.withDiskQueue(() => this.withProcessLock(mutation));
   }
 
-  /** This process's turn only; a write also needs `withProcessLock`. */
   private withDiskQueue<T>(turn: () => Promise<T>): Promise<T> {
     const next = this.diskMutation.then(turn, turn);
     this.diskMutation = next.catch((): void => undefined);
@@ -1371,14 +1623,6 @@ export class McpServerDiskRepository {
     return readDocumentAt(path);
   }
 
-  /*
-   * The vault document (CAN-10581 M-1b). Each call runs in its caller's disk
-   * turn, so it pairs with the server files that turn reads and writes. The
-   * files keep their plaintext until M-1d, so a document that can't be read
-   * or written never fails a save, delete or removal: the failure is logged,
-   * the document is left as it was, and a later turn folds the files back in.
-   */
-
   private async readSecrets(
     store: McpServerSecretsStore,
   ): Promise<SecretsRead> {
@@ -1389,122 +1633,83 @@ export class McpServerDiskRepository {
     }
   }
 
-  /**
-   * The one rule for a server's entry: it becomes `server`'s non-empty
-   * values, or is dropped when `server` is undefined, and is written only
-   * when that differs from what `held` holds. Never throws.
-   */
   private syncSecrets(
     store: McpServerSecretsStore,
     held: SecretsRead,
     id: string,
     server: McpServerData | undefined,
-  ): Promise<void> {
-    return this.syncSecretsOf(store, held, [[id, server]]);
+  ): Promise<SecretsSync> {
+    return this.syncSecretsOf(store, held, [
+      [id, server, NO_MCP_SERVER_VAULT_SLOTS, undefined],
+    ]);
   }
 
-  /**
-   * {@link syncSecrets} for several servers, in one write at most. Entries
-   * that shrink or leave are applied first, so the bound never holds them
-   * back; a growing entry it has no room left for is skipped with a warning,
-   * as its own write would have been refused.
-   */
+  private async writeSecretsEntry(
+    store: McpServerSecretsStore,
+    held: McpServerSecretsDocument,
+    id: string,
+    slots: McpServerSecretsEntrySlots,
+    versionChanged = false,
+  ): Promise<SecretsSync> {
+    const wanted = Object.keys(slots).length > 0 ? slots : undefined;
+    if (
+      !versionChanged &&
+      sameMcpServerSecretsEntry(heldMcpServerSecrets(held, id), wanted)
+    )
+      return 'committed';
+    try {
+      await store.write(withMcpServerSecrets(held, id, wanted));
+      return 'committed';
+    } catch (error) {
+      this.warn('MCP server secrets could not be written to the vault', error);
+      return 'failed';
+    }
+  }
+
   private async syncSecretsOf(
     store: McpServerSecretsStore,
     held: SecretsRead,
-    servers: readonly (readonly [string, McpServerData | undefined])[],
-  ): Promise<void> {
-    // Never replaced unread: the document holds every other server's values.
+    servers: readonly MarkedServer[],
+  ): Promise<SecretsSync> {
     if (held === 'unavailable') {
       this.warn(
         'MCP server secrets were not updated: the vault document could not be read',
         undefined,
       );
-      return;
+      return 'failed';
     }
     try {
-      const growing: {
-        id: string;
-        slots: McpServerSecretsEntrySlots;
-        bytes: number;
-        heldBytes: number;
-      }[] = [];
-      let next = held;
-      for (const [id, server] of servers) {
-        let slots: McpServerSecretsEntrySlots | undefined;
-        let bytes = 0;
-        if (server !== undefined) {
-          const entry = mcpServerSecretsEntry(
-            id,
-            mergeMcpServerSecrets(id, server, held, EMPTY_FILE_SLOTS),
-            store.maxBytes,
-          );
-          if (entry === undefined) {
-            this.warn(
-              'MCP server secrets could not be written to the vault',
-              undefined,
-            );
-            continue;
-          }
-          if (entry.bytes > 0) ({ slots, bytes } = entry);
-        }
-        const current = heldMcpServerSecrets(next, id);
-        if (sameMcpServerSecretsEntry(current, slots)) continue;
-        const heldBytes =
-          current === undefined
-            ? 0
-            : mcpServerSecretsEncodedEntryBytes(id, current);
-        if (slots !== undefined && bytes > heldBytes)
-          growing.push({ id, slots, bytes, heldBytes });
-        else next = withMcpServerSecrets(next, id, slots);
-      }
-      if (growing.length > 0) {
-        let size = mcpServerSecretsDocumentBytes(next);
-        let entries = Object.keys(next.servers).length;
-        for (const { id, slots, bytes, heldBytes } of growing) {
-          // A new entry adds a comma unless it is the first.
-          const grows =
-            bytes - heldBytes + (heldBytes === 0 && entries > 0 ? 1 : 0);
-          if (size + grows > store.maxBytes) {
-            this.warn(
-              'MCP server secrets could not be written to the vault',
-              undefined,
-            );
-            continue;
-          }
-          size += grows;
-          if (heldBytes === 0) entries += 1;
-          next = withMcpServerSecrets(next, id, slots);
-        }
-      }
+      const { next, skipped } = planSecretsDocument(
+        held,
+        servers,
+        store.maxBytes,
+      );
+      skipped.forEach(() =>
+        this.warn(
+          'MCP server secrets could not be written to the vault',
+          undefined,
+        ),
+      );
       if (next !== held) await store.write(next);
+      return skipped.size > 0 ? 'failed' : 'committed';
     } catch (error) {
       this.warn('MCP server secrets could not be written to the vault', error);
+      return 'failed';
     }
   }
 
-  /**
-   * The document a value read merges in, or undefined when the files serve
-   * alone. Never folds anything in.
-   */
   private async readSecretsForValues(
-    store: McpServerSecretsStore,
+    store: McpServerSecretsStore | undefined,
   ): Promise<McpServerSecretsDocument | undefined> {
-    const held = await this.readSecrets(store);
+    const held = store ? await this.readSecrets(store) : undefined;
     if (held !== 'unavailable') return held;
-    // CAN-10581 M-1c-1 (tier 2: refuse nothing that used to work): until the
-    // strip the files hold every value, which is the merged read anyway.
-    // M-1d's flip to 'stripped' refuses here; delete this fallback with it.
-    if (EMPTY_FILE_SLOTS === 'stripped')
-      throw new McpServerSecretsUnavailableError();
     this.warn(
-      'MCP server secrets were read from the server files: the vault document could not be read',
+      'MCP server secrets were read from the server files that keep them, and stripped ones are unavailable: the vault document could not be read',
       undefined,
     );
     return undefined;
   }
 
-  /** The import's write: `next` when it differs from `current`; never throws. */
   private async writeSecrets(
     store: McpServerSecretsStore,
     current: McpServerSecretsDocument,
@@ -1517,7 +1722,55 @@ export class McpServerDiskRepository {
     }
   }
 
-  /** Unlocked: whether any server file may exist; a failed listing may. */
+  private async pinnedRemovalServerIds(): Promise<
+    ReadonlySet<string> | undefined
+  > {
+    try {
+      const pinned = new Set<string>();
+      if (this.removalEvidence)
+        for (const receipt of await new McpConfigRemovalEvidence(
+          this.removalEvidence,
+        ).listReceipts())
+          pinned.add(receipt.serverId);
+      const pending = await this.pendingRemovalServerIds?.();
+      if (pending?.incomplete) {
+        this.warn(
+          'MCP server secrets were not stripped: pending uninstalls could not be read',
+          undefined,
+        );
+        return undefined;
+      }
+      for (const id of pending?.serverIds ?? []) pinned.add(id);
+      return pinned;
+    } catch (error) {
+      this.warn(
+        'MCP server secrets were not stripped: removal receipts could not be read',
+        error,
+      );
+      return undefined;
+    }
+  }
+
+  private queueStrip(): void {
+    if (this.stripQueued || Date.now() < this.stripRetryAt) return;
+    this.stripQueued = true;
+    this.queuedStrip = this.importSecrets(this.stripSignal)
+      .catch((error: unknown): void => {
+        this.warn('MCP server secrets were not stripped', error);
+      })
+      .finally((): void => {
+        this.stripQueued = false;
+      });
+  }
+
+  backgroundStripSettled(): Promise<void> {
+    return this.queuedStrip;
+  }
+
+  private blockStrip(): void {
+    this.stripRetryAt = Date.now() + 5 * 60_000;
+  }
+
   private async mayHoldServerFiles(): Promise<boolean> {
     try {
       return (await fs.readdir(this.dir)).some(isServerFileName);
@@ -1526,33 +1779,19 @@ export class McpServerDiskRepository {
     }
   }
 
-  /** Drops a server's entry once its definition left its live path. */
   private async dropSecrets(id: string): Promise<void> {
     const store = this.secrets;
     if (!store) return;
     await this.syncSecrets(store, await this.readSecrets(store), id, undefined);
   }
 
-  /**
-   * Folds every server file into the vault document in one disk turn: the
-   * first import, and the re-import of values main's fallback writers and
-   * older builds left only in a file. Each server's entry becomes its file's
-   * non-empty values, so a value cleared in the file leaves it too (M-1b);
-   * an entry whose server file is gone is dropped, even when an entry over
-   * the document's bound stops the fold; a damaged file keeps its entry. It
-   * queues in this process at once, so a value read issued after
-   * it waits for it. With nothing to fold in or drop, or a document it can't
-   * read, it takes no process lock, so a start with no MCP servers leaves no
-   * lock files. An abort stops it between file reads and before its write,
-   * which then writes nothing.
-   */
   async importSecrets(signal?: AbortSignal): Promise<void> {
     const store = this.secrets;
+    if (signal) this.stripSignal = signal;
     if (!store || signal?.aborted) return;
     await this.withDiskQueue(async () => {
       if (signal?.aborted) return;
       const held = await this.readSecrets(store);
-      // Quiet: the vault reports its own state, and every start would log.
       if (held === 'unavailable') return;
       if (
         Object.keys(held.servers).length === 0 &&
@@ -1569,9 +1808,13 @@ export class McpServerDiskRepository {
     signal: AbortSignal | undefined,
   ): Promise<void> {
     if (signal?.aborted) return;
-    await this.recoverPublication().catch((error: unknown): void => {
-      this.warn('MCP publication recovery failed', error);
-    });
+    const recovered = await this.recoverPublication().then(
+      (): boolean => true,
+      (error: unknown): boolean => {
+        this.warn('MCP publication recovery failed', error);
+        return false;
+      },
+    );
     let names: string[];
     try {
       names = await fs.readdir(this.dir);
@@ -1583,7 +1826,6 @@ export class McpServerDiskRepository {
       names = [];
     }
     const current = await this.readSecrets(store);
-    // Never replaced unread: the document holds every other server's values.
     if (current === 'unavailable') {
       this.warn(
         'MCP server secrets were not updated: the vault document could not be read',
@@ -1591,13 +1833,16 @@ export class McpServerDiskRepository {
       );
       return;
     }
-    // One pass, one file at a time: each entry is built against what is left
-    // of the bound, so past it the write would be refused anyway and the
-    // scan stops before holding or encoding any more.
+    const pinned =
+      this.strip && recovered ? await this.pinnedRemovalServerIds() : undefined;
+    if (pinned !== undefined) {
+      await this.stripSecretsLocked(store, signal, names, current, pinned);
+      return;
+    }
+    if (this.strip) this.blockStrip();
     const servers: [string, McpServerSecretsEntrySlots][] = [];
     let bytes = MCP_SERVER_SECRETS_DOCUMENT_BASE_BYTES;
     for (const name of names) {
-      // Shutdown may dispose the vault: stop between reads, writing nothing.
       if (signal?.aborted) return;
       const id = /^server-(.+)\.json$/.exec(name)?.[1];
       if (
@@ -1606,29 +1851,32 @@ export class McpServerDiskRepository {
         !SAFE_MCP_SERVER_ID_RE.test(id)
       )
         continue;
-      // A FIFO would block the read with the lock held: count it as damaged.
       const read = await this.readRegularFile(this.serverPath(id), true);
       const server =
         read === 'irregular' ? undefined : classifyServerDocument(read, id);
-      // The comma before every entry but the first.
       const budget = store.maxBytes - bytes - (servers.length > 0 ? 1 : 0);
       let slots: McpServerSecretsEntrySlots | undefined;
       let entryBytes: number | undefined;
-      if (server?.kind === 'valid') {
+      const generation =
+        server?.kind === 'valid'
+          ? mcpServerEntryGeneration(current, server.value.vaultGeneration)
+          : null;
+      if (server?.kind === 'valid' && generation !== null) {
         const entry = mcpServerSecretsEntry(
           id,
           mergeMcpServerSecrets(
             id,
             server.value.file.server,
             current,
-            EMPTY_FILE_SLOTS,
+            server.value.vaultSlots,
+            generation,
           ),
           budget,
+          generation,
         );
         slots = entry?.slots;
         entryBytes = entry?.bytes;
       } else {
-        // A damaged file keeps its entry.
         slots = heldMcpServerSecrets(current, id);
         if (slots === undefined) continue;
         entryBytes = mcpServerSecretsHeldEntryBytes(id, slots, budget);
@@ -1638,7 +1886,6 @@ export class McpServerDiskRepository {
           'MCP server secrets were not imported: they exceed the vault document bound',
           undefined,
         );
-        // Nothing is folded in, but a deleted server's values still leave.
         if (signal?.aborted) return;
         await this.writeSecrets(
           store,
@@ -1647,44 +1894,205 @@ export class McpServerDiskRepository {
         );
         return;
       }
-      // An entry with no value is dropped, not held.
       if (entryBytes === 0) continue;
       bytes += entryBytes + (servers.length > 0 ? 1 : 0);
       servers.push([id, slots]);
     }
     if (signal?.aborted) return;
-    // An entry whose server file is gone is never carried over.
     await this.writeSecrets(store, current, {
-      version: 1,
+      version: current.version,
       servers: Object.fromEntries(servers),
     });
   }
 
-  /**
-   * Server `id` as execution reads its values (CAN-10581 M-1b): the strict
-   * file read under the disk lock, merged with the vault document. Undefined
-   * when the file is absent or no file can have that id; a damaged file
-   * throws as `readServerForMutation` does. Until the strip (M-1d), a
-   * document that can't be read serves the file and warns. Structure reads
-   * (`readServerRaw`, `loadServerView`, the index list) never read the vault.
-   */
+  private async stripSecretsLocked(
+    store: McpServerSecretsStore,
+    signal: AbortSignal | undefined,
+    names: readonly string[],
+    current: McpServerSecretsDocument,
+    pinned: ReadonlySet<string>,
+  ): Promise<void> {
+    const scanned: { id: string; text: string; doc: ServerDoc }[] = [];
+    for (const name of names) {
+      if (signal?.aborted) return;
+      const id = /^server-(.+)\.json$/.exec(name)?.[1];
+      if (
+        id === undefined ||
+        id.length > 256 ||
+        !SAFE_MCP_SERVER_ID_RE.test(id)
+      )
+        continue;
+      const read = await this.readRegularFile(this.serverPath(id), true);
+      if (read === 'irregular' || !('text' in read)) continue;
+      const state = classifyServerDocument(read, id);
+      if (state.kind === 'valid')
+        scanned.push({ id, text: read.text, doc: state.value });
+    }
+    const listed = withListedMcpServerSecrets(current, names);
+    const { next, skipped } = planSecretsDocument(
+      { version: MCP_SERVER_SECRETS_STRIPPED_VERSION, servers: listed.servers },
+      scanned.map(({ id, doc }): MarkedServer => [
+        id,
+        doc.file.server,
+        doc.vaultSlots,
+        doc.vaultGeneration,
+      ]),
+      store.maxBytes,
+    );
+    if (signal?.aborted) return;
+    let stored: McpServerSecretsDocument;
+    try {
+      if (!sameMcpServerSecretsDocument(current, next)) await store.write(next);
+      stored = (await store.read()) ?? EMPTY_SECRETS_DOCUMENT;
+    } catch (error) {
+      this.warn(
+        'MCP server secrets were not stripped: the vault document could not be written',
+        error,
+      );
+      this.blockStrip();
+      return;
+    }
+    if (!sameMcpServerSecretsDocument(stored, next)) {
+      this.warn(
+        'MCP server secrets were not stripped: the vault document did not read back as written',
+        undefined,
+      );
+      this.blockStrip();
+      return;
+    }
+    this.stripRetryAt = 0;
+    this.stripSkipped.clear();
+    for (const { id, text, doc } of scanned) {
+      if (signal?.aborted) return;
+      const outcome = this.verifiedStrip(id, doc, stored, skipped, pinned);
+      if (outcome.kind === 'unchanged') continue;
+      if (outcome.kind === 'kept') {
+        this.stripSkipped.set(id, mcpServerFileRevision(text));
+        this.warn(
+          skipped.has(id)
+            ? 'MCP server secrets were kept in a server file: they exceed the vault document bound'
+            : 'MCP server secrets were kept in a server file: they did not verify against the vault document',
+          undefined,
+        );
+        continue;
+      }
+      try {
+        await this.writeTextAtomic(this.serverPath(id), outcome.text);
+      } catch (error) {
+        this.warn(
+          'MCP server secrets were not stripped from a server file',
+          error,
+        );
+      }
+    }
+  }
+
+  private verifiedStrip(
+    id: string,
+    { raw, file, vaultSlots, vaultGeneration }: ServerDoc,
+    stored: McpServerSecretsDocument,
+    skipped: ReadonlySet<string>,
+    pinned: ReadonlySet<string>,
+  ): StripOutcome {
+    const generation = mcpServerEntryGeneration(stored, vaultGeneration);
+    const merged =
+      generation === null
+        ? file.server
+        : mergeMcpServerSecrets(
+            id,
+            file.server,
+            stored,
+            vaultSlots,
+            generation,
+          );
+    const kept = mcpServerFileKeptSlots(merged);
+    const stripped = strippedServer(
+      merged,
+      heldMcpServerSecrets(stored, id) ?? {},
+      generation ?? undefined,
+      kept,
+    );
+    const marker = new Set(stripped.marker);
+    const moves = mcpServerStoredSecretSlots(file.server).some(
+      ({ slot, value }) => value.length > 0 && !kept.has(slot),
+    );
+    if (!moves && sameVaultSlots(vaultSlots, marker))
+      return { kind: 'unchanged' };
+    if (
+      generation === null ||
+      vaultSlots === 'every-empty-slot' ||
+      skipped.has(id) ||
+      pinned.has(id) ||
+      this.serverMutations.has(id) ||
+      stripped.collided ||
+      mcpServerHasUnfilledVaultSlot(merged, vaultSlots) ||
+      mcpServerStoredSecretSlots(merged).some(
+        ({ slot, value }) =>
+          value.length > 0 && !kept.has(slot) && !marker.has(slot),
+      ) ||
+      !sameStoredSecretSlots(
+        mergeMcpServerSecrets(id, stripped.server, stored, marker, generation),
+        merged,
+      )
+    )
+      return { kind: 'kept' };
+    const redacted = (server: McpServerData): string =>
+      JSON.stringify(mapMcpServerStoredSecretValues(server, () => ''));
+    const verifies = (
+      output: ReturnType<typeof serializeServerOutput>,
+    ): boolean =>
+      redacted(output.file.server) === redacted(file.server) &&
+      sameStoredSecretSlots(
+        mergeMcpServerSecrets(
+          id,
+          output.file.server,
+          stored,
+          output.vaultSlots,
+          generation,
+        ),
+        merged,
+      );
+    const output = serializeServerOutput(
+      withRawStoredSecretValues(
+        raw,
+        stripped.server,
+        stripped.marker,
+        generation !== undefined,
+      ),
+      id,
+    );
+    return verifies(output)
+      ? { kind: 'stripped', text: output.text }
+      : { kind: 'kept' };
+  }
+
   async readServerWithSecrets(
     id: string,
   ): Promise<McpServerFileDocument | undefined> {
     return (await this.readServersWithSecrets([id])).get(id);
   }
 
-  /**
-   * {@link readServerWithSecrets} for every id in one disk turn, which reads
-   * the vault document once (CAN-10581 M-1c-1). One damaged file throws for
-   * the whole read. An abort throws as the turn starts, between file reads
-   * and before the fold-in, which then writes nothing.
-   */
-  readServersWithSecrets(
+  async readServersWithSecrets(
     ids: Iterable<string>,
     signal?: AbortSignal,
+    needs?: McpServerSlotsNeeded,
   ): Promise<ReadonlyMap<string, McpServerFileDocument | undefined>> {
-    const read = new Map<string, McpServerFileDocument | undefined>();
+    const reads = await this.readServerFilesWithSecrets(ids, signal, needs);
+    return new Map(Array.from(reads, ([id, read]) => [id, read?.file]));
+  }
+
+  private async readServerWithSecretsRevision(
+    id: string,
+  ): Promise<McpServerFileRead | undefined> {
+    return (await this.readServerFilesWithSecrets([id])).get(id);
+  }
+
+  private readServerFilesWithSecrets(
+    ids: Iterable<string>,
+    signal?: AbortSignal,
+    needs?: McpServerSlotsNeeded,
+  ): Promise<ReadonlyMap<string, McpServerFileRead | undefined>> {
+    const read = new Map<string, McpServerFileRead | undefined>();
     const readable: string[] = [];
     for (const id of new Set(ids)) {
       read.set(id, undefined);
@@ -1692,90 +2100,142 @@ export class McpServerDiskRepository {
     }
     if (readable.length === 0) return Promise.resolve(read);
     return this.withDiskMutation(async () => {
-      const files: [string, McpServerFileDocument][] = [];
+      const files: [string, ServerDoc, string][] = [];
       for (const id of readable) {
         signal?.throwIfAborted();
-        // A FIFO would block the read with the disk turn held: it is damaged.
-        const file = requireMutableState(
+        const document = await this.readRecoveryTarget(
           'server',
-          classifyServerDocument(
-            await this.readRecoveryTarget('server', this.serverPath(id)),
-            id,
-          ),
-        )?.file;
-        if (file !== undefined) files.push([id, file]);
+          this.serverPath(id),
+        );
+        const doc = requireMutableState(
+          'server',
+          classifyServerDocument(document, id),
+        );
+        if (doc !== undefined && 'text' in document)
+          files.push([id, doc, mcpServerFileRevision(document.text)]);
       }
+      const marked = files.map(([id, doc]): MarkedServer => [
+        id,
+        doc.file.server,
+        doc.vaultSlots,
+        doc.vaultGeneration,
+      ]);
       const store = this.secrets;
       const secrets =
-        files.length > 0 && store
-          ? await this.readSecretsForValues(store)
-          : undefined;
+        files.length > 0 ? await this.readSecretsForValues(store) : undefined;
       signal?.throwIfAborted();
-      if (store && secrets !== undefined)
-        // Each entry follows the file this turn read, so a value a fallback
-        // writer or an older build left only in a file is folded in now.
-        // Daemon maintenance from the on-disk files, not the caller's write,
-        // so the caller's lease does not fence it; it only warns on failure.
-        await this.syncSecretsOf(
-          store,
-          secrets,
-          files.map(([id, file]) => [id, file.server] as const),
+      const merged = files.map(
+        ([id, { file, vaultSlots, vaultGeneration }, revision]) =>
+          [
+            id,
+            {
+              ...file,
+              server: mergeForValues(
+                id,
+                file.server,
+                secrets,
+                vaultSlots,
+                vaultGeneration,
+                needs,
+              ),
+            },
+            revision,
+          ] as const,
+      );
+      const unfilled = files.some(([, { vaultSlots }], index) => {
+        const server = merged[index]?.[1].server;
+        return (
+          server !== undefined &&
+          mcpServerHasUnfilledVaultSlot(server, vaultSlots)
         );
-      for (const [id, file] of files)
-        read.set(
-          id,
-          secrets === undefined
-            ? file
-            : {
-                ...file,
-                server: mergeMcpServerSecrets(
-                  id,
-                  file.server,
-                  secrets,
-                  EMPTY_FILE_SLOTS,
-                ),
-              },
-        );
+      });
+      if (store && secrets !== undefined && !unfilled) {
+        const synced = await this.syncSecretsOf(store, secrets, marked);
+        if (
+          this.strip &&
+          synced === 'committed' &&
+          secrets.version === MCP_SERVER_SECRETS_STRIPPED_VERSION &&
+          files.some(
+            ([id, doc, revision]) =>
+              this.stripSkipped.get(id) !== revision &&
+              hasStripCandidate(doc.file.server),
+          )
+        )
+          this.queueStrip();
+      }
+      for (const [id, file, revision] of merged)
+        read.set(id, { file, revision });
       return read;
     });
   }
 
-  /**
-   * The vault document the probes build requests from (CAN-10581 M-1c-1),
-   * read once, as a merge for server files as `readServerRaw` reads them.
-   * Read those files after this settles: the read may wait behind a save,
-   * and a file read before it can be the structure that save replaced.
-   * Read-only: nothing is folded into the document. An abort rejects at
-   * once, even while the read waits for its turn.
-   */
   async readRawSecretsMerger(
     signal?: AbortSignal,
-  ): Promise<(id: string, server: McpServerData) => McpServerData> {
-    const held = await this.readSecretsForProbes(signal);
-    return (id, server) =>
-      held === undefined
-        ? server
-        : mergeMcpServerSecrets(id, server, held, EMPTY_FILE_SLOTS);
+  ): Promise<(id: string, read: MarkedServerFile) => McpServerData> {
+    const store = this.secrets;
+    const held = store
+      ? await this.inProbeTurn(signal, () => this.readSecretsForValues(store))
+      : undefined;
+    return (id, { file, vaultSlots, vaultGeneration }) =>
+      mergeForValues(id, file.server, held, vaultSlots, vaultGeneration);
   }
 
-  /**
-   * The document the probes merge in, read in this process's disk turn.
-   * Their files are read outside it, as `readServerRaw` always was: one that
-   * blocks (a FIFO) must not hold up every save behind it.
-   */
-  private readSecretsForProbes(
-    signal: AbortSignal | undefined,
-  ): Promise<McpServerSecretsDocument | undefined> {
+  readServerRawWithSecrets(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly file: McpServerFileDocument;
+    readonly vaultSlots: McpServerVaultSlots;
+    readonly merged: () => McpServerData;
+  }> {
     const store = this.secrets;
-    if (!store) return Promise.resolve(undefined);
-    if (!signal)
-      return this.withDiskQueue(() => this.readSecretsForValues(store));
+    if (!store)
+      return this.readServerRawMarked(id).then(
+        ({ file, vaultSlots, vaultGeneration }) => ({
+          file,
+          vaultSlots,
+          merged: () =>
+            mergeForValues(
+              id,
+              file.server,
+              undefined,
+              vaultSlots,
+              vaultGeneration,
+            ),
+        }),
+      );
+    const path = this.serverPath(id);
+    return this.inProbeTurn(signal, async () => {
+      const held = await this.readSecretsForValues(store);
+      const read = await this.readRegularFile(path, true);
+      if (read === 'irregular')
+        throw new McpConfigStateError('server', 'unreadable', 'not a file');
+      if ('error' in read) {
+        if (isAbsentError(read.error))
+          throw new McpConfigNotFoundError('server');
+        throw read.error;
+      }
+      const { file, vaultSlots, vaultGeneration } = parseServerRaw(
+        read.text,
+        id,
+      );
+      return {
+        file,
+        vaultSlots,
+        merged: () =>
+          mergeForValues(id, file.server, held, vaultSlots, vaultGeneration),
+      };
+    });
+  }
+
+  private inProbeTurn<T>(
+    signal: AbortSignal | undefined,
+    turn: () => Promise<T>,
+  ): Promise<T> {
+    if (!signal) return this.withDiskQueue(turn);
     if (signal.aborted) return Promise.reject(abortReasonOf(signal));
-    // An abandoned turn still runs in order; one that starts aborted skips it.
     const read = this.withDiskQueue(() =>
-      signal.aborted
-        ? Promise.reject(abortReasonOf(signal))
-        : this.readSecretsForValues(store),
+      signal.aborted ? Promise.reject(abortReasonOf(signal)) : turn(),
     );
     return new Promise((resolve, reject) => {
       const abandon = (): void => reject(abortReasonOf(signal));
@@ -1786,8 +2246,22 @@ export class McpServerDiskRepository {
     });
   }
 
-  // Inspection cannot use the presentation fallback or URL backfill. Open
-  // only the leaf we classified, including on hosts without O_NOFOLLOW.
+  async readServerForTransportDigest(
+    id: string,
+  ): Promise<McpServerFileRead | undefined> {
+    if (id.length > 256 || !SAFE_MCP_SERVER_ID_RE.test(id)) return undefined;
+    let raw: MarkedServerFile & { readonly revision: string };
+    try {
+      raw = await this.readServerRawRevision(id);
+    } catch (error) {
+      if (error instanceof McpConfigNotFoundError) return undefined;
+      throw error;
+    }
+    if (!mcpServerHasUnfilledVaultSlot(raw.file.server, raw.vaultSlots))
+      return { file: raw.file, revision: raw.revision };
+    return this.readServerWithSecretsRevision(id);
+  }
+
   private async readInspectionDocument(path: string): Promise<DocumentRead> {
     try {
       const before = await fs.lstat(path, { bigint: true });
@@ -1816,19 +2290,6 @@ export class McpServerDiskRepository {
     }
   }
 
-  /*
-   * Forced removal (CAN-10223). Every step below is one locked disk turn of
-   * this instance (the W5 lock on index.json), the same lock save and delete
-   * take, so a forced removal never interleaves with another writer of these
-   * files. The caller holds `withServerMutation(id)` across the steps; none
-   * of them takes it again (it is not reentrant). Each turn first runs the
-   * publication recovery, so a roll-forward after the inspection is seen by
-   * the pin check (state_changed), never slipped in after it.
-   */
-
-  // Caught, not thrown: a failed recovery leaves both files and the journal
-  // as they were, so the pins stay stable and a damaged index still
-  // quarantines (q-11).
   private async recoverBeforeRemoval(): Promise<void> {
     try {
       await this.recoverPublication();
@@ -1854,7 +2315,6 @@ export class McpServerDiskRepository {
     });
   }
 
-  /** Read-only receipt hints for candidates; lockless, never authority. */
   listRemovalReceipts(): Promise<McpRemovalReceipt[]> {
     const host = this.removalEvidence;
     if (!host)
@@ -1864,11 +2324,6 @@ export class McpServerDiskRepository {
     return new McpConfigRemovalEvidence(host).listReceipts();
   }
 
-  /**
-   * Exact documents, the server's durable recoveries and a pin over both
-   * documents and the leaf identity, all read in one locked turn after the
-   * publication recovery. It never repairs a receipt or infers custody.
-   */
   inspectRemoval(
     id: string,
   ): Promise<InspectMcpRemovalResult & { statePin?: string }> {
@@ -1920,8 +2375,6 @@ export class McpServerDiskRepository {
             index: stage,
           }),
         );
-        // A concurrent rename must not look like a confirmed custody stage.
-        // Only durable receipt fields attest to progress, never file presence.
         if (JSON.stringify(leaf) !== JSON.stringify(await host.source(id)))
           throw new McpRemovalEvidenceError('source_changed');
         return { ...documents, recoveries };
@@ -1929,11 +2382,6 @@ export class McpServerDiskRepository {
     );
   }
 
-  /**
-   * Recomputes the inspection pin from the current bytes under the lock and
-   * creates the private receipt. Refuses a changed state and a server whose
-   * earlier removal has not completed.
-   */
   prepareForcedRemoval(
     id: string,
     inspectedState: string,
@@ -1979,7 +2427,6 @@ export class McpServerDiskRepository {
     });
   }
 
-  /** Read-only incarnation fence before a pending uninstall pointer is bound. */
   validateRemovalCustody(
     id: string,
     recoveryId: string,
@@ -1989,10 +2436,6 @@ export class McpServerDiskRepository {
     );
   }
 
-  /**
-   * The commit: the definition leaves its live path for the private slot,
-   * and its vault entry is dropped in the same turn (CAN-10581).
-   */
   takeRemovalCustody(
     id: string,
     recoveryId: string,
@@ -2004,7 +2447,15 @@ export class McpServerDiskRepository {
     });
   }
 
-  /** Records that the credential owner cleared the server's sign-ins. */
+  assertRemovalCustodyHeld(
+    id: string,
+    recoveryId: string,
+  ): Promise<McpRemovalReceipt> {
+    return this.withRemovalTurn((evidence) =>
+      evidence.assertRemoved(id, recoveryId),
+    );
+  }
+
   confirmRemovalCredentials(
     id: string,
     recoveryId: string,
@@ -2014,12 +2465,6 @@ export class McpServerDiskRepository {
     );
   }
 
-  /**
-   * Removes only the target's row from a valid index, keeping every other
-   * row and its unknown fields. A damaged, unsupported or unreadable index
-   * is never rebuilt or reset: the receipt records `unresolved` and the
-   * index bytes stay as they were (Mike q-11(a)).
-   */
   reconcileRemovalIndex(
     id: string,
     recoveryId: string,
@@ -2066,20 +2511,12 @@ export class McpServerDiskRepository {
     }
   }
 
-  /**
-   * Publishes a definition change and its index row together. Committing the
-   * definition is the commit point; if the index write never lands, the next
-   * disk turn rolls it forward from the journal. Callers hold the disk turn
-   * and run `recoverPublication` before reading the state they publish from.
-   */
   private async publishWithIndex(
     journal: PublicationJournal,
     commitDefinition: () => Promise<void>,
     indexText: string,
   ): Promise<void> {
     await this.writeJournal(journal);
-    // A failure here keeps the journal: a rename can report failure after it
-    // took effect, so recovery's digest check decides.
     await commitDefinition();
     await this.writeTextAtomic(this.indexPath, indexText);
     await this.removeJournal();
@@ -2088,9 +2525,6 @@ export class McpServerDiskRepository {
   private async writeJournal(journal: PublicationJournal): Promise<void> {
     try {
       await fs.mkdir(this.dir, { recursive: true, mode: 0o700 });
-      // In place, not renamed: a torn journal predates every target rename.
-      // Exclusive create never opens what recovery couldn't remove (a link,
-      // FIFO or stale journal); O_NOFOLLOW is a no-op on Windows.
       await retryTransientFs(() =>
         fs.writeFile(this.journalPath, JSON.stringify(journal), {
           encoding: 'utf8',
@@ -2099,8 +2533,6 @@ export class McpServerDiskRepository {
         }),
       );
     } catch (error) {
-      // Publishing without restart recovery is the previous behaviour;
-      // refusing the save would not be.
       this.warn('MCP publication journal could not be written', error);
     }
   }
@@ -2115,10 +2547,6 @@ export class McpServerDiskRepository {
     }
   }
 
-  /**
-   * Rolls an interrupted publication forward, never back. Throws, keeping the
-   * journal, when the state needed to decide can't be read or written.
-   */
   private async recoverPublication(): Promise<void> {
     const read = await this.readJournal();
     if (read === 'irregular') {
@@ -2152,20 +2580,14 @@ export class McpServerDiskRepository {
       ) {
         await this.rollSaveForward(journal.indexEntry);
       }
-      // Otherwise it failed before the commit point or another writer has
-      // replaced the definition since; either way the index already agrees.
     }
     await this.removeJournal();
   }
 
-  // A link to the journal isn't ours: it is written by exclusive create.
   private readJournal(): Promise<DocumentRead | 'irregular'> {
     return this.readRegularFile(this.journalPath, false);
   }
 
-  // Anything but a regular file is unreadable and keeps the journal. Links
-  // are followed, as every other read of these files does; the rename that
-  // publishes them replaces the link.
   private async readRecoveryTarget(
     document: McpConfigDocumentKind,
     path: string,
@@ -2177,7 +2599,6 @@ export class McpServerDiskRepository {
     return read;
   }
 
-  // Never refuses: a leftover that can't be removed only costs recovery.
   private async discardIrregularJournal(): Promise<void> {
     this.warn('MCP publication journal is not a regular file', undefined);
     try {
@@ -2192,10 +2613,6 @@ export class McpServerDiskRepository {
     }
   }
 
-  // A FIFO would block the read, and with it daemon startup. A swap after the
-  // stat is not guarded: these files share index.json's trust boundary, which
-  // is read the same way. A recovery that can't read refuses every mutation,
-  // so ride out the sharing violations Windows scanners cause.
   private async readRegularFile(
     path: string,
     followLinks: boolean,
@@ -2219,19 +2636,11 @@ export class McpServerDiskRepository {
       await this.readRecoveryTarget('index', this.indexPath),
       entry.id,
     );
-    // No "already published" shortcut: an index-only writer can copy the
-    // definition's updatedAt onto a row that still has old routing fields.
-    // The overlay is idempotent, so a fully published row writes nothing.
     const text = serializeIndexOutput(overlayIndexEntry(indexDoc, entry));
     if (indexDoc && text === JSON.stringify(indexDoc.raw, null, 2)) return;
     await this.writeTextAtomic(this.indexPath, text);
   }
 
-  /**
-   * Startup reconciliation. Costs one `lstat` and creates nothing when no
-   * publication is pending. Once aborted it leaves the disk untouched; a
-   * recovery already past the abort check finishes inside its disk turn.
-   */
   async recoverPendingPublication(signal?: AbortSignal): Promise<void> {
     try {
       await fs.lstat(this.journalPath);
@@ -2240,7 +2649,6 @@ export class McpServerDiskRepository {
     }
     if (signal?.aborted) return;
     await this.withDiskMutation(async () => {
-      // The wait for the lock can outlast a cancelled startup.
       if (signal?.aborted) return;
       await this.recoverPublication();
     });
@@ -2255,16 +2663,33 @@ export class McpServerDiskRepository {
     }
   }
 
+  async storedServers(): Promise<StoredMcpServers> {
+    await realPathOrMissing(this.dir);
+    const names = (await this.definitionNames()).filter((name) =>
+      isServerFileName(name.toLowerCase()),
+    );
+    const stored = names.map(async (name) => {
+      const id = name.slice('server-'.length, -'.json'.length);
+      const path = join(this.dir, name);
+      const read = await this.readRecoveryTarget('server', path);
+      const state = classifyServerDocument(read, id);
+      if (state.kind === 'absent') await realPathOrMissing(path);
+      return requireMutableState('server', state) ?? [];
+    });
+    await Promise.allSettled(stored);
+    const files = (await Promise.all(stored)).flat();
+    return (held) =>
+      files.map((document) => {
+        if (hasLostVaultSlot(document, held))
+          throw new McpServerSecretsUnavailableError();
+        return document.file.server;
+      });
+  }
+
   readDefaultHttpAuthHandler(): Promise<McpHttpAuthHandler> {
     return readMcpDefaultHttpAuthHandler(this.dataRoot);
   }
 
-  /**
-   * The current catalog a legacy curated definition (no stored provider-auth
-   * flag) takes its requirement from, through the freshness-aware listing.
-   * Undefined when the definition needs none or no listing is wired. It may
-   * wait on Cloud, so callers run it outside the disk lock.
-   */
   private async currentCuratedCatalog(
     definition:
       | (Pick<McpServerDefinitionData, 'type'> & { readonly curated?: unknown })
@@ -2281,12 +2706,6 @@ export class McpServerDiskRepository {
     }
   }
 
-  /**
-   * A curated key's provider-auth requirement. A listing decides alone, as
-   * main's writer read it: a key it omits has none, even if a cache write
-   * failed and the file on disk still names it. Only without a listing is
-   * the cached copy read. Undefined when neither names the key.
-   */
   private async curatedRequiresProviderAuth(
     curatedKey: string,
     catalog: readonly unknown[] | undefined,
@@ -2347,17 +2766,6 @@ export class McpServerDiskRepository {
     };
   }
 
-  /**
-   * One server's routing fields, projected as `index.list` hands them to
-   * Electron main (CAN-10372): every stored row's {@link lenientRoutingRows},
-   * first row with the id, so a row too damaged to list still routes as an
-   * account row here exactly as it does in main, and an account probe never
-   * falls back to the raw definition. A valid index yields the same fields as
-   * its listed rows; an unreadable or unparseable one yields none, as main's
-   * `unknown` lookup routes with no binding. Only the account-bound probe
-   * route reads this; tools-cache and detection reads keep the validated
-   * {@link readAccountIndexEntry}.
-   */
   async readAccountRoutingEntry(
     serverId: string,
   ): Promise<
@@ -2388,6 +2796,18 @@ export class McpServerDiskRepository {
   }
 
   async readServerRaw(id: string): Promise<McpServerFileDocument> {
+    return (await this.readServerRawMarked(id)).file;
+  }
+
+  async readServerRawMarked(id: string): Promise<MarkedServerFile> {
+    const { file, vaultSlots, vaultGeneration } =
+      await this.readServerRawRevision(id);
+    return { file, vaultSlots, vaultGeneration };
+  }
+
+  private async readServerRawRevision(
+    id: string,
+  ): Promise<MarkedServerFile & { readonly revision: string }> {
     const filePath = this.serverPath(id);
     let text: string;
     try {
@@ -2396,15 +2816,12 @@ export class McpServerDiskRepository {
       if (isAbsentError(error)) throw new McpConfigNotFoundError('server');
       throw error;
     }
-    const parsed: unknown = JSON.parse(text);
-    return normalizePersistedMcpServerFile(parsed, id);
+    return {
+      ...parseServerRaw(text, id),
+      revision: mcpServerFileRevision(text),
+    };
   }
 
-  /**
-   * Strict current index state, read under the disk lock: `undefined` only
-   * when the file is absent; a malformed file or duplicate server ids throw
-   * `McpConfigStateError`.
-   */
   readIndexForMutation(): Promise<McpServersIndexDocument | undefined> {
     return this.withDiskMutation(
       async () =>
@@ -2415,37 +2832,39 @@ export class McpServerDiskRepository {
     );
   }
 
-  /**
-   * Strict current server state, read under the disk lock: `undefined` only
-   * when the file is absent; a malformed file, another server's identity or
-   * duplicate configuration ids throw `McpConfigStateError`.
-   */
-  readServerForMutation(
+  async readServerForMutation(
     id: string,
   ): Promise<McpServerFileDocument | undefined> {
-    return this.withDiskMutation(
-      async () =>
-        requireMutableState(
-          'server',
-          classifyServerDocument(await this.readDoc(this.serverPath(id)), id),
-        )?.file,
+    return (await this.readServerForMutationMarked(id))?.file;
+  }
+
+  readServerForMutationMarked(id: string): Promise<
+    | {
+        readonly file: McpServerFileDocument;
+        readonly vaultSlots: McpServerVaultSlots;
+      }
+    | undefined
+  > {
+    return this.withDiskMutation(async () =>
+      requireMutableState(
+        'server',
+        classifyServerDocument(await this.readDoc(this.serverPath(id)), id),
+      ),
     );
   }
 
-  /**
-   * The redacted view of {@link readServerForMutation}'s strict read, the
-   * projection `loadServerView` serves main, so a materialization main
-   * describes from `get` agrees with the daemon's (CAN-10797).
-   */
   async readServerViewForMutation(
     id: string,
   ): Promise<CatalogMcpServerFileView | undefined> {
-    const file = await this.readServerForMutation(id);
-    return file === undefined ? undefined : projectMcpServerFileView(file);
+    const doc = await this.readServerForMutationMarked(id);
+    return doc === undefined
+      ? undefined
+      : projectMcpServerFileView(doc.file, doc.vaultSlots);
   }
 
   async loadServerView(id: string): Promise<CatalogMcpServerFileView> {
-    return projectMcpServerFileView(await this.readServerRaw(id));
+    const { file, vaultSlots } = await this.readServerRawMarked(id);
+    return projectMcpServerFileView(file, vaultSlots);
   }
 
   private async projectPresentDefinitions(
@@ -2466,21 +2885,6 @@ export class McpServerDiskRepository {
     return presentIndexDocument(await this.readDoc(this.indexPath));
   }
 
-  /**
-   * `index.list` without the disk lock when there is nothing to recover or
-   * write (CAN-10371): the OS lock costs milliseconds per call, and the list
-   * sits on the chat-send path. Writers publish by atomic rename, so this
-   * reads a whole file, as `get` does. A pending journal, a row to backfill
-   * or an index that doesn't classify returns `undefined` for the locked
-   * path, which recovers, writes or presents it as before.
-   *
-   * The index and the definition listing are two reads. A row left out for
-   * a missing file is trusted only when no publication crossed them (the
-   * journal is still absent and `index.json` is unchanged); otherwise a save
-   * and a delete in between could pair one index with another state's files
-   * and list a catalog that never existed. A listing that leaves nothing out
-   * answers the index as read, which is a published state.
-   */
   private async readSettledIndex(): Promise<
     { index: McpServersIndexDocument; state: 'valid' | 'absent' } | undefined
   > {
@@ -2534,7 +2938,6 @@ export class McpServerDiskRepository {
     let routing: CatalogMcpServerIndexRoutingRow[] | undefined;
     try {
       const result = await this.withDiskMutation(async () => {
-        // The list must keep working; a failed recovery keeps its journal.
         await this.recoverPublication().catch((error: unknown): void => {
           this.warn('MCP publication recovery failed', error);
         });
@@ -2639,11 +3042,6 @@ export class McpServerDiskRepository {
     return undefined;
   }
 
-  /**
-   * The save policy that needs no disk state: curated metadata and its
-   * provider-auth requirement, and the default HTTP auth handler. `catalog`
-   * is `currentCuratedCatalog`'s listing, read before any disk turn.
-   */
   private async definitionPolicy(
     id: string,
     definition: McpServerDefinitionData,
@@ -2699,11 +3097,6 @@ export class McpServerDiskRepository {
     };
   }
 
-  /**
-   * The validated server file and index row a save publishes, from the state
-   * read in the caller's disk turn. `preserveStoredDefinitionTimestamps`
-   * keeps the stored `updatedAt` (a no-op toggle republishes only the row).
-   */
   private preparePublication(
     id: string,
     policy: Awaited<ReturnType<McpServerDiskRepository['definitionPolicy']>>,
@@ -2714,11 +3107,15 @@ export class McpServerDiskRepository {
       CatalogMcpServerSaveParams,
       'accountConnectionId' | 'accountRouting'
     >,
-    options: { readonly preserveStoredDefinitionTimestamps?: boolean },
+    options: {
+      readonly preserveStoredDefinitionTimestamps?: boolean;
+      readonly marker: VaultSlotsMarker;
+    },
   ): {
     output: ReturnType<typeof serializeServerOutput>;
     entry: McpServerIndexEntry;
     indexText: string;
+    resolvedServer: McpServerData;
   } {
     const resolvedDefinition: McpServerDefinitionData = {
       ...policy.definition,
@@ -2795,20 +3192,15 @@ export class McpServerDiskRepository {
 
     return {
       output: serializeServerOutput(
-        overlayServerDocument(current?.raw, resolvedServer),
+        overlayServerDocument(current?.raw, resolvedServer, options.marker),
         id,
       ),
       entry,
       indexText: serializeIndexOutput(overlayIndexEntry(indexDoc, entry)),
+      resolvedServer,
     };
   }
 
-  /**
-   * Turns one stored config on or off in one locked turn (CAN-10242), with
-   * the save's validation. When the config already has that state only the
-   * index row is republished, keeping the stored timestamps, as main's
-   * in-process toggle did.
-   */
   async setConfigEnabled(
     id: string,
     configId: string,
@@ -2821,7 +3213,6 @@ export class McpServerDiskRepository {
     }
     return this.withServerMutation(id, async () => {
       if (signal?.aborted) throw new Error('Operation cancelled');
-      // Read unlocked, only to pick the catalog: the turn below re-reads it.
       const peeked = classifyServerDocument(
         await this.readDoc(this.serverPath(id)),
         id,
@@ -2861,7 +3252,7 @@ export class McpServerDiskRepository {
           indexDoc,
           current,
           {},
-          { preserveStoredDefinitionTimestamps: !changed },
+          { preserveStoredDefinitionTimestamps: !changed, marker: 'keep' },
         );
         if (signal?.aborted) throw new Error('Operation cancelled');
         try {
@@ -2892,7 +3283,6 @@ export class McpServerDiskRepository {
     });
   }
 
-  /** The live definition's `lstat` identity: null when absent, refused when not a single-link file. */
   private async leafSource(id: string): Promise<McpRemovalLeafIdentity | null> {
     const path = this.serverPath(id);
     try {
@@ -2921,11 +3311,6 @@ export class McpServerDiskRepository {
     }
   }
 
-  /**
-   * The live definition's identity, refusing `source_changed` when it fails
-   * `precondition`. Anything at the definition's path answers `absentOnly`
-   * before any other refusal, as main's absent reconcile answered "not absent".
-   */
   private async preconditionSource(
     id: string,
     precondition?: CatalogMcpServerDeletePrecondition,
@@ -2946,14 +3331,6 @@ export class McpServerDiskRepository {
     return source;
   }
 
-  /**
-   * What a delete of `id` would remove, read in the caller's disk turn after
-   * the publication recovery: the same refusals as main's removal plan.
-   * Null `index` means no index exists (and no definition may, unless
-   * `absentOnly`: with the definition gone there is no row to drop, as
-   * main's absent reconcile answered). A precondition the live definition
-   * fails answers `source_changed` before any other refusal.
-   */
   private async readDeletion(
     id: string,
     precondition?: CatalogMcpServerDeletePrecondition,
@@ -2964,11 +3341,8 @@ export class McpServerDiskRepository {
   }> {
     const absentOnly =
       precondition !== undefined && 'absentOnly' in precondition;
-    // Before the config-ID checks: a replacement with other config IDs is a
-    // changed definition, not a damaged one.
     const source = await this.preconditionSource(id, precondition);
     const serverDoc = await this.readDoc(this.serverPath(id));
-    // Read under the scope gate and the disk lock: a FIFO must not block them.
     const indexRead = await this.readRegularFile(this.indexPath, true);
     const indexDoc =
       indexRead === 'irregular'
@@ -2999,8 +3373,6 @@ export class McpServerDiskRepository {
     }
     const entry = index.value.index.servers.find((row) => row.id === id);
     const configIds = entry?.configs.map((c) => c.id) ?? [];
-    // Main's absent reconcile dropped a stale row whatever its config IDs
-    // (a legacy `Default` included).
     if (
       !absentOnly &&
       configIds.some((cid) => !/^[a-f0-9-]{1,256}$/.test(cid))
@@ -3017,13 +3389,11 @@ export class McpServerDiskRepository {
     ) {
       throw new McpRemovalRefusedError('identity_mismatch');
     }
-    // A rename between the reads must not pass as the identity read first.
     if (!sameLeaf(source, await this.leafSource(id)))
       throw new McpRemovalRefusedError('state_changed');
     return { source, serverDigest, index: index.value };
   }
 
-  /** Read-only: the identity a delete would remove now (CAN-10242). */
   planDelete(
     id: string,
     signal?: AbortSignal,
@@ -3035,9 +3405,7 @@ export class McpServerDiskRepository {
     }
     return this.withServerMutation(id, () =>
       this.withDiskMutation(async () => {
-        // Recovery is the plan's only write.
         throwIfCancelled(signal);
-        // A recovery state error stays one: the plan reports stateUnusable.
         await this.recoverPublication();
         const { source } = await this.readDeletion(id);
         return { source };
@@ -3064,9 +3432,6 @@ export class McpServerDiskRepository {
 
     const saved = await this.withServerMutation(id, async () => {
       if (signal?.aborted) throw new Error('Operation cancelled');
-      // Outside the disk lock: it may wait on Cloud. Only the definition's
-      // type and curated metadata pick it, never a secret; an invalid one
-      // throws again, in order, from the policy below.
       const catalog = await this.currentCuratedCatalog(sent.definition).catch(
         (): undefined => undefined,
       );
@@ -3075,7 +3440,6 @@ export class McpServerDiskRepository {
       return this.withDiskMutation(async () => {
         if (signal?.aborted) throw new Error('Operation cancelled');
         await this.recoverPublication();
-        // Losing the lease during recovery aborts; it must not publish.
         if (signal?.aborted) throw new Error('Operation cancelled');
         const indexDoc = await this.readMutableIndex(id);
         const current = requireMutableState(
@@ -3083,18 +3447,39 @@ export class McpServerDiskRepository {
           classifyServerDocument(await this.readDoc(this.serverPath(id)), id),
         );
         const stored = params.definition.id ? current?.file.server : undefined;
-        // CAN-10581: references resolve in this turn against the file merged
-        // with the vault document, so they pair with what is published.
+        const storedSlots =
+          stored !== undefined && current !== undefined
+            ? current.vaultSlots
+            : NO_MCP_SERVER_VAULT_SLOTS;
+        const storedGeneration =
+          stored !== undefined ? current?.vaultGeneration : undefined;
         const store = this.secrets;
         const secrets = store ? await this.readSecrets(store) : undefined;
+        const held =
+          secrets !== undefined && secrets !== 'unavailable'
+            ? secrets
+            : undefined;
+        const carried = new Set<string>();
         const resolved = resolveMcpServerSecretInputs(
           id,
           sender === 'controller'
             ? mergeMcpControllerServerUrls(sent, stored)
             : sent,
-          stored && secrets !== undefined && secrets !== 'unavailable'
-            ? mergeMcpServerSecrets(id, stored, secrets, EMPTY_FILE_SLOTS)
+          stored && held !== undefined
+            ? mergeMcpServerSecrets(
+                id,
+                stored,
+                held,
+                storedSlots,
+                storedGeneration,
+              )
             : stored,
+          {
+            marked: storedSlots,
+            ...(held === undefined && storedSlots !== 'every-empty-slot'
+              ? { carried }
+              : {}),
+          },
         );
         const policy = await this.definitionPolicy(
           id,
@@ -3108,85 +3493,153 @@ export class McpServerDiskRepository {
           indexDoc,
           current,
           params,
-          {},
+          { marker: { slots: [...carried], generation: 'kept' } },
         );
-        // The vault read and the policy lookup await, so a lease lost there
-        // must stop the save here. Once the first write starts, it publishes.
         throwIfCancelled(signal);
+        let { output } = publication;
+        const document: McpServerSecretsDocument | undefined =
+          this.strip && held !== undefined
+            ? {
+                version: MCP_SERVER_SECRETS_STRIPPED_VERSION,
+                servers: held.servers,
+              }
+            : held;
+        const stripping =
+          store !== undefined &&
+          held !== undefined &&
+          document?.version === MCP_SERVER_SECRETS_STRIPPED_VERSION;
+        let prune:
+          | {
+              readonly store: McpServerSecretsStore;
+              readonly document: McpServerSecretsDocument;
+              readonly next: McpServerSecretsEntrySlots;
+            }
+          | undefined;
+        if (stripping) {
+          const heldEntry = heldMcpServerSecrets(document, id);
+          const entryUnder = (
+            generation: string | undefined,
+          ): McpServerSecretsEntrySlots | undefined =>
+            mcpServerSecretsEntry(
+              id,
+              publication.resolvedServer,
+              store.maxBytes,
+              generation,
+            )?.slots;
+          const fileGeneration = current?.vaultGeneration;
+          const kept =
+            fileGeneration === null ? undefined : entryUnder(fileGeneration);
+          const unchanged =
+            fileGeneration !== null &&
+            kept !== undefined &&
+            Object.keys(kept).length > 0 &&
+            sameMcpServerSecretsEntry(heldEntry, kept);
+          const generation =
+            unchanged && fileGeneration !== null
+              ? fileGeneration
+              : newVaultGeneration(heldEntry ?? {});
+          const next = unchanged ? kept : entryUnder(generation);
+          const additive = { ...heldEntry, ...next };
+          const written =
+            next === undefined
+              ? 'failed'
+              : await this.writeSecretsEntry(
+                  store,
+                  document,
+                  id,
+                  additive,
+                  document.version !== held.version,
+                );
+          if (written === 'committed' && next !== undefined) {
+            const stripped = strippedServer(
+              publication.resolvedServer,
+              next,
+              generation,
+              mcpServerFileKeptSlots(publication.resolvedServer),
+            );
+            output = serializeServerOutput(
+              overlayServerDocument(current?.raw, stripped.server, {
+                slots: stripped.marker,
+                generation:
+                  generation === undefined ? 'none' : { id: generation },
+              }),
+              id,
+            );
+            if (stripped.collided)
+              this.warn(
+                'MCP server secrets were saved in the server file: two of its values share one slot name',
+                undefined,
+              );
+            prune = {
+              store,
+              document: withMcpServerSecrets(document, id, additive),
+              next,
+            };
+          } else
+            this.warn(
+              'MCP server secrets were saved in the server file: the vault document could not be updated',
+              undefined,
+            );
+        }
+        const published = output;
         await this.publishWithIndex(
           {
             version: 1,
             op: 'save',
             serverId: id,
-            definitionSha256: sha256(publication.output.text),
+            definitionSha256: sha256(published.text),
             indexEntry: publication.entry,
           },
-          () =>
-            this.writeTextAtomic(this.serverPath(id), publication.output.text),
+          () => this.writeTextAtomic(this.serverPath(id), published.text),
           publication.indexText,
         );
-        // The file first, then the vault document, so a failed publication
-        // writes no entry. Daemon maintenance from the published file, as on
-        // a value read: the lease does not fence it, and it only warns. If
-        // it is lost, the server's next value read or save, or the next
-        // import, folds the file in. M-1d restores vault-first with the strip.
-        if (store && secrets !== undefined)
-          await this.syncSecrets(
-            store,
-            secrets,
+        if (store && secrets !== undefined && !stripping)
+          await this.syncSecrets(store, secrets, id, published.file.server);
+        if (prune !== undefined)
+          await this.writeSecretsEntry(
+            prune.store,
+            prune.document,
             id,
-            publication.output.file.server,
+            prune.next,
           );
-        return publication.output.file;
+        return published;
       });
     });
 
-    return projectMcpServerFileView(saved);
+    return projectMcpServerFileView(saved.file, saved.vaultSlots);
   }
 
-  /**
-   * Deletes the definition and its index row. Without a precondition it
-   * deletes whatever is stored (the window's delete). `source` deletes only
-   * the definition with that identity, or drops a leftover row when it is
-   * already gone; `absentOnly` only drops a leftover row. A mismatch
-   * refuses with `source_changed`. Like every locked turn, the delete first
-   * rolls forward an interrupted save publication; that finishes another
-   * writer's committed save, is not the delete's write, and stays whatever
-   * the delete answers. `scopeGate`, when given, runs the checks and the
-   * delete's writes in one gated step, only while the caller's scope holds,
-   * and its write guard checks the rest and holds it through the writes;
-   * otherwise it refuses with `scope_changed`. A refused delete, or one
-   * cancelled before the unlink, removes and writes nothing of its own;
-   * once the unlink starts, the index write runs even if the signal aborts.
-   */
   async deleteServer(
     id: string,
     signal?: AbortSignal,
     precondition?: CatalogMcpServerDeletePrecondition,
     scopeGate?: McpDeleteScopeGate,
+    clearSignIns?: (configIds: readonly string[]) => Promise<void>,
   ): Promise<void> {
     if (!id || !SAFE_MCP_SERVER_ID_RE.test(id) || id.length > 256) {
       throw new Error(`Invalid MCP server id: ${id}`);
     }
     const targetPath = this.serverPath(id);
     let definitionGone = false;
+    let deletedConfigIds: readonly string[] = [];
     const remove = async (guardWrite?: McpDeleteWriteGuard): Promise<void> => {
       throwIfCancelled(signal);
       const deletion = await this.readDeletion(id, precondition);
       if (deletion.index === null) {
-        // Nothing to write, but the guard's check still decides the answer.
         await guardWrite?.(() => Promise.resolve());
         return;
       }
       const index = deletion.index;
+      deletedConfigIds =
+        index.index.servers
+          .find((row) => row.id === id)
+          ?.configs.map((config) => config.id) ?? [];
       const latestServerDoc = await this.readDoc(targetPath);
       const latestSource = await this.leafSource(id);
       const afterDigest =
         'text' in latestServerDoc
           ? createHash('sha256').update(latestServerDoc.text).digest('hex')
           : null;
-      // Identity too, so a byte-identical replacement is not removed in its
-      // place. This narrows the race only: the unlink is by path.
       if (
         deletion.serverDigest !== afterDigest ||
         !sameLeaf(deletion.source, latestSource)
@@ -3194,9 +3647,6 @@ export class McpServerDiskRepository {
         throw new McpRemovalRefusedError('state_changed');
       }
       const write = async (): Promise<void> => {
-        // The guard's check may await (the owner check reads a manifest), so
-        // the definition must still be the one read before it. Whatever now
-        // stands there unreadable changed after those reads too.
         if (guardWrite) {
           const current = await this.leafSource(id).catch(
             (): undefined => undefined,
@@ -3204,11 +3654,7 @@ export class McpServerDiskRepository {
           if (current === undefined || !sameLeaf(deletion.source, current))
             throw new McpRemovalRefusedError('state_changed');
         }
-        // Nothing is awaited between this check and the delete's first write.
         throwIfCancelled(signal);
-        // Not journaled: rolling a delete forward would drop the index row
-        // main reads the OAuth config IDs from when it retries a failed
-        // delete.
         if (deletion.source !== null) {
           try {
             await fs.unlink(targetPath);
@@ -3228,32 +3674,29 @@ export class McpServerDiskRepository {
       return guardWrite ? guardWrite(write) : write();
     };
     try {
-      // Checked before each queue too, so a cancelled delete never holds up
-      // the disk queue every server shares.
       throwIfCancelled(signal);
-      await this.withServerMutation(id, () => {
+      await this.withServerMutation(id, async () => {
         throwIfCancelled(signal);
-        return this.withDiskMutation(async () => {
-          throwIfCancelled(signal);
-          // The store's preamble, as in every locked turn: it finishes another
-          // writer's committed save, so it stays whatever the delete answers.
-          await this.recoverPublication().catch((error: unknown): never => {
-            throw asRemovalRefusal(error);
+        try {
+          await this.withDiskMutation(async () => {
+            throwIfCancelled(signal);
+            await this.recoverPublication().catch((error: unknown): never => {
+              throw asRemovalRefusal(error);
+            });
+            let removed = false;
+            try {
+              await (scopeGate ? scopeGate(remove) : remove());
+              removed = true;
+            } finally {
+              if (removed || definitionGone) await this.dropSecrets(id);
+            }
           });
-          // CAN-10581: no definition is left, so neither is its vault entry,
-          // even when the index write after the unlink failed. After the
-          // scope gate: only local vault I/O, and it never throws.
-          let removed = false;
-          try {
-            await (scopeGate ? scopeGate(remove) : remove());
-            removed = true;
-          } finally {
-            if (removed || definitionGone) await this.dropSecrets(id);
-          }
-        });
+        } finally {
+          if (definitionGone && clearSignIns)
+            await clearSignIns(deletedConfigIds).catch(() => undefined);
+        }
       });
     } catch (error) {
-      // Only a failure once the definition is gone may read as "unlinked".
       if (
         definitionGone ||
         error instanceof McpRemovalRefusedError ||

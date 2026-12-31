@@ -23,20 +23,6 @@ import {
   type WorkerAgentSignInHostRequest,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * CAN-9909: the daemon end of the sign-in host channel, with the MCP proxy
- * host channel's rules (mcp-proxy-host-channel.ts). The daemon asks the owner
- * (Electron main), over `core.agent.signInHost.requests`, to launch, verify
- * or cancel a sign-in attempt, and the owner answers each request with
- * `core.agent.signInHost.respond`. Both are core-plane operations, so each
- * handler sees the real caller and the lease the transport admitted: only
- * the launching desktop's proven owner (or proven leased peer) holding
- * `core.agent.signInHost.owner` reaches them, under a live lease. One
- * responder at a time, bound to that client instance and lease, never taken
- * over; the lease ending releases it. A launch or verify whose reply is lost after it was sent
- * settles `outcomeUnknown`: never retried here, and never read as success.
- */
-
 export type SignInHostMethod = WorkerAgentSignInHostRequest['method'];
 export type SignInHostParams<M extends SignInHostMethod> = Extract<
   WorkerAgentSignInHostRequest,
@@ -50,11 +36,6 @@ export type SignInHostOutcome<M extends SignInHostMethod> =
   | SignInHostSuccess<M>
   | {
       readonly ok: false;
-      /**
-       * `unavailable`: never delivered, so nothing ran in the owner.
-       * `notStaged`/`denied`/`expired`: the owner refused and did nothing.
-       * `outcomeUnknown`: delivered, then the reply was lost.
-       */
       readonly reason:
         | 'unavailable'
         | 'notStaged'
@@ -71,13 +52,11 @@ type RequestSink = Parameters<
   CanopyDispatcherStreamHandlerMap<StreamDefinitions>['core.agent.signInHost.requests']
 >[2];
 
-/** A cancel is short; a launch or verify waits as long as its attempt does. */
 export const SIGN_IN_HOST_CANCEL_TIMEOUT_MS = 15_000;
 
 export interface SignInHostSendOptions {
   readonly signInRunId: string;
   readonly timeoutMs: number;
-  /** Present only for a terminal launch. Stop revokes input before the exit grace. */
   readonly terminal?: {
     readonly windowMs: number;
     readonly live: () => boolean;
@@ -90,14 +69,12 @@ export interface SignInHostChannel {
     readonly streams: CanopyDispatcherStreamHandlerMap<StreamDefinitions>;
     readonly instructions: CanopyDispatcherInstructionHandlerMap<InstructionDefinitions>;
   };
-  /** Whether an owner is subscribed now. */
   responding(): boolean;
   send<M extends SignInHostMethod>(
     method: M,
     params: SignInHostParams<M>,
     options: SignInHostSendOptions,
   ): Promise<SignInHostOutcome<M>>;
-  /** The transport ended this lease: a responder bound under it goes. */
   leaseEnded(leaseId: string): void;
   close(): void;
 }
@@ -136,10 +113,6 @@ function refused(kind: CanopyErrorKind): CanopyOperationError {
   });
 }
 
-/**
- * True for the launching desktop's proven owner, or its proven leased peer,
- * holding the sign-in host grant (the MCP proxy host channel's rule).
- */
 export function isProvenSignInHostPeer(context: CanopyHandlerContext): boolean {
   const { caller } = context;
   const provenPrincipal =
@@ -153,7 +126,6 @@ export function isProvenSignInHostPeer(context: CanopyHandlerContext): boolean {
   );
 }
 
-/** The live lease the transport admitted this call under; else refused. */
 function provenLeaseOf(context: CanopyHandlerContext): string {
   const { lease } = context;
   if (!lease || !isProvenSignInHostPeer(context))
@@ -161,7 +133,6 @@ function provenLeaseOf(context: CanopyHandlerContext): string {
   return lease.leaseId;
 }
 
-/** A successful reply to `method`, narrowed without a cast. */
 function isSuccessFor<M extends SignInHostMethod>(
   reply: WorkerAgentSignInHostReply,
   method: M,
@@ -219,8 +190,6 @@ export function createSignInHostChannel(
     return bound;
   };
 
-  // The pending launch pins both the exact subscription and the incarnation
-  // of the attempt. A later subscriber cannot inherit its input cursor.
   const admit = (
     {
       signInRunId,
@@ -270,10 +239,8 @@ export function createSignInHostChannel(
     if (!decoded.success) throw refused('invalid_argument');
     const reply = decoded.data;
     const entry = pending.get(reply.requestId);
-    // Late, duplicate or unknown: nothing is waiting for it.
     if (!entry || entry.responder !== bound)
       throw refused('failed_precondition');
-    // The method and attempt were pinned when the request went out.
     if (
       reply.method !== entry.method ||
       reply.signInRunId !== entry.signInRunId
@@ -319,7 +286,6 @@ export function createSignInHostChannel(
     } catch {
       emitted = null;
     }
-    // Never delivered: nothing ran in the owner, whatever the method.
     if (emitted === null) return notSent;
     return new Promise<SignInHostOutcome<M>>((resolve) => {
       let done = false;
@@ -331,7 +297,6 @@ export function createSignInHostChannel(
         pending.delete(requestId);
         resolve(outcome);
       };
-      // Once sent, what the owner did is unknown without its reply.
       function lose(): void {
         finish({ ok: false, reason: 'outcomeUnknown' });
       }
@@ -357,12 +322,10 @@ export function createSignInHostChannel(
             finish(reply);
             return;
           }
-          // `respond` refuses a reply for another method before settling.
           if (reply.ok) {
             lose();
             return;
           }
-          // The owner did nothing; `unavailable` from it means the same.
           finish({
             ok: false,
             reason: reply.reason === 'unavailable' ? 'denied' : reply.reason,

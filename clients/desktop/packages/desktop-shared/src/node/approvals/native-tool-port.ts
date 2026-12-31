@@ -4,7 +4,6 @@ import type {
   ApprovalRuleTarget,
 } from '../../types';
 
-/** Shared policy is supplied by the execution host; no prompt means deny. */
 export interface NativeToolApprovalPort {
   check(
     check: ApprovalCheck,
@@ -17,7 +16,6 @@ export interface NativeToolApprovalPort {
     },
   ): Promise<{
     decision: 'allow' | 'deny';
-    /** Shared denial text (approval-denial.ts), shown as the tool's result. */
     message?: string;
     stopTurn?: boolean;
   }>;

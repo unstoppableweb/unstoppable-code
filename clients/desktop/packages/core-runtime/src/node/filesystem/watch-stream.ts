@@ -20,24 +20,17 @@ import type {
   FilesystemWatchSubscription,
 } from './watch-registry';
 
-/** One host path the scope watches today; `mayBeAbsent` bridges through a parent. */
 export interface FilesystemWatchScopePath {
   path: string;
   mayBeAbsent: boolean;
 }
 
-/**
- * Host-private resolution of one watched root. Paths never leave the worker;
- * `inert` keeps the stream open without a native handle.
- */
 export type FilesystemWatchTarget =
   | { kind: 'inert' }
   | {
       kind: 'tree';
       rootPath: string;
-      /** The root may be absent; watch its nearest existing ancestor up to its parent. */
       rootMayBeAbsent: boolean;
-      /** Every watch path of the scope, so nested roots share an outer handle. */
       scopePaths: readonly FilesystemWatchScopePath[];
     }
   | { kind: 'gitHead'; headPath: string };
@@ -48,13 +41,6 @@ export interface FilesystemWatchTargetRequest {
   subject: WorkerFilesystemWatchSubject;
 }
 
-/**
- * Implemented by each host: the desktop over its file-browser roots, and the
- * daemon (CAN-4730) over `readFilesystemScope`. Throw a `CanopyOperationError`
- * built with {@link filesystemWatchError} for unresolvable scopes or roots.
- * The handler recodes another operation's code by kind before it ends the
- * stream; `onAttachFailed` still receives the port's own error.
- */
 export interface FilesystemWatchResolutionPort {
   resolveWatchTarget(
     request: FilesystemWatchTargetRequest,
@@ -69,12 +55,9 @@ export type WorkerFilesystemWatchHandler = CanopyDispatcherStreamHandlerMap<
 export interface WorkerFilesystemWatchHandlerOptions {
   registry: FilesystemWatchRegistry;
   port: FilesystemWatchResolutionPort;
-  /** Resolves false only for a missing path; other failures reject. */
   exists?: (path: string) => Promise<boolean>;
   now?: () => Date;
-  /** Runs once the stream's native handle is attached (or the stream is inert). */
   onAttached?: (context: CanopyHandlerContext) => void;
-  /** Runs with the original failure before the stream ends without attaching. */
   onAttachFailed?: (context: CanopyHandlerContext, error: unknown) => void;
 }
 
@@ -136,7 +119,7 @@ async function nearestExistingPath(
   boundary: string,
   exists: (path: string) => Promise<boolean>,
 ): Promise<string | null> {
-  for (let candidate = path; ; ) {
+  for (let candidate = path; ;) {
     if (await exists(candidate)) return candidate;
     if (candidate === boundary) return null;
     const parent = dirname(candidate);
@@ -171,7 +154,6 @@ interface WatchPlan {
   map(change: FilesystemWatchChange): MappedChange | null;
 }
 
-/** Re-bases anchor-relative paths onto the root; drops changes outside it. */
 function rebaseOntoRoot(
   change: FilesystemWatchChange,
   prefix: string,
@@ -184,8 +166,6 @@ function rebaseOntoRoot(
       kind: change.kind,
       relativePath: change.path.slice(prefix.length + 1),
     };
-  // An ancestor of an absent or bridged root changed: the root may have
-  // appeared or gone, so the subscriber must rescan.
   if (change.path === '' || prefix.startsWith(`${change.path}/`))
     return change.kind === 'deleted'
       ? { kind: 'deleted', relativePath: '' }
@@ -206,8 +186,6 @@ async function planTree(
         : Promise.resolve(resolved);
     }),
   );
-  // An outer root's handle serves the root even when the root and its parent
-  // are both absent.
   let anchorPath = outermostPaths(
     scopeAnchors.filter((path): path is string => path !== null),
   ).find((anchor) => contains(anchor, rootPath));
@@ -220,15 +198,16 @@ async function planTree(
   }
   const prefix = toWirePath(relative(anchorPath, rootPath));
   return {
-    anchor: { path: anchorPath, recursive: true, release: 'close' },
+    anchor: {
+      path: anchorPath,
+      recursive: true,
+      release: 'close',
+      keepWhileUnavailable: true,
+    },
     map: (change): MappedChange | null => rebaseOntoRoot(change, prefix),
   };
 }
 
-/**
- * While watch or open-file limits keep a HEAD handle detached, its subscribers
- * reread HEAD this often: the worktree observers' bounded poll (CAN-3190).
- */
 export const GIT_HEAD_UNAVAILABLE_RESCAN_MS = 2_000;
 
 function planGitHead(headPath: string): WatchPlan {
@@ -242,7 +221,6 @@ function planGitHead(headPath: string): WatchPlan {
       rescanWhileUnavailableMs: GIT_HEAD_UNAVAILABLE_RESCAN_MS,
     },
     map: (change): MappedChange | null => {
-      // The Git directory itself changed or went away: reread HEAD.
       if (change.kind === 'overflow' || change.path === '')
         return { kind: 'overflow', relativePath: '' };
       return change.path === name
@@ -292,7 +270,6 @@ function matchesFilters(
       filter === '' ||
       change.relativePath === filter ||
       change.relativePath.startsWith(`${filter}/`) ||
-      // The root itself appearing or going affects every filtered path.
       change.relativePath === '',
   );
 }
@@ -311,11 +288,6 @@ function nativeAttachError(error: unknown): CanopyOperationError {
       );
 }
 
-/**
- * `worker.filesystem.watch` over a shared native-handle registry. Resolution,
- * cursor validation and attachment happen before `onAttached`; the returned
- * cleanup releases only this stream's subscription.
- */
 export function createWorkerFilesystemWatchHandler(
   options: WorkerFilesystemWatchHandlerOptions,
 ): WorkerFilesystemWatchHandler {
@@ -337,7 +309,6 @@ export function createWorkerFilesystemWatchHandler(
           : await planTree(target, exists);
     if (context.signal.aborted) return;
     if (!plan) {
-      // No native source exists, so no cursor can resume against it.
       if (params.cursor) throw filesystemWatchError('snapshotRequired');
       options.onAttached?.(context);
       return;
@@ -367,6 +338,9 @@ export function createWorkerFilesystemWatchHandler(
               version: null,
               occurredAt: now().toISOString(),
               eventCount: change.eventCount,
+              ...(change.unavailableReason !== undefined && {
+                watchUnavailableReason: change.unavailableReason,
+              }),
             },
           );
         }
@@ -391,11 +365,6 @@ export function createWorkerFilesystemWatchHandler(
 const WatchErrorCodeSchema =
   WorkerFilesystemWatchErrorSchema.shape.code.unwrap();
 
-/**
- * Recodes a failure carrying another operation's code (such as the roots
- * read's `worker.filesystem.roots.notFound`) by its kind, or drops the code,
- * so the dispatcher does not redact it to `internal`.
- */
 function withWatchErrorCode(error: unknown): unknown {
   if (!(error instanceof CanopyOperationError)) return error;
   const { code, ...payload } = error.payload;

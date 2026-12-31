@@ -44,18 +44,9 @@ export interface CostActivityPreviewProps {
   readonly client: CostClient;
   readonly navigator: CostNavigator;
   readonly scope: CostScopeRef;
-  /**
-   * Rows the rail shows before its list scrolls. The card lists every entry
-   * and scrolls under its header, so it ignores this.
-   */
   readonly maxRows?: number;
   readonly store?: CostScopeStore;
   readonly now?: number;
-  /**
-   * `card`: inside the Activity card, whose row already shows the total:
-   * plain card rows (status, name, amount) under Chats / Workflow runs
-   * labels, then a quiet row that opens the Cost panel. No split bars.
-   */
   readonly layout?: 'rail' | 'card';
 }
 
@@ -69,12 +60,6 @@ type CostCardEntry =
     }
   | { readonly kind: 'unattached' };
 
-/**
- * The Activity card's cost body: plain rows (status on the left, the amount
- * at the right end) under quiet Chats / Workflow runs labels, then one quiet
- * row that opens the Cost panel. No split bars: the card's row already
- * shows the total.
- */
 function CostActivityCardBody({
   store,
   navigator,
@@ -136,9 +121,6 @@ function CostActivityCardBody({
       ? []
       : [{ kind: 'unattached' } satisfies CostCardEntry]),
   ];
-  // The card lists every entry and scrolls under its header when long.
-  // Name the groups only when chats and runs both show; a lone list needs no
-  // label, and the unattached row is never filed under Workflow runs.
   const showGroups = chats.length > 0 && runs.length > 0;
   const firstRun = entries.findIndex((entry) => entry.kind === 'run');
   const openCostPanel = navigator.openCostPanel;

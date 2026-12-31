@@ -10,10 +10,6 @@ interface TriggerBadgeProps {
   type: PipelineTriggerType;
 }
 
-/**
- * Glyph for a pipeline trigger type. Shared so every surface that renders a
- * trigger uses the same icon vocabulary as the pipelines table.
- */
 export const PIPELINE_TRIGGER_GLYPHS: Readonly<
   Record<PipelineTriggerType, JSX.Element>
 > = {

@@ -1,8 +1,3 @@
-// CAN-10598 (G-2b): main's access to the daemon's AI gateway key custody and
-// its seed readers, called by the CAN-8608 golden. The const is off, so the
-// access module runs over its client seam with `ownedCustody: true`; the
-// readers run over files on a scratch root, with the harness cipher or a
-// classified decrypt failure.
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -40,7 +35,6 @@ import {
   type ModelGatewayCustodyClient,
   type ModelGatewayCustodyRoute,
 } from '../canopy-runtime/electron-daemon-model-gateway-custody-access';
-import { MODEL_GATEWAY_OWNED_CUSTODY } from '../lib/model-gateway-owned-custody';
 import {
   readAccountModelGatewaySeed,
   readDeviceModelGatewaySeed,
@@ -60,7 +54,6 @@ const IDENTITY = { brandId: 'canopy', build: 'test' };
 const sha256 = (bytes: Buffer): string =>
   createHash('sha256').update(bytes).digest('hex');
 
-/** The test cipher: `sealed:<key>`; anything else is bad ciphertext. */
 const seal = (key: string): string =>
   Buffer.from(`sealed:${key}`, 'utf8').toString('base64');
 function unsealed(ciphertext: Buffer): string {
@@ -69,7 +62,6 @@ function unsealed(ciphertext: Buffer): string {
   return text.slice('sealed:'.length);
 }
 
-/** safeStorage's classified decrypt failure; only a working keychain's is final. */
 function decryptFailure(retryable: boolean): SecureStorageOperationError {
   return new SecureStorageOperationError({
     version: 1,
@@ -126,7 +118,6 @@ const STATUS = {
 };
 const SAVED = { kind: 'saved' };
 
-/** The idempotency key a recorded instruction call sent. */
 function sentKey(call: readonly unknown[] | undefined): unknown {
   const options: unknown = call?.[2];
   if (typeof options !== 'object' || options === null) return undefined;
@@ -136,7 +127,6 @@ function sentKey(call: readonly unknown[] | undefined): unknown {
     : undefined;
 }
 
-/** Lets every pending open and read settle. */
 const settle = (): Promise<void> =>
   new Promise((resolve) => {
     setImmediate(resolve);
@@ -383,7 +373,6 @@ export function registerModelGatewayCustodyAccessSuite(): void {
     });
 
     it('seeds nothing from a file it cannot read, and stops the lookup there', async () => {
-      // A folder in the file's place fails the read with no failure record.
       await mkdir(accountFile);
       await writeFile(
         legacyAccountFile,
@@ -479,7 +468,6 @@ export function registerModelGatewayCustodyAccessSuite(): void {
         keptAccountGateway: {},
       });
       expect(decodeLocalModelGatewaySeed(seed.material)).not.toBeNull();
-      // Read-only: the corrupt file is never set aside.
       expect(await readFile(deviceFile)).toEqual(bytes);
     });
 
@@ -578,15 +566,12 @@ export function registerModelGatewayCustodyAccessSuite(): void {
     beforeEach(() => {
       resetModelGatewayCustodyAccessForTests();
       client = fakeClient();
-      // The credential route's boundary: the access module's own loop names
-      // the families, so a family it drops is never seeded here either.
       seedFamily = jest.fn<Promise<void>, [string]>(() => Promise.resolve());
       admissions = 0;
       route = {
         client: (): Promise<ModelGatewayCustodyClient> =>
           Promise.resolve(client),
         isLatched: (): boolean => false,
-        ownedCustody: true,
         credentialRoute: { seedFamily },
         admission: (): Promise<boolean> => {
           admissions += 1;
@@ -596,12 +581,10 @@ export function registerModelGatewayCustodyAccessSuite(): void {
     });
 
     afterEach(() => {
-      // Clears a pending reopen while its timer is still the fake one.
       resetModelGatewayCustodyAccessForTests();
       jest.useRealTimers();
     });
 
-    /** The reopen backoff runs on fake timers; promises still settle. */
     const useReopenTimers = (): void => {
       jest.useFakeTimers({
         doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'],
@@ -620,20 +603,10 @@ export function registerModelGatewayCustodyAccessSuite(): void {
         custody,
       );
 
-    it('sends nothing while the owned-custody const is off', async () => {
-      expect(MODEL_GATEWAY_OWNED_CUSTODY).toBe(false);
-      const off: ModelGatewayCustodyRoute = {
-        client: (): Promise<ModelGatewayCustodyClient> =>
-          Promise.resolve(client),
-        isLatched: (): boolean => false,
-      };
-      await expect(status(off)).rejects.toMatchObject({
-        payload: { kind: 'capability_unavailable', retry: { kind: 'never' } },
-      });
-      // Without the seam, an on const still needs the platform route.
-      await expect(
-        status({ ownedCustody: true, isLatched: () => false }),
-      ).rejects.toBeInstanceOf(ModelGatewayCustodyUnavailableError);
+    it('sends nothing without a route to the daemon', async () => {
+      await expect(status({ isLatched: () => false })).rejects.toBeInstanceOf(
+        ModelGatewayCustodyUnavailableError,
+      );
       expect(client.queryMock).not.toHaveBeenCalled();
     });
 
@@ -642,7 +615,6 @@ export function registerModelGatewayCustodyAccessSuite(): void {
         .mockRejectedValueOnce(custodyError(NOT_SEEDED))
         .mockResolvedValueOnce(STATUS);
       await expect(status()).resolves.toEqual(STATUS);
-      // The daemon's own family names, each seeded once between the sends.
       expect(seedFamily.mock.calls).toEqual([
         [MODEL_GATEWAY_FAMILY_ROW.family],
         [LOCAL_MODEL_GATEWAY_FAMILY_ROW.family],
@@ -684,7 +656,6 @@ export function registerModelGatewayCustodyAccessSuite(): void {
           .mockResolvedValueOnce(STATUS);
         await expect(status()).resolves.toEqual(STATUS);
         expect(admissions).toBe(1);
-        // Admission is only a wait: the caller's expected account is kept.
         expect(client.queryMock.mock.calls[1]?.[1]).toEqual({
           expectedAccountId: ACCOUNT_ID,
           organizationId: ORGANIZATION_ID,
@@ -736,8 +707,6 @@ export function registerModelGatewayCustodyAccessSuite(): void {
       const keys = client.instructionMock.mock.calls.map(sentKey);
       expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/);
       expect(keys[1]).toBe(keys[0]);
-      // Each save has its own key; a second loss is the caller's to see, as
-      // outcome-unknown: the first send may have stored the key.
       client.instructionMock.mockReset();
       client.instructionMock.mockRejectedValue(
         new ModelGatewayCustodyUnavailableError(),
@@ -753,7 +722,6 @@ export function registerModelGatewayCustodyAccessSuite(): void {
     });
 
     it("resends once under the same key when the client reports the save's reply abandoned", async () => {
-      // The client's answer for a keyed save whose reply was abandoned.
       const abandoned = new CanopyOperationError({
         kind: 'unavailable',
         message:
@@ -849,14 +817,12 @@ export function registerModelGatewayCustodyAccessSuite(): void {
       await readModelGatewayDeviceInDaemon({}, route);
       expect(client.openStreamMock).toHaveBeenCalledTimes(1);
       expect(client.queryMock).toHaveBeenCalledTimes(1);
-      // An account key change leaves the device read cached.
       client.emit({ kind: 'item', item: { family: 'model-gateway' } });
       await readModelGatewayDeviceInDaemon({}, route);
       expect(client.queryMock).toHaveBeenCalledTimes(1);
       client.emit({ kind: 'item', item: { family: 'local-model-gateway' } });
       await readModelGatewayDeviceInDaemon({}, route);
       expect(client.queryMock).toHaveBeenCalledTimes(2);
-      // A custody write drops it before its event lands.
       client.instructionMock.mockResolvedValueOnce({ cleared: true });
       await clearModelGatewayCredentialInDaemon(
         {
@@ -868,9 +834,6 @@ export function registerModelGatewayCustodyAccessSuite(): void {
       );
       await readModelGatewayDeviceInDaemon({}, route);
       expect(client.queryMock).toHaveBeenCalledTimes(3);
-      // Once the stream ends, everyone re-reads and nothing is cached until
-      // it reopens: a read sent before the reopen may have missed a change.
-      // That read waits for the reopen's backoff rather than reopening.
       client.emit({ kind: 'end', error: null });
       await readModelGatewayDeviceInDaemon({}, route);
       expect(client.queryMock).toHaveBeenCalledTimes(4);
@@ -885,8 +848,6 @@ export function registerModelGatewayCustodyAccessSuite(): void {
       await readModelGatewayDeviceInDaemon({}, route);
       await readModelGatewayDeviceInDaemon({}, route);
       expect(client.queryMock).toHaveBeenCalledTimes(5);
-      // Each attach and the end ask for a re-read: a change while detached
-      // has no event of its own.
       expect(heard).toEqual([
         { family: null },
         { family: 'model-gateway' },
@@ -928,8 +889,6 @@ export function registerModelGatewayCustodyAccessSuite(): void {
         revision: 'absent',
         endpointHosts: [],
       });
-      // The read waits for the reopen's backoff; it was sent before the
-      // reopen, so it isn't cached.
       await readModelGatewayDeviceInDaemon({}, route);
       await settle();
       expect(client.openStreamMock).toHaveBeenCalledTimes(1);
@@ -962,7 +921,6 @@ export function registerModelGatewayCustodyAccessSuite(): void {
       subscribeModelGatewayCustodyChanges(() => undefined, route);
       await settle();
       expect(client.openStreamMock).toHaveBeenCalledTimes(1);
-      // 2 s, then 5 s: reads in between never open sooner.
       await rereads();
       jest.advanceTimersByTime(1_999);
       await rereads();
@@ -998,7 +956,6 @@ export function registerModelGatewayCustodyAccessSuite(): void {
       client.emit({ kind: 'end', error: null });
       await Promise.all(rereads);
       await settle();
-      // The attach and the end each asked for a re-read; neither reopened.
       expect(rereads).toHaveLength(2);
       expect(client.openStreamMock).toHaveBeenCalledTimes(1);
       jest.advanceTimersByTime(2_000);
@@ -1020,18 +977,16 @@ export function registerModelGatewayCustodyAccessSuite(): void {
         await settle();
         expect(client.openStreamMock).toHaveBeenCalledTimes(opens + 1);
       };
-      // Accepted, then ended at once: each reopen waits longer.
       await endThenReopenAfter(2_000);
       await endThenReopenAfter(5_000);
       await endThenReopenAfter(15_000);
-      // A stream that stayed up starts the backoff over.
       jest.advanceTimersByTime(30_000);
       await endThenReopenAfter(2_000);
     });
   });
 
   describe("gateway custody seeds through main's family seed table (CAN-10598 G-2b)", () => {
-    it('seeds both families unsealed on notSeeded once the const is on, then sends again', async () => {
+    it('seeds both families unsealed on notSeeded, then sends again', async () => {
       const sent: { name: string; params: Record<string, unknown> }[] = [];
       const seeds = {
         'model-gateway': { material: 'account-document', generation: 'g-a' },
@@ -1041,10 +996,6 @@ export function registerModelGatewayCustodyAccessSuite(): void {
         },
       };
       await jest.isolateModulesAsync(async () => {
-        jest.doMock('../lib/model-gateway-owned-custody', () => ({
-          MODEL_GATEWAY_OWNED_CUSTODY: true,
-        }));
-        // The readers have their own cases above; these stand for main's files.
         jest.doMock('../lib/model-gateway-seed', () => ({
           ...jest.requireActual<typeof ModelGatewaySeedModule>(
             '../lib/model-gateway-seed',
@@ -1061,7 +1012,6 @@ export function registerModelGatewayCustodyAccessSuite(): void {
           '../canopy-runtime/electron-daemon-model-gateway-custody-access',
         );
         const signal = new AbortController().signal;
-        // Inactive through the attach seed, so only the custody's seeds send.
         const lease = { state: 'pending' };
         credentials.observe({
           signal,
@@ -1080,7 +1030,6 @@ export function registerModelGatewayCustodyAccessSuite(): void {
         } as unknown as DaemonCredentialSession);
         await credentials.seed();
         lease.state = 'active';
-        // This registry's own error class, which the access module checks.
         const { CanopyOperationError: IsolatedError } = jest.requireActual<
           typeof CoreRuntimeModule
         >('@canopy/core-runtime');
@@ -1115,9 +1064,7 @@ export function registerModelGatewayCustodyAccessSuite(): void {
         }
         expect(client.queryMock).toHaveBeenCalledTimes(2);
       });
-      jest.dontMock('../lib/model-gateway-owned-custody');
       jest.dontMock('../lib/model-gateway-seed');
-      // One create-only send per family, the material as read: never sealed.
       expect(sent).toEqual([
         {
           name: 'core.vault.family.seed',

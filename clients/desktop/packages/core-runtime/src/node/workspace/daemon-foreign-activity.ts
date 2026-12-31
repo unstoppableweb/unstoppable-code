@@ -39,14 +39,6 @@ import {
   type ForeignActivitySourceEvent,
 } from './foreign-activity-ledger';
 
-/*
- * CAN-9912 L6: core-daemon's foreign activity carryover store and module
- * (`core.workspace.foreignActivity.{get,sync,events}`).
- *
- * Sole reader and writer of `<dataRoot>/foreign-activity-ledger.json` on
- * macOS, Linux and Windows.
- */
-
 export const FOREIGN_ACTIVITY_LEDGER_FILENAME = 'foreign-activity-ledger.json';
 const MAX_LEDGER_FILE_BYTES = 4 * 1024 * 1024;
 const LINGER_MS = 30_000;
@@ -70,11 +62,8 @@ export type DaemonForeignActivityWorkspaceResolution =
   | { readonly status: 'invalid' | 'unreadable' };
 
 export interface DaemonForeignActivityStoreOptions {
-  /** Canonical data root holding `foreign-activity-ledger.json`. */
   readonly dataRoot: string;
-  /** Injected host OS for Windows rename retries (`renameReplacing`). */
   readonly os?: string | null;
-  /** Resolves workspace ownership and display name from canonical daemon data. */
   readonly resolveWorkspace: (
     workspaceId: string,
   ) => Promise<DaemonForeignActivityWorkspaceResolution>;
@@ -213,11 +202,7 @@ async function unlinkRegularLedgerFile(filePath: string): Promise<void> {
     const info = await lstat(filePath);
     if (info.isDirectory()) return;
     await unlink(filePath);
-  } catch (error) {
-    if (errorCode(error) !== 'ENOENT') {
-      // Best-effort cleanup; attention stays usable even if deletion fails.
-    }
-  }
+  } catch {}
 }
 
 export function createDaemonForeignActivityStore(
@@ -363,9 +348,7 @@ export function createDaemonForeignActivityStore(
           renameOptions,
         );
       })
-      .catch((): void => {
-        /* Attention remains usable if local persistence fails. */
-      });
+      .catch((): void => {});
   }
 
   function publish(persist = true): void {
@@ -375,9 +358,7 @@ export function createDaemonForeignActivityStore(
     for (const listener of Array.from(listeners)) {
       try {
         listener(projection);
-      } catch {
-        // A faulty subscriber must not break projection delivery for others.
-      }
+      } catch {}
     }
     if (timer !== undefined) {
       clearTimeout(timer);
@@ -773,10 +754,6 @@ export function createDaemonForeignActivityStore(
   };
 }
 
-/**
- * `core.workspace.foreignActivity.{get,sync,events}` over the daemon's
- * foreign-activity carryover store (CAN-9912 L6).
- */
 export function createCoreForeignActivityModule(
   store: DaemonForeignActivityStore,
 ): RuntimeModule {

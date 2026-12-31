@@ -2,6 +2,7 @@ import {
   CORE_REVIEW_QUERY_DEFINITIONS,
   REVIEW_ERROR_CODES,
   REVIEW_GRANTS,
+  type CodeReviewRecord,
 } from '@canopy/protocol/canopy-core';
 import {
   defineRuntimeModule,
@@ -19,32 +20,12 @@ import {
   computeReviewFingerprint,
   reviewFingerprintRefusal,
 } from './fingerprint';
-import { reviewGetResult } from './review-record';
+import { reviewGetResult, reviewRecord } from './review-record';
 import { readCodeReviewStateProjection } from './state-read';
+import { readReviewStateText } from './state-text-read';
 
-/*
- * `core.review.get` on the daemon (CAN-8939). It reads what Electron main's
- * adapter reads, from this data root's records: the review state file the
- * worktree row names, and the fingerprint over the repositories main lists,
- * through the daemon's read-only Git host. Both answer through the same
- * `reviewGetResult`, so the same files give the same answer.
- *
- * The daemon serves only a worktree whose every repository has a tracked
- * base branch: main otherwise resolves the remote's default branch with its
- * own cache, which the daemon doesn't hold. Such a worktree is refused with
- * `core.review.untrackedBase` before any Git runs, and main reads it in
- * process. A fingerprint Git couldn't produce completely is `unavailable`,
- * as in process, and is the answer.
- */
-
-/**
- * The grant the daemon gives the launching desktop's proven peer only: the
- * read may lazily fetch with the user's own Git credentials, so windows and
- * other peers never get it.
- */
 export const CORE_REVIEW_READ_CALLER_GRANTS = [REVIEW_GRANTS.read] as const;
 
-/** The daemon refuses a review whose base branch isn't tracked (CAN-8939). */
 export function untrackedBaseRefusal(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
@@ -64,7 +45,6 @@ function invalidScope(): CanopyOperationError {
   });
 }
 
-/** Fixed text: a records refusal never names a path. */
 function unresolvedScope(cause: unknown): CanopyOperationError {
   return new CanopyOperationError(
     {
@@ -85,10 +65,63 @@ function trackedOnly(
   });
 }
 
-/** Comment threads the read leaves out are counted in the answer, not logged. */
 const quiet = (): void => undefined;
 
-/** `core.review.get` over the daemon's recorded review host. */
+async function listsCommentThreads(statePath: string): Promise<boolean> {
+  try {
+    const stored: unknown = JSON.parse(
+      (await readReviewStateText(statePath)) ?? 'null',
+    );
+    return (
+      typeof stored === 'object' &&
+      stored !== null &&
+      'commentThreads' in stored &&
+      Array.isArray(stored.commentThreads)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function readStoredReview(
+  scope: { readonly projectId: string; readonly worktreeId: string },
+  resolveStatePath: (scope: {
+    readonly workspaceId: string;
+    readonly worktreeId: string;
+  }) => Promise<string>,
+): Promise<CodeReviewRecord> {
+  const { projectId, worktreeId } = scope;
+  if (!isValidId(projectId) || !isValidId(worktreeId)) throw invalidScope();
+  let statePath: string;
+  try {
+    statePath = await resolveStatePath({ workspaceId: projectId, worktreeId });
+  } catch (error) {
+    throw error instanceof WorkerGitScopeError ? unresolvedScope(error) : error;
+  }
+  const { review, mutationFailure } = await readCodeReviewStateProjection(
+    projectId,
+    worktreeId,
+    statePath,
+    quiet,
+  );
+  if (
+    mutationFailure &&
+    (mutationFailure.reason !== 'lossy_state' ||
+      !(await listsCommentThreads(statePath)))
+  )
+    throw new CanopyOperationError({
+      kind: 'failed_precondition',
+      code: REVIEW_ERROR_CODES.DAMAGED_STATE,
+      message: "This worktree's code review file can't be read.",
+      details: {
+        reason: 'DAMAGED_STATE',
+        stateFailure: mutationFailure.reason,
+      },
+      retry: { kind: 'never' },
+    });
+  return reviewRecord(review).review;
+}
+
 export function createCoreReviewReadModule(
   host: RecordedReviewHost,
 ): RuntimeModule {

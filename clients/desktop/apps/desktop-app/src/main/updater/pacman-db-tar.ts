@@ -1,8 +1,3 @@
-export interface PacmanDbTar {
-  dirs: string[];
-  descs: Map<string, string>;
-}
-
 const BLOCK = 512;
 const pathPattern = /^([A-Za-z0-9@._+-]+)\/(desc)?$/;
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -37,8 +32,7 @@ function octal(
   return Number.isSafeInteger(value) ? value : null;
 }
 
-/** Strictly read the publisher's POSIX ustar pacman database envelope. */
-export function readPacmanDbTar(tar: Uint8Array): PacmanDbTar | null {
+export function readPacmanDbTar(tar: Uint8Array): Map<string, string> | null {
   if (tar.length % BLOCK !== 0 || tar.length < 2 * BLOCK) return null;
   const dirs: string[] = [];
   const dirSet = new Set<string>();
@@ -109,5 +103,5 @@ export function readPacmanDbTar(tar: Uint8Array): PacmanDbTar | null {
   if (!ended || dirs.length !== descs.size) return null;
   for (const dir of dirs) if (!descs.has(dir)) return null;
   for (const dir of descs.keys()) if (!dirSet.has(dir)) return null;
-  return { dirs, descs };
+  return descs;
 }

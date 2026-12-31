@@ -7,7 +7,6 @@ import type { WorkerPipelineSetupFact } from '@canopy/protocol/canopy-core';
 import type { PlatformOperatingSystem } from '../../../platform/platform-services';
 import { readPreferencesEnvelopeRecord } from '@canopy/protocol/preferences';
 
-/** Host-local projection only; these paths never enter a public assessment. */
 export function pipelineSetupFactRoots(input: {
   readonly cwd: string;
   readonly dataRoot: string;
@@ -29,7 +28,6 @@ export function pipelineSetupFactRoots(input: {
   };
 }
 
-/** Only these non-secret projections can extend a run's start admission. */
 export function isPipelineSetupFactAllowed(
   fact: Pick<WorkerPipelineSetupFact, 'root' | 'relativePath' | 'projection'>,
   operatingSystem: PlatformOperatingSystem | null = null,
@@ -55,7 +53,6 @@ export function isPipelineSetupFactAllowed(
       (fact.root === 'data' &&
         fact.relativePath === 'resource-install-receipts.json') ||
       [
-        // Absence facts do not depend on the environment.
         ...claudeNativeConfigurationFacts(operatingSystem, {}),
         ...codexNativeConfigurationFacts(operatingSystem),
         ...localPipelinePluginPolicyFacts(true),
@@ -94,9 +91,6 @@ export function isPipelineSetupFactAllowed(
   }
 }
 
-/** Explicit local resources do not lease either vendor's installed-plugin
- * authority. Its absence is rechecked, even when the other harness runs.
- */
 export function localPipelinePluginPolicyFacts(
   codexCatalog: boolean,
 ): readonly Omit<WorkerPipelineSetupFact, 'id' | 'version'>[] {
@@ -143,21 +137,13 @@ export function localPipelinePluginPolicyFacts(
   ];
 }
 
-/** Sources the pinned Claude SDK can load without an explicit plugin selection.
- * Native MCP is structurally checked; managed/agent configuration must be absent.
- * No policy helper, MDM parser or configured MCP server is executed here.
- */
 export function claudeNativeConfigurationFacts(
   operatingSystem: PlatformOperatingSystem | null,
-  /** The environment the Claude step is spawned with, not this process's. */
   environment: Readonly<Record<string, string>>,
 ): readonly Omit<WorkerPipelineSetupFact, 'id' | 'version'>[] {
   if (operatingSystem !== 'darwin' && operatingSystem !== 'linux') return [];
   const facts: Omit<WorkerPipelineSetupFact, 'id' | 'version'>[] = [
     {
-      // SDK 0.3.354 (core-nq7qyrq6.mjs, kt/D_) reads CLAUDE_CONFIG_DIR ||
-      // homedir() unless the legacy .config.json below takes precedence.
-      // Requalify when the pin moves.
       root: environment.CLAUDE_CONFIG_DIR ? 'claude-config' : 'home',
       relativePath: '.claude.json',
       projection: 'claude-connections',
@@ -207,7 +193,6 @@ export function claudeNativeConfigurationFacts(
         'Library/Managed Preferences/com.anthropic.claudecode.plist',
       projection: 'absence',
     });
-    // Failure to establish this source is an admission failure, not no MDM.
     const username = userInfo().username;
     if (!username || username.includes('/') || username.includes('\\'))
       throw new Error('Unknown managed configuration scope');
@@ -220,13 +205,10 @@ export function claudeNativeConfigurationFacts(
   return facts;
 }
 
-/** Only absence is classified for machine-wide Codex configuration/policy. */
 export function codexNativeConfigurationFacts(
   operatingSystem: PlatformOperatingSystem | null,
 ): readonly Omit<WorkerPipelineSetupFact, 'id' | 'version'>[] {
   if (operatingSystem !== 'darwin' && operatingSystem !== 'linux') return [];
-  // macOS /etc is a system symlink. Facts traverse physical containment paths,
-  // rather than relaxing the prohibition on symlinks inside a fact projection.
   const folder =
     operatingSystem === 'darwin' ? 'private/etc/codex' : 'etc/codex';
   return ['config.toml', 'requirements.toml'].map((name) => ({
@@ -286,7 +268,6 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Re-digests projected content, including absence and directory membership; never follows links. */
 export async function readPipelineSetupFactVersion(
   root: string,
   fact: Pick<WorkerPipelineSetupFact, 'root' | 'relativePath' | 'projection'>,
@@ -316,8 +297,6 @@ export async function readPipelineSetupFactVersion(
         ? undefined
         : hash.update('absent-root').digest('hex');
     hash.update(projectedRoot);
-    // A missing ancestor is an observable absence. Existing ancestors must
-    // never redirect the admitted projection outside its root.
     let ancestor = projectedRoot;
     const allParts = fact.relativePath.split('/');
     for (const part of allParts) {
@@ -334,8 +313,6 @@ export async function readPipelineSetupFactVersion(
           : hash.update('absent').digest('hex');
       if (entry.isSymbolicLink()) return undefined;
     }
-    // Never open managed policy, native MCP or agent files merely to prove
-    // absence: they may contain credentials or launch external helpers.
     if (fact.projection === 'absence') return undefined;
     let pluginManifest = false;
     const visit = async (file: string, relative: string): Promise<void> => {
@@ -347,8 +324,6 @@ export async function readPipelineSetupFactVersion(
         .split(path.sep)
         .join('/');
       if (fact.projection === 'local-plugin') {
-        // Only text-only native plugins. Hooks, MCP, apps, executables, path
-        // overrides and future manifest keys need their own dependency proof.
         const allowed = before.isDirectory()
           ? local === '' ||
             /^\.(?:claude|codex)-plugin$/.test(local) ||
@@ -367,7 +342,6 @@ export async function readPipelineSetupFactVersion(
         for (const child of children)
           await visit(path.join(file, child), `${relative}/${child}`);
       } else if (before.isFile()) {
-        // Config scopes intentionally cannot read authentication records.
         if (
           /^(?:auth(?:\.json)?|\.credentials\.json|credentials(?:\..*)?)$/i.test(
             path.basename(file),
@@ -426,8 +400,6 @@ export async function readPipelineSetupFactVersion(
         if (fact.projection === 'claude-connections') {
           if (!noNativeMcp(JSON.parse(content.toString('utf8'))))
             throw new Error('Native MCP configuration');
-          // Native profiles may contain tokens. Retain no values or content
-          // digest; auth refresh and unrelated preferences are not route facts.
           hash.update('no-native-mcp');
         } else if (fact.projection === 'preferences') {
           const preferences = readPreferencesEnvelopeRecord(

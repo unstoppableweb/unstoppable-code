@@ -1,4 +1,3 @@
-/** A successful reporting check is not positive migration eligibility. */
 export function isMigrationRolePackageEligible(report: unknown): boolean {
   if (typeof report !== 'object' || report === null) return false;
   const fields = Object.getOwnPropertyDescriptors(report);

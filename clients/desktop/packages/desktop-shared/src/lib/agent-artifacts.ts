@@ -7,7 +7,6 @@ import type {
 import type { ScheduledActivity, ScheduledActivityRun } from '../types';
 import type {
   AgentArtifactReceiptV1,
-  AgentResourceRetrySemantics,
   AutomationArtifactReceiptV1,
   GitHubWorkflowRunArtifactReceiptV1,
   PipelineArtifactReceiptV1,
@@ -20,62 +19,6 @@ import {
   serializeAgentArtifactReceipts,
 } from '@canopy/protocol/agent-artifacts';
 export * from '@canopy/protocol/agent-artifacts';
-
-const RECEIPT_ELIGIBLE_ACTIONS = new Set([
-  'capability_package.analyze',
-  'pipeline.create',
-  'pipeline.update',
-  'pipeline.duplicate',
-  'pipeline.share',
-  'pipeline.update_shared',
-  'pipeline.set_enabled',
-  'pipeline.run',
-  'pipeline.execution_retry',
-  'pipeline.execution_resume',
-  'skills.create_custom',
-  'skills.update_custom',
-  'skills.share_custom',
-  'skills.import_shared',
-  'skills.update_shared',
-  'automation.create',
-  'automation.run_now',
-  'automation.get',
-  'pipeline.get',
-  'skills.read',
-  'skills.read_shared',
-  'agents.get',
-  'agents.create',
-  'agents.update',
-  'agents.import_shared',
-  'automation.update',
-  'automation.disable',
-  'automation.enable',
-]);
-
-const IDEMPOTENT_RESOURCE_ACTIONS = new Set([
-  'pipeline.update',
-  'pipeline.update_shared',
-  'pipeline.set_enabled',
-  'skills.update_custom',
-  'skills.update_shared',
-  'automation.update',
-  'automation.enable',
-  'automation.disable',
-]);
-
-const RECONCILE_BEFORE_RETRY_ACTIONS = new Set([
-  'pipeline.create',
-  'pipeline.duplicate',
-  'pipeline.share',
-  'skills.create_custom',
-  'skills.share_custom',
-  'skills.import_shared',
-  'automation.create',
-  'automation.run_now',
-  'pipeline.execution_cancel',
-  'pipeline.execution_retry',
-  'pipeline.execution_chain',
-]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -91,7 +34,6 @@ function sourceQualifiedPart(value: string): string {
   return encodeURIComponent(value.trim());
 }
 
-/** Construct a stable internal key without depending on visible brand copy. */
 export function createAgentArtifactDedupeKey(
   kind: AgentArtifactReceiptV1['kind'],
   source: string,
@@ -116,7 +58,6 @@ type ReceiptBaseInput = {
   createdAt?: string;
 };
 
-/** Blank optional producer text is absent; the contract rejects empty strings. */
 function optionalText(value: string | undefined): string | undefined {
   return value?.trim() ? value : undefined;
 }
@@ -125,7 +66,6 @@ function createdAtForReceipt(value: string | undefined): string {
   return value && isIsoDate(value) ? value : new Date().toISOString();
 }
 
-/** Build a pipeline receipt from explicit, presentation-safe resource data. */
 export function buildPipelineArtifactReceipt(
   input: ReceiptBaseInput &
     Omit<
@@ -157,7 +97,6 @@ export function buildPipelineArtifactReceipt(
   };
 }
 
-/** Build a skill receipt without accepting raw skill content. */
 export function buildSkillArtifactReceipt(
   input: ReceiptBaseInput &
     Omit<
@@ -194,7 +133,6 @@ export function buildSkillArtifactReceipt(
   };
 }
 
-/** Build an automation receipt from an explicit safe-field allowlist. */
 export function buildAutomationArtifactReceipt(
   input: ReceiptBaseInput &
     Omit<
@@ -229,7 +167,6 @@ export function buildAutomationArtifactReceipt(
   };
 }
 
-/** Build a run receipt only after the execution has been persisted. */
 export function buildPipelineRunArtifactReceipt(
   input: ReceiptBaseInput &
     Omit<
@@ -261,11 +198,6 @@ export function buildPipelineRunArtifactReceipt(
   };
 }
 
-/**
- * Build a GitHub workflow-run receipt from a watcher's progress projection.
- * The identity is the run itself (`repository` + `runId`) so refreshed
- * snapshots of the same run collapse into one card.
- */
 export function buildGitHubWorkflowRunArtifactReceipt(
   input: ReceiptBaseInput &
     Omit<
@@ -300,47 +232,6 @@ export function buildGitHubWorkflowRunArtifactReceipt(
   };
 }
 
-/**
- * Identity used to collapse carried receipts for one turn. Pipeline runs keep
- * their execution-scoped identity (older receipts used other dedupe sources);
- * GitHub runs are identified by their run-scoped dedupe key.
- */
-export function isAgentArtifactReceiptEligibleAction(
-  actionType: string,
-): boolean {
-  return RECEIPT_ELIGIBLE_ACTIONS.has(actionType);
-}
-
-/** Describe retry requirements without introducing a second idempotency key. */
-export function getAgentResourceRetrySemantics(
-  actionType: string,
-): AgentResourceRetrySemantics {
-  if (actionType === 'capability_package.analyze') return 'idempotent';
-  if (
-    /\.(list|list_shared|get|read|read_file|read_shared)$/.test(actionType) ||
-    /^pipeline\.execution_(list|list_for_worktree|get)$/.test(actionType)
-  ) {
-    return 'idempotent';
-  }
-  if (IDEMPOTENT_RESOURCE_ACTIONS.has(actionType)) {
-    return 'idempotent';
-  }
-  if (actionType === 'pipeline.run') {
-    return 'distinct_execution_on_success';
-  }
-  if (RECONCILE_BEFORE_RETRY_ACTIONS.has(actionType)) {
-    return 'reconcile_before_retry';
-  }
-  if (/\.delete(?:_shared|_custom)?$/.test(actionType)) {
-    return 'existing_delete_semantics';
-  }
-  return 'not_specified';
-}
-
-/**
- * Add validated receipts to a successful response without removing or
- * renaming any existing result field. Existing receipts keep their order.
- */
 export function withAgentArtifacts<
   T extends { ok: true; result?: Record<string, unknown> },
 >(
@@ -376,7 +267,6 @@ export function withAgentArtifacts<
   };
 }
 
-/** Build only the fields accepted by the portable receipt contract. */
 export function buildAutomationRunArtifactReceipt(
   activity: ScheduledActivity,
   run: ScheduledActivityRun,
@@ -482,7 +372,6 @@ export function buildCapabilityReferenceArtifactReceipt(
   return receipt;
 }
 
-/** Compare effective saved values; keys and no-op patches never appear as changes. */
 export function automationChangedFields(
   before: ScheduledActivity,
   after: ScheduledActivity,
@@ -507,7 +396,6 @@ export function automationChangedFields(
   ).filter((key) => !equal(before[key], after[key]));
 }
 
-/** Enrich successful App Advisor responses using actual saved/read identities only. */
 export function agentArtifactsForActionResult<TAction extends { type: string }>(
   rawAction: TAction,
   result: unknown,
@@ -611,7 +499,6 @@ export function agentArtifactsForActionResult<TAction extends { type: string }>(
     )
       return [];
     const source = pipeline.source as PipelineArtifactReceiptV1['source'];
-    // Shared ids use the existing dispatch locator format. Never treat a local id as remote.
     const remoteId =
       source === 'shared' && pipeline.id.startsWith('shared:')
         ? pipeline.id.split(':').slice(2).join(':')

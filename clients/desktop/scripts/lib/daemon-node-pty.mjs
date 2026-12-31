@@ -1,20 +1,3 @@
-/**
- * Node-ABI node-pty for the core daemon (CAN-5068). The daemon is a Node
- * single executable, so the Electron rebuild in node_modules is not its
- * runtime. This builds node-pty from source for the running Node's headers in
- * a private copy, never touching node_modules, and stages it as real files in
- * a `node-pty` directory beside the daemon: upstream's `package.json` and
- * `lib/` JavaScript, plus the target's native files in `build/Release/`, where
- * upstream's loader looks first. Windows stages ConPTY only (`conpty.node`
- * and `conpty_console_list.node`); winpty and the bundled OpenConsole are not
- * shipped. Linux copies of the JavaScript have their source-map comments
- * blanked, which the Linux package policy refuses outside the app ASAR. A
- * manifest records the package, target, Node and every file's size and
- * SHA-256.
- *
- * Builds are cached under `.cache/native/daemon-node-pty/<target>/` and reused
- * only when the recorded inputs and output hashes match exactly.
- */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -39,13 +22,10 @@ import { delimiter, dirname, join, posix, relative, sep } from 'node:path';
 import { PE_HEADER_SEARCH_BYTES, isPeImageForArch } from './pe-signature.mjs';
 import { blankSourceMapDirectives } from './source-map-directives.mjs';
 
-/** The staged directory's name beside the daemon executable. */
 export const DAEMON_NODE_PTY_DIRECTORY = 'node-pty';
-/** The manifest inside the staged directory. */
 export const DAEMON_NODE_PTY_MANIFEST = 'daemon-staging.json';
 
 const SCHEMA_VERSION = 1;
-// Bump when the build recipe or the staged file selection changes.
 const RECIPE = 1;
 
 const NATIVE_FILES = Object.freeze({
@@ -78,7 +58,6 @@ function splitTarget(target) {
   return { platform, arch };
 }
 
-/** The native files staged for a target, under `build/Release/`. */
 export function nativeFilesFor(target) {
   return NATIVE_FILES[splitTarget(target).platform].map((file) => ({
     path: `build/Release/${file.name}`,
@@ -86,10 +65,6 @@ export function nativeFilesFor(target) {
   }));
 }
 
-/**
- * Only macOS cross-builds, between its two architectures: Linux and Windows
- * build for the host they run on.
- */
 export function assertBuildableTarget(target, host) {
   const wanted = splitTarget(target);
   const current = splitTarget(host);
@@ -128,10 +103,6 @@ const PE = new Map([
   [0x8664, 'x64'],
 ]);
 
-/**
- * The binary format and architectures of a file's header, or `null` when it
- * is not a thin or fat Mach-O, a little-endian ELF64 or a PE image.
- */
 export function binaryArchitecture(bytes) {
   if (bytes.length >= 8 && bytes.readUInt32LE(0) === 0xfeedfacf)
     return {
@@ -176,7 +147,6 @@ export function binaryArchitecture(bytes) {
 
 const FORMATS = { darwin: 'mach-o', linux: 'elf', win32: 'pe' };
 
-/** `null` when the file is a binary for exactly this target, else the reason. */
 export function binaryMismatch(path, target) {
   const { platform, arch } = splitTarget(target);
   const bytes = readHeader(
@@ -194,7 +164,6 @@ export function binaryMismatch(path, target) {
   return null;
 }
 
-/** Every regular file below `directory`, as sorted POSIX relative paths. */
 function listFiles(directory, problems) {
   const files = [];
   const visit = (current) => {
@@ -215,7 +184,6 @@ function describeFile(directory, path, kind) {
   return { path, kind, size: bytes.length, sha256: sha256(bytes) };
 }
 
-/** Upstream's runtime JavaScript: `lib/**.js` without tests or maps. */
 function runtimeScripts(packageDirectory) {
   return listFiles(join(packageDirectory, 'lib'), [])
     .filter((path) => path.endsWith('.js') && !path.endsWith('.test.js'))
@@ -315,7 +283,6 @@ function buildFromSource({
     cpSync(join(sources.packageDirectory, entry), join(source, entry), {
       recursive: true,
     });
-  // binding.gyp asks `node` for node-addon-api's include and target paths.
   cpSync(
     sources.addonDirectory,
     join(source, 'node_modules', 'node-addon-api'),
@@ -342,7 +309,6 @@ function buildFromSource({
     {
       cwd: source,
       stdio: 'inherit',
-      // The `node` binding.gyp runs is this one.
       env: {
         ...process.env,
         PATH: [dirname(process.execPath), process.env.PATH ?? ''].join(
@@ -360,7 +326,6 @@ function buildFromSource({
     const file = join(release, name);
     if (!existsSync(file) || statSync(file).size === 0)
       throw new Error(`node-gyp produced no ${name} for ${target}.`);
-    // Signing matches the daemon's local build: ad hoc on a macOS host.
     if (platform === 'darwin' && host.startsWith('darwin-'))
       run('codesign', ['--sign', '-', '--force', file], { stdio: 'inherit' });
     const mismatch = binaryMismatch(file, target);
@@ -374,11 +339,6 @@ function buildFromSource({
   return release;
 }
 
-/**
- * Builds node-pty for `target` and stages it at `destination` (a directory
- * named `node-pty` beside the daemon), replacing whatever was there. A failed
- * build leaves nothing at `destination`. Returns the manifest.
- */
 export function stageDaemonNodePty({
   root,
   target,
@@ -431,7 +391,6 @@ export function stageDaemonNodePty({
       const from = join(sources.packageDirectory, ...path.split('/'));
       const to = join(working, ...path.split('/'));
       mkdirSync(dirname(to), { recursive: true });
-      // The Linux package policy refuses loose source-map comments (CAN-4966).
       if (platform === 'linux' && kind === 'script')
         writeFileSync(
           to,
@@ -506,13 +465,6 @@ function readManifest(directory, problems) {
   return manifest;
 }
 
-/**
- * Checks a staged `node-pty` directory against its manifest: exactly the
- * listed files, each with its recorded size and hash, the target's native
- * files built for that target, and the expected target and Node when given.
- * `signed` accepts changed bytes in native files, which release signing
- * rewrites; their formats and architectures are still checked.
- */
 export function inspectStagedDaemonNodePty(
   directory,
   { target, node, signed = false } = {},
@@ -566,7 +518,6 @@ export function inspectStagedDaemonNodePty(
   return { manifest, problems };
 }
 
-/** Throws with every problem unless the staged directory checks out. */
 export function assertStagedDaemonNodePty(directory, options) {
   const { manifest, problems } = inspectStagedDaemonNodePty(directory, options);
   if (problems.length > 0)
@@ -576,7 +527,6 @@ export function assertStagedDaemonNodePty(directory, options) {
   return manifest;
 }
 
-/** `codesign -dv` facts for one file; `null` when it is unsigned. */
 function readSignature(path) {
   const result = spawnSync('codesign', ['-d', '--verbose=2', path], {
     encoding: 'utf8',
@@ -599,13 +549,6 @@ function verifySignature(path) {
   return result.status === 0 ? null : `${result.stderr}`.trim();
 }
 
-/**
- * The finished-app check for node-pty beside a staged daemon (afterSign).
- * The daemon keeps library validation, so every native file must carry the
- * daemon's Team ID; none may carry an entitlement in `forbidden`; and when the
- * daemon has the hardened runtime, so must they. JavaScript and the manifest
- * must match the staged bytes. Returns the problems found.
- */
 export function inspectSignedDaemonNodePty({
   daemonPath,
   forbidden,

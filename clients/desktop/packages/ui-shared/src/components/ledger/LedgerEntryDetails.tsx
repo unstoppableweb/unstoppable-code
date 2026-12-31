@@ -29,19 +29,13 @@ import type { LedgerOpenEntry } from './ledger-entry-slots';
 import { LedgerActorNameText, LedgerRelativeTime } from './LedgerEntryParts';
 import { Fact, FactList } from '../../primitives/FactList';
 
-/** One change to an entry, ready to show in its thread. */
 export interface LedgerActivityItem {
   readonly key: string;
   readonly text: string;
-  /**
-   * `text` in pieces, each actor's name its own part. When present the line
-   * renders these, so session replay can block a teammate's name.
-   */
   readonly parts?: readonly LedgerMutationSentencePart[];
   readonly occurredAt: string;
 }
 
-/** Adds the entry read's actor labels, keeping the read's labels current. */
 export function ledgerOpenEntryActors(
   actors: Readonly<Record<string, LedgerActorLabel>>,
   view: LedgerViewEntry | null,
@@ -60,7 +54,6 @@ export function ledgerOpenEntryActors(
   return addsNothing ? actors : { ...actors, ...readActors };
 }
 
-/** Returns non-create history changes from oldest to newest. */
 export function ledgerActivityItems(
   view: LedgerViewEntry | null,
   actors: Readonly<Record<string, LedgerActorLabel>>,
@@ -97,7 +90,6 @@ export interface LedgerActivityLineProps {
   readonly localUser?: boolean;
 }
 
-/** Shows one recorded change and when it happened. */
 export function LedgerActivityLine({
   item,
   now,
@@ -137,7 +129,6 @@ export interface LedgerHistoryMoreProps {
   readonly loading: boolean;
 }
 
-/** Requests the next page of an entry's history. */
 export function LedgerHistoryMore({
   onLoadMore,
   loading,
@@ -176,7 +167,6 @@ export interface LedgerEntryDetailsProps {
   readonly onShowCorrectedEntry?: () => void;
 }
 
-/** Shows an entry's exact details, source and author settings. */
 export function LedgerEntryDetails({
   entry,
   view,
@@ -333,7 +323,6 @@ export interface LedgerEntryOpenAreaProps {
   readonly onShowCorrectedEntry?: () => void;
 }
 
-/** Shows the activity and details revealed for one open entry. */
 export function LedgerEntryOpenArea({
   entry,
   open,

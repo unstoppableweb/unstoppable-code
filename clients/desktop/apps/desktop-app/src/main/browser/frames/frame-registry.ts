@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 
 const MAX_REFS = 5000;
 
-/** Error prefix when a node's frame left the registry after the build. */
 export const DETACHED_FRAME_ERROR_PREFIX = 'frame_detached:';
 
 export interface RegisteredFrame {
@@ -20,15 +19,6 @@ export interface NodeIdentity {
   sessionId: string;
   loaderId: string;
   backendNodeId: number;
-}
-
-export interface FrameRecordInput {
-  frameId: string;
-  sessionId?: string;
-  loaderId?: string;
-  url?: string;
-  parentId?: string;
-  targetId?: string;
 }
 
 export interface FrameTargetInfo {
@@ -50,13 +40,6 @@ interface DocumentNamespace {
   value: string;
 }
 
-/**
- * Tracks stable frame references and document-scoped node references for one browser.
- *
- * CDP backend node IDs are only unique within a session and document. Public refs
- * therefore map to the full identity and are removed whenever that identity stops
- * describing the current document.
- */
 export class FrameRegistry {
   private readonly frameNamespace: string = randomUUID();
 
@@ -73,7 +56,6 @@ export class FrameRegistry {
   private readonly documentNamespaces: Map<string, DocumentNamespace> =
     new Map();
 
-  /** Insertion order is the recency order used by the bounded reference cache. */
   private readonly identitiesByRef: Map<string, NodeIdentity> = new Map();
 
   private readonly refByIdentity: Map<string, string> = new Map();
@@ -170,11 +152,6 @@ export class FrameRegistry {
     return this.copyFrame(next);
   }
 
-  /**
-   * Applies the document identity carried by a committed frame navigation.
-   * A same-document notification is idempotent; a replaced document invalidates
-   * refs in the frame and every descendant frame before updating the loader ID.
-   */
   public resetDocument(frameId: string, loaderId: string): void {
     const current = this.framesById.get(frameId);
     if (!current) {
@@ -203,11 +180,6 @@ export class FrameRegistry {
     );
   }
 
-  /**
-   * TargetInfo is an update to a known target, never a frame identity source.
-   * If attachment has not arrived yet, retain the URL until that stable target
-   * identity is available.
-   */
   public noteTargetInfoChanged(
     targetInfo: FrameTargetInfo,
   ): RegisteredFrame | undefined {
@@ -243,7 +215,6 @@ export class FrameRegistry {
     this.removeFrameSubtree(frameId);
   }
 
-  /** Removes the attached frame session and all frame descendants it owns. */
   public noteSessionDetached(sessionId: string): void {
     const detachedRoots = this.frames()
       .filter((frame) => frame.sessionId === sessionId)
@@ -253,43 +224,6 @@ export class FrameRegistry {
     }
   }
 
-  /** Returns the stable frame ref, provisioning a provisional record if needed. */
-  public frameRefFor(frame: FrameRecordInput): string;
-  public frameRefFor(
-    frameId: string,
-    metadata?: Omit<FrameRecordInput, 'frameId'>,
-  ): string;
-  public frameRefFor(
-    frameOrId: FrameRecordInput | string,
-    metadata?: Omit<FrameRecordInput, 'frameId'>,
-  ): string {
-    const input: FrameRecordInput =
-      typeof frameOrId === 'string'
-        ? { frameId: frameOrId, ...metadata }
-        : frameOrId;
-    const current = this.framesById.get(input.frameId);
-    if (current) return current.frameRef;
-
-    const provisional = this.createFrame(
-      input.frameId,
-      input.sessionId ?? '',
-      input.loaderId ?? '',
-      input.url ?? '',
-      input.parentId,
-      input.targetId,
-    );
-    this.framesById.set(input.frameId, provisional);
-    if (provisional.targetId !== undefined) {
-      this.frameIdByTargetId.set(provisional.targetId, input.frameId);
-    }
-    return provisional.frameRef;
-  }
-
-  /**
-   * Returns a stable ref for the current node identity. A frame that left the
-   * registry (detached since the build) is never re-registered, and a caller
-   * cannot mint a ref for a loader/session that is stale for its frame.
-   */
   public mintRef(identity: NodeIdentity): string {
     const frame = this.framesById.get(identity.frameId);
     if (
@@ -307,7 +241,6 @@ export class FrameRegistry {
     const existingIdentity =
       existing === undefined ? undefined : this.identitiesByRef.get(existing);
     if (existing !== undefined && existingIdentity !== undefined) {
-      // Least-recently-used eviction: a reused ref becomes the newest.
       this.identitiesByRef.delete(existing);
       this.identitiesByRef.set(existing, existingIdentity);
       return existing;
@@ -335,7 +268,6 @@ export class FrameRegistry {
     return ref;
   }
 
-  /** Resolves only refs that still belong to the currently registered document. */
   public resolveRef(ref: string): NodeIdentity | undefined {
     const identity = this.identitiesByRef.get(ref);
     if (!identity) return undefined;
@@ -349,7 +281,6 @@ export class FrameRegistry {
       this.deleteRef(ref, identity);
       return undefined;
     }
-    // Least-recently-used: a ref in use is the last one to be evicted.
     this.identitiesByRef.delete(ref);
     this.identitiesByRef.set(ref, identity);
     return this.copyIdentity(identity);
@@ -358,15 +289,6 @@ export class FrameRegistry {
   public getFrame(frameId: string): RegisteredFrame | undefined {
     const frame = this.framesById.get(frameId);
     return frame ? this.copyFrame(frame) : undefined;
-  }
-
-  public getFrameForTarget(targetId: string): RegisteredFrame | undefined {
-    const frameId = this.frameIdByTargetId.get(targetId);
-    return frameId === undefined ? undefined : this.getFrame(frameId);
-  }
-
-  public getFramesForSession(sessionId: string): RegisteredFrame[] {
-    return this.frames().filter((frame) => frame.sessionId === sessionId);
   }
 
   public frames(): RegisteredFrame[] {

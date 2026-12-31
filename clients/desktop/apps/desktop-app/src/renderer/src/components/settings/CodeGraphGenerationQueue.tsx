@@ -30,11 +30,6 @@ function scopeLabel(scope: CodeGraphQueueEntry['scope']): string {
   return scope === 'worktree' ? 'Worktree graph' : 'Project graph';
 }
 
-/**
- * Safe, human-readable primary label for a queue entry. Uses the backend's
- * pre-sanitized `label` when present (never a filesystem/shadow path) and falls
- * back to the scope description.
- */
 function entryPrimaryLabel(entry: CodeGraphQueueEntry): string {
   const label = entry.label?.trim();
   return label && label.length > 0 ? label : scopeLabel(entry.scope);
@@ -53,10 +48,6 @@ function entryAccessibleLabel(entry: CodeGraphQueueEntry): string {
     : primaryLabel;
 }
 
-/**
- * An entry's name with its graph scope beside it, and where it came from on
- * the line under it.
- */
 function EntryText({ entry }: { entry: CodeGraphQueueEntry }): JSX.Element {
   return (
     <div className="flex flex-col min-w-0 flex-1 gap-0.5">
@@ -81,17 +72,6 @@ function EntryText({ entry }: { entry: CodeGraphQueueEntry }): JSX.Element {
   );
 }
 
-/**
- * Live Code Graph generation queue rendered beneath the Code Graph preference
- * controls on Settings → Code Graph.
- *
- * Renders the backend's authoritative snapshot verbatim: running entries are
- * listed first (pinned, read-only), queued entries follow in dispatch order and
- * may be reordered by pointer drag or the accessible move-up/move-down
- * controls. Reorders apply optimistically and roll back to the authoritative
- * snapshot on conflict. The queue never derives state from local timers,
- * runner keys, or paths — only the safe snapshot from the build runner.
- */
 export function CodeGraphGenerationQueue(): JSX.Element {
   const [snapshot, setSnapshot] =
     useState<CodeGraphGenerationQueueSnapshot | null>(null);
@@ -108,10 +88,6 @@ export function CodeGraphGenerationQueue(): JSX.Element {
     snapshotRef.current = snapshot;
   }, [snapshot]);
 
-  // Load the current snapshot on mount and subscribe to live updates for the
-  // lifetime of the tab. A broadcast is authoritative: it replaces the snapshot
-  // and clears any in-flight optimistic order so disable-driven row removals
-  // never leave stale rows.
   useEffect(() => {
     let active = true;
     void window.api
@@ -153,9 +129,7 @@ export function CodeGraphGenerationQueue(): JSX.Element {
       const snap = await window.api.codeGraphGetGenerationQueue();
       snapshotRef.current = snap;
       setSnapshot(snap);
-    } catch {
-      // Keep the last snapshot; a later broadcast will reconcile.
-    }
+    } catch {}
   }, []);
 
   const commitReorder = useCallback(
@@ -312,8 +286,6 @@ export function CodeGraphGenerationQueue(): JSX.Element {
                 size="compact"
                 variant="secondary"
                 iconOnly
-                // `aria-disabled` keeps the secondary surface on the first
-                // row; `disabled` would paint the shared disabled fill.
                 aria-disabled={reordering || index === 0}
                 onClick={(): void => {
                   if (!reordering && index > 0) moveQueuedEntry(index, -1);

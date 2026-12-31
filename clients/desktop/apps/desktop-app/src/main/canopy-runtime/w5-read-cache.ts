@@ -33,39 +33,17 @@ import {
 
 export { isDesktopW5ReadCacheSelected } from './w5-cached-workspace-services';
 
-/*
- * TRANSITIONAL (CAN-7155, W5 readers S-9): Electron main's per-workspace read
- * cache, a compatibility path in this process only, kept as its accepted
- * client cache (CAN-7153 q-1) while the daemon serves the same reads from
- * its own W5 read model (CAN-8350). Selected on flip builds outside Windows
- * (CAN-7646), it is fed by the daemon-backed store's own decisions, each W5e
- * plan before its handlers, and broad refills, and warmed once the startup
- * handoff is ready.
- * Seam A (PR 3, serving enabled by CAN-7646): workspace and worktree reads
- * are served from it (`w5-cached-workspace-services.ts`). Seam B (PRs 4a and
- * 4b, CAN-7835): main's direct readers and the Git-read admission check
- * serve through `w5-read-cache-server.ts`.
- */
-
-/** An owed refill's first retry delay, doubling to the ceiling. */
 export const W5_READ_CACHE_RETRY_FIRST_MS = 1_000;
-/** A served read's misses: one trailing capture of what no refill owes. */
 export const W5_READ_CACHE_REFRESH_MS = 250;
 const RETRY_CEILING_MS = 60_000;
-/**
- * Own decisions and external changes share a trailing refill, pushed back
- * until the first has waited 8 delays, so a burst shares one capture.
- */
 export const W5_READ_CACHE_OWN_REFILL_MS = 250;
 const OWN_REFILL_MAX_DELAYS = 8;
 
-/** Runs `run` after `ms`; returns its cancel. `run` never rejects. */
 export type W5ReadCacheSchedule = (
   run: () => Promise<void>,
   ms: number,
 ) => () => void;
 
-/** Production timers: unref'd, so a pending refill never holds the process. */
 function unrefTimer(run: () => Promise<void>, ms: number): () => void {
   const timer = setTimeout(() => {
     void run();
@@ -78,70 +56,42 @@ function unrefTimer(run: () => Promise<void>, ms: number): () => void {
 
 export interface DesktopW5ReadCache {
   readonly cache: W5CommittedReadCache;
-  /** Lifecycle inputs to the cache-owned serving token. */
   setStreamReady(ready: boolean): void;
   revoke(): void;
-  /** Every record-port capture consumer reports typed refusals here. */
   noteCaptureRefused(error: W5CommitRefusedError): void;
-  /** The daemon-backed store's `onApplied` binding. */
   noteOwnDecision(root: string, decision: W5StoreDecision): void;
-  /** Stops serving external changes synchronously and schedules a targeted refill. */
   markDirty(files: readonly W5CaptureFile[]): void;
-  /** The handoff is ready: captures go through `store`; resolves once warmed or owed. */
   activate(store: W5CommitLogFileStore): Promise<void>;
-  /** The W5e step; live failures reject for retry, retirement resolves benignly. */
   apply(plan: W5ReadCacheInvalidation): Promise<void>;
-  /**
-   * The serving token is armed and no test store is installed. Entry freshness
-   * inside that token can still leave individual files unserved.
-   */
   ready(): boolean;
-  /**
-   * The capture a query's read view would get, without a capture, or
-   * undefined for today's path: not ready, a broad refill running, inside a
-   * commit scope or projection-only view, or a file the projection cannot
-   * answer yet (whose capture it then schedules when nothing else owes it).
-   */
   serve(request: W5CaptureRequest): Promise<W5ReadCacheServe | undefined>;
   dispose(): void;
 }
 
 export interface DesktopW5ReadCacheOptions {
-  /** The daemon still serves this app; production requires ok, unlatched health. */
   readonly usable: () => boolean;
-  /** Health loss revokes synchronously; healthy recovery requests a refill. */
   readonly onUnavailable?: (
     revoke: () => void,
     recover: () => void,
   ) => () => void;
-  readonly retryFirstMs?: number;
-  readonly ownRefillMs?: number;
-  readonly refreshMs?: number;
-  /** Goldens fire timers by hand; production uses unref'd timers. */
   readonly schedule?: W5ReadCacheSchedule;
-  /** Milliseconds for the own refill's push-back ceiling; production reads `performance`. */
   readonly now?: () => number;
 }
 
 export function createDesktopW5ReadCache(
   options: DesktopW5ReadCacheOptions,
 ): DesktopW5ReadCache {
-  const retryFirst = options.retryFirstMs ?? W5_READ_CACHE_RETRY_FIRST_MS;
-  const ownRefillMs = options.ownRefillMs ?? W5_READ_CACHE_OWN_REFILL_MS;
-  const refreshMs = options.refreshMs ?? W5_READ_CACHE_REFRESH_MS;
   const schedule = options.schedule ?? unrefTimer;
   const clock = options.now ?? ((): number => performance.now());
   let store: W5CommitLogFileStore | undefined;
   let unsubscribe: (() => void) | undefined;
   let streamLive = false;
   let cancelRetry: (() => void) | undefined;
-  let delay = retryFirst;
+  let delay = W5_READ_CACHE_RETRY_FIRST_MS;
   let cancelOwn: (() => void) | undefined;
   let coverageRefill: Promise<void> | undefined;
   let ownSince = 0;
   const detached = new AsyncResource('W5ReadCacheRefill');
-  // A changed or unavailable root stops every serve: unrelated warm files
-  // must not mask a capture's fail-closed root refusal.
   let root: string | undefined;
   let rootIdentity:
     | { readonly realpath: string; readonly dev: bigint; readonly ino: bigint }
@@ -153,12 +103,9 @@ export function createDesktopW5ReadCache(
       if (store && cache.warmed()) scheduleOwnRefill();
     },
     (reason) => {
-      // A rebuild certifies its new membership; losses also fence in-flight refills.
       if (reason === 'loss' || cache.serving()) cache.revoke();
     },
     () => {
-      // An existing build captures again after enrollment's fences. Otherwise
-      // coverage becoming available is a one-shot re-arm, not an idle timer.
       if (
         streamLive &&
         store &&
@@ -181,7 +128,6 @@ export function createDesktopW5ReadCache(
     capture: async (request, signal) => {
       signal.throwIfAborted();
       if (!store?.capture) throw new Error('The W5 read cache is not active.');
-      // Pin before any file read, including discovery and split captures.
       const captureRoot = root ?? getWorkspacesRootDir();
       try {
         const resolved = await realpath(captureRoot);
@@ -199,7 +145,6 @@ export function createDesktopW5ReadCache(
       } catch {
         revokeTerminal();
       }
-      // Root probes yield; retirement must be checked before forwarding.
       signal.throwIfAborted();
       reconcileCoverage();
       const captured = await store.capture(request, signal);
@@ -209,8 +154,6 @@ export function createDesktopW5ReadCache(
         revokeTerminal();
         logMainProcessWarn('[w5-read-cache] data root changed; serving stops');
       }
-      // Enroll discovery's entire index, before visibility filtering. Newly
-      // enrolled files are fenced; this capture cannot bless pre-watch bytes.
       if (!cache.signal.aborted && root === captured.root)
         coverage.reconcile(
           captured.root,
@@ -250,12 +193,11 @@ export function createDesktopW5ReadCache(
   const active = (): boolean =>
     store !== undefined && !cache.signal.aborted && options.usable();
 
-  /** Retries what is still owed with backoff; a latched daemon waits for W5e. */
   const settle = (): void => {
     if (!active()) return;
     reconcileCoverage(true);
     if (!cache.owed()) {
-      delay = retryFirst;
+      delay = W5_READ_CACHE_RETRY_FIRST_MS;
       return;
     }
     if (cancelRetry !== undefined) return;
@@ -265,10 +207,8 @@ export function createDesktopW5ReadCache(
     }, delay);
     delay = Math.min(delay * 2, RETRY_CEILING_MS);
   };
-  /** Never rejects. */
   const refill = (): Promise<void> => {
     if (!active()) return Promise.resolve();
-    // Known-file refills update an in-flight broad build without waiting on it.
     const run =
       !cache.serving() && !cache.rebuilding()
         ? cache.refillBroad()
@@ -288,28 +228,26 @@ export function createDesktopW5ReadCache(
   });
   const ownRefill = detached.bind((): Promise<void> => {
     cancelOwn = undefined;
-    // Enrollment already started the broad re-arm; its older debounce joins it.
     return coverageRefill ?? refill();
   });
-  /** One trailing refill for a burst of own decisions or external changes. */
   const scheduleOwnRefill = (): void => {
     if (!active()) return;
     const now = clock();
     if (cancelOwn === undefined) ownSince = now;
-    else if (now - ownSince >= ownRefillMs * OWN_REFILL_MAX_DELAYS) return;
+    else if (
+      now - ownSince >=
+      W5_READ_CACHE_OWN_REFILL_MS * OWN_REFILL_MAX_DELAYS
+    )
+      return;
     else cancelOwn();
-    // Outside the writer's async context: its commit scope, lock leases
-    // and work-counter caller never reach the cache's capture.
     cancelOwn = detached.runInAsyncScope(() =>
-      schedule(ownRefill, ownRefillMs),
+      schedule(ownRefill, W5_READ_CACHE_OWN_REFILL_MS),
     );
   };
 
   const isReady = (): boolean =>
     cache.serving() && !isDesktopW5TestStoreInstalled();
 
-  // Files a serve could not answer that nothing else owes: one trailing
-  // capture for a burst of misses, never one per read.
   const refreshing = new Map<string, W5CaptureFile>();
   const refreshInFlight = new Set<string>();
   let cancelRefresh: (() => void) | undefined;
@@ -348,12 +286,11 @@ export function createDesktopW5ReadCache(
     }
     if (cancelRefresh !== undefined || !refreshing.size) return;
     cancelRefresh = detached.runInAsyncScope(() =>
-      schedule(runRefresh, refreshMs),
+      schedule(runRefresh, W5_READ_CACHE_REFRESH_MS),
     );
   };
 
   const retire = (): void => {
-    // Retire only this cache: W5e handlers and fallback reads keep their store.
     cancelRetry?.();
     cancelRetry = undefined;
     cancelOwn?.();
@@ -371,7 +308,6 @@ export function createDesktopW5ReadCache(
   unsubscribe = options.onUnavailable?.(
     () => cache.revoke(),
     () => {
-      // Retry-detail changes can report ok without any loss of serving.
       if (active() && streamLive && !cache.serving()) scheduleOwnRefill();
     },
   );
@@ -401,7 +337,6 @@ export function createDesktopW5ReadCache(
       if (cache.signal.aborted) return;
       cache.noteOwnDecision(root, decision);
       reconcileCoverage(true);
-      // Before the warm, its trailing plan and `settle` cover the decision.
       if (store && !cache.signal.aborted && cache.warmed()) scheduleOwnRefill();
     },
     activate(next): Promise<void> {
@@ -423,11 +358,8 @@ export function createDesktopW5ReadCache(
     },
     ready: isReady,
     async serve(request): Promise<W5ReadCacheServe | undefined> {
-      // Staged, already-captured and GB4 reads keep their own paths.
       if (currentW5CommitScope() || isInsideW5ReadView()) return undefined;
       if (isDesktopW5TestStoreInstalled()) return undefined;
-      // Descendant watches can follow an inode after an unwatched ancestor
-      // moves. One stat per serve binds the token to the armed root identity.
       if (cache.serving()) {
         try {
           const identity =
@@ -444,15 +376,10 @@ export function createDesktopW5ReadCache(
         }
       }
       reconcileCoverage();
-      // A view opens before its reader takes the list lock, so a cached serve
-      // would miss an in-process writer whose commit is in flight; today's
-      // capture waits for it (CAN-7249). Locks taken inside open read views
-      // are readers' and never step aside.
       if (hasW5WritableLocksInFlight()) {
         recordW5Work('readView.cacheMiss.writing');
         return undefined;
       }
-      // Today's path reads such a query live (`unsupported-id`).
       if (
         !request.files.every(
           (file) =>
@@ -462,8 +389,6 @@ export function createDesktopW5ReadCache(
         )
       )
         return undefined;
-      // Consult the sole serving token after the root I/O yields: a loss
-      // or broad refill during that wait must not serve the earlier token.
       const result = cache.serve(request);
       if (!result) return undefined;
       if (result.status === 'served') {
@@ -484,32 +409,21 @@ export function createDesktopW5ReadCache(
 let instance: DesktopW5ReadCache | undefined;
 let streamReady = false;
 
-/** W5e continuity may change before the handoff creates the process cache. */
 export function setDesktopW5ReadCacheStreamReady(ready: boolean): void {
   streamReady = ready;
   instance?.setStreamReady(ready);
 }
 
-/** Broad W5e invalidation or recovery: never creates a cache just to revoke it. */
 export function revokeDesktopW5ReadCache(): void {
   instance?.revoke();
 }
 
-/**
- * A daemon-decided save main sent (CAN-9912): stops serving those files at
- * once and schedules their refill, so a read after the IPC answer never sees
- * the image from before it. Never creates a cache just to mark it.
- */
 export function markDesktopW5ReadCacheDirty(
   files: readonly W5CaptureFile[],
 ): void {
   instance?.markDirty(files);
 }
 
-/**
- * The process's cache; created on first use, never captures until activated.
- * Creating it makes it the dispatcher reads' server.
- */
 export function getDesktopW5ReadCache(): DesktopW5ReadCache {
   if (!instance) {
     instance = createDesktopW5ReadCache({
@@ -529,14 +443,12 @@ export function getDesktopW5ReadCache(): DesktopW5ReadCache {
   return instance;
 }
 
-/** The W5e step for main's binding; a no-op until the cache is activated. */
 export function applyDesktopW5ReadCachePlan(
   plan: W5ReadCacheInvalidation,
 ): Promise<void> {
   return instance?.apply(plan) ?? Promise.resolve();
 }
 
-/** Quit: stops retries; never creates the cache. */
 export function disposeDesktopW5ReadCache(): void {
   instance?.dispose();
 }

@@ -1,25 +1,55 @@
+import { isRootUserTurnBoundary } from '@canopy/core-runtime/node/chat/state/lib/chat-turn-succession';
+import { runWorkflowScopeHostWork } from './chat-host-workflow-scopes';
+import { sentByPerson } from '@canopy/core-runtime/node/agent/worker-turn-surface';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import {
+  chatInputBotOriginsField,
+  isUnrecordedMessage,
+  messageOrigins,
+} from '@canopy/core-runtime/node/chat/state/services/chat-input-bot-origins';
 import { parseBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
-import { isEgressHeldTriggerKind } from '@canopy/protocol/bots/bot-triggers';
-import type { WorkerAgentTurnScope } from '@canopy/protocol/canopy-core';
+import { watcherHoldsEgress } from '@canopy/protocol/bots/bot-triggers';
+import type {
+  CoreChatAutomationGrants,
+  WorkerAgentTurnScope,
+} from '@canopy/protocol/canopy-core';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { isExternalAgentSent } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import { isSlackAmbientMessageId } from '@canopy/protocol/remote-control/channels';
 import { readAutoResumeMetadata } from '@canopy/protocol/remote-control/shell';
+import { automationGrantsIn } from './bot-automation-grants';
+import { knownNotByPerson } from './chat-turn-source';
+import {
+  ChatTurnLaunchAttemptsView,
+  type ChatTurnLaunchAttemptRecord,
+} from './chat-host-ports';
 
-/*
- * Who started a turn of a chat outside a Bot's project (CAN-10760 R7a), for
- * the daemon's Bot gate. Read from the chat's own stored state at each tool
- * call, as Electron main's turn origins are (bot-mode-origins.ts), so a Bot's
- * message steered into a person's turn counts from then on. Narrower than
- * main's: only inputs known to carry no Bot make a turn `ordinary`. A Bot's
- * is `bot`, and anything else, an automation, hook or watcher with no set, an
- * unmarked agent's message or a state that cannot be read, is `unknown`.
- *
- * A `hook` message stays unknown, where main's rule would read the chat's
- * Bots (CAN-10760): the daemon stores neither who sent it nor the Bots main
- * knew of, so an unmarked one proves nothing here. It counts as soon as the
- * send stores a set, an empty one included.
- */
-export type DaemonTurnStarter = 'ordinary' | 'bot' | 'unknown';
+export type DaemonTurnStarter =
+  | 'ordinary'
+  | 'outside_event'
+  | 'outside_event_held'
+  | 'outside_agent'
+  | 'bot'
+  | 'unknown';
+
+export function mayUseChatTools(starter: DaemonTurnStarter): boolean {
+  return starter === 'ordinary' || starter === 'outside_event';
+}
+
+export function startsAsTyped(starter: DaemonTurnStarter): boolean {
+  return starter === 'ordinary' || starter === 'outside_agent';
+}
+
+export function joinedStarter(
+  starters: readonly DaemonTurnStarter[],
+): DaemonTurnStarter {
+  if (starters.includes('bot')) return 'bot';
+  if (starters.length === 0 || starters.includes('unknown')) return 'unknown';
+  if (starters.includes('outside_event_held')) return 'outside_event_held';
+  if (starters.includes('outside_agent'))
+    return starters.includes('outside_event') ? 'unknown' : 'outside_agent';
+  return starters.includes('outside_event') ? 'outside_event' : 'ordinary';
+}
 
 type ChatState = Awaited<ReturnType<ChatStateV2Repository['getState']>>;
 type ChatTab = ChatState['tabsFile']['tabs'][number];
@@ -29,7 +59,6 @@ const field = (value: unknown, key: string): unknown =>
     ? Reflect.get(value, key)
     : undefined;
 
-/** The Bots a stored set names; `unmarked` when the input carries no set. */
 function setStarter(value: unknown): DaemonTurnStarter | 'unmarked' {
   const parsed = parseBotModeOrigins(value);
   if (parsed.kind === 'none') return 'unmarked';
@@ -37,8 +66,7 @@ function setStarter(value: unknown): DaemonTurnStarter | 'unmarked' {
   return parsed.origins.length === 0 ? 'ordinary' : 'bot';
 }
 
-/** One stored request of an input-delivery row. */
-function requestStarter(request: unknown): DaemonTurnStarter {
+export function requestStarter(request: unknown): DaemonTurnStarter {
   if (typeof request !== 'object' || request === null) return 'unknown';
   const provenance = field(request, 'agentSenderProvenance');
   if (field(field(provenance, 'sender'), 'kind') === 'bot') return 'bot';
@@ -49,7 +77,8 @@ function requestStarter(request: unknown): DaemonTurnStarter {
   if (sets.includes('bot')) return 'bot';
   if (
     sets.includes('unknown') ||
-    isEgressHeldTriggerKind(field(field(request, 'watcherFired'), 'kind')) ||
+    field(request, 'botModeOriginsUnrecorded') !== undefined ||
+    watcherHoldsEgress(field(request, 'watcherFired')) ||
     field(request, 'watcherPartSnapshots') !== undefined
   )
     return 'unknown';
@@ -64,39 +93,98 @@ function requestStarter(request: unknown): DaemonTurnStarter {
     'managedDelegationDeliveryId',
     'delegationNoticeBatchId',
     'internalRow',
+    'automationName',
+    'nativeAutomationScheduleId',
+    'nativeAutomationRunInputId',
   ].every((key) => field(request, key) === undefined);
-  return persons && unmarked ? 'ordinary' : 'unknown';
+  if (!unmarked) return 'unknown';
+  if (source === 'hook') return 'outside_event';
+  return persons ? 'ordinary' : 'unknown';
 }
 
-/** A stored user message. `resumes`: the turn it resumes is read as well. */
+export function retryKeepsNoRecord(
+  failed: ChatTab['messages'][number],
+): boolean {
+  const limitsWouldBeLost = messageOrigins(failed) === null;
+  return (
+    failed.botModeOriginsUnrecorded === true ||
+    (isUnrecordedMessage(failed) && !limitsWouldBeLost)
+  );
+}
+
+const savedAsPersonsButAutomated = (
+  message: ChatTab['messages'][number] | undefined,
+): boolean =>
+  message?.userMessageSource === 'human' && message.continuesAutomated === true;
+
 function messageStarter(
+  tab: ChatTab,
   message: ChatTab['messages'][number],
   resumes: boolean,
 ): DaemonTurnStarter {
   if (message.role !== 'user') return 'unknown';
+  if (message.scopedCaller) return 'unknown';
   const set = setStarter(message.botModeOrigins);
+  if (message.botModeOriginsUnrecorded && set !== 'bot') return 'unknown';
   if (set !== 'unmarked') return set;
+  if (
+    isScheduledMessage(tab, message.id) ||
+    savedAsPersonsButAutomated(message)
+  )
+    return 'unknown';
   const source = message.userMessageSource;
-  return message.agentSent === undefined &&
-    message.watcherFired === undefined &&
-    (source === 'human' || (source === 'auto_resume' && resumes))
+  if (message.agentSent !== undefined || message.watcherFired !== undefined)
+    return 'unknown';
+  if (source === 'hook') return 'outside_event';
+  return source === 'human' || (source === 'auto_resume' && resumes)
     ? 'ordinary'
     : 'unknown';
 }
 
-/** Whether the stored input `id` is a resume, by its message or its request. */
-function isResume(tab: ChatTab, id: string): boolean {
+function joinedTurn(
+  message: ChatTab['messages'][number] | undefined,
+): { readonly start: string | undefined } | undefined {
+  if (message?.role !== 'user') return undefined;
+  const texts = message.blocks.filter((block) => block.type === 'text');
+  return texts.some(
+    ({ steering, asyncQuestionAnswer }) =>
+      steering?.startsTurn === false ||
+      asyncQuestionAnswer?.startsTurn === false,
+  )
+    ? {
+        start: texts.find(({ steering }) => steering?.rootUserMessageId)
+          ?.steering?.rootUserMessageId,
+      }
+    : undefined;
+}
+
+export function turnStartOf(
+  messages: ChatTab['messages'],
+  messageId: string,
+): string | undefined {
+  const seen = new Set<string>();
+  for (let id: string | undefined = messageId; id !== undefined;) {
+    const current: string = id;
+    const at = messages.findIndex((message) => message.id === current);
+    const joined = joinedTurn(messages[at]);
+    if (!joined) return current;
+    if (seen.has(current)) return undefined;
+    seen.add(current);
+    id =
+      joined.start ??
+      messages.slice(0, at).reverse().find(isRootUserTurnBoundary)?.id;
+  }
+  return undefined;
+}
+
+export function isResume(tab: ChatTab, id: string): boolean {
   const message = tab.messages.find((each) => each.id === id);
   if (message) return message.userMessageSource === 'auto_resume';
   const row = tab.inputDelivery?.rows.find((each) => each.id === id);
   return field(row?.payload, 'autoResume') !== undefined;
 }
 
-/**
- * The turns a resume names: the one its own record says it resumes (a usage
- * limit or sign-in Resume), and each interrupted turn that names it.
- */
-function resumedBy(tab: ChatTab, id: string): string[] {
+export function resumedBy(tab: ChatTab, id: string): string[] {
   const message = tab.messages.find((each) => each.id === id);
   const row = tab.inputDelivery?.rows.find((each) => each.id === id);
   const named = [message?.autoResume, field(row?.payload, 'autoResume')]
@@ -108,11 +196,6 @@ function resumedBy(tab: ChatTab, id: string): string[] {
   return [...new Set([...named, ...interrupted])];
 }
 
-/**
- * Whether every link of a resume ends at a turn that is no resume. One that
- * names no turn, or only itself in a circle, says nobody started it. A turn
- * that is not in this chat ends the walk; the caller reads it and refuses.
- */
 function reachesStart(
   tab: ChatTab,
   id: string,
@@ -127,10 +210,12 @@ function reachesStart(
   );
 }
 
-/** The turn's inputs: its message, the steers it took and what it resumed. */
-function turnInputs(tab: ChatTab, messageId: string): ReadonlySet<string> {
+export function turnInputs(
+  tab: ChatTab,
+  messageId: string,
+): ReadonlySet<string> {
   const ids = new Set([messageId]);
-  for (let size = 0; size !== ids.size; ) {
+  for (let size = 0; size !== ids.size;) {
     size = ids.size;
     for (const id of [...ids])
       for (const resumed of resumedBy(tab, id)) ids.add(resumed);
@@ -149,55 +234,652 @@ function turnInputs(tab: ChatTab, messageId: string): ReadonlySet<string> {
   return ids;
 }
 
+function rowStarters({
+  payload,
+  attempts,
+}: NonNullable<
+  ChatTab['inputDelivery']
+>['rows'][number]): readonly DaemonTurnStarter[] {
+  return [
+    requestStarter(payload),
+    ...attempts.flatMap(({ payloadSnapshot }) =>
+      payloadSnapshot === undefined ? [] : [requestStarter(payloadSnapshot)],
+    ),
+  ];
+}
+
 export function chatTurnStarter(
   tab: ChatTab | undefined,
   messageId: string,
+  delegateSent: (id: string) => boolean = () => false,
 ): DaemonTurnStarter {
   if (!tab || tab.kind === 'file') return 'unknown';
   const starters: DaemonTurnStarter[] = [];
   for (const id of turnInputs(tab, messageId)) {
+    if (id !== messageId && delegateSent(id)) continue;
     if (isSlackAmbientMessageId(id)) return 'unknown';
     const message = tab.messages.find((each) => each.id === id);
     const row = tab.inputDelivery?.rows.find((each) => each.id === id);
     if (!message && !row) return 'unknown';
     const resumes = reachesStart(tab, id);
-    if (message) starters.push(messageStarter(message, resumes));
+    if (message) starters.push(messageStarter(tab, message, resumes));
     else if (!resumes) starters.push('unknown');
-    if (row)
-      starters.push(
-        requestStarter(row.payload),
-        ...row.attempts.flatMap(({ payloadSnapshot }) =>
-          payloadSnapshot === undefined
-            ? []
-            : [requestStarter(payloadSnapshot)],
-        ),
-      );
+    if (row) starters.push(...rowStarters(row));
   }
-  if (starters.includes('bot')) return 'bot';
-  return starters.every((starter) => starter === 'ordinary')
-    ? 'ordinary'
-    : 'unknown';
+  return joinedStarter(starters);
 }
 
-/** Reads the turn's starter now; any failed read is `unknown`. */
-export function createDaemonTurnStarterReader(
-  getRepository: () => Pick<ChatStateV2Repository, 'getState'> | undefined,
-): (
-  scope: WorkerAgentTurnScope,
+export interface OutsideAgentInput {
+  readonly id: string;
+  readonly connectionId: string;
+}
+
+const markedFromDevice = (send: unknown): boolean =>
+  field(send, 'remoteInput') === true && field(send, 'agentSent') === undefined;
+
+export function sentFromDevice(
+  tab: ChatTab,
   messageId: string,
-) => Promise<DaemonTurnStarter> {
+  launches: ChatTurnLaunchAttemptsView,
+): boolean {
+  return [...turnInputs(tab, messageId)].some((id) => {
+    const attempt = launches.forMessage(tab.id, id);
+    const row = tab.inputDelivery?.rows.find((each) => each.id === id);
+    return (
+      attempt?.deviceStart !== undefined ||
+      attempt?.remoteBridge !== undefined ||
+      attempt?.pairedSender !== undefined ||
+      [
+        tab.messages.find((each) => each.id === id),
+        row?.payload,
+        ...(row?.attempts.map(({ payloadSnapshot }) => payloadSnapshot) ?? []),
+      ].some(markedFromDevice)
+    );
+  });
+}
+
+export async function isTurnFromDevice(
+  repository: Pick<ChatStateV2Repository, 'getState' | 'getTurnLaunchAttempts'>,
+  scope: Parameters<ChatStateV2Repository['getState']>[0],
+  chatId: string,
+  messageId: string,
+): Promise<boolean> {
+  const { tabsFile } = await repository.getState(scope, {
+    chatIds: [chatId],
+    messageAnchor: { messageId },
+  });
+  const tab = tabsFile.tabs.find(({ id }) => id === chatId);
+  return (
+    !tab ||
+    tab.kind === 'file' ||
+    sentFromDevice(
+      tab,
+      messageId,
+      new ChatTurnLaunchAttemptsView(
+        await repository.getTurnLaunchAttempts(scope),
+        0,
+      ),
+    )
+  );
+}
+
+export function outsideAgentInputs(
+  tab: ChatTab,
+  messageId: string,
+  delegateSent: (id: string) => boolean = () => false,
+): readonly OutsideAgentInput[] {
+  if (tab.kind === 'file') return [];
+  const found: OutsideAgentInput[] = [];
+  for (const id of turnInputs(tab, messageId)) {
+    if (id !== messageId && delegateSent(id)) continue;
+    const message = tab.messages.find((each) => each.id === id);
+    if (!message || isSlackAmbientMessageId(id)) return [];
+    const agent = message.agentSent;
+    const row = tab.inputDelivery?.rows.find((each) => each.id === id);
+    if (!agent) {
+      if (
+        messageStarter(tab, message, reachesStart(tab, id)) !== 'ordinary' ||
+        (row && rowStarters(row).some((starter) => starter !== 'ordinary'))
+      )
+        return [];
+      continue;
+    }
+    if (
+      row !== undefined ||
+      !isExternalAgentSent(agent) ||
+      messageStarter(
+        tab,
+        { ...message, agentSent: undefined, userMessageSource: 'human' },
+        false,
+      ) !== 'ordinary'
+    )
+      return [];
+    found.push({ id, connectionId: agent.connectionId });
+  }
+  return found;
+}
+
+export function queuedMessageStarter(
+  tab: ChatTab,
+  messageId: string,
+  request: unknown,
+  delegateSent: (id: string) => boolean,
+): DaemonTurnStarter {
+  if (tab.kind === 'file' || isSlackAmbientMessageId(messageId))
+    return 'unknown';
+  const saved =
+    tab.messages.some(({ id }) => id === messageId) ||
+    tab.inputDelivery?.rows.some(({ id }) => id === messageId) === true;
+  const sent = requestStarter(request);
+  return saved && mayUseChatTools(sent)
+    ? chatTurnStarter(tab, messageId, delegateSent)
+    : sent;
+}
+
+const AUTOMATION_FIELDS = [
+  'automationName',
+  'automationDispatch',
+  'nativeAutomationRunInputId',
+] as const;
+
+export const sentByAutomation = (request: unknown): boolean =>
+  [...AUTOMATION_FIELDS, 'nativeAutomationScheduleId'].some(
+    (key) => field(request, key) !== undefined,
+  );
+
+export function chatTurnRunsAutomation(
+  tab: ChatTab | undefined,
+  messageId: string,
+): boolean {
+  if (!tab || tab.kind === 'file') return true;
+  const automated = (send: unknown): boolean =>
+    AUTOMATION_FIELDS.some((key) => field(send, key) !== undefined);
+  return [...turnInputs(tab, messageId)].some((id) => {
+    const message = tab.messages.find((each) => each.id === id);
+    const row = tab.inputDelivery?.rows.find((each) => each.id === id);
+    return (
+      (!message && !row) ||
+      tab.messages.some((each) => each.id === startNoticeId(id)) ||
+      [
+        message,
+        row,
+        row?.payload,
+        ...(row?.attempts.map(({ payloadSnapshot }) => payloadSnapshot) ?? []),
+      ].some(automated)
+    );
+  });
+}
+
+export function createDaemonTurnAutomationReader(
+  getRepository: () => Pick<ChatStateV2Repository, 'getState'> | undefined,
+): (scope: WorkerAgentTurnScope, messageId: string) => Promise<boolean> {
   return async ({ workspaceId, worktreeId, chatId }, messageId) => {
     try {
-      const state = await getRepository()?.getState(
-        { projectId: workspaceId, worktreeId },
-        { chatIds: [chatId] },
+      const scope = { projectId: workspaceId, worktreeId };
+      const state = await runWorkflowScopeHostWork([scope], () =>
+        getRepository()?.getState(scope, { chatIds: [chatId] }),
       );
-      return chatTurnStarter(
+      return chatTurnRunsAutomation(
         state?.tabsFile.tabs.find((tab) => tab.id === chatId),
         messageId,
       );
     } catch {
+      return true;
+    }
+  };
+}
+
+function someTurnInput(
+  getRepository: Parameters<typeof createDaemonScheduleTurnReader>[0],
+  { workspaceId, worktreeId, chatId }: WorkerAgentTurnScope,
+  messageId: string,
+  matches: (
+    tab: ChatTab,
+    id: string,
+    attempt: ChatTurnLaunchAttemptRecord | undefined,
+  ) => boolean,
+): Promise<boolean> {
+  const scope = { projectId: workspaceId, worktreeId };
+  return runWorkflowScopeHostWork([scope], async () => {
+    const repository = getRepository();
+    const state = await repository?.getState(scope, { chatIds: [chatId] });
+    const tab = state?.tabsFile.tabs.find(({ id }) => id === chatId);
+    if (!tab || tab.kind === 'file') return true;
+    const view = new ChatTurnLaunchAttemptsView(
+      await repository?.getTurnLaunchAttempts?.(scope),
+      0,
+    );
+    return [...turnInputs(tab, messageId)].some((id) =>
+      matches(tab, id, view.forMessage(chatId, id)),
+    );
+  });
+}
+
+export const turnRunsSchedule = (
+  getRepository: Parameters<typeof createDaemonScheduleTurnReader>[0],
+  scope: WorkerAgentTurnScope,
+  messageId: string,
+): Promise<boolean> =>
+  someTurnInput(getRepository, scope, messageId, isAutomationsMessage);
+
+export const turnRunsWithoutPerson = (
+  getRepository: Parameters<typeof createDaemonScheduleTurnReader>[0],
+  scope: WorkerAgentTurnScope,
+  messageId: string,
+): Promise<boolean> =>
+  someTurnInput(
+    getRepository,
+    scope,
+    messageId,
+    (tab, id, attempt) =>
+      isAutomationsMessage(tab, id, attempt) ||
+      sentToBotByOther(tab, id, attempt),
+  );
+
+export function createDaemonScheduleTurnReader(
+  getRepository: () =>
+    | (Pick<ChatStateV2Repository, 'getState'> &
+        Partial<Pick<ChatStateV2Repository, 'getTurnLaunchAttempts'>>)
+    | undefined,
+): (scope: WorkerAgentTurnScope, messageId: string) => Promise<boolean> {
+  return (scope, messageId) =>
+    turnRunsSchedule(getRepository, scope, messageId).catch(() => true);
+}
+
+const CHECKED_AT_EACH_CALL: ReadonlySet<string | undefined> = new Set([
+  'claude',
+  'cursor',
+  'copilot',
+  'opencode',
+]);
+
+export interface DaemonOutsideEventLimits {
+  readonly botModesOn: () => boolean;
+  readonly storedMode: (
+    scope: WorkerAgentTurnScope,
+  ) => Promise<string | undefined>;
+}
+
+export function createDaemonTurnStarterReader(
+  getRepository: () => Pick<ChatStateV2Repository, 'getState'> | undefined,
+  delegateSent?: (scope: WorkerAgentTurnScope, id: string) => boolean,
+  limits?: DaemonOutsideEventLimits,
+): (
+  scope: WorkerAgentTurnScope,
+  messageId: string,
+) => Promise<DaemonTurnStarter> {
+  return async (turnScope, messageId) => {
+    const { workspaceId, worktreeId, chatId } = turnScope;
+    try {
+      const scope = { projectId: workspaceId, worktreeId };
+      const state = await runWorkflowScopeHostWork([scope], () =>
+        getRepository()?.getState(scope, { chatIds: [chatId] }),
+      );
+      const tab = state?.tabsFile.tabs.find(({ id }) => id === chatId);
+      const starter = chatTurnStarter(
+        tab,
+        messageId,
+        (id) => delegateSent?.(turnScope, id) === true,
+      );
+      if (starter !== 'outside_event' || !state || !tab) return starter;
+      if (!limits) return 'outside_event_held';
+      if (
+        !limits.botModesOn() ||
+        (await limits.storedMode(turnScope)) === 'full-access'
+      )
+        return 'outside_event';
+      const named = chatInputBotOriginsField(state, chatId, tab.messages);
+      return CHECKED_AT_EACH_CALL.has(
+        tab.executionHarness ?? tab.providerType,
+      ) &&
+        named?.kind === 'set' &&
+        named.origins.length === 0
+        ? 'outside_event'
+        : 'outside_event_held';
+    } catch {
       return 'unknown';
+    }
+  };
+}
+
+export type DaemonAutomationGrantsReader = (
+  scope: WorkerAgentTurnScope,
+  messageId: string,
+) => Promise<CoreChatAutomationGrants | undefined>;
+
+export function createDaemonAutomationGrantsReader(
+  getRepository: () =>
+    | Pick<ChatStateV2Repository, 'getTurnLaunchAttempts'>
+    | undefined,
+): DaemonAutomationGrantsReader {
+  return async ({ workspaceId, worktreeId, chatId }, messageId) => {
+    const repository = getRepository();
+    if (!repository) throw new Error('The chat store is not ready.');
+    const scope = { projectId: workspaceId, worktreeId };
+    const ledger = await runWorkflowScopeHostWork([scope], () =>
+      repository.getTurnLaunchAttempts(scope, { initializeIfMissing: false }),
+    );
+    return automationGrantsIn(
+      workspaceId,
+      new ChatTurnLaunchAttemptsView(ledger, 0).forMessage(chatId, messageId)
+        ?.automationGrants,
+    );
+  };
+}
+
+export type DaemonTurnStartedBy =
+  | 'person'
+  | 'outside_agent'
+  | 'other'
+  | 'unread'
+  | 'resume_lost';
+
+function savedAsOther(tab: ChatTab, id: string): boolean {
+  const message = tab.messages.find((each) => each.id === id);
+  const row = tab.inputDelivery?.rows.find((each) => each.id === id);
+  return (
+    isSlackAmbientMessageId(id) ||
+    tab.messages.some((each) => each.id === `${id}-automation-info`) ||
+    knownNotByPerson(message) ||
+    savedAsPersonsButAutomated(message) ||
+    message?.scopedCaller !== undefined ||
+    setStarter(message?.botModeOrigins) === 'bot' ||
+    (row !== undefined && requestStarter(row.payload) === 'bot')
+  );
+}
+
+export function sentByOther(
+  record: ChatTurnLaunchAttemptRecord | undefined,
+): boolean {
+  return (
+    record?.automationRun === true ||
+    record?.scoped === true ||
+    record?.agentSend !== undefined ||
+    record?.agentSent !== undefined ||
+    record?.hiddenContext?.kind === 'canopy-watcher-event' ||
+    setStarter(record?.botModeOrigins) === 'bot'
+  );
+}
+
+function sentToBotByOther(
+  tab: ChatTab,
+  id: string,
+  record: ChatTurnLaunchAttemptRecord | undefined,
+): boolean {
+  if (savedAsOther(tab, id) || sentByOther(record)) return true;
+  if (isResume(tab, id) || resumedBy(tab, id).length > 0) return false;
+  const row = tab.inputDelivery?.rows.find((each) => each.id === id);
+  const savedAsPersonsByFeature = record?.automatic === true;
+  return (
+    isScheduledMessage(tab, id) ||
+    savedAsPersonsByFeature ||
+    (row !== undefined && !sentByPerson({ ...row.payload }))
+  );
+}
+
+export function joinsBotTurnAsPerson(
+  tab: ChatTab,
+  request: { readonly userMessageId: string },
+  launches: ChatTurnLaunchAttemptsView,
+): boolean {
+  const { userMessageId } = request;
+  return (
+    sentByPerson({ ...request }) &&
+    queuedMessageStarter(tab, userMessageId, request, () => false) ===
+      'ordinary' &&
+    ![...turnInputs(tab, userMessageId)].some((id) =>
+      sentToBotByOther(tab, id, launches.forMessage(tab.id, id)),
+    )
+  );
+}
+
+export function startedOnlyByOthers(
+  tab: ChatTab,
+  messageId: string,
+  launches: ChatTurnLaunchAttemptsView,
+): boolean {
+  return [...turnInputs(tab, messageId)].every((id) =>
+    isResume(tab, id)
+      ? reachesStart(tab, id)
+      : sentToBotByOther(tab, id, launches.forMessage(tab.id, id)),
+  );
+}
+
+export function createDaemonTurnStartedByReader(
+  getRepository: () =>
+    | (Pick<ChatStateV2Repository, 'getState'> &
+        Partial<Pick<ChatStateV2Repository, 'getTurnLaunchAttempts'>>)
+    | undefined,
+): (
+  scope: WorkerAgentTurnScope,
+  messageId: string,
+) => Promise<DaemonTurnStartedBy> {
+  return async ({ workspaceId, worktreeId, chatId }, messageId) => {
+    const scope = { projectId: workspaceId, worktreeId };
+    const launchedByOther = async (ids: readonly string[]): Promise<boolean> =>
+      runWorkflowScopeHostWork([scope], async () => {
+        const view = new ChatTurnLaunchAttemptsView(
+          await getRepository()?.getTurnLaunchAttempts?.(scope),
+          0,
+        );
+        return ids.some((id) => sentByOther(view.forMessage(chatId, id)));
+      }).catch(() => false);
+    try {
+      const state = await runWorkflowScopeHostWork([scope], () =>
+        getRepository()?.getState(scope, { chatIds: [chatId] }),
+      );
+      const tab = state?.tabsFile.tabs.find(({ id }) => id === chatId);
+      const holds = (id: string): boolean =>
+        tab?.messages.some((message) => message.id === id) === true ||
+        tab?.inputDelivery?.rows.some((row) => row.id === id) === true;
+      if (!tab || !holds(messageId)) return 'unread';
+      const inputs = [...turnInputs(tab, messageId)];
+      if (inputs.some((id) => savedAsOther(tab, id))) return 'other';
+      if (isBotProjectId(workspaceId)) {
+        const launches = await runWorkflowScopeHostWork([scope], async () =>
+          getRepository()?.getTurnLaunchAttempts?.(scope),
+        );
+        const view = new ChatTurnLaunchAttemptsView(launches, 0);
+        if (
+          inputs.some((id) =>
+            sentToBotByOther(tab, id, view.forMessage(chatId, id)),
+          )
+        )
+          return 'other';
+      }
+      if (!inputs.every((id) => holds(id) && reachesStart(tab, id)))
+        return (await launchedByOther(inputs)) ? 'other' : 'resume_lost';
+      return chatTurnStarter(tab, messageId) === 'ordinary'
+        ? 'person'
+        : 'other';
+    } catch {
+      return 'unread';
+    }
+  };
+}
+
+export function isSchedulesSend(agentSend: unknown): boolean {
+  const provenance = field(agentSend, 'provenance');
+  const sender = field(provenance, 'sender');
+  return (
+    field(sender, 'kind') === 'pipeline' &&
+    typeof field(sender, 'automationId') === 'string' &&
+    field(provenance, 'agentOrigin') === undefined
+  );
+}
+
+function sentAsSchedule(
+  message: ChatTab['messages'][number] | undefined,
+  record: ChatTurnLaunchAttemptRecord | undefined,
+): boolean {
+  if (
+    !message ||
+    message.watcherFired !== undefined ||
+    message.scopedCaller !== undefined ||
+    message.botModeOriginsUnrecorded !== undefined ||
+    setStarter(message.botModeOrigins) !== 'ordinary' ||
+    record?.automationRun !== true ||
+    record.scoped !== undefined ||
+    record.agentSent !== undefined ||
+    record.hiddenContext?.kind === 'canopy-watcher-event' ||
+    !['unmarked', 'ordinary'].includes(setStarter(record.botModeOrigins))
+  )
+    return false;
+  return record.agentSend === undefined || isSchedulesSend(record.agentSend);
+}
+
+export function createDaemonOwnScheduleReader(
+  getRepository: () =>
+    | Pick<ChatStateV2Repository, 'getState' | 'getTurnLaunchAttempts'>
+    | undefined,
+): (scope: WorkerAgentTurnScope, messageId: string) => Promise<boolean> {
+  return async ({ workspaceId, worktreeId, chatId }, messageId) => {
+    if (isBotProjectId(workspaceId)) return false;
+    const scope = { projectId: workspaceId, worktreeId };
+    try {
+      const repository = getRepository();
+      if (!repository) return false;
+      const [state, ledger] = await runWorkflowScopeHostWork([scope], () =>
+        Promise.all([
+          repository.getState(scope, {
+            chatIds: [chatId],
+            messageAnchor: { messageId },
+          }),
+          repository.getTurnLaunchAttempts(scope),
+        ]),
+      );
+      const tab = state.tabsFile.tabs.find(({ id }) => id === chatId);
+      if (!tab || chatTurnStarter(tab, messageId) !== 'ordinary') return false;
+      const launches = new ChatTurnLaunchAttemptsView(ledger, 0);
+      return [...turnInputs(tab, messageId)].every(
+        (id) =>
+          isResume(tab, id) ||
+          sentAsSchedule(
+            tab.messages.find((each) => each.id === id),
+            launches.forMessage(chatId, id),
+          ),
+      );
+    } catch {
+      return false;
+    }
+  };
+}
+
+export const startNoticeId = (messageId: string): string =>
+  `${messageId}-automation-info`;
+
+function startNotice(
+  { messages }: Pick<ChatTab, 'messages'>,
+  id: string,
+): { readonly named: boolean } | undefined {
+  const blocks = messages
+    .filter(
+      (message) =>
+        message.id === startNoticeId(id) && message.role === 'system',
+    )
+    .flatMap((message) => message.blocks)
+    .filter((block) => block.type === 'automation_info');
+  return blocks.length === 0
+    ? undefined
+    : { named: blocks.some((block) => !!field(block, 'activityName')) };
+}
+
+export function isScheduledMessage(
+  tab: Pick<ChatTab, 'messages'>,
+  id: string,
+): boolean {
+  return id.startsWith('automation-') || startNotice(tab, id) !== undefined;
+}
+
+export function isAutomationsMessage(
+  tab: Pick<ChatTab, 'messages'>,
+  id: string,
+  attempt:
+    | Pick<ChatTurnLaunchAttemptRecord, 'automationRun' | 'agentSend'>
+    | undefined,
+): boolean {
+  const provenance = attempt?.agentSend?.provenance;
+  return (
+    attempt?.automationRun === true ||
+    field(field(provenance, 'sender'), 'automationId') !== undefined ||
+    field(provenance, 'automationContinuation') === true ||
+    id.startsWith('automation-') ||
+    startNotice(tab, id)?.named === true
+  );
+}
+
+export function chatTurnStartedByPerson(
+  tab: ChatTab | undefined,
+  messageId: string,
+  attempt:
+    | Pick<
+        ChatTurnLaunchAttemptRecord,
+        'automatic' | 'continuesAutomated' | 'scoped'
+      >
+    | undefined,
+): boolean {
+  if (
+    !tab ||
+    tab.kind === 'file' ||
+    attempt?.automatic ||
+    attempt?.continuesAutomated ||
+    attempt?.scoped
+  )
+    return false;
+  const message = tab.messages.find(({ id }) => id === messageId);
+  if (
+    message?.role !== 'user' ||
+    message.userMessageSource !== 'human' ||
+    savedAsPersonsButAutomated(message) ||
+    message.agentSent !== undefined ||
+    message.watcherFired !== undefined ||
+    message.scopedCaller !== undefined ||
+    message.botModeOriginsUnrecorded !== undefined ||
+    isScheduledMessage(tab, messageId)
+  )
+    return false;
+  const row = tab.inputDelivery?.rows.find(({ id }) => id === messageId);
+  const sends: unknown[] = row
+    ? [row.payload, ...row.attempts.map((attempt) => attempt.payloadSnapshot)]
+    : [];
+  return sends.every((send) => {
+    const source = field(send, 'initiationSource');
+    return (
+      (source === undefined || source === 'user') &&
+      [
+        'agentSent',
+        'automationName',
+        'watcherFired',
+        'botModeOriginsUnrecorded',
+      ].every((key) => field(send, key) === undefined)
+    );
+  });
+}
+
+export function createDaemonTurnPersonReader(
+  getRepository: () =>
+    | Pick<ChatStateV2Repository, 'getState' | 'getTurnLaunchAttempts'>
+    | undefined,
+): (scope: WorkerAgentTurnScope, messageId: string) => Promise<boolean> {
+  return async ({ workspaceId, worktreeId, chatId }, messageId) => {
+    try {
+      const repository = getRepository();
+      if (!repository) return false;
+      const scope = { projectId: workspaceId, worktreeId };
+      const [state, ledger] = await runWorkflowScopeHostWork([scope], () =>
+        Promise.all([
+          repository.getState(scope, { chatIds: [chatId] }),
+          repository.getTurnLaunchAttempts(scope),
+        ]),
+      );
+      const attempts = new ChatTurnLaunchAttemptsView(ledger, 0);
+      return chatTurnStartedByPerson(
+        state.tabsFile.tabs.find((tab) => tab.id === chatId),
+        messageId,
+        attempts.forMessage(chatId, messageId),
+      );
+    } catch {
+      return false;
     }
   };
 }

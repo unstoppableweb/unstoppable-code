@@ -27,16 +27,6 @@ import {
   type AgentSecretToolHost,
 } from './secret-tool-host';
 
-/*
- * WriteSecretsFile on desktop (CONTRACTS.md §2–§5). Writes the named secrets
- * into a file inside the chat's worktree, atomically and owner-only (0600).
- * A git-tracked path is refused, and a path git would not ignore is added to
- * the repository's info/exclude, so the file can't be committed by accident.
- * The path is then registered as secret-bearing: Canopy's own reads of it
- * are redacted and Claude's Read tool is sent to RunWithSecrets instead.
- */
-
-/** Paths a person already approved per chat: Ask prompts once per path. */
 const approvedPaths = new Set<string>();
 
 function approvalKey(
@@ -49,12 +39,10 @@ function approvalKey(
   );
 }
 
-/** Test seam: forgets every per-path approval. */
 export function resetWriteSecretsFileApprovalsForTests(): void {
   approvedPaths.clear();
 }
 
-/** Runs git in `cwd`; resolves its exit code and trimmed output. */
 async function git(
   cwd: string,
   args: readonly string[],
@@ -68,7 +56,6 @@ async function git(
         cwd,
         windowsHide: true,
         maxBuffer: 1024 * 1024,
-        // Untranslated messages, so "not a git repository" can be told apart.
         env: { ...process.env, LC_ALL: 'C', LANGUAGE: 'C' },
       },
       (error, stdout, stderr) => {
@@ -76,7 +63,6 @@ async function git(
           error === null ? 0 : typeof error.code === 'number' ? error.code : -1;
         resolve({
           code,
-          // Only git's own line end: a path can end with spaces.
           stdout: String(stdout).replace(/\r?\n$/, ''),
           stderr: String(stderr),
         });
@@ -86,23 +72,13 @@ async function git(
 }
 
 interface GitPlacement {
-  /** The repository's top folder. */
   top: string;
-  /** The file's path inside it, `/`-separated. */
   repoPath: string;
-  /** Whether git already ignores the path. */
   ignored: boolean;
 }
 
-/**
- * Where the file sits in git: null outside a repository. Refuses a tracked
- * path, which a commit would publish.
- */
 async function gitPlacement(target: string): Promise<GitPlacement | null> {
   const top = await git(dirname(target), ['rev-parse', '--show-toplevel']);
-  // Only git saying so proves the file is outside a repository; any other
-  // failure (git missing, a damaged config) refuses the write.
-  // git 2.56 words a `.git` file that points nowhere differently.
   if (
     top.code === 128 &&
     /not a git repository|gitfile does not point to a valid repository/i.test(
@@ -114,17 +90,12 @@ async function gitPlacement(target: string): Promise<GitPlacement | null> {
     throw new AgentSecretToolError(
       "git couldn't say whether this path is in a repository, so secrets were not written to it.",
     );
-  // git may name the top through a link the target was resolved past.
   const topReal = await realpath(top.stdout).catch(() => top.stdout);
   const repoPath = relative(topReal, target).split(sep).join('/');
-  // The target is inside the folder git ran in, so its repository holds it;
-  // anything else means the path couldn't be placed, and nothing is written.
   if (!repoPath || repoPath.startsWith('../') || isAbsolute(repoPath))
     throw new AgentSecretToolError(
       "git couldn't place this path in its repository, so secrets were not written to it.",
     );
-  // Case-insensitively: on macOS and Windows `agents.md` is the tracked
-  // `AGENTS.md`, and the write would replace it.
   const tracked = await git(top.stdout, [
     'ls-files',
     '--error-unmatch',
@@ -135,8 +106,6 @@ async function gitPlacement(target: string): Promise<GitPlacement | null> {
     throw new AgentSecretToolError(
       `${repoPath} is tracked by git, so secrets can't be written to it. Choose an untracked path, such as .env.local.`,
     );
-  // Only "no such path" (exit 1) proves the file is untracked; any other
-  // failure (a damaged index, say) refuses the write.
   if (tracked.code !== 1)
     throw new AgentSecretToolError(
       `git couldn't say whether ${repoPath} is tracked, so secrets were not written to it.`,
@@ -151,10 +120,6 @@ async function gitPlacement(target: string): Promise<GitPlacement | null> {
   return { top: top.stdout, repoPath, ignored: ignored.code === 0 };
 }
 
-/**
- * Adds the staging file's pattern, and with `file` the path itself, to the
- * repository's info/exclude.
- */
 async function excludeFromGit(
   placement: GitPlacement,
   options: { file: boolean },
@@ -176,8 +141,6 @@ async function excludeFromGit(
   const escaped = (text: string): string =>
     text.replace(/([*?[\]\\!#])/g, '\\$1');
   const folder = dirname(placement.repoPath);
-  // The file, and the staging file it is written through first, which holds
-  // the same values until the rename (`.<name>.<uuid>.tmp`).
   const patterns = [
     ...(options.file ? [`/${escaped(placement.repoPath)}`] : []),
     `/${folder === '.' ? '' : `${escaped(folder)}/`}.${escaped(basename(placement.repoPath))}.*.tmp`,
@@ -192,15 +155,8 @@ async function excludeFromGit(
     );
 }
 
-/**
- * Writes run one at a time per folder, so a merge never loses another: on a
- * case-insensitive filesystem `config.json` and `CONFIG.JSON` name one file,
- * and a folder (resolved, so its own aliases share it) covers every alias of
- * the files in it.
- */
 const writesByPath = new Map<string, Promise<unknown>>();
 
-/** The queue a write to `target` (in a resolved folder) waits in. */
 export function secretsFileWriteQueue(target: string): string {
   return dirname(target);
 }
@@ -224,7 +180,6 @@ export async function writeSecretsFile(
   input: WriteSecretsFileInput,
   options: AgentSecretToolCallOptions = {},
 ): Promise<WriteSecretsFileResult> {
-  // The chat's Stop ends the call, whatever signal its provider passes.
   const stopped = new AbortController();
   const unregister = registerRunningSecretCommand(host.scope, () =>
     stopped.abort(),
@@ -244,8 +199,6 @@ async function writeSecretsFileOnce(
   input: WriteSecretsFileInput,
   options: AgentSecretToolCallOptions & { signal: AbortSignal },
 ): Promise<WriteSecretsFileResult> {
-  // Without secure storage, values live only in this app session: a file
-  // would outlive that promise, and its values couldn't be kept to hide it.
   if (getChatSecretStore().storageMode() !== 'encrypted')
     throw new AgentSecretToolError(
       "Secure storage isn't available on this computer, so secrets stay in memory for this session and aren't written to files. Use RunWithSecrets instead.",
@@ -268,7 +221,6 @@ async function writeSecretsFileOnce(
   const root = await resolveToolRoot(host.root);
   const parent = dirname(input.path);
   if (parent !== '.') {
-    // Refuse a path whose folder would leave the worktree before creating it.
     const nearest = await nearestExistingFolder(root, parent);
     await resolveInside(root, nearest);
     await mkdir(join(root, parent), { recursive: true });
@@ -292,11 +244,7 @@ async function writeResolvedSecretsFile(
     throw new AgentSecretToolError(
       `${input.path} is not a regular file, so secrets can't be written to it.`,
     );
-  // Checked now to refuse a tracked path before asking, and again once the
-  // person has answered: the file may have been added to git meanwhile.
   let placement = await gitPlacement(target);
-  // Asks once per chat, path and set of secrets, and remembers only an
-  // answer the person gave: a Full-access allow never stands in for one.
   const key = approvalKey(host.scope, target, names);
   if (!approvedPaths.has(key)) {
     const asked = await approveSecretUse(
@@ -313,7 +261,6 @@ async function writeResolvedSecretsFile(
   }
   await assertFolderUnchanged(target, host.root, input.path);
   placement = await gitPlacement(target);
-  // The file may have appeared, or changed kind, while the person decided.
   const present = await lstat(target).catch(() => null);
   if (present && !present.isFile())
     throw new AgentSecretToolError(
@@ -321,11 +268,7 @@ async function writeResolvedSecretsFile(
     );
   const gitExcluded = placement !== null && !placement.ignored;
   if (placement) {
-    // The file, unless git ignores it already, and always the staging file
-    // it is written through first, which its ignore rule may not cover.
     await excludeFromGit(placement, { file: gitExcluded });
-    // A name git's patterns cannot spell exactly (a line break, trailing
-    // spaces) would stay committable: check both before writing anything.
     const folder = dirname(placement.repoPath);
     const staging = `${folder === '.' ? '' : `${folder}/`}.${basename(placement.repoPath)}.${randomUUID()}.tmp`;
     for (const path of [placement.repoPath, staging]) {
@@ -349,7 +292,6 @@ async function writeResolvedSecretsFile(
     try {
       current = await readFile(target, 'utf8');
     } catch {
-      // A merge never replaces a file it couldn't read.
       throw new AgentSecretToolError(
         `${input.path} couldn't be read to merge into, so nothing was written. Use mode replace to overwrite it.`,
       );
@@ -369,8 +311,6 @@ async function writeResolvedSecretsFile(
       );
     return [entryKey, value];
   });
-  // A submission can have replaced a secret with a session-only one since
-  // the check above: only values still held encrypted go into a file.
   if (
     !(await getChatSecretStore().holdsEncrypted(
       host.scope,
@@ -392,10 +332,6 @@ async function writeResolvedSecretsFile(
     throw error;
   }
   stopped();
-  // Recorded before the write, with the values it writes, so the file is
-  // redacted from its first byte on and stays so after the chat's secrets
-  // change or go. Marked as being written, so the expiry sweep keeps the
-  // record while the file doesn't exist yet.
   const store = getChatSecretStore();
   store.beginSecretFileWrite(target);
   try {
@@ -449,14 +385,11 @@ async function recordAndWrite(
     throw error;
   }
   stopped();
-  // A folder on the way may have been swapped for a link while the person
-  // decided: check it again right before the write.
   await assertFolderUnchanged(target, host.root, input.path);
   let installed: boolean;
   try {
     installed = await writePrivateFileAtomically(target, text, plan.signal);
   } catch (error) {
-    // A stop while the file was being made private writes nothing.
     if (plan.signal.aborted) stopped();
     throw error;
   }
@@ -483,10 +416,6 @@ async function recordAndWrite(
   };
 }
 
-/**
- * Refuses the write when the file's folder no longer resolves to where it
- * did, inside the chat's root: a folder on the way was replaced by a link.
- */
 async function assertFolderUnchanged(
   target: string,
   root: string,
@@ -510,7 +439,6 @@ async function assertFolderUnchanged(
     );
 }
 
-/** The deepest existing folder on the way to `relativeFolder`. */
 async function nearestExistingFolder(
   root: string,
   relativeFolder: string,

@@ -18,17 +18,6 @@ import {
 import { TRY_AGAIN_LABEL } from '@canopy/ui-shared/primitives/useRetry';
 import { SettingsPageColumn } from '../layout/SettingsPageColumn';
 
-/**
- * Host states around hosted settings content: signed out, expired, offline,
- * access lost and unsupported server. Pages keep their own, more precise
- * errors; these cover the frame a host draws before a page renders. While a
- * route loads, hosts show its page skeleton (`HostedSettingsRouteLoading`).
- *
- * Each state is the shared empty state (art, one line, one recovery action)
- * centered in the shared settings column. Inside the account frame (or a
- * page) the column adds no second inset.
- */
-
 export const HOSTED_SETTINGS_COPY = {
   signedOut: 'Log in to manage your account and organizations.',
   expired: 'Your session ended. Log in again to continue.',
@@ -70,30 +59,15 @@ function StateFrame({
 
 export interface HostedSettingsErrorStateProps {
   readonly code: SettingsErrorCode | 'signed_out';
-  /**
-   * Whose settings failed. A page of the person's own account that the
-   * server refuses or can't find says so plainly; only an organization's
-   * page can be one the person has lost access to. Defaults to the
-   * organization wording.
-   */
   readonly scope?: 'account' | 'organization';
   readonly onRetry?: () => void;
-  /**
-   * A retry of a failed load is running: the failure stays and its Try again
-   * capsule spins in place until the retry settles.
-   */
   readonly retrying?: boolean;
   readonly onSignIn?: () => void;
-  /**
-   * What signing in gives on this page, for the signed-out state: `Sign in
-   * to set up your public profile.` Defaults to the account-wide line.
-   */
   readonly signedOutMessage?: string;
   readonly onOpenOrganizations?: () => void;
   readonly onOpenOnWeb?: () => void;
 }
 
-/** The recovery state for a failure code, with its single recovery action. */
 export function HostedSettingsErrorState({
   code,
   scope = 'organization',
@@ -203,8 +177,6 @@ export function HostedSettingsErrorState({
     case 'offline':
     case 'invalid_response':
     case 'failed':
-      // The page's own content failed, under a header that stays: one
-      // notice with Try again, as every settings section's load failure.
       return (
         <SettingsPageColumn>
           <div data-testid="hosted-settings-failed">

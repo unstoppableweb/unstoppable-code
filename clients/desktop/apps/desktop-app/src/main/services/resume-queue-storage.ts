@@ -10,16 +10,6 @@ import {
   type ResumeQueueDaemonEnqueueParams,
 } from '../canopy-runtime/daemon-resume-queue-route';
 
-/*
- * The resume queue storage client (CAN-9909, CAN-4708, CAN-9908). Core-daemon
- * is the single writer of `<data>/resume-queue.json` on macOS, Linux and
- * Windows; Electron main sends every load, save, snapshot read, and enqueue
- * through `core.agent.usageLimit.resumeQueue.{load,save,get,enqueue}` and
- * never touches the file. Corrupt or unsupported state rejects with the same
- * message so the queue pauses without discarding saved intent. A daemon outage
- * fails closed, typed, with no local file fallback.
- */
-
 function isUnreadableError(error: unknown): boolean {
   return (
     error instanceof CanopyOperationError &&
@@ -34,7 +24,6 @@ function isQueueFullError(error: unknown): boolean {
   );
 }
 
-/** Bound error strings and suppression tombstones to the wire schema before sending. */
 function wireSnapshot(snapshot: ResumeQueueSnapshot): ResumeQueueSnapshot {
   return {
     ...snapshot,
@@ -134,7 +123,6 @@ export async function enqueueResumeQueueOnDaemon(
   }
 }
 
-/** Daemon-backed queue persistence. Never reads or writes files in Electron main. */
 export class ResumeQueueStorage {
   load(): Promise<ResumeQueueSnapshot | null> {
     return loadResumeQueueFromDaemon();

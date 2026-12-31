@@ -1,11 +1,7 @@
-// Renderer mirror of the account proxy status (CAN-4019). Main owns the
-// connection and the server reads; this store hydrates once per window,
-// follows main's `accountProxyChanged` push, and asks for a server refresh
-// only when a surface that shows accounts is open.
-
 import { useEffect } from 'react';
 import { create } from 'zustand';
 import {
+  accountProxyHarnessForChat,
   resolveChatAccountSource,
   resolveProviderAccountSource,
   type AccountProxyHarness,
@@ -15,13 +11,10 @@ import {
 import type { AccountProxyStatus } from '@canopy/desktop-shared/types/account-proxy';
 import { useAiCreditsUsage } from '@/hooks/useAiCreditsUsage';
 
-/** How often an open accounts list asks the server for fresh limits. */
 export const ACCOUNT_PROXY_REFRESH_INTERVAL_MS = 60_000;
 
 interface AccountProxyState {
-  /** Null until the first read returns (or on a surface without the API). */
   status: AccountProxyStatus | null;
-  /** True while a server refresh is in flight. */
   refreshing: boolean;
   setStatus: (status: AccountProxyStatus) => void;
 }
@@ -54,8 +47,6 @@ function ensureSubscription(): void {
       if (useAccountProxyStore.getState().status === null) {
         useAccountProxyStore.getState().setStatus(status);
       }
-      // After a restart main has the saved connection but has not read its
-      // accounts yet; read them once so proxy-only models are pickable.
       if (status.connection && status.refreshedAt === null) {
         void refreshAccountProxyStatus({ refreshUsage: false });
       }
@@ -63,7 +54,6 @@ function ensureSubscription(): void {
     .catch(() => undefined);
 }
 
-/** Ask the server for fresh accounts and limits. */
 export async function refreshAccountProxyStatus(
   options: { readonly refreshUsage?: boolean } = {},
 ): Promise<void> {
@@ -87,9 +77,7 @@ export async function refreshAccountProxyStatus(
               refreshUsage: refreshingUsage,
             }),
           );
-        } catch {
-          // The status keeps its last value; the next refresh tries again.
-        }
+        } catch {}
         refreshingUsage = usageRefreshQueued;
         usageRefreshQueued = false;
       } while (refreshingUsage);
@@ -102,7 +90,6 @@ export async function refreshAccountProxyStatus(
   return refreshInFlight;
 }
 
-/** The current status; null until it loads. */
 export function useAccountProxyStatus(): AccountProxyStatus | null {
   const status = useAccountProxyStore((state) => state.status);
   useEffect(() => {
@@ -111,11 +98,6 @@ export function useAccountProxyStatus(): AccountProxyStatus | null {
   return status;
 }
 
-/**
- * Whose limits apply to new `harness` work on this device; `native` for no
- * harness. Reads the AI Credits mode main weighs before the proxy, and
- * re-renders only when the answer changes.
- */
 export function useProviderAccountSource(
   harness: AccountProxyHarness | undefined,
 ): ProviderAccountSource {
@@ -135,10 +117,30 @@ export function useProviderAccountSource(
   return source;
 }
 
-/**
- * Whose limits apply to one chat: the route main reported for its session,
- * or the route main would give the chat before the session exists.
- */
+export function useAccountProxyRoutes(
+  chat: Pick<ChatAccountRoute, 'providerType' | 'model'>,
+): boolean | null {
+  const harness = accountProxyHarnessForChat(chat);
+  const routes = useAccountProxyStore((state) => {
+    if (harness === null) return false;
+    if (state.status === null)
+      return typeof window !== 'undefined' && window.api?.accountProxy
+        ? null
+        : false;
+    return (
+      resolveProviderAccountSource({
+        status: state.status,
+        harness,
+        aiCreditsRoutingMode: 'off',
+      }) === 'account-proxy'
+    );
+  });
+  useEffect(() => {
+    ensureSubscription();
+  }, []);
+  return routes;
+}
+
 export function useChatAccountSource(
   chat: ChatAccountRoute,
 ): ProviderAccountSource {
@@ -167,10 +169,6 @@ export function useChatAccountSource(
   return source;
 }
 
-/**
- * Keeps the accounts fresh while the calling surface is mounted: refreshes
- * on mount and every minute after.
- */
 export function useAccountProxyLiveRefresh(enabled: boolean): void {
   useEffect(() => {
     ensureSubscription();

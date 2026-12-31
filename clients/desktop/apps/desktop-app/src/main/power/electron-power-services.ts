@@ -4,7 +4,7 @@ import type {
   PlatformPowerServices,
 } from '@canopy/core-runtime';
 
-export interface PowerSaveBlockerLike {
+interface PowerSaveBlockerLike {
   start: (type: 'prevent-app-suspension') => number;
   stop: (id: number) => void;
   isStarted: (id: number) => boolean;
@@ -40,13 +40,8 @@ function resolveElectronPowerSaveBlocker(): PowerSaveBlockerLike | null {
   }
 }
 
-/** The in-process desktop composition's power port, over `powerSaveBlocker`. */
-export function createElectronPowerServices(
-  injected?: PowerSaveBlockerLike | null,
-): PlatformPowerServices {
-  // Resolved on first use, so composition never loads Electron; `null`
-  // means there is none.
-  let blocker = injected;
+export function createElectronPowerServices(): PlatformPowerServices {
+  let blocker: PowerSaveBlockerLike | null | undefined;
   const getBlocker = (): PowerSaveBlockerLike | null => {
     if (blocker === undefined) blocker = resolveElectronPowerSaveBlocker();
     return blocker;
@@ -55,7 +50,6 @@ export function createElectronPowerServices(
   return {
     mechanism: 'electron',
     preventSystemSleep: (): PlatformPowerAcquireResult => {
-      // Named for the census, which matches the Electron receiver.
       const powerSaveBlocker = getBlocker();
       if (!powerSaveBlocker)
         return { kind: 'unavailable', reason: UNAVAILABLE };
@@ -82,7 +76,6 @@ export function createElectronPowerServices(
           ended,
           release: (): Promise<void> => {
             if (released) return Promise.resolve();
-            // A throw keeps the blocker, so a later release retries stop.
             if (powerSaveBlocker.isStarted(id)) powerSaveBlocker.stop(id);
             released = true;
             end({ kind: 'released' });

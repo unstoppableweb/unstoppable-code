@@ -5,6 +5,11 @@ import {
 import type { TurnControlWorker } from '@canopy/core-runtime/node/agent/turns';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 import { getProviderForModel } from './chat-repository-port';
+import { lowerDaemonChatCodexBackgroundMode } from './chat-codex-background-work';
+import {
+  daemonClaudeKeptSessions,
+  type DaemonClaudeKeptSessions,
+} from './agent-claude-kept-sessions';
 import {
   daemonChatExecutionUncomposed,
   type DaemonChatLiveSessions,
@@ -16,41 +21,59 @@ import {
   type DaemonChatTurnRun,
 } from './chat-turn-launch';
 
-/*
- * The daemon chat host's live sessions over the turn attempt store
- * (CAN-9909 8-C D5c-L, Ruling 17:38 OQ1). A chat has a live run exactly when
- * its newest attempt is `accepted` and not yet `ended`; the ledger is the
- * only index, so a restart answers the same. A live approval change targets exactly this
- * accepted run. Other session verbs still refuse a live target. Composed only where the host composes turn attempts.
- */
-
 function liveRunUnserved(): Error {
   return daemonChatExecutionUncomposed(
     'The daemon does not serve live changes to a running chat turn yet.',
   );
 }
 
+interface LiveScope {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}
+
 export function createDaemonChatLiveSessions(input: {
   readonly attempts: Pick<
     DaemonChatTurnAttempts,
-    'running' | 'stopLive' | 'settleRun'
+    | 'running'
+    | 'stopLive'
+    | 'settleRun'
+    | 'unconfirmedUnderWay'
+    | 'launching'
+    | 'spentHandoffs'
   >;
   readonly suspendDelegation?: (
     target: DaemonChatSessionTarget,
   ) => (() => void) | undefined;
   readonly approvalRevision?: (scope: WorkerAgentTurnScope) => number | null;
   readonly worker?: () => Partial<TurnControlWorker> | undefined;
-  /** The mode a live run has now; undefined once the worker holds none. */
   readonly liveApprovalMode?: (turnRunId: string) => string | undefined;
+  readonly handedOffChats?: (scope: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+  }) => readonly string[];
   readonly getRepository: () => ChatStateV2Repository | undefined;
+  readonly keptSessions?: () => DaemonClaudeKeptSessions;
+  readonly sameScope?: (a: LiveScope, b: LiveScope) => boolean;
 }): DaemonChatLiveSessions {
+  const kept = input.keptSessions ?? daemonClaudeKeptSessions;
+  const sameScope =
+    input.sameScope ??
+    ((a: LiveScope, b: LiveScope): boolean =>
+      a.projectId === b.projectId && a.worktreeId === b.worktreeId);
   const bound = async (
     target: DaemonChatSessionTarget,
   ): Promise<DaemonChatTurnRun | undefined> =>
     (await input.attempts.running(target)).find(
       ({ chatId }) => chatId === target.chatId,
     );
-  /** Per chat, the tail of its live approval syncs, in call order. */
+  const boundHere = async (
+    target: DaemonChatSessionTarget,
+  ): Promise<DaemonChatTurnRun | undefined> =>
+    (await input.attempts.running(target)).find(
+      ({ chatId, host }) =>
+        chatId === target.chatId && host !== 'electron_main',
+    );
   const approvalTails = new Map<string, Promise<void>>();
   const inApprovalOrder = (
     target: DaemonChatSessionTarget,
@@ -73,10 +96,6 @@ export function createDaemonChatLiveSessions(input: {
     });
     return next;
   };
-  /**
-   * The chat's committed mode; undefined when it cannot be read. A chat that
-   * stores none ranks as full access, as the lifecycle's downgrade check.
-   */
   const committedMode = async (
     target: DaemonChatSessionTarget,
   ): Promise<string | undefined> => {
@@ -94,11 +113,6 @@ export function createDaemonChatLiveSessions(input: {
   const rank = (mode: string | undefined): number =>
     WORKER_AGENT_APPROVAL_MODES.findIndex((value) => value === mode);
 
-  /**
-   * The committed mode and the revision it stands at. A commit moves the
-   * revision before its state is readable, and a read waits for it, so a
-   * revision unchanged across the read names exactly this mode.
-   */
   const approvalNow = async (
     target: DaemonChatSessionTarget,
   ): Promise<{ committed: string | undefined; revision: number | null }> => {
@@ -115,10 +129,23 @@ export function createDaemonChatLiveSessions(input: {
     }
     throw liveRunUnserved();
   };
-  /**
-   * Stops a run that cannot take its chat's committed mode: at the provider
-   * first, synchronously, then in the ledger.
-   */
+  const lowerLateKept = async (
+    target: DaemonChatSessionTarget,
+    changed: string | undefined,
+  ): Promise<void> => {
+    const holder = kept();
+    const { projectId, worktreeId, chatId } = target;
+    const chat = { projectId, worktreeId, chatId };
+    if (!holder.isKept(chat)) return;
+    const committed = await approvalNow(target).then(
+      (now) => now.committed,
+      () => undefined,
+    );
+    const mode = WORKER_AGENT_APPROVAL_MODES.find(
+      (value) => value === (committed ?? changed),
+    );
+    if (mode) await holder.lowerApproval(chat, mode);
+  };
   const stopLooser = async (
     target: DaemonChatSessionTarget,
     run: DaemonChatTurnRun | undefined,
@@ -128,26 +155,51 @@ export function createDaemonChatLiveSessions(input: {
       { scope: { projectId, worktreeId }, chatId },
       run?.turnRunId,
     );
-    if (stopped && run) await input.attempts.settleRun(run, 'cancelled');
+    if (stopped && run)
+      await input.attempts.settleRun(
+        run.unconfirmed ? { ...run, revoked: true } : run,
+        'cancelled',
+      );
   };
 
-  /** Refuses before any commit when the chat has a live run. */
   const unbound = async (target: DaemonChatSessionTarget): Promise<void> => {
     if (await bound(target)) throw liveRunUnserved();
   };
 
-  // A downgrade syncs before its commit and again after it, and an escalation
-  // after its own, so two changes can interleave. They run one at a time per
-  // chat, each reads the revision and the committed mode when it sends, and a
-  // mode looser than the committed one is never sent. Nothing here waits for
-  // an attempt's lock while a holder of that lock waits for this order.
   const syncApproval: NonNullable<
     DaemonChatLiveSessions['setLiveApprovalMode']
   > = ({ target, approvalMode, lowering, committed: saved }) =>
     inApprovalOrder(target, async () => {
+      const keptChat = {
+        projectId: target.projectId,
+        worktreeId: target.worktreeId,
+        chatId: target.chatId,
+      };
+      const holder = kept();
+      const lower =
+        lowering || saved
+          ? WORKER_AGENT_APPROVAL_MODES.find((value) => value === approvalMode)
+          : undefined;
+      if (lower) lowerDaemonChatCodexBackgroundMode(keptChat, lower);
+      if ((lowering || saved) && holder.isKept(keptChat)) {
+        if (lower) await holder.lowerApproval(keptChat, lower);
+        if (holder.wakeRunning(keptChat)) return;
+      }
+      if (lowering || saved)
+        for (const { turnRunId, settled } of input.attempts.spentHandoffs?.({
+          scope: {
+            projectId: target.projectId,
+            worktreeId: target.worktreeId,
+          },
+          chatId: target.chatId,
+        }) ?? []) {
+          const live = input.liveApprovalMode?.(turnRunId);
+          if (live === undefined || rank(live) > rank(approvalMode))
+            await settled;
+        }
       let run: DaemonChatTurnRun | undefined;
       try {
-        run = await bound(target);
+        run = await boundHere(target);
         if (!run) return;
         const worker = input.worker?.();
         const { committed, revision } = await approvalNow(target);
@@ -160,14 +212,14 @@ export function createDaemonChatLiveSessions(input: {
               ? WORKER_AGENT_APPROVAL_MODES[rank(committed)]
               : requested
             : undefined;
-        if ((lowering || saved) && input.liveApprovalMode) {
+        if (run.unconfirmed && input.liveApprovalMode) {
           const live = input.liveApprovalMode(run.turnRunId);
-          // A send narrower than its chat, or a newer change, already holds
-          // the turn stricter: lowering the chat never widens it. A run the
-          // worker does not hold has ended once the mode is saved; before
-          // that the control below answers for it, and refuses the change.
+          if (live === undefined || rank(live) <= rank(mode)) return;
+        } else if ((lowering || saved) && input.liveApprovalMode) {
+          const live = input.liveApprovalMode(run.turnRunId);
           if (live === undefined ? saved : rank(live) < rank(mode)) return;
         }
+        if (run.scoped && mode !== undefined && mode !== 'ask') return;
         if (!worker?.control || !mode || revision === null)
           throw liveRunUnserved();
         const result = await worker.control(
@@ -184,16 +236,20 @@ export function createDaemonChatLiveSessions(input: {
         if (result.kind !== 'approvalMode' || result.mode !== mode)
           throw liveRunUnserved();
       } catch (error) {
+        if (run?.unconfirmed) {
+          await stopLooser(target, run).catch(() => undefined);
+          return;
+        }
         if (saved) await stopLooser(target, run).catch(() => undefined);
         throw error;
+      } finally {
+        if (saved) await lowerLateKept(target, approvalMode);
       }
     });
 
   const setLiveApprovalMode: NonNullable<
     DaemonChatLiveSessions['setLiveApprovalMode']
   > = (request) => {
-    // Withdraw authority before even joining the queue. The pre-commit
-    // change also covers a turn accepted during the write and its resync.
     const release =
       request.lowering || request.committed
         ? input.suspendDelegation?.(request.target)
@@ -209,27 +265,42 @@ export function createDaemonChatLiveSessions(input: {
   return {
     listActiveSessions: async (scope) => {
       const chatIds = [
-        ...new Set((await input.attempts.running(scope)).map((r) => r.chatId)),
+        ...new Set([
+          ...(await input.attempts.running(scope)).map((r) => r.chatId),
+          ...(input.handedOffChats?.(scope) ?? []),
+        ]),
       ];
+      const keptBusy = kept()
+        .busyChats(scope)
+        .filter(({ chatId }) => !chatIds.includes(chatId));
       const repository = input.getRepository();
       const tabs =
         chatIds.length > 0 && repository
           ? (await repository.getState(scope, { chatIds })).tabsFile.tabs
           : [];
       return {
-        activeChatIds: chatIds,
-        sessions: chatIds.map((chatId) => {
-          const tab = tabs.find(({ id }) => id === chatId);
-          const model = tab?.kind === 'file' ? undefined : tab?.model;
-          return {
-            chatId,
-            providerType:
-              (tab?.kind === 'file' ? undefined : tab?.providerType) ??
-              (model ? getProviderForModel(model) : undefined),
-            ...(model && { model }),
-            turnActive: true,
-          };
-        }),
+        activeChatIds: [...chatIds, ...keptBusy.map(({ chatId }) => chatId)],
+        sessions: [
+          ...keptBusy.map((busy) => ({
+            chatId: busy.chatId,
+            providerType: 'claude',
+            executionHarness: 'claude',
+            turnActive: busy.wakeRunning || busy.answerPending,
+            activeBackgroundTaskCount: busy.liveTaskCount,
+          })),
+          ...chatIds.map((chatId) => {
+            const tab = tabs.find(({ id }) => id === chatId);
+            const model = tab?.kind === 'file' ? undefined : tab?.model;
+            return {
+              chatId,
+              providerType:
+                (tab?.kind === 'file' ? undefined : tab?.providerType) ??
+                (model ? getProviderForModel(model) : undefined),
+              ...(model && { model }),
+              turnActive: true,
+            };
+          }),
+        ],
       };
     },
     getContextUsage: async (target) => {
@@ -237,10 +308,39 @@ export function createDaemonChatLiveSessions(input: {
       return null;
     },
     destroySession: async (target) => {
-      // A run the worker accepted stops only through the provider stop port.
       if (await bound(target)) throw providerStopUnserved();
-      return { destroyed: false };
+      const keptChat = {
+        projectId: target.projectId,
+        worktreeId: target.worktreeId,
+        chatId: target.chatId,
+      };
+      const holder = kept();
+      if (!holder.isKept(keptChat)) return { destroyed: false };
+      await holder.end(keptChat);
+      return { destroyed: true };
     },
+    unconfirmedUnderWay: ({ projectId, worktreeId, chatId }) =>
+      input.attempts.unconfirmedUnderWay?.({
+        scope: { projectId, worktreeId },
+        chatId,
+      }) === true,
+    launching: (attemptRef) => input.attempts.launching(attemptRef),
+    keptWorkChats: (scope) => [
+      ...new Set(
+        kept()
+          .closeHolds((chat) => sameScope(chat, scope))
+          .map(({ chatId }) => chatId),
+      ),
+    ],
+    keptWorkRefusesClose: (target, autoArchive) =>
+      kept()
+        .closeHolds(
+          (chat) => chat.chatId === target.chatId && sameScope(chat, target),
+        )
+        .some(
+          ({ blocksClose, answering }) =>
+            blocksClose || (autoArchive && answering),
+        ),
     syncModel: ({ target }) => unbound(target),
     setLiveApprovalMode,
     confirmLaunchedApproval: async (run) => {
@@ -254,9 +354,8 @@ export function createDaemonChatLiveSessions(input: {
       }
       if (input.liveApprovalMode) {
         const live = input.liveApprovalMode(run.turnRunId);
-        // Ended, or not looser than its chat: nothing to send. An unreadable
-        // mode ranks below every mode, so it goes on to the stop.
-        if (live === undefined || rank(live) <= rank(committed)) return;
+        if (live === undefined) return lowerLateKept(target, committed);
+        if (rank(live) <= rank(committed)) return;
       }
       await setLiveApprovalMode({
         target,
@@ -264,6 +363,32 @@ export function createDaemonChatLiveSessions(input: {
         committed: true,
       });
     },
-    syncSettings: ({ target }) => unbound(target),
+    syncSettings: async ({ target, fields }) => {
+      if (fields.includes('planMode')) {
+        const keptChat = {
+          projectId: target.projectId,
+          worktreeId: target.worktreeId,
+          chatId: target.chatId,
+        };
+        const holder = kept();
+        if (holder.isKept(keptChat)) {
+          const repository = input.getRepository();
+          const tab = repository
+            ? (
+                await repository.getState(
+                  {
+                    projectId: target.projectId,
+                    worktreeId: target.worktreeId,
+                  },
+                  { chatIds: [target.chatId] },
+                )
+              ).tabsFile.tabs.find(({ id }) => id === target.chatId)
+            : undefined;
+          if (!tab || tab.kind === 'file' || tab.planMode === true)
+            await holder.end(keptChat, 'plan-on');
+        }
+      }
+      await unbound(target);
+    },
   };
 }

@@ -1,9 +1,3 @@
-// Core harness seeders for the Canopy Electron UI-automation suite.
-//
-// Each seeder writes a test's own `CANOPY_DATA_DIR` (or registers mock-server
-// scenario state) and is documented against the main-process reader/writer it
-// targets. See Doc 4 §C (layered seeders) and Doc 13 §2/§4.
-
 export { writeJson } from './fsHelpers.mjs';
 export { seedCoworkWorkspace } from './seedCoworkWorkspace.mjs';
 export { seedWorktreeChat } from './seedWorktreeChat.mjs';

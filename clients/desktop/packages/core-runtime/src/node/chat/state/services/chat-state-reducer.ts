@@ -119,7 +119,6 @@ function updateTab(
   return next;
 }
 
-// The review state a plan-approving send's admission clears (CAN-7877).
 const PLAN_REVIEW_FIELDS = [
   'planMode',
   'pendingPlanExit',
@@ -128,10 +127,6 @@ const PLAN_REVIEW_FIELDS = [
   'hasOutstandingProposal',
 ] as const;
 
-/**
- * Drops a plan-review admission marker once any later write changes the
- * review or planning mode; only the write that sets the marker keeps it.
- */
 function settlePlanReviewAdmission(
   before: PersistedChatTab,
   next: PersistedChatTab,
@@ -206,18 +201,11 @@ export function applySettingsPatch(
     }
     defineChatTabMetadataProperty(next, key, value);
   }
-  // Only `chat.mark_unread` sets the manual flag; any other unread write
-  // replaces the user's mark.
-  if (rest.unread !== undefined) delete next.unreadMarkedManually;
+  if (rest.unread !== undefined && rest.unreadMarkedManually !== true)
+    delete next.unreadMarkedManually;
   if (modelConfig === null) {
     delete next.modelConfig;
   } else if (modelConfig !== undefined) {
-    // Partial modelConfig patches (a lone thinking or speed change) merge
-    // field-wise so concurrent independent toggles commute instead of
-    // clobbering each other's sibling fields. The shared merge also keeps the
-    // Codex speed canonical: an explicit `speed` wins with its derived
-    // `fastMode`, a legacy boolean `fastMode` replaces the speed (including
-    // `false` on Ultra fast), and unrelated patches preserve it.
     next.modelConfig = mergeAgentModelConfig(tab.modelConfig, modelConfig);
   }
   if (hasRole) {
@@ -232,7 +220,6 @@ export function applySettingsPatch(
   return reconcilePlanImplementation(tab, next);
 }
 
-/** Deterministic canonical reduction: settlement survives bounded end eviction. */
 function reconcilePlanImplementation(
   previous: PersistedChatTab,
   next: PersistedChatTab,
@@ -272,7 +259,6 @@ function reconcilePlanImplementation(
   return next;
 }
 
-/** An answered or dismissed question that waits for an answer again. */
 function questionReopened(
   previous: PersistedPendingQuestion | undefined,
   next: PersistedPendingQuestion,
@@ -297,8 +283,6 @@ export function applyMutation(
       );
       const tabs = state.tabsFile.tabs.slice();
       const previousTab = existingIndex < 0 ? undefined : tabs[existingIndex];
-      // A replacement keeps the existing tab's Primary role; the incoming tab
-      // can neither grant nor drop it.
       const replacement = { ...mutation.tab };
       if (previousTab) {
         if (previousTab.role === 'primary') replacement.role = 'primary';
@@ -308,7 +292,6 @@ export function applyMutation(
         previousTab ?? mutation.tab,
         replacement,
       );
-      // A replacement that carries an existing marker forward does not set it.
       const nextTab = previousTab
         ? settlePlanReviewAdmission(
             previousTab,
@@ -498,8 +481,6 @@ export function applyMutation(
         tabsFile: {
           ...state.tabsFile,
           pendingQuestions: questions,
-          // A question that starts waiting, new or reopened, raises its
-          // chat's marker.
           tabs:
             index < 0 || questionReopened(previousQuestion, mutation.question)
               ? updateTab(
@@ -537,7 +518,6 @@ export function applyMutation(
           : mutation.runtime;
       return {
         ...state,
-        // A turn's end raises its chat's marker, on every path that ends one.
         ...(runtimeEndedNewTurn(previousRuntime, runtime)
           ? {
               tabsFile: {
@@ -625,10 +605,6 @@ export function reduceChatState(
     next.tabsFile.tabs,
   );
   if (capped) next = { ...next, tabsFile: { ...next.tabsFile, tabs: capped } };
-  // The loaded/current aggregate has already passed full validation. Each
-  // transcript-bearing mutation validates only the message collection it
-  // introduces above; rescanning every unchanged transcript here would make a
-  // runtime patch scale with the entire workspace history.
   validateCanonicalChatStructure(next);
   return next;
 }

@@ -1,7 +1,19 @@
 import { liftLiveShareComments } from '@/live-share/live-share-comment-rows';
-import { outputlessPersistedAutoResumes } from '@canopy/ui-shared/components/chat';
+import {
+  AutomaticResumesProvider,
+  automaticPersistedResumes,
+  outputlessPersistedAutoResumes,
+} from '@canopy/ui-shared/components/chat';
 import { useQueuedHeldOn } from '@/lib/remote-control/queued-held-on';
 import {
+  SIGN_IN_HOLD_MESSAGE,
+  SIGN_IN_HOLD_STALL,
+  useSignInQueueHold,
+} from '@/hooks/useSignInQueueHold';
+import { resolveTabProviderType } from '@/stores/chat/tab-utils';
+import {
+  QueuedMessagesStallNotice,
+  queuedMessagesStall,
   TranscriptTurnSection,
   TranscriptReadingColumn,
   StickyPromptBacking,
@@ -16,7 +28,7 @@ import {
 } from '@canopy/ui-shared/components';
 import { findBotSilentRuns, type BotSilentRun } from '@/lib/bots/bot-workspace';
 import { usePrimaryPresentationBot } from '@/components/bots/useBotWorkspace';
-import { isCreditHeldQueuedMessage } from '@canopy/ui-shared/lib/queued-message-force';
+import { waitsForCreditsOnly } from '@canopy/ui-shared/lib/queued-message-force';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import {
   usePairedChatVisualReads,
@@ -200,6 +212,7 @@ import {
   ChatMessageLookUpProvider,
   ComposerTray,
   InputDeliveryList,
+  Notice,
   OverlayScrollArea,
   QUEUED_MESSAGE_EDITING_TOOLTIP,
   QUEUED_MESSAGE_SENDING_TOOLTIP,
@@ -344,17 +357,9 @@ const NO_TRANSCRIPT_VIEWPORT_RECT: TranscriptViewportRect = {
 const NEAR_BOTTOM_THRESHOLD = 80;
 const TRANSCRIPT_OVERSCAN_ITEMS = 2;
 const MAX_VIRTUALIZED_STICKY_SECTION_ITEMS = 20;
-/** Upper bound on history pages fetched while honoring one deep link. */
 const CHAT_TURN_FOCUS_MAX_PAGE_LOADS = 64;
-/**
- * From how many loaded messages a newly shown transcript draws its rows one
- * frame after the rest of the chat (`useMountedAfterFirstPaint`). Below it
- * the rows cost little, and a first send from Home shows its prompt at once.
- */
 const TRANSCRIPT_ROWS_DEFER_MIN_MESSAGES = 4;
 
-// A hint for a return to the same immutable page. Never retain a chat,
-// its DOM, or subscriber state. A changed page gets a fresh measurement.
 const transcriptTailStarts = new WeakMap<
   readonly TurnGroupOrMessage[],
   number
@@ -369,8 +374,6 @@ function measureTranscriptTail(
   const rows = list.querySelectorAll<HTMLElement>('[data-chat-sticky-section]');
   if (rows.length !== count) return undefined;
   const top = rows[count - 1].getBoundingClientRect().bottom - viewportHeight;
-  // Include the partly visible section at the top. A viewport that needs
-  // more sections, or already fits the history, gets the regular mount.
   for (let i = count - 1; i > 0 && i >= count - MAX_OPENING_SECTIONS; --i) {
     if (rows[i].getBoundingClientRect().top <= top) return i;
   }
@@ -385,10 +388,6 @@ interface TranscriptMessageAnchor {
   scrollVersion: number;
 }
 
-/**
- * A waiting steer's status line: the first-steer note on that one message
- * (CAN-10306), else the list's own label.
- */
 function FirstSteerStatus({
   rowId,
   label,
@@ -420,11 +419,6 @@ function stickySectionContainsMessage(
   );
 }
 
-/**
- * The turn a message sits inside rather than heading: a reply steered into a
- * running turn, an assistant row or a timer row. Such a message has no item
- * wrapper of its own; its turn's wrapper holds its row.
- */
 function turnHoldingMessage(
   section: TranscriptStickySection,
   messageId: string,
@@ -442,19 +436,14 @@ function turnHoldingMessage(
   return undefined;
 }
 
-/** Where a reveal's target sits in the transcript as it renders now. */
 interface RevealLocation {
   sectionIndex: number;
   sectionKey: string;
-  /** The turn holding the message inside it; undefined when it heads one. */
   ownerItemId: string | undefined;
-  /** The message heads a reverted turn, whose fold hides it. */
   foldedHead: boolean;
-  /** The turn holding or headed by the message is reverted. */
   holderReverted: boolean;
 }
 
-/** The section, turn and message holding a tool call, when it is loaded. */
 function findToolCall(
   sections: readonly TranscriptStickySection[],
   toolUseId: string,
@@ -507,7 +496,6 @@ interface StickyUserMessageHeaderProps {
   chatId: string;
   forceExpandedUserMessage: boolean;
   onJumpToMessage?: (element: HTMLElement) => void;
-  /** The slot the head turn renders its header into, under the prompt. */
   headerSlotRef: RefCallback<HTMLDivElement>;
 }
 
@@ -519,8 +507,6 @@ function reportTurnPointerLeave(event: ReactMouseEvent<HTMLElement>): void {
   setTurnHover(event.currentTarget, 'pointer', false);
 }
 
-// Focus anywhere in the turn reveals its footer, as hover does. Focus moving
-// within the turn keeps it revealed.
 function reportTurnFocus(event: ReactFocusEvent<HTMLElement>): void {
   setTurnHover(event.currentTarget, 'focus', true);
 }
@@ -559,12 +545,6 @@ function useIncrementalTurnGroups(
   );
 }
 
-/**
- * Per-turn memo for the agent-artifact projection. Like the turn-group cache
- * above, completed turns keep their `agentArtifacts` array identity across
- * streaming deltas so the memoized `TurnGroupRenderer` can skip them; a chat
- * switch drops the cache.
- */
 function useAgentArtifactProjection(
   chatId: string,
   messages: ChatMessage[],
@@ -589,22 +569,6 @@ function useAgentArtifactProjection(
   }, [chatId, messages, carryByTurn]);
 }
 
-/**
- * Sticky section header: the head user message hoisted out of its turn group
- * so `position: sticky` can pin it to the top of the scrollport for the whole
- * section — including watcher-fired turns, which deliberately do not break
- * the stick.
- *
- * The head turn's "Working for" / "Worked for" header renders into a slot
- * under the bubble (`StickyTurnHeaderSlotContext`), so prompt and header are
- * one sticky box with one full-width opaque `bg-base` backing: transcript
- * content passes behind the whole head and is cut at the header's hairline,
- * with nothing showing between the bubble and the header and nothing painted
- * past the hairline. No offset between them is measured, so they cannot drift
- * apart, and a section handoff moves them together. The measured head height
- * is published on the section (`publishStickyUserHeight`) for scroll math
- * that lands content below the pinned head.
- */
 const StickyUserMessageHeader = memo(function StickyUserMessageHeader({
   group,
   outputlessAutoResume,
@@ -619,27 +583,12 @@ const StickyUserMessageHeader = memo(function StickyUserMessageHeader({
   headerSlotRef,
 }: StickyUserMessageHeaderProps): JSX.Element {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
-  // Early access only bottom-pins prompts that can collapse; with it off, any
-  // prompt reported as expanded keeps develop's pin edge.
   useLayoutEffect(() => {
     const wrapper = wrapperRef.current;
     if (!wrapper) return undefined;
     const section = wrapper.closest('[data-chat-sticky-section]');
     if (!(section instanceof HTMLElement)) return undefined;
 
-    // Two jobs, one measurement pass:
-    //
-    // 1. Pick the pin edge. A collapsed (or short) message pins its top edge
-    //    (`top: 0`). A message expanded past its collapsed clamp pins its
-    //    BOTTOM edge instead: the sticky `top` goes negative by the expansion
-    //    overflow (`content height − collapsed clamp`), so the expansion
-    //    scrolls naturally out of view and only a collapsed-sized tail —
-    //    including its Show less toggle — stays pinned. Without this, a
-    //    taller-than-viewport expanded message pinned at the top made its
-    //    own bottom unreachable.
-    // 2. Publish the pinned VISIBLE height (wrapper height + the negative
-    //    top) for scroll math that lands content below the pinned head,
-    //    tracking expand/collapse height changes live.
     let content = wrapper.querySelector<HTMLElement>(
       '[data-testid="user-message-content"]',
     );
@@ -653,8 +602,6 @@ const StickyUserMessageHeader = memo(function StickyUserMessageHeader({
         if (entry.target === wrapper) height = measuredHeight;
         if (entry.target === content) contentHeight = measuredHeight;
       }
-      // A message refresh can replace the inner content without remounting
-      // its sticky wrapper. Transfer observation to the new element.
       const nextContent = wrapper.querySelector<HTMLElement>(
         '[data-testid="user-message-content"]',
       );
@@ -665,9 +612,6 @@ const StickyUserMessageHeader = memo(function StickyUserMessageHeader({
         if (content) resizeObserver.observe(content, { box: 'border-box' });
       }
       let stickyTop = 0;
-      // Only a prompt that can collapse is "expanded". One just past the
-      // clamp but within its overflow tolerance shows in full with no
-      // toggle; shifting it up by that overflow clipped its first line.
       if (
         content &&
         content.dataset.collapsible === 'true' &&
@@ -680,9 +624,6 @@ const StickyUserMessageHeader = memo(function StickyUserMessageHeader({
           stickyTop = -Math.max(0, contentHeight - collapsedMax);
         }
       }
-      // ResizeObserver delivers geometry before paint. Reading offsetHeight
-      // after setting top forced a fresh document layout for every header,
-      // including the initial layout-effect pass of every chat switch.
       const top = `${stickyTop}px`;
       if (wrapper.style.top !== top) wrapper.style.top = top;
       publishStickyUserHeight(section, `${height + stickyTop}px`);
@@ -690,9 +631,6 @@ const StickyUserMessageHeader = memo(function StickyUserMessageHeader({
     const resizeObserver = new ResizeObserver(syncStickyGeometry);
     resizeObserver.observe(wrapper, { box: 'border-box' });
     if (content) resizeObserver.observe(content, { box: 'border-box' });
-    // A forced-open prompt (transcript search) is already full height when
-    // its collapse measurement marks it collapsible. That attribute change
-    // resizes nothing, so re-run the geometry pass on it.
     const collapseObserver = new MutationObserver(() => syncStickyGeometry([]));
     collapseObserver?.observe(wrapper, {
       subtree: true,
@@ -706,16 +644,9 @@ const StickyUserMessageHeader = memo(function StickyUserMessageHeader({
     };
   }, []);
 
-  // The hoisted prompt is no longer inside its own turn's wrapper, so it
-  // reports its own hover for that turn, found by id: the turn's footer then
-  // reacts exactly as if the prompt had been hovered in place. Scoped by id
-  // rather than by section, so watcher-fired follow-ups in the same section
-  // stay untouched.
   const promptHoveredTurnRef = useRef<HTMLElement | null>(null);
   const setPromptHover = useCallback(
     (hovered: boolean): void => {
-      // Leave the turn this prompt entered, even if it has since been
-      // replaced or this header is going away.
       const entered = promptHoveredTurnRef.current;
       promptHoveredTurnRef.current = null;
       if (entered) setTurnHover(entered, 'prompt', false);
@@ -731,7 +662,6 @@ const StickyUserMessageHeader = memo(function StickyUserMessageHeader({
     },
     [group.userMessage.id],
   );
-  // No mouse-leave arrives for a header that unmounts under the pointer.
   useEffect(() => (): void => setPromptHover(false), [setPromptHover]);
 
   return (
@@ -739,36 +669,10 @@ const StickyUserMessageHeader = memo(function StickyUserMessageHeader({
       ref={wrapperRef}
       onMouseEnter={(): void => setPromptHover(true)}
       onMouseLeave={(): void => setPromptHover(false)}
-      // The scroller's `py-2` insets the pinned position by 8px, leaving a
-      // strip where content would otherwise scroll past above the bubble. The
-      // `before` strip (anchored to this unbordered wrapper so the card's
-      // border width cannot offset it) paints the surface color over that
-      // band; in normal flow it covers the already-`bg-base` inter-item gap,
-      // so it is invisible there.
       data-testid="sticky-user-message"
       data-sticky-user-message-id={group.userMessage.id}
     >
-      {/* One opaque backing behind the bubble and the turn header, so the
-          transcript passes behind the pinned head rather than through it. It
-          stops at the header's hairline: the space below the line is the
-          surface's own padding, outside this box. A band running past the
-          last row is what read as a black bar laid across the transcript. */}
       <StickyPromptBacking>
-        {/* Only paints while the head is stuck (`data-stuck`). The head is
-            opaque, so it hides the transcript scrolling behind it, but it
-            ends in a hard edge that cuts text and bubbles in half. This
-            gradient starts at the backing's bottom edge (the hairline when
-            the turn header is pinned) and fades out below it, so content
-            dissolves across the seam, matching the fade above the composer.
-
-            An overlay rather than a clip or mask on the content: those crop
-            a bubble's box shadow, which must stay intact.
-
-            Rendered BEFORE the bubble on purpose. Both are positioned, so DOM
-            order decides paint order — first here means the bubble's own drop
-            shadow, which falls into exactly this band, paints over the
-            gradient instead of being washed out by it. Absolutely positioned,
-            so it never alters layout. */}
         <StickyPromptFade />
         <ChatMessageItem
           message={group.userMessage}
@@ -782,9 +686,6 @@ const StickyUserMessageHeader = memo(function StickyUserMessageHeader({
           forceExpandedUserMessage={forceExpandedUserMessage}
           onJumpToMessage={onJumpToMessage}
         />
-        {/* The head turn's header, portaled in by `TurnGroupRenderer`. The
-            8px above it is the section's inter-item gap it had in flow; an
-            empty slot (a turn with no header) takes no space. */}
         <div
           ref={headerSlotRef}
           className="pt-2 empty:hidden"
@@ -795,12 +696,6 @@ const StickyUserMessageHeader = memo(function StickyUserMessageHeader({
   );
 });
 
-/**
- * The setup a starting turn waits on, while the chat's worktree is still in
- * its Git setup: main holds the turn until the worktree exists, and the turn's
- * status names the setup with a clock from the worktree's creation, or from
- * the message for a split destination.
- */
 const NO_SILENT_RUNS: ReadonlyMap<string, BotSilentRun> = new Map();
 const NO_OPEN_SILENT_RUNS: ReadonlySet<string> = new Set();
 
@@ -832,9 +727,6 @@ function useStartingTurnSetup(
             : undefined;
         return {
           setupPhase: worktree?.setupPhase,
-          // A split destination keeps its source worktree's creation time,
-          // which predates its setup; its clock runs from the message, so a
-          // send that comes after the split began reads from 0:00.
           createdAt: worktree?.splitRecoveryRequired
             ? undefined
             : worktree?.createdAt,
@@ -850,8 +742,6 @@ function useStartingTurnSetup(
       worktreeCreatedAt: createdAt,
       fallbackStartedAtMs: messageTimestamp,
       projectName,
-      // Only clamps a clock-skewed future origin, as in `ChatTranscript`;
-      // a mount time would overstate a later origin.
       nowMs: Date.now(),
     });
     return status?.kind === 'setup'
@@ -863,10 +753,6 @@ function useStartingTurnSetup(
   }, [createdAt, messageTimestamp, projectName, setupPhase, starting]);
 }
 
-/**
- * CAN-5782: opens the Workflow page of a scheduled message that is read-only
- * in chat because other schedules share its workflow.
- */
 function openScheduleWorkflow(scheduled: ScheduledQueuedMessage): void {
   if (scheduled.workflowPipelineId === undefined) return;
   useNavigationStore.getState().openWorkflowEdit({
@@ -922,7 +808,6 @@ export function ChatMessageList({
 }: {
   pagingControls?: ReactNode;
   transcriptTurns?: TranscriptTurnSummary[];
-  /** The window's transcript ordinal for each loaded row, by message id. */
   transcriptMessageOrdinals?: Readonly<Record<string, number>>;
   turnPageId?: string | null;
   onLoadTurn?: (id: string) => void | Promise<void>;
@@ -931,13 +816,8 @@ export function ChatMessageList({
   messages: ChatMessage[];
   loadedBytesEstimate?: number;
   pendingTurnTimerId?: string;
-  /** User message whose turn shows the pending "Starting…" status. */
   startingTurnUserMessageId?: string;
   startingTurnPresentationKey?: string;
-  /**
-   * The chat has a pending tool approval (the dock's selector). Only the
-   * latest turn receives it, so historical turns keep their memoized props.
-   */
   waitingForApproval?: boolean;
   queuedMessages: QueuedChatMessage[];
   chatId: string;
@@ -947,16 +827,8 @@ export function ChatMessageList({
   onClearQueuedMessage?: (index: number) => void;
   onForceQueuedMessage?: (index: number) => void;
   onEditQueuedMessage?: (index: number, message?: QueuedChatMessage) => void;
-  /**
-   * Index of the queued message being edited, if any. Its row steps out of
-   * the queue while the host renders the editor in the composer's place.
-   */
   editingQueuedMessageIndex?: number;
   pendingQueuedMessageEditId?: string;
-  /**
-   * Per-turn revert handler. Worktree chats only — eligibility is
-   * gated on the turn having a captured snapshot in `turnDiffs`.
-   */
   onResetToPoint?: (userMessageId: string) => Promise<void>;
   archivedContainerId?: string;
   standaloneHistory?: boolean;
@@ -966,45 +838,20 @@ export function ChatMessageList({
     chatId: string;
   };
   hideBranchActions?: boolean;
-  /**
-   * The messages come from another computer (a live share): no worktree of
-   * this computer is their target, so nothing in them resolves, reads or
-   * opens a local file.
-   */
   detachedFromWorkspace?: boolean;
-  /** Optional external ref to the scroll container for DOM-based search. */
   containerRef?: RefObject<HTMLDivElement | null>;
-  /** While the find bar searches this chat; mounts every row for the DOM fallback search. */
   searchActive?: boolean;
   canonicalSearch?: boolean;
   searchSelection?: TranscriptSearchSelection | null;
-  /** Mount every transcript row so an external DOM search can inspect it. */
   materializeAllTranscriptItems?: boolean;
-  /** When true, suppress auto-scroll to bottom (e.g. during active search navigation). */
   suppressAutoScroll?: boolean;
-  /**
-   * Scheduled `worktree_session_prompt` messages derived from the automations
-   * store, rendered after the ordinary queue (so future scheduled work does not
-   * block the immediate active queue).
-   */
   scheduledMessages?: ScheduledQueuedMessage[];
   onEditScheduledMessage?: (automationId: string) => void;
   onClearScheduledMessage?: (automationId: string) => void;
   onSendScheduledMessageNow?: (automationId: string) => void;
   editingScheduledMessageId?: string | null;
-  /** Automation IDs whose Send now (runNow + disable) is mid-flight. */
   runningScheduledMessageIds?: ReadonlySet<string>;
-  /**
-   * When true, render the "Forked from conversation" divider at the fork point
-   * in the timeline for chats that carry fork-source metadata. Only the live
-   * chat surface opts in; read-only archive viewers leave it off.
-   */
   enableForkedFromLink?: boolean;
-  /**
-   * A composer sits right under the transcript. Its top padding shows the
-   * scroller's 8px overhang, so the fade above it needs only 8px; without
-   * one (archive viewers) that overhang is clipped and the fade keeps 16px.
-   */
   composerBelow?: boolean;
 }): JSX.Element {
   const oneTimeScheduledMessages = useMemo(
@@ -1023,15 +870,10 @@ export function ChatMessageList({
     messageIds: readonly string[];
   } | null>(null);
   const preMutationAnchorRef = useRef<TranscriptMessageAnchor | null>(null);
-  // The anchor whose scroll restore is still waiting for its rows to mount.
   const pendingTranscriptAnchorRef = useRef<TranscriptMessageAnchor | null>(
     null,
   );
   const userScrollVersionRef = useRef(0);
-  // One queued or scheduled message is edited at a time, in the composer's
-  // place, so no other row offers Edit while an edit is open or opening. A
-  // scheduled edit counts only while its message is still listed: one that
-  // fired or was deleted has no editor left to close.
   const anyQueuedEditOpen =
     editingQueuedMessageIndex !== undefined ||
     pendingQueuedMessageEditId !== undefined ||
@@ -1055,13 +897,9 @@ export function ChatMessageList({
   const isApplyingScrollRef = useRef(false);
   const lastAppliedScrollTopRef = useRef<number | null>(null);
   const releaseScrollGuardFrameRef = useRef<number | null>(null);
-  // Callers commonly pass `targetOverride` as an inline literal. Key it by
-  // value so the store selectors below and every memoized turn row see one
-  // identity per target rather than a new object on each parent render.
   const targetOverrideProjectId = targetOverrideProp?.projectId;
   const targetOverrideWorktreeId = targetOverrideProp?.worktreeId;
   const targetOverrideChatId = targetOverrideProp?.chatId;
-  // Read-only scopes cannot stop delegations or open the background drawer.
   const readOnlyScope = useWorkspaceIsReadOnly();
   const targetOverride = useMemo(
     () =>
@@ -1147,7 +985,6 @@ export function ChatMessageList({
       standaloneHistory,
     ],
   );
-  // A paired chat's full output is read from its computer (CAN-9186).
   const readToolOutput = useMemo<ToolOutputReader | null>(
     () =>
       outputProjectId &&
@@ -1175,8 +1012,6 @@ export function ChatMessageList({
       localReadToolOutput,
     ],
   );
-  // A live chat can show its visuals in the worktree's Chat visuals panel; an
-  // archived or history transcript has no panel beside it and keeps the dialog.
   const chatVisualsKey =
     outputProjectId &&
     !isBotProjectId(outputProjectId) &&
@@ -1191,7 +1026,6 @@ export function ChatMessageList({
           chatId,
         })
       : null;
-  // Share as artifact needs this window's share dialog host (CAN-8018).
   const shareHostAvailable = useArtifactShareHostAvailable();
   const pairedChatVisualsServed =
     usePairedChatVisualReads(outputProjectId ?? '') === 'served';
@@ -1202,8 +1036,6 @@ export function ChatMessageList({
       worktreeId: outputWorktreeId,
       chatId,
     };
-    // A paired chat's visuals are read from its computer (CAN-9383). They open
-    // in the dialog: the Chat visuals panel and Share need a chat here.
     if (isPairedComputerId(outputProjectId)) {
       const readRange = pairedVisualRangeReader(
         pairedChatVisualsServed && !archivedContainerId && !standaloneHistory,
@@ -1254,8 +1086,6 @@ export function ChatMessageList({
   );
   const suppressAutoScrollRef = useRef(suppressAutoScroll);
   suppressAutoScrollRef.current = suppressAutoScroll;
-  // Written by the scroll handler and read by the button alone, so a scroll
-  // crossing the bottom threshold does not re-render this list.
   const [scrollButtonVisibility] = useState(createScrollButtonVisibility);
   const [retainedInteractionKeys, setRetainedInteractionKeys] = useState<
     ReadonlySet<string>
@@ -1267,8 +1097,10 @@ export function ChatMessageList({
     if (startingTurnUserMessageId) partialTurns.add(startingTurnUserMessageId);
     return outputlessPersistedAutoResumes(messages, partialTurns);
   }, [messages, startingTurnUserMessageId, transcriptTurns]);
-  // One pass drops recovered credit-hold artifacts and classifies each
-  // credits refusal for its stop line (CAN-8894).
+  const automaticResumes = useMemo(
+    () => automaticPersistedResumes(messages),
+    [messages],
+  );
   const creditHold = useMemo(
     () =>
       partitionRecoveredCreditHoldArtifacts(
@@ -1277,8 +1109,6 @@ export function ChatMessageList({
     [messages],
   );
   const framedMessages = useMemo(() => {
-    // Both filters only remove rows. The credit scan always returns a new
-    // array, so keep the store's revision when neither removed anything.
     const placedMessages = placeSafetyDenialReceipts(
       creditHold.messages.length === messages.length
         ? messages
@@ -1286,9 +1116,6 @@ export function ChatMessageList({
     );
     const frames = new Map(
       transcriptTurns?.flatMap((turn) =>
-        // Inferred frames stabilize partially loaded legacy turns. Once all
-        // rows are present, normal grouping preserves their original display
-        // without inventing live timers for historical replies.
         turn.before !== undefined && turn.frameTimer
           ? [[turn.id, turn.frameTimer] as const]
           : [],
@@ -1310,8 +1137,6 @@ export function ChatMessageList({
   const worktreeTarget = detachedFromWorkspace
     ? null
     : (targetOverride ?? selectedWorktree);
-  // This chat's tab fields; the selector runs only when this chat's tab or
-  // runtime changes, never for another chat's commit.
   const chatTarget = useMemo(
     (): ChatRenderTarget | null =>
       worktreeTarget
@@ -1330,8 +1155,6 @@ export function ChatMessageList({
   );
   const cloudAttachmentInteraction =
     useCloudChatAttachmentInteraction(cloudFileTarget);
-  // A host's rows after the last message (the New Bot setup); null without
-  // a provider.
   const transcriptFooter = useContext(TranscriptFooterContext);
   const trailingTurnSettled = useChatTabRenderState(
     chatTarget,
@@ -1340,9 +1163,6 @@ export function ChatMessageList({
       tab.kind !== 'file' &&
       localTurnActivity(tab, Date.now(), runtime) === 'idle',
   );
-  // Completed turns with rows still unloaded before a history cursor: a wake
-  // only another chat's message started stays in their turn, where the
-  // turn's final reply and its cursor cover it, until the turn fully loads.
   const compactedTurnIds = useMemo(
     () =>
       new Set(
@@ -1359,16 +1179,10 @@ export function ChatMessageList({
     trailingTurnSettled,
     compactedTurnIds,
   );
-  // Live share messages stand on their own, never inside a turn (CAN-10119).
   const turnGroups = useMemo(
     () => liftLiveShareComments(groupedTurns),
     [groupedTurns],
   );
-  // A Bot's chats fold runs of silent background turns into one quiet line,
-  // and its Primary chat reads as a conversation: the Bot's glyph beside
-  // replies and one work line per turn (BOTS-09, 07-primary-chat.md). The
-  // Orchestrator reads the same way while Bots is on and it has a Primary
-  // (BOTS-20); otherwise it keeps its own transcript.
   const primaryBot = usePrimaryPresentationBot(
     worktreeTarget?.projectId ?? null,
   );
@@ -1384,9 +1198,6 @@ export function ChatMessageList({
   );
   const [openSilentRuns, setOpenSilentRuns] =
     useState<ReadonlySet<string>>(NO_OPEN_SILENT_RUNS);
-  // The fold saves what the person asked for. Its line shows the drawn state,
-  // which a reading can hold open, so a click is never a toggle of the saved
-  // set: a collapse during a reading folds the run once the reading ends.
   const setSilentRunOpen = useCallback(
     (headId: string, open: boolean): void => {
       setOpenSilentRuns((current) => {
@@ -1417,8 +1228,6 @@ export function ChatMessageList({
     () => findLastForkableTurnGroupIndex(turnGroups),
     [turnGroups],
   );
-  // Search reports a prompt's indexed turn, which also holds its wakes; the
-  // match's own display group is the one to expand.
   const searchGroupId = useMemo(
     () => searchTurnGroupId(turnGroups, searchSelection),
     [turnGroups, searchSelection],
@@ -1448,9 +1257,6 @@ export function ChatMessageList({
   }, [receivingProjectId]);
   useReconcileNativeTaskStops(chatTarget);
   const linkActions = useChatMessageLinkActions(worktreeTarget);
-  // The platform cannot change under a mounted list, and reading it asks the
-  // browser for `navigator.userAgentData`, which this list did on every
-  // render, a streamed frame's included.
   const lookUpSelection = useMemo(chatMessageLookUpSelection, []);
   const {
     sourceSdkSessionId,
@@ -1459,11 +1265,14 @@ export function ChatMessageList({
     forkedFrom,
     selectedRepoId,
     agentArtifactCarryByTurn,
+    turnSubmissions,
     inputDelivery,
+    terminalPlanDeliveries,
     steeringCapabilities,
     localTurn,
     chatIsOpen,
     tabReadOnly,
+    tabProvider,
   } = useChatTabRenderState(
     chatTarget,
     useShallow(({ tab, runtime }) => {
@@ -1475,9 +1284,11 @@ export function ChatMessageList({
           forkedFrom: undefined,
           selectedRepoId: undefined,
           agentArtifactCarryByTurn: undefined,
+          turnSubmissions: undefined,
           localTurn: 'idle' as const,
           chatIsOpen: false,
           tabReadOnly: false,
+          tabProvider: undefined,
         };
       }
       return {
@@ -1491,19 +1302,31 @@ export function ChatMessageList({
         forkedFrom: tab.forkedFrom,
         selectedRepoId: tab.selectedRepoId,
         agentArtifactCarryByTurn: tab.agentArtifactCarryByTurn,
+        turnSubmissions: tab.turnSubmissions,
         chatIsOpen: true,
         inputDelivery: tab.inputDelivery,
+        terminalPlanDeliveries: tab.terminalPlanDeliveries,
         steeringCapabilities: runtime?.steeringCapabilities,
-        // Lease expiry writes the tab, so this re-reads at the deadline.
         localTurn: localTurnActivity(tab, Date.now(), runtime),
         tabReadOnly: tab.readOnly === true,
+        tabProvider: resolveTabProviderType(tab),
       };
     }),
   );
   const isPairedScope =
     worktreeTarget !== null && isPairedComputerId(worktreeTarget.projectId);
-  // A chat on another computer opens only the receipts that aren't local to
-  // that computer (CAN-9383).
+  const startSignInHeldQueue = useSignInQueueHold(
+    chatTarget,
+    tabProvider,
+    !readOnlyScope &&
+      !tabReadOnly &&
+      worktreeTarget !== null &&
+      !isPairedScope &&
+      !isWebCoreScope(worktreeTarget.projectId) &&
+      localTurn !== 'streaming' &&
+      localTurn !== 'dispatching' &&
+      queuedMessages.some((message) => message.hostQueueEntryId !== undefined),
+  );
   const withPairedTileHost = (node: ReactElement): ReactElement =>
     isPairedScope ? (
       <AgentArtifactTileHostProvider host={PAIRED_AGENT_ARTIFACT_TILE_HOST}>
@@ -1517,8 +1340,6 @@ export function ChatMessageList({
     chatId,
     !readOnlyScope && !isPairedScope && worktreeTarget !== null && chatIsOpen,
   );
-  // A chat on another computer lists its receipts too, as that computer
-  // recorded them, under its own tile host (CAN-9383).
   const artifactProjection = useAgentArtifactProjection(
     chatId,
     messages,
@@ -1531,8 +1352,6 @@ export function ChatMessageList({
         .find((item) => item.kind === 'turn-group' && !item.isComplete),
     [turnGroups],
   );
-  // Watched-run carry is recorded into the streaming turn, or into the
-  // latest turn once every turn completed.
   const lastTurnGroup =
     lastTurnGroupIndex >= 0 ? turnGroups[lastTurnGroupIndex] : undefined;
   const carryOwnerUserMessageId =
@@ -1550,8 +1369,6 @@ export function ChatMessageList({
         : undefined,
     ),
   );
-  // Under both views: the composer's background drawer lists them even
-  // where the Subagents view replaces the pinned section.
   const activeAgents = useMemo(
     () =>
       selectActiveAgentBlocks(turnGroups, backgroundProcesses ?? [], chatId),
@@ -1559,8 +1376,6 @@ export function ChatMessageList({
   );
   const artifactProjectId = worktreeTarget?.projectId;
   const artifactWorktreeId = worktreeTarget?.worktreeId;
-  // Stable per chat, so the memoized pinned section and its watched-run memos
-  // skip list renders that change nothing they show (CAN-4690).
   const artifactChatTarget = useMemo(
     () =>
       artifactProjectId !== undefined && artifactWorktreeId !== undefined
@@ -1572,9 +1387,6 @@ export function ChatMessageList({
         : undefined,
     [artifactProjectId, artifactWorktreeId, chatId],
   );
-  // Live run cards belong to the composer's drawer; completed records
-  // remain in their home turn (`placeAgentActivity`). The completed-work
-  // dialog provides a separate history view while other work is active.
   const chatPipelineRuns = useMemo(
     () =>
       Object.values(artifactProjection.byTurn).flatMap((receipts) =>
@@ -1590,11 +1402,6 @@ export function ChatMessageList({
     artifactProjection.chatInitiatedPipelineRuns,
     chatPipelineRuns,
   );
-  // The composer's background drawer lists the chat's runs and subagents
-  // from what is computed here, instead of projecting the messages again
-  // (background drawer Phases 04 to 06). Only a writable, open tab has a
-  // composer and so a drawer: not a read-only view or tab (a replaced stale
-  // session), nor a viewer with no live tab (an archived transcript).
   const backgroundWorkChatKey =
     !readOnlyScope &&
     !isPairedScope &&
@@ -1607,11 +1414,8 @@ export function ChatMessageList({
           chatId,
         )
       : null;
-  // Completed records stay in chat even when the active-work drawer hides.
-  // Only live runs are owned by the drawer's primary list.
   const groupedWorkDrawer = useCompactQueue();
   const heldRunKeys = useChatHeldRunKeys(backgroundWorkChatKey);
-  // A held run main has no record of goes back to its turn as "not found".
   const missingRunKeys = useMissingPipelineRunKeys(backgroundWorkChatKey);
   const drawerRunKeys = useMemo((): ReadonlySet<string> => {
     if (backgroundWorkChatKey === null) return NO_RUN_KEYS;
@@ -1642,11 +1446,6 @@ export function ChatMessageList({
     placementRef.current = next;
     return next;
   }, [artifactProjection.byTurn, drawerRunKeys, turnGroups]);
-  // Every managed delegation queued or running in this chat, at any depth.
-  // The delegated cards and the drawer's delegate rows get their Stop from
-  // this; the drawer and, under the Subagents view, the Subagents panel get
-  // Stop all. Read-only views offer neither, and nor does a scope that
-  // doesn't stop its delegates itself (a cloud chat's).
   const {
     chatQueueEdits,
     chatQueueSteerAndMove,
@@ -1661,8 +1460,6 @@ export function ChatMessageList({
   const canArrangeQueue = chatQueueSteerAndMove ?? canEditQueue;
   const canStopDelegations =
     !readOnlyScope && worktreeTarget !== null && delegationStop === true;
-  // A cloud chat's cards keep their first state; the web core reads their
-  // delegates' current one while Stop is offered (CAN-7245).
   const cloudStopTarget = useMemo(
     () =>
       canStopDelegations &&
@@ -1706,8 +1503,6 @@ export function ChatMessageList({
     publishChatBackgroundRuns(backgroundWorkChatKey, placement.live);
   }, [backgroundWorkChatKey, placement.live]);
   const liveDescendantKey = delegationStopState.withLiveDescendants.join('\n');
-  // A cloud chat's drawer lists its delegates by the web core's live state,
-  // as their cards show them: its cards keep their first state (CAN-7245).
   const trayAgents = useMemo(
     () =>
       cloudDelegationSnapshots === null
@@ -1816,12 +1611,6 @@ export function ChatMessageList({
     nativeStopTargetWorktreeId,
     readOnlyScope,
   ]);
-  // Anchor the "Forked from conversation" divider to the fork point in the
-  // timeline rather than the bottom of the transcript. `null` hides it (no
-  // fork metadata, disabled, or the anchor message no longer exists — e.g.
-  // reverted away); `-1` renders it above the first item (empty-history fork);
-  // otherwise it renders immediately after the turn-group/message at that
-  // index, so new turns accumulate below it.
   const forkDividerIndex = useMemo((): number | null => {
     if (!enableForkedFromLink || !forkedFrom) return null;
     const atId = forkedFrom.atMessageId;
@@ -1845,18 +1634,12 @@ export function ChatMessageList({
   }, [enableForkedFromLink, forkedFrom, turnGroups]);
 
   const getQueuedMessageKey = useQueuedMessageKey();
-  // Compact queue (Labs): queued messages leave the transcript tail for the
-  // one-line list above the composer; scheduled sends stay in the transcript.
-  // A switch waits for an open edit to close, so the queue doesn't move
-  // around the message being edited in the composer's place.
   const compactQueue = useValueHeldWhile(
     useCompactQueue(),
     editingQueuedMessageIndex !== undefined,
   );
   const composerWorkDrawerLink = useComposerWorkDrawerLink();
   const composerWorkDrawer = compactQueue ? composerWorkDrawerLink : null;
-  // The drawer's Queued tab counts the rows the list shows: the message
-  // open in the editor leaves the list.
   const drawerQueuedCount =
     composerWorkDrawer === null
       ? 0
@@ -1874,7 +1657,6 @@ export function ChatMessageList({
     () => (): void => setDrawerQueuedCount?.(0),
     [setDrawerQueuedCount],
   );
-  // Like the count, skip the row open in the editor.
   const drawerQueueWaiting =
     composerWorkDrawer !== null &&
     queuedMessages.some(
@@ -1917,10 +1699,6 @@ export function ChatMessageList({
         fetchFileIndex: state.fetchFileIndex,
       })),
     );
-  // File-path decoration belongs to the transcript, not the composer. Loading
-  // the index only once history exists keeps a brand-new worktree's empty chat
-  // off the startup hot path while ensuring persisted user and assistant
-  // messages become clickable without requiring Cmd+P or an `@` popup first.
   useEffect(() => {
     if (
       !worktreeTarget ||
@@ -1971,8 +1749,6 @@ export function ChatMessageList({
     () => computeRevertedUserMessageIds(messages),
     [messages],
   );
-  // A tools-loaded continuation reverts with the prompt that owns its diff.
-  // The turn renderer and agent-sent runs read this one test.
   const isTurnReverted = useCallback(
     (group: TurnGroup): boolean =>
       revertedUserMessageIds.has(
@@ -1984,24 +1760,12 @@ export function ChatMessageList({
     () => shouldVirtualizeTranscript(turnGroups),
     [turnGroups],
   );
-  // A switch to a chat with history mounts the whole chat around the
-  // transcript in one commit, and its rows were most of it. A newly shown
-  // transcript therefore draws its scroller, composer and trays in the
-  // switch's frame and its rows in the next one. The scroller already sits
-  // where it will rest: an empty scroller pinned to the bottom, or a virtual
-  // window of its full height at the restored offset, so the rows land where
-  // they would have and the content observer settles the position before
-  // that frame is drawn.
   const transcriptKey = `${worktreeTarget?.projectId ?? ''}/${worktreeTarget?.worktreeId ?? ''}/${chatId}`;
   const transcriptRowsMounted = useMountedAfterFirstPaint(
     transcriptKey,
     messages.length >= TRANSCRIPT_ROWS_DEFER_MIN_MESSAGES,
   );
   const pinUserMessages = useContext(PinUserMessagesContext);
-  // Sticky sections: each real (typed, non-watcher) user turn heads a section
-  // whose user message renders as a sticky header while the section's agent
-  // output scrolls by. Watcher-fired turns continue the previous section, so
-  // the previous real user message stays stuck through them.
   const stickySections = useMemo((): TranscriptStickySection[] => {
     const sections = computeTranscriptStickySections(
       turnGroups,
@@ -2027,10 +1791,6 @@ export function ChatMessageList({
     startingTurnUserMessageId,
     startingTurnPresentationKey,
   ]);
-  // The item whose message is being read aloud holds the key: a fold keeps
-  // it drawn until the reading stops or ends, and the windowed list keeps it
-  // and its run's footer mounted, so its Stop stays on screen
-  // (`readAloudHolders`).
   const voice = useVoiceFeatures();
   const readAloudItems = useMemo(
     () => readAloudHolders(turnGroups),
@@ -2048,9 +1808,6 @@ export function ChatMessageList({
     () => sectionIndexOfItem(stickySections, readingItemId),
     [stickySections, readingItemId],
   );
-  // A folded silent run shows only its line, at its first turn; a search hit
-  // inside it, or a reading of one of its messages, shows the turns.
-  // Agent-sent runs read the same test.
   const isSilentRunOpen = useCallback(
     (run: BotSilentRun): boolean =>
       openSilentRuns.has(run.headId) ||
@@ -2060,11 +1817,6 @@ export function ChatMessageList({
       (readingItemId !== undefined && run.memberIds.includes(readingItemId)),
     [openSilentRuns, searchGroupId, readingItemId],
   );
-  // Back-to-back messages from one sender share a single "Message from"
-  // line and one footer under the last of them. Runs follow the rows the
-  // transcript draws now, after the Bot silent-run fold, so a folded turn's
-  // prompt never ends or splits a run that looks unbroken. Messages inside a
-  // turn's body group under that turn's own fold (`TurnGroupRenderer`).
   const agentSentRows = useMemo(
     () =>
       agentSentDrawnRows(stickySections, {
@@ -2094,8 +1846,6 @@ export function ChatMessageList({
       ),
     [agentSentRows, agentSentReceivingContext],
   );
-  // A reading's Stop renders under its run's last message, which a
-  // same-sender append moves, possibly into the next section.
   const readingFooterItemId = readAloudFooterHolder(
     readAloudItems,
     agentSentRunsOfRows,
@@ -2105,12 +1855,6 @@ export function ChatMessageList({
     () => sectionIndexOfItem(stickySections, readingFooterItemId),
     [stickySections, readingFooterItemId],
   );
-  // Standalone transcript items in render order, for the work card stack
-  // (see `work-card-stack.ts`). Each standalone message is a row, and one
-  // that renders nothing still mounts its wrapper, so it ends a stack. A turn
-  // group (its prompt, steps and footer), a fork divider and a section edge
-  // (its own virtual window row) all sit between rows and end a stack; a
-  // turn's own rows stack in `TurnGroupRenderer`.
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const standaloneWorkCardRows = useMemo(
     () =>
@@ -2241,17 +1985,6 @@ export function ChatMessageList({
       getSavedChatScrollPosition(scrollTarget)?.measurements ?? [],
     [scrollTarget],
   );
-  // A restored position places sections from their saved sizes. Those mount
-  // with the visible ones: mounted on a later frame, a section would be
-  // re-measured after the restore settled and shift the restored view.
-  //
-  // A chat left at the bottom has no offset to restore: it reopens pinned to
-  // its tail, and the pin follows any section above that measures differently
-  // from its saved size. Its off-screen neighbours therefore join one per
-  // frame, as on a first visit. Mounting them with the tail made every return
-  // to such a chat (a tab switch remounts the transcript) build, style and lay
-  // out about three sections' worth of DOM in the frame of the click instead
-  // of one. Their saved sizes still place them, so nothing moves meanwhile.
   const savedTranscriptMeasurementKeys = useMemo(
     (): ReadonlySet<VirtualItem['key']> =>
       getSavedChatScrollPosition(scrollTarget)?.atBottom === true
@@ -2264,11 +1997,6 @@ export function ChatMessageList({
       savedTranscriptMeasurementKeys.has(getStickySectionKey(index)),
     [getStickySectionKey, savedTranscriptMeasurementKeys],
   );
-  // Sections committed by the previous render, for the chat they belong to.
-  // Overscan grows from these one section per frame (see
-  // `progressiveTranscriptRange`); each pass bumps `transcriptOverscanPass` so
-  // the virtualizer extracts its range again. A chat switched in place starts
-  // from none: the previous chat's indexes name other sections.
   const mountedTranscriptSectionsRef = useRef<{
     target: ChatScrollPositionTarget;
     indexes: ReadonlySet<number>;
@@ -2276,15 +2004,10 @@ export function ChatMessageList({
   const [transcriptOverscanPass, setTranscriptOverscanPass] = useState(0);
   const [transcriptAnchorSectionIndex, setTranscriptAnchorSectionIndex] =
     useState<number | null>(null);
-  // The virtualizer, for the range extractor it is built from: the extractor
-  // sizes the overscan from the window's own positions.
   const transcriptVirtualizerRef = useRef<Virtualizer<
     HTMLDivElement,
     Element
   > | null>(null);
-  // The overscan granted to the committed visible sections. A scroll that
-  // brings the viewport near an edge of them asks for more (see
-  // `growTranscriptOverscan`); a grant stays while they are the visible ones.
   const transcriptOverscanRef = useRef<{
     target: ChatScrollPositionTarget;
     startIndex: number;
@@ -2302,8 +2025,6 @@ export function ChatMessageList({
         return { before: range.overscan, after: range.overscan };
       }
       const height = virtualizer.scrollRect?.height ?? 0;
-      // An opening transcript asks for an offset past its end, which the
-      // browser clamps to the real bottom.
       const top = Math.max(
         0,
         Math.min(
@@ -2311,13 +2032,10 @@ export function ChatMessageList({
           virtualizer.getTotalSize() - height,
         ),
       );
-      const limits = transcriptOverscanLimits(
-        range,
-        { top, height },
-        (index) =>
-          index >= 0 && index < range.count
-            ? virtualizer.measurementsCache[index]
-            : undefined,
+      const limits = transcriptOverscanLimits(range, { top, height }, (index) =>
+        index >= 0 && index < range.count
+          ? virtualizer.measurementsCache[index]
+          : undefined,
       );
       const granted = transcriptOverscanRef.current;
       if (
@@ -2370,8 +2088,6 @@ export function ChatMessageList({
       }
       return transcriptIndexesInRange(indexes, range.count);
     },
-    // `transcriptOverscanPass` only changes the callback's identity, which is
-    // what makes the virtualizer extract its range again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
       searchSelection,
@@ -2401,12 +2117,6 @@ export function ChatMessageList({
     },
     [getStickySectionKey],
   );
-  // Start the window where the transcript will open: the saved offset, or the
-  // tail for a first visit and for a chat left at the bottom, clamped to the
-  // real bottom by the browser. From offset 0 the
-  // first render would mount the oldest sections, then replace them when the
-  // open restores or pins the position: several large turns built, styled and
-  // laid out for nothing.
   const initialTranscriptOffset = useMemo((): number => {
     const saved = getSavedChatScrollPosition(scrollTarget);
     if (!saved) return Number.MAX_SAFE_INTEGER;
@@ -2415,8 +2125,6 @@ export function ChatMessageList({
   const pendingChatTurnFocus = useNavigationStore(
     (s) => s.pendingChatTurnFocus,
   );
-  // Only an idle, bottom-following transcript can open at its last screen.
-  // Restores, deep links, search and interactions can need any row at once.
   const canShowTail =
     !virtualizationEnabled &&
     trailingTurnSettled &&
@@ -2431,9 +2139,6 @@ export function ChatMessageList({
   const tailStart = canShowTail
     ? transcriptTailStarts.get(turnGroups)
     : undefined;
-  // A taller or wider panel, or an expanded prompt that collapsed
-  // on remount can make the remembered screen too short. Check the real
-  // content once, before letting the browser present that partial frame.
   const tailFillsViewport = useCallback((): boolean => {
     const viewport = scrollRef.current;
     const content = contentRef.current;
@@ -2441,8 +2146,6 @@ export function ChatMessageList({
     const height = viewport.clientHeight;
     return height > 0 && content.clientHeight >= height;
   }, []);
-  // Keep the frame responsive. Mount the actual visible sections at the
-  // normal time, then prepend the rest with the same keys after that paint.
   const fullPageMounted = useMountedAfterFirstPaint(
     transcriptKey,
     tailStart !== undefined,
@@ -2465,10 +2168,6 @@ export function ChatMessageList({
       estimateTranscriptSectionHeight(stickySections[index]?.items ?? []),
     [stickySections],
   );
-  // The viewport this chat was last shown at, so the first render windows a
-  // restored position for its real height instead of a viewport of none (see
-  // `rememberTranscriptViewportRect`). Only a hint: the virtualizer reads the
-  // real size when it mounts.
   const initialTranscriptRect = useMemo(
     (): TranscriptViewportRect =>
       recalledTranscriptViewportRect(scrollTarget) ??
@@ -2485,18 +2184,12 @@ export function ChatMessageList({
     initialMeasurementsCache: initialTranscriptMeasurements,
     initialOffset: initialTranscriptOffset,
     initialRect: initialTranscriptRect,
-    // Resolve a prepended page's stable row before rendering/measuring it.
-    // A later scrollTop correction races estimate-to-measurement adjustments.
     anchorTo: 'end',
     useAnimationFrameWithResizeObserver: true,
   });
   useLayoutEffect(() => {
     transcriptVirtualizerRef.current = transcriptVirtualizer;
   }, [transcriptVirtualizer]);
-  // Overscan is sized from where the viewport sits among the visible
-  // sections, and the virtualizer extracts its range again only when those
-  // sections change. A scroll inside a long section therefore asks here once
-  // the viewport comes close enough to an edge to need the next section.
   const growTranscriptOverscan = useCallback(
     (scrollTop: number): void => {
       const granted = transcriptOverscanRef.current;
@@ -2507,8 +2200,6 @@ export function ChatMessageList({
         range.startIndex !== granted.startIndex ||
         range.endIndex !== granted.endIndex
       ) {
-        // Nothing committed yet, or other sections became the visible ones:
-        // that render extracts the range and grants its own overscan.
         return;
       }
       const limits = transcriptOverscanLimitsFor(
@@ -2532,12 +2223,6 @@ export function ChatMessageList({
     },
     [transcriptOverscanLimitsFor],
   );
-  // A host that keeps one list across chat tabs (the pipeline chat panel, plan
-  // explore) switches chats in place. The virtualizer reads `initialOffset`
-  // only while it holds no offset of its own, so the switched chat's first
-  // render would extract sections at the previous chat's position, which the
-  // restore or pin below then scrolls away from. Dropping the offset opens the
-  // switched chat as a new list would: at its saved offset or its tail.
   const [positionedScrollTarget, setPositionedScrollTarget] =
     useState(scrollTarget);
   if (positionedScrollTarget !== scrollTarget) {
@@ -2582,9 +2267,6 @@ export function ChatMessageList({
     [scrollButtonVisibility],
   );
 
-  // Fade content as it scrolls under a pinned head. Toggling the attribute
-  // directly avoids a React render on every scroll frame. The opaque backing
-  // stays painted even when the fade is a frame late.
   const updateStickyHeadState = useCallback((el: HTMLElement): void => {
     const sections = el.querySelectorAll<HTMLElement>(
       '[data-chat-sticky-section]',
@@ -2593,19 +2275,12 @@ export function ChatMessageList({
       'sticky_geometry',
       { sections: sections.length },
     );
-    // Showing a fade changes its display. Finish measuring every section
-    // before writing any attributes, or switching chats can force a new
-    // layout for each prompt above the restored position.
-    // Flag only the fade. A group selector on the header makes Chromium
-    // restyle the entire prompt subtree for every turn above the viewport.
     const changes: { fade: HTMLElement; stuck: boolean }[] = [];
     sections.forEach((section) => {
       const header = section.querySelector<HTMLElement>(
         '[data-testid="sticky-user-message"]',
       );
       if (!header) return;
-      // A sticky head is stuck exactly when it is displaced downward from
-      // its natural position at the section top.
       const stuck =
         header.getBoundingClientRect().top >
         section.getBoundingClientRect().top + 1;
@@ -2620,10 +2295,6 @@ export function ChatMessageList({
     finishPerformanceStage();
   }, []);
 
-  // Scroll events drive the pass; this covers everything else that can move
-  // sections without scrolling (initial mount at a restored offset, section
-  // list changes, expand/collapse relayouts are covered by the scroller's
-  // ResizeObserver).
   useEffect(() => {
     const el = scrollRef.current;
     if (el) updateStickyHeadState(el);
@@ -2656,10 +2327,7 @@ export function ChatMessageList({
     const rows = el.querySelectorAll<HTMLElement>('[data-chat-message-id]');
     for (const row of Array.from(rows)) {
       const messageId = row.dataset.chatMessageId;
-      // A row the next transcript drops cannot be found again.
       if (!messageId || !survivingIds.has(messageId)) continue;
-      // A pinned prompt holds its viewport offset however the rows under it
-      // move, so it cannot stand for the row being read.
       if (row.closest('[data-sticky-user-message-id]')) continue;
       const rect = row.getBoundingClientRect();
       if (rect.height === 0) continue;
@@ -2675,12 +2343,6 @@ export function ChatMessageList({
     return null;
   };
 
-  // The DOM still shows the previous transcript while this render runs, so
-  // this is the last point where the row being read can be measured where the
-  // reader left it: by the time an effect runs, React has moved the rows.
-  // Measuring here also keeps the work off the scroll path. An anchor whose
-  // restore is still waiting for its rows is kept, so a second reorder in the
-  // meantime restores the same position instead of the displaced one.
   const renderedTranscript = renderedTranscriptIdentityRef.current;
   if (
     renderedTranscript?.chatId === chatId &&
@@ -2734,10 +2396,6 @@ export function ChatMessageList({
         return true;
       };
       if (sectionIndex >= 0 && virtualizationEnabled) {
-        // The virtualizer places the changed rows itself, so the restore
-        // waits a frame for that. Keep the row's section in the virtual range
-        // meanwhile, without scrolling first: scrollToIndex would emit a
-        // user-looking scroll and invalidate the anchor.
         setTranscriptAnchorSectionIndex(sectionIndex);
         pendingTranscriptAnchorRef.current = candidate;
         const finishRestore = (): void => {
@@ -2748,8 +2406,6 @@ export function ChatMessageList({
         const restoreMountedAnchor = (remainingFrames: number): void => {
           requestAnimationFrame(() => {
             if (
-              // The list can switch chats before this frame, and a fork holds
-              // rows with the same ids.
               candidate.scrollTarget !== activeScrollTargetRef.current ||
               candidate.scrollVersion !== userScrollVersionRef.current ||
               isNearBottomRef.current ||
@@ -2800,9 +2456,6 @@ export function ChatMessageList({
       if (saved === null) return false;
 
       applyScrollTop(el, saved);
-      // A transcript can mount before its rich content has reached its final
-      // height. Keep retrying an offset that the current layout cannot reach;
-      // the content ResizeObserver below will finish the restore later.
       const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
       if (maxScrollTop >= saved - 1) {
         pendingScrollTopRef.current = null;
@@ -2815,10 +2468,6 @@ export function ChatMessageList({
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    // A panel host can move this transcript's container after the offset was
-    // restored, e.g. when a worktree switch rebuilds the grid. The move resets
-    // scrollTop to 0 and the browser reports that as a scroll event. Reapply
-    // the intended offset so the reset is never saved as a user scroll.
     let reapplyAfterAdoption = false;
     let adoptionFrame: number | null = null;
     const reapplyIntendedPosition = (): void => {
@@ -2836,9 +2485,6 @@ export function ChatMessageList({
         reapplyIntendedPosition();
         return;
       }
-      // The new parent is not laid out yet. The scroll event or resize caused
-      // by its attachment reapplies the position; a stale request expires so
-      // it can never swallow a later user scroll.
       reapplyAfterAdoption = true;
       if (adoptionFrame !== null) cancelAnimationFrame(adoptionFrame);
       adoptionFrame = requestAnimationFrame(() => {
@@ -2853,8 +2499,6 @@ export function ChatMessageList({
       pageViewportRef.current = { height: el.scrollHeight, top: el.scrollTop };
       updateStickyHeadState(el);
       growTranscriptOverscan(pageViewportRef.current.top);
-      // A user can scroll before our programmatic-scroll frame settles. Only
-      // suppress the event for the offset we actually applied (after clamping).
       if (
         isApplyingScrollRef.current &&
         el.scrollTop === lastAppliedScrollTopRef.current
@@ -2888,14 +2532,10 @@ export function ChatMessageList({
       const viewportHeight = el.clientHeight;
       pageViewportRef.current = { height: el.scrollHeight, top: el.scrollTop };
       observedViewportHeightRef.current = viewportHeight;
-      // Inactive panel tabs remain mounted but collapse to zero height. Ignore
-      // that transient layout so it cannot turn a manually scrolled chat into
-      // a near-bottom chat that gets pinned when the panel becomes visible.
       if (viewportHeight === 0) {
         finishPerformanceStage({ collapsed: 1 });
         return;
       }
-      // Layout is clean inside a resize observation, so these reads are free.
       rememberTail(el, viewportHeight);
       rememberTranscriptViewportRect(activeScrollTargetRef.current, {
         width: el.offsetWidth,
@@ -2926,9 +2566,6 @@ export function ChatMessageList({
       onPanelContentAdopted,
     );
     el.addEventListener('scroll', onScroll, { passive: true });
-    // Observe both the fixed viewport and its content. Markdown, tool output,
-    // images, and lazy subtrees can grow after the first layout; observing only
-    // the viewport misses that growth and leaves a first visit at the top.
     const ro = new ResizeObserver(onResize);
     ro.observe(el);
     if (contentRef.current) {
@@ -2958,31 +2595,13 @@ export function ChatMessageList({
     updateStickyHeadState,
   ]);
 
-  // A worktree/workspace transition normally unmounts the whole panel. Save
-  // synchronously during layout cleanup so the last offset is retained even
-  // when no final scroll event is emitted by the browser.
   useLayoutEffect(() => {
     const el = scrollRef.current;
     return (): void => {
-      // Keep an unreachable saved offset intact. A genuine user scroll clears
-      // the pending restore before teardown, so only the clamped programmatic
-      // position is excluded here.
-      // A panel-tab switch collapses the outgoing panel before React unmounts
-      // its chat surface. That zero-height layout clamps scrollTop to 0; keep
-      // the offset already captured by the scroll handler instead of
-      // overwriting it during cleanup. When no prior position exists,
-      // workspace transitions still capture a measurable live offset below.
       const snapshot = transcriptMeasurementSnapshotRef.current;
       const measurements =
         snapshot?.target === scrollTarget ? snapshot.measurements : undefined;
       const saved = getSavedChatScrollPosition(scrollTarget);
-      // A pending restoration is authoritative, a ResizeObserver-reported
-      // zero-height viewport means the outgoing panel has already collapsed,
-      // and a genuine scroll event captured the last user-visible offset before
-      // that collapse. Reuse the saved value in those cases without forcing a
-      // geometry read. Otherwise capture the live scrollTop: a resize-driven
-      // bottom pin can create a saved entry before the native offset changes
-      // without emitting a final scroll event during teardown.
       if (
         saved &&
         (pendingScrollTopRef.current !== null ||
@@ -2994,8 +2613,6 @@ export function ChatMessageList({
         }
         return;
       }
-      // ResizeObserver can lag a same-task panel collapse. The hidden panel
-      // already guarantees zero height, so avoid flushing layout to check it.
       if (
         el &&
         !el.closest('.canopy-panel-content[hidden]') &&
@@ -3013,12 +2630,6 @@ export function ChatMessageList({
     };
   }, [scrollTarget]);
 
-  // On chatId change (tab switch): restore saved scroll position, or default
-  // to the bottom for first-time visits and for chats the user left at the
-  // bottom, so replies that arrived meanwhile are in view.
-  // Content growth within the same chat is handled by ResizeObserver above. Reading scrollHeight synchronously for
-  // every message/queue update forces a full transcript layout before the
-  // browser has committed rich descendants, then the observer repeats it.
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -3028,30 +2639,17 @@ export function ChatMessageList({
       lastSavedScrollSourceRef.current = null;
       const saved = getSavedChatScrollPosition(scrollTarget);
       if (saved !== undefined && !saved.atBottom) {
-        // A raw offset: sections above the fold that change height on remount
-        // still shift the rows in view (CAN-3705 follow-up).
         pendingScrollTopRef.current = saved.top;
         restorePendingPosition(el);
       } else {
         pendingScrollTopRef.current = null;
-        // A first visit, or a chat left following its newest content. Start
-        // at the bottom; the content observer keeps it there if descendants
-        // grow after layout.
         isNearBottomRef.current = true;
-        // This first layout can precede a measurable viewport. Let the resize
-        // observer persist the real bottom so teardown can still capture a
-        // direct live offset if the panel transitions before that happens.
         pinToBottom(el, false);
       }
       lastScrollTargetRef.current = scrollTarget;
     }
   }, [pinToBottom, restorePendingPosition, scrollTarget]);
 
-  // Sending is a request to be at the tail. Nobody types a prompt hoping to
-  // watch it land off-screen. A new prompt from the person (sent now or queued
-  // behind a running turn) re-arms bottom-follow even when they had scrolled
-  // up, and the content observer keeps the streaming reply in view. Watcher
-  // and hook prompts arrive on their own and leave the reader where they are.
   const sentPrompts = useMemo((): {
     latest: { id: string; timestamp: number } | null;
     count: number;
@@ -3118,14 +2716,8 @@ export function ChatMessageList({
       hadTranscriptRows: hasTranscriptRows,
       seenQueuedIds,
     };
-    // A chat switch adopts the new chat's tail as already seen, and so does a
-    // transcript that loads after mount: its prompts were sent before this
-    // visit, so the restored offset stands.
     if (previous?.target !== scrollTarget || !previous.hadTranscriptRows)
       return;
-    // A queued prompt moving into the transcript (it was followed when
-    // queued) or its temporary row trading its id for the persisted one is not
-    // a send, so a reader who scrolled up since keeps their place.
     if (!sentNewPrompt) return;
     const el = scrollRef.current;
     if (!el || suppressAutoScrollRef.current) return;
@@ -3155,8 +2747,6 @@ export function ChatMessageList({
       messages[messages.length - 1]?.id ===
         previous.messages[previous.messages.length - 1]?.id;
     if (prepended && !virtualizationEnabled && !isNearBottomRef.current) {
-      // Non-virtual rows use native browser anchoring. Where it did not move
-      // the viewport, preserve the same distance from the unchanged tail.
       const growth = el.scrollHeight - pageViewportRef.current.height;
       if (
         growth > 0 &&
@@ -3177,10 +2767,6 @@ export function ChatMessageList({
     virtualizationEnabled,
   ]);
 
-  // Dynamic virtual rows can be much taller than their initial estimate.
-  // Keep a first visit or an actively followed turn pinned to the real tail as
-  // those measurements settle. A manual scroll (or a restored non-tail
-  // position) clears `isNearBottomRef`, so this does not steal navigation.
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (
@@ -3202,12 +2788,6 @@ export function ChatMessageList({
     }
   }, []);
 
-  // Click-to-jump for user bubbles: scroll the transcript so the clicked
-  // message sits at the top of the panel. For a hoisted sticky header —
-  // possibly displaced (stuck) far from its natural spot — the message's real
-  // position in history is its section's top. An in-flow message (e.g. a
-  // watcher-fired follow-up) instead lands just below its section's pinned
-  // head prompt, which would otherwise cover it once the scroll settles.
   const jumpToUserMessage = useCallback(
     (element: HTMLElement): void => {
       const el = scrollRef.current;
@@ -3236,9 +2816,6 @@ export function ChatMessageList({
       );
       const insideHeader = header !== null;
 
-      // A virtualized continuation repeats its section's sticky header. Its
-      // canonical first section may not be mounted, so ask the virtualizer to
-      // materialize and align that row instead of scrolling to the clone.
       if (
         insideHeader &&
         userMessageId &&
@@ -3246,9 +2823,6 @@ export function ChatMessageList({
         virtualizationEnabled &&
         canonicalSectionIndex >= 0
       ) {
-        // The paging lane sits outside the virtual window. Reuse deep-link
-        // alignment so the materialized section settles at the viewport inset,
-        // including that lane's offset, rather than stopping below it.
         focusUserMessageByIdRef.current(userMessageId);
         return;
       }
@@ -3260,7 +2834,6 @@ export function ChatMessageList({
       if (!insideHeader && sectionEl) {
         const pinnedHeaderHeight = readStickyUserHeight(sectionEl);
         if (pinnedHeaderHeight > 0) {
-          // + the inter-item gap the pinned stack keeps below itself.
           topInset += pinnedHeaderHeight + 8;
         }
       }
@@ -3272,10 +2845,6 @@ export function ChatMessageList({
     },
     [stickySections, virtualizationEnabled],
   );
-  // Every turn row is memoized. `jumpToUserMessage` is rebuilt whenever the
-  // sticky sections change (every streamed token), and `onLoadTurn` is an
-  // arbitrary caller prop, so the rows receive latest-ref wrappers whose
-  // identity never changes instead of those raw callbacks.
   const jumpToUserMessageRef = useRef(jumpToUserMessage);
   jumpToUserMessageRef.current = jumpToUserMessage;
   const stableJumpToUserMessage = useCallback((element: HTMLElement): void => {
@@ -3303,8 +2872,6 @@ export function ChatMessageList({
     () => continuationTranscriptTurns(transcriptTurns),
     [transcriptTurns],
   );
-  // The prompt whose indexed turn spans each wake's group: a wake's rows,
-  // and their files, are in that turn's index.
   const spanPromptByWake = useMemo(() => {
     const spans = new Map<string, string>();
     let promptId: string | undefined;
@@ -3315,8 +2882,6 @@ export function ChatMessageList({
     }
     return spans;
   }, [turnGroups]);
-  // Each group's rows from the messages before grouping, which drops rows
-  // whose blocks are still paged out: their indexed files stay with them.
   const rowIdsCacheRef = useRef(new Map<string, readonly string[]>());
   const rowIdsByGroup = useMemo(
     () => rowIdsByTurnGroup(framedMessages, turnGroups, rowIdsCacheRef.current),
@@ -3334,7 +2899,6 @@ export function ChatMessageList({
   );
   const { promptsWithLaterRuns, recordPromptByGroup } = useMemo(
     () => wakeGroupPromptRuns(turnGroups, runPromptIdsByGroup),
-    // The prompt-id map is updated in place, with the messages.
     [turnGroups, runPromptIdsByGroup, framedMessages],
   );
   const indexedRunDenialsCacheRef = useRef(
@@ -3347,11 +2911,8 @@ export function ChatMessageList({
         (promptId) => transcriptTurnById.get(promptId)?.deniedToolUseIds,
         indexedRunDenialsCacheRef.current,
       ),
-    // The prompt-id map is updated in place, with the messages.
     [framedMessages, runPromptIdsByGroup, transcriptTurnById],
   );
-  // Each prompt span's indexed files, once per page of turns, so a wake row
-  // gets the same list on every render.
   const spanFilesByPrompt = useMemo(
     () =>
       new Map(
@@ -3360,30 +2921,16 @@ export function ChatMessageList({
     [transcriptTurns],
   );
 
-  // --- Deep-linked turn focus (ECW-8684) -----------------------------------
-  // An automation run row (and any future caller) can ask the transcript to
-  // scroll to one user-authored turn. Kept id-driven rather than
-  // element-driven so the target does not have to be mounted: for a
-  // virtualized transcript the row usually is not.
   const turnFocusHighlightRef = useRef<{
     element: HTMLElement;
     timer: number;
   } | null>(null);
   const turnFocusFrameRef = useRef<number | null>(null);
 
-  // The turn a reveal opens, with the message inside it to show: a tool call
-  // (a wake's boundary row), an inline message (a Task card's View), or the
-  // head row of a reverted turn. The turn expands, the reverted fold and the
-  // step row folding the message open.
   const [callReveal, setCallReveal] = useState<{
     groupId: string;
     request: { messageId: string };
   } | null>(null);
-  // The request the pending reveal sent (CAN-9098). It is released once the
-  // reveal lands, times out or is cancelled, so a turn that remounts later
-  // (scrolled out of the virtualized window and back) is not opened again
-  // over the person's own collapse. Identity guards the release: it never
-  // clears a newer reveal's request.
   const revealRequestRef = useRef<{ messageId: string } | null>(null);
 
   const clearTurnFocusHighlight = useCallback((): void => {
@@ -3407,11 +2954,6 @@ export function ChatMessageList({
     }
   }, []);
 
-  // A reveal's pending frames belong to the transcript they were requested
-  // for (CAN-9060). A chat switched in place cancels them before it paints,
-  // and every retry checks the identity again before it scrolls, so an old
-  // section index never moves the new chat's list. Unmount cancels them too
-  // (the cleanup effect below the turn-focus consumer).
   const revealTargetRef = useRef(scrollTarget);
   useLayoutEffect(() => {
     if (revealTargetRef.current === scrollTarget) return;
@@ -3419,8 +2961,6 @@ export function ChatMessageList({
     clearTurnFocusHighlight();
   }, [clearTurnFocusHighlight, scrollTarget]);
 
-  // `chatCallFocus` rings one row (a tool call or a prompt bubble) instead of
-  // its whole section.
   const highlightSectionElement = useCallback(
     (
       element: HTMLElement,
@@ -3448,25 +2988,10 @@ export function ChatMessageList({
     [],
   );
 
-  // The one place a reveal opens everything that keeps a loaded row from
-  // mounting (CAN-9060). `holderId` is the turn the row sits in, or the row's
-  // own turn when it heads one; `opensTurn` marks a row its turn folds away:
-  // a row inside the turn, or the head row of a reverted turn (CAN-9098).
-  // - A Bot's folded silent run renders none of its turns: open the run.
-  // - A folded row also needs its turn open. `revealRequest` opens the
-  //   collapsed turn, the reverted fold, progressive mounting and the folded
-  //   step row (TurnGroupRenderer). Call `clearTurnFocusHighlight` first: it
-  //   releases the previous reveal's request.
-  // Virtualization is the caller's: it scrolls the section into the window.
-  // An unloaded row cannot be opened; Task cards show no View for it
-  // (`firstIndexPastGaps`). Returns whether the row may mount only on a
-  // later frame.
   const openRowContainers = useCallback(
     (holderId: string, messageId: string, opensTurn: boolean): boolean => {
       const run = silentRuns.get(holderId);
       if (!opensTurn && run === undefined) return false;
-      // Opening grows the transcript: leave bottom-follow so the resize
-      // cannot pin back to the bottom over the reveal's scroll.
       isNearBottomRef.current = false;
       if (run !== undefined)
         setOpenSilentRuns((current) =>
@@ -3482,14 +3007,7 @@ export function ChatMessageList({
     [silentRuns],
   );
 
-  // Where a message sits in the transcript as it renders now. A reveal looks
-  // it up again on every try (CAN-9098): an older page landing mid-reveal
-  // adds sections before the target and shifts its index. Undefined once the
-  // message is no longer loaded.
   const locateMessage = (messageId: string): RevealLocation | undefined => {
-    // A human prompt resolves to its canonical head, never a continuation
-    // clone. Automatic turns (including resumes) stay inline, so their
-    // message anchor can instead live inside another prompt's section.
     const sectionIndex = stickySections.findIndex(
       (candidate) =>
         candidate.key === messageId ||
@@ -3497,15 +3015,12 @@ export function ChatMessageList({
     );
     const section = stickySections[sectionIndex];
     if (section === undefined) return undefined;
-    // An inline message (a steered reply, an assistant row) sits in its
-    // owner turn; any other message heads its own item.
     const ownerItemId = turnHoldingMessage(section, messageId);
     const holderId = ownerItemId ?? messageId;
     let holderReverted = false;
     for (const item of section.items) {
       if (item.kind !== 'turn-group' || item.userMessage.id !== holderId)
         continue;
-      // The same turn id the renderer's `isReverted` reads.
       holderReverted = revertedUserMessageIds.has(
         promptTurnOwnerId(item, continuationDiffOwnerByPrompt),
       );
@@ -3515,16 +3030,10 @@ export function ChatMessageList({
       sectionIndex,
       sectionKey: section.key,
       ownerItemId,
-      // A reverted turn folds its head row behind the reverted-turn bar.
       foldedHead: ownerItemId === undefined && holderReverted,
       holderReverted,
     };
   };
-  // Every reveal retry reads its layout inputs live (CAN-9098): an older
-  // page landing mid-reveal can shift the target's section, regroup it into
-  // another turn or silent run, and push the transcript across the
-  // virtualization threshold. A value captured when the reveal began is stale
-  // by its next frame.
   const locateMessageRef = useRef(locateMessage);
   locateMessageRef.current = locateMessage;
   const stickySectionsRef = useRef(stickySections);
@@ -3562,9 +3071,6 @@ export function ChatMessageList({
       const initial = locateMessageRef.current(userMessageId);
       if (initial === undefined) return;
       let location = initial;
-      // A folded row needs its turn opened. The open request is sent again
-      // only when the holder turn or its fold changed on a later try: a page
-      // merge regrouped the row, or the turn was reverted mid-reveal.
       const opensTurn = (at: RevealLocation): boolean =>
         at.ownerItemId !== undefined || at.foldedHead;
       const openKey = (at: RevealLocation): string =>
@@ -3579,12 +3085,9 @@ export function ChatMessageList({
           userMessageId,
           opensTurn(at),
         );
-      // Cancels the previous reveal and releases its open request.
       clearTurnFocusHighlight();
       const opening = open(location);
       let openedFor = openKey(location);
-      // The turn wrapper holding a folded row: an inline row's owner turn, or
-      // the reverted turn the row heads.
       const findHolder = (): HTMLElement | undefined => {
         const holderId =
           location.ownerItemId ??
@@ -3597,7 +3100,6 @@ export function ChatMessageList({
         );
       };
       const findTarget = (): HTMLElement | undefined => {
-        // A folded row lands on its own row, once its opened turn renders it.
         if (opensTurn(location))
           return (
             findHolder()?.querySelector<HTMLElement>(
@@ -3606,7 +3108,6 @@ export function ChatMessageList({
           );
         const section = findSectionElement(location.sectionKey);
         if (location.sectionKey === userMessageId) return section;
-        // The item wrapper includes resume markers and sender headings.
         return (
           section?.querySelector<HTMLElement>(
             `[data-chat-transcript-item-id="${CSS.escape(userMessageId)}"]`,
@@ -3628,8 +3129,6 @@ export function ChatMessageList({
         return stickyHeight > 0 ? topInset + stickyHeight + 8 : topInset;
       };
 
-      // A virtualized section mounts, and an opened turn renders its folded
-      // row, only after later frames: settle on the target as it appears.
       if (virtualizationEnabled || opening) {
         const mountSection = (): void => {
           if (virtualizationEnabledRef.current)
@@ -3648,7 +3147,6 @@ export function ChatMessageList({
           }
           const next = locateMessageRef.current(userMessageId);
           if (next === undefined) {
-            // The row left the loaded transcript: stop where the list is.
             clearTurnFocusHighlight();
             return;
           }
@@ -3722,14 +3220,8 @@ export function ChatMessageList({
       )
     : true;
 
-  // Latest-ref so the consumption effect does not list `focusUserMessageById`
-  // as a dependency: the effect keys on the sticky sections themselves (to
-  // retry once a requested page lands) and must not also churn on the scroll
-  // helpers rebuilt alongside them.
   const focusUserMessageByIdRef = useRef(focusUserMessageById);
   focusUserMessageByIdRef.current = focusUserMessageById;
-  // Cards in this transcript (a Task card's View, CAN-9060) read its rows and
-  // reveal one through the same lookup a turn focus uses.
   const revealTranscriptMessage = useCallback((messageId: string): void => {
     focusUserMessageByIdRef.current(messageId);
   }, []);
@@ -3740,9 +3232,6 @@ export function ChatMessageList({
     revealTranscriptMessage,
   );
 
-  // A wake's boundary row brings the tool call that started its task into
-  // view, opening the turn and step row that fold it away. Without the call
-  // loaded, it falls back to the prompt's bubble.
   const focusSpawningCall = (target: SpawningCallTarget): void => {
     const el = scrollRef.current;
     const { toolUseId, userMessageId } = target;
@@ -3758,12 +3247,10 @@ export function ChatMessageList({
       fallBack();
       return;
     }
-    // Cancels the previous reveal and releases its open request first.
     clearTurnFocusHighlight();
     openRowContainers(call.groupId, call.messageId, true);
     const mountSection = (): void => {
       if (!virtualizationEnabledRef.current) return;
-      // Looked up on every try: an older page may have shifted the section.
       const current =
         toolUseId === undefined
           ? undefined
@@ -3802,7 +3289,6 @@ export function ChatMessageList({
           finish(row);
           return;
         }
-        // The virtualizer re-measures sections as they mount; settle first.
         if (Math.abs(delta) > 1) {
           el.scrollTop += delta;
           stableFrames = 0;
@@ -3830,9 +3316,6 @@ export function ChatMessageList({
   const showSpawningCall = useCallback((target: SpawningCallTarget): void => {
     focusSpawningCallRef.current(target);
   }, []);
-  // One history request per pending deep link. A turn older than the loaded
-  // window is fetched through `onLoadTurn`; the request stays pending until
-  // its row renders or a completed load makes no progress.
   const turnFocusLoadRef = useRef<{
     nonce: number;
     sectionsAtRequest: typeof stickySections;
@@ -3847,8 +3330,6 @@ export function ChatMessageList({
       return;
     }
     if (pendingChatTurnFocus.chatId !== chatId) return;
-    // Reused chat ids are valid across projects. Match the owning project for
-    // every request, then the worktree when the destination supplied one.
     if (
       worktreeTarget === null ||
       worktreeTarget.projectId !== pendingChatTurnFocus.projectId ||
@@ -3857,12 +3338,6 @@ export function ChatMessageList({
     ) {
       return;
     }
-    // Gate on a hydrated transcript, then consume exactly once — either when
-    // the turn is honored or when it definitively cannot be. A deleted turn
-    // must not leave a dangling request that re-fires against an unrelated
-    // chat later, but a turn that merely sits on an older page must not be
-    // discarded before that page was requested.
-    // Rows drawn a frame after the chat have nothing to scroll to before.
     if (!transcriptHydrated || !transcriptRowsMounted || !fullPageMounted)
       return;
     const { userMessageId, nonce } = pendingChatTurnFocus;
@@ -3940,10 +3415,6 @@ export function ChatMessageList({
       suppressLeadingForkDivider?: boolean;
     },
   ): JSX.Element => {
-    // A tools-loaded continuation has no indexed turn of its own: its
-    // projection lives in its prompt's turn, whose span holds it, and it
-    // pages through that turn. An older index without the projection still
-    // pages through the prompt's turn.
     const groupId = item.kind === 'turn-group' ? item.userMessage.id : '';
     const ownTurn =
       transcriptTurnById.get(groupId) ?? continuationTurnById.get(groupId);
@@ -3965,6 +3436,10 @@ export function ChatMessageList({
       item.kind === 'turn-group'
         ? promptTurnOwnerId(item, continuationDiffOwnerByPrompt)
         : groupId;
+    const submission =
+      item.kind === 'turn-group'
+        ? turnSubmissions?.get(item.timerMessage.id)
+        : undefined;
     const rendered =
       item.kind === 'turn-group' ? (
         <TurnGroupRenderer
@@ -3996,6 +3471,12 @@ export function ChatMessageList({
           group={item}
           outputlessAutoResume={outputlessResumes.has(item.userMessage.id)}
           pendingTimer={item.timerMessage.id === pendingTurnTimerId}
+          submittedAt={
+            submission?.userMessageId === item.userMessage.id &&
+            !creditHold.retriedPromptIds.has(item.userMessage.id)
+              ? submission.startedAt
+              : undefined
+          }
           starting={item.userMessage.id === startingTurnUserMessageId}
           startingSetup={
             item.userMessage.id === startingTurnUserMessageId
@@ -4006,8 +3487,6 @@ export function ChatMessageList({
             waitingForApproval && index === lastTurnGroupIndex
           }
           chatPendingQuestions={chatPendingQuestions}
-          // A prompt's diff shows on its last tools-loaded continuation,
-          // where its work ends; its Undo still resets the prompt.
           turnDiff={turnDiffs?.[diffTurnId]}
           hideTurnDiffSummary={diffMovedOn}
           continuationActive={activeContinuationPrompts.has(groupId)}
@@ -4055,14 +3534,15 @@ export function ChatMessageList({
               searchSelection.messageId === searchSelection.turnId,
             )
           }
-          onJumpToMessage={jumpToUserMessage}
+          onJumpToMessage={stableJumpToUserMessage}
           onShowSpawningCall={showSpawningCall}
         />
       );
     const key =
       item.kind === 'turn-group' ? item.userMessage.id : item.message.id;
-    // A folded silent run shows only its line, at its first turn; a search
-    // hit inside it shows the turns.
+    const warning = terminalPlanDeliveries?.find(
+      ({ messageId }) => messageId === key,
+    );
     const silentRun =
       item.kind === 'turn-group' ? silentRuns.get(key) : undefined;
     const silentRunOpen = silentRun !== undefined && isSilentRunOpen(silentRun);
@@ -4085,18 +3565,6 @@ export function ChatMessageList({
       ) : null;
     return (
       <div
-        // The pointer over this turn, and only this turn, puts its footer in
-        // its hovered state (CAN-1521), as does focus inside it. The wrapper
-        // reports the pointer and focus, and
-        // the footer's own shared `TurnHoverScope` reacts: a `group/turn` class here
-        // would make every hover restyle the whole turn (see that component).
-        //
-        // A user message hoisted into the sticky header is no longer a
-        // descendant, so the header reports its hover for this turn by id:
-        // see `StickyUserMessageHeader`. Widening the scope to the section
-        // instead would also catch every watcher-fired follow-up turn grouped
-        // into it, so hovering one turn would reveal every other turn's
-        // controls.
         className={
           item.kind === 'turn-group' ? 'flex flex-col gap-2' : undefined
         }
@@ -4118,6 +3586,7 @@ export function ChatMessageList({
             <ForkedFromLink forkedFrom={forkedFrom} />
           )}
         {shown}
+        {warning && <Notice role="status">{warning.reason}</Notice>}
         {forkDividerIndex === index && forkedFrom && (
           <ForkedFromLink forkedFrom={forkedFrom} />
         )}
@@ -4125,8 +3594,6 @@ export function ChatMessageList({
     );
   };
 
-  // The revert-eligibility gate for the hoisted sticky header mirrors
-  // `TurnGroupRenderer`'s own gating for the in-group user bubble.
   const stickyResetHandler = (
     group: TurnGroup,
   ): ((userMessageId: string) => Promise<void>) | undefined => {
@@ -4141,10 +3608,6 @@ export function ChatMessageList({
   const renderStickySection = (
     section: TranscriptStickySection,
   ): JSX.Element => {
-    // Without pinning, the section's user message renders in its turn like
-    // any other message, and nothing sticks. A continuation of a section
-    // split by the item cap repeats the prompt but not its turn, so its head
-    // pins the prompt alone: the header belongs to the turn in the first part.
     const stickyGroup = pinUserMessages ? section.stickyGroup : undefined;
     return (
       <StickyTurnHeaderSlotScope>
@@ -4170,7 +3633,7 @@ export function ChatMessageList({
                     searchSelection.messageId === searchSelection.turnId,
                   )
                 }
-                onJumpToMessage={jumpToUserMessage}
+                onJumpToMessage={stableJumpToUserMessage}
               />
             )}
             {section.items.map((item, offset) => {
@@ -4197,8 +3660,6 @@ export function ChatMessageList({
     'virtual_range',
     { sections: stickySections.length },
   );
-  // Widened: the virtualizer returns a missing row for an extracted index it
-  // has no measurement for (CAN-7888).
   const extractedTranscriptVirtualItems: readonly (VirtualItem | undefined)[] =
     virtualizationEnabled
       ? transcriptVirtualizer.getVirtualItems()
@@ -4224,7 +3685,6 @@ export function ChatMessageList({
       indexes: mounted,
     };
     const range = transcriptVirtualizer.range;
-    // Rows waiting for the next frame grow no overscan before they mount.
     if (!range || materializeTranscriptItems || !transcriptRowsMounted)
       return undefined;
     const visible = {
@@ -4246,10 +3706,7 @@ export function ChatMessageList({
       isTranscriptSectionMeasured,
       limits,
     );
-    // Schedule a pass only while it would mount another section.
     if (next.every((index) => mounted.has(index))) return undefined;
-    // Queued from a frame callback, the next pass renders after this frame
-    // has painted the sections already mounted.
     const frame = requestAnimationFrame(() =>
       setTranscriptOverscanPass((pass) => pass + 1),
     );
@@ -4326,10 +3783,6 @@ export function ChatMessageList({
       )
     : [];
   const compactRowById = new Map(compactRows.map((row) => [row.id, row]));
-  // Every row keeps its handle while there is more than one. The host moves
-  // rows by entry id and holds the order while any row is open in an editor,
-  // so a row not queued yet, or every row during an edit, says why it can't
-  // move instead of the whole list losing its handles.
   const compactQueueEditing =
     anyQueuedEditOpen ||
     compactRows.some(({ message }) => message.editLocked === true);
@@ -4341,10 +3794,6 @@ export function ChatMessageList({
     if (compactQueueEditing) return QUEUED_MESSAGE_EDITING_TOOLTIP;
     return undefined;
   };
-  // The row being edited leaves the list; its editor sits in the composer's
-  // place, as in the transcript queue.
-  // Inside a chat the queue is the Queued tab of the composer's work
-  // drawer: it renders into the tab's panel while that tab is open.
   const moveHostQueuedEntry = async (
     entryId: string,
     beforeEntryId: string | null,
@@ -4354,7 +3803,6 @@ export function ChatMessageList({
       if (callerReportsFailure) throw new Error('The queue changed.');
       return;
     }
-    // A paired computer's row moves there (CAN-8532).
     if (isPairedScope) {
       return runPairedQueueAction(
         worktreeTarget,
@@ -4395,6 +3843,33 @@ export function ChatMessageList({
     ]),
   );
   const inDrawer = composerWorkDrawer !== null;
+  const queueStall = queuedMessagesStall(queuedMessages);
+  const queueStallIndex =
+    queueStall === undefined ? -1 : queuedMessages.indexOf(queueStall.row);
+  const queueStallForceable =
+    queueStall !== undefined &&
+    queueStallIndex !== editingQueuedMessageIndex &&
+    queueStall.row.editLocked !== true &&
+    queuedRowForceAction(queueStall.row, localTurn) !== undefined;
+  const queueStallNotice =
+    startSignInHeldQueue !== null ? (
+      <QueuedMessagesStallNotice
+        stall={SIGN_IN_HOLD_STALL}
+        message={SIGN_IN_HOLD_MESSAGE}
+        onStartNow={startSignInHeldQueue}
+      />
+    ) : queueStall === undefined ? null : (
+      <QueuedMessagesStallNotice
+        stall={queueStall.stall}
+        onStartNow={
+          onForceQueuedMessage !== undefined &&
+          queueStallIndex >= 0 &&
+          queueStallForceable
+            ? (): void => onForceQueuedMessage(queueStallIndex)
+            : undefined
+        }
+      />
+    );
   const compactQueueStack =
     compactRows.length > 0 ? (
       <QueuedMessageStack
@@ -4420,12 +3895,7 @@ export function ChatMessageList({
           const row = compactRowById.get(id);
           if (!row) return null;
           const { message, index } = row;
-          const creditHeld = isCreditHeldQueuedMessage(message);
-          const forceKind = creditHeld
-            ? undefined
-            : queuedRowForceAction(message, localTurn);
-          // A submission awaiting host admission keeps its disabled control
-          // behind a streaming turn. It is not a forceable local queue row.
+          const forceKind = queuedRowForceAction(message, localTurn);
           const waitingForHost =
             message.pendingSend === true && localTurn === 'streaming';
           return (
@@ -4438,8 +3908,6 @@ export function ChatMessageList({
               reorder={reorder}
               onClear={onClearQueuedMessage}
               forceKind={forceKind}
-              // A renderer-local row has no force action while its turn
-              // dispatches or the tab has nothing to recover (CAN-5031).
               onForce={
                 waitingForHost ||
                 (forceKind !== undefined &&
@@ -4469,8 +3937,7 @@ export function ChatMessageList({
               }
               onEdit={onEditQueuedMessage}
               steeringSupported={queueSteeringSupported}
-              // Host queues support any row; local eligibility is applied above.
-              canForce={!creditHeld}
+              canForce={!waitsForCreditsOnly(message)}
               anyEditing={anyQueuedEditOpen}
             />
           );
@@ -4478,35 +3945,39 @@ export function ChatMessageList({
       />
     ) : null;
   const compactQueueList =
-    compactQueueStack === null ? null : inDrawer ? (
-      composerWorkDrawer.queuedSlot === null ? null : (
-        createPortal(compactQueueStack, composerWorkDrawer.queuedSlot)
+    compactQueueStack === null ? (
+      queueStallNotice === null ? null : (
+        <ComposerTray>{queueStallNotice}</ComposerTray>
       )
+    ) : inDrawer ? (
+      <>
+        {queueStallNotice === null ? null : (
+          <ComposerTray>{queueStallNotice}</ComposerTray>
+        )}
+        {composerWorkDrawer.queuedSlot === null
+          ? null
+          : createPortal(compactQueueStack, composerWorkDrawer.queuedSlot)}
+      </>
     ) : (
-      <ComposerTray>{compactQueueStack}</ComposerTray>
+      <ComposerTray>
+        {queueStallNotice === null ? (
+          compactQueueStack
+        ) : (
+          <div className="flex flex-col gap-2">
+            {queueStallNotice}
+            {compactQueueStack}
+          </div>
+        )}
+      </ComposerTray>
     );
   const messageList = (
     <div className="flex h-full min-h-0 flex-1 flex-col">
       <div className="relative min-h-0 flex-1">
         <OverlayScrollArea
-          // The scroller runs 8px past the list, under the composer's top
-          // padding (ChatInput's `pt-2`), so scrolled-up text meets the
-          // composer box, or the first banner above it, before it fades.
-          // `pb-2` gives that 8px back at rest: scrolled to the bottom, the
-          // latest line still sits 8px clear of the box.
-          //
-          // The Activity card's layout may pad the chat's right side and set a
-          // negative --chat-scrollbar-inset: the scroll area stretches over
-          // that padding to the pane's edge, so its rail sits there and its
-          // pointer hover (which reveals the rail) reaches it; the viewport
-          // pads the same amount back, so the reading column stays put
-          // (ActivityCardChatLayout).
           className="absolute left-0 right-[var(--chat-scrollbar-inset,0px)] top-0 -bottom-2"
           viewportClassName="overflow-x-hidden pl-4 pr-[calc(1rem-var(--chat-scrollbar-inset,0px))] pt-2 pb-2"
           viewportProps={{
             'data-testid': 'chat-message-list-scroll',
-            // Let the bottom pin own the offset while older rows join.
-            // A rewrapping prompt must not anchor the viewport above it.
             style: showingTail ? { overflowAnchor: 'none' } : undefined,
             onClickCapture: (event) => {
               if (
@@ -4517,34 +3988,16 @@ export function ChatMessageList({
             },
           }}
           viewportRef={setScrollRef}
-          // The transcript's height always changes with its DOM, so the
-          // content ResizeObserver already catches every growth; a subtree
-          // MutationObserver would additionally fire on each streamed token.
           observeMutations={false}
-          // Scrolled up, the transcript fades out into the composer (and any
-          // banners above it) instead of stopping at a hard edge. At the
-          // bottom nothing fades, so the latest line always reads in full.
-          // With no composer below, the clipped 8px overhang would hide an
-          // 8px fade entirely, so it stays 16px there.
           edgeFadeSize={composerBelow ? 8 : 16}
           edgeFadeEdges="bottom"
         >
-          {/* Session replay records this as a same-size placeholder: the
-              surrounding panel and navigation stay visible, while the
-              recorder skips the transcript's per-token mutations. */}
           <TranscriptReadingColumn
             ref={contentRef}
             data-testid="chat-message-list-content"
           >
-            {/* Rows waiting for the next frame: a plain transcript shows
-                nothing meanwhile (anything below its rows would sit at the
-                top for a frame), a virtual one keeps its window at full
-                height so the restored offset already holds. */}
             {!transcriptRowsMounted && !virtualizationEnabled ? null : (
               <>
-                {/* Keep the loading lane stable outside the virtual window.
-                    On a partial page its observer would sit close enough
-                    to the viewport to fetch older pages unintentionally. */}
                 {!showingTail && pagingControls && (
                   <div className="h-9">{pagingControls}</div>
                 )}
@@ -4611,10 +4064,6 @@ export function ChatMessageList({
                               );
                             }
                           }}
-                          // Layout `top` (not `translateY`): a transform would
-                          // leave every row's layout position at 0, which breaks
-                          // the sticky-header math for the section's hoisted user
-                          // message — position: sticky works off layout geometry.
                           className="flex flex-col absolute left-0 w-full pb-2 gap-2"
                           style={{
                             top: `${virtualItem.start}px`,
@@ -4640,8 +4089,6 @@ export function ChatMessageList({
                   </div>
                 )}
                 {transcriptFooter}
-                {/* A Claude Mod's log lines: shown here only, never saved. A
-                  cloud chat runs in the web core, which draws no Mod surface. */}
                 {worktreeTarget &&
                 chatId &&
                 !isWebCoreScope(worktreeTarget.projectId) &&
@@ -4654,8 +4101,6 @@ export function ChatMessageList({
                     }}
                   />
                 ) : null}
-                {/* A Bot chat's "Waiting for you" rows with no tool call to
-                  sit on among the loaded messages (CAN-10159). */}
                 {worktreeTarget &&
                 chatId &&
                 isBotProjectId(worktreeTarget.projectId) ? (
@@ -4668,9 +4113,6 @@ export function ChatMessageList({
                     messages={messages}
                   />
                 ) : null}
-                {/* The one-time Bot modes tip, among this chat's messages
-                  rather than pinned above the chat (CAN-10161, CAN-10414).
-                  Only a live, writable, open chat records or shows it. */}
                 {worktreeTarget &&
                 chatId &&
                 isBotProjectId(worktreeTarget.projectId) ? (
@@ -4686,7 +4128,6 @@ export function ChatMessageList({
                     }
                   />
                 ) : null}
-                {/* The approval-streak card under those rows (CAN-10160). */}
                 {worktreeTarget &&
                 chatId &&
                 isBotProjectId(worktreeTarget.projectId) ? (
@@ -4703,14 +4144,10 @@ export function ChatMessageList({
                   <InputDeliveryList
                     rows={inputDeliveryViews(
                       inputDelivery,
-                      // That computer withdraws a row on its way only for
-                      // itself (CAN-8532).
                       isPairedScope ? undefined : steeringCapabilities,
                     )}
                     {...(chatDeliveryActions !== undefined
                       ? {
-                          // A row that computer changes only itself offers
-                          // none (CAN-8710).
                           actions: (
                             row: ChatInputDeliveryView,
                           ): ReadonlySet<ChatInputDeliveryAction> =>
@@ -4720,8 +4157,6 @@ export function ChatMessageList({
                                 ? PAIRED_TOKENED_DELIVERY_ROW_ACTIONS
                                 : PAIRED_DELIVERY_ROW_ACTIONS,
                           requireLocalEdit: true,
-                          // That computer checks the editor's session, so
-                          // drafts save while typing (CAN-8815).
                           editTokens: chatDeliveryEditTokens === true,
                         }
                       : {})}
@@ -4732,8 +4167,6 @@ export function ChatMessageList({
                       );
                     }}
                     onAction={async (row, action, text) => {
-                      // A paired computer's row changes there; the row
-                      // shows its refusal (CAN-8532).
                       if (isPairedScope)
                         return runPairedQueueAction(
                           worktreeTarget,
@@ -4749,8 +4182,6 @@ export function ChatMessageList({
                               : {}),
                           },
                           true,
-                          // A Save or Close that computer didn't confirm
-                          // keeps its editor waiting for the outcome.
                           action === 'edit' ||
                             action === 'save' ||
                             action === 'close-editor',
@@ -4773,7 +4204,6 @@ export function ChatMessageList({
                               if (commandResult.outcome === 'rejected')
                                 refusal = commandResult.reason;
                             },
-                            // The delivery row reports the refusal it names.
                             callerReportsFailure: true,
                           },
                         );
@@ -4789,11 +4219,9 @@ export function ChatMessageList({
                   worktreeTarget={worktreeTarget}
                   chatId={chatId}
                 />
+                {compactQueue ? null : queueStallNotice}
                 {visibleQueuedBubbles.map(({ message, index: i }, pos) => {
-                  const creditHeld = isCreditHeldQueuedMessage(message);
-                  const forceAction = creditHeld
-                    ? undefined
-                    : queuedRowForceAction(message, localTurn);
+                  const forceAction = queuedRowForceAction(message, localTurn);
                   const moves =
                     canArrangeQueue && worktreeTarget && !bubbleQueueEditing
                       ? queuedEntryMoves(bubbleKeys, pos, (key) => {
@@ -4843,6 +4271,11 @@ export function ChatMessageList({
                           ? onForceQueuedMessage
                           : undefined
                       }
+                      onStartNow={
+                        forceAction === 'start-now'
+                          ? onForceQueuedMessage
+                          : undefined
+                      }
                       onRetry={
                         forceAction === 'retry'
                           ? onForceQueuedMessage
@@ -4872,15 +4305,11 @@ export function ChatMessageList({
                         !sourceIsClaudeTerminal &&
                         Boolean(worktreeTarget && steeringCapabilities?.steer)
                       }
-                      canForce={i === 0 && !creditHeld}
+                      canForce={i === 0 && !waitsForCreditsOnly(message)}
                       anyEditing={anyQueuedEditOpen}
                     />
                   );
                 })}
-                {/* Only one-time sends render as bubbles; recurring automations
-                  surface as a composer notice (`ScheduledAutomationsNotice`),
-                  since a cron job always has a next run and would otherwise pin
-                  its prompt under the conversation forever. */}
                 {oneTimeScheduledMessages.map((scheduled) => {
                   if (editingScheduledMessageId === scheduled.automationId) {
                     return null;
@@ -4900,15 +4329,15 @@ export function ChatMessageList({
                         running: runningScheduledMessageIds?.has(
                           scheduled.automationId,
                         ),
-                        // Send now queues behind a foreground turn without a
-                        // confirmation; idle or unknown state confirms first.
                         turnRunning:
                           localTurn === 'streaming' ||
                           localTurn === 'dispatching',
-                        onEdit: onEditScheduledMessage
-                          ? (): void =>
-                              onEditScheduledMessage(scheduled.automationId)
-                          : undefined,
+                        onEdit:
+                          onEditScheduledMessage && !scheduled.unsent
+                            ? (): void =>
+                                onEditScheduledMessage(scheduled.automationId)
+                            : undefined,
+                        ...(scheduled.unsent && { unsent: scheduled.unsent }),
                         onClear: (): void =>
                           onClearScheduledMessage?.(scheduled.automationId),
                         onSendNow: (): void =>
@@ -5002,14 +4431,18 @@ export function ChatMessageList({
                                       <InterruptedCreditRefusalsProvider
                                         ids={creditHold.interruptedRefusalIds}
                                       >
-                                        {primaryBot !== null &&
-                                        chatIsPrimary ? (
-                                          <ChatDetailProvider value="compact">
-                                            {messageList}
-                                          </ChatDetailProvider>
-                                        ) : (
-                                          messageList
-                                        )}
+                                        <AutomaticResumesProvider
+                                          ids={automaticResumes}
+                                        >
+                                          {primaryBot !== null &&
+                                          chatIsPrimary ? (
+                                            <ChatDetailProvider value="compact">
+                                              {messageList}
+                                            </ChatDetailProvider>
+                                          ) : (
+                                            messageList
+                                          )}
+                                        </AutomaticResumesProvider>
                                       </InterruptedCreditRefusalsProvider>
                                     </AgentSentRunsContextProvider>
                                   </StreamingTranscript>

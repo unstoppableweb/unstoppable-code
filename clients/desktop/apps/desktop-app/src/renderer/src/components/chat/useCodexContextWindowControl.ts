@@ -11,6 +11,7 @@ import {
   type CodexContextWindowSetting,
 } from '@canopy/execution-engine/lib/codex-context-window';
 import type { ChatContextUsageRequest } from '@canopy/desktop-shared/types';
+import type { ReadCodexSpeedRouteRequest } from '@canopy/execution-engine/types/codex-speed-capabilities';
 import type {
   CodexContextWindowControlState,
   UsageIndicatorContextBreakdown,
@@ -22,7 +23,6 @@ import {
 } from '@/stores/codexSpeedStore';
 import { useChatStore } from '@/stores/chatStore';
 
-/** Codex's own share of a window that is usable, when no catalog says. */
 const CODEX_DEFAULT_USABLE_PERCENT = 95;
 
 export interface CodexContextWindowControl {
@@ -30,7 +30,6 @@ export interface CodexContextWindowControl {
   onSelect: (tokens: number, source: 'preset' | 'custom') => void;
 }
 
-/** The configured window behind the usable window Codex reports. */
 function appliedWindow(
   reportedTokens: number,
   bounds: Pick<CodexContextWindowBounds, 'usablePercent'>,
@@ -40,7 +39,6 @@ function appliedWindow(
     : undefined;
 }
 
-/** The setting a picked window stands for, so presets follow the model. */
 function settingForTokens(
   tokens: number,
   source: 'preset' | 'custom',
@@ -54,24 +52,19 @@ function settingForTokens(
   return tokens;
 }
 
-/**
- * The context window control and breakdown for a Codex chat's usage
- * popover, from the chat's route and the Codex catalog the speed system
- * reads. Reads while the chat is mounted, as the speed picker does, so the
- * control is ready when the popover opens.
- */
 export function useCodexContextWindowControl({
   chat,
+  routeRequest,
+  revalidationKey,
   setting,
   usedTokens,
   reportedWindowTokens,
 }: {
-  /** The Codex chat; absent for other chats. */
   chat: ChatContextUsageRequest | undefined;
-  /** The chat's own choice; absent uses the Codex default. */
+  routeRequest?: ReadCodexSpeedRouteRequest | null;
+  revalidationKey?: string;
   setting: CodexContextWindowSetting | undefined;
   usedTokens: number;
-  /** The usable window Codex last reported for the chat, or 0. */
   reportedWindowTokens: number;
 }): {
   control: CodexContextWindowControl | undefined;
@@ -83,22 +76,27 @@ export function useCodexContextWindowControl({
       state.modelDefaults?.modelConfigDefaultsByProvider?.codex?.contextWindow,
   );
   const effectiveSetting = setting ?? defaultSetting;
+  const request: ReadCodexSpeedRouteRequest | null = chat
+    ? (routeRequest ?? { context: { kind: 'chat', ...chat } })
+    : null;
   const { route: liveRoute, status: routeStatus } = useCodexSpeedRoute({
-    request: chat ? { context: { kind: 'chat', ...chat } } : null,
+    request,
     enabled,
+    revalidationKey,
   });
-  // Each revalidation (catalog change, focus) clears the route until the
-  // answer returns; keep this chat's last route meanwhile so the control
-  // doesn't unmount and remount.
-  const chatKey = chat ? JSON.stringify(chat) : null;
+  const requestKey = JSON.stringify(request);
   const [held, setHeld] = useState<{
-    chatKey: string | null;
+    requestKey: string;
     route: CodexSpeedRouteFacts;
   } | null>(null);
-  if (liveRoute && (held?.route !== liveRoute || held.chatKey !== chatKey)) {
-    setHeld({ chatKey, route: liveRoute });
+  if (
+    liveRoute &&
+    (held?.route !== liveRoute || held.requestKey !== requestKey)
+  ) {
+    setHeld({ requestKey, route: liveRoute });
   }
-  const route = liveRoute ?? (held?.chatKey === chatKey ? held.route : null);
+  const route =
+    liveRoute ?? (held?.requestKey === requestKey ? held.route : null);
   const catalog = useCodexSpeedStore((state) => state.catalog);
   const proxyRoute = route?.routeProfile === 'account-proxy';
   useEffect(() => {
@@ -136,8 +134,6 @@ export function useCodexContextWindowControl({
         : { usablePercent: CODEX_DEFAULT_USABLE_PERCENT };
     const configured = appliedWindow(reportedWindowTokens, bounds);
     if (configured === undefined) return undefined;
-    // Codex compacts at 90% of the configured window, inside the usable
-    // window it reports, so the rest of the usable window is the buffer.
     const buffer = Math.max(
       0,
       reportedWindowTokens -
@@ -163,7 +159,6 @@ export function useCodexContextWindowControl({
 
   if (!chat) return { control: undefined, breakdown };
   if (!route || !support) {
-    // Still reading the route: show nothing rather than a guess.
     return {
       control:
         routeStatus === 'loading'
@@ -227,8 +222,6 @@ export function useCodexContextWindowControl({
         ),
         thresholdTokens: CODEX_LONG_CONTEXT_THRESHOLD,
         usablePercent: support.bounds.usablePercent,
-        // Account proxy accounts are ChatGPT plans; a native sign-in can be
-        // either, and the renderer can't tell which.
         billing: proxyRoute ? 'plan' : 'unknown',
         ...(applied !== undefined ? { appliedTokens: applied } : {}),
         usedTokens,

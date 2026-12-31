@@ -47,10 +47,6 @@ const NUMERIC_INPUT_TYPES = new Set([
   'month',
   'week',
 ]);
-/**
- * Input types that take no text: they are checked, chosen, or pressed, and
- * `browser.fill` refuses them, so their rows carry no `editable`.
- */
 const NOT_FILLABLE_INPUT_TYPES = new Set([
   'checkbox',
   'radio',
@@ -61,7 +57,6 @@ const NOT_FILLABLE_INPUT_TYPES = new Set([
   'image',
   'hidden',
 ]);
-/** The preload's `rectFor` rounds each component of the client rect. */
 function roundedBounds(bounds: BrowserRectangle): BrowserRectangle {
   return {
     x: Math.round(bounds.x),
@@ -80,7 +75,6 @@ const DISABLED_ATTRIBUTE_TAGS = new Set([
   'optgroup',
   'option',
 ]);
-/** Projects a frozen model into the preload-compatible input snapshot DTO. */
 export function projectInputSnapshot(
   model: BrowserPageModel,
   request: BrowserInputSnapshotRequest,
@@ -139,19 +133,11 @@ export function projectInputSnapshot(
   };
 }
 
-/** Projects the model's exact node identity into a safe element inspection. */
 export async function projectInspect(
   model: BrowserPageModel,
   identity: NodeIdentity,
   deps: {
-    /** Host opts in only after C3 password history succeeded for this document. */
     allowSensitiveEnrichment?: boolean;
-    /**
-     * The preload's inspection of the live element. `secretControls` are the
-     * controls in its subtree the model classified as secret: the preload
-     * keeps them redacted even if the page dropped their secret marker after
-     * the capture.
-     */
     enrich(
       identity: NodeIdentity,
       secretControls: NodeIdentity[],
@@ -184,8 +170,6 @@ export async function projectInspect(
     canEnrich && secretControls !== undefined
       ? await deps.enrich(identity, secretControls)
       : null;
-  // The preload judges uniqueness in the main document's light DOM only; on
-  // a page with shadow roots or frames its candidates are checked as well.
   const singleScope = isSingleScopeModel(model);
   const locatorCandidates = !enriched
     ? candidates
@@ -198,9 +182,7 @@ export async function projectInspect(
     enriched && singleScope ? enriched.preferredLocator : locatorCandidates[0];
 
   const secret = node.secret || node.insideSecretSelect;
-  // Inspect withholds at least what a snapshot row does.
   const redacted = hasRedactedAttributes(node);
-  // A control whose live value the snapshot could not see is withheld too.
   const withheld = secret || node.valueUnknown === true;
   const control = ['input', 'textarea', 'select'].includes(
     node.tagName.toLowerCase(),
@@ -229,8 +211,6 @@ export async function projectInspect(
     ...(secret || (control && withheld) ? { valueRedacted: true } : {}),
     attributes: { ...node.attributes },
     bounds: roundedBounds(node.bounds),
-    // Where the element is, only when there is something to say (E1): its
-    // child frame, and that it is in a shadow root.
     ...whereItIs(model, node),
     ...(preferredLocator === undefined ? {} : { preferredLocator }),
     locatorCandidates,
@@ -241,12 +221,6 @@ export async function projectInspect(
   };
 }
 
-/**
- * A child frame's `frameRef` and `inShadowRoot: true`, each only when it
- * applies: the top document's light DOM, where the preload saw everything,
- * says nothing (E1). The snapshot's frame coverage lists every frame, the
- * top document included, so a locator can still be scoped to it.
- */
 function whereItIs(
   model: BrowserPageModel,
   node: PageModelNode,
@@ -314,7 +288,6 @@ interface SnapshotWalkTask {
   inheritedContentEditable?: boolean;
 }
 
-/** Computes row-wide tree facts once, instead of rescanning each control subtree. */
 function snapshotRowMetadata(model: BrowserPageModel): SnapshotRowMetadata {
   const options = new Map<PageModelNode, PageModelNode[]>();
   const secretOptionContainers = new Set<PageModelNode>();
@@ -425,10 +398,6 @@ function isSecretOptionNode(node: PageModelNode): boolean {
   return isOptionNode(node) && (node.secret || node.insideSecretSelect);
 }
 
-/**
- * A node whose attributes are all redacted: an option of a secret list, or
- * anything else inside a secret element. Nothing is read from them.
- */
 function hasRedactedAttributes(node: PageModelNode): boolean {
   return isSecretOptionNode(node) || node.insideSecretSelect;
 }
@@ -709,23 +678,16 @@ function projectOption(
   const rawLabel =
     attributeForNode(option, 'label') ?? compactText(option.text);
   const label = compactText(rawLabel, 240);
-  // A native option without a value attribute has its text as its value,
-  // as HTMLOptionElement.value does; its label may differ. A value from an
-  // attribute is given exactly, since select_option matches it exactly.
   const attributeValue =
     tag === 'option'
       ? attributeForNode(option, 'value')
       : (attributeForNode(option, 'data-value') ??
         attributeForNode(option, 'value'));
   const fromText = attributeValue === undefined;
-  // A native option's own value keeps the whitespace the browser keeps; the
-  // model's text is collapsed for display.
   const nativeTextValue =
     fromText && tag === 'option' ? option.optionValue : undefined;
   const fullValue =
     attributeValue ?? nativeTextValue ?? compactText(option.text, 240);
-  // The model keeps only the start of a long text, so a value taken from it
-  // may be cut short too.
   const valueTruncated =
     fullValue.length > 240 ||
     (fromText &&
@@ -831,7 +793,6 @@ function safeInspectionCandidates(
   );
 }
 
-/** Most secret controls handed to the preload with one inspection. */
 export const MAX_ENRICHMENT_SECRET_CONTROLS = 200;
 
 function isFormControl(node: PageModelNode): boolean {
@@ -839,14 +800,6 @@ function isFormControl(node: PageModelNode): boolean {
   return tagName === 'input' || tagName === 'textarea' || tagName === 'select';
 }
 
-/**
- * The form controls the model classified as secret that decide how a node is
- * redacted: those in its light subtree, itself included, and any that
- * enclose it, since an option's secrecy is its select's. A secret select
- * stands for its options. Undefined above the cap, or when a secret element
- * that is not a form control is in the subtree or encloses it: the caller
- * then uses the model-built output.
- */
 function secretControlsAround(
   model: BrowserPageModel,
   node: PageModelNode,
@@ -882,12 +835,6 @@ function secretControlsAround(
   return controls;
 }
 
-/**
- * A secret element whose secret is its content, not a control's value: an
- * ARIA list or combobox, or an editing host. The preload redacts controls
- * only, so the node, and any node inside or around it, is built from the
- * model.
- */
 function hasSecretContent(node: PageModelNode): boolean {
   if (!node.secret || node.tagName.toLowerCase() === 'select') return false;
   const role = roleFor(node);

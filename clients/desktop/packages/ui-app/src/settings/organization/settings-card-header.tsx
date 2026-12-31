@@ -4,11 +4,6 @@ import type { JSX, ReactNode } from 'react';
 import { Heading } from '@canopy/ui-shared/components';
 import { SETTINGS_CARD_SUBTITLE_CLASS } from '@canopy/ui-shared/components/settings/SettingsCard';
 
-/**
- * A settings card's heading and subtitle with an optional status at the trailing
- * edge. The loaded card and its route skeleton both draw it, so they stand
- * the same height.
- */
 export function SettingsCardHeader({
   title,
   subtitle,

@@ -1,6 +1,7 @@
 import {
   presentedMessages,
   presentedQueueMessages,
+  runningCanonicalTurn,
   withStartingTurnTimer,
 } from '@/stores/chat/optimistic-presentation';
 import {
@@ -8,7 +9,11 @@ import {
   isProvisionalFirstSendAdmissionPending,
 } from '@/stores/chat/provisional-first-send';
 import type { ProvisionalFirstSendFailure } from '@/stores/chat/types';
-import { getLockedHarness, getLockedProvider } from '@/lib/chatProviderLock';
+import {
+  getLockedLeftoverHarness,
+  getLockedProvider,
+  getPickerLockedHarness,
+} from '@/lib/chatProviderLock';
 import type {
   ChatMessage,
   ChatTab,
@@ -49,10 +54,6 @@ import {
   type InterruptedTurnResumePromptKind,
 } from '@/stores/chat/interrupted-turn-resume';
 
-// ---------------------------------------------------------------------------
-// Display types — tool_use blocks can carry an inlined result
-// ---------------------------------------------------------------------------
-
 export type {
   ToolResult,
   DisplayBlock,
@@ -60,20 +61,19 @@ export type {
 } from '@canopy/desktop-shared/types/message-display';
 
 export interface ActiveTranscriptView {
+  pendingUserMessages?: ChatTab['pendingUserMessages'];
   transcript?: ChatTab['transcript'];
   transcriptLoaded?: boolean;
   transcriptWindow?: ChatTab['transcriptWindow'];
   id: string;
   messages: ChatMessage[];
   pendingTurnTimerId?: string;
-  /** User message whose turn shows the pending "Starting…" status. */
   startingTurnUserMessageId?: string;
   startingTurnPresentationKey?: string;
   queuedMessages: QueuedChatMessage[];
   agentUsage?: Record<string, AgentUsage>;
   turnDiffs?: Record<string, TurnDiffData>;
   memoryByMessageId?: ChatTab['memoryByMessageId'];
-  /** Index of the queued message currently being edited inline, if any. */
   editingQueuedMessageIndex?: number;
   editingQueuedMessageFocusAllowed?: boolean;
   pendingQueuedMessageEditId?: string;
@@ -81,13 +81,7 @@ export interface ActiveTranscriptView {
 
 export interface ActiveComposerView {
   claudeConnectorAvailability?: ChatTab['claudeConnectorAvailability'];
-  /** Keep drafting while the first send awaits preparation or acknowledgement. */
   firstSendPreparing?: boolean;
-  /**
-   * A Home first send whose model was refused (CAN-5021): its recovery notice
-   * renders in the composer's notice stack, and an explicit replacement
-   * captures the failure the person saw before awaiting.
-   */
   failedFirstSend?: Pick<
     ProvisionalFirstSendFailure,
     'failureId' | 'message'
@@ -97,17 +91,14 @@ export interface ActiveComposerView {
   queuedHookPlaceholder?: boolean;
   executionHarness?: ChatTab['executionHarness'];
   executionHarnessExplicitlyChosen?: boolean;
-  /** The harness a cloud chat runs on, which its picker holds it to (CAN-6761). */
   capturedHarness?: ChatTab['capturedHarness'];
   id: string;
   title: string;
   status: ChatTab['status'];
   error: ChatTab['error'];
   readOnly?: boolean;
-  /** Where an imported chat came from; its read-only notice names it. */
   importedFrom?: ChatTab['importedFrom'];
   planMode: boolean;
-  /** Effective tool-approval mode for this tab's `ApprovalModePicker`. Undefined until the tab-creation/send-time default resolution lands. */
   approvalMode?: ApprovalMode;
   proposalMode: 'optional' | 'required';
   thinkingLevel: ThinkingLevel;
@@ -116,58 +107,32 @@ export interface ActiveComposerView {
   providerType?: AgentProviderType;
   pendingPlanExit?: ChatTab['pendingPlanExit'];
   pendingPlanExitRequestId?: ChatTab['pendingPlanExitRequestId'];
-  /**
-   * Set while a completed turn produced no visible output (CAN-2307) — the id
-   * of the turn's user message. Absent means the turn is fine or has already
-   * reconciled.
-   *
-   * Flat, not an object, on purpose: this projection is read through
-   * `useShallow`, and a nested object rebuilt on every render never compares
-   * equal, which re-renders the composer until React gives up (#185).
-   */
   emptyCompletionTurnUserMessageId?: string;
-  /** See `EmptyCompletionRecoveryView.repeatsToolActivity`. */
   emptyCompletionRepeatsToolActivity?: boolean;
-  /** See `EmptyCompletionRecoveryView.canRetryPrompt`. */
   emptyCompletionCanRetryPrompt?: boolean;
-  /**
-   * User-message id of a stopped turn that can be resumed (CAN-3137). Absent
-   * when there is no offer or it has gone stale. Flat for the same `useShallow`
-   * reason as `emptyCompletionTurnUserMessageId`.
-   */
   stoppedTurnResumeUserMessageId?: string;
-  /** Actionable failure text from the last resume attempt. */
   stoppedTurnResumeError?: string;
-  /**
-   * User-message id of the latest turn an app close interrupted that can be
-   * resumed in place (CAN-5177). Flat for the same `useShallow` reason.
-   */
   interruptedTurnResumeUserMessageId?: string;
-  /** What that resume sends; absent when the history cannot tell. */
   interruptedTurnResumePromptKind?: InterruptedTurnResumePromptKind;
+  interruptedTurnResumesAutomaticMessage?: boolean;
   staleSessionDetected?: StaleSessionInfo;
   pluginSelections?: ChatTabPluginSelections;
-  /** Mirror of `ChatTab.disabledGlobalPluginSelections`. */
   disabledGlobalPluginSelections?: PluginSelectionTombstones;
-  /** Mirror of `ChatTab.inheritedPluginDefaultsVersion`. */
   inheritedPluginDefaultsVersion?: number;
   deferredToolsAllowed?: boolean;
   usage?: ChatTabUsage;
   trackedPlanId?: string;
-  /** What a paired chat's card checks before offering Approve (CAN-8569). */
   trackedPlanSource?: ChatTab['trackedPlanSource'];
   trackedPlanReviewStatus?: ChatTab['trackedPlanReviewStatus'];
-  /** Mirror of `ChatTab.latestRevisionNumber`, for the revised plan heading. */
   latestRevisionNumber?: number;
   discovery?: WorktreeDiscovery;
-  lastEventAt?: number;
-  /** True while the transcript shows a tool/command that has not completed. */
   hasActiveAgentStep?: boolean;
   lockedProvider?: AgentProviderType;
-  /** Number of queued turns, projected without exposing the queue payload. */
   queuedMessageCount?: number;
-  /** A transient queue hold, projected without exposing prompt content. */
   queuedCreditHeld?: boolean;
+  queuedHeldUntilRetry?: boolean;
+  queuedMemoryHeldCount?: number;
+  queuedMemoryHeldOldestIndex?: number;
   lockedHarness?:
     | 'claude'
     | 'codex'
@@ -175,86 +140,47 @@ export interface ActiveComposerView {
     | 'copilot'
     | 'antigravity'
     | 'opencode';
-  /** Selected repo for multi-repo workspace cwd resolution. */
+  leftoverHarness?: ActiveComposerView['lockedHarness'];
   selectedRepoId?: string;
-  /**
-   * Chat-interface mode (`'canopy'` native vs `'claude-code'` terminal).
-   * Used to gate native-only affordances (scheduled send, usage-limit resume).
-   */
   interfaceMode?: ChatInterfaceMode;
-  /** Latest detected provider usage-limit banner metadata (banner-only). */
   llmProviderUsageLimitBanner?: LlmProviderUsageLimitBannerState;
-  /** `dismissKey` of the usage-limit banner the user last dismissed for this tab. */
   dismissedLlmProviderUsageLimitBannerKey?: string;
-  /**
-   * Persisted marked-402 metadata, replayed into the target-keyed banner store
-   * so the recovery banner survives a reload (CAN-2413).
-   */
   aiCreditsNoBillingSource?: AiCreditsNoBillingSourceState;
-  /**
-   * While `aiCreditsNoBillingSource` is pending: the latest refusal in the
-   * trailing turn came after tool use, so the turn stopped partway
-   * (CAN-8894). Same rule as that refusal's transcript stop line.
-   */
   aiCreditsRefusalInterrupted?: boolean;
-  /** Per-tab AI Credits fallback routing decision (CAN-838), when active. */
   aiCreditsRouting?: AiCreditsRoutingState;
-  /** Mirror of `ChatTab.accountProxyRouted`. */
   accountProxyRouted?: boolean;
-  /**
-   * Per-chat override forcing native subscription billing for this chat, even
-   * when a global AI Credits routing mode is on. Set by the model selector's
-   * billing toggle; mirror of `ChatTab.subscriptionBillingOverride`.
-   */
   subscriptionBillingOverride?: boolean;
-  /**
-   * Synthetic revert-summary attachment path the next send must prepend. Mirror
-   * of `ChatTab.pendingRevertAttachmentPath`; surfaced so a scheduled send can
-   * capture (and then clear) it exactly like a normal send.
-   */
   pendingRevertAttachmentPath?: string;
-  /** Staged one-time scheduled-send selection for this tab's composer. */
   scheduledSendDraft?: { runAt: string };
-  /**
-   * True once the chat has at least one persisted message. The DirectoryPicker
-   * locks on this because the agent SDK binds cwd at session creation.
-   */
   hasStartedSession: boolean;
-  /**
-   * Mirror of `ChatTab.modelSelectionMode`. Absent is manual, so an older
-   * persisted tab and a chat that never opted in behave identically.
-   */
   modelSelectionMode?: 'auto';
-  /**
-   * Locally-persisted team/organization shared-run metadata. Drives the
-   * persistent "Shared" indicator and the
-   * manage popover. Mirror of `ChatTab.sharedRun`.
-   */
   sharedRun?: ChatTab['sharedRun'];
-  /**
-   * True when the session is not in a shareable, idle state — streaming, a
-   * pending plan-exit approval, or real queued turns (a lone queued hook
-   * placeholder does not count). Mirrors ChatTabBar's session-menu busy guard
-   * so the composer's share control disables sharing under the same conditions
-   * as the other surfaces.
-   */
   shareSessionBusy: boolean;
 }
 
 interface ActiveComposerProjectionOptions {
-  /** Canonical main-owned activity timestamp for revisioned live chats. */
-  lastActivityAt?: number;
-  /** Only composer surfaces need the current-turn active-tool derivation. */
   includeActiveAgentStep?: boolean;
 }
 
-/**
- * The chat's transcript as the list renders it. `runtime` is the chat's
- * canonical runtime: a turn it reports `starting` (one main holds for its
- * worktree's setup, or a Portal or agent send) shows the starting status
- * even when this renderer minted no provisional send for it. A provisional
- * send for the same message id is the same turn and keeps its presentation.
- */
+function queuedMemoryHeldProjection(
+  rows: readonly QueuedChatMessage[],
+): Pick<
+  ActiveComposerView,
+  'queuedMemoryHeldCount' | 'queuedMemoryHeldOldestIndex'
+> {
+  const oldestIndex = rows.findIndex((row) => row.waitingReason === 'memory');
+  const oldest = rows[oldestIndex];
+  if (oldest === undefined) return {};
+  const count = rows.filter((row) => row.waitingReason === 'memory').length;
+  if (oldest.forceLocked ?? oldest.editLocked) {
+    return { queuedMemoryHeldCount: count };
+  }
+  return {
+    queuedMemoryHeldCount: count,
+    queuedMemoryHeldOldestIndex: oldestIndex,
+  };
+}
+
 export function toActiveTranscriptView(
   tab: ChatTab,
   runtime?: Pick<ChatRuntimeState, 'status' | 'activeTurn'>,
@@ -262,15 +188,15 @@ export function toActiveTranscriptView(
   const provisionalStartingId = tab.provisionalFirstSend
     ? startingTurnUserMessageId(tab)
     : undefined;
-  const canonicalStarting =
-    provisionalStartingId === undefined &&
-    tab.status !== 'error' &&
-    runtime?.status === 'starting'
-      ? runtime.activeTurn
+  const canonicalRunning =
+    provisionalStartingId === undefined && tab.status !== 'error'
+      ? runningCanonicalTurn(tab, runtime)
       : undefined;
+  const canonicalStarting =
+    runtime?.status === 'starting' ? canonicalRunning : undefined;
   const presented = presentedMessages(tab);
-  const messages = canonicalStarting
-    ? withStartingTurnTimer(presented, canonicalStarting)
+  const messages = canonicalRunning
+    ? withStartingTurnTimer(presented, canonicalRunning)
     : presented;
   const canonicalStartingId =
     canonicalStarting &&
@@ -283,6 +209,7 @@ export function toActiveTranscriptView(
     transcriptWindow: tab.transcriptWindow,
     id: tab.id,
     messages,
+    pendingUserMessages: tab.pendingUserMessages,
     pendingTurnTimerId:
       tab.status !== 'error' ? tab.pendingTurn?.timerMessage.id : undefined,
     ...(canonicalStartingId
@@ -310,18 +237,39 @@ export function toActiveTranscriptView(
   };
 }
 
+export interface ChatShareState {
+  title: string;
+  hasMessages: boolean;
+  busy: boolean;
+  sharedRun: ChatTab['sharedRun'];
+}
+
+export function toChatShareState(tab: ChatTab): ChatShareState {
+  return {
+    title: tab.title,
+    hasMessages: tab.messages.length > 0,
+    busy:
+      tab.status === 'streaming' ||
+      tab.pendingPlanExit != null ||
+      (tab.queuedMessages.length > 0 &&
+        !(
+          tab.kind !== 'file' &&
+          tab.queuedHookPlaceholder === true &&
+          tab.messages.length === 0 &&
+          tab.queuedMessages.length === 1
+        )),
+    sharedRun: tab.sharedRun,
+  };
+}
+
 export function toActiveComposerView(
   tab: ChatTab,
   options: ActiveComposerProjectionOptions = {},
 ): ActiveComposerView {
   const lockedProvider = getLockedProvider(tab);
-  const lockedHarness = getLockedHarness(tab);
-  const lastEventAt =
-    tab.lastEventAt === undefined
-      ? options.lastActivityAt
-      : options.lastActivityAt === undefined
-        ? tab.lastEventAt
-        : Math.max(tab.lastEventAt, options.lastActivityAt);
+  const lockedHarness = getPickerLockedHarness(tab);
+  const leftoverHarness = getLockedLeftoverHarness(tab);
+  const shareState = toChatShareState(tab);
 
   const emptyCompletionRecovery = computeEmptyCompletionRecoveryView(
     tab.emptyCompletionRecovery,
@@ -336,7 +284,7 @@ export function toActiveComposerView(
     ...(tab.queuedHookPlaceholder === true
       ? { queuedHookPlaceholder: true }
       : {}),
-    title: tab.title,
+    title: shareState.title,
     firstSendPreparing:
       tab.provisionalFirstSend?.phase !== 'failed' &&
       isProvisionalFirstSendAdmissionPending(tab),
@@ -397,6 +345,9 @@ export function toActiveComposerView(
                   interruptedTurnResume.promptKind,
               }
             : {}),
+          ...(interruptedTurnResume.resumesAutomaticMessage
+            ? { interruptedTurnResumesAutomaticMessage: true }
+            : {}),
         }
       : {}),
     ...(tab.staleSessionDetected
@@ -424,7 +375,6 @@ export function toActiveComposerView(
       ? { latestRevisionNumber: tab.latestRevisionNumber }
       : {}),
     ...(tab.discovery ? { discovery: tab.discovery } : {}),
-    ...(lastEventAt !== undefined ? { lastEventAt } : {}),
     hasActiveAgentStep:
       options.includeActiveAgentStep === true &&
       tab.status === 'streaming' &&
@@ -434,7 +384,12 @@ export function toActiveComposerView(
     queuedCreditHeld: presentedQueueMessages(tab).some(
       (row) => row.retryBlockedReason === 'insufficient_credits',
     ),
+    ...(presentedQueueMessages(tab).some((row) => row.heldUntilRetry)
+      ? { queuedHeldUntilRetry: true }
+      : {}),
+    ...queuedMemoryHeldProjection(presentedQueueMessages(tab)),
     ...(lockedHarness ? { lockedHarness } : {}),
+    ...(leftoverHarness ? { leftoverHarness } : {}),
     ...(tab.selectedRepoId ? { selectedRepoId: tab.selectedRepoId } : {}),
     ...(tab.interfaceMode ? { interfaceMode: tab.interfaceMode } : {}),
     ...(tab.llmProviderUsageLimitBanner
@@ -449,7 +404,6 @@ export function toActiveComposerView(
     ...(tab.aiCreditsNoBillingSource
       ? {
           aiCreditsNoBillingSource: tab.aiCreditsNoBillingSource,
-          // Read only while the refusal is pending: the trailing turn only.
           ...(latestCreditRefusalInterrupted(tab.messages)
             ? { aiCreditsRefusalInterrupted: true }
             : {}),
@@ -468,24 +422,12 @@ export function toActiveComposerView(
     ...(tab.scheduledSendDraft
       ? { scheduledSendDraft: tab.scheduledSendDraft }
       : {}),
-    hasStartedSession: tab.messages.length > 0,
+    hasStartedSession: shareState.hasMessages,
     ...(tab.modelSelectionMode === 'auto'
       ? { modelSelectionMode: 'auto' as const }
       : {}),
-    ...(tab.sharedRun ? { sharedRun: tab.sharedRun } : {}),
-    // Parity with ChatTabBar's `isChatTabBusy`. A lone queued hook placeholder
-    // (no real messages yet, exactly one queued placeholder entry) is an
-    // internal artifact and does not make the session "busy" for sharing.
-    shareSessionBusy:
-      tab.status === 'streaming' ||
-      tab.pendingPlanExit != null ||
-      (tab.queuedMessages.length > 0 &&
-        !(
-          tab.kind !== 'file' &&
-          tab.queuedHookPlaceholder === true &&
-          tab.messages.length === 0 &&
-          tab.queuedMessages.length === 1
-        )),
+    ...(shareState.sharedRun ? { sharedRun: shareState.sharedRun } : {}),
+    shareSessionBusy: shareState.busy,
   };
 }
 

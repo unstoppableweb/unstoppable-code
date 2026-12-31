@@ -91,22 +91,9 @@ import { canTransferChatSession } from '@/lib/session-transfer-eligibility';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 
 interface ChatTabBarProps {
-  /**
-   * Optional scope override. When provided, the tab bar renders and mutates
-   * tabs for this `(projectId, worktreeId)` instead of the globally selected
-   * worktree. Used by the Plan Explore modal to host a plan-scoped chat without
-   * changing the global selection. When omitted, behavior is unchanged.
-   */
   scope?: { projectId: string; worktreeId: string };
-  /**
-   * Whether the bar background acts as an Electron window-drag region. True
-   * for the title-bar-adjacent worktree chat; pass false for embedded surfaces
-   * (e.g. the pipeline-editor drawer) so the strip is not a window-drag handle.
-   */
   dragRegion?: boolean;
-  /** Fit the bar into an existing panel group title row. */
   panelTitle?: boolean;
-  /** Override the bar's root `data-testid` (defaults to `chat-tab-bar`). */
   dataTestId?: string;
 }
 
@@ -125,7 +112,6 @@ function scrollTabIntoView(container: HTMLDivElement, tab: Element): void {
   }
 }
 
-/** A chat's own background tasks (D11): its delegations and live provider tasks. */
 function chatBackgroundTasks(
   delegations: DelegationActivityState,
   liveTasks: LiveBackgroundTaskState['byChat'],
@@ -142,10 +128,8 @@ function chatBackgroundTasks(
   );
 }
 
-/** Hovering a pinned tab names it after this long. */
 const PINNED_TAB_HOVER_DELAY_MS = 180;
 
-/** The tab itself: the hover card's wrapper has no box (`contents`). */
 function tabInsideTrigger(trigger: HTMLElement): Element | null {
   return trigger.querySelector('[role="tab"]');
 }
@@ -161,8 +145,6 @@ export const ChatTabBar = memo(function ChatTabBar({
     if (!sel) return '';
     return `${sel.projectId}/${sel.worktreeId}`;
   });
-  // The strip projection: it keeps its identity while only transcript state
-  // (streamed content) changes, so a streaming reply does not re-render it.
   const tabs = useChatTabStrip(worktreeKey === '' ? null : worktreeKey);
   const scopePhase = useChatStore(
     (state) => state.chatStateSync[worktreeKey]?.phase,
@@ -204,9 +186,6 @@ export const ChatTabBar = memo(function ChatTabBar({
     })),
   );
 
-  // Bind every tab mutation to `scope` when present so the modal-hosted tab bar
-  // operates on the plan-explore worktree, not the global selection. Without
-  // `scope`, these are exact passthroughs and behavior is unchanged.
   const switchTab = useCallback(
     (tabId: string): void => switchTabAction(tabId, scope),
     [switchTabAction, scope],
@@ -224,9 +203,9 @@ export const ChatTabBar = memo(function ChatTabBar({
         target &&
         useChatStore
           .getState()
-          .worktreeChats[
-            `${target.projectId}/${target.worktreeId}`
-          ]?.tabs.find(({ id }) => id === tabId);
+          .worktreeChats[`${target.projectId}/${target.worktreeId}`]?.tabs.find(
+            ({ id }) => id === tabId,
+          );
       const close = (): void => closeTabAction(tabId, target ?? undefined);
       if (
         target &&
@@ -262,8 +241,6 @@ export const ChatTabBar = memo(function ChatTabBar({
               null,
         )
         .map((tab) => tab.id);
-      // After a check, close only the chats it covered (and the file tabs):
-      // a chat that was busy then was never checked, so it stays open.
       const checkedIds = targetIds.filter(
         (id) =>
           chatIds.includes(id) ||
@@ -275,9 +252,6 @@ export const ChatTabBar = memo(function ChatTabBar({
           closeTabsAction(checkedIds, target),
         )
       ) {
-        // The busy chats are refused now, while they are still busy, so
-        // the store says why they stay open; they are never closed later
-        // without their own check.
         const busyIds = targetIds.filter((id) => !checkedIds.includes(id));
         if (busyIds.length > 0) closeTabsAction(busyIds, target);
         return;
@@ -301,12 +275,7 @@ export const ChatTabBar = memo(function ChatTabBar({
     [setTabPinnedAction, scope],
   );
 
-  // Effective (projectId, worktreeId) the bar operates on. `scope` wins for the
-  // modal-hosted tab bar; otherwise the globally selected worktree.
   const effectiveScope = scope ?? selectedWorktree ?? null;
-  // Managed delegates keep a chat working (spinner); delegates and provider
-  // background agents/workflows keep it open (disabled ×). Never read from
-  // `tab.status` for background work.
   const delegationState = useDelegationActivityStore((state) => state);
   const liveTaskByChat = useLiveBackgroundTaskStore((state) => state.byChat);
   const share = useShareRunAction(
@@ -318,20 +287,12 @@ export const ChatTabBar = memo(function ChatTabBar({
     effectiveScope?.worktreeId ?? null,
   );
 
-  // The store's own tabs array while it is empty. The strip projection keeps a
-  // constant empty value, so this restores the retry below on each commit that
-  // replaces an empty scope's tabs (for example after a failed starter-tab
-  // creation), without re-rendering on streamed content once tabs exist.
   const emptyTabsRevision = useWorktreeChatRenderState(
     worktreeKey === '' ? null : worktreeKey,
     (chatState) =>
       chatState && chatState.tabs.length === 0 ? chatState.tabs : null,
   );
 
-  // Self-heal: a selected worktree must always surface at least one chat tab.
-  // If a hydration attempt failed (or never ran) before populating this
-  // worktree's store entry, re-request it. loadTabs/loadTabsForTarget dedupe
-  // in-flight and already-hydrated keys, so this is a no-op in steady state.
   useEffect(() => {
     if (!worktreeKey || tabs.length > 0) {
       return;
@@ -344,10 +305,6 @@ export const ChatTabBar = memo(function ChatTabBar({
     }
   }, [worktreeKey, tabs, scope, emptyTabsRevision]);
 
-  // Subscribe to the shared file-session controller revision so a file tab's
-  // pill re-renders when its shared buffer flips between clean and dirty, then
-  // derive the dirty ids by filtering the current file tabs through the
-  // controller's shared dirty state.
   const controllerRevision = useDesktopFileSessionRevision();
   const dirtyTabIdSet = useMemo(() => {
     const ids = new Set<string>();
@@ -357,7 +314,6 @@ export const ChatTabBar = memo(function ChatTabBar({
       }
     }
     return ids;
-    // `controllerRevision` bumps on any shared-session/registration change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tabs, controllerRevision]);
 
@@ -365,11 +321,6 @@ export const ChatTabBar = memo(function ChatTabBar({
   const tabListRef = useRef<HTMLDivElement>(null);
   const activeTabRef = useRef<HTMLDivElement>(null);
 
-  // Pinned tabs render in a left-anchored container that may grow until it
-  // hits 40% of the bar's width, after which it gains its own horizontal
-  // scroll. Unpinned tabs always own the remaining space. Pre-splitting here
-  // keeps the render below readable and lets us compute section-aware drag
-  // indicators in one place.
   const pinnedTabs = useMemo(
     (): ChatTabStripTab[] => tabs.filter((t) => t.pinned === true),
     [tabs],
@@ -423,14 +374,11 @@ export const ChatTabBar = memo(function ChatTabBar({
     if (!anchor || tabId === undefined) return;
     pendingPinFocus.current = null;
     anchor.focus({ preventScroll: true });
-    // Keep the invoking tab focused while the close can still fail.
     pendingCloseFocus.current = ids.includes(tabId)
       ? {
           anchor,
           focusOwner: anchor,
           tabId,
-          // A bulk close can leave requested tabs open. Choose among the
-          // rendered survivors after the command settles.
           neighborIds: elements
             .slice(index + 1)
             .concat(elements.slice(0, index).reverse())
@@ -498,9 +446,6 @@ export const ChatTabBar = memo(function ChatTabBar({
     elements[next]?.focus();
   };
 
-  // A null target means the end of the dragged tab's section, and undefined
-  // means no target. Keep the anchor and side for dispatch, even when the
-  // current visual indicator is a no-op.
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<
     ChatTabDropTarget | null | undefined
@@ -521,10 +466,6 @@ export const ChatTabBar = memo(function ChatTabBar({
     }
   }
 
-  // Worktree root path for the bar's scope, resolved once per scope so file-tab
-  // hover tooltips can show a path relative to the workspace root (falling back
-  // to the absolute path for files outside it). `undefined` until resolved or
-  // when there is no scope.
   const [worktreeRootPath, setWorktreeRootPath] = useState<string | undefined>(
     undefined,
   );
@@ -532,7 +473,6 @@ export const ChatTabBar = memo(function ChatTabBar({
   const scopeWorktreeId = effectiveScope?.worktreeId;
   useEffect(() => {
     setWorktreeRootPath(undefined);
-    // A cloud scope has no worktree path on this computer (CAN-6395).
     if (
       !scopeProjectId ||
       !scopeWorktreeId ||
@@ -589,8 +529,6 @@ export const ChatTabBar = memo(function ChatTabBar({
   const chatTabRename = useChatTabRename();
   const readOnlyWorkspace = useWorkspaceIsReadOnly();
 
-  // Visible "session actions" kebab for the active chat tab, giving worktree
-  // chat the same discoverable share affordance as cowork.
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   const sessionMenuButtonRef = useRef<HTMLButtonElement>(null);
 
@@ -611,7 +549,6 @@ export const ChatTabBar = memo(function ChatTabBar({
       setDraggingId(tabId);
       setDropTarget(undefined);
       e.dataTransfer.effectAllowed = 'move';
-      // Some browsers require data on the transfer object for drag to start.
       e.dataTransfer.setData('text/plain', tabId);
     },
     [scopeCommandsBlocked],
@@ -668,11 +605,6 @@ export const ChatTabBar = memo(function ChatTabBar({
     [draggingId, dropTarget, handleDragEnd, reorderTabs, scopeCommandsBlocked],
   );
 
-  // Translate vertical wheel deltas into horizontal scrolling on either
-  // tab strip so a regular mouse wheel can pan its tabs. React's synthetic
-  // `onWheel` is passive, so the listener is attached manually with
-  // `{ passive: false }` to allow `preventDefault`. Both strips share the
-  // same handler logic.
   useEffect(() => {
     const targets: HTMLDivElement[] = [];
     if (pinnedListRef.current) targets.push(pinnedListRef.current);
@@ -787,7 +719,6 @@ export const ChatTabBar = memo(function ChatTabBar({
       }
     }
     const revealTab = (): void => {
-      // Keyboard navigation can focus a tab independently of selection.
       if (panelTitle) {
         for (const container of [pinnedList, tabList]) {
           const focusedTab = container?.ownerDocument.activeElement;
@@ -832,10 +763,6 @@ export const ChatTabBar = memo(function ChatTabBar({
     const isPinned = tab.pinned === true;
     const isFileTabDirty = isFileTab && dirtyTabIdSet.has(tab.id);
     const isDragging = draggingId === tab.id;
-    // Drop indicators only show within the dragged tab's own section.
-    // Cross-section drops are clamped in the store; suppressing the
-    // visual indicator on opposite-section tabs avoids the misleading
-    // "your drop will land here" hint that wouldn't be honored.
     const sameSection = draggingId === null || draggedIsPinned === isPinned;
     const isLastInSection = isPinned
       ? tab.id === pinnedTabs[pinnedTabs.length - 1]?.id
@@ -858,8 +785,6 @@ export const ChatTabBar = memo(function ChatTabBar({
       !isFileTab &&
       (!!tab.pendingPlanExit ||
         Object.values(pendingPlanExits).some((pe) => pe.chatId === tab.id));
-    // The sidebar row only says the worktree needs input; this marks WHICH
-    // chat, so landing here does not start a hunt through the tab strip.
     const awaitingToolApproval =
       !isFileTab &&
       Object.values(pendingApprovals).some(
@@ -868,8 +793,6 @@ export const ChatTabBar = memo(function ChatTabBar({
     const provider = isFileTab
       ? undefined
       : resolveChatTabProvider(tab, defaultWorktreeModel);
-    // Working: its own turn streams. Delegates and provider tasks alone are
-    // background work, drawn with the quiet spinner (turn-state D15).
     const isWorking = !isFileTab && tab.status === 'streaming';
     const backgroundTasks = isFileTab
       ? 0
@@ -893,14 +816,7 @@ export const ChatTabBar = memo(function ChatTabBar({
       <FileTypeIcon filename={tab.title} size="sm" className="shrink-0" />
     ) : isWorking && !awaitingApproval && !awaitingToolApproval ? (
       <ThinkingSpinner
-        // Matches the 12px provider/plan glyphs it alternates with, so the tab
-        // neither reads narrower nor nudges its label while a turn runs.
         sizePx={12}
-        // The accent, not the run-state info blue: the sidebar's WorktreeRow
-        // paints its running spinner with the accent, and both mean the same
-        // thing ("agent working here"), so the tab follows the theme's accent
-        // instead of introducing a second hue for one signal. Unread keeps its
-        // own colour — that is a different signal, shared with the unread dot.
         tone={tab.unread ? 'unread' : 'accent'}
         className="shrink-0"
       />
@@ -965,9 +881,6 @@ export const ChatTabBar = memo(function ChatTabBar({
         tabIndex={panelTitle && tab.id !== tabStopId ? -1 : 0}
         closeButtonTabIndex={panelTitle ? -1 : undefined}
         busy={isWorking || backgroundTasks > 0}
-        // A busy chat cannot close. Delegates and provider background work
-        // are not visible from the tab, so their reason is spelled out on an
-        // always-visible disabled ×; a chat's own turn already shows its spinner.
         closeDisabled={scopeCommandsBlocked || closeBlocker !== null}
         closeDisabledReason={closeBlockedTooltip(closeBlocker)}
         unread={tab.kind === 'file' ? false : tab.unread}
@@ -1002,8 +915,6 @@ export const ChatTabBar = memo(function ChatTabBar({
       />
     );
     if (!isPinned) return <Fragment key={tab.id}>{chatTab}</Fragment>;
-    // A pinned tab shows only its icon, so hovering it names the tab: the
-    // status glyph and the full title (a file tab's path).
     const hoverLeading: ReactNode = isFileTab ? (
       <FileTypeIcon filename={tab.title} size="md" className="shrink-0" />
     ) : isWorking && !awaitingApproval && !awaitingToolApproval ? (
@@ -1048,7 +959,6 @@ export const ChatTabBar = memo(function ChatTabBar({
             </span>
           </span>
         }
-        // Hidden while the tab's context menu is open or the tab is dragged.
         suppressed={contextMenu?.tabId === tab.id || isDragging}
         openDelay={PINNED_TAB_HOVER_DELAY_MS}
         handoffMotion="slide"
@@ -1142,7 +1052,6 @@ export const ChatTabBar = memo(function ChatTabBar({
       <TitlebarIconButton
         ref={newTabButtonRef}
         data-testid="chat-tab-new"
-        // A tab row chrome control, like the archive control beside it.
         surface="panelChrome"
         icon={AppCatalogPlusIcon}
         onClick={() => createTab()}
@@ -1163,7 +1072,6 @@ export const ChatTabBar = memo(function ChatTabBar({
               <TitlebarIconButton
                 ref={sessionMenuButtonRef}
                 data-testid="chat-tab-session-menu"
-                // A tab row chrome control, like the `+` and archive beside it.
                 surface="panelChrome"
                 icon={AppCatalogMoreVerticalIcon}
                 onClick={() => setSessionMenuOpen((open) => !open)}
@@ -1172,8 +1080,6 @@ export const ChatTabBar = memo(function ChatTabBar({
                 aria-expanded={sessionMenuOpen}
                 holdHoverWhenExpanded
               />
-              {/* Unread shared-run comments (CAN-397): the menu hosts the
-                  Comments entry, so the dot advertises it without opening. */}
               {(activeTab.sharedRun?.unreadCommentCount ?? 0) > 0 && (
                 <Dot
                   tone="unread"
@@ -1221,8 +1127,6 @@ export const ChatTabBar = memo(function ChatTabBar({
           const tab = tabs.find((t) => t.id === contextMenu.tabId);
           if (!tab) return null;
           const isFileTab = tab.kind === 'file';
-          // The same busy predicate `closeTab` enforces (active turn,
-          // delegates, or provider background agents/workflows).
           const isChatTabBusy =
             effectiveScope !== null &&
             getChatTabCloseBlocker(
@@ -1232,9 +1136,6 @@ export const ChatTabBar = memo(function ChatTabBar({
               delegationState,
               { byChat: liveTaskByChat },
             ) !== null;
-          // Chrome-like semantics: bulk "Close *" actions never touch pinned
-          // tabs. Individual "Close" on the clicked tab itself still works
-          // regardless of its pinned state.
           const visibleIndex = tabIndexById.get(tab.id) ?? -1;
           const idsToTheLeft = visibleTabs
             .slice(0, visibleIndex)
@@ -1262,8 +1163,6 @@ export const ChatTabBar = memo(function ChatTabBar({
             }
             close();
           };
-          // Close rows sit in the last group, in the same ink as the
-          // sidebar menus' Archive and Delete.
           const closeTone: TabContextMenuItem['tone'] = 'default';
           const items: TabContextMenuItem[] = [
             {
@@ -1349,8 +1248,6 @@ export const ChatTabBar = memo(function ChatTabBar({
             effectiveScope &&
             canTransferChatSession(effectiveScope.projectId)
           ) {
-            // Chat tab: keep redacted sharing and importable snapshot export as
-            // distinct actions.
             const hasMessages = tab.hasMessages;
             const shareVisible = share.entryVisible(tab.sharedRun);
             if (shareVisible) {

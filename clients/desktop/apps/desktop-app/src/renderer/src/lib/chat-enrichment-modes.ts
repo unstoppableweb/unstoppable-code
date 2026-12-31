@@ -2,18 +2,28 @@ import { create } from 'zustand';
 import { setReferenceEnrichmentModes } from '@canopy/app-state';
 import {
   DEFAULT_GITHUB_CHAT_ENRICHMENT_MODE,
+  DEFAULT_ISSUE_TRACKER_CHAT_ENRICHMENT_MODE,
   DEFAULT_LINEAR_CHAT_ENRICHMENT_MODE,
 } from '@canopy/desktop-shared/constants/preferences';
 import type { PreferencesData } from '@canopy/desktop-shared/types';
-import type { ReferenceEnrichmentMode } from '@canopy/protocol/reference-previews';
+import {
+  isReferenceEnrichmentMode,
+  type ReferenceEnrichmentMode,
+  type ReferenceEnrichmentModes,
+} from '@canopy/protocol/reference-previews';
 import { subscribePreferencesUpdated } from './preferences-events';
 
-interface ChatEnrichmentModes {
-  readonly linear: ReferenceEnrichmentMode;
-  readonly github: ReferenceEnrichmentMode;
+interface ChatEnrichmentModes extends ReferenceEnrichmentModes {
+  readonly issueTrackers: Readonly<Record<string, ReferenceEnrichmentMode>>;
+  readonly otherIssueTrackers: ReferenceEnrichmentMode;
 }
 
-const OFF: ChatEnrichmentModes = { linear: 'off', github: 'off' };
+const OFF: ChatEnrichmentModes = {
+  linear: 'off',
+  github: 'off',
+  issueTrackers: {},
+  otherIssueTrackers: 'off',
+};
 export const useChatEnrichmentModes = create<ChatEnrichmentModes>(() => OFF);
 let initialization: Promise<void> | null = null;
 let revision = 0;
@@ -29,6 +39,27 @@ function normalizeMode(
     : fallback;
 }
 
+function issueTrackerModes(
+  saved: PreferencesData['issueTrackerChatEnrichmentModes'],
+): Readonly<Record<string, ReferenceEnrichmentMode>> {
+  const modes: Record<string, ReferenceEnrichmentMode> = {};
+  for (const [providerId, mode] of Object.entries(saved ?? {})) {
+    if (isReferenceEnrichmentMode(mode)) modes[providerId] = mode;
+  }
+  return modes;
+}
+
+function sameModes(
+  left: Readonly<Record<string, ReferenceEnrichmentMode>>,
+  right: Readonly<Record<string, ReferenceEnrichmentMode>>,
+): boolean {
+  const keys = Object.keys(left);
+  return (
+    keys.length === Object.keys(right).length &&
+    keys.every((key) => left[key] === right[key])
+  );
+}
+
 function applyPreferences(preferences: PreferencesData): void {
   revision += 1;
   const modes: ChatEnrichmentModes = {
@@ -40,15 +71,23 @@ function applyPreferences(preferences: PreferencesData): void {
       preferences.githubChatEnrichmentMode,
       DEFAULT_GITHUB_CHAT_ENRICHMENT_MODE,
     ),
+    issueTrackers: issueTrackerModes(
+      preferences.issueTrackerChatEnrichmentModes,
+    ),
+    otherIssueTrackers: DEFAULT_ISSUE_TRACKER_CHAT_ENRICHMENT_MODE,
   };
   setReferenceEnrichmentModes(modes);
   const current = useChatEnrichmentModes.getState();
-  if (current.linear !== modes.linear || current.github !== modes.github) {
+  if (
+    current.linear !== modes.linear ||
+    current.github !== modes.github ||
+    current.otherIssueTrackers !== modes.otherIssueTrackers ||
+    !sameModes(current.issueTrackers, modes.issueTrackers)
+  ) {
     useChatEnrichmentModes.setState(modes);
   }
 }
 
-/** Gate hydration before React mounts; a newer broadcast wins over the load. */
 export function initializeChatEnrichmentModes(): Promise<void> {
   if (initialization !== null) return initialization;
   setReferenceEnrichmentModes(OFF);
@@ -59,10 +98,7 @@ export function initializeChatEnrichmentModes(): Promise<void> {
     try {
       const preferences = await window.api.loadPreferences();
       if (revision === before) applyPreferences(preferences);
-    } catch {
-      // A failed read must not flash Replace over a saved Hover/Off choice.
-      // A later canonical preference broadcast can restore enrichment.
-    }
+    } catch {}
   })();
   return initialization;
 }

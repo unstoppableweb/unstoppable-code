@@ -1,4 +1,26 @@
+import { openClaudeTerminal, showsClaudeTerminal } from './chat-turn-terminal';
+import { namesReadableOwner } from './chat-work-context';
+import { buildHostAttachmentPrompt } from '@canopy/core-runtime/node/chat/host-attachment-prompt';
+import { ARTIFACT_REPUBLISH_RUN_NOTE } from '@canopy/core-runtime/node/agent/artifact-republish-note';
+import { buildNativeHistoryReplayPrompt } from '@canopy/core-runtime/node/agent/native-history-replay';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import {
+  GOOGLE_RUNS_NO_BOTS,
+  keepsNoProviderSession,
+  runsBotsInWorker,
+} from '@canopy/core-runtime/node/agent/worker-turn-surface';
 import { randomUUID } from 'node:crypto';
+import { resolveClaudeForkResume } from '@canopy/core-runtime/node/chat/state/lib/chat-fork-projection';
+import {
+  isContinuationHandoff,
+  waitingContinuationHandoff,
+} from '@canopy/core-runtime/node/chat/state/lib/continuation-handoff';
+import { isRootUserTurnBoundary } from '@canopy/core-runtime/node/chat/state/lib/chat-turn-succession';
+import {
+  copiedThroughMessage,
+  renderOwedHistory,
+} from '@canopy/core-runtime/node/chat/owed-history';
+import type { RootMigrationNotice } from '@canopy/core-runtime/node/chat/root-migration-notice';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 import {
   WORKER_AGENT_APPROVAL_MODES,
@@ -9,33 +31,98 @@ import {
   type WorkerAgentHarness,
   type WorkerAgentTurnRunParams,
 } from '@canopy/protocol/canopy-core';
-import { parseToolMessageSender } from '@canopy/protocol/remote-control/shell/external-agent-sender';
-import type { HostedClaudeRefusal } from './agent-claude-turn-admission';
 import {
-  isDaemonWorktreeScope,
+  parseToolMessageSender,
+  type ExternalAgentSender,
+} from '@canopy/protocol/remote-control/shell/external-agent-sender';
+import { parseChatAgentSentInfo } from '@canopy/protocol/remote-control/shell';
+import { stableStringify } from '@canopy/protocol/plans';
+import { isChatTurnAgentSend } from './chat-host-ports';
+import {
+  isAdmittedClaudeSession,
+  type HostedClaudeRefusal,
+} from './agent-claude-turn-admission';
+import {
+  daemonTurnSurfaceOf,
   type DaemonChatTurnApprovalAuthority,
 } from './agent-turn-approval-authority';
-import { harnessOf, type ChatTab } from './chat-turn-dispatch-match';
+import {
+  ChatTurnLaunchAttemptsView,
+  type ChatTurnLaunchAttemptGiven,
+  type ChatTurnLaunchAttemptRecord,
+} from './chat-host-ports';
+import { getListedModelContextWindow } from './chat-repository-port';
+import {
+  hostAttachmentPrompt,
+  messageHostAttachments,
+} from './chat-host-attachments';
+import type { DaemonBotTurnPrompt } from './bots-turn-context';
+import type { DaemonChatFileRoots } from './chat-host-file-roots';
+import {
+  instructedPrompt,
+  type PendingInstruction,
+} from './chat-host-pending-instructions';
+import {
+  claudeMoveOf,
+  type StoredClaudeSession,
+} from './chat-turn-claude-session';
+import type { DaemonApprovalRuleTiersReader } from './approvals';
+import type { DaemonClaudeTurnSetup } from './chat-turn-claude-setup';
+import { isOllamaTurn } from './chat-turn-provider';
+import {
+  isWorkflowAssistantProject,
+  workflowAttachmentNames,
+} from './chat-host-workflow-scopes';
+import type { DaemonWorkflowTurnFiles } from './chat-host-workflow-turn-files';
+import { sameChatModel } from './chat-turn-gateway-models';
+import {
+  TurnAgentRefusedError,
+  agentLeftChat,
+  agentOnOtherHarness,
+  isAgentModelId,
+  type DaemonTurnAgents,
+  type TurnAgent,
+} from './chat-turn-agents';
+import { appendAgentInstructions } from '@canopy/protocol/agents';
+import { givenBy } from './chat-turn-given';
+import {
+  isCoworkRoot,
+  type DaemonTurnInstructions,
+} from './chat-turn-instructions';
+import type { DaemonTurnMemory } from './chat-turn-memory';
+import {
+  readOwedSeed,
+  startsWithOwedHistory,
+  type OwedSeedRepository,
+} from './chat-turn-owed-seed';
+import { branchNamingTextOf } from './chat-turn-branch-naming';
+import { chatTurnSource, knownNotByPerson } from './chat-turn-source';
+import { coworkMessageGetsSecrets } from './cowork-turn-gaps';
+import { isHeldToItsBots, limitsProjectTurns } from './bots-turn-origins';
+import { chatTurnStarter } from './chat-turn-starter';
+import { quickLaunchModel, type DaemonQuickTurn } from './chat-turn-quick';
+import {
+  codexSubagentSettings,
+  type ReadCodexSubagentPreferences,
+} from './codex-subagent-settings';
+import { daemonChildHarness } from './delegated-child-policy';
+import {
+  canContinueSession,
+  carriesOwedHistory,
+  chatMovedFrom,
+  harnessOf,
+  holdsClaudeSession,
+  matchesPreviousSession,
+  sessionHasPrompt,
+  leavesRulesUnapplied,
+  type ChatTab,
+} from './chat-turn-dispatch-match';
 import type {
   DaemonChatTurnAttemptKey,
   RetrySettings,
 } from './chat-turn-launch';
+import { awaitsCodexPlan } from './codex-plan-proposals';
 
-/*
- * The daemon chat turn launch builder (CAN-9909 8-C AQ-5a): a claimed
- * attempt's frozen intent and its committed user message, as the worker's
- * turn run params. The prompt is read from the chat's own state, never from
- * a caller. A worktree chat's turn is built plugin-free, with no delegation,
- * native billing with the account proxy off, text only, and the approval at
- * a revision the daemon authority holds current. CAN-9908 L2: it resumes the
- * provider session the chat's own state stores, and honors the composer's
- * plan/proposal mode, deferred-tools permission and voice input from the
- * launch intent; the serving worker's own gate decides what it can run.
- * Anything the builder cannot carry is refused by the same name
- * `hostedClaudeRefusal` uses, before any post.
- */
-
-/** The launch-shape refusals shared 1:1 with `hostedClaudeRefusal`. */
 type SharedRefusal = Extract<
   HostedClaudeRefusal,
   'harness' | 'session' | 'surface' | 'owner' | 'plan_mode' | 'attachment'
@@ -48,41 +135,88 @@ export type DaemonTurnLaunchBuildRefusal =
   | 'prompt_unsupported'
   | 'approval_stale'
   | 'host_state_unwired'
+  | 'terminal_open'
   | 'launch_invalid'
-  /**
-   * CAN-6995 G2-b: the launch reached the builder naming no model. The
-   * attempt's model policy resolves main's default and freezes it on the
-   * intent first, so this only fails closed: never a turn on a guess.
-   */
-  | 'model_unresolved';
+  | 'fork_history'
+  | 'owed_history'
+  | 'session_unsaved'
+  | 'model_unresolved'
+  | 'bot_context'
+  | 'agent';
+
+type WaitingInstruction = NonNullable<
+  ChatTab['pendingSystemInstructions']
+>[number];
 
 export type DaemonTurnLaunchBuild =
-  | { readonly ok: true; readonly params: WorkerAgentTurnRunParams }
-  | { readonly ok: false; readonly refusal: DaemonTurnLaunchBuildRefusal };
+  | {
+      readonly ok: true;
+      readonly params: WorkerAgentTurnRunParams;
+      readonly defaultBound?: true;
+      readonly autoResume?: true;
+      readonly delivers?: readonly WaitingInstruction[];
+      readonly given: ChatTurnLaunchAttemptGiven;
+      readonly storedSession: StoredClaudeSession;
+      readonly startedWith?: string;
+      readonly carriesHistory?: true;
+      readonly startedByOther?: true;
+      readonly withoutSecrets?: true;
+      readonly seeded?: true;
+      readonly memory?: DaemonTurnMemory;
+      readonly movedFolder?: RootMigrationNotice;
+      readonly namesBranchFrom?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly refusal: DaemonTurnLaunchBuildRefusal;
+      readonly unsent?: string;
+    };
 
 export interface DaemonTurnLaunchClaim {
+  readonly checksQueuedRules?: true;
+  readonly voiceOnly?: boolean;
   readonly retrySettings?: RetrySettings;
+  readonly continuesSession?: string;
+  readonly retry?: true;
+  readonly automatic?: true;
+  readonly automationRun?: true;
+  readonly automationGrants?: ChatTurnLaunchAttemptRecord['automationGrants'];
   readonly manualResume?: boolean;
   readonly key: DaemonChatTurnAttemptKey;
   readonly turnRunId: string;
   readonly intent: CoreChatTurnLaunchIntent;
-  /**
-   * The revision this daemon recorded when it admitted the send; null when
-   * it holds none. The launch is checked against it, never against the
-   * sender's own counters. Absent, the intent's revision is checked.
-   */
+  readonly requiredAccountProxyConnectionId?: string;
   readonly admittedRevision?: number | null;
-  /**
-   * Z-AQ6: the launch's resolved live share quote, wrapped as untrusted
-   * data; it goes ahead of the prompt as main's hidden context does.
-   */
+  readonly readmitted?: true;
+  readonly approvalDefault?: (
+    scope: WorkerAgentTurnRunParams['scope'],
+  ) => Promise<LaunchApprovalMode>;
   readonly liveShareQuote?: string | null;
-  /**
-   * CAN-9908: main's own send's hidden context (a watcher delivery's event
-   * payload) from the attempt record; it goes ahead of the live share quote,
-   * in main's order of hidden blocks.
-   */
   readonly hiddenContext?: string | null;
+  readonly hiddenContextKind?: string;
+  readonly agentSend?: unknown;
+  readonly outsideAgent?: ExternalAgentSender;
+  readonly pendingInstructions?: readonly PendingInstruction[];
+  readonly activePlanInstruction?: (request: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly purpose: 'active-plan';
+    readonly planId: string;
+    readonly viewedRevisionNumber?: number;
+    readonly revisionNumber?: number;
+    readonly flush?: false;
+    readonly skipEdited?: true;
+    readonly signal?: AbortSignal;
+  }) => Promise<PendingInstruction | undefined>;
+  readonly signal?: AbortSignal;
+  readonly setup?: DaemonClaudeTurnSetup;
+  readonly quick?: DaemonQuickTurn;
+  readonly workflowFiles?: Pick<DaemonWorkflowTurnFiles, 'notice'>;
+  readonly turnAgents?: Pick<DaemonTurnAgents, 'ofTurn'>;
+  readonly readRules?: DaemonApprovalRuleTiersReader;
+  readonly readPreferences?: ReadCodexSubagentPreferences;
+  readonly scoped?: true;
+  readonly delegateSent?: (messageId: string) => boolean;
 }
 
 type PromptBlocks = NonNullable<
@@ -92,6 +226,12 @@ type PromptBlocks = NonNullable<
 const refuse = (refusal: DaemonTurnLaunchBuildRefusal): DaemonTurnLaunchBuild =>
   ({ ok: false, refusal }) as const;
 
+export function daemonTurnLaunchHarness(
+  tab: Pick<ChatTab, 'providerType' | 'executionHarness'>,
+): WorkerAgentHarness | null {
+  return harnessOf(tab as ChatTab, undefined, new Set());
+}
+
 type LaunchSession = NonNullable<WorkerAgentTurnRunParams['launch']>['session'];
 
 const FRESH_SESSION: LaunchSession = {
@@ -100,51 +240,83 @@ const FRESH_SESSION: LaunchSession = {
   fork: null,
 };
 
-/** Whether the chat's state holds anything a resume would read. */
-function storesSession(tab: ChatTab): boolean {
+const LOST_FORK: { session: LaunchSession; snapshot: null } = {
+  session: {
+    ...FRESH_SESSION,
+    fork: {
+      forkSession: null,
+      resumeAt: null,
+      startsFresh: true,
+      toolResults: null,
+    },
+  },
+  snapshot: null,
+};
+
+function codexHistoryOf(
+  tab: ChatTab,
+): Pick<LaunchSession, 'reconstructionSeedId' | 'fork'> {
+  const { forkedFrom } = tab;
+  const reconstructionSeedId = tab.codexReconstructionSeedId ?? null;
+  const ranTurn = tab.lastAcceptedUserMessageId !== undefined;
+  if (reconstructionSeedId !== null && !ranTurn)
+    return { reconstructionSeedId, fork: null };
+  if (reconstructionSeedId === null && !forkedFrom && !ranTurn)
+    return { reconstructionSeedId: null, fork: null };
+  return {
+    reconstructionSeedId: null,
+    fork: {
+      forkSession: true,
+      resumeAt:
+        reconstructionSeedId === null
+          ? (forkedFrom?.atMessageId ?? null)
+          : null,
+      startsFresh: null,
+      toolResults: null,
+    },
+  };
+}
+
+function replacesModel(tab: ChatTab, sent: string | null): boolean {
   return (
-    tab.sdkSessionId !== undefined ||
-    tab.codexReconstructionSeedId !== undefined ||
-    tab.claudeForkSessionOnNextSend === true ||
-    Object.keys(tab.providerSessions ?? {}).length > 0
+    sent !== null && tab.model !== undefined && !sameChatModel(tab.model, sent)
   );
 }
 
-/**
- * The provider session the launch runs in. CAN-9343: a send that names no
- * session starts fresh, as its window chose; one that does resumes only the
- * session the chat's own state stores (and a fork still pending on it), never
- * one the send carries. A Codex reconstruction seed is its own choice
- * (`reseed`): the stored seed applies only when the window named one, and
- * naming a seed alone never resumes the stored session. `null` for what only
- * main can compose yet: a provider switch seed, a point-in-time fork whose
- * cutoff main reads from the transcript, and an intent stored before `resume`
- * crossed whose chat holds a session (it cannot say which the press meant).
- */
 function sessionOf(
   tab: ChatTab,
   harness: WorkerAgentHarness,
-  choice: Pick<CoreChatTurnLaunchIntent, 'resume' | 'reseed'>,
+  choice: Pick<
+    CoreChatTurnLaunchIntent,
+    'startFresh' | 'model' | 'defaultRoute'
+  >,
 ): { session: LaunchSession; snapshot: string | null } | null {
-  if (tab.providerSwitchSeedPending === true) return null;
-  if (choice.resume === undefined && storesSession(tab)) return null;
-  const reconstructionSeedId =
-    harness === 'codex' && choice.reseed === true
-      ? (tab.codexReconstructionSeedId ?? null)
-      : null;
-  if (choice.resume !== true)
+  if (
+    tab.providerSwitchSeedPending === true &&
+    !carriesOwedHistory(tab, harness)
+  )
+    return null;
+  if (choice.defaultRoute?.moved === true)
+    return { session: FRESH_SESSION, snapshot: null };
+  if (tab.staleSessionDetected !== undefined) return null;
+  const providerSessionId = tab.sdkSessionId ?? null;
+  const startsFresh = choice.startFresh === true;
+  if (
+    harness === 'codex' &&
+    (providerSessionId === null ||
+      (startsFresh && replacesModel(tab, choice.model.selectedModelId)))
+  )
     return {
-      session: { ...FRESH_SESSION, reconstructionSeedId },
+      session: { ...FRESH_SESSION, ...codexHistoryOf(tab) },
       snapshot: null,
     };
-  const providerSessionId = tab.sdkSessionId ?? null;
-  const pendingFork = tab.claudeForkSessionOnNextSend === true;
+  if (startsFresh) return { session: FRESH_SESSION, snapshot: null };
+  const pendingFork =
+    harness === 'claude' && tab.claudeForkSessionOnNextSend === true;
   if (pendingFork && tab.forkedFrom?.resumePointRequired === true) return null;
   const session: LaunchSession = {
     providerSessionId,
-    reconstructionSeedId,
-    // An unsent fork stores its source's session: it forks it, never
-    // continues the source in place, and with no session it starts fresh.
+    reconstructionSeedId: null,
     fork: !pendingFork
       ? null
       : providerSessionId === null
@@ -170,21 +342,226 @@ function sessionOf(
   };
 }
 
-/** The composer's provider and harness, when named, must be the chat's own. */
-function harnessMatches(
+const REPLAY_MAX_BYTES = 900_000;
+
+export const STOPPED_TURN_CONTINUATION_PROMPT =
+  'Continue from where you left off. Do not repeat work that is already complete.';
+
+async function continuedSession(
+  key: DaemonChatTurnAttemptKey,
+  tab: ChatTab,
+  harness: WorkerAgentHarness,
+  repository: DaemonTurnLaunchRepository,
+  now: ChatTurnLaunchAttemptGiven,
+): Promise<
+  | {
+      session: LaunchSession;
+      snapshot: string | null;
+      lacks: boolean;
+      hasQuotes: boolean;
+    }
+  | undefined
+> {
+  if (!canContinueSession(tab, harness)) return undefined;
+  const proven = new ChatTurnLaunchAttemptsView(
+    await repository.getTurnLaunchAttempts(key.scope),
+    0,
+  ).sessionBefore(key);
+  if (!proven || !matchesPreviousSession(tab, harness, proven))
+    return undefined;
+  return {
+    session: { ...FRESH_SESSION, providerSessionId: proven.session.id },
+    snapshot: tab.globalInstructionsSnapshot ?? null,
+    lacks: !sessionHasPrompt(proven, now),
+    hasQuotes: (now.quotes ?? []).every((id) =>
+      proven.given?.quotes?.includes(id),
+    ),
+  };
+}
+
+export const CLAUDE_FORK_HISTORY_UNAVAILABLE =
+  "Couldn't bring this fork's earlier messages along, so your message wasn't sent. Start a new chat.";
+
+export const CLAUDE_SESSION_UNSAVED =
+  "Couldn't continue this chat because its Claude session wasn't saved, so your message wasn't sent. Start a new chat.";
+
+export const BOT_CONTEXT_UNREAD =
+  "Couldn't get this Bot's instructions from the app, so your message wasn't sent. Make sure the app is open, then send it again.";
+
+const WINDOW_NOTICE_ID = /^msg-\d+-\d+$/;
+
+function endedTurns(
+  attempts: unknown,
+  chatId: string,
+): ChatTurnLaunchAttemptRecord[] {
+  return new ChatTurnLaunchAttemptsView(attempts, 0)
+    .toLedger()
+    .records.filter(
+      (record) =>
+        record.chatId === chatId &&
+        record.state === 'ended' &&
+        record.wake === undefined,
+    )
+    .sort((a, b) => b.admissionGeneration - a.admissionGeneration);
+}
+
+function lostItsSession(
+  { sdkSessionId }: ChatTab,
+  [last]: readonly ChatTurnLaunchAttemptRecord[],
+): boolean {
+  const unsaved = last?.sessionUnsaved;
+  return unsaved !== undefined && unsaved.over === (sdkSessionId ?? null);
+}
+
+export function startsOver(
+  tab: Pick<
+    ChatTab,
+    | 'providerType'
+    | 'executionHarness'
+    | 'model'
+    | 'messages'
+    | 'unacceptedTurnEnds'
+  >,
+  messageId: string,
+  intent: Pick<CoreChatTurnLaunchIntent, 'startFresh' | 'model'>,
+): boolean {
+  if (intent.startFresh !== true) return false;
+  if (
+    tab.providerType !== 'claude' ||
+    (tab.executionHarness ?? 'claude') !== 'claude'
+  )
+    return true;
+  const sent = intent.model.selectedModelId;
+  if (
+    sent !== null &&
+    tab.model !== undefined &&
+    !sameChatModel(tab.model, sent)
+  )
+    return false;
+  const at = tab.messages.findIndex(({ id }) => id === messageId);
+  const earlier = at < 0 ? tab.messages : tab.messages.slice(0, at);
+  const lastTurn = earlier
+    .map(
+      (row) =>
+        isRootUserTurnBoundary(row) &&
+        tab.unacceptedTurnEnds?.[row.id] === undefined,
+    )
+    .lastIndexOf(true);
+  return !earlier
+    .slice(lastTurn + 1)
+    .some(
+      ({ id, role, blocks }) =>
+        role === 'system' &&
+        WINDOW_NOTICE_ID.test(id) &&
+        blocks.some(({ type }) => type === 'text'),
+    );
+}
+
+function losesHistoryUnsaid(
+  { forkedFrom, sdkSessionId, messages, pendingSystemInstructions }: ChatTab,
+  ended: readonly ChatTurnLaunchAttemptRecord[],
+): boolean {
+  if (
+    !forkedFrom ||
+    waitingContinuationHandoff({ pendingSystemInstructions }) !== null ||
+    forkedFrom.atMessageId === undefined ||
+    sdkSessionId !== undefined ||
+    forkedFrom.resumePointRequired === true ||
+    forkedFrom.modelContext !== undefined ||
+    forkedFrom.continuedFromProvider !== undefined ||
+    ended.length > 0
+  )
+    return false;
+  const at = messages.findIndex(({ id }) => id === forkedFrom.atMessageId);
+  const replied = ({ role }: ChatTab['messages'][number]): boolean =>
+    role === 'assistant';
+  return at < 0
+    ? messages.some(replied)
+    : messages.slice(0, at + 1).some(replied) &&
+        !messages.slice(at + 1).some(replied);
+}
+
+function claudeForkSession(
+  tab: ChatTab,
+  harness: WorkerAgentHarness,
+  startFresh: boolean,
+  ended: readonly ChatTurnLaunchAttemptRecord[],
+):
+  | NonNullable<ReturnType<typeof sessionOf>>
+  | 'fork_history'
+  | 'session_unsaved'
+  | undefined {
+  if (
+    harness !== 'claude' ||
+    tab.providerSwitchSeedPending === true ||
+    tab.staleSessionDetected !== undefined
+  )
+    return undefined;
+  const { sdkSessionId, forkedFrom } = tab;
+  const pendingFork = tab.claudeForkSessionOnNextSend === true;
+  const chosen =
+    startFresh && !(pendingFork && forkedFrom?.resumePointRequired === true);
+  if (!chosen && lostItsSession(tab, ended)) return 'session_unsaved';
+  if (!pendingFork)
+    return !startFresh && losesHistoryUnsaid(tab, ended)
+      ? 'fork_history'
+      : undefined;
+  if (sdkSessionId === undefined)
+    return startFresh ? undefined : 'fork_history';
+  if (forkedFrom?.resumePointRequired !== true) return undefined;
+  const resume = resolveClaudeForkResume(tab.messages, forkedFrom.atMessageId);
+  if (resume === undefined) return 'fork_history';
+  const session: LaunchSession = {
+    providerSessionId: sdkSessionId,
+    reconstructionSeedId: null,
+    fork: { forkSession: true, startsFresh: null, ...resume },
+  };
+  return isAdmittedClaudeSession(session)
+    ? { session, snapshot: tab.globalInstructionsSnapshot ?? null }
+    : 'fork_history';
+}
+
+export function harnessMatches(
   tab: ChatTab,
   named: CoreChatTurnLaunchIntent['harness'],
+  movedFrom: ReadonlySet<string>,
 ): boolean {
   if (named === undefined) return true;
-  if (named.providerType !== null && named.providerType !== tab.providerType)
+  if (
+    named.providerType !== null &&
+    named.providerType !== tab.providerType &&
+    !movedFrom.has(named.providerType)
+  )
     return false;
   return (
     named.executionHarness === null ||
-    named.executionHarness === (tab.executionHarness ?? tab.providerType)
+    named.executionHarness === (tab.executionHarness ?? tab.providerType) ||
+    movedFrom.has(named.executionHarness)
   );
 }
 
-/** A voice send's prompt starts with the instruction its in-process twin adds. */
+export function agentForIntent(
+  tab: ChatTab,
+  intent: Pick<CoreChatTurnLaunchIntent, 'defaultRoute' | 'harness'>,
+  movedFrom: ReadonlySet<string>,
+): WorkerAgentHarness | undefined {
+  const harness = harnessOf(tab, intent.defaultRoute, movedFrom);
+  const routed = intent.defaultRoute?.provider;
+  const onOllama =
+    (tab.providerType ?? intent.harness?.providerType) === 'ollama';
+  const agentTab = {
+    ...tab,
+    providerType: tab.providerType ?? (onOllama ? 'ollama' : routed),
+    executionHarness: tab.executionHarness ?? (onOllama ? routed : undefined),
+  };
+  return harness && harnessMatches(agentTab, intent.harness, movedFrom)
+    ? harness
+    : undefined;
+}
+
+export const spokenPrompt = (text: string): string =>
+  [CHAT_VOICE_INPUT_SYSTEM_INSTRUCTION, '', text].join('\n');
+
 function withInputMode(
   blocks: PromptBlocks,
   inputMode: CoreChatTurnLaunchIntent['inputMode'],
@@ -192,30 +569,23 @@ function withInputMode(
   if (inputMode !== 'voice') return blocks;
   const [first, ...rest] = blocks;
   return first?.type === 'text'
-    ? [
-        {
-          type: 'text',
-          text: [CHAT_VOICE_INPUT_SYSTEM_INSTRUCTION, '', first.text].join(
-            '\n',
-          ),
-        },
-        ...rest,
-      ]
+    ? [{ type: 'text', text: spokenPrompt(first.text) }, ...rest]
     : [{ type: 'text', text: CHAT_VOICE_INPUT_SYSTEM_INSTRUCTION }, ...blocks];
 }
 
-/** Plain text blocks only; a refusal name for anything else. */
 function promptBlocks(
   message: ChatTab['messages'][number],
 ): PromptBlocks | 'attachment' | 'prompt_unsupported' {
   const blocks: PromptBlocks = [];
   for (const block of message.blocks) {
+    if (block.type === 'file_references') continue;
     if (block.type !== 'text') return 'attachment';
     if (
       block.textRef !== undefined ||
       block.steering !== undefined ||
       block.asyncQuestion !== undefined ||
-      block.asyncQuestionAnswer !== undefined
+      (block.asyncQuestionAnswer !== undefined &&
+        block.asyncQuestionAnswer.startsTurn !== true)
     )
       return 'prompt_unsupported';
     blocks.push({ type: 'text', text: block.text });
@@ -225,42 +595,139 @@ function promptBlocks(
 
 type LaunchApprovalMode = CoreChatTurnLaunchIntent['approval']['mode'];
 
-/**
- * The send's mode narrowed by the chat's committed one (CAN-4469): a launch
- * never runs looser than the chat records, whatever mode a stale window or
- * device sent. A chat with no stored mode keeps the intent's, which main has
- * already narrowed against its workspace default.
- */
 export function launchApprovalMode(
   sent: LaunchApprovalMode,
   committed: string | undefined,
 ): LaunchApprovalMode {
   const rank = (mode: string): number =>
     WORKER_AGENT_APPROVAL_MODES.findIndex((value) => value === mode);
-  if (committed === undefined) return sent;
   const bound = WORKER_AGENT_APPROVAL_MODES.find((mode) => mode === committed);
-  // An unrecognized stored mode bounds the launch at the strictest mode.
   if (bound === undefined) return WORKER_AGENT_APPROVAL_MODES[0];
   return rank(sent) > rank(bound) ? bound : sent;
 }
 
+type TranscriptReader = Pick<ChatStateV2Repository, 'consumeTranscript'>;
+
+type DaemonTurnLaunchRepository = Pick<
+  ChatStateV2Repository,
+  'getState' | 'getTurnLaunchAttempts'
+> &
+  OwedSeedRepository;
+
+const readsTranscripts = (repository: object): repository is TranscriptReader =>
+  'consumeTranscript' in repository;
+
+async function committedApprovalMode(
+  claimed: Pick<DaemonTurnLaunchClaim, 'intent' | 'approvalDefault'>,
+  tab: ChatTab,
+  scope: WorkerAgentTurnRunParams['scope'],
+): Promise<string | undefined> {
+  if (tab.approvalMode !== undefined) return tab.approvalMode;
+  if (claimed.intent.approval.mode === WORKER_AGENT_APPROVAL_MODES[0])
+    return WORKER_AGENT_APPROVAL_MODES[0];
+  try {
+    return await claimed.approvalDefault?.(scope);
+  } catch {
+    return undefined;
+  }
+}
+
+const runsWithoutPlanMode = ({
+  workspaceId,
+}: Pick<WorkerAgentTurnRunParams['scope'], 'workspaceId'>): boolean =>
+  isBotProjectId(workspaceId);
+
+export async function daemonTurnRunMode(
+  claimed: Pick<
+    DaemonTurnLaunchClaim,
+    | 'intent'
+    | 'manualResume'
+    | 'retrySettings'
+    | 'voiceOnly'
+    | 'approvalDefault'
+  >,
+  tab: ChatTab,
+  prompt: {
+    readonly inputMode?: string;
+    readonly voiceHandoff?: boolean;
+  },
+  scope: WorkerAgentTurnRunParams['scope'],
+): Promise<{
+  readonly committed: string | undefined;
+  readonly approvalMode: LaunchApprovalMode;
+  readonly planMode: boolean;
+  readonly voice: boolean;
+}> {
+  const { intent } = claimed;
+  const mode = intent.mode ?? null;
+  const voice =
+    prompt.voiceHandoff === true ||
+    (claimed.voiceOnly === true && prompt.inputMode === 'voice');
+  const committed = voice
+    ? WORKER_AGENT_APPROVAL_MODES[0]
+    : await committedApprovalMode(claimed, tab, scope);
+  return {
+    voice,
+    committed,
+    approvalMode: launchApprovalMode(intent.approval.mode, committed),
+    planMode:
+      !runsWithoutPlanMode(scope) &&
+      !isWorkflowAssistantProject(scope.workspaceId) &&
+      ((claimed.manualResume === true && tab.planMode === true) ||
+        claimed.retrySettings?.planMode === true ||
+        (mode === null ? false : (mode.planMode ?? tab.planMode === true))),
+  };
+}
+
+function isFromProvenAgent(
+  message: ChatTab['messages'][number],
+  {
+    agentSend,
+    outsideAgent,
+    key,
+  }: Pick<DaemonTurnLaunchClaim, 'agentSend' | 'outsideAgent' | 'key'>,
+): boolean {
+  if (outsideAgent)
+    return stableStringify(message.agentSent) === stableStringify(outsideAgent);
+  const sent = parseChatAgentSentInfo(message.agentSent);
+  return (
+    sent !== undefined &&
+    isChatTurnAgentSend(agentSend, key.messageId) &&
+    stableStringify(sent.sender) ===
+      stableStringify(agentSend.provenance.sender)
+  );
+}
+
 export async function buildDaemonTurnRunParams(
   claimed: DaemonTurnLaunchClaim,
-  repository: Pick<ChatStateV2Repository, 'getState'>,
+  repository: DaemonTurnLaunchRepository,
   approvals: Pick<
     DaemonChatTurnApprovalAuthority,
-    'revision' | 'parentDelegation'
-  >,
+    'revision' | 'revisionKey' | 'parentDelegation'
+  > & {
+    readonly checkedAt?: (revision: number | null) => void;
+  },
   mintAdmissionId: () => string = randomUUID,
+  fileRoots?: DaemonChatFileRoots,
 ): Promise<DaemonTurnLaunchBuild> {
   const { key, intent } = claimed;
+  const startedAtMs = Date.now();
   const scope = {
     workspaceId: key.scope.projectId,
     worktreeId: key.scope.worktreeId,
     chatId: key.chatId,
   };
+  const standing = (): {
+    readonly revision: number | null;
+    readonly key: string | null;
+  } => ({
+    revision: approvals.revision(scope),
+    key: approvals.revisionKey(scope),
+  });
+  let readmission = claimed.readmitted ? standing() : undefined;
   const state = await repository.getState(key.scope, {
     chatIds: [key.chatId],
+    messageAnchor: { messageId: key.messageId },
   });
   const tab = state.tabsFile.tabs.find((each) => each.id === key.chatId);
   if (!tab || tab.kind === 'file') return refuse('chat_missing');
@@ -272,57 +739,426 @@ export async function buildDaemonTurnRunParams(
     message.cancelled === true
   )
     return refuse('message_missing');
-  // CAN-9909 SO-1: an agent-sent prompt needs its sender context and main's
-  // sender revalidation at launch, which no daemon launch carries yet. A
-  // managed delegate's request (CAN-9908) carries neither: main's broker
-  // names the delegate from its own record, and only main's proven peer can
-  // commit it, so it launches like any other message.
   if (
     message.agentSent !== undefined &&
-    parseToolMessageSender(message.agentSent)?.kind !== 'managed_delegate'
+    !isBotProjectId(scope.workspaceId) &&
+    parseToolMessageSender(message.agentSent)?.kind !== 'managed_delegate' &&
+    !isFromProvenAgent(message, claimed)
   )
     return refuse('prompt_unsupported');
-  if (!isDaemonWorktreeScope(scope)) return refuse('surface');
-  const harness = harnessOf(tab);
-  if (!harness || !harnessMatches(tab, intent.harness))
-    return refuse('harness');
-  const resumed = sessionOf(tab, harness, intent);
+  const surface = daemonTurnSurfaceOf(scope);
+  if (surface === null) return refuse('surface');
+  const movedFrom = await chatMovedFrom(repository, key, tab, intent);
+  const harness = agentForIntent(tab, intent, movedFrom);
+  if (!harness) return refuse('harness');
+  const { continuesSession } = claimed;
+  if (
+    continuesSession !== undefined &&
+    (harness !== 'claude' || !holdsClaudeSession(tab, continuesSession))
+  )
+    return refuse('session');
+  if (
+    (harness === 'claude' || harness === 'codex') &&
+    showsClaudeTerminal(tab) &&
+    openClaudeTerminal(tab)
+  )
+    return refuse('terminal_open');
+  if (surface === 'app_advisor' && harness === 'antigravity')
+    return { ok: false, refusal: 'bot_context', unsent: GOOGLE_RUNS_NO_BOTS };
+  const moved = intent.defaultRoute?.moved === true;
+  const unsaved = keepsNoProviderSession(scope);
+  const given = givenBy(message);
+  const continued =
+    moved || unsaved
+      ? undefined
+      : await continuedSession(key, tab, harness, repository, given);
+  const ended =
+    harness === 'claude' && !continued && !moved && !unsaved
+      ? endedTurns(await repository.getTurnLaunchAttempts(key.scope), tab.id)
+      : [];
+  const startFresh = startsOver(tab, key.messageId, intent);
+  const carriesHistory = carriesOwedHistory(tab, harness);
+  const seeded =
+    !carriesHistory && !unsaved && startsWithOwedHistory(tab, moved, harness);
+  const planned =
+    unsaved || seeded
+      ? { session: FRESH_SESSION, snapshot: null }
+      : continuesSession !== undefined
+        ? {
+            session: { ...FRESH_SESSION, providerSessionId: continuesSession },
+            snapshot: tab.globalInstructionsSnapshot ?? null,
+          }
+        : moved
+          ? sessionOf(tab, harness, {
+              ...intent,
+              startFresh: startFresh || undefined,
+            })
+          : (continued ??
+            claudeForkSession(tab, harness, startFresh, ended) ??
+            sessionOf(tab, harness, {
+              ...intent,
+              startFresh: startFresh || undefined,
+            }));
+  const startsLostFork = planned === 'fork_history';
+  const resumed = startsLostFork ? LOST_FORK : planned;
+  if (resumed === 'session_unsaved') return refuse(resumed);
   if (resumed === null) return refuse('session');
   const owner = tab.executionContext;
-  if (owner !== undefined && owner !== 'personal') return refuse('owner');
-  // A daemon launch carries the approval mode and revision, never session
-  // rules: a chat whose saved tab holds some is refused, as main refuses a
-  // send carrying them, until the rules reach the daemon (CAN-9908).
-  if ((tab.sessionApprovalRules?.length ?? 0) > 0)
-    return refuse('host_state_unwired');
-  // An intent stored before the composer's mode crossed (no `mode` at all)
-  // keeps the earlier rule: a chat in plan or proposal mode is refused, never
-  // run without it. A current intent always names a mode; a setting it leaves
-  // null (a send that never set it, such as a PR status bar send) takes the
-  // chat's stored one, as the in-process send reads the chat's.
-  // A manual Resume can only tighten the original choices. Read both
-  // restrictions from the same chat version as the rest of this launch.
+  if (!namesReadableOwner(owner)) return refuse('owner');
+  const runMode = await daemonTurnRunMode(claimed, tab, message, scope);
+  const { planMode, voice } = runMode;
+  let { committed, approvalMode } = runMode;
+  const unapplied = (chat: ChatTab): Promise<boolean> =>
+    leavesRulesUnapplied(
+      chat,
+      harness,
+      { approvalMode, planMode },
+      {
+        projectId: scope.workspaceId,
+        model: intent.model.selectedModelId?.trim(),
+        scoped: claimed.scoped === true,
+        checksQueuedRules: claimed.checksQueuedRules,
+      },
+      claimed.readRules,
+    );
+  if (await unapplied(tab)) return refuse('host_state_unwired');
   const mode = intent.mode ?? null;
   if (
     mode === null &&
-    (tab.planMode === true || tab.proposalMode !== undefined)
+    ((tab.planMode === true && !runsWithoutPlanMode(scope)) ||
+      tab.proposalMode !== undefined)
   )
     return refuse('plan_mode');
-  const parsedBlocks = promptBlocks(message);
+  const goesOn =
+    continued?.lacks === false || (unsaved && claimed.manualResume === true);
+  const parsedBlocks = goesOn
+    ? [{ type: 'text' as const, text: STOPPED_TURN_CONTINUATION_PROMPT }]
+    : promptBlocks(message);
   if (typeof parsedBlocks === 'string') return refuse(parsedBlocks);
-  const blocks = withInputMode(parsedBlocks, intent.inputMode);
-  const admitted =
-    claimed.admittedRevision === undefined
+  const files = goesOn ? undefined : messageHostAttachments(message);
+  if (files && unsaved) {
+    const first = parsedBlocks[0];
+    const names = workflowAttachmentNames(files.attachmentPaths);
+    if (first?.type !== 'text' || (names.length > 0 && !claimed.workflowFiles))
+      return refuse('attachment');
+    const notice =
+      names.length > 0
+        ? await claimed.workflowFiles
+            ?.notice(scope.worktreeId, names)
+            .catch(() => undefined)
+        : '';
+    if (notice === undefined) return refuse('attachment');
+    const text = buildHostAttachmentPrompt({
+      text: first.text,
+      fileReferences: files.fileReferences,
+    });
+    parsedBlocks[0] = {
+      type: 'text',
+      text: notice ? [text, '', notice].join('\n') : text,
+    };
+  } else if (files) {
+    const first = parsedBlocks[0];
+    if (!fileRoots || first?.type !== 'text') return refuse('attachment');
+    const text = await hostAttachmentPrompt(
+      fileRoots,
+      key.scope,
+      { ...files, text: first.text },
+      { cwdRootId: intent.cwdRootId, requireFiles: claimed.retry === true },
+    ).catch(() => undefined);
+    if (text === undefined) return refuse('attachment');
+    parsedBlocks[0] = { type: 'text', text };
+  }
+  const said = goesOn
+    ? parsedBlocks
+    : withInputMode(parsedBlocks, intent.inputMode);
+  const [opening, ...others] = said;
+  const threadBringsSummary =
+    harness === 'codex' && resumed.session.fork !== null;
+  const instructions = (claimed.pendingInstructions ?? []).filter(
+    (each) => !(threadBringsSummary && isContinuationHandoff(each)),
+  );
+  if (intent.activePlan) {
+    if (
+      surface !== 'worktree' ||
+      isCoworkRoot(scope.workspaceId, intent.cwdRootId) ||
+      opening?.type !== 'text' ||
+      !claimed.activePlanInstruction
+    )
+      return refuse('prompt_unsupported');
+    const { planId } = intent.activePlan;
+    const implementation = tab.trackedPlanImplementation;
+    const approved =
+      implementation?.planId === planId &&
+      implementation.userMessageId === key.messageId &&
+      !implementation.outcome;
+    const active = await claimed
+      .activePlanInstruction({
+        ...key.scope,
+        ...intent.activePlan,
+        purpose: 'active-plan',
+        signal: claimed.signal,
+        ...(approved && {
+          revisionNumber: implementation.revisionNumber,
+          flush: false as const,
+          skipEdited: true as const,
+        }),
+      })
+      .catch(() => undefined);
+    if (!active) return refuse('prompt_unsupported');
+    if (
+      !instructions.some(
+        ({ id }) => id === `plan-file-location:${planId}` || id === active.id,
+      )
+    )
+      instructions.push(active);
+  }
+  const instructed =
+    instructions.length > 0 && opening?.type === 'text'
+      ? [
+          {
+            type: 'text' as const,
+            text: instructedPrompt(instructions, opening.text),
+          },
+          ...others,
+        ]
+      : said;
+  const named = intent.model.selectedModelId?.trim() || null;
+  let agent: TurnAgent | undefined;
+  if (named !== null && isAgentModelId(named)) {
+    let unsent: string | undefined;
+    try {
+      agent = await claimed.turnAgents?.ofTurn(key, named, {
+        executionContext: tab.executionContext,
+        ollamaHarness: tab.executionHarness,
+      });
+      if (agent && agentLeftChat(agent, harness, tab.providerType))
+        unsent = agentOnOtherHarness(agent);
+    } catch (error) {
+      if (!(error instanceof TurnAgentRefusedError)) throw error;
+      unsent = error.payload.message;
+    }
+    if (unsent !== undefined) return { ok: false, refusal: 'agent', unsent };
+    if (!agent) return refuse('harness');
+  }
+  const model = agent?.model ?? named;
+  const copiedThrough = copiedThroughMessage(harness, tab.forkedFrom);
+  let history: string | null | undefined = null;
+  if (carriesHistory) {
+    if (!readsTranscripts(repository)) return refuse('session');
+    const contextWindowTokens =
+      model === null ? undefined : getListedModelContextWindow(model);
+    history = await renderOwedHistory(repository, key.scope, key.chatId, {
+      ...(!goesOn && { without: key.messageId }),
+      ...(copiedThrough !== undefined && { after: copiedThrough }),
+      ...(contextWindowTokens !== undefined && { contextWindowTokens }),
+    }).catch(() => undefined);
+  }
+  const seed =
+    seeded || startsLostFork
+      ? await readOwedSeed(repository, key, model, copiedThrough)
+      : null;
+  if (seed === undefined || history === undefined)
+    return refuse(startsLostFork ? 'fork_history' : 'owed_history');
+  const movedFolder = await claimed.setup?.movedFolder?.({
+    scope,
+    harness,
+    userText: message.blocks
+      .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+      .join('\n\n'),
+    createdAt: tab.createdAt,
+  });
+  const hidden = [
+    movedFolder?.text,
+    history,
+    seed,
+    continued ? null : claimed.hiddenContext,
+    goesOn || continued?.hasQuotes ? null : claimed.liveShareQuote,
+    claimed.automationGrants?.artifactRepublishAutomationId === undefined
+      ? null
+      : ARTIFACT_REPUBLISH_RUN_NOTE,
+  ];
+  const { persistent, ...launchModel } = intent.model;
+  if (persistent && (harness !== 'codex' || persistent.model !== model))
+    return refuse('harness');
+  let replay = '';
+  if (unsaved) {
+    const saved = await repository.getState(key.scope, {
+      chatIds: [key.chatId],
+      fullTranscript: true,
+    });
+    replay = buildNativeHistoryReplayPrompt(
+      saved.tabsFile.tabs.find(({ id }) => id === key.chatId)?.messages ?? [],
+      key.messageId,
+      { maxBytes: REPLAY_MAX_BYTES, throughTurn: goesOn },
+    );
+  }
+
+  const composes =
+    harness === 'claude' ||
+    harness === 'codex' ||
+    harness === 'cursor' ||
+    harness === 'copilot' ||
+    harness === 'opencode' ||
+    harness === 'antigravity'
+      ? harness
+      : undefined;
+  const setup = composes && claimed.setup;
+  let bounding: ChatTab = tab;
+  let approvalMoved = false;
+  let composed: DaemonTurnInstructions | undefined;
+  let memory: DaemonTurnMemory | undefined;
+  let bot: DaemonBotTurnPrompt | undefined;
+  let botRefusal: string | undefined;
+  const drop = (
+    refusal: DaemonTurnLaunchBuildRefusal,
+  ): DaemonTurnLaunchBuild => {
+    memory?.settle('turn_aborted');
+    return refuse(refusal);
+  };
+  if (composes && setup && model !== null) {
+    const before = readmission ?? standing();
+    const admittedAt =
+      claimed.admittedRevision !== undefined
+        ? claimed.admittedRevision
+        : readmission
+          ? before.revision
+          : intent.approval.policyRevision;
+    if (before.revision !== null && before.revision === admittedAt) {
+      const { initiationSource, turnSource } = chatTurnSource(message, {
+        retry: claimed.retry === true || claimed.automatic === true,
+        automationRun: claimed.automationRun === true,
+      });
+      const { selectedRepoId } = tab;
+      const userText = message.blocks
+        .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+        .join('\n\n');
+      const resumedSession = resumed.session.providerSessionId;
+      if (surface === 'app_advisor') {
+        if (composes === 'antigravity' || !runsBotsInWorker(composes))
+          return refuse('harness');
+        const answer = await setup.bot?.({
+          scope,
+          messageId: key.messageId,
+          harness: composes,
+          model,
+          providerSessionId: resumedSession,
+          startedByPerson: turnSource === 'person',
+          userText,
+        });
+        if (answer && 'refusal' in answer) botRefusal = answer.refusal;
+        else bot = answer;
+        composed = bot;
+      } else
+        [composed, memory] = await Promise.all([
+          setup.instructions({
+            harness: composes,
+            scope,
+            cwdRootId: intent.cwdRootId,
+            model,
+            planMode,
+            resumed:
+              resumedSession !== null &&
+              (harness !== 'antigravity' || resumed.snapshot !== null),
+            savedGlobalInstructions: resumed.snapshot,
+            startedByPerson: turnSource === 'person',
+            ...(selectedRepoId !== undefined && { selectedRepoId }),
+          }),
+          continued || surface !== 'worktree'
+            ? undefined
+            : setup.memory({
+                scope,
+                ...(owner !== undefined && { executionContext: owner }),
+                messageId: key.messageId,
+                userText,
+                initiationSource,
+                ...(claimed.hiddenContextKind !== undefined && {
+                  hiddenContextKind: claimed.hiddenContextKind,
+                }),
+                startedAtMs,
+                ...(selectedRepoId !== undefined && { selectedRepoId }),
+              }),
+        ]);
+      const after = standing();
+      approvalMoved =
+        after.revision !== before.revision || after.key !== before.key;
+      if (readmission || approvalMoved) readmission = after;
+      const now = await repository.getState(key.scope, { chatIds: [] });
+      const fresh = now.tabsFile.tabs.find((each) => each.id === key.chatId);
+      if (!fresh || fresh.kind === 'file') return drop('chat_missing');
+      bounding = fresh;
+      ({ committed, approvalMode } = await daemonTurnRunMode(
+        claimed,
+        fresh,
+        message,
+        scope,
+      ));
+      if (await unapplied(fresh)) return drop('host_state_unwired');
+    }
+  }
+
+  if (
+    readmission &&
+    !WORKER_AGENT_APPROVAL_MODES.some((known) => known === committed)
+  )
+    return drop('approval_stale');
+  const admitted = readmission
+    ? readmission.revision
+    : claimed.admittedRevision === undefined
       ? intent.approval.policyRevision
       : claimed.admittedRevision;
-  if (admitted === null || approvals.revision(scope) !== admitted)
-    return refuse('approval_stale');
-  // CAN-6995 G2-b: the attempt's model policy froze the model (named, or
-  // main's resolved default) on the intent; without one, nothing runs.
-  // The trimmed name, as the policy checked it.
-  const model = intent.model.selectedModelId?.trim() || null;
+  const checked = admitted === null ? null : approvals.revision(scope);
+  approvals.checkedAt?.(checked);
+  if (
+    admitted === null ||
+    checked !== admitted ||
+    (!approvalMoved &&
+      claimed.admittedRevision !== undefined &&
+      claimed.admittedRevision !== admitted) ||
+    (readmission &&
+      (readmission.key === null ||
+        approvals.revisionKey(scope) !== readmission.key))
+  )
+    return drop('approval_stale');
   if (model === null) return refuse('model_unresolved');
+  if (surface === 'app_advisor' && !bot)
+    return {
+      ok: false,
+      refusal: 'bot_context',
+      unsent: botRefusal ?? BOT_CONTEXT_UNREAD,
+    };
 
+  const summary =
+    harness === 'claude' &&
+    !continued &&
+    !instructions.some(isContinuationHandoff)
+      ? waitingContinuationHandoff(tab)
+      : null;
+  const delivers =
+    summary === null
+      ? []
+      : (tab.pendingSystemInstructions ?? []).filter(isContinuationHandoff);
+
+  const cowork = isCoworkRoot(scope.workspaceId, intent.cwdRootId);
+  const delegation =
+    voice || isOllamaTurn({ model }) || cowork
+      ? null
+      : await parentDelegation(
+          approvals,
+          harness,
+          scope,
+          approvalMode,
+          bounding,
+        );
+  const subagents = await codexSubagentSettings(
+    {
+      executionHarness: harness,
+      surface,
+      delegation,
+      workspaceId: scope.workspaceId,
+      cowork,
+    },
+    claimed.readPreferences,
+  );
   const parsed = WorkerAgentTurnRunParamsSchema.safeParse({
     turnRunId: claimed.turnRunId,
     scope,
@@ -335,100 +1171,153 @@ export async function buildDaemonTurnRunParams(
       format: WORKER_AGENT_TURN_LAUNCH_FORMAT,
       cwdRootId: intent.cwdRootId,
       repoId: null,
-      surface: 'worktree',
+      surface,
       executionHarness: harness,
-      model: intent.model,
+      model: {
+        ...launchModel,
+        ...(!continued && quickLaunchModel(harness, claimed.quick)),
+      },
       mode: {
-        planMode:
-          (claimed.manualResume === true && tab.planMode === true) ||
-          claimed.retrySettings?.planMode === true ||
-          (mode === null ? false : (mode.planMode ?? tab.planMode === true)),
-        // Plan proposals are a Codex setting; other harnesses carry none.
+        planMode,
         codexProposalMode:
           harness === 'codex' && mode !== null
-            ? (mode.codexProposalMode ?? tab.proposalMode ?? null)
+            ? planMode && awaitsCodexPlan(bounding)
+              ? 'required'
+              : (mode.codexProposalMode ?? tab.proposalMode ?? null)
             : null,
       },
       approval: {
         ...intent.approval,
-        mode: launchApprovalMode(intent.approval.mode, tab.approvalMode),
+        mode: approvalMode,
         policyRevision: admitted,
         admissionId: mintAdmissionId(),
       },
       session: resumed.session,
       instructions: {
-        systemPromptAppend: null,
-        globalInstructionsBlock: null,
+        systemPromptAppend:
+          (agent
+            ? appendAgentInstructions(
+                composed?.systemPromptAppend,
+                agent.instructions,
+              )
+            : composed?.systemPromptAppend) ?? null,
+        globalInstructionsBlock: composed?.globalInstructionsBlock ?? null,
         globalInstructionsSnapshot: resumed.snapshot,
       },
       capabilities: {
         applyGlobalPluginDefaults: false,
-        // Off unless the send explicitly allows it: an intent from before the
-        // permission crossed, or a send that never set it (a PR status bar
-        // or built-in GitHub chat), launches without deferred tools, as every
-        // daemon launch did before the permission crossed.
         deferredToolsAllowed:
-          (!claimed.manualResume || tab.deferredToolsAllowed !== false) &&
+          (message.autoResume === undefined ||
+            bounding.deferredToolsAllowed !== false) &&
+          ((!claimed.manualResume &&
+            !isWorkflowAssistantProject(scope.workspaceId)) ||
+            tab.deferredToolsAllowed !== false) &&
           claimed.retrySettings?.deferredToolsAllowed !== false &&
           intent.capabilities?.deferredToolsAllowed === true,
-        codeGraphToolsAdvertised: false,
-        rtkEnabled: false,
+        codeGraphToolsAdvertised: composed?.codeGraph === true,
+        rtkEnabled:
+          harness === 'claude' ||
+          harness === 'cursor' ||
+          harness === 'copilot' ||
+          harness === 'opencode'
+            ? null
+            : false,
       },
-      delegation: await parentDelegation(
-        approvals,
-        harness,
-        scope,
-        intent.approval.mode,
-        tab,
-      ),
-      codex: null,
+      delegation,
+      codex: subagents,
       executionContext: owner ?? null,
       billing: {
         routes: [],
         subscriptionOverride: null,
         accountProxy: 'off',
-        requiredAccountProxyConnectionId: null,
+        requiredAccountProxyConnectionId:
+          claimed.requiredAccountProxyConnectionId ?? null,
       },
       prompt: {
         messageId: key.messageId,
         blocks: [
-          ...(claimed.hiddenContext
-            ? [{ type: 'text' as const, text: claimed.hiddenContext }]
-            : []),
-          ...(claimed.liveShareQuote
-            ? [{ type: 'text' as const, text: claimed.liveShareQuote }]
-            : []),
-          ...blocks,
+          ...(bot?.opening ?? []).map((text) => ({
+            type: 'text' as const,
+            text,
+          })),
+          ...(summary === null
+            ? []
+            : [{ type: 'text' as const, text: summary }]),
+          ...(replay ? [{ type: 'text' as const, text: replay }] : []),
+          ...[...hidden, memory?.block, bot?.memory].flatMap((text) =>
+            text ? [{ type: 'text' as const, text }] : [],
+          ),
+          ...instructed,
         ],
       },
     },
   });
-  return parsed.success
-    ? { ok: true, params: parsed.data }
-    : refuse('launch_invalid');
+  if (!parsed.success) return drop('launch_invalid');
+  const { providerSessionId, reconstructionSeedId, fork } = resumed.session;
+  const startsChat =
+    providerSessionId === null &&
+    reconstructionSeedId === null &&
+    fork === null &&
+    !seeded &&
+    !carriesHistory &&
+    !goesOn;
+  const namesBranchFrom =
+    startsChat && surface === 'worktree' && !cowork
+      ? branchNamingTextOf(message, tab.messages)
+      : undefined;
+  return {
+    ok: true,
+    params: parsed.data,
+    given,
+    storedSession: {
+      sessionId: tab.sdkSessionId ?? null,
+      fork: tab.claudeForkSessionOnNextSend === true,
+      ...(claudeMoveOf(intent.defaultRoute, tab) && {
+        move: claudeMoveOf(intent.defaultRoute, tab),
+      }),
+    },
+    ...(message.autoResume && { autoResume: true as const }),
+    ...(bounding.approvalMode === undefined && { defaultBound: true as const }),
+    ...(delivers.length > 0 && { delivers }),
+    ...(composed?.globalInstructionsBlock != null && {
+      startedWith: composed.globalInstructionsBlock,
+    }),
+    ...(carriesHistory && { carriesHistory }),
+    ...(knownNotByPerson(message) && { startedByOther: true as const }),
+    ...((cowork
+      ? !coworkMessageGetsSecrets(tab, key.messageId)
+      : limitsProjectTurns(key.scope.projectId) &&
+        isHeldToItsBots(
+          tab,
+          key.messageId,
+          chatTurnStarter(tab, key.messageId, claimed.delegateSent),
+        )) && { withoutSecrets: true as const }),
+    ...(seeded && { seeded: true as const }),
+    ...(memory && { memory }),
+    ...(movedFolder && { movedFolder }),
+    ...(namesBranchFrom !== undefined && { namesBranchFrom }),
+  };
 }
 
-/**
- * CAN-9909 B5a: a Codex parent's delegation, read by the daemon from its own
- * preferences and rules for the sent mode; null for any other harness, and
- * whenever the chat's committed mode is not Full access, recorded (a launch
- * never runs looser than the chat records, and the caller's mode alone
- * never admits it).
- */
-async function parentDelegation(
+export async function parentDelegation(
   approvals: Pick<DaemonChatTurnApprovalAuthority, 'parentDelegation'>,
   harness: WorkerAgentHarness,
   scope: WorkerAgentTurnRunParams['scope'],
-  sentMode: CoreChatTurnLaunchIntent['approval']['mode'],
+  approvalMode: LaunchApprovalMode,
   tab: ChatTab,
 ): Promise<NonNullable<WorkerAgentTurnRunParams['launch']>['delegation']> {
-  if (harness !== 'codex' || !approvals.parentDelegation) return null;
-  // A chat with no recorded mode gets none: never the caller's intent alone.
-  if (tab.approvalMode !== 'full-access') return null;
+  const parent = daemonChildHarness(harness);
+  if (
+    !parent ||
+    !approvals.parentDelegation ||
+    isBotProjectId(scope.workspaceId)
+  )
+    return null;
   return approvals
     .parentDelegation({
       scope,
-      approvalMode: sentMode,
+      harness: parent,
+      approvalMode,
       sessionRules: tab.sessionApprovalRules,
     })
     .catch(() => null);

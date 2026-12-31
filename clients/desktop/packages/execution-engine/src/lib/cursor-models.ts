@@ -1,4 +1,4 @@
-import type { SessionConfigOption } from '@agentclientprotocol/sdk';
+import type { SessionConfigOption } from '@agentclientprotocol/sdk/unstable';
 import type { CursorModelEntry } from '../types/cursor-models';
 import {
   cursorThinkingLevelsFromConfigOptions,
@@ -7,22 +7,17 @@ import {
 import { isSyntacticallyValidModelId } from './model-id';
 
 const PREFIX = 'cursor:';
-/** The Auto identity advertised by the pinned Cursor ACP runtime. */
 export const CURSOR_AUTO_MODEL_ID = 'default[]';
 
 function validRawModelId(value: string): boolean {
   if (!isSyntacticallyValidModelId(value)) return false;
   try {
-    // The persisted namespace must also fit the shared harness-policy bound.
-    // Encoding preserves arbitrary vendor punctuation and Unicode losslessly.
     return isSyntacticallyValidModelId(`${PREFIX}${encodeURIComponent(value)}`);
   } catch {
-    // A lone UTF-16 surrogate cannot be encoded as a lossless UTF-8 identity.
     return false;
   }
 }
 
-/** Persist opaque ACP IDs separately from native and gateway model identities. */
 export function toCursorModelId(rawModelId: string): string {
   if (!validRawModelId(rawModelId)) throw new Error('Invalid Cursor model.');
   return rawModelId === CURSOR_AUTO_MODEL_ID
@@ -58,7 +53,6 @@ function validLabel(label: string): boolean {
   );
 }
 
-/** Interpret only ACP parameter suffixes for display; execution IDs stay opaque. */
 export function cursorModelLabelParts(raw: string): {
   base: string;
   qualifier?: string;
@@ -76,11 +70,6 @@ export function cursorModelLabelParts(raw: string): {
   };
 }
 
-/**
- * Display-only maker for the model namespaces advertised by Cursor. Unknown
- * namespaces remain unclaimed. Never use a display label to infer identity or
- * use this classification to decide which runtime may execute a model.
- */
 export function getCursorModelVendor(model: string): string | undefined {
   const raw = getRawCursorModelId(model);
   if (!raw) return undefined;
@@ -98,24 +87,14 @@ export function getCursorModelVendor(model: string): string | undefined {
   return namespaces.find(([prefix]) => base.startsWith(prefix))?.[1];
 }
 
-/**
- * Model catalog extension of the pinned runtime; its model picker names every
- * variant by its bare slug, so readable names come from here. The response
- * shape (`{ models: [{ value: <base ID>, name }] }`) was observed on the pinned
- * CLI rather than documented, so anything else simply yields no names.
- */
-// The same response carries each model's settable options (see
-// `cursorModelConfigOptionsFromListing` in `cursor-thinking.ts`).
 export const CURSOR_MODEL_NAMES_METHOD = 'cursor/list_available_models';
 
-/** Canopy names Anthropic models by family and writes `GPT 5.5`. */
 export function canopyModelName(name: string): string {
   return name
     .replace(/^Claude (?=[A-Za-z])/, '')
     .replace(/^GPT-(?=\d)/, 'GPT ');
 }
 
-/** Best-effort base-slug → display-name map; malformed metadata is dropped. */
 export function cursorModelNamesFromAcp(
   response: unknown,
 ): Map<string, string> {
@@ -143,7 +122,6 @@ export function cursorModelNamesFromAcp(
   return names;
 }
 
-/** Bound and validate vendor metadata before exposing it through IPC or UI. */
 export function cursorModelsFromAcp(
   configOptions: readonly SessionConfigOption[],
   names: ReadonlyMap<string, string> = new Map(),

@@ -36,13 +36,14 @@ import {
 import type { CopilotSelectionIdentity } from '@canopy/protocol/copilot-selection';
 import type { DaemonPreferenceDocument } from './preferences';
 
+export const COPILOT_OPEN_DEADLINE_MS = 120_000;
+
 const owners = new WeakSet<object>();
 type Selection = CopilotGrantAuthorityOptions['selection'] & {
   abandon(identity: CopilotSelectionIdentity): Promise<void>;
   prepare(
     identity: CopilotSelectionIdentity,
     expectedGeneration: string | null,
-    /** The nonce P4 minted with a lineage setup intent; absent lets the host mint one. */
     pinGeneration?: string,
   ): Promise<boolean>;
 };
@@ -52,15 +53,12 @@ export interface CopilotVaultPilotOptions extends Omit<
   'probe' | 'recipient' | 'selection'
 > {
   completed?: CopilotLocalHostOptions['completed'];
+  rejected?: CopilotLocalHostOptions['rejected'];
   capable(): boolean;
-  /** Trusted boot recovery; the existing receipt reaper, never a credential recovery port. */
   recoverRuntimeReceipts?(): Promise<void>;
-  /** Stable trusted receipt-directory owner across wrappers/families; absent uses the host's default namespace. */
   runtimeReceiptOwner?: object;
-  /** Qualification handoff's synchronous P1/binding/host/publication agreement; absent for P6 setup. */
   qualificationAdmission?(): boolean;
   selection: Selection;
-  /** Forward this setup override, or the projected launch owner, to the runtime spawner. */
   start(
     policyKey: string | undefined,
     signal: AbortSignal,
@@ -98,7 +96,6 @@ export interface CopilotVaultPilot {
   quiesce(): Promise<void>;
   close(): void;
 }
-/** Internal trusted composition. No daemon entrypoint or grant is selected by this factory. */
 export function createCopilotVaultPilot(
   options: CopilotVaultPilotOptions,
 ): CopilotVaultPilot {
@@ -165,7 +162,6 @@ export function createCopilotVaultPilot(
           host.recipient.admitted(handle, head, generation),
         ),
       deliver(handle, access, expiresAt) {
-        // Delivery is synchronous; a handle belongs to exactly one private host.
         let delivered = false;
         for (const host of hosts) {
           const binding = snapshot();
@@ -339,7 +335,7 @@ export function createCopilotVaultPilot(
   });
   lifetime.onQuiesce(() => {
     closed = true;
-    revoke(); // Reuse local-host cancellation for active work and pending starts.
+    revoke();
   });
   function snapshot():
     | { head: NonNullable<CopilotAuthorityRecord['head']>; generation: number }
@@ -414,7 +410,7 @@ export function createCopilotVaultPilot(
         publicationGeneration: captured,
         audience,
         purpose,
-        deadline: performance.now() + 120_000,
+        deadline: performance.now() + COPILOT_OPEN_DEADLINE_MS,
       };
       const host = createCopilotLocalRecipientHost({
         capable: () => options.capable(),
@@ -448,6 +444,7 @@ export function createCopilotVaultPilot(
         },
         present: (handle, epoch) => authority.present(handle, epoch),
         completed: options.completed,
+        rejected: options.rejected,
       });
       hosts.add(host);
       const cancel = (): void => host.close();
@@ -504,11 +501,6 @@ function selectionKeys(
   };
 }
 
-/**
- * CAN-10637 (q-4 b): the Copilot selection receipt's three keys in the
- * daemon's own preferences document. No document, or one whose authority
- * isn't readable, fails closed, as main's served defaults do.
- */
 export function daemonCopilotSelectionRepository(
   document: () => DaemonPreferenceDocument | undefined,
 ): CopilotSelectionRepository {
@@ -533,7 +525,6 @@ export function daemonCopilotSelectionRepository(
   };
 }
 
-/** Main's qualification handoff control, under the data root (CAN-4513 P9). */
 const COPILOT_HANDOFF_FOLDER = 'copilot-qualification';
 const COPILOT_HANDOFF_CONTROL = 'handoff-control.v1.json';
 
@@ -546,12 +537,6 @@ function absent(error: unknown): boolean {
   );
 }
 
-/**
- * How the pilot journal opens when the vault has none yet. Only an absent
- * handoff control is a fresh vault; anything else, an unreadable path or a
- * handoff folder that isn't a real, owner-only directory included, opens
- * only an existing journal.
- */
 export function daemonCopilotPilotInitialization(
   dataRoot: string,
   secureFiles: Pick<PlatformSecureFileServices, 'permissions'>,
@@ -560,9 +545,6 @@ export function daemonCopilotPilotInitialization(
   const path = join(folder, COPILOT_HANDOFF_CONTROL);
   const fresh = { kind: 'initialize-unused', hostFence: 'absent' } as const;
   return async () => {
-    // lstat, as main's reader: a symlinked folder is never followed to ENOENT.
-    // Main's reader refuses a folder that isn't owner-only before it looks
-    // for the control, so a missing control there proves nothing either.
     try {
       if (!(await lstat(folder)).isDirectory()) return { kind: 'existing' };
       const permission = await secureFiles.permissions({
@@ -584,7 +566,6 @@ export function daemonCopilotPilotInitialization(
   };
 }
 
-/** The provider side trusted composition supplies (C2's production sources). */
 export interface DaemonCopilotPilotRuntime {
   readonly start: CopilotVaultPilotOptions['start'];
   capable(): boolean;
@@ -600,39 +581,19 @@ export type DaemonCopilotPilotVerification =
 
 export interface DaemonCopilotPilotHandle {
   readonly pilot: CopilotVaultPilot;
-  /**
-   * The published import's use probe: one fresh model discovery through the
-   * pilot, recorded as the attempt's use. Single-flight (a call joins a run
-   * in flight); never throws.
-   */
   verify(): Promise<DaemonCopilotPilotVerification>;
-  /**
-   * The import published (or recovery republished) the grant: reopens the
-   * pilot's recipient admission and starts the use probe behind the reply.
-   * Nothing once stopped.
-   */
   published(): void;
-  /**
-   * Revokes recipient admission, which cancels a use probe in flight, and
-   * settles when that probe has. Nothing reopens or probes afterwards.
-   */
   stop(): Promise<void>;
 }
 
-/**
- * CAN-10637: the daemon's Copilot vault pilot over the one pilot state the
- * vault issues, and its use probe. Composes nothing else; the caller wires
- * the import's publication to it.
- */
 export function composeDaemonCopilotPilot(options: {
   readonly state: CopilotPilotState;
   readonly repository: CopilotVaultPilotOptions['repository'];
   readonly probeKeyIfDue: CopilotVaultPilotOptions['probeKeyIfDue'];
   readonly selection: CopilotSelectionReceiptPort;
-  /** Tests only: stands for a new process (the default is this one). */
   readonly processLifetime?: object;
   readonly runtime: DaemonCopilotPilotRuntime;
-  /** Whether the import's publication is current. */
+  readonly rejected?: CopilotVaultPilotOptions['rejected'];
   current(): boolean;
 }): DaemonCopilotPilotHandle {
   const { state, runtime } = options;
@@ -656,16 +617,14 @@ export function composeDaemonCopilotPilot(options: {
         runtime.recoverRuntimeReceipts?.() ?? Promise.resolve(),
     }),
     completed: (evidence) => report?.(evidence),
+    rejected: options.rejected,
   });
-  // Closed until an import or recovery has revalidated and published the
-  // persisted grant: a restart never admits a recipient on its own.
   pilot.revoke();
   let stopped = false;
   const use = createCopilotMigrationUse({
     state,
     current: () => options.current(),
     async discoverModels(operationId, completed): Promise<void> {
-      // Only this operation's completion is evidence.
       report = (evidence): void => {
         if (evidence.binding.audience.operationId === operationId)
           completed(evidence);
@@ -702,7 +661,6 @@ export function composeDaemonCopilotPilot(options: {
   async function verifyOnce(): Promise<DaemonCopilotPilotVerification> {
     if (stopped || !options.current()) return 'not-ready';
     const { binding: b, authority } = state.read();
-    // Disconnect clears the authority head; the attempt's record outlives it.
     if (
       !b ||
       b.phase !== 'published' ||

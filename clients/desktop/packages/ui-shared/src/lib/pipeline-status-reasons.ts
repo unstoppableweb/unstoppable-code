@@ -4,7 +4,6 @@ export interface PipelineStatusReason {
   readonly provider?: string;
   readonly code: string;
   readonly resets_at?: string;
-  /** Whose credits a `credits_depleted` reason ran out of. */
   readonly account_scope?: string;
 }
 
@@ -15,11 +14,6 @@ export interface PipelineStatusReasonGroup {
   helper: string;
 }
 
-/**
- * A step refused because its AI Credits ran out (CAN-5727). A provider's own
- * workspace credits (a native Codex account) are not AI Credits, and a
- * reason that doesn't say whose credits ran out never claims to be either.
- */
 function ranOutOfAiCredits(reason: PipelineStatusReason): boolean {
   return (
     reason.code === 'credits_depleted' && reason.account_scope === 'ai_credits'
@@ -49,6 +43,9 @@ export function formatPipelineReasonResetTime(iso: string): string {
   }).format(new Date(iso));
 }
 
+export const PIPELINE_RESUME_HELPER =
+  'Resume this run when you are ready. Completed steps will be retained.';
+
 export function pipelineStatusReasonCopy(reason: PipelineStatusReason): {
   heading: string;
   helper: string;
@@ -56,35 +53,27 @@ export function pipelineStatusReasonCopy(reason: PipelineStatusReason): {
   if (reason.kind === 'provider_sign_in')
     return {
       heading: 'Paused for Codex login.',
-      helper:
-        'Resume this run when you are ready. Completed steps will be retained.',
+      helper: PIPELINE_RESUME_HELPER,
     };
   if (reason.kind === 'app_shutdown')
     return {
       heading: 'Application stopped.',
-      helper:
-        'Resume this run when you are ready. Completed steps will be retained.',
+      helper: PIPELINE_RESUME_HELPER,
     };
-  // A remote owner that stayed away past its lease or stopped answering
-  // (CAN-6102), and a run checkpointed so its host could roll over (CAN-6199).
   if (reason.kind === 'owner_lost')
     return {
       heading: 'Paused when the connection to this run was lost.',
-      helper:
-        'Resume this run when you are ready. Completed steps will be retained.',
+      helper: PIPELINE_RESUME_HELPER,
     };
   if (reason.kind === 'host_rollover')
     return {
       heading: 'Paused while the machine running it was replaced.',
-      helper:
-        'Resume this run when you are ready. Completed steps will be retained.',
+      helper: PIPELINE_RESUME_HELPER,
     };
-  // The background service hosting the run stopped unexpectedly (CAN-6481).
   if (reason.kind === 'core_lost')
     return {
       heading: 'Paused when the background service stopped',
-      helper:
-        'Resume this run when you are ready. Completed steps will be retained.',
+      helper: PIPELINE_RESUME_HELPER,
     };
   const provider = providerLabel(reason);
   if (ranOutOfAiCredits(reason))
@@ -161,8 +150,6 @@ export function groupPipelineStatusReasons(
 ): PipelineStatusReasonGroup[] {
   const grouped = new Map<string, PipelineStatusReason[]>();
   for (const reason of reasons ?? []) {
-    // Credit pauses keep their billing source apart: each has its own
-    // recovery steps (CAN-5727).
     const scope =
       reason.code === 'credits_depleted'
         ? `:${reason.account_scope ?? 'unknown'}`

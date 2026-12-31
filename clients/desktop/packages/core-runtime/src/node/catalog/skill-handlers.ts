@@ -46,7 +46,6 @@ export interface CatalogSkillErrorSpec {
 const NEVER = { kind: 'never' } as const;
 const SAME_REQUEST = { kind: 'same_request' } as const;
 
-/** Wire error per refusal: fixed Canopy-authored text (CAN-4123 D18). */
 export const CATALOG_SKILL_REFUSAL_ERRORS: Readonly<
   Record<CatalogSkillRefusal, CatalogSkillErrorSpec>
 > = {
@@ -138,7 +137,6 @@ export const CATALOG_SKILL_REFUSAL_ERRORS: Readonly<
 
 type SkillOperation = keyof typeof CORE_CATALOG_SKILL_CODES;
 
-/** The refusal an unexpected or unlisted error becomes, per operation. */
 const FAILURE_REFUSALS: Readonly<Record<SkillOperation, CatalogSkillRefusal>> =
   {
     list: 'skills-unavailable',
@@ -161,7 +159,6 @@ function errorOf(
   return new CanopyOperationError({ kind, code, message, retry }, cause);
 }
 
-/** The typed error a host throw answers with for `operation` (CAN-4124 D12). */
 function skillError(
   operation: SkillOperation,
   error: unknown,
@@ -195,7 +192,6 @@ const keyReusedConflict = (): CanopyOperationError =>
     retry: NEVER,
   });
 
-/** Install results list entry ids only as far as a ledger outcome can hold them (CAN-5873 D2). */
 const INSTALL_RESULT_MAX_ENTRY_IDS = 500;
 
 function installResult(
@@ -221,11 +217,6 @@ type UpdatesCheckRow = {
   updateAvailable: boolean;
 };
 
-/**
- * The compact update-check result (CAN-5898): counts for every checked skill,
- * and the skills with an update only as far as a ledger outcome can hold
- * them. The full map stays with the skill service.
- */
 function updatesCheckResult(rows: readonly UpdatesCheckRow[]): {
   updates: (UpdatesCheckRow & { entryId: string })[];
   checkedCount: number;
@@ -277,7 +268,6 @@ export function createCoreSkillCatalogHandlers(options: {
     params: { _meta: { idempotencyKey: string } } & Record<string, unknown>;
     decode: (outcome: unknown) => Result | null;
     effect: () => Promise<Result>;
-    /** Pre-commit abort error when a failure follows caller cancel or deadline. */
     abortError?: () => CanopyOperationError | null;
     cleanup?: () => void;
   }): Promise<Result> =>
@@ -293,7 +283,6 @@ export function createCoreSkillCatalogHandlers(options: {
           try {
             return await guarded(request.operation, request.effect);
           } catch (error) {
-            // Recorded as cancelled/deadline_exceeded: a same-key retry replays it (CAN-9910 D2e).
             const abortErr = request.abortError?.();
             if (abortErr) throw abortErr;
             throw error;
@@ -302,11 +291,6 @@ export function createCoreSkillCatalogHandlers(options: {
       })
       .finally(() => request.cleanup?.());
 
-  /**
-   * The abort a host checks for one call. Once committed, cancel/deadline is
-   * answered outcome unknown and the change finishes; with `stopOnDeadline`
-   * (install, CAN-9911 S6), a pre-commit deadline aborts before `source.json`.
-   */
   const abortOf = (
     context: CanopyHandlerContext,
     stopOnDeadline = false,
@@ -412,7 +396,6 @@ export function createCoreSkillCatalogHandlers(options: {
         });
       },
       'core.catalog.skill.remove': (params, context) => {
-        // A queued remove honours its request's abort and deadline.
         const { abort, ...ctl } = abortOf(context, true);
         return keyed({
           kind: 'core.catalog.skill.remove',

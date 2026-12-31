@@ -4,7 +4,6 @@ import { isSyntacticallyValidModelId } from './model-id';
 
 const PREFIX = 'copilot:';
 
-/** Never merge account-billed identities with native or gateway identities. */
 export function toCopilotModelId(raw: string): string {
   if (!isSyntacticallyValidModelId(raw))
     throw new Error('Invalid Copilot model.');
@@ -36,7 +35,6 @@ function record(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
 }
 
-/** Validate vendor metadata at the boundary; no SDK import in browser code. */
 export function copilotModelsFromSdk(value: unknown): CopilotModelEntry[] {
   if (!Array.isArray(value) || value.length > 1000)
     throw new Error('Copilot models are unavailable. Try connecting again.');

@@ -8,11 +8,6 @@ import type { PipelinePreferenceLocator } from '@canopy/execution-engine/types/p
 import { isPathInside } from '../lib/path-safety';
 import { getUserPipelinesDir } from './config-paths';
 
-/**
- * CAN-9910: the saved user workflow a child names, by ID or by its file in
- * the saved workflows folder (whose resolved `pipelineId` is only the file's
- * basename); `undefined` for any other child.
- */
 export async function savedUserChildWorkflowId(
   pipelineId: string,
   preferenceLocator?: PipelinePreferenceLocator,

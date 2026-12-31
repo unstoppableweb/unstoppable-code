@@ -15,10 +15,6 @@ interface ArchivedChatTarget {
   chatId: string;
 }
 
-/**
- * The in-process archive caller supplies its existing chat state. A daemon
- * archive instead reads a fresh routed snapshot at each idle check.
- */
 export interface ArchivedChatStateReads {
   readCompatibilityArchive(
     scope: ChatScopeKey,
@@ -32,12 +28,6 @@ export interface ArchivedChatStateReads {
   isDispatchInFlight(target: ChatScopeKey & { chatId: string }): boolean;
 }
 
-/**
- * An auto-archive (`keepSession`) leaves the provider session alive so work
- * still running can stream and un-archive the chat. Once the session can no
- * longer start a turn by itself, release it; restoring the chat and sending
- * resumes the same provider session.
- */
 export function releaseArchivedChatSessionWhenIdle(
   target: ArchivedChatTarget,
   chatState: ArchivedChatStateReads | 'daemon',
@@ -53,7 +43,6 @@ async function confirmArchivedChatRelease(
 ): Promise<IdleChatSessionReleaseDecision> {
   if (deferredToolsReloadCoordinator.hasActiveReload(target)) return 'wait';
   if (chatState === 'daemon') return confirmDaemonArchiveRelease(target);
-  // An accepted send not yet handed to the session host.
   if (chatState.isDispatchInFlight(target)) return 'wait';
   const scope = { projectId: target.projectId, worktreeId: target.worktreeId };
   const archived = await chatState.readCompatibilityArchive(
@@ -61,7 +50,6 @@ async function confirmArchivedChatRelease(
     target.chatId,
     false,
   );
-  // Restored or un-archived by a continuation: an open chat keeps its session.
   if (!archived) return 'retain';
   const live = await chatState.getCompatibilityTabs(scope, {
     chatIds: [target.chatId],
@@ -71,8 +59,6 @@ async function confirmArchivedChatRelease(
   return 'release';
 }
 
-/** One revision covers the archive, open tabs and accepted work. The daemon
- * refuses an archive with a pending plan exit at commit. */
 async function confirmDaemonArchiveRelease(
   target: ArchivedChatTarget,
 ): Promise<IdleChatSessionReleaseDecision> {

@@ -70,11 +70,6 @@ const APPLY =
     'core.catalog.recommendedPlugins.apply'
   ];
 
-/**
- * A project refusal on the apply's wire. Main reads a code-less `not_found`
- * or `failed_precondition` as a lease fence that may follow the effect, so a
- * definite refusal keeps the workspace code the apply declares (CAN-9911).
- */
 function applyRefusal(error: unknown): unknown {
   const wire = toCoreWorkspaceMetadataWireError(
     APPLY,
@@ -87,7 +82,6 @@ function applyRefusal(error: unknown): unknown {
   return new CanopyOperationError({ kind, message, retry }, wire);
 }
 
-/** Stay inside the enclosing keyed write. Re-entering its queue would wait on ourselves. */
 async function install(
   ports: RecommendedPluginPorts,
   spec: NonNullable<CatalogRecommendedPluginItem['installSpec']>,
@@ -99,7 +93,6 @@ async function install(
     repo = validateMarketplaceRepoInput(spec.repo);
     normalized = parseGitHubRepoString(repo);
   } catch (error) {
-    // The validator's messages name only the repository input.
     return error instanceof Error
       ? error.message
       : 'Invalid GitHub repository.';
@@ -143,7 +136,6 @@ async function install(
     (row) => row.name.trim().toLowerCase() === name,
   );
   if (!plugin) {
-    // Recovery must bypass the normal provider update TTL.
     const refreshed = await plugins.refreshMarketplaces({
       providerUpdates: 'always',
     });
@@ -156,7 +148,6 @@ async function install(
       );
   }
   if (!plugin) return `Plugin ${spec.pluginName} not found in ${repo}.`;
-  // A plugin without a source URL is local to its marketplace.
   const listedUrl: unknown = Reflect.get(Object(plugin.externalSource), 'url');
   if (!listedUrl) return undefined;
   const pluginName = validateCatalogTextInput(plugin.name, 'pluginName');
@@ -181,7 +172,6 @@ async function install(
     : (installed.error ?? 'Failed to install plugin.');
 }
 
-/** Resolve only the checked-out manifest's recommendations. Never take install targets from IPC. */
 export function createRecommendedPluginsApply(
   ports: RecommendedPluginPorts,
 ): CoreCatalogPluginWriteHost['applyRecommendedPlugins'] {
@@ -242,9 +232,6 @@ export function createRecommendedPluginsApply(
           });
           continue;
         }
-        // A nested host may decline one install. Never hand back the entire
-        // apply to main after an earlier item could already have committed.
-        // A typed refusal's message is wire-safe; anything else stays generic.
         const error = await install(ports, item.installSpec, origin).catch(
           (cause: unknown) =>
             cause instanceof CanopyOperationError
@@ -290,8 +277,6 @@ export function createRecommendedPluginsApply(
       _meta: { idempotencyKey, pluginDefaultsPreimage, expectedCloudAccountId },
     });
     try {
-      // Retain the proven peer's grants and attribute its receipt to the
-      // validated window or paired device. No authority comes from params.
       const saved = CoreWorkspacePluginsUpdateResultSchema.parse(
         await ports.workspace.update(params, {
           ...context,

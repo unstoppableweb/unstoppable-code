@@ -36,13 +36,8 @@ import type {
 import { buildFileEditorDecorations } from './file-comment-markers';
 import { Tooltip } from '@canopy/ui-shared';
 
-// Configure Monaco's loader at module evaluation. Since this file is only
-// imported via the lazy `EditableFilePanel` boundary, the configure call
-// (and the worker imports it pulls in) only runs when an editable file tab
-// is opened.
 configureMonaco();
 
-/** The precise editor range (1-based, exact columns) of a captured selection. */
 export interface EditorSelectionRange {
   startLine: number;
   startColumn: number;
@@ -51,26 +46,18 @@ export interface EditorSelectionRange {
   text: string;
 }
 
-/** The chat tab a captured selection was staged on. */
 export interface SelectionCaptureTarget {
   tabId: string;
   title: string;
 }
 
 interface MonacoFileEditorProps {
-  /** Tab id used to retain scroll position across mount/unmount. */
   tabId: string;
   filePath: string;
   language: string;
   value: string;
   onChange: (value: string) => void;
-  /** Shows the content without accepting edits. */
   readOnly?: boolean;
-  /**
-   * Indents with this many spaces instead of the width Monaco detects from
-   * the content. Set on the model, because editor-level indentation options
-   * change the defaults of every standalone editor.
-   */
   fixedIndentSize?: number;
   revealReady?: boolean;
   presentation?: {
@@ -83,15 +70,9 @@ interface MonacoFileEditorProps {
   onSelectionComment?: (selection: FileEditorCommentSelection | null) => void;
   onOpenAnnotation?: (annotationId: string, anchorRect: DOMRect) => void;
   onOpenCommentThread?: (threadId: string, anchorRect: DOMRect) => void;
-  /**
-   * When provided, the editor context-menu action and ⌘/Ctrl+L hand the exact
-   * selection to the chat composer as staged context (CAN-1250). Returns the
-   * chat tab the selection was staged on, or `null` when nothing was staged.
-   */
   onAddSelectionToChat?: (
     range: EditorSelectionRange,
   ) => SelectionCaptureTarget | null;
-  /** Activates the chat tab a confirmation names (composer usually hidden). */
   onShowSelectionTarget?: (tabId: string) => void;
 }
 
@@ -102,13 +83,8 @@ export interface FileEditorCommentSelection {
   anchorRect: DOMRect;
 }
 
-// Monaco's stable MouseTargetType enum value for the glyph margin. Checking
-// target.element alone is unreliable because pseudo-elements and overlay
-// layers can make the reported element the margin container instead of the
-// decoration node carrying our class.
 const MONACO_GUTTER_GLYPH_MARGIN_TARGET = 2;
 const REVEAL_FLASH_DURATION_MS = 1600;
-// Long enough to read the destination and click through to it.
 const CAPTURE_CONFIRMATION_DURATION_MS = 4000;
 
 function readIsDark(): boolean {
@@ -154,11 +130,6 @@ export function MonacoFileEditor({
   const [isDark, setIsDark] = useState(readIsDark);
   const [editorVersion, setEditorVersion] = useState(0);
   const [editorReady, setEditorReady] = useState(false);
-  // Transient "Added to Chat" confirmation at the selection's end. The
-  // composer is usually hidden behind the same panel leaf as the editor, so a
-  // successful capture needs visible feedback with a click-through (View) to
-  // the destination chat tab — or the capture reads as a no-op. The target's
-  // title survives only in the hover tooltip.
   const [captureConfirmation, setCaptureConfirmation] = useState<{
     top: number;
     left: number;
@@ -185,9 +156,6 @@ export function MonacoFileEditor({
     onOpenAnnotation,
     onOpenCommentThread,
   };
-  // The editor instance persists across file switches (the `path` prop swaps
-  // models without remounting), so callbacks registered once in `onMount` read
-  // the latest prop values through refs instead of stale closures.
   const presentationRef = useRef(presentation);
   presentationRef.current = presentation;
   const filePathRef = useRef(filePath);
@@ -229,8 +197,6 @@ export function MonacoFileEditor({
     );
   }, [annotations, commentThreads, editorVersion, value]);
 
-  // Runs after each model attach (editorVersion), overriding the width Monaco
-  // detected when it created the model.
   useEffect(() => {
     if (fixedIndentSize === undefined) return;
     editorRef.current?.getModel()?.updateOptions({
@@ -272,8 +238,6 @@ export function MonacoFileEditor({
     [clearRevealFlash],
   );
 
-  // A new request replaces the old range, including a plain-file open. Edits
-  // do not clear or replay a presentation. A model switch is a fresh target.
   useEffect(() => {
     revealedRevisionRef.current = null;
     clearRevealFlash();
@@ -295,9 +259,6 @@ export function MonacoFileEditor({
       revealedRevisionRef.current === presentation.revision
     )
       return;
-    // A comparison changes the editor's available height in this commit.
-    // Refresh Monaco's geometry before revealing, rather than centering with
-    // the previous height until automaticLayout's ResizeObserver catches up.
     editor.layout();
     const lineCount = model.getLineCount();
     const line = Math.min(lineCount, Math.max(1, presentation.line));
@@ -307,7 +268,6 @@ export function MonacoFileEditor({
     );
     revealedRevisionRef.current = presentation.revision;
     if (editor.hasTextFocus()) {
-      // Someone is typing: show the range without moving their caret.
       editor.revealLineInCenterIfOutsideViewport(line);
     } else {
       editor.revealLineInCenter(line);
@@ -383,11 +343,6 @@ export function MonacoFileEditor({
     };
   }, []);
 
-  /**
-   * Reveal + flash a captured range. Returns false when the editor is not
-   * ready or the model has not (yet) loaded enough lines — the caller then
-   * leaves the pending stash in place for the content-ready effect below.
-   */
   const tryRevealRange = useCallback(
     (detail: RevealEditorRangeDetail): boolean => {
       const editor = editorRef.current;
@@ -418,9 +373,6 @@ export function MonacoFileEditor({
     [flashRange],
   );
 
-  // Reveal a captured range when its composer chip is focused/clicked.
-  // Filtered by file path: every mounted editor hears the document event, but
-  // only the one showing that file reacts.
   useEffect(() => {
     const handler = (event: Event): void => {
       if (!(event instanceof CustomEvent)) return;
@@ -447,9 +399,6 @@ export function MonacoFileEditor({
     };
   }, [tryRevealRange]);
 
-  // App Advisor dispatches the same selection capture behavior exposed by the
-  // context menu and keyboard shortcut. Scope the request to the active
-  // file tab so split layouts cannot stage a selection from another editor.
   useEffect(() => {
     const handler = (event: Event): void => {
       if (!(event instanceof CustomEvent)) return;
@@ -475,9 +424,6 @@ export function MonacoFileEditor({
     };
   }, [confirmCapture, dispatchSelectionToChat, tabId]);
 
-  // A reveal requested before this editor existed (chip clicked while the file
-  // tab was closed or still loading) is stashed; pick it up once the editor is
-  // mounted and the model actually has the file's content.
   useEffect(() => {
     if (!editorReady || value.length === 0) return;
     const pending = peekPendingEditorRangeReveal(filePath);
@@ -489,8 +435,6 @@ export function MonacoFileEditor({
   const preserveEditorSelection = (
     e: ReactMouseEvent<HTMLButtonElement>,
   ): void => {
-    // Prevent the editor from treating this as a click that collapses the
-    // selection before the confirmation click is handled.
     e.preventDefault();
     e.stopPropagation();
   };
@@ -512,20 +456,10 @@ export function MonacoFileEditor({
   };
 
   return (
-    // Blocked from session replay with the file content it edits. Monaco's
-    // body-level `.monaco-aria-container` is the recorder's `blockSelector`.
     <div className={`${POSTHOG_REPLAY_BLOCK_CLASS} relative min-h-0 flex-1`}>
       <Editor
         height="100%"
-        // `@monaco-editor/react` applies `className` to the editor's container
-        // node (`getContainerDomNode()`), which is exactly where Monaco's hover
-        // service appends the find-widget button tooltips (`.monaco-hover`). The
-        // scoped rule in globals.css uses this class to hide those hover overlays
-        // while the pointer is over find-widget controls so they stop flickering
-        // over and blocking the toolbar buttons in a narrow editor.
         className="canopy-monaco-file-editor"
-        // Stable hook for E2E interaction with the editor surface. The wrapper is
-        // the outer container `@monaco-editor/react` spreads these props onto.
         wrapperProps={{ 'data-testid': 'monaco-file-editor' }}
         path={filePath}
         language={language}
@@ -544,14 +478,7 @@ export function MonacoFileEditor({
           });
           setEditorVersion((current) => current + 1);
           setEditorReady(true);
-          // Cmd/Ctrl+S is owned solely by the window-level global shortcut so a
-          // single keypress cannot reach two save handlers (CAN-1426). Monaco no
-          // longer registers its own save command here.
 
-          // Restore prior scroll position for this tab. Monaco lays out
-          // asynchronously after content is set, so defer one frame so
-          // setScrollTop/setScrollLeft are not clamped against a stale
-          // scroll height.
           let disposed = false;
           let restoreFrameId: number | null = null;
           editor.onDidDispose(() => {
@@ -667,12 +594,6 @@ export function MonacoFileEditor({
             });
           });
 
-          // Selection → composer capture (CAN-1250): a context-menu action that
-          // also owns the ⌘/Ctrl+L keybinding, matching the terminal pane's
-          // "Send to Chat" shortcut. The normal mouse flow is owned by the
-          // completed-selection menu emitted from `onMouseUp` above. Hosts
-          // without a chat to stage into (the workflow YAML tab) get no action
-          // rather than a menu item that does nothing.
           if (onAddSelectionToChatRef.current) {
             editor.addAction({
               id: 'canopy.sendSelectionToChat',
@@ -690,13 +611,6 @@ export function MonacoFileEditor({
             });
           }
 
-          // Monaco renders the find-widget button tooltips as an overlay that
-          // sits on top of the toolbar in a narrow editor, which globals.css
-          // hides. Mirror each control's `aria-label` onto a native `title` so
-          // hovering shows a standard browser tooltip positioned by the cursor
-          // instead — it never overlaps or blocks the buttons. Applied lazily on
-          // first hover (delegated, capture phase) so we don't have to observe
-          // the lazily-created find widget.
           const rootNode = editor.getDomNode();
           const applyNativeTitle = (event: MouseEvent): void => {
             const target = event.target;
@@ -718,8 +632,6 @@ export function MonacoFileEditor({
         options={editorOptions}
       />
       {captureConfirmation !== null && (
-        // The positioned span (not the tooltip wrapper, which is `relative`)
-        // anchors the chip at the captured selection.
         <span
           className="absolute z-20"
           style={{

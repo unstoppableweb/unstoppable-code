@@ -21,16 +21,10 @@ import { assertDerivedChatStorageConfined } from './chat-host-reads';
 import { requireDaemonChatWriter } from './chat-host-scope';
 import { daemonChatExecutionUncomposed } from './chat-host-sessions';
 
-/**
- * One scope of a device move. The discovery index only selects scopes.
- * Decide against the latest live tabs inside the writer, including a chat
- * added since discovery. Never load or replace a transcript for this change.
- */
 export function createMcpRefRewriteModule(options: {
   dataRoot: string;
   ownership: readonly StorageOwnershipRow[];
   getRepository: () => ChatStateV2Repository | undefined;
-  /** The host's admission around the module (scope deletion fences). */
   admit?: (module: RuntimeModule) => RuntimeModule;
 }): RuntimeModule {
   const rewrite = async (

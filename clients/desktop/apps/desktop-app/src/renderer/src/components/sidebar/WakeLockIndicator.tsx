@@ -9,19 +9,10 @@ import { useNavigationStore } from '@/stores/navigationStore';
 import { SnoozeIcon } from '../icons/SnoozeIcon';
 
 interface WakeLockIndicatorViewProps {
-  /** The wake-lock state to present; `null` renders nothing. */
   state: WakeLockState | null;
   onClick: () => void;
 }
 
-/**
- * Presentational half of {@link WakeLockIndicator}: the button for a given
- * wake-lock state. It floats in the bottom-right corner of the main shell
- * over arbitrary content, so it wears the secondary button's own surface and
- * a written label; a bare glyph there looked like a stray icon. Split out so the dev-only Change review
- * page can show the shipping markup with a seeded state instead of waiting
- * on a live agent to hold the lock.
- */
 export function WakeLockIndicatorView({
   state,
   onClick,
@@ -68,11 +59,6 @@ export function WakeLockIndicatorView({
   );
 }
 
-/**
- * The live "Sleep paused" pill. It renders (and subscribes to wake-lock
- * state) only while Settings → Labs → Early access is off; early
- * access hides it. The wake lock itself is unaffected by the switch.
- */
 export function WakeLockIndicator(): JSX.Element | null {
   const experimentalFeaturesEnabled = useLabsExperimentEnabled('sidebar');
   if (experimentalFeaturesEnabled) {
@@ -110,9 +96,7 @@ function LiveWakeLockIndicator(): JSX.Element | null {
           setState(initialState);
         }
       })
-      .catch(() => {
-        // Wake-lock status is advisory UI; failure should not disturb sidebar.
-      });
+      .catch(() => {});
 
     return (): void => {
       mounted = false;

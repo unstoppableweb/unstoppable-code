@@ -1,23 +1,3 @@
-/*
- * CAN-10170 RC2 (Bot modes): main's reads behind a `RunCheck` plan. RC1's
- * pure `buildRunCheckPlan` decides; this file supplies its facts.
- *
- * - R3: the cwd and every `paths` entry are real entries inside the checkout,
- *   reached without a symlink.
- * - R5: each PATH directory's realpath and its pnpm/npm binary.
- * - R6: the trusted-set files, once from the working tree and once at the
- *   merge-base of HEAD with `refs/remotes/origin/HEAD`, read by git with a
- *   fixed argv, no shell, no `GIT_*` variable and fsmonitor off. The base is
- *   read only when the checkout's git common dir is the one Canopy recorded
- *   and lies outside the checkout, so neither a `.git` file the Bot rewrote
- *   nor refs it wrote in its own git dir can supply the base. git never
- *   fetches, follows replace refs or runs fsmonitor here.
- *
- * Both reads describe each trusted-set path as absent, not a regular file,
- * or a regular file's bytes, and `classifyRunCheckEntry` alone turns that
- * into the fact RC1 compares, so the two reads cannot disagree on shape.
- * A value that cannot be read is left out, which RC1 reads as untrusted.
- */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, realpath } from 'node:fs';
@@ -40,23 +20,17 @@ import { getResolvedGitExecutableForSpawn } from '../lib/git-executable';
 import { getDataDir } from '../lib/paths';
 
 const MAX_FILE_BYTES = 1024 * 1024;
-/** Bounds hashing in main; far above any real lockfile, same on both sides. */
 const MAX_LOCKFILE_BYTES = 256 * MAX_FILE_BYTES;
 const GIT_TIMEOUT_MS = 10_000;
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MANAGERS: readonly RunCheckManager[] = ['pnpm', 'npm'];
 const ORIGIN_REFS = 'refs/remotes/origin/';
 
-/**
- * A full lowercase object id as a Git argument; never an option or a
- * revision expression. Callers have already checked `OBJECT_ID`.
- */
 function objectId(value: string): string {
   if (!OBJECT_ID.test(value)) throw new Error('Not a Git object id.');
   return value;
 }
 
-/** `fs.realpath.native`: the on-disk case on APFS; null when unresolved. */
 const realpathOrNull = (path: string): Promise<string | null> =>
   new Promise((resolve) => {
     realpath.native(path, (error, resolved) =>
@@ -64,10 +38,6 @@ const realpathOrNull = (path: string): Promise<string | null> =>
     );
   });
 
-/**
- * R3: `root/rel` when every component exists, none is a symlink, and its
- * realpath is exactly that string (so `.`, `//` or a case change fails).
- */
 export async function realEntryInside(
   root: string,
   rel: string,
@@ -89,31 +59,16 @@ export async function realEntryInside(
   return real;
 }
 
-/**
- * Streams an entry's bytes to `onChunk` until it returns false. Resolves
- * true only when every byte arrived and the source ended cleanly.
- */
 type ByteReader = (onChunk: (chunk: Buffer) => boolean) => Promise<boolean>;
 
-/** What one read found at a trusted-set path. */
 export type RunCheckEntry =
   | { readonly kind: 'absent' }
-  /** A link, directory, submodule, case-mismatched or unreadable entry. */
   | { readonly kind: 'other' }
   | { readonly kind: 'file'; readonly read: ByteReader };
 
 const ABSENT: RunCheckEntry = Object.freeze({ kind: 'absent' });
 const OTHER: RunCheckEntry = Object.freeze({ kind: 'other' });
 
-/**
- * R6: the one classifier both reads use, so the working tree and the base
- * give the same fact for the same bytes. Absent → null; anything but a
- * regular file → left out (undefined). A lockfile → `sha256:<hex>` of all
- * its bytes, because the manager is chosen from it and RC1 compares it
- * whole; only a lockfile over MAX_LOCKFILE_BYTES is left out. Any other
- * file → its text when it is valid UTF-8 of at most MAX_FILE_BYTES, else
- * left out, so two different byte strings never give the same text.
- */
 export async function classifyRunCheckEntry(
   path: string,
   entry: RunCheckEntry,
@@ -161,10 +116,6 @@ async function classifyAll(
   return files;
 }
 
-/**
- * A regular file's bytes, opened without following a final link and
- * without blocking on a FIFO swapped in after `lstat`.
- */
 const fileBytes =
   (full: string): ByteReader =>
   async (onChunk) => {
@@ -195,7 +146,6 @@ async function workingEntry(full: string): Promise<RunCheckEntry> {
   return { kind: 'file', read: fileBytes(full) };
 }
 
-/** Working-tree reads, classified by `classifyRunCheckEntry`. */
 export function readRunCheckWorkingFiles(
   checkout: string,
   paths: readonly string[],
@@ -211,11 +161,8 @@ function isMissing(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
-/** git reads: fixed argv, no shell, no `GIT_*` from the caller. */
 export type RunCheckGit = {
-  /** stdout of a small read (at most 4 MiB), or null on any failure. */
   readonly read: (args: readonly string[]) => Promise<Buffer | null>;
-  /** Streams stdout; true only on exit 0 with every byte delivered. */
   readonly stream: (
     args: readonly string[],
     onChunk: (chunk: Buffer) => boolean,
@@ -231,8 +178,6 @@ export async function createRunCheckGit(cwd: string): Promise<RunCheckGit> {
     if (value !== undefined && !name.startsWith('GIT_')) env[name] = value;
   env.GIT_TERMINAL_PROMPT = '0';
   env.GIT_OPTIONAL_LOCKS = '0';
-  // A partial clone must never fetch a missing object: a fetch would run
-  // the repository's configured transport or ssh command.
   env.GIT_NO_LAZY_FETCH = '1';
   const stream: RunCheckGit['stream'] = (args, onChunk) =>
     new Promise((resolve) => {
@@ -288,19 +233,12 @@ export async function createRunCheckGit(cwd: string): Promise<RunCheckGit> {
 const line = (out: Buffer | null): string | null =>
   out === null ? null : out.toString('utf8').trim();
 
-/**
- * R6: the trusted-set files at merge-base(HEAD, origin/HEAD), or null when
- * any step fails. Blobs are read by object id, never through a filter, and
- * classified by `classifyRunCheckEntry` like the working tree.
- */
 export async function readRunCheckBaseFiles(
   git: RunCheckGit,
   checkout: string,
   expectedCommonDir: string,
   paths: readonly string[],
 ): Promise<RunCheckFiles | null> {
-  // A git dir inside the checkout is the Bot's to write (refs, config,
-  // grafts), so it never supplies the base: a primary checkout is untrusted.
   if (
     expectedCommonDir === checkout ||
     expectedCommonDir.startsWith(`${checkout}/`)
@@ -342,8 +280,6 @@ export async function readRunCheckBaseFiles(
     await git.read(['merge-base', objectId(head), objectId(tip)]),
   );
   if (base === null || !OBJECT_ID.test(base)) return null;
-  // `-t` lists a tree at a trusted path too, so a directory there is
-  // `other` at the base as in the working tree, not absent.
   const listing = await git.read([
     'ls-tree',
     '-r',
@@ -361,7 +297,6 @@ export async function readRunCheckBaseFiles(
     if (match === null) continue;
     const [, mode, type, id, path] = match;
     if (path === undefined || !paths.includes(path)) continue;
-    // A symlink, tree, submodule or anything but a plain blob is `other`.
     const regular =
       type === 'blob' &&
       (mode === '100644' || mode === '100755') &&
@@ -381,7 +316,6 @@ export async function readRunCheckBaseFiles(
   return classifyAll(paths, (path) => entries.get(path) ?? ABSENT);
 }
 
-/** R5: each PATH entry's realpath and the managers' binaries inside it. */
 export async function readRunCheckPathFacts(
   rawPath: string,
 ): Promise<RunCheckPathDirFacts[]> {
@@ -409,24 +343,16 @@ export async function readRunCheckPathFacts(
 
 export type RunCheckPlanRequest = {
   readonly rawInput: unknown;
-  /** The checkout Canopy resolved from {projectId, worktreeId, repo}. */
   readonly checkoutPath: string;
-  /** Canopy's recorded git common dir for that checkout, as a realpath. */
   readonly gitCommonDir: string;
 };
 
-/**
- * Resolves the one plan the gate classifies and the runner runs. Every
- * refusal is one of RC1's fixed strings and never echoes input.
- */
 export async function resolveRunCheckPlan(
   request: RunCheckPlanRequest,
   deps: {
-    readonly git?: RunCheckGit;
     readonly baseEnv?: Readonly<Record<string, string | undefined>>;
   } = {},
 ): Promise<ReturnType<typeof buildRunCheckPlan>> {
-  // Hosts the desktop does not ship on read as 'unsupported', not win32.
   const platform = hostOperatingSystem() ?? 'unsupported';
   if (platform === 'win32')
     return { ok: false, reason: 'platform_unavailable' };
@@ -448,7 +374,6 @@ export async function resolveRunCheckPlan(
   const baseEnv =
     deps.baseEnv ??
     getEnhancedEnv({ includeCanopySecrets: false, environment: false });
-  // The recorded repository's own checkout is excluded too (R5).
   const repoRoot =
     basename(request.gitCommonDir) === '.git'
       ? [dirname(request.gitCommonDir)]
@@ -462,7 +387,7 @@ export async function resolveRunCheckPlan(
     cwdRealPath: cwd,
     working: await readRunCheckWorkingFiles(checkout, readList),
     base: await readRunCheckBaseFiles(
-      deps.git ?? (await createRunCheckGit(checkout)),
+      await createRunCheckGit(checkout),
       checkout,
       request.gitCommonDir,
       readList,

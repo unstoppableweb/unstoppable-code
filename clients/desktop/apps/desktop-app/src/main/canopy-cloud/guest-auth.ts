@@ -29,26 +29,18 @@ import {
 import { isRecord } from '../lib/type-guards';
 import { getInstallId } from '../lib/install-identity';
 
-/**
- * Parsed guest-mint response. Mirrors the desktop OAuth token response shape
- * (`account`, `capabilities`, `organizations`, `teams`, `enforcedSettings`,
- * `token`, `userApiKey.id`) plus the `isGuest` marker. The raw `token` is the
- * guest `csk_` key and crosses the wire exactly once.
- */
 interface GuestMintResponse {
   token: string;
   userApiKey: { id: string };
   account: CanopyServerAccountInfo;
   capabilities: readonly string[];
   memorySearchOrganizationExternalId?: string;
-  /** Normalized eligible memory orgs (CAN-3457); empty when none. */
   memorySearchOrganizationExternalIds: string[];
   organizations: CanopyOrganizationSummary[];
   teams: CanopyTeamSummary[];
   enforcedSettings: CanopyOrgEnforcedSettings[];
   telemetryEnforcementUnavailable?: boolean;
   modelGatewayEnforcementUnavailable: boolean;
-  /** Per-org billing state (CAN-2311). Empty ⇒ nothing lapsed. */
   orgBillingStates: CanopyOrgBillingState[];
 }
 
@@ -58,7 +50,6 @@ export interface GuestMintResult {
 }
 
 export interface GuestMintRealSignInBarrier {
-  /** A mint that crossed the barrier before this real sign-in began. */
   activeGuestMint: Promise<GuestMintResult> | null;
   release: () => void;
 }
@@ -67,13 +58,6 @@ let activeGuestMint: Promise<GuestMintResult> | null = null;
 let realSignInBlockerCount = 0;
 const guestMintUnblockWaiters = new Set<() => void>();
 
-/**
- * Stop new guest mints from crossing the network/persistence boundary while a
- * real sign-in is active. A mint that already crossed is returned so the
- * caller can await it before taking the guest snapshot and minting a link
- * ticket. Multiple OAuth attempts can hold barriers concurrently without
- * serializing each other.
- */
 export function pauseGuestMintsForRealSignIn(): GuestMintRealSignInBarrier {
   realSignInBlockerCount += 1;
   const activeAtBarrier = activeGuestMint;
@@ -212,14 +196,6 @@ function parseGuestMintResponse(value: unknown): GuestMintResponse {
   };
 }
 
-/**
- * Mint (or idempotently reuse) a device-scoped guest session. POSTs the stable
- * `clientDeviceId` and client metadata to the unauthenticated guest-mint route,
- * then saves the returned guest key with `credentialSource: 'guest'` /
- * `authMode: 'guest'`. Because `isCanopyCloudConnected` is just `hasApiKey &&
- * account`, the saved guest satisfies the Cloud sign-in gate with no gate-logic
- * change.
- */
 async function resultFromSavedAccount(
   saved: CanopyCloudAccountEntry,
 ): Promise<GuestMintResult> {
@@ -250,8 +226,6 @@ async function resultFromSavedAccount(
 }
 
 async function performGuestMint(): Promise<GuestMintResult> {
-  // A mint can have waited behind one or more real-sign-in barriers. Reuse the
-  // credential they established instead of issuing a now-stale guest request.
   const existing = await loadCanopyCloudAccount();
   if (existing?.apiKey.trim()) {
     return resultFromSavedAccount(existing);

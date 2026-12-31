@@ -65,8 +65,6 @@ const report = {
 const owned = [];
 let server;
 
-// Not top-level await: Electron holds `ready` until the ESM entry finishes
-// evaluating, so awaiting `app.whenReady()` at module scope never resolves.
 async function main() {
   try {
     await app.whenReady();

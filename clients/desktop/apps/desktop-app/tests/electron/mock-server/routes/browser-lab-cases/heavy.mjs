@@ -1,10 +1,6 @@
-// Browser Lab interaction case `heavy` (CAN-1570).
-
 const ENTRY_PATH = '/browser-lab/heavy';
 const FRAME_PATH = `${ENTRY_PATH}/frame`;
 
-// These catalog values mirror BROWSER_LAB_INTERACTION_LIMITS in
-// ../browser-lab.mjs. Keep them in sync; the fixture test asserts the match.
 const HEAVY_ELEMENTS = 8000;
 const HEAVY_FRAMES = 30;
 const HEAVY_CROSS_SITE_FRAMES = 10;
@@ -58,8 +54,6 @@ const HEAVY_SCRIPT = `(() => {
     });
   });
 
-  // Shadow content carries no listeners, so the page has exactly
-  // data-browser-lab-heavy-click-listeners elements with a click listener.
   const shadowHosts = Array.from(main.querySelectorAll('[data-browser-lab-heavy-shadow-host]'));
   shadowHosts.forEach((host, index) => {
     const root = host.attachShadow({ mode: 'open' });

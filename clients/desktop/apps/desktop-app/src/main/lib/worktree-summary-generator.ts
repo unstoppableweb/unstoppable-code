@@ -55,10 +55,6 @@ import { resolveClaudeModAdmissionLaunch } from '@canopy/desktop-shared/node/cla
 import { mergeClaudeModAdmissionSettings } from '@canopy/execution-engine/node/plugins/claude-mod-admission';
 import { markObservedHelperTaskAiCreditsRouted } from './helper-observed-task';
 import {
-  getEffectiveClaudeWorkerModePreferences,
-  isClaudeWorkerHostUnavailable,
-} from './claude-tui-workers';
-import {
   codexStructuredHelperRunner,
   runStructuredHelper,
   structuredHelperReadOnlyPermission,
@@ -70,10 +66,6 @@ import {
 
 export interface WorktreeSummaryResult {
   summary: WorktreeSummaryData | null;
-  /**
-   * The display label the model proposed, unvalidated. Null when none was
-   * requested or the response carried none.
-   */
   displayLabel: GeneratedWorktreeLabelCandidate | null;
   usage: HelperUsage;
 }
@@ -91,12 +83,6 @@ export interface WorktreeSummaryGeneratorOptions {
   isFullRefresh: boolean;
   previousSummary: WorktreeSummaryData | null;
   chatExcerpts: string;
-  /**
-   * Concrete-change evidence alongside the chat excerpts. For git worktrees
-   * (`changeInputKind` 'git-diff', the default) this is the branch/working
-   * tree diff; for Cowork workspaces ('folder-activity') it is a
-   * recently-modified-files listing of the non-git workspace folder.
-   */
   gitDiff: string;
   changeInputKind?: 'git-diff' | 'folder-activity';
   currentTurnCount: number;
@@ -108,32 +94,9 @@ export interface WorktreeSummaryGeneratorOptions {
   observabilityTaskKey?: string;
   modelConfig?: AgentModelConfig;
   pluginRuntime?: HelperAgentPluginRuntime;
-  /**
-   * The worktree's branch and linked pull request, as Markdown lines. They
-   * help name the work; omitted when nothing is known.
-   */
   worktreeContext?: string;
-  /**
-   * Present when the worktree may take a generated display label: it has none,
-   * or `provisionalLabel` is the generated one later turns may replace.
-   */
   displayLabelRequest?: { provisionalLabel?: string };
-  /**
-   * True when the user explicitly asked for this summary (the Refresh button in
-   * `SummarySection`), false for a scheduler-driven run.
-   *
-   * Decides whether an absent native login may spend AI Credits. A background
-   * summary must never quietly consume a credits-only user's daily allowance,
-   * but an explicit Refresh is exactly the user asking for the work — denying
-   * that would spawn natively with no login and silently produce nothing
-   * (ECW-9091 review round 7). Defaults to unattended, the safe direction.
-   *
-   * Note this is deliberately NOT `isFullRefresh`: an automatic incremental run
-   * gets promoted to a full refresh on turn-count thresholds, so that flag says
-   * how much to summarize, not who asked.
-   */
   userInitiated?: boolean;
-  /** Cancels in-flight provider queries and stops retries when aborted. */
   signal?: AbortSignal;
 }
 
@@ -196,21 +159,6 @@ function summarySchemaFor(
     : SUMMARY_SCHEMA;
 }
 
-export { isWorktreeSummaryData } from './worktree-summary-persistence';
-
-/**
- * AI Credits routing options shared by both provider branches (ECW-9091).
- *
- * Both must agree, and both must be workspace-scoped:
- * - `allowNoNativeAuthFallback` — a scheduler-driven summary must not spend a
- *   credits-only user's daily allowance, but an explicit Refresh must still
- *   work. Round 6 fixed only the Codex branch, which the default Claude model
- *   never takes; keeping this in one place is what stops that recurring.
- * - `workspaceId` — the user-supplied-credential guard has to read the same
- *   environment the spawn below uses (`runtime: 'agent'` + `options.projectId`).
- *   A workspace assignment REPLACES the global one, so omitting it would let a
- *   per-workspace `ANTHROPIC_API_KEY` be suppressed and billed around.
- */
 function buildSummaryRoutingOptions(
   options: WorktreeSummaryGeneratorOptions,
   workOwner: WorkOwner | null,
@@ -297,13 +245,9 @@ export async function generateWorktreeSummary(
       if (isTransientAgentRetryExhaustedError(error)) {
         break;
       }
-      // Never started: the provider is signed out with no billing source
-      // (CAN-7062). A retry would be refused the same way, and the scheduler
-      // turns this into a skip that leaves the stored summary untouched.
       if (isHelperNoBillingSourceError(error)) {
         throw error;
       }
-      // Retry once before giving up.
     }
   }
 
@@ -400,8 +344,6 @@ function buildSystemPrompt(options: WorktreeSummaryGeneratorOptions): string {
     ...(options.displayLabelRequest
       ? [GENERATED_WORKTREE_LABEL_INSTRUCTIONS]
       : []),
-    // This summary is a plaintext search abstract that may be synced to the
-    // Canopy server (CAN-402), so it must never leak sensitive data.
     'Never include secrets, credentials, API keys, access tokens, passwords, private keys, connection strings, or personal data such as email addresses or IP addresses. Describe that a credential or secret exists without reproducing its value.',
   ].join('\n\n');
 }
@@ -504,10 +446,6 @@ async function runClaudeSummaryQuery(
   }
   const abortController = new AbortController();
   const unlinkAbort = linkAbortSignal(effectiveSignal, abortController);
-  // Same routing options as the Codex branch below, and load-bearing here in
-  // particular: `generateWorktreeSummary` dispatches on the model's provider and
-  // the default `worktreeSummaryModel` is a Claude one, so this is the path a
-  // stock configuration actually takes (ECW-9091 review round 6).
   let invocation: Awaited<ReturnType<typeof resolveHelperInvocation>>;
   try {
     invocation = await resolveHelperInvocation(
@@ -538,22 +476,8 @@ async function runClaudeSummaryQuery(
       systemPrompt,
     );
     const preferences = await readPreferencesFile().catch(() => null);
-    // The effective mode, not the saved one: with Claude workers off (the
-    // flag, and any ownership check the shared helper adds) a saved
-    // 'terminal' must take the strict SDK path below rather than the
-    // structured helper's generic one.
-    const workerMode = preferences
-      ? getEffectiveClaudeWorkerModePreferences(preferences)
-          .canopyBackgroundProcessesMode
-      : null;
-    // A saved terminal mode the build displaced (CAN-9909) goes through the
-    // structured helper too, whose displaced Claude launch gate gives it the
-    // worker's configuration and tool checks; never the direct query below.
-    const displacedWorker =
-      preferences?.canopyBackgroundProcessesMode === 'terminal' &&
-      isClaudeWorkerHostUnavailable();
     if (
-      (workerMode === 'terminal' || displacedWorker) &&
+      preferences?.canopyBackgroundProcessesMode === 'terminal' &&
       invocation.harness === 'claude' &&
       pluginRuntime.claudePlugins.length === 0
     ) {
@@ -593,7 +517,6 @@ async function runClaudeSummaryQuery(
         },
         permission: structuredHelperReadOnlyPermission(),
         settingSources: ['user', 'project', 'local'],
-        // Kept if the dispatcher's own mode read falls back to the SDK query.
         strictMcpConfig: true,
         abortController,
       });
@@ -609,8 +532,6 @@ async function runClaudeSummaryQuery(
     updateWorktreeSummaryRetryMetadata(options.observabilityTaskKey, {
       attempt: 1,
     });
-    // Awaited so the finally below releases the invocation's broker route
-    // only after the query ends; returning the promise would release it first.
     return await runWithTransientAgentRetry({
       waitForQuotaRecovery: invocation.waitForQuotaRecovery,
       provider: invocation.providerType,
@@ -681,8 +602,6 @@ async function runClaudeSummaryQuery(
                 command: getBundledRgBinaryPath(),
               },
             },
-            // Read-only by construction, as on the terminal-worker path; plan
-            // mode would still offer plan-exit and agent tools.
             tools: [...READ_ONLY_TOOLS],
             allowedTools: [...READ_ONLY_TOOLS],
             settingSources: ['user', 'project', 'local'],
@@ -690,9 +609,6 @@ async function runClaudeSummaryQuery(
             systemPrompt,
             ...(queryPlugins.length > 0 ? { plugins: queryPlugins } : {}),
             ...thinkingOptions,
-            // Merge with the thinking settings (Ultra sets `ultracode`) so the
-            // spread cannot drop the native-memory suppression applied while
-            // local memory is enabled (CAN-1969).
             ...nativeMemoryOptions,
             ...(admissionSettings ? { settings: admissionSettings } : {}),
             outputFormat: {

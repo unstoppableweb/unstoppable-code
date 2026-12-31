@@ -21,12 +21,14 @@ import type {
   DaemonWorkspaceContextStore,
 } from '@canopy/core-runtime/node/workspace/daemon-workspace-context';
 import {
+  InstalledItemAbsenceUnknownError,
   createInstalledItemStatusService,
   type InstalledItemMutationAdmission,
   type InstalledItemRecord,
   type InstalledItemStatusPort,
   type InstalledItemUninstallOutcome,
   type RecordOnlyCompanionCleanup,
+  type UnlistedInstalledItem,
 } from '@canopy/core-runtime/node/catalog/installed-items/installed-item-status-service';
 import {
   expandInstalledItemPruneRefs,
@@ -68,27 +70,12 @@ import {
   organizationIdOfSkillSource,
 } from './catalog-selection';
 import {
+  INSTALLED_ITEM_HOST_UNAVAILABLE,
   createInstalledItemHostChannel,
   type InstalledItemHostCallbackRun,
   type InstalledItemHostChannel,
 } from './installed-item-host-channel';
-
-/*
- * CAN-9911 L5: `core.catalog.installedItems.uninstall` and
- * `.finishDeviceMcpRemoval` on the core daemon.
- *
- * The daemon owns the uninstall end to end: admission over its workspace
- * context (expected revision and account epoch, the host-derived scope), the
- * plugin mutation slot every plugin change holds, the recovery receipts in
- * its preferences document, prune, the companion cascade and the outcome. It
- * runs the same orchestration main ran (`createInstalledItemStatusService`),
- * with a port whose main-only effects are typed host requests. Each one runs
- * in main under main's own lease and authority, and any failure leaves the
- * item not removed with its receipt kept for a retry.
- *
- * The caller (a window, Remote Control, an agent or main) is recorded on the
- * daemon log line and on every host request the uninstall raises.
- */
+import type { DaemonSkillInstallStateRead } from './skill-install-state';
 
 type PluginRef = Extract<InstalledItemRef, { kind: 'plugin' }>;
 type Marketplace = Parameters<typeof canonicalInstalledItemRef>[1][number] & {
@@ -101,7 +88,6 @@ type Marketplace = Parameters<typeof canonicalInstalledItemRef>[1][number] & {
 const SLOT_LEASE_ID = 'core-daemon:installed-items';
 const PREFERENCES_UPDATE_ATTEMPTS = 5;
 
-/** A Claude plugin id the bundled CLI takes, never an option. */
 const CLAUDE_PLUGIN_ID = /^[A-Za-z0-9._@:+-][A-Za-z0-9._@:+/-]{0,511}$/;
 
 function stateChanged(message: string): CanopyOperationError {
@@ -123,13 +109,16 @@ function unavailable(message: string): CanopyOperationError {
   });
 }
 
-/** One FIFO with every plugin change; nested work in it runs inline. */
+const SKILL_LIST_UNREADABLE_MESSAGE =
+  "Couldn't uninstall this skill because the list of installed skills couldn't be read. Try again.";
+const SKILL_LIST_NEWER_MESSAGE =
+  "Couldn't uninstall this skill because a newer version of the app saved the list of installed skills. Update the app, then try again.";
+
+const SKILL_FILES_KEPT_MESSAGE =
+  "Couldn't remove this skill's folder, so its saved references were kept. Make sure the folder isn't a link and isn't in use by another app, then try again.";
+
 export interface DaemonPluginMutationSlot {
   run<T>(operation: () => Promise<T>): Promise<T>;
-  /**
-   * One Codex command on the queue's checked writer, bound to the ticket
-   * this slot holds (I3). Refuses outside the slot or without a writer.
-   */
   codex(command: CodexPluginCommand): Promise<CodexPluginOutcome>;
 }
 
@@ -203,8 +192,8 @@ export interface DaemonInstalledItemUninstallOptions {
   readonly harnessRecords: () =>
     | Required<Pick<CoreCatalogPluginWriteHost, 'updateHarnessRecords'>>
     | undefined;
-  /** The bundled Claude CLI (H); absent, a Claude facet can't be removed. */
   readonly claudeLauncher: () => ProviderLaunchPort | undefined;
+  readonly skillInstallState: () => DaemonSkillInstallStateRead | undefined;
   readonly readHarnessRecords?: () => Promise<
     Record<string, ItemHarnessInstalls>
   >;
@@ -218,7 +207,6 @@ export interface DaemonInstalledItemUninstall {
   close(): void;
 }
 
-/** The parent uninstall's authority, carried into each copy's uninstall. */
 interface CompanionAdmission {
   readonly context?: WorkspaceContext;
   readonly validateCurrent?: () => Promise<void>;
@@ -227,11 +215,9 @@ interface CompanionAdmission {
   readonly projectOwner?: CatalogMcpServerDeleteProjectOwner;
 }
 
-/** What one uninstall was admitted under. */
 interface Admitted {
   readonly admission?: InstalledItemMutationAdmission;
   readonly fence?: InstalledItemHostFence;
-  /** The scope the request runs in: explicit or host-derived. */
   readonly context?: WorkspaceContext;
 }
 
@@ -249,7 +235,6 @@ function heldScopeHolds(
   );
 }
 
-/** Codex's checked uninstall of one plugin id, settled before it returns. */
 function codexUninstaller(
   slot: DaemonPluginMutationSlot,
 ): (pluginId: string) => Promise<void> {
@@ -262,8 +247,6 @@ function codexUninstaller(
       sendBefore: Date.now() + PROVIDER_CLI_TIMEOUT_MS,
     });
     if (outcome.kind === 'answered') return;
-    // A sent write the provider has not answered yet: wait for it to settle
-    // before this uninstall can let the queue go (the completion barrier).
     if (outcome.kind === 'unknown' && outcome.pending)
       await slot.codex({ kind: 'settle', attemptId });
     throw new Error('Codex did not confirm the plugin removal.');
@@ -317,8 +300,6 @@ export function createDaemonInstalledItemUninstall(
       createItemHarnessInstallReader(() =>
         join(options.dataRoot, PLUGIN_HARNESS_INSTALLS_FILE),
       ).read());
-  // Items whose forget is running in this daemon: a copy that links its own
-  // parent back (P→X→P) leaves it to the uninstall already removing it.
   const forgettingItems = new Set<string>();
   const codexUninstall = codexUninstaller(options.slot);
 
@@ -336,19 +317,37 @@ export function createDaemonInstalledItemUninstall(
     return document;
   }
 
+  async function assertSkillAbsent(
+    ref: Extract<InstalledItemRef, { kind: 'skill' }>,
+    context?: WorkspaceContext | null,
+  ): Promise<UnlistedInstalledItem | undefined> {
+    const readState = options.skillInstallState();
+    if (!readState) throw unavailable('The skill store is unavailable here.');
+    switch (await readState(ref, context)) {
+      case 'absent':
+        return undefined;
+      case 'damaged-entry':
+        return { removalFailure: SKILL_FILES_KEPT_MESSAGE };
+      case 'installed':
+        throw new Error(
+          'Installed item is unavailable in the current account context.',
+        );
+      case 'newer-lock':
+        throw new InstalledItemAbsenceUnknownError(SKILL_LIST_NEWER_MESSAGE);
+      case 'unreadable':
+        throw new InstalledItemAbsenceUnknownError(
+          SKILL_LIST_UNREADABLE_MESSAGE,
+        );
+    }
+  }
+
   async function readPreferences(): Promise<PreferencesData> {
     const read = await preferences().readTyped();
-    // A fallback can't decide a pending uninstall.
     if (read.authority === 'unreadable')
       throw unavailable('Installed item preferences are unavailable.');
     return read.preferences;
   }
 
-  /**
-   * The status service's async preference update on the document's sync
-   * one: the change is prepared on a read and committed only while every
-   * key it writes is still as read. A concurrent change retries it.
-   */
   async function updatePreferences(
     update: (
       current: PreferencesData,
@@ -357,7 +356,6 @@ export function createDaemonInstalledItemUninstall(
     const document = preferences();
     for (let attempt = 0; attempt < PREFERENCES_UPDATE_ATTEMPTS; attempt += 1) {
       const read = await readPreferences();
-      // A JSON document: its copy is plain JSON in this realm.
       const patch = await update(
         JSON.parse(JSON.stringify(read)) as PreferencesData,
       );
@@ -374,13 +372,6 @@ export function createDaemonInstalledItemUninstall(
     throw new Error('Installed item preferences kept changing. Retry.');
   }
 
-  /**
-   * The daemon's own admission of one call (C1). Main checked the caller's
-   * expected revision and account epoch on main's counters and keeps that
-   * admission for its effects; here the daemon captures and holds its own
-   * instance, account, epoch and (when strict) revision. The two are bound
-   * by the account and the scope only, never by a counter value.
-   */
   async function admit(input: {
     readonly admission: InstalledItemUninstallAdmission;
     readonly projectOwner?: CatalogMcpServerDeleteProjectOwner;
@@ -415,8 +406,6 @@ export function createDaemonInstalledItemUninstall(
       admissionId: admission.admissionId,
       scope,
     };
-    // The daemon's own context only: it never spends a caller's one-shot
-    // admission (an agent's Stop) before the slot admits the call (I1).
     const ownContextHolds = async (): Promise<void> => {
       await store.hold((current) => {
         if (
@@ -441,8 +430,6 @@ export function createDaemonInstalledItemUninstall(
     };
     const validateCurrent = async (): Promise<void> => {
       await ownContextHolds();
-      // R2: main re-runs the call's own admission (an agent's). The first
-      // time is the slot-entry check, inside the slot, before any write.
       if (admission.recheck)
         await channel.request(input.initiator, {
           kind: 'admissionCheck',
@@ -461,7 +448,6 @@ export function createDaemonInstalledItemUninstall(
     };
   }
 
-  /** The status service for one uninstall, its effects as host requests. */
   function serviceFor(call: {
     readonly initiator: InstalledItemUninstallInitiator;
     readonly fence?: InstalledItemHostFence;
@@ -478,8 +464,6 @@ export function createDaemonInstalledItemUninstall(
     const fence = call.fence;
 
     const port: InstalledItemStatusPort = {
-      // The selection rules main's selections follow, under the daemon's
-      // desktop-shared exceptions (catalog-selection, canopy-json-source).
       selectionRules: {
         normalize: desktopSharedPluginSelectionsNormalizer,
         organizationIdOfSkillSource,
@@ -509,7 +493,6 @@ export function createDaemonInstalledItemUninstall(
         Promise.resolve(canonicalInstalledItemRef(ref, marketplaces)),
       serialize: (operation) =>
         options.slot.run(async () => {
-          // Asked inside the slot: no install starts in it from here on.
           if (call.requestTarget.kind === 'plugin') {
             const answer = InstalledItemHostAnswerSchemas.installConflict.parse(
               await host({
@@ -534,7 +517,6 @@ export function createDaemonInstalledItemUninstall(
         const ref = record.ref;
         switch (ref.kind) {
           case 'plugin': {
-            // H: each Claude facet through the daemon's bundled CLI.
             const launcher = options.claudeLauncher();
             const ids = record.claudeIds ?? [];
             const outcomes = await Promise.allSettled(
@@ -546,9 +528,6 @@ export function createDaemonInstalledItemUninstall(
                     ),
               ),
             );
-            // I3: the Codex facet on the queue's checked writer, bound to
-            // the ticket this uninstall holds. Attempt every owned facet;
-            // keep the cache and references until every provider succeeds.
             const codex = record.codex
               ? await codexUninstall(record.codex.pluginId).then(
                   () => true,
@@ -676,16 +655,11 @@ export function createDaemonInstalledItemUninstall(
           throw new Error('Device MCP recovery reconciliation did not run.');
         return value as Awaited<ReturnType<typeof reconcile>>;
       },
-      async assertAbsent(ref, context) {
-        if (ref.kind === 'skill')
-          await host({
-            kind: 'inventoryRead',
-            read: {
-              mode: 'assertSkillAbsent',
-              ref,
-              ...(context !== undefined && { scope: context }),
-            },
-          });
+      async assertAbsent(
+        ref,
+        context,
+      ): Promise<UnlistedInstalledItem | undefined> {
+        if (ref.kind === 'skill') return assertSkillAbsent(ref, context);
         if (ref.kind === 'collection')
           await host({
             kind: 'collectionEffect',
@@ -696,6 +670,7 @@ export function createDaemonInstalledItemUninstall(
             },
             ...(fence && { fence }),
           });
+        return undefined;
       },
       async prune(
         refs,
@@ -707,8 +682,6 @@ export function createDaemonInstalledItemUninstall(
       ) {
         const expandedRefs = expandInstalledItemPruneRefs(refs, marketplaces);
         if (target.kind === 'plugin') {
-          // C: once every provider let go, the cache, the plugin's saved
-          // selections and the installed catalog, as one request.
           await host({
             kind: 'codexPluginUninstall',
             target,
@@ -723,8 +696,6 @@ export function createDaemonInstalledItemUninstall(
             const next = structuredClone(current);
             pruneInstalledItemRefs(next, ref);
             await validateCurrent?.();
-            // Keep curated seeding receipts: an explicit uninstall is not
-            // first-run setup.
             return next;
           });
           if (target.kind !== 'plugin')
@@ -745,9 +716,6 @@ export function createDaemonInstalledItemUninstall(
               ...(fence && { fence }),
             });
         }
-        // One Add for every harness (CAN-6816): an uninstalled plugin or
-        // skill goes for every harness, its record with it, and the linked
-        // copies the confirmation listed go in this slot (CAN-9832).
         const removed: InstalledItemTarget[] = [];
         const kept: InstalledItemTarget[] = [];
         for (const ref of refs)
@@ -784,7 +752,6 @@ export function createDaemonInstalledItemUninstall(
     return createInstalledItemStatusService(port);
   }
 
-  /** The record write that ends an uninstall, confirmed or thrown. */
   async function settleForget(
     item: HarnessInstallItemRef,
     keep: readonly string[] | 'all',
@@ -801,19 +768,12 @@ export function createDaemonInstalledItemUninstall(
     });
     if (result.removed !== true)
       throw new Error('The daemon could not remove an install record yet.');
-    // Main's next Add for this item stamps after this forget.
     await channel.request(initiator, {
       kind: 'companionState',
       state: { mode: 'forgotten', item, repliedAt: Date.now() },
     });
   }
 
-  /**
-   * Main's `forgetItemHarnessInstalls`, run in this daemon's slot (design P).
-   * Main answers only what its Add holds in memory (`companionState`); the
-   * daemon reads and writes the records and runs each copy's uninstall here.
-   * TODO(CAN-9832): main keeps its copy of this cascade for its Add.
-   */
   async function forgetItemHarnessInstalls(
     item: HarnessInstallItemRef,
     admission: CompanionAdmission & {
@@ -829,6 +789,7 @@ export function createDaemonInstalledItemUninstall(
       }),
     );
     forgettingItems.add(key);
+    let failed = false;
     try {
       const pending = [...(admission.recordOnly?.pending ?? [])];
       for (const copy of pending) {
@@ -860,10 +821,12 @@ export function createDaemonInstalledItemUninstall(
         if (cascades) {
           await admission.recordOnly?.saveKeep('all');
           await settleForget(item, 'all', initiator);
-          return {
-            removed: pending,
-            failed: [...(admission.companions ?? [])],
-          };
+          const kept = [...(admission.companions ?? [])];
+          admission.recordOnly?.reportCopies?.({
+            companionsRemoved: pending,
+            companionsKept: kept,
+          });
+          return { removed: pending, failed: kept };
         }
       }
       let report: { removed: PluginRef[]; failed: PluginRef[] } = {
@@ -882,10 +845,15 @@ export function createDaemonInstalledItemUninstall(
       const keep = report.failed.map(harnessInstallItemKey);
       if (links.length > 0) await admission.recordOnly?.saveKeep(keep);
       await settleForget(item, keep, initiator);
-      return {
-        removed: [...pending, ...report.removed],
-        failed: report.failed,
-      };
+      const removed = [...pending, ...report.removed];
+      admission.recordOnly?.reportCopies?.({
+        companionsRemoved: removed,
+        companionsKept: report.failed,
+      });
+      return { removed, failed: report.failed };
+    } catch (error) {
+      failed = true;
+      throw error;
     } finally {
       forgettingItems.delete(key);
       await channel
@@ -893,11 +861,18 @@ export function createDaemonInstalledItemUninstall(
           kind: 'companionState',
           state: { mode: 'end', snapshotId, item: item as InstalledItemRef },
         })
-        .catch(() => undefined);
+        .catch((error: unknown) => {
+          if (
+            !failed &&
+            channel.agentCustody === 'daemon' &&
+            error instanceof Error &&
+            error.name === INSTALLED_ITEM_HOST_UNAVAILABLE
+          )
+            throw error;
+        });
     }
   }
 
-  /** Main's `removeItemCompanions`, one copy at a time in key order. */
   async function removeItemCompanions(
     parentKey: string,
     parent: InstalledItemRef,
@@ -925,7 +900,6 @@ export function createDaemonInstalledItemUninstall(
         })
         .then((value) => InstalledItemHostAnswerSchemas.pluginRefs.parse(value))
         .catch((): undefined => undefined);
-      // Unreadable state keeps the copy and its link.
       if (records === undefined || installed === undefined) {
         failed.push(copy);
         continue;
@@ -945,7 +919,6 @@ export function createDaemonInstalledItemUninstall(
         companionKeysLinkedElsewhere(parentKey, links).has(key)
       )
         continue;
-      // Main's Add bookkeeping: claimed since, or an Add still adopting it.
       const { admit: admitted } = InstalledItemHostAnswerSchemas.admit.parse(
         await channel.request(initiator, {
           kind: 'companionState',
@@ -954,8 +927,6 @@ export function createDaemonInstalledItemUninstall(
       );
       if (!admitted) continue;
       if (!installed.some((ref) => harnessInstallItemKey(ref) === key)) {
-        // Installed only through its own record: forgetting it is the
-        // uninstall.
         if (Object.keys(records[key]?.harnesses ?? {}).length > 0) {
           try {
             await admission.validateCurrent?.();
@@ -963,7 +934,6 @@ export function createDaemonInstalledItemUninstall(
             failed.push(copy);
             continue;
           }
-          // From admission onward a refusal must keep the parent receipt.
           if (!admission.recordOnly)
             throw new Error('The install record forget was not confirmed.');
           await admission.recordOnly.admit(copy);
@@ -976,8 +946,6 @@ export function createDaemonInstalledItemUninstall(
         continue;
       }
       try {
-        // Inline in this slot, with the parent's scope and authority and
-        // never its confirmed copies.
         const outcome = await serviceFor({
           initiator,
           requestTarget: copy,
@@ -1041,8 +1009,6 @@ export function createDaemonInstalledItemUninstall(
     readonly projectOwner?: CatalogMcpServerDeleteProjectOwner;
     readonly rollbackSnapshotId?: string;
   }): Promise<InstalledItemUninstallCommitted> {
-    // Main checked the caller's expected revision and epoch on its own
-    // counters (C1); the daemon's are another core's and never compared.
     const { target: requested, companions, context } = params.request;
     const operation = {
       target: requested,
@@ -1055,8 +1021,6 @@ export function createDaemonInstalledItemUninstall(
     if (params.admission?.recheck === true && params.initiator !== 'agent')
       throw stateChanged('Only an agent uninstall re-runs an agent admission.');
     if (params.rollbackSnapshotId !== undefined) {
-      // R3: an Add's rollback, re-admitted per copy inside the slot; it was
-      // never admitted under a scope, as main's in-slot call wasn't.
       const target = operation.target;
       if (params.initiator !== 'main' || target.kind !== 'plugin')
         throw stateChanged('Only main rolls back an Add’s plugin copy.');
@@ -1128,7 +1092,6 @@ export function createDaemonInstalledItemUninstall(
     log(
       `[installed-items] finish of a device MCP removal initiator=${params.initiator}`,
     );
-    // I4: the repair's own admission, re-run by main at each check.
     const admitted: Admitted = params.admission
       ? await admit({
           admission: params.admission,

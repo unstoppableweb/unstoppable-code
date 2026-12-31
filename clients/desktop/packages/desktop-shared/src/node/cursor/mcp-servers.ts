@@ -1,20 +1,13 @@
 import { constants } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
 import * as path from 'node:path';
-import type { McpServer } from '@agentclientprotocol/sdk';
+import type { McpServer } from '@agentclientprotocol/sdk/unstable';
 import { BRAND } from '@canopy/brand/current';
 import {
   cursorCanopyMcpServerNames,
   type CursorCanopyServerMode,
 } from '../../lib/cursor-mcp-tool-call';
 
-/**
- * Resolves an MCP server command the way the Cursor child would find it: bare
- * names against the child's PATH, relative paths against the definition's own
- * directory when it declares one (a plugin's root), otherwise the worktree.
- * ACP requires an absolute executable path. Windows PATH lookup would also need
- * `PATHEXT` expansion and recognition of backslash separators.
- */
 export async function resolveMcpExecutable(
   command: string,
   pathValue: string | undefined,
@@ -22,8 +15,6 @@ export async function resolveMcpExecutable(
   fallbackCwd: string,
 ): Promise<string | null> {
   if (command.includes('\0') || command.length === 0) return null;
-  // A relative declared directory must never widen the search to the
-  // Electron process's own cwd; fall back to the worktree instead.
   const candidates = command.includes('/')
     ? [path.resolve(path.isAbsolute(cwd) ? cwd : fallbackCwd, command)]
     : (pathValue ?? '')
@@ -35,9 +26,7 @@ export async function resolveMcpExecutable(
       if (!(await stat(candidate)).isFile()) continue;
       await access(candidate, constants.X_OK);
       return candidate;
-    } catch {
-      /* Try the next PATH entry. */
-    }
+    } catch {}
   }
   return null;
 }
@@ -61,40 +50,24 @@ function stringArray(value: unknown): string[] {
 }
 
 export interface CursorMcpServerBuildInput {
-  /**
-   * The app's own authenticated worktree MCP routes; `null` omits them. The
-   * session only supplies them when the CLI advertised HTTP MCP support and
-   * reports that capability gap itself, so they are silently omitted here
-   * without it.
-   */
-  canopy: { mainUrl: string; uiUrl: string; authToken: string } | null;
-  /** Which app tool set the session carries; names the reserved servers. */
+  canopy: {
+    mainUrl: string;
+    uiUrl: string;
+    authToken: string;
+    uiAuthToken?: string;
+  } | null;
   mode?: CursorCanopyServerMode;
-  /** Plugin and standalone servers in the Claude SDK config shape. */
   resolvedMcpServers: Record<string, unknown>;
-  /** `agentCapabilities.mcpCapabilities` from ACP initialization. */
   capabilities: { http?: boolean; sse?: boolean } | undefined;
-  /**
-   * Resolves a command to an absolute, existing executable path (`null` when
-   * it does not exist). `cwd` is the directory the definition declares, so a
-   * definition-relative command never resolves against the worktree.
-   */
   resolveExecutable: (command: string, cwd?: string) => Promise<string | null>;
 }
 
 export interface CursorMcpServerBuildResult {
   servers: McpServer[];
-  /** Why a selected server was not handed to Cursor. */
   warnings: string[];
-  /** Advisories about servers that were handed to Cursor. */
   notes: string[];
 }
 
-/**
- * Translates the session's complete MCP selection into the ACP `mcpServers`
- * list the pinned Cursor CLI accepts on `session/new` and `session/load`.
- * Reserved identities reject the selection; unsupported transports report warnings.
- */
 export async function buildCursorMcpServers(
   input: CursorMcpServerBuildInput,
 ): Promise<CursorMcpServerBuildResult> {
@@ -104,9 +77,6 @@ export async function buildCursorMcpServers(
   const http = input.capabilities?.http === true;
   const sse = input.capabilities?.sse === true;
   const reserved = cursorCanopyMcpServerNames(input.mode ?? 'default');
-  // Every app server name is reserved in every mode: a resolved server named
-  // after the other mode's main server would otherwise be handed to the CLI
-  // under a name the app owns.
   const reservedNames = new Set<string>([
     cursorCanopyMcpServerNames('default').main,
     cursorCanopyMcpServerNames('app-advisor').main,
@@ -114,23 +84,22 @@ export async function buildCursorMcpServers(
     reserved.ui,
   ]);
   if (input.canopy && http) {
-    const authorization = `Bearer ${input.canopy.authToken}`;
-    // A fresh list per server: the CLI may mutate what it receives.
-    const bearer = (): { name: string; value: string }[] => [
-      { name: 'Authorization', value: authorization },
+    const { authToken, uiAuthToken = authToken } = input.canopy;
+    const bearer = (token: string): { name: string; value: string }[] => [
+      { name: 'Authorization', value: `Bearer ${token}` },
     ];
     servers.push(
       {
         type: 'http',
         name: reserved.main,
         url: input.canopy.mainUrl,
-        headers: bearer(),
+        headers: bearer(authToken),
       },
       {
         type: 'http',
         name: reserved.ui,
         url: input.canopy.uiUrl,
-        headers: bearer(),
+        headers: bearer(uiAuthToken),
       },
     );
   }
@@ -173,8 +142,6 @@ export async function buildCursorMcpServers(
         );
         continue;
       }
-      // Absolute commands are validated too: a missing one would otherwise be
-      // handed to Cursor and fail opaquely inside the CLI.
       const command = await input.resolveExecutable(
         definition.command,
         typeof definition.cwd === 'string' ? definition.cwd : undefined,
@@ -191,19 +158,6 @@ export async function buildCursorMcpServers(
       }
       const args = stringArray(definition.args);
       const env = stringRecord(definition.env);
-      // ACP stdio servers have no cwd field: the child inherits Cursor's
-      // working directory, so a directory the definition asked for only
-      // located the executable above. The shared plugin resolver already
-      // makes cwd-relative args that exist absolute, so only an arg still
-      // written as an explicit relative path (`./`, `../`, or the Windows
-      // forms) is at risk of not resolving from Cursor's working directory.
-      // Say so for that case rather than let the server fail quietly; stay
-      // silent otherwise. Package specifiers, URLs, and flag values also
-      // contain separators, and a bare name is indistinguishable from a
-      // subcommand here, so none of those are noted; a relative path inside
-      // a flag value (`--config=./missing.json`) is likewise not noted, and
-      // neither is a server that reads files relative to its own working
-      // directory at runtime, which still runs in Cursor's.
       if (
         typeof definition.cwd === 'string' &&
         args.some((arg) => !path.isAbsolute(arg) && /^\.\.?[\\/]/.test(arg))

@@ -5,16 +5,8 @@ import type {
 
 import type { CanopyDispatcherStreamHandlerMap } from '../../runtime/types';
 
-/*
- * `worker.codeGraph.buildQueue.events` (CAN-5628): a host's generation queue
- * after every change, and the current queue when a stream opens. Closing a
- * stream only unsubscribes; it never cancels builds.
- */
-
-/** The queue and its change signal, as a host's build scheduler offers them. */
 export interface CodeGraphBuildQueueEventSource {
   queue(): WorkerCodeGraphBuildQueue;
-  /** Calls `listener` after every queue change; returns the unsubscribe. */
   subscribe(listener: () => void): () => void;
 }
 
@@ -27,7 +19,6 @@ export interface WorkerCodeGraphQueueStreamHandlers {
   >;
 }
 
-/** `worker.codeGraph.buildQueue.events` over one host's queue (CAN-5628). */
 export function createWorkerCodeGraphQueueStreamHandlers(
   source: CodeGraphBuildQueueEventSource,
 ): WorkerCodeGraphQueueStreamHandlers {
@@ -42,8 +33,6 @@ export function createWorkerCodeGraphQueueStreamHandlers(
           return Promise.resolve();
         let unsubscribe = (): void => undefined;
         unsubscribe = source.subscribe((): void => {
-          // The sink refuses items once the stream has ended, including when
-          // a slow client overflows its buffer.
           if (sink.emit({ queue: source.queue() }) === null) unsubscribe();
         });
         return Promise.resolve(unsubscribe);
@@ -52,7 +41,6 @@ export function createWorkerCodeGraphQueueStreamHandlers(
   };
 }
 
-/** Fans one scheduler queue listener out to any number of subscribers. */
 export function createCodeGraphQueueListeners(): {
   notify(): void;
   subscribe(listener: () => void): () => void;
@@ -63,9 +51,7 @@ export function createCodeGraphQueueListeners(): {
       for (const listener of [...listeners]) {
         try {
           listener();
-        } catch {
-          // A failing subscriber never stops the others or the scheduler.
-        }
+        } catch {}
       }
     },
     subscribe: (listener) => {

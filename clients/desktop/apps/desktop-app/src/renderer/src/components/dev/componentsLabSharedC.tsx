@@ -47,18 +47,7 @@ import {
   SpecimenPanel,
 } from './componentsLabParts';
 
-/**
- * Sheets for the composer-edge parts and the credit and copy parts that were
- * not on the lab yet: the account model notice, the access picker, the drawer,
- * the icon button, the plus menu, the tray, the tip arbiter, the copy
- * feedback, the copy details button and the credit ledger table.
- */
-
 const noop = (): void => undefined;
-
-// ---------------------------------------------------------------------------
-// Account model notice
-// ---------------------------------------------------------------------------
 
 const MODEL_WITH_FALLBACK = {
   kind: 'model_unsupported',
@@ -145,10 +134,6 @@ export function CodexAccountModelNoticeSheet(): JSX.Element {
     </SpecimenPanel>
   );
 }
-
-// ---------------------------------------------------------------------------
-// Composer access picker
-// ---------------------------------------------------------------------------
 
 type AccessMode = 'ask' | 'auto' | 'full';
 
@@ -261,10 +246,6 @@ export function ComposerAccessPickerSheet(): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Composer icon button
-// ---------------------------------------------------------------------------
-
 type IconButtonTone = NonNullable<
   ComponentProps<typeof ComposerIconButton>['tone']
 >;
@@ -334,10 +315,6 @@ export function ComposerIconButtonSheet(): JSX.Element {
     </SpecimenPanel>
   );
 }
-
-// ---------------------------------------------------------------------------
-// Composer plus menu
-// ---------------------------------------------------------------------------
 
 const PLUS_ROWS: readonly ComposerActionRow[] = [
   {
@@ -479,10 +456,6 @@ export function ComposerPlusMenuPresentationSheet(): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Composer drawer
-// ---------------------------------------------------------------------------
-
 function ComposerBox({
   children,
 }: {
@@ -604,10 +577,6 @@ export function ComposerDrawerSheet(): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Composer tray
-// ---------------------------------------------------------------------------
-
 function QueueCard({
   children,
 }: {
@@ -717,10 +686,6 @@ export function ComposerTraySheet(): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Composer tip arbiter
-// ---------------------------------------------------------------------------
-
 function TipClaimant({
   kind,
   wants,
@@ -816,10 +781,6 @@ export function ComposerTipArbiterSheet(): JSX.Element {
     </SpecimenPanel>
   );
 }
-
-// ---------------------------------------------------------------------------
-// Copy feedback and the copy details button
-// ---------------------------------------------------------------------------
 
 const NEVER_SETTLES = new Promise<boolean>(() => undefined);
 
@@ -997,10 +958,6 @@ export function CopyDetailsButtonSheet(): JSX.Element {
     </SpecimenPanel>
   );
 }
-
-// ---------------------------------------------------------------------------
-// Credit ledger table
-// ---------------------------------------------------------------------------
 
 const LEDGER_ENTRIES: CreditLedgerRow[] = [
   {

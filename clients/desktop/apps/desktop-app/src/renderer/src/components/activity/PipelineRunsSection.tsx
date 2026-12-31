@@ -7,7 +7,7 @@ import {
   type JSX,
 } from 'react';
 import { useChatStore } from '@/stores/chatStore';
-import { useGitHubStore } from '@/stores/githubStore';
+import { raiseActivityFailure } from '@/stores/actionFailureStore';
 import {
   usePipelineRunRows,
   usePipelineRunsStore,
@@ -132,10 +132,6 @@ export function PipelineRunsSection({
   onDispatchPipeline: (target: DispatchPipelineTarget) => void;
 }): JSX.Element {
   const headerChrome = usePipelineRunsHeaderChrome();
-  // Retain the shared, ref-counted watcher bridge (which also hydrates it)
-  // for the whole activity panel so every pipeline row below sees live App
-  // Advisor watchers. Each row still subscribes through the store hook so
-  // React re-renders when its filtered slice changes.
   useEffect(() => retainAppAdvisorWatchersBridge(), []);
   const selectedWorktree = useChatStore((s) => s.selectedWorktree);
   const summaries = usePipelineRunsStore((s) => s.summaries);
@@ -194,32 +190,10 @@ export function PipelineRunsSection({
     const key = `${selectedWorktree.projectId}/${selectedWorktree.worktreeId}`;
     return failedQueuedExecutionsByWorktree[key] ?? [];
   }, [failedQueuedExecutionsByWorktree, selectedWorktree]);
-  const rawAddToast = useGitHubStore((s) => s.addToast);
-  const addToast = useCallback(
-    (
-      message: string,
-      type: 'error' | 'info' | 'success',
-      copyDetails?: string,
-    ): void => {
-      rawAddToast(message, type, undefined, {
-        category: 'Pipeline',
-        copyDetails,
-      });
-    },
-    [rawAddToast],
-  );
 
-  // Shared execution-action controller: its in-flight guards are shared with
-  // every pipeline detail, and its report/follow-up dialogs render in this
-  // section's document (main or an auxiliary window).
   const actions = usePipelineExecutionActions();
-  // A hidden element in the section body tells which document the section
-  // renders in, so the controller's dialogs open there.
   const { dialogAnchorRef } = actions;
 
-  // Run, job, nested-run, and rerun-source links open the run's own panel
-  // through the shared opener. The owner comes from the run (the listed
-  // summary is a trusted hint the opener checks), never from the selection.
   const summariesRef = useRef(summaries);
   summariesRef.current = summaries;
   const openDetail = useCallback(
@@ -337,9 +311,6 @@ export function PipelineRunsSection({
     [loadExecutionRowState, rowStatesById],
   );
 
-  // Auto-load row projections for visible runs so the DAG progress bar and
-  // row affordances render immediately. Actions still resolve full detail on
-  // demand through the shared execution-action controller.
   useEffect(() => {
     prefetchMissingRows(visibleNodes);
   }, [prefetchMissingRows, visibleNodes]);
@@ -352,11 +323,18 @@ export function PipelineRunsSection({
   const handleToggleHidden = useCallback(
     async (executionId: string, hidden: boolean): Promise<void> => {
       const result = await setExecutionHidden(executionId, hidden);
-      if (!result.success && result.error !== undefined) {
-        addToast(result.error, 'error', result.details);
+      if (!result.success && result.error !== undefined && selectedWorktree) {
+        raiseActivityFailure(selectedWorktree, {
+          source: 'activity-run-hide',
+          message: hidden
+            ? "Couldn't hide this run."
+            : "Couldn't show this run again.",
+          details: result.details,
+          retry: () => handleToggleHidden(executionId, hidden),
+        });
       }
     },
-    [addToast, setExecutionHidden],
+    [selectedWorktree, setExecutionHidden],
   );
 
   const dispatchButton = (

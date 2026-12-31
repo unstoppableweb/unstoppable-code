@@ -24,61 +24,19 @@ import {
   turnStepKind,
 } from '@canopy/protocol/remote-control/shell';
 
-/**
- * Neutral turn-grouping for the shared chat store.
- *
- * This is the transport-agnostic counterpart to the desktop renderer's
- * `incremental-turn-groups.ts`. That implementation is hard-coupled to desktop
- * rich-block types (`DisplayBlock`, `groupIntoTurns`/`AgentUsage`) which live in
- * `@canopy/desktop-shared` and the desktop renderer — both forbidden imports for
- * `@canopy/app-state`. So this module re-derives the grouping over the neutral
- * {@link RemoteControlChatMessage} shape from `@canopy/protocol`, preserving the one
- * behaviour the shared UI depends on: **referential identity of completed turn
- * groups**, so a downstream `React.memo` can skip re-rendering settled turns
- * while only the streaming tail changes.
- *
- * The intermediate-vs-final classification below is a deliberately simple,
- * documented default (the concluding textual answer and anything after it is
- * "final"; earlier tool-only steps are "intermediate"). The shared
- * `ui-app` transcript (`ChatTranscript`/`TurnGroupView`) renders these groups,
- * so the rule is load-bearing there; exact parity with the desktop
- * `splitFinalMessages` / server projector remains a follow-up refinement
- * (CAN-741) and any change must keep those consumers' tests green.
- */
-
-/** Per-chat cache of completed turn groups, keyed by the anchoring user id. */
 export interface TurnGroupCache {
-  /** Which chat this cache belongs to; a mismatch invalidates the cache. */
   chatId: string;
-  /** Completed groups from the previous computation, keyed by user message id. */
   completedGroups: Map<string, RemoteControlChatTurnGroup>;
 }
 
-/** A fresh, empty cache; callers own one per chat thread. */
 export function createEmptyTurnGroupCache(): TurnGroupCache {
   return { chatId: '', completedGroups: new Map() };
 }
 
-/** A message whose status is no longer streaming. */
 function isTerminalStatus(status: RemoteControlChatMessage['status']): boolean {
   return status !== 'streaming';
 }
 
-/**
- * A system message carrying only `turn_timer` parts — the turn's "Working…" /
- * "Completed X:XX" row. Its `createdAtMs` is pinned to the turn start (that is
- * its upsert identity), so in transcript order it sits *before* the assistant
- * answer; like the desktop `reorderMessagesForDisplay`, we float it to the end
- * of its turn for display. One deliberate divergence from desktop: where
- * desktop drops a duplicate timer for the same turn, this module floats all N
- * it finds — never hiding data over a dedupe heuristic. Mixed-part system
- * messages are not timers and stay where they are.
- *
- * This is the single shared timer-shape predicate: the display float here and
- * the transcript's spinner suppression ({@link hasLiveTurnTimer}) must agree,
- * or a message could suppress the fallback spinner while never rendering a
- * visible timer row.
- */
 export function isTurnTimerMessage(message: RemoteControlChatMessage): boolean {
   if (message.role !== 'system') {
     return false;
@@ -91,21 +49,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Whether the **current turn** (messages after the last `user` message)
- * carries a live turn timer — a row that already renders its own ticking
- * "Working…" spinner, making a transcript-level fallback spinner a duplicate.
- *
- * The scan is deliberately scoped to the current turn and requires the timer
- * message to still be `streaming` — strictly stricter than the store's
- * `openTimer` liveness scan (`semanticStalenessSignature` in
- * `create-chat-store.ts`), which checks only message status; this predicate
- * additionally requires a timer part without a numeric `completedAt`. An orphaned
- * timer from an interrupted earlier turn — `completedAt: null` forever, e.g.
- * after a mid-turn client `dispose()` that never settles open turns — must not
- * suppress a later turn's send→timer-gap fallback spinner. The walk therefore
- * starts at the tail and stops at the first `user` message.
- */
 export function hasLiveTurnTimer(
   messages: readonly RemoteControlChatMessage[],
 ): boolean {
@@ -127,7 +70,6 @@ export function hasLiveTurnTimer(
   return false;
 }
 
-/** Maps a tool family to its `RemoteControlChatTurnGroup.summary` count field. */
 const TOOL_FAMILY_TO_SUMMARY_FIELD: Readonly<
   Record<
     RemoteControlChatToolFamily,
@@ -158,7 +100,6 @@ const TOOL_FAMILY_TO_SUMMARY_FIELD: Readonly<
   unknown: 'otherCount',
 };
 
-/** Tally visible prose, thinking, and tool parts across intermediate messages. */
 function summarizeIntermediate(
   intermediate: readonly RemoteControlChatMessage[],
 ): RemoteControlChatTurnGroup['summary'] {
@@ -206,14 +147,12 @@ function summarizeIntermediate(
   return Object.keys(summary).length > 0 ? summary : undefined;
 }
 
-/** A tool result's error flag and text, as far as it is readable. */
 interface RemoteControlToolResult {
   isError: boolean;
   output?: string;
   interruption?: ToolInterruption;
 }
 
-/** The first string among the text fields a tool result may carry. */
 function readResultText(value: Record<string, unknown>): string | undefined {
   return (
     readString(value, 'output') ??
@@ -222,10 +161,6 @@ function readResultText(value: Record<string, unknown>): string | undefined {
   );
 }
 
-/**
- * Reads a tool result carried as an object or, in persisted projections, as
- * its JSON text. `undefined` when there is no readable result.
- */
 function readToolResult(value: unknown): RemoteControlToolResult | undefined {
   let result: unknown = value;
   if (typeof result === 'string') {
@@ -245,11 +180,6 @@ function readToolResult(value: unknown): RemoteControlToolResult | undefined {
   };
 }
 
-/**
- * A `tool_use` part's input as the text `getToolDisplayInfo` takes. Runtime
- * frames carry it stringified; persisted projections keep a (truncated)
- * object, which is serialized here.
- */
 function readRemoteControlToolInput(data: Record<string, unknown>): string {
   const raw = data['input'];
   if (typeof raw === 'string') return raw;
@@ -261,28 +191,12 @@ function readRemoteControlToolInput(data: Record<string, unknown>): string {
   }
 }
 
-/** One counted call and its latest known result. */
 interface RemoteControlCountedCall {
   toolName: string;
   input: string;
   result?: RemoteControlToolResult;
 }
 
-/**
- * Exclusive step outcomes for a web-rendered turn, over the same
- * `tool_use` parts the collapsed summary counts (plan-mode tools excluded).
- *
- * `countedMessages` are the folded messages the summary counts;
- * `resultMessages` is the complete current turn, so a `tool_result` part
- * carried on a later message (a trailing result) still reaches its call. A
- * result is matched to its call by `toolUseId`; an unassociated result never
- * invents a step, and a call reported twice counts once, with the latest
- * result winning.
- *
- * The Portal carries no structured safety receipt, so a step is blocked only
- * when `isDenial` recognizes its error text, as desktop's step line does.
- * Helper agent outcomes are not derived.
- */
 export function computeRemoteControlTurnOutcomes(
   countedMessages: readonly RemoteControlChatMessage[],
   resultMessages: readonly RemoteControlChatMessage[] = countedMessages,
@@ -307,12 +221,6 @@ export function computeRemoteControlTurnOutcomes(
   return counts;
 }
 
-/**
- * The outcome steps behind {@link computeRemoteControlTurnOutcomes}, in transcript
- * order, each with its display call and latest result text for the outcome
- * tooltip. Calls without an id are counted there but cannot be listed or
- * jumped to, so they are left out here.
- */
 export function getRemoteControlTurnOutcomeSteps(
   countedMessages: readonly RemoteControlChatMessage[],
   resultMessages: readonly RemoteControlChatMessage[] = countedMessages,
@@ -352,11 +260,6 @@ export function getRemoteControlTurnOutcomeSteps(
   return steps;
 }
 
-/**
- * How many of {@link computeRemoteControlTurnOutcomes}'s errors a later call
- * of the same kind recovered, by the same rule as desktop. A call without an
- * id cannot be matched, so its error stays unrecovered.
- */
 export function countRemoteControlRecoveredFailures(
   countedMessages: readonly RemoteControlChatMessage[],
   resultMessages: readonly RemoteControlChatMessage[] = countedMessages,
@@ -378,7 +281,6 @@ export function countRemoteControlRecoveredFailures(
   );
 }
 
-/** An errored result whose text the host recognizes as a denial. */
 function deniedResult(
   result: RemoteControlToolResult | undefined,
   isDenial: (output: string) => boolean,
@@ -386,7 +288,6 @@ function deniedResult(
   return result?.isError === true && isDenial(result.output ?? '');
 }
 
-/** The `data` of each part of `kind` across `messages`, in order. */
 function partData(
   messages: readonly RemoteControlChatMessage[],
   kind: 'tool_use' | 'tool_result',
@@ -398,11 +299,6 @@ function partData(
   );
 }
 
-/**
- * Counted calls keyed by `toolUseId` in first-seen order, each with its
- * folded result. Calls without an id cannot be matched later, so their own
- * folded failures are tallied apart.
- */
 function collectCountedCalls(
   messages: readonly RemoteControlChatMessage[],
   evidence?: TurnOutcomeEvidence,
@@ -438,7 +334,6 @@ function collectCountedCalls(
   return { byId, failedWithoutId, interruptedWithoutId };
 }
 
-/** Apply folded and separate results in transcript order, latest wins. */
 function applyTurnResults(
   byId: Map<string, RemoteControlCountedCall>,
   messages: readonly RemoteControlChatMessage[],
@@ -461,7 +356,6 @@ function applyTurnResults(
   }
 }
 
-/** A `tool_result` part's result; it only applies with a boolean `isError`. */
 function readSeparateResult(
   data: Record<string, unknown>,
 ): RemoteControlToolResult | undefined {
@@ -476,20 +370,8 @@ function readSeparateResult(
   };
 }
 
-/**
- * Whether a message's concluding content is an `ExitPlanMode` plan.
- *
- * A plan-mode turn ends on a tool call, not on prose: the plan lives in the
- * tool input and the message carries no `text`. Desktop's `splitFinalMessages`
- * anchors on the same block, so without this the shared transcript buries a
- * finished plan behind the collapsed "N steps" chip (CAN-3019).
- */
 function isExitPlanModeMessage(message: RemoteControlChatMessage): boolean {
   return (message.parts ?? []).some((part) => {
-    // `RemoteControlChatPart.data` is `unknown` by contract, so narrow rather than
-    // assert: both producers (`runtime-chat-projection` for live frames and
-    // `persisted-chat-projection` for a reloaded/seeded transcript) put the
-    // raw provider tool name on `data.toolName`.
     const data: unknown = part.data;
     if (
       part.kind !== 'tool_use' ||
@@ -537,22 +419,12 @@ function hasDisplayText(message: RemoteControlChatMessage): boolean {
         part.kind === 'text' &&
         isRecord(part.data) &&
         (isClaudeAiCreditsFallbackErrorCode(part.data['errorCode']) ||
-          // The Codex account model notice (CAN-4716) rides a text part
-          // whose message text is empty, like the AI Credits notice above.
           isCodexAccountModelAccessFailure(part.data['modelAccessFailure']) ||
-          // Provider failure and recovery headlines also live in the part.
           readFailurePartHeadline(part) !== undefined),
     )
   );
 }
 
-/**
- * A system row that stays beside the final answer when a turn collapses: a
- * system text message, the line where the account proxy moved the chat to
- * another account, the line where a launch skipped Claude Mods, or a voice
- * mode turn (CAN-8468), which is conversation, never work. Mirrors desktop's
- * `splitFinalMessages` and `collapsedTurnMessages`.
- */
 function isSystemTextMessage(message: RemoteControlChatMessage): boolean {
   return (
     message.role === 'system' &&
@@ -596,23 +468,6 @@ function isTaskManagementMessage(message: RemoteControlChatMessage): boolean {
   );
 }
 
-/**
- * Split a turn's assistant messages into the collapsed "intermediate" prefix
- * and the inline "final" suffix. The final segment starts at the last message
- * carrying real textual content (the concluding answer), or — when the turn
- * concluded with a plan instead of prose — at that `ExitPlanMode` message; if
- * neither exists, the whole turn is intermediate. Mirrors the intent of the
- * desktop `splitFinalMessages` without its block-level rules.
- *
- * A plan anchor also ENDS the final segment, matching desktop's
- * `trailingToolMessages`: Canopy denies `ExitPlanMode` on purpose, so the
- * provider emits a "the user rejected this tool use" result immediately after
- * the plan. Desktop never renders it on a collapsed turn, and neither may we,
- * or the transcript tells the user they refused the plan they just wrote.
- * Messages after the anchor stay `intermediate`, which also keeps them in the
- * collapsed summary's counts — again matching desktop, whose `computeTurnSummary`
- * tallies intermediate and trailing tool messages together.
- */
 function splitFinal(assistant: readonly RemoteControlChatMessage[]): {
   intermediate: RemoteControlChatMessage[];
   final: RemoteControlChatMessage[];
@@ -656,7 +511,6 @@ function splitFinal(assistant: readonly RemoteControlChatMessage[]): {
       ],
       final: assistant.slice(finalStart, finalEnd),
     };
-  // Notices and the person's steers stay beside the answer, in order.
   const staysInCollapsedTurn = (message: RemoteControlChatMessage): boolean =>
     isSystemTextMessage(message) || isPersonSteerMessage(message);
   return {
@@ -672,13 +526,6 @@ function splitFinal(assistant: readonly RemoteControlChatMessage[]): {
   };
 }
 
-/**
- * A message the person sent into the running turn (a steer). It is their own
- * words, so it stays beside the answer when the turn collapses, also when a
- * thinking row sits between them. Mirrors desktop's `splitFinalMessages`
- * (CAN-10308); an agent's or a watcher's message, or an answer to a
- * question, keeps its fold.
- */
 function isPersonSteerMessage(message: RemoteControlChatMessage): boolean {
   return (
     message.role === 'user' &&
@@ -697,26 +544,12 @@ function isPersonSteerMessage(message: RemoteControlChatMessage): boolean {
   );
 }
 
-/**
- * Whether a turn row's text is part of its reply, for Copy and Read aloud: a
- * person's own row (a steer among the final messages) never is.
- */
 export function isTurnReplyMessage(message: RemoteControlChatMessage): boolean {
   return message.role !== 'user';
 }
 
-/**
- * The prefix `@canopy/agent-transcript`'s reducer gives a saved failure row
- * (`handleClaudeErrorEvent` and `applyCodexFailure` in `transcript-parser.ts`).
- */
 const SAVED_ERROR_PREFIX = 'Error: ';
 
-/**
- * Drop a saved `Error: <text>` row when the same turn's failed message shows
- * exactly `<text>` (trimmed). The live failed frame and the reducer's saved row
- * are one failure under two ids, and a history merge keeps live rows, so both
- * would render. A row with parts shows more than that text, so it always stays.
- */
 function withoutFailureEchoes(
   assistant: RemoteControlChatMessage[],
 ): RemoteControlChatMessage[] {
@@ -737,7 +570,6 @@ function withoutFailureEchoes(
   );
 }
 
-/** Structural equality for two completed groups (id lists + summary). */
 function groupsEqual(
   a: RemoteControlChatTurnGroup,
   b: RemoteControlChatTurnGroup,
@@ -757,10 +589,6 @@ function groupsEqual(
   if (!arraysEqual(a.leadingMessageIds ?? [], b.leadingMessageIds ?? [])) {
     return false;
   }
-  // Stringify equality is sound here because `summarizeIntermediate` is the only
-  // producer of `summary` and always inserts keys in `TOOL_FAMILY_TO_SUMMARY_FIELD`
-  // order, so two equal summaries serialize identically. Keep that invariant if
-  // another code path ever constructs a summary.
   return JSON.stringify(a.summary) === JSON.stringify(b.summary);
 }
 
@@ -775,18 +603,12 @@ function arraysEqual(a: readonly string[], b: readonly string[]): boolean {
 interface RawTurn {
   userMessageId: string;
   assistant: RemoteControlChatMessage[];
-  /** Turn-timer messages, floated after the final answer for display. */
   timers: RemoteControlChatMessage[];
   complete: boolean;
   wake?: NonNullable<RemoteControlChatTurnGroup['wake']>;
-  /** Origin markers saved before the first prompt (first turn only). */
   leading?: RemoteControlChatMessage[];
 }
 
-/**
- * A canonical timer's turn anchor, or undefined for a legacy timer (no
- * `turnId`) or a canonical execution with no prompt.
- */
 function canonicalTimerAnchor(
   message: RemoteControlChatMessage,
 ): string | undefined {
@@ -803,11 +625,6 @@ function readString(value: unknown, field: string): string | undefined {
   return typeof property === 'string' ? property : undefined;
 }
 
-/**
- * A wake's timer: a canonical timer with the cause that started its turn
- * (turn-state phase 40c) and no prompt anchor among the turns so far. The
- * continuation after a tools load heads its own turn under its prompt's anchor.
- */
 function wakeCause(
   message: RemoteControlChatMessage,
   turnsByUserMessageId: ReadonlyMap<string, RawTurn>,
@@ -815,7 +632,6 @@ function wakeCause(
   if (!isTurnTimerMessage(message)) return undefined;
   const data = message.parts?.[0]?.data;
   if (!isRecord(data) || typeof data['turnId'] !== 'string') return undefined;
-  // The Portal's event stream flattens nested part data to JSON strings.
   let spawnedBy: unknown = data['spawnedBy'];
   if (typeof spawnedBy === 'string') {
     try {
@@ -833,7 +649,6 @@ function wakeCause(
     : undefined;
 }
 
-/** Each tool call's label and the prompt whose turn made it, by tool id. */
 function toolCallsById(
   messages: readonly RemoteControlChatMessage[],
 ): Map<string, { taskLabel?: string; userMessageId?: string }> {
@@ -857,7 +672,6 @@ function toolCallsById(
           input = undefined;
         }
       }
-      // A cron job's call names its work by its prompt.
       const taskLabel =
         readString(input, 'description') ??
         readString(input, 'command')?.split('\n')[0] ??
@@ -871,12 +685,10 @@ function toolCallsById(
   return calls;
 }
 
-/** Projected child/steering input retains the root prompt's turn ownership. */
 function startsRootTurn(message: RemoteControlChatMessage): boolean {
   return message.role === 'user' && message.continuesTurn !== true;
 }
 
-/** Partition an ordered message list into user-anchored turns. */
 function partitionTurns(
   messages: readonly RemoteControlChatMessage[],
 ): RawTurn[] {
@@ -885,8 +697,6 @@ function partitionTurns(
     | Map<string, { taskLabel?: string; userMessageId?: string }>
     | undefined;
   const turnsByUserMessageId = new Map<string, RawTurn>();
-  // A prompt's later executions (a Stop and Resume) after its tools-loaded
-  // continuation belong to that continuation's turn.
   const continuations = new Map<string, RawTurn>();
   let current: RawTurn | null = null;
   const leading: RemoteControlChatMessage[] = [];
@@ -905,7 +715,6 @@ function partitionTurns(
       turnsByUserMessageId.set(message.messageId, current);
       continue;
     }
-    // A wake heads its own turn, as on desktop (turn-state phase 40e).
     const spawnedBy = wakeCause(message, turnsByUserMessageId);
     if (spawnedBy !== undefined) {
       if (current) current.complete = true;
@@ -913,8 +722,6 @@ function partitionTurns(
       toolCalls ??= toolCallsById(messages);
       const call =
         toolUseId === undefined ? undefined : toolCalls.get(toolUseId);
-      // A tools-loaded continuation's load call is in its prompt's turn; when
-      // the call's id isn't the transcript's, link the prompt.
       const spawningUserMessageId =
         call?.userMessageId ??
         (spawnedBy['toolsLoaded'] === true
@@ -945,10 +752,6 @@ function partitionTurns(
         continuations.set(anchor, current);
       continue;
     }
-    // Messages before any user message have no anchor. The origin markers a
-    // chat starts with (its hook or automation, CAN-9201) lead the first
-    // turn; anything else is skipped (it does not occur in normal
-    // transcripts).
     if (!current) {
       if (
         message.role === 'system' &&
@@ -960,10 +763,6 @@ function partitionTurns(
       }
       continue;
     }
-    // A canonical timer joins its anchor's turn wherever it was appended, as
-    // desktop places it (turn-state phase 40b). After a wake, a later run of
-    // an earlier prompt (a Resume) stays in the wake's turn with its rows, as
-    // on desktop.
     const anchor = isTurnTimerMessage(message)
       ? canonicalTimerAnchor(message)
       : undefined;
@@ -990,12 +789,6 @@ function partitionTurns(
   return turns;
 }
 
-/**
- * Compute turn groups from an ordered message list, reusing cached object
- * references for completed groups that have not changed. The caller owns the
- * `cache` and passes it in; this function mutates it in place. A chat-id
- * mismatch transparently resets the cache.
- */
 export function computeIncrementalTurnGroups(
   chatId: string,
   messages: readonly RemoteControlChatMessage[],
@@ -1024,8 +817,6 @@ export function computeIncrementalTurnGroups(
         ? {}
         : { leadingMessageIds: turn.leading.map((m) => m.messageId) }),
       intermediateMessageIds: visibleIntermediate.map((m) => m.messageId),
-      // Timers render after the concluding answer (and outside the collapsed
-      // intermediate chip), matching the desktop transcript order.
       finalMessageIds: [
         ...visibleFinal.map((m) => m.messageId),
         ...turn.timers.map((m) => m.messageId),
@@ -1039,7 +830,6 @@ export function computeIncrementalTurnGroups(
     };
 
     if (!complete) {
-      // Streaming turns change every frame; never cache them.
       return group;
     }
 

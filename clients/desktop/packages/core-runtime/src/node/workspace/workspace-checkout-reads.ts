@@ -16,20 +16,9 @@ import {
 } from './repo-shadow-baseline';
 import { overlaySourceRepos } from './source-overlay';
 
-/*
- * CAN-8809: the checkout reads Electron main makes when it lists a workspace
- * or reads its repositories, made read-only for the daemon's
- * `core.workspace.list` and `core.workspace.get`: the source overlay, and
- * whether the configs the sidebar's script and hook resolution reads can be
- * read. Values are resolved only as far as deciding which files main reads;
- * nothing runs, and no script or hook value is expanded.
- */
-
 export interface WorkspaceCheckoutReads {
-  /** The data root whose `repo-shadows` folder Electron main keeps. */
   readonly dataRoot: string;
   readonly canopyJson: CanopyJsonSourcePort;
-  /** The reference checkout of a configured source path. */
   readonly repoRoot?: ReferenceRepoRoot;
 }
 
@@ -42,7 +31,6 @@ export interface CheckoutRepo {
   readonly hooks?: unknown;
 }
 
-/** The fields of a normalized workspace config the checkout reads use. */
 export interface CheckoutWorkspaceConfig {
   readonly type: 'single-repo' | 'multi-repo' | 'cowork';
   readonly repoPath?: string;
@@ -52,7 +40,6 @@ export interface CheckoutWorkspaceConfig {
   readonly suppressedRepoIds?: readonly string[];
 }
 
-/** Electron main's `InvalidCanopyJsonError`, for a checkout config the daemon read. */
 export class CheckoutConfigInvalidError extends Error {
   readonly filePath: string;
   readonly reason: string;
@@ -67,7 +54,6 @@ export class CheckoutConfigInvalidError extends Error {
   }
 }
 
-/** A `repo_shadows` checkout whose real path is outside the shadows folder. */
 export class ShadowCheckoutOutsideRootError extends Error {
   constructor() {
     super('A repository shadow checkout resolves outside its data root.');
@@ -91,7 +77,6 @@ function overlaySource(config: CheckoutWorkspaceConfig): string | undefined {
     : config.sourceRepoPath;
 }
 
-/** A multi-repo's repositories after its source checkout's overlay. */
 export async function readOverlaidRepos(
   config: CheckoutWorkspaceConfig,
   checkout: WorkspaceCheckoutReads,
@@ -110,13 +95,6 @@ export async function readOverlaidRepos(
   return overlaySourceRepos(config, { repos: manifest.repos }).repos;
 }
 
-/**
- * Reads what the sidebar's script and hook resolution reads for a listed
- * workspace, and throws where that resolution would: an invalid or unreadable
- * config, an unreadable `conductor.json` it falls back to, or a shadow
- * checkout outside the data root. The sidebar picks its reader by the index
- * entry's type.
- */
 export async function assertCheckoutResolves(
   entryType: CheckoutWorkspaceConfig['type'],
   config: CheckoutWorkspaceConfig,

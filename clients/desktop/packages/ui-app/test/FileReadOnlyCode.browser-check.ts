@@ -1,11 +1,3 @@
-/**
- * CAN-4275 real Chromium component geometry, without an Electron/Next build.
- * Run from the repo root:
- * node --test packages/ui-app/test/FileReadOnlyCode.browser-check.ts
- * Uses installed Chrome headlessly; set CANOPY_COMPONENT_BROWSER_CHANNEL to
- * chromium to use Playwright's installed Chromium instead.
- * Bundles only the production component and uses the real Tailwind/token CSS.
- */
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import path from 'node:path';
@@ -137,8 +129,6 @@ async function geometry(
       const preRect = pre.getBoundingClientRect();
       const targetRect = target.getBoundingClientRect();
       const lineHeight = Number.parseFloat(getComputedStyle(pre).lineHeight);
-      // Use an actual DOM text Range in an unhighlighted reference to compare
-      // source-line position; no data-line-* attribute supplies geometry.
       const offset = content
         .split('\n')
         .slice(0, line - 1)
@@ -209,7 +199,6 @@ void test('long range centers its actual first line and leaves the page still', 
       ) <= 1,
     );
     assert.equal(result.rangeHeight, 61 * result.lineHeight);
-    // Glyph ascent can differ from the line box; it must remain on that row.
     assert.notEqual(result.referenceTop, null);
     assert.ok(
       Math.abs(result.targetInContent - (result.referenceTop ?? 0)) <

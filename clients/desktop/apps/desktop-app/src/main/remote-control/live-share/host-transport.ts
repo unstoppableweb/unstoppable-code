@@ -35,6 +35,7 @@ import {
   type LiveShareViewerStream,
 } from '@canopy/protocol/remote-control';
 import type { DeviceKeyPair } from '../crypto/device-key';
+import type { SecretSafe } from '../../agent-secrets/secret-safe-view';
 import {
   LIVE_SHARE_EARLIER_VIEWER,
   type LiveShareViewerSessionFeatures,
@@ -58,26 +59,10 @@ import {
   TunnelStreamMux,
   type TunnelOpenDecision,
   type TunnelOpenRequest,
-} from '../tunnel/stream-mux';
+} from '@canopy/core-runtime/node/loopback-tunnel';
 
-/*
- * The live-share host's transport adapter (CAN-10120, D26): the relay socket
- * stays in Electron main, and this is all main does for a viewer. It runs a
- * secure session per viewer desktop over the relay's live-share frames, asks
- * core to admit the viewer by the relay's attestation at every handshake
- * stage and resume, and forwards each allowlisted read to core with that
- * attestation. It keeps no grant list, scope or reads of its own, and shares
- * nothing with Remote Control: no pairing, no `pairedControllers`, no
- * controller mode, no bridge window, no owner IPC.
- */
-
-/** Core as the transport reaches it: admission plus the viewer reads. */
 export interface LiveShareHostCore {
   admit(viewer: LiveShareViewerIdentity): Promise<LiveShareHostScope>;
-  /**
-   * A viewer query, or one of a viewer's own comment instructions.
-   * `features` is what the session's hello asked for (CAN-10563).
-   */
   query(
     viewer: LiveShareViewerIdentity,
     operation: LiveShareViewerCall,
@@ -94,68 +79,40 @@ export interface LiveShareHostCore {
   ): Promise<() => void>;
 }
 
+type LiveShareReply =
+  | SecretSafe<unknown>
+  | { readonly subscriptionId: string }
+  | Readonly<Record<string, never>>;
+
 export interface LiveShareHostTransportOptions {
   readonly relay: RemoteRelay;
   readonly identity: () => DeviceKeyPair;
   readonly core: LiveShareHostCore;
-  /**
-   * Whether this computer hosts live shares now (the owner's flag and a
-   * share with people). False refuses every handshake and request, whatever
-   * the relay routes. Required, so the gate can't fail open by omission.
-   */
   readonly active: (grantId: string) => boolean;
-  /**
-   * Applies `secretSafeView` to everything sent to a viewer. Rejects when a
-   * value can't be shown safely; the read then fails for the viewer.
-   */
-  readonly secretSafe: (value: unknown) => Promise<unknown>;
+  readonly secretSafe: (value: unknown) => Promise<SecretSafe<unknown>>;
   readonly log?: (message: string, details?: unknown) => void;
-  /** Who is watching changed (D15). */
   readonly onPresenceChange?: () => void;
-  /**
-   * A viewer device reached this computer, or was refused as not admitted
-   * (CAN-10738): the owner looks for shares whose entries are gone, so a
-   * share its entry outlived doesn't stay in its viewers' lists.
-   */
   readonly onViewerSeen?: () => void;
-  /**
-   * The shared entry's own name ("tarsier"), for a viewer whose hello asks
-   * for it (CAN-10561); undefined when it can't be read.
-   */
   readonly entryName?: (
     scope: LiveShareHostScope,
   ) => Promise<string | undefined>;
-  /**
-   * The share's accepted people, for viewers whose hello asks for identity
-   * (CAN-10562). From the owner's last read of the web, never from a viewer.
-   */
   readonly people?: (
     scope: LiveShareHostScope,
   ) => Promise<readonly LiveShareHelloPerson[]>;
-  /**
-   * Dials one tunnel stream for an admitted viewer (CAN-10565): only to a
-   * dev server the shared entry's own scripts started and its owner shows
-   * now. Absent, the host doesn't serve `tunnel` and refuses every open.
-   */
   readonly tunnelOpen?: (
     viewer: LiveShareViewerIdentity,
     request: TunnelOpenRequest,
     signal: AbortSignal,
   ) => Promise<TunnelOpenDecision>;
-  /** Tunnel streams one viewer session may hold at once. */
   readonly tunnelMaxStreams?: number;
 }
 
-/** Tunnel streams one viewer session holds at once by default (CAN-10565). */
 export const LIVE_SHARE_TUNNEL_MAX_STREAMS = 32;
 
-/** What one viewer session asked for in its hello, and does now. */
 interface ViewerSession {
   readonly deviceId: string;
   readonly userId: string;
-  /** The hello features this session asked for and the host serves. */
   served: ReadonlySet<string>;
-  /** Following the owner's view (CAN-10565). */
   following: boolean;
 }
 
@@ -172,31 +129,18 @@ interface GrantHost {
   readonly offlineListeners: Set<(deviceId: string) => void>;
   readonly undeliverableListeners: Set<(deviceId: string) => void>;
   readonly peers: Set<RpcPeer>;
-  /** The viewer device, and the account it was admitted as, per session. */
   readonly peerDevices: Map<RpcPeer, ViewerSession>;
-  /** The share this grant was last admitted to. */
   shareId: string | null;
 }
 
-/**
- * Calls and subscriptions one viewer device may make a second, across its
- * sessions. File reads have their own tighter limit in core.
- */
 const VIEWER_REQUESTS_PER_SECOND = 40;
 
-/** Counted by core's own range budget, not {@link VIEWER_REQUESTS_PER_SECOND}. */
 const LIVE_SHARE_RANGE_READ_OPERATION = 'core.liveShareHost.files.readRange';
 
-/**
- * Grants the relay may announce at once before the host stops taking new
- * ones (10 people per share, a handful of shares). Admission is still core's.
- */
 const MAX_GRANT_HOSTS = 256;
 
-/** Frames one stream may still have waiting on their secret check after a yield. */
 const LIVE_SHARE_MAX_PENDING_FRAMES = 256;
 
-/** Rate windows kept before stale ones are swept. */
 const MAX_REQUEST_WINDOWS = 1_024;
 
 const LIVE_SHARE_SESSION_GRANT: SessionGrant = {
@@ -218,7 +162,6 @@ function errorField(
   return typeof value === 'string' ? value : undefined;
 }
 
-/** The fixed copy a viewer sees for a failed read. Never host text. */
 function viewerFailure(error: unknown): RpcPublicError {
   const code = errorField(error, 'code');
   const kind = errorField(error, 'kind');
@@ -234,7 +177,6 @@ function viewerFailure(error: unknown): RpcPublicError {
       'Too many requests. Try again in a moment.',
       code,
     );
-  // A viewer's own messages (CAN-10119): fixed copy, the code kept.
   const commentCopy =
     code === undefined ? undefined : LIVE_SHARE_COMMENT_FAILURE_COPY.get(code);
   if (code !== undefined && commentCopy !== undefined)
@@ -268,7 +210,6 @@ function isNotAdmitted(error: unknown): boolean {
   return errorField(error, 'code') === LIVE_SHARE_HOST_ERROR_CODES.notAdmitted;
 }
 
-/** Params a viewer sent, without anything naming who it is. */
 function viewerParams(
   params: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -279,17 +220,14 @@ function viewerParams(
 
 export class LiveShareHostTransport {
   private readonly grants = new Map<string, GrantHost>();
-  /** Requests per viewer device in the current second. */
   private readonly requestWindows = new Map<
     string,
     { start: number; count: number }
   >();
-  /** Range read calls per viewer device in the current second (CAN-10565). */
   private readonly rangeWindows = new Map<
     string,
     { start: number; count: number }
   >();
-  /** Range reads being served, per share and per viewer device, and in all. */
   private readonly rangesInFlight = new Map<string, number>();
   private rangesInFlightTotal = 0;
   private readonly unsubscribers: Array<() => void> = [];
@@ -307,14 +245,8 @@ export class LiveShareHostTransport {
       );
   }
 
-  /** Sessions ended and about to close: their requests are refused. */
   private readonly endedPeers = new WeakSet<RpcPeer>();
 
-  /**
-   * What core may send this session (CAN-10563): room mode and the context
-   * row (CAN-10739) only when its hello asked for them and this host serves
-   * them. A session that hasn't said reads as an earlier viewer.
-   */
   private features(
     viewer: LiveShareViewerIdentity,
     peer: RpcPeer,
@@ -329,7 +261,6 @@ export class LiveShareHostTransport {
     };
   }
 
-  /** Grant ids with at least one viewer session open now, per share. */
   viewingNow(shareId: string): string[] {
     const viewing: string[] = [];
     for (const [grantId, grant] of this.grants)
@@ -338,7 +269,6 @@ export class LiveShareHostTransport {
     return viewing;
   }
 
-  /** Grant ids with a viewer session following the owner now (CAN-10565). */
   followingNow(shareId: string): string[] {
     const following: string[] = [];
     for (const [grantId, grant] of this.grants)
@@ -352,7 +282,6 @@ export class LiveShareHostTransport {
     return following;
   }
 
-  /** The hello features this host serves; `tunnel` only with a dialer. */
   private hostServes(): ReadonlySet<string> {
     return new Set(
       LIVE_SHARE_SERVED_FEATURES.filter(
@@ -363,10 +292,6 @@ export class LiveShareHostTransport {
     );
   }
 
-  /**
-   * Ends access for one grant at once (owner revoke): its viewers are told
-   * and every session of the grant closes. Other grants are untouched.
-   */
   endGrant(
     grantId: string,
     reason: 'removed' | 'unavailable' = 'removed',
@@ -383,17 +308,13 @@ export class LiveShareHostTransport {
       grant.manager.closePeer(deviceId, closeReason);
       this.requestWindows.delete(deviceId);
     }
-    // A pause (hosting stopped) keeps what the relay announced, so viewers
-    // reconnect without waiting for the relay to announce them again.
     if (reason === 'removed') {
       grant.manager.dispose();
       this.grants.delete(grantId);
     }
-    // Presence changed only when someone was watching, or access ended.
     if (hadSessions || reason === 'removed') this.options.onPresenceChange?.();
   }
 
-  /** Ends every grant's sessions (live share turned off). */
   endAllGrants(
     reason: 'removed' | 'unavailable' = 'removed',
     keep: ReadonlySet<string> = new Set(),
@@ -415,7 +336,6 @@ export class LiveShareHostTransport {
 
   private handleFrame(frame: LiveShareRelayFrame): void {
     const grant = this.grants.get(frame.grantId);
-    // A frame from a viewer the relay never announced is dropped.
     if (!grant?.devices.has(frame.viewerDeviceId)) return;
     for (const listener of Array.from(grant.frameListeners))
       listener(frame.viewerDeviceId, frame.payload);
@@ -438,9 +358,6 @@ export class LiveShareHostTransport {
         userId: event.userId,
         peer: event.peer,
       });
-      // The relay now attests another account for this device: sessions
-      // admitted as the old one (open, or suspended while it was offline)
-      // end now, streams included.
       for (const [peer, session] of grant.peerDevices)
         if (
           session.deviceId === event.peer.deviceId &&
@@ -467,7 +384,6 @@ export class LiveShareHostTransport {
     }
   }
 
-  /** A grant with no device online and no session open holds nothing. */
   private releaseIfIdle(grantId: string, grant: GrantHost): void {
     if (
       this.grants.get(grantId) !== grant ||
@@ -479,15 +395,12 @@ export class LiveShareHostTransport {
     this.grants.delete(grantId);
   }
 
-  /** Throws when one viewer device asks too often. */
   private countRequest(
     deviceId: string,
     windows = this.requestWindows,
     limit = VIEWER_REQUESTS_PER_SECOND,
   ): void {
     const now = Date.now();
-    // Windows older than a second count nothing; drop them once the map
-    // grows, so devices that never went offline don't pile up.
     if (windows.size > MAX_REQUEST_WINDOWS)
       for (const [id, open] of windows)
         if (now - open.start >= 1_000) windows.delete(id);
@@ -504,14 +417,6 @@ export class LiveShareHostTransport {
       );
   }
 
-  /**
-   * Serves one range read within the owner's in-flight caps (CAN-10565):
-   * 2 per viewer device, 4 per share and 8 in all, whatever each viewer
-   * asks, so range replies queued on the relay socket never bury chat and
-   * one viewer can't take a share's slots from the others. Over a cap it
-   * answers `rateLimited`, and the viewer's media source tries again
-   * shortly.
-   */
   private async servingRange<Result>(
     shareId: string,
     deviceKey: string,
@@ -606,7 +511,6 @@ export class LiveShareHostTransport {
     return grant;
   }
 
-  /** The relay's attestation for a viewer device of this grant, or null. */
   private viewerIdentity(
     grantId: string,
     deviceId: string,
@@ -615,11 +519,6 @@ export class LiveShareHostTransport {
     return device ? { grantId, userId: device.userId, deviceId } : null;
   }
 
-  /**
-   * Admission at hello1, hello3 and resume: only a viewer device the relay
-   * announced under this grant, and only while core admits it. A refusal or
-   * a core failure refuses the handshake.
-   */
   private async authorize(
     grantId: string,
     request: HandshakeAdmission,
@@ -633,7 +532,6 @@ export class LiveShareHostTransport {
     const viewer = this.viewerIdentity(grantId, request.peerDeviceId);
     if (!viewer) return null;
     try {
-      // Handshakes count too, so a refused device can't keep core busy.
       this.countRequest(viewer.deviceId);
       const scope = await this.options.core.admit(viewer);
       const grant = this.grants.get(grantId);
@@ -657,7 +555,6 @@ export class LiveShareHostTransport {
       return;
     }
     const streams = new Map<string, () => void>();
-    // Tunnel streams to the entry's dev servers, made at the first open.
     let tunnels: TunnelStreamMux | null = null;
     const closeStreams = (): void => {
       for (const close of streams.values()) close();
@@ -684,14 +581,11 @@ export class LiveShareHostTransport {
       return tunnels;
     };
     const peer = new RpcPeer(session, {
-      // Only tunnel data, credit, ends and resets come as events, and only
-      // once a stream opened.
       onEvent: (name, payload): void => {
         if (this.endedPeers.has(peer)) return;
         tunnels?.handleEvent(name, payload);
       },
       onRequest: async (method, params): Promise<unknown> => {
-        // Ended a moment ago and closing on the next tick: nothing more runs.
         if (this.endedPeers.has(peer))
           throw new RpcPublicError(
             'Live share is unavailable right now.',
@@ -704,9 +598,6 @@ export class LiveShareHostTransport {
             LIVE_SHARE_SESSION_ERROR_CODES.unavailable,
           );
         }
-        // The relay's attestation now: a device the relay announced again
-        // under another account (or not at all) no longer speaks for this
-        // session.
         const current = this.viewerIdentity(grantId, session.peerDeviceId);
         if (current?.userId !== viewer.userId) {
           this.endViewer(grantId, peer, 'unavailable');
@@ -720,7 +611,6 @@ export class LiveShareHostTransport {
             method === REMOTE_METHODS.tunnelOpen
               ? await this.serveTunnelOpen(peer, viewer, params, tunnelMux)
               : await this.handleRequest(viewer, method, params, streams, peer);
-          // Access ended while core answered: the answer stays here.
           if (this.endedPeers.has(peer))
             throw new RpcPublicError(
               'Live share is unavailable right now.',
@@ -754,10 +644,6 @@ export class LiveShareHostTransport {
     return this.options.active(grantId);
   }
 
-  /**
-   * One `tunnel.open` from a session whose hello asked for `tunnel`
-   * (CAN-10565). Counted like a call; the dialer decides where it may go.
-   */
   private serveTunnelOpen(
     peer: RpcPeer,
     viewer: LiveShareViewerIdentity,
@@ -777,7 +663,6 @@ export class LiveShareHostTransport {
     return mux().serveOpen(params);
   }
 
-  /** Dials one stream, or refuses; never for a session that ended. */
   private async openTunnel(
     grantId: string,
     peer: RpcPeer,
@@ -797,7 +682,6 @@ export class LiveShareHostTransport {
     if (viewer?.userId !== session.userId)
       return { ok: false, code: 'unavailable' };
     const decision = await open(viewer, request, signal);
-    // Access ended while it dialed: the socket goes, nothing is carried.
     if (decision.ok && (this.endedPeers.has(peer) || signal.aborted)) {
       decision.socket.destroy();
       return { ok: false, code: 'unavailable' };
@@ -805,14 +689,11 @@ export class LiveShareHostTransport {
     return decision;
   }
 
-  /** One viewer session lost access: told, then closed. */
   private endViewer(
     grantId: string,
     peer: RpcPeer,
     reason: 'removed' | 'unavailable' = 'removed',
   ): void {
-    // Refused from now on; the event and close go out on the next tick so
-    // the viewer reads why before the session closes.
     this.endedPeers.add(peer);
     setImmediate(() => {
       peer.notify(LIVE_SHARE_SESSION_EVENTS.ended, { reason });
@@ -822,13 +703,24 @@ export class LiveShareHostTransport {
     });
   }
 
+  private sendItem(
+    peer: RpcPeer,
+    subscriptionId: string,
+    item: SecretSafe<unknown>,
+  ): void {
+    peer.notify(LIVE_SHARE_SESSION_EVENTS.frame, {
+      subscriptionId,
+      frame: { kind: 'item', item },
+    });
+  }
+
   private async handleRequest(
     viewer: LiveShareViewerIdentity,
     method: string,
     params: unknown,
     streams: Map<string, () => void>,
     peer: RpcPeer,
-  ): Promise<unknown> {
+  ): Promise<LiveShareReply> {
     const { core, secretSafe } = this.options;
     switch (method) {
       case LIVE_SHARE_SESSION_METHODS.hello: {
@@ -836,16 +728,12 @@ export class LiveShareHostTransport {
         const scope = await core.admit(viewer);
         const grant = this.grants.get(viewer.grantId);
         if (grant) grant.shareId = scope.shareId;
-        // Only a viewer that asks gets the entry's name: an earlier viewer's
-        // strict reply schema would refuse the whole hello (CAN-10561).
         const entryName = liveShareHelloAsks(
           params,
           LIVE_SHARE_HELLO_FEATURES.entryName,
         )
           ? await this.options.entryName?.(scope).catch(() => undefined)
           : undefined;
-        // Which of the asked features this host serves (CAN-10565), said
-        // only to a viewer that asked, for the same reason.
         const asked = new Set(
           LiveShareHelloParamsSchema.safeParse(params).data?.features ?? [],
         );
@@ -854,7 +742,6 @@ export class LiveShareHostTransport {
         );
         const session = grant?.peerDevices.get(peer);
         if (session) session.served = served;
-        // Names and avatars likewise only for a viewer that asks (CAN-10562).
         const people = liveShareHelloAsks(
           params,
           LIVE_SHARE_HELLO_FEATURES.identity,
@@ -878,9 +765,6 @@ export class LiveShareHostTransport {
       }
       case LIVE_SHARE_SESSION_METHODS.call: {
         const call = LiveShareCallParamsSchema.safeParse(params);
-        // Range reads have budgets of their own, here (64 calls a second,
-        // before any check) and in core (32 reads and 8 MiB a second), so a
-        // playing video never takes the calls chat needs.
         const range = call.data?.operation === LIVE_SHARE_RANGE_READ_OPERATION;
         if (range)
           this.countRequest(
@@ -898,7 +782,7 @@ export class LiveShareHostTransport {
             LIVE_SHARE_SESSION_ERROR_CODES.unknownOperation,
           );
         const { operation } = call.data;
-        const query = async (): Promise<unknown> =>
+        const query = async (): Promise<SecretSafe<unknown>> =>
           secretSafe(
             await core.query(
               viewer,
@@ -935,24 +819,13 @@ export class LiveShareHostTransport {
             'Too many open views.',
             LIVE_SHARE_SESSION_ERROR_CODES.tooManyStreams,
           );
-        // Hold the slot while core opens the stream, so concurrent
-        // subscribes count against the cap and a duplicate id waits on it.
-        // Unsubscribing, or the session closing, cancels the hold.
         let cancelled = false;
         const hold = (): void => {
           cancelled = true;
         };
         streams.set(subscriptionId, hold);
-        // Frames go out in order, each after its secret check.
         let chain: Promise<void> = Promise.resolve();
-        // Once the stream ended (withheld, or core ended it), nothing more
-        // goes out for it.
         let ended = false;
-        // Frames waiting on their secret check. A burst in one tick drains
-        // before the next, so the backlog is measured after a yield: a
-        // stream still that far behind ends the session as unavailable, and
-        // the viewer reconnects and loads afresh instead of the host
-        // queueing forever.
         let pending = 0;
         let backlogCheck = false;
         const fellBehind = (): void => {
@@ -986,16 +859,11 @@ export class LiveShareHostTransport {
                 if (ended) return;
                 try {
                   const safe = await secretSafe(item);
-                  // Nothing goes out once the stream or the session ended.
                   if (ended || this.endedPeers.has(peer)) return;
-                  peer.notify(LIVE_SHARE_SESSION_EVENTS.frame, {
-                    subscriptionId,
-                    frame: { kind: 'item', item: safe },
-                  });
+                  this.sendItem(peer, subscriptionId, safe);
                 } catch {
                   if (ended) return;
                   ended = true;
-                  // A frame that can't be shown safely ends the stream.
                   streams.get(subscriptionId)?.();
                   streams.delete(subscriptionId);
                   if (this.endedPeers.has(peer)) return;
@@ -1009,9 +877,6 @@ export class LiveShareHostTransport {
             (failure) => {
               chain = chain.then(() => {
                 if (ended) return;
-                // Closed here too: a failure raised on this side (a filter
-                // that couldn't read the chat list) leaves core's stream
-                // open otherwise. Closing one that already ended is a no-op.
                 const close = streams.get(subscriptionId);
                 streams.delete(subscriptionId);
                 close?.();
@@ -1020,9 +885,6 @@ export class LiveShareHostTransport {
                   this.endViewer(viewer.grantId, peer);
                   return;
                 }
-                // Any other failure (core-daemon unreachable, the owner's
-                // chat stream ending) ends the session as unavailable: the
-                // viewer reconnects and opens its streams again.
                 if (failure !== null) {
                   this.endViewer(viewer.grantId, peer, 'unavailable');
                   return;
@@ -1041,8 +903,6 @@ export class LiveShareHostTransport {
             streams.delete(subscriptionId);
           throw error;
         }
-        // A close the host asks for (unsubscribe, the session closing, a
-        // cancelled hold) is no failure: the end it causes is ignored.
         const closeByHost = (): void => {
           ended = true;
           close();

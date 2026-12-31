@@ -24,24 +24,10 @@ import {
   type WorkerAgentTurnEventsParams,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * The daemon's agent runs (CAN-6995 S5c-1, CAN-9909): `worker.agent.turn.run`
- * with its `worker.agent.turn.events` stream, and `worker.agent.subagent.run`,
- * on the agent worker's serving host. This is the only daemon module that
- * builds agent-run handlers. The daemon composes it behind the agent host
- * gate. Desktop turns use the chat host's admitted sends, with no staged
- * closure. Controls and steers address only the run the owner dispatched.
- * The subagent admission resolves the broker's reference into the portable
- * launch before the worker sees it.
- */
-
-// Turn and subagent runs, both from their launch, and the running turns'
-// controls and steers.
 const DAEMON_AGENT_TURN_RUN_DEFINITIONS = {
   ...WORKER_AGENT_RUN_INSTRUCTION_DEFINITIONS,
   ...WORKER_AGENT_TURN_CONTROL_INSTRUCTION_DEFINITIONS,
 };
-// The subagent events stream stays unregistered: no worker emits them yet.
 const {
   'worker.agent.subagent.events': unservedSubagentEvents,
   ...DAEMON_AGENT_TURN_EVENT_DEFINITIONS
@@ -53,7 +39,6 @@ export {
   DAEMON_AGENT_TURN_EVENT_DEFINITIONS,
 };
 
-/** How many settled runs' envelopes stay for a late or resuming reader. */
 export const DAEMON_AGENT_TURN_EVENT_RETAINED_RUNS = 64;
 
 function runNotFoundError(): CanopyOperationError {
@@ -80,12 +65,6 @@ interface LoggedRun {
   terminal: boolean;
 }
 
-/**
- * Each run's envelopes, in order, for `worker.agent.turn.events`. A stream
- * opened with a cursor resumes after it; a cursor from another epoch, such
- * as a previous daemon start's, answers `eventsExpired`. Memory only: a
- * turn run does not outlive its daemon (S8a-1).
- */
 class TurnEventLog {
   private readonly runs = new Map<string, LoggedRun>();
   private readonly settled: string[] = [];
@@ -93,8 +72,6 @@ class TurnEventLog {
   constructor(private readonly epoch: string) {}
 
   sink(turnRunId: string): TurnEventSink {
-    // Pre-register the entry so serve() can subscribe before the first event.
-    // A new key cannot attach a second provider to a live or retained log.
     if (this.runs.has(turnRunId)) throw agentRunLaunchUnavailableError();
     const run: LoggedRun = {
       events: [],
@@ -192,12 +169,7 @@ class TurnEventLog {
 const unserved = (): Promise<never> =>
   Promise.reject(canopyCapabilityUnavailableError());
 
-/**
- * The daemon's agent-run module over the agent worker's turns and subagents.
- * `epoch` names this start, so a cursor from another start is refused.
- */
 export function createDaemonAgentTurnModule(options: {
-  /** Without `control`, every turn control answers capability_unavailable. */
   readonly turns: TurnExecutionWorker & Partial<TurnControlWorker>;
   readonly subagents: SubagentExecutionWorker;
   readonly epoch: string;
@@ -234,8 +206,6 @@ export function createDaemonAgentTurnModule(options: {
       }),
     sinkFor: (turnRunId) => log.sink(turnRunId),
   });
-  // Only the turn and subagent runs, turn control and steer are registered;
-  // helper and sign-in instructions never reach a handler here.
   const {
     'worker.agent.helper.run': unservedHelper,
     'worker.agent.signIn.run': unservedSignIn,

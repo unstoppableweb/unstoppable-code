@@ -19,11 +19,6 @@ function field(value: unknown, key: string): unknown {
     : undefined;
 }
 
-/**
- * Collects a child's answer from its projected Codex frames: completed agent
- * messages and reasoning, in order, bounded. Tool calls, their input and
- * output, and provider errors never cross.
- */
 export function createSubagentOutputCollector(): {
   readonly emit: (frame: DaemonAgentTurnFrame) => void;
   output(): WorkerAgentSubagentOutput;
@@ -61,11 +56,6 @@ export function createSubagentOutputCollector(): {
   };
 }
 
-/**
- * A fresh, native, read-only worktree child shares the serving host's runtime
- * and cwd verifier. Never resume the parent's conversation, inherit full
- * access, or silently enable a capability the child did not receive.
- */
 export function createDaemonSubagentHarness(
   turns: DaemonAgentTurnHarness,
 ): DaemonAgentSubagentHarness {
@@ -144,18 +134,18 @@ export function createDaemonSubagentHarness(
       });
       if (!projected.success || turns.refusal?.(projected.data))
         return 'failed';
-      // Child frames never reach the parent turn's transcript channel: the
-      // collector keeps the child's answer, and the result returns it to the
-      // parent's broker. The child is never steered (no bindSteering).
       const collector = createSubagentOutputCollector();
-      const status = await turns.run({
+      const outcome = await turns.run({
         params: projected.data,
         session: { providerSessionId: null },
         signal,
         accepted: () => undefined,
         emit: collector.emit,
       });
-      return { status, output: collector.output() };
+      return {
+        status: outcome === 'completed' ? 'completed' : 'failed',
+        output: collector.output(),
+      };
     },
   };
 }

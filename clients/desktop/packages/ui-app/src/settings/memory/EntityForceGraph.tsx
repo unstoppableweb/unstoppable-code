@@ -40,25 +40,16 @@ interface EntityForceGraphProps {
     targetName: string,
     factIds: string[],
   ) => void;
-  // Retrieval spotlight: entities of injected facts get a strong ring, near-
-  // miss candidate entities a dashed ring, everything else dims slightly.
   highlight?: RetrievalHighlight | null;
 }
 
 type GraphNode = NodeObject<ExplorerGraphNode>;
 type GraphLink = LinkObject<ExplorerGraphNode, EntityGraphLinkDatum>;
 
-// Labels drawn while nothing is hovered: the selected node plus this many of
-// the highest-fact-count nodes. Hovering reveals labels for the neighborhood.
 const IDLE_LABEL_COUNT = 12;
 
-// Ticks before the simulation stops and the initial zoom-to-fit runs. Bounding
-// this (instead of the library's 15s cooldown) keeps the settling jitter — and
-// the hover churn it causes while nodes drift under the cursor — short.
 const SIMULATION_COOLDOWN_TICKS = 200;
 
-// The default tooltip is disabled (labels are drawn on canvas instead). Kept as
-// a module constant so re-renders don't hand the graph a new accessor.
 const NO_TOOLTIP = (): string => '';
 
 interface GraphPalette {
@@ -79,10 +70,6 @@ function cssColor(
   return value.length > 0 ? value : fallback;
 }
 
-// Canvas fill styles cannot resolve `var(...)`, so the theme tokens the SVG
-// version used are resolved to concrete colors for the active theme. Normalizing
-// through a scratch canvas yields `#rrggbb` for opaque colors, `rgba(...)` for
-// translucent ones, and `color(<space> ... / a)` inside display-p3 blocks.
 function normalizeColor(value: string): string {
   const scratch = document.createElement('canvas');
   const context = scratch.getContext('2d');
@@ -105,10 +92,6 @@ function scaleAlpha(existing: string | undefined, factor: number): number {
   return (trimmed.endsWith('%') ? parsed / 100 : parsed) * factor;
 }
 
-// Scales whatever alpha a normalized color already carries rather than only
-// handling `#rrggbb`. A translucent token would otherwise fail the hex guard,
-// collapse the highlighted and faded link variants into one color, and silently
-// turn the neighbor de-emphasis into a no-op.
 function withAlpha(color: string, alpha: number): string | null {
   if (/^#[0-9a-f]{6}$/i.test(color)) {
     const red = parseInt(color.slice(1, 3), 16);
@@ -138,9 +121,6 @@ function withAlpha(color: string, alpha: number): string | null {
 
 function readGraphPalette(): GraphPalette {
   const styles = getComputedStyle(document.documentElement);
-  // `--line-base` sits at ~8-14% alpha in every
-  // theme — too little headroom for the 0.75/0.12 highlight split to read, and
-  // nearly invisible on its own. Links derive from the opaque body token instead.
   const link = normalizeColor(cssColor(styles, '--fg-tertiary', '#94a3b8'));
   return {
     service: cssColor(styles, ENTITY_KIND_COLOR_VARIABLES.service, '#6366f1'),
@@ -152,8 +132,6 @@ function readGraphPalette(): GraphPalette {
   };
 }
 
-// A theme class toggling for unrelated reasons (e.g. a modal adding a class to
-// <html>) must not force a full canvas repaint when the tokens are unchanged.
 function samePalette(left: GraphPalette, right: GraphPalette): boolean {
   return (
     left.service === right.service &&
@@ -206,11 +184,6 @@ function EntityForceGraphInner({
   const didConfigureForcesRef = useRef(false);
   const [size, setSize] = useState<CanvasSize>({ width: 0, height: 0 });
 
-  // Everything the canvas paint callbacks read lives in refs: pointer hover
-  // toggles constantly (wide link hit areas), and routing it through React
-  // state used to rebuild every paint callback identity per move, forcing the
-  // library to re-diff props and repaint via state churn. The callbacks below
-  // are created exactly once and repaints are requested explicitly.
   const hoverRef = useRef<HoverHighlightState>(INACTIVE_HOVER);
   const retrievalRef = useRef<RetrievalPaintState | null>(null);
   const selectedNodeIdRef = useRef<string | null>(null);
@@ -220,23 +193,11 @@ function EntityForceGraphInner({
   const nodeNameByIdRef = useRef<Map<string, string>>(new Map());
   const fontCacheRef = useRef<FontCache>({ scale: 0, font: '' });
 
-  // The tokens have to be sampled from `<html>` *after* the theme lands on it.
-  // next-themes applies the class from an effect in its provider, and React
-  // flushes passive effects child-first, so both a render-phase read and an
-  // effect here keyed on `resolvedTheme` would still observe the outgoing
-  // theme. Watching the attribute itself runs after the swap either way, and
-  // also covers `data-theme` — the generated token sheet redefines these
-  // variables per named theme, which `resolvedTheme` does not track.
   const paletteRef = useRef<GraphPalette | null>(null);
   if (paletteRef.current === null) {
     paletteRef.current = readGraphPalette();
   }
 
-  // With autoPauseRedraw (the default) force-graph only repaints while the
-  // engine runs or when a styling prop changes; hover/selection/highlight live
-  // in refs precisely so no prop changes. Setting the zoom to its current
-  // value is the lightest public API that marks the canvas dirty for exactly
-  // one frame without moving the camera or touching the simulation.
   const requestRepaint = useCallback((): void => {
     const forceGraph = graphRef.current;
     if (forceGraph === undefined) {
@@ -248,25 +209,14 @@ function EntityForceGraphInner({
     }
   }, []);
 
-  // force-graph mutates node/link objects (positions, resolved endpoints), so
-  // it gets its own copies. The merge preserves object identities: refreshes
-  // with an unchanged node/edge set update the SAME graphData object in place
-  // (no prop change, no simulation reheat, zero flicker — React bails out of
-  // the redundant setData), while set changes carry the previous x/y/vx/vy
-  // (and fx/fy pins) onto the new node objects so existing nodes stay in place
-  // and only new nodes get laid out by the library's reheat.
   const [data, setData] = useState<EntityGraphSimData>(
     () => mergeEntityGraphData(null, graph).data,
   );
-  // Mirror for the merge effect and event handlers (engine-stop fit) so they
-  // read the latest sim data without re-subscribing per data change.
   const dataRef = useRef<EntityGraphSimData>(data);
   useEffect(() => {
     dataRef.current = data;
   }, [data]);
   useEffect(() => {
-    // The microtask hop keeps the setState off the synchronous effect path
-    // (mirrors the data-loading effects elsewhere in this feature).
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled) return;
@@ -278,8 +228,6 @@ function EntityForceGraphInner({
         setData(merged);
         return;
       }
-      // Same-set refresh: fields may have changed (factCount radii, names)
-      // without a graphData identity change, so paint one frame explicitly.
       requestRepaint();
     });
     return (): void => {
@@ -308,9 +256,6 @@ function EntityForceGraphInner({
     idleLabelIdsRef.current = new Set(
       ranked.slice(0, IDLE_LABEL_COUNT).map((node) => node.id),
     );
-    // Refit only when the graph appears for the first time (empty → nonempty
-    // after an over-narrow filter); ordinary refreshes and filter tweaks keep
-    // the user's pan/zoom untouched.
     if (previousNodeCountRef.current === 0 && graph.nodes.length > 0) {
       didInitialFitRef.current = false;
     }
@@ -322,8 +267,6 @@ function EntityForceGraphInner({
       const next = readGraphPalette();
       const current = paletteRef.current;
       if (current !== null && samePalette(current, next)) {
-        // Any class toggle on <html> lands here; skip the repaint when the
-        // resolved token values are unchanged.
         return;
       }
       paletteRef.current = next;
@@ -343,10 +286,6 @@ function EntityForceGraphInner({
     if (container === null) {
       return;
     }
-    // Rounding and bailing on no-change matters: every width/height change
-    // resizes (and clears) the canvas, so subpixel ResizeObserver churn —
-    // e.g. a scrollbar appearing when the facts panel fills — reads as
-    // flicker if passed through raw.
     const applySize = (nextWidth: number, nextHeight: number): void => {
       const width = Math.round(nextWidth);
       const height = Math.round(nextHeight);
@@ -368,13 +307,6 @@ function EntityForceGraphInner({
 
   const hasCanvas = size.width > 0 && size.height > 0;
 
-  // Spread the default d3 layout out enough for the sized nodes; the default
-  // link distance/charge pack a few hundred nodes too tightly to read. This
-  // must land before the first simulation tick (the graph mounts in the same
-  // commit `hasCanvas` flips true, and ticks run in rAF after this layout
-  // effect), and exactly once — the d3 force instances persist across data
-  // updates, so re-applying per data/size change only re-initialized forces
-  // and made the layout visibly re-spread.
   useLayoutEffect(() => {
     if (!hasCanvas || didConfigureForcesRef.current) {
       return;
@@ -384,7 +316,6 @@ function EntityForceGraphInner({
       return;
     }
     didConfigureForcesRef.current = true;
-    // d3 force accessors are untyped; call them only when present.
     const linkForce = forceGraph.d3Force('link');
     const distance: unknown = linkForce?.distance;
     if (typeof distance === 'function') {
@@ -397,8 +328,6 @@ function EntityForceGraphInner({
     }
   }, [hasCanvas]);
 
-  // Retrieval highlight changes are rare; they update the paint refs, repaint,
-  // and fly the camera to the highlighted node set when any of it is visible.
   useEffect(() => {
     retrievalRef.current =
       highlight === null ? null : buildRetrievalPaintState(highlight);
@@ -420,8 +349,6 @@ function EntityForceGraphInner({
     }
   }, [highlight, data, requestRepaint]);
 
-  // --- Stable paint callbacks (created once; read refs only) ---
-
   const drawNode = useCallback(
     (node: GraphNode, context: CanvasRenderingContext2D, scale: number) => {
       if (typeof node.x !== 'number' || typeof node.y !== 'number') {
@@ -440,7 +367,6 @@ function EntityForceGraphInner({
       if (hoverFaded) {
         alpha = 0.15;
       } else if (retrieval !== null && !injected && !candidate) {
-        // Retrieval spotlight active: everything unrelated recedes slightly.
         alpha = 0.35;
       }
       context.globalAlpha = alpha;
@@ -485,8 +411,6 @@ function EntityForceGraphInner({
         context.globalAlpha = hoverFaded ? 0.15 : 1;
         const fontCache = fontCacheRef.current;
         if (fontCache.scale !== scale) {
-          // The font string only depends on the zoom scale; rebuilding it per
-          // node per frame showed up as avoidable string churn.
           fontCache.scale = scale;
           fontCache.font = `500 ${Math.max(12 / scale, 2.5)}px sans-serif`;
         }
@@ -531,7 +455,6 @@ function EntityForceGraphInner({
       return hover.linkKeys.has(link.key) ? palette.link : palette.linkFaded;
     }
     if (retrievalRef.current !== null) {
-      // Node spotlight mode: links recede so the highlighted entities read.
       return palette.linkFaded;
     }
     return palette.link;
@@ -545,8 +468,6 @@ function EntityForceGraphInner({
     }
     return link.key === selectedLinkKeyRef.current ? base + 1.5 : base;
   }, []);
-
-  // --- Interaction handlers (stable; write refs, then request one repaint) ---
 
   const handleNodeHover = useCallback(
     (node: GraphNode | null) => {
@@ -608,15 +529,11 @@ function EntityForceGraphInner({
   );
 
   const handleNodeDragEnd = useCallback((node: GraphNode) => {
-    // force-graph pins the node (fx/fy) while dragging; release it on drop so
-    // the reheated simulation settles the neighborhood naturally.
     node.fx = undefined;
     node.fy = undefined;
   }, []);
 
   const handleEngineStop = useCallback(() => {
-    // Fit exactly once per mount (or once more after an empty → nonempty
-    // transition); refreshes and filter changes preserve the user's camera.
     if (didInitialFitRef.current) {
       return;
     }
@@ -658,6 +575,4 @@ function EntityForceGraphInner({
   );
 }
 
-// Memoized so parent re-renders (selection fact loads, retrieval panel state)
-// with unchanged props cost nothing.
 export const EntityForceGraph = memo(EntityForceGraphInner);

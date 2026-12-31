@@ -49,11 +49,6 @@ function parseLoad(value: unknown): AccountAppearanceForAccount {
 
 const noop = (): void => undefined;
 
-/**
- * The chat detail row: its label and the level picker, in the same row
- * and box desktop's Settings → Appearance draws. Below it, "When a turn is
- * running" once its read answers.
- */
 function ChatsCard({
   value,
   onChange,
@@ -89,18 +84,6 @@ function ChatsCard({
   );
 }
 
-/**
- * `/account/appearance`: how chats look and behave, saved on the account.
- * It holds "Chat detail", the same picker desktop shows under
- * Settings → Appearance, and "When a turn is running" (CAN-7352), which
- * loads on its own. The chat detail
- * level shows its requested value while the save runs and goes back if the
- * save fails. Chats read it when they load. Saves stay with the account the
- * page loaded and keep their order when the page is left and opened again
- * (`account-row-saves`).
- */
-// `account.appearance` page data is empty, so the page takes no props (it
-// still satisfies the registry's `SettingsPageProps` component type).
 export function AppearancePage(): JSX.Element {
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy(ACCOUNT_APPEARANCE_ERROR_SCOPE);
@@ -110,7 +93,6 @@ export function AppearancePage(): JSX.Element {
   const [requested, setRequested] = useState<ChatDetail | null>(null);
   const [loadError, setLoadError] = useState<SettingsFailure | null>(null);
   const [error, setError] = useState<SettingsFailure | null>(null);
-  // Bumped by Retry so the load effect runs again.
   const [loadAttempt, setLoadAttempt] = useState(0);
   const mounted = useRef(true);
 
@@ -163,7 +145,6 @@ export function AppearancePage(): JSX.Element {
               account,
             }),
           ),
-        // Saves finish in order, so each success is what the account holds.
         onSaved: (next) => {
           if (mounted.current) setSaved({ chatDetail: next, account });
         },
@@ -176,8 +157,6 @@ export function AppearancePage(): JSX.Element {
         onRefused: () => {
           if (mounted.current) setError({ copy: ACCOUNT_CHANGED_COPY });
         },
-        // Cleared whether or not the page is on screen: a kept page hidden
-        // during the save keeps this state and would stay busy when shown again.
         onSettled: () => setRequested(null),
       });
     },

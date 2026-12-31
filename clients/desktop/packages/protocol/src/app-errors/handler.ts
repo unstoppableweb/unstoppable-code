@@ -42,7 +42,6 @@ export interface AppErrorReport {
 
 export type AppErrorSink = (record: AppErrorRecord) => void;
 export interface AppErrorScheduler {
-  /** Returns a cancellation function. Callbacks must run asynchronously. */
   schedule(callback: () => void, delayMs: number): () => void;
 }
 
@@ -57,7 +56,6 @@ export type AppErrorThrownType =
   | 'function'
   | 'object';
 
-/** Classify the original throw before an adapter supplies a safe error value. */
 export function getAppErrorThrownType(
   value: unknown,
 ): AppErrorThrownType | undefined {
@@ -72,18 +70,13 @@ function getDirectReportThrownType(
   const type = getAppErrorThrownType(value);
   if (type !== 'object') return type;
   try {
-    // A preclassified report without an original throw has no thrown type.
     if (AppErrorSchema.safeParse(value).success) return undefined;
-  } catch {
-    // A malformed object still has no verified frames.
-  }
+  } catch {}
   return type;
 }
 
 export interface AppErrorHandlerOptions {
   sinks: readonly AppErrorSink[];
-  /** Trusted adapter only. First occurrences may include original native
-   * frames. Sanitize them before any outbound use. */
   diagnosticSink?: (
     record: AppErrorRecord,
     frames: readonly string[],
@@ -99,18 +92,12 @@ export interface AppErrorHandlerOptions {
 }
 
 export type AppErrorReportOptions = Pick<ToAppErrorOptions, 'signal'> & {
-  /** Trusted local cause when the caller already built an AppError. The
-   * diagnostic sink may use its stack without changing the public record. */
   nativeError?: Error;
-  /** A trusted normalizer classified a non-Error throw before wrapping it. */
   thrownType?: AppErrorThrownType | undefined;
-  /** Trusted static source used when classification supplied none. */
   source?: string;
   surface?: AppErrorSurface;
   retryFixed?: boolean;
   operationFailure?: AppErrorOperationFailure;
-  /** V8 `at` frames a daemon sent for the failure it wrapped; they replace the
-   * local wrap-site frames in the diagnostic sink. The caller validates them. */
   frames?: readonly string[];
 };
 
@@ -190,13 +177,11 @@ const defaultScheduler: AppErrorScheduler = {
   },
 };
 
-/** A spread drops non-enumerable retry advice; the copy keeps its source's. */
 function withAdviceOf(source: AppError, copy: AppError): AppError {
   attachOperationRetryAdvice(copy, operationRetryAdviceFor(source));
   return copy;
 }
 
-/** Bounded fixed windows limit repeats per active key, not distinct failures. */
 export function createAppErrorHandler(
   options: AppErrorHandlerOptions,
 ): AppErrorHandler {
@@ -242,17 +227,12 @@ export function createAppErrorHandler(
     try {
       for (const sink of sinks) {
         try {
-          // Isolate mutation as well as exceptions between sinks.
           sink(cloneRecord(record));
-        } catch {
-          // Routing is best effort; recording markers never acknowledge delivery.
-        }
+        } catch {}
       }
       try {
         diagnosticSink?.(cloneRecord(record), frames, thrownType);
-      } catch {
-        // The diagnostic adapter cannot prevent the report from being returned.
-      }
+      } catch {}
     } finally {
       dispatching = previous;
     }
@@ -276,16 +256,12 @@ export function createAppErrorHandler(
     reportOptions: AppErrorReportOptions = {},
   ): AppErrorReport | undefined {
     const { signal, nativeError, thrownType } = reportOptions;
-    // Normalize only the optional operation field; preserve strict validation
-    // of all other keys. A hostile metadata accessor cannot break recording.
     let operationFailure: AppErrorOperationFailure | undefined;
     try {
       operationFailure = normalizeAppErrorOperationFailure(
         reportOptions.operationFailure,
       );
-    } catch {
-      // Treat unreadable optional metadata as absent.
-    }
+    } catch {}
     const metadata = {
       ...Object.fromEntries(
         Object.keys(reportOptions)
@@ -332,9 +308,7 @@ export function createAppErrorHandler(
     for (const bucket of [...buckets.values()]) {
       if (now >= bucket.expiresAt) close(bucket);
     }
-    // A sink may dispose the handler while an expired summary is dispatched.
     if (disposed) return { error, disposition: 'none' };
-    // Supplied frames come from the failure the caller's error only wraps.
     const suppliedFrame = reportOptions.frames?.[0];
     const key = JSON.stringify([
       errorKey(error),
@@ -347,7 +321,6 @@ export function createAppErrorHandler(
     if (existing) {
       existing.record.occurrenceCount++;
       existing.record.retryFixed ||= presentation.retryFixed ?? false;
-      // The repeat keeps its own retry advice, never the first report's.
       const folded = withAdviceOf(error, {
         ...error,
         referenceId: existing.record.error.referenceId,

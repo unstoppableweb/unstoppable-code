@@ -9,10 +9,6 @@ import type {
   ApprovalSecretInputRequest,
   UsageDataPolicySnapshot,
 } from '@canopy/desktop-shared/types';
-import {
-  CORE_SHARED_MULTI_REPO_QUERIES,
-  CORE_SHARED_MULTI_REPO_INSTRUCTIONS,
-} from '@canopy/protocol/canopy-core';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { createScriptActionsBridge } from './script-actions-bridge';
 import {
@@ -25,6 +21,7 @@ import {
 } from '@canopy/desktop-shared/lib/labs-experiments';
 import type { BotApprovalsChangedEvent } from '@canopy/desktop-shared/lib/bot-approvals';
 import type { BotWorkPanelOpenRequest } from '@canopy/desktop-shared/lib/bot-work';
+import type { BotSignInNeededNotice } from '@canopy/desktop-shared/lib/bot-sign-ins';
 import type { OpenCodeConnectionStatus } from '@canopy/desktop-shared/types/opencode-connection';
 import type { AntigravityRuntimeStatus } from '@canopy/desktop-shared/types/antigravity-runtime';
 import type { AccountProxyStatus } from '@canopy/desktop-shared/types/account-proxy';
@@ -60,12 +57,7 @@ import type {
   ManagedDelegationRootsResult,
   ManagedDelegationWorktreeSummaryRequest,
   ManagedDelegationWorktreeSummaryResult,
-  ManagedDelegationExtendLifetimeLimitRequest,
-  ManagedDelegationExtendLifetimeLimitResult,
-  ManagedDelegationLifetimeStatusRequest,
   ManagedDelegationPolicyCatalogResult,
-  ManagedDelegationLifetimeStatus,
-  ManagedDelegationLifetimeChangedEvent,
   NativeSubagentInterruptRequest,
   NativeSubagentInterruptResult,
   ManagedDelegationStopAllRequest,
@@ -128,7 +120,9 @@ import {
   OrganizationInviteStatusSchema,
   type OrganizationOperationRefusal,
 } from '@canopy/protocol/organizations';
+import type { BrowserProfileSwitchRequest } from '@canopy/protocol/browser';
 import type { BrowserProfilesApi } from '@canopy/protocol/browser-profiles';
+import type { BrowserProfileSwitchResult } from '@canopy/execution-engine/types/browser';
 import type { CostUpdatedEvent } from '@canopy/protocol/cost-view';
 import type { LedgerViewChangedEvent } from '@canopy/protocol/ledger-view';
 import type { DesktopSettingsDeepLink } from '@canopy/protocol/share-deep-link';
@@ -141,7 +135,7 @@ import {
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
 import {
   normalizeAgentArtifactNavigationError,
-  normalizeAgentArtifactNavigationRequest,
+  normalizeAppNavigationRequest,
 } from '@canopy/desktop-shared/lib/agent-artifacts';
 import {
   AI_GATEWAY_CATALOG_STATUSES,
@@ -314,6 +308,7 @@ import {
   type WorkspaceContextSnapshot,
   readAppAdvisorInitialLayout,
   type CursorSignInClient,
+  type SharedArtifactPeopleIpcRequest,
 } from '@canopy/desktop-shared/types';
 import {
   isOrgProjectSummary,
@@ -407,11 +402,6 @@ function serializeAppAdvisorSettingsLoadResponse(
   }
 }
 
-/**
- * The popout nav's open batch removal dialog, reduced to its mode, count,
- * and phase; `null` when closed and `undefined` when not reported. Throws on
- * a malformed one.
- */
 function serializeAppAdvisorBatchRemovalDialog(
   value: unknown,
 ): AppAdvisorWindowBatchRemovalDialog | null | undefined {
@@ -481,16 +471,12 @@ function serializeAppAdvisorWindowUiState(
   ) {
     throw new TypeError('Invalid App Advisor window UI state');
   }
-  // Every field, so none is dropped between main and the renderer
-  // (CAN-10021): a field added to the type and left out here fails to compile.
   const fields: AppAdvisorWindowUiStateFields = {
     activeWorkEntryId: state.activeWorkEntryId,
     activeChatId: state.activeChatId,
-    // The Bot page's selected entry, for the mirror's seen rule (CAN-9868).
     shownWorkEntryId: state.shownWorkEntryId,
     navCollapsed: state.navCollapsed,
     groupEditorId: state.groupEditorId,
-    // The custom Bot the Bot renderer shows (BOTS-09); main checks its format.
     botId: state.botId,
     settingsModalOpen: state.settingsModalOpen,
     archivedOverviewOpen: state.archivedOverviewOpen,
@@ -500,7 +486,6 @@ function serializeAppAdvisorWindowUiState(
     lastArchivedOverviewRequestId: state.lastArchivedOverviewRequestId,
     lastArchivedOverviewConfirmationOpened:
       state.lastArchivedOverviewConfirmationOpened,
-    // Keeps the page while it holds unsent text or unsaved file edits.
     hasUnsentDraft: state.hasUnsentDraft,
     batchRemovalDialog: serializeAppAdvisorBatchRemovalDialog(
       state.batchRemovalDialog,
@@ -509,7 +494,6 @@ function serializeAppAdvisorWindowUiState(
   return withoutUndefinedFields(fields);
 }
 
-/** A copy without the keys whose value is `undefined`: an absent field stays absent. */
 function withoutUndefinedFields<T extends object>(fields: T): T {
   const copy = { ...fields };
   for (const [key, value] of Object.entries(copy)) {
@@ -518,11 +502,8 @@ function withoutUndefinedFields<T extends object>(fields: T): T {
   return copy;
 }
 
-/** Cursor Connect and Change account: this app shows a remote sign-in's link. */
 const CURSOR_CLIENT: CursorSignInClient = { signInLink: true };
 
-// A window that shows another computer reports that computer's platform, so
-// path handling in the renderer matches the paths it receives.
 const hostPlatform = ((): NonNullable<
   ReturnType<typeof hostOperatingSystem>
 > => {
@@ -538,26 +519,18 @@ const localPlatform =
     : hostPlatform;
 const exposedPlatform = remoteWindowContext?.platform ?? localPlatform;
 
-// One `chat:event` IPC listener for this page, shared by every subscriber.
 const subscribeToChatEvents = createChatEventSubscription(ipcRenderer);
 
-// The portable CanopyClient's transport, limited to the adapter's channels.
 const canopyClientTransport = createCanopyClientTransport(
   ipcRenderer,
   subscribeToChatEvents,
 );
 
-// ---------------------------------------------------------------------------
-// Load models from package.json (preload has full Node.js access).
-// __dirname is out/preload/ in both dev and production; package.json is two
-// levels up at the app root.
-// ---------------------------------------------------------------------------
 let claudeModelEntries: ClaudeModelEntry[] = [];
 let codexModelEntries: CodexModelEntry[] = [];
 let ollamaModelEntries: OllamaModelEntry[] = [];
 let modelAliases: Record<string, string> = {};
 
-/** Exactly `{ open: boolean }`, or null. */
 function parseRemoteControlDialogRequest(
   value: unknown,
 ): RemoteControlDialogRequest | null {
@@ -610,7 +583,6 @@ function isOptionalBoolean(value: unknown): boolean {
   return value === undefined || typeof value === 'boolean';
 }
 
-/** Mirrors `ApprovalFileChange`; a malformed change rejects the event. */
 function isOptionalApprovalFileChange(value: unknown): boolean {
   if (value === undefined) return true;
   if (!isRecord(value) || !isOptionalBoolean(value.truncated)) return false;
@@ -849,19 +821,11 @@ function isDeferredToolsReloadEvent(
     typeof value.requestId === 'string' &&
     typeof value.toolCallId === 'string' &&
     isDeferredToolsReloadLifecycle(value.lifecycle) &&
-    // `additions` is optional but, when present, carries the typed refs the
-    // renderer merges — reject a malformed payload rather than let it reach the
-    // merge as garbage.
     (value.additions === undefined ||
       isDeferredToolsReloadAdditions(value.additions))
   );
 }
 
-/**
- * A well-formed rejected ack returned synchronously when a renderer-supplied
- * reload payload fails validation, so the caller never has to distinguish a
- * transport error from a contract rejection.
- */
 function invalidDeferredToolsReloadAck(
   requestId: unknown,
 ): DeferredToolsReloadAck {
@@ -947,7 +911,6 @@ function isTelemetrySyncStatus(value: unknown): value is TelemetrySyncStatus {
   );
 }
 
-/** Wire guard for the catalog snapshot main sends and answers (CAN-2955). */
 function isDesktopOrgProjectCatalogSnapshot(
   value: unknown,
 ): value is DesktopOrgProjectCatalogSnapshot {
@@ -975,7 +938,6 @@ function isLedgerGlobalOwner(value: unknown): boolean {
   );
 }
 
-/** A task's scope, or one global (workflow) Ledger by its owner and ID. */
 function isLedgerViewScope(value: unknown): boolean {
   if (!isRecord(value)) return false;
   if (value.kind === 'global') {
@@ -990,7 +952,6 @@ function isLedgerViewScope(value: unknown): boolean {
   );
 }
 
-/** Wire guard for the Ledger change batches main broadcasts. */
 function isLedgerViewChangedEvent(
   value: unknown,
 ): value is LedgerViewChangedEvent {
@@ -1017,7 +978,6 @@ function isCostScopeRef(value: unknown): boolean {
   return value.kind === 'retained' && typeof value.containerId === 'string';
 }
 
-/** Wire guard for the cost updates main broadcasts. */
 function isCostUpdatedEvent(value: unknown): value is CostUpdatedEvent {
   return (
     isRecord(value) &&
@@ -1027,7 +987,6 @@ function isCostUpdatedEvent(value: unknown): value is CostUpdatedEvent {
   );
 }
 
-/** Wire guard for the conversion broadcast (CAN-3415). */
 function isOrgProjectOwnershipChangedEvent(
   value: unknown,
 ): value is OrgProjectOwnershipChangedEvent {
@@ -1063,10 +1022,6 @@ function isWorkspaceContextBroadcast(
   );
 }
 
-/**
- * The invoke replies share the broadcast's wire guard: a malformed reply
- * rejects here instead of reaching the renderer store as trusted state.
- */
 async function invokeWorkspaceContext(
   channel: string,
   ...args: unknown[]
@@ -1341,14 +1296,12 @@ function isGatewayRouteEntry(value: unknown): boolean {
   );
 }
 
-/** One rule for both: the snapshot is valid when nothing in it is refused. */
 function isModelRegistrySnapshot(
   value: unknown,
 ): value is ModelRegistrySnapshot {
   return describeModelRegistrySnapshotRejection(value) === null;
 }
 
-/** The first entry of `entries` that `isValid` refuses, as `section[index] (id)`. */
 function describeRejectedEntry(
   section: string,
   entries: unknown,
@@ -1362,13 +1315,6 @@ function describeRejectedEntry(
   return `${section}[${index}]${id === null ? '' : ` (${id})`}`;
 }
 
-/**
- * Why `value` is not a valid registry snapshot: the first failing section,
- * with the entry's index and id, or `null` when it is valid. Never the payload
- * itself, which is large and names every configured model. `agents` and the
- * gateway sections are optional for backward compatibility: a missing field
- * means none, and a present one must be a valid entry array.
- */
 function describeModelRegistrySnapshotRejection(value: unknown): string | null {
   if (!isRecord(value)) return 'snapshot: not an object';
   const optional = (
@@ -1638,19 +1584,8 @@ try {
   claudeModelEntries = config.claudeModels;
   modelAliases = config.modelAliases;
   codexModelEntries = config.codexModels;
-} catch {
-  // Non-fatal — models will just be unavailable.
-}
+} catch {}
 
-// Bootstrap Ollama model entries from the main process (synchronous IPC).
-// The main process populates these from a cache file before any renderer window
-// is created, matching the Claude/Codex pattern.
-//
-// When Ollama is disabled for the current platform/build, bootstrap is skipped
-// so `ollamaModelEntries` — and therefore both the directly-exposed
-// `window.ollamaModelEntries` and the shared `initOllamaModels` catalog below —
-// stay empty. Renderer surfaces that guard on `OLLAMA_MODELS.length > 0` then
-// drop Ollama automatically.
 if (isOllamaSupportedOnPlatform()) {
   try {
     const snapshot: unknown = ipcRenderer.sendSync(
@@ -1659,21 +1594,14 @@ if (isOllamaSupportedOnPlatform()) {
     if (isModelRegistrySnapshot(snapshot)) {
       ollamaModelEntries = snapshot.ollama;
     }
-  } catch {
-    // Non-fatal — Ollama models will just be unavailable until first refresh.
-  }
+  } catch {}
 }
 
-// Populate the shared types registries for any preload-level usage. When Ollama
-// is disabled `ollamaModelEntries` is the empty array, keeping the catalog bare.
 initClaudeModels(omitModelFeatureFlags(claudeModelEntries));
 initModelAliases(modelAliases);
 initCodexModels(omitModelFeatureFlags(codexModelEntries));
 initOllamaModels(ollamaModelEntries);
 
-// ---------------------------------------------------------------------------
-// Dev-mode indicator: expose isDev flag and current git branch to the renderer.
-// ---------------------------------------------------------------------------
 interface DevInfo {
   isDev: boolean;
   branch: string | null;
@@ -1696,9 +1624,7 @@ if (process.env.NODE_ENV === 'development') {
         windowsHide: hostPlatform === 'win32',
       },
     ).trim();
-  } catch {
-    // Non-fatal — branch will just show as null.
-  }
+  } catch {}
 }
 
 function isWorkspaceReferenceRepoStatusEvent(
@@ -1768,7 +1694,6 @@ function isTerminalOutputEvent(value: unknown): value is TerminalOutputEvent {
   if (typeof value.seq !== 'number' || !Number.isFinite(value.seq)) {
     return false;
   }
-  // `data` is transported as a Uint8Array via Electron structured clone.
   return value.data instanceof Uint8Array;
 }
 
@@ -1882,24 +1807,13 @@ function isAuthTerminalExitEvent(
   return providerOk && exitCodeOk && signalOk;
 }
 
-/**
- * Exact message surfaced by every Ollama `CanopyApi` method when Ollama is not
- * supported on the current platform/build (see {@link isOllamaSupportedOnPlatform}).
- * The platform-generic wording matches the main-process error and is
- * brand-safe because it contains no literal product name.
- */
 const OLLAMA_DISABLED_MESSAGE = "Ollama isn't available on this platform.";
 
-/**
- * Rejection message used when a main → renderer Ollama payload fails its strict
- * preload validator, so malformed request responses never reach the renderer.
- */
 const OLLAMA_MALFORMED_PAYLOAD_MESSAGE =
   'Received a malformed Ollama response from the main process.';
 const OLLAMA_INVALID_CONFIGURATION_MESSAGE =
   'Cannot send an invalid Ollama configuration update.';
 
-/** The Ollama slice of {@link CanopyApi}, gated by the platform predicate. */
 type OllamaApiSurface = Pick<
   CanopyApi,
   | 'getOllamaState'
@@ -1916,11 +1830,6 @@ type OllamaApiSurface = Pick<
   | 'onOllamaInstallProgress'
 >;
 
-/**
- * Assert a main → renderer response matches its contract before it reaches the
- * renderer. A malformed payload rejects the request promise rather than leaking
- * an unvalidated shape past the preload boundary.
- */
 function assertPayload<T>(
   value: unknown,
   guard: (candidate: unknown) => candidate is T,
@@ -1931,11 +1840,6 @@ function assertPayload<T>(
   return value;
 }
 
-// When Ollama is unsupported on this platform/build every Ollama request method
-// rejects with the exact unsupported message and the subscriptions no-op (no
-// listener attached, inert unsubscribe). Supported builds keep the IPC bridges,
-// with strict per-payload validators guarding every returned object and every
-// progress event. All three layers agree via `isOllamaSupportedOnPlatform()`.
 const platformOllamaApi: OllamaApiSurface = isOllamaSupportedOnPlatform()
   ? {
       getOllamaState: () =>
@@ -2228,19 +2132,12 @@ function organizationReply<T>(
   return schema.parse(value);
 }
 
-// The local-only build profile. The same rule as `isLocalOnlyBuild()` in
-// @canopy/execution-engine/node/local-only-build, evaluated inline so the
-// sandboxed preload does not import Node-side execution-engine code. The E2E
-// seam is folded away in production bundles. Exposed as a constant on
-// `window.api`, not an IPC channel.
 const localOnlyBuild =
   (typeof __CANOPY_LOCAL_ONLY__ === 'boolean' && __CANOPY_LOCAL_ONLY__) ||
   (typeof __CANOPY_E2E__ === 'boolean' &&
     __CANOPY_E2E__ &&
     process.env.CANOPY_E2E_LOCAL_ONLY === '1');
 
-// The self-host build profile, the same rule as `isSelfHostBuild()`: false
-// whenever the local-only profile is on, so the two never both report true.
 const selfHostBuild =
   !localOnlyBuild &&
   ((typeof __CANOPY_SELF_HOST__ === 'boolean' && __CANOPY_SELF_HOST__) ||
@@ -2248,9 +2145,6 @@ const selfHostBuild =
       __CANOPY_E2E__ &&
       process.env.CANOPY_E2E_SELF_HOST === '1'));
 
-// E2E only: `CANOPY_E2E_GUEST_MODE=off` keeps guest mode off, the suite's
-// baseline from when a feature flag gated it. Folded away in production
-// bundles, where guest mode follows the `cloudAccount` capability alone.
 const e2eGuestModeOff =
   typeof __CANOPY_E2E__ === 'boolean' &&
   __CANOPY_E2E__ &&
@@ -2404,10 +2298,6 @@ const canopyApi: CanopyApi = {
       IPC_CHANNELS.preferencesSetMessagingChannelListening,
       request,
     ),
-  updateSuggestions: (update) =>
-    ipcRenderer.invoke(IPC_CHANNELS.preferencesUpdateSuggestions, update),
-  updateOnboardingTips: (update) =>
-    ipcRenderer.invoke(IPC_CHANNELS.preferencesUpdateOnboardingTips, update),
   getClaudeMods: (args) => ipcRenderer.invoke(IPC_CHANNELS.claudeModsGet, args),
   updateClaudeMods: (update) =>
     ipcRenderer.invoke(IPC_CHANNELS.claudeModsUpdate, update),
@@ -2532,8 +2422,6 @@ const canopyApi: CanopyApi = {
     ipcRenderer.invoke(IPC_CHANNELS.fileTreeDirectory, request),
   mutateFileTree: (request) =>
     ipcRenderer.invoke(IPC_CHANNELS.fileTreeMutate, request),
-  // A cloud task's files live in its sandbox, which main never watches: its
-  // explorer reads them again itself (CAN-6395).
   startFileTreeWatch: (request) =>
     isWebCoreTarget(request)
       ? Promise.resolve()
@@ -2878,10 +2766,6 @@ const canopyApi: CanopyApi = {
     ipcRenderer.invoke(IPC_CHANNELS.workspaceDelete, request),
   deleteProject: (request) =>
     ipcRenderer.invoke(IPC_CHANNELS.projectDelete, request),
-  inspectLifecycleJournal: () =>
-    ipcRenderer.invoke(IPC_CHANNELS.lifecycleJournalInspect),
-  quarantineLifecycleJournalEntry: (request) =>
-    ipcRenderer.invoke(IPC_CHANNELS.lifecycleJournalQuarantine, request),
   onWorkspaceReferenceRepoStatus: (callback) => {
     const handler = (
       _event: Electron.IpcRendererEvent,
@@ -3121,9 +3005,6 @@ const canopyApi: CanopyApi = {
   },
   getModelRegistry: (input) => {
     const request = ipcRenderer.invoke(IPC_CHANNELS.modelRegistryGet, input);
-    // Log-only here: the live update path rejects, but refusing the startup
-    // read too would hide every model if the validator, not the data, is
-    // wrong.
     void request.then(
       (snapshot: unknown) => {
         if (isModelRegistrySnapshot(snapshot)) return;
@@ -3132,7 +3013,6 @@ const canopyApi: CanopyApi = {
           `[preload] Model registry snapshot failed validation at ${describeModelRegistrySnapshotRejection(snapshot) ?? 'unknown'}; using it anyway.`,
         );
       },
-      // The caller gets the same rejection from `request`.
       () => undefined,
     );
     return request;
@@ -3183,6 +3063,11 @@ const canopyApi: CanopyApi = {
     revealReport: (reportId) =>
       ipcRenderer.invoke(IPC_CHANNELS.memoryDiagnosticsRevealReport, reportId),
   },
+  crashReports: {
+    pending: () => ipcRenderer.invoke(IPC_CHANNELS.crashReportsPending),
+    decide: (ids, choice) =>
+      ipcRenderer.invoke(IPC_CHANNELS.crashReportsDecide, ids, choice),
+  },
   getWakeLockState: () => ipcRenderer.invoke(IPC_CHANNELS.wakeLockGetState),
   onWakeLockStateChanged: (listener) => {
     const handler = (
@@ -3198,11 +3083,7 @@ const canopyApi: CanopyApi = {
       ipcRenderer.removeListener(IPC_CHANNELS.wakeLockStateChanged, handler);
     };
   },
-  // Ollama bridges — gated by `__CANOPY_OLLAMA_ENABLED__` (see `ollamaApi`).
   ...ollamaApi,
-  // Git executable detection/validation/install bridges (Phase T3). Each
-  // request maps 1:1 to an `IPC_CHANNELS.gitExecutable*` channel; the backend
-  // plan implements the matching `handle`/emit side.
   getGitExecutableStatus: () =>
     ipcRenderer.invoke(IPC_CHANNELS.gitExecutableStatus),
   redetectGitExecutable: () =>
@@ -3232,8 +3113,6 @@ const canopyApi: CanopyApi = {
   },
   getGitHubCliStatus: () =>
     ipcRenderer.invoke(IPC_CHANNELS.settingsGitHubCliStatus),
-  starSourceRepository: () =>
-    ipcRenderer.invoke(IPC_CHANNELS.settingsStarSourceRepository),
   getClaudeAuthStatus: (options) =>
     ipcRenderer.invoke(IPC_CHANNELS.settingsClaudeAuthStatus, options),
   getCodexAuthStatus: (options) =>
@@ -3270,8 +3149,6 @@ const canopyApi: CanopyApi = {
         ),
   saveModelGatewayCredential: (input) =>
     ipcRenderer.invoke(IPC_CHANNELS.modelGatewaySaveCredential, input),
-  validateModelGatewayCredential: (input) =>
-    ipcRenderer.invoke(IPC_CHANNELS.modelGatewayValidateCredential, input),
   onModelGatewayCredentialChanged: (callback) => {
     const handler = (
       _event: Electron.IpcRendererEvent,
@@ -3393,20 +3270,6 @@ const canopyApi: CanopyApi = {
       IPC_CHANNELS.settingsSaveCloudDigestPreferences,
       preferences,
     ),
-  loadInstallUpdateEmailPreference: () =>
-    ipcRenderer.invoke(IPC_CHANNELS.settingsLoadInstallUpdateEmailPreference),
-  saveInstallUpdateEmailPreference: (preference) =>
-    ipcRenderer.invoke(
-      IPC_CHANNELS.settingsSaveInstallUpdateEmailPreference,
-      preference,
-    ),
-  loadArtifactShareEmailPreference: () =>
-    ipcRenderer.invoke(IPC_CHANNELS.settingsLoadArtifactShareEmailPreference),
-  saveArtifactShareEmailPreference: (preference) =>
-    ipcRenderer.invoke(
-      IPC_CHANNELS.settingsSaveArtifactShareEmailPreference,
-      preference,
-    ),
   loadCanopyCloudMobileActivation: (options) =>
     ipcRenderer.invoke(IPC_CHANNELS.canopyCloudMobileActivationLoad, options),
   loadNativeAiCreditsAvailability: (scope) =>
@@ -3451,10 +3314,20 @@ const canopyApi: CanopyApi = {
     ipcRenderer.invoke(IPC_CHANNELS.settingsResetUnreadableCanopyCloudAccount),
   startCanopyGuestSession: (consent) =>
     ipcRenderer.invoke(IPC_CHANNELS.settingsStartCanopyGuestSession, consent),
-  validateCanopyCloudApiKey: (request) =>
-    ipcRenderer.invoke(IPC_CHANNELS.settingsValidateCanopyCloudApiKey, request),
   searchLinearIssues: (query) =>
     ipcRenderer.invoke(IPC_CHANNELS.settingsSearchLinearIssues, query),
+  searchIssueTrackerIssues: (request) =>
+    ipcRenderer.invoke(IPC_CHANNELS.issueTrackerSearchIssues, request),
+  issueTrackerConnections: {
+    list: (providerId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.issueTrackerListConnections, {
+        providerId,
+      }),
+    connect: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.issueTrackerConnectSite, request),
+    disconnect: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.issueTrackerDisconnectSite, request),
+  },
   resolvePullRequest: (request) =>
     ipcRenderer.invoke(IPC_CHANNELS.githubResolvePullRequest, request),
   listPullRequests: (request) =>
@@ -3479,6 +3352,8 @@ const canopyApi: CanopyApi = {
     ipcRenderer.invoke(IPC_CHANNELS.feedbackReportSubmit, request),
   feedbackDiagnosticsCapabilities: () =>
     ipcRenderer.invoke(IPC_CHANNELS.feedbackDiagnosticsCapabilities),
+  feedbackCrashReportAvailability: () =>
+    ipcRenderer.invoke(IPC_CHANNELS.feedbackCrashReportAvailability),
   prepareFeedback: (request) =>
     ipcRenderer.invoke(IPC_CHANNELS.feedbackPrepare, request),
   submitFeedback: (request) =>
@@ -3567,8 +3442,6 @@ const canopyApi: CanopyApi = {
     ipcRenderer.invoke(IPC_CHANNELS.worktreeRefreshDetectedApps),
   openInApp: (request) =>
     ipcRenderer.invoke(IPC_CHANNELS.worktreeOpenIn, request),
-  // A remote window's files are on this computer, not the one it shows:
-  // they have no path there, so callers send their bytes instead.
   getPathForFile: (file) =>
     remoteWindowContext ? '' : webUtils.getPathForFile(file),
   getPathsForFiles: async (files) =>
@@ -3577,8 +3450,6 @@ const canopyApi: CanopyApi = {
       : files
           .map((file) => webUtils.getPathForFile(file))
           .filter((path) => path.length > 0),
-  // A cloud task has no folder on this computer: main can't resolve its ids,
-  // and every caller already treats a refused read as no path (CAN-6395).
   getWorktreePath: (request) =>
     isWebCoreTarget(request)
       ? Promise.reject(
@@ -3644,8 +3515,6 @@ const canopyApi: CanopyApi = {
       setFileVisibility: (request) =>
         ipcRenderer.invoke(IPC_CHANNELS.trackedPlansFileVisibility, request),
     },
-    // A cloud task is not this computer's: main can't resolve its ids
-    // (CAN-6395).
     stopBgProcess: (request) =>
       isWebCoreTarget(request)
         ? Promise.reject(
@@ -4004,6 +3873,8 @@ const canopyApi: CanopyApi = {
             projectId: data.projectId,
             worktreeId: data.worktreeId,
             chatId: data.chatId,
+            valuesChanged:
+              'valuesChanged' in data && data.valuesChanged === true,
           });
       };
       ipcRenderer.on(IPC_CHANNELS.agentSecretsChanged, handler);
@@ -4023,9 +3894,6 @@ const canopyApi: CanopyApi = {
         ipcRenderer.removeListener(IPC_CHANNELS.planExitRequest, handler);
       };
     },
-    approvePlanExit: (req) =>
-      ipcRenderer.invoke(IPC_CHANNELS.planExitApprove, req),
-    denyPlanExit: (req) => ipcRenderer.invoke(IPC_CHANNELS.planExitDeny, req),
     togglePlanMode: (req) =>
       ipcRenderer.invoke(IPC_CHANNELS.planModeToggle, req),
     toggleCodexFastMode: (req) =>
@@ -4093,6 +3961,10 @@ const canopyApi: CanopyApi = {
     account: () => ipcRenderer.invoke(IPC_CHANNELS.copilotConnectionAccount),
     changeAccount: () =>
       ipcRenderer.invoke(IPC_CHANNELS.copilotConnectionChangeAccount),
+    repairCheck: (repair) =>
+      ipcRenderer.invoke(IPC_CHANNELS.copilotConnectionRepairCheck, repair),
+    repair: (repair) =>
+      ipcRenderer.invoke(IPC_CHANNELS.copilotConnectionRepair, repair),
     onProgress: (callback) => {
       const handler = (
         _event: Electron.IpcRendererEvent,
@@ -4189,7 +4061,6 @@ const canopyApi: CanopyApi = {
   cursorConnection: {
     listModels: () => ipcRenderer.invoke(IPC_CHANNELS.cursorConnectionModels),
     status: () => ipcRenderer.invoke(IPC_CHANNELS.cursorConnectionStatus),
-    // This app shows a remote sign-in's link (CursorSignInClient).
     connect: () =>
       ipcRenderer.invoke(IPC_CHANNELS.cursorConnectionConnect, CURSOR_CLIENT),
     cancel: () => ipcRenderer.invoke(IPC_CHANNELS.cursorConnectionCancel),
@@ -4572,9 +4443,6 @@ const canopyApi: CanopyApi = {
   telemetrySync: {
     getStatus: () => ipcRenderer.invoke(IPC_CHANNELS.telemetrySyncGetStatus),
     syncNow: () => ipcRenderer.invoke(IPC_CHANNELS.telemetrySyncSyncNow),
-    // `send`, not `invoke`: presence is a fire-and-forget heartbeat with no
-    // reply to wait on, and a throttled one-way message keeps it off the
-    // renderer's promise path entirely.
     recordActivity: (projectId, worktreeId) => {
       ipcRenderer.send(
         IPC_CHANNELS.telemetrySyncRecordActivity,
@@ -4587,8 +4455,6 @@ const canopyApi: CanopyApi = {
         _event: Electron.IpcRendererEvent,
         data: unknown,
       ): void => {
-        // Guard the cross-process payload before handing it to the renderer,
-        // mirroring the other validated event channels above.
         if (isTelemetrySyncStatus(data)) {
           callback(data);
         }
@@ -4710,9 +4576,6 @@ const canopyApi: CanopyApi = {
     update: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.globalFocusShortcutUpdate, request),
     onStatusChanged: (callback) => {
-      // The main-process lifecycle service is the single producer on this
-      // channel; the listener parameter is typed directly so the shared
-      // contract applies without a cast.
       const handler = (
         _event: Electron.IpcRendererEvent,
         status: GlobalFocusShortcutStatus,
@@ -4781,8 +4644,6 @@ const canopyApi: CanopyApi = {
   },
   backgroundService: createBackgroundServiceApi(ipcRenderer),
   w5Recovery: createW5RecoveryApi(ipcRenderer),
-  // Live share (CAN-10120): exactly main's channels; main validates every
-  // request.
   liveShare: {
     owner: (
       request:
@@ -4806,8 +4667,6 @@ const canopyApi: CanopyApi = {
       };
     },
   },
-  // Shared artifacts (CAN-8018): exactly main's channels. Main validates
-  // every input and answers `SharedArtifactIpcResult`.
   sharedArtifacts: {
     get: (artifactId) =>
       ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsGet, artifactId),
@@ -4831,10 +4690,57 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsUpdateAudience, input),
     setPublic: (input) =>
       ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsSetPublic, input),
+    rename: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsRename, input),
     unshare: (input) =>
       ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsUnshare, input),
     takedown: (input) =>
       ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsTakedown, input),
+    liveGet: (artifactId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsGet, artifactId, {
+        includeLive: true,
+      }),
+    liveList: (params) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsList, {
+        ...params,
+        includeLive: true,
+      }),
+    liveUpdateAudience: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsUpdateAudience, {
+        ...input,
+        includeLive: true,
+      }),
+    liveSetPublic: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsSetPublic, {
+        ...input,
+        includeLive: true,
+      }),
+    liveTakedown: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsTakedown, {
+        ...input,
+        includeLive: true,
+      }),
+    liveShare: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsLiveShare, input),
+    liveServed: (workspace) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsLiveServed, workspace),
+    peopleList: (artifactId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsPeople, {
+        type: 'list',
+        artifactId,
+      } satisfies SharedArtifactPeopleIpcRequest),
+    peopleAdd: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsPeople, {
+        type: 'add',
+        artifactId: input.artifactId,
+        emails: input.emails,
+      } satisfies SharedArtifactPeopleIpcRequest),
+    peopleRemove: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.sharedArtifactsPeople, {
+        type: 'remove',
+        artifactId: input.artifactId,
+        personId: input.personId,
+      } satisfies SharedArtifactPeopleIpcRequest),
   },
   voice: {
     isSupported: () => ipcRenderer.invoke(IPC_CHANNELS.voiceIsSupported),
@@ -4965,7 +4871,6 @@ const canopyApi: CanopyApi = {
   },
   terminalWindow: createTerminalWindowApi({
     invoke: (channel, ...args) => ipcRenderer.invoke(channel, ...args),
-    // Loaded once main first admits the window, never at startup.
     open: async (options) =>
       (
         await import('./terminal-window-connection')
@@ -4997,8 +4902,6 @@ const canopyApi: CanopyApi = {
         _event: Electron.IpcRendererEvent,
         data: unknown,
       ): void => {
-        // Validate before dispatch, consistent with every other IPC event
-        // subscription in this file.
         if (!isRunCommentsUpdatedEvent(data)) {
           return;
         }
@@ -5012,8 +4915,6 @@ const canopyApi: CanopyApi = {
   },
   panelLayout: createPanelLayoutApi(ipcRenderer),
   remoteControl: createRemoteControlApi(ipcRenderer, remoteWindowContext),
-  // This computer's own windows only: a window showing another computer
-  // never reaches a third one (CAN-7761).
   ...(remoteWindowContext
     ? {}
     : { pairedComputers: createPairedComputersApi(ipcRenderer) }),
@@ -5131,16 +5032,6 @@ const canopyApi: CanopyApi = {
   sidebarItemGroups: {
     list: (scope) =>
       ipcRenderer.invoke(IPC_CHANNELS.sidebarItemGroupsList, scope),
-    create: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sidebarItemGroupsCreate, request),
-    update: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sidebarItemGroupsUpdate, request),
-    ungroup: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sidebarItemGroupsUngroup, request),
-    moveItem: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sidebarItemGroupsMoveItem, request),
-    moveGroup: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.sidebarItemGroupsMoveGroup, request),
     onChanged: (listener) => {
       const handler = (
         _event: Electron.IpcRendererEvent,
@@ -5214,9 +5105,13 @@ const canopyApi: CanopyApi = {
       previewDelete: (request) =>
         invokeBrowserProfile('previewDelete', request),
       delete: (request) => invokeBrowserProfile('delete', request),
+      sharedState: () => invokeBrowserProfile('sharedState', {}),
+      keepForAllTasks: (request) =>
+        invokeBrowserProfile('keepForAllTasks', request),
+      setSharedForNewTasks: (request) =>
+        invokeBrowserProfile('setSharedForNewTasks', request),
     },
-    switchProfile: (request) =>
-      invokeBrowserWithEpoch(IPC_CHANNELS.browserSwitchProfile, request),
+    switchProfile: invokeBrowserProfileSwitch,
     create: (request) =>
       invokeBrowserWithEpoch(IPC_CHANNELS.browserCreate, request),
     destroy: (request) =>
@@ -5302,8 +5197,6 @@ const canopyApi: CanopyApi = {
       invokeBrowserWithEpoch(IPC_CHANNELS.browserHandleDialog, request),
     automation: (request) =>
       invokeBrowserWithEpoch(IPC_CHANNELS.browserAutomation, request),
-    // Transfers are not runtime scoped: they keep the owner captured when the
-    // download started, so no `expectedRuntimeGeneration` and no stale check.
     listTransfers: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.browserListTransfers, request),
     transferCommand: (command) =>
@@ -5331,9 +5224,6 @@ const canopyApi: CanopyApi = {
         _event: Electron.IpcRendererEvent,
         data: unknown,
       ): void => {
-        // The main-process BrowserService is the single producer on this
-        // channel; trust the wire shape but cast through the shared union so
-        // renderer consumers see the documented BrowserServiceEvent.
         observeBrowserWireValue(data);
         listener(data as BrowserServiceEvent);
         const event = data as BrowserServiceEvent;
@@ -5493,7 +5383,6 @@ const canopyApi: CanopyApi = {
           pins: [...request.prefill.pins],
         },
       }),
-    // Main sends only a request it checked (CAN-10626).
     onNewBotSetupOpen: (callback) => {
       const handler = (
         _event: Electron.IpcRendererEvent,
@@ -5516,7 +5405,6 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.appAdvisorWindowToggle, request),
     getWindowState: () =>
       ipcRenderer.invoke(IPC_CHANNELS.appAdvisorWindowGetState),
-    // Early access: given only to App Advisor's own page, on its command line.
     initialLayout: readAppAdvisorInitialLayout(process.argv),
     markWindowRendererReady: () =>
       ipcRenderer.invoke(IPC_CHANNELS.appAdvisorWindowRendererReady),
@@ -5529,8 +5417,6 @@ const canopyApi: CanopyApi = {
         _event: Electron.IpcRendererEvent,
         data: unknown,
       ): void => {
-        // The main-process window manager is the single producer on this
-        // channel; trust the wire shape but cast through the shared type.
         callback(data as AppAdvisorWindowState);
       };
       ipcRenderer.on(IPC_CHANNELS.appAdvisorWindowStateChanged, handler);
@@ -5546,8 +5432,6 @@ const canopyApi: CanopyApi = {
         _event: Electron.IpcRendererEvent,
         data: unknown,
       ): void => {
-        // One-way main → renderer nudge channel; producers are coalesced
-        // in main memory and flushed after `did-finish-load`.
         callback(data as AppAdvisorWindowCommand);
       };
       ipcRenderer.on(IPC_CHANNELS.appAdvisorWindowCommand, handler);
@@ -5577,7 +5461,7 @@ const canopyApi: CanopyApi = {
         );
     },
     openAgentArtifact: async (request) => {
-      const normalized = normalizeAgentArtifactNavigationRequest(request);
+      const normalized = normalizeAppNavigationRequest(request);
       if (!normalized) {
         return {
           ok: false,
@@ -5621,8 +5505,6 @@ const canopyApi: CanopyApi = {
         _event: Electron.IpcRendererEvent,
         data: unknown,
       ): void => {
-        // The main-process tool runtime is the single producer on this
-        // channel; trust the wire shape but cast through the shared type.
         callback(data as AppAdvisorRendererToolRequest);
       };
       ipcRenderer.on(IPC_CHANNELS.appAdvisorToolRequest, handler);
@@ -5673,9 +5555,6 @@ const canopyApi: CanopyApi = {
     deleteWatcher: (
       watcherIdOrRequest: string | AppAdvisorWatcherDeleteRequest,
     ) => {
-      // Normalize legacy string ids into the new request shape so the main
-      // handler always sees `{ watcherId, notifySubscriber }`. String input
-      // preserves existing semantics — `notifySubscriber` defaults to false.
       const payload: AppAdvisorWatcherDeleteRequest =
         typeof watcherIdOrRequest === 'string'
           ? { watcherId: watcherIdOrRequest, notifySubscriber: false }
@@ -5703,8 +5582,6 @@ const canopyApi: CanopyApi = {
         _event: Electron.IpcRendererEvent,
         data: unknown,
       ): void => {
-        // The main-process watcher service is the single producer on this
-        // channel; trust the wire shape but cast through the shared type.
         callback(data as AppAdvisorWatcherSummary[]);
       };
       ipcRenderer.on(IPC_CHANNELS.appAdvisorWatchersChanged, handler);
@@ -5797,33 +5674,6 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.managedDelegationWorktreeSummary, req),
     getModelPolicyCatalog: (): Promise<ManagedDelegationPolicyCatalogResult> =>
       ipcRenderer.invoke(IPC_CHANNELS.managedDelegationModelPolicyCatalog),
-    getLifetimeStatus: (
-      req: ManagedDelegationLifetimeStatusRequest,
-    ): Promise<ManagedDelegationLifetimeStatus> =>
-      ipcRenderer.invoke(IPC_CHANNELS.managedDelegationLifetimeStatus, req),
-    onLifetimeChanged: (
-      cb: (event: ManagedDelegationLifetimeChangedEvent) => void,
-    ): (() => void) => {
-      const handler = (
-        _event: Electron.IpcRendererEvent,
-        event: ManagedDelegationLifetimeChangedEvent,
-      ): void => cb(event);
-      ipcRenderer.on(IPC_CHANNELS.managedDelegationLifetimeChanged, handler);
-      return (): void => {
-        ipcRenderer.removeListener(
-          IPC_CHANNELS.managedDelegationLifetimeChanged,
-          handler,
-        );
-      };
-    },
-    extendLifetimeLimit: (
-      req: ManagedDelegationExtendLifetimeLimitRequest,
-    ): Promise<ManagedDelegationExtendLifetimeLimitResult> =>
-      ipcRenderer.invoke(
-        IPC_CHANNELS.managedDelegationExtendLifetimeLimit,
-        req,
-      ),
-
     listActivity: (): Promise<ChatDelegationActivity[]> =>
       ipcRenderer.invoke(IPC_CHANNELS.managedDelegationActivityList),
     onActivityChanged: (
@@ -5859,18 +5709,8 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.managedDelegationTranscript, req),
   },
   referencePreview: {
-    linearScope: () =>
-      ipcRenderer.invoke(IPC_CHANNELS.referencePreviewLinearScope),
-    linearIssue: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.referencePreviewLinearIssue, request),
     linearTeams: () =>
       ipcRenderer.invoke(IPC_CHANNELS.referencePreviewLinearTeams),
-    githubScope: () =>
-      ipcRenderer.invoke(IPC_CHANNELS.referencePreviewGitHubScope),
-    githubOrigin: (origin) =>
-      ipcRenderer.invoke(IPC_CHANNELS.referencePreviewGitHubOrigin, origin),
-    github: (target) =>
-      ipcRenderer.invoke(IPC_CHANNELS.referencePreviewGitHub, target),
   },
   workspaceContext: {
     get: () => invokeWorkspaceContext(IPC_CHANNELS.workspaceContextGet),
@@ -6025,44 +5865,6 @@ const canopyApi: CanopyApi = {
     },
   },
   orgProjects: {
-    sharedMultiRepo: {
-      prepare: async (params) =>
-        CORE_SHARED_MULTI_REPO_QUERIES[
-          'core.workspace.sharedMultiRepo.prepare'
-        ].result.parse(
-          await ipcRenderer.invoke(
-            IPC_CHANNELS.orgProjectsSharedMultiRepoPrepare,
-            params,
-          ),
-        ),
-      create: async (params) =>
-        CORE_SHARED_MULTI_REPO_INSTRUCTIONS[
-          'core.workspace.sharedMultiRepo.create'
-        ].result.parse(
-          await ipcRenderer.invoke(
-            IPC_CHANNELS.orgProjectsSharedMultiRepoCreate,
-            params,
-          ),
-        ),
-      getCreation: async (creationKey) =>
-        CORE_SHARED_MULTI_REPO_QUERIES[
-          'core.workspace.sharedMultiRepo.getCreation'
-        ].result.parse(
-          await ipcRenderer.invoke(
-            IPC_CHANNELS.orgProjectsSharedMultiRepoGetCreation,
-            { creationKey },
-          ),
-        ),
-      listCreations: async () =>
-        CORE_SHARED_MULTI_REPO_QUERIES[
-          'core.workspace.sharedMultiRepo.listCreations'
-        ].result.parse(
-          await ipcRenderer.invoke(
-            IPC_CHANNELS.orgProjectsSharedMultiRepoListCreations,
-            { limit: 50 },
-          ),
-        ),
-    },
     linksList: () => ipcRenderer.invoke(IPC_CHANNELS.orgProjectLinksList),
     linksDecide: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.orgProjectLinksDecide, request),
@@ -6155,22 +5957,6 @@ const canopyApi: CanopyApi = {
     list: (request) => invokeOrgProjects(IPC_CHANNELS.orgProjectsList, request),
     refresh: (request) =>
       invokeOrgProjects(IPC_CHANNELS.orgProjectsRefresh, request),
-    setPreference: (request) =>
-      invokeOrgProjects(IPC_CHANNELS.orgProjectsSetPreference, request),
-    onChanged: (callback) => {
-      const handler = (
-        _event: Electron.IpcRendererEvent,
-        data: unknown,
-      ): void => {
-        if (isDesktopOrgProjectCatalogSnapshot(data)) {
-          callback(data);
-        }
-      };
-      ipcRenderer.on(IPC_CHANNELS.orgProjectsChanged, handler);
-      return () => {
-        ipcRenderer.removeListener(IPC_CHANNELS.orgProjectsChanged, handler);
-      };
-    },
   },
   ledger: {
     searchEntries: (request) =>
@@ -6256,9 +6042,6 @@ const canopyApi: CanopyApi = {
       };
     },
   },
-  // CAN-8304: main tells this computer's windows the Bot registry changed.
-  // CAN-7405: the New Bot dialog and Bot settings; main admits only this
-  // computer's windows.
   bots: {
     onChanged: (listener): (() => void) => {
       const handler = (): void => listener();
@@ -6282,9 +6065,18 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.botsSettingsLoad, {
         kind: 'always_allow',
       }),
-    // CAN-10682: main admits only this computer's own windows.
     loadPausedBots: () =>
       ipcRenderer.invoke(IPC_CHANNELS.botsSettingsLoad, { kind: 'paused' }),
+    loadModeLimit: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsSettingsLoad, {
+        kind: 'mode_limit',
+        botId: request.botId,
+      }),
+    loadModeInForce: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botsSettingsLoad, {
+        kind: 'mode_in_force',
+        botId: request.botId,
+      }),
     loadTriggers: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsSettingsLoad, {
         kind: 'triggers',
@@ -6292,17 +6084,14 @@ const canopyApi: CanopyApi = {
       }),
     saveSettings: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsSettingsSave, request),
-    // CAN-10506: main admits only this computer's own windows.
     gmailTriggerStatus: () =>
       ipcRenderer.invoke(IPC_CHANNELS.botsGmailStatusRead),
     checkGmailTriggers: () =>
       ipcRenderer.invoke(IPC_CHANNELS.botsGmailStatusCheck),
-    // CAN-9946: main admits only this computer's own windows.
     generateAvatar: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsGenerateAvatar, request),
     cancelGenerateAvatar: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsGenerateAvatarCancel, request),
-    // CAN-9525: Share a Bot; main admits only this computer's own windows.
     shareGetState: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsShareGetState, request),
     shareGetRecord: (request) =>
@@ -6311,19 +6100,15 @@ const canopyApi: CanopyApi = {
       ipcRenderer.invoke(IPC_CHANNELS.botsSharePublish, request),
     shareStop: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsShareStop, request),
-    // CAN-10030: main admits only this computer's own windows.
     shareFixLines: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsShareFixLines, request),
-    // CAN-10625: main admits only this computer's own windows.
     suggestJob: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsSuggestJob, request),
-    // CAN-9527: Add a shared Bot; main admits only this computer's own windows.
     shareInspectImport: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsShareInspectImport, request),
     shareImport: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botsShareImport, request),
   },
-  // CAN-8133: main admits only this computer's own app windows.
   botProposals: {
     get: (request) => ipcRenderer.invoke(IPC_CHANNELS.botProposalGet, request),
     answer: (request) =>
@@ -6335,11 +6120,9 @@ const canopyApi: CanopyApi = {
         ...request,
         answer: 'undo',
       }),
-    // CAN-10156: main admits only this computer's own app windows.
     overrideDecision: (request) =>
       ipcRenderer.invoke(IPC_CHANNELS.botDecisionOverride, request),
   },
-  // CAN-10159: main admits only this computer's own app windows.
   botApprovals: {
     list: (chat) => ipcRenderer.invoke(IPC_CHANNELS.botApprovalsList, chat),
     answer: (request) =>
@@ -6354,8 +6137,24 @@ const canopyApi: CanopyApi = {
         ipcRenderer.removeListener(IPC_CHANNELS.botApprovalsChanged, handler);
       };
     },
+    listRules: () => ipcRenderer.invoke(IPC_CHANNELS.botRulesList),
+    removeRule: (target) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botRulesRemove, target),
+    onRulesChanged: (listener): (() => void) => {
+      const handler = (): void => listener();
+      ipcRenderer.on(IPC_CHANNELS.botRulesChanged, handler);
+      return (): void => {
+        ipcRenderer.removeListener(IPC_CHANNELS.botRulesChanged, handler);
+      };
+    },
   },
-  // A Bot's Work panel; main admits only this computer's own app windows.
+  botDecisions: {
+    list: () => ipcRenderer.invoke(IPC_CHANNELS.botDecisionsList),
+    answer: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botDecisionsAnswer, request),
+    readArtifact: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botDecisionsReadArtifact, request),
+  },
   botWork: {
     list: (request) => ipcRenderer.invoke(IPC_CHANNELS.botWorkList, request),
     apply: (request) => ipcRenderer.invoke(IPC_CHANNELS.botWorkApply, request),
@@ -6364,6 +6163,7 @@ const canopyApi: CanopyApi = {
         botId: request.botId,
         itemId: request.itemId,
         entryPoint: request.entryPoint,
+        inPlace: request.inPlace,
       }),
     onPanelOpen: (callback) => {
       const handler = (
@@ -6375,6 +6175,26 @@ const canopyApi: CanopyApi = {
       ipcRenderer.on(IPC_CHANNELS.botWorkPanelOpen, handler);
       return () =>
         ipcRenderer.removeListener(IPC_CHANNELS.botWorkPanelOpen, handler);
+    },
+  },
+  botSignIns: {
+    list: (request) => ipcRenderer.invoke(IPC_CHANNELS.botSignInsList, request),
+    resolve: (request) =>
+      ipcRenderer.invoke(IPC_CHANNELS.botSignInsResolve, {
+        botId: request.botId,
+        itemId: request.itemId,
+        resolution: request.resolution,
+      }),
+    onNeeded: (callback) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        value: BotSignInNeededNotice,
+      ): void => {
+        callback(value);
+      };
+      ipcRenderer.on(IPC_CHANNELS.botSignInNeeded, handler);
+      return () =>
+        ipcRenderer.removeListener(IPC_CHANNELS.botSignInNeeded, handler);
     },
   },
   experiments: {
@@ -6540,9 +6360,6 @@ const canopyApi: CanopyApi = {
         _event: Electron.IpcRendererEvent,
         data: unknown,
       ): void => {
-        // The main-process automations service is the single producer on
-        // this channel; trust the wire shape but cast through the shared
-        // type so renderer consumers see the documented snapshot.
         callback(data as AutomationsListResponse);
       };
       ipcRenderer.on(IPC_CHANNELS.automationsChanged, handler);
@@ -6560,8 +6377,6 @@ const canopyApi: CanopyApi = {
     set: (request: SpaceNotificationSetRequest) =>
       ipcRenderer.invoke(IPC_CHANNELS.spaceNotificationsSet, request),
     onChanged: (callback) => {
-      // The main-process space notification module is the single producer
-      // on this channel.
       const handler = (
         _event: Electron.IpcRendererEvent,
         snapshot: SpaceNotificationPolicySnapshot,
@@ -6591,9 +6406,6 @@ const canopyApi: CanopyApi = {
     readProviderPresence: () =>
       ipcRenderer.invoke(IPC_CHANNELS.externalProjectsProviderPresence),
     onImportProgress: (callback) => {
-      // The main-process import module is the single producer on this
-      // channel; the listener parameter is typed directly so the shared
-      // contract applies without a cast.
       const handler = (
         _event: Electron.IpcRendererEvent,
         event: ExternalProjectImportProgressEvent,
@@ -6622,21 +6434,6 @@ const canopyApi: CanopyApi = {
       };
     },
   }),
-  repoRules: {
-    scan: (request) => ipcRenderer.invoke(IPC_CHANNELS.repoRulesScan, request),
-    apply: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.repoRulesApply, request),
-    status: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.repoRulesStatus, request),
-    check: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.repoRulesCheck, request),
-    preview: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.repoRulesPreview, request),
-  },
-  editorSetup: {
-    presence: (request) =>
-      ipcRenderer.invoke(IPC_CHANNELS.editorSetupPresence, request),
-  },
   workers: {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.workersList),
     cancel: (workerId: string) =>
@@ -6648,9 +6445,6 @@ const canopyApi: CanopyApi = {
         _event: Electron.IpcRendererEvent,
         data: unknown,
       ): void => {
-        // The main-process worker session service is the single producer on
-        // this channel; trust the wire shape but cast through the shared type
-        // so renderer consumers see the documented event.
         callback(data as WorkerStartedEvent);
       };
       ipcRenderer.on(IPC_CHANNELS.workerStarted, handler);
@@ -6708,12 +6502,6 @@ const canopyApi: CanopyApi = {
     ipcRenderer.invoke(IPC_CHANNELS.resumeUsageLimitedSessions, req),
 };
 
-/**
- * The Toolkit's `window.electron`, with its IPC sends behind the same check
- * as the router's (CAN-8065): no call through it carries a paired computer's
- * ids to main. Invoke rejections keep their app error; a refused message is
- * dropped, as a send is.
- */
 const guardedToolkitIpc = createLocalIpcRenderer(electronAPI.ipcRenderer);
 const toolkitElectronApi = {
   ...electronAPI,
@@ -6842,8 +6630,21 @@ async function invokeBrowserProfile<M extends BrowserProfileMethod>(
   return result.value;
 }
 
-// Remember only generations actually delivered to this renderer. Capture before
-// invoke, never after an await; an explicit older generation is never replaced.
+async function invokeBrowserProfileSwitch(
+  request: BrowserProfileSwitchRequest,
+): Promise<BrowserProfileSwitchResult> {
+  const result = await invokeBrowserWithEpoch<
+    | { ok: true; value: BrowserProfileSwitchResult }
+    | { ok: false; error: { code: string; message: string } }
+  >(IPC_CHANNELS.browserSwitchProfile, request);
+  if (!result.ok)
+    throw Object.assign(new Error(result.error.message), {
+      code: result.error.code,
+    });
+  observeBrowserWireValue(result.value);
+  return result.value;
+}
+
 const browserRuntimeGenerations = new Map<string, number>();
 function observeBrowserWireValue(value: unknown): void {
   if (!isRecord(value)) return;

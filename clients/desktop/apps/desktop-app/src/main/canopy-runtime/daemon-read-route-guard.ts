@@ -6,17 +6,8 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { WorkspaceType } from '@canopy/desktop-shared/types';
+import { hasCompleteWorkspaceRegistryIndex } from '../lib/workspace-registry';
 import { isDaemonRoutableWindowSender } from './daemon-routable-caller';
-
-/**
- * Which local reads may be sent to the core daemon, as code (CAN-5501).
- * The eligibility half of each daemon read route: the operation × platform
- * qualification table, operation prerequisites, caller and scope rules, and
- * local lookups only, never daemon contact. A route still applies its own
- * disposal and selection set.
- * Nothing here reads a user setting; under the always-on daemon model there
- * is no switch.
- */
 
 export type FilesReadRouteOperation =
   | 'files.roots'
@@ -25,7 +16,6 @@ export type FilesReadRouteOperation =
   | 'files.search'
   | 'files.link';
 
-/** `status` is reserved for CAN-4103's changed-files reads. */
 export type GitReadRouteOperation =
   | 'git.branch.list'
   | 'git.remote.get'
@@ -33,11 +23,9 @@ export type GitReadRouteOperation =
   | 'git.executable.get'
   | 'git.status.get'
   | 'git.diff.get'
-  // CAN-6803: the Git facts window callers read.
   | 'git.mergeBase.get'
   | 'git.branch.publication.get';
 
-/** CAN-8939: a window's code review read. */
 export type ReviewReadRouteOperation = 'core.review.get';
 
 export type ReadRouteOperation =
@@ -51,7 +39,6 @@ export type ReadRouteDisposition =
   | { readonly kind: 'eligible' }
   | {
       readonly kind: 'blocked';
-      /** The ticket that satisfies this prerequisite or qualification. */
       readonly until: `CAN-${number}`;
       readonly reason: string;
     };
@@ -76,39 +63,6 @@ const CHANGED_FILES_QUALIFICATION_PENDING: ReadRouteDisposition = {
     'Platform qualification has not been assessed for this reserved read.',
 };
 
-/**
- * Platform qualification only, not route selection or proof of serving.
- * Roots and directory keep their shipped reach on all three hosts. File,
- * search, link and branch list qualified on Linux in CAN-5547 after their
- * equivalence suites passed; Linux owns the daemon since CAN-4966. File,
- * search and link qualified on Windows in CAN-9905: the daemon runs the
- * direct reader's own core-runtime engines, whose real-path containment
- * refuses junction and symbolic-link escapes without `O_NOFOLLOW`, and the
- * packaged Windows smoke serves each over the secured pipe. Worktree
- * health qualified on macOS and Linux in CAN-4729: its checks run no network
- * Git, and the daemon answers with codes only. The diff read qualified there
- * in CAN-4729 too: revision 3 answers the reads the legacy changed-files
- * lists are rebuilt from, and a missing object fails as `objectMissing`
- * instead of fetching. The remote read qualified there in CAN-4729 for the
- * GitHub slug, which needs only the endpoint's host and path: it reads
- * configuration and runs no network Git. Its other callers (`repo:get-remote-url`
- * and the workspace reference repository health) answer with the origin URL
- * as Git printed it, which the contract withholds or strips, so they never
- * call the route. CAN-9905 qualified all six routed Git reads (branch list,
- * remote, worktree health, diff, merge base and branch publication) on Windows
- * after the five fact commands joined the native-job Windows repository
- * manifest (CAN-5943).
- * Git executable status qualified on all three in CAN-9905, superseding
- * CAN-4729's decision to keep it in process: the daemon now runs most of the
- * app's Git, so its selection is the one the status should show, and the
- * daemon selects with the same shared policy and saved preference. Revision 2
- * carries the selected Git's path and message only. Main keeps its own
- * detection for Browse, the installers and its spawns; a routed status runs
- * it once in the background only while main has published no Git.
- * Reserved cells stay blocked pending assessment even when prerequisites
- * are met.
- * A missing row or platform fails to compile.
- */
 export const READ_ROUTE_TABLE: Readonly<
   Record<
     ReadRouteOperation,
@@ -124,7 +78,6 @@ export const READ_ROUTE_TABLE: Readonly<
   'git.remote.get': ELIGIBLE_ALL_PLATFORMS,
   'git.worktree.health.get': ELIGIBLE_ALL_PLATFORMS,
   'git.executable.get': ELIGIBLE_ALL_PLATFORMS,
-  // Reserved and unassessed on every host, Windows included.
   'git.status.get': {
     darwin: CHANGED_FILES_QUALIFICATION_PENDING,
     win32: CHANGED_FILES_QUALIFICATION_PENDING,
@@ -133,12 +86,9 @@ export const READ_ROUTE_TABLE: Readonly<
   'git.diff.get': ELIGIBLE_ALL_PLATFORMS,
   'git.mergeBase.get': ELIGIBLE_ALL_PLATFORMS,
   'git.branch.publication.get': ELIGIBLE_ALL_PLATFORMS,
-  // CAN-8939 qualified the review read on macOS and Linux; CAN-10349 on
-  // Windows, after its Git reads joined the native-job manifest.
   'core.review.get': ELIGIBLE_ALL_PLATFORMS,
 };
 
-/** Non-platform blockers survive any platform qualification change. */
 export const READ_ROUTE_PREREQUISITES: Readonly<
   Record<ReadRouteOperation, ReadRouteDisposition>
 > = {
@@ -158,12 +108,6 @@ export const READ_ROUTE_PREREQUISITES: Readonly<
   'core.review.get': ELIGIBLE,
 };
 
-/**
- * The scope selectors an operation's IPC requests carry; any other selector
- * keeps the in-process reader, so no route reinterprets a foreign selection.
- * `worktree`: exactly `{workspaceId, worktreeId}`. `repository`: a
- * `workspaceId` with an optional `worktreeId` and `repoId`.
- */
 export type ReadRouteScopeShape = 'worktree' | 'repository';
 
 export const READ_ROUTE_SCOPE_SHAPES: Readonly<
@@ -185,7 +129,6 @@ export const READ_ROUTE_SCOPE_SHAPES: Readonly<
   'core.review.get': 'worktree',
 };
 
-/** The trusted ids a plan carries, after alias resolution. */
 export type ReadRouteTarget =
   | {
       readonly shape: 'worktree';
@@ -200,23 +143,19 @@ export type ReadRouteTarget =
     };
 
 export interface ReadRouteLookups {
-  /** Trusted alias normalization (standalone Cowork); `null` stays in-process. */
   readonly resolveWorktreeTargetIds: (
     projectId: string,
     worktreeId: string,
   ) => { projectId: string; worktreeId: string } | null;
   readonly workspaceType: (workspaceId: string) => WorkspaceType | null;
-  /** Checked on the requested id, before alias resolution. */
   readonly excludedWorkspaceIds: ReadonlySet<string>;
   readonly routedWorkspaceTypes: ReadonlySet<WorkspaceType>;
 }
 
 export interface ReadRouteInput {
   readonly operation: ReadRouteOperation;
-  /** `null`: an unknown host, which no cell names, so every read stays in-process. */
   readonly platform: ReadRoutePlatform | null;
   readonly caller: CanopyCallerDescriptor;
-  /** The trusted IPC event's sender. */
   readonly senderId: number;
   readonly scope: CanopyWorkspaceScope;
   readonly lookups: ReadRouteLookups;
@@ -238,10 +177,6 @@ function hasOnlySelectors(
   );
 }
 
-/**
- * The host platform the table is read for; an unsupported host is `null`,
- * which keeps every read in-process.
- */
 export function resolveReadRoutePlatform(
   read: () => ReadRoutePlatform = hostPlatformOperatingSystem,
 ): ReadRoutePlatform | null {
@@ -252,11 +187,6 @@ export function resolveReadRoutePlatform(
   }
 }
 
-/**
- * The local window caller trusted main derived for this exact sender.
- * Remote-control bridge callers (`remote-bridge:<id>`) never match: they
- * always keep the in-process reader, by decision.
- */
 export function isLocalWindowCaller(
   caller: CanopyCallerDescriptor,
   senderId: number,
@@ -264,13 +194,6 @@ export function isLocalWindowCaller(
   return isDaemonRoutableWindowSender(caller, senderId);
 }
 
-/**
- * Whether a read is eligible, independent of production selection: satisfied
- * operation prerequisites and platform qualification for this host,
- * the trusted local window caller for this exact sender, a scope of the
- * operation's shape, and a registered, routed workspace. `null` keeps the
- * in-process reader.
- */
 export function evaluateReadRoute(
   input: ReadRouteInput,
 ): ReadRouteTarget | null {
@@ -284,7 +207,6 @@ export function evaluateReadRoute(
   });
 }
 
-/** Shared local caller/scope guard, also used by the entry mutation and watch routes. */
 export function evaluateLocalRouteTarget(
   input: Pick<ReadRouteInput, 'caller' | 'senderId' | 'scope' | 'lookups'> & {
     readonly shape: ReadRouteScopeShape;
@@ -294,11 +216,6 @@ export function evaluateLocalRouteTarget(
   return resolveLocalRouteScope(input);
 }
 
-/**
- * The scope half of {@link evaluateLocalRouteTarget}, with no caller check:
- * only for a route that admits its caller itself, such as the paired-device
- * file revert (CAN-9912), which the daemon admits or nothing does.
- */
 export function resolveLocalRouteScope(
   input: Pick<ReadRouteInput, 'scope' | 'lookups'> & {
     readonly shape: ReadRouteScopeShape;
@@ -322,9 +239,12 @@ export function resolveLocalRouteScope(
       ? null
       : lookups.resolveWorktreeTargetIds(workspaceId, worktreeId);
   if (worktreeId !== undefined && !resolved) return null;
-  // Only registered workspaces: an unknown id keeps the in-process read.
   const type = lookups.workspaceType(resolved?.projectId ?? workspaceId);
-  if (type === null || !lookups.routedWorkspaceTypes.has(type)) return null;
+  const routed =
+    type === null
+      ? !hasCompleteWorkspaceRegistryIndex()
+      : lookups.routedWorkspaceTypes.has(type);
+  if (!routed) return null;
   if (shape === 'worktree')
     return resolved
       ? {

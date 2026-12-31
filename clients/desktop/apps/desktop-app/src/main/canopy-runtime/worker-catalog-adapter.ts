@@ -20,13 +20,6 @@ import {
   type ElectronDaemonOwnerClient,
 } from './electron-daemon-owner';
 
-/**
- * CAN-9911: `core-daemon` is the SOLE owner of `worker.catalog.materialize`,
- * `worker.catalog.materialization.get` and `worker.catalog.materialization.release`
- * on every supported desktop platform. Electron main holds no local records,
- * never stages or redeems materialization secrets, and fails closed when the
- * background service is unavailable.
- */
 export const DAEMON_WORKER_CATALOG_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = Object.freeze({
@@ -35,26 +28,15 @@ export const DAEMON_WORKER_CATALOG_PLATFORMS: Readonly<
   win32: true,
 });
 
-export type WorkerCatalogDaemonClient = Pick<
+type WorkerCatalogDaemonClient = Pick<
   ElectronDaemonOwnerClient,
   'query' | 'instruction'
 >;
 
-export type WorkerCatalogCloudAccountState =
+type WorkerCatalogCloudAccountState =
   | { readonly kind: 'ok'; readonly accountId: string }
   | { readonly kind: 'signed_out' }
   | { readonly kind: 'unavailable' };
-
-export interface WorkerCatalogAdapterOptions {
-  readonly client?: () => Promise<WorkerCatalogDaemonClient>;
-  readonly platform?: PlatformOperatingSystem | null;
-  readonly resolveCloudAccount?: () => Promise<WorkerCatalogCloudAccountState>;
-  /**
-   * Synchronous read of main's account cache; `undefined` when no snapshot
-   * is held. Defaults to the store's cache only with the default resolver.
-   */
-  readonly peekCloudAccount?: () => WorkerCatalogCloudAccountState | undefined;
-}
 
 type MaterializeParams = CanopySchemaInput<
   (typeof WORKER_CATALOG_INSTRUCTION_DEFINITIONS)['worker.catalog.materialize']['params']
@@ -83,11 +65,9 @@ function unavailableError(
 
 interface BoundCloudAccount {
   readonly metadata: CanopyHandlerContext['metadata'];
-  /** The trusted state the metadata was bound from. */
   readonly account: WorkerCatalogCloudAccountState;
 }
 
-/** Trusted account state changed between binding and sending. */
 function accountChangedError(
   retry:
     | { readonly kind: 'same_request' }
@@ -103,7 +83,6 @@ function accountChangedError(
 const ACCOUNT_CONFLICT_MESSAGE =
   'This request names a cloud account other than the active one.';
 
-/** Caller metadata disagrees with trusted desktop account state. */
 function accountConflictError(
   kind: 'materialize' | 'record',
 ): CanopyOperationError {
@@ -118,7 +97,6 @@ function accountConflictError(
   });
 }
 
-/** Account MCP servers need a signed-in cloud account. */
 function signedOutError(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
@@ -141,12 +119,6 @@ function toOperationError(
   return unavailableError(retry);
 }
 
-/**
- * Classifies client-acquisition failures separately from operation replies:
- * an unreachable or unspawned daemon surfaces from the owner probe as a
- * `CanopyClientError` (`failed_precondition` / `ownerUnavailable`), which must
- * become retryable `unavailable`; definitive ownership refusals stay final.
- */
 function toAcquisitionError(
   error: unknown,
   retry:
@@ -166,7 +138,7 @@ function toAcquisitionError(
   return unavailableError(retry);
 }
 
-function defaultPeekCloudAccount(): WorkerCatalogCloudAccountState | undefined {
+function peekCloudAccount(): WorkerCatalogCloudAccountState | undefined {
   const peeked = peekCanopyCloudAccountId();
   if (peeked === undefined) return undefined;
   return peeked === null
@@ -174,8 +146,8 @@ function defaultPeekCloudAccount(): WorkerCatalogCloudAccountState | undefined {
     : { kind: 'ok', accountId: peeked };
 }
 
-async function defaultResolveCloudAccount(): Promise<WorkerCatalogCloudAccountState> {
-  const peeked = defaultPeekCloudAccount();
+async function resolveCloudAccount(): Promise<WorkerCatalogCloudAccountState> {
+  const peeked = peekCloudAccount();
   if (peeked !== undefined) return peeked;
   try {
     const state = await loadCanopyCloudAccountPublicState();
@@ -190,53 +162,22 @@ async function defaultResolveCloudAccount(): Promise<WorkerCatalogCloudAccountSt
   }
 }
 
-/**
- * Routes `worker.catalog.{materialize,materialization.get,materialization.release}`
- * exclusively to `core-daemon` over Electron main's owner-proof session
- * (CAN-9911). Materialized bundles (host paths + redeemed MCP server secrets)
- * stay exclusively inside `core-daemon` and never cross the socket.
- */
-export function createWorkerCatalogAdapter(
-  options: WorkerCatalogAdapterOptions = {},
-): DesktopDomainAdapter {
-  const resolveClient = options.client ?? getDaemonPipelineOwnerClient;
-  const resolveCloudAccount =
-    options.resolveCloudAccount ?? defaultResolveCloudAccount;
-  const peekCloudAccount =
-    options.peekCloudAccount ??
-    (options.resolveCloudAccount === undefined
-      ? defaultPeekCloudAccount
-      : (): undefined => undefined);
-  const resolvePlatform = (): PlatformOperatingSystem | null =>
-    options.platform !== undefined
-      ? options.platform
-      : hostPlatformOperatingSystem();
-
+export function createWorkerCatalogAdapter(): DesktopDomainAdapter {
   const requireDaemonClient = async (
     retry:
       | { readonly kind: 'same_request' }
       | { readonly kind: 'same_idempotency_key' },
   ): Promise<WorkerCatalogDaemonClient> => {
-    const platform = resolvePlatform();
-    if (!platform || !DAEMON_WORKER_CATALOG_PLATFORMS[platform]) {
+    if (!DAEMON_WORKER_CATALOG_PLATFORMS[hostPlatformOperatingSystem()]) {
       throw unavailableError(retry);
     }
     try {
-      return await resolveClient();
+      return await getDaemonPipelineOwnerClient();
     } catch (error) {
       throw toAcquisitionError(error, retry);
     }
   };
 
-  /**
-   * Binds every request to Electron main's trusted cloud account state
-   * (CAN-9911): `expectedCloudAccountId` is always derived here, never taken
-   * from the caller. Caller metadata naming another account (or any account
-   * while signed out) is refused. Account-backed materializations need a
-   * signed-in, readable account; `get` and `release` forward unbound when
-   * signed out or unreadable, so the daemon serves device-only records and
-   * refuses account-owned ones.
-   */
   const bindCloudAccount = async (
     baseMetadata: CanopyHandlerContext['metadata'] | undefined,
     mode:
@@ -278,15 +219,6 @@ export function createWorkerCatalogAdapter(
     };
   };
 
-  /**
-   * Compares trusted account state re-read after the owner client is in
-   * hand. `awaited` may be a snapshot taken before its read yielded, so the
-   * cache is peeked again here, synchronously; callers check and send in
-   * one continuation, so nothing runs between this check and the send. A
-   * sign-out or switch at any point before the send refuses the request
-   * (retryable, so the retry binds to the new state) instead of sending
-   * the account Desktop just left (CAN-9911).
-   */
   const confirmCloudAccount = (
     bound: BoundCloudAccount,
     awaited: WorkerCatalogCloudAccountState,
@@ -315,7 +247,6 @@ export function createWorkerCatalogAdapter(
         const client = await requireDaemonClient({ kind: 'same_request' });
         const nowAccount = await resolveCloudAccount();
         try {
-          // Checked and sent in one continuation: nothing can run between.
           confirmCloudAccount(bound, nowAccount, { kind: 'same_request' });
           return await client.query(
             'worker.catalog.materialization.get',
@@ -351,7 +282,6 @@ export function createWorkerCatalogAdapter(
         });
         const nowAccount = await resolveCloudAccount();
         try {
-          // Checked and sent in one continuation: nothing can run between.
           confirmCloudAccount(bound, nowAccount, {
             kind: 'same_idempotency_key',
           });
@@ -377,7 +307,6 @@ export function createWorkerCatalogAdapter(
         const client = await requireDaemonClient({ kind: 'same_request' });
         const nowAccount = await resolveCloudAccount();
         try {
-          // Checked and sent in one continuation: nothing can run between.
           confirmCloudAccount(bound, nowAccount, { kind: 'same_request' });
           return await client.instruction(
             'worker.catalog.materialization.release',

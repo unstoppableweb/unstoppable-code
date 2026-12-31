@@ -11,8 +11,6 @@ function unwrapShellWrappedCommand(command: string): string {
     /^\/bin\/\S+\s+-\S+\s+"((?:[^"\\]|\\.)*)"$/,
   );
   if (doubleQuotedShellWrapMatch) {
-    // The outer shell expands the payload even inside the inner command's
-    // single quotes. Only claim a file read when the path is literal.
     if (/[$`]/.test(doubleQuotedShellWrapMatch[1])) return trimmed;
     return decodeDoubleQuotedLiteral(doubleQuotedShellWrapMatch[1]);
   }
@@ -82,7 +80,6 @@ type ParsedCodexReadLinesCommand =
   | { filePath: string; start: string; end: string }
   | { filePath: string; last: string };
 
-// The three captures are double quoted, single quoted and unquoted.
 const SHELL_PATH_PATTERN = String.raw`(?:"((?:[^"\\]|\\.)+)"|'([^']+)'|(\S+))`;
 const SED_RANGE = String.raw`(\d+),(\d+)p`;
 const SED_COMMAND = String.raw`sed\s+-n\s+(?:"${SED_RANGE}"|'${SED_RANGE}'|${SED_RANGE})`;
@@ -95,8 +92,6 @@ const CAT_SED_READ = new RegExp(
   String.raw`^${CAT_COMMAND}\s+\|\s+${SED_COMMAND}\s*$`,
 );
 
-// After excluding substitutions and line continuations, only double quotes
-// and backslashes lose their escape inside a double-quoted shell word.
 function decodeDoubleQuotedLiteral(value: string): string {
   return value.replace(/\\(["\\])/g, '$1');
 }
@@ -136,14 +131,11 @@ function tokenizePowerShellCommand(command: string): string[] | null {
       continue;
     }
 
-    // A variable in the path is dynamic even with -LiteralPath. Parse the
-    // assignment around Get-Content separately from its arguments.
     if (char === '$' && quote !== "'") return null;
     if (!quote && /[`;&<>,(){}\r\n]/.test(char)) return null;
 
     if (quote) {
       if (char === quote) {
-        // A doubled quote is a literal character in the path.
         if (command[index + 1] === quote) return null;
         quote = null;
       } else {
@@ -301,7 +293,6 @@ function parsePowerShellGetContentTokens(
     return null;
   }
 
-  // PowerShell applies wildcards to -Path even when the path is quoted.
   if (!filePath || (!literalPath && /[*?\[\]]/.test(filePath))) return null;
 
   return {
@@ -469,8 +460,6 @@ function parseCodexReadLinesCommand(
     return { filePath: getContent.filePath, last: getContent.last };
   }
 
-  // Both $lines = Get-Content ...; $lines[a..b] and
-  // (Get-Content ...)[a..b] use the same path rules as a direct read.
   const assignment = innerCommand.match(
     /^\$([A-Za-z_]\w*)\s*=(.+?);\s*\$\1\s*\[(\d+)\.\.(\d+)\]$/i,
   );

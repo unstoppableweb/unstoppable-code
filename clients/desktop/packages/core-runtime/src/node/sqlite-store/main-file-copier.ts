@@ -24,24 +24,14 @@ import {
 } from './private-image-copy';
 import { hasTrustedFileFacts } from './store-root';
 
-/*
- * The SQLite store main-file copier port (CAN-7173). The store host never
- * holds a raw descriptor on an original main file; a child process copies it.
- * A host adapter owns only the launch: the executable and the fixed argument
- * prefix, checked before each launch.
- */
-
 export interface MainFileCopyRequest {
   readonly platform: PlatformOperatingSystem;
-  /** Lossless absolute path of the checked original main file. */
   readonly source: string;
   readonly expect: MainFileSnapshot;
-  /** Lossless absolute path of the copy folder, in the store folder. */
   readonly targetFolder: string;
   readonly folderId: MainFileCopierIdentity;
   readonly maxBytes: bigint;
   readonly remainingMs: () => number;
-  /** The strict-open path ACL verifier; required on darwin. */
   readonly verifyDarwinFileAcl?: (
     file: string,
     observed: BigIntStats,
@@ -64,7 +54,6 @@ export interface MainFileCopierCommand {
   readonly prefix: readonly string[];
 }
 
-/** Checks the copier identity; throws `copy_child_failed` on any doubt. */
 export interface MainFileCopierLaunch {
   readonly prepare: () => Promise<MainFileCopierCommand>;
 }
@@ -74,7 +63,7 @@ export interface PlainNodeCopierScript {
   readonly sha256: string;
 }
 
-const FLOOR_BYTES_PER_MS = 50_000; // 50 MB/s
+const FLOOR_BYTES_PER_MS = 50_000;
 export const MAIN_FILE_COPY_START_ALLOWANCE_MS = 10_000;
 const RESULT_MAX_BYTES = 4096;
 const SCRIPT_MAX_BYTES = 16 * 1024 * 1024;
@@ -88,7 +77,6 @@ function refusal(step: string): SqliteStoreError {
   return new SqliteStoreError('STORE_UNAVAILABLE', undefined, { step });
 }
 
-/** `O_NONBLOCK` where the host has it, so a FIFO cannot stall an open. */
 export function nonBlockFlag(): number {
   const value: unknown = Reflect.get(fsConstants, 'O_NONBLOCK');
   return typeof value === 'number' ? value : 0;
@@ -128,18 +116,12 @@ type CopyOutcome =
   | { readonly error: unknown };
 
 interface ChildRun {
-  /** The child did not start, was stopped, or wrote too much. */
   readonly failed: boolean;
-  /** The deadline passed; the child was stopped and its exit observed. */
   readonly expired: boolean;
   readonly code: number | null;
   readonly stdout: Buffer;
 }
 
-/**
- * Empty environment (so no `NODE_OPTIONS`), no shell, no exec arguments.
- * Stops only its own child handle; settles after the child's exit event.
- */
 function runChild(
   command: MainFileCopierCommand,
   args: readonly string[],
@@ -148,7 +130,6 @@ function runChild(
 ): Promise<ChildRun> {
   return new Promise<ChildRun>((resolve) => {
     let child: ChildProcess;
-    // A spent deadline launches nothing.
     if (!(deadline - performance.now() > 0)) {
       resolve({
         failed: true,
@@ -161,7 +142,6 @@ function runChild(
     try {
       child = spawn(command.executable, [...command.prefix, ...args], {
         cwd,
-        // Node copies NODE_V8_COVERAGE into every child unless it is named.
         env: { NODE_V8_COVERAGE: undefined },
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -185,7 +165,6 @@ function runChild(
       failed = true;
       child.kill('SIGKILL');
     };
-    // Armed after the spawn for the time left, so a slow spawn uses it up.
     const left = Math.max(0, deadline - performance.now());
     const timer = setTimeout(() => {
       expired = true;
@@ -206,7 +185,7 @@ function runChild(
     child.stderr?.resume();
     child.once('error', () => {
       failed = true;
-      if (child.pid === undefined) settle(null); // never started: no exit
+      if (child.pid === undefined) settle(null);
     });
     child.once('close', (code: number | null) => settle(code));
   });
@@ -229,7 +208,6 @@ function hasKeys(value: object, keys: readonly string[]): boolean {
   return own.join() === [...keys].sort().join();
 }
 
-/** The exact one-line result, or undefined. */
 function parseResultLine(bytes: Buffer): ResultLine | undefined {
   const text = bytes.toString('utf8');
   const body = text.slice(0, -1);
@@ -273,10 +251,6 @@ function childRefusal(code: MainFileCopierCode): SqliteStoreError {
   return code === 'too_large' ? copySizeLimit() : copyChildFailed();
 }
 
-/**
- * The one deadline of a copy, on the monotonic clock, taken once at entry:
- * now + min(remaining call deadline, size / 50 MB/s + 10 s).
- */
 function copyDeadline(request: MainFileCopyRequest): number {
   const floor =
     Number(request.expect.size) / FLOOR_BYTES_PER_MS +
@@ -286,7 +260,6 @@ function copyDeadline(request: MainFileCopyRequest): number {
   return performance.now() + allowed;
 }
 
-/** At most `limit` bytes from the start; undefined when the file has more. */
 export async function readAtMost(
   handle: FileHandle,
   limit: number,
@@ -306,7 +279,6 @@ function lstatOrNone(path: string): Promise<BigIntStats | undefined> {
   return lstat(path, { bigint: true }).catch((): undefined => undefined);
 }
 
-/** The parent repeats the child's checks on the named entries. */
 async function requireMadeCopy(
   request: MainFileCopyRequest,
   line: { readonly made: MainFileCopierIdentity; readonly size: bigint },
@@ -383,10 +355,6 @@ async function copyWithin(
   return requireMadeCopy(request, line);
 }
 
-/**
- * The copier port over one launch adapter. It never deletes: a refused or
- * partial copy stays under its one name for the caller's folder discard.
- */
 export function createMainFileCopier(
   launch: MainFileCopierLaunch,
 ): CopyMainFile {
@@ -398,14 +366,12 @@ export function createMainFileCopier(
     } catch (error) {
       outcome = { error };
     }
-    // The one exit, and the one place where time decides the outcome.
     if (!(deadline - performance.now() > 0)) throw refusal('timeout');
     if ('error' in outcome) throw outcome.error;
     return outcome.result;
   };
 }
 
-/** One no-follow open: regular, one link, own user, no group or other write. */
 async function requireScriptDigest({
   script,
   sha256,
@@ -443,12 +409,6 @@ async function requireScriptDigest({
   }
 }
 
-/**
- * Plain Node runs a host-built script whose sha256 the host build defined.
- * Dev and tests only: production hosts use the daemon role. Node runs the
- * script by pathname after the check, so a same-user writer can replace it
- * in between (limit L1). Revisit before a production host selects this.
- */
 export function plainNodeMainFileCopierLaunch(
   script: PlainNodeCopierScript,
 ): MainFileCopierLaunch {
@@ -460,10 +420,6 @@ export function plainNodeMainFileCopierLaunch(
   };
 }
 
-/**
- * The Electron utility-process launcher is a stub: Electron main hosts no
- * store. Build it only when it does.
- */
 export function utilityProcessMainFileCopier(): CopyMainFile {
   return () => Promise.reject(copyChildFailed());
 }

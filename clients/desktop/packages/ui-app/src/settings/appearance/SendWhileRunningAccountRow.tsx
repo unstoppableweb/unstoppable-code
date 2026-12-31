@@ -21,31 +21,16 @@ import {
 
 const ERROR_SCOPE = 'settings.account.appearance';
 
-/** The row's state once a read answered for the account. */
 export interface SendWhileRunningAccountSetting {
-  /** The saved choice, or the pick being saved; `null` while none is saved. */
   readonly value: SendWhileRunning | null;
-  /** The choice that applies while none is saved. */
   readonly fallback: SendWhileRunning;
   readonly onChange: (next: SendWhileRunning) => void;
   readonly error: SettingsFailure | null;
 }
 
-/**
- * Account → Appearance → "When a turn is running" (CAN-7352): the account's
- * Steer or Queue choice, read when the page mounts. `null` keeps the row
- * hidden until a read answers for an account: while loading, or when the
- * load fails (it is logged). Saves go out one after another,
- * the newest pick shows while they run, and a failed save goes back to the
- * last saved choice, like chat detail. The state is the tab's one copy that a
- * composer's steer tip and its sends also read (CAN-10289); saves stay with
- * the account it was read for and keep their order across remounts
- * (`account-row-saves`).
- */
 export function useSendWhileRunningAccountSetting(): SendWhileRunningAccountSetting | null {
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy(ERROR_SCOPE);
-  // A failed load hides the row rather than showing a banner (CAN-7352).
   const onLoadFailure = useCallback(
     (caught: unknown): void => {
       errorCopy.loadFailure(caught);
@@ -74,11 +59,6 @@ export function useSendWhileRunningAccountSetting(): SendWhileRunningAccountSett
   return { ...sendWhileRunningAccountPicker(state), onChange, error };
 }
 
-/**
- * The "When a turn is running" row in the Chats box, with the same shared
- * picker desktop shows under Settings → Models → Composer. Its subtitle
- * describes the choice that applies.
- */
 export function SendWhileRunningAccountRow({
   setting,
 }: {

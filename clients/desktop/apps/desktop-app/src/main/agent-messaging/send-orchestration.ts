@@ -1,8 +1,18 @@
 import {
+  AgentChatSendAttempt,
+  AgentTurnUnconfirmedError,
+} from '../canopy-runtime/agent-chat-send-attempt';
+import {
+  asOneSend,
+  readRepeatingWhileBusy,
+} from '../canopy-runtime/service-overload-repeat';
+import {
   assertCoworkChatRootPresent,
   CoworkFolderMissingError,
 } from '../lib/cowork-folder-guard';
 import { randomUUID } from 'node:crypto';
+import { ChatTurnBusyError } from '@canopy/core-runtime/node/chat/queue/chat-queue-service';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type { BotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import {
   parseChatSendAction,
@@ -24,6 +34,7 @@ import {
 import {
   buildAgentSenderRequest,
   sendingTurnBotModeOrigins,
+  sendingTurnBotRecord,
   buildPipelineSenderRequest,
   changesAuthority,
   revalidateAgentSenderRequest,
@@ -33,6 +44,7 @@ import {
   type PipelineSenderSource,
 } from './sender-context';
 import { isAutomationRunSource } from './automation-run-source';
+import { workflowBotChatRead } from './workflow-bot-chat-read';
 import {
   AuthorizedChatNotFoundError,
   resolveAuthorizedChatTarget,
@@ -62,12 +74,13 @@ import {
   createChatCommandDispatchOptions,
   dispatchTrustedChatCommand,
 } from '../canopy-runtime/core-chat-command-adapter';
-import { withLegacyChatMessageCommand } from '../canopy-runtime/core-chat-message-command-adapter';
 import {
   automationDispatchRequestFields,
   isCreationSeed,
   withAutomationInitiation,
 } from './automation-dispatch';
+import { forgetFirstSenderFacts } from './first-sender-facts';
+import { MessageSavedWithoutTurnError } from './message-saved-error';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getChatStateCommandPort } from '../ipc/chat-state';
 import {
@@ -91,11 +104,10 @@ import type {
   ApprovalMode,
 } from '@canopy/desktop-shared/types';
 import type { AppAdvisorToolRuntimeSurfaces } from '../app-advisor/runtime';
+import type { HostedBotSendAnswer } from '../app-advisor/hosted-bot-senders';
 import type { AgentSenderRuntimeSource } from './sender-context';
 import type { HeldMessage } from '../bots/bot-held-starts';
 import { BackgroundExecutionRefusedError } from '../services/background-execution-refusal';
-import { noteSenderContentShared } from './sender-lineage';
-import { ContentLineageUnavailableError } from '../agent-secrets/content-lineage';
 import { WatcherRegistrationRollbackError } from '../app-advisor/watcher-registration-errors';
 import {
   isBotPrimaryScopeTask,
@@ -106,15 +118,10 @@ import {
 
 type ChatCommandPort = NonNullable<ReturnType<typeof getChatStateCommandPort>>;
 
-/**
- * This module's one access to the chat command port: the dispatch target of
- * a send and the lookup of its acceptance.
- */
 function chatCommandPort(): ChatCommandPort | null {
   return getChatStateCommandPort() ?? null;
 }
 
-/** The calling session, resolved only from a trusted main-process runtime. */
 export type TrustedSendCaller =
   | { kind: 'project_root'; source: AgentSenderRuntimeSource }
   | { kind: 'app_advisor'; source: AgentSenderRuntimeSource }
@@ -142,7 +149,6 @@ export async function authorizeAgentChatBots(
   if (!targetBotId && !sourceBotId) return;
   const capture = await captureBotEffectAdmission({ caller });
   await ensureBotRegistryLoaded();
-  // Preferences can change while the registry loads (CAN-7375).
   const { requireBotAccess } = await import('../project-discovery/bots/target');
   await requireBotAccess(caller);
   try {
@@ -151,8 +157,6 @@ export async function authorizeAgentChatBots(
         try {
           requireBot(targetBotId);
         } catch (error) {
-          // An explicit send reports an unavailable Bot as such (CAN-7375);
-          // source lookups keep their hidden not_found mapping.
           if (
             unknownTargetBot === 'typed' &&
             error instanceof DiscoveryError &&
@@ -166,9 +170,6 @@ export async function authorizeAgentChatBots(
       return capture.withBot(targetBotId ?? sourceBotId ?? undefined);
     });
   } catch (error) {
-    // A workflow whose own Bot is gone says so, instead of blaming the Bot it
-    // targets (CAN-9950). The author rule decides the reason; when the author
-    // is fine, the original refusal stands.
     if (
       sourceBotId &&
       trusted.kind === 'pipeline' &&
@@ -203,10 +204,6 @@ export async function requireReadyBotForAgent(
   );
 }
 
-/**
- * A pipeline creation's new-chat seed. Any field present forces a new chat,
- * as an explicit model does.
- */
 export type PipelineNewChatSeed = Pick<
   ChatCreateTabCommand,
   | 'model'
@@ -218,40 +215,20 @@ export type PipelineNewChatSeed = Pick<
   | 'interfaceMode'
 >;
 
-/**
- * The seed settings a native grant covers (CAN-5479): what D11 refuses an
- * agent-originated run's new chat. `model` only for an Orchestrator chat.
- */
 export type PipelineNativeGrantSeed = Pick<
   PipelineNewChatSeed,
   'approvalMode' | 'pluginSelections' | 'model'
 >;
 
-/**
- * Host-step replays: fixed IDs, so a resend finds the original receipt.
- * `create_task` actions cannot replay: their task ID is not pinned here, so
- * the host step refuses them. Pin it before routing one through fixed IDs.
- */
 export interface AgentSendFixedIds {
   commandId: string;
   userMessageId: string;
-  /**
-   * A creation's chat: the tab it creates, or, on a replay, the chat it chose
-   * before (`reusedTab` when that was an empty chat it reused). A host step
-   * allocates it before the first attempt, so a creation whose
-   * `onChatResolved` failed is found again on replay, never created twice.
-   */
   tabId?: string;
   reusedTab?: true;
   createTabCommandId?: string;
-  /** A replayed steer reports the replay's time; the host journal keeps the first. */
   steerCommandId?: string;
 }
 
-/**
- * A message's approval admission: the check the chat state owner runs as the
- * message commits, and, after it refused, the typed refusal.
- */
 export interface AgentSendAdmission {
   check: ChatSendAdmissionCheck;
   refusal(): AgentChatSendError | undefined;
@@ -259,46 +236,16 @@ export interface AgentSendAdmission {
 
 export interface AgentChatSendContext {
   caller: TrustedSendCaller;
-  /**
-   * Root project sends: reads the target chat's approval admission before the
-   * send, throwing a typed refusal, and checks it again as the message commits.
-   */
   admission?: (target: ChatReadScope) => Promise<AgentSendAdmission>;
-  /**
-   * Root project creations: the approval mode a chat the agent creates in
-   * this task starts in. With a first message, refuses before anything is
-   * created a chat whose approvals that message's admission would refuse.
-   */
   startAdmission?: (
     task: { workspaceId: string; worktreeId: string },
     firstMessage: boolean,
-    /** The task is a worktree this creation just made beside the caller's. */
     newWorktree?: boolean,
   ) => Promise<{ approvalMode: ApprovalMode; selectedRepoId?: string }>;
-  /**
-   * Root project creations: refuses a first message the caller could not
-   * start a chat with, before the creation writes anything.
-   */
   startPrecheck?: (targetWorkspaceId: string) => Promise<void>;
-  /**
-   * The originating root chat; inline watchers notify it, never the target.
-   * A pipeline has none, so its sends cannot register watchers.
-   */
   watcherDestination?: AppAdvisorWatcherDestination;
-  /**
-   * The caller runtime's declaration (CAN-10162 C4), required with
-   * `watcherDestination`: inline watchers carry a Bot mode stamp only for a
-   * declared chat turn or a Bot's chat.
-   */
   watcherChatTurn?: boolean;
-  /** Main-only per-turn settings (D2). Never set for agent actions. */
   turnOverride?: ChatSendTurnOverride;
-  /**
-   * Pipeline text references and attachments, on the public command fields.
-   * Passed through unchecked: the caller must contain every path to the run's
-   * workspace by realpath before dispatch, as an agent-originated run's paths
-   * come from that agent.
-   */
   composition?: Pick<
     ChatSendMessageRequest,
     | 'fileReferences'
@@ -307,100 +254,28 @@ export interface AgentChatSendContext {
     | 'inputMode'
   >;
   fixedIds?: AgentSendFixedIds;
-  /**
-   * Main-only (CAN-10290): a held first message carries the Bot mode
-   * origins of the turn that created its task, captured when it was held.
-   */
   heldBotModeOrigins?: BotModeOrigins;
-  /**
-   * Main-only (CAN-10290): set only by the held-start pass for a held first
-   * message. The chat state owner runs it as the message commits and as its
-   * turn starts; a refusal leaves the message unsent.
-   */
   heldStartCommit?: (tab: object) => string | undefined;
-  /**
-   * Main-only (CAN-10290 S2a, R13): the caller maps a held receipt. Only
-   * then can a Bot's first message into its own held task be held; without
-   * it that send is refused, as R11 refuses every other send into it.
-   */
   acceptsHeld?: true;
-  /**
-   * Main-only: the first message of a chat this creation started in a new
-   * worktree. The creation's start admission, against the root carried into
-   * that worktree, stands in for the send admission, and the queued delivery
-   * is readmitted as a started chat's first message, as chat.create's was.
-   */
   startedChat?: true;
   newChatSeed?: PipelineNewChatSeed;
-  /**
-   * Trusted, main-only (CAN-5479): the seed settings a converted agent
-   * automation's native grant covers, which the send step verified against
-   * the run. A creation keeps them where D11 would refuse them, only for a
-   * step in a run an automation started, and only while the seed carries
-   * exactly these. Never set for agent actions.
-   */
   nativeGrant?: PipelineNativeGrantSeed;
-  /**
-   * Host-step creations: called with the chosen chat before its first message
-   * is sent, so a replay can pass it back as `fixedIds.tabId`.
-   */
   onChatResolved?: (chat: {
     chatId: string;
     created: boolean;
   }) => Promise<void>;
-  /**
-   * Trusted: a pipeline host step's journaled task ID for `*.create_task`.
-   * Ignored for chat callers; never taken from the action payload.
-   */
   plannedTaskId?: string;
   toolUseId?: string;
-  /** Window access for sends through the retained App Advisor path. */
   surfaces?: AppAdvisorToolRuntimeSurfaces;
-  /**
-   * Main-only (CAN-4549): an automation's own send facts. Only with an
-   * automation sender; never for agent actions or pipeline steps.
-   */
   automationDispatch?: ChatSendAutomationDispatch;
-  /**
-   * Trusted, automation only (CAN-5379): the task was created by this run, so
-   * its one blank starter chat, if the renderer added one, is replaced by the
-   * seeded chat in the same commit, leaving the task one chat as the native
-   * send did. Ignored for any other caller.
-   */
   reuseStarterChat?: true;
-  /**
-   * Trusted (CAN-4551): always a new chat, never the task's empty one, which
-   * may be a person's draft, as a native automation send into an existing
-   * worktree did.
-   */
   newChat?: true;
-  /**
-   * Trusted, automation only (CAN-9022): `bots.create_task_chat` with
-   * `taskId: 'home'` creates a new tab beside the Orchestrator's Primary,
-   * admitted by the same scope check as + and Cmd/Ctrl+T. Never an empty or
-   * starter tab, which may be a person's. Refused for any other caller.
-   */
   primaryScopeTab?: true;
-  /**
-   * Trusted (CAN-9023): set only by the Orchestrator's canonical
-   * `bots.create_task` agent action, whose receipt names its scope. With it,
-   * the Orchestrator's own Task for itself opens as a tab beside its Primary
-   * (`taskId: 'home'`) while Bots is on and the Primary is named. Callers
-   * whose result promises a registered Work Entry (the legacy
-   * `advisor-chat.*` adapter and the pipeline debug chat) never set it.
-   */
   ownTaskPrimaryTab?: true;
-  /** Injected in tests; defaults to the App Advisor watcher service. */
   watchers?: InlineChatWatcherReservationPort;
-  /**
-   * Host-only synchronous check run inside the commit boundary (with no
-   * awaited work between the check and the commit), e.g. an automation
-   * rollback hold. Throws {@link ChatSendCommitRefusedError} when held.
-   */
   beforeCommit?: ChatSendBeforeCommitCheck;
 }
 
-/** A typed refusal at acceptance; never a success receipt without identity. */
 export class AgentChatSendError extends Error {
   constructor(
     readonly code: AgentSendRefusalCode,
@@ -419,13 +294,21 @@ export function isAgentChatSendError(
   return error instanceof AgentChatSendError;
 }
 
-/**
- * Sends one agent message to a project or bot chat with trusted sender
- * context, reserving inline completion watchers bound to the accepted input.
- * Project sends cross `core.chat.message.send`; bot sends use the retained
- * App Advisor trusted-send path. Never navigates, except that a foreground
- * automation send (a user's Run now) brings its target chat forward.
- */
+const DEFINITE_REFUSALS: ReadonlySet<string> = new Set([
+  'invalid_argument',
+  'permission_denied',
+  'failed_precondition',
+  'capability_unavailable',
+]);
+
+export function isDefiniteOperationRefusal(error: unknown): boolean {
+  return (
+    error instanceof CanopyOperationError &&
+    DEFINITE_REFUSALS.has(error.payload.kind) &&
+    error.payload.retry.kind === 'never'
+  );
+}
+
 export async function dispatchAgentChatSend(
   action: ChatSendAction,
   context: AgentChatSendContext & { acceptsHeld: true },
@@ -443,13 +326,10 @@ export async function dispatchAgentChatSend(
   context: AgentChatSendContext,
 ): Promise<AcceptedInputReceipt | HeldInputReceipt> {
   try {
-    await noteSenderContentShared(context.caller);
-    return await sendReadingChangedApprovals(action, context);
+    return await asOneSend(() => sendReadingChangedApprovals(action, context));
   } catch (error) {
     if (error instanceof CoworkFolderMissingError)
       throw new AgentChatSendError(error.code, error.message, error);
-    if (error instanceof ContentLineageUnavailableError)
-      throw new AgentChatSendError('policy_blocked', error.message, error);
     if (isAgentSenderContextError(error)) {
       const hidden =
         error.code === 'owner_boundary' ||
@@ -457,6 +337,7 @@ export async function dispatchAgentChatSend(
       throw new AgentChatSendError(
         hidden ? 'not_found' : error.code,
         hidden ? 'The target chat is not available.' : error.message,
+        !hidden && error.cause instanceof Error ? error.cause : undefined,
       );
     }
     if (error instanceof DiscoveryError)
@@ -469,20 +350,24 @@ export async function dispatchAgentChatSend(
         error.code === 'unsupported_action'
           ? error.message
           : 'The target chat is not available.',
-        // CAN-10290: a held send tells a failed read from a missing chat.
         error,
       );
     throw error;
   }
 }
 
-/** The most send attempts while approvals keep changing during the check. */
+const unsentRefusals = new WeakSet<Error>();
+
+export function isUnsentRefusal(error: unknown): boolean {
+  return (
+    error instanceof ChatSendCommitRefusedError ||
+    isDefiniteOperationRefusal(error) ||
+    (error instanceof Error && unsentRefusals.has(error))
+  );
+}
+
 const CHANGED_APPROVALS_ATTEMPTS = 3;
 
-/**
- * The refusals a message's approval admission raised, at its read or at its
- * commit: the only errors the retry below may act on.
- */
 const admissionRefusals = new WeakSet<AgentChatSendError>();
 
 function admissionRefusal(error: AgentChatSendError): AgentChatSendError {
@@ -490,24 +375,6 @@ function admissionRefusal(error: AgentChatSendError): AgentChatSendError {
   return error;
 }
 
-/**
- * CAN-10315: a message admission refuses as `stale_ui_state` when any
- * approval setting changed between its read and its commit, which in a busy
- * app is often an "always allow" saved in another chat. The commit refused
- * and rolled the message back, so nothing was accepted. The send runs again,
- * reading the approvals as they are now under new IDs and reserving its
- * inline watchers again (a refused attempt's reservation is cancelled). Each
- * attempt is the whole admission, never a weaker one: a stricter policy
- * refuses it as `authorization_conflict`, and approvals that keep changing
- * still refuse it as stale. A host-step replay (`fixedIds`) is not repeated
- * here, as its journal decides, and neither is a started chat's first
- * message, which this admission does not check.
- *
- * Only a refusal `send()` took from that admission (`admissionRefusals`) is
- * retried, so a `stale_ui_state` raised anywhere else, after dispatch
- * included, is never sent twice. The read marks its refusals too, although
- * today it refuses only as `authorization_conflict` or `invalid_target`.
- */
 async function sendReadingChangedApprovals(
   action: ChatSendAction,
   context: AgentChatSendContext,
@@ -566,8 +433,6 @@ async function send(
         : { kind: 'project_agent', ...source };
   }
   const effectTarget = resolveBotEffectTarget(action);
-  // An explicit Bot send checks access first and reports an ID that names no
-  // Bot as unknown_bot (CAN-7375), so its admission runs before this refusal.
   if (effectTarget.kind === 'unresolved' && action.type !== 'bots.send_message')
     throw new AgentChatSendError(
       'not_found',
@@ -585,7 +450,6 @@ async function send(
       'The target chat is not available.',
     );
   const override = context.turnOverride;
-  // D11: an agent-originated run never changes the target's authority.
   if (pipeline?.agentOrigin && override && changesAuthority(override))
     throw new AgentChatSendError(
       'authorization_conflict',
@@ -596,7 +460,6 @@ async function send(
       'validation_failed',
       'Only a pipeline send carries per-turn settings.',
     );
-  // A step in a run an automation started carries them too (CAN-4551).
   if (
     context.automationDispatch &&
     (pipeline === undefined || !isAutomationRunSource(pipeline))
@@ -611,13 +474,9 @@ async function send(
           context.automationDispatch,
           pipeline,
           action.type === 'bots.send_message' ? 'bot' : 'project',
-          // Only a creation's first message carries its new chat's seed.
           isCreationSeed(context.newChatSeed),
         )
       : context.automationDispatch;
-  // An automation's own session prompt kept its model, runtime and plugins
-  // on an Orchestrator chat before CAN-4549, and so does a step in a run an
-  // automation started (CAN-4551); an agent-originated one never.
   const automationBotSettings =
     pipeline !== undefined &&
     isAutomationRunSource(pipeline) &&
@@ -648,13 +507,10 @@ async function send(
       await revalidatePipelineAuthorTarget(pipeline, action);
     throw error;
   });
-  // A send bound to the Bot's Primary holds, up to its commit, only while the
-  // registry still names that Primary at its revision (BOTS-20 slice 3).
   const sendAdmission =
     'primary' in target && target.primary !== undefined
       ? botAdmission?.withBot(target.address.botId, target.primary)
       : botAdmission;
-  // Matches discovery: an expired session is read-only (canSend: false).
   if (!target.acceptsInput)
     throw new AgentChatSendError(
       'not_found',
@@ -673,7 +529,6 @@ async function send(
     target.scope.workspaceId,
     target.scope.worktreeId,
   );
-  // A pipeline is not a chat: it may report back to the chat that started it.
   if (
     source &&
     source.projectId === target.scope.workspaceId &&
@@ -684,8 +539,6 @@ async function send(
       'unsupported_action',
       'A chat cannot send a message to itself.',
     );
-  // CAN-10290 R11: a Bot's held task starts only through its held message;
-  // R13: a Bot's first message into its own held task becomes that message.
   if (
     trusted.kind === 'app_advisor' &&
     action.type === 'projects.send_message' &&
@@ -725,7 +578,6 @@ async function send(
       'target_not_ready',
       'Chat command dispatch is unavailable.',
     );
-  // A host-step replay returns the original acceptance without a second commit.
   const replayed = context.fixedIds
     ? (
         await port.getCommandReceipt?.({
@@ -736,7 +588,6 @@ async function send(
       )?.agentSendAcceptance
     : undefined;
   if (replayed) {
-    // The stored receipt must be this input's, not another send's.
     if (replayed.acceptedInputId !== userMessageId)
       throw new AgentChatSendError(
         'validation_failed',
@@ -746,7 +597,6 @@ async function send(
       acceptedReceipt(target.address, replayed, []),
     );
   }
-  // Resolve the workflow author before reading that chat's approval policy.
   const pipelineFields = pipeline
     ? await buildPipelineSenderRequest(
         pipeline,
@@ -773,8 +623,7 @@ async function send(
           source,
           userMessageId,
           target.scope.workspaceId,
-          context.heldBotModeOrigins ??
-            (await sendingTurnBotModeOrigins(source)),
+          context.heldBotModeOrigins ?? (await sendingTurnBotRecord(source)),
         )
       : {});
   const composition = {
@@ -868,8 +717,6 @@ async function send(
         }),
       );
     } catch (error) {
-      // Watchers are reserved before the send, so a refused one stops it
-      // (CAN-6900): the caller is told it wasn't sent, and why.
       if (error instanceof BackgroundExecutionRefusedError)
         throw new AgentChatSendError(
           'policy_blocked',
@@ -882,7 +729,72 @@ async function send(
       throw new AgentChatSendError(reserved.code, reserved.error);
     reservation = reserved.reservation;
   }
+  const cancelReservation = async (): Promise<void> => {
+    if (!reservation || !watchers) return;
+    try {
+      await watchers.cancelInlineChatWatchers(reservation.reservationId);
+    } catch (error) {
+      logMainProcessWarn(
+        '[agent-send] The watchers of a refused message stay reserved:',
+        error,
+      );
+    }
+  };
   let definitelyRefused = false;
+  let unconfirmedByBot = false;
+  const throughHostedBot = async (
+    deliver: (assertCurrent: () => void) => Promise<HostedBotSendAnswer>,
+  ): Promise<void> => {
+    const sent = await runResolvedBotEffect(
+      effectTarget,
+      sendAdmission,
+      async (assertCurrent) => {
+        const answer = await deliver(() => {
+          context.beforeCommit?.();
+          assertCurrent();
+        });
+        if (answer.kind === 'routed')
+          executionOptions.onAgentSendAccepted({
+            acceptedInputId: userMessageId,
+            disposition: 'started',
+            acceptedAt: new Date().toISOString(),
+          });
+        return answer;
+      },
+    );
+    if (sent.kind === 'routed') return;
+    const looksForIt =
+      sent.kind === 'refused'
+        ? context.fixedIds !== undefined
+        : sent.kind === 'unconfirmed' && automationDispatch !== undefined;
+    const held: boolean | 'unread' = looksForIt
+      ? await agentSendHeld(request, { commandId, userMessageId }).catch(
+          (error: unknown) => {
+            logMainProcessWarn(
+              `[agent-send] Whether chat ${request.chatId} already has message ${userMessageId} could not be read:`,
+              error,
+            );
+            return 'unread' as const;
+          },
+        )
+      : false;
+    if (sent.kind === 'refused' && held === false) {
+      forgetFirstSenderFacts(request);
+      definitelyRefused = true;
+      const refusal = hostedBotRefusal(sent.error);
+      if (refusal instanceof Error) unsentRefusals.add(refusal);
+      throw refusal;
+    }
+    unconfirmedByBot = true;
+    if (sent.kind === 'saved' || (automationDispatch && held === true))
+      throw new MessageSavedWithoutTurnError(userMessageId, sent.error);
+    throw Object.assign(
+      new Error(
+        'Whether the Bot chat took this message could not be confirmed. Check the chat before sending it again.',
+      ),
+      { cause: sent.error },
+    );
+  };
   try {
     if (action.type === 'projects.send_message') {
       const dispatch = (): ReturnType<typeof dispatchTrustedChatCommand> =>
@@ -913,8 +825,6 @@ async function send(
         result.outcome !== 'already_applied'
       ) {
         definitelyRefused = true;
-        // The admission's refusal may come from an earlier check of this
-        // message (its turn start or a steer); nothing was committed either way.
         const refusal = admission?.refusal();
         if (refusal) throw admissionRefusal(refusal);
         throw new AgentChatSendError(
@@ -922,19 +832,7 @@ async function send(
           result.reason ?? 'The target refused this input.',
         );
       }
-    } else {
-      const {
-        buildExistingTabDispatchOptions,
-        getRegisteredAppAdvisorSurfaces,
-        sendWorktreeChatMessage,
-      } = await import('../services/chat-service');
-      // Root project callers have no Advisor window access of their own.
-      const surfaces = context.surfaces ?? getRegisteredAppAdvisorSurfaces();
-      const settings = await buildExistingTabDispatchOptions(
-        request.projectId,
-        request.worktreeId,
-        request.chatId,
-      );
+    } else if (source) {
       try {
         await runResolvedBotEffect(
           effectTarget,
@@ -945,39 +843,40 @@ async function send(
         definitelyRefused = true;
         throw error;
       }
-      await runResolvedBotEffect(effectTarget, sendAdmission, (canCommitSend) =>
-        withLegacyChatMessageCommand(
-          envelope,
-          () =>
-            runResolvedBotEffect(effectTarget, sendAdmission, () =>
-              sendWorktreeChatMessage(
-                // The retained Advisor path skips the command-to-request mapping,
-                // so the override's turn settings and automation facts apply here.
-                {
-                  ...request,
-                  ...settings,
-                  ...botTurnSettings(override, settings, automationBotSettings),
-                  ...automationDispatchRequestFields(automationDispatch),
-                },
-                {
-                  getWindow: surfaces?.getMainWindow,
-                  appAdvisorSurfaces: surfaces,
-                  ...(automationDispatch?.executionContext !== undefined
-                    ? { executionContext: automationDispatch.executionContext }
-                    : {}),
-                  // A user's Run now comes forward, as the native send did.
-                  preserveActiveTab: automationDispatch
-                    ? automationDispatch.presentation === 'background'
-                    : true,
-                  ...(context.beforeCommit
-                    ? { beforeCommit: context.beforeCommit }
-                    : {}),
-                },
-              ),
-            ),
-          undefined,
-          { ...executionOptions, ...(sendAdmission ? { canCommitSend } : {}) },
-        ),
+      const { sendHostedBotCanopyAgent } =
+        await import('../app-advisor/hosted-bot-senders');
+      await throughHostedBot((assertCurrent) =>
+        sendHostedBotCanopyAgent(request, assertCurrent),
+      );
+    } else {
+      const { buildExistingTabDispatchOptions } =
+        await import('../services/chat-service');
+      const settings = await buildExistingTabDispatchOptions(
+        request.projectId,
+        request.worktreeId,
+        request.chatId,
+        workflowBotChatRead(pipeline),
+      );
+      const message = {
+        ...request,
+        ...settings,
+        ...botTurnSettings(override, settings, automationBotSettings),
+        ...automationDispatchRequestFields(automationDispatch),
+      };
+      try {
+        await runResolvedBotEffect(
+          effectTarget,
+          sendAdmission,
+          () => undefined,
+        );
+      } catch (error) {
+        definitelyRefused = true;
+        throw error;
+      }
+      const { sendHostedBotWorkflow } =
+        await import('../app-advisor/hosted-bot-senders');
+      await throughHostedBot((assertCurrent) =>
+        sendHostedBotWorkflow(message, settings, assertCurrent),
       );
     }
     if (!acceptance)
@@ -989,21 +888,21 @@ async function send(
       );
   } catch (error) {
     if (error instanceof ChatSendCommitRefusedError) {
-      if (reservation && watchers)
-        await watchers.cancelInlineChatWatchers(reservation.reservationId);
+      await cancelReservation();
       throw error;
     }
+    if (
+      unconfirmedByBot ||
+      error instanceof AgentTurnUnconfirmedError ||
+      error instanceof MessageSavedWithoutTurnError
+    )
+      throw error;
     if (!acceptance) {
       try {
         acceptance = (await port.getCommandReceipt?.(envelope))
           ?.agentSendAcceptance;
-      } catch {
-        /* Ambiguous acceptance keeps the reservation inert for recovery. */
-      }
+      } catch {}
     }
-    // An unexpected failure after the commit: the target's own state says
-    // whether it holds this input, so an accepted send is not reported as
-    // unknown.
     if (
       !acceptance &&
       !definitelyRefused &&
@@ -1015,17 +914,19 @@ async function send(
         `[agent-send] Send ${commandId} to chat ${request.chatId} failed after dispatch; confirming from chat state:`,
         error,
       );
-      acceptance = await acceptanceFromChatState(port, request).catch(
-        () => undefined,
-      );
+      acceptance = automationDispatch
+        ? await settledAutomationSend(request)
+        : await acceptanceFromChatState(request).catch(() => undefined);
     }
     if (!acceptance) {
       if (
-        reservation &&
-        watchers &&
-        (definitelyRefused || isAgentSenderContextError(error))
+        definitelyRefused ||
+        error instanceof AgentChatSendError ||
+        error instanceof CoworkFolderMissingError ||
+        isAgentSenderContextError(error) ||
+        isDefiniteOperationRefusal(error)
       )
-        await watchers.cancelInlineChatWatchers(reservation.reservationId);
+        await cancelReservation();
       throw error;
     }
   }
@@ -1055,13 +956,6 @@ async function send(
   );
 }
 
-/**
- * CAN-10290 R11 and R13: a Bot's send into its own task while it is held.
- * With `brief` (a Bot chat's first message, no watchers, for a caller that
- * maps a held receipt) it may become the task's held message, and the held
- * receipt's text is returned. Undefined: the task isn't held, send as usual.
- * Otherwise refused.
- */
 async function holdBotSendToHeldTask(
   scope: { workspaceId: string; worktreeId: string; chatId: string },
   brief:
@@ -1102,7 +996,6 @@ async function holdBotSendToHeldTask(
   throw new AgentChatSendError('target_not_ready', outcome.refused);
 }
 
-/** A held first message's commit check as a send admission (CAN-10290 R8). */
 function heldStartAdmission(
   check: (tab: object) => string | undefined,
 ): AgentSendAdmission {
@@ -1119,13 +1012,6 @@ function heldStartAdmission(
   };
 }
 
-/**
- * Whether a fixed-ID send already reached its target (CAN-9952): the
- * command receipt in the target scope, else the message in the chat's queue
- * or anywhere in its saved transcript. Receipts are capped and the chat state
- * holds only recent messages, so neither alone can say it never arrived.
- * Throws when the chat state can't be read.
- */
 export async function agentSendHeld(
   target: { projectId: string; worktreeId: string; chatId: string | null },
   ids: { commandId: string; userMessageId: string },
@@ -1147,47 +1033,53 @@ export async function agentSendHeld(
     chatId: target.chatId,
     userMessageId: ids.userMessageId,
   };
-  if ((await acceptanceFromChatState(port, request)) !== undefined) return true;
-  const { isWorktreeChatMessageCommitted } =
-    await import('../services/chat-service');
-  return isWorktreeChatMessageCommitted(request, ids.userMessageId);
+  return (
+    (await readRepeatingWhileBusy(() => acceptanceFromChatState(request))) !==
+    undefined
+  );
 }
 
-/**
- * This input as the target chat holds it: a queued row carrying its message
- * id, or the message itself in the chat's transcript. Undefined when neither
- * is there, which leaves the outcome unknown.
- */
 async function acceptanceFromChatState(
-  port: ChatCommandPort,
   request: Pick<
     ChatSendMessageRequest,
     'projectId' | 'worktreeId' | 'chatId' | 'userMessageId'
   >,
 ): Promise<AgentSendAcceptanceFacts | undefined> {
-  const state = await port.getState({
-    projectId: request.projectId,
-    worktreeId: request.worktreeId,
-  });
-  const acceptedAt = new Date().toISOString();
-  const queued = state.runtimeByChatId[request.chatId]?.queuedMessages?.find(
-    (row) => row.request.userMessageId === request.userMessageId,
-  );
-  if (queued)
-    return {
-      acceptedInputId: request.userMessageId,
-      disposition: 'queued',
-      queuedMessageId: queued.id,
-      acceptedAt,
-    };
-  const tab = state.tabsFile.tabs.find((entry) => entry.id === request.chatId);
-  return tab?.messages.some((message) => message.id === request.userMessageId)
+  const { findDaemonChatMessage } =
+    await import('../canopy-runtime/daemon-chat-message-lookup');
+  const found = await findDaemonChatMessage(request, request.userMessageId);
+  if (!found) return undefined;
+  const facts = {
+    acceptedInputId: request.userMessageId,
+    acceptedAt: new Date().toISOString(),
+  };
+  return found.kind === 'queued'
     ? {
-        acceptedInputId: request.userMessageId,
-        disposition: 'started',
-        acceptedAt,
+        ...facts,
+        disposition: 'queued',
+        queuedMessageId: found.queuedMessageId,
       }
-    : undefined;
+    : { ...facts, disposition: 'started' };
+}
+
+async function settledAutomationSend(
+  request: Parameters<typeof acceptanceFromChatState>[0],
+): Promise<AgentSendAcceptanceFacts | undefined> {
+  const { userMessageId } = request;
+  const { settleHeldMessage } =
+    await import('../services/schedule-message-daemon-send');
+  const attempt = new AgentChatSendAttempt(userMessageId);
+  await settleHeldMessage(request, attempt).catch((error: unknown) => {
+    throw new MessageSavedWithoutTurnError(userMessageId, error);
+  });
+  return attempt.acceptance;
+}
+
+function hostedBotRefusal(error: unknown): unknown {
+  return error instanceof CanopyOperationError ||
+    error instanceof ChatTurnBusyError
+    ? new AgentChatSendError('target_not_ready', error.message, error)
+    : error;
 }
 
 function acceptedReceipt(
@@ -1217,11 +1109,6 @@ function acceptedReceipt(
   };
 }
 
-/**
- * A user's Run now brings its existing target chat forward, as the native
- * send did. Presentation only: the input is already accepted, so a failure
- * is logged with IDs and never fails the send.
- */
 async function activateAutomationTarget(
   port: ChatCommandPort,
   request: Pick<ChatSendMessageRequest, 'projectId' | 'worktreeId' | 'chatId'>,
@@ -1251,7 +1138,6 @@ async function activateAutomationTarget(
   }
 }
 
-/** The discovery caller a pipeline's sends, steers and creations authorize as. */
 export function pipelineDiscoveryCaller(
   source: PipelineSenderSource,
 ): Extract<ProjectDiscoveryCaller, { kind: 'pipeline' }> {
@@ -1262,7 +1148,6 @@ export function pipelineDiscoveryCaller(
   };
 }
 
-/** Orchestrator chats keep their own runtime: only these settings apply. */
 function appliesToBotChat(override: ChatSendTurnOverride): boolean {
   return (
     override.model === undefined &&
@@ -1276,14 +1161,12 @@ function appliesToBotChat(override: ChatSendTurnOverride): boolean {
 function botTurnSettings(
   override: ChatSendTurnOverride | undefined,
   settings: Pick<ChatSendMessageRequest, 'modelConfig'>,
-  /** An automation's own send: the override applies as its native send did. */
   automation: boolean,
 ): Partial<ChatSendMessageRequest> {
   if (!override) return {};
   if (automation)
     return {
       turnOverride: override,
-      // A changed runtime cannot resume the chat's session.
       ...(override.resetRuntime
         ? {
             sdkSessionId: undefined,
@@ -1361,8 +1244,6 @@ async function resolveBotTarget(
   if (resolved.kind === 'no_primary')
     throw new AgentChatSendError('not_found', NO_PRIMARY_CHAT_MESSAGE);
   const address = resolved.address;
-  // The alias resolves with any taskId, so the caller's own taskId must still
-  // name the Bot's Primary scope or one of its Tasks (canopy#22).
   const taskIds = new Set(
     (await readBotEntries(bot.botId)).map((entry) => entry.id),
   );
@@ -1373,9 +1254,6 @@ async function resolveBotTarget(
   await admitBotEffect(targetAdmission, () => undefined);
   const knownTask = (taskId: string): boolean =>
     isBotPrimaryScopeTask(bot.botId, taskId) || taskIds.has(taskId);
-  // Home takes a send for the Bot's current Primary and the chat tabs a
-  // person added beside it (owner decision 2026-12-03); the tab must be
-  // live below, before anything is written.
   if (!knownTask(action.taskId) || !knownTask(address.taskId))
     throw new AuthorizedChatNotFoundError('The target chat is not available.');
   const { readTaskRuntimeSnapshot } =

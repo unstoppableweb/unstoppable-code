@@ -16,23 +16,14 @@ import {
 import { ChatComposerShell, ChatComposerToolbar } from '@canopy/ui-shared';
 import { MessageEditCancelSave } from '@canopy/ui-shared/components';
 
-/** The queued message being edited in the composer's place (CAN-3607). */
 export interface QueuedMessageEditControls {
-  /** The queued entry being edited. Key the editor on it. */
   readonly entryId: string;
-  /** The entry's text when the edit opened. */
   readonly initialText: string;
-  /** True when the entry carries attachments, so empty text is a valid save. */
   readonly allowEmpty: boolean;
-  /** False when focus moved elsewhere while the edit was opening. */
   readonly autoFocus?: boolean;
-  /** Optional label above the text, such as an agent-sent title. */
   readonly label?: ReactNode;
-  /** Mirrors the edited text, so a host can keep it if the row leaves. */
   readonly onTextChange?: (text: string) => void;
-  /** Save the edited text back to the queued entry. */
   readonly onSave: (text: string) => void;
-  /** Close the editor and leave the entry unchanged. */
   readonly onCancel: () => void;
 }
 
@@ -40,12 +31,6 @@ export interface QueuedMessageComposerProps {
   readonly edit: QueuedMessageEditControls;
 }
 
-/**
- * Edits a queued message in the composer's place: the shared composer box
- * and editor holding the queued text, with Cancel and Save where send sits.
- * Enter saves and Escape cancels. The surrounding {@link QueuedEditComposerSlot}
- * keeps the chat's own composer and its draft mounted underneath.
- */
 export function QueuedMessageComposer({
   edit,
 }: QueuedMessageComposerProps): JSX.Element {
@@ -53,7 +38,6 @@ export function QueuedMessageComposer({
   const [text, setText] = useState(edit.initialText);
   const canSave = edit.allowEmpty || text.trim().length > 0;
   const { onSave, onCancel, onTextChange } = edit;
-  // Focus once when the editor opens, unless focus already moved elsewhere.
   const [focusOnOpen] = useState(edit.autoFocus ?? true);
 
   useEffect(() => {
@@ -69,7 +53,6 @@ export function QueuedMessageComposer({
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLDivElement>): void => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
-      // Escape that dismisses an IME candidate keeps the edit open.
       if (event.nativeEvent.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       onCancel();

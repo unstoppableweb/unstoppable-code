@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// Derives optional web, Windows, Linux, and macOS icon assets from assets.appIconPng.
-// Usage: pnpm run brand:generate-icons [--brand <id> | --all] [--force] [--no-manifest]
 
 import { execFileSync } from 'node:child_process';
 import {

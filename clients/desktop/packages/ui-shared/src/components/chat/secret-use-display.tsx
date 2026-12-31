@@ -6,14 +6,6 @@ import {
   RequestSecretsRowLabel,
 } from './request-secrets-display';
 
-/*
- * The transcript rows of RunWithSecrets ("Run with secrets": the command,
- * the secret names and, once settled, its exit, redaction count or the
- * missing names) and WriteSecretsFile ("Wrote secrets file": the path and
- * "0600 · kept out of git"). They read the call's names and the tool result,
- * which never holds a value: the executor redacted the output already.
- */
-
 function toolNameMatcher(
   displayName: string,
   codexSuffix: string,
@@ -29,28 +21,15 @@ function toolNameMatcher(
       codex.test(toolName));
 }
 
-/** RunWithSecrets under any provider's name. */
 export const isRunWithSecretsToolName = toolNameMatcher(
   'RunWithSecrets',
   'run_with_secrets',
 );
 
-/** WriteSecretsFile under any provider's name. */
 export const isWriteSecretsFileToolName = toolNameMatcher(
   'WriteSecretsFile',
   'write_secrets_file',
 );
-
-/** Any of the three agent secret tools. */
-export function isAgentSecretToolName(
-  toolName: string | null | undefined,
-): boolean {
-  return (
-    isRequestSecretsToolName(toolName) ||
-    isRunWithSecretsToolName(toolName) ||
-    isWriteSecretsFileToolName(toolName)
-  );
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -75,7 +54,6 @@ function strings(value: unknown): string[] {
     : [];
 }
 
-/** The secret names a RunWithSecrets call passes, sorted. */
 function runSecretNames(input: Record<string, unknown> | null): string[] {
   if (!input) return [];
   const names = new Set<string>();
@@ -105,7 +83,6 @@ export interface RunWithSecretsResultView {
   readonly missing?: readonly string[];
 }
 
-/** A RunWithSecrets result's status fields, or null when it isn't one. */
 export function parseRunWithSecretsResult(
   text: string | null | undefined,
 ): RunWithSecretsResultView | null {
@@ -127,7 +104,6 @@ export function parseRunWithSecretsResult(
   };
 }
 
-/** "exit 0 · 1 value redacted", "timed out", or "missing NAME". */
 export function runWithSecretsStatusLabel(
   result: RunWithSecretsResultView,
 ): string {
@@ -153,7 +129,6 @@ export interface WriteSecretsFileResultView {
   readonly gitExcluded: boolean;
 }
 
-/** A WriteSecretsFile result's fields, or null when it isn't one. */
 export function parseWriteSecretsFileResult(
   text: string | null | undefined,
 ): WriteSecretsFileResultView | null {
@@ -197,7 +172,6 @@ function Code({ children }: { readonly children: string }): JSX.Element {
   );
 }
 
-/** The RunWithSecrets row label, with its result's status once settled. */
 export function RunWithSecretsRowLabel({
   input,
   resultText,
@@ -243,7 +217,6 @@ export function RunWithSecretsRowLabel({
   );
 }
 
-/** The WriteSecretsFile row label: the path, then "0600 · kept out of git". */
 export function WriteSecretsFileRowLabel({
   input,
   resultText,
@@ -277,10 +250,6 @@ export function WriteSecretsFileRowLabel({
   );
 }
 
-/**
- * The row label of any agent secret tool, from its call and result; null
- * for other tools. Hosts use it in place of the generic label.
- */
 export function agentSecretToolRowLabel(
   toolName: string,
   input: string,
@@ -309,7 +278,6 @@ export function agentSecretToolRowLabel(
   return null;
 }
 
-/** Input-only display for the secret-use tools, for summaries and pending rows. */
 export function secretUseToolDisplay(
   toolName: string,
   input: string,

@@ -8,24 +8,12 @@ import {
 import { Hammer2Icon } from '@canopy/ui-shared/icons/AppIcons';
 
 export interface CreatePipelineSplitButtonProps {
-  /** Main action: start the AI interview in a new Cowork chat (CAN-3487). */
   onStartInterview: () => void;
-  /** Chevron menu action: open the manual pipeline builder. */
   onBuildManually: () => void;
-  /** Disables the split action while the interview chat is being created. */
   interviewPending?: boolean;
-  /**
-   * Prefix for the three stable test ids: `<prefix>` (main action),
-   * `<prefix>-menu` (chevron) and `<prefix>-manual` (Build manually row).
-   */
   testIdPrefix: string;
 }
 
-/**
- * The Pipelines tab's "New pipeline" split action. The main button
- * starts an AI interview in a normal Cowork chat; the chevron keeps the
- * manual builder one step away behind "Build manually".
- */
 export function CreatePipelineSplitButton({
   onStartInterview,
   onBuildManually,

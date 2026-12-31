@@ -19,29 +19,16 @@ import {
   type BotRecord,
 } from '@canopy/protocol/canopy-core/core';
 
-/** Longest instructions New Bot sends, in characters. */
 export const NEW_BOT_MAX_INSTRUCTIONS_LENGTH = 200_000;
 
-/** The name the instructions preview uses until the person types one. */
 const PREVIEW_NAME = 'New Bot';
 
-/** What the New Bot form holds (BOTS-26). */
 export interface NewBotDraft {
-  /**
-   * The built-in template the form was last filled from (CAN-10494); null
-   * for a Bot started from scratch. Create names it, and the instructions
-   * add its Job section.
-   */
   readonly templateId: BotTemplateId | null;
   readonly name: string;
   readonly description: string;
   readonly glyph: BotGlyph;
-  /** Project ids to pin the Bot to, in the order picked. */
   readonly pins: readonly string[];
-  /**
-   * The person's own instructions, or null while they follow the
-   * orchestration template (which then tracks the name and description).
-   */
   readonly instructions: string | null;
 }
 
@@ -53,11 +40,6 @@ export interface NewBotValidation {
 
 const DEFAULT_GLYPH: BotGlyph = { kind: 'default' };
 
-/**
- * Whether this host offers New Bot now: it has the create route, and the
- * Bots snapshot is ready and writable. Every New Bot entry opens the
- * conversational setup (CAN-10611).
- */
 export function newBotAvailable(
   bots: BotsClient | undefined,
   snapshot: BotsSnapshot,
@@ -69,7 +51,6 @@ export function newBotAvailable(
   );
 }
 
-/** A blank form, or one filled from a built-in template. */
 export function newBotDraft(
   templateId: BotTemplateId | null = null,
 ): NewBotDraft {
@@ -86,11 +67,6 @@ export function newBotDraft(
   );
 }
 
-/**
- * Fills the name, description and avatar from a built-in template (or
- * clears them for a Bot from scratch). Pins and instructions the person
- * wrote are kept.
- */
 export function applyNewBotTemplate(
   draft: NewBotDraft,
   templateId: BotTemplateId | null,
@@ -118,10 +94,6 @@ function trimmedDescription(draft: NewBotDraft): string | null {
   return description === '' ? null : description;
 }
 
-/**
- * The orchestration template for the form's current name and description,
- * with the built-in template's Job section when the form came from one.
- */
 export function newBotTemplateInstructions(draft: NewBotDraft): string {
   const name = draft.name.trim();
   const input = {
@@ -135,15 +107,10 @@ export function newBotTemplateInstructions(draft: NewBotDraft): string {
     : renderBotTemplateInstructions(template, input);
 }
 
-/** The instructions the form shows: the person's, or the template's. */
 export function newBotInstructions(draft: NewBotDraft): string {
   return draft.instructions ?? newBotTemplateInstructions(draft);
 }
 
-/**
- * `bots` are the Bots whose names count; `botId` is the Bot being edited,
- * when it is among them (its own names are never taken, CAN-10062).
- */
 export function validateNewBotDraft(
   draft: NewBotDraft,
   bots: readonly BotRecord[],
@@ -171,13 +138,6 @@ export function validateNewBotDraft(
   };
 }
 
-/**
- * `base` made free by `validateNewBotDraft`'s name rule (CAN-9782): `base`
- * itself when free, else the first free "<base> 2", "<base> 3", …, with
- * `base` cut so the name stays within `BOT_NAME_MAX_LENGTH`. A blank base
- * stays blank, which the form shows as required. The `bots.length + 1`
- * suffixed names all differ, so at least one of them is free.
- */
 export function freeNewBotName(
   base: string,
   bots: readonly BotRecord[],
@@ -202,14 +162,6 @@ export function isNewBotDraftValid(validation: NewBotValidation): boolean {
   );
 }
 
-/**
- * The create request. Instructions are sent only when they differ from the
- * orchestration template main writes for this name and description, so an
- * untouched blank form leaves the new Bot's home to the same template. A
- * built-in template's Job section always differs, so it is always sent. The
- * template itself is named by its id and version only (CAN-10494); main
- * checks both against its own list.
- */
 export function newBotRequest(
   draft: NewBotDraft,
   idempotencyKey: string,

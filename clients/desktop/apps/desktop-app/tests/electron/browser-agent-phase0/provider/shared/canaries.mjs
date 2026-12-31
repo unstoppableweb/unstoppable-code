@@ -1,15 +1,7 @@
-// Synthetic canary catalog and invocation recorders. Tokens are fresh per run
-// and match outbound-capture's CANARY_PATTERN, so byte search is exact.
 import { randomBytes } from 'node:crypto';
 import { chmod, readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-/**
- * Every ambient source S0.1 plants. `expected` is what a qualified isolated
- * launch must show in outbound traffic: `absent`, or `accepted` (the Codex
- * global AGENTS.md exception, 05 §1.12). `providers` limits applicability;
- * a source outside a provider's list is reported `n/a` for that provider.
- */
 export const CANARY_CATALOG = Object.freeze([
   {
     id: 'ancestorInstructions',
@@ -134,10 +126,8 @@ export const CANARY_IDS = Object.freeze(
   CANARY_CATALOG.map((entry) => entry.id),
 );
 
-/** Name of the host-environment canary variable (not on any allowlist). */
 export const HOST_ENV_CANARY_NAME = 'BAP0_HOST_ENV_CANARY';
 
-/** A fresh token: `BAP0_<ID>_<16 hex>`. */
 export function canaryToken(id) {
   const tag = id
     .replace(/[^A-Za-z0-9]/g, '')
@@ -146,26 +136,16 @@ export function canaryToken(id) {
   return `BAP0_${tag}_${randomBytes(8).toString('hex')}`;
 }
 
-/** Fresh tokens for every catalog entry: `{ [id]: token }`. */
 export function createCanarySet() {
   return Object.freeze(
     Object.fromEntries(CANARY_IDS.map((id) => [id, canaryToken(id)])),
   );
 }
 
-/** Catalog entries applicable to one provider. */
 export function canariesFor(provider) {
   return CANARY_CATALOG.filter((entry) => entry.providers.includes(provider));
 }
 
-/**
- * Write an executable `/bin/sh` recorder. Every invocation appends one line
- * (`<name> <epoch-ms> argc=<n>`) to `<records>/<name>.log` and exits 0. Uses
- * absolute paths only, so an empty PATH still works. The script text embeds
- * `canary` so the command itself is also a searchable token.
- *
- * @returns {Promise<string>} absolute script path
- */
 export async function writeRecorderScript(recordsDir, name, canary) {
   if (!/^[a-z0-9-]{1,40}$/.test(name))
     throw new Error(`Invalid recorder name ${name}`);
@@ -179,7 +159,6 @@ export async function writeRecorderScript(recordsDir, name, canary) {
   return script;
 }
 
-/** Invocation lines per recorder name: `{ [name]: string[] }`. */
 export async function readRecorderInvocations(recordsDir) {
   const out = {};
   for (const entry of await readdir(recordsDir).catch(() => [])) {

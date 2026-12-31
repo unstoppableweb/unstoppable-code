@@ -1,4 +1,3 @@
-import { mkdir, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
   CanopyOperationError,
@@ -15,6 +14,11 @@ import {
   type ChatResetCheckouts,
 } from '@canopy/core-runtime/node/chat/reset-to-point';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import {
+  assertPathConfined,
+  mkdir,
+  writeFile,
+} from '@canopy/core-runtime/node/chat/storage/confined-fs';
 import type {
   CanopyJsonValue,
   CoreChatResetToPointParams,
@@ -26,31 +30,8 @@ import type {
   DaemonChatSessionTarget,
 } from './chat-host-sessions';
 
-/**
- * CAN-9199 B3-E: `core.chat.resetToPoint` on the daemon chat host, Electron
- * main's `chat:reset-to-point` (`lib/chat-reset-to-point.ts`).
- *
- * After the session module's write admission (owner rows, desktop caller,
- * writable and confined scope), the reset reads the chat and its snapshot,
- * then needs two ports before it changes anything:
- *
- * - the live-turn guard, over `DaemonChatLiveSessions.listActiveSessions`
- *   (CAN-9909 8-C C/D): a chat with a running turn refuses
- *   `core.chat.turnActive`; with no live sessions composed the reset refuses
- *   `execution_uncomposed`, so it never resets under a turn it cannot see;
- * - `ChatResetCheckouts`, the worktree's checkouts and Git steps. Without it
- *   the reset refuses `execution_uncomposed`.
- *
- * Then it cancels the chat's transient retry (the B2-B retry seam), restores
- * every snapshot, and commits the `revert_info` row. The revert summary is a
- * daemon-owned `chat_storage_v2` artifact (Ruling 16:28 R3) under the
- * scope's chat storage; the daemon never writes `worktree_attachments`.
- * No refusal carries a host path.
- */
-
 export type DaemonChatResetCheckouts = ChatResetCheckouts;
 
-/** The checkouts, or (CAN-9909 D5c-R) checkouts bound to each reset's context. */
 export type DaemonChatResetCheckoutsSeam =
   | DaemonChatResetCheckouts
   | ((context: CanopyHandlerContext) => DaemonChatResetCheckouts);
@@ -115,7 +96,6 @@ function typedRefusal(error: unknown): never {
   });
 }
 
-/** `<workspace>/chat-storage-v2/<scope>/revert-artifacts`, beside the chat. */
 function revertArtifactsDirectory(scope: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -148,8 +128,6 @@ export function createDaemonChatResetHandler(
       worktreeId: target.worktreeId,
     };
     try {
-      // Bot homes are not project checkouts and no Bot turn is snapshotted
-      // (CAN-9132); Cowork is refused by the checkout listing below.
       if (isBotProjectId(scope.projectId))
         throw new ChatResetToPointRefusal(
           'unsupported_scope',
@@ -203,6 +181,8 @@ export function createDaemonChatResetHandler(
           message: 'The revert was cancelled before it started.',
           retry: { kind: 'never' },
         });
+      const directory = revertArtifactsDirectory(scope);
+      await assertPathConfined(directory);
       await options.cancelRetry(target, 'reset-to-point');
       const changes = await restoreChatResetTargets(
         scope,
@@ -213,7 +193,6 @@ export function createDaemonChatResetHandler(
       const timestamp = now();
       let attachmentPath: string | undefined;
       try {
-        const directory = revertArtifactsDirectory(scope);
         const path = join(
           directory,
           `revert-${new Date(timestamp).toISOString().replace(/[:.]/g, '-')}.md`,
@@ -226,7 +205,6 @@ export function createDaemonChatResetHandler(
         );
         attachmentPath = path;
       } catch (error) {
-        // Best effort: the next message just carries no summary file.
         options.onError?.(error, 'chat-reset:artifact');
       }
       const message = revertInfoMessage(
@@ -235,8 +213,6 @@ export function createDaemonChatResetHandler(
         timestamp,
         attachmentPath,
       );
-      // Git restoration can outlive the read above: commit against the latest
-      // state so concurrent rows survive.
       await repository.transactWith(
         scope,
         (current) =>
@@ -263,7 +239,9 @@ export function createDaemonChatResetHandler(
           'chat_not_found',
           'Chat no longer exists.',
         );
-      return { tab: tab as unknown as Record<string, CanopyJsonValue> };
+      return {
+        tab: JSON.parse(JSON.stringify(tab)) as Record<string, CanopyJsonValue>,
+      };
     } catch (error) {
       typedRefusal(error);
     }

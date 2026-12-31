@@ -1,3 +1,4 @@
+import { localSendOwner, ownsLocalSend } from '@/stores/chat/local-send-owner';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { ErrorBanner } from '@canopy/ui-shared/components';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
@@ -43,22 +44,6 @@ import {
   type PipelineExecutionReportDialog,
 } from './PipelineExecutionActionDialogs';
 
-/**
- * The shared execution-action controller. Every surface that acts on a
- * pipeline run (Activity run rows, the compatibility detail modal, and
- * pipeline execution panels) uses it, so a panel can act on its run without
- * the Activity panel being mounted.
- *
- * Commands act on the execution's own captured scope: its state (read or
- * loaded by id) supplies the project, worktree, working directory, plan, and
- * report, never the worktree that happens to be selected. The single
- * exception is a chat follow-up for a run with no owner, which falls back to
- * the selected worktree's chat because there is nowhere else to send it.
- *
- * In-flight guards live in the renderer-wide `pipelineExecutionActionsStore`
- * and are checked and set synchronously, so concurrent surfaces and double
- * clicks cannot start one action twice.
- */
 export interface PipelineExecutionActions {
   readonly cancellingId: string | null;
   readonly resumingId: string | null;
@@ -73,48 +58,21 @@ export interface PipelineExecutionActions {
   ) => Promise<void>;
   retry: (executionId: string) => Promise<void>;
   rerun: (executionId: string) => Promise<void>;
-  /** Opens App Advisor on a failed run. Resolves true once it opened. */
   debugFailure: (executionId: string) => Promise<boolean>;
-  /** Asks the run's worktree chat to review its saved plan. */
   chatFollowUp: (executionId: string) => Promise<boolean>;
-  /** Asks the run's worktree chat to review its saved report. */
   reportChatFollowUp: (executionId: string) => Promise<boolean>;
-  /** Opens the plan-ready pipeline dialog for the run's saved plan. */
   pipelineFollowUp: (executionId: string) => Promise<void>;
-  /** Opens the run's report dialog. */
   openReport: (executionId: string) => void;
-  /** Opens the run's tracked plan in its own worktree. */
   openPlan: (executionId: string) => Promise<boolean>;
-  /**
-   * The report and follow-up dialog host. Render it once in the consuming
-   * surface. It renders nothing in place; the dialogs portal into the owner
-   * document.
-   */
   readonly dialogs: JSX.Element;
-  /**
-   * Place next to the workflow controls. A detail supplies its guarded chat
-   * navigation callback so a successful recovery also closes a covering modal.
-   */
   renderActionError: (
     scope?: string | ReadonlySet<string>,
     onChatRevealed?: () => void,
   ) => JSX.Element | null;
-  /**
-   * Attach to any element of the consuming surface: dialogs open in that
-   * element's document, so a surface in an auxiliary window gets them there.
-   * Without it (or an explicit `ownerDocument`), dialogs use the main
-   * document.
-   */
   readonly dialogAnchorRef: RefCallback<HTMLElement>;
 }
 
 export interface UsePipelineExecutionActionsOptions {
-  /**
-   * Document that hosts the report and follow-up dialogs. Defaults to the
-   * document of the element attached to `dialogAnchorRef`, captured when a
-   * dialog opens, so a surface adopted into another window still opens its
-   * dialogs there.
-   */
   ownerDocument?: Document;
 }
 
@@ -152,7 +110,6 @@ function createRequestId(): string {
     : `pipeline-debug-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-/** The run's state from the cache, or one read by id. */
 async function resolveExecution(
   executionId: string,
   showError: ShowActionError,
@@ -180,11 +137,6 @@ function selectExecutionWorktree(state: ExecutionState): void {
   }
 }
 
-/**
- * Selects the run's own worktree and waits until its chat tabs are loaded,
- * so the follow-up message is not dropped. Resolves to the worktree the
- * follow-up goes to, or null when there is none.
- */
 async function ensureExecutionChatContext(
   state: ExecutionState,
   showError: ShowActionError,
@@ -196,9 +148,6 @@ async function ensureExecutionChatContext(
     return null;
   }
 
-  // selectWorktree fires loadTabs() without awaiting it, and loadTabs()
-  // early-returns when a load is already in-flight. Poll until the worktree
-  // chat state is actually populated so sendMessage() won't no-op.
   const target =
     state.project_id && state.worktree_id
       ? { projectId: state.project_id, worktreeId: state.worktree_id }
@@ -216,7 +165,6 @@ async function ensureExecutionChatContext(
   return { projectId: target.projectId, worktreeId: target.worktreeId };
 }
 
-/** Reveal failure is recovered locally without sending the accepted message again. */
 async function revealFollowUpTarget(
   target: ChatPanelRevealTarget,
 ): Promise<boolean> {
@@ -224,24 +172,17 @@ async function revealFollowUpTarget(
   return result.status === 'fulfilled' && result.value;
 }
 
-/**
- * Keep the run visible until admission answers. The send may outlive that
- * answer, so observe its promise but let an explicit acceptance reveal the
- * chat immediately. The first admission outcome is authoritative.
- */
 function dispatchFollowUpMessage(
   message: string,
   worktree: { projectId: string; worktreeId: string },
+  localAccountEpoch: number | undefined,
+  departed: () => void,
 ): Promise<ChatPanelRevealTarget | undefined> {
   return new Promise<ChatPanelRevealTarget | undefined>((resolve, reject) => {
     let recipient: ChatPanelRevealTarget | undefined;
     const rejectDispatch = (): void => {
       reject(new Error('The chat could not accept this workflow follow-up'));
     };
-    // The run's own worktree's chat, never whatever is on screen when the
-    // send runs, such as a paired computer's task (CAN-8042). A file tab
-    // can be the active tab; the last chat written in, else the active one,
-    // else any writable chat there takes the follow-up.
     const scope =
       useChatStore.getState().worktreeChats[
         `${worktree.projectId}/${worktree.worktreeId}`
@@ -262,6 +203,12 @@ function dispatchFollowUpMessage(
     void useChatStore
       .getState()
       .sendMessage(message, undefined, { ...worktree, chatId }, undefined, {
+        localAccountEpoch,
+        onOwnerChanged: () => {
+          departed();
+          resolve(undefined);
+        },
+        onDispatchUncertain: () => resolve(recipient),
         onTargetResolved: (target): void => {
           recipient = target;
         },
@@ -271,19 +218,10 @@ function dispatchFollowUpMessage(
         throwOnDispatchFailure: true,
         suppressDispatchErrorToast: true,
       })
-      // A completed send is the compatibility acknowledgment when no callback
-      // fires. Consume a later rejection after an authoritative callback too.
       .then(() => resolve(recipient), reject);
   });
 }
 
-/**
- * Brings the chat that receives a follow-up into view: selects its tab,
- * expands its group, leaves a conflicting maximize, and focuses its window
- * when it is popped out. The send captures its actual recipient before
- * admission, so changing selection while it waits cannot redirect this reveal
- * or the later recovery to a different chat.
- */
 async function revealFollowUpChat(
   sending: () => Promise<ChatPanelRevealTarget | undefined>,
   onTarget?: (target: ChatPanelRevealTarget) => void,
@@ -301,6 +239,7 @@ async function sendExecutionFollowUp(
   action: RunAction,
   beginAction: (executionId: string, action: RunAction) => ShowActionError,
 ): Promise<boolean> {
+  const localAccountEpoch = localSendOwner('');
   const inFlight = usePipelineExecutionActionsStore.getState();
   if (inFlight.chatFollowUpInProgress) return false;
   const showError = beginAction(executionId, action);
@@ -314,20 +253,22 @@ async function sendExecutionFollowUp(
       return false;
     }
     const worktree = await ensureExecutionChatContext(state, showError);
-    if (!worktree) return false;
-    // Re-select the run's worktree immediately before sending in case the
-    // user changed selection while its tabs were loading.
+    if (!worktree || !ownsLocalSend(localAccountEpoch)) return false;
     selectExecutionWorktree(state);
     let target: ChatPanelRevealTarget | undefined;
+    let departed = false;
     const revealed = await revealFollowUpChat(
-      () => dispatchFollowUpMessage(message, worktree),
+      () =>
+        dispatchFollowUpMessage(message, worktree, localAccountEpoch, () => {
+          departed = true;
+        }),
       (resolvedTarget) => {
         target = resolvedTarget;
       },
     );
+    if (departed || !ownsLocalSend(localAccountEpoch)) return false;
     if (!revealed) {
       const sentTarget = target;
-      // Recovery opens the accepted send's chat; it must never send it again.
       showError(
         'Follow-up sent, but the chat could not be opened',
         true,
@@ -747,8 +688,6 @@ export function usePipelineExecutionActions(
 
   const pipelineFollowUp = useCallback(
     async (executionId: string): Promise<void> => {
-      // Capture the dialog document before awaiting: the surface that asked
-      // may move or close while the run loads.
       const targetDocument = dialogDocument();
       const showError = beginAction(executionId, 'workflow');
       const state = await resolveExecution(executionId, showError);
@@ -798,7 +737,6 @@ export function usePipelineExecutionActions(
       setFollowUpRunning(true);
       setFollowUpError(null);
 
-      // The follow-up runs in the source run's own worktree.
       let cwd = execution.cwd;
       if (execution.project_id && execution.worktree_id) {
         try {
@@ -959,12 +897,6 @@ export interface PipelineExecutionWatcherTarget {
   pipelineId?: string;
 }
 
-/**
- * Active App Advisor watchers for one run. Retains the ref-counted watcher
- * bridge (which also hydrates it) while `target` is set, so a detail works
- * without the Activity panel mounted. Pass `null` to hold no bridge (archived
- * runs have no live watchers).
- */
 export function usePipelineExecutionWatchers(
   target: PipelineExecutionWatcherTarget | null,
 ): AppAdvisorWatcherSummary[] {

@@ -13,12 +13,6 @@ export interface ManifestEntry {
   unavailableReason?: string;
 }
 
-/**
- * Strip `//` and `/* ... *\/` comments from JSONC while preserving string
- * literals and token boundaries (comments become whitespace so adjacent tokens
- * never fuse, e.g. `t/**\/rue` stays invalid). Recognizes both LF and CR line
- * terminators and rejects unterminated block comments.
- */
 function stripJsoncComments(content: string): string {
   let out = '';
   let i = 0;
@@ -212,11 +206,6 @@ function parseYamlKey(raw: string): string {
   return normalizeYamlKey(decodeYamlScalarToken(trimmed));
 }
 
-/**
- * Single-pass recursive-descent parser for YAML flow collections (`[...]` and
- * `{...}`), sharing `MAX_YAML_DEPTH` and `MAX_YAML_NODES` with block parsing
- * so deeply nested or large inline structures execute in O(N) time.
- */
 class FlowYamlParser {
   private pos = 0;
 
@@ -260,7 +249,7 @@ class FlowYamlParser {
 
   private parseArray(depth: number): unknown[] {
     if (depth > MAX_YAML_DEPTH) throw new Error('YAML nesting limit exceeded.');
-    this.pos += 1; // '['
+    this.pos += 1;
     const out: unknown[] = [];
     this.skipWs();
     if (this.text[this.pos] === ']') {
@@ -291,7 +280,7 @@ class FlowYamlParser {
 
   private parseObject(depth: number): Record<string, unknown> {
     if (depth > MAX_YAML_DEPTH) throw new Error('YAML nesting limit exceeded.');
-    this.pos += 1; // '{'
+    this.pos += 1;
     const out: Record<string, unknown> = {};
     this.skipWs();
     if (this.text[this.pos] === '}') {
@@ -355,7 +344,7 @@ class FlowYamlParser {
 
   private parseDoubleQuoted(): string {
     const start = this.pos;
-    this.pos += 1; // opening '"'
+    this.pos += 1;
     let escaped = false;
     while (this.pos < this.text.length) {
       const ch = this.text[this.pos];
@@ -375,7 +364,7 @@ class FlowYamlParser {
   }
 
   private parseSingleQuoted(): string {
-    this.pos += 1; // opening "'"
+    this.pos += 1;
     let out = '';
     while (this.pos < this.text.length) {
       const ch = this.text[this.pos];
@@ -619,7 +608,6 @@ function collectPlainScalarContinuation(
   startNextIndex: number,
   parentIndent: number,
 ): { readonly text: string; readonly next: number } {
-  // Quoted scalars do not continue as plain multiline scalars.
   if (startText.startsWith('"') || startText.startsWith("'")) {
     return { text: startText, next: startNextIndex };
   }
@@ -886,12 +874,6 @@ function parseYamlBlock(
   return { value: out, next: index };
 }
 
-/**
- * Bounded, zero-dependency YAML subset parser for `pnpm-workspace.yaml` and
- * `Taskfile.yml`. Rejects YAML anchors, aliases, and tags before parsing,
- * bounds line count before allocating line entries, and shares depth and node
- * budgets across block and flow forms (including implicit nulls).
- */
 export function parseYaml(content: string): unknown {
   if (/(?:^|[\s,[{])[*&!][^\s]/m.test(content))
     throw new Error('YAML aliases and tags are unsupported.');
@@ -964,11 +946,6 @@ export function parseYaml(content: string): unknown {
   return parsed.value;
 }
 
-/**
- * Bounded linear-time parser for single-line literal string arrays in
- * `Cargo.toml` (e.g. `members = ["crates/*"]`). Avoids nested regex
- * quantifiers on malformed input.
- */
 function parseLiteralTomlStringArray(raw: string): string[] {
   const trimmed = raw.trim();
   if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) {
@@ -1178,9 +1155,7 @@ export async function packageManager(
   if (manifest) {
     try {
       explicit = parseObject(manifest).packageManager;
-    } catch {
-      /* Manifest parsing reports separately. */
-    }
+    } catch {}
   }
   if (typeof explicit === 'string') {
     const manager = explicit.split('@')[0];
@@ -1192,9 +1167,6 @@ export async function packageManager(
       'Unknown package manager; using lockfile precedence.',
     );
   }
-  // Only the lockfile's presence selects the manager, so its contents are
-  // never read: lockfiles routinely exceed the source limit, and dependency
-  // updates must not invalidate script approvals.
   for (const directory of pkg ? ['', pkg] : ['']) {
     for (const [file, manager] of [
       ['pnpm-lock.yaml', 'pnpm'],
@@ -1220,7 +1192,6 @@ export async function packageManager(
 }
 
 const manifestCache = new Map<string, ManifestEntry[]>();
-/** Cache bounded parser results by exact source digest; discovery inputs are always read again. */
 export function parseManifest(
   file: string,
   content: string,

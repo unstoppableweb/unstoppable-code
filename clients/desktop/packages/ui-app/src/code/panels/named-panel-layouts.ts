@@ -1,5 +1,3 @@
-// Named arrangements are local presentation choices. They live separately
-// from autosave and the desktop default used on a worktree's first visit.
 interface LayoutEntry {
   readonly id: string;
   readonly name: string;
@@ -12,7 +10,6 @@ export interface NamedPanelLayouts {
     readonly set: (id: string | null) => void;
   };
   readonly list: () => readonly { id: string; name: string }[];
-  /** The host owns the default template. The ID only distinguishes equal copies. */
   readonly rememberDefault: (id: string) => void;
   readonly matchDefault: (
     matches: (layout: unknown) => boolean,
@@ -43,8 +40,6 @@ export function createNamedPanelLayouts(
   storage: () => Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null,
   worktreeKey?: string,
 ): NamedPanelLayouts {
-  // Desktop shares templates across worktrees. Web already scopes the collection
-  // to a single worktree. A selection is a preference, separate from autosave.
   const selectionKey =
     key + ':selected' + (worktreeKey ? ':' + worktreeKey : '');
   const selection = {
@@ -59,13 +54,9 @@ export function createNamedPanelLayouts(
       try {
         if (id === null) storage()?.removeItem(selectionKey);
         else storage()?.setItem(selectionKey, id);
-      } catch {
-        // A failed preference write must not undo a successful save or switch.
-      }
+      } catch {}
     },
   };
-  // Always re-read before editing so a stale menu cannot replace a newer
-  // collection. Never interpret unreadable or corrupt storage as an empty list.
   function read(): LayoutEntry[] {
     const store = storage();
     if (!store) throw new Error('Layout storage unavailable');
@@ -100,16 +91,13 @@ export function createNamedPanelLayouts(
     rememberDefault(id) {
       try {
         storage()?.setItem(key + ':default', id);
-      } catch {
-        // The host has already saved the template. Matching still works for unique layouts.
-      }
+      } catch {}
     },
     matchDefault(matches) {
       const entries = read();
       const preferred = storage()?.getItem(key + ':default');
       const chosen = entries.find((entry) => entry.id === preferred);
       if (chosen && matches(chosen.layout)) return chosen.id;
-      // Older defaults have no associated ID. Only infer one for a unique match.
       const candidates = entries.filter((entry) => matches(entry.layout));
       return candidates.length === 1 ? candidates[0].id : null;
     },
@@ -131,7 +119,6 @@ export function createNamedPanelLayouts(
       if (!title || !entry) return 'failed';
       if (entry.name === title) return 'saved';
       if (nameTaken(entries, title, id)) return 'duplicate';
-      // Only edit the stored name. The live grid may belong to another layout.
       const next = entries.map((item) =>
         item.id === id ? { ...item, name: title } : item,
       );

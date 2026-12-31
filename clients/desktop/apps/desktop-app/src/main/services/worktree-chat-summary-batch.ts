@@ -7,10 +7,6 @@ export interface WorktreeChatSummaryTarget {
   worktreeLocalId: string;
 }
 
-/** Reuses the sidebar batch's four-worktree I/O bound. The caller supplies
- * authorized pairs. Activity uses the strict default reader; the existing
- * Portal batch supplies its tolerant reader to retain its error semantics.
- */
 export async function listWorktreeChatSummaryBatch(
   targets: readonly WorktreeChatSummaryTarget[],
   read: (

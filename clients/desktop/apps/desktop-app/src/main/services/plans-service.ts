@@ -1,6 +1,5 @@
 import type {
   CreateTrackedPlanRequest,
-  RemoteControlPlanDetail,
   RemoteControlPlanSummary,
   SaveTrackedPlanCommentsRequest,
   ShareTrackedPlanRequest,
@@ -9,10 +8,8 @@ import type {
   TrackedPlanGetRequest,
   TrackedPlanListRequest,
 } from '@canopy/desktop-shared/types';
-import { type RemoteControlPlanGetPayload } from '@canopy/protocol/remote-control/shell';
 import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
-  getTrackedPlan,
   listTrackedPlans,
   saveTrackedPlanComments,
 } from '../lib/plan-persistence';
@@ -23,12 +20,10 @@ import { desktopPlanOperations } from '../canopy-runtime/plan-operations';
 import {
   planToRemoteControlEntity,
   toPlanSummary,
-  toRequestedPlanDetail,
 } from './plan-remote-control-projection';
 
 export { planToRemoteControlEntity };
 
-/** A plan saved before UUID worktree IDs names its worktree by the old id. */
 function withCurrentPlanOwner(plan: TrackedPlanData): TrackedPlanData {
   return {
     ...plan,
@@ -52,30 +47,7 @@ export async function listPlans(
 ): Promise<RemoteControlPlanSummary[]> {
   validateWorktreeIds(request);
   const plans = await listTrackedPlans(request.projectId, request.worktreeId);
-  // The summary's worktree is the row's ID, which the controller keys rows by.
   return plans.map((plan) => toPlanSummary(withCurrentPlanOwner(plan)));
-}
-
-export async function readPlan(
-  request: RemoteControlPlanGetPayload,
-): Promise<RemoteControlPlanDetail | null> {
-  validateWorktreeIds(request);
-  validateId(request.planId, 'planId');
-  if (
-    request.revisionNumber !== undefined &&
-    (!Number.isSafeInteger(request.revisionNumber) ||
-      request.revisionNumber < 1)
-  ) {
-    throw new Error('revisionNumber must be a positive safe integer.');
-  }
-  const plan = await getTrackedPlan(
-    request.projectId,
-    request.worktreeId,
-    request.planId,
-  );
-  return plan
-    ? toRequestedPlanDetail(withCurrentPlanOwner(plan), request.revisionNumber)
-    : null;
 }
 
 export function readTrackedPlanData(
@@ -111,7 +83,6 @@ export async function shareTrackedPlanData(
   return withCurrentTrackedPlanOwner(plan);
 }
 
-/** Stop sharing a tracked plan (CAN-5904); the answered plan has no `share`. */
 export async function unshareTrackedPlanData(
   request: UnshareTrackedPlanRequest,
 ): Promise<TrackedPlanData | null> {

@@ -12,27 +12,10 @@ export interface FilePathMentionTarget {
 }
 
 export interface FilePathMentionIndex {
-  /**
-   * One entry per file, keyed by its display path with `/` separators.
-   * Lookup maps `./`, absolute and Windows backslash spellings onto these keys, so a
-   * large repository does not pay for every spelling up front.
-   */
   aliases: Map<string, FilePathMentionTarget>;
-  /** Backslashes are separators only for a Windows absolute cwd. */
   windowsPaths?: boolean;
-  /**
-   * The cwd as the files' absolute paths spell it, with `/` separators and a
-   * trailing `/`. An absolute mention drops it before lookup.
-   */
   absolutePrefixes?: readonly string[];
-  /** Literal delimiter names, longest first, keyed by their undecorated prefix. */
   delimiterAliasesByPrefix?: Map<string, string[]>;
-  /**
-   * Lengths of exact, path-marker-free aliases grouped by their first
-   * character. This is normally a tiny set (for example `Dockerfile`) and
-   * lets the scanner retain bare top-level filenames without emitting every
-   * prose word as a lookup candidate.
-   */
   bareAliasLengthsByFirstCode: Map<number, Set<number>>;
 }
 
@@ -83,7 +66,6 @@ export function buildFilePathMentionIndex(
       }
       const target: FilePathMentionTarget = {
         absolutePath,
-        // A slice of the indexed path shares its characters.
         displayPath: isTail ? absolutePath.slice(prefixLength) : formatted,
         filename: file.filename,
       };
@@ -129,7 +111,6 @@ export function buildFilePathMentionIndex(
   };
 }
 
-/** How many leading characters (`./` or the cwd) a candidate drops before lookup. */
 function aliasPrefixLength(
   candidate: string,
   index: FilePathMentionIndex,
@@ -201,16 +182,16 @@ function isCandidateCharacter(code: number): boolean {
     (code >= 48 && code <= 57) ||
     (code >= 65 && code <= 90) ||
     (code >= 97 && code <= 122) ||
-    code === 35 || // # (indexed literal filename or location)
-    code === 58 || // : (indexed literal filename or location)
-    code === 43 || // +
-    code === 45 || // -
-    code === 46 || // .
-    code === 47 || // /
-    code === 64 || // @
-    code === 92 || // \
-    code === 95 || // _
-    code === 126 // ~
+    code === 35 ||
+    code === 58 ||
+    code === 43 ||
+    code === 45 ||
+    code === 46 ||
+    code === 47 ||
+    code === 64 ||
+    code === 92 ||
+    code === 95 ||
+    code === 126
   );
 }
 
@@ -218,12 +199,6 @@ function isAsciiLetter(code: number): boolean {
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 }
 
-/**
- * Walk path-like tokens linearly instead of running one large backtracking
- * regular expression over every historical text block. Alias lookup remains
- * the source of truth, so prose, URLs, and path-looking text that is not in the
- * current file inventory stays untouched.
- */
 function findNextCandidate(
   text: string,
   fromIndex: number,
@@ -301,14 +276,11 @@ export function splitTextByFilePathMentions(
     (candidateRange = findNextCandidate(text, searchIndex, index)) !== null
   ) {
     const spelled = text.slice(candidateRange.start, candidateRange.end);
-    // Windows separator normalization keeps offsets; POSIX backslashes
-    // remain literal inventory characters.
     const skipped = aliasPrefixLength(spelled, index);
     const candidate = toSlashes(
       skipped > 0 ? spelled.slice(skipped) : spelled,
       index.windowsPaths,
     );
-    // Exact inventory names win over suffix syntax, including literal : and #.
     const delimiter = firstLocationDelimiter(candidate);
     const prefix = delimiter > 0 ? candidate.slice(0, delimiter) : candidate;
     const literalAlias = index.delimiterAliasesByPrefix
@@ -332,8 +304,6 @@ export function splitTextByFilePathMentions(
       });
     }
     const pathEnd = candidateRange.start + skipped + resolved.text.length;
-    // Bound the slice to this token plus boundary lookahead. Never copy or
-    // parse the entire remaining transcript for each resolved mention.
     const suffix = matchLeadingLineSuffix(
       text.slice(pathEnd, candidateRange.end + 2),
     );

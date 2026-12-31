@@ -4,7 +4,6 @@ import type { ProjectDeletionPendingRecovery } from '@canopy/protocol/remote-con
 import { archiveRecoveryStore } from './archive-recovery-refs';
 import { qualifyArchiveRecoveryRefDeletion } from './archived-container-git';
 
-/** Read-only qualification. Unknown ownership is not an unresumable resolution. */
 export async function describePendingArchiveRecoveries(
   workspaceId: string,
 ): Promise<ProjectDeletionPendingRecovery[]> {

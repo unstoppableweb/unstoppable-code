@@ -25,38 +25,15 @@ interface JobDetailPanelProps {
   allJobIds: string[];
   onChange: (jobId: string, patch: Partial<Job>) => void;
   onRenameJob: (oldId: string, newId: string) => void;
-  /**
-   * Removes the job and the dependencies on it. An unsaved edit like any
-   * other, so Undo brings it back.
-   */
   onRemove?: (jobId: string) => void;
   onClose: () => void;
-  /**
-   * Draws its own header; off when a host frames it, as the Designer's
-   * details panel does (CAN-7836).
-   */
   framed?: boolean;
-  /** Only the retries and iterations fields, for a step's Settings tab. */
   section?: 'retries';
   readonly?: boolean;
-  /**
-   * Set in the Designer (CAN-4224 phase 08): what it holds back on the job's
-   * dependencies. Its ID, outputs and Remove job stay out of reach there,
-   * since workflows that run this one read them by name. Absent elsewhere,
-   * where every field edits freely.
-   */
   structure?: WorkflowJobStructure;
-  /**
-   * Keeps the condition read-only and says why. The Designer sets it on a
-   * split's path, whose condition is the split's route guard.
-   */
   conditionLockedReason?: string;
 }
 
-/**
- * A job's `if` as the field's text. YAML can hold a boolean or a number
- * there (`if: true`), which the field shows as written.
- */
 function conditionText(value: unknown): string {
   if (typeof value === 'string') return value;
   return typeof value === 'boolean' || typeof value === 'number'
@@ -84,7 +61,6 @@ export function JobDetailPanel({
   conditionLockedReason,
   framed = true,
 }: JobDetailPanelProps): JSX.Element {
-  // A path's condition is its route guard, wherever the split is drawn.
   const conditionLock =
     conditionLockedReason ??
     (structure?.splitPath
@@ -104,7 +80,6 @@ export function JobDetailPanel({
   );
   const [jobIdError, setJobIdError] = useState<string | null>(null);
 
-  // Sync local state when the selected job changes externally
   const prevJobIdRef = useRef(jobId);
   if (prevJobIdRef.current !== jobId) {
     prevJobIdRef.current = jobId;
@@ -123,9 +98,6 @@ export function JobDetailPanel({
     setJobIdError(null);
   }
 
-  // The same when the job changes under the panel, from the assistant or a
-  // replaced draft: a field the person hasn't edited follows it, so leaving
-  // that field can't write the old value back.
   const fromJob = {
     name: job.name ?? '',
     condition: conditionText(job.if),
@@ -187,11 +159,8 @@ export function JobDetailPanel({
   }
 
   function handleNameBlur(): void {
-    // Untouched, it writes nothing, even where trimming would change it.
     if (localName === syncedRef.current.name) return;
     const trimmed: string = localName.trim();
-    // The field then holds what the job does, so it reads as untouched and
-    // follows the next change made under the panel.
     setLocalName(trimmed);
     if (trimmed !== (job.name ?? '')) {
       onChange(jobId, { name: trimmed || undefined });
@@ -295,12 +264,10 @@ export function JobDetailPanel({
 
   const retriesFields = (
     <>
-      {/* Max Retries */}
       <FormField label="Max retries">
         <TextField
           type="number"
           value={localMaxRetries}
-          // Applies on blur: a save from a shortcut applies it first.
           data-commit-on-blur={
             localMaxRetries !== fromJob.retries ? 'dirty' : ''
           }
@@ -317,7 +284,6 @@ export function JobDetailPanel({
         <TextField
           type="number"
           value={localMaxIterations}
-          // Applies on blur: a save from a shortcut applies it first.
           data-commit-on-blur={
             localMaxIterations !== fromJob.iterations ? 'dirty' : ''
           }
@@ -331,8 +297,6 @@ export function JobDetailPanel({
       </FormField>
     </>
   );
-  // Only the job's retries and iterations, which a step's Settings shows
-  // for the job that owns it (CAN-7836).
   if (section === 'retries') return retriesFields;
 
   return (
@@ -341,7 +305,6 @@ export function JobDetailPanel({
       title="Job settings"
       onClose={onClose}
     >
-      {/* Job ID */}
       <FormField
         label="Job ID"
         error={jobIdError ?? undefined}
@@ -361,7 +324,6 @@ export function JobDetailPanel({
         />
       </FormField>
 
-      {/* Display Name */}
       <FormField label="Display name" hint="Optional friendly name">
         <TextField
           value={localName}
@@ -375,7 +337,6 @@ export function JobDetailPanel({
         />
       </FormField>
 
-      {/* Dependencies (needs) */}
       {otherJobIds.length > 0 && (
         <FormField
           label="Dependencies"
@@ -406,7 +367,6 @@ export function JobDetailPanel({
                 }
                 label={
                   <>
-                    {/* Job IDs are authored: never recorded. */}
                     <span className={REPLAY_BLOCK_CLASS}>{otherId}</span>
                   </>
                 }
@@ -416,7 +376,6 @@ export function JobDetailPanel({
         </FormField>
       )}
 
-      {/* Condition (if) */}
       <FormField
         label="Condition"
         hint={conditionLock ?? 'Expression that must be truthy to run'}
@@ -433,7 +392,6 @@ export function JobDetailPanel({
         />
       </FormField>
 
-      {/* Environment Variables */}
       <FormField label="Environment variables">
         <KeyValueEditor
           value={job.env ?? {}}
@@ -446,7 +404,6 @@ export function JobDetailPanel({
         />
       </FormField>
 
-      {/* Outputs */}
       <FormField
         label="Outputs"
         hint={
@@ -470,7 +427,6 @@ export function JobDetailPanel({
         />
       </FormField>
 
-      {/* Timeout */}
       <FormField label="Timeout (minutes)">
         <TextField
           type="number"
@@ -488,7 +444,6 @@ export function JobDetailPanel({
 
       {retriesFields}
 
-      {/* Continue on Error */}
       <FormField label="Continue on error">
         <ToggleField
           checked={job.continue_on_error === true}
@@ -498,7 +453,6 @@ export function JobDetailPanel({
         />
       </FormField>
 
-      {/* Summary */}
       <Surface variant="section" boundary="top">
         <div className="flex items-center justify-between gap-2 pt-2">
           <p className="text-xs fg-secondary">

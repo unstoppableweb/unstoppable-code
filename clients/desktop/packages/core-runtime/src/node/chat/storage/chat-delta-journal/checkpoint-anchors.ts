@@ -1,10 +1,3 @@
-/**
- * Checkpoint-local durable copies of active sidecar anchors.
- *
- * These captures belong to the checkpoint protocol, not to format-3 effects:
- * they let a rewrite resume after `ChatTranscriptLog.replace` has removed the
- * old sidecar but before its mutable suffix has been written.
- */
 import { createHash } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import {
@@ -17,7 +10,6 @@ import type {
   DeltaJournalTranscriptEffect,
 } from './format';
 
-/** A capture names its record by revision span, in either journal version. */
 type CapturedRecord = Pick<
   DeltaJournalCommitRecord,
   'fromRevision' | 'toRevision'
@@ -124,11 +116,6 @@ export function encodeCheckpointAnchorCapture(
   };
 }
 
-/**
- * Read a capture if a checkpoint already made one durable. Missing is safe:
- * the checkpoint writes the capture before the rewrite, so the sidecar is
- * still authoritative when no capture exists yet.
- */
 export async function readCheckpointAnchorCapture(
   workDirectory: string,
   identity: CheckpointAnchorCaptureIdentity,

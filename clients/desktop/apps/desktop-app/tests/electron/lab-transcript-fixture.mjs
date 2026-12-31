@@ -16,7 +16,6 @@ export const LAB_TRANSCRIPT_FROZEN_TIMESTAMP = Date.parse(
 export const LAB_TRANSCRIPT_CREATED_AT = new Date(
   LAB_TRANSCRIPT_FROZEN_TIMESTAMP,
 ).toISOString();
-// Card rows use the production card message id, `delegated-agent-<delegationId>`.
 export const LAB_TRANSCRIPT_LEGACY_CARD_MESSAGE_ID =
   'delegated-agent-lab-transcript-legacy-delegation';
 export const LAB_TRANSCRIPT_STREAM_CARD_MESSAGE_ID =
@@ -45,7 +44,6 @@ export const LAB_TRANSCRIPT_OLDEST_LEGACY_SENTINEL =
 export const LAB_TRANSCRIPT_OLDEST_STREAM_SENTINEL =
   'LAB_TRANSCRIPT_OLDEST_STREAM_CARD_SENTINEL';
 
-// This is pinned by tests/performance/lab-transcript-fixture.test.mjs.
 export const LAB_TRANSCRIPT_FIXTURE_DIGEST =
   'b9fd1fa13d2167557dfc291310e73126ad92fc3af587e1298765598722b8429f';
 
@@ -235,8 +233,6 @@ function textBytesPerRow() {
   for (let index = 0; index < LAB_TRANSCRIPT_MESSAGE_COUNT; index += 1)
     emptyRowBytes += Buffer.byteLength(JSON.stringify(baseRow(index)), 'utf8');
 
-  // The canonical digest covers a JSON array. Include its brackets and commas
-  // in the sizing budget; committed JSONL bytes are measured after migration.
   const punctuationBytes = LAB_TRANSCRIPT_MESSAGE_COUNT + 1;
   const remaining = LAB_TRANSCRIPT_BYTES - emptyRowBytes - punctuationBytes;
   const textRows = LAB_TRANSCRIPT_MESSAGE_COUNT - 6;
@@ -261,49 +257,6 @@ export function* iterateLabTranscriptRows() {
     yield textRow(index, budget.rowTextBytes + extra, role);
     textOrdinal += 1;
   }
-}
-
-function canonicalTranscriptMeasurement() {
-  const hash = createHash('sha256');
-  hash.update('[');
-  let first = true;
-  let messageCount = 0;
-  let canonicalSeedBytes = 2;
-  let transcriptBytes = 0;
-  let legacyCardCount = 0;
-  let streamCardCount = 0;
-
-  for (const row of iterateLabTranscriptRows()) {
-    if (!first) {
-      hash.update(',');
-      canonicalSeedBytes += 1;
-    }
-    const serialized = JSON.stringify(row);
-    hash.update(serialized);
-    const rowBytes = Buffer.byteLength(serialized, 'utf8');
-    canonicalSeedBytes += rowBytes;
-    transcriptBytes += rowBytes + 1;
-    first = false;
-    messageCount += 1;
-    for (const block of row.blocks) {
-      if (block.type !== 'delegated_agent_call') continue;
-      if (block.transcriptStore === 'chat-log-v1') legacyCardCount += 1;
-      if (block.transcriptStore === 'chat-stream-v2') streamCardCount += 1;
-    }
-  }
-  hash.update(']');
-
-  return {
-    fixtureDigest: hash.digest('hex'),
-    messageCount,
-    transcriptBytes,
-    canonicalSeedBytes,
-    cardMix: { legacy: legacyCardCount, stream: streamCardCount },
-  };
-}
-
-export function measureLabTranscriptSeed() {
-  return canonicalTranscriptMeasurement();
 }
 
 async function loadChatStorageV2Runtime() {
@@ -338,12 +291,6 @@ async function writeChatHistoryMeta(workspaceDir, chatId, title, messageCount) {
   );
 }
 
-/**
- * Seed a frozen 80k-row Cowork Work Entry transcript before the timed launch.
- * The bulk rows are migrated directly through ChatStorageV2; the Electron
- * process later adds the stream descriptor and child rows through its normal
- * production ChatStateService methods.
- */
 export async function seedLabTranscript(userDataDir) {
   if (typeof userDataDir !== 'string' || userDataDir.trim() === '')
     throw new TypeError('seedLabTranscript requires a userDataDir');
@@ -413,53 +360,57 @@ export async function seedLabTranscript(userDataDir) {
   };
   let indexes;
   try {
-    await storage.migrate(async () => ({
-      revision: 1,
-      index: {
-        activeTabId: LAB_TRANSCRIPT_CHAT_ID,
-        runtimeByChatId: {},
-      },
-      recovery: {
-        receipts: [],
-        mutationIds: [],
-        removedTabIds: [],
-        removedArchiveEntryIds: [],
-        removedMessageIds: [],
-      },
-      chats: (async function* () {
-        yield {
-          metadata: {
-            id: LAB_TRANSCRIPT_CHAT_ID,
-            title: '80k-row lab transcript',
-            description: 'Deterministic 80k-row transcript fixture',
-            createdAt: LAB_TRANSCRIPT_CREATED_AT,
-            providerType: 'claude',
-            model: 'claude-sonnet-4-6',
-          },
-          messages: rows(),
-        };
-        yield {
-          metadata: {
-            id: LAB_TRANSCRIPT_LEAN_ID,
-            title: 'Lean sibling chat',
-            description: 'Small sibling for foreground visibility checks',
-            createdAt: LAB_TRANSCRIPT_CREATED_AT,
-            providerType: 'claude',
-            model: 'claude-sonnet-4-6',
-          },
-          messages: (async function* () {
-            yield {
-              id: 'lab-transcript-lean-message',
-              role: 'assistant',
-              timestamp: LAB_TRANSCRIPT_FROZEN_TIMESTAMP,
-              blocks: [
-                { type: 'text', text: 'Lean sibling remains available.' },
-              ],
-            };
-          })(),
-        };
-      })(),
-    }));
+    await storage.migrate(
+      async () => ({
+        revision: 1,
+        index: {
+          activeTabId: LAB_TRANSCRIPT_CHAT_ID,
+          runtimeByChatId: {},
+        },
+        recovery: {
+          receipts: [],
+          mutationIds: [],
+          removedTabIds: [],
+          removedArchiveEntryIds: [],
+          removedMessageIds: [],
+        },
+        chats: (async function* () {
+          yield {
+            metadata: {
+              id: LAB_TRANSCRIPT_CHAT_ID,
+              title: '80k-row lab transcript',
+              description: 'Deterministic 80k-row transcript fixture',
+              createdAt: LAB_TRANSCRIPT_CREATED_AT,
+              providerType: 'claude',
+              model: 'claude-sonnet-4-6',
+            },
+            messages: rows(),
+          };
+          yield {
+            metadata: {
+              id: LAB_TRANSCRIPT_LEAN_ID,
+              title: 'Lean sibling chat',
+              description: 'Small sibling for foreground visibility checks',
+              createdAt: LAB_TRANSCRIPT_CREATED_AT,
+              providerType: 'claude',
+              model: 'claude-sonnet-4-6',
+            },
+            messages: (async function* () {
+              yield {
+                id: 'lab-transcript-lean-message',
+                role: 'assistant',
+                timestamp: LAB_TRANSCRIPT_FROZEN_TIMESTAMP,
+                blocks: [
+                  { type: 'text', text: 'Lean sibling remains available.' },
+                ],
+              };
+            })(),
+          };
+        })(),
+      }),
+      undefined,
+      { writerPrincipal: 'daemon' },
+    );
     await writeChatHistoryMeta(
       workspaceDir,
       LAB_TRANSCRIPT_CHAT_ID,
@@ -474,9 +425,6 @@ export async function seedLabTranscript(userDataDir) {
     );
     indexes = await storage.indexes();
   } finally {
-    // The seed takes the scope's cross-process writer lock, which this harness
-    // process would hold until it exits; hand it back so main can write the
-    // scope after launch.
     await releaseChatScopeWriterLock(storage.directory);
   }
 

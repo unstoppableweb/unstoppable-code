@@ -6,15 +6,8 @@ import type {
 const LAB_TRANSCRIPT =
   'The upload test fails about one run in five, mostly on CI. Can you check the mock server timing and make the wait deterministic?';
 
-/** Milliseconds between the stand-in speaker's words. */
 const WORD_INTERVAL_MS = 380;
 
-/**
- * Stand-in dictation for the composer lab, where the app's microphone helper
- * is not available. It speaks through the same provider seam the real one
- * does, so the composer's own dictation code handles the take: words arrive
- * as a growing interim transcript, stop commits it, and cancel drops it.
- */
 export class ScriptedVoiceProvider implements VoiceTranscriptionProvider {
   readonly name = 'composer-lab';
   private handlers: VoiceProviderHandlers | null = null;

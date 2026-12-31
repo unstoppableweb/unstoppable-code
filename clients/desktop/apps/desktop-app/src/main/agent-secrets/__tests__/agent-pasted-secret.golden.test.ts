@@ -8,6 +8,18 @@ import { IPC_REMOTE_DISPOSITIONS } from '@canopy/desktop-shared/remote-control/c
 jest.mock('../feature-gate', () => ({
   isRunWithSecretsSupported: jest.fn(() => true),
 }));
+const mockGetState = jest.fn<
+  Promise<{ tabsFile: { tabs: { id: string }[] } }>,
+  [{ projectId: string; worktreeId: string }]
+>();
+jest.mock('../../ipc/chat-state', () => ({
+  getChatStateCommandPort: (): null => null,
+}));
+jest.mock('../../canopy-runtime/desktop-runtime', () => ({
+  getActiveDesktopRuntimeIfAccepting: (): object => ({
+    daemonChatStatePort: { getState: mockGetState },
+  }),
+}));
 
 import {
   ChatSecretStore,
@@ -19,13 +31,6 @@ import { storePastedSecret } from '../pasted-secrets';
 import { listChatSecrets } from '../secrets-chip';
 import { desktopExecutionSecretReader } from '../../execution-secrets/reader';
 import { IPC_PRIVATE_CHANNELS } from '../../ipc/channel-policy';
-
-/*
- * The composer paste guard's store (agent secret requests U6b): "Send as
- * secret" keeps a pasted value as the chat's secret, encrypted like any
- * other, readable only through an execution-secret grant, never echoed, and
- * only over a private channel kept off remote control.
- */
 
 const CANARY = 'sk_live_canary51Hq8RkLmZx2TfV';
 const scope: ChatSecretScope = {
@@ -57,9 +62,17 @@ function everything(): string {
 }
 
 let chats: ChatSecretStore;
+const REFUSED = { ok: false, error: "Couldn't keep the secret. Try again." };
+const openChats = (
+  ...ids: string[]
+): { tabsFile: { tabs: { id: string }[] } } => ({
+  tabsFile: { tabs: ids.map((id) => ({ id })) },
+});
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockGetState.mockReset();
+  mockGetState.mockResolvedValue(openChats('chat-0', scope.chatId));
   dir = mkdtempSync(
     join(process.env.TMPDIR ?? tmpdir(), 'agent-pasted-secret-'),
   );
@@ -84,6 +97,10 @@ describe('the paste guard store', () => {
       value: CANARY,
     });
     expect(response).toEqual({ ok: true });
+    expect(mockGetState.mock.calls).toEqual([
+      [{ projectId: 'project-1', worktreeId: 'worktree-1' }],
+      [{ projectId: 'project-1', worktreeId: 'worktree-1' }],
+    ]);
     expect(JSON.stringify(response)).not.toContain(CANARY);
     const grants = new ExecutionSecretGrants({
       reader: desktopExecutionSecretReader,
@@ -113,9 +130,50 @@ describe('the paste guard store', () => {
   it('refuses bad values', async () => {
     expect(
       await storePastedSecret({ ...scope, name: 'X_KEY', value: '   ' }),
-    ).toEqual({ ok: false, error: "Couldn't keep the secret. Try again." });
+    ).toEqual(REFUSED);
     expect(await chats.listNames(scope)).toEqual([]);
   });
+
+  it('saves nothing for a chat that is closed, or when the open chats cannot be read', async () => {
+    const put = jest.spyOn(chats, 'put');
+    const paste = { ...scope, name: 'STRIPE_SECRET_KEY', value: CANARY };
+    mockGetState.mockResolvedValueOnce(openChats('chat-0'));
+    expect(await storePastedSecret(paste)).toEqual(REFUSED);
+    mockGetState.mockRejectedValueOnce(new Error('unreachable'));
+    expect(await storePastedSecret(paste)).toEqual(REFUSED);
+    expect(put).not.toHaveBeenCalled();
+    expect(await chats.listNames(scope)).toEqual([]);
+  });
+
+  it.each(['closes', 'cannot be read'])(
+    'takes back only the pasted value when the chat %s during the save',
+    async (change) => {
+      const earlier = 'sk_live_earlier51Hq8RkLmZx2TfV';
+      await chats.put(scope, { STRIPE_SECRET_KEY: earlier, OTHER_KEY: 'kept' });
+      mockGetState.mockResolvedValueOnce(openChats(scope.chatId));
+      if (change === 'closes')
+        mockGetState.mockResolvedValueOnce(openChats('chat-0'));
+      else mockGetState.mockRejectedValueOnce(new Error('unreachable'));
+      expect(
+        await storePastedSecret({
+          ...scope,
+          name: 'STRIPE_SECRET_KEY',
+          value: CANARY,
+        }),
+      ).toEqual(REFUSED);
+      expect(mockGetState).toHaveBeenCalledTimes(2);
+      expect(await chats.listNames(scope)).toEqual([
+        'OTHER_KEY',
+        'STRIPE_SECRET_KEY',
+      ]);
+      expect(
+        await chats.holdsEncrypted(scope, [
+          { name: 'STRIPE_SECRET_KEY', value: earlier },
+          { name: 'OTHER_KEY', value: 'kept' },
+        ]),
+      ).toBe(true);
+    },
+  );
 
   it('keeps the channel private and away from remote control', () => {
     expect(IPC_CHANNELS.agentSecretsStorePasted).toBe(

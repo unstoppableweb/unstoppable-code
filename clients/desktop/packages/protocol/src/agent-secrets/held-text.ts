@@ -1,19 +1,8 @@
-/**
- * A piece at least this long, of which no more than 1/COPY_RATIO is still
- * held, is replaced by a copy of the part held. The text a redactor keeps
- * alive then stays within COPY_RATIO times what it holds, or a piece of
- * this length, while ordinary chunks are never copied.
- */
 const COPY_FROM_LENGTH = 64 * 1024;
 const COPY_RATIO = 16;
 
-/** How many code units to rebuild a copy from at a time. */
 const COPY_BATCH = 4096;
 
-/**
- * A copy of `text` from `from`, built from its code units so that it shares
- * no storage with `text`.
- */
 function copyString(text: string, from: number): string {
   let copy = '';
   const codes: number[] = [];
@@ -28,32 +17,17 @@ function copyString(text: string, from: number): string {
   return copy;
 }
 
-/**
- * The text a streaming redactor has taken in but not yet released, kept as
- * the chunks it arrived in. Positions are stream offsets: every code unit
- * ever appended counts, released or not.
- *
- * A redactor holds back a carry as long as its longest form, which for a
- * key can run to thousands of code units, and releases about one chunk's
- * worth on each push. Kept as one string, every push would copy the whole
- * carry to drop that prefix; kept as chunks, releasing a prefix only moves
- * past the chunks it covers.
- */
 export class HeldText {
   private pieces: string[] = [];
-  /** Where each piece starts in the stream. */
   private pieceStarts: number[] = [];
-  /** The first piece holding unreleased text. */
   private head = 0;
   private releasedTo = 0;
   private appendedTo = 0;
 
-  /** Where the held text starts: everything before it was released. */
   get start(): number {
     return this.releasedTo;
   }
 
-  /** Where the held text ends: everything appended so far. */
   get end(): number {
     return this.appendedTo;
   }
@@ -65,7 +39,6 @@ export class HeldText {
     this.appendedTo += chunk.length;
   }
 
-  /** The held text from `from` to `to`; both lie in the held span. */
   slice(from: number, to: number): string {
     let output = '';
     let at = from;
@@ -82,7 +55,6 @@ export class HeldText {
     return output;
   }
 
-  /** The code unit at `position`, which lies in the held span. */
   charCodeAt(position: number): number {
     const index = this.locate(position);
     return (this.pieces[index] ?? '').charCodeAt(
@@ -90,7 +62,6 @@ export class HeldText {
     );
   }
 
-  /** Releases the held text before `position`. */
   release(position: number): void {
     this.releasedTo = position;
     const { pieces, pieceStarts } = this;
@@ -99,7 +70,6 @@ export class HeldText {
       (pieceStarts[this.head] ?? 0) + (pieces[this.head]?.length ?? 0) <=
         position
     ) {
-      // Released text may hold a secret: keep no reference to it.
       pieces[this.head] = '';
       this.head += 1;
     }
@@ -109,9 +79,6 @@ export class HeldText {
       this.head = 0;
       return;
     }
-    // A slice of a string can keep the whole string alive, so when only a
-    // small part of a large piece is still held, hold a copy of that part
-    // and let the rest of the piece go.
     const piece = pieces[this.head] ?? '';
     const offset = position - (pieceStarts[this.head] ?? position);
     if (
@@ -121,8 +88,6 @@ export class HeldText {
       pieces[this.head] = copyString(piece, offset);
       pieceStarts[this.head] = position;
     }
-    // Drop released slots once they make up most of the arrays, so the
-    // arrays stay proportional to the held text.
     if (this.head > 64 && this.head * 2 > pieces.length) {
       this.pieces = pieces.slice(this.head);
       this.pieceStarts = pieceStarts.slice(this.head);
@@ -130,7 +95,6 @@ export class HeldText {
     }
   }
 
-  /** Releases everything held. */
   clear(): void {
     this.pieces = [];
     this.pieceStarts = [];
@@ -138,7 +102,6 @@ export class HeldText {
     this.releasedTo = this.appendedTo;
   }
 
-  /** The index of the piece holding `position`. */
   private locate(position: number): number {
     const { pieceStarts } = this;
     let low = this.head;

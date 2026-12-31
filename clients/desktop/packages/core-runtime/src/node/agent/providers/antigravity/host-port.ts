@@ -1,7 +1,3 @@
-/*
- * What the Antigravity provider runtime asks of the host process
- * (CAN-9909, Lane 3 PR 6).
- */
 import type { ChatTabPluginSelections } from '@canopy/protocol/plugins/selections';
 import type { SessionResumeFailure } from '@canopy/protocol/session-recovery';
 

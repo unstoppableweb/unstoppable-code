@@ -63,7 +63,6 @@ interface ShareCollectionModalProps {
   collection: CollectionConfig;
   onClose: () => void;
   onOpenAccountSettings: () => void;
-  /** A share landed. Sharing always keeps the local collection. */
   onShared: (detail: SharedCollectionDetail) => void;
 }
 
@@ -71,7 +70,6 @@ function plural(count: number, one: string, many: string): string {
   return `${String(count)} ${count === 1 ? one : many}`;
 }
 
-/** The collapsed Includes line: what the collection carries. */
 function collectionIncludesSummary(collection: CollectionConfig): string {
   const parts = [
     ...(collection.skills.length > 0
@@ -84,11 +82,6 @@ function collectionIncludesSummary(collection: CollectionConfig): string {
   return parts.length === 0 ? 'Nothing yet' : parts.join(' · ');
 }
 
-/**
- * The collection's own Includes rows (CAN-8228): its skills, and its plugins
- * with the marketplace each one comes from. Supporting files are in the
- * review above.
- */
 function CollectionIncludes({
   collection,
 }: {
@@ -144,7 +137,6 @@ function CollectionIncludes({
 
 type PreparedPayload = Awaited<ReturnType<typeof buildSharedCollectionPayload>>;
 
-/** Collection payload/package binding around the common share dialog. */
 export function ShareCollectionModal({
   collection,
   onClose,
@@ -160,13 +152,9 @@ export function ShareCollectionModal({
   const [remoteLink, setRemoteLink] = useState<ShareDialogLink | null>(null);
   const [reconciliationRevision, setReconciliationRevision] = useState(0);
   const preparedPayload = useRef<PreparedPayload | null>(null);
-  // The version the prepared payload would publish, compared with the shared
-  // collection's for Changes not published (CAN-8242).
   const [localVersion, setLocalVersion] = useState<string | null>(null);
   const versionRead = useRef(0);
   const pendingShared = useRef<{ detail: SharedCollectionDetail } | null>(null);
-  // The last share this dialog wrote (CAN-10116); `collection.remote` keeps
-  // the link the dialog opened with.
   const writtenLink = useRef<WrittenShareLink | null>(null);
   const openedLink = useOpenedShareLink(collection.remote);
 
@@ -223,8 +211,6 @@ export function ShareCollectionModal({
       analyze: async ({
         dismissedInvocations,
       }): Promise<PipelinePackageAnalysisSummary> => {
-        // Unknown until this prepare succeeds, so a failed one never leaves
-        // an older version in the comparison.
         const read = ++versionRead.current;
         setLocalVersion(null);
         const [skillsResult, marketplacesResult] = await Promise.all([
@@ -338,8 +324,6 @@ export function ShareCollectionModal({
           collection.id,
           openedLink,
         );
-        // Main links the collection to every share it writes, naming its
-        // creator, before it replies.
         const recordWritten = (
           written: SharedCollectionDetail,
         ): SharedCollectionDetail => {

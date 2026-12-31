@@ -27,11 +27,11 @@ import { ibmBobUserAgent } from '@canopy/protocol/model-gateway/ibm-bob';
 import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 import { readBoundedCredentialResponse } from './cloud-key-status';
+import { readDeviceWithLegacyFallback } from './device-gateway-legacy-fallback';
 
 declare const __CANOPY_E2E__: boolean | undefined;
 
 type Candidate = Parameters<ModelGatewayCredentialPort['validate']>[0];
-/** What the target decision reads of the device gateway. */
 type GatewayDeviceRead = Pick<LocalGatewayRead, 'organizationId'> & {
   readonly config?: Pick<
     NonNullable<LocalGatewayRead['config']>,
@@ -50,13 +50,7 @@ interface Target {
   configured: boolean;
 }
 
-/**
- * Today's port, which also lends its target decision (the account policy, a
- * policy it couldn't persist refused, the matched gateway's preset) to the
- * custody's validate, over the device record the custody holds.
- */
 export interface GatewayValidationPort extends ModelGatewayCredentialPort {
-  /** Null outside the policy; throws while the policy is unavailable. */
   resolveTarget(
     input: Candidate,
     readDevice: ReadDevice,
@@ -64,12 +58,9 @@ export interface GatewayValidationPort extends ModelGatewayCredentialPort {
     readonly kind?: AiGatewayKind;
     readonly configured: boolean;
   } | null>;
-  /** Today's egress refusal of a target's normalized URL, before any send. */
   isBlocked(url: string, configured: boolean): Promise<boolean>;
 }
 
-// Setup is open to Personal and organization admins. A member can test
-// only the named gateway (or the default), at its own policy URL.
 function accountTarget(
   account: CloudAccountRecord,
   { organizationId, gatewayId, baseUrl }: Candidate,
@@ -189,22 +180,13 @@ async function probe(
       deadline,
       MODEL_GATEWAY_DISCOVERY_MAX_BYTES,
     );
-    // Discovery accepts an empty catalog. Never return any model or error text.
     JSON.parse(new TextDecoder().decode(body));
     return { valid: true };
   } catch {
-    // Network and parser errors can contain arbitrary portions of the secret.
     return unreachable;
   }
 }
 
-/**
- * CAN-10598 (G-2c): the custody decisions the gateway validate re-points at
- * once the custody is served: its account policy (`authorize`, main's
- * `authorizeModelGatewayCredential`) and its re-probe of a candidate key
- * (`core.integration.modelGateway.credential.probe`), whose typed refusals
- * it throws, and its device record, which replaces main's device file.
- */
 export interface GatewayValidationCustody {
   readonly served: boolean;
   authorize(input: {
@@ -233,27 +215,29 @@ export interface GatewayValidationCustody {
   >;
 }
 
-/** The custody's device record isn't the truth yet: today's port answers. */
 class CustodyNotReady extends Error {}
+
+function heldDevice(
+  read: Awaited<ReturnType<GatewayValidationCustody['readDevice']>>,
+): GatewayDeviceRead {
+  if (read.kind === 'notServed' || read.kind === 'notSeeded')
+    throw new CustodyNotReady();
+  if (read.kind !== 'ok') throw new Error('Gateway device unavailable');
+  return {
+    organizationId: read.organizationId,
+    ...(read.gateway && {
+      config: {
+        baseUrl: read.gateway.baseUrl,
+        ...(read.gatewayKind && { kind: read.gatewayKind }),
+      },
+    }),
+  };
+}
 
 function custodyDevice(
   custody: GatewayValidationCustody,
 ): () => Promise<GatewayDeviceRead> {
-  return async () => {
-    const read = await custody.readDevice();
-    if (read.kind === 'notServed' || read.kind === 'notSeeded')
-      throw new CustodyNotReady();
-    if (read.kind !== 'ok') throw new Error('Gateway device unavailable');
-    return {
-      organizationId: read.organizationId,
-      ...(read.gateway && {
-        config: {
-          baseUrl: read.gateway.baseUrl,
-          ...(read.gatewayKind && { kind: read.gatewayKind }),
-        },
-      }),
-    };
-  };
+  return async () => heldDevice(await custody.readDevice());
 }
 
 const CUSTODY_CODES = MODEL_GATEWAY_CUSTODY_ERROR_CODES;
@@ -282,102 +266,113 @@ function custodyVerdict(result: unknown): GatewayValidationVerdict {
   }
 }
 
-/**
- * The gateway validate over the custody (KB #8225): its policy, then one
- * probe of the candidate, never stored. Until the custody is served, and
- * while it answers `notSeeded` (main's legacy files are still the truth),
- * `legacy`, today's port over the account authority and the device file,
- * answers instead, so nothing changes while the rows are reserved.
- */
 export function createCustodyGatewayValidationPort(
   custody: GatewayValidationCustody,
   legacy: GatewayValidationPort,
 ): ModelGatewayCredentialPort {
+  type Options = Parameters<ModelGatewayCredentialPort['validate']>[1];
+  async function validate(
+    input: Candidate,
+    options: Options,
+    retried: boolean,
+  ): Promise<CredentialProbeOutcome> {
+    const { signal } = options;
+    signal.throwIfAborted();
+    if (!custody.served) return legacy.validate(input, options);
+    const notReady = async (): Promise<CredentialProbeOutcome> => {
+      const outcome = await legacy.validate(input, options);
+      return outcome.kind === 'outside-account-policy' && !retried
+        ? validate(input, options, true)
+        : outcome;
+    };
+    const endpoint = normalizeModelGatewayBaseUrl(input.baseUrl);
+    let matched: Awaited<ReturnType<GatewayValidationPort['resolveTarget']>>;
+    try {
+      matched = await legacy.resolveTarget(input, custodyDevice(custody));
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof CustodyNotReady) return notReady();
+      return policyUnavailable();
+    }
+    signal.throwIfAborted();
+    if (!matched) return outsidePolicy();
+    const sendable = !/[^\x20-\x7e]/.test(input.secret.trim());
+    if (endpoint !== null && sendable && input.secret.trim()) {
+      const blocked = await legacy
+        .isBlocked(endpoint, matched.configured)
+        .catch(() => true);
+      signal.throwIfAborted();
+      if (blocked) return { kind: 'verdict', verdict: unreachable };
+    }
+    const target = {
+      organizationId: input.organizationId,
+      baseUrl: input.baseUrl,
+      ...(input.gatewayId !== undefined && { gatewayId: input.gatewayId }),
+    };
+    const decided = await custody
+      .authorize(target)
+      .catch(() => ({ kind: 'storageUnavailable' }));
+    signal.throwIfAborted();
+    if (decided.kind === 'notServed' || decided.kind === 'notSeeded')
+      return notReady();
+    if (decided.kind === 'outsideAccountPolicy') return outsidePolicy();
+    if (decided.kind !== 'authorized') return policyUnavailable();
+    let result: unknown;
+    try {
+      result = await custody.probe(
+        {
+          ...target,
+          apiKey: sendable ? input.secret : '',
+          ...(matched.kind !== undefined && { kind: matched.kind }),
+        },
+        signal,
+      );
+    } catch (error) {
+      signal.throwIfAborted();
+      const code =
+        error instanceof CanopyOperationError ? error.payload.code : undefined;
+      if (code === CUSTODY_CODES.notServed || code === CUSTODY_CODES.notSeeded)
+        return notReady();
+      if (code === MODEL_GATEWAY_OUTSIDE_ACCOUNT_POLICY_CODE)
+        return outsidePolicy();
+      if (code === CUSTODY_CODES.storageUnavailable) return policyUnavailable();
+      return { kind: 'verdict', verdict: unreachable };
+    }
+    signal.throwIfAborted();
+    return { kind: 'verdict', verdict: custodyVerdict(result) };
+  }
   return {
-    async validate(input, options): Promise<CredentialProbeOutcome> {
-      const { signal } = options;
-      signal.throwIfAborted();
-      if (!custody.served) return legacy.validate(input, options);
-      // A URL a second normalization changes (repeated `/v1`, q-4): the
-      // custody's policy check normalizes it twice and its probe once, so
-      // they'd name different URLs. Today's port, normalizing once for both,
-      // answers it as it always has.
-      const once = normalizeModelGatewayBaseUrl(input.baseUrl);
-      if (once !== null && normalizeModelGatewayBaseUrl(once) !== once)
-        return legacy.validate(input, options);
-      // Today's target decision first, over the custody's device record: a
-      // policy the account couldn't persist refuses before any send, and the
-      // matched gateway's preset, a switched-off device gateway's included,
-      // is the probe's kind.
-      let matched: Awaited<ReturnType<GatewayValidationPort['resolveTarget']>>;
-      try {
-        matched = await legacy.resolveTarget(input, custodyDevice(custody));
-      } catch (error) {
-        signal.throwIfAborted();
-        if (error instanceof CustodyNotReady)
-          return legacy.validate(input, options);
-        return policyUnavailable();
-      }
-      signal.throwIfAborted();
-      if (!matched) return outsidePolicy();
-      // A key no header can carry is never handed to the probe: as a blank
-      // candidate it reads `invalid`, as today's port answers it.
-      const sendable = !/[^\x20-\x7e]/.test(input.secret.trim());
-      // Today's egress refusal, in today's order (after `invalid`): the
-      // custody probe allows any configured device host, where a local-only
-      // build refuses one outside its allow list before any send.
-      if (once !== null && sendable && input.secret.trim()) {
-        const blocked = await legacy
-          .isBlocked(once, matched.configured)
-          .catch(() => true);
-        signal.throwIfAborted();
-        if (blocked) return { kind: 'verdict', verdict: unreachable };
-      }
-      const target = {
-        organizationId: input.organizationId,
-        baseUrl: input.baseUrl,
-        ...(input.gatewayId !== undefined && { gatewayId: input.gatewayId }),
-      };
-      const decided = await custody
-        .authorize(target)
-        .catch(() => ({ kind: 'storageUnavailable' }));
-      signal.throwIfAborted();
-      if (decided.kind === 'notServed' || decided.kind === 'notSeeded')
-        return legacy.validate(input, options);
-      if (decided.kind === 'outsideAccountPolicy') return outsidePolicy();
-      if (decided.kind !== 'authorized') return policyUnavailable();
-      let result: unknown;
-      try {
-        result = await custody.probe(
-          {
-            ...target,
-            apiKey: sendable ? input.secret : '',
-            ...(matched.kind !== undefined && { kind: matched.kind }),
-          },
-          signal,
-        );
-      } catch (error) {
-        signal.throwIfAborted();
-        const code =
-          error instanceof CanopyOperationError
-            ? error.payload.code
-            : undefined;
-        if (
-          code === CUSTODY_CODES.notServed ||
-          code === CUSTODY_CODES.notSeeded
-        )
-          return legacy.validate(input, options);
-        if (code === MODEL_GATEWAY_OUTSIDE_ACCOUNT_POLICY_CODE)
-          return outsidePolicy();
-        if (code === CUSTODY_CODES.storageUnavailable)
-          return policyUnavailable();
-        // Fixed text only, as today's port: never the probe's own error.
-        return { kind: 'verdict', verdict: unreachable };
-      }
-      signal.throwIfAborted();
-      return { kind: 'verdict', verdict: custodyVerdict(result) };
-    },
+    validate: (input, options) => validate(input, options, false),
   };
+}
+
+export function createDaemonGatewayValidationPort(
+  host: Omit<GatewayValidationHost, 'readDevice'> & {
+    readDeviceFile(): Promise<LocalGatewayRead | null>;
+    readonly custody?: GatewayValidationCustody;
+  },
+  provisionalDeviceOrganizationId?: string,
+): ModelGatewayCredentialPort {
+  const { custody } = host;
+  const readDevice: ReadDevice = custody
+    ? async () => {
+        const read = await readDeviceWithLegacyFallback(
+          () => custody.readDevice(),
+          () => host.readDeviceFile(),
+        );
+        return read.source === 'file' ? read.file : heldDevice(read.held);
+      }
+    : () => host.readDeviceFile();
+  const legacy = createGatewayValidationPort(
+    {
+      readAccount: () => host.readAccount(),
+      readDevice,
+      isBlocked: (url, configured) => host.isBlocked(url, configured),
+      send: host.send,
+    },
+    provisionalDeviceOrganizationId,
+  );
+  return custody ? createCustodyGatewayValidationPort(custody, legacy) : legacy;
 }
 
 export function createGatewayValidationPort(

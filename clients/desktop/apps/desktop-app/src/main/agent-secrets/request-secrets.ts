@@ -47,16 +47,6 @@ import {
   registerWaitingSecretRequest,
 } from './waiting-secret-requests';
 
-/*
- * RequestSecrets on desktop (CONTRACTS.md §3, §5, §8). The request reuses
- * the AskUserQuestion wait: one person-only, `secret` pending question whose
- * `secretRequest` carries the form's metadata, the `awaiting_input` state and
- * the 59-minute timeout. Values never travel on it: the form submits them on
- * `secretRequest.submit`, which stores them and only then settles the wait
- * with names and states.
- */
-
-/** The text the pending question shows anywhere that renders it as text. */
 export function secretRequestQuestionText(
   agentName: string,
   count: number,
@@ -66,10 +56,6 @@ export function secretRequestQuestionText(
     : `${agentName} needs ${count} secrets`;
 }
 
-/**
- * The agent's name on the secret request form ("<agent> needs a secret") and
- * the RunWithSecrets approval card, for each provider offering them.
- */
 const SECRET_REQUEST_AGENT_NAMES: Partial<Record<AgentProviderType, string>> = {
   claude: 'Claude',
   codex: 'Codex',
@@ -78,7 +64,6 @@ const SECRET_REQUEST_AGENT_NAMES: Partial<Record<AgentProviderType, string>> = {
   copilot: 'Copilot',
 };
 
-/** The agent's name for a provider's secret tools, or "The agent". */
 export function secretToolAgentName(providerType: AgentProviderType): string {
   return SECRET_REQUEST_AGENT_NAMES[providerType] ?? 'The agent';
 }
@@ -141,7 +126,6 @@ function parseOutcome(
   return { action, secrets };
 }
 
-/** Maps a settled outcome onto the result the model sees. */
 export function requestSecretsResultFromOutcome(
   input: RequestSecretsInput,
   outcome: McpSecretRequestOutcome,
@@ -170,16 +154,10 @@ function cancellationStatus(
 ): 'expired' | 'declined' | 'cancelled' {
   const message = error instanceof Error ? error.message : '';
   if (message === ASK_USER_TIMEOUT_ERROR) return 'expired';
-  // The chat state dismisses a waiting question as `cancelled`, for example
-  // when the person sends a message instead of answering.
   if (message === 'cancelled') return 'declined';
   return 'cancelled';
 }
 
-/**
- * Runs one RequestSecrets call: returns at once in Full access when the chat
- * already holds every name, else shows the form and waits.
- */
 export async function requestSecrets(
   host: RequestSecretsHost,
   input: RequestSecretsInput,
@@ -239,7 +217,6 @@ export async function requestSecrets(
     secretRequest: request,
   };
   let answers: McpQuestionAnswer[];
-  // The wait's own abort, which a Stop of the chat also takes.
   const wait = new AbortController();
   const forwardAbort = (): void => wait.abort();
   if (options.signal?.aborted) wait.abort();
@@ -270,12 +247,8 @@ export async function requestSecrets(
   } catch (error) {
     if (error instanceof Error && error.message === 'Window not available')
       throw error;
-    // A decline the chat state couldn't settle ends the wait through its
-    // abort: the agent still gets `declined`.
     const declined = waiting.declined();
     const status = declined ? 'declined' : cancellationStatus(error);
-    // Close the form now: the wait's own cleanup closes it only once the
-    // chat state, which couldn't settle the decline, lets it remove it.
     if (declined && createdId !== undefined) {
       sendToWindow(host.getWindow(), IPC_CHANNELS.mcpExpireAskUser, {
         requestId: createdId,
@@ -299,13 +272,6 @@ export async function requestSecrets(
   return requestSecretsResultFromOutcome(input, outcome);
 }
 
-// Settlement: the form's dedicated channel. ---------------------------------
-
-/**
- * Where a person answered: the local window (the default), or a paired
- * browser or phone over its encrypted session (U7). Both take the same
- * validation and first-answer-wins path; only the audit line differs.
- */
 export interface SecretRequestAnswerOptions {
   readonly answeredFrom?: 'browser' | 'mobile';
 }
@@ -325,7 +291,6 @@ const CHECK_SECRETS = 'Check the secrets and try again.';
 
 type ClosedReason = 'ended' | 'answered';
 
-/** `reason` marks a request no answer can land on any more: the form locks. */
 function refused(
   error: string,
   reason?: ClosedReason,
@@ -397,7 +362,6 @@ async function settle(
   scope: ChatSecretScope,
   questionText: string,
   outcome: McpSecretRequestOutcome,
-  /** Aborted when the caller stops waiting: the observer goes with it. */
   signal?: AbortSignal,
 ): Promise<'applied' | 'refused' | 'unavailable'> {
   const answers = [
@@ -410,10 +374,6 @@ async function settle(
   ];
   if (secretForm(requestId)?.daemonScope)
     return resolveRequest(requestId, answers) ? 'applied' : 'refused';
-  // The answer command resolves the wait as it commits. The wait can time
-  // out between the open check and that commit; the command still applies,
-  // but the agent got the expired result, so only a wait settled as
-  // answered during this call counts as delivered.
   let delivered = false;
   const stopObserving = getDesktopChatWaits().observe({
     opened: (): void => undefined,
@@ -438,10 +398,6 @@ async function settle(
   return respond.status === 'unavailable' ? 'unavailable' : 'refused';
 }
 
-/**
- * `secretRequest.submit`: validates, stores the values, then settles the
- * wait with names and states. The caller is the local window's form.
- */
 export async function submitSecretRequest(
   submission: SecretRequestSubmitRequest,
   options: SecretRequestAnswerOptions = {},
@@ -465,8 +421,6 @@ export async function submitSecretRequest(
     );
     if (!getDesktopChatWaits().isOpen(requestId))
       return refused(ENDED, 'ended');
-    // Once the ticket is redeemed the same wait can never deliver twice.
-    // On a native failure end that wait so the tool can ask afresh.
     const endDelivery = (): SecretRequestSettleResponse => {
       if (getDesktopChatWaits().isOpen(requestId))
         rejectRequest(requestId, 'ask_user_cancelled');
@@ -478,11 +432,6 @@ export async function submitSecretRequest(
     } catch (error) {
       if (!(error instanceof SecretBrokerError)) return refused(UNREACHABLE);
       if (error.failure === 'invalid') return refused(CHECK_SECRETS);
-      // The broker lost this form (its lease ended or the daemon restarted),
-      // or a `take` whose reply was lost may have redeemed the answer: no
-      // answer can land on this wait again, so it ends and the tool may ask
-      // afresh. A submit the daemon didn't answer stays open: a retry
-      // replaces an answer it staged but never handed over.
       if (error.failure === 'refused' || error.taking) return endDelivery();
       return refused(UNREACHABLE);
     }
@@ -536,17 +485,11 @@ export async function submitSecretRequest(
   }
 }
 
-/**
- * How long a decline waits on the broker and chat state together:
- * settling normally takes milliseconds, and a stuck read or commit must not
- * leave the person with Stop as the only way out.
- */
 export const SECRET_REQUEST_DECLINE_SETTLE_MS = 10_000;
 
 const declines = new Map<string, AbortController>();
 const ALREADY_ANSWERING = 'This request is already being answered.';
 
-/** `secretRequest.decline`: settles the wait as declined. */
 export async function declineSecretRequest(
   requestId: string,
   options: SecretRequestAnswerOptions = {},
@@ -555,7 +498,6 @@ export async function declineSecretRequest(
   const began = beginSettlingSecretRequest(requestId, 'decline');
   if (began === 'stopping') return refused(ENDED, 'ended');
   if (began === 'declining') {
-    // No values are at stake. End the wait even if the first RPC is stuck.
     const result = declineThroughWait(requestId, options, ALREADY_ANSWERING);
     if (result.accepted) declines.get(requestId)?.abort();
     return result;
@@ -599,7 +541,6 @@ async function settleDecline(
     return refused(ENDED, 'ended');
   if (!outcome) return declineThroughWait(requestId, options, UNREACHABLE);
   const pending = await pendingSecretRequest(requestId);
-  // The fallback already ended this attempt: a late read answers nothing.
   if (signal.aborted) return refused(ENDED, 'ended');
   if ('error' in pending)
     return pending.reason === undefined
@@ -626,32 +567,24 @@ async function settleDecline(
   return { accepted: true };
 }
 
-/** Waits between tries to remove a declined request's stored record. */
 const DECLINED_RECORD_RETRY_MS = [1_000, 5_000, 30_000, 120_000, 600_000];
-/** How long one try may take before the next one is due. */
 export const DECLINED_RECORD_ATTEMPT_MS = 10_000;
 
-/**
- * The wait's own cleanup removes the stored record, but it fails silently
- * when the chat state is in the trouble that made the decline end the wait.
- * Left behind, the record would come back as a form nobody can answer, so
- * the same idempotent removal is tried again, each try time-limited. (Every
- * read of the chat also drops a secret request with no live wait.)
- */
 async function removeDeclinedRecord(
   scope: ChatSecretScope,
   requestId: string,
 ): Promise<void> {
   const { chatId, ...chatScope } = scope;
-  // Never what keeps the app running.
   const after = (ms: number): Promise<'late'> =>
     new Promise((resolve) => setTimeout(() => resolve('late'), ms).unref());
   for (const delay of DECLINED_RECORD_RETRY_MS) {
     await after(delay);
     try {
-      // Loaded here: the chat state service imports the secrets lifecycle.
+      const { chatQuestionsGoToDaemon } =
+        await import('../canopy-runtime/main-held-questions');
+      if (chatQuestionsGoToDaemon()) return;
       const { getChatStateService } =
-        await import('../services/chat-state-service');
+        await import('../services/chat-state-access');
       const removal = getChatStateService().consumePendingQuestion(
         chatScope,
         chatId,
@@ -663,27 +596,18 @@ async function removeDeclinedRecord(
         after(DECLINED_RECORD_ATTEMPT_MS),
       ]);
       if (done !== 'late') return;
-    } catch {
-      // Tried again after the next wait.
-    }
+    } catch {}
   }
   logMainProcessWarn(
     "[agent-secrets] Couldn't remove a declined secret request's record",
   );
 }
 
-/**
- * A decline the chat state couldn't settle. A request still waiting in this
- * process is declined through its wait's own abort, as Stop cancels one: the
- * agent gets `declined`, nothing is stored, and the form is consumed. The
- * log line holds fixed text only.
- */
 function declineThroughWait(
   requestId: string,
   options: SecretRequestAnswerOptions,
   error: string,
 ): SecretRequestSettleResponse {
-  // A wait that already expired or ended keeps its own result.
   if (!getDesktopChatWaits().isOpen(requestId)) return refused(ENDED, 'ended');
   if (declineWaitingSecretRequest(requestId, options.answeredFrom)) {
     logMainProcessWarn(

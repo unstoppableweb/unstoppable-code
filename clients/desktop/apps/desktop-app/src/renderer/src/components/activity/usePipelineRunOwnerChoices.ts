@@ -11,20 +11,13 @@ import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
 const PERSONAL_OWNER = serializeWorkspaceContext(PERSONAL_WORKSPACE_CONTEXT);
 
-/**
- * Who can own a run with no project (CAN-4542): Personal and the account's
- * organizations, from the main-owned workspace context. An account read that
- * has not finished, or failed, is never taken as Personal.
- */
 export type PipelineRunOwnerChoices =
   | { readonly status: 'loading' }
   | { readonly status: 'error'; readonly retry: () => void }
   | {
       readonly status: 'ready';
-      /** Organization projects are off or the account has none. */
       readonly personalOnly: boolean;
       readonly options: readonly SelectOption[];
-      /** The selected navigation context, when it is a choice. */
       readonly navigationOwner: string | null;
       readonly labelFor: (owner: string) => string;
     };
@@ -40,8 +33,6 @@ export function usePipelineRunOwnerChoices(): PipelineRunOwnerChoices {
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
 
-  // The store swallows a failed read and stays unhydrated; ask once more and
-  // treat a read that still leaves it unhydrated as a failure.
   useEffect(() => {
     if (!enabled || hydrated) return;
     let cancelled = false;
@@ -101,11 +92,6 @@ export function usePipelineRunOwnerChoices(): PipelineRunOwnerChoices {
   }, [context, enabled, failed, hydrated, organizations, retry]);
 }
 
-/**
- * The owner a person picked for this dialog. The first valid default is kept,
- * so a later navigation switch never replaces it; a choice that stops being
- * available is cleared and reported, never silently switched.
- */
 export function usePipelineRunOwnerSelection(
   choices: PipelineRunOwnerChoices,
 ): {

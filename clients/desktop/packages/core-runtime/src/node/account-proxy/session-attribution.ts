@@ -18,20 +18,6 @@ import {
 } from '../../runtime/errors';
 import { isDesktopPeerCaller } from '../../runtime/dispatch-tag-scope';
 
-/*
- * `core.integration.accountProxy.sessionAccounts.*` (CAN-9912 L6 row 33):
- * in-memory LRU registry tracking which account-proxy accounts served each
- * chat session's requests.
- *
- * Parity with `apps/desktop-app/src/main/account-proxy/attribution.ts`:
- * - Bounded to MAX_SESSIONS (500) sessions, evicting least-recently-updated.
- * - Ignores `ephemeral:` unaddressable helper sessions.
- * - Moving a session to another connectionId resets its account counts
- *   (because `authIndex` is scoped to one proxy connection).
- * - `movesChat !== false` advances `lastAuthIndex` (`current: true`).
- * - Returns accounts sorted descending by `requests`.
- */
-
 export const ACCOUNT_PROXY_SESSION_ATTRIBUTION_MAX_SESSIONS = 500;
 export const ACCOUNT_PROXY_SESSION_ATTRIBUTION_MAX_PUBLISHERS = 8;
 export const ACCOUNT_PROXY_SESSION_ATTRIBUTION_UNADDRESSABLE_PREFIX =
@@ -147,7 +133,6 @@ export function createAccountProxySessionAttributionStore(
 
     const existing = sessions.get(input.sessionId);
     if (existing) {
-      // Map order is insertion order; re-inserting marks this session most recent.
       sessions.delete(input.sessionId);
     } else if (sessions.size >= maxSessions) {
       const leastRecent = sessions.keys().next().value;
@@ -208,7 +193,6 @@ export function createAccountProxySessionAttributionStore(
         entry.accounts.size >=
         CORE_INTEGRATION_ACCOUNT_PROXY_MAX_SESSION_ACCOUNTS
       ) {
-        // Bound per-session cardinality to the wire schema ceiling.
         const oldestAccount = entry.accounts.keys().next().value;
         if (oldestAccount !== undefined) entry.accounts.delete(oldestAccount);
       }
@@ -241,10 +225,6 @@ export function createAccountProxySessionAttributionStore(
   return { storeInstanceId, record, list };
 }
 
-/**
- * `core.integration.accountProxy.sessionAccounts.*` for the launching
- * desktop's proven peer.
- */
 export function createCoreAccountProxySessionAccountsModule(
   store: AccountProxySessionAttributionStore = createAccountProxySessionAttributionStore(),
 ): RuntimeModule {

@@ -73,14 +73,6 @@ import {
   type HookSourceMap,
 } from './hook-sources';
 
-/*
- * Daemon-hosted `core.hookConfig.*` module (CAN-9909 / CAN-3166).
- *
- * Serves all hooks-configuration reads, saves, deletes, and worktree pause
- * mutations directly on `core-daemon` over W5 workspace manifests, worktree
- * lists, layered `canopy.json` sources, and persisted PR tracking snapshots.
- */
-
 const CORE_HOOK_CONFIG_READ_OPERATIONS: readonly string[] = [
   'core.hookConfig.sources.list',
   'core.hookConfig.list',
@@ -120,10 +112,6 @@ export interface DaemonHookConfigModuleOptions {
   readonly normalizer: WorkspaceConfigNormalizer;
   readonly isStoredHookAction: StoredHookActionGuard;
   readonly w5?: W5DaemonMetadataBindingOptions;
-  /**
-   * The daemon's instruction guard, run when a new key is admitted (a
-   * same-key retry replays first) and released once settled.
-   */
   readonly guard?: RuntimeInstructionGuard;
 }
 
@@ -157,7 +145,6 @@ function hookKeyFor(
   return `project:${triggerName}`;
 }
 
-/** Matches `isSnapshot` in `packages/core-runtime/src/node/github/pr-state/hook-state.ts`. */
 function isPersistedPrSnapshot(value: unknown): boolean {
   if (!isRecord(value) || !isRecord(value.repository) || !isRecord(value.pr)) {
     return false;
@@ -214,7 +201,6 @@ const WORKTREE_LIST_UNAVAILABLE_MESSAGE =
 const HOOK_SOURCES_UNAVAILABLE_MESSAGE =
   "This worktree's hooks couldn't be read. Try again.";
 
-/** Whether a worktree list read cannot prove a row is absent. */
 function worktreeListUnserved(
   list: Awaited<ReturnType<typeof readWorktreesForWorkspace>>,
 ): boolean {
@@ -535,12 +521,6 @@ function unservedWrite(): never {
   });
 }
 
-/**
- * Namespaces a public `core.hookConfig.*` idempotency key inside the shared W5
- * `core.workspace.hooks.update` / `core.worktree.hooks.setPaused` receipt
- * tables so distinct public operations (`save` vs `delete`, `pause.change` vs
- * `pause.set`, and legacy W5 callers) never collide or cross-replay.
- */
 function scopedW5IdempotencyKey(
   operation:
     | 'core.hookConfig.save'
@@ -601,11 +581,6 @@ export function createDaemonHookConfigModule(
     }
   }
 
-  /**
-   * The worktree's hooks. `core.hookConfig.list` is best effort: a source it
-   * cannot read lists no hooks. `strict` (pause.change) refuses instead, so a
-   * failed or partial read never looks like a worktree without hooks.
-   */
   async function listWorktreeHooks(
     workspaceId: string,
     worktreeId: string,
@@ -614,7 +589,6 @@ export function createDaemonHookConfigModule(
     validateId(workspaceId, 'workspaceId');
     validateId(worktreeId, 'worktreeId');
 
-    // Read workspace index + manifest from W5 files on dataRoot.
     const indexEntries = binding
       ? (await binding.index.read()).entries
       : undefined;
@@ -874,9 +848,6 @@ export function createDaemonHookConfigModule(
                   )
                 : undefined;
             if (!worktree && worktreeListUnserved(list)) {
-              // The paused set is authoritative (hook-pause.ts): a list that
-              // could not be read, or a partial one missing this row, is not
-              // evidence the worktree is gone.
               throw new CanopyOperationError({
                 kind: 'unavailable',
                 message: WORKTREE_LIST_UNAVAILABLE_MESSAGE,
@@ -1036,15 +1007,8 @@ export function createDaemonHookConfigModule(
               async (admitNewKey) => {
                 const { outcome: pauseOutcome } = await binding
                   .forCall(context.caller.principalId, {
-                    // Runs only for a new key, after the receipt lookup, so a
-                    // same-key retry replays its saved outcome even when the
-                    // live worktree list has since become unreadable.
                     admitAddress: async () => {
                       await admitWorkspace(binding, params.workspaceId);
-                      // The change resolves its hooks from this worktree's
-                      // row: a list that can't be read, or a partial one
-                      // missing the row, refuses here before the fence or any
-                      // write instead of reading as no hooks.
                       await assertWorktreeRowReadable(
                         params.workspaceId,
                         params.worktreeId,
@@ -1067,8 +1031,6 @@ export function createDaemonHookConfigModule(
                       selection: params.selection,
                     },
                     resolveChange: async () => {
-                      // Strict: an unreadable or partial read refuses the
-                      // change instead of resolving to "no hooks".
                       const hooks = await listWorktreeHooks(
                         params.workspaceId,
                         params.worktreeId,
@@ -1127,8 +1089,6 @@ export function createDaemonHookConfigModule(
                   .forCall(context.caller.principalId, {
                     admitAddress: async () => {
                       await admitWorkspace(binding, params.workspaceId);
-                      // As pause.change: the keys resolve against this
-                      // worktree's hooks, so an unreadable list refuses here.
                       await assertWorktreeRowReadable(
                         params.workspaceId,
                         params.worktreeId,
@@ -1146,8 +1106,6 @@ export function createDaemonHookConfigModule(
                       kind: 'replace',
                       pausedHookKeys: params.pausedHookKeys,
                     },
-                    // A key is stored only when it can match a hook
-                    // (CAN-10338). Clearing needs no hooks read.
                     resolveChange: async () =>
                       params.pausedHookKeys.length === 0
                         ? { kind: 'replace', pausedHookKeys: [] }

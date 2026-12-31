@@ -6,28 +6,20 @@ import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { Tooltip } from '../primitives/Tooltip';
 
 export interface CustomizeBreadcrumbItem {
-  /** Stable React key. */
   readonly key: string;
   readonly label: string;
   readonly testId?: string;
-  /** Navigates in place (desktop). */
   readonly onSelect?: () => void;
-  /** Navigates by URL (web); rendered through `renderLink`. */
   readonly href?: string;
-  /** Full text for a label that may truncate. */
   readonly title?: string;
-  /** User-authored text: masked in session replay. */
   readonly privateLabel?: boolean;
-  /** Lets a long label shrink so the following crumbs stay visible. */
   readonly shrink?: boolean;
   readonly entryKind?: string;
 }
 
 export interface CustomizeBreadcrumbsProps {
-  /** The trail; the last item is the current page. */
   readonly items: readonly CustomizeBreadcrumbItem[];
   readonly testId?: string;
-  /** Renders an `href` crumb with the host's router link. */
   readonly renderLink?: (props: {
     href: string;
     className: string;
@@ -38,11 +30,6 @@ export interface CustomizeBreadcrumbsProps {
   }) => ReactNode;
 }
 
-/**
- * The Customize location trail shared by desktop and web: chevron-separated
- * crumbs on one row, ending at the current page. The first crumb's padding
- * sits outside the content edge, so its text aligns with the column below.
- */
 export function CustomizeBreadcrumbs({
   items,
   testId,

@@ -16,31 +16,14 @@ import {
 } from '../../errors';
 import { boundedRecord } from '../../bounded-record';
 
-/*
- * Agent secret requests in cloud chats (plan agent-secret-requests, unit U5).
- * A cloud agent's `RequestSecrets` call waits as an Agentic Core
- * `SECRET_REQUEST` interaction. The person answers it with
- * `core.chat.secretRequest.submit`, which carries the values straight to
- * Agentic Core's encrypted store; they never pass through a question answer,
- * the chat snapshot, events or logs. `core.chat.secret.list` and
- * `core.chat.secret.revoke` serve the chat's Secrets chip.
- *
- * Served by the web core only and not composed into the core registry, so
- * the desktop core answers `capability_unavailable`: a desktop chat's
- * secrets go to its own store over the local `secretRequest.submit` IPC.
- */
-
 const IdentifierSchema = z.string().min(1).max(512);
 
-/** An env-var shaped secret name, also the handle the agent uses. */
 export const CoreChatSecretNameSchema = z
   .string()
   .regex(AGENT_SECRET_NAME_PATTERN);
 
-/** The most secrets one request asks for (`RequestSecrets` takes 1..10). */
 export const CORE_CHAT_SECRET_REQUEST_MAX_SECRETS = 10;
 
-/** One value the person entered. Write-only: no result ever carries it. */
 const SecretValueSchema = z
   .string()
   .min(1)
@@ -49,15 +32,9 @@ const SecretValueSchema = z
 
 export const CoreChatSecretRequestSubmitParamsSchema = z.strictObject({
   chatId: IdentifierSchema,
-  /** The pending request: the chat's Agentic Core interaction. */
   interactionId: IdentifierSchema,
-  /**
-   * Agentic Core's idempotency key: a retry with the same id replays the
-   * first answer, anything else on a settled request is refused.
-   */
   submissionId: z.uuid(),
   action: z.enum(['provide', 'decline']),
-  /** By name, only for fields the person filled in; provide only. */
   values: boundedRecord(
     z.record(CoreChatSecretNameSchema, SecretValueSchema),
     CORE_CHAT_SECRET_REQUEST_MAX_SECRETS,
@@ -70,7 +47,6 @@ export type CoreChatSecretRequestSubmitParams = z.output<
 
 const SecretStateSchema = z.enum(['provided', 'skipped', 'unavailable']);
 
-/** Agentic Core's answer: names and states only, never a value. */
 export const CoreChatSecretRequestSubmitResultSchema = z.strictObject({
   chatId: IdentifierSchema,
   interactionId: IdentifierSchema,
@@ -99,10 +75,6 @@ export const CORE_CHAT_SECRET_REQUEST_ERROR_CODES = [
 export const CoreChatSecretRequestSubmitErrorSchema =
   CanopyErrorPayloadSchema.extend({
     code: z.enum(CORE_CHAT_SECRET_REQUEST_ERROR_CODES).optional(),
-    /**
-     * For `core.chat.secretRequest.invalid`: the field Agentic Core refused
-     * (`values.NAME`, `action`) and its reason code. Never a value.
-     */
     details: z
       .strictObject({
         field: z.string().max(256),
@@ -112,7 +84,6 @@ export const CoreChatSecretRequestSubmitErrorSchema =
     retry: CanopyQueryRetryDirectiveSchema,
   });
 
-/** A secret the chat holds: metadata only. */
 export const CoreChatSecretSummarySchema = z.strictObject({
   name: CoreChatSecretNameSchema,
   createdAt: z.iso.datetime({ offset: true }),
@@ -129,7 +100,6 @@ export const CoreChatSecretListParamsSchema = z.strictObject({
 
 export const CoreChatSecretListResultSchema = z.strictObject({
   chatId: IdentifierSchema,
-  /** Usable secrets only: revoked and expired ones drop out. */
   secrets: z.array(CoreChatSecretSummarySchema).max(256),
 });
 export type CoreChatSecretListResult = z.output<
@@ -166,7 +136,6 @@ export const CoreChatSecretRevokeErrorSchema = CanopyErrorPayloadSchema.extend({
   retry: CanopyQueryRetryDirectiveSchema,
 });
 
-/** Served by the web core only, so kept out of the composed registries. */
 export const CORE_CHAT_SECRET_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -184,7 +153,6 @@ export const CORE_CHAT_SECRET_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   },
 );
 
-/** Served by the web core only, so kept out of the composed registries. */
 export const CORE_CHAT_SECRET_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.chat.secretRequest.submit': defineCanopyInstruction({
@@ -192,7 +160,6 @@ export const CORE_CHAT_SECRET_INSTRUCTION_DEFINITIONS =
       domain: 'chat',
       version: 1,
       placement: 'core-only',
-      // Agentic Core replays a retry with the same `submissionId`.
       idempotency: 'inherent',
       requiredGrants: ['core.chat.write'],
       params: CoreChatSecretRequestSubmitParamsSchema,
@@ -204,7 +171,6 @@ export const CORE_CHAT_SECRET_INSTRUCTION_DEFINITIONS =
       domain: 'chat',
       version: 1,
       placement: 'core-only',
-      // Revoking a revoked secret answers the same.
       idempotency: 'inherent',
       requiredGrants: ['core.chat.write'],
       params: CoreChatSecretRevokeParamsSchema,

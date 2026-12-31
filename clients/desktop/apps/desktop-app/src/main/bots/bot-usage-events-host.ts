@@ -1,9 +1,3 @@
-/**
- * Electron main's wiring for anonymous Bot usage events (CAN-10679): reads
- * the Bot registry and settings read-only, keeps the inventory's last-sent
- * UTC day in `userData`, and follows registry changes and the PostHog
- * capture gate. See `bot-usage-events.ts` for the privacy contract.
- */
 import { app } from 'electron';
 import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -62,9 +56,7 @@ async function readDay(): Promise<BotUsageDayRead> {
       /^\d{4}-\d{2}-\d{2}$/.test(parsed.lastSentUtcDate)
     )
       return { kind: 'day', day: parsed.lastSentUtcDate };
-  } catch {
-    // A damaged marker is rewritten by the next inventory.
-  }
+  } catch {}
   return { kind: 'corrupt' };
 }
 
@@ -81,16 +73,10 @@ function isRegistryReadable(status: string): boolean {
   return status === 'loaded' || status === 'healthy-absent';
 }
 
-/**
- * Starts following registry changes and the capture gate. The first
- * registry run only records a baseline, so nothing that happened before
- * this launch is reported as a change.
- */
 export function startBotUsageEvents(): () => void {
   let disposed = false;
   const created = createBotUsageEvents({
     capture: (event, properties): void => {
-      // A pass still running at quit sends nothing.
       if (!disposed) captureDesktopPostHogEvent(event, properties);
     },
     captureEnabled,
@@ -99,7 +85,6 @@ export function startBotUsageEvents(): () => void {
       const store = getBotRegistryStore();
       const read = (): Promise<{ status: string }> =>
         readBotRegistryLoadState(store, APP_ADVISOR_BOT_ID, { readOnly: true });
-      // An unreadable file reads as the default Bot alone: never diff that.
       if (!isRegistryReadable((await read()).status)) return null;
       const records = store.snapshot();
       return isRegistryReadable((await read()).status) ? records : null;
@@ -116,8 +101,6 @@ export function startBotUsageEvents(): () => void {
   setActiveBotUsageEvents(created);
   const active = (): boolean => captureEnabled() && isBotsExperimentEnabled();
   let wasActive = active();
-  // Capture or the Bots experiment turning on starts a fresh baseline; off
-  // forgets what was seen.
   const follow = (): void => {
     const now = active();
     if (now && !wasActive) {

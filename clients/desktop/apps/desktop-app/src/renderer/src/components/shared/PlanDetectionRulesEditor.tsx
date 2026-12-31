@@ -26,9 +26,7 @@ function isPlanDetectionRuleKind(
 
 export interface InheritedRuleRow {
   rule: PlanDetectionRule;
-  /** Provenance chip text, e.g. 'built-in' | 'global' | 'canopy.json'. */
   origin: string;
-  /** Whether this inherited rule is currently disabled at this tier. */
   disabled: boolean;
 }
 
@@ -38,7 +36,6 @@ export interface PlanDetectionRulesEditorProps {
   onToggleInherited?: (ruleId: string, disabled: boolean) => void;
   onAddCustomRule: (rule: Omit<PlanDetectionRule, 'id'>) => void;
   onRemoveCustomRule: (ruleId: string) => void;
-  /** When true, inherited rows show no enable toggle (global tier has no parent). */
   hideInheritedToggle?: boolean;
   dataTestIdPrefix: string;
 }

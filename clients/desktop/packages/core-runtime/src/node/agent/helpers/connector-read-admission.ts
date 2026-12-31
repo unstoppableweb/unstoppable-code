@@ -23,12 +23,6 @@ function admissionPath(root: string, admission: Admission): string {
 
 let generation = 0;
 
-/**
- * Desktop holds a zero-wait SQLite exclusive lock on a fresh, empty file
- * per poll. Only the lock grants admission. Closing the connection revokes
- * it synchronously, independent of RPC delivery, unlink or process exit.
- * Never re-use a path, even after a restart or an overlapping poll.
- */
 export function beginConnectorReadAdmission(
   subscribeAccount: (listener: () => void) => () => void,
   subscribeSession: (listener: () => void) => () => void,
@@ -59,7 +53,6 @@ export function beginConnectorReadAdmission(
       };
       const path = admissionPath(root, admission);
       try {
-        // A confirmed signed-out profile can be entirely fresh.
         await mkdir(root, { recursive: true, mode: 0o700 });
         controller.signal.throwIfAborted();
         const handle = await open(path, 'wx', 0o600);
@@ -91,11 +84,6 @@ export function beginConnectorReadAdmission(
   };
 }
 
-/**
- * The daemon only takes shared read locks, so concurrent probes cannot
- * grant each other admission. Only SQLITE_BUSY at the lock probe counts.
- * Missing, unlocked (including crash leftovers) and unreadable files refuse.
- */
 export function connectorReadAdmissionCurrent(
   root: string,
   admission: Admission,

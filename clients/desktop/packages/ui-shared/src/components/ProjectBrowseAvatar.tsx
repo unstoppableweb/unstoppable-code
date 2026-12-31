@@ -9,7 +9,6 @@ import {
   DisplayAvatar,
 } from '../primitives/DisplayAvatar';
 
-// Hosts with a remote-image policy supply their own resolver and fallback.
 export interface RepositoryImageProps {
   readonly src: string;
   readonly children: (image: string | null) => JSX.Element;
@@ -32,8 +31,6 @@ export function ProjectBrowseAvatar({
   readonly github?: boolean;
   readonly size?: 'sm' | 'lg' | 'project';
 }): JSX.Element {
-  // Organization catalog owners can belong to other Git hosts. Only look up
-  // public GitHub handles, and never send the repository name.
   const avatarSize = size === 'project' ? 'lg' : size;
   const image =
     github && owner && /^[a-z\d][a-z\d-]{0,38}$/i.test(owner)

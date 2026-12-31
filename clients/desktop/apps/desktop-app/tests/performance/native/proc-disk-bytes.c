@@ -1,13 +1,3 @@
-/* Harness-only macOS collector. Legacy <root-pid> keeps disk protocol v1.
- * --resources <root-pid> discovers a tree; --identities [pid:sec.usec ...]
- * samples explicit identities (including reparented processes), without discovery.
- * Resource protocol v2 adds q pid start quantity status value domain code stage
- * cleanup-mach-code.
- * Process row (unchanged from v1): p pid ppid start state resident footprint user-ns
- * system-ns idle-wakeups interrupt-wakeups read-bytes written-bytes name.
- * Unknown counters are '-'; e pid expected-start stage errno; t count capacity;
- * end marks a complete response. RSS/physical footprint are not private bytes.
- */
 #include <errno.h>
 #include <limits.h>
 #include <libproc.h>
@@ -30,7 +20,6 @@ static int resources;
 
 struct quantity { unsigned long long value; int code; const char *domain; const char *stage; int cleanup_code; };
 
-/* Count returned descriptors, not pbi_nfiles (descriptor-table capacity). */
 static struct quantity open_fds(pid_t pid) {
   const int capacity = 65536 * sizeof(struct proc_fdinfo);
   void *fds = malloc(capacity);
@@ -197,7 +186,6 @@ int main(int argc, char **argv) {
       fprintf(stderr, "usage: %s <root-pid> | --resources <root-pid> | --identities [pid:sec.usec ...]\n", argv[0]);
       return 2;
     }
-    /* proc_listallpids returns a count, not bytes. A full buffer is uncertain. */
     count = proc_listallpids(pids, (int)sizeof(pids));
     if (count <= 0) {
       fprintf(stderr, "proc_listallpids failed: %s\n", strerror(errno));
@@ -235,7 +223,6 @@ int main(int argc, char **argv) {
     }
   }
   for (int i = 0; i < count; i++) {
-    /* Resource discovery retains unknown membership; legacy disk stays tree-scoped. */
     if (pids[i] <= 0) continue;
     if (info_errors[i]) {
       if (resources || included[i])

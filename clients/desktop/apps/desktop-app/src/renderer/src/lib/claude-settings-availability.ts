@@ -15,7 +15,6 @@ export function hasVisibleClaudeSettingsSections(
   input: ClaudeSettingsAvailabilityInput,
 ): boolean {
   void input;
-  // Chat turn limits are available on every platform, independently of terminal flags.
   return true;
 }
 

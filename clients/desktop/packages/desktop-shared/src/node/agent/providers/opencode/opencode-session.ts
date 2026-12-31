@@ -1,4 +1,4 @@
-import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
+import { isWatchDelegatesCompatibilityName } from '@canopy/core-runtime/node/chat/delegation/watch-delegates-tombstone';
 import {
   artifactRepublishRuntimeFields,
   buildSessionKey,
@@ -93,9 +93,12 @@ import {
   projectPreviewVisualResult,
 } from '@canopy/desktop-shared/lib/preview-visual-projection';
 import { CursorEventBuffer } from '@canopy/desktop-shared/node/agent/cursor-event-buffer';
+import {
+  acpChatTurnSuggestions,
+  type AcpChatTurnSuggestions,
+} from '@canopy/desktop-shared/node/agent/acp-prompt-suggestions';
 import type { TurnBinding } from '@canopy/protocol/canopy-core';
 
-/** The home-folder set the slash menu last listed for an OpenCode chat. */
 let lastInheritedFingerprint: string | undefined;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -109,7 +112,6 @@ function hasToolKey<T extends object>(
   return Object.prototype.hasOwnProperty.call(registry, key);
 }
 
-/** ACP-backed desktop provider; canonical transcript ownership remains in chat state. */
 function assertAgentWorkerContext(entry: string): void {
   openCodeHostPort().workerContext.assertAgentWorkerContext(entry);
 }
@@ -142,8 +144,6 @@ export class OpenCodeProvider implements AgentProvider {
       worktreeId: opts.worktreeId,
       chatId: opts.chatId,
     };
-    // Canonical turn state starts and ends root turns only from lifecycle
-    // receipts, so OpenCode publishes them as the other ACP harnesses do.
     const lifecycleProducer = getTurnLifecycleProducer(
       'opencode',
       lifecycleScope,
@@ -157,6 +157,7 @@ export class OpenCodeProvider implements AgentProvider {
       opts.codeGraphToolsAdvertised === true;
     const lifetime = new AbortController();
     let active: { abort: AbortController; done: Promise<void> } | undefined;
+    let finishing: AbortController | undefined;
     let output: CursorEventBuffer | undefined;
     let sessionId = opts.sdkSessionId;
     let contextResetPending = false;
@@ -164,8 +165,6 @@ export class OpenCodeProvider implements AgentProvider {
     let forkContextLoaded = false;
     let currentTurn: string | undefined;
     let managedDelegation: ProviderManagedDelegationSession | undefined;
-    // The home skills, commands and plugins the current turn materialized,
-    // frozen for the delegates it spawns; cleared when the next turn starts.
     let inheritedCapabilityOverlay: AgentSessionOptions['inheritedCapabilityOverlay'];
     let rtkEnabled = opts.rtkEnabled !== false;
     let model = opts.model;
@@ -173,17 +172,11 @@ export class OpenCodeProvider implements AgentProvider {
     let planMode = opts.planMode === true;
     let approvalMode: ApprovalMode = opts.approvalMode ?? 'ask';
     let approval: ProviderApprovalSessionHandle | undefined;
-    // The settings the current or last turn applied. Setters change only
-    // `model` and `thinking`, which the next send snapshots.
     let turnSettings: AgentSessionTurnSettings | undefined;
     const announcedNotices = new Set<string>();
     lifetime.signal.addEventListener('abort', () => active?.abort.abort(), {
       once: true,
     });
-    // The chat's Ledger tools, decided once per session when a default-mode
-    // turn first registers the app's route, as for Cursor: the tool list is
-    // part of the captured capability snapshot, so later turns neither add
-    // nor drop them and each call re-checks the flag and the setting.
     const ledgerTarget: LedgerChatTarget = {
       projectId: opts.projectId,
       worktreeId: opts.worktreeId,
@@ -194,7 +187,6 @@ export class OpenCodeProvider implements AgentProvider {
       decided: false,
       tools: null,
     };
-    // An entry's author details: the settings the current turn runs with.
     let ledgerSettings: LedgerChatSettings = {
       model: model ?? null,
       thinkingEffort: null,
@@ -248,8 +240,8 @@ export class OpenCodeProvider implements AgentProvider {
       visualLedger: ProviderTurnVisualLedger,
       userMessageId?: string,
       attachments?: OpenCodeAttachmentSelection,
+      suggestions?: AcpChatTurnSuggestions,
     ): Promise<Record<string, unknown>> => {
-      // Clear before attachment reads or runtime setup, including failed starts.
       await emit({ type: 'canopy_opencode_usage', usage: null }, userMessageId);
       if (!forkContextLoaded) {
         forkContext = await readOpenCodeForkContext(opts);
@@ -335,8 +327,6 @@ export class OpenCodeProvider implements AgentProvider {
             host.connection.resolveSessionAiCreditsAttribution(opts),
         },
       );
-      // App visual calls this turn's pre-tool gate allowed, by ACP call, and
-      // the transcript blocks of the allowed PreviewVisual calls.
       const visualCalls = new Map<string, 'show_visual' | 'preview_visual'>();
       const previewToolIds = new Set<string>();
       const previewTracker = createPreviewVisualTracker();
@@ -356,7 +346,6 @@ export class OpenCodeProvider implements AgentProvider {
             ? [patch.block.toolUseId]
             : [],
         );
-        // Strip any preview screenshot before the first delivery.
         const projected = projectPreviewVisualResult(
           {
             ...event,
@@ -469,14 +458,12 @@ export class OpenCodeProvider implements AgentProvider {
           try {
             binding = JSON.parse(await readFile(bindingFile, 'utf8'));
           } catch (error) {
-            if (
-              !(
-                error &&
-                typeof error === 'object' &&
-                'code' in error &&
-                error.code === 'ENOENT'
-              )
-            )
+            if (!(
+              error &&
+              typeof error === 'object' &&
+              'code' in error &&
+              error.code === 'ENOENT'
+            ))
               throw error;
           }
           if (
@@ -517,7 +504,6 @@ export class OpenCodeProvider implements AgentProvider {
             projectId: opts.projectId,
             worktreeId: opts.worktreeId,
             chatId: opts.chatId,
-            // As its route declares (CAN-10162 C4).
             chatTurn: opts.assistantMode !== 'pipeline-editor',
             provider: 'opencode',
             workspaceRoot: opts.cwd,
@@ -527,8 +513,6 @@ export class OpenCodeProvider implements AgentProvider {
           },
         );
         approval = currentApproval;
-        // OpenCode layers Claude Code's plugins on top of the selection, so it
-        // needs the chat's opt-outs even when no default layer applies.
         const context = await host.plugins.resolveEffectiveChatPluginContext(
           opts.pluginSelections,
           opts,
@@ -536,13 +520,6 @@ export class OpenCodeProvider implements AgentProvider {
         );
         const preferences =
           context.preferences ?? (await host.workspace.readPreferencesFile());
-        // The user's own home-folder skills and commands, and the plugins
-        // enabled in Claude Code, read the way Cursor and Copilot chats read
-        // them (design: 2026-10-05-cursor-inherited-capabilities). They are
-        // materialized into this chat's private capability root below, so
-        // the native runtime still reads no ambient configuration. A broken
-        // home folder must not stop the chat: a failed discovery inherits
-        // nothing.
         const { inherited, inheritedPluginRefs } =
           await host.plugins.discoverHomeCapabilities({
             cwd: opts.cwd,
@@ -568,9 +545,6 @@ export class OpenCodeProvider implements AgentProvider {
             'opencode-inherited-capabilities',
           );
         }
-        // Plugins enabled in Claude Code join resolution as inherited refs,
-        // each read from the folder Claude Code installed, so their MCP
-        // servers keep going through the proxy, snapshot and approvals.
         const hasInherited =
           inherited.skills.length > 0 ||
           inherited.commands.length > 0 ||
@@ -627,9 +601,6 @@ export class OpenCodeProvider implements AgentProvider {
         );
         inheritedCapabilityOverlay = undefined;
         if (managedDelegation) {
-          // Freeze the materialized home capabilities for this turn's
-          // delegates, as a Copilot chat does; the delegate reads private
-          // retained copies, never the home folders.
           const captured = await host.delegation.captureHomeCapabilities({
             root: capabilityRoot,
             projection: capabilities,
@@ -642,7 +613,6 @@ export class OpenCodeProvider implements AgentProvider {
             const text = `Some home capabilities could not be passed to delegates: ${Array.from(new Set(captured.skipped)).join(', ')}.`;
             if (!announcedNotices.has(text)) {
               announcedNotices.add(text);
-              // Child inheritance diagnostics do not belong in the parent chat.
               openCodeHostPort().logging.warn(
                 '[opencode-delegation-capabilities]',
                 text,
@@ -689,7 +659,6 @@ export class OpenCodeProvider implements AgentProvider {
         }
         const names = cursorCanopyMcpServerNames(serverMode);
         const cowork = host.workspace.isCoworkWorkspace(opts.projectId);
-        // Reuse the existing full interactive MCP tool allowlist and policy.
         const toolSurface = cowork
           ? ('opencode-acp-standalone' as const)
           : ('opencode-acp' as const);
@@ -765,9 +734,6 @@ export class OpenCodeProvider implements AgentProvider {
         };
         if (!ledger.decided && serverMode === 'default') {
           ledger.decided = true;
-          // The Cowork OpenCode route does not list the Ledger tools.
-          // Decided once, as for Cursor: a failed open leaves this session
-          // without Feed tools rather than failing the turn.
           const opened =
             !cowork && host.tools.mayExposeLedgerTools(ledgerTarget)
               ? await host.tools
@@ -787,27 +753,23 @@ export class OpenCodeProvider implements AgentProvider {
                     return null;
                   })
               : null;
-          // A session that ended while they opened never uses them.
           if (lifetime.signal.aborted) opened?.dispose();
           else ledger.tools = opened;
         }
         const ledgerTools = serverMode === 'default' ? ledger.tools : null;
-        // A normal turn opens with a bounded hint when entries assigned to
-        // this chat changed.
         const ledgerHint = ledgerTools
           ? await ledgerTools.assignmentHint()
           : undefined;
-        const token = randomBytes(32).toString('base64url');
+        const token =
+          host.mcp.sessionRouteToken?.() ??
+          randomBytes(32).toString('base64url');
         await proxy.registerCanopyWorktreeSessionRoute({
           turnSignal: runtime.signal,
           sessionKey: key,
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
-          // A chat tab's own turns: the Bot mode gate reads them
-          // (CAN-10162 C4). The pipeline editor's assistant has no chat tab.
           chatTurn: opts.assistantMode !== 'pipeline-editor',
-          // CAN-8019: the automation turn's republish context.
           ...artifactRepublishRuntimeFields(opts),
           interfaceTools: opts.interfaceTools ?? [],
           assistantMode: opts.assistantMode,
@@ -818,10 +780,6 @@ export class OpenCodeProvider implements AgentProvider {
           repoId: opts.selectedRepoId,
           sdkSessionId: sessionId ?? key,
           providerType: 'opencode',
-          // RequestSecrets on the `_ui` server: interactive root chats only.
-          // Tools only: this
-          // provider has no live environment for ambient secrets
-          // (agent-secrets/ambient-env.ts).
           ...(serverMode === 'default' && opts.executionContext === undefined
             ? {
                 secretRequests: true,
@@ -834,7 +792,6 @@ export class OpenCodeProvider implements AgentProvider {
           createdAt: Date.now(),
           hookHandler: () => undefined,
           toolSurface,
-          // Inherited Claude Code plugins count as loaded for this chat.
           pluginSelections: {
             ...context.selections,
             pluginRefs: [
@@ -977,6 +934,8 @@ export class OpenCodeProvider implements AgentProvider {
         );
         const memoryPolicy =
           await host.workspace.resolveLocalMemoryPolicy(opts);
+        const offerSuggestions =
+          suggestions !== undefined && (await suggestions.advertise());
         const result = await runOpenCodeTurn(
           {
             ...runtime,
@@ -1054,7 +1013,7 @@ export class OpenCodeProvider implements AgentProvider {
                     ),
               ledgerTools?.systemPrompt(),
               serverMode === 'default'
-                ? host.tools.buildLocalMemoryPromptNudge(
+                ? await host.tools.buildLocalMemoryPromptNudge(
                     preferences.localMemoryEnabled === true,
                     memoryPolicy.kind === 'scoped' &&
                       memoryPolicy.privateMemory,
@@ -1068,14 +1027,12 @@ export class OpenCodeProvider implements AgentProvider {
                       'use the supplied Ask User Question tool',
                     ),
                     'To revise a plan in this mode, return the complete updated <proposed_plan> block. Do not edit the saved plan file.',
-                    // The bookkeeping exception authorizeCursorMcpTool applies.
                     ...(ledgerTools
                       ? [host.tools.buildLedgerPlanModeInstruction('opencode')]
                       : []),
                   ].join('\n')
                 : DEFAULT_MODE_DEVELOPER_INSTRUCTIONS,
               'Use the supplied app tools directly. Native subagents, background scheduling, remote sessions, and plugin installation are unavailable. Do not work around denied operations.',
-              // Last, so it sits next to the text of the turn it opens.
               ledgerHint,
             ]
               .filter(Boolean)
@@ -1105,9 +1062,20 @@ export class OpenCodeProvider implements AgentProvider {
                 : openCodeToolDisplay(tool, opts.cwd);
             },
             emit: turnEmit,
+            ...(offerSuggestions && suggestions
+              ? {
+                  onPromptSuggestions: (update): void => {
+                    if (
+                      abort.signal.aborted ||
+                      lifetime.signal.aborted ||
+                      !turnState.ownsKeyResources()
+                    )
+                      return;
+                    suggestions.offer(update);
+                  },
+                }
+              : {}),
             onToolBlock: ({ toolUseId, toolCallId }) => {
-              // A block not yet tied to a gated call keeps its current trust:
-              // it was never recorded, or an earlier update recorded it.
               if (toolCallId === undefined) return;
               const key = visualCalls.get(toolCallId);
               if (key === 'show_visual') visualLedger.record(toolUseId);
@@ -1152,8 +1120,6 @@ export class OpenCodeProvider implements AgentProvider {
                   input.toolArgs,
                   input.toolCallId,
                 );
-                // Only the main app server's own visual tools render, and
-                // only for the call this gate allowed.
                 const visualKey =
                   allowed && serverMode === 'default'
                     ? resolveCursorCanopyToolKey(identity, toolSurface)
@@ -1165,7 +1131,6 @@ export class OpenCodeProvider implements AgentProvider {
                 )
                   visualCalls.set(input.toolCallId, visualKey);
                 else visualCalls.delete(input.toolCallId);
-                // Both HTTP proxies and stdio broker routes consume this approval.
                 if (allowed) {
                   if (approved.size >= 1024) return { decision: 'deny' };
                   const key = copilotMcpCallIdentity(
@@ -1199,6 +1164,7 @@ export class OpenCodeProvider implements AgentProvider {
                   input.toolArgs.command,
                   {
                     rtkBinaryPath: getBundledRtkBinaryPath(),
+                    commandEnv: runtime.env,
                     env: {
                       ...getEnhancedEnv({
                         includeCanopySecrets: false,
@@ -1226,7 +1192,6 @@ export class OpenCodeProvider implements AgentProvider {
           result.sessionId &&
           activeBinding?.sessionId === result.sessionId
         ) {
-          // Persist before the outer terminal event. Failed/cancelled turns retry the seed.
           await saveBinding({
             ...activeBinding,
             forkContextDigest: contextDigest,
@@ -1278,13 +1243,10 @@ export class OpenCodeProvider implements AgentProvider {
           throw new Error('Wait for the current OpenCode turn to finish.');
         const planningTurn = planMode;
         const planningModel = model;
-        // The turn applies the settings current at send. A later setter only
-        // records the value for the next turn (`settingApplication`).
         const requested: AgentSessionTurnSettings = {
           ...(model ? { model } : {}),
           ...(thinking !== undefined ? { thinkingLevel: thinking } : {}),
         };
-        // Unknown until the turn clamps the effort to the model's levels.
         turnSettings = undefined;
         const abort = new AbortController();
         const turnId = sendOptions?.userMessageId ?? randomUUID();
@@ -1344,7 +1306,6 @@ export class OpenCodeProvider implements AgentProvider {
               cursorCanopyMcpServerNames(serverMode).main,
               deferredLoadIds,
             )) {
-              // Do not await continuation here: it must retire this turn first.
               host.approvals.deferredToolsReloadCoordinator.markOpenCodeResultDelivered(
                 opts,
                 receipt,
@@ -1360,8 +1321,12 @@ export class OpenCodeProvider implements AgentProvider {
               paths: [...sendOptions.attachments.paths],
             }
           : undefined;
-        // Trusted ShowVisual calls of this turn; closed after its final drain.
         const visualLedger = host.tools.openTurnLedger({
+          projectId: opts.projectId,
+          worktreeId: opts.worktreeId,
+          chatId: opts.chatId,
+        });
+        const suggestions = acpChatTurnSuggestions(sendOptions, interfacePort, {
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
@@ -1374,6 +1339,7 @@ export class OpenCodeProvider implements AgentProvider {
           visualLedger,
           sendOptions?.userMessageId,
           attachments,
+          suggestions,
         )
           .catch((error: unknown) => ({
             type: 'result',
@@ -1434,6 +1400,7 @@ export class OpenCodeProvider implements AgentProvider {
                 : 'OpenCode output could not be saved.',
           }))
           .then(async (result: Record<string, unknown>) => {
+            finishing = abort;
             active = undefined;
             output = undefined;
             turnState.markTurnIdle();
@@ -1449,7 +1416,6 @@ export class OpenCodeProvider implements AgentProvider {
               ...(sessionId ? { providerSessionId: sessionId } : {}),
               endedAtMs: Date.now(),
               outcome,
-              // A completed turn's result is its reply, not a reason.
               ...(outcome !== 'completed' && typeof result.result === 'string'
                 ? { terminalReason: result.result }
                 : {}),
@@ -1478,6 +1444,26 @@ export class OpenCodeProvider implements AgentProvider {
                 : result,
               sendOptions?.userMessageId,
             );
+            const terminalDelivered = await drainChatSessionEvents(
+              opts.projectId,
+              opts.worktreeId,
+              opts.chatId,
+            ).then(
+              () => true,
+              () => false,
+            );
+            void suggestions
+              ?.finish(
+                terminalDelivered ? outcome : 'failed',
+                () =>
+                  !abort.signal.aborted &&
+                  !lifetime.signal.aborted &&
+                  currentTurn === turnId,
+              )
+              .finally(() => {
+                if (finishing === abort) finishing = undefined;
+              });
+            if (!suggestions && finishing === abort) finishing = undefined;
           });
         active = { abort, done };
       },
@@ -1486,6 +1472,7 @@ export class OpenCodeProvider implements AgentProvider {
       cancel: async () => {
         const turn = active;
         turn?.abort.abort();
+        if (!turn) finishing?.abort();
         approval?.invalidatePending?.();
         managedDelegation?.retireTurn();
         await turn?.done;
@@ -1521,8 +1508,6 @@ export class OpenCodeProvider implements AgentProvider {
         approval?.setMode(mode);
         return Promise.resolve();
       },
-      // Each turn selects and acknowledges its model and effort before its
-      // prompt, so a change cannot reach a turn that is already running.
       settingApplication: { model: 'next_turn', thinkingLevel: 'next_turn' },
       getAppliedTurnSettings: () =>
         turnSettings ? { ...turnSettings } : undefined,

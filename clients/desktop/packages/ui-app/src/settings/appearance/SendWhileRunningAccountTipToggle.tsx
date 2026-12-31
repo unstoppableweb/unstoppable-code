@@ -13,11 +13,6 @@ import {
   type SendWhileRunningAccountState,
 } from './send-while-running-account-choice';
 
-/**
- * The account's "When a turn is running" picker inside a composer's steer tip
- * (CAN-10289): the choice Account → Appearance shows, never a second one.
- * The composer passes the state it reads for its sends.
- */
 export function SendWhileRunningAccountTipToggle({
   state,
   onChange,

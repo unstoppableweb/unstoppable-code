@@ -35,7 +35,6 @@ type DialogActionFooterProps = Omit<
   wrap?: boolean;
 };
 
-/** An action row attached to the bottom of a dialog or panel. */
 export function DialogActionFooter({
   padding = 'default',
   gap = 'tight',

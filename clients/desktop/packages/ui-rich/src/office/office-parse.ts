@@ -56,11 +56,6 @@ export type OfficeParseResult =
   | DocxParseResult
   | XlsxParseResult
   | PptxParseResult;
-/**
- * What a failed parse posts: the thrown value's class and system code, never
- * its message, which can quote document content. Hosts validate both against
- * their allowlists before recording anything.
- */
 export interface OfficeParseFailure {
   readonly name?: string;
   readonly code?: string;
@@ -149,9 +144,6 @@ interface WorkbookBudget {
   textBytes: number;
 }
 
-// SheetJS mixes bang-prefixed metadata and address-keyed cells in an untyped
-// index signature. This type-only view describes the keys used below without
-// changing the vendor output or the parser's admission and budget checks.
 type PreviewWorksheet = Pick<WorkSheet, '!ref' | '!merges'> & {
   readonly '!fullref'?: string;
 } & Readonly<Record<string, CellObject | undefined>>;
@@ -216,14 +208,12 @@ function sheetModel(
   }
   const merges = mergeRanges
     .filter((merge) => merge.s.r < visibleRows && merge.s.c < visibleCols)
-    .map(
-      (merge): XlsxMerge => ({
-        startRow: merge.s.r,
-        startCol: merge.s.c,
-        endRow: Math.min(merge.e.r, visibleRows - 1),
-        endCol: Math.min(merge.e.c, visibleCols - 1),
-      }),
-    );
+    .map((merge): XlsxMerge => ({
+      startRow: merge.s.r,
+      startCol: merge.s.c,
+      endRow: Math.min(merge.e.r, visibleRows - 1),
+      endCol: Math.min(merge.e.c, visibleCols - 1),
+    }));
   return { name, rowCount, colCount, rows, merges, hasFormulas };
 }
 
@@ -235,8 +225,6 @@ export function parseXlsxWorkbook(bytes: ArrayBuffer): XlsxParseResult {
   return boundedResult({
     kind: 'xlsx',
     sheets: SheetNames.map((name, index) => {
-      // Multiple sheet names may reference the same XML part. Keep only one
-      // vendor worksheet alive so aliases cannot multiply source allocations.
       const workbook = read(data, {
         type: 'array',
         sheets: index,

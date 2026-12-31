@@ -44,16 +44,7 @@ import { overlaySourceRepos } from '../workspace/source-overlay';
 import type { WorkspaceConfigNormalizer } from '../workspace/workspace-config-normalizer';
 import type { WorkspaceConfigFile } from '../workspace/workspace-config-types';
 import { worktreeCheckoutRootOfManifest } from '../workspace/worktree-checkout-location';
-
-/*
- * CAN-9912 L6 row 67 (`worktree:check-removal-admission` ->
- * `core.worktree.removalAdmission.check`): read-only preview of CAN-5158
- * source admission for ordinary worktree archive/delete. Reads workspace
- * metadata, worktrees, archived-container manifests/staged descriptors, and
- * checkout `.git` pointers under `dataRoot`, and probes `rev-parse
- * --git-common-dir` through the daemon's read-only Git port. Writes nothing
- * and reserves nothing.
- */
+import { journalComparisonPath } from './discard-paths';
 
 export const REMOVAL_ADMISSION_FILE_MAX_BYTES = 8 * 1024 * 1024;
 
@@ -107,18 +98,11 @@ export interface WorktreeRemovalAdmissionReaderOptions {
   readonly dataRoot: string;
   readonly canopyJson: CanopyJsonSourcePort;
   readonly normalizer: WorkspaceConfigNormalizer;
-  /** Resolves a linked worktree path to its reference repo root (like main's `resolveProjectReferenceRepoPath`). */
   readonly resolveReferenceRepoPath?: ReferenceRepoRoot;
-  /** Runs read-only `git rev-parse --git-common-dir` against `repositoryPath`; rejects if unavailable. */
   readonly probeGitCommonDir: (
     repositoryPath: string,
     signal: AbortSignal,
   ) => Promise<string>;
-  /**
-   * Runs read-only `git rev-parse --verify --quiet <ref>^{object}` against
-   * `repositoryPath`, used to verify pinned commits/refs in legacy pre-PR
-   * staged descriptors with a teardown journal.
-   */
   readonly readGitRefObject: (
     repositoryPath: string,
     ref: string,
@@ -604,10 +588,6 @@ function refused(worktreeId: string): CoreWorktreeRemovalAdmissionCheckResult {
   };
 }
 
-/**
- * Creates the read-only worktree removal source admission reader over
- * `dataRoot` and the daemon's read-only Git port.
- */
 export function createWorktreeRemovalAdmissionReader(
   options: WorktreeRemovalAdmissionReaderOptions,
 ): WorktreeRemovalAdmissionReader {
@@ -865,9 +845,16 @@ export function createWorktreeRemovalAdmissionReader(
         });
         const canonicalPath = resolve(args.checkoutPath);
         if (
-          resolve(parsed.teardown.canonicalPath) !== canonicalPath ||
-          resolve(parsed.teardown.quarantinePath) !==
-            quarantinePathFor(canonicalPath)
+          (await journalComparisonPath(
+            options.dataRoot,
+            args.workspaceId,
+            parsed.teardown.canonicalPath,
+          )) !== canonicalPath ||
+          (await journalComparisonPath(
+            options.dataRoot,
+            args.workspaceId,
+            parsed.teardown.quarantinePath,
+          )) !== quarantinePathFor(canonicalPath)
         ) {
           throw new Error(
             'Archived Git recovery paths failed integrity validation.',
@@ -1140,7 +1127,6 @@ export function createWorktreeRemovalAdmissionReader(
   };
 }
 
-/** `core.worktree.removalAdmission.check` for the launching desktop's proven peer. */
 export function createCoreWorktreeRemovalAdmissionModule(
   reader: WorktreeRemovalAdmissionReader,
 ): RuntimeModule {

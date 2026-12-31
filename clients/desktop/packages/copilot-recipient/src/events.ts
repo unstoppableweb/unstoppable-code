@@ -5,10 +5,17 @@ import {
   redactCopilotTextParts,
   redactCopilotToolValue,
 } from './text-redaction';
+import { copilotToolOutput } from './shortened-text';
 import { copilotNativeOperations, isCopilotRecord } from './tool-input';
 import { CopilotRecipientFailure } from './failure';
+import type { CopilotWireBounds } from './wire-bounds';
 
-/** Vendor events become the canonical patch format; raw SDK logs are not persisted. */
+const UNBOUNDED: CopilotWireBounds = {
+  id: (value) => value,
+  name: (value) => value,
+  input: (value) => JSON.stringify(value),
+};
+
 export class CopilotEventProjection {
   private readonly seen = new Set<string>();
   private readonly blocks = new Map<
@@ -44,9 +51,9 @@ export class CopilotEventProjection {
     private readonly turnId: string,
     private readonly cwd: string,
     private readonly secretValues: readonly string[] = [],
+    private readonly bounds: CopilotWireBounds = UNBOUNDED,
   ) {}
 
-  /** Secret-bearing unattended runs release complete text only, including on failure. */
   drain(): Record<string, unknown>[] {
     if (!this.secretValues.length || this.drained) return [];
     this.drained = true;
@@ -78,8 +85,6 @@ export class CopilotEventProjection {
         else output.set(part.block, masked[index]);
       });
     };
-    // Transcript slots and tool completions can have different orders. Mask
-    // both, including boundaries between assistant text and tool output.
     mask(slots);
     mask(this.contentOrder);
     for (const [id, value] of Array.from(text))
@@ -124,14 +129,12 @@ export class CopilotEventProjection {
         'Copilot response exceeded the local chat limit.',
         'limit',
       );
-    // Native subagents are excluded. Never flatten an unexpected child's output
-    // into the root answer or imply that it ran under a managed child grant.
     if (event.agentId) return undefined;
     const timestamp = Date.parse(event.timestamp);
     switch (event.type) {
       case 'assistant.message_delta':
         return this.updateText(
-          `message:${event.data.messageId}`,
+          `message:${this.bounds.id(event.data.messageId)}`,
           'text',
           event.data.deltaContent,
           true,
@@ -139,7 +142,7 @@ export class CopilotEventProjection {
         );
       case 'assistant.message':
         return this.updateText(
-          `message:${event.data.messageId}`,
+          `message:${this.bounds.id(event.data.messageId)}`,
           'text',
           event.data.content,
           false,
@@ -147,7 +150,7 @@ export class CopilotEventProjection {
         );
       case 'assistant.reasoning_delta':
         return this.updateText(
-          `reasoning:${event.data.reasoningId}`,
+          `reasoning:${this.bounds.id(event.data.reasoningId)}`,
           'thinking',
           event.data.deltaContent,
           true,
@@ -155,7 +158,7 @@ export class CopilotEventProjection {
         );
       case 'assistant.reasoning':
         return this.updateText(
-          `reasoning:${event.data.reasoningId}`,
+          `reasoning:${this.bounds.id(event.data.reasoningId)}`,
           'thinking',
           event.data.content,
           false,
@@ -163,13 +166,15 @@ export class CopilotEventProjection {
         );
       case 'tool.execution_start': {
         const data = event.data;
+        const callId = this.bounds.id(data.toolCallId);
         const server = data.mcpConfigServerName ?? data.mcpServerName;
-        const toolName =
+        const toolName = this.bounds.name(
           server && data.mcpToolName
             ? `mcp__${server}__${data.mcpToolName}`
             : data.toolName === 'ask_user'
               ? 'AskUserQuestion'
-              : data.toolName;
+              : data.toolName,
+        );
         const args = isCopilotRecord(data.arguments)
           ? data.arguments
           : undefined;
@@ -190,7 +195,7 @@ export class CopilotEventProjection {
                 ],
               }
             : (data.arguments ?? {});
-        this.tools.set(data.toolCallId, toolName);
+        this.tools.set(callId, toolName);
         const operation = copilotNativeOperations(
           data.toolName,
           data.arguments,
@@ -198,43 +203,39 @@ export class CopilotEventProjection {
         )?.[0];
         const tool: PersistedChatBlock = {
           type: 'tool_use',
-          toolUseId: `${this.turnId}:${data.toolCallId}`,
+          toolUseId: `${this.turnId}:${callId}`,
           toolName,
-          input: JSON.stringify(
+          input: this.bounds.input(
             redactCopilotToolValue(input, this.secretValues),
           ),
           ...(operation
             ? {
                 display: {
                   toolName: operation.tool,
-                  input: JSON.stringify(
+                  input: this.bounds.input(
                     redactCopilotToolValue(operation.input, this.secretValues),
                   ),
                 },
               }
             : {}),
         };
-        return this.toolPatch(`tool:${data.toolCallId}`, timestamp, [
+        return this.toolPatch(`tool:${callId}`, timestamp, [
           { index: 0, block: tool },
         ]);
       }
       case 'tool.execution_complete': {
         const data = event.data;
-        const started = this.tools.has(data.toolCallId);
-        return this.toolPatch(`tool:${data.toolCallId}`, timestamp, [
+        const callId = this.bounds.id(data.toolCallId);
+        const started = this.tools.has(callId);
+        return this.toolPatch(`tool:${callId}`, timestamp, [
           {
             index: started ? 1 : 0,
             block: {
               type: 'tool_result',
-              toolUseId: `${this.turnId}:${data.toolCallId}`,
-              toolName: this.tools.get(data.toolCallId) ?? 'Copilot tool',
+              toolUseId: `${this.turnId}:${callId}`,
+              toolName: this.tools.get(callId) ?? 'Copilot tool',
               output: redactCopilotTextParts(
-                [
-                  data.result?.detailedContent ??
-                    data.result?.content ??
-                    data.error?.message ??
-                    '',
-                ],
+                [copilotToolOutput(data)],
                 this.secretValues,
               )[0],
               isError: !data.success,

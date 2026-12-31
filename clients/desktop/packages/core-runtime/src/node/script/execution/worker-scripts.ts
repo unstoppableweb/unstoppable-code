@@ -65,20 +65,13 @@ import {
   type ScriptRunWriterFence,
 } from './script-run-log';
 
-/** When a run's process is identified again, after its shell may have exec'd its command (CAN-6482). */
 const SCRIPT_CHILD_REFRESH_MS = 2_000;
 
-/** Where a run executes and the environment it gets, on this worker. */
 export interface ScriptExecutionPlace {
   cwd: string;
   env: NodeJS.ProcessEnv;
 }
 
-/**
- * The trusted host side of `worker.script.*`: process effects, the run-log
- * location and durability, and the projection of a portable scope and
- * context onto this worker's checkouts and environment.
- */
 export interface ScriptExecutionWorkerHost
   extends ScriptProcessHost, Pick<ScriptTerminalHost, 'revealTerminal'> {
   readonly secrets: ExecutionSecretSource;
@@ -87,31 +80,17 @@ export interface ScriptExecutionWorkerHost
   readonly logPaths: ScriptRunLogPaths;
   readonly logFiles: RunLogFiles;
   readonly writerFence?: ScriptRunWriterFence;
-  /** Serializes this host's run-log writes with other processes' (CAN-5839). */
   readonly logLock?: RunLogProcessLock;
-  /**
-   * The checkout and environment a context names. Throws
-   * {@link scriptContextUnavailableError} when it does not exist here.
-   */
   resolvePlace(
     scope: WorkerScriptExecuteParams['scope'],
     context: WorkerScriptContext,
     secrets: RedeemedExecutionSecrets,
     execution: CanopyHostExecution | undefined,
   ): Promise<ScriptExecutionPlace>;
-  /**
-   * This worker's `worker.terminal` port, for runs that need a terminal
-   * (CAN-5082). Loaded on first use so ordinary runs never load the PTY
-   * backend; a host without terminals refuses those runs.
-   */
   terminals?(): Promise<ScriptTerminalPort>;
   warn?(message: string, details: Record<string, unknown>): void;
 }
 
-/**
- * What an in-process caller sees of a run while it executes. The daemon
- * carries none of this until CAN-5087; its clients read the run log.
- */
 export interface ScriptExecutionObserver {
   onProcessStarted?(): void;
   onLines?(lines: string[]): void;
@@ -120,26 +99,21 @@ export interface ScriptExecutionObserver {
 }
 
 export interface ScriptExecuteOptions {
-  /** Already redeemed by the caller; `params.secrets` is then not redeemed again. */
+  readonly beforeSpawn?: () => Promise<void>;
   readonly secrets?: RedeemedExecutionSecrets;
-  /** The request's host execution (CAN-5496), passed to `resolvePlace`. */
   readonly execution?: CanopyHostExecution;
-  /** Lines reach observers that subscribe after it starts: a run served over the protocol. */
   readonly relayLines?: boolean;
 }
 
-/** Notifies a run's in-process observers of a run another host executes (CAN-5087). */
 export interface ScriptExecutionRelay {
   processStarted(): void;
   lines(lines: string[]): void;
   finished(outcome: ScriptProcessOutcome): void;
 }
 
-/** `starting`: dispatched, its process not yet started. */
 export type ScriptExecutionState = 'absent' | 'starting' | 'running';
 
 export interface WorkerScriptHandlerOptions {
-  /** The run outlives its request: only a cancel, its timeout or the host's stop ends it (the daemon). */
   readonly detached?: boolean;
 }
 
@@ -203,7 +177,6 @@ function toExecuteResult(
   };
 }
 
-/** A failed log append's system code, never its message or path. */
 function logDrop(
   error: unknown,
 ): NonNullable<WorkerScriptExecuteResult['logTruncated']> {
@@ -211,32 +184,19 @@ function logDrop(
   return code === undefined ? {} : { errno: code };
 }
 
-/**
- * The worker side of script execution (CAN-4143): the process runner, the
- * registry of running scripts, and the durable run log, behind
- * `worker.script.*`. Interactive runs execute in the worker's own terminals
- * (CAN-5082); hook commands (CAN-4146) run here without a dispatch record
- * and join the same registry.
- */
 export class ScriptExecutionWorker {
   readonly registry = new ScriptRunRegistry();
   readonly logs: ScriptRunLogStore;
   private readonly observers = new Map<string, Set<ScriptExecutionObserver>>();
   private readonly inFlight = new Set<Promise<WorkerScriptExecuteResult>>();
-  /** Every executing run's stop, from its acceptance on. */
   private readonly stops = new Map<string, AbortController>();
   private stopping = false;
   private readonly executing = new Set<string>();
-  /** Every executing run whose process has not started, recorded or not. */
   private readonly unstarted = new Set<string>();
   private readonly executingScopes = new Map<
     string,
     WorkerScriptExecuteParams['scope']
   >();
-  /**
-   * Logged runs between their dispatch and their process's start, so a stop
-   * in that window cancels them before anything is spawned.
-   */
   private readonly starting = new Map<
     string,
     {
@@ -259,7 +219,6 @@ export class ScriptExecutionWorker {
     });
   }
 
-  /** Observe a run by its execution id; register before executing it. */
   observe(executionId: string, observer: ScriptExecutionObserver): () => void {
     let set = this.observers.get(executionId);
     if (!set) {
@@ -294,19 +253,10 @@ export class ScriptExecutionWorker {
       }
   }
 
-  /**
-   * Run a process on this worker without a run log or dispatch record: the
-   * hook runner's commands until CAN-4146 moves them.
-   */
   runProcess(options: RunScriptProcessOptions): Promise<ScriptProcessOutcome> {
     return runScriptProcess(this.host, this.registry, options);
   }
 
-  /**
-   * Run a command in one of this worker's terminals without a run log or
-   * dispatch record: the hook runner's interactive commands until CAN-4146
-   * moves them. Refuses when the host has no terminals.
-   */
   runTerminal(
     options: RunScriptTerminalOptions,
   ): Promise<ScriptProcessOutcome> {
@@ -320,7 +270,6 @@ export class ScriptExecutionWorker {
     );
   }
 
-  /** Whether a run with this execution id executes here, in this worktree. */
   executionState(
     executionId: string,
     scope: WorkerScriptScope,
@@ -335,10 +284,6 @@ export class ScriptExecutionWorker {
     return this.unstarted.has(executionId) ? 'starting' : 'running';
   }
 
-  /**
-   * Logged runs not yet started, which may be in neither the registry nor
-   * the run log yet; a run leaves this list as the registry takes it.
-   */
   startingRuns(): {
     readonly projectId: string;
     readonly worktreeId: string;
@@ -360,7 +305,6 @@ export class ScriptExecutionWorker {
     );
   }
 
-  /** The observers of a run another host executes. */
   relay(executionId: string): ScriptExecutionRelay {
     return {
       processStarted: (): void =>
@@ -413,10 +357,6 @@ export class ScriptExecutionWorker {
     return run;
   }
 
-  /**
-   * The host's stop: refuses new runs, stops every executing run, started or
-   * not, and resolves once each has ended with its run log written.
-   */
   async stop(): Promise<void> {
     this.stopping = true;
     this.stops.forEach((stop) => stop.abort());
@@ -500,7 +440,6 @@ export class ScriptExecutionWorker {
       record !== undefined &&
       projectId !== undefined &&
       worktreeId !== undefined;
-    // The host's fences refuse a start before its log is written.
     if (logged) this.host.assertStartAllowed?.(projectId, worktreeId);
     let ref: ScriptRunLogRef | null = null;
     if (logged)
@@ -514,11 +453,9 @@ export class ScriptExecutionWorker {
         })
         .catch(() => null);
     let appending: Promise<void> = Promise.resolve();
-    // The first dropped append: the log misses lines, so it is not recorded.
     const log: { dropped?: WorkerScriptExecuteResult['logTruncated'] } = {};
     let outcome: ScriptProcessOutcome;
     if (signal.aborted) {
-      // Stopped while it was starting: nothing is spawned.
       outcome = {
         success: false,
         exitCode: null,
@@ -538,9 +475,6 @@ export class ScriptExecutionWorker {
       this.notify(executionId, (observer) => observer.onFinished?.(outcome));
       return toExecuteResult(executionId, outcome, recorded);
     }
-    // Lines are buffered only for a run log, a run an output stream can
-    // join, or a line observer: an If Command gate reads raw output and
-    // keeps its own cap.
     const onChunk =
       ref !== null ||
       options.relayLines === true ||
@@ -557,14 +491,10 @@ export class ScriptExecutionWorker {
           }
         : undefined;
     const onProcessStarted = (): void => {
-      // The registry reaches it from here on.
       this.starting.delete(executionId);
       this.unstarted.delete(executionId);
       this.notify(executionId, (observer) => observer.onProcessStarted?.());
     };
-    // A restart can then prove the process is this run's before a reap
-    // (CAN-6482). The record is refreshed once the shell has had time to
-    // exec a lone command, which changes the executable the OS reports.
     const onProcessPid = (pid: number): void => {
       const logRef = ref;
       if (logRef === null) return;
@@ -587,12 +517,14 @@ export class ScriptExecutionWorker {
           ...(ref ? { logRef: ref } : {}),
         }
       : undefined;
-    // A recorded run's processes carry its id, so a later group Force stop
-    // can tie each one to it (CAN-6601).
     const runEnv: NodeJS.ProcessEnv = logged
       ? { ...place.env, [SCRIPT_RUN_MARKER_ENV]: executionId }
       : place.env;
     try {
+      if (options.beforeSpawn) {
+        await options.beforeSpawn();
+        signal.throwIfAborted();
+      }
       outcome = params.terminal
         ? await this.runTerminal({
             script: params.command,
@@ -620,8 +552,6 @@ export class ScriptExecutionWorker {
             backgroundPriority: params.priority === 'background',
             signal,
             ...(onChunk ? { onChunk } : {}),
-            // A run log keeps whole lines to its own budget; a relay keeps
-            // no more of a line than the output cap.
             ...(onChunk && ref === null
               ? { maxLineLength: MAX_SCRIPT_OUTPUT_BYTES }
               : {}),
@@ -635,7 +565,6 @@ export class ScriptExecutionWorker {
             ...(tracking ? { tracking } : {}),
           });
     } catch (error) {
-      // A start refused after the log began still closes the log.
       const logRef = ref;
       if (logRef) {
         await appending;
@@ -690,9 +619,7 @@ export class ScriptExecutionWorker {
     starting.forEach(([, run]) => run.stop.abort());
     const [stopped, started] = await Promise.all([
       params.drain === true
-        ? // Ends each run's whole process tree and settles once it has exited
-          // (CAN-5839): a stop settles when the shell does.
-          this.registry
+        ? this.registry
             .drainMatchingConfirmed(
               target,
               (tracking) =>
@@ -764,10 +691,6 @@ export class ScriptExecutionWorker {
     return { cleared: outcome === 'cleared' };
   }
 
-  /**
-   * An orphaned run's live group members once its leader has exited, for the
-   * user's confirmation of a group Force stop (CAN-6601).
-   */
   async groupMembers(
     params: WorkerScriptExecutionGroupMembersParams,
   ): Promise<WorkerScriptExecutionGroupMembersResult> {
@@ -783,7 +706,6 @@ export class ScriptExecutionWorker {
     if (listing.kind === 'unsupported') throw groupsUnavailableError();
     if (listing.kind !== 'members')
       return { state: listing.kind, offerable: false, members: [] };
-    // A group too large to show whole is never offered.
     const shown = listing.members.slice(0, WORKER_SCRIPT_GROUP_MAX_MEMBERS);
     return {
       state: 'listed',
@@ -798,7 +720,6 @@ export class ScriptExecutionWorker {
     };
   }
 
-  /** `null` when the key's latest run isn't the orphaned run the Stop names. */
   async orphanSpawner(
     params: WorkerScriptExecutionStopParams,
   ): Promise<string | undefined | null> {
@@ -844,11 +765,6 @@ export class ScriptExecutionWorker {
     }
   }
 
-  /**
-   * A user's confirmed group Force stop (CAN-6601): refused without the
-   * confirmation and the members the user saw, or when the group read again
-   * now isn't the one confirmed.
-   */
   private async stopOrphanGroup(
     params: WorkerScriptExecutionStopParams,
   ): Promise<WorkerScriptExecutionStopResult> {
@@ -950,7 +866,6 @@ export interface WorkerScriptHandlers {
   };
 }
 
-/** The `worker.script.*` handlers over one worker's script execution. */
 export function createWorkerScriptHandlers(
   worker: ScriptExecutionWorker,
   options: WorkerScriptHandlerOptions = {},
@@ -975,9 +890,6 @@ export function createWorkerScriptHandlers(
       'worker.script.execution.list': (params) => worker.list(params),
     },
     instructions: {
-      // The run belongs to the request that started it unless the host
-      // detaches it (the daemon, CAN-5087): its abort (a cancelled dispatch,
-      // or the caller's cancellation) stops the process.
       'worker.script.execute': (params, context) =>
         executions.run(context, params, () =>
           worker.execute(

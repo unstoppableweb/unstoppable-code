@@ -2,15 +2,11 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { handleCloudRequest } from '../mock-server/routes/cloud.mjs';
 
-/** Per-test Cloud transport. Other Cloud routes use the suite's existing implementation. */
 export async function startCuratedPipelinesCloud({
   reviewName = 'Curated review workflow',
   triggerType = 'dispatch',
 } = {}) {
   const counts = { lists: 0, details: 0, queries: [] };
-  // `listGate`, when set to a promise, holds catalog list responses until it
-  // settles, so a spec can observe a refresh while it is in flight.
-  /** @type {{ offline: boolean, changed: boolean, listGate: Promise<void> | null }} */
   const state = { offline: false, changed: false, listGate: null };
   const rawPipeline = `name: ${reviewName}\non: ${triggerType}\nscope: [directory]\njobs:\n  review:\n    steps:\n      - run: |\n          echo reviewed\n${'          # Large reviewed definition content.\n'.repeat(6000)}`;
   const hash = createHash('sha256').update(rawPipeline).digest('hex');
@@ -69,10 +65,6 @@ export async function startCuratedPipelinesCloud({
         const q = (url.searchParams.get('q') ?? '').toLowerCase();
         const items = summaries.filter(
           (row) =>
-            // `key` is matched alongside name and description because the real
-            // curated endpoint searches the slug too — a spec that searches by
-            // key would otherwise pass against production and fail here, which
-            // is the wrong direction for a fake to diverge.
             (row.key.toLowerCase().includes(q) ||
               row.name.toLowerCase().includes(q) ||
               row.shortDescription.toLowerCase().includes(q)) &&

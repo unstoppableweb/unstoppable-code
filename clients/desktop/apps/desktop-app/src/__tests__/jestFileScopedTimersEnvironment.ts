@@ -6,22 +6,6 @@ const noop = (): void => undefined;
 type Environment = InstanceType<typeof TestEnvironment>;
 type ModernTimers = NonNullable<Environment['fakeTimersModern']>;
 
-/*
- * A file that relaunches main with `jest.resetModules()` loads a fresh module
- * set each time, a few hundred megabytes for main's graph. Two Jest internals
- * kept every earlier set until the file ended, so one golden outgrew a
- * worker's 4 GB heap on CI (CAN-8098). The two helpers below let an earlier
- * set be collected once nothing of the test's own holds it.
- */
-
-/**
- * Jest keeps every global a file replaces until the file ends, so each fake
- * clock that `jest.useRealTimers()` or another `jest.useFakeTimers()`
- * uninstalls stays reachable, and so do the callbacks still pending on it.
- * Once uninstalled those timers can only fire through an advance still
- * running on that clock, such as one whose callback switched clocks, so clear
- * them first, or, while an advance runs, once every advance has settled.
- */
 function clearFakeTimersBeforeUninstall(
   timers: Environment['fakeTimersModern'],
 ): void {
@@ -104,13 +88,6 @@ function clearFakeTimersBeforeUninstall(
   };
 }
 
-/**
- * `jest.spyOn` records a restore for `jest.restoreAllMocks()`, and the spy's
- * own `mockRestore()` leaves it recorded, holding the spied object, such as a
- * module's exports, until the file ends. Every spy gets its mock and restore
- * from the mocker's `_makeComponent`, so tie each mock's `mockRestore()` to
- * forgetting exactly the restore it was made with.
- */
 function forgetRestoredSpies(mocker: Environment['moduleMocker']): void {
   if (mocker === null) {
     throw new Error(
@@ -156,17 +133,12 @@ function forgetRestoredSpies(mocker: Environment['moduleMocker']): void {
   });
 }
 
-/** The part of a jest-circus describe block `releaseFinishedTests` reads. */
 interface DescribeBlock {
   readonly parent?: DescribeBlock;
   readonly children?: readonly unknown[];
   readonly hooks?: readonly unknown[];
 }
 
-/**
- * The values Jest's global proxy keeps after a file replaced or deleted
- * them on the global, to scrub at teardown.
- */
 function leftoverGlobals(environment: Environment): unknown[] {
   const proxy: unknown = Reflect.get(environment, '_globalProxy');
   const leftovers: unknown =
@@ -178,7 +150,6 @@ function leftoverGlobals(environment: Environment): unknown[] {
       'jest-environment-node no longer keeps replaced globals in _globalProxy.leftovers; update jestFileScopedTimersEnvironment.',
     );
   }
-  // Jest reassigns the array only in its own teardown.
   return leftovers;
 }
 
@@ -267,19 +238,8 @@ function releaseDescribeFunctions(
   }
 }
 
-/**
- * Jest runs many test files in one worker process, and a file's teardown
- * leaves the real timers it armed running. An unref'd debounce, such as the
- * observability service's flush, then fires while a later file in the worker
- * runs: it writes with the earlier file's data root, through the `node:fs`
- * module every file in the worker shares, so a golden guarding its own data
- * root sees a write it never made (CAN-7662). Cancel a file's pending timers
- * when its environment tears down, and any it arms afterwards, as if each file
- * ran in its own process.
- */
 export default class FileScopedTimersEnvironment extends TestEnvironment {
   private readonly pending = new Set<NodeJS.Timeout>();
-  /** The real timers the running test armed, with `releaseFinishedTests`. */
   private readonly armedByTest: { current: Set<NodeJS.Timeout> | null } = {
     current: null,
   };
@@ -360,8 +320,6 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
       clearInterval: clearFileTimer,
     };
     Object.assign(this.global, fileTimers);
-    // Legacy fake timers saved the real APIs before this constructor replaced
-    // them, and useRealTimers() would put those back untracked.
     const legacyApis: unknown =
       this.fakeTimers === null
         ? undefined
@@ -374,37 +332,7 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
     Object.assign(legacyApis, fileTimers);
     clearFakeTimersBeforeUninstall(this.fakeTimersModern);
     forgetRestoredSpies(this.moduleMocker);
-    /*
-     * Opt-in, with the docblock `@jest-environment-options
-     * {"releaseFinishedTests": true}`, for a file that relaunches main with
-     * `jest.resetModules()` in test after test. These references held each
-     * relaunched module set, a few hundred megabytes, after the test that
-     * made it ended, so goldens outgrew a worker's heap (CAN-9907, CAN-10767):
-     * - a module singleton's real timer, such as a retry that re-arms for
-     *   half an hour: cancel the real timers a test armed, its hooks
-     *   included, once it ends, and the rest as each top-level describe ends;
-     * - every value a test replaced or deleted on the global, such as a
-     *   jsdom window with a mounted React tree, which Jest keeps until the
-     *   file ends: forget those once each test ends;
-     * - each finished test's and hook's function, which Jest keeps until the
-     *   file ends and which closes over its describe's module handles: drop
-     *   them once their describe ends, after its last retry;
-     * - each finished test's and hook's lazy definition stack, which keeps
-     *   the describe callback alive: format it unless Jest still needs to
-     *   set its message for a recorded failure (CAN-10767).
-     * Two limits follow. A timer a test armed doesn't outlive it, not even
-     * into its describe's `afterAll`, and not when a module loaded in
-     * `beforeAll` armed it lazily and keeps its handle, so a guard such as
-     * `if (timer) return` in that module never arms it again; relaunch such
-     * a module in each test instead. A timer that work a test left running
-     * arms after the test ends is the next test's, or, armed before that test
-     * starts, lasts until its top-level describe ends. And tests can't run
-     * concurrently, since each timer belongs to the one test running.
-     * Only an opted-in file gets the handler: Jest awaits it on every event,
-     * which would shift other files' microtask order.
-     */
     const options = args[0].projectConfig.testEnvironmentOptions;
-    // The opt-in's earlier name would otherwise turn it off without a word.
     if (options['cancelRealTimersPerDescribe'] !== undefined) {
       throw new Error(
         'The cancelRealTimersPerDescribe environment option is now releaseFinishedTests.',
@@ -425,7 +353,6 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
         armedByTest.current = new Set();
         return;
       }
-      // A skipped or todo test ends without test_done.
       if (event.name === 'test_skip' || event.name === 'test_todo') {
         armedByTest.current = null;
         return;
@@ -436,9 +363,6 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
           clearTimeout(timer);
         }
         armedByTest.current = null;
-        // Forgotten, not scrubbed as Jest's teardown would: a describe can
-        // still use a value after a test removes it from the global, such as
-        // a jsdom window its beforeAll made.
         leftovers.splice(0);
         return;
       }
@@ -452,7 +376,6 @@ export default class FileScopedTimersEnvironment extends TestEnvironment {
       );
       recordTestFailureStacks(block, failureStacks);
       releaseDescribeFunctions(block, failureStacks);
-      // Only Jest's root block has no parent.
       if (block.parent === undefined || block.parent.parent !== undefined)
         return;
       for (const timer of pending) clearTimeout(timer);

@@ -1,16 +1,3 @@
-/**
- * Golden: the portable CanopyClient adapter (`@canopy/ipc-canopy-client`).
- *
- * Every `QueryMap`, `CommandMap` and `DomainEventMap` operation runs over a
- * fake `RemoteIpcTransport`. The scenario tables are mapped types over those
- * maps, so a new operation fails to compile until it has scenarios, and the
- * runtime check keeps them equal to the protocol's per-operation channel
- * manifest. Each scenario pins the channels and arguments sent and the result
- * or error returned; conditional branches have one scenario each. Every
- * observed channel must be in the operation's manifest entry, and every
- * manifest channel must be observed, so the manifest that controller
- * allowlists derive from cannot drift from the adapter.
- */
 import type {
   CanopyCapabilities,
   ChatTabSettings,
@@ -25,6 +12,7 @@ import type {
   ShellQueryName,
 } from '@canopy/app-core';
 import {
+  FileReadRefusedError,
   FileSaveConflictError,
   OrganizationOperationFailure,
 } from '@canopy/app-core';
@@ -33,7 +21,7 @@ import { PIPELINE_CHANNELS } from '@canopy/desktop-shared/constants/ipc-channels
 import { PLUGINS_CHANNELS } from '@canopy/desktop-shared/constants/plugin-channels';
 import { INSTALLED_ITEM_CHANNELS } from '@canopy/desktop-shared/types/installed-items';
 import { getRemoteChannelDisposition } from '@canopy/desktop-shared/remote-control/channel-dispositions';
-import { createAppError } from '@canopy/protocol/app-errors';
+import { createAppError, toAppError } from '@canopy/protocol/app-errors';
 import { IpcAppErrorRejection } from '@canopy/protocol/app-errors/ipc-rejection';
 import {
   REMOTE_COMMAND_CHANNELS,
@@ -48,6 +36,7 @@ import {
   type RemoteOperationChannels,
 } from '@canopy/protocol/remote-control/channels';
 import type { RemoteControlPrActionPayload } from '@canopy/protocol/remote-control/shell';
+import type { RemoteBotSignInItem } from '@canopy/protocol/remote-control/bot-sign-ins';
 import {
   channelUnavailableMessage,
   ARGUMENTS_REFUSED_CODE,
@@ -77,10 +66,6 @@ import {
 } from '../workflow-runs';
 
 const C = REMOTE_IPC_CHANNELS;
-
-// ---------------------------------------------------------------------------
-// Channel constants: one value with the desktop catalogs, at type and runtime.
-// ---------------------------------------------------------------------------
 
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
@@ -114,8 +99,6 @@ const eventKeysMatch: Equal<
   DomainEventName
 > = true;
 
-// Installed-item and plugin install channels live in their own desktop
-// catalogs (CAN-7442).
 const MARKETPLACE_KEYS = {
   installedItemsListStatus: INSTALLED_ITEM_CHANNELS.LIST_STATUS,
   installedItemsSetStatus: INSTALLED_ITEM_CHANNELS.SET_STATUS,
@@ -147,10 +130,6 @@ const PIPELINE_KEYS = {
   pipelinesRetryExecution: PIPELINE_CHANNELS.RETRY_EXECUTION,
 } as const;
 
-// ---------------------------------------------------------------------------
-// Fake transport and fixtures.
-// ---------------------------------------------------------------------------
-
 type Reply = (...args: unknown[]) => unknown;
 type Replies = Partial<Record<string, Reply>>;
 
@@ -162,7 +141,6 @@ interface Call {
 interface FakeTransport {
   readonly transport: BrowserRemoteIpcTransport;
   readonly calls: Call[];
-  /** Calls sent with a deadline, which a queueing transport drops then. */
   readonly timeouts: Array<{ channel: string; timeoutMs: number }>;
   readonly listened: string[];
   emit(channel: string, ...payload: unknown[]): void;
@@ -244,7 +222,6 @@ const PROJECTS = {
     { id: 'cowork', type: 'cowork' },
   ],
 };
-/** `PROJECTS` as a host before protocol 29 lists it: rows keyed by `id`, their name. */
 const LEGACY_PROJECTS = {
   items: [
     {
@@ -284,7 +261,6 @@ const TRANSCRIPT_PAGE = {
   transcriptRevision: 7,
 };
 
-/** A host clone job, as `clone-jobs:list` answers it (CAN-7433). */
 const HOST_CLONE_JOB = {
   id: 'job-1',
   repoName: 'canopy',
@@ -314,7 +290,6 @@ const PORTABLE_CLONE_JOB = {
   background: true,
   cancellable: true,
 };
-/** A quota projection, as `provider-usage:*` answers it (CAN-7433). */
 const PROVIDER_USAGE = {
   updatedAt: NOW,
   providers: [
@@ -416,6 +391,12 @@ const DEFAULT_REPLIES: Replies = {
     failedRepos: [],
     agentResolutionRepos: [],
   }),
+  [C.githubPull]: () => ({
+    repos: [],
+    skippedRepos: [],
+    failedRepos: [],
+    agentResolutionRepos: [],
+  }),
   [C.preferencesLoad]: () => ({
     onboardingTipsDismissed: {},
     suggestions: { enabled: true, dismissed: {} },
@@ -449,7 +430,6 @@ function fakeTransport(replies: Replies = {}): FakeTransport {
   const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
   const transport: BrowserRemoteIpcTransport = {
     invokeWithDeadline: (channel, args, deadline) => {
-      // The time it was given, to the second.
       const left = deadline.expiresAt - Date.now();
       timeouts.push({ channel, timeoutMs: Math.round(left / 1000) * 1000 });
       return transport
@@ -548,9 +528,7 @@ interface Harness {
   readonly client: ReturnType<typeof createIpcCanopyClient>;
   readonly forks: unknown[];
   readonly logged: string[];
-  /** Files the upload port stored, as [fileName, byte length]. */
   readonly uploads: (readonly [string, number])[];
-  /** Answers the secret request port took. */
   readonly secretAnswers: unknown[];
 }
 
@@ -565,8 +543,6 @@ function harness(
   const secretAnswers: unknown[] = [];
   const client = createIpcCanopyClient(fake.transport, {
     capabilities: CAPABILITIES,
-    // The App Advisor surface shares the fake, so its calls and listeners
-    // are attributed like any other.
     appAdvisorTransport: fake.transport,
     uploadFile: (fileName, bytes) => {
       uploads.push([fileName, bytes.byteLength]);
@@ -596,10 +572,6 @@ function harness(
   return { fake, client, forks, logged, uploads, secretAnswers };
 }
 
-/**
- * A paired computer's core calls (CAN-8398 4b-1): whether its hello listed
- * the operation, and the answer each call gets, recording every call.
- */
 function fakeCore(
   answer: CoreCallResult,
   listed = true,
@@ -645,31 +617,104 @@ const coreRefused = fakeCore({
 });
 const coreUnlisted = fakeCore({ ok: true, result: CORE_DIRECTORY }, false);
 
-/** An opaque argument the adapter must pass through unchanged. */
+const CORE_FILE = {
+  fileRootId: 'repo-1',
+  relativePath: 'docs/README.md',
+  name: 'README.md',
+  contentKind: 'markdown',
+  encoding: 'utf8',
+  content: '# Read me',
+  sizeBytes: 9,
+  returnedBytes: 9,
+  truncated: false,
+  modifiedAt: '2026-12-01T10:00:00.000Z',
+  version: 'v-1',
+};
+const coreFileRefused = fakeCore({
+  ok: false,
+  error: {
+    kind: 'permission_denied',
+    message: 'This file may hold a secret, so it is not shown here.',
+    retry: { kind: 'never' },
+  },
+});
+const coreFileBinary = fakeCore({
+  ok: true,
+  result: { ...CORE_FILE, contentKind: 'image', encoding: 'base64' },
+});
+const filesOnlyReadUnlistedCore = filesOnlyCore(false);
+const filesOnlyReadRefusedCore = filesOnlyCore();
+
+function filesOnlyCore(listed = true): {
+  port: NonNullable<IpcCanopyClientPorts['core']>;
+  calls: unknown[][];
+} {
+  const calls: unknown[][] = [];
+  return {
+    calls,
+    port: {
+      lists: () => Promise.resolve(listed),
+      call: (...args) => {
+        calls.push(args);
+        if (args[0] === 'worker.filesystem.file.read')
+          return Promise.resolve({ ok: true, result: CORE_FILE });
+        return Promise.resolve(
+          args[0] === 'worker.filesystem.roots.list'
+            ? {
+                ok: true,
+                result: {
+                  roots: [
+                    { fileRootId: 'repo-1', name: 'Repo', kind: 'git-repo' },
+                  ],
+                },
+              }
+            : { ok: true, result: CORE_DIRECTORY },
+        );
+      },
+    },
+  };
+}
+const FILES_ONLY = {
+  projects: [
+    {
+      id: 'project-1',
+      name: 'Project',
+      worktrees: [{ id: 'worktree-1', name: 'main' }],
+    },
+    { id: 'cowork-1', name: 'Notes', worktrees: [] },
+  ],
+};
+const FILES_ONLY_KINDS = {
+  projects: [
+    { id: 'code-1', name: 'Service', kind: 'code' as const, worktrees: [] },
+    { id: 'cowork-2', name: 'Plans', kind: 'cowork' as const, worktrees: [] },
+  ],
+};
+const filesOnlyRootsCore = filesOnlyCore();
+const filesOnlyKindCodeCore = filesOnlyCore();
+const filesOnlyReadCore = filesOnlyCore();
+const filesOnlyHomeReadCore = filesOnlyCore();
+const filesOnlyKindCoworkCore = filesOnlyCore();
+const filesOnlyCoworkCore = filesOnlyCore();
+const filesOnlyDirectoryCore = filesOnlyCore();
+const filesOnlyUnlistedCore = filesOnlyCore(false);
+const filesOnlyRefusedCore = filesOnlyCore();
+
 function opaque<T>(label: string): T {
   const value: unknown = { opaque: label };
   return value as T;
 }
-
-// ---------------------------------------------------------------------------
-// Scenario tables: mapped over QueryMap, CommandMap and DomainEventMap.
-// ---------------------------------------------------------------------------
 
 interface Scenario<Args, Result> {
   readonly name: string;
   readonly args: Args;
   readonly replies?: Replies;
   readonly ports?: Partial<IpcCanopyClientPorts>;
-  /** Channels and arguments, in order. Omit to check channels only. */
   readonly calls?: readonly Call[];
-  /** Channels only, in order. */
   readonly channels?: readonly string[];
   readonly result?: (value: Result, context: Harness) => void;
   readonly rejects?: RegExp | (abstract new (...args: never[]) => Error);
-  /**
-   * Earlier work in the same client (an upload, a question that arrived).
-   * Its calls and listeners are not attributed to the operation.
-   */
+  readonly rejected?: (error: unknown) => void;
   readonly before?: (context: Harness) => Promise<void>;
 }
 
@@ -710,7 +755,6 @@ function passthroughCommand<K extends CommandName>(
 
 const NO_ARGS: Record<string, never> = {};
 
-// Installed items and plugin installs (CAN-7442).
 const PLUGIN_TARGET = {
   kind: 'plugin',
   marketplaceId: 'acme',
@@ -753,11 +797,6 @@ const hostRefusesChannel =
     throw new RemoteChannelUnavailableError(channel);
   };
 
-/**
- * A narrow tips or suggestions read (CAN-7434): the narrow channel only; an
- * older host's refusal of that channel falls back to `preferences:load` for a
- * client served the full preferences, and nothing else falls back.
- */
 function narrowPreferenceScenarios<
   K extends 'onboardingTips.get' | 'suggestions.get',
 >(
@@ -774,7 +813,6 @@ function narrowPreferenceScenarios<
   },
 ): readonly Scenario<QueryMap[K]['args'], QueryMap[K]['result']>[] {
   const args: QueryMap[K]['args'] = NO_ARGS;
-  // What a desktop remote window sees: Electron's wrapper keeps the text only.
   const wrappedRefusal = (): never => {
     throw new Error(
       `Error invoking remote method '${channel}': Error: ${channelUnavailableMessage(channel)}`,
@@ -872,10 +910,6 @@ function narrowPreferenceScenarios<
   ];
 }
 
-// ---------------------------------------------------------------------------
-// Shell commands (CAN-5985): Portal command payloads plus a navigation target.
-// ---------------------------------------------------------------------------
-
 const SHELL_TARGET = {
   workspaceLocalId: 'project-1',
   worktreeLocalId: 'worktree-1',
@@ -888,26 +922,21 @@ const COWORK_CHAT = {
 };
 const STANDALONE_SNAPSHOT = { standaloneChats: [COWORK_CHAT] };
 const COWORK_TARGET = { projectId: 'cowork', worktreeId: 'entry-1' };
-/** The web row's archive request for {@link COWORK_CHAT}. */
 const STANDALONE_ARCHIVE = {
   chatId: 'chat-s',
   projectLocalId: 'cowork',
   workEntryId: 'entry-1',
 };
-/** The snapshot lists live chats only: an archived chat is absent from it. */
 const ARCHIVED_SNAPSHOT = { standaloneChats: [] };
-/** The project's archived list with {@link COWORK_CHAT}'s Work Entry locked. */
 const LOCKED_ARCHIVE_LIST = {
   items: [{ id: 'entry-1', title: 'Chat', state: 'archived' }],
   nextOffset: null,
 };
 const EMPTY_ARCHIVE_LIST = { items: [], nextOffset: null };
-/** Each snapshot read answers the next value; the last one repeats. */
 function snapshotsInTurn(...snapshots: readonly unknown[]): Reply {
   let read = 0;
   return () => snapshots[Math.min(read++, snapshots.length - 1)];
 }
-/** The standalone target a Cowork composer sends for its `/` menu. */
 const STANDALONE_INVOCABLE_TARGET = {
   kind: 'standalone',
   projectLocalId: COWORK_CHAT.projectLocalId,
@@ -921,13 +950,8 @@ const MODEL_REGISTRY = {
   aliases: { latest: 'gpt' },
 };
 const SELECTIONS = { collectionIds: [], skillRefs: [], pluginRefs: [] };
-/** Portal's first-message withdrawal, which carries a field the type omits. */
 const WITHDRAW_FIRST_MESSAGE = { ...CHAT, withdrawFirstMessage: true };
 
-/**
- * The withdrawal the web shell sends: only its chat, with the worktree in the
- * navigation target (the payload type names fields it does not carry).
- */
 function shellWithdrawal(
   mode?: 'dismiss',
 ): CommandMap['chat.cancel']['args']['payload'] {
@@ -944,7 +968,6 @@ const REFUSED = {
   outcome: 'rejected',
   reason: 'The chat is busy.',
 };
-/** The Orchestrator's Work Entries and one entry's tabs (`app-advisor`). */
 const ADVISOR_TARGET = { projectId: 'app-advisor', worktreeId: 'entry-a' };
 const WORK_ENTRIES = {
   entries: [
@@ -979,11 +1002,6 @@ const ADVISOR_REPLIES: Replies = {
   [C.workEntriesList]: () => WORK_ENTRIES,
   [C.chatGetState]: () => ADVISOR_STATE,
 };
-/**
- * A custom Bot (CAN-7400): its project, its Primary scope's one chat and the
- * computer's visible Bots. `chat:get-state` answers the Primary scope with
- * the Primary chat and a Work Entry with the Orchestrator fixture's tabs.
- */
 const CUSTOM_BOT_ID = 'bot_01hzx3k7q8m2v4c6b9n0p1r5st';
 const CUSTOM_BOT_PROJECT = 'bot--01hzx3k7q8m2v4c6b9n0p1r5st';
 const CUSTOM_BOT_REPLIES: Replies = {
@@ -1007,7 +1025,6 @@ const CUSTOM_BOT_REPLIES: Replies = {
           tabsFile: {
             activeTabId: 'primary-1',
             tabs: [
-              // Demoted by a Primary repair: unarchived, never served.
               { id: 'demoted-1', title: 'Old', createdAt: NOW },
               {
                 id: 'primary-1',
@@ -1021,10 +1038,6 @@ const CUSTOM_BOT_REPLIES: Replies = {
         }
       : ADVISOR_STATE,
 };
-/**
- * The Orchestrator with a Primary (CAN-7420, BOTS-20 slice 2): the host lists
- * it only while Bots is on, in the scope `(app-advisor, home)`.
- */
 const ORCHESTRATOR_PRIMARY_REPLIES: Replies = {
   [C.botsList]: () => ({
     bots: [
@@ -1078,7 +1091,6 @@ const ADVISOR_QUESTION = {
   question: 'Which city?',
   options: ['Paris', 'Rome'],
 };
-/** An uploaded attachment the composer sends by its minted reference. */
 const UPLOADED_ATTACHMENT = {
   attachmentId: 'direct-upload-1',
   filename: 'notes.txt',
@@ -1088,7 +1100,6 @@ const UPLOADED_ATTACHMENT = {
   storageKind: 'blob' as const,
   source: 'direct-upload',
 };
-/** One worktree's panel entities, as `worktree:activity-entities` serves them. */
 const ACTIVITY_ENTITIES = {
   entities: [
     {
@@ -1104,7 +1115,6 @@ const ACTIVITY_ENTITIES = {
     },
   ],
 };
-/** The Orchestrator settings view (`app-advisor:settings-view`). */
 const ADVISOR_SETTINGS = {
   model: 'opus',
   thinkingLevel: 'medium',
@@ -1119,7 +1129,6 @@ const RESOLVED_INVOCABLE = {
   invocationKey: 'plugin:review',
 };
 
-/** Uploads `notes.txt` through this client, minting `direct-upload-1`. */
 async function uploadNotes(context: Harness): Promise<void> {
   await context.client.command('chat.attachments.upload', {
     workspaceLocalId: 'project-1',
@@ -1131,7 +1140,6 @@ async function uploadNotes(context: Harness): Promise<void> {
   });
 }
 
-/** Subscribes to the Orchestrator and delivers question `req-1` for `adv-1`. */
 function holdQuestion(context: Harness): Promise<void> {
   context.client.subscribe('appAdvisor.changed', () => undefined);
   context.fake.emit(C.appAdvisorToolRequest, {
@@ -1143,7 +1151,6 @@ function holdQuestion(context: Harness): Promise<void> {
   return Promise.resolve();
 }
 
-/** The `chat:command` envelope a shell command sends. */
 function chatEnvelope(
   target: { readonly projectId: string; readonly worktreeId: string },
   command: Record<string, unknown>,
@@ -1287,7 +1294,6 @@ const SHELL_QUERY_SCENARIOS: ShellQueryScenarios = {
           commands: [{ name: 'review', section: 'discovered' }],
           stale: false,
         });
-        // An older host's reply has no Mod forecast, and gains none.
         expect(Reflect.get(value, 'result')).not.toHaveProperty('skippedMods');
       },
     },
@@ -3072,10 +3078,6 @@ const SHELL_COMMAND_SCENARIOS: ShellCommandScenarios = {
   ],
 };
 
-// ---------------------------------------------------------------------------
-// Chat recovery (CAN-7435): plan-exit approval and failed-turn retry.
-// ---------------------------------------------------------------------------
-
 const PLAN_APPROVAL = {
   requestId: 'request-1',
   planId: 'plan-1',
@@ -3112,8 +3114,6 @@ const PLAN_DECISION_COMMAND = {
   expectedPendingPlanExitRequestId: 'request-1',
 };
 const PLAN_DECISION = chatEnvelope(WORKTREE, PLAN_DECISION_COMMAND);
-// Bound to what the approval read: its revision, the plan's source and a
-// pending review, checked under the plan's lock (CAN-8678).
 const PLAN_REVIEW_SYNC = call(C.trackedPlansUpdate, {
   ...WORKTREE,
   planId: 'plan-1',
@@ -3127,7 +3127,6 @@ const PLAN_REVIEW_SYNC = call(C.trackedPlansUpdate, {
   dismissedAt: null,
 });
 const APPROVED_PLAN = { ...PLAN, reviewStatus: 'approved' };
-/** A plan write's rejection as main sends it over IPC, with its operation code. */
 function planWriteRejection(operationCode: string): Error {
   const carrier = new IpcAppErrorRejection(
     'Error: The plan changed since it was read.',
@@ -3138,10 +3137,6 @@ function planWriteRejection(operationCode: string): Error {
     `Error invoking remote method '${C.trackedPlansUpdate}': ${carrier.name}: ${carrier.message}`,
   );
 }
-/**
- * A plan write's rejection as Remote Control delivers it: the host's curated
- * advice (status and retry) without the operation code.
- */
 function remotePlanWriteRejection(
   status: 'conflict' | 'unavailable',
   retry: 'after_refresh' | 'never' | 'same_request',
@@ -3324,7 +3319,6 @@ const QUERY_SCENARIOS: QueryScenarios = {
         );
         expect(value.chats[1]?.workEntryId).toBe('home');
         expect(value.chats[1]?.role).toBeUndefined();
-        // The Primary scope is not a Task: no nav row of its own.
         expect(value.workEntries).toEqual([
           expect.objectContaining({ id: 'entry-a' }),
         ]);
@@ -3390,7 +3384,6 @@ const QUERY_SCENARIOS: QueryScenarios = {
           }),
         );
         expect(value.chats[1]?.role).toBeUndefined();
-        // The Primary scope is not a Task: no nav row of its own.
         expect(value.workEntries).toEqual([
           expect.objectContaining({ id: 'entry-a' }),
         ]);
@@ -3553,6 +3546,109 @@ const QUERY_SCENARIOS: QueryScenarios = {
   ),
   'file.read': [
     {
+      name: "reads a files-only computer's file over core.call, scoped as listed",
+      args: {
+        ...WORKTREE,
+        fileRootLocalId: 'repo-1',
+        relativePath: 'docs/README.md',
+      },
+      ports: { core: filesOnlyReadCore.port, filesOnly: () => FILES_ONLY },
+      calls: [],
+      result: (value) => {
+        expect(value).toEqual({
+          workspaceLocalId: 'project-1',
+          worktreeLocalId: 'worktree-1',
+          fileRootLocalId: 'repo-1',
+          path: 'docs/README.md',
+          content: '# Read me',
+          language: 'md',
+          size: 9,
+          version: 'v-1',
+          truncated: false,
+          modifiedAt: '2026-12-01T10:00:00.000Z',
+        });
+        expect(filesOnlyReadCore.calls).toEqual([
+          [
+            'worker.filesystem.file.read',
+            1,
+            {
+              scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' },
+              fileRootId: 'repo-1',
+              relativePath: 'docs/README.md',
+              maxBytes: 5 * 1024 * 1024,
+            },
+            { deadlineMs: 30_000 },
+          ],
+        ]);
+      },
+    },
+    {
+      name: "reads a shared folder's file by project alone, never sending the page's own Files row id",
+      args: {
+        projectId: 'cowork-1',
+        worktreeId: 'files-only-home:cowork-1',
+        fileRootLocalId: 'workspace',
+        relativePath: 'Welcome.md',
+      },
+      ports: { core: filesOnlyHomeReadCore.port, filesOnly: () => FILES_ONLY },
+      calls: [],
+      result: () =>
+        expect(filesOnlyHomeReadCore.calls).toEqual([
+          [
+            'worker.filesystem.file.read',
+            1,
+            {
+              scope: { workspaceId: 'cowork-1' },
+              fileRootId: 'workspace',
+              relativePath: 'Welcome.md',
+              maxBytes: 5 * 1024 * 1024,
+            },
+            { deadlineMs: 30_000 },
+          ],
+        ]),
+    },
+    {
+      name: "refuses a files-only computer's file with the reason the computer gives",
+      args: { ...WORKTREE, fileRootLocalId: 'repo-1', relativePath: 'a.ts' },
+      ports: { core: coreFileRefused.port, filesOnly: () => FILES_ONLY },
+      calls: [],
+      rejects: /^This file may hold a secret, so it is not shown here\.$/,
+      rejected: (error) => expect(error).toBeInstanceOf(FileReadRefusedError),
+    },
+    {
+      name: "shows no content for a files-only computer's file that is not text",
+      args: { ...WORKTREE, fileRootLocalId: 'repo-1', relativePath: 'a.ts' },
+      ports: { core: coreFileBinary.port, filesOnly: () => FILES_ONLY },
+      calls: [],
+      rejects: /Binary files cannot be read/,
+    },
+    {
+      name: 'refuses a file in a worktree the files-only computer did not list, with no call',
+      args: {
+        projectId: 'project-1',
+        worktreeId: 'worktree-9',
+        fileRootLocalId: 'repo-1',
+        relativePath: 'a.ts',
+      },
+      ports: {
+        core: filesOnlyReadRefusedCore.port,
+        filesOnly: () => FILES_ONLY,
+      },
+      calls: [],
+      rejects: /doesn't share this/,
+      rejected: () => expect(filesOnlyReadRefusedCore.calls).toEqual([]),
+    },
+    {
+      name: "refuses a files-only computer's file read it doesn't list, without the channel",
+      args: { ...WORKTREE, fileRootLocalId: 'repo-1', relativePath: 'a.ts' },
+      ports: {
+        core: filesOnlyReadUnlistedCore.port,
+        filesOnly: () => FILES_ONLY,
+      },
+      calls: [],
+      rejects: /doesn't share its files/,
+    },
+    {
       name: 'preserves a literal POSIX backslash in both file locators',
       args: {
         ...WORKTREE,
@@ -3621,7 +3717,6 @@ const QUERY_SCENARIOS: QueryScenarios = {
         }),
     },
     {
-      // CAN-8398 R-b: no host path reaches a host that reads `file` alone.
       name: 'reads by root and path alone when the host takes it',
       args: {
         ...WORKTREE,
@@ -3643,7 +3738,6 @@ const QUERY_SCENARIOS: QueryScenarios = {
         }),
     },
     {
-      // ...and a host without it still gets today's request, path first.
       name: 'keeps the host path for a host that does not take it',
       args: {
         ...WORKTREE,
@@ -3780,8 +3874,119 @@ const QUERY_SCENARIOS: QueryScenarios = {
           },
         ]),
     },
+    {
+      name: "lists a files-only computer's roots over core.call",
+      args: WORKTREE,
+      ports: { core: filesOnlyRootsCore.port, filesOnly: () => FILES_ONLY },
+      calls: [],
+      result: (value) => {
+        expect(value).toEqual([
+          {
+            workspaceLocalId: 'project-1',
+            worktreeLocalId: 'worktree-1',
+            fileRootLocalId: 'repo-1',
+            label: 'Repo',
+            rootKind: 'git-repo',
+            absolutePath: '',
+          },
+        ]);
+        expect(filesOnlyRootsCore.calls).toEqual([
+          [
+            'worker.filesystem.roots.list',
+            1,
+            { scope: { workspaceId: 'project-1', worktreeId: 'worktree-1' } },
+            { deadlineMs: 30_000 },
+          ],
+        ]);
+      },
+    },
+    {
+      name: 'reads a files-only project listed with no worktrees and no kind at its home',
+      args: { projectId: 'cowork-1', worktreeId: 'cowork-1' },
+      ports: { core: filesOnlyCoworkCore.port, filesOnly: () => FILES_ONLY },
+      calls: [],
+      result: () =>
+        expect(filesOnlyCoworkCore.calls).toEqual([
+          [
+            'worker.filesystem.roots.list',
+            1,
+            { scope: { workspaceId: 'cowork-1' } },
+            { deadlineMs: 30_000 },
+          ],
+        ]),
+    },
+    {
+      name: 'refuses a files-only code project listed with no worktrees, with no call',
+      args: { projectId: 'code-1', worktreeId: 'code-1' },
+      ports: {
+        core: filesOnlyKindCodeCore.port,
+        filesOnly: () => FILES_ONLY_KINDS,
+      },
+      calls: [],
+      rejects: /doesn't share this/,
+    },
+    {
+      name: 'reads a files-only project its hello names Cowork at its home',
+      args: { projectId: 'cowork-2', worktreeId: 'cowork-2' },
+      ports: {
+        core: filesOnlyKindCoworkCore.port,
+        filesOnly: () => FILES_ONLY_KINDS,
+      },
+      calls: [],
+      result: () =>
+        expect(filesOnlyKindCoworkCore.calls).toEqual([
+          [
+            'worker.filesystem.roots.list',
+            1,
+            { scope: { workspaceId: 'cowork-2' } },
+            { deadlineMs: 30_000 },
+          ],
+        ]),
+    },
+    {
+      name: 'refuses a worktree the files-only computer did not list, with no call',
+      args: { projectId: 'project-1', worktreeId: 'worktree-9' },
+      ports: { core: filesOnlyRefusedCore.port, filesOnly: () => FILES_ONLY },
+      calls: [],
+      rejects: /doesn't share this/,
+    },
+    {
+      name: "refuses a files-only computer's roots it doesn't list, without the channel",
+      args: WORKTREE,
+      ports: { core: filesOnlyUnlistedCore.port, filesOnly: () => FILES_ONLY },
+      calls: [],
+      rejects: /doesn't share its files/,
+    },
   ],
   'file.directory': [
+    {
+      name: "lists a files-only computer's directory over core.call, scoped as listed",
+      args: {
+        projectId: 'cowork-1',
+        worktreeId: 'cowork-1',
+        repoId: 'workspace',
+        relativeDir: 'notes',
+      },
+      ports: { core: filesOnlyDirectoryCore.port, filesOnly: () => FILES_ONLY },
+      calls: [],
+      result: (value) => {
+        expect(value.entries).toEqual([
+          { name: 'src', path: 'src', type: 'directory' },
+        ]);
+        expect(filesOnlyDirectoryCore.calls).toEqual([
+          [
+            'worker.filesystem.directory.list',
+            1,
+            {
+              scope: { workspaceId: 'cowork-1' },
+              fileRootId: 'workspace',
+              relativePath: 'notes',
+            },
+            { deadlineMs: 30_000 },
+          ],
+        ]);
+      },
+    },
     {
       name: 'lists one directory',
       args: { ...WORKTREE, repoId: 'repo-1', relativeDir: '' },
@@ -3797,8 +4002,6 @@ const QUERY_SCENARIOS: QueryScenarios = {
           { name: 'src', path: 'src', type: 'directory' },
         ]),
     },
-    // CAN-8398 4b-1: a computer whose hello listed directory.list serves it
-    // over core.call; its channel is never used, even after a refusal.
     {
       name: 'lists a directory over core.call when the computer lists it',
       args: { ...WORKTREE, repoId: 'repo-1', relativeDir: 'src' },
@@ -4357,6 +4560,14 @@ const QUERY_SCENARIOS: QueryScenarios = {
       C.referencePreviewLinearIssue,
       'issue',
     ),
+  'referencePreview.issue': passthroughQuery<'referencePreview.issue'>(
+    C.referencePreviewIssue,
+    'tracker-issue',
+  ),
+  'referencePreview.issueKeys': passthroughQuery<'referencePreview.issueKeys'>(
+    C.referencePreviewIssueKeys,
+    'tracker-keys',
+  ),
   'referencePreview.githubScope': [
     {
       name: 'reads scope',
@@ -4760,8 +4971,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
       calls: [],
     },
   ],
-  // U7: the values go only to the session port, never to a channel, and the
-  // routing id stays in the client.
   'chat.secretRequest.settle': [
     {
       name: 'sends entered values to the session port only',
@@ -5312,7 +5521,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
               planMode: false,
               proposalMode: 'optional',
               modelConfig: { thinkingLevel: 'medium' },
-              // Never a cleared plan the store doesn't hold (CAN-8981).
             },
           },
         }),
@@ -5698,8 +5906,38 @@ const COMMAND_SCENARIOS: CommandScenarios = {
       calls: [],
     },
     {
-      // CAN-7444: a CAN-7439 to CAN-7443 computer refuses a browser's
-      // `discardPendingRecovery`.
+      name: 'shows the reason of a refused project deletion',
+      args: { workspaceId: 'single' },
+      replies: {
+        [C.projectDelete]: () => {
+          throw new Error(
+            "WorkspaceDeletionRefusedError: Couldn't delete this project.",
+          );
+        },
+      },
+      channels: [C.projectsLoad, C.projectDelete],
+      rejects: /^Couldn't delete this project\.$/,
+    },
+    {
+      name: 'shows only the reason when a paired computer refuses a deletion with pending archive recovery',
+      args: {
+        workspaceId: 'single',
+        discardPendingRecovery: PENDING_ARCHIVE_RECOVERY,
+      },
+      replies: {
+        [C.projectDelete]: () => {
+          throw Object.assign(
+            new Error(
+              "WorkspaceDeletionRefusedError: Couldn't delete this project.",
+            ),
+            { name: 'RpcRemoteError' },
+          );
+        },
+      },
+      channels: [C.projectsLoad, C.projectDelete],
+      rejects: /^Couldn't delete this project\.$/,
+    },
+    {
       name: 'asks for a desktop update when an older computer refuses pending archive recovery',
       args: {
         workspaceId: 'single',
@@ -5796,7 +6034,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
       result: (value: unknown) =>
         expect(value).toEqual({ entries: [], resolutions: [], check: 'ok' }),
     },
-    // CAN-7439: the list is read only and needs no action capability.
     {
       name: 'lists with recovery reads and without live resolution',
       args: { workspaceId: 'single' },
@@ -5888,7 +6125,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
           check: 'resolution-not-admitted',
         }),
     })),
-    // CAN-7444: a CAN-7439 to CAN-7443 computer refuses the channel.
     {
       name: 'asks for a desktop update when an older computer refuses Resolve (with its code)',
       args: {
@@ -6260,8 +6496,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
       ],
     },
     {
-      // CAN-7443: a target without settled recovery (web) gets the plain
-      // description; a browser controller is refused the key outright.
       name: 'omits recovery, as a key, for a target without worktree recovery',
       args: {
         workspaceId: 'single',
@@ -6299,8 +6533,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
       rejects: /^Update the desktop app to discard this worktree\.$/,
     },
     {
-      // CAN-7444: a CAN-7439 to CAN-7443 computer refuses a browser's
-      // `recovery` with the same code.
       name: 'asks for a desktop update when an older computer refuses recovery',
       args: {
         workspaceId: 'single',
@@ -6398,8 +6630,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
         call(C.projectsLoad),
         call(C.worktreeCreate, {
           projectId: 'single',
-          repoPath: '/repos/single',
-          existingWorktreeIds: ['otter', 'heron'],
           baseBranch: 'local:feature',
         }),
         call(C.desktopSessionSnapshotInvalidate),
@@ -6412,16 +6642,26 @@ const COMMAND_SCENARIOS: CommandScenarios = {
         }),
     },
     {
-      name: "avoids an older host's id-keyed worktree names",
+      name: "leaves an older host's id-keyed worktree names to the host",
       args: { workspaceId: 'single', baseBranch: 'local:feature' },
       replies: { [C.projectsLoad]: () => LEGACY_PROJECTS },
       calls: [
         call(C.projectsLoad),
         call(C.worktreeCreate, {
           projectId: 'single',
-          repoPath: '/repos/single',
-          existingWorktreeIds: ['wt-a', 'wt-b'],
           baseBranch: 'local:feature',
+        }),
+        call(C.desktopSessionSnapshotInvalidate),
+      ],
+    },
+    {
+      name: 'passes on the names a caller holds',
+      args: { workspaceId: 'single', existingWorktreeIds: ['pending-name'] },
+      calls: [
+        call(C.projectsLoad),
+        call(C.worktreeCreate, {
+          projectId: 'single',
+          existingWorktreeIds: ['pending-name'],
         }),
         call(C.desktopSessionSnapshotInvalidate),
       ],
@@ -6437,7 +6677,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
         call(C.projectsLoad),
         call(C.workspaceCreateWorktree, {
           workspaceId: 'multi',
-          existingWorktreeIds: ['otter', 'heron'],
           baseWorktreeId: 'wt-a',
         }),
         call(C.desktopSessionSnapshotInvalidate),
@@ -6527,8 +6766,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
           workspaceId: 'multi',
           worktreeId: 'removed',
           expectedCreatedAt: NOW,
-          remainingWorktreeOrder: ['wt-a', 'wt-b'],
-          expectedRemainingWorktreeOrder: ['wt-a', 'wt-b'],
           lockAfterArchive: false,
           typedRefusal: true,
           deleteBranch: false,
@@ -6578,8 +6815,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
           projectId: 'single',
           worktreeId: 'wt-a',
           repoPath: '/repos/single',
-          remainingWorktreeOrder: ['wt-b'],
-          expectedRemainingWorktreeOrder: ['wt-b'],
           expectedCreatedAt: '2026-01-01T00:00:00.000Z',
         }),
         call(C.desktopSessionSnapshotInvalidate),
@@ -6595,8 +6830,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
           projectId: 'single',
           worktreeId: 'wt-a',
           repoPath: '/repos/single',
-          remainingWorktreeOrder: ['wt-b'],
-          expectedRemainingWorktreeOrder: ['wt-b'],
           expectedCreatedAt: '2026-01-01T00:00:00.000Z',
         }),
         call(C.desktopSessionSnapshotInvalidate),
@@ -6608,7 +6841,7 @@ const COMMAND_SCENARIOS: CommandScenarios = {
       rejects: /Worktree to archive was not found/,
     },
     {
-      name: "keeps an older host's remaining order on recovery",
+      name: "leaves an older host's remaining order to the host on recovery",
       args: {
         workspaceId: 'multi',
         worktreeId: 'wt-a',
@@ -6624,8 +6857,6 @@ const COMMAND_SCENARIOS: CommandScenarios = {
           workspaceId: 'multi',
           worktreeId: 'wt-a',
           expectedCreatedAt: NOW,
-          remainingWorktreeOrder: ['wt-b'],
-          expectedRemainingWorktreeOrder: ['wt-b'],
           lockAfterArchive: true,
           typedRefusal: true,
         }),
@@ -6888,6 +7119,43 @@ const COMMAND_SCENARIOS: CommandScenarios = {
       calls: [call(C.githubPull, { projectId: 'single', worktreeId: 'wt-a' })],
     },
     {
+      name: 'shows why a repository was left mid-rebase by a pull',
+      args: {
+        workspaceLocalId: 'single',
+        worktreeLocalId: 'wt-a',
+        action: 'pull',
+      },
+      replies: {
+        [C.githubPull]: () => ({
+          repos: [],
+          skippedRepos: [],
+          failedRepos: [
+            { repoName: 'One', error: 'Next steps: resolve conflicts' },
+          ],
+          agentResolutionRepos: [],
+        }),
+      },
+      rejects:
+        /pull did not complete for all repos: failed repos — One: Next steps: resolve conflicts/,
+    },
+    {
+      name: 'accepts a pull whose conflict an agent took',
+      args: {
+        workspaceLocalId: 'single',
+        worktreeLocalId: 'wt-a',
+        action: 'pull',
+      },
+      replies: {
+        [C.githubPull]: () => ({
+          repos: [],
+          skippedRepos: [],
+          failedRepos: [],
+          agentResolutionRepos: [{ repoName: 'One', kind: 'rebase_conflict' }],
+        }),
+      },
+      calls: [call(C.githubPull, { projectId: 'single', worktreeId: 'wt-a' })],
+    },
+    {
       name: 'refuses a repo-scoped push',
       args: {
         workspaceLocalId: 'single',
@@ -6966,6 +7234,12 @@ const COMMAND_SCENARIOS: CommandScenarios = {
       args: { ...WORKTREE, planId: 'plan-1', source: 'other' },
       calls: [],
       rejects: /Unknown plan source/,
+    },
+    {
+      name: 'refuses an unknown review status before the host',
+      args: { ...WORKTREE, planId: 'plan-1', reviewStatus: 'other' },
+      calls: [],
+      rejects: /Unknown plan review status/,
     },
   ],
   'sourceRepository.star': [
@@ -7209,20 +7483,14 @@ const COMMAND_SCENARIOS: CommandScenarios = {
   ),
 };
 
-// ---------------------------------------------------------------------------
-// Event scenarios: a push in, a domain event out, and unsubscription.
-// ---------------------------------------------------------------------------
-
 interface EventScenario<K extends DomainEventName> {
   readonly name: string;
   readonly filter?: Parameters<
     ReturnType<typeof harness>['client']['subscribe']
   >[2];
   readonly ports?: Partial<IpcCanopyClientPorts>;
-  /** Pushes to emit after subscribing, as [channel, payload]. */
   readonly pushes: readonly (readonly [string, unknown])[];
   readonly expected: (events: readonly DomainEventMap[K][]) => void;
-  /** Calls the subscription makes; default none. */
   readonly calls?: readonly Call[];
 }
 
@@ -7426,12 +7694,10 @@ const EVENT_SCENARIOS: EventScenarios = {
           C.claudeModSurfacePush,
           { ...WORKTREE, chatId: 'chat-1', push: { kind: 'unknown' } },
         ],
-        // Main validated this tree; it arrives with its controls intact.
         [
           C.claudeModSurfacePush,
           { ...WORKTREE, chatId: 'chat-1', push: SURFACE_BAND },
         ],
-        // Never relayed to the Portal, but the desktop window answers it.
         [
           C.claudeModSurfacePush,
           { ...WORKTREE, chatId: 'chat-1', push: SURFACE_COMPOSER_REQUEST },
@@ -7561,7 +7827,6 @@ const EVENT_SCENARIOS: EventScenarios = {
     {
       name: 'invalidates the narrow preference read without including preferences',
       ports: { capabilities: { ...CAPABILITIES, onboardingTips: true } },
-      // The host's payload-free preferences:changed signal invalidates this read.
       pushes: [[C.preferencesChanged, undefined]],
       expected: (events) => expect(events).toEqual([{ occurredAt: NOW }]),
     },
@@ -7765,10 +8030,6 @@ const EVENT_SCENARIOS: EventScenarios = {
   ],
 };
 
-// ---------------------------------------------------------------------------
-// Runners and manifest attribution.
-// ---------------------------------------------------------------------------
-
 const observedInvokes = new Map<string, Set<string>>();
 const observedListens = new Map<string, Set<string>>();
 
@@ -7812,6 +8073,7 @@ async function runScenario<Args, Result>(
     } else {
       await expect(outcome).rejects.toBeInstanceOf(scenario.rejects);
     }
+    scenario.rejected?.(await outcome.catch((error: unknown) => error));
   } else {
     const value = await outcome;
     scenario.result?.(value, context);
@@ -7897,8 +8159,6 @@ function defineEventTests<K extends DomainEventName>(operation: K): void {
         context.fake.emit(channel, payload);
       }
       expect(events).toHaveLength(before);
-      // Only the declared calls: in particular no output reset was tunneled,
-      // and nothing more after unsubscribing.
       expect(context.fake.calls).toEqual(scenario.calls ?? []);
       expect(context.fake.calls).toHaveLength(callsBefore);
     });
@@ -7927,12 +8187,10 @@ describe('portable CanopyClient adapter (golden)', () => {
       } else {
         expect(Reflect.get(IPC_CHANNELS, key)).toBe(value);
       }
-      // Every reachable channel is classified for remote control.
       expect(['tunnel', 'local', 'blocked']).toContain(
         getRemoteChannelDisposition(value),
       );
     }
-    // The host-local output reset is never in the adapter's reach.
     expect(Object.values(REMOTE_IPC_CHANNELS)).not.toContain(
       IPC_CHANNELS.chatEventOutputReset,
     );
@@ -8024,7 +8282,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     );
     const impact = context.client.archiveScheduleImpact;
     if (impact === undefined) throw new Error('missing archiveScheduleImpact');
-    // Read at call time: the session announces it after the client exists.
     expect(impact.supports('project-1')).toBe(false);
     announced = true;
     expect(impact.supports('project-1')).toBe(true);
@@ -8037,7 +8294,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     expect(context.fake.calls).toEqual([
       call(C.automationsListArchiveImpact, target),
     ]);
-    // A malformed reply fails rather than reading as no schedules.
     const malformed = harness(
       { [C.automationsListArchiveImpact]: () => [{ scheduleId: 1 }] },
       { archiveScheduleImpactSupported: () => true },
@@ -8055,12 +8311,9 @@ describe('portable CanopyClient adapter (golden)', () => {
       'member:archiveScheduleImpact',
       context.fake.calls.map((entry) => entry.channel),
     );
-    // A host without the announcement port has no member.
     expect(harness().client.archiveScheduleImpact).toBeUndefined();
   });
 
-  // CAN-9286: a chat's workflow run by the chat's ids, only from a computer
-  // that announces it, the reply validated and a refusal read as unsupported.
   test("workflowRuns reads a chat's workflow run by its ids only", async () => {
     const run = { runId: 'wf_1', status: 'running', phases: [], agents: [] };
     let announced = false;
@@ -8075,7 +8328,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       worktreeId: 'task-1',
       chatId: 'chat-1',
     };
-    // Read at call time: nothing is sent before the session announces it.
     expect(runs.supports(scope)).toBe(false);
     await expect(runs.read(scope, 'wf_1')).resolves.toEqual({
       kind: 'unsupported',
@@ -8094,8 +8346,6 @@ describe('portable CanopyClient adapter (golden)', () => {
         runId: 'wf_1',
       }),
     ]);
-    // CAN-9494: sent with a deadline, so a host that never answers can't
-    // keep the read in the transport's queue.
     expect(context.fake.timeouts).toEqual([
       {
         channel: C.activityReadChatWorkflowRun,
@@ -8112,8 +8362,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       'member:workflowRuns',
       context.fake.calls.map((entry) => entry.channel),
     );
-    // A reply outside the schema reads as no run; a refused channel as
-    // unsupported.
     const malformed = harness(
       { [C.activityReadChatWorkflowRun]: () => ({ runId: 1 }) },
       { chatWorkflowRunsSupported: () => true },
@@ -8136,13 +8384,9 @@ describe('portable CanopyClient adapter (golden)', () => {
     ).resolves.toEqual({
       kind: 'unsupported',
     });
-    // A host without the announcement port has no member.
     expect(harness().client.workflowRuns).toBeUndefined();
   });
 
-  // CAN-9847: an agent's Slack interest terms and the removal of one, only
-  // from a computer that serves them, replies validated, and a refusal read
-  // as unsupported.
   test("slackInterestTerms lists an agent's terms and removes one by its text only", async () => {
     const term = { text: '#12544', kind: 'id', origin: 'pullRequest' };
     let announced = false;
@@ -8163,7 +8407,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       kind: 'bot',
       botId: 'bot_01jabcdefghjkmnpqrstvwxyz0',
     } as const;
-    // Read at call time: nothing is sent before the computer serves it.
     expect(terms.supports()).toBe(false);
     await expect(terms.list(bot)).resolves.toEqual({ kind: 'unsupported' });
     await expect(terms.remove(bot, 'Design bot')).resolves.toBe('unsupported');
@@ -8188,10 +8431,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       'member:slackInterestTerms',
       context.fake.calls.map((entry) => entry.channel),
     );
-    // Slack off on the computer reads as off, offered only when the host
-    // says Slack is offered there (a host that predates it never does); a
-    // reply outside the schema fails; a refused channel reads as
-    // unsupported.
     const off = harness(
       { [C.slackInterestListTerms]: () => ({ state: 'off' }) },
       { capabilities, slackInterestTermsSupported: () => true },
@@ -8240,7 +8479,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     await expect(
       older.client.slackInterestTerms?.list({ kind: 'orchestrator' }),
     ).resolves.toEqual({ kind: 'unsupported' });
-    // Without the capability or the port, no member.
     expect(
       harness({}, { slackInterestTermsSupported: () => true }).client
         .slackInterestTerms,
@@ -8250,8 +8488,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     ).toBeUndefined();
   });
 
-  // CAN-9494 design rows 1-5: one call per identical read until that call
-  // has settled underneath, not just until its caller stopped waiting.
   test('workflow reads hold one call per request until it settles', async () => {
     const context = harness({}, { chatWorkflowRunsSupported: () => true });
     const runs = context.client.workflowRuns;
@@ -8283,15 +8519,12 @@ describe('portable CanopyClient adapter (golden)', () => {
             settle();
             resolve(value);
           },
-          // The caller gives up; the call is still out on the computer.
           timeOut: () =>
             reject(Object.assign(new Error('late'), { code: 'timeout' })),
           settle,
         });
       });
     const answered = { kind: 'run', run };
-    // Rows 1 and 2 (R1, R5, R2): two identical reads make one call and share
-    // its answer, and the key is free again.
     const first = runs.read(scope, 'wf_1');
     const joined = runs.read(scope, 'wf_1');
     expect(sent).toHaveLength(1);
@@ -8302,8 +8535,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     expect(sent).toHaveLength(2);
     sent[1]?.answer(run);
     await expect(again).resolves.toEqual(answered);
-    // Row 3 (R3, R6): timed out for its caller but still out underneath, so
-    // an identical read fails without sending. Another run still reads.
     const timed = runs.read(scope, 'wf_1');
     sent[2]?.timeOut();
     await expect(timed).resolves.toEqual({ kind: 'failed' });
@@ -8317,18 +8548,14 @@ describe('portable CanopyClient adapter (golden)', () => {
       'wf_1',
       'wf_2',
     ]);
-    // Row 4 (R4): once that call settles, the next identical read sends.
     sent[2]?.settle();
     const next = runs.read(scope, 'wf_1');
     expect(sent).toHaveLength(5);
     sent[4]?.answer(run);
     await expect(next).resolves.toEqual(answered);
-    // Every keyed call went out on the run read's own channel.
     expect(new Set(sent.map((entry) => entry.channel))).toEqual(
       new Set(['activity:read-chat-workflow-run']),
     );
-    // Row 5 (K12): a channel this controller refuses is never sent and
-    // settles at once, so the same read sends once it is allowed.
     const allowed = new Set<string>();
     const refusing = harness(
       { [C.activityReadChatWorkflowRun]: () => run },
@@ -8345,9 +8572,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     expect(refusing.fake.calls).toHaveLength(1);
   });
 
-  // CAN-9494 design row 26 (K15): a transport without deadlines keeps no
-  // key. Identical reads each go out, as on develop, so a reopened view
-  // always gets a fresh read.
   test('workflow reads keep no key on a transport without deadlines', async () => {
     const run = { runId: 'wf_1', status: 'running', phases: [], agents: [] };
     const held: Array<(value: unknown) => void> = [];
@@ -8372,7 +8596,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     expect(held).toHaveLength(2);
     held[1]?.(run);
     await expect(second).resolves.toEqual({ kind: 'run', run });
-    // The first is still out; a reopened view sends a fresh read anyway.
     const reopened = runs.read(scope, 'wf_1');
     expect(held).toHaveLength(3);
     held[2]?.(run);
@@ -8381,9 +8604,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     await expect(first).resolves.toEqual({ kind: 'run', run });
   });
 
-  // CAN-9286: a run agent's transcript by the chat's ids, the run id and the
-  // agent's id, only from a computer that announces it. A reply with
-  // anything but string lines fails, so the card keeps the agent's preview.
   test("workflowAgentTranscripts reads a run agent's lines by ids only", async () => {
     let announced = false;
     const context = harness(
@@ -8405,7 +8625,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       worktreeId: 'task-1',
       chatId: 'chat-1',
     };
-    // Read at call time: nothing is sent before the session announces it.
     expect(agents.supports(scope)).toBe(false);
     await expect(agents.read(scope, 'wf_1', 'agent-1')).resolves.toEqual({
       kind: 'unsupported',
@@ -8451,7 +8670,6 @@ describe('portable CanopyClient adapter (golden)', () => {
           chatWorkflowAgentTranscriptsSupported: () => true,
         },
       ).client.workflowRuns?.agentTranscripts?.read(scope, 'wf_1', 'agent-1');
-    // Lines that aren't all strings, or no lines, fail closed.
     await expect(replying({ lines: ['ok', 1] })).resolves.toEqual({
       kind: 'failed',
     });
@@ -8479,16 +8697,12 @@ describe('portable CanopyClient adapter (golden)', () => {
         'agent-1',
       ),
     ).resolves.toEqual({ kind: 'unsupported' });
-    // Without the announcement port the run read has no agent member.
     expect(
       harness({}, { chatWorkflowRunsSupported: () => true }).client.workflowRuns
         ?.agentTranscripts,
     ).toBeUndefined();
   });
 
-  // CAN-8620: voice calls over the phone's call protocol, only with the
-  // capability and the session's announcement port, every reply validated,
-  // and the computer's events delivered only when they parse.
   test('voiceCalls signals a call and hears its events', async () => {
     const start = {
       callId: 'call_0123456789abcdef',
@@ -8595,7 +8809,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       context.fake.calls.map((entry) => entry.channel),
     );
     observe(observedListens, 'member:voiceCalls', context.fake.listened);
-    // A start reply outside the schema rejects.
     const malformed = harness(
       { [C.voiceCallSignal]: () => ({ callId: 1 }) },
       {
@@ -8610,7 +8823,6 @@ describe('portable CanopyClient adapter (golden)', () => {
         target,
       }),
     ).rejects.toThrow();
-    // Without the capability or the announcement port, no member.
     expect(
       harness({}, { voiceCallsSupported: () => true }).client.voiceCalls,
     ).toBeUndefined();
@@ -8620,8 +8832,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     ).toBeUndefined();
   });
 
-  // CAN-8318: the paired computer's Bots, read-only over `bots:list` and
-  // only from a computer that announces Bots; no write is ever sent.
   test('bots reads the visible Bots and sends no write', async () => {
     const listed = {
       bots: [
@@ -8655,7 +8865,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       bots: listed.bots,
       writable: false,
     });
-    // No route for the person's placement writes: shared rows offer none.
     expect(bots.servesPlacement).toBeUndefined();
     await expect(
       bots.updatePlacement({
@@ -8676,7 +8885,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       'member:bots',
       context.fake.calls.map((entryCall) => entryCall.channel),
     );
-    // A computer that does not announce Bots is never read.
     const older = harness(
       { [C.botsList]: () => listed },
       { capabilities, botsSupport: () => 'unsupported' },
@@ -8685,14 +8893,9 @@ describe('portable CanopyClient adapter (golden)', () => {
       status: 'unavailable',
     });
     expect(older.fake.calls).toEqual([]);
-    // Without the capability there is no member.
     expect(harness().client.bots).toBeUndefined();
   });
 
-  // Gap 1 of CAN-6718: the harness setup member maps each call to its
-  // channel with the exact arguments the browser policies accept, reads
-  // every reply and push through the protocol readers, and never uses
-  // `codex-login:open-browser` or `auth-terminal:resize`.
   test('harnessSetup maps each member to its channel', async () => {
     const runtime = {
       supported: true,
@@ -8848,7 +9051,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       call(C.authTerminalStop, { sessionId: 'session-1' }),
     ]);
 
-    // Pushes are read the same way; a payload that is not the shape drops.
     const received: unknown[] = [];
     const offs = [
       setup.antigravity.onProgress((status) => received.push(status.phase)),
@@ -8893,7 +9095,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       'Open this link',
       0,
     ]);
-    // A browser-method state never surfaces a page to open.
     const browserMethod: unknown[] = [];
     const off = setup.codexLogin.onState((state) =>
       browserMethod.push(state.verificationUrl),
@@ -8917,9 +9118,7 @@ describe('portable CanopyClient adapter (golden)', () => {
       context.fake.calls.map((entryCall) => entryCall.channel),
     );
     observe(observedListens, 'member:harnessSetup', context.fake.listened);
-    // Without the capability there is no member.
     expect(harness().client.harnessSetup).toBeUndefined();
-    // An older computer's refusal reads as the fix, keeping its code.
     const outdated = harness(
       {
         [C.cursorConnectionStatus]: () => {
@@ -8937,10 +9136,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     });
   });
 
-  // CAN-6718 review W1: a value the computer's browser policy would refuse
-  // is refused here with what to fix, and nothing is sent; a computer that
-  // refuses a value anyway answers with its own code, which never reads as
-  // an older computer.
   test('harnessSetup refuses a value the computer would refuse, before sending it', async () => {
     const context = harness(
       {
@@ -8973,8 +9168,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     ]);
   });
 
-  // CAN-7432: delegate transcript reads over the delegation channels for a
-  // controller without a transcript port. Reads resolve, never reject.
   test('transcripts maps each read to its delegation channel', async () => {
     const target = {
       kind: 'delegation',
@@ -9039,7 +9232,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       ok: true,
       value: { messageId: 'message-1', transcriptRevision: 3 },
     });
-    // A primary target's content is never read here.
     await expect(
       reads.content(
         { ...content, target: { kind: 'primary', chatId: 'chat-1' } },
@@ -9074,7 +9266,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       context.fake.calls.map((entryCall) => entryCall.channel),
     );
 
-    // Typed failures pass through; anything malformed or rejected fails.
     const replying = (
       reply: () => unknown,
     ): ReturnType<typeof harness>['client']['transcripts'] =>
@@ -9106,7 +9297,6 @@ describe('portable CanopyClient adapter (golden)', () => {
         throw new Error('transport dropped');
       })?.delegationPage({ ...source, target }, signal),
     ).resolves.toStrictEqual(failed);
-    // An older host refuses the channel: the read is unavailable.
     await expect(
       replying(() => {
         throw Object.assign(new Error('refused'), {
@@ -9115,7 +9305,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       })?.delegationPage({ ...source, target }, signal),
     ).resolves.toStrictEqual({ ok: false, kind: 'unavailable' });
 
-    // Aborts resolve `cancelled`, before and after the invoke.
     const aborted = new AbortController();
     aborted.abort();
     const idle = harness({}, { capabilities });
@@ -9134,7 +9323,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       })?.delegationPage({ ...source, target }, late.signal),
     ).resolves.toStrictEqual({ ok: false, kind: 'cancelled' });
 
-    // Block reads need their own gate; without it nothing is invoked.
     const noBlocks = harness(
       {},
       { capabilities: { ...capabilities, delegationBlockReads: false } },
@@ -9144,7 +9332,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     ).resolves.toStrictEqual({ ok: false, kind: 'unavailable' });
     expect(noBlocks.fake.calls).toEqual([]);
 
-    // Without the capability there is no member; a host port always wins.
     expect(harness().client.transcripts).toBeUndefined();
     const port = harness({}, { capabilities, transcripts: reads });
     expect(port.client.transcripts).toBe(reads);
@@ -9196,7 +9383,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     const context = harness(
       {
         [C.chatGetState]: planExitState(PENDING_PLAN_TAB),
-        // The computer now links another revision, so it refuses the close.
         [C.chatCommand]: () => ({ commandId: 'c', outcome: 'conflict' }),
       },
       { planApprovalRevisionSupported: () => supported },
@@ -9210,15 +9396,11 @@ describe('portable CanopyClient adapter (golden)', () => {
       ...PLAN_DECISION_COMMAND,
       expectedTrackedPlanRevision: { planId: 'plan-1', revisionNumber: 2 },
     });
-    // A conflict ends it: no plan write and no implementation send, so the
-    // review stays pending for the revision the chat links.
     await expect(approve()).resolves.toEqual({ outcome: 'conflict' });
     expect(context.fake.calls).toEqual([
       call(C.chatGetState, WORKTREE),
       guarded,
     ]);
-    // A computer without the feature gets today's command; the key would
-    // make it refuse the whole approval.
     supported = false;
     context.fake.calls.length = 0;
     await expect(approve()).resolves.toEqual({ outcome: 'conflict' });
@@ -9245,7 +9427,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       updatedAt: NOW,
       revision: 2,
       deletedAt: null,
-      // A key a newer computer adds is dropped, not a refusal.
       laterField: true,
     };
     const archived = { ...bot, archive: { state: 'archived', since: NOW } };
@@ -9280,7 +9461,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     );
     const bots = context.client.bots;
     if (!bots) throw new Error('missing bots');
-    // Not announced (or the session not open yet): nothing is sent.
     for (const value of ['unknown', 'unsupported'] as const) {
       announced = value;
       await expect(bots.archive({ botId })).resolves.toEqual({
@@ -9319,14 +9499,11 @@ describe('portable CanopyClient adapter (golden)', () => {
       ok: true,
       bot: { botId, archive: { state: 'archived' } },
     });
-    // A refusal's sentence is kept only for the archive's own reasons.
     await expect(bots.unarchive({ botId })).resolves.toEqual({
       ok: false,
       reason: 'unknown_bot',
       message: null,
     });
-    // CAN-9988: the share couldn't be stopped, so nothing was archived; the
-    // computer's own sentence is kept, and no sharing choice is sent.
     shareRefusal = true;
     await expect(bots.archive({ botId, stopSharing: false })).resolves.toEqual({
       ok: false,
@@ -9342,8 +9519,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     ]);
     expect(notified.length).toBe(3);
     off();
-    // The organization's suggested Bots (CAN-9877): only from a computer that
-    // announced them and while its link is up; anything else suggests none.
     const request = {
       organizationId: 'org-1',
       expectedAccountId: 'account-1',
@@ -9396,8 +9571,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     suggesting.fake.emit(C.organizationSuggestedBotsChanged);
     expect(cues).toBe(1);
     expect(bots).not.toHaveProperty('suggestedBots');
-    // A custom Bot's triggers (CAN-10466): only while the link is up, and
-    // only from a computer that announced the read; anything else can't say.
     const triggersBotId = 'bot_01jbz3m4q5r6s7t8v9w0x1y2z3';
     const stored = {
       linear: null,
@@ -9434,7 +9607,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     expect(await readTriggers()).toEqual({ status: 'unsupported' });
     expect(reading.fake.calls).toEqual([]);
     readsTriggers = true;
-    // A newer computer's extra key is dropped, never shown.
     expect(await readTriggers()).toEqual({ status: 'ok', triggers: stored });
     expect(reading.fake.calls).toEqual([
       call(C.botsTriggersRead, { botId: triggersBotId }),
@@ -9448,8 +9620,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     };
     expect(await readTriggers()).toBeNull();
     expect(bots).not.toHaveProperty('botTriggers');
-    // A custom Bot's schedules (CAN-10512): the same rules, and a row keeps
-    // only the keys the tab shows.
     const row = {
       id: 'chat-1',
       name: 'Morning summary',
@@ -9495,7 +9665,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     ]);
     schedulesReply = (): unknown => ({ status: 'off' });
     expect(await readSchedules()).toEqual({ status: 'off' });
-    // An unknown kind or a missing zone can't be shown: it can't say.
     for (const malformed of [
       { status: 'ok', rows: [] },
       { status: 'ok', timeZone: 'UTC', rows: [{ ...row, kind: 'webhook' }] },
@@ -9509,8 +9678,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     };
     expect(await readSchedules()).toBeNull();
     expect(bots).not.toHaveProperty('botSchedules');
-    // A Bot's work record (CAN-10696): read only, from a computer that
-    // announced it; an off, unreadable or lost read can't say.
     const checkIns = {
       enabled: true,
       offerDismissed: false,
@@ -9545,7 +9712,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     expect(working.fake.calls).toEqual([
       call(C.botWorkRead, { botId: triggersBotId }),
     ]);
-    // The panel is read only here: no person's change or check-ins write.
     expect(working.client.bots).not.toHaveProperty('applyBotWork');
     expect(working.client.bots).not.toHaveProperty('setBotCheckIns');
     for (const unreadable of [{ status: 'off' }, { status: 'unreadable' }]) {
@@ -9557,7 +9723,127 @@ describe('portable CanopyClient adapter (golden)', () => {
     };
     expect(await readWork()).toBeNull();
     expect(bots).not.toHaveProperty('botWork');
-    // Other registry writes are not served over Remote Control.
+    const shownMode = {
+      mode: 'asks-first',
+      source: 'bot',
+      cappedByOrg: true,
+      org: { name: 'Acme', known: true },
+    };
+    let readsMode = false;
+    let modeLink: 'active' | 'reconnecting' = 'reconnecting';
+    let modeReply: () => unknown = () => ({
+      status: 'ok',
+      botMode: { ...shownMode, orgMaxMode: 'asks-first' },
+    });
+    const moding = harness(
+      { [C.botModeRead]: () => modeReply() },
+      {
+        botsSupport: () => 'supported',
+        botModeSupported: () => readsMode,
+        subscribeConnectionStatus: (handler) => {
+          handler({ status: modeLink, occurredAt: NOW });
+          return (): void => undefined;
+        },
+      },
+    );
+    const readMode = (): Promise<unknown> | undefined =>
+      moding.client.bots?.botMode?.(triggersBotId);
+    expect(await readMode()).toBeNull();
+    modeLink = 'active';
+    expect(await readMode()).toEqual({ status: 'unsupported' });
+    expect(moding.fake.calls).toEqual([]);
+    readsMode = true;
+    expect(await readMode()).toEqual({ status: 'ok', botMode: shownMode });
+    expect(moding.fake.calls).toEqual([
+      call(C.botModeRead, { botId: triggersBotId }),
+    ]);
+    modeReply = (): unknown => ({ status: 'off' });
+    expect(await readMode()).toEqual({ status: 'off' });
+    for (const malformed of [
+      { status: 'ok' },
+      { status: 'ok', botMode: { ...shownMode, mode: 'full-access' } },
+    ]) {
+      modeReply = (): unknown => malformed;
+      expect(await readMode()).toBeNull();
+    }
+    modeReply = (): unknown => {
+      throw new Error('offline');
+    };
+    expect(await readMode()).toBeNull();
+    expect(bots).not.toHaveProperty('botMode');
+    const signInItem: RemoteBotSignInItem = {
+      itemId: 'bot_sign_in_0b8a3c1e-5d2f-4a6b-9c7d-1e2f3a4b5c6d',
+      botId: triggersBotId,
+      origin: 'https://mail.example.com',
+      lastAt: NOW,
+      runTitle: 'Morning inbox sweep',
+    };
+    let readsSignIns = false;
+    let signInLink: 'active' | 'reconnecting' = 'reconnecting';
+    let signInsReply: () => unknown = () => ({
+      status: 'ok',
+      items: [signInItem],
+    });
+    let answerReply: () => unknown = () => ({ status: 'resolved' });
+    const signing = harness(
+      {
+        [C.botSignInsRead]: () => signInsReply(),
+        [C.botSignInsAnswer]: () => answerReply(),
+      },
+      {
+        botsSupport: () => 'supported',
+        botSignInsSupported: () => readsSignIns,
+        subscribeConnectionStatus: (handler) => {
+          handler({ status: signInLink, occurredAt: NOW });
+          return (): void => undefined;
+        },
+      },
+    );
+    const readSignIns = (): Promise<unknown> | undefined =>
+      signing.client.bots?.botSignIns?.(triggersBotId);
+    const answerSignIn = (): Promise<unknown> | undefined =>
+      signing.client.bots?.resolveBotSignIn?.(signInItem, 'done');
+    expect(await readSignIns()).toBeNull();
+    expect(await answerSignIn()).toBe('failed');
+    signInLink = 'active';
+    expect(await readSignIns()).toEqual({ status: 'unsupported' });
+    expect(await answerSignIn()).toBe('failed');
+    expect(signing.fake.calls).toEqual([]);
+    readsSignIns = true;
+    expect(await readSignIns()).toEqual({ status: 'ok', items: [signInItem] });
+    expect(await answerSignIn()).toBe('resolved');
+    expect(signing.fake.calls).toEqual([
+      call(C.botSignInsRead, { botId: triggersBotId }),
+      call(C.botSignInsAnswer, {
+        botId: triggersBotId,
+        itemId: signInItem.itemId,
+        resolution: 'done',
+      }),
+    ]);
+    answerReply = (): unknown => ({ status: 'not_found' });
+    expect(await answerSignIn()).toBe('not_found');
+    for (const refused of [{ status: 'off' }, { status: 'refused' }, {}]) {
+      answerReply = (): unknown => refused;
+      expect(await answerSignIn()).toBe('failed');
+    }
+    for (const unreadable of [
+      { status: 'off' },
+      { status: 'unreadable' },
+      { status: 'ok', items: [{ ...signInItem, origin: 'file:///etc' }] },
+    ]) {
+      signInsReply = (): unknown => unreadable;
+      expect(await readSignIns()).toBeNull();
+    }
+    signInsReply = (): unknown => {
+      throw new Error('offline');
+    };
+    answerReply = (): unknown => {
+      throw new Error('offline');
+    };
+    expect(await readSignIns()).toBeNull();
+    expect(await answerSignIn()).toBe('failed');
+    expect(bots).not.toHaveProperty('botSignIns');
+    expect(bots).not.toHaveProperty('resolveBotSignIn');
     await expect(
       bots.delete({
         botId,
@@ -9573,6 +9859,8 @@ describe('portable CanopyClient adapter (golden)', () => {
         ...reading.fake.calls,
         ...scheduling.fake.calls,
         ...working.fake.calls,
+        ...moding.fake.calls,
+        ...signing.fake.calls,
       ].map((entry) => entry.channel),
       suggesting.fake.listened,
     );
@@ -9585,10 +9873,11 @@ describe('portable CanopyClient adapter (golden)', () => {
         ...reading.fake.calls,
         ...scheduling.fake.calls,
         ...working.fake.calls,
+        ...moding.fake.calls,
+        ...signing.fake.calls,
       ].map((entry) => entry.channel),
     );
     observe(observedListens, 'member:bots', suggesting.fake.listened);
-    // A host without the announcement ports has no member.
     expect(harness().client.bots).toBeUndefined();
   });
 
@@ -9622,6 +9911,26 @@ describe('portable CanopyClient adapter (golden)', () => {
         });
       }
     }
+  });
+
+  test('a refused project deletion keeps the mark that the host recorded it', async () => {
+    const carrier = new IpcAppErrorRejection(
+      "WorkspaceDeletionRefusedError: Couldn't delete this project.",
+      { ...createAppError('app.unexpected'), recordedBy: 'main' },
+      undefined,
+    );
+    const context = harness({
+      [C.projectDelete]: () => {
+        throw new Error(
+          `Error invoking remote method 'project:delete': ${carrier.name}: ${carrier.message}`,
+        );
+      },
+    });
+    const refused: unknown = await context.client
+      .command('workspace.delete', { workspaceId: 'single' })
+      .catch((error: unknown) => error);
+    expect(refused).toHaveProperty('message', "Couldn't delete this project.");
+    expect(toAppError(refused)?.recordedBy).toBe('main');
   });
 
   test('every invoke rejection is restored from the app-error carrier', async () => {
@@ -9798,7 +10107,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       chatId: 'adv-1',
       question: ADVISOR_QUESTION,
     });
-    // A redelivery of the same question changes nothing.
     context.fake.emit(C.appAdvisorToolRequest, {
       requestId: 'req-1',
       kind: 'ask_user_question',
@@ -9827,7 +10135,6 @@ describe('portable CanopyClient adapter (golden)', () => {
         answer: { question: 'Which city?', selectedOptions: ['Rome'] },
       }),
     );
-    // Answered: no longer held, and a second answer is refused.
     const again = await context.client.command('appAdvisor.dismissQuestion', {
       payload: { chatId: 'adv-1', requestId: 'req-1' },
     });
@@ -9847,7 +10154,6 @@ describe('portable CanopyClient adapter (golden)', () => {
       [C.workEntriesList]: () => ({
         entries: [...WORK_ENTRIES.entries, slackEntry],
       }),
-      // Its Slack tabs closed on their own; none is open.
       [C.chatGetState]: (request) =>
         typeof request === 'object' &&
         request !== null &&
@@ -9895,8 +10201,6 @@ describe('portable CanopyClient adapter (golden)', () => {
         contentSha256: 'a'.repeat(64),
       }),
     ).rejects.toBeInstanceOf(UnsupportedOperationError);
-    // Without the session port, secret values are refused before anything
-    // is sent.
     await expect(
       client.command('chat.secretRequest.settle', {
         workspaceLocalId: 'project-1',
@@ -9984,13 +10288,118 @@ describe('portable CanopyClient adapter (golden)', () => {
     });
     expect(narrowed.scriptActions).toBe(false);
     expect(narrowed.terminalPty).toBe(false);
-    // A limit never raises a capability.
     expect(
       intersectCanopyCapabilities(
         { ...CAPABILITIES, voice: false },
         { voice: true },
       ).voice,
     ).toBe(false);
+  });
+
+  test('a files-only computer offers no chat or project changes, and a full one keeps its own capabilities', async () => {
+    const capabilities: CanopyCapabilities = {
+      ...CAPABILITIES,
+      chatAttachments: true,
+      standaloneChatCreate: true,
+      workspaceCreation: 'remote-clone',
+      workspaceSettings: 'full',
+      workspaceRemoval: 'delete',
+      workspaceReordering: true,
+      worktreeCreation: true,
+      worktreeBranching: true,
+      worktreeRemoval: 'archive',
+      worktreeReordering: true,
+      worktreePinning: true,
+      itemGrouping: true,
+      onboardingTips: true,
+      claudeModSurface: true,
+    };
+    let filesOnly: typeof FILES_ONLY | undefined;
+    let editTokens = false;
+    const { client } = harness(
+      {},
+      {
+        capabilities,
+        filesOnly: () => filesOnly,
+        deliveryEditTokensSupported: () => editTokens,
+      },
+    );
+    const capabilitiesOf = (): CanopyCapabilities | undefined =>
+      client.capabilitiesFor?.('project-1');
+    expect(capabilitiesOf()).toEqual(capabilities);
+    editTokens = true;
+    expect(capabilitiesOf()).toEqual({
+      ...capabilities,
+      chatDeliveryEditTokens: true,
+    });
+    filesOnly = FILES_ONLY;
+    expect(capabilitiesOf()).toMatchObject({
+      fileSystemAccess: 'read',
+      pipelines: 'read-only',
+      terminalPty: false,
+      chatSend: false,
+      chatTabCreation: false,
+      chatAttachments: false,
+      chatDeliveryEditTokens: false,
+      standaloneChatCreate: false,
+      workspaceCreation: false,
+      workspaceSettings: false,
+      workspaceRemoval: false,
+      workspaceReordering: false,
+      worktreeCreation: false,
+      worktreeBranching: false,
+      worktreeRemoval: false,
+      worktreeReordering: false,
+      worktreePinning: false,
+      itemGrouping: false,
+      onboardingTips: false,
+      claudeModSurface: true,
+    });
+    expect(capabilitiesOf()?.activitySectionIds).toEqual([]);
+    expect(capabilitiesOf()).toBe(capabilitiesOf());
+    expect(client.capabilities).toBe(capabilitiesOf());
+    filesOnly = undefined;
+    editTokens = false;
+    expect(capabilitiesOf()).toEqual(capabilities);
+    expect(client.capabilities).toEqual(capabilities);
+
+    filesOnly = FILES_ONLY;
+    editTokens = true;
+    const { client: createdLate, fake } = harness(
+      {},
+      {
+        capabilities: { ...capabilities, harnessSetup: true },
+        filesOnly: () => filesOnly,
+        deliveryEditTokensSupported: () => editTokens,
+      },
+    );
+    expect(createdLate.capabilitiesFor?.('project-1')).toMatchObject({
+      chatSend: false,
+      chatDeliveryEditTokens: false,
+      harnessSetup: false,
+    });
+    const tipChanges: unknown[] = [];
+    createdLate.subscribe('onboardingTips.changed', (event) => {
+      tipChanges.push(event);
+    });
+    await expect(
+      createdLate.command('worktree.archive', {
+        workspaceId: 'single',
+        worktreeId: 'wt-a',
+      }),
+    ).rejects.toBeInstanceOf(UnsupportedOperationError);
+    expect(fake.calls).toEqual([]);
+    filesOnly = undefined;
+    fake.emit(C.preferencesChanged, undefined);
+    expect(tipChanges).toEqual([{ occurredAt: NOW }]);
+    const full = createdLate.capabilitiesFor?.('project-1');
+    expect(full).toEqual({
+      ...capabilities,
+      harnessSetup: true,
+      chatDeliveryEditTokens: true,
+    });
+    expect(createdLate.capabilitiesFor?.('project-1')).toBe(full);
+    expect(createdLate.harnessSetup).toBeDefined();
   });
 
   test('a branch gate narrows only its own capability', () => {
@@ -10002,8 +10411,6 @@ describe('portable CanopyClient adapter (golden)', () => {
     expect(readOnly.deferredPluginPolicy).toBe(false);
     expect(readOnly.chatFailureRetry).toBeUndefined();
     expect(readOnly.planProposalReview).toBeUndefined();
-    // A branch with no channels of its own (a host port) is never narrowed
-    // by an allowlist.
     expect(
       capabilityLimitForChannels(new Set<string>()).worktreeBranching,
     ).toBeUndefined();

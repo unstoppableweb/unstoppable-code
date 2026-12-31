@@ -24,13 +24,6 @@ export {
   type W5PromoteOutcome,
 } from '@canopy/core-runtime/node/w5/composition-outcome';
 
-/*
- * Core composition helpers bound to desktop main's revision reads, commit and
- * workspace paths, resolved at call time so test injection and spies still
- * intercept. Hoisted declarations with no module-level bindings, so import
- * cycles cannot reach them uninitialized.
- */
-
 export function checkW5CompositionRevisions(
   options: W5CommitOptions,
 ): Promise<void> {
@@ -39,7 +32,6 @@ export function checkW5CompositionRevisions(
   )(options);
 }
 
-/** A record-only transition. Never place Git, provisioning, migration or publication inside work. */
 export function commitW5BoundaryStep<T>(
   options: W5CommitOptions | undefined,
   locks: readonly W5RepositoryLock[],

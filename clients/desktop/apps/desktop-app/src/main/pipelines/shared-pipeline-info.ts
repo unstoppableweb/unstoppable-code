@@ -8,7 +8,6 @@ import type {
   SharedPipelineSummary,
 } from '@canopy/execution-engine/types/pipeline';
 
-/** The desktop's row for a Canopy Cloud share. */
 export function buildSharedPipelineInfo(args: {
   pipeline: SharedPipelineSummary;
   scopes?: PipelineInfo['scopes'];

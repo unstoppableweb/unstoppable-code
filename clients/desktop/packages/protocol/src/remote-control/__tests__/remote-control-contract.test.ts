@@ -47,6 +47,7 @@ import {
   PairRequestParamsSchema,
   REMOTE_PROTOCOL_VERSION,
   WEB_CONTROLLER_MIN_PROTOCOL_VERSION,
+  withoutPluginBase,
   withoutSendSteerIntent,
 } from '../session';
 
@@ -126,9 +127,7 @@ it("leaves a send's steer request out for a host that did not announce it, and n
   expect(withoutSendSteerIntent('chat:command', steered)).toEqual([
     { ...envelope, command },
   ]);
-  // The caller's arguments are not changed.
   expect(steered).toEqual(before);
-  // Either field alone, and the direct send channel.
   expect(
     withoutSendSteerIntent('chat:command', [
       { ...envelope, command: { ...command, steerTurnId: 't-1' } },
@@ -139,7 +138,6 @@ it("leaves a send's steer request out for a host that did not announce it, and n
       { ...command, sendWhileRunning: 'queue' },
     ]),
   ).toEqual([command]);
-  // A plain send, another command and another channel are returned as is.
   const plain = [{ ...envelope, command }];
   expect(withoutSendSteerIntent('chat:command', plain)).toBe(plain);
   const steerRow = [
@@ -153,11 +151,51 @@ it("leaves a send's steer request out for a host that did not announce it, and n
   expect(withoutSendSteerIntent('chat:get-state', other)).toBe(other);
 });
 
+it('leaves the plugin list a save started from out for an older host, and nothing else (CAN-9908)', () => {
+  const none = { collectionIds: [], skillRefs: [], pluginRefs: [] };
+  const envelope = {
+    schemaVersion: 1,
+    commandId: 'command-1',
+    projectId: 'project',
+    worktreeId: 'worktree',
+  };
+  const command = {
+    type: 'chat.patch_tab_settings',
+    tabId: 'chat-1',
+    patch: { pluginSelections: none },
+  };
+  const named = [
+    {
+      ...envelope,
+      command: { ...command, basedOnChatPlugins: { pluginSelections: none } },
+    },
+  ];
+  const before = structuredClone(named);
+  expect(withoutPluginBase('chat:command', named)).toEqual([
+    { ...envelope, command },
+  ]);
+  expect(named).toEqual(before);
+  const save = [{ chatId: 'chat-1', basedOnChatPlugins: {} }];
+  expect(withoutPluginBase('chat:update-plugins', save)).toBe(save);
+  const plain = [{ ...envelope, command }];
+  expect(withoutPluginBase('chat:command', plain)).toBe(plain);
+  const features = {
+    controllerProfiles: true,
+    pairingProof: true,
+    hostedDelegation: false,
+    chatPluginBase: true,
+  };
+  expect(
+    HelloResultSchema.parse({
+      name: 'Host',
+      platform: 'linux',
+      appVersion: '1',
+      features,
+    }).features,
+  ).toEqual(features);
+});
+
 it('holds web controllers to their own host floor, not the current protocol', () => {
-  // Protocol 19 (CAN-6187) is the first host that honors `targetId` on
-  // `pipelines:execute`, a browser channel; an older one would run a cloud
-  // run locally. The floor never passes this build's protocol, and a hello
-  // naming it is well formed.
   expect(WEB_CONTROLLER_MIN_PROTOCOL_VERSION).toBeGreaterThanOrEqual(19);
   expect(WEB_CONTROLLER_MIN_PROTOCOL_VERSION).toBeLessThanOrEqual(
     REMOTE_PROTOCOL_VERSION,
@@ -173,8 +211,6 @@ it('holds web controllers to their own host floor, not the current protocol', ()
 });
 
 it('holds one-window desktop controllers to their own floor and a reviewed list (CAN-7758)', () => {
-  // 26 is the protocol one-window mode ships on; no host below it has the
-  // profile. The floor never passes this build's protocol.
   expect(DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION).toBeGreaterThanOrEqual(26);
   expect(DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION).toBeLessThanOrEqual(
     REMOTE_PROTOCOL_VERSION,
@@ -185,7 +221,6 @@ it('holds one-window desktop controllers to their own floor and a reviewed list 
     minVersion: DESKTOP_ONE_WINDOW_MIN_PROTOCOL_VERSION,
     mode: DESKTOP_ONE_WINDOW_MODE,
   });
-  // The host announces its capabilities; older controllers ignore the key.
   const hello = { name: 'Host', platform: 'linux', appVersion: '1' };
   const features = {
     controllerProfiles: true,
@@ -196,15 +231,12 @@ it('holds one-window desktop controllers to their own floor and a reviewed list 
   expect(HelloResultSchema.parse({ ...hello, features }).features).toEqual(
     features,
   );
-  // One sorted list without repeats, the union of the capabilities, so it
-  // fingerprints the same however the groups are written.
   expect(ONE_WINDOW_CONTROLLER_CHANNELS).toEqual(
     [...new Set(ONE_WINDOW_CONTROLLER_CHANNELS)].sort(),
   );
   expect(oneWindowChannelsFor(ONE_WINDOW_CAPABILITIES)).toEqual(
     new Set(ONE_WINDOW_CONTROLLER_CHANNELS),
   );
-  // A capability this build does not know grants nothing.
   expect(oneWindowChannelsFor(['terminals', 'toString'])).toEqual(new Set());
   expect(oneWindowChannelsFor(['approvals'])).toEqual(
     new Set(ONE_WINDOW_CAPABILITY_CHANNELS.approvals),
@@ -228,7 +260,6 @@ it("holds a paired computer's group and pin edits to their reviewed shapes (CAN-
     'worktree:set-hidden',
     'worktree:set-pinned',
   ]);
-  // Each edit, as the main window sends it.
   expect(allowed('sidebar-item-groups:create', { scope, itemId: 'task' })).toBe(
     true,
   );
@@ -271,7 +302,6 @@ it("holds a paired computer's group and pin edits to their reviewed shapes (CAN-
   expect(allowed('worktree:set-pinned', { ...task, pinned: true })).toBe(true);
   expect(allowed('worktree:set-hidden', { ...task, hidden: false })).toBe(true);
 
-  // Refused: an unknown scope, the App Advisor's, another computer's ids.
   for (const bad of [
     { appAdvisor: true },
     { workspaceLocalId: 'shop', appAdvisor: true },
@@ -282,9 +312,6 @@ it("holds a paired computer's group and pin edits to their reviewed shapes (CAN-
     expect(
       allowed('sidebar-item-groups:create', { scope: bad, itemId: 'task' }),
     ).toBe(false);
-  // Refused: an over-long, empty or control-character name; an unknown color.
-  // A name far past the limit is refused as fast as one just past it: its
-  // length is checked before it is split into characters.
   for (const name of ['x'.repeat(81), 'x'.repeat(4_000_000), '   ', 'a\nb'])
     expect(
       allowed('sidebar-item-groups:update', {
@@ -293,8 +320,6 @@ it("holds a paired computer's group and pin edits to their reviewed shapes (CAN-
         name,
       }),
     ).toBe(false);
-  // Allowed: a name at the limit counted in characters, as the host trims
-  // it, and a cleared name, which the host turns back into the default.
   for (const name of ['x'.repeat(80), '🚀'.repeat(80), ''])
     expect(
       allowed('sidebar-item-groups:update', {
@@ -310,7 +335,6 @@ it("holds a paired computer's group and pin edits to their reviewed shapes (CAN-
       name: '🚀'.repeat(81),
     }),
   ).toBe(false);
-  // A new group is never created with a cleared name.
   expect(
     allowed('sidebar-item-groups:create', { scope, itemId: 'task', name: '' }),
   ).toBe(false);
@@ -321,8 +345,6 @@ it("holds a paired computer's group and pin edits to their reviewed shapes (CAN-
       color: 'chartreuse',
     }),
   ).toBe(false);
-  // Refused: a group id that isn't one, an update that changes nothing,
-  // and any field outside the shape.
   expect(
     allowed('sidebar-item-groups:ungroup', { scope, groupId: 'release' }),
   ).toBe(false);
@@ -335,8 +357,6 @@ it("holds a paired computer's group and pin edits to their reviewed shapes (CAN-
   expect(allowed('worktree:set-hidden', { ...task, hidden: 'yes' })).toBe(
     false,
   );
-  // Refused: a position. A move appends; a group's order stays that
-  // computer's, and whole groups never move from here.
   expect(
     allowed('sidebar-item-groups:move-item', {
       scope,
@@ -349,7 +369,6 @@ it("holds a paired computer's group and pin edits to their reviewed shapes (CAN-
     allowed('sidebar-item-groups:move-item', { scope, itemId: 'task' }),
   ).toBe(false);
   expect(oneWindowChannelAllowed('sidebar-item-groups:move-group')).toBe(false);
-  // Edits are invokes, never sends, and take exactly one request.
   expect(
     oneWindowSendAllowed('worktree:set-pinned', [{ ...task, pinned: true }]),
   ).toBe(false);
@@ -359,13 +378,9 @@ it("holds a paired computer's group and pin edits to their reviewed shapes (CAN-
       {},
     ]),
   ).toBe(false);
-  // A host that doesn't announce the capability serves none of them.
   expect(oneWindowChannelsFor(['sidebar', 'chats'])).not.toContain(
     'worktree:set-pinned',
   );
-  // `organize` alone is exactly #11333's membership, pin and hide edits, so
-  // a controller that never reads `organizeGroups` behaves as it did there;
-  // creating and editing a group need `organizeGroups` (CAN-8400).
   expect([...oneWindowChannelsFor(['organize'])].sort()).toEqual([
     'sidebar-item-groups:move-item',
     'sidebar-item-groups:ungroup',
@@ -400,7 +415,6 @@ it("reads a paired computer's plugin catalog only under its own capability, for 
   expect([...oneWindowChannelsFor(['pluginCatalog'])]).toEqual([
     'plugin-catalog:list',
   ]);
-  // A host that announces `settings` without this read never serves it.
   expect(oneWindowChannelsFor(['settings'])).not.toContain(
     'plugin-catalog:list',
   );
@@ -423,8 +437,6 @@ it("reads a paired task's changes only under their own capability, each held to 
     'activity:changed-files',
     'activity:file-diff',
   ]);
-  // Never reverting a file (CAN-8580), nor a turn's snapshot diff until it is
-  // bound to a recorded turn (review 4), and nothing an older host lacks.
   expect(oneWindowChannelAllowed('activity:revert-file')).toBe(false);
   expect(oneWindowChannelAllowed('activity:turn-file-diff')).toBe(false);
   const older = new Set(
@@ -448,7 +460,6 @@ it("reads a paired task's changes only under their own capability, each held to 
   for (const [channel, request] of allowed) {
     expect(oneWindowInvocationAllowed(channel, [request])).toBe(true);
     expect(oneWindowInvocationAllowed(channel, [request], older)).toBe(false);
-    // Invokes only: a send would get no reply.
     expect(oneWindowSendAllowed(channel, [request])).toBe(false);
   }
   const refused: Array<[string, unknown[]]> = [
@@ -456,7 +467,6 @@ it("reads a paired task's changes only under their own capability, each held to 
     ['activity:changed-files', [worktree, worktree]],
     ['activity:changed-files', [{ projectId: 'shop' }]],
     ['activity:changed-files', [{ ...worktree, refresh: true }]],
-    // Another computer's ids, and this computer's own synthetic workspaces.
     [
       'activity:changed-files',
       [{ ...worktree, projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop' }],
@@ -466,20 +476,14 @@ it("reads a paired task's changes only under their own capability, each held to 
       [{ ...worktree, projectId: 'shared-container-viewer' }],
     ],
     ['activity:file-diff', [{ ...diff, projectId: 'code-review-chat' }]],
-    // A Bot's home, the default Bot's or a custom one's, on every read: it
-    // is not a task (review 2).
     ...[
       'app-advisor',
       'bot--01jq8m2x4y5z6a7b8c9d0e1f2g',
-      // The standalone chat's alias resolves to a Cowork folder (review 3).
       'standalone-chat',
-    ].flatMap(
-      (projectId): Array<[string, unknown[]]> => [
-        ['activity:changed-files', [{ ...worktree, projectId }]],
-        ['activity:file-diff', [{ ...diff, projectId }]],
-      ],
-    ),
-    // The Pipeline Editor's sentinel pair is not a task (CAN-7777, #11701).
+    ].flatMap((projectId): Array<[string, unknown[]]> => [
+      ['activity:changed-files', [{ ...worktree, projectId }]],
+      ['activity:file-diff', [{ ...diff, projectId }]],
+    ]),
     ...['activity:changed-files', 'activity:file-diff'].map(
       (channel): [string, unknown[]] => [
         channel,
@@ -492,7 +496,6 @@ it("reads a paired task's changes only under their own capability, each held to 
         ],
       ],
     ),
-    // A path outside the repository, or one the host can't read.
     ['activity:file-diff', [{ ...diff, filePath: '' }]],
     ['activity:file-diff', [{ ...diff, filePath: '/etc/passwd' }]],
     ['activity:file-diff', [{ ...diff, filePath: '\\\\server\\share' }]],
@@ -511,12 +514,10 @@ it("reads a paired task's changes only under their own capability, each held to 
     ],
     ['activity:file-diff', [{ ...diff, repoId: 7 }]],
     ['activity:file-diff', [{ ...diff, startTree: tree }]],
-    // Even a well-formed turn diff (review 4).
     ['activity:turn-file-diff', [turn]],
   ];
   for (const [channel, args] of refused)
     expect(oneWindowInvocationAllowed(channel, args)).toBe(false);
-  // A real project named like the sentinel, with its own worktree id, reads.
   expect(
     oneWindowInvocationAllowed('activity:changed-files', [
       { projectId: 'pipeline-editor', worktreeId: 'release' },
@@ -540,8 +541,6 @@ it("reads a paired task's summary, plans and live background work only under act
     'tracked-plans:list',
     'worktree-summary:load',
   ]);
-  // Its writes, a plan's own read and output reads stay off the list; the
-  // Summary Refresh is summaryRefresh's alone (CAN-8903).
   expect(ONE_WINDOW_CAPABILITY_CHANNELS.activityReads).not.toContain(
     'worktree-summary:refresh',
   );
@@ -554,7 +553,6 @@ it("reads a paired task's summary, plans and live background work only under act
     'activity:read-full-output',
   ])
     expect(oneWindowChannelAllowed(channel)).toBe(false);
-  // A plan's approval write is planReview's alone (CAN-8569 part 3a-2).
   expect(ONE_WINDOW_CAPABILITY_CHANNELS.activityReads).not.toContain(
     'tracked-plans:update',
   );
@@ -565,11 +563,9 @@ it("reads a paired task's summary, plans and live background work only under act
     expect(oneWindowInvocationAllowed(channel, [task], activityReads)).toBe(
       true,
     );
-    // Only where the host announced it.
     expect(
       oneWindowInvocationAllowed(channel, [task], new Set(['chats'])),
     ).toBe(false);
-    // Invokes only: a send would get no reply.
     expect(oneWindowSendAllowed(channel, [task])).toBe(false);
     for (const args of [
       [],
@@ -581,33 +577,23 @@ it("reads a paired task's summary, plans and live background work only under act
       [{ ...task, chatId: 'chat-1' }],
       [{ ...task, planId: 'plan-1' }],
       [{ projectId: 42, worktreeId: 'release' }],
-      // Another computer's ids are never sent to this one.
       [{ projectId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:shop', worktreeId: 'w' }],
       [{ projectId: 'shop', worktreeId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:w' }],
-      // Synthetic workspaces read this computer's own views.
       [{ projectId: 'shared-container-viewer', worktreeId: 'release' }],
       [{ projectId: 'plan-explore-chat', worktreeId: 'release' }],
       [{ projectId: 'code-review-chat', worktreeId: 'release' }],
-      // The Pipeline Editor's sentinel scope is not a task (review 1).
       [{ projectId: 'pipeline-editor', worktreeId: 'pipeline-editor' }],
-      // Nor is the legacy standalone alias, which resolves to a Cowork
-      // home's records (review 2).
       [{ projectId: 'standalone-chat', worktreeId: 'cowork-1' }],
-      // A Bot's home is not a task: the default Bot's and a custom one's.
       [{ projectId: 'app-advisor', worktreeId: 'home' }],
       [{ projectId: 'bot--01hzy3k5v6w7x8y9z0abcdefgh', worktreeId: 'home' }],
     ])
       expect(oneWindowInvocationAllowed(channel, args)).toBe(false);
-    // A real project may take the `pipeline-editor` slug: only the
-    // sentinel pair is refused (review 2).
     expect(
       oneWindowInvocationAllowed(channel, [
         { projectId: 'pipeline-editor', worktreeId: 'release' },
       ]),
     ).toBe(true);
   }
-  // Its pushes are received, never invoked or sent, and reach the
-  // controller only for a task's own ids, as the reads do (review 1).
   for (const channel of [
     'worktree-summary:updated',
     'worktree-summary:generating',
@@ -633,13 +619,10 @@ it("reads a paired task's summary, plans and live background work only under act
     ])
       expect(oneWindowPushAllowed(channel, args)).toBe(false);
   }
-  // Other channels' pushes are unchanged by it.
   expect(oneWindowPushAllowed('chat:state-changed', [{}])).toBe(true);
 });
 
 it("refuses a workflow assistant's sealed scope on every guard that names a task, and keeps a real project slugged like the Pipeline Editor (CAN-9469)", () => {
-  // A workflow assistant's chat scope, current or legacy, under the Pipeline
-  // Editor's project, and a real project that merely took its slug.
   const sealed = [
     'wf-0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b',
     'wf-legacy-0f8a3c1e-5b2d-4e6f-9a7b-1c2d3e4f5a6b',
@@ -722,8 +705,6 @@ it("serves a paired task's Summary Refresh only under summaryRefresh, as an invo
       summaryRefresh,
     ),
   ).toBe(true);
-  // Not without its capability, nor for another computer's ids, a Bot's
-  // home or an extra field, nor as a send.
   expect(
     oneWindowInvocationAllowed(
       'worktree-summary:refresh',
@@ -759,9 +740,6 @@ it("asks for a paired task's pull request only under pullRequestReads, each refr
     'github:request-known-pr-fast-refresh',
     'github:request-refresh',
   ]);
-  // Every Git and GitHub write, the merge queue read (a repository, not a
-  // task), this computer's own polling focus and the account-wide rate
-  // limit stay off the list.
   for (const channel of [
     'github:commit-and-push',
     'github:push-only',
@@ -784,7 +762,6 @@ it("asks for a paired task's pull request only under pullRequestReads, each refr
     expect(oneWindowInvocationAllowed(channel, [task], pullRequestReads)).toBe(
       true,
     );
-    // Only where the host announced it.
     expect(
       oneWindowInvocationAllowed(channel, [task], new Set(['activityReads'])),
     ).toBe(false);
@@ -803,7 +780,6 @@ it("asks for a paired task's pull request only under pullRequestReads, each refr
     ])
       expect(oneWindowInvocationAllowed(channel, args)).toBe(false);
   }
-  // A fast refresh may also say to skip a fresh status, as a boolean.
   for (const skipIfFresh of [true, false])
     expect(
       oneWindowInvocationAllowed('github:request-fast-refresh', [
@@ -820,8 +796,6 @@ it("asks for a paired task's pull request only under pullRequestReads, each refr
       { ...task, skipIfFresh: true },
     ]),
   ).toBe(false);
-  // Its status is pushed, never invoked or sent, and reaches the controller
-  // only for a task's own ids.
   const push = 'github:pr-status-event';
   expect(oneWindowChannelAllowed(push)).toBe(true);
   expect(oneWindowInvocationAllowed(push, [task])).toBe(false);
@@ -852,7 +826,6 @@ it("opens a paired task's own shells only under terminal, each call held to its 
   );
   for (const channel of channels) {
     expect(getRemoteChannelDisposition(channel)).toBe('tunnel');
-    // Never a phone's, a browser's or a hosted controller's.
     for (const list of [
       MOBILE_CONTROLLER_CHANNELS,
       BROWSER_CONTROLLER_CHANNELS,
@@ -860,7 +833,6 @@ it("opens a paired task's own shells only under terminal, each call held to its 
     ])
       expect(list).not.toContain(channel);
   }
-  // The classic terminal channels, every terminal push and scripts stay off.
   for (const channel of [
     'terminal:spawn',
     'terminal:write',
@@ -889,7 +861,6 @@ it("opens a paired task's own shells only under terminal, each call held to its 
       channel,
       false,
     ]);
-  // A host announcing it lets the controller call them; an older one doesn't.
   const announced = (
     capabilities: string[],
   ): ReturnType<typeof HelloResultSchema.parse> =>
@@ -946,18 +917,15 @@ it("opens a paired task's own shells only under terminal, each call held to its 
     expect(
       oneWindowInvocationAllowed(channel, [request], new Set(['terminal'])),
     ).toBe(true);
-    // Only where the host announced it.
     expect(
       oneWindowInvocationAllowed(channel, [request], new Set(['changes'])),
     ).toBe(false);
-    // Invokes only: a send would get no reply.
     expect(oneWindowSendAllowed(channel, [request])).toBe(false);
   }
   const spawn = { ...task, cols: 80, rows: 24 };
   const refused: [string, unknown[]][] = [
     ['terminal:task-spawn', []],
     ['terminal:task-spawn', [spawn, spawn]],
-    // A command, a path, or any field past its allowlist.
     ['terminal:task-spawn', [{ ...spawn, initialCommand: 'id' }]],
     [
       'terminal:task-spawn',
@@ -971,7 +939,6 @@ it("opens a paired task's own shells only under terminal, each call held to its 
       'terminal:task-spawn',
       [{ ...spawn, selectedRepoId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:api' }],
     ],
-    // Sizes the worker refuses.
     ['terminal:task-spawn', [{ ...spawn, cols: 0 }]],
     ['terminal:task-spawn', [{ ...spawn, rows: 1001 }]],
     ['terminal:task-spawn', [{ ...spawn, cols: 1.5 }]],
@@ -979,7 +946,6 @@ it("opens a paired task's own shells only under terminal, each call held to its 
     ['terminal:task-spawn', [{ ...task, cols: 80 }]],
     ['terminal:task-resize', [{ ...target, cols: 80, rows: -1 }]],
     ['terminal:task-resize', [{ ...target, cols: 80 }]],
-    // Another workspace's, a qualified or a reserved id.
     ['terminal:task-spawn', [{ ...spawn, projectId: 'app-advisor' }]],
     [
       'terminal:task-spawn',
@@ -1016,13 +982,11 @@ it("opens a paired task's own shells only under terminal, each call held to its 
     ['terminal:task-kill', [{ ...target, terminalId: '../x' }]],
     ['terminal:task-kill', [task]],
     ['terminal:task-list', [{ ...task, terminalId }]],
-    // A write's data and key.
     ['terminal:task-write', [target]],
     ['terminal:task-write', [{ ...target, data: 7 }]],
     ['terminal:task-write', [{ ...target, data: 'x'.repeat(64 * 1024 + 1) }]],
     ['terminal:task-write', [{ ...target, data: 'x', idempotencyKey: '' }]],
     ['terminal:task-write', [{ ...target, data: 'x', chatId: 'chat-1' }]],
-    // A read's offset.
     ['terminal:task-read-output', [target]],
     ['terminal:task-read-output', [{ ...target, fromSeq: -1 }]],
     ['terminal:task-read-output', [{ ...target, fromSeq: 1.5 }]],
@@ -1041,10 +1005,6 @@ it("opens a paired task's own shells only under terminal, each call held to its 
 });
 
 it('announces planResolution and planReview, and planResolution admits only the guarded resolution patch (CAN-8569)', () => {
-  // A host announces what it serves: the resolution patch, and since part
-  // 3a-2 the rest of the approval as planReview, which a controller requires
-  // before it offers Approve. Paired computers run different builds, so a
-  // host that announces planResolution alone still serves no plan write.
   expect(ONE_WINDOW_CAPABILITIES).toContain('planResolution');
   expect(ONE_WINDOW_CAPABILITIES).toContain('planReview');
   expect(ONE_WINDOW_CAPABILITY_CHANNELS.planResolution).toEqual([
@@ -1080,8 +1040,6 @@ it('announces planResolution and planReview, and planResolution admits only the 
       only,
     ),
   ).toBe(true);
-  // Nothing else, however close: no guard, another patch, a send, a plan
-  // write.
   for (const [channel, args] of [
     [
       'chat:command',
@@ -1173,8 +1131,6 @@ it("serves the rest of a plan approval under planReview only, held to the shared
   expect(
     oneWindowInvocationAllowed('tracked-plans:update', write(), review),
   ).toBe(true);
-  // Antigravity too, since CAN-8904; a paired window offers it only under
-  // planAntigravity.
   for (const source of ['codex', 'ollama', 'antigravity'])
     expect(
       oneWindowInvocationAllowed(
@@ -1192,8 +1148,6 @@ it("serves the rest of a plan approval under planReview only, held to the shared
     ),
   ).toBe(true);
 
-  // Nothing else, however close. A valid ISO time past the plan schema's
-  // 64 characters is refused too.
   const longTime = `2026-12-02T10:00:00.${'1'.repeat(45)}Z`;
   expect(longTime.length).toBeGreaterThan(64);
   const unbound: Record<string, unknown> = { ...(write()[0] as object) };
@@ -1202,7 +1156,6 @@ it("serves the rest of a plan approval under planReview only, held to the shared
     [unbound],
     write({ expectedRevision: 0 }),
     write({ expectedSource: 'opencode' }),
-    // No computer implements a Cursor plan yet (CAN-8962).
     write({ expectedSource: 'cursor' }),
     write({ expectedReviewStatus: 'approved' }),
     write({ reviewStatus: 'dismissed' }),
@@ -1248,8 +1201,6 @@ it("serves the rest of a plan approval under planReview only, held to the shared
       false,
     );
 
-  // Only under planReview: not planResolution, send or settings alone, and
-  // a plain send still needs send.
   for (const other of ['planResolution', 'send', 'settings']) {
     const only = new Set([other]);
     expect(
@@ -1321,13 +1272,10 @@ it("approves a paired chat's plan only under planResolution, with the shared han
     expect(
       oneWindowInvocationAllowed(channel, args, new Set(['planResolution'])),
     ).toBe(true);
-    // A host announcing settings and send alone serves none of them.
     expect(
       oneWindowInvocationAllowed(channel, args, new Set(['settings', 'send'])),
     ).toBe(false);
   }
-  // The tracked plan's write isn't served yet either: it lands with the
-  // source check under the plan lock (CAN-8678, CAN-8569 part 3).
   expect(oneWindowChannelsFor(['planResolution', 'settings'])).not.toContain(
     'tracked-plans:update',
   );
@@ -1338,8 +1286,6 @@ it("approves a paired chat's plan only under planResolution, with the shared han
       new Set(['planResolution', 'settings', 'send']),
     ),
   ).toBe(false);
-  // The implementation send isn't served yet, under any capability: it
-  // waits for the host's terminal rule (CAN-8704, CAN-8569 part 3).
   for (const text of ['Approved', 'Approved. Implement the plan.'])
     expect(
       oneWindowInvocationAllowed(
@@ -1348,10 +1294,7 @@ it("approves a paired chat's plan only under planResolution, with the shared han
         new Set(['planResolution', 'send']),
       ),
     ).toBe(false);
-  // Refused: another value, an extra or missing field, a stale-request guard left out.
   for (const [channel, args] of [
-    // A dismissal is never this capability's patch, so the one-window wire
-    // refuses it.
     ['chat:command', decide({}, { trackedPlanReviewStatus: 'dismissed' })],
     ['chat:command', decide({}, { planMode: true })],
     ['chat:command', decide({}, { title: 'x' })],
@@ -1385,61 +1328,43 @@ it('holds every one-window call that changes something to a field allowlist (CAN
       channel === 'chat:command' ||
         ONE_WINDOW_REQUEST_FIELDS.has(channel) ||
         ONE_WINDOW_ORGANIZE_CHANNELS.has(channel) ||
-        // Reads that name a path are held to their fields too (CAN-7777).
         ONE_WINDOW_CHANGES_CHANNELS.has(channel) ||
-        // activityReads: each read held to its task's ids, pushes refused.
         new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.activityReads).has(
           channel,
         ) ||
-        // pullRequestReads likewise (CAN-7778).
         new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.pullRequestReads).has(
           channel,
         ) ||
-        // A task's own shells, each held to its fields (CAN-7779).
         new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.terminal).has(channel) ||
-        // workflowRuns: each read held to its chat's ids and run id (CAN-8572).
         new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.workflowRuns).has(
           channel,
         ) ||
-        // workflowAgentTranscripts: the same ids and a safe agent id (CAN-9219).
         new Set<string>(
           ONE_WINDOW_CAPABILITY_CHANNELS.workflowAgentTranscripts,
         ).has(channel) ||
-        // delegationReads: each read held to its delegation's ids (CAN-9185).
         new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.delegationReads).has(
           channel,
         ) ||
-        // delegationPages: each read its channel's own schema (CAN-9185).
         new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.delegationPages).has(
           channel,
         ) ||
-        // toolOutput: each read held to its tool result's ids (CAN-9186).
         new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.toolOutput).has(
           channel,
         ) ||
-        // chatVisuals: each read held to its tool result's ids (CAN-9383).
         new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.chatVisuals).has(
           channel,
         ) ||
-        // images: each read held to its block's ids (CAN-9186).
         new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.images).has(channel) ||
-        // backgroundOutput: each read held to its task's ids (CAN-8752).
         new Set<string>(ONE_WINDOW_CAPABILITY_CHANNELS.backgroundOutput).has(
           channel,
         ),
     ).toBe(true);
   }
-  // Every allowlist names a channel on the list, so none is dead.
   for (const channel of ONE_WINDOW_REQUEST_FIELDS.keys()) {
     expect(oneWindowChannelAllowed(channel)).toBe(true);
   }
-  // A call with no allowlist is refused even with no fields at all.
   expect(oneWindowInvocationAllowed('chat:queue-edit', [{}])).toBe(false);
-  // Sends ride chat:command, which takes the session from the saved chat;
-  // the older send takes it from its caller.
   expect(oneWindowChannelAllowed('chat:send-message')).toBe(false);
-  // Approval answers carry the request, its chat and a decision with no
-  // rule target: the host builds a session rule from the request (CAN-7865).
   const approval = {
     requestId: 'r',
     projectId: 'p',
@@ -1459,7 +1384,6 @@ it('holds every one-window call that changes something to a field allowlist (CAN
     ).toBe(true);
   }
   for (const request of [
-    // A caller's rule target is never taken.
     {
       ...approval,
       decision: {
@@ -1468,17 +1392,13 @@ it('holds every one-window call that changes something to a field allowlist (CAN
         target: { kind: 'tool', toolName: 'Bash' },
       },
     },
-    // Project and global rules are this computer's to make.
     { ...approval, decision: { behavior: 'allow', scope: 'project' } },
     { ...approval, decision: { behavior: 'deny', scope: 'global' } },
-    // An Allow carries no message or stop.
     {
       ...approval,
       decision: { behavior: 'allow', scope: 'once', message: 'Yes' },
     },
     { ...approval, decision: { behavior: 'maybe', scope: 'once' } },
-    // An Allow names the revision of the card it answers, which the host
-    // requires.
     { ...approval, decision: { behavior: 'allow', scope: 'once' } },
     {
       ...approval,
@@ -1498,7 +1418,6 @@ it('holds every one-window call that changes something to a field allowlist (CAN
       { ...approval, decision: { behavior: 'deny', scope: 'once' } },
     ]),
   ).toBe(true);
-  // A dismissal is a Deny once and names only the request and its chat.
   expect(oneWindowInvocationAllowed('approval:dismiss', [approval])).toBe(true);
   expect(
     oneWindowInvocationAllowed('approval:dismiss', [
@@ -1506,8 +1425,6 @@ it('holds every one-window call that changes something to a field allowlist (CAN
     ]),
   ).toBe(false);
   expect(oneWindowSendAllowed('approval:respond', [approval])).toBe(false);
-  // Values are checked, not only names: plugin selections keep the hosted
-  // shape, so no MCP credential routing, and a send's text is a string.
   const envelope = (command: Record<string, unknown>): unknown[] => [
     {
       schemaVersion: 1,
@@ -1518,8 +1435,6 @@ it('holds every one-window call that changes something to a field allowlist (CAN
     },
   ];
   const selections = { collectionIds: [], skillRefs: [], pluginRefs: [] };
-  // A settings patch sets Auto on or off and plugin selections in the
-  // hosted shape, at least one, and nothing else (CAN-7868).
   const patchOf = (patch: unknown): unknown[] =>
     envelope({ type: 'chat.patch_tab_settings', tabId: 't', patch });
   for (const patch of [
@@ -1527,7 +1442,6 @@ it('holds every one-window call that changes something to a field allowlist (CAN
     { modelSelectionMode: null },
     { pluginSelections: selections },
     { modelSelectionMode: 'auto', pluginSelections: selections },
-    // Thinking and speed, one per patch (CAN-8142).
     { modelConfig: { thinkingLevel: 'high' } },
     { modelConfig: { speed: 'fast' } },
   ]) {
@@ -1554,7 +1468,6 @@ it('holds every one-window call that changes something to a field allowlist (CAN
       false,
     );
   }
-  // A patch names its tab with an ID.
   expect(
     oneWindowInvocationAllowed(
       'chat:command',
@@ -1565,9 +1478,6 @@ it('holds every one-window call that changes something to a field allowlist (CAN
       }),
     ),
   ).toBe(false);
-  // It needs the `settings` capability, which older hosts don't announce;
-  // so does a new chat's plugin selections, which a host serving new chats
-  // but not settings has no reviewed handling for.
   const createWithSelections = envelope({
     type: 'chat.create_tab',
     tabId: 't',
@@ -1595,7 +1505,6 @@ it('holds every one-window call that changes something to a field allowlist (CAN
       new Set(['createChat', 'settings']),
     ),
   ).toBe(true);
-  // Calls that change something are invokes; only reads may be sent.
   const send = envelope({
     type: 'chat.send_message',
     chatId: 'c',
@@ -1612,7 +1521,6 @@ it('holds every one-window call that changes something to a field allowlist (CAN
   });
   expect(oneWindowInvocationAllowed('chat:command', create)).toBe(true);
   expect(oneWindowSendAllowed('chat:command', create)).toBe(false);
-  // Older hosts announcing only `send` allow send and Stop but refuse create.
   const sendOnlyCapabilities = new Set(['send']);
   expect(
     oneWindowInvocationAllowed('chat:command', send, sendOnlyCapabilities),
@@ -1643,9 +1551,6 @@ it('holds every one-window call that changes something to a field allowlist (CAN
       envelope({ type: 'chat.create_tab', tabId: 't', planMode: 'yes' }),
     ),
   ).toBe(false);
-  // A question's answer (CAN-7865) needs the answerQuestions capability; a
-  // blocking one commits only while the pairing holds (CAN-7877). Its
-  // dismissal stays off.
   const answerCommand = {
     type: 'chat.answer_question',
     chatId: 'c',
@@ -1676,9 +1581,6 @@ it('holds every one-window call that changes something to a field allowlist (CAN
     ),
   ).toBe(false);
   expect(oneWindowSendAllowed('chat:set-interest', [])).toBe(true);
-  // A model change (CAN-7868): every required field an ID, each optional
-  // one left out or of its type, and no other field. A confirmation is
-  // exactly `true`, so a `false` can't look like one.
   const modelChange = {
     projectId: 'p',
     worktreeId: 'w',
@@ -1698,17 +1600,14 @@ it('holds every one-window call that changes something to a field allowlist (CAN
   const withoutChat = { projectId: 'p', worktreeId: 'w', model: 'm' };
   const withoutModel = { projectId: 'p', worktreeId: 'w', chatId: 'c' };
   for (const request of [
-    // A missing required ID.
     withoutChat,
     withoutModel,
-    // Wrong types.
     { ...modelChange, chatId: 7 },
     { ...modelChange, model: { id: 'm' } },
     { ...modelChange, executionHarness: 7 },
     { ...modelChange, providerSwitchConfirmed: false },
     { ...modelChange, providerSwitchConfirmed: 'true' },
     { ...modelChange, chatId: 'c'.repeat(10_000) },
-    // Unknown fields, the harness lock and a notice included.
     { ...modelChange, lockedHarness: 'claude' },
     { ...modelChange, lockedProvider: 'claude' },
     { ...modelChange, notice: {} },
@@ -1718,7 +1617,6 @@ it('holds every one-window call that changes something to a field allowlist (CAN
       false,
     );
   }
-  // One request object, and only from a host that serves settings.
   expect(
     oneWindowInvocationAllowed('chat:model-change', [modelChange, {}]),
   ).toBe(false);
@@ -1737,7 +1635,6 @@ it('holds every one-window call that changes something to a field allowlist (CAN
       new Set(['settings']),
     ),
   ).toBe(true);
-  // Stop names the exact turn; a plain Stop ends whatever turn runs.
   const scope = { projectId: 'p', worktreeId: 'w', chatId: 'c' };
   expect(oneWindowInvocationAllowed('chat:cancel', [scope])).toBe(false);
   expect(
@@ -1829,7 +1726,6 @@ it('accepts canonical keys, MACs and delegation signatures only', () => {
 });
 
 it('pins canonical delegation signing bytes and pairing MAC domain separation', () => {
-  // label || 00000020 || 32 zero key bytes || 0000018bcfe56800 (1700000000000).
   expect(
     Buffer.from(hostedDelegationSigningBytes(key, 1700000000000)).toString(
       'hex',
@@ -1878,7 +1774,6 @@ it("reads a chat's workflow agent's transcript only under its own capability, by
   expect([...oneWindowChannelsFor(['workflowAgentTranscripts'])]).toEqual([
     channel,
   ]);
-  // A host announcing only workflowRuns serves no agent transcript.
   const runsOnly = new Set(
     ONE_WINDOW_CAPABILITIES.filter(
       (name) => name !== 'workflowAgentTranscripts',
@@ -1929,7 +1824,6 @@ it("reads a chat's workflow run only under its own capability, by ids alone (CAN
   expect([...oneWindowChannelsFor(['workflowRuns'])]).toEqual([
     'activity:read-chat-workflow-run',
   ]);
-  // The path-based read and a run agent's transcript stay off.
   expect(oneWindowChannelAllowed('activity:read-workflow-run')).toBe(false);
   expect(
     oneWindowChannelAllowed('activity:read-workflow-agent-transcript'),
@@ -1982,8 +1876,6 @@ it("reads a chat's workflow run only under its own capability, by ids alone (CAN
 it("reads a background process's output only under its own capability, by its task's ids alone (CAN-8752)", () => {
   const channel = 'activity:read-task-output';
   expect([...oneWindowChannelsFor(['backgroundOutput'])]).toEqual([channel]);
-  // The reads that name a path, the polling, the push and Stop stay off
-  // (CAN-8580).
   for (const off of [
     'activity:read-full-output',
     'activity:start-output-polling',
@@ -2004,7 +1896,6 @@ it("reads a background process's output only under its own capability, by its ta
   for (const args of [
     [read],
     [{ ...read, fromOffset: 4096 }],
-    // With the output file the offset came from (CAN-9783).
     [{ ...read, fromOffset: 4096, generation: '0123456789abcdef' }],
   ])
     expect(oneWindowInvocationAllowed(channel, args)).toBe(true);
@@ -2037,7 +1928,6 @@ it("reads a delegated agent's transcript only under its own capability, by ids a
     'managed-delegation:transcript-page',
     'managed-delegation:transcript',
   ]);
-  // Stopping, messaging and the delegate's changes stay off.
   for (const channel of [
     'managed-delegation:stop',
     'managed-delegation:stop-all',
@@ -2056,7 +1946,6 @@ it("reads a delegated agent's transcript only under its own capability, by ids a
     runGeneration: 2,
   };
   const page = { ...read, beforeSequence: 40, limit: 100, sinceRevision: 3 };
-  // A page that names no run reads the latest.
   const latestPage = {
     projectId: 'shop',
     worktreeId: 'release',
@@ -2076,13 +1965,11 @@ it("reads a delegated agent's transcript only under its own capability, by ids a
   const refused: [string, unknown[]][] = [
     ['managed-delegation:transcript', []],
     ['managed-delegation:transcript', [read, read]],
-    // No archived or standalone chat's transcript crosses.
     [
       'managed-delegation:transcript',
       [{ ...read, archivedContainerId: 'a-1' }],
     ],
     ['managed-delegation:transcript', [{ ...read, standaloneHistory: true }]],
-    // The snapshot names its run; paging fields belong to pages.
     ['managed-delegation:transcript', [latestPage]],
     ['managed-delegation:transcript', [{ ...read, limit: 10 }]],
     ['managed-delegation:transcript-page', [{ ...page, limit: 101 }]],
@@ -2091,7 +1978,6 @@ it("reads a delegated agent's transcript only under its own capability, by ids a
     ['managed-delegation:transcript-page', [{ ...page, sinceRevision: 1.5 }]],
     ['managed-delegation:transcript-page', [{ ...read, runGeneration: 0 }]],
     ['managed-delegation:transcript-page', [{ ...read, extra: true }]],
-    // Only that computer's own ids, never another's or a Bot's home.
     [
       'managed-delegation:transcript-page',
       [{ ...read, delegationId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:del-1' }],
@@ -2165,12 +2051,10 @@ it("reads a delegated agent's child pages only under their own capability, as th
   const refused: [string, unknown[]][] = [
     ['chat:read-delegation-page', []],
     ['chat:read-delegation-page', [page, page]],
-    // No archived chat's delegate crosses.
     [
       'chat:read-delegation-page',
       [{ ...page, archivedContainerId: 'release' }],
     ],
-    // Only that computer's own task, chat, delegation and child row.
     ['chat:read-delegation-page', [{ ...page, projectId: 'app-advisor' }]],
     ['chat:read-delegation-page', [{ ...page, ...sealed }]],
     [
@@ -2191,7 +2075,6 @@ it("reads a delegated agent's child pages only under their own capability, as th
       'chat:read-delegation-content',
       [{ ...content, messageId: qualified('message-1') }],
     ],
-    // Each channel's own schema: its target is the chat's, its fields its own.
     [
       'chat:read-delegation-page',
       [{ ...page, target: { ...target, chatId: 'chat-2' } }],
@@ -2258,12 +2141,10 @@ it("reads a tool result's full output only under its own capability, by ids and 
   const refused: unknown[][] = [
     [],
     [read, read],
-    // Archived and standalone history stay off.
     [{ ...read, archivedContainerId: 'archive-1' }],
     [{ ...read, standaloneHistory: true }],
     [{ ...read, path: '/Users/demo/.canopy/output.txt' }],
     [{ ...read, reference: 'sha256-v1-a' }],
-    // A reference or page range the host would refuse is refused here too.
     [{ ...read, reference: { ...read.reference, path: '/Users/demo/out' } }],
     [{ ...read, reference: { version: 1, artifactId: 'sha256-v1-a' } }],
     [{ ...read, offset: -1 }],
@@ -2275,7 +2156,6 @@ it("reads a tool result's full output only under its own capability, by ids and 
     [{ ...read, chatId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:chat-1' }],
     [{ ...read, projectId: 'app-advisor' }],
     [{ projectId: 'shop', worktreeId: 'release', chatId: 'chat-1' }],
-    // A workflow assistant's sealed scope, current or legacy, isn't a task.
     [
       {
         ...read,
@@ -2302,7 +2182,6 @@ it("reads a tool result's full output only under its own capability, by ids and 
     expect(oneWindowInvocationAllowed('chat:read-tool-output', args)).toBe(
       false,
     );
-  // A real project named like the sentinel, with its own worktree, reads.
   expect(
     oneWindowInvocationAllowed('chat:read-tool-output', [
       { ...read, projectId: 'pipeline-editor' },
@@ -2343,7 +2222,6 @@ it("reads a tool result's visual only under its own capability, by ids and its r
     limit: 1_048_576,
   };
   expect(oneWindowInvocationAllowed('chat:read-visual', [read])).toBe(true);
-  // A host that didn't announce it isn't asked, and it's never a send.
   expect(oneWindowInvocationAllowed('chat:read-visual', [read], older)).toBe(
     false,
   );
@@ -2351,15 +2229,12 @@ it("reads a tool result's visual only under its own capability, by ids and its r
   const refused: unknown[][] = [
     [],
     [read, read],
-    // Archived and standalone history stay off.
     [{ ...read, archivedContainerId: 'archive-1' }],
     [{ ...read, standaloneHistory: true }],
     [{ ...read, path: '/Users/demo/.canopy/visual.html' }],
-    // A reference or range the host would refuse is refused here too.
     [{ ...read, reference: { ...read.reference, path: '/Users/demo/v' } }],
     [{ ...read, reference: { ...read.reference, mediaType: 'image/svg' } }],
     [{ ...read, reference: { ...read.reference, visualId: '../v' } }],
-    // An artifact id its digest doesn't name, or a range past the visual.
     [{ ...read, reference: { ...read.reference, artifactId: 'sha256-v1-c' } }],
     [{ ...read, offset: 4097 }],
     [{ ...read, offset: -1 }],
@@ -2367,7 +2242,6 @@ it("reads a tool result's visual only under its own capability, by ids and its r
     [{ ...read, limit: 1_048_577 }],
     [{ ...read, toolUseId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:tool-1' }],
     [{ ...read, projectId: 'app-advisor' }],
-    // A workflow assistant's sealed scope isn't a task (CAN-9469).
     [
       {
         ...read,
@@ -2406,10 +2280,8 @@ it('lets a chat on another computer open only a receipt that names the same item
       true,
     ]);
   const local: unknown[] = [
-    // The computer the chat ran on: its own skills, workflows, chats and runs.
     { kind: 'installed_skill', sourceId: 'local', skillName: 'deploy' },
     { kind: 'pipeline_editor', pipelineId: 'release-notes', source: 'user' },
-    // A workflow saved on that computer, even one carrying a shared id.
     {
       kind: 'pipeline_editor',
       pipelineId: 'release-notes',
@@ -2426,11 +2298,9 @@ it('lets a chat on another computer open only a receipt that names the same item
     },
     { kind: 'automation_editor', activityId: 'nightly' },
     { kind: 'agent_editor', agentId: 'agent-1' },
-    // Links that aren't plain https.
     { kind: 'external_url', url: 'http://example.com/guide' },
     { kind: 'external_url', url: 'javascript:alert(1)' },
     { kind: 'external_url', url: 'https://user:pw@example.com/' },
-    // A link to a loopback host would open this computer, not that one.
     { kind: 'external_url', url: 'https://localhost/admin' },
     { kind: 'external_url', url: 'https://app.localhost/' },
     { kind: 'external_url', url: 'https://127.0.0.1:8443/' },
@@ -2439,13 +2309,10 @@ it('lets a chat on another computer open only a receipt that names the same item
     { kind: 'external_url', url: 'https://0.0.0.0/' },
     { kind: 'external_url', url: 'https://[::]/' },
     { kind: 'external_url', url: 'https://127.1/' },
-    // A fully qualified name (trailing dot) is still loopback.
     { kind: 'external_url', url: 'https://localhost./' },
     { kind: 'external_url', url: 'https://dev.localhost./' },
     { kind: 'external_url', url: 'https://[::ffff:127.0.0.1]/' },
-    // Unknown or malformed.
     { kind: 'capability_entry', entry: { type: 'unknown-entry', key: 'x' } },
-    // A type naming an inherited property is no entry, and doesn't throw.
     { kind: 'capability_entry', entry: { type: 'toString' } },
     { kind: 'capability_entry', entry: { type: 'constructor' } },
     { kind: 'shell_command', command: 'rm -rf /' },
@@ -2461,8 +2328,6 @@ it('lets a chat on another computer open only a receipt that names the same item
 });
 
 it("drops a paired computer's receipt whose enum fields aren't strings, without throwing (CAN-9383)", () => {
-  // Valid JSON from the wire: an object whose toString is null throws when
-  // coerced to a string.
   const notAString = '{"toString":null}';
   const receipts: unknown = JSON.parse(`[
     {
@@ -2531,7 +2396,6 @@ it("reads a chat's saved image only under its own capability, by ids alone (CAN-
     [{ ...read, chatId: 'computer-Mb8kQz3Vh2xN0pRt5LwY7a:chat-1' }],
     [{ ...read, projectId: 'app-advisor' }],
     [{ projectId: 'shop', worktreeId: 'release', chatId: 'chat-1' }],
-    // A workflow assistant's sealed scope isn't a task (CAN-9469).
     [
       {
         ...read,
@@ -2546,9 +2410,6 @@ it("reads a chat's saved image only under its own capability, by ids alone (CAN-
     );
 });
 
-// Protocol 34 retired these unused channels (CAN-8398): no catalog lists
-// them, so main registers no handler and a host refuses them as it does any
-// unclassified channel. No controller ever asked for one.
 it('refuses the channels protocol 34 retired, which no catalog or controller names', () => {
   expect(REMOTE_PROTOCOL_VERSION).toBeGreaterThanOrEqual(34);
   const controllers = new Set<string>([
@@ -2578,11 +2439,61 @@ it('refuses the channels protocol 34 retired, which no catalog or controller nam
     'standalone-chat:load-workspace',
     'standalone-chat:export-project',
     'standalone-chat:import-project',
-    // M1: the renderer saves the hint through preferences:save instead.
     'telemetry-sharing:dismiss-opt-in-hint',
   ]) {
     expect(getRemoteChannelDispositions().has(channel)).toBe(false);
     expect(getRemoteChannelDisposition(channel)).toBe('blocked');
     expect(controllers.has(channel)).toBe(false);
+  }
+});
+
+it('refuses the channels protocol 35 retired, which no catalog or controller names', () => {
+  expect(REMOTE_PROTOCOL_VERSION).toBeGreaterThanOrEqual(35);
+  const controllers = new Set<string>([
+    ...BROWSER_CONTROLLER_CHANNELS,
+    ...HOSTED_CONTROLLER_CHANNELS,
+    ...MOBILE_CONTROLLER_CHANNELS,
+    ...ONE_WINDOW_CONTROLLER_CHANNELS,
+  ]);
+  for (const channel of [
+    'panel-layout:initialize-mode',
+    'plan:exit-approve',
+    'plan:exit-deny',
+    'pipelines:list-actions',
+    'pipelines:resolve-action',
+    'collections:import-readiness',
+  ]) {
+    expect(getRemoteChannelDispositions().has(channel)).toBe(false);
+    expect(getRemoteChannelDisposition(channel)).toBe('blocked');
+    expect(controllers.has(channel)).toBe(false);
+  }
+});
+
+it('keeps saved panel layouts to computers on one protocol, so 35 and 36 never share a Bot Work tab (CAN-11161)', () => {
+  expect(REMOTE_PROTOCOL_VERSION).toBeGreaterThanOrEqual(36);
+  const layoutChannels = [...getRemoteChannelDispositions().keys()].filter(
+    (channel) => channel.startsWith('panel-layout:'),
+  );
+  expect(layoutChannels).toContain('panel-layout:load');
+  expect(layoutChannels).toContain('panel-layout:save');
+  const before = { protocolVersion: 35, appVersion: '0.9' };
+  const hello = { name: 'Host', platform: 'linux', appVersion: '1' };
+  const features = {
+    controllerProfiles: true,
+    pairingProof: true,
+    hostedDelegation: true,
+    oneWindow: { capabilities: [...ONE_WINDOW_CAPABILITIES] },
+  };
+  for (const [host, controller] of [
+    [version, before],
+    [before, version],
+  ]) {
+    const channels = oneWindowHostChannels(
+      HelloResultSchema.parse({ ...hello, version: host, features }),
+      controller,
+    );
+    expect(channels?.has('chat:get-state')).toBe(true);
+    for (const channel of layoutChannels)
+      expect(channels?.has(channel)).toBe(false);
   }
 });

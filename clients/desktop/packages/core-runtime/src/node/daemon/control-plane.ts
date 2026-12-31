@@ -1,7 +1,12 @@
-import { DEFAULT_MAX_ACTIVE_REQUESTS } from './limits';
+import {
+  APP_STREAM_REQUEST_HEADROOM,
+  DEFAULT_LEASE_STREAM_LIMIT,
+  DEFAULT_MAX_ACTIVE_REQUESTS,
+} from './limits';
 import { Buffer } from 'node:buffer';
 import { Duplex } from 'node:stream';
 import {
+  CANOPY_DEFAULT_MAX_FRAME_BYTES,
   CANOPY_MAX_MESSAGE_BYTES,
   CanopyTransportError,
   createCanopyFramedConnection,
@@ -18,8 +23,13 @@ import {
   CANOPY_NOT_ADMITTED_CODE,
   CANOPY_OUTCOME_UNKNOWN_CODE,
   CORE_ERROR_REFERENCE_CAPABILITY,
+  CORE_RUNTIME_CLAIM_OWNER_REFUSE_WHILE_OWNER_RUNS_REVISION,
   CORE_TRANSPORT_INSTRUCTION_DEFINITIONS,
+  CORE_CHAT_HANDOFF_SUMMARY_CANCEL,
+  CORE_PLAN_FILE_PREPARE_CANCEL,
+  CORE_PLAN_FILE_MATERIALIZE_CANCEL,
   CORE_CATALOG_ENTRY_IMPORT_CANCEL,
+  CORE_CHAT_TOOL_OUTPUT_READ_CANCEL,
   CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL,
   CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL,
   CORE_PULL_REQUEST_COMMIT_MESSAGES_GENERATE_CANCEL,
@@ -67,6 +77,11 @@ import {
   canopyPermissionDeniedError,
 } from '../../runtime/errors';
 import { hostExecutionOption } from '../../runtime/host-execution';
+import {
+  canopyScopedRefusal,
+  withCanopyScopedAccess,
+  type CanopyScopedAccess,
+} from '../../runtime/scoped-access';
 import { streamPositionBefore } from '../../runtime/stream-position';
 import type { CanopyDispatcher } from '../../runtime/types';
 import type {
@@ -113,43 +128,29 @@ const LEASE_OPERATIONS = [
   'core.client.capabilities.register',
 ] as const;
 type LeaseOperation = (typeof LEASE_OPERATIONS)[number];
-/**
- * Served here, where each connection's streams are, for every connection
- * that may hold a lease: control-plane streams are lease-bound. Ownership is
- * the connection alone, never `core.events.read`, so it stays served without
- * W5 events and under a split worker (CAN-8067).
- */
 const UNSUBSCRIBE = 'core.events.unsubscribe';
-/**
- * CAN-10106: requests that keep or end a connection's own lease and streams
- * stay served when ordinary requests fill the in-flight limit, within a
- * small headroom: open streams hold their slots, so a socket at the limit
- * would otherwise lose its lease to a refused renew.
- */
 const LIMIT_EXEMPT_METHODS: ReadonlySet<string> = new Set([
   'core.client.lease.acquire',
   'core.client.lease.renew',
   'core.client.lease.release',
   UNSUBSCRIBE,
   'core.events.ack',
-  // CAN-9905: wire cancel for in-flight auto-delete mutations stays served
-  // within the bounded headroom when ordinary requests fill the socket,
-  // while still running through initialize, peer, grant, and lease checks.
   'core.workEntry.autoDelete.cancel',
 ]);
 const LIMIT_EXEMPT_HEADROOM = 16;
-// Platform streams accept bounded writes; larger frames are written in slices.
+const REVOKED_CLOSE_MS = 5_000;
+const APPROVAL_LIMIT_MS = 10_000;
+const SCOPED_MAX_MESSAGE_BYTES = CANOPY_DEFAULT_MAX_FRAME_BYTES;
+const SCOPED_MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
+const SCOPED_MAX_BUFFERED_MESSAGES = 256;
+const SCOPED_MAX_ACTIVE_REQUESTS =
+  DEFAULT_LEASE_STREAM_LIMIT + APP_STREAM_REQUEST_HEADROOM;
 const MAX_STREAM_WRITE_BYTES = 64 * 1024;
 
-/**
- * Queries that take a connection-local cancel notification, by operation
- * (CAN-9912 branch list, CAN-9199 transcript search). Each request gets its
- * own abort joined into its handler's signal.
- */
 const CANCELLABLE_QUERIES: ReadonlyMap<string, string> = new Map([
   ['worker.git.branch.list', WORKER_GIT_BRANCH_LIST_CANCEL],
   ['core.chat.transcript.search', CORE_CHAT_TRANSCRIPT_SEARCH_CANCEL],
-  // CAN-9912: an abandoned discovery stops its provider process.
+  ['core.chat.toolOutput.read', CORE_CHAT_TOOL_OUTPUT_READ_CANCEL],
   [
     'core.workspace.homeEnvironment.discover',
     CORE_WORKSPACE_HOME_ENVIRONMENT_DISCOVER_CANCEL,
@@ -159,8 +160,10 @@ const CANCELLABLE_QUERIES: ReadonlyMap<string, string> = new Map([
     CORE_WORKSPACE_WORKTREE_ENVIRONMENT_DISCOVER_CANCEL,
   ],
 ]);
-/** Instructions that take a request-scoped cancel the same way (CAN-9912). */
 const CANCELLABLE_INSTRUCTIONS: ReadonlyMap<string, string> = new Map([
+  ['core.chat.handoffSummary.generate', CORE_CHAT_HANDOFF_SUMMARY_CANCEL],
+  ['core.plan.fileSystemInstruction.prepare', CORE_PLAN_FILE_PREPARE_CANCEL],
+  ['core.plan.file.materialize', CORE_PLAN_FILE_MATERIALIZE_CANCEL],
   ['core.catalog.entry.import', CORE_CATALOG_ENTRY_IMPORT_CANCEL],
   ['core.workspace.item.import', CORE_WORKSPACE_ITEM_IMPORT_CANCEL],
   [
@@ -174,7 +177,6 @@ const CANCELLABLE_INSTRUCTIONS: ReadonlyMap<string, string> = new Map([
     CORE_PULL_REQUEST_COMMIT_MESSAGES_GENERATE_CANCEL,
   ],
   ['core.worktree.branchNaming.run', CORE_WORKTREE_BRANCH_NAMING_RUN_CANCEL],
-  // CAN-10598: an abandoned gateway re-probe never sends the key.
   [
     'core.integration.modelGateway.credential.probe',
     CORE_INTEGRATION_MODEL_GATEWAY_CREDENTIAL_PROBE_CANCEL,
@@ -185,33 +187,22 @@ const CANCEL_NOTIFICATIONS: ReadonlySet<string> = new Set([
   ...CANCELLABLE_INSTRUCTIONS.values(),
 ]);
 
-/** Per-connection identity handed to the host's caller policy. */
 export interface CanopyControlConnectionIdentity {
   readonly connectionId: string;
   readonly lease: CanopyClientLeaseView | null;
-  /** The connection proved the daemon's owner secret at initialize (CAN-5771). */
   readonly owner: boolean;
-  /** A non-owner connection proved it comes from the launching desktop. */
   readonly peer: boolean;
-  /** The window a non-owner connection's ticket admitted it as (CAN-8039). */
   readonly window: CanopyControlWindowIdentity | null;
+  readonly livingPeer?: () => CanopyConnectionPeer | null;
 }
 
-/** One renderer window, as its single-use ticket admitted it. */
 export interface CanopyControlWindowIdentity {
   readonly windowInstanceId: string;
-  /** The client lease that issued the ticket; its end closes the connection. */
   readonly issuerLeaseId: string;
 }
 
-/** Redeems `client.windowTicket` in `core.runtime.initialize` (CAN-8039). */
 export interface CanopyWindowTicketVerifier {
-  /**
-   * The window a presented ticket admits, consuming it; null for a bad,
-   * replayed or expired ticket. `ticket` is as sent, of any type.
-   */
   redeem(ticket: unknown): CanopyControlWindowIdentity | null;
-  /** Fires when a window instance ends, so its connections close. */
   onWindowEnded(listener: (windowInstanceId: string) => void): () => void;
 }
 
@@ -221,111 +212,51 @@ export type CanopyControlPlaneConnectionOptions = Omit<
 >;
 
 export interface CanopyDaemonControlPlaneOptions {
-  /** `CanopyDaemonPublication` satisfies this; the publication keeps endpoint lifetime. */
   readonly binding: {
     readonly listener: PlatformEndpointListener<unknown>;
     readonly auth: CanopyFramedAuthOptions;
   };
-  /** The kernel's dispatcher and operation registry (`CanopyRuntime`). */
   readonly dispatcher: CanopyDispatcher;
-  /**
-   * `declaresMeta` operations get `_meta` in params as well as in metadata,
-   * as their params schema requires; the rest get it split off.
-   */
   readonly operations: readonly (Pick<
     RuntimeOperation,
     'name' | 'kind' | 'declaresMeta'
   > &
     Partial<RuntimeOperation>)[];
-  /** Trusted host policy: principal and grants for an authenticated connection. */
   readonly callerFor: (
     connection: CanopyControlConnectionIdentity,
   ) => CanopyCallerDescriptor;
-  /** Admits owner connections; without it every owner proof is refused (CAN-5771). */
   readonly ownerProof?: CanopyOwnerProofVerifier;
-  /**
-   * Lets a same-user reopened desktop take over from a dead owner (CAN-6986).
-   * Each owner-proved connection holds its owner lease while open
-   * (CAN-10553), so `ownerProof` must be this handover's verifier.
-   */
   readonly ownerHandover?: CanopyOwnerHandover;
-  /**
-   * CAN-5865 L10: the daemon's proof of its spawn secret for a proven
-   * desktop peer's `client.serverChallenge`, sent as
-   * `authentication.serverProof`; null withholds it. Never asked for owner,
-   * ordinary or window connections.
-   */
   readonly serverProof?: (
     connectionId: string,
     challenge: string,
   ) => string | null;
-  /** Reads an accepted local socket's kernel peer credentials (CAN-6986). */
   readonly socketPeer?: (fd: number) => CanopyConnectionPeer | null;
-  /**
-   * Windows: reads an accepted named-pipe stream's client identity, which the
-   * pipe addon records after first input, so it is read at claim time.
-   */
+  readonly livingSocketPeer?: (fd: number) => CanopyConnectionPeer | null;
   readonly pipePeer?: (stream: PlatformByteStream) => PlatformPipePeer | null;
-  /** The dispatch tag principal of a connection's calls; undefined keeps the caller's own. */
   readonly dispatchTagPrincipalFor?: (
     connection: CanopyControlConnectionIdentity,
   ) => string | undefined;
-  /** Admits window connections; without it every window ticket is refused. */
   readonly windowTickets?: CanopyWindowTicketVerifier;
-  /**
-   * Trusted host policy: the only operations a connection may reach, or
-   * undefined for every operation its grants allow. It narrows the advertised
-   * set, which is what the connection is served, and never widens it.
-   */
   readonly operationsFor?: (
     connection: CanopyControlConnectionIdentity,
   ) => ReadonlySet<string> | undefined;
   readonly buildVersion: string;
   readonly leases?: CanopyLeaseOptions;
-  /** Negotiates lease-bound opaque byte channels; no kinds are enabled by default. */
   readonly channels?: CanopyChannelOptions;
   readonly idleGrace?: CanopyIdleGraceOptions;
-  /** Called once when the idle grace elapses; the host runs the phased stop. */
+  readonly obligations?: CanopyObligationRegistry;
   readonly onIdle: () => void;
-  /**
-   * Called once when the accept loop fails before the plane closes
-   * (CAN-7116). No new client can connect, while held leases would keep the
-   * daemon alive, so the host runs the phased stop and its supervisor starts
-   * a fresh daemon.
-   */
   readonly onAcceptFailed?: () => void;
   readonly connection?: CanopyControlPlaneConnectionOptions;
-  /** Requests served at once per connection; excess fails `resource_exhausted`. */
   readonly maxActiveRequests?: number;
-  /**
-   * Operations served only while this connection holds a live client lease.
-   * Admission and the reply follow the lease's bound connection, never a
-   * declared label, a caller descriptor, or a payload claim.
-   */
   readonly leaseBoundOperations?: readonly string[];
-  /**
-   * Lease-bound keyed operations requiring `same_idempotency_key` rather
-   * than `never` after a fence (W5 DM-5 #4; entry q-22(d)). Hosts must qualify
-   * real-result replay before granting production callers.
-   */
   readonly sameKeyFencedOperations?: readonly string[];
-  /**
-   * Fits a query or instruction reply to what this connection's client said
-   * it decodes (`client.capabilities` in `core.runtime.initialize`), so an
-   * additive field reaches only clients that understand it.
-   */
   readonly fitReply?: CanopyControlReplyFit;
-  /**
-   * Fits every refusal this plane sends, from a dispatched operation, the
-   * plane itself or a stream's end, with {@link fitErrorReference} for the
-   * connection's announced capabilities (CAN-8606). Errors sent before a
-   * request is parsed, when no capabilities exist yet, are left as they are.
-   */
   readonly errorReferences?: boolean;
   readonly clock?: CanopyDaemonClock;
 }
 
-/** Per-connection reply fitting; both halves see the client's capabilities. */
 export interface CanopyControlReplyFit {
   result(
     method: string,
@@ -339,7 +270,6 @@ export interface CanopyControlReplyFit {
   ): CanopyErrorPayload;
 }
 
-/** Applies each fit in turn, so independent additive fields fit together. */
 export function composeCanopyControlReplyFits(
   ...fits: readonly CanopyControlReplyFit[]
 ): CanopyControlReplyFit {
@@ -357,12 +287,6 @@ export function composeCanopyControlReplyFits(
   };
 }
 
-/**
- * Failure references on refusals (CAN-8606): a client that announced
- * {@link CORE_ERROR_REFERENCE_CAPABILITY} gets the reference the failure was
- * recorded with, or a new one when nothing recorded it, so every reply
- * carries exactly one. Any other client gets none.
- */
 function fitErrorReference(
   error: CanopyErrorPayload,
   capabilities: ReadonlySet<string>,
@@ -377,7 +301,6 @@ function fitErrorReference(
   return fitted;
 }
 
-/** {@link fitErrorReference} as a reply fit. */
 export const canopyErrorReferenceFit: CanopyControlReplyFit = {
   result: (_method, result) => result,
   error: (_method, error, capabilities) =>
@@ -387,11 +310,9 @@ export const canopyErrorReferenceFit: CanopyControlReplyFit = {
 export interface CanopyDaemonControlPlane {
   readonly leases: CanopyLeaseRegistry;
   readonly obligations: CanopyObligationRegistry;
-  /** Stops serving and closes every connection; the listener stays with its owner. */
   close(): Promise<void>;
 }
 
-/** What one plane instance needs to serve its connections. */
 type CanopyControlServingOptions = Pick<
   CanopyDaemonControlPlaneOptions,
   | 'dispatcher'
@@ -415,27 +336,32 @@ type CanopyControlServingOptions = Pick<
   | 'clock'
 >;
 
-export interface CanopyControlStreamOptions extends Omit<
+interface CanopyAdmittedStreamOptions extends Omit<
   CanopyControlServingOptions,
   'callerFor' | 'windowTickets' | 'operationsFor' | 'serverProof'
 > {
-  /** One stream the host admitted before serving; it still runs the D3 handshake. */
   readonly stream: PlatformByteStream;
   readonly auth: CanopyFramedAuthOptions;
-  /** Fixed at admission and used for every request; the connection never changes it. */
-  readonly caller: CanopyCallerDescriptor;
-  /** The daemon plane's obligations: held for the session so it cannot idle-stop. */
   readonly obligations: Pick<CanopyObligationRegistry, 'hold'>;
 }
 
+export interface CanopyControlStreamOptions extends CanopyAdmittedStreamOptions {
+  readonly caller: CanopyCallerDescriptor;
+}
+
+type CanopyScopedAccessFor = (
+  connection: CanopyControlConnectionIdentity,
+) => CanopyScopedAccess | null | undefined;
+
+export interface CanopyScopedControlStreamOptions extends CanopyAdmittedStreamOptions {
+  readonly scopedAccessFor: CanopyScopedAccessFor;
+}
+
 export interface CanopyControlStreamSession {
-  /** Settles once the session has ended and released its obligation. */
   readonly done: Promise<void>;
-  /** Ends the session and closes its stream. */
   close(): Promise<void>;
 }
 
-/** Adapts a pull-based platform stream to the duplex the framed codec reads. */
 function platformStreamDuplex(stream: PlatformByteStream): Duplex {
   return new Duplex({
     read(): void {
@@ -468,7 +394,6 @@ function platformStreamDuplex(stream: PlatformByteStream): Duplex {
   });
 }
 
-/** The kernel's peer credentials for an accepted local socket, or null. */
 function streamPeer(
   stream: PlatformByteStream,
   read: (fd: number) => CanopyConnectionPeer | null,
@@ -482,10 +407,6 @@ function streamPeer(
   }
 }
 
-/**
- * A pipe stream's client identity when asked, never earlier: the addon records
- * it only after the client's first input. A throwing read is no peer.
- */
 function streamPipePeer(
   stream: PlatformByteStream,
   read: (stream: PlatformByteStream) => PlatformPipePeer | null,
@@ -500,12 +421,6 @@ function streamPipePeer(
   };
 }
 
-/**
- * Accepts every stream from `listener` and runs the D3 server handshake on
- * it. Only authenticated connections reach `onConnection`; a failed
- * handshake has already closed its stream. With `pipePeer`, each connection
- * also gets its stream's deferred client identity read (CAN-6986).
- */
 export function acceptCanopyFramedConnections(options: {
   readonly listener: PlatformEndpointListener<unknown>;
   readonly auth: CanopyFramedAuthOptions;
@@ -515,11 +430,12 @@ export function acceptCanopyFramedConnections(options: {
     claimPeer?: () => CanopyOwnerClaimPeer | null,
   ) => void;
   readonly socketPeer?: (fd: number) => CanopyConnectionPeer | null;
+  readonly livingSocketPeer?: (fd: number) => CanopyConnectionPeer | null;
   readonly pipePeer?: (stream: PlatformByteStream) => PlatformPipePeer | null;
 }): { readonly done: Promise<void> } {
   const accept = async (stream: PlatformByteStream): Promise<void> => {
     const duplex = platformStreamDuplex(stream);
-    const { pipePeer } = options;
+    const { livingSocketPeer, pipePeer } = options;
     try {
       options.onConnection(
         await createCanopyFramedConnection(duplex, {
@@ -529,6 +445,10 @@ export function acceptCanopyFramedConnections(options: {
           auth: options.auth,
           ...(options.socketPeer && {
             peer: streamPeer(stream, options.socketPeer),
+          }),
+          ...(livingSocketPeer && {
+            livingPeer: (): CanopyConnectionPeer | null =>
+              streamPeer(stream, livingSocketPeer),
           }),
         }),
         ...(pipePeer ? [streamPipePeer(stream, pipePeer)] : []),
@@ -550,10 +470,6 @@ function without(value: object, key: string): Record<string, unknown> {
   );
 }
 
-/**
- * The dispatcher's metadata rules for the operations the control plane
- * serves itself: schema, idempotency-key presence and an elapsed deadline.
- */
 function admitMetadata(
   metadata: unknown,
   kind: 'query' | 'keyed' | 'inherent',
@@ -578,16 +494,12 @@ function admitMetadata(
     });
 }
 
-// Bare: with no operation's error schema here, a diagnostic could make the
-// client reject the error as undeclared. Handler failures already carry one.
 function errorPayload(error: unknown): CanopyOperationError['payload'] {
   return error instanceof CanopyOperationError
     ? error.payload
     : canopyInternalError().payload;
 }
 
-// Lease codes are outside the leased operations' error schemas; an operation
-// declaring `core.runtime.notAdmitted` gets that code (`canopyNotAdmittedError`).
 const LEASE_REQUIRED: CanopyErrorPayload = {
   kind: 'not_found',
   message: DAEMON_LEASE_REQUIRED_MESSAGE,
@@ -608,7 +520,6 @@ const WINDOW_ENDED: CanopyErrorPayload = {
   message: 'This window connection was revoked.',
   retry: { kind: 'never' },
 };
-// Each fenced call's retry is its operation's (`sameKeyFencedOperations`).
 const LEASE_FENCED: Readonly<
   Record<CanopyLeaseEnd | 'moved', Omit<CanopyErrorPayload, 'retry'>>
 > = {
@@ -620,20 +531,13 @@ const LEASE_FENCED: Readonly<
   },
 };
 
-/**
- * Binds one leased call to the lease held at admission: its signal aborts
- * when that lease ends or rebinds elsewhere, and `refusal` re-checks the
- * holder synchronously, so a late result is never sent on a fenced lease.
- * Known cost: the bundled worker is not told to stop, so a fenced read runs
- * on and holds an in-process request slot until it settles or its deadline.
- */
 function fenceLeasedCall(
   leases: CanopyLeaseRegistry,
   connectionId: string,
   retry: CanopyErrorPayload['retry'],
   declaresNotAdmitted: boolean,
+  scoped: CanopyScopedAccess | null,
 ): {
-  /** The lease this call was admitted under. */
   readonly leaseId: string;
   readonly signal: AbortSignal;
   refusal(): CanopyOperationError | null;
@@ -658,7 +562,8 @@ function fenceLeasedCall(
     leaseId,
     signal: controller.signal,
     refusal: (): CanopyOperationError | null => {
-      // `holder` evicts an expired lease on access, which records the end first.
+      const revoked = scoped?.refusal();
+      if (revoked) return revoked;
       if (leases.holder(leaseId) !== connectionId) end('moved');
       return ended
         ? new CanopyOperationError({ ...LEASE_FENCED[ended], retry })
@@ -671,6 +576,10 @@ function fenceLeasedCall(
   };
 }
 
+const LEASED_WHEN_SENT: ReadonlyMap<string, string> = new Map([
+  ['core.chat.question.respond', 'launchIntent'],
+]);
+
 function selectProtocolVersion(
   offered: readonly number[],
   supported: readonly number[],
@@ -679,7 +588,6 @@ function selectProtocolVersion(
   return common.length ? Math.max(...common) : null;
 }
 
-/** `client.ownerProof` as sent, of any type; undefined when absent (CAN-5771). */
 function ownerProofOf(params: Record<string, unknown>): unknown {
   const client = params.client;
   if (typeof client !== 'object' || client === null || Array.isArray(client))
@@ -689,7 +597,6 @@ function ownerProofOf(params: Record<string, unknown>): unknown {
     : undefined;
 }
 
-/** `client.desktopPeerProof` as sent, of any type; undefined when absent. */
 function desktopPeerProofOf(params: Record<string, unknown>): unknown {
   const client = params.client;
   if (typeof client !== 'object' || client === null || Array.isArray(client))
@@ -699,7 +606,6 @@ function desktopPeerProofOf(params: Record<string, unknown>): unknown {
     : undefined;
 }
 
-/** `client.serverChallenge` as sent, of any type; undefined when absent (CAN-5865 L10). */
 function serverChallengeOf(params: Record<string, unknown>): unknown {
   const client = params.client;
   if (typeof client !== 'object' || client === null || Array.isArray(client))
@@ -709,7 +615,6 @@ function serverChallengeOf(params: Record<string, unknown>): unknown {
     : undefined;
 }
 
-/** 32 random bytes as unpadded base64url. */
 const SERVER_CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
 
 function withDispatchTagPrincipal(
@@ -721,7 +626,6 @@ function withDispatchTagPrincipal(
     : { ...caller, dispatchTagPrincipal };
 }
 
-/** `client.windowTicket` as sent, of any type; undefined when absent (CAN-8039). */
 function windowTicketOf(params: Record<string, unknown>): unknown {
   const client = params.client;
   if (typeof client !== 'object' || client === null || Array.isArray(client))
@@ -731,7 +635,6 @@ function windowTicketOf(params: Record<string, unknown>): unknown {
     : undefined;
 }
 
-/** Serves one authenticated connection until it closes. */
 function serveControlConnection(
   connection: CanopyFramedConnection,
   options: CanopyControlServingOptions,
@@ -740,6 +643,7 @@ function serveControlConnection(
   registrations: ReturnType<typeof createCanopyLeaseRegistrations>,
   planeSignal: AbortSignal,
   claimPeer?: () => CanopyOwnerClaimPeer | null,
+  scopedAccessFor?: CanopyScopedAccessFor,
 ): void {
   const kinds = new Map(options.operations.map((op) => [op.name, op.kind]));
   const declaringMeta: ReadonlySet<string> = new Set(
@@ -766,8 +670,6 @@ function serveControlConnection(
     code: CANOPY_OUTCOME_UNKNOWN_CODE,
     retry: { kind: 'never' },
   };
-  // The fitter gets a detached copy, so one that edits it in place and then
-  // fails never corrupts the original the caller falls back to.
   const fitErr = (m: string, e: unknown): unknown =>
     options.fitReply && e instanceof CanopyOperationError
       ? new CanopyOperationError(
@@ -805,7 +707,6 @@ function serveControlConnection(
     (channelKinds[kind]?.requiredGrants ?? []).every((grant) =>
       caller.grants.some((held) => held === grant),
     );
-  /** This connection's negotiated manifest; nothing outside it is served. */
   let advertised: ReadonlySet<string> = new Set();
   let clientCapabilities: ReadonlySet<string> = new Set();
   const referenced = (error: CanopyErrorPayload): CanopyErrorPayload =>
@@ -816,35 +717,31 @@ function serveControlConnection(
   let owner = false;
   let peer = false;
   let windowIdentity: CanopyControlWindowIdentity | null = null;
+  let scoped: CanopyScopedAccess | null = null;
   const identity = (): CanopyControlConnectionIdentity => ({
     connectionId: connection.connectionId,
     lease: leases.lease(connection.connectionId),
     owner,
     peer,
     window: windowIdentity,
+    ...(connection.livingPeer && { livingPeer: connection.livingPeer }),
   });
+  const callerNow = (): CanopyCallerDescriptor =>
+    scoped ? scoped.caller : options.callerFor(identity());
   const restricted = (): ReadonlySet<string> | undefined =>
-    options.operationsFor?.(identity());
+    scoped ? scoped.operations : options.operationsFor?.(identity());
   let initialization: 'none' | 'pending' | 'done' = 'none';
   let ownedLeaseId: string | null = null;
-  /**
-   * Drops for this connection's open streams, by subscription id. Bounded by
-   * the lease's stream registrations, since each stream holds one.
-   */
   const subscriptions = new Map<string, () => void>();
-  // Request ids are local to this connection. Bound by maxActive (plus the
-  // lease and unsubscribe headroom) and
-  // populated synchronously before dispatch yields to the receive loop.
   const cancellable = new Map<
     CanopyJsonRpcId,
     { readonly cancel: string; readonly controller: AbortController }
   >();
   let active = 0;
+  let closeWhenIdle: (() => void) | undefined;
   const maxActive = options.maxActiveRequests ?? DEFAULT_MAX_ACTIVE_REQUESTS;
   const send = (message: CanopyJsonRpcMessage): Promise<void> =>
     connection.send(message).catch((error: unknown) => {
-      // Refused before a byte was written, such as a result larger than the
-      // client reassembles: the request is still answered.
       if (
         connection.signal.aborted ||
         !(error instanceof CanopyTransportError) ||
@@ -886,7 +783,6 @@ function serveControlConnection(
     },
     { once: true },
   );
-  /** A window connection lives only as long as its window and issuing lease. */
   const endWithWindow = ({
     windowInstanceId,
     issuerLeaseId,
@@ -908,6 +804,40 @@ function serveControlConnection(
     );
   };
 
+  const endScoped = (): void => {
+    leases.release(connection.connectionId);
+    connection.close(canopyScopedRefusal().payload);
+  };
+  const limitScoped = (delayMs: number): { cancel(): void } => {
+    const limit = (options.clock ?? CANOPY_SYSTEM_CLOCK).setTimer(
+      endScoped,
+      delayMs,
+    );
+    connection.signal.addEventListener('abort', () => limit.cancel(), {
+      once: true,
+    });
+    return limit;
+  };
+  const approvalLimit =
+    scopedAccessFor && !connection.signal.aborted
+      ? limitScoped(APPROVAL_LIMIT_MS)
+      : null;
+
+  const endWithApproval = (access: CanopyScopedAccess): void => {
+    if (connection.signal.aborted) return;
+    const onRevoked = (): void => {
+      limitScoped(REVOKED_CLOSE_MS);
+      closeWhenIdle = endScoped;
+      if (active === 0) endScoped();
+    };
+    access.signal.addEventListener('abort', onRevoked, { once: true });
+    connection.signal.addEventListener(
+      'abort',
+      () => access.signal.removeEventListener('abort', onRevoked),
+      { once: true },
+    );
+  };
+
   const refusal = (
     kind:
       | 'failed_precondition'
@@ -919,7 +849,6 @@ function serveControlConnection(
   connection.onChannel(
     (channel) => {
       if (!channels.track(connection.connectionId, channel)) return;
-      // Admission ran in this same turn, so both are present.
       const lease = leases.lease(connection.connectionId);
       const consumer = channelKinds[channel.kind];
       try {
@@ -927,7 +856,7 @@ function serveControlConnection(
         consumer.accept(channel, {
           connectionId: connection.connectionId,
           lease,
-          caller: options.callerFor(identity()),
+          caller: callerNow(),
         });
       } catch {
         channel.close(refusal('internal', 'The channel consumer failed.'));
@@ -945,11 +874,9 @@ function serveControlConnection(
             'capability_unavailable',
             `Channel kind ${attempt.kind} is not available on this connection.`,
           );
-        // Grants can change after initialize; dispatcher calls re-check too.
-        // An operation allowlist names no channel, so it opens none.
         if (
           restricted() !== undefined ||
-          !mayOpenChannel(options.callerFor(identity()), attempt.kind)
+          !mayOpenChannel(callerNow(), attempt.kind)
         )
           return refusal(
             'permission_denied',
@@ -971,7 +898,6 @@ function serveControlConnection(
     if (!params.success)
       throw canopyInvalidArgumentError('Invalid core.runtime.initialize.');
     clientCapabilities = new Set(params.data.client.capabilities);
-    // Additive: a client that reassembles message parts says how large.
     const { maxMessageBytes } = params.data.client;
     if (
       typeof maxMessageBytes === 'number' &&
@@ -979,8 +905,6 @@ function serveControlConnection(
       maxMessageBytes > 0
     )
       connection.allowPeerMessageBytes?.(maxMessageBytes);
-    // Initialize requires no grant, so the runtime reads run with runtime-read
-    // added; advertised availability is still judged on the caller's grants.
     const reader: CanopyCallerDescriptor = {
       ...caller,
       grants: caller.grants.includes(RUNTIME_READ_GRANT)
@@ -1019,15 +943,21 @@ function serveControlConnection(
     const reachable = manifest.operations.filter(
       ({ name, requiredGrants }) =>
         permitted(name) &&
-        requiredGrants.every((grant) =>
-          caller.grants.some((held) => held === grant),
-        ),
+        (scoped !== null ||
+          requiredGrants.every((grant) =>
+            caller.grants.some((held) => held === grant),
+          )),
     );
     const channelKindsForCaller = Object.keys(channelKinds)
       .sort()
       .filter((name) => allowed === undefined && mayOpenChannel(caller, name));
     advertisedChannelKinds = new Set(channelKindsForCaller);
     const channelLimits = resolveCanopyChannelLimits(options.connection ?? {});
+    const offersClaim =
+      options.ownerHandover !== undefined &&
+      !owner &&
+      windowIdentity === null &&
+      !scoped;
     return {
       runtime: { ...runtime, buildVersion: options.buildVersion },
       selectedProtocolVersion: selected,
@@ -1039,21 +969,26 @@ function serveControlConnection(
           ...(caller.grants.includes(LEASE_GRANT)
             ? [...LEASE_OPERATIONS, UNSUBSCRIBE].filter(permitted)
             : []),
-          ...(options.ownerHandover && !owner && windowIdentity === null
-            ? [CLAIM_OWNER]
-            : []),
+          ...(offersClaim ? [CLAIM_OWNER] : []),
         ],
         events: [],
         streams: reachable
           .filter(({ kind }) => kind === 'stream')
           .map(({ name }) => name),
         channels: channelKindsForCaller,
-        // What the client may ask for above version 1 (protocol rule 5).
-        schemaRevisions: Object.fromEntries(
-          reachable.flatMap(({ name, schemaRevision }) =>
-            typeof schemaRevision === 'number' ? [[name, schemaRevision]] : [],
+        schemaRevisions: {
+          ...Object.fromEntries(
+            reachable.flatMap(({ name, schemaRevision }) =>
+              typeof schemaRevision === 'number'
+                ? [[name, schemaRevision]]
+                : [],
+            ),
           ),
-        ),
+          ...(offersClaim && {
+            [CLAIM_OWNER]:
+              CORE_RUNTIME_CLAIM_OWNER_REFUSE_WHILE_OWNER_RUNS_REVISION,
+          }),
+        },
       },
       limits: {
         ...(connection.maxMessageBytes !== undefined && {
@@ -1074,7 +1009,6 @@ function serveControlConnection(
     };
   };
 
-  /** Only a proven desktop peer, not a window, with a well-formed challenge. */
   const withServerProof = (
     params: Record<string, unknown>,
   ): { readonly serverProof?: string } => {
@@ -1118,11 +1052,16 @@ function serveControlConnection(
       admitMetadata(request.params._meta, 'keyed');
       const params = definitions[method].params.safeParse(request.params);
       if (!params.success) throw invalid();
-      const acquired = leases.acquire(connectionId, params.data);
+      let acquire = params.data;
+      if (scoped) {
+        const { clientInstanceId, interfaceKind } = scoped.caller;
+        if (interfaceKind === 'worker') throw canopyPermissionDeniedError();
+        acquire = { ...acquire, clientInstanceId, interfaceKind };
+      }
+      const acquired = leases.acquire(connectionId, acquire);
       ownedLeaseId = acquired.leaseId;
       return acquired;
     }
-    // Only keyed acquire carries request metadata in its params schema.
     admitMetadata(request.params._meta, 'inherent');
     const body = without(request.params, '_meta');
     if (method === 'core.client.lease.renew') {
@@ -1138,7 +1077,6 @@ function serveControlConnection(
     };
   };
 
-  /** Only this connection's open streams; anything else answers false. */
   const unsubscribe = (
     request: CanopyJsonRpcRequest,
   ): { unsubscribed: boolean } => {
@@ -1153,19 +1091,32 @@ function serveControlConnection(
     return { unsubscribed: drop !== undefined };
   };
 
+  const openStreamOnThisConnection: CanopyDispatcher['openStream'] = (
+    method,
+    params,
+    call,
+  ) =>
+    options.dispatcher.openStream(
+      method,
+      params,
+      scoped ? withCanopyScopedAccess(call, scoped) : call,
+    );
+
   const stream = async (
     request: CanopyJsonRpcRequest,
     caller: CanopyCallerDescriptor,
   ): Promise<void> => {
     const { id, method } = request;
-    const fence = leaseBound.has(method)
-      ? fenceLeasedCall(
-          leases,
-          connection.connectionId,
-          { kind: 'never' },
-          declaringNotAdmitted.has(method),
-        )
-      : null;
+    const fence =
+      scoped || leaseBound.has(method)
+        ? fenceLeasedCall(
+            leases,
+            connection.connectionId,
+            { kind: 'never' },
+            declaringNotAdmitted.has(method),
+            scoped,
+          )
+        : null;
     let registration: ReturnType<typeof registrations.beginStream> | undefined;
     let finished = false;
     const finish = (disconnected: boolean): void => {
@@ -1204,7 +1155,7 @@ function serveControlConnection(
       if (preOpenRefusal) throw preOpenRefusal;
       const signals = [connection.signal, registration.signal];
       if (fence) signals.push(fence.signal);
-      const handle = await options.dispatcher.openStream(
+      const handle = await openStreamOnThisConnection(
         method,
         paramsFor(request),
         {
@@ -1225,12 +1176,9 @@ function serveControlConnection(
           },
         });
       };
-      // Checked in the same turn and re-checked in beforeWrite before bytes go out.
       const openRefusal = fence?.refusal();
       if (openRefusal) throw openRefusal;
       const { subscriptionId } = handle.openResult;
-      // Unsubscribed: the frame loop sends nothing more, not even the end
-      // frame the close appends, and the registration's slot frees now.
       forget = (): void => void subscriptions.delete(subscriptionId);
       subscriptions.set(subscriptionId, () => {
         dropped = true;
@@ -1262,7 +1210,6 @@ function serveControlConnection(
             closeOnUndeliveredEnd(sendError, error);
           });
       };
-      // Pulling applies the dispatcher's bounded buffer as backpressure.
       for await (const frame of handle.frames) {
         if (dropped) break;
         const fenced = fence?.refusal();
@@ -1305,9 +1252,6 @@ function serveControlConnection(
             continue;
           }
           if (dropped) break;
-          // Refused before a byte was written, such as an item larger than
-          // the client joins: only this stream ends, typed (CAN-5684), at
-          // the position before the refused item so a resume reads it again.
           return await endFenced(
             streamPositionBefore(
               frame.cursor,
@@ -1361,7 +1305,6 @@ function serveControlConnection(
     }
   };
 
-  /** One query or instruction; a lease-bound call is fenced to its admitted lease. */
   const dispatch = async (
     request: CanopyJsonRpcRequest,
     query: boolean,
@@ -1376,19 +1319,35 @@ function serveControlConnection(
     const cancellation = cancel === undefined ? null : new AbortController();
     if (cancellation && cancellable.has(id))
       throw canopyInvalidArgumentError('Duplicate cancellable request id.');
-    const fence = leaseBound.has(method)
-      ? fenceLeasedCall(
-          leases,
-          connection.connectionId,
-          sameKeyFenced.has(method)
-            ? { kind: 'same_idempotency_key' }
-            : { kind: 'never' },
-          declaringNotAdmitted.has(method),
-        )
-      : null;
+    const leasedParam = LEASED_WHEN_SENT.get(method);
+    const fence =
+      scoped ||
+      (leaseBound.has(method) &&
+        (leasedParam === undefined || params[leasedParam] !== undefined))
+        ? fenceLeasedCall(
+            leases,
+            connection.connectionId,
+            sameKeyFenced.has(method)
+              ? { kind: 'same_idempotency_key' }
+              : { kind: 'never' },
+            declaringNotAdmitted.has(method),
+            scoped,
+          )
+        : null;
     if (cancel !== undefined && cancellation)
       cancellable.set(id, { cancel, controller: cancellation });
     try {
+      const host = hostExecutionOption(execution);
+      if (
+        method === 'worker.pipeline.execution.start' &&
+        host.execution?.pipelineLaunch
+      )
+        host.execution = {
+          ...host.execution,
+          pipelineOrigin: {
+            desktopPeer: peer && windowIdentity === null && !scoped,
+          },
+        };
       const signals = [connection.signal];
       if (fence) signals.push(fence.signal);
       if (cancellation) signals.push(cancellation.signal);
@@ -1397,7 +1356,6 @@ function serveControlConnection(
         metadata: request.params._meta,
         signal:
           signals.length === 1 ? connection.signal : AbortSignal.any(signals),
-        // The admitting lease, for handlers that bind state to it (E2-G).
         ...(fence && { lease: { leaseId: fence.leaseId } }),
         ...(options.dispatchTagPrincipalFor && {
           caller: withDispatchTagPrincipal(
@@ -1405,12 +1363,11 @@ function serveControlConnection(
             options.dispatchTagPrincipalFor(identity()),
           ),
         }),
-        // Same-host input for this request only; the dispatcher refuses it
-        // on operations that do not accept it (CAN-5496).
-        ...hostExecutionOption(execution),
+        ...host,
       };
-      const [taggedCall, admissionToken] =
-        attachDispatcherPreAdmissionToken(call);
+      const [taggedCall, admissionToken] = attachDispatcherPreAdmissionToken(
+        scoped ? withCanopyScopedAccess(call, scoped) : call,
+      );
       let result: unknown;
       try {
         result = query
@@ -1463,7 +1420,6 @@ function serveControlConnection(
       } finally {
         releaseDispatcherPreAdmissionToken(admissionToken);
       }
-      // Checked in the same turn as the send, so no lease change slips between.
       const refused = fence?.refusal();
       if (refused)
         throw query || !ouOps.has(method)
@@ -1516,15 +1472,12 @@ function serveControlConnection(
         }
         owner = true;
       }
-      // A failed peer proof is not an error: the connection stays ordinary.
       const peerClaim = desktopPeerProofOf(request.params);
       peer =
         !owner &&
         typeof peerClaim === 'string' &&
         options.ownerProof?.verifyPeer(connection.connectionId, peerClaim) ===
           true;
-      // Both proofs belong to this owner generation. Only owner connections
-      // renew the lease, but a swap must also retire its desktop peers.
       if ((owner || peer) && options.ownerHandover) {
         const unsubscribe = options.ownerHandover.onSwap(() =>
           connection.close(OWNER_REFUSED),
@@ -1535,9 +1488,7 @@ function serveControlConnection(
       }
       const ticket = windowTicketOf(request.params);
       if (ticket !== undefined) {
-        // Redeemed even when refused below, so no ticket is tried twice.
         const admitted = options.windowTickets?.redeem(ticket) ?? null;
-        // A ticket only narrows: never beside an owner proof, never ignored.
         if (owner || admitted === null) {
           owner = false;
           peer = false;
@@ -1549,18 +1500,41 @@ function serveControlConnection(
         windowIdentity = admitted;
         endWithWindow(admitted);
       }
-      // CAN-10553: the owner lease counts this connection until it closes.
-      // Reported in the same turn as the proof, so it counts for the
-      // generation it proved and never for a later owner's.
       if (owner && options.ownerHandover) {
         const closed = options.ownerHandover.ownerConnected();
         if (connection.signal.aborted) closed();
         else
           connection.signal.addEventListener('abort', closed, { once: true });
       }
+      if (scopedAccessFor) {
+        let access: CanopyScopedAccess | null = null;
+        try {
+          const approved = scopedAccessFor(identity());
+          if (
+            approved &&
+            !owner &&
+            !peer &&
+            windowIdentity === null &&
+            !approved.refusal()
+          )
+            access = approved;
+        } catch {}
+        if (!access) {
+          initialization = 'pending';
+          const refused = canopyScopedRefusal();
+          await fail(id, refused);
+          connection.close(refused.payload);
+          return;
+        }
+        scoped = access;
+        approvalLimit?.cancel();
+        endWithApproval(access);
+      }
     }
     try {
-      const caller = options.callerFor(identity());
+      const revoked = scoped?.refusal();
+      if (revoked) throw revoked;
+      const caller = callerNow();
       if (method === INITIALIZE) {
         if (initialization !== 'none')
           throw new CanopyOperationError({
@@ -1571,13 +1545,15 @@ function serveControlConnection(
         initialization = 'pending';
         const result = await initialize(request, caller).catch(
           async (error: unknown) => {
-            await fail(id, error);
-            // A version mismatch fails the whole connection closed.
-            connection.close(errorPayload(error));
+            const shown = scoped?.refusal() ?? error;
+            await fail(id, shown);
+            connection.close(errorPayload(shown));
             return null;
           },
         );
         if (!result) return;
+        const ended = scoped?.refusal();
+        if (ended) throw ended;
         advertised = new Set([
           ...result.capabilities.operations,
           ...result.capabilities.streams,
@@ -1597,10 +1573,9 @@ function serveControlConnection(
           jsonrpc: '2.0',
           id,
           result: await options.ownerHandover.claim({
-            // Windows reads the pipe client now, after its input; POSIX
-            // read the kernel's credentials at accept.
             peer: claimPeer ? claimPeer() : connection.peer,
             secret: request.params.secret,
+            refuseWhileOwnerRuns: request.params.refuseWhileOwnerRuns,
           }),
         });
       if (leaseMethod)
@@ -1626,10 +1601,6 @@ function serveControlConnection(
         if (!message || planeSignal.aborted) break;
         if (!('method' in message)) continue;
         if (!('id' in message)) {
-          // Accept cancellation even at the in-flight limit. No tombstones:
-          // a late notification cannot affect a future request.
-          // A cancel aborts only a request of its own operation, so a search
-          // cancel never stops a branch list and the other way around.
           if (CANCEL_NOTIFICATIONS.has(message.method)) {
             const { requestId } = message.params;
             if (
@@ -1650,7 +1621,6 @@ function serveControlConnection(
               ? LIMIT_EXEMPT_HEADROOM
               : 0)
         ) {
-          // Awaited, so a peer that stops reading stops being read.
           const shape = overloadByMethod.get(message.method);
           const overload = canopyNotAdmittedError(
             {
@@ -1667,38 +1637,31 @@ function serveControlConnection(
           try {
             const candidate = fitErr(message.method, overload);
             if (candidate instanceof CanopyOperationError) fitted = candidate;
-          } catch {
-            // Contain fitting failures at saturation so the overload refusal is
-            // still sent and the receive loop stays alive.
-          }
+          } catch {}
           await fail(message.id, fitted);
           continue;
         }
         active += 1;
         void serve(message).finally(() => {
           active -= 1;
+          if (active === 0) closeWhenIdle?.();
         });
       }
     } finally {
-      // Detached only once frames buffered before the close have been served:
-      // lease operations apply synchronously, so a release sent just before
-      // hanging up ends the lease as released, and an acquire starts the grace.
       leases.detach(connection.connectionId);
     }
   })();
 }
 
-/** A copy of a validated payload that shares no object with it. */
 function detachedPayload(payload: CanopyErrorPayload): CanopyErrorPayload {
   const copy: unknown = JSON.parse(JSON.stringify(payload));
   return CanopyErrorPayloadSchema.parse(copy);
 }
 
-/**
- * One plane instance's leases, registrations, channels and connections.
- * Instances share nothing, so a second instance never sees the first's state.
- */
-function createControlServing(options: CanopyControlServingOptions): {
+function createControlServing(
+  options: CanopyControlServingOptions,
+  scopedAccessFor?: CanopyScopedAccessFor,
+): {
   readonly leases: CanopyLeaseRegistry;
   readonly serve: (
     connection: CanopyFramedConnection,
@@ -1715,7 +1678,6 @@ function createControlServing(options: CanopyControlServingOptions): {
     throw new RangeError('maxActiveRequests must be a positive integer.');
   const leases = createCanopyLeaseRegistry(options.leases, clock);
   const registrations = createCanopyLeaseRegistrations(leases);
-  // A lease never gets more channels than one connection may hold.
   const channels = createCanopyChannelRegistry(leases, {
     maxChannelsPerLease: Math.min(
       options.channels?.maxChannelsPerLease ??
@@ -1743,6 +1705,7 @@ function createControlServing(options: CanopyControlServingOptions): {
         registrations,
         closing.signal,
         claimPeer,
+        scopedAccessFor,
       );
     },
     close: (): void => {
@@ -1756,16 +1719,11 @@ function createControlServing(options: CanopyControlServingOptions): {
   };
 }
 
-/**
- * The daemon control plane (doc 17 §W2): authenticated framed connections,
- * per-connection `core.runtime.initialize` negotiation, connection-bound
- * client leases, and the idle grace that asks the host to stop.
- */
 export function serveCanopyDaemonControlPlane(
   options: CanopyDaemonControlPlaneOptions,
 ): CanopyDaemonControlPlane {
   const serving = createControlServing(options);
-  const obligations = createCanopyObligationRegistry();
+  const obligations = options.obligations ?? createCanopyObligationRegistry();
   const idle = startCanopyIdleGrace(
     serving.leases,
     obligations,
@@ -1774,16 +1732,20 @@ export function serveCanopyDaemonControlPlane(
     options.clock ?? CANOPY_SYSTEM_CLOCK,
   );
   let closed = false;
-  acceptCanopyFramedConnections({
+  const acceptEnded = (): void => {
+    if (!closed) options.onAcceptFailed?.();
+  };
+  void acceptCanopyFramedConnections({
     listener: options.binding.listener,
     auth: options.binding.auth,
     connection: options.connection,
     onConnection: serving.serve,
     ...(options.socketPeer && { socketPeer: options.socketPeer }),
+    ...(options.livingSocketPeer && {
+      livingSocketPeer: options.livingSocketPeer,
+    }),
     ...(options.pipePeer && { pipePeer: options.pipePeer }),
-  }).done.catch(() => {
-    if (!closed) options.onAcceptFailed?.();
-  });
+  }).done.then(acceptEnded, acceptEnded);
   return {
     leases: serving.leases,
     obligations,
@@ -1796,29 +1758,64 @@ export function serveCanopyDaemonControlPlane(
   };
 }
 
-/**
- * Serves one stream the host admitted out of band as its own plane instance:
- * every request runs as the admitted caller, never through `callerFor`. The
- * daemon plane's obligation is held from this call until the session ends.
- */
+function scopedConnectionOptions(
+  connection: CanopyControlPlaneConnectionOptions = {},
+): CanopyControlPlaneConnectionOptions {
+  const capped = (cap: number, asked = cap): number => Math.min(asked, cap);
+  return {
+    ...connection,
+    maxFrameBytes: capped(SCOPED_MAX_MESSAGE_BYTES, connection.maxFrameBytes),
+    maxMessageBytes: capped(
+      SCOPED_MAX_MESSAGE_BYTES,
+      connection.maxMessageBytes,
+    ),
+    maxBufferedBytes: capped(
+      SCOPED_MAX_BUFFERED_BYTES,
+      connection.maxBufferedBytes,
+    ),
+    maxBufferedMessages: capped(
+      SCOPED_MAX_BUFFERED_MESSAGES,
+      connection.maxBufferedMessages,
+    ),
+  };
+}
+
 export function serveCanopyControlStream(
-  options: CanopyControlStreamOptions,
+  options: CanopyControlStreamOptions | CanopyScopedControlStreamOptions,
 ): CanopyControlStreamSession {
-  const { caller } = options;
-  const serving = createControlServing({
-    dispatcher: options.dispatcher,
-    operations: options.operations,
-    callerFor: () => caller,
-    buildVersion: options.buildVersion,
-    leases: options.leases,
-    channels: options.channels,
-    connection: options.connection,
-    maxActiveRequests: options.maxActiveRequests,
-    leaseBoundOperations: options.leaseBoundOperations,
-    sameKeyFencedOperations: options.sameKeyFencedOperations,
-    fitReply: options.fitReply,
-    clock: options.clock,
-  });
+  const scopedStream = 'scopedAccessFor' in options ? options : null;
+  const caller = 'scopedAccessFor' in options ? null : options.caller;
+  const connectionOptions = scopedStream
+    ? scopedConnectionOptions(options.connection)
+    : options.connection;
+  const serving = createControlServing(
+    {
+      dispatcher: options.dispatcher,
+      operations: options.operations,
+      callerFor: () => {
+        if (!caller) throw canopyScopedRefusal();
+        return caller;
+      },
+      buildVersion: options.buildVersion,
+      leases: options.leases,
+      channels: options.channels,
+      connection: connectionOptions,
+      maxActiveRequests: scopedStream
+        ? Math.min(
+            options.maxActiveRequests ?? SCOPED_MAX_ACTIVE_REQUESTS,
+            SCOPED_MAX_ACTIVE_REQUESTS,
+          )
+        : options.maxActiveRequests,
+      leaseBoundOperations: options.leaseBoundOperations,
+      sameKeyFencedOperations: options.sameKeyFencedOperations,
+      fitReply: options.fitReply,
+      clock: options.clock,
+    },
+    scopedStream
+      ? (connection): CanopyScopedAccess | null | undefined =>
+          scopedStream.scopedAccessFor(connection)
+      : undefined,
+  );
   const release = options.obligations.hold('control stream');
   let settle = (): void => undefined;
   const done = new Promise<void>((resolve) => {
@@ -1838,7 +1835,7 @@ export function serveCanopyControlStream(
     try {
       const connection = await createCanopyFramedConnection(duplex, {
         maxMessageBytes: CANOPY_MAX_MESSAGE_BYTES,
-        ...options.connection,
+        ...connectionOptions,
         role: 'server',
         auth: options.auth,
       });
@@ -1855,7 +1852,6 @@ export function serveCanopyControlStream(
   return {
     done,
     close: (): Promise<void> => {
-      // A served connection closes with the serving state; a handshake does not.
       if (!connected) duplex.destroy();
       end();
       return done;

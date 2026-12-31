@@ -6,11 +6,6 @@ export interface RepoRulesAppliedToastCopy {
   readonly message: string;
 }
 
-/**
- * Result copy for a saved Cursor rules review (CAN-4676). Hosts deliver it
- * with their own toast API and name the saved project in the toast header, so
- * the message carries no user-authored text.
- */
 export function repoRulesAppliedToastCopy(result: {
   readonly status: Pick<RepoRulesStatus, 'enabled'>;
   readonly ruleCount: number;

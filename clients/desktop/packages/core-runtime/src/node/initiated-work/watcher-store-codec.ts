@@ -1,4 +1,5 @@
 import { stat } from 'node:fs/promises';
+import type { CanopyJsonValue } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   isCanonicalChatWatcherTrigger,
@@ -55,16 +56,6 @@ import {
 } from '@canopy/protocol/github-workflows';
 import { normalizeGitHubRepositoryReference } from '@canopy/protocol/portable-tasks/pull-request-reference';
 
-/*
- * The App Advisor watcher store codec: validation and normalization of the
- * rows persisted in the watcher store files, retention of completed and
- * receipt rows, dedupe keys, and the renderer summary projection. Its only
- * I/O is the file signature stat; retention reads the clock and load
- * normalization edits the parsed rows in place. Electron main and the core
- * daemon can share this one codec. Moved verbatim from the desktop watcher
- * service.
- */
-
 interface ChatWatcherRecord extends AppAdvisorWatcher {
   canonical?: CanonicalChatWatcherEntry;
   observation?: ChatObservationCursor;
@@ -72,11 +63,9 @@ interface ChatWatcherRecord extends AppAdvisorWatcher {
   inlineReservationId?: string;
   inlineDeferredTerminal?: CanonicalChatTerminalEvent;
   inlineDeferredStop?: true;
-  /** Retained authority receipt survives outbox acknowledgement for queued drain. */
   chatDeliveryId?: string;
   deniedChatEventsThrough?: string;
   setupAuthority?: ChatWatcherEvidence;
-  /** Additive v1 witness; frozen readers preserve it verbatim. */
   chatWatcherBatchId?: string;
   chatWatcherBatch?: { state: 'staged'; batchId: string };
 }
@@ -85,30 +74,14 @@ const VISIBLE_STATUSES = new Set(['active']);
 
 const COMPLETED_STATUSES = new Set(['fired', 'delivery_failed']);
 
-/**
- * Cap on the completed-fire history returned to the renderer, so history
- * surfaces stay "recent".
- */
 const COMPLETED_WATCHER_SUMMARY_LIMIT = 50;
 
-/**
- * Completed watchers kept on disk: four times the history surfaces show.
- * Every read and write processes the whole store, so older completed
- * watchers are dropped when the store is next written.
- */
 const COMPLETED_WATCHER_RETENTION_LIMIT = 200;
 
-// Queued inputs need their authority receipt until they drain, even after ACK.
 const CHAT_AUTHORITY_RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 const CHAT_AUTHORITY_RECEIPT_LIMIT = 500;
 
-/**
- * A completed watcher a tool call created is that call's replay receipt: a
- * retried call returns it, and changed arguments are rejected against it. It
- * is kept this long after completion beyond the limit above, which covers a
- * retry within the calling turn.
- */
 const TOOL_CALL_RECEIPT_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 const PIPELINE_TERMINAL_STATUSES: AppAdvisorPipelineTerminalStatus[] = [
@@ -129,7 +102,6 @@ function githubTargetKey(target: {
   return `${target.repository}/${target.runId}/${target.requestedAttempt ?? ''}`;
 }
 
-/** Runtime item key for a watched pull request: `owner/repository#number`. */
 function githubPullRequestKey(target: {
   repository: string;
   number: number;
@@ -137,10 +109,6 @@ function githubPullRequestKey(target: {
   return `${target.repository}#${target.number}`;
 }
 
-/**
- * The persisted selection in canonical form (phases in lifecycle order), or
- * undefined for the default of merge, close, and queue removal only.
- */
 function normalizedGitHubPullRequestNotifyOn(
   notifyOn: GitHubPullRequestNotificationSelection | undefined,
 ): GitHubPullRequestNotificationSelection | undefined {
@@ -153,18 +121,13 @@ function normalizedGitHubPullRequestNotifyOn(
     : undefined;
 }
 
-/** The store as last read or written, keyed by its file's identity. */
 interface WatchersFileSnapshot {
   path: string;
   signature: string;
   updatedAt: string;
-  /**
-   * Validated rows with legacy fields normalized once on load. The cache is
-   * filled only from disk, so these rows are never edited after that.
-   */
   watchers: AppAdvisorWatcher[];
-  /** Opaque upgrade evidence, excluded from active reads and retention. */
   legacyDelegateRows: unknown[];
+  storedRows: CanopyJsonValue[];
 }
 
 function isMissingFileError(error: unknown): boolean {
@@ -175,12 +138,6 @@ function isMissingFileError(error: unknown): boolean {
   );
 }
 
-/**
- * Inode, size, and modification and change times. The service replaces the
- * file through a rename, which always changes them; another writer is noticed
- * unless it rewrites the file in place with the same size within one
- * timestamp tick.
- */
 async function watchersFileSignature(filePath: string): Promise<string | null> {
   try {
     const stats = await stat(filePath, { bigint: true });
@@ -191,19 +148,28 @@ async function watchersFileSignature(filePath: string): Promise<string | null> {
   }
 }
 
+function isParsedJsonArray(value: unknown): value is CanopyJsonValue[] {
+  return Array.isArray(value);
+}
+
 function parseLegacyWatcherFile(raw: string): {
   updatedAt: unknown;
   watchers: unknown[];
+  rows: CanopyJsonValue[];
 } {
   const parsed: unknown = JSON.parse(raw);
   if (
     !isRecord(parsed) ||
     parsed.version !== 1 ||
-    !Array.isArray(parsed.watchers)
+    !isParsedJsonArray(parsed.watchers)
   ) {
     throw new Error('Legacy watcher store has an unsupported format.');
   }
-  return { updatedAt: parsed.updatedAt, watchers: parsed.watchers };
+  return {
+    updatedAt: parsed.updatedAt,
+    watchers: parsed.watchers,
+    rows: parsed.watchers,
+  };
 }
 
 function decodeCanonicalRow(raw: unknown): unknown {
@@ -218,10 +184,6 @@ function decodeCanonicalRow(raw: unknown): unknown {
   return raw;
 }
 
-/**
- * One-time format normalization for legacy persisted rows loaded from disk, so
- * cached snapshot rows stay immutable on subsequent reads.
- */
 function normalizeLoadedWatcherFields(
   watcher: AppAdvisorWatcher,
 ): AppAdvisorWatcher {
@@ -274,19 +236,10 @@ function normalizeLoadedWatcherFields(
   return watcher;
 }
 
-/**
- * Normalize a loaded row once, then, in tests, freeze it: the cache shares
- * these rows with every reader, so a write through one must fail where it
- * happens instead of silently changing later reads. A row whose legacy GitHub
- * fields lack the expected shape loads as stored rather than failing the
- * whole store.
- */
 function loadCachedWatcher(watcher: AppAdvisorWatcher): AppAdvisorWatcher {
   try {
     normalizeLoadedWatcherFields(watcher);
-  } catch {
-    // Kept as stored; the row's own readers meet the malformed field.
-  }
+  } catch {}
   if (process.env.NODE_ENV === 'test') deepFreeze(watcher);
   return watcher;
 }
@@ -304,7 +257,7 @@ function parseWatchersSnapshot(
   signature: string,
   raw: string,
 ): WatchersFileSnapshot {
-  const { updatedAt, watchers } = parseLegacyWatcherFile(raw);
+  const { updatedAt, watchers, rows } = parseLegacyWatcherFile(raw);
   return {
     path: filePath,
     signature,
@@ -313,8 +266,7 @@ function parseWatchersSnapshot(
     legacyDelegateRows: watchers.filter(
       (raw) => decodeLegacyDelegateWatcher(raw) !== undefined,
     ),
-    // A store written before retention existed is bounded from its first
-    // read; the next write persists the same rows.
+    storedRows: rows,
     watchers: retainRecentCompletedWatchers(
       watchers.filter(isPersistedWatcher).map(loadCachedWatcher),
     ),
@@ -331,7 +283,6 @@ function newestCompletedFirst(
   );
 }
 
-/** The same bounded fire history for local readers and Portal notifications. */
 function recentCompletedWatcherRows(
   watchers: AppAdvisorWatcher[],
 ): AppAdvisorWatcher[] {
@@ -346,11 +297,6 @@ function recentCompletedWatcherRows(
   return [...finished, ...pending].sort(newestCompletedFirst);
 }
 
-/**
- * Drops all but the newest {@link COMPLETED_WATCHER_RETENTION_LIMIT} completed
- * watchers, except tool-call receipts younger than
- * {@link TOOL_CALL_RECEIPT_RETENTION_MS}.
- */
 function retainRecentCompletedWatchers(
   watchers: AppAdvisorWatcher[],
 ): AppAdvisorWatcher[] {
@@ -374,7 +320,6 @@ function retainRecentCompletedWatchers(
   );
 }
 
-/** A mixed setup commits at the v1 rename; an unwitnessed sidecar row is inert. */
 function committedCanonicalRows(
   rows: readonly unknown[],
   legacy: readonly ChatWatcherRecord[],
@@ -396,7 +341,6 @@ function committedCanonicalRows(
   });
 }
 
-/** Shared release transition for queue consumption and provably unqueued terminal paths. */
 function releaseChatAuthorityReceipts(
   rows: readonly unknown[],
   deliveryIds: ReadonlySet<string>,
@@ -417,7 +361,6 @@ function releaseChatAuthorityReceipts(
   });
 }
 
-/** Unreleased receipts track inputs still queued, which bounds their growth. */
 function retainChatAuthorityReceipts(rows: readonly unknown[]): unknown[] {
   const cutoff = Date.now() - CHAT_AUTHORITY_RECEIPT_RETENTION_MS;
   const receipts = rows
@@ -437,8 +380,6 @@ function retainChatAuthorityReceipts(rows: readonly unknown[]): unknown[] {
     .slice(0, CHAT_AUTHORITY_RECEIPT_LIMIT);
   const retained = new Set(receipts.map(({ raw }) => raw));
   return rows.filter((raw) => {
-    // Legacy receipts without release metadata are still queued authority.
-    // Malformed release timestamps also retain authority rather than fail open.
     if (
       !isRecord(raw) ||
       raw.kind !== 'chat_delivery_authority' ||
@@ -461,10 +402,6 @@ function isVisibleWatcher(watcher: AppAdvisorWatcher): boolean {
   );
 }
 
-/**
- * The delegate that created the watcher, named for the user's watcher list.
- * Its description and depth are display-only and absent on older rows.
- */
 function ownerDelegate(
   watcher: AppAdvisorWatcher,
 ): AppAdvisorWatcherOwnerDelegate | undefined {
@@ -792,8 +729,13 @@ function isGitHubRuntimeState(
     typeof pending.attempts === 'number' &&
     Number.isInteger(pending.attempts) &&
     pending.attempts >= 0 &&
-    typeof pending.nextAttemptAt === 'string'
+    typeof pending.nextAttemptAt === 'string' &&
+    isOptionalString(pending.heldSince)
   );
+}
+
+function isOptionalString(value: unknown): value is string | undefined {
+  return value === undefined || typeof value === 'string';
 }
 
 function isGitHubPullRequestSnapshot(
@@ -921,11 +863,6 @@ function isPrMergeQueuePendingExit(
   );
 }
 
-/**
- * Drop a malformed merge queue field from a freshly parsed runtime item
- * instead of the whole watcher: without a cursor the next read re-baselines
- * the timeline, at worst missing queue changes from that one window.
- */
 function dropInvalidGitHubPullRequestQueueFields(
   item: Record<string, unknown>,
 ): void {
@@ -996,7 +933,8 @@ function isGitHubPullRequestRuntimeState(
       pending.events.every(isGitHubPullRequestWatcherEvent) &&
       typeof pending.consumeAfterDelivery === 'boolean' &&
       isIntegerInRange(pending.attempts, 0, Number.MAX_SAFE_INTEGER) &&
-      typeof pending.nextAttemptAt === 'string')
+      typeof pending.nextAttemptAt === 'string' &&
+      isOptionalString(pending.heldSince))
   );
 }
 
@@ -1212,6 +1150,7 @@ function isPersistedWatcher(value: unknown): value is AppAdvisorWatcher {
       typeof pending.hiddenContextText !== 'string' ||
       typeof pending.firedKind !== 'string' ||
       typeof pending.consume !== 'boolean' ||
+      !isOptionalString(pending.heldSince) ||
       (pending.pipelineExecutionId !== undefined &&
         typeof pending.pipelineExecutionId !== 'string') ||
       (pending.pipelineTransitionKey !== undefined &&
@@ -1263,6 +1202,7 @@ function isPersistedWatcher(value: unknown): value is AppAdvisorWatcher {
             0,
             Number.MAX_SAFE_INTEGER,
           ) &&
+          isOptionalString(state.pendingDelivery.heldSince) &&
           isLocalWatcherEvent(state.pendingDelivery.event))) &&
       (value.trigger === 'scheduled_wakeup'
         ? target.kind === 'scheduled_wakeup' &&
@@ -1332,12 +1272,6 @@ function isAutomationRuntimeState(
   );
 }
 
-/**
- * Renderer-visible progress for a `github_workflow_runs` watcher: one entry per
- * runtime item, joined back to its target for the repository/run identity. The
- * queued-event backlog, delivery outbox, and retry state deliberately stay
- * behind — see the contract rule on `AppAdvisorGitHubWatcherRuntimeState`.
- */
 function githubProgressForSummary(
   watcher: AppAdvisorWatcher,
 ): AppAdvisorWatcherSummary['githubProgress'] {
@@ -1390,7 +1324,6 @@ function githubProgressForSummary(
   return runs.length > 0 ? { runs } : undefined;
 }
 
-/** A GitHub watcher's resume time while it is still in the future. */
 function githubRateLimitedUntilForSummary(
   watcher: AppAdvisorWatcher,
 ): string | undefined {
@@ -1407,11 +1340,6 @@ function githubRateLimitedUntilForSummary(
     : undefined;
 }
 
-/**
- * Renderer-visible progress for a `github_pull_requests` watcher: each
- * pull request's last snapshot, joined back to its target. Queue cursors,
- * queued events and the delivery outbox stay behind.
- */
 function githubPullRequestProgressForSummary(
   watcher: AppAdvisorWatcher,
 ): AppAdvisorWatcherSummary['githubPullRequestProgress'] {
@@ -1510,11 +1438,6 @@ function optionalTrimmed(value: unknown): string | undefined {
     : undefined;
 }
 
-/**
- * Destination fields of a dedupe key. A delegate recipient is part of the
- * identity, so identical watchers from different recipients never merge; root
- * chat keys keep their historical shape.
- */
 function destinationKey(destination: AppAdvisorWatcherDestination): {
   destinationProjectId: string;
   destinationWorktreeId: string;
@@ -1531,7 +1454,6 @@ function destinationKey(destination: AppAdvisorWatcherDestination): {
   };
 }
 
-/** A watcher bound to a turn dedupes only with watchers bound to that turn. */
 function turnDedupeKey(turnUserMessageId: string | undefined): {
   turnUserMessageId?: string;
 } {
@@ -1561,7 +1483,6 @@ function buildDedupeKey(
     });
   }
   if (target.kind === 'github_pull_requests') {
-    // Default selections keep the key written before queue notifications.
     const notifyOn = normalizedGitHubPullRequestNotifyOn(target.notifyOn);
     return JSON.stringify({
       ...destinationKey(destination),
@@ -1639,12 +1560,10 @@ function buildDedupeKey(
     executionId: normalizeOptionalString(target.executionId),
     pipelineId: normalizeOptionalString(target.pipelineId),
     terminalStatuses: normalizedPipelineStatuses(target),
-    // Absent on local watchers, so their keys are unchanged.
     ...(target.runOn === 'cloud' ? { runOn: target.runOn } : {}),
   });
 }
 
-/** Migration evidence only. Never a supported watcher or a delivery input. */
 interface LegacyDelegateWatcherRow {
   readonly id: string;
   readonly projectId: string;
@@ -1668,7 +1587,6 @@ function positiveInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
-/** Decode only the facts notice migration needs; callers round-trip the raw row. */
 function decodeLegacyDelegateWatcher(
   raw: unknown,
 ): LegacyDelegateWatcherRow | undefined {
@@ -1729,6 +1647,7 @@ export {
   COMPLETED_STATUSES,
   decodeCanonicalRow,
   decodeLegacyDelegateWatcher,
+  deepFreeze,
   githubPullRequestKey,
   githubTargetKey,
   isMissingFileError,

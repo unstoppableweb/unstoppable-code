@@ -17,6 +17,10 @@ import {
 } from '@/lib/panels/terminal-panel-activation';
 import { isPairedComputerTask } from '@/lib/panels/paired-computer-support';
 import {
+  useDocumentVisible,
+  usePanelOwnerDocument,
+} from '@/lib/panels/panel-owner-document';
+import {
   showPairedTaskList,
   showPairedTerminal,
 } from '@/client/paired-terminal-views';
@@ -29,7 +33,6 @@ export interface TerminalPanelSurfaceProps {
   worktreeId: string;
   panelId: string;
   terminalId?: string;
-  /** Only the active terminal panel consumes worktree shortcut requests. */
   active?: boolean;
 }
 
@@ -46,15 +49,9 @@ const host: TerminalPanelHost = {
     );
   },
   prepareWorktree: ensureLegacyTerminalPanelsMaterialized,
-  // Restart app beside a terminal the background service refused (CAN-9913).
   ErrorBanner: DesktopErrorBanner,
 };
 
-/**
- * A task on another computer (CAN-7779): its shells run there, so nothing
- * here restores, restarts or prepares one; the surface says why a terminal
- * takes no input instead.
- */
 const pairedHost: TerminalPanelHost = {
   getBinding: host.getBinding,
   bindTerminal: host.bindTerminal,
@@ -67,13 +64,15 @@ const DesktopTerminalPanelSurface = memo(function DesktopTerminalPanelSurface(
   const { projectId, worktreeId, terminalId } = props;
   const callbacks = useDesktopTerminalHostCallbacks(projectId, worktreeId);
   const paired = isPairedComputerTask(projectId);
-  // Shown in the window: a hidden tab or collapsed drawer reads nothing.
   const panelVisible = usePanelVisible();
   const hostState = usePanelHostState();
+  const documentVisible = useDocumentVisible(usePanelOwnerDocument());
   const shown = paired && panelVisible && hostState.visible !== false;
+  const listShown = shown && documentVisible;
   useEffect(
-    () => (shown ? showPairedTaskList({ projectId, worktreeId }) : undefined),
-    [projectId, shown, worktreeId],
+    () =>
+      listShown ? showPairedTaskList({ projectId, worktreeId }) : undefined,
+    [projectId, listShown, worktreeId],
   );
   useEffect(
     () =>

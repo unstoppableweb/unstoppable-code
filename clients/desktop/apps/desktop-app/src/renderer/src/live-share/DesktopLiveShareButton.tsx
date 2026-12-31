@@ -10,12 +10,6 @@ import { openLiveShareDialog } from './live-share-dialog-store';
 import { useLiveShareOwnerAvailable } from './useLiveShareOwnerAvailable';
 import { useOwnerLiveSharePeople } from './useOwnerLiveSharePeople';
 
-/**
- * The worktree header's Collaborate live button and who is here now
- * (CAN-10120, CAN-10741), by their registered names and avatars (CAN-10562),
- * who follows the owner's view (CAN-10565), and the chat each has open
- * (CAN-10560).
- */
 export function DesktopLiveShareButton({
   projectId,
   worktreeId,
@@ -29,9 +23,6 @@ export function DesktopLiveShareButton({
     () => people.filter((person) => person.viewing),
     [people],
   );
-  // The chat each person has open (the first, when several), for the
-  // control's card. Only the titles are selected, compared shallowly, so a
-  // streaming turn in the worktree doesn't re-render the top bar.
   const titles = useChatStore(
     useShallow((state): readonly (string | null)[] => {
       const tabs = state.worktreeChats[`${projectId}/${worktreeId}`]?.tabs;

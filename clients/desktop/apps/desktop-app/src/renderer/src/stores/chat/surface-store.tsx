@@ -10,7 +10,6 @@ export interface ChatSurfaceScope {
 }
 const ChatSurfaceContext = createContext<ChatSurfaceScope | null>(null);
 
-/** Explicit host boundary; never changes or replaces the application's store. */
 export function ChatSurfaceProvider({
   scope,
   children,
@@ -27,7 +26,6 @@ export function ChatSurfaceProvider({
 export function useChatSurfaceScope(): ChatSurfaceScope | null {
   return useContext(ChatSurfaceContext);
 }
-/** Also binds imperative getState/setState/subscribe calls inside a surface. */
 export function useChatSurfaceStore(
   fallback: ChatSurfaceStore,
 ): ChatSurfaceStore {

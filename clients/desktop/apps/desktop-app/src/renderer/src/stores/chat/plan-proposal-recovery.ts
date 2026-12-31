@@ -1,6 +1,3 @@
-// Re-runs committed plan proposals whose tracked plan the renderer has not
-// linked yet: a plan save that failed, or a proposal event that arrived before
-// its tab was installed.
 import { isPlanProposal } from '@canopy/desktop-shared/plan-review';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { chatStoreApi } from './store-ref';

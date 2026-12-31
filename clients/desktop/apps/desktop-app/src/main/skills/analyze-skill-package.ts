@@ -3,7 +3,6 @@ import type { PipelinePackageAnalysisSummary } from '@canopy/protocol/pipelines'
 import type { AnalyzeSkillCapabilityPackageInput } from '../pipelines/pipeline-package-service';
 
 export interface AnalyzeSkillFromDiskDeps {
-  /** SKILL.md as stored for `sourceId/skillName`; throws when it isn't one. */
   readonly readRawSkill: (skillId: string) => Promise<string>;
   readonly analyze: (
     input: AnalyzeSkillCapabilityPackageInput,
@@ -17,13 +16,6 @@ export class SkillChangedSinceReadError extends Error {
   }
 }
 
-/**
- * Analyses a skill the renderer names from the SKILL.md main reads for it
- * (CAN-6403): the renderer's copy is only the one it shows the person, so it
- * must be that same file, or nothing is analysed. An analysis is then always
- * of the named skill's own bytes, and another skill's can't be passed off as
- * its content.
- */
 export async function analyzeSkillFromDisk(
   request: AnalyzeSkillCapabilityPackageRequest,
   deps: AnalyzeSkillFromDiskDeps,
@@ -32,7 +24,6 @@ export async function analyzeSkillFromDisk(
     `${request.sourceId}/${request.skillName}`,
   );
   if (request.rawSkill !== rawSkill) throw new SkillChangedSinceReadError();
-  // Only the documented fields: a renderer sets nothing else on an analysis.
   return deps.analyze({
     sourceId: request.sourceId,
     skillName: request.skillName,

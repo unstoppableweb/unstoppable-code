@@ -1,4 +1,3 @@
-// CI diagnostic for the Windows process-ownership gate. No guard is bypassed.
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdir, writeFile } from 'node:fs/promises';

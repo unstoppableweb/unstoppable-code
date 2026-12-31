@@ -61,6 +61,7 @@ patchedDependencies:
   playwright@1.64.1: patches/playwright@1.64.1.patch
   playwright-core@1.64.1: patches/playwright-core@1.64.1.patch
   skullet@0.0.3: patches/skullet@0.0.3.patch
+  zod@4.6.7: patches/zod@4.6.7.patch
 permissions:
   dotenv:
     skills: false

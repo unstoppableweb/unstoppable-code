@@ -16,21 +16,14 @@ import {
 import { LoadingSpinner } from '../primitives/LoadingSpinner';
 import { Tooltip } from '../primitives/Tooltip';
 
-/** The drawn line width of the card's 14px Lucide glyphs, in CSS px. */
 const CARD_ICON_STROKE_PX = 1.5;
 
-/** One archived chat, as its row in the card shows it. */
 export interface ArchivedChatsCardItem {
   readonly id: string;
-  /** The chat's display title; it truncates on one line. */
   readonly title: string;
-  /** Facts beside the title, such as "Opus 5.5 · 10 turns". */
   readonly meta?: string;
-  /** The chat's provider mark, about 14px; the row inks it. */
   readonly icon?: ReactNode;
-  /** Unread: the leading mark takes the shared unread ink. */
   readonly unread?: boolean;
-  /** Still within the restore window, so Restore is offered. */
   readonly restorable: boolean;
   readonly restoring?: boolean;
   readonly summarizing?: boolean;
@@ -38,14 +31,11 @@ export interface ArchivedChatsCardItem {
 
 export interface ArchivedChatsCardProps {
   readonly items: readonly ArchivedChatsCardItem[];
-  /** Archived chats beyond `items`; a trailing row opens the full list. */
   readonly overflowCount: number;
-  /** Open the chat's read-only transcript (the row itself). */
   readonly onOpen: (id: string) => void;
   readonly onRestore: (id: string) => void;
   readonly restoreDisabled?: boolean;
   readonly onSummarize?: (id: string) => void;
-  /** Open the full archived chats list. */
   readonly onShowAll: () => void;
   readonly className?: string;
   readonly style?: CSSProperties;
@@ -64,14 +54,9 @@ function ArchivedChatsCardRow({
   restoreDisabled: boolean;
   onSummarize?: () => void;
 }): JSX.Element {
-  // While either request runs, both actions read as busy: `aria-disabled`
-  // keeps them focusable and announced, dimmed, without the filled disabled
-  // surface a ghost control does not have.
   const busy = item.restoring === true || item.summarizing === true;
   const restoreLabel = `Restore ${CHAT_UNIT_LABEL.toLowerCase()}`;
   return (
-    // Opening the transcript and the two actions are sibling buttons, so no
-    // control nests in another. The list scrolls, so the ring sits inside.
     <ListRow
       rowProps={{
         'data-testid': 'chat-tab-archive-popover-row',
@@ -155,14 +140,6 @@ function ArchivedChatsCardRow({
   );
 }
 
-/**
- * The archived chats hover card: a quiet menu of the most recently archived
- * chats on the shared menu surface. A section label in sentence case, then
- * one row per chat with its provider mark, title and facts, and the ghost
- * Restore (while still restorable) and Summarize icon buttons. A trailing
- * row opens the full list when more are archived. Pure display: the host
- * positions the card and supplies the chats and their in-flight state.
- */
 export function ArchivedChatsCard({
   items,
   overflowCount,
@@ -201,7 +178,6 @@ export function ArchivedChatsCard({
             onClick={onShowAll}
             data-testid="chat-tab-archive-more"
           >
-            {/* An empty icon slot lines the label up with the chat titles. */}
             <span aria-hidden="true" className="h-4 w-4 shrink-0" />
             {overflowCount} more…
           </MenuItem>

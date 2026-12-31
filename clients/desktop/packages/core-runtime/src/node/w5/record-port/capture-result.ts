@@ -17,16 +17,9 @@ export function isW5CaptureLimitRefusal(error: unknown): boolean {
   );
 }
 
-// Images this validator fully checked and froze, in this process only, and
-// each one's encoded bytes. The read cache reassembles captures from the same
-// frozen images, so each is round-tripped and serialized once.
 const canonicalImages = new WeakSet<object>();
 const encodedImageBytes = new WeakMap<object, number>();
 
-/**
- * Frozen, a plain object, and only primitive data fields, so nothing it holds
- * or inherits can change.
- */
 function isSettledImage(image: object): boolean {
   const prototype: unknown = Object.getPrototypeOf(image);
   return (
@@ -46,11 +39,6 @@ function isCanonicalImage(image: object): boolean {
   return Object.isFrozen(image) && canonicalImages.has(image);
 }
 
-/**
- * `Buffer.byteLength(JSON.stringify(result))`, with each image's own
- * serialization measured once: the result without its images, plus each
- * image, plus the commas between them.
- */
 function encodedCaptureBytes(
   result: Record<string, unknown>,
   files: readonly unknown[],
@@ -58,7 +46,6 @@ function encodedCaptureBytes(
   const perFile = files.map((file) => {
     const known = isRecord(file) ? encodedImageBytes.get(file) : undefined;
     if (known !== undefined) return known;
-    // As an array element, a value JSON cannot represent is written null.
     const json: string | undefined = JSON.stringify(file);
     return Buffer.byteLength(json ?? 'null');
   });
@@ -72,7 +59,6 @@ function encodedCaptureBytes(
   };
 }
 
-/** Fresh and assembled captures share limits, unproven labelling and refusals. */
 export function validateW5RecordCaptureResult(
   result: unknown,
 ): W5CaptureResult {
@@ -111,7 +97,6 @@ export function validateW5RecordCaptureResult(
       'The W5 capture exceeds its limits.',
       { capture: 'limit-exceeded' },
     );
-  // In particular, evidence never grants eligibility without classification.
   if (
     !isW5CaptureResultShape(result, { canonical: isCanonicalImage }) ||
     encodedBytes > W5_CAPTURE_LIMITS.responseBytes

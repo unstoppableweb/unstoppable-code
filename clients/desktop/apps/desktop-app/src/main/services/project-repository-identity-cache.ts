@@ -1,12 +1,3 @@
-/**
- * Path-free GitHub repository identities for Portal workspace rows.
- *
- * Snapshot construction only reads this process-lifetime cache. Origin reads
- * run serially in the background through the worker Git boundary. A confirmed
- * GitHub or non-GitHub remote refreshes the cached answer; an unavailable
- * runtime, unreadable manifest, or failed remote read retains the last answer
- * and retries sooner.
- */
 import {
   parseRemoteControlRepositoryIdentity,
   type RemoteControlRepositoryIdentity,
@@ -20,9 +11,7 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-id
 import { readRepositoryRemoteUrl } from '../canopy-runtime/worker-git-dispatch';
 import { scheduleDesktopStructureChanged } from './desktop-structure-signal';
 
-/** How long a definite repository identity is served before a background refresh. */
 export const PROJECT_REPOSITORY_IDENTITY_REFRESH_MS = 10 * 60_000;
-/** How soon an operational lookup failure is retried. */
 export const PROJECT_REPOSITORY_IDENTITY_RETRY_MS = 30_000;
 
 interface ProjectRepositoryIdentityEntry {
@@ -47,9 +36,7 @@ const PROJECT_REPOSITORY_IDENTITY_CALLER: CanopyCallerDescriptor = {
 
 const entries = new Map<string, ProjectRepositoryIdentityEntry>();
 const pendingRepoPaths = new Set<string>();
-/** In-flight lookups whose repository a complete projection has since dropped. */
 const discardedRepoPaths = new Set<string>();
-// Keep origin reads from a large sidebar from fanning out over the worker.
 let lookupQueue: Promise<void> = Promise.resolve();
 
 function sameRepositoryIdentity(
@@ -75,7 +62,6 @@ async function lookUpRepositoryIdentity(
 
     const rootRepoPath = recordedRepositoryPath(detail.config);
     if (!rootRepoPath) return { status: 'resolved', repositoryIdentity: null };
-    // A workspace may change its recorded root while this queued read waits.
     if (rootRepoPath !== repoPath) return { status: 'failed' };
 
     const runtime = peekDesktopCanopyRuntime();
@@ -85,8 +71,6 @@ async function lookUpRepositoryIdentity(
       PROJECT_REPOSITORY_IDENTITY_CALLER,
       rootRepoPath,
     );
-    // The worker compatibility projection returns null both for no origin
-    // and for a read that cannot be served, so neither is a definite refresh.
     if (remoteUrl === null) return { status: 'failed' };
 
     const githubRemote = parseGitHubRemote(remoteUrl);
@@ -135,14 +119,12 @@ function scheduleLookup(workspaceId: string, repoPath: string): void {
         await lookUpRepositoryIdentity(workspaceId, repoPath),
       );
     })
-    // A failed bookkeeping step must not wedge later repository lookups.
     .catch(() => undefined)
     .finally(() => {
       pendingRepoPaths.delete(repoPath);
     });
 }
 
-/** The root repository identity, or `undefined` until a definite lookup. */
 export function readProjectRepositoryIdentity(
   workspaceId: string,
   repoPath: string,
@@ -155,7 +137,6 @@ export function readProjectRepositoryIdentity(
   return entry?.repositoryIdentity ?? undefined;
 }
 
-/** Prune only after an unscoped pass has named every projected repository. */
 export function retainProjectRepositoryRepoPaths(
   repoPaths: ReadonlySet<string>,
 ): void {

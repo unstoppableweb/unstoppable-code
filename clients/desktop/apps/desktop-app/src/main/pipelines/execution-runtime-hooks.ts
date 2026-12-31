@@ -5,6 +5,7 @@ import type {
   PipelineStepNotification,
   StepPostProcessContext,
 } from '@canopy/execution-engine/node/pipelines/executor/types';
+import type { HookRunCause } from '@canopy/protocol/canopy-core';
 import { getExecutionAccounting } from '../execution-accounting';
 import {
   finishPipelineExecutionTelemetry,
@@ -20,7 +21,6 @@ export function createDesktopLifecycleHooks(): ExecutionLifecycleHooks {
 
   return {
     onExecutionStart: (state): void => {
-      // Core accounting owns which execution families keep the computer awake.
       awake.get(state.id)?.();
       awake.set(
         state.id,
@@ -52,7 +52,6 @@ export interface GitCommitPushRepoOutput {
   commitMessage?: string;
 }
 
-/** A `git-commit-push` step's per-repo results; null when they are absent or unreadable. */
 export function readGitCommitPushResults(
   outputs: Readonly<Record<string, string>> | undefined,
 ): GitCommitPushRepoOutput[] | null {
@@ -75,11 +74,11 @@ export function readGitCommitPushResults(
   }
 }
 
-/** Runs the worktree's precommit-failure hook for each repo whose commit failed. */
 export async function firePrecommitFailureHooks(args: {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly results: readonly GitCommitPushRepoOutput[];
+  readonly cause?: HookRunCause;
   readonly getWindow?: () => BrowserWindow | null;
 }): Promise<void> {
   const failedCommitResults = args.results.filter(
@@ -109,23 +108,18 @@ export async function firePrecommitFailureHooks(args: {
         },
         error: result.precommitFailureError ?? result.error ?? '',
         commitMessage: result.commitMessage,
+        ...(args.cause ? { cause: args.cause } : {}),
         getWindow: args.getWindow,
       }).catch(() => {}),
     ),
   );
 }
 
-/**
- * Shows a step's desktop notifications, for in-process runs and for daemon
- * runs Electron main follows (CAN-5868).
- */
 export function deliverPipelineStepNotifications(
   notifications: readonly PipelineStepNotification[],
   scope: { projectId?: string; worktreeId?: string },
   getWindow?: () => BrowserWindow | null,
 ): void {
-  // A custom notification step carries no typed attention or failure
-  // reason, so it is routine activity in the run's space (CAN-3615).
   if (
     scope.projectId &&
     scope.worktreeId &&

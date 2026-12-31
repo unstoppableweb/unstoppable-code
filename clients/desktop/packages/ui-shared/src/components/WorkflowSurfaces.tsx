@@ -18,7 +18,6 @@ export function WorkflowNavFrame({
   );
 }
 
-/** Activity plan container, including its independent action controls. */
 export function ActivityPlanCard(props: DivProps): JSX.Element {
   return (
     <div

@@ -96,9 +96,7 @@ async function gatherBuildTestHint(repoPath: string): Promise<string | null> {
         hints.push(`package.json scripts: ${scriptNames.join(', ')}`);
       }
     }
-  } catch {
-    // No package.json (or unparsable) — fall through to other manifests.
-  }
+  } catch {}
 
   for (const manifest of ['pyproject.toml', 'Cargo.toml', 'go.mod']) {
     const text = await readSafeRepoFile(repoPath, manifest);
@@ -145,7 +143,6 @@ export interface SplitPlanningHost {
   reader: () => PrTrackingReader | undefined;
 }
 
-/** All refs and path inputs come from the trusted checkout and live PR. */
 export async function prepareSplitInputs(
   host: SplitPlanningHost,
   projectId: string,
@@ -174,7 +171,6 @@ export async function prepareSplitInputs(
     signal.throwIfAborted();
     return host.read(command, repo, signal);
   };
-  // Git reports a detached HEAD and disjoint histories with exit status 1.
   const missingRef = (error: unknown): string => {
     signal.throwIfAborted();
     if (
@@ -229,11 +225,13 @@ export async function prepareSplitInputs(
       message: 'Could not determine the base branch of the open pull request.',
     };
   signal.throwIfAborted();
-  // A bounded failed refresh still permits planning on the existing refs.
-  await writes
+  const refreshed = await writes
     .run({ kind: 'fetch-origin-bounded', prune: true }, repo, undefined, signal)
-    .catch(() => undefined);
-  const baseSha = (
+    .then(
+      (output) => output.exitCode === 0,
+      () => false,
+    );
+  const localBaseSha = (
     await read({
       kind: 'origin-ref-object',
       branchRef: `refs/heads/${baseBranch}`,
@@ -246,6 +244,46 @@ export async function prepareSplitInputs(
       code: 'head_out_of_sync',
       message: `Local HEAD (${headSha.slice(0, 12)}) does not match the PR head (${snapshot.branch.headSha.slice(0, 12)}). Sync your worktree and push the branch first.`,
     };
+  type Containment = 'yes' | 'no' | 'unreadable';
+  const containment = (
+    ancestor: string,
+    descendant: string,
+  ): Promise<Containment> =>
+    read({ kind: 'split-base-contains', ancestor, descendant }).then(
+      (): Containment => 'yes',
+      (error: unknown): Containment => {
+        signal.throwIfAborted();
+        if (
+          error instanceof GitRepositoryReadError &&
+          error.code === 'exit_status'
+        ) {
+          if (error.exitCode === 1) return 'no';
+          if (error.exitCode === 128) return 'unreadable';
+        }
+        throw error;
+      },
+    );
+  const recordedBaseSha: unknown = snapshot.branch.baseSha;
+  let baseSha = localBaseSha;
+  if (
+    !refreshed &&
+    typeof recordedBaseSha === 'string' &&
+    recordedBaseSha !== localBaseSha
+  ) {
+    const inLocalBase = await containment(recordedBaseSha, localBaseSha);
+    if (inLocalBase !== 'yes') {
+      if (
+        inLocalBase === 'unreadable' ||
+        (await containment(recordedBaseSha, headSha)) !== 'yes'
+      )
+        return {
+          status: 'refused',
+          code: 'base_not_ancestor',
+          message: `origin/${baseBranch} is not an ancestor of the PR head. Rebase onto or merge the base branch first.`,
+        };
+      baseSha = recordedBaseSha;
+    }
+  }
   if (
     (
       await read({ kind: 'merge-base', ref: baseSha }).catch(missingRef)

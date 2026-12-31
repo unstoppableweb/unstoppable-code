@@ -12,11 +12,6 @@ interface DagProgressBarProps {
   onJobClick?: (jobId: string) => void;
 }
 
-/**
- * Desktop wrapper around the shared {@link SharedDagProgressBar}. Adapts the
- * shared row projection or full execution detail into the portable tiers +
- * jobs payload the shared component consumes.
- */
 function DagProgressBarInner({
   executionState,
   muted = false,

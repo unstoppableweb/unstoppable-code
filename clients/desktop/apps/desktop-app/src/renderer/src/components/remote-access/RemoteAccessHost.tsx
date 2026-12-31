@@ -13,14 +13,6 @@ import { IncomingPairingPrompt } from './IncomingPairingPrompt';
 import { PairComputerDialog } from './PairComputerDialog';
 import { RemotePathPicker } from './RemotePathPicker';
 
-/**
- * App-root host for the remote access dialogs:
- *
- * - the Add a computer dialog, opened from the sidebar picker and Settings;
- * - the incoming pairing prompt, in this computer's own windows only, since a
- *   window showing another computer is not where this computer's owner looks;
- * - the remote file picker, in windows that show another computer.
- */
 export function RemoteAccessHost(): JSX.Element {
   const { local, pairDialogOpen, closePairDialog, incoming } =
     useRemoteControlStore(
@@ -33,7 +25,6 @@ export function RemoteAccessHost(): JSX.Element {
           : null,
       })),
     );
-  // The Remote Control dialog answers requests itself while it is open.
   const remoteControlDialogOpen = useNavigationStore(
     (store) => store.remoteControlDialogOpen,
   );

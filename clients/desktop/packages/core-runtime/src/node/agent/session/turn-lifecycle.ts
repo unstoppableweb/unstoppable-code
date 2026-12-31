@@ -4,7 +4,8 @@ import {
   type ChatTurnLifecycleEvent,
   type ProducerBase,
 } from '@canopy/protocol/canopy-core';
-import { SHARED_ARTIFACT_SITE_GUIDANCE } from '@canopy/protocol/shared-artifacts';
+import { imitatesAutomatedTurnMessage } from '@canopy/protocol/automated-turn-messages';
+import { ARTIFACT_REPUBLISH_RUN_NOTE } from '../artifact-republish-note';
 import { agentSessionHostPort, hasAgentSessionHostPort } from './host-port';
 import { DEFAULT_PREFERENCES } from '../../preferences/domain/defaults';
 import type {
@@ -32,14 +33,11 @@ function warnHost(message: string, ...args: unknown[]): void {
   }
 }
 
-// --- Provider turn lifecycle ---
-
 let lifecycleSink: TurnLifecycleSink = null;
 let lifecycleClock: () => number = Date.now;
 let endedLookup: TurnLifecycleEndedLookup = null;
 let hostRestartLookup: TurnLifecycleHostRestartLookup = null;
 
-// By chat, not provider: the continuation may start on another harness.
 const continuations = new Map<
   string,
   TurnLifecycleContinuation & { turnId?: string }
@@ -92,8 +90,6 @@ class InProcessTurnLifecycleProducer implements TurnLifecycleProducer {
   ) {}
 
   turnStarted(fields: TurnStartedFields): void {
-    // The first turn after an armed continuation is it, unless it binds to
-    // another prompt; that disarms it.
     const key = chatKey(this.scope);
     const armed = continuations.get(key);
     let spawnedBy = fields.spawnedBy;
@@ -120,8 +116,6 @@ class InProcessTurnLifecycleProducer implements TurnLifecycleProducer {
     const key = chatKey(this.scope);
     if (continuations.get(key)?.turnId === fields.turnId)
       continuations.delete(key);
-    // A session the host restarts itself (to load tools) ends its turn
-    // there; no one cancelled it.
     let restarted = false;
     if (fields.outcome === 'cancelled') {
       try {
@@ -210,10 +204,6 @@ export function setTurnLifecycleHostRestartLookup(
   hostRestartLookup = lookup;
 }
 
-/**
- * Arms the cause the scope's next turn takes, the one a host continuation
- * starts; `null` disarms. Arming again replaces it.
- */
 export function armTurnLifecycleContinuation(
   scope: TurnLifecycleScope,
   continuation: TurnLifecycleContinuation | null,
@@ -226,7 +216,6 @@ export function armTurnLifecycleContinuation(
     });
 }
 
-/** False when no host answers: a producer then keeps the native id. */
 export function hasTurnLifecycleEnded(
   scope: TurnLifecycleScope,
   turnId: string,
@@ -238,7 +227,6 @@ export function hasTurnLifecycleEnded(
   }
 }
 
-/** Injects the host receipt clock; passing null restores the system clock. */
 export function setTurnLifecycleClockForTests(
   clock: (() => number) | null,
 ): void {
@@ -249,7 +237,6 @@ export function onTurnLifecycleSinkChange(
   listener: (registered: boolean) => void,
 ): () => void {
   sinkChangeListeners.add(listener);
-  // A listener loaded after the sink would otherwise miss its registration.
   if (lifecycleSink !== null) {
     try {
       listener(true);
@@ -284,15 +271,10 @@ export function releaseTurnLifecycleProducer(
   producers.delete(scopeKey(provider, scope));
 }
 
-// --- Steering eligibility events ---
-
 type SteeringEligibilityListener = (sessionKey: string) => void;
 
 const steeringListeners = new Set<SteeringEligibilityListener>();
 
-/**
- * A chat session's ability to take steered input may have changed.
- */
 export function notifySteeringEligibilityChanged(sessionKey: string): void {
   for (const listener of Array.from(steeringListeners)) {
     try {
@@ -314,8 +296,6 @@ export function subscribeSteeringEligibility(
     steeringListeners.delete(listener);
   };
 }
-
-// --- Chat turn liveness probes ---
 
 type ChatTurnLivenessProbe = (
   projectId: string,
@@ -340,7 +320,6 @@ export function anyChatTurnLivenessProbe(
   chatId: string,
 ): boolean {
   for (const probe of livenessProbes) {
-    // An unreadable runner may still be running the turn.
     try {
       if (probe(projectId, worktreeId, chatId)) return true;
     } catch {
@@ -350,12 +329,6 @@ export function anyChatTurnLivenessProbe(
   return false;
 }
 
-// --- Turn account resolution ---
-
-/**
- * How a chat turn resolves a connector the person holds several accounts of
- * (CAN-6232).
- */
 export function turnAccountResolution(
   turn: AutomationTurnFacts,
 ): Pick<
@@ -380,7 +353,6 @@ export function turnAccountResolution(
   };
 }
 
-/** A session's unattended facts for plugin resolution, when it has them. */
 export function unattendedPluginOptions(
   opts: Pick<
     AgentSessionOptions,
@@ -399,10 +371,6 @@ export function unattendedPluginOptions(
   };
 }
 
-/**
- * The part of a session's capability signature that keeps an automation's
- * unattended session and a person's attended one apart.
- */
 export function accountResolutionSignature(
   opts: Pick<
     AgentSessionOptions,
@@ -424,17 +392,29 @@ export function accountResolutionSignature(
   return `@unattended:${JSON.stringify(canonical)}${republish}`;
 }
 
-export const ARTIFACT_REPUBLISH_RUN_NOTE = `This turn runs a local schedule that keeps one shared artifact updated. To publish new content to it, dispatch the shared_artifact.republish action with a source: a visual you showed in this chat or a file in this workspace. The schedule already chose the artifact, so omit artifactId. If nothing changed, it publishes nothing. ${SHARED_ARTIFACT_SITE_GUIDANCE}`;
-
-/** A turn's system prompt append with the republish note when it holds the grant. */
 export function withArtifactRepublishRunNote(
   append: string | undefined,
-  opts: Pick<AgentSessionOptions, 'artifactRepublishAutomationId'>,
+  opts: Pick<
+    AgentSessionOptions,
+    | 'artifactRepublishAutomationId'
+    | 'managedDelegationMode'
+    | 'providerType'
+    | 'managedDelegationSurface'
+  >,
 ): string | undefined {
-  if (opts.artifactRepublishAutomationId === undefined) return append;
-  return append
-    ? `${append}\n\n${ARTIFACT_REPUBLISH_RUN_NOTE}`
-    : ARTIFACT_REPUBLISH_RUN_NOTE;
+  const notes = [
+    opts.artifactRepublishAutomationId === undefined
+      ? undefined
+      : ARTIFACT_REPUBLISH_RUN_NOTE,
+    hasAgentSessionHostPort()
+      ? agentSessionHostPort().managedDelegationNote?.(
+          opts.managedDelegationMode,
+          opts,
+        )
+      : undefined,
+  ].filter((note) => note !== undefined);
+  if (notes.length === 0) return append;
+  return [append, ...notes].filter(Boolean).join('\n\n');
 }
 
 export function artifactRepublishRuntimeFields(
@@ -445,8 +425,6 @@ export function artifactRepublishRuntimeFields(
     : {};
 }
 
-// --- Prompt suggestions ---
-
 export async function readPromptSuggestionsEnabled(): Promise<boolean> {
   try {
     const preferences = await agentSessionHostPort().readPreferencesFile();
@@ -456,19 +434,46 @@ export async function readPromptSuggestionsEnabled(): Promise<boolean> {
   }
 }
 
+export async function readPromptSuggestionsEnabledForAdvertising(): Promise<boolean> {
+  try {
+    const read = await agentSessionHostPort().readPreferencesFileDetailed();
+    return (
+      read.authority !== 'unreadable' &&
+      read.preferences.promptSuggestionsEnabled !== false
+    );
+  } catch {
+    return false;
+  }
+}
+
+const UNPRINTABLE = /[^\P{Cc}\t\n]/u;
+
+export function offerablePromptSuggestion(suggestion: unknown): string | null {
+  if (typeof suggestion !== 'string') return null;
+  const text = suggestion.trim();
+  if (
+    !/[\p{L}\p{N}]/u.test(text) ||
+    UNPRINTABLE.test(text) ||
+    imitatesAutomatedTurnMessage(text)
+  )
+    return null;
+  return text;
+}
+
 export async function sendPromptSuggestion(
   interfacePort: AgentSessionInterfacePort,
   target: AgentChatTarget,
   suggestion: unknown,
   turnUserMessageId: string,
+  isCurrent?: () => boolean,
 ): Promise<void> {
-  if (typeof suggestion !== 'string') return;
-  const text = suggestion.trim();
-  if (!text || !(await readPromptSuggestionsEnabled())) return;
+  const text = offerablePromptSuggestion(suggestion);
+  if (text === null || !(await readPromptSuggestionsEnabled())) return;
+  if (isCurrent && !isCurrent()) return;
   const data: AgentSessionPromptSuggestionEventData = {
     type: 'canopy_prompt_suggestion',
     text,
     turnUserMessageId,
   };
-  interfacePort.publishPromptSuggestion(target, data);
+  await interfacePort.publishPromptSuggestion(target, data, isCurrent);
 }

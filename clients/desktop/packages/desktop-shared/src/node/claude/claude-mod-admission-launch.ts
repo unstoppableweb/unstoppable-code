@@ -1,3 +1,4 @@
+import { realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import {
@@ -14,6 +15,7 @@ import {
   listClaudeAutoLoadedPlugins,
   listClaudeSessionModIds,
   listClaudeSessionMods,
+  readClaudeMarketplaceEntryHooks,
   type ClaudeModAdmissionInput,
   type ClaudeModAdmissionLaunch,
   type ClaudeModPluginInput,
@@ -30,29 +32,13 @@ import {
 import type { ClaudeModAdmission } from '@canopy/execution-engine/types/claude-mod-admission';
 import { claudeRuntimeHostPort } from '@canopy/core-runtime/node/agent/providers/claude';
 
-/**
- * A selected plugin root. `pluginId` is its catalog `<plugin>@<marketplace>`
- * when the caller knows it; without one the root gets a launch-only
- * `<name>@inline` identity that never matches an admission.
- */
 export type ClaudeModLaunchPluginRequest = SdkPluginConfig & {
   pluginId?: string;
-  /**
-   * The installed copy a resolver projection was made from: its Mod and
-   * digest are checked here while `path` launches.
-   */
   sourcePath?: string;
 };
 
-/**
- * Where the launched Claude reads its config. Admission must inspect the same
- * `CLAUDE_CONFIG_DIR` the child gets, so callers pass the environment request
- * they build the child env with, or the child's value when they already have it.
- */
 export interface ClaudeModAdmissionEnvironment {
-  /** The child's HOME when it differs from the environment request's. */
   home?: string;
-  /** `false` when the child env has no user variables (getEnhancedEnv's own option). */
   environment?: ResolveEnvironmentRequest | false;
   claudeConfigDir?: string;
 }
@@ -60,13 +46,11 @@ export interface ClaudeModAdmissionEnvironment {
 export interface ResolveClaudeModAdmissionLaunchOptions extends ClaudeModAdmissionEnvironment {
   cwd: string;
   settingSources?: readonly SettingSource[];
-  /** The Claude session the launch resumes or forks, whose own Mods it admits. */
   sessionId?: string;
   plugins?: readonly ClaudeModLaunchPluginRequest[];
   projectionRootDir?: string;
 }
 
-/** The launch-independent part of the evaluator input: flag, consent and ambient plugins. */
 export type ClaudeModAdmissionContext = Omit<
   ClaudeModAdmissionInput,
   'selectedPlugins'
@@ -78,11 +62,6 @@ const DEFAULT_SETTING_SOURCES: readonly SettingSource[] = [
   'local',
 ];
 
-/**
- * The folder a Claude child launched at `cwd` with this environment reads its
- * config from: its CLAUDE_CONFIG_DIR (relative values against its cwd), else
- * `.claude` under the child env's own HOME. Consent and launches share it.
- */
 export function resolveClaudeModConfigDirectory(
   options: ClaudeModAdmissionEnvironment & { cwd: string },
 ): string {
@@ -137,10 +116,62 @@ function addSkippedMod(
   skipped.push(entry);
 }
 
-/**
- * Read the flag, consent and ambient plugins fresh for one process launch at
- * its actual cwd and setting sources. `undefined` while the flag is off.
- */
+type PreferencesRead = Awaited<
+  ReturnType<
+    ReturnType<typeof claudeRuntimeHostPort>['readPreferencesFileDetailed']
+  >
+>;
+
+async function projectPluginsKeptOff(
+  { authority, preferences }: PreferencesRead,
+  {
+    configDirectory,
+    projectPaths,
+    settingSources,
+  }: {
+    readonly configDirectory: string;
+    readonly projectPaths: readonly string[];
+    readonly settingSources: readonly SettingSource[];
+  },
+): Promise<string[]> {
+  const refusals = preferences.claudeProjectServerRefusals ?? [];
+  if (authority !== 'unreadable' && refusals.length === 0) return [];
+  const turnedOnIn = async (
+    sources: readonly SettingSource[],
+  ): Promise<string[]> => [
+    ...(
+      await Promise.all(
+        projectPaths.map((cwd) =>
+          claudeRuntimeHostPort().resolveAmbientClaudePluginIds({
+            home: homedir(),
+            cwd,
+            configDir: configDirectory,
+            settingSources: sources,
+          }),
+        ),
+      )
+    ).flat(),
+    ...listClaudeAutoLoadedPlugins({
+      claudeConfigDir: configDirectory,
+      projectPaths,
+      settingSources: sources,
+    }).map(({ pluginId }) => pluginId),
+  ];
+  const [folder] = projectPaths.slice(-1);
+  const project = await realpath(folder ?? '.').catch(() => undefined);
+  const keptOff =
+    authority === 'unreadable'
+      ? await turnedOnIn(settingSources.filter((source) => source !== 'user'))
+      : refusals
+          .filter((each) => project === undefined || each.folder === project)
+          .map(({ pluginId }) => pluginId);
+  if (keptOff.length === 0) return [];
+  const ofPerson = new Set(
+    settingSources.includes('user') ? await turnedOnIn(['user']) : [],
+  );
+  return [...new Set(keptOff)].filter((id) => !ofPerson.has(id));
+}
+
 export async function resolveClaudeModAdmissionContext(
   options: ClaudeModAdmissionEnvironment & {
     cwd: string;
@@ -148,19 +179,46 @@ export async function resolveClaudeModAdmissionContext(
     sessionId?: string;
   },
 ): Promise<ClaudeModAdmissionContext | undefined> {
-  // Flag, preferences and Claude's own settings are the host's (CAN-9909).
   const host = claudeRuntimeHostPort();
   const enabled = host.isFeatureFlagEnabled(
     CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModAdmission.key,
   );
-  if (!enabled) return undefined;
   if (!path.isAbsolute(options.cwd)) {
+    if (!enabled) return undefined;
     throw new Error('Claude Mod admission requires an absolute launch cwd.');
   }
 
   const settingSources = options.settingSources ?? DEFAULT_SETTING_SOURCES;
   const configDirectory = resolveClaudeModConfigDirectory(options);
   const preferenceRead = await host.readPreferencesFileDetailed();
+  const gitRoot = findClaudeProjectGitRoot(options.cwd);
+  const projectPaths =
+    gitRoot && gitRoot !== path.resolve(options.cwd)
+      ? [options.cwd, gitRoot]
+      : [options.cwd];
+  const keptOff = (
+    await projectPluginsKeptOff(preferenceRead, {
+      configDirectory,
+      projectPaths,
+      settingSources,
+    })
+  ).map((pluginId): ClaudeModPluginInput => ({
+    pluginId,
+    installPath: null,
+    notLoaded: true,
+  }));
+  if (!enabled) {
+    return keptOff.length === 0
+      ? undefined
+      : {
+          enabled: false,
+          claudeConfigDir: configDirectory,
+          authority: preferenceRead.authority,
+          admissions: [],
+          modsDisabled: false,
+          ambientPlugins: keptOff,
+        };
+  }
   if (preferenceRead.authority === 'unreadable') {
     host.logWarn(
       'Claude Mod preferences are unreadable; no admissions are active.',
@@ -174,18 +232,8 @@ export async function resolveClaudeModAdmissionContext(
     preferenceRead.authority === 'ok' &&
     preferenceRead.preferences.claudeModsDisabled;
 
-  // Claude scopes project and local settings and scoped installs to the Git
-  // root; read both the cwd and that root so a subdirectory launch misses none.
-  const gitRoot = findClaudeProjectGitRoot(options.cwd);
-  const projectPaths =
-    gitRoot && gitRoot !== path.resolve(options.cwd)
-      ? [options.cwd, gitRoot]
-      : [options.cwd];
   const allAmbientIds = new Set<string>();
-  // Every distinct install per id: a copy Claude may load that is not
-  // admitted at its own digest disables the id.
   const enabledInstalls = new Map<string, Set<string>>();
-  // Whether Claude's layered enabled plugins could be read for every path.
   let enabledPluginsRead = true;
   const autoLoadedIds = new Set<string>();
   for (const projectPath of projectPaths) {
@@ -197,7 +245,7 @@ export async function resolveClaudeModAdmissionContext(
     })) {
       allAmbientIds.add(pluginId);
     }
-    const enabledPlugins = host.readClaudeEnabledPlugins(
+    const enabledPlugins = await host.readClaudeEnabledPlugins(
       configDirectory,
       projectPath,
       settingSources,
@@ -210,7 +258,6 @@ export async function resolveClaudeModAdmissionContext(
       enabledInstalls.set(pluginId, paths);
     }
   }
-  // Skills-folder and claude.ai-synced plugins have no install record.
   for (const { pluginId, installPath } of listClaudeAutoLoadedPlugins({
     claudeConfigDir: configDirectory,
     projectPaths,
@@ -223,15 +270,29 @@ export async function resolveClaudeModAdmissionContext(
     paths.add(installPath);
     enabledInstalls.set(pluginId, paths);
   }
+  const entryHooksById = new Map(
+    await Promise.all(
+      Array.from(
+        enabledInstalls.keys(),
+        async (pluginId): Promise<[string, unknown]> => [
+          pluginId,
+          await readClaudeMarketplaceEntryHooks(configDirectory, pluginId),
+        ],
+      ),
+    ),
+  );
   const ambientPlugins: ClaudeModPluginInput[] = Array.from(allAmbientIds)
     .sort()
     .flatMap((pluginId): ClaudeModPluginInput[] => {
       const paths = Array.from(enabledInstalls.get(pluginId) ?? []).sort();
       if (paths.length > 0) {
-        return paths.map((installPath) => ({ pluginId, installPath }));
+        const entryHooks = entryHooksById.get(pluginId);
+        return paths.map((installPath) => ({
+          pluginId,
+          installPath,
+          ...(entryHooks !== undefined && { entryHooks }),
+        }));
       }
-      // Enabled in some settings file, but Claude's layering or install
-      // records leave it out; only an unreadable record is a skipped Mod.
       if (autoLoadedIds.has(pluginId)) return [{ pluginId, installPath: null }];
       return enabledPluginsRead
         ? [{ pluginId, installPath: null, notLoaded: true }]
@@ -243,7 +304,13 @@ export async function resolveClaudeModAdmissionContext(
     authority: preferenceRead.authority,
     admissions,
     modsDisabled,
-    ambientPlugins,
+    ambientPlugins: [
+      ...ambientPlugins.filter(
+        (plugin) =>
+          !keptOff.some(({ pluginId }) => pluginId === plugin.pluginId),
+      ),
+      ...keptOff,
+    ],
     ...(options.sessionId !== undefined
       ? {
           sessionMods: listClaudeSessionMods(
@@ -252,14 +319,12 @@ export async function resolveClaudeModAdmissionContext(
           ),
         }
       : {}),
-    // A resumed session reloads the Mods Claude wrote in it, consent or not.
     ...(modsDisabled || preferenceRead.authority === 'unreadable'
       ? { sessionModIds: listClaudeSessionModIds(configDirectory) }
       : {}),
   };
 }
 
-/** Prepare one fresh authority/flag decision for a single process launch. */
 export async function resolveClaudeModAdmissionLaunch(
   options: ResolveClaudeModAdmissionLaunchOptions,
 ): Promise<ClaudeModAdmissionLaunch | undefined> {
@@ -290,7 +355,6 @@ export async function resolveClaudeModAdmissionLaunch(
     const selected = selectedPlugins[index];
     if (!plugin || !selected) continue;
     const key = `${selected.pluginId}\0${selected.installPath ?? ''}`;
-    // The copy to launch; with a sourcePath, the check read the install.
     const launchPath = path.resolve(options.cwd, plugin.path);
     if (!stripKeys.has(key)) {
       finalPlugins.push({ type: 'local', path: launchPath });

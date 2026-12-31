@@ -1,4 +1,3 @@
-# Test-only. No network-logon fallback: both profiles must actually use Credential Manager.
 param([string]$Node, [string]$Addon, [string]$Child, [string]$Request, [string]$Root, [string]$Stage)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
@@ -46,7 +45,6 @@ function Read-ChildDiagnostic([string]$Path) {
 function Remove-StageEntry([string]$Path) {
   $attributes = [IO.File]::GetAttributes($Path)
   $directory = ($attributes -band [IO.FileAttributes]::Directory) -ne 0
-  # Windows PowerShell's recursive provider removal can traverse B-created junctions.
   if ($attributes -band [IO.FileAttributes]::ReparsePoint) {
     if ($directory) { [IO.Directory]::Delete($Path) }
     else { [IO.File]::Delete($Path) }
@@ -62,7 +60,6 @@ function Remove-StageEntry([string]$Path) {
 }
 $user = $env:CANOPY_CREDENTIAL_PROBE_USER
 $password = $env:CANOPY_CREDENTIAL_PROBE_PASSWORD
-# The local runner supplies a pre-existing profile-capable account through its probe inputs.
 if (!$user -and !$password -and !$env:CI) {
   $user = $env:CANOPY_PIPE_PROBE_USER
   $password = $env:CANOPY_PIPE_PROBE_PASSWORD
@@ -73,7 +70,6 @@ $sid = ([Security.Principal.NTAccount]::new($env:COMPUTERNAME,$user)).Translate(
 $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
 if ($sid -eq $me) { throw 'independent-profile-required' }
 Write-Stage 'identity:done'
-# Stage outside owner-only TEMP ancestors without widening any existing directory ACL.
 $acl = [Security.AccessControl.DirectorySecurity]::new()
 $acl.SetOwner($me)
 $acl.SetAccessRuleProtection($true,$false)
@@ -119,7 +115,6 @@ try {
   [IO.File]::WriteAllBytes((Join-Path $vault 'synthetic.db'),[byte[]]@(31))
   $sd = [IO.Directory]::GetAccessControl($vault)
   Assert-FileAcl $sd $private 'vault-acl-not-private'
-  # B needs writable TEMP without permission to replace the fixture inputs.
   $temporaryRoot = Join-Path $Root 'child-temp'
   $temporaryAcl = [Security.AccessControl.DirectorySecurity]::new()
   $temporaryAcl.SetOwner($me)
@@ -129,7 +124,6 @@ try {
   $temporaryAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'Modify','ContainerInherit,ObjectInherit','InheritOnly','Allow'))
   [ProfileCredentialChild]::CreateStage($temporaryRoot,$temporaryAcl.GetSecurityDescriptorBinaryForm())
   Assert-FileAcl ([IO.Directory]::GetAccessControl($temporaryRoot)) $temporaryAcl 'profile-temp-acl-not-private'
-  # B may write receipts, not replace fixture executables or the private vault's ancestor.
   $childDiagnostics = @((Join-Path $Root 'profile-child-ps.log'),(Join-Path $Root 'profile-child-node.log'))
   $hostDiagnostic = Join-Path $Root 'profile-child-host.log'
   $diagnostics = @($hostDiagnostic) + $childDiagnostics
@@ -143,7 +137,6 @@ try {
     [IO.File]::SetAccessControl($file,$fileAcl)
     Assert-FileAcl ([IO.File]::GetAccessControl($file)) $fileAcl 'profile-receipt-acl-not-private'
   }
-  # A opens the host log; B receives only its inherited handle, not path write access.
   [IO.File]::WriteAllText($hostDiagnostic,'')
   $hostAcl = [Security.AccessControl.FileSecurity]::new()
   $hostAcl.SetOwner($me)
@@ -160,12 +153,9 @@ try {
   Write-Stage 'mutex-check:done'
   $powershell = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
   $profileChild = Join-Path $Root 'credential-profile-child.ps1'
-  # Read under B's token, not A's. Never widen an ancestor ACL to make the probe pass.
-  # Indices: node, addon, JS child, request, PowerShell child, receipt, PowerShell diagnostic, Node diagnostic.
   $command = New-ProfileChildCommand $powershell $sid $Root
   Write-Stage ('child-command:file chars=' + $command.Length)
   [ProfileCredentialChild]::CheckInputs($user,$password,[string[]](@($Node,$Addon,$Child,$Request,$profileChild,$data.output) + $childDiagnostics))
-  # Reserve 5 s for termination and 5 s for cleanup inside execFile's unchanged 45 s budget.
   [ProfileCredentialChild]::Run($user,$password,$powershell,$command,$Root,$env:SystemRoot,[int][Math]::Max(0,35000 - $clock.ElapsedMilliseconds),30000,$temporaryRoot,$hostDiagnostic)
   Write-Stage 'receipt-copy:start'
   Copy-Item -LiteralPath $data.output -Destination $output

@@ -1,13 +1,5 @@
-/**
- * Cloud tasks this window opened before the web core created them, by the
- * store's scope key (CAN-6098). The sidebar opens a new task at once and
- * records each create attempt here; the web core backend serves the task
- * empty until it exists, and a send waits for it.
- */
 interface TaskCreation {
-  /** The newest attempt: pending, or rejected with why the task is missing. */
   attempt: Promise<unknown>;
-  /** Resolves once any attempt created the task. */
   readonly created: Promise<void>;
   readonly resolve: () => void;
 }
@@ -19,7 +11,6 @@ type Scope = { readonly projectId: string; readonly worktreeId: string };
 const keyOf = (scope: Scope): string =>
   `${scope.projectId}/${scope.worktreeId}`;
 
-/** Records a create attempt for a task this window opened (or retried). */
 export function trackTaskCreation(
   scope: Scope,
   attempt: Promise<unknown>,
@@ -45,21 +36,14 @@ export function trackTaskCreation(
   );
 }
 
-/** Whether the scope's task is one this window opened and is still creating. */
 export function isTaskBeingCreated(scope: Scope): boolean {
   return creations.has(keyOf(scope));
 }
 
-/** Resolves once the scope's task exists: at once for a task not tracked here. */
 export function taskCreated(scope: Scope): Promise<void> {
   return creations.get(keyOf(scope))?.created ?? Promise.resolve();
 }
 
-/**
- * Settles with the scope's newest create attempt: fulfilled once the task
- * exists (at once for a task not tracked here), rejected with why it doesn't.
- * A task the web core lists exists, whatever its attempt later says.
- */
 export function taskCreationSettled(scope: Scope): Promise<void> {
   const creation = creations.get(keyOf(scope));
   return creation === undefined
@@ -67,11 +51,6 @@ export function taskCreationSettled(scope: Scope): Promise<void> {
     : Promise.race([creation.created, creation.attempt.then(() => undefined)]);
 }
 
-/**
- * The task exists, as the web core's own listing shows, whatever became of
- * its create attempts: one may have landed without an answer. Whatever waits
- * on it goes ahead.
- */
 export function markTaskCreated(scope: Scope): void {
   const key = keyOf(scope);
   const creation = creations.get(key);
@@ -80,7 +59,6 @@ export function markTaskCreated(scope: Scope): void {
   creation.resolve();
 }
 
-/** Forgets every task in creation: the connection that would create it is gone. */
 export function clearTaskCreations(): void {
   creations.clear();
 }

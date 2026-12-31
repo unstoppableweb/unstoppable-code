@@ -22,17 +22,6 @@ import { isDaemonRoutableCaller } from '../canopy-runtime/daemon-routable-caller
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import type * as DaemonScriptRoute from './daemon-script-route';
 
-/**
- * Electron main's script run reads on the daemon (CAN-7663). The daemon reads
- * the same run logs and process table, so on a selected host it answers them
- * on main's script session for main's own windows. A daemon that is latched
- * or can't be reached, or a session that closes under the read, fails the
- * read closed as `unavailable`, and nothing is read in process (CAN-9913); a
- * reached refusal is the answer. Like the code-graph status reads, these send
- * no route telemetry event; each read is counted in the `route` work counters.
- */
-
-/** Which hosts read script runs from the daemon. macOS, Linux and Windows. */
 export const DAEMON_SCRIPT_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -51,11 +40,6 @@ export function scriptHostSelected(
   }
 }
 
-/**
- * Whether `scope` names this desktop's own worktree on its bundled worker:
- * no authority or this desktop's own, and no target or the bundled worker,
- * which both script workers treat alike (CAN-9913).
- */
 export function selectsScriptRuns(
   platforms: Readonly<Record<PlatformOperatingSystem, boolean>>,
   scope: WorkerScriptScope,
@@ -71,11 +55,6 @@ export function selectsScriptRuns(
   );
 }
 
-/**
- * `params` as the daemon takes them: this desktop's own authority dropped,
- * since the daemon serves the worktree under its own (CAN-9913). The target
- * is kept for the daemon to check.
- */
 export function forDaemonScriptScope<T extends { scope: WorkerScriptScope }>(
   params: T,
 ): T {
@@ -102,11 +81,6 @@ export function scriptRouteError(error: unknown): unknown {
 
 type ReadOutcome = Parameters<typeof recordScriptReadRoute>[1];
 
-/**
- * Run and definition reads use the same session and outage contract. Only
- * the IPC marker carries a presentation code. The protocol declares neither
- * code. A session loss can happen after the daemon has begun reading.
- */
 export async function readFromDaemon<T>(
   selected: boolean,
   read: (session: ElectronDaemonClient) => Promise<T>,

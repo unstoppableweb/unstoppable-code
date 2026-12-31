@@ -43,7 +43,15 @@ import {
 import { DiscoveryError } from '../project-discovery/errors';
 import { publishSidebarItemGroupsChangedElsewhere } from '../lib/sidebar-item-groups';
 import { onDaemonShared } from './electron-daemon-worktree-access';
+import { DaemonWriteLeaseRefusal } from './daemon-write-lease';
 import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
+
+function workEntryWriteRefused(error: unknown): boolean {
+  return (
+    error instanceof DaemonWriteLeaseRefusal ||
+    (error instanceof CanopyOperationError && isDefiniteRefusal(error.payload))
+  );
+}
 
 function unsupportedWorkEntryChange(): CanopyOperationError {
   return new CanopyOperationError({
@@ -108,8 +116,6 @@ export async function createWorkEntryOnDaemon(
   };
 }
 
-/** Check support before retiring views or wiping chats. Send at the row
- * commit, inside the existing archive lock and cleanup holds. */
 export async function prepareWorkEntryRemovalOnDaemon(
   workspaceId: string,
   entryId: string,
@@ -153,12 +159,9 @@ export async function prepareWorkEntryRemovalOnDaemon(
       );
       CoreWorkEntryDeleteResultSchema.parse(answer.result);
     } catch (error) {
-      // If the answer was lost after installation, settle the queue and
-      // browser retirement as committed. A missing registry proves nothing.
       if (
         !sent ||
-        (error instanceof CanopyOperationError &&
-          isDefiniteRefusal(error.payload)) ||
+        workEntryWriteRefused(error) ||
         !(await probeWorkEntryRegistryInstalled(workspaceId)) ||
         (await readWorkEntryRegistryRowState(workspaceId, entryId)) !== 'absent'
       )
@@ -169,21 +172,17 @@ export async function prepareWorkEntryRemovalOnDaemon(
   };
 }
 
-/** A lost answer's resends, the nth after n * `ms` (past 30 s). */
 export const WORK_ENTRY_REORDER_SETTLE = { attempts: 10, ms: 600 };
 
-// One reorder of a workspace on the wire at a time, in the window's order.
 const inFlight = new Map<string, Promise<unknown>>();
 
-// A local window's reorder on core-daemon (CAN-9912 L6 W5); `null`: stays
-// in process. Once sent, a reorder never runs in process.
 export async function reorderWorkEntriesOnDaemon(
   workspaceId: string,
   entryIds: readonly string[],
 ): Promise<CoreWorkEntryReorderResult | null> {
   let sent = false;
-  let refused = false; // refused before deciding: never resent
-  let decided = false; // any final daemon answer: resent no more
+  let refused = false;
+  let decided = false;
   let expectedRevision = '';
   const key = randomUUID();
   const signal = (): void => {
@@ -218,12 +217,9 @@ export async function reorderWorkEntriesOnDaemon(
     );
     const result =
       answer && CoreWorkEntryReorderResultSchema.parse(answer.result);
-    if (result?.written) signal(); // only once the daemon wrote
+    if (result?.written) signal();
     return result;
   };
-  // A lost answer may still commit. Its key's replay answers the resend with
-  // `requestInProgress`, then the first outcome; a restarted daemon has no
-  // first to wait for. Then, on a final answer, or out of resends, refresh.
   const settle = async (): Promise<void> => {
     const { attempts, ms } = WORK_ENTRY_REORDER_SETTLE;
     for (let n = 1; !decided && n <= attempts; n += 1) {
@@ -247,15 +243,8 @@ export async function reorderWorkEntriesOnDaemon(
   return send;
 }
 
-/** How long a list waits on core-daemon before main reads the file itself. */
 export const WORK_ENTRY_LIST_DEADLINE = { ms: 2_000 };
 
-/**
- * A local window's registry rows and revision from core-daemon (CAN-9912 L6
- * W5), or `null` to read in process. A daemon that is unreachable, doesn't
- * offer the read, refuses it or misses the deadline leaves main's own read of
- * the same file; this read writes nothing.
- */
 export async function listWorkEntryRowsOnDaemon(
   workspaceId: string,
 ): Promise<CoreWorkEntryListResult | null> {
@@ -265,7 +254,6 @@ export async function listWorkEntryRowsOnDaemon(
     )
       return null;
     const { ms } = WORK_ENTRY_LIST_DEADLINE;
-    // The same budget bounds main's wait and the daemon's dispatch.
     const deadlineAt = new Date(Date.now() + ms).toISOString();
     const deadline = AbortSignal.timeout(ms);
     const expired = new Promise<null>((resolve) => {
@@ -277,7 +265,7 @@ export async function listWorkEntryRowsOnDaemon(
         { workspaceId },
         { signal: deadline, metadata: { deadlineAt } },
       ),
-    ).catch(() => null); // main still holds the same registry
+    ).catch(() => null);
     const answer = await Promise.race([read, expired]);
     return answer && CoreWorkEntryListResultSchema.parse(answer);
   } catch {
@@ -285,13 +273,11 @@ export async function listWorkEntryRowsOnDaemon(
   }
 }
 
-/** Poll past the update deadline and the 30 s registry lock wait after a lost reply. */
 export const WORK_ENTRY_UPDATE_SETTLE = {
   deadlineMs: 10_000,
   pollsMs: [1_000, 2_000, 5_000, 10_000, 20_000, 30_000, 45_000],
 };
 
-/** A local edit is sent once. A lost reply can still mean the edit landed. */
 export async function updateWorkEntryOnDaemon(
   params: CoreWorkEntryUpdateParams,
 ): Promise<void> {
@@ -299,25 +285,19 @@ export async function updateWorkEntryOnDaemon(
   const signal = (): void => {
     publishSidebarItemGroupsChangedElsewhere(workspaceId);
     notifyWorkEntryListChanged(workspaceId);
-    // The renderer reloads the workspace's rows on this event; it skipped
-    // its own reload when the IPC call rejected. Local windows only.
     for (const window of BrowserWindow.getAllWindows())
       try {
         if (!window.isDestroyed() && !isRemoteBridgeSender(window.webContents))
           window.webContents.send(IPC_CHANNELS.standaloneChatMetaUpdated, {
             projectId: workspaceId,
           });
-      } catch {
-        // A renderer going away misses one refresh; the others still get it.
-      }
+      } catch {}
   };
   let sent = false;
   try {
     const answer = await workEntryLifecycleRoute().send(
       { operation: 'core.workEntry.update', workspaceId },
       (client) => {
-        // A pin-only daemon refuses a title or status as `never`; ask for
-        // revision 2 first so an older daemon reports missing support.
         if (params.title !== undefined || params.status !== undefined)
           requireLifecycleRevision(
             client.manifest.schemaRevisions?.get('core.workEntry.update'),
@@ -336,18 +316,13 @@ export async function updateWorkEntryOnDaemon(
       },
       randomUUID(),
     );
-    // Keep the settings route's pre-send outage and lost-reply semantics,
-    // but never rerun an unadvertised edit in Electron.
     if (!answer) throw unsupportedWorkEntryChange();
     const result = CoreWorkEntryUpdateResultSchema.parse(answer.result);
     if (result.updated) publishSidebarItemGroupsChangedElsewhere(workspaceId);
   } catch (error) {
-    const refused =
-      error instanceof CanopyOperationError && isDefiniteRefusal(error.payload);
-    if (sent && !refused) {
+    if (sent && !workEntryWriteRefused(error)) {
       signal();
       void (async (): Promise<void> => {
-        // The rows, not the revision: a rename can leave the order unchanged.
         const read = (): Promise<string | null> =>
           readWorkEntriesFileStrict(workspaceId).then(
             (file) => JSON.stringify(file.entries),

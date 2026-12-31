@@ -13,6 +13,7 @@ import type {
   McpServerDefinitionData,
 } from '@canopy/protocol/mcp-servers';
 import { untilAborted } from './abort';
+import { resolveMcpGoogleOAuthClientSecret } from './google-client-secret';
 import {
   McpOAuthRefreshUnavailable,
   McpOAuthTokenEndpointError,
@@ -23,9 +24,9 @@ import type {
 } from './token-authority';
 import { MCP_OAUTH_MISSING_REVISION } from './token-document';
 
-/** Every OAuth request's own deadline, as main's `OAUTH_HTTP_TIMEOUT_MS`. */
+export { resolveMcpGoogleOAuthClientSecret } from './google-client-secret';
+
 export const MCP_OAUTH_HTTP_TIMEOUT_MS = 30_000;
-/** How long a transient refresh failure holds off the next try of the same record revision. */
 export const MCP_OAUTH_REFRESH_RETRY_MS = 30_000;
 
 export interface McpOAuthPinnedAddress {
@@ -33,13 +34,7 @@ export interface McpOAuthPinnedAddress {
   readonly family: 4 | 6;
 }
 
-/**
- * The network a token request uses, injected so this module makes no call of
- * its own and the host keeps its egress policy (local-only build, E2E
- * fixtures, the egress host note). Slice 2 composes the daemon's.
- */
 export interface McpOAuthTokenTransport {
-  /** A plain POST, for a token URL the user configured (it may be on a private network). */
   post(
     url: URL,
     init: {
@@ -49,7 +44,6 @@ export interface McpOAuthTokenTransport {
       signal?: AbortSignal;
     },
   ): Promise<Response>;
-  /** A POST pinned to already validated addresses, for a discovered public token URL. */
   postPinned(
     url: URL,
     addresses: readonly McpOAuthPinnedAddress[],
@@ -57,16 +51,12 @@ export interface McpOAuthTokenTransport {
     body: string,
     signal: AbortSignal,
   ): Promise<Response>;
-  /** Resolves a host to public addresses only, or throws. */
   resolvePublicAddresses(
     url: URL,
     label: string,
   ): Promise<readonly McpOAuthPinnedAddress[]>;
-  /** Called before every request with the URL it goes to. */
-  noteEgressHost?(url: URL): void;
 }
 
-/** Where a failed token request came from, for the host's error report. */
 export type McpOAuthTokenFailureSource =
   | 'mcp.oauth.exchange'
   | 'mcp.oauth.refresh';
@@ -107,18 +97,6 @@ async function postToPublicTokenUrl(
   );
 }
 
-/**
- * Sends one token request, unchanged from main's `requestToken`: a
- * discovered public endpoint goes through the pinned transport with the
- * caller's signal or a 30 s timeout; a configured endpoint uses a plain POST
- * with only the caller's signal. Any error status throws
- * `McpOAuthTokenEndpointError`; a success that is not a token response
- * throws the parser's error.
- *
- * `abortAddressLookup` (the sign-in exchange) also bounds the public-address
- * lookup by the signal and sends nothing once it has fired. Refresh leaves
- * it off, keeping main's unbounded lookup.
- */
 export async function requestMcpOAuthToken(
   transport: McpOAuthTokenTransport,
   oauth: TokenRequestConfig,
@@ -136,7 +114,6 @@ export async function requestMcpOAuthToken(
     Accept: 'application/json',
     ...client.headers,
   };
-  transport.noteEgressHost?.(tokenUrl);
   const response = oauth.tokenUrlRequiresPublicAddress
     ? await postToPublicTokenUrl(
         transport,
@@ -164,9 +141,7 @@ export async function requestMcpOAuthToken(
         typeof payload.error === 'string'
       )
         code = payload.error;
-    } catch {
-      /* Non-JSON error responses are transient unless proven otherwise. */
-    }
+    } catch {}
     throw new McpOAuthTokenEndpointError(response.status, code);
   }
 
@@ -174,49 +149,12 @@ export async function requestMcpOAuthToken(
   return parseTokenResponse(payload);
 }
 
-/** Protected-resource origins whose Google flow uses the brand's own desktop client. */
-const FIRST_PARTY_GOOGLE_OAUTH_RESOURCE_ORIGINS: ReadonlySet<string> = new Set([
-  'https://code.unstoppabledomains.com',
-  'https://code.ud-staging.com',
-  'https://app.unstoppable.ai',
-]);
-/** The only token endpoint the bundled Google secret may ever be sent to. */
-const GOOGLE_TOKEN_ORIGIN = 'https://oauth2.googleapis.com';
-
 function firstNonEmptyString(
   ...values: Array<string | undefined>
 ): string | undefined {
   return values.find((value) => value !== undefined && value.trim().length > 0);
 }
 
-/**
- * Main's `resolveGoogleOAuthClientSecret`: a configured secret wins; the
- * bundled one goes only to Google's token endpoint for a first-party resource.
- */
-export function resolveMcpGoogleOAuthClientSecret(
-  configuredSecret: string | undefined,
-  resourceUrl: string | undefined,
-  tokenUrl: string | undefined,
-  bundledSecret: () => string | undefined,
-): string | undefined {
-  const configured = firstNonEmptyString(configuredSecret);
-  if (configured) return configured;
-  if (!resourceUrl || !tokenUrl) return undefined;
-  let resourceOrigin: string;
-  let tokenOrigin: string;
-  try {
-    resourceOrigin = new URL(resourceUrl).origin;
-    tokenOrigin = new URL(tokenUrl).origin;
-  } catch {
-    return undefined;
-  }
-  if (!FIRST_PARTY_GOOGLE_OAUTH_RESOURCE_ORIGINS.has(resourceOrigin))
-    return undefined;
-  if (tokenOrigin !== GOOGLE_TOKEN_ORIGIN) return undefined;
-  return bundledSecret();
-}
-
-/** A resolved access token, or null with the revision it was judged at. */
 export interface McpOAuthAccessTokenSnapshot {
   readonly accessToken: string | null;
   readonly revision: string;
@@ -227,13 +165,7 @@ export interface McpOAuthAccessTokenSnapshot {
 export interface McpOAuthTokenClientOptions {
   readonly authority: McpOAuthTokenAuthority;
   readonly transport: McpOAuthTokenTransport;
-  /**
-   * The bundled Google desktop client secret. Slice 2 defines
-   * `__CANOPY_GOOGLE_OAUTH_CLIENT_SECRET__` in the daemon build; until then
-   * nothing supplies it.
-   */
   readonly bundledGoogleClientSecret?: () => string | undefined;
-  /** Reports a failed token request; never sees a token. */
   readonly reportFailure?: (
     error: unknown,
     source: McpOAuthTokenFailureSource,
@@ -245,15 +177,6 @@ function canonicalUpstreamUrl(definition: McpServerDefinitionData): string {
   return buildCanonicalResourceUrl(definition.url ?? '');
 }
 
-/**
- * The daemon's refresh client (CAN-10239 slice 1, inert): main's
- * `getValidMcpAccessToken` over the token authority, unchanged. The daemon
- * alone refreshes and rotates: concurrent callers share one resolution per
- * config and upstream; a terminal refresh failure (4xx invalid_grant,
- * invalid_client or unauthorized_client) records `lastError`; anything else
- * writes nothing, holds off the same record revision for 30 s and throws
- * `McpOAuthRefreshUnavailable`.
- */
 export class McpOAuthTokenClient {
   private readonly authority: McpOAuthTokenAuthority;
   private readonly transport: McpOAuthTokenTransport;
@@ -281,7 +204,6 @@ export class McpOAuthTokenClient {
     this.now = options.now ?? ((): number => Date.now());
   }
 
-  /** Main's `getValidMcpAccessToken`. Caller cancellation leaves the shared resolution running. */
   async getValidAccessToken(
     definition: McpServerDefinitionData,
     config: McpServerConfigData,
@@ -303,7 +225,6 @@ export class McpOAuthTokenClient {
     return token.accessToken;
   }
 
-  /** Main's `usableSnapshot`: a stored token this caller may use without a refresh. */
   usableSnapshot(
     current: McpOAuthStoredToken | null,
     definition: McpServerDefinitionData,
@@ -337,9 +258,7 @@ export class McpOAuthTokenClient {
         })
       )
         return MCP_OAUTH_MISSING_REVISION;
-    } catch {
-      // The caller still treats the token as unusable for this request.
-    }
+    } catch {}
     return revision;
   }
 
@@ -456,8 +375,6 @@ export class McpOAuthTokenClient {
           tokenUrl,
           clientId,
           clientSecret,
-          // Refresh authenticates the way sign-in chose; a token stored before
-          // that choice was recorded keeps the form body.
           tokenEndpointAuthMethod: clientSecret
             ? (token.tokenEndpointAuthMethod ?? 'client_secret_post')
             : 'none',
@@ -486,7 +403,6 @@ export class McpOAuthTokenClient {
           ? ((await this.adoptCurrentUsable(definition, config)) ?? unavailable)
           : { accessToken: null, revision };
       }
-      // Network failures, rate limits and server outages do not revoke a grant.
       this.retryAfter.set(retryKey, {
         revision: token.revision,
         at: this.now() + MCP_OAUTH_REFRESH_RETRY_MS,
@@ -518,8 +434,6 @@ export class McpOAuthTokenClient {
       },
     );
     if (revision !== undefined) {
-      // The renewal window decides when to refresh a cached token, not whether
-      // the provider's freshly issued token can serve the requesting caller.
       const { accessToken, expiresAt } = refreshed;
       return {
         accessToken:

@@ -16,7 +16,6 @@ import {
   type MultiRepoGuidanceHeadings,
 } from './instruction-files';
 
-/** Read a target's instructions; a missing file is empty, other failures throw. */
 export async function readInstructionTarget(
   target: Pick<InstructionFileTarget, 'filePath'>,
   files: { readText(path: string): Promise<string> },
@@ -24,15 +23,12 @@ export async function readInstructionTarget(
   try {
     return await files.readText(target.filePath);
   } catch (error) {
-    // Only "no file yet" is empty. Any other failure must propagate so an
-    // unreadable file is never shown, and then saved back, as empty.
     if (error instanceof Error && instructionFileErrorCode(error) === 'ENOENT')
       return '';
     throw error;
   }
 }
 
-/** Write a target's instructions, creating its folder and keeping its mirror. */
 export async function writeInstructionTarget(
   target: Pick<InstructionFileTarget, 'filePath' | 'mirrorPath'>,
   content: string,
@@ -48,10 +44,6 @@ export async function writeInstructionTarget(
   await files.writeTarget(target, content);
 }
 
-/**
- * Host port for `core.workspace.instructions.*`. The host resolves the
- * instruction location from trusted workspace state and owns the writes.
- */
 export interface CoreWorkspaceInstructionsHost {
   read(workspaceId: string): Promise<string>;
   write(
@@ -59,7 +51,6 @@ export interface CoreWorkspaceInstructionsHost {
     content: string,
     caller: CanopyCallerDescriptor,
   ): Promise<void>;
-  /** Whether a host error rejected the workspace ID before any effect. */
   isInvalidWorkspaceId(error: unknown): boolean;
 }
 
@@ -78,8 +69,6 @@ export interface CoreWorkspaceInstructionsHandlers {
   };
 }
 
-// The original error stays the runtime cause so in-process projections can
-// rethrow it with its exact message.
 function typedError(
   error: unknown,
   host: CoreWorkspaceInstructionsHost,
@@ -128,7 +117,6 @@ export function createCoreWorkspaceInstructionsHandlers(
         { workspaceId, content, revision },
         context,
       ): Promise<CoreWorkspaceInstructionsUpdateResult> => {
-        // The web core's warnings revision (CAN-6093); desktop advertises none.
         if (revision !== undefined)
           throw new CanopyOperationError({
             kind: 'capability_unavailable',
@@ -150,19 +138,11 @@ export function createCoreWorkspaceInstructionsHandlers(
   };
 }
 
-/*
- * Create and regenerate are library functions, not wire operations: the
- * W5-owned flows (CAN-3806, CAN-3819) call them in process, between their own
- * boundary steps, so no repository lock spans them.
- */
-
 export interface InstructionScaffoldPort {
   writeClaudeMd(content: string): Promise<void>;
-  /** The caller's own AGENTS.md alias variant; their platform rules differ. */
   ensureAgentsMdAlias(): Promise<void>;
 }
 
-/** Write a new workspace's default `CLAUDE.md`, then its alias when requested. */
 export async function scaffoldWorkspaceInstructions(
   input: { readonly content: string; readonly agentsMdAlias: boolean },
   port: InstructionScaffoldPort,
@@ -176,13 +156,6 @@ export interface InstructionTargetPort {
   write(target: InstructionFileTarget, content: string): Promise<void>;
 }
 
-/**
- * Regenerate a converted project's instructions: `replace` writes the
- * default, `update` replaces only the generated guidance block, `keep` leaves
- * existing instructions alone, and a project with no instructions gets the
- * default in every mode. `target` is absent for `unchanged` and for
- * unsupported layouts, which are never written.
- */
 export async function regenerateProjectInstructions(
   input: {
     readonly target: InstructionFileTarget | undefined;
@@ -206,7 +179,6 @@ export async function regenerateProjectInstructions(
   );
 }
 
-/** Apply edited instructions from a source change; equal content is skipped. */
 export async function applyProjectInstructionsChange(
   target: InstructionFileTarget | undefined,
   content: string,
@@ -228,12 +200,6 @@ export interface WorkspaceRootInstructionsPort {
   ): Promise<void>;
 }
 
-/**
- * Keep or restore a workspace root's instructions. Existing project-owned
- * files are never replaced; an existing `CLAUDE.md` gains an `AGENTS.md`
- * alias only when none exists, and a restore adds one only for a restored
- * `CLAUDE.md` into a target with no alias of its own.
- */
 export async function restoreWorkspaceRootInstructions(
   input: {
     readonly targetDir: string;

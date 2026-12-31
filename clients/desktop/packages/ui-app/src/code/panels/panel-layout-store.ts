@@ -1,57 +1,5 @@
 'use client';
 
-/**
- * Shared panel-layout store — the single imperative op API for the VS
- * Code-style panel system (Phase 2), hosted in `@canopy/ui-app` so desktop
- * and web surfaces drive the same layout-state core.
- *
- * Every caller — the panel UI (`PanelGridHost` + chrome), the command
- * palette, keyboard shortcuts, App Advisor actions, and the
- * `__canopyPanelTestApi` e2e hook — dispatches panel operations through the
- * actions on this store. Nothing else mutates the grid
- * (doc 12 §1: one imperative API, four callers).
- *
- * Core model decisions:
- *
- * - **A group is the grid leaf.** Each grid leaf is one {@link PanelLeafView}
- *   whose id IS the `groupId`. A group holds ordered tabs (panels); tabs are
- *   store metadata, never grid nodes. Splitting creates a new group (new
- *   leaf); moving a panel between groups edits tab arrays (plus creates or
- *   removes leaves for edge drops); the grid only changes when groups are
- *   created, destroyed, or moved.
- * - **The store owns the Grid instance** (model-only; leaf elements are
- *   created via `createPanelLeafElement`). The display layer receives a
- *   {@link PanelGridController} and never mutates the grid.
- * - **State is keyed per worktree** by `${projectId}/${worktreeId}` (the same
- *   convention as `chatStore`'s `worktreeChats` keys —
- *   {@link makeWorktreePanelKey}).
- * - **View-models are derived eagerly.** Every mutation commits a fresh
- *   {@link PanelLayoutViewModel} snapshot (a plain serializable object) into
- *   state so components subscribe to it and never touch the Grid. `revision`
- *   increments on every topology mutation (add/remove/move/maximize/restore/
- *   rebuild); the grid's identity only changes on wholesale rebuild
- *   (restore/deserialize).
- * - **Panels are per-entity units.** A tab descriptor may carry an
- *   `instance` binding tying it to one concrete entity (chat tab, file tab,
- *   activity section); {@link getPanelInstanceKey} derives the identity key
- *   and the store enforces that no two tabs across a worktree's layout
- *   FAMILY (main layout + every `#aux:` layout) share an instance key —
- *   `addTab` and `adoptLayoutTabs` skip duplicates; `movePanel`/
- *   `movePanelToRootEdge`/`extractGroupToLayout` are exempt because they
- *   relocate the one existing instance.
- * - **Split without a seed creates an EMPTY group.** Since panels are
- *   per-entity, cloning the active tab would duplicate an entity binding;
- *   an unseeded split therefore creates an empty group (`tabs: []`,
- *   `activePanelId: null` — empty groups already render the add-tab
- *   affordance). An explicit {@link SplitGroupSeed} still seeds one fresh
- *   tab deterministically (default-layout builder).
- * - **MRU focus.** `mruGroupIds` (most recent first) is updated on
- *   focus/split/close; closing the active group focuses the most-recently-
- *   active surviving group (doc 04 pattern).
- * - **No persistence yet** (Phase 5) — `serializeLayout`/`restoreLayout` are
- *   the seams and round-trip through the `@canopy/protocol` schema now.
- */
-
 import { create } from 'zustand';
 import {
   buildCollapseSnapshotFromGrid,
@@ -88,7 +36,6 @@ import {
   type PanelRootDropEdge,
   type PanelSplitDirection,
   type PanelTabModel,
-  animatePanelLayoutChange,
 } from '@canopy/ui-shared/panels';
 import {
   clampPanelTitle,
@@ -111,111 +58,51 @@ import {
   type SerializedPoppedPanelWindow,
 } from '@canopy/protocol';
 
-// Pre-migration raw plan sanitization lives in the protocol package so the
-// main-process default-layout loader and the renderer share it.
 export { sanitizeRawPlanPanelBindings } from '@canopy/protocol';
 
-// ---------------------------------------------------------------------------
-// Public types
-// ---------------------------------------------------------------------------
-
-/** One tab (panel instance) stored as group metadata — never a grid node. */
 export interface PanelTabDescriptor {
   readonly panelId: string;
-  /** Closed protocol union: the desktop app binds tab kinds at this layer. */
   readonly kind: PanelKind;
-  /** Optional instance title; display falls back to the registry default. */
   readonly title?: string;
-  /**
-   * Optional per-instance entity binding (chat → `{ chatTabId }`,
-   * file-diff → `{ fileTabId, filePath }`, activity-card → `{ sectionId }`;
-   * singleton kinds carry none). Persisted through
-   * `ISerializedPanelEntry.instance` and enforced unique per worktree
-   * layout family via {@link getPanelInstanceKey}.
-   */
   readonly instance?: Readonly<Record<string, string>>;
-  /**
-   * Whether this tab is pinned. Persisted through
-   * `ISerializedPanelEntry.pinned`. Ordering invariant: within a group,
-   * pinned tabs sort before unpinned tabs, preserving relative order within
-   * each partition (see {@link partitionTabsByPinned}). Every tab-order
-   * mutation keeps this prefix invariant intact.
-   */
   readonly pinned?: boolean;
+  readonly contentId?: string;
 }
 
 export interface AdoptLayoutTabsOptions {
-  /** Prefer returning tabs to this existing group. */
   readonly preferredGroupId?: string;
-  /** Recreate the preferred group beside this group when it no longer exists. */
   readonly fallbackAnchorGroupId?: string;
-  /** Position of the recreated group relative to its anchor. */
   readonly fallbackDirection?: PanelSplitDirection;
-  /** Original size of the recreated group on the split axis. */
   readonly fallbackSize?: number;
 }
 
-/** Per-group tab state (the leaf's store-side metadata). */
 export interface PanelGroupState {
-  /** Return to this chat when moving the active document out of this group. */
   readonly lastChatPanelId?: string;
   readonly tabs: readonly PanelTabDescriptor[];
   readonly activePanelId: string | null;
-  /** Present iff this group is collapsed (edge + pre-collapse size). */
   readonly collapsed?: PanelCollapsedState;
-  /** A visible bar from a saved Advanced layout stays until the group expands. */
-  readonly keepCollapsedBar?: boolean;
 }
 
-/**
- * Explicit seed for the group created by a split. When provided, the new
- * group receives a single fresh tab of `kind` instead of the default
- * empty-group behavior, with optionally stable group/panel ids. Used by the
- * default-layout builder to create the nested chat/terminal arrangement
- * deterministically.
- */
 export interface SplitGroupSeed {
   readonly kind: PanelKind;
-  /** Stable group id; generated when omitted. */
   readonly groupId?: string;
-  /** Stable seed panel id; generated when omitted. */
   readonly panelId?: string;
-  /** Optional instance title for the seeded tab. */
   readonly title?: string;
-  /** Optional per-instance entity binding for the seeded tab. */
   readonly instance?: Readonly<Record<string, string>>;
 }
 
-/** One group seed of a {@link DefaultLayoutDescriptor}. */
 export interface DefaultLayoutGroupSeed {
-  /**
-   * Kind of the group's single seeded tab. Omitted → the group is created
-   * EMPTY (`tabs: []`, `activePanelId: null`); used by the default layout
-   * when the chat store has not hydrated yet, so the sync bridge can
-   * materialize instance-bound tabs into the group later.
-   */
   readonly kind?: PanelKind;
-  /** Stable group id; generated when omitted. */
   readonly groupId?: string;
-  /** Stable seed panel id; generated when omitted. */
   readonly panelId?: string;
-  /** Optional instance title for the seeded tab. */
   readonly title?: string;
-  /** Optional per-instance entity binding for the seeded tab. */
   readonly instance?: Readonly<Record<string, string>>;
-  /** Proportional size along the descriptor orientation. */
   readonly size?: number;
 }
 
-/**
- * Minimal declarative default layout: one row (`'horizontal'`, groups laid
- * out left→right) or one column (`'vertical'`, top→bottom) of single-tab
- * groups. Nested defaults can be produced later by splitting.
- */
 export interface DefaultLayoutDescriptor {
   readonly orientation: 'horizontal' | 'vertical';
   readonly groups: readonly DefaultLayoutGroupSeed[];
-  /** Initial container size; the host re-layouts with the real size. */
   readonly containerSize?: { readonly width: number; readonly height: number };
 }
 
@@ -223,46 +110,26 @@ import type { PanelGridController } from '@canopy/ui-shared/components/panels';
 
 export type { PanelGridController } from '@canopy/ui-shared/components/panels';
 
-/** The full per-worktree layout record held in store state. */
 export interface WorktreePanelLayout {
-  /** Mutable engine instance, held by reference. Rebuilt only on restore. */
   readonly grid: SerializableGrid<PanelLeafView>;
-  /** groupId → live leaf view (mutated in place across commits). */
   readonly leafViews: Map<string, PanelLeafView>;
-  /** groupId → tab metadata (immutably updated). */
   readonly groups: Record<string, PanelGroupState>;
   readonly activeGroupId: string | null;
-  /** Most-recently-active group ids, most recent first. */
   readonly mruGroupIds: readonly string[];
   readonly maximizedGroupId: string | null;
   readonly revision: number;
-  /** Eagerly derived render projection — subscribe to this, not the grid. */
   readonly viewModel: PanelLayoutViewModel;
   readonly controller: PanelGridController;
 }
 
 export interface PanelLayoutState {
   layouts: Record<string, WorktreePanelLayout>;
-  /**
-   * Monotonic signal for size-only grid mutations. These operations mutate the
-   * Grid in place and intentionally do not rebuild the render view-model, but
-   * persistence still needs a store-visible dirty signal.
-   */
   layoutSizeRevisions: Record<string, number>;
 
-  /** Builds the layout for a worktree. No-op when one already exists. */
   initializeLayout(
     worktreeKey: string,
     descriptor: DefaultLayoutDescriptor,
   ): void;
-  /**
-   * Splits a group; returns the new group's id (focused), or `null`. By
-   * default the new group is EMPTY (`tabs: []`, `activePanelId: null` —
-   * panels are per-entity units, so cloning the active tab would duplicate
-   * an entity binding); pass `seed` to seed it with a fresh tab of an
-   * explicit kind (and optionally stable ids / an instance binding) instead.
-   * `activate: false` preserves focus, MRU and maximized/collapsed presentation.
-   */
   splitGroup(
     worktreeKey: string,
     groupId: string,
@@ -270,16 +137,6 @@ export interface PanelLayoutState {
     seed?: SplitGroupSeed,
     options?: { readonly activate?: boolean },
   ): string | null;
-  /**
-   * Appends a fresh tab of `kind` to an existing group, activates it, and
-   * focuses the group. Returns the new tab's panel id, or `null` when the
-   * layout/group is unknown, a seeded `opts.panelId` already exists anywhere
-   * in the worktree's layout family, the tab violates its kind's instance
-   * contract, or a tab with the same instance key ({@link getPanelInstanceKey})
-   * is already open anywhere in the family.
-   * Pure tab-metadata mutation: no topology change, so `revision` (and the
-   * controller) stay put while the view-model updates.
-   */
   addTab(
     worktreeKey: string,
     groupId: string,
@@ -288,70 +145,35 @@ export interface PanelLayoutState {
       readonly panelId?: string;
       readonly title?: string;
       readonly instance?: Readonly<Record<string, string>>;
-      /** Explicit + request only. Restoring a saved layout never inserts a column. */
       readonly openFirstChatPanel?: boolean;
-      /** Set to `false` to add without selecting, focusing, or revealing. */
       readonly activate?: boolean;
     },
   ): string | null;
-  /**
-   * Updates one tab's instance title (display + persistence metadata). The
-   * panel is looked up across the worktree's layout family. No-op when the
-   * layout/panel is unknown or the title is unchanged.
-   */
   updateTabInstanceTitle(
     worktreeKey: string,
     panelId: string,
     title: string,
   ): void;
-  /**
-   * Closes a group and its tabs. Returns false when the mutation is rejected.
-   * Tabs the host's {@link PanelTabCloseGuard} protects stay open: the other
-   * tabs close, the group remains, and the call returns false.
-   */
   closeGroup(worktreeKey: string, groupId: string): boolean;
-  /**
-   * Selects a tab within its group and focuses that group. Pass
-   * `{ focus: false }` to activate the tab WITHOUT making its group the
-   * layout's active group (used by the chat ⇄ panel sync bridge's hydration
-   * sweep, which must not clobber a restored active group).
-   */
   selectTab(
     worktreeKey: string,
     groupId: string,
     panelId: string,
     options?: { focus?: boolean },
   ): void;
-  /**
-   * Reorders a tab within its group. `toIndex` is the tab's final index in
-   * the group's tab array (i.e. after removal from its current position),
-   * clamped to the valid range. Pure tab-metadata mutation like `addTab`:
-   * no topology change, so `revision` (and the controller) stay put while
-   * the view-model updates. Also focuses the group (a drop is interaction).
-   */
   reorderTab(
     worktreeKey: string,
     groupId: string,
     panelId: string,
     toIndex: number,
   ): void;
-  /**
-   * Replaces one tab descriptor in place without changing group topology,
-   * ordering, pinning, collapse, maximize, or focus state. The replacement
-   * panel id and instance key must remain unique within the layout family.
-   */
   replaceTab(
     worktreeKey: string,
     groupId: string,
     panelId: string,
     replacement: PanelTabDescriptor,
+    options?: { readonly keepContent?: boolean },
   ): boolean;
-  /**
-   * Closes one tab, optionally keeping its empty group for a pending bind.
-   * With `keepMaximize`, closing a group hidden behind another group's
-   * maximize keeps that maximize in the same commit (removing a grid view
-   * ends it).
-   */
   closeTab(
     worktreeKey: string,
     groupId: string,
@@ -361,48 +183,19 @@ export interface PanelLayoutState {
       readonly keepMaximize?: boolean;
     },
   ): void;
-  /**
-   * Closes a batch of tabs within one group (reusing {@link closeTab}
-   * semantics: closing every tab of a group removes it, except the last
-   * remaining group, which is left empty). Ids not present in the group are
-   * skipped; an empty/all-skipped batch is a no-op. Removals are processed in
-   * array order so `activePanelId` falls back to a surviving neighbor. Drives
-   * the tab context menu's "Close Others / Right / Left / All" actions.
-   */
   closeTabs(worktreeKey: string, groupId: string, panelIds: string[]): void;
-  /**
-   * Toggles a tab's pinned state and re-partitions the group so pinned tabs
-   * stay a prefix (pinning moves the tab to the END of the pinned partition,
-   * unpinning to the START of the unpinned partition). Pure tab-metadata
-   * mutation: no topology change and no active-tab change, so `revision` (and
-   * the controller) stay put while the view-model updates. A no-op (already in
-   * the requested state, or unknown layout/group/panel) returns without
-   * committing.
-   */
   setTabPinned(
     worktreeKey: string,
     groupId: string,
     panelId: string,
     pinned: boolean,
   ): void;
-  /** Move an entire leaf. A null target docks at the outside of the grid. */
   moveGroup(
     worktreeKey: string,
     sourceGroupId: string,
     targetGroupId: string | null,
     edge: PanelDropEdge,
   ): boolean;
-  /**
-   * Moves a panel onto a target group: `center` docks it as a tab; edge
-   * values split the target group and move the panel into the new group. A
-   * source group left empty is closed. `targetIndex` requests the final index
-   * for a cross-group center dock and is clamped to the moved tab's pinned
-   * partition; omitted docks append within that partition.
-   * `activate: false` moves an inactive tab between groups with a center dock
-   * while preserving selection, focus and collapsed state in one commit.
-   * Moving a selected tab or creating a split with that option is refused.
-   * Returns whether the layout changed.
-   */
   movePanel(
     worktreeKey: string,
     panelId: string,
@@ -413,212 +206,83 @@ export interface PanelLayoutState {
       readonly activate?: boolean;
     },
   ): boolean;
-  /**
-   * Whether {@link movePanel} would accept this move (pure query; same
-   * guards, no mutation). Drives the group drop overlay, the tab-strip
-   * insertion indicator, and the split menu items, so none of them offers a
-   * move the store would refuse.
-   */
   canMovePanel(
     worktreeKey: string,
     panelId: string,
     targetGroupId: string,
     edge: PanelDropEdge,
   ): boolean;
-  /**
-   * Moves a panel to a ROOT edge of the grid (VS Code's window-edge drop):
-   * removes the panel from its group (an emptied source group closes, as in
-   * {@link movePanel}) and creates a new single-tab group as a DIRECT child
-   * of the grid root at that edge, spanning the grid's full orthogonal
-   * extent — full height for `left`/`right`, full width for `top`/`bottom` —
-   * at ~20% of the grid's size along the insertion axis (clamped by leaf
-   * minimums). The new group is focused (MRU head).
-   *
-   * Engine seam: the public `Grid` API is view-relative and cannot express a
-   * root-level insert (an edge drop relative to a nested leaf would split
-   * that leaf), so this action rebuilds the grid through
-   * `serialize()` → pure-tree transform → `SerializableGrid.deserialize()`
-   * with a deserializer that REUSES the live {@link PanelLeafView} instances.
-   * Leaf views — and therefore leaf container elements, group portals, and
-   * adopted panel content DOM — keep their identity; only the Grid instance
-   * is new (the host re-attaches it exactly like a restore). When the edge's
-   * axis matches the root orientation the new leaf is spliced into the root
-   * branch at index 0 / end; when it is orthogonal the old root is wrapped
-   * as the single sibling of the new leaf under a new, flipped root branch.
-   *
-   * Returns `false` (no mutation) when the layout/panel is unknown, the
-   * panel is already the sole content of a root-level group at that edge
-   * (including the sole tab of a single-group layout), or the grid is too
-   * small to host a new edge group.
-   */
   movePanelToRootEdge(
     worktreeKey: string,
     panelId: string,
     edge: PanelRootDropEdge,
   ): boolean;
-  /**
-   * Whether {@link movePanelToRootEdge} would actually mutate the layout for
-   * this panel/edge (pure query; same guards, no mutation). Drives the
-   * root-edge drop affordance: the grid host suppresses the drop strip (and
-   * its full-edge highlight) for edges whose drop would silently no-op —
-   * e.g. dragging the sole tab of the rightmost root-level group to the
-   * right edge.
-   */
   canMovePanelToRootEdge(
     worktreeKey: string,
     panelId: string,
     edge: PanelRootDropEdge,
   ): boolean;
-  /** Makes a group the active group and promotes it in the MRU list. */
   focusGroup(worktreeKey: string, groupId: string): void;
-  /**
-   * Focuses the neighboring group in the given direction from the active
-   * group, resolved against live grid geometry (`getNeighborViews`). When
-   * several groups touch the boundary, the most-recently-active one wins
-   * (MRU tiebreak, mirroring close-focus behavior). Returns the focused
-   * group id, or `null` when the layout is unknown, a group is maximized
-   * (only one group is visible), or no neighbor exists in that direction.
-   */
   focusGroupInDirection(
     worktreeKey: string,
     direction: PanelSplitDirection,
   ): string | null;
-  /** Maximizes (`true`) or restores (`false`) a group. No-op with <2 groups. */
   maximizeGroup(worktreeKey: string, groupId: string, maximized: boolean): void;
-  /**
-   * Collapses a border-adjacent group to a `PANEL_COLLAPSED_BAR_SIZE` icon
-   * bar along its eligible edge. Returns `false` (no mutation) when the
-   * layout/group is unknown, a group is maximized, the group is already
-   * collapsed, or the group's collapse affordance is not `'enabled'`.
-   *
-   * `auto: true` marks the collapse as Canopy's own default rather than the
-   * user's, recording on the persisted descriptor that the group may be
-   * reopened automatically once it gains content. Omit it for every user
-   * action: an unflagged collapse is never undone.
-   *
-   * `animate: false` lays the grid out at once instead of sliding the panels.
-   */
   collapseGroup(
     worktreeKey: string,
     groupId: string,
-    options?: { readonly auto?: boolean; readonly animate?: boolean },
+    options?: { readonly auto?: boolean },
   ): boolean;
-  /**
-   * Expands a collapsed group back to its pre-collapse size and constraints,
-   * focuses it unless `focus` is `false`, and optionally activates one of its
-   * tabs. Returns `false` (no mutation) when the layout/group is unknown or the
-   * group is not collapsed. `animate: false` skips the slide, as for
-   * `collapseGroup`.
-   */
   expandGroup(
     worktreeKey: string,
     groupId: string,
     options?: {
       readonly activatePanelId?: string;
       readonly focus?: boolean;
-      readonly animate?: boolean;
     },
   ): boolean;
-  /**
-   * Expands `groupId` iff it is currently collapsed; otherwise a no-op.
-   * Focuses the expanded group unless `focus` is `false`.
-   */
   ensureGroupExpanded(
     worktreeKey: string,
     groupId: string,
     options?: { readonly focus?: boolean },
   ): void;
-  /** `'even'` distributes sizes across all groups (exits maximize). */
   arrangeGroups(worktreeKey: string, arrangement: 'even'): void;
-  /** Lays the grid out at the given container size (host/tests). */
   layoutContainer(worktreeKey: string, width: number, height: number): void;
-  /** Resizes one group to the given size (drag-end commit path). */
   resizeGroup(worktreeKey: string, groupId: string, size: IViewSize): void;
-  /** Serializes the layout into the protocol schema, or `null`. */
   serializeLayout(
     worktreeKey: string,
     options?: { readonly forPersistence?: boolean },
   ): SerializablePanelLayoutFile | null;
-  /**
-   * Validates (`migratePanelLayout`) and wholesale-rebuilds the layout from
-   * a persisted file. Returns `false` (no-op) for corrupt input, for files
-   * whose tabs violate the per-kind instance contract (chat / file-diff /
-   * activity-card entries WITHOUT their required instance keys — this is
-   * the legacy-layout fallback trigger: old kind-only files fail and the
-   * caller builds the new default), and for duplicate instance keys within
-   * the file. Singleton kinds with unexpected instance data are accepted
-   * with the instance dropped. `pipeline-execution`, `subagent-chat` and
-   * `session-breakdown` tabs
-   * are the exceptions to rejection: an unbound tab, or a run/subagent already
-   * bound earlier in the file or in another live layout of the worktree's
-   * family, is dropped and the rest of the file restores. A tab whose kind the
-   * layout's scope can't serve ({@link setPanelLayoutScopeExcludedKinds}) is
-   * dropped too. Accepts `unknown` because Phase 5 reads this straight from
-   * disk.
-   */
   restoreLayout(
     worktreeKey: string,
     file: unknown,
     containerSize?: { readonly width: number; readonly height: number },
   ): boolean;
-  /** Disposes the grid/views and drops all state for a worktree. */
   disposeLayout(worktreeKey: string): void;
-  /**
-   * Phase 8 pull-out: moves one group (its leaf plus ALL of its tabs,
-   * preserving panel ids/titles and the active tab) out of `worktreeKey`'s
-   * layout into a brand-new single-group layout under `targetLayoutKey` (the
-   * auxiliary window's layout key). The source group is closed in the source
-   * layout. Returns `false` (no mutation) when the source layout/group is
-   * unknown, the target key is already taken, or the group is the source
-   * layout's last remaining group (the grid must always hold one view).
-   */
   extractGroupToLayout(
     worktreeKey: string,
     groupId: string,
     targetLayoutKey: string,
   ): boolean;
-  /** Moves one tab into a new single-group auxiliary layout. */
   extractPanelToLayout(
     worktreeKey: string,
     groupId: string,
     panelId: string,
     targetLayoutKey: string,
   ): boolean;
-  /**
-   * Phase 8 merge-back: moves every tab of `sourceLayoutKey` (leaf DFS
-   * order) into a preferred target group when supplied, otherwise the
-   * target layout's most-recently-active group. A missing preferred group
-   * may be recreated beside a saved anchor. Activates the source layout's
-   * active tab, focuses the receiving group, and disposes the source layout. Tabs whose
-   * panel id OR instance key already exists in the target's layout family
-   * (excluding the source layout itself, which is being consumed) are
-   * dropped defensively. Returns `false` (no mutation) when either layout is
-   * unknown or the keys match.
-   */
   adoptLayoutTabs(
     sourceLayoutKey: string,
     targetLayoutKey: string,
     options?: AdoptLayoutTabsOptions,
   ): boolean;
-  /**
-   * Closes every tab whose kind {@link setPanelLayoutScopeExcludedKinds}
-   * excludes for this layout.
-   * A group the removal empties is kept (empty) under a fixed topology and
-   * closed otherwise. Returns whether anything was removed.
-   */
   removeExcludedKindTabs(worktreeKey: string): boolean;
 }
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
 
 const DEFAULT_CONTAINER_WIDTH = 1200;
 const DEFAULT_CONTAINER_HEIGHT = 800;
 
 const fixedTopologyLayoutKeys = new Set<string>();
 
-/** Host policy seam: Minimal locks topology; Advanced remains unrestricted. */
 export function setPanelLayoutFixedTopology(
   worktreeKey: string,
   fixed: boolean,
@@ -631,8 +295,6 @@ export function setPanelLayoutFixedTopology(
   syncPanelDrawerVisibility(worktreeKey, []);
 }
 
-/** Fold a drawer completely when the chat strip owns its reopen button.
- * Keep other collapsed bars accessible, including custom groups and pop-outs. */
 export function syncPanelDrawerVisibility(
   worktreeKey: string,
   drawers: readonly (string | undefined)[],
@@ -651,8 +313,7 @@ export function syncPanelDrawerVisibility(
   for (const [groupId, group] of Object.entries(layout.groups)) {
     if (group.collapsed === undefined) continue;
     const view = layout.leafViews.get(groupId);
-    const visible =
-      !fixed && (group.keepCollapsedBar === true || !drawers.includes(groupId));
+    const visible = !fixed && !drawers.includes(groupId);
     if (!view || layout.grid.isViewVisible(view) === visible) continue;
     layout.grid.setViewVisible(view, visible);
     visibilityChanged = true;
@@ -685,20 +346,12 @@ let scopeExcludedKinds:
   | ((worktreeKey: string) => ReadonlySet<PanelKind>)
   | null = null;
 
-/**
- * Host policy seam: panel kinds one layout may not hold because its scope
- * can't serve them (a cloud chat scope has no local terminal, for one).
- * Adding one is refused; {@link PanelLayoutState.removeExcludedKindTabs}
- * closes existing ones (including tabs a fixed topology otherwise protects),
- * and `restoreLayout` also drops them. `null` lifts it.
- */
 export function setPanelLayoutScopeExcludedKinds(
   resolve: ((worktreeKey: string) => ReadonlySet<PanelKind>) | null,
 ): void {
   scopeExcludedKinds = resolve;
 }
 
-/** Whether `worktreeKey`'s layout may not hold `kind`. */
 export function isPanelKindExcluded(
   worktreeKey: string,
   kind: PanelKind,
@@ -706,32 +359,15 @@ export function isPanelKindExcluded(
   return scopeExcludedKinds?.(worktreeKey).has(kind) === true;
 }
 
-/**
- * Whether the fixed layout's Side Panel may be emptied: its Activity and File
- * explorer tabs close like any other, and the empty Side Panel and Bottom
- * Drawer still collapse and expand. Off, Activity and File explorer always
- * lead the Side Panel; the desktop turns it on under early access, where an
- * empty Side Panel lists what to open.
- */
 let fixedSidePanelTabsClosable = false;
 
-/** The fixed layout's optional groups: the Side Panel and Bottom Drawer. */
 const FIXED_OPTIONAL_GROUP_IDS: ReadonlySet<string> = new Set([
   'group-extras',
   'group-terminal',
 ]);
 
-/** The fixed layout's Side Panel, the one a narrow window gives up first. */
 const FIXED_SIDE_PANEL_GROUP_ID = 'group-extras';
 
-/**
- * Side Panels collapsed because the window became too narrow for every panel
- * at its minimum width, with the grid width at which they all fit again.
- * Without this the panels kept their minimums and ran past the window's edge,
- * which cut off the Side Panel (and a website in it) with square corners. It
- * is kept in memory only: a narrow window is a passing state, not a choice,
- * and opening or closing the Side Panel by hand forgets it.
- */
 const narrowCollapsedSidePanels = new Map<string, number>();
 export function isGroupFoldedForWidth(
   worktreeKey: string,
@@ -743,28 +379,10 @@ export function isGroupFoldedForWidth(
   );
 }
 
-/** True while the layout itself collapses or expands a Side Panel to fit. */
 let fittingSidePanelToWidth = false;
-/**
- * How much wider than the width it folded at the grid must get before a
- * folded Side Panel opens again. Without the gap a window held near that
- * width, or a drag that wobbles by a pixel, opened and closed the panel on
- * alternate frames.
- */
 export const SIDE_PANEL_REOPEN_HYSTERESIS_PX = 48;
-/**
- * The grid width each layout was last fitted at. The Side Panel folds only as
- * the window narrows past the point the panels fit, so one opened in a narrow
- * window (by hand, or by a page opened into it) stays open. A maximized
- * layout keeps the width from before, so restoring it fits what changed.
- */
 const lastFittedWidths = new Map<string, number>();
 
-/**
- * Collapses the Side Panel when the panels no longer fit `width` at their
- * minimum widths, and opens it again once the window is back to a width they
- * all fit in.
- */
 function fitSidePanelToWidth(worktreeKey: string, width: number): void {
   const store = usePanelLayoutStore.getState();
   const layout = store.layouts[worktreeKey];
@@ -779,7 +397,6 @@ function fitSidePanelToWidth(worktreeKey: string, width: number): void {
   fittingSidePanelToWidth = true;
   try {
     if (sidePanel.collapsed === undefined) {
-      // Open again, whatever opened it: no longer folded for the width.
       narrowCollapsedSidePanels.delete(worktreeKey);
       const minimum = layout.grid.minimumWidth;
       if (narrowed && width < minimum - 0.5) {
@@ -802,16 +419,6 @@ function fitSidePanelToWidth(worktreeKey: string, width: number): void {
   }
 }
 
-/**
- * The element an open or close animates, or none while the window's width is
- * what folds or opens the Side Panel: that change follows the drag at once.
- */
-function layoutAnimationRoot(
-  layout: WorktreePanelLayout | undefined,
-): HTMLElement | undefined {
-  return fittingSidePanelToWidth ? undefined : layout?.grid.element;
-}
-
 function forgetNarrowCollapse(worktreeKey: string, groupId: string): void {
   if (!fittingSidePanelToWidth && groupId === FIXED_SIDE_PANEL_GROUP_ID) {
     narrowCollapsedSidePanels.delete(worktreeKey);
@@ -822,7 +429,6 @@ export function setFixedSidePanelTabsClosable(closable: boolean): void {
   fixedSidePanelTabsClosable = closable;
 }
 
-/** The fixed layout's Activity and File explorer, unless they are closable. */
 function isFixedSidePanelTab(
   worktreeKey: string,
   tab: Pick<PanelTabDescriptor, 'kind'>,
@@ -834,23 +440,10 @@ function isFixedSidePanelTab(
   );
 }
 
-/**
- * Whether a group emptied by closing or moving its last tab stays (empty)
- * instead of closing: only a fixed topology whose Side Panel may be emptied
- * (early access), so the empty Side Panel and Bottom Drawer can still be
- * shown, hidden, and filled.
- */
 function keepsEmptyGroups(worktreeKey: string): boolean {
   return hasFixedTopology(worktreeKey) && fixedSidePanelTabsClosable;
 }
 
-/**
- * Host policy seam: whether a tab must stay open right now. The desktop keeps
- * a chat open while its turn runs or its delegates are live; the shared store
- * cannot see chat state, so the host injects the answer. Consulted by
- * {@link PanelLayoutState.closeGroup}, which closes the other tabs and keeps
- * the group (with the protected tabs) instead of removing it.
- */
 export type PanelTabCloseGuard = (
   layoutKey: string,
   tab: PanelTabDescriptor,
@@ -858,7 +451,6 @@ export type PanelTabCloseGuard = (
 
 let panelTabCloseGuard: PanelTabCloseGuard | undefined;
 
-/** Installs (or clears, with `undefined`) the {@link PanelTabCloseGuard}. */
 export function setPanelTabCloseGuard(
   guard: PanelTabCloseGuard | undefined,
 ): void {
@@ -872,77 +464,26 @@ function isCloseProtectedTab(
   return panelTabCloseGuard?.(layoutKey, tab) === true;
 }
 
-/**
- * Optional per-group document resolver — the Phase 8 aux-window seam.
- *
- * Leaf container elements default to the renderer's global `document` (the
- * opener realm, per the doc 13 rule: leaves destined for pulled-out windows
- * are still CREATED in the opener realm and then adopted into the child
- * document). Phase 8 installs a resolver via
- * {@link setPanelLeafDocumentResolver} only if a per-group creation document
- * ever needs to diverge from the opener's (e.g. a web wrapper without the
- * shared-realm guarantee); returning `undefined` for a group keeps the
- * default.
- */
 export type PanelLeafDocumentResolver = (
   groupId: string,
 ) => Document | undefined;
 
 let panelLeafDocumentResolver: PanelLeafDocumentResolver | undefined;
 
-/**
- * Installs (or clears, with `undefined`) the per-group document resolver
- * used when creating panel leaf container elements. Phase 8 aux-window
- * plumbing owns this; nothing sets it in the single-window app.
- */
 export function setPanelLeafDocumentResolver(
   resolver: PanelLeafDocumentResolver | undefined,
 ): void {
   panelLeafDocumentResolver = resolver;
 }
 
-/** The document a group's leaf element is created in (see resolver docs). */
 function getOwnerDocument(groupId: string): Document {
   return panelLeafDocumentResolver?.(groupId) ?? document;
 }
 
-/** Whether a panel kind is a worktree singleton (no instance binding). */
 export function isSingletonPanelKind(kind: PanelKind): boolean {
   return SINGLETON_PANEL_KINDS.has(kind);
 }
 
-/**
- * Derives a tab's IDENTITY key — the unit of per-worktree uniqueness:
- * - singleton kinds (activity-section, file-explorer) key on the kind alone,
- * - `terminal` keys on `instance.terminalId` (an unbound placeholder uses
- *   the bare `terminal:` key),
- * - `chat` keys on `instance.chatTabId`,
- * - `file-diff` keys on `instance.fileTabId` (falling back to
- *   `instance.filePath`),
- * - `activity-card` keys on `instance.sectionId`,
- * - `usage` keys on `instance.variant`,
- * - `automations` keys on `instance.variant`,
- * - `browser` keys on `instance.browserId` (one panel per persisted browser
- *   session; multiple Browser panels coexist when their ids differ),
- * - `pipeline-execution` keys on `instance.executionId` (one panel per run;
- *   job selection and breadcrumb state never enter the key).
- * - `subagent-chat` keys on `instance.rootChatId` + `instance.subagentId`
- *   (each URI-encoded, joined by `/`, so ids containing `/` cannot collide);
- *   `subagentKind` never enters the key.
- * - `session-breakdown` keys on `instance.chatId` (one panel per chat).
- * - `mod-pane` keys on `instance.chatId` + `instance.paneId` (one panel per
- *   pane of a chat; a pane id never holds `/`).
- * - `plan` and `plan-diagram` key on the trimmed `instance.planId` with
- *   their own kind prefix, so one plan's document and diagram panels coexist
- *   while each stays unique per plan (a hand-edited padded id is the same
- *   plan, as the panel hosts resolve it).
- *
- * Entity-bound kinds missing their binding produce the bare `${kind}:` key,
- * so at most one legacy (instance-less) tab of such a kind can exist per
- * family. The store enforces key uniqueness across a worktree's layout
- * family in `addTab` / `adoptLayoutTabs` (moves are exempt — they relocate
- * the one instance).
- */
 export function getPanelInstanceKey(
   descriptor: Pick<PanelTabDescriptor, 'kind' | 'instance'>,
 ): string {
@@ -986,23 +527,6 @@ export function getPanelInstanceKey(
   }
 }
 
-/**
- * Whether a persisted panel entry satisfies its kind's instance contract:
- * chat needs `chatTabId`, file-diff needs `fileTabId` or `filePath`,
- * activity-card needs `sectionId`, usage and automations need a known
- * `variant`, browser needs a trimmed non-empty `browserId` (unbound Browser
- * panels may never be created or restored), pipeline-execution needs exactly
- * one trimmed, bounded `executionId` (the protocol's
- * `isPipelineExecutionPanelInstance`), subagent-chat needs exactly
- * `rootChatId`, `subagentId`, and `subagentKind` (the protocol's
- * `isSubagentChatPanelInstance`), session-breakdown needs exactly one
- * trimmed, bounded `chatId` (the protocol's
- * `isSessionBreakdownPanelInstance`), mod-pane needs exactly a bounded
- * `chatId` and a pane id (the protocol's `isModPanePanelInstance`), and
- * `plan`/`plan-diagram` need a
- * trimmed non-empty `planId`. Singleton kinds always pass (unexpected
- * instance data on them is dropped by the caller, not rejected).
- */
 function satisfiesInstanceContract(
   kind: PanelKind,
   instance: Readonly<Record<string, string>> | undefined,
@@ -1040,18 +564,9 @@ function isNonEmpty(value: string | undefined): boolean {
   return typeof value === 'string' && value.length > 0;
 }
 
-/**
- * Instance-bound kinds whose invalid or duplicate persisted entries are
- * PRUNED before a restore instead of rejecting the whole file. Plan panels
- * reference worktree data that can disappear or be hand-edited independently
- * of the layout, so one bad plan entry must never cost the user their
- * layout. Every other kind keeps `restoreLayout`'s all-or-nothing rejection
- * (the legacy-layout fallback depends on it).
- */
 export const PRUNABLE_BOUND_PANEL_KINDS: ReadonlySet<PanelKind> =
   new Set<PanelKind>(['plan', 'plan-diagram']);
 
-/** Whether one persisted entry must be pruned; records kept keys in `seen`. */
 function shouldPruneBoundPanelEntry(
   entry: ISerializedPanelEntry,
   seen: Set<string>,
@@ -1103,16 +618,6 @@ function serializedNodeHasPanels(node: ISerializedPanelNode): boolean {
     : node.children.some(serializedNodeHasPanels);
 }
 
-/**
- * Drops invalid or duplicate entries of the {@link PRUNABLE_BOUND_PANEL_KINDS}
- * from a validated layout file so the rest of the layout restores intact.
- * Walks the main grid's leaves first, then each `poppedOut` window grid in
- * order, so the first occurrence of an instance key wins family-wide. An entry
- * is dropped when it fails its kind's instance contract (no `planId`) or
- * repeats an instance key already kept. Each touched leaf re-normalizes its
- * `activePanelId`; a popped-out window left with no panels is dropped. Other
- * kinds are never touched. Returns the SAME object when nothing was pruned.
- */
 export function pruneInvalidBoundPanelEntries(
   file: SerializablePanelLayoutFile,
 ): SerializablePanelLayoutFile {
@@ -1144,11 +649,6 @@ export function pruneInvalidBoundPanelEntries(
   return poppedOut.length > 0 ? { ...next, poppedOut } : next;
 }
 
-/**
- * All live layout keys belonging to a worktree's layout FAMILY: the main
- * worktree layout plus every auxiliary-window layout it owns. Accepts either
- * the worktree key or one of its aux keys.
- */
 function collectFamilyLayoutKeys(
   layouts: Record<string, WorktreePanelLayout>,
   layoutKey: string,
@@ -1159,7 +659,6 @@ function collectFamilyLayoutKeys(
   );
 }
 
-/** Whether any tab across the given layouts already uses `instanceKey`. */
 function familyHasInstanceKey(
   layouts: Record<string, WorktreePanelLayout>,
   familyKeys: readonly string[],
@@ -1172,12 +671,6 @@ function familyHasInstanceKey(
   );
 }
 
-/**
- * Kinds whose invalid or already-bound persisted tabs `restoreLayout` DROPS
- * instead of rejecting the whole file: each binds one live entity (a pipeline
- * run, a subagent, a chat's Session breakdown) that has no live store to
- * reconcile against, so one stale tab must never cost the user's layout.
- */
 const DROPPABLE_BOUND_PANEL_KINDS: ReadonlySet<PanelKind> = new Set<PanelKind>([
   'pipeline-execution',
   'subagent-chat',
@@ -1185,12 +678,6 @@ const DROPPABLE_BOUND_PANEL_KINDS: ReadonlySet<PanelKind> = new Set<PanelKind>([
   'mod-pane',
 ]);
 
-/**
- * {@link DROPPABLE_BOUND_PANEL_KINDS} instance keys already bound anywhere in
- * `layoutKey`'s family EXCEPT `layoutKey` itself — the layout a restore is
- * about to replace wholesale, whose own tabs therefore never count as a
- * conflict.
- */
 function collectOtherFamilyDroppableBoundKeys(
   layouts: Record<string, WorktreePanelLayout>,
   layoutKey: string,
@@ -1209,7 +696,6 @@ function collectOtherFamilyDroppableBoundKeys(
   return keys;
 }
 
-/** Whether any tab across the given layouts already uses `panelId`. */
 function familyHasPanelId(
   layouts: Record<string, WorktreePanelLayout>,
   familyKeys: readonly string[],
@@ -1222,26 +708,31 @@ function familyHasPanelId(
   );
 }
 
-/** Where a panel lives within a worktree's layout family. */
+function newTabContentId(
+  layouts: Record<string, WorktreePanelLayout>,
+  familyKeys: readonly string[],
+  panelId: string,
+): string | undefined {
+  const taken = familyKeys.some((key) =>
+    Object.values(layouts[key]?.groups ?? {}).some((groupState) =>
+      groupState.tabs.some((tab) => tab.contentId === panelId),
+    ),
+  );
+  return taken ? generateId('panel') : undefined;
+}
+
 export interface PanelInstanceLocation {
   readonly layoutKey: string;
   readonly groupId: string;
   readonly panelId: string;
 }
 
-/**
- * Finds the panel bound to `instanceKey` (see {@link getPanelInstanceKey})
- * anywhere in `worktreeKey`'s layout family (main layout first, then aux
- * layouts). Returns `null` when no such panel is open. Used by the chat sync
- * bridge and the add-menu catalog.
- */
 export function findPanelByInstanceKey(
   worktreeKey: string,
   instanceKey: string,
 ): PanelInstanceLocation | null {
   const layouts = usePanelLayoutStore.getState().layouts;
   const familyKeys = collectFamilyLayoutKeys(layouts, worktreeKey).sort(
-    // Main layout first (it never contains the separator), then aux keys.
     (a, b) => Number(isAuxPanelLayoutKey(a)) - Number(isAuxPanelLayoutKey(b)),
   );
   for (const layoutKey of familyKeys) {
@@ -1289,7 +780,6 @@ function dropEdgeToDirection(
   }
 }
 
-/** Leaf group ids in stable (serialization/DFS) order. */
 function collectLeafOrder(grid: Grid<PanelLeafView>): string[] {
   const order: string[] = [];
   const visit = (node: GridNode<PanelLeafView>): void => {
@@ -1309,20 +799,12 @@ function focusMru(mru: readonly string[], groupId: string): string[] {
   return [groupId, ...mru.filter((id) => id !== groupId)];
 }
 
-/**
- * Builds a {@link CollapseSnapshot} of the live grid for affordance/eligibility
- * queries. Returns `null` before the grid's first real layout (degenerate
- * zero-sized root box) — `buildCollapseSnapshotFromGrid` reports this by
- * returning `null` rather than throwing.
- */
 function buildLayoutCollapseSnapshot(
   grid: Grid<PanelLeafView>,
   groups: Record<string, PanelGroupState>,
 ): CollapseSnapshot | null {
   return buildCollapseSnapshotFromGrid(grid, (groupId) => ({
     collapsedEdge: groups[groupId]?.collapsed?.edge ?? null,
-    // An empty group cannot collapse, except the fixed layout's Side Panel
-    // and Bottom Drawer once they may be emptied: they still show and hide.
     tabCount:
       groups[groupId]?.tabs.length ||
       (fixedSidePanelTabsClosable && FIXED_OPTIONAL_GROUP_IDS.has(groupId)
@@ -1331,13 +813,6 @@ function buildLayoutCollapseSnapshot(
   }));
 }
 
-/**
- * Enforces the pinned-prefix ordering invariant: pinned tabs first (in their
- * existing relative order), then unpinned tabs (in theirs). Applied wherever a
- * group's tab array is rebuilt from a source that could interleave partitions
- * (center-dock merges, merge-back adoption, restore). Returns a fresh array;
- * an already-partitioned input is returned copied but unchanged in order.
- */
 function partitionTabsByPinned(
   tabs: readonly PanelTabDescriptor[],
 ): PanelTabDescriptor[] {
@@ -1354,8 +829,6 @@ function deriveViewModel(
   activeGroupId: string | null,
   maximizedGroupId: string | null,
 ): PanelLayoutViewModel {
-  // Affordances are meaningless (and geometry degenerate) while maximized —
-  // only one leaf is visible/sized, so skip the snapshot entirely.
   const snapshot =
     maximizedGroupId === null
       ? buildLayoutCollapseSnapshot(grid, groups)
@@ -1371,6 +844,7 @@ function deriveViewModel(
         title: tab.title ?? tab.kind,
         ...(tab.instance !== undefined ? { instance: tab.instance } : {}),
         ...(tab.pinned === true ? { pinned: true } : {}),
+        ...(tab.contentId !== undefined ? { contentId: tab.contentId } : {}),
       }));
       const collapsed = groupState?.collapsed;
       const collapseAffordance: PanelCollapseAffordance =
@@ -1378,11 +852,6 @@ function deriveViewModel(
       return {
         groupId,
         tabs,
-        // A collapsed group shows no "active" state — the remembered active
-        // panel is kept in the raw store state (and restored on expand) but
-        // the view model reports null so no tab reads as active/selected
-        // (content `isActive`, the collapsed-bar icon highlight) and its chat
-        // can enter an unread state while collapsed.
         activePanelId:
           collapsed !== undefined ? null : (groupState?.activePanelId ?? null),
         ...(collapsed !== undefined
@@ -1404,9 +873,6 @@ function buildController(
   return {
     grid,
     revision,
-    // Only on a change of drop target. Replay the grid operation against
-    // detached leaves so minimums, rounding and the space freed by a lone
-    // tab match the actual drop. No live portals or store state are changed.
     projectEdgeDrop(targetId, edge, movingGroup) {
       const tree = grid.serialize();
       const leaves = new RestoredPanelLeafDeserializer(
@@ -1511,7 +977,6 @@ function buildController(
   };
 }
 
-/** Mutable working copy of a layout record used while servicing one action. */
 interface LayoutWork {
   grid: SerializableGrid<PanelLeafView>;
   leafViews: Map<string, PanelLeafView>;
@@ -1590,12 +1055,6 @@ function workFocusGroup(work: LayoutWork, groupId: string): void {
   work.mruGroupIds = focusMru(work.mruGroupIds, groupId);
 }
 
-/**
- * Use the existing SplitView priority contract to transfer the size delta to
- * a direct sibling. Relax first, resize explicitly, then pin: pinning first
- * lets the constraint-change event redistribute to the last child before
- * resize priorities are considered. No topology rebuild or content remount.
- */
 function resizeInnerCollapsedGroup(
   grid: Grid<PanelLeafView>,
   view: PanelLeafView,
@@ -1623,7 +1082,6 @@ function resizeInnerCollapsedGroup(
     const targetSize = collapsed
       ? PANEL_COLLAPSED_BAR_SIZE
       : Math.max(expandedMinimum, size);
-    // Passing only the affected axis avoids a redundant grandparent resize.
     grid.resizeView(
       view,
       horizontal ? { width: targetSize } : { height: targetSize },
@@ -1640,7 +1098,6 @@ function resizeInnerCollapsedGroup(
   });
 }
 
-/** Synchronize compact branches and the constraints of their collapsed leaves. */
 function syncCollapsedBranches(
   grid: Grid<PanelLeafView>,
   groups: Record<string, PanelGroupState>,
@@ -1682,14 +1139,6 @@ function syncCollapsedBranches(
   }
 }
 
-/**
- * Restores a collapsed group's constraints/size and clears its `collapsed`
- * state within `work`. Mutates the engine (constraints + resize) and the
- * work-copy group map in one step so auto-expand call sites (e.g. dropping a
- * panel onto a collapsed group) can compose it with other work mutations
- * before a single {@link commitWork}. Returns `false` (no mutation) when the
- * group is unknown or not currently collapsed.
- */
 function expandGroupInWork(
   grid: Grid<PanelLeafView>,
   work: LayoutWork,
@@ -1701,8 +1150,6 @@ function expandGroupInWork(
   if (group === undefined || view === undefined || collapsed === undefined) {
     return false;
   }
-  // Release leaf constraints while its ancestor is still compact, then open
-  // the ancestor chain. Other collapsed children retain their constraints.
   if (grid.isViewInCollapsedBranch(view))
     view.setConstraints({
       minimumWidth: DEFAULT_PANEL_LEAF_MINIMUM_WIDTH,
@@ -1710,13 +1157,7 @@ function expandGroupInWork(
       minimumHeight: DEFAULT_PANEL_LEAF_MINIMUM_HEIGHT,
       maximumHeight: Number.POSITIVE_INFINITY,
     });
-  // The saved strip survives only until the first expansion. Later closes
-  // follow the current drawer toggles like any other group.
-  work.groups[groupId] = {
-    ...group,
-    collapsed: undefined,
-    keepCollapsedBar: undefined,
-  };
+  work.groups[groupId] = { ...group, collapsed: undefined };
   syncCollapsedBranches(grid, work.groups, work.leafViews);
   grid.setViewVisible(view, true);
   const axis = collapseEdgeAxis(collapsed.edge);
@@ -1758,25 +1199,6 @@ function expandGroupInWork(
   return true;
 }
 
-/**
- * Re-validates every currently-collapsed group in `work.groups` against
- * `work.grid`'s CURRENT geometry, expanding (via {@link expandGroupInWork})
- * any whose claimed edge is no longer accepted by the derived-eligibility
- * algorithm. Live structural mutations (leaf removal, promotion of a
- * single-child branch, root-edge insertion shifting adjacency) never
- * re-validate surviving collapsed groups on their own — a naive affordance
- * lookup for an already-collapsed leaf always reports `enabled` toward its
- * own edge (see `affordanceWithOverrides`'s "a collapsed leaf can always
- * expand back toward its own edge" short-circuit), so staleness can only be
- * caught by provisionally treating every collapsed leaf as expanded and
- * replaying its claim — exactly the restore-time contract implemented by
- * {@link planRestoredCollapses}.
- *
- * Call this within the same work transaction AFTER the structural mutation
- * and BEFORE `commitWork`, passing `work.grid` (not a stale `layout.grid`
- * reference) so a wholesale grid rebuild — e.g. `movePanelToRootEdge` — is
- * evaluated against the NEW grid. Returns whether anything expanded.
- */
 function expandStaleCollapsesInWork(work: LayoutWork): boolean {
   const snapshot = buildLayoutCollapseSnapshot(work.grid, work.groups);
   if (snapshot === null) {
@@ -1794,9 +1216,6 @@ function expandStaleCollapsesInWork(work: LayoutWork): boolean {
   }
   const acceptedEdges = planRestoredCollapses(snapshot, requestedEdges);
   let expanded = false;
-  // `Array.from` (not a bare `for...of` over the Map iterator, which needs
-  // `--downlevelIteration`/ES2015+ target) to stay consistent with this
-  // project's default compilation target.
   for (const groupId of Array.from(requestedEdges.keys())) {
     if (
       !acceptedEdges.has(groupId) &&
@@ -1808,11 +1227,6 @@ function expandStaleCollapsesInWork(work: LayoutWork): boolean {
   return expanded;
 }
 
-/**
- * Removes a group's leaf from the grid and its metadata from the work state.
- * Returns `false` (no mutation) when the group is unknown or is the last
- * remaining group — the grid must always hold at least one view.
- */
 function workRemoveGroup(work: LayoutWork, groupId: string): boolean {
   if (work.leafViews.size <= 1) {
     return false;
@@ -1822,8 +1236,6 @@ function workRemoveGroup(work: LayoutWork, groupId: string): boolean {
     return false;
   }
 
-  // removeView exits any maximized state itself; the commit recomputes
-  // `maximizedGroupId` against grid.hasMaximizedView().
   work.grid.removeView(view, Sizing.Auto);
   view.dispose();
   work.leafViews.delete(groupId);
@@ -1831,7 +1243,6 @@ function workRemoveGroup(work: LayoutWork, groupId: string): boolean {
   work.mruGroupIds = work.mruGroupIds.filter((id) => id !== groupId);
 
   if (work.activeGroupId === groupId) {
-    // MRU focus: land on the most-recently-active surviving group.
     const next = work.mruGroupIds[0] ?? collectLeafOrder(work.grid)[0] ?? null;
     work.activeGroupId = next;
     if (next !== null) {
@@ -1843,17 +1254,6 @@ function workRemoveGroup(work: LayoutWork, groupId: string): boolean {
   return true;
 }
 
-/**
- * Removes one tab from its group, fixing up the group's active tab. A group
- * left empty is closed; if it is the last remaining group, or
- * `keepEmptyGroup` is set (a fixed topology whose Side Panel may be emptied:
- * the Side Panel and Bottom Drawer stay even with no tabs, so they can still
- * be shown, hidden, and filled), it stays as an empty group (tabs `[]`,
- * `activePanelId: null`) instead. Returns whether the
- * group was actually REMOVED (a leaf-topology change) — callers use this to
- * decide whether a stale-collapse sweep ({@link expandStaleCollapsesInWork})
- * is needed.
- */
 function workDetachTab(
   work: LayoutWork,
   groupId: string,
@@ -1875,8 +1275,6 @@ function workDetachTab(
     if (!keepEmptyGroup && workRemoveGroup(work, groupId)) {
       return true;
     }
-    // A kept group keeps its metadata (a collapsed Side Panel stays collapsed
-    // and expandable); a last remaining group starts over.
     work.groups[groupId] = keepEmptyGroup
       ? { ...group, tabs: [], activePanelId: null }
       : { tabs: [], activePanelId: null };
@@ -1901,11 +1299,6 @@ function workDetachTab(
   return false;
 }
 
-/**
- * Takes every tab `matches` selects out of its group (in group, then tab
- * order) and returns them. A group left empty is kept (empty) when the
- * topology is fixed and closed otherwise, unless it is the last group.
- */
 function workTakeTabs(
   work: LayoutWork,
   fixedTopology: boolean,
@@ -1944,8 +1337,6 @@ function buildLayoutRecord(
   work: LayoutWork,
   previousController?: PanelGridController,
 ): WorktreePanelLayout {
-  // The engine can exit maximize as a side effect of add/remove/resize;
-  // always reconcile the tracked id against the grid's own state.
   const maximizedGroupId = work.grid.hasMaximizedView()
     ? work.maximizedGroupId
     : null;
@@ -1979,14 +1370,6 @@ function disposeLayoutRecord(layout: WorktreePanelLayout): void {
   layout.grid.dispose();
 }
 
-// --- serialize/restore mapping (engine tree ↔ protocol schema) -------------
-
-/**
- * Zips one engine-serialized node with store group metadata into the
- * protocol node shape. Engine leaves carry only `{ id }` (the groupId);
- * panels + active tab come from the store. Returns `null` when the trees
- * disagree (unknown leaf payload or missing group metadata).
- */
 function engineNodeToProtocolNode(
   node: ISerializedNode,
   groups: Record<string, PanelGroupState>,
@@ -2000,8 +1383,6 @@ function engineNodeToProtocolNode(
     if (!group) {
       return null;
     }
-    // A window-width fold is transient. Save the user's expanded choice
-    // without changing what the live grid (including Live Share) shows.
     const expanded =
       saveExpandedSide && node.data.id === FIXED_SIDE_PANEL_GROUP_ID
         ? group.collapsed
@@ -2012,15 +1393,10 @@ function engineNodeToProtocolNode(
       panels: group.tabs.map((tab) => ({
         panelId: tab.panelId,
         kind: tab.kind,
-        // Additive optional field; clamped at write time (protocol contract:
-        // length is normalized, never a validation failure).
         ...(tab.title !== undefined
           ? { title: clampPanelTitle(tab.title) }
           : {}),
-        // Instance bindings persist verbatim — identity values are never
-        // clamped (protocol contract: over-length rejects on read instead).
         ...(tab.instance !== undefined ? { instance: tab.instance } : {}),
-        // Pinned state persists only when true (additive optional field).
         ...(tab.pinned === true ? { pinned: true } : {}),
       })),
       activePanelId: group.activePanelId,
@@ -2071,9 +1447,6 @@ function protocolNodeToEngineNode(
     };
   }
   let expandedSizes = node.expandedSizes;
-  // Older files saved only each collapsed leaf's extent. With one expanded
-  // sibling its original share is unambiguous: subtract the saved collapsed
-  // shares from the split total. Do not infer missing preferences otherwise.
   if (expandedSizes === undefined) {
     const leaves = node.children.filter((child) => child.type === 'leaf');
     const expanded = leaves.filter((leaf) => leaf.collapsed === undefined);
@@ -2127,12 +1500,6 @@ function collectProtocolLeaves(
   }
 }
 
-/**
- * Deserializer for {@link SerializableGrid.deserialize} that recreates one
- * {@link PanelLeafView} per persisted leaf and rejects unknown or duplicate
- * group ids (throwing here fails the whole restore, which the caller maps to
- * `restoreLayout` returning `false`).
- */
 class RestoredPanelLeafDeserializer implements IViewDeserializer<PanelLeafView> {
   readonly views = new Map<string, PanelLeafView>();
 
@@ -2156,22 +1523,8 @@ class RestoredPanelLeafDeserializer implements IViewDeserializer<PanelLeafView> 
   }
 }
 
-// --- root-edge insertion (movePanelToRootEdge) ------------------------------
-
-/**
- * Fraction of the grid's size (along the insertion axis) given to a new
- * root-edge group. Clamped between the leaf minimum and what the rest of the
- * grid can give up.
- */
 const ROOT_EDGE_GROUP_FRACTION = 0.2;
 
-/**
- * Deserializer for the root-edge rebuild: resolves each serialized leaf to
- * the LIVE {@link PanelLeafView} already owned by the layout (identity
- * preservation — leaf elements, group portals, and adopted content DOM all
- * survive the rebuild). Rejects unknown and duplicate ids; a throw aborts
- * `SerializableGrid.deserialize`, which the caller maps to a `false` no-op.
- */
 class LivePanelLeafDeserializer implements IViewDeserializer<PanelLeafView> {
   private readonly seen = new Set<string>();
 
@@ -2190,27 +1543,15 @@ class LivePanelLeafDeserializer implements IViewDeserializer<PanelLeafView> {
   }
 }
 
-/**
- * The root orientation a full-extent group at `edge` requires: `left`/`right`
- * edge columns are children of a HORIZONTAL root (child sizes are widths),
- * `top`/`bottom` edge rows are children of a VERTICAL root (child sizes are
- * heights).
- */
 function rootEdgeOrientation(edge: PanelRootDropEdge): Orientation {
   return edge === 'top' || edge === 'bottom'
     ? Orientation.VERTICAL
     : Orientation.HORIZONTAL;
 }
 
-/** Everything `movePanelToRootEdge` needs once the no-op guards pass. */
 interface RootEdgeMovePlan {
   readonly sourceGroupId: string;
   readonly movedTab: PanelTabDescriptor;
-  /**
-   * Structure probe, serialized while any maximized view may still be
-   * active — node structure and ids are unaffected by maximize, so the
-   * guards stay valid and a no-op leaves the maximized state untouched.
-   */
   readonly probe: ISerializedGrid;
   readonly newSize: number;
 }
@@ -2222,12 +1563,6 @@ interface PanelMovePlan {
   readonly targetView: PanelLeafView;
 }
 
-/**
- * Validates moving `panelId` onto `targetGroupId` at `edge`, returning what
- * the move needs, or `null` when the panel or target is unknown. Shared by
- * `movePanel` and `canMovePanel` (the drag and menu predicate), so an
- * offered move is never refused.
- */
 function planPanelMove(
   layout: WorktreePanelLayout,
   panelId: string,
@@ -2253,19 +1588,6 @@ function planPanelMove(
   return { sourceGroupId, movedTab, targetGroup, targetView };
 }
 
-/**
- * Evaluates whether moving `panelId` to root `edge` would actually change
- * the layout, returning the computed insertion plan, or `null` when the move
- * would be a no-op or refused: unknown panel, the panel already
- * being the sole content of a root-level group at that edge (including the
- * sole tab of a single-group layout), or a grid too small to host a new edge
- * group.
- *
- * Shared by `movePanelToRootEdge` (the mutation) and
- * `canMovePanelToRootEdge` (the drag-feedback predicate), so the root-edge
- * drop AFFORDANCE and the drop's actual effect can never disagree — the grid
- * host must never highlight an edge whose release would silently no-op.
- */
 function planRootEdgeMove(
   layout: WorktreePanelLayout,
   panelId: string,
@@ -2282,8 +1604,6 @@ function planRootEdgeMove(
   if (!movedTab) {
     return null;
   }
-  // The sole tab of a single-group layout already spans every edge; the
-  // move could only recreate the current layout.
   if (sourceGroup.tabs.length === 1 && layout.leafViews.size === 1) {
     return null;
   }
@@ -2303,14 +1623,12 @@ function edgeLeafSize(
   sourceGroupId?: string,
 ): number {
   if (probe.root.type !== 'branch') {
-    return 0; // Engine invariant: a serialized root is a branch.
+    return 0;
   }
   const requiredOrientation = rootEdgeOrientation(edge);
   const insertAtStart = edge === 'top' || edge === 'left';
   const matched = probe.orientation === requiredOrientation;
 
-  // No-op: the panel already IS the sole content of a root-level group
-  // at that edge.
   if (matched && sourceGroupId !== undefined) {
     const rootIndex = probe.root.data.findIndex(
       (child) =>
@@ -2334,8 +1652,6 @@ function edgeLeafSize(
     requiredOrientation === Orientation.VERTICAL
       ? DEFAULT_PANEL_LEAF_MINIMUM_HEIGHT
       : DEFAULT_PANEL_LEAF_MINIMUM_WIDTH;
-  // The new group and the rest of the grid each need at least one leaf
-  // minimum along the insertion axis.
   if (axisTotal < minimumSize * 2) {
     return 0;
   }
@@ -2345,8 +1661,6 @@ function edgeLeafSize(
   );
 }
 
-// Keep each slot's axis and size. Swapping the live grid nodes themselves
-// carries a row's vertical sizing into a column (and vice versa).
 function swapLeafIds(
   node: ISerializedNode,
   first: string,
@@ -2366,7 +1680,6 @@ function swapLeafIds(
 
 type GroupGrid = Pick<LayoutWork, 'grid' | 'leafViews'>;
 
-// Both the detached preview and the live drop use the same insertion rules.
 function dockGroup(
   work: GroupGrid,
   source: PanelLeafView,
@@ -2393,8 +1706,6 @@ function dockGroup(
     grid.getViewLocation(target),
     direction,
   );
-  // Insertion indices are measured before removing the source. Both gaps
-  // immediately beside it would put it back in its original position.
   if (
     from.length === to.length &&
     from.every(
@@ -2417,9 +1728,6 @@ function replaceGroupGrid(work: GroupGrid, tree: ISerializedGrid): void {
   previous.dispose();
 }
 
-/** The existing grid already accounts for nested splits and collapsed groups.
- * Check live dimensions on both menu open and activation (including async creates).
- */
 export function canOpenFirstChatPanel(worktreeKey: string): boolean {
   const { layouts } = usePanelLayoutStore.getState();
   const layout = layouts[worktreeKey];
@@ -2460,9 +1768,6 @@ function withEdgeLeaf(
 
   let serialized: ISerializedGrid;
   if (matched) {
-    // Same axis: splice the new leaf into the root branch at the edge
-    // index, scaling the existing children into the remaining extent so
-    // the new group lands at exactly `newSize`.
     const scale = (axisTotal - newSize) / axisTotal;
     const scaled: ISerializedNode[] = engine.root.data.map((child) => ({
       ...child,
@@ -2479,11 +1784,6 @@ function withEdgeLeaf(
       height: engine.height,
     };
   } else {
-    // Orthogonal axis: wrap — the old root becomes a branch child of a
-    // new, flipped root whose only other child is the new leaf. A
-    // single-child old root (always a lone leaf: the engine promotes a
-    // single-BRANCH-child root's child to be the root) is inlined
-    // directly to avoid creating a non-root single-child branch.
     const remainder = axisTotal - newSize;
     const wrapped: ISerializedNode =
       engine.root.data.length === 1
@@ -2500,8 +1800,6 @@ function withEdgeLeaf(
       root: {
         type: 'branch',
         data: insertAtStart ? [newLeaf, wrapped] : [wrapped, newLeaf],
-        // A root branch's `size` is its extent ORTHOGONAL to its own
-        // stacking axis (engine serialization convention).
         size:
           requiredOrientation === Orientation.VERTICAL
             ? engine.width
@@ -2515,10 +1813,6 @@ function withEdgeLeaf(
 
   return serialized;
 }
-
-// ---------------------------------------------------------------------------
-// Store
-// ---------------------------------------------------------------------------
 
 export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
   const gridSashChangeSubscriptions = new Map<
@@ -2601,12 +1895,11 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       for (const seed of descriptor.groups) {
         const groupId = seed.groupId ?? generateId('group');
         if (leafViews.has(groupId)) {
-          continue; // Ignore duplicate seed group ids.
+          continue;
         }
         const view = createLeafView(groupId);
         leafViews.set(groupId, view);
         if (seed.kind === undefined) {
-          // Kind-less seed: an EMPTY group (see DefaultLayoutGroupSeed).
           groups[groupId] = { tabs: [], activePanelId: null };
         } else {
           const panelId = seed.panelId ?? generateId('panel');
@@ -2675,7 +1968,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       }
       const newGroupId = seed?.groupId ?? generateId('group');
       if (layout.leafViews.has(newGroupId)) {
-        return null; // Seeded group ids must be unique within the layout.
+        return null;
       }
       if (seed !== undefined && isPanelKindExcluded(worktreeKey, seed.kind)) {
         return null;
@@ -2687,8 +1980,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         expandGroupInWork(work.grid, work, groupId);
       }
       const newView = createLeafView(newGroupId);
-      // addView exits any maximized state itself (engine behavior); the
-      // commit reconciles maximizedGroupId.
       work.grid.addView(
         newView,
         Sizing.Split,
@@ -2701,12 +1992,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         if (maximized !== undefined) work.grid.maximizeView(maximized);
       }
 
-      // Per-entity split decision: an unseeded split creates an EMPTY group
-      // (cloning the active tab would duplicate an entity binding); an
-      // explicit seed creates one fresh tab of its kind. Seeded splits do
-      // NOT enforce family instance-key uniqueness — deterministic builders
-      // (default layout) own their seeds; interactive creation goes through
-      // `addTab`, which does enforce it.
       const tabs: PanelTabDescriptor[] = seed
         ? [
             {
@@ -2731,8 +2016,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
     },
 
     addTab: (worktreeKey, groupId, kind, opts): string | null => {
-      // Browser WebContentsViews are positioned relative to the main window
-      // and therefore may never be hosted by an auxiliary-window layout.
       if (kind === 'browser' && isAuxPanelLayoutKey(worktreeKey)) {
         return null;
       }
@@ -2759,18 +2042,17 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       const familyKeys = collectFamilyLayoutKeys(layouts, worktreeKey);
       const panelId = opts?.panelId ?? generateId('panel');
       if (familyHasPanelId(layouts, familyKeys, panelId)) {
-        return null; // Seeded panel ids must be unique within the family.
+        return null;
       }
 
+      const contentId = newTabContentId(layouts, familyKeys, panelId);
       const newTab: PanelTabDescriptor = {
         panelId,
         kind,
         ...(opts?.title !== undefined ? { title: opts.title } : {}),
         ...(opts?.instance !== undefined ? { instance: opts.instance } : {}),
+        ...(contentId !== undefined ? { contentId } : {}),
       };
-      // Per-entity uniqueness: a tab bound to the same entity (or a second
-      // singleton of the same kind) must not open twice anywhere in the
-      // worktree's layout family.
       if (
         familyHasInstanceKey(layouts, familyKeys, getPanelInstanceKey(newTab))
       ) {
@@ -2785,8 +2067,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         opts?.openFirstChatPanel &&
         canOpenFirstChatPanel(worktreeKey)
       ) {
-        // Add the bound tab and the full-height column in one commit. A temporary
-        // tab in the source group would replace the user's selected editor.
         const id = generateId('group');
         const tree = withEdgeLeaf(
           work.grid.serialize(),
@@ -2824,8 +2104,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
 
     updateTabInstanceTitle: (worktreeKey, panelId, title): void => {
       const layouts = get().layouts;
-      // The panel may live in an aux layout of the worktree's family (the
-      // sync bridge addresses panels by worktree, not by layout).
       for (const layoutKey of collectFamilyLayoutKeys(layouts, worktreeKey)) {
         const layout = layouts[layoutKey];
         if (!layout) continue;
@@ -2835,7 +2113,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           );
           if (!tab) continue;
           if (tab.title === title) {
-            return; // No-op when unchanged.
+            return;
           }
           const work = startWork(layout);
           work.groups[groupId] = {
@@ -2863,8 +2141,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         group?.tabs.filter((tab) => isCloseProtectedTab(worktreeKey, tab)) ??
         [];
       if (group && protectedTabs.length > 0) {
-        // A protected tab (a busy chat) keeps its group: close the rest and
-        // report that the group itself stayed.
         const protectedIds = new Set(protectedTabs.map((tab) => tab.panelId));
         const closeIds = group.tabs
           .filter((tab) => !protectedIds.has(tab.panelId))
@@ -2923,11 +2199,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
 
       const tabs = [...group.tabs];
       const [movedTab] = tabs.splice(fromIndex, 1);
-      // Clamp the target index to the dragged tab's OWN partition so a reorder
-      // can never cross the pinned/unpinned boundary in the array (pinned tabs
-      // occupy `[0, pinnedCount)`, unpinned `[pinnedCount, end]`). A tab
-      // dragged over the other partition's strip therefore lands at the
-      // boundary of its own partition instead of repinning/unpinning it.
       const pinnedCount = tabs.filter((tab) => tab.pinned === true).length;
       const [lowerBound, upperBound] =
         movedTab.pinned === true
@@ -2948,7 +2219,13 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       commitWork(worktreeKey, work);
     },
 
-    replaceTab: (worktreeKey, groupId, panelId, replacement): boolean => {
+    replaceTab: (
+      worktreeKey,
+      groupId,
+      panelId,
+      replacement,
+      options,
+    ): boolean => {
       const layouts = get().layouts;
       const layout = layouts[worktreeKey];
       const group = layout?.groups[groupId];
@@ -2981,10 +2258,17 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       }
 
       const previous = group.tabs[tabIndex];
+      const contentId =
+        options?.keepContent === true || replacement.panelId === panelId
+          ? (previous.contentId ?? previous.panelId)
+          : newTabContentId(layouts, familyKeys, replacement.panelId);
       const tabs = [...group.tabs];
       tabs[tabIndex] = {
         ...replacement,
         ...(previous.pinned === true ? { pinned: true } : {}),
+        ...(contentId !== undefined && contentId !== replacement.panelId
+          ? { contentId }
+          : {}),
       };
       const work = startWork(layout);
       work.groups[groupId] = {
@@ -3084,8 +2368,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       const work = startWork(layout);
       let removedGroup = false;
       for (const id of targetIds) {
-        // Each detach re-reads work.groups and fixes up the active tab; once
-        // the group is emptied/removed, later detaches for it no-op.
         if (workDetachTab(work, groupId, id, keepsEmptyGroups(worktreeKey))) {
           removedGroup = true;
         }
@@ -3097,7 +2379,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
     },
 
     setTabPinned: (worktreeKey, groupId, panelId, pinned): void => {
-      // Pinning never changes group topology, so Minimal mode allows it too.
       const layout = get().layouts[worktreeKey];
       const group = layout?.groups[groupId];
       if (!layout || !group) {
@@ -3108,7 +2389,7 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         return;
       }
       if ((current.pinned === true) === pinned) {
-        return; // Already in the requested state: no commit.
+        return;
       }
 
       const updatedTab: PanelTabDescriptor = pinned
@@ -3120,11 +2401,11 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
             ...(current.instance !== undefined
               ? { instance: current.instance }
               : {}),
+            ...(current.contentId !== undefined
+              ? { contentId: current.contentId }
+              : {}),
           };
       const remaining = group.tabs.filter((tab) => tab.panelId !== panelId);
-      // Boundary between the pinned prefix and unpinned suffix. Pinning lands
-      // at the end of the pinned partition; unpinning lands at the start of the
-      // unpinned partition. Both resolve to this same index.
       const insertIndex = remaining.filter((tab) => tab.pinned === true).length;
       const tabs = [...remaining];
       tabs.splice(insertIndex, 0, updatedTab);
@@ -3147,8 +2428,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       const source = layout.leafViews.get(sourceGroupId);
       if (!source || layout.leafViews.size < 2) return false;
 
-      // Move the existing view, keeping every tab, its selection and its live
-      // portal together. The layout is published only once, on release.
       const work = startWork(layout);
       if (targetGroupId !== null && work.groups[targetGroupId]?.collapsed)
         return false;
@@ -3203,7 +2482,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
 
       if (edge === 'center') {
         if (sourceGroupId === targetGroupId) {
-          // Dropping onto its own group just activates the tab.
           work.groups[targetGroupId] = {
             ...work.groups[targetGroupId],
             activePanelId: panelId,
@@ -3266,8 +2544,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         activePanelId: movedTab.panelId,
       };
       work.revision += 1;
-      // With the new group added first, an emptied source group can always
-      // be removed (the grid holds >= 2 views) — including source === target.
       if (
         workDetachTab(
           work,
@@ -3296,16 +2572,13 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       }
       const { sourceGroupId, movedTab, probe, newSize } = plan;
 
-      // Mirror movePanel/addView semantics: topology mutations exit any
-      // maximized state — and the rebuild must serialize WITHOUT hidden/
-      // maximized leaves so the transformed tree is canonical.
       const hadMaximized = layout.grid.hasMaximizedView();
       if (hadMaximized) {
         layout.grid.exitMaximizedView();
       }
       const engine = hadMaximized ? layout.grid.serialize() : probe;
       if (engine.root.type !== 'branch') {
-        return false; // Unreachable: re-serialize preserves the branch root.
+        return false;
       }
 
       const newGroupId = generateId('group');
@@ -3321,13 +2594,9 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           new LivePanelLeafDeserializer(liveViews),
         );
       } catch {
-        // Unreachable by construction (every id in the transformed tree maps
-        // to a live view); defensively drop the new view and bail.
         newView.dispose();
         return false;
       }
-      // Same dimensions as the serialized tree, so recorded sizes apply
-      // verbatim (no proportional rescale) and the new group gets `newSize`.
       newGrid.layout(engine.width, engine.height);
 
       const oldGrid = layout.grid;
@@ -3340,8 +2609,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       };
       work.maximizedGroupId = null;
       work.revision += 1;
-      // With the new group added first, an emptied source group can always
-      // be removed (the new grid holds >= 2 views).
       workDetachTab(
         work,
         sourceGroupId,
@@ -3349,15 +2616,8 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         keepsEmptyGroups(worktreeKey),
         true,
       );
-      // The grid was rebuilt (a root-edge insertion can shift adjacency for
-      // OTHER already-collapsed leaves, not just the source group), so the
-      // sweep always runs here — against `work.grid`, the NEW grid — rather
-      // than only when the source group was removed.
       expandStaleCollapsesInWork(work);
       workFocusGroup(work, newGroupId);
-      // Dispose the old grid only AFTER the new grid adopted the live leaf
-      // elements (same ordering as restoreLayout). Leaf views are shared
-      // with the new grid and intentionally NOT disposed.
       oldGrid.dispose();
       commitWork(worktreeKey, work);
       return true;
@@ -3399,8 +2659,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       if (!layout || layout.activeGroupId === null) {
         return null;
       }
-      // With a maximized group only one group is visible; directional focus
-      // has no spatial meaning until the layout is restored.
       if (layout.maximizedGroupId !== null) {
         return null;
       }
@@ -3416,7 +2674,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           splitDirectionToGridDirection(direction),
         );
       } catch {
-        // getNeighborViews throws before the grid's first layout.
         return null;
       }
 
@@ -3430,7 +2687,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         return null;
       }
 
-      // MRU tiebreak among boundary neighbors (doc 04 focus pattern).
       let target = candidateIds[0];
       let bestRank = Number.POSITIVE_INFINITY;
       for (const id of candidateIds) {
@@ -3453,7 +2709,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       }
 
       if (maximized) {
-        // The engine throws when maximizing with fewer than two views.
         if (layout.leafViews.size < 2) {
           return;
         }
@@ -3464,11 +2719,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           return;
         }
         const work = startWork(layout);
-        // A collapsed group is pinned to the bar size and cannot be
-        // maximized as-is; expand it first (same transaction) so "Full
-        // screen" from a collapsed group's overflow menu reads as
-        // expand-then-maximize. Every overflow action except "Close all"
-        // expands a collapsed group.
         if (layout.groups[groupId]?.collapsed !== undefined) {
           expandGroupInWork(work.grid, work, groupId);
         }
@@ -3506,139 +2756,114 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       commitWork(worktreeKey, work);
     },
 
-    // Opening and closing a group slides the panels to their new places
-    // rather than jumping (`animatePanelLayoutChange`), except when a window
-    // resize folds or opens the Side Panel: the grid lays out again on every
-    // frame of the drag, so a slide from the frame it started in ran against
-    // the window and sprang back when it ended.
-    collapseGroup: (worktreeKey, groupId, options): boolean =>
-      animatePanelLayoutChange(
-        layoutAnimationRoot(get().layouts[worktreeKey]),
-        (): boolean => {
-          forgetNarrowCollapse(worktreeKey, groupId);
-          const layout = get().layouts[worktreeKey];
-          const view = layout?.leafViews.get(groupId);
-          const group = layout?.groups[groupId];
-          if (!layout || !view || group === undefined) {
-            return false;
-          }
-          if (
-            layout.maximizedGroupId !== null ||
-            group.collapsed !== undefined
-          ) {
-            return false;
-          }
-          const snapshot = buildLayoutCollapseSnapshot(
-            layout.grid,
-            layout.groups,
-          );
-          if (snapshot === null) {
-            return false;
-          }
-          const affordance = getCollapseAffordance(snapshot, groupId);
-          if (affordance.state !== 'enabled') {
-            return false;
-          }
-          const edge = affordance.edge;
-          const axis = collapseEdgeAxis(edge);
-          const current = layout.grid.getViewSize(view);
-          const expandedSize =
-            axis === 'horizontal' ? current.width : current.height;
-          const work = startWork(layout);
+    collapseGroup: (worktreeKey, groupId, options): boolean => {
+      forgetNarrowCollapse(worktreeKey, groupId);
+      const layout = get().layouts[worktreeKey];
+      const view = layout?.leafViews.get(groupId);
+      const group = layout?.groups[groupId];
+      if (!layout || !view || group === undefined) {
+        return false;
+      }
+      if (layout.maximizedGroupId !== null || group.collapsed !== undefined) {
+        return false;
+      }
+      const snapshot = buildLayoutCollapseSnapshot(layout.grid, layout.groups);
+      if (snapshot === null) {
+        return false;
+      }
+      const affordance = getCollapseAffordance(snapshot, groupId);
+      if (affordance.state !== 'enabled') {
+        return false;
+      }
+      const edge = affordance.edge;
+      const axis = collapseEdgeAxis(edge);
+      const current = layout.grid.getViewSize(view);
+      const expandedSize =
+        axis === 'horizontal' ? current.width : current.height;
+      const work = startWork(layout);
+      work.groups[groupId] = {
+        ...group,
+        collapsed: {
+          edge,
+          expandedSize,
+          ...(options?.auto === true ? { auto: true } : {}),
+        },
+      };
+      if (!hasFixedTopology(worktreeKey))
+        syncCollapsedBranches(
+          layout.grid,
+          work.groups,
+          work.leafViews,
+          affordance.branchEdge !== undefined,
+          true,
+        );
+      const siblingId = getInnerCollapseSibling(snapshot, groupId, edge);
+      const sibling =
+        siblingId === null ? undefined : layout.leafViews.get(siblingId);
+      const branchOwnsSizing = affordance.branchEdge !== undefined;
+      if (!branchOwnsSizing && sibling !== undefined) {
+        resizeInnerCollapsedGroup(
+          layout.grid,
+          view,
+          sibling,
+          edge,
+          PANEL_COLLAPSED_BAR_SIZE,
+          true,
+        );
+      } else if (!branchOwnsSizing) {
+        if (axis === 'horizontal') {
+          view.setConstraints({
+            minimumWidth: PANEL_COLLAPSED_BAR_SIZE,
+            maximumWidth: PANEL_COLLAPSED_BAR_SIZE,
+          });
+        } else {
+          view.setConstraints({
+            minimumHeight: PANEL_COLLAPSED_BAR_SIZE,
+            maximumHeight: PANEL_COLLAPSED_BAR_SIZE,
+          });
+        }
+        layout.grid.resizeView(view, {
+          width:
+            axis === 'horizontal' ? PANEL_COLLAPSED_BAR_SIZE : current.width,
+          height:
+            axis === 'vertical' ? PANEL_COLLAPSED_BAR_SIZE : current.height,
+        });
+      }
+      if (hasFixedTopology(worktreeKey)) {
+        layout.grid.setViewVisible(view, false);
+      }
+      work.revision += 1;
+      commitWork(worktreeKey, work);
+      return true;
+    },
+
+    expandGroup: (worktreeKey, groupId, options): boolean => {
+      forgetNarrowCollapse(worktreeKey, groupId);
+      const layout = get().layouts[worktreeKey];
+      if (!layout || layout.groups[groupId]?.collapsed === undefined) {
+        return false;
+      }
+      const work = startWork(layout);
+      if (!expandGroupInWork(work.grid, work, groupId)) {
+        return false;
+      }
+      const activatePanelId = options?.activatePanelId;
+      if (activatePanelId !== undefined) {
+        const group = work.groups[groupId];
+        if (group.tabs.some((tab) => tab.panelId === activatePanelId)) {
           work.groups[groupId] = {
             ...group,
-            collapsed: {
-              edge,
-              expandedSize,
-              ...(options?.auto === true ? { auto: true } : {}),
-            },
+            activePanelId: activatePanelId,
           };
-          if (!hasFixedTopology(worktreeKey))
-            // Capture the containing splits before any leaf gives its space away.
-            syncCollapsedBranches(
-              layout.grid,
-              work.groups,
-              work.leafViews,
-              affordance.branchEdge !== undefined,
-              true,
-            );
-          const siblingId = getInnerCollapseSibling(snapshot, groupId, edge);
-          const sibling =
-            siblingId === null ? undefined : layout.leafViews.get(siblingId);
-          if (affordance.branchEdge !== undefined) {
-            // The containing branch now owns sizing; keep the descendant state only.
-          } else if (sibling !== undefined) {
-            resizeInnerCollapsedGroup(
-              layout.grid,
-              view,
-              sibling,
-              edge,
-              PANEL_COLLAPSED_BAR_SIZE,
-              true,
-            );
-          } else {
-            if (axis === 'horizontal') {
-              view.setConstraints({
-                minimumWidth: PANEL_COLLAPSED_BAR_SIZE,
-                maximumWidth: PANEL_COLLAPSED_BAR_SIZE,
-              });
-            } else {
-              view.setConstraints({
-                minimumHeight: PANEL_COLLAPSED_BAR_SIZE,
-                maximumHeight: PANEL_COLLAPSED_BAR_SIZE,
-              });
-            }
-            layout.grid.resizeView(view, {
-              width:
-                axis === 'horizontal'
-                  ? PANEL_COLLAPSED_BAR_SIZE
-                  : current.width,
-              height:
-                axis === 'vertical' ? PANEL_COLLAPSED_BAR_SIZE : current.height,
-            });
-          }
-          if (hasFixedTopology(worktreeKey)) {
-            layout.grid.setViewVisible(view, false);
-          }
-          work.revision += 1;
-          commitWork(worktreeKey, work);
-          return true;
-        },
-        { animate: options?.animate },
-      ),
-
-    expandGroup: (worktreeKey, groupId, options): boolean =>
-      animatePanelLayoutChange(
-        layoutAnimationRoot(get().layouts[worktreeKey]),
-        (): boolean => {
-          forgetNarrowCollapse(worktreeKey, groupId);
-          const layout = get().layouts[worktreeKey];
-          if (!layout || layout.groups[groupId]?.collapsed === undefined) {
-            return false;
-          }
-          const work = startWork(layout);
-          if (!expandGroupInWork(work.grid, work, groupId)) {
-            return false;
-          }
-          const activatePanelId = options?.activatePanelId;
-          if (activatePanelId !== undefined) {
-            const group = work.groups[groupId];
-            if (group.tabs.some((tab) => tab.panelId === activatePanelId)) {
-              work.groups[groupId] = {
-                ...group,
-                activePanelId: activatePanelId,
-              };
-            }
-          }
-          work.revision += 1;
-          if (options?.focus !== false) {
-            workFocusGroup(work, groupId);
-          }
-          commitWork(worktreeKey, work);
-          return true;
-        },
-        { animate: options?.animate },
-      ),
+        }
+      }
+      work.revision += 1;
+      if (options?.focus !== false) {
+        workFocusGroup(work, groupId);
+      }
+      commitWork(worktreeKey, work);
+      return true;
+    },
 
     ensureGroupExpanded: (worktreeKey, groupId, options): void => {
       const layout = get().layouts[worktreeKey];
@@ -3656,9 +2881,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         return;
       }
       const work = startWork(layout);
-      // Collapsed groups have no meaningful "even" share of the grid; expand
-      // them all first, within this same work transaction, before computing
-      // the even distribution.
       let expanded = false;
       for (const groupId of Object.keys(work.groups)) {
         if (
@@ -3676,8 +2898,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         layout.grid.serialize(),
       );
       if (hadMaximized) {
-        // distributeViewSizes exits maximize; that is a visibility topology
-        // change the host must re-render for.
         work.maximizedGroupId = null;
       }
       if (hadMaximized || expanded) {
@@ -3697,9 +2917,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       const previousHeight = layout.grid.height;
       const widthScale = previousWidth > 0 ? width / previousWidth : 1;
       const heightScale = previousHeight > 0 ? height / previousHeight : 1;
-      // Expanded-size metadata does not affect the render projection. Prepare
-      // a fresh groups record so selectors observe the metadata update while
-      // resize frames keep the existing layout record and view-model identities.
       const scaledGroups = scaleCollapsedGroupRestoreSizes(
         layout.groups,
         widthScale,
@@ -3774,8 +2991,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       if (!root) {
         return null;
       }
-      // Orientation passes through numerically for engine serialized-grid
-      // parity (engine Orientation.VERTICAL = 0, HORIZONTAL = 1).
       const orientation: 0 | 1 =
         engine.orientation === Orientation.VERTICAL ? 0 : 1;
 
@@ -3809,46 +3024,29 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           ? restoredHeight / migrated.grid.height
           : 1;
 
-      // Rebuild group metadata from the persisted leaves, rejecting
-      // duplicate group/panel ids — and duplicate instance keys — anywhere
-      // in the tree, plus entity-bound tabs missing their required instance
-      // binding (the legacy-layout fallback trigger: pre-instance kind-only
-      // files fail here and the caller builds the new default layout).
       const leaves: ISerializedPanelLeafNode[] = [];
       collectProtocolLeaves(migrated.grid.root, leaves);
       if (leaves.length === 0) {
         return false;
       }
       const groups: Record<string, PanelGroupState> = {};
-      // Collected but not yet trusted: a persisted `collapsed` claim is only
-      // applied after `planRestoredCollapses` re-derives eligibility against
-      // the restored geometry (a claim whose tree no longer supports it
-      // silently drops — degrade to expanded, never break the layout).
       const requestedCollapses = new Map<string, PanelCollapsedState>();
       const seenPanelIds = new Set<string>();
       const seenInstanceKeys = new Set<string>();
-      // `pipeline-execution` / `subagent-chat` restore rules, scoped to those
-      // kinds (every other kind keeps the reject-the-file checks below): a
-      // tab that fails its binding contract, or whose run/subagent is already
-      // bound earlier in this file or in ANOTHER live layout of this
-      // worktree's family, is dropped and the rest of the file restores.
-      //
-      // Why the family check lives here rather than in the protocol or the
-      // persistence bridge: main and popped-out layouts restore separately.
-      // The bridge (`ensureWorktreePanelLayout`) restores the main grid first
-      // and only then hands each `poppedOut` entry, in file order, to
-      // `panelWindowsStore.restorePoppedWindow`, which rebuilds that window
-      // through this same action under its own `#aux:` key. This is the only
-      // point that sees both sides, and that ordering makes "keep the first"
-      // mean "main layout first, then windows in file order". (The protocol's
-      // `migratePanelLayout` above already drops malformed bindings; the
-      // contract check below restates that rule as defense in depth.)
+      const contentIds = new Map<string, string>();
+      for (const group of Object.values(
+        get().layouts[worktreeKey]?.groups ?? {},
+      )) {
+        for (const tab of group.tabs) {
+          if (tab.contentId !== undefined)
+            contentIds.set(tab.panelId, tab.contentId);
+        }
+      }
+      const takenContentIds = new Set(contentIds.values());
       const otherFamilyBoundKeys = collectOtherFamilyDroppableBoundKeys(
         get().layouts,
         worktreeKey,
       );
-      // Kinds this layout's scope can't serve are dropped, so no restore,
-      // default or layout conversion brings one back.
       const scopeExcluded = scopeExcludedKinds?.(worktreeKey);
       for (const leaf of leaves) {
         if (groups[leaf.groupId] !== undefined) {
@@ -3876,15 +3074,18 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           if (!satisfiesInstanceContract(panel.kind, panel.instance)) {
             return false;
           }
-          // Singleton kinds take no binding: accept the file, drop the data.
           const instance = isSingletonPanelKind(panel.kind)
             ? undefined
             : panel.instance;
+          const contentId =
+            contentIds.get(panel.panelId) ??
+            (takenContentIds.has(panel.panelId)
+              ? generateId('panel')
+              : undefined);
           const descriptor: PanelTabDescriptor = {
             panelId: panel.panelId,
             kind: panel.kind,
-            // Rehydrate the persisted instance title; clamp defensively (a
-            // hand-edited file may exceed the cap — validation accepts it).
+            ...(contentId !== undefined ? { contentId } : {}),
             ...(panel.title !== undefined
               ? { title: clampPanelTitle(panel.title) }
               : {}),
@@ -3898,14 +3099,11 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           seenInstanceKeys.add(instanceKey);
           tabs.push(descriptor);
         }
-        // Normalize referential integrity: activePanelId must be a tab.
         const activePanelId =
           leaf.activePanelId !== null &&
           tabs.some((tab) => tab.panelId === leaf.activePanelId)
             ? leaf.activePanelId
             : (tabs[0]?.panelId ?? null);
-        // Enforce the pinned-prefix invariant on read, so a hand-edited file
-        // whose tabs interleave partitions still restores to a canonical order.
         groups[leaf.groupId] = {
           tabs: partitionTabsByPinned(tabs),
           activePanelId,
@@ -3926,7 +3124,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         migrated.grid.root,
         migrated.grid.orientation,
       );
-      // The engine requires a branch root; wrap a bare-leaf root file.
       const root: ISerializedNode =
         engineRoot.type === 'branch'
           ? engineRoot
@@ -3963,8 +3160,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
 
       grid.layout(restoredWidth, restoredHeight);
 
-      // Wholesale rebuild: dispose the previous grid only after the new one
-      // is fully built, so a corrupt file never destroys live state.
       const previous = get().layouts[worktreeKey];
       if (previous) {
         disposeLayoutRecord(previous);
@@ -3972,13 +3167,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
 
       const leafOrder = collectLeafOrder(grid);
 
-      // Replay persisted collapse claims against the RESTORED geometry, in
-      // leaf order, via the same eligibility algorithm live collapse uses.
-      // Structurally stale claims (e.g. two leaves both claiming collapsed,
-      // or a claim whose parent/adjacency no longer qualifies) silently drop
-      // — degrade to expanded, never break the layout. Skipped entirely
-      // under maximize: geometry is degenerate (only one leaf visible/sized)
-      // so eligibility cannot be evaluated meaningfully.
       if (!grid.hasMaximizedView()) {
         const requestedEdges = new Map<string, PanelCollapseEdge>();
         for (const groupId of leafOrder) {
@@ -4000,25 +3188,8 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         if (!hasFixedTopology(worktreeKey))
           syncCollapsedBranches(grid, groups, deserializer.views);
         acceptedEdges.forEach((edge, groupId) => {
-          const claim = requestedCollapses.get(groupId);
           const view = deserializer.views.get(groupId);
-          const group = groups[groupId];
-          if (
-            claim === undefined ||
-            view === undefined ||
-            group === undefined
-          ) {
-            return;
-          }
-          // Advanced saved a visible, compact strip. A drawer hidden by its
-          // toggle has visible=false. Keep that distinction on the first mount
-          // and subsequent focus changes without changing the saved format.
-          groups[groupId] = {
-            ...group,
-            collapsed: claim,
-            keepCollapsedBar:
-              !hasFixedTopology(worktreeKey) && grid.isViewVisible(view),
-          };
+          if (view === undefined) return;
           grid.setViewVisible(view, !hasFixedTopology(worktreeKey));
           if (collapseEdgeAxis(edge) === 'horizontal') {
             view.setConstraints({
@@ -4054,8 +3225,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         ? (leaves.find((leaf) => leaf.maximized === true)?.groupId ?? null)
         : null;
 
-      // Rebuilding a live grid can carry its temporary width fold through.
-      // An expanded restore has to fit again at the next measured width.
       if (!groups[FIXED_SIDE_PANEL_GROUP_ID]?.collapsed) {
         narrowCollapsedSidePanels.delete(worktreeKey);
         lastFittedWidths.delete(worktreeKey);
@@ -4104,22 +3273,14 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       if (!group || !source.leafViews.get(groupId)) {
         return false;
       }
-      // The source grid must keep at least one view (engine invariant), so
-      // the last remaining group cannot be extracted.
       if (source.leafViews.size < 2) {
         return false;
       }
 
-      // Remove the group from the SOURCE first (this is the only step that
-      // can fail), then build the target layout around the moved tabs. The
-      // target leaf reuses the same groupId, so chrome/test ids stay stable
-      // across the pull-out.
       const sourceWork = startWork(source);
       if (!workRemoveGroup(sourceWork, groupId)) {
         return false;
       }
-      // The extracted leaf's removal can promote/re-adjacent surviving
-      // source-layout leaves (same staleness as closeGroup).
       expandStaleCollapsesInWork(sourceWork);
 
       const targetView = createLeafView(groupId);
@@ -4172,9 +3333,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
       }
 
       const sourceWork = startWork(source);
-      // A single-tab pop-out leaves its source leaf as an empty panel group.
-      // This preserves the exact grid slot so merge-back can restore the tab
-      // without guessing at topology or attaching it to an unrelated group.
       if (group.tabs.length === 1) {
         if (group.collapsed !== undefined) {
           expandGroupInWork(sourceWork.grid, sourceWork, groupId);
@@ -4217,8 +3375,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         return false;
       }
 
-      // Receiving group: most-recently-active (matching close-focus
-      // semantics), falling back to leaf order.
       let targetGroupId =
         options?.preferredGroupId !== undefined &&
         target.groups[options.preferredGroupId] !== undefined
@@ -4231,10 +3387,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         return false;
       }
 
-      // Collision scope: the TARGET's whole layout family minus the source
-      // layout itself (the source is being consumed, so its own tabs must
-      // not count as "already open" — during merge-back the aux source is
-      // part of the same family as the target main layout).
       const layouts = get().layouts;
       const collisionScopeKeys = collectFamilyLayoutKeys(
         layouts,
@@ -4304,11 +3456,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
           targetGroupId = preferredGroupId;
         }
       }
-      // A collapsed receiving group must expand before adopting tabs —
-      // merging via a fresh group object would drop the `collapsed` metadata
-      // while the live view stayed pinned at the collapsed bar size
-      // (metadata/engine divergence). Same pattern as addTab/movePanel/
-      // splitGroup.
       if (work.groups[targetGroupId]?.collapsed !== undefined) {
         expandGroupInWork(work.grid, work, targetGroupId);
       }
@@ -4320,7 +3467,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
         : (adopted[0]?.panelId ?? targetGroup.activePanelId);
       work.groups[targetGroupId] = {
         ...targetGroup,
-        // Keep the pinned prefix intact after adopting the source's tabs.
         tabs: partitionTabsByPinned([...targetGroup.tabs, ...adopted]),
         activePanelId,
       };
@@ -4357,14 +3503,6 @@ export const usePanelLayoutStore = create<PanelLayoutState>((set, get) => {
   };
 });
 
-// ---------------------------------------------------------------------------
-// Keys, getters, and selector helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Builds the per-worktree layout key. Matches the `chatStore` convention of
- * keying worktree-scoped state by `${projectId}/${worktreeId}`.
- */
 export function makeWorktreePanelKey(
   projectId: string,
   worktreeId: string,
@@ -4372,20 +3510,8 @@ export function makeWorktreePanelKey(
   return `${projectId}/${worktreeId}`;
 }
 
-/**
- * Separator between a worktree key and an auxiliary-window suffix. `#` can
- * never appear in a worktree key (project/worktree ids match
- * `/^[a-z0-9][a-z0-9-]*$/`), so aux keys are unambiguous.
- */
 const AUX_LAYOUT_KEY_SEPARATOR = '#aux:';
 
-/**
- * Builds the layout key for a pulled-out (auxiliary window) layout of a
- * worktree: `${worktreeKey}#aux:${auxWindowId}`. Aux layouts live in the same
- * store as worktree layouts and never get their own file: the persistence
- * bridge folds them into the OWNING worktree's `panel-layout.json` as
- * `poppedOut` entries (Phase 9).
- */
 export function makeAuxPanelLayoutKey(
   worktreeKey: string,
   auxWindowId: string,
@@ -4393,22 +3519,15 @@ export function makeAuxPanelLayoutKey(
   return `${worktreeKey}${AUX_LAYOUT_KEY_SEPARATOR}${auxWindowId}`;
 }
 
-/** Whether a layout key addresses an auxiliary-window layout. */
 export function isAuxPanelLayoutKey(layoutKey: string): boolean {
   return layoutKey.includes(AUX_LAYOUT_KEY_SEPARATOR);
 }
 
-/**
- * The owning worktree key of an auxiliary-window layout key, or `null` when
- * the key is not an aux key. The `#` separator can never appear in a
- * worktree key, so the first occurrence is unambiguous.
- */
 export function getAuxPanelLayoutOwnerKey(layoutKey: string): string | null {
   const separator = layoutKey.indexOf(AUX_LAYOUT_KEY_SEPARATOR);
   return separator === -1 ? null : layoutKey.slice(0, separator);
 }
 
-/** Non-reactive controller lookup for imperative callers (host effects, tests). */
 export function getPanelGridController(
   worktreeKey: string,
 ): PanelGridController | null {
@@ -4417,18 +3536,12 @@ export function getPanelGridController(
   );
 }
 
-/** Non-reactive view-model lookup for one-shot reads. */
 export function getPanelLayoutViewModel(
   worktreeKey: string,
 ): PanelLayoutViewModel | null {
   return usePanelLayoutStore.getState().layouts[worktreeKey]?.viewModel ?? null;
 }
 
-/**
- * The selected panel of the focused group: the one a panel chord such as
- * close tab or tab cycling acts on. Null when the layout or its focused group
- * has none.
- */
 export function getActivePanelId(worktreeKey: string): string | null {
   const viewModel = getPanelLayoutViewModel(worktreeKey);
   if (viewModel === null || viewModel.activeGroupId === null) return null;
@@ -4438,11 +3551,6 @@ export function getActivePanelId(worktreeKey: string): string | null {
   );
 }
 
-/**
- * Reactive view-model selector. The view-model is an eagerly derived stable
- * snapshot, so a plain selector suffices — a commit for another worktree
- * returns the same object reference and skips the re-render.
- */
 export function usePanelLayoutViewModel(
   worktreeKey: string | null,
 ): PanelLayoutViewModel | null {
@@ -4453,11 +3561,6 @@ export function usePanelLayoutViewModel(
   );
 }
 
-/**
- * Reactive controller selector for the grid host. The controller object is
- * stable across non-topology commits and changes when `revision` bumps or
- * the grid is rebuilt wholesale.
- */
 export function usePanelGridController(
   worktreeKey: string | null,
 ): PanelGridController | null {
@@ -4468,27 +3571,11 @@ export function usePanelGridController(
   );
 }
 
-/**
- * The reveal-relevant state of one group, sampled BEFORE a mutation runs.
- *
- * Both "Full screen" on a collapsed group's overflow menu and a tab drop on a
- * collapsed bar expand the group inside the same transaction that performs
- * them, so a host that needs to know whether its gesture *revealed* the group
- * has to read the collapsed flag first. Two hosts need that ordering — the
- * shared grid surface and the desktop's auxiliary window, which routes none
- * of its gestures through the shared surface — and restating the read at each
- * call site made the subtle part (read-before-mutate, and that `collapsed` is
- * an optional descriptor rather than a boolean) something two files had to
- * keep in lockstep by hand.
- */
 export interface PanelGroupRevealState {
-  /** Whether the group is collapsed right now. */
   readonly collapsed: boolean;
-  /** The group's active tab, which a group-level reveal exposes. */
   readonly activePanelId?: string;
 }
 
-/** Sample {@link PanelGroupRevealState} for a group. */
 export function readPanelGroupRevealState(
   layoutKey: string,
   groupId: string,

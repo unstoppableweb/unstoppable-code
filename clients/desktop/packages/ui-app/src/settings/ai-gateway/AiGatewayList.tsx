@@ -83,16 +83,10 @@ import {
 } from './ai-gateway-copy';
 import { OrganizationAiGatewayLoading } from './ai-gateway-skeleton';
 
-/** A gateway's name as the list shows it: its own, else its host. */
 export function listGatewayName(gateway: AiGatewayEntry): string {
   return gateway.displayName ?? gatewayHostname(gateway.baseUrl);
 }
 
-/**
- * The note shown above the list when the default changed on its own: the
- * old default was switched off or removed (CAN-10010 decision 13), so the
- * next gateway that's on took its place. It stays until the page is left.
- */
 export function defaultChangeNote(
   before: AiGatewayList,
   after: AiGatewayList,
@@ -104,33 +98,19 @@ export function defaultChangeNote(
   const still = after.gateways.find(
     (gateway) => gateway.gatewayId === previous.gatewayId,
   );
-  // Make default moved it on purpose: nothing to explain.
   if (still?.enabled) return null;
   const owner = personal ? 'your' : 'the';
   const reason = still ? 'is off' : 'was removed';
   return `${listGatewayName(next)} is now ${owner} default gateway, because ${listGatewayName(previous)} ${reason}.`;
 }
 
-/**
- * An owner's AI gateways (CAN-10012): the owner-level switches, then every
- * gateway, the default first. Each gateway expands into the same body the
- * single-gateway editor shows. Personal and organization pages render this
- * with their own adapter; nothing here asks which host it is in.
- */
 export function AiGatewayListEditor({
   adapter,
   single,
   testId,
 }: {
   readonly adapter: AiGatewayEditorAdapter;
-  /**
-   * The single-gateway editor, a compatibility path for servers from before
-   * the CAN-10010 rollout: a current server answers `canAddGateway` false
-   * only at the gateway limit, so this shows only when an older server
-   * refuses a second gateway and the owner has at most one.
-   */
   readonly single: ReactNode;
-  /** A test id for the list's own wrapper, for a host page that names one. */
   readonly testId?: string;
 }): JSX.Element {
   const loadFailure = useSettingsLoadFailure(AI_GATEWAY_ERROR_SCOPE);
@@ -204,7 +184,6 @@ function LoadedAiGatewayList({
       ),
   );
   const [note, setNote] = useState<string | null>(null);
-  // Bumped after the Add flow keeps a new gateway's key, so rows read again.
   const [keyRevision, setKeyRevision] = useState(0);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -214,7 +193,6 @@ function LoadedAiGatewayList({
   const [removeError, setRemoveError] = useState<SettingsFailure | null>(null);
   const addButtonRef = useRef<HTMLButtonElement | null>(null);
 
-  /** Take the server's list, and say so when the default changed on its own. */
   const accept = useCallback(
     (next: AiGatewayList): void => {
       const changed = defaultChangeNote(listRef.current, next, personal);
@@ -237,7 +215,6 @@ function LoadedAiGatewayList({
     );
   }, [adapter, accept, errorCopy]);
 
-  /** One list write at a time, from the server's last answer. */
   const run = async (
     write: () => Promise<AiGatewayList>,
     action: string,
@@ -267,7 +244,6 @@ function LoadedAiGatewayList({
   const saveOwner = (patch: AiGatewayOwnerPatch, action: string): void =>
     void run(() => adapter.list.saveOwner(patch), action);
 
-  /** The adapter one gateway's body edits through. */
   const gatewayAdapter = (gateway: AiGatewayEntry): AiGatewayEditorAdapter => ({
     ...adapter,
     reservedModelIds: list.gateways.flatMap((other) =>
@@ -300,8 +276,6 @@ function LoadedAiGatewayList({
     },
   });
 
-  // A new gateway's key has no slot until the list holds it: setup probes
-  // with it, and it is kept for the created gateway.
   const pendingKeyRef = useRef<{ baseUrl: string; apiKey: string } | null>(
     null,
   );
@@ -344,10 +318,6 @@ function LoadedAiGatewayList({
       if (!created) throw new Error('AI gateway not found.');
       const pending = pendingKeyRef.current;
       pendingKeyRef.current = null;
-      // Keep the key in the new gateway's own slot where keys stay on the
-      // device, named by its id even when it is the owner's first gateway:
-      // the cached account may still name another default. Best effort: its
-      // row asks for the key otherwise.
       if (
         keepsKeys &&
         pending &&
@@ -420,8 +390,6 @@ function LoadedAiGatewayList({
         <div className="flex items-center justify-between gap-3">
           <Heading level={2} variant="section">
             Gateways
-            {/* The limit only matters once it's reached: it explains why Add
-                gateway is gone. */}
             {full ? (
               <span
                 className="fg-secondary"
@@ -578,12 +546,6 @@ function LoadedAiGatewayList({
   );
 }
 
-/**
- * "Where they work": the switches every gateway shares (CAN-10010 decision
- * 5). Personal chooses this computer, cloud chats and only-mode; an
- * organization offers its gateways to members, and requiring them stays in
- * Policies.
- */
 function OwnerControls({
   cloudKey,
   adapter,
@@ -761,7 +723,6 @@ function OwnerRow({
   );
 }
 
-/** This computer's key for one gateway, as its row's summary says it. */
 function RowKeyStatus({
   organizationId,
   gateway,
@@ -974,11 +935,6 @@ function AiGatewayListRow({
   );
 }
 
-/**
- * Removing a gateway deletes it, its models and its saved keys. Removing the
- * default also names the gateway that takes its place. Only the destructive
- * action, beside the dialog's close button.
- */
 function RemoveGatewayDialog({
   gateway,
   list,

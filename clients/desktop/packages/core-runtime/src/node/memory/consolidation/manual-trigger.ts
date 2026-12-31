@@ -21,7 +21,6 @@ export interface ManualConsolidationExecutionOptions {
   readonly signal: AbortSignal;
 }
 
-/** A background run (O6) also re-asks before the helper call and commit. */
 export interface BackgroundConsolidationExecutionOptions extends ManualConsolidationExecutionOptions {
   readonly shouldContinue?: () => Promise<boolean>;
 }
@@ -51,12 +50,6 @@ async function persistOutcomeSafely(
   }
 }
 
-/**
- * Runs a manual consolidation for one scope under the single-run guard,
- * delegates model selection and helper execution to `host`, records the
- * outcome, and returns fresh status with the finished run layered on top so a
- * failed state write never answers with the pre-run outcome.
- */
 export async function runManualConsolidation(
   options: BackgroundConsolidationExecutionOptions,
 ): Promise<MemoryConsolidationStatus> {
@@ -107,8 +100,6 @@ export async function runManualConsolidation(
       signal: options.signal,
     });
   } catch (error) {
-    // Scope lock / host unavailable / containment errors propagate as typed
-    // protocol errors rather than being masked as a plain failed run.
     if (
       store.isWriteAdmissionError(error) ||
       store.isScopeLockError(error) ||
@@ -149,11 +140,6 @@ export async function runManualConsolidation(
   };
 }
 
-/**
- * Rebuilds one scope from its archived/pending sources under the single-run
- * guard and cross-process write lock, checking `expectedRevision` before any
- * mutation.
- */
 export async function runManualRebuild(
   options: ManualRebuildExecutionOptions,
 ): Promise<MemoryConsolidationRebuildResult> {

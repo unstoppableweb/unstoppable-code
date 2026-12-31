@@ -28,33 +28,20 @@ export interface WorkspaceLayoutModeEntry {
   error?: string;
   nonRetryable?: boolean;
   requestId: number;
-  /** True while reloading a previously errored entry before committing mode. */
   recovering?: boolean;
 }
 interface WorkspaceLayoutModeState {
   entries: Record<string, WorkspaceLayoutModeEntry>;
-  /**
-   * The mode each worktree last loaded or saved here. It outlives the
-   * worktree's entry, which is dropped whenever its panel grid leaves the
-   * screen, so coming back to the worktree shows its grid at once.
-   */
   lastKnownModes: Record<string, WorkspaceLayoutMode>;
   load(worktreeKey: string): Promise<WorkspaceLayoutMode>;
-  /** Persists a mode change as the worktree's own mode. */
   save(worktreeKey: string, mode: WorkspaceLayoutMode): Promise<void>;
   dispose(worktreeKey: string): void;
 }
 
 let failNextSaveForE2e = false;
 
-// One counter for every worktree: an entry dropped and created again never
-// reuses the id of a read that is still out.
 let lastRequestId = 0;
 
-// Background-service recovery tracking: retries mounted local entries stuck in
-// `status === 'error'` once the local daemon returns to `state === 'ok'`,
-// deferring while an explicit `save()` is in flight so a stale read can never
-// supersede an active user save.
 let backgroundServiceOkGeneration = 0;
 let stopBackgroundServiceStatusListener: (() => void) | null = null;
 const inFlightSaves = new Map<string, number>();
@@ -69,14 +56,7 @@ const settledLatestSaveOutcomes = new Map<string, SettledLatestSaveOutcome>();
 const supersededSucceededSaveKeys = new Set<string>();
 const deferredRecoveryKeys = new Set<string>();
 const deferredReadsAfterSave = new Set<string>();
-// Keys whose last local save failed with an unknown outcome (for example, the
-// daemon committed the mode change and its response was lost). Tracked so
-// background-service recovery and subsequent loads re-read the committed mode
-// instead of staying pinned to the pre-save `ready` value.
 const uncertainSaveOutcomeKeys = new Set<string>();
-// Bounded retry schedule for transient local mode-read errors (for example, an
-// atomic registry replacement causing a retryable daemon read failure while the
-// daemon connection itself stays healthy so no status-change event fires).
 const TRANSIENT_MODE_READ_RETRY_DELAYS_MS = [250, 1_000, 3_000] as const;
 const transientReadRetryTimers = new Map<
   string,
@@ -249,14 +229,6 @@ function ensureBackgroundServiceRecoveryListener(): void {
     });
 }
 
-/**
- * Whether a worktree can be shown in the mode it had on its last visit while
- * the saved mode is read again. Only a worktree whose layout is still in
- * memory qualifies: its mode can only have changed through `save`, which
- * updates the remembered mode. One whose layout was dropped (deleted, reset,
- * a shared copy reopened) hydrates from disk, and must know the saved mode
- * before it does.
- */
 function canShowRememberedMode(worktreeKey: string): boolean {
   return usePanelLayoutStore.getState().layouts[worktreeKey] !== undefined;
 }
@@ -276,8 +248,6 @@ function splitKey(worktreeKey: string): {
   };
 }
 
-// A code worktree or Bot keeps its saved grid, including previously folded panes.
-// Its tab strip can now arrange that grid directly without a mode switch.
 function layoutPolicy(worktreeKey: string, mode: unknown): WorkspaceLayoutMode {
   const { projectId } = splitKey(worktreeKey);
   if (isBotProjectId(projectId)) return 'advanced';
@@ -290,7 +260,6 @@ function layoutPolicy(worktreeKey: string, mode: unknown): WorkspaceLayoutMode {
   return mode === 'minimal' ? 'minimal' : 'advanced';
 }
 
-/** Reads the worktree's own saved mode; a missing file means Advanced. */
 export async function loadOwnWorktreeLayoutMode(
   worktreeKey: string,
 ): Promise<WorkspaceLayoutMode> {
@@ -308,9 +277,6 @@ async function saveOwnWorktreeLayoutMode(
 ): Promise<void> {
   const { projectId, worktreeId } = splitKey(worktreeKey);
   const request = { projectId, worktreeId, mode };
-  // A mode read ahead before this save no longer says what is saved. Dropped
-  // again once the save lands, for a read that went out while it was under
-  // way.
   dropWorktreeLayoutReadAhead(worktreeKey);
   try {
     if (isWebCoreScope(projectId) || isPairedComputerId(projectId))
@@ -346,21 +312,11 @@ export const useWorkspaceLayoutModeStore = create<WorkspaceLayoutModeState>(
       const shownFromMemory =
         !recoveringFromError && remembered !== undefined && layoutInMemory;
       if (shownFromMemory) {
-        // A worktree the user comes back to: its grid shows in the mode it
-        // had, without waiting on the read below. Waiting cost every switch
-        // a frame with the grid taken down and a round trip to main before
-        // it was built again.
         setPanelLayoutFixedTopology(worktreeKey, remembered === 'minimal');
       }
       if (recoveringFromError) {
         dropWorktreeLayoutReadAhead(worktreeKey);
       }
-      // A first visit whose row the user pointed at or pressed: the saved
-      // mode was read then, and is used while it is still current (see
-      // `layout-read-ahead.ts`). The entry is ready before this returns, so
-      // the grid's host never renders a wait for it. Skip read-ahead when
-      // recovering from an error or when a layout is already in memory with
-      // no trusted remembered mode, so mounted Minimal repair always runs.
       const readAhead =
         shownFromMemory || recoveringFromError || layoutInMemory
           ? undefined
@@ -410,9 +366,6 @@ export const useWorkspaceLayoutModeStore = create<WorkspaceLayoutModeState>(
           }
         };
         try {
-          // Each worktree opens in its own saved mode. Early access never
-          // picks one for it, but the Minimal layout repair reads the setting,
-          // so it has to be known before the layout loads.
           await whenExperimentalFeaturesHydrated();
           const mode = await loadOwnWorktreeLayoutMode(worktreeKey);
           if (!canCommit()) {
@@ -480,8 +433,6 @@ export const useWorkspaceLayoutModeStore = create<WorkspaceLayoutModeState>(
           if (canCommit() && latest !== undefined) {
             clearTransientReadRetry(worktreeKey, true);
             uncertainSaveOutcomeKeys.delete(worktreeKey);
-            // A remembered mode the read confirms changes nothing: writing
-            // it again would only wake every subscriber of this store.
             if (latest.status !== 'ready' || latest.mode !== mode) {
               set((state) => ({
                 entries: {
@@ -548,8 +499,6 @@ export const useWorkspaceLayoutModeStore = create<WorkspaceLayoutModeState>(
         }
       })();
       if (shownFromMemory) {
-        // Callers get the shown mode at once, as they do for a loaded entry.
-        // The read still runs: a saved mode that differs replaces it.
         void read;
         return remembered;
       }
@@ -595,8 +544,6 @@ export const useWorkspaceLayoutModeStore = create<WorkspaceLayoutModeState>(
         deferredRecoveryKeys.delete(worktreeKey);
         uncertainSaveOutcomeKeys.delete(worktreeKey);
         if (latestSaveRequestIds.get(worktreeKey) !== requestId) {
-          // Record that an older save committed while a newer save superseded
-          // it, so if the newer save fails we reconcile against the daemon.
           supersededSucceededSaveKeys.add(worktreeKey);
           set((state) => ({
             lastKnownModes: { ...state.lastKnownModes, [worktreeKey]: mode },
@@ -614,10 +561,6 @@ export const useWorkspaceLayoutModeStore = create<WorkspaceLayoutModeState>(
             lastKnownModes: { ...state.lastKnownModes, [worktreeKey]: mode },
           }));
         } else {
-          // Entry was unmounted or remounted while this save was in flight:
-          // record the committed mode so subsequent visits see it, and if the
-          // entry is mounted under a newer requestId, reconcile it once
-          // inFlightSaves drains.
           set((state) => ({
             lastKnownModes: { ...state.lastKnownModes, [worktreeKey]: mode },
           }));
@@ -729,14 +672,6 @@ export const useWorkspaceLayoutModeStore = create<WorkspaceLayoutModeState>(
   }),
 );
 
-/**
- * The mode a worktree's panel grid renders in, or `null` while its first
- * read is out. A worktree shown before, whose layout is still in memory,
- * answers with the mode it had from its first render, before `load` runs.
- *
- * One selector on purpose: `load` then fills the entry with that same mode,
- * the answer does not change, and the grid it gates is not rendered twice.
- */
 export function useShownWorkspaceLayoutMode(
   worktreeKey: string,
 ): WorkspaceLayoutMode | null {

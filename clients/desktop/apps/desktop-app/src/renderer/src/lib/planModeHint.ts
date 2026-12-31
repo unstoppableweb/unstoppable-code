@@ -7,7 +7,6 @@ import { reportRendererConsoleError } from './renderer-error-logging';
 
 let store: PlanModeHintStore | null = null;
 
-/** One renderer scope, sharing the main-owned preference authority across windows. */
 export function getPlanModeHintStore(): PlanModeHintStore {
   if (store !== null) return store;
   let initialized = false;
@@ -19,8 +18,6 @@ export function getPlanModeHintStore(): PlanModeHintStore {
       const record = normalizePlanModeHintRecord(prefs.planModeHint);
       if (!record)
         throw new Error('Plan mode hint preferences are unavailable.');
-      // Main may have derived the marker from legacy progress on read. Saving
-      // through its merge queue commits initialization without replacing prefs.
       return { record, persisted: initialized };
     },
     save: async (record) => {
@@ -54,7 +51,6 @@ export function getPlanModeHintStore(): PlanModeHintStore {
 
 export async function resetPlanModeHint(): Promise<void> {
   const scope = getPlanModeHintStore();
-  // Refresh the committed generation, including resets from other windows.
   await scope.getState().hydrate();
   if (!(await scope.getState().reset()))
     throw new Error('Unable to reset plan mode hint.');

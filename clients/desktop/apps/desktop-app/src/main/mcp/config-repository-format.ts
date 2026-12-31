@@ -24,7 +24,6 @@ const REFUSAL: Record<McpConfigUnusableState, string> = {
   orphaned: 'is missing while server files remain',
 };
 
-/** Mutation refused because persisted state is unusable; nothing was written. */
 export class McpConfigStateError extends Error {
   constructor(
     readonly document: McpConfigDocument,
@@ -72,10 +71,7 @@ export async function readDocument(
   }
 }
 
-/** Only an ENOENT code proves absence; message text does not. */
 export function isAbsentError(error: unknown): boolean {
-  // Node filesystem errors can originate outside this realm (for example in
-  // a VM host). Their code, not their prototype or message, proves absence.
   return (
     typeof error === 'object' &&
     error !== null &&
@@ -151,7 +147,6 @@ function indexEntryProblem(entry: McpServerIndexEntry): string | undefined {
   return undefined;
 }
 
-/** The display fallback accepts legacy envelopes even when a row fails this check. */
 export function isClassifiableIndexEntry(entry: unknown): boolean {
   const envelope: unknown = { version: 1, servers: [entry] };
   if (!isMcpServersIndexFile(envelope)) return false;
@@ -200,7 +195,6 @@ export function classifyServerDocument(
   return { kind: 'valid', value: { raw: parsed.value, file } };
 }
 
-/** Absent state is `undefined`; any other unusable state refuses the mutation. */
 export function requireMutableState<T>(
   document: McpConfigDocument,
   state: Classified<T>,

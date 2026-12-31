@@ -28,13 +28,6 @@ const MINIDUMP_MODULE_NAME_RVA_OFFSET = 20;
 const MAX_STREAM_COUNT = 256;
 const MAX_MODULE_NAME_BYTES = 2048;
 
-// The 32-byte header and 12-byte directories follow Microsoft's minidump API:
-// https://learn.microsoft.com/en-us/windows/win32/api/minidumpapiset/ns-minidumpapiset-minidump_module
-// MINIDUMP_MODULE is 108 bytes: a base u64, four u32s, 52-byte file info,
-// two descriptors and two u64s; ModuleNameRva is at byte 20.
-// Breakpad uses module 0 as the main module and caps names at 1024 UTF-16 units:
-// https://raw.githubusercontent.com/google/breakpad/main/src/processor/minidump.cc
-
 type ReadMinidumpBytes = (
   offset: number,
   length: number,
@@ -135,7 +128,6 @@ async function withMinidump<T>(
   if (typeof fsConstants.O_NOFOLLOW === 'number') {
     flags |= fsConstants.O_NOFOLLOW;
   }
-  // POSIX only: a FIFO would otherwise block the open before fstat rejects it.
   if (typeof fsConstants.O_NONBLOCK === 'number') {
     flags |= fsConstants.O_NONBLOCK;
   }
@@ -197,7 +189,6 @@ async function withMinidump<T>(
       header.readUInt32LE(MINIDUMP_TIMESTAMP_OFFSET),
     );
   } finally {
-    // Closing is best effort and must not change the reader's result.
     await handle.close().catch(() => undefined);
   }
 }
@@ -206,38 +197,68 @@ export const MAIN_CRASH_ELIGIBLE_ANNOTATION = 'canopy_main_crash_eligible';
 
 const CRASHPAD_INFO_STREAM = 0x43500001;
 
-// Crashpad's version-1 stream contains a process dictionary and a list of
-// module annotation descriptors. Electron stores main-only extra parameters
-// as typed crash keys, which Crashpad serializes as module annotation objects.
+const MAIN_CRASH_VERSION = /^[0-9][a-zA-Z0-9._+-]*$/;
+const PROCESS_TYPE_ANNOTATION = 'ptype';
+const PROCESS_TYPE = /^[a-z][a-z-]{0,31}$/;
+
+interface AnnotationQuery {
+  readonly name: string;
+  readonly maxValueLength: number;
+  readonly valid: RegExp;
+}
+
+async function findCrashpadAnnotation(
+  directory: Buffer,
+  read: ReadMinidumpBytes,
+  query: AnnotationQuery,
+): Promise<string | undefined> {
+  const stream = findCrashpadStream(directory);
+  if (!stream || stream.dataSize < 52) return undefined;
+  const info = await read(stream.rva, 52);
+  if (!info || info.readUInt32LE(0) < 1) return undefined;
+  const processValue = await readNamedAnnotation(info, 36, read, query);
+  if (processValue) return processValue;
+
+  const modules = await readCrashpadList(info, 44, 12, read);
+  if (!modules) return undefined;
+  for (let offset = 0; offset < modules.length; offset += 12) {
+    const size = modules.readUInt32LE(offset + 4);
+    if (size < 28) continue;
+    const moduleInfo = await read(modules.readUInt32LE(offset + 8), 28);
+    if (!moduleInfo || moduleInfo.readUInt32LE(0) < 1) continue;
+    const value = await readNamedAnnotation(moduleInfo, 20, read, query, true);
+    if (value) return value;
+  }
+  return undefined;
+}
+
 export async function readMainCrash(
   filePath: string,
 ): Promise<{ version: string; timestamp?: Date } | undefined> {
   return withMinidump(filePath, async (directory, read, _inRange, seconds) => {
-    const timestamp = seconds > 0 ? new Date(seconds * 1000) : undefined;
-    const stream = findCrashpadStream(directory);
-    if (!stream || stream.dataSize < 52) return undefined;
-    const info = await read(stream.rva, 52);
-    if (!info || info.readUInt32LE(0) < 1) return undefined;
-    const processMarker = await readCrashEligibilityAnnotation(info, 36, read);
-    if (processMarker) return { version: processMarker, timestamp };
-
-    const modules = await readCrashpadList(info, 44, 12, read);
-    if (!modules) return undefined;
-    for (let offset = 0; offset < modules.length; offset += 12) {
-      const size = modules.readUInt32LE(offset + 4);
-      if (size < 28) continue;
-      const moduleInfo = await read(modules.readUInt32LE(offset + 8), 28);
-      if (!moduleInfo || moduleInfo.readUInt32LE(0) < 1) continue;
-      const marker = await readCrashEligibilityAnnotation(
-        moduleInfo,
-        20,
-        read,
-        true,
-      );
-      if (marker) return { version: marker, timestamp };
-    }
-    return undefined;
+    const version = await findCrashpadAnnotation(directory, read, {
+      name: MAIN_CRASH_ELIGIBLE_ANNOTATION,
+      maxValueLength: 128,
+      valid: MAIN_CRASH_VERSION,
+    });
+    if (!version) return undefined;
+    return {
+      version,
+      timestamp: seconds > 0 ? new Date(seconds * 1000) : undefined,
+    };
   });
+}
+
+export async function readMinidumpProcessType(
+  filePath: string,
+): Promise<string | undefined> {
+  return withMinidump(filePath, (directory, read) =>
+    findCrashpadAnnotation(directory, read, {
+      name: PROCESS_TYPE_ANNOTATION,
+      maxValueLength: 32,
+      valid: PROCESS_TYPE,
+    }),
+  ).catch(() => undefined);
 }
 
 function findCrashpadStream(directory: Buffer): ModuleListStream | undefined {
@@ -270,27 +291,31 @@ async function readCrashpadList(
   return list.subarray(4);
 }
 
-async function readCrashEligibilityAnnotation(
+async function readNamedAnnotation(
   info: Buffer,
   descriptor: number,
   read: ReadMinidumpBytes,
+  query: AnnotationQuery,
   typed = false,
 ): Promise<string | undefined> {
   const entrySize = typed ? 12 : 8;
   const entries = await readCrashpadList(info, descriptor, entrySize, read);
   if (!entries) return undefined;
   for (let offset = 0; offset < entries.length; offset += entrySize) {
-    // Crashpad Annotation::Type::kString.
     if (typed && entries.readUInt16LE(offset + 4) !== 1) continue;
     const key = await readCrashpadString(
       entries.readUInt32LE(offset),
-      MAIN_CRASH_ELIGIBLE_ANNOTATION.length,
+      query.name.length,
       read,
     );
-    if (key !== MAIN_CRASH_ELIGIBLE_ANNOTATION) continue;
+    if (key !== query.name) continue;
     const valueRva = entries.readUInt32LE(offset + (typed ? 8 : 4));
-    const value = await readCrashpadString(valueRva, 128, read);
-    return value && /^[0-9][a-zA-Z0-9._+-]*$/.test(value) ? value : undefined;
+    const value = await readCrashpadString(
+      valueRva,
+      query.maxValueLength,
+      read,
+    );
+    return value && query.valid.test(value) ? value : undefined;
   }
   return undefined;
 }

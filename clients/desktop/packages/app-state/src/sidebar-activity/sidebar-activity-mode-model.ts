@@ -1,27 +1,42 @@
 import type { SessionViewModel } from '@canopy/app-core';
 import { chatTabLabel } from '@canopy/protocol';
+import type { SidebarActivitySection } from '@canopy/protocol/sidebar';
 
-/**
- * Pure model behind the sidebar Activity mode (CAN-390).
- *
- * Activity flattens a complete chat inventory into three ordered sections —
- * Unread, Drafts, Unreplied — that the shared sidebar renders in place of the
- * workspace tree. The result is built once per toggle cycle and frozen: live
- * unread dots and selection update in place, but membership, order, titles,
- * and context do not change until the user toggles Activity off and on.
- */
+export type { SidebarActivitySection };
 
-/** Unreplied rows shown initially, and appended by each Show more. */
-export const SIDEBAR_ACTIVITY_UNREPLIED_PAGE_SIZE = 50;
+export type SidebarActivityChatStatus =
+  | 'question'
+  | 'approval'
+  | 'plan'
+  | 'failed'
+  | 'working'
+  | 'idle';
 
-export type SidebarActivitySection = 'unread' | 'drafts' | 'unreplied';
+interface ChatActivity {
+  readonly pendingQuestions?: readonly { readonly answered: boolean }[];
+  readonly awaitingApproval?: boolean;
+  readonly planReview?: object | null;
+  readonly planExitPending?: boolean;
+  readonly lastTurnEnd?: { readonly outcome: string };
+  readonly turnActive?: boolean;
+  readonly hasActiveChat?: boolean;
+  readonly backgroundTasks?: number;
+}
+
+export function sidebarActivityChatStatus(
+  chat: ChatActivity,
+): SidebarActivityChatStatus {
+  if (chat.pendingQuestions?.some((question) => !question.answered))
+    return 'question';
+  if (chat.awaitingApproval) return 'approval';
+  if (chat.planExitPending || chat.planReview) return 'plan';
+  if (chat.turnActive || chat.hasActiveChat || (chat.backgroundTasks ?? 0) > 0)
+    return 'working';
+  return chat.lastTurnEnd?.outcome === 'failed' ? 'failed' : 'idle';
+}
 
 type ShellWorkspace = SessionViewModel['workspaces'][number];
 
-/**
- * The fields Activity reads, structurally, so the desktop snapshot and the
- * Portal's browser projection (looser optional fields) both fit.
- */
 export interface SidebarActivityWorkspace {
   readonly localId: string;
   readonly name: string;
@@ -39,13 +54,12 @@ export interface SidebarActivityWorktree {
   readonly hidden?: boolean;
 }
 
-interface SidebarActivityChatFields {
+interface SidebarActivityChatFields extends ChatActivity {
   readonly title: string;
   readonly customTitle?: string;
   readonly description?: string;
   readonly createdAt?: string;
   readonly lastMessageAt?: string;
-  readonly lastMessageRole?: 'user' | 'assistant';
 }
 
 export interface SidebarActivityStandaloneChat extends SidebarActivityChatFields {
@@ -53,8 +67,6 @@ export interface SidebarActivityStandaloneChat extends SidebarActivityChatFields
   readonly projectLocalId?: string;
   readonly archived?: boolean;
   readonly hasUnread?: boolean;
-  readonly hasActiveChat?: boolean;
-  /** The Cowork Work Entry the chat belongs to: its notification space. */
   readonly workEntryId?: string;
 }
 
@@ -66,10 +78,8 @@ export interface SidebarActivityChatSummary extends SidebarActivityChatFields {
   readonly workspaceLocalId?: string;
   readonly worktreeLocalId?: string;
   readonly selectedRepoId?: string;
-  readonly turnActive?: boolean;
 }
 
-/** The shell collections Activity classifies. */
 export interface SidebarActivityInventory {
   readonly workspaces: readonly SidebarActivityWorkspace[];
   readonly worktrees: readonly SidebarActivityWorktree[];
@@ -77,29 +87,14 @@ export interface SidebarActivityInventory {
   readonly chatSummaries: readonly SidebarActivityChatSummary[];
 }
 
-/**
- * Whether a space's acknowledged notification choice is Mute. A space is a
- * code worktree, or a Cowork Work Entry in its workspace's worktree slot.
- */
 export type SidebarActivitySpaceMuted = (
   workspaceLocalId: string,
   spaceLocalId: string,
 ) => boolean;
 
-/** Everything one build reads. Hosts prepare it after a complete load. */
 export interface SidebarActivityBuildInput {
   readonly inventory: SidebarActivityInventory;
-  /** Chat keys the host reports unread at load time. */
   readonly unreadKeys?: ReadonlySet<string>;
-  /** Chat keys with an unsent draft. Only hosts with `chatDrafts` supply it. */
-  readonly draftKeys?: ReadonlySet<string>;
-  /**
-   * A muted space's chats never classify as unread (CAN-4378), matching the
-   * tree, which hides its blue dot. A Cowork chat without a Work Entry has no
-   * space to look up and is never masked.
-   */
-  readonly isSpaceMuted?: SidebarActivitySpaceMuted;
-  /** Worktree row label; defaults to the branch. */
   readonly worktreeLabel?: (
     workspace: SidebarActivityWorkspace,
     worktree: SidebarActivityWorktree,
@@ -107,14 +102,12 @@ export interface SidebarActivityBuildInput {
 }
 
 interface SidebarActivityEntryBase {
-  /** Scope-qualified identity: row key, selection, unread membership. */
   readonly key: string;
-  /** The chat id navigation needs, kept apart from {@link key}. */
   readonly chatId: string;
-  readonly section: SidebarActivitySection;
+  readonly status: SidebarActivityChatStatus;
+  readonly unread: boolean;
   readonly title: string;
   readonly workspaceName: string;
-  /** Epoch ms of `lastMessageAt ?? createdAt`; `null` when neither parses. */
   readonly recencyAt: number | null;
 }
 
@@ -123,14 +116,13 @@ export interface SidebarActivityWorktreeEntry extends SidebarActivityEntryBase {
   readonly workspaceLocalId: string;
   readonly worktreeLocalId: string;
   readonly branchLabel: string;
-  /** Selected repository name, else the workspace name. */
+  readonly onlyChat: boolean;
   readonly repositoryName: string;
 }
 
 export interface SidebarActivityStandaloneEntry extends SidebarActivityEntryBase {
   readonly kind: 'standalone-chat';
   readonly projectLocalId: string;
-  /** The chat's Work Entry, when known; its notification space. */
   readonly workEntryId?: string;
 }
 
@@ -138,17 +130,35 @@ export type SidebarActivityEntry =
   | SidebarActivityWorktreeEntry
   | SidebarActivityStandaloneEntry;
 
-/** One frozen build. Arrays are frozen and never mutated after the build. */
-export interface SidebarActivitySnapshot {
-  readonly unread: readonly SidebarActivityEntry[];
-  readonly drafts: readonly SidebarActivityEntry[];
-  readonly unreplied: readonly SidebarActivityEntry[];
+export type SidebarActivitySnapshot = readonly SidebarActivityEntry[];
+
+export function groupSidebarActivity(
+  entries: SidebarActivitySnapshot,
+  live?: {
+    readonly status: (entry: SidebarActivityEntry) => SidebarActivityChatStatus;
+    readonly unread: (entry: SidebarActivityEntry) => boolean;
+  },
+): Record<SidebarActivitySection, SidebarActivityEntry[]> {
+  const groups: Record<SidebarActivitySection, SidebarActivityEntry[]> = {
+    attention: [],
+    unread: [],
+    working: [],
+    idle: [],
+  };
+  for (const entry of entries) {
+    const status = live?.status(entry) ?? entry.status;
+    const unread = live?.unread(entry) ?? entry.unread;
+    const row =
+      status === entry.status && unread === entry.unread
+        ? entry
+        : { ...entry, status, unread };
+    if (status !== 'idle' && status !== 'working') groups.attention.push(row);
+    else if (unread) groups.unread.push(row);
+    else groups[status].push(row);
+  }
+  return groups;
 }
 
-/**
- * Activity key for a worktree chat. JSON keeps the parts apart whatever
- * characters the ids carry, so no two scopes collide on a delimiter.
- */
 export function sidebarActivityWorktreeChatKey(
   workspaceLocalId: string,
   worktreeLocalId: string,
@@ -162,19 +172,12 @@ export function sidebarActivityWorktreeChatKey(
   ]);
 }
 
-/** Activity key for a Cowork (standalone) chat. */
 export function sidebarActivityStandaloneChatKey(
   projectLocalId: string,
   chatId: string,
 ): string {
   return JSON.stringify(['standalone', projectLocalId, chatId]);
 }
-
-const SECTION_RANK: Record<SidebarActivitySection, number> = {
-  unread: 0,
-  drafts: 1,
-  unreplied: 2,
-};
 
 function isId(value: string | undefined): value is string {
   return typeof value === 'string' && /^[a-z0-9][a-z0-9-]*$/.test(value);
@@ -193,23 +196,6 @@ function recencyOf(
   return parseTime(lastMessageAt) ?? parseTime(createdAt);
 }
 
-function classify(
-  key: string,
-  unread: boolean,
-  input: SidebarActivityBuildInput,
-  unreplied: boolean,
-  spaceMuted: boolean,
-): SidebarActivitySection | null {
-  if (
-    !spaceMuted &&
-    (input.unreadKeys === undefined ? unread : input.unreadKeys.has(key))
-  )
-    return 'unread';
-  if (input.draftKeys?.has(key) === true) return 'drafts';
-  return unreplied ? 'unreplied' : null;
-}
-
-/** Newest first; missing times last; ties by key so the order is total. */
 export function compareSidebarActivityEntries(
   first: SidebarActivityEntry,
   second: SidebarActivityEntry,
@@ -222,24 +208,12 @@ export function compareSidebarActivityEntries(
   return first.key < second.key ? -1 : first.key > second.key ? 1 : 0;
 }
 
-/**
- * Two projections of one chat collapse into one row: the higher-priority
- * section wins, and the newer projection supplies the captured fields.
- */
 function mergeDuplicate(
   kept: SidebarActivityEntry,
   next: SidebarActivityEntry,
 ): SidebarActivityEntry {
-  const newer =
-    (next.recencyAt ?? Number.NEGATIVE_INFINITY) >
-    (kept.recencyAt ?? Number.NEGATIVE_INFINITY)
-      ? next
-      : kept;
-  const section =
-    SECTION_RANK[next.section] < SECTION_RANK[kept.section]
-      ? next.section
-      : kept.section;
-  return newer.section === section ? newer : { ...newer, section };
+  const newer = compareSidebarActivityEntries(kept, next) <= 0 ? kept : next;
+  return { ...newer, unread: kept.unread || next.unread };
 }
 
 function worktreeEntries(
@@ -276,24 +250,16 @@ function worktreeEntries(
       worktreeLocalId,
       chatId,
     );
-    const section = classify(
-      key,
-      summary.hasUnread === true,
-      input,
-      summary.lastMessageRole === 'assistant' && summary.turnActive !== true,
-      input.isSpaceMuted?.(workspaceLocalId, worktreeLocalId) === true,
-    );
-    if (section === null) continue;
-    // The shell carries a selected repo only on multi-repo summaries; every
-    // other row names its workspace, which is also the repo's display name.
     const repositoryName =
       workspace.repos?.find((repo) => repo.id === summary.selectedRepoId)
         ?.name ?? workspace.name;
     entries.push({
       kind: 'worktree-chat',
+      onlyChat: false,
       key,
       chatId,
-      section,
+      status: sidebarActivityChatStatus(summary),
+      unread: input.unreadKeys?.has(key) ?? summary.hasUnread === true,
       title: chatTabLabel(summary),
       workspaceName: workspace.name,
       recencyAt: recencyOf(summary.lastMessageAt, summary.createdAt),
@@ -321,20 +287,12 @@ function standaloneEntries(
       chat.projectLocalId,
       chat.localId,
     );
-    const section = classify(
-      key,
-      chat.hasUnread === true,
-      input,
-      chat.lastMessageRole === 'assistant' && chat.hasActiveChat !== true,
-      chat.workEntryId !== undefined &&
-        input.isSpaceMuted?.(chat.projectLocalId, chat.workEntryId) === true,
-    );
-    if (section === null) continue;
     entries.push({
       kind: 'standalone-chat',
       key,
       chatId: chat.localId,
-      section,
+      status: sidebarActivityChatStatus(chat),
+      unread: input.unreadKeys?.has(key) ?? chat.hasUnread === true,
       title: chatTabLabel(chat),
       workspaceName: workspace.name,
       recencyAt: recencyOf(chat.lastMessageAt, chat.createdAt),
@@ -347,15 +305,6 @@ function standaloneEntries(
   return entries;
 }
 
-/**
- * Classify a complete inventory into the frozen Activity sections.
- *
- * A chat qualifies under exactly one section, by precedence Unread > Drafts >
- * Unreplied. Unreplied means the newest user/assistant message is the
- * assistant's and no turn is running; an unknown role never qualifies.
- * Archived chats, hidden or missing parents, invalid ids, and scopes other
- * than worktree and Cowork chats are excluded. Inputs are never mutated.
- */
 export function buildSidebarActivitySnapshot(
   input: SidebarActivityBuildInput,
 ): SidebarActivitySnapshot {
@@ -374,19 +323,19 @@ export function buildSidebarActivitySnapshot(
     const kept = byKey.get(entry.key);
     byKey.set(entry.key, kept ? mergeDuplicate(kept, entry) : entry);
   }
-  const sections: Record<SidebarActivitySection, SidebarActivityEntry[]> = {
-    unread: [],
-    drafts: [],
-    unreplied: [],
-  };
-  byKey.forEach((entry) => {
-    sections[entry.section].push(Object.freeze(entry));
+  const counts = new Map<string, number>();
+  for (const entry of byKey.values()) {
+    if (entry.kind !== 'worktree-chat') continue;
+    const scope = `${entry.workspaceLocalId}/${entry.worktreeLocalId}`;
+    counts.set(scope, (counts.get(scope) ?? 0) + 1);
+  }
+  const rows = Array.from(byKey.values(), (entry) => {
+    if (
+      entry.kind === 'worktree-chat' &&
+      counts.get(`${entry.workspaceLocalId}/${entry.worktreeLocalId}`) === 1
+    )
+      return Object.freeze({ ...entry, onlyChat: true });
+    return Object.freeze(entry);
   });
-  return Object.freeze({
-    unread: Object.freeze(sections.unread.sort(compareSidebarActivityEntries)),
-    drafts: Object.freeze(sections.drafts.sort(compareSidebarActivityEntries)),
-    unreplied: Object.freeze(
-      sections.unreplied.sort(compareSidebarActivityEntries),
-    ),
-  });
+  return Object.freeze(rows.sort(compareSidebarActivityEntries));
 }

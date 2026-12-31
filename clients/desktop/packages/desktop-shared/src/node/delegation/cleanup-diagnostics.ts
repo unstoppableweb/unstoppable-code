@@ -1,7 +1,5 @@
 import { isNativeError } from 'node:util/types';
 
-// Every logged string is one of these source literals, a UUID or a sentinel.
-// Extend a list in a reviewed change; unlisted values log as `other`.
 // prettier-ignore
 const CLEANUP_LABELS = [
   'approval-session', 'background-task-dir', 'capability-overlay', 'claude-temp-dir',
@@ -15,7 +13,6 @@ const ERROR_NAMES = [
   'AbortError', 'AggregateError', 'Error', 'EvalError', 'RangeError', 'ReferenceError',
   'SyntaxError', 'SystemError', 'TimeoutError', 'TypeError', 'URIError',
 ] as const;
-// Codes of the fs, process, socket and stream calls behind the retain sites.
 // prettier-ignore
 const ERROR_CODES = [
   'EACCES', 'EAGAIN', 'EBADF', 'EBUSY', 'ECANCELED', 'ECONNREFUSED', 'ECONNRESET',
@@ -32,10 +29,8 @@ const HARNESS_IDS = ['claude', 'codex', 'copilot', 'antigravity', 'cursor', 'ope
 const RUNTIME_KINDS = [
   'claude-sdk', 'codex-app-server', 'copilot-sdk', 'cursor-acp', 'opencode-acp',
 ] as const;
-// Case-insensitive, as the broker's own UUID check and the storage schema.
 const DELEGATION_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-// 12 entries of at most ~200 B, identity and ten label counts stay under 4 KiB.
 const MAX_LOGGED_FAILURES = 12;
 const MESSAGES = {
   rejected: 'Local delegation resources remain open',
@@ -46,15 +41,12 @@ type Listed<T extends string> = T | 'other';
 export type LocalDelegationCleanupLabel = (typeof CLEANUP_LABELS)[number];
 export type LocalDelegationCleanupPhase = (typeof CLEANUP_PHASES)[number];
 
-/** The stable resource a retained cleanup callback releases. */
 export interface LocalDelegationCleanupResource {
   readonly label: LocalDelegationCleanupLabel;
   readonly phase: LocalDelegationCleanupPhase;
-  /** 0 for the launch preparation, n for capability reload n. */
   readonly preparation?: number;
 }
 
-/** A retained callback's resource after its fields were checked. */
 export interface LocalDelegationCleanupTarget {
   readonly label: Listed<LocalDelegationCleanupLabel> | 'unlabelled';
   readonly phase: Listed<LocalDelegationCleanupPhase> | 'unlabelled';
@@ -63,7 +55,6 @@ export interface LocalDelegationCleanupTarget {
 
 export interface LocalDelegationCleanupFailure extends LocalDelegationCleanupTarget {
   readonly settlement: 'threw' | 'rejected' | 'pending';
-  /** `typeof`, or `error`, `null` or `unreadable`. */
   readonly valueType?: string;
   readonly errorName?: Listed<(typeof ERROR_NAMES)[number]>;
   readonly errorCode?: Listed<(typeof ERROR_CODES)[number]>;
@@ -72,17 +63,14 @@ export interface LocalDelegationCleanupFailure extends LocalDelegationCleanupTar
 export interface LocalDelegationCleanupDiagnostic {
   readonly harnessId: Listed<(typeof HARNESS_IDS)[number]>;
   readonly runtimeKind: Listed<(typeof RUNTIME_KINDS)[number]>;
-  /** A UUID, or `<non-uuid>`. */
   readonly delegationId: string;
   readonly runGeneration: number;
   readonly attempt: number;
   readonly outcome: 'rejected' | 'timeout';
   readonly retained: number;
-  /** Every failure of the attempt, in registration order. */
   readonly failures: readonly LocalDelegationCleanupFailure[];
 }
 
-/** Carries only the checked diagnostic; raw cleanup values are never kept. */
 export class LocalDelegationCleanupError extends Error {
   constructor(readonly diagnostic: LocalDelegationCleanupDiagnostic) {
     super(MESSAGES[diagnostic.outcome]);
@@ -102,7 +90,6 @@ function count(value: unknown): number {
     : -1;
 }
 
-/** Value type, listed name and listed code only; never message, stack or path. */
 export function describeValue(
   value: unknown,
 ): Pick<
@@ -111,7 +98,6 @@ export function describeValue(
 > {
   try {
     if (value === null) return { valueType: 'null' };
-    // Node core errors come from another realm under Jest and vm contexts.
     if (!(value instanceof Error || isNativeError(value)))
       return { valueType: typeof value };
     const code: unknown = Reflect.get(value, 'code');
@@ -125,7 +111,6 @@ export function describeValue(
   }
 }
 
-/** Checked once at registration; no caller field is read after that. */
 export function cleanupTarget(
   resource: LocalDelegationCleanupResource | undefined,
 ): LocalDelegationCleanupTarget {
@@ -142,7 +127,6 @@ export function cleanupTarget(
   }
 }
 
-/** Checks the fields the runner holds before they reach a record. */
 export function cleanupDiagnostic(
   fields: Omit<LocalDelegationCleanupDiagnostic, 'harnessId' | 'runtimeKind'> &
     Record<'harnessId' | 'runtimeKind', string>,
@@ -161,7 +145,6 @@ export function cleanupDiagnostic(
   };
 }
 
-/** The bounded main-log JSON; its counts cover every failure. */
 export function cleanupLogRecord(
   diagnostic: LocalDelegationCleanupDiagnostic,
 ): string {

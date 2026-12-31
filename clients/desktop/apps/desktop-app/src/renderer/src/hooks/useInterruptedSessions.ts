@@ -20,34 +20,28 @@ import {
   resolveInterruptedSessionProviders,
   type InterruptedSessionsSummary,
 } from '@/lib/interruptedSessions';
+import { pollWhileDocumentVisible } from '@/lib/poll-while-document-visible';
 import { useObservabilityStore } from '@/stores/observabilityStore';
 import { usageLimitedSessionWorkspaceId } from '@/components/usage-limit/usageLimitResumeScope';
 
 const REFRESH_INTERVAL_MS = 30_000;
-/** Readiness is recomputed in memory on this clock; it never fetches. */
 const READINESS_CLOCK_MS = 30_000;
+const RETURN_REFRESH_WINDOW_MS = 1_000;
 const ALL_WORKSPACES = (): boolean => true;
 
-/** The listing shared by every effect run of one hook instance. */
 interface ListingState {
   inFlight: boolean;
-  /** A refresh was requested while the listing was in flight. */
   requested: boolean;
-  /** The current effect's refresh; null while the hook is inactive. */
   refresh: (() => void) | null;
 }
 
-/** The latest unscoped listing. */
 interface Listing {
   contextKey: string;
   groups: UsageLimitedSessionGroup[];
-  /** Serialized `groups`, to keep the listing when a refresh is unchanged. */
   snapshot: string;
-  /** When the listing was stored; eligibility was last re-evaluated then. */
   evaluatedAt: number;
 }
 
-/** Whether any automation's scheduled time fell within `(since, now]`. */
 function scheduledTimePassed(
   activities: readonly ScheduledActivity[],
   since: number,
@@ -60,11 +54,6 @@ function scheduledTimePassed(
   });
 }
 
-/**
- * Every visible field of a summary, for retaining an unchanged object. Session
- * details are included so a rename or context change shows, while dismissal
- * stays keyed to the signature alone.
- */
 function summaryIdentity(summary: InterruptedSessionsSummary): string {
   return `${summary.signature}\n${JSON.stringify(summary.readiness)}\n${JSON.stringify(summary.sessions)}`;
 }
@@ -87,41 +76,6 @@ function scopeGroupsToContext(
     .filter((group) => group.sessions.length > 0);
 }
 
-/**
- * Every idle interrupted session across all providers and interruption
- * reasons — the population the Home Continue "Resume interrupted sessions"
- * row advertises and the `UsageLimitResumeModal` (origin `home`) offers.
- *
- * Refreshes on mount, every 30s while `active`, on window focus, when the
- * workspace context changes, and when the resume modal closes or a queued
- * resume settles so the banner stays current. Nothing is fetched while
- * inactive (a hidden Home surface) or while the modal is open, since the modal
- * owns the registry interaction then. The previous summary stays in place
- * while a refresh is in flight or fails; the banner is a read-only affordance
- * and a fetch error is not worth a flicker. A context change invalidates
- * readiness until a fresh listing arrives; a previous context's result
- * cannot expose sessions or an Advisor count while that request is pending.
- *
- * Chats with a pending usage-limit resume automation are excluded (CAN-4970):
- * the automation will resume them, so Home must not offer an immediate resume
- * as well. The hook owns the automations store subscription so this works
- * before any worktree has been opened, and reports nothing until both the
- * listing and the automations snapshot are loaded, since an unloaded
- * automations list is not an authoritative empty one. Eligibility is
- * re-evaluated against the current time whenever either input updates, so a
- * passed schedule restores its chat on the next refresh.
- *
- * Listing sessions reads the chat registry and pipeline executions in main,
- * so one listing runs at a time, across effect restarts too: refreshes
- * requested while it is in flight fold into a single follow-up listing for
- * the latest effect.
- *
- * Readiness (ready now versus waiting for a provider reset) is derived in
- * memory from the listing, the observability usage snapshot, and a 30s clock;
- * usage updates and clock ticks never trigger another listing. The current
- * workspace scope is applied at derivation time, so a scope change never
- * summarizes the previous scope's sessions.
- */
 export function useInterruptedSessions(
   active: boolean,
   isWorkspaceInContext: (workspaceId: string) => boolean = ALL_WORKSPACES,
@@ -136,7 +90,6 @@ export function useInterruptedSessions(
   const [listed, setListed] = useState<Listing | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const hasSessions = listed !== null && listed.groups.length > 0;
-  // Only a listing with sessions follows usage updates.
   const usage = useObservabilityStore((state) =>
     hasSessions ? state.usage : undefined,
   );
@@ -185,8 +138,6 @@ export function useInterruptedSessions(
             await listSessions({}),
           );
           if (cancelled) return;
-          // Keep an unchanged listing, so a refresh does not rerender Home,
-          // unless a scheduled time has passed since the last evaluation.
           const snapshot = JSON.stringify(groups);
           setListed((previous) => {
             const now = Date.now();
@@ -201,7 +152,6 @@ export function useInterruptedSessions(
               : { groups, snapshot, evaluatedAt: now, contextKey };
           });
         } catch {
-          // Keep the last known summary; see the hook doc.
         } finally {
           shared.inFlight = false;
           if (shared.requested) {
@@ -211,25 +161,30 @@ export function useInterruptedSessions(
         }
       })();
     };
-    // Periodic and focus refreshes also retry a failed automations load.
-    // The initial load belongs to the subscription effect, so an effect
-    // restart never retries a failing load in a loop.
     const refreshWithAutomations = (): void => {
       retryAutomations();
       refresh();
     };
     shared.refresh = refresh;
     refresh();
-    const interval = window.setInterval(
+    let lastReturnAt = Number.NEGATIVE_INFINITY;
+    const refreshOnReturn = (): void => {
+      const now = performance.now();
+      if (now - lastReturnAt < RETURN_REFRESH_WINDOW_MS) return;
+      lastReturnAt = now;
+      refreshWithAutomations();
+    };
+    const stopPolling = pollWhileDocumentVisible(
       refreshWithAutomations,
       REFRESH_INTERVAL_MS,
+      refreshOnReturn,
     );
-    window.addEventListener('focus', refreshWithAutomations);
+    window.addEventListener('focus', refreshOnReturn);
     return (): void => {
       cancelled = true;
       if (shared.refresh === refresh) shared.refresh = null;
-      window.clearInterval(interval);
-      window.removeEventListener('focus', refreshWithAutomations);
+      stopPolling();
+      window.removeEventListener('focus', refreshOnReturn);
     };
   }, [
     active,
@@ -240,8 +195,6 @@ export function useInterruptedSessions(
     retryAutomations,
   ]);
 
-  // Readiness needs the provider usage snapshot, which loads lazily; a failed
-  // load leaves every session ready, matching the Usage card.
   useEffect(() => {
     if (!active || !hasSessions) return;
     void useObservabilityStore
@@ -253,11 +206,10 @@ export function useInterruptedSessions(
   useEffect(() => {
     if (!active || !hasSessions) return;
     setNowMs(Date.now());
-    const interval = window.setInterval(
+    return pollWhileDocumentVisible(
       () => setNowMs(Date.now()),
       READINESS_CLOCK_MS,
     );
-    return (): void => window.clearInterval(interval);
   }, [active, hasSessions]);
 
   const summary = useMemo(
@@ -287,9 +239,6 @@ export function useInterruptedSessions(
       nowMs,
     ],
   );
-  // Retain the last resolved object across refreshes; unresolved inputs still
-  // return the empty summary below. The signature leaves out reset times, so
-  // the readiness counts and shared reset are compared as well.
   const summaryKey = summaryIdentity(summary);
   if (automationsReady && summaryKey !== summaryIdentity(stableSummary)) {
     setStableSummary(summary);

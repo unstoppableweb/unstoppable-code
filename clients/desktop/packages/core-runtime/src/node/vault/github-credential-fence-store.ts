@@ -50,7 +50,6 @@ function decode(value: unknown): GitHubCredentialFence | null {
   };
 }
 
-/** Secret-free A1 sidecar. D-V5-1's same-transaction state table is still open. */
 export function createGitHubCredentialFenceStore(options: {
   readonly secureDataRoot: string;
   readonly secureFiles: PlatformSecureFileServices;
@@ -81,7 +80,6 @@ export function createGitHubCredentialFenceStore(options: {
             kind,
             mode: 'owner-only',
             action,
-            // `secure-storage/` admits other accounts; its files stay strict (CAN-7915).
             foreignTrustees: path === folder ? 'accept' : 'refuse',
           })
         ).state !== 'private'
@@ -116,7 +114,6 @@ export function createGitHubCredentialFenceStore(options: {
           typeof error === 'object' && error !== null && 'code' in error
             ? error.code
             : undefined;
-        // Only a missing fence is unbound; other failures must not delete.
         if (code === 'ENOENT') return null;
         throw new GitHubCredentialFenceReadError(
           fenceReadFailureFromCode(code),

@@ -11,6 +11,7 @@ import {
 } from '@canopy/core-runtime/node/ledger/service-errors';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
+  LEDGER_ENTRY_GET_SCHEMA_REVISION,
   LEDGER_GRANTS,
   LEDGER_HOST_GRANT,
   LEDGER_STORE_GRANT,
@@ -33,26 +34,11 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 
-/*
- * Electron main's route to the Agent Ledger on core-daemon (CAN-9905 LG-2a,
- * Ruling 12:23 UK Dec 14). The daemon is the only writer of `<data>/ledger/`:
- * the database and its intent journals, on macOS, Linux and Windows. Since
- * LG-3b2 the whole engine runs there; main sends only the database probe on
- * its store connection, and nothing else reaches the store. Main opens
- * nothing under `<data>/ledger/` and has no in-process fallback: a daemon
- * that cannot take a call refuses it as STORAGE_UNAVAILABLE.
- */
-
-/**
- * Which hosts run the Agent Ledger on the daemon, its store (LG-2a) and its
- * service (LG-3a): every one.
- */
 export const DAEMON_LEDGER_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
   darwin: true,
   linux: true,
-  // Windows main is the proven peer of the daemon it spawned (CAN-5771 D19).
   win32: true,
 };
 
@@ -75,7 +61,6 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** Main's store connection, and its Ledger connection (LG-3a). */
 const CONNECTIONS = {
   store: { clientInstanceId: CLIENT_INSTANCE_ID, grants: [LEDGER_STORE_GRANT] },
   ledger: {
@@ -116,12 +101,10 @@ async function acquireSession(
   const session = (
     await getElectronDaemonConnections().get(caller, owner.signal)
   ).client;
-  // A daemon from before the cutover holds no store: nothing is sent.
   if (!session.manifest.has(kind, operation)) throw unavailable();
   return session;
 }
 
-/** An outage or refusal as the engine's typed store error. */
 function storeError(
   error: unknown,
   session?: ElectronDaemonClient,
@@ -133,12 +116,10 @@ function storeError(
       : error;
   const reason = daemonUnreachableReason(wrapped);
   if (reason !== null) getElectronDaemonHealth().noteFallback(CONSUMER, reason);
-  // A refusal (grant, validation) is no store answer either: nothing ran.
   if (reason === null && !(wrapped instanceof CanopyClientError)) throw wrapped;
   return unavailable();
 }
 
-/** One call on main's store or Ledger session; outages as STORAGE_UNAVAILABLE. */
 export async function onLedgerStore<T>(
   operation: string,
   call: (session: ElectronDaemonClient) => Promise<T>,
@@ -157,7 +138,6 @@ export async function onLedgerStore<T>(
   }
 }
 
-/** The daemon's database probe; rejects when it cannot tell. */
 export async function statLedgerDatabaseOnDaemon(): Promise<{
   isFile(): boolean;
 }> {
@@ -169,24 +149,6 @@ export async function statLedgerDatabaseOnDaemon(): Promise<{
   return { isFile: (): boolean => mayExist };
 }
 
-/*
- * CAN-9905 LG-3a (Ruling 16:18 UK Dec 14): the daemon runs the Ledger
- * service. Main forwards each `core.ledger.*` call its dispatcher admitted,
- * with the caller binding it resolved for that call as host-reserved
- * metadata (Q4), and answers the daemon's host channel. A daemon that cannot
- * take a call refuses it as `core.ledger.storageUnavailable`; nothing runs
- * in process.
- */
-
-/**
- * The request metadata main forwards with a Ledger call, built only from the
- * dispatch context its dispatcher admitted (CAN-9905 LG-3a n1), never from
- * the caller's `params._meta`. Only transport members pass: deadline, trace
- * and, for a command, the idempotency key. Host-reserved members are main's
- * to set: `ledgerCallerBinding` comes from main's registry, and no other
- * host-reserved member (`dispatchId` included) is ever forwarded, since the
- * daemon would scope or trust it as main's own.
- */
 function forwardedMetadata(
   context: CanopyHandlerContext,
   mode: 'query' | 'command',
@@ -202,11 +164,6 @@ function forwardedMetadata(
   };
 }
 
-/**
- * One forwarded `core.ledger.*` call, as the caller main bound for it. The
- * binding comes only from main's registry; a call with none is refused as
- * forbidden here and never reaches the daemon.
- */
 export async function forwardLedgerCallToDaemon(
   operation: LedgerOperation,
   params: { readonly _meta?: CanopyRequestMetadata },
@@ -216,7 +173,6 @@ export async function forwardLedgerCallToDaemon(
   const mode = operation in QUERY_OPERATIONS ? 'query' : 'command';
   if (binding === undefined)
     throw ledgerOperationError('FORBIDDEN', { operation, mode });
-  // The caller's own `_meta` is never forwarded (n1).
   const rest: Record<string, unknown> = { ...params };
   delete rest._meta;
   const metadata = {
@@ -230,8 +186,13 @@ export async function forwardLedgerCallToDaemon(
   let session: ElectronDaemonClient | undefined;
   try {
     session = await acquireSession(operation, 'ledger');
+    if (
+      operation === 'core.ledger.entry.get' &&
+      (session.manifest.schemaRevisions?.get(operation) ?? 1) <
+        LEDGER_ENTRY_GET_SCHEMA_REVISION
+    )
+      delete rest.revision;
     const options = { metadata, signal: context.signal };
-    // The dispatcher already validated the params against these definitions.
     const send = session as unknown as Record<
       'query' | 'instruction',
       (name: string, params: object, sent: object) => Promise<unknown>
@@ -267,7 +228,6 @@ function isOutage(
   return daemonUnreachableReason(wrapped) !== null;
 }
 
-/** Main's answer to one host request, on the session it came on. */
 async function answer(
   session: ElectronDaemonClient,
   request: LedgerHostRequest,
@@ -288,7 +248,6 @@ async function answer(
     .catch(() => undefined);
 }
 
-/** Sends main's paused pipeline agents to the daemon (gap fix 1). */
 export async function replaceLedgerPipelineAgentsOnDaemon(
   generation: number,
   agents: readonly LedgerPausedPipelineAgent[],
@@ -306,11 +265,6 @@ export async function replaceLedgerPipelineAgentsOnDaemon(
 const REATTACH_MIN_MS = 500;
 const REATTACH_MAX_MS = 30_000;
 
-/**
- * Follows one of the daemon's Ledger streams while main runs: a dropped
- * stream reattaches with backoff. `onItem` gets the session the item came on,
- * so an answer goes back on the same connection.
- */
 function followLedgerDaemonStream<Item>(
   stream: 'core.ledger.hostRequests' | 'core.ledger.changes',
   onItem: (item: Item, session: ElectronDaemonClient) => void,
@@ -383,8 +337,6 @@ function followLedgerDaemonStream<Item>(
       });
   }
 
-  // A teardown of main's daemon sessions drops the stream; reattach after it.
-  // Without the hook the stream still reattaches when its frames end.
   let stopDispose = (): void => undefined;
   try {
     stopDispose = onElectronDaemonConnectionsDisposed(() => {
@@ -409,10 +361,6 @@ function followLedgerDaemonStream<Item>(
 
 const hostChannelAttachedListeners = new Set<() => void>();
 
-/**
- * Hears each time main's Ledger host channel (re)attaches, as after a
- * core-daemon restart, which forgets what main told it. Returns the stop.
- */
 export function onLedgerHostChannelAttached(listener: () => void): () => void {
   const entry = (): void => listener();
   hostChannelAttachedListeners.add(entry);
@@ -432,14 +380,11 @@ function noteLedgerHostChannelAttached(): void {
 }
 
 export interface LedgerDaemonChannelHandlers {
-  /** Answers one host request; a throw answers `failed`. */
   readonly respond: (request: LedgerHostRequest) => Promise<unknown>;
   readonly onChange: (change: LedgerHostChange) => void;
-  /** The host request stream (re)attached: resend main's snapshots. */
   readonly onAttached: () => void;
 }
 
-/** Follows the daemon's host requests and changes until the returned stop. */
 export function followLedgerDaemonChannel(
   handlers: LedgerDaemonChannelHandlers,
 ): () => void {

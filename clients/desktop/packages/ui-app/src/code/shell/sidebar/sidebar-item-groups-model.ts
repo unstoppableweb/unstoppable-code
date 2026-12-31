@@ -1,7 +1,6 @@
 import type { SidebarItemGroup } from '@canopy/protocol/sidebar';
 import { orderSidebarRows, type SidebarSortMode } from './sidebar-ordering';
 
-/** Hosts supply complete root-first stack units, before caps or collapse. */
 export interface SidebarItemGroupUnit {
   rootId: string;
   itemIds: readonly string[];
@@ -15,35 +14,24 @@ export interface SidebarItemGroupBlock {
   kind: 'item' | 'group';
   id: string;
   group?: SidebarItemGroup;
-  /** Group membership retained by a pinned root rendered outside its group block. */
   memberGroupId?: string;
-  /** True when the group header has 0 flow rows because every live member is pinned. */
   allMembersPinned?: boolean;
   units: readonly SidebarItemGroupUnit[];
   visibleItemIds: readonly string[];
   retainedSelection?: boolean;
 }
 
-/** The slot a row asked for when it joined a group; neither side means the last slot. */
 export interface SidebarItemGroupPendingPlacement {
   itemId: string;
   before?: string;
   after?: string;
 }
 
-/** Presentation-only membership retained while a host awaits registry reload. */
 export interface SidebarItemGroupView extends SidebarItemGroup {
   retainedMemberIds?: readonly string[];
-  /** Requests for rows that joined after `retainedMemberIds` was current. */
   pendingPlacements?: readonly SidebarItemGroupPendingPlacement[];
 }
 
-/**
- * A row that joined while the manual order still predates it has no slot of
- * its own yet. Show it where it asked to go, which is where the registry will
- * put it, instead of wherever the stale order happens to leave it. A row with
- * no recorded request (a created one arrives already ordered) stays put.
- */
 function placePendingMembers(
   ordered: readonly SidebarItemGroupUnit[],
   retainedIds: ReadonlySet<string>,
@@ -99,8 +87,6 @@ export function buildSidebarItemGroupBlocks(
       if (groupId && !anchors.has(groupId)) anchors.set(groupId, unit.rootId);
     }
     for (const group of groups) {
-      // A pending membership change retains its old slot until registry reload.
-      // Authoritative snapshots use registry order, which also drives drop targets.
       if (!group.retainedMemberIds) continue;
       const retainedIds = new Set(group.retainedMemberIds);
       const retainedAnchor = eligible.find(
@@ -167,8 +153,6 @@ export function buildSidebarItemGroupBlocks(
       return times.length ? Math.max(...times) : undefined;
     },
   });
-  // An empty kept group, one whose live members are all hoisted as pinned, and
-  // one whose first row is still joining it holds a compact header in the flow.
   for (const group of groups) {
     const allMembersPinned =
       !emitted.has(group.id) &&
@@ -194,7 +178,6 @@ export function buildSidebarItemGroupBlocks(
       units: [],
       visibleItemIds: [],
     };
-    // A row that was the anchor joined in place, which is where main keeps it.
     if (holds(block)) continue;
     if (from >= 0) ordered.splice(from, 1);
     const anchor = ordered.findIndex(
@@ -205,7 +188,6 @@ export function buildSidebarItemGroupBlocks(
   return ordered;
 }
 
-/** A block that starts within the cap is rendered whole. Authority is untouched. */
 export function capSidebarItemGroupBlocks(
   blocks: readonly SidebarItemGroupBlock[],
   cap: number,
@@ -221,17 +203,11 @@ export function capSidebarItemGroupBlocks(
         ? 1
         : Math.max(1, block.visibleItemIds.length);
     } else if (block.kind === 'group' && block.units.length === 0) {
-      // A saved group with no rows yet. Past the cap it would leave nothing
-      // on the More page and no way to reach it, so it keeps its header.
       visible.push(block);
     } else if (
       selectedId &&
       block.units.some((unit) => unit.itemIds.includes(selectedId))
     ) {
-      // The selection stays in the list past the cap, and only the
-      // selection: its group (if any) shows its header and that one row,
-      // whether or not the group is expanded, so opening one Earlier chat
-      // never lifts the cap. The rest stay on the More page.
       const retained: SidebarItemGroupBlock = {
         ...block,
         group: block.group ? { ...block.group, collapsed: true } : undefined,
@@ -239,10 +215,6 @@ export function capSidebarItemGroupBlocks(
         visibleItemIds: [selectedId],
       };
       visible.push(retained);
-      // Only rows the retained copy leaves out are past the cap, so the
-      // hidden block drops the units it shows: every consumer then counts and
-      // lists just those, and a block shown whole has nothing behind the More
-      // row.
       const shown = new Set(retained.visibleItemIds);
       const units = block.units.filter(
         (unit) => !unit.itemIds.some((id) => shown.has(id)),
@@ -263,7 +235,6 @@ export function capSidebarItemGroupBlocks(
 
 export type SidebarItemGroupDropTarget =
   | { kind: 'row'; rootId: string; half: 'before' | 'after' }
-  /** `inside` is any group's header or body, collapsed or not: it joins at the end. */
   | {
       kind: 'collapsed-group';
       groupId: string;
@@ -282,7 +253,6 @@ export interface SidebarItemGroupKeyboardDragState {
   targetIndex: number;
 }
 
-/** Keyboard sensors share the pointer drop table and never synthesize nesting. */
 export function stepSidebarItemGroupKeyboardDrag(
   blocks: readonly SidebarItemGroupBlock[],
   source: { kind: 'item' | 'group'; id: string },
@@ -323,7 +293,6 @@ export function stepSidebarItemGroupKeyboardDrag(
             { kind: 'row', rootId: unit.rootId, half: 'after' },
           );
         }
-      // After the rows, so the slot it shares with the last row keeps its line.
       if (block.group)
         zones.push({
           kind: 'collapsed-group',
@@ -443,7 +412,6 @@ export function sidebarItemGroupDragCapabilities(
   };
 }
 
-/** Pointer and keyboard sensors project the same zones into this pure table. */
 export function resolveSidebarItemGroupDrop(
   blocks: readonly SidebarItemGroupBlock[],
   source: { kind: 'item' | 'group'; id: string },
@@ -474,7 +442,6 @@ export function resolveSidebarItemGroupDrop(
         (target.kind === 'block' ? target.blockId : target.groupId),
   );
   const sourcePinned = source.kind === 'item' && sourceUnit?.pinned === true;
-  // An empty group has no rows for item placement; group moves anchor by group ID.
   const inside = target.kind === 'collapsed-group' && target.third === 'inside';
   if (
     block?.units.length === 0 &&
@@ -545,15 +512,6 @@ export function resolveSidebarItemGroupDrop(
   };
 }
 
-/**
- * Moves that carry a bulk selection (CAN-3975) to where the dragged row's
- * `drop` put it, together and in rail order. `itemIds` are the selection's
- * movable roots in rail order. A membership-only drop moves each row not
- * already in the group; an ordered drop places the first row at the slot and
- * each next one after the one before, so the selection lands contiguous. A
- * slot beside another selected row is re-anchored on the nearest row staying
- * put, since that row is about to move too.
- */
 export function sidebarItemGroupMultiMoves(
   blocks: readonly SidebarItemGroupBlock[],
   itemIds: readonly string[],
@@ -614,18 +572,11 @@ export function sidebarItemGroupMultiMoves(
   });
 }
 
-/**
- * Groups collapsed or expanded in this window only, for a list that cannot
- * write its groups' collapse (a paired computer's, CAN-8093). Each entry
- * holds the group as it was when toggled, so a change to that group drops
- * the entry and the group shows as its owner has it again.
- */
 export type SidebarItemGroupLocalCollapse = ReadonlyMap<
   string,
   { readonly base: SidebarItemGroup; readonly collapsed: boolean }
 >;
 
-/** The entries whose group is unchanged in `blocks`. */
 export function currentSidebarItemGroupLocalCollapse(
   collapse: SidebarItemGroupLocalCollapse,
   blocks: readonly SidebarItemGroupBlock[],
@@ -637,11 +588,6 @@ export function currentSidebarItemGroupLocalCollapse(
   );
 }
 
-/**
- * `blocks` as this window shows them: a group's collapse from `collapse`
- * where it holds one, which a caller has checked is current. A collapsed
- * group still shows its selected row.
- */
 export function applySidebarItemGroupLocalCollapse(
   blocks: readonly SidebarItemGroupBlock[],
   collapse: SidebarItemGroupLocalCollapse,
@@ -661,7 +607,6 @@ export function applySidebarItemGroupLocalCollapse(
   });
 }
 
-/** `collapse` with group `id` toggled; `undefined` when no block holds it. */
 export function toggleSidebarItemGroupLocalCollapse(
   collapse: SidebarItemGroupLocalCollapse,
   blocks: readonly SidebarItemGroupBlock[],

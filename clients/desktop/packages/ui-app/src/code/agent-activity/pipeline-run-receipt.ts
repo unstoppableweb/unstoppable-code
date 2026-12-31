@@ -8,7 +8,6 @@ import type {
   PipelineRunSummary,
 } from '../activity/pipeline/PipelineRunRows';
 
-/** Any status outside {@link PipelineRunStatus} reads as `pending`. */
 export function normalizePipelineRunStatus(
   status: string | undefined,
 ): PipelineRunStatus {
@@ -25,7 +24,6 @@ export function normalizePipelineRunStatus(
   }
 }
 
-/** The run as the receipt captured it when the agent started it. */
 export function pipelineRunReceiptSummary(
   receipt: PipelineRunArtifactReceiptV1,
 ): PipelineRunSummary {
@@ -41,10 +39,6 @@ export function pipelineRunReceiptSummary(
   };
 }
 
-/**
- * Live fields a host overlays from the run's execution state. `status` is any
- * string and is normalized; an absent field keeps the stored value.
- */
 export type PipelineRunReceiptLiveOverride = Partial<
   Pick<
     PipelineRunSummary,
@@ -70,11 +64,6 @@ function findNode(
   return undefined;
 }
 
-/**
- * The receipt's run merged as receipt snapshot, then the host's stored
- * summary, then its live override, placed in the run tree of `summaries` so
- * sub-pipelines nest under it.
- */
 export function pipelineRunReceiptView(
   receipt: PipelineRunArtifactReceiptV1,
   summaries: readonly PipelineRunSummary[],
@@ -84,8 +73,6 @@ export function pipelineRunReceiptView(
     (candidate) => candidate.id === receipt.executionId,
   );
   const snapshot = pipelineRunReceiptSummary(receipt);
-  // A host that has not seen the run start yet stores an empty start time;
-  // the receipt's queued or started time stands in for it.
   const base: PipelineRunSummary = {
     ...snapshot,
     ...stored,

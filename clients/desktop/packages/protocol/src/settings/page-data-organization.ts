@@ -51,17 +51,6 @@ import {
   type SettingsRoute,
 } from './routes';
 
-/**
- * First-screen data for the Organizations list and every organization route,
- * as the web server page and its loader pass it to client components today.
- * `settings.pageData` returns one member of this union for an organization
- * route; the web pages render the same DTO through the shared components.
- *
- * Host-only page inputs stay outside the DTO: the `?joined=1` and `?invite=1`
- * one-shot flags, the fact page's `?source=` selection and the graph view's
- * filter query are URL state the host reads, not route data.
- */
-
 export const ORGANIZATION_PAGE_DATA_KINDS = [
   'organization.list',
   'organization.feed',
@@ -87,24 +76,11 @@ export const ORGANIZATION_PAGE_DATA_KINDS = [
 export type OrganizationPageDataKind =
   (typeof ORGANIZATION_PAGE_DATA_KINDS)[number];
 
-/* -------------------------------------------------------------------------- */
-/* DTO types                                                                   */
-/* -------------------------------------------------------------------------- */
-
-/**
- * The Organizations list. Today the page passes no props: the list panel
- * reads memberships and incoming invitations on mount. Both are optional so
- * a server may prefill them; absent means "read through the table".
- */
 export interface OrganizationListPageData {
   organizations?: OrganizationSummary[];
   invitations?: IncomingTeamInvitation[];
 }
 
-/**
- * The shared `loadTeamPageData` projection every TeamPage-backed tab
- * receives (Feed, Statistics, Digests, Members, Teams, Projects, Settings).
- */
 export interface OrganizationTeamPageData {
   detail: OrganizationDetail;
   organizations: OrganizationSummary[];
@@ -114,45 +90,22 @@ export interface OrganizationTeamPageData {
   digestsEnabled: boolean;
   projectsEnabled: boolean;
   billingNeedsAttention: boolean;
-  /** @deprecated Retained for shipped clients, which require it; the server always sends `true`. */
   freeAccess: boolean;
-  /** @deprecated Retained for shipped clients, which require it; the server always sends `null`: no organization lapses. */
   lapsed: OrganizationLapsedInfo | null;
-  /** The request came from a phone or tablet browser. Always false on desktop. */
   mobileBrowser: boolean;
-  /**
-   * Settings only, web only: outside agents (the hosted MCP servers) are on
-   * for this viewer. Absent elsewhere, which hides the External agents card.
-   */
   externalAgentsEnabled?: boolean;
-  /**
-   * Settings only: AI gateway setup is on for this viewer. Absent elsewhere,
-   * which hides the AI gateway page and keeps the legacy Policies card.
-   */
   aiGatewayEnabled?: boolean;
 }
 
-/** A feed permalink: the feed tab anchored on one item. */
 export interface OrganizationFeedItemPageData extends OrganizationTeamPageData {
   highlightItemId: string;
 }
 
-/**
- * The request control above the org digest archive. `null` for viewers who
- * cannot request (members); `unavailable` hides the form exactly as the web
- * page does when the payer cannot be resolved.
- */
 export type OrganizationDigestRequestState =
   | { status: 'ok'; credits: DigestRequestCredits }
   | { status: 'unavailable' }
   | null;
 
-/**
- * The org Digests tab. Replaces the server-rendered `digestContent` element:
- * `archive` is `null` while the org is lapsed (TeamPage renders the lapsed
- * panel instead); otherwise it carries the rows and request state the shared
- * Digests page renders, including whether auto-refresh is active.
- */
 export interface OrganizationDigestsPageData extends OrganizationTeamPageData {
   archive: {
     digests: DigestArchiveItem[];
@@ -160,34 +113,26 @@ export interface OrganizationDigestsPageData extends OrganizationTeamPageData {
   } | null;
 }
 
-/** Older/newer neighbor ids within the archive the detail can serve. */
 export interface OrganizationDigestNeighbors {
   olderId: string | null;
   newerId: string | null;
 }
 
-/** `/organization/[orgId]/digests/[digestId]`. */
 export interface OrganizationDigestPageData {
   organization: { id: string; name: string; viewerRole: OrganizationRole };
-  /** Viewer is OWNER/ADMIN: may manage sharing and reach cadence settings. */
   canEdit: boolean;
-  /** Non-null when the org lost `teams`; the page renders only the notice. */
   lapsed: OrganizationLapsedInfo | null;
-  /** `null` exactly when `lapsed` is non-null. */
   report: {
     digest: AccountDigestDetail;
     neighbors: OrganizationDigestNeighbors;
-    /** Present only for editors whose digest carries a share path. */
     share: { sharePath: string; sharingEnabled: boolean } | null;
   } | null;
 }
 
-/** `/organization/[orgId]/members/[userId]` (`MemberProfilePageData`). */
 export interface OrganizationMemberPageData {
   org: { id: string; name: string };
   member: MemberProfileHeader;
   viewerCanViewStats: boolean;
-  /** The viewer may open this member's shared transcripts (owner, flag on). Absent from older servers. */
   viewerCanViewTranscripts?: boolean;
   editContext: OrganizationMemberProfileEditTarget | null;
   orgLapsed: boolean;
@@ -200,20 +145,13 @@ export interface OrganizationMemberPageData {
   mobileBrowser: boolean;
 }
 
-/** `/organization/[orgId]/members/[userId]/digests/[digestId]`. */
 export interface OrganizationMemberDigestPageData {
   org: { id: string; name: string };
   member: { id: string; name: string };
-  /** Share-safe projection: no costs, no share link, no sharing state. */
   digest: DigestReportData;
   neighbors: OrganizationDigestNeighbors;
 }
 
-/**
- * Memory pages render a not-enabled state when the rollout is off. `team`
- * carries the organization header the other tabs draw; older servers omit
- * it, and the page then renders without that header.
- */
 export type OrganizationMemoryPageData<T> = {
   team?: OrganizationTeamPageData;
 } & ({ enabled: false } | ({ enabled: true } & T));
@@ -223,7 +161,6 @@ export type OrganizationMemoryFactsPageData = OrganizationMemoryPageData<{
   initialNextCursor: string | null;
 }>;
 
-/** The graph payload is read through `organization.memory.graph`. */
 export type OrganizationMemoryGraphPageData = OrganizationMemoryPageData<
   Record<never, never>
 >;
@@ -235,47 +172,25 @@ export type OrganizationMemoryOpsPageData = OrganizationMemoryPageData<{
   config: ExplorerMemoryConfigSnapshot;
 }>;
 
-/**
- * `/organization/[orgId]/memory/fact/[factId]`. The transcript is the first
- * source's; a host that selected another source reads it through
- * `organization.memory.factSource`.
- */
 export type OrganizationMemoryFactPageData = OrganizationMemoryPageData<{
   detail: ExplorerFactDetail;
   transcript: ExplorerSourceTranscript | null;
 }>;
 
-/**
- * `/organization/[orgId]/transcripts[/exports|/access]`: owners only. The
- * Sessions, Exports and Access history contents load through the
- * `organization.transcripts.*` settings operations; page data carries only
- * the header, the active view and whether exports can be stored here.
- */
 export interface OrganizationTranscriptsPageData {
   team: OrganizationTeamPageData;
   view: OrganizationTranscriptView;
-  /** False when the deployment has no export storage: Export stays off, browsing works. */
   storageAvailable: boolean;
 }
 
-/**
- * `/organization/[orgId]/transcripts/sessions/[sessionId]`: the gate and
- * header only. The transcript loads through `organization.transcripts.session`
- * on mount, so a page-data prefetch never records a view.
- */
 export interface OrganizationTranscriptSessionPageData {
   team: OrganizationTeamPageData;
   sessionId: string;
 }
 
-/** `/organization/[orgId]/billing/invoices/[invoiceId]`. No API route exists. */
 export interface OrganizationInvoicePageData {
   invoice: InvoiceDetail;
 }
-
-/* -------------------------------------------------------------------------- */
-/* Schemas                                                                     */
-/* -------------------------------------------------------------------------- */
 
 const teamPageDataFields = {
   detail: organizationDetailShape,
@@ -286,9 +201,7 @@ const teamPageDataFields = {
   digestsEnabled: z.boolean(),
   projectsEnabled: z.boolean(),
   billingNeedsAttention: z.boolean(),
-  /** @deprecated Retained for shipped clients, which require it; the server always sends `true`. */
   freeAccess: z.boolean(),
-  /** @deprecated Retained for shipped clients, which require it; the server always sends `null`. */
   lapsed: organizationLapsedInfoSchema.nullable(),
   mobileBrowser: z.boolean(),
   externalAgentsEnabled: z.boolean().optional(),
@@ -569,7 +482,6 @@ export const organizationInvoicePageDataSchema = pageDataMember(
   pageDataShapes['organization.invoice'],
 );
 
-/** Every organization page-data member, discriminated by `kind`. */
 export const organizationPageDataSchema = z.discriminatedUnion('kind', [
   organizationListPageDataSchema,
   organizationFeedPageDataSchema,
@@ -594,7 +506,6 @@ export const organizationPageDataSchema = z.discriminatedUnion('kind', [
 
 export type OrganizationPageData = z.infer<typeof organizationPageDataSchema>;
 
-/** The page-data member for one kind. */
 export type OrganizationPageDataFor<K extends OrganizationPageDataKind> =
   Extract<OrganizationPageData, { kind: K }>;
 
@@ -637,10 +548,6 @@ function organizationRouteKind(
   }
 }
 
-/**
- * The page-data kind a validated route loads, or `null` for account routes
- * (which the account half of the union owns).
- */
 export function organizationPageDataKindForRoute(
   route: OrganizationSettingsRoute | OrganizationsSettingsRoute,
 ): OrganizationPageDataKind;
@@ -658,12 +565,4 @@ export function organizationPageDataKindForRoute(
     case 'organization':
       return organizationRouteKind(route);
   }
-}
-
-/** Validate untrusted page data for an organization route. */
-export function parseOrganizationPageData(
-  value: unknown,
-): OrganizationPageData | null {
-  const parsed = organizationPageDataSchema.safeParse(value);
-  return parsed.success ? parsed.data : null;
 }

@@ -50,7 +50,6 @@ import {
 } from './daemon-git-provisioning-route';
 import { routeWorktreeCreateAdd } from './worktree-create-add-route';
 
-/** An add's options; a mode dispatches as revision 2 (CAN-4097 L5-1). */
 type WorktreeAddOptions = Pick<
   WorkerGitWorktreeAddParams,
   'backgroundPriority' | 'startPoint' | 'trackingRef' | 'existingBranch'
@@ -79,10 +78,6 @@ interface Projection {
   active: boolean;
 }
 const projections = new AsyncLocalStorage<Projection>();
-/**
- * The checkout folder name `worktreePath` has under the workspace's worktrees
- * folder (CAN-9221), or undefined when it lies outside it.
- */
 function checkoutNameOf(
   workspaceId: string,
   worktreePath: string | undefined,
@@ -132,11 +127,6 @@ function port(
     prune: () => sendWorktreePrune(scope, repoPath),
   };
 }
-/**
- * Each mode runs the `createWorktree*` helper worktree create runs for it,
- * and says whether the add made its branch (CAN-10536 revision 4) and, for
- * a made one, the commit it made it at (CAN-10710 revision 5).
- */
 async function addWorktree(
   repoPath: string,
   worktreePath: string,
@@ -144,7 +134,6 @@ async function addWorktree(
   backgroundPriority: boolean | undefined,
   mode: WorkerGitWorktreeAddMode | undefined,
 ): Promise<WorkerGitWorktreeAdded> {
-  // A helper that never tells (a test double) made nothing this add knows of.
   let made = false;
   let commit: string | undefined;
   const onAdded = (added: WorkerGitWorktreeAdded): void => {
@@ -163,7 +152,6 @@ async function addWorktree(
         onAdded,
       }),
     );
-  // As worktree create passes them: its priority options or none.
   const priority =
     backgroundPriority === undefined ? {} : { backgroundPriority };
   if (mode.kind === 'existingBranch')
@@ -174,7 +162,6 @@ async function addWorktree(
         onAdded,
       }),
     );
-  // `worktree add -b`: Git refuses a branch that exists, so the add made it.
   const added = await createWorktreeFromStartPoint(
     repoPath,
     worktreePath,
@@ -214,10 +201,6 @@ export function createDesktopWorktreeGitAdapter(): ReturnType<
         if (scope.worktreeId !== undefined)
           validateId(scope.worktreeId, 'worktreeId');
       });
-      // W5 additions/removals can precede record publication. Only the admitted
-      // command's trusted projection bridges that gap; only the peer forwards host execution data.
-      // Its repository id names no path: worktree create admits a historical
-      // member id outside the id charset, as its direct add did.
       const captured = projections.getStore();
       if (
         captured?.active &&
@@ -279,11 +262,6 @@ export function createDesktopWorktreeGitAdapter(): ReturnType<
     },
   });
 }
-/**
- * The worktree ID whose checkout directory is `checkoutName`: the captured
- * keys of a worktree being created or cleaned up, then the listed row named
- * by it. A checkout that names neither resolves to itself.
- */
 async function worktreeIdForCheckoutName(
   workspaceId: string,
   checkoutName: string,
@@ -299,10 +277,6 @@ async function worktreeIdForCheckoutName(
   const [row] = rows;
   return rows.length === 1 && row ? worktreeIdOfRow(row) : checkoutName;
 }
-/**
- * Runs one instruction under its trusted projection. A native Git error from
- * another realm is still the helper's own, so callers keep it.
- */
 async function runProjected<T>(
   projection: Omit<Projection, 'active'>,
   instruction: () => Promise<T>,
@@ -322,7 +296,6 @@ async function runProjected<T>(
     captured.active = false;
   }
 }
-/** `worker.git.worktree.add`'s params; a mode is revision 2. */
 function addParams(
   scope: WorkerGitCheckoutScope,
   branch: string,
@@ -339,14 +312,6 @@ function addParams(
       : { revision: 2 }),
   };
 }
-/**
- * Worktree create's add params: revision 5, so a made branch comes back
- * with the commit the add made it at and a cancel deletes the branch only
- * while it still points there (CAN-10710). The routed add also carries the
- * checkout name create computed, which the daemon checks against its own
- * records (CAN-9221). A daemon that doesn't serve revision 5 is sent the
- * lowest revision these fields need, and answers no commit.
- */
 function createAddParams(
   checkout: CreatedWorktreeCheckout,
   branch: string,
@@ -362,13 +327,6 @@ function createAddParams(
     ...(expectedCheckoutName !== undefined && { expectedCheckoutName }),
   };
 }
-/**
- * Whether the daemon's record reader resolves this create's workspace: its
- * manifest reads as present, and the add's member id and every recorded
- * member id pass its id rule. A workspace with a legacy member id, or a
- * manifest that is absent or cannot be read (which reads as no members, not
- * as an error), keeps the in-process add (CAN-9221 compatibility debt).
- */
 async function daemonResolvesScope(
   scope: WorkerGitCheckoutScope,
 ): Promise<boolean> {
@@ -389,7 +347,6 @@ async function daemonResolvesScope(
     return false;
   }
 }
-/** `worker.git.worktree.add`, answered whole. */
 function dispatchAdd(
   runtime: Pick<DesktopCanopyDispatcher, 'instruction'>,
   caller: CanopyCallerDescriptor,
@@ -400,7 +357,6 @@ function dispatchAdd(
   });
 }
 
-/** One checkout worktree create adds: its scope and the host's own paths. */
 export interface CreatedWorktreeCheckout {
   readonly scope: WorkerGitCheckoutScope;
   readonly repoPath: string;
@@ -413,14 +369,6 @@ const createCaller: CanopyCallerDescriptor = {
   interfaceKind: 'desktop',
   grants: [WORKER_GIT_GRANTS.worktreeWrite],
 };
-/**
- * Worktree create's `git worktree add` (CAN-4097 L5-2a), dispatched as core
- * with the paths create computed as its projection, so neither a config
- * re-read nor a path on the wire can change what Git runs in. An empty
- * tracking ref is no tracking ref, as the direct helpers took it. Answers
- * the branch and, for a branch the add made, the commit it made it at
- * (CAN-10710).
- */
 export function addCreatedWorktree(
   checkout: CreatedWorktreeCheckout,
   branch: string,
@@ -450,9 +398,6 @@ export function addCreatedWorktree(
       createCaller,
       createAddParams(checkout, branch, add, false),
     );
-  // CAN-9221: on the daemon when the route selects it and the daemon resolves
-  // the workspace's records, otherwise in process. An archive restore's add
-  // stays in process: its attribute-source scope never reaches the daemon.
   return runProjected(checkout, async () =>
     !hasGitAttributeSources() && (await daemonResolvesScope(checkout.scope))
       ? routeWorktreeCreateAdd(
@@ -473,9 +418,6 @@ export function sourceChangeGit(
     string,
     { scope: WorkerGitCheckoutScope; repoPath: string }
   >();
-  // The checkout directory is named after the worktree's display name, not
-  // its ID, so the first path segment is resolved to the worktree ID (the
-  // row's UUID) the worker's scope carries.
   const scopeFor = async (path: string): Promise<WorkerGitCheckoutScope> => {
     const parts = relative(
       getWorkspaceWorktreesRootDir(workspaceId),
@@ -505,7 +447,6 @@ export function sourceChangeGit(
       ...(repoId === undefined ? {} : { repoId }),
     };
   };
-  // Only this command's own calls hold the worktree grant (CAN-7197).
   const options = {
     caller: { ...caller, grants: [WORKER_GIT_GRANTS.worktreeWrite] },
   };
@@ -522,7 +463,6 @@ export function sourceChangeGit(
           (await dispatchAdd(dispatcher, caller, addParams(scope, branch, add)))
             .branch,
       );
-      // A failed list append can unwind after the captured keys have expired.
       created.set(worktreePath, { scope, repoPath });
       return branchName;
     },

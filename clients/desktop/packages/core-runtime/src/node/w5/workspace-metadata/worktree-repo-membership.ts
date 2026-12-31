@@ -13,10 +13,12 @@ import { isErrnoException } from '../../type-guards';
 import {
   memberCheckoutFolder,
   readRecordedCheckouts,
+  sharedFolderRepoRemovalMessage,
   type MemberCheckoutRepo,
   type RecordedCheckout,
 } from '../../workspace/member-checkouts';
 import type { WorkspaceConfigFile } from '../../workspace/workspace-config-types';
+import { anotherWorktreeHasCheckout } from '../worktree-storage-keys';
 import type { W5WorktreeLifecycleRow } from './worktree-row-update';
 
 export type WorktreeRepoMembershipErrorCode =
@@ -174,9 +176,7 @@ async function resolveWorktreeBranchName(
     try {
       const rootBranch = await host.readCurrentBranch(worktreeRoot, context);
       if (rootBranch && rootBranch !== 'HEAD') branchName = rootBranch;
-    } catch {
-      // Fall back to child repo inspection below.
-    }
+    } catch {}
   }
   try {
     const configuredRepoIds = new Set(
@@ -195,16 +195,12 @@ async function resolveWorktreeBranchName(
           context,
         );
         if (branch && branch !== 'HEAD') otherBranches.push(branch);
-      } catch {
-        // Ignore unreachable repo directories.
-      }
+      } catch {}
     }
     const uniqueBranches = new Set(otherBranches);
     if (uniqueBranches.size === 1 && otherBranches.length > 0)
       return otherBranches[0];
-  } catch {
-    // repos/ dir may not exist yet.
-  }
+  } catch {}
   return branchName;
 }
 
@@ -253,8 +249,6 @@ export async function addWorktreeRepo(
     );
 
   const repoWorktreePath = join(worktreeRoot, 'repos', repo.id);
-  // Only an existing worktree can gain a member. Do not recreate a removed
-  // worktree or traverse a redirected repos directory before worker admission.
   const repos = dirname(repoWorktreePath);
   const root = await lstat(worktreeRoot);
   if (!root.isDirectory())
@@ -293,8 +287,6 @@ export async function addWorktreeRepo(
         'core.worktree.repo.alreadyExists',
         `Cannot add repo: checkout folder for "${repo.id}" already exists and is not empty. Remove it manually if this is unexpected.`,
       );
-    // A concurrent writer may populate the placeholder after readdir.
-    // rmdir only removes an empty directory.
     await rmdir(repoWorktreePath);
     await host.pruneWorktrees(repo.repoPath, context).catch(() => undefined);
   }
@@ -336,6 +328,7 @@ export async function addWorktreeRepo(
 
 type StaleCheckoutUse =
   | { readonly kind: 'unused' }
+  | { readonly kind: 'shared' }
   | { readonly kind: 'used'; readonly memberName: string }
   | { readonly kind: 'unknown'; readonly reason: string };
 
@@ -353,6 +346,20 @@ async function evaluateStaleCheckoutUse(
   worktreeRoot: string | undefined,
 ): Promise<StaleCheckoutUse> {
   try {
+    const list =
+      worktreeRoot === undefined
+        ? undefined
+        : await host.readWorktreeList(workspaceId);
+    if (list?.authority === 'unreadable')
+      throw new UnreadForCheckoutUse('the worktree list is unreadable');
+    if (list?.authority === 'ok') {
+      if (anotherWorktreeHasCheckout(list.rows, worktreeId))
+        return { kind: 'shared' };
+      if (!list.complete)
+        throw new UnreadForCheckoutUse(
+          'a row of the worktree list is unreadable',
+        );
+    }
     const manifest = await host.readLocalManifest(workspaceId);
     if (manifest.authority === 'unreadable')
       throw new UnreadForCheckoutUse('project settings are unreadable');
@@ -361,23 +368,19 @@ async function evaluateStaleCheckoutUse(
     })[] = manifest.authority === 'ok' ? manifest.config.repos : [];
     if (worktreeRoot === undefined) return { kind: 'unused' };
 
-    let recordedPromise: Promise<RecordedCheckout[] | undefined> | undefined;
+    const row =
+      list?.authority === 'ok'
+        ? list.rows.find(({ uuid }) => uuid === worktreeId)
+        : undefined;
+    const recorded = readRecordedCheckouts(row?.creation);
     const readRecorded = (): Promise<RecordedCheckout[] | undefined> =>
-      (recordedPromise ??= (async () => {
-        const list = await host.readWorktreeList(workspaceId);
-        if (list.authority === 'unreadable')
-          throw new UnreadForCheckoutUse('the worktree list is unreadable');
-        if (list.authority === 'absent') return undefined;
-        const row = list.rows.find(({ uuid }) => uuid === worktreeId);
-        if (row === undefined && !list.complete)
-          throw new UnreadForCheckoutUse("the worktree's row is unreadable");
-        const recorded = readRecordedCheckouts(row?.creation);
-        if (recorded === undefined && row?.creation !== undefined)
-          throw new UnreadForCheckoutUse(
-            "the worktree's creation record is unreadable",
-          );
-        return recorded;
-      })());
+      recorded === undefined && row?.creation !== undefined
+        ? Promise.reject(
+            new UnreadForCheckoutUse(
+              "the worktree's creation record is unreadable",
+            ),
+          )
+        : Promise.resolve(recorded);
 
     const reposDir = join(worktreeRoot, 'repos');
     const exists = (name: string): Promise<boolean> =>
@@ -422,8 +425,6 @@ export async function removeWorktreeRepo(
     params.workspaceId,
     params.worktreeId,
   );
-  // Removal is recursive. Never follow a redirected worktree, repos parent
-  // or member into another checkout, even when Git cannot read its metadata.
   if (worktreeRoot !== undefined) {
     const parent = join(worktreeRoot, 'repos');
     for (const dir of [worktreeRoot, parent, join(parent, params.repoId)]) {
@@ -447,6 +448,12 @@ export async function removeWorktreeRepo(
     params.repoId,
     worktreeRoot,
   );
+  if (use.kind === 'shared')
+    throw new WorktreeRepoMembershipError(
+      'failed_precondition',
+      'core.worktree.repo.inUse',
+      sharedFolderRepoRemovalMessage(params.repoId),
+    );
   if (use.kind === 'used')
     throw new WorktreeRepoMembershipError(
       'failed_precondition',
@@ -481,9 +488,7 @@ export async function removeWorktreeRepo(
   try {
     const branch = await host.readCurrentBranch(repoWorktreePath, context);
     if (branch && branch !== 'HEAD') branchToDelete = branch;
-  } catch {
-    // Worktree may already be gone or unreadable.
-  }
+  } catch {}
 
   const repoPath = await host
     .resolveRepoRootFromWorktree(repoWorktreePath, context)

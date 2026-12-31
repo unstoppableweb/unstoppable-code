@@ -1,12 +1,3 @@
-/**
- * Local Agent Ledger store (Node only).
- *
- * A durable single-writer SQLite store over `node:sqlite`, used by the desktop
- * storage worker behind the `core.ledger.*` handlers. Wire contracts come from
- * `@canopy/protocol/canopy-core`, and so does the pure policy every writer
- * applies; this module adds storage, literal search, signed cursors and the
- * typed store error.
- */
 export { LedgerRepository } from './repository';
 export type { LedgerRollupsInput, LedgerRollupsScopeRequest } from './rollups';
 export {

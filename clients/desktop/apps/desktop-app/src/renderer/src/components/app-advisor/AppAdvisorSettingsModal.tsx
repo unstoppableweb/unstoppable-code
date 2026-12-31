@@ -1,4 +1,3 @@
-/** Host adapter for the shared Orchestrator settings dialog. */
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
@@ -24,12 +23,13 @@ import {
   useSharedBotsSnapshot,
 } from '@canopy/app-state/bots';
 import {
+  BOT_SETTINGS_COPY,
   OrchestratorAvatarField,
   OrchestratorAvatarSaveFailure,
   OrchestratorNameField,
   OrchestratorPinsField,
-  BOT_SETTINGS_COPY,
 } from '@canopy/ui-app/bots';
+import { useOrchestratorName } from '@canopy/ui-app/orchestrator/OrchestratorName';
 import { useBotPinProjects } from '@/components/bots/useBotPinProjects';
 import {
   OrchestratorSettingsModal,
@@ -37,7 +37,6 @@ import {
 } from '@canopy/ui-app/orchestrator/OrchestratorSettingsModal';
 import { generateDesktopBotAvatar } from '@/lib/bots/desktop-bots-client';
 import { ORCHESTRATOR_SLACK_AGENT } from '@canopy/ui-app/orchestrator/SlackInterestTermsPanel';
-import { InsertOrchestrationGuidance } from '@canopy/ui-app/orchestrator/InsertOrchestrationGuidance';
 import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
 import type {
@@ -48,8 +47,12 @@ import { DesktopErrorBanner } from '@/components/shared/DesktopErrorBanner';
 import { toAppError } from '@canopy/protocol/app-errors';
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
 import { appAdvisorSaveFailure } from './appAdvisorSaveFailure';
+import { DesktopBotModeSetting } from '@/components/bots/DesktopBotModeControl';
 import { DesktopBotStartTab } from '@/components/bots/DesktopBotStartTab';
 import {
+  BOT_PLUGINS_DESCRIPTION,
+  BOT_PLUGINS_LABEL,
+  BOT_PLUGINS_SELECTION_COPY,
   ORCHESTRATOR_PLUGINS_LABEL,
   ORCHESTRATOR_PLUGINS_SELECTION_COPY,
   orchestratorStartModelRowCopy,
@@ -75,7 +78,6 @@ import {
 
 export interface AppAdvisorSettingsModalProps {
   onClose: () => void;
-  /** The tab the settings open on; the first tab when absent. */
   initialTab?: OrchestratorSettingsTab;
 }
 
@@ -95,46 +97,31 @@ export function AppAdvisorSettingsModal({
   );
   const [prefs, setPrefs] = useState<PreferencesData | null>(null);
   const [prefsError, setPrefsError] = useState(false);
-  // Each Try again reads once more; the failure stays shown while it runs.
   const [prefsAttempt, setPrefsAttempt] = useState(0);
   const [prefsRetrying, setPrefsRetrying] = useState(false);
   const modelSelectRef = useRef<HTMLButtonElement>(null);
-  // With Bots on, the default Bot keeps its name (D3) and its instructions
-  // offer the orchestration guidance new Bots start with (BOTS-26).
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
-  // With Bots on, the model row is the Default Bot model (BOTS-26):
-  // it replaced the Orchestrator's own model for every Bot chat. Off, the
-  // row is the Orchestrator's model as before.
+  const orchestratorName = useOrchestratorName();
   const defaultBotModel = botsEnabled;
   const orchestratorReplaced = taskRowModelFallback(
     useModelFallbacks(),
     'orchestrator',
   );
-  // CAN-10020 / CAN-10062: with Bots on, the default Bot's avatar and name
-  // are edited here and saved with Save, through the same route as a custom
-  // Bot's.
   const bots =
     botsEnabled && client?.capabilities.bots === true ? client.bots : undefined;
   const snapshot = useSharedBotsSnapshot();
   const avatar = useDefaultBotIdentity(bots, snapshot);
-  // CAN-10646 S-C: its pinned projects, offered as a custom Bot's General
-  // offers them.
   const { offered: pinProjects } = useBotPinProjects();
-  // CAN-10646: with Bots on, the default Bot has the Triggers tab a custom
-  // Bot has (its schedules, and with trigger sources released its Linear,
-  // GitHub, Gmail and webhook triggers), with its Slack settings inside it.
   const defaultBot =
     botsEnabled && snapshot.status === 'ready'
       ? (snapshot.bots.find((bot) => bot.botId === APP_ADVISOR_BOT_ID) ?? null)
       : null;
   const saving = draft.saving || avatar.saving;
-  // Save runs the draft after the avatar answers: the draft as it is then.
   const latestDraft = useRef(draft);
   useEffect(() => {
     latestDraft.current = draft;
   }, [draft]);
   const dirty = draft.isDirty || avatar.dirty;
-  // BOTS-15: these settings are the default Bot's. No count with Bots off.
   const workflowCount = useBotWorkflowCounts()?.get(APP_ADVISOR_BOT_ID);
   useEffect(() => {
     let cancelled = false;
@@ -162,9 +149,6 @@ export function AppAdvisorSettingsModal({
       void refreshModelFallbacks();
     });
   }
-  // The Default Bot map is built from the stored preferences, read again
-  // just before, so another window's change is not undone. A model the
-  // catalog cannot place writes nothing.
   function saveDefaultBotModel(
     choose: (stored: ProviderModelSelection) => ProviderModelSelection | null,
   ): void {
@@ -177,7 +161,6 @@ export function AppAdvisorSettingsModal({
         if (patch) savePreferences(patch);
       })
       .catch((error: unknown) => {
-        // The row keeps showing what is stored.
         reportClientAppError(error);
       });
   }
@@ -190,8 +173,6 @@ export function AppAdvisorSettingsModal({
             thinkingLevel: prefs.appAdvisorThinkingLevel,
           }
         : null;
-  // New Bot chats on a stand-in for the saved model (no Codex sign-in for
-  // the shipped one) show the model they start on, not a warning.
   const defaultBotRow = useDefaultBotModelRow(
     defaultBotModel && startModel ? startModel : undefined,
   );
@@ -202,10 +183,9 @@ export function AppAdvisorSettingsModal({
   return (
     <OrchestratorSettingsModal
       onClose={onClose}
+      {...(botsEnabled ? { title: BOT_SETTINGS_COPY.settings } : {})}
       {...(initialTab === undefined ? {} : { initialTab })}
       testIdPrefix="app-advisor"
-      // With Bots on, its first tab is a custom Bot's "General".
-      {...(botsEnabled ? { defaultsLabel: BOT_SETTINGS_COPY.generalTab } : {})}
       slackAgent={ORCHESTRATOR_SLACK_AGENT}
       {...(defaultBot === null
         ? {}
@@ -224,7 +204,7 @@ export function AppAdvisorSettingsModal({
       formLayout="stack"
       {...(workflowCount === undefined ? {} : { workflowCount })}
       defaults={
-        <Stack gap="section">
+        <Stack gap="group">
           <OrchestratorAvatarField
             avatar={avatar}
             generateAvatar={generateDesktopBotAvatar}
@@ -242,8 +222,13 @@ export function AppAdvisorSettingsModal({
             disabled={saving}
             testIdPrefix="app-advisor"
           />
+          <DesktopBotModeSetting
+            botId={APP_ADVISOR_BOT_ID}
+            layout="field"
+            onClose={onClose}
+          />
           {prefs && shownModel ? (
-            <Stack gap="section">
+            <Stack gap="group">
               {modelReplaced ? (
                 <ModelReplacedNotice
                   {...modelReplacedNoticeFacts(modelReplaced)}
@@ -256,6 +241,7 @@ export function AppAdvisorSettingsModal({
                 />
               ) : null}
               <ModelThinkingPreferenceRow
+                layout="field"
                 modelSelectRef={modelSelectRef}
                 {...orchestratorStartModelRowCopy(defaultBotModel)}
                 model={shownModel.model}
@@ -273,11 +259,7 @@ export function AppAdvisorSettingsModal({
                 }
                 onThinkingChange={(thinkingLevel) =>
                   defaultBotModel
-                    ? // Only the level is saved, against the saved model, even
-                      // while a stand-in shows; the seed clamps it to whichever
-                      // model a chat starts on. Once another window changed
-                      // the model, nothing is saved.
-                      saveDefaultBotModel((stored) =>
+                    ? saveDefaultBotModel((stored) =>
                         stored.model ===
                         (defaultBotRow?.configuredModel ?? shownModel.model)
                           ? { ...stored, thinkingLevel }
@@ -289,9 +271,20 @@ export function AppAdvisorSettingsModal({
                 }
               />
               <SettingsPluginPicker
-                label={ORCHESTRATOR_PLUGINS_LABEL}
-                selectionCopy={ORCHESTRATOR_PLUGINS_SELECTION_COPY}
-                description={`Loaded when ${ORCHESTRATOR_LABEL} starts a new chat.`}
+                layout="field"
+                label={
+                  botsEnabled ? BOT_PLUGINS_LABEL : ORCHESTRATOR_PLUGINS_LABEL
+                }
+                selectionCopy={
+                  botsEnabled
+                    ? BOT_PLUGINS_SELECTION_COPY
+                    : ORCHESTRATOR_PLUGINS_SELECTION_COPY
+                }
+                description={
+                  botsEnabled
+                    ? BOT_PLUGINS_DESCRIPTION
+                    : `Loaded when ${ORCHESTRATOR_LABEL} starts a new chat.`
+                }
                 selections={prefs.appAdvisorPluginSelections}
                 onChange={(selections: ChatTabPluginSelections) =>
                   savePreferences({ appAdvisorPluginSelections: selections })
@@ -317,17 +310,9 @@ export function AppAdvisorSettingsModal({
           )}
         </Stack>
       }
-      instructionsAction={
-        botsEnabled ? (
-          <InsertOrchestrationGuidance
-            value={draft.instructions}
-            onChange={draft.setInstructions}
-            disabled={draft.instructionsLoading}
-            testId="app-advisor-insert-guidance"
-          />
-        ) : undefined
-      }
+      showInstructionsGuidance={botsEnabled}
       instructions={draft.instructions}
+      savedInstructions={draft.savedInstructions}
       onInstructionsChange={draft.setInstructions}
       instructionsLoading={draft.instructionsLoading}
       instructionsError={
@@ -342,7 +327,7 @@ export function AppAdvisorSettingsModal({
           />
         ) : null
       }
-      instructionsPlaceholder={`# ${ORCHESTRATOR_LABEL} instructions\n\nAdd assistant instructions here...`}
+      instructionsPlaceholder={`# ${orchestratorName} instructions\n\nAdd assistant instructions here...`}
       retentionDays={draft.retentionDays}
       onRetentionDaysChange={draft.setRetentionDays}
       autoArchiveEnabled={draft.autoArchiveEnabled}
@@ -353,8 +338,6 @@ export function AppAdvisorSettingsModal({
       saveDisabled={saving || !dirty || avatar.nameError !== null}
       saving={saving}
       onSave={(): void => {
-        // The avatar first, as a custom Bot's identity saves before its
-        // instructions; a refused avatar leaves the rest to save again.
         void avatar.save().then((saved) => {
           const current = latestDraft.current;
           if (saved && current.isDirty) return current.save();

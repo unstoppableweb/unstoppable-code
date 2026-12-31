@@ -4,6 +4,10 @@ import type {
 } from '@canopy/protocol/agent-providers';
 import type { AgentModelConfig } from '@canopy/protocol/agent-model-config';
 import type { ModelHarness } from '@canopy/agent-transcript/chat-state/model-harnesses';
+import {
+  clearHarness,
+  leftoverHarnessOf,
+} from '@canopy/agent-transcript/lib/leftover-harness';
 import type {
   ParkedProviderSession,
   PersistedChatTab,
@@ -14,19 +18,16 @@ import {
   readCodexSpeedRecord,
   withCodexSpeed,
 } from '@canopy/protocol/codex-speed';
+import { chatTabConversationStarted } from '../../host/remote/settings-rules';
+import { hasChatPersistentEffort } from './chat-persistent-effort';
 
 export type { ModelHarness };
-
-/**
- * Shared pure `chat.set_model` reducer (CAN-9908): used by both Electron
- * main's `ChatStateService.setModel` and `core-daemon`'s chat lifecycle
- * module so confirmation, session parking, retained Codex speed, harness
- * locking/reset, terminal-mode cleanup, billing clear, persistent effort
- * clear, and notice/auto-route recording live in exactly one place.
- */
+export { hasChatPersistentEffort };
+export * from './chat-continuation-projection';
 
 const ACTIVE_SESSION_FIELDS = [
   'sdkSessionId',
+  'guessedSdkSessionId',
   'globalInstructionsSnapshot',
   'codexReconstructionSeedId',
   'claudeForkSessionOnNextSend',
@@ -41,8 +42,37 @@ const IN_PLACE_SWITCH_PROVIDERS: ReadonlySet<AgentProviderType> = new Set([
   'antigravity',
 ]);
 
+const NAMES_SESSION_BEFORE_HISTORY: ReadonlySet<AgentProviderType> = new Set([
+  'antigravity',
+  'claude',
+  'codex',
+  'cursor',
+  'opencode',
+]);
+
 function userTurns(tab: PersistedChatTab): number | undefined {
-  return tab.transcript?.userMessageCount;
+  const { transcript } = tab;
+  if (!transcript || transcript.userMessageCount !== undefined)
+    return transcript?.userMessageCount;
+  const loadedRows = Object.prototype.hasOwnProperty.call(tab, 'messages')
+    ? tab.messages.length
+    : 0;
+  return transcript.committedMessageCount === 0 &&
+    !transcript.hasActiveSidecar &&
+    loadedRows === 0
+    ? 0
+    : undefined;
+}
+
+export function switchingBackSettlesHistory(tab: PersistedChatTab): boolean {
+  const turns = userTurns(tab);
+  if (turns === undefined) return false;
+  return (
+    turns === 0 ||
+    Object.values(tab.providerSessions ?? {}).some(
+      (parked) => parked.userMessageCount === turns,
+    )
+  );
 }
 
 export function canSwitchChatProviderInPlace(
@@ -64,31 +94,6 @@ export function isTerminalBackedChatInterfaceMode(
   return mode === 'claude-code' || mode === 'auto';
 }
 
-export function hasChatPersistentEffort(value: unknown): boolean {
-  if (typeof value !== 'object' || value === null) return false;
-  const thinkingLevel =
-    'thinkingLevel' in value ? value.thinkingLevel : undefined;
-  const modelConfig =
-    'modelConfig' in value &&
-    typeof value.modelConfig === 'object' &&
-    value.modelConfig !== null
-      ? value.modelConfig
-      : undefined;
-  const configThinkingLevel =
-    modelConfig && 'thinkingLevel' in modelConfig
-      ? modelConfig.thinkingLevel
-      : undefined;
-  const level = modelConfig
-    ? (configThinkingLevel ?? thinkingLevel)
-    : thinkingLevel;
-  return level === 'persistent';
-}
-
-/**
- * Moves the tab's active session to a provider switch's outcome, on `next`.
- * Parks the outgoing provider's session under `providerSessions` and resumes
- * a returning provider's parked session when it has answered every user turn.
- */
 export function applyProviderSwitchToSession(
   tab: PersistedChatTab,
   next: PersistedChatTab,
@@ -101,9 +106,11 @@ export function applyProviderSwitchToSession(
     ...tab.providerSessions,
   };
   const turns = userTurns(tab);
-  const awaitingAntigravityHandoff =
-    from === 'antigravity' && tab.providerSwitchSeedPending === true;
-  if (from !== undefined && tab.sdkSessionId && !awaitingAntigravityHandoff) {
+  const mayLackHistory =
+    from !== undefined &&
+    NAMES_SESSION_BEFORE_HISTORY.has(from) &&
+    tab.providerSwitchSeedPending === true;
+  if (from !== undefined && tab.sdkSessionId && !mayLackHistory) {
     parked[from] = {
       sdkSessionId: tab.sdkSessionId,
       ...(tab.globalInstructionsSnapshot !== undefined
@@ -136,21 +143,20 @@ export function applyProviderSwitchToSession(
     delete next.providerSwitchSeedPending;
   } else if (turns === undefined || turns > 0) {
     next.providerSwitchSeedPending = true;
+  } else {
+    delete next.providerSwitchSeedPending;
   }
   if (Object.keys(parked).length > 0) next.providerSessions = parked;
   else delete next.providerSessions;
 }
 
-/**
- * A harness change on the same provider: clears active session fields and
- * marks the tab to seed the next turn once the chat has a user turn.
- */
 export function resetSessionForHarnessChange(
   tab: PersistedChatTab,
   next: PersistedChatTab,
 ): void {
   for (const field of ACTIVE_SESSION_FIELDS) delete next[field];
   if (userTurns(tab) !== 0) next.providerSwitchSeedPending = true;
+  else delete next.providerSwitchSeedPending;
 }
 
 export interface ChatSetModelNoticeInput {
@@ -203,7 +209,6 @@ export interface ChatSetModelPolicyContext {
   readonly verifyPersistent?: (next: PersistedChatTab) => void;
 }
 
-/** Portable rejection reason constants shared between main and daemon. */
 export const CHAT_SET_MODEL_REJECTION_REASONS = {
   movedProvider:
     'This chat moved to another provider meanwhile. Choose the model again.',
@@ -224,6 +229,29 @@ export const CHAT_SET_MODEL_REJECTION_REASONS = {
     "Couldn't confirm Persistent for this model and account. Choose another effort level.",
 } as const;
 
+export const CHAT_REPOSITORY_REJECTION_REASONS = {
+  unknown: 'This repository is not part of the workspace.',
+  locked: 'The folder of a chat that has started cannot change.',
+} as const;
+
+export const CHAT_COMMAND_KEY_REUSED_REASON =
+  'This idempotency key was used with other parameters.';
+
+export const CHAT_CHANGE_NOT_SAVED_REASON = 'The chat change was not saved.';
+
+export const CHAT_SCOPE_DELETING_REASON = 'Chat scope is being deleted';
+
+export const isChatCreateToRepeat = ({
+  outcome,
+  reason,
+}: {
+  readonly outcome: string;
+  readonly reason?: string;
+}): boolean =>
+  outcome === 'rejected' &&
+  (reason === CHAT_CHANGE_NOT_SAVED_REASON ||
+    reason === CHAT_SCOPE_DELETING_REASON);
+
 export class ChatSetModelRejectedError extends Error {
   constructor(message: string) {
     super(message);
@@ -239,13 +267,6 @@ const STARTED_RUNTIME_STATUSES: ReadonlySet<string> = new Set([
   'completing',
 ]);
 
-/**
- * The guard half of `chat.set_model`: refuses a legacy client on persistent
- * effort, a provider the chat moved away from, an unconfirmed provider move
- * on a started chat, and a provider move during an active turn. Runs before
- * any durable change, also for a pick that clears the model. Returns the
- * chat's current provider.
- */
 export function assertChatSetModelGuards(input: {
   readonly tab: PersistedChatTab;
   readonly command: Pick<ChatSetModelCommandInput, 'providerType' | 'settings'>;
@@ -301,11 +322,68 @@ export function assertChatSetModelGuards(input: {
   return currentProvider;
 }
 
-/**
- * Pure durable tab transition for `chat.set_model`.
- * Throws `ChatSetModelRejectedError` (or caller-provided error from
- * `onLegacyCodexEffort` / `verifyPersistent`) when a guard refuses the change.
- */
+function moveSettingsToProvider(
+  tab: PersistedChatTab,
+  next: PersistedChatTab,
+  from: AgentProviderType | undefined,
+  to: AgentProviderType,
+): void {
+  delete next.modelConfig;
+  delete next.thinkingLevel;
+  delete next.codexFastModeEnabled;
+  delete next.interfaceMode;
+  if (from === 'codex') {
+    const retainedCodexSpeed = readCodexSpeedRecord(
+      tab.modelConfig,
+      tab.codexFastModeEnabled,
+    );
+    if (retainedCodexSpeed === undefined) {
+      delete next.retainedCodexSpeed;
+    } else {
+      next.retainedCodexSpeed = retainedCodexSpeed;
+    }
+  } else if (to === 'codex') {
+    if (isCodexSpeed(tab.retainedCodexSpeed)) {
+      next.modelConfig = withCodexSpeed(undefined, tab.retainedCodexSpeed);
+    }
+    delete next.retainedCodexSpeed;
+  }
+}
+
+export function pickChatProviderWithoutModel(
+  tab: PersistedChatTab,
+  from: AgentProviderType | undefined,
+  to: AgentProviderType,
+): PersistedChatTab {
+  const next: PersistedChatTab = {
+    ...tab,
+    providerType: to,
+    modelExplicitlyChosen: true,
+  };
+  delete next.model;
+  delete next.modelSelectionMode;
+  if (from === to) return next;
+  moveSettingsToProvider(tab, next, from, to);
+  delete next.executionHarness;
+  delete next.executionHarnessExplicitlyChosen;
+  applyProviderSwitchToSession(tab, next, from, to);
+  return next;
+}
+
+function refusesLeftoverHarnessChange(
+  tab: PersistedChatTab,
+  provider: AgentProviderType | undefined,
+  targetHarness: ModelHarness | undefined,
+): boolean {
+  if (provider !== 'ollama') return false;
+  const leftover = leftoverHarnessOf(tab);
+  return (
+    leftover !== undefined &&
+    targetHarness !== leftover &&
+    chatTabConversationStarted(tab)
+  );
+}
+
 export function reduceChatSetModelTab(input: {
   readonly tab: PersistedChatTab;
   readonly command: ChatSetModelCommandInput;
@@ -322,6 +400,20 @@ export function reduceChatSetModelTab(input: {
     policy,
   });
   const { currentHarness, targetHarness } = policy;
+  if (refusesLeftoverHarnessChange(tab, command.providerType, targetHarness)) {
+    throw new ChatSetModelRejectedError(
+      CHAT_SET_MODEL_REJECTION_REASONS.newChatForHarness,
+    );
+  }
+  const dropsLeftover =
+    leftoverHarnessOf(tab) !== undefined &&
+    command.providerType === 'codex' &&
+    targetHarness === 'codex';
+  if (dropsLeftover && runtime?.hasActiveTurn === true) {
+    throw new ChatSetModelRejectedError(
+      CHAT_SET_MODEL_REJECTION_REASONS.waitForTurn,
+    );
+  }
   const started =
     policy.hasContinuationSession(tab) ||
     tab.messages.length > 0 ||
@@ -341,6 +433,7 @@ export function reduceChatSetModelTab(input: {
       runtime?.status === 'starting';
     if (
       !autoStartingFirstTurn &&
+      !dropsLeftover &&
       started &&
       currentHarness !== targetHarness &&
       !canSwitchChatProviderInPlace(currentProvider, command.providerType)
@@ -366,9 +459,10 @@ export function reduceChatSetModelTab(input: {
     );
   }
   const harnessChanged =
-    currentHarness !== undefined &&
-    targetHarness !== undefined &&
-    currentHarness !== targetHarness;
+    dropsLeftover ||
+    (currentHarness !== undefined &&
+      targetHarness !== undefined &&
+      currentHarness !== targetHarness);
   const leavesTerminalMode =
     isTerminalBackedChatInterfaceMode(tab.interfaceMode) &&
     !isTerminalBackedChatInterfaceMode(
@@ -407,26 +501,7 @@ export function reduceChatSetModelTab(input: {
     delete next.modelSelectionMode;
   }
   if (currentProvider !== command.providerType) {
-    delete next.modelConfig;
-    delete next.thinkingLevel;
-    delete next.codexFastModeEnabled;
-    delete next.interfaceMode;
-    if (currentProvider === 'codex') {
-      const retainedCodexSpeed = readCodexSpeedRecord(
-        tab.modelConfig,
-        tab.codexFastModeEnabled,
-      );
-      if (retainedCodexSpeed === undefined) {
-        delete next.retainedCodexSpeed;
-      } else {
-        next.retainedCodexSpeed = retainedCodexSpeed;
-      }
-    } else if (command.providerType === 'codex') {
-      if (isCodexSpeed(tab.retainedCodexSpeed)) {
-        next.modelConfig = withCodexSpeed(undefined, tab.retainedCodexSpeed);
-      }
-      delete next.retainedCodexSpeed;
-    }
+    moveSettingsToProvider(tab, next, currentProvider, command.providerType);
     if (command.executionHarness !== undefined && targetHarness) {
       next.executionHarness = policy.resolveSavedTargetHarness();
       next.executionHarnessExplicitlyChosen = true;
@@ -439,14 +514,37 @@ export function reduceChatSetModelTab(input: {
       currentProvider,
       command.providerType,
     );
+  } else if (dropsLeftover) {
+    clearHarness(next);
+    if (command.executionHarness !== undefined) {
+      next.executionHarness = policy.resolveSavedTargetHarness();
+      next.executionHarnessExplicitlyChosen = true;
+    }
+    resetSessionForHarnessChange(tab, next);
   } else if (harnessChanged) {
     resetSessionForHarnessChange(tab, next);
   } else if (leavesTerminalMode) {
+    const started = tab.messages.length > 0;
+    const unsentFork = started && tab.claudeForkSessionOnNextSend === true;
+    if (!unsentFork) {
+      const terminalSession = started
+        ? tab.claudeTerminal?.sdkSessionId
+        : undefined;
+      if (terminalSession === undefined) delete next.sdkSessionId;
+      else next.sdkSessionId = terminalSession;
+      delete next.globalInstructionsSnapshot;
+      delete next.claudeForkSessionOnNextSend;
+    }
+    delete next.codexReconstructionSeedId;
+    delete next.claudeTerminal;
+  } else if (
+    command.notice !== undefined &&
+    tab.model !== command.model &&
+    command.providerType !== 'claude'
+  ) {
     delete next.sdkSessionId;
     delete next.globalInstructionsSnapshot;
-    delete next.codexReconstructionSeedId;
     delete next.claudeForkSessionOnNextSend;
-    delete next.claudeTerminal;
   }
   if (
     targetHarness === 'cursor' ||
@@ -501,6 +599,7 @@ export function reduceChatSetModelTab(input: {
       delete next.executionHarnessExplicitlyChosen;
     }
   }
+  if (next.sdkSessionId !== tab.sdkSessionId) delete next.guessedSdkSessionId;
   if (hasChatPersistentEffort(next) && policy.verifyPersistent) {
     policy.verifyPersistent(next);
   }

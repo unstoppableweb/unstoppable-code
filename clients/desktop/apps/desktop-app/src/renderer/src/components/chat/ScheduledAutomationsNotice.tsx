@@ -32,19 +32,13 @@ import {
   type ScheduledQueuedMessage,
 } from '@/lib/worktreeSessionPromptAutomations';
 
-/** Prompt lines previewed in the name tooltip; the Automations page has the rest. */
 const PROMPT_PREVIEW_LINES = 3;
 const PROMPT_PREVIEW_MAX_CHARS = 240;
 
-/** Shown only when the backend gives no reason of its own. */
 const RUN_FAILED_FALLBACK = "Couldn't start the run.";
 const PAUSE_FAILED_FALLBACK = "Couldn't pause the schedule.";
 
 interface ScheduledAutomationsNoticeProps {
-  /**
-   * The chat whose recurring automations to surface. Pass `null` to render
-   * nothing (embedded mirrors, editing states).
-   */
   target: ChatBannerTarget | null;
 }
 
@@ -65,18 +59,6 @@ function scheduledAtMs(message: ScheduledQueuedMessage): number {
   return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
 }
 
-/**
- * Quiet composer notice for recurring (`cron`) `worktree_session_prompt`
- * automations that target this chat. A recurring automation always has a
- * next run, so rendering it as a transcript bubble pinned it under the
- * conversation forever; one line above the composer states the cadence and
- * the next run instead.
- *
- * Deliberately offers no Clear and no inline edit: both were written for
- * one-time sends (Clear disables, inline Save rewrites the schedule as
- * one-time). Run now never disables anything; Pause asks first; Edit hands
- * off to the Automations editor, which understands cron schedules.
- */
 export function ScheduledAutomationsNotice({
   target,
 }: ScheduledAutomationsNoticeProps): JSX.Element | null {
@@ -106,9 +88,6 @@ export function ScheduledAutomationsNotice({
   );
 
   if (!target) return null;
-  // Run and Pause state belongs to one automation. Remount the view when the
-  // single automation changes (or the notice switches to or from the summary)
-  // so a pending Pause dialog or a run error never follows a different one.
   const viewKey =
     recurring.length === 1 ? `single:${recurring[0]?.automationId}` : 'multi';
   return (
@@ -132,19 +111,13 @@ function openAutomationsPage(): void {
 }
 
 interface ScheduledAutomationsNoticeViewProps {
-  /** Recurring automations for one chat, soonest next run first. */
   automations: ScheduledQueuedMessage[];
   onRunNow: (id: string) => Promise<AutomationMutationResponse>;
-  /** Disables the automation. Only called after the user confirms. */
   onPause: (id: string) => Promise<AutomationMutationResponse>;
   onEdit: (id: string) => void;
   onManage: () => void;
 }
 
-/**
- * Presentational half of {@link ScheduledAutomationsNotice}, driven entirely
- * by props so the Message Bubble States gallery can render it from fixtures.
- */
 export function ScheduledAutomationsNoticeView({
   automations: recurring,
   onRunNow: runNow,
@@ -159,10 +132,7 @@ export function ScheduledAutomationsNoticeView({
   const [pauseId, setPauseId] = useState<string | null>(null);
   const [pauseBusy, setPauseBusy] = useState(false);
   const [pauseError, setPauseError] = useState<string | null>(null);
-  // The shown text is an answer main gave or an IPC failure it already
-  // recorded, so the dialog must not record it again. Reset with `pauseError`.
   const [pauseErrorRecorded, setPauseErrorRecorded] = useState(false);
-  // The close icon hides the notice until the schedule changes.
   const scheduleKey = recurring
     .map((automation) => `${automation.automationId}@${automation.scheduledAt}`)
     .join('|');
@@ -181,7 +151,6 @@ export function ScheduledAutomationsNoticeView({
     setRunError(null);
     try {
       const result = await runNow(singleId);
-      // The backend's reason is user-ready ("Activity is already running.").
       if (!result.ok) setRunError(result.error || RUN_FAILED_FALLBACK);
     } catch {
       setRunError(RUN_FAILED_FALLBACK);
@@ -220,8 +189,6 @@ export function ScheduledAutomationsNoticeView({
       if (result.ok) {
         setPauseId(null);
       } else {
-        // The store turns a rejected IPC call into this answer after main
-        // recorded it, and main's own refusals are not failures.
         setPauseErrorRecorded(true);
         setPauseError(result.error || PAUSE_FAILED_FALLBACK);
       }
@@ -292,8 +259,6 @@ export function ScheduledAutomationsNoticeView({
         icon={<ScheduleIcon size={16} aria-hidden="true" />}
         title={cadence}
         data-testid="chat-input-scheduled-automations-notice"
-        // The notice itself is static (`role="none"`); the failure arrives
-        // after the click, so it needs its own live region to be announced.
         detail={runError ?? undefined}
         announceDetail
         onDismiss={dismiss}
@@ -345,8 +310,6 @@ export function ScheduledAutomationsNoticeView({
           </>
         }
       >
-        {/* Portaled to the body: the automation name is recorded, and the
-            prompt preview carries its own replay block. */}
         <Tooltip
           label={single.activityName}
           description={
@@ -355,7 +318,6 @@ export function ScheduledAutomationsNoticeView({
           disabled={preview.length === 0}
         >
           <span
-            // Focusable so keyboard users can reach the prompt preview.
             tabIndex={0}
             data-testid="scheduled-automation-name"
             className="focus-ring inline-block max-w-72 truncate align-bottom"

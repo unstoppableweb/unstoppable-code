@@ -14,10 +14,7 @@ import {
   WorkerAgentSubagentRunResultSchema,
   type WorkerAgentSubagentRunResult,
 } from '@canopy/protocol/canopy-core';
-import type { AgentRunRequest } from '@canopy/desktop-shared/node/delegation';
-import { daemonServesSubagent } from '@canopy/protocol/canopy-core/worker/agent-subagent-dispatch';
 import type { ElectronDaemonOwnerClient } from './electron-daemon-owner';
-import { daemonLaunchedTurnModel } from './daemon-launched-turns';
 
 export const DAEMON_SUBAGENT_RUN_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
@@ -28,41 +25,6 @@ export const DAEMON_SUBAGENT_RUN_PLATFORMS: Readonly<
 };
 
 const RUN = 'worker.agent.subagent.run';
-
-/**
- * CAN-9909: whether this child goes to the daemon, decided before anything
- * starts by the shape rule the daemon's admission shares
- * (daemonServesSubagent). Its parent must be the chat's daemon-launched turn.
- * The daemon's liveness and journal checks are not visible here: a child that
- * fails them fails typed. Any other child runs on its runner's existing path;
- * a child sent here is never re-run elsewhere.
- */
-export function routesSubagentToDaemon(
-  request: Pick<
-    AgentRunRequest,
-    'parent' | 'route' | 'task' | 'resumeSessionId' | 'surface'
-  > & { readonly transcriptStream?: unknown },
-  platform: () => PlatformOperatingSystem = hostPlatformOperatingSystem,
-): boolean {
-  const { parent } = request;
-  if (
-    !DAEMON_SUBAGENT_RUN_PLATFORMS[platform()] ||
-    request.transcriptStream !== undefined ||
-    (request.surface !== undefined && request.surface !== 'worktree-chat') ||
-    parent.depth !== 0 ||
-    !parent.userMessageId
-  )
-    return false;
-  const model = daemonLaunchedTurnModel(
-    {
-      workspaceId: parent.projectId,
-      worktreeId: parent.worktreeId,
-      chatId: parent.chatId,
-    },
-    parent.userMessageId,
-  );
-  return model !== undefined && daemonServesSubagent(request, model);
-}
 
 interface SubagentClient {
   instruction(
@@ -89,7 +51,6 @@ async function connect(): Promise<SubagentClient> {
   return owner;
 }
 
-/** Only the proven owner can redeem a broker dispatch. A lost reply never starts a second child. */
 export function createDaemonSubagentRunRoute(
   getClient: () => Promise<SubagentClient> = connect,
   platform: () => PlatformOperatingSystem = hostPlatformOperatingSystem,
@@ -126,8 +87,6 @@ export function createDaemonSubagentRunRoute(
         )
           throw new CanopyOperationError(error.payload);
       }
-      // A lost or malformed reply may hide a child that still runs: ask the
-      // daemon to stop it, best effort, before settling this run failed.
       if (client && !parsed.data.cancel)
         void client
           .instruction(

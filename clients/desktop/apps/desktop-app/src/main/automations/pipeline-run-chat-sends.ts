@@ -12,10 +12,9 @@ import {
 } from '@canopy/protocol/chat-targets';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { logMainProcessError } from '../lib/main-process-logging';
-import { workflowRunOutcome } from './workflow-run-outcome';
+import { workflowRunOutcome } from '@canopy/core-runtime/node/automation/occurrences';
 import { executionOutOfAiCredits } from './credits-hold';
 
-/** The run-result fields that name a chat an automation sent to. */
 export type AutomationRunChatFields = Pick<
   AutomationRunResult,
   | 'appAdvisorChatId'
@@ -26,14 +25,6 @@ export type AutomationRunChatFields = Pick<
   | 'userMessageId'
 >;
 
-/**
- * The run-result fields for a chat a pipeline sent to, in the shape the
- * automation chat actions use (CAN-5381): a bot chat as `appAdvisorChatId`, a
- * Cowork chat as `standaloneChatId` and `projectId`, and a code project chat
- * as its `projectId`/`worktreeId`/`chatId`. Always `userMessageId`. A custom
- * Bot's chat also names that Bot's workspace as `projectId`, so the run's Go
- * to chat opens that Bot on it (CAN-8614); the default Bot's stays as it was.
- */
 export function automationRunResultFromChatSend(
   record: PipelineChatSendRecord,
   projectType: 'code' | 'cowork' | undefined,
@@ -61,11 +52,6 @@ export function automationRunResultFromChatSend(
   };
 }
 
-/**
- * The fields for the last chat an execution sent to, or `undefined` when it
- * sent nothing. A child pipeline's sends live on the child's execution and
- * are not included.
- */
 export function lastChatSendRunResult(
   state: ExecutionState,
 ): AutomationRunChatFields | undefined {
@@ -82,14 +68,65 @@ export function lastChatSendRunResult(
   );
 }
 
-/** The last send handed over per execution, so repeated events skip it. */
-const handedOver = new Map<string, string>();
+interface FailedChatSend {
+  readonly error?: string;
+  readonly result: Pick<AutomationRunResult, 'delivery' | 'attemptedMessageId'>;
+}
 
-/**
- * Hand an automation's execution to the automations service whenever it has
- * recorded a new send (CAN-4551), and when it ends (CAN-5381). The service is
- * loaded lazily: it starts pipelines itself.
- */
+function failedSendResult({
+  state,
+  message_id: messageId,
+}: Record<string, string>): FailedChatSend['result'] {
+  if (state === 'not_sent') return { delivery: 'not_sent' };
+  if (state !== 'unconfirmed') return {};
+  return {
+    delivery: 'unconfirmed',
+    ...(messageId && { attemptedMessageId: messageId }),
+  };
+}
+
+export function failedChatSend(
+  state: ExecutionState,
+): FailedChatSend | undefined {
+  for (const [jobId, job] of Object.entries(state.jobs)) {
+    const definition =
+      state.job_definitions[jobId] ?? state.pipeline_snapshot.jobs[jobId];
+    for (const [stepId, step] of Object.entries(job.steps))
+      if (
+        step.status === 'failure' &&
+        definition?.steps.find(({ id }) => id === stepId)?.uses ===
+          'builtin/send-agent-message'
+      ) {
+        const error = step.error?.trim();
+        return {
+          ...(error && { error }),
+          result: failedSendResult(step.outputs),
+        };
+      }
+  }
+  return undefined;
+}
+
+const handedOver = new Map<string, string>();
+const pausedSends = new Set<string>();
+
+export function rememberPausedSend(executionId: string): void {
+  pausedSends.add(executionId);
+}
+
+function notePausedSend(executionId: string, paused: boolean): void {
+  void import('./service')
+    .then(({ getAutomationsService }) =>
+      getAutomationsService().recordPausedChatSend(executionId, paused),
+    )
+    .catch((error: unknown) =>
+      logMainProcessError(
+        'Failed to record that a scheduled message goes on',
+        error,
+      ),
+    );
+}
+
 export function noteAutomationPipelineEvent(event: ExecutionEvent): void {
   const { state, executionId } = event;
   if (state.initiator?.kind !== 'automation') return;
@@ -99,6 +136,8 @@ export function noteAutomationPipelineEvent(event: ExecutionEvent): void {
     state.status === 'cancelled';
   const sends = listExecutionChatSends(state);
   const last = sends[sends.length - 1]?.userMessageId;
+  if (state.status === 'running' && pausedSends.delete(executionId))
+    notePausedSend(executionId, false);
   if (ended) handedOver.delete(executionId);
   if (last === undefined || (!ended && handedOver.get(executionId) === last))
     return;
@@ -115,14 +154,9 @@ export function noteAutomationPipelineEvent(event: ExecutionEvent): void {
     );
 }
 
-/**
- * End the run that started an execution with its outcome (CAN-9951), from the
- * settled event: each execution's end once, in its stored state.
- */
 export function settleAutomationPipelineRun(event: ExecutionEvent): void {
   const { state, executionId } = event;
   if (state.initiator?.kind !== 'automation') return;
-  // CAN-5727: paused for AI Credits, so its schedule waits for credits.
   if (state.status === 'paused' && executionOutOfAiCredits(state)) {
     void import('./service')
       .then(({ getAutomationsService }) =>
@@ -140,7 +174,6 @@ export function settleAutomationPipelineRun(event: ExecutionEvent): void {
   settleRun(executionId, state);
 }
 
-/** End the run of a paused execution deleted with its worktree. */
 export function settleDiscardedPipelineRun(executionId: string): void {
   settleRun(executionId, 'discarded');
 }

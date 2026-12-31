@@ -2,21 +2,31 @@ import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { open, realpath, stat, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { type Stats } from 'node:fs';
-import { documentPreviewMaxBytes } from '@canopy/protocol/document-preview';
+import {
+  decodedPreviewKind,
+  documentPreviewMaxBytes,
+} from '@canopy/protocol/document-preview';
 import { FileSaveConflictError } from '@canopy/protocol/file-save-conflict';
 import { FileSaveValidationError } from '@canopy/protocol/file-image-save';
 import { createImageFile, decodeImageSave } from '../lib/create-image-file';
 import { basename, extname, isAbsolute, join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  BrowserWindow,
+  dialog,
   nativeImage,
   shell,
-  type BrowserWindow,
   type IpcMainInvokeEvent,
 } from 'electron';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import type { ChatImageBlockReadRequest } from '@canopy/desktop-shared/types';
-import { readChatTabsFile } from '../lib/chat-tabs-reader';
+import { isLiveChatOfTask } from '../remote-control/host/live-chat-query';
+import {
+  pairedChatRequest,
+  readChatForPairedComputer,
+} from '../remote-control/host/paired-chat-access';
+import { cutPairedImage } from '../remote-control/host/paired-chat-fields';
+import { storedMessageId } from '../remote-control/host/paired-message-ids';
 import { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import type {
   FileDocumentBytesRequest,
@@ -47,7 +57,7 @@ import { openExternalGuarded } from '../lib/open-external';
 import { openChatLinkInDefaultApp } from '../lib/chat-link-default-app';
 import { isOwnAppWindowMainFrame } from '../bots/local-person-sender';
 import type { ChatLinkDefaultAppResult } from '@canopy/desktop-shared/lib/default-app-links';
-import { isPathInside } from '../lib/path-safety';
+import { isPathInside, isWindowsNetworkOrDevicePath } from '../lib/path-safety';
 import {
   getWorktreeAttachmentsDir,
   getWorkspaceWorktreeAttachmentsDir,
@@ -65,6 +75,7 @@ import {
   remoteBridgeCommitGuard,
   resolveRemoteBridgeSender,
 } from '../remote-control/host/bridge-window';
+import { readWorkflowArchiveAttachmentOnDaemon } from '../canopy-runtime/daemon-chat-stored-attachments';
 import { isDaemonRoutableWindowSender } from '../canopy-runtime/daemon-routable-caller';
 import {
   validateAbsolutePath,
@@ -76,17 +87,17 @@ import { getWorkspaceType } from '../lib/workspace-registry';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import {
   WORKER_FILESYSTEM_GRANTS,
+  WORKER_FILESYSTEM_PATH_PREVIEW_READ_ERROR_CODES,
   type CanopyCallerDescriptor,
+  type WorkerFilesystemPathPreview,
 } from '@canopy/protocol/canopy-core';
-import {
-  classifyFileContentKind,
-  fileUrlToAbsolutePath,
-} from '@canopy/core-runtime/node';
+import { classifyFileContentKind } from '@canopy/core-runtime/node';
 import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
 import { toLegacyFileSaveError } from '../canopy-runtime/worker-filesystem-mutation-adapter';
 import { legacyOperationError } from '../canopy-runtime/daemon-error-carrier';
 import { legacyFilesReadUnavailable } from '../canopy-runtime/daemon-files-route';
 import { legacyDocumentBytesReadUnavailable } from '../canopy-runtime/daemon-document-bytes-route';
+import { readPathPreviewOnDaemon } from '../canopy-runtime/daemon-path-preview-route';
 import { canonicalFileContent } from '@canopy/desktop-shared/file-content-projection';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
@@ -101,6 +112,10 @@ import {
   SecretViewHiddenError,
   SecretViewUnavailableError,
 } from '../agent-secrets/view-redaction';
+import type {
+  Screened,
+  SecretSafeReply,
+} from '../agent-secrets/secret-safe-view';
 import { guardBotEntry, guardStoredBotPath } from '../bots/bot-entry-guard';
 import { AGENT_SECRET_VALUE_MAX_LENGTH } from '@canopy/protocol/agent-secrets';
 import {
@@ -111,16 +126,6 @@ import {
 
 type FileContentKind = FilePreviewResponse['kind'];
 
-const VIDEO_EXTENSIONS = new Set([
-  '.mp4',
-  '.m4v',
-  '.mov',
-  '.webm',
-  '.mkv',
-  '.avi',
-]);
-
-/** A queued attachment tile is 24px; 96px covers 2x and 3x displays. */
 const VIDEO_FRAME_SIZE = { width: 96, height: 96 };
 
 const IMAGE_MIME_MAP: Record<string, string> = {
@@ -134,34 +139,27 @@ const IMAGE_MIME_MAP: Record<string, string> = {
 };
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-const MAX_PREVIEW_TEXT_BYTES = 2048;
 const MAX_FULL_TEXT_BYTES = 5 * 1024 * 1024;
 const MAX_EDIT_TEXT_BYTES = MAX_FULL_TEXT_BYTES;
 
-/** The engine's classification, shared with `worker.filesystem.file.read`. */
 function classifyExtension(absolutePath: string): FileContentKind {
   return classifyFileContentKind(absolutePath);
 }
 
-function classifyPreviewReadFailure(error: unknown): never {
+function previewReadFailure({
+  errorCode,
+  message,
+}: Extract<WorkerFilesystemPathPreview, { kind: 'failed' }>): Error {
+  const native = Object.assign(new Error(message), { code: errorCode });
   if (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error.code === 'ENOENT' ||
-      error.code === 'ENOTDIR' ||
-      error.code === 'EISDIR')
-  ) {
-    // Native filesystem errors may come from a different VM realm.
-    const message =
-      'message' in error && typeof error.message === 'string'
-        ? error.message
-        : error.code;
-    const local = new Error(message);
-    Object.defineProperty(local, 'cause', { value: error });
-    throw classifyError(local, 'external.state_changed');
-  }
-  throw error;
+    errorCode !== 'ENOENT' &&
+    errorCode !== 'ENOTDIR' &&
+    errorCode !== 'EISDIR'
+  )
+    return native;
+  const local = new Error(message);
+  Object.defineProperty(local, 'cause', { value: native });
+  return classifyError(local, 'external.state_changed');
 }
 
 async function readTextSlice(
@@ -187,6 +185,10 @@ async function readTextSliceFromHandle(
     return '';
   }
   return slice.toString('utf8');
+}
+
+function documentViewKind(absolutePath: string): 'bytes' | 'decoded' {
+  return decodedPreviewKind(absolutePath) === null ? 'bytes' : 'decoded';
 }
 
 function buildUnsupportedResponse(
@@ -233,15 +235,6 @@ function isPathInsideRoot(resolvedPath: string, rootPath: string): boolean {
   );
 }
 
-function isWindowsNetworkOrDevicePath(pathValue: string): boolean {
-  const windowsPath = pathValue.replace(/\//g, '\\');
-  return (
-    windowsPath.startsWith('\\\\') ||
-    windowsPath.startsWith('\\??\\') ||
-    windowsPath.toUpperCase().startsWith('\\GLOBALROOT\\')
-  );
-}
-
 async function resolveAllowedShowInFinderPath(
   request: ShowInFinderRequest,
 ): Promise<string> {
@@ -274,9 +267,7 @@ async function resolveAllowedShowInFinderPath(
       if (isPathInside(resolvedRoot, resolvedTarget)) {
         return resolvedTarget;
       }
-    } catch {
-      // An unavailable optional root cannot authorize the requested target.
-    }
+    } catch {}
   }
 
   throw new Error(
@@ -293,13 +284,6 @@ function createFileUrlFromAbsolutePath(pathValue: string): URL {
   });
 }
 
-// Moved into the `worker.filesystem.link.resolve` engine (CAN-5038).
-export { fileUrlToAbsolutePath };
-
-/**
- * `mode: 'transcript'` (CAN-5038): agent transcript link text matched to one
- * file across the roots, for `IpcCanopyClient`'s `file.resolveLink`.
- */
 async function resolveTranscriptFileReference(
   dispatcher: FilePreviewDispatcher,
   resolveCaller: DesktopIpcCallerResolver,
@@ -331,10 +315,6 @@ async function resolveTranscriptFileReference(
   };
 }
 
-/**
- * Markdown links: a projection over `worker.filesystem.link.resolve` on the
- * desktop dispatcher (CAN-5038). Every link failure answers `null`.
- */
 async function resolveFileReference(
   dispatcher: FilePreviewDispatcher,
   resolveCaller: DesktopIpcCallerResolver,
@@ -366,27 +346,21 @@ async function openCodexGeneratedImage(
 ): Promise<AuthorizedRegularFile> {
   const { codexHome } = await getCodexRuntimeService().getCanonicalState();
   const root = await realpath(join(codexHome, 'generated_images'));
-  // The shared open checks the root again once the file is open, so a link
-  // swapped in between the check and the open is refused (CAN-9500).
   return openRegularFileForRead(absolutePath, { paths: [root] });
 }
 
-// Saved-image reads at once (5 MiB and its base64 each), waiters, and their
-// wait, well inside the 60 s paired read deadline (CAN-9519).
 const IMAGE_READ_SLOTS = 4;
 const IMAGE_READ_WAITERS = 256;
 const IMAGE_READ_WAIT_MS = 20_000;
 let imageReads = 0;
 const imageReadQueue: Array<() => void> = [];
 
-/** The slot's release; undefined when none came up in time. */
 async function takeImageRead(): Promise<(() => void) | undefined> {
   if (imageReads < IMAGE_READ_SLOTS) imageReads += 1;
   else if (imageReadQueue.length >= IMAGE_READ_WAITERS) return;
   else if (
     !(await new Promise<boolean>((resolve) => {
       const admit = (): void => (clearTimeout(timer), resolve(true));
-      // One that gives up leaves the queue, so it never takes a slot later.
       const timer = setTimeout(() => {
         imageReadQueue.splice(imageReadQueue.indexOf(admit), 1);
         resolve(false);
@@ -396,31 +370,21 @@ async function takeImageRead(): Promise<(() => void) | undefined> {
   )
     return;
   return () => {
-    // Hands the slot to the next waiter, or frees it.
     const next = imageReadQueue.shift();
     if (next) next();
     else imageReads -= 1;
   };
 }
 
-/** Busy: the read limit turned it away, and it may be asked again (CAN-9639). */
 type ImageBlockReply = { dataUrl: string } | { busy: true } | null;
 
-/** A live chat's saved image block, read as the caller; else null (CAN-9186). */
 async function readChatImageBlock(
   dispatcher: FilePreviewDispatcher,
   caller: ReturnType<DesktopIpcCallerResolver>,
   request: ChatImageBlockReadRequest,
+  live = (): Promise<boolean> => isLiveChatOfTask(request),
 ): Promise<ImageBlockReply> {
-  // An archived chat's history isn't served here, checked again once the
-  // image is read so an archive during the read is refused too.
-  const live = async (): Promise<boolean> =>
-    (await readChatTabsFile(request.projectId, request.worktreeId)).tabs.some(
-      (tab) => tab.id === request.chatId,
-    );
   if (!(await live())) return null;
-  // Read as the caller; the portable page drops the path, so the stored
-  // block it was projected from is read for it.
   const { legacyResult: page } =
     await dispatcher.queryChatTranscriptBlocksForLegacyIpc(
       {
@@ -437,12 +401,12 @@ async function readChatImageBlock(
     );
   const block = page.blocks[0];
   if (
+    page.messageId !== request.messageId ||
     page.firstBlockOrdinal !== request.blockOrdinal ||
     block?.type !== 'image' ||
     block.path === ''
   )
     return null;
-  // The root check resolves links first (openCodexGeneratedImage).
   const release = await takeImageRead();
   if (release === undefined) return { busy: true };
   const opened = await openCodexGeneratedImage(block.path).catch(
@@ -452,9 +416,7 @@ async function readChatImageBlock(
     },
   );
   try {
-    // Only an image file is read, as the local view reads it.
     if (classifyExtension(opened.absolutePath) !== 'image') return null;
-    // Over MAX_IMAGE_BYTES this is unsupported, never truncated.
     const content = await readImageContent(
       opened.absolutePath,
       basename(opened.absolutePath),
@@ -463,7 +425,6 @@ async function readChatImageBlock(
       opened.fileHandle,
     );
     if (content.kind !== 'image') return null;
-    // Screened as the local view is; a recorded secret refuses the read.
     await secretSafeView({
       kind: 'bytes',
       bytes: content.content,
@@ -471,7 +432,6 @@ async function readChatImageBlock(
     });
     return (await live()) ? { dataUrl: content.content } : null;
   } finally {
-    // The slot is held until the file has closed, even if the close fails.
     try {
       await opened.fileHandle.close();
     } finally {
@@ -555,8 +515,6 @@ async function readImageContent(
   if (sizeBytes > MAX_IMAGE_BYTES) {
     return buildUnsupportedResponse(filename, sizeBytes, modifiedAtMs);
   }
-  // Never more than the limit, even if the file grew after its stat
-  // (CAN-9501): one byte over is unsupported.
   const handle = fileHandle ?? (await open(absolutePath, 'r'));
   let data: Buffer;
   try {
@@ -579,20 +537,15 @@ async function readImageContent(
   };
 }
 
-/**
- * A video's first frame as an image, from the operating system's thumbnailer
- * (QuickLook on macOS, the shell thumbnail cache on Windows). Linux has none,
- * and a file the OS cannot thumbnail stays unsupported.
- */
 async function readVideoFrame(
-  absolutePath: string,
+  resolvedPath: string,
   filename: string,
   sizeBytes: number,
   modifiedAtMs: number,
 ): Promise<FilePreviewResponse> {
   try {
     const image = await nativeImage.createThumbnailFromPath(
-      absolutePath,
+      resolvedPath,
       VIDEO_FRAME_SIZE,
     );
     if (image.isEmpty()) {
@@ -636,7 +589,6 @@ async function readTextContent(
   };
 }
 
-/** The legacy text of a canonical read failure: its runtime cause, as before. */
 export function rethrowLegacyFileReadError(error: unknown): never {
   const outage =
     legacyFilesReadUnavailable(error) ??
@@ -660,18 +612,10 @@ type FilePreviewDispatcher = Pick<
   | 'queryChatTranscriptBlocksForLegacyIpc'
 >;
 
-/**
- * A scoped read naming only its root and a path inside it, never this
- * computer's path, as a browser sends it (CAN-8398 R-a).
- */
 type FileOnlyContentRequest = Omit<FileContentRequest, 'absolutePath'> & {
   absolutePath?: undefined;
 };
 
-/**
- * The scoped workspace branch: a projection over
- * `worker.filesystem.file.read` on the desktop dispatcher (CAN-4099).
- */
 async function readScopedFileContent(
   dispatcher: FilePreviewDispatcher,
   resolveCaller: DesktopIpcCallerResolver,
@@ -710,31 +654,14 @@ async function readScopedFileContent(
   }
 }
 
-/**
- * Bytes read on each side of a range for the secret screen only: the longest
- * encoded form of an agent secret value (percent-encoding, nine bytes for
- * each UTF-16 unit of a value at its longest). A value crossing the range in
- * any form then lies whole inside what is screened. That holds for a Base64
- * or hex form wrapped across lines too, unless its lines are shorter than
- * eight characters: the longest wrapped form, hex of a value at its longest
- * broken by an escaped CRLF every eight characters, is 147,456 bytes. So a
- * download read range by range is refused wherever a whole-file text or byte
- * view would be. The cost is about 1.3 MiB screened for each 1 MiB returned,
- * and about 100 round trips for a 100 MiB file.
- */
 const RANGE_SECRET_SCREEN_MARGIN_BYTES = 9 * AGENT_SECRET_VALUE_MAX_LENGTH;
 
-/**
- * `file:read-range`: one byte range of a scoped worktree file for a paired
- * phone's download, over `worker.filesystem.documentBytes.read`. Any regular
- * file inside the worktree's roots, up to 100 MiB, whatever its type.
- */
 async function readScopedFileRange(
   dispatcher: FilePreviewDispatcher,
   resolveCaller: DesktopIpcCallerResolver,
   event: IpcMainInvokeEvent,
   input: unknown,
-): Promise<RemoteControlFileReadRangeReply> {
+): Promise<SecretSafeReply<RemoteControlFileReadRangeReply>> {
   const parsed = RemoteControlFileReadRangeRequestSchema.safeParse(input);
   if (!parsed.success) throw new Error('Invalid file range request');
   const request = parsed.data;
@@ -742,8 +669,6 @@ async function readScopedFileRange(
   validateAbsolutePath(request.absolutePath, 'absolutePath');
   validateId(target.projectId, 'projectId');
   validateId(target.worktreeId, 'worktreeId');
-  // CAN-8244 phase 01f2: workflow assistant storage is never read here,
-  // except a provider home for its scope's pinned owner.
   await assertWorkflowDataPathReadable(
     await realpath(request.absolutePath).catch(() => request.absolutePath),
   );
@@ -791,9 +716,8 @@ async function readScopedFileRange(
       ),
     ),
   ];
-  // The byte screen finds each value's forms as they are; the text screen
-  // also finds a Base64 form wrapped across lines (CAN-9638), as the file's
-  // text view does. A value either finds withholds the range.
+  const range = window.subarray(lead, lead + request.length);
+  let content: Screened<string>;
   try {
     await secretSafeView({ kind: 'bytes', bytes: window, paths });
     const text = window.toString('utf8');
@@ -804,14 +728,18 @@ async function readScopedFileRange(
       paths,
     });
     if (screened.text !== text) return { kind: 'hidden' };
+    const { bytes } = await secretSafeView({
+      kind: 'bytes',
+      bytes: range.toString('base64'),
+    });
+    content = bytes;
   } catch (error) {
     if (error instanceof SecretViewHiddenError) return { kind: 'hidden' };
     throw error;
   }
-  const range = window.subarray(lead, lead + request.length);
   return {
     kind: 'bytes',
-    content: range.toString('base64'),
+    content,
     offset: request.offset,
     returnedBytes: range.byteLength,
     sizeBytes: result.sizeBytes,
@@ -819,7 +747,6 @@ async function readScopedFileRange(
   };
 }
 
-/** `fileReadContent`'s read of a plain absolute path, for callers in main. */
 export async function readLocalFileContent(
   absolutePath: string,
 ): Promise<FileContentResponse> {
@@ -852,19 +779,6 @@ export async function readLocalFileContent(
   );
 }
 
-/**
- * A file read for a Canopy view, with every recorded agent secret value
- * redacted, whichever file holds it (agent secret requests). A cut preview
- * is redacted from the whole file, then cut. An image or binary view holding
- * a value can't be redacted, so it is refused, and a secrets file whose
- * values were lost is withheld.
- */
-/**
- * The file a view read: `request.file` (a root and a path inside it) when a
- * scoped read names one, since the dispatcher reads that and not
- * `absolutePath`. Throws {@link SecretViewUnavailableError} when its root
- * isn't one of the worktree's.
- */
 async function viewedFilePath(request: {
   absolutePath?: string;
   workspaceTarget?: { projectId: string; worktreeId: string };
@@ -896,15 +810,25 @@ function withSecretSafeView<
   },
   Response extends { kind: string; content: string; truncated?: boolean },
 >(
-  handler: (event: Event, request: Request) => Promise<Response>,
-): (event: Event, request: Request) => Promise<Response> {
+  handler: (
+    event: Event,
+    request: Request,
+    noteReadFrom: (path: string) => void,
+  ) => Promise<Response>,
+): (
+  event: Event,
+  request: Request,
+) => Promise<Response & { content: Screened<string> }> {
   return async (event, request) => {
-    const response = await handler(event, request);
-    if (!response.content) return response;
+    const readFrom: string[] = [];
+    const response = await handler(event, request, (path) => {
+      readFrom.push(path);
+    });
+    if (!response.content) return { ...response, content: '' };
     const viewed = await viewedFilePath(request);
     const paths = [
       ...new Set(
-        [viewed, request.absolutePath].filter(
+        [viewed, request.absolutePath, ...readFrom].filter(
           (path): path is string => path !== undefined,
         ),
       ),
@@ -914,8 +838,12 @@ function withSecretSafeView<
       response.kind !== 'markdown' &&
       response.kind !== 'html'
     ) {
-      await secretSafeView({ kind: 'bytes', bytes: response.content, paths });
-      return response;
+      const { bytes } = await secretSafeView({
+        kind: 'bytes',
+        bytes: response.content,
+        paths,
+      });
+      return { ...response, content: bytes };
     }
     const { text } = await secretSafeView({
       kind: 'text',
@@ -923,25 +851,32 @@ function withSecretSafeView<
       cut: response.truncated === true,
       paths,
     });
-    return text === response.content
-      ? response
-      : { ...response, content: text };
+    return { ...response, content: text };
   };
 }
 
-/**
- * The `file:read-preview` result for an absolute path, with agent secret
- * values redacted or the view withheld.
- */
+interface FilePreviewAsker {
+  readonly sender: IpcMainInvokeEvent['sender'];
+  readonly resolveCaller: () => CanopyCallerDescriptor;
+}
+
 export function readFilePreview(
   request: FilePreviewRequest,
-): Promise<FilePreviewResponse> {
-  return withSecretSafeView(readAbsoluteFilePreview)(null, request);
+  asker: FilePreviewAsker,
+): Promise<SecretSafeReply<FilePreviewResponse>> {
+  return withSecretSafeView(
+    (
+      _event: null,
+      preview: FilePreviewRequest,
+      noteReadFrom: (path: string) => void,
+    ) => readAbsoluteFilePreview(preview, asker, noteReadFrom),
+  )(null, request);
 }
 
 async function readAbsoluteFilePreview(
-  _event: unknown,
   request: FilePreviewRequest,
+  { sender, resolveCaller }: FilePreviewAsker,
+  noteReadFrom: (path: string) => void,
 ): Promise<FilePreviewResponse> {
   if (
     !request ||
@@ -952,60 +887,59 @@ async function readAbsoluteFilePreview(
       new Error('Invalid absolutePath: must be an absolute path'),
       'input.not_accepted',
     );
-  // CAN-8244 phase 01f2: workflow assistant storage is not previewed,
-  // except a provider home for its scope's pinned owner.
-  await assertWorkflowDataPathReadable(
-    await realpath(request.absolutePath).catch(() => request.absolutePath),
-  );
-  const fileStat = await stat(request.absolutePath).catch(
-    classifyPreviewReadFailure,
-  );
-  const sizeBytes = fileStat.size;
-  const modifiedAtMs = fileStat.mtimeMs;
-  const filename = basename(request.absolutePath);
-  if (
-    request.videoFrame === true &&
-    VIDEO_EXTENSIONS.has(extname(request.absolutePath).toLowerCase())
-  ) {
-    return readVideoFrame(
-      request.absolutePath,
-      filename,
-      sizeBytes,
-      modifiedAtMs,
-    );
+  const { absolutePath } = request;
+  const { resolvedPath, preview } = await readPathPreviewOnDaemon(
+    {
+      path: absolutePath,
+      ...(request.videoFrame === true && { videoFrame: true }),
+    },
+    { caller: resolveCaller(), sender },
+  ).catch((error: unknown) => {
+    if (
+      error instanceof CanopyOperationError &&
+      error.payload.code ===
+        WORKER_FILESYSTEM_PATH_PREVIEW_READ_ERROR_CODES.changed
+    )
+      throw classifyError(
+        legacyOperationError(error),
+        'external.state_changed',
+      );
+    return rethrowLegacyFileReadError(error);
+  });
+  await assertWorkflowDataPathReadable(resolvedPath);
+  noteReadFrom(resolvedPath);
+  if (preview.kind === 'failed') throw previewReadFailure(preview);
+  const filename = basename(absolutePath);
+  const { sizeBytes, modifiedAtMs } = preview;
+  switch (preview.kind) {
+    case 'video':
+      return readVideoFrame(resolvedPath, filename, sizeBytes, modifiedAtMs);
+    case 'unsupported':
+      return buildUnsupportedResponse(filename, sizeBytes, modifiedAtMs);
+    case 'image':
+      return {
+        kind: 'image',
+        content: `data:${preview.mediaType};base64,${preview.data}`,
+        filename,
+        sizeBytes,
+        truncated: false,
+        modifiedAtMs,
+      };
+    default:
+      return {
+        kind: preview.kind,
+        content: preview.text,
+        filename,
+        sizeBytes,
+        truncated: preview.truncated,
+        modifiedAtMs,
+      };
   }
-  const kind = classifyExtension(request.absolutePath);
-
-  if (kind === 'unsupported') {
-    return buildUnsupportedResponse(filename, sizeBytes, modifiedAtMs);
-  }
-
-  if (kind === 'image') {
-    return readImageContent(
-      request.absolutePath,
-      filename,
-      sizeBytes,
-      modifiedAtMs,
-    ).catch(classifyPreviewReadFailure);
-  }
-
-  return readTextContent(
-    request.absolutePath,
-    filename,
-    sizeBytes,
-    modifiedAtMs,
-    kind,
-    MAX_PREVIEW_TEXT_BYTES,
-  ).catch(classifyPreviewReadFailure);
 }
 
 export function registerFilePreviewHandlers(
   dispatcher: FilePreviewDispatcher,
   resolveCaller: DesktopIpcCallerResolver,
-  /**
-   * This computer's own app windows, whose pages may open chat links in
-   * their default app. Without them no window may (CAN-10318).
-   */
   appWindows: () => readonly (BrowserWindow | null)[] = () => [],
 ): void {
   registerIpcHandler(
@@ -1041,15 +975,23 @@ export function registerFilePreviewHandlers(
   registerIpcHandler(
     IPC_CHANNELS.chatLinkOpenInDefaultApp,
     async (event, request: unknown): Promise<ChatLinkDefaultAppResult> => {
-      // Only the page of one of this computer's own app windows shows chat
-      // links: never a frame inside it, a Remote Control bridge, another
-      // window or a destroyed one.
       if (
         resolveRemoteBridgeSender(event.sender) !== null ||
         !isOwnAppWindowMainFrame(event, appWindows())
       )
         throw new Error('Chat links open only from an app window');
-      return openChatLinkInDefaultApp(request);
+      const parentWindow = BrowserWindow.fromWebContents(event.sender);
+      return openChatLinkInDefaultApp(
+        request,
+        parentWindow === null
+          ? null
+          : {
+              parentWindow,
+              confirmReveal: (options) =>
+                dialog.showMessageBox(parentWindow, options),
+              revealItem: (path) => shell.showItemInFolder(path),
+            },
+      );
     },
   );
 
@@ -1058,9 +1000,15 @@ export function registerFilePreviewHandlers(
     async (
       event,
       request: FilePreviewRequest | WorkflowAttachmentPreviewRequest,
-    ): Promise<FilePreviewResponse | WorkflowAttachmentPreviewResponse> => {
+    ): Promise<
+      SecretSafeReply<FilePreviewResponse | WorkflowAttachmentPreviewResponse>
+    > => {
       const target = request?.workflowAttachment;
-      if (target === undefined) return readFilePreview(request);
+      if (target === undefined)
+        return readFilePreview(request, {
+          sender: event.sender,
+          resolveCaller: () => resolveCaller(event),
+        });
       const caller = resolveCaller(event);
       if (
         !isDaemonRoutableWindowSender(caller, event.sender.id) ||
@@ -1082,9 +1030,14 @@ export function registerFilePreviewHandlers(
           },
           { caller },
         );
+        const { bytes } = await secretSafeView({
+          kind: 'bytes',
+          bytes: `data:${result.mediaType};base64,${result.data}`,
+          paths: [request.absolutePath],
+        });
         return {
           kind: 'image',
-          content: `data:${result.mediaType};base64,${result.data}`,
+          content: bytes,
           filename: '',
           sizeBytes: result.byteLength,
           truncated: false,
@@ -1111,7 +1064,7 @@ export function registerFilePreviewHandlers(
     async (
       event,
       request: FileDocumentBytesRequest,
-    ): Promise<FileDocumentBytesResponse> => {
+    ): Promise<SecretSafeReply<FileDocumentBytesResponse>> => {
       if (request.workflowArchiveAttachment !== undefined) {
         if (resolveRemoteBridgeSender(event.sender) !== null)
           throw new WorkflowChatScopeAccessError();
@@ -1128,28 +1081,24 @@ export function registerFilePreviewHandlers(
           throw new WorkflowChatScopeAccessError();
         validateAbsolutePath(request.absolutePath, 'absolutePath');
         const revision = selectedWorkflowSelectionRevisionNow();
-        const { getChatStateService } =
-          await import('../services/chat-state-service');
-        const attachment =
-          await getChatStateService().readWorkflowArchiveAttachment(
-            scope,
-            chatId,
-            messageId,
-            request.absolutePath,
-          );
+        const attachment = await readWorkflowArchiveAttachmentOnDaemon(
+          { ...scope, chatId },
+          messageId,
+          request.absolutePath,
+        );
         if (!attachment) return { status: 'missing' };
         const { bytes, filename } = attachment;
-        await secretSafeView({
-          kind: 'bytes',
-          bytes,
+        await assertWorkflowChatScopeAccess(scope.projectId, scope.worktreeId);
+        const screened = await secretSafeView({
+          kind: documentViewKind(request.absolutePath),
+          bytes: Uint8Array.from(bytes),
           paths: [request.absolutePath],
         });
-        await assertWorkflowChatScopeAccess(scope.projectId, scope.worktreeId);
         if (selectedWorkflowSelectionRevisionNow() !== revision)
           throw new WorkflowChatScopeAccessError();
         return {
           status: 'ready',
-          bytes: Uint8Array.from(bytes),
+          bytes: screened.bytes,
           filename,
           sizeBytes: bytes.byteLength,
           modifiedAtMs: 0,
@@ -1161,8 +1110,6 @@ export function registerFilePreviewHandlers(
         throw new Error('A project target is required for a scoped file read');
       validateId(target.projectId, 'projectId');
       validateId(target.worktreeId, 'worktreeId');
-      // CAN-8244 phase 01f2: workflow assistant storage is never read here,
-      // except a provider home for its scope's pinned owner.
       await assertWorkflowDataPathReadable(
         await realpath(request.absolutePath).catch(() => request.absolutePath),
       );
@@ -1192,12 +1139,14 @@ export function registerFilePreviewHandlers(
           ),
         ),
       ];
-      // A document view holding an agent secret value can't be redacted,
-      // so it is refused.
-      await secretSafeView({ kind: 'bytes', bytes: outcome.bytes, paths });
+      const screened = await secretSafeView({
+        kind: documentViewKind(request.absolutePath),
+        bytes: outcome.bytes,
+        paths,
+      });
       return {
         status: 'ready',
-        bytes: outcome.bytes,
+        bytes: screened.bytes,
         filename: outcome.filename,
         sizeBytes: outcome.sizeBytes,
         modifiedAtMs: outcome.modifiedAtMs,
@@ -1207,7 +1156,10 @@ export function registerFilePreviewHandlers(
 
   registerIpcHandler(
     IPC_CHANNELS.fileReadRange,
-    (event, request: unknown): Promise<RemoteControlFileReadRangeReply> =>
+    (
+      event,
+      request: unknown,
+    ): Promise<SecretSafeReply<RemoteControlFileReadRangeReply>> =>
       readScopedFileRange(dispatcher, resolveCaller, event, request),
   );
 
@@ -1221,8 +1173,6 @@ export function registerFilePreviewHandlers(
         const target = request.workspaceTarget;
         const requestPath = request.absolutePath;
         if (requestPath === undefined) {
-          // A scoped read may name only its file, read by the dispatcher
-          // (CAN-8398 R-a); every other read still names its path.
           if (request.file && target && request.allowedRoot === undefined)
             return readScopedFileContent(
               dispatcher,
@@ -1246,8 +1196,6 @@ export function registerFilePreviewHandlers(
             request.workspaceTarget,
           );
         }
-        // BOTS-49: an unscoped read of a custom Bot's folder needs an active
-        // Bot and never reaches through a link.
         let absolutePath = await guardStoredBotPath(requestPath);
         let fileHandle: FileHandle | undefined;
         let fileStat: Stats;
@@ -1258,8 +1206,6 @@ export function registerFilePreviewHandlers(
             fileHandle = opened.fileHandle;
             fileStat = opened.fileStat;
           } else {
-            // CAN-8244 phase 01f2: workflow assistant storage is not read,
-            // except a provider home for its scope's pinned owner.
             await assertWorkflowDataPathReadable(
               await realpath(absolutePath).catch(() => absolutePath),
             );
@@ -1319,8 +1265,6 @@ export function registerFilePreviewHandlers(
       event,
       request: SaveFileContentRequest,
     ): Promise<SaveFileContentResponse> => {
-      // Authenticate synchronously before any await so a mid-request navigation
-      // does not detach `event.senderFrame` or touch target reservations.
       let caller: CanopyCallerDescriptor;
       try {
         caller = resolveCaller(event);
@@ -1337,7 +1281,6 @@ export function registerFilePreviewHandlers(
           validateId(request.worktreeId, 'worktreeId');
           assertWritableScope(request.projectId);
           validateAbsolutePath(request.absolutePath, 'absolutePath');
-          // BOTS-49: a custom Bot's file is written only inside its folder.
           await guardBotEntry(request.projectId, [request.absolutePath]);
 
           if (request.createOnly === true || request.encoding === 'base64') {
@@ -1386,11 +1329,6 @@ export function registerFilePreviewHandlers(
           );
 
           const currentStat = await stat(resolvedSavePath);
-          // A file holding an agent secret value is shown redacted, so
-          // saving that view would write placeholders over the values; so
-          // would saving a view redacted by values since removed, whose
-          // markers the file doesn't hold. Only checked once the caller and
-          // path are allowed.
           if (
             currentStat.isFile() &&
             (await secretViewFileHoldsSecrets(
@@ -1402,7 +1340,6 @@ export function registerFilePreviewHandlers(
               'This file holds secrets an agent was given, so it can only be edited outside the app.',
             );
           }
-          // `NaN` (a preview without `modifiedAt`) saves unconditionally.
           if (
             typeof request.expectedModifiedAtMs === 'number' &&
             Math.abs(currentStat.mtimeMs - request.expectedModifiedAtMs) > 1
@@ -1410,8 +1347,6 @@ export function registerFilePreviewHandlers(
             throw new FileSaveConflictError();
           }
 
-          // The instruction compares the exact version of the stat this
-          // check accepted, never one built from the renderer's stamp.
           const saved = await dispatcher.saveTextFileForLegacyIpc(
             {
               projectId: request.projectId,
@@ -1423,8 +1358,6 @@ export function registerFilePreviewHandlers(
             {
               caller: { ...caller, grants: [WORKER_FILESYSTEM_GRANTS.write] },
             },
-            // CAN-9912: a paired controller's save goes to the daemon only
-            // while its session may still commit, or is refused.
             {
               sender: event.sender,
               mayCommit: remoteBridgeCommitGuard(event.sender),
@@ -1432,14 +1365,10 @@ export function registerFilePreviewHandlers(
           );
           if (saved !== 'unrouted')
             return { filename: basename(request.absolutePath), ...saved };
-          // Save-only roots, unresolved managed targets, unreadable roots
-          // and POSIX names the write path check refuses keep the direct
-          // write (CAN-4100 debt).
           const { touchWorkspaceTarget } =
             await import('../lib/workspace-activity');
           await touchWorkspaceTarget(request.projectId, request.worktreeId);
           await writeFile(resolvedSavePath, request.content, 'utf8');
-          // Only the direct write lacks a worker stamp.
           const savedStat = await stat(resolvedSavePath);
           return {
             filename: basename(request.absolutePath),
@@ -1451,7 +1380,6 @@ export function registerFilePreviewHandlers(
     },
   );
 
-  // A chat's saved image by ids only, for a paired window (CAN-9186).
   registerIpcHandler<[ChatImageBlockReadRequest], ImageBlockReply>(
     IPC_CHANNELS.chatReadImageBlock,
     async (event, request) => {
@@ -1465,11 +1393,28 @@ export function registerFilePreviewHandlers(
       )
         return null;
       try {
-        return await readChatImageBlock(
-          dispatcher,
+        const paired = pairedChatRequest(event.sender, () =>
           resolveCaller(event),
-          request,
         );
+        if (!paired)
+          return await readChatImageBlock(
+            dispatcher,
+            resolveCaller(event),
+            request,
+          );
+        return await readChatForPairedComputer({
+          request: paired,
+          chat: request,
+          liveOnly: true,
+          read: (caller) =>
+            readChatImageBlock(
+              dispatcher,
+              caller,
+              { ...request, messageId: storedMessageId(request.messageId) },
+              () => Promise.resolve(true),
+            ),
+          cut: cutPairedImage,
+        });
       } catch {
         return null;
       }

@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   CanopyOperationError,
@@ -26,19 +27,10 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { createDaemonResumeQueueHandlers } from './agent-resume-queue';
 
-/*
- * The usage-limited chats registry on core-daemon (CAN-9909), its single
- * writer on macOS, Linux and Windows. Electron main records, clears and
- * lists interrupted chats, and keeps the Codex sign-in resume grants and
- * claims, through `core.agent.usageLimit.*` as the launching desktop's proven
- * peer; it never writes the files.
- */
-
 function hostPlatform(): StorageHostPlatform {
   try {
     return hostPlatformOperatingSystem();
   } catch {
-    // An unknown host decides the row as written (writer-authority).
     return null;
   }
 }
@@ -54,7 +46,6 @@ function refuseUnlessDesktopPeer(
     });
 }
 
-/** A registry or side file that is not valid JSON; never fixed by a retry. */
 function isUnreadable(error: unknown): boolean {
   return (
     error instanceof SyntaxError ||
@@ -65,7 +56,6 @@ function isUnreadable(error: unknown): boolean {
   );
 }
 
-/** Typed and redacted: no chat IDs, titles or paths in the error. */
 function failure(error: unknown, failed: string): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   const refused = error instanceof StorageWriteRefusedError;
@@ -81,8 +71,6 @@ function failure(error: unknown, failed: string): CanopyOperationError {
         : unreadable
           ? `${failed} The saved list is damaged.`
           : failed,
-      // Rows refusing the daemon on this host, or a file that is not valid
-      // JSON, stay that way: only a failed read or replace is worth a retry.
       retry:
         refused || unreadable
           ? { kind: 'never' }
@@ -92,11 +80,6 @@ function failure(error: unknown, failed: string): CanopyOperationError {
   );
 }
 
-/**
- * The newest entries that fit one reply, labels cut to the wire bound. An
- * entry an older Electron main stored outside the wire bounds (an empty or
- * oversized ID) is left out, so one bad entry never fails the whole list.
- */
 function wireEntries(
   entries: readonly CoreAgentUsageLimitEntry[],
 ): CoreAgentUsageLimitEntry[] {
@@ -127,10 +110,73 @@ type UsageLimitHandlers = CanopyDispatcherInstructionHandlerMap<
 >;
 
 export interface DaemonUsageLimitedChatsOptions {
-  /** Tests only: the compiled storage rows otherwise. */
   readonly rows?: readonly StorageOwnershipRow[];
-  /** Decides a row scoped by platform; this host's unless given. */
   readonly platform?: StorageHostPlatform;
+}
+
+const lastTurns = new Map<string, Promise<void>>();
+
+async function inTurn<T>(
+  dataRoot: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const key = resolve(dataRoot);
+  const earlier = lastTurns.get(key);
+  let end = (): void => undefined;
+  const turn = new Promise<void>((settle) => {
+    end = settle;
+  });
+  lastTurns.set(key, turn);
+  try {
+    await earlier;
+    return await operation();
+  } finally {
+    if (lastTurns.get(key) === turn) lastTurns.delete(key);
+    end();
+  }
+}
+
+function createDaemonUsageLimitedChatsStore(
+  dataRoot: string,
+  options: DaemonUsageLimitedChatsOptions = {},
+): UsageLimitedChatsStore {
+  const store = createUsageLimitedChatsStore({
+    dataRoot,
+    platform:
+      options.platform === undefined ? hostPlatform() : options.platform,
+    ...(options.rows && { rows: options.rows }),
+  });
+  const turn = <T>(operation: () => Promise<T>): Promise<T> =>
+    inTurn(dataRoot, operation);
+  return {
+    list: (strict) => turn(() => store.list(strict)),
+    record: (entry, recordOptions) =>
+      turn(() => store.record(entry, recordOptions)),
+    recordInterrupted: (entries, recordOptions) =>
+      turn(() => store.recordInterrupted(entries, recordOptions)),
+    claimAutoArm: (target, interruption, armedAt) =>
+      turn(() => store.claimAutoArm(target, interruption, armedAt)),
+    releaseAutoArm: (target, interruption) =>
+      turn(() => store.releaseAutoArm(target, interruption)),
+    suppressAccountProxyRecovery: (interruptions) =>
+      turn(() => store.suppressAccountProxyRecovery(interruptions)),
+    clear: (target, clearOptions) =>
+      turn(() => store.clear(target, clearOptions)),
+    clearAuthentication: (target, attemptId) =>
+      turn(() => store.clearAuthentication(target, attemptId)),
+    recordCodexAuthenticationGrant: (attemptId, authFingerprint) =>
+      turn(() =>
+        store.recordCodexAuthenticationGrant(attemptId, authFingerprint),
+      ),
+    revokeCodexAuthenticationGrant: (attemptId) =>
+      turn(() => store.revokeCodexAuthenticationGrant(attemptId)),
+    hasCodexAuthenticationGrant: (attemptId, authFingerprint) =>
+      turn(() => store.hasCodexAuthenticationGrant(attemptId, authFingerprint)),
+    claimCodexAuthenticationResume: (key, equivalentKeys) =>
+      turn(() => store.claimCodexAuthenticationResume(key, equivalentKeys)),
+    clearCodexAuthenticationResumeClaim: (keys) =>
+      turn(() => store.clearCodexAuthenticationResumeClaim(keys)),
+  };
 }
 
 function createDaemonUsageLimitedChats(
@@ -139,15 +185,9 @@ function createDaemonUsageLimitedChats(
 ): {
   readonly module: RuntimeModule;
   readonly store: UsageLimitedChatsStore;
-  /** The instruction handlers the module serves, typed by their definitions. */
   readonly handlers: UsageLimitHandlers;
 } {
-  const store = createUsageLimitedChatsStore({
-    dataRoot,
-    platform:
-      options.platform === undefined ? hostPlatform() : options.platform,
-    ...(options.rows && { rows: options.rows }),
-  });
+  const store = createDaemonUsageLimitedChatsStore(dataRoot, options);
   const resumeQueue = createDaemonResumeQueueHandlers(dataRoot, options);
   const SAVE = "Couldn't save the interrupted chat.";
   const READ = "Couldn't read the interrupted chats.";
@@ -174,12 +214,16 @@ function createDaemonUsageLimitedChats(
     },
     'core.agent.usageLimit.record': async ({ entry }, context) => {
       refuseUnlessDesktopPeer(context.caller);
-      await guarded(SAVE, () => store.record(entry));
+      await guarded(SAVE, () =>
+        store.record(entry, { repairDamagedList: true }),
+      );
       return {};
     },
     'core.agent.usageLimit.recordInterrupted': async ({ entries }, context) => {
       refuseUnlessDesktopPeer(context.caller);
-      await guarded(SAVE, () => store.recordInterrupted(entries));
+      await guarded(SAVE, () =>
+        store.recordInterrupted(entries, { repairDamagedList: true }),
+      );
       return {};
     },
     'core.agent.usageLimit.claimAutoArm': async (
@@ -293,12 +337,10 @@ function createDaemonUsageLimitedChats(
   return { module, store, handlers };
 }
 
-/**
- * The module, the peer-only grant, and its operations, which
- * route-registry/agent.ts lists as lease-bound.
- */
 export const daemonUsageLimitedChats = {
   create: createDaemonUsageLimitedChats,
+  store: createDaemonUsageLimitedChatsStore,
+  isBusy: (dataRoot: string): boolean => lastTurns.has(resolve(dataRoot)),
   callerGrants: [CORE_AGENT_USAGE_LIMIT_GRANTS.host],
   operations: CORE_AGENT_USAGE_LIMIT_OPERATIONS,
 } as const;

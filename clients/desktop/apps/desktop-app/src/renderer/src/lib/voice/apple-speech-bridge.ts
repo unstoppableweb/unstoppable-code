@@ -25,11 +25,6 @@ function nextSessionId(): string {
   return `voice-${Date.now()}-${idCounter}`;
 }
 
-/**
- * The reason a microphone status blocks capture, or `null` when it does not.
- * Every non-granted status still blocks — but each carries its own cause so
- * the UI can explain the right fix instead of always saying "access denied".
- */
 function microphoneFailureReason(
   access: VoiceSystemAccessResponse,
 ): VoiceMicrophoneFailureReason | null {
@@ -58,9 +53,6 @@ export class AppleSpeechBridgeProvider implements VoiceTranscriptionProvider {
   private unsubscribe: (() => void) | null = null;
   private sessionId: string | null = null;
   private active = false;
-  // Bumped by stop()/cancel() and at the top of start() so an in-flight start
-  // can detect that the caller aborted during permission/support/worklet setup
-  // (i.e. before sessionId is assigned and stop()/cancel() can reach it).
   private startGeneration = 0;
   private readonly stoppedStreams = new WeakSet<MediaStream>();
   private readonly closedAudioContexts = new WeakSet<AudioContext>();
@@ -90,8 +82,6 @@ export class AppleSpeechBridgeProvider implements VoiceTranscriptionProvider {
 
     const support = await voiceApi.isSupported();
     if (support.code === 'model-missing') {
-      // Reported even for a start that a ⌃M release stopped while it waited:
-      // the answer describes the host, not this take.
       handlers.onSpeechModelMissing?.();
     }
     if (generation !== this.startGeneration) {
@@ -173,9 +163,6 @@ export class AppleSpeechBridgeProvider implements VoiceTranscriptionProvider {
         error instanceof Error ? error : new Error(String(error));
       await this.disposeResources();
       if (generation !== this.startGeneration) throw original;
-      // Main checks again before it starts the take, so a model removed
-      // since the check above fails here with a plain message. Read support
-      // once more to tell the caller why; a failed read changes nothing.
       let reread: VoiceIsSupportedResponse;
       try {
         reread = await voiceApi.isSupported();
@@ -194,16 +181,11 @@ export class AppleSpeechBridgeProvider implements VoiceTranscriptionProvider {
     if (generation !== this.startGeneration) {
       try {
         await voiceApi.cancel({ sessionId });
-      } catch {
-        // Best effort — main may already be tearing down.
-      }
+      } catch {}
       await this.disposeStartAttempt({ stream, audioContext, sessionId });
       return;
     }
 
-    // From this point main has a take running. If the audio
-    // pipeline setup below throws, we must tell main to kill it so the next
-    // click of the mic does not hit `Voice session already active`.
     try {
       const source = audioContext.createMediaStreamSource(stream);
       this.sourceNode = source;
@@ -219,8 +201,6 @@ export class AppleSpeechBridgeProvider implements VoiceTranscriptionProvider {
       workletNode.port.onmessage = (evt: MessageEvent<ArrayBuffer>): void => {
         if (!this.active || !this.sessionId) return;
         handlers.onLevel?.(pcm16Level(evt.data));
-        // We intentionally fire-and-forget this IPC — backpressure here would
-        // drop audio frames, and the speech engine tolerates bursty writes.
         void voiceApi.pushAudio({
           sessionId: this.sessionId,
           pcm: evt.data,
@@ -232,9 +212,7 @@ export class AppleSpeechBridgeProvider implements VoiceTranscriptionProvider {
       if (activeSessionId) {
         try {
           await voiceApi.cancel({ sessionId: activeSessionId });
-        } catch {
-          // Best effort — main may already be tearing down.
-        }
+        } catch {}
       }
       await this.disposeResources();
       throw error instanceof Error ? error : new Error(String(error));
@@ -242,20 +220,15 @@ export class AppleSpeechBridgeProvider implements VoiceTranscriptionProvider {
   }
 
   async stop(): Promise<void> {
-    // Invalidate any in-flight start() so it bails before main starts a take.
     this.startGeneration += 1;
     if (!this.sessionId || !this.active) return;
     const voiceApi = window.api.voice;
     if (voiceApi) {
       await voiceApi.stop({ sessionId: this.sessionId });
     }
-    // Keep resources alive until main emits `stopped` / `final` so the
-    // final transcript can still flow through. The main-process voice service
-    // will emit one of those events, and our handler disposes the stream.
   }
 
   async cancel(): Promise<void> {
-    // Invalidate any in-flight start() so it bails before main starts a take.
     this.startGeneration += 1;
     if (!this.sessionId) {
       await this.disposeResources();
@@ -279,17 +252,13 @@ export class AppleSpeechBridgeProvider implements VoiceTranscriptionProvider {
       try {
         this.workletNode.port.onmessage = null;
         this.workletNode.disconnect();
-      } catch {
-        // ignore
-      }
+      } catch {}
       this.workletNode = null;
     }
     if (this.sourceNode) {
       try {
         this.sourceNode.disconnect();
-      } catch {
-        // ignore
-      }
+      } catch {}
       this.sourceNode = null;
     }
     if (this.stream) {
@@ -342,8 +311,6 @@ export class AppleSpeechBridgeProvider implements VoiceTranscriptionProvider {
     this.closedAudioContexts.add(audioContext);
     try {
       await audioContext.close();
-    } catch {
-      // ignore
-    }
+    } catch {}
   }
 }

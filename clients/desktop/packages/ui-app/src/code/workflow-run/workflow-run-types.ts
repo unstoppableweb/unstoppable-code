@@ -1,9 +1,3 @@
-/**
- * Structural mirror of the desktop `WorkflowRunState` (an Agent SDK workflow
- * run's progress), with only the fields the run card reads. Declared here so
- * this package stays free of `@canopy/desktop-shared`; the desktop's typed
- * run-state is assignable to it.
- */
 export interface WorkflowRunCardPhase {
   readonly title: string;
   readonly detail?: string;
@@ -16,7 +10,6 @@ export interface WorkflowRunCardAgent {
   readonly agentId: string;
   readonly agentType: string;
   readonly model?: string;
-  /** Free-form SDK state, e.g. 'queued' | 'running' | 'done' | 'error'. */
   readonly state: string;
   readonly lastToolName?: string;
   readonly lastToolSummary?: string;

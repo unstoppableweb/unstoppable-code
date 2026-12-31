@@ -4,22 +4,6 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { z } from 'zod';
 
-/**
- * Commits a copy's temp file to its name from inside the checked folder.
- * Node has no `linkat` or `renameat`, and a link or rename by absolute paths
- * looks up its two names one after the other: a parent folder swapped for a
- * link in between would find the source in the real folder and the
- * destination outside. A helper process whose working folder is the checked
- * folder commits by bare names instead, so both resolve in that folder however
- * its parents change. The caller compares the folder the helper is bound to
- * with the one it checked before it asks for the commit.
- *
- * On Windows, Node turns the bare names into full paths from the working
- * folder's path. There the binding relies on the helper's open working folder
- * keeping that folder and its parents from being renamed or removed, which is
- * not verified on Windows yet.
- */
-
 interface FileIdentity {
   dev: number;
   ino: number;
@@ -54,23 +38,13 @@ const boundSchema = z.object({
 export type CommitOutcome = z.infer<typeof outcomeSchema>;
 
 export interface BoundFolder {
-  /** The folder the helper's names resolve in. */
   readonly identity: FileIdentity;
-  /** Commits once. The helper exits after it replies. */
   commit(request: CommitRequest): Promise<CommitOutcome>;
-  /** Ends the helper, committing nothing that was not already asked for. */
   close(): void;
 }
 
 const HELPER_TIMEOUT_MS = 30_000;
 
-/**
- * Prints the identity of its working folder, then reads one commit request.
- * The temp file must still be the one written. Without overwrite the commit
- * is a hard link, which fails if anything has the name; with it, a rename,
- * refused when a folder has the name. The temp name is removed whenever it
- * is still the copy, and the reply says whether the name holds the copy.
- */
 const COMMIT_SCRIPT = String.raw`
 const { linkSync, lstatSync, renameSync, unlinkSync } = require('node:fs');
 
@@ -136,7 +110,6 @@ function commit(request) {
     try {
       unlinkSync(tempName);
     } catch {
-      /* The caller removes it by identity. */
     }
   }
   return outcome;
@@ -174,7 +147,6 @@ function parsed<T>(schema: z.ZodType<T>, line: string): T {
   return result.data;
 }
 
-/** Starts the helper in `folder` and waits for the folder it is bound to. */
 export async function bindFolder(folder: string): Promise<BoundFolder> {
   const child = spawn(
     (await getDesktopNodeRuntime()).nodeProcess.command,
@@ -197,7 +169,6 @@ export async function bindFolder(folder: string): Promise<BoundFolder> {
     timer.unref();
   });
   stopped.catch(() => undefined);
-  // A helper that already exited cannot take the request; its reply never comes.
   child.stdin.on('error', () => undefined);
   const finish = (): void => {
     clearTimeout(timer);

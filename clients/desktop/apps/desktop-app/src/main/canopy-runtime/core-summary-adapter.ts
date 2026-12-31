@@ -1,23 +1,13 @@
-import { createHash } from 'node:crypto';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
-import { type CanopyHandlerContext } from '@canopy/core-runtime';
-import { OperationLedgerRefusedError } from '@canopy/core-runtime/node/operations/ledger/errors';
 import type {
   CoreSummarySchedule,
   SummaryScope,
 } from '@canopy/core-runtime/node/summary';
-import {
-  projectCoreSummaryGetResult,
-  SUMMARY_NONE,
-  summarySourceRevision,
-} from '@canopy/core-runtime/node/worktree/summary-read';
+import { projectCoreSummaryGetResult } from '@canopy/core-runtime/node/worktree/summary-read';
 import type {
   CanopyWorkspaceScope,
   CoreSummaryGetResult,
-  CoreSummaryOperationRef,
-  CoreSummaryRegenerateParams,
 } from '@canopy/protocol/canopy-core';
-import { stableStringify } from '@canopy/protocol/plans';
 import type {
   WorktreeSummaryData,
   WorktreeSummaryFile,
@@ -34,14 +24,10 @@ export interface CoreSummaryAdapterHost {
 }
 
 export interface CoreSummaryAdapterOptions {
-  schedule: () => Pick<CoreSummarySchedule, 'isPending' | 'regenerate'>;
-  /** Receives the stored summary of each core.summary.get, for the IPC projection. */
+  schedule: () => Pick<CoreSummarySchedule, 'isPending'>;
   captureLegacy?(summary: WorktreeSummaryData | null): void;
 }
 
-export { SUMMARY_NONE, summarySourceRevision };
-
-/** CAN-4114: the default host reads the summary file the IPC reads. */
 export const DESKTOP_SUMMARY_ADAPTER_HOST: CoreSummaryAdapterHost = {
   readSummaryFile: async (workspaceId, worktreeId) =>
     (
@@ -86,34 +72,6 @@ function summaryScope(scope: CanopyWorkspaceScope): SummaryScope {
   return { workspaceId, worktreeId };
 }
 
-function operationRef(record: {
-  operationId: string;
-  kind: string;
-  status: CoreSummaryOperationRef['status'];
-  authorityId?: string | null;
-  executionTargetId?: string | null;
-  runtimeDelegationId?: string | null;
-  parentOperationId?: string | null;
-}): CoreSummaryOperationRef {
-  return {
-    operationId: record.operationId,
-    kind: record.kind,
-    status: record.status,
-    ...(record.authorityId !== undefined
-      ? { authorityId: record.authorityId }
-      : {}),
-    ...(record.executionTargetId !== undefined
-      ? { executionTargetId: record.executionTargetId }
-      : {}),
-    ...(record.runtimeDelegationId !== undefined
-      ? { runtimeDelegationId: record.runtimeDelegationId }
-      : {}),
-    ...(record.parentOperationId !== undefined
-      ? { parentOperationId: record.parentOperationId }
-      : {}),
-  };
-}
-
 export function createCoreSummaryAdapter(
   host: CoreSummaryAdapterHost,
   options: CoreSummaryAdapterOptions,
@@ -132,78 +90,6 @@ export function createCoreSummaryAdapter(
           file,
           summarySchedule().isPending(scope),
         );
-      },
-    },
-    instructions: {
-      'core.summary.regenerate': async (
-        params: CoreSummaryRegenerateParams,
-        context: CanopyHandlerContext,
-      ): Promise<CoreSummaryOperationRef> => {
-        const scope = summaryScope(params.scope);
-        if (
-          (params.targetId !== undefined && params.targetId !== null) ||
-          Object.keys(params.providerProfile ?? {}).length > 0
-        )
-          throw new CanopyOperationError({
-            kind: 'capability_unavailable',
-            message:
-              'This host regenerates summaries with the saved summary settings only.',
-            retry: { kind: 'never' },
-          });
-        const fingerprint = createHash('sha256')
-          .update(
-            stableStringify({
-              scope,
-              expectedSourceRevision: params.expectedSourceRevision,
-              targetId: params.targetId ?? null,
-              providerProfile: params.providerProfile ?? {},
-            }),
-          )
-          .digest('hex');
-        try {
-          const record = await summarySchedule().regenerate(
-            scope,
-            {
-              kind: 'client',
-              sourceId: context.caller.principalId,
-              context: { mode: 'full' },
-            },
-            {
-              caller: context.caller.principalId,
-              idempotencyKey: params._meta.idempotencyKey,
-              fingerprint,
-            },
-            async () => {
-              const file = await host
-                .readSummaryFile(scope.workspaceId, scope.worktreeId)
-                .catch(() => null);
-              if (summarySourceRevision(file) !== params.expectedSourceRevision)
-                throw new CanopyOperationError({
-                  kind: 'conflict',
-                  code: 'core.summary.revisionConflict',
-                  message:
-                    'The summary changed; read it again before regenerating.',
-                  retry: {
-                    kind: 'after_refresh',
-                    resource: 'core.summary.get',
-                  },
-                });
-            },
-          );
-          return operationRef(record);
-        } catch (error) {
-          if (
-            error instanceof OperationLedgerRefusedError &&
-            error.refusal === 'key-reused'
-          )
-            throw new CanopyOperationError({
-              kind: 'conflict',
-              code: 'core.summary.invalidState',
-              message: 'This idempotency key was used with other parameters.',
-              retry: { kind: 'never' },
-            });
-          throw error;
-        }
       },
     },
   };

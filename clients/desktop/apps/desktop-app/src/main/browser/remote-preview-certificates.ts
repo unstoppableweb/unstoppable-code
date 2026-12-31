@@ -8,27 +8,9 @@ import {
   type CertificatePromptTarget,
 } from '../remote-control/client/web-preview/preview-certificates';
 
-/**
- * The prompts for a paired computer's self-signed localhost certificates
- * in its preview tabs (CAN-8745; docs/remote-control-protocol.md
- * "Self-signed certificates in a preview tab").
- *
- * - Only a preview tab's own page prompts (`certificatePromptTarget`), and
- *   only the person answers, in that computer's main window.
- * - One prompt waits per tab: a newer one in the same tab replaces it. One
- *   shows per computer; the rest wait behind it.
- * - A prompt ends when answered, after `CERTIFICATE_PROMPT_LIFETIME_MS`,
- *   when its tab navigates or closes, or when the preview closes.
- * - Trusting moves the computer's preview to a partition that also trusts
- *   the certificate, then reopens only the prompting tab there. The
- *   computer's other preview tabs close.
- */
+const CERTIFICATE_PROMPT_LIFETIME_MS = 2 * 60 * 1000;
 
-export const CERTIFICATE_PROMPT_LIFETIME_MS = 2 * 60 * 1000;
-
-/** A certificate as Electron's `certificate-error` reports it. */
 export interface ObservedCertificate {
-  /** PEM. */
   data: string;
   fingerprint: string;
   subjectName: string;
@@ -37,31 +19,18 @@ export interface ObservedCertificate {
 
 export interface CertificatePromptsDeps {
   now(): number;
-  lifetimeMs?: number;
-  /** Shows `request` in `deviceId`'s window, or clears it (`null`). */
   show(deviceId: string, request: BrowserCertificateRequest | null): void;
-  /** `deviceId`'s open preview session, which a prompt is bound to. */
   session(deviceId: string): object | null;
-  /**
-   * Moves `deviceId`'s preview to a partition that also trusts `key`, only
-   * while `session` is still the open one.
-   */
   trust(
     deviceId: string,
     key: string,
     session: object,
   ): Promise<'trusted' | 'limit' | 'unavailable'>;
-  /**
-   * Closes `deviceId`'s preview tabs and reopens only the prompting one, at
-   * `url`. The others don't reopen: a tab's last address may be one the
-   * request rules refused.
-   */
   reopen(deviceId: string, url: string): Promise<void>;
 }
 
 interface PendingPrompt {
   deviceId: string;
-  /** The session the prompt was shown in; the grant is bound to it. */
   session: object;
   key: string;
   target: CertificatePromptTarget;
@@ -69,12 +38,6 @@ interface PendingPrompt {
   timer: ReturnType<typeof setTimeout>;
 }
 
-/**
- * A preview tab's `certificate-error` listener. It only observes: it never
- * calls `preventDefault` or the callback, for any frame. Answering a
- * subresource's error, either way, crashes Electron 45's main process, and
- * leaving it unanswered is Chromium's own refusal (spike on CAN-8745).
- */
 export function observeCertificateErrors(
   prompts: RemotePreviewCertificatePrompts,
   tab: { browserId: string; deviceId: string },
@@ -92,14 +55,11 @@ export function observeCertificateErrors(
 }
 
 export class RemotePreviewCertificatePrompts {
-  /** By tab, in the order they asked. */
   private readonly pending = new Map<string, PendingPrompt>();
-  /** The tab whose prompt each computer's window shows. */
   private readonly shown = new Map<string, string>();
 
   constructor(private readonly deps: CertificatePromptsDeps) {}
 
-  /** A preview tab's certificate error; prompts if it may. */
   observe(
     tab: { browserId: string; deviceId: string },
     details: {
@@ -111,7 +71,6 @@ export class RemotePreviewCertificatePrompts {
   ): void {
     const target = certificatePromptTarget(details);
     if (target === null) return;
-    // A wrong name or date hides behind the untrusted issuer Chromium reports.
     if (
       !certificateFitsHost(
         details.certificate.data,
@@ -129,7 +88,6 @@ export class RemotePreviewCertificatePrompts {
     const session = this.deps.session(tab.deviceId);
     if (session === null) return;
     this.end(tab.browserId);
-    const lifetime = this.deps.lifetimeMs ?? CERTIFICATE_PROMPT_LIFETIME_MS;
     const request: BrowserCertificateRequest = {
       id: `certificate-${randomUUID()}`,
       browserId: tab.browserId,
@@ -137,9 +95,12 @@ export class RemotePreviewCertificatePrompts {
       fingerprint,
       subject: details.certificate.subjectName,
       issuer: details.certificate.issuerName,
-      expiresAt: this.deps.now() + lifetime,
+      expiresAt: this.deps.now() + CERTIFICATE_PROMPT_LIFETIME_MS,
     };
-    const timer = setTimeout(() => this.end(tab.browserId), lifetime);
+    const timer = setTimeout(
+      () => this.end(tab.browserId),
+      CERTIFICATE_PROMPT_LIFETIME_MS,
+    );
     timer.unref?.();
     this.pending.set(tab.browserId, {
       deviceId: tab.deviceId,
@@ -152,10 +113,6 @@ export class RemotePreviewCertificatePrompts {
     this.showNext(tab.deviceId);
   }
 
-  /**
-   * The person's answer, from `senderDeviceId`'s main window. Only the
-   * prompt that window shows can be answered.
-   */
   async answer(
     answer: {
       browserId: string;
@@ -184,7 +141,6 @@ export class RemotePreviewCertificatePrompts {
     return outcome;
   }
 
-  /** Ends `browserId`'s prompt, if any: it navigated, closed or timed out. */
   end(browserId: string): void {
     const prompt = this.pending.get(browserId);
     if (!prompt) return;
@@ -196,7 +152,6 @@ export class RemotePreviewCertificatePrompts {
     this.showNext(prompt.deviceId);
   }
 
-  /** Ends every prompt of `deviceId`, whose preview closed. */
   endAll(deviceId: string): void {
     for (const [browserId, prompt] of Array.from(this.pending))
       if (prompt.deviceId === deviceId) this.end(browserId);

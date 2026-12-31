@@ -12,18 +12,11 @@ const LazyClaudeModsSkippedPart = lazy(async () => {
 });
 
 export interface DeferredClaudeModsSkippedPartProps {
-  /** A Portal `mods_skipped` part's untyped data. */
   readonly data: unknown;
   readonly context?: ClaudeModsChatContext;
   readonly onOpenDetails?: (details: ClaudeModPluginDetailsTarget) => void;
 }
 
-/**
- * The skipped-Mod notice for a Portal `mods_skipped` part, loaded when a
- * transcript first shows one. Only desktop sessions record skipped Mods, so
- * the web chat routes, whose first load is budgeted, render this instead of
- * carrying the notice.
- */
 function DeferredClaudeModsSkippedPartComponent({
   data,
   context,

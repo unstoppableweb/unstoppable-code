@@ -1,12 +1,3 @@
-/**
- * Effective capabilities for a remote controller: what the client reports,
- * narrowed by what the controlled host supports and by what this controller
- * is authorized to do. Each limit can only lower a capability, never raise
- * one: a boolean stays `true` only when no limit sets it `false`, and an
- * ordered level (`fileSystemAccess`, `pipelines`, removal modes and similar)
- * takes the lowest level any limit allows. A limit that omits a field leaves
- * it alone.
- */
 import type {
   CanopyCapabilities,
   FileSystemAccessLevel,
@@ -25,8 +16,8 @@ import {
   type RemoteCapabilityRequirement,
   type RemoteOperationChannels,
 } from '@canopy/protocol/remote-control/channels';
+import type { IpcCanopyClientPorts } from './ports';
 
-/** A ceiling on capabilities; omitted fields do not limit. */
 export type CapabilityLimit = Partial<CanopyCapabilities>;
 
 type BooleanCapability = {
@@ -37,7 +28,6 @@ type BooleanCapability = {
     : never;
 }[keyof CanopyCapabilities];
 
-/** Least capable first. */
 const FILE_ACCESS_ORDER: readonly FileSystemAccessLevel[] = [
   'none',
   'read',
@@ -146,17 +136,25 @@ function intersectOne(
   return result;
 }
 
-/**
- * Each member is lowered by the limit, never raised, and `create` keeps its
- * rule that it implies `view` (CAN-8015).
- */
 function narrowSharedArtifacts(
   base: NonNullable<CanopyCapabilities['sharedArtifacts']>,
   limit: CapabilityLimit,
 ): NonNullable<CanopyCapabilities['sharedArtifacts']> {
   const view = base.view && limit.sharedArtifacts?.view !== false;
   const create = view && base.create && limit.sharedArtifacts?.create !== false;
-  return { create, view };
+  return {
+    create,
+    view,
+    ...(base.live === undefined
+      ? {}
+      : { live: view && base.live && limit.sharedArtifacts?.live !== false }),
+    ...(base.rename === undefined
+      ? {}
+      : {
+          rename:
+            view && base.rename && limit.sharedArtifacts?.rename !== false,
+        }),
+  };
 }
 
 function isBooleanCapability(
@@ -167,10 +165,6 @@ function isBooleanCapability(
   return value === undefined || typeof value === 'boolean';
 }
 
-/**
- * `base` narrowed by every limit (host-supported features, controller
- * authorization). Pure; `base` is not modified.
- */
 export function intersectCanopyCapabilities(
   base: CanopyCapabilities,
   ...limits: readonly CapabilityLimit[]
@@ -186,12 +180,6 @@ function boolRequirements(
   );
 }
 
-/**
- * Whether an operation can reach an authorized channel. A branch with its own
- * gate counts only when the operation has no other channel: that gate is
- * judged by the branch alone, so a gated branch never keeps the operation's
- * own gate on (the transcripts member's block reads, CAN-7432).
- */
 function usable(
   entry: RemoteOperationChannels,
   authorized: ReadonlySet<string>,
@@ -211,13 +199,6 @@ function usable(
   );
 }
 
-/**
- * A capability limit from a controller's channel allowlist: a boolean
- * capability that gates operations is denied when none of the operations it
- * gates can reach an authorized channel. Combine with
- * {@link intersectCanopyCapabilities}; the allowlist itself still decides
- * each call.
- */
 export function capabilityLimitForChannels(
   authorized: ReadonlySet<string>,
 ): CapabilityLimit {
@@ -238,10 +219,6 @@ export function capabilityLimitForChannels(
   };
   for (const entry of entries) {
     gate(entry.requires, usable(entry, authorized));
-    // A branch's own gate is reachable through the branch's channels alone
-    // (`delegationBlockReads` on the transcripts member, CAN-7432). A branch
-    // with no channel is answered locally and says nothing about reach, so
-    // it is left to the gate's other operations.
     for (const branch of entry.branches ?? []) {
       if (branch.requires === undefined) continue;
       const needed = [...(branch.invoke ?? []), ...(branch.listen ?? [])];
@@ -257,6 +234,49 @@ export function capabilityLimitForChannels(
     if (!reachable) limit[key] = false;
   }
   return limitFromRecord(limit);
+}
+
+function filesOnlyCapabilities(base: CanopyCapabilities): CanopyCapabilities {
+  const browsing = intersectCanopyCapabilities(
+    base,
+    capabilityLimitForChannels(new Set()),
+    {
+      fileSystemAccess: 'read',
+      pipelines: 'read-only',
+      chatSend: false,
+      chatTabCreation: false,
+      chatAttachments: false,
+      chatDeliveryEditTokens: false,
+      workspaceCreation: false,
+      workspaceSettings: false,
+      workspaceRemoval: false,
+      worktreeRemoval: false,
+      worktreeBranching: false,
+      worktreePinning: false,
+    },
+  );
+  return {
+    ...browsing,
+    activitySectionIds: [],
+    ...(base.claudeModSurface === true ? { claudeModSurface: true } : {}),
+  };
+}
+
+export function withFilesOnlyLimits(
+  ports: IpcCanopyClientPorts,
+): IpcCanopyClientPorts {
+  const { filesOnly } = ports;
+  if (filesOnly === undefined) return ports;
+  const browsing = filesOnlyCapabilities(ports.capabilities);
+  return {
+    ...ports,
+    get capabilities(): CanopyCapabilities {
+      return filesOnly() === undefined ? ports.capabilities : browsing;
+    },
+    deliveryEditTokensSupported: (): boolean =>
+      filesOnly() === undefined &&
+      ports.deliveryEditTokensSupported?.() === true,
+  };
 }
 
 function limitFromRecord(denied: Record<string, boolean>): CapabilityLimit {

@@ -35,7 +35,6 @@ interface ScratchCatalog {
   records: Record<string, ScratchRecord>;
 }
 interface ScratchOptions {
-  /** Internal dependency for authority and deterministic quota tests, never IPC. */
   withOwner: <T>(
     owner: BrowserScratchOwner,
     commit: () => Promise<T>,
@@ -63,7 +62,6 @@ function validateOwner(owner: unknown): asserts owner is BrowserScratchOwner {
     );
 }
 
-/** Quota covers app-owned files and in-flight reservations, never user downloads. */
 export class BrowserOwnedScratch {
   private readonly active = new Map<
     string,
@@ -251,7 +249,6 @@ export class BrowserOwnedScratch {
 
   async cleanup(match: (owner: BrowserScratchOwner) => boolean): Promise<void> {
     await this.directory();
-    // Mark before waiting so an in-flight writer cannot publish its file.
     await withProfileWriter(this.root, async () => {
       const catalog = await this.catalog();
       for (const record of Object.values(catalog.records))
@@ -277,7 +274,6 @@ export class BrowserOwnedScratch {
     });
   }
 
-  /** Called once before new producers start. Never discovers ownership by filename. */
   async recover(): Promise<void> {
     await this.directory();
     const abandoned = new Set<string>();

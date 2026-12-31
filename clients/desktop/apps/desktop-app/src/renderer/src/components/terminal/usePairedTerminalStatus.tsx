@@ -17,11 +17,6 @@ import { pairedTaskHidesPanelKind } from '@/lib/panels/paired-computer-support';
 import { pairedComputerAddress } from '@/stores/remoteControlStore';
 import { usePairedTerminalCloseRefusals } from '@/stores/chat/paired-computer/terminal-close-refusals';
 
-/**
- * Why a paired terminal takes no input, in the paired client's own order
- * (`inputBlocked`): gone, ended, the account being checked, then a close
- * that computer refused (CAN-9478), then offline.
- */
 export function pairedTerminalBlock(
   session: { readonly live: boolean; readonly signal: string | null },
   unconfirmed: boolean,
@@ -36,10 +31,6 @@ export function pairedTerminalBlock(
   return serves ? null : 'offline';
 }
 
-/**
- * The name of the task's computer, blocked in session replay; `opening`
- * capitalises the fallback that starts a sentence.
- */
 export function usePairedComputerName(
   projectId: string,
   opening = false,
@@ -52,10 +43,6 @@ export function usePairedComputerName(
   return <span className={REPLAY_BLOCK_CLASS}>{name ?? fallback}</span>;
 }
 
-/**
- * The disabled row a picker shows for a task on a connected computer that
- * doesn't announce `terminal`, or null (CAN-7779).
- */
 export function usePairedTerminalUpdateLabel(worktreeKey: string): ReactNode {
   const [projectId = ''] = worktreeKey.split('/', 1);
   const connected = usePairedComputerConnectionStore(
@@ -69,11 +56,6 @@ export function usePairedTerminalUpdateLabel(worktreeKey: string): ReactNode {
   return <>Update {computer} to use its terminal here</>;
 }
 
-/**
- * What a task's terminal on another computer shows over its pane while it
- * takes no input (CAN-7779), or null when it does or isn't paired. The
- * computer's name is blocked in session replay, as everywhere it shows.
- */
 export function usePairedTerminalStatus(
   projectId: string,
   session:
@@ -95,8 +77,6 @@ export function usePairedTerminalStatus(
   const computer = usePairedComputerName(projectId);
   const opening = usePairedComputerName(projectId, true);
   if (deviceId === undefined) return null;
-  // A tab restored after a refused close may not have its session yet; the
-  // account check still comes first.
   const block =
     session === undefined
       ? closeRefused && (unconfirmed ? 'unconfirmed-account' : 'close-refused')
@@ -107,7 +87,6 @@ export function usePairedTerminalStatus(
     case 'exited':
       return <>This shell ended on {computer}.</>;
     case 'unconfirmed-account':
-      // A refused close keeps the pane read-only after the check.
       return closeRefused
         ? 'Checking your account.'
         : "Checking your account. You can type here again once it's confirmed.";

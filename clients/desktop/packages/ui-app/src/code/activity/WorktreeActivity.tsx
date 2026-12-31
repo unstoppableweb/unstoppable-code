@@ -16,6 +16,7 @@ import {
 import {
   BranchIcon,
   CheckIcon,
+  CopyIcon,
   FolderIcon,
   LaptopIcon,
   GitBranchLineIcon,
@@ -25,6 +26,7 @@ import {
   REPLAY_BLOCK_CLASS,
   REPLAY_MASK_CLASS,
 } from '@canopy/ui-shared/lib/replay-privacy';
+import type { ActivityCardRow } from './ActivityCardView';
 import type { WorktreeTopBarPinnedAction } from '../shell/WorktreeTopBarPins';
 
 interface Workspace {
@@ -37,6 +39,10 @@ interface Workspace {
     branch: string;
   }[];
   readonly folder?: ReactNode;
+  readonly botActivity?: {
+    readonly header: ReactNode;
+    readonly work?: ActivityCardRow;
+  };
   readonly actions?: ReactNode;
   readonly pins?: readonly WorktreeTopBarPinnedAction[];
   readonly projectSettings?: ReactNode;
@@ -107,37 +113,45 @@ export function WorkingFolder({
   );
 }
 
-function BranchRow({
+export function WorkingBranch({
   branch,
   repoName,
+  actions,
+  testId = 'working-branch',
 }: {
   branch: string;
   repoName?: string;
+  actions?: ReactNode;
+  testId?: string;
 }): JSX.Element {
   const { copy, copied } = useCopyToClipboard();
   return (
-    <Tooltip
-      className="w-full"
-      tone="inverse"
-      label={copied ? 'Branch name copied' : 'Copy branch name'}
-      replayBlock
-      description={branch}
-    >
-      <ActivityCardItem
-        testId="working-branch"
-        icon={copied ? <CheckIcon /> : <BranchIcon />}
-        label={
-          <span className={REPLAY_MASK_CLASS}>
-            <span className="sr-only">Copy branch name, </span>
+    <ActivityCardItem
+      testId={testId}
+      icon={<BranchIcon />}
+      label={
+        <span className="flex items-center gap-2">
+          <span className={`truncate-fade ${REPLAY_MASK_CLASS}`} title={branch}>
             {branch}
             {repoName && <span className="fg-tertiary"> · {repoName}</span>}
           </span>
-        }
-        onClick={(event) =>
-          void copy(branch, event.currentTarget.ownerDocument)
-        }
-      />
-    </Tooltip>
+          <span className="sr-only">, Copy branch name</span>
+          <span className="sr-only" role="status">
+            {copied && 'Copied'}
+          </span>
+          {copied ? (
+            <CheckIcon size="xs" className="shrink-0 fg-secondary" />
+          ) : (
+            <CopyIcon
+              size="xs"
+              className="shrink-0 fg-tertiary opacity-0 transition-opacity group-hover/list-row:opacity-100 group-focus-within/list-row:opacity-100 pointer-coarse:opacity-100"
+            />
+          )}
+        </span>
+      }
+      onClick={(event) => void copy(branch, event.currentTarget.ownerDocument)}
+      actions={actions}
+    />
   );
 }
 
@@ -156,13 +170,13 @@ export function EnvironmentRows({
       {branchControl}
       {branches?.length
         ? branches.map((repo) => (
-            <BranchRow
+            <WorkingBranch
               key={repo.repoId}
               branch={repo.branch}
               repoName={repo.repoName}
             />
           ))
-        : !branchControl && branch && <BranchRow branch={branch} />}
+        : !branchControl && branch && <WorkingBranch branch={branch} />}
       {baseBranch && (
         <ActivityCardItem
           icon={<GitBranchLineIcon />}

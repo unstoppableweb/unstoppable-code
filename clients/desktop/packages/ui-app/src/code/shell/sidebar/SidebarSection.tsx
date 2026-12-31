@@ -22,57 +22,25 @@ export interface SidebarSectionProps extends Omit<
   readonly icon?: ReactNode;
   readonly count?: ReactNode;
   readonly actions?: ReactNode;
-  /** Complete disclosure-label override; title/icon/count are ignored. */
   readonly header?: ReactNode;
   readonly collapsible?: boolean;
-  /** Controlled collapse state. */
   readonly collapsed?: boolean;
-  /** Initial state for uncontrolled use. */
   readonly defaultCollapsed?: boolean;
   readonly onCollapsedChange?: (collapsed: boolean) => void;
   readonly headerVariant?: ComponentProps<
     typeof SidebarSectionHeaderFrame
   >['variant'];
-  /** Omits the generated header wrapper when a host intentionally has no header. */
   readonly hideHeader?: boolean;
-  /**
-   * `group` frames the section as one rounded group of rows with 4px of
-   * bottom inset, so a `selected` tint sits clear of the last row (the web
-   * portal's workspace sections).
-   */
   readonly frame?: 'plain' | 'group';
-  /** Tint a framed section faintly while it holds the current selection. */
   readonly selected?: boolean;
-  /**
-   * `inset` sets the header row 4px in from the section edge and keeps 4px
-   * under the rows (the desktop's Hidden and Shared with me sections).
-   */
   readonly spacing?: 'none' | 'inset';
-  /**
-   * `sidebar` paints the header on the sidebar material so the rail's pinned
-   * copies read against an opaque header (the desktop's workspace headers).
-   */
   readonly headerSurface?: 'transparent' | 'sidebar';
-  /** Optional host renderer used when a sticky header must escape a masked viewport. */
   readonly renderHeader?: (header: ReactNode) => ReactNode;
-  /**
-   * Attributes forwarded onto the generated collapse toggle button — the
-   * element that carries aria-expanded/focus/keyboard activation. Hosts whose
-   * automation ids must live on the actual control (not header content)
-   * attach them here.
-   */
   readonly headerButtonProps?: ButtonHTMLAttributes<HTMLButtonElement> &
     Record<`data-${string}`, string | undefined>;
-  /**
-   * Container element. Defaults to `section`. Hosts nesting sections (e.g. a
-   * top-level group containing per-workspace sections) pass `as="div"` so
-   * `<section>`-anchored automation selectors keep matching exactly one
-   * element per logical section.
-   */
   readonly as?: 'section' | 'div';
 }
 
-/** Collapsible host-content section supporting controlled persistence. */
 export function SidebarSection({
   children,
   title,
@@ -103,8 +71,6 @@ export function SidebarSection({
   const containerClassName =
     [
       className,
-      // The bottom inset frames the rows; a collapsed group is its header
-      // alone, as the desktop project section was.
       frame === 'group' ? (isCollapsed ? 'rounded-lg' : 'rounded-lg pb-1') : '',
       selected ? 'bg-fg-primary/[0.03]' : '',
     ]

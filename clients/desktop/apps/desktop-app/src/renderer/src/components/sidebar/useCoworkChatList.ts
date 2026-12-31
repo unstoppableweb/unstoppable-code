@@ -28,18 +28,12 @@ const EMPTY_WORK_ENTRIES: CoworkWorkEntryMeta[] = [];
 export interface CoworkChatListInput {
   readonly workspaceId: string;
   readonly itemSortMode: SidebarSortMode | undefined;
-  /** The list's cap; without one nothing is left off. */
   readonly maxEntries: number | undefined;
-  /**
-   * Exclude pinned entries from this workspace's in-flow list when the top
-   * Chats section is visible and hoists them across folders. Default `false`.
-   */
   readonly excludePinned?: boolean;
 }
 
 export interface CoworkChatList {
   readonly isActive: boolean;
-  /** This project shows on the chat page. */
   readonly isActiveOnChatPage: boolean;
   readonly storedWorkEntries: CoworkWorkEntryMeta[];
   readonly storedSidebarEntriesLoaded: boolean;
@@ -56,17 +50,9 @@ export interface CoworkChatList {
     readonly visible: SidebarItemGroupBlock[];
     readonly hidden: SidebarItemGroupBlock[];
   };
-  /** The chats the cap leaves off, in list order. */
   readonly earlierChats: CoworkEarlierChat[];
 }
 
-/**
- * A chat project's sidebar list, from the stores: its entries in the
- * project's order, grouped, then capped. The sidebar row renders it, and the
- * More page lists what the cap leaves off. Both read it here, so the More
- * page stays right when the row is unmounted (Activity in its place) and a
- * pin, an archive or a group change moves a chat across the cap.
- */
 export function useCoworkChatList({
   workspaceId,
   itemSortMode,
@@ -148,8 +134,6 @@ export function useCoworkChatList({
         : allVisibleWorkEntries,
     [allVisibleWorkEntries, excludePinned],
   );
-  // Build blocks from `allVisibleWorkEntries` first so groups whose members
-  // are all hoisted as pinned retain their compact collapsed header in-flow.
   const allItemBlocks = useMemo(
     () =>
       buildSidebarItemGroupBlocks(

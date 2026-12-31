@@ -30,15 +30,10 @@ import {
   type SettingsFailure,
 } from '../errors';
 
-/** Failures of the public profile save that have their own copy. */
 const SAVE_PUBLIC_PROFILE_KNOWN_ERRORS: readonly KnownSettingsError[] = [
   { status: 409, copy: USERNAME_TAKEN_ERROR },
 ];
 
-/**
- * Failures of featuring work that have their own copy, matched by the
- * publish route's `code`.
- */
 const PUBLISH_ARTIFACT_KNOWN_ERRORS: readonly KnownSettingsError[] = [
   { status: 409, serverCode: 'featured_limit', copy: FEATURED_LIMIT_ERROR },
   {
@@ -215,52 +210,33 @@ export interface UsePublicProfileEditorResult {
   busy: boolean;
   error: SettingsFailure | null;
   clearError: () => void;
-  /** PATCH settings; resolves to the saved settings, or null on failure. */
   save: (
     patch: UpdatePublicProfileRequest,
   ) => Promise<PublicProfileSettings | null>;
-  /** Live availability check for a candidate username. */
   checkUsername: (
     username: string,
   ) => Promise<UsernameAvailabilityResponse | null>;
-  /** List the caller's publishable artifacts across all four kinds. */
   listArtifacts: () => Promise<ListPublishableArtifactsResponse | null>;
-  /** List only the caller's currently-published profile listings. */
   listPublished: () => Promise<ListPublishedProfileArtifactsResponse | null>;
-  /** Per-kind title search over the caller's sources (Add work picker). */
   searchArtifacts: (
     kind: ProfileArtifactPathKind,
     query: string,
   ) => Promise<SearchPublishableArtifactsResponse | null>;
-  /** Fetch the exact payload a publish would pin (run/plan/pipeline only). */
   previewArtifact: (
     kind: ProfileArtifactPathKind,
     sourceId: string,
   ) => Promise<PublicProfileArtifactDetail | null>;
-  /** Publish (upsert) an artifact onto the profile. Resolves true on success. */
   publishArtifact: (
     kind: ProfileArtifactPathKind,
     sourceId: string,
   ) => Promise<boolean>;
-  /** Unpublish an artifact listing. Resolves true on success. */
   unpublishArtifact: (
     kind: ProfileArtifactPathKind,
     sourceId: string,
   ) => Promise<boolean>;
-  /**
-   * Revoke a skill's public share link (kills the `/share/skills/...` link and
-   * cascade-removes any profile listing). Distinct from unpublishing the
-   * listing. Resolves true on success.
-   */
   revokeSkillShare: (sourceId: string) => Promise<boolean>;
 }
 
-/**
- * Transport for the /account public-profile manager: settings PATCH, username
- * availability, and the four artifact operations (list / preview / publish /
- * unpublish). Separate from {@link useProfileEditor} — this owns the public
- * profile surface, not the global name/avatar identity.
- */
 export function usePublicProfileEditor(): UsePublicProfileEditorResult {
   const client = useSettingsClient();
   const errorCopy = useSettingsErrorCopy('settings.account.public-profile');
@@ -459,10 +435,6 @@ export function usePublicProfileEditor(): UsePublicProfileEditorResult {
     [client, errorCopy],
   );
 
-  // Memoize the returned object so its identity is stable across renders.
-  // Consumers put this in effect/callback dependency arrays (e.g. the
-  // PublishedArtifactsManager refresh effect); a fresh object literal every
-  // render would retrigger those effects and loop the artifacts fetch forever.
   return useMemo(
     () => ({
       busy,

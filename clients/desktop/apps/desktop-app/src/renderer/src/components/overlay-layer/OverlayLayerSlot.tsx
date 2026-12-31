@@ -17,10 +17,6 @@ export interface OverlayLayerSlotProps {
   children: ReactNode;
 }
 
-/**
- * Keeps the toast subtree mounted in one opener-created element while moving
- * that element between the main document and its transparent native layer.
- */
 export function OverlayLayerSlot({
   slot,
   placement,

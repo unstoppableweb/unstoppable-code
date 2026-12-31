@@ -25,7 +25,6 @@ export interface SubagentWorkflowDetailsProps {
   readonly onOpenWorkflow?: (runId: string) => void;
 }
 
-/** Workflow run context and usage for a workflow agent's chat. */
 export function SubagentWorkflowDetails({
   tree,
   node,

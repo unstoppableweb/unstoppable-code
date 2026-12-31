@@ -18,12 +18,6 @@ import {
 
 export type { MemoryView };
 
-/**
- * Where the empty Facts view sends a viewer to choose who contributes to
- * memory: the organization's Policies settings, for a viewer whose role can
- * edit them on a healthy organization (the gate the Policies subtab uses).
- * `null` when the viewer cannot, or when the host sent no organization data.
- */
 export function memoryPoliciesHref(
   orgId: string,
   team: OrganizationTeamPageData | undefined,
@@ -33,7 +27,6 @@ export function memoryPoliciesHref(
   return `/organization/${orgId}/settings?tab=policies`;
 }
 
-/** Organization memory is off for this organization. */
 export function MemoryNotEnabledState(): JSX.Element {
   return (
     <EmptyState
@@ -46,24 +39,12 @@ export function MemoryNotEnabledState(): JSX.Element {
 
 export interface OrganizationMemoryLayoutProps {
   readonly orgId: string;
-  /**
-   * The organization header data. Older servers omit it; the page then keeps
-   * the shared column and page header without the organization block.
-   */
   readonly team: OrganizationTeamPageData | undefined;
-  /** The view the page belongs to; a fact drill-down belongs to Facts. */
   readonly view: MemoryView;
-  /** Memory is off for this organization: show that instead of the view. */
   readonly enabled: boolean;
   readonly children?: ReactNode;
 }
 
-/**
- * Every Memory page: the organization page shell (switcher, organization
- * block and page header) like the other organization tabs, then the
- * Facts / Graph / Operations views directly under the header and the view's
- * content. Without organization data it renders the same column and header.
- */
 export function OrganizationMemoryLayout({
   orgId,
   team,

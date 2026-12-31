@@ -54,6 +54,7 @@ import {
 } from '../../live-share/comment-forwarding';
 import { filterLiveShareLayoutChats } from '../../live-share/layout-forwarding';
 import { secretCheckedRange } from '../../live-share/range-check';
+import type { SecretSafe } from '../../agent-secrets/secret-safe-view';
 import type {
   CanopyHandlerContext,
   CanopyStreamSink,
@@ -93,25 +94,13 @@ import {
   InMemoryRelayHub,
 } from './in-memory-relay';
 
-/*
- * Test harness for the live-share host golden (host-authorization.golden.test.ts).
- * Live share end to end on the host (CAN-10120): two viewers on an
- * account-aware in-memory relay, real handshakes and sessions, the real
- * core-runtime grant list, file scope and transcript projection over a real
- * worktree on disk. Viewers follow one chat and its files, see a newly
- * saved uncommitted edit, lose access one at a time, are rechecked on
- * reconnect, and never reach anything outside their one entry.
- */
-
 export const SHARE_ID = '11111111-1111-4111-8111-111111111111';
 export const GRANT_A = '22222222-2222-4222-8222-222222222222';
 export const GRANT_B = '33333333-3333-4333-8333-333333333333';
-/** The account that shares on the owner's computer. */
 export const OWNER_ACCOUNT = 'owner-account';
 export const SHARED = '7a5c0b3e-1d2f-4e6a-8b9c-0d1e2f3a4b5c';
 export const NEIGHBOR = '8b6d1c4f-2e3a-4f7b-9c0d-1e2f3a4b5c6d';
 export const CANARY = 'recorded-agent-secret-canary-9d1f';
-/** The emails the owner entered for each grant: the names comments carry. */
 export const LABEL_A = 'priya@example.com';
 export const LABEL_B = 'sam@example.com';
 
@@ -184,7 +173,6 @@ async function seedWorkspace(): Promise<{ shared: string; neighbor: string }> {
   await writeFile(paths.join(shared, 'src/retry.ts'), 'export const v = 1;\n');
   await writeFile(paths.join(shared, 'notes.md'), `token ${CANARY}\n`);
   await writeFile(paths.join(shared, '.env'), 'API_KEY=hunter2\n');
-  // A token in an ordinarily named file: shown, with the token masked.
   await writeFile(
     paths.join(shared, 'config.json'),
     `{"github": "ghp_${'A1b2C3d4E5f6G7h8I9j0'}K1l2M3n4O5p6Q7r8"}\n`,
@@ -206,7 +194,6 @@ async function seedWorkspace(): Promise<{ shared: string; neighbor: string }> {
     paths.join(shared, 'src/retry.ts'),
     paths.join(shared, 'alias.ts'),
   );
-  // Another root of the same scope: the worktree's chat attachments.
   const attachments = paths.join(
     dataRoot,
     'workspaces/project/attachments/shared',
@@ -227,7 +214,6 @@ function chatSource(options: { readonly secondChat?: boolean } = {}): {
   hideSharedChat: () => void;
 } {
   const listeners = new Set<(item: CoreChatEventsItem) => void>();
-  // The shared entry's chat, until the owner hides or archives it.
   let sharedChatListed = true;
   const message = (
     id: string,
@@ -325,9 +311,7 @@ export interface Harness {
   readonly host: InMemoryLiveShareHost;
   readonly transport: LiveShareHostTransport;
   readonly store: ReturnType<typeof createLiveShareHostGrantStore>;
-  /** The data root the grant store writes under, for a restarted store. */
   readonly dataRoot: string;
-  /** The real `core.liveShareHost.*` module over `store`. */
   readonly hostModule: ReturnType<typeof createLiveShareHostModule>;
   readonly admitted: LiveShareViewerIdentity[];
   readonly emitWatch: (item: LiveShareHostFileWatchItem) => void;
@@ -335,64 +319,39 @@ export interface Harness {
   readonly watching: () => number;
   readonly chatListeners: () => number;
   readonly worktree: string;
-  /** The real `core.liveShareComment.*` module, for the owner's calls. */
   readonly comments: RuntimeModule;
-  /** Chats the owner's windows were told to read comments of again. */
   readonly commentChanges: string[];
   readonly ownerContext: () => CanopyHandlerContext;
-  /** The owner hides the shared chat: viewers no longer see it. */
   readonly hideSharedChat: () => void;
-  /** Times the owner's windows were told who is here changed (CAN-10563). */
   readonly presenceChanges: () => number;
-  /**
-   * The owner's own feed of the entry's chat events, the one `pushChat`
-   * drives: what the owner's activity reports read (CAN-10740).
-   */
   readonly subscribeChats: LiveShareChatSource['subscribe'];
 }
 
 export interface HarnessOptions {
-  /** The file scope's own disk checks, to stand in for a racing change. */
   readonly fileScopeIo?: LiveShareFileScopeIo;
-  /** How often open streams are admitted again (core's default otherwise). */
   readonly readmitIntervalMs?: number;
-  /** Whether the host is hosting now (the transport's gate), per grant. */
   readonly active?: (grantId: string) => boolean;
-  /** An error admission throws while set, as core-daemon unreachable does. */
   readonly admitFault?: () => Error | null;
-  /** Every file watch fails right after it opens, as a broken watcher does. */
   readonly failWatchOnOpen?: boolean;
-  /** Held while it returns false, as a slow `secretSafeView` is. */
   readonly secretSafeReady?: () => boolean;
-  /** The shared entry's own name, for viewers whose hello asks for it. */
+  readonly hostQuery?: LiveShareHostCore['query'];
+  readonly secretSafe?: (value: unknown) => Promise<SecretSafe<unknown>>;
   readonly entryName?: (
     scope: LiveShareHostScope,
   ) => Promise<string | undefined>;
-  /**
-   * Serves the dev-server tunnel (CAN-10565): the shown ports, as the
-   * owner's layout publish records them, with the real dialer and the real
-   * listener checks.
-   */
   readonly tunnel?: { readonly shown: LiveShareShownDevServers };
-  /** The share's accepted people, for viewers whose hello asks for them. */
   readonly people?: (
     scope: LiveShareHostScope,
   ) => Promise<readonly LiveShareHelloPerson[]>;
-  /** The shared entry has a second chat, `chat-2` (CAN-10563). */
   readonly secondChat?: boolean;
-  /** The transport's own presence callback, as hosting passes it on. */
   readonly onPresenceChange?: () => void;
-  /** A viewer reached the host or was refused (CAN-10738). */
   readonly onViewerSeen?: () => void;
-  /** How long an entry stays gone before its share ends (CAN-10738). */
   readonly missingConfirmMs?: number;
 }
 
 export async function createHarness(
   options: HarnessOptions = {},
 ): Promise<Harness> {
-  // Stable builds keep their data under `~/.canopy`, the same name as the
-  // managed Cowork folder, so the data root here does too.
   dataRoot = paths.join(
     await realpath(await mkdtemp(paths.join(tmpdir(), 'live-share-'))),
     '.canopy',
@@ -524,8 +483,6 @@ export async function createHarness(
   const core: LiveShareHostCore = {
     admit,
     query: (viewer, operation, params, features) =>
-      // The owner's window check on a range read, as host-core runs it,
-      // with the canary standing in for a recorded secret.
       operation === 'core.liveShareHost.files.readRange'
         ? Promise.resolve(
             hostModule.handlers.queries[operation](
@@ -619,8 +576,6 @@ export async function createHarness(
                   context(),
                   sinkFor(onItem, onEnd),
                 );
-      // As the dispatcher does: closing a stream ends it with a cancelled
-      // frame, delivered at once to the same listener.
       return (): void => {
         stop?.();
         onEnd({ code: 'cancelled' });
@@ -671,7 +626,7 @@ export async function createHarness(
   const transport = new LiveShareHostTransport({
     relay,
     identity: (): DeviceKeyPair => identity,
-    core,
+    core: options.hostQuery ? { ...core, query: options.hostQuery } : core,
     active: options.active ?? ((): boolean => true),
     ...(options.entryName && { entryName: options.entryName }),
     ...(options.tunnel && {
@@ -687,11 +642,10 @@ export async function createHarness(
       onPresenceChange: options.onPresenceChange,
     }),
     ...(options.onViewerSeen && { onViewerSeen: options.onViewerSeen }),
-    // Stands in for secretSafeView: the recorded value never leaves.
-    secretSafe: async (value): Promise<unknown> => {
+    secretSafe: async (value): Promise<SecretSafe<unknown>> => {
+      if (options.secretSafe) return options.secretSafe(value);
       const ready = options.secretSafeReady;
       if (ready) await waitFor(ready, 60_000);
-      // Bytes can't be redacted: a read whose bytes hold the value fails.
       const json = JSON.stringify(value);
       const bytes = /"content":"([A-Za-z0-9+/=]*)"/.exec(json);
       if (
@@ -703,7 +657,7 @@ export async function createHarness(
       const safe: unknown = JSON.parse(
         json.split(CANARY).join('[secret:TOKEN]'),
       );
-      return safe;
+      return safe as SecretSafe<unknown>;
     },
   });
   host.announce(['live-share']);
@@ -737,9 +691,7 @@ export interface Viewer {
   readonly relay: () => InMemoryLiveShareViewer | null;
   readonly statuses: LiveShareViewerStatus[];
   readonly frames: Array<{ subscriptionId: string; frame: unknown }>;
-  /** Each hello the host answered, as the viewer read it. */
   readonly hellos: LiveShareHelloResult[];
-  /** Each owner's dot the connection reported (CAN-10738). */
   readonly online: boolean[];
 }
 
@@ -796,10 +748,6 @@ export function createViewer(
   return { connection, relay: () => relay, statuses, frames, hellos, online };
 }
 
-/**
- * A relay for the viewer's own `LiveShareViewerService` (CAN-10740): the
- * in-memory relay to this harness's host, attested as `userId`.
- */
 export function viewerServiceRelay(
   harness: Harness,
   grantId: string,
@@ -817,7 +765,6 @@ export function viewerServiceRelay(
   };
 }
 
-/** Waits for real I/O (the grant list and files are on disk), not only the relay. */
 export async function waitFor(
   condition: () => boolean,
   timeoutMs = 5_000,
@@ -830,7 +777,6 @@ export async function waitFor(
   }
 }
 
-/** Saves a file in the shared worktree, as the owner's editor does. */
 export async function saveFile(
   harness: Harness,
   relativePath: string,
@@ -841,13 +787,11 @@ export async function saveFile(
 
 export { flushRelay };
 
-/** Removes the harness's data root; call from `afterEach`. */
 export async function disposeLiveShareHarness(): Promise<void> {
   if (dataRoot)
     await rm(paths.dirname(dataRoot), { recursive: true, force: true });
 }
 
-/** A relay that never connects; it asks for its token once when started. */
 function idleRelay(options: RelayClientOptions): RemoteRelay {
   function sendFrame(
     peer: string,
@@ -877,7 +821,6 @@ function idleRelay(options: RelayClientOptions): RemoteRelay {
   };
 }
 
-/** A "Shared with you" row as the web lists it, for a viewer service. */
 export function sharedWithMe(
   grantId: string,
   title: string,
@@ -896,24 +839,17 @@ export function sharedWithMe(
 
 export interface ViewerServiceHarness {
   readonly service: LiveShareViewerService;
-  /** What the web lists now; change it, then signal or poll. */
   shares: LiveShareSharedWithMe[];
-  /** Whether the web serves `sharedWithMe.dismiss`. */
   dismissable: boolean;
-  /** Reads of the list, in order. */
   readonly reads: number[];
   readonly dismissed: string[];
   readonly events: LiveShareViewerEvent[];
   readonly banners: string[];
-  /** The web's push, once the service holds it. */
   signal: (() => void) | null;
-  /** Holds the next list read until released. */
   hold: () => () => void;
-  /** Whether the relay refuses each share a token, as for a removed grant. */
   refuseTokens: boolean;
 }
 
-/** A viewer service over a fake web and relays that never connect. */
 export function createViewerService(): ViewerServiceHarness {
   const identity = generateDeviceKeyPair();
   let held: Promise<void> | null = null;
@@ -1000,7 +936,6 @@ export function createViewerService(): ViewerServiceHarness {
   return Object.assign(harness, { service });
 }
 
-/** The rows the service last told its windows. */
 export function lastRows(
   harness: ViewerServiceHarness,
 ): readonly LiveShareSharedWithMeRow[] {

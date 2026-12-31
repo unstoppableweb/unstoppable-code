@@ -60,11 +60,9 @@ export interface OpenCodeDelegationPreparation {
   readonly attribution?: AiCreditsAttribution;
   readonly profileDir: string;
   readonly tools: ProviderDelegationNativePolicy;
-  /** Private copies of retained capabilities, whose location changes each run. */
   readonly retainedReadRoots?: readonly string[];
   readonly appTools?: ProviderDelegateCanopyTools;
   readonly plugins: readonly { path: string }[];
-  /** Prepared host-owned transports already enforce the delegated MCP policy. */
   readonly mcpServers: Readonly<Record<string, McpServerConfig>>;
 }
 
@@ -82,8 +80,6 @@ export async function authorizeDelegatedOpenCodeTool(
   );
   if (!operations?.length) return { decision: 'deny' };
   for (const operation of operations) {
-    // The child policy resolves shell paths against its captured workspace.
-    // Refuse a different native execution directory before consulting saved approvals.
     if (operation.tool === 'Bash' && operation.input.cwd !== tools.cwd)
       return { decision: 'deny' };
     if (
@@ -116,10 +112,6 @@ export function createOpenCodeDelegationRunner(options: {
     context: LocalDelegationContext,
   ): Promise<OpenCodeDelegationPreparation>;
   delegation?(context: LocalDelegationContext): DelegationParent | undefined;
-  /**
-   * The Agent Ledger tools for this run, when the Ledger is exposed to it.
-   * Served on the delegate's route beside its delegation and app tools.
-   */
   ledger?: (
     context: LocalDelegationContext,
   ) => Promise<ProviderChildLedgerTools | undefined>;
@@ -228,8 +220,6 @@ export function createOpenCodeDelegationRunner(options: {
       const key = `${request.parent.sessionKey}:opencode-delegate:${request.delegationId}:${request.runGeneration}`;
       const token = randomBytes(32).toString('base64url');
       const namespace = BRAND.tools.namespace;
-      // The Ledger tools under their advertised names, as a Claude child's
-      // in-process server lists them; they share the route's exclusive list.
       const ledgerDefinitions =
         ledger === undefined
           ? []
@@ -266,8 +256,6 @@ export function createOpenCodeDelegationRunner(options: {
         projectId: request.parent.projectId,
         worktreeId: request.parent.worktreeId,
         chatId: request.parent.chatId,
-        // A delegate's calls run through its delegate tools, which read
-        // the root chat's turn.
         chatTurn: false,
         cwd: prepared.tools.cwd,
         sdkSessionId: key,
@@ -288,7 +276,6 @@ export function createOpenCodeDelegationRunner(options: {
               (tool) => tool.name === name,
             );
             if (ledgerTool && ledger) {
-              // Ledger calls pass the parent's policy, as app tools do.
               if (
                 !(await prepared.tools.authorizeAppTool(
                   namespace,
@@ -303,8 +290,6 @@ export function createOpenCodeDelegationRunner(options: {
                   isError: true,
                 };
               check();
-              // The route key is unique to this run, so a repeated request ID
-              // on it is a retry of one call.
               const result = await ledger.execute(ledgerTool.key, input, {
                 invocationId: `${key}:${callId}`,
                 signal,
@@ -346,8 +331,6 @@ export function createOpenCodeDelegationRunner(options: {
           },
         },
       });
-      // prepareMcp owns the routes and execution gates. Reuse its rendezvous
-      // for discovery and ACP; re-brokering would ask twice for one tool call.
       const servers = openCodeMcpServersForAcp(
         buildOpenCodeMcpServers({
           definitions: { ...prepared.mcpServers },
@@ -398,8 +381,6 @@ export function createOpenCodeDelegationRunner(options: {
             childNormalizer?.acknowledge(changes),
           )
         : undefined;
-      // Provider events queue their rows and continue; finishing waits until
-      // every queued row is durable.
       const queueNormalizedChanges = async (
         changes: readonly DelegationTranscriptChange[],
       ): Promise<void> => childAppends?.enqueue(changes);

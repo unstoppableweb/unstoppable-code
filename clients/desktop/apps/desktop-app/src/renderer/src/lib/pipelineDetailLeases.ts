@@ -1,31 +1,8 @@
-/**
- * Renderer-wide registry of pipeline execution interest.
- *
- * Two levels of interest keep execution state alive and current independently
- * of the selected worktree's run list:
- *
- * - A **detail lease** is held by a consumer that renders one execution's
- *   detail (the execution detail modal today, the pipeline execution panel in
- *   phase 03). Leases are ref-counted per owner plus execution, so one
- *   disappearing consumer cannot release another's demand. Releasing the last
- *   lease lets the store evict the heavy detail snapshot.
- * - A **summary interest** is held by a lightweight consumer that shows one
- *   execution's live status outside the selected run list (chat run cards).
- *   It keeps the slim row across list scope changes and live under execution
- *   events, and never retains detail, demands detail reads, or reads logs.
- *
- * The registry is plain module state with no store imports, so both the store
- * and its consumers can depend on it without an import cycle. It is
- * per-renderer: auxiliary panel windows share the main renderer's context.
- */
-
-/** The workspace that owns a detail consumer; null ids mean ownerless. */
 export interface PipelineDetailOwner {
   projectId: string | null;
   worktreeId: string | null;
 }
 
-/** One acquired detail lease. Release it exactly once. */
 export interface PipelineDetailLease {
   readonly executionId: string;
   readonly ownerKey: string;
@@ -52,10 +29,6 @@ function notifyPipelineInterestChanged(executionId: string): void {
   );
 }
 
-/**
- * Subscribes to demand releases so the store can prune states immediately
- * instead of waiting for an unrelated list reload or event.
- */
 export function subscribePipelineInterestChanges(
   listener: (executionId: string) => void,
 ): () => void {
@@ -65,7 +38,6 @@ export function subscribePipelineInterestChanges(
   };
 }
 
-/** Stable key for an owner; every ownerless consumer shares one key. */
 export function pipelineDetailOwnerKey(
   owner: PipelineDetailOwner | null | undefined,
 ): string {
@@ -105,11 +77,6 @@ function isLeaseRecord(lease: PipelineDetailLease): lease is LeaseRecord {
   return typeof Reflect.get(lease, 'released') === 'boolean';
 }
 
-/**
- * Registers detail demand for one execution. Acquire before the first
- * snapshot read so execution events observed during the read are applied to
- * the leased execution and can supersede a late snapshot.
- */
 export function acquirePipelineDetailLease(
   owner: PipelineDetailOwner | null | undefined,
   executionId: string,
@@ -124,10 +91,6 @@ export function acquirePipelineDetailLease(
   return record;
 }
 
-/**
- * Releases one lease. Idempotent. Returns true when this released the
- * execution's last lease, so the caller can evict its heavy state.
- */
 export function releasePipelineDetailLease(
   lease: PipelineDetailLease,
 ): boolean {
@@ -144,11 +107,6 @@ export function releasePipelineDetailLease(
   return releasedLastLease;
 }
 
-/**
- * Releases every lease an owner holds (owner deleted or archived). Returns
- * the executions that no longer have any lease. Later releases of those
- * leases by their consumers are no-ops.
- */
 export function releasePipelineDetailLeasesForOwner(
   ownerKey: string,
 ): string[] {
@@ -167,14 +125,6 @@ export function isPipelineExecutionLeased(executionId: string): boolean {
   return leasesByExecution.has(executionId);
 }
 
-export function getPipelineDetailLeaseCount(executionId: string): number {
-  return leasesByExecution.get(executionId)?.size ?? 0;
-}
-
-/**
- * Registers a lightweight summary interest in one execution. The returned
- * release function is idempotent.
- */
 export function acquirePipelineSummaryInterest(
   executionId: string,
 ): () => void {
@@ -196,11 +146,6 @@ export function acquirePipelineSummaryInterest(
   };
 }
 
-export function hasPipelineSummaryInterest(executionId: string): boolean {
-  return summaryInterestCounts.has(executionId);
-}
-
-/** Leased or summary-interested rows survive list resets. */
 export function isPipelineExecutionRetainedByInterest(
   executionId: string,
 ): boolean {

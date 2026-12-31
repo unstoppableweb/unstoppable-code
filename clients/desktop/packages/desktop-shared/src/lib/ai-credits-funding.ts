@@ -1,7 +1,21 @@
 import type { AiCreditsBalance, WorkOwner } from '@canopy/protocol/llm-gateway';
 import type { CanopyCloudAiCreditsState } from '../types';
 
-/** Fail closed against an older server that reports another org's pool. */
+export const CREDIT_HELD_PRESS_REFUSALS = {
+  missing: 'There are no credits yet. The message is still queued.',
+  unknown:
+    "Your credits couldn't be checked. The message is still queued. Try again.",
+} as const;
+
+export function isCreditHeldPressRefusal(
+  reason: string | undefined,
+): reason is (typeof CREDIT_HELD_PRESS_REFUSALS)[keyof typeof CREDIT_HELD_PRESS_REFUSALS] {
+  return (
+    reason === CREDIT_HELD_PRESS_REFUSALS.missing ||
+    reason === CREDIT_HELD_PRESS_REFUSALS.unknown
+  );
+}
+
 export function scopeAiCreditsBalanceToWorkOwner(
   balance: AiCreditsBalance,
   owner: WorkOwner | undefined,
@@ -20,43 +34,12 @@ export function scopeAiCreditsBalanceToWorkOwner(
   return balance;
 }
 
-/**
- * Who is actually paying for the current AI-Credits session.
- *
- * Returns data, not copy: no user-visible strings live here, so formatting stays
- * at the single rendering site and this file stays off the shared user-facing
- * branding scan.
- *
- * The "never show `0 credits`" invariant is structural rather than a rendering
- * convention: `personal` only exists when `credits > 0`, so no JSX branch can
- * reach a zero personal balance.
- */
 export type AiCreditsFundingSource =
   | { kind: 'personal'; credits: number }
   | { kind: 'org-pool'; orgName: string }
-  /**
-   * Connected with no error, a numeric personal balance at or below 0 and no
-   * org pool: nothing can pay. Readers must not claim the session is "paid
-   * with AI Credits" for this kind. Carries no number, so the "never show
-   * `0 credits`" invariant still holds.
-   */
   | { kind: 'empty' }
   | { kind: 'unknown' };
 
-/**
- * Resolve which source funds this session from the AI-credits state the banner,
- * the sidebar and the Usage card already load — no new IPC, no per-org fan-out.
- *
- * Rules, in order:
- * - No state / not connected / transient error / no UD account / null balance →
- *   `unknown` (nothing trustworthy to say).
- * - Personal wallet has credits → `personal`.
- * - Personal wallet is empty but the server named the org pool the gateway would
- *   debit next → `org-pool`.
- * - A numeric personal balance at or below 0 with no org pool → `empty`.
- * - Otherwise → `unknown`. Note `orgPool` is optional on the wire (older servers
- *   omit it), so a missing value is treated exactly like an absent pool.
- */
 export function resolveAiCreditsFundingSource(
   state: CanopyCloudAiCreditsState | null,
 ): AiCreditsFundingSource {

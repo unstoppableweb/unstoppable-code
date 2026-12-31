@@ -1,11 +1,5 @@
 /**
- * CAN-6902: a turn can write a row's open form after that row was committed
- * in its format 4 final form, whose finalization offloaded fields the open
- * form keeps inline. The transcript log's writers treat the two as one row
- * and skip the echo. The delta journal's overlay, which applies the same
- * write and replays it at startup, must agree, or a chat whose journal holds
- * such a write can't be read after a restart ("Active message conflicts with
- * committed history"). A row that really differs is still refused.
+ * @jest-environment-options {"releaseFinishedTests": true}
  */
 import { mkdtempSync, rmSync } from 'node:fs';
 import { appendFile, readdir, readFile, truncate } from 'node:fs/promises';
@@ -16,10 +10,11 @@ import type {
   PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
 import { ChatTranscriptLog } from '../lib/chat-transcript-log';
+import '../lib/chat-storage-host-ports';
 import {
   ChatTranscriptOverlay,
   type TranscriptOverlayBase,
-} from '../lib/chat-delta-journal/transcript-overlay';
+} from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/transcript-overlay';
 import {
   DELTA_JOURNAL_FILE_NAME,
   encodeDeltaJournalFrame,
@@ -29,23 +24,58 @@ import {
 import {
   primaryEffects,
   readDeltaJournal,
-} from '../lib/chat-delta-journal/replay';
+} from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/replay';
 import {
   ChatDeltaJournalWriter,
   promoteToDeltaJournal,
   type DeltaJournalDiagnostic,
-} from '../lib/chat-delta-journal/writer';
-import type { ChatStorageV2 } from '../lib/chat-storage-v2';
+} from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer';
+import { ChatStorageV2 } from '../lib/chat-storage-v2';
+import { ChatStateV2Backend } from '../services/chat-state-v2-backend';
+import type { ChatMigrationSource } from '../lib/chat-storage-v2';
+import { registerBusyChatChecksDaemonSuite } from '../canopy-runtime/__tests__/busy-chat-checks-daemon-suite';
+import { registerDaemonChatHandoffSummaryAndPlanFileSyncRouteSuite } from '../canopy-runtime/__tests__/daemon-chat-handoff-summary-and-plan-file-sync-route-suite';
+import { registerDaemonSavedTabSuite } from '../canopy-runtime/__tests__/daemon-saved-tab-suite';
+import { registerDaemonCursorFolderSuite } from '../canopy-runtime/__tests__/daemon-cursor-folder-suite';
+import { registerRemoteTurnDaemonOwnedSuite } from '../remote-control/__tests__/remote-turn-daemon-owned-suite';
+import { registerDaemonChatAfterCommitSuite } from '../canopy-runtime/__tests__/daemon-chat-after-commit-suite';
+import { registerDaemonChatAutoArchiveSuite } from '../canopy-runtime/__tests__/daemon-chat-auto-archive-suite';
+import { registerDaemonChatBotResultsSuite } from '../canopy-runtime/__tests__/daemon-chat-bot-results-suite';
+import { registerDaemonChatBotTurnEndsSuite } from '../canopy-runtime/__tests__/daemon-chat-bot-turn-ends-suite';
+import { registerDaemonChatSharedIndexReadsSuite } from '../canopy-runtime/__tests__/daemon-chat-shared-index-reads-suite';
+import { registerDaemonChatStreamRefusalSuite } from '../canopy-runtime/__tests__/daemon-chat-stream-refusal-suite';
+import { registerDaemonChatTurnEndedSuite } from '../canopy-runtime/__tests__/daemon-chat-turn-ended-suite';
+import { registerDaemonToolSignInNoticesSuite } from '../canopy-runtime/__tests__/daemon-tool-sign-in-notices-suite';
+import * as daemonOwner from '../canopy-runtime/electron-daemon-owner';
 import {
   createV2Scope,
   message,
   replayedScopeState,
   scopeSource,
 } from './helpers/chat-delta-journal-harness';
-import { format4Scope } from './helpers/chat-format4-scope';
+
+const AS_DAEMON = { writerPrincipal: 'daemon' } as const;
+
+async function format4Scope(
+  root: string,
+  scopeId: string,
+  source: () => Promise<ChatMigrationSource>,
+): Promise<{ store: ChatStorageV2; backend: ChatStateV2Backend }> {
+  const store = new ChatStorageV2(root, scopeId, undefined, {
+    maxManifestVersion: 4,
+  });
+  await store.migrate(source, undefined, AS_DAEMON);
+  const backend = new ChatStateV2Backend(store, {
+    deltaJournal: {},
+    enableFormat4: true,
+    ...AS_DAEMON,
+  });
+  await backend.promoteToDeltaJournal();
+  await backend.promoteToFormat4();
+  return { store, backend };
+}
 
 const CHAT = 'chat-1';
-// Over the 64 KiB inline budget, so its final form offloads the text.
 const LONG_OUTPUT = 'a line of tool output\n'.repeat(4_000);
 
 function row(id: string, text: string): PersistedChatMessage {
@@ -57,7 +87,6 @@ function row(id: string, text: string): PersistedChatMessage {
   };
 }
 
-/** The overlay's view of the files, as the journal writer builds it. */
 function baseOver(log: ChatTranscriptLog): TranscriptOverlayBase {
   return {
     exists: (): Promise<boolean> => Promise.resolve(true),
@@ -162,23 +191,22 @@ describe('startup recovery of a journal holding an active row that conflicts wit
     rmSync(scopeRoot, { recursive: true, force: true });
   });
 
-  /**
-   * A promoted scope whose journal ends with a streaming record today's
-   * writer committed, with its rows swapped for an exact copy of one
-   * committed row and an edited copy of another, as the journals that
-   * CAN-6902 met on disk hold.
-   */
   async function scopeWithConflictingEcho(): Promise<ChatStorageV2> {
-    const store = await createV2Scope(join(scopeRoot, 'v2'), 'scope', [
-      {
-        id: 'c0',
-        messages: [message('u1', 'hi', 'user'), message('m2', 'original')],
-      },
-    ]);
-    await promoteToDeltaJournal(store);
+    const store = await createV2Scope(
+      join(scopeRoot, 'v2'),
+      'scope',
+      [
+        {
+          id: 'c0',
+          messages: [message('u1', 'hi', 'user'), message('m2', 'original')],
+        },
+      ],
+      'daemon',
+    );
+    await promoteToDeltaJournal(store, AS_DAEMON);
     const path = join(store.directory, DELTA_JOURNAL_FILE_NAME);
     const before = await readDeltaJournal(store.directory, 'scope');
-    const writer = await ChatDeltaJournalWriter.open(store);
+    const writer = await ChatDeltaJournalWriter.open(store, AS_DAEMON);
     const next = structuredClone(writer.indexes());
     next.live.revision += 1;
     next.archive.revision += 1;
@@ -220,6 +248,7 @@ describe('startup recovery of a journal holding an active row that conflicts wit
     const store = await scopeWithConflictingEcho();
     const diagnostics: DeltaJournalDiagnostic[] = [];
     const writer = await ChatDeltaJournalWriter.open(store, {
+      ...AS_DAEMON,
       onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
     });
     expect(writer.isOpen()).toBe(true);
@@ -243,18 +272,17 @@ describe('startup recovery of a journal holding an active row that conflicts wit
         journalQuarantineFile: 'delta-journal-echo-quarantine-1.json',
       },
     ]);
-    // The committed history is unchanged, and every reader replays it.
     const state = await replayedScopeState(store);
     expect(JSON.stringify(state.chats.c0)).toContain('original');
     expect(JSON.stringify(state.chats.c0)).not.toContain('edited');
 
-    // The next open has nothing to quarantine and writes nothing.
     const files = (await readdir(store.directory)).sort();
     const journal = await readFile(
       join(store.directory, DELTA_JOURNAL_FILE_NAME),
     );
     const later: DeltaJournalDiagnostic[] = [];
     await ChatDeltaJournalWriter.open(store, {
+      ...AS_DAEMON,
       onDiagnostic: (diagnostic) => later.push(diagnostic),
     });
     expect(later).toEqual([]);
@@ -268,6 +296,7 @@ describe('startup recovery of a journal holding an active row that conflicts wit
     const store = await scopeWithConflictingEcho();
     await expect(
       ChatDeltaJournalWriter.open(store, {
+        ...AS_DAEMON,
         onBoundary: (boundary) =>
           boundary === 'echo-quarantined'
             ? Promise.reject(new Error('crash'))
@@ -277,12 +306,12 @@ describe('startup recovery of a journal holding an active row that conflicts wit
     const crashed = (await readdir(store.directory)).sort();
     expect(crashed).toContain('delta-journal-echo-quarantine-1.json');
 
-    // The read-only replay still refuses the record, and writes nothing.
     await expect(replayedScopeState(store)).rejects.toThrow();
     expect((await readdir(store.directory)).sort()).toEqual(crashed);
 
     const diagnostics: DeltaJournalDiagnostic[] = [];
     await ChatDeltaJournalWriter.open(store, {
+      ...AS_DAEMON,
       onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
     });
     expect(
@@ -306,6 +335,7 @@ describe('startup recovery of a journal holding an active row that conflicts wit
     const store = await scopeWithConflictingEcho();
     await expect(
       ChatDeltaJournalWriter.open(store, {
+        ...AS_DAEMON,
         onBoundary: (boundary) =>
           boundary === 'checkpoint-transcripts-applied'
             ? Promise.reject(new Error('crash'))
@@ -315,6 +345,7 @@ describe('startup recovery of a journal holding an active row that conflicts wit
 
     const diagnostics: DeltaJournalDiagnostic[] = [];
     await ChatDeltaJournalWriter.open(store, {
+      ...AS_DAEMON,
       onDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
     });
     expect(
@@ -350,7 +381,6 @@ describe('a live open-form echo of a row committed in its final form (CAN-6902)'
       'scope',
       scopeSource([{ id: 'c0', messages: [row('u0', 'hello')] }]),
     );
-    // A turn streams the long row, and its end commits the final form.
     const turn = (
       mutations: ChatCoreMutation[],
       mutationId: string,
@@ -396,9 +426,8 @@ describe('a live open-form echo of a row committed in its final form (CAN-6902)'
       'end',
     );
     backend.releaseJournal();
-    const writer = await ChatDeltaJournalWriter.open(store);
+    const writer = await ChatDeltaJournalWriter.open(store, AS_DAEMON);
     expect(writer.fieldMode).toBe('format4');
-    // The stored copy is the final form, which offloaded the long text.
     const stored = await new ChatTranscriptLog(
       join(store.directory, 'transcripts'),
     ).committedMessage('c0', 'm1');
@@ -440,4 +469,33 @@ describe('a live open-form echo of a row committed in its final form (CAN-6902)'
       expect.objectContaining({ id: 'm2' }),
     ]);
   });
+});
+
+registerDaemonChatHandoffSummaryAndPlanFileSyncRouteSuite();
+registerBusyChatChecksDaemonSuite();
+registerDaemonSavedTabSuite();
+registerDaemonCursorFolderSuite();
+registerRemoteTurnDaemonOwnedSuite();
+
+jest.setTimeout(60_000);
+
+describe('main after core-daemon’s chat commits', () => {
+  let quitHooks: jest.SpyInstance;
+  beforeAll(() => {
+    quitHooks = jest
+      .spyOn(daemonOwner, 'onDaemonOwnerQuit')
+      .mockImplementation(() => undefined);
+  });
+  afterAll(() => {
+    quitHooks.mockRestore();
+  });
+
+  registerDaemonChatAfterCommitSuite();
+  registerDaemonChatStreamRefusalSuite();
+  registerDaemonChatTurnEndedSuite();
+  registerDaemonChatSharedIndexReadsSuite();
+  registerDaemonToolSignInNoticesSuite();
+  registerDaemonChatAutoArchiveSuite();
+  registerDaemonChatBotTurnEndsSuite();
+  registerDaemonChatBotResultsSuite();
 });

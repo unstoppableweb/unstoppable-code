@@ -31,16 +31,13 @@ const SEARCH_SHORTCUT = ['⌘', 'K'] as const;
 
 interface SearchHit {
   readonly page: ComponentsLabPage;
-  /** What to open: the page, or the sheet inside it that matched. */
   readonly openId: string;
 }
 
-/** Letters and digits only, so `TextArea` finds `Text area`. */
 function searchKey(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, '');
 }
 
-/** How well a name answers a query: exact, then its start, then anywhere. */
 function nameRank(names: readonly string[], key: string): number | null {
   const keys = names.map(searchKey);
   if (keys.includes(key)) return 0;
@@ -48,12 +45,6 @@ function nameRank(names: readonly string[], key: string): number | null {
   return keys.some((name) => name.includes(key)) ? 2 : null;
 }
 
-/**
- * The pages a query finds, best first. Names come before prose: a page's
- * name, then a sheet's name or one of the components its source files
- * export, and only then a note or a source path. A hit on a sheet opens the
- * page at that sheet. Enter opens the first hit, so it is the named one.
- */
 function searchPages(
   pages: readonly ComponentsLabPage[],
   needle: string,
@@ -79,8 +70,6 @@ function searchPages(
     for (const entry of page.entries) {
       if (inProse(entry.note) || inProse(entry.source)) offer(3, entry.id);
     }
-    // The first offer wins a tie: the page before its sheets, names before
-    // prose.
     const [best] = offers.sort((a, b) => a.rank - b.rank);
     return best === undefined
       ? []
@@ -118,11 +107,6 @@ function NavRow({
   );
 }
 
-/**
- * The lab's sidebar: the brand mark, a search over the pages (⌘K, Enter
- * opens the first hit), the pages by section, and the theme switch pinned
- * to the bottom. It sits on the shell's own fill, with no edge of its own.
- */
 export function ComponentsLabNav({
   pages,
   selected,
@@ -152,8 +136,6 @@ export function ComponentsLabNav({
     return (): void => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // A page opened by a link, by Back or from a tile may sit far down the
-  // list; bring its row into view without moving a row already on screen.
   useEffect(() => {
     listRef.current
       ?.querySelector('[aria-current="page"]')
@@ -174,7 +156,6 @@ export function ComponentsLabNav({
   const onSearchKeyDown = (
     event: ReactKeyboardEvent<HTMLInputElement>,
   ): void => {
-    // Enter that confirms an input method's candidate is not a search.
     if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     const [first] = hits;
     if (event.key !== 'Enter' || needle === '' || !first) return;
@@ -222,8 +203,6 @@ export function ComponentsLabNav({
           </div>
         ) : null}
         {needle === '' ? null : (
-          // A search lists its hits best first, not by section, so the row
-          // Enter opens is the one on top.
           <div className="flex flex-col gap-0.5">
             {hits.map(({ page, openId }) => (
               <NavRow

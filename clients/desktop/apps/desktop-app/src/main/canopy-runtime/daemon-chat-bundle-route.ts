@@ -15,17 +15,8 @@ import type {
   CoreChatBundlePrepareParams,
   CoreChatBundlePrepareResult,
 } from '@canopy/protocol/canopy-core';
-import { openDaemonChatSession } from './daemon-chat-session';
+import { daemonOnly, openDaemonChatSession } from './daemon-chat-session';
 
-/*
- * CAN-6995 (boss rulings 2a-1, 2a-2, 2a-3): a project bundle's chats are
- * copied by core-daemon (`core.chat.bundle.*`). Under the daemon agent host
- * route Electron main writes no chat storage for an export or an import: it
- * sends these, and a daemon it can't reach fails the export or import, typed,
- * with no fallback to its own writer.
- */
-
-/** Where `core.chat.bundle.*` goes: every platform (win32 included). */
 export const DAEMON_CHAT_BUNDLE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -34,8 +25,7 @@ export const DAEMON_CHAT_BUNDLE_PLATFORMS: Readonly<
   win32: true,
 };
 
-/** Whether a project bundle's chats are copied by core-daemon on this host. */
-export function routesChatBundleToDaemon(): boolean {
+function routesChatBundleToDaemon(): boolean {
   let platform: PlatformOperatingSystem;
   try {
     platform = hostPlatformOperatingSystem();
@@ -50,8 +40,7 @@ export function routesChatBundleToDaemon(): boolean {
 
 type BundleClient = Awaited<ReturnType<typeof openDaemonChatSession>>;
 
-/** One bundle instruction on Electron main's chat write session. */
-async function sendBundleInstruction<Result>(
+export async function sendChatStorageInstruction<Result>(
   operation: string,
   send: (client: BundleClient, idempotencyKey: string) => Promise<Result>,
 ): Promise<Result> {
@@ -69,13 +58,19 @@ async function sendBundleInstruction<Result>(
       },
     });
   } catch (error) {
-    // A dispatched write with no answer stays an unknown outcome: the
-    // import keeps its staging rather than discard it under the daemon.
     if (error instanceof CanopyOutcomeUnknownError) throw error;
     throw error instanceof CanopyClientError
       ? new CanopyOperationError(error.payload, error)
       : error;
   }
+}
+
+function sendBundleInstruction<Result>(
+  operation: string,
+  send: (client: BundleClient, idempotencyKey: string) => Promise<Result>,
+): Promise<Result> {
+  if (!routesChatBundleToDaemon()) return Promise.reject(daemonOnly(operation));
+  return sendChatStorageInstruction(operation, send);
 }
 
 export function exportChatBundleOnDaemon(

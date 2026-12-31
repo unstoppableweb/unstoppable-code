@@ -28,15 +28,12 @@ export const CORE_WORKTREE_BASE_BRANCH_GRANTS = {
   read: 'core.worktree.baseBranch.read',
 } as const;
 
-/** Desktop-peer-only: the listing names local checkout paths (CAN-9912). */
 export const CORE_WORKTREE_REPO_ENTRIES_GRANTS = {
   read: 'core.worktree.repoEntries.read',
 } as const;
 
-/** More repositories than this is refused, never a partial list. */
 export const CORE_WORKTREE_REPO_ENTRIES_MAX = 1024;
 
-/** Matches WORKTREE_SUMMARY_BATCH_SIZE_LIMIT in desktop-shared. */
 export const CORE_WORKTREE_SUMMARY_BATCH_MAX = 500;
 export const CORE_WORKTREE_SUMMARY_HIGHLIGHTS_MAX = 256;
 export const CORE_WORKTREE_SUMMARY_REPOS_MAX = 256;
@@ -168,8 +165,6 @@ export const CoreWorktreeReadErrorSchema = CanopyErrorPayloadSchema.extend({
 });
 
 export const CORE_WORKTREE_EFFECTIVE_WORKTREES_MAX = 4096;
-// A trigger's actions or a script, unbounded in canopy.json: the transport's
-// message cap (CANOPY_MAX_MESSAGE_BYTES), so any value it can send fits.
 export const CORE_WORKTREE_EFFECTIVE_VALUE_MAX_BYTES = 512 * 1024 * 1024;
 const value = canopyJsonValueSchemaWithin(
   CORE_WORKTREE_EFFECTIVE_VALUE_MAX_BYTES,
@@ -212,11 +207,9 @@ export type CoreWorktreeEffectiveGetResult = z.output<
   typeof CoreWorktreeEffectiveGetResultSchema
 >;
 
-// Main, the only W5 writer, binds by its own read and asks again (CAN-9912).
 export const CORE_WORKTREE_EFFECTIVE_BINDING_PENDING =
   'core.worktree.effective.bindingPending';
 
-// CAN-9912: a Code workspace's readiness audit, as Electron main ran it.
 const text = z.string().max(65_536);
 export const CoreWorkspaceReadinessIssueSchema = z.strictObject({
   recovery: z
@@ -248,7 +241,6 @@ export type CoreWorkspaceReadinessIssue = z.output<
 export const CoreWorkspaceReadinessGetParamsSchema = z.strictObject({
   workspaceId: id,
   worktreeId: id.optional(),
-  /** Main's agent env selects a CLAUDE.md backend; only the fact crosses. */
   claudeCompatRequired: z.boolean(),
   bindOrganizationHooks: z.boolean(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
@@ -264,7 +256,6 @@ export type CoreWorkspaceReadinessGetResult = z.output<
   typeof CoreWorkspaceReadinessGetResultSchema
 >;
 
-/** At most this many slash commands come back for one worktree (CAN-8398). */
 export const CORE_WORKTREE_SLASH_COMMANDS_MAX = 4096;
 
 export const CoreWorktreeSlashCommandsListParamsSchema = z.strictObject({
@@ -276,11 +267,6 @@ export type CoreWorktreeSlashCommandsListParams = z.output<
   typeof CoreWorktreeSlashCommandsListParamsSchema
 >;
 
-/**
- * The slash commands a worktree's last provider discovery saved
- * (`editor:list-slash-commands`, CAN-8398). `discovered` is false when the
- * worktree has none saved; `providerType` is the provider discovery ran for.
- */
 export const CoreWorktreeSlashCommandsListResultSchema = z.strictObject({
   discovered: z.boolean(),
   providerType: z.string().min(1).max(64).optional(),
@@ -299,11 +285,6 @@ export type CoreWorktreeSlashCommandsListResult = z.output<
   typeof CoreWorktreeSlashCommandsListResultSchema
 >;
 
-/**
- * Daemon-served worktree read queries (CAN-9912). Kept in their own registry
- * so only the daemon composes handlers; desktop and web core dispatchers keep
- * their existing query maps unchanged.
- */
 export const CORE_WORKTREE_READ_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
@@ -399,12 +380,6 @@ export const CORE_WORKTREE_READ_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   },
 );
 
-/**
- * Connection-local cancel notifications (`{ requestId }`) for in-flight
- * `core.summary.regenerate` and `core.worktree.summary.refresh` calls
- * (CAN-9910), so an aborted caller stops pre-commit admission while keeping
- * its lease and connection alive.
- */
 export const CORE_SUMMARY_REGENERATE_CANCEL = 'core.summary.regenerate.cancel';
 export const CORE_WORKTREE_SUMMARY_REFRESH_CANCEL =
   'core.worktree.summary.refresh.cancel';
@@ -450,15 +425,6 @@ export type CoreWorktreeSummaryCancelResult = z.output<
   typeof CoreWorktreeSummaryCancelResultSchema
 >;
 
-/**
- * Worktree summary schedule controls on the core daemon (CAN-9910):
- * - `core.worktree.summary.refresh`: keyed manual full refresh without CAS,
- *   optionally re-checking a revocable paired-computer authorization at commit.
- * - `core.worktree.summary.schedule`: automatic incremental scheduling on the
- *   daemon's single schedule (preserving debounce and Ledger quiet cadence).
- * - `core.worktree.summary.cancel`: cancels queued and running summary work
- *   for a worktree during cleanup.
- */
 export const CORE_WORKTREE_SUMMARY_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.worktree.summary.refresh': defineCanopyInstruction({

@@ -12,17 +12,9 @@ import type {
   StoredPluginCatalog,
 } from './marketplace-service';
 
-/*
- * CAN-9911 T07: `core.catalog.source.delete` over the daemon's marketplace
- * removal. The handler's guard (built-in, curated, expected revision) runs
- * inside the marketplace lock before any provider effect, as Electron main's
- * mutation host runs it inside its serialized slot.
- */
-
 export interface CatalogSourceDeleteHostOptions {
   readonly lock: MarketplaceMutationLock;
   readonly listSources: () => Promise<CatalogSourceRecord[]>;
-  /** The committed plugins-cache document, for rows source.list leaves out. */
   readonly readCatalog: () => Promise<StoredPluginCatalog | null>;
   readonly remove: (request: {
     readonly id: string;
@@ -36,7 +28,6 @@ export const SOURCE_REMOVAL_FAILED = 'The marketplace could not be removed.';
 
 const MARKETPLACE_NOT_FOUND = /^Marketplace ".*" not found\.$/;
 
-/** The provider's message travels as the refusal's cause (D18), as main's. */
 function providerFailed(message: string): CatalogHostRefusedError {
   return new CatalogHostRefusedError(
     'source-provider-failed',
@@ -44,11 +35,6 @@ function providerFailed(message: string): CatalogHostRefusedError {
   );
 }
 
-/**
- * A stand-in for a row source.list leaves out. Its revision (NaN) equals no
- * expected revision, so the handler's guard proceeds only when the request
- * carries none.
- */
 function unverifiableRevision(sourceId: string): CatalogSourceRecord {
   return {
     sourceId,
@@ -64,7 +50,6 @@ function unverifiableRevision(sourceId: string): CatalogSourceRecord {
 export function createCatalogSourceDeleteHost(
   options: CatalogSourceDeleteHostOptions,
 ): CatalogSourceDeleteHost {
-  /** A cached row source.list leaves out (D15) is still removable by id. */
   const isUnlistedCachedRow = async (sourceId: string): Promise<boolean> => {
     const catalog = await options.readCatalog();
     const row = catalog?.marketplaces.find((entry) => entry.id === sourceId);
@@ -82,9 +67,6 @@ export function createCatalogSourceDeleteHost(
         if (verdict === 'absent') {
           if (!(await isUnlistedCachedRow(sourceId)))
             throw new CatalogHostRefusedError('source-not-found');
-          // An unlisted row projects no source revision, so a numeric
-          // expected revision can never be verified: only an unguarded
-          // (null) delete may proceed by id.
           if (guard(unverifiableRevision(sourceId)) !== 'proceed')
             throw new CatalogHostRefusedError('source-conflict');
         }

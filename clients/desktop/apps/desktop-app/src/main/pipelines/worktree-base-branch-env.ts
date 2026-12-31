@@ -56,9 +56,6 @@ export async function buildPipelineBaseBranchEnv(params: {
     return {};
   }
 
-  // Cowork workspaces have no git repos/branches: runs execute directory-
-  // scoped at the cowork root, so base-branch env (which shells out to git)
-  // must be a no-op. Covers both real cowork ids and the legacy sentinel.
   if (isCoworkWorkspace(params.projectId)) {
     return {};
   }

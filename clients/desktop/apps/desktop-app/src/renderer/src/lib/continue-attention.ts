@@ -15,7 +15,6 @@ import type {
 } from '@/stores/chat/types';
 import { getWorkspaceDisplayName } from './workspaceDisplayName';
 
-/** Whether the tab holds a plan waiting for the person's review. */
 function hasPlanReviewSurface(tab: ChatTab): boolean {
   return (
     tab.pendingPlanExit !== undefined ||
@@ -24,17 +23,11 @@ function hasPlanReviewSurface(tab: ChatTab): boolean {
   );
 }
 
-/** The chat store fields Home Continue attention is derived from. */
 export interface DesktopContinueAttentionChatState {
   readonly worktreeChats: Readonly<Record<string, WorktreeChatState>>;
   readonly unreadWorktreeKeys: ReadonlySet<string>;
   readonly pendingQuestions: Readonly<Record<string, PendingQuestion>>;
   readonly pendingApprovals: Readonly<Record<string, ApprovalRequestEvent>>;
-  /**
-   * Badge summaries of worktrees whose tabs have NOT hydrated. An entry is
-   * dropped the moment its worktree hydrates, so its presence is the explicit
-   * "not loaded yet" signal for that worktree.
-   */
   readonly persistedWorktreeBadges: Readonly<
     Record<string, WorktreeChatBadgesSummary>
   >;
@@ -42,9 +35,7 @@ export interface DesktopContinueAttentionChatState {
 
 export interface DesktopContinueAttentionContext {
   readonly projects: readonly SidebarItem[];
-  /** The selected navigation context's workspace filter. */
   readonly isInContext: (workspaceId: string) => boolean;
-  /** Visible worktree name: its label, else its branch display name. */
   readonly worktreeName: (worktree: {
     displayName: string;
     branchName: string;
@@ -63,11 +54,6 @@ function worktreeKey(projectId: string, worktreeId: string): string {
   return `${projectId}/${worktreeId}`;
 }
 
-/**
- * Worktrees Continue may point at: code workspaces in the selected context,
- * excluding hidden worktrees. Cowork projects and the synthetic plan-explore
- * scope are absent by construction.
- */
 function eligibleWorktrees(
   context: DesktopContinueAttentionContext,
 ): Map<string, EligibleWorktree> {
@@ -129,21 +115,6 @@ function findTab(
   return chats[key]?.tabs.find((tab) => tab.id === chatId);
 }
 
-/**
- * Home Continue attention for desktop (CAN-4958), reusing the sidebar
- * semantics:
- *
- * - question: unanswered, undismissed ask-user records on a live chat tab;
- * - tool approval: pending chat approvals (`surface: 'non-chat'` excluded);
- * - plan review: tabs with a plan review surface;
- * - unread: tabs flagged unread by a finished turn, not by a question. An idle
- *   tab needs a canonical completed accepted turn before saying "finished".
- *
- * Before a worktree hydrates, its persisted badge summary may report unread
- * chats; it yields one worktree-level row that opens the worktree, since a
- * badge proves neither which tab to open nor that a turn completed. The row
- * disappears atomically when hydration drops the badge entry.
- */
 export function selectDesktopContinueAttention(
   chat: DesktopContinueAttentionChatState,
   context: DesktopContinueAttentionContext,
@@ -229,7 +200,6 @@ export function selectDesktopContinueAttention(
   return rankContinueAttention(items);
 }
 
-/** Compare only attention inputs, never streamed message bodies or token times. */
 function sameAttentionTab(left: ChatTab, right: ChatTab): boolean {
   return (
     left.id === right.id &&
@@ -250,12 +220,6 @@ function sameAttentionTab(left: ChatTab, right: ChatTab): boolean {
   );
 }
 
-/**
- * A component-owned narrow selector. Token publications compare projected tab
- * fields but never rebuild/rank attention, look up labels, or serialize messages.
- * Context changes create a new selector; all eligibility and copy fields above
- * are compared explicitly, including resolution and hydration references.
- */
 export function createDesktopContinueAttentionSelector(
   context: DesktopContinueAttentionContext,
 ): (state: DesktopContinueAttentionChatState) => ContinueAttentionItem[] {

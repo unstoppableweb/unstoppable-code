@@ -25,7 +25,6 @@ import {
   type TranscriptRange,
 } from './transcripts-format';
 
-/** The Sessions filters an export copies. */
 export interface TranscriptExportFilters {
   readonly range: TranscriptRange;
   readonly memberUserId: string | null;
@@ -36,12 +35,9 @@ export interface TranscriptExportFilters {
 export interface ExportTranscriptsDialogProps {
   readonly organizationId: string;
   readonly filters: TranscriptExportFilters;
-  /** "All members" or the chosen member's name. */
   readonly memberLabel: string;
-  /** "All projects" or the chosen project's name. */
   readonly projectLabel: string;
   readonly onClose: () => void;
-  /** The export was queued. */
   readonly onStarted: () => void;
 }
 
@@ -81,9 +77,6 @@ function filterParams(
 function tooLargeCopy(estimate: OrgTranscriptExportEstimateResult): string {
   if (estimate.sessionCount > estimate.sessionLimit)
     return `This matches ${formatCount(estimate.sessionCount)} sessions. Exports hold up to ${formatCount(estimate.sessionLimit)}, so narrow the date range.`;
-  // Under the session cap but over how much transcript one export can read.
-  // That amount isn't a size people see anywhere, and the download estimate
-  // is far below the download cap here, so the copy names no size.
   return 'This is more than one export can process. Narrow the date range.';
 }
 
@@ -91,12 +84,6 @@ function newIdempotencyKey(): string {
   return globalThis.crypto.randomUUID();
 }
 
-/**
- * "Export transcripts": the Sessions filters as read-only rows, the
- * matching count from `exports.estimate` (read on open and again, debounced,
- * when an extra changes), the two opt-in extras, and Start export, which
- * stays off until the latest estimate returns and fits.
- */
 export function ExportTranscriptsDialog({
   organizationId,
   filters,
@@ -118,7 +105,6 @@ export function ExportTranscriptsDialog({
   const [startFailure, setStartFailure] = useState<SettingsFailure | null>(
     null,
   );
-  // One key per dialog: a retried Start replays the same request.
   const idempotencyKey = useRef(newIdempotencyKey());
   const firstEstimate = useRef(true);
 
@@ -163,7 +149,6 @@ export function ExportTranscriptsDialog({
 
   const toggle = (setter: (update: (value: boolean) => boolean) => void) => {
     return (): void => {
-      // Other extras are another request: give it its own key.
       idempotencyKey.current = newIdempotencyKey();
       setStartFailure(null);
       setter((value) => !value);

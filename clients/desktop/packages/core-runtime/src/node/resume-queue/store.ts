@@ -20,16 +20,6 @@ import {
   worktreeSavedReferences,
 } from '../w5/worktree-storage-keys';
 
-/*
- * The durable resume queue store (CAN-9909, CAN-4708, CAN-9908), moved from
- * Electron main's services/resume-queue-storage.ts. Core-daemon composes it
- * over its data root and is the single writer of `<data>/resume-queue.json`
- * (`resume_queue`) on macOS, Linux and Windows. Every write checks its
- * storage row as the daemon first, so a host whose compiled rows do not name
- * the daemon refuses with nothing written. Corrupt or unsupported state is
- * never discarded.
- */
-
 export const RESUME_QUEUE_FILE = 'resume-queue.json';
 const MAX_RESUME_QUEUE_ENTRIES = 2000;
 
@@ -120,11 +110,8 @@ export class ResumeQueueFullError extends Error {
 
 export interface ResumeQueueStoreOptions {
   readonly dataRoot: string;
-  /** Decides a row scoped by platform, and Windows rename retries. */
   readonly platform: StorageHostPlatform;
-  /** Tests only: the compiled storage rows otherwise. */
   readonly rows?: readonly StorageOwnershipRow[];
-  /** Tests only: wall clock for newly enqueued entries. */
   readonly now?: () => number;
 }
 
@@ -399,7 +386,6 @@ function parseSnapshot(value: unknown): StoredResumeQueueSnapshot {
   };
 }
 
-/** One serialized lane: a failed step never stops the next one. */
 function lane(): <T>(operation: () => Promise<T>) => Promise<T> {
   let tail: Promise<unknown> = Promise.resolve();
   return <T>(operation: () => Promise<T>): Promise<T> => {
@@ -409,10 +395,6 @@ function lane(): <T>(operation: () => Promise<T>) => Promise<T> {
   };
 }
 
-/**
- * One daemon writer, atomic 0600 publication, file sync and (off Windows)
- * directory sync. Never discards corrupt or unsupported state.
- */
 export function createResumeQueueStore(
   options: ResumeQueueStoreOptions,
 ): ResumeQueueStore {
@@ -468,8 +450,6 @@ export function createResumeQueueStore(
           );
         }
       }
-      // Windows does not support opening directories through this API.
-      // The synced file and atomic rename still protect against crashes.
       if (options.platform !== 'win32') {
         const directory = await open(dirname(file), 'r');
         try {

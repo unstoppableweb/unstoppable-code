@@ -1,16 +1,7 @@
 import type { PipelineRunTarget } from '@canopy/execution-engine/types/pipeline';
 
-/**
- * Pure read/build helpers for a `builtin/run-pipeline` step `target`. The
- * structured step editor edits the flattened {@link StepTargetFormState}, and
- * these functions translate to/from the snake_case {@link PipelineRunTarget}
- * stored on the step. Keeping them pure (and out of the component file) lets
- * them round-trip in tests and keeps fast-refresh happy.
- */
-
 export type StepTargetScope = 'inherit' | 'global' | 'directory' | 'worktree';
 
-/** Flattened, editable representation of a {@link PipelineRunTarget}. */
 export interface StepTargetFormState {
   scope: StepTargetScope;
   path: string;
@@ -18,7 +9,6 @@ export interface StepTargetFormState {
   worktreeId: string;
 }
 
-/** Each scope, as the step editors label it. */
 export const TARGET_SCOPE_OPTIONS: readonly {
   readonly value: StepTargetScope;
   readonly label: string;
@@ -42,10 +32,6 @@ export const EMPTY_TARGET_FORM: StepTargetFormState = {
   worktreeId: '',
 };
 
-/**
- * Read a `target` into editable form fields. A missing target reads as
- * `inherit` (the documented default for a `run-pipeline` step).
- */
 export function readStepTargetForm(
   target: PipelineRunTarget | undefined,
 ): StepTargetFormState {
@@ -74,12 +60,6 @@ export function readStepTargetForm(
   }
 }
 
-/**
- * Build a snake_case {@link PipelineRunTarget} from the editor's form state.
- * Empty optional fields are omitted (never emitted as empty strings), and
- * camelCase keys are never produced — the structured editor emits snake_case
- * only.
- */
 export function buildStepTargetFromForm(
   form: StepTargetFormState,
 ): PipelineRunTarget {
@@ -101,10 +81,6 @@ export function buildStepTargetFromForm(
   }
 }
 
-/**
- * The step with `target` set to where it runs, every other field kept: the
- * one write the Designer's Setup makes for it.
- */
 export function withStepTarget<T extends { target?: PipelineRunTarget }>(
   step: T,
   target: PipelineRunTarget,

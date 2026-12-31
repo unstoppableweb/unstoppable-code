@@ -38,6 +38,7 @@ import {
   type SetupAppAdvisorWatchersInput,
   type SetupAppAdvisorWatchersResult,
 } from '@canopy/desktop-shared/types';
+import type { BotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { getAppAdvisorWatcherService } from '../app-advisor/watchers';
 import type { CanopyInjectedToolRuntime } from '../canopy-tools/core';
@@ -85,21 +86,12 @@ export function worktreeWatcherDestination(
   };
 }
 
-/**
- * The watcher runtime's declaration (CAN-10162 C4), copied to every row it
- * arms; a runtime without a watcher scope arms none.
- */
 export function worktreeWatcherChatTurn(
   runtime: Pick<CanopyInjectedToolRuntime, 'worktreeWatcherRuntime'>,
 ): boolean {
   return runtime.worktreeWatcherRuntime?.chatTurn === true;
 }
 
-/**
- * Chat-perspective usage guidance for the triggers whose shared-catalog
- * guidance is written for the App Advisor toolset. Returns `undefined` to
- * keep the shared guidance (github rows).
- */
 function chatScopedWatcherGuidance(
   trigger: string,
   coworkScope: boolean,
@@ -137,7 +129,6 @@ function chatScopedWatcherGuidance(
   }
 }
 
-/** Target and watcher-entry field lists advertised to chats, keyed by trigger. */
 function chatScopedWatcherFields(trigger: string):
   | {
       requiredFields: string[];
@@ -250,10 +241,6 @@ function isBotWatcherTrigger(trigger: string): boolean {
   );
 }
 
-/**
- * Triggers a chat offers: Cowork workspaces have no hooks, and bot watchers
- * follow the calling chat's bot access, read on every call.
- */
 function offersWatcherTrigger(
   trigger: string,
   options: { includeHookTrigger: boolean; botsEnabled: boolean },
@@ -264,7 +251,6 @@ function offersWatcherTrigger(
   );
 }
 
-/** One search per offered trigger, so the limit only ranks offered ones. */
 function worktreeWatcherSearchInputs(
   input: SearchAppAdvisorWatchersInput,
   options: { includeHookTrigger: boolean; botsEnabled: boolean },
@@ -311,7 +297,6 @@ function mergeWorktreeWatcherSearchResults(
   };
 }
 
-/** The calling chat, or its delegate, as the chat watcher recipient. */
 function trustedChatWatcherRecipient(
   destination: AppAdvisorWatcherDestination,
 ): TrustedChatWatcherRecipient {
@@ -330,11 +315,9 @@ function isChatWatcherTrigger(trigger: string): boolean {
   );
 }
 
-/** Whether the calling chat's project may reach bots, read on every call. */
 async function botAccessAllowed(
   destination: AppAdvisorWatcherDestination,
 ): Promise<boolean> {
-  // Deferred: the bot service imports the watcher and sidebar modules.
   const { isBotAccessAllowed } = await import('../project-discovery/bots');
   return isBotAccessAllowed({
     kind: 'project_agent',
@@ -358,23 +341,18 @@ async function searchWatchers(
   return listWatchersThroughCore(destination, input, call.signal);
 }
 
-/** SearchWatchers for one recipient, behind `core.initiatedWork.watcher.list` (CAN-5994). */
 export async function searchWatchersFor(
   input: SearchWatchersInput,
   destination: AppAdvisorWatcherDestination,
 ): Promise<AgentActionToolResult> {
-  // Defer the scheduler-backed service until watcher discovery is requested.
   const { getAppAdvisorWatcherService } =
     await import('../app-advisor/watchers');
   const service = getAppAdvisorWatcherService();
-  // Cowork workspaces have no hooks; every other watcher trigger is offered.
   const coworkScope = isCoworkWorkspace(destination.projectId);
   const offered = {
     includeHookTrigger: !coworkScope,
     botsEnabled: await botAccessAllowed(destination),
   };
-  // An exact trigger the call does not offer lists no catalog rows, but the
-  // active watchers are still read once.
   const searchInputs = worktreeWatcherSearchInputs(input, offered);
   if (searchInputs.length === 0)
     searchInputs.push({ ...input, trigger: undefined });
@@ -386,7 +364,6 @@ export async function searchWatchersFor(
           includeActive: index === 0 ? searchInput.includeActive : false,
         },
         destination,
-        // A legacy chat trigger is listed only when it is asked for exactly.
         {
           includeLegacyChatTriggers:
             searchInput.trigger !== undefined &&
@@ -395,7 +372,6 @@ export async function searchWatchersFor(
       ),
     ),
   );
-  // Filter before ranking and the limit, including for an exact trigger.
   const result = mergeWorktreeWatcherSearchResults(
     input,
     scopedResults.map((scoped) => ({
@@ -408,7 +384,6 @@ export async function searchWatchersFor(
     })),
   );
   const includeActive = input.includeActive !== false;
-  // Chat watchers come only from the redacted canonical projection.
   const chatWatchers = includeActive
     ? await service
         .projectCanonicalChatWatchers(trustedChatWatcherRecipient(destination))
@@ -466,20 +441,12 @@ function automationWatcherNotFoundMessage(automationId: string): string {
   return `Watcher target schedule "${automationId}" was not found. Discover schedule ids with the automation.list or automation.get actions.`;
 }
 
-/**
- * Why the calling chat may not watch this automation, if it may not: an App
- * Advisor prompt follows the project's App Advisor access, and any other
- * automation must target a project with the caller's saved owner. A hidden
- * automation reads as not found. Delegates carry their root caller.
- */
 export async function automationWatcherRefusal(
   rawAutomationId: string,
   destination: AppAdvisorWatcherDestination,
 ): Promise<{ code?: string; message: string } | undefined> {
   if (isBotProjectId(destination.projectId)) return undefined;
-  // Check the same trimmed id the watcher service resolves.
   const automationId = rawAutomationId.trim();
-  // Deferred: the automation and owner services load on first use.
   const [{ getAutomationsService }, access, owners] = await Promise.all([
     import('../automations/service'),
     import('../lib/app-advisor-project-agent-access'),
@@ -543,10 +510,6 @@ async function setupWatchers(
   );
 }
 
-/**
- * The discovery caller of the chat that receives the watchers. The core
- * watcher route passes only the recipient, so its scope names the caller.
- */
 function watcherRecipientCaller(
   destination: AppAdvisorWatcherDestination,
 ): ProjectDiscoveryCaller {
@@ -560,18 +523,31 @@ function watcherRecipientCaller(
       };
 }
 
-/** SetupWatchers for one recipient, behind `core.initiatedWork.watcher.create` (CAN-5994). */
+const armedBy = ({
+  chatTurn,
+  startedByBots,
+}: {
+  readonly chatTurn: boolean;
+  readonly startedByBots?: BotModeOrigins;
+}): { chatTurn: boolean; startedByBots?: BotModeOrigins } => ({
+  chatTurn,
+  ...(startedByBots && { startedByBots }),
+});
+
 export async function setupWatchersFor(
   input: SetupWatchersInput<HookTriggerName>,
   destination: AppAdvisorWatcherDestination,
-  call: { toolUseId?: string; signal?: AbortSignal; chatTurn: boolean },
+  call: {
+    toolUseId?: string;
+    signal?: AbortSignal;
+    chatTurn: boolean;
+    startedByBots?: BotModeOrigins;
+  },
 ): Promise<AgentActionToolResult> {
   const watchers: CanonicalChatWatcherSetupInput['watchers'] = [];
   const caller = watcherRecipientCaller(destination);
   for (const [watcherIndex, watcher] of Array.from(input.watchers.entries())) {
     if (isCanonicalSetupWatcherEntry(watcher)) {
-      // Canonical entries pass through; the service resolves and authorizes.
-      // A code task named by its worktree name or UUID becomes its row ID.
       if (watcher.trigger === 'project_task_chat_completion') {
         const taskId = await canonicalProjectTaskId(
           watcher.target.projectId,
@@ -638,7 +614,6 @@ export async function setupWatchersFor(
       continue;
     }
     if (trigger === 'automation_run') {
-      // Check and arm the same trimmed id the watcher service resolves.
       const automationId =
         'automationId' in target ? target.automationId.trim() : '';
       if (!automationId) {
@@ -647,7 +622,6 @@ export async function setupWatchersFor(
         ]);
       }
       const refusal = await automationWatcherRefusal(automationId, destination);
-      // A hidden automation reads exactly like a setup that found none.
       if (refusal)
         return setupResultText(
           {
@@ -746,9 +720,6 @@ export async function setupWatchersFor(
       });
       continue;
     }
-    // worktree_pipeline_completion: the target must be pipeline-shaped — a
-    // chat/hook/automation-shaped target defaulting here would silently
-    // become an unfiltered whole-worktree pipeline watcher.
     if ('triggerName' in target || 'automationId' in target) {
       return invalidAgentActionArguments('SetupWatchers');
     }
@@ -778,7 +749,6 @@ export async function setupWatchersFor(
       },
     });
   }
-  // Defer the scheduler-backed service until watcher registration is requested.
   const { getAppAdvisorWatcherService } =
     await import('../app-advisor/watchers');
   const service = getAppAdvisorWatcherService();
@@ -791,21 +761,20 @@ export async function setupWatchersFor(
         ...trustedChatWatcherRecipient(destination),
         watchers,
         ...(call.toolUseId ? { createdByToolUseId: call.toolUseId } : {}),
-        chatTurn: call.chatTurn,
+        ...armedBy(call),
       })
     : await service.setup(
         { watchers: watchers.filter(isTargetWatcher) },
         destination,
         {
           toolUseId: call.toolUseId,
-          armedByAgentTurn: { chatTurn: call.chatTurn },
+          armedByAgentTurn: armedBy(call),
           ...(call.signal ? { signal: call.signal } : {}),
         },
       );
   return setupResultText(result, watchers.length);
 }
 
-/** A setup result as the tool returns it, with its per-entry results. */
 function setupResultText(
   result: SetupAppAdvisorWatchersResult | CanonicalChatWatcherSetupResult,
   count: number,
@@ -829,22 +798,15 @@ function isTargetWatcher(
   return 'kind' in watcher.target;
 }
 
-/**
- * The shared per-entry watcher results beside the service result: the service
- * creates all watchers of a call or none, so a rejection marks its entry
- * `invalid_target` and every other entry as not created.
- */
 function perEntrySetupResults(
   result: SetupAppAdvisorWatchersResult | CanonicalChatWatcherSetupResult,
   count: number,
 ): AgentJson[] {
   if (result.ok) {
-    return result.results.map(
-      (entry): AgentJson => ({
-        ok: true,
-        result: { watcherId: entry.watcher.id, status: entry.status },
-      }),
-    );
+    return result.results.map((entry): AgentJson => ({
+      ok: true,
+      result: { watcherId: entry.watcher.id, status: entry.status },
+    }));
   }
   const rejectedIndex =
     'rejectedIndex' in result ? result.rejectedIndex : undefined;
@@ -885,13 +847,10 @@ async function deleteWatchers(
   });
 }
 
-/** DeleteWatchers for one recipient, behind `core.initiatedWork.watcher.delete` (CAN-5994). */
 export async function deleteWatchersFor(
   input: DeleteWatchersInput,
   destination: AppAdvisorWatcherDestination,
 ): Promise<AgentActionToolResult> {
-  // Keep the main-only watcher service lazy so unrelated injected tools do not
-  // initialize observer state; the static path remains packageable by Electron.
   const { getAppAdvisorWatcherService } =
     await import('../app-advisor/watchers');
   const result = await getAppAdvisorWatcherService().deleteAgentWatchers(
@@ -901,7 +860,6 @@ export async function deleteWatchersFor(
   return { text: JSON.stringify(result) };
 }
 
-/** Watcher tools over the main-process watcher service. */
 export const desktopWatcherPort: AgentActionWatcherPort<
   CanopyInjectedToolRuntime,
   HookTriggerName
@@ -915,7 +873,6 @@ export const desktopWatcherPort: AgentActionWatcherPort<
 async function watcherService(): Promise<
   ReturnType<typeof getAppAdvisorWatcherService>
 > {
-  // Defer the scheduler-backed service until a watcher is requested.
   const watchers = await import('../app-advisor/watchers');
   return watchers.getAppAdvisorWatcherService();
 }
@@ -933,10 +890,6 @@ function requireDestination(
   return destination;
 }
 
-/**
- * Chat-completion watchers the environment actions arm inline. A Cowork
- * target is a Cowork chat; any other target is a worktree chat.
- */
 export const desktopChatWatcherPort: AgentChatWatcherPort<CanopyInjectedToolRuntime> =
   {
     armChatCompletion: async (input, call): Promise<AgentArmedChatWatcher> => {
@@ -946,8 +899,6 @@ export const desktopChatWatcherPort: AgentChatWatcherPort<CanopyInjectedToolRunt
       const turnUserMessageId = forWrite
         ? agentWriteMessageId(forWrite.idempotencyKey)
         : null;
-      // A watcher bound to a write whose turn already finished fires for that
-      // turn now instead of waiting for a later one.
       const resolveBound = async (
         armed: AgentArmedChatWatcher,
       ): Promise<AgentArmedChatWatcher> => {
@@ -960,7 +911,6 @@ export const desktopChatWatcherPort: AgentChatWatcherPort<CanopyInjectedToolRunt
         }
         return armed;
       };
-      // A retried write reuses the watcher its key armed, also after it fired.
       const armed = await service.findWatcherCreatedBy(
         input.idempotencyKey,
         destination,
@@ -1055,7 +1005,6 @@ export const desktopChatWatcherPort: AgentChatWatcherPort<CanopyInjectedToolRunt
     },
   };
 
-/** WatchCommand and ScheduleWakeup for one recipient, behind `core.initiatedWork.watcher.create` (CAN-5994). */
 export async function createLocalWatcherFor(
   target: LocalWatcherTarget,
   destination: AppAdvisorWatcherDestination,
@@ -1064,18 +1013,17 @@ export async function createLocalWatcherFor(
     followUpInstruction?: string;
     signal?: AbortSignal;
     chatTurn: boolean;
+    startedByBots?: BotModeOrigins;
   },
 ): Promise<AgentActionToolResult> {
   try {
-    // Defer the scheduler-backed service because most injected tool calls do
-    // not need its persistence and process-lifecycle initialization graph.
     const service = await watcherService();
     const watcher = call.signal
       ? await service.createLocalWatcher(
           target,
           destination,
           call.toolUseId,
-          { chatTurn: call.chatTurn },
+          armedBy(call),
           call.followUpInstruction,
           undefined,
           { signal: call.signal },
@@ -1084,7 +1032,7 @@ export async function createLocalWatcherFor(
           target,
           destination,
           call.toolUseId,
-          { chatTurn: call.chatTurn },
+          armedBy(call),
           call.followUpInstruction,
         );
     return {
@@ -1104,7 +1052,6 @@ export async function createLocalWatcherFor(
   }
 }
 
-/** WatchGitHubItems for one recipient, behind `core.initiatedWork.watcher.create` (CAN-5994). */
 export async function watchGitHubItemsFor(
   input: WatchGitHubItemsInput,
   destination: AppAdvisorWatcherDestination,
@@ -1113,6 +1060,7 @@ export async function watchGitHubItemsFor(
     signal?: AbortSignal;
     repositoryCwd?: string;
     chatTurn: boolean;
+    startedByBots?: BotModeOrigins;
   },
 ): Promise<
   AgentActionToolResult & { failure?: { code: string; message: string } }
@@ -1125,7 +1073,7 @@ export async function watchGitHubItemsFor(
   const result = await (
     await watcherService()
   ).watchGitHubItems(input, destination, {
-    chatTurn: call.chatTurn,
+    ...armedBy(call),
     toolUseId: call.toolUseId,
     ...(call.signal ? { signal: call.signal } : {}),
     repositoryCandidates,

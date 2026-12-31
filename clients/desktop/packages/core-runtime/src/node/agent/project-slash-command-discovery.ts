@@ -168,15 +168,9 @@ function commandFromMarkdown(
   content: string,
   fallbackName: string,
 ): CoreWorkspaceHomeEnvironmentSlashCommand | null {
-  // This path runs automatically against repository-controlled files. Parse
-  // only the scalar fields we consume so YAML aliases, merge keys, and nested
-  // collections can never expand into an unbounded synchronous object graph.
   const frontmatter = parseCommandFrontmatter(content);
   if (frontmatter?.['user-invocable'] === false) return null;
 
-  // Claude resolves both project skills and legacy commands by their path.
-  // A skill frontmatter `name` is presentation metadata, but this transport
-  // has only the invocation name, so retain the canonical directory key.
   const name = fallbackName;
   if (!name || name.length > MAX_NAME_LENGTH) return null;
 
@@ -193,8 +187,6 @@ function commandFromMarkdown(
 }
 
 function descriptionFromContent(content: string): string {
-  // Claude derives a short label from the first prompt line when description
-  // metadata is absent. Read the text only, without evaluating prompt content.
   const body = content.replace(FRONTMATTER_RE, '').trimStart();
   const lines = body.split(/\r?\n/);
   if (lines[0]?.trim() === '---') {
@@ -312,11 +304,6 @@ async function discoverProjectCommands(
   return commands;
 }
 
-/**
- * Read only repository slash-command metadata and invocable source locations.
- * Repository settings, hooks, plugins, helpers, and environment values are
- * deliberately never parsed.
- */
 export async function discoverProjectSlashCommands(
   cwd: string,
   signal?: AbortSignal,

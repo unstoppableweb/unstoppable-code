@@ -1,4 +1,7 @@
+import { localSendOwner, ownsLocalSend } from '../local-send-owner';
 import { getActiveStaleSessionContext } from '../context';
+import { undeliveredMessage } from '../stale-session-message';
+import { newFreshSessionChoice } from '../fresh-session-choice';
 import { type ChatTab } from '../types';
 import {
   createEmptyTab,
@@ -19,15 +22,6 @@ import type { ChatState, ChatStaleSessionSlice } from '../state';
 import { chatBackendFor } from '../backend';
 import { HandoffModelUnavailableError } from '@/lib/handoff-model-repair';
 
-/**
- * The replacement tab runs a NEW provider session, so the source chat's
- * running usage total does not carry. The meter must, though: `createEmptyTab`
- * leaves `usage` undefined, which renders a dead 0% ring whose popover never
- * opens until the first turn lands (CAN-2799). Seed zeroed counters sized to
- * the model the replacement keeps, resolved against the REPLACEMENT's own
- * billing state: it does not inherit the source's routing, so the source's
- * route could name a window the replacement session never executes under.
- */
 function seededReplacementUsage(
   replacement: ChatTab,
 ): Pick<ChatTab, 'usage'> | Record<string, never> {
@@ -49,6 +43,7 @@ export const createStaleSessionSlice: StateCreator<
     if (!context) return;
 
     const { sel, key, sourceTab, staleSession } = context;
+    const localAccountEpoch = localSendOwner(sel.projectId);
 
     const movedQueuedMessages = [...sourceTab.queuedMessages];
     const replacementBase: ChatTab = {
@@ -93,9 +88,6 @@ export const createStaleSessionSlice: StateCreator<
       providerType: resolveDiscoveryProviderType(replacementTab),
     });
 
-    // Tolerate absent stale-session data (read-only restored archives) and
-    // already-cleared dropped-message fields: with nothing dropped there is
-    // nothing to re-send — never auto-send on behalf of a read-only tab.
     if (staleSession === null || staleSession.droppedMessageText.length === 0) {
       return;
     }
@@ -109,6 +101,7 @@ export const createStaleSessionSlice: StateCreator<
         chatId: replacementTab.id,
       },
       staleSession.droppedInputMode,
+      { localAccountEpoch },
     );
   },
 
@@ -117,10 +110,8 @@ export const createStaleSessionSlice: StateCreator<
     if (!context) return;
 
     const { sel, key, sourceTab, staleSession } = context;
+    const localAccountEpoch = localSendOwner(sel.projectId);
 
-    // Exclude the undelivered user turn — it's sent explicitly below, not
-    // prior context. Without stale-session data (read-only restored archive)
-    // no turn was dropped, so the full transcript is the context.
     const historyMessages =
       staleSession !== null
         ? sourceTab.messages.slice(0, -1)
@@ -136,6 +127,7 @@ export const createStaleSessionSlice: StateCreator<
         ? { useDefaultModel: true as const }
         : {}),
     });
+    if (!ownsLocalSend(localAccountEpoch)) return;
     if (response.modelUnavailable) {
       throw new HandoffModelUnavailableError(
         response.modelUnavailable,
@@ -151,10 +143,9 @@ export const createStaleSessionSlice: StateCreator<
     const currentSourceTab = currentWc?.tabs.find(
       (tab) => tab.id === sourceTab.id,
     );
-    // Tolerate a stale-session record cleared while the summary generated
-    // (or absent entirely for read-only restored archives) — the dropped
-    // message is simply empty in that case.
-    const currentStaleSession = currentSourceTab?.staleSessionDetected ?? null;
+    const currentStaleSession = currentSourceTab
+      ? undeliveredMessage(currentSourceTab)
+      : null;
     if (
       !currentSourceTab ||
       (currentStaleSession === null && currentSourceTab.readOnly !== true)
@@ -223,7 +214,7 @@ ${summary}
         chatId: replacementTab.id,
       },
       currentStaleSession?.droppedInputMode,
-      send,
+      { ...send, localAccountEpoch },
     );
   },
 
@@ -254,6 +245,7 @@ ${summary}
               staleSessionDetected: undefined,
               staleSessionResumeId: undefined,
               sdkSessionId: undefined,
+              startFreshSessionOnNextSend: newFreshSessionChoice(),
               claudeForkSessionOnNextSend: undefined,
               lastTurnWasResumeAttempt: undefined,
             }

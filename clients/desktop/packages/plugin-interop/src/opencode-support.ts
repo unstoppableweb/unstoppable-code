@@ -1,6 +1,5 @@
 import type { PluginHookMember } from './types';
 
-/** Bounded matchers: exact tool names, alternatives, and prefix wildcards. */
 export function supportedOpenCodeHookMatcher(value: string): boolean {
   return (
     value.length <= 256 &&

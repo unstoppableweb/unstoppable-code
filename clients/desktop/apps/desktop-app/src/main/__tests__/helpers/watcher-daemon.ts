@@ -13,6 +13,7 @@ import {
   type WatcherBotFenceCheckResult,
   type WatcherScheduler,
 } from '@canopy/core-runtime/node/initiated-work/watcher-store';
+import { withWatcherRowChanges } from '@canopy/core-runtime/node/initiated-work/watcher-row-changes';
 import { isBotLive } from '@canopy/protocol/bot-liveness';
 import { APP_ADVISOR_BOT_ID, isBotId } from '@canopy/protocol/chat-targets';
 import {
@@ -135,8 +136,6 @@ function defaultControlHandler(): StoreRoute.WatcherControlOwnerHandler {
 }
 
 function dispatcher(): CanopyDispatcher {
-  // Resolved per call through the test registry, so a suite's own path mock
-  // still decides the data root without eagerly loading Electron-coupled code.
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { getDataDir } = require('../../lib/paths') as typeof PathsModule;
   const root = getDataDir();
@@ -165,7 +164,6 @@ function dispatcher(): CanopyDispatcher {
                 fence.primary !== undefined,
             );
             if (!needsGateOrRegistry) return { status: 'ok' };
-            // Resolved per call so a suite's own gate/registry mocks apply.
             const { isBotsExperimentEnabled } =
               // eslint-disable-next-line @typescript-eslint/no-require-imports
               require('../../bots/gate') as typeof BotsGateModule;
@@ -354,6 +352,7 @@ export const commitWatcherStore: typeof StoreRoute.commitWatcherStore = async (
   params,
   beforeSend,
   signal,
+  stored,
 ) => {
   if (signal?.aborted) {
     throw signal.reason ?? new DOMException('Aborted', 'AbortError');
@@ -362,7 +361,7 @@ export const commitWatcherStore: typeof StoreRoute.commitWatcherStore = async (
   return WatcherStoreCommitResultSchema.parse(
     await dispatcher().instruction(
       'core.initiatedWork.watcher.store.commit',
-      params,
+      stored ? withWatcherRowChanges(params, stored) : params,
       { caller, ...(signal ? { signal } : {}) },
     ),
   );
@@ -454,7 +453,7 @@ export const acknowledgeWatcherMessageDeliveryInDaemon: typeof StoreRoute.acknow
     );
 
 export const commitCanonicalWatcherStore: typeof StoreRoute.commitCanonicalWatcherStore =
-  async (params, beforeSend, signal) => {
+  async (params, beforeSend, signal, stored) => {
     if (signal?.aborted) {
       throw signal.reason ?? new DOMException('Aborted', 'AbortError');
     }
@@ -462,7 +461,7 @@ export const commitCanonicalWatcherStore: typeof StoreRoute.commitCanonicalWatch
     return WatcherStoreCommitResultSchema.parse(
       await dispatcher().instruction(
         'core.initiatedWork.watcher.store.commit',
-        params,
+        stored ? withWatcherRowChanges(params, stored) : params,
         { caller, ...(signal ? { signal } : {}) },
       ),
     );

@@ -40,8 +40,6 @@ export const MAX_FEEDBACK_MANIFEST_BYTES = 1024 * 1024;
 const MAX_COLLECTION_PATHS = 5000;
 
 export class FeedbackArchiveSizeLimitError extends Error {
-  // Not `kind`: toAppError reads an error with a `kind` key as a malformed
-  // AppError and drops this name and message (CAN-9083).
   constructor(readonly limit: 'contents' | 'archive' | 'entries') {
     super(
       limit === 'entries'
@@ -80,7 +78,6 @@ interface SkippedFile {
   reason: SkippedReason;
 }
 
-/** A file the bundle copied with some of its content withheld (CAN-7623). */
 interface WithheldContent extends WithheldSummary {
   path: string;
 }
@@ -155,7 +152,6 @@ export interface FeedbackManifest {
     traversalPaths: number;
     cutoffPath: string;
   };
-  /** Counts and reasons only, never the withheld text. */
   withheldContent?: WithheldContent[];
 }
 
@@ -165,11 +161,8 @@ export interface AddFileOptions {
   allowTranscript?: boolean;
   omitForSize?: boolean;
   excludedZipPathPrefixes?: readonly string[];
-  /** Files left out to fit a size budget, recorded as too large. */
   overBudgetZipPaths?: ReadonlySet<string>;
-  /** Withhold credential-shaped units as the file is written (CAN-7620). */
   scrub?: FeedbackScrubMode;
-  /** Extra scrub rules, such as account path segments (CAN-6895). */
   scrubOptions?: FeedbackScrubOptions;
 }
 
@@ -182,7 +175,14 @@ type StaticFeedbackManifest = Omit<
   FeedbackManifest,
   'includedFiles' | 'skippedFiles' | 'inventorySummary' | 'collectionLimits'
 >;
+interface HistoryFile {
+  kind: 'history';
+  size: number;
+  load: (signal: AbortSignal) => Promise<Buffer | SkippedReason>;
+}
+
 type BundleEntry =
+  | (HistoryFile & { path: string; omitForSize: boolean })
   | {
       kind: 'buffer';
       path: string;
@@ -202,6 +202,12 @@ type BundleEntry =
       scrubOptions?: FeedbackScrubOptions;
     };
 
+function entryBytes(entry: BundleEntry): number {
+  if (entry.kind === 'history') return entry.size;
+  if (entry.kind === 'file') return entry.stats.size;
+  return entry.stats?.size ?? entry.bytes.length;
+}
+
 export class FeedbackBundleBuilder {
   private sourceBytes = 0;
   private retainedBytes = 0;
@@ -210,8 +216,6 @@ export class FeedbackBundleBuilder {
     private readonly reduceChatDetails = false,
   ) {}
 
-  // The reduced retry trims chat evidence after collection, so only other
-  // sources are capped at admission there, as with assertReservationLimit.
   private reserveBytes(size: number, omitForSize: boolean): void {
     if (
       this.bounded &&
@@ -258,17 +262,11 @@ export class FeedbackBundleBuilder {
     return Array.from(this.included).sort();
   }
 
-  /** Each admitted file's size, as reserved at its admission. */
   includedFileSizes(): Map<string, number> {
     const sizes = new Map<string, number>();
     for (const entry of this.entries)
       if (this.included.has(entry.path))
-        sizes.set(
-          entry.path,
-          entry.kind === 'file'
-            ? entry.stats.size
-            : (entry.stats?.size ?? entry.bytes.length),
-        );
+        sizes.set(entry.path, entryBytes(entry));
     return sizes;
   }
 
@@ -276,9 +274,48 @@ export class FeedbackBundleBuilder {
     return [...this.skipped];
   }
 
-  /** Records what a file's scrub withheld, for the manifest. */
   recordWithheld(path: string, summary: WithheldSummary): void {
     this.withheld.push({ path, ...summary });
+  }
+
+  async addHistoryEvidence(
+    zipPath: string,
+    omitForSize: boolean,
+    inspect: () => Promise<
+      | HistoryFile
+      | { kind: 'directory' }
+      | { kind: 'skip'; reason: SkippedReason }
+    >,
+  ): Promise<void> {
+    this.assertCollecting();
+    if (omitForSize && this.hasReachedCollectionLimit()) return;
+    const path = normalizeZipPath(zipPath);
+    if (path === null) return this.recordSkipped(zipPath, 'out-of-root');
+    if (!this.reservePath(path, omitForSize)) return;
+    if (
+      !isAllowedZipPath(path, { sourceRoot: '', allowChatContent: omitForSize })
+    ) {
+      this.releasePath(path);
+      return this.recordSkipped(path, 'policy-excluded');
+    }
+    this.assertReservationLimit();
+    const entry = await inspect();
+    if (entry.kind === 'directory') return;
+    if (entry.kind === 'skip' || entry.size > MAX_FILE_BYTES) {
+      this.releasePath(path);
+      return this.recordSkipped(
+        path,
+        entry.kind === 'skip' ? entry.reason : 'too-large',
+      );
+    }
+    try {
+      this.reserveBytes(entry.size, omitForSize);
+    } catch (error) {
+      this.releasePath(path);
+      throw error;
+    }
+    this.entries.push({ ...entry, path, omitForSize });
+    this.included.add(path);
   }
 
   async addFileIfSafe(
@@ -340,7 +377,6 @@ export class FeedbackBundleBuilder {
     try {
       this.reserveBytes(fileStat.size, options.omitForSize === true);
     } catch (error) {
-      // A caller may skip this file and continue; a rejected path never counts.
       this.releasePath(normalizedZipPath);
       throw error;
     }
@@ -373,7 +409,6 @@ export class FeedbackBundleBuilder {
     this.included.add(normalizedZipPath);
   }
 
-  /** `scrub` applies to every file under the directory. */
   async addDirectoryIfSafe(
     sourceDir: string,
     zipDir: string,
@@ -435,16 +470,12 @@ export class FeedbackBundleBuilder {
       return;
     }
 
-    // Preserve baseline sibling parallelism: an initial limit can reject before
-    // already-started metadata reads settle. The retry has its own builder.
     await Promise.all(
       entries.map(async (entry): Promise<void> => {
         if (options.omitForSize && this.hasReachedCollectionLimit()) return;
         const childSource = join(sourceDir, entry.name);
         const rawChildZipPath = posix.join(normalizedZipDir, entry.name);
         const childZipPath = normalizeZipPath(rawChildZipPath);
-        // ZIP writers interpret backslashes as separators, unlike POSIX fs.
-        // Record the raw name: the normalized one can match an included file.
         if (childZipPath === null || entry.name.includes('\\')) {
           if (!this.visitPath(rawChildZipPath, options.omitForSize === true))
             return;
@@ -478,10 +509,6 @@ export class FeedbackBundleBuilder {
     this.manifest = manifest;
   }
 
-  /**
-   * `maxBytes` skips a value whose JSON is larger as `too-large`, as
-   * {@link addFileIfSafe} skips a file over {@link MAX_FILE_BYTES}.
-   */
   addGeneratedJson(
     zipPath: string,
     value: unknown,
@@ -538,8 +565,6 @@ export class FeedbackBundleBuilder {
       output?.destroy();
       for (const source of Array.from(sources)) source.destroy();
     };
-    // Lazy entry registration can start a producer immediately. All error
-    // listeners and the observed pipeline must exist before the first entry.
     zip.on('error', fail);
     let archiveBytes = 0;
     if (bounded)
@@ -576,7 +601,9 @@ export class FeedbackBundleBuilder {
         }
         zip.addReadStreamLazy(
           entry.path,
-          { mtime: entry.stats.mtime, mode: entry.stats.mode },
+          entry.kind === 'history'
+            ? {}
+            : { mtime: entry.stats.mtime, mode: entry.stats.mode },
           (callback) => {
             let settled = false;
             const settle = (error: Error | null, source: Readable): void => {
@@ -585,18 +612,38 @@ export class FeedbackBundleBuilder {
               callback(error, source);
             };
             const task = (async (): Promise<void> => {
-              // yazl sequences data, not asynchronous descriptor closure. Await
-              // the preceding source's close before opening another descriptor.
               await previousClosed;
               if (firstError !== undefined) {
                 settle(firstError, Readable.from([]));
                 return;
               }
-              const opened = await openFeedbackSource(entry, controller.signal);
+              if (entry.kind === 'history') {
+                const bytes = await entry.load(controller.signal);
+                const reason =
+                  typeof bytes === 'string'
+                    ? bytes
+                    : bytes.length !== entry.size
+                      ? 'changed'
+                      : (await chatEvidenceHasVerification(bytes, entry.path))
+                        ? 'policy-excluded'
+                        : undefined;
+                if (reason !== undefined) {
+                  this.included.delete(entry.path);
+                  this.recordSkipped(entry.path, reason);
+                  settle(null, Readable.from([]));
+                } else {
+                  settle(null, Readable.from([bytes]));
+                }
+                return;
+              }
+              const project = entry.scrubOptions?.project;
+              let opened = await openFeedbackSource(entry, controller.signal);
+              if (project && 'reason' in opened && opened.reason === 'changed')
+                opened = await openFeedbackSource(entry, controller.signal);
               if (opened.status === 'skipped') {
                 this.included.delete(entry.path);
                 this.recordSkipped(entry.path, opened.reason);
-                settle(null, Readable.from([]));
+                settle(null, Readable.from(project ? [project('')] : []));
                 return;
               }
               const handle = opened.handle;
@@ -609,7 +656,7 @@ export class FeedbackBundleBuilder {
               try {
                 source = handle.createReadStream({
                   start: 0,
-                  end: entry.stats.size - 1,
+                  end: (project ? MAX_FILE_BYTES : entry.stats.size) - 1,
                   autoClose: true,
                 });
               } catch (error) {
@@ -617,8 +664,6 @@ export class FeedbackBundleBuilder {
                 throw error;
               }
               sources.add(source);
-              // Retain the listener even after close: late secondary errors must
-              // remain handled and must never replace the original failure.
               source.on('error', fail);
               previousClosed = new Promise<void>((resolveClosed) => {
                 source.once('close', () => {
@@ -627,10 +672,6 @@ export class FeedbackBundleBuilder {
                 });
               });
               if (entry.rawChatEvidence) {
-                // Canonical journals wrap JSON in checksummed frames. Don't
-                // rewrite those bytes or send an account challenge to support.
-                // Check the same bounded bytes that would go into the ZIP (one
-                // admitted file at a time), not a separate read of a live file.
                 const bytes = await buffer(source);
                 if (await chatEvidenceHasVerification(bytes, entry.path)) {
                   this.included.delete(entry.path);
@@ -651,7 +692,10 @@ export class FeedbackBundleBuilder {
                 report: (summary) => this.recordWithheld(entry.path, summary),
               });
               scrubbed.on('error', fail);
-              settle(null, source.pipe(scrubbed));
+              const input = project
+                ? Readable.from([project((await buffer(source)).toString())])
+                : source;
+              settle(null, input.pipe(scrubbed));
             })().catch((error: unknown) => {
               fail(error);
               settle(
@@ -668,7 +712,6 @@ export class FeedbackBundleBuilder {
         zip.addReadStreamLazy('feedback.json', (callback) => {
           let settled = false;
           try {
-            // Each scrubbed file has been written by now: this is the last entry.
             const bytes = this.manifestBytes(bounded);
             settled = true;
             callback(null, Readable.from([bytes]));
@@ -683,8 +726,6 @@ export class FeedbackBundleBuilder {
       fail(error);
     }
     await streamDone;
-    // Aborting settles the destination independently of source opens. Wait
-    // for those opens to transfer or close their handles before deletion.
     await Promise.all(pending);
     await previousClosed;
     await outputClosed;
@@ -698,10 +739,6 @@ export class FeedbackBundleBuilder {
   }
 
   private omitLargestChatFiles(): void {
-    const entryBytes = (entry: BundleEntry): number =>
-      entry.kind === 'file' ? entry.stats.size : entry.bytes.length;
-    // Reserve the full inspectable manifest, plus ZIP headers and zlib's
-    // compressBound for each entry. Raw byte totals miss long-name overhead.
     let projectedBytes =
       22 + zipEntryBound('feedback.json', MAX_FEEDBACK_MANIFEST_BYTES);
     for (const entry of this.entries)
@@ -712,10 +749,7 @@ export class FeedbackBundleBuilder {
         (a, b) => entryBytes(b) - entryBytes(a) || a.path.localeCompare(b.path),
       );
     const omitted = new Set<string>();
-    // Only after the dump-only retry fails: dropping all chat is deliberate
-    // when non-removable entries alone exceed the projection, to still attach.
     for (const entry of candidates) {
-      // The manifest itself occupies one inventory entry. Directories do not.
       const fitsInventory =
         this.entries.length - omitted.size < MAX_FEEDBACK_ARCHIVE_ENTRIES;
       if (projectedBytes <= MAX_FEEDBACK_ARCHIVE_BYTES && fitsInventory) break;
@@ -741,7 +775,6 @@ export class FeedbackBundleBuilder {
     if (this.bounded && this.skipped.length >= MAX_COLLECTION_PATHS) {
       this.skippedFilesOmitted += 1;
       if (path === this.traversalCutoffPath && reason === 'too-large') {
-        // Keep the cutoff inspectable even when missing sources fill the list.
         this.skipped.pop();
         this.skipped.unshift({ path, reason });
       }
@@ -758,7 +791,6 @@ export class FeedbackBundleBuilder {
     const withheld = [...this.withheld].sort((left, right) =>
       left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
     );
-    // The manifest also spends the expanded budget the other entries leave.
     const limit = Math.min(
       MAX_FEEDBACK_MANIFEST_BYTES,
       MAX_FEEDBACK_ARCHIVE_EXPANDED_BYTES - this.sourceBytes,
@@ -780,7 +812,6 @@ export class FeedbackBundleBuilder {
         ...this.manifest,
         includedFiles: includedFiles.slice(0, includedCount),
         skippedFiles: skippedFiles.slice(0, skippedCount),
-        // Counts and reasons only, never the withheld text; always set here.
         withheldContent:
           withheldCount === 0 ? undefined : withheld.slice(0, withheldCount),
         ...(includedFilesOmitted +
@@ -816,8 +847,6 @@ export class FeedbackBundleBuilder {
         includedCount + withheldCount + skippedCount === 0
       )
         throw new FeedbackArchiveSizeLimitError('contents');
-      // Inventory comes from the ZIP; shorten only its duplicate manifest list
-      // first, keeping omission reasons whenever they fit.
       if (includedCount > 0) includedCount = Math.floor(includedCount / 2);
       else if (withheldCount > 0) withheldCount = Math.floor(withheldCount / 2);
       else skippedCount = Math.floor(skippedCount / 2);
@@ -834,9 +863,6 @@ export class FeedbackBundleBuilder {
     return true;
   }
 
-  // Call after root and policy checks, so released and excluded paths never
-  // count. The reduced retry can drop chat evidence, so only other sources
-  // count there: they fail rather than be cut off.
   private assertReservationLimit(): void {
     const reservations = this.reduceChatDetails
       ? this.retainedReservations
@@ -845,7 +871,6 @@ export class FeedbackBundleBuilder {
       throw new FeedbackArchiveSizeLimitError('entries');
   }
 
-  // Only trimmable chat evidence spends the reduced retry's visit budget.
   private visitPath(path: string, omitForSize: boolean): boolean {
     if (!this.bounded || !this.reduceChatDetails || !omitForSize) return true;
     if (this.traversalPaths >= MAX_COLLECTION_PATHS) {
@@ -871,7 +896,6 @@ function zipEntryBound(path: string, size: number): number {
     Math.floor(size / 16384) +
     Math.floor(size / 33554432) +
     13;
-  // Local + central headers, timestamp extra field and streaming descriptor.
   return size + deflateOverhead + 128 + 2 * Buffer.byteLength(path, 'utf8');
 }
 
@@ -884,10 +908,6 @@ async function openFeedbackSource(
 > {
   let handle: FileHandle | undefined;
   try {
-    // Reject symlinks at every component below the trusted root, including the
-    // root itself. realpath also checks containment; O_NOFOLLOW protects the
-    // final component on platforms that support it. Node has no portable
-    // openat traversal, so concurrent ancestor substitution is not atomic.
     if (await feedbackSourceHasSymlink(entry))
       return { status: 'skipped', reason: 'symlink' };
     const root = await realpath(entry.sourceRoot);
@@ -909,8 +929,6 @@ async function openFeedbackSource(
       throw new Error('Feedback source changed identity during open');
     }
     if (before.dev !== opened.dev || before.ino !== opened.ino) {
-      // Atomic preference/log replacement is expected during collection. Omit
-      // the unstable source rather than reading a replacement or losing the ZIP.
       await closeFileHandle(handle);
       return { status: 'skipped', reason: 'changed' };
     }
@@ -938,6 +956,8 @@ async function openFeedbackSource(
     if (code === 'EACCES' || code === 'EPERM')
       return { status: 'skipped', reason: 'inaccessible' };
     if (code === 'ELOOP') return { status: 'skipped', reason: 'symlink' };
+    if (entry.scrubOptions?.project && !signal.aborted)
+      return { status: 'skipped', reason: 'inaccessible' };
     throw error;
   }
 }
@@ -957,13 +977,6 @@ async function feedbackSourceHasSymlink(
   return false;
 }
 
-/**
- * Checks where a source the bundle doesn't copy itself sits (CAN-10371), with
- * lstat and realpath only, never a read: `regular-file` inside the root with
- * no symlink at any component (the root included), `too-large` for such a
- * file over {@link MAX_FILE_BYTES}, `absent` when a component is missing, and
- * `unsafe` otherwise, including when the check fails.
- */
 export async function checkFeedbackSourceFile(
   source: string,
   sourceRoot: string,
@@ -1040,6 +1053,9 @@ function isAllowedZipPath(zipPath: string, options: AddFileOptions): boolean {
     return false;
   }
   if (basename(zipPath) === 'mcp-oauth-tokens.json') {
+    return false;
+  }
+  if (basename(zipPath).startsWith('no-app-run.json')) {
     return false;
   }
   if (

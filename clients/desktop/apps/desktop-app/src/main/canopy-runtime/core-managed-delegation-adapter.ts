@@ -67,12 +67,7 @@ import {
   type ManagedDelegationMessageResultSchema,
 } from '@canopy/protocol/canopy-core';
 
-/**
- * The delegation broker's user reads and controls behind
- * `core.managedDelegation.*`; Electron main's delegation service by default,
- * tests inject one. The same functions back the delegation viewer's IPC.
- */
-export interface CoreManagedDelegationHost {
+interface CoreManagedDelegationHost {
   inspect(
     target: ManagedDelegationChatTarget,
     delegationId: string,
@@ -80,7 +75,6 @@ export interface CoreManagedDelegationHost {
   tree(
     target: ManagedDelegationChatTarget,
   ): Promise<readonly ManagedDelegationTreeEntry[]>;
-  /** Stops only while the delegate is on `expectedRunGeneration`, when set. */
   stop(
     target: ManagedDelegationChatTarget,
     delegationId: string,
@@ -98,7 +92,7 @@ export interface CoreManagedDelegationHost {
     readonly projectId: string;
     readonly worktreeId: string;
   }): Promise<ManagedDelegationLifetimeStatus>;
-  get?(
+  get(
     params: z.input<typeof ManagedDelegationGetParamsSchema>,
     inProcess: () => Promise<
       z.output<
@@ -110,25 +104,25 @@ export interface CoreManagedDelegationHost {
       (typeof CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS)['core.managedDelegation.get']['result']
     >
   >;
-  list?(
+  list(
     params: z.input<typeof ManagedDelegationListParamsSchema>,
     inProcess: () => Promise<
       z.output<typeof ManagedDelegationListResultSchema>
     >,
   ): Promise<z.output<typeof ManagedDelegationListResultSchema>>;
-  lifetimeGet?(
+  lifetimeGet(
     params: z.input<typeof ManagedDelegationLifetimeGetParamsSchema>,
     inProcess: () => Promise<
       z.output<typeof ManagedDelegationLifetimeGetResultSchema>
     >,
   ): Promise<z.output<typeof ManagedDelegationLifetimeGetResultSchema>>;
-  modelsList?(
+  modelsList(
     params: z.input<typeof ManagedDelegationModelsListParamsSchema>,
     inProcess: () => Promise<
       z.output<typeof ManagedDelegationModelsListResultSchema>
     >,
   ): Promise<z.output<typeof ManagedDelegationModelsListResultSchema>>;
-  outputRead?(
+  outputRead(
     params: z.input<typeof ManagedDelegationOutputReadParamsSchema>,
     inProcess: () => Promise<
       z.output<
@@ -140,7 +134,7 @@ export interface CoreManagedDelegationHost {
       (typeof CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS)['core.managedDelegation.output.read']['result']
     >
   >;
-  spawn?(
+  spawn(
     params: z.input<typeof ManagedDelegationSpawnParamsSchema>,
     inProcess: () => Promise<
       z.output<
@@ -152,13 +146,13 @@ export interface CoreManagedDelegationHost {
       (typeof CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS)['core.managedDelegation.get']['result']
     >
   >;
-  steeringRequest?(
+  steeringRequest(
     params: z.input<typeof ManagedDelegationSteeringRequestParamsSchema>,
     inProcess: () => Promise<
       z.output<typeof ManagedDelegationSteeringRequestResultSchema>
     >,
   ): Promise<z.output<typeof ManagedDelegationSteeringRequestResultSchema>>;
-  workspaceManage?(
+  workspaceManage(
     params: z.input<typeof ManagedDelegationWorkspaceManageParamsSchema>,
     inProcess: () => Promise<
       z.output<
@@ -172,23 +166,12 @@ export interface CoreManagedDelegationHost {
   >;
 }
 
-/**
- * Daemon control that settles in process instead (CAN-9909): the daemon is
- * unreachable, or no desktop owner is attached to reach the live runner.
- * Live delegates still run in Electron main, so stops, the Off revocation
- * and teardown stay available when the daemon does not.
- */
 export function isDaemonControlFallback(
   error: unknown,
   options: DaemonControlFallbackOptions = {},
 ): boolean {
-  // Refused before anything was sent: always safe to settle in process.
   if (error instanceof DaemonControlNotOfferedError) return true;
   const unreachable = daemonUnreachableReason(error);
-  // A lost connection may come after the daemon applied the control. Only a
-  // control that is safe to settle twice (stop, stopAll, revoke, scope close,
-  // policy) repeats in process then; an extension, message or interrupt does
-  // not.
   if (unreachable !== null)
     return unreachable !== 'connection_lost' || options.repeatable === true;
   return (
@@ -198,14 +181,6 @@ export function isDaemonControlFallback(
   );
 }
 
-/**
- * The connected daemon offers this desktop no delegation control, so nothing
- * was sent (CAN-9909). A desktop that only attached is not the daemon's
- * proven peer: on Windows that is the usual state after a reopen until the
- * CAN-6986 owner handover (as in #12960). Its controls settle in process, as
- * before this slice, so stop, stopAll, interrupt and the Off revocation keep
- * working there.
- */
 export class DaemonControlNotOfferedError extends Error {
   constructor() {
     super('The background service does not offer delegation control here.');
@@ -213,13 +188,11 @@ export class DaemonControlNotOfferedError extends Error {
   }
 }
 
-/** Operations only the proven peer's manifest offers (one per grant). */
 const DAEMON_CONTROL_MARKERS = [
   'core.managedDelegation.stop',
   'worker.agent.subagent.interrupt',
 ] as const;
 
-/** Whether a daemon session's manifest lacks delegation control (pre-send). */
 export function lacksDaemonControl(client: {
   readonly manifest?: {
     has(kind: 'operations', name: string): boolean;
@@ -233,11 +206,9 @@ export function lacksDaemonControl(client: {
 }
 
 export interface DaemonControlFallbackOptions {
-  /** The control is safe to settle twice, so a lost connection falls back too. */
   readonly repeatable?: boolean;
 }
 
-/** Runs a daemon control call; `null` means settle it in process instead. */
 export async function tryDaemonControl<T>(
   call: () => Promise<T>,
   options: DaemonControlFallbackOptions = {},
@@ -252,7 +223,6 @@ export async function tryDaemonControl<T>(
 
 const REPEATABLE: DaemonControlFallbackOptions = { repeatable: true };
 
-// Lazy: keeps the delegation service's graph off startup.
 const desktopManagedDelegationHost: CoreManagedDelegationHost = {
   inspect: async (target, delegationId) =>
     (
@@ -262,8 +232,6 @@ const desktopManagedDelegationHost: CoreManagedDelegationHost = {
     (
       await import('../agents/delegation/service')
     ).readManagedDelegationTreeForUser(target),
-  // Where selected, stops settle through core-daemon like messages: the daemon
-  // admits the control and asks the live runner's owner to apply it (CAN-9909).
   stop: async (target, delegationId, expectedRunGeneration, dispatchKey) => {
     const route = await import('./daemon-delegation-control-route');
     if (route.selectDaemonDelegationControl()) {
@@ -281,7 +249,6 @@ const desktopManagedDelegationHost: CoreManagedDelegationHost = {
       );
       if (daemon) return { ok: true, value: daemon.value };
     }
-    // Not selected, or no daemon/owner to reach the runner: stop in process.
     return (
       await import('../agents/delegation/service')
     ).stopManagedDelegationForUser(target, delegationId, expectedRunGeneration);
@@ -338,19 +305,7 @@ const desktopManagedDelegationHost: CoreManagedDelegationHost = {
       params,
       inProcess,
     ),
-  spawn: async (params, inProcess) => {
-    const route = await import('./daemon-delegation-control-route');
-    if (route.selectDaemonDelegationControl()) {
-      const daemon = await daemonDispatch(() =>
-        tryDaemonControl(
-          () => route.spawnDelegationForDispatcher(params),
-          REPEATABLE,
-        ),
-      );
-      if (daemon) return daemon.value;
-    }
-    return inProcess();
-  },
+  spawn: (_params, inProcess) => inProcess(),
   steeringRequest: async (params, inProcess) => {
     const route = await import('./daemon-delegation-control-route');
     if (route.selectDaemonDelegationControl()) {
@@ -379,7 +334,6 @@ const desktopManagedDelegationHost: CoreManagedDelegationHost = {
   },
 };
 
-/** A stable daemon identity for one dispatcher caller's keyed control. */
 function dispatchKeyOf(context: CanopyHandlerContext): string | undefined {
   const key = context.metadata.idempotencyKey;
   if (key === undefined) return undefined;
@@ -389,7 +343,6 @@ function dispatchKeyOf(context: CanopyHandlerContext): string | undefined {
     .slice(0, 48);
 }
 
-/** Re-raises a daemon refusal with its payload so callers see the same error. */
 async function daemonDispatch<T>(run: () => Promise<T>): Promise<T> {
   try {
     return await run();
@@ -425,11 +378,6 @@ function invalidArgument(message: string): CanopyOperationError {
   });
 }
 
-/**
- * The user's authority over a chat's whole delegation tree, as the
- * delegation viewer has it. Agents get none of it here: their delegation
- * tools scope them to their own subtree.
- */
 function chatTarget(
   params: {
     readonly scope: {
@@ -467,7 +415,6 @@ function snapshotOf(
   return result.value;
 }
 
-/** Whether `snapshot` sits below `ancestorId`, by its recorded parents. */
 function descends(
   snapshot: AgentDelegationSnapshot,
   ancestorId: string,
@@ -535,9 +482,6 @@ function messageFailure(
         { code: 'parent_unavailable', message: result.error, retryable: false },
         'instruction',
       );
-    // The broker records a busy or failed outcome as this operation's
-    // receipt and answers it to every retry, so none is offered: sending the
-    // message again takes a new operationId.
     case 'busy':
       return new CanopyOperationError({
         kind: 'failed_precondition',
@@ -559,10 +503,6 @@ function messageFailure(
   }
 }
 
-/**
- * What a keyed replay compares: the params without their request metadata,
- * so a retry with a fresh deadline or trace still replays its outcome.
- */
 function replayed(params: { readonly _meta: unknown }): unknown {
   const { _meta: metadata, ...rest } = params;
   void metadata;
@@ -576,20 +516,10 @@ const agentTurnOnly = (what: string) => (): Promise<never> =>
     ),
   );
 
-/**
- * `core.managedDelegation.*` on the desktop dispatcher (CAN-6291). The user
- * reads and controls map onto the delegation broker's user functions, which
- * apply their own policy; the operations only a calling agent's turn can
- * make answer `capability_unavailable`, since the dispatcher's binding
- * carries no agent turn, tool call or delegation record.
- */
-export function createCoreManagedDelegationAdapter(
-  host: CoreManagedDelegationHost = desktopManagedDelegationHost,
-): DesktopDomainAdapter {
+export function createCoreManagedDelegationAdapter(): DesktopDomainAdapter {
+  const host = desktopManagedDelegationHost;
   const reusedError = (): CanopyOperationError =>
     invalidArgument('This idempotency key was used with other parameters.');
-  // A failure that offers a retry is not kept, so the retry reaches the
-  // broker; the broker's own receipts keep a control from running twice.
   const forget = (error: unknown): boolean =>
     error instanceof CanopyOperationError &&
     error.payload.retry.kind !== 'never';
@@ -611,15 +541,13 @@ export function createCoreManagedDelegationAdapter(
         const target = chatTarget(params, context);
         const inProcess = async (): Promise<AgentDelegationSnapshot> =>
           snapshotOf(await host.inspect(target, params.delegationId), 'query');
-        return host.get ? host.get(params, inProcess) : inProcess();
+        return host.get(params, inProcess);
       },
       'core.managedDelegation.list': async (params, context) => {
         const target = chatTarget(params, context);
         const inProcess = async (): Promise<
           z.output<typeof ManagedDelegationListResultSchema>
         > => {
-          // The tree has a row per run; a delegation lists once, as its
-          // latest run.
           const latest = new Map<string, ManagedDelegationTreeEntry>();
           for (const entry of await host.tree(target)) {
             const id = entry.snapshot.delegationId;
@@ -651,7 +579,7 @@ export function createCoreManagedDelegationAdapter(
             nextCursor: end < reached.length ? String(end) : null,
           };
         };
-        return host.list ? host.list(params, inProcess) : inProcess();
+        return host.list(params, inProcess);
       },
       'core.managedDelegation.lifetime.get': async (params, context) => {
         const target = chatTarget(params, context);
@@ -664,25 +592,17 @@ export function createCoreManagedDelegationAdapter(
               worktreeId: target.worktreeId,
             }),
           );
-        return host.lifetimeGet
-          ? host.lifetimeGet(params, inProcess)
-          : inProcess();
+        return host.lifetimeGet(params, inProcess);
       },
-      'core.managedDelegation.models.list': (params) => {
-        const fallback = agentTurnOnly('Model discovery');
-        return host.modelsList ? host.modelsList(params, fallback) : fallback();
-      },
-      'core.managedDelegation.output.read': (params) => {
-        const fallback = agentTurnOnly('A result read');
-        return host.outputRead ? host.outputRead(params, fallback) : fallback();
-      },
+      'core.managedDelegation.models.list': (params) =>
+        host.modelsList(params, agentTurnOnly('Model discovery')),
+      'core.managedDelegation.output.read': (params) =>
+        host.outputRead(params, agentTurnOnly('A result read')),
     },
     instructions: {
       'core.managedDelegation.message': (params, context) =>
         messages.run(context, replayed(params), async () => {
           const target = chatTarget(params, context);
-          // A user message queues behind a busy delegate; it cannot be
-          // refused instead.
           if (params.ifBusy === 'reject')
             throw canopyCapabilityUnavailableError(
               'A delegate message on this desktop waits for a free slot; it cannot be refused instead.',
@@ -726,30 +646,15 @@ export function createCoreManagedDelegationAdapter(
           if (!result.ok) throw failure(result.error, 'instruction');
           return { stopped: result.value.stopped };
         }),
-      'core.managedDelegation.spawn': (params) => {
-        const fallback = agentTurnOnly('A spawn');
-        return host.spawn ? host.spawn(params, fallback) : fallback();
-      },
-      'core.managedDelegation.steering.request': (params) => {
-        const fallback = agentTurnOnly('A steering request');
-        return host.steeringRequest
-          ? host.steeringRequest(params, fallback)
-          : fallback();
-      },
-      'core.managedDelegation.workspace.manage': (params) => {
-        const fallback = agentTurnOnly('An apply or discard');
-        return host.workspaceManage
-          ? host.workspaceManage(params, fallback)
-          : fallback();
-      },
+      'core.managedDelegation.spawn': (params) =>
+        host.spawn(params, agentTurnOnly('A spawn')),
+      'core.managedDelegation.steering.request': (params) =>
+        host.steeringRequest(params, agentTurnOnly('A steering request')),
+      'core.managedDelegation.workspace.manage': (params) =>
+        host.workspaceManage(params, agentTurnOnly('An apply or discard')),
     },
   };
 }
-
-/*
- * Daemon control wire mapping (CAN-9909): shared by the thin
- * `daemon-delegation-control-route.ts` forwarder.
- */
 
 export function isDelegationControlHarness(
   value: string,
@@ -862,19 +767,8 @@ export function mapStopErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
-/*
- * Proven owner settlement for `core.managedDelegation.hostRequests` (CAN-9909).
- *
- * Subscribes over Electron main's proven daemon owner session (`owning-core`)
- * and settles admitted live-runner delegation control host requests while
- * provider agent sessions still live in Electron main. Never exposes secrets,
- * tokens, raw internal errors, or arbitrary host paths; every action is
- * strictly typed in `ManagedDelegationHostRequestPayloadSchema`.
- */
-
 const MAX_IN_FLIGHT_HOST_REQUESTS = 128;
 const MAX_RETAINED_HOST_REQUESTS = 256;
-/** Safety expiry for unacknowledged entries (well above daemon host-request timeout). */
 const UNACKNOWLEDGED_RETENTION_TTL_MS = 10 * 60_000;
 const RECONNECT_INITIAL_DELAY_MS = 250;
 const RECONNECT_MAX_DELAY_MS = 5_000;
@@ -927,9 +821,6 @@ function scheduleReconnect(): void {
 function trimRetainedEntries(limit = MAX_RETAINED_HOST_REQUESTS): void {
   if (entries.size <= limit) return;
   const now = Date.now();
-  // Evict acknowledged settled entries first; keep unacknowledged entries
-  // protected against reconnect replay until the daemon confirms receipt,
-  // withdraws the request, or the safety TTL expires.
   for (const [requestId, entry] of entries) {
     if (entries.size <= limit) break;
     if (entry.settled && entry.acknowledged) {
@@ -949,7 +840,6 @@ function trimRetainedEntries(limit = MAX_RETAINED_HOST_REQUESTS): void {
   }
 }
 
-/** Opens the owner host-request stream once; resolves once subscribed. */
 export function ensureDaemonDelegationControlOwnerSettlement(): Promise<void> {
   if (!lifetimeWired) {
     lifetimeWired = true;
@@ -966,8 +856,6 @@ export function ensureDaemonDelegationControlOwnerSettlement(): Promise<void> {
   if (subscription?.stream) return Promise.resolve();
   opening ??= open()
     .catch((error: unknown) => {
-      // A failed first attach (owner client or stream) retries on bounded
-      // backoff, so settlement and pending lifetime syncs recover on their own.
       scheduleReconnect();
       throw error;
     })
@@ -1019,11 +907,6 @@ function closed(ended: ActiveSubscription): void {
   if (subscription !== ended) return;
   subscription = null;
   ended.stream?.close();
-  // A withdrawal sent while the stream is down never arrives, so work that
-  // has not reached its admission checkpoint is aborted now (it resolves to
-  // no result and runs again only if the daemon replays it). Work already
-  // applied keeps its result for replay. Replays waiting on a prior attempt
-  // belong to the closed stream and never restart it.
   for (const entry of entries.values()) {
     if (!entry.settled) entry.abort.abort();
   }
@@ -1045,20 +928,13 @@ async function sendResponse(
       'core.managedDelegation.hostRequest.respond',
       { requestId, response },
     );
-    // Only a confirmed settlement releases replay protection; `settled: false`
-    // (the daemon no longer holds the request) keeps the result retained until
-    // withdrawal or the retention expiry.
     if (entry && settlement.settled) {
       entry.acknowledged = true;
-      // An acknowledged failure is not kept for replay: the daemon forgets a
-      // retryable failure, and its same-key retry must run again.
       if (isFailureResponse(response) && entries.get(requestId) === entry)
         entries.delete(requestId);
       trimRetainedEntries();
     }
-  } catch {
-    /* Unacknowledged entries remain retained for reconnect replay until ack/withdrawal/TTL. */
-  }
+  } catch {}
 }
 
 function isFailureResponse(
@@ -1069,7 +945,6 @@ function isFailureResponse(
   return response.outcome.kind === 'result' && !response.outcome.result.ok;
 }
 
-/** Replays waiting on a prior attempt that never ran; a withdrawal cancels them. */
 const replayWaiters = new Map<string, AbortController>();
 
 function abortReplayWaiters(): void {
@@ -1097,10 +972,6 @@ function receive(
 
   const existing = entries.get(item.requestId);
   if (existing) {
-    // Replay (reconnect, or a same-key retry after a lost response): join the
-    // single execution and deliver its response without re-running side
-    // effects. A result is reported even if the request was withdrawn after it
-    // applied; work that never ran (withdrawn first) runs on this request.
     const waiter = new AbortController();
     replayWaiters.get(item.requestId)?.abort();
     replayWaiters.set(item.requestId, waiter);
@@ -1108,7 +979,6 @@ function receive(
       if (replayWaiters.get(item.requestId) === waiter)
         replayWaiters.delete(item.requestId);
       if (response === null) {
-        // Withdrawn while it waited: it never runs.
         if (waiter.signal.aborted) return;
         if (entries.get(item.requestId) === existing) {
           entries.delete(item.requestId);
@@ -1122,9 +992,6 @@ function receive(
     return;
   }
 
-  // Unacknowledged results stay retained for replay protection, so admission
-  // stops once retention is full: the daemon sees a failure (nothing ran) and
-  // the map never grows past its bound.
   trimRetainedEntries(MAX_RETAINED_HOST_REQUESTS - 1);
   if (
     inFlightCount >= MAX_IN_FLIGHT_HOST_REQUESTS ||
@@ -1152,15 +1019,11 @@ function receive(
     trimRetainedEntries();
   });
   void promise.then((response) => {
-    // Nothing ran: nothing to protect from replay.
     if (response === null) {
       entry.acknowledged = true;
       trimRetainedEntries();
       return;
     }
-    // A control that applied keeps replay protection until the daemon
-    // confirms its settlement, even if it finished after a withdrawal or a
-    // disconnect; a failed send leaves it retained for reconnect replay.
     return sendResponse(item.requestId, response, client, entry);
   });
 }
@@ -1226,9 +1089,6 @@ async function executeHostPayload(
         };
       }
       if (payload.expectedStore === 'legacy') {
-        // Never silently downgrade a legacy v1 receipt to v2 bounded
-        // projection: preserve full snapshot fidelity up to the 4 MiB wire cap
-        // and fail explicitly if exceeded.
         const snapshotJson = JSON.stringify(outcome.result.snapshot);
         if (
           Buffer.byteLength(snapshotJson, 'utf8') <=
@@ -1338,9 +1198,6 @@ async function executeHostPayload(
         const { settleManagedDelegationPolicyUpdate } =
           await import('../agents/delegation/service');
         if (signal.aborted) return null;
-        // Settles against the newest committed preference, never the request's
-        // own values when a newer commit exists: a delayed or replayed update
-        // cannot reopen admission after Off or restore an older limit.
         const applied = await settleManagedDelegationPolicyUpdate({
           ...(payload.mode !== undefined ? { mode: payload.mode } : {}),
           ...(payload.maxDepth !== undefined
@@ -1440,7 +1297,6 @@ function failureResponseFor(
           },
         },
       };
-    // Refused before it ran (owner at capacity): a same-key retry must run.
     case 'delegation.stop':
       return {
         action: 'delegation.stop',
@@ -1518,13 +1374,6 @@ function interruptFailure(
   return { ok: false, code, error };
 }
 
-/**
- * Interrupts a provider-native child in this process without widening the
- * request to its root chat. The core-daemon owner settles
- * `worker.agent.subagent.interrupt` through it, and a host where daemon
- * control is not selected calls it directly.
- * `signal` stops the attempt before any interrupt is issued.
- */
 export async function interruptNativeSubagentInProcess(
   request: NativeSubagentInterruptRequest,
   signal?: AbortSignal,
@@ -1556,8 +1405,6 @@ export async function interruptNativeSubagentInProcess(
         'Native subagent is no longer running.',
       );
     }
-    // CodexRuntimeService exposes only root-turn interruption, which also
-    // invalidates root approvals and questions. Never use it for a child.
     return interruptFailure(
       'unsupported',
       "Couldn't interrupt this Codex subagent safely.",

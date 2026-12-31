@@ -18,7 +18,6 @@ import {
 } from './daemon-sign-in-hooks';
 import {
   SignInTerminal,
-  type SignInTerminalOptions,
   type SignInTerminalProvider,
 } from './sign-in-terminal';
 import {
@@ -28,11 +27,6 @@ import {
   type SignInTerminalControl,
 } from './sign-in-worker-host';
 
-/**
- * The login was refused before anything launched. CAN-10731: recoverable (a
- * new attempt may start), so it is classified rather than reported as a
- * defect; `cause` keeps the refusal underneath for the log.
- */
 export class SignInWorkerUnavailableError extends Error {
   declare readonly cause?: unknown;
 
@@ -48,7 +42,6 @@ export type SignInRunSettlement =
   | { readonly ran: true }
   | { readonly ran: false; readonly error: SignInWorkerUnavailableError };
 
-/** Logs the one warning for a login that did not start, and its error. */
 function refuseSignInStart(
   provider: WorkerAgentSignInProvider,
   signInRunId: string | undefined,
@@ -69,24 +62,12 @@ function refuseSignInStart(
 
 export interface SignInTerminalStartRequest {
   provider: SignInTerminalProvider;
-  /** Exact sender identity, including local windows. Never crosses the wire. */
   owner: object;
   cols: number;
   rows: number;
   verifiedOpenCodeExecutable?: string;
-  /**
-   * Another computer started this sign-in through Remote Control. Flows that
-   * would open this computer's browser print their link and read a pasted
-   * code instead, so the person at the other computer can finish.
-   */
   remote?: boolean;
-  /**
-   * Called with the session id just before the sign-in is created, so the
-   * caller knows whose session each output and exit event belongs to from
-   * the first one.
-   */
   onSessionId?: (sessionId: string) => void;
-  /** Starts the bridge's input deadline once the Google CLI can accept a code. */
   onPasteCodeReady?: (sessionId: string) => void;
 }
 
@@ -99,7 +80,6 @@ let active: {
   control: SignInTerminalControl | undefined;
 } | null = null;
 let latestStart = 0;
-let terminalOptions: SignInTerminalOptions | null = null;
 const liveRuns = new Map<string, AbortController>();
 
 export function setSignInTerminalEventSender(
@@ -108,14 +88,6 @@ export function setSignInTerminalEventSender(
   sender = next;
 }
 
-/** Test-only: injects the PTY spawn and paths into new sign-in terminals. */
-export function setSignInTerminalOptionsForTesting(
-  options: SignInTerminalOptions | null,
-): void {
-  terminalOptions = options;
-}
-
-/** One recorded sign-in run around a staged launch (also used by PR3). */
 export function beginSignInRun(request: {
   provider: WorkerAgentSignInProvider;
   method: WorkerAgentSignInMethod;
@@ -152,8 +124,6 @@ export function beginSignInRun(request: {
       ran = staged.take().ran;
       liveRuns.delete(signInRunId);
     }
-    // Always taken, so a refusal recorded for a run that launched anyway
-    // does not outlive it.
     const recorded = takeSignInStartRefusal(signInRunId);
     if (!ran) {
       const refusal: SignInStartRefusal =
@@ -219,7 +189,6 @@ export async function startSignInTerminal(
     provider: request.provider,
     method: 'terminal',
     launch: async (signal, control) => {
-      // Before the sign-in exists, so its owner is known from its first event.
       request.onSessionId?.(signInRunId);
       let terminal: SignInTerminal | AntigravitySignIn;
       try {
@@ -236,34 +205,29 @@ export async function startSignInTerminal(
                 request.remote === true ? 'paste-code' : 'browser',
                 request.onPasteCodeReady,
               )
-            : new SignInTerminal(
-                {
-                  sessionId: signInRunId,
-                  provider: request.provider,
-                  cols: request.cols,
-                  rows: request.rows,
-                  ...(request.remote === true ? { remote: true } : {}),
-                  ...(request.verifiedOpenCodeExecutable !== undefined
-                    ? {
-                        verifiedOpenCodeExecutable:
-                          request.verifiedOpenCodeExecutable,
-                      }
-                    : {}),
-                  emitter: {
-                    output: (event): void =>
-                      sender(IPC_CHANNELS.authTerminalOutput, event),
-                    exit: (event): void =>
-                      sender(IPC_CHANNELS.authTerminalExit, event),
-                  },
+            : new SignInTerminal({
+                sessionId: signInRunId,
+                provider: request.provider,
+                cols: request.cols,
+                rows: request.rows,
+                ...(request.remote === true ? { remote: true } : {}),
+                ...(request.verifiedOpenCodeExecutable !== undefined
+                  ? {
+                      verifiedOpenCodeExecutable:
+                        request.verifiedOpenCodeExecutable,
+                    }
+                  : {}),
+                emitter: {
+                  output: (event): void =>
+                    sender(IPC_CHANNELS.authTerminalOutput, event),
+                  exit: (event): void =>
+                    sender(IPC_CHANNELS.authTerminalExit, event),
                 },
-                terminalOptions ?? undefined,
-              );
+              });
       } catch (error) {
         rejectSpawned(error);
         throw error;
       }
-      // Starts overlap while their runs are dispatched; the newest start
-      // keeps the one live terminal, whichever PTY spawned first.
       if (active && !active.terminal.exited) {
         if (active.generation > generation) {
           resolveSpawned();

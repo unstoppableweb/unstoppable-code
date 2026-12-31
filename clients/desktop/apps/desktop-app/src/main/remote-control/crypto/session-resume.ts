@@ -3,27 +3,10 @@ import { z } from 'zod';
 import { decodeBase64Url, encodeBase64Url } from './device-key';
 import { HANDSHAKE_PROTOCOL } from './handshake';
 
-/**
- * Messages that pick up an established session after a relay drop, without
- * a new handshake. Only the controller (the handshake's initiator) asks:
- *
- *   1. I → R  resume1  { nonce nI, nextExpected, mac_K("resume1", id, nI, n) }
- *   2. R → I  resume2  { nonce nR, nextExpected, mac_K("resume2", id, nI, nR, n) }
- *
- * K is the session's resume key, which only the two ends of the handshake
- * hold. `nextExpected` is the counter of the first frame the sender has not
- * received; the other side re-sends its held frames from there. The
- * initiator accepts only a resume2 whose MAC covers its current nonce, so an
- * old answer cannot be replayed to it. A replayed resume1 makes the
- * responder re-send ciphertext the relay has already carried, which the
- * initiator drops by counter: frames are never sealed twice, so no AES-GCM
- * nonce is reused.
- */
 const RESUME_NONCE_BYTES = 32;
 const MAX_COUNTER = (BigInt(1) << BigInt(64)) - BigInt(1);
 
 const base64UrlField = z.string().regex(/^[A-Za-z0-9_-]+$/);
-/** A frame counter as a decimal string; JSON has no 64-bit integers. */
 const counterField = z
   .string()
   .regex(/^(0|[1-9][0-9]{0,19})$/)
@@ -119,7 +102,6 @@ export function buildResume1(
   };
 }
 
-/** The verified resume1's nonce and counter, or null when it does not verify. */
 export function openResume1(
   key: Buffer,
   sessionId: Buffer,
@@ -148,10 +130,6 @@ export function buildResume2(
   };
 }
 
-/**
- * The verified resume2's counter, or null when it does not verify against
- * the initiator's current nonce.
- */
 export function openResume2(
   key: Buffer,
   sessionId: Buffer,

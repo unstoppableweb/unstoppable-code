@@ -8,7 +8,6 @@ import type {
   SettingsSubscriptionState,
 } from '@canopy/protocol/settings';
 
-/** How many recent event ids a subscription remembers for deduplication. */
 const SEEN_EVENT_LIMIT = 500;
 
 export type SettingsFeedSubscriptionError =
@@ -18,30 +17,18 @@ export type SettingsFeedSubscriptionError =
 
 export interface SettingsFeedSubscriptionStatus {
   readonly state: SettingsSubscriptionState;
-  /** Set when the stream stopped for good (session ended or access lost). */
   readonly error: SettingsFeedSubscriptionError | null;
 }
 
 export interface UseSettingsFeedSubscriptionParams {
-  /** `null` disables the subscription (state `disabled`). */
   readonly client: AccountOrganizationSettingsClient | null;
   readonly orgId: string;
   readonly teamId?: string;
-  /** When `false`, no connection is opened and the state is `disabled`. */
   readonly enabled?: boolean;
   readonly onItem: (item: FeedItem) => void;
-  /** The stream reconnected; refetch the newest page. */
   readonly onReconnect?: () => void;
 }
 
-/**
- * The organization feed through `CanopyClient.settings.subscribe`, with the
- * same contract as the web feed hook: re-subscribes only when the org, team
- * or `enabled` change, and reads the latest callbacks through refs.
- *
- * Items are deduplicated by `sequence` and `eventId`, and a resubscribe
- * resumes after the last sequence this hook delivered.
- */
 export function useSettingsFeedSubscription(
   params: UseSettingsFeedSubscriptionParams,
 ): SettingsFeedSubscriptionStatus {

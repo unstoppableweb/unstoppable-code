@@ -33,13 +33,6 @@ function getShellIntegrationSummary(status: CliPathStatus | null): string {
   }
 }
 
-/**
- * Shell integration: puts the bundled command line tool on PATH, updates
- * it, or takes it off. Its state is re-read whenever the window regains
- * focus, so a change made in a terminal shows here. Moved out of General
- * for Advanced → System (Settings redesign, 2026-11-23); one settings row,
- * mounted inside a `SettingsGroup`.
- */
 export function ShellIntegrationRow(): JSX.Element {
   const [cliStatus, setCliStatus] = useState<CliPathStatus | null>(null);
   const [cliPending, setCliPending] = useState(false);
@@ -52,7 +45,6 @@ export function ShellIntegrationRow(): JSX.Element {
       const nextStatus = await window.api.cli.getStatus();
       if (request === cliStatusRequest.current) {
         setCliStatus(nextStatus);
-        // The latest check wins: a failed one's line ends, an action's stays.
         setCliMessage((current) =>
           current === STATUS_CHECK_FAILED ? null : current,
         );

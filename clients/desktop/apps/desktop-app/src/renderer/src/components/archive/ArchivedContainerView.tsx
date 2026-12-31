@@ -1,29 +1,10 @@
+import { CollapsedTitlebarToggle } from '@/components/sidebar/CollapsedTitlebarToggle';
+import { useSidebarStore } from '@/stores/sidebarStore';
+import { ActionFailureBanner } from '@/components/shared/ActionFailureBanner';
+import { archiveFailurePlace } from '@/stores/actionFailureStore';
 import { Tooltip } from '@canopy/ui-shared/components';
 
 import { Stack } from '@canopy/ui-shared/components';
-/**
- * Read-only viewer for an archived container (a deleted-but-retained worktree
- * or cowork/App Advisor work entry).
- *
- * All reads and mutations go through `window.api.archivedContainers` /
- * `useArchivedContainersStore` — never the live pipeline store or chat
- * surfaces. The one network-touching exception is the header's pull-request
- * badge, which schedules a TTL-bounded live refresh when this archive is
- * selected and otherwise renders the immutable archive-time capture.
- *
- * Worktree containers expose `Changes (N) | Chats | Pipelines | Attachments |
- * Plans` tabs — Changes appears first but only for version-2 archives whose
- * captured Git statistics are nonzero or unavailable; Chats remains the
- * default tab. Work entries show chats only. A partially
- * restored container (`restoredTo` present) hides Chats. Its retry copy names
- * the remaining pipeline import or Git cleanup work precisely.
- *
- * Layout contract: the host mounts this inside an explicit-height container
- * (an `absolute inset-0` overlay). The transcript pane keeps `ChatMessageList`
- * inside a resolved-height flex column — its scroller is `absolute inset-0`
- * and collapses to 0px inside an unconstrained `min-h` block (see
- * `StandaloneArchiveViewer`). No composer is ever rendered here.
- */
 import { Badge } from '@canopy/ui-shared/primitives/Badge';
 import {
   lazy,
@@ -34,6 +15,7 @@ import {
   useRef,
   useState,
   type JSX,
+  type ReactNode,
 } from 'react';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import type {
@@ -138,19 +120,9 @@ import {
 import { useArchivedContainerActions } from './useArchivedContainerActions';
 import { POSTHOG_REPLAY_MASK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 
-/**
- * Stable empty fallback for the live pull-request selector. Never allocate
- * `[]` inside a Zustand selector — a fresh array each snapshot loops
- * `useSyncExternalStore` (React #185) and blank-pages the app.
- */
 const EMPTY_LIVE_PULL_REQUEST_REPOS: readonly ArchivedContainerPullRequestRepoStatus[] =
   Object.freeze<ArchivedContainerPullRequestRepoStatus[]>([]);
 
-/**
- * Selecting an archive schedules the live pull-request refresh rather than
- * firing it immediately, so clicking through several archives in a row costs
- * one lookup instead of one per row. The store then applies its own TTL.
- */
 const PULL_REQUEST_REFRESH_DEBOUNCE_MS = 300;
 
 type ArchivedViewerTab = ArchivedContainerViewerTab | 'cost';
@@ -168,24 +140,23 @@ const ArchivedChangesView = lazy(() =>
 );
 
 export interface ArchivedContainerViewProps {
+  leading?: ReactNode;
   workspaceId: string;
   containerId: string;
   onClose: () => void;
 }
 
 export function ArchivedContainerView({
+  leading,
   workspaceId,
   containerId,
   onClose,
 }: ArchivedContainerViewProps): JSX.Element {
+  const sidebarHidden = useSidebarStore((s) => s.hidden);
   const liveSummary = useArchivedContainersStore(
     (s): ArchivedContainerSummary | undefined =>
       s.byWorkspace[workspaceId]?.find((entry) => entry.id === containerId),
   );
-  // Hold the last known summary: during a restore the container disappears
-  // from the workspace list while this viewer intentionally stays mounted
-  // until the destination is selected — the header must not degrade to
-  // placeholder content for that beat.
   const lastSummaryRef = useRef<ArchivedContainerSummary | undefined>(
     undefined,
   );
@@ -239,9 +210,6 @@ export function ArchivedContainerView({
     summary.recovery.gitCleanupPending === true &&
     summary.executionRestorePending !== true;
   const partiallyRestored = hasRestoreTarget && !gitCleanupOnly;
-  // "Archived" (locked, kept until deleted) vs "Deleted" (removed once the
-  // retention window lapses). Both live in the same retained-container store;
-  // the lock timestamp is the only persisted difference.
   const archivedState = getArchivedContainerState(summary ?? {});
   const locked = archivedState === 'archived';
   const diskUsageBytes =
@@ -261,8 +229,6 @@ export function ArchivedContainerView({
   useEffect(() => {
     setCostTabScopeKey(null);
   }, [hasRestoreTarget, retainedCostScopeKey]);
-  // Archived Git statistics are only present on version-2 worktree
-  // summaries; everything here reads the immutable manifest aggregate.
   const gitChanges =
     summary !== undefined && summary.version === 2
       ? summary.gitChanges
@@ -272,10 +238,6 @@ export function ArchivedContainerView({
   const baseBranches =
     summary !== undefined && summary.version === 2 ? summary.baseBranches : [];
   const showBaseRepositoryNames = summary?.workspaceType === 'multi-repo';
-  // Pull requests shown in the header: the immutable archive-time capture,
-  // overlaid with the on-demand live refresh below when one has resolved.
-  // Still strictly read-only — no merge/review/close/reopen control exists
-  // here, only the captured link out to GitHub.
   const livePullRequestRepos = useArchivedContainersStore(
     (s) =>
       s.pullRequestStatusByContainer[
@@ -296,9 +258,6 @@ export function ArchivedContainerView({
   const showPullRequestRepositoryNames =
     summary?.workspaceType === 'multi-repo';
 
-  // On-demand live refresh: selecting this archive is the only trigger. The
-  // debounce absorbs click-throughs and the store's TTL absorbs re-opens, so
-  // the header never turns into a background GitHub poller.
   const ensurePullRequestStatus = useArchivedContainersStore(
     (s) => s.ensurePullRequestStatus,
   );
@@ -318,9 +277,6 @@ export function ArchivedContainerView({
     containerId,
     ensurePullRequestStatus,
   ]);
-  // Changes tab: complete stats with files shows `Changes (N)`; unavailable
-  // version-2 stats still expose the explorer as plain `Changes`; a clean
-  // capture, legacy (v1), work-entry, or partially restored archive hides it.
   const changesTabAvailable =
     showTabBar &&
     gitChanges !== undefined &&
@@ -329,10 +285,6 @@ export function ArchivedContainerView({
     gitChanges?.status === 'complete'
       ? `Changes (${gitChanges.fileCount})`
       : 'Changes';
-  // Work entries have only the chats tab; a partially restored container
-  // hides everything but Pipelines (its other payloads were already consumed
-  // by the restore). A persisted/requested Changes selection that is not
-  // currently available falls back to Chats so hidden content never mounts.
   const effectiveTab: ArchivedContainerViewerTab = hasRestoreTarget
     ? 'pipelines'
     : kind === 'work-entry'
@@ -341,13 +293,16 @@ export function ArchivedContainerView({
         ? 'chats'
         : viewerTab;
 
-  // ----- Chats -----
   const chatListKey = `${workspaceId}\0${containerId}`;
   const [loadedChats, setLoadedChats] = useState<{
     key: string;
     chats: ArchivedChatSummary[];
   } | null>(null);
   const chats = loadedChats?.key === chatListKey ? loadedChats.chats : null;
+  const [chatsFailedKey, setChatsFailedKey] = useState<string | null>(null);
+  const chatsFailed = chatsFailedKey === chatListKey;
+  const [readRetry, setReadRetry] = useState(0);
+  const retryReads = (): void => setReadRetry((value) => value + 1);
   const activeChats = useMemo(
     () => chats?.filter((chat) => chat.archived !== true) ?? [],
     [chats],
@@ -365,6 +320,7 @@ export function ArchivedContainerView({
       return;
     }
     let cancelled = false;
+    setChatsFailedKey(null);
     void window.api.archivedContainers
       .listChats({ projectId: workspaceId, containerId })
       .then((response) => {
@@ -374,21 +330,25 @@ export function ArchivedContainerView({
       })
       .catch(() => {
         if (!cancelled) {
-          setLoadedChats({ key: chatListKey, chats: [] });
+          setChatsFailedKey(chatListKey);
         }
       });
     return (): void => {
       cancelled = true;
     };
-  }, [workspaceId, containerId, hasRestoreTarget, chatListKey]);
+  }, [workspaceId, containerId, hasRestoreTarget, chatListKey, readRetry]);
 
   const [transcriptTab, setTranscriptTab] = useState<ChatTab | null>(null);
   const [transcriptLoading, setTranscriptLoading] = useState(false);
+  const transcriptKey = `${chatListKey}\0${selectedChatId}`;
+  const [transcriptFailedKey, setTranscriptFailedKey] = useState<string | null>(
+    null,
+  );
+  const selectedChatExists =
+    chats?.some((chat) => chat.chatId === selectedChatId) === true;
   useEffect(() => {
-    const selectedChatExists =
-      selectedChatId !== undefined &&
-      chats?.some((chat) => chat.chatId === selectedChatId) === true;
-    if (!selectedChatExists) {
+    setTranscriptFailedKey(null);
+    if (selectedChatId === undefined || !selectedChatExists) {
       setTranscriptTab(null);
       setTranscriptLoading(false);
       return;
@@ -405,13 +365,20 @@ export function ArchivedContainerView({
       })
       .catch(() => {
         if (cancelled) return;
-        setTranscriptTab(null);
+        setTranscriptFailedKey(transcriptKey);
         setTranscriptLoading(false);
       });
     return (): void => {
       cancelled = true;
     };
-  }, [workspaceId, containerId, selectedChatId, chats]);
+  }, [
+    workspaceId,
+    containerId,
+    selectedChatId,
+    selectedChatExists,
+    transcriptKey,
+    readRetry,
+  ]);
 
   const [pagingLoading, setPagingLoading] = useState(false);
   const pageInFlight = useRef(false);
@@ -425,13 +392,10 @@ export function ArchivedContainerView({
     setPagingLoading(false);
     setPagingError(null);
   }, [workspaceId, containerId, selectedChatId]);
-  // Memoized so the transcript rows (memoized on their `onLoadHistory` prop)
-  // keep a stable callback across unrelated view re-renders.
   const loadTranscriptPage = useCallback(
     async (older: boolean, turnId?: string): Promise<void> => {
       if (!transcriptTab) return;
       const initial = transcriptTab;
-      // A turn outside the loaded window walks the global history cursor.
       const knownTurn = turnId
         ? initial.transcriptWindow?.turns?.find((turn) => turn.id === turnId)
         : undefined;
@@ -484,7 +448,6 @@ export function ArchivedContainerView({
     [loadTranscriptPage],
   );
 
-  // ----- Pipelines -----
   const [executions, setExecutions] = useState<ExecutionSummary[] | null>(null);
   const [executionFailed, setExecutionFailed] = useState(false);
   const [executionRetry, setExecutionRetry] = useState(0);
@@ -530,7 +493,6 @@ export function ArchivedContainerView({
     [executions],
   );
 
-  // ----- Attachments & tracked plans -----
   const [attachments, setAttachments] = useState<
     WorkspaceAttachmentItem[] | null
   >(null);
@@ -541,6 +503,10 @@ export function ArchivedContainerView({
   } | null>(null);
   const plans =
     plansState?.scopeKey === plansScopeKey ? plansState.plans : null;
+  const [attachmentsFailedKey, setAttachmentsFailedKey] = useState<
+    string | null
+  >(null);
+  const [plansFailedKey, setPlansFailedKey] = useState<string | null>(null);
   useEffect(() => {
     if (kind !== 'worktree') {
       return;
@@ -548,6 +514,8 @@ export function ArchivedContainerView({
     let cancelled = false;
     setAttachments(null);
     setPlansState(null);
+    setAttachmentsFailedKey(null);
+    setPlansFailedKey(null);
     void window.api.archivedContainers
       .listAttachments({ projectId: workspaceId, containerId })
       .then((response) => {
@@ -557,7 +525,7 @@ export function ArchivedContainerView({
       })
       .catch(() => {
         if (!cancelled) {
-          setAttachments([]);
+          setAttachmentsFailedKey(plansScopeKey);
         }
       });
     void window.api.archivedContainers
@@ -569,13 +537,13 @@ export function ArchivedContainerView({
       })
       .catch(() => {
         if (!cancelled) {
-          setPlansState({ scopeKey: plansScopeKey, plans: [] });
+          setPlansFailedKey(plansScopeKey);
         }
       });
     return (): void => {
       cancelled = true;
     };
-  }, [workspaceId, containerId, kind, plansScopeKey]);
+  }, [workspaceId, containerId, kind, plansScopeKey, readRetry]);
 
   const viewerTabs = useMemo(() => {
     const tabs: Array<{ id: ArchivedViewerTab; label: string }> = [];
@@ -589,7 +557,10 @@ export function ArchivedContainerView({
       chats?.length ??
       (summary?.chatCount ?? 0) + (summary?.archivedChatCount ?? 0);
     if (showExistingTabBar || showCostTab) {
-      tabs.push({ id: 'chats', label: `Chats (${chatCount})` });
+      tabs.push({
+        id: 'chats',
+        label: chatsFailed ? 'Chats' : `Chats (${chatCount})`,
+      });
     }
     if (showExistingTabBar) {
       const pipelineCount =
@@ -617,6 +588,7 @@ export function ArchivedContainerView({
     changesTabAvailable,
     changesTabLabel,
     chats,
+    chatsFailed,
     executions,
     plans,
     showCostTab,
@@ -627,8 +599,6 @@ export function ArchivedContainerView({
     topLevelExecutions.length,
   ]);
 
-  // Like the chat list: land on the first plan when the list loads without a
-  // selection (or when the selection no longer exists).
   useEffect(() => {
     if (effectiveTab !== 'plans' || plans === null || plans.length === 0) {
       return;
@@ -664,13 +634,10 @@ export function ArchivedContainerView({
     [workspaceId, containerId],
   );
 
-  // ----- App Advisor UI-state reporting -----
   const uiStateSlice = useMemo(
     () => ({
       count: containerCount,
       viewerOpen: true,
-      // The overview list always sits beneath an open viewer (Back lands on
-      // it), so it is reported as open alongside the viewer.
       overviewOpen: true,
       workspaceId,
       viewerKind: kind,
@@ -702,9 +669,6 @@ export function ArchivedContainerView({
       ? chats?.find((chat) => chat.chatId === selectedChatId)
       : undefined;
 
-  // The chat list is a persistent left nav: land on the first non-archived
-  // chat when possible. Pre-archived inner chats remain collapsed by default,
-  // so never auto-select one that is hidden behind that disclosure.
   useEffect(() => {
     if (
       hasRestoreTarget ||
@@ -729,8 +693,6 @@ export function ArchivedContainerView({
     selectChat,
   ]);
 
-  // Display rule matches live worktree rows: explicit label wins, otherwise
-  // the recorded branch runs through the branch display-name mapper.
   const getBranchDisplayName = useBranchDisplayStore((s) => s.getDisplayName);
   const mappingsVersion = useBranchDisplayStore((s) => s.mappingsVersion);
   const displayName = useMemo(
@@ -749,7 +711,6 @@ export function ArchivedContainerView({
       data-testid="archived-container-view"
       className="flex min-h-0 flex-col"
     >
-      {/* Header */}
       <Surface
         variant="section"
         boundary="bottom"
@@ -758,6 +719,11 @@ export function ArchivedContainerView({
         padding="section-default"
         className="shrink-0 flex-wrap items-center"
       >
+        {leading === undefined && sidebarHidden ? (
+          <CollapsedTitlebarToggle />
+        ) : (
+          leading
+        )}
         {kind === 'worktree' ? (
           <BranchIcon size="sm" className="shrink-0 fg-secondary" />
         ) : (
@@ -811,10 +777,6 @@ export function ArchivedContainerView({
             </Tooltip>
           );
         })}
-        {/* Immutable archive-time pull requests, refreshed on demand. Read
-            only: the badge links out to the captured URL through the shared
-            external-open path and renders the same state colors and rich
-            tooltip as the live worktree top bar. */}
         {pullRequestEntries.map((entry) => {
           const number = entry.live?.prNumber ?? entry.captured?.number;
           const url = entry.live?.prUrl ?? entry.captured?.url;
@@ -827,9 +789,6 @@ export function ArchivedContainerView({
             return null;
           }
           const live = entry.live;
-          // Live status carries the CI/review/merge-readiness the shared
-          // tooltip renders; a capture-only entry says so explicitly instead
-          // of implying "no checks, no reviews".
           const tooltipPr: WorktreeRowPrStatus | null =
             live !== null
               ? {
@@ -908,10 +867,6 @@ export function ArchivedContainerView({
             </span>
           </Tooltip>
         )}
-        {/* Retained state: "Archived" (kept until deleted) or "Deleted"
-            (removed at expiry). Same icon vocabulary as the overview list
-            and the row menus, with the rich tooltip spelling out what each
-            state means for the retained data. */}
         <HoverCard
           dataTestId="archived-state-tooltip"
           surfaceClassName="min-w-55 max-w-80"
@@ -965,8 +920,6 @@ export function ArchivedContainerView({
               : '· Measuring size…'}
           </span>
         </Tooltip>
-        {/* Same shell as the worktree top bar's git actions
-            (`HeaderActionButton`): 28px pill, ghost tone, icon + label. */}
         <div className="ml-auto flex shrink-0 items-center gap-1">
           <HeaderActionButton
             tone="neutral"
@@ -1045,6 +998,10 @@ export function ArchivedContainerView({
           </HeaderActionButton>
         </div>
       </Surface>
+      <ActionFailureBanner
+        place={archiveFailurePlace(workspaceId)}
+        inset="page"
+      />
 
       {(summary?.version === 3 || partiallyRestored) && (
         <div className="flex shrink-0 flex-col gap-4 px-4 py-2">
@@ -1074,7 +1031,6 @@ export function ArchivedContainerView({
       )}
 
       {showTabBar && (
-        // The Cost tab overlays the stored tab without replacing it.
         <TabBar
           items={viewerTabs.map((tab) => ({
             id: tab.id,
@@ -1096,7 +1052,6 @@ export function ArchivedContainerView({
         />
       )}
 
-      {/* Body */}
       {costTabSelected ? (
         <div
           data-testid="archived-container-cost-view"
@@ -1144,7 +1099,15 @@ export function ArchivedContainerView({
           />
         </Suspense>
       ) : effectiveTab === 'chats' ? (
-        chats === null ? (
+        chatsFailed ? (
+          <div className="p-4">
+            <ErrorBanner
+              error="Couldn't load the chats in this archive."
+              errorSource="archive.chats"
+              onRetry={retryReads}
+            />
+          </div>
+        ) : chats === null ? (
           <DelayedLoadingPlaceholder slowNote="Still loading chats…">
             <ArchivedNavListSkeleton
               label="Loading chats"
@@ -1152,12 +1115,14 @@ export function ArchivedContainerView({
             />
           </DelayedLoadingPlaceholder>
         ) : chats.length === 0 ? (
-          <div className="flex min-h-30 flex-1 items-center justify-center text-s fg-secondary">
+          <div
+            data-testid="archived-chats-empty"
+            className="flex min-h-30 flex-1 items-center justify-center text-s fg-secondary"
+          >
             No chats were retained with this archive.
           </div>
         ) : (
           <div className="flex min-h-0 flex-1">
-            {/* Chat left nav: persistent list for quick transcript switching. */}
             <Surface
               variant="section"
               boundary="right"
@@ -1232,7 +1197,6 @@ export function ArchivedContainerView({
               )}
             </Surface>
 
-            {/* Transcript pane owns the viewport and title insets. */}
             <div className="flex min-h-0 flex-1 flex-col px-4 pb-4">
               <div className="flex shrink-0 items-center gap-2 py-2">
                 <span className="min-w-0 truncate text-xs font-medium fg-primary/85">
@@ -1246,8 +1210,6 @@ export function ArchivedContainerView({
                   </span>
                 )}
               </div>
-              {/* Explicit-height flex column: ChatMessageList's scroller is
-                  `absolute inset-0` and needs a resolved height. */}
               <Surface
                 variant="subtle"
                 className="flex flex-col min-h-0 flex-1 overflow-hidden"
@@ -1303,6 +1265,14 @@ export function ArchivedContainerView({
                       onClearQueuedMessage={() => undefined}
                     />
                   </Suspense>
+                ) : transcriptFailedKey === transcriptKey ? (
+                  <div className="p-4">
+                    <ErrorBanner
+                      error="Couldn't load this chat."
+                      errorSource="archive.transcript"
+                      onRetry={retryReads}
+                    />
+                  </div>
                 ) : (
                   <div className="flex flex-1 items-center justify-center text-s fg-secondary">
                     {selectedChatId !== undefined
@@ -1348,7 +1318,13 @@ export function ArchivedContainerView({
         </div>
       ) : effectiveTab === 'attachments' ? (
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
-          {attachments === null ? (
+          {attachmentsFailedKey === plansScopeKey ? (
+            <ErrorBanner
+              error="Couldn't load the attachments in this archive."
+              errorSource="archive.attachments"
+              onRetry={retryReads}
+            />
+          ) : attachments === null ? (
             <DelayedLoadingPlaceholder slowNote="Still loading attachments…">
               <ArchivedAttachmentListSkeleton />
             </DelayedLoadingPlaceholder>
@@ -1376,6 +1352,14 @@ export function ArchivedContainerView({
             </div>
           )}
         </div>
+      ) : plansFailedKey === plansScopeKey ? (
+        <div className="p-4">
+          <ErrorBanner
+            error="Couldn't load the plans in this archive."
+            errorSource="archive.plans"
+            onRetry={retryReads}
+          />
+        </div>
       ) : plans === null ? (
         <DelayedLoadingPlaceholder slowNote="Still loading plans…">
           <ArchivedNavListSkeleton
@@ -1385,11 +1369,10 @@ export function ArchivedContainerView({
         </DelayedLoadingPlaceholder>
       ) : plans.length === 0 ? (
         <div className="flex min-h-30 flex-1 items-center justify-center text-s fg-secondary">
-          No plans were retained with this archive.
+          This archive has no plans to show.
         </div>
       ) : (
         <div className="flex min-h-0 flex-1">
-          {/* Plan left nav: persistent list for quick plan switching. */}
           <Surface
             variant="section"
             boundary="right"
@@ -1416,7 +1399,6 @@ export function ArchivedContainerView({
             })}
           </Surface>
 
-          {/* Document pane for the selected plan. */}
           <div
             className={`flex min-h-0 flex-1 flex-col ${selectedPlan !== null ? 'px-4 pb-4' : ''}`}
           >

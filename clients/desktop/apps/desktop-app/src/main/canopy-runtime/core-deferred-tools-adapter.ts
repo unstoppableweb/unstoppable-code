@@ -10,12 +10,6 @@ function rethrowDaemonError(error: unknown): never {
   throw error;
 }
 
-/**
- * `core.agent.deferredTools.search` and `.load` on the desktop dispatcher
- * (CAN-5995 / CAN-9909). Calls route directly to `core-daemon` via
- * `daemon-deferred-tools-route.ts` on macOS, Linux, and Windows with no
- * in-process fallback.
- */
 export function createCoreDeferredToolsAdapter(): DesktopDomainAdapter {
   return {
     queries: {

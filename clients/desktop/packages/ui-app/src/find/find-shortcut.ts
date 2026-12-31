@@ -1,13 +1,3 @@
-/**
- * Cmd/Ctrl+F routing for the floating find bar (CAN-3048).
- *
- * The surface that owns the keydown target picks the bar's mode: the browser
- * chrome (`[data-browser-surface]`), else the nearest `[data-find-surface]`
- * marker (chat transcripts, file previews, plans, diagrams, and terminals),
- * else a host-provided fallback (the active panel group). Keydowns inside
- * the native browser page never reach the renderer; the main process
- * forwards those as a `find-in-page` browser shortcut event.
- */
 import {
   hasClosestMethod,
   isShortcutEvent,
@@ -34,7 +24,6 @@ export interface FindShortcutEvent extends ShortcutEventLike {
 
 const FIND_SURFACE_SELECTOR = '[data-find-surface], [data-browser-surface]';
 
-/** Structural so elements of a popped-out panel window qualify too. */
 function isElementLike(value: unknown): value is Element {
   return (
     typeof value === 'object' &&
@@ -58,7 +47,6 @@ function parseFindMode(value: string | null): FindSurfaceMode | null {
   }
 }
 
-/** Reads the find target a surface marker element declares. */
 export function readFindSurfaceElement(element: Element): FindTarget | null {
   if (element.hasAttribute('data-browser-surface')) {
     const browserId = element.getAttribute('data-browser-id');
@@ -76,11 +64,6 @@ function isRegistered(target: FindTarget | null): target is FindTarget {
   );
 }
 
-/**
- * The find target owning `target`: the open bar's own scope (a repeated
- * shortcut from inside the bar), the browser chrome, the nearest find
- * marker, or `fallback()`.
- */
 export function resolveFindTarget(
   target: EventTarget | null,
   fallback: () => FindTarget | null,
@@ -106,12 +89,6 @@ export function resolveFindTarget(
   return fallback();
 }
 
-/**
- * Fallback for a keydown that no surface owns (focus on the page body or on
- * panel chrome): the registered surface inside the active panel group, or
- * nothing when that group has none. Without a panel grid, the only
- * registered surface in the document (hidden surfaces are unregistered).
- */
 export function resolveFallbackFindTarget(
   doc: Document,
   activeGroupId: string | null,
@@ -134,12 +111,6 @@ export function resolveFallbackFindTarget(
   return registered.length === 1 ? registered[0] : null;
 }
 
-/**
- * Handles Cmd/Ctrl+F. Returns whether the bar opened (and the event was
- * claimed). Leaves the event untouched when another handler already claimed
- * it or no searchable surface resolves. Dialogs can search only their own
- * explicitly registered surfaces, never a background fallback.
- */
 export function runFindShortcut(
   event: FindShortcutEvent,
   fallback: () => FindTarget | null,

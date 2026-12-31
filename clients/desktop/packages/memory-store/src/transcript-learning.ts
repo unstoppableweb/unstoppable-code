@@ -14,10 +14,6 @@ import {
 export { redactMemoryContent, groundedChatFacts };
 export type { ChatEvidence, ChatExtraction };
 
-/**
- * Grounds extracted chat facts against the redacted evidence and prepares
- * owner-only inbox notes ready for {@link savePreparedInboxNote}.
- */
 export function renderGroundedChatNotes(input: {
   readonly evidence: readonly ChatEvidence[];
   readonly extraction: ChatExtraction;

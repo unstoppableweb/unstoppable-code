@@ -18,12 +18,7 @@ export interface SecretProtectionConformanceTestApi {
 
 export interface SecretProtectionConformanceSubject {
   readonly port: PlatformSecretProtectionServices;
-  /**
-   * Prompts the port has shown so far; a native harness counts calls that
-   * reach an interactive API. Every case fails without a count.
-   */
   readonly prompts: () => number;
-  /** Fault control; required unless the runner gets `withFaults: false`. */
   readonly faults?: Pick<FakeSecretProtection, 'inject' | 'clearFaults'>;
   dispose?(): Promise<void>;
 }
@@ -73,7 +68,6 @@ const INVALID_SLOT_NAMES = [
   'x'.repeat(65),
 ];
 
-/** Node's `Buffer` shape: `slice` returns a view, so `input.slice()` keeps caller memory. */
 class ViewSlicingBytes extends Uint8Array<ArrayBuffer> {
   override slice(start?: number, end?: number): Uint8Array<ArrayBuffer> {
     return this.subarray(start, end);
@@ -234,7 +228,6 @@ async function expectRejects(
     fail(`${what}: rejected with ${describeValue(String(settled.error))}`);
 }
 
-/** Backend outcomes resolve; a rejection where none is expected fails the case. */
 async function resolves<T>(what: string, run: () => Promise<T>): Promise<T> {
   try {
     return await run();
@@ -247,30 +240,22 @@ async function resolves<T>(what: string, run: () => Promise<T>): Promise<T> {
 async function forget(run: () => Promise<unknown>): Promise<void> {
   try {
     await run();
-  } catch {
-    // Ignored by design: cleanup only.
-  }
+  } catch {}
 }
 
 function macrotask(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-/** Starts the call now; a synchronous throw becomes a rejection. */
 function start(
   run: (signal: AbortSignal) => Promise<unknown>,
   signal: AbortSignal,
 ): Promise<unknown> {
   const pending = new Promise((resolve) => resolve(run(signal)));
-  // Handled later; this only keeps an early rejection from going unhandled.
   pending.catch(() => undefined);
   return pending;
 }
 
-/**
- * How an aborted call settled; any rejection other than the signal reason
- * fails. Unbounded: a port that hangs fails on the test runner's timeout.
- */
 type AbortOutcome =
   | { readonly resolved: true; readonly value: unknown }
   | { readonly resolved: false };
@@ -290,10 +275,6 @@ async function outcomeAfterAbort(
   }
 }
 
-/**
- * Judges an aborted mutation by the slot it left (`landed`): a rejection
- * promises nothing changed, `done` that it changed, `uncertain` allows either.
- */
 function checkAbortedMutation(
   outcome: AbortOutcome,
   kinds: Readonly<Record<string, readonly string[]>>,
@@ -317,18 +298,11 @@ function materialOf(value: unknown): unknown {
     : undefined;
 }
 
-/**
- * The contract every `PlatformSecretProtectionServices` meets. Adapters run
- * the available-backend cases against a disposable store; the fake, or any
- * harness with `faults`, also runs the fault cases.
- */
 export function runSecretProtectionConformance(
   t: SecretProtectionConformanceTestApi,
   makeSubject: MakeSecretProtectionSubject,
   options: {
-    /** Make it unique per run when the store is shared, such as a real keychain. */
     readonly slotPrefix?: string;
-    /** False for real adapters, which cannot inject faults. Default true. */
     readonly withFaults?: boolean;
   } = {},
 ): void {
@@ -339,7 +313,6 @@ export function runSecretProtectionConformance(
     port: PlatformSecretProtectionServices,
     slot: PlatformKeySlot,
     faults: SecretProtectionConformanceSubject['faults'],
-    /** Prompts since the case started. */
     prompted: () => number,
   ) => Promise<void> | void;
 
@@ -386,7 +359,6 @@ export function runSecretProtectionConformance(
     );
     return kindOf(result, DELETE_KINDS);
   }
-  /** `null` only for `absent`; a `corrupt` or `blocked` read fails the case. */
   async function readBytes(
     port: PlatformSecretProtectionServices,
     slot: PlatformKeySlot,
@@ -399,10 +371,6 @@ export function runSecretProtectionConformance(
     const detail = result.kind === 'blocked' ? ` (${result.reason})` : '';
     return fail(`${what}: read ${kind}${detail}, expected present or absent`);
   }
-  /**
-   * After a delete reads as absent, `create` must write, then the slot is
-   * deleted again. Catches a read path that hides a slot the backend kept.
-   */
   async function expectCreatable(
     port: PlatformSecretProtectionServices,
     slot: PlatformKeySlot,
@@ -413,7 +381,6 @@ export function runSecretProtectionConformance(
       fail(`${what}: read absent, but create returned ${created}`);
     expectEqual(await remove(port, slot), 'deleted', `${what}: cleanup`);
   }
-  /** After a `deleted` result: the slot reads absent and is creatable. */
   async function expectGone(
     port: PlatformSecretProtectionServices,
     slot: PlatformKeySlot,
@@ -430,7 +397,6 @@ export function runSecretProtectionConformance(
       fail(`the prompt observer returned ${describeValue(count)}`);
     return count;
   }
-  /** The slot after a call settled; it must not change a macrotask later. */
   async function settledBytes(
     port: PlatformSecretProtectionServices,
     slot: PlatformKeySlot,
@@ -455,7 +421,6 @@ export function runSecretProtectionConformance(
     controller.abort(reason);
     return outcomeAfterAbort(pending, reason, what);
   }
-  /** Aborts a call an injected `abort` fault holds; fails if nothing holds it. */
   async function abortHeld(
     run: (signal: AbortSignal) => Promise<unknown>,
     what: string,
@@ -487,11 +452,9 @@ export function runSecretProtectionConformance(
         const start = promptCount(subject);
         const prompted = (): number => promptCount(subject) - start;
         await body(port, slot, faults, prompted);
-        // Available-backend cases make only status and `interaction: 'never'` calls.
         if (!needsFaults) expectEqual(prompted(), 0, 'prompts');
       } finally {
         faults?.clearFaults();
-        // Best-effort cleanup; a failure here must not hide the case's own.
         await forget(() => port.deleteKeySlot(slot, never()));
         await subject.dispose?.();
       }
@@ -655,7 +618,6 @@ export function runSecretProtectionConformance(
             isTypeError,
             `write ${size} bytes`,
           );
-        // Untyped callers; method parameters are bivariant, so no cast.
         const loose: {
           readKeySlot(...args: readonly unknown[]): Promise<unknown>;
           writeKeySlot(...args: readonly unknown[]): Promise<unknown>;
@@ -748,7 +710,6 @@ export function runSecretProtectionConformance(
             when,
             'status',
           );
-          // A resolved status is the one the backend returned.
           if (status.resolved)
             expectEqual(checkState(status.value), state, 'aborted status');
           const read = await abortPending(
@@ -877,7 +838,6 @@ export function runSecretProtectionConformance(
       readonly inject: Parameters<FakeSecretProtection['inject']>[0];
       readonly state: string;
       readonly never: PlatformKeySlotBlockReason;
-      /** Whether an `allowed` call may prompt past it. */
       readonly promptable: boolean;
     }[] = [
       {
@@ -1118,7 +1078,6 @@ export function runSecretProtectionConformance(
         ];
         for (const { what, run } of reads) {
           faults?.inject({ kind: 'abort' });
-          // The held call has no backend result to return.
           if ((await abortHeld(run, what)).resolved)
             fail(`${what}: resolved instead of rejecting`);
         }

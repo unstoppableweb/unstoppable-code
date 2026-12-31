@@ -2,17 +2,11 @@ import { isCDPRecord, readCDPInteger, readCDPString } from './cdp-decode';
 
 export interface ExecutionContextInfo {
   frameId: string;
-  /** The world name; empty for main worlds. */
   name: string;
   isolated: boolean;
   isDefault: boolean;
 }
 
-/**
- * The execution contexts each session reports through
- * `Runtime.executionContextCreated`, per frame. Ids are only meaningful in
- * their session.
- */
 export class ExecutionContexts {
   private readonly bySession = new Map<
     string,
@@ -81,7 +75,6 @@ export class ExecutionContexts {
     );
   }
 
-  /** Isolated worlds of a frame, oldest first, without the excluded names. */
   public isolated(
     frameId: string,
     sessionId: string,
@@ -94,7 +87,6 @@ export class ExecutionContexts {
       .map(([id]) => id);
   }
 
-  /** Contexts of a frame with this world name, newest first. */
   public named(frameId: string, sessionId: string, name: string): number[] {
     return this.frameContexts(frameId, sessionId)
       .filter(([, context]) => context.name === name)
@@ -102,7 +94,6 @@ export class ExecutionContexts {
       .reverse();
   }
 
-  /** The frame's main-world (default) context; the newest if several. */
   public mainWorld(frameId: string, sessionId: string): number | undefined {
     let found: number | undefined;
     for (const [id, context] of this.frameContexts(frameId, sessionId)) {

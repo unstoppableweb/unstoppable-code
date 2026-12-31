@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  useCallback,
   useEffect,
   useId,
   useRef,
@@ -17,6 +18,7 @@ import {
   FolderIcon,
   GitIcon,
   MoreHorizontalIcon,
+  ProjectGitIcon,
   RetryIcon,
   TrashIcon,
 } from '../icons/AppIcons';
@@ -50,6 +52,7 @@ import {
 } from './RepositoryPaging';
 import type { GitHubRepositoryPickerRow } from './GitHubRepositoryPicker';
 import { OptionalProjectLabel } from './AddProjectDialog';
+import { ProjectOptionToggle } from './ProjectOptionToggle';
 import { ProjectBrowseAvatar, repositoryOwner } from './ProjectBrowseAvatar';
 
 export {
@@ -66,7 +69,6 @@ export interface ProjectRepository {
   readonly isPrivate?: boolean;
 }
 
-/** GitHub names ignore case. Other hosts can have distinct paths by case. */
 export function projectRepositoryKey(repo: ProjectRepository): string {
   return repo.github ? repo.fullName.toLowerCase() : repo.fullName;
 }
@@ -174,7 +176,6 @@ function ProjectCloneStatus({
   );
 }
 
-/** The containing row establishes the stacking context for this fill. */
 function ProjectCloneProgress({
   percent,
 }: {
@@ -216,8 +217,6 @@ function AttachmentRow({
   readonly path: string;
   readonly disabled: boolean;
   readonly kind: 'folder' | 'github' | 'git';
-  // Organization summaries can use the GitHub glyph for other Git hosts.
-  // Only a confirmed GitHub repository may request an owner image.
   readonly githubOwner?: string | undefined;
   readonly remove?: () => void;
   readonly retry?: () => void;
@@ -295,8 +294,6 @@ function AttachmentRow({
 export type FolderDropRejection = 'file' | 'multiple';
 export type ProjectFolderDrag = 'folder' | 'unknown' | FolderDropRejection;
 
-// During dragover Chromium hides the entry. A blank MIME type can also
-// be an extensionless file, so the drop handler still checks the entry.
 export function inspectProjectFolderDrag(
   data: DataTransfer,
 ): ProjectFolderDrag {
@@ -403,17 +400,19 @@ export function InitializeGitField({
   disabled,
   onChange,
 }: {
-  readonly checked?: boolean;
+  readonly checked: boolean;
   readonly disabled?: boolean;
-  readonly onChange?: (checked: boolean) => void;
+  readonly onChange: (checked: boolean) => void;
 }): JSX.Element {
   return (
-    <ChoiceField
-      label={<span className="text-xs select-none">Initialize Git</span>}
-      data-testid="add-workspace-init-git"
+    <ProjectOptionToggle
+      icon={ProjectGitIcon}
+      label="Track changes with Git"
+      explanation="Save versions of your files on this computer and restore them later. No GitHub account needed."
+      toggleTestId="add-workspace-init-git"
       checked={checked}
       disabled={disabled}
-      onChange={(event) => onChange?.(event.target.checked)}
+      onChange={onChange}
     />
   );
 }
@@ -463,7 +462,6 @@ export function ProjectFolderField({
 
 const repositoryTile = `${sourceTile} relative isolate overflow-clip py-0.5 not-first:rounded-t-field-button-md not-last:rounded-b-field-button-md pointer-coarse:py-0`;
 
-/** Organization setup reports one progress value for the entire project. */
 export function ProjectRepositorySummary({
   repositories,
   progress,
@@ -801,10 +799,19 @@ export function ProjectBrowseList({
   );
 }
 
+const ROWS_WHILE_SLIDING = 12;
+
 export function ProjectRepositoryPicker(
   props: MultipleRepositories | SingleRepository,
 ): JSX.Element {
-  const { loading, retry, cancel } = props;
+  const { retry, cancel } = props;
+  const [openedLoading] = useState(props.loading);
+  const [opened] = useState(props);
+  const [entered, setEntered] = useState(false);
+  const markEntered = useCallback((): void => setEntered(true), []);
+  const holding = openedLoading && !entered;
+  const listed = entered ? props : opened;
+  const loading = listed.loading || holding;
   const single = props.mode === 'single' ? props : undefined;
   const other = props.mode === 'single' ? undefined : props.otherComputers;
   const githubAvailable =
@@ -822,7 +829,6 @@ export function ProjectRepositoryPicker(
   }, [openOther]);
   const panelId = useId();
   const kind = single ? 'radio' : 'checkbox';
-  // A restored choice may arrive with the first page, after the sheet mounts.
   const [pendingId, setPendingId] = useState<string>();
   const pickedId = pendingId ?? single?.selectedId;
   const [selected, setSelected] = useState(() =>
@@ -833,15 +839,15 @@ export function ProjectRepositoryPicker(
   const query = localSearch.trim().toLowerCase();
   const keys = new Set(selected.map(projectRepositoryKey));
   const rows =
-    props.mode === 'single'
-      ? props.repositories.map((repo) => ({
+    listed.mode === 'single'
+      ? listed.repositories.map((repo) => ({
           ...repo,
           name: repo.fullName.slice(repo.fullName.indexOf('/') + 1),
           github: true,
           checked: repo.id === pickedId,
           choose: (): void => setPendingId(repo.id),
         }))
-      : props.repositories
+      : listed.repositories
           .filter((repo) => repo.fullName.toLowerCase().includes(query))
           .map((repo) => {
             const id = projectRepositoryKey(repo);
@@ -869,7 +875,9 @@ export function ProjectRepositoryPicker(
         rows.some((row) => row.checked && !row.unavailableReason)
       : selected.length !== props.attached.length ||
         props.attached.some((repo) => !keys.has(projectRepositoryKey(repo)));
-  const failed = props.mode === 'single' ? Boolean(props.error) : props.failed;
+  const failed =
+    !holding &&
+    (listed.mode === 'single' ? Boolean(listed.error) : listed.failed);
   const paging = single?.paging;
   const searchRef = useRef<HTMLInputElement>(null);
   const { rowRefs, beginLoad } = useLoadMoreFocus<HTMLInputElement>(
@@ -878,6 +886,8 @@ export function ProjectRepositoryPicker(
     rows.length,
   );
   const settled = !loading && !failed;
+  const clipped = !entered && rows.length > ROWS_WHILE_SLIDING;
+  const visibleRows = clipped ? rows.slice(0, ROWS_WHILE_SLIDING) : rows;
   const emptyMessage = single?.noMatchMessage ?? 'No repositories found';
   const github = (
     <ProjectBrowseList
@@ -892,7 +902,7 @@ export function ProjectRepositoryPicker(
       testId={single?.testId}
       loading={loading}
       emptyMessage={emptyMessage}
-      rows={rows.map((repo) => {
+      rows={visibleRows.map((repo) => {
         const owner = repositoryOwner(repo.fullName);
         return {
           ...repo,
@@ -959,7 +969,7 @@ export function ProjectRepositoryPicker(
         ) : null
       }
     >
-      {settled && paging?.hasMore && (
+      {settled && !clipped && paging?.hasMore && (
         <PagingFooter
           sheet
           paging={paging}
@@ -971,7 +981,7 @@ export function ProjectRepositoryPicker(
           }}
         />
       )}
-      {single?.notice && (
+      {!holding && single?.notice && (
         <div className="pt-3">
           <Notice data-testid={`${single.testId}-notice`}>
             {single.notice}
@@ -1002,10 +1012,9 @@ export function ProjectRepositoryPicker(
       maxHeight="min(640px, 100%)"
       maxWidth="md"
       motion="stack-sheet"
-      // Start a cold fetch with room for a full page. Cached short lists
-      // still open at their natural height.
       height={!showOther && loading ? 'min(640px, 100%)' : undefined}
       retainContentHeight
+      onEntered={markEntered}
       footer={
         showOther ? undefined : (
           <>

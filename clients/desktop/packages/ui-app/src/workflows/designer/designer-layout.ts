@@ -9,7 +9,6 @@ export const DESIGNER_PANEL_MAX_WIDTH = 600;
 
 export type DesignerStepPlacement = 'beside' | 'drill-in';
 
-/** 384 beside Tree, 320 beside List. */
 export function defaultDesignerPanelWidth(view: TreeListView): number {
   return view === 'tree' ? 384 : 320;
 }
@@ -18,7 +17,6 @@ export function designerViewMinimum(view: TreeListView): number {
   return view === 'tree' ? TREE_VIEW_MINIMUM : LIST_VIEW_MINIMUM;
 }
 
-/** Keep the view usable before placing details beside it. */
 export function designerStepPlacement(
   paneWidth: number,
   view: TreeListView,
@@ -32,7 +30,6 @@ export function designerStepPlacement(
     : 'drill-in';
 }
 
-/** Leave room for the view's minimum width, while preserving the default. */
 export function designerPanelMaxWidth(
   paneWidth: number,
   view: TreeListView,
@@ -65,7 +62,6 @@ export interface DesignerSelectableStep {
   readonly stepIndex: number;
 }
 
-/** Steps omitted from the editable set remain visible, but are not selectable. */
 export function designerSelectableSteps(
   stack: { readonly nodes: readonly WorkflowDesignerNode[] },
   editableKeys?: ReadonlySet<string>,

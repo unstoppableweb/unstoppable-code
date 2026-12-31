@@ -11,38 +11,21 @@ import {
 import { orderSidebarWorkspaces } from '@/lib/sidebar-ordering';
 import { isWorkspaceInContext } from '@/lib/automationContextScope';
 
-/**
- * Partition of the sorted workspace list into the always-visible list and the
- * collapsed "Hidden Projects" group, matching `WorktreeManager`'s
- * `visibleProjects` / `hiddenProjects` derivations exactly.
- */
 export interface SidebarWorkspacePartition {
   sortedProjects: SidebarItem[];
   visibleProjects: SidebarItem[];
   hiddenProjects: SidebarItem[];
 }
 
-/** Sort a workspace list ascending by `order`, without mutating the input. */
 export function sortProjectsByOrder(projects: SidebarItem[]): SidebarItem[] {
   return [...projects].sort((left, right) => left.order - right.order);
 }
 
-/** Ordering inputs for the top-level Projects section (CAN-1074). */
 export interface SidebarWorkspaceOrderingOptions {
-  /** Section sort mode from `PreferencesData.sidebarProjectSortMode`. */
   sortMode?: SidebarSortMode;
-  /**
-   * Workspace id -> epoch-ms activity watermark, for workspaces that carry no
-   * intrinsic timestamp (cowork). See `workspaceRecencyMs`.
-   */
   recencyOverrides?: ReadonlyMap<string, number>;
 }
 
-/**
- * Apply the persisted `order` as the manual baseline, then layer pin + recency
- * ordering on top. Pinned workspaces always lead, and the unpinned tail is
- * recency-sorted unless the section is in manual mode.
- */
 export function sortProjectsForSidebar(
   projects: SidebarItem[],
   options?: SidebarWorkspaceOrderingOptions,
@@ -54,29 +37,11 @@ export function sortProjectsForSidebar(
   );
 }
 
-/**
- * Derive the visible/hidden workspace partition. Parity with `WorktreeManager`:
- * - A workspace whose id is in `hiddenWorkspaceIds` is fully filtered out of
- *   both lists.
- * - A workspace with `alwaysShow !== false` is always visible.
- * - A workspace with `alwaysShow === false` is visible only while it has at
- *   least one non-hidden worktree; otherwise it drops into the hidden group.
- *
- * Ordering is pin-then-mode (CAN-1074); pass `ordering` to opt into the
- * `'last-updated'` mode (the default is `'manual'`) or to supply cowork
- * recency.
- */
 export function partitionSidebarWorkspaces(
   projects: SidebarItem[],
   hiddenWorkspaceIds: readonly string[],
   ordering?: SidebarWorkspaceOrderingOptions,
-  /**
-   * Selected Personal/organization context (CAN-2954). Rows owned by another
-   * context are dropped from every list before the hidden filter applies;
-   * omit to keep the unscoped list.
-   */
   context?: WorkspaceContext,
-  /** Existing Personal checkouts linked to this organization’s catalog. */
   linkedPersonalWorkspaceIds: readonly string[] = [],
 ): SidebarWorkspacePartition {
   const linkedPersonalIds = new Set(linkedPersonalWorkspaceIds);
@@ -108,7 +73,6 @@ export function partitionSidebarWorkspaces(
   return { sortedProjects, visibleProjects, hiddenProjects };
 }
 
-/** Per-worktree activity key sets consumed by {@link buildWorktreeStatusMap}. */
 export interface WorktreeStatusKeySets {
   unreadWorktreeKeys: Set<string>;
   unseenPipelineWorktreeKeys: Set<string>;
@@ -119,12 +83,6 @@ export interface WorktreeStatusKeySets {
   pipelinePausedWorktreeKeys: Set<string>;
 }
 
-/**
- * Compute the `${projectId}/${worktreeId}` → UI-status map over the given
- * projects, matching `WorktreeManager`'s `worktreeStatusMap` derivation. The
- * caller passes the union of visible + hidden projects so hidden-group rows
- * still resolve a status.
- */
 export function buildWorktreeStatusMap(
   projects: SidebarItem[],
   keys: WorktreeStatusKeySets,

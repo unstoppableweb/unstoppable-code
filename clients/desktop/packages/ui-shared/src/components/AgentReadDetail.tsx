@@ -28,10 +28,6 @@ export interface AgentReadDetailItem {
   readonly label: string;
 }
 
-/**
- * A shared agent's plugins and skills as rows, worded as a local agent's
- * (`Skill: …`, `Plugin: …`), on desktop and the Portal alike.
- */
 export function sharedAgentDetailItems(
   plugins: readonly ShareablePluginRef[],
 ): AgentReadDetailItem[] {
@@ -49,11 +45,9 @@ const DEFAULT_MODEL_HINT =
 
 const SOURCE_HINTS: Readonly<Partial<Record<string, string>>> = {
   Local: 'Saved on this computer. Only you can use it until you share it.',
-  // The owner reads their own share's page too, so it names no sharer.
   Shared: 'Shared with you or by you. Install it to use it in your chats.',
 };
 
-/** "Skill: review" as its kind and its name; any other label as a name. */
 function splitItemLabel(label: string): { type: string; name: string } {
   const at = label.indexOf(': ');
   return at > 0
@@ -63,27 +57,12 @@ function splitItemLabel(label: string): { type: string; name: string } {
 
 type AgentDetailTab = 'instructions' | 'items';
 
-/**
- * Agents, by their entry id, whose Plugins & skills tab opened one of its
- * items, so the page lands back on that tab when the person comes back with
- * the back arrow. A fresh visit to the agent still opens on Instructions.
- */
 const tabToRestore = new Map<string, AgentDetailTab>();
 
-/**
- * Forgets every tab a back arrow would restore. The host calls it when the
- * agent pages are left some other way than the back arrow (a breadcrumb, or
- * another page of the app), so reopening an agent from the list is a fresh
- * visit on Instructions.
- */
 export function clearAgentDetailTabRestore(): void {
   tabToRestore.clear();
 }
 
-/**
- * The plugins and skills an agent uses: the Customize list's tiles when the
- * host resolved them, each opening its own page; otherwise Type and Name rows.
- */
 function AgentItems({
   items,
   entries,
@@ -119,7 +98,6 @@ function AgentItems({
             key: 'name',
             header: 'Name',
             overflow: 'wrap',
-            // Skill and plugin names come from the user's own setup.
             render: (item) => (
               <span className={`font-medium ${REPLAY_BLOCK_CLASS}`}>
                 {splitItemLabel(item.label).name}
@@ -163,55 +141,29 @@ function AgentItems({
 }
 
 export interface AgentReadDetailProps {
-  /** The tile's name and description, so the header matches the list row. */
   readonly name: string;
-  /**
-   * The tile's entry id. It keys the tab the back arrow restores, so another
-   * agent with the same name (a local one and a share) never lands on it.
-   * Without one, every visit opens on Instructions.
-   */
   readonly entityId?: string;
   readonly description?: string;
   readonly logo: ReactNode;
   readonly publisher?: ReactNode;
-  /** `[⋯] [Edit] [Share] [Installed]`, as a `DetailActionBar`. */
   readonly actions?: ReactNode;
   readonly actionsNotice?: ReactNode;
-  /** Where it comes from: Local, Shared. */
   readonly source?: string;
-  /** The model it runs on, as `describeAgentBaseModel` words it. */
   readonly baseModel?: string;
-  /** Its provider's logo, as the model picker draws it. */
   readonly baseModelIcon?: ReactNode;
-  /** A failure of the page's own reads, said under the facts. */
   readonly notice?: ReactNode;
-  /** The plugins and skills it uses, as rows when no tiles can be shown. */
   readonly items: readonly AgentReadDetailItem[];
-  /**
-   * The Customize tiles of the plugins and skills it uses, which open their
-   * own pages. Shown on the Plugins & skills tab in place of the rows.
-   */
   readonly itemEntries?: readonly UnifiedPluginEntry[];
-  /** Selections that no tile stands for, said under the tiles. */
   readonly unresolvedItems?: readonly string[];
   readonly onOpenItem?: (entry: UnifiedPluginEntry) => void;
   readonly McpServerLogoComponent?: ComponentType<McpServerLogoProps>;
-  /** Its instructions, on the first tab. */
   readonly instructions: string;
-  /**
-   * Shown in place of the tabs while the agent loads or when it can't be
-   * read.
-   */
   readonly contentsNotice?: ReactNode;
   readonly settings?: ReactNode;
   readonly related?: ReactNode;
   readonly dataTestId?: string;
 }
 
-/**
- * New Customize's agent page on the shared detail layout, for a local agent
- * and a team share on desktop and the Portal.
- */
 export function AgentReadDetail({
   name,
   entityId,
@@ -235,8 +187,6 @@ export function AgentReadDetail({
   related,
   dataTestId = 'agent-detail',
 }: AgentReadDetailProps): JSX.Element {
-  // The tab belongs to the agent shown: another agent in the same mounted
-  // page starts on Instructions.
   const identity = entityId ?? name;
   const [picked, setPicked] = useState<{
     readonly identity: string;
@@ -265,13 +215,11 @@ export function AgentReadDetail({
     <DetailEntityTypeProvider kind="agent">
       <CapabilityDetailLayout
         dataTestId={dataTestId}
-        // A monogram shows the agent name's first letter: masked with it.
         logo={
           <span className={`inline-flex shrink-0 ${REPLAY_MASK_CLASS}`}>
             {logo}
           </span>
         }
-        // An agent's name is its author's own.
         title={<span className={REPLAY_MASK_CLASS}>{name}</span>}
         titleId="plugin-detail-title"
         publisher={publisher}
@@ -335,8 +283,6 @@ export function AgentReadDetail({
                   {
                     id: 'items',
                     label: 'Plugins & skills',
-                    // What the tab lists: its tiles (which fold a plugin
-                    // listed twice) and the selections no tile stands for.
                     count: itemEntries
                       ? itemEntries.length + (unresolvedItems?.length ?? 0)
                       : items.length,
@@ -358,7 +304,6 @@ export function AgentReadDetail({
                 className="pt-4"
               >
                 {tab === 'instructions' ? (
-                  // Instructions are prompt content: blocked.
                   <div className={REPLAY_BLOCK_CLASS}>
                     <AgentInstructionsMarkdown
                       instructions={instructions}

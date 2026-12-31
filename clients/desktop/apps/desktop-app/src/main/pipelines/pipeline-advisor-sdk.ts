@@ -47,23 +47,17 @@ import {
   type CodexSpeedRouteEvidence,
 } from '@canopy/core-runtime/node/agent/providers/codex';
 
-/** Lease for an ephemeral advisor thread; a turn takes minutes at most. */
 const CODEX_THREAD_LEASE_MS = 60 * 60_000;
 
 export interface PipelineAdvisorSdkTurnInput {
   waitForQuotaRecovery?: AccountProxyQuotaWait;
   abortController?: AbortController;
   provider: 'claude' | 'codex';
-  /** The resolved provider; a local Ollama model runs on the Claude harness. */
   providerType?: 'claude' | 'ollama' | 'codex';
   model: string;
   modelConfig?: AgentModelConfig;
   envOverride?: Record<string, string>;
   codexConfig?: CodexConfig;
-  /**
-   * Trusted route facts of the resolved helper invocation, used to admit the
-   * exact Codex speed. Omitted facts are derived from `model`.
-   */
   codexSpeedRoute?: Pick<
     CodexSpeedRouteEvidence,
     'selectedModel' | 'modelSource' | 'providerType' | 'gateway'
@@ -110,15 +104,11 @@ export async function runPipelineAdvisorSdkTurn(
   input: PipelineAdvisorSdkTurnInput,
 ): Promise<PipelineAdvisorSdkTurnResult> {
   assertHelperWorkerContext('runPipelineAdvisorSdkTurn');
-  // Every attempt, including one after a quota wait, starts a new session
-  // with the whole digest (CAN-10327): resuming would send the continue text
-  // alone and leave a fresh thread without the run data.
   return runWithTransientAgentRetry({
     provider: input.provider,
     model: input.model,
     signal: input.abortController?.signal,
     waitForQuotaRecovery: input.waitForQuotaRecovery,
-    // Preserve the advisor's existing non-quota failure policy.
     delaysMs: [],
     runAttempt: (captureEvent) =>
       input.provider === 'claude'
@@ -171,15 +161,8 @@ async function runClaudeAdvisorTurn(
           },
         },
         settingSources: [],
-        // The run digest is the whole input (CAN-10327): no file tools and no
-        // Claude Code preset, so the request stays within the budget the
-        // digest was cut to. Each attempt is a new session that nothing
-        // resumes, so none is written to disk; observability keeps the
-        // transcript.
         tools: [],
         allowedTools: [],
-        // No ambient or claude.ai MCP servers, whose schemas would arrive
-        // inline and outside the digest budget.
         strictMcpConfig: true,
         persistSession: false,
         abortController: input.abortController,
@@ -189,9 +172,6 @@ async function runClaudeAdvisorTurn(
           schema: input.schema,
         },
         ...thinkingOptions,
-        // Merge with the thinking settings (Ultra sets `ultracode`) so the
-        // spread cannot drop the native-memory suppression applied while local
-        // memory is enabled (CAN-1969).
         ...claudeNativeMemoryOptions(
           localMemoryEnabled,
           thinkingOptions.settings,
@@ -275,9 +255,6 @@ async function runCodexAdvisorTurn(
     runtime: 'agent',
     ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
   });
-  // Admit the exact requested speed before starting or resuming the thread.
-  // A rejection fails this advisor turn through the service's existing
-  // failure path; no other speed is attempted.
   const route = input.codexSpeedRoute;
   const admission = await admitCodexSpeed(
     readCodexSpeedRecord(input.modelConfig) ?? DEFAULT_CODEX_SPEED,
@@ -291,7 +268,6 @@ async function runCodexAdvisorTurn(
       providerType: route?.providerType ?? null,
       gateway: route?.gateway ?? null,
       codexConfig: input.codexConfig ?? null,
-      // The only environment this helper applies to its Codex process.
       environment: workspaceEnvironment.environment,
       mockProvider: false,
     },
@@ -308,17 +284,12 @@ async function runCodexAdvisorTurn(
         }
       : {}),
   };
-  // Report-only posture (CAN-10327): no shell, MCP servers, web search or
-  // filesystem beyond Codex's runtime paths, so the turn's input is the run
-  // digest alone and cannot grow by reading the execution directory.
   const reportOnly = await prepareCodexReportOnlyThreadParams(
     service.admin(),
     input.executionDataDir,
     {
       ...input.codexConfig,
       service_tier: codexServiceTierForModelConfig(input.modelConfig),
-      // Merged last so no override spread can drop the native-memory
-      // suppression applied while local memory is enabled (CAN-1969).
       ...codexNativeMemoryThreadConfig(
         await readLocalMemoryEnabledPreference(),
       ),
@@ -334,8 +305,6 @@ async function runCodexAdvisorTurn(
     config: reportOnly.config,
   };
   const capabilitySnapshotId = 'codex-capabilities-empty-v1';
-  // Nothing resumes an advisor thread, so like the structured helpers it is
-  // ephemeral and its capability lease expires (CAN-10327).
   const startFreshThread = (): Promise<CodexThreadHandle> =>
     service.startThread({
       params: {
@@ -355,16 +324,12 @@ async function runCodexAdvisorTurn(
     });
   let thread = await startFreshThread();
 
-  // Usage of attempts that a retry replaced, so the turn's cost counts them.
   let discardedUsage: HelperUsage = {};
   try {
     let prompt = input.userPrompt;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
         if (attempt > 0) {
-          // A retry starts a new thread with the whole prompt (CAN-10327):
-          // the failed attempt's input may not be in the old thread, and
-          // adding to it would put the digest in the request twice.
           await thread.unsubscribe().catch(() => {});
           thread = await startFreshThread();
         }
@@ -479,8 +444,6 @@ function buildCodexStructuredOutputRetryPrompt(
   userPrompt: string,
   failureMessage: string,
 ): string {
-  // The instructions are the thread's developer instructions and the schema
-  // its outputSchema, so neither is repeated here.
   return [
     userPrompt,
     '',

@@ -6,11 +6,6 @@ import type {
 
 const FACET_KEYS = ['claude', 'codex', 'codexCompatibility'] as const;
 
-/**
- * The install identity a materialization pins (CAN-4123 D11): a SHA-256 over
- * the catalog row's version, facets and the marketplace update stamp. Paths
- * are hashed, never returned.
- */
 export function pluginCatalogRevision(
   plugin: PluginInfo,
   marketplace: MarketplaceInfo,
@@ -41,7 +36,6 @@ export function pluginCatalogRevision(
   });
 }
 
-/** The providers a session can load this plugin for. */
 export function pluginCatalogProviders(
   plugin: PluginInfo,
 ): ('claude' | 'codex')[] {

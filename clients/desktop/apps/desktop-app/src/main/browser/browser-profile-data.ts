@@ -44,7 +44,6 @@ const inDomain = (value: string, domain: string): boolean => {
   return host === domain || host.endsWith(`.${domain}`);
 };
 
-/** One app-owned composition root. No caller can inject an actor or native locator. */
 export class BrowserProfileData {
   private readonly profiles = getBrowserProfileService();
   readonly jobs = new BrowserDataJobs(
@@ -237,7 +236,6 @@ export class BrowserProfileData {
       } finally {
         this.recoveringScratch = false;
       }
-      // Fences are installed before any browser admission, including cold tabs.
       await this.maintenance.recover();
     })().catch((error) => {
       this.initialization = undefined;
@@ -427,7 +425,6 @@ export class BrowserProfileData {
         this.browser.captureProfileViews(preview.profileId),
       );
     await this.inventory.cancelProfile(preview.profileId);
-    // Reset replay may already have advanced the catalog; retire the exact old store separately.
     const current = await this.profiles.repository.get(preview.profileId);
     const native =
       current.storageGeneration === preview.storageGeneration
@@ -448,7 +445,6 @@ export class BrowserProfileData {
         owner.storageGeneration === preview.storageGeneration,
     );
     if (!native) return;
-    // Disposal's service promise does not itself prove native renderer termination.
     const remaining = webContents
       .getAllWebContents()
       .filter((contents) => contents.session === native);
@@ -478,7 +474,7 @@ export class BrowserProfileData {
     const operation = preview.operation;
     if (operation.kind !== 'site') return;
     const control = this.controls.get(preview.profileId);
-    if (!control) return; // No native directory existed; there are no stores to mutate.
+    if (!control) return;
     const observations = await this.observations.read(
       preview.profileId,
       preview.storageGeneration,

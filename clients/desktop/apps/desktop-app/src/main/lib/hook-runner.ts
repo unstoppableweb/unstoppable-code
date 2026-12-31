@@ -28,17 +28,21 @@ import type {
   InitiatedWorkSkipCode,
   LiveHookRun,
 } from '@canopy/core-runtime/node/initiated-work';
+import { NO_BOT_MODE_ORIGINS } from '@canopy/protocol/bots/bot-mode-origins';
 import {
   initiatedWorkNoClientPolicy,
+  type HookRunCause,
   type InitiatedWorkGate,
   type InitiatedWorkRunResult,
 } from '@canopy/protocol/canopy-core';
 import {
   getHookFiring,
   getHookInitiatedWork,
+  getHookQueue,
   hookIdentity,
   type HookIdentity,
 } from './hook-initiated-work';
+import { hookShutdown, hookShutdownSignal } from './hook-shutdown';
 import { sendToWindow } from './window-send';
 
 interface ActiveHookRun {
@@ -55,27 +59,16 @@ export interface RunHookOptions {
   hook: HookDescriptor;
   cwd: string;
   invocation: 'automatic' | 'manual';
-  /**
-   * Whether the worktree's pause applies. Automatic firings enforce it; a
-   * manual run bypasses it explicitly.
-   */
+  startedByPerson?: true;
   pause: HookPausePolicy;
+  cause?: HookRunCause;
   timeoutSeconds?: number | null;
   currentSnapshot?: PersistedPrSnapshotFileV1;
   currentSnapshotPath?: string;
   previousSnapshotPath?: string;
   env?: NodeJS.ProcessEnv;
-  /** The firing's stable identity; a repeat returns the recorded run. */
   occurrenceKey?: string;
-  /**
-   * The run's operation when its firing was already accepted with the state
-   * that fired it (CAN-4145); the run starts under it instead of a new one.
-   */
   acceptedOperationId?: string;
-  /**
-   * Whether a client is connected. A hook whose actions defer without a
-   * client (a hook chat) waits for one; without this the run never waits.
-   */
   clientPresence?: InitiatedWorkClientPresence;
   getWindow: () => BrowserWindow | null;
   onEnqueued?: () => void;
@@ -98,29 +91,19 @@ const activeHookRunListeners = new Set<() => void>();
 const externalActiveHookRunProviders = new Set<
   () => Array<{ projectId: string; worktreeId: string }>
 >();
-let hooksHeldForShutdown = false;
 
-/** Returns whether `holdHooksForShutdown()` has stopped new hook starts. */
 export function isHooksHeldForShutdown(): boolean {
-  return hooksHeldForShutdown;
+  return hookShutdownSignal.aborted;
 }
 
 function notifyActiveHookRunsChanged(): void {
   activeHookRunListeners.forEach((listener): void => {
-    // A throwing subscriber must not disturb hook execution or other
-    // listeners; this registry is observational only.
     try {
       listener();
-    } catch {
-      // Ignore listener failures.
-    }
+    } catch {}
   });
 }
 
-/**
- * Registers an external active-hook provider (such as daemon-hosted runs) so
- * runtime status and Auto Delete observe active hooks across execution hosts.
- */
 export function registerExternalActiveHookRunProvider(
   provider: () => Array<{ projectId: string; worktreeId: string }>,
 ): () => void {
@@ -130,7 +113,6 @@ export function registerExternalActiveHookRunProvider(
   };
 }
 
-/** Notifies runtime-status and Auto Delete subscribers when an external hook starts or settles. */
 export function notifyExternalActiveHookRunsChanged(): void {
   notifyActiveHookRunsChanged();
 }
@@ -256,25 +238,17 @@ async function launchPipelineAction(args: {
   };
 }
 
-/** How main runs a daemon-asked terminal: its stop, and where its lines go. */
 export interface DaemonHookTerminal {
   readonly signal: AbortSignal;
   readonly onLines: (lines: readonly string[]) => void;
 }
 
-/**
- * Launches one chat or workflow action of a firing that runs on core-daemon,
- * when the daemon asks (CAN-9913 H1). The daemon already ran the commands
- * and the chat's if-command gate before it; main launches under its own run
- * and returns the lines for the daemon's run log. With `terminal`, it runs
- * the interactive terminal action as an in-process run would, to its exit
- * (H2b); its lines go to `onLines` only, never to a log of main's own.
- */
 export async function launchDaemonHookAction(
   options: RunHookOptions,
   control: InitiatedWorkRunControl,
   index: number,
   terminal?: DaemonHookTerminal,
+  definitionSource?: HookDescriptor['definitionSource'],
 ): Promise<{ response: HookRunResponse; lines: string[] }> {
   const action = options.hook.actions[index];
   const env = buildHookEnv(
@@ -289,7 +263,6 @@ export async function launchDaemonHookAction(
   if (terminal) {
     if (action?.type !== 'command' || action.interactive !== true)
       throw new Error('This hook action is not an interactive terminal.');
-    // Stopped first: nothing launches.
     terminal.signal.throwIfAborted();
     const response = toHookRunResponse(
       await runShellScript({
@@ -336,6 +309,8 @@ export async function launchDaemonHookAction(
     projectId: options.projectId,
     worktreeId: options.worktreeId,
     action,
+    actions: options.hook.actions,
+    definitionSource,
     prompt: references
       ? action.prompt
       : interpolateHookPrompt(action.prompt, env),
@@ -346,6 +321,14 @@ export async function launchDaemonHookAction(
         }
       : {}),
     triggerName: options.hook.triggerName,
+    ...(options.startedByPerson && { botModeOrigins: NO_BOT_MODE_ORIGINS }),
+    hookSource: {
+      hookKey: options.hook.hookKey,
+      triggerName: options.hook.triggerName,
+      target: options.hook.target,
+      ...(repoId !== undefined && { repoId }),
+      pause: options.pause,
+    },
     getWindow: options.getWindow,
     ...(options.hook.target === 'workspace-repo' && repoId
       ? { selectedRepoId: repoId }
@@ -421,7 +404,6 @@ function toRunResult(response: HookRunResponse): InitiatedWorkRunResult {
   };
 }
 
-/** Shared per-target FIFO admission queue spanning Electron and daemon hook runs. */
 const sharedHookTargetQueues = new Map<string, Promise<void>>();
 
 export function serializeHookTargetExecution<T>(
@@ -468,11 +450,6 @@ export interface DaemonHookTeardownHandlers {
 
 const daemonHookTeardowns = new Set<DaemonHookTeardownHandlers>();
 
-/**
- * Runs an admitted firing on `core-daemon` (CAN-9909 H1), already inside its
- * target's turn. It rejects, before anything is sent, a run the daemon can't
- * take: no hook runs in process (CAN-9909).
- */
 export type DaemonHookExecutor = (
   options: RunHookOptions,
   control: InitiatedWorkRunControl,
@@ -480,7 +457,6 @@ export type DaemonHookExecutor = (
 
 let daemonHookExecutor: DaemonHookExecutor | null = null;
 
-/** Connects the daemon hook route as the executor of every hook run. */
 export function registerDaemonHookExecutor(
   executor: DaemonHookExecutor,
 ): () => void {
@@ -490,10 +466,6 @@ export function registerDaemonHookExecutor(
   };
 }
 
-/**
- * Connects daemon-hosted hook runs to Electron's worktree, repository and
- * shutdown teardown hooks so removing a checkout awaits daemon cancellation.
- */
 export function registerDaemonHookTeardown(
   handlers: DaemonHookTeardownHandlers,
 ): () => void {
@@ -528,10 +500,6 @@ async function executeHookActionsSerialized(
 ): Promise<HookRunResponse> {
   registeredRun.running = true;
   notifyActiveHookRunsChanged();
-  // core-daemon runs every hook and is the only writer of its run log
-  // (CAN-9909): automatic firings, and manual runs a restart resumes under
-  // their recorded operation. Main never runs one itself; the executor
-  // refuses, before anything is sent, a run the daemon can't take.
   if (!daemonHookExecutor) {
     throw new CanopyOperationError({
       kind: 'unavailable',
@@ -543,7 +511,6 @@ async function executeHookActionsSerialized(
   return daemonHookExecutor(options, control);
 }
 
-/** A repeated firing answers with the run its first firing recorded. */
 async function recordedHookRunResponse(
   operationId: string,
 ): Promise<HookRunResponse> {
@@ -597,17 +564,11 @@ function toHookRunResponseFromFiring(
   }
 }
 
-/**
- * Tells the window a paused hook's firing was recorded as skipped. A skip
- * that carries a code was not a pause (the pause state could not be read,
- * CAN-7094), so the window is not told the hook is paused.
- */
 export function announceHookSkippedPaused(args: {
   projectId: string;
   worktreeId: string;
   hook: HookDescriptor;
   window: BrowserWindow | null;
-  /** The skip's code, from its submission or its acceptance. */
   skipCode: InitiatedWorkSkipCode | undefined;
 }): void {
   if (args.skipCode !== undefined) return;
@@ -625,7 +586,6 @@ function hookNeedsClient(hook: HookDescriptor): boolean {
   );
 }
 
-/** What the engine runs for a prepared hook: its client policy and actions. */
 function hookRunBody(
   options: RunHookOptions,
   registeredRun: ActiveHookRun | null,
@@ -702,33 +662,24 @@ function registerHookRun(
   };
 }
 
-/** What a firing names before its hook's configuration is read. */
 interface HookFiringRequest {
   projectId: string;
   worktreeId: string;
   hook: HookIdentity;
   invocation: 'automatic' | 'manual';
   pause: HookPausePolicy;
+  cause?: HookRunCause;
   occurrenceKey?: string;
   acceptedOperationId?: string;
   getWindow: () => BrowserWindow | null;
-  /** The hook the window is told about when its pause skips the firing. */
   describedHook?: HookDescriptor;
 }
 
-/** A source's answer once a firing's configuration-free gates let it in. */
 type HookRunPreparation =
   | { kind: 'unconfigured'; response: HookRunResponse }
   | { kind: 'refused'; gate: InitiatedWorkGate; error: Error }
   | { kind: 'ready'; options: RunHookOptions };
 
-/**
- * Fire a hook through the core hook source, which decides its pause, split
- * lock, deletion fence and owner gates. `prepare` reads the hook's
- * configuration once the gates that need none let it in. Hooks for one repo
- * target of a worktree run one at a time in the order they were fired. The
- * promise rejects with the host's error for a refused run.
- */
 function fireHook(
   request: HookFiringRequest,
   prepare: () => Promise<HookRunPreparation>,
@@ -736,8 +687,6 @@ function fireHook(
   let execution: Promise<HookRunResponse> = Promise.resolve(
     buildCancelledHookRunResponse('Hook run cancelled before start.'),
   );
-  // Registered at once, so a stop reaches a firing whose gates are still
-  // being decided; a stopped or refused firing unregisters when it settles.
   const registered = registerHookRun(request, () => execution);
   let firing: Promise<HookFireResult<HookRunResponse>>;
   try {
@@ -747,6 +696,7 @@ function fireHook(
       hook: hookIdentity(request.hook),
       invocation: request.invocation,
       pause: request.pause,
+      ...(request.cause ? { cause: request.cause } : {}),
       ...(request.occurrenceKey !== undefined
         ? { occurrenceKey: request.occurrenceKey }
         : {}),
@@ -797,18 +747,12 @@ function fireHook(
   return execution;
 }
 
-/** Fire a hook whose configuration the source already read. */
 export function runHook(options: RunHookOptions): Promise<HookRunResponse> {
   return fireHook({ ...options, describedHook: options.hook }, () =>
     Promise.resolve({ kind: 'ready', options }),
   );
 }
 
-/**
- * The body of a hook run a restart interrupted before it started, rebuilt
- * from its current configuration (CAN-4145). The engine runs it under its
- * recorded operation, after the gates the core hook source decides again.
- */
 export function resumedHookRunBody(
   options: RunHookOptions,
 ): Pick<
@@ -817,8 +761,6 @@ export function resumedHookRunBody(
 > {
   return {
     ...hookRunBody(options, null),
-    // Registered only once it starts: a stop before then reaches it through
-    // the engine, which ends it without running it.
     execute: async (control) => {
       let execution: Promise<HookRunResponse> = Promise.resolve(
         buildCancelledHookRunResponse('Hook run cancelled.'),
@@ -837,7 +779,6 @@ export function resumedHookRunBody(
 
 const HOOK_STOP_PRINCIPAL = 'desktop-core';
 
-/** Cancel the selected runs through their operations and wait for them. */
 async function cancelHookRuns(
   select: (run: LiveHookRun) => boolean,
   runs: readonly ActiveHookRun[],
@@ -867,8 +808,6 @@ export async function stopRunningHook(
     request.hookKey,
   );
   const runs = Array.from(activeHookRuns.get(activeKey) ?? []);
-  // Runs a restart recovered are stopped through the engine even before
-  // they start and register here.
   await cancelHookRuns(
     (run) =>
       run.scope.workspaceId === request.projectId &&
@@ -930,30 +869,12 @@ export async function stopHooksForWorktree(args: {
   ]);
 }
 
-export function stopAllRunningHooks(): void {
-  const runs = registeredRunsWhere(() => true);
-  if (runs.length > 0) {
-    void cancelHookRuns(() => true, runs, 'The app is shutting down.').catch(
-      () => {},
-    );
-  }
-  for (const handler of daemonHookTeardowns) {
-    void handler.stopAll().catch(() => {});
-  }
-}
-
-/**
- * At app shutdown, start no more hooks and stop the ones that started.
- * Accepted runs that have not started stay queued in the ledger and resume
- * after the restart (CAN-4145).
- */
 export function holdHooksForShutdown(): void {
-  hooksHeldForShutdown = true;
+  hookShutdown.abort();
   try {
     getHookInitiatedWork().stopStarting();
-  } catch {
-    // No runtime is accepting work, so nothing can start.
-  }
+    getHookQueue().stopRecovery?.();
+  } catch {}
   const runs = registeredRunsWhere((run) => run.running);
   if (runs.length > 0) {
     void cancelHookRuns(

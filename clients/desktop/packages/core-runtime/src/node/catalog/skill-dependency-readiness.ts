@@ -5,22 +5,6 @@ import {
   type SkillDependency,
 } from '@canopy/protocol/skills';
 
-/*
- * CAN-9911: `core.catalog.skill.dependencyReadiness.get`, the local readiness
- * of what a shared skill names (Electron main's skills/skill-dependency-
- * readiness.ts). An MCP server is matched by name as main's
- * `getMcpServerStatusByName` (mcp/connection-status.ts) matches it, a plugin
- * against the cached invocable inventory. Nothing is required, so an unmet
- * requirement warns and never makes the skill read as unusable.
- *
- * DEBT (CAN-9911): `evaluateRequirements`, `UNKNOWN_REQUIREMENT` and
- * `mcpRequirementAvailability` are copies of main's
- * `evaluatePipelinePackageRequirements`, `UNKNOWN_REQUIREMENT` and
- * `mcpRequirementAvailability` (pipelines/pipeline-package-service.ts), which
- * L4 owns and has open (#14115). Fold both copies into one shared module when
- * L4 lets the originals move; until then a change to either side changes both.
- */
-
 type Requirement = PipelinePackageEnvironmentRequirement;
 type RequirementAvailability = {
   status: 'available' | 'missing' | 'unknown';
@@ -31,7 +15,6 @@ export type SkillDependencyReadiness = {
   requirements: Array<Requirement & RequirementAvailability>;
 };
 
-/** A local MCP index row, as far as matching by name needs it. */
 export interface McpServerNameRow {
   readonly id: string;
   readonly name: string;
@@ -39,11 +22,8 @@ export interface McpServerNameRow {
 }
 
 export interface SkillDependencyReadinessPorts {
-  /** The local MCP index rows, in index order. */
   readonly mcpIndex: () => Promise<readonly McpServerNameRow[]>;
-  /** Every local MCP server's status, as `core.catalog.mcpServer.status.list` answers. */
   readonly mcpStatuses: () => Promise<readonly CatalogMcpServerStatusEntry[]>;
-  /** The cached inventory's plugin names, lowercased; null without a cache. */
   readonly pluginNames: () => Promise<ReadonlySet<string> | null>;
 }
 
@@ -96,12 +76,10 @@ function mcpRequirementAvailability(
   return UNKNOWN_REQUIREMENT;
 }
 
-/** `connection-status.ts` normalizeServerName. */
 export function normalizeMcpServerName(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '');
 }
 
-/** `getMcpServerStatusByName`'s match: id, name or catalog key, ignoring case and separators. */
 export function findMcpServerByName(
   rows: readonly McpServerNameRow[],
   name: string,
@@ -129,8 +107,6 @@ export async function readSkillDependencyReadiness(
   )
     ? await ports.pluginNames().catch(() => null)
     : null;
-  // One read of the index and statuses for every MCP requirement; a failed
-  // read is unknown for each, as main's per-name read fails.
   let local:
     | Promise<{
         index: readonly McpServerNameRow[];
@@ -159,7 +135,6 @@ export async function readSkillDependencyReadiness(
           const entry = findMcpServerByName(index, requirement.displayName);
           if (!entry) return mcpRequirementAvailability(null);
           const status = statuses.find((row) => row.serverId === entry.id);
-          // Listed without a status: the index moved between reads.
           if (!status) {
             incomplete = true;
             return UNKNOWN_REQUIREMENT;
@@ -170,7 +145,6 @@ export async function readSkillDependencyReadiness(
           return UNKNOWN_REQUIREMENT;
         }
       }
-      // The only other kind a skill dependency produces is a plugin.
       if (!plugins) return UNKNOWN_REQUIREMENT;
       return plugins.has(requirement.displayName.toLowerCase())
         ? { status: 'available', detail: 'Plugin is installed.' }

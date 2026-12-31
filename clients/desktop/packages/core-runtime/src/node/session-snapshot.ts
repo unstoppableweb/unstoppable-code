@@ -14,8 +14,6 @@ function pairKey(workspace: string, tree: string): string {
   return JSON.stringify([workspace, tree]);
 }
 
-// Row offsets refer only to this request's presentation details in main.
-// The daemon selects and joins the rows. It never keeps chat data between reads.
 function compose(
   input: SessionSnapshotParams,
   revision: number,
@@ -128,8 +126,6 @@ export function createSessionSnapshotModule(): RuntimeModule {
       queries: {
         'core.sidebar.session.snapshot': (input) => compose(input, revision),
       },
-      // One main peer fans the event out to all local and paired windows. Return
-      // it on that peer's request so a reconnect cannot lose a subscription.
       instructions: {
         'core.sidebar.session.invalidate': () => ({
           type: 'stale' as const,

@@ -1,23 +1,3 @@
-/**
- * E2E-only React work counters for the desktop performance harness.
- *
- * React reports every commit to `__REACT_DEVTOOLS_GLOBAL_HOOK__` if one
- * exists when `react-dom` loads. This module installs a minimal hook that
- * counts commits and the fibers that performed work in each (React sets the
- * `PerformedWork` flag on a component fiber whose render function ran), and
- * exposes `window.__CANOPY_REACT_WORK__` so the harness can read and reset
- * the counts.
- *
- * It is never imported by the renderer bundle. E2E builds inject it as a
- * classic inline script ahead of the module entry (see
- * `apps/desktop-app/src/main/build/renderer-react-work-hook.ts`): a preload
- * runs in an isolated world `react-dom` cannot see, and a module import would
- * run after the vendor chunk. Production builds never inject it, the
- * `__CANOPY_E2E__` guard compiles the installer to a no-op, and the
- * production renderer build fails if its output installs a hook.
- */
-
-/** React's `PerformedWork` fiber flag (`ReactFiberFlags`). */
 const PERFORMED_WORK = 0b1;
 
 const DEVTOOLS_HOOK_KEY = '__REACT_DEVTOOLS_GLOBAL_HOOK__';
@@ -28,10 +8,6 @@ export interface ReactWorkCounters {
 }
 
 export interface ReactWorkMilestones {
-  /**
-   * `performance.now()` at the page's first commit: the J1 journey's React
-   * mount milestone. Page-lifetime, so a counter reset keeps it.
-   */
   firstCommitAtMs?: number;
   rendererPreferencesReadyAtMs?: number;
   appPreferencesAppliedAtMs?: number;
@@ -42,7 +18,6 @@ export interface ReactWorkMilestones {
 }
 
 export interface ReactWorkSnapshot {
-  /** Changes on every reset and page load, so resets are detectable. */
   generation: string;
   counters: ReactWorkCounters;
   milestones: ReactWorkMilestones;
@@ -242,11 +217,6 @@ function isFiberLike(value: unknown): value is FiberLike {
   );
 }
 
-/**
- * Fibers in a committed root that performed work in that commit. A child list
- * shared with the previous commit belongs to a subtree React reused without
- * rendering, whose flags describe an earlier commit, so it is skipped.
- */
 export function countPerformedWorkFibers(
   root: unknown,
   performed?: CommitFiberBuffer,
@@ -316,7 +286,6 @@ export function createReactWorkHook(
           ? { fibers: [], overflow: false }
           : undefined;
         performedWorkFibers += countPerformedWorkFibers(args[1], performed);
-        // Both counters are complete here. React catches hook errors and logs once in development.
         if (!performed || !actions) return;
         const open = [...actions.values()];
         try {
@@ -371,17 +340,11 @@ export function createReactWorkHook(
   };
 }
 
-/**
- * Installs the counting hook and its query on `target` (the page's global
- * object) in E2E builds. Never replaces an existing DevTools hook.
- */
 export function installReactWorkHook(target: object): boolean {
   if (!__CANOPY_E2E__) return false;
   if (Reflect.has(target, DEVTOOLS_HOOK_KEY)) return false;
   const { hook, query } = createReactWorkHook();
   Object.defineProperties(target, {
-    // Writable, like the DevTools extension's own hook, so a script that
-    // replaces it never throws. React keeps the hook it injected into.
     __REACT_DEVTOOLS_GLOBAL_HOOK__: {
       configurable: true,
       writable: true,

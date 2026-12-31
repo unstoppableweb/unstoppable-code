@@ -12,6 +12,7 @@ import {
   PIPELINE_NOW_OWNED_ERROR_CODE,
   PIPELINE_NOW_OWNED_MESSAGE,
   type Pipeline,
+  type PipelineExecutionInitiator,
   type PipelineExecutionScope,
   type ResolvedPipelineExecutionTarget,
 } from '@canopy/execution-engine/types/pipeline';
@@ -33,6 +34,7 @@ import {
   resolveBackgroundTargetContext,
 } from '../services/background-execution-context';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
+import { pairedProjectRefusal } from '../automations/paired-schedule-limit';
 import type { PipelineHostTarget } from './host-task-resolution';
 import {
   isPipelineLocalMetadataReadable,
@@ -45,22 +47,16 @@ import {
   updateUserPipelineMetadata,
 } from './pipeline-local-metadata-client';
 
-/** The selected owner, or Personal while organization projects are off. */
 export async function selectedOwnerContext(): Promise<string> {
   if (!backgroundExecutionContextEnabled()) return 'personal';
   return (await captureBackgroundExecutionContext()) ?? 'personal';
 }
 
-/** Whether `pipelineId` names a pipeline in the local user pipeline store. */
 export function isLocalUserPipeline(pipelineId: string): boolean {
   const stored = getStoredPipelinePathWithSource(pipelineId);
   return stored.success && stored.data?.source === 'user';
 }
 
-/**
- * The stored owner of a user pipeline. A legacy pipeline without one takes
- * the selected owner now and keeps it.
- */
 export async function getUserPipelineOwner(
   pipelineId: string,
 ): Promise<string> {
@@ -70,7 +66,6 @@ export async function getUserPipelineOwner(
   return resolveUserPipelineOwner(pipelineId, metadata.owner);
 }
 
-/** Reinstalls also need the approval from the same pre-binding snapshot. */
 export async function getUserPipelineOwnerAndMetadata(
   pipelineId: string,
 ): Promise<{ owner: string; previous: PipelineLocalMetadata }> {
@@ -93,7 +88,6 @@ async function resolveUserPipelineOwner(
   return owner;
 }
 
-/** A competing first use can bind the definition while main authorizes it. */
 export async function bindUnownedUserPipeline(
   pipelineId: string,
   requestedOwner: string,
@@ -114,15 +108,10 @@ export async function bindUnownedUserPipeline(
 
 type OwnerResult = { owner: string } | { refusal: string };
 
-/**
- * A run owner, plus the legacy unowned user pipeline the caller binds to it
- * once the run is authorized.
- */
 type ExecutionOwnerResult =
   | { owner: string; bindUserPipelineId?: string }
   | { refusal: string; code?: typeof PIPELINE_NOW_OWNED_ERROR_CODE };
 
-/** A person's start found the pipeline bound to another owner meanwhile. */
 export class PipelineNowOwnedError extends Error {
   readonly code = PIPELINE_NOW_OWNED_ERROR_CODE;
 
@@ -136,22 +125,12 @@ export const CHOOSE_RUN_OWNER_MESSAGE = 'Choose an owner for this run.';
 export const RUN_OWNER_UNAVAILABLE_MESSAGE =
   "That owner isn't available. Choose another owner.";
 
-/**
- * Whether `requestedOwner` is an owner a person may choose: a serialized
- * workspace context, and Personal while organization projects are off.
- * Membership is checked when the run is authorized.
- */
 export function isAcceptableRequestedOwner(requestedOwner: string): boolean {
   const parsed = parseWorkspaceContext(requestedOwner);
   if (parsed === null) return false;
   return backgroundExecutionContextEnabled() || parsed.kind === 'personal';
 }
 
-/**
- * The saved local owner of a user pipeline, for the single-pipeline read.
- * Throws while stored owners can't be read, so the pipeline never appears
- * unowned.
- */
 export function readUserPipelineLocalRunOwner(
   pipelineId: string,
 ): string | undefined {
@@ -164,7 +143,6 @@ export function readUserPipelineLocalRunOwner(
   }).owner;
 }
 
-/** Whether the signed-in account has an organization to choose. */
 async function accountHasOrganizations(): Promise<boolean> {
   const service = getWorkspaceContextService();
   await service.initialize();
@@ -172,10 +150,6 @@ async function accountHasOrganizations(): Promise<boolean> {
   return service.getState().organizations.length > 0;
 }
 
-/**
- * A person's global run: a saved local owner is authoritative; otherwise the
- * person must choose one. Main never defaults an owner for a person.
- */
 async function resolvePersonGlobalOwner(
   requestedOwner: string | undefined,
   userPipelineId: string | undefined,
@@ -185,12 +159,9 @@ async function resolvePersonGlobalOwner(
     !isAcceptableRequestedOwner(requestedOwner)
   )
     return { refusal: RUN_OWNER_UNAVAILABLE_MESSAGE };
-  // Without organizations every run is Personal, even for a pipeline saved
-  // under an organization; that saved owner is left unchanged.
   if (!backgroundExecutionContextEnabled()) return { owner: 'personal' };
   let saved: string | undefined;
   if (userPipelineId !== undefined) {
-    // An owner that can't be read refuses the run, like an unknown project.
     const metadata = await readUserPipelineMetadata(
       userPipelineId,
       'ownership',
@@ -206,7 +177,6 @@ async function resolvePersonGlobalOwner(
       ? undefined
       : parseWorkspaceContext(requestedOwner);
   if (saved !== undefined) {
-    // The pipeline may have become owned after the dialog read it.
     const stored = parseWorkspaceContext(saved);
     if (requested && (!stored || !isSameWorkspaceContext(requested, stored)))
       return {
@@ -216,8 +186,6 @@ async function resolvePersonGlobalOwner(
     return { owner: saved };
   }
   if (!requested) return { refusal: CHOOSE_RUN_OWNER_MESSAGE };
-  // Personal is only a choice when there is an organization to choose
-  // instead; a fixed Personal owner runs without binding the pipeline.
   const chosen =
     requested.kind !== 'personal' || (await accountHasOrganizations());
   return {
@@ -229,33 +197,17 @@ async function resolvePersonGlobalOwner(
 }
 
 export interface ExecutionOwnerRequest {
-  /** A trusted caller's binding: hook, automation, agent, or foreground org dispatch. */
   explicit: string | undefined;
-  /** The selected context captured at dispatch (absent with the flag off). */
   captured: string | undefined;
   scope: PipelineExecutionScope | undefined;
   parentExecutionId: string | undefined;
   projectId: string | undefined;
   worktreeId: string | undefined;
   target?: ResolvedPipelineExecutionTarget;
-  /** Set only when the run's pipeline is in the local user pipeline store. */
   userPipelineId: string | undefined;
-  /**
-   * Present when a person starts the run. `requestedOwner` is their choice
-   * for a global run of an unowned definition.
-   */
   person?: { requestedOwner: string | undefined };
 }
 
-/**
- * The owner every top-level run records in `execution_context`: an explicit
- * binding; for a person's global run, the pipeline's saved owner or the
- * owner they chose; for another global run of a user pipeline, the
- * pipeline's owner; for any other run without a project, the selected
- * context; otherwise the target project's saved owner (App Advisor's is
- * Personal). With organization projects off, everything but an explicit
- * binding is Personal.
- */
 export async function resolveExecutionOwnerContext(
   request: ExecutionOwnerRequest,
 ): Promise<ExecutionOwnerResult> {
@@ -274,7 +226,6 @@ export async function resolveExecutionOwnerContext(
     );
   if (!backgroundExecutionContextEnabled()) return { owner: 'personal' };
   if (request.userPipelineId !== undefined && topLevelGlobal) {
-    // An owner that can't be read refuses the run, like an unknown project.
     const metadata = await readUserPipelineMetadata(
       request.userPipelineId,
       'ownership',
@@ -303,10 +254,6 @@ export async function resolveExecutionOwnerContext(
   return { owner: serializeWorkspaceContext(saved) };
 }
 
-/**
- * The owner of a pipeline an agent writes inside a project: that project's
- * saved owner, or the selected context for App Advisor.
- */
 export async function agentPipelineOwnerContext(target: {
   projectId: string;
   worktreeId?: string;
@@ -319,10 +266,6 @@ export async function agentPipelineOwnerContext(target: {
   return { owner: serializeWorkspaceContext(saved) };
 }
 
-/**
- * A run's owner from its `execution_context`, one rule for the host owner
- * check and the pipeline sender: absent is Personal, unparseable is unknown.
- */
 export function pipelineHostCallerOwner(
   executionContext: string | undefined,
 ): ProjectOwnerContext | { kind: 'unknown' } {
@@ -333,11 +276,6 @@ export function pipelineHostCallerOwner(
   );
 }
 
-/**
- * A Personal project linked to the caller's organization runs in that
- * organization, as {@link resolveBackgroundTargetContext} decides for the run
- * itself, so a run bound to the organization may target it.
- */
 async function isPersonalProjectLinkedToCaller(
   caller: ResolvedProjectOwner,
   target: ProjectOwnerTarget,
@@ -395,18 +333,16 @@ async function sameOwnerTargetError(
   }
 }
 
-/**
- * Host steps' owner check. The caller's `executionContext` is the owner the
- * run recorded at dispatch ({@link resolveExecutionOwnerContext}), the same
- * value child-run targets are checked against. Another owner's project reads
- * exactly like a missing one; an owner that can't be resolved fails closed.
- * App Advisor isn't owner-limited. Not flag-gated.
- */
 export async function assertPipelineHostTargetOwner(
   caller: PipelineHostActionCaller,
   target: PipelineHostTarget,
 ): Promise<void> {
   if (target.kind === 'bot') return;
+  const refused = await pairedProjectRefusal(
+    caller.initiator,
+    target.projectId,
+  );
+  if (refused !== null) throw new PipelineHostRefusal('not_found', refused);
   const access = await sameOwnerTargetAccess(caller.executionContext, {
     projectId: target.projectId,
     ...(target.taskId !== undefined ? { worktreeId: target.taskId } : {}),
@@ -427,15 +363,17 @@ export async function assertPipelineHostTargetOwner(
   }
 }
 
-/**
- * Refuse a `run-pipeline` worktree target another owner holds. The message
- * names only the ID the author wrote. Not flag-gated.
- */
 export async function assertRunPipelineTargetOwner(args: {
   executionContext: string | undefined;
+  initiator?: PipelineExecutionInitiator | undefined;
   target: PipelineOwnershipWorktreeTarget | ResolvedPipelineExecutionTarget;
 }): Promise<void> {
   if (args.target.scope !== 'worktree') return;
+  const refused = await pairedProjectRefusal(
+    args.initiator,
+    args.target.workspace_id,
+  );
+  if (refused !== null) throw new Error(refused);
   const error = await sameOwnerTargetError(args.executionContext, {
     projectId: args.target.workspace_id,
     worktreeId: args.target.worktree_id,
@@ -455,7 +393,6 @@ const HOST_STEP_PROJECT_INPUTS: Readonly<Record<string, readonly string[]>> = {
   'builtin/wait-for-agent-reply': ['project_id'],
 };
 
-/** The literal project a host step names, if any; expressions are checked at run time. */
 function literalHostStepProject(step: {
   uses?: string;
   with?: Record<string, unknown>;
@@ -471,12 +408,6 @@ function literalHostStepProject(step: {
   return undefined;
 }
 
-/**
- * Check the literal `run-pipeline` worktree targets of a pipeline that can
- * run globally against the owner it is saved in. A project-scoped pipeline
- * takes its target project's owner at run time, so it is not checked here.
- * Returns the first refusal, or `null`.
- */
 export async function validatePipelineOwnerTargetsOnSave(
   pipeline: Pipeline,
   ownerContext: string,
@@ -485,7 +416,6 @@ export async function validatePipelineOwnerTargetsOnSave(
   try {
     normalized = normalizePipeline(pipeline);
   } catch {
-    // Invalid pipelines are refused by the store's own validation.
     return null;
   }
   if (!normalized.scope.includes('global')) return null;
@@ -518,7 +448,12 @@ export async function validatePipelineOwnerTargetsOnSave(
 export function createDesktopPipelineOwnershipPort(): PipelineOwnershipPort {
   return {
     authorizeTarget: assertRunPipelineTargetOwner,
-    readAgentAuthor: (locator) =>
-      readPipelineLocalMetadata(locator).agentAuthor,
+    readAgentAuthor: (locator) => {
+      const author = readPipelineLocalMetadata(locator).agentAuthor;
+      if (author === undefined) return undefined;
+      const { turnOrigin, ...rest } = author;
+      void turnOrigin;
+      return rest;
+    },
   };
 }

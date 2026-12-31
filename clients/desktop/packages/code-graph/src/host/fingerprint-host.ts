@@ -10,9 +10,7 @@ export type CodeGraphFingerprintWorkerResponse =
   | { ok: true; fingerprint: string }
   | { ok: false; message: string };
 
-/** Host facts the fingerprint host cannot read for itself. */
 export interface CodeGraphFingerprintHostFacts {
-  /** The Git executable the host runs. */
   readonly gitExecutable: string;
 }
 
@@ -70,7 +68,6 @@ async function respondOnce(
   }
 }
 
-/** Serves one fingerprint request on `channel`, then exits. */
 export function serveCodeGraphFingerprintHost(
   channel: CodeGraphHostChannel,
   facts: CodeGraphFingerprintHostFacts,

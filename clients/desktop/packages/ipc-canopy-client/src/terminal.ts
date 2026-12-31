@@ -44,12 +44,7 @@ export type TerminalSubscribeHandlers = {
 };
 
 export interface TerminalSliceOptions {
-  /** Timestamp for derived `occurredAt` fields. */
   readonly now: () => string;
-  /**
-   * Wraps each `terminal.output` delivery, once per subscriber, so a host can
-   * measure it (the desktop's renderer diagnostics). Must call `deliver`.
-   */
   readonly observeOutput?: (
     event: TerminalOutputEvent,
     deliver: () => void,
@@ -76,7 +71,6 @@ function matchesTerminalScope(
   );
 }
 
-/** The terminal slice of the adapter: `terminal.*` over the terminal channels. */
 export function createTerminalHandlers(
   channels: ChannelClient,
   options: TerminalSliceOptions,

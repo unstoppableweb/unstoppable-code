@@ -19,15 +19,6 @@ import {
 } from '../bots/bot-entry-guard';
 import { isRecord } from './type-guards';
 
-/**
- * Dependency-inverted hook fired whenever a worktree summary is (re)written.
- * The telemetry-sync service (CAN-402) registers here so it can amend the
- * worktree-level summary upload without this module importing the service.
- *
- * `snapshotId` is the stable id of the current latest snapshot; `isNewSnapshot`
- * is true only when this write produced a *new* history entry (meaningful
- * content change), so telemetry can enqueue exactly the changed snapshot.
- */
 export type WorktreeSummaryChangeListener = (event: {
   projectId: string;
   worktreeId: string;
@@ -60,19 +51,10 @@ function emitWorktreeSummaryChange(
   worktreeSummaryChangeListeners.forEach((listener) => {
     try {
       listener({ projectId, worktreeId, summary, snapshotId, isNewSnapshot });
-    } catch {
-      // Listener failures must not change summary persistence semantics.
-    }
+    } catch {}
   });
 }
 
-/**
- * Read and normalize the on-disk summary file to the current v2 shape. A legacy
- * v1 file is upgraded to a single-entry v2 history whose `snapshotId` is derived
- * deterministically from the summary's `generatedAt`, so repeated reads of the
- * same legacy file yield a stable id. Returns null when the file is
- * missing/corrupt or fails validation.
- */
 async function readWorktreeSummaryFileNormalized(
   projectId: string,
   worktreeId: string,
@@ -89,11 +71,9 @@ async function readWorktreeSummaryFileNormalized(
   }
 }
 
-/** The summary file as a write reads it. */
 type WorktreeSummaryFileRead =
   | ParsedWorktreeSummaryFile
   | { readonly kind: 'missing' }
-  /** Reading it failed for another reason, perhaps only for now. */
   | { readonly kind: 'unreadable' };
 
 function isMissingFileError(error: unknown): boolean {
@@ -126,11 +106,6 @@ export async function readWorktreeSummary(
   return file ? file.summary : null;
 }
 
-/**
- * Read the full v2 summary file (latest pointer plus append-on-change history).
- * Used by telemetry sync and a future local timeline UI. Legacy v1 files are
- * normalized to v2 on read.
- */
 export async function readWorktreeSummaryFile(
   projectId: string,
   worktreeId: string,
@@ -138,37 +113,17 @@ export async function readWorktreeSummaryFile(
   return readWorktreeSummaryFileNormalized(projectId, worktreeId);
 }
 
-/** What a summary write did to the history. */
 export interface WorktreeSummaryWriteResult {
   readonly kind: 'written';
-  /** The latest snapshot: the new one, or the unchanged one it matched. */
   readonly snapshot: WorktreeSummarySnapshot;
   readonly isNewSnapshot: boolean;
-  /**
-   * Ledger-publishable snapshots this write dropped from the capped history,
-   * oldest first. One that never published can no longer be reconciled.
-   */
   readonly droppedPublishableSnapshotIds: readonly string[];
-  /**
-   * Ledger-publishable snapshots whose provenance did not validate, so this
-   * write kept them unpublishable. One that never published never will.
-   */
   readonly strippedPublishableSnapshotIds: readonly string[];
-  /** History entries that did not validate, so this write dropped them. */
   readonly droppedInvalidSnapshotCount: number;
-  /**
-   * The previous file did not parse, so this write replaced it, history and
-   * all. Whatever it held could not have been published.
-   */
   readonly replacedCorruptFile: boolean;
 }
 
-/** Why a summary write left the existing file untouched. */
-export type WorktreeSummaryWriteAbortReason =
-  /** Reading it failed, perhaps only for now. */
-  | 'unreadable'
-  /** A newer app wrote it; this one cannot keep what it holds. */
-  | 'future_version';
+export type WorktreeSummaryWriteAbortReason = 'unreadable' | 'future_version';
 
 export interface WorktreeSummaryWriteAborted {
   readonly kind: 'aborted';
@@ -183,11 +138,6 @@ function writeAbortReason(
     : null;
 }
 
-/**
- * Why a summary write would abort now, or null when it would proceed, so a
- * caller can skip generating a summary it cannot write. The write still
- * checks again.
- */
 export async function readWorktreeSummaryWriteAbortReason(
   projectId: string,
   worktreeId: string,
@@ -202,28 +152,6 @@ export async function readWorktreeSummaryWriteAbortReason(
   }
 }
 
-export async function writeWorktreeSummary(
-  projectId: string,
-  worktreeId: string,
-  summary: WorktreeSummaryData,
-): Promise<boolean> {
-  const written = await writeWorktreeSummarySnapshot(
-    projectId,
-    worktreeId,
-    summary,
-  );
-  return written?.kind === 'written';
-}
-
-/**
- * Writes a summary, appending a history snapshot when its content changed.
- * `provenance` is recorded only on a new snapshot; an unchanged summary
- * keeps the snapshot (and provenance) it matched. The file is replaced
- * atomically and durably, so it can serve as the Ledger publication journal.
- * A file that exists but cannot be read, or that a newer app version wrote,
- * aborts the write, so its pending snapshots are never replaced. Null when
- * the write failed.
- */
 export async function writeWorktreeSummarySnapshot(
   projectId: string,
   worktreeId: string,
@@ -250,7 +178,6 @@ export async function writeWorktreeSummarySnapshot(
     let snapshot: WorktreeSummarySnapshot;
     let isNewSnapshot: boolean;
     if (last === undefined || lastHash !== newHash) {
-      // Meaningful content change (or first snapshot) → append a new entry.
       snapshot = {
         snapshotId: randomUUID(),
         summary,
@@ -259,17 +186,10 @@ export async function writeWorktreeSummarySnapshot(
       history.push(snapshot);
       isNewSnapshot = true;
     } else {
-      // Unchanged narrative content (only volatile bookkeeping moved) → keep the
-      // existing history but still refresh the latest pointer below.
       snapshot = last;
       isNewSnapshot = false;
     }
 
-    // Bound the on-disk history so a long-lived worktree with frequent
-    // meaningful content changes doesn't grow the JSON file without limit.
-    // History is oldest-first, so keep the most recent N entries. The cap
-    // matches the telemetry flush slice and server keyset paging so local and
-    // uploaded history stay aligned.
     const trimmedHistory = history.slice(-MAX_TELEMETRY_SUMMARIES_PER_WORKTREE);
     const droppedPublishableSnapshotIds = history
       .slice(0, history.length - trimmedHistory.length)
@@ -380,10 +300,6 @@ export function isWorktreeSummaryProvenance(
   );
 }
 
-/**
- * A snapshot whose provenance does not validate keeps its summary but loses
- * the provenance, so it is never published under details nobody captured.
- */
 function withValidProvenance(
   snapshot: WorktreeSummarySnapshot,
 ): WorktreeSummarySnapshot {
@@ -398,12 +314,10 @@ function withValidProvenance(
   return withoutProvenance;
 }
 
-/** Whether invalid provenance still marks its snapshot as publishable. */
 function claimsLedgerPublishable(provenance: unknown): boolean {
   return isRecord(provenance) && provenance.ledgerPublishable === true;
 }
 
-/** A parsed summary file, with what normalizing it discarded. */
 type ParsedWorktreeSummaryFile =
   | {
       readonly kind: 'present';
@@ -411,19 +325,11 @@ type ParsedWorktreeSummaryFile =
       readonly droppedInvalidSnapshotCount: number;
       readonly strippedPublishableSnapshotIds: readonly string[];
     }
-  /** It does not validate as a summary file of a known version. */
   | { readonly kind: 'corrupt' }
-  /** Its version is newer than this app knows. */
   | { readonly kind: 'future_version' };
 
 const WORKTREE_SUMMARY_FILE_VERSION = 2;
 
-/**
- * Normalize an unknown parsed JSON value to the current v2 file shape. Accepts
- * both v1 (single latest snapshot) and v2 (latest + history) on-disk formats.
- * History entries that do not validate are dropped and invalid provenance is
- * stripped; both are counted so a write can report what it discards.
- */
 function parseWorktreeSummaryFile(value: unknown): ParsedWorktreeSummaryFile {
   if (!isRecord(value)) {
     return { kind: 'corrupt' };

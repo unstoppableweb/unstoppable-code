@@ -35,23 +35,10 @@ import { resolveLedgerContainerCreatedAt } from './scope-bindings';
 import { onLedgerStore } from './daemon-ledger-route';
 import { ledgerContainerForViewScope } from './view-scope';
 
-/*
- * E2E-only seeding for the Ledger panel specs. Every entry is written through
- * the desktop dispatcher, by the user, a chat, a pipeline agent or a managed
- * delegate, exactly as the panel and agent tools write. Session-end fixtures
- * use the sweep's store hand-back command, including its change announcements.
- * Installed only in the E2E build (`__CANOPY_E2E__`).
- */
-
-/**
- * Where a seeded entry goes: a task, or an owner's global (workflow) Ledger
- * for the signed-in account, which seeding binds as a pipeline run does.
- */
 export type E2eLedgerScope =
   | LedgerTaskViewScope
   | { readonly kind: 'global'; readonly owner: LedgerGlobalOwner };
 
-/** Who writes a seeded entry. */
 export type E2eLedgerAuthor =
   | { readonly kind: 'user' }
   | {
@@ -59,7 +46,6 @@ export type E2eLedgerAuthor =
       readonly chatId: string;
       readonly displayName: string;
     }
-  /** The agent of one step of a seeded pipeline execution's job. */
   | {
       readonly kind: 'pipeline';
       readonly executionId: string;
@@ -67,7 +53,6 @@ export type E2eLedgerAuthor =
       readonly stepId: string;
       readonly displayName: string;
     }
-  /** A managed delegate that a seeded chat started. */
   | {
       readonly kind: 'delegate';
       readonly delegationId: string;
@@ -86,10 +71,6 @@ export interface E2eLedgerUpdateRequest {
   readonly scope: E2eLedgerScope;
   readonly author: E2eLedgerAuthor;
   readonly params: unknown;
-  /**
-   * Commits without telling interfaces, as if the change had not reached
-   * them yet: an open panel keeps the earlier revision.
-   */
   readonly quiet?: boolean;
 }
 
@@ -102,20 +83,6 @@ export interface E2eLedgerHandBackRequest {
     | { readonly kind: 'chat'; readonly chatId: string };
 }
 
-/** The scope and author for the opt-in Phase 02 rollups fixture. */
-export interface E2eLedgerOperationsFixtureRequest {
-  readonly scope: LedgerViewScope;
-  readonly author: E2eLedgerAuthor;
-}
-
-/** Hierarchy returned by the E2E-only operations fixture seeder. */
-export interface E2eLedgerOperationsFixtureResult {
-  readonly operation: LedgerEntry;
-  readonly topLevelTask: LedgerEntry;
-  readonly entries: readonly LedgerEntry[];
-}
-
-/** The agent session the E2E build gives a seeded pipeline agent. */
 function e2ePipelineAgentSessionId(
   executionId: string,
   jobId: string,
@@ -141,7 +108,6 @@ const USER_AUTHOR_DETAILS: LedgerAuthorDetails = {
   unavailableReason: 'not_applicable',
 };
 
-/** The container incarnation a seeded entry goes to. */
 async function incarnationFor(scope: E2eLedgerScope): Promise<{
   readonly container: LedgerContainer;
   readonly containerCreatedAt: string;
@@ -240,7 +206,6 @@ async function bindingFor(
         },
         role: 'managed_delegation',
         authorDetails: SEEDED_AUTHOR_DETAILS,
-        // A delegate's binding generation is its run generation.
         runtimeGeneration: 1,
         ttlMs: 60_000,
         origin: {
@@ -289,7 +254,6 @@ function callerFor(principalId: string): CanopyCallerDescriptor {
   };
 }
 
-/** Adds an entry as the given author; resolves with the committed entry. */
 export async function addLedgerEntryForE2e(
   request: E2eLedgerAddRequest,
 ): Promise<LedgerEntry> {
@@ -308,7 +272,6 @@ export async function addLedgerEntryForE2e(
   return receipt.entry;
 }
 
-/** Updates an entry as the given author; resolves with the committed entry. */
 export async function updateLedgerEntryForE2e(
   request: E2eLedgerUpdateRequest,
 ): Promise<LedgerEntry> {
@@ -328,7 +291,6 @@ export async function updateLedgerEntryForE2e(
     : update();
 }
 
-/** Hands open work back through the real session-end store path. */
 export async function handBackLedgerEntryForE2e(
   request: E2eLedgerHandBackRequest,
 ): Promise<LedgerEntry> {
@@ -340,16 +302,12 @@ export async function handBackLedgerEntryForE2e(
     recipient.kind === 'chat'
       ? ledgerActorOriginKey({ kind: 'chat', originKey: recipient.chatId })
       : LEDGER_USER_ACTOR_ORIGIN_KEY;
-  // A normal read resolves the scope and ensures its recipient actor, exactly
-  // as the corresponding user or chat author does for seeded writes.
   return runAs(request.scope, recipient, async (dispatcher, principalId) => {
     const { entry } = await dispatcher.query(
       'core.ledger.entry.get',
       { entryId: request.entryId },
       { caller: callerFor(principalId) },
     );
-    // The store is the daemon's (LG-3b2): an E2E-only operation there hands
-    // it back and reports the change.
     if (!__CANOPY_E2E__) throw new Error('E2E builds only.');
     const _meta = { idempotencyKey: `e2e:${randomUUID()}` };
     const handed = await onLedgerStore(
@@ -372,83 +330,6 @@ export async function handBackLedgerEntryForE2e(
   });
 }
 
-/**
- * Seeds an operation, nested tasks, and an ungrouped task through the normal
- * Ledger dispatcher. This is an explicit E2E-only fixture; production
- * producers and agent tool schemas do not expose operations or parents here.
- */
-export async function seedLedgerOperationsFixtureForE2e(
-  request: E2eLedgerOperationsFixtureRequest,
-): Promise<E2eLedgerOperationsFixtureResult> {
-  const add = (params: unknown): Promise<LedgerEntry> =>
-    addLedgerEntryForE2e({ ...request, params });
-  const updateStatus = (
-    entry: LedgerEntry,
-    status: LedgerEntry['status'],
-  ): Promise<LedgerEntry> =>
-    updateLedgerEntryForE2e({
-      ...request,
-      params: {
-        entryId: entry.entryId,
-        expectedRevision: entry.revision,
-        status,
-      },
-    });
-
-  const operation = await add({
-    type: 'OPERATION',
-    title: 'E2E release operation',
-    content: 'Operations hierarchy fixture.',
-  });
-  const checklist = await add({
-    type: 'TASK',
-    title: 'Prepare release checklist',
-    content: 'Task nested under the operation.',
-    parentEntryId: operation.entryId,
-  });
-  const changelog = await add({
-    type: 'TASK',
-    title: 'Review the changelog',
-    content: 'Subtask nested under the checklist.',
-    parentEntryId: checklist.entryId,
-  });
-  const packageCheck = await add({
-    type: 'TASK',
-    title: 'Verify the package manifest',
-    content: 'Another subtask under the checklist.',
-    parentEntryId: checklist.entryId,
-  });
-  const smokeTest = await add({
-    type: 'TASK',
-    title: 'Run the release smoke test',
-    content: 'Another task nested under the operation.',
-    parentEntryId: operation.entryId,
-  });
-  const topLevelTask = await add({
-    type: 'TASK',
-    title: 'Triage an unrelated follow-up',
-    content: 'A task with no operation parent.',
-  });
-
-  const completedChangelog = await updateStatus(changelog, 'COMPLETED');
-  const blockedPackageCheck = await updateStatus(packageCheck, 'BLOCKED');
-  const failedSmokeTest = await updateStatus(smokeTest, 'FAILED');
-  const activeTopLevelTask = await updateStatus(topLevelTask, 'IN_PROGRESS');
-
-  return {
-    operation,
-    topLevelTask: activeTopLevelTask,
-    entries: [
-      operation,
-      checklist,
-      completedChangelog,
-      blockedPackageCheck,
-      failedSmokeTest,
-      activeTopLevelTask,
-    ],
-  };
-}
-
 export interface E2ePausedPipelineAgent {
   readonly scope: E2eLedgerScope;
   readonly executionId: string;
@@ -458,10 +339,6 @@ export interface E2ePausedPipelineAgent {
   readonly checkpointId: string;
 }
 
-/**
- * Records a pipeline agent paused on a recovery checkpoint, as the pipeline
- * host does when a real agent attempt pauses, so owner pickers offer it.
- */
 export function pausePipelineAgentForE2e(agent: E2ePausedPipelineAgent): void {
   const container: LedgerContainer | null =
     'kind' in agent.scope
@@ -485,7 +362,6 @@ export function pausePipelineAgentForE2e(agent: E2ePausedPipelineAgent): void {
   });
 }
 
-/** Resumes an execution's paused agents, as a saved resume does. */
 export function resumePipelineExecutionForE2e(
   executionId: string,
 ): Promise<void> {

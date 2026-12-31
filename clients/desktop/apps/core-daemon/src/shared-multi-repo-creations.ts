@@ -26,21 +26,10 @@ export interface DaemonSharedMultiRepoCreationsModuleOptions {
   readonly cloudAccount: {
     readonly authority: DaemonSharedMultiRepoCreationsCloudAuthority;
   };
-  /**
-   * Returns this desktop's install id (passed by Electron main via
-   * `core.orgProject.catalog.events`), or `null` when unavailable.
-   */
   readonly readDeviceId: () => string | null;
   readonly trustedAuthorityId?: string;
 }
 
-/**
- * Composes `core.workspace.sharedMultiRepo.getCreation` and
- * `core.workspace.sharedMultiRepo.listCreations` on `core-daemon` (CAN-9912).
- *
- * Strictly read-only over `<dataRoot>/org-shared-multi-repo-creations`: never
- * writes or creates files while Electron main owns the create coordinator.
- */
 export function createDaemonSharedMultiRepoCreationsModule(
   options: DaemonSharedMultiRepoCreationsModuleOptions,
 ): RuntimeModule {

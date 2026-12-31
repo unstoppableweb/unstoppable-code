@@ -1,3 +1,4 @@
+import { CoreChatAiCreditsRoutingSchema } from '@canopy/protocol/canopy-core';
 import type { CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-speed-availability';
 import type { ReadCodexSpeedRouteRequest } from '@canopy/execution-engine/types/codex-speed-capabilities';
 
@@ -26,7 +27,18 @@ function isModel(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 512;
 }
 
-/** Validate the portable input without accepting renderer route assertions. */
+function isChatBilling(value: unknown): boolean {
+  return (
+    isPlainRecord(value) &&
+    hasOnlyKeys(value, ['aiCreditsRouting', 'subscriptionBillingOverride']) &&
+    (value.aiCreditsRouting === undefined ||
+      CoreChatAiCreditsRoutingSchema.safeParse(value.aiCreditsRouting)
+        .success) &&
+    (value.subscriptionBillingOverride === undefined ||
+      typeof value.subscriptionBillingOverride === 'boolean')
+  );
+}
+
 export function isCodexSpeedReadRouteRequest(
   value: unknown,
 ): value is ReadCodexSpeedRouteRequest {
@@ -71,17 +83,23 @@ export function isCodexSpeedReadRouteRequest(
       );
     case 'chat':
       return (
-        hasOnlyKeys(context, ['kind', 'projectId', 'worktreeId', 'chatId']) &&
+        hasOnlyKeys(context, [
+          'kind',
+          'projectId',
+          'worktreeId',
+          'chatId',
+          'billing',
+        ]) &&
         isId(context.projectId) &&
         isId(context.worktreeId) &&
-        isId(context.chatId)
+        isId(context.chatId) &&
+        (context.billing === undefined || isChatBilling(context.billing))
       );
     default:
       return false;
   }
 }
 
-/** Validate the sanitized host result before exposing it to the renderer. */
 export function isCodexSpeedRouteFacts(
   value: unknown,
 ): value is CodexSpeedRouteFacts {
@@ -95,6 +113,7 @@ export function isCodexSpeedRouteFacts(
       'harness',
       'routeProfile',
       'persistentUnavailable',
+      'billingUnsaved',
     ])
   )
     return false;
@@ -102,6 +121,8 @@ export function isCodexSpeedRouteFacts(
     value.persistentUnavailable !== undefined &&
     value.persistentUnavailable !== true
   )
+    return false;
+  if (value.billingUnsaved !== undefined && value.billingUnsaved !== true)
     return false;
   if (value.modelSelection !== 'explicit' && value.modelSelection !== 'auto')
     return false;

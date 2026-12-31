@@ -1,6 +1,5 @@
-// CAN-9905: shared native/MCP classification and approval identity. The
-// tool's input never supplies the Bot, workspace context, mode or account.
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { lstat, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import {
@@ -44,11 +43,6 @@ function row(
   });
 }
 
-/**
- * What each mode does with each class (CAN-10150). Autopilot allows every
- * class. `shell` is the one seam for S4 (CAN-10155): until it supplies its
- * decision by argument, arbitrary commands run only on Autopilot.
- */
 export const BOT_MODE_MATRIX: Readonly<
   Record<BotActionClassification, Readonly<Record<BotMode, BotModeDecision>>>
 > = Object.freeze({
@@ -62,30 +56,17 @@ export const BOT_MODE_MATRIX: Readonly<
   unclassified: row(BLOCK, BLOCK, BLOCK),
 });
 
-/**
- * The `shell` row while shell enforcement is on (CAN-10155): every shell call
- * below Autopilot needs the person's approval, and Read-only blocks it.
- */
 export const BOT_MODE_SHELL_ROW = row(BLOCK, ASK, ASK);
 export type BotModeRefusalReason =
   | 'blocked'
-  /** No request can be made from here (CAN-10415 R7). */
   | 'needs_approval'
   | 'unclassified'
   | 'mode_unavailable'
-  /** CAN-10157: the call waits for the person's answer. */
   | 'awaiting_approval'
-  /** CAN-10157: approved; RunApprovedAction runs the stored call. */
   | 'approved_use_run'
   | 'declined'
-  /** CAN-10157: the request couldn't be saved or read. */
   | 'approval_unavailable';
 
-/**
- * One fixed sentence per reason, built only from the mode's label, the
- * closed class phrase table and a store-generated approval id. `carried`
- * (CAN-10162): the mode that decided is a Bot's that started this work.
- */
 export function refusalMessage(
   reason: BotModeRefusalReason,
   mode: BotMode | null,
@@ -137,11 +118,6 @@ function sha256(value: unknown): string {
   return createHash('sha256').update(stableStringify(value)).digest('hex');
 }
 
-/**
- * R4: the chat and context a grant applies in. Computed only from main's
- * own sources (the route's destination, the selected workspace context and
- * the signed-in account), never from call input.
- */
 export function botApprovalContextKey(
   botId: BotId,
   chat: BotChat,
@@ -161,22 +137,15 @@ export function botApprovalContextKey(
   });
 }
 
-/** Through JSON once, as the store keeps it; the schema bounds its size. */
 export function asStoredCall(value: unknown): BotApprovalRequest['call'] {
   const json = JSON.stringify(value);
   if (json === undefined) throw new Error('call is not JSON');
   return BotApprovalRequestSchema.shape.call.parse(JSON.parse(json));
 }
 
-/**
- * Free-text fields a model writes anew on each try of the same native call
- * (CAN-10415 R2): left out of its stored call, so a retry matches its grant.
- * None of them changes what runs.
- */
 const NATIVE_FREE_TEXT_FIELDS: Readonly<Record<string, readonly string[]>> =
   Object.freeze({ Bash: ['description'], PowerShell: ['description'] });
 
-/** R2: a native or MCP call's stored call: its input, less free text. */
 export function storedNativeCall(
   toolName: string,
   toolInput: unknown,
@@ -197,19 +166,24 @@ export function storedNativeCall(
   return asStoredCall(value);
 }
 
-/**
- * R3: the hash a request and its grant are matched by. `key` is a Canopy
- * tool key, or a native call's tool name (CAN-10415).
- */
 export function botCallFingerprint(key: string, storedArgs: unknown): string {
   return sha256({ toolKey: key, args: storedArgs });
 }
 
-/**
- * Native tools that stay reads. ToolSearch only loads the schema of a tool
- * already enabled, which is gated again when called; CronList only lists.
- * Bash is a read only for the gate's closed read-only command list.
- */
+const hiddenCallKey = randomBytes(32);
+
+export function heldCallFingerprint(
+  key: string,
+  real: BotApprovalRequest['call'],
+  stored: BotApprovalRequest['call'],
+): string {
+  return isDeepStrictEqual(real, stored)
+    ? botCallFingerprint(key, stored)
+    : createHmac('sha256', hiddenCallKey)
+        .update(stableStringify({ toolKey: key, args: real }))
+        .digest('hex');
+}
+
 const MAIL_TURN_NATIVE_READS: ReadonlySet<string> = new Set([
   'Read',
   'Grep',
@@ -237,11 +211,6 @@ function field(value: unknown, key: string): unknown {
     : undefined;
 }
 
-/**
- * Whether a native or MCP read stays a read in a mail turn. Bash only in the
- * foreground: background work outlives the turn. A provider request with
- * several effects only when every op does.
- */
 export function isMailTurnNativeRead(
   toolName: string,
   toolInput: unknown,
@@ -297,11 +266,9 @@ const NATIVE_TOOL_CLASSES: Readonly<Record<string, BotActionClassification>> =
     Bash: 'shell',
     PowerShell: 'shell',
     Monitor: 'shell',
-    // A skill may run shell lines as it loads, outside any tool hook.
     Skill: 'shell',
   });
 
-/** The input field naming each file write's target. */
 const FILE_WRITE_TOOLS: Readonly<Record<string, string>> = Object.freeze({
   Edit: 'file_path',
   Write: 'file_path',
@@ -309,7 +276,6 @@ const FILE_WRITE_TOOLS: Readonly<Record<string, string>> = Object.freeze({
   NotebookEdit: 'notebook_path',
 });
 
-/** MCP tools by exact name, which wins over {@link MCP_TOOL_PREFIXES}. */
 const MCP_TOOL_CLASSES: Readonly<Record<string, BotActionClassification>> =
   Object.freeze({
     slack_get_reactions: 'read',
@@ -348,7 +314,6 @@ const MCP_TOOL_PREFIXES: readonly (readonly [
   ['delete_', 'share-settings-delete'],
 ];
 
-/** Directories and files a later command or hook would run from. */
 const EXECUTION_CONFIG_DIRS: ReadonlySet<string> = new Set([
   '.git',
   '.claude',
@@ -392,11 +357,6 @@ function isMissing(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
-/**
- * The real path a write to `path` lands on: the longest existing ancestor's
- * real path, plus the missing rest. A dangling symlink throws, since the
- * write would follow it.
- */
 async function realWriteTarget(path: string): Promise<string> {
   const rest: string[] = [];
   let current = path;
@@ -413,17 +373,10 @@ async function realWriteTarget(path: string): Promise<string> {
   }
 }
 
-/**
- * A file write: `local-change` inside the session folder or a temp root,
- * else `shell`. Execution-config paths, and a target whose real path can't
- * be read, are `shell` everywhere.
- */
 async function classifyBotFileWrite(
   target: unknown,
   cwd: string | undefined,
 ): Promise<BotActionClassification> {
-  // Claude expands `~` and resolves a relative path against its live shell
-  // folder, so only an absolute path is known.
   if (
     typeof target !== 'string' ||
     !isAbsolute(target) ||
@@ -456,11 +409,6 @@ async function classifyBotFileWrite(
   return 'shell';
 }
 
-/**
- * A shell word a read-only command may carry: no quote, glob, expansion,
- * redirect, pipe, separator, comment or escape. Spaces split words; any
- * other whitespace, a newline included, fails it.
- */
 const READ_ONLY_SHELL_WORD = /^[A-Za-z0-9._/@:=,+%^~-]+$/;
 const READ_ONLY_GIT_COMMANDS: ReadonlySet<string> = new Set([
   'status',
@@ -469,7 +417,6 @@ const READ_ONLY_GIT_COMMANDS: ReadonlySet<string> = new Set([
   'show',
   'rev-parse',
 ]);
-/** The arguments with which `git branch` only lists. */
 const READ_ONLY_GIT_BRANCH_ARGS: ReadonlySet<string> = new Set([
   '--show-current',
   '--list',
@@ -481,21 +428,6 @@ const READ_ONLY_GIT_BRANCH_ARGS: ReadonlySet<string> = new Set([
   '-vv',
 ]);
 
-/**
- * Whether a Bash command is one read-only command from a closed list:
- * `pwd`, `ls`, or `git status|log|diff|show|rev-parse` and a listing `git
- * branch`, with no option before git's command and no option that writes
- * a file or runs an external diff. Anything else is `shell`. Like the Read
- * tool, these may read outside the session folder.
- *
- * What is guaranteed: no chaining, expansion, redirect or second command,
- * and a Bot below Autopilot can't change git's configuration (`.git`,
- * `.gitattributes` and the other execution config are `shell` to write).
- * Not guaranteed: a filter, textconv driver or hook the person already
- * configured runs as git normally runs it, so a script it names in the
- * folder, which a Bot may edit, can run; and `git status` may refresh the
- * index.
- */
 function isReadOnlyShellCommand(command: unknown): boolean {
   if (typeof command !== 'string') return false;
   const words = command.trim().split(/ +/);
@@ -515,11 +447,6 @@ function isReadOnlyShellCommand(command: unknown): boolean {
   );
 }
 
-/**
- * Classes from least to most held. The order is the same in every mode
- * below Autopilot while shell enforcement is on (the matrix with
- * {@link BOT_MODE_SHELL_ROW}), so a request's strictest op decides it.
- */
 const BOT_CLASS_RANK: Readonly<Record<BotActionClassification, number>> =
   Object.freeze({
     read: 0,
@@ -532,10 +459,6 @@ const BOT_CLASS_RANK: Readonly<Record<BotActionClassification, number>> =
     unclassified: 3,
   });
 
-/**
- * A provider request with several effects (CAN-10459): its strictest op's
- * class. No ops, or an op that is itself such a request, is unclassified.
- */
 async function classifyBotRequestOps(
   ops: unknown,
   cwd: string | undefined,
@@ -552,7 +475,6 @@ async function classifyBotRequestOps(
       Reflect.get(op, 'input'),
       cwd,
     );
-    // Nothing is stricter: a later op that throws can't soften it.
     if (actionClass === 'unclassified') return actionClass;
     if (BOT_CLASS_RANK[actionClass] > BOT_CLASS_RANK[strictest])
       strictest = actionClass;
@@ -560,7 +482,6 @@ async function classifyBotRequestOps(
   return strictest;
 }
 
-/** A native or MCP tool call's class, by the closed tables above. */
 export async function classifyBotNativeTool(
   toolName: string,
   toolInput: unknown,

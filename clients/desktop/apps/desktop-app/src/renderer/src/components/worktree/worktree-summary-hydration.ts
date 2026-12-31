@@ -3,23 +3,12 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { isRemoteWindow } from '@/client/relay-call';
 import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
 
-/**
- * Bounded backoff delays after a retryable `unavailable` rejection from
- * `worktree-summary:load-batch` (CAN-9913 PR 7.11g). Capped at 15 s; a local
- * background-service recovery event cuts the wait short, and once the timed
- * retries run out every later recovery event starts a fresh attempt until a
- * load succeeds or the hydration is cancelled.
- */
 export const WORKTREE_SUMMARY_UNAVAILABLE_RETRY_DELAYS_MS: readonly number[] = [
   1_000, 2_000, 4_000, 8_000, 15_000,
 ];
 
 const MAX_RETRY_DELAY_MS = 15_000;
 
-/**
- * Whether a caught `worktree-summary:load-batch` rejection is the daemon
- * fail-closed outage refusal (`unavailable`, retry `same_request`).
- */
 export function isRetryableWorktreeSummaryUnavailable(error: unknown): boolean {
   const failure = resolveIpcOperationFailure(error);
   return (
@@ -67,18 +56,6 @@ export interface StartWorktreeSummaryHydrationOptions {
   readonly subscribeToRecovery?: (onRecovered: () => void) => () => void;
 }
 
-/**
- * Hydrates newly seen worktree summaries for the activity panel.
- *
- * When `worktree-summary:load-batch` rejects with a retryable `unavailable`
- * failure (local daemon outage), suppresses `reportClientAppError` and retries
- * the same batch with bounded backoff. Local background-service recovery
- * events keep triggering attempts (one in flight at a time) until a load
- * succeeds or the hydration is cancelled. Other rejections keep reporting via
- * `reportClientAppError` with no retry. Returns a cleanup callback that
- * cancels any pending retry and releases in-flight hydration tracking for this
- * effect generation.
- */
 export function startWorktreeSummaryHydration({
   allWorktrees,
   loadWorktreeSummaries,
@@ -151,8 +128,6 @@ export function startWorktreeSummaryHydration({
     unsubscribeRecovery = subscribeToRecovery(() => {
       if (cancelled) return;
       if (inFlight) {
-        // One attempt at a time: remember the recovery so an unavailable
-        // failure of the in-flight attempt retries straight away.
         recoveredDuringFlight = true;
         return;
       }
@@ -197,7 +172,6 @@ export function startWorktreeSummaryHydration({
         inFlight = false;
         if (cancelled) return;
         if (!isRetryableWorktreeSummaryUnavailable(error)) {
-          // Leave failed keys unhydrated so a later workspace snapshot retries.
           stopRecoverySubscription();
           releaseHydrating();
           reportClientAppError(error);
@@ -212,9 +186,6 @@ export function startWorktreeSummaryHydration({
         }
         const delayMs = retryDelayMsForAttempt(attempt, error, retryDelaysMs);
         if (delayMs === undefined) {
-          // Timed retries are spent; keep the recovery listener (and the
-          // hydrating keys) until a recovery-triggered load succeeds or the
-          // effect is cancelled.
           waitingForRecovery = true;
           return;
         }

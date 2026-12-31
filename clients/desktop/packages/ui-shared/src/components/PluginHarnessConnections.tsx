@@ -23,7 +23,6 @@ import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { useItemStateMarks } from './ItemStateMark';
 import { DetailFactError } from './CapabilityDetailLayout';
 
-/** Plugin harness names and marks, in display order. */
 const HARNESSES: Readonly<
   Record<
     AgentExecutionHarness,
@@ -33,7 +32,6 @@ const HARNESSES: Readonly<
   claude: { name: 'Claude', Logo: ClaudeLogo },
   codex: { name: 'Codex', Logo: CodexLogo },
   cursor: { name: 'Cursor', Logo: CursorLogo },
-  // Copilot has no brand mark here; match ModelProviderIcon's GitHub mark.
   copilot: { name: 'Copilot', Logo: GitHubIcon },
   opencode: { name: 'OpenCode', Logo: OpenCodeLogo },
   antigravity: { name: 'Antigravity', Logo: AntigravityLogo },
@@ -45,7 +43,6 @@ function harnessLogo(
   return Object.entries(HARNESSES).find(([key]) => key === id)?.[1].Logo;
 }
 
-/** Small firm logos, one per harness, each naming itself on hover. */
 export function HarnessLogoList({
   harnesses,
 }: {
@@ -77,45 +74,27 @@ export function HarnessLogoList({
 export interface PluginHarnessConnectionRow {
   id: string;
   name: string;
-  /**
-   * `Unknown until added`: a plugin not added yet whose files nothing has
-   * read, so only its marketplace's own harness is known.
-   */
   installation:
     | 'Installed'
     | 'Not installed'
     | 'Not supported'
     | 'Unknown until added'
-    /** That unknown, while a light preview of the plugin's files is read. */
     | 'Checking…';
-  /**
-   * A failed install's raw diagnostic. The row shows it only as
-   * `DetailFactError`'s replay-blocked detail, after fixed copy; raw text
-   * never goes in `note`.
-   */
   failureDetail?: string;
 }
 
-/**
- * Another copy of the same plugin that serves a harness (New Customize):
- * "via Slack (slackapi) from Claude official", the name opening that copy.
- */
 export interface PluginHarnessViaCopy {
   readonly name: string;
-  /** Where the copy comes from: its marketplace or catalog. */
   readonly source?: string;
   readonly onOpen?: () => void;
 }
 
-/** A harness whose MCP server comes from another copy of the plugin. */
 export interface PluginMcpServerVia {
-  /** The harness id, as on the Works with rows. */
   readonly harness: string;
   readonly via: PluginHarnessViaCopy;
   readonly installed: boolean;
 }
 
-/** One line: "via <copy> from <source>", truncated to the space it has. */
 export function PluginHarnessVia({
   via,
   testId,
@@ -125,7 +104,6 @@ export function PluginHarnessVia({
 }): JSX.Element {
   const full = `via ${via.name}${via.source ? ` from ${via.source}` : ''}`;
   return (
-    // The full line titles only plain text, never the link's own name.
     <span
       className="min-w-0 truncate text-left font-normal fg-tertiary"
       title={via.onOpen ? undefined : full}
@@ -148,41 +126,23 @@ export function PluginHarnessVia({
   );
 }
 
-/** Availability is per harness; the shared account connection is shown once. */
 interface PluginHarnessConnectionsProps {
   rows: readonly (PluginHarnessConnectionRow & {
-    /** A copy that does support this harness, shown beside Not supported. */
     readonly alternative?: {
       label: string;
       onOpen: () => void;
-      /** A rare action: Reinstall with an icon, its full label as the tooltip. */
       iconOnly?: boolean;
     };
-    /** Fixed guidance when this harness has no install of its own. */
     readonly note?: string;
-    /** Another copy that serves this harness, named on the row. */
     readonly via?: PluginHarnessViaCopy;
-    /**
-     * A harness-only setting on its row (New Customize), such as the Codex
-     * compatibility toggle.
-     */
     readonly control?: ReactNode;
-    /** That setting's failure, said on its row instead of a page banner. */
     readonly error?: string;
-    /** How the harness runs the plugin, beside its status (CAN-7546). */
     readonly supportLabel?: CustomizeHarnessSupportLabel;
-    /**
-     * Where the version serving this harness comes from (CAN-7546). One row
-     * with it gives the table its Marketplace column and lists the harnesses
-     * the plugin runs on first; an MCP server's rows never carry it.
-     */
     readonly marketplace?: WorksWithMarketplace;
   })[];
-  /** The table's accessible caption; it names the kind of item. */
   caption?: string;
 }
 
-/** Installed, then not installed, then not known yet, then not supported. */
 function installationRank({
   installation,
 }: PluginHarnessConnectionRow): number {
@@ -198,7 +158,6 @@ function installationRank({
   }
 }
 
-/** The marketplace's own name: user-authored, so session replay masks it. */
 function MarketplaceCell({
   marketplace,
   testId,
@@ -220,7 +179,6 @@ function MarketplaceCell({
   );
 }
 
-/** "Partial" with what that means, on hover, keyboard focus or a press. */
 function HarnessSupportLabel({
   support,
   testId,
@@ -246,18 +204,15 @@ function HarnessSupportLabel({
   );
 }
 
-/** One Works with row, with its optional actions, note and setting. */
 export type PluginWorksWithRow = PluginHarnessConnectionsProps['rows'][number];
 
 export function PluginHarnessConnections({
   rows,
   caption = 'Plugin installation by harness',
 }: PluginHarnessConnectionsProps): JSX.Element | null {
-  // New Customize: the check carries the color; "Installed" stays plain.
   const neutralText = useItemStateMarks();
   if (rows.length === 0) return null;
   const marketplaceColumn = rows.some((row) => row.marketplace !== undefined);
-  // A stable sort, so each group keeps the harness order.
   const shownRows = marketplaceColumn
     ? [...rows].sort((a, b) => installationRank(a) - installationRank(b))
     : rows;
@@ -313,7 +268,6 @@ export function PluginHarnessConnections({
           key: 'installation',
           header: 'Installation',
           align: 'right',
-          // Three columns leave less room: a long note or label wraps.
           overflow: marketplaceColumn ? 'wrap' : 'nowrap',
           tone: (row) =>
             neutralText
@@ -333,7 +287,6 @@ export function PluginHarnessConnections({
                     : 'inline-flex items-center justify-end gap-3'
               }
             >
-              {/* The Marketplace cell names the copy instead. */}
               {row.via && !marketplaceColumn && (
                 <PluginHarnessVia
                   via={row.via}
@@ -356,8 +309,6 @@ export function PluginHarnessConnections({
               )}
               {row.control}
               {row.alternative?.iconOnly ? (
-                // The row shows the harness name, so the label names the
-                // button for screen readers without a tooltip repeating it.
                 <Button
                   variant="ghost"
                   size="compact"
@@ -387,7 +338,6 @@ export function PluginHarnessConnections({
                   testId={`plugin-harness-${row.id}-support`}
                 />
               )}
-              {/* Last, so every row's status lines up at the table's edge. */}
               <span
                 className="inline-flex shrink-0 items-center gap-1.5"
                 data-testid={`plugin-harness-${row.id}-installation`}
@@ -409,7 +359,6 @@ export function PluginHarnessConnections({
   );
 }
 
-/** The harness table under its heading; nothing at all without a row to show. */
 export function PluginWorksWith({
   rows,
   caption,

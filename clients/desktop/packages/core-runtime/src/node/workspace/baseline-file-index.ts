@@ -30,16 +30,13 @@ type Config = Pick<
   'type' | 'repoPath' | 'sourceRepoPath' | 'repos'
 >;
 
-/** The daemon's ports for `core.workspace.baselineFileIndex.get` (CAN-9912 G3). */
 export interface BaselineFileIndexPorts {
   readonly config: (workspaceId: string) => Promise<Config>;
-  /** The main checkout of a configured path. */
   readonly referenceRoot: (configured: string) => Promise<string>;
   readonly origin: (
     scope: Scope,
     context: Context,
   ) => Promise<'present' | 'absent' | 'notRepository'>;
-  /** The `index` shadow ensure, dispatched as the request's own caller. */
   readonly ensureShadow: (
     scope: Scope,
     context: Context,
@@ -52,13 +49,11 @@ export interface BaselineFileIndexPorts {
 }
 
 const TTL_MS = 60_000;
-// Well under the 8 MiB frame (Ruling 08:25 Q8).
 const PAGE_BYTES = 4 * 1024 * 1024;
 const MAX_OPEN = 64;
 const isChild = (id: string | undefined): id is string =>
   id !== undefined && id !== WORKSPACE_ROOT_REPO_ID;
 
-/** Desktop main's sources, unchanged: the repo, or the root and children. */
 function sourcesOf(config: Config, repoId: string | undefined): Source[] {
   const child = (repo: Config['repos'][number]): Source => ({
     repoId: repo.id,
@@ -99,15 +94,12 @@ interface Open<R extends { files: File[] }> {
   file: number;
   at: number;
 }
-/** A walked index's pages, each below one frame. */
 export interface FileIndexPages<R extends { files: File[] }> {
-  /** Opens a cursor for the caller over walked repos; answers page one. */
   readonly first: (
     context: Context,
     workspaceId: string,
     repos: R[],
   ) => { repos: R[]; nextCursor: string | null };
-  /** The next page, only for the caller and project that opened it. */
   readonly next: (
     context: Context,
     workspaceId: string,
@@ -115,11 +107,6 @@ export interface FileIndexPages<R extends { files: File[] }> {
   ) => { repos: R[]; nextCursor: string | null };
 }
 
-/**
- * Pages of a walked file index for core-daemon's Home reads (CAN-9912):
- * whole repos in order, at most the page's files and bytes, the cursor kept
- * 60 s and owned by the caller that opened it.
- */
 export function createFileIndexPages<R extends { files: File[] }>(
   limits: { pageFiles?: number; pageBytes?: number } = {},
 ): FileIndexPages<R> {
@@ -191,15 +178,8 @@ export function createFileIndexPages<R extends { files: File[] }>(
   };
 }
 
-/**
- * Home's baseline file index on core-daemon (CAN-9912 G3): each source's
- * default-branch shadow (or a local-only repository's own checkout), walked
- * as desktop main walked it, cached per checkout for 60 s and paged below
- * one frame. A source whose own sync fails is omitted; a refusal fails all.
- */
 export function createBaselineFileIndexHandler(
   ports: BaselineFileIndexPorts,
-  /** Tests only: a smaller page. */
   limits: { pageFiles?: number; pageBytes?: number } = {},
 ): (
   params: Scope & { force?: boolean; cursor?: string },
@@ -251,20 +231,18 @@ export function createBaselineFileIndexHandler(
     let canonical: string;
     try {
       canonical = await ports.referenceRoot(repoPath);
-      // `baseline` and the workspace root name the workspace's repository.
       const scope =
         isChild(source.repoId) && source.repoId !== 'baseline'
           ? { workspaceId, repoId: source.repoId }
           : { workspaceId };
       if ((await ports.origin(scope, context)) === 'absent') {
-        path = canonical; // Local-only: no remote default branch to mirror.
+        path = canonical;
       } else {
         const shadow = await ports.ensureShadow(scope, context);
         if (shadow.outcome !== 'ready') return null;
         path = shadow.checkoutPath;
       }
     } catch (error) {
-      // Only one source's own sync failure omits it.
       const { kind, code } =
         error instanceof CanopyOperationError ? error.payload : {};
       if (

@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  Fragment,
   useEffect,
   useId,
   useRef,
@@ -48,7 +49,6 @@ import {
 } from './workflow-edit-model';
 import { commitFocusedWorkflowField } from '../designer/WorkflowStepSettings';
 
-/** Actions with a fixed label. The toggle reads `Turn on` or `Turn off`. */
 type WorkflowEditLabeledActionId = Exclude<WorkflowEditActionId, 'toggle'>;
 
 const DEFAULT_ACTION_LABELS: Readonly<
@@ -65,7 +65,6 @@ const DEFAULT_ACTION_LABELS: Readonly<
 const DELETE_FAILED_MESSAGE = 'This could not be deleted.';
 
 export interface WorkflowEditAssistant {
-  /** The drawer is showing. */
   readonly open: boolean;
   readonly onToggle: () => void;
 }
@@ -74,87 +73,41 @@ export interface WorkflowEditUnsavedPrompt {
   readonly saving: boolean;
   readonly onSave: () => void;
   readonly onDiscard: () => void;
-  /** X, Escape or a click outside. */
   readonly onKeepEditing: () => void;
 }
 
 export interface WorkflowEditShellProps {
   readonly kind: WorkflowEditKind;
-  /** Plain text: the heading, the dialog title and accessible names. */
   readonly name: string;
-  /** An inline rename control shown in the heading instead of `name`. */
   readonly nameEditor?: ReactNode;
-  /** One line under the name saying what the item does. */
   readonly description?: string;
-  /** Where Back goes, e.g. `Library`. */
+  readonly ownerLabel?: string;
   readonly backLabel: string;
   readonly onBack: () => void;
-  /**
-   * The page shows its own bar above the shell (a pipeline's edit view,
-   * CAN-4319). Its breadcrumb is the way back and names a new item, and the
-   * shell's actions render into `actionsTarget` in it, so the header leaves
-   * out Back, the actions and the `New` state.
-   */
   readonly pageBar?: { readonly actionsTarget: HTMLElement | null };
   readonly plan: WorkflowEditPlan;
   readonly section: WorkflowEditSection;
   readonly onSectionChange: (section: WorkflowEditSection) => void;
-  /** Renders one section; called for every visited section. */
   readonly renderSection: (section: WorkflowEditSection) => ReactNode;
-  /**
-   * Stable identity of the edited item. Changing it resets visited sections
-   * and moves focus to the heading.
-   */
   readonly targetKey: string;
-  /**
-   * An assistant drawer beside the editor (the pipeline assistant). Shown
-   * as an `Assistant` action in the bar when the host has one.
-   */
   readonly assistant?: WorkflowEditAssistant;
-  /** Host-provided controls beside the workflow's own actions. */
   readonly secondaryActions?: ReactNode;
-  /** Between the header and the tabs (a failed save, a review-needed state). */
   readonly notices?: ReactNode;
   readonly onSave?: () => void;
-  /** Restores the saved values in place, or the initial values of a new draft. */
   readonly onDiscard?: () => void | Promise<void>;
   readonly onRun?: () => void;
   readonly onShare?: () => void;
   readonly onDuplicate?: () => void;
-  /**
-   * Deletes the item once the shell's confirmation is accepted. Resolve to
-   * close the confirmation (the host usually leaves the item); reject with an
-   * `Error` to keep it open with that message so the user can retry.
-   */
   readonly onDelete?: () => Promise<void>;
-  /**
-   * Opens the delete confirmation each time it changes to a new number, for
-   * a host control that deletes the item (a workflow's last schedule's
-   * Remove). Ignored while Delete is hidden or `onDelete` is absent.
-   */
   readonly deleteRequest?: number;
-  /** Whether the item is turned on. `Off` shows beside the name when not. */
   readonly enabled?: boolean;
   readonly onToggleEnabled?: (next: boolean) => void;
-  /** Overrides the labels of the shell's actions. */
   readonly actionLabels?: Partial<Record<WorkflowEditLabeledActionId, string>>;
-  /**
-   * Overrides `workflow-edit-{action}`, `workflow-edit-back` and
-   * `workflow-edit-name`, so an adapter keeps the test ids its specs use.
-   * The delete confirmation's button takes `{delete id}-confirm`.
-   */
   readonly actionTestIds?: Partial<
     Record<WorkflowEditActionId | 'back' | 'name', string>
   >;
-  /** Shows a spinner and `aria-busy` on those actions. */
   readonly busyActions?: Partial<Record<WorkflowEditActionId, boolean>>;
-  /** When set, the unsaved-changes prompt is open. */
   readonly unsavedPrompt?: WorkflowEditUnsavedPrompt | null;
-  /**
-   * `page` (default) scrolls the shell as one page. `fill` gives the section
-   * the remaining height, for an editor that owns its scrolling (the pipeline
-   * flow editor).
-   */
   readonly layout?: 'page' | 'fill';
 }
 
@@ -178,10 +131,6 @@ interface ActionButtonProps {
   readonly onClick: () => void;
 }
 
-/**
- * One header action. A disabled action with a reason stays focusable
- * (`aria-disabled`) so its tooltip and description explain what to do.
- */
 function WorkflowEditActionButton({
   state,
   label,
@@ -231,21 +180,10 @@ function useVisitedSections(
   } else if (!visited.sections.includes(section)) {
     next = { key: targetKey, sections: [...visited.sections, section] };
   }
-  // Adjusting state while rendering: React re-renders before committing, so
-  // a newly shown section mounts in the same pass.
   if (next !== visited) setVisited(next);
   return next.sections;
 }
 
-/**
- * The one full-page editing shell for a pipeline or an automation
- * (CAN-4072): the shared page header (Back above the name, the save state,
- * the action bar and the Definition / Trigger / Runs tabs), then any notices. Visited sections stay mounted and
- * hidden, so a section's own state (undo, raw text, run paging) survives a
- * tab switch. What each action shows comes from `plan` alone.
- */
-
-/** The ⋯ menu row's leading icon: Turn off pauses, Turn on plays. */
 function workflowEditMenuIcon(
   id: (typeof WORKFLOW_EDIT_MENU_ACTIONS)[number],
   enabled: boolean,
@@ -265,6 +203,7 @@ export function WorkflowEditShell({
   name,
   nameEditor,
   description,
+  ownerLabel,
   backLabel,
   onBack,
   pageBar,
@@ -304,9 +243,6 @@ export function WorkflowEditShell({
     useState<ActionConfirmation | null>(null);
   const [editRevision, setEditRevision] = useState(0);
   const [confirmingKey, setConfirmingKey] = useState(targetKey);
-  // A confirmation belongs to the item it was opened on. Reset while
-  // rendering, as `useVisitedSections` does, so a confirmation for the
-  // previous item never paints over the next one.
   if (confirmingKey !== targetKey) {
     setConfirmingKey(targetKey);
     setConfirmingDelete(null);
@@ -314,8 +250,6 @@ export function WorkflowEditShell({
   }
   if (unsavedPrompt && confirmingDiscard && !confirmingDiscard.busy)
     setConfirmingDiscard(null);
-  // A host's request opens the same confirmation as the menu's Delete; the
-  // first number a host passes is where it starts, not a request.
   const [seenDeleteRequest, setSeenDeleteRequest] = useState(deleteRequest);
   if (deleteRequest !== seenDeleteRequest) {
     setSeenDeleteRequest(deleteRequest);
@@ -337,21 +271,15 @@ export function WorkflowEditShell({
     };
   }, []);
 
-  // After discard the toolbar action becomes disabled. Put focus on the
-  // heading, where it starts when an item opens.
   useEffect(() => {
     headingRef.current?.focus();
   }, [targetKey, editRevision]);
 
-  // Read through a ref so the key listener binds once per mount.
   const saveRef = useRef({ state: plan.actions.save, onSave });
   saveRef.current = { state: plan.actions.save, onSave };
   useEffect(() => {
     const view = rootRef.current?.ownerDocument.defaultView ?? window;
     const onKeyDown = (event: globalThis.KeyboardEvent): void => {
-      // An overlay (a dialog, the palette) that handled the key keeps it, and
-      // so does a modal one with focus: ⌘S there must not save the item
-      // behind it. A picker popover in the form is not modal and still saves.
       if (event.defaultPrevented) return;
       const { target } = event;
       if (
@@ -364,16 +292,10 @@ export function WorkflowEditShell({
       if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) {
         return;
       }
-      // The shell owns ⌘S while its item is editable; a read-only item leaves
-      // the key to the host.
       if (!saveRef.current.state.visible) return;
       event.preventDefault();
-      // A held key saves once.
       if (event.repeat) return;
       void (async (): Promise<void> => {
-        // A field that applies when it loses focus (a step's condition,
-        // CAN-7836) applies first, so the save includes it; Save may only
-        // now be enabled.
         const field = await commitFocusedWorkflowField(view);
         const { state, onSave: save } = saveRef.current;
         if (!state.disabled) save?.();
@@ -415,8 +337,6 @@ export function WorkflowEditShell({
   const confirmDelete = (): void => {
     if (!onDelete) return;
     setConfirmingDelete({ busy: true, error: null });
-    // A host that throws instead of rejecting still lands in the error path,
-    // so the busy confirmation never sticks.
     Promise.resolve()
       .then(onDelete)
       .then(
@@ -456,7 +376,6 @@ export function WorkflowEditShell({
     Record<(typeof WORKFLOW_EDIT_MENU_ACTIONS)[number], (() => void) | null>
   > = {
     toggle: onToggleEnabled ? (): void => onToggleEnabled(!enabled) : null,
-    // Duplicate is the primary action on a read-only item, not a menu row.
     duplicate: plan.primary === 'duplicate' ? null : (onDuplicate ?? null),
     delete: onDelete
       ? (): void => setConfirmingDelete({ busy: false, error: null })
@@ -515,8 +434,6 @@ export function WorkflowEditShell({
       : undefined,
     'secondary',
   );
-  // A view toggle, not an action on the item: it keeps its label and holds
-  // its hover look while the drawer shows (`aria-pressed`).
   const assistantToggle = assistant ? (
     <Button
       variant="secondary"
@@ -539,7 +456,6 @@ export function WorkflowEditShell({
         {discard}
       </>
     ) : undefined;
-  // Only a host that can turn the item on and off reports its state.
   const off =
     plan.actions.toggle.visible && onToggleEnabled !== undefined && !enabled;
 
@@ -547,6 +463,15 @@ export function WorkflowEditShell({
     pageBar && plan.saveState === 'new'
       ? null
       : WORKFLOW_EDIT_SAVE_STATE_LABELS[plan.saveState];
+  const badgeParts: { readonly testId: string; readonly text: string }[] = [
+    ...(ownerLabel !== undefined
+      ? [{ testId: 'workflow-edit-owner', text: `Owner: ${ownerLabel}` }]
+      : []),
+    ...(off ? [{ testId: 'workflow-edit-enabled-state', text: 'Off' }] : []),
+    ...(saveStateLabel !== null
+      ? [{ testId: 'workflow-edit-save-state', text: saveStateLabel }]
+      : []),
+  ];
   const actionBar = (
     <DetailMoreItemsContributionProvider
       contribute={contributedMore.contribute}
@@ -591,19 +516,14 @@ export function WorkflowEditShell({
         headingRef={headingRef}
         description={description}
         badge={
-          off || saveStateLabel !== null ? (
+          badgeParts.length > 0 ? (
             <>
-              {off ? (
-                <span data-testid="workflow-edit-enabled-state">Off</span>
-              ) : null}
-              {off && saveStateLabel !== null ? (
-                <span aria-hidden="true">·</span>
-              ) : null}
-              {saveStateLabel !== null ? (
-                <span data-testid="workflow-edit-save-state">
-                  {saveStateLabel}
-                </span>
-              ) : null}
+              {badgeParts.map((part, index) => (
+                <Fragment key={part.testId}>
+                  {index > 0 ? <span aria-hidden="true">·</span> : null}
+                  <span data-testid={part.testId}>{part.text}</span>
+                </Fragment>
+              ))}
             </>
           ) : undefined
         }
@@ -638,8 +558,6 @@ export function WorkflowEditShell({
         {WORKFLOW_EDIT_SECTIONS.filter((id) => visited.includes(id)).map(
           (id) => (
             <div
-              // Reset field-local drafts without resetting the selected tab
-              // or the Runs section's search and paging.
               key={id === 'runs' ? id : `${id}-${editRevision}`}
               data-testid={`workflow-edit-section-${id}`}
               hidden={id !== section}
@@ -680,7 +598,6 @@ export function WorkflowEditShell({
       {confirmingDiscard && onDiscard && !unsavedPrompt ? (
         <ConfirmDialog
           title="Discard changes?"
-          // The Assistant composer has its own draft and navigation guard.
           message={
             kind === 'pipeline'
               ? "You'll lose your unsaved workflow edits and stay in the editor."

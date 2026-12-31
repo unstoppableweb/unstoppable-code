@@ -30,21 +30,17 @@ function starting(
     (!admission ||
       (admission.state === 'granted' &&
         admission.runGeneration === params.runGeneration)) &&
-    !record.capabilityGrant &&
+    !record.capabilityGrant?.loaded.length &&
     !record.authorityRevoked &&
-    !record.interruptedGeneration &&
+    record.interruptedGeneration !== params.runGeneration &&
     !state.stopReason &&
     !stop &&
-    !record.executionCwd &&
-    !record.inheritedCwd
+    Boolean(record.executionCwd) === (record.task.isolation === 'worktree') &&
+    record.isolationReady !== false &&
+    (!record.inheritedCwd || record.parent.depth > 0)
   );
 }
 
-/**
- * Lookup only. Never open an actor, replay a journal or create a missing
- * directory. The parent is the chat's one accepted launch attempt whose turn
- * run the chat turn hand-offs still hold, on that chat's own provider.
- */
 export function daemonSubagentPorts(options: {
   dataRoot: string;
   repository: () =>
@@ -53,19 +49,27 @@ export function daemonSubagentPorts(options: {
   holdsRun: (id: string) => boolean;
   liveRun: (scope: WorkerAgentSubagentRunParams['scope']) => string | undefined;
   nativeTurn: (id: string) => string | undefined;
-  /** The revision this daemon admitted a held parent run at; else null. */
+  userTurn?: (id: string) => string | undefined;
+  isBound: (id: string, nativeTurnId: string) => boolean;
+  stopping?: SubagentAdmissionPorts['stopping'];
   admittedRevision: (id: string) => number | null;
   approvals: SubagentAdmissionPorts['approvals'];
   onError?: SubagentAdmissionPorts['onError'];
 }): SubagentAdmissionPorts {
   const directory = createDaemonDelegationDirectory(options.dataRoot);
-  const current: SubagentAdmissionPorts['current'] = (scope, session) =>
+  const held: SubagentAdmissionPorts['live'] = (scope, session) =>
     options.holdsRun(session.turnRunId) &&
-    options.liveRun(scope) === session.turnRunId &&
-    options.nativeTurn(session.turnRunId) === session.nativeTurnId;
+    options.liveRun(scope) === session.turnRunId;
   return {
     approvals: options.approvals,
-    current,
+    live: (scope, session) =>
+      held(scope, session) &&
+      options.isBound(session.turnRunId, session.nativeTurnId),
+    current: (scope, session) =>
+      held(scope, session) &&
+      (options.nativeTurn(session.turnRunId) === session.nativeTurnId ||
+        options.userTurn?.(session.turnRunId) === session.nativeTurnId),
+    ...(options.stopping && { stopping: options.stopping }),
     ...(options.onError && { onError: options.onError }),
     resolve: async (params) => {
       const { scope, delegationRef } = params;
@@ -83,7 +87,9 @@ export function daemonSubagentPorts(options: {
         worktreeId: scope.worktreeId,
       };
       const ledger = new ChatTurnLaunchAttemptsView(
-        await repository.getTurnLaunchAttempts(target),
+        await repository.getTurnLaunchAttempts(target, {
+          initializeIfMissing: false,
+        }),
         0,
       );
       const accepted = ledger
@@ -98,23 +104,23 @@ export function daemonSubagentPorts(options: {
       const { turnRunId } = attempt.claim;
       if (!options.holdsRun(turnRunId) || options.liveRun(scope) !== turnRunId)
         return undefined;
-      const nativeTurnId = options.nativeTurn(turnRunId);
-      if (!nativeTurnId) return undefined;
-      const session = { turnRunId, turnId: attempt.messageId, nativeTurnId };
-      // The parent launched at the revision this daemon recorded for its send.
-      // The stored intent names the sender's own counter, so comparing that
-      // one would refuse a current parent, or pass a stale one by coincidence.
-      const policyRevision = options.admittedRevision(session.turnRunId);
+      const policyRevision = options.admittedRevision(turnRunId);
       if (policyRevision === null) return undefined;
       const storage = new FileDelegationStorage(
         join(directory(target), 'runs'),
       );
       const record = await storage.loadOne(params.delegationId);
       if (!record?.route || !starting(record, params)) return undefined;
-      // A resumed message keeps its id but belongs to a different native turn.
-      if (record.parent.depth === 0 && record.parent.turnId !== nativeTurnId)
+      const { depth, turnId } = record.parent;
+      const userTurnId = options.userTurn?.(turnRunId);
+      const nativeTurnId =
+        depth === 0 && userTurnId !== undefined && turnId === userTurnId
+          ? userTurnId
+          : (options.nativeTurn(turnRunId) ??
+            (depth > 0 ? userTurnId : undefined));
+      if (!nativeTurnId || (depth === 0 && turnId !== nativeTurnId))
         return undefined;
-      // The parent's harness is the chat's own provider, as its turn ran.
+      const session = { turnRunId, turnId: attempt.messageId, nativeTurnId };
       const state = await repository.getState(target, {
         chatIds: [scope.chatId],
       });
@@ -122,7 +128,7 @@ export function daemonSubagentPorts(options: {
       if (
         !tab ||
         tab.kind === 'file' ||
-        tab.providerType !== record.parent.harnessId ||
+        (depth === 0 && tab.providerType !== record.parent.harnessId) ||
         (tab.executionHarness !== undefined &&
           tab.executionHarness !== tab.providerType)
       )

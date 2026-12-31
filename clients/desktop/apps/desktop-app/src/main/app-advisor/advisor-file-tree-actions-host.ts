@@ -6,27 +6,15 @@ import type {
   FileTreeMutationRequest,
   FileTreeMutationResponse,
 } from '@canopy/desktop-shared/types';
-import {
-  getActiveDesktopRuntime,
-  type DesktopCanopyDispatcher,
-} from '../canopy-runtime/desktop-runtime';
+import { getActiveDesktopRuntime } from '../canopy-runtime/desktop-runtime';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { APP_ADVISOR_ENTRY_ROUTE } from '../canopy-runtime/daemon-entry-selection';
 import { isSplitLocked } from '../services/split-lock-service';
 import type { AdvisorFileTreeActionHost } from './advisor-file-tree-actions';
 
-/**
- * The explorer's `file-tree:mutate` owners in main, as the advisor chat with
- * only `worker.filesystem.write` (CAN-6006). The worker keeps every path
- * inside the worktree's file roots. They go to core-daemon on main's own
- * session (`APP_ADVISOR_ENTRY_ROUTE`, CAN-9912), selected and refused as a
- * window's writes are.
- */
 export function mainAdvisorFileTreeActionHost(options: {
   chatId: string;
-  runtime?: () => DesktopCanopyDispatcher;
 }): AdvisorFileTreeActionHost {
-  const runtime = options.runtime ?? getActiveDesktopRuntime;
   const caller: CanopyCallerDescriptor = {
     principalId: 'local-desktop-user',
     clientInstanceId: `agent-action:${options.chatId}`,
@@ -39,7 +27,7 @@ export function mainAdvisorFileTreeActionHost(options: {
     mutate: (
       request: FileTreeMutationRequest,
     ): Promise<FileTreeMutationResponse> => {
-      const dispatcher = runtime();
+      const dispatcher = getActiveDesktopRuntime();
       switch (request.operation) {
         case 'create-file':
         case 'create-directory':

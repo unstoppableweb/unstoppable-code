@@ -2,15 +2,6 @@ import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import { canonicalArguments } from './canonical-value';
 import { SqliteStoreError } from './errors';
 
-/*
- * Store definitions for the shared SQLite store foundation (CAN-7173). A
- * definition names the store, its storage-ownership manifest row, its schema
- * steps, its write mode and its methods. It holds no host path and imports
- * no `node:sqlite` value, so a host can import it to learn method kinds while
- * only the worker opens SQLite.
- */
-
-/** The foundation's own tables (meta and receipts). */
 export const SQLITE_STORE_FOUNDATION_VERSION = 1;
 
 export type SqliteStoreRow = Readonly<Record<string, SQLOutputValue>>;
@@ -20,53 +11,32 @@ export interface SqliteStoreRunResult {
   readonly lastInsertRowid: number;
 }
 
-/**
- * The named parameters of a statement call (`:name`, `@name` or `$name`), as
- * node:sqlite binds them: a plain record of values.
- */
 export type SqliteStoreNamedParams = Readonly<Record<string, SQLInputValue>>;
 
-/**
- * The parameters of a statement call: positional values, or a named record
- * first and then positional values. node:sqlite binds only the FIRST
- * argument as named, so a record in a later position fails to compile. One
- * signature, not overloads, so an implementation's arrows stay typed.
- */
 export type SqliteStoreParams =
   | SQLInputValue[]
   | [named: SqliteStoreNamedParams, ...anonymous: SQLInputValue[]];
 
-/** Prepared, cached statements on the database's one connection. */
 export interface SqliteStoreStatements {
   run(sql: string, ...params: SqliteStoreParams): SqliteStoreRunResult;
   get(sql: string, ...params: SqliteStoreParams): SqliteStoreRow | undefined;
   all(sql: string, ...params: SqliteStoreParams): SqliteStoreRow[];
 }
 
-/** What a method gets. It cannot start or end a transaction. */
 export interface SqliteStoreMethodContext {
   readonly sql: SqliteStoreStatements;
   readonly now: () => Date;
   readonly readOnly: boolean;
 }
 
-/**
- * SQL inside the migration transaction. A step can create tables and indexes
- * and add columns. It can write rows only in tables it creates.
- */
 export interface SqliteStoreMigrationContext {
   readonly sql: SqliteStoreStatements;
-  /** Runs migration SQL. Trigger creation and transaction control fail the step. */
   exec(sql: string): void;
 }
 
 export interface SqliteStoreMigration {
   readonly toVersion: number;
   readonly apply: (context: SqliteStoreMigrationContext) => void;
-  /**
-   * A step that rewrites existing rows. Refused until the pre-migration copy
-   * (PR 3) exists; PR 1 accepts only additive steps.
-   */
   readonly rewritesData?: boolean;
 }
 
@@ -83,16 +53,9 @@ const MAX_FLUSH_INTERVAL_MS = 60_000;
 const DEFAULT_READ_CONSISTENCY = 'committed';
 const DEFAULT_BATCHED = false;
 
-/** A call the worker has parsed and can run. */
 export interface SqliteStorePreparedCall {
   readonly batchKey?: string;
-  /**
-   * The parsed arguments; for a keyed write, a detached canonical copy.
-   * The record check rejects internal state that Node's type checks detect.
-   * It does not prove the absence of other state, such as class private fields.
-   */
   readonly digestInput: unknown;
-  /** Present on a keyed call. Hashes its captured arguments, not a caller's copy. */
   readonly requestDigest?: (method: string) => string;
   run(context: SqliteStoreMethodContext): unknown;
 }
@@ -106,17 +69,14 @@ export interface SqliteStoreReadMethod {
   readonly kind: 'read';
   readonly consistency?: 'committed' | 'flushed';
   readonly timeoutMs: number | undefined;
-  /** Throws when the arguments do not parse. */
   readonly prepare: (args: unknown) => SqliteStorePreparedCall;
 }
 
 export interface SqliteStoreWriteMethod {
   readonly kind: 'write';
   readonly batched?: boolean;
-  /** Requires an idempotency key and stores a receipt. */
   readonly keyed: boolean;
   readonly timeoutMs: number | undefined;
-  /** A structural keyed write returns the call built by the supplied binder. */
   readonly prepare: (
     args: unknown,
     bind?: BindStoreCall,
@@ -125,7 +85,6 @@ export interface SqliteStoreWriteMethod {
 
 export type SqliteStoreMethod = SqliteStoreReadMethod | SqliteStoreWriteMethod;
 
-/** The largest per-method request timeout. */
 export const SQLITE_STORE_MAX_METHOD_TIMEOUT_MS = 120_000;
 
 function methodTimeout(timeoutMs: number | undefined): number | undefined {
@@ -145,7 +104,6 @@ function methodTimeout(timeoutMs: number | undefined): number | undefined {
 export function readMethod<Args, Result>(spec: {
   readonly consistency?: 'committed' | 'flushed';
   readonly parse: (args: unknown) => Args;
-  /** Synchronous: a thenable result is refused. */
   readonly run: (
     context: SqliteStoreMethodContext,
     args: Args,
@@ -194,7 +152,6 @@ function bindKeyedCall<Args>(
 
 export function writeMethod<Args, Result>(spec: {
   readonly parse: (args: unknown) => Args;
-  /** Synchronous: a thenable result is refused. */
   readonly run: (
     context: SqliteStoreMethodContext,
     args: Args,
@@ -230,14 +187,11 @@ export function writeMethod<Args, Result>(spec: {
 }
 
 export interface SqliteStoreDefinition {
-  /** The worker registry key. */
   readonly id: string;
-  /** The storage-ownership manifest row this store writes. */
   readonly namespaceId: string;
   readonly schemaVersion: number;
   readonly migrations: readonly SqliteStoreMigration[];
   readonly writeMode: SqliteStoreWriteMode;
-  /** Takes effect only when the file is created. */
   readonly autoVacuum: 'none' | 'incremental';
   readonly cacheSizeKiB: number;
   readonly methods: Readonly<Record<string, SqliteStoreMethod>>;
@@ -281,21 +235,11 @@ function checkMigrations(input: {
       invalid(id, 'the steps must run from version 1 without a gap');
     }
     if (step.rewritesData === true) {
-      // The pre-migration copy that such a step needs arrives with backup
-      // and restore (CAN-7173 PR 3).
       invalid(id, 'a step that rewrites data needs the pre-migration copy');
     }
   });
 }
 
-/**
- * A frozen copy of one method entry. Each field is read ONCE (a getter runs
- * once), and the kind and the timeout are checked with the helpers' rule, so
- * an entry made by hand or by a spread cannot carry a timeout that readMethod
- * or writeMethod would refuse, and a later change to the entry does not reach
- * the stored copy. The copy's prepare runs the caller's prepare with the
- * caller's entry as its receiver, so an entry that uses `this` keeps working.
- */
 function methodCopy(
   id: string,
   name: string,
@@ -413,15 +357,9 @@ function frozenWriteMode(
   return Object.freeze({ kind, flushIntervalMs, maxPendingCalls });
 }
 
-/**
- * Checks a store definition when its module loads and freezes it. A
- * definition that breaks a foundation rule throws, so it never ships.
- */
 export function defineSqliteStore(
   input: SqliteStoreDefinitionInput,
 ): SqliteStoreDefinition {
-  // Each field of the caller's object is read ONCE; the checked value is the
-  // stored value, whatever a getter returns on a later read.
   const id = input.id;
   const namespaceId = input.namespaceId;
   const schemaVersion = input.schemaVersion;
@@ -431,12 +369,6 @@ export function defineSqliteStore(
   if (!NAMESPACE_ID_PATTERN.test(namespaceId)) {
     invalid(id, 'the manifest row ID is not valid');
   }
-  // Frozen copies of the caller's steps, field by field (an inherited or a
-  // non-enumerable field is read too): the checked steps are the ones that
-  // run, whatever the caller changes later. The array is read once, index
-  // by index, so a hole (a sparse array) is refused, not skipped. `apply` is
-  // read once and must be a function; it runs with the caller's step as its
-  // receiver, so a method keeps its own state.
   const source = input.migrations;
   const count = source.length;
   const copies: SqliteStoreMigration[] = [];
@@ -460,8 +392,6 @@ export function defineSqliteStore(
   }
   const migrations = Object.freeze(copies);
   checkMigrations({ id, schemaVersion, migrations });
-  // The method name set, read once: the checked names are the stored ones.
-  // Each entry is read once into a frozen, checked copy (methodCopy).
   const methodSource = input.methods;
   const methods = Object.freeze(
     Object.fromEntries(

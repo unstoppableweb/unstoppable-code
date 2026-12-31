@@ -4,6 +4,7 @@ import {
   createChatScopeRoute,
   type ArchiveChatCapture,
 } from '../canopy-runtime/daemon-chat-scope-route';
+import { withRemovalFence } from '../canopy-runtime/unattended-removal';
 import type { ChatScopeKey } from './chat-state-contracts';
 
 export interface WorkEntryChatArchive {
@@ -13,11 +14,6 @@ export interface WorkEntryChatArchive {
   readonly wiped: boolean;
 }
 
-/**
- * Select once per retirement. When the daemon hosts chats there is no
- * ChatStateService in main. Only this cleanup can publish a capture and
- * wipe it on the same storage fence. Other fenced cleanups stay refused.
- */
 export function workEntryChatArchive(
   scope: ChatScopeKey,
   local: () => {
@@ -44,22 +40,20 @@ export function workEntryChatArchive(
   }
   let wiped = false;
   return {
-    // A retirement can revalidate to a no-op. Release its queue unchanged
-    // unless a wipe actually committed.
     async runWithScopeDeletionLifecycle<T>(run: () => Promise<T>): Promise<T> {
       let committed: { value: T } | undefined;
       try {
-        return await route.withFence(
-          scope,
-          'service',
-          async () => {
-            const value = await run();
-            // Both callers finish removing the row before returning. A failure
-            // in run itself, including row removal, must still propagate.
-            if (wiped) committed = { value };
-            return value;
-          },
-          { shouldCommit: () => wiped },
+        return await withRemovalFence(scope, run, (fenced, teardownLiveTurns) =>
+          route.withFence(
+            scope,
+            'service',
+            async () => {
+              const value = await fenced();
+              if (wiped) committed = { value };
+              return value;
+            },
+            { teardownLiveTurns, shouldCommit: () => wiped },
+          ),
         );
       } catch (error) {
         if (!committed) throw error;
@@ -70,11 +64,13 @@ export function workEntryChatArchive(
         return committed.value;
       }
     },
-    // The daemon opens the storage fence only when publication is ready.
     runWithScopeDeletion: (run) => run(),
     async publish(run) {
       await route.archiveWorkEntry(scope, run);
       wiped = true;
+      const { forgetMainHostedChats } =
+        await import('../canopy-runtime/daemon-chat-provider-event-route');
+      forgetMainHostedChats(scope);
       await revokeScopeChatSecrets(scope);
     },
     get wiped(): boolean {

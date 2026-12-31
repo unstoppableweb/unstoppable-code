@@ -61,21 +61,12 @@ interface UserBubbleProps {
   receivingContext?: AgentSentReceivingContext;
   message: DisplayMessage;
   outputlessAutoResume?: boolean;
-  /**
-   * Worktree-only revert handler. When provided, the bubble renders a
-   * "Revert" hover action that opens the confirmation dialog.
-   */
   onResetToPoint?: (userMessageId: string) => Promise<void>;
   invocableMentionIndex?: InvocableMentionIndex | null;
   filePathMentionIndex?: FilePathMentionIndex | null;
   originChatTabId?: string;
   appliedMemory?: AppliedOrgMemoryTurn;
   forceExpanded?: boolean;
-  /**
-   * Jump-to-this-message handler supplied by the transcript. Clicking the
-   * bubble body (not its toggles/links) scrolls the message to the top of the
-   * panel; the bubble advertises it with a pointer cursor.
-   */
   onJumpToMessage?: (element: HTMLElement) => void;
 }
 
@@ -95,11 +86,8 @@ export const UserBubble = memo(function UserBubble({
   const [resetDialogOpen, setResetDialogOpen] = useState(false);
   const mutedBubble = useContext(MutedUserBubblesContext);
   const legacySearch = useContext(LegacyTranscriptSearchContext);
-  // Everything sent with the message is a tile inside the bubble. A cloud
-  // chat's attachments are the shared message media's (CAN-6775).
   const cloudAttachments = hasCloudAttachments(message.attachmentPaths);
   const fileTarget = useContext(ChatMarkdownFileTargetContext);
-  // The chat a paid read aloud voice bills; without one it bills personal.
   const readAloudChat = useMemo(
     () =>
       fileTarget && originChatTabId
@@ -111,8 +99,6 @@ export const UserBubble = memo(function UserBubble({
         : undefined,
     [fileTarget, originChatTabId],
   );
-  // A legacy workflow archive's attachments stay on MessageImages, which
-  // downloads them through the archived message reference.
   const isWorkflow =
     fileTarget?.projectId === PIPELINE_EDITOR_PROJECT_ID &&
     fileTarget.worktreeId.startsWith('wf-') &&
@@ -123,11 +109,7 @@ export const UserBubble = memo(function UserBubble({
   const hasBody = message.blocks.some(
     (block) => block.type !== 'text' || block.text.trim() !== '',
   );
-  // Early access: Copy and Revert sit on the bubble's corner at every width,
-  // so a narrow bubble (the App Advisor panel) reserves no room for them.
 
-  // Whole-plugin `@` mentions render as chips only where this message's own
-  // pills say so — never by scanning prose against the plugin catalog.
   const pluginMentionIndex = useMemo(
     () =>
       buildPluginMentionIndex(
@@ -138,13 +120,7 @@ export const UserBubble = memo(function UserBubble({
     [message.blocks],
   );
 
-  // A delegate's steering request arrives as a hidden instruction block; show
-  // the request and its sender instead. An outside agent controls its message
-  // text, so text-derived presentation never applies to it: its trusted
-  // sender marker always shows.
   const agentSent = message.agentSent;
-  // A Bot-started task's result posted into this Bot chat (CAN-8875) reads
-  // in full, like a reply.
   const isTaskResult = isBotTaskResultMessageId(message.id);
   const {
     steeringRequest,
@@ -155,8 +131,6 @@ export const UserBubble = memo(function UserBubble({
     () => userMessagePresentation({ agentSent, blocks: message.blocks }),
     [agentSent, message.blocks],
   );
-  // The message menu (CAN-4277) copies a selection inside the bubble; the
-  // corner Copy badge copies `copyText`.
   const { targetProps: contextMenuTarget, menu: contextMenu } =
     useChatMessageContextMenu({ messageId: message.id });
   const liveShareActions = useLiveShareCommentActions();
@@ -176,17 +150,13 @@ export const UserBubble = memo(function UserBubble({
   }, []);
 
   const handleRevertClick = onResetToPoint ? handleResetClick : undefined;
-  // Only an input the provider consumed inside a running turn is steering. A
-  // steer picked up after its turn settled starts a brand new turn, so it is
-  // an ordinary prompt and anchors its own turn group.
   const isSteering = isInTurnSteering(message);
-  // An app-sent resume prompt is never a human bubble. Its provenance is the
-  // persisted source and metadata, never the prompt's text.
   const isAutoResume = message.userMessageSource === 'auto_resume';
   const autoResume = isAutoResume ? readMessageAutoResume(message) : undefined;
   const markerOnly = autoResumeIsMarkerOnly(autoResume, outputlessAutoResume);
   const autoResumeMarker = isAutoResume ? (
     <AutoResumeMarker
+      messageId={message.id}
       autoResume={autoResume}
       outputless={outputlessAutoResume}
       providerName={autoResume?.providerName}
@@ -215,7 +185,6 @@ export const UserBubble = memo(function UserBubble({
   ) : steeringRequest ? (
     steeringRequest.title
   ) : isSteering ? (
-    // The first steered message wears the first-steer note (CAN-10306).
     <FirstSteerNoteOr
       messageId={message.id}
       placement="title"
@@ -225,7 +194,6 @@ export const UserBubble = memo(function UserBubble({
     </FirstSteerNoteOr>
   ) : undefined;
   const watcher = message.agentSent ? undefined : message.watcherFired;
-  // An agent-sent message's title row is its run's (`AgentSentRunFrame`).
   const bubble = (agentSentHeader?: ReactNode): JSX.Element => (
     <SharedUserBubble
       copyText={copyText}
@@ -251,9 +219,6 @@ export const UserBubble = memo(function UserBubble({
                 : 'default'
       }
       header={
-        // Plain messages keep an undefined header so the bubble can skip.
-        // An agent-sent message has no text-derived presentation; its run
-        // decides its title row.
         watcher ? undefined : message.agentSent ? agentSentHeader : statusHeader
       }
       media={

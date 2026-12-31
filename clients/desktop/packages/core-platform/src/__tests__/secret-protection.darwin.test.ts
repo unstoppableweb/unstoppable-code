@@ -3,7 +3,6 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-// Opt in only on a qualification host; CI requires every case to execute.
 const darwinDescribe =
   process.platform === 'darwin' &&
   process.env.CANOPY_KEYCHAIN_QUALIFICATION === '1'
@@ -49,7 +48,6 @@ function runChild(args: string[], timeout = 25_000): string {
     assertPreferencesUnchanged();
   } catch (error) {
     if (args[args.length - 1] !== 'cleanup') throw error;
-    // Failure cleanup must run, but must not erase the failed observation.
     beforeFailure =
       error instanceof Error
         ? error
@@ -63,7 +61,6 @@ function runChild(args: string[], timeout = 25_000): string {
       cwd: root,
       encoding: 'utf8',
       timeout,
-      // Defense in depth only: parent-side snapshots, not these overrides, prove isolation.
       env: {
         PATH: '/usr/bin:/bin',
         TMPDIR: tmpdir(),
@@ -200,7 +197,6 @@ darwinDescribe(
       assert.equal(m.exports.control, undefined);
       assert.equal(m.exports.diagnostics, undefined);
       assert.equal(m.exports.mapStatus, undefined);
-      // Invalid service/account and fixture path are refused before opening login storage.
       const service = 'canopy.dev.vault';
       const account = service + '/${'a'.repeat(64)}/test';
       assert.throws(() => m.exports.run('read', 'unknown.vault', account, new Uint8Array()), TypeError);

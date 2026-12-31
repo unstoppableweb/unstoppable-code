@@ -1,17 +1,8 @@
 import { useCallback, useRef } from 'react';
 import type { UseVoiceTranscriptionResult } from './useVoiceTranscription';
 
-/** A press shorter than this is a tap: the take keeps running hands-free. */
 const DICTATION_TAP_MS = 300;
 
-/**
- * Hold ⌃M to dictate: the press starts a take and the release ends it,
- * keeping its words. A quick tap leaves the take running hands-free; the
- * next press ends it. Feed the handlers to `useComposerShortcutRequests`.
- * While `blocked` (the speech model is downloading for this composer), both
- * handlers do nothing. `interceptStart` can take a press that would start a
- * take; it returns true when it did.
- */
 export function useHoldToDictate(
   voice: UseVoiceTranscriptionResult,
   options: {

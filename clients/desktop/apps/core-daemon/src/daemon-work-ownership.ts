@@ -6,6 +6,7 @@ import {
   isBotProjectId,
   PIPELINE_EDITOR_PROJECT_ID,
 } from '@canopy/protocol/chat-targets';
+import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import {
   isSameWorkspaceContext,
   parseWorkspaceContext,
@@ -20,25 +21,6 @@ import {
   type PersonalOrgLinkResolver,
 } from './telemetry-sync/data-root-readers';
 
-/*
- * Who owns a workspace's work, from the daemon's own records only
- * (CAN-10760). The rule is Electron main's `resolveWorkOwner`:
- *
- * 1. `workspace.json` `owner` decides. A complete organization binding is
- *    that organization's work. A missing, unreadable or malformed manifest or
- *    owner is unknown; one a system error kept from being read is marked
- *    `unreadable`, since the next look may know.
- * 2. A Personal multi-repo or Cowork workspace is Personal.
- * 3. A Personal single-repo workspace belongs to the selected organization
- *    when it is linked to that organization's project. The selection comes
- *    from the daemon's workspace context (`workspace-context.json`) and the
- *    link from its organization project links.
- *
- * Bots and workflow assistants are unknown: their owner is in records this
- * reader does not have (a Bot's `ownerScope`, a workflow scope's pinned
- * owner). So are the shared chat scopes, which name no workspace.
- */
-
 const CONTEXT_FILE = 'workspace-context.json';
 const CONTEXT_FILE_MAX_BYTES = 1024 * 1024;
 const LINK_UNKNOWN: PersonalOrgLinkResolver = () => Promise.resolve('unknown');
@@ -48,16 +30,9 @@ export interface DaemonWorkOwnershipOptions {
   readonly workspaceContext: () =>
     | Pick<DaemonWorkspaceContextStore, 'hold'>
     | undefined;
-  /** Absent: a link can't be ruled out while an organization is selected. */
   readonly resolvePersonalOrgLink?: PersonalOrgLinkResolver;
 }
 
-/**
- * Whether any account ever selected an organization on this data root. The
- * store loads its file only when a client names the account, so until then
- * its Personal context proves nothing by itself. Throws when the file is there
- * but a system error keeps it from being read.
- */
 async function noOrganizationEverSelected(dataRoot: string): Promise<boolean> {
   let text: string;
   try {
@@ -81,29 +56,45 @@ async function noOrganizationEverSelected(dataRoot: string): Promise<boolean> {
   );
 }
 
-/** The selected context, or `null` when the daemon can't tell. */
-async function selectedContext(
-  options: DaemonWorkOwnershipOptions,
+type SelectionOptions = Pick<
+  DaemonWorkOwnershipOptions,
+  'dataRoot' | 'workspaceContext'
+>;
+
+export async function selectedContext(
+  options: SelectionOptions,
 ): Promise<WorkspaceContext | null> {
+  return (await readSelection(options)).context ?? null;
+}
+
+async function readSelection(options: SelectionOptions): Promise<{
+  context: WorkspaceContext | null | undefined;
+  version?: string;
+}> {
   const held = await options.workspaceContext()?.hold((current) =>
     Promise.resolve({
-      synced: current.accountId !== null,
+      version: JSON.stringify([
+        current.instanceId,
+        current.snapshot.accountEpoch,
+        current.snapshot.revision,
+      ]),
+      unavailable: current.accountUnavailable,
+      receivedSync: current.snapshot.accountEpoch > 0,
+      confirmed:
+        current.accountId !== null || current.accountUnavailable === false,
       context: current.snapshot.context,
     }),
   );
-  if (!held) return null;
-  if (held.synced || held.context.kind === 'organization') return held.context;
-  return (await noOrganizationEverSelected(options.dataRoot))
-    ? PERSONAL_WORKSPACE_CONTEXT
-    : null;
+  if (!held) return { context: null };
+  const { version } = held;
+  if (held.unavailable) return { context: undefined, version };
+  if (held.confirmed || held.context.kind === 'organization')
+    return { context: held.context, version };
+  if (await noOrganizationEverSelected(options.dataRoot))
+    return { context: PERSONAL_WORKSPACE_CONTEXT, version };
+  return { context: held.receivedSync ? undefined : null, version };
 }
 
-/**
- * Local fence around a full ownership read. An organization binding, a
- * missing manifest, an unreadable folder or an unreadable selection cannot
- * certify Personal work.
- * Include the type because only a single repository can become linked.
- */
 export async function readSteerOwnerRevision(
   dataRoot: string,
   store: Pick<DaemonWorkspaceContextStore, 'hold'> | undefined,
@@ -118,7 +109,6 @@ export async function readSteerOwnerRevision(
     },
   );
   if (
-    // A fallback copy says nothing of a preferred folder that was unreadable.
     unreadable ||
     manifest.authority !== 'ok' ||
     manifest.ownerMalformed ||
@@ -139,6 +129,71 @@ export async function readSteerOwnerRevision(
   );
 }
 
+interface TurnWorkOwnerOptions {
+  readonly dataRoot: string;
+  readonly workspaceContext: DaemonWorkOwnershipOptions['workspaceContext'];
+  readonly personalOrgLink: () => PersonalOrgLinkResolver | undefined;
+}
+
+type TurnWorkOwnerReader = (chat: {
+  readonly scope: { readonly projectId: string; readonly worktreeId: string };
+  readonly executionContext?: string | null;
+}) => Promise<WorkOwner | undefined>;
+
+const turnContext = (
+  options: TurnWorkOwnerOptions,
+  { executionContext }: Parameters<TurnWorkOwnerReader>[0],
+): Promise<WorkspaceContext | null> =>
+  executionContext == null
+    ? selectedContext(options)
+    : Promise.resolve(parseWorkspaceContext(executionContext));
+
+function projectOwner(
+  options: TurnWorkOwnerOptions,
+  { scope }: Parameters<TurnWorkOwnerReader>[0],
+  context: WorkspaceContext | null,
+): ReturnType<typeof resolveShareRunWorkOwnerFromDataRoot> {
+  const link = options.personalOrgLink();
+  return resolveShareRunWorkOwnerFromDataRoot(options.dataRoot, scope, {
+    selectedOrganizationId:
+      context === null
+        ? 'unknown'
+        : context.kind === 'organization'
+          ? context.organizationId
+          : null,
+    resolvePersonalOrgLink: context === null || !link ? LINK_UNKNOWN : link,
+  });
+}
+
+export function createDaemonTurnPayer(
+  options: TurnWorkOwnerOptions,
+): TurnWorkOwnerReader {
+  return async (chat) => {
+    const owner = await projectOwner(
+      options,
+      chat,
+      await turnContext(options, chat),
+    );
+    if (owner.kind === 'organization') return owner;
+    return owner.kind === 'none' ? { kind: 'personal' } : undefined;
+  };
+}
+
+export function createDaemonTurnWorkOwner(
+  options: TurnWorkOwnerOptions,
+): TurnWorkOwnerReader {
+  return async (chat) => {
+    const context = await turnContext(options, chat);
+    if (chat.scope.projectId === PIPELINE_EDITOR_PROJECT_ID)
+      return context ?? undefined;
+    const owner = await projectOwner(options, chat, context);
+    if (owner.kind === 'organization') return owner;
+    return owner.kind === 'none'
+      ? { kind: 'personal' }
+      : (context ?? undefined);
+  };
+}
+
 export function createDaemonWorkOwnershipReader(
   options: DaemonWorkOwnershipOptions,
 ): (workspaceId: string) => Promise<RecordedWorkOwnership> {
@@ -153,24 +208,24 @@ export function createDaemonWorkOwnershipReader(
       unreadable = true;
     };
     let contextUnread = false;
-    const context = await selectedContext(options).catch((error: unknown) => {
-      contextUnread = isReadFailure(error);
-      return null;
-    });
+    const { context, version } = await readSelection(options).catch(
+      (error: unknown) => {
+        contextUnread = isReadFailure(error);
+        return { context: null, version: undefined };
+      },
+    );
     const link = options.resolvePersonalOrgLink;
     let selectionUsed = false;
     const owner = await resolveShareRunWorkOwnerFromDataRoot(
       options.dataRoot,
       { projectId: workspaceId, worktreeId: '' },
-      context === null
+      context == null
         ? {
-            // An unknown selection: a workspace that could be linked is
-            // unknown too. Every other workspace never asks.
             selectedOrganizationId: 'unknown',
             resolvePersonalOrgLink: (
               ...asked
             ): ReturnType<PersonalOrgLinkResolver> => {
-              if (contextUnread) failed();
+              if (contextUnread || context === undefined) failed();
               return LINK_UNKNOWN(...asked);
             },
             onReadFailure: failed,
@@ -185,25 +240,24 @@ export function createDaemonWorkOwnershipReader(
             onReadFailure: failed,
           },
     );
-    // A fallback directory cannot establish ownership if the preferred
-    // directory could not be checked.
     if (unreadable) return { kind: 'unknown', unreadable: true };
-    if (owner.kind !== 'none') return owner;
-    // A selection can change while the manifest or project link is being
-    // read. Never certify Personal from a stale selection at publication.
     if (context && selectionUsed) {
-      let current: WorkspaceContext | null;
+      let current: WorkspaceContext | null | undefined;
       try {
-        current = await selectedContext(options);
+        const latest = await readSelection(options);
+        if (version !== latest.version)
+          return { kind: 'unknown', unreadable: true };
+        current = latest.context;
       } catch (error) {
         return isReadFailure(error)
           ? { kind: 'unknown', unreadable: true }
           : { kind: 'unknown' };
       }
+      if (current === undefined) return { kind: 'unknown', unreadable: true };
       if (!current) return { kind: 'unknown' };
       if (!isSameWorkspaceContext(context, current))
         return { kind: 'unknown', unreadable: true };
     }
-    return { kind: 'personal' };
+    return owner.kind === 'none' ? { kind: 'personal' } : owner;
   };
 }

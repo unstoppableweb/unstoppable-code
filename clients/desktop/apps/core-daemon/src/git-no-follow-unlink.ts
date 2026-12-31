@@ -23,17 +23,6 @@ const identity = async (path: string): Promise<string | null> => {
   return info && `${info.dev}:${info.ino}`;
 };
 
-/**
- * CAN-9912 L6 (Ruling 20:24): the recorded Git hosts' `files.unlink` for the
- * daemon. The hosts check an untracked file's real parent, then unlink it by
- * path, which resolves every component again. Here the owned-child addon
- * walks that real path from a fixed anchor (the real home when the path is
- * under it, else the filesystem, drive or UNC root) without following any
- * link, checks the parent and entry are the ones just observed, and unlinks
- * relative to that folder handle. A component swapped for a link or junction
- * after the check refuses; a link leaf goes itself. No addon refuses too:
- * there is no path-unlink fallback.
- */
 export function daemonGitRecordFiles(options: {
   readonly os: PlatformOperatingSystem;
   readonly addonPath: string | undefined;

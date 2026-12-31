@@ -11,31 +11,8 @@ import {
   type LiveShareRangeFileKind,
 } from '@canopy/protocol/live-share';
 
-/*
- * The viewer's media source (CAN-10565, part 2; docs/live-share.md): the
- * shared PDF, Office files and videos a viewer's file view renders are read
- * from the owner's computer in ranges, through one URL per open file tab on
- * a scheme only the app windows' session handles. A video element asks for
- * the ranges it plays and seeks to; a document is fetched whole, up to its
- * limit. Each range is read in chunks of at most 256 KiB, every chunk
- * admitted again on the owner's computer, and every chunk after the first
- * must find the same file (its size and modification time), so a file that
- * changes mid-read fails rather than joining two versions.
- *
- * Electron-free: main registers the scheme and passes requests to
- * `handle`.
- */
-
 export const LIVE_SHARE_MEDIA_SCHEME = 'canopy-live-share-media';
 
-/**
- * `standard` + `secure`: a real, secure origin per URL; `stream`: a video
- * element plays and seeks from ranges; `supportFetchAPI` + `corsEnabled`:
- * the file view fetches a document whole. Not granted: `bypassCSP`,
- * `allowServiceWorkers`, `codeCache`. Registered with the renderer scheme,
- * since Electron takes one registration per launch; only the app windows'
- * session handles it.
- */
 export const LIVE_SHARE_MEDIA_SCHEME_PRIVILEGES = {
   scheme: LIVE_SHARE_MEDIA_SCHEME,
   privileges: {
@@ -48,14 +25,10 @@ export const LIVE_SHARE_MEDIA_SCHEME_PRIVILEGES = {
 } as const;
 const URL_PREFIX = `${LIVE_SHARE_MEDIA_SCHEME}://media/`;
 
-/** Range reads one open file may have in flight. */
 export const LIVE_SHARE_MEDIA_READS_PER_FILE = 2;
-/** Range reads one share's view may have in flight. */
 export const LIVE_SHARE_MEDIA_READS_PER_SHARE = 4;
-/** A rate-limited chunk is tried again after this, at most this often. */
 const RATE_LIMITED_RETRY_MS = 250;
 const RATE_LIMITED_RETRIES = 40;
-/** URLs one view keeps at once; its oldest goes first. */
 const MAX_OPEN_MEDIA = 64;
 
 export type LiveShareMediaRangeRequest = Omit<
@@ -64,14 +37,10 @@ export type LiveShareMediaRangeRequest = Omit<
 >;
 
 export interface LiveShareMediaSourceOptions {
-  /** One chunk from the owner's computer, over the share's session. */
   readonly readRange: (
     grantId: string,
     request: LiveShareMediaRangeRequest,
   ) => Promise<LiveShareRangeReadResult>;
-  readonly newToken?: () => string;
-  /** Chunk size; tests read smaller ones. */
-  readonly chunkBytes?: number;
 }
 
 interface FileVersion {
@@ -83,20 +52,14 @@ interface OpenMedia {
   readonly grantId: string;
   readonly fileRootId: string;
   readonly relativePath: string;
-  /**
-   * What the file is served as, from its name on this computer: the
-   * owner's answer must agree, and never picks the type or the limit.
-   */
   readonly served: {
     readonly kind: LiveShareRangeFileKind;
     readonly mediaType: string;
   };
-  /** The version the first chunk found; every later chunk expects it. */
   version: FileVersion | null;
   readonly slots: Slots;
 }
 
-/** A counting semaphore: `acquire` waits for a free slot. */
 class Slots {
   private used = 0;
   private readonly waiting: (() => void)[] = [];
@@ -112,14 +75,12 @@ class Slots {
       if (released) return;
       released = true;
       const next = this.waiting.shift();
-      // The slot passes straight to the next waiter.
       if (next) next();
       else this.used -= 1;
     };
   }
 }
 
-/** A single `bytes=` range; null when absent or not one this source serves. */
 export function parseMediaRange(
   header: string | null,
   sizeBytes: number,
@@ -130,7 +91,6 @@ export function parseMediaRange(
   const [, from = '', to = ''] = match;
   if (from === '' && to === '') return null;
   if (from === '') {
-    // A suffix: the last N bytes.
     const length = Number(to);
     if (length === 0 || sizeBytes === 0) return 'unsatisfiable';
     return { start: Math.max(0, sizeBytes - length), end: sizeBytes - 1 };
@@ -158,16 +118,9 @@ function status(code: number): Response {
 export class LiveShareMediaSource {
   private readonly open = new Map<string, OpenMedia>();
   private readonly shareSlots = new Map<string, Slots>();
-  private readonly chunkBytes: number;
 
-  constructor(private readonly options: LiveShareMediaSourceOptions) {
-    this.chunkBytes = Math.min(
-      options.chunkBytes ?? LIVE_SHARE_RANGE_READ_MAX_BYTES,
-      LIVE_SHARE_RANGE_READ_MAX_BYTES,
-    );
-  }
+  constructor(private readonly options: LiveShareMediaSourceOptions) {}
 
-  /** A URL for one shared file of the view `grantId` names. */
   mint(
     grantId: string,
     fileRootId: string,
@@ -175,7 +128,7 @@ export class LiveShareMediaSource {
   ): string | null {
     const served = liveShareRangeFileKind(relativePath);
     if (served === null) return null;
-    const token = (this.options.newToken ?? randomUUID)();
+    const token = randomUUID();
     this.open.set(token, {
       grantId,
       fileRootId,
@@ -184,7 +137,6 @@ export class LiveShareMediaSource {
       version: null,
       slots: new Slots(LIVE_SHARE_MEDIA_READS_PER_FILE),
     });
-    // At most so many per view; the view's oldest goes, never another's.
     const views = Array.from(this.open).filter(
       ([, media]) => media.grantId === grantId,
     );
@@ -193,21 +145,18 @@ export class LiveShareMediaSource {
     return `${URL_PREFIX}${token}`;
   }
 
-  /** The file tab closed; reads in progress stop at their next chunk. */
   release(grantId: string, url: string): void {
     const token = this.token(url);
     if (token !== null && this.open.get(token)?.grantId === grantId)
       this.open.delete(token);
   }
 
-  /** The view closed or the viewer was removed: every URL of it goes. */
   releaseGrant(grantId: string): void {
     for (const [token, media] of Array.from(this.open))
       if (media.grantId === grantId) this.open.delete(token);
     this.shareSlots.delete(grantId);
   }
 
-  /** Answers one request on the scheme. */
   async handle(request: Request): Promise<Response> {
     if (request.method !== 'GET' && request.method !== 'HEAD')
       return status(405);
@@ -215,9 +164,6 @@ export class LiveShareMediaSource {
     const media = token === null ? undefined : this.open.get(token);
     if (token === null || media === undefined) return status(404);
     const range = request.headers.get('range');
-    // The first read learns the file's size and version: the chunk the
-    // range starts at, or one byte when the start depends on the size (a
-    // suffix) or no body is sent (HEAD).
     const from = range === null ? '0' : /^bytes=(\d+)-/.exec(range.trim())?.[1];
     const probe = request.method === 'HEAD' || from === undefined;
     let first: LiveShareRangeReadResult;
@@ -226,7 +172,7 @@ export class LiveShareMediaSource {
         token,
         media,
         probe ? 0 : Number(from),
-        probe ? 1 : this.chunkBytes,
+        probe ? 1 : LIVE_SHARE_RANGE_READ_MAX_BYTES,
       );
     } catch (error) {
       return this.failure(error);
@@ -252,8 +198,6 @@ export class LiveShareMediaSource {
       'Accept-Ranges': 'bytes',
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
-      // The app window's own page fetches documents; nothing else reaches
-      // this scheme, and the token is the only key.
       'Access-Control-Allow-Origin': '*',
     };
     if (asked !== null)
@@ -281,12 +225,11 @@ export class LiveShareMediaSource {
     return status(502);
   }
 
-  /** One chunk from `offset`, within the file's and the share's slots. */
   private async read(
     token: string,
     media: OpenMedia,
     offset: number,
-    length = this.chunkBytes,
+    length = LIVE_SHARE_RANGE_READ_MAX_BYTES,
   ): Promise<LiveShareRangeReadResult> {
     let share = this.shareSlots.get(media.grantId);
     if (share === undefined) {
@@ -296,7 +239,6 @@ export class LiveShareMediaSource {
     const releaseFile = await media.slots.acquire();
     const releaseShare = await share.acquire();
     try {
-      // Released while it waited: nothing more is read for it.
       if (this.open.get(token) !== media) throw new Error('Closed.');
       const result = await this.readWithinBudget(token, media, offset, length);
       if (
@@ -323,10 +265,6 @@ export class LiveShareMediaSource {
     }
   }
 
-  /**
-   * One chunk, waiting out the owner's range budget (8 MiB a second) rather
-   * than failing: a video then plays at the rate the budget allows.
-   */
   private async readWithinBudget(
     token: string,
     media: OpenMedia,
@@ -356,7 +294,6 @@ export class LiveShareMediaSource {
     }
   }
 
-  /** `start` to `end` inclusive, from the first chunk on, one chunk a pull. */
   private body(
     token: string,
     media: OpenMedia,
@@ -376,7 +313,6 @@ export class LiveShareMediaSource {
           pending = null;
           const bytes = Buffer.from(chunk.content, 'base64');
           if (bytes.length === 0) {
-            // The file is shorter than it said: never pad it.
             controller.error(new Error('The file ended early.'));
             return;
           }
@@ -403,7 +339,6 @@ export function setLiveShareMediaSource(
   instance = next;
 }
 
-/** Answers the scheme for the app windows' session; 404 before live share starts. */
 export function handleLiveShareMediaRequest(
   request: Request,
 ): Promise<Response> {

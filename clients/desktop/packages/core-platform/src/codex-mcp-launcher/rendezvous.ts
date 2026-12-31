@@ -19,7 +19,6 @@ export type CodexMcpLauncherErrorMessage =
   | 'MCP broker runtime directory permissions are too broad'
   | 'MCP broker runtime directory has an unexpected owner';
 
-/** A launcher or rendezvous refusal; the message is always fixed text. */
 export class CodexMcpLauncherError extends Error {
   constructor(message: CodexMcpLauncherErrorMessage) {
     super(message);
@@ -42,13 +41,6 @@ export function codexMcpRouteAuthFileName(routeId: string): string {
   return `${routeId}.auth.json`;
 }
 
-/**
- * Locate the parent-owned MCP broker without relying on environment variables
- * inherited by the Codex app-server's MCP launcher children. Codex deliberately
- * sanitizes that child environment, including Canopy's data-directory
- * override, so the rendezvous must be derivable independently in both
- * processes.
- */
 export function getCodexMcpBrokerRuntimeDir(): string {
   const user = os.userInfo();
   const userNamespace = createHash('sha256')

@@ -30,11 +30,6 @@ import { logMainProcessError } from './main-process-logging';
 
 const LOOP_GUARD_TTL_MS = 10_000;
 
-/**
- * Whether a window open came from ⌘+click (Ctrl+click on Windows and Linux),
- * which Chromium reports as a background tab. Such links skip the built-in
- * browser setting and open in the system browser (CAN-6378).
- */
 export function isOpenExternallyClick(
   details: Pick<HandlerDetails, 'disposition'>,
 ): boolean {
@@ -61,11 +56,6 @@ function externalOpenLoopGuardKey(url: string): string | null {
   }
 }
 
-/**
- * Consumes one matching URL recently handed to the OS. When this app owns the
- * HTTP(S) default, the OS can immediately launch it back into us; consuming
- * that echo prevents an external-fallback loop.
- */
 export function consumeExternalOpenLoopGuard(
   url: string,
 ): Promise<boolean | null> {
@@ -78,11 +68,6 @@ export function consumeExternalOpenLoopGuard(
     return Promise.resolve(null);
   }
   if (guard.fallbackInFlight) return guard.fallbackInFlight;
-  // `shell.openExternal(httpUrl)` resolves through the current OS protocol
-  // handler. If that handler is us, consuming the echo alone would make the
-  // user's explicit external-open action disappear. Hand the echo to a
-  // platform browser through a route that cannot resolve back to our HTTP(S)
-  // registration.
   const fallback = openExternalLoopFallback(url)
     .then(() => {
       if (externalOpenLoopGuards.get(key) === guard) {
@@ -158,12 +143,6 @@ function openExternalLoopFallback(url: string): Promise<void> {
   );
 }
 
-/**
- * UI-automation/E2E builds suppress the real browser/system handler and can
- * optionally send the target to a local test capture endpoint on a
- * best-effort basis. Returns `null` in production builds, where the caller
- * opens the target itself.
- */
 function captureE2eExternalOpen(url: string): Promise<void> | null {
   if (!isE2eBuild()) return null;
   const captureUrl = getE2eExternalOpenCaptureUrl();
@@ -185,10 +164,6 @@ function captureE2eExternalOpen(url: string): Promise<void> | null {
     .catch(() => undefined);
 }
 
-/**
- * Open an external target, unless running under the UI-automation/E2E build.
- * Build-gated via `__CANOPY_E2E__`, so production always opens it normally.
- */
 export function openExternalGuarded(url: string): Promise<void> {
   const capture = captureE2eExternalOpen(url);
   if (capture) return capture;
@@ -199,12 +174,6 @@ export function openExternalGuarded(url: string): Promise<void> {
   });
 }
 
-/**
- * Open a local file in its default app, unless running under the
- * UI-automation/E2E build, which captures its `file:` URL instead. Rejects
- * with the OS's reason when nothing opens it. Callers must already have
- * decided the file may open.
- */
 export async function openPathGuarded(absolutePath: string): Promise<void> {
   const capture = captureE2eExternalOpen(pathToFileURL(absolutePath).href);
   if (capture) return capture;
@@ -214,17 +183,11 @@ export async function openPathGuarded(absolutePath: string): Promise<void> {
 
 const NO_DEFAULT_WEB_BROWSER_MESSAGE =
   "Couldn't open this file in a web browser. Set a default web browser in your system settings, then try again.";
-// A smaller folder fixes a copy-limit refusal; changing the default browser does not.
 const SNAP_PAGE_TOO_LARGE_MESSAGE =
   "This page's folder is too large to open in your web browser. Move the page to a smaller folder, then try again.";
-// Resolve the http(s) handler rather than the file type's handler, which may
-// be an editor or preview app. Same probe shape as default-browser
-// registration.
 const DEFAULT_WEB_BROWSER_PROBE_URL = 'https://canopy-default-check.invalid';
 const EDGE_PROTOCOL_PROBE_URL = 'microsoft-edge://canopy-default-check.invalid';
 
-// Classified so stable builds carry this copy to the renderer instead of the
-// generic catalog copy; the message (and the logs) stay unchanged (CAN-9156).
 function noDefaultWebBrowserError(): Error {
   return classifyError(
     new Error(NO_DEFAULT_WEB_BROWSER_MESSAGE),
@@ -246,15 +209,10 @@ async function resolveApplicationPath(probeUrl: string): Promise<string> {
   return applicationPath;
 }
 
-/**
- * Whether a macOS handler path is the bundle containing this app (packaged or
- * the dev `Electron.app`).
- */
 function isOwnMacApplicationPath(handlerPath: string): boolean {
   return process.execPath.startsWith(posix.resolve(handlerPath) + posix.sep);
 }
 
-/** Whether a Windows handler path is this app's running executable. */
 function isOwnWindowsApplicationPath(handlerPath: string): boolean {
   return (
     win32.normalize(handlerPath).toLocaleLowerCase('en-US') ===
@@ -276,8 +234,6 @@ function runMacOpen(args: string[]): Promise<void> {
 
 function spawnWindowsBrowser(exePath: string, href: string): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    // No `windowsHide`: it sets SW_HIDE, which can hide a cold-started
-    // browser's first window. A GUI executable opens no console anyway.
     const child = spawn(exePath, [href], { detached: true, stdio: 'ignore' });
     child.once('spawn', () => resolve());
     child.once('error', reject);
@@ -286,9 +242,6 @@ function spawnWindowsBrowser(exePath: string, href: string): Promise<void> {
 }
 
 async function openFileInMacWebBrowser(fileUrl: URL): Promise<void> {
-  // `open -a` names the application, bypassing the file-type association. The
-  // absolute path starts with `/`, so it cannot be read as a flag. Passing a
-  // path drops the URL's query and fragment; Windows keeps them.
   const absolutePath = fileURLToPath(fileUrl);
   const browserAppPath = await resolveApplicationPath(
     DEFAULT_WEB_BROWSER_PROBE_URL,
@@ -304,8 +257,6 @@ async function openFileInMacWebBrowser(fileUrl: URL): Promise<void> {
 }
 
 async function openFileInWindowsWebBrowser(href: string): Promise<void> {
-  // `isDefaultProtocolClient` is unreliable on Windows, so compare the
-  // resolved handler with our executable instead.
   const browserExePath = await resolveApplicationPath(
     DEFAULT_WEB_BROWSER_PROBE_URL,
   );
@@ -332,12 +283,6 @@ function linuxChildEnv(): NodeJS.ProcessEnv {
 const LINUX_PROBE_TIMEOUT_MS = 5000;
 const LINUX_PROBE_MAX_OUTPUT_BYTES = 4096;
 
-/**
- * Run an `xdg-mime` probe in its own process group. xdg-mime is a shell
- * script that starts desktop helpers, so a timeout or oversized output kills
- * the whole group rather than leaving those helpers running. Resolves to the
- * probe's output, or '' when it fails.
- */
 function runLinuxProbe(
   command: string,
   args: string[],
@@ -360,7 +305,6 @@ function runLinuxProbe(
         try {
           process.kill(-child.pid, 'SIGKILL');
         } catch (error) {
-          // ESRCH: the group already exited.
           if (
             !(error instanceof Error && 'code' in error) ||
             error.code !== 'ESRCH'
@@ -442,8 +386,6 @@ export async function openFileInLinuxWebBrowser(
     options.snap,
   );
   if (target.kind === 'native') {
-    // Browser discovery is async, so re-check the binding right before the
-    // native browser opens the canonical path by name.
     if ((await realpath(requestedPath)) !== source.page)
       throw new Error('The requested page no longer resolves to its source.');
     await verifySnapPageSource(source);
@@ -461,14 +403,6 @@ export async function openFileInLinuxWebBrowser(
     });
 }
 
-/**
- * Open a local `file:` page in the user's default web browser, never in the
- * file type's registered handler. Linux snap browsers receive a bounded copy
- * under their own snap data directory. Fails closed: no `file:` URL is ever handed
- * to `shell.openExternal` or `shell.openPath`. Callers must already have bound
- * the URL to a page the user loaded; this only re-checks the scheme. On Linux
- * the page is bound to its canonical source after the E2E capture check.
- */
 export async function openFileInDefaultWebBrowser(
   fileUrl: string,
 ): Promise<void> {

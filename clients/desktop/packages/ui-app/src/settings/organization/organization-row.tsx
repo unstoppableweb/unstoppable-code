@@ -6,11 +6,6 @@ import type { OrganizationSummary } from '@canopy/protocol/settings';
 import { OrganizationLogo } from './OrganizationLogo';
 import { ROLE_LABEL } from './team-role-label';
 
-/**
- * One organization the viewer belongs to, opening its settings. Kept apart
- * from `TeamPanel` so the list's loading skeleton draws the same row
- * without loading the panel.
- */
 export function OrganizationRow({
   org,
   onOpen,

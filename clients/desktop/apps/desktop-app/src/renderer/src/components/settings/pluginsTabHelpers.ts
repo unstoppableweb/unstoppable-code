@@ -4,7 +4,6 @@ import {
   ORCHESTRATOR_LABEL,
   WORKTREE_LABEL,
 } from '@canopy/protocol';
-import type { PreferencesData } from '@canopy/desktop-shared/types';
 
 export type DeferredToolsPreferenceField =
   | 'deferredToolsWorktreeChatsEnabled'
@@ -46,10 +45,3 @@ export const DEFERRED_TOOLS_ROW_DESCRIPTORS: readonly DeferredToolsRowDescriptor
       testId: 'settings-plugins-deferred-pipeline-assistant',
     },
   ] as const;
-
-export function buildDeferredToolsPreferencePatch(
-  field: DeferredToolsPreferenceField,
-  value: boolean,
-): Partial<PreferencesData> {
-  return { [field]: value };
-}

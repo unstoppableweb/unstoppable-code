@@ -11,12 +11,12 @@ import {
   answerBotApproval,
   useBotApprovalChatRows,
 } from '@/lib/bots/bot-approval-rows';
+import { useBotDisplayName } from '@/lib/bots/useBotDisplayName';
 
 const MINUTE_MS = 60_000;
 
 const UNAVAILABLE: BotApprovalLineProblem = 'unavailable';
 
-/** The time a waiting row formats "5m ago" from, renewed each minute. */
 function useMinuteNow(active: boolean): number {
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
@@ -28,11 +28,6 @@ function useMinuteNow(active: boolean): number {
   return nowMs;
 }
 
-/**
- * One "Waiting for you" row (CAN-10159), on its tool call or in the chat's
- * end strip. Its words come from the shared model; its state from main's
- * view of the store. While the last read failed, its answers wait (U3).
- */
 export const BotApprovalRowLine = memo(function BotApprovalRowLine({
   chatId,
   view,
@@ -50,9 +45,10 @@ export const BotApprovalRowLine = memo(function BotApprovalRowLine({
     [rows.listFailed, stored],
   );
   const nowMs = useMinuteNow(view.state === 'pending');
+  const botName = useBotDisplayName(view.upload?.botId ?? '');
   const content = useMemo(
-    () => deriveBotApprovalLineModel(view, local, nowMs),
-    [view, local, nowMs],
+    () => deriveBotApprovalLineModel(view, local, nowMs, botName),
+    [view, local, nowMs, botName],
   );
   const Icon = BOT_MODE_ICON[view.requestedMode];
   const approvalId = view.approvalId;
@@ -61,8 +57,8 @@ export const BotApprovalRowLine = memo(function BotApprovalRowLine({
       content={content}
       icon={<Icon size={16} aria-hidden className="shrink-0 fg-secondary" />}
       onApprove={(): void => answerBotApproval(chatId, approvalId, 'approve')}
-      onAlwaysAllow={(): void =>
-        answerBotApproval(chatId, approvalId, 'always-allow')
+      onAlwaysAllow={(uploadFolder): void =>
+        answerBotApproval(chatId, approvalId, 'always-allow', uploadFolder)
       }
       onDecline={(): void => answerBotApproval(chatId, approvalId, 'decline')}
       testId={`bot-approval-row-${approvalId}`}

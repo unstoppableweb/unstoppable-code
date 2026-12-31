@@ -21,17 +21,9 @@ interface Attempt {
   readonly action: WorkerAgentCopilotConnectionAction;
   readonly mutation: boolean;
   timer: ReturnType<typeof setTimeout>;
-  /**
-   * A cancelled setup that main may still be stopping. It still holds the
-   * setup slot until main settles it or `stoppingMs` passes.
-   */
   stopping: boolean;
 }
 
-/**
- * How long a cancelled setup keeps the setup slot while main stops it. Main
- * settles as soon as its own step ends, so this only bounds a lost settle.
- */
 export const COPILOT_CONNECTION_STOPPING_MS = 15_000;
 
 export interface CopilotConnectionAdmissionOptions {
@@ -58,23 +50,6 @@ function full(): CanopyOperationError {
   });
 }
 
-/**
- * The Copilot connection's attempts (CAN-9909, Option A). It holds no
- * credential and runs no provider step: it decides which attempt may run,
- * and Electron main runs it only under the ticket issued here.
- *
- * - A setup (connect, change account, disconnect) is refused while another
- *   runs, and retires every supervised read it overtakes.
- * - Reads (models, account) are refused while a setup runs.
- * - A status read is never refused or retired: it reads only main's
- *   current record, as it always has.
- * - A window's cancel retires that window's supervised attempts. A cancelled
- *   setup keeps the setup slot as `stopping` until main settles it, or for
- *   at most `stoppingMs`, so a new setup never starts while main is still
- *   stopping the old one, and a lost settle never holds it for the whole
- *   setup window.
- * - Every attempt is retired at its deadline, so a lost settle frees it.
- */
 export class CopilotConnectionAdmission {
   private readonly attempts = new Map<string, Attempt>();
   private readonly setupMs: number;
@@ -121,11 +96,6 @@ export class CopilotConnectionAdmission {
     return { ticket, deadlineAtMs: this.now() + window, supersedes };
   }
 
-  /**
-   * Whether the ticket was still live; a retired one changes nothing. A
-   * cancelled setup's settle frees the setup slot it still held, and answers
-   * false, since the cancel already retired it.
-   */
   settle(ticket: string): boolean {
     const stopping = this.attempts.get(ticket)?.stopping === true;
     return this.retire(ticket) && !stopping;
@@ -146,7 +116,6 @@ export class CopilotConnectionAdmission {
     return { cancelled };
   }
 
-  /** The live attempts, for tests and diagnostics; never their owners. */
   live(): readonly {
     readonly ticket: string;
     readonly action: WorkerAgentCopilotConnectionAction;
@@ -163,7 +132,6 @@ export class CopilotConnectionAdmission {
     for (const ticket of Array.from(this.attempts.keys())) this.retire(ticket);
   }
 
-  /** Keeps a cancelled setup's slot until main settles it, briefly. */
   private hold(ticket: string, attempt: Attempt): void {
     clearTimeout(attempt.timer);
     attempt.stopping = true;
@@ -201,7 +169,6 @@ export function createWorkerAgentCopilotConnectionModule(
     handlers: {
       queries: {},
       instructions: {
-        // A refusal rejects the call rather than throwing out of the handler.
         'worker.agent.copilotConnection.admit': (params) =>
           new Promise((resolve) => {
             resolve(admission.admit(params.owner, params.action));

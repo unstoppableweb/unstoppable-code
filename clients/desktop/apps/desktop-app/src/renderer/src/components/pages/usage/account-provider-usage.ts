@@ -4,7 +4,6 @@ import type {
   ProviderUsageSummary,
 } from '@canopy/desktop-shared/types';
 
-/** Harnesses whose own sign-in the Usage page offers (`Log in`). */
 export type UsageLoginProvider = Extract<AgentProviderType, 'claude' | 'codex'>;
 export type LoginProviderUsageSummary = ProviderUsageSummary & {
   provider: UsageLoginProvider;
@@ -31,10 +30,6 @@ function isAccountProviderUsageSummary(
   );
 }
 
-/**
- * Account-usage summaries in wire order. Shared by the Usage page, the Usage
- * panel and the sidebar's account row, so all three list the same accounts.
- */
 export function selectAccountProviderUsageSummaries(
   usage: AgentUsageOverview,
 ): AccountProviderUsageSummary[] {

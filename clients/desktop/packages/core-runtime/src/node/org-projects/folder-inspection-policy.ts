@@ -4,11 +4,8 @@ import type { OrgProjectSummary } from '@canopy/protocol/org-projects';
 import { normalizeRemoteUrl } from '@canopy/protocol/repository-remote-url';
 import { computeRelationships } from './relationships';
 
-// Desktop setup and the daemon share these checks. Each host supplies its
-// own filesystem, repository and catalog access through the inspector ports.
 type OrgMemberFolderInspection = CoreOrgProjectFolderInspectResult;
 
-/** Portable subset of SidebarItem used by the pure folder inspector. */
 export type FolderInspectionWorkspace =
   | {
       readonly id: string;
@@ -32,14 +29,15 @@ export type FolderInspectionWorkspace =
       readonly id: string;
       readonly type: 'cowork';
       readonly externalPath?: string | undefined;
+      readonly attachedRepoPaths?: readonly string[] | undefined;
       readonly owner?: { readonly type: string } | undefined;
     };
 
-/**
- * A project whose repository a member's multi-repo project may gather
- * (CAN-3532), which is what the server accepts: an ACTIVE, usable,
- * organization-visible, single-repository local code project.
- */
+const WIN_QUALIFIED =
+  /^(?:[A-Za-z]:[\\/]|\\\\(?![?.][\\/])[^\\/]+[\\/][^\\/]+)/;
+export const isQualifiedHostPath = (p: string, win32: boolean): boolean =>
+  win32 ? WIN_QUALIFIED.test(p) : isAbsolute(p);
+
 export function holdsOrganizationRepository(
   project: OrgProjectSummary,
 ): boolean {
@@ -55,34 +53,21 @@ export function holdsOrganizationRepository(
   );
 }
 
-/** One checkout of a multi-repo project, as Add project sees it (CAN-3546). */
 export interface MultiRepoCheckout {
-  /** Names the checkout when the organization does not hold its repository. */
   readonly name: string;
   readonly remoteUrl: string | null;
-  /** The project's own root folder. Like any checkout without a remote, it is neutral (CAN-3544). */
   readonly root: boolean;
 }
 
 export type MultiRepoRepositoryResolution =
   | { readonly ok: true; readonly repositoryProjectIds: readonly string[] }
-  /** No checkout has a remote: nothing could belong to the organization. */
   | { readonly ok: false; readonly reason: 'no-repositories' }
   | {
       readonly ok: false;
       readonly reason: 'outside-organization';
-      /** The names of the checkouts no project of the organization holds. */
       readonly outside: readonly string[];
     };
 
-/**
- * Strict eligibility for Add project and newly gained settings repositories:
- * each checkout's repository must be held by an ACTIVE, usable,
- * single-repository project of
- * the organization (provider identity when verified, otherwise one
- * unambiguous remote URL match). Pure: callers read the remotes and refresh
- * the catalog.
- */
 export function resolveMultiRepoRepositories(
   catalog: readonly OrgProjectSummary[],
   checkouts: readonly MultiRepoCheckout[],
@@ -90,8 +75,6 @@ export function resolveMultiRepoRepositories(
   const repositoryProjectIds: string[] = [];
   const outside: string[] = [];
   for (const checkout of checkouts) {
-    // A checkout without a remote holds no repository the organization could
-    // hold, root or not, so it is neutral (CAN-3544).
     if (checkout.remoteUrl === null) continue;
     const [holder] = computeRelationships(catalog, [
       {
@@ -123,15 +106,11 @@ export function resolveMultiRepoRepositories(
   return { ok: true, repositoryProjectIds };
 }
 
-/** A folder's git top level, or why it has none. */
 export type GitTopLevelProbe =
   | { readonly kind: 'repository'; readonly topLevel: string }
-  /** Git answered that the folder is not in a repository. */
   | { readonly kind: 'none' }
-  /** Git could not be started or failed for another reason. */
   | { readonly kind: 'unknown' };
 
-/** Whether a folder is its own git top level, as far as git could tell. */
 export type FolderGitTopLevel = 'top-level' | 'not-top-level' | 'unknown';
 
 export interface OrgMemberFolderInspectorDeps<
@@ -146,7 +125,6 @@ export interface OrgMemberFolderInspectorDeps<
   manifest: {
     rejectUnsafe(path: string): Promise<void>;
     hasMultipleRepos(path: string): Promise<boolean>;
-    /** The repositories a multi-repo project file lists. */
     repositories(
       path: string,
     ): Promise<readonly { readonly name: string; readonly url: string }[]>;
@@ -156,20 +134,20 @@ export interface OrgMemberFolderInspectorDeps<
     assertImportable(
       path: string,
       items: TItem[],
-      options: { readonly allowInsideDataDir: boolean },
+      options: {
+        readonly allowInsideDataDir: boolean;
+        readonly ignoreAttachedRepositories?: boolean;
+      },
     ): Promise<void>;
   };
   catalog: {
     refresh(organizationId: string): Promise<{
       readonly projects: readonly OrgProjectSummary[];
-      /** The refresh failed or fell back to a cached list. */
       readonly stale: boolean;
     }>;
   };
   dataDir: {
-    /** The app data directory. */
     root(): string;
-    /** The folder the app clones repositories into by default. */
     defaultCloneRoot(): string;
   };
 }
@@ -179,7 +157,6 @@ export interface OrgMemberFolderInspectionOptions {
 }
 
 export interface OrgMemberFolderPlacementOptions extends OrgMemberFolderInspectionOptions {
-  /** What the caller already read about the folder's git top level. */
   readonly gitTopLevel: FolderGitTopLevel;
 }
 
@@ -189,19 +166,12 @@ export interface OrgMemberFolderInspector {
     path: string,
     options?: OrgMemberFolderInspectionOptions,
   ): Promise<OrgMemberFolderInspection>;
-  /**
-   * Whether an organization's Existing folder could take this folder at all:
-   * it is not an organization project already and overlaps no other project.
-   * The same placement step `inspect` runs first, with no catalog read, so
-   * the create-time nudge never offers an add `inspect` would refuse.
-   */
   canPlace(
     path: string,
     options: OrgMemberFolderPlacementOptions,
   ): Promise<boolean>;
 }
 
-/** Where a folder sits among the device's projects. */
 type FolderPlacement<TItem extends FolderInspectionWorkspace> =
   | {
       ok: false;
@@ -209,23 +179,12 @@ type FolderPlacement<TItem extends FolderInspectionWorkspace> =
     }
   | {
       ok: true;
-      /** The Personal single-repo project this folder is, if any. */
       personalWorkspaceId?: string;
-      /** The Personal multi-repo project whose root this folder is, if any. */
       personalMultiRepo?: Extract<TItem, { type: 'multi-repo' }>;
     };
 
-/**
- * Setup stages a project in `<destination>/.canopy-setup-<journal id>` and
- * renames it into place once done, so a checkout under it is not yet a clone.
- */
 const SETUP_STAGING_PREFIX = '.canopy-setup-';
 
-/**
- * Whether `child` is `parent` or inside it, by whole path components. The
- * shared `isPathInside` treats a child named `..name` as outside, which the
- * app-clone exemption must not inherit.
- */
 export function isInsideOrEqual(parent: string, child: string): boolean {
   const path = relative(parent, child);
   return (
@@ -276,17 +235,12 @@ export function createOrgMemberFolderInspector<
     return matches;
   }
 
-  /**
-   * A multi-repo project is the organization's to take only when every
-   * repository in it is one of the organization's projects (CAN-3546).
-   */
   async function multiRepoInspection(
     organizationId: string,
     checkouts: readonly MultiRepoCheckout[],
     personalWorkspaceId: string | undefined,
   ): Promise<OrgMemberFolderInspection> {
     const snapshot = await deps.catalog.refresh(organizationId);
-    // A catalog that could not be refreshed proves nothing either way.
     if (snapshot.stale) return { kind: 'refused', reason: 'unreadable' };
     const catalog = snapshot.projects.filter(
       (project): boolean =>
@@ -312,13 +266,6 @@ export function createOrgMemberFolderInspector<
     return deps.realpath(path).catch(() => resolve(path));
   }
 
-  /**
-   * A repository the app cloned into its data folder (CAN-8418): the git top
-   * folder of a checkout strictly inside the default clone folder, outside
-   * any setup staging tree. Real paths throughout, so a link cannot stretch
-   * the exemption over the rest of the data folder. Throws when git cannot
-   * tell, which `inspect` reports as unreadable.
-   */
   async function isAppCloneCheckout(
     path: string,
     gitTopLevel: () => Promise<FolderGitTopLevel>,
@@ -335,7 +282,6 @@ export function createOrgMemberFolderInspector<
       relative(expectedDefaultRoot, path)
         .split(sep)
         .some((segment) => segment.startsWith(SETUP_STAGING_PREFIX)) ||
-      // A default clone folder linked elsewhere into the data folder is not it.
       (await canonical(defaultRoot)) !== expectedDefaultRoot
     )
       return false;
@@ -344,11 +290,6 @@ export function createOrgMemberFolderInspector<
     return verdict === 'top-level';
   }
 
-  /**
-   * The placement step of the folder check: the Personal project the folder
-   * already is, or why no organization could take it. `gitTopLevel` is read
-   * only for a folder the app-clone exemption considers.
-   */
   async function placeFolder(
     path: string,
     options: OrgMemberFolderInspectionOptions,
@@ -385,7 +326,6 @@ export function createOrgMemberFolderInspector<
       if (item.owner?.type === 'organization') {
         return { ok: false, reason: 'already-org-project' };
       }
-      // A Personal multi-repo project's own root folder (CAN-3546).
       if (
         isMultiRepoWorkspace(item) &&
         item.temporary !== true &&
@@ -405,8 +345,6 @@ export function createOrgMemberFolderInspector<
       personalWorkspaceId !== undefined ||
       personalMultiRepo !== undefined;
     if (!allowInsideDataDir) {
-      // With no projects the guard runs only its data-folder checks, so the
-      // exemption below never refuses a folder the guard admits.
       const refused = await deps.sidebar
         .assertImportable(path, [], { allowInsideDataDir: false })
         .then(
@@ -416,7 +354,6 @@ export function createOrgMemberFolderInspector<
       if (refused) {
         if (!(await isAppCloneCheckout(path, gitTopLevel)))
           return { ok: false, reason: 'app-data-folder' };
-        // The guard's own overlap check would miss a `..name` child here.
         if (
           remainingRoots.some(
             (root) =>
@@ -427,11 +364,11 @@ export function createOrgMemberFolderInspector<
         allowInsideDataDir = true;
       }
     }
-    // The data-folder rule is settled above, so a refusal here is an overlap
-    // with another project.
     try {
       await deps.sidebar.assertImportable(path, remaining, {
         allowInsideDataDir,
+        ignoreAttachedRepositories:
+          personalWorkspaceId !== undefined || personalMultiRepo !== undefined,
       });
     } catch {
       return { ok: false, reason: 'overlaps-project' };
@@ -452,8 +389,6 @@ export function createOrgMemberFolderInspector<
       try {
         const path = await deps.realpath(candidatePath);
         const probe = await deps.git.topLevel(path);
-        // Outside the exemption a failed probe reads as no repository, as
-        // before CAN-8418, so a Mac without git keeps Cowork.
         const topLevel = probe.kind === 'repository' ? probe.topLevel : null;
         const placement = await placeFolder(
           path,
@@ -512,13 +447,11 @@ export function createOrgMemberFolderInspector<
                 remoteUrl: await deps.git.remoteUrl(path),
                 root: true,
               },
-              ...repositories.map(
-                (repository): MultiRepoCheckout => ({
-                  name: repository.name,
-                  remoteUrl: repository.url,
-                  root: false,
-                }),
-              ),
+              ...repositories.map((repository): MultiRepoCheckout => ({
+                name: repository.name,
+                remoteUrl: repository.url,
+                root: false,
+              })),
             ],
             undefined,
           );

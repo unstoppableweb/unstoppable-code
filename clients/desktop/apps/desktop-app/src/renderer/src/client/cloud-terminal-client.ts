@@ -10,19 +10,12 @@ import { webCorePanelLayouts } from '@/lib/panels/panel-layout-storage';
 import { createCloudTerminalRecordStore } from './cloud-terminal-records';
 import { isWebCoreScope, webCoreLocalId } from '@/lib/chat-authority';
 
-/**
- * Cloud terminals per window. Each holds one relay stream of the relay's 16,
- * which cloud chats use up to 10 of (one task stream, eight chat streams and
- * one live stream).
- */
 const MAX_CLOUD_TERMINALS = 4;
-/** As `DurablePtyClient` keeps reading after a kill for the exit it causes. */
 const KILL_DRAIN_MS = 5_000;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** The terminal ids a saved panel layout's terminal tabs bind. */
 function savedTerminalBindings(layout: unknown, depth = 0): string[] {
   if (depth > 32) return [];
   if (Array.isArray(layout))
@@ -43,11 +36,6 @@ function savedTerminalBindings(layout: unknown, depth = 0): string[] {
   ];
 }
 
-/**
- * The desktop's terminal client with cloud chat terminals (CAN-6175 R10):
- * local work entries keep `local`; a cloud chat's terminals run as durable
- * shells in its sandbox over the web core relay. `dispose` kills them.
- */
 export function createDesktopCloudTerminalClient(local: TerminalClient): {
   readonly client: TerminalClient;
   readonly dispose: () => void;
@@ -67,7 +55,6 @@ export function createDesktopCloudTerminalClient(local: TerminalClient): {
         ...getTerminalPanelBindings(
           makeWorktreePanelKey(projectId, worktreeId),
         ),
-        // Saved: hydration can run before the saved layout is restored.
         ...savedTerminalBindings(
           webCorePanelLayouts.loadLayout({ projectId, worktreeId }).layout,
         ),
@@ -82,7 +69,6 @@ export function createDesktopCloudTerminalClient(local: TerminalClient): {
     }),
     dispose: (): void => {
       cloud.dispose();
-      // The kills go out on this connection; end it once they have drained.
       setTimeout(() => lifetime.abort(), KILL_DRAIN_MS);
     },
   };

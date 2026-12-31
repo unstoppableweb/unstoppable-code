@@ -47,7 +47,6 @@ function workspacesRoot(dataRoot: string): string {
   return resolve(dataRoot, 'workspaces');
 }
 
-/** A direct read of a W5 record image, within the metadata size limit. */
 async function readRecordImage(path: string): Promise<W5FileRead> {
   const raw = await readProfileText(path);
   return raw === undefined ? { state: 'absent' } : { state: 'present', raw };
@@ -62,9 +61,6 @@ async function workspaceRows(
   );
   if (index.authority === 'absent' || index.authority === 'unreadable')
     invalidRegistry();
-  // Every entry in file order, not the reader's `partial` split: an entry
-  // without a name or color still names a project here, and the first
-  // entry for an id wins.
   const listed: unknown = index.document?.workspaces;
   if (!Array.isArray(listed)) invalidRegistry();
   return listed.map((entry: unknown) => {
@@ -78,10 +74,6 @@ async function workspaceRows(
   });
 }
 
-/**
- * The task scope of a Bot or Cowork project's work-entry-shaped owner. The
- * default Bot's has no project ID field.
- */
 function entryScope(projectId: string, entryId: string): BrowserTaskScope {
   return projectId === APP_ADVISOR_PROJECT_ID
     ? { kind: 'app_advisor_work_entry', workEntryId: entryId }
@@ -92,32 +84,17 @@ function entryScope(projectId: string, entryId: string): BrowserTaskScope {
       };
 }
 
-/**
- * A Bot's Primary scope `(projectIdForBotId(botId), BOT_PRIMARY_SCOPE_ID)`
- * is never a Work Entry (CAN-10249), so its owner is the Bot record in
- * `bots.json`, with the record's creation time. The scope keeps the
- * work-entry shape keyed by the reserved scope ID, so every build that reads
- * browser profile metadata still parses it. Like the registry's other readers
- * here, an unreadable, damaged or newer registry is recovery, never an
- * absence. The Bots experiment is not read: Bots off must not retire a
- * Primary's browser data.
- *
- * `retained` asks whether the scope's browser data is kept: while the record
- * exists, deleted or not, as the Bot's Primary chat is, since a restore keeps
- * it; the default Bot always exists. Otherwise the Bot must be live and have
- * a Primary to use it.
- */
 async function botPrimaryOwner(
   dataRoot: string,
   projectId: string,
   retained: boolean,
+  requirePrimary = true,
 ): Promise<BrowserTaskOwner | null> {
   const botId = botIdForProjectId(projectId);
   if (botId === null) return null;
   const value = await readProfileJson(join(dataRoot, 'bots.json'));
   let record: BotRecord | undefined;
   if (value === undefined) {
-    // No registry yet: the default Bot alone exists, and has no Primary.
     record =
       projectId === APP_ADVISOR_PROJECT_ID
         ? createDefaultBotRecord()
@@ -129,7 +106,8 @@ async function botPrimaryOwner(
   }
   if (
     record === undefined ||
-    (!retained && (record.deletedAt !== null || !botHasPrimary(record)))
+    (!retained &&
+      (record.deletedAt !== null || (requirePrimary && !botHasPrimary(record))))
   )
     return null;
   return {
@@ -140,16 +118,43 @@ async function botPrimaryOwner(
   };
 }
 
-/** A Bot's Primary scope, which only the Bot registry owns. */
+export function resolveBotBrowserProfileOwner(
+  dataRoot: string,
+  projectId: string,
+): Promise<BrowserTaskOwner | null> {
+  if (!isProfileId(projectId))
+    throw new BrowserProfileError(
+      'invalid_request',
+      'Invalid browser project identity.',
+    );
+  return botPrimaryOwner(dataRoot, projectId, false, false);
+}
+
+export async function listLiveBots(
+  dataRoot: string,
+): Promise<{ botId: BotRecord['botId']; name: string }[]> {
+  const value = await readProfileJson(join(dataRoot, 'bots.json'));
+  let records: BotRecord[];
+  if (value === undefined) {
+    records = [createDefaultBotRecord()];
+  } else {
+    const registry = parseRegistryFile(value);
+    if (registry.kind !== 'valid') invalidRegistry();
+    records = registry.records;
+  }
+  return records
+    .filter((record) => record.deletedAt === null)
+    .map(({ botId, name }) => ({ botId, name }));
+}
+
 function isBotPrimaryScope(projectId: string, worktreeId: string): boolean {
   return isBotProjectId(projectId) && worktreeId === BOT_PRIMARY_SCOPE_ID;
 }
 
-/**
- * Whether `owner` can own a pre-profile legacy partition. A Bot's Primary
- * postdates task profiles, so a store under its locator belongs to an older
- * owner: it is neither adopted nor cleaned up through the Primary.
- */
+export function isBotPrimaryBrowserOwner(owner: BrowserTaskOwner): boolean {
+  return isBotPrimaryScope(owner.projectId, owner.worktreeId);
+}
+
 export function ownsLegacyBrowserPartition(owner: BrowserTaskOwner): boolean {
   return !isBotPrimaryScope(owner.projectId, owner.worktreeId);
 }
@@ -162,7 +167,6 @@ async function ownersInWorkspace(
 ): Promise<BrowserTaskOwner[]> {
   const botProject = isBotProjectId(projectId);
   if (botProject || type === 'cowork') {
-    // Work entries are not a W5 record namespace.
     const value = await readProfileJson(
       join(
         dataRoot,
@@ -190,7 +194,6 @@ async function ownersInWorkspace(
         !row.createdAt
       )
         invalidRegistry();
-      // A Bot's `home` is its Primary scope, never one of its Work Entries.
       if (botProject && row.id === BOT_PRIMARY_SCOPE_ID) continue;
       owners.push({
         scope: entryScope(projectId, row.id),
@@ -221,10 +224,6 @@ async function ownersInWorkspace(
   }));
 }
 
-/**
- * The owner that may use this scope's browser now. No lenient registry
- * readers: corruption must not look like owner deletion.
- */
 export function resolveBrowserTaskOwner(
   dataRoot: string,
   projectId: string,
@@ -233,11 +232,6 @@ export function resolveBrowserTaskOwner(
   return resolveOwner(dataRoot, projectId, worktreeId, false);
 }
 
-/**
- * The owner whose browser data is kept, for retirement decisions only. It
- * differs from {@link resolveBrowserTaskOwner} for a deleted Bot's Primary,
- * which is refused but kept until the Bot is removed for good.
- */
 export function resolveRetainedBrowserTaskOwner(
   dataRoot: string,
   projectId: string,
@@ -282,9 +276,6 @@ export async function listBrowserTaskOwners(
       'Invalid browser project identity.',
     );
   if (isBotProjectId(projectId)) {
-    // The owners that may use the project now. Retirement callers add the
-    // project's saved slots themselves and retire each through
-    // prepareTaskBrowserRetirement, which reads the live owner too.
     const primary = await botPrimaryOwner(dataRoot, projectId, false);
     const entries = await ownersInWorkspace(
       dataRoot,
@@ -306,16 +297,10 @@ export function legacyBrowserPartition(
   projectId: string,
   worktreeId: string,
 ): string {
-  // A legacy partition predates task profiles and is named by the worktree's
-  // ID of that time, which phase 06 keeps as its storage key.
   const storageKey = worktreeStorageKey(projectId, worktreeId);
   return `persist:canopy-browser-${encodeURIComponent(projectId)}-${encodeURIComponent(storageKey)}`;
 }
 
-/**
- * Only inspect registries whose project prefix could alias the legacy locator.
- * A Bot's Primary is never listed ({@link ownsLegacyBrowserPartition}).
- */
 export async function legacyBrowserPartitionOwners(
   dataRoot: string,
   partition: string,
@@ -345,10 +330,6 @@ export async function legacyBrowserPartitionOwners(
   return owners;
 }
 
-/**
- * Every scope {@link browserTaskOwnerIds} maps to this pair. An owner already
- * removed from its registry no longer says which kind of task it was.
- */
 export function browserTaskScopesForOwnerIds(
   projectId: string,
   worktreeId: string,
@@ -361,7 +342,6 @@ export function browserTaskScopesForOwnerIds(
       workEntryId: worktreeId,
     },
   ];
-  // Default Bot only: this legacy task scope has no Bot ID field.
   if (projectId === APP_ADVISOR_PROJECT_ID)
     scopes.push({ kind: 'app_advisor_work_entry', workEntryId: worktreeId });
   return scopes;

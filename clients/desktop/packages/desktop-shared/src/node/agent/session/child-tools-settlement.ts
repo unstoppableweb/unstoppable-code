@@ -37,20 +37,11 @@ function defaultDependencies(): ChildToolsSettlementDependencies {
     listLiveBackgroundTaskOwners,
     subscribeLiveBackgroundTasks,
     drainCurrentSessionEvents,
-    // Turn frames go through Lane 2's ChatTurnFrameSink (CAN-9909 PR 3).
     ingestProviderEvent: (frame) =>
       agentSessionHostPort().turnFrames.ingestProviderEventWithResult(frame),
   };
 }
 
-/**
- * Close retained child controls after their live agent task disappears. The
- * task listener runs during provider bookkeeping, before that frame is handed
- * to the session router. Snapshot task edges synchronously, then defer the
- * router drain and canonical commit to a microtask so the current provider
- * frame is part of the drain prefix. Never await this work from that provider
- * callback: it would wait on its own router receipt.
- */
 export function startChildToolsSettlement(
   injectedDependencies: Partial<ChildToolsSettlementDependencies> = {},
 ): ChildToolsSettlementHandle {
@@ -80,6 +71,7 @@ export function startChildToolsSettlement(
 
       const result = await dependencies.ingestProviderEvent({
         ...batch.target,
+        providerType: 'claude',
         mutationId: batch.mutationId,
         data: {
           type: CHILD_TOOLS_ENDED_EVENT_TYPE,

@@ -39,23 +39,12 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir, isSameDataRoot } from './paths';
 
-/*
- * CAN-9911 L5: installed-item uninstall on the core daemon, for every caller
- * (this computer's windows, Remote Control, agents and main's own Add
- * rollback). The daemon admits, serializes and records it; main answers the
- * typed host requests it raises for what only main holds
- * (`answerInstalledItemHostRequest`) and builds the refreshed snapshot from
- * the committed outcome. There is no in-process fallback: an outage refuses
- * with nothing removed.
- */
-
 const OP_UNINSTALL = 'core.catalog.installedItems.uninstall' as const;
 const OP_FINISH = 'core.catalog.installedItems.finishDeviceMcpRemoval' as const;
 const OP_HOST_REQUESTS = 'core.catalog.installedItems.hostRequests' as const;
 const OP_RESPOND = 'core.catalog.installedItems.hostRequest.respond' as const;
 const OP_CALLBACK = 'core.catalog.installedItems.hostRequest.callback' as const;
 
-/** An uninstall can wait for provider CLIs, Codex and a device removal. */
 const UNINSTALL_DEADLINE_MS = 30 * 60_000;
 const HOST_REPLY_DEADLINE_MS = 30_000;
 
@@ -66,7 +55,6 @@ type Client = Connection['client'];
 
 const owner = new AbortController();
 
-/** Every platform routes the uninstall to the daemon; none runs it here. */
 export const DAEMON_INSTALLED_ITEM_UNINSTALL_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -83,7 +71,6 @@ function platformRoutes(): boolean {
   }
 }
 
-/** The background service's outage, as every caller shows it. */
 export function installedItemUninstallUnavailableError(): Error {
   return classifyError(
     new Error(INSTALLED_ITEM_UNINSTALL_UNAVAILABLE_MESSAGE),
@@ -96,10 +83,6 @@ export const INSTALLED_ITEM_UNINSTALL_UNAVAILABLE_MESSAGE =
 export const INSTALLED_ITEM_UNINSTALL_UNCERTAIN_MESSAGE =
   'The background service stopped answering, so this uninstall may be incomplete. Retry to reconcile it.';
 
-/**
- * An outage the route met (I2): before anything was sent, or after the call
- * went out with its reply lost, which can't establish that nothing changed.
- */
 class InstalledItemUninstallOutage extends Error {
   constructor(readonly sent: boolean) {
     super(
@@ -111,11 +94,6 @@ class InstalledItemUninstallOutage extends Error {
   }
 }
 
-/**
- * The outage as a refused, incomplete uninstall, never a rejection (I2): a
- * caller must not read it as "never reached the item" and fall back to an
- * ordinary removal (Customize's device Delete does for a rejection).
- */
 function outageResult(
   target: InstalledItemMutationResult['removed'][number],
   outage: InstalledItemUninstallOutage,
@@ -135,15 +113,8 @@ function outageResult(
   };
 }
 
-/**
- * C1: each call's admission main keeps (its own workspace context, account
- * epoch and revision, or an agent's or a repair's own admission), by the id
- * the daemon's host requests carry. Main re-runs it at every step of every
- * effect and before settling; it is registered only while its call runs.
- */
 const admissions = new Map<string, () => Promise<void>>();
 
-/** A host request's or `admissionCheck`'s admission: unknown ids refuse. */
 export async function runRegisteredAdmission(id: string): Promise<void> {
   const check = admissions.get(id);
   if (check === undefined)
@@ -153,12 +124,6 @@ export async function runRegisteredAdmission(id: string): Promise<void> {
   await check();
 }
 
-/** Whether a call's admission is still registered (tests and fences). */
-export function admissionRegistered(id: string): boolean {
-  return admissions.has(id);
-}
-
-/** Main's admission of one call, before anything is sent (C1). */
 interface MainAdmission {
   readonly validateCurrent: () => Promise<void>;
   readonly scope: WorkspaceContext | null;
@@ -166,10 +131,6 @@ interface MainAdmission {
   readonly recheck: boolean;
 }
 
-/**
- * A window's or Remote Control's admission on main's own counters: the
- * caller's expected revision and account epoch, the host-derived scope.
- */
 async function admitOnMain(
   request: UninstallInstalledItemRequest,
 ): Promise<MainAdmission> {
@@ -252,7 +213,6 @@ async function serve(
 ): Promise<void> {
   let response: InstalledItemHostResponse;
   try {
-    // Resolved lazily: the handlers import most of main's installed items.
     const handlers =
       await import('../installed-items/installed-item-host-handlers');
     response = await handlers.respondToInstalledItemHostRequest(
@@ -297,7 +257,6 @@ async function serve(
     });
 }
 
-/** The host request stream on this connection, open before any call. */
 async function ensureBridge(connection: Connection): Promise<void> {
   const client = connection.client;
   if (
@@ -328,8 +287,6 @@ async function ensureBridge(connection: Connection): Promise<void> {
         return;
       }
       const parsed = InstalledItemHostRequestSchema.safeParse(frame.item);
-      // Each request is answered on its own: one waiting on a callback
-      // never holds up another.
       if (parsed.success) void serve(client, parsed.data);
     });
     bridge = {
@@ -349,7 +306,6 @@ async function ensureBridge(connection: Connection): Promise<void> {
   }
 }
 
-/** A daemon refusal as the classified error callers already show. */
 function refusal(error: unknown): unknown {
   const payload =
     error instanceof CanopyClientError || error instanceof CanopyOperationError
@@ -401,11 +357,6 @@ function deadline(): { metadata: { deadlineAt: string } } {
   };
 }
 
-/**
- * Main's result: announce, then list the refreshed snapshot, only while the
- * call's admission still holds here, as main's uninstall checked before
- * (`refresh_failed`, `state_unavailable`).
- */
 async function settle(
   committed: InstalledItemUninstallCommitted,
   admission?: MainAdmission,
@@ -421,7 +372,6 @@ async function settle(
   );
 }
 
-/** Registers `admission` for one call and runs it. */
 async function withAdmission<T>(
   admission: MainAdmission | undefined,
   run: (
@@ -452,25 +402,33 @@ async function withAdmission<T>(
   }
 }
 
+async function openSkillHost(): Promise<void> {
+  try {
+    const { openSkillHostBridge } = await import('./daemon-skill-write-route');
+    await openSkillHostBridge();
+  } catch (error) {
+    logMainProcessWarn(
+      '[installed-items] Could not open the skill host for a scope check',
+      error instanceof Error ? error.name : 'unknown',
+    );
+  }
+}
+
 export interface InstalledItemUninstallCall {
   readonly request: UninstallInstalledItemRequest;
   readonly initiator: InstalledItemUninstallInitiator;
-  /** R2: an agent call's own admission, re-run at each daemon check. */
+  readonly assertCanRemove?: () => void;
   readonly agentAdmission?: {
     readonly validateCurrent: () => Promise<void>;
     readonly requestedScope?: WorkspaceContext | null;
     readonly projectOwner?: CatalogMcpServerDeleteProjectOwner;
   };
-  /** R3: an Add's rollback; the daemon re-admits each copy in its slot. */
   readonly rollbackSnapshotId?: string;
 }
 
-/** One uninstall on the core daemon, settled into main's result. */
 export async function uninstallInstalledItemOnDaemon(
   call: InstalledItemUninstallCall,
 ): Promise<InstalledItemMutationResult> {
-  // C1: main checks the caller's expectations on its own counters and keeps
-  // that admission; an agent brings its own (R2), a rollback none (R3).
   const agent = call.agentAdmission;
   const admission: MainAdmission | undefined =
     call.rollbackSnapshotId !== undefined
@@ -483,7 +441,6 @@ export async function uninstallInstalledItemOnDaemon(
             recheck: true,
           }
         : await admitOnMain(call.request);
-  // The daemon never compares main's counters with its own.
   const { target, companions, context: requestedContext } = call.request;
   const request = {
     target,
@@ -495,8 +452,10 @@ export async function uninstallInstalledItemOnDaemon(
     try {
       committed = await onDaemon(
         OP_UNINSTALL,
-        (client) =>
-          client.instruction(
+        async (client) => {
+          if (target.kind === 'skill' && wire?.scope) await openSkillHost();
+          call.assertCanRemove?.();
+          return client.instruction(
             OP_UNINSTALL,
             {
               request,
@@ -508,7 +467,8 @@ export async function uninstallInstalledItemOnDaemon(
               }),
             },
             deadline(),
-          ),
+          );
+        },
         (value) => InstalledItemUninstallCommittedSchema.parse(value),
       );
     } catch (error) {
@@ -520,12 +480,6 @@ export async function uninstallInstalledItemOnDaemon(
   });
 }
 
-/**
- * G: finishes a forced device removal's saved uninstall on the daemon's
- * slot, the receipt's one writer, under the repair's own admission (I4):
- * its scope as captured, unscoped included, re-run by the daemon at slot
- * entry and at every reconcile and write boundary.
- */
 export async function finishDeviceMcpRemovalOnDaemon(
   serverId: string,
   recoveryId: string,
@@ -571,11 +525,4 @@ export async function finishDeviceMcpRemovalOnDaemon(
     }
     return settle(committed, admission);
   });
-}
-
-export function resetInstalledItemUninstallRouteForTests(): void {
-  bridge?.close();
-  bridge = undefined;
-  opening = undefined;
-  admissions.clear();
 }

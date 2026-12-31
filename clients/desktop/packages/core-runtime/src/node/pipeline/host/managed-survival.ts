@@ -9,26 +9,11 @@ import { type CloudAiCreditsAvailabilityService } from '../../cloud-account/avai
 
 type Blocker = WorkerPipelineSurvivalAssessment['blockers'][number]['code'];
 
-/**
- * Governed-native and AI Credits survival admission (CAN-6997, A5-C).
- *
- * Not selected: no production composition calls this until the daemon account
- * authority is active and the qualification in the CAN-6997 inventory passes.
- * Until then those runs keep their existing `policy` and `ai-credits` pause
- * reasons, and native-independent survival is unchanged.
- *
- * Possessing an account never authorizes bypassing a gateway: any gateway or
- * account-proxy dependency, an unknown policy or availability answer, a
- * missing launch consent for AI Credits, or a dynamic selection is a blocker.
- */
 export interface ManagedPipelineSurvivalPorts {
   readonly authority: CloudAccountAuthority;
   readonly availability: CloudAiCreditsAvailabilityService;
-  /** Whether the brokered route can be created in the daemon for this run. */
   readonly brokerReady: () => boolean;
-  /** `owner` only when the launch recorded owner-scoped enforcement. */
   readonly policyScope: 'owner' | 'union';
-  /** Production supplies the independently validated launch catalog resolver. */
   readonly governedModelId?: (requestModel: string) => string | undefined;
 }
 
@@ -85,7 +70,6 @@ export async function assessManagedPipelineSurvival(
         break;
     }
   }
-  // Credits must be the launch's recorded choice, never an inferred fallback.
   if (credits.length > 0 && evidence.aiCredits !== 'required')
     blockers.add('ai-credits');
   if (credits.length === 0 && evidence.aiCredits !== 'absent')
@@ -105,8 +89,6 @@ export async function assessManagedPipelineSurvival(
       blockers.add('ai-credits');
     else if (!signal?.aborted) {
       const available = await ports.availability.load(owner, signal);
-      // Billing can overlap a policy/membership refresh without changing the
-      // credential generation. All admission gates below use this snapshot.
       admissionRead = await readCloudAccountAccess(ports.authority);
       if (
         available.kind !== 'spendable' ||
@@ -122,8 +104,6 @@ export async function assessManagedPipelineSurvival(
     read.kind === 'ok' && read.hasCredential && !read.sessionExpired;
   if (!accountReady || evidence.expectedAccountIdentity !== read.routeIdentity)
     blockers.add('policy');
-  // The launch observation can predate a refresh that made a gateway
-  // mandatory; current daemon-held policy must agree before admission.
   if (read.kind === 'ok' && read.hasCredential && read.mayRequireGateway(owner))
     blockers.add('gateway');
   if (evidence.policy === 'required' || accountReady) {

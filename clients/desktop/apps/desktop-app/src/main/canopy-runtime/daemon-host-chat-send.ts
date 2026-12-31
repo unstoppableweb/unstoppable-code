@@ -1,48 +1,62 @@
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
-import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
-import type { ChatSendMessageRequest } from '@canopy/desktop-shared/types';
 import {
+  CORE_CHAT_FOLLOW_UP_BILLING_UNSERVED,
+  CORE_CHAT_HOST_SEND_HOOK_FEATURES,
+  isBotDecisionWatcher,
+  type CanopyCallerDescriptor,
+} from '@canopy/protocol/canopy-core';
+import {
+  isTerminalBackedInterfaceMode,
+  type ChatSendMessageRequest,
+} from '@canopy/desktop-shared/types';
+import {
+  carriesHostFacts,
+  HOST_AND_DAEMON_SEND_FIELDS,
+} from './chat-send-wire-fields';
+import {
+  hostSendOf,
+  hostStateUnwired,
   routeChatSendToDaemon,
   type DaemonChatSendLaunchDependencies,
 } from './daemon-chat-send-launch';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
+import { retrySendOf } from './main-hosted-retries';
+import { whileSendIsWanted } from './service-overload-repeat';
+import {
+  isOwnUsageResume,
+  OWN_RESUME_SERVICE_OLDER,
+  ownResumeSend,
+} from './own-usage-resume';
 
-/*
- * CAN-9908: Electron main's own host-initiated chat sends under the daemon
- * chat route: a usage-limit Resume, a watcher delivery and a managed
- * delegation message. Each sends as its own main feature caller
- * (`desktop-main:<feature>`), never as a window, and through the composer's
- * daemon send (`routeChatSendToDaemon`), so the daemon admits, queues and
- * drains it and main never dispatches it in process.
- *
- * REFUSED TODAY: these sends carry main's own automation facts
- * (`initiationSource: 'automation'`, `autoResume`, `resumesInterruptedTurn`,
- * `hiddenContext`, `watcherFired`, `agentSent`, `internalRow`), which
- * `routeChatSendToDaemon` takes only from a `trustedHostSend` (#15254). This
- * composition names none yet, so each is refused typed
- * (`host_send_untrusted`) before any daemon call. Nothing falls back to main;
- * a refused Resume stays queued (`isDaemonHostSendRefusal`).
- */
+export const MAIN_HOSTED_HOOK_FEATURES: readonly (typeof CORE_CHAT_HOST_SEND_HOOK_FEATURES)[number][] =
+  Object.freeze([...CORE_CHAT_HOST_SEND_HOOK_FEATURES]);
+export type MainHostedHookFeature = (typeof MAIN_HOSTED_HOOK_FEATURES)[number];
+
+const HOOK_FEATURES: ReadonlySet<string> = new Set(MAIN_HOSTED_HOOK_FEATURES);
+
+export function isMainHostedHookFeature(
+  feature: string | undefined,
+): feature is MainHostedHookFeature {
+  return feature !== undefined && HOOK_FEATURES.has(feature);
+}
 
 export type DaemonHostChatFeature =
   | 'usage-resume'
   | 'watcher-delivery'
-  | 'managed-delegation';
+  | 'managed-delegation'
+  | MainHostedHookFeature;
 
-/**
- * Where the person who started a host send pressed it: this computer, or
- * another device (a Remote Control click or a paired computer's decision).
- * Producers derive it from the real remote-bridge sender, never assume it.
- */
 export type DaemonHostChatInitiator = 'local' | 'remote';
 
 const HOST_CHAT_CLIENT_IDS: Readonly<Record<DaemonHostChatFeature, string>> = {
   'usage-resume': 'desktop-main:usage-resume',
   'watcher-delivery': 'desktop-main:watcher-delivery',
   'managed-delegation': 'desktop-main:managed-delegation',
+  'builtin-gh-chat': 'desktop-main:builtin-gh-chat',
+  'hook-chat': 'desktop-main:hook-chat',
+  'rebase-conflict-chat': 'desktop-main:rebase-conflict-chat',
 };
 
-/** The main feature caller one host send writes as. */
 export function daemonHostChatCaller(
   feature: DaemonHostChatFeature,
 ): CanopyCallerDescriptor {
@@ -55,7 +69,6 @@ export function daemonHostChatCaller(
   };
 }
 
-/** Which host feature a send is, by the facts main attached to it. */
 export function daemonHostChatFeatureOf(
   request: ChatSendMessageRequest,
 ): DaemonHostChatFeature | undefined {
@@ -69,18 +82,110 @@ export function daemonHostChatFeatureOf(
   return undefined;
 }
 
+export function carriesOwedInstructions(
+  request: ChatSendMessageRequest,
+): boolean {
+  return (
+    request.asyncQuestionId === undefined &&
+    !request.pendingSystemInstructions?.length &&
+    daemonHostChatFeatureOf(request) !== 'managed-delegation' &&
+    !isTerminalBackedInterfaceMode(request.interfaceMode)
+  );
+}
+
+export function takesStoredInstructions(
+  request: ChatSendMessageRequest,
+  remote: boolean,
+): boolean {
+  return (
+    !remote &&
+    request.asyncQuestionId === undefined &&
+    request.remoteInput !== true &&
+    (request.initiationSource ?? 'user') === 'user' &&
+    daemonHostChatFeatureOf(request) === undefined &&
+    !isTerminalBackedInterfaceMode(request.interfaceMode)
+  );
+}
+
+const MAIN_HARNESS_FIELDS = [
+  'pendingSystemInstructions',
+  'startsNewTrackedChat',
+  'modelSelectionMode',
+  'aiCreditsRouting',
+  'subscriptionBillingOverride',
+  'delegationNoticeBatchId',
+] as const satisfies readonly (keyof ChatSendMessageRequest)[];
+
+function isMainHostedHostField(field: string): boolean {
+  return (
+    HOST_AND_DAEMON_SEND_FIELDS.has(field) ||
+    MAIN_HARNESS_FIELDS.some((each) => each === field)
+  );
+}
+
+export function mainHostedSourceAllowed(
+  initiationSource: ChatSendMessageRequest['initiationSource'],
+  feature: DaemonHostChatFeature,
+): boolean {
+  if (isMainHostedHookFeature(feature)) return initiationSource === 'hook';
+  return (
+    initiationSource === undefined ||
+    initiationSource === 'user' ||
+    initiationSource === 'automation' ||
+    (initiationSource === 'unknown' && feature === 'watcher-delivery')
+  );
+}
+
+export function mainHostedHostSend(
+  request: ChatSendMessageRequest,
+  feature: DaemonHostChatFeature,
+): NonNullable<ReturnType<typeof hostSendOf>> {
+  if (request.remoteInput && !isBotDecisionWatcher(request.watcherFired))
+    throw daemonRemoteHostSendUnwired();
+  const hook = isMainHostedHookFeature(feature);
+  if (daemonHostChatFeatureOf(request) !== (hook ? undefined : feature))
+    throw daemonHostSendUnwired(
+      'This message cannot run on the background service yet.',
+    );
+  const {
+    initiationSource,
+    hiddenContext,
+    remoteInput: _remote,
+    ...sent
+  } = request;
+  void _remote;
+  if (
+    Object.entries(sent).some(
+      ([field, value]) =>
+        value !== undefined &&
+        !(Array.isArray(value) && value.length === 0) &&
+        !isMainHostedHostField(field),
+    ) ||
+    !mainHostedSourceAllowed(initiationSource, feature) ||
+    isTerminalBackedInterfaceMode(request.interfaceMode)
+  )
+    throw hostStateUnwired();
+  const facts = hostSendOf(
+    {
+      ...request,
+      hiddenContext: hiddenContext?.text ? hiddenContext : undefined,
+    },
+    daemonHostChatCaller(feature),
+    { feature, initiator: 'local' },
+  );
+  if (!facts) throw hostStateUnwired();
+  return facts;
+}
+
 const UNWIRED_REASONS: ReadonlySet<string> = new Set([
-  'host_send_untrusted',
   'host_state_unwired',
   'host_send_unwired',
   'remote_host_send_unwired',
+  'chat_unread',
+  'history_owed',
+  CORE_CHAT_FOLLOW_UP_BILLING_UNSERVED,
 ]);
 
-/**
- * A host send another device started: the daemon send carries no remote
- * input provenance yet, so it would be recorded as this computer's user's.
- * The same refusal #15254's trusted host send gives a `remote` initiator.
- */
 export function daemonRemoteHostSendUnwired(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
@@ -93,7 +198,60 @@ export function daemonRemoteHostSendUnwired(): CanopyOperationError {
   });
 }
 
-/** A host send the daemon route cannot take yet; nothing ran anywhere. */
+export type PinnedUsageResumeSend = (
+  request: ChatSendMessageRequest,
+  requiredAccountProxyConnectionId: string,
+) => Promise<void>;
+let pinnedUsageResumeSend: PinnedUsageResumeSend | undefined;
+
+export function servePinnedUsageResume(
+  send: PinnedUsageResumeSend | undefined,
+): void {
+  pinnedUsageResumeSend = send;
+}
+
+export function pinnedUsageResumeSender(): PinnedUsageResumeSend | undefined {
+  return pinnedUsageResumeSend;
+}
+
+const pinnedUsageResumeSends = new Set<string>();
+
+function pinnedSendKey(
+  send: Pick<
+    ChatSendMessageRequest,
+    'projectId' | 'worktreeId' | 'chatId' | 'userMessageId'
+  >,
+): string {
+  return JSON.stringify([
+    send.projectId,
+    send.worktreeId,
+    send.chatId,
+    send.userMessageId,
+  ]);
+}
+
+export async function withPinnedUsageResumeSend<T>(
+  request: ChatSendMessageRequest,
+  run: () => Promise<T>,
+): Promise<T> {
+  const key = pinnedSendKey(request);
+  pinnedUsageResumeSends.add(key);
+  try {
+    return await run();
+  } finally {
+    pinnedUsageResumeSends.delete(key);
+  }
+}
+
+export function isPinnedUsageResumeSend(
+  request: Pick<
+    ChatSendMessageRequest,
+    'projectId' | 'worktreeId' | 'chatId' | 'userMessageId'
+  >,
+): boolean {
+  return pinnedUsageResumeSends.has(pinnedSendKey(request));
+}
+
 export function daemonHostSendUnwired(message: string): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
@@ -103,11 +261,6 @@ export function daemonHostSendUnwired(message: string): CanopyOperationError {
   });
 }
 
-/**
- * Whether `error` is the daemon route refusing a host send it cannot take
- * yet, before any write: a later daemon may accept it, so a queued Resume
- * stays queued rather than failing for good.
- */
 export function isDaemonHostSendRefusal(error: unknown): boolean {
   if (!(error instanceof CanopyOperationError)) return false;
   const { kind, details } = error.payload;
@@ -119,10 +272,14 @@ export function isDaemonHostSendRefusal(error: unknown): boolean {
   return typeof reason === 'string' && UNWIRED_REASONS.has(reason);
 }
 
-/**
- * Composes the host send over the composer's daemon send. It answers false
- * only off the daemon route; `hasRuntime` false refuses the caller there.
- */
+async function assertRunsAppSend(
+  request: ChatSendMessageRequest,
+): Promise<void> {
+  const { assertDaemonRunsAppSend } =
+    await import('../lib/stored-send-settings');
+  await assertDaemonRunsAppSend(request);
+}
+
 export function createDaemonHostChatSend(
   deps: Omit<DaemonChatSendLaunchDependencies, 'caller'> & {
     readonly hasRuntime: () => boolean;
@@ -131,16 +288,70 @@ export function createDaemonHostChatSend(
   request: ChatSendMessageRequest,
   feature: DaemonHostChatFeature,
   initiator: DaemonHostChatInitiator,
+  requiredAccountProxyConnectionId?: string,
 ) => Promise<boolean> {
   const { hasRuntime, ...send } = deps;
-  return async (request, feature, initiator) => {
-    // Never reaches the daemon as this computer's user.
+  return async (request, feature, initiator, requiredConnectionId) => {
     if (initiator !== 'local') throw daemonRemoteHostSendUnwired();
+    const ownResume =
+      requiredConnectionId === undefined &&
+      feature === 'usage-resume' &&
+      isOwnUsageResume(request);
+    if (isMainHostedHookFeature(feature))
+      throw daemonHostSendUnwired(
+        'This chat starts its first turn in the app, not on the background service.',
+      );
+    const own: Awaited<ReturnType<typeof ownResumeSend>> = ownResume
+      ? await ownResumeSend(request)
+      : { send: request };
+    if ('refusal' in own) throw daemonHostSendUnwired(own.refusal);
+    const { send: sent, expectedAccount } = own;
+    const trustedHostSend =
+      requiredConnectionId !== undefined
+        ? {
+            feature,
+            initiator,
+            requiredAccountProxyConnectionId: requiredConnectionId,
+          }
+        : ownResume
+          ? {
+              feature,
+              initiator,
+              ...(expectedAccount !== undefined && { expectedAccount }),
+            }
+          : send.trustedHostSend;
+    const sendWhileWanted: typeof send.send = (params, options) => {
+      const wanted = retrySendOf(request);
+      wanted?.assertWanted();
+      return whileSendIsWanted({ assertWanted: wanted?.assertWanted }, () =>
+        send.send(params, options),
+      );
+    };
     return (
-      (await routeChatSendToDaemon(request, {
+      (await routeChatSendToDaemon(sent, {
         ...send,
-        caller: () =>
-          hasRuntime() ? daemonHostChatCaller(feature) : undefined,
+        ...(trustedHostSend && { trustedHostSend }),
+        ...(ownResume && { send: sendWhileWanted }),
+        ...((ownResume || requiredConnectionId !== undefined) && {
+          assertCanRun: assertRunsAppSend,
+        }),
+        caller: () => {
+          if (!hasRuntime())
+            throw daemonHostSendUnwired(
+              'The background service is not ready for this message yet.',
+            );
+          if (!trustedHostSend && carriesHostFacts(sent))
+            throw daemonHostSendUnwired(
+              "This chat doesn't allow deferred plugins, so messages can't be sent into it automatically yet. Send a message in it yourself, or allow deferred plugins in its Plugins window.",
+            );
+          return daemonHostChatCaller(feature);
+        },
+      }).catch((error: unknown): never => {
+        throw expectedAccount !== undefined &&
+          error instanceof CanopyOperationError &&
+          error.payload.kind === 'invalid_argument'
+          ? daemonHostSendUnwired(OWN_RESUME_SERVICE_OLDER)
+          : error;
       })) !== undefined
     );
   };

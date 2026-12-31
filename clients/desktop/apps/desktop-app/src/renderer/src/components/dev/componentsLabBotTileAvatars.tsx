@@ -12,7 +12,6 @@ import {
   SpecimenPanel,
 } from './componentsLabParts';
 
-// The storyboard's five presets for a bot named Juno, then other names.
 const SEEDS = [
   'Juno',
   'Juno2',
@@ -25,12 +24,6 @@ const SEEDS = [
 ] as const;
 const SIZES: readonly BotGlyphSize[] = ['xs', 'sm', 'md', 'lg', 'xl'];
 
-/**
- * Draws every seed in the lab's current theme and shows each as the saved
- * image glyph, through the same `BotGlyph` the sidebar, Bot page and chat
- * author line use. A theme switch redraws them here; a saved avatar keeps
- * the colors it was drawn in.
- */
 export function BotTileAvatarsSpecimen(): JSX.Element {
   const ref = useRef<HTMLDivElement>(null);
   const theme = useBotColorTheme(ref);

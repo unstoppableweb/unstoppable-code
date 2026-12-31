@@ -6,13 +6,8 @@ import type {
   CapabilityPackageInstallOwner,
   CapabilityPackageInstallRecord,
 } from '@canopy/protocol/canopy-core';
-/** The longest `installedAt` the wire carries verbatim. */
 export const PIPELINE_PACKAGE_INSTALL_MAX_INSTALLED_AT_LENGTH = 256;
 
-/**
- * The `installedAt` the wire carries: a parseable legacy value past the
- * wire's bound travels as its ISO form, so a row is matched in that form.
- */
 export function wireInstalledAt(installedAt: string): string {
   return installedAt.length > PIPELINE_PACKAGE_INSTALL_MAX_INSTALLED_AT_LENGTH
     ? new Date(Date.parse(installedAt)).toISOString()
@@ -31,7 +26,6 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Only a tagged daemon ledger is ours at version 2. */
 export function isInstallLedger(
   value: unknown,
 ): value is { version: 1 | 2; records: unknown[]; receipts?: unknown } {
@@ -73,10 +67,6 @@ export function parseOwner(
   return null;
 }
 
-/**
- * Normalizes one ledger row, or null for a row of no known shape. Rows from
- * before owners carry a top-level `localPipelineId`.
- */
 export function parsePipelinePackageInstallRow(
   value: unknown,
 ): CapabilityPackageInstallRecord | null {
@@ -137,10 +127,6 @@ export function parsePipelinePackageInstallRow(
   return null;
 }
 
-/**
- * Namespaced by kind, so a skill and an Agent sharing a local id stay two
- * independent rows.
- */
 export function pipelinePackageInstallOwnerKey(
   owner: CapabilityPackageInstallOwner,
 ): string {

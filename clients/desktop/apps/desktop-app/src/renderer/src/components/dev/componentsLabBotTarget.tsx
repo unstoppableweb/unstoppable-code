@@ -10,7 +10,6 @@ import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
 const noop = (): void => undefined;
 
-/** A 2x2 mosaic, the shape a saved tile avatar has, as an image glyph. */
 const TILE_PNG =
   'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAf0lEQVR4nO3VwQ2AIBBEUZqxMsu2A+3BcDcyzMCs7oGEmz88Ehct235J6zhvaZUFfAOAp7NAt9EAcPYQgCkFgDx+VqA1hZ53AMbcADC3CcQdQL23AjC/dRNwbS2P6RjvBx69E3jtzZ/rEAD3If8DG8D04wDZZwX4PiUg9Qv4H6hiFmNKn1JVWgAAAABJRU5ErkJggg==';
 
@@ -53,10 +52,6 @@ const targets: readonly {
   },
 ];
 
-/**
- * The Orchestrator as a Home target (CAN-10441): its row ahead of Chats in
- * the target control, in every state, and the trigger label while chosen.
- */
 export function BotTargetSpecimen(): JSX.Element {
   return (
     <SpecimenPanel

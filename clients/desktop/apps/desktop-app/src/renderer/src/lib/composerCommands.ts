@@ -35,13 +35,11 @@ export function getComposerAction(
     : null;
 }
 
-/** Presentation catalog; provider invocation and enablement remain host-owned. */
 export function buildComposerCommands(
   commands: SlashCommandData[],
   options: {
     home: boolean;
     fast?: boolean;
-    /** Explicit actions supported by this composer host. Omitted for legacy callers. */
     supportedActions?: readonly ComposerAction[];
   },
 ): ComposerCommand[] {
@@ -75,8 +73,6 @@ export function buildComposerCommands(
         : command.name.includes(':')
           ? command.name.split(':')[0]
           : undefined;
-    // Search identity only: a plugin member keeps its source name even when
-    // the harness projected a different invocation name.
     const memberName =
       ref?.kind === 'plugin'
         ? command.inventoryEntry?.sourceName?.trim() || undefined

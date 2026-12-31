@@ -12,19 +12,9 @@ import type {
 } from '../../types/github';
 import { getGitExecutableCommand } from '../../lib/git-executable';
 
-// ---------------------------------------------------------------------------
-// Internal line model
-// ---------------------------------------------------------------------------
-
 const PREVIEW_MAX_CHARS = 400;
 const GIT_MAX_BUFFER_BYTES = 1024 * 1024 * 64;
 
-/**
- * Injectable git runner so the git-executing functions can be composed and
- * unit-tested with a mock. The default runner shells out via `execFile` with
- * the enhanced environment, matching the conventions in `./git.ts`. This module
- * must stay Electron-free.
- */
 export interface GitRunner {
   run(args: string[], cwd: string): Promise<string>;
 }
@@ -46,10 +36,6 @@ const defaultGitRunner: GitRunner = {
     return stdout;
   },
 };
-
-// ---------------------------------------------------------------------------
-// @@ header parsing
-// ---------------------------------------------------------------------------
 
 interface HunkHeaderRange {
   oldStart: number;
@@ -80,11 +66,6 @@ function parseHunkHeader(header: string): HunkHeaderRange | null {
   };
 }
 
-// ---------------------------------------------------------------------------
-// contentHash / hunk identity
-// ---------------------------------------------------------------------------
-
-/** True for a body line that is a `+`/`-` core change line (not a "\ No newline" marker). */
 function isCoreChangeLine(line: string): boolean {
   if (line.startsWith('\\')) {
     return false;
@@ -92,23 +73,11 @@ function isCoreChangeLine(line: string): boolean {
   return line.startsWith('+') || line.startsWith('-');
 }
 
-/**
- * sha256 over the ordered `+`/`-` core lines only. Prefix characters are kept;
- * context lines, `@@` headers, and `\ No newline at end of file` markers are
- * excluded. This makes identity invariant under line-number drift.
- */
 export function computeHunkIdentity(bodyLines: string[]): string {
   const coreLines = bodyLines.filter(isCoreChangeLine);
   return createHash('sha256').update(coreLines.join('\n')).digest('hex');
 }
 
-/**
- * Extract the serialized `DiffHunk.coreLines` from a hunk body: the ordered
- * `+`/`-` core lines with prefixes, plus any `\ No newline at end of file`
- * marker that annotates a core line (a marker following a context line is
- * dropped along with the context). Because `computeHunkIdentity` ignores
- * markers, `computeHunkIdentity(coreLines) === contentHash` always holds.
- */
 function extractCoreLines(bodyLines: string[]): string[] {
   const core: string[] = [];
   let lastWasCore = false;
@@ -132,10 +101,6 @@ function buildPreview(header: string, bodyLines: string[]): string {
     ? text.slice(0, PREVIEW_MAX_CHARS)
     : text;
 }
-
-// ---------------------------------------------------------------------------
-// Raw hunk accumulation while parsing a file section
-// ---------------------------------------------------------------------------
 
 interface RawHunk {
   header: string;
@@ -182,10 +147,6 @@ function finalizeHunks(rawHunks: RawHunk[], file: string): DiffHunk[] {
     return hunk;
   });
 }
-
-// ---------------------------------------------------------------------------
-// parseUnifiedDiff
-// ---------------------------------------------------------------------------
 
 interface FileSection {
   headerLine: string;
@@ -240,9 +201,6 @@ function parseFileSection(section: FileSection): DiffFileEntry {
 
   for (const line of section.lines) {
     if (line.startsWith('@@')) {
-      // A hunk header. Only treat lines that actually parse as a hunk header;
-      // otherwise it is body content (a context line can begin with @@ only if
-      // prefixed by a space, so this is safe against false positives).
       const parsed = parseHunkHeader(line);
       if (parsed) {
         if (currentHunk) {
@@ -254,7 +212,6 @@ function parseFileSection(section: FileSection): DiffFileEntry {
     }
 
     if (currentHunk) {
-      // Inside a hunk body: content lines start with ' ', '+', '-', or '\'.
       if (
         line.startsWith(' ') ||
         line.startsWith('+') ||
@@ -264,8 +221,6 @@ function parseFileSection(section: FileSection): DiffFileEntry {
         currentHunk.bodyLines.push(line);
         continue;
       }
-      // Any other line ends the current hunk (should not normally happen inside
-      // a single file section).
       rawHunks.push(currentHunk);
       currentHunk = null;
     }
@@ -307,15 +262,11 @@ function parseFileSection(section: FileSection): DiffFileEntry {
   }
 
   if (kind === 'renamed') {
-    // Prefer explicit rename headers; fall back to the diff --git a/ token when
-    // a binary or mode-shaped rename omits `--- ` / `rename from` lines.
     oldPath = renameFrom ?? oldPath ?? (aPath || undefined);
     if (renameTo) {
       path = renameTo;
     }
   } else if (oldPath === path) {
-    // A modified file's --- header path equals the +++ path; don't surface it
-    // as a rename oldPath.
     oldPath = undefined;
   }
 
@@ -357,10 +308,6 @@ export function parseUnifiedDiff(diffText: string): DiffFileEntry[] {
   return splitIntoFileSections(diffText).map(parseFileSection);
 }
 
-// ---------------------------------------------------------------------------
-// Run matching
-// ---------------------------------------------------------------------------
-
 export interface HunkRun {
   header: string;
   bodyLines: string[];
@@ -377,15 +324,10 @@ export type RunMatchResult =
       runHeader: string;
     };
 
-/** The ordered core (`+`/`-`) line sequence of a hunk body. */
 function coreSequence(bodyLines: string[]): string[] {
   return bodyLines.filter(isCoreChangeLine);
 }
 
-/**
- * Return the offset within `haystack` at which `needle` appears as a contiguous
- * subsequence starting at or after `fromOffset`, or -1 if not present.
- */
 function findContiguous(
   haystack: string[],
   needle: string[],
@@ -410,39 +352,21 @@ function findContiguous(
   return -1;
 }
 
-/**
- * Match each recomputed U0 run to exactly one original U3 hunk. Original hunks
- * are walked greedily in file order with a cursor: once a run matches inside
- * original hunk `k` at core-line offset `o`, the next run's search starts from
- * that position, deterministically disambiguating identical content.
- *
- * A run whose core lines match no original hunk fails with `unmatched-run`. A
- * run whose core-line sequence would have to span two original hunks fails with
- * `ambiguous-run` (one U0 run must be owned by exactly one U3 hunk). One U3
- * hunk decomposing into several U0 runs is normal and not an error.
- */
 export function matchRunsToOriginalHunks(
   recomputedFileDiffU0: DiffFileEntry,
   originalFile: DiffFileEntry,
 ): RunMatchResult {
   const file = originalFile.path;
-  // `DiffHunk.coreLines` is the serialized matching source of truth and
-  // survives IPC/JSON round-trips (the snapshot goes renderer-side and back
-  // before carve time). Markers are stripped for sequence comparison.
   const originalCoreSequences = originalFile.hunks.map((h) =>
     coreSequence(h.coreLines),
   );
 
-  // Cursor state: which original hunk we are currently inside, and the offset
-  // within that hunk's core sequence to resume searching from.
   let cursorHunk = 0;
   let cursorOffset = 0;
 
   const runs: HunkRun[] = [];
 
   for (const runHunk of recomputedFileDiffU0.hunks) {
-    // A U0 hunk body has no context lines, so coreLines (which keeps attached
-    // `\ No newline` markers) IS the full run body for patch assembly.
     const runBody = runHunk.coreLines;
     const runCore = coreSequence(runBody);
 
@@ -469,10 +393,6 @@ export function matchRunsToOriginalHunks(
     }
 
     if (!matched) {
-      // Determine whether the failure is a genuine no-match or a run that spans
-      // two original hunks. If the run's core lines can be found as a
-      // concatenation across consecutive original hunks (a prefix in one hunk
-      // and the remainder at the start of the next), it is ambiguous.
       if (spansTwoOriginalHunks(originalCoreSequences, runCore, cursorHunk)) {
         return {
           ok: false,
@@ -495,13 +415,6 @@ export function matchRunsToOriginalHunks(
   return { ok: true, runs };
 }
 
-/**
- * Detect the ambiguous case: the run's core lines are not contained in a single
- * original hunk, but they split cleanly across the boundary of two consecutive
- * original hunks (some suffix of one hunk's cores followed by some prefix of the
- * next). That means the recomputed run corresponds to two distinct original
- * edit regions and cannot be owned by a single hunk.
- */
 function spansTwoOriginalHunks(
   originalCoreSequences: string[][],
   runCore: string[],
@@ -517,11 +430,9 @@ function spansTwoOriginalHunks(
   ) {
     const first = originalCoreSequences[hunkIdx];
     const second = originalCoreSequences[hunkIdx + 1];
-    // Try every split point of runCore into (prefix, suffix).
     for (let split = 1; split < runCore.length; split += 1) {
       const prefix = runCore.slice(0, split);
       const suffix = runCore.slice(split);
-      // prefix must be a suffix of `first`, suffix must be a prefix of `second`.
       if (
         endsWithSequence(first, prefix) &&
         startsWithSequence(second, suffix)
@@ -558,17 +469,6 @@ function startsWithSequence(haystack: string[], prefix: string[]): boolean {
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// buildPatchFromRuns
-// ---------------------------------------------------------------------------
-
-/**
- * Assemble an applyable `--unified=0` patch containing only the selected runs.
- * The old-side numbers are already correct against the child base (the U0 diff
- * was recomputed against it). New-side start lines are re-offset by the
- * cumulative (additions - deletions) delta of PREVIOUSLY SELECTED runs only, so
- * skipped runs do not contribute their delta.
- */
 export function buildPatchFromRuns(
   path: string,
   oldPath: string | undefined,
@@ -582,8 +482,6 @@ export function buildPatchFromRuns(
   for (const run of selected) {
     const parsed = parseHunkHeader(run.header);
     if (!parsed) {
-      // Should not happen — runs originate from parsed U0 diffs. Emit as-is to
-      // avoid silently dropping content.
       lines.push(run.header);
       for (const body of run.bodyLines) {
         lines.push(body);
@@ -595,13 +493,10 @@ export function buildPatchFromRuns(
 
     let newStart: number;
     if (parsed.newCount === 0) {
-      // Pure deletion: new-side anchors after (oldStart + delta - 1).
       newStart = parsed.oldStart + cumulativeDelta - 1;
     } else if (parsed.oldCount === 0) {
-      // Pure insertion: new-side anchors after old line oldStart.
       newStart = parsed.oldStart + cumulativeDelta + 1;
     } else {
-      // Modification: new-side aligns with old-side plus prior delta.
       newStart = parsed.oldStart + cumulativeDelta;
     }
 
@@ -627,12 +522,6 @@ export function buildPatchFromRuns(
   return `${lines.join('\n')}\n`;
 }
 
-/**
- * Format a hunk range. The `,count` suffix is preserved when it was explicit in
- * the source header (so a re-offset patch is byte-faithful to the recomputed U0
- * diff git produced), and always emitted for zero-length ranges since `-N,0` /
- * `+N,0` cannot be expressed without the explicit count.
- */
 function formatRange(start: number, count: number, explicit: boolean): string {
   if (count === 1 && !explicit) {
     return `${start}`;
@@ -640,20 +529,11 @@ function formatRange(start: number, count: number, explicit: boolean): string {
   return `${start},${count}`;
 }
 
-// ---------------------------------------------------------------------------
-// planChildCarve
-// ---------------------------------------------------------------------------
-
 export interface CarveFilePlan {
   wholeFiles: { path: string; kind: FileChangeKind; oldPath?: string }[];
   hunkFiles: { path: string; ownedHunkIndices: number[] }[];
 }
 
-/**
- * Split a child's `changes` into whole files (`hunks: 'all'`) versus hunk-split
- * files, carrying `kind`/`oldPath` from the snapshot. Binary files are always
- * whole-owned regardless of what the plan requested.
- */
 export function planChildCarve(
   child: SplitPlanChild,
   snapshot: PrDiffSnapshot,
@@ -686,10 +566,6 @@ export function planChildCarve(
   return { wholeFiles, hunkFiles };
 }
 
-// ---------------------------------------------------------------------------
-// Git-running gatherers
-// ---------------------------------------------------------------------------
-
 interface GitRunnerOption {
   run: (args: string[], cwd?: string) => Promise<string>;
 }
@@ -706,135 +582,6 @@ function resolveRunner(options?: {
     defaultGitRunner.run(args, cwd);
 }
 
-interface NumstatEntry {
-  additions: number;
-  deletions: number;
-  isBinary: boolean;
-  path: string;
-}
-
-function parseNumstat(output: string): NumstatEntry[] {
-  const entries: NumstatEntry[] = [];
-  for (const rawLine of output.split('\n')) {
-    const line = rawLine.replace(/\r$/, '');
-    if (!line.trim()) {
-      continue;
-    }
-    const parts = line.split('\t');
-    if (parts.length < 3) {
-      continue;
-    }
-    const [addStr, delStr, ...rest] = parts;
-    const isBinary = addStr === '-' && delStr === '-';
-    // For renames numstat may render `old => new`; keep the raw path token. The
-    // authoritative post-image path comes from name-status / per-file diff.
-    const path = rest.join('\t');
-    entries.push({
-      additions: isBinary ? 0 : Number.parseInt(addStr, 10) || 0,
-      deletions: isBinary ? 0 : Number.parseInt(delStr, 10) || 0,
-      isBinary,
-      path,
-    });
-  }
-  return entries;
-}
-
-interface NameStatusEntry {
-  status: string;
-  oldPath?: string;
-  path: string;
-}
-
-function parseNameStatus(output: string): NameStatusEntry[] {
-  const entries: NameStatusEntry[] = [];
-  for (const rawLine of output.split('\n')) {
-    const line = rawLine.replace(/\r$/, '');
-    if (!line.trim()) {
-      continue;
-    }
-    const parts = line.split('\t');
-    const status = parts[0] ?? '';
-    if (status.startsWith('R') || status.startsWith('C')) {
-      // Rename/copy: status, oldPath, newPath
-      entries.push({
-        status,
-        oldPath: parts[1],
-        path: parts[2] ?? parts[1] ?? '',
-      });
-    } else {
-      entries.push({ status, path: parts[1] ?? '' });
-    }
-  }
-  return entries;
-}
-
-/**
- * Gather the planner-facing default-context (U3) diff snapshot. Composes
- * `git diff --numstat -M` and `git diff --name-status -M` for entries, kinds,
- * and binary detection, then a per-file U3 diff parsed by `parseUnifiedDiff`.
- * No truncation anywhere. Totals are summed from numstat.
- */
-export async function gatherPrDiffSnapshot(
-  repoPath: string,
-  baseRefSha: string,
-  headSha: string,
-  options?: { run?: GitRunnerOption['run'] },
-): Promise<PrDiffSnapshot> {
-  const run = resolveRunner(options);
-
-  const [numstatOut, nameStatusOut] = await Promise.all([
-    run(['diff', '--numstat', '-M', baseRefSha, headSha], repoPath),
-    run(['diff', '--name-status', '-M', baseRefSha, headSha], repoPath),
-  ]);
-
-  const numstat = parseNumstat(numstatOut);
-  const nameStatus = parseNameStatus(nameStatusOut);
-
-  // Post-image path list, ordered by name-status (authoritative kinds).
-  const files: DiffFileEntry[] = [];
-  let totalAdditions = 0;
-  let totalDeletions = 0;
-
-  // Build a numstat lookup keyed by post-image path for totals aggregation.
-  // Numstat totals are summed unconditionally below.
-  for (const entry of numstat) {
-    totalAdditions += entry.additions;
-    totalDeletions += entry.deletions;
-  }
-
-  for (const status of nameStatus) {
-    // Rename detection needs BOTH the pre-image and post-image paths in the
-    // pathspec; scoping to just the new path makes git report a spurious
-    // add/delete pair instead of a rename.
-    const pathspec =
-      status.oldPath && status.oldPath !== status.path
-        ? [status.oldPath, status.path]
-        : [status.path];
-    const perFile = await run(
-      ['diff', '-M', baseRefSha, headSha, '--', ...pathspec],
-      repoPath,
-    );
-    const parsed = parseUnifiedDiff(perFile);
-    const match = parsed.find((f) => f.path === status.path) ?? parsed[0];
-    if (match) {
-      files.push(match);
-    }
-  }
-
-  return {
-    baseRef: baseRefSha,
-    headRef: headSha,
-    files,
-    totalAdditions,
-    totalDeletions,
-  };
-}
-
-/**
- * Recompute the carve-time zero-context diff of the given paths against a child
- * base. Zero-context runs never merge from context proximity and are invariant
- * under ancestor commits.
- */
 export async function computeChildBaseDiffU0(
   repoPath: string,
   childBaseRef: string,

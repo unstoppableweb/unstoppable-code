@@ -195,10 +195,6 @@ async function hasContainedSkillFile(
   }
 }
 
-/**
- * Reads a custom skill's raw `SKILL.md` from `<dataRoot>/skills/<customDir>/<skillName>/SKILL.md`
- * strictly within the custom skills directory without following symlinks.
- */
 export async function readDaemonCustomRawSkill(
   options: Pick<DefaultSkillReaderOptions, 'dataRoot' | 'platform'>,
   skillName: string,
@@ -239,10 +235,6 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   throw error;
 }
 
-/**
- * Loads non-custom shareable skills (installed lock-backed skills + bundled
- * built-in skills) read-only from `<dataRoot>/skills` and `bundledSkillsDir`.
- */
 export async function loadDaemonShareableSkills(
   options: DefaultSkillReaderOptions,
   signal?: AbortSignal,
@@ -251,7 +243,6 @@ export async function loadDaemonShareableSkills(
   const skillsRoot = join(options.dataRoot, SKILLS_DIR);
   const results: CoworkTemplateBuildSkillRow[] = [];
 
-  // 1. Lock-backed installed skills (v2 lock; absent lock means zero installed).
   const lockText = await readContainedUtf8File(
     skillsRoot,
     join(skillsRoot, LOCK_FILE),
@@ -296,7 +287,6 @@ export async function loadDaemonShareableSkills(
     }
   }
 
-  // 2. Bundled built-in skills.
   const bundledDir = options.bundledSkillsDir;
   if (bundledDir !== undefined && isAbsolute(bundledDir)) {
     throwIfAborted(signal);
@@ -391,15 +381,6 @@ function toPortablePluginRef(
     : undefined;
 }
 
-/**
- * Builds a portable `SharedWorkspaceTemplateDocument` (`version: 2`) on the
- * core daemon, matching `buildDesktopWorkspaceTemplateDocument` semantics:
- * - Expands Collections (recording missing ones in `omitted.unresolvedRefs`)
- * - Maps account MCP connections (recording device/over-cap servers in `omitted.mcpServers`)
- * - Inlines custom skills' raw `SKILL.md` content
- * - Resolves non-custom skills (after optional resource-context filtering) and
- *   non-Codex plugins to portable shareable refs.
- */
 export async function buildCoworkTemplateDocument(
   params: CoreTemplateShareDocumentBuildParams,
   ports: CoworkTemplateBuildPorts,
@@ -487,8 +468,6 @@ export async function buildCoworkTemplateDocument(
       ? await ports.loadSkills()
       : await loadDaemonShareableSkills(defaults, signal);
     throwIfAborted(signal);
-    // Filter only the loaded rows referenced by skillSelections so we do not
-    // make unnecessary cloud reauthorization calls for unrelated skills.
     referencedNonCustomRows = rawSkills.filter(
       (row) =>
         row.sourceId !== CUSTOM_SKILL_SOURCE_ID &&

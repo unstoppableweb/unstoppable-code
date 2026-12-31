@@ -1,12 +1,8 @@
-// ---------------------------------------------------------------------------
-// Pick & Polish — browser element → chat attachment
-// ---------------------------------------------------------------------------
-//
-// Turns a `BrowserElementSnapshot` (emitted by the in-app browser when the user
-// clicks an element in "Pick & Polish" mode) into a markdown attachment and
-// stages it as a *pending* attachment on the active chat draft. It never sends
-// a chat message — the user reviews the attachment and sends manually.
-
+import {
+  browserFailurePlace,
+  failureDetails,
+  raiseActionFailure,
+} from '@/stores/actionFailureStore';
 import type {
   BrowserConsoleEntry,
   BrowserElementSnapshot,
@@ -25,12 +21,11 @@ import {
 } from '@/lib/chatAttachments';
 
 const PICK_ATTACH_SUCCESS_MESSAGE = 'UI selection attached to chat draft.';
-const PICK_ATTACH_NO_TAB_MESSAGE =
-  'Unable to attach UI selection to this chat.';
+const PICK_ATTACH_NO_CHAT_MESSAGE =
+  "Couldn't attach the selection. Open a chat you can write in, then pick it again.";
 const IN_APP_BROWSER_RESOURCE_PROMPT_KIND =
   'in-app-browser-resource' satisfies ChatAttachmentPromptKind;
 
-/** Max diagnostics rows embedded in the attachment markdown. */
 const MAX_DIAGNOSTIC_ROWS = 20;
 
 export interface BrowserPickDiagnostics {
@@ -39,8 +34,6 @@ export interface BrowserPickDiagnostics {
 }
 
 function compactTimestamp(iso: string): string {
-  // Render an ISO timestamp as `YYYYMMDD-HHMMSS` (UTC). Falls back to a stable
-  // placeholder when the snapshot timestamp cannot be parsed.
   const parsed = new Date(iso);
   if (Number.isNaN(parsed.getTime())) {
     return 'unknown';
@@ -59,10 +52,6 @@ function locatorLine(candidate: BrowserLocatorCandidate): string {
   return `- ${candidate.confidence}: ${expression}${suffix}`;
 }
 
-/**
- * Build the markdown body (and filename) describing a picked element. Pure:
- * diagnostics are passed in so this stays trivially testable.
- */
 export function buildBrowserElementAttachment(
   snapshot: BrowserElementSnapshot,
   diagnostics?: BrowserPickDiagnostics,
@@ -208,17 +197,16 @@ export function markInAppBrowserResourceAttachment(
   };
 }
 
-/**
- * Stage a picked element as a pending chat attachment on the active editable
- * chat tab. Shows a toast on success/failure and never sends a message.
- */
 export async function stageBrowserElementPick(
   snapshot: BrowserElementSnapshot,
 ): Promise<void> {
   const toast = useGitHubStore.getState().addToast;
   const pendingTarget = resolveActiveEditableChatTarget();
   if (!pendingTarget) {
-    toast(PICK_ATTACH_NO_TAB_MESSAGE, 'error');
+    raiseActionFailure(browserFailurePlace(snapshot.browserId), {
+      source: 'browser-attach-selection',
+      message: PICK_ATTACH_NO_CHAT_MESSAGE,
+    });
     return;
   }
 
@@ -249,7 +237,12 @@ export async function stageBrowserElementPick(
       pendingTarget,
     );
     toast(PICK_ATTACH_SUCCESS_MESSAGE, 'success');
-  } catch {
-    toast(PICK_ATTACH_NO_TAB_MESSAGE, 'error');
+  } catch (error) {
+    raiseActionFailure(browserFailurePlace(snapshot.browserId), {
+      source: 'browser-attach-selection',
+      message: "Couldn't attach the selection to the chat.",
+      ...failureDetails(error),
+      retry: () => stageBrowserElementPick(snapshot),
+    });
   }
 }

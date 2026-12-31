@@ -37,12 +37,6 @@ const STATUS_PHRASE: Record<LaunchedReadinessFixStatus, string> = {
   'chat-missing': 'conversation unavailable',
 };
 
-/**
- * Stands in for a fix already launched from the reference checkout: one row
- * that opens the launched chat, showing whether that work is still running.
- * A record proves only that the destination exists, so an unhydrated chat
- * reads as started and a known failure as needing attention, never as done.
- */
 function LaunchedReadinessFixRow({
   issue,
   launch,
@@ -55,24 +49,21 @@ function LaunchedReadinessFixRow({
   const { chatId } = record;
   const chatKey = `${workspaceId}/${worktreeId}`;
   const worktree = launch.kind === 'live' ? launch.current.worktree : undefined;
-  const tab = useChatStore((state) =>
-    state.worktreeChats[chatKey]?.tabs.find((entry) => entry.id === chatId),
-  );
-  const chatsLoaded = useChatStore(
-    (state) => state.worktreeChats[chatKey] !== undefined,
-  );
   const sendPending = useWorkspaceReadinessLaunchStore(
     (state) => state.pendingSendKeys[launchKey] === true,
   );
   const sendFailed = useWorkspaceReadinessLaunchStore(
     (state) => state.failedSendKeys[launchKey] === true,
   );
-  const status = resolveLaunchedReadinessFixStatus({
-    worktree,
-    tab,
-    chatsHydrated: chatsLoaded && hydratedKeys.has(chatKey),
-    sendPending,
-    sendFailed,
+  const status = useChatStore((state) => {
+    const chats = state.worktreeChats[chatKey];
+    return resolveLaunchedReadinessFixStatus({
+      worktree,
+      tab: chats?.tabs.find((entry) => entry.id === chatId),
+      chatsHydrated: chats !== undefined && hydratedKeys.has(chatKey),
+      sendPending,
+      sendFailed,
+    });
   });
   const noun = workspaceReadinessLaunchNoun(issue);
   const phrase = STATUS_PHRASE[status];
@@ -102,7 +93,6 @@ function LaunchedReadinessFixRow({
   );
 }
 
-/** Actionable project fixes survive independently of Getting started progress. */
 export function HomeWorkspaceReadiness({
   workspaceId,
   workspaceName,
@@ -125,7 +115,6 @@ export function HomeWorkspaceReadiness({
   useEffect(() => {
     mounted.current = true;
     let cancelled = false;
-    // Home audits the reference checkout; only launches from it apply here.
     const snapshot = snapshotWorkspaceReadinessLaunches(workspaceId, undefined);
     void window.api.getWorkspaceReadiness({ workspaceId }).then(
       (result) => {
@@ -137,9 +126,7 @@ export function HomeWorkspaceReadiness({
         );
         setIssues(result.issues.filter((issue) => issue.fixPrompt !== null));
       },
-      () => {
-        /* An unavailable audit must not block Home or invent fixes. */
-      },
+      () => {},
     );
     return (): void => {
       cancelled = true;
@@ -154,8 +141,6 @@ export function HomeWorkspaceReadiness({
     setLaunching(key);
     setError(null);
     try {
-      // On success the launch record replaces this row with a link to the
-      // launched chat, even if Home unmounted while the send settled.
       const result = await launchWorkspaceReadinessFix(workspaceId, issue);
       if (!mounted.current) return;
       if (!result.ok) setError(result.message);

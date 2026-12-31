@@ -49,26 +49,15 @@ import {
   verifyCheckedChildDirectoryAcl,
 } from './store-root';
 
-/*
- * The copy route of strict open (CAN-7173 recovery, design steps 5 to 9).
- * SQLite recovers a byte-exact private copy of the main and the `-wal`; the
- * copy proves only what this SQLite build makes of these bytes. It never
- * authorizes a write on the original: strict open checks the original again.
- */
-
-/** The child writes the name that the discard knows. */
 const COPY_NAME: typeof SQLITE_STORE_PRIVATE_DB_NAME = MAIN_FILE_COPY_NAME;
 const WAL_COPY_NAME = `${COPY_NAME}-wal`;
 const COPY_NAMES: readonly string[] = [COPY_NAME, WAL_COPY_NAME];
 
-/** Main plus `-wal` ceiling of the copy route (named limits L4 and L10). */
 export const SQLITE_STORE_RECOVERY_MAX_BYTES = 256n * 1024n * 1024n;
-/** A floor for the deadline gate (50 MB/s), not a measured rate. */
 const FLOOR_BYTES_PER_MS = 50_000;
 const SQLITE_CORRUPT = 11;
 const SQLITE_NOTADB = 26;
 
-/** Waits for the process image grant; resolves to its release. */
 export type TakeImageGrant = () => Promise<() => void>;
 
 export interface RecoveryHooks {
@@ -78,15 +67,10 @@ export interface RecoveryHooks {
   readonly requireCallLive: () => void;
 }
 
-/** The steps of the shared open prefix that differ between copy and original. */
 export interface OpenPrefixSteps {
-  /** After `locking_mode = EXCLUSIVE`, in the turn of `BEGIN EXCLUSIVE`. */
   readonly beforeBegin: () => void;
-  /** Inside `BEGIN EXCLUSIVE`, on the classification. */
   readonly check: (metadata: ExistingStoreMetadata) => void;
-  /** After the classification `COMMIT`, before the writable configuration. */
   readonly afterCommit: () => void;
-  /** Before the second transaction (`BEGIN IMMEDIATE; COMMIT`). */
   readonly beforeTransaction: () => void;
 }
 
@@ -103,23 +87,14 @@ export interface PrivateRecoveryRequest {
     file: string,
     observed: BigIntStats,
   ) => Promise<boolean>;
-  /**
-   * The one gate of every step boundary, from strict open: the chain, the
-   * main and the side files against the inventory snapshot, then the call
-   * liveness and the deadline in the same turn. `gateNow` is its synchronous
-   * form for a boundary that follows no await.
-   */
   readonly gate: () => Promise<void>;
   readonly gateNow: () => void;
-  /** Strict open's open prefix: the same statements as on the original. */
   readonly runOpenPrefix: (
     db: DatabaseSync,
     steps: OpenPrefixSteps,
   ) => ExistingStoreMetadata;
 }
 
-// A private connection whose close failed stays referenced, so GC never
-// runs a native close on it (state P7).
 const unclosedRecoveryConnections = new Set<DatabaseSync>();
 
 function refusal(step: string): SqliteStoreError {
@@ -136,7 +111,6 @@ export function copyRouteRefused(): SqliteStoreError {
   return refusal('copy_route_refused');
 }
 
-/** All copy-route hooks, or `copy_route_refused` (fail closed). */
 export function requireRecoveryHooks(
   hooks: Partial<RecoveryHooks>,
 ): RecoveryHooks {
@@ -161,10 +135,6 @@ export function requireRecoveryTime(
   if (!(remainingMs() >= need)) throw refusal('timeout');
 }
 
-/**
- * Only `SQLITE_CORRUPT`, `SQLITE_NOTADB` and a failed `quick_check` mean a
- * damaged result. Every other failure keeps the existing mapping.
- */
 export function recoveryResultError(error: unknown): SqliteStoreError {
   if (isSqliteStoreError(error)) return error;
   const code = ownSqlitePrimaryCode(error);
@@ -185,21 +155,12 @@ function isCopyFile(entry: BigIntStats): boolean {
   );
 }
 
-/**
- * The one way the recovery path makes an effect (create, open for write,
- * write, copier launch, unlink, rmdir): the gate runs in the same turn as
- * the start of the step. The call's own copy discard passes `ownCopy`, so
- * it is unconditional.
- */
 function mutate<T>(gate: () => void, step: () => T): T {
   gate();
   return step();
 }
 
-/** The gate of the call's own copy discard. */
-function ownCopy(): void {
-  // None: a cancel or a spent deadline must not keep the call's own copy.
-}
+function ownCopy(): void {}
 
 function succeeded(work: Promise<void>): Promise<boolean> {
   return work.then(
@@ -212,14 +173,6 @@ function lstatOrNone(path: string): Promise<BigIntStats | undefined> {
   return lstat(path, { bigint: true }).catch((): undefined => undefined);
 }
 
-/**
- * Discards the call's own recovery folder. The one rule: only a creation
- * that this call recorded, with the identity taken at the creation, is
- * removed, and its identity is checked again right before the removal. An
- * entry with no record, or any other entry, leaves the folder in place (a
- * leftover, named limit L16). It never deletes recursively. A file-system
- * failure returns false.
- */
 async function removeOwnFolder(
   path: string,
   folder: BigIntStats,
@@ -258,8 +211,6 @@ async function removeOwnFolder(
       return false;
     }
   }
-  // Check the folder identity right before the final rmdir, also when the
-  // listing was empty.
   const last = await lstatOrNone(path);
   if (
     last === undefined ||
@@ -274,8 +225,6 @@ async function removeOwnFolder(
 async function requireCopyRoom(storeFolder: CheckedFolder): Promise<void> {
   const names = await readdir(storeFolder.path);
   const kept = names.filter((name) => isRecoveryFolderName(name)).length;
-  // The kept-copy limit also bounds leftover recovery folders, which are
-  // never removed automatically (L16); they stay for the manual route.
   if (kept >= SQLITE_STORE_IDENTIFY_COPIES_MAX) throw copyLimit();
 }
 
@@ -317,7 +266,6 @@ async function copyImage(
   made.set(COPY_NAME, { dev: copied.dev, ino: copied.ino });
   await request.gate();
   const walPath = `${file}-wal`;
-  // The -wal copy runs the same gate before its create and each write.
   const walCopy = await mutate(request.gateNow, () =>
     copyThroughHandle(
       {
@@ -354,7 +302,6 @@ function requireQuickCheck(db: DatabaseSync): void {
   }
 }
 
-/** Private recovery (P6) and its close (P7). Returns the schema version. */
 function recoverCopy(
   request: PrivateRecoveryRequest,
   folder: CheckedCopyFolder,
@@ -388,7 +335,6 @@ function recoverCopy(
       metadata = request.runOpenPrefix(copy, {
         beforeBegin: (): void => {
           requireCopies();
-          // The gate again, in the turn of the private BEGIN EXCLUSIVE.
           request.gateNow();
           checkDamageOnFailure = true;
         },
@@ -407,7 +353,6 @@ function recoverCopy(
         beforeTransaction: request.gateNow,
       });
     } catch (error) {
-      // Damage first: a metadata refusal comes only from an undamaged result.
       if (checkDamageOnFailure) {
         request.gateNow();
         requireQuickCheck(copy);
@@ -456,7 +401,6 @@ async function inRecoveryFolder(
     if (!isPrivateCopyFolder(created) || created.dev !== storeFolder.dev) {
       throw copyFolderChanged();
     }
-    // Recorded only after its checks: a folder that fails them is not ours.
     folderEntry = created;
     if (
       !(await verifyCheckedChildDirectoryAcl(storeFolder, path, folderEntry))
@@ -475,10 +419,6 @@ async function inRecoveryFolder(
   } catch (error) {
     failure = toSqliteStoreError(error, 'STORE_UNAVAILABLE');
   }
-  // The port settles only after its child exits, and the private connection
-  // and every descriptor are closed here, so the discard comes last. A
-  // failed private close or a failed discard leaves one folder (L11, L16)
-  // and is a refusal; an earlier recovery error wins.
   if (
     !keep &&
     folderEntry !== undefined &&
@@ -490,13 +430,6 @@ async function inRecoveryFolder(
   return schemaVersion;
 }
 
-/**
- * Design steps 5 to 9: ceiling, gate, image grant, gate, copy limit,
- * disk reserve, copy folder, copy, private recovery, discard, then the grant
- * release. Every step boundary runs the one gate first; effects start only
- * after the gate that follows the grant wait. Returns the schema version of
- * the supported result.
- */
 export async function recoverPrivateImage(
   request: PrivateRecoveryRequest,
 ): Promise<number> {
@@ -512,8 +445,6 @@ export async function recoverPrivateImage(
     await request.gate();
     await requireCopyRoom(storeFolder);
     request.gateNow();
-    // Peak: the private main can grow by the WAL pages while the copied WAL
-    // stays; the fixed reserve comes on top.
     await requireDiskReserve(storeFolder.path, main.size + 2n * wal.size);
     return await inRecoveryFolder(request, storeFolder);
   } finally {

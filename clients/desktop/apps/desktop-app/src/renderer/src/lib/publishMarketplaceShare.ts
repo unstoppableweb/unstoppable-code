@@ -1,6 +1,5 @@
 import type { SharedLinkKind, SharedByYouFacts } from '@canopy/ui-app/sharing';
 
-/** Existing publish ports have two response envelopes; a resolved failure must reject. */
 export async function publishMarketplaceShare(
   kind: SharedLinkKind,
   itemId: string,

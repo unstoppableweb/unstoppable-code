@@ -1,9 +1,5 @@
 import type { Descendant } from 'slate';
 
-/**
- * A new chat's composer draft carrying a summary of an earlier chat, for the
- * user to review before sending.
- */
 export function sessionHandoffDraft(summary: string): Descendant[] {
   return [
     {

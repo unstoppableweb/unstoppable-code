@@ -16,14 +16,8 @@ import {
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 
-/** A reorder the worker refused, and why. */
 export type CodeGraphBuildQueueReorderRefusal = 'changed' | 'invalid-order';
 
-/**
- * The trusted host side of the code-graph build queue controls: the
- * worker's build scheduler, projected to portable queue items. Host paths
- * and build hosts stay on the host.
- */
 export interface CodeGraphBuildQueueWorker {
   queue(): WorkerCodeGraphBuildQueue;
   reorder(
@@ -34,24 +28,10 @@ export interface CodeGraphBuildQueueWorker {
     | {
         ok: false;
         refusal: CodeGraphBuildQueueReorderRefusal;
-        /** Fixed text naming what was wrong; never a path. */
         message: string;
       };
-  /**
-   * Cancels a queued or running item and resolves once its build host has
-   * exited; `null` when no such item is queued or running.
-   */
   cancel(queueItemId: string): Promise<WorkerCodeGraphBuildCancelResult | null>;
-  /**
-   * Cancels every build of one worktree, queued, running or still
-   * preparing, and resolves once each build host has exited, with the count.
-   */
   cancelWorktree(workspaceId: string, worktreeId: string): Promise<number>;
-  /**
-   * Builds the graph through the queue, resolving when the build settles.
-   * Throws the `codeGraph*Error` refusals below; any other failure is a
-   * failed build.
-   */
   build(
     graphScope: WorkerCodeGraphBuildParams['graphScope'],
   ): Promise<WorkerCodeGraphBuildResult>;
@@ -79,7 +59,6 @@ export function codeGraphQueueOrderInvalidError(
   });
 }
 
-/** The worker's build scheduler could not be reached. */
 export function codeGraphQueueUnavailableError(
   cause?: unknown,
 ): CanopyOperationError {
@@ -103,7 +82,6 @@ export function codeGraphQueueItemNotFoundError(): CanopyOperationError {
   });
 }
 
-/** Code graph generation is turned off for this workspace. */
 export function codeGraphUnavailableError(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'failed_precondition',
@@ -113,7 +91,6 @@ export function codeGraphUnavailableError(): CanopyOperationError {
   });
 }
 
-/** The workspace or worktree is not one this host knows, or its ID is invalid. */
 export function codeGraphScopeNotFoundError(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'not_found',
@@ -123,10 +100,6 @@ export function codeGraphScopeNotFoundError(): CanopyOperationError {
   });
 }
 
-/**
- * The build failed. `failure` names why without the host's message, which
- * stays in process as the error's cause.
- */
 export function codeGraphBuildFailedError(
   failure: WorkerCodeGraphBuildFailure,
   cause?: unknown,
@@ -157,12 +130,10 @@ export type CodeGraphBuildRefusalCode = (typeof BUILD_REFUSAL_CODES)[number];
 
 export interface CodeGraphBuildRefusal {
   code: CodeGraphBuildRefusalCode;
-  /** Present on `worker.codeGraph.buildFailed`. */
   failure?: WorkerCodeGraphBuildFailure;
   message: string;
 }
 
-/** The typed build refusal a `worker.codeGraph.build` error carries, if any. */
 export function codeGraphBuildRefusalOf(
   error: unknown,
 ): CodeGraphBuildRefusal | null {
@@ -209,15 +180,8 @@ export function codeGraphIdempotencyKeyReusedError(): CanopyOperationError {
   });
 }
 
-/** Keyed outcomes kept for replay; the oldest are dropped. */
 const MAX_KEYED_OUTCOMES = 512;
 
-/**
- * Keyed replay for the queue instructions, as the script worker does: a
- * repeat with the same caller, key and parameters returns the
- * first outcome, joining it while it runs, instead of reordering or
- * canceling again; other parameters are refused.
- */
 export class KeyedOutcomes<T> {
   private readonly outcomes = new Map<
     string,
@@ -243,8 +207,6 @@ export class KeyedOutcomes<T> {
     }
     const outcome = start();
     this.outcomes.set(id, { fingerprint, outcome });
-    // A refusal the caller may retry is not the outcome: drop it, so the
-    // retry with the same key runs again instead of replaying the refusal.
     outcome.catch((error: unknown) => {
       if (
         error instanceof CanopyOperationError &&
@@ -289,7 +251,6 @@ export interface WorkerCodeGraphHandlers {
   };
 }
 
-/** The code-graph build queue controls over one worker (CAN-4149). */
 export function createWorkerCodeGraphHandlers(
   worker: CodeGraphBuildQueueWorker,
 ): WorkerCodeGraphHandlers {

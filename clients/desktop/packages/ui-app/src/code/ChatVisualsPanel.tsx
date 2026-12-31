@@ -16,7 +16,6 @@ import {
 import { ChatVisualBlock } from './ChatVisualBlock';
 
 export interface ChatVisualsPanelProps {
-  /** The key the chat publishes its visuals under. */
   sourceKey: string;
 }
 
@@ -25,7 +24,6 @@ function ChatVisualsPanelItem({
   revealRequest,
 }: {
   owner: ChatVisualOwner;
-  /** Set while this visual is the one to scroll to; changes on a repeat. */
   revealRequest: number | null;
 }): JSX.Element {
   const [item, setItem] = useState<HTMLLIElement | null>(null);
@@ -55,11 +53,6 @@ function PanelMessage({ children }: { children: string }): JSX.Element {
   );
 }
 
-/**
- * Every visual of one chat in a single scroll, in transcript order. The chat
- * publishes its visuals and their reader; this panel only lays them out, so it
- * is the same component on every host.
- */
 export function ChatVisualsPanel({
   sourceKey,
 }: ChatVisualsPanelProps): JSX.Element {
@@ -79,8 +72,6 @@ export function ChatVisualsPanel({
           Visuals an agent shows in this chat appear here
         </PanelMessage>
       ) : (
-        // The chat's own host object, so a document the chat already read is
-        // not read again. A panel entry has nothing to expand to.
         <ChatVisualHostProvider value={source.host}>
           <ol className="flex flex-col gap-8 px-5 py-4">
             {source.owners.map((owner) => (

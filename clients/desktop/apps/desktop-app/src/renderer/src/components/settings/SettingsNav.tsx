@@ -11,10 +11,6 @@ import {
   isOllamaSupportedOnPlatform,
   isVoiceDictationPlatform,
 } from '@canopy/desktop-shared/platform-capabilities';
-// Canonical declaration of `SettingsSection` lives in `@canopy/desktop-shared`
-// so the App Advisor action union (which targets settings sections) and the
-// settings UI share a single source of truth. The renderer re-exports the
-// alias from this module for backwards-compatible imports.
 import type { SettingsSection as SharedSettingsSection } from '@canopy/desktop-shared/types';
 import {
   AppAdvisorIcon,
@@ -31,6 +27,7 @@ import {
   CodexIcon,
   InfoIcon,
   ExperimentIcon,
+  JiraIcon,
   LinearIcon,
   FileIcon,
   Globe,
@@ -73,6 +70,7 @@ import { useSettingsSearchFacts } from './catalog/use-search-facts';
 import { isShortcutEvent } from '@canopy/ui-app/find';
 import { formatShortcut } from '@/lib/keyboardShortcuts';
 import { localPlatform } from '@/lib/local-platform';
+import { useJiraEnabled } from '@/hooks/useIssueTrackerOffers';
 
 export type SettingsSection = SharedSettingsSection;
 
@@ -81,55 +79,30 @@ interface SettingsNavProps {
   onNavigate: (section: SettingsSection) => void;
   onClose: () => void;
   claudeSettingsAvailable?: boolean;
-  /** Remote access is available in this window (flag on, local window). */
   remoteAccessEnabled?: boolean;
   width?: number;
   onResize?: (widthPx: number) => void;
-  /**
-   * Hosted account and organization settings are available (CAN-4386). The
-   * host draws the scope picker and, for your own account, calls back with a
-   * way to draw each hosted page's row, so account pages sit in the same
-   * groups as the local tabs. Absent, the rail draws only local rows. It
-   * also gets the search field's query: an organization's rows are the
-   * host's, so the host searches them.
-   */
   renderHostedRail?: (
     renderPersonalRail: PersonalRailRenderer,
     search: HostedRailSearch,
   ) => ReactNode;
-  /**
-   * Whether a local section is the destination. While a hosted page shows,
-   * no local row is selected, so exactly one row is selected in the rail.
-   */
   localSelected?: boolean;
 }
 
-/**
- * Draws one hosted page's rail row with this rail's label and icon, or
- * nothing while the account's settings do not offer that page.
- */
 export type HostedRailRowRenderer = (
   page: RailHostedPage,
   label: string,
   icon: RailHostedIcon,
 ) => ReactNode;
 
-/** What the rail's search field holds, for the rows the host draws. */
 export interface HostedRailSearch {
   readonly query: string;
 }
 
-/** A row the host draws below the rail, for the rail's search to find. */
 export interface HostedSearchTab extends SettingsSearchTab {
-  /** Opens the tab, bringing the control with this test id into view. */
   readonly open: (scrollTo?: string) => void;
 }
 
-/**
- * Draws the rail's groups for your own account, given its hosted rows, the
- * host's organization rows for a search to list, and the organization
- * section to place above You.
- */
 export type PersonalRailRenderer = (
   hostedRow: HostedRailRowRenderer,
   hostedSearchTabs?: readonly HostedSearchTab[],
@@ -151,9 +124,6 @@ const ALL_NAV_ITEMS: NavItem[] = [
   {
     key: 'account',
     label: 'Providers',
-    // Blocks, not the person the Account page uses. The robot read too
-    // small beside the other rows' icons: its body fills half of its box
-    // (Daniil, 2026-11-27).
     icon: <ProvidersIcon size="sm" />,
   },
   {
@@ -164,8 +134,6 @@ const ALL_NAV_ITEMS: NavItem[] = [
   {
     key: 'remote-access',
     label: REMOTE_CONTROL_LABEL,
-    // The computer glyph of the sidebar machine picker, so both surfaces
-    // read as one feature.
     icon: <MacbookIcon size="sm" />,
   },
   {
@@ -176,8 +144,6 @@ const ALL_NAV_ITEMS: NavItem[] = [
   {
     key: 'code-graph',
     label: 'Code Graph',
-    // Same glyph as the code graph tool blocks in chat, so the settings page
-    // reads as part of that family.
     icon: <GraphIcon size="sm" />,
   },
   {
@@ -191,8 +157,6 @@ const ALL_NAV_ITEMS: NavItem[] = [
     icon: <CommandIcon size="sm" />,
   },
   {
-    // Read aloud, its voices and Dictation (CAN-8467), while voice
-    // features are on.
     key: 'voice',
     label: 'Voice',
     icon: <SpeakerIcon size="sm" />,
@@ -295,8 +259,12 @@ const ALL_NAV_ITEMS: NavItem[] = [
   {
     key: 'linear',
     label: 'Linear',
-    // A logo has no size tiers: the 16px rail glyph size.
     icon: <LinearIcon size={16} />,
+  },
+  {
+    key: 'jira',
+    label: 'Jira',
+    icon: <JiraIcon size={16} />,
   },
   {
     key: 'applications',
@@ -345,6 +313,7 @@ const NAV_GROUPS: readonly NavGroup[] = [
     keys: [
       'git',
       'linear',
+      'jira',
       'files',
       'browser',
       'terminal',
@@ -364,15 +333,6 @@ const NAV_GROUPS: readonly NavGroup[] = [
   },
 ];
 
-/**
- * The local groups when hosted account settings are available. The app
- * group, labeled "App" (Daniil, 2026-11-26), leads the rail; the hosted
- * Account and Organizations groups sit between it and Agents. The cloud
- * account moved to hosted Account, GitHub to hosted Git and Linear to its
- * own tab, so `account` keeps only the LLM providers and joins Agents as
- * "Providers". `notifications` is omitted on purpose: hosted Notifications
- * carries its rows, and the overlay aliases requests for it.
- */
 const HOSTED_APP_NAV_GROUP: NavGroup = {
   id: 'personal',
   label: 'App',
@@ -403,6 +363,7 @@ const HOSTED_TRAILING_NAV_GROUPS: readonly NavGroup[] = [
     keys: [
       'git',
       'linear',
+      'jira',
       'files',
       'browser',
       'terminal',
@@ -427,11 +388,9 @@ const HOSTED_NAV_GROUPS: readonly NavGroup[] = [
   ...HOSTED_TRAILING_NAV_GROUPS,
 ];
 
-/** Sections the hosted layout leaves out of the rail (reached by alias). */
 const HOSTED_NAV_OMITTED_SECTIONS: ReadonlySet<SettingsSection> =
   new Set<SettingsSection>(['notifications']);
 
-/** Row labels that differ in the hosted layout; key and icon stay. */
 const HOSTED_NAV_LABELS: Partial<Record<SettingsSection, string>> = {
   account: 'Providers',
 };
@@ -467,11 +426,6 @@ function getOrderedNavItems(): NavItem[] {
   });
 }
 
-/**
- * The hosted layout's items, in its order and with its labels. Every legacy
- * section must appear here unless it is deliberately omitted, so a new
- * section cannot silently drop out of the hosted rail.
- */
 function getHostedOrderedNavItems(): NavItem[] {
   const legacyItems = getOrderedNavItems();
   const hostedKeys = new Set<SettingsSection>(HOSTED_NAV_ITEM_ORDER);
@@ -497,19 +451,12 @@ function getHostedOrderedNavItems(): NavItem[] {
   });
 }
 
-/**
- * One row of the rail: a local tab (a `SettingsSection`) or a hosted account
- * page. A hosted row shows only while the account offers its page; without
- * hosted settings it falls back to the local tab that carries the same
- * rows, when one exists.
- */
 type RailEntry =
   | {
       readonly id: string;
       readonly kind: 'local';
       readonly section: SettingsSection;
       readonly label?: string;
-      /** Search lists rows flat, without their group: a fuller name there. */
       readonly searchLabel?: string;
     }
   | {
@@ -519,7 +466,6 @@ type RailEntry =
       readonly label: string;
       readonly icon: RailHostedIcon;
       readonly fallback?: SettingsSection;
-      /** Other words search finds the page by. */
       readonly keywords?: string;
     };
 
@@ -529,15 +475,6 @@ interface RailGroup {
   readonly entries: readonly RailEntry[];
 }
 
-/**
- * The rail: the organization the host draws, then groups by task: You,
- * Agents, Tools, App, and System last for the pages people rarely open.
- * Groups mix hosted and local rows: Connections (messaging apps and
- * webhooks, the account's own) sits under You, and Git, the hosted GitHub
- * account with this computer's Git settings, under Tools. Sections
- * left out of the rail stay addressable (deep links, App Advisor, the
- * palette) and their rows live on the tab `SETTINGS_SECTION_RAIL_TAB` names.
- */
 const RAIL_GROUPS: readonly RailGroup[] = [
   {
     id: 'account',
@@ -567,8 +504,6 @@ const RAIL_GROUPS: readonly RailGroup[] = [
         fallback: 'notifications',
       },
       {
-        // How people reach this computer from their other apps: messaging
-        // apps and webhooks. Your account's, so under You, not Tools.
         id: 'connections',
         kind: 'hosted',
         page: 'integrations',
@@ -577,9 +512,6 @@ const RAIL_GROUPS: readonly RailGroup[] = [
         icon: Link,
       },
       {
-        // Your own API keys and delegation limits for cloud chats, shown while
-        // the account offers either. This computer's Providers and delegation
-        // settings stay under Agents.
         id: 'cloud-chats',
         kind: 'hosted',
         page: 'cloud-chats',
@@ -592,10 +524,6 @@ const RAIL_GROUPS: readonly RailGroup[] = [
         id: 'billing',
         kind: 'hosted',
         page: 'billing',
-        // Drawn in the single-scope rail, and in the combined rail while
-        // Personal isn't known; otherwise the combined rail lists AI Credits
-        // under Personal, as organizations name their pools. It went by
-        // Billing, so search still finds it by that name.
         label: AI_CREDITS_LABEL,
         keywords: 'billing payment methods invoices',
         icon: CreditCard,
@@ -625,7 +553,6 @@ const RAIL_GROUPS: readonly RailGroup[] = [
         section: 'instructions',
         label: 'Personalization',
       },
-      // The organization's Memory sits under its picker, so no "Local" here.
       {
         id: 'memory',
         kind: 'local',
@@ -640,9 +567,6 @@ const RAIL_GROUPS: readonly RailGroup[] = [
     label: 'Tools',
     entries: [
       {
-        // The GitHub account (hosted) with this computer's Git settings
-        // under it; the local tab, with this computer's GitHub sign-in,
-        // where hosted settings aren't offered.
         id: 'git',
         kind: 'hosted',
         page: 'git',
@@ -652,6 +576,7 @@ const RAIL_GROUPS: readonly RailGroup[] = [
         fallback: 'git',
       },
       { id: 'linear', kind: 'local', section: 'linear' },
+      { id: 'jira', kind: 'local', section: 'jira' },
       { id: 'terminal', kind: 'local', section: 'terminal' },
       { id: 'files', kind: 'local', section: 'files' },
       { id: 'browser', kind: 'local', section: 'browser' },
@@ -690,22 +615,14 @@ const RAIL_GROUPS: readonly RailGroup[] = [
         label: 'Advanced',
       },
       { id: 'labs', kind: 'local', section: 'experiments' },
-      // The `legal` section is the About page: the version, updates and the
-      // legal notices. The key stays for deep links.
       { id: 'about', kind: 'local', section: 'legal' },
     ],
   },
 ];
 
-/**
- * The rail tab that holds a section left out of the rail, so the tab stays
- * selected while that section shows. A section alias answers first; this
- * table agrees with the aliases and covers a section that has none.
- */
 const SETTINGS_SECTION_RAIL_TAB: Partial<
   Record<SettingsSection, SettingsSection>
 > = {
-  // General is gone: a request for it shows Appearance.
   canopy: 'display',
   dictation: 'shortcuts',
   'account-proxy': 'account',
@@ -721,7 +638,6 @@ const SETTINGS_SECTION_RAIL_TAB: Partial<
   'plan-detection': 'files',
 };
 
-/** The rail tab selected while `section` shows. */
 // eslint-disable-next-line react-refresh/only-export-components
 export function settingsRailTab(section: SettingsSection): SettingsSection {
   return (
@@ -731,23 +647,12 @@ export function settingsRailTab(section: SettingsSection): SettingsSection {
   );
 }
 
-/** A rail tab as this window offers it: its row, and how to open it. */
 interface RailTab extends SettingsSearchTab {
-  /** `null` for a row the host draws itself. */
   readonly row: ReactNode;
-  /** Opens the tab, bringing the control with this test id into view. */
   readonly open: (scrollTo: string | undefined) => void;
-  /** A hosted account page's row, not a local tab. */
   readonly hosted?: boolean;
 }
 
-/**
- * The rail while a search is under way: the tabs this window offers and the
- * settings on them whose rows it renders. An entry on a tab the rail leaves
- * out is dropped with its tab; an entry on a tab that is here is offered
- * only when its own row is (`SettingsSearchFacts`). Mounted for the search
- * only: the facts read from main.
- */
 function SettingsSearchRail({
   tabs,
   query,
@@ -775,7 +680,6 @@ function SettingsSearchRail({
   );
 }
 
-/** One key cap, not two: a single-item list keeps `⌘K` together. */
 const SETTINGS_SEARCH_SHORTCUT = [formatShortcut('⌘K', 'Ctrl K')] as const;
 
 function isSettingsSearchShortcut(event: KeyboardEvent): boolean {
@@ -783,13 +687,11 @@ function isSettingsSearchShortcut(event: KeyboardEvent): boolean {
 }
 
 export interface VisibleNavItemsOptions {
-  /** Hosted account settings are available: use the hosted layout. */
   readonly hostedLayout?: boolean;
-  /** Voice features are on: the Voice tab shows (CAN-8467). */
   readonly voiceEnabled?: boolean;
+  readonly jiraEnabled?: boolean;
 }
 
-// Exported for platform-specific settings navigation tests.
 // eslint-disable-next-line react-refresh/only-export-components
 export function getVisibleNavItems(
   platform: NodeJS.Platform,
@@ -804,12 +706,10 @@ export function getVisibleNavItems(
   return orderedItems.filter((item) => {
     if (item.key === 'remote-access') return remoteAccessEnabled;
     if (item.key === 'voice') return options.voiceEnabled === true;
+    if (item.key === 'jira') return options.jiraEnabled === true;
     if (item.key === 'dictation') {
       return isVoiceDictationPlatform(platform);
     }
-    // Ollama visibility flows through the shared platform-support predicate so
-    // renderer, preload, and main agree. Visible on macOS and Windows; hidden
-    // on unsupported desktop platforms.
     if (item.key === 'ollama') {
       return isOllamaSupportedOnPlatform();
     }
@@ -832,12 +732,12 @@ export function SettingsNav({
   localSelected = true,
 }: SettingsNavProps): JSX.Element {
   const hostedLayout = renderHostedRail !== undefined;
-  // Its only platform gate is dictation, which runs on this computer.
+  const jiraEnabled = useJiraEnabled();
   const navItems = getVisibleNavItems(
     localPlatform(),
     claudeSettingsAvailable,
     remoteAccessEnabled,
-    { hostedLayout, voiceEnabled: true },
+    { hostedLayout, voiceEnabled: true, jiraEnabled },
   );
   const visibleNavItems = new Map(
     navItems.map((item) => [item.key, item] as const),
@@ -846,15 +746,7 @@ export function SettingsNav({
   const [query, setQuery] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
   const searching = query.trim() !== '';
-  // While Settings is open, ⌘K searches Settings rather than opening the
-  // command palette: the field shows the key, and Settings covers the app.
-  // Only while it is open: the rail stays mounted under a closed Settings,
-  // and there the key belongs to the command palette.
   const settingsOpen = useNavigationStore((state) => state.settingsOpen);
-  // A search belongs to one visit: the rail outlives a closed Settings, and
-  // the next open (a deep link to a section too) starts on the rail, not on
-  // the last visit's results. Reset while rendering, not in an effect, so
-  // no frame shows the old query.
   const [searchedWhileOpen, setSearchedWhileOpen] = useState(settingsOpen);
   if (searchedWhileOpen !== settingsOpen) {
     setSearchedWhileOpen(settingsOpen);
@@ -947,13 +839,11 @@ export function SettingsNav({
   ): ReactNode => {
     const tabsByGroup = resolveTabs(hostedRow);
     if (searching) {
-      const hostedTabs = hostedSearchTabs.map(
-        (tab): RailTab => ({
-          ...tab,
-          row: null,
-          open: (scrollTo) => tab.open(scrollTo),
-        }),
-      );
+      const hostedTabs = hostedSearchTabs.map((tab): RailTab => ({
+        ...tab,
+        row: null,
+        open: (scrollTo) => tab.open(scrollTo),
+      }));
       return (
         <SettingsSearchRail
           tabs={[...tabsByGroup.flat(), ...hostedTabs]}
@@ -1003,7 +893,6 @@ export function SettingsNav({
           ref={searchRef}
           aria-label="Search settings"
           placeholder="Search settings"
-          // The rail's own field: a row's height and text.
           size="rail"
           value={query}
           onValueChange={setQuery}

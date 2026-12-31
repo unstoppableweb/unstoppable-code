@@ -19,32 +19,12 @@ interface SidebarFooterBannerAction {
 interface SidebarFooterBannerProps {
   ariaLabel?: string;
   children: ReactNode;
-  /**
-   * `status` is the raised card every interactive prompt shares (update,
-   * sign-in repair, resume queue, clone progress): the card stays under the
-   * pointer and a `bg-subtle` wash darkens it, rather than each prompt
-   * choosing whether hover replaces the card.
-   */
   surface?: 'status' | 'development';
   onClick?: () => void;
   disabled?: boolean;
   testId: string;
-  /** Hover content; only a string also becomes a static banner's native title. */
   title?: ReactNode;
-  /**
-   * Optional secondary icon button rendered at the trailing edge. Only valid
-   * together with `onClick`; the banner then renders as a row of two sibling
-   * buttons so the markup stays valid (no nested buttons).
-   */
   trailingAction?: SidebarFooterBannerAction;
-  /**
-   * Lets a `status` banner turn in place into a taller card: while
-   * `expanded`, `content` replaces the banner row on the same surface, and
-   * the height eases between the two. One corner button serves both states:
-   * `trailingAction` while collapsed, `collapseAction` (which folds the card
-   * back) while open; its glyph turns from a close into a minus. Only valid
-   * together with `onClick` and `trailingAction`.
-   */
   expansion?: {
     expanded: boolean;
     content: ReactNode;
@@ -52,11 +32,6 @@ interface SidebarFooterBannerProps {
   };
 }
 
-/**
- * Shared compact surface for status banners anchored immediately above the
- * sidebar account divider. Static development context and interactive prompts
- * use the same geometry while supplying their own semantic colors/elevation.
- */
 export function SidebarFooterBanner({
   ariaLabel,
   children,
@@ -69,24 +44,15 @@ export function SidebarFooterBanner({
   expansion,
 }: SidebarFooterBannerProps): JSX.Element {
   const tallSidebar = useLabsExperimentEnabled('sidebar');
-  // An expandable banner is always the 32px one: its corner button (close,
-  // then minimize) needs room to sit 4px in from the top, side and bottom.
   const tall = tallSidebar || expansion !== undefined;
   if (onClick && trailingAction) {
     const row = (
       <SidebarFooterBannerSurface
         split
         tall={tall}
-        // An expandable banner draws its surface on the card around the row.
         surface={expansion ? undefined : surface}
         data-testid={`${testId}-row`}
       >
-        {/* `data-banner-primary` lets the consumer scope row-level hover
-            treatments to the primary action via `has-[...]` so hovering the
-            trailing icon button highlights only itself. */}
-        {/* HoverCard (not Tooltip): its wrapper carries no `shrink-0`,
-            so it can take over the primary button's `min-w-0 flex-1` slot and
-            the label keeps truncating. */}
         <HoverCard
           disabled={title === undefined}
           triggerWrapperClassName="h-full min-w-0 flex-1"
@@ -107,12 +73,6 @@ export function SidebarFooterBanner({
             {children}
           </ControlButton>
         </HoverCard>
-        {/* The 24px quiet icon button sits as far in from the banner's
-            trailing edge as from its top and bottom: 4px in the 32px banner
-            (-mr-1 against its pr-2), 2px in the 28px one (-mr-1.5), which
-            has no room for 4px. Its corners nest inside the banner's: row
-            radius minus the inset. An expandable banner keeps the slot empty:
-            its card draws one corner button over both states instead. */}
         {expansion ? (
           <span
             aria-hidden="true"
@@ -141,9 +101,6 @@ export function SidebarFooterBanner({
     if (!expansion) {
       return row;
     }
-    // The corner button sits where the banner's close was and stays there
-    // while the card opens: close when collapsed, minimize when open, its
-    // glyph turning from one into the other.
     const cornerAction = expansion.expanded
       ? expansion.collapseAction
       : trailingAction;
@@ -207,8 +164,6 @@ export function SidebarFooterBanner({
       surface={surface}
       title={typeof title === 'string' ? title : undefined}
       data-testid={testId}
-      // Non-interactive banners with an accessible label are live statuses
-      // (e.g. update download progress); unlabeled ones are decorative.
       role={ariaLabel ? 'status' : undefined}
       aria-label={ariaLabel}
     >
@@ -223,11 +178,6 @@ export type SidebarFooterBannerIconTone =
   | 'warning'
   | 'destructive';
 
-/**
- * The banner's 20px leading slot, 6px from the card edge, so every banner's
- * label starts on the same line. The glyph's ink carries the state; the label
- * stays `fg-primary`.
- */
 export function SidebarFooterBannerIconSlot({
   tone = 'secondary',
   children,

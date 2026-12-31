@@ -21,12 +21,6 @@ import {
   type WorkerGitServedSelection,
 } from './worker-git-selection';
 
-/**
- * Thrown by a host resolver that refuses a scope. `invalid` scopes name a
- * missing or malformed identifier; `unsupported` scopes name app-managed chat
- * containers the caller must resolve first. `hostCause` keeps the host's own
- * error for in-process projections.
- */
 export class WorkerGitScopeError extends Error {
   public readonly reason: 'invalid' | 'unsupported';
   public readonly hostCause: unknown;
@@ -47,19 +41,12 @@ export interface WorkerGitRepositoryReads {
   readBranchRefs: GitBranchListSources<unknown>['readBranchRefs'];
   readWorktreeList: GitBranchListSources<unknown>['readWorktreeList'];
   defaultBranchFacts: GitDefaultBranchFacts;
-  /** Older/unsupported hosts omit this advisory read. */
   readHeadUnborn?(): Promise<boolean | undefined>;
 }
 
-/**
- * Host port for `worker.git.branch.list`. The host maps the scope to a
- * repository from trusted records and supplies read-only Git reads for it;
- * repository handles and paths never leave the host.
- */
 export interface WorkerGitBranchListHost<
   Repository,
 > extends WorkerGitServedSelection {
-  /** `null` when a `reference` workspace has no source repository. */
   resolveRepository(
     params: WorkerGitBranchListParams,
     context: CanopyHandlerContext,
@@ -69,11 +56,6 @@ export interface WorkerGitBranchListHost<
     context: CanopyHandlerContext,
   ): WorkerGitRepositoryReads;
   now(): number;
-  /**
-   * CAN-9912: the one writer of what a remote-verified default earns
-   * (freshness record, local origin/HEAD repair). Prepared before the lookup,
-   * so the effect binds the identity observed then; `null` applies none.
-   */
   remoteDefaultEffect?(
     repository: Repository,
     context: CanopyHandlerContext,
@@ -155,7 +137,6 @@ export function createWorkerGitBranchListHandlers<Repository>(
           retry: { kind: 'never' },
         });
       const reads = host.reads(repository, context);
-      // Hints affect only read-only selection; host scope and grants still apply.
       const facts =
         params.defaultBranchHint === undefined
           ? reads.defaultBranchFacts
@@ -193,9 +174,7 @@ export function createWorkerGitBranchListHandlers<Repository>(
           : undefined,
       ]);
       const verified = listed.defaultBranch;
-      // Effects cannot be rolled back; once they begin, drain them before success.
       if (effect && verified.source === 'remote' && verified.defaultBranch) {
-        // Advisory worktree and HEAD reads can swallow their own abort.
         context.signal.throwIfAborted();
         await effect(verified.defaultBranch, now).catch(() => undefined);
       }

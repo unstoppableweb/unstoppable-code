@@ -7,9 +7,7 @@ import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { isCoworkChatTarget } from '@/lib/cowork';
 
 export interface ComposerWorkflowGates {
-  /** Schedule button, editable scheduled-send chip, and schedule shortcut. */
   readonly scheduledSends: boolean;
-  /** Plan mode without proposal review reads as "Read only". */
   readonly planModeReadOnly: boolean;
 }
 
@@ -17,15 +15,10 @@ function composerWorkflowTarget(
   projectId: string | undefined,
 ): ChatWorkflowTarget | undefined {
   if (projectId === undefined) return undefined;
-  // App Advisor composers send to Work Entry chats; the global slot has none.
   if (isBotProjectId(projectId)) return 'app-advisor-entry';
   return isCoworkChatTarget(projectId) ? 'cowork' : 'worktree';
 }
 
-/**
- * Account harnesses take the shared workflow decision. Other providers keep
- * their existing composer behavior, which predates the shared decision.
- */
 export function resolveComposerWorkflowGates(input: {
   readonly providerType: string | undefined;
   readonly interfaceMode: string;
@@ -39,8 +32,6 @@ export function resolveComposerWorkflowGates(input: {
     providerType === 'opencode';
   if (!accountHarness) {
     return {
-      // Scheduled sends run on the host's scheduler, which a scope without
-      // automations (a cloud chat) can't use.
       scheduledSends:
         interfaceMode !== 'claude-code' &&
         input.capabilities.automations === true,

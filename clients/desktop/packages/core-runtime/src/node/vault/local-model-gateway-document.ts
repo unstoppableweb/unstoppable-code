@@ -4,7 +4,6 @@ import {
   normalizeModelGatewayBaseUrl,
 } from '@canopy/protocol/canopy-server';
 import {
-  gatewayBaseUrlSchema,
   gatewayDisplayNameSchema,
   gatewayKindSchema,
   gatewayModelsSchema,
@@ -17,48 +16,54 @@ import {
 } from '@canopy/protocol/model-gateway/presets';
 import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 import {
+  accountUsesDeviceModelGateway,
   issueCredentialVersion,
   MODEL_GATEWAY_REJECTION_ERROR,
+  modelGatewayLeaseSelection,
   newestCredentialVersion,
+  type ModelGatewayOwnerFields,
+  type ModelGatewayRejectionIdentity,
 } from './model-gateway-document';
 
-/*
- * CAN-10597 (G-1): the `local-model-gateway` family's document, the device AI
- * gateway (signed out or guest), and its pure model, ported from Electron
- * main's `local-model-gateway-store.ts` unchanged in meaning: the config and
- * its kind, up to four keys keyed by endpoint, the migration conflict notices
- * and the kept-account choices. The vault holds the plaintext key (`apiKey`)
- * where main's file holds `encryptedApiKeyBase64`; the revision is computed
- * exactly as main computes it, so a revision read from either matches.
- */
-
-/** Owner recorded on a device key: there is no account behind it. */
 export const LOCAL_MODEL_GATEWAY_ACCOUNT_ID = 'device';
 
-/** Keep a few staged endpoints, so an abandoned connect cannot grow the file. */
+export function modelGatewayLeaseAdmits(
+  owner: ModelGatewayOwnerFields | null,
+  request: { readonly organizationId: string; readonly gatewayId?: string },
+  rejection: Pick<
+    ModelGatewayRejectionIdentity,
+    'accountId' | 'endpoint' | 'gatewayId'
+  >,
+): boolean {
+  if (rejection.accountId === LOCAL_MODEL_GATEWAY_ACCOUNT_ID)
+    return accountUsesDeviceModelGateway(owner);
+  const selected = modelGatewayLeaseSelection(owner, request);
+  if (selected === null) return false;
+  const gatewayId = (id: string | undefined | null): string | null =>
+    id === undefined || id === null ? null : (normalizeUuid(id) ?? id);
+  const sameGateway =
+    rejection.gatewayId === null
+      ? selected.slot.legacy
+      : gatewayId(rejection.gatewayId) === gatewayId(selected.slot.gatewayId);
+  return (
+    sameGateway &&
+    selected.slot.accountId === rejection.accountId &&
+    (selected.endpoint === null || selected.endpoint === rejection.endpoint)
+  );
+}
+
 const MAX_STORED_CREDENTIALS = 4;
 
 export interface LocalModelGatewayCredential {
   apiKey: string;
   baseUrlAtSave: string;
-  /**
-   * The key's credential version: after every version the device has held,
-   * cleared keys' included, so a late 401 names this key alone.
-   */
   updatedAt: string;
-  /**
-   * When it was saved (main's `updatedAt`): `now`, but after the keys the
-   * device holds, never the cleared ones a clock running ahead left in the
-   * version mark. What adoption compares (CAN-10670); absent on a key main
-   * saved, whose `updatedAt` is that time.
-   */
   savedAt?: string;
   lastValidatedAt?: string;
   validated?: boolean;
   lastError?: string;
 }
 
-/** Main's stored config fields; the kind is stored only when set. */
 interface StoredConfig {
   displayName: PersonalAiGatewayConfig['displayName'];
   baseUrl: PersonalAiGatewayConfig['baseUrl'];
@@ -108,35 +113,18 @@ function storedCredential(value: unknown): LocalModelGatewayCredential | null {
   };
 }
 
-/**
- * A device URL as stored (CAN-10670): normalized once, when it was written,
- * and never again. Each normalization strips one more trailing `/v1`, so
- * normalizing on read would move a URL typed with repeated `/v1` segments
- * off the endpoint its key was probed and filed at. Undefined when unusable.
- */
 function storedBaseUrl(value: unknown): string | null | undefined {
   if (value === null) return null;
   return typeof value === 'string' &&
-    value.length <= MODEL_GATEWAY_MAX_BASE_URL_LENGTH &&
-    normalizeModelGatewayBaseUrl(value) !== null
-    ? value
+    value.length <= MODEL_GATEWAY_MAX_BASE_URL_LENGTH
+    ? (normalizeModelGatewayBaseUrl(value) ?? undefined)
     : undefined;
 }
 
-/** Main's update-time URL rule: the shared schema's normalization. */
-function updatedBaseUrl(value: unknown): string | null | undefined {
-  if (value === null) return null;
-  const parsed = gatewayBaseUrlSchema.safeParse(value);
-  return parsed.success ? parsed.data : undefined;
+function credentialVersion(record: { readonly updatedAt: string }): number {
+  return Date.parse(record.updatedAt);
 }
 
-/**
- * Main's stored config schema, field by field with the shared gateway field
- * schemas; unknown fields are dropped as main's `z.object` drops them, and a
- * kind this build doesn't know (written by a newer one) reads as none. The
- * URL goes through `baseUrlOf`: main's normalization on an update, as stored
- * on a read.
- */
 function storedConfig(
   value: unknown,
   baseUrlOf: (value: unknown) => string | null | undefined,
@@ -183,16 +171,9 @@ export interface LocalModelGatewayDocument {
   version: 1;
   organizationId: string;
   config?: StoredConfig;
-  /** Keyed by the endpoint as normalized when the key was saved. */
   credentials: Record<string, LocalModelGatewayCredential>;
-  /** Device-config revision last reported per account (migration conflict). */
   conflictNotices: Record<string, string>;
-  /** Device-config revision per account whose own gateway the user kept. */
   keptAccountGateway: Record<string, string>;
-  /**
-   * The newest key version the device has held, kept across clears (main's
-   * file has none), so a late 401 never matches a key saved after a clear.
-   */
   lastCredentialVersion?: string;
 }
 
@@ -224,11 +205,6 @@ export function emptyLocalModelGatewayDocument(
   };
 }
 
-/**
- * The document, or null for anything else: whole or nothing. Unlike main's
- * lenient read, a config or key that doesn't parse refuses the whole
- * document, so a corrupt file (which main keeps aside) is never seeded.
- */
 export function parseLocalModelGatewayDocument(
   text: string,
 ): LocalModelGatewayDocument | null {
@@ -258,12 +234,19 @@ export function parseLocalModelGatewayDocument(
   if (value.credentials !== undefined && !isRecord(value.credentials))
     return null;
   const credentials: Record<string, LocalModelGatewayCredential> = {};
-  for (const [endpoint, record] of Object.entries(value.credentials ?? {})) {
+  for (const [stored, record] of Object.entries(value.credentials ?? {})) {
     const parsed = storedCredential(record);
-    if (!parsed || storedBaseUrl(endpoint) === undefined) return null;
-    credentials[endpoint] = parsed;
+    const endpoint = storedBaseUrl(stored);
+    if (!parsed || !endpoint) return null;
+    const held = credentials[endpoint];
+    if (held && credentialVersion(held) > credentialVersion(parsed)) continue;
+    credentials[endpoint] = {
+      ...parsed,
+      baseUrlAtSave:
+        normalizeModelGatewayBaseUrl(parsed.baseUrlAtSave) ??
+        parsed.baseUrlAtSave,
+    };
   }
-  // Derived on read, so the next write keeps the mark even if it clears.
   const lastCredentialVersion = newestCredentialVersion([
     typeof value.lastCredentialVersion === 'string'
       ? value.lastCredentialVersion
@@ -281,14 +264,6 @@ export function parseLocalModelGatewayDocument(
   };
 }
 
-/**
- * Main's file as the record to seed (CAN-10670), or null when the record
- * would not parse: each URL normalized once, as main's read sees it after a
- * restart, and never again once seeded. Where two of main's endpoints
- * normalize to one, only the newer key is kept, by its version (main's read
- * keeps the later in the file; that one again on a tie or an unparsed
- * version), so a record never mixes two keys' fields.
- */
 export function decodeLocalModelGatewaySeed(text: string): string | null {
   let value: unknown;
   try {
@@ -297,8 +272,7 @@ export function decodeLocalModelGatewaySeed(text: string): string | null {
     return null;
   }
   if (!isRecord(value)) return null;
-  // A URL that doesn't normalize is kept, so the parse refuses it.
-  const once = (url: unknown): unknown =>
+  const canonical = (url: unknown): unknown =>
     typeof url === 'string' ? (normalizeModelGatewayBaseUrl(url) ?? url) : url;
   const version = (entry: unknown): number =>
     isRecord(entry) && typeof entry.updatedAt === 'string'
@@ -306,10 +280,11 @@ export function decodeLocalModelGatewaySeed(text: string): string | null {
       : Number.NaN;
   const seeded: Record<string, unknown> = { ...value };
   if (isRecord(value.config))
-    seeded.config = { ...value.config, baseUrl: once(value.config.baseUrl) };
+    seeded.config = {
+      ...value.config,
+      baseUrl: canonical(value.config.baseUrl),
+    };
   if (isRecord(value.credentials)) {
-    // A Map, so an endpoint named `__proto__` stays an entry the parse
-    // refuses instead of an assignment that drops it.
     const credentials = new Map<string, unknown>();
     for (const [endpoint, record] of Object.entries(value.credentials)) {
       const key = normalizeModelGatewayBaseUrl(endpoint) ?? endpoint;
@@ -317,7 +292,7 @@ export function decodeLocalModelGatewaySeed(text: string): string | null {
       credentials.set(
         key,
         isRecord(record)
-          ? { ...record, baseUrlAtSave: once(record.baseUrlAtSave) }
+          ? { ...record, baseUrlAtSave: canonical(record.baseUrlAtSave) }
           : record,
       );
     }
@@ -340,14 +315,12 @@ function revisionOf(config: StoredConfig): string {
   return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 }
 
-/** The device config's revision, or `absent` before the first save. */
 export function localModelGatewayRevision(
   document: LocalModelGatewayDocument,
 ): string {
   return document.config ? revisionOf(document.config) : 'absent';
 }
 
-/** The config as the strict shared shape; its kind travels beside it. */
 export function projectLocalModelGatewayConfig(
   document: LocalModelGatewayDocument,
 ): PersonalAiGatewayConfig | null {
@@ -371,10 +344,6 @@ export function localModelGatewayKind(
   return document.config?.kind ?? null;
 }
 
-/**
- * Hosts of the configured URL and of every endpoint holding a key, for the
- * local-only egress guard (docs/local-only-build.md).
- */
 export function localModelGatewayHosts(
   document: LocalModelGatewayDocument,
 ): string[] {
@@ -386,9 +355,7 @@ export function localModelGatewayHosts(
     if (!value) continue;
     try {
       hosts.push(new URL(value).hostname);
-    } catch {
-      // Not a URL; nothing to allow.
-    }
+    } catch {}
   }
   return hosts;
 }
@@ -396,22 +363,11 @@ export function localModelGatewayHosts(
 function nextConfig(
   current: StoredConfig | undefined,
   patch: GatewayPatch,
-  /** The patch's URL names a stored endpoint, as stored. */
-  storedPatchUrl: boolean,
 ): StoredConfig {
   const baseUrl =
     patch.baseUrl === undefined ? (current?.baseUrl ?? null) : patch.baseUrl;
-  // Only a new URL this update writes is normalized, once more as main's
-  // stored schema does; a kept or stored URL stays as stored, on its key's
-  // endpoint.
-  const storedUrl =
-    patch.baseUrl === undefined || storedPatchUrl
-      ? baseUrl
-      : updatedBaseUrl(patch.baseUrl);
-  // Main's preset rule, with the URL compared as stored: a patch URL that
-  // lands on the configured URL keeps the preset, as an unchanged URL does.
   const kind = nextAiGatewayKind(
-    storedUrl === (current?.baseUrl ?? null)
+    baseUrl === (current?.baseUrl ?? null)
       ? { ...(patch.kind !== undefined && { kind: patch.kind }) }
       : patch,
     current?.baseUrl ?? null,
@@ -424,7 +380,7 @@ function nextConfig(
         patch.displayName === undefined
           ? (current?.displayName ?? null)
           : patch.displayName,
-      baseUrl: storedUrl,
+      baseUrl,
       ...(kind ? { kind } : {}),
       models: patch.models ?? current?.models ?? [],
       enabled: patch.enabled ?? current?.enabled ?? false,
@@ -436,17 +392,11 @@ function nextConfig(
     storedBaseUrl,
   );
   if (!next) throw new LocalModelGatewayError('invalid');
-  // Same rule as the hosted gateway: an enabled gateway needs a URL and models.
   if (next.enabled && (next.baseUrl === null || next.models.length === 0))
     throw new LocalModelGatewayError('invalid');
   return next;
 }
 
-/**
- * Apply a gateway-only patch with the contract of
- * `account.settings.ai-gateway.update` (main's `updateLocalModelGateway`).
- * Clearing `baseUrl` removes the gateway and deletes its keys.
- */
 export function applyLocalModelGatewayUpdate(
   document: LocalModelGatewayDocument,
   raw: unknown,
@@ -460,17 +410,7 @@ export function applyLocalModelGatewayUpdate(
   if (localModelGatewayRevision(document) !== input.data.expectedRevision)
     throw new LocalModelGatewayError('stale_revision');
   const previousEndpoint = document.config?.baseUrl ?? null;
-  // The schema normalized the URL once; one that names a stored endpoint
-  // as sent (what a read returns) is that endpoint, as stored.
-  const sent = isRecord(raw) ? raw.baseUrl : undefined;
-  const stored =
-    typeof sent === 'string' &&
-    isStoredLocalModelGatewayEndpoint(document, sent);
-  const config = nextConfig(
-    document.config,
-    stored ? { ...input.data, baseUrl: sent } : input.data,
-    stored,
-  );
+  const config = nextConfig(document.config, input.data);
   document.config = config;
   const endpoint = config.baseUrl;
   if (endpoint === null) {
@@ -484,11 +424,6 @@ export function applyLocalModelGatewayUpdate(
   return projected;
 }
 
-/**
- * Remove the device gateway and its keys after it moved to an account (main's
- * `clearLocalModelGateway`), keeping the version high-water mark. False when
- * the config changed from `expectedRevision` meanwhile.
- */
 export function applyLocalModelGatewayClear(
   document: LocalModelGatewayDocument,
   expectedRevision: string,
@@ -502,19 +437,11 @@ export function applyLocalModelGatewayClear(
   return true;
 }
 
-/**
- * The device clear after an adoption (CAN-10670): main's clear, fenced by the
- * config revision, but only `copied` (the key the account's copy came from)
- * and keys saved no later than it go. A key saved after it, for any endpoint,
- * or whose order against it is unknown, stays: the config revision doesn't
- * move when a key is staged, so it can't tell whether the caller saw one.
- */
 export function applyLocalModelGatewayAdoptionClear(
   document: LocalModelGatewayDocument,
   expectedRevision: string,
   copied: LocalModelGatewayCredential,
 ): boolean {
-  // Device versions only grow, whatever the clock did.
   const copiedVersion = Date.parse(copied.updatedAt);
   const kept = Object.fromEntries(
     Object.entries(document.credentials).filter(
@@ -527,55 +454,13 @@ export function applyLocalModelGatewayAdoptionClear(
   return true;
 }
 
-/**
- * Whether a caller's URL names a stored device endpoint (the config's URL or
- * a key's endpoint) exactly as stored, as reads return it byte for byte.
- */
-export function isStoredLocalModelGatewayEndpoint(
-  document: LocalModelGatewayDocument,
-  url: string,
-): boolean {
-  return (
-    url === document.config?.baseUrl ||
-    Object.keys(document.credentials).includes(url)
-  );
-}
-
-/**
- * The device endpoint a caller's URL names (CAN-10670): a stored one exactly
- * as stored, else the URL normalized once. Normalizing a stored URL again
- * would strip another trailing `/v1` and name a different endpoint. Null when
- * the URL doesn't normalize.
- */
-export function localModelGatewayEndpoint(
-  document: LocalModelGatewayDocument,
-  url: string,
-): string | null {
-  return isStoredLocalModelGatewayEndpoint(document, url)
-    ? url
-    : normalizeModelGatewayBaseUrl(url);
-}
-
-/**
- * What a device save's probe relied on (CAN-10670), one snapshot that both
- * of its outcomes are checked against: the endpoint it probed, where the key
- * is filed; the config's URL then (null config: none); the config's preset at
- * that endpoint (null: none, so the probe auto-detected), absent when the
- * caller named its own; and the keys the device held.
- */
 export interface LocalModelGatewayBinding {
   readonly endpoint: string;
   readonly config: { readonly baseUrl: string | null } | null;
   readonly preset?: AiGatewayKind | null;
-  /**
-   * The device keys' endpoints and versions. Versions are never reissued,
-   * so every write that removes or replaces a key changes it; an update to
-   * the name, models or `enabled` doesn't.
-   */
   readonly credentialGeneration: string;
 }
 
-/** The binding a probe of `endpoint` relies on in `document` now. */
 export function localModelGatewayBinding(
   document: LocalModelGatewayDocument,
   endpoint: string,
@@ -584,8 +469,6 @@ export function localModelGatewayBinding(
   return {
     endpoint,
     config: config ? { baseUrl: config.baseUrl } : null,
-    // A switched-off gateway's preset counts too: the probe auto-detected
-    // past it, and the commit would file the key under it.
     preset: config?.baseUrl === endpoint ? (config.kind ?? null) : null,
     credentialGeneration: JSON.stringify(
       Object.entries(document.credentials)
@@ -595,12 +478,6 @@ export function localModelGatewayBinding(
   };
 }
 
-/**
- * Whether a probe's verdict still holds (CAN-10670), for either outcome:
- * `current` (the binding now) probes the same endpoint and nothing the probe
- * relied on changed. A change to the name, models or `enabled` moves no key,
- * so it never refuses the save.
- */
 export function localModelGatewayBindingMatches(
   current: LocalModelGatewayBinding,
   probed: LocalModelGatewayBinding,
@@ -616,13 +493,12 @@ export function localModelGatewayBindingMatches(
   );
 }
 
-/** {@link localModelGatewayBindingMatches} for a commit that files at `url`. */
 export function localModelGatewayBindingHolds(
   document: LocalModelGatewayDocument,
   binding: LocalModelGatewayBinding,
   url: string,
 ): boolean {
-  const endpoint = localModelGatewayEndpoint(document, url);
+  const endpoint = normalizeModelGatewayBaseUrl(url);
   return (
     endpoint !== null &&
     localModelGatewayBindingMatches(
@@ -632,10 +508,6 @@ export function localModelGatewayBindingHolds(
   );
 }
 
-/**
- * The key for `endpoint` (from {@link localModelGatewayEndpoint}), else for
- * the configured URL as stored.
- */
 export function localModelGatewayCredentialFor(
   document: LocalModelGatewayDocument,
   endpoint: string | null = document.config?.baseUrl ?? null,
@@ -648,13 +520,6 @@ export function localModelGatewayCredentialFor(
   return record ? { endpoint, record } : null;
 }
 
-/**
- * Store a key for an endpoint (main's `saveLocalModelGatewayCredential`); a
- * different endpoint than the config's is staged beside it. An empty key
- * deletes every device key. A URL that names a stored endpoint is that
- * endpoint; any other is normalized here, once, as main's store does, and
- * every later read takes it as stored.
- */
 export function applyLocalModelGatewaySave(
   document: LocalModelGatewayDocument,
   input: {
@@ -671,7 +536,7 @@ export function applyLocalModelGatewaySave(
     document.credentials = {};
     return 'cleared';
   }
-  const endpoint = localModelGatewayEndpoint(document, input.baseUrlAtSave);
+  const endpoint = normalizeModelGatewayBaseUrl(input.baseUrlAtSave);
   if (!endpoint) throw new LocalModelGatewayError('invalid');
   const held = Object.values(document.credentials);
   const updatedAt = issueCredentialVersion(
@@ -707,10 +572,6 @@ export function applyLocalModelGatewaySave(
   return 'saved';
 }
 
-/**
- * Record a 401 against the device key of this exact endpoint and version; a
- * key saved since is never touched. True when one was marked.
- */
 export function applyLocalModelGatewayRejection(
   document: LocalModelGatewayDocument,
   identity: { readonly endpoint: string; readonly credentialVersion: string },

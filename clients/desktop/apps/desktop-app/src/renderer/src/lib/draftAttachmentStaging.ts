@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// Chat draft attachment staging (CAN-9371)
-// ---------------------------------------------------------------------------
-//
-// A new message in a local Cowork project keeps its pasted, dropped and
-// browsed files in private app data (`chat-draft-attachments/`) until Send.
-// Removing a tile discards its private copy, so the project collection and
-// Activity only ever see what was submitted. At submit each staged tile is
-// published into the project one file at a time, immediately before
-// dispatch; a send refused before dispatch rolls back the copies it made.
-//
-// This module owns the renderer-side registry: which absolute paths this
-// renderer staged, for which project/chat and draft generation, and whether a
-// submission has reserved them. Ownership is the exact returned path, never a
-// basename or a path prefix. A reload loses the registry; main keeps leftovers
-// private until a later exclusive purge.
-
 import {
   STANDALONE_CHAT_PROJECT_ID,
   type AttachmentMeta,
@@ -54,7 +37,6 @@ interface StagedEntry {
 }
 
 const registry = new Map<string, StagedEntry>();
-/** Paths this renderer discarded; a reopened tab's stale tile is stripped. */
 const discardedPaths = new Set<string>();
 const generations = new Map<string, number>();
 const trackedTargets = new Map<string, DraftAttachmentChatTarget>();
@@ -74,12 +56,6 @@ function sameChat(
   return a.projectId === b.projectId && a.chatId === b.chatId;
 }
 
-/**
- * Whether a composer's paste, drop and Browse stage into private app data.
- * Only a new message in a registered or organization-default local Cowork
- * project whose chat ID round-trips as a draft scope qualifies; every other
- * surface keeps its existing import path.
- */
 export function isDraftAttachmentStagingTarget(
   target: DraftAttachmentChatTarget | null | undefined,
   composer: { terminalMode: boolean; editing: boolean },
@@ -100,7 +76,6 @@ export function isDraftAttachmentStagingTarget(
     !isRegisteredCoworkWorkspaceId(projectId)
   )
     return false;
-  // Main applies the same scope rules to the workspace ID itself.
   if (encodeChatDraftAttachmentScope(projectId) === null) return false;
   const scope = encodeChatDraftAttachmentScope(chatId);
   if (scope === null || parseChatDraftAttachmentScope(scope) !== chatId)
@@ -108,13 +83,17 @@ export function isDraftAttachmentStagingTarget(
   return !isRemoteWindow();
 }
 
-/**
- * Whether this renderer staged the file at this exact path into a Cowork
- * draft's private app data. Such a file sits outside every workspace's file
- * roots, so only the preview reader can read it.
- */
 export function isStagedDraftAttachment(absolutePath: string): boolean {
   return registry.has(absolutePath);
+}
+
+export function hasSendingDraftAttachments(target: {
+  projectId: string;
+  chatId: string;
+}): boolean {
+  return [...registry.values()].some(
+    (entry) => entry.reserved && sameChat(entry.target, target),
+  );
 }
 
 function reportDiscardFailure(error: unknown): void {
@@ -163,11 +142,6 @@ export function captureDraftAttachmentTarget(
   return () => generationOf(captured) === generation && isCurrent?.() !== false;
 }
 
-/**
- * Stage files for a new message. Returns the private tiles to add, or `[]`
- * when the chooser was canceled, the composer moved on, or the draft retired
- * while the import ran (that call's own files are discarded then).
- */
 export async function stageDraftAttachments(
   target: DraftAttachmentChatTarget,
   filePaths: string[],
@@ -204,10 +178,6 @@ export async function stageDraftAttachments(
   return result.attachments;
 }
 
-/**
- * Add staged tiles to their chat's composer. Unlike an ordinary import, this
- * refreshes neither Activity nor the file index: nothing reached the project.
- */
 export function addStagedDraftAttachments(
   target: DraftAttachmentChatTarget,
   attachments: AttachmentMeta[],
@@ -224,10 +194,6 @@ export function addStagedDraftAttachments(
   }
 }
 
-/**
- * Explicit tile Remove: discard the private copy of a registered, unreserved
- * staged file. Ordinary tiles are never touched on disk.
- */
 export function discardRemovedDraftAttachment(absolutePath: string): void {
   const entry = registry.get(absolutePath);
   if (!entry || entry.reserved) return;
@@ -235,11 +201,6 @@ export function discardRemovedDraftAttachment(absolutePath: string): void {
   discardByName(entry.target, [entry.filename]);
 }
 
-/**
- * Retire a stored draft (tab closed, archived or deleted): later imports for
- * the old generation clean up after themselves and unreserved staged files
- * are discarded by name. Reserved files finish their submission.
- */
 export function retireDraftAttachments(target: {
   projectId: string;
   chatId: string;
@@ -264,9 +225,9 @@ export function retireDraftAttachmentsForTab(tabId: string): void {
     if (target.chatId !== tabId) continue;
     const tab = useChatStore
       .getState()
-      .worktreeChats[
-        `${target.projectId}/${target.worktreeId}`
-      ]?.tabs.find((candidate) => candidate.id === tabId);
+      .worktreeChats[`${target.projectId}/${target.worktreeId}`]?.tabs.find(
+        (candidate) => candidate.id === tabId,
+      );
     retireDraftAttachments(target);
     for (const tile of tab?.pendingAttachments ?? []) {
       if (discardedPaths.has(tile.absolutePath))
@@ -277,8 +238,6 @@ export function retireDraftAttachmentsForTab(tabId: string): void {
   }
 }
 
-// Close, archive and delete all drop the tab from its worktree chat. A tab
-// that reappears with a tile this renderer already discarded loses the tile.
 let retirementWatchInstalled = false;
 function ensureRetirementWatch(): void {
   if (retirementWatchInstalled) return;
@@ -328,11 +287,6 @@ function ensureRetirementWatch(): void {
   });
 }
 
-// ---------------------------------------------------------------------------
-// Submission settlement
-// ---------------------------------------------------------------------------
-
-/** Promotion stopped; nothing was dispatched. */
 export class DraftAttachmentPromotionError extends Error {
   readonly reason: unknown;
 
@@ -349,7 +303,6 @@ export class DraftAttachmentPromotionError extends Error {
 
 interface Member {
   readonly tile: AttachmentMeta;
-  /** Present for a staged member. */
   readonly staged?: StagedEntry;
   promoted?: AttachmentMeta;
   receipt?: PromotedAttachmentReceipt;
@@ -357,28 +310,19 @@ interface Member {
 
 type SettlementState = 'reserved' | 'settling' | 'settled';
 
-/**
- * One submission's reserved tiles. Settles exactly once: accepted, refused
- * before dispatch (copies rolled back), or ambiguous (copies kept).
- */
 export interface DraftAttachmentSubmission {
-  /** The ordered list to send; staged members become project copies. */
   promote(): Promise<AttachmentMeta[]>;
   isCurrentDraft(): boolean;
-  /** Dispatch accepted (or queued): keep copies, discard staged originals. */
   settleAccepted(): boolean;
-  /** Dispatch may have reached main: keep copies, discard staged originals. */
+  settleOwnerChanged(dispatchInvoked: boolean): void;
   settleAmbiguous(): AttachmentMeta[] | null;
-  /**
-   * Refused before dispatch: roll back this attempt's copies and return the
-   * tiles to restore, in order, or `null` when the draft retired meanwhile.
-   */
   settlePreDispatchFailure(): Promise<AttachmentMeta[] | null>;
 }
 
 export function reserveDraftAttachmentSubmission(
   target: DraftAttachmentChatTarget | undefined,
   tiles: readonly AttachmentMeta[],
+  ownsSubmission: () => boolean = () => true,
 ): DraftAttachmentSubmission | null | false {
   if (
     tiles.some((tile) => {
@@ -445,7 +389,30 @@ export function reserveDraftAttachmentSubmission(
   const unreserve = (member: Member): void => {
     if (member.staged) member.staged.reserved = false;
   };
-  const isCurrentDraft = (): boolean => generationOf(captured) === generation;
+  const isCurrentDraft = (): boolean =>
+    ownsSubmission() && generationOf(captured) === generation;
+  const promotionReceipts = (): PromotedAttachmentReceipt[] =>
+    members.flatMap((member) => (member.receipt ? [member.receipt] : []));
+  const rollback = async (
+    receipts: PromotedAttachmentReceipt[],
+  ): Promise<Set<string>> => {
+    const removed = new Set<string>();
+    if (receipts.length > 0) {
+      try {
+        const result =
+          await window.api.workspaceItems.rollbackPromotedAttachments({
+            projectId: captured.projectId,
+            receipts,
+          });
+        for (const name of result.removed) removed.add(name);
+      } catch (error) {
+        reportClientAppError(error, {
+          source: 'chat_input.draft_attachment_rollback',
+        });
+      }
+    }
+    return removed;
+  };
   const sendable = (member: Member): AttachmentMeta =>
     member.promoted ?? member.tile;
 
@@ -475,6 +442,10 @@ export function reserveDraftAttachmentSubmission(
           sizeBytes: copied.sizeBytes,
           createdAt: copied.createdAt,
         };
+        if (!ownsSubmission()) {
+          void rollback([member.receipt]);
+          throw new Error('Chat draft retired');
+        }
         member.promoted = {
           filename: copied.filename,
           absolutePath: copied.absolutePath,
@@ -489,6 +460,13 @@ export function reserveDraftAttachmentSubmission(
     },
 
     isCurrentDraft,
+
+    settleOwnerChanged(dispatchInvoked): void {
+      if (!claim()) return;
+      if (!dispatchInvoked) void rollback(promotionReceipts());
+      discardOriginals(members);
+      state = 'settled';
+    },
 
     settleAccepted(): boolean {
       if (!claim()) return false;
@@ -510,30 +488,13 @@ export function reserveDraftAttachmentSubmission(
 
     async settlePreDispatchFailure(): Promise<AttachmentMeta[] | null> {
       if (!claim()) return null;
-      const receipts = members.flatMap((member) =>
-        member.receipt ? [member.receipt] : [],
-      );
-      const removed = new Set<string>();
-      if (receipts.length > 0) {
-        try {
-          const result =
-            await window.api.workspaceItems.rollbackPromotedAttachments({
-              projectId: captured.projectId,
-              receipts,
-            });
-          for (const name of result.removed) removed.add(name);
-        } catch (error) {
-          // A lost response confirms neither deletion nor retention.
-          reportClientAppError(error, {
-            source: 'chat_input.draft_attachment_rollback',
-          });
-        }
-      }
+      const receipts = promotionReceipts();
+      const removed = await rollback(receipts);
       const remaining = receipts.filter(
         (receipt) => !removed.has(receipt.filename),
       );
       const verified = new Set<string>();
-      if (remaining.length > 0) {
+      if (ownsSubmission() && remaining.length > 0) {
         reportClientAppError(
           new Error(
             `${remaining.length} published attachment(s) may remain after a refused send`,
@@ -558,7 +519,7 @@ export function reserveDraftAttachmentSubmission(
         Boolean(member.receipt && verified.has(member.receipt.filename));
       for (const member of members) unreserve(member);
       state = 'settled';
-      refreshProject();
+      if (ownsSubmission()) refreshProject();
       if (!isCurrentDraft()) {
         discardOriginals(members);
         return null;

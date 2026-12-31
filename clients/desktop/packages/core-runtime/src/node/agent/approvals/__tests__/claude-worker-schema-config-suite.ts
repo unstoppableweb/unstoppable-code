@@ -33,7 +33,6 @@ export function registerClaudeWorkerSchemaConfigSuite(): void {
       };
       expect(validateStructuredOutputReport(schema, tooLarge).ok).toBe(false);
 
-      // Unknown payload keys must never be echoed back in error strings.
       const extraKeyRes = validateStructuredOutputReport(schema, {
         body: 'ok',
         secretTokenHeader: '123',
@@ -109,8 +108,6 @@ export function registerClaudeWorkerSchemaConfigSuite(): void {
         expect(tightRes.error).toContain('work budget exceeded');
       }
 
-      // Isolate per-entry `required` budget: identical payload passes WITHOUT `required`
-      // at budget=140 and fails with budget exceeded WITH 20 `required` entries.
       const keys = Array.from({ length: 20 }, (_, i) => `k${i}`);
       const wideRow = Object.fromEntries(keys.map((k) => [k, 1]));
       const payload = { rows: [wideRow, wideRow] };
@@ -136,7 +133,6 @@ export function registerClaudeWorkerSchemaConfigSuite(): void {
         expect(reqExhausted.error).toContain('work budget exceeded');
       }
 
-      // Large string scan charges proportional budget before scanning.
       const bigStrSchema: Record<string, unknown> = {
         type: 'object',
         properties: { s: { type: 'string', minLength: 1 } },
@@ -151,7 +147,6 @@ export function registerClaudeWorkerSchemaConfigSuite(): void {
         expect(bigStrRes.error).toContain('work budget exceeded');
       }
 
-      // Unicode code-point counting: one emoji is 1 code point (not 2 UTF-16 units).
       const strSchema: Record<string, unknown> = {
         type: 'object',
         properties: { s: { type: 'string', minLength: 2, maxLength: 2 } },
@@ -208,7 +203,6 @@ export function registerClaudeWorkerSchemaConfigSuite(): void {
         homeDirOverride: '/isolated/home',
       });
 
-      // Blank daemon env var is treated as unset; unrelocated default HOME omits pin.
       expect(
         resolveClaudeWorkerConfigDir({
           platform: 'linux',
@@ -221,7 +215,6 @@ export function registerClaudeWorkerSchemaConfigSuite(): void {
         homeDirOverride: '/home/u',
       });
 
-      // Windows: case-insensitive env, valid UNC share, and HOME/USERPROFILE mismatch pins config dir.
       expect(
         resolveClaudeWorkerConfigDir({
           platform: 'win32',
@@ -249,8 +242,6 @@ export function registerClaudeWorkerSchemaConfigSuite(): void {
         homeDirOverride: 'C:\\Users\\Alice',
       });
 
-      // Refusals: blank explicit/workspace overrides, incomplete UNC, device namespaces,
-      // Windows USERPROFILE conflicts even when HOME is set, relative paths, and null.
       for (const bad of [
         { platform: 'linux' as const, explicitConfigDir: '   ' },
         {

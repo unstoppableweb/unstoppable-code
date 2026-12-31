@@ -25,29 +25,19 @@ import {
 } from '../../automations/calendar/calendarPreferences';
 
 export interface WorkflowsScheduleTabProps {
-  /** Automations in the selected context. */
   readonly activities: readonly ScheduledActivity[];
   readonly recentRuns: readonly ScheduledActivityRun[];
   readonly scope: AutomationScope;
   readonly describeAction: (action: AutomationAction) => string;
-  /** An upcoming chip: opens that automation for editing. */
   readonly onEdit: (activity: ScheduledActivity) => void;
-  /** A past or running chip: opens what that run did. */
   readonly onOpenRun: (run: ScheduledActivityRun) => void;
-  /** Where each schedule runs, by activity id, for the lanes' groups. */
   readonly runsInByActivityId?: ReadonlyMap<string, WorkflowLibraryRunsIn>;
-  /** Loads older runs; omitted when there is nothing older to load. */
   readonly loadEarlier?: {
     readonly onLoad: () => void;
     readonly loading: boolean;
   };
 }
 
-/**
- * Workflows → Schedule (CAN-3981): the calendar of scheduled automations and
- * their recorded runs as the whole tab. The Project filter narrows the
- * automations and their runs before they reach the calendar.
- */
 export function WorkflowsScheduleTab({
   activities,
   recentRuns,
@@ -77,8 +67,6 @@ export function WorkflowsScheduleTab({
   );
   const shownRuns = useMemo(() => {
     const ids = new Set(shownActivities.map((activity) => activity.id));
-    // A run whose automation was deleted has no project left to match, so it
-    // shows only while no project is picked.
     return project === null
       ? recentRuns
       : recentRuns.filter((run) => ids.has(run.activityId));

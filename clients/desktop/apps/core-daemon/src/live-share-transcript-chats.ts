@@ -12,18 +12,6 @@ import {
   type LiveShareHostScope,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * The owner's chat reads behind `core.liveShareTranscript.*` in core-daemon
- * (CAN-10120, CAN-10172): once the agent-host rows hand chat storage to the
- * daemon (CAN-6995), the shared entry's chats, transcript pages, chat events
- * and pending approvals are this daemon's own, so the transcript module runs
- * beside the live-share host that admits its viewers. Each read goes through
- * this daemon's dispatcher as the owner, for the admitted entry only; a
- * viewer's caller never reaches the chat host. Without a composed chat host
- * the reads fail typed and the transcript call fails with them.
- */
-
-/** The owner's own reads; never a viewer's caller. */
 export function liveShareTranscriptOwnerCaller(
   authorityId: string,
 ): CanopyCallerDescriptor {
@@ -36,11 +24,9 @@ export function liveShareTranscriptOwnerCaller(
   };
 }
 
-/** A walk over more pages than this ends; a share lists at most these. */
 const MAX_CHAT_LIST_PAGES = 20;
 
 export function createDaemonLiveShareChatSource(options: {
-  /** This daemon's dispatcher, once its graph exists. */
   readonly dispatcher: () => CanopyDispatcher;
   readonly authorityId: string;
 }): LiveShareChatSource {
@@ -53,8 +39,6 @@ export function createDaemonLiveShareChatSource(options: {
   });
   return {
     listChats: async (scope) => {
-      // Every page: a chat past the first page is still in the share.
-      // Bounded, and a cursor that repeats ends the walk.
       const chats: LiveShareChatSourceChat[] = [];
       const seen = new Set<string>();
       let cursor: string | undefined;
@@ -73,7 +57,7 @@ export function createDaemonLiveShareChatSource(options: {
         for (const item of result.items)
           chats.push({
             chatId: item.chatId,
-            title: item.title,
+            title: item.tabLabel ?? item.title,
             state: item.state,
             createdAt: item.createdAt,
           });
@@ -116,7 +100,6 @@ export function createDaemonLiveShareChatSource(options: {
               onEnd();
               return;
             }
-            // An item the contract refuses ends the viewer's stream.
             const item = itemSchema.safeParse(frame.item);
             if (item.success) onItem(item.data);
             else onEnd();

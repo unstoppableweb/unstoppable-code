@@ -46,7 +46,6 @@ export interface AuthoritativeConfiguredModel {
   readonly supportedThinkingLevels: readonly ThinkingLevel[];
 }
 
-/** Cursor discovery changes independently of the packaged/gateway catalog. */
 function authoritativeCursorModels(): readonly AuthoritativeConfiguredModel[] {
   const entries = getCursorModelEntries();
   if (!entries.some((entry) => entry.id === 'cursor-default'))
@@ -119,7 +118,6 @@ function authoritativeAntigravityModels(): readonly AuthoritativeConfiguredModel
     );
 }
 
-/** Canonical IDs only. Historical lookup must not reinterpret current aliases. */
 export function getAuthoritativeConfiguredModel(
   modelId: string,
 ): AuthoritativeConfiguredModel | undefined {
@@ -212,7 +210,6 @@ export function getAuthoritativeConfiguredModel(
   return models.get(modelId);
 }
 
-/** Current authoritative inventory, including disabled routes for actionable discovery. */
 export function listAuthoritativeConfiguredModels(): readonly AuthoritativeConfiguredModel[] {
   getAuthoritativeConfiguredModel('__inventory__');
   return authoritativeConfigAvailable
@@ -289,10 +286,6 @@ export function updateOrgGatewayModelCatalog(
   }
 }
 
-/**
- * Validate and load every configured model section from package.json before
- * IPC handlers register.
- */
 export function loadModelsFromPackageJson(
   featureFlags?: Partial<ClientFeatureFlagValues>,
 ): void {
@@ -302,8 +295,6 @@ export function loadModelsFromPackageJson(
     cachedFeatureFlags = { ...(featureFlags ?? {}) };
     applyModelConfig(config, featureFlags);
   } catch (error) {
-    // A packaged build should have passed validate:model-config. Keep startup
-    // resilient if the file is nevertheless missing or corrupt.
     authoritativeConfigAvailable = false;
     authoritativeCache = undefined;
     initClaudeModels([]);
@@ -327,12 +318,9 @@ export function refreshModelsForFeatureFlags(
     cachedModelConfig = config;
     cachedFeatureFlags = { ...featureFlags };
     applyModelConfig(config, featureFlags);
-  } catch {
-    // Keep the last-known-good registries if a runtime refresh fails.
-  }
+  } catch {}
 }
 
-/** Apply a fully validated API catalog while preserving the last good merge. */
 export function updateAiGatewayModelCatalog(
   catalog: AiGatewayModelCatalogResponse,
 ): void {

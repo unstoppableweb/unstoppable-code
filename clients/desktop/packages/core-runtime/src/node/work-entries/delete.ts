@@ -1,10 +1,3 @@
-/*
- * The manual Work Entry Delete and Archive (CAN-10574), run under the host's
- * archive lock with a retirement the host prepared and checked. Every removal
- * lands in the archive: a "Deleted" item the sweep purges after
- * `retentionDays`, or a locked "Archived" item when the caller asked.
- */
-
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type {
   WorkEntryRemovalChats,
@@ -16,15 +9,11 @@ import type { WorkEntryDeleteHostPort } from './delete-host-port';
 
 export interface WorkEntryDeleteRequest<T extends WorkEntryRemovalHostTypes> {
   target: WorkEntryRemovalTarget;
-  /** The row the retirement captured. */
   entry: { handle: T['entry']; view: WorkEntryRemovalEntryView };
   retentionDays: number;
   lockAfterArchive?: boolean;
-  /** Runs after the registry recheck, and again right before the capture. */
   beforeTeardown?: () => void;
-  /** Runs right before the commit sequence; a throw writes nothing. */
   confirmBeforeCommit?: () => Promise<void>;
-  /** Runs once, right after the archive capture commits. */
   onArchiveCommitted?: () => void;
 }
 
@@ -42,8 +31,6 @@ export async function deleteWorkEntryInCore<
     throw host.incarnationChanged();
   }
   beforeTeardown?.();
-  // Close-blocking work can start while the host waits for the archive lock;
-  // refuse it here, before teardown would interrupt it.
   host.assertCanBeRemoved(target);
   const queueDeletion = host.beginQueueDeletion(target);
   let retained = false;
@@ -51,20 +38,12 @@ export async function deleteWorkEntryInCore<
   let sessionsDestroyed = false;
   try {
     await host.teardownCheckpoint(target);
-    // Session teardown stops running turns but destroys no persisted data:
-    // transcripts stay and chats resume. So the next recheck runs after the
-    // whole drain, before the first data step, rather than per session.
     await host.destroySessions(target);
     sessionsDestroyed = true;
     await chats.runWithScopeDeletion(async () => {
-      // Suspend mode writes before the last checks and the capture: a refusal
-      // or a failed capture or wipe leaves the row live with its queued seeds.
       const modeHold = await host.suspendModeWrites(target);
       let releaseDataHold: () => void = () => undefined;
       try {
-        // The server confirms, then the local check runs again. Capture,
-        // drain, purge and row removal then run as one commit sequence, so a
-        // refusal never leaves an archive copy to undo.
         if (confirmBeforeCommit) await confirmBeforeCommit();
         beforeTeardown?.();
         await chats.publish(async (chatCapture) => {
@@ -79,8 +58,6 @@ export async function deleteWorkEntryInCore<
           onArchiveCommitted?.();
         });
         await modeHold.commitDiscard();
-        // From here the live data is deleted, so the archive is kept even if
-        // a later step fails: it is then the only copy, and a retry resumes.
         await host.drainTelemetry(target).catch(() => undefined);
         releaseDataHold = await host.holdDataForCleanup(target);
         await host.cleanupData(target, {
@@ -102,8 +79,6 @@ export async function deleteWorkEntryInCore<
     if (!rowRemoved) queueDeletion.rollback({ sessionsDestroyed });
   }
 
-  // The row removal is the commit point. Settle the queue and publish the
-  // committed removal before the independent cleanup participants run.
   try {
     queueDeletion.commit();
   } catch (error) {

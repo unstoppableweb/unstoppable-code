@@ -1,10 +1,3 @@
-/**
- * Display-only detection of GitHub.com pull request, issue and repository
- * references in transcript text. Browser-safe and dependency-free beyond the
- * protocol validators. The New Task "create from" flow keeps its own parser
- * in `create-from-reference.ts`; its semantics are deliberately separate.
- */
-
 import {
   isGitHubItemNumber,
   isGitHubRepositoryName,
@@ -16,24 +9,19 @@ type GitHubItemTarget = Extract<GitHubPreviewTarget, { kind: 'item' }>;
 export type GitHubReferenceOccurrence =
   | {
       start: number;
-      /** Exclusive offset into the scanned text. */
       end: number;
       form: 'url';
       target: GitHubPreviewTarget;
-      /** The matched URL, with its query and fragment, for navigation. */
       originalUrl: string;
     }
   | { start: number; end: number; form: 'qualified'; target: GitHubItemTarget }
-  /** `#1234`; only the transcript's origin can say which repository it means. */
   | { start: number; end: number; form: 'bare'; number: number };
 
 export interface ScannedGitHubReferences {
   occurrences: GitHubReferenceOccurrence[];
-  /** False means some occurrences were dropped and callers must not decorate. */
   complete: boolean;
 }
 
-// Same bounds as the create-from scanner.
 const MAX_TEXT_LENGTH = 100_000;
 const MAX_URL_LENGTH = 2_048;
 const MAX_OCCURRENCES = 100;
@@ -51,27 +39,16 @@ const ISSUE_PATH_RE = /^\/([^/]+)\/([^/]+)\/issues\/([^/]+)\/?$/;
 const REPOSITORY_PATH_RE = /^\/([^/]+)\/([^/]+)\/?$/;
 const ITEM_NUMBER_RE = /^[1-9]\d{0,9}$/;
 
-// Lookbehind/lookahead keep matches standalone: no path, email, URL-without-
-// scheme, HTML entity (`&#123;`), `C#1` or `CAN-12#3` fragments. Bounded
-// quantifiers keep the scan linear.
 const QUALIFIED_RE =
   /(?<![A-Za-z0-9_./@#-])([A-Za-z0-9-]{1,39})\/([A-Za-z0-9_.-]{1,100})#([1-9]\d{0,9})(?![A-Za-z0-9_#/@-]|\.\d)/g;
 const BARE_RE = /(?<![A-Za-z0-9_&/#.-])#([1-9]\d{0,9})(?![A-Za-z0-9_-]|\.\d)/g;
-// A bare `#N` is a GitHub item only with evidence: a PR or issue word right
-// before it ("PR #12", "fixes #12"), a squash-merge title's `(#12)`, or a
-// list continuing an accepted reference ("#12, #13 and #14"). Numbering in
-// prose such as "Done-when #1:" or "step #2" stays plain.
 const BARE_CUE_RE =
   /(?:(?:^|[^A-Za-z0-9_])(?:PRs?|pull requests?|pulls?|issues?|fix(?:es|ed)?|close[sd]?|resolve[sd]?|merged?|reverts?|reverted|refs?)\s*|\(\s*)$/i;
 const BARE_CUE_LOOKBEHIND = 20;
-// Markdown emphasis, code and strikethrough delimiters never separate a cue
-// from its number: `**PR** #12` and `PR **#12**` read as "PR #12".
 const MARKDOWN_DELIMITER_RE = /[*_`~]/g;
 const BARE_LIST_SEPARATOR_RE =
   /^\s*(?:,\s*(?:(?:and|or)\s+)?|(?:and|or)\s+|&\s*)$/i;
 
-// GitHub site routes that can never be an owner, so `/orgs/acme` or
-// `/settings/tokens` is not mistaken for a repository.
 const RESERVED_OWNERS: ReadonlySet<string> = new Set([
   'about',
   'account',
@@ -151,7 +128,6 @@ function itemTarget(
   };
 }
 
-/** The target of an already-trimmed URL, or `null` for anything else. */
 function targetFromUrl(url: string): GitHubPreviewTarget | null {
   if (url.length > MAX_URL_LENGTH) return null;
   const path = GITHUB_URL_RE.exec(url)?.[1];
@@ -164,10 +140,6 @@ function targetFromUrl(url: string): GitHubPreviewTarget | null {
     : null;
 }
 
-/**
- * The spans `/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+/gi` would match, found in
- * linear time: that regex backtracks quadratically on input like `a.a.a…`.
- */
 function findUrlSpans(text: string): Span[] {
   const spans: Span[] = [];
   let floor = 0;
@@ -188,8 +160,6 @@ function findUrlSpans(text: string): Span[] {
       }
     }
     let end = separator + 3;
-    // Only a valid scheme start scans the body, so every character is
-    // scanned once and the search stays linear.
     while (
       start >= 0 &&
       end < text.length &&
@@ -219,11 +189,6 @@ function mask(text: string, spans: readonly Span[]): string {
   return masked + text.slice(cursor);
 }
 
-/**
- * URLs first (every URL is masked, including unsupported ones), then
- * `owner/repo#N` outside URLs, then `#N` outside both, so a full reference
- * always outranks a bare number and occurrences never overlap.
- */
 function collectOccurrences(
   text: string,
   bareNumbers: ReadonlySet<number> | undefined,
@@ -297,18 +262,9 @@ function collectOccurrences(
   return occurrences;
 }
 
-/**
- * Every GitHub reference occurrence with its source offsets, sorted by
- * start. Above the text or occurrence budget the result is incomplete.
- */
 export function scanGitHubReferenceOccurrences(
   text: string,
   options: {
-    /**
-     * Bare numbers already accepted from the whole block's text. A renderer
-     * scanning one inline text node at a time passes these, because the cue
-     * ("PR", "fixes") may sit in a sibling node such as `**PR** #12`.
-     */
     readonly bareNumbers?: ReadonlySet<number>;
   } = {},
 ): ScannedGitHubReferences {
@@ -324,7 +280,6 @@ export function scanGitHubReferenceOccurrences(
   };
 }
 
-/** The reference an anchor's href names exactly: one whole GitHub URL. */
 export function gitHubReferenceFromHref(
   href: string,
 ): { target: GitHubPreviewTarget; originalUrl: string } | null {
@@ -341,10 +296,6 @@ export function gitHubReferenceFromHref(
   return { target: occurrence.target, originalUrl: occurrence.originalUrl };
 }
 
-/**
- * `owner/repo` or `owner/repo#N`; `#N` only when `shortRepository` (the
- * transcript's own single repository) is the item's repository.
- */
 export function gitHubReferenceLabel(
   target: GitHubPreviewTarget,
   shortRepository: { owner: string; repository: string } | null,
@@ -358,10 +309,6 @@ export function gitHubReferenceLabel(
   return short ? `#${target.number}` : `${repository}#${target.number}`;
 }
 
-/**
- * A raw URL or reference-ID label may be replaced by a generated one; an
- * author-written label is meaningful and keeps its text.
- */
 export function isGeneratedGitHubLabel(
   label: string,
   href: string,

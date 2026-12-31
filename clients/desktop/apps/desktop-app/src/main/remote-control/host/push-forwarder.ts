@@ -1,21 +1,6 @@
 import type { RemoteSurface } from '@canopy/desktop-shared/remote-control/surfaces';
 
-/**
- * Collects the pushes a controller should see and forwards each once per
- * controller window.
- *
- * A controlled computer's main process reaches its renderers three ways:
- * broadcasts to every window, sends to the main window only, and replies to
- * the window that made a call. A remote session sees all three by watching
- * the main window and one bridge per controller window. A bridge's push goes
- * to that bridge's window; a push seen in the main window goes to every
- * controller window. A broadcast reaches the main window and the bridges in
- * the same synchronous loop with the same argument objects, so an offer
- * identical to one already made in this tick is the same broadcast, and each
- * controller window receives it once.
- */
 export interface PushForwarder {
-  /** `surface` names the bridge that saw the push; absent for the main window. */
   offer(
     channel: string,
     args: ReadonlyArray<unknown>,
@@ -26,7 +11,6 @@ export interface PushForwarder {
 interface RecentPush {
   channel: string;
   args: ReadonlyArray<unknown>;
-  /** Controller windows that already received it, or all of them. */
   covered: Set<RemoteSurface> | 'all';
 }
 
@@ -42,12 +26,10 @@ function sameArgs(
 }
 
 export function createPushForwarder(
-  /** `surface` absent sends to every controller window. */
   forward: (channel: string, args: unknown[], surface?: RemoteSurface) => void,
   scheduleClear: (callback: () => void) => void = (callback) => {
     setImmediate(callback);
   },
-  /** Controller windows that have a bridge. */
   surfaces: () => ReadonlyArray<RemoteSurface> = () => ['main'],
   onDuplicateDrop: () => void = () => undefined,
 ): PushForwarder {

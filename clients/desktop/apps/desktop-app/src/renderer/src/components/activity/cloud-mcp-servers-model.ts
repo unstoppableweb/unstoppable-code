@@ -22,7 +22,6 @@ import { isCloudChatDeleted } from '@/stores/chat/web-core/task-deletions';
 import { useWorktreeChatRenderState } from '@/stores/chatStore';
 
 export interface CloudMcpServersModel {
-  /** Whether the scope is a cloud task, so this model is the one shown. */
   readonly active: boolean;
   readonly servers: readonly CloudMcpServerItem[];
   readonly loading: boolean;
@@ -30,11 +29,6 @@ export interface CloudMcpServersModel {
   readonly refresh: () => Promise<void>;
 }
 
-/**
- * A cloud task's MCP servers for the Activity rail (CAN-6608): the active
- * chat's servers from its web core catalog over the relay, never this
- * computer's MCP detection. Inactive, and reading nothing, for a local scope.
- */
 export function useCloudMcpServersModel({
   projectId,
   worktreeId,
@@ -59,7 +53,6 @@ export function useCloudMcpServersModel({
       { workspaceId, worktreeId: taskId, chatId },
     );
   }, [workspaceId, taskId, chatId]);
-  // No catalog, no store: a local scope subscribes to nothing.
   const subscribe = useCallback(
     (listener: () => void): (() => void) =>
       catalog === null ? () => undefined : catalog.store.subscribe(listener),
@@ -69,11 +62,8 @@ export function useCloudMcpServersModel({
     subscribe,
     () => catalog?.store.getState() ?? null,
   );
-  // The chat's selection is read after a task still being created exists,
-  // and after a picker save still in flight lands.
   const refresh = useCallback(async (): Promise<void> => {
     if (catalog === null || tabId === null) return;
-    // A task deleted on another device is never read again (CAN-6614).
     if (isCloudChatDeleted({ projectId, worktreeId }, tabId)) return;
     await taskCreationSettled({ projectId, worktreeId });
     await selectionSaveSettled(tabId);
@@ -84,11 +74,7 @@ export function useCloudMcpServersModel({
       void refresh().catch((caught: unknown) => reportClientAppError(caught));
     };
     read();
-    // Connecting and signing in happen on the web, so read again when the
-    // window comes back.
     window.addEventListener('focus', read);
-    // The picker saves through its own catalog, so read again after each
-    // save of this chat's selection settles.
     const unsubscribe =
       tabId === null ? undefined : onSelectionSaveSettled(tabId, read);
     return (): void => {
@@ -110,7 +96,6 @@ export function useCloudMcpServersModel({
   return {
     active,
     servers,
-    // Until the first read lands there is nothing to show yet, not nothing.
     loading: active && (state === null || state.status === 'loading'),
     error:
       state?.status === 'error'

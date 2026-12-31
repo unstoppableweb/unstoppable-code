@@ -17,17 +17,12 @@ const TRIGGER_LABELS: Record<PipelineTriggerType, string> = {
   workflow: 'Workflow',
 };
 
-/** A job as both a parsed definition and a run's recorded snapshot carry it. */
 interface ReadDetailJob {
   readonly name?: string;
   readonly needs?: string | string[];
   readonly steps: readonly Step[];
 }
 
-/**
- * What the read-only view projects: a parsed `Pipeline`, or the
- * `NormalizedPipeline` a run recorded as its snapshot.
- */
 interface ReadDetailSource {
   readonly name: string;
   readonly description?: string;
@@ -53,9 +48,6 @@ function projectStep(
   index: number,
   includeRunSummary: boolean,
 ): RemoteControlPipelineDefinitionViewModel['jobs'][number]['steps'][number] {
-  // Parsed YAML can carry alias-expanded non-string values despite the Step
-  // type, so only string fields may reach the serialized view model; anything
-  // else falls back to bounded copy.
   const uses = typeof step.uses === 'string' ? step.uses : undefined;
   const run = typeof step.run === 'string' ? step.run : undefined;
   const kind = uses ? 'action' : run ? 'script' : 'incomplete';
@@ -114,10 +106,6 @@ function projectPipeline(
   );
 }
 
-// Bound on job + step rows serialized into canonical YAML. The dump runs
-// synchronously in the renderer, and js-yaml's duplicate-reference discovery
-// scales quadratically with object count, so an unbounded repository-controlled
-// pipeline could stall the UI before any result budget applies.
 const CANONICAL_YAML_MAX_ROWS = 2_000;
 
 function pipelineRowCount(pipeline: ReadDetailSource): number {
@@ -148,10 +136,6 @@ function withCanonicalYaml(
   pipeline: ReadDetailSource,
   projected: ProjectedDefinition,
 ): RemoteControlPipelineDefinitionViewModel {
-  // Keep references enabled: repository-controlled alias graphs otherwise
-  // expand recursively when `noRefs` is used and can exhaust the renderer or
-  // Electron main process before the portal result budget is applied. The
-  // row bound above keeps reference discovery itself from stalling the UI.
   const bounded = pipelineRowCount(pipeline) > CANONICAL_YAML_MAX_ROWS;
   const dumpSource = bounded
     ? pipelineWithRowLimit(pipeline, CANONICAL_YAML_MAX_ROWS)
@@ -170,12 +154,6 @@ export function toPipelineDefinitionViewModel(
   return withCanonicalYaml(pipeline, projectPipeline(pipeline, true));
 }
 
-/**
- * The definition a pipeline run started with, from its recorded
- * `ExecutionState.pipeline_snapshot`. The normalized snapshot keeps no
- * triggers, so the trigger summary is empty; its canonical YAML is the
- * snapshot as recorded.
- */
 export function toPipelineRunDefinitionViewModel(
   snapshot: NormalizedPipeline,
 ): RemoteControlPipelineDefinitionViewModel {

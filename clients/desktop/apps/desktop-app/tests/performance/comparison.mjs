@@ -26,7 +26,6 @@ import {
   scenarioRerunGuidance,
 } from './verdicts.mjs';
 
-// Artifacts written before metric kinds existed contain only timings.
 const metricKind = (entry) => entry?.kind ?? 'time';
 
 function metricsOfKind(metrics, kind) {
@@ -35,7 +34,6 @@ function metricsOfKind(metrics, kind) {
   );
 }
 
-/** Every work scope a run collected in full, across its scenarios. */
 function runWorkScopes(result) {
   return new Set(
     (result.scenarios ?? []).flatMap((scenario) => [
@@ -44,7 +42,6 @@ function runWorkScopes(result) {
   );
 }
 
-/** A scenario-wide counter, as opposed to one summed over a task kind. */
 function isWindowWorkCounter(key) {
   const [scenario] = key.split('.');
   return (
@@ -53,21 +50,11 @@ function isWindowWorkCounter(key) {
   );
 }
 
-/** Both runs' wall time for a counter's scenario, which carries its routes. */
 function scenarioWallTimes(baseline, current, key) {
   const wallKey = `${key.split('.')[0]}.wall_ms`;
   return [baseline.metrics?.[wallKey], current.metrics?.[wallKey]];
 }
 
-/**
- * A scenario that changed what it measures records a `workloadVersion`: in
- * its counters when it completes, and on the record itself when it stops at
- * a paint timeout. A comparable sample without one comes from before
- * versions existed and measured version 1, even one that timed out before
- * recording any task or counter. Runs of the same scenario at different
- * versions measured different work under the same keys: not comparable.
- * Returns the scenarios whose versions differ.
- */
 function workloadVersionMismatches(baseline, current) {
   const versions = (result) => {
     const byScenario = new Map();
@@ -92,19 +79,13 @@ function workloadVersionMismatches(baseline, current) {
   return mismatched;
 }
 
-/**
- * Work counters are compared exactly and reported, never judged by the
- * timing thresholds: until a counter is admitted, its verdict belongs to the
- * work-counter ratchet (`work-ratchet.mjs`). An absent counter is zero only
- * where both runs collected its scope in full: its source's window, or every
- * task of its kind. Other scopes are unavailable.
- */
 function compareWorkCounters(
   baseline,
   current,
   baselineCounts,
   currentCounts,
   workloadMismatches = new Set(),
+  excluded = workloadMismatches,
 ) {
   const baselineScopes = runWorkScopes(baseline);
   const currentScopes = runWorkScopes(current);
@@ -119,15 +100,14 @@ function compareWorkCounters(
     const baselineMetric = baselineCounts[key];
     const currentMetric = currentCounts[key];
     const scope = workMetricScope(key);
-    // A scenario recorded at another workload version did different work:
-    // its counters, like its timings, are not compared.
     if (workloadMismatches.has(key.split('.')[0])) {
       unavailable.add(`${key.split('.')[0]}.work (different workload)`);
       continue;
     }
-    // A whole-window counter spans the route-specific probes too, like the
-    // scenario's wall time: across runs that took different routes it
-    // compares different work, so it is unavailable.
+    if (excluded.has(key.split('.')[0])) {
+      unavailable.add(`${key.split('.')[0]}.work (failed sample)`);
+      continue;
+    }
     if (
       isWindowWorkCounter(key) &&
       !sameRoutes(...scenarioWallTimes(baseline, current, key))
@@ -152,8 +132,6 @@ function compareWorkCounters(
       mismatch = true;
       continue;
     }
-    // An absent counter is zero; a present one without a value (a repeated
-    // artifact with no comparable sample) is unmeasured and is skipped.
     const baselineValue = baselineMetric ? baselineMetric.value : 0;
     const currentValue = currentMetric ? currentMetric.value : 0;
     if (!Number.isFinite(baselineValue) || !Number.isFinite(currentValue)) {
@@ -173,16 +151,11 @@ function compareWorkCounters(
   return { comparisons, unavailable: [...unavailable].sort(), mismatch };
 }
 
-// Treatment arms (CAN-4607, `daemon-treatment-admission.mjs`). Arms of one
-// artifact may differ only by the treatment itself; one arm across builds
-// only by the artifact (and historical Labs context, whose hash includes the
-// app version). Build-default metadata never claims a Labs choice. Kept here so the comparator's study closure gains no file.
 const TREATMENT_ARMS = ['off', 'on'];
 const ARM_DIFFERENCES = ['arm', 'enabled', 'choice'];
 const BUILD_DIFFERENCES = ['artifactSha256', 'contextIdentity'];
 const SHA256 = /^[a-f0-9]{64}$/;
 
-/** Treatment metadata never lives in workload `config`. */
 function treatmentMismatches(baseline, current) {
   const mismatches = [];
   if (
@@ -224,7 +197,6 @@ function treatmentMismatches(baseline, current) {
   }
   if (left.routeSelection !== right.routeSelection)
     return [...mismatches, 'treatment.selection'];
-  // One build compares one Labs context: a context change needs a new artifact.
   const allowed =
     left.arm !== right.arm
       ? ARM_DIFFERENCES
@@ -250,13 +222,17 @@ function requiresStudyValidation(result) {
   );
 }
 
-/**
- * Why two runs cannot be compared. A repeated comparison compares the set of
- * scenario names rather than the records (one per sample) and judges failed
- * samples itself instead of refusing the pair.
- */
+function codexPluginSettingsDiffer(baseline, candidate) {
+  return (
+    baseline.environment?.codexPluginsDisabled !==
+    candidate.environment?.codexPluginsDisabled
+  );
+}
+
 function compatibleBaseline(baseline, current, { repeated = false } = {}) {
   const mismatches = [];
+  if (codexPluginSettingsDiffer(baseline, current))
+    mismatches.push('codexPluginsDisabled');
   if (baseline.schemaVersion !== current.schemaVersion) {
     mismatches.push('schemaVersion');
   }
@@ -340,23 +316,23 @@ function compatibleBaseline(baseline, current, { repeated = false } = {}) {
   return mismatches;
 }
 
-/**
- * Scenarios whose runs rendered at different refresh rates. Input-to-frame
- * and frame-interval timings follow the refresh rate (a 60 Hz run waits up to
- * twice as long for its next frame), so a pair at different rates measures
- * the environment, not the change. Every sample of a scenario, on both sides,
- * must match that scenario's first baseline sample.
- */
+function comparableScenarios(result) {
+  return (result.scenarios ?? []).filter(({ name, sample }) =>
+    sampleIsComparable(result, name, sample ?? 0),
+  );
+}
+
 export function refreshRateMismatches(baseline, current) {
   const reference = new Map();
-  for (const scenario of baseline.scenarios ?? []) {
+  const referenceScenarios = comparableScenarios(baseline);
+  for (const scenario of referenceScenarios) {
     if (!reference.has(scenario.name))
       reference.set(scenario.name, scenario.frameBudgets?.refresh ?? null);
   }
   const mismatches = [];
   for (const scenario of [
-    ...(baseline.scenarios ?? []),
-    ...(current.scenarios ?? []),
+    ...referenceScenarios,
+    ...comparableScenarios(current),
   ]) {
     if (!reference.has(scenario.name)) continue;
     const reason = refreshRateMismatch(
@@ -386,13 +362,7 @@ function normalizeLegacyLongTaskMetrics(metrics) {
   return normalized;
 }
 
-/**
- * A timing that spans route-specific probes, such as a scenario's wall time
- * (see results.mjs), is judged only between runs that took the same routes.
- */
 function sameRoutes(baselineEntry, candidateEntry) {
-  // Repeats that took different routes leave the aggregate mixed (see
-  // aggregateSampleMetrics), which matches nothing.
   if (
     baselineEntry?.routesMixed === true ||
     candidateEntry?.routesMixed === true
@@ -418,7 +388,10 @@ export function comparePerformanceResults(
         windowVisible: current.environment?.windowVisible ?? null,
       }
     : {};
-  if (study && incompatibilities.length)
+  if (
+    (study && incompatibilities.length) ||
+    incompatibilities.includes('codexPluginsDisabled')
+  )
     return {
       ...studyMetadata,
       compatible: false,
@@ -432,18 +405,20 @@ export function comparePerformanceResults(
       passed: false,
     };
   const comparisons = [];
-  // A scenario recorded at another workload version measured different work
-  // under the same keys: its timings are not scored, only the incompatibility
-  // is reported.
   const workloadMismatches = workloadVersionMismatches(baseline, current);
-  const scoredScenario = (key) => !workloadMismatches.has(key.split('.')[0]);
+  const excluded = new Set(workloadMismatches);
+  for (const result of [baseline, current]) {
+    for (const scenario of result.scenarios ?? []) {
+      if (!COMPARABLE_SAMPLE_STATUSES.includes(scenario.status))
+        excluded.add(scenario.name);
+    }
+  }
+  const scoredScenario = (key) => !excluded.has(key.split('.')[0]);
   const regressions = [];
   const baselineMetrics = normalizeLegacyLongTaskMetrics(
     baseline.metrics ?? {},
   );
   const currentMetrics = normalizeLegacyLongTaskMetrics(current.metrics ?? {});
-  // A metric that changes kind, or has a kind this comparator does not know,
-  // cannot be compared.
   let metricMismatch = [baselineMetrics, currentMetrics].some((metrics) =>
     Object.entries(metrics).some(
       ([key, entry]) =>
@@ -453,15 +428,8 @@ export function comparePerformanceResults(
           metricKind(baselineMetrics[key]) !== metricKind(currentMetrics[key])),
     ),
   );
-  // Timings keep the strict key-set rule; work counters may appear or vanish
-  // with the work itself and are compared separately below. A diagnostic
-  // timing (a path only some builds take, see results.mjs) is compared when
-  // both runs have it and is otherwise left out of the key set.
   const baselineTimings = metricsOfKind(baselineMetrics, 'time');
   const currentTimings = metricsOfKind(currentMetrics, 'time');
-  // A timing one run lacks is allowed only when the run that has it marks it
-  // diagnostic; a timing both runs have is compared whatever its flag, since
-  // runs from different harness revisions may flag it differently.
   for (const [key, currentMetric] of Object.entries(currentTimings)) {
     if (!scoredScenario(key)) continue;
     if (!baselineTimings[key] && currentMetric.diagnostic !== true)
@@ -512,6 +480,7 @@ export function comparePerformanceResults(
     metricsOfKind(baselineMetrics, 'count'),
     metricsOfKind(currentMetrics, 'count'),
     workloadMismatches,
+    excluded,
   );
   if (work.mismatch) metricMismatch = true;
   if (metricMismatch) incompatibilities.push('metrics');
@@ -533,11 +502,6 @@ export function comparePerformanceResults(
   };
 }
 
-/**
- * One side's comparable samples of a metric in sample order: an entry's
- * `samples` for a repeated artifact, its `value` for a single-sample one.
- * Samples whose scenario launch failed are left out.
- */
 function comparableSamples(result, key, entry) {
   const scenarioName = key.split('.')[0];
   const values =
@@ -565,10 +529,6 @@ function excludedSampleCount(statuses) {
     .reduce((total, [, count]) => total + count, 0);
 }
 
-/**
- * The samples of one side whose scenario launch was not `ok`, in artifact
- * order: each one's scenario, sample index and status.
- */
 function nonOkSamples(result) {
   return (result.scenarios ?? [])
     .filter((scenario) => scenario.status !== 'ok')
@@ -604,20 +564,6 @@ function scenarioOrder(baseline, candidate) {
   ];
 }
 
-/**
- * The noise-aware three-way comparison of repeated timing samples (R4); see
- * `verdicts.mjs` for the method. Each scenario is `improved`, `regressed` or
- * `inconclusive`, and so is the comparison: `regressed` if any scenario
- * regressed, `improved` if any improved and none regressed. Work counters keep
- * the exact-count report of the single-sample comparison, over each side's
- * median, and never decide a verdict. The p95 and max of the samples are
- * reported for diagnosis only. The comparison fails, whatever its verdict, when
- * either side has a sample whose launch failed or was unresponsive; the verdict
- * itself leaves failed samples out and counts unresponsive ones, and
- * `nonOkSamples` names them. Marked local smoke pairs instead apply the
- * workload, host-evidence, and relative-regression gates after retaining these
- * raw observations. Clean unresponsive delegation pairs also keep observations.
- */
 export function compareRepeatedPerformanceResults(
   baseline,
   candidate,
@@ -627,7 +573,6 @@ export function compareRepeatedPerformanceResults(
   const incompatibilities = compatibleBaseline(baseline, candidate, {
     repeated: true,
   });
-  // The hidden browser-profile study has its own single-run protocol.
   if ([baseline, candidate].some((result) => requiresStudyValidation(result)))
     incompatibilities.push('study');
   const baselineMetrics = normalizeLegacyLongTaskMetrics(
@@ -636,9 +581,6 @@ export function compareRepeatedPerformanceResults(
   const candidateMetrics = normalizeLegacyLongTaskMetrics(
     candidate.metrics ?? {},
   );
-  // A metric that changes kind or unit, or has an unknown kind, cannot be
-  // compared. A shared timing one side lacks is missing evidence for its own
-  // scenario, judged below, so the other scenarios are still reported.
   const metricMismatch = [baselineMetrics, candidateMetrics].some((metrics) =>
     Object.entries(metrics).some(([key, entry]) => {
       const other =
@@ -656,13 +598,15 @@ export function compareRepeatedPerformanceResults(
   const baselineTimings = metricsOfKind(baselineMetrics, 'time');
   const candidateTimings = metricsOfKind(candidateMetrics, 'time');
   const workloadMismatches = workloadVersionMismatches(baseline, candidate);
-  const work = compareWorkCounters(
-    baseline,
-    candidate,
-    metricsOfKind(baselineMetrics, 'count'),
-    metricsOfKind(candidateMetrics, 'count'),
-    workloadMismatches,
-  );
+  const work = incompatibilities.includes('codexPluginsDisabled')
+    ? { comparisons: [], unavailable: [], mismatch: false }
+    : compareWorkCounters(
+        baseline,
+        candidate,
+        metricsOfKind(baselineMetrics, 'count'),
+        metricsOfKind(candidateMetrics, 'count'),
+        workloadMismatches,
+      );
   if (metricMismatch || work.mismatch) incompatibilities.push('metrics');
   if (workloadMismatches.size > 0) incompatibilities.push('workload');
   const compatible = incompatibilities.length === 0;
@@ -677,16 +621,11 @@ export function compareRepeatedPerformanceResults(
     ].filter(
       (key) =>
         key.split('.')[0] === name &&
-        // A diagnostic timing (a path only some builds take, see
-        // results.mjs) is judged when both runs have it. One run alone is no
-        // missing evidence: it stays in the artifacts and the report.
         !(
           (baselineTimings[key] === undefined ||
             candidateTimings[key] === undefined) &&
           (baselineTimings[key] ?? candidateTimings[key])?.diagnostic === true
         ) &&
-        // Routes are compared only when both runs have the timing: a shared
-        // timing one run lacks stays in so it counts as missing evidence.
         (baselineTimings[key] === undefined ||
           candidateTimings[key] === undefined ||
           sameRoutes(baselineTimings[key], candidateTimings[key])),
@@ -721,10 +660,6 @@ export function compareRepeatedPerformanceResults(
         candidate: excludedSampleCount(sampleStatuses.candidate),
       },
     };
-    // A shared timing one build lacks (a diagnostic one is filtered out
-    // above) leaves this scenario without evidence: it fails the comparison
-    // and its guidance names the missing timings. A regression another
-    // timing confirmed still stands; any other verdict reads inconclusive.
     scenario.missingEvidence = scenario.metrics.some((record) =>
       ['missing-baseline', 'missing-candidate'].includes(record.reason),
     );
@@ -806,21 +741,20 @@ const FRAME_AREA_MEASURES = Object.freeze({
   inputToNextFrameP95Ms: (area) => area.inputToNextFrameMs?.p95,
 });
 
-/**
- * Advisory 120 Hz comparison of two runs' focus areas and frame windows,
- * per scenario: each measure's per-sample values on both sides, their
- * medians, the Hodges-Lehmann shift and a rank-sum p-value. Frame budgets
- * stay out of the flat metrics and the verdicts, so this never gates; it
- * gives a change its matched frame numbers. Refuses runs that rendered at
- * different refresh rates.
- */
 export function compareFrameAreas(baseline, candidate) {
+  if (codexPluginSettingsDiffer(baseline, candidate))
+    return {
+      compatible: false,
+      codexPluginsMismatch: true,
+      refreshMismatches: [],
+      scenarios: {},
+    };
   const refreshMismatches = refreshRateMismatches(baseline, candidate);
   if (refreshMismatches.length > 0)
     return { compatible: false, refreshMismatches, scenarios: {} };
   const collect = (result) => {
     const byScenario = new Map();
-    for (const scenario of result.scenarios ?? []) {
+    for (const scenario of comparableScenarios(result)) {
       const budgets = scenario.frameBudgets;
       if (!budgets?.areas) continue;
       const entry = byScenario.get(scenario.name) ?? {
@@ -898,8 +832,9 @@ export function compareFrameAreas(baseline, candidate) {
   return { compatible: true, refreshMismatches: [], scenarios };
 }
 
-/** Console lines for `compareFrameAreas`. */
 export function formatFrameAreaComparisonLines(comparison) {
+  if (comparison.codexPluginsMismatch)
+    return ['Frame areas skipped because Codex plugin settings differ'];
   if (!comparison.compatible)
     return [
       'Frame areas: incompatible refresh rates',

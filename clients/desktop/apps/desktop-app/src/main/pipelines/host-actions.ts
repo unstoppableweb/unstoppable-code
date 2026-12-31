@@ -1,25 +1,3 @@
-/**
- * Desktop main's `PipelineHostActions`: the core-side policy point for host
- * steps (`runs.using: host`).
- *
- * The shared executor (worker side) validates inputs and raises one typed
- * request; this adapter resolves the task, applies the owner check and does
- * the work through main-owned services. Typed refusals become failure results
- * that keep every action output; unexpected errors are logged and rethrown so
- * the step fails with their message.
- *
- * Idempotency: the request's key arrives in `caller.idempotencyKey`. Group
- * membership is idempotent by construction (re-running yields the same
- * membership; only `group_created` reads `false` on the re-run), so no receipt
- * is recorded. `create-worktree` uses the keyed W5 creation receipt plus its
- * attempt journal. `wait-for-agent-reply` writes no chat state; it pins the
- * turn it bound under the attempt's host artifacts folder.
- *
- * The owner check is required: production wires the execution-owner policy,
- * and there is no permissive default.
- *
- * Group names are user text: never logged, and errors name only IDs.
- */
 import type { BrowserWindow } from 'electron';
 import {
   emptyMoveToGroupOutputs,
@@ -36,14 +14,15 @@ import {
 import { emptySendAgentMessageOutputs } from '@canopy/execution-engine/pipelines/host-send-agent-message';
 import { emptyWaitForAgentReplyOutputs } from '@canopy/execution-engine/pipelines/host-wait-for-agent-reply';
 import { emptyPublishReviewOutputs } from '@canopy/execution-engine/pipelines/host-publish-review';
+import { emptyBrowserActionsOutputs } from '@canopy/execution-engine/pipelines/host-browser-actions';
 import type {
   PipelineHostActionCaller,
   PipelineHostActionControls,
   PipelineHostActionRequest,
   PipelineHostActionResult,
   PipelineHostActions,
+  PipelineHostRunResult,
 } from '@canopy/execution-engine/node/pipelines/executor/types';
-import type { PublishReviewHostDeps } from './host-publish-review';
 import { logMainProcessError } from '../lib/main-process-logging';
 import {
   sidebarItemGroupsService,
@@ -62,17 +41,8 @@ import { runCreateWorktreeHostAction } from './host-create-worktree';
 import {
   runCreateBotEntryHostAction,
   runCreateProjectEntryHostAction,
-  type CreateEntryHostDeps,
 } from './host-create-entry';
-import {
-  runSendAgentMessageHostAction,
-  type SendAgentMessageHostDeps,
-} from './host-send-agent-message';
-
-export type {
-  PipelineHostOwnerCheck,
-  PipelineHostTarget,
-} from './host-task-resolution';
+import { runSendAgentMessageHostAction } from './host-send-agent-message';
 
 function notGrouped(
   reason: MoveToGroupNotGroupedReason,
@@ -100,10 +70,6 @@ function grouped(
   };
 }
 
-/**
- * `move-to-group`'s id and remove targets on the desktop dispatcher
- * (CAN-4727 L7c), rethrowing the service's own refusal so D12 still reads it.
- */
 async function moveItemThroughRuntime(
   scope: SidebarItemGroupScope,
   itemId: string,
@@ -134,7 +100,6 @@ async function moveItemThroughRuntime(
   );
 }
 
-/** Group problems never fail the step (D12): a refusal is a successful `grouped: false`. */
 async function applyGroupTarget(
   scope: SidebarItemGroupScope,
   taskId: string,
@@ -185,7 +150,6 @@ async function runMoveToGroup(
       'unsupported_action',
       BOT_GROUPS_UNAVAILABLE_MESSAGE,
     );
-  // The executor has already reported a withdrawn step; don't start a sidebar change after it.
   signal.throwIfAborted();
   const outputs = await applyGroupTarget(
     scope,
@@ -213,41 +177,16 @@ function emptyOutputsFor(
       return emptyWaitForAgentReplyOutputs();
     case 'github-publish-review':
       return emptyPublishReviewOutputs();
+    case 'browser-actions':
+      return emptyBrowserActionsOutputs();
   }
 }
 
 export function createDesktopPipelineHostActions(deps: {
   assertTargetOwner: PipelineHostOwnerCheck;
   getWindow?: () => BrowserWindow | null;
-  /** Injected in tests; production builds a pipeline-bound port per call. */
-  projectBotPortFor?: CreateEntryHostDeps['projectBotPortFor'];
-  receipts?: CreateEntryHostDeps['receipts'];
-  /** Injected in tests; production sends through the admitted send path. */
-  sendDispatch?: SendAgentMessageHostDeps['dispatch'];
-  hasTranscriptMessage?: SendAgentMessageHostDeps['hasTranscriptMessage'];
-  /** Injected in tests; production reads the owned pipeline's grant. */
-  resolveNativeGrant?: SendAgentMessageHostDeps['resolveNativeGrant'];
-  /** Injected in tests; production opens main's web core connection. */
-  publishReview?: PublishReviewHostDeps;
 }): PipelineHostActions {
   const { assertTargetOwner } = deps;
-  const entryDeps: CreateEntryHostDeps = {
-    assertTargetOwner,
-    ...(deps.projectBotPortFor
-      ? { projectBotPortFor: deps.projectBotPortFor }
-      : {}),
-    ...(deps.receipts ? { receipts: deps.receipts } : {}),
-  };
-  const sendDeps: SendAgentMessageHostDeps = {
-    assertTargetOwner,
-    ...(deps.sendDispatch ? { dispatch: deps.sendDispatch } : {}),
-    ...(deps.hasTranscriptMessage
-      ? { hasTranscriptMessage: deps.hasTranscriptMessage }
-      : {}),
-    ...(deps.resolveNativeGrant
-      ? { resolveNativeGrant: deps.resolveNativeGrant }
-      : {}),
-  };
   const getWindow = deps.getWindow ?? ((): BrowserWindow | null => null);
   return {
     async run(
@@ -255,7 +194,7 @@ export function createDesktopPipelineHostActions(deps: {
       caller: PipelineHostActionCaller,
       signal: AbortSignal,
       controls?: PipelineHostActionControls,
-    ): Promise<PipelineHostActionResult> {
+    ): Promise<PipelineHostRunResult> {
       try {
         switch (request.action) {
           case 'move-to-group':
@@ -277,7 +216,7 @@ export function createDesktopPipelineHostActions(deps: {
             return await runCreateProjectEntryHostAction(
               request.inputs,
               caller,
-              entryDeps,
+              { assertTargetOwner },
               signal,
               controls,
             );
@@ -285,7 +224,7 @@ export function createDesktopPipelineHostActions(deps: {
             return await runCreateBotEntryHostAction(
               request.inputs,
               caller,
-              entryDeps,
+              { assertTargetOwner },
               signal,
               controls,
             );
@@ -293,13 +232,11 @@ export function createDesktopPipelineHostActions(deps: {
             return await runSendAgentMessageHostAction(
               request.inputs,
               caller,
-              sendDeps,
+              { assertTargetOwner },
               signal,
               controls,
             );
           case 'wait-for-agent-reply': {
-            // Deferred so main's startup graph never loads chat state and
-            // project discovery through the pipeline host.
             const { runWaitForAgentReplyHostAction } =
               await import('./host-wait-for-agent-reply');
             return await runWaitForAgentReplyHostAction(
@@ -311,16 +248,23 @@ export function createDesktopPipelineHostActions(deps: {
             );
           }
           case 'github-publish-review': {
-            // Deferred so main's startup graph never loads the web core
-            // client through the pipeline host. No owner check here: the
-            // web core authorizes the publication itself.
             const { runPublishReviewHostAction } =
               await import('./host-publish-review');
             return await runPublishReviewHostAction(
               request.inputs,
               caller,
-              deps.publishReview ?? {},
               signal,
+            );
+          }
+          case 'browser-actions': {
+            const { runBrowserActionsHostAction } =
+              await import('./host-browser-actions');
+            return await runBrowserActionsHostAction(
+              request.inputs,
+              caller,
+              { assertTargetOwner },
+              signal,
+              controls,
             );
           }
         }
@@ -333,7 +277,6 @@ export function createDesktopPipelineHostActions(deps: {
             outputs: emptyOutputsFor(request.action),
           };
         }
-        // The error itself is recorded; the request (and its names) is not.
         if (!signal.aborted) {
           logMainProcessError('Pipeline host action failed', error);
         }

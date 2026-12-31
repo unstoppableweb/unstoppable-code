@@ -3,6 +3,7 @@ import {
   requestRecoveryEffect,
   recoveryOwnerUnavailable,
 } from './worktree-recovery-owner';
+import type { WorktreeRemovalSlots } from './worktree-removal-slots';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile, readdir, unlink } from 'node:fs/promises';
 import { basename, join } from 'node:path';
@@ -75,18 +76,6 @@ import {
   type WorktreeRecoveryDescription,
   type WorktreeRecoveryRequest,
 } from '@canopy/protocol/remote-control/shell/worktree-recovery';
-
-/*
- * CAN-9912: core-daemon host for `core.worktree.recovery.{list,resolve,finish,setAside}`.
- *
- * Production `STORAGE_OWNERSHIP` keeps `archive_recovery_receipts`,
- * `w5_quarantined_lifecycles`, and `w5_destructive_lifecycles` at
- * `transitionOwner: legacy`. Production binds the existing desktop writer over the owner channel.
- * Every write handler also re-checks
- * `evaluateStorageWrite(..., 'daemon', ownership)` before touching disk,
- * failing closed under legacy ownership. Host ports for in-flight tracking,
- * workspace deletion leases, and scope writability fail closed when omitted.
- */
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const SET_ASIDE_RECORD_FILE = 'set-aside.json';
@@ -403,6 +392,10 @@ export interface DaemonWorktreeRecoveryOptions {
   readonly resolvePort?: DaemonWorktreeRecoveryResolvePort;
   readonly finishPort?: DaemonWorktreeRecoveryFinishPort;
   readonly warn?: (message: string, context: unknown) => void;
+  readonly removalSlots?: Pick<
+    WorktreeRemovalSlots,
+    'settled' | 'holds' | 'operationIds' | 'list'
+  >;
 }
 
 function isMissing(error: unknown): boolean {
@@ -1039,10 +1032,6 @@ async function planRecordedMoves(
   };
 }
 
-/**
- * Creates the core-daemon host implementing
- * `core.worktree.recovery.{list,resolve,finish,setAside}`.
- */
 export function createDaemonWorktreeRecoveryHost(
   options: DaemonWorktreeRecoveryOptions,
 ): CoreWorktreeRecoveryHost {
@@ -1170,12 +1159,15 @@ export function createDaemonWorktreeRecoveryHost(
     params: WorktreeRecoveryListParams,
     resolutionInspection: 'metadata' | 'contents',
   ): Promise<WorktreeRecoveryListResult> => {
+    const slots = options.removalSlots;
+    await slots?.settled();
     const running = new Set(options.inFlightOperationIds?.() ?? []);
     const scan = await readDaemonArchiveJournalOperations(
       options.dataRoot,
       params.workspaceId,
     );
     for (const id of options.inFlightOperationIds?.() ?? []) running.add(id);
+    const archiving = slots?.list(params.workspaceId) ?? [];
 
     let receipts: readonly DaemonArchiveRecoveryReceipt[] | null = null;
     try {
@@ -1211,7 +1203,12 @@ export function createDaemonWorktreeRecoveryHost(
 
     const entries: WorktreeRecoveryDescription[] = [];
     for (const operation of scan.operations) {
-      if (!params.operationId && running.has(operation.record.operationId)) {
+      if (
+        (!params.operationId && running.has(operation.record.operationId)) ||
+        archiving.some(
+          ({ operationId }) => operationId === operation.record.operationId,
+        )
+      ) {
         continue;
       }
       const record = operation.records.find(
@@ -1602,7 +1599,13 @@ export function createDaemonWorktreeRecoveryHost(
   };
 
   return {
-    list: (params) => listInternal(params, 'metadata'),
+    list: async (params) => {
+      const result = await listInternal(params, 'metadata');
+      const archiving = options.removalSlots?.list(params.workspaceId) ?? [];
+      return archiving.length > 0
+        ? { ...result, archiving: [...archiving] }
+        : result;
+    },
 
     resolve: async (params) => {
       assertWriteNamespaceAdmitted('archive_recovery_receipts', ownership);
@@ -2114,17 +2117,21 @@ export function createDaemonWorktreeRecoveryHost(
   };
 }
 
-// The daemon decides whether the reviewed evidence is still current. Only
-// the desktop can recheck live leases, Git and browser state under the
-// existing archive and journal locks. Keep those checks at the effect.
 function reviewedRecoveryHost(
   dataRoot: string,
   owner: PipelineOwnerChannel,
   host: CoreWorktreeRecoveryHost,
+  slots: DaemonWorktreeRecoveryOptions['removalSlots'],
 ): CoreWorktreeRecoveryHost {
+  const isArchiving = async (workspaceId: string): Promise<boolean> => {
+    await slots?.settled();
+    return slots?.holds(workspaceId) === true;
+  };
   return {
     list: (params, context) => host.list(params, context),
     async finish(params, context) {
+      if (await isArchiving(params.workspaceId))
+        return { status: 'refused', check: 'operation-owned' };
       const scan = await readDaemonArchiveJournalOperations(
         dataRoot,
         params.workspaceId,
@@ -2151,6 +2158,8 @@ function reviewedRecoveryHost(
     },
     async setAside(params, context) {
       const { operationId, workspaceId } = params;
+      if (await isArchiving(workspaceId))
+        return { status: 'refused', operationId, check: 'not-eligible' };
       const scan = await readDaemonArchiveJournalOperations(
         dataRoot,
         workspaceId,
@@ -2162,7 +2171,6 @@ function reviewedRecoveryHost(
       );
       if (!target || target.revision !== params.revision)
         return { status: 'refused', operationId, check: 'revision-changed' };
-      // Conflicting but readable copies are precisely what Set aside can preserve.
       if (
         !target.record.worktreeId ||
         !target.records.some(needsDestructiveRecovery) ||
@@ -2191,16 +2199,11 @@ function reviewedRecoveryHost(
         operationId,
         check: 'resolution-not-admitted',
       } as const;
-      // A receipt can outlive every journal copy. A cancelled intent must
-      // start again from current journal evidence.
+      if (await isArchiving(workspaceId)) return refused;
       const receipts = await readDaemonArchiveRecoveryReceipts(
         dataRoot,
         workspaceId,
       ).catch(() => null);
-      // A crashed publication can leave temporary links or an empty receipt
-      // directory. Only the locked writer may normalize it, and it re-checks
-      // the reviewed revision afterwards, so hand the request to it as the
-      // desktop did before. Refusing here would leave the hold stuck.
       if (receipts === null) {
         const answer = await requestRecoveryEffect(owner, context, {
           action: 'owner.worktree.recovery.resolve',
@@ -2270,10 +2273,14 @@ export function createDaemonWorktreeRecoveryModule(
     )
   )
     return createCoreWorktreeRecoveryModule({
-      host: reviewedRecoveryHost(options.dataRoot, owner, host),
+      host: reviewedRecoveryHost(
+        options.dataRoot,
+        owner,
+        host,
+        options.removalSlots,
+      ),
     });
 
-  // No owner transport, or an incomplete transfer of the three writers.
   const recovery = createCoreWorktreeRecoveryModule({ host });
   return {
     ...recovery,

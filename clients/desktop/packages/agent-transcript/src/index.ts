@@ -1,13 +1,3 @@
-/**
- * `@canopy/agent-transcript` — browser-safe, protocol-only home for the agent
- * transcript types, the provider-JSONL parser, and the Portal chat projection.
- *
- * Shared by the desktop app (renderer transcript parser, desktop-shared portal
- * projection, both of which re-export from here) and the hosted web run viewer
- * (`apps/web`, which cannot import `@canopy/desktop-shared`). Keep this package
- * free of Node, Electron, Prisma, Next, React, and Zustand imports; it may
- * depend only on `@canopy/protocol` wire types.
- */
 export * from './types';
 export * from './lib/delegation-transcript';
 export * from './lib/delegation-card-snapshot';

@@ -1,10 +1,3 @@
-/**
- * The provider-event reducer: one provider event in, the canonical chat
- * mutations it commits out. A host supplies its receipt-time turn state, and
- * the few host functions core-runtime cannot import, through one port. Main's
- * chat state service is its only host so far; the core-daemon frame writer
- * composes it next (CAN-9199 I2).
- */
 import { AI_CREDITS_REFUSED_INPUTS_MAX } from '@canopy/agent-transcript/types';
 import {
   applyClaudeTranscriptEvent,
@@ -15,6 +8,10 @@ import {
   applyBotSilentTurnStamp,
   reconcileBotSilentReply,
 } from '@canopy/agent-transcript/lib/bot-silence';
+import {
+  clearHarness,
+  movesToCodex,
+} from '@canopy/agent-transcript/lib/leftover-harness';
 import { supersedeToolInterruptions } from '@canopy/agent-transcript/settlement';
 import {
   initialChatTurnState,
@@ -45,8 +42,12 @@ import type {
 } from '../../queue/chat-turn-state-handoff';
 import { toolResultNeedsRead } from '../../storage/chat-transcript-artifacts';
 import { isPersistedChatMessage } from '../../storage/persisted-chat-message-validation';
+import { resetSessionForHarnessChange } from '../lib/chat-set-model-reducer';
 import { recordedTurnEnd } from '../lib/chat-turn-ends';
-import { succeedInterruptedTurns } from '../lib/chat-turn-succession';
+import {
+  succeedByAcceptedMessage,
+  succeedInterruptedTurns,
+} from '../lib/chat-turn-succession';
 import { sameChatStateValue } from '../lib/same-chat-state-value';
 import {
   isHistoryCandidate,
@@ -78,6 +79,7 @@ import {
   mergePromptMessages,
   preserveProviderVisualReferences,
   reclassifyEmptyCompletionEnd,
+  resumeArchivedChatMutations,
   retiresSupersededPlanExit,
   settleTurnEnds,
   terminalTranscriptTitle,
@@ -88,16 +90,10 @@ import {
   type ProviderEventRuntime,
 } from './provider-event-helpers';
 
-/** `CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE` (desktop-shared types). */
 const CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE = 'canopy_user_prompt_accepted';
 
-/**
- * The reducer's host: receipt-time turn state, which main reads from its
- * `ChatTurnStateHandoff`, and host functions core-runtime cannot import.
- */
 export interface ProviderEventTurnPort {
   now(): number;
-  /** Receipt-time turn state; undefined while loading or Stop-staged. */
   receipt(scope: ChatTurnStateScope): PersistedChatTurnState | undefined;
   stageStop(
     scope: ChatTurnStateScope,
@@ -108,14 +104,11 @@ export interface ProviderEventTurnPort {
   stagedSnapshot(
     stage: ChatTurnStopStage,
   ): { readonly turn: PersistedChatTurnState } | undefined;
-  /** Latest retained record per turn, including intermediate executions. */
   turnRecordsNow(scope: ChatTurnStateScope): readonly ChatTurnRecord[];
-  /** Terminal turns retained past their receipt, by turn id. */
   retainedTerminalTurns(
     scope: ChatTurnStateScope,
   ): ReadonlyMap<string, ChatTurnRecord> | undefined;
   turnOwnership(scope: ChatTurnStateScope): ChatTurnOwnershipSnapshot;
-  /** Whether this host committed the turn's root terminal event. */
   rootTerminalReduced(scope: ChatTurnStateScope, turnId: string): boolean;
   classifyProviderRunEvent(
     data: unknown,
@@ -141,7 +134,6 @@ export interface ProviderEventTurnPort {
   canFollowSettledProviderTurn: ProviderEventRuntime['canFollowSettledProviderTurn'];
 }
 
-/** The fields of main's session diagnostic record this reducer writes. */
 export interface EmptyCompletionDiagnostic {
   version: 1;
   timestamp: string;
@@ -156,10 +148,6 @@ export interface EmptyCompletionDiagnostic {
     | 'unknown';
   emptyCompletionTurnUserMessageId: string;
   emptyCompletionDurationMs?: number;
-  /**
-   * The empty end was recorded as a normal completion because background
-   * input started the turn (CAN-10314), so support can still count it.
-   */
   emptyCompletionSuppressed?: 'background_input';
 }
 
@@ -177,31 +165,14 @@ export interface ProviderEventInput extends ChatScopeKey {
   mutationId?: string;
   source?: 'provider' | 'terminal';
   turnUserMessageId?: string;
+  readonly relocateQueuedPrompt?: true;
   explicitStop?: {
     readonly userMessageId: string;
     readonly executionTurnId?: string;
   };
-  /**
-   * Set when the event belongs to a turn that runs with the Bot rules: the
-   * user message that opened it. Its latest `[SILENCE]` reply is then marked
-   * silent in this event's own write (BOTS-05).
-   */
   botTurnOpeningMessageId?: string;
-  /**
-   * Called once the event's commit holds its place in the scope's commit
-   * order. Its producer may then submit its next event without waiting for
-   * this commit to be durable (group commit); see
-   * `lib/session-event-commit-pipeline.ts`.
-   */
   onCommitQueued?: () => void;
-  /** A command receipt that becomes durable with this event's commit. */
   commandResult?: ChatMutationOptions['commandResult'];
-  /**
-   * Runs at the event's commit point, after the transaction's mutations are
-   * built and before they publish; a throw publishes nothing. A remote
-   * sender's prompt holds its pairing check here (CAN-7877). Omitted, the
-   * event commits exactly as before.
-   */
   beforePublish?: () => void;
 }
 
@@ -212,34 +183,20 @@ export interface ProviderEventReduction {
   canonicalAdmissionOwnerTurnUserMessageId?: string;
   shouldResolveInputHistory: boolean;
   emptyCompletionDiagnostic?: EmptyCompletionDiagnostic;
-  /** Canonical mode: the receipt turn this root terminal ends; fenced once committed. */
   rootTerminalTurnId?: string;
   terminalAttributionAmbiguous?: boolean;
-  /** Interrupted turns this prompt started instead of resuming. */
   abandonedTurns?: string[];
-  /** Tool occurrences this event's committed blocks map to, for the Portal. */
   admissionTools: ToolOccurrenceAdmission[];
-  /** A mapping bound stopped the capture; the excess stays preview-only. */
   admissionLimited: boolean;
 }
 
-/**
- * Canonical mode: an event can report its own failure, but only canonical
- * state starts, runs or revives a root turn. While a canonical turn runs,
- * status and the active turn come from receipt-time state. The durable
- * `turn` stays as committed; only a handoff snapshot advances it.
- */
 export function projectReceiptRuntime(
   port: ProviderEventTurnPort,
   scope: ChatTurnStateScope,
   runtime: ChatRuntimeState,
-  /** Host writers: project only while a canonical turn runs. */
   onlyRunning = false,
   receiptOverride?: PersistedChatTurnState,
 ): ChatRuntimeState {
-  // Receipt state can still be loading, and an end receipt precedes its
-  // durable settle: a running committed turn stays authoritative until the
-  // snapshot that settles it commits, together with its timer close.
   const receipt = port.receipt(scope);
   const turn =
     receiptOverride ??
@@ -267,13 +224,16 @@ export function projectReceiptRuntime(
     : { ...projected, turn: runtime.turn };
 }
 
-/**
- * Canonical status follows lifecycle receipts, which precede delivery of a
- * turn's own output: a committed settled status is not yet a settled
- * provider stream. Output is admitted (content only) while a receipt turn
- * runs, and for the turn that just ended on its own until its root terminal
- * event is reduced; a stopped turn's output, and later frames, are not.
- */
+export const REPLACED_SESSION_FIELD = 'canopy_replaces_session_id';
+export const REPLACED_SESSION_MOVED = 'replaced_session_moved';
+
+export function replacedSessionId(data: unknown): string | undefined {
+  if (!isRecord(data) || data.type !== 'system' || data.subtype !== 'init')
+    return undefined;
+  const replaced = data[REPLACED_SESSION_FIELD];
+  return typeof replaced === 'string' ? replaced : undefined;
+}
+
 function deliversReceiptTurnOutput(
   port: ProviderEventTurnPort,
   scope: ChatTurnStateScope,
@@ -285,11 +245,6 @@ function deliversReceiptTurnOutput(
   return trailingEndedTurn(port, scope, turn, tab) !== undefined;
 }
 
-/**
- * The turn that just ended on its own, while its root terminal is still
- * unreduced. Receipt runs ahead of admission, so its last frames can arrive
- * after the next turn's start commits; they are still that turn's output.
- */
 function trailingEndedTurn(
   port: ProviderEventTurnPort,
   scope: ChatTurnStateScope,
@@ -305,10 +260,6 @@ function trailingEndedTurn(
     : undefined;
 }
 
-/**
- * The turn whose end the chat recorded last, by end time. On a tie the later
- * entry wins: entries keep the order their ends were first recorded in.
- */
 function lastEndedTurnId(
   ends: PersistedChatTab['turnEnds'],
 ): string | undefined {
@@ -346,7 +297,7 @@ export async function reduceProviderEvent(
   let activityOnly = false;
   const admissionTools: ToolOccurrenceAdmission[] = [];
   let admissionLimited = false;
-  let admissionBytes = 2; // JSON array brackets, plus separators below.
+  let admissionBytes = 2;
   let shouldResolveInputHistory = false;
   let canonicalAdmissionRejectionReason: string | undefined;
   let canonicalAdmissionOwnerTurnUserMessageId: string | undefined;
@@ -459,7 +410,6 @@ export async function reduceProviderEvent(
       type: 'tool_result',
       toolUseId: lateMessageId,
       toolName: 'command',
-      // Same fallback as the shared parser's command_execution result.
       output:
         nativeItem.aggregated_output.length > 0
           ? nativeItem.aggregated_output
@@ -516,8 +466,6 @@ export async function reduceProviderEvent(
         (entry) =>
           entry.tab.id === input.chatId && entry.tab.autoArchive === true,
       );
-  // Canonically only a host prompt or a fresh start after the archive cutoff
-  // restores the chat; content shape alone is replayable (contracts §5).
   const resumesArchive =
     archivedCandidate !== undefined &&
     port.shouldResumeAutoArchivedChat(data) &&
@@ -537,9 +485,6 @@ export async function reduceProviderEvent(
   if (!tab || tab.kind === 'file') {
     throw new Error(`Provider event targets missing chat ${input.chatId}`);
   }
-  // The own-card point lookup also hydrates paged-out/restarted cards.
-  // Stream rows are immutable after creation, including in archives;
-  // descriptor publication, not ingestion, owns their durable display.
   if (
     streamDelegation &&
     messageAnchor &&
@@ -636,17 +581,12 @@ export async function reduceProviderEvent(
       runtime,
       tab,
     );
-  // Only a current turn admits settled content (contracts §1): a revival
-  // flag or an untagged continuation is not one.
   const startsOrAcknowledgesTurn =
     data.type === 'canopy_user_prompt' ||
     data.type === CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE;
   const reconcilesEmptyCompletion =
     runtime?.error?.code === 'empty_completion' &&
     activeTurnUserMessageId === input.turnUserMessageId;
-  // Canonical binding can name a merged steer instead of the dispatch that
-  // started the turn; a dispatch that still holds its owner is not stale,
-  // and neither is the trailing output of the turn that just ended.
   const scope = {
     projectId: input.projectId,
     worktreeId: input.worktreeId,
@@ -682,10 +622,6 @@ export async function reduceProviderEvent(
       false,
     ) &&
     (staleOwner || providerTurnIsSettled);
-  // A turn background input started can end without a reply (CAN-10314); its
-  // late output is still its reply, as empty-completion recovery takes it for
-  // a person's turn. Only for the turn that ended last, and only while it
-  // still shows nothing: once any reply follows its prompt, it takes no more.
   const takesSilentTurnLateOutput =
     settledAgainstTurn &&
     !staleOwner &&
@@ -707,9 +643,11 @@ export async function reduceProviderEvent(
     canonicalAdmissionOwnerTurnUserMessageId = activeTurnUserMessageId;
     return finish([]);
   }
-  // Format 4 scopes only: stream a final Codex tool body into its
-  // artifact here, under this transaction, so the reducer below never
-  // builds the whole body. Absent port: unchanged legacy reduction.
+  const replaced = replacedSessionId(data);
+  if (replaced !== undefined && replaced !== tab.sdkSessionId) {
+    canonicalAdmissionRejectionReason = REPLACED_SESSION_MOVED;
+    return finish([]);
+  }
   const transcriptFields = context.transcriptFields;
   const preparedCodexItem =
     transcriptFields && data.type === 'codex'
@@ -778,7 +716,10 @@ export async function reduceProviderEvent(
             ? data.canopy_resumes_user_message_id
             : undefined,
         )
-      : undefined;
+      : data.type === CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE &&
+          typeof data.canopy_turn_user_message_id === 'string'
+        ? succeedByAcceptedMessage(tab, data.canopy_turn_user_message_id)
+        : undefined;
   abandonedTurns = succession?.abandoned ?? [];
   const trustedTab = port.applyTrustedEventMetadata(tab, data, now);
   const eventTab =
@@ -789,23 +730,28 @@ export async function reduceProviderEvent(
   const existingPromptIndex = eventTab.messages.findIndex(
     (message) => message.id === data.canopy_turn_user_message_id,
   );
+  const acceptingDrain =
+    data.type === CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE &&
+    input.relocateQueuedPrompt === true &&
+    eventTab.messages[existingPromptIndex]?.role === 'user';
   const reordersExistingPrompt =
-    data.type === 'canopy_user_prompt' &&
+    (data.type === 'canopy_user_prompt' || acceptingDrain) &&
     existingPromptIndex >= 0 &&
     existingPromptIndex < eventTab.messages.length - 1;
-  if (data.type === 'canopy_user_prompt') {
+  if (data.type === 'canopy_user_prompt' || acceptingDrain) {
     base = {
       ...base,
       messages: mergePromptMessages(
         base.messages,
-        data,
+        acceptingDrain
+          ? { canopy_turn_user_message_id: data.canopy_turn_user_message_id }
+          : data,
         (current.tabsFile.pendingQuestions ?? []).filter(
           (question) => question.chatId === input.chatId,
         ),
       ),
     };
   }
-  // A prompt sent again and accepted no longer failed (CAN-9973).
   const resentId =
     data.type === CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE &&
     typeof data.canopy_turn_user_message_id === 'string' &&
@@ -826,7 +772,6 @@ export async function reduceProviderEvent(
     input.providerType ??
     tab.providerType ??
     (tab.model ? port.getProviderForModel(tab.model) : 'claude');
-  // Canonical turn state owns root timers and status; the parser folds content.
   const rootTurnOptions: { rootTurnMode: 'canonical-content-only' } = {
     rootTurnMode: 'canonical-content-only',
   };
@@ -843,7 +788,6 @@ export async function reduceProviderEvent(
       : data.type === 'codex' && isRecord(data.event)
         ? applyCodexTranscriptEvent(base, data.event, {
             now,
-            // CAN-5727: Codex names the turn's input on the wrapper.
             ...(typeof data.canopy_turn_user_message_id === 'string'
               ? { wrapperTurnUserMessageId: data.canopy_turn_user_message_id }
               : {}),
@@ -883,11 +827,6 @@ export async function reduceProviderEvent(
   void _taskTodos;
   void _lastEventAt;
   void _codexThreads;
-  // A Bot's silent turn (BOTS-05) is stamped on its root terminal event by
-  // the turn's owner; the stamp marks the final reply `silent` for every
-  // harness. While the turn runs, its latest `[SILENCE]` reply is marked in
-  // the write that stores it: the turn's lifecycle end can close its timer
-  // before the stamped terminal event commits.
   const trustedReducedMessages = preserveProviderVisualReferences(
     tab.messages,
     applyBotSilentTurnStamp(
@@ -922,7 +861,6 @@ export async function reduceProviderEvent(
         eventTab.turnDiffs?.[effectiveTurnUserMessageId],
       )
     : undefined;
-  // Read only when the turn shows nothing, the one case it decides.
   const turnAllowsNoReply =
     turnHasVisibleOutput === false &&
     effectiveTurnUserMessageId !== undefined &&
@@ -934,9 +872,6 @@ export async function reduceProviderEvent(
         ...eventTab.pendingPlanExit,
         source: pendingPlanSource,
       })) ||
-    // A provider prompt that first writes an admitted send retires its
-    // waiting request (CAN-5431). A replayed
-    // prompt is already committed and leaves any newer request alone.
     (data.type === 'canopy_user_prompt' &&
       typeof data.canopy_turn_user_message_id === 'string' &&
       existingPromptIndex < 0 &&
@@ -951,14 +886,23 @@ export async function reduceProviderEvent(
             eventTab.automaticTitleState === 'closed' ? 'closed' : 'pending',
         }
       : {}),
-    providerType: reduced.providerType ?? provider,
+    providerType:
+      input.providerType === 'ollama' &&
+      (tab.model === undefined
+        ? (tab.providerType ?? 'ollama')
+        : port.getProviderForModel(tab.model)) === 'ollama'
+        ? 'ollama'
+        : (reduced.providerType ?? provider),
     messages: eventTab.messages,
     ...(clearPendingPlanExit ? { pendingPlanExit: undefined } : {}),
     ...(clearPendingPlanExit ? { pendingPlanExitRequestId: undefined } : {}),
   };
-  // A notice this event raised names the turn it interrupted, so an
-  // acceptance ends only earlier interruptions, after a restart too
-  // (CAN-8555 I2).
+  if (movesToCodex(tab, metadataTab)) {
+    clearHarness(metadataTab);
+    metadataTab.executionHarness = 'codex';
+    if (tab.sdkSessionId && metadataTab.sdkSessionId === tab.sdkSessionId)
+      resetSessionForHarnessChange(tab, metadataTab);
+  }
   const raisedUsageLimitBanner = persistedMetadata.llmProviderUsageLimitBanner;
   if (
     raisedUsageLimitBanner !== undefined &&
@@ -970,15 +914,11 @@ export async function reduceProviderEvent(
       interruptedTurnId: effectiveTurnUserMessageId,
     };
   }
-  // CAN-5727: a refusal this event raised also joins the chat's refused
-  // inputs, which outlive the mark a later turn clears. A mark carried from
-  // an earlier event is not raised again.
   const raisedRefusal = persistedMetadata.aiCreditsNoBillingSource;
   const carriedRefusal = eventTab.aiCreditsNoBillingSource;
   const refusedId = raisedRefusal?.userMessageId;
   if (
     raisedRefusal !== undefined &&
-    // Only main's own billing verdict holds a schedule, never error text.
     raisedRefusal.stamped === true &&
     refusedId !== undefined &&
     (carriedRefusal?.detectedAt !== raisedRefusal.detectedAt ||
@@ -1001,12 +941,6 @@ export async function reduceProviderEvent(
       },
     ].slice(-AI_CREDITS_REFUSED_INPUTS_MAX);
   }
-  // The prompt that starts the chat turns off an Auto that would move it
-  // to another provider (CAN-8186, CAN-8210). It has no pairing check of
-  // its own: it rides this prompt commit. A remote send's pairing is
-  // checked before its provider handoff; this commit can follow a handoff
-  // whose pairing has gone since, and the clear only records that the turn
-  // ran manual on the chat's provider, granting nothing.
   if (
     data.type === 'canopy_user_prompt' &&
     existingPromptIndex < 0 &&
@@ -1014,10 +948,6 @@ export async function reduceProviderEvent(
     port.autoMovesStartingChat(metadataTab)
   )
     delete metadataTab.modelSelectionMode;
-  // Init publishes the child's own session id. Consume the one-shot
-  // source cutoff in that same durable commit: compatibility callbacks
-  // run after ingestion and can already see the new id, so they cannot
-  // reliably distinguish a pending fork from an initialized child.
   if (
     data.type === 'system' &&
     data.subtype === 'init' &&
@@ -1031,15 +961,14 @@ export async function reduceProviderEvent(
       delete metadataTab.forkedFrom.resumePointRequired;
     }
   }
-  // Output from the active provider advances the conversation past what
-  // every parked session holds, including a hidden continuation that adds
-  // no user turn, so none of them can be resumed any more (CAN-6445).
-  if (metadataTab.providerSessions !== undefined && turnHasVisibleOutput) {
+  if (
+    metadataTab.providerSessions !== undefined &&
+    turnHasVisibleOutput &&
+    data.type !== 'turn_diff'
+  ) {
     delete metadataTab.providerSessions;
   }
   const currentRuntime = current.runtimeByChatId[tab.id];
-  // That late output is content only: the turn it belongs to stays ended, so
-  // its status, error, active turn and session stay as its end left them.
   const reducedRuntime =
     takesSilentTurnLateOutput && currentRuntime !== undefined
       ? { ...currentRuntime, lastActivityAt: now }
@@ -1074,8 +1003,6 @@ export async function reduceProviderEvent(
     effectiveTurnUserMessageId,
   );
   if (turnEnds !== metadataTab.turnEnds) metadataTab.turnEnds = turnEnds;
-  // The auto-archive marker belongs to one turn (CAN-6014): the event's own
-  // turn when its agent sets it, else the one running now.
   const liveTurn =
     stagedTurn ??
     port.receipt({
@@ -1101,8 +1028,6 @@ export async function reduceProviderEvent(
     if (owner === undefined) delete metadataTab.autoArchiveTurnId;
     else metadataTab.autoArchiveTurnId = owner;
   }
-  // An empty completion fails its turn, so it drops that turn's marker like
-  // any other failed turn.
   if (
     nextRuntime.error?.code === 'empty_completion' &&
     currentRuntime?.error?.code !== 'empty_completion' &&
@@ -1187,8 +1112,6 @@ export async function reduceProviderEvent(
           );
     if (executionId !== undefined) {
       const candidate = candidates.get(executionId);
-      // An autonomous or unbound execution's tag is only the anchor it ran
-      // under (a Codex provider-owned run's), so its marker decides.
       if (
         candidate !== undefined &&
         (taggedInputId === undefined ||
@@ -1200,8 +1123,6 @@ export async function reduceProviderEvent(
         rootTerminalTurnId = executionId;
       else terminalAttributionAmbiguous = candidates.size > 0;
     } else if (taggedInputId !== undefined) {
-      // A complete owner's recorded inputs prove the match; candidates with
-      // unknown inputs (turns from before input retention) then can't take it.
       if (
         matches.length === 1 &&
         (matches[0]?.[1].complete === true ||
@@ -1224,8 +1145,6 @@ export async function reduceProviderEvent(
           rootTerminalTurnId,
         ]),
       );
-    // A turn that failed before its provider started it has no canonical
-    // turn to record its end, so its terminal records it, as develop did.
     if (
       effectiveTurnUserMessageId !== undefined &&
       recordedTurnEnd(metadataTab.turnEnds, effectiveTurnUserMessageId) ===
@@ -1241,8 +1160,6 @@ export async function reduceProviderEvent(
         now,
       );
   }
-  // The shared reducer reopens a settled turn's timer in place; main
-  // never commits that edit to settled history (see the guard).
   const mayRecoverInterruptedTurn =
     runtime?.status === 'interrupted' ||
     (effectiveTurnUserMessageId !== undefined &&
@@ -1291,14 +1208,7 @@ export async function reduceProviderEvent(
     ]);
   }
   const mutations: ChatCoreMutation[] = archivedCandidate
-    ? [
-        {
-          type: 'archive.removed',
-          archiveEntryId: archivedCandidate.tab.id,
-          chatId: archivedCandidate.tab.id,
-        },
-        { type: 'tab.created', tab: archivedCandidate.tab },
-      ]
+    ? resumeArchivedChatMutations(archivedCandidate)
     : [];
   const metadataPatch = buildTabMetadataPatch(tab, metadataTab);
   if (Object.keys(metadataPatch).length > 0) {
@@ -1329,10 +1239,6 @@ export async function reduceProviderEvent(
       (existing !== message &&
         JSON.stringify(existing) !== JSON.stringify(message))
     ) {
-      // A delegation card and its rows can update after this window or
-      // a renderer page has moved on. Position them so neither storage
-      // nor a client appends them to the tail. Storage ignores the
-      // position for rows it already holds.
       const afterMessageId =
         !streamDelegation &&
         messageAnchor !== undefined &&
@@ -1360,9 +1266,6 @@ export async function reduceProviderEvent(
         for (const block of message.blocks) {
           if (block.type !== 'text' || !block.asyncQuestion) continue;
           const { requestId, questions } = block.asyncQuestion;
-          // Started/completed/replayed events share one durable request.
-          // Settled records are deliberately retained so replay cannot
-          // make a previously answered or dismissed question actionable.
           if (
             (current.tabsFile.pendingQuestions ?? []).some(
               (question) =>
@@ -1447,10 +1350,6 @@ export async function reduceProviderEvent(
     ...nextRuntime,
     ...(refreshCapabilities ? { steeringCapabilities: capabilities } : {}),
   };
-  // Every commit journals and rewrites the scope indexes, so an event
-  // whose only change is a fresher lastActivityAt is not committed; the
-  // next other commit, or the persist interval, carries it. Turn-boundary
-  // events always commit: their mutation IDs record prompt acceptance.
   if (
     mutations.length === 0 &&
     !checkpoint &&

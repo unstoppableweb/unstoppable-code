@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// Pure desktop → telemetry-wire mappers (CAN-402).
-//
-// These helpers translate desktop domain shapes (`AgentAuditEntry`,
-// `TrackedPlanData`, `WorktreePrStatus`, `WorktreeSummaryData`) into the
-// `@canopy/protocol` telemetry ingest payloads. They are pure (no I/O, no
-// crypto, no Electron) so they stay testable and pass
-// `npm run check:electron-boundary`. The main-process telemetry-sync service
-// owns the side-effecting parts: reading transcripts, computing `contentHash`
-// (SHA-256), resolving cloud credentials, queueing, and uploading.
-//
-// Every free-text field is run through {@link redactSecrets} here so a secret
-// can never reach a payload regardless of which trigger built it.
-// ---------------------------------------------------------------------------
-
 import {
   ATTENTION_DETAIL_MAX_CHARS,
   clampTelemetryClientId,
@@ -56,20 +41,8 @@ import type {
   PipelineRunUsageEvent,
 } from '@canopy/execution-engine/types/observability';
 import { redactSecrets } from '@canopy/execution-engine/lib/redaction';
+import { redactSerializedLines } from '@canopy/protocol/secret-redaction/json';
 
-/**
- * Exhaustive value-level mapping from every desktop `AgentAuditEventType` to
- * its telemetry wire counterpart, or `null` when the audit event type is
- * deliberately audit-only and must not be uploaded to cloud telemetry (e.g.
- * it has no paired protocol + web Prisma enum value yet).
- *
- * This `Record<AgentAuditEventType, ...>` is typed against the full union, so
- * adding a new `AgentAuditEventType` forces a compile-time decision here —
- * either map it to the matching `TelemetryEventType` or explicitly mark it
- * `null` with a comment. This is what `tsc:check` actually enforces (the
- * type-level assertions in `telemetry-protocol-fidelity.test.ts` are not
- * checked by Jest's SWC transform).
- */
 export const AUDIT_EVENT_TELEMETRY_MAPPING: Record<
   AgentAuditEventType,
   TelemetryEventType | null
@@ -81,7 +54,6 @@ export const AUDIT_EVENT_TELEMETRY_MAPPING: Record<
   pipeline_agent_turn: 'pipeline_agent_turn',
   pipeline_advisor: 'pipeline_advisor',
   pr_generation: 'pr_generation',
-  // Audit-only: no paired protocol + web Prisma enum value yet.
   pr_split_planning: null,
   commit_message_generation: 'commit_message_generation',
   branch_naming: 'branch_naming',
@@ -89,40 +61,22 @@ export const AUDIT_EVENT_TELEMETRY_MAPPING: Record<
   automation_if_command_generation: 'automation_if_command_generation',
   worktree_summary: 'worktree_summary',
   chat_summary: 'chat_summary',
-  // Audit-only: no paired protocol + web Prisma enum value yet.
   chat_handoff_summary: null,
   archive_summary: 'archive_summary',
   worktree_plan_chat: 'worktree_plan_chat',
   worktree_plan_diagram: 'worktree_plan_diagram',
-  // Audit-only: no paired protocol + web Prisma enum value yet.
   code_review_annotations: null,
-  // Audit-only: no paired protocol + web Prisma enum value yet.
   code_review_diagram: null,
-  // Audit-only: no paired protocol + web Prisma enum value yet.
   local_memory_consolidation: null,
-  // Audit-only: no paired protocol + web Prisma enum value yet.
   local_memory_chat_profile: null,
-  // Audit-only: a local scan over the user's own requests.
   skill_suggestion_scan: null,
-  // Audit-only: a delegation run is local cost attribution, not a chat turn.
   managed_delegation: null,
 };
 
 export interface TruncateToBytesOptions {
-  /**
-   * When true, after byte-truncating, cut back to the last newline so the
-   * result never ends mid-line. For JSONL bodies this guarantees a clipped
-   * body never emits a corrupt trailing (partial) line that would fail
-   * `JSON.parse` on read. When the truncated slice contains no newline the
-   * single (partial) line is kept as-is \u2014 dropping it would lose everything.
-   */
   lineAware?: boolean;
 }
 
-/**
- * Truncate a UTF-8 string to at most `maxBytes` bytes without splitting a
- * multi-byte sequence. Browser-safe (TextEncoder/TextDecoder, no Buffer).
- */
 export function truncateToBytes(
   text: string,
   maxBytes: number,
@@ -134,9 +88,6 @@ export function truncateToBytes(
     return text;
   }
   const decoder = new TextDecoder('utf-8', { fatal: false });
-  // A byte-slice can split a multi-byte sequence at the boundary; the lossy
-  // decode turns that partial tail into a U+FFFD replacement char. Strip any
-  // trailing replacement chars so the result never exceeds `maxBytes`.
   const truncated = decoder
     .decode(encoded.subarray(0, maxBytes))
     .replace(/\uFFFD+$/, '');
@@ -149,56 +100,27 @@ export function truncateToBytes(
   return truncated;
 }
 
-/** Byte length of a UTF-8 string. */
 export function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
-/**
- * Tiny non-cryptographic FNV-1a 32-bit hash rendered as 8 lowercase hex chars.
- * Browser-safe (no `node:crypto`) so this module stays pure for
- * `check:electron-boundary`. The server's `clampId` uses the identical
- * algorithm so a long id clamps to the same key on both sides.
- */
-/**
- * Clamp a free-text/display string to at most `maxLen` characters by plain
- * truncation. For values where collisions don't matter (labels, names, titles,
- * urls, review status, content hash).
- */
 export function clampText(value: string, maxLen: number): string {
   return value.length <= maxLen ? value : value.slice(0, maxLen);
 }
 
-/**
- * Collision-safe clamp for correlation-key ids. Delegates to the protocol's
- * {@link clampTelemetryClientId} so the desktop and the server derive the same
- * ids (the server recomputes a checkout's namespaced ids, CAN-3517).
- */
 export function clampId(value: string, maxLen: number): string {
   return clampTelemetryClientId(value, maxLen);
 }
 
-/**
- * Redact and hard-cap a free-text body for the encrypted `body` tier.
- *
- * Bodies are transcript JSONL (one JSON event per line), so truncation is
- * line-aware: a clipped body ends on a complete line and never emits a corrupt
- * trailing partial line. `maxBytes` defaults to the ambient
- * {@link MAX_TELEMETRY_BODY_BYTES} (1 MiB); the explicit full-session share
- * path passes a higher cap.
- */
 export function prepareTelemetryBody(
   text: string,
   maxBytes: number = MAX_TELEMETRY_BODY_BYTES,
 ): string {
-  return truncateToBytes(redactSecrets(text), maxBytes, { lineAware: true });
+  return truncateToBytes(redactSerializedLines(text), maxBytes, {
+    lineAware: true,
+  });
 }
 
-/**
- * Map a per-data-type sharing visibility to the wire `shareScope`. `'off'`
- * returns null (that data type does not upload); every other value is already a
- * valid {@link TelemetryShareScope}.
- */
 export function mapVisibilityToShareScope(
   visibility: TelemetrySharingVisibility,
 ): TelemetryShareScope | null {
@@ -208,7 +130,6 @@ export function mapVisibilityToShareScope(
   return visibility;
 }
 
-/** Build a sparse tool-count map, dropping every zero category. */
 export function toSparseToolCounts(
   counts: AgentAuditEntry['toolCounts'],
 ): TelemetryToolCountMap | undefined {
@@ -264,41 +185,16 @@ function mapObservedCost(
 }
 
 export interface TurnMappingOptions {
-  /** Reconstructed transcript text (already loaded by the service). */
   transcriptBody?: string;
-  /**
-   * Override the per-turn encrypted `body` byte cap. Defaults to the ambient
-   * {@link MAX_TELEMETRY_BODY_BYTES}; the explicit full-session run-share path
-   * passes {@link MAX_TELEMETRY_SHARE_BODY_BYTES} so a big shared turn retains
-   * more than ambient.
-   */
   maxBodyBytes?: number;
 }
 
-/**
- * Narrow a desktop `AgentAuditEventType` to the telemetry wire union via
- * {@link AUDIT_EVENT_TELEMETRY_MAPPING}. Desktop can grow audit event types
- * ahead of the telemetry ingest contract (which requires a paired protocol +
- * web Prisma enum change); event types mapped to `null` there return `null`
- * here and stay local-only.
- */
 export function toTelemetryEventType(
   eventType: AgentAuditEntry['eventType'],
 ): TelemetryEventType | null {
   return AUDIT_EVENT_TELEMETRY_MAPPING[eventType];
 }
 
-/**
- * True when a locally recorded turn duration is worth putting on the wire.
- *
- * `transcript_turns.duration_ms` is an INTEGER column, so a value above
- * {@link MAX_TELEMETRY_TURN_DURATION_MS} (7 days) is both semantically
- * meaningless and physically unpersistable — one such turn made every ingest
- * batch carrying it fail permanently, and the desktop outbox replayed it
- * forever (CAN-3106). Non-finite, fractional, and negative values are rejected
- * on the same basis: they can only come from a corrupt clock or a stale
- * `startedAt`, never from a real turn.
- */
 export function isPlausibleTurnDurationMs(
   durationMs: number | undefined,
 ): durationMs is number {
@@ -310,20 +206,10 @@ export function isPlausibleTurnDurationMs(
   );
 }
 
-/**
- * Map a terminal `AgentAuditEntry` to a `TelemetryTurnPayload`. Drops local
- * bookkeeping fields (`error`, `sdkSessionId`, `pipelineName`, `repoLabel`,
- * `linkTarget`, `jobId`, `stepId`, `attempt`) and renames client correlation
- * refs. `contentHash` is intentionally left for the service to set. Returns
- * `null` for audit event types that are not part of the telemetry wire
- * contract yet (see {@link toTelemetryEventType}); those turns are not
- * uploaded.
- */
 export function mapAuditEntryToTurnPayload(
   entry: AgentAuditEntry,
   options: TurnMappingOptions = {},
 ): TelemetryTurnPayload | null {
-  // Cursor local experiments are not in the hosted telemetry provider contract.
   if (
     entry.provider === 'cursor' ||
     entry.provider === 'copilot' ||
@@ -340,10 +226,6 @@ export function mapAuditEntryToTurnPayload(
     eventType,
     status: entry.status,
     provider: entry.provider,
-    // `label` is a fixed, event-type-derived display string (see
-    // observability `labelForEventType` and the constant helper labels), never
-    // user free-text, so it is sent verbatim. If a user-controlled value is
-    // ever routed into `label`, run it through `redactSecrets` here.
     label: clampText(entry.label, MAX_TELEMETRY_LABEL_LENGTH),
     startedAt: entry.startedAt,
     tokens: mapTokenTotals(entry.tokens),
@@ -362,13 +244,6 @@ export function mapAuditEntryToTurnPayload(
   if (entry.completedAt !== undefined) {
     payload.completedAt = entry.completedAt;
   }
-  // Only a plausible, storable duration reaches the wire (CAN-3106). A
-  // non-finite, negative, fractional, or multi-day value is never a real turn —
-  // it is a stale `startedAt` or an entry that was never finalized — and
-  // `transcript_turns.duration_ms` is an INTEGER column, so an over-ceiling
-  // value made the whole batch permanently unpersistable and the outbox
-  // replayed it forever. Omitting the field keeps every sibling field of a
-  // genuinely useful turn instead of dropping the batch.
   if (isPlausibleTurnDurationMs(entry.durationMs)) {
     payload.durationMs = entry.durationMs;
   }
@@ -420,10 +295,6 @@ export function mapAuditEntryToTurnPayload(
     );
   }
 
-  // Subscription attribution. Routed turns are billed to UD AI Credits, not a
-  // native subscription, so we emit only the `aiCreditsRouted` flag and never
-  // the account fields. Non-routed turns carry the attributed account when
-  // desktop was able to snapshot it.
   if (entry.aiCreditsRouted === true) {
     payload.aiCreditsRouted = true;
   } else {
@@ -456,25 +327,10 @@ export function mapAuditEntryToTurnPayload(
 }
 
 export interface PlanMappingOptions {
-  /**
-   * Stamp the run's shared chat id onto the plan payload so a shared run's
-   * plans are scopable by `(worktreeId, clientChatId)` and bounded by
-   * `createdAt` (CAN-396). Plans are worktree-keyed and land with
-   * `clientChatId = null` by default; the ambient path omits this.
-   */
   clientChatId?: string;
-  /**
-   * Override the plan `body` byte cap. Defaults to the ambient
-   * {@link MAX_TELEMETRY_BODY_BYTES}; the full-session share path may pass a
-   * higher cap.
-   */
   maxBodyBytes?: number;
 }
 
-/**
- * Map a `TrackedPlanData` to a `TelemetryPlanPayload`. The plan content becomes
- * the redacted/capped encrypted `body`; `contentHash` is left for the service.
- */
 export function mapTrackedPlanToPlanPayload(
   plan: TrackedPlanData,
   options: PlanMappingOptions = {},
@@ -500,9 +356,6 @@ export function mapTrackedPlanToPlanPayload(
   if (body.length > 0) {
     payload.body = body;
   }
-  // Implementation is considered started once the plan is approved (every
-  // implement path — chat, plan-explore, activity panel, and pipeline — stamps
-  // approvedAt) or, for legacy plans, once an execution is linked. (CAN-373 F4.)
   const implementationStartedAt =
     plan.approvedAt ??
     (plan.linkedExecutionIds.length > 0 ? plan.updatedAt : undefined);
@@ -512,11 +365,6 @@ export function mapTrackedPlanToPlanPayload(
   return payload;
 }
 
-/**
- * Map a `WorktreePrStatus` to per-repo pull-request payloads. Repos with a null
- * status are skipped. PR metadata is non-sensitive rollup data; only the
- * free-text `title` is defensively redacted.
- */
 export function mapWorktreePrStatusToPayloads(
   status: WorktreePrStatus,
 ): TelemetryPullRequestPayload[] {
@@ -540,8 +388,6 @@ export function mapWorktreePrStatusToPayloads(
       prUpdatedAt: pr.updatedAt,
       lastCheckedAt: status.lastCheckedAt,
     };
-    // PR open/merge timestamps and diff stats are numeric/timestamp rollup
-    // data (non-sensitive), passed through verbatim without redaction.
     if (pr.openedAt !== undefined) {
       payload.openedAt = pr.openedAt;
     }
@@ -571,12 +417,6 @@ function isPipelineRunStatus(
   );
 }
 
-/**
- * Map a completed-pipeline-run usage event to a `TelemetryPipelineRunPayload`.
- * Returns null when the event is missing a conforming terminal/active status so
- * a malformed event drops rather than poisoning the wire vocabulary. All fields
- * are numeric/timestamp rollup data — no redaction. (CAN-373 F2.)
- */
 export function mapPipelineRunUsageEventToPayload(
   event: PipelineRunUsageEvent,
 ): TelemetryPipelineRunPayload | null {
@@ -614,10 +454,6 @@ export function mapPipelineRunUsageEventToPayload(
   return payload;
 }
 
-/**
- * Flatten a `WorktreeSummaryData` into a single redacted, capped plaintext
- * search abstract for `TelemetryWorktreePayload.summary`.
- */
 export function mapWorktreeSummaryToText(summary: WorktreeSummaryData): string {
   const parts: string[] = [summary.title.trim(), summary.description.trim()];
   for (const highlight of summary.highlights) {
@@ -630,23 +466,6 @@ export function mapWorktreeSummaryToText(summary: WorktreeSummaryData): string {
   return truncateToBytes(redactSecrets(text), MAX_TELEMETRY_SUMMARY_BYTES);
 }
 
-// ---------------------------------------------------------------------------
-// Byte-aware ingest chunking (CAN-401).
-//
-// A single assembled ingest request can be tens of MB (25 plans × 1 MiB, a
-// multi-MiB share turn body, etc.). The self-hosted Next.js standalone server
-// silently truncates a request body past its ~10 MB read limit before the route
-// reads it, so an oversize POST fails with a misleading 400. To stay under that
-// limit we split any assembled request into pieces each at or under a byte
-// budget (`MAX_TELEMETRY_INGEST_BATCH_BYTES`, 8 MiB) AND at or under every
-// collection's per-request count cap, then POST the pieces sequentially. The
-// server upserts every collection idempotently by stable client ids and appends
-// across requests (each piece re-sends the workspace/worktree envelope), so
-// splitting is behavior-preserving — exactly how the existing 100-turn
-// pagination already works, generalized to all collections.
-// ---------------------------------------------------------------------------
-
-/** Mutable per-piece accumulator of a worktree's five nested collections. */
 interface IngestPieceCollections {
   turns: TelemetryTurnPayload[];
   plans: TelemetryPlanPayload[];
@@ -665,17 +484,6 @@ function emptyIngestPieceCollections(): IngestPieceCollections {
   };
 }
 
-/**
- * Reconstruct one ingest request piece from the shared workspace/worktree
- * envelope plus this piece's collection slice.
- *
- * `includeSummary` gates the worktree `summary` string onto piece 0 only (a
- * later piece re-appends the same envelope but must not re-send the latest
- * summary pointer). When `omitEmptyCollections` is true (the emitted piece)
- * empty collection keys are dropped, mirroring `buildRequest`; when false (the
- * byte-measurement skeleton) all five arrays are kept as `[]` so per-item cost
- * accounting is a clean `size + comma`.
- */
 function buildIngestPiece(
   request: TelemetryIngestRequest,
   worktree: TelemetryWorktreePayload,
@@ -688,12 +496,9 @@ function buildIngestPiece(
     ...(worktree.sourceClientLocalId !== undefined
       ? { sourceClientLocalId: worktree.sourceClientLocalId }
       : {}),
-    // The uploading computer rides every piece so a push tap can open the
-    // chat on it (CAN-7218).
     ...(worktree.sourceRelayDeviceId !== undefined
       ? { sourceRelayDeviceId: worktree.sourceRelayDeviceId }
       : {}),
-    // Space identity rides every piece with the id it describes (CAN-3615).
     ...(worktree.notificationSpace !== undefined
       ? { notificationSpace: worktree.notificationSpace }
       : {}),
@@ -705,8 +510,6 @@ function buildIngestPiece(
   if (worktree.clientCreatedAt !== undefined) {
     wt.clientCreatedAt = worktree.clientCreatedAt;
   }
-  // Presence is envelope-shaped (one timestamp, last-write-wins server-side),
-  // so it rides every piece exactly like `status`/`clientCreatedAt`.
   if (worktree.userActiveAt !== undefined) {
     wt.userActiveAt = worktree.userActiveAt;
   }
@@ -738,8 +541,6 @@ function buildIngestPiece(
       ...(request.workspace.memoryExcluded === true
         ? { memoryExcluded: true }
         : {}),
-      // Organization-project provenance (CAN-2948) rides every piece so the
-      // server enforces the same-organization rule on each request.
       ...(request.workspace.sourceProjectId !== undefined
         ? { sourceProjectId: request.workspace.sourceProjectId }
         : {}),
@@ -768,50 +569,12 @@ function buildIngestPiece(
   if (request.fullSession !== undefined) {
     piece.fullSession = request.fullSession;
   }
-  // Attention is a last-write-wins per-(worktree, chat) state, not a collection
-  // that accumulates across pieces, so it rides piece 0 only — exactly like the
-  // worktree `summary` pointer. Repeating it on successors would re-submit the
-  // same transition once per piece; the server's dedupe key would swallow the
-  // duplicates, but there is nothing to gain from sending them.
   if (isFirstPiece && request.attention !== undefined) {
     piece.attention = request.attention;
   }
   return piece;
 }
 
-/**
- * Split one assembled {@link TelemetryIngestRequest} into a sequence of pieces,
- * each of which satisfies BOTH invariants independently:
- *
- *   - `utf8ByteLength(JSON.stringify(piece)) <= maxBytes`
- *   - every collection is within its per-request count cap (turns ≤100,
- *     plans ≤25, pullRequests ≤25, pipelineRuns ≤50, summaries ≤50)
- *
- * Properties (covered by the unit tests):
- *   - The union of all pieces' collections equals the input, order preserved,
- *     no duplicates.
- *   - The shared workspace/worktree envelope (`clientLocalId`, `name`,
- *     `workspaceType`, `branchName`, `status`, `clientCreatedAt`) plus the
- *     scope fields (`shareScope`/`teamId`/`organizationId`/`fullSession`) ride
- *     on EVERY piece; the worktree `summary` string rides on piece 0 only.
- *   - Empty collections → exactly one envelope-only piece (a metadata- or
- *     summary-only sync still sends).
- *   - At least one item is emitted per non-first piece, so a single item that
- *     is itself over `maxBytes` is emitted alone rather than looping forever
- *     (the lowered body caps guarantee a lone item fits in practice).
- *   - Deterministic: no randomness, fixed collection + within-collection order.
- *
- * Cost accounting is O(n): while packing/sizing, each item is serialized once
- * and the envelope skeleton is measured once per summary variant — this routine
- * never re-serializes the growing piece. (The caller's final
- * `JSON.stringify(piece)` at POST time is a separate, unavoidable serialization
- * of the emitted pieces; the one-time guarantee here is about the sizing/packing
- * pass, not the upload.)
- *
- * Both real callers assemble exactly one worktree per request; a request with
- * zero or multiple worktrees is returned unchanged (one piece) rather than
- * reshaped.
- */
 export function splitTelemetryIngestRequest(
   request: TelemetryIngestRequest,
   maxBytes: number,
@@ -825,10 +588,6 @@ export function splitTelemetryIngestRequest(
     return [request];
   }
 
-  // Byte cost of the shared envelope with all five collections kept as `[]`.
-  // The emitted piece omits empty collections, so its serialized size is always
-  // <= (skeletonBytes + Σ itemCost); measuring against this skeleton therefore
-  // keeps every emitted piece safely at or under `maxBytes`.
   const skeletonBytes = (isFirstPiece: boolean): number =>
     utf8ByteLength(
       JSON.stringify(
@@ -850,8 +609,6 @@ export function splitTelemetryIngestRequest(
   const seal = (): void => {
     pieces.push(current);
     current = emptyIngestPieceCollections();
-    // Only piece 0 carries the summary and attention; sealed successors drop
-    // both.
     currentBytes = skeletonBytes(false);
     currentHasItems = false;
   };
@@ -862,15 +619,9 @@ export function splitTelemetryIngestRequest(
     select: (piece: IngestPieceCollections) => T[],
   ): void => {
     for (const item of items) {
-      // +1 for the comma separator between array elements; a small, constant
-      // overestimate (the first element of a collection has no leading comma)
-      // that keeps the emitted piece strictly within budget.
       const itemCost = utf8ByteLength(JSON.stringify(item)) + 1;
       const overCount = select(current).length + 1 > cap;
       const overBytes = currentBytes + itemCost > maxBytes;
-      // Seal only when the current piece already holds at least one item —
-      // otherwise force this (lone, over-budget) item into its own piece so we
-      // always make progress and never loop.
       if ((overCount || overBytes) && currentHasItems) {
         seal();
       }
@@ -906,7 +657,6 @@ export function splitTelemetryIngestRequest(
     (piece) => piece.summaries,
   );
 
-  // Always emit the final (possibly envelope-only) piece.
   pieces.push(current);
 
   return pieces.map((collections, index) =>
@@ -914,23 +664,6 @@ export function splitTelemetryIngestRequest(
   );
 }
 
-/**
- * Scrub and cap a free-text attention `detail` before it can enter a telemetry
- * payload.
- *
- * `detail` is the approving command, the agent's question, the failing error —
- * user- and agent-authored free text — so it runs through the same
- * {@link redactSecrets} path every other free-text telemetry field uses.
- *
- * The cap is {@link ATTENTION_DETAIL_MAX_CHARS} rather than the 32KB body
- * bound, because the only destination is a two-line push body that already
- * spends one line on the branch name: anything longer is truncated by the OS
- * and stored for nothing. Truncation happens here, client-side, so the server
- * never holds more than it can use.
- *
- * Returns `undefined` for absent/blank input so the caller can omit the field
- * entirely rather than sending an empty string.
- */
 export function buildTelemetryAttentionDetail(
   detail: string | undefined,
 ): string | undefined {
@@ -944,25 +677,13 @@ export function buildTelemetryAttentionDetail(
   if (scrubbed.length <= ATTENTION_DETAIL_MAX_CHARS) {
     return scrubbed;
   }
-  // Reserve one character for the ellipsis so the result is always within the
-  // cap the server clamps to.
   const budget = ATTENTION_DETAIL_MAX_CHARS - 1;
   const head = scrubbed.slice(0, budget);
   const lastSpace = head.lastIndexOf(' ');
-  // Only honor a word boundary that leaves a useful amount of text; a single
-  // very long token (a path, a URL) is cut mid-word rather than emptied.
   const body = lastSpace > budget / 2 ? head.slice(0, lastSpace) : head;
   return `${body.trimEnd()}…`;
 }
 
-/**
- * Assemble one wire-ready {@link TelemetryAttention} entry, applying the id
- * clamps and the `detail` scrub/cap in one place so no caller can skip them.
- *
- * `clientWorktreeId` must be the SAME namespaced id the worktree envelope
- * carries — the server rejects an attention entry that references a worktree
- * outside the request.
- */
 export function buildTelemetryAttention(input: {
   clientChatId: string;
   clientWorktreeId: string;

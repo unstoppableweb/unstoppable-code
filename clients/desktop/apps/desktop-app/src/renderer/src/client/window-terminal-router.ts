@@ -11,6 +11,7 @@ import type {
 } from '@canopy/app-core';
 import {
   CanopyErrorPayloadSchema,
+  WORKER_TERMINAL_WRITE_MAX_BYTES,
   WorkerTerminalAttachItemSchema,
   type CanopyErrorPayload,
   type WorkerTerminalAttachItem,
@@ -25,23 +26,12 @@ import type {
   TerminalWindowStream,
 } from '@canopy/desktop-shared/types';
 
-/**
- * Daemon terminals this window reads on its own connection at once. Main's
- * mirror can still hold up to 48 of the host's 64 attachments while Remote
- * Control listens (CAN-8072), so the main and Orchestrator windows share
- * the other 16 at 6 each, and hold at most one per terminal (2 with both
- * windows, under the host's 8).
- */
 export const MAX_WINDOW_TERMINALS = 6;
-/** A dropped stream reattaches after each delay, then returns to the relay. */
 const REATTACH_DELAYS_MS = [250, 1_000, 4_000] as const;
-/** How long a terminal main kept on the relay waits before asking again. */
 const CONNECT_RETRY_MS = 30_000;
-/**
- * A window streaming nothing closes its connection after this, so its lease
- * never keeps an idle daemon running; the next grant connects again.
- */
 const IDLE_CLOSE_MS = 30_000;
+const RELAY_WRITE_MAX_BYTES = 64 * 1024;
+const PASTE_END = '\u001b[201~';
 
 const STREAM_DONE: { readonly done: true } = { done: true };
 
@@ -52,12 +42,10 @@ interface Route {
   subscribers: number;
   phase: Phase;
   grant: TerminalWindowRouteResponse | null;
+  inputDirect: boolean;
   stream: TerminalWindowStream | null;
-  /** Bumped whenever the stream or phase is replaced, so stale reads stop. */
   generation: number;
-  /** Offset just past the last byte delivered from the stream. */
   offset: number;
-  /** Main's relay output, held while the stream, not the relay, is the source. */
   held: (() => void)[];
 }
 
@@ -73,12 +61,10 @@ type Frame =
 export interface WindowTerminalRouterOptions {
   readonly relay: TerminalClient;
   readonly window: TerminalWindowApi;
-  /** Counts one direct delivery, as the relay's output diagnostics do. */
   readonly observeOutput?: (
     event: TerminalOutputEvent,
     startedAt: number,
   ) => void;
-  /** Live bytes read on the window's own connection, for its attention. */
   readonly observeProgress?: (event: TerminalOutputProgressEvent) => void;
   readonly now?: () => number;
   readonly setTimeout?: (callback: () => void, delayMs: number) => void;
@@ -106,6 +92,14 @@ function bytesOf(item: WorkerTerminalAttachItem): Uint8Array {
     : Uint8Array.from(atob(item.data), (char) => char.charCodeAt(0));
 }
 
+function headOf(text: string, maxBytes: number): string {
+  if (text.length * 3 <= maxBytes) return text;
+  const { read } = utf8.encodeInto(text, new Uint8Array(maxBytes));
+  if (read === text.length) return text;
+  const marker = text.endsWith(PASTE_END) ? PASTE_END.length : 0;
+  return text.slice(0, Math.min(read, text.length - marker));
+}
+
 const matches = (
   event: TerminalOutputEvent,
   filter: SubscriptionFilter | undefined,
@@ -115,26 +109,6 @@ const matches = (
     filter.worktreeId === event.worktreeId) &&
   (filter?.terminalId === undefined || filter.terminalId === event.terminalId);
 
-/**
- * The window's terminal client (CAN-8070, CAN-8022 2b-4): main's IPC relay,
- * with each daemon terminal main grants this window read on the window's own
- * connection, so main stops sending it that terminal's bytes.
- *
- * An attach still answers with main's replay, which main reads from the
- * daemon first when it holds none of the terminal's bytes (CAN-8072). Once
- * main grants the terminal, the router delivers main's replay read after
- * the grant and streams live output from its `seq` (main mirrors the
- * daemon's offsets; a `seq` of 0 streams the daemon's whole replay), so the
- * history reads as before. A stream that ends reattaches from
- * its last byte, asking main to grant again first: a reconnect moves grants
- * to a new window instance. A refusal, or three failed reattaches, hands the
- * terminal back: main relays it again, and its replay fills what the stream
- * missed. Relay output is held meanwhile, so nothing is lost or reordered.
- * A stream ending is never a terminal's loss; main alone decides that.
- *
- * Unkeyed shell input and resizes go direct when the grant allows; a Claude
- * terminal's or a keyed write stays on main's IPC.
- */
 export function createWindowTerminalRouter(
   options: WindowTerminalRouterOptions,
 ): TerminalClient {
@@ -147,14 +121,8 @@ export function createWindowTerminalRouter(
     });
   const routes = new Map<string, Route>();
   const listeners = new Set<Listener>();
-  /** Route and release asks per terminal, in order, across route lifetimes. */
   const asks = new Map<string, Promise<unknown>>();
-  /**
-   * Per terminal: main refuses an in-process terminal's ask, which must not
-   * hold a daemon terminal on the relay.
-   */
   const connectAfter = new Map<string, number>();
-  /** Upgrades between their connect and their stream, which an idle close would cut. */
   let upgrading = 0;
   let idleCheck = 0;
 
@@ -168,7 +136,6 @@ export function createWindowTerminalRouter(
 
   const ask = <T>(terminalId: string, call: () => Promise<T>): Promise<T> => {
     const next = (asks.get(terminalId) ?? Promise.resolve()).then(call, call);
-    // Only orders the next ask; the caller handles `next`'s own failure.
     const settled = next.then(
       () => undefined,
       () => undefined,
@@ -187,14 +154,12 @@ export function createWindowTerminalRouter(
     Array.from(routes.values()).filter((route) => route.phase !== 'relay')
       .length;
 
-  /** Connects for a terminal main mirrors in the daemon, or answers false. */
   const connected = async (terminalId: string): Promise<boolean> => {
     const after = connectAfter.get(terminalId);
     if (after !== undefined) {
       if (now() < after) return false;
       connectAfter.delete(terminalId);
     }
-    // The preload answers false for every refusal; a rejection is a defect.
     const ok = await terminalWindow
       .connect({ terminalId })
       .catch((error: unknown) => {
@@ -213,7 +178,6 @@ export function createWindowTerminalRouter(
     terminalId: string,
   ): Promise<TerminalWindowRouteResponse | null> =>
     ask(terminalId, () =>
-      // Main answers null to keep its relay; a rejection is a defect.
       terminalWindow.route({ terminalId }).catch((error: unknown) => {
         reportClientAppError(error);
         return null;
@@ -230,13 +194,6 @@ export function createWindowTerminalRouter(
     });
   };
 
-  /**
-   * Hands a released route's terminal back to main, in turn after its other
-   * asks, granted or not: a release also ends this window's ask for main's
-   * relay (CAN-8072), so main stops reading what no view here shows. A newer
-   * view on the relay asks again; the pane trims what it holds by `seq`. A
-   * late grant is kept for a newer view that holds or awaits its own.
-   */
   const handBack = (terminalId: string, lateGrant: boolean): void => {
     void ask(terminalId, async () => {
       const view = routes.get(terminalId);
@@ -257,10 +214,6 @@ export function createWindowTerminalRouter(
     });
   };
 
-  /**
-   * Hands back a grant answered after its route moved on. A route released
-   * meanwhile hands it back already: that hand-back waits for this answer.
-   */
   const releaseLateGrant = (
     route: Route,
     granted: TerminalWindowRouteResponse | null,
@@ -286,7 +239,6 @@ export function createWindowTerminalRouter(
     options.observeOutput?.(event, startedAt);
   };
 
-  /** Main relays it again; its replay covers what the stream did not deliver. */
   const toRelay = async (route: Route): Promise<void> => {
     closeStream(route);
     route.phase = 'recovering';
@@ -298,14 +250,12 @@ export function createWindowTerminalRouter(
         terminalId: route.terminalId,
       });
     } catch (error) {
-      // Main's relay still reports the terminal's end; record why it failed.
       reportClientAppError(error);
     }
     if (!current(route, generation)) return;
     route.phase = 'relay';
     if (streaming() === 0) closeWhenIdle();
     if (replay && replay.seq > route.offset)
-      // The pane trims what it already holds by `seq`.
       emit({
         projectId: replay.session.projectId,
         worktreeId: replay.session.worktreeId,
@@ -330,7 +280,6 @@ export function createWindowTerminalRouter(
       data: bytes,
       seq: item.toOffset,
     });
-    // Main sends no bytes for it: its watchers hear them here at once.
     options.observeProgress?.({
       projectId: session.projectId,
       worktreeId: session.worktreeId,
@@ -345,8 +294,6 @@ export function createWindowTerminalRouter(
     stream: TerminalWindowStream,
   ): Promise<void> => {
     for (;;) {
-      // The shared client ends a stream with an end frame; a rejection is a
-      // defect, read as a dropped stream.
       const next = await stream.next().catch((error: unknown) => {
         reportClientAppError(error);
         return STREAM_DONE;
@@ -358,7 +305,6 @@ export function createWindowTerminalRouter(
       if (frame.kind === 'item') {
         deliver(route, frame.item);
         if (frame.item.exit === null) continue;
-        // Exited: main revokes the grant and relays the exit.
         closeStream(route);
         route.grant = null;
         route.phase = 'relay';
@@ -372,7 +318,6 @@ export function createWindowTerminalRouter(
     }
   };
 
-  /** Opens the stream from `fromOffset`, or answers why it could not. */
   const open = async (
     route: Route,
     fromOffset: number,
@@ -394,13 +339,11 @@ export function createWindowTerminalRouter(
     route.stream = opened.stream;
     route.offset = fromOffset;
     route.phase = 'direct';
-    // The stream covers everything after `fromOffset`; main's replay the rest.
     route.held.length = 0;
     void read(route, generation, opened.stream);
     return null;
   };
 
-  /** Refusals no reattach can change: the relay serves the terminal. */
   const final = (error: CanopyErrorPayload | null): boolean =>
     error !== null &&
     error.kind !== 'unavailable' &&
@@ -418,7 +361,6 @@ export function createWindowTerminalRouter(
       if (final(last)) break;
       await new Promise<void>((resolve) => schedule(resolve, delayMs));
       if (!current(route, generation)) return;
-      // A reconnect gave this window a new instance: main grants it again.
       const ok = await connected(route.terminalId);
       if (!current(route, generation)) return;
       const granted = ok ? await grant(route.terminalId) : null;
@@ -436,11 +378,6 @@ export function createWindowTerminalRouter(
     if (current(route, generation)) await toRelay(route);
   };
 
-  /**
-   * Moves a relayed terminal onto the window's stream once main grants it.
-   * Main stops relaying it from the grant, so the replay read after it,
-   * delivered first, covers what the relay no longer sends.
-   */
   const upgrade = async (route: Route, tookOver: boolean): Promise<void> => {
     upgrading += 1;
     try {
@@ -459,7 +396,6 @@ export function createWindowTerminalRouter(
     if (routes.get(route.terminalId) !== route || route.phase !== 'relay')
       return;
     if (!ok || streaming() >= MAX_WINDOW_TERMINALS) {
-      // An attach that took it over left main relaying nothing: ask again.
       if (tookOver) await toRelay(route);
       return;
     }
@@ -471,7 +407,6 @@ export function createWindowTerminalRouter(
       return;
     }
     if (!granted) {
-      // Main read none of its bytes while granting (CAN-7051).
       await toRelay(route);
       return;
     }
@@ -487,7 +422,6 @@ export function createWindowTerminalRouter(
       return;
     }
     if (!current(route, generation)) return;
-    // The pane trims what it already holds by `seq`.
     emit({
       projectId: replay.session.projectId,
       worktreeId: replay.session.worktreeId,
@@ -499,7 +433,6 @@ export function createWindowTerminalRouter(
     if (refused !== null && refused !== 'stale') void recover(route, refused);
   };
 
-  /** Whether this window tries to stream the terminal at once. */
   const takesOver = (route: Route): boolean => {
     const after = connectAfter.get(route.terminalId);
     return (
@@ -509,11 +442,6 @@ export function createWindowTerminalRouter(
     );
   };
 
-  /**
-   * Answers from main's replay at once, as before; a terminal main grants
-   * this window then moves to the window's stream in the background. One
-   * the window will try to stream asks main not to relay it meanwhile.
-   */
   const attach = async (
     route: Route,
     args: CommandMap['terminal.attach']['args'],
@@ -524,7 +452,6 @@ export function createWindowTerminalRouter(
       takeover ? { ...args, takeover } : args,
     );
     if (route.phase === 'relay') void upgrade(route, takeover);
-    // Another view of a streamed terminal: resend what main's replay lacks.
     else if (route.phase === 'direct' && response.seq < route.offset) {
       const refused = await open(route, response.seq);
       if (refused !== null && refused !== 'stale') void recover(route, refused);
@@ -544,6 +471,7 @@ export function createWindowTerminalRouter(
       subscribers: 1,
       phase: 'relay',
       grant: null,
+      inputDirect: false,
       stream: null,
       generation: 0,
       offset: 0,
@@ -581,7 +509,6 @@ export function createWindowTerminalRouter(
           return;
         }
         held.held.push(() => handler(event));
-        // Main relays a streamed terminal again: its grant is gone.
         if (held.phase === 'direct') void toRelay(held);
       },
       filter,
@@ -596,19 +523,12 @@ export function createWindowTerminalRouter(
     };
   };
 
-  /**
-   * Writes and resizes per terminal, in order, across route lifetimes: a
-   * pane hidden and shown again releases its route and acquires a new one,
-   * and input sent meanwhile stays behind what was sent before (CAN-9051).
-   */
   const inputs = new Map<string, Promise<unknown>>();
-  /** Runs `call` after this terminal's earlier input, in order. */
   const queued = <T>(
     terminalId: string,
     call: () => Promise<T>,
   ): Promise<T> => {
     const next = (inputs.get(terminalId) ?? Promise.resolve()).then(call, call);
-    // Only orders the next call; the caller handles `next`'s own failure.
     const settled = next.then(
       () => undefined,
       () => undefined,
@@ -635,27 +555,45 @@ export function createWindowTerminalRouter(
   const write = (
     args: CommandMap['terminal.write']['args'],
   ): Promise<CommandMap['terminal.write']['result']> => {
-    // The route is read when the write runs: it may have changed meanwhile.
     return queued(args.terminalId, async () => {
-      const target = directRights(routes.get(args.terminalId), 'write');
-      if (
-        !target ||
-        args.idempotencyKey !== undefined ||
-        target.session.chatId !== undefined
-      )
-        return relay.command('terminal.write', args);
-      const reply = await terminalWindow.write({
-        scope: target.scope,
-        terminalId: args.terminalId,
-        input: args.data,
-        encoding: 'utf8',
-      });
-      if (reply.ok) return 'written';
-      // Never applied (refused, or never sent): main's IPC writes it once, in
-      // order. An unknown outcome (`unavailable`, retry `never`) may have
-      // been written, so it is never sent again.
-      if (notApplied(reply.error)) return relay.command('terminal.write', args);
-      throw new Error(reply.error.message);
+      let rest = args.data;
+      for (;;) {
+        const route = routes.get(args.terminalId);
+        const target = directRights(route, 'write');
+        if (
+          route &&
+          target &&
+          args.idempotencyKey === undefined &&
+          target.session.chatId === undefined
+        ) {
+          const input = headOf(rest, WORKER_TERMINAL_WRITE_MAX_BYTES);
+          const reply = await terminalWindow.write(
+            {
+              scope: target.scope,
+              terminalId: args.terminalId,
+              input,
+              encoding: 'utf8',
+            },
+            !route.inputDirect,
+          );
+          if (reply.ok) {
+            route.inputDirect = true;
+            rest = rest.slice(input.length);
+            if (rest === '') return 'written';
+            continue;
+          }
+          if (!notApplied(reply.error)) throw new Error(reply.error.message);
+        }
+        if (route) route.inputDirect = false;
+        const data =
+          args.idempotencyKey === undefined
+            ? headOf(rest, RELAY_WRITE_MAX_BYTES)
+            : rest;
+        if (data === args.data) return relay.command('terminal.write', args);
+        await relay.command('terminal.write', { ...args, data, settled: true });
+        rest = rest.slice(data.length);
+        if (rest === '') return 'written';
+      }
     });
   };
 
@@ -673,7 +611,6 @@ export function createWindowTerminalRouter(
         });
         if (reply.ok) return;
       }
-      // A size is safe to send again.
       await relay.command('terminal.resize', args);
     });
   };

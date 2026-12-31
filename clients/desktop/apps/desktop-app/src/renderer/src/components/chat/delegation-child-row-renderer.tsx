@@ -32,7 +32,6 @@ interface RawChildMessage {
   readonly delegationAuthor?: unknown;
 }
 
-/** Never treat a portable envelope as a validated desktop message. */
 function isChildMessage(value: unknown): value is RawChildMessage {
   return (
     isRecord(value) &&
@@ -67,7 +66,6 @@ function authorOf(value: unknown): DelegationMessageAuthor | undefined {
   };
 }
 
-/** Copy only fields this bounded desktop renderer validates and consumes. */
 type DesktopChildBlock = Extract<
   PersistedChatBlock,
   {
@@ -122,7 +120,6 @@ function desktopBlock(value: unknown): DesktopChildBlock | undefined {
       ...(value.outputTruncated === true ? { outputTruncated: true } : {}),
     };
   }
-  // Portable pages drop an image's host path; an inline image keeps its dataUrl.
   if (
     value.type === 'image' &&
     typeof value.alt === 'string' &&
@@ -188,7 +185,6 @@ interface PreparedWindow {
   readonly originalResults: ReadonlyMap<string, ResultLocator>;
 }
 
-/** The legacy merger keys by tool id; namespace occurrences only in its input. */
 function prepareWindow(rows: readonly ChildMessage[]): PreparedWindow {
   const open = new Map<string, string[]>();
   const paired = new Set<string>();
@@ -229,7 +225,6 @@ function prepareWindow(rows: readonly ChildMessage[]): PreparedWindow {
       });
       return { ...block, toolUseId: identity };
     });
-    // Promote only this run's validated rows so the merger preserves row keys.
     return { ...message, blocks };
   });
   return { messages: prepared, paired, originalResults };
@@ -260,7 +255,6 @@ function standaloneResult(
   };
 }
 
-/** One fragment per shared row; notices never enter the lossy result merger. */
 export function renderDelegationChildRows(
   entries: readonly DelegationChildRowEntry[],
   card: DelegatedAgentCallBlock,
@@ -333,7 +327,6 @@ export function renderDelegationChildRows(
   });
 }
 
-/** Bounded entries are independent blocks, never paired again by tool-use id. */
 export function renderDelegationChildBlock(
   entry: TranscriptBlockEntry,
   row: PortableChildRow,

@@ -55,7 +55,6 @@ export function createEventJournal<E>(options: {
   const subscribers = new Set<Subscriber<E>>();
   let lastSequence = 0;
 
-  // Fresh cursor per read so callers can never mutate retained history.
   const copy = (entry: JournalEntry<E>): JournalEntry<E> => ({
     cursor: { ...entry.cursor },
     event: entry.event,
@@ -86,7 +85,6 @@ export function createEventJournal<E>(options: {
     };
   };
 
-  // Per-subscriber queue keeps reentrant appends ordered and gap-free.
   const drain = (subscriber: Subscriber<E>): void => {
     if (subscriber.delivering) return;
     subscriber.delivering = true;
@@ -119,8 +117,6 @@ export function createEventJournal<E>(options: {
       };
       history.push(entry);
       if (history.length > maxEntries) history.shift();
-      // Enqueue for all subscribers before draining any, so a reentrant
-      // append from one listener cannot overtake this entry for another.
       const targets = Array.from(subscribers);
       for (const subscriber of targets) subscriber.queue.push(copy(entry));
       for (const subscriber of targets) drain(subscriber);

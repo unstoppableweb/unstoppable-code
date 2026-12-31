@@ -11,7 +11,6 @@ interface PanelLayoutFlushWindow {
 
 type PanelLayoutFlushOutcome = 'committed' | 'uncommitted';
 
-/** App Advisor's renderer is its view, including while hidden or docked. */
 export function collectPanelLayoutFlushTargets(
   mainWindow: PanelLayoutFlushWindow | null,
   advisorViewContents: PanelLayoutFlushTarget | null,
@@ -28,7 +27,6 @@ export function collectPanelLayoutFlushTargets(
   ];
 }
 
-/** A renderer that fails to acknowledge its writes within the deadline can retry. */
 export async function flushRendererPanelLayouts(
   targets: readonly PanelLayoutFlushTarget[],
   timeoutMs = 2_000,
@@ -45,7 +43,6 @@ export async function flushRendererPanelLayouts(
         const outcome = await contents.executeJavaScript(
           'typeof window.__canopyFlushPanelLayoutsBeforeQuit === "function" ? window.__canopyFlushPanelLayoutsBeforeQuit() : undefined',
         );
-        // A renderer without the bridge holds no layout to lose.
         return (
           outcome === undefined ||
           (typeof outcome === 'object' &&
@@ -57,9 +54,8 @@ export async function flushRendererPanelLayouts(
         return false;
       }
     }),
-  ).then(
-    (committed): PanelLayoutFlushOutcome =>
-      committed.every(Boolean) ? 'committed' : 'uncommitted',
+  ).then((committed): PanelLayoutFlushOutcome =>
+    committed.every(Boolean) ? 'committed' : 'uncommitted',
   );
   try {
     return await Promise.race([flushed, timeout]);
@@ -68,12 +64,36 @@ export async function flushRendererPanelLayouts(
   }
 }
 
-/** Recheck live renderers on retry, or proceed on an explicit override. */
+async function waitForSentChatChanges(
+  targets: readonly PanelLayoutFlushTarget[],
+  timeoutMs = 1_500,
+): Promise<void> {
+  if (targets.length === 0) return;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, timeoutMs);
+  });
+  const settled = Promise.allSettled(
+    targets.map(async (contents): Promise<void> => {
+      await contents.executeJavaScript(
+        'typeof window.__canopyWaitForChatChangesBeforeQuit === "function" ? window.__canopyWaitForChatChangesBeforeQuit() : undefined',
+      );
+    }),
+  );
+  try {
+    await Promise.race([settled, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function settlePanelLayoutsBeforeLeaving(
   getTargets: () => readonly PanelLayoutFlushTarget[],
   confirmLeaving: () => Promise<boolean>,
 ): Promise<void> {
   while ((await flushRendererPanelLayouts(getTargets())) === 'uncommitted') {
-    if (await confirmLeaving()) return;
+    if (await confirmLeaving()) break;
   }
+  await waitForSentChatChanges(getTargets());
 }

@@ -4,9 +4,12 @@ import {
   CORE_AGENT_SECRET_INSTRUCTION_DEFINITIONS as instructions,
 } from '@canopy/protocol/canopy-core';
 import { createAgentSecretBroker } from '../../../../../core-daemon/src/agent-secret-requests';
+export { openCodexCommandSecrets } from '../../../../../core-daemon/src/agent-codex-command-secrets';
+import { createDaemonSecretGuard } from '../../../../../core-daemon/src/agent-secret-guard';
 import type { AgentSecretCall } from '../../canopy-runtime/daemon-agent-secret-route';
 
-const broker = createAgentSecretBroker();
+export const daemonGuard = createDaemonSecretGuard('/nowhere');
+const broker = createAgentSecretBroker(Date.now, daemonGuard);
 const dispatcher = createCanopyDispatcher({
   profile: 'core+worker',
   definitions: { queries: {}, instructions, streams: {} },
@@ -16,11 +19,9 @@ export const host: {
   online: boolean;
   afterDispatch?: (operation: AgentSecretCall['operation']) => Promise<void>;
   leaseId: string;
-  /** The daemon applies this operation once, then its reply is lost. */
   loseReply?: AgentSecretCall['operation'];
 } = { online: true, leaseId: 'launch' };
 
-/** Main's lease ends (a daemon restart or a reconnect) and a new one serves. */
 export function replaceLease(): void {
   broker.leaseEnded(host.leaseId);
   host.leaseId = `${host.leaseId}-next`;

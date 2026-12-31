@@ -15,7 +15,7 @@ import {
   type LocalDelegationCleanupResource,
   type LocalDelegationCleanupTarget,
 } from './cleanup-diagnostics';
-import { hasValidDelegationLineage } from './types';
+import { hasValidDelegationLineage } from '@canopy/core-runtime/node/chat/delegation/types';
 import type {
   AgentRunRequest,
   AgentRunnerAdapter,
@@ -42,8 +42,17 @@ export interface LocalDelegationOutcome {
 }
 
 export class DelegationRunnerError extends Error {
-  constructor(readonly detail: AgentDelegationError) {
+  constructor(
+    readonly detail: AgentDelegationError,
+    options?: { readonly cause?: unknown },
+  ) {
     super(detail.message);
+    if (options && 'cause' in options)
+      Object.defineProperty(this, 'cause', {
+        value: options.cause,
+        writable: true,
+        configurable: true,
+      });
   }
 }
 
@@ -76,47 +85,28 @@ export interface LocalDelegationContext {
   readonly request: AgentRunRequest;
   readonly signal: AbortSignal;
   emit(event: AgentDelegationEvent['event']): Promise<void>;
-  /**
-   * Register immediately when a resource is acquired. Success removes it once.
-   * A callback registered without a resource is reported as `unlabelled`.
-   */
   retain(
     close: () => Promise<void>,
     resource?: LocalDelegationCleanupResource,
   ): void;
-  /** Native owner-specific interruption only. Never stop a shared worker. */
   setInterrupt(interrupt: () => Promise<void>): void;
-  /** Bind steering to this exact native turn. */
   setSteer(
     steer: (request: AgentSteeringRequest) => Promise<ChatInputAdmission>,
   ): void;
-  /**
-   * Present only for a stream-backed generation with a transcript port:
-   * durably admit canonical child row changes, in call order. A rejected
-   * admission fails the run; content is never silently dropped.
-   */
   readonly appendChildChanges?: (
     changes: readonly DelegationTranscriptChange[],
   ) => Promise<void>;
-  /**
-   * Present with `appendChildChanges`: a required transcript write outside
-   * admission failed (for example a command-output spool). The first failure
-   * wins and the run ends as a transcript storage failure, even if a stop
-   * overlaps.
-   */
   readonly failTranscript?: (error: unknown) => void;
 }
 
 type Cleanup = () => Promise<void>;
 
-/** Registration order; a success is removed, a failure replaces `pending`. */
 type CleanupAttempt = Map<Cleanup, LocalDelegationCleanupFailure>;
 
 interface LocalRun {
   readonly request: AgentRunRequest;
   readonly controller: AbortController;
   readonly cleanups: Map<Cleanup, LocalDelegationCleanupTarget>;
-  /** Only while a cleanup attempt runs. */
   cleanupAttempt?: CleanupAttempt;
   cleanupAttempts: number;
   readonly abort: () => void;
@@ -131,7 +121,6 @@ interface LocalRun {
   transcriptError?: DelegationRunnerError;
 }
 
-/** Common local lifecycle; native execution and events remain adapter-owned. */
 export class LocalDelegationRunner implements AgentRunnerAdapter {
   private readonly runs = new Map<string, LocalRun>();
   readonly adapterVersion = '1';
@@ -227,7 +216,6 @@ export class LocalDelegationRunner implements AgentRunnerAdapter {
         currentUsage = event.usage;
         queuedEvent = { ...event, usage: totalUsage(event.usage) };
       } else if (event.type === 'progress' && streamTarget !== undefined) {
-        // A stream-backed preview never claims truncation: the stream keeps it all.
         queuedEvent = {
           ...event,
           text: boundProgressText(event.text),
@@ -263,8 +251,6 @@ export class LocalDelegationRunner implements AgentRunnerAdapter {
             index++
           )
             payloadBytes -= currentItemPayloadBytes[index] ?? 0;
-          // Recorder snapshots preserve object identity for unchanged Map values.
-          // Compare those identities so only added or changed items are projected.
           for (let index = 0; index < sourceItems.length; index++) {
             const sourceItem = sourceItems[index];
             const item = capturedItems[index];
@@ -322,8 +308,6 @@ export class LocalDelegationRunner implements AgentRunnerAdapter {
           );
         }
       });
-      // One caller must observe its rejected event without poisoning the
-      // serialized channel for later progress and the terminal receipt.
       tail = delivered.catch(() => undefined);
       return delivered;
     };
@@ -372,8 +356,6 @@ export class LocalDelegationRunner implements AgentRunnerAdapter {
                 storageFailure = transcriptStorageError();
                 throw storageFailure;
               }
-              // Not tied to the run's signal: rows written while a stopped run
-              // finishes must still be retained, and the run drains them.
               let result: Awaited<ReturnType<typeof streamPort.appendChanges>>;
               try {
                 result = await streamPort.appendChanges({
@@ -485,7 +467,6 @@ export class LocalDelegationRunner implements AgentRunnerAdapter {
           try {
             await this.cleanup(run);
           } catch {
-            // cleanup() reported this attempt.
             outcome = {
               ...outcome,
               status: 'failed',
@@ -571,8 +552,6 @@ export class LocalDelegationRunner implements AgentRunnerAdapter {
         reason: 'The delegated turn is no longer active',
         fallback: 'ordinary',
       };
-    // No handler is bound (still starting, or none): nothing was delivered,
-    // so the message can wait for the run to end and start a follow-up.
     if (!run.steer)
       return {
         kind: 'rejected',
@@ -616,7 +595,6 @@ export class LocalDelegationRunner implements AgentRunnerAdapter {
             run.cleanups.delete(close);
             attempt.delete(close);
           } catch (error) {
-            // Only the checked descriptor outlives this scope.
             attempt.set(close, {
               ...target,
               settlement,
@@ -648,7 +626,6 @@ export class LocalDelegationRunner implements AgentRunnerAdapter {
     });
   }
 
-  /** A timeout outside an attempt lists no failures; each attempt reported its own. */
   private cleanupError(
     run: LocalRun,
     outcome: 'rejected' | 'timeout',
@@ -668,12 +645,9 @@ export class LocalDelegationRunner implements AgentRunnerAdapter {
     );
   }
 
-  /** Reporting can never change a settlement. */
   private report(error: unknown): void {
     try {
       this.reportError(error);
-    } catch {
-      // The settlement already carries the failure.
-    }
+    } catch {}
   }
 }

@@ -1,5 +1,5 @@
 import { lstat, realpath } from 'node:fs/promises';
-import { isAbsolute, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   CORE_ORG_PROJECT_FOLDER_INSPECTION_QUERY_DEFINITIONS,
   toWireOrgProjectFolderInspectResult,
@@ -29,6 +29,7 @@ import { readStrictOriginUrl } from './links-service';
 import {
   createOrgMemberFolderInspector,
   isInsideOrEqual,
+  isQualifiedHostPath,
   type FolderInspectionWorkspace,
   type OrgMemberFolderInspectorDeps,
 } from './folder-inspection-policy';
@@ -36,6 +37,7 @@ import {
 export {
   createOrgMemberFolderInspector,
   holdsOrganizationRepository,
+  isQualifiedHostPath,
   resolveMultiRepoRepositories,
   type FolderGitTopLevel,
   type FolderInspectionWorkspace,
@@ -48,16 +50,11 @@ export {
   type OrgMemberFolderPlacementOptions,
 } from './folder-inspection-policy';
 
-// New core-daemon module for core.orgProject.folder.inspect (CAN-9912).
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 const canonicalPath = (p: string): Promise<string> =>
   realpath(p).catch(() => resolve(p));
 const overlaps = (a: string, b: string): boolean =>
   isInsideOrEqual(a, b) || isInsideOrEqual(b, a);
-const WIN_QUALIFIED =
-  /^(?:[A-Za-z]:[\\/]|\\\\(?![?.][\\/])[^\\/]+[\\/][^\\/]+)/;
-export const isQualifiedHostPath = (p: string, win32: boolean): boolean =>
-  win32 ? WIN_QUALIFIED.test(p) : isAbsolute(p);
 
 export interface CoreOrgProjectFolderInspectionOptions {
   readonly catalog: Pick<OrgProjectCatalogService, 'refresh'>;
@@ -71,7 +68,10 @@ export interface CoreOrgProjectFolderInspectionOptions {
 function workspaceRootsOf(item: FolderInspectionWorkspace): string[] {
   if (item.type === 'single-repo') return [item.repoPath];
   if (item.type === 'cowork')
-    return item.externalPath ? [item.externalPath] : [];
+    return [
+      ...(item.externalPath ? [item.externalPath] : []),
+      ...(item.attachedRepoPaths ?? []),
+    ];
   return [
     ...(item.sourceRepoPath ? [item.sourceRepoPath] : []),
     ...item.repos.map((r) => r.repoPath),
@@ -142,6 +142,9 @@ export function createCoreOrgProjectFolderInspectionModule(
         id: entry.id,
         type: 'cowork',
         externalPath: absPath(document.externalPath),
+        attachedRepoPaths: view.repos.flatMap(
+          (repo) => absPath(repo.repoPath) ?? [],
+        ),
         owner,
       };
     let repos: readonly { readonly name: string; readonly repoPath: string }[] =
@@ -162,9 +165,7 @@ export function createCoreOrgProjectFolderInspectionModule(
           },
           { dataRoot, canopyJson },
         );
-      } catch {
-        // Keep persisted repos so overlap checks still protect this workspace.
-      }
+      } catch {}
     }
     if (repos.some((r) => !absPath(r.repoPath)))
       throw new Error('Workspace repository path must be qualified');
@@ -192,12 +193,22 @@ export function createCoreOrgProjectFolderInspectionModule(
   async function assertImportable(
     folder: string,
     items: readonly FolderInspectionWorkspace[],
-    { allowInsideDataDir }: { readonly allowInsideDataDir: boolean },
+    {
+      allowInsideDataDir,
+      ignoreAttachedRepositories,
+    }: {
+      readonly allowInsideDataDir: boolean;
+      readonly ignoreAttachedRepositories?: boolean;
+    },
   ): Promise<void> {
     if (!allowInsideDataDir && overlaps(await canonicalPath(dataRoot), folder))
       throw new Error('Folder overlaps app data directory');
     for (const item of items)
-      for (const root of workspaceRootsOf(item))
+      for (const root of workspaceRootsOf(
+        ignoreAttachedRepositories && item.type === 'cowork'
+          ? { ...item, attachedRepoPaths: [] }
+          : item,
+      ))
         if (overlaps(await canonicalPath(root), folder))
           throw new Error('Folder overlaps existing project');
   }

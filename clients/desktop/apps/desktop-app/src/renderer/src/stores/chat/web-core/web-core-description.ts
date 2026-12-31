@@ -4,17 +4,6 @@ import {
   subscribeWebCoreCoworkDirectory,
 } from '@/lib/cowork-directory';
 
-/**
- * This window's web core connection as the relay's `describe` reads it: the
- * account `core.runtime.initialize` named (CAN-6828) and the minor schema
- * revisions the connection's manifest advertises (CAN-6841). It is the one
- * reader of `describe`: a send's account binding and the sandbox states
- * snapshots carry both follow it.
- *
- * Null until the connection is described, while the cloud is offline, and
- * when `describe` fails or answers something else: a caller then assumes
- * nothing the description would have told it.
- */
 export interface WebCoreDescription {
   readonly principalId: string | null;
   readonly schemaRevisions: Readonly<Record<string, number>>;
@@ -58,13 +47,11 @@ function refresh(): void {
     return;
   }
   void describeConnection().catch((error: unknown) => {
-    // Undescribed until the connection is described again.
     settle(null);
     reportClientAppError(error);
   });
 }
 
-/** Follows the cloud connection; idempotent. */
 export function followWebCoreDescription(): void {
   if (following) return;
   following = true;
@@ -78,23 +65,17 @@ export function followWebCoreDescription(): void {
   refresh();
 }
 
-/** The connection as last described, or null; see `WebCoreDescription`. */
 export function webCoreDescription(): WebCoreDescription | null {
   followWebCoreDescription();
   return description;
 }
 
-/**
- * Whether the described connection advertises `method` at `revision` or
- * later; false while it is undescribed.
- */
 export function webCoreAdvertises(method: string, revision: number): boolean {
   const advertised: unknown =
     webCoreDescription()?.schemaRevisions[method] ?? undefined;
   return typeof advertised === 'number' && advertised >= revision;
 }
 
-/** Calls `listener` each time the description changes. */
 export function subscribeWebCoreDescription(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
@@ -102,10 +83,6 @@ export function subscribeWebCoreDescription(listener: () => void): () => void {
   };
 }
 
-/**
- * Test seam: forgets the description; the connection is described again the
- * next time the cloud comes online.
- */
 export function resetWebCoreDescription(): void {
   generation += 1;
   settle(null);

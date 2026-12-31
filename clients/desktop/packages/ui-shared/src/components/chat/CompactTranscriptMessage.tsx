@@ -36,7 +36,6 @@ const STATE_PAINT = {
   },
 } as const;
 
-/** An attributed message in a compact transcript without a full composer view. */
 export function CompactTranscriptMessage({
   role,
   status,

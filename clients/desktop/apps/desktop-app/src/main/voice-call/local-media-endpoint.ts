@@ -6,13 +6,6 @@ import {
 } from '@canopy/desktop-shared/voice-call/media-channels';
 import type { VoiceMediaWindow } from './media-window';
 
-/**
- * Desktop voice mode's media side: the app window that started it. The
- * window opens this computer's microphone (echo cancellation on), plays
- * speech on its speakers, and talks to the speech workers over the two
- * ports main hands it. Only that window's own messages are read, and the
- * call ends when the window goes away or reloads.
- */
 export function createLocalMediaEndpoint(
   contents: WebContents,
 ): VoiceMediaWindow {
@@ -36,7 +29,6 @@ export function createLocalMediaEndpoint(
     listeners.clear();
     goneListeners.clear();
   };
-  // A reload or navigation of the window itself ends the call.
   const onNavigation = (
     details: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>,
   ): void => {
@@ -67,7 +59,6 @@ export function createLocalMediaEndpoint(
       goneListeners.add(listener);
     },
     close() {
-      // Stop playback and release the microphone before letting go.
       if (!closed && !contents.isDestroyed())
         contents.send(IPC_CHANNELS.voiceCallLocalMedia, {
           type: 'local-stop',

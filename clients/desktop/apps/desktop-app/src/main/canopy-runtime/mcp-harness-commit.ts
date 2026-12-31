@@ -1,4 +1,3 @@
-/** Thrown when the daemon connection drops after a call was sent. */
 export class McpHarnessInstallUnconfirmedError extends Error {
   constructor(write = true) {
     super(
@@ -10,9 +9,6 @@ export class McpHarnessInstallUnconfirmedError extends Error {
   }
 }
 
-// Keep the keyed Add's account check in main. Only the matching lease
-// sees it, even when two windows are setting up sessions concurrently.
-// Never pass it as cancellation: once sent, the commit owns its outcome.
 const admissions = new Map<string, () => void>();
 
 export async function withMcpHarnessCommitAdmission<T>(

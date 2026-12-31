@@ -19,11 +19,6 @@ import {
 } from '@canopy/protocol/ui-labels';
 import { DirectoryPickerHeading } from './DirectoryPickerHeading';
 
-/**
- * Tooltip shown while the picker is locked. Mirrors the desktop
- * `DirectoryPicker` lock copy: the provider session's cwd is fixed once the
- * chat has started, so a new chat is required to change it.
- */
 const SESSION_LOCKED_TOOLTIP =
   'Working directory is locked while this chat is active — start a new chat to change it.';
 
@@ -35,33 +30,12 @@ export interface DirectoryPickerOption {
 interface RemoteControlDirectoryPickerProps {
   statusRow?: boolean;
   compact?: boolean;
-  /**
-   * Currently selected repo id. `undefined` is equivalent to
-   * {@link WORKSPACE_ROOT_REPO_ID} and renders as "Project root".
-   */
   currentRepoId: string | undefined;
-  /** Child repos in the workspace (workspace root is prepended automatically). */
   childRepos: DirectoryPickerOption[];
-  /** Selecting the workspace root reports `undefined` (matches desktop). */
   onSelect: (repoId: string | undefined) => void;
-  /**
-   * Locked once the chat's provider session has started: the cwd is fixed for
-   * the life of the session, so the trigger becomes a non-interactive label
-   * (matching desktop, which disables its picker after `hasStartedSession`).
-   */
   disabled?: boolean;
 }
 
-/**
- * Browser-safe port of the desktop `DirectoryPicker` chip (CAN-1216). The
- * trigger reuses the shared {@link ChatComposerToolbarChip} so it renders
- * byte-identically to the desktop directory chip; the popup is a lightweight
- * ARIA listbox anchored above the composer. The selected repo id is carried
- * inline on the next `portal.chat.send` (`RemoteControlChatSendPayload.selectedRepoId`).
- *
- * Rendered only for multi-repo worktree workspaces — cowork/standalone chats
- * have no child repos, so the picker never appears there.
- */
 export function RemoteControlDirectoryPicker({
   currentRepoId,
   childRepos,
@@ -94,11 +68,6 @@ export function RemoteControlDirectoryPicker({
     [onSelect],
   );
 
-  // A newly-locked picker (the chat just started) must not keep an open menu.
-  // Render-phase reset (not an effect) so it applies before paint and stays
-  // clear of the set-state-in-effect rule; the guard flips false after the
-  // update so it does not loop. Mirrors the draft-reset pattern in
-  // `remote-control-shared-chat-panel.tsx`.
   if (disabled && open) {
     setOpen(false);
   }
@@ -115,7 +84,6 @@ export function RemoteControlDirectoryPicker({
             disabled={disabled}
             onClick={(): void => setOpen((prev) => !prev)}
             className="max-w-full"
-            // Compact drops the folder glyph, so the name leads the capsule.
             textLead={compact}
             textTrail
             aria-label={`Select working directory, current ${currentName}`}

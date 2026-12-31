@@ -15,17 +15,6 @@ import {
   WorktreeDiscardResultSchema,
 } from '../../../remote-control/shell/worktree-discard-schemas';
 
-/*
- * CAN-9912 L6 (`worktree:discard-describe`, `workspace:delete-discard-describe`,
- * `worktree:discard`): user-only worktree discard description, project deletion
- * discard description, and confirmed worktree discard execution on core-daemon.
- *
- * Dedicated desktop-peer-only grants (`core.worktree.discard.describe` and
- * `core.worktree.discard.execute`) keep these operations restricted to the
- * launching desktop's proven peer; renderers, agents, MCP, CLI clients, and
- * unproven peers never hold them.
- */
-
 export const CORE_WORKTREE_DISCARD_GRANTS = {
   describe: 'core.worktree.discard.describe',
   execute: 'core.worktree.discard.execute',
@@ -138,8 +127,6 @@ export const CORE_WORKTREE_DISCARD_EXECUTE_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-// One leased desktop supplies the live W5 envelope for one command. No
-// callback names, paths, workspace records or error objects cross this port.
 const removalTarget = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('discard'),

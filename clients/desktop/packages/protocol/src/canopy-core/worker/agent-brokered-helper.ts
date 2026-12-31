@@ -13,8 +13,6 @@ import {
   WorkerAgentHelperRequestResultSchema,
 } from './agent-host-requests';
 
-// The owner's v8 wire contract. The private v7 child dispatch and operation
-// ledger keep their id-only input and digest-only result.
 const input = WorkerAgentHelperRequestParamsSchema.shape;
 const output = WorkerAgentHelperRequestResultSchema.shape;
 const kind = z.enum([

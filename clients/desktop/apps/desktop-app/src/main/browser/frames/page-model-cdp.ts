@@ -62,10 +62,6 @@ export function withTimeout<T>(
   });
 }
 
-/**
- * Sends one CDP request bounded by its own timeout and an optional absolute
- * deadline on `deps.now()`'s clock. CDP error payloads become rejections.
- */
 export async function sendOnce(
   deps: Pick<PageModelDeps, 'send' | 'now' | 'signal'>,
   method: string,
@@ -108,7 +104,6 @@ export function intersectRectangles(
   return rectangle(x, y, Math.max(0, right - x), Math.max(0, bottom - y));
 }
 
-/** Origin and pathname only: credentials, query and fragment are excluded. */
 export function safeCoverageURL(rawURL: string): string {
   if (rawURL.length === 0) return '';
   try {

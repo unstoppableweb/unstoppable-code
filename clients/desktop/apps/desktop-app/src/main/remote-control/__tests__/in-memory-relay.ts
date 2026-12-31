@@ -6,29 +6,14 @@ import type {
   RemoteRelay,
 } from '../transport/relay-client';
 
-/**
- * Test double for the device relay: routes frames between endpoints of one
- * in-process hub on the next macrotask, preserving order like the real
- * socket path.
- */
 export class InMemoryRelayHub {
   private readonly endpoints = new Map<string, InMemoryRelayEndpoint>();
   readonly delivered: Array<{ from: string; to: string; bytes: number }> = [];
-  /**
-   * Like the real relay: a frame to a device that is not connected is
-   * accepted and answered with `undeliverable`, instead of refused at once.
-   */
   reportUndeliverable = false;
-  /** Optional tap that may rewrite or drop frames in flight. */
   tap: ((from: string, to: string, payload: Buffer) => Buffer | null) | null =
     null;
-  /**
-   * Frames held for a device, delivered together by `release` as one
-   * socket read hands a client several frames at once.
-   */
   private readonly held = new Map<string, Array<() => void>>();
 
-  /** Holds every frame to `deviceId` until `release`. */
   hold(deviceId: string): void {
     if (!this.held.has(deviceId)) this.held.set(deviceId, []);
   }
@@ -37,17 +22,14 @@ export class InMemoryRelayHub {
     return this.held.get(deviceId)?.length ?? 0;
   }
 
-  /** Delivers the held frames in order, in one go, and stops holding. */
   release(deviceId: string): void {
     const frames = this.held.get(deviceId) ?? [];
     this.held.delete(deviceId);
     for (const deliver of frames) deliver();
   }
 
-  /** Each device's relay link; a cut loses every frame in flight on it. */
   private readonly links = new Map<string, number>();
 
-  /** The device's relay connection is cut, as a relay restart does. */
   cut(deviceId: string): void {
     this.links.set(deviceId, this.link(deviceId) + 1);
   }
@@ -145,7 +127,6 @@ export class InMemoryRelayEndpoint implements RemoteRelay {
     this.hub.register(this);
   }
 
-  /** Drops off the hub and joins again, as a fresh relay connection does. */
   reconnectNow(): void {
     if (!this.online) return;
     this.hub.unregister(this);
@@ -156,10 +137,6 @@ export class InMemoryRelayEndpoint implements RemoteRelay {
     this.onPeersChange();
   }
 
-  /**
-   * Loses the relay connection: frames in flight to or from this device are
-   * dropped, and each side sees the other go offline.
-   */
   dropConnection(): void {
     if (!this.online) return;
     const peers = this.hub.peersOf(this.deviceId);
@@ -170,7 +147,6 @@ export class InMemoryRelayEndpoint implements RemoteRelay {
     for (const peer of peers) this.peerOffline(peer.deviceId);
   }
 
-  /** Joins again; each side sees the other come online. */
   restoreConnection(peers: ReadonlyArray<InMemoryRelayEndpoint>): void {
     this.online = true;
     this.connectionStatus = 'connected';
@@ -227,7 +203,6 @@ export class InMemoryRelayEndpoint implements RemoteRelay {
     return () => this.offlineListeners.delete(listener);
   }
 
-  // Only restoreConnection announces a peer online.
   onPeerOnline(listener: (peer: string) => void): () => void {
     this.onlineListeners.add(listener);
     return () => this.onlineListeners.delete(listener);
@@ -240,23 +215,11 @@ export async function flushRelay(rounds = 20): Promise<void> {
   }
 }
 
-// ===========================================================================
-// Live share (CAN-10120): the relay's one cross-account route.
-// ===========================================================================
-
-/** The grant a live-share viewer token names, as the relay verified it. */
 export interface InMemoryLiveShareGrant {
   readonly grantId: string;
   readonly hostDeviceId: string;
 }
 
-/**
- * Account-aware live-share routing on top of the hub: a viewer socket is
- * keyed by grant and viewer device, reaches only the host its grant names,
- * and only while that host advertises live share. The host sees the viewer
- * as `live-share.peer.*` presence (the viewer's verified account) and
- * live-share frames, never as an ordinary peer.
- */
 export class InMemoryLiveShareRoutes {
   private readonly hosts = new Map<string, InMemoryLiveShareHost>();
   private readonly viewers = new Set<InMemoryLiveShareViewer>();
@@ -289,7 +252,6 @@ export class InMemoryLiveShareRoutes {
     this.hostFor(viewer)?.viewerOffline(viewer);
   }
 
-  /** The relay's revocation pull: every socket of the grant closes. */
   revoke(grantId: string): void {
     for (const viewer of Array.from(this.viewers))
       if (viewer.grant.grantId === grantId) viewer.stop();
@@ -334,9 +296,7 @@ export class InMemoryLiveShareRoutes {
   }
 }
 
-/** A host's live-share side of its relay connection. */
 export class InMemoryLiveShareHost {
-  /** Whether the host advertises `live-share` in its features. */
   features: string[] = [];
   private readonly frameListeners = new Set<
     (frame: LiveShareRelayFrame) => void
@@ -354,7 +314,6 @@ export class InMemoryLiveShareHost {
     return this.endpoint.online && this.features.includes('live-share');
   }
 
-  /** Sends `hello` or `device.update` with these features. */
   announce(features: string[]): void {
     const before = this.advertising();
     this.features = features;
@@ -364,7 +323,6 @@ export class InMemoryLiveShareHost {
         this.viewerOnline(viewer);
   }
 
-  /** `userId` stands in for the relay announcing the device under another account. */
   viewerOnline(
     viewer: InMemoryLiveShareViewer,
     userId: string = viewer.userId,
@@ -420,10 +378,6 @@ export class InMemoryLiveShareHost {
   }
 }
 
-/**
- * A viewer's own relay socket on a live-share token: its only peer is the
- * grant's host, listed while the host advertises live share.
- */
 export class InMemoryLiveShareViewer implements RemoteRelay {
   readonly features: ReadonlyArray<string> = [];
   connectionStatus: RelayConnectionStatus = 'stopped';

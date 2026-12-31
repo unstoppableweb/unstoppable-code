@@ -44,28 +44,23 @@ function resolveStaticModelReference(value: string): string {
     : value;
 }
 
-/** Invalid explicit overrides throw: dropping them could restore a saved/default model. */
 export function normalizeAgentAliasBase(base: unknown): { base?: string } {
   const parsed = parseAgentAliasBase(base);
   if (!parsed.ok) throw new Error(parsed.error);
   return parsed.base === undefined ? {} : { base: parsed.base };
 }
 
-/** Keep invalid saved overrides visible and resettable; route resolution refuses them on use. */
 export function normalizeStoredAgentAliasBase(base: unknown): {
   base?: string;
 } {
   if (base === undefined) return {};
-  // Empty is an invalid explicit choice, never the absent/inherit choice.
   return { base: typeof base === 'string' ? base.trim() : '' };
 }
 
-/** Non-throwing validation for editors and automation command boundaries. */
 export function parsePipelineAgentAliasRoute(defaults: {
   agent_id: string;
   base?: unknown;
 }): { ok: true; route: string } | { ok: false; error: string } {
-  // Bare legacy IDs retain their existing admission path when no model is chosen.
   if (defaults.base === undefined && !defaults.agent_id.includes('@')) {
     return { ok: true, route: defaults.agent_id };
   }
@@ -97,7 +92,6 @@ export function parsePipelineAgentAliasRoute(defaults: {
   };
 }
 
-/** Compile structured preferences into the existing owner.model.agentAlias route. */
 export function resolvePipelineAgentAliasRoute(defaults: {
   agent_id: string;
   base?: string;

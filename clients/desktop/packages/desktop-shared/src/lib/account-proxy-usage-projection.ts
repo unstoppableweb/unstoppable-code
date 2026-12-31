@@ -1,10 +1,3 @@
-/**
- * Portable display projection of provider plan usage, shared by the Remote
- * Control `provider_usage` publication in main and the desktop renderer's
- * account-proxy usage views, so both show the same windows for an account.
- * Only display fields cross: never credential file names, proxy status
- * messages, raw provider errors, or connection data.
- */
 import {
   REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNT_LABEL_LENGTH,
   REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNT_WINDOWS,
@@ -47,7 +40,6 @@ function finiteNumber(value: number | undefined): number | undefined {
   return value !== undefined && Number.isFinite(value) ? value : undefined;
 }
 
-/** An ISO timestamp, or undefined for a missing or invalid time. */
 export function toRemoteControlIsoTimestamp(
   value: string | number | null | undefined,
 ): string | undefined {
@@ -79,11 +71,6 @@ function projectCredits(
   };
 }
 
-/**
- * A provider's rate-limit snapshots as portable windows: stable ids, display
- * titles, true durations, and credits. A Codex bucket repeats its balance on
- * both windows; it is carried under the bucket's first window only.
- */
 export function projectProviderUsageWindows(
   provider: AgentProviderType,
   rateLimits: readonly ProviderRateLimitSnapshot[] | undefined,
@@ -122,17 +109,12 @@ export function projectProviderUsageWindows(
   );
 }
 
-/**
- * The wire kinds predate `rate_limited`; older clients read a throttled read
- * as a transient service failure, while the curated headline stays specific.
- */
 export function remoteControlProviderUsageErrorKind(
   kind: UsageFetchErrorKind,
 ): RemoteControlProviderUsageErrorKind {
   return kind === 'rate_limited' ? 'service' : kind;
 }
 
-/** Curated copy for a failed read; never the raw provider message. */
 export function projectProviderUsageError(
   kind: UsageFetchErrorKind,
   providerLabel: string,
@@ -143,7 +125,6 @@ export function projectProviderUsageError(
   };
 }
 
-/** The account fields the projection reads. */
 export type AccountProxyUsageProjectionInput = Pick<
   AccountProxyAccount,
   | 'authIndex'
@@ -192,13 +173,6 @@ function usageProviderType(provider: string): AgentProviderType | null {
   return provider === 'claude' || provider === 'codex' ? provider : null;
 }
 
-/**
- * One account-proxy account as portable display data. A present usage
- * snapshot is authoritative even with no windows; the proxy's own reported
- * limits are used only when the account has no snapshot. With neither, the
- * account has no windows and no source: usage is unavailable, never 0%.
- * A failed read keeps the last known windows beside its curated error.
- */
 export function projectAccountProxyUsageAccount(
   account: AccountProxyUsageProjectionInput,
 ): RemoteControlProviderUsageAccount {
@@ -208,7 +182,6 @@ export function projectAccountProxyUsageAccount(
     id: account.authIndex,
     ...(account.label ? { label: account.label } : {}),
     ...(plan ? { planLabel: plan } : {}),
-    // Older hosts know no sign-in status; they show this one as an error.
     ...(account.status === 'sign-in-required'
       ? { status: 'error' as const, signInRequired: true as const }
       : { status: account.status }),
@@ -247,10 +220,6 @@ export function projectAccountProxyUsageAccount(
   };
 }
 
-/**
- * The proxy labels an account with no email, label or account name by its
- * credential file name; that name is never shown as the account's label.
- */
 function withoutFileLabel(account: AccountProxyAccount): AccountProxyAccount {
   const label = account.label.trim();
   return label.length === 0 ||
@@ -268,10 +237,6 @@ function boundLabel(label: string | undefined): string | undefined {
     : label.slice(0, REMOTE_CONTROL_PROVIDER_USAGE_MAX_ACCOUNT_LABEL_LENGTH);
 }
 
-/**
- * The wire bounds only, so one long label or a large window list never
- * invalidates the whole projection; the desktop's own views show it all.
- */
 function boundForWire(
   account: RemoteControlProviderUsageAccount,
 ): RemoteControlProviderUsageAccount {
@@ -288,12 +253,6 @@ function boundForWire(
   };
 }
 
-/**
- * A harness's account proxy pool as portable accounts: each credential once,
- * no credential file names, within the wire bounds. Remote Control publishes
- * this list and the desktop sidebar reads the same one (CAN-10871), so both
- * count the same accounts.
- */
 export function projectAccountProxyPoolAccounts(
   accounts: readonly AccountProxyAccount[],
   harness: AccountProxyHarness,

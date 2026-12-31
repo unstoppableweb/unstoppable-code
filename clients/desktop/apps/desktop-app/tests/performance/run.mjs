@@ -1,4 +1,5 @@
 #!/usr/bin/env -S node --import tsx
+import { CODEX_PLUGINS_DISABLED } from './baseline-admission.mjs';
 import { startHostMeasurement } from './host-measurement.mjs';
 import { bundleIdentityRecord } from '../../../../scripts/lib/bundle-identity.mjs';
 import {
@@ -17,7 +18,11 @@ import {
   diagnosticReplayOutcome,
   failedDiagnosticReplay,
 } from './diagnostic-replay.mjs';
-import { ensureMockServer, PERFORMANCE_MOCK_BASE_URL } from './mock-server.mjs';
+import {
+  ensureMockServer,
+  PERFORMANCE_MOCK_BASE_URL,
+  runWithMockServer,
+} from './mock-server.mjs';
 import { frameAreaLines } from './monitor.mjs';
 import {
   WORK_RATCHET_PROFILE,
@@ -82,11 +87,6 @@ function defaultOutputPath(profile) {
   );
 }
 
-/**
- * `--e2e-root` launches another checkout's E2E bundle in that checkout, with
- * it as the working directory, as `--release-like-root` does for production
- * bundles (`measuredBuildRootOption` in `scenarios.mjs`).
- */
 function selectE2eBuildRoot(options) {
   const root = path.resolve(repoRoot, options.e2eRoot);
   const outDirName = process.env.CANOPY_E2E_OUT_DIR ?? 'out-e2e';
@@ -99,7 +99,6 @@ function selectE2eBuildRoot(options) {
   return { root, workingDirectory: root };
 }
 
-/** The W5 store arm treatment of the E2E bundle under `root`. */
 function w5StoreRunTreatment(arm, root) {
   const bundleEntry = path.join(
     root,
@@ -314,10 +313,8 @@ async function attachDiagnosticReplay({
   try {
     const mockServer = await ensureMockServer();
     mockServers.push(mockServer);
-    const diagnosticReplay = await runPerformanceScenario(
-      scenarioName,
-      options.config,
-      {
+    const diagnosticReplay = await runWithMockServer(() =>
+      runPerformanceScenario(scenarioName, options.config, {
         ...options,
         keepData: false,
         diagnosticOutputDir: diagnosticOutputDir(outputPath, diagnosticName),
@@ -325,7 +322,7 @@ async function attachDiagnosticReplay({
           status: scenario.status,
           responsiveness: scenario.responsiveness,
         },
-      },
+      }),
     );
     scenario.diagnostics = diagnosticReplayOutcome(diagnosticReplay);
   } catch (error) {
@@ -352,7 +349,6 @@ async function main() {
   const releaseLikeRoot = options.releaseLike
     ? path.resolve(repoRoot, options.releaseLikeRoot || '.')
     : null;
-  // Before the mock server starts: the bundle must target the mock's origin.
   if (releaseLikeRoot) {
     assertReleaseLikeCloudOrigin(releaseLikeRoot, PERFORMANCE_MOCK_BASE_URL);
   }
@@ -407,15 +403,13 @@ async function main() {
             },
           }
         : {}),
-      // Additive: `measuredBuild` keeps reporting the checkout; this says
-      // whether the launched bundle was built from it.
       bundleIdentity,
     },
     environment: {
       ...environmentMetadata(packageJson, options),
       windowVisible: options.showWindow,
+      codexPluginsDisabled: CODEX_PLUGINS_DISABLED,
       chatStoragePolicy: 'delta-journal',
-      // A0 provenance: preserve unset separately; the lab also reads main's resolved value.
       CANOPY_E2E_CHAT_FORMAT4: process.env.CANOPY_E2E_CHAT_FORMAT4 ?? null,
       ...(options.rendererCodeCacheScheme
         ? { rendererCodeCacheSchemeEnabled: true }
@@ -467,8 +461,6 @@ async function main() {
     console.warn(
       `[perf] Bundle identity ${bundleIdentity.status} (${bundleIdentity.reasons.join(', ')}): ${bundleIdentity.outDir} stamp ${bundleIdentity.stamp?.commit ?? 'missing'}, checkout ${bundleIdentity.checkout?.commit ?? 'unknown'}`,
     );
-  // Repeated runs are sample-major: every scenario runs once per sample, each
-  // a fresh launch, so slow drift in host load spreads across scenarios.
   const repeated = options.repeat > 1;
   if (repeated) result.repeat = { count: options.repeat, samples: [] };
 
@@ -476,8 +468,6 @@ async function main() {
   console.log(
     `[perf] Mock server ${mockServers[0].reused ? 'reused' : 'started'}; profile=${options.profile}`,
   );
-  // `--remote-control`: one device relay and scripted-computer bundle for
-  // the whole run; each scenario starts and stops its own computers.
   let remoteControlRuntime = null;
   try {
     if (options.config.remoteControl) {
@@ -525,8 +515,6 @@ async function main() {
   result.completedAt = new Date().toISOString();
   finalizeResult(result);
   if (options.profile === WORK_RATCHET_PROFILE) {
-    // The local work-counter ratchet judges counts only; the verdict is
-    // stored with the result it judged.
     result.workRatchet = judgeWorkRatchet(result);
   }
   mkdirSync(path.dirname(outputPath), { recursive: true });
@@ -535,7 +523,6 @@ async function main() {
   if (result.acceptance)
     for (const line of formatSmokeAcceptance(result.acceptance))
       console.log(line);
-  // Advisory: a ratio above its bound is reported, never a failure.
   for (const line of formatScalingRatioLines(result)) {
     console.log(line);
   }
@@ -561,42 +548,36 @@ async function main() {
   ) {
     process.exitCode = 1;
   }
-  // A handle that outlives the run would keep this process (and its app or
-  // daemon children) alive: name it, end those children by PID, exit nonzero.
   armRunnerExitWatchdog({ outputPath });
 }
 
-/**
- * Runs every selected scenario once. In a repeated run each record carries
- * its `sample` index; a single-sample run keeps the original record shape.
- */
 async function runSample({ result, options, outputPath, mockServers, sample }) {
   for (const [scenarioIndex, scenarioName] of options.scenarios.entries()) {
-    if (scenarioIndex > 0 || (sample ?? 0) > 0) {
-      const mockServer = await ensureMockServer();
-      mockServers.push(mockServer);
-    }
     console.log(`[perf] Running ${scenarioName}...`);
     const startedAt = Date.now();
     let scenario;
     let cleanupConfirmed;
     const host = usesLocalSmokePolicy(result) ? startHostMeasurement() : null;
     try {
-      scenario = await runPerformanceScenario(scenarioName, options.config, {
-        ...options,
-        onDelegationCleanup: (confirmed) => {
-          cleanupConfirmed = confirmed;
-        },
-        crashDumpOutputDir: path.join(
-          diagnosticOutputDir(
-            outputPath,
-            sample === null
-              ? scenarioName
-              : `${scenarioName}-sample-${sample + 1}`,
+      if (scenarioIndex > 0 || (sample ?? 0) > 0)
+        mockServers.push(await ensureMockServer());
+      scenario = await runWithMockServer(() =>
+        runPerformanceScenario(scenarioName, options.config, {
+          ...options,
+          onDelegationCleanup: (confirmed) => {
+            cleanupConfirmed = confirmed;
+          },
+          crashDumpOutputDir: path.join(
+            diagnosticOutputDir(
+              outputPath,
+              sample === null
+                ? scenarioName
+                : `${scenarioName}-sample-${sample + 1}`,
+            ),
+            'crash-dumps',
           ),
-          'crash-dumps',
-        ),
-      });
+        }),
+      );
     } catch (error) {
       scenario = failedPerformanceScenario(
         scenarioName,
@@ -609,15 +590,11 @@ async function runSample({ result, options, outputPath, mockServers, sample }) {
     if (host) scenario.hostMeasurement = host.stop();
     if (sample !== null) scenario.sample = sample;
     result.scenarios.push(scenario);
-    // Retain incomplete evidence if a later scenario or cleanup aborts. The
-    // local policy requires completedAt before any result can pass.
     if (usesLocalSmokePolicy(result)) {
       mkdirSync(path.dirname(outputPath), { recursive: true });
       writeFileSync(outputPath, `${JSON.stringify(result, null, 2)}\n`, 'utf8');
     }
     printScenarioSummary(scenario);
-    // Timing-only smoke breaches are retained. Replay explicitly with --diagnose
-    // or after a matched regression, so one noisy host does not multiply load.
     const diagnosticMode =
       usesLocalSmokePolicy(result) &&
       smokeWorkloadCompleted(scenario) &&

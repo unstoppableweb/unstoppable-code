@@ -18,12 +18,6 @@ function hasOwn(
   return Object.prototype.hasOwnProperty.call(value, key);
 }
 
-/**
- * Projects normalized local preferences onto the web account PATCH contract.
- * A save transmits only the onboarding group it touched; startup reconciliation
- * passes the complete preferences object and therefore uploads every locally
- * known answer without clearing fields this installation has never seen.
- */
 export function buildOnboardingProfilePatch(
   preferences: PreferencesData,
   changedPreferences: Partial<PreferencesData> = preferences,
@@ -68,19 +62,11 @@ async function refreshCuratedRecommendations(): Promise<void> {
       providerNudge: 'background',
     });
   } catch (error) {
-    // Profile persistence succeeded. A catalog refresh is only a best-effort
-    // reaction; the normal refresh scheduler will retry later.
     // eslint-disable-next-line no-console
     console.warn('Failed to refresh curated plugin recommendations:', error);
   }
 }
 
-/**
- * Persists changed onboarding answers to the authenticated cloud account.
- * Transport failures are intentionally left to the caller: preference IPC
- * catches them so the already-committed local save remains successful, while
- * startup reconciliation records and swallows them independently.
- */
 export async function syncOnboardingProfilePreferences(
   preferences: PreferencesData,
   changedPreferences: Partial<PreferencesData> = preferences,
@@ -104,18 +90,11 @@ async function reconcileCurrentProfile(): Promise<void> {
     const preferences = await readPreferencesFile();
     await syncOnboardingProfilePreferences(preferences);
   } catch (error) {
-    // Cloud may be unavailable during startup or account transitions. Local
-    // preferences remain authoritative until the next save/startup retry.
     // eslint-disable-next-line no-console
     console.warn('Failed to sync onboarding profile to the cloud:', error);
   }
 }
 
-/**
- * Uploads existing local answers for the current account and repeats the
- * reconciliation whenever the connected cloud account changes (including the
- * guest-to-user transition). Never delays startup.
- */
 export function startOnboardingProfileSync(): () => void {
   let disposed = false;
   let lastApiKey: string | null = null;
@@ -124,8 +103,6 @@ export function startOnboardingProfileSync(): () => void {
     const apiKey = account?.apiKey?.trim() ?? '';
     if (disposed) return;
     if (apiKey.length === 0) {
-      // A later reconnect may reuse the same credential. Reset the dedupe key
-      // so answers saved while signed out get another reconciliation attempt.
       lastApiKey = null;
       return;
     }
@@ -137,9 +114,7 @@ export function startOnboardingProfileSync(): () => void {
   const unsubscribe = subscribeCanopyCloudAccountChanges(reconcileAccount);
   void loadCanopyCloudAccount()
     .then(reconcileAccount)
-    .catch((): void => {
-      // Account loading is best-effort; a later account-change event retries.
-    });
+    .catch((): void => {});
 
   return (): void => {
     disposed = true;

@@ -3,25 +3,11 @@ import {
   TRUSTED_NODE_POSIX_SCRUB,
   TRUSTED_NODE_WINDOWS_SCRUB,
 } from '../../trusted-node-environment';
+import { buildClaudeRulesCheckSource } from './settings-rules-check';
+import type { ClaudeLaunchPlatform } from './types';
 
-/*
- * The scripts a Claude terminal or worker launch stages beside its settings
- * (CAN-9909 B3a): the hook callback that forwards Claude hook events to the
- * host's hook endpoint, the RTK Bash rewrite hook, and the shell or batch stub
- * that runs each on the trusted Node runtime. Pure text; the platform is an
- * input, so nothing here reads the host it runs on.
- */
-
-/** Under Claude's 600 s PreToolUse hook timeout, so the hook denies first. */
 export const CLAUDE_HOOK_APPROVAL_TRANSPORT_TIMEOUT_MS = 590_000;
 
-/**
- * Where the hook callback finds its bearer token. `env` reads a variable the
- * terminal sets (interactive Claude terminals). `mcp-config-file` reads the
- * `Authorization` header of the launch's own MCP entry in the 0600 MCP config
- * beside the script, so the token never enters the Claude process's
- * environment (daemon Claude workers).
- */
 export type ClaudeHookTokenSource =
   | { readonly kind: 'env'; readonly envVar: string }
   | {
@@ -30,13 +16,6 @@ export type ClaudeHookTokenSource =
       readonly serverName: string;
     };
 
-/*
- * The `mcp-config-file` callback reads the launch's own MCP entry beside it;
- * a missing or malformed entry throws, and PreToolUse then denies. Its
- * PreToolUse reply must be a well-formed decision, and is printed as rebuilt
- * from its checked fields: anything else denies, so an unattended worker never
- * runs a tool on a reply that decided nothing or that Claude would ignore.
- */
 function fileTokenSource(
   source: Extract<ClaudeHookTokenSource, { kind: 'mcp-config-file' }>,
 ): string {
@@ -64,9 +43,6 @@ function hasOnlyKeys(value, allowed) {
   return Object.keys(value).every((key) => allowed.includes(key));
 }
 
-// Rebuilds the reply from checked fields only. Claude ignores a reply that
-// fails its schema as a nonblocking error and runs the tool, so any other
-// shape (an unknown field, a wrong type) answers undefined and is denied.
 function canonicalPreToolUseReply(result) {
   if (!isPlainObject(result) || !hasOnlyKeys(result, ['continue', 'stopReason', 'hookSpecificOutput'])) return undefined;
   const output = result.hookSpecificOutput;
@@ -88,12 +64,6 @@ function canonicalPreToolUseReply(result) {
 `;
 }
 
-/**
- * The hook callback: posts `{ hookEventName, hookPayload }` to [hookUrl] and
- * prints the reply. A PreToolUse event fails closed: a non-2xx reply, an empty
- * or invalid body, a request error, a timeout or an unreadable token prints a
- * deny decision. The `env` transport's text is Electron main's unchanged.
- */
 export function buildClaudeHookCallbackScript(input: {
   readonly hookUrl: string;
   readonly tokenSource: ClaudeHookTokenSource;
@@ -225,11 +195,76 @@ ${print}  if (result !== undefined) {
 `;
 }
 
-/**
- * The POSIX launcher of a hook script on the trusted Node runtime. Claude
- * treats ordinary nonzero hook exits as nonblocking errors, not denials, so a
- * failed PreToolUse run exits 2 (a block).
- */
+export const CLAUDE_MCP_HEADERS_HELPER_TIMEOUT_MS = 8_000;
+
+export function buildClaudeMcpHeadersHelperScript(input: {
+  readonly headersUrl: string;
+  readonly tokenEnvVar: string;
+}): string {
+  return `const http = require('node:http');
+
+function expandOnce(value) {
+  return value.replace(/\\$\\{([^}]+)\\}/g, (match, content) => {
+    const at = content.indexOf(':-');
+    const name = at === -1 ? content : content.slice(0, at);
+    const fallback = at === -1 ? undefined : content.slice(at + 2);
+    const found = process.env[name];
+    if (found !== undefined) return found;
+    if (fallback !== undefined) return fallback;
+    return match;
+  });
+}
+
+function expand(value) {
+  return expandOnce(expandOnce(value));
+}
+
+function fail() {
+  process.stderr.write('The MCP server headers are unavailable. Restart this session to try again.\\n');
+  process.exit(1);
+}
+
+const ref = process.argv[2];
+const token = process.env[${JSON.stringify(input.tokenEnvVar)}] || '';
+if (typeof ref !== 'string' || !/^[A-Za-z0-9_-]+$/.test(ref) || !token) fail();
+const url = new URL(${JSON.stringify(input.headersUrl)} + '/' + ref);
+const req = http.request({
+  protocol: url.protocol,
+  hostname: url.hostname,
+  port: url.port,
+  path: url.pathname,
+  method: 'GET',
+  headers: { Authorization: 'Bearer ' + token },
+}, (res) => {
+  let body = '';
+  res.setEncoding('utf8');
+  res.on('data', (chunk) => { body += chunk; });
+  res.on('end', () => {
+    try {
+      if (res.statusCode !== 200) fail();
+      const parsed = JSON.parse(body);
+      const headers = parsed && typeof parsed === 'object' ? parsed.headers : undefined;
+      if (!headers || typeof headers !== 'object' || Array.isArray(headers)) fail();
+      const entries = Object.entries(headers);
+      if (entries.some(([, value]) => typeof value !== 'string')) fail();
+      process.stdout.write(JSON.stringify(Object.fromEntries(
+        entries.map(([name, value]) => [name, expand(value)]),
+      )));
+    } catch {
+      fail();
+    }
+  });
+  res.on('error', fail);
+});
+req.on('error', fail);
+req.setTimeout(${String(CLAUDE_MCP_HEADERS_HELPER_TIMEOUT_MS)}, () => {
+  req.destroy();
+  fail();
+});
+req.end();
+`;
+}
+
 export function buildPosixNodeStub(
   jsFileName: string,
   nodePath: string,
@@ -252,7 +287,6 @@ exec ${command}
 `;
 }
 
-/** The Windows batch launcher; a failed PreToolUse run exits 2, as on POSIX. */
 export function buildWindowsNodeStub(
   jsFileName: string,
   nodePath: string,
@@ -270,18 +304,11 @@ exit /b %hook_status%
 `;
 }
 
-/**
- * The PreToolUse Bash hook that rewrites a command through RTK. [windowsHide]
- * is baked into the script for the launch's platform. With
- * [requireAbsoluteBinary] (daemon workers) it runs only the absolute path the
- * launch set, never an `rtk` looked up on PATH, and checks it before creating
- * RTK's managed folders, so an unset or relative path touches nothing; the
- * interactive text is unchanged.
- */
 export function buildRtkHookWrapperScript(input: {
   readonly rtkBinaryPathEnvVar: string;
   readonly rtkEnabledEnvVar: string;
-  readonly windowsHide: boolean;
+  readonly platform: ClaudeLaunchPlatform;
+  readonly cwd: string;
   readonly requireAbsoluteBinary?: boolean;
 }): string {
   const binaryVar = JSON.stringify(input.rtkBinaryPathEnvVar);
@@ -311,6 +338,7 @@ function isRecord(value) {
   return value && typeof value === 'object' && !Array.isArray(value);
 }
 
+${buildClaudeRulesCheckSource(input)}
 async function ensureRtkManagedDirs() {
   const dbPath = process.env.RTK_DB_PATH;
   if (typeof dbPath === 'string' && dbPath.length > 0) {
@@ -333,7 +361,7 @@ ${lookedUpBinary}  return new Promise((resolve) => {
     const child = spawn(binary, ['rewrite', command], {
       env: process.env,
       stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: ${input.windowsHide ? 'true' : 'false'},
+      windowsHide: ${input.platform === 'win32' ? 'true' : 'false'},
     });
     const chunks = [];
     let settled = false;
@@ -371,6 +399,7 @@ ${lookedUpBinary}  return new Promise((resolve) => {
   const toolInput = isRecord(payload) ? payload.tool_input : undefined;
   const command = isRecord(toolInput) ? toolInput.command : undefined;
   if (typeof command !== 'string' || command.trim().length === 0) return;
+  if (await mustRunAsWritten(payload)) return;
   const rewritten = await runRtk(command);
   if (!rewritten) return;
   process.stdout.write(JSON.stringify({

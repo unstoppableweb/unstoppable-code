@@ -1,6 +1,3 @@
-// An outside agent on the hosted MCP Tasks server: a real OAuth grant through
-// the consent page (pre-registered `cursor` client, PKCE, loopback callback)
-// and JSON-RPC `tools/call` requests to `/api/v1/mcp/tasks`. Test-only.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { REMOTE_CONTROL_WEB_ORIGIN } from './harness/config.mjs';
 import { seededSessionCookie } from './harness/remoteControlHarness.mjs';
@@ -17,10 +14,6 @@ function parseRpcResponse(text) {
   return JSON.parse(dataLines.length > 0 ? dataLines.join('\n') : text);
 }
 
-/**
- * Grants a Tasks connection for the signed-in account through the consent
- * page in `page`, allowing every connected device, and exchanges the code.
- */
 export async function connectTasksAgent(page, seeded, { webServer } = {}) {
   await page.context().addCookies([
     seededSessionCookie(seeded, {
@@ -56,6 +49,13 @@ export async function connectTasksAgent(page, seeded, { webServer } = {}) {
     await page
       .getByTestId('consent-page')
       .waitFor({ state: 'visible', timeout: 180_000 });
+    await page.waitForFunction(() => {
+      const button = document.querySelector('[data-testid="consent-connect"]');
+      return (
+        button !== null &&
+        Object.keys(button).some((key) => key.startsWith('__reactProps'))
+      );
+    });
     const write = page
       .getByTestId('agent-access-level-tasks')
       .getByRole('button', { name: 'Write', exact: true });
@@ -109,12 +109,7 @@ export async function connectTasksAgent(page, seeded, { webServer } = {}) {
   }
 }
 
-/** A Tasks MCP client over one access token. */
 export function createTasksAgent(request, accessToken) {
-  /**
-   * One `tools/call`. Resolves `{ isError, structuredContent, ms }`; protocol
-   * or HTTP failures throw.
-   */
   async function call(name, args) {
     const startedAt = Date.now();
     const response = await request.post(TASKS_RESOURCE, {
@@ -147,7 +142,6 @@ export function createTasksAgent(request, accessToken) {
     };
   }
 
-  /** A call that must succeed; returns its structured content. */
   async function ok(name, args) {
     const result = await call(name, args);
     if (result.isError) {

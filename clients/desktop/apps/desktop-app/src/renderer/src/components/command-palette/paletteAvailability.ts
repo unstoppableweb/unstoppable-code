@@ -11,12 +11,9 @@ import {
 
 export interface PaletteCommandAvailability {
   hasNormalSelectedWorktree: boolean;
-  /** A selected cowork work entry (satisfies `allowCoworkSelection` commands). */
   hasCoworkSelectedWorkEntry: boolean;
   hasActiveChatTab: boolean;
-  /** The active tab is a conversation, not a file. */
   hasActiveConversationTab?: boolean;
-  /** The project of the task the window shows, on any computer. */
   shownTaskProjectId?: string | null;
 }
 
@@ -25,9 +22,6 @@ export function getPaletteCommandAvailability(
   localSelectedWorktreeKey: string | null,
   shownProjectId: string | null = shownTaskProjectId(useChatStore.getState()),
 ): PaletteCommandAvailability {
-  // The task the window shows, on any computer: a task on another computer
-  // is held in the paired chat selection (CAN-8568). The CAN-7769 table then
-  // drops the commands it can't serve.
   const selectedWorktree =
     localSelectedWorktree ?? useChatStore.getState().pairedChatSelection;
   const selectedWorktreeKey =
@@ -46,9 +40,9 @@ export function getPaletteCommandAvailability(
       ? undefined
       : useChatStore
           .getState()
-          .worktreeChats[
-            selectedWorktreeKey
-          ]?.tabs.find((tab) => tab.id === activeTabId);
+          .worktreeChats[selectedWorktreeKey]?.tabs.find(
+            (tab) => tab.id === activeTabId,
+          );
 
   return {
     hasNormalSelectedWorktree: selectedWorktree !== null && !isCowork,
@@ -69,8 +63,6 @@ export function isPaletteCommandAvailable(
     return false;
   }
 
-  // A task on another computer lists none of the commands for the panels it
-  // hides (CAN-7769).
   if (pairedTaskBlocksCommand(definition.id, availability.shownTaskProjectId)) {
     return false;
   }

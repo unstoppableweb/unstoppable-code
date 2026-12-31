@@ -54,8 +54,6 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-// A tenant or version header can also be part of the public host, name
-// or other connection metadata. Only exempt these direct scalar fields.
 const publicEchoes = new Set([
   'id',
   'serverKey',
@@ -80,8 +78,6 @@ function reflectsInput(
     change.bearerToken,
     'oauthClient' in change ? change.oauthClient?.clientSecret : undefined,
   ];
-  // OAuth includes the public server URL in resource. A tenant can also
-  // appear in the display name. Credential headers never get this exemption.
   const host = change.customUrl && URL.parse(change.customUrl)?.hostname;
   const credentialHeader =
     /key|auth|token|secret|password|credential|cookie|signature/i;
@@ -101,8 +97,6 @@ function reflectsInput(
       continue;
     headers.push(header);
   }
-  // Free-form refusal text can embed even a short header. In structured
-  // replies, a version header of "1" should not match every id containing 1.
   const freeText = typeof raw === 'string';
   const matches = (text: string, checkHeaders: boolean): boolean =>
     credentials.some((secret) => Boolean(secret && text.includes(secret))) ||
@@ -129,7 +123,6 @@ function reflectsInput(
       record(value) &&
       Object.entries(value).some(
         ([key, item]) =>
-          // Reply keys are fixed by the projection. Still check credentials.
           visit(key, depth + 1, false) ||
           visit(
             item,
@@ -295,7 +288,7 @@ export function createMcpServerAccountWrites(
         case 'account_mismatch':
         case 'stale':
         case 'session_expired':
-        case 'rejected': // HTTP 401
+        case 'rejected':
           return { error: { code: 'account-changed' } };
         case 'audience':
         case 'path':
@@ -307,7 +300,6 @@ export function createMcpServerAccountWrites(
         case 'source_failed':
           return managementRefused();
         default:
-          // An unreachable, invalid or revoked reply can follow dispatch.
           return unknownOutcome();
       }
     }

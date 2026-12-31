@@ -15,7 +15,6 @@ import {
   SIDEBAR_NAV_ROW_TRAILING_INSET_CLASSNAME,
 } from '../primitives/sidebar-item-classes';
 
-/** A run state the row reports on its leading glyph. */
 export type SidebarNavRowStatus = 'active' | 'unread' | 'success' | 'failed';
 
 export interface SidebarNavRowProps extends Omit<
@@ -25,26 +24,13 @@ export interface SidebarNavRowProps extends Omit<
   readonly icon: ReactNode;
   readonly children: ReactNode;
   readonly selected?: boolean;
-  /** Back and other quiet navigation controls use secondary ink. */
   readonly tone?: 'default' | 'secondary';
-  /**
-   * Inks the leading glyph with the status color instead of `fg-secondary`.
-   * The row background is reserved for selection.
-   */
   readonly status?: SidebarNavRowStatus;
   readonly iconClassName?: string;
-  /** Raise labeled rows to 44px for touch layouts. */
   readonly touchTarget?: 'coarse' | 'always' | 'none';
-  /**
-   * Keys that perform the row's action (`formatShortcut(id)`), trailing the
-   * label as plain glyphs in the quietest ink, as a native menu draws them.
-   * Hidden until the row is hovered or keyboard-focused; it keeps its space,
-   * so the row never resizes or shifts.
-   */
   readonly shortcut?: string;
 }
 
-/** Canonical navigation row shared by the main and settings sidebars. */
 export const SidebarNavRow = forwardRef<HTMLButtonElement, SidebarNavRowProps>(
   function SidebarNavRow(
     {
@@ -62,17 +48,13 @@ export const SidebarNavRow = forwardRef<HTMLButtonElement, SidebarNavRowProps>(
     },
     ref,
   ): JSX.Element {
-    // An unselected row reads in the same secondary ink as the chat and
-    // worktree rows under it; only the selected row is primary (Daniil,
-    // 2026-11-25).
     const stateClassName =
       selected && tone !== 'secondary'
         ? SIDEBAR_ITEM_SELECTED_CLASSNAME
         : SIDEBAR_NAV_ITEM_IDLE_CLASSNAME;
     const iconInkClassName =
       status === undefined
-        ? // The selected row's glyph takes the label's primary ink.
-          selected && tone !== 'secondary'
+        ? selected && tone !== 'secondary'
           ? 'fg-primary'
           : 'fg-secondary'
         : OPERATIONAL_STATUS_COLORS[status].foreground;
@@ -83,8 +65,6 @@ export const SidebarNavRow = forwardRef<HTMLButtonElement, SidebarNavRowProps>(
         : touchTarget === 'coarse'
           ? 'pointer-coarse:min-h-11'
           : '';
-    // Unavailable (New task before its host can create one), the row dims
-    // and drops its hover fill like a disabled `Button`.
     const disabledClassName =
       'disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent';
     return (

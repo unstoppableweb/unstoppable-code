@@ -9,13 +9,9 @@ import {
 import type { CanopyRuntimeIdentity } from '../types';
 import type { CanopyClientEndpoint } from './endpoint';
 
-/** What a window's host hands it for one connection (CAN-8068). */
 export interface CanopyWindowAdmission {
-  /** The endpoint the host's own connection reached after its runtime checks. */
   readonly endpoint: Exclude<CanopyClientEndpoint, { kind: 'inMemory' }>;
-  /** Single use: every connection needs a fresh admission. */
   readonly ticket: CoreClientWindowTicket;
-  /** The runtime the host verified; a window reaching another closes. */
   readonly runtime: Pick<CanopyRuntimeIdentity, 'runtimeId' | 'daemonEpoch'>;
 }
 
@@ -24,17 +20,11 @@ export type CanopyWindowConnection = CanopyLeaseClient & {
 };
 
 export interface CanopyWindowClientOptions<C extends CanopyWindowConnection> {
-  /** A fresh admission from the host, or `null` to keep the window off the daemon. */
   readonly admit: () => Promise<CanopyWindowAdmission | null>;
-  /**
-   * Connects with `admission.ticket` as `windowTicket`, bounded by its own
-   * timeout. No abort signal: the window client closes what it adopts.
-   */
   readonly connect: (admission: CanopyWindowAdmission) => Promise<C>;
   readonly lease: {
     readonly clientInstanceId: string;
     readonly label: string;
-    /** TTL is 4× the interval the daemon grants; renderer timers can be throttled. */
     readonly renewalIntervalMs: number;
     readonly presence: () => CanopyClientLeasePresence;
   };
@@ -42,11 +32,8 @@ export interface CanopyWindowClientOptions<C extends CanopyWindowConnection> {
 }
 
 export interface CanopyWindowClient<C extends CanopyWindowConnection> {
-  /** The connection serving the window now; a reconnect replaces it. */
   readonly client: C;
-  /** Aborts once the window's lease ends for good; its streams end with it. */
   readonly signal: AbortSignal;
-  /** Renews at once when throttled timers let the renew point pass. */
   checkClock(): void;
   close(): Promise<void>;
 }
@@ -65,14 +52,6 @@ const OTHER_RUNTIME = (): CanopyClientError =>
     retry: { kind: 'never' },
   });
 
-/**
- * A renderer window's own daemon connection (CAN-8022 2b-3): admitted by a
- * ticket its host issues, bound to the runtime the host verified (the
- * window skips the host's runtime checks, so it only goes where the host
- * went), and leased. A reconnect asks the host for a fresh ticket; a host
- * that refuses one ends the lease, and `signal` aborts. `null` when the host
- * keeps the window off the daemon or the first connection fails.
- */
 export async function connectCanopyWindowClient<
   C extends CanopyWindowConnection,
 >(

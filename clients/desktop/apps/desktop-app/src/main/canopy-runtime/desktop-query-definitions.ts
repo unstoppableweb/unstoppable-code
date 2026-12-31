@@ -1,5 +1,4 @@
 import {
-  CORE_LIVE_SHARE_TRANSCRIPT_QUERY_DEFINITIONS,
   CANOPY_QUERY_DEFINITIONS,
   CORE_PIPELINE_EXECUTION_QUERY_DEFINITIONS,
   CORE_WORKTREE_RECOVERY_QUERIES,
@@ -28,30 +27,27 @@ import {
   WORKER_CATALOG_QUERY_DEFINITIONS,
   WORKER_VISUAL_QUERY_DEFINITIONS,
   WORKER_SHARED_ARTIFACT_QUERY_DEFINITIONS,
-  WORKER_GIT_FACT_QUERY_DEFINITIONS,
   composeCanopyQueryRegistries,
 } from '@canopy/protocol/canopy-core';
 
-// CAN-9905: code-graph snapshot export is core-daemon's alone; this
-// dispatcher registers no copy, so a relayed call is an unknown operation.
-// CAN-9199: these IPC projections are daemon-only; their compatibility paths
-// use the existing services until the storage owner changes.
 const {
   'worker.codeGraph.snapshot.export': codeGraphSnapshotExport,
   'core.chat.archives.list': archivesList,
   'core.chat.history.list': historyList,
   'core.search.catalog': searchCatalog,
-  // CAN-9199: the daemon's unscreened preview bytes, never served here.
   'core.chat.attachmentPreview.bytes': attachmentPreviewBytes,
-  // CAN-9910 O3a: owner only, served by the daemon to main's owner session.
   'core.pipeline.definition.metadata.read': pipelineDefinitionMetadataRead,
-  // CAN-9912: only the daemon's core.integration.sourceRepository module
-  // serves this query, on the launching desktop's proven peer session.
   'core.integration.githubCli.status.read': githubCliStatusRead,
-  // CAN-9905: only core-daemon serves the effective usage-data policy read.
   'core.config.usageDataPolicy.get': usageDataPolicyGet,
-  // CAN-9910: Bot share import review is core-daemon's alone, owner only.
   'core.bots.share.inspectImport': botShareInspectImport,
+  'core.bots.mode.get': botModeGet,
+  'core.pullRequest.list': pullRequestList,
+  'core.workspace.repoRules.scan': repoRulesScan,
+  'core.workspace.repoRules.preview': repoRulesPreview,
+  'core.workspace.repoRules.status': repoRulesStatus,
+  'core.workspace.repoRules.check': repoRulesCheck,
+  'core.workspace.repoRules.compose': repoRulesCompose,
+  'core.workspace.repoRules.presence': repoRulesPresence,
   ...DESKTOP_CANOPY_QUERY_DEFINITIONS
 } = CANOPY_QUERY_DEFINITIONS;
 void codeGraphSnapshotExport;
@@ -63,6 +59,14 @@ void pipelineDefinitionMetadataRead;
 void githubCliStatusRead;
 void usageDataPolicyGet;
 void botShareInspectImport;
+void botModeGet;
+void pullRequestList;
+void repoRulesScan;
+void repoRulesPreview;
+void repoRulesStatus;
+void repoRulesCheck;
+void repoRulesCompose;
+void repoRulesPresence;
 
 const {
   'core.pipeline.execution.queued.list': pipelineExecutionQueuedList,
@@ -72,7 +76,6 @@ const {
   'core.pipeline.worktree.list': pipelineWorktreeList,
 } = CORE_PIPELINE_EXECUTION_QUERY_DEFINITIONS;
 
-// CAN-9913 L7-S79l: only the reads the dispatcher forwards to the daemon.
 const DESKTOP_PIPELINE_EXECUTION_QUERY_DEFINITIONS = {
   'core.pipeline.execution.queued.list': pipelineExecutionQueuedList,
   'core.pipeline.history.get': pipelineHistoryGet,
@@ -81,12 +84,9 @@ const DESKTOP_PIPELINE_EXECUTION_QUERY_DEFINITIONS = {
   'core.pipeline.worktree.list': pipelineWorktreeList,
 } as const;
 
-/** The desktop dispatcher's queries: the composed registry plus the catalog reads, the in-process worker's materialization read (CAN-4123), the config read (CAN-5992), the memory reads (CAN-5993), the agent watcher list (CAN-5994), the deferred tools search (CAN-5995), visual rendering (CAN-6040), the shared artifact source reads (CAN-8223), the managed delegation reads (CAN-6291), the tracked and detected plan reads (CAN-4165), the code review read (CAN-4167), the feature flag snapshot (CAN-4181), the turn feedback list (CAN-4171 B3a) and the shared-run comment list (CAN-4169 PR 3b) the daemon does not serve, plus the pipeline execution reads forwarded to the daemon (CAN-9913). */
 export const DESKTOP_QUERY_DEFINITIONS = composeCanopyQueryRegistries(
   DESKTOP_CANOPY_QUERY_DEFINITIONS,
   DESKTOP_PIPELINE_EXECUTION_QUERY_DEFINITIONS,
-  // CAN-6803: the Git facts, also served by the daemon's worker.git module.
-  WORKER_GIT_FACT_QUERY_DEFINITIONS,
   CORE_WORKTREE_RECOVERY_QUERIES,
   CORE_COWORK_FOLDER_QUERIES,
   CORE_CATALOG_QUERY_DEFINITIONS,
@@ -113,8 +113,5 @@ export const DESKTOP_QUERY_DEFINITIONS = composeCanopyQueryRegistries(
   CORE_FEEDBACK_QUERY_DEFINITIONS,
   CORE_CATALOG_COLLECTION_QUERY_DEFINITIONS,
   CORE_PUBLICATION_COMMENT_QUERY_DEFINITIONS,
-  // CAN-10120: a live-share viewer's chat reads, in process until the
-  // agent-host flip (main-op ratchet exception).
-  CORE_LIVE_SHARE_TRANSCRIPT_QUERY_DEFINITIONS,
 );
 export type DesktopQueryDefinitions = typeof DESKTOP_QUERY_DEFINITIONS;

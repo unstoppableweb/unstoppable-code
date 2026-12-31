@@ -15,10 +15,8 @@ function kind(stat: Stats): 'directory' | 'file' | 'other' {
   return stat.isDirectory() ? 'directory' : stat.isFile() ? 'file' : 'other';
 }
 
-/** Filesystem facts only: callers still own admission and effect-time rechecks. */
 export function observeStoragePathSync(path: string): StoragePathObservation {
   const windows = sep === '\\';
-  // Keep this leaf independent of core-platform/paths.ts: Playwright and tsx load it in both module formats.
   const qualified = windows
     ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}(?![?.][\\/])[^\\/]+[\\/]+[^\\/])/.test(path)
     : isAbsolute(path);
@@ -35,7 +33,6 @@ export function observeStoragePathSync(path: string): StoragePathObservation {
   let canonical = realpathSync.native(root);
   let stat = statSync(canonical);
   for (const [index, component] of components.entries()) {
-    // Windows may report ENOENT, not ENOTDIR, when traversing a file.
     if (!stat.isDirectory())
       throw Object.assign(
         new Error('Storage path traverses a non-directory.'),
@@ -65,7 +62,6 @@ export function observeStoragePathSync(path: string): StoragePathObservation {
       };
     }
     if (entry.isSymbolicLink()) symbolicLinkComponents.push(requested);
-    // Dangling links and cycles must throw, never become missing suffixes.
     canonical = realpathSync.native(requested);
     stat = entry.isSymbolicLink() ? statSync(canonical) : entry;
   }

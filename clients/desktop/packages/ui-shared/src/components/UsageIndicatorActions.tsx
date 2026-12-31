@@ -5,21 +5,11 @@ import { ChevronRightMediumIcon } from '../icons/AppIcons';
 import { DisclosureChevron, DisclosureToggle } from '../primitives/Disclosure';
 import { USAGE_TOUCH_FLOOR_CLASS } from './usage-indicator-meter';
 
-/**
- * The popover's expandable rows (Context, Cost, a listed account): no hover
- * surface; the row's quieter ink brightens and its chevron turns over.
- */
 export const USAGE_DISCLOSURE_ROW_CLASS = `group focus-ring flex rounded-sm text-left text-xs ${USAGE_TOUCH_FLOOR_CLASS}`;
 
-/** The expandable row's quieter ink, brightening with the row's hover. */
 export const USAGE_DISCLOSURE_INK_CLASS =
   'fg-secondary transition-colors group-hover:fg-primary';
 
-/**
- * An expandable row with its body further down the popover (Context, Cost):
- * the name left, then the value and the chevron at the right edge. A bar can
- * sit between the row and its body, so the host places the body.
- */
 export function UsageExpandableRow({
   label,
   value,
@@ -32,7 +22,6 @@ export function UsageExpandableRow({
   value: ReactNode;
   open: boolean;
   onToggle: () => void;
-  /** The body's id, for `aria-controls`. */
   bodyId: string;
   testId?: string;
 }): JSX.Element {
@@ -55,11 +44,6 @@ export function UsageExpandableRow({
   );
 }
 
-/**
- * The popover's action rows ("See detailed breakdown", a host's Manage row):
- * a quiet label with a chevron at the right edge. It is the popover's footer,
- * so it runs from edge to edge and the whole row is the target.
- */
 export function UsageActionRow({
   label,
   onClick,
@@ -84,10 +68,6 @@ export function UsageActionRow({
   );
 }
 
-/**
- * The popover's quiet text action ("Manage"): tertiary ink that darkens
- * on hover, the touch floor on coarse pointers.
- */
 export function UsageTextAction({
   label,
   onClick,
@@ -113,11 +93,6 @@ export function UsageTextAction({
   );
 }
 
-/**
- * A popover section's header row, styled as the Context and Cost rows: its
- * name left, then an optional quiet action and the chevron at the right
- * edge. The whole row is the toggle except the action, which sits above it.
- */
 export function UsageSectionHeader({
   label,
   expanded,
@@ -128,17 +103,11 @@ export function UsageSectionHeader({
   label: string;
   expanded: boolean;
   onToggle: () => void;
-  /** A quiet action between the name and the chevron (`UsageTextAction`). */
   action?: ReactNode;
   testId?: string;
 }): JSX.Element {
   return (
-    // The action and chevron sit 4px apart, as the Context and Cost rows'
-    // value and chevron do, so their right edges and chevrons line up.
     <div className="relative flex items-center gap-1 text-xs">
-      {/* Keep hover local to the toggle. A peer hover rule emits :hover ~ *
-          and makes Chromium restyle later siblings even in unrelated lists.
-          The action stays outside the group so it lights up independently. */}
       <div className="group/usage-toggle contents">
         <DisclosureToggle
           variant="usage-section"

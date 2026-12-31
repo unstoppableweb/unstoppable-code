@@ -5,23 +5,13 @@ export interface FieldsetProps extends Omit<
   FieldsetHTMLAttributes<HTMLFieldSetElement>,
   'children' | 'className' | 'style'
 > {
-  /** Native group name. Its content keeps the form's existing label treatment. */
   readonly legend: ReactNode;
-  /** Parent-owned rhythm; control preserves an existing 6px native control group. */
   readonly gap?: SpaceRole | 'control';
-  /** Placement only: width, flex participation, and position. */
   readonly className?: string;
   readonly children?: ReactNode;
   readonly ref?: Ref<HTMLFieldSetElement>;
 }
 
-/**
- * A named group of controls with native fieldset disabling and a real legend.
- * A normal legend sits outside the fieldset's anonymous flex content box.
- * Floating it makes it an ordinary item in that box (flex ignores the float),
- * so the same gap spaces the legend and controls without compensating margins
- * or padding. The legend remains the native accessible name of the fieldset.
- */
 export function Fieldset({
   legend,
   gap = 'group',

@@ -8,11 +8,9 @@ import {
   type StandingConditionSignal,
 } from './standing-conditions';
 
-/** A re-raise inside this window is the same episode, with the same reference. */
 const CLEARED_EPISODE_RETENTION_MS = 60_000;
 const MAX_CLEARED_EPISODES = 16;
 
-/** Returns the error the host recorded, which display and reports must use. */
 export type StandingConditionReporter = (error: AppError) => AppError;
 
 interface Episode {
@@ -33,7 +31,6 @@ function createEpisodeError(
   try {
     return report?.(error) ?? error;
   } catch {
-    // A failing report path must not take the banner down with it.
     return error;
   }
 }
@@ -49,11 +46,6 @@ function sameErrors(
   return true;
 }
 
-/**
- * One error and one report per active episode, by condition ID. Errors are
- * created in an effect, so a new condition can show one render late. A
- * suppressed signal keeps an existing episode alive but never starts one.
- */
 export function useStandingConditionErrors(
   active: readonly StandingConditionSignal[],
   report?: StandingConditionReporter,
@@ -63,7 +55,6 @@ export function useStandingConditionErrors(
   );
   const episodesRef = useRef(new Map<string, Episode>());
   const latestRef = useRef({ active, report });
-  // Value-based, so a new array or callback identity is not a new episode.
   const activeKey = JSON.stringify(
     active.map((signal) => [
       signal.id,
@@ -138,7 +129,6 @@ export function useStandingConditionErrors(
       episodes.delete(id);
     }
     for (const [id, episode] of cleared.slice(-MAX_CLEARED_EPISODES)) {
-      // Strict Mode replay stops timers, so re-arm from the original clear.
       if (episode.timer !== null) continue;
       episode.timer = setTimeout(
         (): void => {
@@ -168,7 +158,6 @@ export function useStandingConditionErrors(
   return errors;
 }
 
-/** Filters, episodes and resolves a host's inputs in one step. */
 export function useStandingConditions(
   inputs: readonly StandingConditionInput[],
   report?: StandingConditionReporter,

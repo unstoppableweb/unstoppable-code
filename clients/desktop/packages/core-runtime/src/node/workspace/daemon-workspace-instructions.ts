@@ -53,30 +53,14 @@ import {
 } from './workspace-instructions';
 import { createWorkspaceItemStoreLocks } from './workspace-note-items';
 
-/*
- * CAN-8801 / CAN-9912: the daemon's host for `core.workspace.instructions.*`.
- * It resolves the target as Electron main does (apps/desktop-app main
- * lib/workspace-claude-md.ts): a source-backed workspace edits the reference
- * checkout's project instruction file, any other workspace its own
- * `CLAUDE.md` under the data root. Only the launching desktop's proven peer
- * may update, and only a workspace the W5 index lists whose folder still
- * exists: the daemon never creates a folder, so it can't recreate one main
- * just removed. The local copy is installed as main installs it, and only
- * while the ownership manifest lists the daemon as a writer of
- * `workspace_claude_md` (and never when the row is `offline`).
- */
-
-/** The grants a daemon client needs for the instructions read. */
 export const CORE_WORKSPACE_INSTRUCTIONS_CALLER_GRANTS = [
   CORE_WORKSPACE_INSTRUCTIONS_GRANTS.read,
 ] as const;
 
-/** The grants the launching desktop's proven peer needs for the instructions update. */
 export const CORE_WORKSPACE_INSTRUCTIONS_WRITE_CALLER_GRANTS = [
   CORE_WORKSPACE_INSTRUCTIONS_GRANTS.write,
 ] as const;
 
-/** Node's instruction file reads, as desktop-shared's node ports read them. */
 export const NODE_INSTRUCTION_FILE_READS: InstructionFileReadPort = {
   lstat: (path) => lstat(path),
   readlink: (path) => readlink(path),
@@ -84,11 +68,6 @@ export const NODE_INSTRUCTION_FILE_READS: InstructionFileReadPort = {
   assertReadable: (path) => access(path, constants.R_OK),
 };
 
-/**
- * A project instruction file is written in place without following a symlink
- * swapped in after resolution (`resolveProjectInstructionFile` always targets
- * a regular file or absent path).
- */
 const NODE_INSTRUCTION_FILE_WRITES: Pick<
   InstructionFileWritePort,
   'writeText'
@@ -129,33 +108,11 @@ const NODE_INSTRUCTION_FILE_WRITES: Pick<
 };
 
 export interface DaemonWorkspaceInstructionsHostOptions {
-  /** The canonical data root the daemon serves. */
   dataRoot: string;
-  /** Instruction file reads; node's by default. */
   files?: InstructionFileReadPort;
-  /**
-   * The reference checkout of a configured source path: the work tree of its
-   * Git common directory. Without it, or when it fails, the configured path.
-   */
   repoRoot?: (sourceRepoPath: string) => Promise<string>;
-  /**
-   * Installs a workspace's own `CLAUDE.md` as Electron main does, keeping its
-   * mode and owner and refusing a file that changed during the save
-   * (`@canopy/core-platform/workspace-claude-md-install`). Without it every
-   * update is refused.
-   */
   installLocalCopy?: (filePath: string, content: string) => Promise<void>;
-  /**
-   * The ownership rows the local copy's write is admitted against; the
-   * compiled manifest by default. `evaluateDaemonStorageWrite` decides it:
-   * the row is `daemon`-owned or `legacy` with `'daemon'` listed in
-   * `currentWriters`; `offline`, unknown, or unlisted rows fail closed.
-   */
   ownership?: readonly StorageOwnershipRow[];
-  /**
-   * The daemon's own OS, which decides a daemon row still legacy on some
-   * platforms. Without it such a row is refused as `platform_required`.
-   */
   platform?: StorageHostPlatform;
 }
 
@@ -167,10 +124,6 @@ function refusal(
     | 'failed_precondition',
   message: string,
 ): CanopyOperationError {
-  // not_found and failed_precondition carry operation-specific codes so the
-  // route can distinguish definite host refusals from code-less control-plane
-  // lease fences (evicted → not_found, moved → failed_precondition), which
-  // the control plane intentionally keeps code-free (control-plane.ts:451).
   const code =
     kind === 'not_found'
       ? ('core.workspace.instructions.workspaceNotFound' as const)
@@ -239,7 +192,6 @@ async function isDirectory(path: string): Promise<boolean> {
   return (await stat(path).catch(() => null))?.isDirectory() ?? false;
 }
 
-/** Whether `path`, or the file a link there names, stays inside `folder`. */
 async function staysInside(folder: string, path: string): Promise<boolean> {
   const canonicalFolder = await realpath(folder);
   let target: string;
@@ -250,8 +202,6 @@ async function staysInside(folder: string, path: string): Promise<boolean> {
       error instanceof Error ? Reflect.get(error, 'code') : null;
     if (code === 'ELOOP') return false;
     if (code !== 'ENOENT') throw error;
-    // Refuse dangling symlinks: if `lstat` succeeds while `realpath` failed
-    // with ENOENT, the entry is a broken symlink that could escape `folder`.
     const entry = await lstat(path).catch((statError: unknown) => {
       if (
         statError instanceof Error &&
@@ -291,11 +241,6 @@ function assertDaemonLocalCopyAdmitted(
   );
 }
 
-/**
- * The reference checkout of a configured source path as the desktop finds it
- * (getRepoRootFromWorktree): the work tree of its Git common directory, else
- * the configured path. A caller's `signal` also bounds the Git read.
- */
 export function gitReferenceRepoRoot(
   git: Pick<GitRepositoryReader, 'read'>,
   timeoutMs: number,
@@ -304,8 +249,6 @@ export function gitReferenceRepoRoot(
   signal?: AbortSignal,
   environment?: GitChildEnvironment,
 ) => Promise<string> {
-  // `environment` is a request's forwarded Git environment (CAN-10303);
-  // undefined keeps the host's own.
   return async (configured, signal, environment) => {
     const timeout = AbortSignal.timeout(timeoutMs);
     const commonDir = (
@@ -322,7 +265,6 @@ export function gitReferenceRepoRoot(
   };
 }
 
-/** The daemon's host: every update is checked before anything is written. */
 export function createDaemonWorkspaceInstructionsHost(
   options: DaemonWorkspaceInstructionsHostOptions,
 ): CoreWorkspaceInstructionsHost {
@@ -334,8 +276,6 @@ export function createDaemonWorkspaceInstructionsHost(
   });
   const manifests = readers.manifest();
   const index = readers.index(normalizeCoreWorkspaceActivitySectionOrder);
-  // One save of a workspace at a time, as Electron main's
-  // withWorkspaceSaveLock serializes them.
   const withSaveLock = createWorkspaceItemStoreLocks();
 
   async function isListed(workspaceId: string): Promise<boolean> {
@@ -453,8 +393,6 @@ export function createDaemonWorkspaceInstructionsHost(
             });
             return;
           }
-          // Only the local copy is the row's, as in Electron main; a repository's
-          // project file is never refused.
           assertDaemonLocalCopyAdmitted(
             options.ownership ?? STORAGE_OWNERSHIP,
             options.platform,
@@ -479,7 +417,6 @@ export function createDaemonWorkspaceInstructionsHost(
   };
 }
 
-/** `core.workspace.instructions.get` over the daemon's read-only host. */
 export function createCoreWorkspaceInstructionsReadModule(
   host: CoreWorkspaceInstructionsHost,
 ): RuntimeModule {
@@ -496,7 +433,6 @@ export function createCoreWorkspaceInstructionsReadModule(
   });
 }
 
-/** `core.workspace.instructions.*` over the daemon's host: the read and the update. */
 export function createCoreWorkspaceInstructionsModule(
   host: CoreWorkspaceInstructionsHost,
 ): RuntimeModule {

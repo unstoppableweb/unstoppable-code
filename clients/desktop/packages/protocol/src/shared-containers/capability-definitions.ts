@@ -1,28 +1,3 @@
-// ---------------------------------------------------------------------------
-// Portable definition documents carried by a shared container's capability
-// package (CAN-4655).
-//
-// A shared worktree or Cowork revision can carry the pipelines, automations,
-// Agents and hooks its work used. Each travels as one `*_definition` package
-// resource whose single read-only tree entry is the canonical JSON document
-// defined here, at {@link SHARED_CONTAINER_DEFINITION_DOCUMENT_PATH}. The
-// document's canonical bytes are what the resource digest covers, so the
-// canonical form excludes timestamps, run history and every other piece of
-// local bookkeeping.
-//
-// Documents never carry source-machine identifiers. Packaged definitions refer
-// to each other by manifest resource id, automations target the fork
-// destination through an explicit portable descriptor, and hooks name their
-// repository by a portable identity instead of a local repository id.
-//
-// Validation is strict, like the shared automation and Agent documents it
-// reuses: unknown fields are rejected rather than dropped, credential-shaped
-// values and absolute machine paths are refused, and every field is capped.
-//
-// This module must remain pure: no Node, Electron, React, Prisma, or app
-// imports. It runs in the renderer, the main process, and the web app.
-// ---------------------------------------------------------------------------
-
 import {
   validateSharedAgentDocument,
   type SharedAgentDocument,
@@ -54,15 +29,11 @@ import { CAPABILITY_PACKAGE_DEFINITION_KINDS } from '../pipelines/package';
 import { isShareablePluginRef, type ShareablePluginRef } from '../plugins';
 import { isThinkingLevel } from '../thinking';
 
-/** The single read-mode file inside every definition resource tree. */
 export const SHARED_CONTAINER_DEFINITION_DOCUMENT_PATH = 'definition.json';
 
-/** Version of the definition document format. Bump only on breaking changes. */
 export const SHARED_CONTAINER_DEFINITION_DOCUMENT_VERSION = 1;
 
-/** Cap on one document's canonical UTF-8 bytes; below the package per-file cap. */
 export const MAX_SHARED_CONTAINER_DEFINITION_DOCUMENT_BYTES = 2 * 1024 * 1024;
-/** Cap on a pipeline definition's portable YAML. */
 export const MAX_SHARED_CONTAINER_PIPELINE_YAML_BYTES = 1024 * 1024;
 export const MAX_SHARED_CONTAINER_DEFINITION_NAME_LENGTH = 200;
 export const MAX_SHARED_CONTAINER_DEFINITION_DESCRIPTION_BYTES = 4 * 1024;
@@ -84,12 +55,6 @@ export function isSharedContainerDefinitionKind(
   return CAPABILITY_PACKAGE_DEFINITION_KINDS.some((kind) => kind === value);
 }
 
-/**
- * Where a packaged definition came from, when that is not simply the current
- * local definition. A historical snapshot is the definition as it ran in the
- * container; a substituted current definition stands in for a snapshot that
- * could not be recovered, so recipients can tell it may differ from what ran.
- */
 export type SharedContainerDefinitionProvenance =
   | { historicalSnapshot: true }
   | { substitutedCurrentDefinition: true };
@@ -99,77 +64,43 @@ interface SharedContainerDefinitionDocumentCommon<
 > {
   version: typeof SHARED_CONTAINER_DEFINITION_DOCUMENT_VERSION;
   kind: K;
-  /**
-   * Manifest resource ids of the other packaged definitions this one needs,
-   * sorted and unique. Every id must also appear in the resource's
-   * `dependencyResourceIds`; the analyzer refuses a dangling reference.
-   */
   references: string[];
   provenance?: SharedContainerDefinitionProvenance;
 }
 
-/** A local user or project pipeline, as portable YAML. */
 export interface SharedContainerPipelineDefinitionDocument extends SharedContainerDefinitionDocumentCommon<'pipeline_definition'> {
   name: string;
   description?: string;
-  /** The pipeline's portable YAML, byte-for-byte as it is shared. */
   yaml: string;
 }
 
-/**
- * Portable automation target: install the automation against the destination
- * a fork creates from this container (the fork worktree's project, or the
- * Cowork project). The source container's workspace, worktree, base worktree,
- * chat project and chat never travel.
- */
 export interface SharedContainerDefinitionTarget {
   kind: 'source-container';
 }
 
-/** Packaged definitions an automation's action runs, by manifest resource id. */
 export interface SharedContainerAutomationDefinitionUses {
-  /** The `pipeline_definition` a `worktree_pipeline` action runs. */
   pipeline?: string;
-  /** The `agent_definition` a prompt action's model routes through. */
   agent?: string;
 }
 
 export interface SharedContainerAutomationDefinitionDocument extends SharedContainerDefinitionDocumentCommon<'automation_definition'> {
-  /**
-   * The validated shared automation document. It never carries its own
-   * `capabilityPackage`; the container package carries capabilities. A
-   * pipeline the container packages is `{ source: 'unresolved' }` here and
-   * named by {@link SharedContainerAutomationDefinitionUses.pipeline}.
-   */
   automation: SharedAutomationDocument;
   target: SharedContainerDefinitionTarget;
   uses?: SharedContainerAutomationDefinitionUses;
 }
 
 export interface SharedContainerAgentDefinitionDocument extends SharedContainerDefinitionDocumentCommon<'agent_definition'> {
-  /** Selections are portable references only; local skills travel as dependencies. */
   agent: SharedAgentDocument;
 }
 
-/**
- * Portable identity of one repository in a container's layout. A remote name
- * alone is not unique across a multi-repo workspace, so the identity pairs the
- * credential-free remote URL with the repository's directory name within the
- * layout.
- */
 export interface SharedContainerRepositoryIdentity {
-  /** Remote URL without credentials, query or fragment; null when none is shareable. */
   remoteUrl: string | null;
-  /** The repository's directory name within the multi-repo layout. */
   layoutName: string;
 }
 
 export type SharedContainerHookTarget =
-  /** A single-repository project's hooks. */
   | { kind: 'project' }
-  /** A multi-repo workspace's root hooks. */
   | { kind: 'workspace-root' }
-  /** One repository's hooks inside a multi-repo workspace. */
   | { kind: 'workspace-repo'; repository: SharedContainerRepositoryIdentity };
 
 export interface SharedContainerHookCommandShell {
@@ -177,21 +108,17 @@ export interface SharedContainerHookCommandShell {
   mac?: 'zsh' | 'bash';
 }
 
-/** A hook chat's model tuning; the model is never a local Agent id. */
 export type SharedContainerHookModelConfig = SharedAutomationModelConfig;
 
 export type SharedContainerHookPipelineRef =
   | { source: 'bundled'; id: string }
   | { source: 'curated'; id: string }
-  /** Relative YAML path under the target repository's pipeline directory. */
   | { source: 'project'; path: string }
-  /** A `pipeline_definition` this package carries, by manifest resource id. */
   | { source: 'packaged'; resourceId: string };
 
 export type SharedContainerHookAction =
   | {
       type: 'command';
-      /** The command is the hook's definition content and travels verbatim. */
       command: string;
       shell?: SharedContainerHookCommandShell;
       interactive?: true;
@@ -202,9 +129,7 @@ export type SharedContainerHookAction =
       promptReferences?: ConfiguredPromptReference[];
       planMode?: boolean;
       modelConfig?: SharedContainerHookModelConfig;
-      /** The `agent_definition` the chat runs as, by manifest resource id. */
       agent?: string;
-      /** Run-condition command; travels as definition content. */
       ifCommand?: string;
       plugins: ShareablePluginRef[];
       allowChatConcurrency?: true;
@@ -234,26 +159,8 @@ export type SharedContainerDefinitionValidationResult =
   | { ok: true; value: SharedContainerDefinitionDocument }
   | { ok: false; errors: string[] };
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 const RESOURCE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 
-// Every pattern below runs synchronously over untrusted text of up to 1 MiB
-// while a recipient validates a package, and a regex cannot be aborted, so
-// each must stay linear in the input length. A delimited body never contains
-// its own opening delimiter and is capped, so a match attempt stops at the
-// next possible start instead of rescanning to the end of the line; unbounded
-// runs appear only where nothing before them can start another attempt.
-
-/**
- * Named placeholders: `<password>`, `${{ secrets.TOKEN }}`, `{{ inputs.token }}`,
- * `$(gh auth token)` (with one level of nested `$(…)`), `$TOKEN`, `${TOKEN}`
- * and `process.env.TOKEN` name where a value comes from rather than carry
- * one. A single-brace `{value}` is not a placeholder: `password={hunter2}`
- * carries its value.
- */
 const NAMED_PLACEHOLDER_SOURCE = [
   String.raw`<[^<>\r\n]{1,256}>`,
   String.raw`\$\{\{[^{}\r\n]{1,256}\}\}`,
@@ -270,22 +177,11 @@ const NAMED_PLACEHOLDER_VALUE_PATTERN = new RegExp(
 
 const NAMED_PLACEHOLDER_PATTERN = new RegExp(NAMED_PLACEHOLDER_SOURCE, 'g');
 
-/**
- * Placeholder assignments such as `token=$TOKEN`, `NPM_TOKEN=$NPM_TOKEN`,
- * `password: <password>` and `GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}` are
- * neutralized before the credential scan. The keyword may carry any prefix.
- */
 const SECRET_PLACEHOLDER_ASSIGNMENT_PATTERN = new RegExp(
   `(?:api[_-]?key|access[_-]?key|secret[_-]?access[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|token|secret|password|passwd|pwd)["']?\\s*(?:=|:)\\s*["']?(?:${NAMED_PLACEHOLDER_SOURCE})`,
   'gi',
 );
 
-/**
- * Neutralizes a placeholder assignment unless the placeholder itself holds
- * secret material: `token: <ghp_…>` or `token: ${{ ghp_… }}` carries a real
- * value in brackets, so it stays and is scanned (CAN-7226). Only the part
- * after the separator is checked, so the keyword never trips a rule itself.
- */
 export function neutralizePlaceholderAssignment(assignment: string): string {
   const placeholder = assignment.slice(assignment.search(/[=:]/) + 1);
   return findSecretMaterialRule(placeholder, ESCAPES_AS_WRITTEN) === null
@@ -293,126 +189,53 @@ export function neutralizePlaceholderAssignment(assignment: string): string {
     : assignment;
 }
 
-/**
- * How a credential check treats what is inside a placeholder. `checked`, for
- * text being written or shared, refuses a real value in placeholder
- * brackets. `ignored` reads every placeholder as a placeholder, as stored
- * definitions were checked when they were written, so one already stored
- * still loads (CAN-7226). `escapes` is how escapes written as text are read
- * (CAN-7627).
- */
 export interface SharedCredentialCheckOptions extends EscapeReadingOptions {
   readonly placeholderContents?: 'checked' | 'ignored';
 }
 
-/**
- * Environment-style assignments with any prefix, such as `NPM_TOKEN=npm_x`
- * or `DATABASE_PASSWORD=hunter2`, as candidates for
- * {@link containsEnvSecretAssignment}. Comparisons (`==`) and empty quoted
- * values are not assignments of a credential; an arrow (`=>`) is decided
- * there. The match ends before the value, so a chained assignment's next name
- * is still a candidate. The search is unanchored, so the keyword alone
- * already matches with any prefix; a leading identifier run would only
- * rescan long words from every position.
- */
 const SECRET_ENV_ASSIGNMENT_PATTERN =
   /(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY)[ \t]*=(?!=)[ \t]*(?=["']?[^\s"'])/gi;
 
-/** How far either side of a candidate the code checks read. */
 const ENV_ASSIGNMENT_CONTEXT = 160;
-/** The longest name run walked back from a candidate's keyword. */
 const ENV_ASSIGNMENT_NAME_LIMIT = 128;
-/** The ends of a physical line: LF, CR (so CRLF too), U+2028 and U+2029. */
 const LINE_END = /[\n\r\u2028\u2029]/;
-/**
- * A declaration keyword, with up to four modifier, type or `NAME:` words,
- * before the name, as in `const MAIN: ProcessToken`.
- */
 const CODE_DECLARATION_BEFORE =
   /(?:^|[\s(;{,])(?:const|let|var|val|final|late|readonly|static|private|public|protected|internal|mut|def|auto|declare|type|interface|export\s+const|export\s+let|export\s+type)\s+(?:[\w$<>[\]?,]+:?\s+){0,4}$/;
-/** A type before the name, as in `String token` or `char *password`. */
 const TYPED_BEFORE =
   /(?:^|[\s(;{,])(?:String\??|string|int|bool|boolean|char(?:\s*\*)?|number|byte|Uint8Array|Buffer|Option<[\w<>]+>)\s*$/;
-/**
- * `readonly` or `declare` at the start of the line, after optional `export`:
- * a shell declaration, as `export` and `local` are. `private readonly` is a
- * class field.
- */
 const SHELL_DECLARATION_BEFORE =
   /^[ \t]*(?:export[ \t]+)?(?:readonly|declare)[ \t]+$/;
-/** A keyword that starts an expression, as `await` does in `await prompt()`. */
 const KEYWORD_PREFIX = /^(?:new|await|typeof|yield|async)[ \t]+(?=\S)/;
-/** A function expression, such as `function (x) {`. */
 const FUNCTION_START = /^function\b[ \t\w$]*\(/;
-/**
- * An identifier or member chain with one or more closed calls or indexes,
- * and only terminators after it to the end of the line, as in
- * `fetchToken(x);`.
- */
 const CALL_TO_LINE_END =
   /^[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*(?:\([^()]*\)|\[[^[\]]*\])+(?:\??\.[A-Za-z_$][\w$]*(?:\([^()]*\)|\[[^[\]]*\])*)*[ \t]*(?:[;,)\]}][ \t]*)*$/;
-/**
- * A keyword value standing alone, with only terminators after it to the end
- * of the line, as in `MY_PASSWORD=null` or `token = null,}`. Any other text
- * after it, as in `null)value` or `None, other`, is not alone (CAN-7614).
- */
 const KEYWORD_VALUE =
   /^(?:true|false|null|undefined|None|nil|NULL)[ \t]*(?:[;,)\]}][ \t]*)*$/;
-/** An identifier or member chain at the start of a value. */
 const OPERAND_CHAIN = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*/;
-/**
- * One or more brackets left open as the last characters of the line, after
- * nothing or an identifier or member chain with at most one closed call:
- * code continues, as in `createClaim({`. Any other text before the bracket,
- * such as a trailing comment, does not count (CAN-7614).
- */
 const OPEN_AT_LINE_END =
   /^(?:[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*(?:\([^()]*\))?)?[ \t]*(?:[([{][ \t]*)+$/;
-/** What a call's arguments hold and a single bracketed token does not. */
 const CALL_ARGUMENTS_INSIDE = /[ \t,'"`]/;
-/** What a bracketed expression holds and a bracketed literal does not. */
 const BRACKETED_EXPRESSION_INSIDE = /[ \t,'"`+\-*/%<>=!&|?:]/;
 const CLOSING_BRACKET: ReadonlyMap<string, string> = new Map([
   ['(', ')'],
   ['[', ']'],
   ['{', '}'],
 ]);
-/** Only terminators and spaces up to the end of the line. */
 const TERMINATORS_TO_LINE_END = /^[ \t]*(?:[;,)\]}][ \t]*)*$/;
-/** A terminator, as after a statement: `;`, `,` or a closing bracket. */
 const TERMINATOR_START = /^[ \t]*[;,)\]}]/;
-/**
- * Member accesses, calls and indexes after a closed call or bracket, as in
- * `.toString('hex')` or `(x)[0]`.
- */
 const CALL_CONTINUATION = /^(?:\??\.[A-Za-z_$][\w$]*|\([^()]*\)|\[[^[\]]*\])+/;
-/** The parameters' optional return type, then `=>`, after a closed bracket. */
 const ARROW_AFTER_PARAMETERS = /^[ \t]*(?::[^=]*)?=>[ \t]*/;
-/**
- * An operand after an operator or in a ternary: an identifier or member chain
- * with at most one closed call, or a number. A quoted value is not one.
- */
 const OPERAND =
   /^(?:[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*(?:\([^()]*\))?|\d+(?:\.\d+)?)/;
-/** A binary operator with spaces or tabs on both sides. */
 const SPACED_OPERATOR_START = /^[ \t]+(?:\|\||&&|\?\?|===?|!==?|<=?|>=?)[ \t]+/;
-/** The `?` of a ternary, with spaces or tabs on both sides. */
 const TERNARY_START = /^[ \t]+\?[ \t]+/;
-/** The `:` of a ternary, with spaces or tabs on both sides. */
 const TERNARY_ELSE = /^[ \t]+:[ \t]+/;
-/** After a declaration: `!x`, `++x`, `--x`, or a regex literal closed on the line. */
 const DECLARED_STARTER =
   /^(?:!+[A-Za-z_$(]|\+\+[A-Za-z_$]|--[A-Za-z_$]|\/(?:[^/\\]|\\.)+\/[a-z]*[ \t]*(?:[;,)]|$))/;
-/**
- * After a declaration: a member chain (with `.` or `?.`), a call or index on
- * an identifier, a generic type such as `z.output<typeof X>`, or an arrow
- * function. A bare identifier is not enough on its own.
- */
 const DECLARED_VALUE =
   /^(?:[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)+(?:[ \t]*[;,)(\[]|[ \t]*$)|[A-Za-z_$][\w$]*\??\.?[([]|[A-Za-z_$][\w$.]*<|\([^)]*\)[ \t]*(?::[^=]*)?=>|[A-Za-z_$][\w$]*[ \t]*=>)/;
 const NAME_CHARACTER = /[\w$]/;
 
-/** Where the bracket opened at `open` in `segment` closes, or -1. */
 function closingBracket(segment: string, open: number): number {
   const opener = segment.charAt(open);
   const closer = CLOSING_BRACKET.get(opener);
@@ -429,10 +252,6 @@ function closingBracket(segment: string, open: number): number {
   return -1;
 }
 
-/**
- * Whether a value that starts with a backquote is a template: an unescaped
- * `${` before the backquote closes. `\${` is literal text.
- */
 function isTemplateValue(segment: string): boolean {
   for (let index = 1; index < segment.length; index += 1) {
     const character = segment.charAt(index);
@@ -444,18 +263,11 @@ function isTemplateValue(segment: string): boolean {
   return false;
 }
 
-/** A candidate's value on its own physical line. */
 interface AssignmentValue {
-  /** From the first value character to the line end or the window end. */
   readonly segment: string;
-  /** Whether `segment` reaches the real end of the line. */
   readonly lineInView: boolean;
 }
 
-/**
- * The value starting at `from`, after spaces and tabs only, or null when no
- * value character is in the window or the line ends first.
- */
 function assignmentValueAt(text: string, from: number): AssignmentValue | null {
   const limit = Math.min(text.length, from + ENV_ASSIGNMENT_CONTEXT);
   let index = from;
@@ -475,12 +287,6 @@ function assignmentValueAt(text: string, from: number): AssignmentValue | null {
   };
 }
 
-/**
- * Whether a value starts with a keyword expression that is code: a function
- * expression, or `new`, `await`, `typeof`, `yield` or `async` followed by a
- * value that is itself code or by a call that runs to the end of the line.
- * `new value` and `await value # note` could hide a literal.
- */
 function isKeywordExpression(segment: string, lineInView: boolean): boolean {
   if (FUNCTION_START.test(segment)) return true;
   const prefix = KEYWORD_PREFIX.exec(segment);
@@ -492,13 +298,6 @@ function isKeywordExpression(segment: string, lineInView: boolean): boolean {
   );
 }
 
-/**
- * Whether what follows a closed call or bracket keeps it code: a member,
- * call or index continuation (a trailing property needs a terminator, as
- * `f(x).y;` has), then a bracket left open at the end of the line or
- * {@link isCodeToLineEnd}. Any other text after it could hide a literal, as
- * in `(a, b) value` or `getKey() value` (CAN-7614).
- */
 function isCodeAfterBracket(after: string, lineInView: boolean): boolean {
   const chain = CALL_CONTINUATION.exec(after)?.[0] ?? '';
   const tail = after.slice(chain.length);
@@ -508,22 +307,11 @@ function isCodeAfterBracket(after: string, lineInView: boolean): boolean {
   return isCodeToLineEnd(tail, lineInView);
 }
 
-/**
- * Whether the rest of a line after a proven shape is code: only terminators
- * to the end of a line in view, or an {@link isCodeContinuation}.
- */
 function isCodeToLineEnd(rest: string, lineInView: boolean): boolean {
   if (lineInView && TERMINATORS_TO_LINE_END.test(rest)) return true;
   return isCodeContinuation(rest, lineInView);
 }
 
-/**
- * Whether text starts with a spaced operator or ternary whose operands (each
- * an {@link OPERAND}, never a quoted value) run on to the end of the line the
- * same way, as in `|| fallback;` or `? a : b`. A prefix is not enough:
- * `|| fallback || "x"`, `|| fallback value` and `?  "x" : y` are not code
- * (CAN-7614).
- */
 function isCodeContinuation(rest: string, lineInView: boolean): boolean {
   const operator = SPACED_OPERATOR_START.exec(rest);
   if (operator)
@@ -540,7 +328,6 @@ function isCodeContinuation(rest: string, lineInView: boolean): boolean {
   );
 }
 
-/** An {@link OPERAND}, then the rest of the line as code. */
 function isOperandToLineEnd(segment: string, lineInView: boolean): boolean {
   const operand = OPERAND.exec(segment);
   return (
@@ -549,18 +336,6 @@ function isOperandToLineEnd(segment: string, lineInView: boolean): boolean {
   );
 }
 
-/**
- * Whether a value is code whatever the names around it: a keyword expression
- * ({@link isKeywordExpression}), a keyword value standing alone on a line in
- * view, a template, an {@link OPEN_AT_LINE_END} on a line in view, a closed
- * bracket that is empty or holds a space, comma, operator or quote, or a
- * closed call or index that is empty, holds a space, comma or quote, has a
- * dotted callee or is followed by a method, each followed by code
- * ({@link isCodeAfterBracket}), a closed bracket as an arrow function's
- * parameters, or an identifier or member chain followed by an
- * {@link isCodeContinuation}. `Pa55(word)`, `value[0]`, `value[0].x` and
- * `f(x).value` could be literals.
- */
 function isProvenCodeValue(segment: string, lineInView: boolean): boolean {
   if (lineInView && KEYWORD_VALUE.test(segment)) return true;
   if (isKeywordExpression(segment, lineInView)) return true;
@@ -603,26 +378,6 @@ function isProvenCodeValue(segment: string, lineInView: boolean): boolean {
   return isCodeContinuation(rest, lineInView);
 }
 
-/**
- * Whether the candidate at `at` is a code assignment rather than a literal
- * `NAME=value`. This is a credential check on shared content, so it fails
- * closed: a value is code only when a shape on the assignment's own physical
- * line proves it (CAN-7614).
- *
- * - Only spaces and tabs are skipped before the value. No value character in
- *   the window, or a line end first, reads as a literal.
- * - A value that starts with `"` or `'` is a literal. One that starts with a
- *   backquote is code only after a spaced `=` or `=>`, as a template.
- * - After `=>`, or after a spaced `=`, a value proven by
- *   {@link isProvenCodeValue} is code.
- * - After a spaced `=` with a declaration keyword or type before the name
- *   (not a shell `readonly` or `declare`), a {@link DECLARED_STARTER} or a
- *   {@link DECLARED_VALUE} is code too.
- * - After an unspaced `=`, only a keyword value standing alone is code.
- *
- * Each check reads at most {@link ENV_ASSIGNMENT_CONTEXT} characters either
- * side, so the work per candidate is bounded.
- */
 function isCodeAssignment(text: string, at: number): boolean {
   let start = at;
   const nameLimit = Math.max(0, at - ENV_ASSIGNMENT_NAME_LIMIT);
@@ -658,34 +413,21 @@ function isCodeAssignment(text: string, at: number): boolean {
   );
 }
 
-/**
- * Whether any environment-style assignment candidate in `text` assigns a
- * literal value rather than being code (CAN-7614).
- */
 function containsEnvSecretAssignment(text: string): boolean {
   for (const match of text.matchAll(SECRET_ENV_ASSIGNMENT_PATTERN))
     if (!isCodeAssignment(text, match.index)) return true;
   return false;
 }
 
-/**
- * URL user-info carrying a password, such as `postgres://admin:pw@db`. A
- * match starts at `://` after a scheme character rather than at the scheme,
- * so dotted and hyphenated runs are never rescanned from each word start.
- * User and password runs exclude `/`, so an attempt ends before the next `://`.
- */
 const URL_USER_INFO_PATTERN =
   /(?<=[A-Za-z0-9+.-]):\/\/[^\s/?#@:]*:([^\s/?#@]+)@(?!sha\d+:)/g;
 
-/** Basic-auth flags such as `curl -u admin:pw` or `--user=admin:pw`. */
 const USER_FLAG_PATTERN =
   /(?:^|[\s"'`])(?:-u|--user)(?:[ \t]+|=)["']?([^\s"':]+):([^\s"']+)/g;
 
-/** Record keys whose value is a credential, with any prefix (`NPM_TOKEN`). */
 const SECRET_KEY_NAME_PATTERN =
   /(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key|credentials?)$/i;
 
-/** Stands in for a named placeholder when checking user-info passwords. */
 const PLACEHOLDER_MARKER = '\u0001';
 
 function isPlaceholderMarker(value: string): boolean {
@@ -711,17 +453,12 @@ function containsUserInfoCredential(
     const password = match[2];
     if (user === undefined || password === undefined) continue;
     if (isPlaceholderMarker(password)) continue;
-    // `docker run -u 1000:1000` names a uid and gid, not a password.
     if (/^\d+$/.test(user) && /^\d+$/.test(password)) continue;
     return true;
   }
   return false;
 }
 
-/**
- * Absolute paths that identify one machine or account: home folders, macOS
- * temporary folders, Windows profile folders, UNC shares and file URLs.
- */
 const MACHINE_PATH_PATTERN =
   /(?:^|[\s"'`=:(\[{,;|>])(?:\/Users\/[^\s/"'`]+|\/home\/[^\s/"'`]+|\/root\/|\/(?:private\/)?var\/folders\/|[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/]|\\\\[^\s\\]+\\[^\s\\]+)|file:\/\//i;
 
@@ -752,19 +489,11 @@ function isResourceId(value: unknown): value is string {
   );
 }
 
-/** Which credential check a shared text tripped. */
 export type SharedTextCredentialRule =
   | SecretMaterialRule
   | 'env_assignment'
   | 'url_credentials';
 
-/**
- * The first credential check a shared text trips once named placeholders
- * are neutralized, or null. Names the rule only, never the matched text.
- * Placeholder contents are checked unless the caller reads stored text.
- * Text that trips nothing as written is checked once more with each escape
- * written as text read as a space (asWrittenThenSpaced, CAN-7627).
- */
 export function findSharedTextCredentialRule(
   text: string,
   options: SharedCredentialCheckOptions = {},
@@ -774,10 +503,6 @@ export function findSharedTextCredentialRule(
   );
 }
 
-/**
- * The shared check read as written, for labelSecretRule and displayableLabel,
- * which add the spaced reading themselves (CAN-7627).
- */
 export function sharedTextLabelCheck(
   text: string,
 ): SharedTextCredentialRule | null {
@@ -803,15 +528,6 @@ function sharedTextReadingRule(
   return null;
 }
 
-/** Whether text carries a credential once named placeholders are neutralized. */
-export function sharedContainerDefinitionTextContainsCredential(
-  text: string,
-  options: SharedCredentialCheckOptions = {},
-): boolean {
-  return findSharedTextCredentialRule(text, options) !== null;
-}
-
-/** Whether a record value under a secret-named key carries a credential. */
 function isSecretKeyedValue(key: string, value: string): boolean {
   return (
     SECRET_KEY_NAME_PATTERN.test(key) &&
@@ -820,7 +536,6 @@ function isSecretKeyedValue(key: string, value: string): boolean {
   );
 }
 
-/** Whether text names an absolute path that only exists on one machine. */
 export function sharedContainerDefinitionTextContainsMachinePath(
   text: string,
 ): boolean {
@@ -883,18 +598,12 @@ function scanStrings(
 
 const CREDENTIAL_ERROR_INFIX = ' may contain a credential. ';
 
-/** What to do about a credential in a field, in a plain sentence. */
 export const CREDENTIAL_PLACEHOLDER_NEXT_STEP =
   'Replace it with a placeholder such as ${{ secrets.NAME }}.';
 
-/**
- * What to do about a credential in an authorization header. A placeholder
- * there is still refused (CAN-7314), so the advice is to drop the value.
- */
 export const CREDENTIAL_HEADER_NEXT_STEP =
   'Remove the header line, or say which header to send without writing its value.';
 
-/** The next step a credential refusal gives, by the rule that matched. */
 export function credentialNextStep(
   rule: SharedTextCredentialRule | null,
 ): string {
@@ -903,17 +612,12 @@ export function credentialNextStep(
     : CREDENTIAL_PLACEHOLDER_NEXT_STEP;
 }
 
-/**
- * An object key as it may appear in a reported field path. A key that itself
- * looks like a secret is never echoed: it reads as [redacted key] (CAN-7226).
- */
 export function credentialPathSegment(key: string): string {
   return displayableLabel(key, '[redacted key]', (text) =>
     findSecretMaterialRule(text, ESCAPES_AS_WRITTEN),
   );
 }
 
-/** A credential finding names the field and asks for a placeholder, never the value. */
 function credentialError(
   path: string,
   rule: SharedTextCredentialRule | null = null,
@@ -935,18 +639,12 @@ function parseCredentialError(
   return null;
 }
 
-/** The next step a definition credential error gives, or null. */
 export function sharedContainerCredentialErrorNextStep(
   error: string,
 ): string | null {
   return parseCredentialError(error)?.nextStep ?? null;
 }
 
-/**
- * The field a definition validation error says may hold a credential, or
- * null when the error is about something else, such as a malformed or
- * machine-specific document (CAN-7226).
- */
 export function sharedContainerCredentialErrorField(
   error: string,
 ): string | null {
@@ -1046,10 +744,6 @@ function validateBoundedText(
   }
   return value;
 }
-
-// ---------------------------------------------------------------------------
-// Kind validators
-// ---------------------------------------------------------------------------
 
 const COMMON_KEYS = ['version', 'kind', 'references', 'provenance'] as const;
 
@@ -1761,10 +1455,6 @@ function validateHookDocument(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
 function stableValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(stableValue);
   if (isRecord(value)) {
@@ -1782,16 +1472,9 @@ function stableStringify(value: unknown): string {
   return JSON.stringify(stableValue(value));
 }
 
-/**
- * Validate an untrusted value as a {@link SharedContainerDefinitionDocument}.
- * The returned document is rebuilt field by field: unknown fields anywhere are
- * rejected, `references` come back sorted, and the embedded automation and
- * Agent documents pass their own protocol validators.
- */
 export function validateSharedContainerDefinitionDocument(
   value: unknown,
   options: SharedCredentialCheckOptions = { placeholderContents: 'ignored' },
-  /** Where credential findings go instead of `errors`; see the parse below. */
   credentialFindings?: string[],
 ): SharedContainerDefinitionValidationResult {
   if (!isRecord(value))
@@ -1859,16 +1542,6 @@ export function validateSharedContainerDefinitionDocument(
   return { ok: true, value: document };
 }
 
-/**
- * Deterministic JSON for a definition document: validated, rebuilt, with
- * object keys sorted at every depth and absent optional fields omitted. These
- * are the bytes stored at {@link SHARED_CONTAINER_DEFINITION_DOCUMENT_PATH}
- * and hashed into the resource digest. Array order is preserved where it is
- * meaningful (hook actions, plugin lists); `references` are sorted.
- *
- * Throws when the document is invalid, so invalid content can never acquire
- * canonical bytes.
- */
 export function canonicalizeSharedContainerDefinitionDocument(
   document: SharedContainerDefinitionDocument,
 ): string {
@@ -1880,7 +1553,6 @@ export function canonicalizeSharedContainerDefinitionDocument(
   return stableStringify(validated.value);
 }
 
-/** The canonical UTF-8 bytes of a definition document. */
 export function encodeSharedContainerDefinitionDocument(
   document: SharedContainerDefinitionDocument,
 ): Uint8Array {
@@ -1889,35 +1561,11 @@ export function encodeSharedContainerDefinitionDocument(
   );
 }
 
-/**
- * Parse and validate stored definition bytes. The bytes must be strict UTF-8
- * JSON and already canonical, so a document cannot carry two encodings of the
- * same content under different digests.
- */
 export function parseSharedContainerDefinitionDocument(
   bytes: Uint8Array,
   options: SharedCredentialCheckOptions = { placeholderContents: 'ignored' },
 ): SharedContainerDefinitionValidationResult {
   return parseDefinitionDocument(bytes, options, undefined);
-}
-
-/**
- * Parse stored definition bytes with every check
- * parseSharedContainerDefinitionDocument applies, canonical form included,
- * except that credential findings are returned apart instead of failing the
- * document. Installing a package uses it to leave one definition out while
- * every other fault still refuses the package (CAN-7585).
- */
-export function parseSharedContainerDefinitionDocumentApartFromCredentials(
-  bytes: Uint8Array,
-  options: SharedCredentialCheckOptions = { placeholderContents: 'ignored' },
-): {
-  result: SharedContainerDefinitionValidationResult;
-  credentialFindings: string[];
-} {
-  const credentialFindings: string[] = [];
-  const result = parseDefinitionDocument(bytes, options, credentialFindings);
-  return { result, credentialFindings };
 }
 
 function parseDefinitionDocument(

@@ -31,20 +31,12 @@ import {
   type ProviderProcessHostResponse,
 } from './protocol';
 
-/*
- * The launcher side of the provider process host (CAN-4118). Every proxy's
- * errors are fixed strings: nothing here logs or echoes a spawn request's
- * environment, arguments or working directory (CAN-4118 H1, H3).
- */
-
 const SHUTDOWN_WAIT_MS = 6_000;
 const HOST_REFUSED_ERROR_CODE = 'ERR_PROVIDER_PROCESS_HOST_REFUSED';
 
 export interface ProviderProcessHostClient {
   readonly spawn: ProviderProcessSpawner;
-  /** Ask the host to stop every child and exit; resolves after its exit. Idempotent until a new spawn. */
   shutdown(): Promise<void>;
-  /** The live host process, for tests. */
   currentHostForTests(): ExecutionHostProcess | undefined;
 }
 
@@ -66,7 +58,6 @@ class ProviderProcessProxy extends EventEmitter implements ProviderProcess {
   });
   private settleCleanup: (outcome: ProviderProcessCleanup) => void = () =>
     undefined;
-  /** The host reports a reaping child's cleanup after its close (CAN-6738). */
   private readonly cleanup = new Promise<ProviderProcessCleanup>((resolve) => {
     this.settleCleanup = resolve;
   });
@@ -116,12 +107,10 @@ class ProviderProcessProxy extends EventEmitter implements ProviderProcess {
     return this.finished;
   }
 
-  /** The child exited or closed: its pid may be reused, its group may not. */
   get hasExited(): boolean {
     return this.exited || this.finished;
   }
 
-  /** True once a stop was requested whose cleanup the host still owes. */
   get awaitsCleanup(): boolean {
     return this.reapsDescendants && this.stopping !== undefined;
   }
@@ -131,12 +120,10 @@ class ProviderProcessProxy extends EventEmitter implements ProviderProcess {
     return this.cleanup;
   }
 
-  /** The host's report, or `unverified` when the host is gone without one. */
   cleaned(outcome: ProviderProcessCleanup): void {
     this.settleCleanup(outcome);
   }
 
-  /** Forwarded to the host, which records for its own child (CAN-6738). */
   recordDescendants(): void {
     if (this.finished || this.stopping) return;
     this.trySend({ type: 'record-descendants', requestId: this.requestId });
@@ -144,15 +131,9 @@ class ProviderProcessProxy extends EventEmitter implements ProviderProcess {
 
   stop(options?: ProviderProcessStopOptions): Promise<void> {
     this.stopping ??= ((): Promise<void> => {
-      // Parent closure does not imply group closure: a child that already
-      // closed may have left descendants in its own group, which the host
-      // no longer tracks, so that group is killed here, with no grace, as
-      // before. The host's later signal to it is a no-op.
       if (this.finished) {
         if (this.childPid !== undefined)
           signalExitedProcessGroup(this.childPid, 'SIGKILL');
-        // The host keeps a closed reaping child until its stop, and reaps
-        // what it recorded then (CAN-6738).
         if (this.reapsDescendants)
           this.trySend({
             type: 'stop',
@@ -204,8 +185,6 @@ class ProviderProcessProxy extends EventEmitter implements ProviderProcess {
   close(code: number | null, signal: NodeJS.Signals | null): void {
     if (this.finished) return;
     this.finished = true;
-    // A stop that crossed the host's close was dropped there: reap the
-    // group the stop promised to end.
     if (this.stopping && this.childPid !== undefined)
       signalExitedProcessGroup(this.childPid, 'SIGKILL');
     this.stdout.push(null);
@@ -214,7 +193,6 @@ class ProviderProcessProxy extends EventEmitter implements ProviderProcess {
     this.markClosed();
   }
 
-  /** Fails a proxy that never reached a host, on the next tick. */
   failSoon(message: string, code: string): this {
     process.nextTick(() => {
       this.fail(message, code);
@@ -226,18 +204,14 @@ class ProviderProcessProxy extends EventEmitter implements ProviderProcess {
   private trySend(message: ProviderProcessHostRequest): void {
     try {
       this.send(message);
-    } catch {
-      // The host is gone; its exit fails this proxy.
-    }
+    } catch {}
   }
 }
 
 interface LaunchedHost {
   readonly process: ExecutionHostProcess;
   readonly proxies: Map<string, ProviderProcessProxy>;
-  /** Pids of children this host reported started, by request. */
   readonly startedGroups: Map<string, number>;
-  /** Closed children whose stop's descendant cleanup the host still owes. */
   readonly reaping: Map<string, ProviderProcessProxy>;
   readonly exited: Promise<void>;
 }
@@ -248,7 +222,6 @@ function hostExitMessage(code: number | string): string {
 
 function responseOf(message: unknown): ProviderProcessHostResponse | undefined {
   if (isProviderProcessHostResponse(message)) return message;
-  // The utility adapter delivers `{ data }`.
   if (typeof message !== 'object' || message === null) return undefined;
   const data: unknown = Reflect.get(message, 'data');
   return isProviderProcessHostResponse(data) ? data : undefined;
@@ -300,9 +273,6 @@ export function createProviderProcessHostClient(
       case 'close':
         launched.proxies.delete(response.requestId);
         launched.startedGroups.delete(response.requestId);
-        // A reaping child's cleanup arrives after its close, whether its stop
-        // came before the close or comes later; the host's exit settles any
-        // still owed.
         if (proxy.reapsDescendants)
           launched.reaping.set(response.requestId, proxy);
         proxy.close(response.code, response.signal);
@@ -316,7 +286,6 @@ export function createProviderProcessHostClient(
 
   const handleExit = (launched: LaunchedHost, code: number): void => {
     if (host === launched) host = undefined;
-    // Children run in their own process groups, outside the host's tree.
     for (const [requestId, pid] of launched.startedGroups) {
       const proxy = launched.proxies.get(requestId);
       if (!proxy || proxy.isClosed) continue;
@@ -324,7 +293,6 @@ export function createProviderProcessHostClient(
       else void killProcessGroupByPid(pid, 'SIGKILL').catch(() => undefined);
     }
     launched.startedGroups.clear();
-    // A cleanup the host never reported cannot be shown complete.
     for (const proxy of [
       ...launched.reaping.values(),
       ...launched.proxies.values(),
@@ -403,8 +371,6 @@ export function createProviderProcessHostClient(
       requestId,
       send,
       request.stdin,
-      // As the host: Windows' forced tree kill already covers descendants,
-      // so no cleanup is reported there.
       request.reapDescendantGroups === true &&
         hostPlatformOperatingSystem() !== 'win32',
     );
@@ -442,9 +408,7 @@ export function createProviderProcessHostClient(
     shuttingDown = (async (): Promise<void> => {
       try {
         launched.process.postMessage({ type: 'shutdown' });
-      } catch {
-        // Already gone: its exit follows.
-      }
+      } catch {}
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timedOut = await Promise.race([
         launched.exited.then(() => false),

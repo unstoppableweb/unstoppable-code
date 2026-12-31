@@ -12,7 +12,6 @@ import {
   toPortableApprovalRule,
 } from '@canopy/core-runtime/node/agent/approvals';
 import { validateChatScopeIds } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
-import { withTurnEnd } from '@canopy/core-runtime/node/chat/state/lib/chat-turn-ends';
 import {
   isInputLedger,
   observeInputDelivery,
@@ -28,34 +27,55 @@ import {
   CORE_TERMINAL_CLAUDE_LAUNCH_HANDOFF_MAX_CHARS,
   CORE_TERMINAL_CLAUDE_LAUNCH_INSTRUCTION_DEFINITIONS,
   CORE_TERMINAL_CLAUDE_LAUNCH_MAX_SESSION_RULES,
+  CORE_TERMINAL_CLAUDE_LOST_UNSUPPORTED_CODE,
+  CORE_TERMINAL_CLAUDE_NO_SESSION_KEY,
   CoreApprovalStoredRuleSchema,
   CoreTerminalClaudePluginSelectionsSchema,
   type CoreApprovalStoredRule,
+  type CoreClaudeTerminalScope,
+  type CoreClaudeTerminalState,
   type CoreTerminalClaudeLaunchParams,
   type CoreTerminalClaudeLaunchResult,
   type CoreTerminalClaudeLaunchSeedTab,
   type CoreTerminalClaudeLaunchSettleParams,
   type CoreTerminalClaudeLaunchSettleResult,
+  type CoreTerminalClaudeLostReason,
+  type CoreTerminalClaudeLostStatus,
   type CoreTerminalClaudeRuntimeState,
 } from '@canopy/protocol/canopy-core';
-import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/protocol/chat-targets';
+import {
+  SHARED_CONTAINER_VIEWER_PROJECT_ID,
+  STANDALONE_CHAT_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
 import { isRetiredPlanChatScope } from '@canopy/protocol/retired-chat-scopes';
 import { isThinkingLevel } from '@canopy/protocol/thinking';
+import { retiredChatScopeReason } from './chat-host-ports';
 import {
   assertDerivedChatStorageConfined,
   translateChatReadError,
 } from './chat-host-reads';
+import {
+  assertClaudeTerminalDesktopPeer,
+  createClaudeTerminalChatRecorder,
+  isClaudeTerminalChatOutcome,
+} from './chat-host-claude-terminal-chat';
 import { daemonChatExecutionUncomposed } from './chat-host-sessions';
 import { getModelSource, getProviderForModel } from './chat-repository-port';
+import {
+  planImplementationMutations,
+  runningTerminalPlanId,
+  terminalPlanLaunchKind,
+  isUnclaimedPlanRow,
+  terminalPlanSettledLedger,
+  unlinkedPlanEndMutations,
+} from './chat-host-terminal-plan';
 
-// The chat state shapes, as the daemon's repository commits them.
 type TransactBuild = Parameters<ChatStateV2Repository['transactWith']>[1];
 type CanonicalChatState = Parameters<TransactBuild>[0];
 type ChatCoreMutation = Awaited<ReturnType<TransactBuild>>[number];
 type PersistedChatTab = CanonicalChatState['tabsFile']['tabs'][number];
 type PersistedChatMessage = PersistedChatTab['messages'][number];
 type PersistedChatBlock = PersistedChatMessage['blocks'][number];
-type ChatRuntimeState = CanonicalChatState['runtimeByChatId'][string];
 type ClaudeTerminalRuntimeState = NonNullable<
   PersistedChatTab['claudeTerminal']
 >;
@@ -64,20 +84,6 @@ type ChatTabMetadataPatch = Extract<
   { type: 'tab.metadata_patched' }
 >['patch'];
 type ChatInterfaceMode = NonNullable<PersistedChatTab['interfaceMode']>;
-
-/*
- * CAN-9905: `core.terminal.claude.launch` and
- * `core.terminal.claude.launch.settle` on the daemon chat host.
- *
- * Under the daemon agent host route (`chat_storage_v2` /
- * `chat_storage_manifests` daemon-owned), Electron main never builds
- * `ChatStateService`. This module authoritatively performs the chat-tab read /
- * fallback seed, provider validation, sdkSessionId allocation, starting-state
- * commit, CAN-8775 handoff transcript projection, and post-spawn/failure
- * settlement inside `ChatStateV2Repository`, while Electron main runs only the
- * host-local integration route / approval session and spawns the managed PTY
- * through `worker.terminal.create`.
- */
 
 export const DAEMON_CHAT_CLAUDE_TERMINAL_LAUNCH_MODULE =
   'core.daemon.chat-claude-terminal-launch';
@@ -98,6 +104,39 @@ export interface DaemonChatClaudeTerminalLaunchModuleOptions {
   readonly now?: () => number;
   readonly generateId?: () => string;
   readonly admit?: (module: RuntimeModule) => RuntimeModule;
+  readonly endLostTerminalTurn?: (
+    scope: { readonly projectId: string; readonly worktreeId: string },
+    lost: DaemonLostClaudeTerminal,
+  ) => Promise<CoreTerminalClaudeLostStatus>;
+  readonly admitWrite?: <T>(
+    scope: { readonly projectId: string; readonly worktreeId: string },
+    run: () => Promise<T>,
+  ) => Promise<T>;
+}
+
+export interface DaemonInterruptedClaudeTurn extends CoreClaudeTerminalScope {
+  readonly sessionKey: string;
+}
+
+export interface DaemonClaudeTerminalInterruptChats {
+  cancelPlan(
+    turn: DaemonInterruptedClaudeTurn & { readonly planUserMessageId?: string },
+  ): Promise<void>;
+  saveState(
+    turn: DaemonInterruptedClaudeTurn,
+    state: CoreClaudeTerminalState,
+  ): Promise<void>;
+}
+
+const MAX_SESSION_SCOPES = 512;
+
+export interface DaemonLostClaudeTerminal {
+  readonly chatId: string;
+  readonly sessionKey: string;
+  readonly turnStartedBefore: number;
+  readonly reason: CoreTerminalClaudeLostReason;
+  readonly userMessageId?: string;
+  readonly onTerminalEnded?: () => void;
 }
 
 function denied(message: string): CanopyOperationError {
@@ -146,8 +185,6 @@ function messageToHandoffText(message: PersistedChatMessage): string | null {
 }
 
 function buildHandoffTranscriptText(tab: PersistedChatTab): string | undefined {
-  // CAN-8775: another computer's prompt reaches Claude only once its turn was
-  // accepted; one still in flight or refused at delivery never ran.
   const acceptedRemotely = (id: string): boolean =>
     tab.lastAcceptedUserMessageId === id ||
     (tab.turnEnds?.[id] !== undefined &&
@@ -178,81 +215,6 @@ function scopeReadOnly(): CanopyOperationError {
   });
 }
 
-/**
- * A tracked plan implementation turn's progress, as main's in-process
- * `recordTerminalPlanImplementation` commits it: `started` moves the runtime
- * to streaming, and an end records the turn end plus the runtime's terminal
- * status, unless a newer turn already owns the runtime. `matched` is false
- * when the tab no longer tracks that turn unsettled, or another turn is active
- * when it starts.
- */
-function planImplementationMutations(
-  tab: PersistedChatTab,
-  runtime: ChatRuntimeState | undefined,
-  userMessageId: string,
-  phase: 'started' | 'completed' | 'failed' | 'cancelled',
-  at: number,
-): { matched: boolean; mutations: ChatCoreMutation[] } {
-  const link = tab.trackedPlanImplementation;
-  if (!link || link.outcome || link.userMessageId !== userMessageId) {
-    return { matched: false, mutations: [] };
-  }
-  if (
-    phase === 'started' &&
-    runtime?.activeTurn &&
-    runtime.activeTurn.userMessageId !== userMessageId
-  ) {
-    return { matched: false, mutations: [] };
-  }
-  if (
-    phase === 'started' &&
-    runtime?.status === 'streaming' &&
-    runtime.activeTurn?.userMessageId === userMessageId
-  ) {
-    return { matched: true, mutations: [] };
-  }
-  const mutations: ChatCoreMutation[] =
-    phase === 'started'
-      ? []
-      : [
-          {
-            type: 'tab.metadata_patched',
-            tabId: tab.id,
-            patch: {
-              turnEnds: withTurnEnd(
-                tab.turnEnds,
-                userMessageId,
-                phase,
-                at,
-                tab.lastAcceptedUserMessageId,
-              ),
-            },
-          },
-        ];
-  if (
-    !runtime?.activeTurn ||
-    runtime.activeTurn.userMessageId === userMessageId
-  ) {
-    mutations.push({
-      type: 'runtime.patched',
-      chatId: tab.id,
-      runtime: {
-        ...runtime,
-        status: phase === 'started' ? 'streaming' : phase,
-        queuedMessageIds: runtime?.queuedMessageIds ?? [],
-        activeTurn: {
-          userMessageId,
-          startedAt: Date.parse(link.startedAt),
-        },
-        lastActivityAt: at,
-      },
-    });
-  }
-  return { matched: true, mutations };
-}
-
-// A schedule can itself be an agent send. Its native marker never waives
-// sender revalidation or watcher ingress, even for an otherwise valid attempt.
 function needsHostAuthorization(row: InputRow): boolean {
   const { payload } = row;
   return (
@@ -310,17 +272,15 @@ function launchInputKind(
     return 'requires-host';
   if (!isInputLedger(tab.inputDelivery)) return 'ordinary';
 
-  // Check either identifier so a missing or mismatched key cannot turn a
-  // retained prompt into an ordinary paste.
   for (const row of tab.inputDelivery.rows) {
     if (row.id !== key && row.id !== turn) continue;
+    const plan = terminalPlanLaunchKind(row);
+    if (plan) return plan;
     const managed = row.attempts.filter(
       (attempt) => attempt.generation === 'managed-terminal',
     );
     if (managed.some((attempt) => attempt.withdrawnAt !== undefined))
       return 'withdrawn';
-    // Even an exact scheduler match needs the host's hold and withdrawal
-    // checks. Spawn can precede a refused paste, losing the retained input.
     if (
       managed.length > 0 ||
       row.payload.nativeAutomationRunInputId !== undefined ||
@@ -329,6 +289,50 @@ function launchInputKind(
       return 'requires-host';
   }
   return 'ordinary';
+}
+
+function planRowMutations(
+  tab: PersistedChatTab,
+  runtime: CanonicalChatState['runtimeByChatId'][string] | undefined,
+  matched: boolean,
+  userMessageId: string,
+  phase: 'started' | 'completed' | 'failed' | 'cancelled',
+  at: number,
+): ChatCoreMutation[] {
+  const inputDelivery =
+    matched || phase !== 'started'
+      ? terminalPlanSettledLedger(tab, userMessageId, phase, at)
+      : undefined;
+  if (!inputDelivery) return [];
+  return [
+    { type: 'tab.metadata_patched', tabId: tab.id, patch: { inputDelivery } },
+    ...(!matched && phase !== 'started'
+      ? unlinkedPlanEndMutations(tab, runtime, userMessageId, phase, at)
+      : []),
+  ];
+}
+
+function planPhaseMutations(
+  tab: PersistedChatTab,
+  runtime: CanonicalChatState['runtimeByChatId'][string] | undefined,
+  userMessageId: string,
+  phase: 'started' | 'completed' | 'failed' | 'cancelled',
+  at: number,
+): { readonly matched: boolean; readonly mutations: ChatCoreMutation[] } {
+  const plan = planImplementationMutations(
+    tab,
+    runtime,
+    userMessageId,
+    phase,
+    at,
+  );
+  return {
+    matched: plan.matched,
+    mutations: [
+      ...plan.mutations,
+      ...planRowMutations(tab, runtime, plan.matched, userMessageId, phase, at),
+    ],
+  };
 }
 
 function toPersistedSeedTab(
@@ -342,8 +346,6 @@ function toPersistedSeedTab(
       if (block.type === 'text') return { type: 'text', text: block.text };
       if (block.type === 'thinking')
         return { type: 'thinking', text: block.text };
-      // The portable seed carries only the compaction's text; its owner
-      // facts come from the seeded message and tab.
       return {
         type: 'compaction_info',
         timestamp: message.timestamp,
@@ -436,14 +438,12 @@ function portableSessionRulesOf(
       portable = undefined;
     }
     if (rule.behavior === 'deny') {
-      // A dropped deny rule would widen what the terminal may run.
       if (!portable)
         throw refuse(
           'A session deny rule cannot be represented portably for Claude terminal launch.',
         );
       deny.push(portable);
     } else if (portable) {
-      // A dropped allow rule only asks again.
       allow.push(portable);
     }
   }
@@ -458,7 +458,6 @@ function portableSessionRulesOf(
 function assertDaemonChatOwnership(
   ownership: readonly StorageOwnershipRow[],
 ): void {
-  // Literal rows: neither chat row is platform-scoped (CAN-7524 golden).
   const namespace = !evaluateStorageWrite(
     'chat_storage_v2',
     'daemon',
@@ -483,8 +482,18 @@ function assertDaemonChatOwnership(
 export function createDaemonChatClaudeTerminalLaunchModule(
   options: DaemonChatClaudeTerminalLaunchModuleOptions,
 ): RuntimeModule {
+  return composeDaemonChatClaudeTerminals(options).module;
+}
+
+export function composeDaemonChatClaudeTerminals(
+  options: DaemonChatClaudeTerminalLaunchModuleOptions,
+): {
+  readonly module: RuntimeModule;
+  readonly interrupts: DaemonClaudeTerminalInterruptChats;
+} {
   const now = options.now ?? Date.now;
   const generateId = options.generateId ?? randomUUID;
+  const chatRecorder = createClaudeTerminalChatRecorder(now);
   const confine =
     options.confine ??
     ((scope: {
@@ -493,11 +502,27 @@ export function createDaemonChatClaudeTerminalLaunchModule(
     }): Promise<void> =>
       assertDerivedChatStorageConfined(options.dataRoot, scope));
 
+  const sessionScopes = new Map<
+    string,
+    { readonly projectId: string; readonly worktreeId: string }
+  >();
+  const noteScope = (
+    sessionKey: string,
+    scope: { readonly projectId: string; readonly worktreeId: string },
+  ): void => {
+    sessionScopes.delete(sessionKey);
+    sessionScopes.set(sessionKey, scope);
+    const oldest = sessionScopes.keys().next().value;
+    if (sessionScopes.size > MAX_SESSION_SCOPES && oldest !== undefined)
+      sessionScopes.delete(oldest);
+  };
+
   const admitRequest = async (
     scopeInput: { readonly workspaceId: string; readonly worktreeId: string },
     chatId: string,
     sessionKey: string,
     context: CanopyHandlerContext,
+    launches = false,
   ): Promise<{
     readonly scope: { readonly projectId: string; readonly worktreeId: string };
     readonly repository: ChatStateV2Repository;
@@ -524,11 +549,16 @@ export function createDaemonChatClaudeTerminalLaunchModule(
     if (!isValidId(sessionKey)) {
       throw canopyInvalidArgumentError('Invalid session key identifier.');
     }
-    if (isRetiredPlanChatScope(scope.projectId)) {
+    const retired = isRetiredPlanChatScope(scope.projectId)
+      ? 'This legacy plan chat can no longer launch a terminal.'
+      : launches
+        ? retiredChatScopeReason(scope.projectId, scope.worktreeId)
+        : null;
+    if (retired !== null) {
       throw new CanopyOperationError({
         kind: 'failed_precondition',
         code: 'core.terminal.claude.retiredScope',
-        message: 'This legacy plan chat can no longer launch a terminal.',
+        message: retired,
         retry: { kind: 'never' },
       });
     }
@@ -544,7 +574,79 @@ export function createDaemonChatClaudeTerminalLaunchModule(
     if (!repository) {
       throw daemonChatExecutionUncomposed('The chat host is not composed.');
     }
+    if (sessionKey !== CORE_TERMINAL_CLAUDE_NO_SESSION_KEY)
+      noteScope(sessionKey, scope);
     return { scope, repository };
+  };
+
+  const writeInterrupted = async (
+    { sessionKey, projectId, worktreeId, chatId }: DaemonInterruptedClaudeTurn,
+    write: (
+      repository: ChatStateV2Repository,
+      scope: { readonly projectId: string; readonly worktreeId: string },
+      seen: CanonicalChatState,
+    ) => Promise<void>,
+  ): Promise<void> => {
+    const known = sessionScopes.get(sessionKey);
+    if (!known && projectId === STANDALONE_CHAT_PROJECT_ID)
+      throw new Error('No launch said where this chat is stored.');
+    const scope = known ?? { projectId, worktreeId };
+    const run = async (): Promise<void> => {
+      const repository = options.getRepository();
+      if (!repository)
+        throw daemonChatExecutionUncomposed('The chat host is not composed.');
+      const seen = await repository.getState(
+        scope,
+        { chatIds: [chatId] },
+        { initializeIfMissing: false },
+      );
+      if (seen.tabsFile.tabs.some(({ id }) => id === chatId))
+        await write(repository, scope, seen);
+    };
+    await (options.admitWrite ? options.admitWrite(scope, run) : run());
+  };
+  const interrupts: DaemonClaudeTerminalInterruptChats = {
+    cancelPlan: (turn) =>
+      writeInterrupted(turn, async (repository, scope, seen) => {
+        const { chatId, sessionKey, planUserMessageId } = turn;
+        const planIn = (state: CanonicalChatState): string | undefined => {
+          if (planUserMessageId !== undefined) return planUserMessageId;
+          const tab = state.tabsFile.tabs.find(({ id }) => id === chatId);
+          return tab?.claudeTerminal?.sessionKey === sessionKey
+            ? runningTerminalPlanId(tab, state.runtimeByChatId[chatId])
+            : undefined;
+        };
+        if (planIn(seen) === undefined) return;
+        await repository.transactWith(
+          scope,
+          (current): ChatCoreMutation[] => {
+            const tab = current.tabsFile.tabs.find(({ id }) => id === chatId);
+            const planId = planIn(current);
+            return tab && planId !== undefined
+              ? planPhaseMutations(
+                  tab,
+                  current.runtimeByChatId[chatId],
+                  planId,
+                  'cancelled',
+                  now(),
+                ).mutations
+              : [];
+          },
+          { source: 'renderer-command', chatIds: [chatId] },
+        );
+      }),
+    saveState: (turn, state) => {
+      const sequence = chatRecorder.nextSequence(turn.sessionKey);
+      const save = (): Promise<void> =>
+        writeInterrupted(turn, async (repository, scope) => {
+          await chatRecorder.record(repository, scope, turn, {
+            kind: 'progress',
+            sequence,
+            state,
+          });
+        });
+      return save().catch(save);
+    },
   };
 
   const launch = async (
@@ -565,6 +667,7 @@ export function createDaemonChatClaudeTerminalLaunchModule(
       params.chatId,
       params.sessionKey,
       context,
+      true,
     );
     let outcome: CoreTerminalClaudeLaunchResult = {
       status: 'rejected',
@@ -578,8 +681,6 @@ export function createDaemonChatClaudeTerminalLaunchModule(
         let tab = current.tabsFile.tabs.find(
           (candidate) => candidate.id === params.chatId,
         );
-        // Only the repository's existing admitted link binds pending plan
-        // delivery; a fallback seed tab is never admission evidence.
         const existingLink = tab?.trackedPlanImplementation;
         const initialPlanImplementationId =
           existingLink &&
@@ -606,7 +707,6 @@ export function createDaemonChatClaudeTerminalLaunchModule(
           return [];
         }
 
-        // A read-only (shared container) chat never starts a terminal.
         if (tab.readOnly === true) throw scopeReadOnly();
 
         if (tab.kind === 'file') {
@@ -669,6 +769,34 @@ export function createDaemonChatClaudeTerminalLaunchModule(
           return [];
         }
 
+        const messageId = params.hookPromptMessageId;
+        if (messageId !== undefined) {
+          const prior = tab.hookTerminalPrompt;
+          const terminal = tab.claudeTerminal;
+          const canPrepare = prior
+            ? prior.messageId === messageId &&
+              prior.handedOver === false &&
+              terminal !== undefined &&
+              terminal.sessionKey === prior.sessionKey &&
+              terminal.terminalId === undefined
+            : terminal === undefined;
+          if (
+            !canPrepare ||
+            !params.initialPromptPresent ||
+            !tab.messages.some(
+              (message) =>
+                message.id === messageId &&
+                message.role === 'user' &&
+                message.userMessageSource === 'hook',
+            )
+          )
+            throw new CanopyOperationError({
+              kind: 'failed_precondition',
+              message: 'This hook prompt cannot start another terminal.',
+              retry: { kind: 'never' },
+            });
+        }
+
         const requiresPointInTimeForkHandoff =
           tab.forkedFrom?.resumePointRequired === true &&
           tab.claudeForkSessionOnNextSend === true;
@@ -694,6 +822,13 @@ export function createDaemonChatClaudeTerminalLaunchModule(
           tabId: params.chatId,
           patch: {
             claudeTerminal: state,
+            ...(messageId !== undefined && {
+              hookTerminalPrompt: {
+                messageId,
+                sessionKey: params.sessionKey,
+                handedOver: false,
+              },
+            }),
             interfaceMode,
             ...(persistForkHandoffAfterSpawn ? {} : { sdkSessionId }),
           },
@@ -777,11 +912,38 @@ export function createDaemonChatClaudeTerminalLaunchModule(
       params.sessionKey,
       context,
     );
+    const { outcome } = params;
+    if (outcome.kind === 'lost') {
+      assertClaudeTerminalDesktopPeer(context);
+      if (!options.endLostTerminalTurn)
+        throw new CanopyOperationError({
+          kind: 'capability_unavailable',
+          code: CORE_TERMINAL_CLAUDE_LOST_UNSUPPORTED_CODE,
+          message: 'This daemon does not end the turn a closed terminal left.',
+          details: { reason: 'execution_uncomposed' },
+          retry: { kind: 'never' },
+        });
+      const { turnStartedBefore, reason, userMessageId } = outcome;
+      const lost = await options.endLostTerminalTurn(scope, {
+        chatId: params.chatId,
+        sessionKey: params.sessionKey,
+        turnStartedBefore,
+        reason,
+        ...(userMessageId !== undefined && { userMessageId }),
+        ...(params.sessionKey !== CORE_TERMINAL_CLAUDE_NO_SESSION_KEY && {
+          onTerminalEnded: (): void => chatRecorder.end(params.sessionKey),
+        }),
+      });
+      return { applied: lost === 'ended', superseded: lost === 'newer', lost };
+    }
+    if (isClaudeTerminalChatOutcome(outcome)) {
+      assertClaudeTerminalDesktopPeer(context);
+      return chatRecorder.record(repository, scope, params, outcome);
+    }
     let result: CoreTerminalClaudeLaunchSettleResult = {
       applied: false,
       superseded: false,
     };
-    const { outcome } = params;
     await repository.transactWith(
       scope,
       (current): ChatCoreMutation[] => {
@@ -798,6 +960,30 @@ export function createDaemonChatClaudeTerminalLaunchModule(
         const currentState = tab.claudeTerminal;
         const sessionMatches = currentState?.sessionKey === params.sessionKey;
         const mutations: ChatCoreMutation[] = [];
+
+        if (outcome.kind === 'hookPromptHandoff') {
+          const prompt = tab.hookTerminalPrompt;
+          if (
+            !sessionMatches ||
+            currentState?.turnState !== 'starting' ||
+            currentState.terminalId !== undefined ||
+            !prompt ||
+            prompt.sessionKey !== params.sessionKey ||
+            prompt.messageId !== outcome.messageId ||
+            prompt.handedOver !== false
+          ) {
+            result = { applied: false, superseded: true };
+            return [];
+          }
+          result = { applied: true, superseded: false };
+          return [
+            {
+              type: 'tab.metadata_patched',
+              tabId: params.chatId,
+              patch: { hookTerminalPrompt: { ...prompt, handedOver: true } },
+            },
+          ];
+        }
 
         if (outcome.kind === 'spawned') {
           if (!sessionMatches || !currentState) {
@@ -829,7 +1015,6 @@ export function createDaemonChatClaudeTerminalLaunchModule(
               };
             }
           }
-          // Recheck the canonical attempt after spawn. Withdrawal can race the PTY.
           const nativeAutomationInputId = outcome.nativeAutomationInputId;
           if (
             nativeAutomationInputId !== undefined &&
@@ -871,11 +1056,19 @@ export function createDaemonChatClaudeTerminalLaunchModule(
           return mutations;
         }
 
-        // Plan outcome: hook-driven plan implementation progress. It names its
-        // turn, so (like main's in-process commit) it does not need the
-        // session to still own the tab.
         if (outcome.kind === 'plan') {
-          const plan = planImplementationMutations(
+          if (
+            outcome.phase === 'started' &&
+            isUnclaimedPlanRow(tab, outcome.planImplementationUserMessageId)
+          ) {
+            result = {
+              applied: false,
+              superseded: !sessionMatches,
+              planMatched: false,
+            };
+            return [];
+          }
+          const plan = planPhaseMutations(
             tab,
             current.runtimeByChatId[tab.id],
             outcome.planImplementationUserMessageId,
@@ -890,10 +1083,6 @@ export function createDaemonChatClaudeTerminalLaunchModule(
           return plan.mutations;
         }
 
-        // Failed outcome: record error state only while this sessionKey still
-        // owns the tab. Exited outcome (cleanup): record the exited runtime
-        // state under the same guard. Both settle an unsettled tracked plan
-        // implementation turn (failed / cancelled).
         let nextState: ClaudeTerminalRuntimeState | undefined;
         if (outcome.kind === 'exited') {
           if (
@@ -902,8 +1091,6 @@ export function createDaemonChatClaudeTerminalLaunchModule(
             outcome.exitState !== undefined &&
             outcome.exitState.sessionKey === params.sessionKey
           ) {
-            // The caller reports progress fields; the session identity stays
-            // the one this daemon committed for the launch.
             const progress = { ...outcome.exitState };
             delete progress.sdkSessionId;
             delete progress.terminalId;
@@ -940,10 +1127,11 @@ export function createDaemonChatClaudeTerminalLaunchModule(
             patch: { claudeTerminal: nextState },
           });
         }
+        if (nextState !== undefined) chatRecorder.end(params.sessionKey);
         const planUserMessageId = outcome.planImplementationUserMessageId;
         if (planUserMessageId !== undefined) {
           mutations.push(
-            ...planImplementationMutations(
+            ...planPhaseMutations(
               tab,
               current.runtimeByChatId[tab.id],
               planUserMessageId,
@@ -966,10 +1154,8 @@ export function createDaemonChatClaudeTerminalLaunchModule(
       {
         source: 'renderer-command',
         chatIds: [params.chatId],
-        // A retried settle (main retries a failed one once) commits once.
-        // A plan start is not deduplicated (in process it has no mutation
-        // ID either): it writes nothing once the runtime streams that turn.
         ...(outcome.kind !== 'spawned' &&
+        outcome.kind !== 'hookPromptHandoff' &&
         !(outcome.kind === 'plan' && outcome.phase === 'started') &&
         outcome.planImplementationUserMessageId !== undefined
           ? {
@@ -1007,5 +1193,8 @@ export function createDaemonChatClaudeTerminalLaunchModule(
       streams: {},
     },
   });
-  return options.admit ? options.admit(built) : built;
+  return {
+    module: options.admit ? options.admit(built) : built,
+    interrupts,
+  };
 }

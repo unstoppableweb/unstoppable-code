@@ -8,8 +8,6 @@ import {
   sep,
 } from 'node:path';
 import { resolveBuildStoragePaths } from '@canopy/core-runtime/node/secure-data-dir';
-// Named imports so bundlers keep only the two keys read below, not the whole
-// brand.json files.
 import {
   id as canopyBrandId,
   storage as canopyBrandStorage,

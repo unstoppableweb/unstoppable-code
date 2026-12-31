@@ -1,4 +1,3 @@
-// Explicit commit-log modules only: the commit-log index loads node:sqlite.
 import { TextDecoder } from 'node:util';
 import {
   freezeW5Capture,
@@ -28,101 +27,41 @@ import {
   validateW5RecordCaptureResult,
 } from './record-port/capture-result';
 
-/*
- * The per-workspace read cache's host-neutral projection (CAN-7155, W5
- * readers S-9): the W5 files (index, manifests, worktree lists) as their last
- * capture or this process's own commit left them, each current as of a commit
- * id. `serve` answers Electron main's dispatcher and direct readers
- * (CAN-7155 PR 3, CAN-7835) and the daemon's workspace reads (CAN-8350).
- *
- * Classification reuses `eligibility.ts` unchanged: each entry keeps its file's
- * slice of the capture it came from as a frozen one-file capture, so a cached
- * answer is the answer a fresh capture of the same position gives.
- *
- * Two log-wide facts outlive any one file's slice, so the projection keeps
- * them beside the entries: an abandoned commit (permanent; it makes every
- * file `abandoned-history`) and the newest unresolved count (any unresolved
- * commit makes every label `pending`). One projection serves one log, the one
- * its first capture names; a new log needs a new projection.
- */
-
-/**
- * - `current`: image and evidence are as of `commitId`.
- * - `verifying`: the image is trusted, but its evidence predates a commit
- *   (an own commit, or one that advanced a resource it supports).
- * - `dirty`: the image may be stale; nothing is served until a capture
- *   settles it.
- */
 export type W5ProjectionEntryState = 'current' | 'verifying' | 'dirty';
 
 export interface W5ProjectionInstallOptions {
-  /** `ticket()` read before the capture was requested. */
   readonly ticket: number;
-  /** The projection's own refill: may replace an image at an equal commit id. */
   readonly authoritative?: boolean;
 }
 
 export interface W5CommittedProjection {
-  /** The mark generation; pass it with a capture requested now. */
   ticket(): number;
   installCapture(
     capture: W5CaptureResult,
     options: W5ProjectionInstallOptions,
   ): void;
-  /** One decision this process's store made under `root`, before its lock releases. */
   noteOwnDecision(root: string, decision: W5StoreDecision): void;
-  /**
-   * Stops serving files a capture could not settle; only a capture requested
-   * after this call settles them. `hold` also starts holding a file without
-   * an entry, so no capture requested earlier installs it.
-   */
   markDirty(
     files: readonly W5CaptureFile[],
     options?: { readonly hold?: boolean },
   ): void;
-  /** Every file the projection holds an entry for. */
   files(): W5CaptureFile[];
   state(file: W5CaptureFile): W5ProjectionEntryState | undefined;
-  /** The commit id the file's image is current as of. */
   commitId(file: W5CaptureFile): number | undefined;
-  /**
-   * The file is current as of `commitId` or later, from a capture that left
-   * no commit unresolved: a capture of it now would show the same bytes.
-   */
   holds(file: W5CaptureFile, commitId: number): boolean;
-  /** The frozen image of a current or verifying file. */
   image(file: W5CaptureFile): W5FileImage | undefined;
-  /** A current file's provenance; undefined means capture instead. */
   provenance(file: W5CaptureFile): W5FileProvenance | undefined;
-  /** As `classifyW5RevisionEligibility`; undefined means capture instead. */
   eligibility(
     resource: W5Resource,
     completeness: W5ProjectionCompleteness,
   ): W5RevisionEligibility | undefined;
-  /**
-   * Files a refill should capture: marked, or served with unresolved commits.
-   * Files whose keys are in `skip` are left out.
-   */
   refillPlan(skip?: ReadonlySet<string>): W5CaptureRequest | null;
-  /** One coalesced refill: joins the next run when one is already in flight. */
   refill(
     capture: (request: W5CaptureRequest) => Promise<W5CaptureResult>,
   ): Promise<void>;
-  /**
-   * The capture of `request` the host would return, assembled from current
-   * entries without a capture; frozen and reused until the projection changes.
-   */
   serve(request: W5CaptureRequest): W5ProjectionServe;
 }
 
-/**
- * - `not-current`: a file it names has no current entry, or its pending
- *   evidence predates a log-wide recovery.
- * - `lagging`: a manifest's revisions predate the index image they combine
- *   with (as `eligibility` answers undefined).
- * - `invalid-index`: discovery would not be `complete` from a present index.
- * - `limit-exceeded`: a capture of it would be refused as too large.
- */
 export type W5ProjectionUnservedReason =
   | 'not-current'
   | 'lagging'
@@ -134,18 +73,11 @@ export type W5ProjectionServe =
   | {
       readonly status: 'unserved';
       readonly reason: W5ProjectionUnservedReason;
-      /**
-       * Files no refill owes that one capture would settle: those without an
-       * entry under a workspace the current index lists, lagging manifests,
-       * and entries whose pending evidence predates recovery.
-       */
       readonly refresh: readonly W5CaptureFile[];
     };
 
-/** Distinct request shapes one projection version keeps served captures for. */
 const SERVED_MEMO_LIMIT = 256;
 
-/** The workspace ids discovery follows from an index image, as `capture.ts` does. */
 type IndexDiscovery =
   | { readonly status: 'complete'; readonly workspaceIds: readonly string[] }
   | { readonly status: 'unavailable' | 'invalid-index' };
@@ -185,15 +117,11 @@ function readIndexDiscovery(image: W5FileImage): IndexDiscovery {
 
 interface Entry {
   readonly file: W5CaptureFile;
-  /** Null only for a dirty file never captured. */
   readonly image: W5FileImage | null;
   readonly commitId: number;
-  /** A frozen one-file capture; null until a capture classified the image. */
   readonly evidence: W5CaptureResult | null;
   readonly state: W5ProjectionEntryState;
-  /** A marked entry settles only from a capture at or after this commit id. */
   readonly required: number;
-  /** A capture must be requested at or after this mark, even after settlement. */
   readonly markedAt: number;
 }
 
@@ -216,7 +144,6 @@ function sameBytes(a: W5FileImage | null, b: W5FileImage): boolean {
   return true;
 }
 
-/** The written contents as the capture would read them back. */
 function writtenImage(
   file: W5CaptureFile,
   contents: string | null,
@@ -232,10 +159,6 @@ function writtenImage(
   return Object.freeze(image);
 }
 
-/**
- * Each revision key by the file keys whose selector captures it, as
- * `captureEvidence` selects them: one pass over a capture's revisions.
- */
 function revisionsByFile(
   revisions: Readonly<Record<string, number>>,
 ): Map<string, Record<string, number>> {
@@ -262,7 +185,6 @@ function revisionsByFile(
   return byFile;
 }
 
-/** The resource whose revision a dependency set's last file carries. */
 function revisionOwner(resource: W5Resource): W5CaptureFile {
   const dependencies = w5ResourceDependencies(resource);
   const owner = dependencies[dependencies.length - 1];
@@ -279,7 +201,6 @@ const PENDING: W5RevisionEligibility = Object.freeze({
   reason: 'pending',
 });
 
-/** An entry whose evidence may predate a log-wide change; its image stands. */
 function evidenceStale(entry: Entry, markedAt: number): Entry {
   return entry.state === 'current'
     ? { ...entry, state: 'verifying', required: entry.commitId, markedAt }
@@ -289,11 +210,8 @@ function evidenceStale(entry: Entry, markedAt: number): Entry {
 export function createW5CommittedProjection(): W5CommittedProjection {
   const entries = new Map<string, Entry>();
   let generation = 0;
-  // The log the first capture named; another log's captures never install.
   let logId: string | undefined;
-  // Abandonment is permanent, so once seen no unabandoned evidence is current.
   let abandoned = false;
-  // The newest position's unresolved count; at one position it only falls.
   let newest = { commitId: 0, unresolved: 0 };
   const noteLog = (commitId: number, unresolved: number): void => {
     if (commitId > newest.commitId) newest = { commitId, unresolved };
@@ -314,12 +232,10 @@ export function createW5CommittedProjection(): W5CommittedProjection {
     W5CaptureResult,
     WeakMap<W5CaptureResult, W5CaptureResult>
   >();
-  // Bumped by every mutator; served captures are reused only within one.
   let version = 0;
   let servedVersion = 0;
   const served = new Map<string, W5CaptureResult>();
 
-  /** Whether a captured image at `commitId` may replace `entry`. */
   const admits = (
     entry: Entry | undefined,
     image: W5FileImage,
@@ -327,7 +243,6 @@ export function createW5CommittedProjection(): W5CommittedProjection {
     options: W5ProjectionInstallOptions,
   ): boolean => {
     const { commitId, unresolvedCommits: unresolved } = capture.log;
-    // Unabandoned evidence after an abandonment predates it.
     if (abandoned && !isAbandoned(capture)) return false;
     if (!entry) return true;
     if (commitId < entry.commitId || options.ticket < entry.markedAt)
@@ -336,9 +251,6 @@ export function createW5CommittedProjection(): W5CommittedProjection {
       if (commitId < entry.required) return false;
       if (commitId > entry.commitId || entry.state === 'dirty') return true;
     } else if (commitId > entry.commitId) return true;
-    // Equal commit ids: the same bytes take the newer evidence, which only
-    // resolves commits at one position; other bytes are an out-of-band edit
-    // (Q7) only to an authoritative refill with nothing unresolved.
     if (sameBytes(entry.image, image))
       return (
         entry.evidence === null ||
@@ -369,7 +281,6 @@ export function createW5CommittedProjection(): W5CommittedProjection {
     capture.files.forEach((captured, index) => {
       const file = copyFile(captured);
       const key = w5ProjectionFileKey(file);
-      // The first image of a file is the one `eligibility.ts` classifies.
       if (seen.has(key)) return;
       seen.add(key);
       const aligned = log.chains[index];
@@ -405,17 +316,11 @@ export function createW5CommittedProjection(): W5CommittedProjection {
         evidence,
         state: 'current',
         required: log.commitId,
-        // Keep the fence after settlement: a slower pre-mark capture at
-        // this same commit id must not undo a newer authoritative refill.
         markedAt: entry?.markedAt ?? 0,
       });
     });
   };
 
-  /**
-   * Marks a file; `required` is the decision's commit id when known. Only a
-   * named file without an entry gets one, so no stale capture installs it.
-   */
   const mark = (
     file: W5CaptureFile,
     state: 'verifying' | 'dirty',
@@ -456,11 +361,9 @@ export function createW5CommittedProjection(): W5CommittedProjection {
       const file = classifyW5CommitFile(root, path);
       if (file) written.push({ file, contents });
     }
-    // Files whose evidence carries a revision this decision may have advanced.
     const supporting = advance.flatMap((resource) =>
       w5ResourceDependencies(resource),
     );
-    // Log-wide effects reach files this decision never named.
     if (outcome.status === 'conflict') learnAbandoned();
     else if (
       outcome.status === 'recovery-required' &&
@@ -471,7 +374,6 @@ export function createW5CommittedProjection(): W5CommittedProjection {
         unresolved: Math.max(1, newest.unresolved),
       };
     else if (outcome.status === 'failed' && outcome.maybeCommitted)
-      // It may have left an unresolved or abandoned commit anywhere.
       for (const [key, entry] of entries)
         entries.set(key, evidenceStale(entry, generation));
     if (outcome.status !== 'applied') {
@@ -487,15 +389,12 @@ export function createW5CommittedProjection(): W5CommittedProjection {
       const entry = entries.get(key);
       if (entry && entry.commitId > commitId) continue;
       const image = writtenImage(file, contents);
-      // A capture already holds this position's bytes and their evidence.
       if (
         entry?.state === 'current' &&
         entry.commitId === commitId &&
         sameBytes(entry.image, image)
       )
         continue;
-      // File provenance (pre-log, foreign preimage, abandoned history) is not
-      // derivable from the outcome; one coalesced capture classifies it.
       entries.set(key, {
         file,
         image,
@@ -532,7 +431,6 @@ export function createW5CommittedProjection(): W5CommittedProjection {
       log: {
         logId: second.log.logId,
         commitId,
-        // Abandonment is permanent: either side's makes both unverified.
         retainedCommits:
           isAbandoned(first) || isAbandoned(second) ? commitId - 1 : commitId,
         unresolvedCommits: Math.max(
@@ -562,13 +460,11 @@ export function createW5CommittedProjection(): W5CommittedProjection {
     if (!owner?.evidence) return undefined;
     let evidence: W5CaptureResult = owner.evidence;
     for (const dependency of dependencies) {
-      // A revision older than a file it covers may miss that file's advance.
       if (!dependency?.evidence || dependency.commitId > owner.commitId)
         return undefined;
       if (dependency !== owner)
         evidence = combine(dependency.evidence, evidence);
     }
-    // As `classifyW5RevisionEligibility` answers a capture at that position.
     if (newest.unresolved > 0) return PENDING;
     return classifyW5RevisionEligibility(evidence, resource, completeness);
   };
@@ -581,7 +477,6 @@ export function createW5CommittedProjection(): W5CommittedProjection {
     const plan = refillPlan();
     if (!plan) return Promise.resolve();
     const ticket = generation;
-    // A synchronous throw rejects, as `refill` promises.
     const run = new Promise<W5CaptureResult>((resolve) =>
       resolve(capture(plan)),
     ).then((result) => installCapture(result, { ticket, authoritative: true }));
@@ -604,14 +499,12 @@ export function createW5CommittedProjection(): W5CommittedProjection {
       )
         files.push(copyFile(entry.file));
     }
-    // Any one file reads the log's counters again.
     if (!files.length && newest.unresolved > 0 && first)
       files.push(copyFile(first.file));
     return files.length ? { files, discoverWorkspaces: false } : null;
   };
 
   const serveUncached = (request: W5CaptureRequest): W5ProjectionServe => {
-    // As `capture.ts` orders them: the index, the request, then discovery.
     const ordered = new Map<string, W5CaptureFile>();
     const add = (file: W5CaptureFile): void => {
       const key = w5ProjectionFileKey(file);
@@ -643,7 +536,6 @@ export function createW5CommittedProjection(): W5CommittedProjection {
           add({ kind: 'worktrees', workspaceId });
         }
     }
-    // Without a selected file there is no captured log schema to assemble.
     if (!ordered.size) return unserved('not-current');
     if (ordered.size > W5_CAPTURE_LIMITS.files)
       return unserved('limit-exceeded');
@@ -657,7 +549,6 @@ export function createW5CommittedProjection(): W5CommittedProjection {
         continue;
       }
       notCurrent = true;
-      // A held entry is already owed; a file outside the index stays unheld.
       if (
         !entries.has(key) &&
         (file.kind === 'index' ||
@@ -666,11 +557,6 @@ export function createW5CommittedProjection(): W5CommittedProjection {
         missing.push(file);
     }
     if (notCurrent) return unserved('not-current', missing);
-    // A manifest's workspace revision may miss an index commit after its
-    // capture, so it is captured again before it is served. Narrower than
-    // `eligibility`, which compares capture positions: only a logged index
-    // decision can advance it, and the current index's evidence lists its
-    // latest, so a manifest write alone never makes the others lag.
     const indexWritten = index?.evidence
       ? Math.max(0, ...index.evidence.log.files.map((row) => row.commitId))
       : 0;
@@ -682,16 +568,12 @@ export function createW5CommittedProjection(): W5CommittedProjection {
         )
       : [];
     if (lagging.length) return unserved('lagging', lagging);
-    // The counter is log-global, but recovery may also have applied a
-    // selected file's pending bytes. Recapture it rather than either keeping
-    // the stale count or granting a revision to its pre-recovery image.
     const recovered = servedEntries.flatMap((entry) =>
       entry.evidence && entry.evidence.log.unresolvedCommits > newest.unresolved
         ? [copyFile(entry.file)]
         : [],
     );
     if (recovered.length) return unserved('not-current', recovered);
-    // Only a capture sets it, and every served entry holds one.
     if (logId === undefined) return unserved('not-current');
     let commitId = 0;
     const unresolved = newest.unresolved;
@@ -707,8 +589,6 @@ export function createW5CommittedProjection(): W5CommittedProjection {
       }
       abandonedEvidence ||= isAbandoned(evidence);
     }
-    // Any later commit to a served file would have unsettled it, so every
-    // one stands at the newest position a capture showed, as a fresh one does.
     commitId = Math.max(commitId, newest.commitId);
     const retainedCommits = abandonedEvidence ? commitId - 1 : commitId;
     try {
@@ -733,7 +613,6 @@ export function createW5CommittedProjection(): W5CommittedProjection {
       });
       return { status: 'served', capture };
     } catch (error) {
-      // q-28: a refused assembly takes today's capture/fallback path.
       if (isW5CaptureLimitRefusal(error)) return unserved('limit-exceeded');
       throw error;
     }

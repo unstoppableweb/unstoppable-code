@@ -6,11 +6,13 @@ import {
 } from '@canopy/core-runtime';
 import {
   DICTATION_GRANTS,
+  SPEECH_MODEL_PROXY_REVISION,
   VOICE_GRANTS,
   type CanopyCallerDescriptor,
   type DICTATION_INSTRUCTION_DEFINITIONS,
   type DICTATION_QUERY_DEFINITIONS,
   type DictationModelStatus,
+  type SpeechModelProxy,
   type VOICE_INSTRUCTION_DEFINITIONS,
   type VOICE_QUERY_DEFINITIONS,
   type VoiceModelStatus,
@@ -33,16 +35,6 @@ import type { CloudAccountDaemonRoute } from '../canopy-cloud/daemon-account-pro
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
-/**
- * Electron main's speech model store route on core-daemon (CAN-9909).
- *
- * core-daemon is the single writer of `<dataDir>/dictation/models` and
- * `.staging/` across macOS, Linux, and Windows (`win32: true`), serving all
- * 4 `core.dictation.model.*` ops and all 4 `core.voice.model.*` ops over
- * main's proven desktop peer. Nothing falls back to writing in process. The
- * same session reads `core.voice.speech.availability.get` (CAN-9909), on the
- * daemon's Cloud account, once it holds this app's current sign-in.
- */
 export const DAEMON_SPEECH_MODELS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -66,7 +58,6 @@ type SpeechModelsInstructionDefinitions =
   typeof DICTATION_INSTRUCTION_DEFINITIONS &
     typeof VOICE_INSTRUCTION_DEFINITIONS;
 
-/** Main's daemon session seen through the speech-model and availability operations only. */
 export interface DaemonSpeechModelsClient {
   readonly query: CanopyClient<
     SpeechModelsQueryDefinitions,
@@ -85,26 +76,17 @@ export interface DaemonSpeechModelsClient {
       SpeechModelsInstructionDefinitions,
       Record<string, never>
     >['manifest'],
-    'has'
+    'has' | 'schemaRevisions'
   >;
 }
 
+type DownloadProxies = () => Promise<readonly SpeechModelProxy[]>;
+
 export interface DaemonSpeechModelsRouteOptions {
-  readonly platform?: PlatformOperatingSystem | null;
   readonly reachable: () => boolean;
   readonly session: (operation: string) => Promise<DaemonSpeechModelsClient>;
   readonly unreachableReason: (error: unknown) => string | null;
-  readonly noteUnavailable?: (operation: string, reason: string) => void;
-  /**
-   * The app's sign-in as the session's daemon holds it (CAN-6997): the
-   * account the availability answer is for. `identity` waits for this app's
-   * provisioning to settle on the session, undefined when it does not hold
-   * the current sign-in; `refused` tells a definite "signed out" from an
-   * unsettled admission; `fence` reads the daemon's custody for `identity`
-   * now (its credential and generation), undefined unless it holds it.
-   * Absent: the daemon has no account authority.
-   */
-  readonly accountAdmission?: {
+  readonly accountAdmission: {
     identity(session: DaemonSpeechModelsClient): Promise<string | undefined>;
     refused(session: DaemonSpeechModelsClient): boolean;
     fence(
@@ -112,8 +94,7 @@ export interface DaemonSpeechModelsRouteOptions {
       identity: string,
     ): Promise<string | undefined>;
   };
-  /** Hands main's session-start check the answer for `identity`. */
-  readonly warm?: (identity: string, available: boolean) => Promise<void>;
+  readonly warm: (identity: string, available: boolean) => Promise<void>;
 }
 
 export interface DaemonSpeechModelsRoute {
@@ -121,6 +102,7 @@ export interface DaemonSpeechModelsRoute {
   dictationInstall(
     trigger: 'user' | 'launch',
     caller: CanopyCallerDescriptor,
+    downloadProxies: DownloadProxies,
   ): Promise<DictationModelStatus>;
   dictationCancel(
     caller: CanopyCallerDescriptor,
@@ -128,11 +110,16 @@ export interface DaemonSpeechModelsRoute {
   dictationRemove(
     caller: CanopyCallerDescriptor,
   ): Promise<DictationModelStatus>;
+  dictationRemoveRetired(
+    caller: CanopyCallerDescriptor,
+  ): Promise<DictationModelStatus>;
   voiceStatus(): Promise<VoiceModelStatus>;
-  voiceInstall(caller: CanopyCallerDescriptor): Promise<VoiceModelStatus>;
+  voiceInstall(
+    caller: CanopyCallerDescriptor,
+    downloadProxies: DownloadProxies,
+  ): Promise<VoiceModelStatus>;
   voiceCancel(caller: CanopyCallerDescriptor): Promise<VoiceModelStatus>;
   voiceRemove(caller: CanopyCallerDescriptor): Promise<VoiceModelStatus>;
-  /** The paid cloud voice's availability on the daemon's Cloud account. */
   speechAvailability(): Promise<{ readonly available: boolean }>;
 }
 
@@ -161,7 +148,13 @@ function refuseRemoteWrite(caller: CanopyCallerDescriptor): void {
   });
 }
 
-/** What an outage stops, for its message. */
+function noteUnavailable(operation: string, reason: string): void {
+  logMainProcessWarn('Speech model operation unavailable', {
+    operation,
+    reason,
+  });
+}
+
 function subject(operation: string): string {
   return operation === 'core.voice.speech.availability.get'
     ? "the paid voice can't be checked"
@@ -179,18 +172,8 @@ function mapClientError(error: unknown): never {
 export function createDaemonSpeechModelsRoute(
   options: DaemonSpeechModelsRouteOptions,
 ): DaemonSpeechModelsRoute {
-  const noteUnavailable =
-    options.noteUnavailable ??
-    ((operation: string, reason: string): void => {
-      logMainProcessWarn('Speech model operation unavailable', {
-        operation,
-        reason,
-      });
-    });
-
   async function connect(operation: string): Promise<DaemonSpeechModelsClient> {
-    const platform =
-      options.platform !== undefined ? options.platform : hostPlatform();
+    const platform = hostPlatform();
     const selected =
       platform !== null && DAEMON_SPEECH_MODELS_PLATFORMS[platform] === true;
     if (!selected || !options.reachable()) {
@@ -288,15 +271,35 @@ export function createDaemonSpeechModelsRoute(
     }
   }
 
+  async function proxiesFor(
+    session: DaemonSpeechModelsClient,
+    operation: 'core.dictation.model.install' | 'core.voice.model.install',
+    downloadProxies: DownloadProxies,
+  ): Promise<{ readonly proxies?: SpeechModelProxy[] }> {
+    const served = session.manifest.schemaRevisions?.get(operation) ?? 1;
+    if (served < SPEECH_MODEL_PROXY_REVISION) return {};
+    return { proxies: [...(await downloadProxies())] };
+  }
+
   return {
     dictationStatus: () =>
       run('core.dictation.model.status.get', dictationRevision, (session) =>
         session.query('core.dictation.model.status.get', {}),
       ),
-    dictationInstall: async (trigger, caller) => {
+    dictationInstall: async (trigger, caller, downloadProxies) => {
       refuseRemoteWrite(caller);
-      return run('core.dictation.model.install', dictationRevision, (session) =>
-        session.instruction('core.dictation.model.install', { trigger }),
+      return run(
+        'core.dictation.model.install',
+        dictationRevision,
+        async (session) =>
+          session.instruction('core.dictation.model.install', {
+            trigger,
+            ...(await proxiesFor(
+              session,
+              'core.dictation.model.install',
+              downloadProxies,
+            )),
+          }),
       );
     },
     dictationCancel: async (caller) => {
@@ -314,14 +317,30 @@ export function createDaemonSpeechModelsRoute(
         session.instruction('core.dictation.model.remove', {}),
       );
     },
+    dictationRemoveRetired: async (caller) => {
+      refuseRemoteWrite(caller);
+      return run(
+        'core.dictation.model.retired.remove',
+        dictationRevision,
+        (session) =>
+          session.instruction('core.dictation.model.retired.remove', {}),
+      );
+    },
     voiceStatus: () =>
       run('core.voice.model.status.get', voiceRevision, (session) =>
         session.query('core.voice.model.status.get', {}),
       ),
-    voiceInstall: async (caller) => {
+    voiceInstall: async (caller, downloadProxies) => {
       refuseRemoteWrite(caller);
-      return run('core.voice.model.install', voiceRevision, (session) =>
-        session.instruction('core.voice.model.install', {}),
+      return run('core.voice.model.install', voiceRevision, async (session) =>
+        session.instruction(
+          'core.voice.model.install',
+          await proxiesFor(
+            session,
+            'core.voice.model.install',
+            downloadProxies,
+          ),
+        ),
       );
     },
     voiceCancel: async (caller) => {
@@ -339,14 +358,6 @@ export function createDaemonSpeechModelsRoute(
     speechAvailability: () =>
       send('core.voice.speech.availability.get', async (session) => {
         const admission = options.accountAdmission;
-        if (!admission) return { available: false };
-        // Only an answer for this app's current sign-in, once the daemon
-        // holds it: signed out reads unavailable without asking, and a
-        // provisioning still in flight or a reply that outlived its sign-in
-        // is retried rather than shown for the wrong account. The daemon
-        // answers for the custody it holds, so the same custody generation
-        // on both sides of the query binds the answer to this sign-in, even
-        // across a sign-out and back or another client's sign-in.
         const admitted = async (): Promise<
           { readonly identity: string; readonly fence: string } | undefined
         > => {
@@ -375,15 +386,13 @@ export function createDaemonSpeechModelsRoute(
           throw unavailableError(
             'The cloud account changed while checking the paid voice. Try again.',
           );
-        // Before the reply, so a Preview right after it starts paid.
-        await options.warm?.(after.identity, answer.available);
+        await options.warm(after.identity, answer.available);
         return answer;
       }),
   };
 }
 
 const owner = new AbortController();
-/** Each production session's daemon client, for its account admission. */
 const sessionClients = new WeakMap<
   DaemonSpeechModelsClient,
   ElectronDaemonClient
@@ -451,7 +460,6 @@ const PRODUCTION_ROUTE: DaemonSpeechModelsRoute = createDaemonSpeechModelsRoute(
         const client = sessionClients.get(session);
         return route && client ? route.admissionIdentity(client) : undefined;
       },
-      // Without account authority the daemon holds no sign-in: definite.
       refused: (session) => {
         const route = cloudAccountRoute();
         const client = sessionClients.get(session);
@@ -465,7 +473,6 @@ const PRODUCTION_ROUTE: DaemonSpeechModelsRoute = createDaemonSpeechModelsRoute(
           : undefined;
       },
     },
-    // A warm that fails leaves main to check at session start, as before.
     warm: (identity, available) =>
       import('../voice-call/cloud-speech-host')
         .then(({ warmCloudSpeechAvailability }) =>
@@ -482,18 +489,6 @@ const PRODUCTION_ROUTE: DaemonSpeechModelsRoute = createDaemonSpeechModelsRoute(
   },
 );
 
-let registeredRoute: DaemonSpeechModelsRoute | null = null;
-
-/** Test seam: replaces the production daemon route and returns its unregister. */
-export function registerDaemonSpeechModelsRoute(
-  route: DaemonSpeechModelsRoute,
-): () => void {
-  registeredRoute = route;
-  return () => {
-    if (registeredRoute === route) registeredRoute = null;
-  };
-}
-
 export function daemonSpeechModelsRoute(): DaemonSpeechModelsRoute {
-  return registeredRoute ?? PRODUCTION_ROUTE;
+  return PRODUCTION_ROUTE;
 }

@@ -13,24 +13,13 @@ import {
 import { WorkerGitScopeError } from './worker-git-branch-list';
 
 export interface WorkerGitRemoteReads {
-  /**
-   * `origin`'s URL, or `null` when the repository lists no `origin`. Rejects
-   * when Git cannot read the remote configuration.
-   */
   readOriginUrl(): Promise<string | null>;
-  /** Whether the location is inside a Git repository; never rejects. */
   isRepository(): Promise<boolean>;
 }
 
-/**
- * Host port for `worker.git.remote.get`. The host maps the scope to a
- * repository from trusted records and supplies read-only Git reads for it;
- * repository handles and paths never leave the host.
- */
 export interface WorkerGitRemoteHost<
   Repository,
 > extends WorkerGitServedSelection {
-  /** `null` when the workspace records no such repository. */
   resolveRepository(
     params: WorkerGitRemoteGetParams,
     context: CanopyHandlerContext,
@@ -121,8 +110,6 @@ export function createWorkerGitRemoteHandlers<Repository>(
           'The workspace records no such repository.',
         );
       const reads = host.reads(repository, context);
-      // `cause` is the failed read; a location that lists no origin and is no
-      // repository has none.
       const notRepository = (cause?: unknown): CanopyOperationError =>
         refused(
           'failed_precondition',
@@ -148,9 +135,6 @@ export function createWorkerGitRemoteHandlers<Repository>(
         return {
           origin: {
             state: 'configured',
-            // A local remote's URL can name a host path and userinfo can
-            // carry a token, so both stay with the host; projections that
-            // need the URL Git printed read it in the host port.
             endpoint: gitRemoteEndpoint(url),
           },
         };

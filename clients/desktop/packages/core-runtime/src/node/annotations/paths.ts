@@ -7,6 +7,7 @@ import {
   type AnnotationCommentThread,
   type AnnotationEntityPath,
   type AnnotationFileRef,
+  type AnnotationHostFile,
   type AnnotationScope,
   type CanonicalFileAnnotationDocument,
   type FileAnnotation,
@@ -17,15 +18,6 @@ import { CanopyOperationError } from '../../runtime/errors';
 import type { StoredFileAnnotationDocument } from './document';
 import type { StoredFileAnnotationThreadEntry } from './engine';
 
-/*
- * Host-side projection between host file paths and the portable file
- * references of `core.annotation.*`. A file inside one of the scope's roots
- * becomes its root ID and root-relative path; any other host path becomes an
- * opaque handle that only this process resolves, for files outside every
- * root. A projection is exact: resolving it returns the original string.
- */
-
-/** A file root of the scope with its trusted host path. */
 export interface AnnotationFileRoot {
   id: string;
   absolutePath: string;
@@ -41,7 +33,6 @@ interface HostHandle {
   hostPath: string;
 }
 
-// Handles stay valid for the life of the process that issued them.
 const hostHandles = new Map<string, HostHandle>();
 
 function scopeKey(scope: AnnotationScope): string {
@@ -65,12 +56,44 @@ function fileNotInScope(): CanopyOperationError {
   });
 }
 
+export function takeAnnotationHostFiles(
+  scope: AnnotationScope,
+  files: readonly AnnotationHostFile[],
+): void {
+  const key = scopeKey(scope);
+  for (const { handle, path } of files)
+    if (handle !== hostHandle(key, path))
+      throw new CanopyOperationError({
+        kind: 'invalid_argument',
+        message: 'A file handle does not belong to its path.',
+        retry: { kind: 'never' },
+      });
+  for (const { handle, path } of files)
+    hostHandles.set(handle, { scopeKey: key, hostPath: path });
+}
+
+export function annotationHostFiles(
+  scope: AnnotationScope,
+  value: unknown,
+): AnnotationHostFile[] {
+  const key = scopeKey(scope);
+  const found = new Map<string, AnnotationHostFile>();
+  JSON.stringify(value, (_name, part: unknown) => {
+    const ref = AnnotationFileRefSchema.safeParse(part);
+    if (ref.success && ref.data.kind === 'host') {
+      const { handle } = ref.data;
+      const known = hostHandles.get(handle);
+      if (known?.scopeKey === key)
+        found.set(handle, { handle, path: known.hostPath });
+    }
+    return part;
+  });
+  return [...found.values()];
+}
+
 export interface AnnotationPathProjection {
-  /** The portable identity of a document's (normalized) host path. */
   fileRef(hostPath: string): AnnotationFileRef;
-  /** A path recorded in an entity; text that is no host path stays as is. */
   entityPath(recorded: string): AnnotationEntityPath;
-  /** The host path of a reference this scope issued or contains. */
   resolveFile(ref: AnnotationFileRef): string;
   resolveEntityPath(value: AnnotationEntityPath): string;
 }
@@ -94,7 +117,6 @@ export function createAnnotationPathProjection(
         ? { ...root, absolutePath: paths.normalize(root.absolutePath) }
         : root,
     )
-    // The most specific root wins, as for nested repositories.
     .sort(
       (left, right) => right.absolutePath.length - left.absolutePath.length,
     );
@@ -134,9 +156,6 @@ export function createAnnotationPathProjection(
 
   const rootRef = (hostPath: string): AnnotationFileRef | null => {
     if (!paths.isAbsolute(hostPath)) return null;
-    // On Windows, callers such as TurnDiffSummary can join a worktree path
-    // with POSIX '/' segments (`C:\worktree/src/a.ts`). Normalize separators
-    // without ever collapsing parent (`..`) traversals.
     const normalized =
       isWin32 && !hostPath.split(/[\\/]/).includes('..')
         ? paths.normalize(hostPath)
@@ -197,7 +216,6 @@ export function createAnnotationPathProjection(
   };
 }
 
-/** Projects every host path an annotation records. */
 export function toPortableAnnotation(
   annotation: StoredFileAnnotation,
   projection: AnnotationPathProjection,

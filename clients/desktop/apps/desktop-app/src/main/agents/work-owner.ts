@@ -1,12 +1,5 @@
-// Work-owner resolution for model traffic (CAN-3456).
-//
-// Every routed model request carries the owner of the work: Personal, or one
-// organization. The owner is bound once, when the work starts (a chat session,
-// a pipeline step, a helper invocation), and never follows the live sidebar
-// selection afterwards. Model admission and organization policy use this same
-// owner; missing authority must never masquerade as Personal.
-
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
+import type { AuthorizationFactsReadOptions } from '../canopy-runtime/daemon-chat-authorization-facts-route';
 import {
   parseWorkspaceContext,
   type WorkspaceContext,
@@ -42,33 +35,11 @@ export function shouldRecordUnknownEnforcementOwner(
   return organizationProjectsAvailable();
 }
 
-/** Where the work runs. An absent project is work outside any workspace. */
 export interface WorkOwnerTarget {
   projectId?: string;
   worktreeId?: string;
 }
 
-/**
- * Resolve the owner of work in `target`, given the context captured when that
- * work started (Decision D1 of CAN-3455):
- *
- * - App Advisor, Pipeline Assistant and work outside a workspace: Personal.
- * - An organization-owned workspace, Cowork included: that organization
- *   (CAN-3462; CAN-3456 treated every Cowork project as Personal). A member
- *   who has left the organization is refused by the proxy there.
- * - A Personal single-repo workspace linked to the captured organization: that
- *   organization.
- * - Any other Personal workspace, Personal Cowork included: Personal.
- *
- * A legacy standalone chat (`STANDALONE_CHAT_PROJECT_ID` with the Cowork
- * workspace, or its legacy chat-project id, in the worktree slot) resolves
- * through that Cowork workspace; without a worktree id it is Personal.
- * Review chat scopes resolve through their registered real worktree; a legacy
- * plan chat borrows none and throws `RetiredChatScopeError`.
- *
- * Reads persisted owner authority only. Throws when that authority is
- * unreadable, so callers can omit the claim rather than guess.
- */
 export async function resolveWorkOwner(
   target: WorkOwnerTarget,
   capturedContext: WorkspaceContext,
@@ -85,11 +56,8 @@ export async function resolveWorkOwner(
       projectId,
       worktreeId,
     ));
-    // A broken registry target is not work outside a workspace (Personal).
     validateWorktreeChatScope(projectId, worktreeId);
   }
-  // CAN-8244 phase 01f1: a workflow assistant scope works for the owner
-  // pinned when it was created, never for live navigation.
   if (projectId === PIPELINE_EDITOR_PROJECT_ID && worktreeId) {
     if (isWorkflowChatScope(projectId, worktreeId)) {
       const pinned = await workflowScopePinnedOwner(worktreeId);
@@ -100,16 +68,20 @@ export async function resolveWorkOwner(
         : PERSONAL_WORK_OWNER;
     }
   }
+  if (projectId !== undefined && isBotProjectId(projectId))
+    return capturedContext.kind === 'organization'
+      ? {
+          kind: 'organization',
+          organizationId: capturedContext.organizationId,
+        }
+      : PERSONAL_WORK_OWNER;
   if (
     !projectId ||
-    (projectId !== undefined && isBotProjectId(projectId)) ||
     projectId === PIPELINE_EDITOR_PROJECT_ID ||
     (projectId === STANDALONE_CHAT_PROJECT_ID && !worktreeId)
   ) {
     return PERSONAL_WORK_OWNER;
   }
-  // Deferred: the background-execution graph is only needed once a routed
-  // request actually resolves an owner, not whenever routing is imported.
   const persisted =
     await import('../services/background-execution-context').then(
       ({ resolveBackgroundWorkspaceTarget }) =>
@@ -127,7 +99,6 @@ export async function resolveWorkOwner(
   ) {
     return PERSONAL_WORK_OWNER;
   }
-  // Deferred for the same reason: links pull in the organization catalog.
   const { resolveWorkspaceTarget } =
     await import('../services/workspace-target');
   const linked = await resolveWorkspaceTarget(projectId, {
@@ -140,11 +111,21 @@ export async function resolveWorkOwner(
     : PERSONAL_WORK_OWNER;
 }
 
-/**
- * {@link resolveWorkOwner}, returning `undefined` when owner authority cannot
- * be read. Attribution callers may omit the claim; admission callers must
- * refuse missing authority rather than treating it as Personal.
- */
+export async function resolveRunWorkOwner(
+  projectId: string,
+  runOwner: WorkOwner,
+): Promise<WorkOwner | undefined> {
+  const owner = await resolveWorkOwnerOrOmit({ projectId }, runOwner);
+  if (runOwner.kind !== 'organization') return owner;
+  return owner?.kind === 'organization' &&
+    owner.organizationId === runOwner.organizationId
+    ? owner
+    : undefined;
+}
+
+export const RUN_OWNER_NOT_BILLABLE =
+  "This run's owner cannot be billed for the project.";
+
 async function resolveWorkOwnerOrOmit(
   target: WorkOwnerTarget,
   capturedContext: WorkspaceContext,
@@ -156,10 +137,6 @@ async function resolveWorkOwnerOrOmit(
   }
 }
 
-/**
- * The live navigation context, read once. When organization projects are off
- * the service projects Personal, so the owner resolves to Personal.
- */
 async function captureNavigationContext(): Promise<WorkspaceContext> {
   const service = getWorkspaceContextService();
   await service.initialize();
@@ -167,13 +144,6 @@ async function captureNavigationContext(): Promise<WorkspaceContext> {
   return service.getState().context;
 }
 
-/**
- * Owner of background work (pipeline steps, automations, hooks), captured by
- * the run's persisted `execution_context`. A run without one (organization
- * projects off when it started, a CLI run, or a run from before capture existed) is resolved in the
- * Personal context, matching `authorizeBackgroundExecution`. A malformed value
- * omits the claim.
- */
 export async function resolveBackgroundWorkOwner(
   target: WorkOwnerTarget,
   executionContext: string | undefined,
@@ -186,25 +156,41 @@ export async function resolveBackgroundWorkOwner(
   return resolveWorkOwnerOrOmit(target, context);
 }
 
-/**
- * Owner of a one-shot invocation (helpers), captured from the navigation
- * context at the moment the invocation starts.
- */
 export async function resolveInvocationWorkOwner(
   target: WorkOwnerTarget,
 ): Promise<WorkOwner | undefined> {
+  if (target.projectId !== undefined && isBotProjectId(target.projectId))
+    return PERSONAL_WORK_OWNER;
   const context = await snapshotNavigationContext();
   if (!context) return undefined;
   return resolveWorkOwnerOrOmit(target, context);
 }
 
-/** The chat session a capture belongs to. */
 export interface WorkOwnerSession {
   projectId: string;
   worktreeId: string;
   chatId: string;
-  /** Persisted background-run context; absent for interactive sessions. */
   executionContext?: string;
+}
+
+async function recordedBotContext(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+  options?: AuthorizationFactsReadOptions,
+): Promise<WorkspaceContext | null> {
+  try {
+    const { readChatAuthorizationFacts } =
+      await import('../services/chat-authorization-facts');
+    const recorded = (
+      await readChatAuthorizationFacts(projectId, worktreeId, chatId, options)
+    )?.executionContext;
+    return recorded === undefined
+      ? { kind: 'personal' }
+      : parseWorkspaceContext(recorded);
+  } catch {
+    return null;
+  }
 }
 
 function sessionCaptureKey(session: WorkOwnerSession): string {
@@ -216,59 +202,62 @@ function sessionCaptureKey(session: WorkOwnerSession): string {
 }
 
 interface SessionWorkOwnerCapture {
-  /** Explicit background context that created this provider session. */
   readonly executionContext?: string;
-  /** Owner authority resolved once at session start, including omission. */
   readonly owner: Promise<WorkOwner | undefined>;
 }
 
-/**
- * Captures keyed by chat session (project, worktree, chat). The navigation context is read when a
- * session first starts and kept for the life of the app. Ordinary provider
- * respawns never re-read the sidebar selection; a later background run with a
- * different persisted execution context replaces the binding.
- */
 const sessionCaptures = new Map<string, SessionWorkOwnerCapture>();
 
-/**
- * Bind a chat session to the navigation context current right now. Cheap and
- * synchronous for the caller; the first call for an interactive session wins.
- * A newly created background session can replace it only when its persisted
- * execution context differs. Call it when the provider session is created.
- */
 export function captureSessionWorkOwner(session: WorkOwnerSession): void {
+  prepareSessionWorkOwner(session).commit();
+}
+
+export function prepareSessionWorkOwner(session: WorkOwnerSession): {
+  owner: Promise<WorkOwner | undefined>;
+  commit: () => boolean;
+} {
   const key = sessionCaptureKey(session);
   const existing = sessionCaptures.get(key);
+  const readsRecord =
+    session.executionContext === undefined && isBotProjectId(session.projectId);
   if (
     existing &&
+    !readsRecord &&
     (session.executionContext === undefined ||
       existing.executionContext === session.executionContext)
   ) {
-    return;
+    return {
+      owner: existing.owner,
+      commit: () => sessionCaptures.get(key) === existing,
+    };
   }
   const target = {
     projectId: session.projectId,
     worktreeId: session.worktreeId,
   };
-  const context =
-    session.executionContext === undefined
+  const context = readsRecord
+    ? recordedBotContext(session.projectId, session.worktreeId, session.chatId)
+    : session.executionContext === undefined
       ? snapshotNavigationContext()
       : Promise.resolve(parseWorkspaceContext(session.executionContext));
-  sessionCaptures.set(key, {
+  const candidate = {
     executionContext: session.executionContext,
     owner: context.then((capturedContext) =>
       capturedContext
         ? resolveWorkOwnerOrOmit(target, capturedContext)
         : undefined,
     ),
-  });
+  };
+  return {
+    owner: candidate.owner,
+    commit: () => {
+      if (sessionCaptures.get(key) !== existing) return false;
+      sessionCaptures.set(key, candidate);
+      return true;
+    },
+  };
 }
 
-/**
- * Read the selection synchronously, so a switch made after the session starts
- * can never land in its capture. The service initializes at app startup; only
- * if reading its state fails does this wait for it to settle.
- */
 function snapshotNavigationContext(): Promise<WorkspaceContext | null> {
   try {
     return Promise.resolve(getWorkspaceContextService().getState().context);
@@ -277,12 +266,6 @@ function snapshotNavigationContext(): Promise<WorkspaceContext | null> {
   }
 }
 
-/**
- * The owner bound to a chat session, for its own routed requests and for work
- * it spawns (delegation children inherit it). `undefined` when no session with
- * that key was captured or its owner authority was unreadable when the session
- * started.
- */
 export async function resolveSessionWorkOwner(
   session: WorkOwnerSession,
 ): Promise<WorkOwner | undefined> {
@@ -291,14 +274,12 @@ export async function resolveSessionWorkOwner(
   return capture.owner;
 }
 
-/** Read a captured session owner without creating or replacing a capture. */
 export async function peekSessionWorkOwner(
   session: WorkOwnerSession,
 ): Promise<WorkOwner | undefined> {
   return resolveSessionWorkOwner(session);
 }
 
-/** Owner represented by the live navigation context. */
 export async function resolveNavigationWorkOwner(): Promise<
   WorkOwner | undefined
 > {
@@ -309,12 +290,24 @@ export async function resolveNavigationWorkOwner(): Promise<
     : PERSONAL_WORK_OWNER;
 }
 
-/** Resolve an IPC availability scope without mutating session attribution. */
 export async function resolveAiCreditsScopeOwner(
   scope: AiCreditsScopeRequest | undefined,
+  options?: AuthorizationFactsReadOptions,
 ): Promise<WorkOwner | undefined> {
   if (!scope || scope.kind === 'navigation') {
     return resolveNavigationWorkOwner();
+  }
+  if (scope.projectId !== undefined && isBotProjectId(scope.projectId)) {
+    if (!scope.chatId || !scope.worktreeId) return PERSONAL_WORK_OWNER;
+    const recorded = await recordedBotContext(
+      scope.projectId,
+      scope.worktreeId,
+      scope.chatId,
+      options,
+    );
+    return recorded
+      ? resolveWorkOwnerOrOmit({ projectId: scope.projectId }, recorded)
+      : undefined;
   }
   if (scope.chatId && scope.worktreeId) {
     const captured = await peekSessionWorkOwner({

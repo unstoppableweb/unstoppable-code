@@ -1,16 +1,3 @@
-/**
- * Shared panel reveal seam.
- *
- * Bringing one panel into view is more than selecting its tab: a different
- * maximized group would keep the panel's group hidden, a collapsed group
- * would show only its icon bar, and a panel pulled out into an auxiliary
- * window lives behind that window. `revealPanel` handles all three for the
- * content-panel opener and terminal activation.
- *
- * Logical focus (active group / MRU) is set here; DOM focus is deliberately
- * left to the surfaces themselves (the terminal caret, panel-focus.ts) so a
- * reveal never races a surface's own focus request.
- */
 import {
   getAuxPanelLayoutOwnerKey,
   usePanelLayoutStore,
@@ -22,24 +9,10 @@ import {
 } from '@/stores/panelWindowsStore';
 
 export interface RevealPanelOptions {
-  /**
-   * `false` makes the reveal a no-op, for passive callers such as layout
-   * hydration that must not steal selection. Defaults to `true`.
-   */
   readonly focus?: boolean;
-  /**
-   * `false` keeps an owning auxiliary window where it is. Defaults to `true`:
-   * a panel revealed inside a pulled-out window brings that window forward.
-   */
   readonly focusWindow?: boolean;
 }
 
-/**
- * Reveals a panel at `location`: exits a maximize held by ANOTHER group,
- * expands the panel's group if it is collapsed, selects the tab, makes its
- * group the active group, and focuses the auxiliary window that hosts it.
- * A maximize held by the panel's own group is kept.
- */
 export function revealPanel(
   location: PanelInstanceLocation,
   options: RevealPanelOptions = {},
@@ -59,7 +32,6 @@ export function revealPanel(
   }
 }
 
-/** The live auxiliary window record rendering `layoutKey`, if any. */
 export function findAuxWindowForLayout(
   layoutKey: string,
 ): PanelAuxWindowRecord | null {
@@ -67,21 +39,10 @@ export function findAuxWindowForLayout(
   return records.find((record) => record.layoutKey === layoutKey) ?? null;
 }
 
-/**
- * Brings the auxiliary window rendering `layoutKey` forward. Returns whether
- * a window was asked to focus: main-window layouts, windows being merged
- * back, and closed windows are skipped. OS focus only takes effect in a shown
- * window (headless windows are never OS-focused). The windows store owns the
- * window records, so it owns the focus step too.
- */
 export function focusAuxWindowForLayout(layoutKey: string): boolean {
   return usePanelWindowsStore.getState().focusAuxWindowForLayout(layoutKey);
 }
 
-/**
- * Finds a panel by id across `worktreeKey`'s layout family: the main layout
- * first, then auxiliary layouts in insertion order.
- */
 export function findPanelLocation(
   worktreeKey: string,
   panelId: string,

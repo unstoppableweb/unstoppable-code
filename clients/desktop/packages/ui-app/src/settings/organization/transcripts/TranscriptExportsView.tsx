@@ -55,17 +55,10 @@ import {
 import { useLoadMoreSentinel, usePagedList } from './use-paged-list';
 import { usePollWhileVisible } from './use-poll-while-visible';
 
-/** How often the list re-reads its first page while an export is preparing. */
 const PREPARING_REFRESH_MS = 10_000;
 
-/** The secondary line under a cell's primary text. */
 const NOTE_CLASS = 'text-xs fg-secondary';
 
-/**
- * The Export cell: the range, then what it includes and its size. Below the
- * table's `sm` width the Requested column is hidden and its value folds in
- * here as a third line.
- */
 function ExportCell({
   item,
   blockClassName,
@@ -95,7 +88,6 @@ function ExportCell({
   );
 }
 
-/** The Requested cell: when, then who, truncated with the full name on hover. */
 function RequestedCell({
   item,
   blockClassName,
@@ -109,8 +101,6 @@ function RequestedCell({
       <span className="whitespace-nowrap">
         {formatTranscriptDateTime(item.requestedAt)}
       </span>
-      {/* Zero intrinsic width, so a long name truncates instead of widening
-          the column. */}
       <span className={`block w-0 min-w-full truncate ${NOTE_CLASS}`}>
         by{' '}
         <span className={withPrivacyClass('', blockClassName)} title={name}>
@@ -135,7 +125,6 @@ function exportStatusNote(item: OrgTranscriptExport): string | null {
   }
 }
 
-/** The shared Badge in each status's tone. */
 function statusBadge(
   status: OrgTranscriptExport['status'],
 ): JSX.Element | null {
@@ -157,7 +146,6 @@ function statusBadge(
   }
 }
 
-/** The status badge, with its note (age, expiry or failure) under it. */
 function ExportStatus({
   item,
 }: {
@@ -173,10 +161,6 @@ function ExportStatus({
   );
 }
 
-/**
- * Download for a Ready export, and a ⋯ menu with Delete for Ready, Failed and
- * Expired ones. Preparing exports have no actions.
- */
 function ExportRowActions({
   item,
   onDownload,
@@ -239,7 +223,6 @@ function ExportRowActions({
             items={items}
             onSelect={(): void => {
               setOpen(false);
-              // Hand focus back to the trigger, as a Menu pick does.
               anchorRef.current?.focus({ preventScroll: true });
               onDelete(item);
             }}
@@ -303,14 +286,6 @@ function DeleteExportDialog({
   );
 }
 
-/**
- * Exports: every export of the organization except deleted ones, newest
- * first, with Download for Ready exports and Delete, in a ⋯ menu, for Ready,
- * Failed and Expired ones. Preparing exports have no actions; the worker
- * retries a failed attempt on its own. While an export is preparing and the
- * page is visible, the list re-reads its first page every 10 seconds, so the
- * row turns Ready or Failed on its own.
- */
 export function TranscriptExportsView({
   organizationId,
 }: {
@@ -430,7 +405,6 @@ export function TranscriptExportsView({
     [blockClassName, download, requestDelete],
   );
 
-  // Deleted and just-removed rows stay hidden through every refresh.
   const rows =
     state.status === 'ready'
       ? state.items.filter(

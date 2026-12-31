@@ -8,25 +8,6 @@ import {
 import { getPlanExploreRegistryFilePath } from './paths';
 import { isRecord } from './type-guards';
 
-/**
- * Legacy plan-explore sentinel compatibility adapter (phase 05 D8/D-F; writer
- * IPC retired in phase 06 D-I/S7).
- *
- * The plan-explore *takeover* chat scope is keyed
- * `(PLAN_EXPLORE_CHAT_PROJECT_ID, planId)`, so this registry maps that
- * sentinel `planId` back to the real `(projectId, worktreeId)` whose checkout
- * the takeover session ran in. There is no writer IPC left — the renderer
- * takeover surface that produced new rows via `chat:register-plan-explore`
- * was removed in phase 06 — so this module now only serves legacy rows
- * written before the cutover: reads (`getPlanExploreTarget`,
- * `getPlanExploreTargetSync`) and owner-validated cleanup
- * (`removePlanExploreTarget`, `listPlanExploreTargetIdsForScope`).
- * `registerPlanExploreTarget` has no remaining production caller and is kept
- * only for its existing tests pending the registry's full removal in a later
- * phase. Ordinary plan-file flows (turn ownership, materialization,
- * instructions, cleanup sweeps) key and scope by the real
- * `(projectId, worktreeId, planId)` directly and must never call it.
- */
 export interface PlanExploreTargetRef {
   projectId: string;
   worktreeId: string;
@@ -45,7 +26,7 @@ function isPlanExploreTargetRef(value: unknown): value is PlanExploreTargetRef {
   );
 }
 
-function isPlanExploreRegistryFile(
+export function isPlanExploreRegistryFile(
   value: unknown,
 ): value is PlanExploreRegistryFile {
   if (!isRecord(value) || value.version !== 1 || !isRecord(value.targets)) {
@@ -64,18 +45,10 @@ function parseRegistry(raw: string): PlanExploreRegistryFile {
     if (isPlanExploreRegistryFile(parsed)) {
       return parsed;
     }
-  } catch {
-    // Fall through to empty registry on corrupt JSON.
-  }
+  } catch {}
   return emptyRegistry();
 }
 
-/**
- * In-memory cache of the parsed registry keyed by path and last-modified
- * time (ms). `resolveWorktreeCwd` is synchronous and may be called per turn, so
- * the synchronous read below avoids re-parsing the (tiny) registry file unless
- * it has actually changed on disk.
- */
 let cachedRegistry: {
   filePath: string;
   mtimeMs: number;
@@ -91,11 +64,6 @@ async function readRegistry(): Promise<PlanExploreRegistryFile> {
   }
 }
 
-/**
- * Registry writes are read-modify-write over one small JSON file. Serialize
- * them in-process so a plan registration racing a worktree cleanup sweep
- * cannot clobber the other's row.
- */
 let registryWriteQueue: Promise<unknown> = Promise.resolve();
 
 function withRegistryWriteLock<T>(operation: () => Promise<T>): Promise<T> {
@@ -111,19 +79,10 @@ async function writeRegistry(next: PlanExploreRegistryFile): Promise<void> {
   cachedRegistry = null;
 }
 
-/** The worktree ID a ref names, whether it names it by ID or saved key. */
 function canonicalWorktreeId(ref: PlanExploreTargetRef): string {
   return worktreeIdForSavedReference(ref.projectId, ref.worktreeId);
 }
 
-/**
- * Two refs identify the same real worktree scope. `a` is the stored target;
- * `b` is the requested current scope. Used to validate mutations and reads.
- * CAN-9908 fix round 2 (B): either side may name the worktree by its current
- * ID or by its saved storage key, so both are normalized through the
- * canonical worktree identity before they are compared; a same-id plan of
- * another worktree never matches.
- */
 export function isSamePlanExploreScope(
   a: PlanExploreTargetRef,
   b: PlanExploreTargetRef,
@@ -146,39 +105,10 @@ function withCurrentWorktreeId(
   return worktreeId === ref.worktreeId ? ref : { ...ref, worktreeId };
 }
 
-/**
- * Register `planId`'s takeover target, overwriting any existing row. This was
- * the compatibility write path for the plan-explore sentinel chat, written
- * only by the now-removed `chat:register-plan-explore` IPC handler; it has no
- * remaining production caller (phase 06 D-I/S7) and is kept only for its
- * existing tests pending the registry's full removal. Never call it for
- * ordinary plan-file flows.
- */
-export async function registerPlanExploreTarget(
-  planId: string,
-  ref: PlanExploreTargetRef,
-): Promise<void> {
-  await withRegistryWriteLock(async () => {
-    const current = await readRegistry();
-    await writeRegistry({
-      version: 1,
-      targets: { ...current.targets, [planId]: ref },
-    });
-  });
-}
-
-/** A strict ownership read of one sentinel plan id (CAN-9905). */
 export type StrictPlanExploreTargetRead =
   | { readonly status: 'ok'; readonly target: PlanExploreTargetRef | null }
   | { readonly status: 'unverified' };
 
-/**
- * Reads `planId`'s registered owner without the lenient fallback: only a
- * missing file (no row can exist) or a fully validated v1 registry answers
- * `ok`. An unreadable, corrupt or malformed registry is `unverified`, so a
- * destructive caller keeps the sentinel's data instead of treating it as
- * unowned.
- */
 export async function readPlanExploreTargetStrict(
   planId: string,
 ): Promise<StrictPlanExploreTargetRead> {
@@ -204,11 +134,6 @@ export async function readPlanExploreTargetStrict(
   };
 }
 
-/**
- * Look up `planId`'s registered takeover target. When `expected` is given,
- * returns `null` unless the registered row matches that scope, so a stale or
- * foreign registration cannot be mistaken for a live one.
- */
 export async function getPlanExploreTarget(
   planId: string,
   expected?: PlanExploreTargetRef,
@@ -230,11 +155,6 @@ function ownTarget(
     : null;
 }
 
-/**
- * Synchronous registry read for `resolveWorktreeCwd`, which is synchronous.
- * Reads the tiny registry file via `readFileSync` and caches the parsed result
- * keyed by path and mtime so another data root never reuses the cached target.
- */
 export function getPlanExploreTargetSync(
   planId: string,
 ): PlanExploreTargetRef | null {
@@ -265,11 +185,6 @@ export function getPlanExploreTargetSync(
   return target ? withCurrentWorktreeId(target) : null;
 }
 
-/**
- * Whether the registry holds a row for this exact plan id: the daemon serves
- * its chats (CAN-9908 G7, core-daemon chat-plan-explore-registry.ts), so the
- * cleanup sweep's chat deletion goes to the daemon while the row exists.
- */
 export function hasPlanExploreTargetRowSync(planId: string): boolean {
   return getPlanExploreTargetSync(planId) !== null;
 }
@@ -279,13 +194,6 @@ export type RemovePlanExploreTargetResult =
   | 'absent'
   | 'other-scope';
 
-/**
- * Drop `planId` from the registry, but only when `owner` matches the
- * registered scope. Returns `'removed'` when the row was owned and removed,
- * `'other-scope'` when a different scope owns the row (no write), and
- * `'absent'` when the plan was never registered (no write) — so a cleanup
- * sweep for one worktree can never delete another worktree's same-id row.
- */
 export async function removePlanExploreTarget(
   planId: string,
   owner: PlanExploreTargetRef,
@@ -309,29 +217,15 @@ export async function removePlanExploreTarget(
   });
 }
 
-/**
- * Every plan id currently registered to `owner`'s real worktree scope. Used
- * by the worktree cleanup sweep to catch takeover rows whose known plan ids
- * were not already supplied by the caller.
- */
 export async function listPlanExploreTargetIdsForScope(
   owner: PlanExploreTargetRef,
 ): Promise<string[]> {
   const file = await readRegistry();
-  // CAN-9908 fix round 2 (B): the owner may be named by its saved key and a
-  // row by the current ID, or the other way round.
   return Object.entries(file.targets)
     .filter(([, ref]) => isSamePlanExploreScope(ref, owner))
     .map(([planId]) => planId);
 }
 
-/**
- * Move every row owned by `from` to `to`, leaving other scopes' rows alone.
- * Restoring an archived worktree gives it a new id, and the legacy plan chats
- * its archive kept must follow it so a later plan or worktree cleanup of the
- * restored worktree still reclaims them. Writes only when a row moves, so a
- * retried restore is a no-op. Returns the moved plan ids.
- */
 export async function transferPlanExploreTargets(
   from: PlanExploreTargetRef,
   to: PlanExploreTargetRef,

@@ -111,7 +111,6 @@ import {
   shutdownCodeGraphWorkspaceBases,
 } from './code-graph-workspace-base-builds';
 
-/** Every `worker.codeGraph.*` operation the daemon serves (CAN-5089). */
 export const DAEMON_CODE_GRAPH_DEFINITIONS = {
   queries: {
     ...WORKER_CODE_GRAPH_QUERY_DEFINITIONS,
@@ -143,11 +142,6 @@ type CodeGraphHost = Pick<typeof BaseGraph, 'getCodeGraphBaseVariantDir'> &
   typeof WorktreeFingerprintReads &
   typeof WorktreeRepositories;
 
-/**
- * `@canopy/code-graph` is a CommonJS package, and an ES module's static named
- * imports of one fail in the daemon's source runs under tsx, while a dynamic
- * import sees every export. The single executable bundles both alike.
- */
 async function loadCodeGraphHost(): Promise<CodeGraphHost> {
   const [
     { getCodeGraphBaseVariantDir },
@@ -198,6 +192,36 @@ async function loadCodeGraphHost(): Promise<CodeGraphHost> {
   };
 }
 
+export async function readDaemonCodeGraphRepositories(
+  options: {
+    readonly resolveScope: FilesystemScopeResolver;
+    readonly isGitRepo: (directory: string) => Promise<boolean>;
+  },
+  scope: { readonly workspaceId: string; readonly worktreeId: string },
+): Promise<CodeGraphRepositoryInput[]> {
+  const { codeGraphReadRepositories, listCodeGraphWorktreeRepositories } =
+    await loadCodeGraphHost();
+  const { roots } = await readFilesystemScope(
+    scope,
+    await options.resolveScope(scope, 'roots'),
+    'roots',
+  );
+  const workspaceRoot = roots.find(({ kind }) => kind === 'workspace-root');
+  const root = workspaceRoot ?? roots.find(({ kind }) => kind === 'git-repo');
+  if (!root) throw new Error('This worktree has no repository.');
+  return codeGraphReadRepositories(
+    root.absolutePath,
+    await listCodeGraphWorktreeRepositories(
+      root.absolutePath,
+      {
+        multiRepo: workspaceRoot !== undefined,
+        hasSourceRepo: workspaceRoot?.gitAware === true,
+      },
+      options.isGitRepo,
+    ),
+  );
+}
+
 const SEED_ROOT_TIMEOUT_MS = 30_000;
 
 const ENTRIES = {
@@ -207,50 +231,22 @@ const ENTRIES = {
 } as const;
 
 export interface DaemonCodeGraphOptions {
-  /** Launches budgeted execution hosts: the daemon relaunched in entry mode. */
   readonly hosts: OwnedExecutionHostPort;
-  /** Stops what the hosts ran on, after they stopped. */
   readonly shutdown?: () => Promise<void>;
-  /** Resolves the selected scope and its trusted owner on every request. */
   readonly resolveScope: FilesystemScopeResolver;
-  /** The canonical data root; graphs live under its `workspaces/` tree. */
   readonly dataRoot: string;
-  /** The staged code-graph runtime the hosts parse with. */
   readonly resourcesDir: string;
-  /** The Git the hosts run, as the daemon selects it. */
   readonly gitExecutable: (signal: AbortSignal) => Promise<string>;
-  /** Whether a directory is a Git checkout, read with that Git. */
   readonly isGitRepo: (directory: string) => Promise<boolean>;
-  /**
-   * The main repository root Git names for a configured source checkout,
-   * or the path as configured when Git cannot say (desktop
-   * `resolveWorkspaceReferenceRepoPath`). Seeds first graphs (CAN-5626).
-   */
   readonly canonicalRepoRoot: (
     configured: string,
     signal: AbortSignal,
   ) => Promise<string>;
-  /**
-   * A checkout's HEAD commit, or null when Git cannot say: whether a
-   * workspace base trails its repo shadow checkout (CAN-5621).
-   */
   readonly checkoutHead: (directory: string) => Promise<string | null>;
-  /**
-   * The daemon's execution accounting: each graph host holds a `codeGraph`
-   * lease and a process registration while it runs (CAN-5627).
-   */
   readonly accounting?: ExecutionAccounting<GenericResourceMetadata>;
-  /** Test seam: the machine memory the host budgets scale to. */
   readonly totalMemoryBytes?: number;
-  /**
-   * The desktop's code-graph preferences, read before each build and while
-   * builds run (CAN-5629). Absent: every workspace is available with the
-   * default 30-minute timeout.
-   */
   readonly preferences?: CodeGraphPreferenceSource;
-  /** The shadow writer base builds pin in process; absent, none builds. */
   readonly repoShadow?: () => WorkerGitRepoShadowHost | undefined;
-  /** The rows worktree graph writes are checked against; the compiled manifest by default. */
   readonly ownership?: readonly StorageOwnershipRow[];
 }
 
@@ -259,20 +255,6 @@ interface ResolvedWorktree {
   readonly layout: CodeGraphWorktreeLayout;
 }
 
-/**
- * `worker.codeGraph.*` from the daemon (CAN-5089): builds, the build queue,
- * reads, snapshots and fingerprints, each in a host the daemon relaunches in
- * its execution host entry mode under its CAN-5085 budget. Worktree scopes
- * resolve through the same tracking records as the Files reads, and graphs
- * live where Electron main keeps them, so either host reads what the other
- * wrote; the CAN-5084 writer lease keeps one writer per graph. Workspace
- * base graphs build here too, from the daemon's own repository shadows
- * (CAN-9905); the daemon reads them for their summaries (CAN-5621) and to
- * seed a worktree's first graph (CAN-5626).
- * Availability and generation timeout follow the desktop's saved
- * preferences, which the daemon reads itself (CAN-5629); the Code Graph
- * feature flag stays with the requesting client.
- */
 export async function createDaemonCodeGraphModule(
   options: DaemonCodeGraphOptions,
 ): Promise<RuntimeModule> {
@@ -322,12 +304,6 @@ export async function createDaemonCodeGraphModule(
     join(graphDir(workspaceId, worktreeId), 'graph.db');
   const launchSignal = new AbortController();
 
-  /**
-   * The daemon's check of its own worktree graph writes (CAN-8965): builds,
-   * seeds, summary repairs and snapshot imports, refused before any host
-   * runs, as Electron's build runner refuses its own. Workspace base graphs
-   * are another store and are not checked here.
-   */
   const worktreeGraphWriteRefusal = (): StorageWriteRefusedError | null => {
     const decision = evaluateDaemonStorageWrite(
       'worktree_code_graph',
@@ -354,13 +330,6 @@ export async function createDaemonCodeGraphModule(
       kind: 'other',
     });
 
-  /**
-   * The worktree's directory and layout from the tracking records. Every
-   * selector is validated there before a path is built; an unknown worktree
-   * is not a scope this daemon serves. Records the system refused to read
-   * (`EACCES`, `EIO`) are a failed build, not a missing worktree; the error
-   * names no path.
-   */
   async function resolveWorktree(
     workspaceId: string,
     worktreeId: string,
@@ -410,7 +379,6 @@ export async function createDaemonCodeGraphModule(
     );
   }
 
-  // The worktree roots this daemon resolved, for the synchronous ports.
   const roots = new Map<string, ResolvedWorktree>();
   const remember = async (
     workspaceId: string,
@@ -442,7 +410,6 @@ export async function createDaemonCodeGraphModule(
         }),
         'Code graph read host',
       ),
-    // Read diagnostics stay host-side.
     recordReadDiagnostic: () => undefined,
     flushTelemetry: () => undefined,
   });
@@ -514,6 +481,7 @@ export async function createDaemonCodeGraphModule(
     reads,
     shadow: options.repoShadow ?? ((): undefined => undefined),
     available,
+    generationTimeoutMs: timeoutMs,
     canonicalRepoRoot: canonicalRoot,
     repositories: (workspaceId) =>
       readCodeGraphWorkspaceRepositories({
@@ -533,10 +501,6 @@ export async function createDaemonCodeGraphModule(
     buildStatuses.record(key, status),
   );
 
-  /**
-   * Reads the saved preferences; a changed answer stops the builds of every
-   * workspace it turned off. A failed or slow read keeps the last answer.
-   */
   async function refreshPreferences(): Promise<void> {
     if (!options.preferences) return;
     let next;
@@ -555,8 +519,6 @@ export async function createDaemonCodeGraphModule(
     ]);
   }
 
-  // While any build prepares, queues or runs, a turned-off preference stops
-  // it within one poll; an idle daemon reads nothing.
   let activeBuilds = 0;
   let poll: ReturnType<typeof setInterval> | undefined;
   const tick = (): void => {
@@ -567,7 +529,6 @@ export async function createDaemonCodeGraphModule(
     }
   };
 
-  // The Git the next build or fingerprint host runs; selected before launch.
   let gitExecutable = 'git';
   const selectGit = async (): Promise<string> => {
     gitExecutable = await options.gitExecutable(launchSignal.signal);
@@ -614,9 +575,6 @@ export async function createDaemonCodeGraphModule(
   const generationReports = new AsyncLocalStorage<
     (report: WorkerCodeGraphGenerationReport) => void
   >();
-  // Each generation's signal reaches its seed copies, and a cancel waits for
-  // the worktree's generations, so no seed staging lands after cleanup
-  // (CAN-5626).
   const seedSignals = new AsyncLocalStorage<AbortSignal>();
   const runningGenerations = new Map<string, Set<Promise<unknown>>>();
   const trackGeneration = (key: string, running: Promise<unknown>): void => {
@@ -645,8 +603,6 @@ export async function createDaemonCodeGraphModule(
         await listed(worktree),
       );
     },
-    // The workspace's display name from the trusted index, as Electron main
-    // labels its queue items (CAN-5628); null when it can't be read.
     workspaceLabel: async (workspaceId) => {
       try {
         const raw = await readFile(
@@ -661,8 +617,6 @@ export async function createDaemonCodeGraphModule(
         return null;
       }
     },
-    // First graphs seed from the published workspace bases (CAN-5626),
-    // through the copy Electron main uses, without its in-memory lock.
     seeds: {
       canonicalSources: (workspaceId) =>
         readCodeGraphWorkspaceSources({
@@ -702,15 +656,12 @@ export async function createDaemonCodeGraphModule(
     readCompletion: (path, key) => fingerprintReads.completion(path, key),
     clearFingerprintCache: (path) => fingerprintReads.clear(path),
     withWorktreeClosed: (_workspaceId, _worktreeId, operation) => operation(),
-    // Electron main's automatic scheduler notices the change on its own tick.
     scheduleFollowup: () => undefined,
     firstRequests: {
       note: (key, requestedAt) => firstRequests.note(key, requestedAt),
       clear: (key) => firstRequests.clear(key),
       at: (key) => firstRequests.at(key),
     },
-    // The report goes back with the answer; the requester records it with
-    // its own consent and telemetry configuration (CAN-5627).
     observe: ({ trigger }) => {
       const report = generationReports.getStore();
       return createCodeGraphGenerationReporter(trigger, (settled) =>
@@ -721,16 +672,11 @@ export async function createDaemonCodeGraphModule(
 
   const preparing = new CodeGraphPreparingGenerations();
 
-  /**
-   * Every build of one worktree; resolves once each of its fingerprint and
-   * build hosts has exited, including one that answered and is still exiting.
-   */
   async function cancelWorktree(
     workspaceId: string,
     worktreeId: string,
   ): Promise<number> {
     const key = `${workspaceId}/${worktreeId}`;
-    // Generations still preparing, then the queue items for the rest.
     const unqueued = preparing.abort(workspaceId, worktreeId);
     const queued = builds
       .queueStatus()
@@ -749,7 +695,6 @@ export async function createDaemonCodeGraphModule(
     return unqueued + queued;
   }
 
-  // A workspace's bases, under the same preference poll as worktrees.
   const buildBases: typeof buildCodeGraphWorkspaceBases = async (scope) => {
     activeBuilds += 1;
     poll ??= setInterval(tick, PREFERENCE_POLL_MS);
@@ -774,7 +719,6 @@ export async function createDaemonCodeGraphModule(
       poll.unref();
     }
     try {
-      // Registered before anything else, so a cancel never misses it.
       const running = preparing.run(
         scope.workspaceId,
         scope.worktreeId,
@@ -785,7 +729,6 @@ export async function createDaemonCodeGraphModule(
           let report: WorkerCodeGraphGenerationReport | undefined;
           let response;
           try {
-            // The build host runs the Git the daemon selects as the build starts.
             await selectGit();
             response = await seedSignals.run(signal, () =>
               generationReports.run(
@@ -808,8 +751,6 @@ export async function createDaemonCodeGraphModule(
               report,
             );
           }
-          // The host's message stays here; its class and errno go on the
-          // generation report.
           if (!response.ok)
             throw withCodeGraphGenerationReport(
               response.message === UNAVAILABLE_MESSAGE
@@ -830,8 +771,6 @@ export async function createDaemonCodeGraphModule(
     }
   }
 
-  // Each read reports to the request that ran it, which returns the report
-  // with its answer; the requester records it (CAN-5691).
   const readReports = new AsyncLocalStorage<CodeGraphReadReportCollector>();
   const readHost: ReadService.CodeGraphReadServiceHost = {
     scheduler: {
@@ -860,8 +799,6 @@ export async function createDaemonCodeGraphModule(
     },
     resourcesDir: () => options.resourcesDir,
     now: () => new Date(),
-    // What was last published, read from disk: no build, no language
-    // preparation and no variant lock, as a seed reads (CAN-5621).
     workspaceBases: async ({ workspaceId }) => {
       const bases = await readCodeGraphWorkspaceBases(
         {
@@ -901,8 +838,6 @@ export async function createDaemonCodeGraphModule(
     createCodeGraphReadService(readHost),
   );
   const snapshotWorker = createCodeGraphSnapshotWorker(readHost);
-  // A repo-shadow pin drains this daemon's seed copies and reads the
-  // accepted bases through these (CAN-4738).
   const unregisterPinHooks = registerCodeGraphBasePinHooks({
     drainSeedCopies: drainCodeGraphBaseSeedCopies,
     readAccepted: readAcceptedCodeGraphBase,
@@ -913,11 +848,6 @@ export async function createDaemonCodeGraphModule(
     { kind: 'worktree' }
   >;
 
-  /**
-   * A summary repair (CAN-9905): rewrites a pending retained summary in the
-   * `maintenance` class and answers at once whether a repair now works on
-   * it; a refused or cooling-down request leaves none.
-   */
   async function repairWorktree(
     scope: WorktreeScope,
   ): Promise<WorkerCodeGraphBuildResult> {
@@ -938,12 +868,6 @@ export async function createDaemonCodeGraphModule(
     };
   }
 
-  /**
-   * A seed-only build (CAN-9905), as Electron main's eager seed was: the
-   * compatible published bases of every repository, else the `seedFrom`
-   * worktree's graph, installed as the first graph; nothing is built. Bases
-   * are immutable generations, read without a lock as the build's seeds are.
-   */
   async function seedWorktree(
     scope: WorktreeScope,
   ): Promise<WorkerCodeGraphBuildResult> {
@@ -1070,13 +994,6 @@ export async function createDaemonCodeGraphModule(
   });
   const statusStreams =
     createWorkerCodeGraphStatusStreamHandlers(buildStatuses);
-  /**
-   * Every read resolves its worktree first, so the synchronous ports find it;
-   * a worktree this daemon can't resolve is the reads' own not-found refusal.
-   * Records the system refused to read are the Files reads' codeless
-   * `snapshotUnavailable` failure, not `invalidState`, which callers read as
-   * a missing graph.
-   */
   async function scoped<Value>(
     scope: { workspaceId: string; worktreeId: string },
     read: () => Promise<CodeGraphReadWorkerOutcome<Value>>,
@@ -1098,8 +1015,6 @@ export async function createDaemonCodeGraphModule(
   }
   const readHandlers = createWorkerCodeGraphReadHandlers({
     status: (scope) => scoped(scope, () => readWorker.status(scope)),
-    // A workspace base has no worktree to resolve; the read service reads
-    // the workspace's published bases (CAN-5621).
     query: (params, signal) =>
       'kind' in params.scope
         ? readWorker.query(params, signal)

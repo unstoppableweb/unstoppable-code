@@ -59,11 +59,7 @@ export const CATALOG_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
     ...Object.keys(CORE_CATALOG_COLLECTION_RECEIPT_STREAM_DEFINITIONS),
     ...CORE_CATALOG_COLLECTION_SHARED_OPERATIONS,
     ...CORE_CATALOG_MCP_CURATED_OPERATIONS,
-    // CAN-9911: the MCP proxy port and the host channel main's listener
-    // answers on, only under the launching desktop peer's live lease.
     ...DAEMON_MCP_PROXY_OPERATIONS,
-    // MCP account ops act under the cloud-account credential: a peer
-    // whose lease lapsed is refused before any cloud call (CAN-9911).
     ...Object.keys(CORE_MCP_MANAGEMENT_QUERY_DEFINITIONS),
     ...Object.keys(CORE_MCP_MANAGEMENT_INSTRUCTION_DEFINITIONS),
     ...Object.keys(CORE_CATALOG_MCP_ACCOUNT_QUERY_DEFINITIONS),
@@ -75,17 +71,11 @@ export const CATALOG_ROUTE_REGISTRY: DaemonRouteRegistryDomain = {
     ...CORE_CATALOG_PLUGIN_WRITE_OPERATIONS,
     ...CORE_CATALOG_PLUGIN_SHARED_OPERATIONS,
     ...CORE_CATALOG_SKILL_SHARED_OPERATIONS,
-    // CAN-9911: the sole `<data>/chat-plugins` writer acts only for a
-    // desktop peer whose lease is live.
     ...Object.keys(CORE_CATALOG_CHAT_PLUGIN_DEFINITIONS),
-    // CAN-9911: the sole `<data>/skills` writer instructions and the
-    // skillHost peer callback channel act only under a live peer lease.
     ...Object.keys(CORE_CATALOG_SKILL_INSTRUCTION_DEFINITIONS),
     ...Object.keys(CORE_CATALOG_SKILL_STORE_WRITE_DEFINITIONS),
     ...Object.keys(CORE_CATALOG_SKILL_HOST_STREAM_DEFINITIONS),
     ...Object.keys(CORE_CATALOG_SKILL_HOST_INSTRUCTION_DEFINITIONS),
-    // CAN-9911: core.catalog.entry.unpublish acts under cloud custody and the
-    // sole `<data>/skills` writer, so it requires a live peer lease.
     'core.catalog.entry.unpublish',
   ],
 };

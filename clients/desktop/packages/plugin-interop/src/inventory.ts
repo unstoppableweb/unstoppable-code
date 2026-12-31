@@ -66,7 +66,6 @@ function hasOptionalStringArray(
   );
 }
 
-/** Validates the JSON form persisted by web tree materialization. */
 export function isPluginMemberInventory(
   value: unknown,
 ): value is PluginMemberInventory {
@@ -143,7 +142,6 @@ function resolvedManifestPaths(
   return resolved;
 }
 
-/** Shared root selection for file-map inventory and on-disk discovery. */
 export function selectPluginSkillDirectories(
   root: string,
   children: readonly string[],
@@ -161,9 +159,6 @@ function scanSkills(
   const results: PluginSkillMember[] = [];
   const visited = new Set<string>();
   for (const root of resolvedManifestPaths(manifest?.skills, 'skills')) {
-    // A manifest may name a skill itself or a directory containing skills.
-    // A skill's supporting files remain inside that skill, even when a support
-    // directory contains its own SKILL.md example.
     const directories = selectPluginSkillDirectories(
       root,
       directChildDirectories(files, root).map((name) =>
@@ -286,8 +281,6 @@ function flattenHooksConfig(
   return results;
 }
 
-// Claude Code reads a Mod's `modules` from hooks/hooks.json and also from
-// every hooks file path the manifest names; an inline hooks object adds none.
 function modHookFileRecords(
   files: ReadonlyMap<string, string | Uint8Array>,
   configured: string | string[] | Record<string, unknown> | undefined,
@@ -344,7 +337,6 @@ function mcpServerRecords(
   return isRecord(config.mcpServers) ? config.mcpServers : config;
 }
 
-/** One MCP server definition as an inventory member; null when it has neither. */
 export function pluginMcpServerMember(
   name: string,
   definition: unknown,
@@ -398,8 +390,6 @@ function extractLspServers(
     }
     const args = readStringArray(definition.args);
     const extensionToLanguage = definition.extensionToLanguage;
-    // A Set keeps the first occurrence order and stays linear for a
-    // publisher-supplied map with many distinct languages.
     const unique = new Set<string>();
     if (isRecord(extensionToLanguage)) {
       for (const language of Object.values(extensionToLanguage)) {
@@ -444,7 +434,6 @@ export function buildPluginMemberInventory(
   };
 }
 
-/** Root app configs are projected even without a manifest apps declaration. */
 export function pluginAppConfigPaths(
   files: ReadonlyMap<string, PluginFileContent>,
 ): string[] {

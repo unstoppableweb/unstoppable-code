@@ -7,7 +7,6 @@ import {
 import { sendToAllWindows } from '../lib/window-send';
 import { takeHydratedRetry } from './daemon-chat-sessions-route';
 
-/** One chat's retry banner state, as main's retry service pushed it. */
 export interface ChatRetryBannerEvent {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -15,15 +14,6 @@ export interface ChatRetryBannerEvent {
   readonly data: TransientRetryStateEventData;
 }
 
-/**
- * CAN-9908: under the daemon route the daemon's scheduler owns daemon turns'
- * retries and commits each state to the chat runtime
- * (`runtime.transientRetry`). Main's legacy chat push rebuilds the
- * renderer's `chatEvent` retry banner from those batches: a changed live
- * state goes out as is, and a chat whose shown state is gone goes out
- * inactive, which clears its banner. Only shown chats are remembered.
- * Absent `send`, each banner goes to every window's `chatEvent` channel.
- */
 export function createChatRetryBannerRelay(
   send: (event: ChatRetryBannerEvent) => void = (event): void =>
     sendToAllWindows(IPC_CHANNELS.chatEvent, event),
@@ -32,7 +22,6 @@ export function createChatRetryBannerRelay(
   return (event): void => {
     for (const change of event.changes) {
       if (change.type === 'tab.removed') {
-        // A removed tab shows no banner; forget it.
         const key = JSON.stringify([
           event.projectId,
           event.worktreeId,

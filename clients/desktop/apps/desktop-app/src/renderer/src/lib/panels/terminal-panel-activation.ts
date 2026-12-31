@@ -1,11 +1,3 @@
-/**
- * Terminal-panel activation bridge.
- *
- * Terminal panels mirror Browser panels: each bound panel owns exactly one
- * terminal session (`instance.terminalId`). A single unbound `terminal:`
- * placeholder is still accepted for legacy/default layouts and is replaced
- * in place when the first session starts.
- */
 import {
   findPanelByInstanceKey,
   getAuxPanelLayoutOwnerKey,
@@ -33,7 +25,6 @@ export interface TerminalPanelActivationOptions {
   readonly terminalId?: string;
   readonly title?: string;
   readonly focus?: boolean;
-  /** Explicit launch/reveal gesture that may request the terminal caret. */
   readonly focusOwnerDocument?: Document;
 }
 
@@ -94,7 +85,6 @@ function findTerminalPanelInGroup(
   return panel ? { layoutKey, groupId, panelId: panel.panelId } : null;
 }
 
-/** Resolve the exact layout/group hosting a terminal surface by panel id. */
 export function findTerminalPanelSource(
   worktreeKey: string,
   panelId: string,
@@ -111,11 +101,6 @@ export function findTerminalPanelSource(
   return null;
 }
 
-/**
- * Resolve a tab descriptor by panel id inside one group. `panelId` falls back
- * to the group's active panel, which is what a group-level reveal gesture
- * (expanding a collapsed bar) actually exposes.
- */
 function findGroupTab(
   layoutKey: string,
   groupId: string,
@@ -129,14 +114,12 @@ function findGroupTab(
   return group.tabs?.find((candidate) => candidate.panelId === targetPanelId);
 }
 
-/** The terminal session id bound to a tab, if it is a bound terminal tab. */
 function terminalBindingOf(
   tab: PanelTabDescriptor | undefined,
 ): string | undefined {
   return tab?.kind === 'terminal' ? tab.instance?.terminalId : undefined;
 }
 
-/** Every terminal session id a worktree's panels bind, in any of its layouts. */
 export function getTerminalPanelBindings(worktreeKey: string): string[] {
   const bound: string[] = [];
   const layouts = usePanelLayoutStore.getState().layouts;
@@ -152,17 +135,6 @@ export function getTerminalPanelBindings(worktreeKey: string): string[] {
   return bound;
 }
 
-/**
- * Translate an explicit panel-tab selection/reveal into a one-shot terminal
- * caret request. Passive store changes (workspace restore, maximize, layout
- * hydration) deliberately never call this helper (CAN-2309).
- *
- * `ownerDocument` must be the document of the window whose chrome produced the
- * gesture, not the renderer-global `document`: a request recorded against the
- * wrong document is never consumed by the pane that is actually mounted there.
- * Main-window chrome passes `document`; `AuxPanelWindow` passes its
- * `childWindow.document`.
- */
 export function requestSelectedTerminalPanelFocus(
   layoutKey: string,
   groupId: string,
@@ -175,13 +147,6 @@ export function requestSelectedTerminalPanelFocus(
   if (terminalId) requestTerminalFocus(terminalId, ownerDocument);
 }
 
-/**
- * The terminal session currently bound to a panel, if any.
- *
- * Read live from the store rather than from a captured prop: a restored
- * session can bind a placeholder panel part-way through an async spawn, and a
- * stale read there spawns a duplicate PTY beside the one that just appeared.
- */
 export function getTerminalPanelBinding(
   worktreeKey: string,
   panelId: string,
@@ -193,28 +158,6 @@ export function getTerminalPanelBinding(
   );
 }
 
-/**
- * An explicit user reveal gesture — expanding a collapsed group, or selecting
- * a tab — on an UNBOUND terminal placeholder is itself the request for a
- * terminal: the second click on "Start terminal" carried no information.
- *
- * Gesture-only by design. Passive expands — `expandStaleCollapsesInWork`'s
- * repair after a topology edit, workspace restore, layout hydration —
- * deliberately never call this, so they can neither spawn a PTY nor take the
- * caret (CAN-2309). Bound panels are ignored for the same reason, which also
- * leaves an exited session's scrollback and Restart affordance intact.
- *
- * The spawn itself stays component-local: this only records a coalesced
- * `ensure` request that the mounted `TerminalPanelSurface` claims, because
- * only the mounted pane can measure spawn dimensions.
- *
- * The request carries the resolved `panelId`, so only the surface for the
- * panel the user actually revealed can claim it. Worktree+layout scoping
- * alone was not enough: a second, already-bound terminal panel in the same
- * layout is also an active claimant, and it would satisfy the request by
- * re-focusing itself — leaving the revealed tab unbound and the caret on an
- * unrelated terminal, non-deterministically by mount order.
- */
 export function requestRevealedTerminalPanelSpawn(
   projectId: string,
   worktreeId: string,
@@ -245,11 +188,6 @@ function validSourceLayoutKey(
     : null;
 }
 
-/**
- * Ensure a terminal panel is present. When `terminalId` is supplied, the
- * exact session is bound; otherwise the existing/unbound terminal panel is
- * merely revealed so its mounted surface can satisfy a shortcut spawn.
- */
 export function ensureTerminalPanelVisible(
   worktreeKey: string,
   source?: TerminalPanelActivationSource | null,
@@ -290,8 +228,6 @@ export function ensureTerminalPanelVisible(
       return finalizeLocation(existing);
     }
 
-    // Migrate the default/legacy placeholder in place. This keeps its group
-    // geometry, collapsed edge, panel id, and saved-layout position.
     const placeholder = findPanelByInstanceKey(worktreeKey, 'terminal:');
     if (placeholder) {
       const replaced = store.replaceTab(
@@ -337,9 +273,6 @@ export function ensureTerminalPanelVisible(
     minimalTargetGroupId = ensureMinimalDestination(worktreeKey, 'terminal');
   }
 
-  // A user may close the final Bottom Drawer tab, which removes its leaf.
-  // Reasserting the fixed Minimal topology recreates an unbound Terminal
-  // placeholder; reuse (or bind) it instead of attempting to add a duplicate.
   if (minimalTargetGroupId !== null) {
     const placeholder = findPanelByInstanceKey(worktreeKey, 'terminal:');
     if (placeholder) {

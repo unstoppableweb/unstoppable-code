@@ -25,14 +25,6 @@ import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-hos
 import { getDaemonOwnerSession } from '../canopy-runtime/electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
-/**
- * Electron main's daemon route for `terminal:list-profiles` (CAN-9905).
- *
- * core-daemon serves `worker.terminal.profile.list` on macOS, Linux, and
- * Windows (`win32: true`) independently of PTY hosting. This route sends the
- * query on main's shared session and fails closed with `unavailable` or
- * `capability_unavailable` with zero in-process fallback.
- */
 export const DAEMON_TERMINAL_PROFILE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {

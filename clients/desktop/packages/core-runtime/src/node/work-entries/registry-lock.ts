@@ -4,14 +4,6 @@ import { performance } from 'node:perf_hooks';
 import { basename, dirname, join } from 'node:path';
 import { workEntryProjectDeletedError } from './registry';
 
-/*
- * The Work Entry registry's cross-process lock (CAN-9912 L6 W5 P0). Every
- * transaction in an existing workspace with the lock port holds the
- * lockfile `.work-entries.json.lock` beside the registry, so Electron main
- * and core-daemon never both write work-entries.json unlocked. Only the
- * creating host can supply a missing directory, and only on its first install.
- */
-
 const LOCK_TIMEOUT_MS = 30_000;
 const RETRY_MS = 15;
 
@@ -52,19 +44,13 @@ function isProcessAlive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    // Signal 0 probes existence on Windows too. Access denied or an unknown
-    // result cannot prove that the owner exited.
     return errorCode(error) !== 'ESRCH';
   }
 }
 
-// Windows reports a delete-pending or briefly shared file (an unlink in
-// flight, antivirus) as one of these; they clear on their own.
 const TRANSIENT = new Set(['EPERM', 'EBUSY', 'EACCES']);
-// Volumes without hard links (exFAT, some network shares).
 const NO_LINK = new Set(['EPERM', 'ENOTSUP', 'ENOSYS', 'EXDEV']);
 
-/** The file's text, null when absent, undefined while transiently busy. */
 async function readOrNull(path: string): Promise<string | null | undefined> {
   try {
     return await readFile(path, 'utf8');
@@ -91,15 +77,12 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-// Locks of this process whose release kept failing: provably not held, so
-// the next taker here removes them instead of waiting on a live owner.
 const unreleased = new Map<string, string>();
 
 function releaser(lockPath: string, payload: string): Release {
   return async () => {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        // A busy read (undefined) proves nothing about the owner: retry it.
         const observed = await readOrNull(lockPath);
         if (observed !== undefined) {
           if (observed === payload) await unlink(lockPath);
@@ -110,7 +93,6 @@ function releaser(lockPath: string, payload: string): Release {
         if (code === 'ENOENT') return;
         if (!code || !TRANSIENT.has(code)) throw error;
       }
-      // The transaction already committed: never report it as failed.
       if (attempt >= 10) return void unreleased.set(lockPath, payload);
       await sleep(RETRY_MS * (attempt + 1));
     }
@@ -121,10 +103,6 @@ export function workEntryRegistryLockPath(registryPath: string): string {
   return join(dirname(registryPath), `.${basename(registryPath)}.lock`);
 }
 
-/**
- * Whether a directory child is the lock, its reclaim lock or a staged owner
- * record, which a workspace purge must keep until the index removal commits.
- */
 export function isWorkEntryRegistryLockEntry(
   registryPath: string,
   child: string,
@@ -138,11 +116,6 @@ export function isWorkEntryRegistryLockEntry(
 
 type Release = () => Promise<void>;
 
-/**
- * Link a complete owner record into place exclusively, including on Windows
- * (NTFS). No waiter can mistake a paused writer's empty file for a dead lock.
- * A missing parent means the workspace has gone. Never create it here.
- */
 async function acquire(
   lockPath: string,
   deadline: number,
@@ -176,12 +149,8 @@ async function acquire(
         return release;
       } catch (error) {
         if (signal?.aborted) throw new Error('App is closing');
-        // The folder existed when we staged the owner. If it disappeared
-        // while waiting, never treat this transaction as a first install.
         const code = errorCode(error) ?? '';
         if (NO_LINK.has(code)) {
-          // An exclusive create still never displaces a holder; a waiter
-          // that reads it half-written cannot parse it, so never reclaims it.
           try {
             await writeFile(lockPath, payload, { flag: 'wx', mode: 0o600 });
             const release = releaser(lockPath, payload);
@@ -211,8 +180,6 @@ async function acquire(
       }
       const owner = observed === undefined ? null : parseOwner(observed);
       if (depth < 2 && owner && !isProcessAlive(owner.pid)) {
-        // Serialize the compare/unlink, including recovery of a crashed
-        // reclaimer. Never evict a live reclaimer based on elapsed time.
         const release = await acquire(
           `${lockPath}.reclaim`,
           deadline,
@@ -265,13 +232,6 @@ export async function withWorkEntryRegistryLock<T>(
   }
 }
 
-/**
- * Only the creating host may make a missing folder, and only on an actual
- * install. Reacquire before that first write and refuse if a competing
- * creator already installed a registry while the folder was absent; that
- * transaction then stays refused, so its rollback never removes the peer's
- * registry.
- */
 export function workEntryRegistryLockPort(
   registryPath: (workspaceId: string) => string,
   missingFolder: 'install' | 'refuse',

@@ -104,7 +104,6 @@ export const REPEAT_TASK_RELATIVE_DATE_WORDS: ReadonlySet<string> = new Set([
   'tonight',
 ]);
 
-// Constructed so the renderer's TS target accepts the `u` flag (TS1501).
 const TOKEN_SEPARATOR = new RegExp('[^\\p{L}\\p{N}]+', 'u');
 const CONTAINS_DIGIT = new RegExp('\\p{N}', 'u');
 
@@ -154,10 +153,6 @@ export function signatureSimilarity(
 
   const unionSize = tokensA.size + tokensB.size - intersectionSize;
   return intersectionSize / unionSize;
-}
-
-export function taskSimilarity(a: string, b: string): number {
-  return signatureSimilarity(taskSignature(a), taskSignature(b));
 }
 
 export function isSimilarSignature(

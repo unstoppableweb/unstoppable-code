@@ -1,17 +1,3 @@
-/**
- * Installs a fake owner's computer behind the viewer's `live-share:viewer`
- * channel in Electron main (CAN-10565 captures and golden): one share from
- * "Aaron", connected, serving `layout`, with a chat, a few files and an HTML
- * report. `sendLayout(layout)` sends a layout frame; `follows` records what
- * the viewer said about following. `media` maps a relative path to base64
- * bytes the view's media URL serves in ranges, as the real media source
- * does over the owner's range reads. `row` adds fields to the share's
- * "Shared with you" row, such as `unread` (CAN-10740), or `kind`, `title` and
- * `entryName` for a Cowork entry's share (CAN-10742). `roots` replaces the
- * share's one content root. `sendRow(fields)` pushes the row with `row` and
- * then `fields` on top, so a push that clears a `row` field must say so, as
- * in `sendRow({ unread: false })`.
- */
 export async function installFakeViewerHost(electronApp, options = {}) {
   await electronApp.evaluate(
     ({ BrowserWindow, ipcMain, protocol }, options) => {
@@ -95,7 +81,6 @@ export async function installFakeViewerHost(electronApp, options = {}) {
       }
       globalThis.__canopyLiveShareTest = {
         state,
-        // The share's row as main's viewer service pushes it, with `fields`.
         sendRow: (fields) =>
           send({
             type: 'sharedWithMe',

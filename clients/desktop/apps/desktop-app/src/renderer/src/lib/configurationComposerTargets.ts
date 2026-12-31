@@ -1,7 +1,6 @@
 import { type HomeDiscoveryTarget } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 
-/** Discovery identity only. Host paths are resolved by the existing Home APIs. */
 export type ConfigurationComposerContext =
   | { kind: 'workspace'; workspaceId: string; target: HomeDiscoveryTarget }
   | { kind: 'advisor' }
@@ -40,8 +39,6 @@ export function resolveAutomationComposerContext(args: {
   if (args.actionType === 'app_advisor_prompt') return { kind: 'advisor' };
   if (args.actionType === 'worktree_session_prompt') {
     const target = args.sessionTarget;
-    // App Advisor chats share the advisor's discovery context whichever Work
-    // Entry they live in.
     if (target !== undefined && isBotProjectId(target.workspaceId)) {
       return { kind: 'advisor' };
     }

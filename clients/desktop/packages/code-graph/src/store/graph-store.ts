@@ -4,6 +4,7 @@ import type {
   CodeGraphCommunityRecord,
   CodeGraphConfidenceTier,
   CodeGraphEdgeKind,
+  CodeGraphEdgeLink,
   CodeGraphEdgeRecord,
   CodeGraphFileFacts,
   CodeGraphFileRecord,
@@ -136,18 +137,11 @@ export function fileFromRow(value: unknown): CodeGraphFileRecord {
   };
 }
 
-// Write-side column lists: `repository_id` here is the hashed repository row id
-// (`repositoryRowId(repoId)`), which is what the tables physically store.
 const SYMBOL_COLUMNS =
   'id, repository_id, file_id, kind, name, qualified_name, parent_symbol_id, line_start, line_end, byte_start, byte_end, signature, exported, is_test, extra_json';
 const EDGE_COLUMNS =
   'id, repository_id, kind, source_symbol_id, target_symbol_id, source_file_id, target_ref, line, confidence_tier, confidence_score, resolver_id, evidence_json';
 
-// Read-side selects join through `repositories` so the mapped record's
-// `repositoryId` carries the RAW repo id (`repositories.repo_id`), not the
-// hashed row id. This lets a read record round-trip back into `insertEdges`
-// (which re-hashes `edge.repositoryId`) without double-hashing into a phantom
-// repository row.
 const SYMBOL_SELECT = `SELECT s.id, r.repo_id AS repository_id, s.file_id, s.kind, s.name, s.qualified_name, s.parent_symbol_id, s.line_start, s.line_end, s.byte_start, s.byte_end, s.signature, s.exported, s.is_test, s.extra_json
    FROM symbols s JOIN repositories r ON r.id = s.repository_id`;
 const EDGE_SELECT = `SELECT e.id, r.repo_id AS repository_id, e.kind, e.source_symbol_id, e.target_symbol_id, e.source_file_id, e.target_ref, e.line, e.confidence_tier, e.confidence_score, e.resolver_id, e.evidence_json
@@ -155,10 +149,6 @@ const EDGE_SELECT = `SELECT e.id, r.repo_id AS repository_id, e.kind, e.source_s
 const FILE_SELECT = `SELECT f.id, r.repo_id AS repository_id, f.relative_path, f.absolute_path, f.language, f.content_hash, f.size_bytes, f.mtime_ns, f.line_count, f.grammar_id, f.grammar_abi, f.parse_status, f.has_errors, f.updated_at
    FROM files f JOIN repositories r ON r.id = f.repository_id`;
 
-// The page queries keep the cursor out of an `OR` so the
-// (repository_id, relative_path) and (repository_id, qualified_name) unique
-// indexes seek to it; `? IS NULL OR col > ?` makes every page rescan from the
-// repository's first row.
 const FILES_PAGE_FIRST_SQL = `${FILE_SELECT} WHERE f.repository_id = ?
    ORDER BY f.relative_path LIMIT ?`;
 export const FILES_PAGE_AFTER_SQL = `${FILE_SELECT} WHERE f.repository_id = ? AND f.relative_path > ?
@@ -170,8 +160,6 @@ const SYMBOLS_PAGE_FIRST_SQL = `${SYMBOLS_PAGE_SELECT} WHERE s.repository_id = ?
 export const SYMBOLS_PAGE_AFTER_SQL = `${SYMBOLS_PAGE_SELECT} WHERE s.repository_id = ? AND s.qualified_name > ?
    ORDER BY s.qualified_name LIMIT ?`;
 
-// Row shape returned by `CodeGraphStore.listSymbols` — see that method's
-// comment for why this is a narrower projection than `CodeGraphSymbolRecord`.
 export interface CodeGraphSymbolSummary {
   qualifiedName: string;
   kind: CodeGraphSymbolKind;
@@ -193,17 +181,11 @@ function symbolSummaryFromRow(value: unknown): CodeGraphSymbolSummary {
   };
 }
 
-// --- Derived analyses (Phase 6): communities + flows ------------------------
-// Write-side column lists mirror SYMBOL_COLUMNS/EDGE_COLUMNS above:
-// `repository_id` is the hashed row id, physically stored.
 const COMMUNITY_COLUMNS =
   'id, repository_id, label, cohesion, size, fingerprint, extra_json';
 const FLOW_COLUMNS =
   'id, repository_id, entry_symbol_id, name, criticality, symbol_count, file_spread, max_depth, extra_json';
 
-// Read-side selects join through `repositories`, same as SYMBOL_SELECT/
-// EDGE_SELECT/FILE_SELECT above, so the mapped record's `repositoryId`
-// carries the RAW repo id.
 const COMMUNITY_SELECT = `SELECT c.id, r.repo_id AS repository_id, c.label, c.cohesion, c.size, c.fingerprint, c.extra_json
    FROM communities c JOIN repositories r ON r.id = c.repository_id`;
 const FLOW_SELECT = `SELECT f.id, r.repo_id AS repository_id, f.entry_symbol_id, f.name, f.criticality, f.symbol_count, f.file_spread, f.max_depth, f.extra_json
@@ -237,19 +219,10 @@ function flowFromRow(value: unknown): CodeGraphFlowRecord {
   };
 }
 
-// Clamps a caller-supplied list limit into a sane, always-positive, bounded
-// range -- mirrors getImpactRadius's own `Math.max(1, Math.min(...))` clamp
-// so a careless 0/negative/huge value from a caller can't produce an
-// unbounded or nonsensical query.
 function boundedListLimit(limit: number): number {
   return Math.max(1, Math.min(limit, 1000));
 }
 
-// Read shape for `CodeGraphStore.listTopDegreeSymbols` — total in+out edge
-// degree computed directly from the `edges` table (no dedicated "degree"
-// column/table — see that method's own comment). Narrower than a full
-// symbol record for the same reason `CodeGraphSymbolSummary` is: callers
-// only need enough to identify and display the hub, not its full row.
 export interface CodeGraphSymbolDegreeSummary {
   qualifiedName: string;
   kind: CodeGraphSymbolKind;
@@ -257,26 +230,12 @@ export interface CodeGraphSymbolDegreeSummary {
   degree: number;
 }
 
-// Read shape for `CodeGraphStore.getDerivedStats` — status-surface-facing
-// counts only. These tables carry no computed-at column, so `derivedAt`
-// lives one level up as a `graph_metadata` value the derived-analysis
-// orchestrator writes (Phase 6 Task 6; see `engine.ts`'s `getStatus()`),
-// mirroring how `last_build_at` is already stored -- it is intentionally not
-// part of this per-table-count shape.
 export interface CodeGraphDerivedStats {
   communityCount: number;
   flowCount: number;
-  /**
-   * Set only by `CodeGraphQueryService.getDerivedStats`, and only when these
-   * rows were computed for an earlier build than the latest published one
-   * (see `codeGraphDerivedState`).
-   */
   stale?: true;
 }
 
-// Only this finite set of parameterized hot-path statements is retained. No
-// query results or caller-supplied SQL are cached; statements share the store's
-// database lifetime and always see current transaction state.
 const HOT_STATEMENTS = {
   fileById: `${FILE_SELECT} WHERE f.id = ?`,
   symbolByQualifiedName: `${SYMBOL_SELECT} WHERE s.qualified_name = ? AND s.repository_id = ?`,
@@ -301,8 +260,6 @@ export class CodeGraphStore {
     CodeGraphStatement
   >();
 
-  // While true, fact writers skip per-file symbol FTS maintenance; see
-  // `beginBulkSymbolFts`.
   private bulkSymbolFts = false;
 
   private prepareHot(key: keyof typeof HOT_STATEMENTS): CodeGraphStatement {
@@ -315,21 +272,11 @@ export class CodeGraphStore {
 
   public constructor(
     private readonly db: CodeGraphDatabase,
-    // The engine measures only index work, within the existing fact transaction.
-    // Standalone writers execute the same operations without timing instrumentation.
     private readonly measureSymbolFts: (work: () => void) => void = (
       work,
     ): void => work(),
   ) {}
 
-  /**
-   * Defers symbol FTS maintenance for a large batch of fact writes. The
-   * mapping marker is removed inside the caller's transaction, so the
-   * engine's post-writer repair (`isSymbolFtsMappingTrusted`) rebuilds both
-   * indexes and their rowid map once from the final facts instead of once per
-   * file. A rollback restores the marker with the old indexes. Callers must
-   * end the batch with `endBulkSymbolFts` and then rebuild.
-   */
   public beginBulkSymbolFts(): void {
     if (this.bulkSymbolFts) return;
     invalidateSymbolFtsMapping(this.db);
@@ -359,11 +306,6 @@ export class CodeGraphStore {
       );
   }
 
-  /**
-   * Reconciles the database's repository membership and metadata atomically.
-   * Removing a repository also removes every core, FTS, and derived row that
-   * belongs to it, so a descriptor removal or re-id cannot leave stale facts.
-   */
   public reconcileRepositories(
     repositories: readonly {
       repoId: string;
@@ -473,15 +415,6 @@ export class CodeGraphStore {
       });
   }
 
-  // Full per-file rows for a repository, ordered by relative_path — unlike
-  // `listFileIndex` (a stat-fastpath-only projection) this returns every
-  // column `CodeGraphFileRecord` carries. Added for snapshot export
-  // (`node/code-graph/snapshot/export.ts`), which needs `language`/`grammarId`/
-  // `grammarAbi`/`parseStatus`/`hasErrors`/`lineCount` alongside the stat
-  // fields `listFileIndex` already exposes. This method still returns `id`
-  // and `absolutePath` like every other full-record read below — it is the
-  // EXPORT module's job to drop `absolutePath` (never portable) before
-  // writing a snapshot, not this store method's.
   public listFiles(repoId: string): CodeGraphFileRecord[] {
     return this.db
       .prepare(
@@ -525,8 +458,6 @@ export class CodeGraphStore {
       new SqliteResolutionDependencyWriter(this.db).invalidateMetadata(
         facts.file.repositoryId,
       );
-      // Capture and remove mapped old rowids before replacing file/symbol facts.
-      // A bulk build defers both index updates to one rebuild at its end.
       if (!this.bulkSymbolFts)
         this.measureSymbolFts(() =>
           deleteSymbolFtsForFiles(this.db, [facts.file.id]),
@@ -571,11 +502,6 @@ export class CodeGraphStore {
       .map(edgeFromRow);
   }
 
-  /**
-   * Inserts symbols of files already stored, as `replaceFileFacts` inserts
-   * its file's symbols. The streamed snapshot import writes symbols in
-   * batches this way and rebuilds the full-text index once at the end.
-   */
   public insertSymbols(symbols: readonly CodeGraphSymbolRecord[]): void {
     withImmediateTransaction(this.db, () => {
       for (const symbol of symbols) {
@@ -673,7 +599,6 @@ export class CodeGraphStore {
           continue;
         }
         const fileId = requireString(requireRow(found), 'id');
-        // Mapping rows retain old ids while the facts are removed below.
         if (!this.bulkSymbolFts)
           this.measureSymbolFts(() =>
             deleteSymbolFtsForFiles(this.db, [fileId]),
@@ -685,9 +610,6 @@ export class CodeGraphStore {
     });
   }
 
-  /** Discard derived bindings before resolving changed repository facts again.
-   * Raw refs and extraction evidence survive; existing targets can be stale too.
-   */
   public resetResolutions(): void {
     this.db.exec(`DELETE FROM edges WHERE resolver_id = 'test-linker';
       UPDATE edges SET target_symbol_id = NULL, confidence_tier = 'EXTRACTED',
@@ -714,19 +636,6 @@ export class CodeGraphStore {
     return this.countQuery('SELECT COUNT(*) AS n FROM edges');
   }
 
-  // Kinds counted here are exactly the "resolvable fact" edge kinds — see
-  // each phase's kind-exhaustive sweep (structural kinds like
-  // DECLARES_MCP_TOOL/CONFIGURES/RATIONALE_FOR are always bound at
-  // extraction time and are deliberately excluded).
-  // USES_PIPELINE_ACTION deserves a specific note as of Phase 6:
-  // resolve/workflow-action-resolver.ts now binds LOCAL `uses: ./path` refs
-  // to a real action.yml/action.yaml file symbol, so those no longer count
-  // here once resolved — but EXTERNAL refs (`owner/repo@ref`,
-  // `docker://...`) never bind (there is no local symbol they could ever
-  // resolve to), so a repo with GitHub Actions workflows keeps a PERMANENT
-  // FLOOR on this count contributed by external refs alone, even once every
-  // local ref resolves. See docs/code-graph.md's "Unresolved edges are kept,
-  // never dropped" for the full write-up.
   public countUnresolvedEdges(): number {
     return this.countQuery(
       `SELECT COUNT(*) AS n FROM edges WHERE target_symbol_id IS NULL AND kind IN ('CALLS','IMPORTS_FROM','REFERENCES','DOCUMENTS','IPC_HANDLES','IPC_INVOKES','USES_PIPELINE_ACTION')`,
@@ -761,15 +670,6 @@ export class CodeGraphStore {
     return row === undefined ? null : symbolFromRow(row);
   }
 
-  // Every symbol matching an exact (kind, name) pair within one repository.
-  // Added for resolve/ipc-resolver.ts: an `ipc_channel` symbol's `name` is
-  // always the bare channel key and its `kind` is always `ipc_channel` (see
-  // extract/canopy-patterns.ts's `extractChannelDeclarations`), so binding an
-  // `ipc:<key>` edge target means finding every `ipc_channel` symbol named
-  // `<key>` in the same repo -- zero, one, or (ambiguously) more than one.
-  // Unlike `getSymbolByQualifiedName` (assumes at most one match, since
-  // qualified names are unique per repo), this returns every match so the
-  // caller can decide what "more than one" means.
   public listSymbolsByKindAndName(
     kind: CodeGraphSymbolKind,
     name: string,
@@ -783,13 +683,6 @@ export class CodeGraphStore {
       .map(symbolFromRow);
   }
 
-  // Full symbol records for a repo's ENTIRE built graph -- unlike
-  // `listSymbols` (a narrow qualifiedName/kind/signature/filePath projection
-  // built for the before-graph diff), this returns every column
-  // `CodeGraphSymbolRecord` carries. Added for the derived-analysis
-  // orchestrator (`analysis/derived.ts`), which feeds `detectCommunities`/
-  // `traceFlows` -- both pure modules that need `.id`/`.fileId`/`.kind`/
-  // `.qualifiedName`, not just the display-oriented summary shape.
   public listSymbolsForRepo(repoId: string): CodeGraphSymbolRecord[] {
     return this.db
       .prepare(`${SYMBOL_SELECT} WHERE s.repository_id = ? ORDER BY s.id`)
@@ -801,13 +694,6 @@ export class CodeGraphStore {
     return this.prepareHot('symbolsForFile').all(fileId).map(symbolFromRow);
   }
 
-  // Minimal cross-file projection: every symbol in a repo's ENTIRE built
-  // graph, joined through `files` for `filePath`. Unlike `listSymbolsForFile`
-  // (one file, full CodeGraphSymbolRecord) this is scoped to a whole repo and
-  // only carries the fields a caller needs to diff two graphs' symbol sets
-  // against each other by qualifiedName — today's only consumer is the
-  // before-graph builder (`impact/before-graph.ts`), which snapshots an
-  // entire ephemeral base-ref graph this way.
   public listSymbols(repoId: string): CodeGraphSymbolSummary[] {
     return this.db
       .prepare(
@@ -858,17 +744,37 @@ export class CodeGraphStore {
       params.push(repositoryRowId(filter.repoId));
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-    return this.db
+    const edges: CodeGraphEdgeRecord[] = [];
+    for (const row of this.db
       .prepare(`${EDGE_SELECT} ${where} ORDER BY e.id`)
-      .all(...params)
-      .map(edgeFromRow);
+      .iterate(...params)) {
+      edges.push(edgeFromRow(row));
+    }
+    return edges;
   }
 
-  /**
-   * At most `limit` of `listFiles`' rows, in its order, after
-   * `afterRelativePath` (`null` starts at the first file). The streamed
-   * snapshot export reads files in these pages instead of all at once.
-   */
+  public listEdgeLinks(repoId: string): CodeGraphEdgeLink[] {
+    const links: CodeGraphEdgeLink[] = [];
+    for (const value of this.db
+      .prepare(
+        `SELECT e.kind, e.source_symbol_id, e.target_symbol_id
+         FROM edges e WHERE e.repository_id = ? ORDER BY e.id`,
+      )
+      .iterate(repositoryRowId(repoId))) {
+      const row = requireRow(value);
+      links.push({
+        kind: narrowEnum(
+          requireString(row, 'kind'),
+          CODE_GRAPH_EDGE_KINDS,
+          'edge kind',
+        ),
+        sourceSymbolId: optionalString(row, 'source_symbol_id'),
+        targetSymbolId: optionalString(row, 'target_symbol_id'),
+      });
+    }
+    return links;
+  }
+
   public listFilesPage(
     repoId: string,
     afterRelativePath: string | null,
@@ -884,12 +790,6 @@ export class CodeGraphStore {
     return rows.map(fileFromRow);
   }
 
-  /**
-   * At most `limit` of `listSymbols`' rows, in its order, after
-   * `afterQualifiedName` (`null` starts at the first symbol). A qualified
-   * name is unique within a repository, so the pages never skip or repeat a
-   * row.
-   */
   public listSymbolsPage(
     repoId: string,
     afterQualifiedName: string | null,
@@ -905,7 +805,6 @@ export class CodeGraphStore {
     return rows.map(symbolSummaryFromRow);
   }
 
-  /** The distinct source file ids of a repository's edges. */
   public listEdgeSourceFileIds(repoId: string): string[] {
     return this.db
       .prepare(
@@ -915,10 +814,6 @@ export class CodeGraphStore {
       .map((value) => requireString(requireRow(value), 'source_file_id'));
   }
 
-  /**
-   * A repository's edges whose source is one of `sourceFileIds`, in
-   * `listEdges`' `ORDER BY e.id`.
-   */
   public listEdgesForSourceFiles(
     repoId: string,
     sourceFileIds: readonly string[],
@@ -936,10 +831,6 @@ export class CodeGraphStore {
       .map(edgeFromRow);
   }
 
-  /** Minimal test-call projection: reject production/self-test calls in SQLite
-   * before hydrating facts in JavaScript. Keep one row per CALLS edge, matching
-   * the linker's historical count and deterministic insert IDs.
-   */
   public listTestCallTargets(repoId: string): Array<{
     sourceFileId: string;
     targetSymbolId: string;
@@ -997,13 +888,6 @@ export class CodeGraphStore {
     );
   }
 
-  // Narrower than `updateEdgeResolution`: writes ONLY the evidence blob,
-  // leaving target_symbol_id / confidence_tier / confidence_score /
-  // resolver_id untouched. Used by resolvers that need to record ambiguity
-  // (e.g. "N candidates matched, none chosen") on an edge that is
-  // intentionally staying unresolved -- `updateEdgeResolution` always writes
-  // a resolution, which would be dishonest here (see
-  // resolve/ipc-resolver.ts's ambiguous-match branch).
   public updateEdgeEvidence(
     edgeId: string,
     evidence: Record<string, unknown>,
@@ -1028,28 +912,6 @@ export class CodeGraphStore {
     return row === undefined ? null : fileFromRow(row);
   }
 
-  // --- Derived analyses (communities + flows) -------------------------------
-  //
-  // This class only owns storage + CRUD for these tables. The pure
-  // computation modules (analysis/communities.ts, analysis/flows.ts) and the
-  // orchestrator that calls `replaceDerivedForRepo` during a build
-  // (analysis/derived.ts, invoked from `engine.ts`'s `buildOrUpdate`) live
-  // elsewhere. These four tables are intentionally excluded from the
-  // snapshot export/import contract -- see snapshot/export.ts's comment on
-  // `buildCodeGraphSnapshot`.
-
-  // Single-transaction delete-then-insert scoped to ONE repository per call
-  // (like `removeFiles`). The OUTER `repoId` argument is the sole source of
-  // truth for both the delete scope and every inserted row's
-  // `repository_id`; each record's own `repositoryId` field (present for
-  // read-side symmetry with every other *Record type) is intentionally NOT
-  // consulted here, the same way `replaceFileFacts` hashes
-  // `facts.file.repositoryId` once and applies it to every symbol row
-  // rather than trusting each symbol's own field. Deletes walk children
-  // (memberships, via a subquery over their owning community/flow ids)
-  // before parents (communities/flows themselves) -- reversing that order
-  // would leave the membership subquery with nothing left to match, since
-  // the parent rows would already be gone.
   public replaceDerivedForRepo(
     repoId: string,
     communities: readonly CodeGraphCommunityRecord[],
@@ -1132,11 +994,6 @@ export class CodeGraphStore {
     });
   }
 
-  // Repo-scoped list of communities, largest first (ties broken by id for
-  // determinism) -- mirrors `listFiles`'s repositories join so the returned
-  // `repositoryId` is the RAW repo id, not the hashed row id. `repoId`
-  // omitted lists across every repository this graph has built (community
-  // ids never collide cross-repo in practice -- see `getCommunityForSymbol`).
   public listCommunities(
     repoId?: string,
     limit = 100,
@@ -1157,14 +1014,6 @@ export class CodeGraphStore {
       .map(communityFromRow);
   }
 
-  // Every (communityId, symbolId) pair for a repo's CURRENT community
-  // partition -- read by the derived-analysis orchestrator
-  // (`analysis/derived.ts`) BEFORE `replaceDerivedForRepo` overwrites the
-  // tables, so `detectCommunities` can consult the prior run's memberships
-  // for stable-id retention (see that module's `previousMemberships` input
-  // and `STABLE_ID_MIN_JACCARD`). Ordered by community id then symbol id
-  // purely for determinism; the orchestrator does not depend on ordering
-  // beyond that. Empty on a repo's first-ever derived computation.
   public listCommunityMemberships(
     repoId: string,
   ): CodeGraphCommunityMembershipRecord[] {
@@ -1187,11 +1036,6 @@ export class CodeGraphStore {
       });
   }
 
-  // A symbol belongs to at most one community by construction (a later
-  // Phase 6 task's Louvain partition assigns each symbol exactly once), so
-  // `ORDER BY c.id LIMIT 1` is a determinism safety net rather than an
-  // expected-ambiguity handler -- unlike e.g. `getIpcChannel`'s genuinely
-  // ambiguous bare-key lookup.
   public getCommunityForSymbol(
     symbolId: string,
   ): CodeGraphCommunityRecord | null {
@@ -1209,8 +1053,6 @@ export class CodeGraphStore {
     return row === undefined ? null : communityFromRow(row);
   }
 
-  // Repo-scoped list of flows, most critical first (ties broken by id) --
-  // same repositories-join/optional-repoId shape as `listCommunities`.
   public listFlows(repoId?: string, limit = 100): CodeGraphFlowRecord[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
@@ -1228,10 +1070,6 @@ export class CodeGraphStore {
       .map(flowFromRow);
   }
 
-  // Every flow a symbol participates in (any depth), most critical first --
-  // a symbol CAN appear in multiple flows (unlike community membership,
-  // flow membership is not a partition), so this returns a list rather than
-  // `getCommunityForSymbol`'s single-or-null shape.
   public listFlowsForSymbol(
     symbolId: string,
     limit = 10,
@@ -1250,16 +1088,6 @@ export class CodeGraphStore {
       .map(flowFromRow);
   }
 
-  // Distinct CALLER symbols of `symbolId` whose community differs from
-  // `symbolId`'s own community -- the risk formula's community-spanning-call
-  // signal (a later Phase 6 task wires this into
-  // impact/change-impact.ts's risk formula). Both sides require a community
-  // assignment via INNER JOIN: a symbol with no community (derived data
-  // never computed, or an isolated symbol the partition never placed)
-  // honestly reports 0 rather than guessing. `COUNT(DISTINCT ...)` counts
-  // CALLER SYMBOLS, not call-edge instances -- two edges from the same
-  // cross-community caller (e.g. called on two different lines) count
-  // once, matching "N callers" phrasing.
   public countCrossCommunityCallers(symbolId: string): number {
     const row = this.db
       .prepare(
@@ -1273,23 +1101,6 @@ export class CodeGraphStore {
     return requireNumber(requireRow(row), 'n');
   }
 
-  // "Hubs": top symbols by total edge degree (in-degree + out-degree across
-  // EVERY edge kind, not just CALLS), computed directly from `edges` -- there
-  // is no dedicated degree column/table. A symbol's degree counts the edges
-  // whose source is the symbol plus the edges whose target is the symbol
-  // (a self-edge counts twice), both scoped to the SAME optional repository
-  // filter on the edge, so degrees are comparable across the whole result
-  // set; symbols with no counted edge are omitted. `repoId` omitted ranks
-  // hubs across every repository this graph has built (symbol ids are
-  // already repo-scoped hashes -- see ids.ts -- so they never collide across
-  // repos).
-  //
-  // Each degree is two index counts on the endpoint indexes, so no call
-  // materializes a temporary index over every edge endpoint; only the
-  // bounded top-N sort remains. `LIMIT -1` keeps SQLite from flattening the
-  // inner select, which would evaluate both counts once for the filter and
-  // again for the sort. Ties are ordered by qualified name, then symbol id
-  // (equal qualified names can only come from different repositories).
   public listTopDegreeSymbols(
     repoId?: string,
     limit = 20,
@@ -1336,19 +1147,6 @@ export class CodeGraphStore {
       });
   }
 
-  // Status-surface counts only -- `derivedAt` is a DB-level `graph_metadata`
-  // value the derived-analysis orchestrator writes (mirroring how
-  // `last_build_at` is stored), not a per-repo column here, so it is not part
-  // of this shape; see `engine.ts`'s `getStatus()`. `repoId` omitted
-  // aggregates across every repository this graph has built -- same
-  // optional-repoId convention as `listCommunities`/`listFlows` above, used
-  // by `CodeGraphEngine.getStatus()` to report a graph-wide total the same
-  // way `symbolCount`/`edgeCount` already do.
-  /**
-   * The graph-wide freshness markers derived-analysis staleness is read from
-   * (see `codeGraphDerivedState`): the last build, and the last derived
-   * analysis that still matches it.
-   */
   public getDerivedFreshness(): {
     lastBuildAt: number | null;
     derivedAt: number | null;

@@ -13,10 +13,6 @@ import {
 } from '@canopy/core-runtime/node/catalog/skill-suggestions/normalize';
 import type { SkillSuggestionPartition } from './partition';
 
-/**
- * One builder for live and backfilled turns (CAN-385), so both paths apply
- * the same noise filter and produce the same row for the same message.
- */
 export const MIN_CONTENT_TOKENS = 4;
 const MAX_CHAIN_SKILLS = 50;
 
@@ -24,7 +20,6 @@ export interface TurnFingerprintInput {
   projectId: string;
   worktreeId: string;
   chatId: string;
-  /** Transcript row id of the user message. */
   userMessageId: string;
   auditEntryId?: string;
   promptText: string;
@@ -33,18 +28,11 @@ export interface TurnFingerprintInput {
   status: string;
 }
 
-/**
- * The fingerprint for a turn, or `null` for noise: fewer than four content
- * tokens and no skill invoked ("continue", "yes", "fix it"). A turn that
- * invokes a skill is always kept, so skill chains are seen.
- */
 export function buildTurnFingerprint(
   input: TurnFingerprintInput,
   partition: SkillSuggestionPartition,
 ): TurnFingerprint | null {
-  // A sent drafting prompt is the suggestion itself, not a repeated task.
   if (isSkillSuggestionDraftPrompt(input.promptText)) return null;
-  // Tokens come from the redacted excerpt so no secret fragment is stored.
   const excerpt = prepareExcerpt(input.promptText);
   const tokens = normalizePromptTokens(excerpt);
   const invokesSkill = skillsInToolShape(input.tools).length > 0;
@@ -68,7 +56,6 @@ export function buildTurnFingerprint(
   };
 }
 
-/** Appends a turn's skills to its chat's ordered skill sequence. */
 export function extendChatChain(
   previous: ChatChainFingerprint | null,
   turn: TurnFingerprint,
@@ -87,10 +74,6 @@ export function extendChatChain(
   };
 }
 
-/**
- * Latest chain row per chat, loaded once from the store and kept current by
- * every append, so a live turn never re-reads the fingerprint file.
- */
 export class ChatChainCache {
   private chains: Map<string, ChatChainFingerprint> | null = null;
   private loading: Promise<Map<string, ChatChainFingerprint>> | null = null;
@@ -107,12 +90,10 @@ export class ChatChainCache {
         for (const row of rows) {
           if (row.kind === 'chat_chain') chains.set(row.chatId, row);
         }
-        // A read that started before a reset never repopulates the cache.
         if (generation === this.generation) this.chains = chains;
         return chains;
       },
       (error: unknown) => {
-        // A failed read is retried by the next turn, not cached.
         if (generation === this.generation) this.loading = null;
         throw error;
       },
@@ -121,7 +102,6 @@ export class ChatChainCache {
   }
 
   async get(chatId: string): Promise<ChatChainFingerprint | null> {
-    // A reset while waiting means the awaited map is stale; read again.
     for (;;) {
       const generation = this.generation;
       const chains = await this.load();

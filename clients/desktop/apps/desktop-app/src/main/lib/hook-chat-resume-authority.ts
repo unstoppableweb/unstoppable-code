@@ -4,7 +4,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
-import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { worktreeStorageKeyOfRow } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type { CanopyWorkspaceScope } from '@canopy/protocol/canopy-core';
 import {
   lessPermissiveApprovalMode,
@@ -12,42 +12,39 @@ import {
   resolveApprovalMode,
   surfaceForChat,
 } from './approval-mode-resolution';
-import { readWorkspaceApprovals } from './approvals-persistence';
+import { readWorkspaceApprovalsResult } from './approvals-persistence';
+import { readWorktreesAuthoritatively } from './hook-recovery';
 import { readWorkspaceApprovalsManifest } from './workspace-approvals-manifest';
-
-/*
- * A queued hook chat's saved file is not an authority (CAN-8204): a governed
- * agent can rewrite it while the app is closed. On resume its approval mode,
- * plugin selections and deferred-tools grant may only narrow what the hook
- * would get if it were prepared now, and its target must be the ledger's.
- */
 
 export const QUEUED_HOOK_CHAT_SCOPE_MISMATCH =
   "This queued hook chat's saved details do not match its record, so it was not run.";
 
 export interface ResumedHookChatAuthority {
+  planMode: boolean;
   approvalMode: ApprovalMode;
   pluginSelections: ChatTabPluginSelections | undefined;
   deferredToolsAllowed: boolean | undefined;
 }
 
-export function queuedHookChatScopeMatches(
+export async function queuedHookChatTarget(
   saved: { projectId: string; worktreeId: string; chatId: string },
   scope: CanopyWorkspaceScope,
-): boolean {
-  return (
-    saved.projectId === scope.workspaceId &&
-    worktreeIdForSavedReference(saved.projectId, saved.worktreeId) ===
-      scope.worktreeId &&
-    saved.chatId === scope.chatId
-  );
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  if (
+    saved.projectId !== scope.workspaceId ||
+    saved.chatId !== scope.chatId ||
+    !scope.worktreeId
+  )
+    return undefined;
+  const rows = await readWorktreesAuthoritatively(saved.projectId, signal);
+  const resolve = (reference: string): string =>
+    rows.find((row) => worktreeStorageKeyOfRow(row) === reference)?.uuid ??
+    reference;
+  const target = resolve(scope.worktreeId);
+  return resolve(saved.worktreeId) === target ? target : undefined;
 }
 
-/**
- * The mode `prepareHookChatLaunch` would resolve for this hook now, from the
- * same three reads. A second copy of prepare's reads, kept apart so neither
- * caller's lines change.
- */
 export async function deriveQueuedHookChatApprovalMode(
   projectId: string,
   hookMode: ApprovalMode | undefined,
@@ -56,12 +53,17 @@ export async function deriveQueuedHookChatApprovalMode(
   const [approvalPreferences, workspaceApprovals, manifestApprovals] =
     await Promise.all([
       readApprovalPreferencesForSurface(surface),
-      readWorkspaceApprovals(projectId),
+      readWorkspaceApprovalsResult(projectId),
       readWorkspaceApprovalsManifest(projectId),
     ]);
+  if (
+    workspaceApprovals.status === 'unreadable' ||
+    manifestApprovals.status === 'unreadable'
+  )
+    return 'ask';
   return resolveApprovalMode({
     hookMode,
-    workspaceDefault: workspaceApprovals.defaultMode,
+    workspaceDefault: workspaceApprovals.file.defaultMode,
     canopyJsonDefault: manifestApprovals.defaultMode,
     surface,
     defaults: approvalPreferences.defaults,
@@ -75,11 +77,6 @@ function kept<T>(saved: readonly T[], allowed: readonly T[] | undefined): T[] {
   return saved.filter((item) => allowedKeys.has(stableStringify(item)));
 }
 
-/**
- * The saved selections that today's selections also grant. Both sides go
- * through the same normalization first: the saved payload is normalized when
- * it is read, while today's prompt-referenced refs still carry their `kind`.
- */
 export function narrowPluginSelections(
   savedInput: ChatTabPluginSelections | undefined,
   todayInput: ChatTabPluginSelections | undefined,
@@ -113,8 +110,6 @@ export function narrowPluginSelections(
   };
 }
 
-// Sessions allow deferred tools unless the value is false, while delegation
-// grants allow them only when it is true, so unset sits between the two.
 function deferredToolsRank(value: boolean | undefined): number {
   return value === false ? 0 : value === undefined ? 1 : 2;
 }
@@ -128,6 +123,7 @@ export function narrowDeferredToolsAllowed(
 
 export function narrowResumedHookChat(
   saved: {
+    planMode: boolean;
     approvalMode?: ApprovalMode;
     pluginSelections?: ChatTabPluginSelections;
     deferredToolsAllowed?: boolean;
@@ -135,6 +131,7 @@ export function narrowResumedHookChat(
   today: ResumedHookChatAuthority,
 ): ResumedHookChatAuthority {
   return {
+    planMode: saved.planMode || today.planMode,
     approvalMode:
       saved.approvalMode === undefined
         ? today.approvalMode

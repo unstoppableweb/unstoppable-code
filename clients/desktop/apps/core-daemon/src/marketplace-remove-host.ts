@@ -25,16 +25,8 @@ import {
 import { CORE_CATALOG_PLUGIN_WRITE_CODES } from '@canopy/protocol/canopy-core';
 import type { ShareAdmissionGate } from './catalog-cache-writes';
 
-/*
- * CAN-9911 S4: `core.catalog.pluginMarketplace.remove`, and so main's
- * `core.catalog.source.delete`, through the bundled CLIs. The saved-selection
- * prune stays main's: the daemon's port records nothing, and main schedules
- * it after a routed reply whose row is gone (`marketplace: null`).
- */
-
 type Environment = Readonly<Record<string, string | undefined>>;
 type Provider = 'claude' | 'codex';
-/** The stored row fields a removal recomputes. */
 interface Row {
   readonly id: string;
   readonly installLocation: string;
@@ -56,7 +48,6 @@ async function text(stream?: NodeJS.ReadableStream): Promise<string> {
   return out;
 }
 
-/** Main's removeClaudeMarketplace and removeCodexMarketplace legs. */
 export function createMarketplaceProviderUnregister(options: {
   readonly launcher: ProviderLaunchPort;
   readonly codex: CodexAdminClient;
@@ -87,7 +78,6 @@ export function createMarketplaceProviderUnregister(options: {
       text(child.stderr),
       child.exited,
     ]);
-    // The service reads a Claude "not found" as already absent.
     return exit.code === 0
       ? { accepted: true }
       : {
@@ -101,7 +91,6 @@ export function createMarketplaceProviderUnregister(options: {
   };
 }
 
-/** The service ports a removal reads: Claude's registry, the copy index, facets. */
 export function marketplaceRemovalPorts(options: {
   readonly dataRoot: string;
   readonly environment: Environment;
@@ -125,7 +114,6 @@ export function marketplaceRemovalPorts(options: {
         return readJson(join(root, '.claude-plugin', 'marketplace.json'));
       },
       parseSource: parseInstallSource,
-      // An unreadable manifest already keeps every legacy copy in this plan.
       taintEvidence: () => undefined,
     },
     readIndex: async () => {
@@ -134,9 +122,7 @@ export function marketplaceRemovalPorts(options: {
       );
       return read.state === 'absent' ? { version: 1, entries: {} } : read.data;
     },
-    // Main schedules it after the routed reply (CAN-9911 S4).
     prune: { scheduleForMarketplace: () => undefined },
-    // Main's recomputeMarketplaceFromFacets with the removed facets cleared.
     withoutProviders: (record, removed) => {
       const row = record as unknown as Row;
       const facets = (provider: Provider): never[] =>
@@ -186,7 +172,6 @@ export function marketplaceRemovalPorts(options: {
   };
 }
 
-/** Pre-effect declines (main runs those), then the service's removal. */
 export function createDaemonMarketplaceRemove(options: {
   readonly remove: CoreCatalogPluginWriteHost['removeMarketplace'];
   readonly assertAvailable: () => void;
@@ -212,7 +197,6 @@ export function createDaemonMarketplaceRemove(options: {
     } catch {
       throw declined(CORE_CATALOG_PLUGIN_WRITE_CODES.hostUnattached);
     }
-    // As add: a share the daemon's Codex would pin is checked in the lock.
     return options.lock.run(() =>
       options.shareGate.run(async () => {
         const row = (await options.readCatalog())?.marketplaces.find(

@@ -1,22 +1,5 @@
 import { roundMetric } from './statistics.mjs';
 
-/**
- * The scaling assertions of the performance strategy's P0 section C
- * (methodology R5). Each is a ratio of work counters taken from one
- * scenario's own brackets, so it is as deterministic as the counters it
- * divides. A ratio above its bound means an O(n) cost per operation.
- *
- * All five are expected to be above their bounds today: nothing before the
- * P1, P2 and P7 fixes changes the chat write model, the renderer, or the code
- * graph. A ratio therefore always reports its value and an `overBound` marker
- * and never fails a run; its gate policy is its entry in `work-metrics.json`,
- * where every one of them is `advisory`. The phase that fixes a cost may
- * promote its ratio to `gating` once it qualifies (phase 02's rule).
- *
- * Ratios are recorded as `kind: 'count'` metrics with the unit `ratio`, under
- * the `scaling` work source: `<scenario>.work.scaling.<id>`.
- */
-
 export const SCALING_WORK_SOURCE = 'scaling';
 
 const RENDERER_COMPONENTS = Object.freeze([
@@ -33,9 +16,6 @@ const RENDERER_COMPONENTS = Object.freeze([
   },
 ]);
 
-// Main-to-renderer bytes on the chat channels (`chat:event`,
-// `chat:state-changed`, ...). Only the counters profile estimates bytes; a
-// timed run records the messages alone.
 const CHAT_SEND_BYTES = /^send\.chat:.+\.bytes$/;
 
 const CODE_GRAPH_COMPONENTS = Object.freeze([
@@ -44,7 +24,6 @@ const CODE_GRAPH_COMPONENTS = Object.freeze([
   'resolverPasses',
 ]);
 
-/** Task kinds of the sequential multi-chat streaming brackets. */
 export const SEQUENTIAL_STREAM_TASK_KINDS = Object.freeze([
   'start_sequential_chat_turn',
   'sequential_chat_stream',
@@ -53,7 +32,6 @@ export const SEQUENTIAL_STREAM_TASK_KINDS = Object.freeze([
   'complete_sequential_chat_turn',
 ]);
 
-/** Task kind of one clean active-turn bracket in `transcript-active-turn-tools`. */
 export function toolActiveTurnTaskKind(size) {
   return `tool_active_turn_${size}`;
 }
@@ -66,13 +44,6 @@ function unavailable(reason) {
   return { unavailable: reason };
 }
 
-/**
- * One source's counters summed over every completed task of `kind`, or null
- * when no task of that kind completed or one of them was not bracketed for
- * the source: a partial sum is not a measurement. Nor is a task marked
- * `settled: false`, whose bracket opened or closed with work still in flight
- * and may hold another bracket's work.
- */
 export function taskKindWork(scenario, kind, source) {
   const tasks = (scenario?.tasks ?? []).filter(
     (task) => task.kind === kind && task.status !== 'error',
@@ -116,10 +87,6 @@ function kindsWork(scenario, kinds, source) {
   return found ? totals : null;
 }
 
-/**
- * `large / small`, with `null` when the small side did no work but the large
- * side did (no finite ratio) and 1 when neither did.
- */
 function componentRatio(large, small) {
   if (!Number.isFinite(large) || !Number.isFinite(small)) return null;
   if (small === 0) return large === 0 ? 1 : null;
@@ -226,8 +193,6 @@ function rendererWorkRatio(scenario) {
       perEvent(smallValue, small.events),
     );
   }
-  // No renderer counter counts Markdown blocks yet; fibers that performed
-  // work stand in for rendered block work until one exists.
   components.markdownBlocks = null;
   const measured = Object.values(components).filter((value) =>
     Number.isFinite(value),
@@ -287,12 +252,8 @@ function codexOutputRatio(scenario) {
       return unavailable(`${side.kind} ingested no command-output updates`);
     }
   }
-  // Only the chat channels carry an update; the other channels are timer
-  // work that lands in whichever bracket it happens to overlap.
   const earlyBytes = sumMatching(early.ipc, CHAT_SEND_BYTES);
   const lateBytes = sumMatching(late.ipc, CHAT_SEND_BYTES);
-  // Without byte estimates both sides are zero, which would read as a
-  // flat ratio of 1 rather than as missing data.
   if (earlyBytes === 0) {
     return unavailable(
       'the early command-output updates have no IPC byte estimate; only the counters profile estimates bytes',
@@ -350,11 +311,6 @@ function codeGraphEditRatio(scenario) {
   };
 }
 
-/**
- * Definitions in P0 section C order. `bound` is inclusive: a ratio at or
- * below it passes. `flippedBy` names the phase expected to bring the ratio
- * under its bound.
- */
 export const SCALING_RATIO_DEFINITIONS = Object.freeze([
   Object.freeze({
     id: 'chatStorageBytesPerEvent1000vs10',
@@ -413,11 +369,6 @@ export function scalingRatioKey(definition) {
   return `${definition.scenario}.work.${SCALING_WORK_SOURCE}.${definition.id}`;
 }
 
-/**
- * Evaluates one ratio for a scenario. Never throws: a counter that is
- * missing, or a compute step that fails, is reported as `unavailable`, and a
- * value above the bound is reported with `overBound: true`.
- */
 export function evaluateScalingRatio(definition, scenario) {
   const base = {
     id: definition.id,
@@ -466,7 +417,6 @@ export function evaluateScalingRatio(definition, scenario) {
   };
 }
 
-/** The ratios defined for this scenario, evaluated against its work. */
 export function computeScenarioScalingRatios(scenario) {
   if (!scenario?.work || scenario.status === 'error') return [];
   return SCALING_RATIO_DEFINITIONS.filter(
@@ -474,11 +424,6 @@ export function computeScenarioScalingRatios(scenario) {
   ).map((definition) => evaluateScalingRatio(definition, scenario));
 }
 
-/**
- * Records the scenario's ratios as `scenarios[].scalingRatios` and, only when
- * every one of them was computed, as the `scaling` work scope. A scope with a
- * missing ratio would read that ratio as a measured zero.
- */
 export function applyScalingRatios(scenario) {
   const ratios = computeScenarioScalingRatios(scenario);
   if (ratios.length === 0) return ratios;
@@ -493,10 +438,6 @@ export function applyScalingRatios(scenario) {
   return ratios;
 }
 
-/**
- * Flat metrics for the scenario's computed ratios. They are advisory
- * reports; `work-metrics.json` holds their gate policy.
- */
 export function scalingRatioMetrics(scenario) {
   const metrics = {};
   for (const ratio of scenario?.scalingRatios ?? []) {
@@ -516,7 +457,6 @@ export function scalingRatioMetrics(scenario) {
   return metrics;
 }
 
-/** One report line per ratio a run evaluated. */
 export function formatScalingRatioLines(result) {
   const lines = [];
   for (const scenario of result?.scenarios ?? []) {

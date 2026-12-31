@@ -1,11 +1,5 @@
 import { isE2eBuild } from './e2e-gate';
 
-/**
- * Chats whose root turn an E2E spec opened through the turn-lifecycle seam
- * and has not ended, by worktree scope. Such a turn has no provider session,
- * so host reconciliation would otherwise settle it as interrupted on the next
- * state read, which a real streaming turn never sees.
- */
 const liveInjectedTurns = new Map<string, Set<string>>();
 
 function scopeKey(projectId: string, worktreeId: string): string {
@@ -25,7 +19,6 @@ export function setE2eInjectedTurnLive(
   else liveInjectedTurns.delete(key);
 }
 
-/** Chats with an open E2E-injected root turn; always empty outside E2E builds. */
 export function getE2eInjectedLiveTurnChatIds(
   projectId: string,
   worktreeId: string,

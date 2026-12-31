@@ -10,19 +10,15 @@ interface ResumeQueueState {
   snapshot: ResumeQueueSnapshot | null;
   isOpen: boolean;
   connectionError: string | null;
-  /** A failed attempt to open a queued session, shown in the queue dialog. */
   navigationError: string | null;
-  /** UI destination checks in flight; preserve their queue retry route. */
   pendingNavigationCount: number;
   apply: (snapshot: ResumeQueueSnapshot) => void;
   open: () => void;
-  /** Open the queue as the retry route for a session that could not open. */
   openWithNavigationError: (message: string) => void;
   clearNavigationError: () => void;
   beginNavigation: () => void;
   endNavigation: () => void;
   close: () => void;
-  /** Share one dismissal across Done, clean Close, and the sidebar timer. */
   dismiss: () => Promise<void>;
 }
 let pendingDismissal: Promise<void> | null = null;
@@ -108,12 +104,6 @@ export type ResumeQueueStatusLabel =
   | 'Started'
   | 'Nothing to resume';
 
-/**
- * The queue's headline status. The queue records handoffs, not live turns, so
- * a resumed entry reads as Started rather than finished or running. Active
- * work outranks earlier row outcomes; a stale paused flag on a terminal
- * snapshot does not.
- */
 export function resumeQueueStatusLabel(
   snapshot: ResumeQueueSnapshot,
 ): ResumeQueueStatusLabel {
@@ -138,15 +128,12 @@ const STATUS_LABEL_GLYPHS: Record<ResumeQueueStatusLabel, StatusGlyphState> = {
   'Nothing to resume': 'cancelled',
 };
 
-/** The glyph beside the queue's headline status. */
 export function resumeQueueStatusGlyphState(
   label: ResumeQueueStatusLabel,
 ): StatusGlyphState {
   return STATUS_LABEL_GLYPHS[label];
 }
 
-// A skipped entry was no longer interrupted, so the queue never started it;
-// it shares the stop glyph rather than reading as started.
 const ENTRY_GLYPHS: Record<ResumeQueueEntry['status'], StatusGlyphState> = {
   waiting: 'queued',
   resuming: 'running',
@@ -156,7 +143,6 @@ const ENTRY_GLYPHS: Record<ResumeQueueEntry['status'], StatusGlyphState> = {
   stopped: 'cancelled',
 };
 
-/** The glyph leading a queue row. */
 export function resumeQueueEntryGlyphState(
   status: ResumeQueueEntry['status'],
 ): StatusGlyphState {

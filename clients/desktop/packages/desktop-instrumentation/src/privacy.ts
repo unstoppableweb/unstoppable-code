@@ -16,11 +16,6 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/**
- * The same assets served from the renderer scheme (Settings → Labs →
- * "Open windows faster"): `app-renderer://bundle/assets/<name>.js|css`. Only
- * the exact origin matches, so look-alike hosts are not rewritten.
- */
 const RENDERER_ASSET_SCHEME_URL_PATTERN = new RegExp(
   `(?<![A-Za-z0-9+.-])${escapeRegExp(RENDERER_SCHEME_ORIGIN)}\\/assets\\/([^:\\s'"\`)?#]+?\\.(?:js|css))(?=[:\\s'"\`)?#]|$)`,
   'g',
@@ -45,7 +40,6 @@ function redactLocalPaths(value: string): string {
 
 const URL_IN_TEXT_PATTERN = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"<>`]+/gi;
 
-/** Drops the query string and fragment of every URL in `value`, leaving the rest as is. */
 export function redactUrlQueries(value: string): string {
   return value.replace(URL_IN_TEXT_PATTERN, (url) =>
     url.replace(/[?#].*?('*)$/, '$1'),
@@ -70,8 +64,6 @@ export function redactUrl(value: string): string {
 }
 
 export function redactText(value: string): string {
-  // URL/home-path normalization stays here; the secret/PII vocabulary is
-  // delegated to the shared scrubber so there is a single source of truth.
   return redactSecrets(
     redactLocalPaths(normalizeRendererAssetReferences(value)),
   );
@@ -103,12 +95,6 @@ function normalizeInstrumentationPropertyName(key: string): string {
   return key.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
-/**
- * Contexts leaving through a non-PostHog sink (the Node host's record sink)
- * must never contain PostHog's person or session identity. PostHog's own
- * outbound adapter uses the generic sanitizer so it can stamp its canonical
- * `distinct_id` and `$session_id` after redaction.
- */
 export function sanitizeExternalInstrumentationContext(
   context: DesktopInstrumentationContext | undefined,
 ): DesktopInstrumentationContext | undefined {

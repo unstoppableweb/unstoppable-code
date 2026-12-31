@@ -12,22 +12,11 @@ import { skippedCommentThreadsField } from '../lib/code-review-persistence';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { sendToAllWindows } from '../lib/window-send';
 
-/*
- * `code-review:updated` for a `core.review.*` write the dispatcher committed,
- * sent to every window with the worktree's current fingerprint. It is the
- * event the IPC channels and the agent comment tools sent before they
- * dispatched: the review persistence wrote, and persistence's skipped-thread
- * count. Every desktop review writer has always announced its writes this
- * way, so a write from any binding is announced the same.
- */
-
 export interface DispatchedReviewChange {
   scope: ReviewScope;
-  /** The review as persistence wrote it. */
   review: CodeReviewFile;
 }
 
-/** Never throws: the write it announces is already durable. */
 export async function publishDispatchedReviewChange({
   scope,
   review,

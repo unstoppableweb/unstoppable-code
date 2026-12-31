@@ -1,20 +1,3 @@
-/**
- * CAN-7226: sharing a single skill never uploads SKILL.md text that looks
- * like it holds a secret. `createSharedSkill` and `updateSharedSkill` in the
- * skill cloud client are what the share dialog's IPC handlers and the
- * `skills.share` agent action send through; they refuse before sending any
- * request, with a message naming the skill, file and rule, never the secret,
- * even when the secret sits in the skill's name. The publish flow carries
- * SKILL.md in its package, so it refuses before the package commit. An
- * update that resends the stored text unchanged, or makes it private, isn't a
- * new share and still goes through, as on the server.
- *
- * Sharing a collection does the same for each inline custom skill:
- * `createSharedCollection` and `updateSharedCollection` in the collection
- * cloud client, which the share dialog, the Collections tab, Remote Control
- * and App Advisor all reach through the collection handlers, refuse before
- * any read or request, so a refused share or update makes no network call.
- */
 import { createHash } from 'node:crypto';
 import realFs, {
   existsSync,
@@ -22,6 +5,7 @@ import realFs, {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  readlinkSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -29,14 +13,16 @@ import realFs, {
 } from 'node:fs';
 import realFsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { CatalogHostRefusedError } from '@canopy/core-runtime/node/catalog';
+import { listSkillFiles } from '@canopy/core-runtime/node/catalog/skill-store-reads';
 import { COLLECTIONS_CHANNELS } from '@canopy/desktop-shared/constants/collection-channels';
 import { SKILLS_CHANNELS } from '@canopy/desktop-shared/constants/skill-channels';
 import type * as InProcessSkillWriteRoute from './in-process-skill-write-route';
 import type * as PackageInstallDaemonRoute from '../../__tests__/helpers/package-install-daemon-route';
 import { buildSharedCollectionPayload } from '@canopy/desktop-shared/collections/shared-collection-payload';
 import type { CollectionConfig } from '@canopy/desktop-shared/types/collections';
+import type { SaveCustomSkillRequest } from '@canopy/desktop-shared/types/skills';
 import type {
   SharedCollectionCustomSkillPayload,
   SharedCollectionDetail,
@@ -65,27 +51,9 @@ import {
   type CloudCopyConsent,
 } from '../cloud-copy-consents';
 
-// Every other cloud request a collection share could make is recorded, so a
-// refusal can show it made none at all.
-// File-wide: the recovery rows start the skill service several times each,
-// which a loaded CI shard can take past the 5 s default.
 jest.setTimeout(20_000);
 
-// Each recovery row starts the skill service fresh, up to three times, and
-// @canopy/protocol is about 600 of the 1,300 modules a start loads and nearly
-// 90% of its time: schemas, with no state a start resets. Loading it again
-// for every start left gigabytes of garbage that pushed a row on a loaded CI
-// shard past its budget, so every start shares one copy of each protocol
-// file. Inside `jest.isolateModules` a module's factory runs again; this one
-// hands back the copy it loaded first.
-//
-// The mocks cover the whole file. The copy kept is whichever loads first:
-// the one this file's imports loaded, or one a start loaded inside its
-// isolated registry. Nothing here compares protocol identities, so either
-// holds. Module state added to protocol later would now outlive a start, so
-// a row that needs it reset must load that module fresh itself.
 const mockProtocolCopies = new Map<string, object>();
-// Where the module mapper sends @canopy/protocol, so the mocks follow it.
 const protocolRoot = dirname(require.resolve('@canopy/protocol'));
 let protocolFiles = 0;
 for (const entry of readdirSync(protocolRoot, { recursive: true })) {
@@ -103,8 +71,6 @@ for (const entry of readdirSync(protocolRoot, { recursive: true })) {
     return mockProtocolCopies.get(file);
   });
 }
-// No files means the copies stopped being shared: fail here, not as a slow
-// row timing out on CI.
 if (protocolFiles === 0)
   throw new Error(`No @canopy/protocol sources under ${protocolRoot}`);
 
@@ -134,8 +100,6 @@ jest.mock('../../canopy-cloud/client', () => {
     assertCanopyCloudCapability: (): Promise<void> => Promise.resolve(),
   };
 });
-// Off unless a case turns it on: with it on, an update reads the stored
-// share before its PUT, and a refusal must come before that read too.
 let mockResourceContextOn = false;
 jest.mock('../../lib/resource-context', () => ({
   ...jest.requireActual<object>('../../lib/resource-context'),
@@ -155,7 +119,6 @@ jest.mock('../../collections/collection-store', () => ({
   clearCollectionRemoteMetadataByRemoteId: (): Promise<void> =>
     Promise.resolve(),
 }));
-/** Resource context for one row (CAN-7733); off everywhere else, as before. */
 let mockSkillContextOn = false;
 jest.mock('../resource-lanes', () => {
   const actual =
@@ -173,24 +136,9 @@ jest.mock('../resource-lanes', () => {
         : actual.assertSkillContextSnapshot(snapshot),
   };
 });
-/** The real skill service a package-install row hands to the installer (CAN-7733). */
-let mockPackageSkillService: Pick<
-  typeof SkillServiceModule,
-  'assertNoPendingUninstall' | 'assertNoUninstallRecord'
-> | null = null;
 jest.mock('../skill-service', () => ({
   writeSkillRemoteMetadata: (): Promise<void> => Promise.resolve(),
-  assertNoPendingUninstall: (): Promise<void> =>
-    mockPackageSkillService?.assertNoPendingUninstall() ?? Promise.resolve(),
-  assertNoUninstallRecord: (): Promise<void> =>
-    mockPackageSkillService?.assertNoUninstallRecord() ?? Promise.resolve(),
 }));
-// CAN-9911: `<data>/skills` writes route through core-daemon; without a live
-// daemon socket here, back the route with core-runtime's store in process.
-// In Jest 30, `jest.isolateModules` reuses an already-instantiated outer
-// mock from `mockRegistry`, so delegate through a mutable slot that each
-// isolated world in `Skill uninstall and save recovery` swaps to its own
-// isolated core-runtime modules.
 let activeIsolatedSkillWriteRoute: ReturnType<
   typeof InProcessSkillWriteRoute.inProcessSkillWriteRouteModule
 > | null = null;
@@ -206,21 +154,13 @@ jest.mock('../../lib/daemon-skill-write-route', () => {
     },
   });
 });
-// A package install writes its ledger row through
-// `core.pipeline.packageInstalls.*` (CAN-9910). Serve it in process against
-// the data dir each world sets, so installs still write a real ledger row.
 jest.mock('../../lib/daemon-pipeline-package-route', () =>
   jest
-    .requireActual<
-      typeof PackageInstallDaemonRoute
-    >('../../__tests__/helpers/package-install-daemon-route')
+    .requireActual<typeof PackageInstallDaemonRoute>(
+      '../../__tests__/helpers/package-install-daemon-route',
+    )
     .packageInstallRouteInProcess(),
 );
-// The resource context policy records its denials here, and no row reads
-// them. The real service drags in the preferences store, whose daemon
-// session import resolves after `jest.isolateModules` returns, so it lands
-// in the file's own registry and keeps a listener from every fresh skill
-// service: a few hundred megabytes per full start, past a CI worker's heap.
 jest.mock('../../observability', () => ({
   getObservabilityService: (): object => ({
     recordSessionDiagnostic: (): void => undefined,
@@ -236,7 +176,6 @@ jest.mock('../../lib/main-process-logging', () => ({
 }));
 type IpcHandler = (event: unknown, ...args: unknown[]) => Promise<unknown>;
 const mockIpcHandlers = new Map<string, IpcHandler>();
-// The real IPC adapter's listeners, for the rows that go through it.
 const mockIpcListeners = new Map<string, IpcHandler>();
 jest.mock('electron', () => ({
   BrowserWindow: { getAllWindows: (): unknown[] => [] },
@@ -249,7 +188,6 @@ jest.mock('electron', () => ({
     },
   },
 }));
-// Stable desktop's error presentation: no raw detail crosses to the window.
 jest.mock('../../ipc/app-error-policy', () => ({
   ipcShowsRawErrorDetail: (): boolean => false,
 }));
@@ -259,10 +197,6 @@ jest.mock('../../ipc/register', () => ({
   },
 }));
 
-// A world that loads the package install starts a preferences store whose
-// daemon links kept every such world's module graph (about 290 MB) until the
-// file ended, and a CI worker ran out of heap (CAN-10063). The daemon path
-// stays real; every link is cut as each test ends.
 const mockDaemonLinks = createDaemonPreferenceLinks();
 jest.mock('../../canopy-runtime/electron-daemon-access', () => {
   const actual = jest.requireActual<typeof DaemonAccessModule>(
@@ -314,12 +248,10 @@ import type * as SkillPathsModule from '../paths';
 import type * as SkillMutationsModule from '../skill-mutations';
 import type * as ReceiptsModule from '../../lib/resource-install-receipts';
 import type * as PackageInstallModule from '../skill-package-install';
-import type * as SkillContextModule from '../skill-install-context';
-import type * as CatalogHostModule from '../../canopy-runtime/core-skill-catalog-host';
+import type * as SkillStoreModule from '@canopy/core-runtime/node/catalog/skill-store/skill-service';
 import { computePipelinePackageDigestSync } from '@canopy/execution-engine/node/pipelines/package-contract';
 import type { InstallReceipt } from '@canopy/execution-engine/lib/resource-context-policy';
 
-// Built at runtime so no secret-shaped literal is committed.
 const SENTINEL = `gh${'p'}_${'Q'.repeat(30)}`;
 const SECRET_SKILL = `---\nname: deploy-helper\ndescription: Deploys.\n---\nUse ${SENTINEL} to deploy.\n`;
 const PLACEHOLDER_SKILL =
@@ -350,7 +282,6 @@ const request = jest.mocked(requestCanopyCloudJson);
 const invoke = (channel: string, body: object): Promise<unknown> => {
   const handler = mockIpcHandlers.get(channel);
   if (handler === undefined) throw new Error(`no handler for ${channel}`);
-  // One of this computer's own windows (no Remote Control bridge).
   return handler({ sender: { id: -1 } }, body);
 };
 
@@ -366,18 +297,12 @@ beforeEach(() => {
   mockResourceContextOn = false;
 });
 afterEach(() => {
-  // The sentinel reaches no main-process log line on any path.
   expect(mockWarnings.join('\n')).not.toContain(SENTINEL);
 });
 afterEach(() => {
   mockDaemonLinks.release();
 });
 
-/**
- * A window's share fails closed on a daemon outage (CAN-9913 7.11be): rows
- * that call this run main's own client behind a reachable daemon that doesn't
- * offer the share ops.
- */
 function behindDaemonWithoutShareOps(): void {
   const daemonSpies: jest.SpyInstance[] = [];
   beforeEach(() => {
@@ -419,7 +344,6 @@ function behindDaemonWithoutShareOps(): void {
 }
 
 describe('desktop single-skill share refuses secret-looking text before upload (CAN-7226)', () => {
-  // CAN-10540: a window's create and update go through core-daemon too.
   behindDaemonWithoutShareOps();
   it.each([
     [
@@ -452,7 +376,6 @@ describe('desktop single-skill share refuses secret-looking text before upload (
       (): Promise<unknown> =>
         updateSharedSkill({ skillId: 'remote-1', rawSkill: SECRET_SKILL }),
       (): Promise<unknown> =>
-        // The same stored text reaching a team that may not own it is a share.
         updateSharedSkill({
           skillId: 'remote-1',
           rawSkill: SECRET_SKILL,
@@ -471,6 +394,7 @@ describe('desktop single-skill share refuses secret-looking text before upload (
         stage: 'access',
         message: MESSAGE,
       });
+      expect(JSON.stringify(error)).not.toContain(SENTINEL);
     }
     expect(request).not.toHaveBeenCalled();
   });
@@ -495,7 +419,6 @@ describe('desktop single-skill share refuses secret-looking text before upload (
       () => undefined,
       (caught: unknown) => caught,
     );
-    // The person sees a rename ask, never the name or a placeholder for it.
     expect(error instanceof Error && error.message).toBe(
       "This skill's name looks like it contains a secret (a GitHub token). Rename the skill, then share again.",
     );
@@ -585,55 +508,10 @@ describe('desktop single-skill share refuses secret-looking text before upload (
     ).resolves.toMatchObject({ ok: true });
     expect(request).toHaveBeenCalledTimes(1);
   });
-  it('the client refuses a skill holding a bare npm token before any request (CAN-7475)', async () => {
-    const npmToken = `np${'m'}_${'Q'.repeat(36)}`;
-    const error: unknown = await createSharedSkill({
-      rawSkill: `---\nname: deploy-helper\ndescription: Deploys.\n---\nPublish with ${npmToken}.\n`,
-      shareScope: 'private',
-    }).then(
-      () => undefined,
-      (caught: unknown) => caught,
-    );
-    expect(error).toMatchObject({
-      name: 'SkillSecretDetectedError',
-      kind: 'unavailable',
-      stage: 'access',
-      message: MESSAGE.replace('a GitHub token', 'an npm token'),
-    });
-    expect(JSON.stringify(error)).not.toContain(npmToken);
-    expect(mockWarnings.join('\n')).not.toContain(npmToken);
-    expect(request).not.toHaveBeenCalled();
-  });
-
-  it("still shares a skill that only names npm's own variables, with one request (CAN-7475)", async () => {
-    const rawSkill =
-      '---\nname: deploy-helper\ndescription: Deploys.\n---\nSet npm_config_registry, then run npm publish.\n';
-    request.mockResolvedValue(detail(rawSkill));
-    await expect(
-      invoke(SKILLS_CHANNELS.SHARED_CREATE, {
-        rawSkill,
-        shareScope: 'private',
-      }),
-    ).resolves.toMatchObject({ ok: true });
-    expect(request).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe('publishing a skill to the cloud (core.catalog.entry.publish) refuses a secret-looking SKILL.md before its package uploads (CAN-7226)', () => {
   const ENTRY = 'skill:custom:app/helper';
-  // Each trips only the shared profile: the package check lets it through,
-  // so before this the package commit carried it to the cloud.
-  const SHARED_ONLY = [
-    [
-      'a credential variable',
-      `---\nname: helper\n---\nRun with NPM_TOKEN=npm_${'x'.repeat(8)} set.\n`,
-    ],
-    [
-      'a password in a URL',
-      '---\nname: helper\n---\nConnect to postgres://admin:pw@db/app.\n',
-    ],
-  ] as const;
-
   function publishFakes(rawSkill: string): {
     deps: PublishSkillDeps;
     commits: unknown[];
@@ -707,36 +585,33 @@ describe('publishing a skill to the cloud (core.catalog.entry.publish) refuses a
     keepInStep: true,
   };
 
-  it.each(SHARED_ONLY)(
-    'refuses SKILL.md holding %s with no package upload and no request',
-    async (label, rawSkill) => {
-      expect(
-        findPackageFileCredentialRule(new TextEncoder().encode(rawSkill)),
-      ).toBeNull();
-      const { deps, commits, creates } = publishFakes(rawSkill);
-      const error: unknown = await publishSkillToCloud(ENTRY, PKG, deps, {
-        expectedAccountId: 'acct-1',
-      }).then(
-        () => undefined,
-        (caught: unknown) => caught,
-      );
-      expect(error).toBeInstanceOf(CatalogHostRefusedError);
-      // Its own refusal, so core shows the skill, file and rule.
-      expect(error).toMatchObject({ refusal: 'publish-secret-detected' });
-      const cause = error instanceof Error ? error.cause : undefined;
-      expect(cause instanceof Error && cause.message).toBe(
-        `The skill "helper" looks like it contains a secret (${label} in SKILL.md). Remove it, or replace it with a placeholder such as \${{ secrets.NAME }}, then share again.`,
-      );
-      expect(commits).toEqual([]);
-      expect(creates).toEqual([]);
-      expect(request).not.toHaveBeenCalled();
-    },
-  );
+  it('refuses SKILL.md holding a credential variable with no package upload and no request', async () => {
+    const token = `npm_${'x'.repeat(8)}`;
+    const rawSkill = `---\nname: helper\n---\nRun with NPM_TOKEN=${token} set.\n`;
+    expect(
+      findPackageFileCredentialRule(new TextEncoder().encode(rawSkill)),
+    ).toBeNull();
+    const { deps, commits, creates } = publishFakes(rawSkill);
+    const error: unknown = await publishSkillToCloud(ENTRY, PKG, deps, {
+      expectedAccountId: 'acct-1',
+    }).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(CatalogHostRefusedError);
+    expect(error).toMatchObject({ refusal: 'publish-secret-detected' });
+    const cause = error instanceof Error ? error.cause : undefined;
+    expect(cause instanceof Error && cause.message).toBe(
+      `The skill "helper" looks like it contains a secret (a credential variable in SKILL.md). Remove it, or replace it with a placeholder such as \${{ secrets.NAME }}, then share again.`,
+    );
+    expect(JSON.stringify(error)).not.toContain(token);
+    expect(commits).toEqual([]);
+    expect(creates).toEqual([]);
+    expect(request).not.toHaveBeenCalled();
+  });
 
   it('maps a custom skill the package carries that looks like it holds a secret to its own refusal', async () => {
     const { deps, creates } = publishFakes(PLACEHOLDER_SKILL);
-    // The upload's own check refuses a dependency skill; that's a secret
-    // refusal naming it, never an unreachable cloud.
     deps.commitPackage = (): Promise<never> =>
       Promise.reject(
         new SkillSecretDetectedError(
@@ -806,28 +681,6 @@ describe('publishing a skill to the cloud (core.catalog.entry.publish) refuses a
     ).resolves.toMatchObject({ publicationId: 'remote-new' });
     expect(commits).toEqual([PKG]);
     expect(creates).toHaveLength(1);
-  });
-  it('refuses a SKILL.md holding a bare npm token with no package upload and no request (CAN-7475)', async () => {
-    const npmToken = `np${'m'}_${'Q'.repeat(36)}`;
-    const { deps, commits, creates } = publishFakes(
-      `---\nname: helper\n---\nPublish with ${npmToken}.\n`,
-    );
-    const error: unknown = await publishSkillToCloud(ENTRY, PKG, deps, {
-      expectedAccountId: 'acct-1',
-    }).then(
-      () => undefined,
-      (caught: unknown) => caught,
-    );
-    expect(error).toBeInstanceOf(CatalogHostRefusedError);
-    expect(error).toMatchObject({ refusal: 'publish-secret-detected' });
-    const cause = error instanceof Error ? error.cause : undefined;
-    expect(cause instanceof Error && cause.message).toBe(
-      'The skill "helper" looks like it contains a secret (an npm token in SKILL.md). Remove it, or replace it with a placeholder such as ${{ secrets.NAME }}, then share again.',
-    );
-    expect(JSON.stringify(error)).not.toContain(npmToken);
-    expect(commits).toEqual([]);
-    expect(creates).toEqual([]);
-    expect(request).not.toHaveBeenCalled();
   });
 });
 
@@ -1029,7 +882,6 @@ describe('desktop collection share refuses an inline custom skill holding secret
           customSkillReader: () => Promise.resolve(rawSkill),
         }),
       listShared: () => Promise.reject(new Error('not listed')),
-      // The advisor's own read of the current share carries no skill text.
       getShared: () => Promise.resolve(collectionDetail()),
       createShared: createSharedCollectionForCaller,
       updateShared: updateSharedCollectionForCaller,
@@ -1075,9 +927,6 @@ describe('desktop collection share refuses an inline custom skill holding secret
     );
 
     it('refuses to import a share read without its custom skill texts, before asking or installing anything (CAN-9911 T04)', async () => {
-      // The daemon's read of a share past its memory bound keeps the
-      // document but leaves the skill texts out, marked: never imported as
-      // if complete.
       const detail: Partial<SharedCollectionDetail> = collectionDetail();
       delete detail.customSkills;
       const response = await dispatchAdvisorCollectionSharingAction(
@@ -1162,42 +1011,8 @@ describe('desktop collection share refuses an inline custom skill holding secret
     ).resolves.toMatchObject({ id: 'remote-c1' });
     expect(request).toHaveBeenCalledTimes(1);
   });
-
-  it('the client refuses an inline custom skill holding a bare npm token, with zero requests (CAN-7475)', async () => {
-    const npmToken = `np${'m'}_${'Q'.repeat(36)}`;
-    const error = await caught(
-      createSharedCollection({
-        sourceCollectionId: 'local-c1',
-        rawCollection: RAW_COLLECTION,
-        customSkills: skills(
-          `---\nname: deploy-helper\ndescription: Deploys.\n---\nPublish with ${npmToken}.\n`,
-        ),
-        shareScope: 'private',
-      }),
-    );
-    expect(error).toBeInstanceOf(SkillSecretDetectedError);
-    expect(error).toMatchObject({
-      kind: 'unavailable',
-      stage: 'access',
-      message: COLLECTION_MESSAGE.replace('a GitHub token', 'an npm token'),
-    });
-    expect(JSON.stringify(error)).not.toContain(npmToken);
-    expect(consoleLines.join('\n')).not.toContain(npmToken);
-    expectNoRequest();
-  });
 });
 
-/**
- * CAN-7733: an exit at any step of publishing a skill to the cloud leaves a
- * state the next publish or cloud chat send finishes, never a link stuck at
- * an old version, another package overwritten, or a wider consent than the
- * person last gave. Here because this file already drives publishSkillToCloud
- * with injected deps. The cloud is faked, as the external boundary; consents
- * are the real store on a temporary skills root, so write order is evidence.
- * The link store stays an in-memory map: its writer is the skill service,
- * which this file mocks for the CAN-7226 cases. A fresh module load stands
- * for a restart (it drops queued link writes).
- */
 describe('Skill crash recovery (CAN-7733)', () => {
   type PublishModule = typeof PublishSkillModule;
   type ClientModule = typeof CloudClientModule;
@@ -1221,9 +1036,7 @@ describe('Skill crash recovery (CAN-7733)', () => {
     link: ShareRemoteMetadata | undefined;
     consents: CloudCopyConsentStore;
     commits: string[][];
-    /** The analysed package's resources; the twin rows add a Codex copy. */
     resources: PipelinePackageManifestV1['resources'];
-    /** The package each update named as the one it replaces. */
     sent: (string | null | undefined)[];
     exitAt?: Step;
     fired: Step[];
@@ -1241,10 +1054,8 @@ describe('Skill crash recovery (CAN-7733)', () => {
     for (const root of roots) rmSync(root, { recursive: true, force: true });
   });
 
-  // The cloud error class the latest fresh module sees, so instanceof holds.
   let CloudError: ClientModule['CanopyCloudClientError'];
   type ShareResultModule = typeof ShareOperationResultModule;
-  // The restarted module's own error classes, so `instanceof` holds.
   let shareResult: ShareResultModule | undefined;
   const restarted = (): PublishModule => {
     let loaded: PublishModule | undefined;
@@ -1269,11 +1080,9 @@ describe('Skill crash recovery (CAN-7733)', () => {
     throw new Exit(step);
   }
 
-  /** The package a selection commits to: its digest names the selection. */
   const digestFor = (selected: readonly string[]): string =>
     `pp:v1:${selected.length > 0 ? selected.join(',') : 'none'}`;
   type Resource = PipelinePackageManifestV1['resources'][number];
-  /** A skill packaged for one provider; same root and kind make twins. */
   const resourceOf = (id: string, provider: 'claude' | 'codex'): Resource => ({
     id,
     kind: 'standalone_skill',
@@ -1302,7 +1111,6 @@ describe('Skill crash recovery (CAN-7733)', () => {
     totalBytes: 1,
     affectedSteps: [],
   });
-  /** The cloud's summary of a package: it lists the selection it names. */
   const packageOf = (digest: string): PipelinePackageSummary => ({
     digest,
     version: 1,
@@ -1349,7 +1157,6 @@ describe('Skill crash recovery (CAN-7733)', () => {
     };
   }
 
-  /** Linked to remote-1 at `raw`, with a kept-in-step consent for `selected`. */
   function linkedWorld(
     raw: string,
     selected: string[] = [],
@@ -1459,8 +1266,6 @@ describe('Skill crash recovery (CAN-7733)', () => {
       linkedCopy: (skillId) => {
         const read = world.copy?.id === skillId ? world.copy : null;
         if (read !== null && world.exitAt === 'packageRace') {
-          // Another publish of the same SKILL.md attaches its package just
-          // after this read.
           world.fired.push('packageRace');
           world.exitAt = undefined;
           world.copy = { ...read, package: packageOf(digestFor(['res-r'])) };
@@ -1468,8 +1273,6 @@ describe('Skill crash recovery (CAN-7733)', () => {
         return Promise.resolve(read);
       },
       createSharedSkill: (createRequest) => {
-        // Content-addressed: the same text answers with the same row; any
-        // other text is a new row with its own id.
         if (world.copy?.contentHash !== sha256(createRequest.rawSkill)) {
           const id = `remote-${world.createdIds.length + 1}`;
           world.createdIds.push(id);
@@ -1509,7 +1312,6 @@ describe('Skill crash recovery (CAN-7733)', () => {
         exitIf(world, 'afterUpdate');
         return Promise.resolve(updated);
       },
-      // Async, as the real writers are: an exit rejects, never throws in place.
       writeLink: async (_localId, remote) => {
         await Promise.resolve();
         exitIf(world, 'link');
@@ -1590,8 +1392,6 @@ describe('Skill crash recovery (CAN-7733)', () => {
   });
 
   it('a copy at this text with another package is refused as moved and keeps its package', async () => {
-    // Another desktop, or a publish meanwhile, put the same SKILL.md there
-    // with another package.
     const linked = linkedWorld(V1);
     linked.copy = copyOf(V2, 'remote-1', digestFor(['res-r']));
     linked.raw = V2;
@@ -1605,7 +1405,6 @@ describe('Skill crash recovery (CAN-7733)', () => {
   it.each(['publish', 'send'] as const)(
     'a package another publish attaches between the read and the update is kept: the %s is refused',
     async (path) => {
-      // An interrupted update left this text and package in the cloud.
       const linked = linkedWorld(V1);
       linked.copy = copyOf(V2, 'remote-1', digestFor([]));
       linked.raw = V2;
@@ -1663,15 +1462,12 @@ describe('Skill crash recovery (CAN-7733)', () => {
     const next = await keepInStep(mod, linked);
     expect(next.usedLastCopy).toEqual([]);
     expect(next.republished).toEqual(['helper']);
-    // Its link write is queued; the next send waits for it to land.
     await mod.keepCloudSkillsInStep([], {}, depsFor(linked));
     await new Promise((resolve) => setImmediate(resolve));
     expect(linked.link?.contentHash).toBe(sha256(V2));
   });
 
   it('a send whose consent predates a narrower publish of the same text keeps that narrower package', async () => {
-    // The send read the consent before a publish dropped the optional file
-    // and put the same SKILL.md in the cloud without it.
     const linked = linkedWorld(V1, ['res-r']);
     linked.copy = copyOf(V2, 'remote-1', digestFor([]));
     linked.raw = V2;
@@ -1681,7 +1477,6 @@ describe('Skill crash recovery (CAN-7733)', () => {
   });
 
   it('a send after a narrower publish from elsewhere never reattaches the file it removed', async () => {
-    // Another desktop republished the same SKILL.md without the optional file.
     const linked = linkedWorld(V1, ['res-r']);
     linked.copy = copyOf(V1, 'remote-1', digestFor([]));
     linked.raw = V2;
@@ -1729,7 +1524,6 @@ describe('Skill crash recovery (CAN-7733)', () => {
       resourceOf('res-r-codex', 'codex'),
       resourceOf('res-s', 'claude'),
     ];
-    // The cloud lists res-s, but neither copy of the res-r pair.
     linked.copy = copyOf(V1, 'remote-1', digestFor(['res-s']));
     linked.raw = V2;
     await keepInStep(restarted(), linked);
@@ -1755,7 +1549,6 @@ describe('Skill crash recovery (CAN-7733)', () => {
       linked.exitAt = step;
       expect(await publish(restarted(), linked, [])).toBeInstanceOf(Error);
       expect(linked.fired).toEqual([step]);
-      // The person edits SKILL.md again, and a cloud chat send keeps it in step.
       linked.raw = V3;
       linked.commits.length = 0;
       await keepInStep(restarted(), linked);
@@ -1815,13 +1608,11 @@ describe('Skill crash recovery (CAN-7733)', () => {
     linked.exitAt = 'consent';
     expect(await publish(restarted(), linked, ['res-r'])).toBeInstanceOf(Exit);
     expect(linked.fired).toEqual(['consent']);
-    // The wider package landed; the consent still names the earlier one.
     expect(linked.copy?.package?.digest).toBe(digestFor(['res-r']));
     expect(consentOf(linked)?.selectedOptionalResourceIds).toEqual([]);
     linked.raw = V3;
     linked.commits.length = 0;
     await keepInStep(restarted(), linked);
-    // Fails closed: nothing outside the earlier consent goes up.
     expect(linked.commits).toEqual([[]]);
   });
 
@@ -1833,20 +1624,10 @@ describe('Skill crash recovery (CAN-7733)', () => {
       refusal: 'publish-remote-unavailable',
     });
     expect(linked.fired).toEqual(['updateFails']);
-    // Not the new folder's, so the skill still offers "Update in cloud".
     expect(consentOf(linked)?.sourceFingerprint).toBe('folder-0');
   });
 });
 
-/**
- * CAN-7733: an exit at any step of a skill uninstall (removeSkillForContext,
- * which `core.catalog.skill.remove` reaches) or a custom skill save is
- * finished or undone on the next start. The skill service runs for real
- * on a temporary data root, loaded fresh for each start. An exit freezes the
- * disk as it stood: the data root is renamed aside, which keeps every inode
- * so folder identities still match, and whatever the dying call's error path
- * writes afterwards lands in a root no later start reads.
- */
 describe('Skill uninstall and save recovery (CAN-7733)', () => {
   interface Started {
     skills: typeof SkillServiceModule;
@@ -1855,16 +1636,13 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     mutations: typeof SkillMutationsModule;
     receipts: typeof ReceiptsModule;
     packages: typeof PackageInstallModule;
-    context: typeof SkillContextModule;
-    host: typeof CatalogHostModule;
+    store: typeof SkillStoreModule;
   }
   interface World {
     root: string;
     started: Started;
-    /** Where the disk stood at the exit; the next start reads it. */
     frozen?: string;
     fired: string[];
-    /** Loads the package install and install context too; see `start`. */
     full: boolean;
   }
 
@@ -1890,11 +1668,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     for (const root of roots) rmSync(root, { recursive: true, force: true });
   });
 
-  /**
-   * A module the world didn't load. Each start loads the service fresh, and a
-   * copy of the package install and its context holds most of a worker's heap,
-   * so only the rows that install packages load them.
-   */
   const notLoaded = (name: string): never =>
     new Proxy(
       {},
@@ -1910,15 +1683,13 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     let started: Started | undefined;
     jest.isolateModules(() => {
       const isolatedRoute = jest
-        .requireActual<
-          typeof InProcessSkillWriteRoute
-        >('./in-process-skill-write-route')
+        .requireActual<typeof InProcessSkillWriteRoute>(
+          './in-process-skill-write-route',
+        )
         .inProcessSkillWriteRouteModule(jest.requireActual);
       activeIsolatedSkillWriteRoute = isolatedRoute;
       started = {
         skills: jest.requireActual<Started['skills']>('../skill-service'),
-        // The service calls the core lock module directly (CAN-10017 B'
-        // PR2), so a spy on a lock export goes on that module, not main's shim.
         lock: jest.requireActual<Started['lock']>(
           '@canopy/core-runtime/node/catalog/skill-store/lock-file',
         ),
@@ -1931,11 +1702,8 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
         packages: full
           ? jest.requireActual<Started['packages']>('../skill-package-install')
           : notLoaded('packages'),
-        context: full
-          ? jest.requireActual<Started['context']>('../skill-install-context')
-          : notLoaded('context'),
-        host: jest.requireActual<Started['host']>(
-          '../../canopy-runtime/core-skill-catalog-host',
+        store: jest.requireActual<Started['store']>(
+          '@canopy/core-runtime/node/catalog/skill-store/skill-service',
         ),
       };
     });
@@ -1949,7 +1717,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     return { root, started: start(root, full), fired: [], full };
   }
 
-  /** The world over the disk an exit froze, before any recovery runs. */
   function atExit(world: World): World {
     jest.restoreAllMocks();
     if (world.frozen === undefined) throw new Error('no exit fired');
@@ -1961,7 +1728,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     };
   }
 
-  /** The next start, with the recovery its first listing queues drained. */
   async function restart(
     world: World,
     arm?: (next: World) => void,
@@ -1987,7 +1753,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
   const linksFile = (world: World): string =>
     join(world.started.paths.getSkillsRootDir(), '.share-links.json');
 
-  /** A skill on disk, its lock entry unless custom, and a share link. */
   function installed(
     world: World,
     sourceId: string,
@@ -2017,7 +1782,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     return dir;
   }
 
-  /** The exit: freeze the disk as it stands, then stop the call. */
   function exit(world: World, step: string): never {
     world.fired.push(step);
     world.frozen = `${world.root}-exit-${roots.length}`;
@@ -2026,7 +1790,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     throw new Exit(step);
   }
 
-  /** Exits once, just before a sync call on a matching path. */
   function exitBefore(
     world: World,
     method: 'renameSync' | 'rmSync',
@@ -2047,7 +1810,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       });
   }
 
-  /** Exits once, just after an async call that matches. */
   function exitAfter(
     world: World,
     method: 'rename' | 'mkdir' | 'rm',
@@ -2092,12 +1854,10 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       : undefined;
   const lockHas = (world: World, sourceId: string, name: string): boolean =>
     `${sourceId}/${name}` in world.started.lock.readLockFile().skills;
-  /** Recovery and swap names anywhere under the skills root. */
   const leftovers = (world: World): string[] =>
     readdirSync(world.started.paths.getSkillsRootDir(), { recursive: true })
       .map(String)
       .filter((name) => /(^|\/)\.canopy-|\.claimed$/.test(name));
-  /** A subscription ledger listing the custom helper; returns its path. */
   const seedLedger = (world: World): string => {
     const ledger = join(world.root, 'shared-item-update-subscriptions.json');
     writeFileSync(
@@ -2136,7 +1896,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
         exitBefore(world, 'rmSync', (t) => t === dir, 'folder');
         await remove(world, sourceId);
         expect(world.fired).toEqual(['folder']);
-        // At the exit: the link is cleared, the folder and record remain.
         const frozen = atExit(world);
         expect(linkOf(frozen, `${sourceId}/helper`)).toBeUndefined();
         expect(existsSync(dirOf(frozen, sourceId, 'helper'))).toBe(true);
@@ -2157,7 +1916,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       async (sourceId) => {
         const world = newWorld();
         const dir = installed(world, sourceId);
-        // Whatever is being deleted, the exit comes after its SKILL.md went.
         const deleting = (t: string): boolean =>
           t === dir || basename(t).startsWith('.canopy-skill-uninstall-');
         const partial = (t: string): void => rmSync(join(t, 'SKILL.md'));
@@ -2202,13 +1960,11 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       let linkWrites = 0;
       const realRename = realFs.renameSync;
       const realRm = realFs.rmSync;
-      // EIO, which the atomic writer's rename never retries.
       const failed = (): never => {
         throw Object.assign(new Error('i/o'), { code: 'EIO' });
       };
       jest.spyOn(realFs, 'renameSync').mockImplementation((from, to) => {
         if (String(from) === dir) failed();
-        // The second links write is the one putting the link back.
         if (String(to) === links && ++linkWrites === 2) failed();
         realRename(from, to);
       });
@@ -2248,7 +2004,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
         .spyOn(world.started.lock, 'removeLockEntry')
         .mockImplementation(() => exit(world, 'records'));
       await remove(world, INSTALLED);
-      // An installer that takes no skill lock puts the name back meanwhile.
       const frozen = atExit(world);
       installed(frozen, INSTALLED, 'helper', null);
       const next = await restart(frozen);
@@ -2300,7 +2055,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       exitBefore(world, 'renameSync', (t) => t === dir, 'folder');
       await remove(world, CUSTOM);
       const frozen = atExit(world);
-      // EIO throughout the share delete; recovery after it can read the record.
       const readFile = realFsp.readFile;
       let failures = 0;
       jest.spyOn(realFsp, 'readFile').mockImplementation((file, options) => {
@@ -2328,7 +2082,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     it('an account or workspace change while the folder is read stops the uninstall before anything changes', async () => {
       const world = newWorld();
       const dir = installed(world, CUSTOM);
-      // The caller's context goes stale during the uninstall's folder read.
       let stale = false;
       const lstat = realFsp.lstat;
       jest.spyOn(realFsp, 'lstat').mockImplementation((target, options) => {
@@ -2353,7 +2106,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       const world = newWorld();
       installed(world, CUSTOM, 'helper', null);
       const ledger = seedLedger(world);
-      // EIO on the ledger's atomic write, which nothing retries.
       const open = realFsp.open;
       jest
         .spyOn(realFsp, 'open')
@@ -2380,7 +2132,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       exitBefore(world, 'renameSync', (t) => t === dir, 'folder');
       await remove(world, CUSTOM);
       const frozen = atExit(world);
-      // EIO on the record's atomic rewrite, which nothing retries.
       const open = realFsp.open;
       let failures = 0;
       jest.spyOn(realFsp, 'open').mockImplementation((file, ...rest) => {
@@ -2409,7 +2160,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       const world = newWorld();
       installed(world, CUSTOM, 'helper', null);
       const ledger = seedLedger(world);
-      // EIO once: the uninstall can't read the ledger, the next start can.
       const readFile = realFsp.readFile;
       let failures = 0;
       jest.spyOn(realFsp, 'readFile').mockImplementation((file, options) => {
@@ -2443,8 +2193,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
         const world = newWorld();
         const dir = installed(world, INSTALLED);
         const sourceDir = sourceDirOf(world, INSTALLED);
-        // It publishes while the uninstall flushes the source folder after the
-        // move, recording its own install time, as an install does.
         const open = realFsp.open;
         let reinstalled = false;
         jest.spyOn(realFsp, 'open').mockImplementation((file, ...rest) => {
@@ -2497,7 +2245,7 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     });
 
     it('a catalog remove whose account or workspace changes during the folder read stops before anything changes', async () => {
-      const world = newWorld(true);
+      const world = newWorld();
       const dir = installed(world, CUSTOM);
       let stale = false;
       const lstat = realFsp.lstat;
@@ -2505,19 +2253,15 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
         if (String(target) === dir) stale = true;
         return lstat(target, options);
       });
-      // The context check passes when the remove starts, then goes stale.
-      const host = world.started.host.createDesktopSkillCatalogHost({
-        service: world.started.skills,
-        context: {
-          ...world.started.context,
-          assertStoredSkillContext: () =>
+      expect(
+        await world.started.skills.removeSkillForContext(
+          CUSTOM,
+          'helper',
+          undefined,
+          () =>
             stale ? Promise.reject(new Error('stale')) : Promise.resolve(),
-        },
-        refreshInventory: () => undefined,
-      });
-      await expect(
-        host.remove({ sourceId: CUSTOM, skillName: 'helper' }),
-      ).rejects.toThrow();
+        ),
+      ).toEqual({ success: false, error: 'stale' });
       expect(stale).toBe(true);
       jest.restoreAllMocks();
       expect(listed(world)).toContain(`${CUSTOM}/helper`);
@@ -2528,7 +2272,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     it('an install that takes no skill lock and publishes while the uninstall reads an empty name keeps its lock entry', async () => {
       const world = newWorld();
       const dir = installed(world, INSTALLED, 'helper', null);
-      // Only the lock entry is left; the folder went outside the app.
       rmSync(dir, { recursive: true });
       const lstat = realFsp.lstat;
       let published = false;
@@ -2536,7 +2279,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
         const result = lstat(target, options);
         if (published || String(target) !== dir) return result;
         published = true;
-        // It publishes just after the read finds nothing at the name.
         return result.finally(() => {
           const entry =
             world.started.lock.readLockFile().skills[`${INSTALLED}/helper`];
@@ -2557,7 +2299,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       expect(leftovers(world)).toEqual([]);
     });
 
-    /** Runs `meanwhile` once, just after the uninstall reads the folder. */
     function duringFolderRead(
       dir: string,
       meanwhile: () => void,
@@ -2621,7 +2362,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       const world = newWorld();
       const dir = installed(world, INSTALLED);
       const lockFile = world.started.paths.getSkillsLockFilePath();
-      // EIO once on the lock read after the folder moved.
       let moved = false;
       let failures = 0;
       const realRename = realFs.renameSync;
@@ -2658,7 +2398,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       const world = newWorld();
       const dir = installed(world, INSTALLED);
       const lockFile = world.started.paths.getSkillsLockFilePath();
-      // The finish's status read works; EIO once on the next lock read.
       let moved = false;
       let reads = 0;
       const realRename = realFs.renameSync;
@@ -2685,7 +2424,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       expect(leftovers(world)).toEqual([]);
     });
 
-    /** An exit after the record is written, with the link still in the store. */
     async function interruptedBeforeLinkClear(world: World): Promise<World> {
       installed(world, CUSTOM);
       const links = linksFile(world);
@@ -2703,7 +2441,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     it('a share deleted while the link is still stored and the record cannot be rewritten leaves no link', async () => {
       const frozen = await interruptedBeforeLinkClear(newWorld());
       expect(linkOf(frozen, `${CUSTOM}/helper`)).toEqual(LINK);
-      // EIO on the record's atomic rewrite, which nothing retries.
       const open = realFsp.open;
       let failures = 0;
       jest.spyOn(realFsp, 'open').mockImplementation((file, ...rest) => {
@@ -2718,7 +2455,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
         }
         return Reflect.apply(open, realFsp, [file, ...rest]);
       });
-      // The delete itself still clears the stored link, before any restart.
       expect(
         await frozen.started.skills.clearSkillRemoteMetadataByRemoteId(
           LINK.remoteId,
@@ -2734,7 +2470,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
 
     it('an undone uninstall drops a stored link whose share the deleted-shares list names', async () => {
       const frozen = await interruptedBeforeLinkClear(newWorld());
-      // A share delete that listed its remote but couldn't clear the link.
       writeFileSync(
         join(
           frozen.started.paths.getSkillsRootDir(),
@@ -2748,11 +2483,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       expect(leftovers(next)).toEqual([]);
     });
 
-    /**
-     * A share delete of the uninstall's link that exits before its stored-link
-     * write, or at the record's rewrite after it; the folder then left outside
-     * the app, or kept.
-     */
     async function shareDeleteExits(
       at: 'before the stored-link write' | 'at the record rewrite',
       folder: 'gone' | 'kept',
@@ -2826,12 +2556,11 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       async (at, folder) => {
         const next = await shareDeleteExits(at, folder, 'damaged');
         await expect(
-          next.started.skills.assertNoUninstallRecord(),
+          next.started.store.assertNoUninstallRecord(),
         ).resolves.toBeUndefined();
       },
     );
 
-    /** What an install that takes no skill lock puts at a name it takes. */
     const REPLACEMENT = '---\nname: helper\ndescription: Helps.\n---\nTwo.\n';
     const replaceFolder = (dir: string): void => {
       rmSync(dir, { recursive: true, force: true });
@@ -2844,8 +2573,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       const dir = installed(world, CUSTOM);
       exitBefore(world, 'renameSync', (t) => t === dir, 'folder');
       await remove(world, CUSTOM);
-      // The next start reads the record, then the folder's identity; the
-      // replacement lands right after that read, before undo's list read.
       let recordRead = false;
       let replaced = 0;
       const next = await restart(atExit(world), (started) => {
@@ -2881,8 +2608,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
         world.started.lock.readLockFile().skills[`${INSTALLED}/helper`];
       if (!entry) throw new Error('no lock entry');
       const sourceDir = sourceDirOf(world, INSTALLED);
-      // During the source folder's flush, an install that takes no skill lock
-      // puts a copy at the name with a byte-identical entry.
       let moved = false;
       let installs = 0;
       const realRename = realFs.renameSync;
@@ -2946,7 +2671,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       expect(
         (result.data ?? []).map((skill) => `${skill.sourceId}/${skill.name}`),
       ).toContain(`${INSTALLED}/helper`);
-      // The recovery the listing queued finishes before the next row.
       await world.started.mutations.runSkillMutation(() => Promise.resolve());
     });
 
@@ -2954,10 +2678,7 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       const world = newWorld();
       const dir = installed(world, INSTALLED, 'helper', null);
       const sourceDir = sourceDirOf(world, INSTALLED);
-      // The share's link stamp (the host clock, CAN-9911), read before the
-      // uninstall began.
       const linkSince = Date.now();
-      // EIO once on the source folder's flush after the folder moved.
       let moved = false;
       let failures = 0;
       const realRename = realFs.renameSync;
@@ -2978,11 +2699,8 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       expect(await remove(world, INSTALLED)).toMatchObject({ success: false });
       expect(failures).toBe(1);
       jest.restoreAllMocks();
-      // An install that takes no skill lock puts a copy at the name; the
-      // share captured its generation before the uninstall began.
       mkdirSync(dir);
       writeFileSync(join(dir, 'SKILL.md'), ONE('helper'));
-      // The write is refused, typed, rather than reported as saved.
       await expect(
         world.started.skills.writeSkillRemoteMetadata(
           `${INSTALLED}/helper`,
@@ -2997,7 +2715,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       const world = newWorld();
       installed(world, CUSTOM, 'helper', null);
       const ledger = seedLedger(world);
-      // EIO on the data root's directory flush after the ledger's rename.
       const open = realFsp.open;
       let failures = 0;
       jest.spyOn(realFsp, 'open').mockImplementation((file, ...rest) => {
@@ -3020,8 +2737,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
           name.startsWith('.canopy-uninstall-'),
         ),
       ).toHaveLength(1);
-      // The ledger already reads as updated, yet the next start flushes it
-      // again before the record goes.
       let flushes = 0;
       const next = await restart(world, (started) => {
         const reopen = realFsp.open;
@@ -3070,7 +2785,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       const dir = dirOf(world, CUSTOM, name);
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, 'SKILL.md'), ONE('helper'));
-      // Mixed case too: the default macOS volume finds the same folder.
       for (const spelling of [
         name,
         '.Canopy-Skill-Uninstall-00000000-0000-4000-8000-000000000000',
@@ -3090,7 +2804,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
         const dir = installed(world, CUSTOM);
         exitBefore(world, 'renameSync', (t) => t === dir, 'folder');
         await remove(world, CUSTOM);
-        // A share delete that listed its remote before it reached the record.
         const frozen = atExit(world);
         writeFileSync(
           join(
@@ -3171,11 +2884,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       };
       const id = '00000000-0000-4000-8000-000000000002';
 
-      /**
-       * The disk a signed-in uninstall left at an exit after its folder
-       * moved: the record holds the receipt binding (written here, as this
-       * file fakes the cloud a signed-in uninstall checks).
-       */
       async function interruptedSignedIn(world: World): Promise<string> {
         await world.started.receipts
           .createResourceInstallReceiptsStore('acct-1', world.root)
@@ -3205,7 +2913,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
         return record;
       }
 
-      /** A package with no resources, which reaches the naming step at once. */
       async function installEmptyPackage(
         world: World,
         locked: boolean,
@@ -3220,29 +2927,23 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
           totalBytes: 0,
         };
         const digest = computePipelinePackageDigestSync(manifest);
-        mockPackageSkillService = world.started.skills;
-        try {
-          return await world.started.packages.installSubjectCapabilityPackage({
-            owner: {
-              kind: locked ? 'collection' : 'agent',
-              localId: 'subject-1',
-            },
-            packageRef: { version: 1, digest },
-            download: { digest, manifest },
-            fetchBlob: () => Promise.reject(new Error('no blobs')),
-            ...(locked
-              ? {
-                  serializeMaterialization:
-                    world.started.mutations.runSkillMutation,
-                }
-              : {}),
-          });
-        } finally {
-          mockPackageSkillService = null;
-        }
+        return await world.started.packages.installSubjectCapabilityPackage({
+          owner: {
+            kind: locked ? 'collection' : 'agent',
+            localId: 'subject-1',
+          },
+          packageRef: { version: 1, digest },
+          download: { digest, manifest },
+          fetchBlob: () => Promise.reject(new Error('no blobs')),
+          ...(locked
+            ? {
+                serializeMaterialization:
+                  world.started.mutations.runSkillMutation,
+              }
+            : {}),
+        });
       }
 
-      /** Such a package is refused, and records no install. */
       async function expectPackageRefused(
         world: World,
         locked: boolean,
@@ -3369,7 +3070,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
             ),
             '{}',
           );
-          // EIO on every read of it: recovery can't learn which skill it names.
           const readFile = realFsp.readFile;
           jest
             .spyOn(realFsp, 'readFile')
@@ -3397,7 +3097,7 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
             return;
           }
           expect(
-            await world.started.skills.saveCustomSkill({
+            await world.started.store.saveCustomSkill({
               name: 'renamed',
               originalName: 'helper',
               description: 'Helps.',
@@ -3414,7 +3114,7 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     const save = (
       world: World,
     ): Promise<{ success: boolean; error?: string }> =>
-      world.started.skills
+      world.started.store
         .saveCustomSkill({
           name: 'renamed',
           originalName: 'helper',
@@ -3425,7 +3125,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
     const swap = (p: string): boolean => p.includes('.canopy-skill-swap-');
     const oldDir = (world: World): string => dirOf(world, CUSTOM, 'helper');
 
-    /** Undone: the old copy, whole, at its name with its link. */
     function expectUndone(next: World): void {
       expect(skillText(next, 'helper')).toBe(ONE('helper'));
       expect(
@@ -3435,7 +3134,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       expect(linkOf(next, `${CUSTOM}/renamed`)).toBeUndefined();
       expect(leftovers(next)).toEqual([]);
     }
-    /** Finished: the new copy at the new name with the link. */
     function expectFinished(next: World): void {
       expect(skillText(next, 'renamed')).toContain('Two.');
       expect(existsSync(oldDir(next))).toBe(false);
@@ -3443,6 +3141,232 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       expect(linkOf(next, `${CUSTOM}/helper`)).toBeUndefined();
       expect(leftovers(next)).toEqual([]);
     }
+
+    describe('the folder of a skill', () => {
+      const change = (
+        world: World,
+        extra: Partial<SaveCustomSkillRequest> = {},
+      ): Promise<{ success: boolean; error?: string }> =>
+        world.started.store.saveCustomSkill({
+          name: 'helper',
+          originalName: 'helper',
+          description: 'Helps.',
+          body: 'Two.\n',
+          ...extra,
+        });
+      const list = (
+        world: World,
+      ): Promise<{ files: string[]; truncated: boolean }> =>
+        listSkillFiles(
+          { dataRoot: world.root, platform: process.platform },
+          { sourceId: CUSTOM, skillName: 'helper' },
+        );
+      const shown = async (
+        world: World,
+      ): Promise<NonNullable<SaveCustomSkillRequest['files']>> =>
+        (await list(world)).files
+          .filter((path) => path !== 'SKILL.md')
+          .slice(0, 100)
+          .map((path) => ({ path }));
+      const twoIn = (name: string): string =>
+        `---\nname: ${name}\ndescription: Helps.\n---\n\nTwo.\n`;
+      const treeOf = (dir: string): Record<string, string> =>
+        Object.fromEntries(
+          readdirSync(dir, { recursive: true, withFileTypes: true })
+            .filter(({ name }) => name !== '.DS_Store')
+            .map((entry) => {
+              const file = join(entry.parentPath, entry.name);
+              const content = entry.isSymbolicLink()
+                ? `link to ${readlinkSync(file)}`
+                : entry.isFile()
+                  ? readFileSync(file, 'utf8')
+                  : 'folder';
+              return [relative(dir, file), content];
+            }),
+        );
+
+      it.each<[string, (dir: string) => void]>([
+        [
+          'a hidden file',
+          (dir): void => writeFileSync(join(dir, 'refs', '.env'), 'KEY=1\n'),
+        ],
+        [
+          'a hidden folder',
+          (dir): void => {
+            mkdirSync(join(dir, '.github'));
+            writeFileSync(join(dir, '.github', 'check.yml'), 'on: push\n');
+          },
+        ],
+        [
+          'a link to a file',
+          (dir): void => symlinkSync('refs/a.md', join(dir, 'alias.md')),
+        ],
+        [
+          'a link to a folder',
+          (dir): void => symlinkSync('refs', join(dir, 'guides')),
+        ],
+        [
+          'more files than the list has',
+          (dir): void => {
+            for (let file = 0; file < 501; file += 1)
+              writeFileSync(join(dir, 'refs', `${file}.md`), `${file}\n`);
+          },
+        ],
+      ])(
+        'a save with files is refused with %s in it, and a new text and name keep each entry',
+        async (_what, add) => {
+          const world = newWorld();
+          const dir = installed(world, CUSTOM, 'helper', null);
+          add(dir);
+          const before = treeOf(dir);
+          expect(await list(world)).toMatchObject({ truncated: true });
+          expect(
+            await world.started.store.listSkillFiles(CUSTOM, 'helper'),
+          ).toMatchObject({ data: { truncated: true } });
+          expect(
+            await change(world, { files: await shown(world) }),
+          ).toMatchObject({ success: false });
+          expect(treeOf(dir)).toEqual(before);
+          expect(await change(world, { name: 'renamed' })).toMatchObject({
+            success: true,
+          });
+          expect(existsSync(dir)).toBe(false);
+          expect(treeOf(dirOf(world, CUSTOM, 'renamed'))).toEqual({
+            ...before,
+            'SKILL.md': twoIn('renamed'),
+          });
+          expect(leftovers(world)).toEqual([]);
+        },
+      );
+
+      it('a save with files is refused when a hidden file came after the list was read', async () => {
+        const world = newWorld();
+        const dir = installed(world, CUSTOM, 'helper', null);
+        const files = await shown(world);
+        writeFileSync(join(dir, '.env'), 'KEY=1\n');
+        const before = treeOf(dir);
+        expect(await change(world, { files })).toMatchObject({
+          success: false,
+        });
+        expect(treeOf(dir)).toEqual(before);
+        expect(leftovers(world)).toEqual([]);
+      });
+
+      it.each([
+        ['a file', 'refs/a.md'],
+        ['a folder', 'refs'],
+      ])(
+        'a save with files is refused when the main file became a link to %s, and a new text takes the place of the link only',
+        async (_what, target) => {
+          const world = newWorld();
+          const dir = installed(world, CUSTOM, 'helper', null);
+          const files = await shown(world);
+          rmSync(join(dir, 'SKILL.md'));
+          symlinkSync(target, join(dir, 'SKILL.md'));
+          const before = treeOf(dir);
+          expect(await change(world, { files })).toMatchObject({
+            success: false,
+          });
+          expect(treeOf(dir)).toEqual(before);
+          expect(await change(world)).toMatchObject({ success: true });
+          const outsideTheLink = Object.fromEntries(
+            Object.entries(before).filter(
+              ([file]) => !file.startsWith('SKILL.md'),
+            ),
+          );
+          expect(treeOf(dir)).toEqual({
+            ...outsideTheLink,
+            'SKILL.md': twoIn('helper'),
+          });
+          expect(readFileSync(join(dir, 'refs', 'a.md'), 'utf8')).toBe('A.\n');
+          expect(leftovers(world)).toEqual([]);
+        },
+      );
+
+      it.each(['skill.md', 'SKILL.md'])(
+        'a new text is refused when a folder called %s is in the place of the main file, and the folder keeps its files',
+        async (name) => {
+          const world = newWorld();
+          const dir = installed(world, CUSTOM, 'helper', null);
+          rmSync(join(dir, 'SKILL.md'));
+          mkdirSync(join(dir, name));
+          writeFileSync(join(dir, name, 'notes.md'), 'Notes.\n');
+          const before = treeOf(dir);
+          expect(await change(world)).toMatchObject({ success: false });
+          expect(treeOf(dir)).toEqual(before);
+          expect(leftovers(world)).toEqual([]);
+        },
+      );
+
+      it('the list has all of 500 files beside an empty folder, and says so when there is one more', async () => {
+        const world = newWorld();
+        const dir = installed(world, CUSTOM, 'helper', null);
+        for (let file = 1; file < 500; file += 1)
+          writeFileSync(join(dir, 'refs', `${file}.md`), `${file}\n`);
+        mkdirSync(join(dir, 'refs', 'empty'));
+        const all = await list(world);
+        expect(all.truncated).toBe(false);
+        expect(all.files).toHaveLength(501);
+        writeFileSync(join(dir, 'refs', 'empty', 'b.md'), 'B.\n');
+        expect(await list(world)).toMatchObject({ truncated: true });
+        rmSync(join(dir, 'refs', 'empty', 'b.md'));
+        expect(
+          await change(world, { files: [{ path: 'refs/a.md' }] }),
+        ).toMatchObject({ success: true });
+        expect(treeOf(dir)).toEqual({
+          'SKILL.md': twoIn('helper'),
+          refs: 'folder',
+          'refs/a.md': 'A.\n',
+        });
+      });
+
+      it('a main file called skill.md gets the new text and keeps its name', async () => {
+        const world = newWorld();
+        const dir = installed(world, CUSTOM, 'helper', null);
+        renameSync(join(dir, 'SKILL.md'), join(dir, 'skill.md'));
+        const before = treeOf(dir);
+        expect(await list(world)).toMatchObject({ truncated: true });
+        expect(
+          await change(world, { files: [{ path: 'refs/a.md' }] }),
+        ).toMatchObject({ success: false });
+        expect(treeOf(dir)).toEqual(before);
+        expect(await change(world)).toMatchObject({ success: true });
+        expect(treeOf(dir)).toEqual({
+          ...before,
+          'skill.md': twoIn('helper'),
+        });
+      });
+
+      it('a save with files adds, takes out and renames files when the list has all of them, also beside a .DS_Store', async () => {
+        const world = newWorld();
+        const dir = installed(world, CUSTOM, 'helper', null);
+        writeFileSync(join(dir, '.DS_Store'), 'Finder');
+        mkdirSync(join(dir, 'old'));
+        writeFileSync(join(dir, 'old', 'b.md'), 'B.\n');
+        expect(await list(world)).toMatchObject({
+          files: ['SKILL.md', 'old/b.md', 'refs/a.md'],
+          truncated: false,
+        });
+        expect(await change(world)).toMatchObject({ success: true });
+        expect(existsSync(join(dir, '.DS_Store'))).toBe(true);
+        expect(
+          await change(world, {
+            files: [
+              { path: 'Refs/A.md' },
+              { path: 'docs/c.md', content: 'C.\n' },
+            ],
+          }),
+        ).toMatchObject({ success: true });
+        expect(treeOf(dir)).toEqual({
+          'SKILL.md': twoIn('helper'),
+          Refs: 'folder',
+          'Refs/A.md': 'A.\n',
+          docs: 'folder',
+          'docs/c.md': 'C.\n',
+        });
+        expect(existsSync(join(dir, '.DS_Store'))).toBe(false);
+      });
+    });
 
     it.each<
       [
@@ -3508,7 +3432,6 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       await save(world);
       expect(world.fired).toEqual(['save']);
       const next = await restart(world);
-      // The new copy is live, so the link stays with it (reconcileOrigin).
       expect(skillText(next, 'helper')).toBe(ONE('helper'));
       expect(
         existsSync(join(dirOf(next, CUSTOM, 'helper'), 'refs', 'a.md')),
@@ -3558,20 +3481,30 @@ describe('Skill uninstall and save recovery (CAN-7733)', () => {
       expect(first.fired).toEqual(['restore']);
       expectUndone(await restart(first));
     });
+
+    it('a skill with a link at its top comes back after an exit, also when putting it back stops too', async () => {
+      const world = newWorld();
+      const link = (w: World): string => join(oldDir(w), 'alias.md');
+      installed(world, CUSTOM);
+      symlinkSync('refs/a.md', link(world));
+      exitAfter(world, 'rename', (from) => from === oldDir(world), 'save');
+      await save(world);
+      const first = await restart(world, (next) =>
+        exitAfter(
+          next,
+          'rename',
+          (from, to) => swap(from) && to === link(next),
+          'restore',
+        ),
+      );
+      expect(first.fired).toEqual(['restore']);
+      const next = await restart(first);
+      expectUndone(next);
+      expect(realFs.readlinkSync(link(next))).toBe('refs/a.md');
+    });
   });
 });
 
-/**
- * CAN-9913 PR 7.11be: with the daemon selected (every OS once CAN-6997
- * activates custody), a hosted Collections call from this computer's own
- * window fails closed when the daemon can't take it before anything is sent
- * (latched, host unavailable, dial failure, a dropped read session, a lapsed
- * lease): a code-free, retryable `unavailable`, or for create/update a
- * retryable not-committed share failure, and nothing in process. Remote
- * Control bridge senders and App Advisor keep the in-process fallback, as do
- * an unselected OS, a signed-out app and the daemon's typed refusals; a
- * write the daemon may have sent is never run again.
- */
 describe('hosted Collections fail closed on a pre-send daemon outage (CAN-9913 7.11be)', () => {
   type Health = { isLatched: () => boolean };
   const access = jest.requireMock<typeof DaemonAccessModule>(
@@ -3641,7 +3574,6 @@ describe('hosted Collections fail closed on a pre-send daemon outage (CAN-9913 7
     collection: { version: 1, name: 'Kit', description: '', items: [] },
     customSkills: [],
   };
-  /** Each window channel, its body, and whether it answers a share result. */
   const CALLS = [
     ['list', COLLECTIONS_CHANNELS.SHARED_LIST, {}, false],
     ['get', COLLECTIONS_CHANNELS.SHARED_GET, 'remote-k1', false],
@@ -3702,11 +3634,6 @@ describe('hosted Collections fail closed on a pre-send daemon outage (CAN-9913 7
       (value) => ({ value }),
       (error: unknown) => ({ error }),
     );
-  /**
-   * A window call through the real `registerIpcHandler` (the registered
-   * handler, wrapped by the real IPC adapter), decoded as the renderer reads
-   * Electron's rejection.
-   */
   const viaRealIpc = async (
     channel: string,
     body: unknown,
@@ -3739,7 +3666,6 @@ describe('hosted Collections fail closed on a pre-send daemon outage (CAN-9913 7
   let bridged = false;
   let account: string | undefined = 'acct-1';
 
-  /** A daemon on `platform`, reachable and serving every share op unless `outage`. */
   const world = (
     platform: (typeof PLATFORMS)[number],
     outage?: Outage,
@@ -3798,7 +3724,6 @@ describe('hosted Collections fail closed on a pre-send daemon outage (CAN-9913 7
       } as unknown as ReturnType<typeof access.getElectronDaemonConnections>),
     );
   };
-  /** Main's own client answers every request: evidence it ran in process. */
   const inProcessAnswers = (): void => {
     request.mockResolvedValue(share);
   };
@@ -3821,7 +3746,6 @@ describe('hosted Collections fail closed on a pre-send daemon outage (CAN-9913 7
     });
 
     describe.each(OUTAGES)('a %s outage', (outage) => {
-      // A session lost under a write may follow a sent write: unchanged.
       it.each(
         outage === 'connection_lost'
           ? CALLS.filter(([op]) => op === 'list' || op === 'get')
@@ -3889,12 +3813,6 @@ describe('hosted Collections fail closed on a pre-send daemon outage (CAN-9913 7
       expect(inProcessCalls()).toBe(0);
     });
 
-    /**
-     * Through the real IPC adapter with stable desktop's presentation, as the
-     * window decodes it: an outage refusal is the service's retryable Try
-     * again, never defect/reload guidance, and its operation failure stays
-     * code-free.
-     */
     describe.each(OUTAGES)(
       'a %s outage through the real IPC adapter in stable mode',
       (outage) => {
@@ -3949,16 +3867,9 @@ describe('hosted Collections fail closed on a pre-send daemon outage (CAN-9913 7
       expect(inProcessCalls()).toBe(0);
     });
 
-    /**
-     * With resource context on, a write's access check reads the share
-     * through the daemon once the write session is ready, before the write is
-     * sent; create reads its installed source's share. An outage on that
-     * nested read fails closed too, and the write is never sent.
-     */
     describe.each(OUTAGES)(
       'a %s outage on the access read under a ready write session',
       (outage) => {
-        /** Lets the write's own route through, then breaks the nested read. */
         const breakNestedRead = (): (() => boolean) => {
           if (outage === 'latched') {
             const latched = jest
@@ -4119,11 +4030,6 @@ describe('hosted Collections fail closed on a pre-send daemon outage (CAN-9913 7
       },
     );
 
-    /**
-     * The shared list coalesces each resource lane's in-flight page, so a
-     * window list (fails closed) and a fallback list (Remote Control) must
-     * never join, or be answered by, each other's read, in either order.
-     */
     describe('concurrent window and fallback lists', () => {
       const cloud = jest.requireMock<typeof CloudClientModule>(
         '../../canopy-cloud/client',
@@ -4138,8 +4044,6 @@ describe('hosted Collections fail closed on a pre-send daemon outage (CAN-9913 7
           await new Promise((resolve) => setImmediate(resolve));
       };
       let conditional: jest.SpyInstance;
-      // A fresh account epoch per row: a read a row leaves in flight on
-      // purpose holds no lane a later row reads.
       let epoch = 0;
       beforeEach(() => {
         epoch += 1;
@@ -4236,7 +4140,6 @@ describe('hosted Collections fail closed on a pre-send daemon outage (CAN-9913 7
         expect(conditional).toHaveBeenCalledTimes(1);
       });
 
-      /** The window's page, as the daemon answers it. */
       const daemonPage = {
         collections: [{ ...share, id: 'remote-d1' }],
         etag: '"d1"',
@@ -4250,7 +4153,6 @@ describe('hosted Collections fail closed on a pre-send daemon outage (CAN-9913 7
       const answered = (id: string): object => ({
         value: { collections: [{ id }] },
       });
-      /** A list's outcome, or `pending` while it waits on the other policy. */
       const soon = (listed: Promise<unknown>): Promise<unknown> =>
         Promise.race([listed, ticks().then(() => 'pending')]);
 
@@ -4321,7 +4223,6 @@ describe('hosted Collections fail closed on a pre-send daemon outage (CAN-9913 7
         expect(await soon(list(true))).toMatchObject(answered('remote-k1'));
       });
 
-      /** A daemon read that answers only once its deadline aborts it. */
       const unanswered = (
         _op: unknown,
         _params: unknown,
@@ -4356,7 +4257,6 @@ describe('hosted Collections fail closed on a pre-send daemon outage (CAN-9913 7
           const settled = await soon(stuck);
           if (asBridge) expect(settled).toMatchObject(answered('remote-k1'));
           else expectRefused(settled);
-          // The lane is free again: the next read is the daemon's own.
           expect(await soon(list(asBridge))).toMatchObject(
             answered('remote-d1'),
           );

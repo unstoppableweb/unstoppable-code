@@ -87,6 +87,7 @@ let deviceId: string | undefined;
 let generation = 0;
 let unsubscribe: (() => void) | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
+let serveLearningRequests: (() => Promise<void>) | undefined;
 
 function replicaDir(accountId: string, item: SyncReplica): string {
   const segments = memoryReplicaPathSegments(
@@ -118,8 +119,6 @@ function replicaForDir(dir: string): SyncReplica | undefined {
 async function effect(
   dir: string,
   value: SyncEffect,
-  // Consolidate only: asked after helper setup, right before the send. A
-  // false answer sends nothing and resolves null.
   mayDispatch?: () => Promise<boolean>,
 ): Promise<SyncChangeResult | null> {
   const accountId = signedInAccountId();
@@ -194,11 +193,6 @@ const hooks: LocalMemoryReplicaHooks = {
             .catch(() => false)
         : Promise.resolve(true);
     if (!(await admitted())) return cancelled;
-    // The daemon commits the run; the scheduler's admission (turn activity,
-    // memory turned off) lives here. Helper setup can take longer than one
-    // poll, and a cancel the daemon gets before the run is registered ends
-    // nothing, so admission is asked again at dispatch and the watcher that
-    // cancels over the wire starts only once the run is sent.
     const watch = new AbortController();
     let result: Awaited<ReturnType<typeof effect>>;
     try {
@@ -296,10 +290,6 @@ function refresh(delay = 250): void {
 async function connect(signal: AbortSignal): Promise<ElectronDaemonClient> {
   if (!DAEMON_MEMORY_SYNC_PLATFORMS[hostPlatformOperatingSystem()])
     throw unavailable();
-  // CAN-10106: no connection of its own. The daemon ties the sync engine to
-  // this events stream, not to an id or a lease, and grants the desktop peer
-  // by connection, so the stream rides memory tools' one session. Its abort
-  // (below) closes only the stream.
   const client = await memoryToolsDaemonSession();
   if (signal.aborted) throw unavailable();
   const id = (await getInstallId()).toLowerCase();
@@ -309,10 +299,6 @@ async function connect(signal: AbortSignal): Promise<ElectronDaemonClient> {
     if (closed || signal.aborted) return;
     closed = true;
     connecting = undefined;
-    // Keep the replica projection: a signed-in account's writes must still
-    // resolve to its replica, where the next effect reconnects or refuses,
-    // never to device-local memory that sync would not pick up later. An
-    // account change clears it (attachMemorySync's subscription).
     generation++;
     refresh(1000);
   };
@@ -333,9 +319,7 @@ async function connect(signal: AbortSignal): Promise<ElectronDaemonClient> {
           disconnected();
           return;
         }
-        // A retry frame is the daemon's own to act on (CAN-9910 O6).
         if (frame.item.kind !== 'changed') return;
-        // A first enable can start in the daemon without a desktop command.
         rereadRouting();
         refresh();
       },
@@ -346,6 +330,7 @@ async function connect(signal: AbortSignal): Promise<ElectronDaemonClient> {
     throw unavailable();
   }
   client.signal.addEventListener('abort', disconnected, { once: true });
+  void serveMemoryOwnerRequests().catch(() => undefined);
   signal.addEventListener(
     'abort',
     () => {
@@ -370,6 +355,10 @@ async function prepareHelper(): Promise<typeof ConsolidationRunRoute> {
   await helper.ensureMemoryHelper();
   return helper;
 }
+async function serveMemoryOwnerRequests(): Promise<void> {
+  await serveLearningRequests?.();
+  await prepareHelper();
+}
 async function command<T>(
   call: (client: ElectronDaemonClient, accountId: string | null) => Promise<T>,
 ): Promise<T> {
@@ -384,10 +373,6 @@ async function command<T>(
 let requestSequence = 0;
 let projectedSequence = 0;
 
-// Routing gate: account scopes are unresolved until the daemon answers a
-// state read begun after `rereadAfter` for the expected account, and while a
-// first enable is in flight. Writes wait (replica-hooks) instead of falling
-// back to device-local memory the account syncs; reads still resolve.
 const ROUTING_SETTLE_TIMEOUT_MS = 15_000;
 let answeredSequence = 0;
 let rereadAfter = 0;
@@ -434,7 +419,6 @@ async function readState(notify: boolean): Promise<MemorySyncState> {
     client.query('core.memory.sync.state.get', {}),
   );
   const expected = expectedAccount();
-  // A null reply while signed in cannot confirm device-local routing.
   if (next.accountId !== expected) throw unavailable();
   answeredSequence = Math.max(answeredSequence, sequence);
   if (sequence < projectedSequence && projection) {
@@ -442,14 +426,35 @@ async function readState(notify: boolean): Promise<MemorySyncState> {
     return projection.state;
   }
   projectedSequence = sequence;
-  project(next, notify);
+  const { accountId } = next;
+  const state = { ...next.state, accountId };
+  project({ ...next, state }, notify);
   routingChanged();
-  return next.state;
+  return state;
+}
+function changeFor(
+  shownAccountId: string | null,
+  change: (
+    client: ElectronDaemonClient,
+    accountId: string | null,
+  ) => Promise<MemorySyncControlResult>,
+): Promise<MemorySyncControlResult> {
+  return command(async (client, accountId) => {
+    if (shownAccountId !== accountId)
+      return {
+        ok: false,
+        code: 'account_changed',
+        state: await getMemorySyncState(),
+      };
+    const result = await change(client, accountId);
+    return { ...result, state: { ...result.state, accountId } };
+  });
 }
 export const updateMemorySyncSettings = (
   patch: MemorySyncSettingsPatch,
+  shownAccountId: string | null,
 ): Promise<MemorySyncControlResult> =>
-  command((client, accountId) =>
+  changeFor(shownAccountId, (client, accountId) =>
     client.instruction('core.memory.sync.settings.update', {
       accountId,
       patch,
@@ -470,8 +475,6 @@ export const applyMemorySyncMerge = (
   workspaceId?: string,
 ): Promise<MemorySyncControlResult> =>
   command(async (client, accountId) => {
-    // The local scheduler still owns device-only runs. Hold its reservation
-    // for the duration of a first-enable upload, including a retired source.
     const dir = localMemoryScopeDir(
       workspaceId ? { scope: 'workspace', workspaceId } : { scope: 'user' },
     );
@@ -482,9 +485,6 @@ export const applyMemorySyncMerge = (
         state: await getMemorySyncState(),
       };
     }
-    // The daemon moves the scope into the replica under the source folder's
-    // lock. A save that takes that lock next must not trust the projection
-    // until it is read again (store.ts routingPending).
     applying++;
     try {
       return await client.instruction('core.memory.sync.merge.apply', {
@@ -508,8 +508,9 @@ export const readMemorySyncConflict = (
 export const settleMemorySyncConflict = (
   path: string,
   action: 'restore' | 'dismiss',
+  shownAccountId: string | null,
 ): Promise<MemorySyncControlResult> =>
-  command((client, accountId) =>
+  changeFor(shownAccountId, (client, accountId) =>
     client.instruction('core.memory.sync.conflict.resolve', {
       accountId,
       path,
@@ -524,12 +525,15 @@ export const listMemorySyncHistory = (
   );
 export const restoreMemorySyncRevision = (
   revision: number,
+  shownAccountId: string | null,
 ): Promise<MemorySyncControlResult> =>
-  command((client, accountId) =>
+  changeFor(shownAccountId, (client, accountId) =>
     client.instruction('core.memory.sync.restore', { accountId, revision }),
   );
-export const deleteMemorySyncFromCloud = (): Promise<MemorySyncControlResult> =>
-  command((client, accountId) =>
+export const deleteMemorySyncFromCloud = (
+  shownAccountId: string | null,
+): Promise<MemorySyncControlResult> =>
+  changeFor(shownAccountId, (client, accountId) =>
     client.instruction('core.memory.sync.cloud.delete', {
       accountId,
       confirmed: true,
@@ -538,8 +542,9 @@ export const deleteMemorySyncFromCloud = (): Promise<MemorySyncControlResult> =>
 export const setMemorySyncProjectMemory = (
   workspaceId: string,
   keepOnThisComputer: boolean,
+  shownAccountId: string | null,
 ): Promise<MemorySyncControlResult> =>
-  command((client, accountId) =>
+  changeFor(shownAccountId, (client, accountId) =>
     client.instruction('core.memory.sync.project.set', {
       accountId,
       workspaceId,
@@ -555,9 +560,10 @@ function wake(reason: 'bindings' | 'resume'): void {
     () => refresh(5000),
   );
 }
-export function attachMemorySync(): void {
+export function attachMemorySync(serveChatLearning: () => Promise<void>): void {
   if (owner) return;
   owner = new AbortController();
+  serveLearningRequests = serveChatLearning;
   setLocalMemoryReplicaLocator({
     signedInAccountId,
     replicaDir: (id, scope) => {
@@ -597,9 +603,6 @@ export function attachMemorySync(): void {
     refresh();
   });
   const offBindings = onWorkspaceMemoryBindingChanged(() => {
-    // Keep the projection: the daemon refuses an effect on a replica the
-    // binding no longer names, and writes wait for the re-read instead of
-    // landing in device-local memory meanwhile.
     generation++;
     rereadRouting();
     wake('bindings');
@@ -611,6 +614,7 @@ export function attachMemorySync(): void {
     offBindings();
     powerMonitor.removeListener('resume', resume);
   };
+  void serveMemoryOwnerRequests().catch(() => undefined);
   refresh(0);
 }
 export function detachMemorySync(): void {
@@ -620,6 +624,7 @@ export function detachMemorySync(): void {
   connecting = undefined;
   unsubscribe?.();
   unsubscribe = undefined;
+  serveLearningRequests = undefined;
   clearTimeout(timer);
   projection = undefined;
   setLocalMemoryRoutingGate(null);

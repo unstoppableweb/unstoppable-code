@@ -14,7 +14,6 @@ interface ObserverModuleLoader {
   (id: '@canopy/protocol/canopy-core', from: string): typeof Protocol;
 }
 
-// Literal IDs tie this trusted test-only loader to the modules' declared exports.
 const loadObserverModule: ObserverModuleLoader = tsRequire;
 
 interface ObserverDefinitions {
@@ -45,12 +44,9 @@ interface NativeObserver {
   close(): Promise<void>;
 }
 
-/** Ordinary public client. No owner-settlement proof, configure or respond API. */
 export async function openNativeObserver(
   dataRoot: string,
 ): Promise<NativeObserver> {
-  // Keep the workspace TS imports in tsx's CommonJS graph, not a second
-  // Node ESM graph. Nothing loads that graph while a lane collects its specs.
   const { connectCanopyClient, parseCanopyRuntimeDescriptor } =
     loadObserverModule('@canopy/core-client/node', import.meta.url);
   const { createCanopyClientLease } = loadObserverModule(

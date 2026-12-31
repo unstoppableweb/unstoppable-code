@@ -13,6 +13,7 @@ import {
   DestructiveJournalRefusedError,
   type DestructiveJournalCrashPoint,
   type DestructiveJournalRecovery,
+  type DestructiveJournalStore,
 } from '@canopy/core-runtime/node/w5/destructive-journal-store';
 import {
   CANOPY_DAEMON_LEASED_PRINCIPAL_ID,
@@ -21,24 +22,23 @@ import {
   CORE_WORKTREE_RECOVERY_JOURNAL_QUERY_DEFINITIONS,
   WORKTREE_RECOVERY_JOURNAL_GRANTS,
 } from '@canopy/protocol/canopy-core';
+import {
+  createWorktreeRemovalSlots,
+  type WorktreeRemovalSlots,
+  type WorktreeRemovalSlotsOptions,
+} from './worktree-removal-slots';
 
 export { WORKTREE_RECOVERY_JOURNAL_GRANTS as W5_DESTRUCTIVE_JOURNAL_GRANTS } from '@canopy/protocol/canopy-core';
 
-/** The write instructions this module serves, for the peer worktree allow-list. */
 export const W5_DESTRUCTIVE_JOURNAL_WRITE_OPERATIONS: readonly string[] =
   Object.keys(CORE_WORKTREE_RECOVERY_JOURNAL_INSTRUCTION_DEFINITIONS);
 
-/**
- * All ops this module serves, each bound to a lease: the read query to the
- * launching desktop's proven leased peer, the write instruction to the owner.
- */
 export const W5_DESTRUCTIVE_JOURNAL_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_WORKTREE_RECOVERY_JOURNAL_QUERY_DEFINITIONS),
   ...W5_DESTRUCTIVE_JOURNAL_WRITE_OPERATIONS,
 ];
 
 function assertDesktopPeerReadCaller(context: CanopyHandlerContext): void {
-  // Bound to a live lease on the launching desktop's proven peer connection.
   if (!context.lease)
     throw new CanopyOperationError({
       kind: 'not_found',
@@ -55,7 +55,6 @@ function assertDesktopPeerReadCaller(context: CanopyHandlerContext): void {
 }
 
 function assertOwnerLeaseCaller(context: CanopyHandlerContext): void {
-  // The host binds these operations to a lease; refused without one.
   if (!context.lease)
     throw new CanopyOperationError({
       kind: 'not_found',
@@ -70,9 +69,7 @@ function assertOwnerLeaseCaller(context: CanopyHandlerContext): void {
     throw canopyPermissionDeniedError();
 }
 
-/** Upper bound on a single daemon inspection scan (ms). */
 export const DESTRUCTIVE_JOURNAL_MAX_INSPECT_MS = 25_000;
-/** Drain headroom reserved before the wire `deadlineAt` so the daemon settles and replies before the client's local deadline abandons. */
 const DESTRUCTIVE_JOURNAL_DRAIN_MARGIN_MS = 5_000;
 
 function resolveInspectBudgetMs(deadlineAt: string | undefined): number {
@@ -91,43 +88,75 @@ function resolveInspectBudgetMs(deadlineAt: string | undefined): number {
   );
 }
 
-/**
- * The destructive lifecycle journal's store module on core-daemon (CAN-9912
- * D3-3b-1 / inspect). Writes remain owner-only on the owner's lease; reads run
- * for the launching desktop's proven peer on a live lease. Unreadable entries
- * are restored from their verified backup once, before the first owner write,
- * serialized through the store's exclusive barrier.
- */
-export function createDaemonDestructiveJournalModule(options: {
+export interface DaemonDestructiveJournalOptions {
   readonly dataRoot: string;
   readonly onRecovered?: (recovery: DestructiveJournalRecovery) => void;
-  /** Test-only crash injection. */
   readonly crashPoint?: (point: DestructiveJournalCrashPoint) => unknown;
-  /** Test-only override for the bounded entry-read cap. */
   readonly maxReadBytes?: number;
-}): RuntimeModule {
+  readonly isBeingRemoved?: WorktreeRemovalSlotsOptions['isBeingRemoved'];
+}
+
+export interface DaemonDestructiveJournal {
+  readonly store: DestructiveJournalStore;
+  readonly slots: WorktreeRemovalSlots;
+  readonly recover: () => Promise<void>;
+}
+
+export function createDaemonDestructiveJournal(
+  options: DaemonDestructiveJournalOptions,
+): DaemonDestructiveJournal {
+  const { isBeingRemoved, ...journalOptions } = options;
+  const warn = (message: string, context: unknown): void => {
+    const fields = [
+      'name',
+      'renamed',
+      'restored',
+      'code',
+      'spareName',
+      'slot',
+      'operationId',
+      'workspaceId',
+      'worktreeId',
+      'error',
+    ];
+    const entry = { level: 'warn', message, context };
+    const keys = [...Object.keys(entry), ...fields];
+    process.stderr.write(JSON.stringify(entry, keys) + '\n');
+  };
   const store = createDestructiveJournalStore({
-    warn: (message, context): void => {
-      const fields = ['name', 'renamed', 'restored', 'code', 'spareName'];
-      const entry = { level: 'warn', message, context };
-      const keys = [...Object.keys(entry), ...fields];
-      process.stderr.write(JSON.stringify(entry, keys) + '\n');
-    },
+    warn,
     windows: hostOperatingSystem() === 'win32',
     flushDirectory: (path) => flushDirectory(path),
     rename: renameWithRetry,
-    ...options,
+    heldBy: (name, records) => slots.journalHeldBy(name, records),
+    ...journalOptions,
   });
   let recovered: Promise<void> | undefined;
   const recover = (): Promise<void> =>
     (recovered ??= store.recover().then(
       (recovery) => options.onRecovered?.(recovery),
       (error: unknown) => {
-        // Never write past a recovery that did not run; the next write retries.
         recovered = undefined;
         throw error;
       },
     ));
+  const slots = createWorktreeRemovalSlots({
+    dataRoot: options.dataRoot,
+    journal: () => store,
+    recoverJournal: recover,
+    ...(isBeingRemoved && { isBeingRemoved }),
+    warn,
+  });
+  return { store, slots, recover };
+}
+
+export function createDaemonDestructiveJournalModule(
+  options: DaemonDestructiveJournalOptions & {
+    readonly journal?: DaemonDestructiveJournal;
+  },
+): RuntimeModule {
+  const { store, slots, recover } =
+    options.journal ?? createDaemonDestructiveJournal(options);
   return defineRuntimeModule({
     name: 'core.worktree.recovery.journal',
     plane: 'core',
@@ -196,7 +225,6 @@ export function createDaemonDestructiveJournalModule(options: {
                 retry: { kind: 'never' },
               });
             }
-            // Fixed text: raw filesystem errors name runtime paths.
             throw new CanopyOperationError({
               kind: 'internal',
               message: 'The worktree recovery journal could not be inspected.',
@@ -213,9 +241,9 @@ export function createDaemonDestructiveJournalModule(options: {
           assertOwnerLeaseCaller(context);
           try {
             await recover();
+            await slots.settled();
             return await store.write(params);
           } catch (error) {
-            // Fixed text: raw filesystem errors name runtime paths.
             if (!(error instanceof DestructiveJournalRefusedError))
               throw new CanopyOperationError({
                 kind: 'internal',
@@ -225,10 +253,13 @@ export function createDaemonDestructiveJournalModule(options: {
             throw new CanopyOperationError({
               kind: 'failed_precondition',
               code:
-                error.code === 'journal-conflict'
-                  ? 'core.worktree.recovery.journal.conflict'
-                  : 'core.worktree.recovery.journal.invalid',
+                error.code === 'journal-invalid'
+                  ? 'core.worktree.recovery.journal.invalid'
+                  : 'core.worktree.recovery.journal.conflict',
               message: error.message,
+              ...(error.code === 'journal-held' && {
+                details: { reason: 'removal_held' },
+              }),
               retry: { kind: 'never' },
             });
           }

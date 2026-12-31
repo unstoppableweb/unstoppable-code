@@ -49,24 +49,21 @@ export interface DaemonOrgMemberMultiRepoOptions {
   readonly overrides?: DaemonOrgMemberMultiRepoHostOverrides;
 }
 
-async function defaultEligible(
+export async function daemonOrgProjectEligible(
   options: Pick<
     DaemonOrgMemberMultiRepoOptions,
     'organizationProjectsAvailable' | 'readAccount'
   >,
   organizationId: string,
   pin: (id: string | null) => void,
-): Promise<boolean> {
+  cowork = false,
+): Promise<boolean | undefined> {
   if (!options.organizationProjectsAvailable() || !options.readAccount) {
     return false;
   }
   const read = await options.readAccount();
-  if (
-    read.kind !== 'ok' ||
-    !read.record ||
-    read.sessionExpired ||
-    read.credentialRefused
-  )
+  if (read.kind !== 'ok') return undefined;
+  if (!read.record || read.sessionExpired || read.credentialRefused)
     return false;
   pin(read.record.accountId);
   const record = read.record;
@@ -80,14 +77,10 @@ async function defaultEligible(
   return (
     Array.isArray(capabilities) &&
     capabilities.includes(ORG_PROJECTS_CAPABILITY) &&
-    capabilities.includes(ORG_MEMBER_CODE_PROJECTS_CAPABILITY)
+    (cowork || capabilities.includes(ORG_MEMBER_CODE_PROJECTS_CAPABILITY))
   );
 }
 
-/**
- * Core decides each creation and rollback. Only the existing desktop setup
- * service writes org_project_setups. It is never opened by this module.
- */
 export function createDaemonOrgMemberMultiRepoModule(
   options: DaemonOrgMemberMultiRepoOptions,
 ): RuntimeModule | undefined {
@@ -126,9 +119,15 @@ export function createDaemonOrgMemberMultiRepoModule(
             (await options.selectedOrganizationId()) !== organizationId
           )
             return false;
-          return defaultEligible(options, organizationId, (id): void => {
-            accountId = id ?? undefined;
-          });
+          return (
+            (await daemonOrgProjectEligible(
+              options,
+              organizationId,
+              (id): void => {
+                accountId = id ?? undefined;
+              },
+            )) === true
+          );
         }),
       inspect:
         options.overrides?.inspect ??

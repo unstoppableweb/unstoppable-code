@@ -1,34 +1,3 @@
-// Personal cloud project identity surface (CAN-5190).
-//
-// Serves the routes the desktop cloud project binding calls, so Electron
-// specs drive linking through the real IPC, binding engine, Cloud client and
-// `workspace.json` writer:
-//
-//   POST /api/v1/projects/personal/match           → match decision
-//   GET  /api/v1/projects/personal?deviceId=       → this device's list (CAN-5192)
-//   POST /api/v1/projects/personal                 → create (by creationKey)
-//   GET  /api/v1/projects/:id/manifest             → manifest
-//   PUT  /api/v1/projects/:id/manifest             → compare-and-set update
-//   GET  /api/v1/projects/:id/events?after=        → lifecycle events page
-//                                                    (opaque cursors; no
-//                                                    `after` reads from the
-//                                                    first event)
-//   POST /api/v1/projects/:id/instances/claim      → claim this device
-//   POST /api/v1/projects/instances/:id/complete   → mark the claim ready
-//   POST /api/v1/projects/instances/:id/detach     → release a device setup
-//   GET  /api/v1/projects/instances/:id/repositories
-//   PUT  /api/v1/projects/instances/:id/repositories
-//
-// Wire shapes: `packages/protocol/src/memory-sync/projects.ts`. Only keys
-// whose scenario has a `cloudProjects` slice are served; other keys fall
-// through to `routes/cloud.mjs`, so organization claims keep their own route.
-// State lives on the registered scenario (`scenario.cloudProjects`):
-//
-//   { projects: [manifest, ...], instances: [], events: { [projectId]: [] } }
-//
-// Deliberate differences from the web service: matching compares remote keys
-// only (no provider repository ids, no redirects), and a claim never expires.
-
 import { randomUUID } from 'node:crypto';
 import {
   getScenario,
@@ -72,7 +41,6 @@ function manifestOf(project) {
   };
 }
 
-/** Applies repository drafts the way the web service keeps repository ids. */
 function applyDrafts(project, drafts) {
   const repositories = drafts.map((draft, ordinal) => ({
     repositoryId: draft.repositoryId ?? randomUUID(),
@@ -130,9 +98,6 @@ function match(state, request) {
   };
 }
 
-// The wire format of `formatCloudProjectEventCursor` and
-// `parseCloudProjectEventCursor` in @canopy/protocol/memory-sync, which plain
-// Node cannot load here (its sources use extensionless imports).
 function formatCloudProjectEventCursor({ projectId, seq }) {
   return `pe1.${projectId}.${seq}`;
 }
@@ -148,7 +113,6 @@ function feedOf(state, projectId) {
   return state.events?.[projectId] ?? [];
 }
 
-/** Where a project's feed stands, as claims answer it. */
 function feedEnd(state, projectId) {
   return formatCloudProjectEventCursor({
     projectId,
@@ -156,11 +120,6 @@ function feedEnd(state, projectId) {
   });
 }
 
-/**
- * One page after `after` (null: from the first event), or null for a cursor
- * the service answers `400 invalid_cursor`: another project's, or one ahead
- * of the feed.
- */
 function eventsPage(state, projectId, after) {
   const feed = feedOf(state, projectId);
   const position = after === null ? null : parseCloudProjectEventCursor(after);
@@ -198,10 +157,6 @@ const COMPLETE = /^\/api\/v1\/projects\/instances\/([^/]+)\/complete$/;
 const DETACH = /^\/api\/v1\/projects\/instances\/([^/]+)\/detach$/;
 const SELECTION = /^\/api\/v1\/projects\/instances\/([^/]+)\/repositories$/;
 
-/**
- * Handle a cloud project identity request. Returns `true` when it answered,
- * `false` to let the next surface try.
- */
 export async function handleCloudProjectsRequest(request, response, url) {
   const pathname = url.pathname;
   if (!pathname.startsWith('/api/v1/projects/')) return false;

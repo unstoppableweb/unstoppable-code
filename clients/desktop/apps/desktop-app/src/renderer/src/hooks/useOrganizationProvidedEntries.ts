@@ -10,11 +10,6 @@ import { useOrganizationLayerStore } from '@/stores/organizationLayerStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
-/**
- * Customize's list with what organizations pushed to this computer's
- * projects (CAN-6237): each organization project's layer, read the way its
- * chats read it.
- */
 export function useOrganizationProvidedEntries(
   entries: readonly UnifiedPluginEntry[],
 ): readonly UnifiedPluginEntry[] {
@@ -24,7 +19,6 @@ export function useOrganizationProvidedEntries(
   const organizations = useWorkspaceContextStore(
     (store) => store.state.organizations,
   );
-  // A layer belongs to the workspace; any one of its chat targets reads it.
   const targets = useMemo(
     () =>
       projects.flatMap((project) => {
@@ -46,7 +40,6 @@ export function useOrganizationProvidedEntries(
     [projects],
   );
   useEffect(() => {
-    // The store's own listeners keep a loaded view fresh; read only new ones.
     const loaded = useOrganizationLayerStore.getState().views;
     for (const target of targets)
       if (loaded[`${target.projectId}/${target.worktreeId}`] === undefined)

@@ -18,11 +18,6 @@ function hasExistingFocusTarget(): boolean {
   );
 }
 
-/**
- * Focuses the visible New Task composer after it mounts and after every Home
- * navigation request. The page-only gate prevents an always-mounted embedded
- * Home surface from competing for focus.
- */
 export function useHomeComposerAutofocus(
   editor: ChatEditor,
   enabled: boolean,
@@ -37,13 +32,7 @@ export function useHomeComposerAutofocus(
     let frame: number | undefined;
     const requestFocus = (preserveExistingFocus = false): void => {
       frame = window.requestAnimationFrame(() => {
-        // A dialog can open after this frame is scheduled but before it runs.
-        // Let the modal keep the focus its trap assigned instead of moving
-        // keyboard input back into the obscured Home composer.
         if (hasVisibleModal()) return;
-        // When startup mounted while the app window was inactive, a user or
-        // automation can focus another control before the window-focus event
-        // arrives. That interaction supersedes the queued startup autofocus.
         if (preserveExistingFocus && hasExistingFocusTarget()) return;
         focusEditor(editor);
       });

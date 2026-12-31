@@ -91,7 +91,6 @@ const message = z
     role: z.enum(['user', 'assistant', 'system']),
     blocks: z.array(portableBlock),
     timestamp: z.number(),
-    /** Revision 2: an assistant message's meter, when Core recorded one. */
     meter: CoreChatMessageMeterSchema.optional(),
   })
   .catchall(extension);
@@ -103,6 +102,111 @@ const tab = z
     createdAt: z.string(),
   })
   .catchall(extension);
+
+export const CORE_CHAT_EVENT_PORTABLE_TAB_FIELDS = [
+  'title',
+  'customTitle',
+  'description',
+  'fileViewMode',
+  'pinned',
+  'planMode',
+  'approvalMode',
+  'thinkingLevel',
+  'thinkingLevelExplicit',
+  'model',
+  'modelSelectionMode',
+  'modelExplicitlyChosen',
+  'providerType',
+  'executionHarness',
+  'executionHarnessExplicitlyChosen',
+  'codexFastModeEnabled',
+  'modelConfig',
+  'interfaceMode',
+  'unread',
+  'hasOutstandingProposal',
+  'latestRevisionNumber',
+  'proposalMode',
+  'trackedPlanId',
+  'trackedPlanReviewStatus',
+  'autoArchive',
+  'lastAcceptedUserMessageId',
+] as const;
+
+export const CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY = 'unreadTabFields';
+
+export const CORE_CHAT_HOST_ONLY_TAB_FIELDS: ReadonlySet<string> = new Set([
+  'remoteTurnLatch',
+  'remoteTurnPendingBind',
+  'guessedSdkSessionId',
+]);
+
+export function coreChatEventUnreadTabFields(
+  storedTab: object,
+): readonly string[] {
+  const carried = new Set<string>([
+    ...CORE_CHAT_EVENT_PORTABLE_TAB_FIELDS,
+    ...CORE_CHAT_EVENT_TAB_IDENTITY_FIELDS,
+  ]);
+  return Object.entries(storedTab)
+    .filter(
+      ([key, value]) =>
+        !carried.has(key) &&
+        !CORE_CHAT_HOST_ONLY_TAB_FIELDS.has(key) &&
+        value !== undefined,
+    )
+    .map(([key]) => key)
+    .sort();
+}
+
+export function withCoreChatEventUnreadTabFields(
+  committed: { readonly changes: readonly unknown[] },
+  item: object,
+): object {
+  const unreadByTabId = new Map<string, readonly string[]>();
+  for (const change of committed.changes) {
+    if (typeof change !== 'object' || change === null) continue;
+    if (Reflect.get(change, 'type') !== 'tab.upserted') continue;
+    const tab: unknown = Reflect.get(change, 'tab');
+    if (typeof tab !== 'object' || tab === null) continue;
+    const tabId: unknown = Reflect.get(tab, 'id');
+    if (typeof tabId !== 'string') continue;
+    unreadByTabId.set(tabId, coreChatEventUnreadTabFields(tab));
+  }
+  if (unreadByTabId.size === 0) return item;
+  const changes: unknown = Reflect.get(item, 'changes');
+  if (!Array.isArray(changes)) return item;
+  return {
+    ...item,
+    changes: changes.map((change: unknown) => {
+      if (
+        typeof change !== 'object' ||
+        change === null ||
+        Reflect.get(change, 'type') !== 'tab.upserted'
+      )
+        return change;
+      const changeTab: unknown = Reflect.get(change, 'tab');
+      const tabId: unknown =
+        typeof changeTab === 'object' && changeTab !== null
+          ? Reflect.get(changeTab, 'id')
+          : undefined;
+      const unread =
+        typeof tabId === 'string' ? unreadByTabId.get(tabId) : undefined;
+      return unread === undefined
+        ? change
+        : { ...change, [CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY]: unread };
+    }),
+  };
+}
+
+export const CORE_CHAT_EVENT_TAB_IDENTITY_FIELDS = [
+  'id',
+  'createdAt',
+  'kind',
+  'messages',
+  'transcript',
+  'transcriptLoaded',
+  'transcriptWindow',
+] as const;
 export const CoreChatInitiatedChangeSchema = z
   .strictObject({
     type: z.literal('chat.initiated'),
@@ -117,12 +221,6 @@ export type CoreChatInitiatedChange = z.output<
   typeof CoreChatInitiatedChangeSchema
 >;
 
-/**
- * Revision 4's replay rule (CAN-4174): `chat.initiated` is live presentation
- * intent. A client acts on it only when it was accepted at or after the
- * client attached; one accepted earlier, such as a batch replayed to a
- * client that resumed behind its cursor, is history and asks for nothing.
- */
 export function chatInitiatedIsLive(
   change: Pick<CoreChatInitiatedChange, 'acceptedAt'>,
   attachedAt: string,
@@ -216,10 +314,6 @@ const chatChange = z.discriminatedUnion('type', [
         .catchall(extension),
     })
     .catchall(extension),
-  /**
-   * The chat's agent tasks (subagents and background shells) as they stand,
-   * replacing any earlier list; served by the web core only (CAN-5976).
-   */
   z
     .strictObject({
       type: z.literal('agent_tasks.replaced'),
@@ -227,11 +321,6 @@ const chatChange = z.discriminatedUnion('type', [
       tasks: z.array(extension).max(256),
     })
     .catchall(extension),
-  /**
-   * Revision 5 (CAN-6746): the chat's paused wake turns and background work,
-   * as `core.chat.agentWork.get` reads them, sent when either changed; served
-   * by the web core only.
-   */
   z
     .strictObject({
       type: z.literal('agent_work.changed'),
@@ -271,10 +360,6 @@ const chatChange = z.discriminatedUnion('type', [
       unread: z.boolean(),
     })
     .catchall(extension),
-  /**
-   * The chat's sandbox state changed (CAN-6766), as the snapshot's `sandbox`
-   * reports it; served by the web core only.
-   */
   z
     .strictObject({
       type: z.literal('sandbox.changed'),
@@ -282,14 +367,6 @@ const chatChange = z.discriminatedUnion('type', [
       sandbox: CoreChatSandboxSchema,
     })
     .catchall(extension),
-  /**
-   * Revision 4 (CAN-4174): initiated work sent `userMessageId` into this chat
-   * and the message was accepted, in the same batch. `origin` names what
-   * started it. `presentation` is intent for any attached client, never an
-   * instruction to a particular one: `focus` means bring this chat to the
-   * person's attention as that client's surface does, `none` means leave
-   * the person's current view alone.
-   */
   CoreChatInitiatedChangeSchema,
 ]);
 
@@ -299,12 +376,10 @@ export const CoreChatEventsParamsSchema = z.strictObject({
     z.strictObject({
       projectId: id,
       worktreeId: id,
-      /** Revision 6: the one chat of the task to stream; a recipient's must. */
       chatId: id.optional(),
     }),
   ]),
   cursor: CanopyStreamCursorSchema.nullable().optional(),
-  /** Revision 2 to 6 output, sent only when the runtime advertises it. */
   revision: z
     .union([
       z.literal(CORE_CHAT_EVENTS_SCHEMA_REVISION),

@@ -25,7 +25,7 @@ import {
   type UnshareRunRequest,
   type UnshareRunResponse,
 } from '@canopy/desktop-shared/types';
-import { shareRun } from '../lib/shared-run-sync';
+import { shareRun, stopSharing } from '../lib/shared-run-sync';
 import { getShareRunEligibilityInDaemon } from '../lib/daemon-telemetry-sync-route';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { getObservabilityService } from '../observability';
@@ -56,16 +56,6 @@ function validateSessionRef(request: {
   validateId(request.chatId, 'chatId');
 }
 
-/**
- * Comment thread ids are server-minted with a client prefix — today always
- * `web:<uuid>`, since the server mints the id regardless of whether the create
- * arrived from the web app or from this desktop call-through. They intentionally
- * do NOT satisfy `validateId`'s `[a-z0-9-]` shape. Bound them to the server's
- * `VarChar(128)` column and reject control characters / path separators
- * instead; the id is then percent-encoded into the request path. The character
- * class stays permissive enough to accept a differently-prefixed id if the
- * server ever mints one.
- */
 function validateCommentThreadId(threadId: string): void {
   if (
     typeof threadId !== 'string' ||
@@ -77,14 +67,6 @@ function validateCommentThreadId(threadId: string): void {
   }
 }
 
-/**
- * Whether a chat's run can be shared (CAN-9910), asked of core-daemon, which
- * judges the owner org's policy and the chat's audit history the share itself
- * is built from. Finished turns main still buffers are flushed to the audit
- * day files first (best effort: a failed flush still asks), so a just-finished
- * chat is not reported as having no activity. The selected workspace context
- * is sent with the probe, as it is with the share.
- */
 export async function shareRunEligibilityForWindow(
   request: ShareRunEligibilityRequest,
 ): Promise<ShareRunEligibilityResponse> {
@@ -117,7 +99,6 @@ export async function shareRunEligibilityForWindow(
       };
 }
 
-/** The window's run share, which App Advisor's runs.share shares (CAN-6003). */
 export async function shareRunForWindow(
   request: ShareRunRequest,
 ): Promise<ShareOperationResult<ShareRunResponse>> {
@@ -131,60 +112,46 @@ export async function shareRunForWindow(
   return toShareOperationResult(() => shareRun(request));
 }
 
-/** The window's run unshare, which App Advisor's runs.unshare shares (CAN-6003). */
 export async function unshareRunForWindow(
   request: UnshareRunRequest,
 ): Promise<UnshareRunResponse> {
   validateSessionRef(request);
-  // Cancel any pending auto-reshare for this session first, so unsharing
-  // can't be undone by a debounced timer resurrecting the deleted grant.
   getSharedRunAutoUpdater().cancelPending(
     request.projectId,
     request.worktreeId,
     request.chatId,
   );
-  // core-daemon deletes the hosted run and ends its comment watch (CAN-9910).
-  const { unshared } = await unsharePublicationRun({
-    projectId: request.projectId,
-    worktreeId: request.worktreeId,
-    chatId: request.chatId,
-  });
+  const { unshared } = await stopSharing(request, (accountId) =>
+    unsharePublicationRun(
+      {
+        projectId: request.projectId,
+        worktreeId: request.worktreeId,
+        chatId: request.chatId,
+      },
+      accountId,
+    ),
+  );
   return { unshared };
 }
 
-/**
- * `runs:comments:list` as a projection of `core.publication.comment.list`.
- * The comments window (and Remote Control's) lists when it opens, so it also
- * asks for an early poll of every watched run, which main throttles to one a
- * minute (CAN-10301 A3). An agent's read goes to the dispatcher directly and
- * asks for none.
- */
 export function listRunCommentsForIpc(
   dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
   caller: CanopyCallerDescriptor,
   request: ListRunCommentsRequest,
-  requestPoll: () => Promise<void> = () => requestPublicationCommentPoll(),
 ): Promise<ListRunCommentsResponse> {
   validateSessionRef(request);
-  void requestPoll();
+  void requestPublicationCommentPoll();
   return dispatcher.query('core.publication.comment.list', request, {
     caller,
   });
 }
 
-/**
- * `runs:comments:markSeen` as a projection of
- * `core.publication.comment.markSeen` (CAN-4169): a run nobody watches reads
- * as nothing seen and nothing unread, and a failed write rejects with its
- * own error, as before the move.
- */
 export async function markRunCommentsSeenForIpc(
   dispatcher: Pick<DesktopCanopyDispatcher, 'instruction'>,
   caller: CanopyCallerDescriptor,
   request: MarkRunCommentsSeenRequest,
 ): Promise<MarkRunCommentsSeenResponse> {
   validateSessionRef(request);
-  // A hosted run id is a UUID; anything else is refused here (review 8).
   if (
     request.externalId !== undefined &&
     (typeof request.externalId !== 'string' || !isUuid(request.externalId))
@@ -215,11 +182,8 @@ export async function markRunCommentsSeenForIpc(
     };
   } catch (error) {
     if (!(error instanceof CanopyOperationError)) throw error;
-    // Only the daemon's own "not watched" answer; any other not_found (an
-    // expired lease, say) rejects, so the renderer records the failure.
     if (isNotWatchedMark(error))
       return { lastSeenCommentRevision: 0, unreadCommentCount: 0 };
-    // A Node errno error may come from another realm, which instanceof misses.
     if (
       error.payload.kind === 'internal' &&
       (error.runtimeCause instanceof Error ||
@@ -230,16 +194,6 @@ export async function markRunCommentsSeenForIpc(
   }
 }
 
-/**
- * A composer's per-draft send key (CAN-10347), or undefined for a fresh key
- * per call. It's safe to take from the renderer or a paired controller. Every
- * comment-write ledger keeps the params' fingerprint, so the same key with a
- * different body is refused as a conflict rather than deduped. Keys are scoped
- * to their writer: the in-process ledger's caller principal, or core-daemon's
- * session with main, and every write from this desktop goes as its one
- * signed-in Cloud account. A colliding key can at most replay that account's
- * identical write.
- */
 function draftSendKey(options: unknown): string | undefined {
   if (options === undefined || options === null) return undefined;
   const key: unknown =
@@ -252,8 +206,6 @@ function draftSendKey(options: unknown): string | undefined {
   return key;
 }
 
-// The runs:comments list channel projects core.publication.comment.list with
-// only the grants it needs.
 const READ_GRANTS = [PUBLICATION_GRANTS.read, 'core.workspace.read'] as const;
 
 export function registerRunsHandlers(

@@ -5,10 +5,6 @@ const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 const FIRST_SWEEP_DELAY_MS = 60 * 1000;
 let sweepTimer: NodeJS.Timeout | null = null;
 
-/**
- * Deletes a closed or archived chat's agent secrets, the revoked and
- * replaced values it kept for redaction too. Never throws.
- */
 export async function revokeClosedChatSecrets(
   scope: ChatSecretScope,
 ): Promise<void> {
@@ -21,12 +17,13 @@ export async function revokeClosedChatSecrets(
   }
 }
 
-/** Completes the vault write before a caller can acknowledge or reopen a chat. */
 export async function revokeClosedChatSecretsDurably(
   scope: ChatSecretScope,
+  cutoffMs?: number,
+  closeId?: string,
 ): Promise<void> {
   const store = getChatSecretStore();
-  const removed = await store.endChat(scope);
+  const removed = await store.endChat(scope, cutoffMs, closeId);
   if (removed.length)
     await store.audit({
       event: 'revoked',
@@ -36,7 +33,6 @@ export async function revokeClosedChatSecretsDurably(
     });
 }
 
-/** Deletes every chat secret of a worktree or work entry being removed. Never throws. */
 export async function revokeScopeChatSecrets(scope: {
   projectId: string;
   worktreeId: string;
@@ -67,11 +63,6 @@ async function sweep(): Promise<void> {
   }
 }
 
-/**
- * Deletes chat secrets seven days after they were given: shortly after
- * startup, then hourly. Reads also skip expired values, so the sweep only
- * bounds how long ciphertext stays on disk.
- */
 export function startChatSecretExpirySweep(): void {
   if (sweepTimer) return;
   const first = setTimeout(() => {

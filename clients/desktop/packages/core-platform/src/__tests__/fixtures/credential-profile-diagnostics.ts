@@ -1,7 +1,6 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { basename } from 'node:path';
 
-/** Read bounded head/tail evidence even when B did not reach its first stage. */
 export function readCredentialProfileDiagnostic(
   file: string,
   limit = 4096,

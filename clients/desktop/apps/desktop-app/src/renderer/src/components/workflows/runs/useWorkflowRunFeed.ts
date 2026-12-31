@@ -47,33 +47,20 @@ import { resolveAutomationRunDestination } from '../../automations/resolveAutoma
 import { watcherDestinationDisplay } from '../../watchers/watcherDisplay';
 
 export interface WorkflowRunFeed {
-  /** Every row of the current context, active first, then newest. */
   readonly rows: readonly WorkflowRunRow[];
-  /** Running, waiting or watching: the Runs tab's count. */
   readonly activeCount: number;
   readonly executionsById: ReadonlyMap<string, ExecutionSummary>;
   readonly runsById: ReadonlyMap<string, ScheduledActivityRun>;
   readonly watchersById: ReadonlyMap<string, AppAdvisorWatcherSummary>;
-  /** Cloud runs by execution id, while the feed lists them (CAN-6326). */
   readonly cloudRunsById: ReadonlyMap<string, WorkerPipelineExecutionView>;
-  /** The executions could not be listed. */
   readonly error: string | null;
-  /** The cloud runs could not be listed; the ones listed before are kept. */
   readonly cloudError: string | null;
-  /** The first load of the executions or the automations has not finished. */
   readonly loading: boolean;
-  /** Older automation runs may follow. */
   readonly hasMore: boolean;
-  /** Older cloud runs may follow. */
   readonly cloudHasMore: boolean;
   readonly loadingMore: boolean;
-  /** The last Load more could not read some automation's older runs. */
   readonly loadMoreFailed: boolean;
   readonly loadMore: () => void;
-  /**
-   * Every scheduled run loaded: the recent ones and the older pages Load
-   * more read, newest first. The Schedule tab draws its marks from them.
-   */
   readonly automationRuns: readonly ScheduledActivityRun[];
 }
 
@@ -81,23 +68,9 @@ interface RunFeedSources {
   readonly activities: readonly ScheduledActivity[];
   readonly recentRuns: readonly ScheduledActivityRun[];
   readonly scope: AutomationScope;
-  /** The automations' first load has not finished. */
   readonly automationsLoading: boolean;
-  /**
-   * Load more reads only this automation's history, for a runs list narrowed
-   * to it. Every automation's otherwise.
-   */
   readonly historyActivityId?: string;
-  /**
-   * Workflow names by ID, so a scheduled run whose schedule stored only the
-   * workflow's ID still names it. Without one, such a run says "a workflow".
-   */
   readonly workflowNames?: ReadonlyMap<string, string>;
-  /**
-   * Scope rules that replace the context's, for a feed narrowed to one
-   * workspace (the workspace Workflows panel). The context still scopes
-   * Load more.
-   */
   readonly predicates?: Pick<
     RunFeedInput,
     | 'activityInScope'
@@ -107,11 +80,6 @@ interface RunFeedSources {
   >;
 }
 
-/**
- * Every chat tab's label, keyed `project/worktree/chat`. The object keeps its
- * identity until a label changes, so the rows that read it are not rebuilt
- * for each message a chat streams.
- */
 export function useChatTabTitles(): Readonly<Record<string, string>> {
   return useChatStore(
     useShallow((state) => {
@@ -126,11 +94,6 @@ export function useChatTabTitles(): Readonly<Record<string, string>> {
   );
 }
 
-/**
- * Whether a run with no live project belongs to the selected context. Its
- * recorded owner decides; a run that recorded none stays in Personal, and one
- * whose recorded owner cannot be read belongs to no context.
- */
 export function unprojectedExecutionInContext(
   executionContext: string | undefined,
   context: WorkspaceContext | undefined,
@@ -142,7 +105,6 @@ export function unprojectedExecutionInContext(
   return owner !== null && isSameWorkspaceContext(owner, context);
 }
 
-/** Actions the existing execution handlers allow for one run. */
 export function executionRunActions(
   execution: ExecutionSummary,
 ): readonly WorkflowRunAction[] {
@@ -152,16 +114,10 @@ export function executionRunActions(
   if (!finished) actions.push('cancel');
   if (canRetryExecution(execution)) actions.push('retry');
   if (canRerunExecution(execution)) actions.push('rerun');
-  // A run still in progress stays listed, as on the old run rows.
   if (finished) actions.push('hide');
   return actions;
 }
 
-/**
- * The desktop Runs feed (CAN-3981): the global execution projection, the
- * automation runs the store keeps hot plus any older pages loaded here, and
- * the watchers, scoped to the sidebar's Personal/organization context.
- */
 export function useWorkflowRunFeed({
   activities,
   recentRuns,
@@ -184,15 +140,11 @@ export function useWorkflowRunFeed({
   );
   const projects = useProjectsStore((state) => state.projects);
   const chatTitles = useChatTabTitles();
-  // Cloud runs join the feed only while the web core manifest says they are
-  // available (CAN-6085); otherwise nothing about the feed changes. A feed
-  // narrowed to one workspace lists none: cloud runs belong to no project yet.
   const { pipelineCloudRuns } = usePipelineCloudRuns();
   const listsCloud = pipelineCloudRuns === true && predicates === undefined;
   const cloud = useCloudPipelineRuns(listsCloud);
   const cloudRuns = listsCloud ? cloud.state.runs : undefined;
 
-  // Older automation runs, loaded on demand and merged behind the hot window.
   const [olderRuns, setOlderRuns] = useState<readonly ScheduledActivityRun[]>(
     [],
   );
@@ -215,7 +167,6 @@ export function useWorkflowRunFeed({
     });
   }, [activeWatchers, completedWatchers]);
 
-  // The window's Bot names, `null` while Bots is off (CAN-8596).
   const botDirectory = useBotIdentityDirectory();
 
   const rows = useMemo(() => {
@@ -225,10 +176,8 @@ export function useWorkflowRunFeed({
     const projectIdsInContext = new Set(
       scope.projectsInContext.map((project) => project.id),
     );
-    // Whatever belongs to no project stays in Personal.
     const unownedInScope =
       scope.context === undefined || scope.context.kind === 'personal';
-    // Each recorded owner string is parsed once per build of the rows.
     const parsedOwners = new Map<string, WorkspaceContext | null>();
     const parseOwner = (value: string): WorkspaceContext | null => {
       const cached = parsedOwners.get(value);
@@ -244,15 +193,12 @@ export function useWorkflowRunFeed({
     ): string | undefined => chatTitles[`${projectId}/${worktreeId}/${chatId}`];
     return buildWorkflowRunRows({
       executions,
-      // A listing in flight may hold runs that started since the last one.
       executionsKnown: executionsLoaded && !executionsLoading && error === null,
       runs,
       activities,
       watchers,
       activityInScope: scope.inContext,
       orphanRunInScope: () => unownedInScope,
-      // A run with no live project is filed by the owner it recorded; one
-      // that recorded none stays in Personal.
       executionInScope: (execution) =>
         execution.project_id === undefined ||
         !projectsById.has(execution.project_id)
@@ -265,7 +211,6 @@ export function useWorkflowRunFeed({
             projectIdsInContext.has(execution.project_id),
       watcherInScope: scope.watcherInContext,
       cloudRuns,
-      // A cloud run belongs to no project yet, so its recorded owner files it.
       cloudRunInScope: (view) =>
         unprojectedExecutionInContext(
           view.execution.owner ?? undefined,
@@ -331,7 +276,6 @@ export function useWorkflowRunFeed({
     workflowNames,
   ]);
 
-  /** The automations Load more reads older runs from. */
   const candidates = useMemo(
     () =>
       activitiesWithRunHistory(
@@ -343,7 +287,6 @@ export function useWorkflowRunFeed({
       ),
     [activities, historyActivityId, runs, scope.inContext],
   );
-  // A load that is still running finishes against the list as it is then.
   const candidatesRef = useRef(candidates);
   candidatesRef.current = candidates;
 
@@ -358,8 +301,6 @@ export function useWorkflowRunFeed({
       setExhausted(true);
       return;
     }
-    // Fan out to every in-scope automation that has run, and skip the ones
-    // whose history is fully loaded.
     const cursors = cursorsRef.current;
     const unfinished = (): ScheduledActivity[] =>
       candidatesRef.current.filter(
@@ -372,16 +313,12 @@ export function useWorkflowRunFeed({
     loadingMoreRef.current = true;
     setLoadingMore(true);
     void (async (): Promise<void> => {
-      // This load reads the automations listed when it began; one that
-      // appears meanwhile is read by the next Load more.
       const { loaded, failed } = await loadOlderAutomationRuns({
         activities: candidates,
         cursors,
         listedRunIds: new Set(runs.map((run) => run.id)),
         listRuns: (request) => api.listRuns(request),
       });
-      // The context changed while this load ran: its cursors and flags belong
-      // to a feed that is no longer shown.
       if (cursorsRef.current !== cursors) return;
       setOlderRuns((current) => mergeAutomationRuns(current, loaded));
       setLoadMoreFailed(failed);
@@ -391,15 +328,12 @@ export function useWorkflowRunFeed({
     })();
   }, [candidates, cloudHasMore, cloudStore, runs]);
 
-  // Another context lists other automations, so their cursors start over.
   const contextKey =
     scope.context === undefined
       ? 'unscoped'
       : scope.context.kind === 'personal'
         ? 'personal'
         : scope.context.organizationId;
-  // An automation that ran for the first time since the last Load more has
-  // history to read again. One that left the list does not.
   const knownHistoryRef = useRef<ReadonlySet<string>>(new Set());
   useEffect(() => {
     const known = knownHistoryRef.current;
@@ -416,7 +350,6 @@ export function useWorkflowRunFeed({
     setOlderRuns([]);
     setExhausted(false);
     setLoadMoreFailed(false);
-    // A load still running for the previous context no longer blocks this one.
     loadingMoreRef.current = false;
     setLoadingMore(false);
   }, [contextKey]);

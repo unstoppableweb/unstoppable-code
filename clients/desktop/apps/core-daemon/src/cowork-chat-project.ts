@@ -20,12 +20,6 @@ export interface DaemonCoworkChatProjectOptions extends CoreCoworkChatProjectMod
   readonly cloudAccount?: DaemonCloudAccountServices;
 }
 
-/**
- * CAN-9912 L6: core-daemon module serving Cowork (chat project) instructions,
- * template building & sharing (Collections + skills + MCP + Cloud + plugin
- * pins + W5 manifest metadata), default Cowork provisioning, and organization
- * default Chats binding.
- */
 export function createDaemonCoworkChatProjectModule(
   options: DaemonCoworkChatProjectOptions,
 ): RuntimeModule {

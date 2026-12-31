@@ -1,26 +1,17 @@
 import type { BrowserRectangle } from '@canopy/execution-engine/types/browser';
 
-/**
- * One node of the pierced `DOM.getDocument({ depth: -1, pierce: true })`
- * tree. This tree is the model's only source of structure: light children,
- * open, closed and user-agent shadow roots, and same-process frame documents.
- * Pseudo-elements, template content and distributed-node lists are dropped.
- */
 export interface DomTreeNode {
-  /** Frontend ID, valid only until the session's next `DOM.getDocument`. */
   nodeId: number;
   backendNodeId: number;
   nodeType: number;
   nodeName: string;
   nodeValue: string;
   attributes: Record<string, string>;
-  /** Set by Chromium on frame owner elements and on each `<html>` element. */
   frameId?: string;
   shadowRootType?: 'open' | 'closed' | 'user-agent';
   children: DomTreeNode[];
   shadowRoots: DomTreeNode[];
   contentDocument?: DomTreeNode;
-  /** A `<slot>` with assigned nodes renders them instead of its children. */
   hasAssignedNodes: boolean;
   parent?: DomTreeNode;
 }
@@ -30,27 +21,15 @@ export interface DecodedDomTree {
   byBackendNodeId: Map<number, DomTreeNode>;
 }
 
-/**
- * DOMSnapshot data for one node, looked up by backend node ID. The snapshot
- * walks the flat tree, so it has no shadow-root nodes and omits unslotted
- * light children; it is never used for structure.
- */
 export interface SnapshotNodeInfo {
   documentIndex: number;
-  /** First layout entry only: Chromium repeats pseudo-element boxes. */
   bounds?: BrowserRectangle;
-  /** `clientLeft`, `clientTop`, `clientWidth`, `clientHeight`. */
   clientRect?: BrowserRectangle;
   computedStyles: Record<string, string>;
   inputValue?: string;
   textValue?: string;
   inputChecked: boolean;
   optionSelected: boolean;
-  /**
-   * The snapshot's own `type` and `autocomplete` attributes. The snapshot is
-   * captured at a different instant from `DOM.getDocument`, so secrecy is
-   * classified with both.
-   */
   type?: string;
   autocomplete?: string;
 }
@@ -59,6 +38,7 @@ export interface SnapshotDocumentInfo {
   documentIndex: number;
   frameId: string;
   documentURL: string;
+  baseURL?: string;
   title: string;
   rootBackendNodeId?: number;
   scrollOffsetX: number;
@@ -67,11 +47,9 @@ export interface SnapshotDocumentInfo {
   contentHeight: number;
 }
 
-/** A whitespace-only text node, positioned by its flat-tree neighbors. */
 export interface SnapshotWhitespaceText {
   backendNodeId: number;
   parentBackendNodeId: number;
-  /** The previous non-pseudo sibling in the snapshot, if any. */
   previousBackendNodeId?: number;
   value: string;
 }
@@ -92,7 +70,6 @@ export const PAGE_MODEL_COMPUTED_STYLES: readonly string[] = [
   'cursor',
   'pointer-events',
   'position',
-  // With clientRects, these give an iframe owner's content-box origin.
   'padding-left',
   'padding-top',
 ];
@@ -158,10 +135,6 @@ function decodeShadowRootType(
   return 'invalid';
 }
 
-/**
- * Decodes the pierced document tree iteratively, so deep pages cannot exhaust
- * the stack. Any malformed node rejects the whole tree.
- */
 export function decodeDomTree(value: unknown): DecodedDomTree | undefined {
   if (!isRecord(value) || !isRecord(value.root)) return undefined;
   const byBackendNodeId = new Map<number, DomTreeNode>();
@@ -228,7 +201,6 @@ export function decodeDomTree(value: unknown): DecodedDomTree | undefined {
     const shadowRoots =
       raw.shadowRoots === undefined ? [] : arrayValue(raw.shadowRoots);
     if (!children || !shadowRoots) return undefined;
-    // Pushed in reverse so each list is appended in document order.
     if (raw.contentDocument !== undefined && raw.contentDocument !== null) {
       pending.push({
         raw: raw.contentDocument,
@@ -247,23 +219,12 @@ export function decodeDomTree(value: unknown): DecodedDomTree | undefined {
   return { root, byBackendNodeId };
 }
 
-/**
- * Restores whitespace-only text nodes that `DOM.getDocument` omitted (the
- * session's first `DOM.enable` lacked `includeWhitespace: 'all'`) from the
- * snapshot, which always reports them. A node is placed only where the flat
- * tree equals the DOM tree: under an element or document that hosts no
- * author shadow root and is not a slot with assigned nodes, or directly in a
- * host's shadow root. Returns the number of restored nodes.
- */
 export function restoreWhitespaceText(
   tree: DecodedDomTree,
   whitespaceTexts: readonly SnapshotWhitespaceText[],
 ): number {
-  // Group by container, then rebuild each child list once: linear in the
-  // number of children and restored nodes, however wide a sibling list is.
   interface Insertions {
     atStart: DomTreeNode[];
-    /** Nodes to place after the child (or restored node) with this ID. */
     after: Map<number, DomTreeNode[]>;
     known: Set<number>;
   }
@@ -294,11 +255,8 @@ export function restoreWhitespaceText(
       byContainer.set(container, insertions);
     }
     const previous = text.previousBackendNodeId;
-    // The snapshot lists siblings in order, so a restored previous sibling
-    // is already known when its successor arrives.
     if (previous !== undefined && !insertions.known.has(previous)) continue;
     const node: DomTreeNode = {
-      // Never a query root or a match: real frontend IDs are positive.
       nodeId: -text.backendNodeId,
       backendNodeId: text.backendNodeId,
       nodeType: 3,
@@ -324,7 +282,6 @@ export function restoreWhitespaceText(
     const rebuilt: DomTreeNode[] = [];
     const pending: DomTreeNode[] = [];
     const emit = (node: DomTreeNode): void => {
-      // Iterative, since restored nodes can chain after one another.
       pending.push(node);
       while (pending.length > 0) {
         const next = pending.pop();
@@ -411,11 +368,6 @@ interface DecodedLayoutItem {
   computedStyles: Record<string, string>;
 }
 
-/**
- * Keeps the first layout entry per node. Chromium emits more than one entry
- * for a node with several boxes (`::marker`, `::before` with content), and a
- * repeated node is never a reason to reject the document.
- */
 function decodeLayout(
   value: unknown,
   strings: readonly string[],
@@ -480,10 +432,6 @@ function decodeLayout(
 
 const WHITESPACE_ONLY = /^\s+$/;
 
-/**
- * Whitespace-only text nodes with their flat-tree parent and previous
- * sibling, so they can be restored when `DOM.getDocument` omitted them.
- */
 function collectWhitespaceTexts(
   rawNodes: Record<string, unknown>,
   backendNodeIds: unknown[],
@@ -529,7 +477,6 @@ function collectWhitespaceTexts(
   return true;
 }
 
-/** Reads `type` and `autocomplete` from a snapshot attribute list. */
 function decodeSecretAttributes(
   value: unknown,
   strings: readonly string[],
@@ -631,6 +578,7 @@ function decodeSnapshotDocument(
   }
   const frameId = readString(value.frameId, strings);
   const documentURL = readString(value.documentURL, strings);
+  const baseURL = readString(value.baseURL, strings);
   const title = readString(value.title, strings);
   if (
     frameId === undefined ||
@@ -645,6 +593,7 @@ function decodeSnapshotDocument(
     documentIndex,
     frameId,
     documentURL,
+    ...(baseURL === undefined ? {} : { baseURL }),
     title,
     ...(rootBackendNodeId === undefined ? {} : { rootBackendNodeId }),
     scrollOffsetX: cssOrZero(value.scrollOffsetX),
@@ -654,16 +603,6 @@ function decodeSnapshotDocument(
   };
 }
 
-/**
- * Decodes `DOMSnapshot.captureSnapshot` into a lookup by backend node ID.
- * `styleNames` must be the `computedStyles` list the snapshot was taken with.
- *
- * Chromium reports layout `bounds`, document scroll offsets and content
- * sizes in layout units: CSS pixels times the device scale factor and page
- * zoom (`layoutZoom`, see `decodeLayoutZoom`). They are divided back to CSS
- * pixels here, the space of `clientRects`, computed styles, `DOM.getBoxModel`
- * and the `css*` layout metrics.
- */
 export function decodeDOMSnapshot(
   value: unknown,
   styleNames: readonly string[] = PAGE_MODEL_COMPUTED_STYLES,
@@ -698,11 +637,8 @@ export function decodeDOMSnapshot(
   return { documents, nodes, whitespaceTexts };
 }
 
-/** `DOM.getBoxModel`: the border quad and the untransformed size. */
 export interface DecodedBoxModel {
-  /** Corners in order: top-left, top-right, bottom-right, bottom-left. */
   border: number[];
-  /** The content quad, same corner order, when well formed. */
   content?: number[];
   width: number;
   height: number;
@@ -767,13 +703,6 @@ export function decodeLayoutViewport(
   return { width, height };
 }
 
-/**
- * Layout units per CSS pixel in a session (device scale factor times page
- * zoom), from `Page.getLayoutMetrics`: its deprecated `contentSize` and
- * `layoutViewport` are in layout units, their `css*` twins in CSS pixels.
- * Uses the largest pair, as the sizes are whole layout units. Undefined
- * when no pair is usable.
- */
 export function decodeLayoutZoom(value: unknown): number | undefined {
   if (!isRecord(value)) return undefined;
   const pairs: Array<[unknown, unknown]> = [];
@@ -802,7 +731,6 @@ export function decodeLayoutZoom(value: unknown): number | undefined {
   return best === undefined ? undefined : best.layout / best.css;
 }
 
-/** A document's scroll offset, from `Page.getLayoutMetrics` in its session. */
 export function decodeLayoutScroll(
   value: unknown,
 ): { x: number; y: number } | undefined {

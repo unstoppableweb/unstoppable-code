@@ -202,7 +202,6 @@ function targetState(checked: CheckedValue): Partial<BrowserActionTargetState> {
   return { checked };
 }
 
-/** Set a native or ARIA checked state through real input, then verify it. */
 export async function runSetChecked(
   options: FormActionOptions & { checked: boolean },
 ): Promise<FormActionResult> {

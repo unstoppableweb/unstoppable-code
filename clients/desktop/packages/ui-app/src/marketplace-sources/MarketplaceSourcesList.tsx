@@ -35,11 +35,9 @@ export interface MarketplaceSourceRemoveConfirmation {
 export interface MarketplaceSourcesListProps {
   readonly state: UseMarketplaceSourcesResult;
   readonly onOpenSource: (sourceId: string) => void;
-  /** Host copy (brand helpers) shown before Remove is called. */
   readonly removeConfirmation?: (
     source: MarketplaceSource,
   ) => MarketplaceSourceRemoveConfirmation;
-  /** Optional host Add entry point; existing add dialogs stay host-owned. */
   readonly addAction?: ReactNode;
 }
 
@@ -75,7 +73,6 @@ function sampleSource(
   };
 }
 
-/** Plain marketplaces the loading skeleton measures. */
 const SAMPLE_SOURCES: readonly MarketplaceSource[] = [
   sampleSource(
     'marketplace-skeleton-1',
@@ -91,7 +88,6 @@ const SAMPLE_SOURCES: readonly MarketplaceSource[] = [
 
 const noop = (): void => undefined;
 
-/** Marketplaces tab body: source rows with Refresh, Update and Remove. */
 export function MarketplaceSourcesList({
   state,
   onOpenSource,

@@ -4,16 +4,11 @@ import {
   DOCX_MEDIA_TYPE,
   XLSX_MEDIA_TYPE,
 } from '@canopy/protocol/cloud-attachments';
-import { VIDEO_PREVIEW_EXTENSIONS } from '@canopy/protocol/document-preview';
+import {
+  decodedPreviewKind,
+  VIDEO_PREVIEW_EXTENSIONS,
+} from '@canopy/protocol/document-preview';
 
-/**
- * How the shared {@link import('./FileViewer').FileViewer} should render a
- * file's text content. `image`/binary are out of scope for the neutral
- * text-only {@link RemoteControlFilePreview} (its `content` is always a string), so a
- * non-previewable file falls through to `code`. `pdf`/`docx`/`xlsx`/`pptx`/`video`
- * are rich-document kinds served by the host-injected byte resolver; hosts opt
- * in per kind through `supportedDocumentKinds`.
- */
 export type FileRenderKind =
   | 'markdown'
   | 'html'
@@ -23,12 +18,13 @@ export type FileRenderKind =
   | 'xlsx'
   | 'pptx'
   | 'video'
+  | 'sqlite'
+  | 'archive'
   | 'code';
 
-/** Kinds routed through `resolveDocumentBytes` + `renderRichDocument`. */
 export type RichDocumentRenderKind = Extract<
   FileRenderKind,
-  'pdf' | 'docx' | 'xlsx' | 'pptx' | 'video'
+  'pdf' | 'docx' | 'xlsx' | 'pptx' | 'video' | 'sqlite' | 'archive'
 >;
 
 const MARKDOWN_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -47,14 +43,20 @@ const IMAGE_EXTENSIONS: ReadonlySet<string> = new Set([
   'bmp',
 ]);
 const PDF_EXTENSIONS: ReadonlySet<string> = new Set(['pdf']);
-// Macro-enabled variants (.docm/.xlsm/.pptm) carry different media types and
-// stay download-only; REG-2903 owns legacy binary formats.
 const DOCX_EXTENSIONS: ReadonlySet<string> = new Set(['docx']);
 const XLSX_EXTENSIONS: ReadonlySet<string> = new Set(['xlsx']);
 const PPTX_EXTENSIONS: ReadonlySet<string> = new Set(['pptx']);
 
 const RICH_DOCUMENT_KINDS: ReadonlySet<FileRenderKind> =
-  new Set<FileRenderKind>(['pdf', 'docx', 'xlsx', 'pptx', 'video']);
+  new Set<FileRenderKind>([
+    'pdf',
+    'docx',
+    'xlsx',
+    'pptx',
+    'video',
+    'sqlite',
+    'archive',
+  ]);
 
 const MEDIA_TYPE_RENDER_KINDS: ReadonlyMap<string, RichDocumentRenderKind> =
   new Map([
@@ -67,11 +69,17 @@ const MEDIA_TYPE_RENDER_KINDS: ReadonlyMap<string, RichDocumentRenderKind> =
     ],
     ['video/mp4', 'video'],
     ['video/webm', 'video'],
+    ['application/vnd.sqlite3', 'sqlite'],
+    ['application/x-sqlite3', 'sqlite'],
+    ['application/zip', 'archive'],
+    ['application/x-zip-compressed', 'archive'],
+    ['application/x-tar', 'archive'],
+    ['application/gzip', 'archive'],
+    ['application/x-gzip', 'archive'],
   ]);
 
 const PLAIN_TEXT_EXTENSIONS: ReadonlySet<string> = new Set(['txt', 'text']);
 
-/** Whether a file is prose (Markdown or plain text) rather than code. */
 export function isProseFilePath(path: string): boolean {
   const extension = fileExtension(path);
   return (
@@ -79,7 +87,6 @@ export function isProseFilePath(path: string): boolean {
   );
 }
 
-/** Lower-cased extension (without the dot), or `''` for an extensionless path. */
 export function fileExtension(path: string): string {
   const queryIndex = path.search(/[?#]/);
   const clean = queryIndex === -1 ? path : path.slice(0, queryIndex);
@@ -94,12 +101,6 @@ export function isRichDocumentRenderKind(
   return RICH_DOCUMENT_KINDS.has(kind);
 }
 
-/**
- * Render kind for an attachment whose MIME type is authoritative (hosts pass
- * it as `requestRenderKind`); `undefined` for anything without a rich renderer.
- * The generic `application/octet-stream` names no format, so a `filename`
- * extension decides instead (agents often save videos with that type).
- */
 export function fileRenderKindForMediaType(
   mediaType: string | undefined,
   filename?: string,
@@ -110,17 +111,14 @@ export function fileRenderKindForMediaType(
     const kind = resolveFileRenderKind({ path: filename });
     return isRichDocumentRenderKind(kind) ? kind : undefined;
   }
-  return MEDIA_TYPE_RENDER_KINDS.get(mediaType);
+  return MEDIA_TYPE_RENDER_KINDS.get(normalized);
 }
 
-/**
- * Pick the render kind from the preview's path extension, falling back to the
- * server's `language` hint. Extension wins because a host may not populate
- * `language` for every file.
- */
 export function resolveFileRenderKind(
   preview: Pick<RemoteControlFilePreview, 'path' | 'language'>,
 ): FileRenderKind {
+  const decoded = decodedPreviewKind(preview.path);
+  if (decoded !== null) return decoded;
   const extension = fileExtension(preview.path);
   if (MARKDOWN_EXTENSIONS.has(extension) || preview.language === 'markdown') {
     return 'markdown';
@@ -155,22 +153,10 @@ function lastPathSegment(path: string): string {
   );
 }
 
-/**
- * Whether a path names a Jupyter notebook. Notebooks keep the `code` render
- * kind (their raw view is JSON text) and add a rendered view over the same
- * text session, the way CSV adds its table.
- */
 export function isNotebookPath(path: string): boolean {
   return fileExtension(lastPathSegment(path)) === 'ipynb';
 }
 
-/**
- * The view a newly opened file should start in, or `undefined` when the file
- * has no rendered view and hosts keep their raw fallback. Markdown, HTML and
- * Jupyter notebooks start formatted; `.csv` starts as a table. Only the last
- * path segment counts, so a misleading extension on a parent directory never
- * changes the result.
- */
 export function defaultFileViewMode(path: string): FileViewMode | undefined {
   const name = lastPathSegment(path);
   const kind = resolveFileRenderKind({ path: name });

@@ -1,17 +1,6 @@
-import fs from 'node:fs';
 import { createRequire } from 'node:module';
-import path from 'node:path';
 
 type ModuleExportName = string | number | symbol;
-
-interface NodeModuleFileCandidatesOptions {
-  packageName: string;
-  packageRelativePath?: string | string[];
-  fromDir?: string;
-  ancestorDepths?: number[];
-  cwd?: string;
-  resourcesPath?: string;
-}
 
 interface LoadRequiredNodeModuleExportOptionsBase {
   moduleId: string;
@@ -42,84 +31,6 @@ interface LoadValidatedNodeModuleOptions<
 
 interface LoadUnvalidatedNodeModuleOptions extends LoadRequiredNodeModuleOptionsBase {
   validate?: undefined;
-}
-
-export function uniquePaths(paths: string[]): string[] {
-  return Array.from(new Set(paths));
-}
-
-function toPathParts(value: string | string[] | undefined): string[] {
-  if (!value) {
-    return [];
-  }
-  return Array.isArray(value) ? value : value.split(/[\\/]/).filter(Boolean);
-}
-
-function getPackagePathParts(
-  packageName: string,
-  packageRelativePath: string | string[] | undefined,
-): string[] {
-  return [
-    'node_modules',
-    ...packageName.split('/').filter(Boolean),
-    ...toPathParts(packageRelativePath),
-  ];
-}
-
-export function getNodeModuleFileCandidates({
-  packageName,
-  packageRelativePath,
-  fromDir,
-  ancestorDepths = [],
-  cwd = process.cwd(),
-  resourcesPath = 'resourcesPath' in process &&
-  typeof process.resourcesPath === 'string'
-    ? process.resourcesPath
-    : undefined,
-}: NodeModuleFileCandidatesOptions): string[] {
-  const packagePathParts = getPackagePathParts(
-    packageName,
-    packageRelativePath,
-  );
-  const ancestorCandidates =
-    fromDir != null
-      ? ancestorDepths.map((depth) =>
-          path.resolve(
-            fromDir,
-            ...Array.from({ length: depth }, () => '..'),
-            ...packagePathParts,
-          ),
-        )
-      : [];
-  const packagedResourceCandidates =
-    typeof resourcesPath === 'string'
-      ? [
-          path.join(resourcesPath, 'app.asar', ...packagePathParts),
-          path.join(resourcesPath, 'app', ...packagePathParts),
-        ]
-      : [];
-
-  return uniquePaths([
-    path.join(cwd, ...packagePathParts),
-    ...ancestorCandidates,
-    ...packagedResourceCandidates,
-  ]);
-}
-
-export function findFirstExistingPath(candidates: string[]): string | null {
-  return candidates.find((candidate) => fs.existsSync(candidate)) ?? null;
-}
-
-export function formatMissingNodeModuleFileError(
-  packageName: string,
-  packageRelativePath: string | string[],
-  candidates: string[],
-): string {
-  const relativePath = toPathParts(packageRelativePath).join('/');
-  const modulePath = relativePath
-    ? `${packageName}/${relativePath}`
-    : packageName;
-  return `Unable to locate ${modulePath}. Checked: ${candidates.join(', ')}`;
 }
 
 function hasModuleExport(

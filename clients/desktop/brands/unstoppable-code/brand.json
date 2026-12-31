@@ -70,10 +70,6 @@
     "tokenHeaderName": "X-UnstoppableCode-Integration-Token",
     "tokenEnvVar": "UNSTOPPABLE_CODE_DESKTOP_INTEGRATION_TOKEN"
   },
-  "dictation": {
-    "binaryName": "unstoppable-code-dictate",
-    "displayName": "Unstoppable Code Dictate"
-  },
   "web": {
     "hostnames": [
       "unstoppable-code.example.com",

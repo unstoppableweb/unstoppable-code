@@ -15,13 +15,11 @@ import {
   mcpProviderOnlyGuidance,
 } from '@canopy/ui-app/capability';
 
-/** The connection fields the connect flow reads. */
 export type AccountMcpStepConnection = Pick<
   AccountMcpConnection,
   'id' | 'serverKey' | 'configId' | 'displayName' | 'kind' | 'authMode'
 >;
 
-/** Who a credential prompt connects: a connection, or a catalog server without one. */
 export interface AccountMcpCredentialTarget {
   id: string;
   serverKey: string;
@@ -52,17 +50,12 @@ interface AccountMcpStartStep {
   configId: string;
 }
 
-/** What Connect does for an account server row. */
 export type AccountMcpConnectStep<C extends AccountMcpStepConnection> =
   | { kind: 'unavailable' }
   | AccountMcpSetupStep
   | { kind: 'credential'; connection: C }
   | AccountMcpStartStep;
 
-/**
- * A catalog server without a connection: its setup dialog when it has fields
- * or an endpoint list, otherwise a straight start, under `configId`.
- */
 export function accountMcpCatalogConnectStep(
   entry: CuratedMcpServerEntry,
   configId = 'default',
@@ -72,14 +65,6 @@ export function accountMcpCatalogConnectStep(
     : { kind: 'connect', serverKey: entry.key, configId };
 }
 
-/**
- * Connect or Reconnect for an account server, shared by Customize's MCP
- * servers and the Home sign-in strip: setup for a catalog server that needs
- * fields or an endpoint choice, a fresh token for a custom bearer connection,
- * and otherwise a start by server key. A connection keeps its own
- * configuration; without one the start uses `configId`, the selected
- * configuration, or `default`.
- */
 export function accountMcpConnectStep<C extends AccountMcpStepConnection>({
   entry,
   connection,
@@ -92,9 +77,6 @@ export function accountMcpConnectStep<C extends AccountMcpStepConnection>({
   configId?: string;
 }): AccountMcpConnectStep<C> {
   const configId = connection?.configId ?? selectedConfigId ?? 'default';
-  // The account broker cannot connect a desktop-only server: a provider-only
-  // connector, or one the catalog marks desktop only (a device server
-  // connects that one; see `curatedMcpAddTarget`).
   if (entry && curatedMcpDesktopOnly(entry)) return { kind: 'unavailable' };
   if (
     entry &&
@@ -110,12 +92,6 @@ export function accountMcpConnectStep<C extends AccountMcpStepConnection>({
   return { kind: 'connect', serverKey, configId };
 }
 
-/**
- * The catalog entry to ask an endpoint for after the cloud refused a start
- * with `endpoint_required`. The cloud only refuses when it has several
- * endpoints to choose from, so a held entry with fewer is stale and the
- * catalog is read again before giving up.
- */
 export async function accountMcpEndpointEntry(
   serverKey: string,
   entries: readonly CuratedMcpServerEntry[],
@@ -132,13 +108,6 @@ export async function accountMcpEndpointEntry(
   return endpointsOf(entries, 2) ?? endpointsOf(await refreshCatalog(), 1);
 }
 
-/**
- * What an `unavailable` connect step tells the user. A provider connector
- * (Gmail, Google Drive) signs in through the user's Claude or Codex account,
- * so the sentence names what to connect first instead of doing nothing. A
- * server the catalog marks desktop only (REG-3035) cannot sign in through the
- * cloud account but does as a server on this device, so it points there.
- */
 export function accountMcpUnavailableMessage(
   entry: CuratedMcpServerEntry | undefined,
 ): string {
@@ -153,17 +122,14 @@ export function accountMcpUnavailableMessage(
   );
 }
 
-/** What a sign-in that needed no browser tells the user. */
 export function mcpAlreadyConnectedMessage(serverName: string): string {
   return `${serverName} is already connected.`;
 }
 
-/** A finished Connect on a server without sign-in; never claims it connected. */
 export function mcpNoSignInNeededMessage(serverName: string): string {
   return `${serverName} doesn't need login.`;
 }
 
-/** How to answer `client_credentials_required`. */
 export type AccountMcpClientPromptStep<C extends AccountMcpStepConnection> =
   | { kind: 'error'; message: string }
   | { kind: 'token'; target: AccountMcpCredentialTarget; intro: string }
@@ -176,12 +142,6 @@ export type AccountMcpClientPromptStep<C extends AccountMcpStepConnection> =
     }
   | { kind: 'client'; connection: C; clientSetup?: AccountMcpClientSetup };
 
-/**
- * The server registers no OAuth clients itself. A secret the cloud can't
- * store leaves an access token as the way in; otherwise the user's own app is
- * collected, in the catalog setup dialog (on the endpoint the attempt used)
- * or a custom connection's prompt.
- */
 export function accountMcpClientPromptStep<C extends AccountMcpStepConnection>({
   entry,
   connection,

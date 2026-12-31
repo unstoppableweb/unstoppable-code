@@ -6,16 +6,6 @@ import {
 import { isSafePortableRelativePath } from '@canopy/protocol/safe-relative-path';
 import type { AgentJsonSchema } from './definition';
 
-/*
- * RequestSecrets, RunWithSecrets and WriteSecretsFile: the agent secret
- * request tools, defined once for every host. An agent asks the person for
- * named secrets, then uses them by name; values never appear in a tool
- * argument or result. Desktop and the cloud (Agentic Core) take these
- * schemas, results and fixed texts unchanged, so the model sees the same
- * contract everywhere. Each host decides which of its sessions offer them.
- */
-
-/** Canonical injected-tool keys of the secret tools. */
 export const AGENT_SECRET_TOOL_KEYS = [
   'request_secrets',
   'run_with_secrets',
@@ -30,8 +20,6 @@ export const AGENT_SECRET_TOOL_DISPLAY_NAMES = {
 } as const satisfies Record<AgentSecretToolKey, string>;
 
 export { AGENT_SECRET_NAME_PATTERN, AGENT_SECRET_VALUE_MAX_LENGTH };
-
-// Limits. -------------------------------------------------------------------
 
 export const REQUEST_SECRETS_REASON_MAX_LENGTH = 300;
 export const REQUEST_SECRETS_MAX_ITEMS = 10;
@@ -56,33 +44,19 @@ export type WriteSecretsFileFormat =
 export const WRITE_SECRETS_FILE_MODES = ['merge', 'replace'] as const;
 export type WriteSecretsFileMode = (typeof WRITE_SECRETS_FILE_MODES)[number];
 
-/** The longest relative path `cwd` and `path` accept. */
 export const AGENT_SECRET_PATH_MAX_LENGTH = 4096;
 
-/**
- * A dotenv key: a variable name a dotenv parser reads back as written, so a
- * key can never carry `=`, a quote or a line break into the file.
- */
 export const DOTENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_.]*$/;
 
-/**
- * A path inside the worktree or sandbox: relative, `/`-separated, with no
- * empty, `.` or `..` segment. Matches {@link isSafePortableRelativePath}.
- */
 const RELATIVE_PATH_PATTERN_SOURCE =
   '^(?![A-Za-z]:)(?!/)(?![\\s\\S]*\\\\)(?![\\s\\S]*//)(?![\\s\\S]*/$)(?!(?:[\\s\\S]*/)?\\.{1,2}(?:/|$))[^\\u0000]+$';
 
-// Texts the model sees. ------------------------------------------------------
-
-/** Every RequestSecrets result carries this usage text. */
 export const REQUEST_SECRETS_USAGE_TEXT =
   'Values are hidden from you. Use RunWithSecrets or WriteSecretsFile with these names. Never ask the person to paste a secret into chat.';
 
-/** Added to the usage text of declined, expired and cancelled results. */
 export const REQUEST_SECRETS_DECLINED_TEXT =
   'Continue without these secrets or stop. Do not ask for them in chat.';
 
-/** Every WriteSecretsFile result carries this warning. */
 export const WRITE_SECRETS_FILE_WARNING =
   "This file holds the values in plain text. Your shell commands, and any program that reads the file or a copy of it, see them; only the app's own views hide them. Prefer RunWithSecrets when a command can take the secrets from its environment, and remove the file when it is no longer needed.";
 
@@ -94,8 +68,6 @@ export const RUN_WITH_SECRETS_DESCRIPTION =
 
 export const WRITE_SECRETS_FILE_DESCRIPTION =
   'Write secrets from RequestSecrets into a file inside the worktree, for tools that read configuration from a file. entries maps each key in the file to a secret name. format dotenv writes KEY=value lines, json writes an object, and raw writes the one secret as the whole file. mode merge keeps other keys already in a dotenv or json file; replace overwrites it. The file is written with owner-only permissions; a git-tracked path is refused, and an untracked path not already ignored is added to .git/info/exclude. The values are in the file in plain text, so your shell commands can read them: prefer RunWithSecrets.';
-
-// Input schemas. -------------------------------------------------------------
 
 const secretNameSchema = z.string().regex(AGENT_SECRET_NAME_PATTERN, {
   message:
@@ -241,8 +213,6 @@ export const writeSecretsFileInputSchema = z
 export type RequestSecretsInput = z.infer<typeof requestSecretsInputSchema>;
 export type RunWithSecretsInput = z.infer<typeof runWithSecretsInputSchema>;
 export type WriteSecretsFileInput = z.infer<typeof writeSecretsFileInputSchema>;
-
-// JSON schemas hosts advertise. ------------------------------------------------
 
 const SECRET_NAME_JSON: AgentJsonSchema = {
   type: 'string',
@@ -411,8 +381,6 @@ export const WRITE_SECRETS_FILE_JSON_SCHEMA: AgentJsonSchema = {
   additionalProperties: false,
 };
 
-// Results. -------------------------------------------------------------------
-
 export const REQUEST_SECRETS_STATUSES = [
   'provided',
   'partial',
@@ -429,17 +397,12 @@ export const REQUESTED_SECRET_STATES = [
 ] as const;
 export type RequestedSecretState = (typeof REQUESTED_SECRET_STATES)[number];
 
-/** Where a provided value came from; `chat` means the chat already held it. */
 export const AGENT_SECRET_SOURCES = ['entered', 'saved', 'chat'] as const;
 export type AgentSecretSource = (typeof AGENT_SECRET_SOURCES)[number];
 
 export const AGENT_SECRET_SCOPES = ['chat', 'project'] as const;
 export type AgentSecretScope = (typeof AGENT_SECRET_SCOPES)[number];
 
-/**
- * The RequestSecrets result, all the model ever sees of a request. Never
- * carries a value, prefix, length, hash or fingerprint.
- */
 export interface RequestSecretsResult {
   status: RequestSecretsStatus;
   secrets: Array<{
@@ -452,29 +415,22 @@ export interface RequestSecretsResult {
 }
 
 export interface RunWithSecretsResult {
-  /** Null when the command timed out or was killed. */
   exitCode: number | null;
   signal?: string;
   timedOut?: boolean;
-  /** Redacted, and truncated as the host's shell tool truncates. */
   stdout: string;
-  /** Redacted. */
   stderr: string;
   redactions: number;
-  /** Names the chat does not hold. When present, the command was not run. */
   missing?: string[];
 }
 
 export interface WriteSecretsFileResult {
   path: string;
-  /** The keys written. */
   written: string[];
-  /** True when the path was added to .git/info/exclude. */
   gitExcluded: boolean;
   warning: string;
 }
 
-/** The usage text for a RequestSecrets result with `status`. */
 export function requestSecretsUsageText(status: RequestSecretsStatus): string {
   return status === 'declined' || status === 'expired' || status === 'cancelled'
     ? `${REQUEST_SECRETS_USAGE_TEXT} ${REQUEST_SECRETS_DECLINED_TEXT}`

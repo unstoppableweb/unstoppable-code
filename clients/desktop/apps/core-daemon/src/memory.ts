@@ -32,6 +32,7 @@ import {
   readMemoryFile,
   saveInboxNote,
   searchMemory,
+  unmatchedMemorySearchWords,
   type InboxNoteTarget,
 } from '@canopy/memory-store/store';
 import { CORE_MEMORY_TOOLS_REPLICA_SCHEMA_REVISION } from '@canopy/protocol/canopy-core';
@@ -52,7 +53,6 @@ import type { DaemonMemoryConsolidationShared } from './memory-consolidation-run
 export { CORE_MEMORY_CONSOLIDATION_STATUS_CALLER_GRANTS };
 export { CORE_MEMORY_TOOLS_CALLER_GRANTS };
 
-/** A named account this daemon cannot confirm now (signed out, switched). */
 function replicaAccountChanged(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
@@ -61,7 +61,6 @@ function replicaAccountChanged(): CanopyOperationError {
   });
 }
 
-/** `core.memory.consolidation.status.get` on the daemon (CAN-9910 M2a). */
 export function createDaemonMemoryConsolidationModule(
   dataRoot: string,
   loader?: CoreWorkspaceReadsLoader,
@@ -78,46 +77,26 @@ export function createDaemonMemoryConsolidationModule(
 
 export interface DaemonMemoryModuleOptions {
   readonly canWriteDeviceLocal?: (target: LocalMemoryScopeRequest) => boolean;
-  /** The data root Electron main keeps its device-local memory under. */
   readonly dataRoot: string;
-  /** The daemon's authority ID for authenticating `agent-action:<chatId>` callers. */
   readonly authorityId: string;
-  /**
-   * Whether the project is one the daemon's own read-only workspace reads list.
-   * Absent, workspace scope streams are refused `capability_unavailable`.
-   */
   readonly workspaceKnown?: (
     workspaceId: string,
     context: CanopyHandlerContext,
   ) => Promise<boolean>;
-  /**
-   * Production supplies the live Labs gate for scope lists and watches.
-   * Direct module fixtures default to enabled. Bot tool calls also require
-   * `isLocalPersonBotTurn` and fail closed without it.
-   */
   readonly isBotsEnabled?: () => boolean | Promise<boolean>;
-  /** Optional turn-origin check for Bot agent tool calls; absent fails closed. */
   readonly isLocalPersonBotTurn?: (turn: BotMemoryTurn) => Promise<boolean>;
-  /** Optional pinned-project access for Bot agent tool calls. */
   readonly pinnedMemory?: BotPinnedMemoryAccess;
-  /** Optional watch debounce override (milliseconds) for tests. */
   readonly watchDebounceMs?: number;
-  /** Optional watch retry backoff overrides (milliseconds) for tests. */
   readonly watchRetryMinMs?: number;
   readonly watchRetryMaxMs?: number;
-  /** Optional shared watch registry so callers can observe or notify changes. */
   readonly watchRegistry?: MemoryScopeWatchRegistry;
-  /**
-   * The signed-in account's replicas (CAN-9910 PR1): the scope event stream
-   * watches the replica a user or project scope resolves to. Electron main
-   * reopens its stream when its projected path changes; the daemon also
-   * retargets on every routing change it sees. The tools use it for calls
-   * that name the signed-in account (revision 2).
-   */
   readonly replicas?: DaemonMemoryToolsReplicas;
 }
 
-function scopeDirFor(dataRoot: string, scope: LocalMemoryScopeRequest): string {
+export function scopeDirFor(
+  dataRoot: string,
+  scope: LocalMemoryScopeRequest,
+): string {
   if (scope.scope === 'user') return join(dataRoot, 'memory');
   if (scope.scope === 'bot') return botMemoryDirUnder(dataRoot, scope.botId);
   const workspacesRoot = resolve(dataRoot, 'workspaces');
@@ -138,12 +117,6 @@ function scopeDirFor(dataRoot: string, scope: LocalMemoryScopeRequest): string {
   return candidate;
 }
 
-/**
- * Composes `core.memory.search`, `core.memory.entry.get`,
- * `core.memory.entry.append`, `core.memory.scopes.list`, and
- * `core.memory.scope.events` over the daemon's device-local memory store
- * (CAN-9910 M1b).
- */
 export function createDaemonMemoryModule(
   options: DaemonMemoryModuleOptions,
 ): RuntimeModule {
@@ -177,8 +150,6 @@ export function createDaemonMemoryModule(
     scopeDirFor(options.dataRoot, scope);
 
   type AccountScope = Exclude<LocalMemoryScopeRequest, { scope: 'bot' }>;
-  // Revision 2 (CAN-9910): a named account is served where it keeps the scope
-  // (replica, else device-local); else refused. Unnamed calls: as before.
   const replicaFor = (
     scope: AccountScope,
     accountId: string,
@@ -213,7 +184,6 @@ export function createDaemonMemoryModule(
   const yes = (): boolean => true;
   const no = (): boolean => false;
 
-  // A named write: account confirmed, same folder (and routing, if pinned).
   const admission =
     (
       scope: AccountScope,
@@ -249,11 +219,8 @@ export function createDaemonMemoryModule(
           if (refused) throw new BotMemoryUnavailableError();
           return fileKey;
         }
-        // Before the store prepares the scope, then at its lock and at each
-        // write it makes (outbox, inbox file).
         await confirmed(accountId, routing);
         const saveDir = accountDir(scope, accountId);
-        // A refusal under the lock is the answer, not a blank save.
         let refusal: Error | undefined;
         const target = (): InboxNoteTarget => {
           try {
@@ -291,7 +258,6 @@ export function createDaemonMemoryModule(
                 writeAdmission: admission(scope, accountId, saveDir, routing),
               },
         );
-        // A named account's save that did not land (its scope moved) refuses.
         if (!fileKey && (refusal || accountId !== undefined))
           throw refusal ?? replicaAccountChanged();
         return fileKey;
@@ -316,11 +282,23 @@ export function createDaemonMemoryModule(
           }),
         );
         const hits = await searchMemory(dirs, query);
-        // Re-check Bot admission after the search completes (CAN-8146).
         for (const botScope of botScopes) {
           await assertBotAdmitted(botScope.botId);
         }
         return hits;
+      }),
+
+    unmatchedWords: (scopes, query, accountId) =>
+      withDataRoot(async () => {
+        await confirmed(accountId);
+        return unmatchedMemorySearchWords(
+          scopes.flatMap((scope) =>
+            scope.scope === 'bot'
+              ? []
+              : [{ scope: scope.scope, dir: accountDir(scope, accountId) }],
+          ),
+          query,
+        );
       }),
 
     readFile: (scope, fileKey, accountId) =>
@@ -349,8 +327,6 @@ export function createDaemonMemoryModule(
           await recordUsage(dir, fileKeys);
           return;
         }
-        // Admitted first, then at each lock and rename (local and outbox,
-        // design §15); a refusal of either write refuses the read.
         await confirmed(accountId, routing);
         const target = usageDir(scope, accountId);
         if (target === null) throw replicaAccountChanged();
@@ -425,8 +401,6 @@ export function createDaemonMemoryModule(
         : {}),
     });
 
-  // A scope whose replica routing changes is rewatched at its new folder (or
-  // suspended while unsettled), even when the desktop's projection is the same.
   const stopRetargeting = options.replicas?.onRoutingChanged?.(() =>
     watchRegistry.retargetScopes(),
   );
@@ -449,7 +423,6 @@ export function createDaemonMemoryModule(
       return withDataRoot(() => flushPendingUsage());
     },
     ...(options.replicas && {
-      // All three take `replicaAccountId`; the daemon emits no read pages.
       schemaRevisions: {
         'core.memory.search': CORE_MEMORY_TOOLS_REPLICA_SCHEMA_REVISION,
         'core.memory.entry.get': CORE_MEMORY_TOOLS_REPLICA_SCHEMA_REVISION,
@@ -459,7 +432,6 @@ export function createDaemonMemoryModule(
   });
 }
 
-/** `core.memory.{search,entry.get,entry.append,scopes.list,scope.events}` (CAN-9910 M1b). */
 export function createDaemonMemoryModuleForDaemon(
   dataRoot: string,
   authorityId: string,
@@ -472,8 +444,6 @@ export function createDaemonMemoryModuleForDaemon(
     authorityId,
     canWriteDeviceLocal,
     ...(replicas && { replicas }),
-    // The live Bots Labs gate Electron main keeps current, never a default
-    // `true` (CAN-9910 M-Bot): scope lists and Bot scope streams fail closed.
     isBotsEnabled: createLabsChoicesBotsGate(dataRoot).refresh,
     ...(loader !== undefined
       ? { workspaceKnown: workspaceListedBy(loader) }

@@ -13,16 +13,6 @@ export {
   type SidebarListRowGap,
 } from './SidebarList';
 export {
-  useBotFirstSectionLines,
-  type BotFirstSectionLines,
-} from './bot-first-section-lines';
-export {
-  NO_CHATS_YET_LABEL,
-  NO_PROJECTS_YET_LABEL,
-  SidebarNoneFoundRow,
-  type SidebarNoneFoundRowProps,
-} from './SidebarNoneFoundRow';
-export {
   SidebarComputerStatusRow,
   type SidebarComputerStatusRowProps,
 } from './SidebarComputerStatusRow';

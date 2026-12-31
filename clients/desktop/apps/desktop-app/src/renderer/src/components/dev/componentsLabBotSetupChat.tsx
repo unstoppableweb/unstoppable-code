@@ -16,7 +16,6 @@ const SEEDS = ['New Bot', 'lab-1', 'lab-2', 'lab-3', 'lab-4'] as const;
 const DEFAULT_GLYPH: BotGlyphValue = { kind: 'default' };
 const ICON_GLYPH: BotGlyphValue = BOT_TEMPLATES[1]?.glyph ?? DEFAULT_GLYPH;
 
-/** The first card in one state; type to see the header follow. */
 function Card({
   initialName,
   glyph,

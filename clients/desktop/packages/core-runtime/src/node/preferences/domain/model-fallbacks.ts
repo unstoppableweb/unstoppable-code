@@ -14,11 +14,6 @@ import { readDefaultBotModel } from './default-bot-model';
 import { DEFAULT_PREFERENCES } from './defaults';
 import { TASK_MODEL_CHOICE_KEYS } from './task-model-choices';
 
-/**
- * Never replaced, so never listed: a handoff keeps its stored model in both
- * views and offers "Use {Default} this time" when it fails (CAN-8112), and
- * local memory skips with a reason.
- */
 const NOT_REPLACED_MODEL_KEYS: ReadonlySet<string> = new Set([
   'handoffSummaryModel',
   'localMemoryModel',
@@ -46,7 +41,6 @@ const FLAT_MODEL_KEYS: readonly {
   { key: 'pipelineAdvisorModel', row: 'workflowMonitor' },
 ];
 
-/** The slots the domain normalizer keeps; the chat map mirrors these. */
 const DEFAULT_MODEL_SLOTS: readonly (keyof ModelDefaultsByProvider)[] = [
   'claude',
   'codex',
@@ -73,8 +67,6 @@ function statusOf(
   if (slot === 'aiCredits') {
     return hydration.gatewayCatalog ? 'unavailable' : 'checking';
   }
-  // The gateway catalog also delivers Claude and Codex models, so a model the
-  // registry does not know yet may arrive with it.
   const sourceLoaded =
     facts.resolveKnownModel(model) === undefined
       ? hydration.modelRegistry && hydration.gatewayCatalog
@@ -102,7 +94,6 @@ function defaultModelFallbacks(
     stored.defaultWorktreeModelByProvider,
     storedProvider,
   );
-  // The built-in Claude default never switches, so a switch is a choice.
   if (storedProvider !== inUseProvider && storedDefault !== null) {
     fallbacks.push({
       key: 'defaultWorktreeProvider',
@@ -137,12 +128,6 @@ function defaultModelFallbacks(
   return fallbacks;
 }
 
-/**
- * The Default Bot model new Bot chats start on (BOTS-26), when the in-use
- * view starts them on another. Until it is seeded that is the Orchestrator's
- * model, listed only when a person chose it, as the Orchestrator row is. The
- * shipped Orchestrator model is not a choice anyone made.
- */
 function defaultBotModelFallback(
   stored: DomainPreferencesData,
   runtime: DomainPreferencesData,
@@ -168,24 +153,14 @@ function defaultBotModelFallback(
   };
 }
 
-/** Whether the stored value of a flat key is the person's own choice. */
 function isChosenFlatModel(
   stored: DomainPreferencesData,
   key: FlatModelKey | 'pipelineAdvisorModel',
 ): boolean {
-  // Automatic chat titles follow a provider-aware default, which differs
-  // from the stored built-in one without anyone choosing it.
   if (key === 'summaryModel') return stored.summaryModelSetByUser === true;
   return stored[key] !== DEFAULT_PREFERENCES[key];
 }
 
-/**
- * The saved model choices this computer replaces in the in-use (runtime)
- * preferences, from the stored and in-use views of the same document. Lists
- * only choices a person made, never a built-in default the runtime swaps.
- * A replacement whose model source has not answered yet is `checking`, since
- * the model may still appear (KB #5307: claim only what the client knows).
- */
 export function modelPreferenceFallbacks(
   stored: DomainPreferencesData,
   runtime: DomainPreferencesData,

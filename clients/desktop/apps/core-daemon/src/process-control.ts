@@ -1,6 +1,9 @@
+import type { ShutdownReport } from '@canopy/core-runtime';
 import { CanopyEndpointRepairRequiredError } from '@canopy/core-runtime/node';
 import {
+  CANOPY_DAEMON_EXIT_APP_SETUP_REQUIRED,
   CANOPY_DAEMON_EXIT_ENDPOINT_REPAIR_REQUIRED,
+  CANOPY_DAEMON_EXIT_RECORDS_BACKUP_FAILED,
   canopyDaemonDataFolderExitCode,
 } from '@canopy/core-transport/node';
 import { BuildStorageStartupRefused } from '@canopy/core-runtime/node/build-storage-startup';
@@ -8,54 +11,12 @@ import { W5MaintenanceRefusedError } from '@canopy/core-runtime/node/w5/maintena
 import { W5DataFolderRefusedError } from '@canopy/core-runtime/node/w5/commit-log-host';
 import { w5RecoveryRefusalExitCode } from '@canopy/core-transport';
 import { LocalAuthorityIdentityError } from '@canopy/core-platform';
+import {
+  AppSetupRequiredError,
+  RecordsBackupFailedError,
+} from './service-root-errors';
+import type { DaemonOutcome } from './lifetime';
 
-const STOP_SIGNALS = ['SIGINT', 'SIGTERM'] as const;
-
-export interface StopRequests {
-  readonly signal: AbortSignal;
-  /**
-   * Resolves with the first stop reason: a signal (even one received
-   * earlier), or the host's own request, named by its string or `idle`.
-   */
-  next(idle: Promise<unknown>): Promise<string>;
-}
-
-/**
- * Listens before startup so a signal that lands mid-startup still runs the
- * bounded startup cancellation or phased stop, instead of Node's default termination.
- * Listeners stay for the process lifetime, so a repeated signal during the
- * stop is ignored instead of falling through to the default handler.
- */
-export function listenForStopSignals(host: {
-  on(signal: (typeof STOP_SIGNALS)[number], listener: () => void): unknown;
-}): StopRequests {
-  const cancellation = new AbortController();
-  let received: string | undefined;
-  let waiting: ((reason: string) => void) | undefined;
-  for (const signal of STOP_SIGNALS)
-    host.on(signal, () => {
-      received ??= `signal ${signal}`;
-      cancellation.abort();
-      waiting?.(received);
-    });
-  return {
-    signal: cancellation.signal,
-    next: (idle) =>
-      received === undefined
-        ? new Promise<string>((resolve) => {
-            waiting = resolve;
-            void idle.then((reason) =>
-              resolve(typeof reason === 'string' ? reason : 'idle'),
-            );
-          })
-        : Promise.resolve(received),
-  };
-}
-
-/**
- * Composition errors are fixed text. Node system errors embed paths, and
- * anything else is unknown, so neither is printed verbatim.
- */
 export function publicErrorMessage(error: unknown): string {
   if (!(error instanceof Error)) return 'Daemon failed.';
   if ('syscall' in error)
@@ -67,14 +28,22 @@ export function publicErrorMessage(error: unknown): string {
     : 'Daemon failed.';
 }
 
-/**
- * Recovery and data folder refusals have private status codes; other
- * lifecycle failures exit 1.
- */
-export function failureOutcome(error: unknown): {
-  readonly code: number;
-  readonly message: string;
-} {
+export function shutdownOutcome({ phases }: ShutdownReport): DaemonOutcome {
+  const failed = phases
+    .filter(({ status }) => status !== 'completed')
+    .map(
+      ({ id, name, status, elapsedMs }) =>
+        `${id} (${name} ${status} after ${Math.round(elapsedMs)} ms)`,
+    );
+  return failed.length > 0
+    ? {
+        code: 1,
+        message: `Shutdown phases did not complete: ${failed.join(', ')}`,
+      }
+    : { code: 0, message: '' };
+}
+
+export function failureOutcome(error: unknown): DaemonOutcome {
   return {
     code:
       error instanceof CanopyEndpointRepairRequiredError
@@ -83,11 +52,17 @@ export function failureOutcome(error: unknown): {
           ? canopyDaemonDataFolderExitCode(error.evidence)
           : error instanceof W5MaintenanceRefusedError
             ? (w5RecoveryRefusalExitCode(error.reason) ?? 1)
-            : 1,
+            : error instanceof AppSetupRequiredError
+              ? CANOPY_DAEMON_EXIT_APP_SETUP_REQUIRED
+              : error instanceof RecordsBackupFailedError
+                ? CANOPY_DAEMON_EXIT_RECORDS_BACKUP_FAILED
+                : 1,
     message:
       error instanceof LocalAuthorityIdentityError ||
       error instanceof CanopyEndpointRepairRequiredError ||
       error instanceof W5DataFolderRefusedError ||
+      error instanceof AppSetupRequiredError ||
+      error instanceof RecordsBackupFailedError ||
       error instanceof BuildStorageStartupRefused
         ? error.message
         : publicErrorMessage(error),

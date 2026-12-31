@@ -24,15 +24,6 @@ import {
   isLeaseRefusal,
 } from './electron-daemon-worktree-access';
 
-/*
- * CAN-9912 L6 (stacked on CAN-6995 #12932): Electron main's forwarder for
- * `core.workspace.cowork.send.rollback`. Daemon-only on macOS, Linux and
- * Windows (`win32: true`): once core-daemon owns Cowork chat storage, main
- * never writes chat tabs in process. A latched, unreachable, unadvertised,
- * disconnected or lease-lapsed daemon fails closed as `unavailable` (retry
- * `same_request`); any definite daemon refusal propagates unchanged.
- */
-
 export const DAEMON_COWORK_SEND_ROLLBACK_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {

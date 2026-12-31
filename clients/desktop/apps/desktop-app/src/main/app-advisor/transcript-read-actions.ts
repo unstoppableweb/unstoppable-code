@@ -17,7 +17,6 @@ export function isTranscriptReadActionType(
   return TRANSCRIPT_READ_ACTION_TYPES.some((type) => type === action.type);
 }
 
-/** The generic family erases host error-code types; keep Advisor's closed contract. */
 function advisorReadErrorCode(code: string): AgentActionErrorCode {
   switch (code) {
     case 'invalid_payload':
@@ -44,7 +43,6 @@ function advisorReadErrorCode(code: string): AgentActionErrorCode {
   }
 }
 
-/** Main-owned global Advisor bridge. Model payloads never supply owner scope. */
 export async function dispatchAdvisorTranscriptRead(
   action: TranscriptReadAction,
   host: CanopyInjectedToolRuntime,
@@ -81,10 +79,6 @@ export async function dispatchAdvisorTranscriptRead(
     const deps = desktopEnvironmentPortDeps();
     const lookup = createDesktopChatMetadataLookup(deps);
     let cursor: string | undefined;
-    // shortcut: bounded by the local workspace inventory and its worktree/chat
-    // metadata pages (100 rows/page), never transcript bodies. Replace the scan
-    // with a canonical owner-index query if workspace counts make it costly;
-    // do not add an Advisor cache or infer an owner from the selected UI/home.
     do {
       if (signal?.aborted) return failure('timeout');
       const page = await deps
@@ -139,7 +133,6 @@ export async function dispatchAdvisorTranscriptRead(
     } while (cursor);
     return failure('not_found');
   } catch (error) {
-    // Discovery errors are closed and sanitized too; never relay storage paths.
     if (signal?.aborted) return failure('timeout');
     return failure(
       error instanceof AgentPortError && error.code === 'not_found'

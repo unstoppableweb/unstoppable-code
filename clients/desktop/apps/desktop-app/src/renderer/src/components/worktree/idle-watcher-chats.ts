@@ -27,7 +27,6 @@ function isActiveWorktreeWatcher(
   );
 }
 
-/** Lightweight status-only companion used by the streaming chat selector. */
 export function hasIdleWatcherChat({
   projectId,
   worktreeId,
@@ -47,16 +46,6 @@ export function hasIdleWatcherChat({
   });
 }
 
-/**
- * Group active watchers by their destination chat for one worktree.
- * A destination with a streaming tab is intentionally omitted: the sidebar
- * broadcast indicator is only for chats waiting idly for watcher events.
- * Delivery failures remain available in watcher-management surfaces for
- * diagnostics, but have already fired and are not waiting for a future event.
- *
- * Worktree chats are hydrated lazily, so an unknown tab is treated as idle and
- * rendered from the destination metadata captured by the watcher service.
- */
 export function buildIdleWatcherChatRows({
   projectId,
   worktreeId,

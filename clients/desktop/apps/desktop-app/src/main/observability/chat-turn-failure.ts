@@ -28,11 +28,6 @@ import {
   TURN_END_STATE_KEY,
 } from '@canopy/desktop-shared/node/agent/turn-end-state';
 
-/**
- * Why a chat turn failed, as sent on `chat:turn_end` (CAN-4629). Values are a
- * closed list so PostHog can break failures down without ever receiving
- * provider error text.
- */
 export const CHAT_TURN_FAILURE_CATEGORIES = [
   'no_credits',
   'credits_budget_exhausted',
@@ -49,7 +44,6 @@ export const CHAT_TURN_FAILURE_CATEGORIES = [
 export type ChatTurnFailureCategory =
   (typeof CHAT_TURN_FAILURE_CATEGORIES)[number];
 
-/** Refines `no_credits` and `model_locked` only. */
 export const CHAT_TURN_FAILURE_DETAILS = [
   'personal_wallet_empty',
   'organization_pool_unavailable',
@@ -67,11 +61,6 @@ export interface ChatTurnFailure {
   detail?: ChatTurnFailureDetail;
 }
 
-/**
- * The runtime state a failed chat turn ended in, as sent on `chat:turn_end`
- * (CAN-8034). The category says why a turn failed; the code says how it
- * ended. Read from event structure only, never from message text.
- */
 export const CHAT_TURN_FAILURE_CODES = [
   'provider_error_result',
   'runner_error_result',
@@ -89,7 +78,6 @@ export const CHAT_TURN_FAILURE_CODES = [
 
 export type ChatTurnFailureCode = (typeof CHAT_TURN_FAILURE_CODES)[number];
 
-/** Providers whose runner turns its own error result into an `error` event. */
 const RUNNER_RESULT_PROVIDERS: ReadonlySet<AgentProviderType> = new Set([
   'cursor',
   'copilot',
@@ -113,10 +101,6 @@ function codexEvent(
   return data.type === 'codex' && isRecord(data.event) ? data.event : undefined;
 }
 
-/**
- * Events worth keeping while a turn runs because they can explain how it
- * ended. Ordinary output is never retained.
- */
 export function isChatTurnFailureEvidence(
   data: Record<string, unknown>,
 ): boolean {
@@ -193,7 +177,6 @@ function categorizeProxyError(error: CanopyProxyError): ChatTurnFailure {
     case 'upstream_unavailable':
       return { category: 'upstream_unavailable' };
     case 'local_connection_interrupted':
-      // Something on the user's computer cut the loopback (CAN-9084).
       return { category: 'network' };
     case 'invalid_request':
     case 'proxy_internal_error':
@@ -201,7 +184,6 @@ function categorizeProxyError(error: CanopyProxyError): ChatTurnFailure {
   }
 }
 
-/** The app's own failure signals, which name their cause exactly. */
 function categorizeCanopySignal(
   data: Record<string, unknown>,
 ): ChatTurnFailure | null {
@@ -263,19 +245,10 @@ function categorizeNoBillingSourceSignal(
 interface ChatTurnFailureInput {
   provider: AgentProviderType;
   evidence?: readonly unknown[];
-  /** The event that ended the turn, when it is among the evidence. */
   terminalEvent?: Record<string, unknown>;
   error?: string;
 }
 
-/**
- * Explain how a turn ended. The terminal event and error decide whenever they
- * carry any signal: a recognized cause, or a definitive status or proxy code,
- * which reports `other` when it has no category. Earlier evidence is read only
- * when the terminal carries no signal at all, because a notice the turn
- * recovered from cannot explain how it ended. Only fixed category and detail
- * values leave this function.
- */
 export function classifyChatTurnFailure(
   input: ChatTurnFailureInput,
 ): ChatTurnFailure | null {
@@ -285,8 +258,6 @@ export function classifyChatTurnFailure(
     error: input.error,
   });
   if (fromTerminal) return fromTerminal;
-  // The shared classifier's rule: a terminal status or proxy code accounts for
-  // the failure even when it has no category, so earlier evidence must not.
   if (
     hasDefinitiveTerminalFailureSignal({
       provider: input.provider,
@@ -303,7 +274,6 @@ export function classifyChatTurnFailure(
   });
 }
 
-/** Prefer app signals, proxy codes, then the shared provider classifier. */
 function classifyFailureEvidence(
   input: ChatTurnFailureInput,
 ): ChatTurnFailure | null {
@@ -335,8 +305,6 @@ function classifyFailureEvidence(
     if (signal) return signal;
   }
 
-  // The shared classifier decides from its terminal error alone whenever that
-  // is recognizable, and only then falls back to the buffered events.
   const terminal = terminalEvent ?? input.error;
   const classification = classifyAgentFailure({
     provider: input.provider,
@@ -359,7 +327,6 @@ function classifyFailureEvidence(
   }
 }
 
-/** A failure the provider itself reported, not one the app synthesized. */
 function isProviderFailureEvent(data: Record<string, unknown>): boolean {
   if (data.type === 'result') {
     return data.is_error === true && data.subtype !== 'codex_error';
@@ -387,12 +354,6 @@ function codexTransportCode(
   }
 }
 
-/**
- * The state a failed turn ended in. A stamp the runtime put on the terminal
- * event decides first, then a failure before the provider ran, then the
- * terminal event's own markers and shape, with earlier provider failures read
- * only when the terminal is the app's own event.
- */
 export function classifyChatTurnFailureCode(input: {
   provider: AgentProviderType;
   evidence?: readonly Record<string, unknown>[];
@@ -426,12 +387,6 @@ export function classifyChatTurnFailureCode(input: {
   return 'unknown';
 }
 
-/**
- * A failure owned by a child tool use, or by a Codex thread other than the
- * root one, including any notice a session derived from such a failure (it
- * carries the same scope). Without a known root thread a Codex event stays
- * root evidence.
- */
 function isSubAgentFailureEvidence(
   data: Record<string, unknown>,
   rootCodexThreadId: string | undefined,
@@ -453,11 +408,6 @@ function pushBounded(
   if (evidence.length > MAX_FAILURE_EVIDENCE) evidence.shift();
 }
 
-/**
- * The failure evidence one chat turn collects while it runs: the latest root
- * events, the root event that ended it, and the latest sub-agent events. Kept
- * in memory only, and never sent anywhere.
- */
 export class ChatTurnFailureEvidence {
   private readonly root: Record<string, unknown>[] = [];
   private readonly subAgent: Record<string, unknown>[] = [];
@@ -476,10 +426,6 @@ export class ChatTurnFailureEvidence {
     if (isTerminalChatEventData(data)) this.terminalEvent = data;
   }
 
-  /**
-   * Why the root turn and its sub-agents failed, when anything seen explains
-   * it. `null` means nothing recognizable did.
-   */
   classify(input: { provider: AgentProviderType; error?: string }): {
     failure: ChatTurnFailure | null;
     subAgentFailure: ChatTurnFailure | null;
@@ -502,7 +448,6 @@ export class ChatTurnFailureEvidence {
     };
   }
 
-  /** The state the root turn ended in, for a turn that failed. */
   failureCode(input: {
     provider: AgentProviderType;
     setupFailure?: boolean;

@@ -11,17 +11,11 @@ import {
 } from '@canopy/protocol/feature-flags';
 import type { LabsRegistryEntry } from './types';
 
-/**
- * The flag state Labs availability reads, mirrored from core-daemon's
- * evaluator (CAN-9905): `contextIdentity` is the daemon's hash of every
- * targeting attribute.
- */
 export interface LabsAvailabilityState {
   snapshot: FeatureFlagSnapshot;
   contextIdentity: string | null;
   liveValues: Readonly<Record<string, unknown>>;
 }
-/** Pure per-experiment override; undefined retains the registered flag default. */
 export type LabsAvailabilityFallbackPolicy = (
   entry: LabsRegistryEntry,
   mode: FeatureFlagDefaultMode,
@@ -30,15 +24,6 @@ export type LabsAvailabilityFallbackPolicy = (
 export interface ResolvedLabsAvailability {
   availability: LabsExperimentAvailability;
   source: LabsExperimentAvailabilitySource;
-}
-export function resolveLabsAvailability(
-  entry: LabsRegistryEntry,
-  state: LabsAvailabilityState,
-  cached: Readonly<Record<string, LabsExperimentAvailability>>,
-  fallbackPolicy?: LabsAvailabilityFallbackPolicy,
-): LabsExperimentAvailability {
-  return resolveLabsAvailabilityWithSource(entry, state, cached, fallbackPolicy)
-    .availability;
 }
 
 export function resolveLabsAvailabilityWithSource(

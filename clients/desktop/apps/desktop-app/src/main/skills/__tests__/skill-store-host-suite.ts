@@ -8,28 +8,21 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
+import type * as WorkerThreads from 'node:worker_threads';
+import { buildSync } from 'esbuild';
 import type { CanopyHandlerContext } from '@canopy/core-runtime';
 import type {
   CanopyCallerDescriptor,
   SkillHostReply,
 } from '@canopy/protocol/canopy-core';
 import type * as TypeScript from 'typescript';
+import type { createSkillTextScreen } from '../skill-text-screen';
 
 function findWriterImports(
   src: string,
   runtime: string,
   ts: typeof TypeScript,
-  /**
-   * CAN-9911 B' PR3a: the unrouted daemon binding, which may reach the
-   * writer. Any other file importing it is reported, so nothing the daemon
-   * composes (main.ts, daemon.ts) loads it.
-   */
   inert: ReadonlySet<string> = new Set(),
-  /**
-   * The binding's own suite, by the one file that may register it. The
-   * suite is not scanned, so it may import the binding; any other importer
-   * of the suite is reported.
-   */
   suites: ReadonlyMap<string, string> = new Map(),
 ): string[] {
   const imports: string[] = [];
@@ -42,13 +35,12 @@ function findWriterImports(
     },
   };
   const writer = join(runtime, 'node/catalog/skill-store');
+  const tests = join(src, '__tests__') + sep;
 
   function visit(file: string, chain: string): void {
     if (visited.has(file)) return;
     visited.add(file);
     const source = readFileSync(file, 'utf8');
-    // Follow literal imports, re-exports, dynamic imports and require. A barrel
-    // can also import a binding and export it in a separate statement.
     for (const { fileName } of ts.preProcessFile(source, true, true)
       .importedFiles) {
       if (fileName.includes('/catalog/skill-store/')) {
@@ -71,7 +63,10 @@ function findWriterImports(
       const registrar = suites.get(target);
       if (
         inert.has(target) ||
-        (registrar !== undefined && registrar !== file)
+        (registrar !== undefined &&
+          registrar !== file &&
+          !file.startsWith(tests)) ||
+        (target.startsWith(tests) && !file.startsWith(tests))
       ) {
         imports.push(`${chain} imports ${fileName}`);
         continue;
@@ -93,17 +88,286 @@ function findWriterImports(
   return imports;
 }
 
-/**
- * CAN-10017 B' PR2: the `<data>/skills` write core moved to core-runtime and
- * reaches Electron main only through its host ports. Main stays the only
- * writer; these cases pin the seam, and the moved behaviour stays pinned by
- * skill-lock.qualification.test.ts through main's re-export shims.
- */
+const SHARE_ID = '11111111-1111-4111-8111-111111111111';
+const MEMBER_ID = '22222222-2222-4222-8222-222222222222';
+const SCREENED_REQUESTS = [
+  { method: 'getSharedSkill', params: { skillId: 'skill-1' } },
+  { method: 'getPublicSkillShareSnapshot', params: { externalId: SHARE_ID } },
+  {
+    method: 'getPublicCollectionShareSnapshot',
+    params: { externalId: SHARE_ID, skillId: MEMBER_ID },
+  },
+] as const;
+const ORDINARY_SKILL =
+  '---\nname: Notes\ndescription: Notes\n---\n# Notes\n\nRead [the guide](https://example.com/guide?page=2).\n';
+const FIXTURE_WORKER = `
+const { parentPort, workerData } = require('node:worker_threads');
+if (workerData === 'throw') throw new Error('crashed');
+else if (workerData === 'exit') process.exit(0);
+else if (workerData === 'malformed') parentPort.postMessage({ ok: 'true' });
+else if (workerData === 'hang') setInterval(() => {}, 1000);
+else parentPort.postMessage({ ok: true });
+`;
+
+function buildSkillTextScreenWorker(outfile: string): string {
+  buildSync({
+    entryPoints: [join(__dirname, '../skill-text-screen-worker.ts')],
+    outfile,
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    logLevel: 'silent',
+  });
+  return outfile;
+}
+
+async function askForSkillText(
+  request: (typeof SCREENED_REQUESTS)[number],
+  rawSkill: string,
+  screen: Parameters<typeof createSkillTextScreen>[0],
+): Promise<SkillHostReply> {
+  const { createSkillHostResponder } = await import('../skill-host-responder');
+  const { createSkillTextScreen } = await import('../skill-text-screen');
+  const contentHash = 'a'.repeat(64);
+  const responder = createSkillHostResponder({
+    screenSkillText: createSkillTextScreen(screen),
+    getSharedSkill: (id) =>
+      Promise.resolve({
+        id,
+        name: 'Notes',
+        description: 'Notes',
+        rawSkill,
+        contentHash,
+        shareScope: 'team',
+        createdAt: '2026-12-25T00:00:00.000Z',
+        updatedAt: '2026-12-25T00:00:00.000Z',
+        owner: { type: 'user' as const, id: 'u1', name: 'Alice' },
+        createdBy: { id: 'u1', name: 'Alice', email: null },
+        canUpdate: true,
+        canDelete: true,
+        publicShare: null,
+      }),
+    getPublicSkillShareSnapshot: () =>
+      Promise.resolve({ name: 'Notes', contentHash, rawSkill }),
+    getPublicCollectionShareSnapshot: () =>
+      Promise.resolve({
+        contentHash,
+        customSkills: [{ id: MEMBER_ID, name: 'Notes', contentHash, rawSkill }],
+      }),
+  });
+  const replies: SkillHostReply[] = [];
+  try {
+    await responder.handle(
+      {
+        parentId: 1,
+        requestId: 1,
+        deadlineAtMs: Date.now() + 600_000,
+        ...request,
+      },
+      (reply) => {
+        replies.push(reply);
+        return Promise.resolve();
+      },
+    );
+  } finally {
+    responder.stop();
+  }
+  expect(replies).toHaveLength(1);
+  const [reply] = replies;
+  if (!reply) throw new Error('The responder sent no reply');
+  return reply;
+}
+
+function registerSkillTextScreenSuite(): void {
+  describe('shared skill text is checked off the main thread', () => {
+    const workerThreads = jest.requireActual<typeof WorkerThreads>(
+      'node:worker_threads',
+    );
+    const { Worker } = workerThreads;
+    const signal = new AbortController().signal;
+    const live = new Set<WorkerThreads.Worker>();
+    let root: string;
+    let screenWorker: string;
+    let fixtureWorker: string;
+    let mostLive = 0;
+    let started = 0;
+
+    const allGone = async (): Promise<void> => {
+      const until = Date.now() + 10_000;
+      while (live.size > 0 && Date.now() < until)
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(live.size).toBe(0);
+    };
+
+    beforeAll(() => {
+      root = mkdtempSync(join(tmpdir(), 'skill-text-screen-'));
+      screenWorker = buildSkillTextScreenWorker(join(root, 'screen.cjs'));
+      fixtureWorker = join(root, 'fixture.cjs');
+      writeFileSync(fixtureWorker, FIXTURE_WORKER);
+    });
+    beforeEach(() => {
+      mostLive = 0;
+      started = 0;
+      jest
+        .spyOn(workerThreads, 'Worker')
+        .mockImplementation((filename, options) => {
+          const worker = new Worker(filename, options);
+          started += 1;
+          live.add(worker);
+          mostLive = Math.max(mostLive, live.size);
+          worker.once('exit', () => live.delete(worker));
+          return worker;
+        });
+    });
+    afterEach(async () => {
+      jest.restoreAllMocks();
+      await Promise.all([...live].map((worker) => worker.terminate()));
+    });
+    afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+    test.each(SCREENED_REQUESTS)(
+      '$method serves an ordinary skill and refuses a signed link',
+      async (request) => {
+        const screen = { workerPath: screenWorker, deadlineMs: 60_000 };
+        await expect(
+          askForSkillText(request, ORDINARY_SKILL, screen),
+        ).resolves.toMatchObject({ ok: true, method: request.method });
+        await expect(
+          askForSkillText(
+            request,
+            `${ORDINARY_SKILL}[Get](https://files.example.com/a?sig=demo)\n`,
+            screen,
+          ),
+        ).resolves.toMatchObject({ ok: false, reason: 'denied' });
+        expect(started).toBe(2);
+        await allGone();
+      },
+      150_000,
+    );
+
+    test('a text that takes too long is refused at the deadline while main keeps running', async () => {
+      const deadlineMs = 2000;
+      const startedAt = performance.now();
+      let lastTick = startedAt;
+      let longestGapMs = 0;
+      const tick = (): void => {
+        const now = performance.now();
+        longestGapMs = Math.max(longestGapMs, now - lastTick);
+        lastTick = now;
+      };
+      const timer = setInterval(tick, 20);
+      const reply = await askForSkillText(
+        SCREENED_REQUESTS[0],
+        '[a](<'.repeat(30_000),
+        { workerPath: screenWorker, deadlineMs },
+      );
+      tick();
+      clearInterval(timer);
+      const elapsedMs = performance.now() - startedAt;
+      expect({
+        reply,
+        mainKeptRunning: longestGapMs < deadlineMs / 2,
+        endedAtDeadline:
+          elapsedMs > deadlineMs - 50 && elapsedMs < deadlineMs * 2,
+      }).toMatchObject({
+        reply: { ok: false, reason: 'denied' },
+        mainKeptRunning: true,
+        endedAtDeadline: true,
+      });
+      await allGone();
+    }, 300_000);
+
+    test.each(['throw', 'exit', 'malformed'])(
+      'a worker that ends with %s refuses the skill',
+      async (ending) => {
+        await expect(
+          askForSkillText(SCREENED_REQUESTS[0], ending, {
+            workerPath: fixtureWorker,
+          }),
+        ).resolves.toMatchObject({ ok: false, reason: 'denied' });
+        await allGone();
+      },
+      30_000,
+    );
+
+    test('a worker file that is missing refuses the skill', async () => {
+      await expect(
+        askForSkillText(SCREENED_REQUESTS[0], ORDINARY_SKILL, {
+          workerPath: join(root, 'missing.cjs'),
+        }),
+      ).resolves.toMatchObject({ ok: false, reason: 'denied' });
+      await allGone();
+    }, 30_000);
+
+    test('time in the queue does not count against the next skill, and at most four run at once', async () => {
+      const { createSkillTextScreen } = await import('../skill-text-screen');
+      const screen = createSkillTextScreen({
+        workerPath: fixtureWorker,
+        deadlineMs: 5000,
+      });
+      const slow = Array.from({ length: 4 }, () =>
+        screen('hang', signal).catch(String),
+      );
+      const ordinary = ['a', 'b', 'c'].map((text) => screen(text, signal));
+      expect(started).toBe(4);
+      await expect(Promise.all(slow)).resolves.toEqual(
+        Array.from({ length: 4 }, () => 'ResponderRefusedError: denied'),
+      );
+      await expect(Promise.all(ordinary)).resolves.toHaveLength(3);
+      expect(mostLive).toBe(4);
+      await allGone();
+    }, 60_000);
+
+    test('an abort ends a running check and drops a waiting one', async () => {
+      const { createSkillTextScreen } = await import('../skill-text-screen');
+      const screen = createSkillTextScreen({
+        workerPath: fixtureWorker,
+        deadlineMs: 60_000,
+      });
+      const controller = new AbortController();
+      const checks = Array.from({ length: 5 }, () =>
+        screen('hang', controller.signal).catch(String),
+      );
+      controller.abort();
+      await expect(Promise.all(checks)).resolves.toEqual(
+        Array.from({ length: 5 }, () => 'ResponderRefusedError: expired'),
+      );
+      await allGone();
+      expect(started).toBe(4);
+      await expect(screen('next', signal)).resolves.toBeUndefined();
+      await expect(screen('next', controller.signal)).rejects.toMatchObject({
+        reason: 'expired',
+      });
+      expect(started).toBe(5);
+      await allGone();
+    }, 60_000);
+
+    test('the desktop build ships the worker file the app starts', async () => {
+      const { screenSkillText } = await import('../skill-text-screen');
+      const spy = jest.mocked(workerThreads.Worker);
+      await expect(screenSkillText('text', signal)).rejects.toMatchObject({
+        reason: 'denied',
+      });
+      expect(spy.mock.calls[0]?.[0]).toBe(
+        join(__dirname, '../skill-text-screen-worker.js'),
+      );
+      const config = readFileSync(
+        resolve(__dirname, '../../../../electron.vite.config.ts'),
+        'utf8',
+      );
+      expect(config).toContain(
+        "'apps/desktop-app/src/main/skills/skill-text-screen-worker.ts'",
+      );
+      expect(config).toContain("outfile: 'skill-text-screen-worker.js'");
+      await allGone();
+    }, 30_000);
+  });
+}
+
 export function registerSkillStoreHostSuite(): void {
+  registerSkillTextScreenSuite();
+
   describe("skills write core host ports (CAN-10017 B' PR2)", () => {
-    // CAN-9911: post-flip boundary pin. core-daemon reaches the skill writer
-    // only through its composed skill-store-host binding (and daemon.ts
-    // composes it); no other daemon module imports skill-store directly.
     test('core-daemon reaches the skill writer only through skill-store-host and daemon composition', async () => {
       const src = resolve(__dirname, '../../../../../core-daemon/src');
       const runtime = resolve(
@@ -116,19 +380,7 @@ export function registerSkillStoreHostSuite(): void {
           runtime,
           await import('typescript'),
           new Set(),
-          new Map([
-            [join(src, 'skill-store-host.ts'), join(src, 'daemon.ts')],
-            [
-              join(src, '__tests__/catalog-skill-store-writes-suite.ts'),
-              join(src, '__tests__/catalog-marketplace-suite.ts'),
-            ],
-            // CAN-9911 L5: the Collection install suite drives the real
-            // composed skill bundle (rollback, reuse and claim cases).
-            [
-              join(src, '__tests__/catalog-collection-entries-suite.ts'),
-              join(src, '__tests__/daemon-catalog.test.ts'),
-            ],
-          ]),
+          new Map([[join(src, 'skill-store-host.ts'), join(src, 'daemon.ts')]]),
         ),
       ).toEqual([]);
     });
@@ -159,7 +411,6 @@ export function registerSkillStoreHostSuite(): void {
         expect(findWriterImports(src, runtime, ts, new Set([binding]))).toEqual(
           ['daemon.ts imports ./binding'],
         );
-        // Its suite may be registered by one file only.
         const suite = join(src, 'suite.ts');
         writeFileSync(suite, "import './binding';");
         writeFileSync(join(src, 'daemon.ts'), "import './suite';");
@@ -176,9 +427,51 @@ export function registerSkillStoreHostSuite(): void {
         rmSync(suite);
         rmSync(join(src, 'other.ts'));
         writeFileSync(join(src, 'daemon.ts'), 'export const daemon = 1;');
-        // Unexempted, the binding itself is the writer import.
         expect(findWriterImports(src, runtime, ts)).toEqual([
           'binding.ts imports @canopy/core-runtime/node/catalog/skill-store/host',
+        ]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    test('daemon tests can load the skill host but shipped daemon files cannot reach it through them', async () => {
+      const ts = await import('typescript');
+      const root = mkdtempSync(join(tmpdir(), 'skill-store-tests-'));
+      try {
+        const src = join(root, 'daemon');
+        const runtime = join(root, 'runtime');
+        mkdirSync(join(src, '__tests__'), { recursive: true });
+        mkdirSync(runtime);
+        const host = join(src, 'skill-store-host.ts');
+        const daemon = join(src, 'daemon.ts');
+        const other = join(src, 'other.ts');
+        const suite = join('__tests__', 'suite.ts');
+        const find = (): string[] =>
+          findWriterImports(
+            src,
+            runtime,
+            ts,
+            new Set(),
+            new Map([[host, daemon]]),
+          );
+        writeFileSync(host, 'export const run = 1;');
+        writeFileSync(daemon, "import './skill-store-host';");
+        writeFileSync(join(src, suite), "export * from '../skill-store-host';");
+        expect(find()).toEqual([]);
+
+        writeFileSync(other, "import './skill-store-host';");
+        expect(find()).toEqual(['other.ts imports ./skill-store-host']);
+        writeFileSync(other, "export * from './__tests__/suite';");
+        expect(find()).toEqual(['other.ts imports ./__tests__/suite']);
+
+        rmSync(other);
+        writeFileSync(
+          join(src, suite),
+          "import '@canopy/core-runtime/node/catalog/skill-store/host';",
+        );
+        expect(find()).toEqual([
+          `${suite} imports @canopy/core-runtime/node/catalog/skill-store/host`,
         ]);
       } finally {
         rmSync(root, { recursive: true, force: true });
@@ -313,7 +606,6 @@ export function registerSkillStoreHostSuite(): void {
           expect(paths.getSkillDir('github:o:r', 'x')).toBe(
             join(root, 'skills', 'github:o:r', 'x'),
           );
-          // An explicit platform still wins, as it did in main.
           expect(paths.getSourceDirectoryName('a:b', 'win32')).toBe('a%3Ab');
         });
       } finally {
@@ -329,7 +621,6 @@ export function registerSkillStoreHostSuite(): void {
           await import('@canopy/core-runtime/node/catalog/skill-store/host');
         expect(host.getDataDir()).toBe(mainPaths.getDataDir());
         expect(lock.getLockKey('github:o:r', 'x')).toBe('github:o:r/x');
-        // The service ports bind with the skill service's own shim.
         expect(() => host.skillResourceContextEnabled()).toThrow(
           'has not bound skillResourceContextEnabled',
         );
@@ -388,11 +679,16 @@ export function registerSkillStoreHostSuite(): void {
     test('skill host responder screens presigned links, refuses scoped public shares, coerces socketAlerts, rejects prototype keys, and expires late replies', async () => {
       const { createSkillHostResponder } =
         await import('../skill-host-responder');
+      const { createSkillTextScreen } = await import('../skill-text-screen');
+      const root = mkdtempSync(join(tmpdir(), 'skill-text-screen-'));
       const replies: unknown[] = [];
       let clock = 1000;
       const hash = 'a'.repeat(64);
       const responder = createSkillHostResponder({
         now: () => clock,
+        screenSkillText: createSkillTextScreen({
+          workerPath: buildSkillTextScreenWorker(join(root, 'screen.cjs')),
+        }),
         getSharedSkill: (skillId) =>
           Promise.resolve({
             id: skillId,
@@ -419,12 +715,11 @@ export function registerSkillStoreHostSuite(): void {
           }),
       });
       try {
-        // 1. Presigned URL denied by screenSharedSkillBytes
         await responder.handle(
           {
             parentId: 1,
             requestId: 1,
-            deadlineAtMs: 5000,
+            deadlineAtMs: 31_000,
             method: 'getSharedSkill',
             params: { skillId: 'skill-1' },
           },
@@ -441,7 +736,6 @@ export function registerSkillStoreHostSuite(): void {
           reason: 'denied',
         });
 
-        // 2. Scoped share fallback denied on public path before projection
         await responder.handle(
           {
             parentId: 1,
@@ -463,7 +757,6 @@ export function registerSkillStoreHostSuite(): void {
           reason: 'denied',
         });
 
-        // 3. Past-deadline request expires immediately without sending bytes
         clock = 6000;
         await responder.handle(
           {
@@ -487,6 +780,7 @@ export function registerSkillStoreHostSuite(): void {
         });
       } finally {
         responder.stop();
+        rmSync(root, { recursive: true, force: true });
       }
     });
 
@@ -559,7 +853,6 @@ export function registerSkillStoreHostSuite(): void {
               () => false,
               {
                 installContext: {
-                  // No receipt: only the admission binding is under test.
                   prepareSkillUninstall: () => Promise.resolve(null),
                 },
               },
@@ -568,13 +861,10 @@ export function registerSkillStoreHostSuite(): void {
               (error: unknown) =>
                 error instanceof Error ? error.name : String(error),
             );
-          // Unadmitted (the Skills tab path before the fix): refused.
           expect(await prepare()).toBe('SkillRemoveAdmissionChangedError');
-          // Both remove entry points admit before the daemon call.
           expect(
             await route.runAdmittedSkillRemove('github:o/r', 'x', {}, prepare),
           ).toBe('ok');
-          // A partial failure's details carry `reason` beside `outcomes`.
           const outcomes = [{ name: 'a', outcome: 'installed' }];
           const parsed = route.partialInstallOutcomes({
             reason: 'partial',
@@ -626,13 +916,11 @@ export function registerSkillStoreHostSuite(): void {
               expect(state()).toEqual([true, false]);
               firstEntered.resolve();
               await firstRelease.promise;
-              // A follower is already queued; the active holder still owns the turn.
               expect(state()).toEqual([true, false]);
               expect(
                 service.writeRawSkill({ skillName: 'direct-local', rawSkill })
                   .skillName,
               ).toBe('direct-local');
-              // Unawaited work outliving this turn loses ownership on exit.
               leakedCheck = followerStarted.promise.then(state);
             });
 
@@ -896,6 +1184,252 @@ export function registerSkillStoreHostSuite(): void {
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe('skill update check progress (CAN-9911)', () => {
+    const RUNNING = {
+      operation: 'check-updates',
+      status: 'running',
+      message: 'Checking installed skills for updates...',
+    };
+    const COMPLETE = {
+      operation: 'check-updates',
+      status: 'complete',
+      message: 'Skill update check complete.',
+      updateMap: { 'github:o:r/a': true, 'github:o:r/b': false },
+    };
+
+    async function runUpdateCheck(
+      from: 'startup' | 'button',
+      answer: (connection: AbortController) => Promise<object>,
+    ): Promise<{ window: unknown[]; button: unknown[] }> {
+      const root = mkdtempSync(join(tmpdir(), 'skill-update-progress-'));
+      const window: unknown[] = [];
+      const button: unknown[] = [];
+      const finished = Promise.withResolvers<void>();
+      const connection = new AbortController();
+      const { signal } = connection;
+      const session = {
+        signal,
+        client: {
+          signal,
+          manifest: { has: (): boolean => true },
+          openStream: (): Promise<object> =>
+            Promise.resolve({
+              onFrame: (): (() => void) => () => undefined,
+              close: (): void => undefined,
+            }),
+          instruction: (): Promise<object> => answer(connection),
+        },
+      };
+      const runtime: { current?: object } = {};
+      const routeMocks: Record<string, () => object> = {
+        '../../lib/paths': () => ({
+          ...jest.requireActual<object>('../../lib/paths'),
+          getDataDir: (): string => root,
+        }),
+        '../../lib/window-send': () => ({
+          sendToWindowDetailed: (
+            _window: unknown,
+            _channel: string,
+            progress: unknown,
+          ): object => {
+            window.push(progress);
+            return { delivered: true };
+          },
+        }),
+        '../../canopy-runtime/desktop-runtime-access': () => ({
+          getDesktopCanopyRuntime: (): unknown => runtime.current,
+        }),
+        '../../canopy-runtime/electron-daemon-health': () => ({
+          getElectronDaemonHealth: (): object => ({
+            isLatched: (): boolean => false,
+            setConsumerEnabled: (): void => undefined,
+          }),
+        }),
+        '../../canopy-runtime/electron-daemon-access': () => ({
+          getElectronDaemonConnections: (): object => ({
+            get: (): Promise<object> => Promise.resolve(session),
+          }),
+          getElectronDaemonFilesContext: (): Promise<object> =>
+            Promise.resolve({
+              authorityId: 'authority-1',
+              canonicalDataRoot: root,
+            }),
+          onElectronDaemonConnectionsDisposed: (): (() => void) => () =>
+            undefined,
+        }),
+      };
+      const startupMocks: Record<string, () => object> = {
+        '../../local-only/policy': () => ({
+          allowsAutomaticCall: (id: string): boolean =>
+            id === 'skills.update-check',
+          runsDeferredStartupTasksImmediately: (): boolean => true,
+        }),
+        '../../lib/realistic-startup-performance': () => ({
+          isRealisticStartupPerformanceEnabled: (): boolean => false,
+          recordRealisticStartupPerformanceEvent: (event: string): void => {
+            if (event === 'startup:skill-plugin-refresh:completed')
+              finished.resolve();
+          },
+        }),
+        '../../observability': () => ({
+          getObservabilityService: (): object => ({
+            recordAppDiagnostic: (): void => undefined,
+          }),
+        }),
+        '../../plugins/plugin-service': () => ({
+          reconcileManagedMarketplaceReceiptsAtStartup: (): object => ({
+            status: 'settled',
+          }),
+        }),
+        '../../plugins/codex-staging-janitor': () => ({
+          sweepCodexMarketplaceStaging: (): Promise<void> => Promise.resolve(),
+        }),
+        '../../memory/local/import/import-job': () => ({
+          enqueueStartupLocalMemoryImportBatch: (): Promise<void> =>
+            Promise.resolve(),
+        }),
+        '../../ledger/lifecycle': () => ({
+          reconcileLedgerScopesAtStartup: (): Promise<string> =>
+            Promise.resolve('incomplete'),
+        }),
+        '../../ledger/summary-reconciliation': () => ({}),
+        '../../feedback/turn-feedback-client': () => ({}),
+        '../../canopy-cloud/shared-item-subscriptions': () => ({}),
+        '../../lib/daemon-blueprint-catalog-route': () => ({}),
+      };
+      try {
+        await jest.isolateModulesAsync(async () => {
+          jest.dontMock('../../lib/daemon-skill-write-route');
+          for (const [path, factory] of Object.entries(routeMocks))
+            jest.doMock(path, factory);
+          const route = await import('../../lib/daemon-skill-write-route');
+          const dispatch =
+            await import('../../canopy-runtime/skill-catalog-dispatch');
+          const writes = route.createDaemonSkillCatalogWriteHandlers();
+          runtime.current = {
+            instruction: (
+              name: 'core.catalog.skill.updates.check',
+              params: Parameters<(typeof writes)[typeof name]>[0],
+              options: Pick<CanopyHandlerContext, 'caller' | 'metadata'>,
+            ): unknown =>
+              writes[name](params, {
+                requestId: 'req-1',
+                signal: new AbortController().signal,
+                ...options,
+              }),
+            query: (): Promise<object> =>
+              Promise.resolve({
+                skills: [
+                  {
+                    skillName: 'a',
+                    origin: 'installed',
+                    updateAvailable: true,
+                  },
+                  {
+                    skillName: 'b',
+                    origin: 'installed',
+                    updateAvailable: false,
+                  },
+                  { skillName: 'c', origin: 'custom', updateAvailable: false },
+                ].map((skill) => ({ sourceId: 'github:o:r', ...skill })),
+              }),
+          };
+          try {
+            if (from === 'button') {
+              await dispatch.checkSkillUpdatesThroughCore((progress) => {
+                button.push(progress);
+              });
+              return;
+            }
+            for (const [path, factory] of Object.entries(startupMocks))
+              jest.doMock(path, factory);
+            const { scheduleDeferredStartupBackgroundTasks } =
+              await import('../../startup-background-tasks');
+            const cancel = scheduleDeferredStartupBackgroundTasks(() => null);
+            try {
+              await finished.promise;
+            } finally {
+              cancel();
+            }
+          } finally {
+            route.resetDaemonSkillWriteBridgeForTests();
+          }
+        });
+        return { window, button };
+      } finally {
+        for (const path of Object.keys({ ...routeMocks, ...startupMocks }))
+          jest.dontMock(path);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    const answered = (): Promise<object> =>
+      Promise.resolve({
+        updates: [
+          {
+            entryId: 'skill:github:o:r/a',
+            sourceId: 'github:o:r',
+            skillName: 'a',
+            updateAvailable: true,
+          },
+        ],
+        checkedCount: 2,
+        updateCount: 1,
+      });
+
+    test('the startup check tells the window it runs, then the status of every installed skill', async () => {
+      expect(await runUpdateCheck('startup', answered)).toEqual({
+        window: [RUNNING, COMPLETE],
+        button: [],
+      });
+    });
+
+    test('a startup check that fails tells the window why', async () => {
+      const failed = (): Promise<object> =>
+        Promise.reject(new Error('The service stopped.'));
+      expect(await runUpdateCheck('startup', failed)).toEqual({
+        window: [
+          RUNNING,
+          {
+            operation: 'check-updates',
+            status: 'error',
+            message: 'The service stopped.',
+          },
+        ],
+        button: [],
+      });
+    });
+
+    test('a startup check cut off with its connection does not stay on checking', async () => {
+      const cutOff = (connection: AbortController): Promise<object> =>
+        new Promise((_resolve, reject) => {
+          const lost = new Error('The connection closed.');
+          connection.signal.addEventListener('abort', () => reject(lost), {
+            once: true,
+          });
+          connection.abort(lost);
+        });
+      expect(await runUpdateCheck('startup', cutOff)).toEqual({
+        window: [
+          RUNNING,
+          {
+            operation: 'check-updates',
+            status: 'error',
+            message: 'The connection closed.',
+          },
+        ],
+        button: [],
+      });
+    });
+
+    test('the Check for updates button gets one set of events and the window gets none', async () => {
+      expect(await runUpdateCheck('button', answered)).toEqual({
+        window: [],
+        button: [RUNNING, COMPLETE],
+      });
     });
   });
 
@@ -1414,7 +1948,6 @@ export function registerSkillStoreHostSuite(): void {
               ...u,
             });
 
-          // S-minor: ancestor symlinks before mkdir, rollback (exact dev/ino/birthtime), removal.
           let lt: 'dir' | 'junction' | null = null;
           for (const k of process.platform === 'win32'
             ? (['dir', 'junction'] as const)
@@ -1469,7 +2002,6 @@ export function registerSkillStoreHostSuite(): void {
             }
           } else await mk(root, custom);
 
-          // S4/M4: clean rollback, identical-bytes (new & recycled inode), and folder removal.
           const makeDep = async (
             name: string,
           ): Promise<{ dir: string; rec: Undo['createdFolders'][number] }> => {
@@ -1624,8 +2156,6 @@ export function registerSkillStoreHostSuite(): void {
             verifyStoredContext: false,
           };
 
-          // NEW-SEC-1: a reused folder with 501 locally edited files keeps
-          // them all; the bounded result trims the list and says so.
           const many: Array<readonly [string, Buffer]> = [['SKILL.md', skillB]];
           for (let i = 0; i < 501; i += 1)
             many.push([`f${i}.txt`, Buffer.from(`pkg ${i}\n`)]);
@@ -1646,7 +2176,6 @@ export function registerSkillStoreHostSuite(): void {
             'local 0\n',
           );
 
-          // S4/M4: a later identical-bytes replacement at the same name stays.
           const fresh = seed('res-fresh', 'fresh', [
             ['SKILL.md', skillB],
             ['h.txt', Buffer.from('helper\n')],
@@ -1669,7 +2198,6 @@ export function registerSkillStoreHostSuite(): void {
           expect(rolled.rolledBack).toBe(false);
           expect(readFileSync(join(dir, 'h.txt'), 'utf8')).toBe('helper\n');
 
-          // A clean install rolls back completely.
           rmSync(dir, { recursive: true, force: true });
           const again = await mat.materializeSkillPackageUnlocked({
             ...base,
@@ -1725,11 +2253,8 @@ export function registerSkillStoreHostSuite(): void {
         localId,
         { requestKey: 'remove-2' },
         async () => [
-          // The first remove timed out; its late callback carries its own key.
           await prepare(7, 'remove-1'),
-          // A callback with no key cannot claim a keyed admission either.
           await prepare(7, undefined),
-          // This remove's own callback binds.
           await prepare(8, 'remove-2'),
         ],
       );
@@ -1822,8 +2347,6 @@ export function registerSkillStoreHostSuite(): void {
             verifyStoredContext: false,
             beforePublish: () => Promise.resolve(),
           });
-          // collection-mutation-ports: the resources whose SKILL.md matches
-          // the pinned hash must name exactly one local skill.
           const pinned = new Set(
             resources
               .filter((r) =>
@@ -1910,7 +2433,6 @@ export function registerSkillStoreHostSuite(): void {
           const ok = await mat.materializeSkillPackageUnlocked({
             ...input,
             beforePublish: (folders) => {
-              // Reserved but still empty: never listed before its receipt.
               seen.push(readdirSync(dir));
               expect(folders).toEqual([
                 { resourceId: 'res-g', localName: 'gated', created: true },
@@ -1925,7 +2447,6 @@ export function registerSkillStoreHostSuite(): void {
           );
           expect(readdirSync(dirname(dir)).includes('gated')).toBe(false);
 
-          // A revoked share (the gate refuses): nothing stays.
           await expect(
             mat.materializeSkillPackageUnlocked({
               ...input,
@@ -1934,7 +2455,6 @@ export function registerSkillStoreHostSuite(): void {
           ).rejects.toThrow('share revoked');
           expect(readdirSync(dirname(dir)).includes('gated')).toBe(false);
 
-          // The caller's deadline passes after approval: nothing stays.
           await expect(
             mat.materializeSkillPackageUnlocked({
               ...input,
@@ -1946,8 +2466,6 @@ export function registerSkillStoreHostSuite(): void {
           ).rejects.toThrow('deadline passed');
           expect(readdirSync(dirname(dir)).includes('gated')).toBe(false);
 
-          // The deadline passes inside the last tree, between its files:
-          // the copy stops there and everything rolls back.
           const extra = Buffer.from('more\n');
           writeFileSync(join(tree, 'z.txt'), extra);
           let checks = 0;
@@ -1975,8 +2493,6 @@ export function registerSkillStoreHostSuite(): void {
               beforePublish: () => Promise.resolve(),
               checkLive: () => {
                 checks += 1;
-                // After approval (1), before the tree (2), before SKILL.md
-                // (3); expires before z.txt (4).
                 if (checks === 4) throw new Error('deadline passed mid-tree');
               },
             }),
@@ -2095,6 +2611,7 @@ export function registerSkillStoreHostSuite(): void {
             const mutations = await import('../skill-mutations');
             const raw = '---\nname: Acked\ndescription: A\n---\nBody\n';
             const responder = createSkillHostResponder({
+              screenSkillText: () => Promise.resolve(),
               getSharedSkill: (skillId) =>
                 Promise.resolve({
                   id: skillId,
@@ -2128,17 +2645,14 @@ export function registerSkillStoreHostSuite(): void {
                   method: 'recordSharedSkillInstall',
                   params: { readId: 1, remoteId: 'remote-1', localId },
                 } as never,
-                // The reply reached the daemon; its acknowledgement did not.
                 () => Promise.reject(new Error('ack lost')),
               );
-            // Published by the daemon: the receipt stays.
             const dir = getSkillDir('custom:app', 'acked');
             mkdirSync(dir, { recursive: true });
             writeFileSync(join(dir, 'SKILL.md'), raw);
             await record(2, 'custom:app/acked');
             await mutations.runSkillMutation(() => Promise.resolve());
             expect(undo).not.toHaveBeenCalled();
-            // Not published: undone once, and a later daemon undo is a no-op.
             await record(3, 'custom:app/missing');
             await mutations.runSkillMutation(() => Promise.resolve());
             expect(undo).toHaveBeenCalledTimes(1);
@@ -2189,6 +2703,10 @@ export function registerSkillStoreHostSuite(): void {
     test(
       'S3a-2: serves fetchRiskAssessment and reportInstallFailure with wire-safe projection',
       verifyS3aRiskAndFailure,
+    );
+    test(
+      'CAN-9908: answers an older daemon only with failure codes it can read',
+      verifyOlderDaemonFailureReply,
     );
   });
 }
@@ -2932,26 +3450,21 @@ async function verifyS3aOriginSignOutRace(): Promise<void> {
       .catch((e: unknown) => proto.classifySkillHostErrorReason(e, false));
   };
   try {
-    // Sign-out between source authorization and post-plan check must refuse, never return null.
     expect(await run([acctEntry('acct-1'), signedOut], undefined)).toBe(
       'changed',
     );
-    // Account switch during planning must refuse even when a plan is returned.
     expect(await run([acctEntry('acct-1'), acctEntry('acct-2')], plan)).toBe(
       'changed',
     );
-    // Plan bound to a different account than the authorized session must refuse.
     expect(await run([acctEntry('acct-2'), acctEntry('acct-2')], plan)).toBe(
       'changed',
     );
-    // Credential read failure or incomplete account record must refuse as unavailable.
     expect(await run([unavailable], undefined)).toBe('unavailable');
     expect(await run([readError], undefined)).toBe('unavailable');
     expect(await run([acctEntry('acct-1'), unavailable], undefined)).toBe(
       'unavailable',
     );
     expect(await run([missingId], undefined)).toBe('unavailable');
-    // Verified absence (signed in or signed out) with no stored receipt returns null.
     expect(
       await run([acctEntry('acct-1'), acctEntry('acct-1')], undefined),
     ).toMatchObject({ ok: true, result: null });
@@ -2959,8 +3472,6 @@ async function verifyS3aOriginSignOutRace(): Promise<void> {
       ok: true,
       result: null,
     });
-    // Record a real receipt for src: even if planner returned undefined under same account
-    // or signed-out state, provenance exists on disk so null is refused.
     await receipts
       .createResourceInstallReceiptsStore('acct-1', tempDir)
       .record(mkRec(src));
@@ -2968,7 +3479,6 @@ async function verifyS3aOriginSignOutRace(): Promise<void> {
       await run([acctEntry('acct-1'), acctEntry('acct-1')], undefined),
     ).toBe('changed');
     expect(await run([signedOut, signedOut], undefined)).toBe('changed');
-    // When context tracking is disabled, verified absence returns null without reading account.
     ctxSpy.mockReturnValue(false);
     expect(await run([unavailable], undefined)).toMatchObject({
       ok: true,
@@ -3035,7 +3545,6 @@ async function verifyS3aOriginWriteDeadline(): Promise<void> {
       )
       .catch((e: unknown) => proto.classifySkillHostErrorReason(e, false));
     expect([method, outcome, writes]).toEqual([method, 'expired', 0]);
-    // Once the durable writer starts, its committed outcome stands even if the deadline passes.
     let expired = false;
     const committed = await orig.handleSkillHostOriginRequest(
       req,
@@ -3075,7 +3584,6 @@ async function verifyS3aOriginUndoAttribution(): Promise<void> {
       'acct-1',
       tempDir,
     );
-    // Initial attributed receipt: src is live (hA, primary), dst was previously removed (hB, dependency).
     await store.record({
       family: 'skills',
       remoteId: 'r1',
@@ -3093,7 +3601,6 @@ async function verifyS3aOriginUndoAttribution(): Promise<void> {
     });
     const storedBefore = await store.find('skills', 'r1');
     if (!storedBefore) throw new Error('expected stored receipt');
-    // Wire-projected plan strips host-only attribution before crossing the wire.
     const wirePlan = {
       accountId: 'acct-1',
       destination: dst,
@@ -3108,7 +3615,6 @@ async function verifyS3aOriginUndoAttribution(): Promise<void> {
     };
     expect('sharedByName' in wirePlan.receipt).toBe(false);
     expect('sharedByName' in wirePlan.previous).toBe(false);
-    // Apply via real installContext -> revives dst and copies src hash/role onto dst.
     await orig.handleSkillHostOriginRequest(
       {
         parentId: 7,
@@ -3129,7 +3635,6 @@ async function verifyS3aOriginUndoAttribution(): Promise<void> {
       ownerName: 'Acme Corp',
       teamName: 'Ops',
     });
-    // Undo with wire-projected plan -> must restore dst's removed marker, previous hash/role, AND keep attribution.
     await orig.handleSkillHostOriginRequest(
       {
         parentId: 7,
@@ -3143,7 +3648,6 @@ async function verifyS3aOriginUndoAttribution(): Promise<void> {
     );
     const afterUndo = await store.find('skills', 'r1');
     expect(afterUndo).toEqual(storedBefore);
-    // Concurrent update after apply must NOT be rewound by undo (keeps newer hash + attribution).
     await orig.handleSkillHostOriginRequest(
       {
         parentId: 7,
@@ -3260,7 +3764,6 @@ async function verifyS3aOriginSerialize(): Promise<void> {
   const applyPromise = ask('applySkillInstallOriginCopy', plan);
   await new Promise((r) => setImmediate(r));
   const undoPromise = ask('undoSkillInstallOriginCopy', plan);
-  // A different receipt binding must not wait behind r1.
   await ask('undoSkillInstallOriginCopy', otherPlan);
   expect(log).toEqual(['apply:start:r1', 'undo:r2']);
   releaseApply();
@@ -3271,7 +3774,6 @@ async function verifyS3aOriginSerialize(): Promise<void> {
     'apply:record:r1',
     'undo:r1',
   ]);
-  // A failing apply must not poison a queued undo, and a queued undo that expires while waiting must not write.
   let releaseFail = (): void => {};
   const failGate = new Promise<void>((resolveGate) => {
     releaseFail = resolveGate;
@@ -3339,6 +3841,54 @@ async function verifyS3aOriginSerialize(): Promise<void> {
   expect(await expiredUndo).toBe('expired');
   expect(await liveUndo).toMatchObject({ ok: true, result: {} });
   expect(undoRan).toBe(1);
+}
+
+async function verifyOlderDaemonFailureReply(): Promise<void> {
+  const { createAppError } = await import('@canopy/protocol/app-errors');
+  const { createSkillHostResponder } = await import('../skill-host-responder');
+  const failures = await import('../../lib/install-failure-reporting');
+  const recorded = createAppError('external.worktree_combine_unavailable');
+  const report = jest
+    .spyOn(failures, 'reportInstallFailure')
+    .mockReturnValue({ appError: recorded });
+  const responder = createSkillHostResponder({ now: () => 1000 });
+  const replies: SkillHostReply[] = [];
+  try {
+    await responder.handle(
+      {
+        parentId: 1,
+        requestId: 1,
+        deadlineAtMs: 5000,
+        method: 'reportInstallFailure',
+        params: {
+          source: 'skill.install',
+          code: 'external.file_comment_unchangeable',
+        },
+      },
+      (reply) => {
+        replies.push(reply);
+        return Promise.resolve();
+      },
+    );
+    expect(replies).toEqual([
+      {
+        parentId: 1,
+        requestId: 1,
+        method: 'reportInstallFailure',
+        ok: true,
+        result: {
+          appError: {
+            code: 'app.unexpected',
+            referenceId: recorded.referenceId,
+            occurredAt: recorded.occurredAt,
+          },
+        },
+      },
+    ]);
+  } finally {
+    responder.stop();
+    report.mockRestore();
+  }
 }
 
 async function verifyS3aRiskAndFailure(): Promise<void> {
@@ -3452,12 +4002,10 @@ async function verifyS3aRiskAndFailure(): Promise<void> {
         '__proto__',
       ),
     ).toBe(false);
-    // Accessor descriptors on risk response refuse without invoking getters.
     expect(
       await why(orig.handleSkillHostOriginRequest(riskReq, okSig, () => false)),
     ).toBe('invalid');
     expect(getterCalls).toBe(0);
-    // reportInstallFailure preserves classified code + retryAt, handles {}, and clamps non-v1 codes.
     const failReply = await orig.handleSkillHostOriginRequest(
       {
         parentId: 7,
@@ -3534,7 +4082,6 @@ async function verifyS3aRiskAndFailure(): Promise<void> {
         },
       },
     });
-    // Non-wait code carrying retryAt is refused as invalid without calling reportInstallFailure.
     expect(
       await why(
         orig.handleSkillHostOriginRequest(
@@ -3555,7 +4102,6 @@ async function verifyS3aRiskAndFailure(): Promise<void> {
       ),
     ).toBe('invalid');
     expect(failSpy).toHaveBeenCalledTimes(3);
-    // Expired requests refuse before invoking risk or failure helpers.
     expect(
       await why(orig.handleSkillHostOriginRequest(riskReq, okSig, () => true)),
     ).toBe('expired');

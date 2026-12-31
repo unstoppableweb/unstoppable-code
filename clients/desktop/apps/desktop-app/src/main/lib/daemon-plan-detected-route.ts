@@ -19,18 +19,6 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { readDetectedPlans } from './detected-plan-persistence';
 
-/**
- * Electron main's detected-plan list on the daemon. On a selected host main
- * asks the daemon on its own plan read session; the daemon reads the same
- * detected-plans file under the same data root. A host that isn't selected
- * reads in process. A daemon latched or found unreachable (its host setup
- * included), a session that closes under the read, or a read refused for a
- * lapsed lease on the session and again on a fresh one fails closed as
- * `unavailable` and reads nothing in process (CAN-9913 PR 7.9o). Any other
- * refusal is the answer.
- */
-
-/** Which hosts read detected plans from the daemon. macOS, Linux and Windows. */
 export const DAEMON_PLAN_DETECTED_READ_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -47,7 +35,6 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** Reads only local state: a selected host. */
 export function selectDaemonPlanDetectedRead(): boolean {
   const platform = hostPlatform();
   return (
@@ -55,7 +42,6 @@ export function selectDaemonPlanDetectedRead(): boolean {
   );
 }
 
-/** A selected read the daemon can't serve now; nothing runs in process. */
 function detectedPlanReadUnavailable(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
@@ -77,7 +63,6 @@ async function openSession(): Promise<PlanReadSession> {
   try {
     ({ authorityId } = await getElectronDaemonFilesContext());
   } catch (error) {
-    // Without a trusted host no daemon can start.
     throw markUnreachable(error, 'host_unavailable');
   }
   const caller: CanopyCallerDescriptor = {
@@ -98,8 +83,6 @@ async function listOn(
   signal: AbortSignal | undefined,
 ): Promise<DetectedPlanEntry[]> {
   try {
-    // The caller's signal reaches the client, which drops the pending
-    // request once it aborts instead of holding it until a reply.
     const { detected } = await (signal === undefined
       ? session.query('core.plan.detected.list', { scope })
       : session.query('core.plan.detected.list', { scope }, { signal }));
@@ -111,14 +94,6 @@ async function listOn(
   }
 }
 
-/**
- * The lapsed sessions being recovered, keyed by the client each reader took
- * from its session before any read, to the fresh session its readers retry
- * on. One recovery per lapsed session: a read refused for the lapsed lease,
- * or one cut off by that recovery closing the shared session, awaits the same
- * fresh session instead of closing a second one under its peers. A closed
- * session's getters throw, so nothing here reads them once one may be closed.
- */
 const recoveries = new WeakMap<object, Promise<PlanReadSession>>();
 
 function recover(
@@ -127,8 +102,6 @@ function recover(
 ): Promise<PlanReadSession> {
   let fresh = recoveries.get(lapsedClient);
   if (fresh === undefined) {
-    // Closed first, so the next get opens a session with a new lease. Keyed
-    // by the client taken before the close, never read off the closed session.
     fresh = lapsed
       .close()
       .catch(() => undefined)
@@ -138,16 +111,6 @@ function recover(
   return fresh;
 }
 
-/**
- * The list on the plan read session. A read refused for a lapsed lease is
- * taken once more on a fresh session: the old one only re-leases at its next
- * renewal, and a caller that got `unavailable` here may never ask again, so
- * the plans would stay missing after the daemon recovered (CAN-9913 PR 7.9o).
- * A read still in flight on that session when the recovery closes it takes
- * the same one retry. The client is taken once, before the read, because a
- * peer's recovery may close the session under it. The retry runs on the
- * daemon only; a second failure is the answer.
- */
 async function listOnSession(
   scope: { projectId: string; worktreeId: string },
   signal: AbortSignal | undefined,
@@ -159,7 +122,6 @@ async function listOnSession(
   try {
     return await listOn(client, scope, signal);
   } catch (error) {
-    // A read its caller gave up on takes no retry and recovers nothing.
     if (signal?.aborted) throw error;
     const recovering = recoveries.has(client) && !owner.signal.aborted;
     if (!isNotFound(error) && !recovering) throw error;
@@ -177,12 +139,6 @@ function isNotFound(error: unknown): boolean {
   return payload?.kind === 'not_found';
 }
 
-/**
- * A scope's detected plans: the daemon's answer on a selected host, else the
- * in-process read. A selected host the daemon can't serve fails closed.
- * Once `signal` aborts, the daemon request still pending is dropped and the
- * read refuses (CAN-9910).
- */
 export async function readDetectedPlansInDaemon(
   projectId: string,
   worktreeId: string,
@@ -200,9 +156,6 @@ export async function readDetectedPlansInDaemon(
       getElectronDaemonHealth().noteFallback('plan_reads', reason);
       throw detectedPlanReadUnavailable();
     }
-    // The list never answers not_found, so one means the session's lease
-    // was gone when the daemon took the read, on the fresh session too: the
-    // same request can be retried.
     if (isNotFound(error)) throw detectedPlanReadUnavailable();
     throw error instanceof CanopyClientError
       ? new CanopyOperationError(error.payload, error)

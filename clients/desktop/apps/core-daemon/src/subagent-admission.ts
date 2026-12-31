@@ -12,6 +12,7 @@ import {
   WorkerAgentSubagentRunParamsSchema,
   type WorkerAgentSubagentRunParams,
 } from '@canopy/protocol/canopy-core/worker/agent-subagent-run';
+import type { ApprovalMode } from '@canopy/protocol/approval-policy';
 import { daemonServesSubagent } from '@canopy/protocol/canopy-core/worker/agent-subagent-dispatch';
 import {
   WORKER_AGENT_SUBAGENT_LAUNCH_FORMAT,
@@ -21,6 +22,7 @@ import {
   type WorkerAgentTurnScope,
 } from '@canopy/protocol/canopy-core';
 import type { DaemonChatTurnApprovalAuthority } from './agent-turn-approval-authority';
+import { daemonRunsChildShape } from './delegated-child-policy';
 
 type Session = {
   readonly turnRunId: string;
@@ -39,15 +41,19 @@ type Dispatch = Pick<
 >;
 
 export interface SubagentAdmissionPorts {
-  /** Whether the parent turn run is still accepted and live here. */
+  live(scope: WorkerAgentTurnScope, session: Session): boolean;
   current(scope: WorkerAgentTurnScope, session: Session): boolean;
-  /** Why an admission was refused; the refusal itself stays typed and value-free. */
+  stopping?(turnRunId: string): boolean;
   onError?(error: unknown, context: string): void;
   readonly approvals: Pick<
     DaemonChatTurnApprovalAuthority,
     'revision' | 'revisionKey'
   >;
-  /** Reads the accepted attempt and the broker's journaled, still pending generation. */
+  decide?(
+    scope: WorkerAgentTurnScope,
+    session: Session,
+    request: Dispatch,
+  ): Promise<{ readonly mode: ApprovalMode } | undefined>;
   resolve(params: WorkerAgentSubagentRunParams): Promise<
     | {
         readonly request: Dispatch;
@@ -66,7 +72,6 @@ interface Child {
   readonly revisionKey: string;
 }
 
-/** Sets the newest entry, dropping the oldest past max. */
 function bounded<V>(
   map: Map<string, V>,
   key: string,
@@ -82,31 +87,20 @@ function bounded<V>(
   }
 }
 
-/** Everything one parent turn run admitted, dropped together when it ends. */
 interface ParentRun {
   readonly scope: WorkerAgentTurnScope;
   readonly session: Session;
-  /** Spent generation keys: one journal entry is redeemed once per parent run. */
   readonly spent: Set<string>;
   readonly children: Set<string>;
-  /** Finished children, so a stop racing completion settles idempotently. */
   readonly finished: Set<string>;
 }
 
 type RunIdentity = Omit<WorkerAgentSubagentRunParams, 'cancel'>;
 
-/** How often live children are checked against their parent turn run. */
 export const SUBAGENT_PARENT_SWEEP_MS = 1_000;
-/** Stops that arrived before their run, kept so the run never starts. */
 const EARLY_STOPS_MAX = 256;
-/** Results of children whose parent run ended, so a late stop answers them. */
 const RETIRED_MAX = 256;
 
-/**
- * A retired child's answer for a late stop: its status (and failure), never
- * its output. Main's stop reads only that the run ended, so the daemon holds
- * no child output once the parent run is gone.
- */
 function retiredResult(
   result: WorkerAgentSubagentRunResult,
 ): WorkerAgentSubagentRunResult {
@@ -143,16 +137,18 @@ function matchesRequest(
   );
 }
 
-/** Never silently discard an overlay, credential, isolated checkout or resume. */
 function projectLaunch(
   params: WorkerAgentSubagentRunParams,
   request: Dispatch,
   intent: CoreChatTurnLaunchIntent,
+  mode?: ApprovalMode,
 ): WorkerAgentSubagentRunParams {
   const { task, route, parent } = request;
-  // The same rule Electron main routes by, so a child it sends here is one
-  // this daemon serves.
-  if (!daemonServesSubagent(request, intent.model.selectedModelId))
+  if (
+    mode === undefined
+      ? !daemonServesSubagent(request, intent.model.selectedModelId)
+      : !daemonRunsChildShape(request)
+  )
     throw agentRunLaunchUnavailableError();
   const parsed = WorkerAgentSubagentRunParamsSchema.safeParse({
     subagentRunId: params.subagentRunId,
@@ -205,7 +201,7 @@ function projectLaunch(
       },
       agent: null,
       approval: {
-        mode: 'ask',
+        mode: mode ?? 'ask',
         policyRevision: intent.approval.policyRevision,
         admissionId: randomUUID(),
       },
@@ -220,15 +216,6 @@ function projectLaunch(
   return parsed.data;
 }
 
-/**
- * Holds only child runs. One journal entry can be spent once during its live
- * parent turn, and every child ends with its parent turn run.
- *
- * After a daemon restart these maps are empty while the journal may still
- * say `starting`. A replayed dispatch still cannot redeem that generation:
- * accepted turn runs do not survive a restart, so `current` refuses the old
- * parent run and `resolve` finds no accepted, live attempt for it.
- */
 export class DaemonSubagentAdmissions {
   private readonly children = new Map<string, Child>();
   private readonly parents = new Map<string, ParentRun>();
@@ -290,10 +277,13 @@ export class DaemonSubagentAdmissions {
     );
   }
 
-  /** Ends every child of a parent run that is no longer live, and forgets it. */
   sweepParents(): void {
     for (const [turnRunId, entry] of this.parents) {
-      if (this.ports.current(entry.scope, entry.session)) continue;
+      if (
+        this.ports.live(entry.scope, entry.session) ||
+        this.ports.stopping?.(turnRunId)
+      )
+        continue;
       this.parents.delete(turnRunId);
       for (const id of entry.children)
         this.children.get(id)?.controller.abort();
@@ -351,14 +341,24 @@ export class DaemonSubagentAdmissions {
     const { request, intent, session: parent } = resolved;
     if (ref.depth === 0 && ref.parentTurnId !== parent.turnId)
       throw agentRunLaunchUnavailableError();
+    const decided = await this.ports.decide?.(params.scope, parent, request);
+    if (this.ports.decide && !decided) throw agentRunLaunchUnavailableError();
+    const policyRevision = decided
+      ? this.ports.approvals.revision(params.scope)
+      : intent.approval.policyRevision;
+    if (policyRevision === null) throw agentRunLaunchUnavailableError();
     this.sweepParents();
     const key = JSON.stringify([params.delegationId, params.runGeneration]);
-    const projected = projectLaunch(params, request, intent);
+    const projected = projectLaunch(
+      params,
+      request,
+      { ...intent, approval: { ...intent.approval, policyRevision } },
+      decided?.mode,
+    );
     if (
       !this.references.hasRoot(intent.cwdRootId) ||
       !this.ports.current(params.scope, parent) ||
-      this.ports.approvals.revision(params.scope) !==
-        intent.approval.policyRevision ||
+      this.ports.approvals.revision(params.scope) !== policyRevision ||
       this.ports.approvals.revisionKey(params.scope) !== revisionKey ||
       this.parents.get(parent.turnRunId)?.spent.has(key) ||
       this.children.has(params.subagentRunId)
@@ -429,13 +429,10 @@ export class DaemonSubagentAdmissions {
       this.children.delete(subagentRunId);
       const entry = this.parents.get(child.parent.turnRunId);
       entry?.children.delete(subagentRunId);
-      // Kept until the parent run ends, so a late stop answers this result.
       if (entry && settled) {
         entry.finished.add(subagentRunId);
         this.finished.set(subagentRunId, { params, result: settled });
       } else if (settled) {
-        // Its parent ended first (the sweep cancelled it): retired at once,
-        // so a late stop answers it and leaves no early stop behind.
         bounded(
           this.retired,
           subagentRunId,
@@ -447,7 +444,6 @@ export class DaemonSubagentAdmissions {
     }
   }
 
-  /** A stop is idempotent: one for a finished run answers its result. */
   private stop(params: RunIdentity): Promise<WorkerAgentSubagentRunResult> {
     const { subagentRunId } = params;
     const active = this.runs.get(subagentRunId);
@@ -455,13 +451,10 @@ export class DaemonSubagentAdmissions {
       if (!isDeepStrictEqual(active.params, params))
         throw agentRunLaunchUnavailableError();
       active.controller.abort();
-      // A refused or failed run is not running: the stop is confirmed.
-      return active.result.catch(
-        (): WorkerAgentSubagentRunResult => ({
-          subagentRunId,
-          status: 'cancelled',
-        }),
-      );
+      return active.result.catch((): WorkerAgentSubagentRunResult => ({
+        subagentRunId,
+        status: 'cancelled',
+      }));
     }
     const done =
       this.finished.get(subagentRunId) ?? this.retired.get(subagentRunId);
@@ -470,7 +463,6 @@ export class DaemonSubagentAdmissions {
         throw agentRunLaunchUnavailableError();
       return Promise.resolve(done.result);
     }
-    // Before its run: the run, when it comes, never starts.
     const early = this.earlyStops.get(subagentRunId);
     if (early && !isDeepStrictEqual(early, params))
       throw agentRunLaunchUnavailableError();

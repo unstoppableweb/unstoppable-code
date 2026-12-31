@@ -24,22 +24,14 @@ import { useCostScopeStore } from './use-cost-view-store';
 
 export interface RetainedCostViewProps {
   readonly client: CostClient;
-  /**
-   * Opens subagents and pipeline jobs from the breakdown on the right. Rows
-   * in the list never navigate; they choose what the right side shows.
-   */
   readonly navigator: CostNavigator;
-  /** The archived or deleted entry. */
   readonly scope: CostScopeRef;
-  /** The chosen row, for a host that keeps it; otherwise the view keeps it. */
   readonly selectedRow?: CostScopeRowTarget | null;
   readonly onSelectRow?: (target: CostScopeRowTarget) => void;
   readonly now?: number;
-  /** The host's app name, passed on to the chat breakdown's Top tools. */
   readonly appName?: string;
 }
 
-/** The most expensive chat, else the most expensive run: what opens first. */
 export function defaultRetainedCostRow(
   view: CostScopeViewValue | null,
 ): CostScopeRowTarget | null {
@@ -169,12 +161,6 @@ function OwnedRetainedCostView(props: RetainedCostViewProps): JSX.Element {
   return <RetainedCostLayout {...props} store={store} />;
 }
 
-/**
- * The archived viewer's Cost tab: the entry's sealed Cost list in a 384 px
- * column, and the chosen chat's Session breakdown or run's cost on the
- * right at a reading measure. Nothing refreshes and nothing runs; the
- * chosen row carries `aria-current`.
- */
 export function RetainedCostView(props: RetainedCostViewProps): JSX.Element {
   const enabled = useCostInsightsEnabled();
   if (!enabled) return <CostUnavailableState />;

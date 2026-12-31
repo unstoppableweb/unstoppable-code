@@ -118,20 +118,6 @@ import { useChatStore } from '@/stores/chatStore';
 import { worktreeKey } from '@/stores/chat/utils';
 import { InstallSharedBotModal } from '@/components/bots/share/InstallSharedBotModal';
 
-/**
- * The install review for every shared resource (CAN-3710): a share deep link
- * from the web and an in-app Add or Install open the same small dialog. It
- * names the item, says who shared it, describes it in a line or three, and
- * offers exactly one primary action. Nothing installs without that click,
- * except a shared agent's in-app Install, which is that click already.
- * A finished install closes the review and lands on the result, except a
- * skill installed over a chat: the user stays in that chat and the notice
- * offers **Use in this chat** (CAN-5219).
- *
- * All landing behavior lives in `usePublicShareLanding`; this shell only
- * renders its phases through the shared `ShareInstallDialog`.
- */
-
 interface ShareInstallModalProps {
   link: DeepLinkShareOpenEvent;
   origin: ShareInstallOrigin;
@@ -139,10 +125,6 @@ interface ShareInstallModalProps {
   onClose: () => void;
 }
 
-/**
- * The item's own description, as plain text. A skill's comes from its
- * SKILL.md frontmatter when the share has none; agents carry none.
- */
 function shareInstallDescription(
   snapshot: PublicShareSnapshot,
 ): string | undefined {
@@ -176,8 +158,6 @@ function snapshotName(
   snapshot: PublicShareSnapshot | null,
 ): string | undefined {
   if (!snapshot) return undefined;
-  // Agents and workspace templates carry their display fields on a nested
-  // portable document rather than on the snapshot itself.
   switch (snapshot.entity) {
     case 'automation':
       return snapshot.automation.name;
@@ -200,11 +180,7 @@ function installedStatus(
   marketplaceOrigin: string | null,
   projectDestination: ShareInstallProjectDestination,
 ): JSX.Element | string {
-  // A plugin's status names its marketplace, which can be a personal GitHub
-  // login: render the known lines from parts so replay boxes the origin.
   if (installed.entity === 'plugin' && marketplaceOrigin !== null) {
-    // Every Install click reports its own status, so an empty one means the
-    // review found the plugin already installed when it opened (CAN-5017).
     if (installStatus === '') {
       return renderCopyParts(
         shareInstallPluginAlreadyAvailableStatusParts(marketplaceOrigin, {
@@ -237,7 +213,6 @@ function installedStatus(
   }
   if (installStatus !== '') return installStatus;
   if (installed.entity === 'workspace') {
-    // The installed copy's own owner, never the template's audience.
     return renderCopyParts(
       shareInstallProjectInstalledStatusParts(projectDestination),
     );
@@ -262,11 +237,7 @@ function installedStatus(
   return 'Installed.';
 }
 
-/** An entity whose installed copy offers Uninstall from the ⋯ menu. */
 function offersUninstall(installed: PublicShareInstalledTarget): boolean {
-  // Plugin removal is owned by the Plugins page (a marketplace can carry
-  // several plugins); a project is user data once it exists; a collection is
-  // managed on its own detail page.
   return (
     installed.entity !== 'plugin' &&
     installed.entity !== 'workspace' &&
@@ -274,7 +245,6 @@ function offersUninstall(installed: PublicShareInstalledTarget): boolean {
   );
 }
 
-/** Install-review copy with each identifying name boxed in replay. */
 function renderCopyParts(parts: readonly ShareInstallCopyPart[]): JSX.Element {
   return (
     <>
@@ -291,10 +261,6 @@ function renderCopyParts(parts: readonly ShareInstallCopyPart[]): JSX.Element {
   );
 }
 
-/**
- * A skill or plugin's attribution parts, in order. The sharer is a person:
- * replay records a box for the name only, keeping `Shared by` around it.
- */
 function renderShareAttribution(
   parts: readonly ShareAttributionPart[],
 ): JSX.Element | undefined {
@@ -330,10 +296,6 @@ function renderShareAttribution(
   );
 }
 
-/**
- * Every field of the two links matches: a repeat of the same request (a
- * second Install click on the web), not a new one.
- */
 function isSameShareLink(
   a: DeepLinkShareOpenEvent,
   b: DeepLinkShareOpenEvent,
@@ -342,12 +304,6 @@ function isSameShareLink(
   return keys.every((key) => Reflect.get(a, key) === Reflect.get(b, key));
 }
 
-/**
- * Where the user is: the page, the selected worktree, and its active tab. A
- * skill landing that opened outside a chat reveals the installed skill only
- * if this has not changed, so a finished install never pulls the user away
- * from work they moved on to.
- */
 function navigationContextKey(): string {
   const navigation = useNavigationStore.getState();
   const { selectedWorktree, worktreeChats } = useChatStore.getState();
@@ -365,21 +321,12 @@ function navigationContextKey(): string {
 }
 
 interface ShareChatTargets {
-  /** The chat whose composer was on screen; skills are used there. */
   skill: { target: ShareChatTarget | null; current: boolean };
-  /** The selected worktree's chat, from the chat page or Customize. */
   plugin: { target: ShareChatTarget | null; current: boolean; title: string };
-  /** The review opened on the chat page, not over Customize. */
   openedOverChat: boolean;
   isUnchanged: () => boolean;
 }
 
-/**
- * The chats this landing opened over, captured once, and whether each still
- * qualifies. Once the user moves away an offer is gone for good: it is never
- * retargeted to the chat they moved to. Plugins (CAN-5219) are installed from
- * Customize, so their chat is the selected worktree's active chat there too.
- */
 function useShareChatTarget(): ShareChatTargets {
   const [opened] = useState(() => ({
     target: captureShareChatTarget(),
@@ -429,7 +376,6 @@ function useShareChatTarget(): ShareChatTargets {
       stopNavigation();
     };
   }, [opened]);
-  // Live, so a rename or a late summary updates the label while it shows.
   const pluginTitle = useChatStore((state): string => {
     const target = opened.pluginTarget;
     if (target === null) return '';
@@ -455,13 +401,6 @@ function useShareChatTarget(): ShareChatTargets {
   };
 }
 
-/** Entities whose `intent=try` stages something after the install. */
-/**
- * Sign in and Switch account open the connect gate or Settings, which this
- * dialog would otherwise cover (CAN-5222). The dialog steps aside while that
- * surface is open and returns when it closes, cancelled or not; the landing
- * stays mounted throughout, so the share is never lost.
- */
 function useStepAsideForAccount(): {
   steppedAside: boolean;
   stepAside: () => void;
@@ -470,8 +409,6 @@ function useStepAsideForAccount(): {
   const settingsOpen = useNavigationStore((s) => s.settingsOpen);
   const gateOpen = useCloudConnectGateStore((s) => s.pending !== null);
   const surfaceOpen = settingsOpen || gateOpen;
-  // The surface opens a moment after the click (the gate reads the account
-  // first), so the dialog returns only once it has opened and closed again.
   const seenOpenRef = useRef(false);
   useEffect(() => {
     if (!requested) return;
@@ -513,8 +450,6 @@ export function ShareInstallModal({
   });
   const { snapshot, installReview } = landing;
   const { personalOrganizationId } = useResourceContext();
-  // CAN-9810: a project copy's context, for the effect and status lines.
-  // Scoping off, or a copy whose owner isn't listed, names no context.
   const scopingContext = useSidebarScopingContext();
   const organizations = useWorkspaceContextStore(
     (state) => state.state.organizations,
@@ -534,20 +469,12 @@ export function ShareInstallModal({
       : null,
     organizations,
   );
-  // Offer the same in-context projects as the Automations page (CAN-3448).
   const { projectsInContext } = useAutomationScope();
   const installWorkspaces = useMemo(
     () => toInstallWorkspaceOptions(projectsInContext),
     [projectsInContext],
   );
 
-  // CAN-3651: a finished automation install or update leaves this flow for
-  // the exact local copy on Workflows → Library. The wizard calls `onDone`
-  // and then `onClose`; once completion is handled, that trailing close (and
-  // any repeated callback) is a no-op, so the preview is never restored and
-  // the handoff is reported once. A callback from a landing that was closed
-  // or replaced by a newer link must not redirect the user or close that
-  // link.
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -568,20 +495,12 @@ export function ShareInstallModal({
     [link, installReview],
   );
   const { closeInstallReview, completeInstallReview } = landing;
-  // An automation link opens straight into the review, so dismissing the
-  // review dismisses the whole flow rather than revealing the landing.
   const handleInstallReviewClose = useCallback((): void => {
     if (!isCurrentLanding()) return;
-    // Invalidate synchronously; a late result in the same React batch must
-    // not complete an abandoned review or affect a newly opened one.
     currentReviewRef.current = null;
     closeInstallReview();
     onClose();
   }, [closeInstallReview, isCurrentLanding, onClose]);
-  // `onDone` arrives while the wizard is still writing. Settle the write
-  // before closing: a link held during it opens in place of this review
-  // instead of being closed with it. A repeat of this same link is already
-  // served, so the review still closes.
   const settleAndClose = useCallback((): void => {
     const navigation = useNavigationStore.getState();
     const held = navigation.heldShareInstall;
@@ -621,12 +540,6 @@ export function ShareInstallModal({
       settleAndClose,
     ],
   );
-  // CAN-3980: creating a project closes this landing before the continued
-  // install finishes, so the landing's own completion guard above would drop
-  // it. The continuation carries a landing-independent completion instead: a
-  // finished install records the handoff and reveals the copy exactly once.
-  // A cancelled or failed install never calls it, and a completion without a
-  // copy reveals nothing.
   const handleCreateProject = useCallback(
     (request: AutomationProjectCreationRequest): void => {
       onClose();
@@ -638,9 +551,6 @@ export function ShareInstallModal({
       let completed = false;
       requestAutomationProjectCreation({
         ...request,
-        // Deliberately replaces `request.onDone`: that is the landing's own
-        // completion, which its closed-landing guard would reject. Anything a
-        // completion must do on this path belongs here.
         onDone: (activityId, outcome): void => {
           if (completed || !activityId) return;
           completed = true;
@@ -659,17 +569,6 @@ export function ShareInstallModal({
   const [turningOn, setTurningOn] = useState(false);
   const { steppedAside, stepAside } = useStepAsideForAccount();
   const handleInstall = useInstallAndLand(link, landing, onClose, chat);
-  // A shared agent's Install inside the app is the click that confirms it, so
-  // the review installs as soon as it is ready instead of asking again. The
-  // dialog stays as the progress and error surface: a failure keeps it open
-  // on its message with the same primary to retry. The click confirms only
-  // what it saw, so the review asks first when it resolves to another
-  // revision than the one clicked, when a copy may already be here (current
-  // or not: an older revision or an edited import is replaced or duplicated
-  // only on the person's own click, and so is one a failed check could not
-  // rule out), when it references GitHub skills or plugins (the installer
-  // would replace an installed copy of them), or when it needs a refresh. A link from outside the app and
-  // every other kind always review first.
   const autoInstallSettled =
     origin === 'in-app' &&
     link.entity === 'agent' &&
@@ -684,14 +583,7 @@ export function ShareInstallModal({
     !landing.mayHaveOtherCopy &&
     landing.verificationError === '' &&
     !landing.needsRefresh;
-  // Decided once per link, on the first settled review: a review that asked
-  // first never installs unasked later (after an uninstall from its menu, a
-  // refresh or a retry), and another link in the same dialog gets its own one
-  // decision.
   const autoInstallDecidedLinkRef = useRef<DeepLinkShareOpenEvent | null>(null);
-  // A resolve that failed (no access, signed out) ends the click's decision
-  // as "ask": whoever signs in afterwards, possibly as another account, must
-  // press Install themselves, so the pending click never carries over.
   const resolveFailed =
     origin === 'in-app' &&
     link.entity === 'agent' &&
@@ -710,23 +602,16 @@ export function ShareInstallModal({
     autoInstallDecidedLinkRef.current = link;
     forgetClickedAgentRevision(link);
     if (!autoInstallAllowed) return;
-    // The landing shows a failed install itself and the dialog stays open on
-    // it. Anything thrown past that is recorded, and the same Install retries.
     handleInstall('installed').catch((error: unknown) => {
       reportClientAppError(error);
     });
   }, [autoInstallSettled, autoInstallAllowed, handleInstall, link]);
-  // CAN-5307: replacing a copy with the user's edits (or with no install-time
-  // hash to rule them out) asks first. The answer belongs to the reviewed
-  // copy: a refreshed or replaced target needs a new confirmation.
   const [confirmingReplace, setConfirmingReplace] =
     useState<PublicShareInstalledTarget | null>(null);
   const reviewedInstalled = landing.installed;
   useEffect(() => {
     setConfirmingReplace(null);
   }, [reviewedInstalled]);
-  // An uninstall from the ⋯ menu is a write too: a newer request waits for
-  // it the same way it waits for an install.
   const { uninstall } = landing;
   const handleUninstall = useCallback(async (): Promise<boolean> => {
     const navigation = useNavigationStore.getState();
@@ -738,15 +623,10 @@ export function ShareInstallModal({
       useNavigationStore.getState().setShareInstallBusy(false);
     }
   }, [uninstall]);
-  // The wizard writes on its own, so it marks the review busy itself: a newer
-  // link is held until the write settles (see `openShareInstall`).
   const handleSubmittingChange = useCallback((submitting: boolean): void => {
     useNavigationStore.getState().setShareInstallBusy(submitting);
   }, []);
 
-  // The author is a person: replay records a box for the name only. Skills
-  // and scoped plugins name who shared them, their owner and audience
-  // (CAN-5017); a public plugin keeps its author.
   const publisher =
     snapshot?.entity === 'skill' ||
     (snapshot?.entity === 'plugin' && snapshot.sharedBy !== undefined) ? (
@@ -762,8 +642,6 @@ export function ShareInstallModal({
       </>
     ) : undefined;
 
-  // Swap, not nest: two `DialogModal`s would stack two scrims, two focus
-  // traps, and two Escape handlers over each other.
   if (installReview !== null && snapshot?.entity === 'automation') {
     return (
       <InstallSharedAutomationModal
@@ -792,8 +670,6 @@ export function ShareInstallModal({
     );
   }
 
-  // A link for an entity that doesn't install resolves as a project share,
-  // which reports it unavailable.
   const entity: ShareInstallEntity = isShareInstallEntity(link.entity)
     ? link.entity
     : 'workspace';
@@ -821,11 +697,6 @@ export function ShareInstallModal({
         shareInstallDefaultDescription(entity))
       : undefined;
 
-  // What installing does, from the same scope facts the install reads. An
-  // installed copy, or one whose receipt could not be verified, has nothing
-  // left to add. A plugin names the marketplace it installs from; without
-  // one, or for a skill-typed ref that installs no marketplace, there is
-  // nothing to say.
   const effectParts =
     state.phase !== 'ready' ||
     installed !== null ||
@@ -888,8 +759,6 @@ export function ShareInstallModal({
       installed?.entity === 'skill' &&
       installed.replacement?.locallyEdited === true;
     if (landing.verificationError !== '' || landing.needsRefresh) {
-      // Neither Install nor Update can be trusted until the review is read
-      // again: one could duplicate the copy, the other overwrite unseen work.
       primary = {
         label: 'Try again',
         testId: 'deep-link-share-retry',
@@ -928,9 +797,6 @@ export function ShareInstallModal({
       chat.plugin.target !== null &&
       chat.plugin.current
     ) {
-      // CAN-5219: from a chat, or from Customize with a chat selected, an
-      // installed plugin is turned on in that chat, which the user returns
-      // to. Manage in the ⋯ menu still opens it.
       const chatTarget = chat.plugin.target;
       primary = {
         label: renderTurnOnInChatLabel(chat.plugin.title),
@@ -948,9 +814,6 @@ export function ShareInstallModal({
                 notifyTurnOnInChatFailure(outcome);
                 return;
               }
-              // Commit dismissal and its focus-trap cleanup before moving
-              // focus to the chat's composer. A link that arrived meanwhile
-              // keeps the user where its review opened.
               flushSync(onClose);
               if (
                 useNavigationStore.getState().pendingShareInstall === undefined
@@ -965,8 +828,6 @@ export function ShareInstallModal({
       chat.skill.target !== null &&
       chat.skill.current
     ) {
-      // Over a chat, an installed skill is put to use there; Manage in the
-      // ⋯ menu still opens it.
       const chatTarget = chat.skill.target;
       primary = {
         label: shareInstallActionLabel(entity, 'use-in-chat'),
@@ -980,8 +841,6 @@ export function ShareInstallModal({
                 notifyUseInChatFailure(outcome);
                 return;
               }
-              // Commit dismissal and its focus-trap cleanup before restoring
-              // composer focus. No timer assumes when React will unmount.
               flushSync(onClose);
               if (
                 useNavigationStore.getState().pendingShareInstall ===
@@ -1019,7 +878,6 @@ export function ShareInstallModal({
           )}
           {installed.entity === 'collection' &&
             installUnavailable.map((item, index) => (
-              // CAN-10026: each item with why, as a plugin link says it.
               <span
                 key={`${item.name}:${index}`}
                 className="block"
@@ -1115,7 +973,6 @@ export function ShareInstallModal({
         statusTestId="share-install-status"
         primary={primary}
         menu={menu}
-        // An uninstall from the ⋯ menu is a write too; it is not abandoned.
         busy={installing || uninstalling}
         onClose={onClose}
         titleId="deep-link-share-landing-title"
@@ -1126,11 +983,6 @@ export function ShareInstallModal({
   );
 }
 
-/**
- * The review's one write: install, then close and land on the result. While
- * it writes, a newer request is held (see `openShareInstall`); a failure keeps
- * the review open on its error so the same primary retries.
- */
 function useInstallAndLand(
   link: DeepLinkShareOpenEvent,
   landing: PublicShareLanding,
@@ -1146,14 +998,8 @@ function useInstallAndLand(
   } = chat;
   return useCallback(
     async (outcome: 'installed' | 'updated'): Promise<void> => {
-      // A try link from the web already chose Try: the landing stages it as
-      // soon as the install is known and closes the review through
-      // `onAutoNavigate`, instead of revealing the result. The review stays
-      // mounted until then, or the landing's staging effect never runs.
       const stagesTry = link.intent === 'try' && hasTryNow(link.entity);
       const navigation = useNavigationStore.getState();
-      // One write at a time: a second click before the busy render must not
-      // settle the first write's hold.
       if (navigation.shareInstallBusy) return;
       navigation.setShareInstallBusy(true);
       let result: Awaited<ReturnType<typeof install>> = null;
@@ -1178,8 +1024,6 @@ function useInstallAndLand(
       try {
         result = await install();
       } finally {
-        // Settling applies a request that arrived during the write. A repeat
-        // of this same link is already served, so the review still closes.
         const held = useNavigationStore.getState().heldShareInstall;
         stopWatchingContext?.();
         contextUnchanged = isUnchanged() && !workspaceContextChanged;
@@ -1187,8 +1031,6 @@ function useInstallAndLand(
         opensHeld =
           useNavigationStore.getState().pendingShareInstall !== request &&
           (held === undefined || !isSameShareLink(held.link, link));
-        // CAN-10026: a Collection with items unavailable keeps its review
-        // open, where they are named, as a plugin link's refusal is.
         keepsOpen =
           result !== null &&
           result.unavailable.length > 0 &&
@@ -1225,10 +1067,6 @@ function useInstallAndLand(
         });
         return;
       }
-      // CAN-5219: a skill stays where the user is. Over the chat the landing
-      // opened on, the notice offers it there; if the user moved on, or a
-      // newer link took over, it only says what happened. A partial install
-      // keeps its reveal, where the warning and recovery live.
       if (
         installedTarget.entity === 'skill' &&
         !result.partial &&
@@ -1254,9 +1092,6 @@ function useInstallAndLand(
         });
         return;
       }
-      // CAN-5219: a plugin installed with a chat selected is offered there.
-      // From Customize the installed detail still opens, since Try it lives
-      // there; over the chat page the user stays put, as for skills.
       if (
         installedTarget.entity === 'plugin' &&
         !result.partial &&
@@ -1276,7 +1111,6 @@ function useInstallAndLand(
           return;
         }
         if (openedOverChat) {
-          // The user moved on mid-install: say what happened, don't yank them.
           announceInstall({
             target: installedTarget,
             outcome,
@@ -1317,11 +1151,6 @@ function shareLandingInstanceKey(request: PendingShareInstall): number {
   return nextShareLandingKey;
 }
 
-/**
- * CAN-10074: a share link of a kind this build doesn't know. Fixed text and
- * one Check for updates action: nothing from the link is shown, nothing is
- * resolved and no share handoff event is reported.
- */
 function ShareUpdateRequiredNotice({
   onClose,
 }: {
@@ -1344,21 +1173,6 @@ function ShareUpdateRequiredNotice({
   );
 }
 
-/**
- * Self-gating App-level host (same pattern as `AddWorkspaceModalHost`):
- * renders the install review while a request is parked in the navigation
- * store and consumes it on close.
- *
- * Every share landing mounts here, so this is the one place that keeps them
- * off onboarding (CAN-10111). Both are modal overlays on the same layer, and
- * a landing that opened later would sit on top and take onboarding's clicks.
- * While onboarding is on screen the request waits in the store and shows once
- * onboarding closes, as `App` holds back toasts and banners; the landing is
- * unmounted meanwhile, so it resolves the link again when it returns. A
- * landing already writing stays, since the write finishes through it: a write
- * starts only from a landing on screen, so onboarding opened after it and is
- * on top.
- */
 export function ShareInstallModalHost(): JSX.Element | null {
   const pending: PendingShareInstall | undefined = useNavigationStore(
     (s) => s.pendingShareInstall,
@@ -1374,8 +1188,6 @@ export function ShareInstallModalHost(): JSX.Element | null {
   const closeUpdateNotice = useCallback((): void => {
     useNavigationStore.getState().closeShareUpdateNotice();
   }, []);
-  // CAN-10111: nothing from a share link covers onboarding. The update notice
-  // (CAN-10074) waits the same way; its state stays in the store.
   if (onboardingActive && !busy) return null;
   if (!pending) {
     return updateNoticeOpen ? (
@@ -1383,8 +1195,6 @@ export function ShareInstallModalHost(): JSX.Element | null {
     ) : null;
   }
   const { link, origin } = pending;
-  // CAN-9527: a shared Bot has its own review over main's importer, with
-  // the shared Bot preview; it never goes through the public-share resolve.
   if (link.entity === 'bot') {
     return (
       <InstallSharedBotModal
@@ -1400,8 +1210,6 @@ export function ShareInstallModalHost(): JSX.Element | null {
   }
   return (
     <ShareInstallModal
-      // The same share under another audience resolves differently, so it
-      // re-resolves rather than reusing this review.
       key={shareLandingInstanceKey(pending)}
       link={link}
       origin={origin}

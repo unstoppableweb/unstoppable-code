@@ -39,19 +39,11 @@ import {
   createW5BoundCreateCommands,
   toBoundCreateWireError,
 } from './bound-create';
+import { normalizeActivitySectionOrder } from './daemon-binding';
 import {
   WORKSPACE_MANIFEST_KEYS,
   WORKSPACE_MANIFEST_REPOSITORY_KEYS,
 } from './manifest-keys';
-
-/*
- * `core.workspace.bound.create` on the daemon's W5 host (CAN-9907 L0 D1):
- * the organization project setup's bound single-repo and multi-repo creates.
- * They write organization bindings, so only the launching desktop's proven
- * peer reaches them, through the peer-only `core.workspace.boundCreate.write`
- * grant. The module composes its own W5 store over the host's commit-log
- * port with the `daemon` writer principal, as each hosted W5 module does.
- */
 
 const CREATE = 'core.workspace.bound.create';
 
@@ -60,30 +52,20 @@ export const W5_HOSTED_BOUND_CREATE_OPERATIONS: readonly string[] =
     Object.keys(CORE_WORKSPACE_BOUND_CREATE_INSTRUCTION_DEFINITIONS),
   );
 
-/** Granted to the launching desktop's proven peer only. */
 export const DAEMON_WORKSPACE_BOUND_CREATE_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [CORE_WORKSPACE_BOUND_CREATE_GRANTS.write];
 
-/** Bounds each identity probe, as the folder inspection's Git reads are. */
 const COMMON_DIR_TIMEOUT_MS = 10_000;
 
 export interface W5HostedBoundCreateModuleOptions {
   readonly host: W5CommitLogHostPort;
   readonly pathFlavor: W5HostPathFlavor;
-  /**
-   * The daemon's own OS (its PlatformServices), never a caller's claim: it
-   * decides platform-scoped storage rows and a first manifest's worktree
-   * checkout root.
-   */
   readonly platform: StorageHostPlatform;
-  /** The daemon's worker-plane Git reader; absent, single-repo creates refuse. */
   readonly git: () => GitRepositoryReader | undefined;
-  /** The daemon's instruction guard (its mutation fence), released once settled. */
   readonly guard?: RuntimeInstructionGuard;
 }
 
-/** `core.workspace.bound.create` on the daemon's W5 host. */
 export function createW5HostedBoundCreateModule(
   options: W5HostedBoundCreateModuleOptions,
 ): RuntimeModule {
@@ -145,8 +127,7 @@ export function createW5HostedBoundCreateModule(
       store,
       filePath: paths.workspaceIndex,
       storage: storage.workspaceIndex,
-      normalizeActivitySectionOrder: (): undefined => undefined,
-      // W5e publishes each applied decision once.
+      normalizeActivitySectionOrder,
       onCommitted: (): void => undefined,
       onRefused: (): void => undefined,
     }),
@@ -183,7 +164,6 @@ export function createW5HostedBoundCreateModule(
         })
       ).trim();
       if (!raw) throw new Error('Git returned an empty common dir');
-      // One spelling across processes (macOS /var and /private/var).
       return realpath(resolve(repoPath, raw));
     },
     entryPresent,

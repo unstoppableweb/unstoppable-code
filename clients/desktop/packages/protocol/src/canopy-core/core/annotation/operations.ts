@@ -29,7 +29,6 @@ export const ANNOTATION_GRANTS = {
   write: 'core.annotation.write',
 } as const;
 
-/** The resource a conflicting caller refreshes before it retries. */
 export const ANNOTATION_DOCUMENT_RESOURCE = 'core.annotation.document';
 
 export const ANNOTATION_ERROR_REASONS = [
@@ -47,35 +46,15 @@ export const ANNOTATION_ERROR_CODES = {
   NOT_FOUND: 'core.annotation.notFound',
   REVISION_CONFLICT: 'core.annotation.revisionConflict',
   READ_ONLY_SCOPE: 'core.annotation.readOnlyScope',
-  /**
-   * The scope's state file can't be read, or a newer version wrote it, so a
-   * write is refused rather than replacing it (CAN-7094).
-   */
   DAMAGED_STATE: 'core.annotation.damagedState',
-  /**
-   * The write was installed but its folder flush failed, so after a crash
-   * either the new or the previous state may remain (CAN-4735). Not
-   * acknowledged: re-read before deciding whether to repeat it.
-   */
   OUTCOME_UNKNOWN: 'core.annotation.outcomeUnknown',
-  /**
-   * The daemon owns the annotation store and this caller can't write through
-   * it, so nothing was written (CAN-4735). No build sends it before the flip.
-   */
   DAEMON_OWNED: 'core.annotation.daemonOwned',
-  /**
-   * The daemon owns this scope's annotation store, and the write names a file
-   * outside the project's folders, which only the issuing host resolves; so
-   * nothing was written (CAN-9927). Retired when such files can be changed.
-   */
   HOST_FILE: 'core.annotation.hostFile',
 } as const satisfies Record<AnnotationErrorReason, string>;
 
 export const AnnotationOperationErrorDetailsSchema = z.strictObject({
   reason: z.enum(ANNOTATION_ERROR_REASONS),
-  /** The stored revision a conflicting write was compared with. */
   currentRevision: z.number().int().min(0).optional(),
-  /** Set when the write may or may not have taken effect. */
   effects: z.literal('unknown').optional(),
 });
 export type AnnotationOperationErrorDetails = z.output<
@@ -169,7 +148,6 @@ export const ANNOTATION_INSTRUCTION_DEFINITIONS =
       idempotency: 'inherent',
       requiredGrants: [ANNOTATION_GRANTS.write],
     }),
-    // Each reply is a new comment, so a replay posts it again.
     'core.annotation.thread.reply': defineCanopyInstruction({
       plane: 'core',
       domain: 'annotation',

@@ -91,10 +91,6 @@ async function acquireLock(options: {
   return undefined;
 }
 
-/**
- * The decoded body, read chunk by chunk and cancelled as soon as it passes
- * `limit`, so a chunked or compressed response never buffers past the cap.
- */
 async function readBoundedBody(
   response: Response,
   limit: number,
@@ -174,8 +170,6 @@ export async function refreshAiGatewayModelCatalog(options: {
     if (existing.entry?.etag) {
       headers['If-None-Match'] = existing.entry.etag;
     }
-    // `catalogVersion` is an explicit opt-in so the CDN caches each wire shape
-    // separately and older builds that never send it keep getting v1.
     controller.signal.throwIfAborted();
     const response = await (options.fetchFn ?? fetch)(
       `${origin}/api/v1/${encodeURIComponent(options.brandApiNamespace)}/ai-gateway/models?catalogVersion=${AI_GATEWAY_MODEL_CATALOG_VERSION}`,
@@ -189,7 +183,6 @@ export async function refreshAiGatewayModelCatalog(options: {
       status = 'not-modified';
     } else {
       if (!response.ok) {
-        // Release the connection now; a slow error body must not hold it.
         void response.body?.cancel().catch(() => undefined);
         throw new Error(`Catalog request failed with HTTP ${response.status}`);
       }
@@ -220,8 +213,6 @@ export async function refreshAiGatewayModelCatalog(options: {
       status = 'updated';
     }
 
-    // A newly attached desktop may have rejected this daemon's source
-    // while the request (or the temporary write) was in flight.
     controller.signal.throwIfAborted();
     ownsTemp = true;
     await fs.write(tempPath, `${JSON.stringify(next)}\n`);

@@ -1,13 +1,3 @@
-/**
- * Pure-Node startup cleanup for stale session-transfer staging artifacts in
- * `os.tmpdir()`.
- *
- * Extracted from `session-transfer.ts` so plain-Node entry points can run this
- * one-shot sweep without pulling the full session-transfer dependency graph
- * (which transitively reaches `node-pty`, `@anthropic-ai/claude-agent-sdk`,
- * and Electron UI modules).
- */
-
 import { readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

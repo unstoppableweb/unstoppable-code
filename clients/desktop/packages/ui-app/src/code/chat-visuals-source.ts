@@ -6,21 +6,11 @@ import type { ChatVisualHost, ChatVisualOwner } from './chat-visual-host';
 import { chatVisualOwnerKey } from './chat-visual-reader';
 import { readChatToolResultVisual } from './ChatToolResultPart';
 
-/**
- * What the Chat visuals panel shows for one chat.
- *
- * The chat that renders a transcript already holds its messages and the host
- * that reads its visuals, so it publishes both here. The panel, mounted
- * elsewhere in the same window, reads them by the chat's key and needs no
- * transcript of its own. Hosts choose the key; it only has to be the same on
- * both sides.
- */
 export type ChatVisualsSource = {
   owners: readonly ChatVisualOwner[];
   host: ChatVisualHost;
 };
 
-/** A request to scroll one visual into view. A repeat is a new request. */
 export type ChatVisualReveal = { toolUseId: string; request: number };
 
 type Entry = {
@@ -29,7 +19,6 @@ type Entry = {
   listeners: Set<() => void>;
 };
 
-/** Sources outlive their chat's panel, so a closed chat's visuals stay readable. */
 const MAX_UNWATCHED_ENTRIES = 64;
 
 const entries = new Map<string, Entry>();
@@ -41,7 +30,6 @@ function entryFor(key: string): Entry {
     entry = { source: null, reveal: null, listeners: new Set() };
     entries.set(key, entry);
   } else {
-    // Most recently used last, so the oldest unwatched entry is dropped first.
     entries.delete(key);
     entries.set(key, entry);
   }
@@ -77,7 +65,6 @@ function sameSource(
   );
 }
 
-/** Publish a chat's visuals. An equal list keeps the earlier snapshot. */
 export function publishChatVisuals(
   key: string,
   source: ChatVisualsSource,
@@ -88,7 +75,6 @@ export function publishChatVisuals(
   notify(entry);
 }
 
-/** Ask the panel showing `key` to scroll one visual into view. */
 export function requestChatVisualReveal(key: string, toolUseId: string): void {
   const entry = entryFor(key);
   entry.reveal = { toolUseId, request: nextRevealRequest };
@@ -122,7 +108,6 @@ export function useChatVisualReveal(key: string): ChatVisualReveal | null {
   return useSyncExternalStore(subscribeToKey, snapshot, snapshot);
 }
 
-/** Publishes a chat's visuals while it is mounted with a host and a key. */
 export function useChatVisualsPublisher(
   key: string | null,
   owners: readonly ChatVisualOwner[],
@@ -134,7 +119,6 @@ export function useChatVisualsPublisher(
   }, [key, owners, host]);
 }
 
-/** Every visual the messages carry, in transcript order, once each. */
 export function collectChatVisualOwners(
   messages: readonly RemoteControlChatMessage[],
 ): ChatVisualOwner[] {

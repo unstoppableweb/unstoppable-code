@@ -1,14 +1,6 @@
-/** Browser-safe contracts for a cloud agent session's sandbox filesystem. */
-
 export const CLOUD_SESSION_WAKE_HEADER = 'x-canopy-wake';
 export const CLOUD_SESSION_WAKE_HEADER_VALUE = '1';
 
-/**
- * Largest sandbox file the download path serves, mirroring agentic-core's
- * `SANDBOX_FILE_DOWNLOAD_MAX_BYTES`. The runner is what actually enforces the
- * limit (it stats before reading); this copy exists so the browser can name
- * the limit in its 413 copy and tests can assert against one number.
- */
 export const CLOUD_SESSION_FILE_DOWNLOAD_MAX_BYTES = 100 * 1024 * 1024;
 
 export type CloudSessionFileEntryType =
@@ -54,23 +46,10 @@ export interface CloudSessionFileContent {
   readonly binary: boolean;
 }
 
-/** Result of resolving an agent-authored link against a session workspace. */
 export interface CloudSessionFileLinkResolution {
-  /** Canonical workspace-relative path, or null when the link is not a file. */
   readonly relativePath: string | null;
 }
 
-/**
- * Conditional writes use the version returned by the latest complete read.
- * Core refuses a stale version with HTTP 409 / `FILE_CONFLICT`; the hosted
- * route preserves it as `CloudSessionCodedError` (metadata becomes details).
- * Other 409 codes are not file-save conflicts. The same FILE_CONFLICT code
- * also covers create-only collisions: omitting expectedMtimeMs is create-only,
- * never permission to overwrite. Recovery must send a confirmed version.
- *
- * Server contract evidence:
- * https://github.com/unstoppabledomains/agentic-core/blob/c30e3894abd9d4ca13064cde947f7e55de8c48de/test/e2e/session-sandbox-files.e2e.spec.ts#L436-L485
- */
 export interface CloudSessionFileWriteRequest {
   readonly path: string;
   readonly content: string;
@@ -91,9 +70,7 @@ export interface CloudSessionPathMutationResult {
   readonly kind: 'create' | 'mkdir' | 'delete' | 'rename';
   readonly fromPath?: string;
   readonly mtimeMs?: number;
-  /** Rename of a regular file only. */
   readonly size?: number;
-  /** Mkdir only: workspace-relative parents it created, outermost first. */
   readonly createdParentPaths?: readonly string[];
 }
 
@@ -105,12 +82,6 @@ export interface CloudSessionCodedError {
   };
 }
 
-/**
- * Which range a cloud worktree git read covers (REG-3024), matching desktop:
- * `committed` is merge base to `HEAD`, `uncommitted` is `HEAD` to the working
- * tree (staged, unstaged and untracked), `combined` is merge base to the
- * working tree.
- */
 export type CloudSessionGitScope = 'uncommitted' | 'committed' | 'combined';
 
 export const CLOUD_SESSION_GIT_SCOPES: readonly CloudSessionGitScope[] = [
@@ -119,7 +90,6 @@ export const CLOUD_SESSION_GIT_SCOPES: readonly CloudSessionGitScope[] = [
   'combined',
 ];
 
-/** One changed file of a `GET /api/cloud/chats/:chatId/git/changes` read. */
 export interface CloudSessionGitChangedFile {
   readonly filePath: string;
   readonly status:
@@ -130,60 +100,40 @@ export interface CloudSessionGitChangedFile {
     | 'copied'
     | 'type_changed'
     | 'untracked';
-  /** The rename or copy source. */
   readonly previousPath?: string;
-  /** Present for complete `uncommitted` and `combined` samples only. */
   readonly staged?: boolean;
-  /** Absent for binary files and truncated output. */
   readonly insertions?: number;
   readonly deletions?: number;
   readonly binary?: boolean;
 }
 
-/** One repository's changes, sampled at one `HEAD`. */
 export interface CloudSessionGitRepositoryChanges {
   readonly repoId: string;
-  /** `owner/name`. */
   readonly repository?: string;
-  /**
-   * What a multi-repository worktree shows for it (REG-3023): the project
-   * root's name or its canopy.json `name`. Absent for one repository, which
-   * shows its `repository` name.
-   */
   readonly repoName?: string;
   readonly scope: CloudSessionGitScope;
-  /** The branch the range resolved against; `null` for `uncommitted`. */
   readonly base: string | null;
   readonly headSha: string;
   readonly mergeBaseSha: string | null;
-  /** The listing hit the producer's bound: files are missing. */
   readonly truncated: boolean;
   readonly files: readonly CloudSessionGitChangedFile[];
 }
 
-/**
- * One repository of a changes read. A repository that could not be read
- * reports its own coded error without failing the others.
- */
 export type CloudSessionGitChangesEntry =
   | { readonly state: 'OK'; readonly changes: CloudSessionGitRepositoryChanges }
   | {
       readonly state: 'ERROR';
       readonly repoId: string;
       readonly repository?: string;
-      /** As `CloudSessionGitRepositoryChanges.repoName`. */
       readonly repoName?: string;
       readonly error: { readonly code: string; readonly message: string };
     };
 
-/** `GET /api/cloud/chats/:chatId/git/changes`: every requested repository. */
 export interface CloudSessionGitChanges {
-  /** The sandbox generation every OK entry agreed on; `null` when unknown or mixed. */
   readonly generation: string | null;
   readonly repositories: readonly CloudSessionGitChangesEntry[];
 }
 
-/** `GET /api/cloud/chats/:chatId/git/diff`: one path's patch. */
 export interface CloudSessionGitDiff {
   readonly repoId: string;
   readonly scope: CloudSessionGitScope;
@@ -192,7 +142,6 @@ export interface CloudSessionGitDiff {
   readonly mergeBaseSha: string | null;
   readonly generation: string | null;
   readonly path: string;
-  /** Cut at the producer's size bound when `truncated`. */
   readonly patch: string;
   readonly binary: boolean;
   readonly truncated: boolean;
@@ -203,11 +152,6 @@ export type CloudFileRootClassification = {
   readonly workspaceLocalId?: string;
   readonly worktreeLocalId: string;
   readonly chatId: string | null;
-  /**
-   * A repository worktree's root listed over the web core (CAN-6093): the
-   * web core's root id and its workspace-relative mount path ('' is the
-   * workspace). Absent on every other root, which is the whole workspace.
-   */
   readonly fileRoot?: CloudSandboxFileRoot;
 };
 
@@ -240,11 +184,6 @@ export function cloudSandboxFileRootId(
     : `${id}${ROOT_SCOPE_SEPARATOR}${encodeURIComponent(fileRoot.fileRootId)}${ROOT_SCOPE_SEPARATOR}${encodeURIComponent(fileRoot.mountPath)}`;
 }
 
-/**
- * The workspace path a sandbox root's `relativePath` names: the REST file
- * routes (index, search, download, resolve) address the workspace, so this
- * is the one place a repository root's mount path is added.
- */
 export function cloudSandboxWorkspacePath(
   rootId: string,
   relativePath: string,
@@ -254,7 +193,6 @@ export function cloudSandboxWorkspacePath(
   return relativePath === '' ? mountPath : `${mountPath}/${relativePath}`;
 }
 
-/** The inverse: `workspacePath` relative to the root, or null outside it. */
 export function cloudSandboxRootRelativePath(
   rootId: string,
   workspacePath: string,
@@ -267,7 +205,6 @@ export function cloudSandboxRootRelativePath(
     : null;
 }
 
-/** The root holding `workspacePath` most closely: a repository child over the workspace root. */
 export function innermostCloudSandboxRoot(
   rootIds: readonly string[],
   workspacePath: string,
@@ -281,13 +218,6 @@ export function innermostCloudSandboxRoot(
         (classifyCloudFileRootId(right)?.fileRoot?.mountPath.length ?? 0) -
         (classifyCloudFileRootId(left)?.fileRoot?.mountPath.length ?? 0),
     )[0];
-}
-
-export function cloudArtifactsFileRootId(
-  worktreeLocalId: string,
-  chatId: string,
-): string {
-  return cloudFileRootId(ARTIFACTS_ROOT_PREFIX, worktreeLocalId, chatId);
 }
 
 export function cloudChatAttachmentsFileRootId(
@@ -336,7 +266,6 @@ function classifyPrefixedCloudFileRootId(
       ? { kind, worktreeLocalId: suffix, chatId: null }
       : null;
   }
-  // Each segment is URI-encoded, so `|` only ever separates them.
   const segments = suffix.split(ROOT_SCOPE_SEPARATOR);
   if (segments.length !== 2 && !(kind === 'sandbox' && segments.length === 4))
     return null;
@@ -451,11 +380,8 @@ export interface CloudSessionFileIndex {
   readonly truncated: boolean;
 }
 
-/** Browser-facing contract for a cloud chat's sandbox terminal (REG-2984). */
 export interface CloudSessionTerminalCredential {
-  /** Queryless ws(s):// URL. The client appends `?token=` only when connecting. */
   readonly url: string;
-  /** Opaque provider-session credential. Memory only: never storage, logs, or telemetry. */
   readonly token: string;
   readonly cwd: string;
 }
@@ -477,7 +403,6 @@ export interface CloudSessionTerminalKeepaliveResult {
   readonly running: boolean;
   readonly honoured: boolean;
   readonly extended: boolean;
-  /** Omitted (never null) when Core gives no reason. */
   readonly reason?: CloudSessionTerminalKeepaliveReason;
   readonly expiresAt: string | null;
   readonly sessionCapAt: string | null;

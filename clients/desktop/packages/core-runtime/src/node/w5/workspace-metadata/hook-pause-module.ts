@@ -20,7 +20,6 @@ import {
   type W5DaemonMetadataBindingOptions,
 } from './daemon-binding';
 
-/** The guarded W5 commands the daemon hosts: only the hook pause (CAN-8885). */
 export const W5_HOSTED_HOOK_PAUSE_OPERATIONS: readonly string[] = [
   'core.worktree.hooks.setPaused',
 ];
@@ -36,10 +35,6 @@ function unserved(): never {
   });
 }
 
-/**
- * RR5: the workspace is in the index exactly once, or the call is refused
- * before any key is reserved.
- */
 async function admitWorkspace(
   binding: W5DaemonMetadataBinding,
   workspaceId: string,
@@ -66,11 +61,6 @@ async function admitWorkspace(
     );
 }
 
-/**
- * The daemon host of `core.worktree.hooks.setPaused` over the W5 binding. A
- * call's source is fixed to `desktop`: the grant admits only the launching
- * desktop, and `interfaceKind` is self-declared.
- */
 function createW5DaemonHookPauseHost(
   binding: W5DaemonMetadataBinding,
   admitNewKey: () => Promise<void>,
@@ -104,18 +94,11 @@ function createW5DaemonHookPauseHost(
 }
 
 export interface W5HostedHookPauseModuleOptions extends W5DaemonMetadataBindingOptions {
-  /**
-   * The daemon's instruction guard (the owner's mutation fence). The graph
-   * guards only forwarded worker instructions, so this core-plane write runs
-   * it itself, when a new key is admitted (a same-key retry replays first,
-   * as CAN-4370 requires), and releases it once settled.
-   */
   readonly guard?: RuntimeInstructionGuard;
 }
 
 const SET_PAUSED = 'core.worktree.hooks.setPaused';
 
-/** `core.worktree.hooks.setPaused` on the daemon's W5 host (CAN-8885). */
 export function createW5HostedHookPauseModule(
   options: W5HostedHookPauseModuleOptions,
 ): RuntimeModule {

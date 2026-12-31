@@ -50,25 +50,6 @@ import {
 } from './relay';
 import { pipelineRunnerOwnerRoutes } from './owner-routes';
 
-/*
- * The cloud runner's process (CAN-6200, cloud pipelines CP-10), bundled as
- * `runner/pipeline-runner.js` and run by the bundle's Node runtime under an
- * init process. It reports its version, bundle digest and tool versions as
- * its first line, then:
- *
- *   report    exits.
- *   verify    checks every bundle file against the record, then exits.
- *   run --start <file> --data <dir> --checkout <dir>
- *             runs one portable start through the runner composition and
- *             exits with its outcome. It is the local stand-in for the web
- *             core: the relay entry that serves `worker.pipeline.*` to the
- *             web core is CP-11. A run with owner requests waits for an owner
- *             that never subscribes, so only owner-free workflows finish.
- *
- * Every line on stdout is one JSON object.
- */
-
-/** The web core's stand-in: the caller grants the relay will carry. */
 const LOCAL_CALLER: CanopyCallerDescriptor = {
   principalId: 'pipeline-runner',
   clientInstanceId: 'pipeline-runner:local',
@@ -101,20 +82,16 @@ async function directoryFlag(
 
 class UsageError extends Error {}
 
-/** The first `setpriv` the image has, if any. */
 async function findSetpriv(): Promise<string | undefined> {
   for (const candidate of PIPELINE_RUNNER_SETPRIV_PATHS) {
     try {
       await access(candidate, fsConstants.X_OK);
       return candidate;
-    } catch {
-      // the next one
-    }
+    } catch {}
   }
   return undefined;
 }
 
-/** The runner's own capability sets, or `''` off Linux. */
 async function ownProcessStatus(): Promise<string> {
   try {
     return await readFile('/proc/self/status', 'utf8');
@@ -125,7 +102,6 @@ async function ownProcessStatus(): Promise<string> {
 
 interface RunnerProcess {
   readonly layout: PipelineRunnerLayout;
-  /** The Codex MCP launcher its host's Codex steps use (CAN-7235). */
   readonly codexMcpLauncher: PipelineHostLauncherCommand;
   readonly launchHost: () => ReturnType<
     ReturnType<typeof createOwnedProcessHostPort>['launch']
@@ -133,7 +109,6 @@ interface RunnerProcess {
   readonly stopHosts: () => Promise<void>;
 }
 
-/** The layout and host port of one runner process over its bundle. */
 async function runnerProcess(
   bundleRoot: string,
   bundle: PipelineRunnerBundle,
@@ -149,11 +124,6 @@ async function runnerProcess(
     '/usr/bin',
     '/bin',
   ].join(':');
-  // The host and steps keep the runner's own home and locale; nothing here
-  // overrides them (a Codex home is the host's to set up, not the runner's).
-  // A folder run's GitHub window (CAN-6672) reaches them too: gh's
-  // configuration folder, which holds its placeholder token, and the
-  // switches that keep gh and git from prompting. None is a credential.
   const inherited = Object.fromEntries(
     [
       'HOME',
@@ -177,9 +147,6 @@ async function runnerProcess(
   const missing = await verifyPipelineRunnerLayout(layout);
   if (missing.length > 0)
     throw new Error(`The runner layout is missing ${missing.join(', ')}.`);
-  // The host starts without the sandbox's ambient capabilities, so Codex's
-  // shell sandbox starts (CAN-7235), and its Codex steps launch MCP with the
-  // daemon, as the desktop daemon's do.
   const commands = pipelineRunnerHostCommands({
     daemon: at(bundle.record.daemon),
     processStatus: await ownProcessStatus(),
@@ -194,9 +161,6 @@ async function runnerProcess(
     services: createExecutionProcessServices({ os: 'linux' }),
     shell: commands.shell,
     cwd: dataRoot,
-    // The host refuses a data root that is not its own, and finds the
-    // bundle's tools through their overrides: on Linux it would otherwise
-    // look beside the daemon executable.
     environment: () => ({
       ...inherited,
       PATH: binPath,
@@ -244,7 +208,6 @@ async function runStart(
     launchHost,
     stopHosts,
     codexMcpLauncher,
-    // Secrets come with a relay activation (CP-27); a local run has none.
     secrets: refusingExecutionSecretSource,
     targetId: flag(args, 'target-id') ?? 'pipeline-runner:local',
   });
@@ -253,8 +216,6 @@ async function runStart(
     definitions: PIPELINE_HOST_DEFINITIONS,
     handlers: runner.handlers,
   });
-  // The init process forwards a container stop: stop the host and its step
-  // trees before exiting, rather than leaving them to the kill that follows.
   const stopOn = (signal: NodeJS.Signals): void => {
     print({ event: 'pipeline-runner.stopping', signal });
     void runner.supervisor
@@ -328,7 +289,6 @@ async function readActivation(source: string): Promise<CloudRunnerActivation> {
     text = Buffer.concat(chunks).toString('utf8');
   } else text = await readFile(source, 'utf8');
   const activation = parsePipelineRunnerActivation(text);
-  // Its error would name what the body holds; the runner never prints it.
   if (activation === null) throw new UsageError('The activation is not valid.');
   return activation;
 }
@@ -341,8 +301,6 @@ async function serveRelay(
   const source = flag(args, 'activation');
   if (!source) throw new UsageError('relay needs --activation <file|->.');
   const activation = await readActivation(source);
-  // The run sandbox's memory its steps may take together (CAN-6325); without
-  // it steps start without waiting for memory.
   const memoryBudget = flag(args, 'memory-budget');
   const budgetBytes = memoryBudget === undefined ? null : Number(memoryBudget);
   if (
@@ -350,8 +308,6 @@ async function serveRelay(
     (!Number.isSafeInteger(budgetBytes) || budgetBytes <= 0)
   )
     throw new UsageError('--memory-budget needs a positive number of bytes.');
-  // Of what the machine has available, what its steps leave free for chats
-  // sharing the sandbox (a worktree's or a Cowork project's, CAN-6672).
   const chatReserve = flag(args, 'chat-reserve');
   const chatReserveBytes =
     chatReserve === undefined ? undefined : Number(chatReserve);
@@ -367,7 +323,6 @@ async function serveRelay(
     );
   const { layout, codexMcpLauncher, launchHost, stopHosts } =
     await runnerProcess(bundleRoot, bundle, args);
-  // The grant is staged in memory as the runner starts (CAN-6215).
   const secrets = createActivationExecutionSecretSource(activation.secrets);
   const runner = createPipelineRunner({
     layout,
@@ -375,14 +330,10 @@ async function serveRelay(
     stopHosts,
     codexMcpLauncher,
     secrets,
-    // Its TTL comes with the first portable start; one incarnation serves
-    // one delegation. Model routes resolve with its AI Credits session (CP-68).
     remoteOwner: {
       lease: pipelineRunnerLeaseOf(activation),
       resolveOwnerValues: pipelineRunnerOwnerRoutes(activation.aiCredits),
     },
-    // A run's MCP servers reach the web origin's MCP proxy with the same
-    // session (CAN-6439).
     ...(activation.aiCredits && {
       mcpProxy: {
         origin: activation.aiCredits.proxyOrigin,
@@ -411,12 +362,8 @@ async function serveRelay(
     onConnection: (event) =>
       print({ event: 'pipeline-runner.relay.connection', ...event }),
   });
-  // The supervisor checkpoints a running run as paused, and its state stays
-  // on the data root for the next incarnation. On a stop signal the relay
-  // stays up meanwhile, so the web core sees each pause.
   let stopping: Promise<void> | null = null;
   const stopRuns = (): Promise<void> => (stopping ??= runner.supervisor.stop());
-  // The runs its host ran when the signal came, which the stop checkpoints.
   let runningAtSignal = 0;
   let signalled = false;
   const stopOn = (signal: NodeJS.Signals): void => {
@@ -429,8 +376,6 @@ async function serveRelay(
   process.once('SIGINT', stopOn);
   try {
     const end = await relay.ended;
-    // What it left is read from its store once it stopped: nothing is
-    // admitted after, and every checkpoint and orphan is on disk.
     await stopRuns();
     const left = await pipelineRunnerStoreCensus(layout.dataRoot);
     const code = pipelineRunnerRelayExitCode({
@@ -456,7 +401,6 @@ async function serveRelay(
 
 async function main(args: readonly string[]): Promise<number> {
   assertPipelineRunnerNotInit();
-  // The entry runs from `<bundle>/runner/`.
   const bundleRoot = path.resolve(path.dirname(process.argv[1] ?? ''), '..');
   const bundle = await readPipelineRunnerBundle(bundleRoot);
   print(pipelineRunnerStartedReport(bundle));

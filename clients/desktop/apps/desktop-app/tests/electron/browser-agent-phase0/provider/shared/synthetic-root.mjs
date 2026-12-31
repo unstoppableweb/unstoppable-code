@@ -1,5 +1,3 @@
-// Synthetic, disposable probe root. Every home, config, data and working
-// directory a provider can observe lives here, never in the user's real home.
 import { existsSync, realpathSync } from 'node:fs';
 import {
   chmod,
@@ -16,30 +14,6 @@ import { REPO_ROOT } from './constants.mjs';
 
 const ROOT_PREFIX = 'canopy-browser-agent-probe-';
 
-/**
- * Directory layout. All paths are absolute and resolved through realpath so
- * provider-reported paths (for example Codex `codexHome`) compare exactly.
- *
- * @typedef {object} SyntheticLayout
- * @property {string} root
- * @property {string} home        HOME for the probe child and every provider.
- * @property {string} codexHome   CODEX_HOME (= home/.codex, Codex's default).
- * @property {string} claudeHomeDir home/.claude (Claude's default user dir).
- * @property {string} claudeConfigDir CLAUDE_CONFIG_DIR (distinct from home/.claude).
- * @property {string} canopyDataDir CANOPY_DATA_DIR.
- * @property {string} tmp          TMPDIR.
- * @property {string} ancestor     A synthetic repository (contains `.git`).
- * @property {string} project      A project directory inside `ancestor`.
- * @property {string} epochs       Parent of per-epoch empty working dirs.
- * @property {string} records      Hook/notify invocation recorders write here.
- */
-
-/**
- * Create a fresh synthetic root under the real OS temp directory.
- *
- * @param {string} label short label, e.g. `codex` or `claude`
- * @returns {Promise<SyntheticLayout & { cleanup: () => Promise<void>, newEpochDir: (name: string) => Promise<string> }>}
- */
 export async function createSyntheticRoot(label) {
   if (!/^[a-z0-9-]{1,32}$/.test(label))
     throw new Error(`Invalid label ${label}`);
@@ -63,16 +37,11 @@ export async function createSyntheticRoot(label) {
   };
   for (const dir of Object.values(layout))
     await mkdir(dir, { recursive: true, mode: 0o700 });
-  // The restricted Codex profile strips Git environment controls. A test-only
-  // Git config in the synthetic canonical home prevents default marketplace
-  // discovery from reaching HTTP(S), while retaining local fixture transport.
   await writeFile(
     path.join(layout.home, '.gitconfig'),
     '[protocol]\n    allow = never\n[protocol "file"]\n    allow = always\n',
     { mode: 0o600 },
   );
-  // A synthetic repository marker so project/ancestor instruction discovery
-  // has something to find; epoch directories are never inside it.
   await mkdir(path.join(layout.ancestor, '.git'), { recursive: true });
   await writeFile(
     path.join(layout.ancestor, '.git', 'HEAD'),
@@ -81,7 +50,6 @@ export async function createSyntheticRoot(label) {
   const usedEpochs = new Set();
   return {
     ...layout,
-    /** Create a fresh, empty working directory for one context epoch. */
     async newEpochDir(name) {
       if (!/^[a-z0-9-]{1,48}$/.test(name) || usedEpochs.has(name))
         throw new Error(`Epoch dir name must be unique and simple: ${name}`);
@@ -97,7 +65,6 @@ export async function createSyntheticRoot(label) {
   };
 }
 
-/** Serializable layout for the child manifest. */
 export function layoutManifest(layout) {
   const keys = [
     'root',
@@ -115,11 +82,7 @@ export function layoutManifest(layout) {
   return Object.fromEntries(keys.map((key) => [key, layout[key]]));
 }
 
-/** Rebuild the helpers for a layout read from a manifest (inside the child). */
 export function attachLayoutHelpers(layout) {
-  // The orchestrator creates the root in its OS temp directory, then gives
-  // the child an owned TMPDIR inside that root. Preserve the parent cleanup
-  // guard while validating this distinct, intentional child layout.
   const childTemp = realpathSync.native(os.tmpdir());
   const ownedTemp = path.join(path.resolve(layout.root), 'tmp');
   const base =
@@ -150,7 +113,6 @@ export function attachLayoutHelpers(layout) {
   };
 }
 
-/** Throw unless `dir` is a probe root directly under the OS temp directory. */
 export function assertSyntheticRoot(
   dir,
   base = realpathSync.native(os.tmpdir()),
@@ -163,7 +125,6 @@ export function assertSyntheticRoot(
     throw new Error(`Not a synthetic probe root: ${resolved}`);
 }
 
-/** True when `candidate` equals `root` or is inside it. */
 export function isInside(root, candidate) {
   const relative = path.relative(path.resolve(root), path.resolve(candidate));
   return (
@@ -172,10 +133,6 @@ export function isInside(root, candidate) {
   );
 }
 
-/**
- * Throw if `dir` is inside this repository or any directory with a `.git`
- * entry (a repository or worktree), walking every ancestor.
- */
 export function assertOutsideRepository(dir) {
   const resolved = path.resolve(dir);
   if (isInside(REPO_ROOT, resolved))
@@ -202,7 +159,6 @@ async function makeWritable(dir) {
   }
 }
 
-/** Remove a synthetic root. Refuses anything that is not one. */
 export async function removeSyntheticRoot(root) {
   assertSyntheticRoot(root);
   if (!existsSync(root)) return;
@@ -210,7 +166,6 @@ export async function removeSyntheticRoot(root) {
   await rm(root, { recursive: true, force: true });
 }
 
-/** List every file under a directory (relative paths), for rollout/state diffs. */
 export async function listFiles(dir) {
   const out = [];
   async function walk(current) {

@@ -2,13 +2,11 @@ import { getOrgProjectCatalogService } from '../services/org-project-catalog-ser
 import { readWorkspaceOwnership } from './workspace-persistence';
 import { refuseWorktreeCreation } from '@canopy/core-runtime/node/worktree/worktree-creation-selection';
 
-/** Binding publication alone never admits new work in a shared combination. */
 export async function assertSharedMultiRepoWorkReady(
   workspaceId: string,
 ): Promise<void> {
   const read = await readWorkspaceOwnership(workspaceId);
   if (read.authority === 'absent') return;
-  // CAN-10709: as the create's own scope read, a typed pre-effect refusal.
   if (read.authority !== 'ok')
     refuseWorktreeCreation(
       'configuration-unavailable',

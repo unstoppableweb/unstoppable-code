@@ -4,9 +4,12 @@ import {
 } from '@canopy/protocol/models';
 import {
   AI_CREDITS_ATTRIBUTION_WORKSPACE_HEADER,
+  AI_CREDITS_PROXY_ERROR_MARKER,
   AI_CREDITS_ATTRIBUTION_WORKTREE_HEADER,
   AI_CREDITS_ORG_PROJECT_HEADER,
   AI_CREDITS_WORK_OWNER_HEADER,
+  parseCanopyProxyError,
+  type CanopyProxyError,
 } from '@canopy/protocol/llm-gateway';
 import { isSyntacticallyValidModelId } from '@canopy/execution-engine/lib/model-id';
 import { toOpenCodeModelId } from '@canopy/execution-engine/lib/opencode-models';
@@ -24,14 +27,10 @@ const ATTRIBUTION_HEADERS = new Set<string>([
   AI_CREDITS_WORK_OWNER_HEADER,
 ]);
 
-/** Trusted host input. The host retains credentials, owner policy and lease disposal. */
 export interface OpenCodeInferenceRoute {
-  /** Hash of the host's stable funding/account/owner/endpoint authority. */
   bindingKey: string;
-  /** Host-validated logical selection and funding identity for explicit model changes. */
   selection?: { modelId: string; fundingKey: string };
   protocol: 'anthropic-messages' | 'openai-responses';
-  /** Existing local gateway broker lease. Never an upstream provider URL. */
   baseUrl: string;
   model: {
     id: string;
@@ -39,7 +38,6 @@ export interface OpenCodeInferenceRoute {
     outputLimit: number;
     supportsVision: boolean;
   };
-  /** App attribution only. Authentication remains in the broker. */
   headers?: Readonly<Record<string, string>>;
 }
 
@@ -188,7 +186,68 @@ export function prepareOpenCodeInferenceRoute(route: OpenCodeInferenceRoute): {
   };
 }
 
-/** Verify saved inference authority before a resume or fork touches native history. */
+export type OpenCodeInferenceFailure = Error & {
+  api_error_status?: number;
+};
+
+export function openCodeInferenceFailure(input: {
+  readonly fallback?: unknown;
+  readonly requestRejected?: boolean;
+  readonly authorityUnavailable: boolean;
+  readonly failure?: {
+    readonly status?: number;
+    readonly proxyFailure?: CanopyProxyError;
+  };
+}): OpenCodeInferenceFailure {
+  const { fallback, authorityUnavailable, failure } = input;
+  const originalMessage =
+    fallback instanceof Error
+      ? fallback.message
+      : typeof fallback === 'string'
+        ? fallback
+        : undefined;
+  const fallbackMessage = originalMessage
+    ? (parseCanopyProxyError(originalMessage)?.message ?? originalMessage)
+    : undefined;
+  if (
+    input.requestRejected &&
+    !authorityUnavailable &&
+    !failure &&
+    originalMessage
+  )
+    return Object.assign(new Error(originalMessage), { api_error_status: 400 });
+  const observed = failure?.proxyFailure;
+  const status = authorityUnavailable ? undefined : failure?.status;
+  const code = authorityUnavailable
+    ? 'invalid_request'
+    : observed && observed.code !== 'upstream_unavailable'
+      ? observed.code
+      : status === 401
+        ? 'credentials_unavailable'
+        : 'invalid_request';
+  const error = new Error(
+    JSON.stringify({
+      error: {
+        canopy_proxy: AI_CREDITS_PROXY_ERROR_MARKER,
+        code,
+        message: authorityUnavailable
+          ? 'The selected account or model is unavailable. Select the model again.'
+          : observed?.message ||
+            fallbackMessage ||
+            'OpenCode stopped this request. Send a new message to continue.',
+        ...(observed?.reason ? { reason: observed.reason } : {}),
+        ...(observed?.correlationId
+          ? { correlation_id: observed.correlationId }
+          : {}),
+      },
+    }),
+  );
+  return Object.assign(
+    error,
+    status === undefined ? {} : { api_error_status: status },
+  );
+}
+
 export function assertOpenCodeInferenceBinding(
   binding: OpenCodeCapabilityBinding,
   inference: ReturnType<typeof prepareOpenCodeInferenceRoute> | undefined,

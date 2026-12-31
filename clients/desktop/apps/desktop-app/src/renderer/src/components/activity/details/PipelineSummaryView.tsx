@@ -30,15 +30,9 @@ interface PipelineSummaryViewProps {
   onRunAdvisor: () => void;
   onSelectJob: (jobId: string) => void;
   reportSlot: JSX.Element;
-  /** The owned panel's run-cost preview, when the run has observed cost. */
   costPreviewSlot?: JSX.Element | null;
-  /** Where the run's code review landed on GitHub, when it posted one. */
   githubReviewSlot?: JSX.Element | null;
   advisorStartError?: string | null;
-  /**
-   * Hide the adaptive advisor block entirely (archived read-only executions
-   * cannot run the Pipeline Advisor).
-   */
   hideAdvisor?: boolean;
 }
 
@@ -56,9 +50,6 @@ function AdaptiveAdvisor({
   advisorStartError?: string | null;
 }): JSX.Element {
   const promote = shouldPromoteAdvisor(advisorSnapshot);
-  // Start expanded when health needs attention, or when there is no snapshot
-  // yet (so the "Run Advisor" affordance is immediately visible). The user can
-  // collapse/expand freely from there.
   const [expanded, setExpanded] = useState(promote || !advisorSnapshot);
   const headerHealth = advisorSnapshot?.latestReport?.health?.status;
 
@@ -118,11 +109,6 @@ function AdaptiveAdvisor({
   );
 }
 
-/**
- * Pipeline details "Summary" view: condensed run metadata, an adaptive advisor
- * block that promotes itself to an expanded report only when health needs
- * attention, the execution flow diagram, and the report slot.
- */
 export function PipelineSummaryView({
   state,
   jobOrder,
@@ -141,8 +127,6 @@ export function PipelineSummaryView({
     [state, jobOrder],
   );
 
-  // While the run is still in progress, surface the advisor ETA in the
-  // "Completed" metadata slot (matching the prior details-modal behavior).
   const completedSlot =
     !hideAdvisor &&
     isPipelineExecutionActiveStatus(state.status) &&

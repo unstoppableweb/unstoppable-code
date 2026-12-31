@@ -33,7 +33,6 @@ const LEASE_EVENTS: readonly LeaseEvent[] = [
 const MAX_TRACKED_ORIGINS = 32;
 const SURFACE = /^local-desktop-renderer:(main|app-advisor)$/;
 
-/** The WebContents members this module uses; Electron's WebContents satisfies it. */
 export interface InterfaceLeaseWebContents {
   readonly id: number;
   isDestroyed(): boolean;
@@ -44,28 +43,18 @@ type ToolHooks = NonNullable<InterimInMemoryBindingOptions['onTools']>;
 export interface DesktopInterfaceLeases {
   register: ToolHooks['register'];
   unregister: ToolHooks['unregister'];
-  /** IPC reply routing (R10, R11). 'unknown_call' means the reply is not the registry's. */
   reply(
     senderWebContentsId: number,
     response: unknown,
   ): InterfaceToolReplyDisposition;
-  /** CAN-4126: the live lease id of this WebContents, or null. */
   leaseOf(webContentsId: number): string | null;
-  /**
-   * CAN-5823: a lease the host opens for a remote-control bridge window, on
-   * behalf of the controller whose window it replays. The tools register
-   * through the registry under the same rules as a renderer's own. Returns
-   * the lease id.
-   */
   openRemote(input: {
     webContentsId: number;
     surface: 'main' | 'app-advisor';
     controllerDeviceId: string;
     tools: readonly InterfaceToolName[];
   }): string;
-  /** Ends the lease of this WebContents, if it holds one. */
   end(webContentsId: number): void;
-  /** Ends every desktop lease. */
   dispose(): void;
 }
 export interface DesktopInterfaceLeasesOptions {
@@ -79,24 +68,17 @@ export interface DesktopInterfaceLeasesOptions {
     target: InterfaceLeaseWebContents,
     cancellation: AppAdvisorRendererToolCancellation,
   ) => boolean;
-  /** CAN-5822: Pipeline Editor calls ride `pipeline-editor:tool-request`, which has no cancellation. */
   sendPipelineEditor: (
     target: InterfaceLeaseWebContents,
     request: PipelineEditorRendererToolRequest,
   ) => boolean;
-  newLeaseId?: (
-    surface: 'main' | 'app-advisor',
-    webContentsId: number,
-  ) => string;
 }
 
 interface DesktopLease {
   readonly leaseId: string;
   readonly surface: 'main' | 'app-advisor';
-  /** The controller a remote-control bridge lease serves; absent for this computer's windows. */
   readonly audience?: string;
   readonly listeners: Map<LeaseEvent, () => void>;
-  /** callId -> origin chat id of a delivered call. */
   readonly origins: Map<string, string | undefined>;
 }
 
@@ -135,13 +117,6 @@ function pipelineEditorRequestFor(
   return isPipelineEditorRendererToolRequest(candidate) ? candidate : null;
 }
 
-/**
- * The action a presentation call carries. Main builds every call: an agent's
- * action is parsed with the agent schema before it is presented, so the one
- * presented form the agent schema doesn't take is main's own resolved
- * `sharing.open_dialog` artifact target (CAN-8018), which names a portable
- * source locator main checked against the calling chat's scope.
- */
 function presentedAction(
   value: unknown,
 ): { success: true; data: AppAdvisorAction } | { success: false } {
@@ -193,7 +168,6 @@ function rendererRequestFor(
   };
 }
 
-/** IPC keeps `undefined` properties; a reply is judged as the JSON it would serialize to. */
 function asJson(value: unknown): unknown {
   try {
     const text = JSON.stringify(value);
@@ -220,12 +194,6 @@ function trustedSurface(
   return surface;
 }
 
-/**
- * Desktop interface leases (CAN-4131 D6): one lease per trusted renderer page
- * that registers tools, ended by that WebContents' navigation, crash or
- * destruction. Calls reach the page over the existing renderer tool IPC, and
- * only a reply from the same WebContents settles them.
- */
 export function createDesktopInterfaceLeases(
   options: DesktopInterfaceLeasesOptions,
 ): DesktopInterfaceLeases {
@@ -236,10 +204,6 @@ export function createDesktopInterfaceLeases(
     sendCancellation,
     sendPipelineEditor,
   } = options;
-  const newLeaseId =
-    options.newLeaseId ??
-    ((surface, id): string =>
-      `desktop-renderer:${surface}:${id}:${randomUUID()}`);
   const leases = new Map<number, DesktopLease>();
 
   const endLease = (webContentsId: number): void => {
@@ -287,7 +251,6 @@ export function createDesktopInterfaceLeases(
       return send(target, request);
     },
     cancel: (callId) => {
-      // The Pipeline Editor channel has no cancellation.
       if (pipelineEditorCalls.delete(callId)) return;
       const originChatId = origins.get(callId);
       origins.delete(callId);
@@ -312,7 +275,7 @@ export function createDesktopInterfaceLeases(
       );
     const leaseId =
       audience === undefined
-        ? newLeaseId(surface, webContentsId)
+        ? `desktop-renderer:${surface}:${webContentsId}:${randomUUID()}`
         : `remote-control:${audience}:${surface}:${webContentsId}:${randomUUID()}`;
     const origins: DesktopLease['origins'] = new Map();
     registry.openLease(
@@ -346,7 +309,6 @@ export function createDesktopInterfaceLeases(
     register: (caller, params, webContentsId) => {
       const surface = trustedSurface(caller, webContentsId);
       let lease = leases.get(webContentsId);
-      // A bridge's tools are the host's to register, never its page's.
       if (lease?.audience !== undefined)
         throw canopyPermissionDeniedError(
           'Untrusted interface tool registration.',

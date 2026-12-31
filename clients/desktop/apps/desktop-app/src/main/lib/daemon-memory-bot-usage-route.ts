@@ -18,7 +18,6 @@ import {
   BotMemoryUnavailableError,
 } from '../memory/local/policy';
 
-/** One attempt only. A lost reply can follow an increment on disk. */
 export async function writeBotUsageInDaemon(
   target: Extract<LocalMemoryScopeRequest, { scope: 'bot' }>,
   change: BotUsageChange,

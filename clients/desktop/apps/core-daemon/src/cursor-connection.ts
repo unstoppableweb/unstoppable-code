@@ -27,18 +27,6 @@ import {
   type DaemonEgressPolicy,
 } from './egress-policy';
 
-/*
- * CAN-9909: core-daemon serves `core.cursor.connection.*`, is the single
- * writer of `cursorEnabled` plus Cursor setup/account-change admission, and
- * serves managed runtime install inspection (`runtimeStatus.get`) and CLI
- * account probes (`account.get`). Generic and owner preference saves refuse
- * any change to `cursorEnabled`. Electron main keeps runtime
- * downloads/installation, browser sign-in, account changes (standing daemon
- * probes down via `accountChange.{reserve,release}`), and model discovery
- * until a production split agent worker owns provider runtime writes.
- */
-
-/** The document reads and saves the Cursor connection module uses. */
 export interface DaemonCursorPreferences {
   read(): Promise<PreferencesData>;
   update(
@@ -48,42 +36,24 @@ export interface DaemonCursorPreferences {
 
 export interface DaemonCursorConnectionOptions {
   readonly preferences: DaemonCursorPreferences;
-  /** Canonical daemon data root containing `<data>/cursor-runtime`. */
   readonly dataRoot?: string;
-  /** Host operating system, forwarded from the daemon platform layer. */
   readonly os?: PlatformOperatingSystem;
-  /** Host CPU architecture (`process.arch`). */
   readonly arch?: string;
-  /** Daemon startup environment for Cursor CLI account probes. */
   readonly environment?: Readonly<Record<string, string | undefined>>;
-  /** Build-profile egress policy for guarded child telemetry opt-outs. */
   readonly egressPolicy?: DaemonEgressPolicy;
-  /** Test seam overriding local pinned runtime inspection. */
   readonly inspectRuntime?: () => Promise<CursorRuntimeInstallInspection>;
-  /** Test seam overriding CLI account probes. */
   readonly probeAccount?: (
     signal: AbortSignal,
   ) => Promise<{ readonly email: string } | null>;
-  /**
-   * Maximum time a reserved setup may remain active before automatic release,
-   * so a crashed or lost caller cannot wedge admission permanently.
-   */
   readonly reservationTimeoutMs?: number;
-  /**
-   * Client-level write admission, as client preference saves get: while the
-   * daemon holds client writes (startup, a deferred owner flip), every
-   * Cursor write is refused before any slot is claimed or byte is written.
-   */
   readonly writes?: { admit(writer: 'host' | 'client'): void };
 }
 
 export interface DaemonCursorConnection {
   readonly module: RuntimeModule;
-  /** Stops admission and waits for any in-flight preference write to settle. */
   shutdown(): Promise<void>;
 }
 
-/** Longer than runtime download/install plus the five-minute sign-in timeout. */
 const DEFAULT_RESERVATION_TIMEOUT_MS = 10 * 60_000;
 const MAX_CANCELLED_IDS = 256;
 const MAX_MESSAGE = 4_096;
@@ -165,20 +135,9 @@ export function createDaemonCursorConnection(
   const egressPolicy = options.egressPolicy ?? createDaemonEgressPolicy();
   let slot: ActiveSlot | undefined;
   let shuttingDown = false;
-  /**
-   * The setup whose `enable` was the last committed transition. Main cancels
-   * a setup whenever it did not see enable confirmed, so a cancel naming this
-   * setup rolls `cursorEnabled` back. Any later reserve or disconnect clears
-   * it, so a stale cancel never touches a newer transition.
-   */
   let lastEnabledSetupId: string | undefined;
-  // Bounded FIFO sets so a cancel/release overtaking its reserve is remembered
-  // without unbounded memory growth.
   const cancelled = new Set<string>();
   const releasedAccountChanges = new Set<string>();
-  // In-flight account probes run the CLI; setup, accountChange, disconnect,
-  // and shutdown stand them down and drain them so no child races a transition
-  // or outlives the daemon.
   const accountProbes = new Set<{
     controller: AbortController;
     done: Promise<unknown>;
@@ -194,7 +153,6 @@ export function createDaemonCursorConnection(
     }
   };
 
-  /** Throws the held-writes refusal unless client writes are admitted. */
   const admitClientWrite = (): void => {
     options.writes?.admit('client');
   };
@@ -456,8 +414,6 @@ export function createDaemonCursorConnection(
         return Promise.resolve({ cursorEnabled: true });
       });
       if (cancelled.has(setupId) || shuttingDown) {
-        // Cancel raced while the preference write was committing: roll back so
-        // a cancelled setup never leaves `cursorEnabled: true`.
         await options.preferences.update(() =>
           Promise.resolve({ cursorEnabled: false }),
         );
@@ -477,7 +433,6 @@ export function createDaemonCursorConnection(
     }
   };
 
-  /** Rolls back the enable `setupId` committed, as a disconnect would. */
   const rollBackEnabled = async (setupId: string): Promise<void> => {
     admitClientWrite();
     let settleFlight!: () => void;

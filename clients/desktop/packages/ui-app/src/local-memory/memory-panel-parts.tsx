@@ -54,10 +54,6 @@ const MEMORY_KIND_LABELS: Readonly<Record<MemoryKind, string>> = {
 
 const MEMORY_KINDS: readonly MemoryKind[] = ['index', 'topic', 'inbox'];
 
-/**
- * The kind dropdown's text: `Any kind` with nothing hidden, the one kind
- * left when only kinds are narrowed, otherwise how many choices are off.
- */
 export function memoryFilterLabel(
   filters: MemoryFilters,
   hiddenFilters: number,
@@ -71,10 +67,6 @@ export function memoryFilterLabel(
   return hiddenFilters === 1 ? '1 filter' : `${String(hiddenFilters)} filters`;
 }
 
-/**
- * The panel's search row: the page search field, then the kind dropdown
- * after it (not nested in it), whose menu also narrows by scope.
- */
 export function MemorySearchField({
   query,
   onQueryChange,
@@ -139,7 +131,6 @@ export function MemoryFilterMenu({
   readonly onOpenChange: (open: boolean) => void;
   readonly filters: MemoryFilters;
   readonly onChange: (filters: MemoryFilters) => void;
-  /** Filter labels for each scope; the section shows with two or more. */
   readonly scopeLabels: readonly string[];
 }): JSX.Element {
   const firstOptionRef = useRef<HTMLButtonElement>(null);
@@ -221,7 +212,6 @@ export function MemoryFilterMenu({
   );
 }
 
-/** A trigger and its quiet action menu, as other "…" menus use it. */
 export function MemoryMoreMenu({
   label,
   items,
@@ -297,7 +287,6 @@ export function MemoryMoreMenu({
 export function rowMenuItems(handlers: {
   readonly onEdit: () => void;
   readonly onCopy: () => void;
-  /** Absent for a memory that can't be deleted: a scope's index. */
   readonly onDelete?: () => void;
 }): ActionMenuItem[] {
   const { onDelete } = handlers;
@@ -331,7 +320,6 @@ export function rowMenuItems(handlers: {
 
 export interface MemoryRowProps {
   readonly entry: MemoryEntry;
-  /** Which scope the memory is saved in, for hosts and tests to tell apart. */
   readonly scope: LocalMemoryScope['scope'];
   readonly meta: string;
   readonly time: string;
@@ -339,7 +327,6 @@ export interface MemoryRowProps {
   readonly menu: ReactNode;
 }
 
-/** A Feed-style row: title, one line of the memory, then where it's from. */
 export const MemoryRow = forwardRef<HTMLButtonElement, MemoryRowProps>(
   function MemoryRow({ entry, scope, meta, time, onOpen, menu }, ref) {
     const Icon = entry.file.source ? ChatIcon : DocumentIcon;
@@ -390,7 +377,6 @@ export const MemoryRow = forwardRef<HTMLButtonElement, MemoryRowProps>(
   },
 );
 
-/** Escape and the platform's save chord inside the editor fields. */
 export function editorKeyDown(
   event: KeyboardEvent<HTMLElement>,
   onSave: () => void,

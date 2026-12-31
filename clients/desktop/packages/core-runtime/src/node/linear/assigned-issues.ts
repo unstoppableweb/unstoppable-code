@@ -1,14 +1,6 @@
 import { LINEAR_ISSUE_IDENTIFIER_PATTERN } from '@canopy/protocol/reference-previews';
 import { LINEAR_GRAPHQL_ENDPOINT } from './validate-api-token';
 
-/**
- * The signed-in person's assigned Linear issues in active states (not started
- * or started), for the Slack interest profile (CAN-9803, CAN-9910):
- * identifiers and titles only. Safety: fixed GraphQL document, variables only,
- * key in Authorization only, bounded response bytes, strict shape checks, and
- * no key or body retained in thrown errors.
- */
-
 const ASSIGNED_ISSUES_QUERY = `query assignedIssues($first: Int!) {
   viewer {
     assignedIssues(first: $first, filter: { state: { type: { in: ["unstarted", "started"] } } }) {
@@ -75,9 +67,7 @@ async function readBoundedBytes(
     if (onAbort) signal.removeEventListener('abort', onAbort);
     try {
       reader.releaseLock();
-    } catch {
-      // Pending read may still be unwinding after abort.
-    }
+    } catch {}
   }
 }
 

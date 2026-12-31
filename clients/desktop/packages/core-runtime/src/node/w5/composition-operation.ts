@@ -1,5 +1,4 @@
 import type { W5ExpectedRevisionCheck } from './boundary-operation';
-// The explicit store module: the commit-log index loads node:sqlite.
 import { w5ResourceKey } from './commit-log-file-store';
 import { currentW5CommitScope, type W5CommitOptions } from './commit-scope';
 import type { W5KeyedAttempt } from './keyed-operation';
@@ -8,13 +7,11 @@ import {
   type W5RepositoryLock,
 } from './repository-locks';
 
-/** Until composition options have a resource, callers carry the rows they read. */
 export interface W5CompositionOptions {
   expectedRevisions?: W5CommitOptions['expectedRevisions'];
   idempotencyKey?: string;
 }
 
-/** Trusted host projection of workspace record paths; core assumes no data root. */
 export interface W5CompositionPaths {
   workspaceIndex: () => string;
   workspaceManifest: (workspaceId: string) => string;
@@ -38,7 +35,6 @@ export type W5BoundaryStep = <T>(
   work: () => Promise<T>,
 ) => Promise<T>;
 
-/** Keep lock declarations beside the record-only scope, away from effect paths. */
 export function createW5CompositionLocks(
   paths: W5CompositionPaths,
 ): (input: W5CompositionLockInput) => W5RepositoryLock[] {
@@ -46,18 +42,14 @@ export function createW5CompositionLocks(
     ...(input.index
       ? [{ kind: 'index' as const, path: paths.workspaceIndex() }]
       : []),
-    ...(input.manifests ?? []).map(
-      (id): W5RepositoryLock => ({
-        kind: 'manifest',
-        path: paths.workspaceManifest(id),
-      }),
-    ),
-    ...(input.lists ?? []).map(
-      (id): W5RepositoryLock => ({
-        kind: 'list',
-        path: paths.worktreeList(id),
-      }),
-    ),
+    ...(input.manifests ?? []).map((id): W5RepositoryLock => ({
+      kind: 'manifest',
+      path: paths.workspaceManifest(id),
+    })),
+    ...(input.lists ?? []).map((id): W5RepositoryLock => ({
+      kind: 'list',
+      path: paths.worktreeList(id),
+    })),
   ];
 }
 
@@ -71,7 +63,6 @@ export function createW5CompositionRevisionCheck(
   };
 }
 
-/** A record-only transition. Never place Git, provisioning, migration or publication inside work. */
 export function createW5BoundaryStep(
   withCommit: W5CommitRunner,
 ): W5BoundaryStep {
@@ -91,7 +82,6 @@ export function createW5BoundaryStep(
         return value;
       }),
     );
-    // Advance only images this attempt staged, never revisions read after effects.
     options.expectedRevisions = options.expectedRevisions?.map((entry) => ({
       ...entry,
       revision:
@@ -101,7 +91,6 @@ export function createW5BoundaryStep(
   };
 }
 
-/** Read-only failures are known refusals only until the attempt marks an effect. */
 export async function admitW5Composition<T>(
   attempt: W5KeyedAttempt | undefined,
   work: () => Promise<T>,

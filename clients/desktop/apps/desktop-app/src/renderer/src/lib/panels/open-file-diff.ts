@@ -6,7 +6,12 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { FileDiffContext } from '@canopy/desktop-shared/types/code-review';
 import { useChatStore } from '@/stores/chatStore';
-import { useGitHubStore } from '@/stores/githubStore';
+import {
+  activityFailurePlace,
+  chatFailurePlace,
+  failureDetails,
+  raiseActionFailure,
+} from '@/stores/actionFailureStore';
 import {
   requestFilePanelPlacementAsSibling,
   requestFilePanelPlacementBesideChat,
@@ -70,14 +75,17 @@ export async function openFileInDiff(
       requestFilePanelPlacementBesideChat(tabId, origin.chatTabId);
     return tabId;
   } catch (error) {
-    useGitHubStore
-      .getState()
-      .addToast(
-        error instanceof Error ? error.message : 'Unable to open changes',
-        'error',
-        undefined,
-        { ...scope, caught: error },
-      );
+    raiseActionFailure(
+      origin?.chatTabId === undefined
+        ? activityFailurePlace(scope)
+        : chatFailurePlace({ ...scope, chatId: origin.chatTabId }),
+      {
+        source: 'file-changes-open',
+        message: `Couldn't open the changes in ${file.path.split(/[\\/]/).pop() ?? file.path}.`,
+        ...failureDetails(error),
+        retry: () => openFileInDiff(scope, file, source, origin, turnDiff),
+      },
+    );
     return null;
   }
 }

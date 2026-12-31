@@ -35,10 +35,6 @@ import {
   toStoredSecretValue,
 } from './stored-secrets';
 
-// The forms of `environments.json` (CAN-10295): its decode, which the store
-// and the daemon seed share, the reply view and the seed. Kept out of the
-// store, which imports the seed's route.
-
 export class EnvironmentStorageUnavailableError extends Error {
   readonly secureStorageFailure: SecureStorageFailure | undefined;
 
@@ -138,7 +134,6 @@ export function normalizePersistedFile(
   );
 }
 
-/** The reply form: values marked secret become stored-secret values. */
 export function projectEnvironmentConfig(
   data: EnvironmentConfigData,
 ): EnvironmentConfigView {
@@ -146,30 +141,23 @@ export function projectEnvironmentConfig(
     ...data,
     environments: data.environments.map((environment) => ({
       ...environment,
-      variables: environment.variables.map(
-        (entry): UserEnvironmentEntryView =>
-          entry.secret === true
-            ? {
-                ...entry,
-                value: toStoredSecretValue(
-                  'environment',
-                  ENVIRONMENT_SECRET_RECORD,
-                  environmentSecretSlot(environment.id, entry.key),
-                  entry.value,
-                ),
-              }
-            : entry,
+      variables: environment.variables.map((entry): UserEnvironmentEntryView =>
+        entry.secret === true
+          ? {
+              ...entry,
+              value: toStoredSecretValue(
+                'environment',
+                ENVIRONMENT_SECRET_RECORD,
+                environmentSecretSlot(environment.id, entry.key),
+                entry.value,
+              ),
+            }
+          : entry,
       ),
     })),
   };
 }
 
-/**
- * Replaces each kept stored secret in a save with the value `current` holds.
- * Refuses the save when a reference names no stored secret, or when a kept
- * value would lose its secret mark and come back as text on the next load.
- * Any other non-string value becomes empty, as normalization would make it.
- */
 export function resolveEnvironmentConfigInput(
   next: EnvironmentConfigView,
   current: EnvironmentConfigData,
@@ -238,8 +226,6 @@ function sizeBucket(bytes: number | null): string {
   return 'over-limit';
 }
 
-// Counts only: never a generation (a hash of a file that can hold
-// plaintext), a value or a path.
 const refusals = new Map<string, number>();
 function refuse(
   reason: UserEnvironmentSeedRefusal,
@@ -250,7 +236,6 @@ function refuse(
   return { kind: 'refused', reason };
 }
 
-/** Seed refusals since launch, by reason and size bucket. */
 export function userEnvironmentSeedRefusalCounts(): ReadonlyMap<
   string,
   number
@@ -258,13 +243,6 @@ export function userEnvironmentSeedRefusalCounts(): ReadonlyMap<
   return new Map(refusals);
 }
 
-/**
- * CAN-10295: the daemon's `user-environment-secrets` document, encoded from
- * the exact bytes of `<secure>/environments.json` it hashes. Read-only: a
- * config only in a legacy location waits for main's read to migrate it (the
- * daemon hashes this file only). Plaintext and encrypted variables are read
- * alike; a refusal leaves the file authoritative.
- */
 export async function readUserEnvironmentSeed(): Promise<UserEnvironmentSeedRead> {
   let bytes: Buffer;
   try {
@@ -283,7 +261,6 @@ export async function readUserEnvironmentSeed(): Promise<UserEnvironmentSeedRead
       normalizePersistedFile(parsed, new Date().toISOString()),
     );
   } catch {
-    // The caught message is discarded: a JSON.parse message can echo values.
     return refuse('unreadable', bytes.length);
   }
   const length = Buffer.byteLength(material, 'utf8');

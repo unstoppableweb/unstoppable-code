@@ -136,7 +136,6 @@ function DataChoicesCardSpecimen(): JSX.Element {
   );
 }
 
-/** The first-run "What you share" card on the Welcome gate and web sheet. */
 export const DATA_CHOICES_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   {
     id: 'data-choices-card',

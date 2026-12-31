@@ -13,12 +13,6 @@ import { CanopyJsonValueSchema } from '../../errors';
 import { inherentOperationErrorSchema } from '../shared';
 import { CATALOG_GRANTS } from './operations';
 
-/*
- * S8 (CAN-3166): plugin and marketplace read operations and the marketplace
- * operation-progress stream under `core.catalog.*`. Kept in its own module so
- * sibling write-operation work (S9) merges without contention.
- */
-
 const IdSchema = z.string().min(1).max(512);
 const CatalogNameSchema = z.string().min(1).max(256);
 const PathTextSchema = z.string().max(4096);
@@ -59,8 +53,6 @@ export const CatalogPluginProviderTypeSchema = z.enum(
   CATALOG_PLUGIN_PROVIDER_TYPES,
 );
 
-// ---- Shareable / Portable Plugin Refs ----
-
 const ShareableBuiltinSourceSchema = z.strictObject({
   type: z.literal('builtin'),
   id: z.string().min(1).max(256),
@@ -81,19 +73,11 @@ const ShareableCodexBuiltinMarketplaceSourceSchema = z.strictObject({
   id: z.string().min(1).max(256),
 });
 
-/**
- * CAN-10044: the commit a portable plugin ref may name, a full lower-case
- * SHA. Only a GitHub marketplace's plugin can carry one; on any other ref it
- * is refused, never dropped. Each schema that reads a pin builds its `plugin`
- * and `claude_plugin` variants from these (the catalog's, the capability
- * setup's and a shared Agent's).
- */
 export const PortablePluginRevisionSchema = z
   .string()
   .regex(/^[0-9a-f]{40}$/)
   .optional();
 
-/** Whether a ref names a commit only on a GitHub marketplace (CAN-10044). */
 export function githubOnlyPluginRevision(ref: {
   readonly marketplace: { readonly type: string };
   readonly revision?: string;
@@ -149,11 +133,6 @@ export const CatalogPluginEnableRefSchema = z.discriminatedUnion('kind', [
     pluginName: CatalogNameSchema,
   }),
 ]);
-export type CatalogPluginEnableRef = z.output<
-  typeof CatalogPluginEnableRefSchema
->;
-
-// ---- Marketplaces Load / LoadCacheOnly ----
 
 const CatalogPluginMarketplaceRecordSchema = z
   .object({
@@ -190,10 +169,6 @@ export const CatalogPluginMarketplacesLoadParamsSchema = z.strictObject({
 
 export const CatalogPluginMarketplacesLoadResultSchema = z.strictObject({
   cache: CatalogPluginsCacheSchema,
-  /**
-   * True when the cache is absent or has never been refreshed, so the desktop
-   * host must perform a provider refresh in process.
-   */
   needsRefresh: z.boolean(),
 });
 export type CatalogPluginMarketplacesLoadResult = z.output<
@@ -213,13 +188,6 @@ export type CatalogPluginMarketplacesLoadCacheOnlyResult = z.output<
   typeof CatalogPluginMarketplacesLoadCacheOnlyResultSchema
 >;
 
-// ---- Read Component ----
-
-/**
- * Portable target identifying a registered plugin or marketplace root without
- * placing host-local filesystem paths in the protocol DTO. The daemon resolves
- * the target against its canonical cache and enforces trusted-root containment.
- */
 export const CatalogPluginComponentTargetSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('marketplace'),
@@ -264,8 +232,6 @@ export const CatalogPluginComponentReadResultSchema = z.strictObject({
 export type CatalogPluginComponentReadResult = z.output<
   typeof CatalogPluginComponentReadResultSchema
 >;
-
-// ---- Preview Manifest ----
 
 const CatalogPluginManifestPreviewMcpServerSchema = z.discriminatedUnion(
   'type',
@@ -315,10 +281,6 @@ export const CatalogPluginManifestPreviewParamsSchema = z.strictObject({
   marketplaceId: CatalogNameSchema,
   pluginName: CatalogNameSchema,
   retry: z.boolean().optional(),
-  /**
-   * CAN-10045: preview the plugin at this commit (40 lower-case hex), never
-   * at HEAD. A plugin hosted in its marketplace can't be read at a commit.
-   */
   revision: z
     .string()
     .regex(/^[0-9a-f]{40}$/)
@@ -344,10 +306,6 @@ export const CatalogPluginManifestPreviewResultSchema = z.discriminatedUnion(
         'rate_limited',
         'unavailable',
       ]),
-      /**
-       * True when the listing names an uncloned remote GitHub repository that
-       * requires an outbound preview fetch gated by the host's egress policy.
-       */
       remotePreviewRequired: z.literal(true).optional(),
     }),
   ],
@@ -355,8 +313,6 @@ export const CatalogPluginManifestPreviewResultSchema = z.discriminatedUnion(
 export type CatalogPluginManifestPreviewResult = z.output<
   typeof CatalogPluginManifestPreviewResultSchema
 >;
-
-// ---- Resolve Portable Refs ----
 
 export const CATALOG_PLUGIN_PORTABLE_REFS_MAX = 500;
 
@@ -407,8 +363,6 @@ export type CatalogPluginPortableRefsResolveResult = z.output<
   typeof CatalogPluginPortableRefsResolveResultSchema
 >;
 
-// ---- Resolve Portable Enable Ref ----
-
 export const CatalogPluginPortableEnableRefResolveParamsSchema = z.strictObject(
   {
     enableRef: CatalogPluginEnableRefSchema,
@@ -428,8 +382,6 @@ export const CatalogPluginPortableEnableRefResolveResultSchema = z.strictObject(
 export type CatalogPluginPortableEnableRefResolveResult = z.output<
   typeof CatalogPluginPortableEnableRefResolveResultSchema
 >;
-
-// ---- Plugin Catalog List (`plugin-catalog:list`) ----
 
 export const CatalogPluginCatalogListParamsSchema = z.strictObject({
   projectId: IdSchema,
@@ -486,18 +438,11 @@ export const CatalogPluginCatalogListResultSchema = z.strictObject({
   skills: z.array(CatalogPluginCatalogSkillSchema),
   plugins: z.array(CatalogPluginCatalogPluginSchema),
   mcpServers: z.array(CatalogPluginCatalogMcpServerSchema),
-  /**
-   * Every device-local MCP server ID listed in `mcp-servers/index.json`,
-   * whether or not any config under it is enabled. Desktop callers use this to
-   * suppress duplicate hosted account rows when merging curated connectors.
-   */
   deviceMcpServerIds: z.array(z.string()).max(1_000),
 });
 export type CatalogPluginCatalogListResult = z.output<
   typeof CatalogPluginCatalogListResultSchema
 >;
-
-// ---- Recommended Plugins Inspect (`recommended-plugins:inspect`) ----
 
 export const CatalogPluginRecommendedInspectParamsSchema = z.strictObject({
   workspaceId: IdSchema,
@@ -545,26 +490,15 @@ export const CatalogPluginRecommendedInspectResultSchema = z.strictObject({
   worktreeId: IdSchema.optional(),
   repoId: IdSchema.optional(),
   scopeLabel: z.string(),
-  /**
-   * Portable configuration filename (e.g. `canopy.json` or
-   * `unstoppable-code.json`) without any host-local directory path. Trusted
-   * host adapters project the local path when needed.
-   */
   sourceFileName: z.string().min(1).max(256).optional(),
   items: z.array(CatalogRecommendedPluginItemSchema),
   promptItems: z.array(CatalogRecommendedPluginItemSchema),
   requirements: z.array(z.object({}).catchall(CanopyJsonValueSchema)),
-  /**
-   * True when the repository's `canopy.json` declares environment dependencies
-   * that require host-side readiness probing (e.g., connectors, models, MCP).
-   */
   hasEnvironmentDependencies: z.boolean().optional(),
 });
 export type CatalogPluginRecommendedInspectResult = z.output<
   typeof CatalogPluginRecommendedInspectResultSchema
 >;
-
-// ---- Operation Progress Stream (`plugins:operation-progress`) ----
 
 export const CatalogMarketplaceOperationProgressSchema = z.strictObject({
   operation: CatalogPluginOperationKindSchema,
@@ -583,9 +517,6 @@ export const CatalogPluginOperationProgressParamsSchema = z.strictObject({
   cursor: CanopyStreamCursorSchema.nullable().optional(),
   operation: CatalogPluginOperationKindSchema.optional(),
 });
-export type CatalogPluginOperationProgressParams = z.output<
-  typeof CatalogPluginOperationProgressParamsSchema
->;
 
 export const CatalogPluginOperationProgressOpenResultSchema = z.strictObject({
   subscriptionId: IdSchema,
@@ -595,11 +526,6 @@ export const CatalogPluginOperationProgressOpenResultSchema = z.strictObject({
 export const CatalogPluginOperationProgressItemSchema = z.strictObject({
   progress: CatalogMarketplaceOperationProgressSchema,
 });
-export type CatalogPluginOperationProgressItem = z.output<
-  typeof CatalogPluginOperationProgressItemSchema
->;
-
-// ---- Operation Error Codes & Registries ----
 
 export const CORE_CATALOG_PLUGIN_READ_CODES = {
   load: [
@@ -645,11 +571,6 @@ export const CatalogPluginOperationProgressEndSchema =
     error: CatalogPluginOperationProgressErrorSchema.nullable(),
   });
 
-/**
- * Plugin and marketplace read queries served by the core daemon (CAN-3166 S8).
- * Kept outside the composed registries so only hosts that wire them advertise
- * them.
- */
 export const CORE_CATALOG_PLUGIN_READ_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.catalog.plugin.marketplaces.load': defineCanopyQuery({
@@ -756,9 +677,6 @@ export const CORE_CATALOG_PLUGIN_READ_QUERY_DEFINITIONS =
     }),
   });
 
-/**
- * Marketplace operation-progress stream served by the core daemon (CAN-3166 S8).
- */
 export const CORE_CATALOG_PLUGIN_READ_STREAM_DEFINITIONS =
   defineCanopyStreamRegistry('core', {
     'core.catalog.plugin.operationProgress.events': defineCanopyStream({

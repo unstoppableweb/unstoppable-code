@@ -3,32 +3,42 @@ import { useShallow } from 'zustand/shallow';
 import {
   LinkTargetChip,
   type LinkTargetChipAction,
+  type LinkTargetChipChoice,
 } from '@canopy/ui-shared/components';
 import { useHomeComposerStore } from '@/stores/homeComposerStore';
 import { cancelHomeLinkSubmission } from './homeSend';
 import {
   currentHomeLinkResolveContext,
   createHomeLinkResolveDeps,
+  homeProjectSwitchBlocker,
 } from './homeLinkTargetHost';
 import {
   currentHomeLinkFingerprint,
   syncHomeLinkTarget,
 } from './homeLinkTargetSync';
 import { switchContextForWorkspace } from '@/lib/contextScope';
+import { isProjectIssueTrackerUndecided } from '@/lib/projectIssueTracker';
 import {
   describeHomeLinkPlan,
   selectHomeLink,
   resolveHomeLink,
   type HomeLinkAction,
+  type HomeLinkPlan,
 } from './homeLinkTarget';
+import { openGitHubSettings } from '@/lib/navigation/settings-destinations';
 import {
-  openGitHubSettings,
-  openLinearSettings,
-} from '@/lib/navigation/settings-destinations';
+  connectIssueTrackerLabel,
+  openIssueTrackerSettings,
+} from '@/lib/issueTrackers';
+import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import {
+  homeLinkChoicesFor,
+  type HomeLinkProjectDecision,
+} from './homeLinkChoices';
 import { useGitHubConnectOfferStore } from '@/stores/githubConnectOfferStore';
 
 interface HomeLinkTargetChipProps {
-  /** Opens the Home project picker for a project choice. */
   onChooseProject: () => void;
 }
 
@@ -39,8 +49,8 @@ function actionLabel(action: HomeLinkAction): string {
     case 'connect-github':
     case 'sign-in-github':
       return 'Connect GitHub';
-    case 'connect-linear':
-      return 'Connect Linear';
+    case 'connect-issue-tracker':
+      return connectIssueTrackerLabel(action.providerId);
     case 'choose-project':
       return 'Choose project';
     case 'add-new-project':
@@ -62,17 +72,25 @@ function actionId(action: HomeLinkAction): string {
       return `choose-reference-${action.key}`;
     case 'switch-context':
       return `switch-context-${action.workspaceId}`;
+    case 'connect-issue-tracker':
+      return `connect-${action.providerId}`;
     default:
       return action.kind;
   }
 }
 
-/** Desktop host for the shared link destination chip (CAN-3606). */
 export function HomeLinkTarget({
   onChooseProject,
 }: HomeLinkTargetChipProps): JSX.Element | null {
-  const { linkTarget, mode } = useHomeComposerStore(
-    useShallow((s) => ({ linkTarget: s.linkTarget, mode: s.mode })),
+  const { linkTarget, linkChoices, mode } = useHomeComposerStore(
+    useShallow((s) => ({
+      linkTarget: s.linkTarget,
+      linkChoices: s.linkChoices,
+      mode: s.mode,
+    })),
+  );
+  const canChangeStartPoint = useFeatureFlagsStore((s) =>
+    s.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopIssueTrackerJira.key),
   );
   if (
     mode !== 'chat' ||
@@ -89,7 +107,6 @@ export function HomeLinkTarget({
         store.retryLinkTarget();
         return;
       case 'sign-in-github':
-        // After connecting, the connection change re-resolves the link.
         if (
           useGitHubConnectOfferStore.getState().requestOffer({
             kind: 'home-link-add-project',
@@ -102,8 +119,8 @@ export function HomeLinkTarget({
       case 'connect-github':
         openGitHubSettings();
         return;
-      case 'connect-linear':
-        openLinearSettings();
+      case 'connect-issue-tracker':
+        openIssueTrackerSettings(action.providerId);
         return;
       case 'choose-project':
         onChooseProject();
@@ -118,6 +135,13 @@ export function HomeLinkTarget({
           store.chosenLinkKey,
         );
         const context = currentHomeLinkResolveContext(action.workspaceId, true);
+        const decision: HomeLinkProjectDecision = {
+          kind: 'use-project',
+          projectId: action.workspaceId,
+          ...(action.kind === 'use-project' && action.leavesLinks
+            ? { leavesLinks: true }
+            : {}),
+        };
         const project = [
           ...context.projects,
           ...context.otherScopeProjects,
@@ -126,44 +150,55 @@ export function HomeLinkTarget({
           store.retryLinkTarget();
           return;
         }
+        const isElsewhere = context.otherScopeProjects.includes(project);
         const resolution = await resolveHomeLink(
           selection,
-          { ...context, projects: [project], otherScopeProjects: [] },
+          {
+            ...context,
+            ...(isElsewhere
+              ? { projects: [project], otherScopeProjects: [] }
+              : {}),
+            choices: {
+              ...homeLinkChoicesFor(context.choices, linkTarget.key),
+              project: decision,
+            },
+          },
           createHomeLinkResolveDeps(),
         );
         if (
           currentHomeLinkFingerprint(linkTarget.key) !== linkTarget.fingerprint
         )
           return;
-        if (
-          resolution.status !== 'ready' ||
-          resolution.plan.kind !== 'existing-project'
-        ) {
+        const isTrackerUnchecked =
+          selection.kind === 'single' &&
+          selection.bareIdentifier &&
+          isProjectIssueTrackerUndecided(project.id);
+        const isDestination =
+          resolution.status === 'ready'
+            ? resolution.plan.kind === 'existing-project'
+            : resolution.status === 'blocked' &&
+              (isTrackerUnchecked ||
+                resolution.actions.some(
+                  ({ kind }) => kind === 'choose-attachment',
+                ));
+        if (!isDestination) {
           if (resolution.status === 'blocked')
-            store.setLinkTarget({ ...linkTarget, ...resolution });
+            store.setLinkTarget({
+              ...linkTarget,
+              ...resolution,
+              actions: resolution.actions.filter(
+                ({ kind }) => !isElsewhere || kind !== 'add-new-project',
+              ),
+            });
           return;
         }
         const current = useHomeComposerStore.getState();
-        if (
-          current.workspaceId !== action.workspaceId &&
-          current.fileReferences.some(
-            (reference) =>
-              reference.kind === undefined ||
-              reference.kind === 'file' ||
-              reference.kind === 'folder' ||
-              reference.kind === 'prompt',
-          )
-        ) {
-          current.setSendError(
-            current.fileReferences.some(
-              (reference) => reference.kind === 'prompt',
-            )
-              ? 'Remove the saved prompt mentions before switching projects, or dismiss the link.'
-              : 'Remove the file mentions before switching projects, or dismiss the link.',
-          );
+        const blocker = homeProjectSwitchBlocker(action.workspaceId);
+        if (blocker !== null) {
+          current.setLinkSendError(`${blocker}, or dismiss the link.`);
           return;
         }
-        if (action.kind === 'switch-context') {
+        if (isElsewhere) {
           useHomeComposerStore.setState({ linkContextSwitchPending: true });
           try {
             if (!(await switchContextForWorkspace(action.workspaceId))) return;
@@ -177,8 +212,7 @@ export function HomeLinkTarget({
               latest.scheduledSendDraft !== current.scheduledSendDraft ||
               latest.dismissedLinkKeys !== current.dismissedLinkKeys ||
               latest.chosenLinkKey !== current.chosenLinkKey ||
-              latest.chosenLinkAttachmentKey !==
-                current.chosenLinkAttachmentKey ||
+              latest.linkChoices !== current.linkChoices ||
               latest.pluginSelections !== current.pluginSelections ||
               latest.executionHarness !== current.executionHarness
             )
@@ -190,23 +224,33 @@ export function HomeLinkTarget({
           } finally {
             useHomeComposerStore.setState({ linkContextSwitchPending: false });
           }
-        } else
+        } else if (current.workspaceId === action.workspaceId)
+          store.markWorkspaceSelectionExplicit();
+        else
           store.selectWorkspace(action.workspaceId, {
             explicit: true,
             preserveDraft: true,
           });
+        store.decideLinkProject(decision, linkTarget.key);
         syncHomeLinkTarget();
         return;
       }
       case 'add-new-project':
+        if (action.issueProjectId !== undefined)
+          store.decideLinkProject(
+            { kind: 'add-repository', projectId: action.issueProjectId },
+            linkTarget.key,
+          );
         store.markWorkspaceSelectionInherited();
         return;
       case 'choose-reference':
         store.chooseLinkReference(action.key);
         return;
       case 'choose-attachment':
-        if (linkTarget.status === 'blocked')
-          store.chooseLinkAttachment(action.key, linkTarget.key);
+        store.chooseLinkStartPoint(
+          { issueKey: action.issueKey, key: action.key },
+          linkTarget.key,
+        );
         return;
     }
   };
@@ -219,12 +263,46 @@ export function HomeLinkTarget({
     );
   };
 
+  const choiceOf = (plan: HomeLinkPlan): LinkTargetChipChoice | undefined => {
+    const { startPoints } = plan;
+    return canChangeStartPoint && startPoints && startPoints.options.length > 1
+      ? {
+          label: 'Change',
+          selectedKey: startPoints.selectedKey,
+          options: startPoints.options,
+          onChange: (key): void =>
+            useHomeComposerStore
+              .getState()
+              .chooseLinkStartPoint(
+                { issueKey: startPoints.issueKey, key },
+                linkTarget.key,
+              ),
+        }
+      : undefined;
+  };
+
+  const changedChoiceOf = (
+    plan: HomeLinkPlan,
+  ): LinkTargetChipChoice | undefined => {
+    const choice = choiceOf(plan);
+    const changed = homeLinkChoicesFor(
+      linkChoices,
+      linkTarget.key,
+    ).startPoints.find(
+      ({ issueKey }) => issueKey === plan.startPoints?.issueKey,
+    );
+    return choice && changed && changed.key !== choice.selectedKey
+      ? { ...choice, selectedKey: changed.key }
+      : undefined;
+  };
+
   if (linkTarget.status === 'resolving') {
     return (
       <LinkTargetChip
         data-testid="home-link-target"
         status="resolving"
         label="Checking link…"
+        choice={linkTarget.previousPlan && choiceOf(linkTarget.previousPlan)}
         onDismiss={dismiss}
       />
     );
@@ -247,6 +325,9 @@ export function HomeLinkTarget({
         status="blocked"
         label={linkTarget.message}
         actions={actions}
+        choice={
+          linkTarget.previousPlan && changedChoiceOf(linkTarget.previousPlan)
+        }
         onDismiss={dismiss}
       />
     );
@@ -279,6 +360,7 @@ export function HomeLinkTarget({
       status="ready"
       label={description.label}
       detail={description.detail}
+      choice={choiceOf(linkTarget.plan)}
       onDismiss={dismiss}
     />
   );

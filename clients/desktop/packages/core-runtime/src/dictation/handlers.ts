@@ -7,7 +7,7 @@ import type {
 import { CanopyOperationError } from '../runtime/errors';
 import type { CanopyHandlerContext } from '../runtime/types';
 import { isVoiceModelId } from '../voice/manifest';
-import { DEFAULT_SPEECH_MODEL } from './manifest';
+import { DEFAULT_SPEECH_MODEL, RETIRED_SPEECH_MODEL_IDS } from './manifest';
 import type { CoreDictationHost, SpeechModelManifestEntry } from './ports';
 import { createSpeechModelSlot } from './slot';
 
@@ -20,17 +20,16 @@ type DictationInstructionHandlers = Pick<
   | 'core.dictation.model.install'
   | 'core.dictation.model.install.cancel'
   | 'core.dictation.model.remove'
+  | 'core.dictation.model.retired.remove'
 >;
 
 export interface CoreDictationHandlers {
   queries: DictationQueryHandlers;
   instructions: DictationInstructionHandlers;
-  /** Settles when no install is running. For shutdown and tests. */
   idle(): Promise<void>;
 }
 
 export interface CoreDictationHandlerOptions {
-  /** The model this version installs; defaults to the manifest's. */
   readonly model?: SpeechModelManifestEntry;
 }
 
@@ -54,14 +53,6 @@ function unsupported(): CanopyOperationError {
   });
 }
 
-/**
- * `core.dictation.*` for one host (CAN-7231): the recognition model Linux
- * dictation and voice features share. Core owns which model this version
- * uses, when to download it, and which copies to remove: an older model is
- * removed only after its replacement verified. The host owns the files.
- * The store also holds the synthesis model `core.voice.*` manages, which
- * this never touches.
- */
 export function createCoreDictationHandlers(
   host: CoreDictationHost,
   options: CoreDictationHandlerOptions = {},
@@ -69,8 +60,6 @@ export function createCoreDictationHandlers(
   const slot = createSpeechModelSlot({
     host,
     model: options.model ?? DEFAULT_SPEECH_MODEL,
-    // Everything in the store but the voices, so a removal still clears a
-    // leftover directory of any other name.
     owns: (id) => !isVoiceModelId(id),
     publicModel,
     unsupported,
@@ -85,10 +74,12 @@ export function createCoreDictationHandlers(
     },
     instructions: {
       'core.dictation.model.install': (params, context) =>
-        slot.install(params.trigger, context),
+        slot.install(params.trigger, context, params.proxies),
       'core.dictation.model.install.cancel': (_params, context) =>
         slot.cancel(context),
       'core.dictation.model.remove': (_params, context) => slot.remove(context),
+      'core.dictation.model.retired.remove': (_params, context) =>
+        slot.removeRetired(RETIRED_SPEECH_MODEL_IDS, context),
     },
     idle: () => slot.idle(),
   };

@@ -30,20 +30,6 @@ const FELL_BACK_MESSAGE =
 const SWITCH_BACK_FAILED_MESSAGE =
   "This is still on because saved window state couldn't be moved back. Turn it off to try again.";
 
-/**
- * Settings › Labs › Keep app code ready, a row in the Experiments box.
- *
- * The switch persists `PreferencesData.rendererCodeCacheSchemeEnabled`.
- * The change applies at the next launch: main then moves the app's saved
- * window state to the new way of loading before any window opens. When the
- * saved value differs from what this launch runs with, the row offers the
- * app's existing restart. If a launch could not open its windows this way,
- * main turns the setting back off and the row says so. If a launch could not
- * move the saved state back after the setting was turned off, main turns it
- * back on (it stays on until the user turns it off again) and the row says
- * that instead. The save is optimistic and rolls back to the last persisted
- * value if it fails.
- */
 export function RendererCodeCacheRow(): JSX.Element {
   const [enabled, setEnabled] = useState(false);
   const [active, setActive] = useState(false);

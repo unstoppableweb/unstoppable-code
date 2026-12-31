@@ -16,16 +16,9 @@ import {
   primaryChatProtectedMessage,
 } from '@canopy/core-runtime/node/chat/host/messaging/primary-chat-protected-error';
 
-/**
- * A Bot's current Primary chat (BOTS-04, owner decision D15): one tab in the
- * Bot-level chat scope `(projectId, scopeId)`, shown by every Work Entry of
- * the Bot. The Bot record is the authority; the tab's `role: 'primary'` is
- * its mirror.
- */
 export interface BotPrimary {
   readonly botId: BotId;
   readonly projectId: string;
-  /** Always {@link BOT_PRIMARY_SCOPE_ID}: the scope is never a Work Entry. */
   readonly scopeId: typeof BOT_PRIMARY_SCOPE_ID;
   readonly chatId: string;
   readonly revision: number;
@@ -45,19 +38,10 @@ export function isPrimaryChatProtectedError(
   return error instanceof PrimaryChatProtectedError;
 }
 
-/** Whether `chatId` is the host-resolved alias, not a concrete chat ID. */
 export function isBotPrimaryAlias(chatId: string | undefined): boolean {
   return chatId === BOT_PRIMARY_CHAT_ALIAS;
 }
 
-/**
- * The Bot's current Primary from the loaded registry snapshot, or `null` when
- * the Bot has none: an unknown or deleted Bot, a Bot whose Primary is not
- * named yet (a custom Bot not yet repaired, the Orchestrator before its
- * startup provisioning), or any Bot, the Orchestrator included, while the
- * Bots experiment is off (BOTS-20 slice 3). Synchronous: callers on an async
- * path await `ensureBotRegistryLoaded()` first.
- */
 export function readBotPrimary(botId: string): BotPrimary | null {
   if (!isBotId(botId) || !isBotsExperimentEnabled()) return null;
   const record = getBotRegistryStore()
@@ -78,7 +62,6 @@ export function readBotPrimary(botId: string): BotPrimary | null {
   };
 }
 
-/** Whether a concrete bot address names the Bot's current Primary chat. */
 export function isCurrentBotPrimary(
   botId: string,
   taskId: string,
@@ -110,13 +93,6 @@ export type BotPrimaryAddressResolution =
     }
   | { readonly kind: 'no_primary' };
 
-/**
- * Resolve the alias in a bot chat address on every call. `{ chatId: 'primary' }`
- * with any `taskId` resolves to the current Primary at `taskId: 'home'`; a
- * concrete address that names the current Primary is reported as `primary`
- * too; any other concrete address is returned unchanged. Task membership of
- * a non-`home` `taskId` is the caller's check, as for any address.
- */
 export function resolveBotPrimaryAddress(address: {
   readonly botId: string;
   readonly taskId: string;
@@ -154,15 +130,6 @@ export function resolveBotPrimaryAddress(address: {
 
 export { NO_PRIMARY_CHAT_MESSAGE } from '@canopy/core-runtime/node/chat/host/messaging/messages';
 
-/**
- * Protection predicate, NOT gated by the Bots experiment: whether the loaded
- * registry names `(projectId, worktreeId, tabId)` as a live Bot's
- * Primary chat. The chat state service refuses destructive operations when
- * this is true OR the tab carries `role: 'primary'`, so a Primary is
- * protected before its role mirror is written and while the experiment is
- * off (its data is kept, as for every Bot record). A registry that has not
- * loaded yet answers false; the tab role still protects.
- */
 export function isRegistryPrimaryChat(
   projectId: string,
   worktreeId: string,
@@ -182,7 +149,6 @@ export function isRegistryPrimaryChat(
   } catch {
     return false;
   }
-  // Every Bot, the default Bot's Primary included (BOTS-20).
   return records.some(
     (record) =>
       record.botId === botId &&
@@ -212,14 +178,6 @@ export function isTombstonedBotPrimaryScope(
   }
 }
 
-/**
- * The one rule for a bot address's `taskId: 'home'` (owner decision on
- * canopy#22, 2026-11-17): `home` is a reserved task ID that names the Bot's
- * Primary scope, checked before Tasks. It is accepted only for a Bot that has
- * a Primary (gated; the Orchestrator's too since BOTS-20 slice 3);
- * `bots.list_tasks` never lists it; every other unknown task ID stays
- * `not_found`. Change the rule here only.
- */
 export function isBotPrimaryScopeTask(botId: string, taskId: string): boolean {
   return taskId === BOT_PRIMARY_SCOPE_ID && readBotPrimary(botId) !== null;
 }

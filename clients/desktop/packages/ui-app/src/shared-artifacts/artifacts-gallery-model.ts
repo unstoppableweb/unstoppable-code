@@ -1,33 +1,21 @@
-import type { SharedArtifact } from '@canopy/protocol/canopy-core';
-import type { SharedArtifactKind } from '@canopy/protocol/shared-artifacts';
+import type { AnySharedArtifact } from '@canopy/protocol/canopy-core';
+import type { SharedArtifactAnyKind } from '@canopy/protocol/shared-artifacts';
 import { SHARED_ARTIFACT_COPY } from './shared-artifact-copy';
 import { isSharedArtifactEffectivelyPublic } from './shared-artifact-view-model';
-
-/**
- * Pure derivations for the Artifacts gallery (CAN-8227). The server decides
- * access and permissions; nothing here re-derives policy.
- */
 
 export type ArtifactsGalleryTab = 'all' | 'yours' | 'sharedWithYou';
 export type ArtifactsGalleryLayout = 'grid' | 'list';
 
-/** One artifact in the gallery, and which list it came from. */
 export interface ArtifactsGalleryItem {
-  readonly artifact: SharedArtifact;
-  /** From the "mine" list: the caller's own artifact. */
+  readonly artifact: AnySharedArtifact;
   readonly yours: boolean;
 }
 
-/**
- * Who can open an artifact, as its Share icon shows it: a lock while it is
- * shared with nobody, people for a team, a building for the organization and
- * a globe while its public link is live.
- */
 export type ArtifactAudience = 'notShared' | 'team' | 'organization' | 'public';
 
 export function artifactAudience(
   artifact: Pick<
-    SharedArtifact,
+    AnySharedArtifact,
     'shareScope' | 'public' | 'publicSharingAllowed' | 'takedown'
   >,
 ): ArtifactAudience {
@@ -37,21 +25,17 @@ export function artifactAudience(
   return 'notShared';
 }
 
-/** Kept current by an automation's scheduled republish (CAN-8019). */
 export function isArtifactUpdatedAutomatically(
-  artifact: Pick<SharedArtifact, 'latestRevision'>,
+  artifact: AnySharedArtifact,
 ): boolean {
-  return artifact.latestRevision.republish !== undefined;
+  return (
+    artifact.kind !== 'live' && artifact.latestRevision.republish !== undefined
+  );
 }
 
-/**
- * Both lists as one, newest first, in the server's own order (last change,
- * then id, both descending). An artifact in both keeps its "mine" row, since
- * that is the one with the owner's counts and actions.
- */
 export function mergeArtifactLists(
-  mine: readonly SharedArtifact[],
-  sharedWithMe: readonly SharedArtifact[],
+  mine: readonly AnySharedArtifact[],
+  sharedWithMe: readonly AnySharedArtifact[],
 ): readonly ArtifactsGalleryItem[] {
   const seen = new Set<string>();
   const items: ArtifactsGalleryItem[] = [];
@@ -70,10 +54,9 @@ export function mergeArtifactLists(
   );
 }
 
-/** Negative when `left` comes first in a list: newer, then the greater id. */
 function compareListOrder(
-  left: Pick<SharedArtifact, 'id' | 'updatedAt'>,
-  right: Pick<SharedArtifact, 'id' | 'updatedAt'>,
+  left: Pick<AnySharedArtifact, 'id' | 'updatedAt'>,
+  right: Pick<AnySharedArtifact, 'id' | 'updatedAt'>,
 ): number {
   const byTime = timeOf(right.updatedAt) - timeOf(left.updatedAt);
   if (byTime !== 0) return byTime;
@@ -81,22 +64,11 @@ function compareListOrder(
   return left.id < right.id ? 1 : -1;
 }
 
-/** One list's loaded page state, as the gallery's order needs it. */
 export interface ArtifactsGalleryLoadedList {
-  /** Every artifact loaded so far, in the server's order. */
-  readonly artifacts: readonly SharedArtifact[];
-  /** More pages follow. */
+  readonly artifacts: readonly AnySharedArtifact[];
   readonly hasMore: boolean;
 }
 
-/**
- * The merged rows whose place can't change on Load more (CAN-8232). Each
- * list pages on its own, so an unloaded artifact of one list can be newer
- * than a loaded artifact of the other. A row shows only once it sorts ahead
- * of the last loaded artifact of every list in `lists` that has more pages;
- * the rest wait for the next page, so Load more only ever adds rows below
- * the ones already shown. A row changed from this page (newer) is shown.
- */
 export function settledArtifacts(
   items: readonly ArtifactsGalleryItem[],
   lists: readonly ArtifactsGalleryLoadedList[],
@@ -119,11 +91,9 @@ function timeOf(iso: string): number {
 export interface ArtifactsGalleryFilters {
   readonly tab: ArtifactsGalleryTab;
   readonly query: string;
-  /** Null shows every kind. */
-  readonly kind: SharedArtifactKind | null;
+  readonly kind: SharedArtifactAnyKind | null;
 }
 
-/** Whether a search or the kind filter is narrowing the current tab. */
 export function artifactsGalleryNarrowed(
   filters: Pick<ArtifactsGalleryFilters, 'query' | 'kind'>,
 ): boolean {
@@ -136,7 +106,6 @@ function inTab(item: ArtifactsGalleryItem, tab: ArtifactsGalleryTab): boolean {
   return true;
 }
 
-/** The rows of one tab, before any search or filter. */
 export function artifactsInTab(
   items: readonly ArtifactsGalleryItem[],
   tab: ArtifactsGalleryTab,
@@ -144,10 +113,6 @@ export function artifactsInTab(
   return items.filter((item) => inTab(item, tab));
 }
 
-/**
- * The rows a tab shows for a search and a kind. The search matches the
- * title and, on artifacts shared with you, the author's name, ignoring case.
- */
 export function filterArtifacts(
   items: readonly ArtifactsGalleryItem[],
   filters: ArtifactsGalleryFilters,
@@ -168,12 +133,8 @@ export function filterArtifacts(
   });
 }
 
-/**
- * Who made an artifact shared with you: the person who created it, else its
- * owner's name. Null when neither is known.
- */
 export function artifactAuthorName(
-  artifact: Pick<SharedArtifact, 'createdBy' | 'owner'>,
+  artifact: Pick<AnySharedArtifact, 'createdBy' | 'owner'>,
 ): string | null {
   for (const candidate of [artifact.createdBy.name, artifact.owner.name]) {
     const name = candidate?.trim();
@@ -182,9 +143,8 @@ export function artifactAuthorName(
   return null;
 }
 
-/** The owner's name for a team or organization audience, else null. */
 export function artifactAudienceName(
-  artifact: Pick<SharedArtifact, 'owner' | 'shareScope'>,
+  artifact: Pick<AnySharedArtifact, 'owner' | 'shareScope'>,
 ): string | null {
   if (artifact.shareScope === 'private') return null;
   const name = artifact.owner.name?.trim();
@@ -203,10 +163,6 @@ const RELATIVE_UNITS: readonly {
   { unit: 'minute', seconds: 60 },
 ];
 
-/**
- * How long ago `iso` was, in words ("5 minutes ago", "yesterday"). Under a
- * minute, and for an invalid or future time, it reads "just now".
- */
 export function formatArtifactRelativeTime(iso: string, now: number): string {
   const then = new Date(iso).getTime();
   const elapsed = Math.floor((now - then) / 1000);

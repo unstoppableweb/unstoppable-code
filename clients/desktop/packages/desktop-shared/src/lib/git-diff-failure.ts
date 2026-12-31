@@ -1,12 +1,3 @@
-/**
- * A failed `git diff` or untracked listing must reach callers as a failure,
- * never as an empty diff that reads as "no changes".
- *
- * The class carries only a closed reason and a validated exit code so callers
- * and telemetry can classify the failure without reading stderr, paths or
- * branch names. `message` keeps git's original text, like every other git
- * failure in these flows; the raw error is deliberately not kept as `cause`.
- */
 export type GitDiffFailureReason =
   | 'exit'
   | 'maxbuffer'
@@ -82,12 +73,6 @@ function classify(error: unknown): {
   return { reason: 'unknown', exitCode: null };
 }
 
-/**
- * The stdout captured before a `maxBuffer` overflow, or `null` for any other
- * failure (or an overflow that carries no stdout). For callers that only need
- * a bounded prefix of the output, where an overflow means "more than needed"
- * rather than a failed read. Exit, signal and spawn failures never qualify.
- */
 export function readMaxBufferPartialStdout(error: unknown): string | null {
   if (readCode(error) !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
     return null;
@@ -100,7 +85,6 @@ export function readMaxBufferPartialStdout(error: unknown): string | null {
     : null;
 }
 
-/** Convert any failure from a git diff read into the typed error. */
 export function toGitDiffUnavailableError(
   error: unknown,
 ): GitDiffUnavailableError {
@@ -115,7 +99,6 @@ export function toGitDiffUnavailableError(
   return new GitDiffUnavailableError(message, reason, exitCode);
 }
 
-/** Run a git diff read, rethrowing any failure as the typed error. */
 export async function rejectGitDiffFailure<T>(
   read: () => Promise<T>,
 ): Promise<T> {

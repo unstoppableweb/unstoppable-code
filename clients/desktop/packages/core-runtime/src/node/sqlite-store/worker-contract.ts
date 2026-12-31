@@ -1,6 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { basename } from 'node:path';
 import { types } from 'node:util';
+import { isPlatformOperatingSystem } from '../../platform/operating-system';
 import type { PlatformOperatingSystem } from '../../platform/platform-services';
 import type { CoverageOutcomes } from './coverage';
 import type { SqliteStoreWriteMode } from './definition';
@@ -12,9 +13,7 @@ import {
   type SqliteStoreErrorReason,
 } from './errors';
 import { isLosslessAbsolutePath } from './path-identity';
-import { isPlatformOperatingSystem } from './platform-gate';
 
-/** The host and its worker use the same monotonic deadline scale. */
 export function monotonicNow(): number {
   return performance.timeOrigin + performance.now();
 }
@@ -32,7 +31,6 @@ export function callTimeout(): SqliteStoreError {
 export interface SqliteStoreWorkerData {
   readonly writeModeKind?: SqliteStoreWriteMode['kind'];
   readonly storeId: string;
-  /** The worker refuses to start unless its store definition has this namespace. */
   readonly namespaceId: string;
   readonly dataRoot: string;
   readonly platform: PlatformOperatingSystem;
@@ -44,11 +42,9 @@ export interface SqliteStoreWorkerData {
 export interface SqliteStoreDatabaseRef {
   readonly key: string;
   readonly path: string;
-  /** The folded registration identity and the exact canonical path. */
   readonly identity: string;
   readonly exactIdentity: string;
   readonly shared: boolean;
-  /** The host admits exclusive creation for this registered key. */
   readonly claimFreshFile: boolean;
   readonly folderDatabaseNames: readonly string[];
 }
@@ -95,7 +91,6 @@ export type SqliteStoreReopenAnswer =
       readonly error: PortableSqliteStoreError;
     };
 
-/** An accepted identity grant stays held until worker exit, even if open fails. */
 export type SqliteStoreWorkerControl =
   | {
       readonly type: 'identity_grant' | 'image_grant' | 'retire';
@@ -328,7 +323,6 @@ function isDatabaseRef(value: unknown): value is SqliteStoreDatabaseRef {
   );
 }
 
-// setTimeout runs a longer delay at once, so a deadline must fit one timer.
 const MAX_TIMER_MS = 2_147_483_647;
 
 function isDeadline(value: unknown): boolean {

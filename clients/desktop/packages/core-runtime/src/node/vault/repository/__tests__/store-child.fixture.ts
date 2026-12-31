@@ -1,6 +1,3 @@
-// Run by the store tests in a separate process: opens the vault store in the
-// folder it is given and prints the open result. With `commit-large`, it then
-// commits a 1 MB revision, for a parent that capped this process's file size.
 import { openVaultStore } from '../store';
 import {
   putIntent,
@@ -12,7 +9,6 @@ import {
 const [folder, mode] = process.argv.slice(2);
 if (!folder) throw new Error('usage: <vault folder> [commit-large]');
 
-// A write past the file-size cap must fail with EFBIG, not kill the process.
 process.on('SIGXFSZ', () => undefined);
 
 async function main(): Promise<void> {

@@ -23,6 +23,7 @@ import { isPersistedChatMessage } from '@canopy/core-runtime/node/chat/storage/p
 import {
   CORE_CHAT_TERMINAL_TRANSCRIPT_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_TERMINAL_TRANSCRIPT_MAX_ROOTS,
+  CORE_CHAT_TERMINAL_TRANSCRIPT_TURN_WINDOW_REVISION,
   type CoreChatTerminalTranscriptImportParams,
   type CoreChatTerminalTranscriptImportResult,
   type CoreChatTerminalTranscriptMessage,
@@ -30,7 +31,6 @@ import {
 import { stableStringify } from '@canopy/protocol/plans';
 import type { DaemonChatFileRoots } from './chat-host-file-roots';
 
-/** The extra mutations a compatibility replacement commits with a tab. */
 type TabMutations = ReturnType<
   NonNullable<
     NonNullable<
@@ -39,60 +39,27 @@ type TabMutations = ReturnType<
   >
 >;
 
-/*
- * CAN-6995 (push 12 item 4c): `core.chat.terminalTranscript.import`. Electron
- * main's Claude Code terminal transcript sync parses the terminal's JSONL and
- * sends what it parsed; this module reads the chat in full from the daemon's
- * own repository (input delivery and attachment paths included), runs the
- * same pure steps as main's in-process sync (terminal-transcript-merge.ts)
- * and commits the chat with one compatibility write. Its result carries ids
- * and outcomes only, checked against its bounds before anything is written.
- */
-
 export const DAEMON_CHAT_TERMINAL_TRANSCRIPT_MODULE =
   'core.daemon.chat-terminal-transcript';
 
-/** The operations this module serves, part of the chat host's served list. */
 export const DAEMON_CHAT_TERMINAL_TRANSCRIPT_OPERATIONS: readonly string[] = [
   'core.chat.terminalTranscript.import',
 ];
 
 export interface DaemonChatTerminalTranscriptModuleOptions {
-  /** The composed chat repository, once the chat host starts. */
   readonly getRepository: () => ChatStateV2Repository | undefined;
-  /**
-   * The scope file roots, for the scope's attachments root. Without them a
-   * transcript attachment is refused typed (`attachmentsUnavailable`).
-   */
   readonly fileRoots?: DaemonChatFileRoots;
-  /**
-   * The chat host's scope deletion admission (chat-host.ts `admitScope`), so
-   * a service fence drains and excludes imports like every chat write.
-   */
   readonly admit?: (module: RuntimeModule) => RuntimeModule;
-  /** Test seam: the most root turns a result lists. */
   readonly maxResultRoots?: number;
-  /** Test seam: the clock that settles correlated agent inputs. */
   readonly now?: () => number;
 }
 
 type Scope = { readonly projectId: string; readonly worktreeId: string };
 
-/**
- * Pending imports and settled receipts share this limit. The protocol page
- * generator (scripts/generate-core-chat-terminal-transcript-specs.mjs)
- * hard-codes 512 too: change both together.
- */
 const MAX_REMEMBERED_KEYS = 512;
 
-/**
- * Attempts at one import when this chat's delivery ledger or messages move
- * between its read and its commit. Each attempt re-reads, so a retry never replays the
- * snapshot that went stale.
- */
 const MAX_IMPORT_ATTEMPTS = 3;
 
-/** The chat state moved between an import's read and its commit. */
 class StaleTranscriptSnapshotError extends CanopyOperationError {
   constructor() {
     super({
@@ -103,7 +70,6 @@ class StaleTranscriptSnapshotError extends CanopyOperationError {
   }
 }
 
-/** A key's params and its first outcome, replayed to a repeat of it. */
 interface KeyBinding {
   readonly fingerprint: string;
   readonly outcome: Promise<CoreChatTerminalTranscriptImportResult>;
@@ -142,7 +108,6 @@ function precondition(
   });
 }
 
-/** An attachment named by file name, resolved under the scope's own root. */
 async function attachmentPathsOf(
   names: readonly string[],
   root: string | null,
@@ -172,7 +137,6 @@ async function attachmentPathsOf(
   return paths;
 }
 
-/** A parsed message as the chat stores it, with its attachments resolved. */
 function storedMessage(
   message: CoreChatTerminalTranscriptMessage,
   attachmentPaths: readonly string[],
@@ -199,7 +163,6 @@ function storedMessage(
   return candidate;
 }
 
-/** Electron main's compatibility write: the role is kept only when Primary. */
 function withStoredRole(
   next: PersistedChatTab,
   existing: PersistedChatTab,
@@ -211,11 +174,6 @@ function withStoredRole(
     : roleFree;
 }
 
-/**
- * One import, retried with the same key while another write to this chat
- * lands between its read and its commit. Only the last attempt's conflict is
- * surfaced.
- */
 async function importTranscript(
   options: DaemonChatTerminalTranscriptModuleOptions,
   params: CoreChatTerminalTranscriptImportParams,
@@ -237,8 +195,6 @@ async function importTranscriptOnce(
   options: DaemonChatTerminalTranscriptModuleOptions,
   params: CoreChatTerminalTranscriptImportParams,
 ): Promise<CoreChatTerminalTranscriptImportResult> {
-  // The idempotency key is the commit's mutation id, so after a restart a
-  // repeat of an applied import commits nothing twice.
   const mutationId = params._meta.idempotencyKey;
   const repository = options.getRepository();
   if (!repository)
@@ -285,6 +241,7 @@ async function importTranscriptOnce(
     ...(params.fallbackTurnTimer
       ? { fallbackTurnTimer: params.fallbackTurnTimer }
       : {}),
+    ...(params.turnWindow ? { turnWindow: params.turnWindow } : {}),
   });
   const importedMessages = imported.map(({ message }) => message);
   const settingsSync = terminalSettingsSync(tab, params.detected ?? {});
@@ -295,6 +252,7 @@ async function importTranscriptOnce(
           tab.messages,
           importedMessages,
           tab.turnDiffs,
+          params.turnWindow,
         )
       : undefined;
   const turnDiff: TurnDiffData | undefined = params.turnDiff;
@@ -303,7 +261,6 @@ async function importTranscriptOnce(
       ? { [turnDiffUserMessageId]: turnDiff }
       : undefined;
 
-  // Checked before anything is written: a result is never truncated.
   const roots = terminalRootTurns(
     importedMessages.reduce(appendUnique, tab?.messages ?? []),
   );
@@ -348,13 +305,8 @@ async function importTranscriptOnce(
     ),
     tab,
   );
-  // The compatibility replacement keeps the stored input delivery ledger, so
-  // the terminal pickup settlement computed above is written explicitly in
-  // the same commit, or the next sync would see the pickup unsettled.
   const settledLedger = next.inputDelivery;
   const snapshot = correlationFingerprint(tab);
-  // The replacement does not call back for a tab removed after the read, nor
-  // for a mutation id it already committed.
   let reachedTab = false;
   await repository.replaceCompatibilityTabs(
     scope,
@@ -370,14 +322,6 @@ async function importTranscriptOnce(
       mutationId,
       additionalTabMutations: (nextTab, current): TabMutations => {
         if (nextTab.id !== params.chatId) return [];
-        // This callback runs inside the serialized transaction. Reject the
-        // entire merge if this chat's correlation inputs (its delivery ledger
-        // and its transcript) moved since the read; importTranscript re-reads
-        // and retries. Writes to other chats in the worktree bump the scope
-        // revision but leave this chat alone, so they are not a conflict.
-        // The repository's own freshness path (incoming.revision) is not
-        // used: a stale changedTabIds replacement still commits there,
-        // keeping the stored ledger instead of refusing.
         const stored = current.tabsFile.tabs.find(
           (candidate) => candidate.id === params.chatId,
         );
@@ -395,23 +339,21 @@ async function importTranscriptOnce(
       },
     },
   );
-  // A repeat whose binding was evicted or lost in a restart stays applied.
   if (!reachedTab && !(await repository.hasMutation(scope, mutationId)))
     return { outcome: 'tabMissing', ...result };
   return { outcome: 'applied', ...result };
 }
 
-/**
- * What an import correlates against in one chat: its delivery ledger's epoch
- * and row revisions, and its transcript descriptor. The transaction's view
- * leaves every chat's transcript unloaded (reading `messages` there throws),
- * so the transcript is compared through the descriptor the scope index keeps
- * for each chat: its revision moves with every committed or active row.
- */
 function correlationFingerprint(tab: PersistedChatTab): string {
   const ledger = tab.inputDelivery;
   const transcript = tab.transcript;
   return JSON.stringify([
+    [
+      tab.title,
+      tab.customTitle ?? null,
+      tab.description ?? null,
+      tab.automaticTitleState ?? null,
+    ],
     ledger
       ? [ledger.epoch, ledger.rows.map((row) => [row.id, row.revision])]
       : null,
@@ -427,12 +369,9 @@ function correlationFingerprint(tab: PersistedChatTab): string {
   ]);
 }
 
-/** The `core.chat.terminalTranscript.*` module, for the desktop peer only. */
 export function createDaemonChatTerminalTranscriptModule(
   options: DaemonChatTerminalTranscriptModuleOptions,
 ): RuntimeModule {
-  // Pending keys are pinned. Only successful outcomes enter the LRU, in
-  // settlement order until a replay moves one to the back.
   const pending = new Map<string, KeyBinding>();
   const settled = new Map<string, KeyBinding>();
   const keyed = async (
@@ -496,6 +435,10 @@ export function createDaemonChatTerminalTranscriptModule(
         },
       },
       streams: {},
+    },
+    schemaRevisions: {
+      'core.chat.terminalTranscript.import':
+        CORE_CHAT_TERMINAL_TRANSCRIPT_TURN_WINDOW_REVISION,
     },
   });
   return options.admit ? options.admit(module) : module;

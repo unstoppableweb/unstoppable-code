@@ -40,37 +40,14 @@ import {
 } from './core-workspace-note-items-host';
 import type { WorkspaceItemsDispatcher } from './workspace-item-attachments-dispatch';
 
-/*
- * The `core.workspace.item.*` projection behind the note and prompt IPC
- * channels and Portal commands. Each call adds only the grant its operation
- * requires.
- *
- * A Cowork or Bot workspace's items are served in process: the channels keep
- * their responses byte for byte, as the desktop host records the unchanged
- * store result during the call and the projection returns it.
- *
- * A code workspace's items are the daemon's (CAN-9912), so the projection
- * builds each response from the canonical item: its ID's stored name, title
- * and times, its origin with the worktree's name from this desktop's
- * worktree list, and its local path, projected read-only from the data root.
- * A title is at most 512 characters and a time an RFC 3339 timestamp there.
- */
-
 const ID_LABEL: Record<CoreWorkspaceTextItemKind, string> = {
   note: 'noteId',
   prompt: 'promptId',
 };
 
-/*
- * The channels take no revision and never refused a concurrent write, so
- * their writes to one store run one at a time here, and a write that still
- * loses to another caller re-reads and tries again.
- */
 const WRITE_ATTEMPTS = 3;
 const serializedWrites = createWorkspaceItemStoreLocks();
 
-// The editor has no item ID after a failed create. Keep only a digest and
-// the original key so a manual retry can replay a partial write on the daemon.
 const interruptedCreates = new Map<string, string>();
 
 function writeQueue<Result>(
@@ -89,7 +66,6 @@ function hasCode(error: unknown, code: string): boolean {
   return operationError(error)?.payload.code === code;
 }
 
-/** Kinds whose canonical refusal still leaves a recorded legacy result. */
 function isRecoverable(error: unknown): boolean {
   const kind = operationError(error)?.payload.kind;
   return (
@@ -99,7 +75,17 @@ function isRecoverable(error: unknown): boolean {
   );
 }
 
-/** The host error carried by the in-process binding, as the channels threw it. */
+export function refusal(title: string, text: string): IpcAppErrorRejection {
+  return new IpcAppErrorRejection(
+    `Error: ${title} ${text}`,
+    createAppError('input.not_accepted', {
+      copy: { title, description: text },
+      detail: { message: 'input.not_accepted' },
+    }),
+    undefined,
+  );
+}
+
 function hostError(error: unknown): unknown {
   const runtimeCause = operationError(error)?.runtimeCause;
   return runtimeCause instanceof Error ? runtimeCause : error;
@@ -128,7 +114,6 @@ function writeCaller(caller: CanopyCallerDescriptor): CanopyCallerDescriptor {
   return { ...caller, grants: [CORE_WORKSPACE_ITEM_GRANTS.write] };
 }
 
-/** Whether the workspace's notes and prompts are a code workspace's, the daemon's store. */
 function isCodeTextScope(projectId: string): boolean {
   try {
     return (
@@ -142,7 +127,6 @@ function isCodeTextScope(projectId: string): boolean {
   }
 }
 
-/** What a code workspace's responses need beyond the canonical item, read once per call. */
 interface CodeItemProjection {
   readonly folder: string;
   storedNames(): Promise<readonly string[]>;
@@ -162,7 +146,6 @@ function codeItemProjection(
   if (folder === null) throw new Error(`Invalid ${kind} scope`);
   return {
     folder,
-    // Only for an ID that carries a digest instead of its name.
     storedNames: once(async () => {
       try {
         return (await readdir(folder))
@@ -210,7 +193,6 @@ async function legacyOrigin(
   };
 }
 
-/** The channel item for a code workspace's canonical item, or null when its name is gone. */
 async function codeTextItem(
   item: CoreWorkspaceItem,
   projection: CodeItemProjection,
@@ -227,6 +209,7 @@ async function codeTextItem(
   const origin = await legacyOrigin(item.origin, projection);
   return {
     id: name,
+    revision: item.revision,
     title: item.title,
     absolutePath: join(projection.folder, `${name}.md`),
     createdAt: item.createdAt,
@@ -267,10 +250,6 @@ async function listCodeTextItems(
   return listed;
 }
 
-/**
- * `workspace-items:list-notes`/`list-prompts` and the Portal lists through
- * `core.workspace.item.list`. Notes and prompts belong to the workspace.
- */
 export async function listTextItemsForIpc(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
@@ -298,15 +277,10 @@ export async function listTextItemsForIpc(
   } catch (error) {
     if (!call.listed || !isRecoverable(error)) throw hostError(error);
   }
-  // The first page lists the whole store, so its record is the full list.
   if (!call.listed) throw new Error(`The ${kind} list was not captured.`);
   return call.listed;
 }
 
-/**
- * `workspace-items:read-note`/`read-prompt` and the Portal reads through
- * `core.workspace.item.get`.
- */
 export async function readTextItemForIpc(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
@@ -338,23 +312,21 @@ export async function readTextItemForIpc(
       ),
     );
   } catch (error) {
-    // A missing item answers `notFound`; the channels threw the store's error.
     if (call.readError) throw call.readError;
-    // A file removed between the store read and its revision read still
-    // returns what the store read, as the channels did.
     const recovered =
       isRecoverable(error) || hasCode(error, 'core.workspace.item.notFound');
     if (!call.read || !recovered) throw hostError(error);
+    call.read.meta.revision = undefined;
   }
   if (!call.read) throw new Error(`The ${kind} read was not captured.`);
   return call.read;
 }
 
-/** The current item, or null when it is missing or cannot be represented. */
 async function currentItem(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
   itemId: string,
+  mustBeRead: boolean,
 ): Promise<CoreWorkspaceItem | null> {
   try {
     return await dispatcher.query(
@@ -362,16 +334,13 @@ async function currentItem(
       { itemId },
       { caller: readCaller(caller) },
     );
-  } catch {
+  } catch (error) {
+    if (mustBeRead && !hasCode(error, 'core.workspace.item.notFound'))
+      throw error;
     return null;
   }
 }
 
-/**
- * A code workspace's current item, or null only when the daemon says it does
- * not exist. Any other failure propagates, so an edit that could not read the
- * item's revision is never saved as a new item (CAN-9912).
- */
 async function currentCodeItem(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
@@ -392,23 +361,35 @@ async function currentCodeItem(
 export interface TextItemSaveRequest {
   projectId: string;
   itemId?: string;
+  expectedRevision?: number;
   title: string;
   content: string;
   originWorktreeId?: string;
 }
 
-// The upsert params' `title` and `content` bounds.
+function assertStillOpened(
+  kind: CoreWorkspaceTextItemKind,
+  current: CoreWorkspaceItem | null,
+  request: TextItemSaveRequest,
+): void {
+  const { expectedRevision = current?.revision, title, content } = request;
+  if (!current || current.revision === expectedRevision) return;
+  if (current.content === content && current.title === title) return;
+  throw refusal(
+    `Couldn't save the ${kind} because it changed after you opened it.`,
+    `Copy your text, then open the ${kind} again.`,
+  );
+}
+
 const TITLE_MAX = 512;
 const CONTENT_MAX = 2_000_000;
 
-/** At most `max` UTF-16 units, never ending on half of a surrogate pair. */
 function clamp(text: string, max: number): string {
   if (text.length <= max) return text;
   const cut = text.slice(0, max);
   return /[\uD800-\uDBFF]$/.test(cut) ? cut.slice(0, -1) : cut;
 }
 
-/** A string `title`; an empty or missing one gets the legacy fallback name. */
 function canonicalTitle(
   title: unknown,
   itemId: string | undefined,
@@ -424,16 +405,6 @@ function canonicalContent(content: unknown): string {
   return typeof content === 'string' ? clamp(content, CONTENT_MAX) : '';
 }
 
-/**
- * `workspace-items:save-note`/`save-prompt` through
- * `core.workspace.item.upsert`. The item's current revision is read first;
- * an ID the store does not have is saved as a new item, as the channels
- * always did. The in-process writer receives the request exactly as sent, and
- * the canonical params only stand in for it within their bounds: an empty
- * title carries the writer's own fallback name (D3), and a title over 512
- * characters or content over 2,000,000 is clamped, while the writer still
- * stores what was sent.
- */
 export async function saveTextItemForIpc(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
@@ -448,7 +419,6 @@ export async function saveTextItemForIpc(
     validateId(request.originWorktreeId, 'originWorktreeId');
   if (isCodeTextScope(projectId))
     return saveCodeTextItem(dispatcher, caller, kind, request);
-  // Before the revision lookup, so a refused save reads nothing.
   admitTextItemWrite(projectId, kind);
   const title = canonicalTitle(request.title, requestedId, kind);
   const content = canonicalContent(request.content);
@@ -460,7 +430,9 @@ export async function saveTextItemForIpc(
             dispatcher,
             caller,
             workspaceTextItemId(kind, projectId, requestedId),
+            request.expectedRevision !== undefined,
           );
+    assertStillOpened(kind, current, request);
     const call: TextItemsCall = {
       legacySave: {
         kind,
@@ -503,8 +475,6 @@ export async function saveTextItemForIpc(
       try {
         return await saveOnce();
       } catch (error) {
-        // The item changed or was renamed after it was read: read it again,
-        // and save it as new if it is gone, as the channels always did.
         const lost =
           hasCode(error, 'core.workspace.item.revisionConflict') ||
           hasCode(error, 'core.workspace.item.notFound');
@@ -514,12 +484,6 @@ export async function saveTextItemForIpc(
   });
 }
 
-/**
- * A code workspace's save on the daemon's store (CAN-9912). The daemon stores
- * the canonical params: an empty title takes the name the channel's writer
- * gave it (the requested ID or the kind, hyphens as spaces). Only the title
- * can be clamped here, since the daemon writes the body it receives.
- */
 async function saveCodeTextItem(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
@@ -533,21 +497,9 @@ async function saveCodeTextItem(
       : clamp((requestedId ?? kind).replace(/-/g, ' '), TITLE_MAX);
   const content = typeof request.content === 'string' ? request.content : '';
   if (content.length > CONTENT_MAX) {
-    // Stable IPC may carry this fixed guidance. Never include draft data.
-    const copy = {
-      title:
-        kind === 'note'
-          ? "Couldn't save the note."
-          : "Couldn't save the prompt.",
-      description: `Shorten the content to ${CONTENT_MAX.toLocaleString('en-US')} characters or fewer.`,
-    };
-    throw new IpcAppErrorRejection(
-      `Error: ${copy.title} ${copy.description}`,
-      createAppError('input.not_accepted', {
-        copy,
-        detail: { message: 'input.not_accepted' },
-      }),
-      undefined,
+    throw refusal(
+      `Couldn't save the ${kind}.`,
+      `Shorten the content to ${CONTENT_MAX.toLocaleString('en-US')} characters or fewer.`,
     );
   }
   const projection = codeItemProjection(kind, projectId);
@@ -561,6 +513,7 @@ async function saveCodeTextItem(
               caller,
               workspaceTextItemId(kind, projectId, requestedId),
             );
+      assertStillOpened(kind, current, request);
       const draft =
         current === null
           ? createHash('sha256')
@@ -611,8 +564,6 @@ async function saveCodeTextItem(
             if (!oldest.done) interruptedCreates.delete(oldest.value);
           }
         }
-        // The item changed or was renamed after it was read: read it again,
-        // and save it as new if it is gone, as the channels always did.
         const lost =
           hasCode(error, 'core.workspace.item.revisionConflict') ||
           hasCode(error, 'core.workspace.item.notFound');
@@ -627,7 +578,6 @@ async function saveCodeTextItem(
   });
 }
 
-/** The revision of an item `get` cannot return, found by listing. */
 async function listedRevision(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
@@ -655,7 +605,6 @@ async function listedRevision(
   return null;
 }
 
-/** The item's current revision, or null when it does not exist. */
 async function revisionForDelete(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
@@ -672,7 +621,6 @@ async function revisionForDelete(
     return item.revision;
   } catch (error) {
     if (hasCode(error, 'core.workspace.item.notFound')) return null;
-    // Content too large for `get` still lists, with its revision.
     if (operationError(error)?.payload.kind !== 'resource_exhausted')
       throw hostError(error);
   }
@@ -683,25 +631,18 @@ async function revisionForDelete(
   }
 }
 
-/**
- * `workspace-items:delete-note`/`delete-prompt` through
- * `core.workspace.item.delete`. The channels take no revision and succeed for
- * a missing item, so the projection reads the revision, treats `notFound` as
- * success and reads again after a conflict. An item whose revision cannot be
- * read (an unreadable file) is not deleted; the read error is thrown.
- */
 export async function deleteTextItemForIpc(
   dispatcher: WorkspaceItemsDispatcher,
   caller: CanopyCallerDescriptor,
   kind: CoreWorkspaceTextItemKind,
   projectId: unknown,
   name: unknown,
+  assertCanRemove?: () => void,
+  shownRevision?: number,
 ): Promise<void> {
   validateId(projectId, 'projectId');
   assertWritableScope(projectId);
   validateId(name, ID_LABEL[kind]);
-  // Before the revision lookup, so a refused delete reads nothing, even for
-  // a missing item. A code workspace's store is admitted by the daemon.
   if (!isCodeTextScope(projectId)) admitTextItemWrite(projectId, kind);
   const itemId = workspaceTextItemId(kind, projectId, name);
   await writeQueue(kind, projectId, async () => {
@@ -714,6 +655,12 @@ export async function deleteTextItemForIpc(
         itemId,
       );
       if (expectedRevision === null) return;
+      if ((shownRevision ?? expectedRevision) !== expectedRevision)
+        throw refusal(
+          `Couldn't delete the ${kind} because it changed after the list was loaded.`,
+          `Open the ${kind} to check it, then delete it again.`,
+        );
+      assertCanRemove?.();
       try {
         await dispatcher.instruction(
           'core.workspace.item.delete',

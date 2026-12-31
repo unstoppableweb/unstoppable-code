@@ -14,24 +14,14 @@ import {
 } from './registry-store';
 import { emptyBotWorkRecord } from './work';
 
-/** The folder in the data root that holds one work file per Bot. */
 export const BOT_WORK_DIRECTORY_NAME = 'bot-work';
 
-/**
- * The path of a Bot's work file. Refuses a malformed Bot ID, so no caller
- * can name a file outside `bot-work/`.
- */
 export function botWorkFilePath(dataRoot: string, botId: string): string {
   if (!BotIdSchema.safeParse(botId).success)
     throw new Error('Malformed Bot ID for a work file.');
   return join(dataRoot, BOT_WORK_DIRECTORY_NAME, `${botId}.json`);
 }
 
-/**
- * The work file can't be read or written. An unreadable or newer-version
- * file is left untouched; it is never reset. `outcomeUnknown` is a write
- * whose rename may have landed.
- */
 export class BotWorkStoreError extends Error {
   constructor(readonly outcomeUnknown: boolean) {
     super('The Bot work record is unavailable');
@@ -43,7 +33,6 @@ export interface BotWorkStoreDependencies {
   readonly dataRoot: string;
   readonly now: () => Date;
   readonly log: (message: string, error?: unknown) => void;
-  /** Test seam for a write that fails before or after it lands. */
   readonly writeAtomically?: (
     filePath: string,
     contents: string,
@@ -51,12 +40,7 @@ export interface BotWorkStoreDependencies {
 }
 
 export interface BotWorkStore {
-  /** The Bot's record; a missing file reads as an empty one. */
   read(botId: BotId): Promise<BotWorkFile>;
-  /**
-   * Runs `transition` alone for this Bot under its file lock, on the record
-   * as it is on disk now, and writes the record it returns when it changed.
-   */
   update<T>(
     botId: BotId,
     transition: (
@@ -65,11 +49,10 @@ export interface BotWorkStore {
     ) => {
       readonly record: BotWorkFile;
       readonly result: T;
+      readonly confirmDurability?: boolean;
     },
   ): Promise<T>;
-  /** Deletes the Bot's record (the Bot was deleted). */
   remove(botId: BotId): Promise<void>;
-  /** Every Bot with a work file. */
   botIds(): Promise<BotId[]>;
 }
 
@@ -82,11 +65,6 @@ function errorCode(error: unknown): string | undefined {
     : undefined;
 }
 
-/**
- * One file per Bot, written atomically (temp file, then rename) by the core
- * daemon alone. Writes are serialized per Bot in this process and under a
- * file lock across processes.
- */
 export function createBotWorkStore(
   dependencies: BotWorkStoreDependencies,
 ): BotWorkStore {
@@ -102,9 +80,7 @@ export function createBotWorkStore(
   function log(message: string, error?: unknown): void {
     try {
       dependencies.log(message, error);
-    } catch {
-      // Logging never changes an outcome.
-    }
+    } catch {}
   }
 
   async function read(botId: BotId): Promise<BotWorkFile> {
@@ -146,6 +122,7 @@ export function createBotWorkStore(
     ) => {
       readonly record: BotWorkFile;
       readonly result: T;
+      readonly confirmDurability?: boolean;
     },
   ): Promise<T> {
     const path = botWorkFilePath(dependencies.dataRoot, botId);
@@ -153,7 +130,10 @@ export function createBotWorkStore(
       withBotRegistryFileLock(path, async () => {
         const current = await read(botId);
         const next = transition(current, dependencies.now());
-        if (JSON.stringify(next.record) !== JSON.stringify(current)) {
+        if (
+          next.confirmDurability ||
+          JSON.stringify(next.record) !== JSON.stringify(current)
+        ) {
           const checked = BotWorkFileSchema.safeParse(next.record);
           if (!checked.success) {
             log('Refused an invalid Bot work record write', checked.error);

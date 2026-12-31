@@ -15,16 +15,6 @@ const DISMISS_ERROR_MESSAGE =
   "Couldn't save a Don't show again choice. It stays hidden until you restart.";
 const SWITCH_ID = 'settings-suggestions-switch';
 
-/**
- * Personalization › Suggestions › "Show suggestions" (CAN-4343): the one
- * switch for every in-app suggestion, and a pause. It saves only
- * `PreferencesData.suggestions` through the shared suggestions store (turning
- * it off clears recorded tasks used for automation offers). It never writes
- * `skillSuggestionsEnabled`: that is the person's skill suggestion opt-out,
- * whose off deletes their request history, so a saved opt-out stays saved
- * and turning this switch on cannot resume scans of retained prompts. A kind
- * someone does not want is dismissed on the suggestion itself.
- */
 export function ShowSuggestionsRow(): JSX.Element {
   const status = useSuggestionsStore((state) => state.status);
   const enabled = useSuggestionsStore((state) => state.enabled);

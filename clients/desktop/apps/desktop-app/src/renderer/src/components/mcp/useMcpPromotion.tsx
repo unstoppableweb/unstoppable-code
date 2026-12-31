@@ -22,11 +22,6 @@ interface PromotionPrompt {
 }
 
 export interface McpPromotion {
-  /**
-   * Accepts moving a custom row to the cloud account. The confirmation opens
-   * once the signed-in account is known; a failure after this returned true
-   * appears in {@link error}. False while another promotion is in progress.
-   */
   readonly request: (row: McpServerIndexEntry) => boolean;
   readonly isPending: (rowId: string) => boolean;
   readonly dialogOpen: boolean;
@@ -34,17 +29,10 @@ export interface McpPromotion {
   readonly error: string | null;
   readonly errorFor: (rowId: string) => string | null;
   readonly clearError: () => void;
-  /** Closes the dialogs and drops every capture and completion in progress. */
   readonly invalidate: () => void;
-  /** The confirmation and token dialogs; render once. */
   readonly dialogs: JSX.Element;
 }
 
-/**
- * Moves a custom server to the cloud account under the account its credentials
- * were captured for: a sign-in change closes the dialogs, and nothing started
- * before it can reopen one or report into the new account's page.
- */
 export function useMcpPromotion(
   actions: AccountMcpActions,
   refresh: () => Promise<void>,
@@ -61,8 +49,6 @@ export function useMcpPromotion(
   );
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
-  // The row being promoted, from acceptance until the flow ends. It guards the
-  // whole sequence synchronously, ahead of the state above.
   const activeRowId = useRef<string | null>(null);
   const capturedAccountId = useRef<string | undefined>(undefined);
   const submitting = useRef(false);
@@ -85,16 +71,12 @@ export function useMcpPromotion(
     [],
   );
 
-  // The bridge fires this for every account operation, so only a real change
-  // of account closes a dialog.
   useEffect(
     (): (() => void) | undefined =>
       window.mcpServers?.onAuthChanged?.((): void => {
         const revision = ++identityRevision.current;
         if (activeRowId.current === null) return;
         const captured = capturedAccountId.current;
-        // An unresolved capture revalidates this signal before opening. The
-        // bridge also fires for unrelated operations under the same account.
         if (captured === undefined) return;
         const current = generation.current;
         void loadSignedInAccountId().then((accountId): void => {

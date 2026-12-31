@@ -50,32 +50,12 @@ function writeWorkEntryChat(workspaceDir, entryId, chatId, label, createdAt) {
   });
 }
 
-/**
- * Seed the deterministic sidebar state for the CAN-2363 Chats section:
- *
- * - one real single-repo code workspace whose worktree list is long enough to
- *   push everything after it below the fold of a compact viewport;
- * - one named Cowork workspace (stays a workspace row in the Projects list);
- * - the auto-created default Cowork workspace (`cowork-default`) with several
- *   Work Entries whose chats carry messages, so `lastMessageAt` is derived
- *   and the rows sort most-recent-first.
- *
- * The git repository and its worktrees are created locally; no network,
- * agent, or provider process is involved.
- *
- * @param {string} userDataDir test-scoped CANOPY_DATA_DIR
- * @param {object} [options]
- * @param {number} [options.worktreeCount] worktrees in the code workspace
- * @param {number} [options.chatEntryCount] Work Entries in `cowork-default`
- * @returns {{ worktreeIds: string[], chatEntryIds: string[] }}
- */
 export function seedChatsSectionFixture(
   userDataDir,
   { worktreeCount = 12, chatEntryCount = 10 } = {},
 ) {
   const workspacesRoot = path.join(userDataDir, 'workspaces');
 
-  // Code workspace: real repository plus `worktreeCount` linked worktrees.
   const repoPath = path.join(userDataDir, 'chats-section-repo');
   mkdirSync(repoPath, { recursive: true });
   git(repoPath, ['init', '--initial-branch=main']);
@@ -118,7 +98,6 @@ export function seedChatsSectionFixture(
     })),
   });
 
-  // Named Cowork workspace: a regular row in the Projects list.
   const namedCoworkDir = path.join(
     workspacesRoot,
     CHATS_SECTION_NAMED_COWORK_ID,
@@ -148,7 +127,6 @@ export function seedChatsSectionFixture(
     '2026-07-02T10:05:00.000Z',
   );
 
-  // Default Cowork workspace: the Chats section source.
   const defaultCoworkDir = path.join(
     workspacesRoot,
     CHATS_SECTION_DEFAULT_COWORK_ID,
@@ -162,13 +140,6 @@ export function seedChatsSectionFixture(
     },
     alwaysShow: true,
   });
-  // One hour apart from a fixed origin, via epoch arithmetic.
-  //
-  // These used to be built as `2026-07-03T${10 + index}:00:00.000Z`, which
-  // runs off the end of the clock: index 15 yields hour 25 and an Invalid
-  // Date. Entries past that point were silently dropped, so every fixture
-  // asking for a long chat list quietly got ~15 rows — a caller could request
-  // 200 and get the same sidebar as one requesting 60.
   const entryTimestamp = (index, minute) =>
     new Date(
       Date.UTC(2026, 6, 3, 10, minute, 0) + index * 60 * 60 * 1000,

@@ -21,7 +21,10 @@ import {
   cloneOrgBillingStates,
   normalizeOrgBillingStates,
 } from '@canopy/desktop-shared/lib/org-billing-state-parsing';
-import { isGuestAccount } from '@canopy/desktop-shared/lib/guest-account';
+import {
+  isGuestAccount,
+  messageOwnerOf,
+} from '@canopy/desktop-shared/lib/guest-account';
 import {
   isCanopyCloudSessionExpired,
   isCanopyCloudSessionProbeSuperseded,
@@ -64,22 +67,15 @@ const CLOUD_DISPLAY_NAME = `${BRAND.displayName} Cloud`;
 export { CANOPY_CLOUD_STORAGE_UNAVAILABLE_ERROR } from './canopy-cloud-credential-port';
 
 export interface CanopyCloudAccountEntry {
-  /** Recoverable handoff; private to main, never projected to clients. */
   organizationAccessLossState?: OrganizationAccessLossState;
   apiKey: string;
   authMode?: CanopyCloudAuthMode;
   credentialSource?: CanopyCloudCredentialSource;
   serverApiKeyId?: string;
   capabilities: string[];
-  /** @deprecated Read `memorySearchOrganizationExternalIds` (CAN-3457). */
   memorySearchOrganizationExternalId?: string;
-  /**
-   * Every org eligible for organization-memory search (lowercase UUIDs).
-   * Absent ⇒ none.
-   */
   memorySearchOrganizationExternalIds?: string[];
   account?: CanopyServerAccountInfo;
-  /** External ID for resource authorization; excluded from the switcher. */
   personalOrganizationId?: string;
   personalModelGateway?: CanopyAccountResponse['personalModelGateway'];
   personalModelGateways?: CanopyAccountResponse['personalModelGateways'];
@@ -91,19 +87,11 @@ export interface CanopyCloudAccountEntry {
   enforcedSettings?: CanopyOrgEnforcedSettings[];
   telemetryEnforcementUnavailable?: boolean;
   modelGatewayEnforcementUnavailable?: boolean;
-  /** Per-org billing state (CAN-2311). Absent ⇒ nothing known ⇒ nothing lapsed. */
   orgBillingStates?: CanopyOrgBillingState[];
   createdAt: string;
   updatedAt: string;
 }
 
-/**
- * Whether replacing `previous` with `next` crosses the decrypted-replica trust
- * boundary. A server account id is the stable identity; legacy entries without
- * one fall back to the credential so an ambiguous replacement fails closed.
- * A missing previous account also requires the transition so first sign-in
- * removes any orphaned replicas left by an interrupted older client.
- */
 export function hasCanopyCloudIdentityChanged(
   previous: CanopyCloudAccountEntry | null,
   next: CanopyCloudAccountEntry,
@@ -299,8 +287,6 @@ function normalizeStoredAccountEntry(
       : normalizeAuthMode(authMode);
   const normalizedEnforcement =
     normalizeOrgEnforcedSettingsWithStatus(enforcedSettings);
-  // An entry cached before CAN-3457 has only the single-org field; the
-  // normalizer reads it as a one-entry list.
   const normalizedMemoryOrganizations =
     normalizeMemorySearchOrganizationExternalIds(
       memorySearchOrganizationExternalIds,
@@ -401,22 +387,17 @@ function cloneStoredEntry(
 const credentialPort = createCanopyCloudCredentialPort(
   normalizeStoredAccountEntry,
 );
-// The cache instance is the generation. A credential read keeps the one it
-// started with, so its late set (including a missing file) can never replace
-// a newer sign-in, sign-out or recovery, even outside the account queue.
 let accountCache = new CloudAccountReadCache(cloneStoredEntry);
 const accountOperations = new CloudAccountOperationQueue();
-const accountPublisher = new CloudAccountPublisher(cloneStoredEntry);
+const accountPublisher = new CloudAccountPublisher<{
+  entry: CanopyCloudAccountEntry;
+  enrichedFrom?: string;
+}>((event) => ({ ...event, entry: cloneStoredEntry(event.entry) }));
 
-/** Last account snapshot already loaded by the main process; never performs IO. */
 export function peekCanopyCloudAccount(): CanopyCloudAccountEntry | null {
   return accountCache.peek();
 }
 
-/**
- * The cached account's id without cloning: `null` when signed out (or the
- * entry has no id), `undefined` when main holds no snapshot yet.
- */
 export function peekCanopyCloudAccountId(): string | null | undefined {
   const held = accountCache.peekHeld();
   if (held === undefined) return undefined;
@@ -441,28 +422,33 @@ function writeCache(
   accountCache = next;
 }
 
-function notifyAccountChange(entry: CanopyCloudAccountEntry | null): void {
-  accountPublisher.notify(entry);
+function notifyAccountChange(
+  entry: CanopyCloudAccountEntry | null,
+  enrichedFrom?: string,
+): void {
+  accountPublisher.notify(entry && { entry, enrichedFrom });
 }
 
 function notifyAccountChangeOrThrow(
   entry: CanopyCloudAccountEntry | null,
 ): void {
-  accountPublisher.notifyOrThrow(entry);
+  accountPublisher.notifyOrThrow(entry && { entry });
 }
 
 export function subscribeCanopyCloudAccountChanges(
-  listener: (entry: CanopyCloudAccountEntry | null) => void,
+  listener: (
+    entry: CanopyCloudAccountEntry | null,
+    enrichedFrom?: string,
+  ) => void,
+  options?: { includeOwnerTransition: boolean },
 ): () => void {
-  return accountPublisher.addChangeListener(listener);
+  return accountPublisher.addChangeListener((event) => {
+    if (options?.includeOwnerTransition && event?.enrichedFrom)
+      listener(event.entry, event.enrichedFrom);
+    else listener(event?.entry ?? null);
+  });
 }
 
-/**
- * Follows refreshes that confirm the stored account without changing it, which
- * do not notify account changes. Use it for work that should retry whenever
- * the server is reachable again (outbox flushes, targeting probes), not for
- * reacting to account state.
- */
 export function subscribeCanopyCloudAccountConfirmations(
   listener: () => void,
 ): () => void {
@@ -498,14 +484,28 @@ export type CanopyCloudAccountReadResult =
       secureStorageFailure?: SecureStorageFailure;
     };
 
+let failedAccountReads = 0;
+
+export function canopyCloudAccountReadFailures(): number {
+  return failedAccountReads;
+}
+
+const readPublisher = new CloudAccountPublisher(cloneStoredEntry);
+export function subscribeCanopyCloudAccountReads(
+  listener: (entry: CanopyCloudAccountEntry | null) => void,
+): () => void {
+  return readPublisher.addChangeListener(listener);
+}
+
 export async function readCanopyCloudAccountWithStatus(
   options: { cache?: boolean } = {},
 ): Promise<CanopyCloudAccountReadResult> {
-  const result = await credentialPort.read(
-    options.cache !== false ? accountCache : undefined,
-  );
+  const cache = options.cache !== false ? accountCache : undefined;
+  const result = await credentialPort.read(cache);
+  if (result.status !== 'ok') failedAccountReads += 1;
   switch (result.status) {
     case 'ok':
+      if (cache === accountCache) readPublisher.notify(result.record);
       return {
         status: 'ok',
         entry: cloneEntry(result.record),
@@ -528,27 +528,6 @@ export async function readCanopyCloudAccountWithStatus(
   }
 }
 
-/**
- * Whether THIS call's read failed rather than finding no account.
- *
- * {@link loadCanopyCloudAccount} collapses `unavailable` and `error` into
- * `null`, which every caller then reads as a confirmed sign-out. Billing lane
- * resolution must not treat a keychain lock or a decrypt blip as a CONFIRMED
- * dead credits lane, so it needs the distinction back.
- *
- * Deliberately NOT a "was the last read degraded?" process global. A dozen
- * unrelated main-process subsystems call `loadCanopyCloudAccount()` (org
- * billing, telemetry enforcement, portal sessions, feature-flag targeting, …),
- * so such a flag is rewritten by whichever of them ran most recently and
- * cannot be paired reliably with any particular value.
- *
- * A caller that needs the distinction must read this IMMEDIATELY after its own
- * `loadCanopyCloudAccount()` call and return it ALONGSIDE the value it derived,
- * so consumers receive both in one operation — see
- * `getAiCreditsRoutingContextWithStatus()`, which is the only such caller.
- * Exposing a second long-lived flag for consumers to read later would
- * reintroduce exactly the race this shape avoids.
- */
 let lastAccountReadDegraded = false;
 
 export function isCanopyCloudAccountReadDegraded(): boolean {
@@ -557,22 +536,10 @@ export function isCanopyCloudAccountReadDegraded(): boolean {
 
 export async function loadCanopyCloudAccount(): Promise<CanopyCloudAccountEntry | null> {
   const result = await readCanopyCloudAccountWithStatus();
-  // `ok` with no entry is a real sign-out and must CLEAR this, so a recovered
-  // read does not leave a consumer permanently at "unknown".
   lastAccountReadDegraded = result.status !== 'ok';
   return result.status === 'ok' ? result.entry : null;
 }
 
-/**
- * Status-preserving counterpart to {@link loadCanopyCloudAccount} for the
- * renderer bridge.
- *
- * {@link loadCanopyCloudAccount} collapses `unavailable` and `error` reads into
- * a `null` entry, which is then indistinguishable from a real sign-out. Renderer
- * surfaces that hold last-known-good account state need that distinction, so
- * this variant carries the read status through to
- * {@link CanopyCloudAccountPublicState.read}.
- */
 export async function loadCanopyCloudAccountPublicState(): Promise<CanopyCloudAccountPublicState> {
   const result = await readCanopyCloudAccountWithStatus();
   return result.status === 'ok'
@@ -594,10 +561,12 @@ async function persistCanopyCloudAccount(
     notify = true,
     confirm = true,
     replaceCredential = false,
+    refreshed,
   }: {
     notify?: boolean;
     confirm?: boolean;
     replaceCredential?: boolean;
+    refreshed?: CanopyCloudAccountEntry | null;
   } = {},
 ): Promise<CanopyCloudAccountEntry> {
   assertCanopyCloudStorageAvailable();
@@ -614,13 +583,23 @@ async function persistCanopyCloudAccount(
   if (!persisted) {
     throw new Error(`Invalid ${CLOUD_DISPLAY_NAME} account entry.`);
   }
-  if (notify) notifyAccountChange(persisted);
-  else if (confirm) notifyAccountConfirmation();
+  if (notify) {
+    const enrichedFrom =
+      refreshed &&
+      !refreshed.account &&
+      refreshed.serverApiKeyId &&
+      persisted.account?.id &&
+      refreshed.serverApiKeyId === persisted.serverApiKeyId &&
+      refreshed.apiKey === persisted.apiKey &&
+      refreshed.authMode === persisted.authMode &&
+      refreshed.credentialSource === persisted.credentialSource
+        ? messageOwnerOf(refreshed, true)
+        : undefined;
+    notifyAccountChange(persisted, enrichedFrom);
+  } else if (confirm) notifyAccountConfirmation();
   return persisted;
 }
 
-// Retain a failed revocation until it succeeds. A filesystem error must
-// neither wedge the queue forever nor let the next transition commit.
 let pendingRevocation: (() => Promise<void>) | undefined;
 
 async function revokePendingWrite(): Promise<void> {
@@ -647,7 +626,6 @@ async function loadCanopyCloudAccountForGuard(): Promise<CanopyCloudAccountEntry
   return result.entry;
 }
 
-/** Record only definitive results about the credential still stored now. */
 export async function applyCanopyCloudSessionProbeResult(
   expected: CanopyCloudAccountEntry,
   probe: CanopyCloudSessionProbe,
@@ -683,10 +661,6 @@ export async function saveCanopyCloudAccount(
   entry: CanopyCloudAccountEntry,
 ): Promise<CanopyCloudAccountEntry> {
   return withAccountSaveLock(async () => {
-    // Guest minting performs network I/O before it reaches this queue. A real
-    // sign-in can therefore finish while the mint request is still pending.
-    // Re-check inside the serialized persistence boundary so that delayed
-    // guest responses can never downgrade a newer real credential.
     const currentAccount = await loadCanopyCloudAccountForGuard();
     if (isGuestAccount(entry)) {
       if (currentAccount && !isGuestAccount(currentAccount)) {
@@ -696,8 +670,6 @@ export async function saveCanopyCloudAccount(
     return persistCanopyCloudAccount(
       {
         ...entry,
-        // OAuth renews credentials without ending this account's recovery.
-        // Only the authoritative refresh hook initiates loss processing.
         ...(currentAccount
           ? {
               organizationAccessLossState: prepareOrganizationAccessLossState(
@@ -714,12 +686,6 @@ export async function saveCanopyCloudAccount(
   });
 }
 
-/**
- * Whether two entries differ in anything other than their save time. The
- * comparison is conservative: a normalizer that keeps a source key order, or
- * an entry that fails normalization, reads as a difference, which only costs
- * an extra notification.
- */
 function differsBeyondUpdatedAt(
   entry: CanopyCloudAccountEntry,
   previous: CanopyCloudAccountEntry | null,
@@ -737,17 +703,6 @@ function differsBeyondUpdatedAt(
   return next === null || next !== comparable(previous);
 }
 
-/**
- * Persist a refreshed snapshot only while the account that initiated its
- * network request is still current. The optional transition runs inside the
- * account-operation queue, so authorization cleanup and persistence are one
- * serialized boundary relative to disconnects and account replacement.
- *
- * A refresh that only moves `updatedAt` is still saved but notifies
- * confirmation subscribers instead of account-change subscribers: routine
- * re-probes (window focus, the periodic timer) would otherwise re-run every
- * account-change reaction.
- */
 export async function saveCanopyCloudAccountIfUnchanged(
   entry: CanopyCloudAccountEntry,
   expectedAccount: CanopyCloudAccountEntry,
@@ -776,17 +731,14 @@ export async function saveCanopyCloudAccountIfUnchanged(
     const notify = differsBeyondUpdatedAt(entry, currentAccount);
     return {
       status: 'saved',
-      entry: await persistCanopyCloudAccount(entry, { notify }),
+      entry: await persistCanopyCloudAccount(entry, {
+        notify,
+        refreshed: currentAccount,
+      }),
     };
   });
 }
 
-/**
- * Persist a manual credential only if it cannot overwrite a guest identity.
- * All persistence operations share the same bounded queue. If the guest save
- * reaches it first, this guard preserves that identity; if the manual save
- * reaches it first, the guest-save guard above prevents a later downgrade.
- */
 export async function saveManualCanopyCloudAccount(
   entry: CanopyCloudAccountEntry,
   expectedPreviousAccount: CanopyCloudAccountEntry | null,
@@ -823,11 +775,6 @@ export async function saveManualCanopyCloudAccount(
   });
 }
 
-/**
- * Holds the account transition fence across a queued ownership mutation or its
- * recovery effects. Refresh, disconnect and credential replacement cannot race
- * the check. No account lock is acquired by the workspace writer.
- */
 export async function withOrganizationAccessLoss<T>(
   record: OrganizationAccessLossRecord,
   operation: (context: {
@@ -870,22 +817,12 @@ export async function withOrganizationAccessLoss<T>(
           { ...entry, organizationAccessLossState: nextState },
           { notify: false, confirm: false },
         );
-        // A callback may checkpoint both its captured binding and completion.
         held.workspaces = workspaces;
       },
     });
   });
 }
 
-/**
- * Runs `operation` holding the account transition fence, while `accepts`
- * the signed-in account and its credential as read under that fence:
- * sign-out, refresh and credential replacement wait for it, so nothing it
- * writes outlives the credential it was authorized by (CAN-8460 Use here).
- * Resolves undefined, running nothing, when none is signed in or `accepts`
- * refuses. Like {@link withOrganizationAccessLoss}, it is for workspace
- * writers, which never take the account lock.
- */
 export async function withSignedInCanopyCloudAccount<T>(
   accepts: (signedIn: {
     readonly accountId: string;
@@ -906,13 +843,6 @@ export async function withSignedInCanopyCloudAccount<T>(
   });
 }
 
-/**
- * Runs `operation` holding the account transition fence, signed in or not:
- * sign-in, sign-out, refresh and credential replacement wait for it. The
- * operation reads the account itself (it never takes the account lock), so
- * what it checks there still holds when it writes (CAN-9527: a shared Bot's
- * writes are bound to the account that read the share).
- */
 export async function withCanopyCloudAccountFence<T>(
   operation: (onRelease: (revoke: () => Promise<void>) => void) => Promise<T>,
 ): Promise<T> {
@@ -927,7 +857,6 @@ export async function withCanopyCloudAccountFence<T>(
   });
 }
 
-/** Acknowledge only this durable handoff; never replace a newer refresh. */
 export async function completeOrganizationAccessLoss(
   record: OrganizationAccessLossRecord,
 ): Promise<void> {
@@ -985,11 +914,6 @@ export async function clearCanopyCloudAccount(): Promise<void> {
   return withAccountSaveLock(persistCanopyCloudAccountClear);
 }
 
-/**
- * Atomically clear a non-guest credential and return the snapshot that was
- * removed. A guest write that has reached the shared persistence queue is
- * observed before the destructive decision is made.
- */
 export async function clearCanopyCloudAccountUnlessGuest(
   withIdentityTransition?: CanopyCloudAccountTransition<void>,
 ): Promise<
@@ -1046,9 +970,7 @@ export async function getCanopyCloudCredentials({
   baseUrl: string;
   apiKey: string;
   capabilities: string[];
-  /** @deprecated Read `memorySearchOrganizationExternalIds` (CAN-3457). */
   memorySearchOrganizationExternalId?: string;
-  /** Every org eligible for organization-memory search; empty ⇒ none. */
   memorySearchOrganizationExternalIds: string[];
   account?: CanopyServerAccountInfo;
   organizations?: CanopyOrganizationSummary[];

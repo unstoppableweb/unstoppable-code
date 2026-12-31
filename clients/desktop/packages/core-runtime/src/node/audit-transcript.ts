@@ -59,7 +59,6 @@ export function buildAgentAuditTranscriptStorageKey(
   ].join('__');
 }
 
-// Typed as a full record so a new provider must be listed before it compiles.
 const TRACKED_PIPELINE_PROVIDERS: Readonly<Record<AgentProviderType, true>> = {
   claude: true,
   codex: true,
@@ -70,7 +69,6 @@ const TRACKED_PIPELINE_PROVIDERS: Readonly<Record<AgentProviderType, true>> = {
   antigravity: true,
 };
 
-// Persisted execution state can carry a provider from a newer app version.
 export function isTrackedPipelineProvider(
   value: string,
 ): value is AgentProviderType {
@@ -181,8 +179,6 @@ export function projectAuditTranscript(
       maxBytes: maxBytes,
       storedBytes: Math.max(0, storedBytes),
     },
-    // A sealed workflow transcript shows only what was authenticated from the
-    // sealed file; an in-memory prompt whose sealed write failed never shows.
     injectedPrompts:
       dedupedInjectedPrompts.length > 0
         ? dedupedInjectedPrompts

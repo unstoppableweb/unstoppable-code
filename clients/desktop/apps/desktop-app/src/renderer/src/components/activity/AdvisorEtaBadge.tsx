@@ -30,9 +30,6 @@ export function AdvisorEtaStatus({
   const etaText =
     formatAdvisorEta(snapshot, pipelineStatus, etaNowMs) ?? 'Advisor pending';
   const stale = advisorErrorIsStale(snapshot);
-  // Shared pipeline-row status badge: active tint while the advisor is
-  // healthy, the warning tint once its last update failed.
-  // Hover or keyboard focus shows the health/inefficiency preview.
   return (
     <HoverCard
       disabled={!interactive}
@@ -100,7 +97,7 @@ function AdvisorPreviewContent({
 
   return (
     <span className="flex flex-col gap-1 leading-snug">
-      <span className="block text-2xs font-semibold fg-secondary">
+      <span className="block text-2xs font-medium fg-secondary">
         Workflow Advisor
       </span>
       <span className="block">

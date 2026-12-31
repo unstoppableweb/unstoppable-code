@@ -12,52 +12,33 @@ type Answer = {
   error?: AppAdvisorActionError;
 };
 
-/** The chat store calls `worktree.create_from_link` opens its chat with. */
+const PROMPT_WAITING_MESSAGE =
+  "The prompt is waiting in the new chat's queue and hasn't started. Don't send it again unless the app restarts first, which empties that queue.";
+
 export interface LinkWorktreeChatPorts {
-  /** A split-locked worktree refuses a first message. */
   lockError: (scope: ChatScope) => AppAdvisorActionError | undefined;
-  /** Moves the person's view to the worktree. */
   select: (scope: ChatScope) => void;
-  /** Loads the worktree's chats without selecting it; false when it failed. */
   load: (scope: ChatScope) => Promise<boolean>;
-  /** Creates a chat tab in the worktree and returns its id. */
   createTab: (scope: ChatScope) => string | undefined;
-  /** Sends the first message; rejects when it was not delivered. */
   send: (
     scope: ChatScope & { chatId: string },
     message: string,
   ) => Promise<void>;
-  /**
-   * CAN-10290 S2b: waits for main's commit of a new chat. The revision it
-   * committed at; false when it was not committed; undefined when this
-   * window commits it only with its first message.
-   */
+  waiting: (
+    scope: ChatScope & { chatId: string },
+    message: string,
+  ) => Promise<{ reason?: string } | undefined>;
   committed: (
     scope: ChatScope & { chatId: string },
   ) => Promise<number | false | undefined>;
 }
 
-/**
- * Opens the chat of a worktree `worktree.create_from_link` just created and
- * sends its first message (CAN-9551). An agent's request loads the chat in
- * the background, so the person's view never moves. Every answer carries the
- * worktree receipt, so a caller can open the chat after a failure without
- * creating a second worktree. Admission (not cancelled, same invocation
- * scope) is checked here, before the first write and again after the load,
- * the only await before the tab is created and the message sent.
- */
 export async function openLinkWorktreeChat(
   input: {
     scope: ChatScope;
     initialMessage?: string;
-    /** A request the window made itself; an agent's stays in the background. */
     foreground: boolean;
-    /** False once the request was cancelled or its invocation scope changed. */
     stillAdmitted: () => boolean;
-    /**
-     * CAN-10290 S2b: the Bot's task waits for a slot, so main holds the
-     * first message: the answer carries it as `heldPrompt` instead of a send.
-     */
     hold?: true;
   },
   ports: LinkWorktreeChatPorts,
@@ -90,8 +71,6 @@ export async function openLinkWorktreeChat(
   }
   if (input.foreground) ports.select(scope);
   else {
-    // The new tab needs its loaded scope for its canonical creation, which
-    // selecting the worktree would otherwise have started.
     const loaded = await ports.load(scope).catch((error: unknown) => {
       reportClientAppError(error);
       return false;
@@ -119,7 +98,6 @@ export async function openLinkWorktreeChat(
         reportClientAppError(error);
         return false as const;
       });
-    // A request cancelled meanwhile holds nothing: no prompt starts.
     const refusedAfterCommit = cancelled();
     if (refusedAfterCommit) return refusedAfterCommit;
     if (revision === false)
@@ -140,13 +118,26 @@ export async function openLinkWorktreeChat(
       await ports.send({ ...scope, chatId }, message);
     } catch (error) {
       reportClientAppError(error);
-      return fail({
-        code: 'execution_failed',
-        message:
-          'Created the worktree, but couldn’t deliver the prompt. Open its chat to retry.',
-        retryable: false,
-      });
+      return {
+        ...fail({
+          code: 'execution_failed',
+          message:
+            'Created the worktree and its chat, but couldn’t deliver the prompt. Unless it’s already in that chat, send it there again with projects.send_message.',
+          retryable: false,
+        }),
+        result: { ...receipt, chatId },
+      };
     }
+    const waiting = await ports.waiting({ ...scope, chatId }, message);
+    if (waiting)
+      return {
+        ok: true,
+        result: {
+          ...receipt,
+          chatId,
+          waiting: { ...waiting, message: PROMPT_WAITING_MESSAGE },
+        },
+      };
   }
   return { ok: true, result: { ...receipt, chatId } };
 }

@@ -6,6 +6,7 @@ import {
   CORE_AGENT_DEFERRED_TOOLS_QUERY_DEFINITIONS,
   CORE_AGENT_DEFERRED_TOOLS_RELOAD_INSTRUCTION_DEFINITIONS,
   type CanopyCallerDescriptor,
+  type CoreAgentDeferredToolsReloadAdmission,
   type DeferredToolsRecipient,
   type DeferredToolsReport,
 } from '@canopy/protocol/canopy-core';
@@ -36,6 +37,7 @@ import {
   createDeferredToolsHostBridge,
   type DeferredToolsHostBridge,
   type DeferredToolsHostPort,
+  type DeferredToolsReloadRequestInput,
 } from './host-bridge';
 
 export type { DeferredToolsHostBridge, DeferredToolsHostPort };
@@ -58,17 +60,26 @@ export const CORE_AGENT_DEFERRED_TOOLS_CALLER_GRANTS: Readonly<
   CORE_AGENT_DEFERRED_TOOLS_GRANTS.host,
 ];
 
+export type DeferredToolsTurnHost = Pick<
+  DeferredToolsHostPort,
+  'readCatalog' | 'requestReload'
+>;
+
 export interface CoreAgentDeferredToolsModuleOptions {
-  /** Build brand internal name for `builtin:<brand>` skill normalization. */
   readonly brandInternalName?: string;
-  /** Override host-request timeout (defaults to 30s). */
+  readonly turnHost?: (
+    recipient: DeferredToolsRecipient,
+  ) => DeferredToolsTurnHost | undefined;
   readonly hostRequestTimeoutMs?: number;
-  /**
-   * Require `core.agent.deferredTools.host` on `.search` and `.load` calls so
-   * only the launching desktop's proven peer can invoke them on `core-daemon`.
-   * Defaults to `true`.
-   */
   readonly requireHostGrant?: boolean;
+  readonly ownReload?: (
+    input: DeferredToolsReloadRequestInput & {
+      readonly chosen?: ReturnType<
+        typeof validateAndNormalizeDeferredToolsSelections
+      >;
+    },
+    signal?: AbortSignal,
+  ) => Promise<CoreAgentDeferredToolsReloadAdmission> | undefined;
 }
 
 export interface CoreAgentDeferredToolsModuleHandle {
@@ -117,15 +128,6 @@ function assertWritableReloadScope(workspaceId: string): void {
   }
 }
 
-/**
- * Core-daemon module serving `core.agent.deferredTools.search`, `.load`,
- * `.hostRequests`, and `.hostRequest.respond` (CAN-9909).
- *
- * Catalog projection, search ranking, issued-ref tracking (256 chats x 2,000
- * refs LRU), load classification, and keyed load idempotency (512 newest
- * outcomes) run natively in `core-daemon`. Host-owned catalog snapshot reads
- * and CAN-4127 reload admissions cross the peer-bound `hostRequests` bridge.
- */
 export function createCoreAgentDeferredToolsModule(
   options: CoreAgentDeferredToolsModuleOptions = {},
 ): CoreAgentDeferredToolsModuleHandle {
@@ -137,6 +139,8 @@ export function createCoreAgentDeferredToolsModule(
       : {}),
   });
   const issuedRefs = new IssuedDeferredRefs();
+  const hostFor = (recipient: DeferredToolsRecipient): DeferredToolsTurnHost =>
+    options.turnHost?.(recipient) ?? hostBridge.port;
   const loads = new KeyedOutcomes<DeferredToolsReport>({
     reusedError: (): CanopyOperationError =>
       new CanopyOperationError({
@@ -195,7 +199,7 @@ export function createCoreAgentDeferredToolsModule(
             };
           }
           const provider = deferredProvider(params.session.providerType);
-          const snapshot = await hostBridge.port.readCatalog(
+          const snapshot = await hostFor(params.recipient).readCatalog(
             {
               provider,
               ...(pluginSelections ? { pluginSelections } : {}),
@@ -251,7 +255,8 @@ export function createCoreAgentDeferredToolsModule(
               };
             }
             const provider = deferredProvider(params.session.providerType);
-            const snapshot = await hostBridge.port.readCatalog(
+            const host = hostFor(params.recipient);
+            const snapshot = await host.readCatalog(
               {
                 provider,
                 ...(pluginSelections ? { pluginSelections } : {}),
@@ -306,24 +311,33 @@ export function createCoreAgentDeferredToolsModule(
               };
             }
 
-            const admission = await hostBridge.port.requestReload(
-              {
-                recipient: params.recipient,
-                toolCallId: params.toolCallId,
-                ...(params.session.providerType
-                  ? { providerType: params.session.providerType }
-                  : {}),
-                ...(params.session.interfaceMode
-                  ? { interfaceMode: params.session.interfaceMode }
-                  : {}),
-                ...(params.session.assistantMode
-                  ? { assistantMode: params.session.assistantMode }
-                  : {}),
-                additions: classified.additions,
-                enabledResources: classified.willEnable,
-              },
-              context.signal,
-            );
+            const request: DeferredToolsReloadRequestInput = {
+              recipient: params.recipient,
+              toolCallId: params.toolCallId,
+              ...(params.session.providerType
+                ? { providerType: params.session.providerType }
+                : {}),
+              ...(params.session.interfaceMode
+                ? { interfaceMode: params.session.interfaceMode }
+                : {}),
+              ...(params.session.assistantMode
+                ? { assistantMode: params.session.assistantMode }
+                : {}),
+              additions: classified.additions,
+              enabledResources: classified.willEnable,
+            };
+            const own =
+              host === hostBridge.port
+                ? options.ownReload?.(
+                    {
+                      ...request,
+                      ...(pluginSelections && { chosen: pluginSelections }),
+                    },
+                    context.signal,
+                  )
+                : undefined;
+            const admission = await (own ??
+              host.requestReload(request, context.signal));
 
             if (!admission.accepted) {
               const message =

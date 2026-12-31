@@ -3,18 +3,13 @@ import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import type { FilePreviewResponse } from '@canopy/desktop-shared/types';
 import { cloudAttachmentPreview } from '@/cloud-chats/cloud-chat-attachments';
 import { ChatMarkdownFileTargetContext } from '@/components/chat/chat-markdown-file-target';
+import { readFilePreviewWithRetry } from '@/lib/read-file-preview';
 
 export type FilePreviewState =
   | { readonly status: 'loading' }
   | { readonly status: 'ready'; readonly preview: FilePreviewResponse }
   | { readonly status: 'failed' };
 
-/**
- * Reads a local file's preview (`window.api.readFilePreview`): an image as a
- * data URL, a text file's content. With `videoFrame`, a video's preview is
- * its first frame, where the OS can draw one. Re-reads when the path
- * changes; stays `loading` while `enabled` is false.
- */
 export function useFilePreview(
   absolutePath: string,
   enabled = true,
@@ -30,27 +25,24 @@ export function useFilePreview(
       setState({ status: 'failed' });
       return undefined;
     }
-    // A cloud chat's attachment is never read through main.
     const cloud = cloudAttachmentPreview(absolutePath);
     if (cloud !== undefined) {
       setState({ status: 'ready', preview: cloud });
       return undefined;
     }
-    let cancelled = false;
+    const read = new AbortController();
     setState({ status: 'loading' });
-    void window.api
-      .readFilePreview(
-        videoFrame ? { absolutePath, videoFrame } : { absolutePath },
-      )
+    void readFilePreviewWithRetry(
+      videoFrame ? { absolutePath, videoFrame } : { absolutePath },
+      read.signal,
+    )
       .then((preview) => {
-        if (!cancelled) setState({ status: 'ready', preview });
+        if (!read.signal.aborted) setState({ status: 'ready', preview });
       })
       .catch(() => {
-        if (!cancelled) setState({ status: 'failed' });
+        if (!read.signal.aborted) setState({ status: 'failed' });
       });
-    return (): void => {
-      cancelled = true;
-    };
+    return (): void => read.abort();
   }, [absolutePath, enabled, isPairedScope, videoFrame]);
   return state;
 }

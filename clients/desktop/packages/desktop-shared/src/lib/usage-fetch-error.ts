@@ -1,22 +1,5 @@
 import type { UsageFetchErrorKind } from '@canopy/execution-engine/types/observability';
 
-/**
- * Classify a raw provider usage-fetch failure message into a broad
- * {@link UsageFetchErrorKind}. This is the string-based fallback for failures
- * whose only context is an opaque message (the Codex app-server surfaces
- * upstream HTTP failures as JSON-RPC error strings such as
- * `failed to fetch codex rate limits: GET https://.../usage failed: 404 Not
- * Found; content-type=; body=`). Call sites that know the failure
- * structurally (an HTTP status they issued themselves, a credential-store
- * read failure) should map to a kind directly instead of round-tripping
- * through this matcher.
- *
- * Match order matters: auth markers win over status-code buckets so a
- * `401 Unauthorized` is `auth`, not `service`; network transport markers win
- * over `404`/`5xx` because a transport failure has no meaningful status.
- * Only explicit throttling evidence is `rate_limited`: the resource name
- * `rate limits` (as in `failed to fetch codex rate limits`) is not.
- */
 export function classifyUsageFetchErrorMessage(
   message: string,
 ): UsageFetchErrorKind {
@@ -79,11 +62,6 @@ export function classifyUsageFetchErrorMessage(
   return 'unknown';
 }
 
-/**
- * Map an HTTP status from a usage request the app issued itself to a
- * {@link UsageFetchErrorKind}. Used by call sites (e.g. the Claude usage
- * fetch) that have the numeric status rather than an opaque message.
- */
 export function classifyUsageFetchHttpStatus(
   status: number,
 ): UsageFetchErrorKind {
@@ -99,11 +77,6 @@ export function classifyUsageFetchHttpStatus(
   return 'service';
 }
 
-/**
- * User-safe headline for a failed usage fetch of `label` (e.g. `Claude`).
- * Shared by the desktop usage notices and the Remote Control projection, which
- * must never forward the raw provider/transport message.
- */
 export function usageFetchErrorHeadline(
   kind: UsageFetchErrorKind,
   label: string,

@@ -1,4 +1,8 @@
-export { createClaudeWorkerRunner, type ClaudeWorkerRunner } from './runner';
+export {
+  createClaudeWorkerRunner,
+  type ClaudeWorkerChat,
+  type ClaudeWorkerRunner,
+} from './runner';
 export {
   parseStructuredOutputSchema,
   validateStructuredOutputReport,
@@ -30,6 +34,7 @@ export {
 export { pinTranscriptRoot } from './transcript-root';
 export type {
   ClaudeWorkerMemoryExposure,
+  ClaudeWorkerRunGuard,
   ClaudeWorkerRunnerHookHandler,
   ClaudeWorkerRunnerOptions,
   ClaudeWorkerRunnerPolicyPort,
@@ -38,6 +43,7 @@ export type {
   ClaudeWorkerRunnerRouteSession,
   ClaudeWorkerRunnerScopePort,
   ClaudeWorkerRunnerStructuredResult,
+  ClaudeWorkerNetworkEnvironment,
   ClaudeWorkerRunnerTerminalPort,
   ClaudeWorkerStructuredResultOutcome,
 } from './types';

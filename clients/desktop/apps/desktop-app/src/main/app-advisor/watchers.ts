@@ -29,11 +29,16 @@ import {
   toSummary,
   type WatchersFileSnapshot,
 } from '@canopy/core-runtime/node/initiated-work/watcher-store-codec';
+import type { WatcherStoreRows } from '@canopy/core-runtime/node/initiated-work/watcher-row-changes';
 import { botModeWatchRefusal } from './bot-mode-gate';
 import {
   readBotModeOriginsStamp,
   type BotModeCaller,
 } from '../bots/bot-mode-origins';
+import {
+  parseBotModeOrigins,
+  type BotModeOrigins,
+} from '@canopy/protocol/bots/bot-mode-origins';
 import { publishAutoDeleteActivity } from '../lib/work-entry-auto-delete/activity';
 import { collectWatcherTargetKeys } from '../lib/auto-archive';
 import { z } from 'zod';
@@ -129,6 +134,10 @@ import {
   workAggregatesNow,
   type WatcherListCaller,
 } from '../observability/work-aggregates';
+import {
+  endedInDaemon,
+  withFinalRows,
+} from '../project-discovery/reads/daemon-turn-end';
 import { finalVisibleAssistantMessage } from '../project-discovery/reads/last-message';
 import { DiscoveryError } from '../project-discovery/errors';
 import { withProjectWorktreeReadMemo } from '../project-discovery/sources';
@@ -137,15 +146,18 @@ import {
   requireBot,
   requireBotWorkspace,
 } from '../project-discovery/bots/registry';
+import {
+  getBotRegistryStore,
+  readBotRegistryLoadState,
+} from '../bots/store-runtime';
 import { isBotsExperimentEnabled } from '../bots/gate';
-import { readDefaultBotModel } from '@canopy/core-runtime/node/preferences/domain';
+import {
+  modelDefaultsScope,
+  readDefaultBotModel,
+  readModelDefaults,
+} from '@canopy/core-runtime/node/preferences/domain';
 import { WatcherRegistrationRollbackError } from './watcher-registration-errors';
 
-/**
- * A watcher operation is scoped to the chat that owns it: the destination
- * chat, which also holds the watcher's worktree cleanup scope. A watched target
- * in another worktree or chat never changes the scope.
- */
 function watcherOwnerScope(
   owner: Pick<
     AppAdvisorWatcherDestination,
@@ -159,16 +171,13 @@ function watcherOwnerScope(
   };
 }
 
-/** A mutation with no single owning chat, such as a fan-out across watchers. */
 const UNOWNED_WATCHER_MUTATION_SCOPE: ChatWaitScope = Object.freeze({});
 
-/** The watcher rows an owner lookup reads. */
 interface StoredWatcherRows {
   readonly legacy: readonly AppAdvisorWatcher[];
   readonly canonical: readonly unknown[];
 }
 
-/** An ID-only mutation's owner, resolved from `rows` or the cached stores. */
 interface StoredWatcherOwner {
   readonly storedOwner: (rows?: StoredWatcherRows) => ChatWaitScope;
 }
@@ -201,7 +210,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   LocalWatcherAggregateError,
   LocalWatcherScheduler,
+  WatcherChatGoneError,
   WatcherRecipientNotReadyError,
+  WatcherPreparationError,
+  watcherDeliveryRetryDelay,
 } from './local-watcher-scheduler';
 import {
   currentLocalFenceHolder,
@@ -213,11 +225,16 @@ import {
 } from './local-watcher-command';
 import {
   LOCAL_WATCHER_LIMITS,
+  WATCHER_DELETED_CHAT_NOT_TOLD,
+  WATCHER_STOPPED_REMOVAL_QUEUED,
   type LocalWatcherTarget,
   type LocalWatcherEvent,
 } from '@canopy/desktop-shared/types/local-watchers';
 import { getWorktreeAttachmentsDir } from '../lib/paths';
+import { withCause } from '../lib/rebase-resolution-launch-error';
+import { retiredChatScopeReason } from '../lib/retired-chat-scope-guard';
 import { isErrnoException } from '../lib/type-guards';
+import { errorKindForLog, getErrorCode } from '../lib/error-properties';
 import {
   getEnhancedEnv,
   getLoginShellPath,
@@ -229,8 +246,8 @@ import {
 import { mkdir, readFile, readdir, unlink } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { BrowserWindow } from 'electron';
-import type { ChatTurnStateChange } from '../services/chat-turn-state-handoff';
 import { BRAND } from '@canopy/brand/current';
 import {
   buildAgentWatcherFiredMessage,
@@ -239,7 +256,6 @@ import {
 } from '@canopy/agent-actions/watchers/fired-message';
 import { controlsForReplay } from '@canopy/desktop-shared/node/delegation/broker';
 import { FileDelegationStorage } from '@canopy/desktop-shared/node/delegation/storage';
-import type { LegacyDelegateWatcher } from '../agents/delegation/notice-migration';
 import {
   hasAnySelections,
   type ScheduledActivity,
@@ -268,6 +284,7 @@ import {
   type PersistedChatTab,
   type ChatProjectData,
   type DeleteWatchersInput,
+  type DeleteWatcherStatus,
   type DeleteWatchersResult,
   type SearchAppAdvisorWatchersInput,
   type SearchAppAdvisorWatchersResult,
@@ -287,6 +304,7 @@ import {
   APP_ADVISOR_BOT_ID,
   botIdForProjectId,
   BOT_PRIMARY_SCOPE_ID,
+  COWORK_HOME_WORKTREE_ID,
   isBotId,
   isBotProjectId,
   projectIdForBotId,
@@ -308,7 +326,6 @@ import type {
 } from '@canopy/desktop-shared/types/github-watchers';
 import type { PersistedChatMessage } from '@canopy/agent-transcript/types';
 import { resumedTurns } from '../lib/chat-turn-succession';
-import type { CommittedChatTurnCancellation } from '../services/provider-event-admission';
 import {
   type PrMergeQueueCursor,
   type PrMergeQueueHistory,
@@ -360,24 +377,38 @@ import {
   type WatcherStoreBotFence,
 } from '@canopy/protocol/canopy-core';
 import { reserveWorkspaceTargetRuntimeStarts } from '../lib/workspace-target-exclusion';
+import { readExistingWorkEntryIdentityStrict } from '../lib/cowork-work-entries-file';
 import {
   listWorkEntries,
   resolveWorkEntryForChat,
 } from '../lib/cowork-work-entries';
+import { findWorkEntryForChat } from '../lib/work-entry-chat-owner';
+import {
+  electronMainOwnsDelegationRecords,
+  STORAGE_OWNERSHIP,
+  StorageWriteRefusedError,
+} from '@canopy/core-runtime/storage';
 import {
   getWorkspaceWorktreeCreatedAt,
   isWorkspaceWorktreeCurrent,
+  isWorkspaceManifestAbsent,
+  readWorkspaceWorktreeIdentity,
 } from '../lib/workspace-persistence';
-import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
+import {
+  canonicalDaemonChatScope,
+  isCoworkWorkspaceIdInMigrationMap,
+  resolveCoworkWorkspaceId,
+} from '../lib/cowork-migration-map';
 import {
   isCoworkWorkspace,
   isWorkEntryWorkspace,
 } from '../lib/workspace-registry';
 import { lastChatSendRunResult } from '../automations/pipeline-run-chat-sends';
+import type { DaemonSettledTurn } from '../services/daemon-chat-turn-outcome';
 import {
   workflowRunOutcome,
   type WorkflowRunOutcome,
-} from '../automations/workflow-run-outcome';
+} from '@canopy/core-runtime/node/automation/occurrences';
 import { executionNotPublished } from '../automations/run-republish-refusals';
 import {
   loadExecutionState,
@@ -397,6 +428,10 @@ import {
   type GitHubWorkflowRunWatcherSubscription,
 } from '../lib/github-workflow-run-observer';
 import { readGitHubPullRequestForWatcher } from '../lib/github-pr-read-model';
+import {
+  githubResourceBackoffDelayMs,
+  GitHubWatcherStoreUnreadableError,
+} from '../lib/github-resource-observer';
 import {
   getGitHubPullRequestObserver,
   type GitHubPullRequestObservation,
@@ -426,8 +461,10 @@ import {
   isForeignAutomationDefinition,
 } from '../automations/activity-owner';
 import {
+  heldBeforeDelivery,
   isTerminalBackedClaudeTab,
   WatcherDestinationUnavailableError,
+  WatcherHeldTooLongError,
   type WatcherChatDelivery,
   type WatcherChatDeliveryOutcome,
 } from '../services/watcher-chat-delivery';
@@ -436,10 +473,41 @@ import {
   onAppAdvisorProjectAgentAccessChange,
 } from '../lib/app-advisor-project-agent-access';
 import type { AppAdvisorAccessDecision } from '../lib/app-advisor-project-agent-access';
+import {
+  readChatAuthorizationFacts,
+  type ChatAuthorizationFacts,
+} from '../services/chat-authorization-facts';
+import type { AuthorizationFactsReadOptions } from '../canopy-runtime/daemon-chat-authorization-facts-route';
 import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
+import type {
+  ArmedChatWatcher,
+  DaemonChatRef,
+  DaemonChatWatcherAnswer,
+  DaemonChatWatcherHost,
+  DaemonChatWatcherSource,
+} from '../services/daemon-chat-watcher-source';
+import type {
+  DaemonChatStart,
+  DaemonChatTurnEnd,
+} from '../services/daemon-chat-watcher-facts';
+import {
+  createArmedRows,
+  createChatRefusals,
+  type ArmedRows,
+} from './daemon-chat-watchers';
+import {
+  readSessionChatIds,
+  readSessionChatSettings,
+} from '../services/session-chat-scope-reads';
+import {
+  GITHUB_PULL_REQUEST_WATCHER_UPDATE_PREFIX,
+  GITHUB_WORKFLOW_WATCHER_UPDATE_PREFIX,
+  WATCHER_DELETED_LINE_SUFFIX,
+} from '@canopy/protocol/automated-turn-messages';
 
-/** An arming call's runtime declaration (CAN-10162 C4); never stored. */
-type WatcherArmingCaller = Pick<BotModeCaller, 'chatTurn'>;
+type WatcherArmingCaller = Pick<BotModeCaller, 'chatTurn'> & {
+  readonly startedByBots?: BotModeOrigins;
+};
 
 const inlineReservationSchema = z.object({
   kind: z.literal('inline_chat_reservation'),
@@ -477,7 +545,6 @@ interface OwnWatcherRegistrationWrite {
   readonly reservationId?: string;
 }
 
-/** Rows a Bot-admitted registration creates stay inert until rechecked. */
 function admissionPendingIds(
   write: OwnWatcherRegistrationWrite,
   admission: BotEffectAdmission | undefined,
@@ -530,16 +597,7 @@ export interface AppAdvisorChatTerminalEvent {
   data: Record<string, unknown>;
   status: string;
   receivedAt: string;
-  /**
-   * Bounded excerpt of the completed chat's last top-level assistant message,
-   * read from the persisted transcript at fire time so watcher subscribers
-   * receive the dispatched agent's final report rather than only ids and
-   * status. Best-effort: absent when the transcript has no assistant reply or
-   * cannot be read, and populated only when at least one watcher subscribes
-   * to the completion.
-   */
   finalMessage?: string;
-  /** True when `finalMessage` was truncated to the excerpt cap. */
   finalMessageTruncated?: boolean;
 }
 
@@ -561,7 +619,6 @@ export interface AppAdvisorNewChatStartedEvent {
     | 'opencode';
   model?: string;
   chatTitle?: string;
-  userMessagePreview?: string;
 }
 
 export interface AppAdvisorHookTriggeredEvent {
@@ -579,14 +636,6 @@ export interface AppAdvisorHookTriggeredEvent {
   triggeredAt: string;
 }
 
-/**
- * Outcome of one automation (scheduled activity) run, emitted by the
- * automations service when the run reaches `success`, `failure`, or
- * `skipped`, or `canceled`. `dispatched` carries the ids of the work a successful run
- * started so `automation_run` watchers can defer firing until that work
- * completes. `note`/`completion` are populated by the watcher service when it
- * fires a watcher, never by the emitter.
- */
 export interface AppAdvisorAutomationRunEvent {
   executionContext?: string;
   kind: 'automation_run';
@@ -598,9 +647,7 @@ export interface AppAdvisorAutomationRunEvent {
   message?: string;
   dispatched?: AutomationRunResult;
   completedAt: string;
-  /** Firing context added by the watcher service. */
   note?: string;
-  /** Sanitized completion event for correlated dispatched work. */
   completion?: unknown;
 }
 
@@ -661,11 +708,134 @@ type PipelineJobSummary = {
 const WATCHER_DELIVERY_ACK_TIMEOUT_MS = 30_000;
 const WATCHER_DELIVERY_COMPLETION_ACK_TIMEOUT_MS = 30 * 60_000;
 const CHAT_WINDOW_DELIVERY_RETRY_DELAYS_MS = [100, 250];
+interface HeldByChat {
+  readonly reason: string;
+  readonly since: string;
+}
+
+function heldByChat(error: unknown): HeldByChat | undefined {
+  if (
+    !(error instanceof WatcherRecipientNotReadyError) ||
+    !isRecord(error) ||
+    error.outcome !== 'held'
+  )
+    return undefined;
+  return {
+    reason: error.message,
+    since:
+      typeof error.heldSince === 'string'
+        ? error.heldSince
+        : new Date().toISOString(),
+  };
+}
+
+function heldSinceOf(
+  watcher: Pick<AppAdvisorWatcher, 'pendingLocalDelivery' | 'runtimeState'>,
+): string | undefined {
+  const state = watcher.runtimeState;
+  return (
+    watcher.pendingLocalDelivery?.heldSince ??
+    (state && 'pendingDelivery' in state
+      ? state.pendingDelivery?.heldSince
+      : undefined)
+  );
+}
+
+async function holdUnreadChat(
+  { projectId, worktreeId, chatId }: AppAdvisorWatcherDestination,
+  delivery: { readonly deliveryId?: string; readonly heldSince?: string },
+  error: unknown,
+): Promise<never> {
+  if (
+    isWatcherRowRefusal(error) ||
+    (!isChatStateConstructionAdmitted() && !uncertainDelivery(error)) ||
+    (error instanceof StorageWriteRefusedError &&
+      error.reason === 'daemon_owned')
+  )
+    throw error;
+  const { deliveryId = randomUUID(), heldSince } = delivery;
+  throw await heldBeforeDelivery(
+    { projectId, worktreeId, chatId, deliveryId, heldSince },
+    error,
+  );
+}
+
+function pendingDeliveryIdOf({
+  pendingLocalDelivery,
+  runtimeState,
+}: Pick<AppAdvisorWatcher, 'pendingLocalDelivery' | 'runtimeState'>):
+  | string
+  | undefined {
+  return (
+    pendingLocalDelivery?.deliveryId ??
+    (runtimeState && 'pendingDelivery' in runtimeState
+      ? runtimeState.pendingDelivery?.eventId
+      : undefined)
+  );
+}
+
 const GITHUB_DELIVERY_RETRY_DELAYS_MS = [5_000, 30_000, 120_000];
 
-/** A watcher delivery outlived its deadline; the chat may still take it. */
 class WatcherDeliveryDeadlineError extends Error {}
 class WatcherPresenterUnavailableError extends Error {}
+class WatcherDelegateParentGoneError extends Error {
+  constructor() {
+    super("The delegated task's parent chat is no longer available.");
+  }
+}
+class WatcherDelegateUnreachableError extends WatcherChatGoneError {
+  constructor() {
+    super();
+    this.message =
+      "The delegated task can't receive watcher messages anymore. Set up the watcher again from its parent chat.";
+  }
+}
+function retiredDestinationReason({
+  destination,
+}: Pick<AppAdvisorWatcher, 'destination'>): string | null {
+  return destination.delegationId
+    ? null
+    : retiredChatScopeReason(destination.projectId, destination.worktreeId);
+}
+
+class WatcherBotsUnreadError extends Error {
+  constructor() {
+    super(WATCHER_BOTS_UNREAD);
+  }
+}
+
+function namesOutcome(error: unknown): boolean {
+  return (
+    error instanceof WatcherHeldTooLongError ||
+    (isRecord(error) && typeof error.outcome === 'string')
+  );
+}
+function uncertainDelivery(error: unknown): boolean {
+  if (error instanceof BackgroundExecutionRefusedError) return error.transient;
+  if (
+    error instanceof WatcherPreparationError ||
+    error instanceof WatcherDeliveryDeadlineError
+  )
+    return true;
+  if (
+    isChatStateConstructionAdmitted() ||
+    isWatcherRowRefusal(error) ||
+    error instanceof WatcherChatGoneError ||
+    error instanceof WatcherBotsUnreadError ||
+    error instanceof WatcherDestinationUnavailableError ||
+    error instanceof WatcherDelegateParentGoneError ||
+    error instanceof WatcherPresenterUnavailableError
+  )
+    return false;
+  if (namesOutcome(error)) return false;
+  if (error instanceof CanopyOperationError)
+    return (
+      !['permission_denied', 'invalid_argument', 'not_found'].includes(
+        error.payload.kind,
+      ) && error.payload.code !== 'core.chat.notFound'
+    );
+  return true;
+}
 
 function withWatcherDeliveryDeadline<T>(
   pending: Promise<T>,
@@ -691,14 +861,12 @@ const PROCESS_STARTED_AT_MS = Date.now() - process.uptime() * 1000;
 const MAX_GITHUB_WORKFLOW_RUNS = 100;
 const GITHUB_PULL_REQUEST_SOURCE_FAILURE_MESSAGE =
   'GitHub pull request is no longer accessible.';
+const GITHUB_ATTEMPT_CHECK_TIMEOUT_MS = 5_000;
 const MAX_GITHUB_WORKFLOW_NAME_LENGTH = 120;
 const MAX_WATCHER_LABEL_LENGTH = 160;
 const MAX_GITHUB_FOLLOW_UP_INSTRUCTION_LENGTH = 1_000;
-/** Matches the scheduler's retry for a retained delegate that is not loaded. */
 const DELEGATE_RECIPIENT_RETRY_MS = 5_000;
 const PRESENTER_UNAVAILABLE_RETRY_MS = 60_000;
-const DELEGATE_RECIPIENT_GONE_ERROR =
-  "The delegated task's parent chat is no longer available.";
 
 interface WatcherDeliveryAck {
   stage?: 'received' | 'completed';
@@ -718,6 +886,7 @@ interface PendingWatcherDelivery {
 
 interface DeleteWatcherOptions {
   notifySubscriber?: boolean;
+  assertCanRemove?: () => void;
 }
 
 interface WorktreeDisplayMetadata {
@@ -806,14 +975,20 @@ function currentDestination(
   };
 }
 
-function readChatTabsForSavedReference(
+async function readWatcherTab(
   projectId: string,
   worktreeId: string,
-): ReturnType<typeof readChatTabsFile> {
-  return readChatTabsFile(
-    projectId,
-    currentWorktreeIdForSavedReference(projectId, worktreeId),
-  );
+  chatId: string,
+): Promise<PersistedChatTab | undefined> {
+  if (isChatStateConstructionAdmitted())
+    return (await readChatTabsFile(projectId, worktreeId)).tabs.find(
+      (tab) => tab.id === chatId,
+    );
+  const { readCommittedChatMetadata } =
+    await import('../lib/committed-chat-scope');
+  const scope = canonicalDaemonChatScope({ projectId, worktreeId });
+  const state = await readCommittedChatMetadata(scope);
+  return state?.tabsFile.tabs.find((tab) => tab.id === chatId);
 }
 
 function githubStatesEqual(
@@ -882,7 +1057,6 @@ function githubPullRequestTerminalEvent(
   snapshot: GitHubPullRequestSnapshot,
 ): GitHubPullRequestWatcherEvent | null {
   const identity = githubPullRequestEventIdentity(target, snapshot);
-  // A merge always wins; a queue entry vanishing alongside it is not a removal.
   if (snapshot.state === 'merged' && snapshot.mergedAt) {
     return {
       kind: 'pull_request_merged',
@@ -901,7 +1075,6 @@ function githubPullRequestTerminalEvent(
   return null;
 }
 
-/** Observation time alone is not a change worth a durable write. */
 function githubPullRequestSnapshotChanged(
   previous: GitHubPullRequestSnapshot,
   next: GitHubPullRequestSnapshot,
@@ -915,7 +1088,6 @@ function githubPullRequestSnapshotChanged(
 type GitHubPullRequestRuntimeItem =
   AppAdvisorGitHubPullRequestWatcherRuntimeState['items'][number];
 
-/** Membership recorded on a snapshot; `queue: null` means not queued. */
 function githubPullRequestQueueMembership(
   snapshot: GitHubPullRequestSnapshot,
 ): PrMergeQueueMembership {
@@ -950,7 +1122,6 @@ function githubPullRequestQueueFilter(
   };
 }
 
-/** Timeline position at a setup read; none until a readable timeline. */
 function githubPullRequestBaselineQueueCursor(
   history: PrMergeQueueHistory,
 ): PrMergeQueueCursor | undefined {
@@ -969,11 +1140,6 @@ function githubPullRequestQueueStateKey(
   ]);
 }
 
-/**
- * Interpret one read of an unsettled item: merge and close win; otherwise the
- * merge queue transitions since the item's own cursor. Updates the item's
- * timeline state in place and returns the events to deliver.
- */
 function interpretGitHubPullRequestRead(
   item: GitHubPullRequestRuntimeItem,
   entry: Extract<
@@ -1017,11 +1183,6 @@ function interpretGitHubPullRequestRead(
   };
 }
 
-/**
- * Record each read on its unsettled item, settle items that merged or
- * closed, and collect merge queue events. Queue events never settle an item.
- * An item changed when its snapshot, its timeline state, or its events did.
- */
 function settleGitHubPullRequestItems(
   items: AppAdvisorGitHubPullRequestWatcherRuntimeState['items'],
   observed: ReadonlyMap<
@@ -1036,6 +1197,11 @@ function settleGitHubPullRequestItems(
   for (const item of items) {
     const entry = observed.get(item.key);
     if (item.settledAt || entry?.kind !== 'snapshot') continue;
+    if (
+      item.last.observedAt === entry.snapshot.observedAt &&
+      !githubPullRequestSnapshotChanged(item.last, entry.snapshot)
+    )
+      continue;
     const queueStateBefore = githubPullRequestQueueStateKey(item);
     const { terminal, queueEvents } = interpretGitHubPullRequestRead(
       item,
@@ -1063,34 +1229,83 @@ function settleGitHubPullRequestItems(
   return { events, changed };
 }
 
-/**
- * Whether the watcher still observes every key. A settled item is never read
- * again, so a pull request reopened after it settled is not covered; this
- * also excludes a firing watcher whose pending delivery settles that key.
- */
 function githubPullRequestWatcherObservesKeys(
   watcher: AppAdvisorWatcher,
   keys: string[],
+  readAt: ReadonlyMap<string, string>,
 ): boolean {
   if (watcher.runtimeState?.kind !== 'github_pull_requests') return false;
-  const unsettled = new Set(
-    watcher.runtimeState.items
-      .filter((item) => !item.settledAt)
-      .map((item) => item.key),
+  const { items, sourceFailure } = watcher.runtimeState;
+  if (sourceFailure !== undefined) return keys.length === 0;
+  const endedBefore = (key: string, endedAt: string): boolean =>
+    Date.parse(endedAt) <= Date.parse(readAt.get(key) ?? endedAt);
+  const ended = new Set<string>();
+  for (const entry of getGitHubPullRequestObserver().endsNotTaken(watcher.id)) {
+    const key = githubPullRequestKey(entry);
+    if (entry.kind === 'snapshot') {
+      if (endedBefore(key, entry.snapshot.observedAt)) ended.add(key);
+    } else if (
+      entry.kind === 'source_failure' &&
+      endedBefore(key, entry.observedAt)
+    ) {
+      return keys.length === 0;
+    }
+  }
+  const observed = new Set(
+    items
+      .filter(
+        ({ key, settledAt }) =>
+          !ended.has(key) && !(settledAt && endedBefore(key, settledAt)),
+      )
+      .map(({ key }) => key),
   );
-  return keys.every((key) => unsettled.has(key));
+  return keys.every((key) => observed.has(key));
 }
 
-/**
- * An active watcher for the same recipient that already covers a retried
- * request: it watches only requested pull requests, with the same
- * notification selection, and still observes every one open now. Items that
- * settled since are delivered by that watcher.
- */
+function githubWorkflowWatcherCovers(
+  { id, runtimeState }: AppAdvisorWatcher,
+  attempts: ReadonlyMap<string, number>,
+): boolean {
+  return (
+    runtimeState?.kind === 'github_workflow_runs' &&
+    runtimeState.items.every(
+      ({ key, runAttempt }) => attempts.get(key) === runAttempt,
+    ) &&
+    !getGitHubWorkflowRunObserver()
+      .notTaken(id)
+      .some(([, { kind }]) => kind === 'source_failure')
+  );
+}
+
+function newestGitHubWorkflowAttempts(
+  watchers: readonly AppAdvisorWatcher[],
+  answers: ReadonlyMap<string, number>,
+): Map<string, number> {
+  const attempts = new Map(answers);
+  const add = (key: string, runAttempt: number): void => {
+    attempts.set(key, Math.max(runAttempt, attempts.get(key) ?? 0));
+  };
+  for (const { id, runtimeState } of watchers) {
+    if (runtimeState?.kind !== 'github_workflow_runs') continue;
+    for (const { key, runAttempt, last } of runtimeState.items) {
+      const rerun =
+        last.state.kind === 'unsupported' &&
+        last.state.status === 'missed_terminal';
+      add(key, rerun ? runAttempt + 1 : runAttempt);
+    }
+    for (const [, entry] of getGitHubWorkflowRunObserver().notTaken(id)) {
+      if (entry.kind === 'snapshot')
+        add(githubTargetKey(entry), entry.snapshot.runAttempt);
+    }
+  }
+  return attempts;
+}
+
 function findCoveringGitHubPullRequestWatcher(
   watchers: AppAdvisorWatcher[],
   requested: GitHubPullRequestTarget[],
   open: GitHubPullRequestTarget[],
+  readAt: ReadonlyMap<string, string>,
   notifyOn: GitHubPullRequestNotificationSelection | undefined,
   destination: AppAdvisorWatcherDestination,
 ): string | undefined {
@@ -1108,12 +1323,11 @@ function findCoveringGitHubPullRequestWatcher(
     return (
       watcher.target.items.every((item) =>
         requestedKeys.has(githubPullRequestKey(item)),
-      ) && githubPullRequestWatcherObservesKeys(watcher, openKeys)
+      ) && githubPullRequestWatcherObservesKeys(watcher, openKeys, readAt)
     );
   })?.id;
 }
 
-/** Unsettled workflow runs across active watchers stay within one global cap. */
 function githubWorkflowRunCapacityError(
   target: Extract<AppAdvisorWatcherTarget, { kind: 'github_workflow_runs' }>,
   active: AppAdvisorWatcher[],
@@ -1143,7 +1357,6 @@ function githubWorkflowRunCapacityError(
     : null;
 }
 
-/** Unsettled pull requests across active watchers stay within one global cap. */
 function githubPullRequestCapacityError(
   target: Extract<AppAdvisorWatcherTarget, { kind: 'github_pull_requests' }>,
   active: AppAdvisorWatcher[],
@@ -1229,6 +1442,56 @@ function githubRuntimeStateOf(
     : undefined;
 }
 
+function isDeliveringGitHubWatcher(watcher: AppAdvisorWatcher): boolean {
+  return (
+    watcher.status === 'firing' &&
+    githubRuntimeStateOf(watcher)?.pendingDelivery !== undefined
+  );
+}
+
+function areForWatcher(
+  watcherId: string,
+  observations: readonly { subscriberIds?: readonly string[] }[],
+): boolean {
+  return observations.some(
+    ({ subscriberIds }) => subscriberIds?.includes(watcherId) ?? true,
+  );
+}
+
+function observesFiringGitHubWatcher(
+  watcher: AppAdvisorWatcher,
+  observations: readonly { subscriberIds?: readonly string[] }[],
+): boolean {
+  return (
+    isDeliveringGitHubWatcher(watcher) &&
+    observations.some((entry) => entry.subscriberIds?.includes(watcher.id))
+  );
+}
+
+function untakenGitHubWatcherIds(
+  watchers: readonly AppAdvisorWatcher[],
+  writes: WatcherRowWrites,
+): string[] {
+  return watchers
+    .filter(
+      (watcher) =>
+        writes.deferred.has(watcher.id) && !isDeliveringGitHubWatcher(watcher),
+    )
+    .map(({ id }) => id);
+}
+
+interface UnsavedGitHubDelivery {
+  eventId: string;
+  nextAttemptAt: string;
+  deliveryError: string | undefined;
+  unconfirmed: boolean;
+  recipientNotReady: boolean;
+  waits: HeldByChat | undefined;
+  presenterUnavailable: boolean;
+  unreachable: boolean;
+  refusals: number;
+}
+
 interface GitHubPendingBatch<TEvent> {
   eventId: string;
   observedAt: string;
@@ -1238,7 +1501,6 @@ interface GitHubPendingBatch<TEvent> {
   nextAttemptAt: string;
 }
 
-/** Next outbox batch from the queued backlog, with a fresh stable event id. */
 function nextGitHubDeliveryBatch<TEvent>(
   queued: TEvent[],
   now: string,
@@ -1258,7 +1520,6 @@ function nextGitHubDeliveryBatch<TEvent>(
   };
 }
 
-/** Move the next queued batch into the outbox; false when nothing is queued. */
 function promoteQueuedGitHubEvents(
   state: GitHubWatcherRuntimeState,
   now: string,
@@ -1305,21 +1566,10 @@ interface WatcherCopy {
 
 const watcherCopies = new WeakMap<object, WatcherCopy>();
 
-/**
- * Scalar scans (id, status, trigger) need no deep copy. Copy a row before
- * exposing a nested object or changing it, so array methods, detached nested
- * references and spreads retain ordinary object semantics. The cache is never
- * exposed to a mutable nested read. Reading any nested field (target,
- * destination, runtimeState) or spreading the row copies the whole row, so
- * only scans that stop at top-level scalars skip the clone.
- */
 function wrapCowWatcher(source: ChatWatcherRecord): ChatWatcherRecord {
   if (watcherCopies.has(source)) return source;
   const copy: WatcherCopy = { current: source, copied: false };
   const mutable = (): ChatWatcherRecord => materializeWatcherCopy(copy);
-  // The traps never read the target. A frozen cached row (tests freeze them)
-  // would bind every trap to its non-configurable fields, so it gets a plain
-  // stand-in instead.
   const target: ChatWatcherRecord = Object.isFrozen(source)
     ? { ...source }
     : source;
@@ -1351,8 +1601,6 @@ function wrapCowWatcher(source: ChatWatcherRecord): ChatWatcherRecord {
         found && typeof found.value === 'object' && found.value !== null
           ? Reflect.getOwnPropertyDescriptor(mutable(), key)
           : found;
-      // A proxy may report a field as non-configurable only when its target
-      // pins that field too; a frozen cached row's fields are not pinned there.
       return descriptor && { ...descriptor, configurable: true };
     },
   });
@@ -1368,19 +1616,11 @@ function materializeWatcherCopy(copy: WatcherCopy): ChatWatcherRecord {
   return copy.current;
 }
 
-/** A private plain record for delivery outside the mutation step. */
 function unwrapCowWatcher(row: ChatWatcherRecord): ChatWatcherRecord {
   const copy = watcherCopies.get(row);
   return copy ? materializeWatcherCopy(copy) : row;
 }
 
-/**
- * A mutation's result leaves the queue for delivery, IPC and observers, where
- * a copy-on-write view would throw on structured clone. Replace every view in
- * the result (the result itself, or a member of an array or plain object up to
- * two levels down) with its private plain row, so a step that returns a row
- * without {@link unwrapCowWatcher} cannot leak a proxy.
- */
 function releaseCowWatcherViews<T>(result: T): T {
   const holder = { result };
   releaseCowWatcherViewsIn(holder, 0);
@@ -1391,7 +1631,6 @@ function releaseCowWatcherViews<T>(result: T): T {
   return holder.result;
 }
 
-/** Tests only: whether a view is left anywhere the release walk doesn't reach. */
 function holdsCowWatcherView(value: unknown, seen: Set<object>): boolean {
   if (typeof value !== 'object' || value === null || seen.has(value))
     return false;
@@ -1423,7 +1662,6 @@ function releaseCowWatcherViewsIn(container: object, depth: number): void {
   }
 }
 
-/** Read-only plain view of a row without triggering a copy-on-write clone. */
 function peekCowWatcher(row: ChatWatcherRecord): ChatWatcherRecord {
   return watcherCopies.get(row)?.current ?? row;
 }
@@ -1451,18 +1689,12 @@ function isUnseenAutomationRun(
   );
 }
 
-/** Mark a queued delivery as an App Advisor prompt run (see the type). */
 function markAppAdvisorPromptDelivery(watcher: AppAdvisorWatcher): void {
   if (watcher.pendingLocalDelivery) {
     watcher.pendingLocalDelivery.appAdvisorPrompt = true;
   }
 }
 
-/**
- * Advance the existing watcher event cursor after withholding an automation
- * run. `firedAt` is already the durable last-fire cursor; no access preference
- * or run payload is added to the persisted watcher shape.
- */
 function markAutomationRunWithheld(
   watcher: AppAdvisorWatcher,
   completedAt?: string,
@@ -1485,10 +1717,6 @@ function markAutomationRunWithheld(
   }
 }
 
-/**
- * Chat-level match: the watchers a chat subscribes to, including those its
- * managed delegates created. This is the user's view of a chat's watchers.
- */
 function isSameDestination(
   watcher: AppAdvisorWatcher,
   destination: WatcherDestinationFilter,
@@ -1510,17 +1738,10 @@ function isSameDestination(
   );
 }
 
-/**
- * The managed delegate that receives this watcher's notifications, if any.
- */
 function recipientDelegationId(watcher: AppAdvisorWatcher): string | undefined {
   return watcher.destination.delegationId;
 }
 
-/**
- * Agent tools supply only the subscribing chat's ids; name it from its tab so
- * the user's watcher list does not read "Untitled chat".
- */
 function withDestinationChatTitle(
   destination: AppAdvisorWatcherDestination,
 ): Promise<AppAdvisorWatcherDestination> {
@@ -1541,24 +1762,15 @@ async function readDestinationChatTitle(
   )
     return destination;
   try {
-    const tab = (
-      await readChatTabsForSavedReference(
-        destination.projectId,
-        destination.worktreeId,
-      )
-    ).tabs.find((candidate) => candidate.id === destination.chatId);
+    const { projectId, worktreeId, chatId } = currentDestination(destination);
+    const tab = await readSessionChatSettings(projectId, worktreeId, chatId);
     const chatTitle = optionalTrimmed(tab?.title);
     return chatTitle ? { ...destination, chatTitle } : destination;
   } catch {
-    // The title is display-only; the ids still identify the chat.
     return destination;
   }
 }
 
-/**
- * Agent ownership: the same chat and the same recipient. A root chat never
- * owns its delegates' watchers, and one delegate never owns another's.
- */
 function isSameRecipient(
   watcher: AppAdvisorWatcher,
   destination: AppAdvisorWatcherDestination,
@@ -1572,7 +1784,6 @@ function isSameRecipient(
   );
 }
 
-/** A live delegate watcher whose recipient's delegation store is in scope. */
 function isLiveDelegateWatcherInScope(
   watcher: AppAdvisorWatcher,
   projectId: string,
@@ -1591,7 +1802,6 @@ function isLiveDelegateWatcherInScope(
   );
 }
 
-/** A supplied recipient must be a real delegation id outside App Advisor. */
 const STANDALONE_SENTINEL_DESTINATION_ERROR =
   'Watcher destinations must use a real project id, not the standalone sentinel.';
 
@@ -1622,25 +1832,12 @@ function isCustomBotWatcherTarget(target: unknown): boolean {
   return botId !== null && botId !== APP_ADVISOR_BOT_ID && isBotId(botId);
 }
 
-/**
- * CAN-9532: a custom Bot's chat may receive pipeline, hook, (CAN-9572)
- * automation-run and (CAN-9632) wakeup and command watchers; their rows are
- * admitted for that Bot on every write and delivery re-checks it at the
- * send. A refusal at fire or delivery time ends the row
- * ({@link endRefusedCustomBotRow}). These stay refused: a watcher that
- * watches a custom Bot's chat or scope (the canonical `bot_*` triggers cover
- * that), a legacy chat watcher delivering to a custom Bot (the canonical
- * `project_*` / `bot_*` triggers cover that), new-chat-started watchers
- * included, and a command that would run in a custom Bot's own folder.
- */
 const CUSTOM_BOT_LEGACY_WATCHER_REFUSAL =
   "This watcher can't be used with a custom Bot. To watch chats, use a project_* or bot_* chat watcher trigger.";
 
-/** CAN-9632: a command runs in its execution scope, never a Bot's folder. */
 const CUSTOM_BOT_FOLDER_COMMAND_REFUSAL =
   "A command watcher can't run in a custom Bot's own folder. Select a project worktree, then watch the command.";
 
-/** Why a custom Bot's chat can't arm a watcher of `trigger`, if it can't. */
 function customBotDestinationRefusal(trigger: unknown): string | undefined {
   if (isLegacyChatTrigger(trigger)) return CUSTOM_BOT_LEGACY_WATCHER_REFUSAL;
   return undefined;
@@ -1652,12 +1849,10 @@ const PRIOR_PROCESS_AUTOMATION_NOTE =
 const DAEMON_RECOVERY_AUTOMATION_NOTE =
   'The dispatched work completed while watcher storage was recovering. Check the saved outcome before taking further action.';
 
-/** Why a custom Bot's watcher ended without delivering (CAN-9532). */
 const CUSTOM_BOT_UNAVAILABLE_FAILURE =
   'Bot unavailable: Bots is off, the Bot was archived or deleted, or the account changed.';
 const CUSTOM_BOT_CHAT_GONE_FAILURE =
   'Bot chat unavailable: the chat this watcher wakes was deleted or archived.';
-/** CAN-9632: a check of the chat failed, so the row ends (fail closed). */
 const CUSTOM_BOT_CHAT_UNREADABLE_FAILURE =
   "Bot chat unavailable: the chat this watcher wakes couldn't be read.";
 
@@ -1674,29 +1869,16 @@ const CUSTOM_BOT_TERMINAL_CHAT_REFUSAL =
   "This Bot chat uses the terminal interface, which can't receive watcher messages. Arm the watcher from a Bot chat that uses the chat interface.";
 const CUSTOM_BOT_CHAT_GONE_REFUSAL =
   "This Bot chat was deleted or archived, so a watcher can't wake it. Arm the watcher from a Bot chat that is open.";
-/** CAN-9632: the chat became terminal-backed after the row was armed. */
 const CUSTOM_BOT_TERMINAL_CHAT_FAILURE =
   "Bot chat unavailable: the chat this watcher wakes uses the terminal interface, which can't receive watcher messages.";
 
-/**
- * CAN-9632, the one chat predicate of a custom Bot row after arming: why the
- * row ends, from what {@link customBotDestinationChatRefusal} (delivery's
- * check) refuses, or undefined when delivery would take it. Fail closed: a
- * check that throws ends the row too.
- */
 async function customBotChatEndReason(
   destination: AppAdvisorWatcherDestination,
 ): Promise<string | undefined> {
-  let refusal: string | undefined;
-  try {
-    refusal = await customBotDestinationChatRefusal(destination);
-  } catch {
-    return CUSTOM_BOT_CHAT_UNREADABLE_FAILURE;
-  }
+  const refusal = await customBotDestinationChatRefusal(destination);
   return refusal === undefined ? undefined : customBotChatFailure(refusal);
 }
 
-/** The ended row's reason for a {@link customBotDestinationChatRefusal}. */
 function customBotChatFailure(refusal: string): string {
   return refusal === CUSTOM_BOT_TERMINAL_CHAT_REFUSAL
     ? CUSTOM_BOT_TERMINAL_CHAT_FAILURE
@@ -1713,19 +1895,10 @@ type WatcherWriteEffect =
   | {
       target: Exclude<BotEffectTarget, { kind: 'unresolved' }>;
       admission: BotEffectAdmission | undefined;
-      guardLegacyPublication?: boolean;
-      /** IDs of new rows to write as {@link ADMISSION_PENDING_ROW_KIND}. */
       admissionPending?: ReadonlySet<string>;
     }
   | { rows: WatcherRowWrites };
 
-/**
- * CAN-7373: a new Bot watcher row is written in this wrapper before the
- * post-write admission recheck, and unwrapped only by a write published under
- * that admission. No reader unwraps it, so a row left behind by a crash or a
- * failed compensating removal never matches, delivers or re-arms, also after
- * a restart or once access returns; the next write drops it.
- */
 const ADMISSION_PENDING_ROW_KIND = 'watcher_admission_pending';
 
 function isAdmissionPendingRow(raw: unknown): boolean {
@@ -1772,26 +1945,22 @@ function watcherStoreRowId(row: unknown): string | undefined {
 }
 
 class WatcherRowWrites {
+  constructor(readonly allOrNothing = false) {}
+
   private readonly checks = new Map<string, readonly (() => true)[]>();
   private readonly fences = new Map<string, readonly WatcherStoreBotFence[]>();
   private readonly published = new Set<string>();
   readonly refused = new Set<string>();
-  /** CAN-9532: refused custom Bot rows this write ends instead. */
+  readonly deferred = new Set<string>();
+  private readonly unchecked = new Set<string>();
   readonly ended = new Set<string>();
   private readonly sent = new Set<string>();
-  /**
-   * Why a refused row ends, when its refusal said so: CAN-9632's reason
-   * decided where the refusal was observed, or CAN-9572's reason recorded
-   * with a refusal decided before this write.
-   */
   private readonly reasons = new Map<string, string>();
 
-  /** Whether this write admitted and keeps row `id` (an ended row is not). */
   has(id: string): boolean {
-    return this.checks.has(id) && !this.ended.has(id);
+    return this.checks.has(id) && !this.ended.has(id) && !this.deferred.has(id);
   }
 
-  /** Whether this write stores row `id`: admitted, or ended. */
   includes(id: string): boolean {
     return this.checks.has(id);
   }
@@ -1807,73 +1976,43 @@ class WatcherRowWrites {
     return false;
   }
 
-  /**
-   * CAN-9532: row `id` was already sent, so if its write is refused it ends
-   * as fired, not failed ({@link endRefusedCustomBotRow}).
-   */
   noteSent(id: string): void {
     this.sent.add(id);
   }
 
-  /**
-   * CAN-9532: row `id`'s delivery was refused (for example its Bot chat is
-   * gone while its Bot is live), so this write ends it like a refused row
-   * ({@link endRefusedCustomBotRows}). CAN-9632: `reason`, decided where
-   * the refusal was observed, is what it ends with; without one it is read
-   * then ({@link refusedCustomBotRowReason}).
-   */
   refuseDelivery(id: string, reason?: string): void {
     this.refuse(id);
     if (reason !== undefined) this.reasons.set(id, reason);
   }
 
-  /** CAN-9632: the reason row `id`'s refusal carries, if it carries one. */
   refusalReason(id: string): string | undefined {
     return this.reasons.get(id);
   }
 
-  /**
-   * CAN-9632, the one admission of a custom Bot row at a scheduler step (and
-   * the delivery catch's fallback): its write admission ({@link admit}), and
-   * its chat resolved as delivery resolves it
-   * ({@link customBotChatEndReason}). Any chat delivery would refuse (gone,
-   * or terminal-backed) refuses the row with that reason; a chat that
-   * resolves but isn't loaded doesn't, so its delivery keeps its retry. Fail
-   * closed: a check that throws refuses the row too. A refused row is ended
-   * by this write. Other rows take {@link admit} alone.
-   */
-  async admitDeliverable(row: AppAdvisorWatcher): Promise<boolean> {
+  async admitDeliverable(
+    row: AppAdvisorWatcher,
+    unreadChatWaits = false,
+  ): Promise<boolean> {
     if (!isCustomBotRow(row)) return this.admit(row);
-    let admitted: boolean;
-    try {
-      admitted = await this.admit(row);
-    } catch {
-      this.refuseDelivery(row.id);
-      return false;
-    }
+    const admitted = await this.admit(row);
     if (!admitted) return false;
-    const endReason = await customBotChatEndReason(row.destination);
+    let endReason: string | undefined;
+    try {
+      endReason = await customBotChatEndReason(row.destination);
+    } catch (error) {
+      if (!unreadChatWaits || !uncertainDelivery(error)) throw error;
+      return true;
+    }
     if (endReason === undefined) return true;
     this.refuseDelivery(row.id, endReason);
     return false;
   }
 
-  /**
-   * CAN-9572: row `id`'s refusal was already decided, with `reason`, so this
-   * write ends it ({@link endRefusedCustomBotRows}) and never checks its
-   * admission again: a Bot back by now can't turn it into a delivery.
-   */
   endRecordedRefusal(id: string, reason: string): void {
     this.reasons.set(id, reason);
     this.refuse(id);
   }
 
-  /**
-   * CAN-9910: guard an admitted row against a recorded refusal arriving
-   * before publication commits. Checked synchronously at `assertBeforePublish`
-   * and `checkAdmissionForStage`; if refused, the row ends with that reason
-   * instead of publishing or delivering.
-   */
   addRecordedRefusalGuard(
     id: string,
     readRefusal: () => string | undefined,
@@ -1893,41 +2032,87 @@ class WatcherRowWrites {
     this.checks.set(id, [...existing, guard]);
   }
 
-  /**
-   * CAN-9532, the one place a refused custom Bot row write goes: the store
-   * write calls this before every publication attempt, so a refusal at
-   * `admit` and one at publication after staging end the same way, in any
-   * mutation. Each refused live custom Bot row takes its terminal transition
-   * ({@link endRefusedCustomBotRow}) and is stored without Bot admission;
-   * ending only makes it terminal and drops what it would deliver.
-   */
   async endRefusedCustomBotRows(
     file: AppAdvisorWatchersFile,
     previousRows: ReadonlyMap<string, AppAdvisorWatcher>,
   ): Promise<void> {
     for (const id of Array.from(this.refused)) {
       const stored = previousRows.get(id);
+      if (!stored || COMPLETED_STATUSES.has(stored.status)) continue;
+      let row = file.watchers.find((watcher) => watcher.id === id);
+      const custom = isCustomBotRow(stored);
       if (
-        !stored ||
-        !isCustomBotRow(stored) ||
-        COMPLETED_STATUSES.has(stored.status)
+        !custom &&
+        !(
+          stored.status === 'active' &&
+          isCustomBotWatcherTarget(stored.destination) &&
+          githubRuntimeStateOf(row)?.pendingDelivery
+        )
       )
         continue;
-      let row = file.watchers.find((watcher) => watcher.id === id);
       if (!row) {
-        // `stored` is a cached snapshot row; edit it through a private view.
         row = wrapCowWatcher(stored);
         file.watchers.push(row);
       }
-      await endRefusedCustomBotRow(
-        row,
-        this.sent.has(id),
-        this.reasons.get(id),
-      );
+      let reason = this.reasons.get(id);
+      if (!reason && !this.sent.has(id)) {
+        try {
+          reason = await refusedCustomBotRowReason(stored);
+        } catch (error) {
+          if (!(error instanceof WatcherPreparationError)) throw error;
+          this.deferred.add(id);
+          if (
+            stored.status === 'active' &&
+            ((row.status === 'firing' &&
+              (row.pendingLocalDelivery ||
+                githubRuntimeStateOf(row)?.pendingDelivery)) ||
+              (row.runtimeState?.kind === 'automation_run' &&
+                !stored.runtimeState))
+          ) {
+            this.checks.set(id, []);
+            this.refused.delete(id);
+          }
+          continue;
+        }
+      }
+      if (!custom) continue;
+      await endRefusedCustomBotRow(row, this.sent.has(id), reason);
       this.refused.delete(id);
       this.ended.add(id);
       this.checks.set(id, []);
       this.fences.set(id, []);
+    }
+  }
+
+  async admitOrSkip(
+    row: AppAdvisorWatcher,
+    ...scopes: unknown[]
+  ): Promise<boolean> {
+    try {
+      return await this.admit(row, ...scopes);
+    } catch (error) {
+      if (!(error instanceof WatcherPreparationError)) throw error;
+      this.unchecked.add(row.id);
+      return false;
+    }
+  }
+
+  couldNotCheck(id: string): boolean {
+    return this.unchecked.has(id) || this.deferred.has(id);
+  }
+
+  async admitEvent(row: AppAdvisorWatcher): Promise<boolean> {
+    try {
+      return await this.admit(row);
+    } catch (error) {
+      if (
+        !(error instanceof WatcherPreparationError) ||
+        row.status !== 'active'
+      )
+        throw error;
+      this.deferred.add(row.id);
+      this.checks.set(row.id, []);
+      return true;
     }
   }
 
@@ -1971,7 +2156,7 @@ class WatcherRowWrites {
                 [address],
               );
             } else {
-              await ensureBotRegistryLoaded();
+              await loadWatcherBot(target.botId);
               admission = captureLocalBotEffectAdmission(target.botId);
             }
             if (!admission) return this.refuse(id);
@@ -2176,6 +2361,50 @@ class WatcherRowWrites {
   }
 }
 
+function uncheckedWatcherError(): WatcherPreparationError {
+  return new WatcherPreparationError("Couldn't check this watcher. Try again.");
+}
+
+function stoppedWatcherError(): WatcherPreparationError {
+  return new WatcherPreparationError(WATCHER_STOPPED_REMOVAL_QUEUED);
+}
+
+function untoldDeletionError(cause: unknown): Error {
+  logMainProcessWarn(
+    "A deleted watcher's chat couldn't be told.",
+    errorKindForLog(cause),
+  );
+  return withCause(new Error(WATCHER_DELETED_CHAT_NOT_TOLD), cause);
+}
+
+function startsCommand({ target, runtimeState }: AppAdvisorWatcher): boolean {
+  return (
+    target.kind === 'command_watch' &&
+    !(
+      runtimeState?.kind === 'local_watcher' &&
+      (runtimeState.pendingDelivery !== undefined ||
+        runtimeState.running === true)
+    )
+  );
+}
+
+function skipUnavailableRow(error: unknown): false {
+  if (!(error instanceof WatcherPreparationError)) throw error;
+  return false;
+}
+
+function keptStatus(writes: WatcherRowWrites, id: string): DeleteWatcherStatus {
+  return writes.couldNotCheck(id) ? 'busy' : 'not_found';
+}
+
+function busyIds(
+  unsettled: ReadonlyMap<string, DeleteWatcherStatus>,
+): string[] {
+  return Array.from(unsettled)
+    .filter(([, status]) => status === 'busy')
+    .map(([id]) => id);
+}
+
 function watcherBatchEffectTarget(
   destination: AppAdvisorWatcherDestination,
   targets: readonly unknown[],
@@ -2187,7 +2416,6 @@ function watcherBatchEffectTarget(
   return resolveBotEffectTarget(botId ? { botId } : destination);
 }
 
-/** A synchronous current-ness check for an admission predicate. */
 function botAdmissionIsCurrent(admission: BotEffectAdmission): boolean {
   try {
     return admission.assertCurrent();
@@ -2204,6 +2432,35 @@ function combineWatcherAdmissions(
   );
 }
 
+async function loadWatcherBot(botId: string): Promise<void> {
+  if (botId === APP_ADVISOR_BOT_ID || !isBotId(botId))
+    return ensureBotRegistryLoaded();
+  const { status } = await readBotRegistryLoadState(
+    getBotRegistryStore(),
+    botId,
+    { readOnly: true },
+  ).catch((cause: unknown) => {
+    throw withCause(
+      new WatcherPreparationError('Could not read the Bot registry.'),
+      cause,
+    );
+  });
+  if (status !== 'loaded')
+    throw new WatcherPreparationError('Could not read the Bot registry.');
+}
+
+function rethrowBotAccess(error: unknown): never {
+  if (
+    error instanceof ChatWatcherAccessError &&
+    error.reason === 'runtime_unavailable'
+  )
+    throw withCause(
+      new WatcherPreparationError('Could not check Bot access.'),
+      error,
+    );
+  throw error;
+}
+
 async function requireLiveBotWatcherTargets(
   recipient: TrustedChatWatcherRecipient,
   targets: readonly unknown[],
@@ -2215,12 +2472,9 @@ async function requireLiveBotWatcherTargets(
     }),
   );
   if (!botIds.size) return undefined;
-  const admission = await captureChatWatcherBotAdmission(recipient);
-  try {
-    await ensureBotRegistryLoaded();
-  } catch {
-    throw new BotWatcherTargetUnavailableError();
-  }
+  const admission =
+    await captureChatWatcherBotAdmission(recipient).catch(rethrowBotAccess);
+  for (const botId of botIds) await loadWatcherBot(botId);
   return admitBotEffect(admission, () => {
     for (const botId of botIds) requireBot(botId);
     const admissions: BotEffectAdmission[] = [];
@@ -2313,12 +2567,10 @@ function localScopeKey(projectId: string, worktreeId: string): string {
   ]);
 }
 
-/** The fence a release lifts: a workspace deletion's block or one scope key. */
 type LocalFence =
   | { kind: 'workspace'; projectId: string }
   | { kind: 'scope'; scopeKey: string };
 
-/** The watchers whose cancellation the fence under `key` holds. */
 function fenceWatchers(
   fences: Map<string, Set<string>>,
   key: string,
@@ -2326,6 +2578,12 @@ function fenceWatchers(
   const started = fences.get(key) ?? new Set<string>();
   fences.set(key, started);
   return started;
+}
+
+interface LocalDelete {
+  commandIds: Set<string>;
+  cancellableIds: readonly string[];
+  markedIds: Set<string>;
 }
 
 interface LocalWatcherScope {
@@ -2439,26 +2697,194 @@ function localWatcherScopeExists(scope: LocalWatcherScope): Promise<boolean> {
         scope.createdAt,
       );
     }
-    const createdAt = await localWatcherScopeCreatedAt(scope);
+    const entry = await readExistingWorkEntryIdentityStrict(
+      resolveCoworkWorkspaceId(scope.projectId),
+      scope.worktreeId,
+    );
+    if (entry.status === 'missing_file')
+      throw new WatcherPreparationError('The Work Entry registry is missing.');
     return (
-      createdAt !== null &&
-      (scope.createdAt === undefined || createdAt === scope.createdAt)
+      entry.status === 'present' &&
+      (scope.createdAt === undefined || entry.createdAt === scope.createdAt)
     );
   });
 }
 
-/**
- * The stamp of the Bots that started the turn arming a row for
- * `destination` now (CAN-10162 C3). The arming chat is the destination: a
- * watcher wakes the chat that armed it. Read only on an agent's tool path;
- * a row a person arms (`setup` without `armedByAgentTurn`) is not stamped.
- * Outside a Bot chat it is the turn's own Bots, and empty for a person's
- * turn or an arming runtime not declared a chat turn (C4).
- */
+function isBotHomeScope(scope: LocalWatcherScope): boolean {
+  return (
+    scope.worktreeId === BOT_PRIMARY_SCOPE_ID && isBotProjectId(scope.projectId)
+  );
+}
+
+class BotRegistryUnreadableError extends Error {
+  constructor(
+    readonly code: 'bot_registry_unreadable' | 'bot_registry_unsupported',
+  ) {
+    super('The Bot registry could not be read.');
+  }
+}
+
+function waitsForNextStart(error: unknown): boolean {
+  return (
+    error instanceof BotRegistryUnreadableError &&
+    error.code === 'bot_registry_unsupported'
+  );
+}
+
+function watcherScopeReadFailureCode(error: unknown): string {
+  const code = getErrorCode(error);
+  return code !== undefined && /^[\w-]{1,64}$/.test(code)
+    ? code
+    : 'chat_unreadable';
+}
+
+async function botHomeChatExists(
+  destination: AppAdvisorWatcherDestination,
+): Promise<boolean> {
+  const botId = botIdForProjectId(destination.projectId);
+  if (botId === null) return false;
+  if (botId !== APP_ADVISOR_BOT_ID) {
+    const { status, record } = await readBotRegistryLoadState(
+      getBotRegistryStore(),
+      botId,
+      { readOnly: true },
+    );
+    if (status !== 'loaded')
+      throw new BotRegistryUnreadableError(
+        status === 'unsupported'
+          ? 'bot_registry_unsupported'
+          : 'bot_registry_unreadable',
+      );
+    if (
+      record === null ||
+      record.deletedAt !== null ||
+      record.archive?.state === 'archived'
+    )
+      return false;
+  }
+  const { live } = await readSessionChatIds(
+    destination.projectId,
+    BOT_PRIMARY_SCOPE_ID,
+  );
+  return live.some(
+    ({ id, kind }) => id === destination.chatId && kind !== 'file',
+  );
+}
+
+const ORCHESTRATOR_HOME_RETRY_MS = 30_000;
+
+const ORCHESTRATOR_HOME_WAIT_MS = 15 * 60_000;
+
+async function isOrchestratorHomeUnresolved(
+  destination: AppAdvisorWatcherDestination,
+): Promise<boolean> {
+  if (
+    !isBotHomeScope(destination) ||
+    botIdForProjectId(destination.projectId) !== APP_ADVISOR_BOT_ID ||
+    !isBotsExperimentEnabled()
+  )
+    return false;
+  try {
+    if (!(await botHomeChatExists(destination))) return false;
+    const { status } = await readBotRegistryLoadState(
+      getBotRegistryStore(),
+      APP_ADVISOR_BOT_ID,
+      { readOnly: true },
+    );
+    return status === 'unreadable';
+  } catch {
+    return true;
+  }
+}
+
+function isLocalWatcherBeingCancelled(watcher: AppAdvisorWatcher): boolean {
+  return (
+    (watcher.status === 'active' || watcher.status === 'firing') &&
+    watcher.runtimeState?.kind === 'local_watcher' &&
+    watcher.runtimeState.cancellationPending !== undefined
+  );
+}
+
+async function missingRegistryScopeExists(
+  workspaceId: string,
+): Promise<false | undefined> {
+  if (isBotProjectId(workspaceId) || workspaceId === STANDALONE_CHAT_PROJECT_ID)
+    return undefined;
+  const { isWorkspaceRemovalRecorded } =
+    await import('../lib/removed-workspace-evidence');
+  return (await isWorkspaceRemovalRecorded(workspaceId)) ? false : undefined;
+}
+
+async function cancelledWatcherScopeExists(
+  { destination, target }: AppAdvisorWatcher,
+  scope: LocalWatcherScope,
+): Promise<boolean | undefined> {
+  if (isBotHomeScope(destination)) {
+    if (!(await botHomeChatExists(destination))) return false;
+    if (isBotHomeScope(scope) && scope.projectId === destination.projectId)
+      return true;
+  }
+  if (target.kind === 'command_watch') return localWatcherScopeExists(scope);
+  return withinChatWaitPhase('scope_resolution', async () => {
+    scope = currentLocalWatcherScope(scope);
+    let createdAt: string | undefined;
+    let complete = true;
+    if (isWorkEntryWorkspace(scope.projectId)) {
+      const workspaceId = isBotProjectId(scope.projectId)
+        ? scope.projectId
+        : resolveCoworkWorkspaceId(scope.projectId);
+      const entry = await readExistingWorkEntryIdentityStrict(
+        workspaceId,
+        scope.worktreeId,
+      );
+      if (entry.status === 'missing_file')
+        return missingRegistryScopeExists(workspaceId);
+      if (entry.status === 'absent') return false;
+      createdAt = entry.createdAt;
+    } else {
+      const row = await readWorkspaceWorktreeIdentity(
+        scope.projectId,
+        scope.worktreeId,
+      );
+      if (row.authority === 'absent')
+        return missingRegistryScopeExists(scope.projectId);
+      if (row.authority === 'unreadable') return undefined;
+      createdAt = row.createdAt;
+      complete = row.authority === 'ok';
+    }
+    const exists =
+      createdAt !== undefined &&
+      (scope.createdAt === undefined || createdAt === scope.createdAt);
+    return exists || complete ? exists : undefined;
+  });
+}
+
+const WATCHER_BOTS_UNREAD =
+  "The Bots behind this watcher can't be read, so it did nothing. Set up the watcher again.";
+
+function watcherLostItsBots({
+  botModeOrigins,
+  botModeOriginsRequired,
+}: Pick<
+  AppAdvisorWatcher,
+  'botModeOrigins' | 'botModeOriginsRequired'
+>): boolean {
+  if (botModeOriginsRequired === undefined) return false;
+  const saved = parseBotModeOrigins(botModeOrigins);
+  return saved.kind !== 'set' || saved.origins.length === 0;
+}
+
 async function armingBotModeOrigins(
   destination: AppAdvisorWatcherDestination,
   armedBy: WatcherArmingCaller,
-): Promise<Pick<AppAdvisorWatcher, 'botModeOrigins'>> {
+): Promise<
+  Pick<AppAdvisorWatcher, 'botModeOrigins' | 'botModeOriginsRequired'>
+> {
+  if (armedBy.startedByBots)
+    return {
+      botModeOrigins: armedBy.startedByBots,
+      botModeOriginsRequired: true,
+    };
   const stamp = await readBotModeOriginsStamp({
     projectId: destination.projectId,
     worktreeId: destination.worktreeId,
@@ -2468,11 +2894,6 @@ async function armingBotModeOrigins(
   return stamp === undefined ? {} : { botModeOrigins: stamp };
 }
 
-/**
- * The next `rateLimitedUntil` for a GitHub watcher after one observation
- * cycle: the latest pause reported, else cleared by any successful read,
- * else unchanged.
- */
 function nextGitHubRateLimitedUntil(
   entries: ReadonlyArray<
     GitHubPullRequestObservationItem | GitHubWorkflowRunObservationItem
@@ -2511,7 +2932,6 @@ const DISPLAY_METADATA_CALLER: CanopyCallerDescriptor = {
   grants: ['core.workspace.read', 'core.worktree.read'],
 };
 
-/** Best-effort display metadata through the W5 reads (CAN-5478). */
 async function readWorktreeDisplayMetadata(
   projectId: string,
   worktreeId: string,
@@ -2527,9 +2947,7 @@ async function readWorktreeDisplayMetadata(
     if (workspaceName) {
       metadata.workspaceName = workspaceName;
     }
-  } catch {
-    // Best-effort display metadata only.
-  }
+  } catch {}
 
   try {
     const { legacyResult } =
@@ -2541,9 +2959,7 @@ async function readWorktreeDisplayMetadata(
     if (branchName) {
       metadata.worktreeBranchName = branchName;
     }
-  } catch {
-    // Best-effort display metadata only.
-  }
+  } catch {}
 
   return metadata;
 }
@@ -2793,14 +3209,6 @@ function validateRequiredTargetFields(
   return null;
 }
 
-/**
- * Whether an existing watcher satisfies a dedupe hit for a new setup request.
- * An `automation_run` watcher already latched to a specific run — correlated
- * (runtime state) or mid-fire (status `firing`) — does NOT: run events only
- * claim active, uncorrelated watchers, so reusing it would leave the new
- * request's run with no watcher to fire. Non-automation kinds keep the
- * original behavior (a firing pipeline/chat watcher still dedupes).
- */
 function watcherSatisfiesDedupe(watcher: AppAdvisorWatcher): boolean {
   if (watcher.target.kind !== 'automation') return true;
   return (
@@ -2893,9 +3301,6 @@ function validateWatcherInput(
     if (destination.projectId === STANDALONE_CHAT_PROJECT_ID) {
       return STANDALONE_SENTINEL_DESTINATION_ERROR;
     }
-    // Pipeline and hook watchers stay scoped to the destination's own
-    // worktree; chat-completion, new-chat-started, and automation-run
-    // watchers may target any workspace (REG-2821).
     if (
       entry.trigger === 'worktree_pipeline_completion' ||
       entry.trigger === 'worktree_hook_triggered'
@@ -2915,7 +3320,6 @@ function validateWatcherInput(
     }
   }
 
-  // Delegates inherit their root chat identity for self-watch exclusion.
   const chatReceivesFire = true;
   if (
     chatReceivesFire &&
@@ -3027,10 +3431,6 @@ function findWorktreeChatSession(
 function findStandaloneChatSession(
   target: Extract<AppAdvisorWatcherTarget, { kind: 'standalone_chat' }>,
 ): ChatActiveSessionInfo | undefined {
-  // Native cowork sessions key (workspaceId, workEntryId, chatId); legacy
-  // sentinel sessions key (STANDALONE_CHAT_PROJECT_ID, workspaceId, chatId).
-  // The target is entry-agnostic, so scan all live sessions for either
-  // keying of this workspace + chat.
   return getAllActiveSessionInfos().find(
     (info) =>
       info.chatId === target.chatId &&
@@ -3059,9 +3459,6 @@ async function validateWatcherTargetIsAwaitingFutureEvent(
     entry.target.kind === 'worktree_pipeline' &&
     entry.target.runOn === 'cloud'
   ) {
-    // Orchestrator reaches the cloud runs of every owner the account reads,
-    // so no one owner's runs are its own to watch.
-    // Default Bot only: cloud-run visibility is the Orchestrator's account-wide capability.
     if (entry.target.projectId === APP_ADVISOR_PROJECT_ID)
       return 'Orchestrator cannot watch cloud runs yet. Read them with pipeline.execution_get.';
     return cloudRunWatcherRefusal(entry.target, cloudRunWatcherDeps());
@@ -3115,11 +3512,6 @@ function pipelineExecutionMatchesWorkspaceScope(
   );
 }
 
-/**
- * Look up a scheduled activity by id via the automations service. Imported
- * lazily so the watcher service does not initialize the automations scheduler
- * graph for unrelated watcher operations.
- */
 async function findAutomationActivity(
   automationId: string,
 ): Promise<ScheduledActivity | undefined> {
@@ -3139,11 +3531,6 @@ async function watcherPipelineResources(
   return persistedPipelineContextResources(state, getStoredPipelineBySource);
 }
 
-/**
- * The environment a WatchCommand probe runs with. A delegate's probe gets only
- * the process basics a delegated Claude child's own commands receive, never the
- * host agent environment and its credentials.
- */
 export function localWatcherCommandEnvironment(
   watcher: AppAdvisorWatcher,
 ): NodeJS.ProcessEnv {
@@ -3165,48 +3552,36 @@ export function localWatcherCommandEnvironment(
   });
 }
 
-/**
- * The single resource graph for a watcher. Arming and delivery both authorize it,
- * so a watcher whose delivery would be denied fails when it is created instead
- * of reporting success and silently failing when it fires.
- */
+const ASK_ONCE: AuthorizationFactsReadOptions = { askOnce: true };
+
 async function watcherAuthorizationResources(
   watcher: Pick<
     AppAdvisorWatcher,
     'target' | 'destination' | 'pendingLocalDelivery'
   >,
-  destinationTab: PersistedChatTab | undefined,
+  destinationTab: ChatAuthorizationFacts | undefined,
   phase: 'arm' | 'delivery',
 ): Promise<PipelineContextResource[]> {
-  // Follow-up instructions are local; resolve selected capabilities separately.
   const resources: PipelineContextResource[] = [
     { owner: { shareScope: 'private' } },
   ];
   let destinationModel = destinationTab?.model;
   if (!destinationModel) {
-    // Defer preferences until an older tab without a persisted model needs its
-    // surface default; the renderer can use that model for the follow-up turn.
     const { readPreferencesFile } = await import('../lib/preferences-store');
     const preferences = await readPreferencesFile();
-    // With Bots on, a model-less Bot chat's turn runs on the Default
-    // Bot model (BOTS-26), so that is the model authorized here.
     if (isBotProjectId(watcher.destination.projectId))
       destinationModel = isBotsExperimentEnabled()
         ? readDefaultBotModel(preferences).model
         : preferences.appAdvisorModel;
-    else if (
-      watcher.destination.projectId === STANDALONE_CHAT_PROJECT_ID ||
-      isCoworkWorkspace(watcher.destination.projectId)
-    )
-      destinationModel =
-        preferences.defaultChatModelByProvider?.[
-          preferences.defaultChatProvider
-        ]?.model;
-    else
-      destinationModel =
-        preferences.defaultWorktreeModelByProvider?.[
-          preferences.defaultWorktreeProvider
-        ]?.model;
+    else {
+      const { provider, byProvider } = readModelDefaults(
+        preferences,
+        modelDefaultsScope({
+          coworkProject: isCoworkWorkspace(watcher.destination.projectId),
+        }),
+      );
+      destinationModel = byProvider?.[provider]?.model;
+    }
   }
   if (destinationModel?.startsWith('agent_model_'))
     resources.push({
@@ -3214,13 +3589,13 @@ async function watcherAuthorizationResources(
       requiresHostAuthorization: true,
       capabilities: { model: destinationModel },
     });
-  // Defer the plugin overlay graph until a watcher is authorized.
   const destinationSelections = destinationTab
     ? await (
         await import('../plugins/global-plugin-overlay')
       ).resolveBackgroundChatPluginSelections(
         destinationTab.pluginSelections,
         watcher.destination,
+        phase === 'arm' ? ASK_ONCE : undefined,
       )
     : undefined;
   if (destinationSelections && hasAnySelections(destinationSelections))
@@ -3231,14 +3606,6 @@ async function watcherAuthorizationResources(
     });
   const dispatchedExecutionId =
     watcher.pendingLocalDelivery?.pipelineExecutionId;
-  // A pipelineId-only watcher has no run to inspect until one fires, and an
-  // automation's delivery authorizes the run it dispatched when there is one.
-  // Arming checks what is knowable now; delivery checks what actually fired.
-  // A cloud run watcher's runs have no local record (CAN-6391): a queued
-  // notice is authorized as the owner its run was recorded with, so a
-  // project that changed owner since never receives another owner's run;
-  // arming, and a notice that names no run, as the project's owner, the
-  // only owner whose runs the watcher reaches.
   if (
     watcher.target.kind === 'worktree_pipeline' &&
     watcher.target.runOn === 'cloud'
@@ -3314,8 +3681,6 @@ async function watcherAuthorizationResources(
         action.pipelineSource !== undefined
       )
         resources.push({ owner: undefined });
-      // As at automation preflight, project definitions have no pipeline resource
-      // until dispatch resolves them. A pre-dispatch failure only reports the run.
     }
   }
   return resources;
@@ -3329,7 +3694,6 @@ export function retryTransientWatcherAuthorization(
   return retryTransientAuthorization(decide, sleep);
 }
 
-/** A typed refusal, so tool callers can return its copy instead of failing. */
 function watcherRefusal(
   decision: Extract<ResourceContextDecision, { allow: false }>,
   phase: 'arm' | 'delivery',
@@ -3345,6 +3709,123 @@ function watcherRefusal(
     decision.reason,
     decision.transient === true,
   );
+}
+
+function needsStandaloneAddress({ destination }: ChatWatcherRecord): boolean {
+  return (
+    destination.projectId === STANDALONE_CHAT_PROJECT_ID &&
+    !destination.delegationId
+  );
+}
+
+async function resolveStandaloneDelivery(
+  watcher: ChatWatcherRecord,
+): Promise<ChatWatcherRecord> {
+  return {
+    ...watcher,
+    destination: await resolveStandaloneDestination(watcher.destination),
+  };
+}
+
+function watcherChatOwner(
+  projectId: string,
+  chatId: string,
+): ReturnType<typeof resolveWorkEntryForChat> {
+  return resolveWorkEntryForChat(projectId, chatId, {
+    requireRegistry: true,
+  }).catch((cause: unknown) => {
+    throw withCause(
+      new WatcherPreparationError(
+        cause instanceof Error
+          ? cause.message
+          : 'Could not read the chat owner.',
+      ),
+      cause,
+    );
+  });
+}
+
+class WatcherChatUnlistedError extends WatcherPreparationError {
+  constructor() {
+    super(
+      "This project's list of tasks is missing, so the chat couldn't be found. The message will be sent when the list is back.",
+    );
+  }
+}
+
+async function isWorkEntryListMissing(projectId: string): Promise<boolean> {
+  const { status } = await readExistingWorkEntryIdentityStrict(
+    projectId,
+    COWORK_HOME_WORKTREE_ID,
+  );
+  return status === 'missing_file';
+}
+
+async function isProjectDeleted(projectId: string): Promise<boolean> {
+  if (!isCoworkWorkspaceIdInMigrationMap(projectId)) return false;
+  const { readWorkspaceIndexStoredDetailed } =
+    await import('../lib/sidebar-items');
+  const { entries, authority } = await readWorkspaceIndexStoredDetailed();
+  if (authority !== 'ok' || entries.some(({ id }) => id === projectId))
+    return false;
+  return isWorkspaceManifestAbsent(projectId);
+}
+
+async function resolveStandaloneDestination(
+  destination: AppAdvisorWatcherDestination,
+): Promise<AppAdvisorWatcherDestination> {
+  const projectId = resolveCoworkWorkspaceId(
+    destination.projectId === STANDALONE_CHAT_PROJECT_ID
+      ? destination.worktreeId
+      : destination.projectId,
+  );
+  const resolve = async (): Promise<string> => {
+    const owner = await watcherChatOwner(projectId, destination.chatId).catch(
+      async (error: unknown) => {
+        if (!(await isWorkEntryListMissing(projectId))) throw error;
+        if (await isProjectDeleted(projectId)) throw new WatcherChatGoneError();
+        return undefined;
+      },
+    );
+    if (owner?.entryId) return owner.entryId;
+    const { live, archived } = await readSessionChatIds(
+      projectId,
+      COWORK_HOME_WORKTREE_ID,
+    );
+    if (!live.some((tab) => tab.id === destination.chatId)) {
+      if (!owner) throw new WatcherChatUnlistedError();
+      if (
+        archived &&
+        !owner.archivedInEntryId &&
+        !archived.has(destination.chatId)
+      )
+        throw new WatcherChatGoneError();
+      throw new WatcherPreparationError(
+        'The owning Work Entry could not be found.',
+      );
+    }
+    return COWORK_HOME_WORKTREE_ID;
+  };
+  try {
+    const worktreeId = await withWatcherDeliveryDeadline(
+      resolve(),
+      10_000,
+      'Watcher destination lookup timed out.',
+    );
+    return { ...destination, projectId, worktreeId };
+  } catch (error) {
+    if (
+      error instanceof WatcherChatGoneError ||
+      error instanceof WatcherChatUnlistedError
+    )
+      throw error;
+    throw withCause(
+      new WatcherPreparationError(
+        'The watcher destination could not be resolved.',
+      ),
+      error,
+    );
+  }
 }
 
 export async function authorizeWatcherDelivery(
@@ -3364,52 +3845,103 @@ export async function authorizeWatcherDelivery(
         )
       : undefined;
   if (!backgroundExecutionContextEnabled()) return admission;
+  const account =
+    target.kind === 'non_bot' ? captureLocalBotEffectAdmission() : undefined;
   const currentRecipient = currentDestination(watcher.destination);
-  const destinationTab = await findPersistedChatTab(
+  const destinationTab = await findChatAuthorizationFacts(
     currentRecipient.projectId,
     currentRecipient.worktreeId,
     currentRecipient.chatId,
+  ).catch((error: unknown) =>
+    holdUnreadChat(
+      watcher.destination,
+      {
+        deliveryId: pendingDeliveryIdOf(watcher),
+        heldSince: heldSinceOf(watcher),
+      },
+      error,
+    ),
   );
   const resources = await watcherAuthorizationResources(
     watcher,
     destinationTab?.tab,
     'delivery',
   );
-  const authorization = await retryTransientWatcherAuthorization(() =>
-    authorizeBackgroundExecution(
-      watcher.executionContext,
-      resources,
-      currentRecipient,
-    ),
-  );
-  if (!authorization.allow) throw watcherRefusal(authorization, 'delivery');
-  if (destinationTab && watcher.executionContext !== undefined) {
-    // Defer the heavy chat-state repository/transcript graph until a flagged delivery.
-    const { getChatStateService } =
-      await import('../services/chat-state-service');
-    await runResolvedBotEffect(target, admission, (beforePublish) =>
-      getChatStateService().updateCompatibilityTab(
-        {
-          projectId: destinationTab.projectId,
-          worktreeId: destinationTab.worktreeId,
-        },
-        watcher.destination.chatId,
-        (tab) => ({ ...tab, executionContext: watcher.executionContext }),
-        undefined,
-        { metadataOnly: true, beforePublish },
+  const checkAccess = async (): Promise<void> => {
+    const authorization = await retryTransientWatcherAuthorization(() =>
+      authorizeBackgroundExecution(
+        watcher.executionContext,
+        resources,
+        currentRecipient,
       ),
     );
+    if (!authorization.allow) throw watcherRefusal(authorization, 'delivery');
+    account?.assertCurrent();
+  };
+  await checkAccess();
+  if (destinationTab && watcher.executionContext !== undefined) {
+    const scope = {
+      projectId: destinationTab.projectId,
+      worktreeId: destinationTab.worktreeId,
+    };
+    const { executionContext } = watcher;
+    const { setDaemonChatExecutionContext } =
+      await import('../canopy-runtime/daemon-chat-scope-context-route');
+    await runResolvedBotEffect(target, admission, async (beforePublish) => {
+      const timeout = 10_000;
+      let expired = false;
+      try {
+        await withWatcherDeliveryDeadline(
+          setDaemonChatExecutionContext(
+            scope,
+            watcher.destination.chatId,
+            executionContext,
+            batchBotFences({ target, admission }),
+            () => {
+              if (expired)
+                throw new WatcherDeliveryDeadlineError(
+                  'Watcher context write timed out.',
+                );
+              beforePublish();
+            },
+            new Date(Date.now() + timeout).toISOString(),
+          ),
+          timeout,
+          'Watcher context write timed out.',
+          () => {
+            expired = true;
+          },
+        );
+      } catch (error) {
+        if (!uncertainDelivery(error)) throw error;
+        throw withCause(
+          new WatcherPreparationError(
+            'The watcher chat context could not be stored.',
+          ),
+          error,
+        );
+      }
+    });
+    if (account) await checkAccess();
   }
-  return admission;
+  return combineWatcherAdmissions(admission, account);
 }
 
-/**
- * Whether a replayed local delivery already reached its destination chat. The
- * renderer sends each delivery as user message `watcher-<deliveryId>` in the
- * scope it was addressed to (App Advisor chats live in their Work Entry). The
- * per-message lookup never loads or pages the destination transcript.
- */
-async function destinationHasWatcherDelivery(
+function destinationHasWatcherDelivery(
+  destination: AppAdvisorWatcherDestination,
+  deliveryId: string,
+): Promise<boolean> {
+  const read = readWatcherDeliveryReceipt(destination, deliveryId);
+  return isChatStateConstructionAdmitted()
+    ? read
+    : withWatcherDeliveryDeadline(
+        read,
+        10_000,
+        'Watcher delivery receipt read timed out.',
+      );
+}
+
+async function readWatcherDeliveryReceipt(
   destination: AppAdvisorWatcherDestination,
   deliveryId: string,
 ): Promise<boolean> {
@@ -3425,7 +3957,17 @@ async function destinationHasWatcherDelivery(
     if (!worktreeId) return false;
     scope = { projectId: destination.projectId, worktreeId };
   }
-  // Defer the heavy chat-state repository/transcript graph until a replay.
+  if (!isChatStateConstructionAdmitted()) {
+    const { daemonHasTranscriptMessage } =
+      await import('../services/daemon-chat-turn-outcome');
+    return daemonHasTranscriptMessage(
+      canonicalDaemonChatScope(scope),
+      destination.chatId,
+      `watcher-${deliveryId}`,
+      undefined,
+      'sent_again',
+    );
+  }
   const { getChatStateService } =
     await import('../services/chat-state-service');
   return getChatStateService().hasTranscriptMessage(
@@ -3435,7 +3977,6 @@ async function destinationHasWatcherDelivery(
   );
 }
 
-/** Resolve a Bot destination chat in either a Task or the Bot's home scope. */
 async function resolveBotDestinationWorktreeId(
   destination: AppAdvisorWatcherDestination,
 ): Promise<string | null> {
@@ -3445,9 +3986,11 @@ async function resolveBotDestinationWorktreeId(
   const recipient =
     botId === APP_ADVISOR_BOT_ID ? undefined : trustedRecipient(destination);
   try {
-    if (recipient) await requireChatWatcherBotAccess(recipient);
-    await ensureBotRegistryLoaded?.();
-    if (recipient) await requireChatWatcherBotAccess(recipient);
+    if (recipient)
+      await requireChatWatcherBotAccess(recipient).catch(rethrowBotAccess);
+    await loadWatcherBot(botId);
+    if (recipient)
+      await requireChatWatcherBotAccess(recipient).catch(rethrowBotAccess);
     bot = requireBotWorkspace(botId);
   } catch (error) {
     if (
@@ -3457,61 +4000,45 @@ async function resolveBotDestinationWorktreeId(
       return null;
     throw error;
   }
-  // A custom Bot's home chat, or a chat in the Orchestrator's home while it
-  // has a Primary (Bots on, BOTS-20 slice 3; chat tabs beside the Primary,
-  // owner decision 2026-12-03).
-  if (
-    destination.worktreeId === BOT_PRIMARY_SCOPE_ID &&
-    (bot.kind === 'custom' ||
-      isBotPrimaryScopeTask(botId, BOT_PRIMARY_SCOPE_ID))
-  ) {
-    const persisted = await findPersistedChatTab(
+  if (destination.worktreeId === BOT_PRIMARY_SCOPE_ID) {
+    if (
+      bot.kind !== 'custom' &&
+      !isBotPrimaryScopeTask(botId, BOT_PRIMARY_SCOPE_ID)
+    )
+      return null;
+    const { live } = await readSessionChatIds(
       destination.projectId,
       BOT_PRIMARY_SCOPE_ID,
-      destination.chatId,
     );
-    return persisted && persisted.tab.kind !== 'file'
+    return live.some(
+      ({ id, kind }) => id === destination.chatId && kind !== 'file',
+    )
       ? BOT_PRIMARY_SCOPE_ID
       : null;
   }
-  const owner = await resolveWorkEntryForChat(
+  const owner = await watcherChatOwner(
     destination.projectId,
     destination.chatId,
   );
   return owner.entryId;
 }
 
-/**
- * CAN-9532 (R2): why a watcher can't be armed for a custom Bot destination
- * chat that can never take its message, if it can't. Delivery resolves the
- * chat as {@link resolveBotDestinationWorktreeId} does, so a chat that
- * resolution can't find (deleted or archived) is refused, and delivery
- * refuses a Bot's terminal-backed chat (`deliverWithinScope`). Arming checks
- * this before its asynchronous work and again at its commit write, so a
- * chat gone meanwhile is refused too.
- */
 async function customBotDestinationChatRefusal(
   destination: AppAdvisorWatcherDestination,
 ): Promise<string | undefined> {
   if (!isCustomBotWatcherTarget(destination)) return undefined;
   const worktreeId = await resolveBotDestinationWorktreeId(destination);
   if (!worktreeId) return CUSTOM_BOT_CHAT_GONE_REFUSAL;
-  const tab = (
-    await readChatTabsFile(destination.projectId, worktreeId)
-  ).tabs.find((candidate) => candidate.id === destination.chatId);
+  const tab = await readSessionChatSettings(
+    destination.projectId,
+    worktreeId,
+    destination.chatId,
+  );
   return tab !== undefined && isTerminalBackedClaudeTab(tab)
     ? CUSTOM_BOT_TERMINAL_CHAT_REFUSAL
     : undefined;
 }
 
-/**
- * CAN-9532: a pipeline, hook, (CAN-9572) automation-run or (CAN-9632) wakeup
- * or command row delivering to a custom Bot's chat. Such a row is armed only
- * for a deliverable chat of a live,
- * admitted Bot: when its admission is refused at fire or delivery time it
- * ends ({@link endRefusedCustomBotRow}). Nothing of it is held or replayed.
- * Chat watchers and GitHub rows keep their own admission retry.
- */
 function isCustomBotRow(row: AppAdvisorWatcher): boolean {
   return (
     CUSTOM_BOT_ROW_TARGETS.has(row.target.kind) &&
@@ -3527,15 +4054,6 @@ const CUSTOM_BOT_ROW_TARGETS: ReadonlySet<string> = new Set([
   'automation',
 ]);
 
-/**
- * CAN-9632: why a custom Bot row whose delivery failed with `error` ends, or
- * undefined when it keeps its retry. A refusal is decided where it was
- * observed: the send's missing destination
- * ({@link WatcherDestinationUnavailableError}) ends it as chat gone without
- * reading the chat again, and an admission refusal ends it. Any other error
- * ends it only when the row's admission ({@link WatcherRowWrites.admitDeliverable})
- * refuses it now.
- */
 async function customBotDeliveryRefusal(
   row: AppAdvisorWatcher,
   error: unknown,
@@ -3549,40 +4067,34 @@ async function customBotDeliveryRefusal(
   return writes.refusalReason(row.id) ?? refusedCustomBotRowReason(row);
 }
 
-/** Why a refused custom Bot row ended: its chat is gone, or its Bot isn't. */
 async function refusedCustomBotRowReason(
   row: AppAdvisorWatcher,
 ): Promise<string> {
+  const botId = botIdForWatcherTarget(row.destination);
+  if (botId) await loadWatcherBot(botId);
   try {
-    const botId = botIdForProjectId(row.destination.projectId);
     if (botId && isBotsExperimentEnabled()) {
-      await ensureBotRegistryLoaded();
-      // Each throws for an archived or deleted Bot or a changed account.
       requireBotWorkspace(botId);
-      await requireChatWatcherBotAccess(trustedRecipient(row.destination));
+      await requireChatWatcherBotAccess(
+        trustedRecipient(row.destination),
+      ).catch(rethrowBotAccess);
       if (
         captureLocalBotEffectAdmission(botId) &&
         !(await resolveBotDestinationWorktreeId(row.destination))
       )
         return CUSTOM_BOT_CHAT_GONE_FAILURE;
     }
-  } catch {
-    // An unreadable Bot or chat counts as unavailable.
+  } catch (error) {
+    if (error instanceof WatcherPreparationError) throw error;
+    if (!isWatcherRowRefusal(error))
+      throw withCause(
+        new WatcherPreparationError('Could not verify the Bot destination.'),
+        error,
+      );
   }
   return CUSTOM_BOT_UNAVAILABLE_FAILURE;
 }
 
-/**
- * The terminal transition of a refused custom Bot row
- * ({@link WatcherRowWrites.endRefusedCustomBotRows}): a row already sent
- * ends as fired, any other as `delivery_failed` with the reason, and a row
- * its mutation already made terminal keeps that status. CAN-9632: the reason
- * its refusal carried, when it carried one, is the one recorded. Either way it drops
- * what it would deliver and (CAN-9632) stops its scheduler event, whose task
- * the store write then cancels, so no retry, Bots-on change or startup sends
- * it. A scope cancellation marker stays, so that cancellation still removes
- * the row.
- */
 async function endRefusedCustomBotRow(
   row: AppAdvisorWatcher,
   sent: boolean,
@@ -3609,17 +4121,17 @@ async function endRefusedCustomBotRow(
   }
 }
 
-/** Authorize arming with the context and resource graph delivery will check. */
 async function authorizeWatcherArming(
   target: AppAdvisorWatcherTarget,
   destination: AppAdvisorWatcherDestination,
   executionContext: string | undefined,
 ): Promise<void> {
   const destinationTab = (
-    await findPersistedChatTab(
+    await findChatAuthorizationFacts(
       destination.projectId,
       destination.worktreeId,
       destination.chatId,
+      ASK_ONCE,
     )
   )?.tab;
   const resources = await watcherAuthorizationResources(
@@ -3633,7 +4145,6 @@ async function authorizeWatcherArming(
   if (!decision.allow) throw watcherRefusal(decision, 'arm');
 }
 
-/** Bind and authorize before arming, using the same context delivery retains. */
 async function inheritedWatcherContext(
   target: AppAdvisorWatcherTarget,
   destination: AppAdvisorWatcherDestination,
@@ -3648,7 +4159,6 @@ async function inheritedWatcherContext(
   return context;
 }
 
-/** Resolve lineage from persisted source records, never the active selection. */
 async function resolveInheritedWatcherContext(
   target: AppAdvisorWatcherTarget,
   destination: AppAdvisorWatcherDestination,
@@ -3657,7 +4167,6 @@ async function resolveInheritedWatcherContext(
   if (target.kind === 'automation')
     return (await findAutomationActivity(target.automationId))
       ?.executionContext;
-  // A cloud run has no local record; its project's context stands for it.
   if (
     target.kind === 'worktree_pipeline' &&
     target.executionId &&
@@ -3676,18 +4185,24 @@ async function resolveInheritedWatcherContext(
     );
     return (
       (
-        await readChatTabsForSavedReference(target.projectId, worktreeId)
-      ).tabs.find((tab) => tab.id === target.chatId)?.executionContext ??
+        await readChatAuthorizationFacts(
+          target.projectId,
+          worktreeId,
+          target.chatId,
+          ASK_ONCE,
+        )
+      )?.executionContext ??
       (await resolveBackgroundWorkspaceContext(target.projectId, worktreeId))
     );
   }
   if (target.kind === 'standalone_chat') {
     return (
       (
-        await findPersistedChatTab(
+        await findChatAuthorizationFacts(
           STANDALONE_CHAT_PROJECT_ID,
           target.projectId,
           target.chatId,
+          ASK_ONCE,
         )
       )?.tab.executionContext ??
       (await resolveBackgroundWorkspaceContext(
@@ -3714,10 +4229,11 @@ async function resolveInheritedWatcherContext(
   const recipient = currentDestination(destination);
   return (
     (
-      await findPersistedChatTab(
+      await findChatAuthorizationFacts(
         recipient.projectId,
         recipient.worktreeId,
         recipient.chatId,
+        ASK_ONCE,
       )
     )?.tab.executionContext ??
     (await resolveBackgroundWorkspaceContext(
@@ -3743,10 +4259,7 @@ async function enrichWatcherTarget(
     try {
       const activity = await findAutomationActivity(automationId);
       automationName = optionalTrimmed(activity?.name) ?? automationName;
-    } catch {
-      // Keep the caller-supplied name when the automations service is
-      // unavailable; the id is the durable reference.
-    }
+    } catch {}
     return {
       ...target,
       automationId,
@@ -3758,13 +4271,10 @@ async function enrichWatcherTarget(
       target.projectId,
       target.worktreeId,
     );
-    const [worktree, tabsFile] = await Promise.all([
+    const [worktree, tab] = await Promise.all([
       readWorktreeDisplayMetadata(target.projectId, worktreeId),
-      readChatTabsForSavedReference(target.projectId, worktreeId),
+      readWatcherTab(target.projectId, worktreeId, target.chatId),
     ]);
-    const tab = tabsFile.tabs.find(
-      (candidate) => candidate.id === target.chatId,
-    );
     const session = findWorktreeChatSession(target);
     return {
       ...target,
@@ -3778,13 +4288,20 @@ async function enrichWatcherTarget(
   }
 
   if (target.kind === 'standalone_chat') {
-    const [projectName, tabsFile] = await Promise.all([
+    const [projectName, tab] = await Promise.all([
       readStandaloneProjectName(target.projectId),
-      readChatTabsFile(STANDALONE_CHAT_PROJECT_ID, target.projectId),
+      isChatStateConstructionAdmitted()
+        ? readWatcherTab(
+            STANDALONE_CHAT_PROJECT_ID,
+            target.projectId,
+            target.chatId,
+          )
+        : findPersistedChatTab(
+            STANDALONE_CHAT_PROJECT_ID,
+            target.projectId,
+            target.chatId,
+          ).then((found) => found?.tab),
     ]);
-    const tab = tabsFile.tabs.find(
-      (candidate) => candidate.id === target.chatId,
-    );
     const session = findStandaloneChatSession(target);
     return {
       ...target,
@@ -3885,12 +4402,6 @@ async function enrichWatcherTarget(
   };
 }
 
-/**
- * Whether an event ends a turn that never ran: a send that ended before any
- * provider accepted it (`canopy_turn_unaccepted`: a cancelled queued send, a
- * failed worktree setup or admission, a failed dispatch) or an interrupted
- * turn another turn superseded (`canopy_turn_abandoned`).
- */
 function endsUnacceptedTurn(event: AppAdvisorChatTerminalEvent): boolean {
   return (
     event.data.canopy_turn_unaccepted === true ||
@@ -3898,15 +4409,6 @@ function endsUnacceptedTurn(event: AppAdvisorChatTerminalEvent): boolean {
   );
 }
 
-/**
- * Whether a completion belongs to a turn other than the one a watcher or
- * correlation is bound to. A turn that resumed the bound turn after an app
- * restart (`canopy_turn_resumes`) is that turn. Events without a turn stamp
- * (terminal-interface turns, startup recovery) cannot be told apart and still
- * match the chat. The end of a turn that never ran (`endsUnacceptedTurn`)
- * concerns only what is bound to that turn, so it never consumes a watcher
- * waiting for the chat's next completion.
- */
 function completesAnotherTurn(
   turnUserMessageId: string | undefined,
   event: AppAdvisorChatTerminalEvent,
@@ -3970,15 +4472,12 @@ function createLocalDelivery(
           pipelineTransitionKey: pipelineTransitionKey(event),
         }
       : {}),
-    // A cloud run's pause is recorded as observed once delivered, as a
-    // local one is, so the observer never reports it twice.
     ...(isCloudRunEvent(event) && event.pauseKey !== undefined
       ? {
           pipelineExecutionId: event.executionId,
           pipelineTransitionKey: event.pauseKey,
         }
       : {}),
-    // Its delivery is authorized as the run's recorded owner.
     ...(isCloudRunEvent(event) && event.owner !== undefined
       ? { cloudRunOwner: event.owner }
       : {}),
@@ -3990,9 +4489,9 @@ type ChatWatcherTarget = Extract<
   { kind: 'worktree_chat' | 'standalone_chat' }
 >;
 
-/** The chat state scope a chat watcher's target chat lives in. */
 async function chatWatcherScope(
   target: ChatWatcherTarget,
+  includeArchived = false,
 ): Promise<{ projectId: string; worktreeId: string } | null> {
   if (target.kind === 'worktree_chat') {
     return {
@@ -4003,17 +4502,19 @@ async function chatWatcherScope(
       ),
     };
   }
-  if (!isCoworkWorkspace(target.projectId)) {
+  const projectId = includeArchived
+    ? resolveCoworkWorkspaceId(target.projectId)
+    : target.projectId;
+  if (!isCoworkWorkspace(projectId)) {
     return {
       projectId: STANDALONE_CHAT_PROJECT_ID,
-      worktreeId: target.projectId,
+      worktreeId: projectId,
     };
   }
-  const { entryId } = await resolveWorkEntryForChat(
-    target.projectId,
-    target.chatId,
-  );
-  return entryId ? { projectId: target.projectId, worktreeId: entryId } : null;
+  const owner = await resolveWorkEntryForChat(projectId, target.chatId);
+  const worktreeId =
+    owner.entryId ?? (includeArchived ? owner.archivedInEntryId : null);
+  return worktreeId ? { projectId, worktreeId } : null;
 }
 
 async function readChatRecoveryState(target: ChatWatcherTarget): Promise<{
@@ -4023,20 +4524,20 @@ async function readChatRecoveryState(target: ChatWatcherTarget): Promise<{
 } | null> {
   const scope = await chatWatcherScope(target);
   if (!scope) return null;
-  // Keep this lazy to avoid an App Advisor watcher and chat-state-service
-  // initialization cycle in Electron main.
+  if (!isChatStateConstructionAdmitted()) {
+    const { readDaemonTurnSnapshot } =
+      await import('../services/daemon-chat-turn-outcome');
+    return {
+      ...scope,
+      snapshot: await readDaemonTurnSnapshot(canonicalDaemonChatScope(scope)),
+    };
+  }
   const { getChatStateService } =
     await import('../services/chat-state-service');
   const snapshot = await getChatStateService().getState(scope);
   return { ...scope, snapshot };
 }
 
-/**
- * Whether a cloud run's pause or end fires this watcher (CAN-6391): a
- * cloud run watcher on that run, or on later cloud runs of its workflow.
- * The observer reads only the runs a watcher follows, so this checks the
- * event against the target it read for.
- */
 function watcherMatchesCloudRunEvent(
   watcher: AppAdvisorWatcher,
   event: AppAdvisorCloudRunEvent,
@@ -4072,7 +4573,6 @@ function watcherMatchesPipelineEvent(
   if (
     watcher.trigger !== 'worktree_pipeline_completion' ||
     watcher.target.kind !== 'worktree_pipeline' ||
-    // A cloud run watcher hears only of its cloud runs.
     watcher.target.runOn === 'cloud'
   ) {
     return false;
@@ -4133,12 +4633,6 @@ function watcherMatchesHookEvent(
   return true;
 }
 
-/**
- * Decide what a successful automation run's watcher should wait on. Returns
- * `null` when the watcher must fire at dispatch instead: failed/skipped runs
- * never reach here, App Advisor chats emit no terminal events, and a run
- * without correlatable dispatch ids must never strand the watcher.
- */
 function buildAutomationRunCorrelation(
   event: AppAdvisorAutomationRunEvent,
 ): Omit<AutomationRunCorrelation, 'recordedAt'> | null {
@@ -4160,6 +4654,9 @@ function buildAutomationRunCorrelation(
         scope: 'standalone',
         projectId: dispatched.projectId,
         chatId: dispatched.standaloneChatId,
+        ...(dispatched.userMessageId
+          ? { turnUserMessageId: dispatched.userMessageId }
+          : {}),
       },
     };
   }
@@ -4168,10 +4665,6 @@ function buildAutomationRunCorrelation(
     const turnMatch = dispatched.userMessageId
       ? { turnUserMessageId: dispatched.userMessageId }
       : {};
-    // Cowork worktree_session_prompt dispatches carry (workspaceId,
-    // workEntryId, chatId) in the same triple, but their terminal events
-    // arrive with scope 'standalone' — correlate under the cowork keying or
-    // the correlation would never match.
     if (isCoworkWorkspace(dispatched.projectId)) {
       return {
         ...base,
@@ -4203,15 +4696,14 @@ function correlationMatchesChatEvent(
 ): boolean {
   const chat = correlation.chat;
   if (!chat) return false;
-  // A run_now dispatch can queue behind an already-active turn of the same
-  // chat: when the correlation pinned the dispatched turn's user-message id
-  // and the event payload stamps one, require them to match so the preceding
-  // turn's completion does not consume the watcher. Events without the stamp
-  // fall back to chat-identity matching — a deliberate trade-off: terminal-
-  // interface end events do not stamp turn ids, so requiring the id there
-  // would strand the watcher forever, while the fallback can at worst fire
-  // one turn early on a busy terminal chat. Never-strand wins; propagating
-  // turn ids through the terminal session service is a follow-up.
+  if (!isChatStateConstructionAdmitted() && !chat.turnUserMessageId) {
+    if (
+      !event.data.canopy_turn_user_message_id ||
+      (completesAnotherTurn(correlation.runId, event) &&
+        completesAnotherTurn(`automation-${correlation.runId}`, event))
+    )
+      return false;
+  }
   if (completesAnotherTurn(chat.turnUserMessageId, event)) return false;
   if (chat.scope === 'worktree') {
     return (
@@ -4225,9 +4717,6 @@ function correlationMatchesChatEvent(
       equalTrimmed(event.chatId, chat.chatId)
     );
   }
-  // Cowork chats reach here under two runtime keyings (see
-  // watcherMatchesChatEvent): legacy sentinel turns carry the workspace id in
-  // `worktreeId`; native turns carry it in `projectId`.
   if (
     event.scope !== 'standalone' ||
     !equalTrimmed(event.chatId, chat.chatId)
@@ -4264,6 +4753,7 @@ async function automationCorrelationCanResume(
   }
   if (!correlation.chat) return false;
   const chat = correlation.chat;
+  if (!isChatStateConstructionAdmitted()) return true;
   const recovered = await readChatRecoveryState(
     chat.scope === 'worktree'
       ? {
@@ -4287,22 +4777,6 @@ async function automationCorrelationCanResume(
   );
 }
 
-/**
- * Whether the dispatched work a fresh automation correlation points at has
- * already reached its end state. SDK chat sessions are registered before the
- * automation run completes (the dispatch is awaited), so a missing or idle
- * session means the turn is over; a pipeline execution is complete when its
- * persisted state is terminal. Terminal-interface chats are the exception:
- * they are tracked by the terminal session service, not the SDK session map,
- * so an absent session there means "not tracked here", never "finished" —
- * their completion arrives through the terminal service's chat terminal
- * events instead.
- */
-/**
- * When a saved run counts for a watcher that missed it. One that started a
- * workflow counts from its start, not its end (CAN-9951): a watcher that
- * took it live fires as it ends, and must not take it again after a restart.
- */
 function runObservedAt(run: ScheduledActivityRun): number {
   return Date.parse(
     (run.result?.pipelineExecutionId === undefined
@@ -4311,11 +4785,8 @@ function runObservedAt(run: ScheduledActivityRun): number {
   );
 }
 
-/** What an automation run's dispatched work ended with. */
 interface AutomationRunCompletion {
-  /** The workflow's outcome (CAN-9951); a chat's end carries none. */
   outcome?: WorkflowRunOutcome;
-  /** The chat a workflow sent to, as run-result fields (CAN-5381). */
   dispatched?: AutomationRunResult;
 }
 
@@ -4325,8 +4796,6 @@ function pipelineRunCompletion(
 ): AutomationRunCompletion {
   const ended = workflowRunOutcome(state ? state.status : 'missing');
   if (!ended) return {};
-  // CAN-10634: a workflow that succeeded without updating the artifact its
-  // automation keeps up to date failed, as its settled run says.
   const notPublished =
     ended.status === 'success' ? executionNotPublished(executionId) : undefined;
   const outcome =
@@ -4342,7 +4811,6 @@ function pipelineRunCompletion(
   };
 }
 
-/** How a correlated pipeline ended; nothing for a chat or one still going. */
 async function correlatedPipelineCompletion(
   correlation: Partial<AutomationRunCorrelation>,
 ): Promise<AutomationRunCompletion> {
@@ -4358,7 +4826,7 @@ async function correlatedPipelineCompletion(
 
 async function automationCorrelationAlreadyComplete(
   correlation: Omit<AutomationRunCorrelation, 'recordedAt'>,
-): Promise<boolean> {
+): Promise<boolean | 'unavailable'> {
   if (correlation.pipelineExecutionId) {
     const state = await loadExecutionState(
       correlation.pipelineExecutionId,
@@ -4368,7 +4836,8 @@ async function automationCorrelationAlreadyComplete(
   }
   const chat = correlation.chat;
   if (!chat) return false;
-  if (chat.turnUserMessageId) {
+  const daemon = !isChatStateConstructionAdmitted();
+  if (daemon || chat.turnUserMessageId) {
     const scope = await chatWatcherScope(
       chat.scope === 'worktree'
         ? {
@@ -4382,15 +4851,30 @@ async function automationCorrelationAlreadyComplete(
             projectId: chat.projectId,
             chatId: chat.chatId,
           },
-    );
-    if (scope) {
-      const { getChatStateService } =
-        await import('../services/chat-state-service');
-      const outcome = await getChatStateService().turnOutcome({
+      daemon,
+    ).catch((error: unknown) => {
+      if (!daemon) throw error;
+      return null;
+    });
+    if (daemon) {
+      if (!scope) return false;
+      const { daemonAutomationOutcome } =
+        await import('../services/daemon-chat-turn-outcome');
+      return daemonAutomationOutcome(
+        { ...canonicalDaemonChatScope(scope), chatId: chat.chatId },
+        chat.turnUserMessageId,
+        correlation.runId,
+      ).catch(() => false);
+    }
+    if (scope && chat.turnUserMessageId) {
+      const target = {
         ...scope,
         chatId: chat.chatId,
         userMessageId: chat.turnUserMessageId,
-      });
+      };
+      const { getChatStateService } =
+        await import('../services/chat-state-service');
+      const outcome = await getChatStateService().turnOutcome(target);
       return outcome !== 'pending';
     }
   }
@@ -4420,34 +4904,31 @@ function automationRefusalKey(
   return `${watcherId}\0${correlation.runId}\0${correlation.recordedAt}`;
 }
 
-/**
- * Whether a correlated chat is driven by the Claude terminal interface
- * (`claude-code`, or `auto` which flips to the terminal surface mid-turn).
- * Read from the persisted tab because terminal turns never appear in the SDK
- * session map. Unreadable/missing tabs return false so the caller's
- * absent-session fallback (treat as complete, never strand) still applies.
- */
 async function isTerminalInterfaceChat(
   chat: NonNullable<AutomationRunCorrelation['chat']>,
 ): Promise<boolean> {
   try {
-    let tabsFile;
+    let tab;
     if (chat.scope === 'worktree') {
-      tabsFile = await readChatTabsFile(chat.projectId, chat.worktreeId ?? '');
+      tab = await readSessionChatSettings(
+        chat.projectId,
+        chat.worktreeId ?? '',
+        chat.chatId,
+      );
     } else if (isCoworkWorkspace(chat.projectId)) {
       const { entryId } = await resolveWorkEntryForChat(
         chat.projectId,
         chat.chatId,
       );
       if (!entryId) return false;
-      tabsFile = await readChatTabsFile(chat.projectId, entryId);
+      tab = await readSessionChatSettings(chat.projectId, entryId, chat.chatId);
     } else {
-      tabsFile = await readChatTabsFile(
+      tab = await readSessionChatSettings(
         STANDALONE_CHAT_PROJECT_ID,
         chat.projectId,
+        chat.chatId,
       );
     }
-    const tab = tabsFile.tabs.find((candidate) => candidate.id === chat.chatId);
     return (
       tab?.interfaceMode === 'claude-code' || tab?.interfaceMode === 'auto'
     );
@@ -4456,7 +4937,6 @@ async function isTerminalInterfaceChat(
   }
 }
 
-/** Firing context for an automation watcher fired at run completion. */
 function automationRunFireNote(event: AppAdvisorAutomationRunEvent): string {
   if (event.status === 'failure') {
     return 'The scheduled run failed, so there is no dispatched work to wait on.';
@@ -4548,12 +5028,6 @@ function sanitizeWatcherEvent(event: WatcherFiringEvent): unknown {
   };
 }
 
-/**
- * Reasonable backend fallback follow-up instruction used when a watcher fires
- * without a user-configured one. These are intentionally NOT persisted on the
- * watcher and never shown in the configuration UI — they only fill in the fired
- * message payload so the subscribing chat always has a sensible next action.
- */
 function defaultFollowUpInstructionForTrigger(
   trigger: AppAdvisorWatcherTriggerType,
 ): string | undefined {
@@ -4580,10 +5054,6 @@ function defaultFollowUpInstructionForTrigger(
   }
 }
 
-/**
- * The follow-up instruction to deliver when a watcher fires: the user-configured
- * one when present (non-whitespace), otherwise the trigger's default fallback.
- */
 function resolveFiredFollowUpInstruction(
   watcher: AppAdvisorWatcher,
 ): string | undefined {
@@ -4597,13 +5067,6 @@ function resolveFiredFollowUpInstruction(
 const FINAL_MESSAGE_MAX_CHARS = 8_000;
 const FINAL_MESSAGE_RETRY_DELAY_MS = 700;
 
-/**
- * The last top-level assistant text of the transcript's final turn. The scan
- * stops at the user message that opened that turn: a turn that produced no
- * top-level text — tool calls only, interrupted, or a failure end — must
- * report nothing rather than the previous turn's reply. Terminal events are
- * not filtered by status, so a failure completion reaches this path too.
- */
 export function extractLastAssistantMessageText(tab: {
   messages: readonly PersistedChatMessage[];
 }): string | null {
@@ -4612,7 +5075,6 @@ export function extractLastAssistantMessageText(tab: {
     if (!message) continue;
     if (message.role === 'user') return null;
     if (message.role !== 'assistant') continue;
-    // Skip subagent output — the report is the last top-level reply.
     if (message.parentToolUseId || message.parentBlockId) continue;
     const text = message.blocks
       .map((block) => (block.type === 'text' ? block.text : ''))
@@ -4624,11 +5086,6 @@ export function extractLastAssistantMessageText(tab: {
   return null;
 }
 
-/**
- * Locate the completed chat's persisted tab. Legacy sentinel keying always
- * resolves to the cowork *home* entry, so a chat that lives in another work
- * entry needs the entry-id lookup (mirrors `isTerminalInterfaceChat`).
- */
 async function findPersistedChatTab(
   projectId: string,
   worktreeId: string,
@@ -4639,25 +5096,51 @@ async function findPersistedChatTab(
   worktreeId: string;
 } | null> {
   worktreeId = currentWorktreeIdForSavedReference(projectId, worktreeId);
-  const file = await readChatTabsForSavedReference(projectId, worktreeId);
-  const tab = file.tabs.find((entry) => entry.id === chatId);
+  const tab = await readWatcherTab(projectId, worktreeId, chatId);
   if (tab) return { tab, projectId, worktreeId };
   if (projectId !== STANDALONE_CHAT_PROJECT_ID) return null;
   const workspaceId = resolveCoworkWorkspaceId(worktreeId);
   const { entryId } = await resolveWorkEntryForChat(workspaceId, chatId);
   if (!entryId) return null;
-  const entryFile = await readChatTabsFile(workspaceId, entryId);
-  const found = entryFile.tabs.find((entry) => entry.id === chatId);
+  const found = await readWatcherTab(workspaceId, entryId, chatId);
   return found
     ? { tab: found, projectId: workspaceId, worktreeId: entryId }
     : null;
 }
 
-/**
- * The last top-level assistant text of one turn of the chat: the turn
- * `turnUserMessageId` opened, or with null the chat's latest turn. The chat
- * state owner decides which messages belong to the turn.
- */
+async function findChatAuthorizationFacts(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+  options?: AuthorizationFactsReadOptions,
+): Promise<{
+  tab: ChatAuthorizationFacts;
+  projectId: string;
+  worktreeId: string;
+} | null> {
+  worktreeId = currentWorktreeIdForSavedReference(projectId, worktreeId);
+  const tab = await readChatAuthorizationFacts(
+    projectId,
+    worktreeId,
+    chatId,
+    options,
+  );
+  if (tab) return { tab, projectId, worktreeId };
+  if (projectId !== STANDALONE_CHAT_PROJECT_ID) return null;
+  const workspaceId = resolveCoworkWorkspaceId(worktreeId);
+  const { entryId } = await resolveWorkEntryForChat(workspaceId, chatId);
+  if (!entryId) return null;
+  const found = await readChatAuthorizationFacts(
+    workspaceId,
+    entryId,
+    chatId,
+    options,
+  );
+  return found
+    ? { tab: found, projectId: workspaceId, worktreeId: entryId }
+    : null;
+}
+
 async function readPersistedTurnAssistantText(
   projectId: string,
   worktreeId: string,
@@ -4674,23 +5157,90 @@ async function readPersistedTurnAssistantText(
       turnUserMessageId,
     );
   } catch {
-    // Best-effort: a missing or unreadable transcript never blocks the fire.
     return null;
   }
 }
 
-/** The last top-level assistant text of the turn the chat state owner reports. */
+async function readDaemonReply(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+  userMessageId: string | null,
+): Promise<string | null> {
+  const [
+    { electronDaemonTurnReads: reads },
+    { turnMessages },
+    { provisionalChatTurnIds },
+    { isUserTurnBoundary },
+  ] = await Promise.all([
+    import('../services/daemon-chat-turn-outcome'),
+    import('../lib/chat-turn-messages'),
+    import('@canopy/core-runtime/node/chat/state/services/chat-unaccepted-turn-ends'),
+    import('@canopy/agent-transcript/lib/turn-boundary'),
+  ]);
+  const scope = canonicalDaemonChatScope({ projectId, worktreeId });
+  const signal = AbortSignal.timeout(10_000);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const state = await reads.committed(scope);
+    const tab = state?.tabsFile.tabs.find((tab) => tab.id === chatId);
+    if (!state || !tab) return null;
+    signal.throwIfAborted();
+    const messages = await reads.transcript(scope, chatId, signal);
+    if ((await reads.committed(scope))?.revision !== state.revision) continue;
+    const provisional = new Set(
+      provisionalChatTurnIds(tab, state.runtimeByChatId[chatId]),
+    );
+    const launches = new Map<string, (typeof state.launchAttempts)[number]>();
+    for (const launch of state.launchAttempts) {
+      if (launch.chatId !== chatId) continue;
+      const previous = launches.get(launch.messageId);
+      if (
+        !previous ||
+        previous.admissionGeneration < launch.admissionGeneration
+      )
+        launches.set(launch.messageId, launch);
+    }
+    for (const launch of launches.values()) {
+      if (launch.state !== 'accepted' && launch.state !== 'ended')
+        provisional.add(launch.messageId);
+    }
+    const opening = [...messages]
+      .reverse()
+      .find(
+        (message) =>
+          (userMessageId === null || message.id === userMessageId) &&
+          message.role === 'user' &&
+          isUserTurnBoundary(message) &&
+          !provisional.has(message.id),
+      );
+    if (!opening || launches.get(opening.id)?.transcriptIncomplete) return null;
+    const next = messages
+      .slice(messages.indexOf(opening) + 1)
+      .find(isUserTurnBoundary);
+    if (next && provisional.has(next.id)) {
+      const doubtful = turnMessages(messages, next.id, provisional);
+      if (doubtful && extractLastAssistantMessageText({ messages: doubtful }))
+        return null;
+    }
+    const turn = turnMessages(messages, opening.id, provisional);
+    return turn ? extractLastAssistantMessageText({ messages: turn }) : null;
+  }
+  return null;
+}
+
 async function readTurnReplyText(
   projectId: string,
   worktreeId: string,
   chatId: string,
   userMessageId: string | null,
 ): Promise<string | null> {
-  // The reply goes into the watching chat, so a loss in this chat's scope
-  // must reach every chat (CAN-10777). Recorded before it is read.
-  const { noteContentShared } =
-    await import('../agent-secrets/content-lineage');
-  await noteContentShared({ projectId, worktreeId, chatId });
+  if (!isChatStateConstructionAdmitted()) {
+    return withWatcherDeliveryDeadline(
+      readDaemonReply(projectId, worktreeId, chatId, userMessageId),
+      10_000,
+      'Watcher reply read timed out.',
+    ).catch(() => null);
+  }
   const { getChatStateService } =
     await import('../services/chat-state-service');
   const turn = await getChatStateService().turnReplyMessages({
@@ -4702,21 +5252,6 @@ async function readTurnReplyText(
   return turn ? extractLastAssistantMessageText({ messages: turn }) : null;
 }
 
-/**
- * Best-effort read of the completed chat's final top-level assistant message.
- *
- * The renderer persists transcripts on a trailing debounce, so the terminal
- * event races the write: read once *after* the delay rather than reading
- * immediately, since an immediate read carries no evidence of freshness and
- * comparing it against a later one cannot tell "the first read predated this
- * turn" from "a follow-up turn landed" — the two are structurally identical
- * without a turn id on the event, and guessing wrong reports another turn's
- * text as this one's. An event stamped with its turn reads that turn's own
- * reply, so a later turn can never be reported for it. Residual, accepted,
- * for unstamped events only: a follow-up turn whose reply also persists
- * inside the window would be reported here, which requires a whole agent
- * turn to complete in under {@link FINAL_MESSAGE_RETRY_DELAY_MS}.
- */
 async function readFinalAssistantMessage(
   projectId: string,
   worktreeId: string,
@@ -4739,13 +5274,6 @@ async function readFinalAssistantMessage(
   return { text, truncated: false };
 }
 
-/**
- * Relaying the excerpt to every matching subscriber — including a watcher
- * armed on a chat in another workspace — is the intended REG-2853 contract,
- * not an oversight: a watcher target is already an explicit opt-in by the same
- * local user, and the report text is the payload subscribers exist to receive.
- * Gating it on dispatch lineage would break the plain chat-completion watcher.
- */
 async function enrichChatTerminalEvent(
   event: AppAdvisorChatTerminalEvent,
 ): Promise<AppAdvisorChatTerminalEvent> {
@@ -4765,12 +5293,6 @@ async function enrichChatTerminalEvent(
   };
 }
 
-/**
- * Whether the delivered payload carries agent-authored report text. Correlated
- * `automation_run` deliveries nest the completion, so the excerpt arrives at
- * `completion.finalMessage` rather than at the top level — the handoff path
- * this guardrail exists for.
- */
 function eventCarriesFinalMessage(event: WatcherFiringEvent): boolean {
   if ('finalMessage' in event && typeof event.finalMessage === 'string') {
     return true;
@@ -4831,7 +5353,9 @@ function buildDeletedMessage(watcher: AppAdvisorWatcher): {
   const appName = BRAND.displayName;
   const deletedTagName = `${BRAND.tools.namespace}_watcher_deleted`;
   return {
-    text: [`${appName} watcher deleted.`, watcher.label].join('\n'),
+    text: [`${appName}${WATCHER_DELETED_LINE_SUFFIX}`, watcher.label].join(
+      '\n',
+    ),
     hiddenContextText: [
       '<system_instruction>',
       `${appName} watcher deleted. This message was generated by ${appName} because the user deleted an active watcher and chose to notify the subscribing chat. Do not recreate the watcher unless the user asks.`,
@@ -4883,11 +5407,11 @@ function buildGitHubFiredMessage(
       ? ((): string => {
           const event = events[0];
           if (event.kind === 'workflow_job_completed') {
-            return `GitHub workflow watcher update: a job completed with ${event.job.conclusion.replace(/_/g, ' ')}.`;
+            return `${GITHUB_WORKFLOW_WATCHER_UPDATE_PREFIX} a job completed with ${event.job.conclusion.replace(/_/g, ' ')}.`;
           }
-          return `GitHub workflow watcher update: a workflow run ${githubStateText(event.current)}.`;
+          return `${GITHUB_WORKFLOW_WATCHER_UPDATE_PREFIX} a workflow run ${githubStateText(event.current)}.`;
         })()
-      : `GitHub workflow watcher update: ${events.length} changes observed; ${active} of ${watcher.runtimeState.items.length} runs remain active.`;
+      : `${GITHUB_WORKFLOW_WATCHER_UPDATE_PREFIX} ${events.length} changes observed; ${active} of ${watcher.runtimeState.items.length} runs remain active.`;
   const context: GitHubWorkflowRunFiredContext = {
     watcherId: watcher.id,
     eventId: pending.eventId,
@@ -4950,7 +5474,7 @@ function buildGitHubPullRequestFiredMessage(
   ).length;
   const active = state.items.length - settled;
   const text = [
-    'GitHub pull request watcher update:',
+    GITHUB_PULL_REQUEST_WATCHER_UPDATE_PREFIX,
     ...pending.events.map((event) => `- ${githubPullRequestEventText(event)}`),
     ...(active > 0
       ? [`${active} of ${state.items.length} pull requests still open.`]
@@ -4968,7 +5492,6 @@ function buildGitHubPullRequestFiredMessage(
   return githubFiredMessage(text, context, 'GitHub branch names are');
 }
 
-/** Wrap a GitHub fired context in the escaped hidden watcher-event payload. */
 function githubFiredMessage(
   text: string,
   context: GitHubWorkflowRunFiredContext | GitHubPullRequestFiredContext,
@@ -4992,7 +5515,6 @@ function githubFiredMessage(
   };
 }
 
-/** Fired message for whichever GitHub watcher family holds the outbox. */
 function buildGitHubWatcherFiredMessage(watcher: AppAdvisorWatcher): {
   text: string;
   hiddenContextText: string;
@@ -5011,37 +5533,6 @@ function buildGitHubWatcherFiredMessage(watcher: AppAdvisorWatcher): {
   throw new Error('GitHub watcher delivery state is malformed.');
 }
 
-/** A held completion waits this long after its chat goes idle, for a wake to start. */
-const COMPLETION_IDLE_SETTLE_MS = 3_000;
-
-function chatTurnKey(parts: {
-  projectId: string;
-  worktreeId: string;
-  chatId: string;
-}): string {
-  return JSON.stringify([parts.projectId, parts.worktreeId, parts.chatId]);
-}
-
-/** The dispatched turn a completion belongs to, when its dispatcher stamped one. */
-function completionTurnStamp(event: AppAdvisorChatTerminalEvent): string {
-  const stamp = event.data.canopy_turn_user_message_id;
-  return typeof stamp === 'string' ? stamp : '';
-}
-
-interface IdleCompletion {
-  /** False while the chat is busy, or for a completion already reported. */
-  fire: boolean;
-  /** Gives up this completion's once-per-turn claim when it doesn't fire. */
-  unclaim?: () => void;
-  /** Completions of other turns held while the chat was busy, newest first. */
-  earlier: AppAdvisorChatTerminalEvent[];
-}
-
-/**
- * One delivery staged for a chat while its watcher modal held its firing: a
- * raw chat-state or provider end (`completion`), a producer's canonical
- * terminal (`canonical_terminal`), or a settled-turn catch-up of one watcher.
- */
 type HeldChatDelivery =
   | { kind: 'completion'; event: AppAdvisorChatTerminalEvent }
   | { kind: 'canonical_terminal'; event: CanonicalChatTerminalEvent }
@@ -5057,20 +5548,10 @@ type HeldChatDelivery =
       turnUserMessageId: string | null;
     };
 
-/**
- * What arrived for a chat while its watcher modal held its firing, in
- * arrival order: one terminal per turn and one catch-up per watcher. The
- * hold key names the chat, so a raw and a canonical end of one turn share
- * one entry.
- */
 interface HeldChatFiring {
   deliveries: Map<string, HeldChatDelivery>;
 }
 
-/**
- * Stages a delivery on a hold. A later representation of the same turn's end
- * replaces the earlier one in place, keeping its arrival slot.
- */
 function stageHeldDelivery(
   held: HeldChatFiring,
   delivery: HeldChatDelivery,
@@ -5086,7 +5567,6 @@ function stageHeldDelivery(
   held.deliveries.set(key, delivery);
 }
 
-/** The root input a raw chat terminal names, under any producer spelling. */
 function rawChatEventInputId(
   event: AppAdvisorChatTerminalEvent,
 ): string | undefined {
@@ -5101,7 +5581,6 @@ function rawChatEventInputId(
   );
 }
 
-/** The modal hold key of a canonical project chat; bots have no modal. */
 function canonicalChatHoldKey(
   address: CanonicalChatAddress,
 ): string | undefined {
@@ -5115,19 +5594,187 @@ function canonicalChatHoldKey(
     : undefined;
 }
 
-/** How one canonical terminal is dispatched to the authorized matcher. */
 interface CanonicalTerminalDispatch {
   admission?: BotEffectAdmission;
-  /** Match only this watcher: a settled-turn catch-up. */
   onlyWatcherId?: string;
   stoppedInputOnly?: boolean;
-  /** What a hold stages instead of the terminal itself. */
   stage?: (held: HeldChatFiring) => void;
-  /**
-   * The raw end this terminal came from, for automation correlation, or
-   * false to skip correlation. By default the terminal's legacy spelling.
-   */
   automation?: AppAdvisorChatTerminalEvent | false;
+  onUndecided?: () => void;
+}
+
+type DaemonChatFact = { readonly chat: DaemonChatRef } & (
+  | { readonly end: DaemonChatTurnEnd }
+  | { readonly start: DaemonChatStart }
+);
+
+function refusesChatWatcher(reason: ChatWatcherAvailability): boolean {
+  return reason === 'owner_boundary' || reason === 'advisor_access_disabled';
+}
+
+function automationChatCorrelation(
+  row: Readonly<AppAdvisorWatcher>,
+): AutomationRunCorrelation | undefined {
+  const correlation =
+    row.trigger === 'automation_run' &&
+    row.runtimeState?.kind === 'automation_run'
+      ? row.runtimeState.pendingCorrelation
+      : undefined;
+  return correlation?.chat ? correlation : undefined;
+}
+
+function waitsForChat(row: Readonly<ChatWatcherRecord>): boolean {
+  return (
+    row.status === 'active' &&
+    !row.pendingLocalDelivery &&
+    !row.inlineReservationId &&
+    (isChatWatcher(row) || automationChatCorrelation(row) !== undefined)
+  );
+}
+
+async function watchedChatPlace(
+  row: Readonly<ChatWatcherRecord>,
+): Promise<Pick<
+  ArmedChatWatcher,
+  'projectId' | 'worktreeId' | 'chatId'
+> | null> {
+  if (row.canonical === undefined) {
+    const { target } = row;
+    switch (target.kind) {
+      case 'worktree_chat':
+      case 'worktree_chat_scope': {
+        const projectId = resolveCoworkWorkspaceId(target.projectId.trim());
+        return {
+          projectId,
+          worktreeId: currentWorktreeIdForSavedReference(
+            projectId,
+            target.worktreeId.trim(),
+          ),
+          ...('chatId' in target ? { chatId: target.chatId.trim() } : {}),
+        };
+      }
+      case 'standalone_chat':
+        return {
+          projectId: resolveCoworkWorkspaceId(target.projectId.trim()),
+          chatId: target.chatId.trim(),
+        };
+      case 'standalone_chat_project':
+        return { projectId: resolveCoworkWorkspaceId(target.projectId.trim()) };
+      default:
+        return null;
+    }
+  }
+  const canonical = canonicalChatWatcherEntrySchema.safeParse(row.canonical);
+  if (!canonical.success || hasInvalidCurrentPrimaryBinding(row)) return null;
+  const bound = currentBoundPrimaryTarget(row);
+  const watched = (): typeof canonical.data.target =>
+    bound ? bound.address : canonical.data.target;
+  const address = watched();
+  const chat = 'chatId' in address ? { chatId: address.chatId } : {};
+  if ('projectId' in address)
+    return {
+      projectId: address.projectId,
+      ...(address.taskId === undefined
+        ? {}
+        : {
+            worktreeId: currentWorktreeIdForSavedReference(
+              address.projectId,
+              address.taskId,
+            ),
+          }),
+      ...chat,
+    };
+  if (!isBotId(address.botId)) return null;
+  const projectId = projectIdForBotId(address.botId);
+  if ('chatId' in address && isBotPrimaryAlias(address.chatId)) {
+    await ensureBotRegistryLoaded?.();
+    const primary = resolveBotPrimaryAddress(address);
+    return primary.kind === 'no_primary'
+      ? null
+      : {
+          projectId,
+          worktreeId: primary.address.taskId,
+          chatId: primary.address.chatId,
+        };
+  }
+  return {
+    projectId,
+    ...(address.taskId === undefined ? {} : { worktreeId: address.taskId }),
+    ...chat,
+  };
+}
+
+async function armedDaemonChatWatcher(
+  row: Readonly<ChatWatcherRecord>,
+): Promise<ArmedChatWatcher | null> {
+  const correlation = automationChatCorrelation(row);
+  if (correlation?.chat) {
+    const { projectId, worktreeId, chatId, turnUserMessageId, scope } =
+      correlation.chat;
+    return {
+      id: row.id,
+      event: 'done',
+      projectId: resolveCoworkWorkspaceId(projectId),
+      ...(scope === 'worktree' && worktreeId !== undefined
+        ? {
+            worktreeId: currentWorktreeIdForSavedReference(
+              projectId,
+              worktreeId,
+            ),
+          }
+        : {}),
+      chatId,
+      ...(turnUserMessageId ? { inputId: turnUserMessageId } : {}),
+      armedAt: Date.parse(correlation.recordedAt),
+    };
+  }
+  const binding = effectiveChatBinding(row);
+  const place = binding.blocked ? null : await watchedChatPlace(row);
+  if (binding.blocked || !place) return null;
+  if (place.chatId === undefined)
+    return {
+      id: row.id,
+      event: 'started',
+      ...place,
+      armedAt: Date.parse(row.createdAt),
+    };
+  return {
+    id: row.id,
+    event: 'done',
+    ...place,
+    ...(binding.inputId === undefined ? {} : { inputId: binding.inputId }),
+    armedAt: Date.parse(row.observation?.armedAt ?? row.createdAt),
+  };
+}
+
+function daemonChatTerminal(
+  address: CanonicalChatAddress,
+  end: DaemonChatTurnEnd,
+  evidence: ChatWatcherEvidence,
+): CanonicalChatTerminalEvent {
+  return {
+    kind: 'terminal',
+    eventId: JSON.stringify(['terminal', address, end.inputId]),
+    address,
+    evidence,
+    sourceInputId: end.inputId,
+    sourceInputAcceptedAt:
+      end.acceptedAt === undefined
+        ? ''
+        : new Date(end.acceptedAt).toISOString(),
+    occurredAt: new Date(end.at ?? end.acceptedAt ?? Date.now()).toISOString(),
+    observedAt: new Date().toISOString(),
+    disposition:
+      end.outcome === 'failed'
+        ? 'error'
+        : end.outcome === 'cancelled'
+          ? 'interrupted'
+          : 'completed',
+    ...(end.endReason === undefined ? {} : { endReason: end.endReason }),
+    ...(end.resumesInputId === undefined
+      ? {}
+      : { resumesInputIds: [end.resumesInputId] }),
+  };
 }
 
 function watcherBoundToStoppedInput(
@@ -5145,7 +5792,6 @@ function watcherBoundToStoppedInput(
   return !binding.blocked && binding.inputId === inputId;
 }
 
-/** Completion time first, so a `next` cursor binds the earliest end. */
 function compareCanonicalTerminals(
   left: CanonicalChatTerminalEvent,
   right: CanonicalChatTerminalEvent,
@@ -5156,11 +5802,6 @@ function compareCanonicalTerminals(
   );
 }
 
-/**
- * A hold's replay order: arrival order, except that canonical terminals swap
- * among their own slots into completion order, as an unheld flush sorts them.
- * Raw completions and catch-ups keep their positions.
- */
 function heldReplayOrder(held: HeldChatFiring): HeldChatDelivery[] {
   const deliveries = Array.from(held.deliveries.values());
   const slots: number[] = [];
@@ -5186,10 +5827,6 @@ function stageCanonicalTerminal(
   else stageHeldDelivery(held, { kind: 'canonical_terminal', event });
 }
 
-/**
- * The legacy chat terminal spelling of a canonical project terminal, for
- * automation correlations, which still match legacy chat identity.
- */
 function legacyTerminalOf(
   event: CanonicalChatTerminalEvent,
 ): AppAdvisorChatTerminalEvent | undefined {
@@ -5225,11 +5862,6 @@ function legacyTerminalOf(
   };
 }
 
-/**
- * Canonicalizes a chat firing-hold request so Cowork legacy sentinels and
- * saved worktree aliases resolve to one tuple across Electron main's release
- * queue, core-daemon's capacity accounting, and the watcher service's hold map.
- */
 export function canonicalizeChatFiringHoldRequest(
   parts: AppAdvisorWatcherChatFiringHoldRequest,
 ): AppAdvisorWatcherChatFiringHoldRequest {
@@ -5253,11 +5885,6 @@ export function canonicalizeChatFiringHoldRequest(
   };
 }
 
-/**
- * Stable key identifying a chat for completion-firing hold/release. Derived
- * identically from a hold request, a chat terminal event, and a `worktree_chat`
- * watcher target so the three line up.
- */
 function chatFiringHoldKey(parts: {
   scope: 'worktree' | 'standalone';
   projectId: string;
@@ -5271,7 +5898,6 @@ function chatFiringHoldKey(parts: {
   return `worktree:${canonical.projectId}:${canonical.worktreeId}:${canonical.chatId}`;
 }
 
-// Registration cancellation is an admission guard, not persisted watcher state.
 function checkRegistrationSignal(signal?: AbortSignal): void {
   if (signal?.aborted) {
     const error = new Error('Watcher registration was aborted.');
@@ -5315,8 +5941,6 @@ function legacyChatEntry(
     followUpInstruction: watcher.followUpInstruction,
   };
   const target = watcher.target;
-  // Legacy spellings historically trim address components. Normalize only
-  // this transient adapter value; canonical public IDs and stored rows stay exact.
   if (
     watcher.trigger === 'worktree_chat_completion' &&
     target.kind === 'worktree_chat'
@@ -5404,8 +6028,6 @@ async function noPrimaryBotAliasTarget(
   await requireChatWatcherBotAccess(recipient);
   await ensureBotRegistryLoaded?.();
   await requireChatWatcherBotAccess(recipient);
-  // A Bot that never existed and one hidden while Bots are off both lack a
-  // Primary; neither may answer differently from any other Bot it can't find.
   if (!isVisibleBot(target.botId)) return false;
   return (
     resolveBotPrimaryAddress({
@@ -5444,7 +6066,6 @@ function addressMatchesScope(
   );
 }
 
-/** Internal transport uses the latest concrete address from access. */
 function chatTransportTarget(
   resolved: ResolvedChatWatcherTarget,
 ): AppAdvisorWatcherTarget {
@@ -5587,10 +6208,6 @@ function rawChatAddressMatches(
   return target.kind === 'standalone_chat_project';
 }
 
-/**
- * Whether a legacy chat completion target names a raw terminal's chat. A
- * location filter for deciding what to read, never delivery authority.
- */
 function chatTargetNamesRawChat(
   target: AppAdvisorWatcherTarget,
   event: AppAdvisorChatTerminalEvent,
@@ -5607,7 +6224,6 @@ function chatTargetNamesRawChat(
       equalTrimmed(event.chatId, target.chatId)
     );
   if (target.kind !== 'standalone_chat') return false;
-  // Legacy sentinel turns carry the cowork workspace in `worktreeId`.
   return (
     event.scope === 'standalone' &&
     equalTrimmed(event.chatId, target.chatId) &&
@@ -5620,12 +6236,6 @@ function chatTargetNamesRawChat(
   );
 }
 
-/**
- * The one root input a chat completion watcher is bound to, if any. The
- * legacy target's `turnUserMessageId` and the canonical cursor's
- * `boundInputId` spell the same binding; the cursor is a compatibility
- * mirror. A row whose two spellings disagree is blocked, never guessed.
- */
 function effectiveChatBinding(
   row: ChatWatcherRecord,
 ): { blocked: true } | { blocked: false; inputId: string | undefined } {
@@ -5636,7 +6246,6 @@ function effectiveChatBinding(
   return { blocked: false, inputId: turn ?? mirror };
 }
 
-/** A current cursor pins the concrete Primary chat whose input it selected. */
 function currentBoundPrimaryTarget(
   row: ChatWatcherRecord,
 ): ResolvedChatWatcherTarget | undefined {
@@ -5706,7 +6315,6 @@ function sameSourceOwner(
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-/** The turn a legacy chat completion target names, if it names one. */
 function legacyTurnBinding(
   target: AppAdvisorWatcherTarget,
 ): string | undefined {
@@ -5717,7 +6325,6 @@ function legacyTurnBinding(
     : undefined;
 }
 
-/** A legacy chat completion target carrying a caller-named turn. */
 function withLegacyTurnBinding(
   target: AppAdvisorWatcherTarget,
   turn: string | undefined,
@@ -5728,10 +6335,6 @@ function withLegacyTurnBinding(
     : target;
 }
 
-/**
- * The canonical equivalence key narrowed by a legacy turn binding: a
- * watcher bound to a turn dedupes only with watchers bound to that turn.
- */
 function turnBoundEquivalenceKey(
   key: string,
   target: AppAdvisorWatcherTarget,
@@ -5740,7 +6343,6 @@ function turnBoundEquivalenceKey(
   return turn === undefined ? key : JSON.stringify([key, turn]);
 }
 
-/** Whether a terminal ends a bound root, itself or through a resume of it. */
 function terminalEndsInput(
   event: CanonicalChatTerminalEvent,
   inputId: string,
@@ -5751,12 +6353,6 @@ function terminalEndsInput(
   );
 }
 
-/**
- * Whether a bound row follows its turn through app restarts (wait for the
- * resume, cancel on abandonment) rather than taking a restart interruption
- * as its outcome. Rows bound through the legacy target, and cursorless
- * pre-phase rows, are legacy watchers; cursor-bound rows are canonical.
- */
 function followsTurnSuccession(row: ChatWatcherRecord): boolean {
   const target = row.target;
   return (
@@ -5765,7 +6361,6 @@ function followsTurnSuccession(row: ChatWatcherRecord): boolean {
   );
 }
 
-/** Whether the active-input provider named a running or pending root. */
 function isWatchableActiveInput(
   active: Awaited<ReturnType<ActiveChatInputProvider['getActiveChatInput']>>,
 ): active is { state: 'active' | 'pending'; inputId: string } {
@@ -5828,6 +6423,29 @@ function toStoreJsonRows(rows: readonly unknown[]): CanopyJsonValue[] {
   return rows.map((row) => toStoreJsonValue(row) ?? null);
 }
 
+function keepStoredRows(
+  rows: readonly unknown[],
+  stored: readonly CanopyJsonValue[] | undefined,
+): CanopyJsonValue[] {
+  if (!stored) return toStoreJsonRows(rows);
+  const same = new Map<unknown, CanopyJsonValue>();
+  const byId = new Map<string, CanopyJsonValue>();
+  for (const row of stored) {
+    same.set(row, row);
+    const id = watcherStoreRowId(row);
+    if (id !== undefined) byId.set(id, row);
+  }
+  return rows.map((row) => {
+    const kept = same.get(row);
+    if (kept !== undefined) return kept;
+    const next = toStoreJsonValue(row) ?? null;
+    const before = byId.get(watcherStoreRowId(row) ?? '');
+    return before !== undefined && isDeepStrictEqual(next, before)
+      ? before
+      : next;
+  });
+}
+
 function batchBotFences(
   effect: WatcherWriteEffect | undefined,
 ): WatcherStoreBotFence[] | undefined {
@@ -5876,7 +6494,9 @@ function parseFenceMismatchDetails(error: unknown):
 function decodeCanonicalStoreRows(diskRows: readonly unknown[]): unknown[] {
   return diskRows.map((raw) => {
     const decoded = decodeCanonicalRow(raw);
-    return isPersistedWatcher(decoded) ? loadCachedWatcher(decoded) : decoded;
+    return isPersistedWatcher(decoded)
+      ? loadCachedWatcher(structuredClone(decoded))
+      : decoded;
   });
 }
 
@@ -5902,8 +6522,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private activeMutationWait: ChatWaitOperation | undefined;
   private mutationQueueDepth = 0;
   private snapshot: WatchersFileSnapshot | null = null;
+  private savedLegacyRevision: string | null = null;
 
-  /** The stored rows as last loaded; an unloaded store contributes none. */
   private cachedWatcherRows(): StoredWatcherRows {
     const root = getDataDir();
     const snapshot = this.snapshot;
@@ -5914,12 +6534,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     };
   }
 
-  /**
-   * The owner scope of the stored watcher `match` selects, so a mutation that
-   * names only an ID is attributed from its queue wait on. A watcher's
-   * destination never changes, so an older load still names it; a watcher
-   * absent from `rows` stays unowned.
-   */
   private storedWatcherOwnerScope(
     match: (watcher: AppAdvisorWatcher) => boolean,
     rows: StoredWatcherRows = this.cachedWatcherRows(),
@@ -5927,7 +6541,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const stored = rows.legacy.find(match);
     if (stored) return watcherOwnerScope(stored.destination);
     for (const row of rows.canonical) {
-      // A delivery authority receipt outlives its watcher row.
       const watcher =
         isRecord(row) && row.kind === 'chat_delivery_authority'
           ? row.watcher
@@ -5946,19 +6559,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     };
   }
 
-  /** One read-only store load shared by every owner lookup in flight. */
   private storedOwnerLookup: Promise<StoredWatcherRows | undefined> | null =
     null;
 
-  /**
-   * Attributes `wait` from a fresh store load when the cached rows do not
-   * name its owner: the caches may be unloaded (a fresh process) or older
-   * than the file (another writer, or a load that landed after a write). The
-   * loads re-read only a store whose signature changed. The lookup reads
-   * outside the mutation queue, so a held mutation ahead of `wait` cannot
-   * delay it. It changes no watcher, and each cache it fills carries the
-   * signature it read, so a mutation's read still re-reads a changed store.
-   */
   private attributeStoredWatcherOwner(
     wait: ChatWaitOperation,
     owner: StoredWatcherOwner,
@@ -5985,10 +6588,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       .catch(() => undefined);
   }
 
-  /**
-   * A reservation's owner: its live entry, else its stored reservation row,
-   * which a restart's recovery has just read, else a watcher it created.
-   */
   private inlineReservationOwner(reservationId: string): StoredWatcherOwner {
     return {
       storedOwner: (rows = this.cachedWatcherRows()): ChatWaitScope => {
@@ -6017,28 +6616,28 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private pendingDeliveries = new Map<string, PendingWatcherDelivery>();
   private pendingDeliveryTokenSeq = 0;
   private chatDeliveryTasks = new Set<Promise<void>>();
-  /** Each live reservation's owner scope, for its confirmation or cancel. */
   private liveInlineReservations = new Map<
     string,
     { scope: ChatWaitScope; admission: BotEffectAdmission | undefined }
   >();
-  /** Accepted inline confirmations whose commit/reply failed and must retry on recovery. */
   private pendingInlineConfirmations = new Map<
     string,
     AgentSendAcceptanceFacts
   >();
-  /** Refused automation completions whose durable end write has not landed yet. */
   private pendingRefusedAutomationRuns = new Map<string, string>();
   private ownRegistrationWrites = new WeakSet<OwnWatcherRegistrationWrite>();
   private ownInlineRegistrationWrites = new Map<
     string,
     OwnWatcherRegistrationWrite
   >();
-  /** Current-process proof only: an older binary cannot report its queue handoffs. */
   private unsubmittedChatDeliveries = new Set<string>();
   private githubDeliveriesInFlight = new Set<string>();
   private githubAdmissionRetryAt = new Map<string, number>();
   private githubDeliveryTimer: ReturnType<typeof setTimeout> | null = null;
+  private githubScheduleGeneration = 0;
+  private githubReplayRefusals = 0;
+  private githubReplayNotBefore = 0;
+  private unsavedGitHubDeliveries = new Map<string, UnsavedGitHubDelivery>();
   private unsubscribeDaemonHealth: (() => void) | null = null;
   private startupRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private startupRetryDelayMs = 1_000;
@@ -6053,33 +6652,48 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private daemonOutageObserved = false;
   private lastDaemonRecoverySequence = 0;
   private configured = false;
+  private readonly notifyingLocalDeletes = new Map<string, symbol>();
   private blockedLocalScopes = new Set<string>();
   private blockedLocalWorkspaces = new Set<string>();
-  /** Per fenced workspace, the watchers whose cancellation its fence began. */
+  private readonly localDeletes = new Set<LocalDelete>();
+  private readonly failedCommandRollbacks = new Set<string>();
+  private readonly unresolvedWakeups = new Set<string>();
   private localWorkspaceFenceWatchers = new Map<string, Set<string>>();
-  /** The same per fenced scope key, shared by every fence on that key. */
   private localScopeFenceWatchers = new Map<string, Set<string>>();
-  /** Per blocked scope key, the operations holding its fence (CAN-4989). */
   private localScopeFenceHolders = new Map<string, Set<LocalFenceHolder>>();
-  /** Advanced by shutdown, so a fence step queued before it raises no block. */
+  private readonly pendingScopeReleases = new Set<() => Promise<void>>();
   private localFenceEpoch = 0;
   private localScheduler = new LocalWatcherScheduler({
     list: async (): Promise<AppAdvisorWatcher[]> => this.readSharedWatchers(),
     update: (id, mutate): Promise<AppAdvisorWatcher | undefined> =>
       this.localSchedulerStep(id, mutate),
-    // CAN-9632: the effect boundary of a command attempt. Its attempt write
-    // admitted the row, but the chat may have gone while that write was
-    // pending, so the row is admitted again right before the command runs.
     admitLaunch: async (watcher): Promise<boolean> =>
       !isCustomBotRow(watcher) ||
       (await this.localSchedulerStep(watcher.id)) !== undefined,
     modeRefusal: async (watcher): Promise<string | null> =>
-      (await botModeWatchRefusal({
-        projectId: watcher.destination.projectId,
-        botModeOrigins: watcher.botModeOrigins,
-      })) ?? null,
+      watcherLostItsBots(watcher)
+        ? WATCHER_BOTS_UNREAD
+        : ((await botModeWatchRefusal({
+            projectId: watcher.destination.projectId,
+            botModeOrigins: watcher.botModeOrigins,
+          })) ?? null),
     deliver: (watcher, event, deliveryId): Promise<void> =>
-      this.deliverWatcher(watcher, event, deliveryId),
+      this.deliverWatcher(watcher, event, deliveryId).catch(
+        async (error: unknown) => {
+          if (
+            error instanceof WatcherRecipientNotReadyError ||
+            error instanceof WatcherPreparationError ||
+            namesOutcome(error)
+          )
+            throw error;
+          const age = Date.now() - Date.parse(event.completedAt);
+          throw age >= 0 &&
+            age < ORCHESTRATOR_HOME_WAIT_MS &&
+            (await isOrchestratorHomeUnresolved(watcher.destination))
+            ? new WatcherRecipientNotReadyError(ORCHESTRATOR_HOME_RETRY_MS)
+            : error;
+        },
+      ),
     run: runWatcherCommand,
     recover: readWatcherCommandResult,
     discardOutput: async (outputPath): Promise<void> => {
@@ -6110,28 +6724,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       return join(dir, `attempt-${attempt}.log`);
     },
   });
-  /**
-   * CAN-9632: custom Bot rows whose delivery a send refused, with the reason.
-   * A refusal is final for its row: a later step only re-attempts the ending
-   * write ({@link localSchedulerStep}, {@link deliverWatcher}) and never
-   * sends, even when the ending write failed and the chat came back. An
-   * entry goes once its row is stored ended. A restart forgets it; the row
-   * is then admitted again ({@link WatcherRowWrites.admitDeliverable}).
-   */
   private refusedCustomBotDeliveries = new Map<string, string>();
   private configurationGeneration = 0;
   private summaryNotificationGeneration = 0;
 
-  /**
-   * One local scheduler step on row `id`: `mutate` under the row's admission,
-   * or, without `mutate`, only that admission (CAN-9632, the command launch
-   * check), which writes nothing for an admitted row. Every step admits a
-   * custom Bot row with its chat ({@link WatcherRowWrites.admitDeliverable});
-   * a refused one, or one whose delivery was refused before
-   * ({@link refusedCustomBotDeliveries}), is written ended instead of
-   * mutated ({@link WatcherRowWrites.endRefusedCustomBotRows}), which
-   * cancels its task, and the step returns undefined.
-   */
   private localSchedulerStep(
     id: string,
     mutate?: (watcher: AppAdvisorWatcher) => void,
@@ -6145,6 +6741,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           return undefined;
         }
         wait.attributeOwner(watcherOwnerScope(row.destination));
+        if (this.failedCommandRollbacks.has(id)) return undefined;
         const scope = persistedLocalWatcherScope(row);
         if (
           this.blockedLocalWorkspaces.has(scope.projectId) ||
@@ -6153,8 +6750,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           )
         )
           return undefined;
-        // CAN-9632: an ended custom Bot row stays ended; its scheduler task
-        // may still hold the copy it read before the row ended.
         const custom = isCustomBotRow(row);
         if (custom && COMPLETED_STATUSES.has(row.status)) {
           this.refusedCustomBotDeliveries.delete(id);
@@ -6166,11 +6761,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           : undefined;
         if (refusal !== undefined) writes.refuseDelivery(id, refusal);
         else {
-          const admitted = await writes.admitDeliverable(row);
+          const admitted = await writes
+            .admitDeliverable(row, mutate !== undefined && !startsCommand(row))
+            .catch((error: unknown) => {
+              if (!custom || isWatcherRowRefusal(error)) throw error;
+              return undefined;
+            });
+          if (admitted === undefined) return undefined;
           if (!admitted && !custom) return undefined;
           if (admitted && !mutate) return unwrapCowWatcher(row);
-          // A refused row still takes its step's change (a delivered row's
-          // `fired` stays), and its ending keeps a terminal status.
           mutate?.(row);
         }
         row.updatedAt = new Date().toISOString();
@@ -6187,31 +6786,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       },
     );
   }
-  /**
-   * Chats whose completion-watcher firing is currently paused because their
-   * watcher-management modal is open, with what arrived while held: every
-   * turn's completion and every settled-turn catch-up, replayed in order
-   * when firing is released. See {@link holdChatFiring}.
-   */
   private heldChatTargets = new Map<string, HeldChatFiring>();
   private readonly holdGenByKey = new Map<string, number>();
   private holdGenSeq = 0;
   private readonly activeFiringReplays = new Map<string, Promise<void>>();
-  /** Completions of chats that still run a turn or background work, by turn stamp. */
-  private readonly busyChatCompletions = new Map<
-    string,
-    Map<string, AppAdvisorChatTerminalEvent>
-  >();
-  /** The last-ended turn each chat reported, and the turn stamps it carried. */
-  private readonly firedCompletions = new Map<
-    string,
-    { turnId: string; stamps: Set<string> }
-  >();
-  private stopObservingTurnState: (() => void) | undefined;
+  private pipelineFinishes = new Map<string, ExecutionEvent>();
   private localDeliveriesInFlight = new Set<string>();
   private presenterHeldWatcherIds = new Set<string>();
-  /** Pending deliveries waiting for a retained delegate recipient to load. */
-  private delegateDeliveryRetryTimers = new Map<
+  private preparationFailures = new Map<string, number>();
+  private pendingDeliveryRetryTimers = new Map<
     string,
     ReturnType<typeof setTimeout>
   >();
@@ -6220,6 +6803,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private unsubscribeChatWatcherSetting: (() => void) | null = null;
   private unsubscribeChatWatcherAccess: (() => void) | null = null;
   private canonicalDeliveryRetry: ReturnType<typeof setTimeout> | null = null;
+  private heldDeliveryRetry: ReturnType<typeof setTimeout> | null = null;
+  private daemonChatRows: ArmedRows<ChatWatcherRecord> | null = null;
+  private daemonChatSource: DaemonChatWatcherSource | null = null;
   private pendingCanonicalTerminals: Array<{
     event: CanonicalChatTerminalEvent;
     options: CanonicalTerminalDispatch;
@@ -6299,9 +6885,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const event = watcher.pendingChatEvent;
     let target: ResolvedChatWatcherTarget;
     if (event) {
-      // A matched event was authorized against its chat at match time.
-      // Resolve and recheck only its project or bot, so archiving the source
-      // chat or task afterwards cannot hold the delivery forever.
       try {
         target = await resolveChatWatcherTarget(
           'projectId' in event.address
@@ -6328,8 +6911,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       if (!resolved.ok) return { allowed: false, reason: resolved.reason };
       target = chatRowAccessTarget(watcher, resolved.target);
     }
+    const destination = needsStandaloneAddress(watcher)
+      ? await resolveStandaloneDestination(watcher.destination).catch(
+          () => null,
+        )
+      : watcher.destination;
+    if (!destination) return { allowed: false, reason: 'runtime_unavailable' };
     return decideChatWatcherAccess(
-      trustedRecipient(watcher.destination),
+      trustedRecipient(destination),
       target,
       event?.evidence,
     );
@@ -6347,16 +6936,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       isCoworkWorkspace(destination.projectId) ||
       destination.projectId === STANDALONE_CHAT_PROJECT_ID
     ) {
-      const projectId =
-        destination.projectId === STANDALONE_CHAT_PROJECT_ID
-          ? destination.worktreeId
-          : destination.projectId;
-      const owner = await resolveWorkEntryForChat(
-        projectId,
-        destination.chatId,
+      const resolved = await resolveStandaloneDestination(destination).catch(
+        () => null,
       );
-      return owner.entryId
-        ? { projectId, taskId: owner.entryId, chatId: destination.chatId }
+      return resolved
+        ? {
+            projectId: resolved.projectId,
+            taskId: resolved.worktreeId,
+            chatId: resolved.chatId,
+          }
         : null;
     }
     return {
@@ -6701,7 +7289,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             if (admissionPending)
               await this.publishAdmittedRegistrations(
                 file,
-                admissionPending,
                 effectTarget,
                 admission,
               );
@@ -6789,11 +7376,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                 event: CanonicalChatTerminalEvent;
                 stoppedWatcherId?: string;
               }[] = [];
-              const confirmedIds: string[] = [];
               let writesConfirmation = reservation.state !== 'confirmed';
-              // Keep the deferred event until the normal matcher durably creates its outbox.
-              // Collect deferred events even when `reservation.state === 'confirmed'` so a
-              // retry after a partial canonical commit or lost RPC reply still replays them.
               for (const receipt of reservation.receipts) {
                 const row = file.watchers.find(
                   (candidate) => candidate.id === receipt.watcherId,
@@ -6809,8 +7392,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                     continue;
                   delete row.inlineReservationId;
                   writesConfirmation = true;
-                  if (ownWrite?.createdIds.includes(row.id))
-                    confirmedIds.push(row.id);
                 } else if (
                   reservation.state !== 'confirmed' &&
                   checkBot &&
@@ -6836,23 +7417,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               if (reservation.state !== 'confirmed') {
                 reservation.state = 'confirmed';
               }
-              const guardLegacyPublication =
-                admission !== undefined &&
-                confirmedIds.length > 0 &&
-                file.watchers.some(
-                  (row) =>
-                    confirmedIds.includes(row.id) &&
-                    !isCanonicalChatWatcherTrigger(row.trigger),
-                );
-              // Commit confirmation state and live unwrapped rows atomically in
-              // one daemon CAS write so a transport disconnect never leaves a
-              // confirmed reservation paired with inert pending rows on disk.
               return runResolvedBotEffect(effectTarget, admission, async () => {
                 if (writesConfirmation) {
                   await this.writeFile(file, undefined, undefined, {
                     target: effectTarget,
                     admission,
-                    guardLegacyPublication,
                   });
                 }
                 return {
@@ -6887,6 +7456,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
     this.pendingInlineConfirmations.delete(reservationId);
     if (!confirmed) return [];
+    this.daemonChatSource?.armedChanged();
     const replay = async (): Promise<void> => {
       for (const { event, stoppedWatcherId } of confirmed.events)
         await runResolvedBotEffect(
@@ -7055,7 +7625,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         )
           continue;
         const id = reservation.acceptedInputId;
-        // The earliest pending watcher bounds how far back acceptance can be.
         const reservedAt = Math.min(
           ...file.watchers
             .filter((row) => pendingIds.has(row.id))
@@ -7075,11 +7644,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           const oldest = rows[rows.length - 1]?.acceptedAt;
           return {
             queued,
-            // Transcript commits precede queue acceptance and cannot prove dispatch.
             accepted:
               queued !== undefined || rows.some((row) => row.inputId === id),
-            // CAN-10128: a window that may have left the input out is unknown.
-            // An unparsable arming time is unknown too.
             unknown:
               truncated && oldest !== undefined && !(reservedAt > oldest),
           };
@@ -7088,7 +7654,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         let queued = first.queued;
         let accepted = first.accepted;
         let unknown = !accepted && first.unknown;
-        // A failed or inaccessible probe is unknown, never proof of non-acceptance.
         const fresh = await decideChatWatcherAccess(
           trustedRecipient(reservation.destination),
           accessTarget,
@@ -7109,7 +7674,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           accepted ||= second.accepted;
           unknown = !accepted && (unknown || second.unknown);
         }
-        // A failed or inaccessible probe is unknown, never proof of non-acceptance.
         if (unknown) {
           logMainProcessWarn(
             'Inline watcher reservation recovery deferred: its input may be older than the chat facts read.',
@@ -7170,7 +7734,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       destination,
       input.watchers.map(({ target }) => target),
     );
-    // An ID that names no Bot is unavailable, as for an unregistered Bot.
     if (effectTarget.kind === 'unresolved')
       return {
         ok: false,
@@ -7308,8 +7871,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             };
           }
         } else {
-          // D normalized only the legacy entry; service still enforces all
-          // legacy target, scope, self and future-event invariants.
           if (!('kind' in raw.target))
             return {
               ok: false,
@@ -7418,7 +7979,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             ? legacyTurnBinding(legacyInput.target)
             : undefined;
           if (explicitTurn !== undefined)
-            // The caller named the turn (an inline write); mirror it.
             observation = {
               mode: 'current',
               boundInputId: explicitTurn,
@@ -7428,8 +7988,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             'armForNextCompletion' in entry &&
             entry.armForNextCompletion === true
           ) {
-            // Legacy spellings keep their cursorless first-completion policy,
-            // so a turn already running at setup can still satisfy them.
             if (!legacyInput) observation = { mode: 'next', armedAt };
           } else {
             wait.phase('resolution');
@@ -7445,8 +8003,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                   'Target is idle or its active input is unknown. Use armForNextCompletion.',
                 rejectedIndex: index,
               };
-            // With no turn to select while the watcher dialog holds the
-            // chat, the watcher waits for the next eligible completion.
             observation = isWatchableActiveInput(active)
               ? { mode: 'current', boundInputId: active.inputId, armedAt }
               : { mode: 'next', armedAt };
@@ -7774,7 +8330,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               if (admissionPending)
                 await this.publishAdmittedRegistrations(
                   file,
-                  admissionPending,
                   effectTarget,
                   admission,
                 );
@@ -7800,7 +8355,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     row: ChatWatcherRecord,
   ): Promise<CanonicalChatWatcherProjection> {
     const resolved = await this.resolveChatRow(row);
-    // A malformed historical spelling remains inspectable without target data.
     const trigger =
       row.canonical?.trigger ??
       (isCanonicalChatWatcherTrigger(row.trigger)
@@ -7864,7 +8418,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
   }
 
-  /** Release after queue consumption/discard, or proof that no queue accepted the input. */
   async releaseChatDeliveryAuthority(deliveryId: string): Promise<void> {
     const owner = this.storedWatcherOwner(
       (watcher) =>
@@ -7887,13 +8440,22 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           previous,
           new Set([deliveryId]),
         );
+        const stored = { canonical: read.canonical?.rows };
         if (rows.every((row, index) => row === previous[index])) return;
         this.canonicalSnapshot = null;
         wait.phase('persistence');
-        await commitCanonicalWatcherStore({
-          expectedCanonicalRevision,
-          canonicalRows: toStoreJsonRows(retainChatAuthorityReceipts(rows)),
-        });
+        await commitCanonicalWatcherStore(
+          {
+            expectedCanonicalRevision,
+            canonicalRows: keepStoredRows(
+              retainChatAuthorityReceipts(rows),
+              stored.canonical,
+            ),
+          },
+          undefined,
+          undefined,
+          stored,
+        );
       },
       undefined,
       {
@@ -7933,8 +8495,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         }
       }
     }
-    // Non-chat watcher deliveries have no receipt, so unknown IDs pass through.
-    // A chat watcher delivery always keeps its receipt until explicitly released.
     if (!row || !isChatWatcher(row)) return { allowed: true };
     if (!target)
       return { allowed: false, outcome: 'held', reason: 'runtime_unavailable' };
@@ -7949,7 +8509,18 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       )
     )
       return { allowed: false, outcome: 'held', reason: 'owner_boundary' };
-    const access = await this.chatRowAccess(row);
+    const access = await this.chatRowAccess(
+      'projectId' in destination
+        ? {
+            ...row,
+            destination: {
+              ...row.destination,
+              projectId: destination.projectId,
+              worktreeId: destination.taskId,
+            },
+          }
+        : row,
+    );
     return access.allowed
       ? { allowed: true }
       : { allowed: false, outcome: 'held', reason: access.reason };
@@ -7966,60 +8537,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     event: CanonicalChatTerminalEvent,
     admission?: BotEffectAdmission,
   ): Promise<void> {
-    // BOTS-21 & CAN-8875: Bot monitors and background task-result delivery run
-    // in core-daemon; forward the canonical terminal event without blocking.
     void import('../lib/daemon-bots-route')
       .then(({ noteBotChatTerminalInDaemon }) =>
         noteBotChatTerminalInDaemon(event),
       )
       .catch(() => undefined);
     void (await this.dispatchCanonicalTerminal(event, { admission }));
-  }
-
-  async reconcileStoppedTurn(
-    target: { projectId: string; worktreeId: string; chatId: string },
-    turn: CommittedChatTurnCancellation,
-  ): Promise<void> {
-    const candidates = (await this.readSharedWatchers()).filter(
-      (row) =>
-        row.status === 'active' &&
-        watcherBoundToStoppedInput(row, turn.userMessageId),
-    );
-    if (candidates.length === 0) return;
-    const { captureCanonicalChatProducerContext } =
-      await import('../services/active-chat-input');
-    const context = await captureCanonicalChatProducerContext(target);
-    if (!context) return;
-    const matching = candidates.filter((row) =>
-      rawChatAddressMatches(row, context.address),
-    );
-    if (matching.length === 0) return;
-    // Resume may already have reused the input and removed its old turn end.
-    // The Stop commit supplied this evidence before any detached work began.
-    const occurredAt = new Date(turn.endedAt).toISOString();
-    const event: CanonicalChatTerminalEvent = {
-      kind: 'terminal',
-      eventId: JSON.stringify([
-        'terminal',
-        context.address,
-        turn.userMessageId,
-      ]),
-      ...context,
-      sourceInputId: turn.userMessageId,
-      sourceInputAcceptedAt: '',
-      occurredAt,
-      observedAt: new Date().toISOString(),
-      disposition: 'interrupted',
-    };
-    await Promise.all(
-      matching.map(async (row) => {
-        try {
-          await Promise.all(await this.dispatchStoppedTerminal(event, row.id));
-        } catch (error) {
-          logMainProcessWarn('Stopped chat watcher delivery failed.', error);
-        }
-      }),
-    );
   }
 
   private async dispatchStoppedTerminal(
@@ -8037,12 +8560,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     });
   }
 
-  /**
-   * Stamps a producer's terminal with the interrupted roots it resumed (from
-   * its chat's `interruptedTurns`), so a watcher bound to an interrupted
-   * turn meets the end of the turn that carried it on. Read only while
-   * something bound to another turn of the chat waits.
-   */
   private async withResumedInputs(
     event: CanonicalChatTerminalEvent,
   ): Promise<CanonicalChatTerminalEvent> {
@@ -8093,14 +8610,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return resumed.length > 0 ? { ...event, resumesInputIds: resumed } : event;
   }
 
-  /**
-   * Delivers a canonical terminal through the one authorized matcher unless
-   * the chat's watcher modal holds its firing. A held terminal is staged on
-   * the hold (`stage`, by default the terminal itself) for the release
-   * replay, and a reserved inline watcher's own terminal is also kept
-   * durably until confirmation. Resolves with the detached deliveries it
-   * started.
-   */
   private async dispatchCanonicalTerminal(
     event: CanonicalChatTerminalEvent,
     options: CanonicalTerminalDispatch = {},
@@ -8108,13 +8617,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const holdKey = canonicalChatHoldKey(event.address);
     const held = holdKey ? this.heldChatTargets.get(holdKey) : undefined;
     if (held) {
-      // Stage before any await: a release meanwhile must replay this.
       stageCanonicalTerminal(held, event, options);
       await this.deferReservedInlineTerminal(event, options);
       return [];
     }
-    // Coalesce simultaneously observed terminals before claiming a `next`
-    // cursor, ordered by completion time with stable event identity for ties.
     return new Promise<Array<Promise<void>>>((resolve, reject) => {
       this.pendingCanonicalTerminals.push({ event, options, resolve, reject });
       if (!this.canonicalTerminalFlush) {
@@ -8149,7 +8655,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     });
   }
 
-  /** Keeps a reserved inline watcher's own terminal until confirmation. */
   private async deferReservedInlineTerminal(
     event: CanonicalChatTerminalEvent,
     options: CanonicalTerminalDispatch,
@@ -8184,7 +8689,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               );
               if (admission) admissions.push(admission);
             } catch (error) {
-              if (!watcherAdmissionRefusal(error)) throw error;
+              if (error instanceof WatcherPreparationError)
+                this.retryChatEvent(row.id, event, options);
+              else if (!watcherAdmissionRefusal(error)) throw error;
               continue;
             }
             row.inlineDeferredTerminal = event;
@@ -8209,13 +8716,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       undefined,
       {
         name: 'watcher.defer_reserved_inline_terminal',
-        // An event subject: the chat that finished, not one watcher's owner.
         scope: watcherWaitScope(event.address),
       },
     );
   }
 
-  /** automation_run keeps its dispatch/completion compatibility behavior. */
   private async fireTerminalAutomationCorrelations(
     event: AppAdvisorChatTerminalEvent,
   ): Promise<void> {
@@ -8231,6 +8736,26 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     await this.fireCorrelatedAutomationWatchers(
       (correlation) => correlationMatchesChatEvent(correlation, enriched),
       enriched,
+    );
+  }
+
+  private retryChatEvent(
+    id: string,
+    event: CanonicalChatEvent,
+    options: CanonicalTerminalDispatch,
+  ): void {
+    if (options.onUndecided) {
+      options.onUndecided();
+      return;
+    }
+    const retry = { ...options, onlyWatcherId: id };
+    delete retry.admission;
+    this.retryWatcherRecovery(
+      JSON.stringify(['chat', id, event.eventId, event.occurredAt]),
+      this.configurationGeneration,
+      async () => {
+        void (await this.handleCanonicalChatEvent(event, retry));
+      },
     );
   }
 
@@ -8294,7 +8819,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               );
               if (admission) admissions.push(admission);
             } catch (error) {
-              if (!watcherAdmissionRefusal(error)) throw error;
+              if (error instanceof WatcherPreparationError)
+                this.retryChatEvent(row.id, event, options);
+              else if (!watcherAdmissionRefusal(error)) throw error;
               continue;
             }
             row.inlineDeferredTerminal = event;
@@ -8309,8 +8836,28 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             Date.parse(row.deniedChatEventsThrough)
         )
           continue;
+        const ownChat = (): Promise<boolean | undefined> =>
+          this.isOwnChat(row.destination, event.address).catch(
+            (error: unknown) => {
+              logMainProcessWarn(
+                'Chat watcher event could not be checked; it will be retried.',
+                error,
+              );
+              this.retryChatEvent(row.id, event, options);
+              return undefined;
+            },
+          );
         wait.phase('resolution');
         const resolved = await this.resolveChatRow(row);
+        if (
+          !resolved.ok &&
+          options.onUndecided &&
+          !refusesChatWatcher(resolved.reason)
+        ) {
+          options.onUndecided();
+          continue;
+        }
+        if (!resolved.ok && (await ownChat()) === undefined) continue;
         if (
           !resolved.ok ||
           !addressMatchesScope(
@@ -8324,7 +8871,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         }
         const completion = 'chatId' in resolved.entry.target;
         if (!completion && event.kind !== 'started') continue;
-        if (await this.isOwnChat(row.destination, event.address)) continue;
+        if ((await ownChat()) !== false) continue;
         const eventTarget: ResolvedChatWatcherTarget =
           'projectId' in event.address
             ? {
@@ -8343,9 +8890,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           event.evidence,
         );
         if (!access.allowed) {
-          // CAN-10128: state that could not be read is not a denial, so the
-          // terminal stays recoverable instead of falling under the watermark.
-          if (access.stateUnreadable) continue;
+          if (options.onUndecided && !refusesChatWatcher(access.reason)) {
+            options.onUndecided();
+            continue;
+          }
+          if (access.stateUnreadable || (await ownChat()) === undefined)
+            continue;
           if (
             !row.deniedChatEventsThrough ||
             Date.parse(row.deniedChatEventsThrough) <
@@ -8353,28 +8903,23 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           )
             row.deniedChatEventsThrough = event.occurredAt;
           changed = true;
-          continue; // persist refusal before any future recovery
+          continue;
         }
         if (access.botAdmission) admissions.push(access.botAdmission);
         if (completion) {
           if (event.kind !== 'terminal') continue;
-          // Mismatched dual bindings stay inspectably blocked, never guessed.
           if (binding.blocked) continue;
           const legacyRaw = typeof options.automation === 'object';
           if (!event.sourceInputId && !legacyRaw) continue;
           if (!event.sourceInputId && !followsTurnSuccession(row)) continue;
           if (binding.inputId !== undefined) {
-            // A bound watcher meets its own root's end or a resume of it.
             if (
               !terminalEndsInput(event, binding.inputId) &&
               !(legacyRaw && !event.sourceInputId && followsTurnSuccession(row))
             )
               continue;
           } else {
-            // An input that never ran concerns only what is bound to it.
             if (event.endReason !== undefined) continue;
-            // Unbound watches observe completion time, including inputs
-            // already running when armed, just like pre-phase cursorless rows.
             const legacyCursorless = !row.observation;
             const armedAt = row.observation?.armedAt ?? row.createdAt;
             const boundaryTime = event.occurredAt;
@@ -8397,7 +8942,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         let finalMessage: string | undefined;
         let finalMessageTruncated = false;
         let enrichment: 'available' | 'unavailable' = 'available';
-        // An input that never ran has no report; never borrow another's.
         if (event.kind === 'terminal' && event.endReason !== undefined)
           enrichment = 'unavailable';
         else if (event.kind === 'terminal') {
@@ -8405,14 +8949,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             wait.phase('enrichment');
             if (!access.context)
               throw new Error('Authorized transcript context unavailable');
-            // The report goes into the watching chat (CAN-10777).
-            const { noteContentShared } =
-              await import('../agent-secrets/content-lineage');
-            await noteContentShared({
-              projectId: access.context.scope.workspaceId,
-              worktreeId: access.context.scope.worktreeId,
-              chatId: access.context.scope.chatId,
-            });
             const reader = new TranscriptReader(access.context);
             const page = await reader.readPage({
               view: 'turns',
@@ -8422,8 +8958,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               followsTurnSuccession(row) ||
               typeof options.automation === 'object';
             const turn = page.turns?.find(
-              (candidate) =>
-                candidate.id === event.sourceInputId && candidate.complete,
+              (candidate) => candidate.id === event.sourceInputId,
             );
             let message: { text: string; truncated?: boolean } | undefined;
             if (legacyReport) {
@@ -8436,10 +8971,19 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               );
               if (text) message = { text };
             } else {
-              if (!turn) throw new Error('Terminal turn not available');
-              message = finalVisibleAssistantMessage(page, turn) ?? undefined;
+              if (
+                !turn ||
+                !(
+                  turn.complete ||
+                  (await endedInDaemon(access.context, turn.id))
+                )
+              )
+                throw new Error('Terminal turn not available');
+              message = finalVisibleAssistantMessage(
+                await withFinalRows(reader, { page, turn }),
+                turn,
+              );
             }
-            // Keep no excerpt from a revision that fails verification.
             await reader.verifyRevision();
             finalMessageTruncated =
               message?.truncated === true || (message?.text.length ?? 0) > 8000;
@@ -8454,7 +8998,19 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           eventTarget,
           event.evidence,
         );
-        if (!fresh.allowed && fresh.stateUnreadable) continue;
+        if (
+          !fresh.allowed &&
+          options.onUndecided &&
+          !refusesChatWatcher(fresh.reason)
+        ) {
+          options.onUndecided();
+          continue;
+        }
+        if (
+          !fresh.allowed &&
+          (fresh.stateUnreadable || (await ownChat()) === undefined)
+        )
+          continue;
         if (
           !fresh.allowed ||
           JSON.stringify(fresh.sourceOwner) !==
@@ -8474,15 +9030,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           changed = true;
           continue;
         }
-        // The report read awaits, and the dialog can open meanwhile.
         const holdKey = canonicalChatHoldKey(event.address);
         const held = holdKey ? this.heldChatTargets.get(holdKey) : undefined;
         if (event.kind === 'terminal' && held) {
           stageCanonicalTerminal(held, event, options);
           continue;
         }
-        // Evidence is retained only in main. The delivered payload is explicit
-        // and never exposes owners, account epochs, or internal storage paths.
         const payload = {
           kind: event.kind,
           address: event.address,
@@ -8587,13 +9140,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             return this.writeFile(file, undefined, undefined, {
               target: effectTarget,
               admission,
-              guardLegacyPublication: defaultBotDenialAdmission !== undefined,
             });
           });
         } catch (error) {
           for (const deliveryId of newDeliveries)
             this.unsubmittedChatDeliveries.delete(deliveryId);
           if (!watcherAdmissionRefusal(error)) throw error;
+          for (const { row } of deliveries)
+            this.retryChatEvent(row.id, event, options);
           return [];
         }
         try {
@@ -8612,9 +9166,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         admission,
       }));
     });
-    // The firing is durable; never make the producer's turn wait on another
-    // chat's delivery acknowledgement (a cross-chat wait cycle). Callers off
-    // a producer's turn may await the returned deliveries.
     return deliveries.map(({ row, admission }) => {
       const destination = resolveBotEffectTarget(row.destination);
       if (destination.kind === 'unresolved') return Promise.resolve();
@@ -8634,7 +9185,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     });
   }
 
-  /** Resolves once every detached chat watcher delivery started so far settles. */
   async whenChatDeliveriesSettled(): Promise<void> {
     while (this.chatDeliveryTasks.size > 0)
       await Promise.allSettled(Array.from(this.chatDeliveryTasks));
@@ -8643,10 +9193,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async reconcileCanonicalChatWatcher(
     row: ChatWatcherRecord,
     primaryRetry = 0,
+    fact?: DaemonChatFact & { readonly onUndecided: () => void },
   ): Promise<void> {
     if (row.inlineReservationId) return;
     const resolved = await this.resolveChatRow(row);
-    if (!resolved.ok) return;
+    if (!resolved.ok) {
+      fact?.onUndecided();
+      return;
+    }
     const effectTarget = watcherBatchEffectTarget(row.destination, [
       resolved.target.address,
     ]);
@@ -8655,11 +9209,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       trustedRecipient(row.destination),
       chatRowAccessTarget(row, resolved.target),
     );
-    if (!access.allowed) return; // authorize before any transcript or input scan
+    if (!access.allowed) {
+      fact?.onUndecided();
+      return;
+    }
     const observation = row.observation;
     const recorded = row.setupAuthority;
-    // Legacy turn rows saved before setup authority was recorded rely on the
-    // live access check above; only recorded, changed authority is a mismatch.
     const legacyWithoutEvidence = !recorded && followsTurnSuccession(row);
     const dynamicAlias = isUnboundPrimaryAlias(row);
     if (
@@ -8715,12 +9270,19 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       });
       return;
     }
+    if (fact) {
+      await this.dispatchDaemonChatFact(row, fact, {
+        access,
+        evidence,
+        effectTarget,
+      });
+      return;
+    }
+    const sourceTells = !isChatStateConstructionAdmitted();
     if ('chatId' in resolved.entry.target) {
       const binding = effectiveChatBinding(row);
       if (binding.blocked) return;
       if (binding.inputId !== undefined && followsTurnSuccession(row)) {
-        // A legacy watcher follows its turn through restarts: the chat-state
-        // owner reports it settled, awaiting a resume, or abandoned.
         await this.fireIfTurnSettled(row.id, row.destination, binding.inputId);
         return;
       }
@@ -8736,13 +9298,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           recoveryTarget.kind !== 'standalone_chat'
         )
           return;
-        // CAN-9909 Z-STRT: no recovery read once the daemon hosts chats
-        // (Z-AA1 reads it through the daemon port); the watcher stays armed.
-        if (!isChatStateConstructionAdmitted()) return;
         const state = await readChatRecoveryState(recoveryTarget);
         const runtime = state?.snapshot.runtimeByChatId[recoveryTarget.chatId];
-        // Legacy failure/cancellation activity is terminal evidence, unlike
-        // an absent host, idle state, or restart interruption.
         if (
           state &&
           runtime &&
@@ -8765,12 +9322,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         }
         return;
       }
-      if (!observation || !access.context) return;
+      if (sourceTells || !observation || !access.context) return;
       const { rows, truncated } = access.context.inputs;
       const oldest = rows[rows.length - 1]?.acceptedAt;
-      // CAN-10128: a truncated window may have left out the bound input or
-      // the first input after arming; that is unknown, so the watcher stays
-      // armed instead of firing on a later turn.
       if (
         truncated &&
         oldest !== undefined &&
@@ -8787,11 +9341,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             attemptIndex,
           })),
         )
-        // A steering attempt names the earlier root it joined, so its
-        // admission time is not that root's acceptance; the watcher facts
-        // keep only a row's own root attempts. A terminal at or before the
-        // denied watermark would be discarded, so skip it here instead of
-        // ending recovery on it.
         .filter(
           ({ attempt }) =>
             !row.deniedChatEventsThrough ||
@@ -8805,11 +9354,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         );
       for (const { input, attempt } of inputs) {
         const inputId = input.inputId;
-        // The live producer dates a root by its input row, not by provider
-        // admission, which can land after a watcher arms.
         const acceptedAt = input.acceptedAt;
-        // An unbound cursor, `current` included (a dialog-held setup with no
-        // turn to select), waits for the first input accepted after arming.
         if (
           binding.inputId !== undefined
             ? binding.inputId !== inputId
@@ -8854,8 +9399,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       }
       return;
     }
-    // Scope starts recover only durable first-input ledger evidence. Never a
-    // latest runtime status or a guessed chat/task identity.
+    if (sourceTells) return;
     const { readTaskWatcherChats } =
       await import('../project-discovery/runtime-state');
     let projectId: string;
@@ -8891,7 +9435,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           await this.reconcileCanonicalChatWatcher(row, primaryRetry + 1);
         return;
       }
-      const chats = await readTaskWatcherChats(projectId, taskId);
+      const chats = await readTaskWatcherChats(projectId, taskId, {
+        askOnce: true,
+      });
       const latest = await decideChatWatcherAccess(
         trustedRecipient(row.destination),
         chatRowAccessTarget(row, resolved.target),
@@ -8903,8 +9449,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         return;
       }
       for (const chat of chats) {
-        // Only a first input that started its own turn is start evidence; the
-        // watcher facts date it by the durable chat-start marker when stored.
         const start = chat.inputs.start;
         if (!start) continue;
         const occurredAt = new Date(start.occurredAt).toISOString();
@@ -8943,13 +9487,214 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
   }
 
-  /** Access/owner/account hooks may call this; the bounded timer is fallback. */
+  private async dispatchDaemonChatFact(
+    row: ChatWatcherRecord,
+    fact: DaemonChatFact & { readonly onUndecided: () => void },
+    {
+      access,
+      evidence,
+      effectTarget,
+    }: {
+      access: AllowedChatWatcherAccess;
+      evidence: ChatWatcherEvidence;
+      effectTarget: Exclude<BotEffectTarget, { kind: 'unresolved' }>;
+    },
+  ): Promise<void> {
+    const { chat, onUndecided } = fact;
+    const target = access.target.address;
+    const place = { taskId: chat.worktreeId, chatId: chat.chatId };
+    const address: CanonicalChatAddress =
+      'projectId' in target
+        ? { projectId: target.projectId, ...place }
+        : { botId: target.botId, ...place };
+    if (!addressMatchesScope(address, access.target)) {
+      this.daemonChatSource?.armedChanged();
+      return;
+    }
+    const options: CanonicalTerminalDispatch = {
+      admission: access.botAdmission,
+      onlyWatcherId: row.id,
+      automation: false,
+      onUndecided,
+    };
+    try {
+      void (await runResolvedBotEffect(effectTarget, access.botAdmission, () =>
+        'end' in fact
+          ? this.dispatchCanonicalTerminal(
+              daemonChatTerminal(address, fact.end, evidence),
+              options,
+            )
+          : this.handleCanonicalChatEvent(
+              {
+                kind: 'started',
+                eventId: JSON.stringify([
+                  'started',
+                  address,
+                  fact.start.inputId,
+                ]),
+                address,
+                evidence,
+                sourceInputId: fact.start.inputId,
+                occurredAt: new Date(fact.start.at).toISOString(),
+                observedAt: new Date().toISOString(),
+              },
+              options,
+            ),
+      ));
+    } catch (error) {
+      if (!watcherAdmissionRefusal(error)) throw error;
+      onUndecided();
+    }
+  }
+
+  private async takeDaemonChatFact(
+    watcherId: string,
+    fact: DaemonChatFact,
+  ): Promise<DaemonChatWatcherAnswer> {
+    const find = async (): Promise<Readonly<ChatWatcherRecord> | undefined> =>
+      (await this.readSharedWatchers()).find(
+        (row) => row.id === watcherId && waitsForChat(row),
+      );
+    const row = await find();
+    if (!row) return 'passed';
+    let undecided = false;
+    if (isChatWatcher(row))
+      await this.reconcileCanonicalChatWatcher(row, 0, {
+        ...fact,
+        onUndecided: () => {
+          undecided = true;
+        },
+      });
+    else if ('end' in fact) {
+      const { projectId, worktreeId, chatId } = fact.chat;
+      const terminal = legacyTerminalOf(
+        daemonChatTerminal(
+          { projectId, taskId: worktreeId, chatId },
+          fact.end,
+          { sourceOwner: null },
+        ),
+      );
+      if (terminal) await this.fireTerminalAutomationCorrelations(terminal);
+    }
+    if (!(await find())) return 'fired';
+    return undecided ? 'later' : 'passed';
+  }
+
+  private async refuseChatEventsThrough(
+    watcherId: string,
+    at: number,
+  ): Promise<void> {
+    await this.enqueueMutation(
+      async (wait) => {
+        const file = await this.readFile();
+        const row = file.watchers.find(({ id }) => id === watcherId);
+        if (!row || !waitsForChat(row)) return;
+        if (
+          row.deniedChatEventsThrough &&
+          Date.parse(row.deniedChatEventsThrough) >= at
+        )
+          return;
+        wait.attributeOwner(watcherOwnerScope(row.destination));
+        const target = resolveBotEffectTarget(row.destination);
+        if (target.kind === 'unresolved') return;
+        const admission =
+          target.kind === 'bot'
+            ? captureLocalBotEffectAdmission(target.botId)
+            : target.kind === 'default_bot'
+              ? captureLocalBotEffectAdmission()
+              : undefined;
+        row.deniedChatEventsThrough = new Date(at).toISOString();
+        try {
+          await runResolvedBotEffect(target, admission, () =>
+            this.writeFile(file, undefined, undefined, {
+              target,
+              admission,
+            }),
+          );
+        } catch (error) {
+          if (!watcherAdmissionRefusal(error)) throw error;
+        }
+      },
+      undefined,
+      {
+        name: 'watcher.refuse_chat_events_through',
+        scope: this.storedWatcherOwner((watcher) => watcher.id === watcherId),
+      },
+    );
+  }
+
+  private daemonChatWatcherHost(
+    rows: ArmedRows<ChatWatcherRecord>,
+  ): DaemonChatWatcherHost {
+    const refusals = createChatRefusals((watcherId, through) =>
+      this.refuseChatEventsThrough(watcherId, through),
+    );
+    const unread = new Set<string>();
+    return {
+      armed: async () => rows.read(await this.readSharedWatchers()),
+      mayRead: async ({ id }) => {
+        const row = (await this.readSharedWatchers()).find(
+          (candidate) => candidate.id === id && waitsForChat(candidate),
+        );
+        if (!row) return 'no';
+        if (!isChatWatcher(row)) return 'yes';
+        const access = await this.chatRowAccess(row);
+        if (access.allowed) {
+          await refusals.allowed(id);
+          unread.delete(id);
+          return 'yes';
+        }
+        if (access.stateUnreadable || !refusesChatWatcher(access.reason)) {
+          if (!unread.has(id))
+            logMainProcessWarn(
+              `[watchers] Watcher ${id} waits: its chat can't be read now (${access.reason}).`,
+            );
+          unread.add(id);
+          return 'later';
+        }
+        await refusals.refused(id);
+        return 'no';
+      },
+      done: ({ id }, chat, end) => this.takeDaemonChatFact(id, { chat, end }),
+      started: ({ id }, chat, start) =>
+        this.takeDaemonChatFact(id, { chat, start }),
+    };
+  }
+
+  private async startDaemonChatSource(generation: number): Promise<void> {
+    if (isChatStateConstructionAdmitted() || this.daemonChatSource) return;
+    const { installDaemonChatWatcherSource } =
+      await import('../services/daemon-chat-watcher-source');
+    if (
+      !this.configured ||
+      generation !== this.configurationGeneration ||
+      this.daemonChatSource
+    )
+      return;
+    this.daemonChatRows = createArmedRows<ChatWatcherRecord>({
+      waits: waitsForChat,
+      place: armedDaemonChatWatcher,
+      readAgain: () => this.daemonChatSource?.armedChanged(),
+      warn: logMainProcessWarn,
+    });
+    this.daemonChatSource = installDaemonChatWatcherSource(
+      this.daemonChatWatcherHost(this.daemonChatRows),
+    );
+  }
+
+  async awaitsDaemonChat(chat: DaemonChatRef): Promise<boolean> {
+    const rows = (await this.readSharedWatchers()).filter(waitsForChat);
+    const armed = await Promise.all(rows.map(armedDaemonChatWatcher));
+    return armed.some(
+      (each) =>
+        each?.chatId === chat.chatId &&
+        each.projectId === chat.projectId &&
+        (each.worktreeId === undefined || each.worktreeId === chat.worktreeId),
+    );
+  }
+
   async resumeHeldChatWatcherDeliveries(): Promise<void> {
     if (!this.configured) return;
-    // Accepted inputs whose outbox is already ACKed wait in the chat queue.
-    const { getChatQueueService } =
-      await import('../services/chat-queue-service');
-    getChatQueueService().retryHeldWatcherDeliveries();
     for (const row of await this.readSharedWatchers())
       if (
         isChatWatcher(row) &&
@@ -8970,7 +9715,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         !COMPLETED_STATUSES.has(row.status)
       ) {
         await this.deliverWatcher(row);
-        if (!row.pendingLocalDelivery.consume) {
+        if (
+          !row.pendingLocalDelivery.consume &&
+          !row.pendingLocalDelivery.pipelineTransitionKey
+        ) {
           const refreshed = (await this.readSharedWatchers()).find(
             (watcher) => watcher.id === row.id,
           );
@@ -8989,6 +9737,54 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       );
     }, 5000);
     this.canonicalDeliveryRetry.unref?.();
+  }
+
+  private scheduleHeldDeliveryRetry(): void {
+    if (this.heldDeliveryRetry || !this.configured) return;
+    this.heldDeliveryRetry = setTimeout(() => {
+      this.heldDeliveryRetry = null;
+      void this.resumePresenterHeldDeliveries().catch((error: unknown) => {
+        logMainProcessWarn('Held watcher retry unavailable.', error);
+        this.scheduleHeldDeliveryRetry();
+      });
+    }, 5000);
+    this.heldDeliveryRetry.unref?.();
+  }
+
+  private async noteHeldDelivery(
+    id: string,
+    deliveryId: string,
+    { reason, since }: HeldByChat,
+  ): Promise<void> {
+    await this.enqueueMutation(
+      async (wait) => {
+        const file = await this.readFile();
+        const watcher = file.watchers.find((entry) => entry.id === id);
+        const pending = watcher?.pendingLocalDelivery;
+        if (
+          !watcher ||
+          watcher.status !== 'firing' ||
+          pending?.deliveryId !== deliveryId ||
+          (watcher.deliveryError === reason && pending.heldSince !== undefined)
+        )
+          return;
+        const writes = new WatcherRowWrites();
+        if (!(await writes.admit(watcher))) return;
+        wait.attributeOwner(watcherOwnerScope(watcher.destination));
+        watcher.deliveryError = reason;
+        pending.heldSince ??= since;
+        watcher.updatedAt = new Date().toISOString();
+        await this.writeFile(file, undefined, undefined, { rows: writes });
+        this.notifyChange(file.watchers);
+      },
+      undefined,
+      {
+        name: 'watcher.note_held_delivery',
+        scope: this.storedWatcherOwner((watcher) => watcher.id === id),
+      },
+    ).catch((error: unknown) =>
+      logMainProcessWarn('A held watcher kept no reason.', error),
+    );
   }
 
   configure(
@@ -9059,8 +9855,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           this.postStartupRecoveryPending ||
           sequenceAdvanced
         ) {
-          // Startup reconciliation is deferred or in flight; defer post-startup
-          // recovery until it completes instead of dropping or racing it.
           this.daemonOutageObserved = false;
           this.postStartupRecoveryDemandEpoch += 1;
           this.postStartupRecoveryPending = true;
@@ -9212,7 +10006,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       return Promise.resolve();
     }
     if (!this.startupReconciliationCompleted) {
-      // Wait for deferred or in-flight startup reconciliation to finish first.
       this.postStartupRecoveryDemandEpoch += 1;
       this.postStartupRecoveryPending = true;
       return this.startupReconciliation ?? Promise.resolve();
@@ -9224,6 +10017,19 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const passDemandEpoch = this.postStartupRecoveryDemandEpoch;
     this.clearPostStartupRetryTimer();
     const task = (async (): Promise<void> => {
+      for (const retry of Array.from(this.pendingScopeReleases)) {
+        if (!this.configured || generation !== this.configurationGeneration)
+          return;
+        try {
+          await retry();
+          this.pendingScopeReleases.delete(retry);
+        } catch (error) {
+          logMainProcessWarn(
+            'Watcher scope release retry failed.',
+            errorKindForLog(error),
+          );
+        }
+      }
       await this.reconcileLocalWatchers(generation);
       await this.resolvePriorProcessAutomationCorrelations(generation, {
         includeCurrentProcess: true,
@@ -9240,6 +10046,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const hasNewDemand =
           this.postStartupRecoveryDemandEpoch !== passDemandEpoch;
         const hasPendingWork =
+          this.pendingScopeReleases.size > 0 ||
           !inlineConfirmResult.allSucceeded ||
           !deferredReplayOk ||
           this.pendingInlineConfirmations.size > 0 ||
@@ -9297,7 +10104,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     this.startupRetryTimer.unref?.();
   }
 
-  /** Run after interrupted-work repair and renderer readiness, once per process. */
   reconcileAtStartup(): Promise<void> {
     if (!this.configured) return Promise.resolve();
     if (this.startupReconciliation) return this.startupReconciliation;
@@ -9315,8 +10121,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         await this.resolvePriorProcessAutomationCorrelations(generation);
         await this.resolveMissedAutomationRuns(generation);
       } finally {
-        // Preserve automation replay ordering before releasing reserved
-        // terminal evidence; a failed automation catch-up still releases it.
         if (
           pendingReservationIds.length > 0 &&
           this.configured &&
@@ -9333,9 +10137,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         this.startupRecoveryPending = false;
         this.startupRetryDelayMs = 1_000;
         this.startupReconciliationCompleted = true;
+        void this.startDaemonChatSource(generation).catch((error: unknown) =>
+          logMainProcessError('Chat watchers can hear of no chat.', error),
+        );
         if (
           this.daemonOutageObserved ||
           this.postStartupRecoveryPending ||
+          this.pendingScopeReleases.size > 0 ||
           this.pendingInlineConfirmations.size > 0 ||
           this.pendingRefusedAutomationRuns.size > 0
         ) {
@@ -9356,11 +10164,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return this.startupReconciliation;
   }
 
-  /**
-   * Rebind watchers delivering into a workspace that changed owner (CAN-3543).
-   * Delivery authorizes the binding against the destination, so that is the
-   * workspace that decides; a watcher delivering elsewhere keeps its binding.
-   */
   rebindWorkspaceExecutionContexts(input: {
     workspaceId: string;
     previousContext: string;
@@ -9370,6 +10173,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       async (): Promise<string[]> => {
         const file = await this.readFile();
         const rebound: string[] = [];
+        let unchecked = false;
         const updatedAt = new Date().toISOString();
         const writes = new WatcherRowWrites();
         for (const watcher of file.watchers) {
@@ -9383,7 +10187,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             watcher.executionContext !== input.previousContext
           )
             continue;
-          if (!(await writes.admit(watcher))) continue;
+          if (!(await writes.admitOrSkip(watcher))) {
+            unchecked ||= writes.couldNotCheck(watcher.id);
+            continue;
+          }
           watcher.executionContext = input.nextContext;
           watcher.updatedAt = updatedAt;
           rebound.push(watcher.id);
@@ -9392,6 +10199,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
         }
+        if (unchecked || rebound.some((id) => writes.refused.has(id)))
+          throw new WatcherPreparationError(
+            "Some of this project's watchers couldn't be checked.",
+          );
         return rebound.filter((id) => writes.has(id));
       },
       undefined,
@@ -9405,6 +10216,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async reconcileLocalWatchers(
     generation: number,
     watcherIds?: ReadonlySet<string>,
+    runId?: string,
   ): Promise<void> {
     const file = await this.readFile();
     const current = (): boolean =>
@@ -9416,13 +10228,18 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       let watcher = savedWatcher;
       if (!current()) return;
       try {
-        // A terminal watcher is never replayed, including delivery_failed
-        // records older builds persisted with their pending delivery.
         if (
           watcher.pendingLocalDelivery &&
           !COMPLETED_STATUSES.has(watcher.status)
         ) {
+          if (runId) continue;
           await this.deliverWatcher(watcher);
+          if (
+            watcher.pendingLocalDelivery?.pipelineTransitionKey &&
+            watcher.target.kind === 'worktree_pipeline' &&
+            watcher.target.runOn !== 'cloud'
+          )
+            continue;
           const refreshed = (await this.readFile()).watchers.find(
             (entry) => entry.id === watcher.id,
           );
@@ -9432,8 +10249,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             refreshed.status !== 'active'
           )
             continue;
-          // A pause notification may have been interrupted before a later terminal
-          // transition. Recheck the latest state in this same startup sweep.
           watcher = refreshed;
         }
         if (watcher.status !== 'active') continue;
@@ -9445,7 +10260,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const armedAt = Date.parse(watcher.createdAt);
         if (!Number.isFinite(armedAt)) continue;
         if (target.kind === 'worktree_pipeline') {
-          if (!target.executionId && !pipelineIds) {
+          const executionId = target.executionId ?? runId;
+          if (!executionId && !pipelineIds) {
             pipelineIds = (
               await readdir(executionsDir, { withFileTypes: true }).catch(
                 (error) => {
@@ -9457,9 +10273,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
               .map((entry) => entry.name.slice(0, -5));
           }
-          for (const id of target.executionId
-            ? [target.executionId]
-            : (pipelineIds ?? [])) {
+          for (const id of executionId ? [executionId] : (pipelineIds ?? [])) {
             if (!current()) return;
             const state = await loadExecutionState(id, executionsDir);
             if (
@@ -9560,6 +10374,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     this.daemonOutageObserved = false;
     if (this.canonicalDeliveryRetry) clearTimeout(this.canonicalDeliveryRetry);
     this.canonicalDeliveryRetry = null;
+    if (this.heldDeliveryRetry) clearTimeout(this.heldDeliveryRetry);
+    this.heldDeliveryRetry = null;
+    this.daemonChatSource?.stop();
+    this.daemonChatSource = null;
+    this.daemonChatRows?.stop();
+    this.daemonChatRows = null;
     this.liveInlineReservations.clear();
     this.pendingInlineConfirmations.clear();
     this.pendingRefusedAutomationRuns.clear();
@@ -9575,23 +10395,29 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       this.githubDeliveryTimer = null;
     }
     this.githubAdmissionRetryAt.clear();
+    this.githubReplayRefusals = 0;
+    this.githubReplayNotBefore = 0;
+    this.unsavedGitHubDeliveries.clear();
     for (const watcherId of Array.from(this.pendingDeliveries.keys())) {
       this.cancelPendingDelivery(watcherId);
     }
-    for (const timer of Array.from(this.delegateDeliveryRetryTimers.values()))
+    for (const timer of Array.from(this.pendingDeliveryRetryTimers.values()))
       clearTimeout(timer);
-    this.delegateDeliveryRetryTimers.clear();
+    this.pendingDeliveryRetryTimers.clear();
+    this.preparationFailures.clear();
+    this.pipelineFinishes.clear();
     this.presenterHeldWatcherIds.clear();
     this.activeFiringReplays.clear();
     this.holdGenByKey.clear();
-    this.busyChatCompletions.clear();
-    this.firedCompletions.clear();
-    this.stopObservingIdleChats();
     this.blockedLocalScopes.clear();
     this.blockedLocalWorkspaces.clear();
+    this.localDeletes.clear();
+    this.failedCommandRollbacks.clear();
+    this.unresolvedWakeups.clear();
     this.localWorkspaceFenceWatchers.clear();
     this.localScopeFenceWatchers.clear();
     this.localScopeFenceHolders.clear();
+    this.pendingScopeReleases.clear();
     this.localFenceEpoch += 1;
     this.configured = false;
   }
@@ -9616,10 +10442,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       );
   }
 
-  /**
-   * Access checks share one worktree list per project for this call only.
-   * `caller` attributes the call in the CAN-7064 work aggregates only.
-   */
   async list(
     destination?: WatcherDestinationFilter,
     caller: WatcherListCaller = 'other',
@@ -9634,19 +10456,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
   }
 
-  /**
-   * What the stored watchers say about one chat, for its Slack turn status
-   * (slack work tracking). Read-only, from rows directly: {@link list} keeps
-   * only active rows, and a fired row still shows the turn armed it.
-   *
-   * - `armedThisTurn`: a row of any status, GitHub watchers included,
-   *   created inside `window` (`to` open when absent). A deduped arm made no
-   *   row and doesn't count.
-   * - `pending`: an active or firing row with no pending cancellation, or a
-   *   firing row still holding its undelivered chat event.
-   * - `armedPendingThisTurn`: one row that is both, so the turn's own arm
-   *   will still wake the chat. An older watcher still pending doesn't count.
-   */
   async chatDestinationFacts(
     destination: Pick<
       AppAdvisorWatcherDestination,
@@ -9685,13 +10494,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return { armedThisTurn, pending, armedPendingThisTurn };
   }
 
-  /**
-   * Whether a visible hook watcher in this worktree waits on one of
-   * `triggerNames` for `scope` and `repoId`; a watcher without a scope or
-   * repo matches any. Reads rows only, never {@link list}'s chat-access
-   * projection: a hook row needs no chat authorization, so unrelated chat
-   * watchers add no work to this check.
-   */
   async hasActiveHookWatcher(query: {
     projectId: string;
     worktreeId: string;
@@ -9717,11 +10519,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     });
   }
 
-  /**
-   * The watcher this recipient created under a tool-call key, in any status,
-   * including after it fired. Deleted watchers are gone. A retried write
-   * reuses it instead of arming another.
-   */
   async findWatcherCreatedBy(
     toolUseId: string,
     destination: WatcherDestinationFilter,
@@ -9734,16 +10531,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return watcher ? toSummary(watcher) : null;
   }
 
-  /**
-   * Fires a chat-completion watcher whose turn already finished, as that
-   * turn's completion would have, so a watcher armed after its turn ended
-   * never waits for a later one. `turnUserMessageId` names the turn; null
-   * names the chat's first turn. Only this watcher fires, only while it is
-   * active, and only through the authorized canonical matcher; a turn not
-   * accepted yet, queued, running, or awaiting a resume leaves it armed. The
-   * chat-state owner reports how the turn and its resumes ended. Resolves
-   * whether it fired.
-   */
   async fireIfTurnSettled(
     watcherId: string,
     destination: WatcherDestinationFilter,
@@ -9789,12 +10576,20 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         turnUserMessageId,
       });
     };
-    const { getChatStateService } =
-      await import('../services/chat-state-service');
-    const succession = await getChatStateService().settledTurn({
-      ...chat,
-      userMessageId: turnUserMessageId,
-    });
+    const turnTarget = { ...chat, userMessageId: turnUserMessageId };
+    const settled = async (): Promise<
+      Omit<DaemonSettledTurn, 'acceptanceUnrecorded'>
+    > => {
+      if (!isChatStateConstructionAdmitted()) {
+        const { settledDaemonTurn } =
+          await import('../services/daemon-chat-turn-outcome');
+        return settledDaemonTurn(canonicalDaemonChatScope(turnTarget));
+      }
+      const { getChatStateService } =
+        await import('../services/chat-state-service');
+      return getChatStateService().settledTurn(turnTarget);
+    };
+    const succession = await settled();
     if (admission) {
       try {
         await admitBotEffect(admission, () => undefined);
@@ -9809,12 +10604,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       if (held) stage(held);
       return false;
     }
-    // The catch-up names the turn that ended: the watched turn, or the last
-    // resume that carried it on.
     const endedTurn = succession.userMessageId ?? turnUserMessageId;
     if (endedTurn === null) return false;
     const endedAt = succession.endedAt;
-    // Never date an old end by now past a denied-event watermark.
     if (
       watcher.deniedChatEventsThrough !== undefined &&
       (endedAt === undefined ||
@@ -9865,28 +10657,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return fired;
   }
 
-  async listLegacyDelegateWatchers(scope: {
-    projectId: string;
-    worktreeId: string;
-  }): Promise<LegacyDelegateWatcher[]> {
-    return (await this.readLegacyDelegateRows()).flatMap((row) =>
-      row.projectId === scope.projectId &&
-      worktreeReferenceMatches(
-        scope.projectId,
-        scope.worktreeId,
-        row.worktreeId,
-      )
-        ? [
-            {
-              id: row.id,
-              targets: row.targets,
-              delivered: row.status === 'fired',
-            },
-          ]
-        : [],
-    );
-  }
-
   private async readLegacyDelegateRows(): Promise<LegacyDelegateWatcherRow[]> {
     const [snapshot, sidecar] = await Promise.all([
       this.loadSnapshot(),
@@ -9930,12 +10700,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             continue;
           if (
             migration ||
-            (await writes.admitAddresses(row.id, undefined, [scope ?? row]))
+            (await writes
+              .admitAddresses(row.id, undefined, [scope ?? row])
+              .catch(skipUnavailableRow))
           )
             legacyRows.push(row);
         }
         if (legacyRows.length === 0) return [];
-        // Migration removal is silent: no cancellation or subscriber notification.
         await this.writeFile(
           await this.readFile(),
           undefined,
@@ -9953,7 +10724,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       },
     );
     for (const row of removed) {
-      this.clearDelegateDeliveryRetry(row.id);
+      this.clearPendingDeliveryRetry(row.id);
       this.presenterHeldWatcherIds.delete(row.id);
       this.cancelPendingDelivery(row.id);
       for (const key of Array.from(this.localDeliveriesInFlight)) {
@@ -9974,20 +10745,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     target: LocalWatcherTarget,
     destination: AppAdvisorWatcherDestination,
     toolUseId: string,
-    /** The arming runtime's declaration (CAN-10162 C4). */
     armedBy: WatcherArmingCaller,
     followUpInstruction?: string,
     executionScope?: LocalWatcherScope,
     context?: { signal?: AbortSignal },
   ): Promise<AppAdvisorWatcherSummary> {
     const armed = await armingBotModeOrigins(destination, armedBy);
-    // CAN-9632: a custom Bot's chat may schedule a wakeup or watch a
-    // command; its row is admitted for that Bot on every write. A delegate
-    // stays no watcher recipient (`hasInvalidRecipient` below), as for
-    // every watcher kind. A command runs in its execution scope, or without one in its
-    // destination's, as the scheduler runs it (`row.executionScope ??
-    // row.destination`), so one that would run in a custom Bot's own folder
-    // is refused.
     if (
       target.kind === 'command_watch' &&
       isCustomBotWatcherTarget(executionScope ?? destination) &&
@@ -10124,17 +10887,26 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             throw new Error(
               'This tool call ID was already used with different watcher arguments.',
             );
-          return toSummary(existing);
+          if (!isLocalWatcherBeingCancelled(existing))
+            return toSummary(existing);
+          const state = existing.runtimeState;
+          if (
+            target.kind === 'command_watch' &&
+            state?.kind === 'local_watcher' &&
+            (state.attempts > 0 || state.running || state.pendingDelivery)
+          )
+            throw new Error(
+              "Couldn't arm this command while its cancellation is pending.",
+            );
         }
         const active = file.watchers.filter(
           (w) => w.status === 'active' || w.status === 'firing',
         );
-        // Bind the destination chat's context; delivery re-authorizes with it.
         const executionContext = await awaitRegistration(
           inheritedWatcherContext(target, destination),
           context?.signal,
         );
-        const duplicate = active.find(
+        const matching = active.filter(
           (w) =>
             isSameRecipient(w, destination) &&
             (w.target.kind === 'command_watch' ||
@@ -10150,10 +10922,22 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             (target.kind === 'scheduled_wakeup' ||
               w.executionContext === executionContext),
         );
+        const duplicate = matching.find(
+          (w) => !isLocalWatcherBeingCancelled(w),
+        );
         if (duplicate) return toSummary(duplicate);
+        const replaced = new Set(
+          [...matching, ...(existing ? [existing] : [])].map((w) => w.id),
+        );
+        for (const id of replaced)
+          if (this.notifyingLocalDeletes.has(id))
+            throw new Error(
+              "Couldn't arm this watcher while its deletion notice is pending.",
+            );
+        const remaining = active.filter((w) => !replaced.has(w.id));
         if (
-          active.length >= 200 ||
-          active.filter((w) => isSameRecipient(w, destination)).length >= 25
+          remaining.length >= 200 ||
+          remaining.filter((w) => isSameRecipient(w, destination)).length >= 25
         )
           throw new Error('Active watcher limit reached.');
         const now = new Date().toISOString();
@@ -10186,24 +10970,23 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               target.kind === 'scheduled_wakeup' ? target.scheduledFor : now,
           },
         };
-        // CAN-9632: a Bot chat gone during registration is refused, as
-        // `setup()` refuses it at its commit write.
         const commitRefusal =
           await customBotDestinationChatRefusal(destination);
         if (commitRefusal)
           throw new DiscoveryError('unsupported_action', commitRefusal);
+        const writes = new WatcherRowWrites(replaced.size > 0);
         file.watchers.push(row);
-        const writes = new WatcherRowWrites();
-        if (!(await writes.admit(row)))
-          throw new BotWatcherTargetUnavailableError();
+        for (const watcher of file.watchers)
+          if (
+            (watcher.id === row.id || replaced.has(watcher.id)) &&
+            !(await writes.admit(watcher))
+          )
+            throw new BotWatcherTargetUnavailableError();
+        file.watchers = file.watchers.filter((w) => !replaced.has(w.id));
         await this.writeFile(file, context?.signal, undefined, {
           rows: writes,
         });
         if (!writes.has(row.id)) throw new BotWatcherTargetUnavailableError();
-        // CAN-9632: chat archival commits in its own store, so a chat gone
-        // while this row was being written ends the row (the one terminal
-        // transition, which cancels its task) and arming reports it as not
-        // armed. Fail closed: a chat read that throws ends it too.
         let writtenFailure: Error | undefined;
         let endReason: string | undefined;
         try {
@@ -10260,22 +11043,56 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return { ...scope, createdAt };
   }
 
-  /**
-   * Undoes only this scope key's fence (CAN-4987): watchers it did not start
-   * cancelling, or that another fence (including an in-flight deletion of this
-   * project) still holds, stay cancelled. While another operation also holds
-   * the key, this drops only the caller's hold (CAN-4989).
-   */
   async releaseLocalScopeFence(
     projectId: string,
     worktreeId: string,
+    options?: { retryOnFailure: true },
   ): Promise<void> {
     const scopeKey = localScopeKey(projectId, worktreeId);
     const holder = currentLocalFenceHolder();
-    const restored = await this.enqueueMutation(
+    const epoch = this.localFenceEpoch;
+    let restored = false;
+    const finish = async (): Promise<void> => {
+      if (!restored)
+        restored = await this.releaseScopeMutation(
+          projectId,
+          worktreeId,
+          scopeKey,
+          holder,
+        );
+      if (restored) await this.localScheduler.rescan();
+    };
+    try {
+      await finish();
+    } catch (error) {
+      if (
+        (restored || options?.retryOnFailure) &&
+        epoch === this.localFenceEpoch
+      ) {
+        this.pendingScopeReleases.add(finish);
+        this.schedulePostStartupRecoveryRetry(this.configurationGeneration);
+        logMainProcessWarn(
+          restored
+            ? 'Watcher scope released; its rescan is deferred until recovery.'
+            : 'Watcher scope release deferred until recovery.',
+          errorKindForLog(error),
+        );
+      }
+      throw error;
+    }
+  }
+
+  private releaseScopeMutation(
+    projectId: string,
+    worktreeId: string,
+    scopeKey: string,
+    holder: LocalFenceHolder,
+  ): Promise<boolean> {
+    return this.enqueueMutation(
       async () => {
         const holders = this.localScopeFenceHolders.get(scopeKey);
-        if (holders && Array.from(holders).some((other) => other !== holder)) {
+        if (!holders?.has(holder)) return false;
+        if (holders.size > 1) {
           holders.delete(holder);
           return false;
         }
@@ -10283,7 +11100,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           this.localScopeFenceWatchers.get(scopeKey),
           { kind: 'scope', scopeKey },
         );
-        // Kept until the store is written, as for the workspace fence below.
         this.localScopeFenceWatchers.delete(scopeKey);
         this.localScopeFenceHolders.delete(scopeKey);
         this.blockedLocalScopes.delete(scopeKey);
@@ -10295,13 +11111,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         scope: { projectId, worktreeId },
       },
     );
-    if (restored) await this.localScheduler.rescan();
   }
 
-  /**
-   * Undoes only this workspace's fence (CAN-4976): scope fences other
-   * operations hold stay up, and so do the cancellations of watchers they hold.
-   */
   async releaseLocalWorkspaceFence(projectId: string): Promise<void> {
     await this.enqueueMutation(
       async () => {
@@ -10309,8 +11120,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           this.localWorkspaceFenceWatchers.get(projectId),
           { kind: 'workspace', projectId },
         );
-        // Kept until the store is written, so a retry after a store failure
-        // still finds this fence's watchers and admission stays shut meanwhile.
         this.localWorkspaceFenceWatchers.delete(projectId);
         this.blockedLocalWorkspaces.delete(projectId);
       },
@@ -10320,7 +11129,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     await this.localScheduler.rescan();
   }
 
-  /** Runs inside a mutation; returns whether it restored any watcher. */
   private async restoreOwnLocalCancellations(
     started: Set<string> | undefined,
     releasing: LocalFence,
@@ -10334,7 +11142,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         started.has(watcher.id) &&
         watcher.runtimeState?.kind === 'local_watcher' &&
         watcher.runtimeState.cancellationPending &&
-        (await writes.admit(watcher)) &&
+        (await writes.admitOrSkip(watcher)) &&
         !this.handOffToAnotherLocalFence(watcher, releasing)
       ) {
         delete watcher.runtimeState.cancellationPending;
@@ -10346,19 +11154,222 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       await this.writeFile(file, undefined, undefined, { rows: writes });
       this.notifyChange(file.watchers);
     }
+    for (const id of started)
+      if (writes.couldNotCheck(id)) void this.undoLocalCancellation(id);
     return changed && writes.size > 0;
   }
 
-  /**
-   * When another fence still holds the watcher, that fence takes over its
-   * cancellation, so the watcher returns only when that fence is released.
-   * Without `releasing`, as on a delete's rollback or at startup recovery,
-   * every live fence counts (CAN-4989).
-   */
+  private async undoLocalCancellation(id: string): Promise<void> {
+    try {
+      await this.dropLocalCancellationMark(id);
+      await this.localScheduler.rescan();
+    } catch {
+      this.retryWatcherRecovery(
+        'cancellation:' + id,
+        this.configurationGeneration,
+        () => this.undoLocalCancellation(id),
+      );
+    }
+  }
+
+  private async dropLocalCancellationMark(id: string): Promise<void> {
+    await this.enqueueMutation(
+      async () => {
+        const file = await this.readFile();
+        const watcher = file.watchers.find((row) => row.id === id);
+        if (
+          watcher?.runtimeState?.kind !== 'local_watcher' ||
+          !watcher.runtimeState.cancellationPending ||
+          this.isHeldByLocalFence(watcher) ||
+          this.handOffToAnotherLocalFence(watcher)
+        )
+          return;
+        delete watcher.runtimeState.cancellationPending;
+        watcher.updatedAt = new Date().toISOString();
+        const maintenance = resolveBotEffectTarget({
+          kind: 'system_maintenance',
+        });
+        await runSystemMaintenanceEffect(maintenance.target, async () => {
+          await this.writeFile(file);
+          this.notifyChange(file.watchers);
+        });
+      },
+      undefined,
+      {
+        name: 'watcher.drop_local_cancellation_mark',
+        scope: UNOWNED_WATCHER_MUTATION_SCOPE,
+      },
+    );
+  }
+
+  private async settleLocalDelete<T>(
+    deletion: LocalDelete,
+    stopped: ReadonlySet<string>,
+    commit: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      const result = await commit();
+      this.localDeletes.delete(deletion);
+      return result;
+    } catch (error) {
+      this.failLocalDelete(deletion, stopped);
+      throw error;
+    }
+  }
+
+  private failLocalDelete(
+    deletion: LocalDelete,
+    stopped: ReadonlySet<string>,
+    afterRemoval?: () => void,
+  ): void {
+    if (!this.localDeletes.has(deletion)) return;
+    for (const id of deletion.cancellableIds) {
+      if (!stopped.has(id) && deletion.commandIds.has(id))
+        this.failedCommandRollbacks.add(id);
+    }
+    this.localDeletes.delete(deletion);
+    this.retryLocalDelete(
+      deletion,
+      stopped,
+      deletion.cancellableIds.filter(
+        (id) => stopped.has(id) || !this.failedCommandRollbacks.has(id),
+      ),
+      afterRemoval,
+    );
+  }
+
+  private async settleLocalBatch(
+    deletion: LocalDelete,
+    stopped: ReadonlySet<string>,
+  ): Promise<{
+    unsettled: ReadonlyMap<string, DeleteWatcherStatus>;
+    kept: ReadonlySet<string>;
+  }> {
+    const { unsettled } = await this.settleLocalDelete(deletion, stopped, () =>
+      this.applyLocalDelete(deletion, stopped),
+    );
+    this.retryLocalDelete(
+      deletion,
+      stopped,
+      busyIds(unsettled).filter(
+        (id) => stopped.has(id) && deletion.commandIds.has(id),
+      ),
+    );
+    return {
+      unsettled,
+      kept: new Set(
+        Array.from(unsettled.keys()).filter(
+          (id) =>
+            deletion.markedIds.has(id) &&
+            (!deletion.commandIds.has(id) || !stopped.has(id)),
+        ),
+      ),
+    };
+  }
+
+  private retryLocalDelete(
+    settled: LocalDelete,
+    stopped: ReadonlySet<string>,
+    ids: readonly string[],
+    afterRemoval?: () => void,
+  ): void {
+    if (ids.length === 0) return;
+    const deletion: LocalDelete = {
+      cancellableIds: ids,
+      markedIds: new Set(ids.filter((id) => settled.markedIds.has(id))),
+      commandIds: new Set(ids.filter((id) => settled.commandIds.has(id))),
+    };
+    this.localDeletes.add(deletion);
+    this.pendingScopeReleases.add(async () => {
+      const removed = await this.enqueueMutation(
+        async () => {
+          if (!this.localDeletes.has(deletion)) return false;
+          const outcome = await this.applyLocalDelete(deletion, stopped);
+          if (busyIds(outcome.unsettled).length > 0)
+            throw uncheckedWatcherError();
+          this.localDeletes.delete(deletion);
+          return outcome.removed;
+        },
+        undefined,
+        {
+          name: 'watcher.retry_local_delete',
+          scope: UNOWNED_WATCHER_MUTATION_SCOPE,
+        },
+      );
+      if (removed) afterRemoval?.();
+      await this.localScheduler.rescan();
+    });
+    this.schedulePostStartupRecoveryRetry(this.configurationGeneration);
+  }
+
+  private async applyLocalDelete(
+    deletion: LocalDelete,
+    stopped: ReadonlySet<string>,
+  ): Promise<{
+    removed: boolean;
+    unsettled: ReadonlyMap<string, DeleteWatcherStatus>;
+  }> {
+    const file = await this.readFile();
+    const writes = new WatcherRowWrites();
+    const removing = new Set<string>();
+    const restoring = new Set<string>();
+    for (const watcher of file.watchers) {
+      const { id } = watcher;
+      if (
+        !deletion.cancellableIds.includes(id) ||
+        watcher.runtimeState?.kind !== 'local_watcher' ||
+        !watcher.runtimeState.cancellationPending
+      )
+        continue;
+      if (stopped.has(id)) {
+        removing.add(id);
+        await writes.admitOrSkip(watcher);
+        continue;
+      }
+      if (
+        !deletion.markedIds.has(id) ||
+        this.handOffToAnotherLocalFence(watcher, undefined, deletion)
+      )
+        continue;
+      restoring.add(id);
+      if (!(await writes.admitOrSkip(watcher))) continue;
+      delete watcher.runtimeState.cancellationPending;
+      watcher.updatedAt = new Date().toISOString();
+    }
+    if (writes.size) {
+      file.watchers = file.watchers.filter(
+        ({ id }) => !removing.has(id) || !writes.has(id),
+      );
+      await this.writeFile(file, undefined, undefined, { rows: writes });
+      this.notifyChange(file.watchers);
+    }
+    const unsettled = new Map<string, DeleteWatcherStatus>();
+    for (const { id } of file.watchers) {
+      if ((!removing.has(id) && !restoring.has(id)) || writes.has(id)) continue;
+      const status = keptStatus(writes, id);
+      unsettled.set(id, status);
+      if (deletion.commandIds.has(id) && status === 'not_found')
+        this.failedCommandRollbacks.add(id);
+    }
+    return {
+      removed: Array.from(removing).some((id) => writes.has(id)),
+      unsettled,
+    };
+  }
+
   private handOffToAnotherLocalFence(
     watcher: AppAdvisorWatcher,
     releasing?: LocalFence,
+    settling?: LocalDelete,
   ): boolean {
+    if (this.failedCommandRollbacks.has(watcher.id)) return true;
+    for (const deletion of this.localDeletes) {
+      if (deletion === settling) continue;
+      if (deletion.cancellableIds.includes(watcher.id)) {
+        deletion.markedIds.add(watcher.id);
+        return true;
+      }
+    }
     for (const { projectId, worktreeId } of persistedLocalWatcherScopes(
       watcher,
     )) {
@@ -10385,7 +11396,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return false;
   }
 
-  /** Whether a live fence tracks the watcher's cancellation. */
   private isHeldByLocalFence(watcher: AppAdvisorWatcher): boolean {
     return persistedLocalWatcherScopes(watcher).some(
       ({ projectId, worktreeId }) =>
@@ -10403,10 +11413,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   ): Promise<void> {
     const scopeKey = localScopeKey(projectId, worktreeId);
     const holder = currentLocalFenceHolder();
-    // Every caller has already purged this worktree's diagnostics.
     const diagnostics = recordForPurgedWorktree();
-    // BOTS-21: every caller reaches this after the task is gone for good, so
-    // its Bot monitors end even if a step below fails.
     void import('../lib/daemon-bots-route')
       .then(({ noteBotMonitorScopeEndedInDaemon }) =>
         noteBotMonitorScopeEndedInDaemon(projectId, worktreeId),
@@ -10430,7 +11437,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           .map((row) => row.id),
         { projectId, worktreeId },
       );
-      // Another operation still removing this scope keeps admission shut.
       const holders = this.localScopeFenceHolders.get(scopeKey);
       holders?.delete(holder);
       if (holders?.size) return;
@@ -10438,7 +11444,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       this.localScopeFenceWatchers.delete(scopeKey);
       this.localScopeFenceHolders.delete(scopeKey);
     } finally {
-      // The fence never waits on this purge's observability writes.
       await diagnostics.purge();
     }
   }
@@ -10450,24 +11455,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   ): Promise<void> {
     await this.enqueueMutation(
       async () => {
-        const file = await this.readFile();
-        // Delegate recipients live in this scope's delegation store, so their
-        // watchers of every kind end with it.
-        const writes = new WatcherRowWrites();
-        const removable = file.watchers.filter(
-          (watcher) =>
-            (localWatcherMatchesScope(watcher, projectId, worktreeId) &&
-              watcher.runtimeState?.kind === 'local_watcher' &&
-              watcher.runtimeState.cancellationPending !== undefined) ||
-            isLiveDelegateWatcherInScope(watcher, projectId, worktreeId),
-        );
-        for (const row of removable)
-          await writes.admit(row, { projectId, worktreeId });
-        if (writes.size) {
-          file.watchers = file.watchers.filter((row) => !writes.has(row.id));
-          await this.writeFile(file, undefined, undefined, { rows: writes });
-          this.notifyChange(file.watchers);
-        }
+        await this.removeEndedScopeRows(projectId, worktreeId);
       },
       undefined,
       {
@@ -10478,10 +11466,65 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
   }
 
+  private async removeEndedScopeRows(
+    projectId: string,
+    worktreeId?: string,
+    only?: ReadonlySet<string>,
+  ): Promise<void> {
+    const file = await this.readFile();
+    const writes = new WatcherRowWrites();
+    const removable = file.watchers.filter(
+      (watcher) =>
+        (only === undefined || only.has(watcher.id)) &&
+        ((localWatcherMatchesScope(watcher, projectId, worktreeId) &&
+          watcher.runtimeState?.kind === 'local_watcher' &&
+          watcher.runtimeState.cancellationPending !== undefined) ||
+          isLiveDelegateWatcherInScope(watcher, projectId, worktreeId)),
+    );
+    const ids = removable.map(({ id }) => id);
+    const scope = worktreeId ? { projectId, worktreeId } : { projectId };
+    for (const row of removable) await writes.admitOrSkip(row, scope);
+    if (writes.size) {
+      file.watchers = file.watchers.filter((row) => !writes.has(row.id));
+      await this.writeFile(file, undefined, undefined, { rows: writes });
+      this.notifyChange(file.watchers);
+    }
+    const kept = new Set(ids.filter((id) => writes.couldNotCheck(id)));
+    if (kept.size === 0) return;
+    this.retryWatcherRecovery(
+      JSON.stringify(['ended-scope', projectId, worktreeId, ...kept]),
+      this.configurationGeneration,
+      () =>
+        this.enqueueMutation(
+          () => this.removeEndedScopeRows(projectId, worktreeId, kept),
+          undefined,
+          { name: 'watcher.remove_ended_scope_rows', scope },
+        ),
+    );
+  }
+
+  private async requireCheckableDelegateWatchers(
+    watchers: readonly AppAdvisorWatcher[],
+    fenced: Set<string>,
+    projectId: string,
+    worktreeId?: string,
+  ): Promise<void> {
+    const checks = new WatcherRowWrites();
+    for (const row of watchers) {
+      if (
+        !isLiveDelegateWatcherInScope(row, projectId, worktreeId) ||
+        this.isHeldByLocalFence(row)
+      )
+        continue;
+      await checks.admit(
+        row,
+        worktreeId ? { projectId, worktreeId } : { projectId },
+      );
+      fenced.add(row.id);
+    }
+  }
+
   async commitLocalWorkspaceCancellation(projectId: string): Promise<void> {
-    // BOTS-21: the project and its tasks are already gone, so their Bot
-    // monitors end even if a step below fails. A Cowork project's tasks never
-    // reach the per-task commit in commitLocalScopeCancellation.
     void import('../lib/daemon-bots-route')
       .then(({ noteBotMonitorProjectEndedInDaemon }) =>
         noteBotMonitorProjectEndedInDaemon(projectId),
@@ -10491,21 +11534,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       });
     await this.enqueueMutation(
       async () => {
-        const file = await this.readFile();
-        const writes = new WatcherRowWrites();
-        const removable = file.watchers.filter(
-          (watcher) =>
-            (localWatcherMatchesScope(watcher, projectId) &&
-              watcher.runtimeState?.kind === 'local_watcher' &&
-              watcher.runtimeState.cancellationPending !== undefined) ||
-            isLiveDelegateWatcherInScope(watcher, projectId),
-        );
-        for (const row of removable) await writes.admit(row, { projectId });
-        if (writes.size) {
-          file.watchers = file.watchers.filter((row) => !writes.has(row.id));
-          await this.writeFile(file, undefined, undefined, { rows: writes });
-          this.notifyChange(file.watchers);
-        }
+        await this.removeEndedScopeRows(projectId);
       },
       undefined,
       {
@@ -10542,20 +11571,52 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             watcher.runtimeState?.kind === 'local_watcher' &&
             watcher.runtimeState.cancellationPending
           ) {
-            // A fence raised before deferred recovery settles what it cancelled.
-            if (this.isHeldByLocalFence(watcher)) {
+            if (
+              this.failedCommandRollbacks.has(watcher.id) ||
+              this.isHeldByLocalFence(watcher) ||
+              this.notifyingLocalDeletes.has(watcher.id) ||
+              Array.from(this.localDeletes).some((deletion) =>
+                deletion.markedIds.has(watcher.id),
+              )
+            ) {
               retained.push(watcher);
               continue;
             }
-            const scopeExists = await localWatcherScopeExists(
+            const scope =
               watcher.runtimeState.cancellationPending.scope ??
-                persistedLocalWatcherScope(watcher),
-            );
+              persistedLocalWatcherScope(watcher);
+            const scopeExists = await cancelledWatcherScopeExists(
+              watcher,
+              scope,
+            ).catch((error: unknown): 'next_start' | undefined => {
+              logMainProcessWarn(
+                isBotHomeScope(watcher.destination)
+                  ? "A Bot chat's cancelled watcher could not be checked."
+                  : "A cancelled watcher's scope could not be checked.",
+                { code: watcherScopeReadFailureCode(error) },
+              );
+              return waitsForNextStart(error) ? 'next_start' : undefined;
+            });
+            if (scopeExists === undefined || scopeExists === 'next_start') {
+              const { id } = watcher;
+              if (watcher.target.kind === 'scheduled_wakeup')
+                this.unresolvedWakeups.add(id);
+              retained.push(watcher);
+              if (scopeExists === 'next_start') continue;
+              this.retryWatcherRecovery(
+                'cancellation:' + id,
+                this.configurationGeneration,
+                async () => {
+                  await this.retryInterruptedLocalCancellation(id);
+                  await this.localScheduler.rescan();
+                },
+              );
+              continue;
+            }
             if (!scopeExists) {
               changed = true;
               continue;
             }
-            // An earlier run's cancellation in a scope a fence now holds.
             if (this.handOffToAnotherLocalFence(watcher)) {
               retained.push(watcher);
               continue;
@@ -10589,22 +11650,79 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
   }
 
+  private async retryInterruptedLocalCancellation(id: string): Promise<void> {
+    await this.enqueueMutation(
+      async () => {
+        const file = await this.readFile();
+        const watcher = file.watchers.find((row) => row.id === id);
+        if (
+          watcher?.runtimeState?.kind !== 'local_watcher' ||
+          !watcher.runtimeState.cancellationPending ||
+          this.failedCommandRollbacks.has(id) ||
+          this.isHeldByLocalFence(watcher)
+        ) {
+          this.unresolvedWakeups.delete(id);
+          return;
+        }
+        for (const { cancellableIds } of this.localDeletes)
+          if (cancellableIds.includes(id)) throw uncheckedWatcherError();
+        const scopeExists = await cancelledWatcherScopeExists(
+          watcher,
+          watcher.runtimeState.cancellationPending.scope ??
+            persistedLocalWatcherScope(watcher),
+        ).catch((error: unknown): 'next_start' => {
+          if (!waitsForNextStart(error)) throw error;
+          return 'next_start';
+        });
+        if (scopeExists === 'next_start') return;
+        if (scopeExists === undefined) throw uncheckedWatcherError();
+        if (scopeExists && this.handOffToAnotherLocalFence(watcher)) {
+          this.unresolvedWakeups.delete(id);
+          return;
+        }
+        const writes = new WatcherRowWrites();
+        const admitted = await writes.admit(watcher);
+        if (admitted && !scopeExists)
+          file.watchers = file.watchers.filter((row) => row.id !== id);
+        else {
+          delete watcher.runtimeState.cancellationPending;
+          watcher.updatedAt = new Date().toISOString();
+        }
+        await this.writeFile(file, undefined, undefined, { rows: writes });
+        if (!writes.includes(id)) throw uncheckedWatcherError();
+        this.notifyChange(file.watchers);
+        if (writes.couldNotCheck(id)) throw uncheckedWatcherError();
+        if (writes.has(id)) this.unresolvedWakeups.delete(id);
+      },
+      undefined,
+      {
+        name: 'watcher.retry_interrupted_local_cancellation',
+        scope: UNOWNED_WATCHER_MUTATION_SCOPE,
+      },
+    );
+  }
+
   async cancelLocalWorkspace(projectId: string): Promise<void> {
     const epoch = this.localFenceEpoch;
     this.blockedLocalWorkspaces.add(projectId);
-    // Read behind earlier registrations so none can be missed by this sweep.
     const { scopes, started } = await this.enqueueMutation(
       async () => {
-        // Again in queue order, as for a scope fence.
         const live = epoch === this.localFenceEpoch;
         if (live) this.blockedLocalWorkspaces.add(projectId);
+        const started = live
+          ? fenceWatchers(this.localWorkspaceFenceWatchers, projectId)
+          : new Set<string>();
+        const { watchers } = await this.readFile();
+        await this.requireCheckableDelegateWatchers(
+          watchers,
+          started,
+          projectId,
+        );
         return {
-          started: live
-            ? fenceWatchers(this.localWorkspaceFenceWatchers, projectId)
-            : new Set<string>(),
+          started,
           scopes: Array.from(
             new Set(
-              (await this.readFile()).watchers
+              watchers
                 .filter(
                   (row) =>
                     localWatcherMatchesScope(row, projectId) &&
@@ -10622,8 +11740,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       undefined,
       { name: 'watcher.cancel_local_workspace', scope: { projectId } },
     );
-    // The workspace block already refuses admission to every scope, so this
-    // takes no scope fences and its release cannot lift one another holds.
     await Promise.all(
       scopes.map((worktreeId) =>
         this.cancelLocalScopeWatchers(projectId, worktreeId, () => started),
@@ -10631,22 +11747,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
   }
 
-  /**
-   * Fence admission, remove subscriptions, then await process termination before disk cleanup.
-   * Fences on one scope key share its block and watcher set. One operation
-   * re-fences its scope in nested steps, so its first release or commit lifts
-   * them; another operation's hold on the key keeps them up (CAN-4989).
-   */
   async cancelLocalScope(projectId: string, worktreeId: string): Promise<void> {
     const scopeKey = localScopeKey(projectId, worktreeId);
     const holder = currentLocalFenceHolder();
     const epoch = this.localFenceEpoch;
     this.holdLocalScopeFence(scopeKey, holder);
     await this.cancelLocalScopeWatchers(projectId, worktreeId, () => {
-      // A shutdown since the call cleared every fence; this one stays down.
       if (epoch !== this.localFenceEpoch) return new Set<string>();
-      // Again in queue order: a release or commit by this holder queued ahead
-      // of this fence has already lifted the block and dropped the set.
       this.holdLocalScopeFence(scopeKey, holder);
       return fenceWatchers(this.localScopeFenceWatchers, scopeKey);
     });
@@ -10663,16 +11770,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     this.localScopeFenceHolders.set(scopeKey, holders);
   }
 
-  /**
-   * `fence` runs first inside the mutation and returns the set that collects
-   * the watchers whose cancellation this call began.
-   */
   private async cancelLocalScopeWatchers(
     projectId: string,
     worktreeId: string,
     fence: () => Set<string>,
   ): Promise<void> {
-    const ids = await this.enqueueMutation(
+    const { cancelled, removedIds } = await this.enqueueMutation(
       async () => {
         const started = fence();
         const cancellationCreatedAt = await localWatcherScopeCreatedAt({
@@ -10680,16 +11783,28 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           worktreeId,
         });
         const file = await this.readFile();
+        await this.requireCheckableDelegateWatchers(
+          file.watchers,
+          started,
+          projectId,
+          worktreeId,
+        );
         const removed = file.watchers.filter(
           (w) =>
             w.runtimeState?.kind === 'local_watcher' &&
             localWatcherMatchesScope(w, projectId, worktreeId) &&
             (w.status === 'active' || w.status === 'firing'),
         );
+        const removedIds = removed.map(({ id }) => id);
         const writes = new WatcherRowWrites();
         const ids = new Set<string>();
         for (const watcher of removed) {
           if (watcher.runtimeState?.kind === 'local_watcher') {
+            if (
+              watcher.runtimeState.cancellationPending !== undefined &&
+              this.isHeldByLocalFence(watcher)
+            )
+              continue;
             if (!(await writes.admit(watcher, { projectId, worktreeId })))
               continue;
             ids.add(watcher.id);
@@ -10710,7 +11825,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
         }
-        return Array.from(ids).filter((id) => writes.has(id));
+        if (removedIds.some((id) => writes.couldNotCheck(id)))
+          throw uncheckedWatcherError();
+        return {
+          cancelled: removedIds.filter((id) => writes.has(id)),
+          removedIds,
+        };
       },
       undefined,
       {
@@ -10718,21 +11838,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         scope: { projectId, worktreeId },
       },
     );
-    for (const id of ids) this.cancelPendingDelivery(id);
-    await Promise.all(ids.map((id) => this.localScheduler.cancel(id)));
+    for (const id of cancelled) this.cancelPendingDelivery(id);
+    await Promise.all(removedIds.map((id) => this.localScheduler.cancel(id)));
     await this.localScheduler.rescan();
   }
 
-  /**
-   * Recent watcher fires: `fired` and `delivery_failed` records plus `firing`
-   * ones whose message is still being delivered, newest first. Finished and
-   * pending fires each have their own `COMPLETED_WATCHER_SUMMARY_LIMIT` cap
-   * (in the watcher store codec) so pending deliveries cannot displace
-   * Automations history.
-   * {@link list} shows neither, so
-   * this is where a chat card reads a run's final state while its delivery
-   * is pending. Only finished fires carry `completedAt`.
-   */
   async listCompleted(): Promise<AppAdvisorWatcherSummary[]> {
     const watchers = await this.readSharedWatchers();
     const completedRows = recentCompletedWatcherRows(watchers);
@@ -10747,7 +11857,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return this.addAdvisorAccessAvailability(completedRows, completed);
   }
 
-  /** Agent search lists only the watchers the calling recipient owns. */
   async search(
     input: SearchAppAdvisorWatchersInput,
     destination: AppAdvisorWatcherDestination,
@@ -10778,13 +11887,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     context?: {
       toolUseId?: string;
       signal?: AbortSignal;
-      /**
-       * Set only by an agent's tool call, with its runtime's declaration
-       * (C4): its turn armed the rows, so they carry the Bots that started
-       * that turn (CAN-10162 C3). Unset, the default for every person and UI
-       * path and any new caller, stores no stamp: a person's watcher wakes
-       * the chat as the chat's own turn.
-       */
       armedByAgentTurn?: WatcherArmingCaller;
     },
   ): Promise<SetupAppAdvisorWatchersResult> {
@@ -10894,14 +11996,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             const armedAt = new Date().toISOString();
             const explicitTurn = legacyTurnBinding(entry.target);
             if (explicitTurn !== undefined)
-              // The caller named the turn (an inline write); mirror it.
               observation = {
                 mode: 'current',
                 boundInputId: explicitTurn,
                 armedAt,
               };
             else if (entry.armForNextCompletion === true)
-              observation = undefined; // Legacy: first eligible completion, not next acceptance.
+              observation = undefined;
             else {
               const active = await activeChatInput(resolved.entry.target);
               const hold = this.isChatTargetHeld(entry.target);
@@ -10912,10 +12013,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                     'Watcher target chat is already idle or runtime_unavailable. Use armForNextCompletion.',
                   rejectedIndex: index,
                 };
-              // With no turn to select while the watcher dialog holds the
-              // chat, the watcher waits for the next eligible completion.
-              // Legacy callers did not select a root: keep completion-based
-              // semantics. Canonical setup retains its acceptance cursor.
               observation = undefined;
             }
           }
@@ -10937,12 +12034,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           entryId: string;
         }> = [];
         if (
-          // Default Bot only: this is the legacy global Work Entry slot.
           destination.projectId === APP_ADVISOR_PROJECT_ID &&
           destination.worktreeId === APP_ADVISOR_WORKTREE_ID
         ) {
           const owner = await awaitRegistration(
-            resolveWorkEntryForChat(destination.projectId, destination.chatId),
+            findWorkEntryForChat(destination.projectId, destination.chatId),
             context?.signal,
           );
           if (!owner.entryId) {
@@ -10977,7 +12073,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             });
           } else if (target.kind === 'standalone_chat') {
             const owner = await awaitRegistration(
-              resolveWorkEntryForChat(target.projectId, target.chatId),
+              findWorkEntryForChat(target.projectId, target.chatId),
               context?.signal,
             );
             if (owner.entryId) {
@@ -11005,10 +12101,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         try {
           if (reservedDestinationOwner) {
             const currentOwner = await awaitRegistration(
-              resolveWorkEntryForChat(
-                destination.projectId,
-                destination.chatId,
-              ),
+              findWorkEntryForChat(destination.projectId, destination.chatId),
               context?.signal,
             );
             if (currentOwner.entryId !== reservedDestinationOwner) {
@@ -11020,7 +12113,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
           for (const owner of reservedStandaloneOwners) {
             const currentOwner = await awaitRegistration(
-              resolveWorkEntryForChat(owner.projectId, owner.chatId),
+              findWorkEntryForChat(owner.projectId, owner.chatId),
               context?.signal,
             );
             if (currentOwner.entryId !== owner.entryId) {
@@ -11033,11 +12126,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
           wait.phase('authorization');
           for (let index = 0; index < input.watchers.length; index += 1) {
-            // When a chat's watcher modal is open we hold its completion firing and
-            // replay it on close, so the user can add a watcher for that chat even
-            // after its turn has gone idle. Skip the "must be awaiting a future
-            // event" guard for a held chat target — the deferred completion (or the
-            // still-active turn) is exactly the future event it will fire on.
             if (
               chatMetadata.has(index) ||
               this.isChatTargetHeld(input.watchers[index].target)
@@ -11079,8 +12167,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           const destinationActiveCount = active.filter((watcher) =>
             isSameRecipient(watcher, destination),
           ).length;
-          // Cap accounting must use the same equivalence relation as insertion:
-          // a canonical spelling and its legacy alias consume one slot.
           const existingChatKeys: string[] = [];
           for (const row of chatMetadata.size === 0 ? [] : active) {
             if (!isSameRecipient(row, destination) || !isChatWatcher(row))
@@ -11225,9 +12311,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             changed = true;
           }
 
-          // Arming may await inherited plugin/model authorization. Recheck the
-          // whole staged batch before either store is committed, not just the
-          // row most recently authorized.
           for (const [index, metadata] of Array.from(chatMetadata.entries())) {
             const fresh = await decideChatWatcherAccess(
               trustedRecipient(destination),
@@ -11244,7 +12327,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               };
           }
           if (changed) {
-            // CAN-9532 (R2): a Bot chat gone during registration is refused.
             const commitRefusal =
               await customBotDestinationChatRefusal(destination);
             if (commitRefusal)
@@ -11255,9 +12337,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             });
             this.notifyChange(file.watchers);
           }
-          // CAN-9532: publication drops a row whose admission was revoked
-          // after staging (its Bot archived or deleted, or Bots turned off);
-          // report only rows that were committed. Results follow the entries.
           const lostIndex = results.findIndex(
             (result) =>
               result.status === 'created' &&
@@ -11295,7 +12374,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       { name: 'watcher.setup', scope: watcherOwnerScope(destination) },
       wait,
     );
-    // A cloud run watcher's runs are looked at only while one is live.
     if (
       result.ok &&
       input.watchers.some(
@@ -11334,8 +12412,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         message: 'Watcher destination is unavailable.',
       };
     }
-    // Legacy sentinel-keyed Cowork chats would receive an undeliverable,
-    // long-lived GitHub watcher; SetupWatchers rejects them the same way.
     if (destination.projectId === STANDALONE_CHAT_PROJECT_ID) {
       return {
         ok: false,
@@ -11486,14 +12562,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       destination,
     );
 
-    wait.phase('storage');
-    const existingFile = await runWithChatWaitOperation(wait, () =>
-      awaitRegistration(this.readFile(), context?.signal),
-    );
-    const duplicate =
+    const sameRequest = (
+      watchers: readonly AppAdvisorWatcher[],
+    ): AppAdvisorWatcher[] =>
       normalized.value.allowDuplicate === true
-        ? undefined
-        : existingFile.watchers.find(
+        ? []
+        : watchers.filter(
             (watcher) =>
               (watcher.status === 'active' || watcher.status === 'firing') &&
               dedupeKeyMatchesSavedReferences(
@@ -11503,6 +12577,50 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                 destination,
               ),
           );
+    const findCovering = (
+      watchers: readonly AppAdvisorWatcher[],
+      answers: ReadonlyMap<string, number>,
+    ): AppAdvisorWatcher | undefined => {
+      const matching = sameRequest(watchers);
+      const attempts = newestGitHubWorkflowAttempts(matching, answers);
+      return matching.find((watcher) =>
+        githubWorkflowWatcherCovers(watcher, attempts),
+      );
+    };
+    const readRows = (): Promise<AppAdvisorWatchersFile> => {
+      wait.phase('storage');
+      return runWithChatWaitOperation(wait, () =>
+        awaitRegistration(this.readFile(), context?.signal),
+      );
+    };
+    let existingFile = await readRows();
+    const answers = new Map<string, number>();
+    if (sameRequest(existingFile.watchers).length > 0) {
+      wait.phase('baseline_fetch');
+      const signal = AbortSignal.any([
+        AbortSignal.timeout(GITHUB_ATTEMPT_CHECK_TIMEOUT_MS),
+        ...(context?.signal ? [context.signal] : []),
+      ]);
+      await Promise.all(
+        normalized.value.items.map(async (item) => {
+          try {
+            const { snapshot } = await fetchGitHubWorkflowRun({
+              repository: item.repository,
+              runId: item.runId,
+              ...(item.requestedAttempt
+                ? { requestedAttempt: item.requestedAttempt }
+                : {}),
+              priority: 'interactive',
+              signal,
+            });
+            answers.set(githubTargetKey(item), snapshot.runAttempt);
+          } catch {}
+          checkRegistrationSignal(context?.signal);
+        }),
+      );
+      existingFile = await readRows();
+    }
+    const duplicate = findCovering(existingFile.watchers, answers);
     if (duplicate) {
       return {
         ok: true,
@@ -11516,7 +12634,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       existingFile.watchers,
       provisionalTarget,
       destination,
-      normalized.value.allowDuplicate,
+      true,
     );
     if (capacityError) return capacityError;
 
@@ -11557,13 +12675,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           };
         }
         snapshots.set(key, result.snapshot);
-        // Every watcher reads the job baseline, not only those that selected
-        // job conclusions: the watching chat's Agent activity card shows one
-        // dot per job from its first paint, while `notifyOn.jobs` only
-        // decides which completed jobs are delivered as events. A watcher
-        // that promised job events must fail setup when the jobs are
-        // unreadable; a run-only watcher simply starts without a baseline and
-        // picks the jobs up on its first successful poll.
         try {
           wait.phase('baseline_jobs');
           const jobsResult = await awaitRegistration(
@@ -11580,8 +12691,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           checkRegistrationSignal(context?.signal);
           if (normalized.value.notifyOn.jobConclusions.length > 0) throw error;
         }
-        // The declared job graph is display-only, so it never blocks setup;
-        // the observer keeps trying while the run is active.
         if (result.snapshot.definitionSource) {
           try {
             wait.phase('baseline_definition');
@@ -11596,7 +12705,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             if (graph) definitions.set(key, graph);
           } catch {
             checkRegistrationSignal(context?.signal);
-            // Best-effort.
           }
         }
       } catch (error) {
@@ -11710,20 +12818,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       async (wait) => {
         wait.phase('storage');
         const file = await awaitRegistration(this.readFile(), context?.signal);
-        const existing =
-          normalized.value.allowDuplicate === true
-            ? undefined
-            : file.watchers.find(
-                (watcher) =>
-                  (watcher.status === 'active' ||
-                    watcher.status === 'firing') &&
-                  dedupeKeyMatchesSavedReferences(
-                    watcher.dedupeKey,
-                    'github_workflow_runs_changed',
-                    provisionalTarget,
-                    destination,
-                  ),
-              );
+        const existing = findCovering(
+          file.watchers,
+          new Map(
+            Array.from(snapshots, ([key, { runAttempt }]): [string, number] => [
+              key,
+              runAttempt,
+            ]),
+          ),
+        );
         if (existing) {
           return {
             ok: true,
@@ -11737,7 +12840,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           file.watchers,
           target,
           destination,
-          normalized.value.allowDuplicate,
+          true,
         );
         if (revalidatedCapacityError) return revalidatedCapacityError;
 
@@ -11823,11 +12926,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return result;
   }
 
-  /**
-   * Pull request family of `watchGitHubItems`: reads an authoritative baseline
-   * for every item before anything durable is written, reports items already
-   * merged or closed as setup outcomes, and watches only the open ones.
-   */
   private async watchGitHubPullRequests(
     request: NormalizedWatchGitHubPullRequestsRequest,
     destination: AppAdvisorWatcherDestination,
@@ -11842,6 +12940,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       snapshot: GitHubPullRequestSnapshot;
       queueHistory: PrMergeQueueHistory;
     }> = [];
+    const readAt = new Map<string, string>();
     for (let index = 0; index < request.items.length; index += 1) {
       const item = request.items[index];
       let read: Awaited<ReturnType<typeof readGitHubPullRequestForWatcher>>;
@@ -11853,6 +12952,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             number: item.number,
             priority: 'interactive',
             caller: 'pr-watcher-setup',
+            maxAgeMs: 0,
           }),
           context?.signal,
         );
@@ -11860,6 +12960,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         checkRegistrationSignal(context?.signal);
         return githubPullRequestSetupError(error, index);
       }
+      readAt.set(githubPullRequestKey(item), read.snapshot.observedAt);
       const outcome = githubPullRequestSetupOutcome(item, index, read.snapshot);
       outcomes.push(outcome);
       if (outcome.outcome === 'watching') watched.push({ item, ...read });
@@ -11893,8 +12994,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       async (wait): Promise<WatchGitHubItemsResult> => {
         wait.phase('storage');
         const file = await awaitRegistration(this.readFile(), context?.signal);
-        // Checked under the queue so concurrent registrations and deletions
-        // are ordered with the lookup.
         const covering =
           request.allowDuplicate === true
             ? undefined
@@ -11902,6 +13001,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                 file.watchers,
                 request.items,
                 watched.map(({ item }) => item),
+                readAt,
                 notifyOn,
                 destination,
               );
@@ -11924,8 +13024,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             items: outcomes,
           };
         }
-        // Only an exact match dedupes, as for workflow runs: a partially
-        // overlapping request is its own subscription and wakes on its own.
         const existing =
           request.allowDuplicate === true
             ? undefined
@@ -11942,6 +13040,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
                   githubPullRequestWatcherObservesKeys(
                     watcher,
                     watched.map(({ item }) => githubPullRequestKey(item)),
+                    readAt,
                   ),
               );
         if (existing) {
@@ -11954,8 +13053,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             items: outcomes,
           };
         }
-        // Always one creation here, even when a watcher with the same
-        // dedupeKey no longer observes a reopened pull request.
         const capacityError = this.githubCapacityError(
           file.watchers,
           target,
@@ -11983,9 +13080,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           dedupeKey,
           createdByToolUseId: context?.toolUseId,
           ...armed,
-          // The baseline is the first comparison point, so a merge or queue
-          // removal between the baseline read and this write is still
-          // delivered.
           runtimeState: {
             kind: 'github_pull_requests',
             items: watched.map(({ item, snapshot, queueHistory }) => {
@@ -12135,11 +13229,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   > {
     const subscriptions: GitHubWorkflowRunWatcherSubscription[] = [];
     for (const watcher of await this.readSharedWatchers()) {
+      const delivering = isDeliveringGitHubWatcher(watcher);
       if (
-        watcher.status !== 'active' ||
         watcher.target.kind !== 'github_workflow_runs' ||
         watcher.runtimeState?.kind !== 'github_workflow_runs' ||
-        watcher.runtimeState.pendingDelivery
+        (!delivering &&
+          (watcher.status !== 'active' || watcher.runtimeState.pendingDelivery))
       ) {
         continue;
       }
@@ -12152,6 +13247,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         if (!target) continue;
         subscriptions.push({
           watcherId: watcher.id,
+          ...(delivering ? { delivering } : {}),
           repository: target.repository,
           runId: target.runId,
           ...(target.requestedAttempt
@@ -12159,9 +13255,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             : {}),
           runAttempt: runtimeItem.runAttempt,
           last: runtimeItem.last,
-          // Jobs are polled for every watcher so the chat card can follow
-          // per-job progress; only watchers that promised job events treat
-          // an unreadable job list as a source failure.
           jobsRequired: watcher.target.notifyOn.jobConclusions.length > 0,
           ...(runtimeItem.jobs ? { jobs: runtimeItem.jobs } : {}),
           wantsDefinition: runtimeItem.definition === undefined,
@@ -12172,13 +13265,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         });
       }
     }
-    // The observer keeps these between polls; they must not alias the store.
     return structuredClone(subscriptions);
   }
 
   async applyGitHubWorkflowObservation(
     observation: GitHubWorkflowRunObservation,
-  ): Promise<void> {
+  ): Promise<ReadonlySet<string>> {
     const wait = startChatWaitOperation({
       name: 'watcher.apply_git_hub_workflow_observation',
       scope: UNOWNED_WATCHER_MUTATION_SCOPE,
@@ -12187,8 +13279,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       bounded: true,
     });
     try {
-      await this.applyGitHubWorkflowObservationWithWait(observation, wait);
+      const refused = await this.applyGitHubWorkflowObservationWithWait(
+        observation,
+        wait,
+      );
       wait.finish('completed');
+      return refused;
     } catch (error) {
       wait.finish('failed');
       throw error;
@@ -12198,17 +13294,25 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async applyGitHubWorkflowObservationWithWait(
     observation: GitHubWorkflowRunObservation,
     wait: ChatWaitOperation,
-  ): Promise<void> {
-    const pendingWatcherIds = await this.enqueueMutation(
+  ): Promise<ReadonlySet<string>> {
+    const { replays, savedIds, refusedIds } = await this.enqueueMutation(
       async (wait) => {
         wait.phase('storage');
-        const file = await this.readFile();
+        const file = await this.readFileForObserver();
         const pendingIds: string[] = [];
+        const firingIds: string[] = [];
+        let replays = false;
         const writes = new WatcherRowWrites();
         let changed = false;
         const now = new Date().toISOString();
 
         for (const watcher of file.watchers) {
+          if (!areForWatcher(watcher.id, observation.observations)) continue;
+          if (observesFiringGitHubWatcher(watcher, observation.observations)) {
+            firingIds.push(watcher.id);
+            replays ||= this.isGitHubDeliveryDue(watcher);
+            continue;
+          }
           if (
             watcher.status !== 'active' ||
             watcher.target.kind !== 'github_workflow_runs' ||
@@ -12217,7 +13321,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           ) {
             continue;
           }
-          if (!(await writes.admit(watcher))) continue;
+          if (!(await writes.admitEvent(watcher))) continue;
           const runtimeState = watcher.runtimeState;
           let watcherChanged = false;
           const observationsByKey = new Map<
@@ -12295,9 +13399,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               changed = true;
               watcherChanged = true;
             }
-            // Rows persisted before the source was captured only refresh
-            // `last` on a state change; keep the source so a restart can still
-            // read the definition.
             if (
               runtimeItem.last.definitionSource === undefined &&
               observed.snapshot.definitionSource
@@ -12494,7 +13595,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
         }
-        return pendingIds.filter((id) => writes.has(id));
+        return {
+          replays,
+          savedIds: pendingIds.filter((id) => writes.has(id)),
+          refusedIds: new Set([
+            ...Array.from(writes.refused),
+            ...firingIds,
+            ...(changed ? untakenGitHubWatcherIds(file.watchers, writes) : []),
+          ]),
+        };
       },
       undefined,
       {
@@ -12506,7 +13615,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
 
     wait.phase('pending_delivery');
-    const deliveryStarts = pendingWatcherIds.map(
+    const deliveryStarts = savedIds.map(
       (watcherId) =>
         new Promise<void>((resolve) => {
           void this.deliverPendingGitHubWatcher(watcherId, resolve).catch(
@@ -12516,8 +13625,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         }),
     );
     await Promise.all(deliveryStarts);
+    if (replays) await this.scheduleNextGitHubDeliveryRetry();
     wait.phase('observer_rescan');
     await getGitHubWorkflowRunObserver().rescan();
+    return refusedIds;
   }
 
   async listGitHubPullRequestSubscriptions(): Promise<
@@ -12526,11 +13637,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const subscriptions: GitHubPullRequestWatcherSubscription[] = [];
     for (const watcher of await this.readSharedWatchers()) {
       const state = watcher.runtimeState;
+      const delivering = isDeliveringGitHubWatcher(watcher);
       if (
-        watcher.status !== 'active' ||
         watcher.target.kind !== 'github_pull_requests' ||
         state?.kind !== 'github_pull_requests' ||
-        state.pendingDelivery
+        (delivering
+          ? state.sourceFailure !== undefined
+          : watcher.status !== 'active' || state.pendingDelivery)
       ) {
         continue;
       }
@@ -12544,6 +13657,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         if (!item) continue;
         subscriptions.push({
           watcherId: watcher.id,
+          ...(delivering ? { delivering } : {}),
           repository: target.repository,
           number: target.number,
           last: item.last,
@@ -12551,18 +13665,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         });
       }
     }
-    // The observer keeps these between polls; they must not alias the store.
     return structuredClone(subscriptions);
   }
 
-  /**
-   * Compare each read with the item's persisted `last` under the mutation
-   * queue. Only rows still active and still subscribed are touched, so a
-   * watcher deleted during an in-flight read never fires.
-   */
   async applyGitHubPullRequestObservation(
     observation: GitHubPullRequestObservation,
-  ): Promise<void> {
+  ): Promise<ReadonlySet<string>> {
     const wait = startChatWaitOperation({
       name: 'watcher.apply_git_hub_pull_request_observation',
       scope: UNOWNED_WATCHER_MUTATION_SCOPE,
@@ -12571,8 +13679,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       bounded: true,
     });
     try {
-      await this.applyGitHubPullRequestObservationWithWait(observation, wait);
+      const refused = await this.applyGitHubPullRequestObservationWithWait(
+        observation,
+        wait,
+      );
       wait.finish('completed');
+      return refused;
     } catch (error) {
       wait.finish('failed');
       throw error;
@@ -12582,16 +13694,24 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async applyGitHubPullRequestObservationWithWait(
     observation: GitHubPullRequestObservation,
     wait: ChatWaitOperation,
-  ): Promise<void> {
-    const pendingWatcherIds = await this.enqueueMutation(
+  ): Promise<ReadonlySet<string>> {
+    const { replays, savedIds, refusedIds } = await this.enqueueMutation(
       async (wait) => {
         wait.phase('storage');
-        const file = await this.readFile();
+        const file = await this.readFileForObserver();
         const pendingIds: string[] = [];
+        const firingIds: string[] = [];
+        let replays = false;
         const writes = new WatcherRowWrites();
         let changed = false;
         const now = new Date().toISOString();
         for (const watcher of file.watchers) {
+          if (!areForWatcher(watcher.id, observation.observations)) continue;
+          if (observesFiringGitHubWatcher(watcher, observation.observations)) {
+            firingIds.push(watcher.id);
+            replays ||= this.isGitHubDeliveryDue(watcher);
+            continue;
+          }
           const state = watcher.runtimeState;
           if (
             watcher.status !== 'active' ||
@@ -12601,15 +13721,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           ) {
             continue;
           }
-          if (!(await writes.admit(watcher))) continue;
+          if (!(await writes.admitEvent(watcher))) continue;
           const observed = new Map(
             observation.observations
               .filter((entry) => entry.subscriberIds.includes(watcher.id))
               .map((entry) => [githubPullRequestKey(entry), entry]),
           );
-          // Settle siblings first so a same-cycle merge or close is still
-          // delivered before an inaccessible pull request fails the watcher.
-          // A batch of queue events alone does not consume the watcher.
           const { events, changed: itemsChanged } =
             settleGitHubPullRequestItems(
               state.items,
@@ -12675,7 +13792,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
         }
-        return pendingIds.filter((id) => writes.has(id));
+        return {
+          replays,
+          savedIds: pendingIds.filter((id) => writes.has(id)),
+          refusedIds: new Set([
+            ...Array.from(writes.refused),
+            ...firingIds,
+            ...(changed ? untakenGitHubWatcherIds(file.watchers, writes) : []),
+          ]),
+        };
       },
       undefined,
       {
@@ -12687,7 +13812,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
     wait.phase('pending_delivery');
     await Promise.all(
-      pendingWatcherIds.map(
+      savedIds.map(
         (watcherId) =>
           new Promise<void>((resolve) => {
             void this.deliverPendingGitHubWatcher(watcherId, resolve).catch(
@@ -12700,8 +13825,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }),
       ),
     );
+    if (replays) await this.scheduleNextGitHubDeliveryRetry();
     wait.phase('observer_rescan');
     await getGitHubPullRequestObserver().rescan();
+    return refusedIds;
   }
 
   async deleteWatcher(
@@ -12717,21 +13844,46 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       bounded: true,
     });
     this.attributeStoredWatcherOwner(wait, owner);
+    const notice = options.notifySubscriber === true ? Symbol() : undefined;
     try {
-      const result = await this.deleteWatcherWithWait(id, options, wait);
+      const result = await this.deleteWatcherWithWait(
+        id,
+        notice,
+        wait,
+        options.assertCanRemove,
+      );
       wait.finish('completed');
       return result;
     } catch (error) {
       wait.finish('failed');
       throw error;
+    } finally {
+      if (notice && this.notifyingLocalDeletes.get(id) === notice)
+        this.notifyingLocalDeletes.delete(id);
     }
   }
 
   private async deleteWatcherWithWait(
     id: string,
-    options: DeleteWatcherOptions,
+    notice: symbol | undefined,
     wait: ChatWaitOperation,
+    assertCanRemove?: () => void,
   ): Promise<boolean> {
+    const deletion: LocalDelete = {
+      cancellableIds: [id],
+      markedIds: new Set<string>(),
+      commandIds: new Set<string>(),
+    };
+    const notFound = {
+      found: false,
+      markedLocal: false,
+      deletedPresenter: false,
+      held: false,
+      command: false,
+    };
+    let delegateNotice:
+      | { watcher: AppAdvisorWatcher; delegationId: string }
+      | undefined;
     const prepared = await this.enqueueMutationStep(async (wait) => {
       wait.phase('storage_read');
       const file = await this.readFile();
@@ -12743,17 +13895,20 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           watcherOwnerScope(file.watchers[index].destination),
         );
       const writes = new WatcherRowWrites();
-      if (index !== -1 && !(await writes.admit(file.watchers[index])))
-        return { found: false, markedLocal: false, deletedPresenter: false };
-      if (
-        index !== -1 &&
-        this.canDeletePresenterHeldWatcher(file.watchers[index])
-      ) {
-        if (options.notifySubscriber === true)
+      if (index !== -1 && !(await writes.admitOrSkip(file.watchers[index]))) {
+        if (writes.couldNotCheck(id)) throw uncheckedWatcherError();
+        return notFound;
+      }
+      assertCanRemove?.();
+      if (index !== -1 && this.canDeleteHeldWatcher(file.watchers[index])) {
+        if (notice)
           await this.deliverDeletedWatcherNotification(
             file.watchers[index],
           ).catch((error: unknown) => {
-            if (!(error instanceof WatcherPresenterUnavailableError))
+            if (
+              !(error instanceof WatcherPresenterUnavailableError) &&
+              !heldByChat(error)
+            )
               throw error;
           });
         const deletedPresenter = await this.deletePresenterHeldWatcher(
@@ -12761,21 +13916,48 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           index,
           writes,
         );
+        if (writes.couldNotCheck(id)) throw uncheckedWatcherError();
         return {
           found: deletedPresenter,
           markedLocal: false,
           deletedPresenter,
+          held: false,
+          command: false,
         };
       }
-      if (
-        index === -1 ||
-        file.watchers[index].status === 'firing' ||
-        (file.watchers[index].runtimeState?.kind === 'local_watcher' &&
-          file.watchers[index].runtimeState.cancellationPending !== undefined)
-      ) {
-        return { found: false, markedLocal: false, deletedPresenter: false };
+      if (index === -1 || file.watchers[index].status === 'firing') {
+        return notFound;
       }
       const watcher = file.watchers[index];
+      if (
+        watcher.runtimeState?.kind === 'local_watcher' &&
+        watcher.runtimeState.cancellationPending
+      ) {
+        if (
+          watcher.status !== 'active' ||
+          watcher.target.kind !== 'scheduled_wakeup' ||
+          !this.unresolvedWakeups.has(id) ||
+          !this.startupReconciliationCompleted ||
+          notice ||
+          Array.from(this.localDeletes).some((other) =>
+            other.cancellableIds.includes(id),
+          ) ||
+          persistedLocalWatcherScopes(watcher).some(
+            ({ projectId, worktreeId }) =>
+              this.blockedLocalWorkspaces.has(projectId) ||
+              this.blockedLocalScopes.has(localScopeKey(projectId, worktreeId)),
+          )
+        )
+          return notFound;
+        this.localDeletes.add(deletion);
+        return {
+          found: true,
+          markedLocal: false,
+          deletedPresenter: false,
+          held: true,
+          command: false,
+        };
+      }
       const markedLocal =
         watcher.status === 'active' &&
         watcher.runtimeState?.kind === 'local_watcher';
@@ -12785,92 +13967,175 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         };
         watcher.updatedAt = new Date().toISOString();
         await this.writeFile(file, undefined, undefined, { rows: writes });
-        if (!writes.has(watcher.id))
-          return { found: false, markedLocal: false, deletedPresenter: false };
+        if (writes.couldNotCheck(id)) throw uncheckedWatcherError();
+        if (!writes.has(watcher.id)) return notFound;
+        if (notice) this.notifyingLocalDeletes.set(id, notice);
         this.notifyChange(file.watchers);
+        deletion.markedIds.add(id);
+        if (watcher.target.kind === 'command_watch')
+          deletion.commandIds.add(id);
+        this.localDeletes.add(deletion);
       }
-      return { found: true, markedLocal, deletedPresenter: false };
+      const delegationId = notice && recipientDelegationId(watcher);
+      if (delegationId)
+        delegateNotice = { watcher: unwrapCowWatcher(watcher), delegationId };
+      return {
+        found: true,
+        markedLocal,
+        deletedPresenter: false,
+        held: markedLocal,
+        command: markedLocal && watcher.target.kind === 'command_watch',
+      };
     }, wait);
 
     if (!prepared.found) return false;
-    if (prepared.deletedPresenter) return true;
+    if (prepared.deletedPresenter) {
+      await this.rescanGitHubObservers();
+      return true;
+    }
     try {
       wait.phase('scheduler_cancel');
       await this.localScheduler.cancel(id);
     } catch (error) {
-      if (prepared.markedLocal) {
-        await this.enqueueMutationStep(async (wait) => {
-          wait.phase('storage_read');
-          const file = await this.readFile();
-          const watcher = file.watchers.find((row) => row.id === id);
-          if (watcher)
-            wait.phase(
-              'storage',
-              undefined,
-              watcherOwnerScope(watcher.destination),
-            );
-          const writes = new WatcherRowWrites();
-          if (
-            watcher?.runtimeState?.kind === 'local_watcher' &&
-            watcher.runtimeState.cancellationPending &&
-            (await writes.admit(watcher)) &&
-            !this.handOffToAnotherLocalFence(watcher)
-          ) {
-            delete watcher.runtimeState.cancellationPending;
-            watcher.updatedAt = new Date().toISOString();
-            await this.writeFile(file, undefined, undefined, { rows: writes });
-            this.notifyChange(file.watchers);
-          }
+      if (prepared.held) {
+        const { unsettled } = await this.enqueueMutationStep(async (wait) => {
+          wait.phase('storage');
+          const stopped = new Set<string>();
+          return this.settleLocalDelete(deletion, stopped, () =>
+            this.applyLocalDelete(deletion, stopped),
+          );
         }, wait);
+        if (unsettled.has(id)) {
+          if (prepared.markedLocal) await this.undoLocalCancellation(id);
+        }
         wait.phase('scheduler_rescan');
         await this.localScheduler.rescan().catch(() => undefined);
       }
       throw error;
     }
-    let delegateNotice:
-      | { watcher: AppAdvisorWatcher; delegationId: string }
-      | undefined;
-    const removed = await this.enqueueMutationStep(async (wait) => {
-      wait.phase('storage_read');
-      const file = await this.readFile();
-      const index = file.watchers.findIndex((watcher) => watcher.id === id);
-      if (index === -1) return false;
-      const writes = new WatcherRowWrites();
-      if (!(await writes.admit(file.watchers[index]))) return false;
-      wait.phase(
-        'storage',
-        undefined,
-        watcherOwnerScope(file.watchers[index].destination),
-      );
-      if (options.notifySubscriber === true) {
-        const watcher = file.watchers[index];
-        const delegationId = recipientDelegationId(watcher);
-        // A delegate subscriber is notified after the deletion commits; its
-        // host delivery can wait on a run and must not hold this queue.
-        if (delegationId)
-          delegateNotice = { watcher: unwrapCowWatcher(watcher), delegationId };
-        else {
-          wait.phase('subscriber_notification');
-          await this.deliverDeletedWatcherNotification(watcher);
+    const afterRemoval = (): void => {
+      this.clearPendingDeliveryRetry(id);
+      this.presenterHeldWatcherIds.delete(id);
+      if (delegateNotice)
+        this.notifyDelegateOfDeletion(
+          delegateNotice.watcher,
+          delegateNotice.delegationId,
+        );
+    };
+    let untold = prepared.command && notice !== undefined && !delegateNotice;
+    const failedNotices: Error[] = [];
+    const removal = this.enqueueMutationStep(async (wait) => {
+      const readyToRemove = new Set(notice && !prepared.command ? [] : [id]);
+      const settle = (status: DeleteWatcherStatus): DeleteWatcherStatus => {
+        if (prepared.held) this.localDeletes.delete(deletion);
+        return status;
+      };
+      try {
+        wait.phase('storage_read');
+        const file = await this.readFile();
+        const index = file.watchers.findIndex((watcher) => watcher.id === id);
+        if (index === -1)
+          return settle(prepared.held && !notice ? 'deleted' : 'not_found');
+        const writes = new WatcherRowWrites();
+        const stillStored = (): DeleteWatcherStatus => {
+          const status = keptStatus(writes, id);
+          if (
+            status === 'busy' &&
+            (prepared.command ||
+              (prepared.held && notice && readyToRemove.has(id)))
+          )
+            throw stoppedWatcherError();
+          if (prepared.command) this.failedCommandRollbacks.add(id);
+          return status;
+        };
+        if (!(await writes.admitOrSkip(file.watchers[index])))
+          return settle(stillStored());
+        if (!prepared.markedLocal) {
+          try {
+            assertCanRemove?.();
+          } catch (error) {
+            this.localDeletes.delete(deletion);
+            throw error;
+          }
         }
+        wait.phase(
+          'storage',
+          undefined,
+          watcherOwnerScope(file.watchers[index].destination),
+        );
+        if (notice) {
+          const watcher = file.watchers[index];
+          if (!delegateNotice) {
+            wait.phase('subscriber_notification');
+            try {
+              await this.deliverDeletedWatcherNotification(watcher).catch(
+                (error: unknown) => {
+                  if (!heldByChat(error)) throw error;
+                },
+              );
+              untold = false;
+            } catch (error) {
+              if (prepared.held && watcher.target.kind === 'scheduled_wakeup') {
+                const { unsettled } = await this.applyLocalDelete(
+                  deletion,
+                  readyToRemove,
+                );
+                if (unsettled.size === 0) this.localDeletes.delete(deletion);
+              }
+              if (!prepared.command) throw error;
+              failedNotices.push(
+                error instanceof Error ? error : new Error(String(error)),
+              );
+            }
+          }
+          readyToRemove.add(id);
+        }
+        wait.phase('persistence');
+        const deleted = await this.removeWatcherRegistrations(
+          file,
+          [id],
+          undefined,
+          writes,
+        );
+        return settle(deleted ? 'deleted' : stillStored());
+      } catch (error) {
+        if (prepared.held)
+          this.failLocalDelete(deletion, readyToRemove, afterRemoval);
+        throw error;
       }
-      wait.phase('persistence');
-      return this.removeWatcherRegistrations(file, [id], undefined, writes);
     }, wait);
-    if (!removed) return false;
-    this.clearDelegateDeliveryRetry(id);
-    this.presenterHeldWatcherIds.delete(id);
-    if (delegateNotice)
-      this.notifyDelegateOfDeletion(
-        delegateNotice.watcher,
-        delegateNotice.delegationId,
+    const removed = await removal.catch((error: unknown) => {
+      if (untold) throw untoldDeletionError(failedNotices[0] ?? error);
+      throw error;
+    });
+    if (removed !== 'deleted') {
+      if (!prepared.command) {
+        if (prepared.markedLocal) await this.undoLocalCancellation(id);
+      }
+      if (removed === 'busy') throw uncheckedWatcherError();
+      if (failedNotices.length > 0) throw failedNotices[0];
+      return false;
+    }
+    afterRemoval();
+    const reschedule = async (): Promise<void> => {
+      wait.phase('scheduler_rescan');
+      await this.localScheduler.rescan();
+      wait.phase('observer_rescan');
+      await this.rescanGitHubObservers();
+      wait.phase('delivery_retry_schedule');
+      await this.scheduleNextGitHubDeliveryRetry();
+    };
+    if (failedNotices.length > 0) {
+      const failure = untoldDeletionError(failedNotices[0]);
+      await reschedule().catch((error: unknown) =>
+        logMainProcessWarn(
+          'Watchers were not rescanned after a delete.',
+          errorKindForLog(error),
+        ),
       );
-    wait.phase('scheduler_rescan');
-    await this.localScheduler.rescan();
-    wait.phase('observer_rescan');
-    await this.rescanGitHubObservers();
-    wait.phase('delivery_retry_schedule');
-    await this.scheduleNextGitHubDeliveryRetry();
+      throw failure;
+    }
+    await reschedule();
     return true;
   }
 
@@ -12882,7 +14147,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   ): Promise<boolean> {
     const ids = new Set(watcherIds);
     for (const row of file.watchers)
-      if (ids.has(row.id)) await writes.admit(row);
+      if (ids.has(row.id)) await writes.admitOrSkip(row);
     const reservation = file.inlineReservations?.find(
       (row) => row.reservationId === reservationId,
     );
@@ -12891,11 +14156,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       watcherIds.every(
         (id) => !file.watchers.some((row) => row.id === id) || writes.has(id),
       ) &&
-      (await writes.admitAddresses(
-        reservation.reservationId,
-        reservation.destination,
-        [reservation.destination, reservation.target],
-      ));
+      (await writes
+        .admitAddresses(reservation.reservationId, reservation.destination, [
+          reservation.destination,
+          reservation.target,
+        ])
+        .catch(skipUnavailableRow));
     if (!writes.size) return false;
     file.watchers = file.watchers.filter(
       (row) => !ids.has(row.id) || !writes.has(row.id),
@@ -12913,24 +14179,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return writes.size > 0;
   }
 
-  /**
-   * Publishes rows written as {@link ADMISSION_PENDING_ROW_KIND} under the
-   * current admission. A refused or failed write leaves them inert on disk.
-   */
   private publishAdmittedRegistrations(
     file: AppAdvisorWatchersFile,
-    pending: ReadonlySet<string>,
     target: Exclude<BotEffectTarget, { kind: 'unresolved' }>,
     admission: BotEffectAdmission | undefined,
   ): Promise<void> {
     return this.writeFile(file, undefined, undefined, {
       target,
       admission,
-      // A version-1 row goes live at the legacy rename, so check it there too.
-      guardLegacyPublication: file.watchers.some(
-        (row) =>
-          pending.has(row.id) && !isCanonicalChatWatcherTrigger(row.trigger),
-      ),
     });
   }
 
@@ -13000,12 +14256,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
   }
 
-  /**
-   * Provider-only deletion path. It deliberately requires both the exact
-   * server-captured destination and agent-created provenance, so a provider
-   * cannot delete UI-created watchers or probe watchers owned by another
-   * chat. Out-of-scope ids are indistinguishable from unknown ids.
-   */
   async deleteAgentWatchers(
     input: DeleteWatchersInput,
     destination: AppAdvisorWatcherDestination,
@@ -13043,6 +14293,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         let changed = false;
         const results: DeleteWatchersResult['results'] = [];
         const cancellableIds: string[] = [];
+        const commandIds = new Set<string>();
+        const markedIds = new Set<string>();
         const writes = new WatcherRowWrites();
 
         for (const watcherId of input.watcherIds) {
@@ -13058,11 +14310,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
 
           const watcher = file.watchers[index];
-          if (!(await writes.admit(watcher))) {
-            results.push({ watcherId, status: 'not_found' });
+          if (!(await writes.admitOrSkip(watcher))) {
+            results.push({ watcherId, status: keptStatus(writes, watcherId) });
             continue;
           }
-          if (this.canDeletePresenterHeldWatcher(watcher)) {
+          if (this.canDeleteHeldWatcher(watcher)) {
             const deleted = await this.deletePresenterHeldWatcher(
               file,
               index,
@@ -13071,7 +14323,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             changed ||= deleted;
             results.push({
               watcherId,
-              status: deleted ? 'deleted' : 'not_found',
+              status: deleted ? 'deleted' : keptStatus(writes, watcherId),
             });
             continue;
           }
@@ -13088,11 +14340,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
 
           if (watcher.runtimeState?.kind === 'local_watcher') {
-            // A fence's cancellation record, if any, stays for its release.
+            if (watcher.runtimeState.cancellationPending === undefined)
+              markedIds.add(watcherId);
             watcher.runtimeState.cancellationPending ??= {
               previousStatus: 'active',
             };
             watcher.updatedAt = new Date().toISOString();
+            if (watcher.target.kind === 'command_watch')
+              commandIds.add(watcherId);
             cancellableIds.push(watcherId);
           } else {
             file.watchers.splice(index, 1);
@@ -13110,13 +14365,17 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             result.status === 'deleted' &&
             writes.refused.has(result.watcherId)
           )
-            result.status = 'not_found';
+            result.status = keptStatus(writes, result.watcherId);
         }
-        return {
+        const batch = {
           results,
           cancellableIds: cancellableIds.filter((id) => writes.has(id)),
+          commandIds,
+          markedIds,
           changed,
-        } as const;
+        };
+        if (batch.cancellableIds.length) this.localDeletes.add(batch);
+        return batch;
       },
       undefined,
       {
@@ -13128,6 +14387,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
 
     let cancellationFailure: unknown;
+    let results = prepared.results;
     if (prepared.cancellableIds.length) {
       wait.phase('scheduler_cancel');
       const cancellationResults = await Promise.allSettled(
@@ -13141,37 +14401,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           cancellationFailure ??= result.reason;
         }
       });
-      await this.enqueueMutation(
+      const { unsettled, kept } = await this.enqueueMutation(
         async (wait) => {
           wait.phase('storage');
-          const file = await this.readFile();
-          let changed = false;
-          const writes = new WatcherRowWrites();
-          for (const watcher of file.watchers)
-            if (prepared.cancellableIds.includes(watcher.id))
-              await writes.admit(watcher);
-          file.watchers = file.watchers.filter((watcher) => {
-            if (!writes.has(watcher.id)) return true;
-            if (cancelledIds.has(watcher.id)) {
-              changed = true;
-              return false;
-            }
-            if (
-              prepared.cancellableIds.includes(watcher.id) &&
-              watcher.runtimeState?.kind === 'local_watcher' &&
-              watcher.runtimeState.cancellationPending &&
-              !this.handOffToAnotherLocalFence(watcher)
-            ) {
-              delete watcher.runtimeState.cancellationPending;
-              watcher.updatedAt = new Date().toISOString();
-              changed = true;
-            }
-            return true;
-          });
-          if (changed) {
-            await this.writeFile(file, undefined, undefined, { rows: writes });
-            this.notifyChange(file.watchers);
-          }
+          return this.settleLocalBatch(prepared, cancelledIds);
         },
         undefined,
         {
@@ -13181,6 +14414,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         },
         wait,
       );
+      results = results.map(({ watcherId, status }) => ({
+        watcherId,
+        status: unsettled.get(watcherId) ?? status,
+      }));
+      for (const id of kept.keys()) await this.undoLocalCancellation(id);
       wait.phase('scheduler_rescan');
       await this.localScheduler.rescan();
     }
@@ -13195,15 +14433,34 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         ? cancellationFailure
         : new Error('Watcher cancellation failed.');
     }
-    return { ok: true, results: prepared.results };
+    return { ok: true, results };
   }
 
-  /**
-   * Archiving a root chat stops its managed delegates, so the watchers they
-   * created end with it. A user stop ends those of the delegates it stopped
-   * (`delegationIds`), so none of them wakes a stopped delegate. The chat's
-   * own watchers are unchanged.
-   */
+  async captureDelegateWatcherIds(target: {
+    projectId: string;
+    worktreeId: string;
+    chatId: string;
+  }): Promise<ReadonlySet<string>> {
+    return this.enqueueMutation(
+      async () => {
+        const ids = new Set<string>();
+        for (const watcher of await this.readSharedWatchers())
+          if (
+            isSameDestination(watcher, target) &&
+            recipientDelegationId(watcher) !== undefined &&
+            (watcher.status === 'active' || watcher.status === 'firing')
+          )
+            ids.add(watcher.id);
+        return ids;
+      },
+      undefined,
+      {
+        name: 'watcher.capture_delegate_watcher_ids',
+        scope: watcherOwnerScope(target),
+      },
+    );
+  }
+
   async removeDelegateWatchersForChat(
     target: {
       projectId: string;
@@ -13211,6 +14468,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       chatId: string;
     },
     delegationIds?: ReadonlySet<string>,
+    only?: ReadonlySet<string>,
+    capturedIds?: ReadonlySet<string>,
   ): Promise<void> {
     const wait = startChatWaitOperation({
       name: 'watcher.remove_delegate_watchers_for_chat',
@@ -13220,11 +14479,17 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       bounded: true,
     });
     try {
-      await this.removeDelegateWatchersForChatWithWait(
-        target,
-        delegationIds,
-        wait,
-      );
+      const { unchecked, unsettled, stopFailure } =
+        await this.removeDelegateWatchersForChatWithWait(
+          target,
+          delegationIds,
+          only,
+          wait,
+          capturedIds,
+        );
+      if (stopFailure) throw stopFailure;
+      if (unchecked.size > 0) throw uncheckedWatcherError();
+      if (unsettled && !only) throw uncheckedWatcherError();
       wait.finish('completed');
     } catch (error) {
       wait.finish('failed');
@@ -13235,36 +14500,52 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async removeDelegateWatchersForChatWithWait(
     target: { projectId: string; worktreeId: string; chatId: string },
     delegationIds: ReadonlySet<string> | undefined,
+    only: ReadonlySet<string> | undefined,
     wait: ChatWaitOperation,
-  ): Promise<void> {
-    const cancellableIds = await this.enqueueMutation(
+    capturedIds?: ReadonlySet<string>,
+  ): Promise<{
+    unchecked: ReadonlySet<string>;
+    unsettled: boolean;
+    stopFailure?: Error;
+  }> {
+    const unchecked = new Set<string>();
+    const markedIds = new Set<string>();
+    const deletion = await this.enqueueMutation(
       async (wait) => {
         wait.phase('storage');
         const file = await this.readFile();
         const now = new Date().toISOString();
         const cancellable: string[] = [];
+        const commandIds = new Set<string>();
         let changed = false;
         const writes = new WatcherRowWrites();
         const removable = new Set<string>();
+        const matched: string[] = [];
         for (const watcher of file.watchers) {
           const recipient = recipientDelegationId(watcher);
           if (
+            (only !== undefined && !only.has(watcher.id)) ||
             !isSameDestination(watcher, target) ||
+            (capturedIds !== undefined && !capturedIds.has(watcher.id)) ||
             recipient === undefined ||
             (delegationIds !== undefined && !delegationIds.has(recipient)) ||
             (watcher.status !== 'active' && watcher.status !== 'firing')
           )
             continue;
-          if (!(await writes.admit(watcher))) continue;
-          this.clearDelegateDeliveryRetry(watcher.id);
+          matched.push(watcher.id);
+          if (!(await writes.admitOrSkip(watcher))) continue;
+          this.clearPendingDeliveryRetry(watcher.id);
           this.presenterHeldWatcherIds.delete(watcher.id);
           changed = true;
           if (watcher.runtimeState?.kind === 'local_watcher') {
-            // Stop the scheduler's task before the row is removed.
+            if (watcher.runtimeState.cancellationPending === undefined)
+              markedIds.add(watcher.id);
             watcher.runtimeState.cancellationPending ??= {
               previousStatus: watcher.status === 'firing' ? 'firing' : 'active',
             };
             watcher.updatedAt = now;
+            if (watcher.target.kind === 'command_watch')
+              commandIds.add(watcher.id);
             cancellable.push(watcher.id);
           } else {
             removable.add(watcher.id);
@@ -13275,7 +14556,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           await this.writeFile(file, undefined, undefined, { rows: writes });
           this.notifyChange(file.watchers);
         }
-        return cancellable.filter((id) => writes.has(id));
+        for (const id of matched)
+          if (writes.couldNotCheck(id)) unchecked.add(id);
+        const batch = {
+          cancellableIds: cancellable.filter((id) => writes.has(id)),
+          commandIds,
+          markedIds,
+        };
+        this.localDeletes.add(batch);
+        return batch;
       },
       undefined,
       {
@@ -13285,6 +14574,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       },
       wait,
     );
+    if (unchecked.size > 0 && !only)
+      this.retryWatcherRecovery(
+        JSON.stringify(['delegate-watchers', ...unchecked]),
+        this.configurationGeneration,
+        () =>
+          this.removeDelegateWatchersForChat(target, delegationIds, unchecked),
+      );
+    const { cancellableIds } = deletion;
     for (const id of cancellableIds) this.cancelPendingDelivery(id);
     wait.phase('scheduler_cancel');
     const outcomes = await Promise.allSettled(
@@ -13295,38 +14592,17 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         (_id, index) => outcomes[index]?.status === 'fulfilled',
       ),
     );
-    await this.enqueueMutation(
+    const unsettled = await this.enqueueMutation(
       async (wait) => {
         wait.phase('storage');
-        const file = await this.readFile();
-        let changed = false;
-        const writes = new WatcherRowWrites();
-        for (const watcher of file.watchers)
-          if (cancellableIds.includes(watcher.id)) await writes.admit(watcher);
-        file.watchers = file.watchers.filter((watcher) => {
-          if (!writes.has(watcher.id)) return true;
-          if (cancelled.has(watcher.id)) {
-            changed = true;
-            return false;
-          }
-          // A task that could not be stopped stays scheduled and visible,
-          // unless a fence still holds it.
-          if (
-            cancellableIds.includes(watcher.id) &&
-            watcher.runtimeState?.kind === 'local_watcher' &&
-            watcher.runtimeState.cancellationPending &&
-            !this.handOffToAnotherLocalFence(watcher)
-          ) {
-            delete watcher.runtimeState.cancellationPending;
-            watcher.updatedAt = new Date().toISOString();
-            changed = true;
-          }
-          return true;
-        });
-        if (changed) {
-          await this.writeFile(file, undefined, undefined, { rows: writes });
-          this.notifyChange(file.watchers);
-        }
+        const { unsettled } = await this.settleLocalDelete(
+          deletion,
+          cancelled,
+          () => this.applyLocalDelete(deletion, cancelled),
+        );
+        const waiting = busyIds(unsettled);
+        this.retryLocalDelete(deletion, cancelled, waiting);
+        return waiting.length > 0;
       },
       undefined,
       {
@@ -13342,67 +14618,57 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     await this.rescanGitHubObservers();
     wait.phase('delivery_retry_schedule');
     await this.scheduleNextGitHubDeliveryRetry();
+    if (capturedIds?.size) {
+      for (const row of await this.readSharedWatchers())
+        if (
+          capturedIds.has(row.id) &&
+          !unchecked.has(row.id) &&
+          isSameDestination(row, target) &&
+          recipientDelegationId(row) !== undefined &&
+          (row.status === 'active' || row.status === 'firing')
+        )
+          throw new Error('Delegate watcher is still active.');
+    }
     const failure = outcomes.find(
       (outcome): outcome is PromiseRejectedResult =>
         outcome.status === 'rejected',
     );
-    if (failure) {
-      const reason: unknown = failure.reason;
-      throw reason instanceof Error
-        ? reason
-        : new Error('Watcher cancellation failed.');
-    }
+    if (!failure) return { unchecked, unsettled };
+    const reason: unknown = failure.reason;
+    return {
+      unchecked,
+      unsettled,
+      stopFailure:
+        reason instanceof Error
+          ? reason
+          : new Error('Watcher cancellation failed.'),
+    };
   }
 
-  /**
-   * The raw chat terminal bridge: chat-state ends of inputs that never ran,
-   * and other legacy producers. Each end reaches chat watchers once, through
-   * the authorized canonical matcher, and automation correlations through
-   * their compatibility matcher.
-   */
   async handleChatTerminalEvent(
     terminalEvent: AppAdvisorChatTerminalEvent,
   ): Promise<void> {
     const held = this.heldChatTargets.get(chatFiringHoldKey(terminalEvent));
     if (held) {
-      // The chat's watcher modal is open — it is a staging area. Its replay
-      // when the modal closes settles and reports this completion.
       stageHeldDelivery(held, { kind: 'completion', event: terminalEvent });
       return;
     }
-    const idle = await this.settleChatCompletion(terminalEvent);
-    if (idle.fire) {
-      try {
-        await this.reportChatCompletion(terminalEvent, idle.unclaim);
-      } catch (error) {
-        idle.unclaim?.();
-        throw error;
-      }
-    }
-    // Turns that completed while the chat was busy report after the latest.
-    for (const earlier of idle.earlier)
-      await this.handleChatTerminalEvent(earlier);
+    await this.reportChatCompletion(terminalEvent);
   }
 
   private async reportChatCompletion(
     terminalEvent: AppAdvisorChatTerminalEvent,
-    unclaim: (() => void) | undefined,
   ): Promise<void> {
     const event = await this.withResumedTurns(terminalEvent);
     await this.deliverChatEventUnlessHeld(
       event,
       (held, staged) => {
         stageHeldDelivery(held, { kind: 'completion', event: staged });
-        // Its replay when the modal closes reports this completion.
-        unclaim?.();
       },
-      // Chat watchers read their report on the authorized path, and
-      // automation correlations read theirs once one matches.
       (raw) => Promise.resolve(raw),
       async (raw) => {
         const canonical = await this.canonicalTerminalOf(raw);
         if (!canonical) {
-          // Without a canonical identity only automation compatibility remains.
           await this.fireTerminalAutomationCorrelations(raw);
           return;
         }
@@ -13419,13 +14685,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           await this.fireTerminalAutomationCorrelations(raw);
           return;
         }
-        // Off any producer's turn, so the bridge may await its deliveries.
         await Promise.all(deliveries);
       },
     );
   }
 
-  /** The canonical terminal of a raw chat end, or null without an identity. */
   private async canonicalTerminalOf(
     event: AppAdvisorChatTerminalEvent,
   ): Promise<CanonicalChatTerminalEvent | null> {
@@ -13468,12 +14732,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
   }
 
-  /**
-   * Stamps a turn's completion with the interrupted turns it resumed
-   * (`canopy_turn_resumes`, from its chat's `interruptedTurns`), so what is
-   * bound to an interrupted turn meets the end of the turn that carried it
-   * on. Read only while something bound to another turn of the chat waits.
-   */
   private async withResumedTurns(
     event: AppAdvisorChatTerminalEvent,
   ): Promise<AppAdvisorChatTerminalEvent> {
@@ -13521,14 +14779,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       : event;
   }
 
-  /**
-   * Delivers a chat terminal event unless the chat's watcher modal holds its
-   * firing. The modal is a staging area: nothing sends while it is open, and
-   * what arrived is staged on the hold (`stage`) and replayed when it
-   * closes with the confirmed watcher set. The hold is checked before and
-   * after enrichment, which awaits a bounded transcript read the modal can
-   * open during; the canonical dispatch checks it again after its own reads.
-   */
   private async deliverChatEventUnlessHeld(
     event: AppAdvisorChatTerminalEvent,
     stage: (held: HeldChatFiring, event: AppAdvisorChatTerminalEvent) => void,
@@ -13552,87 +14802,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     await deliver(enriched);
   }
 
-  /**
-   * Under canonical root turns a chat reports its completion once, when it
-   * goes idle. While a turn or background work still runs, each turn's latest
-   * completion is held, since an automation run matches its own turn, and a
-   * late terminal for a turn already reported is dropped. Chats without
-   * canonical turn state report every terminal, as before.
-   */
-  private async settleChatCompletion(
-    event: AppAdvisorChatTerminalEvent,
-  ): Promise<IdleCompletion> {
-    // Lazy to avoid the watcher and chat-state-service initialization cycle.
-    const { getChatStateService } =
-      await import('../services/chat-state-service');
-    const chatState = getChatStateService();
-    const turn = chatState.getTurnState(event);
-    if (!turn) return { fire: true, earlier: [] };
-    const key = chatTurnKey(event);
-    const stamp = completionTurnStamp(event);
-    const held =
-      this.busyChatCompletions.get(key) ??
-      new Map<string, AppAdvisorChatTerminalEvent>();
-    held.delete(stamp);
-    if (turn.phase !== 'idle') {
-      held.set(stamp, event);
-      this.busyChatCompletions.set(key, held);
-      this.stopObservingTurnState ??= chatState.onTurnStateChange((change) =>
-        this.releaseWhenIdle(change),
-      );
-      return { fire: false, earlier: [] };
-    }
-    this.busyChatCompletions.delete(key);
-    this.stopObservingIdleChats();
-    const earlier = Array.from(held.values()).reverse();
-    const turnId = turn.lastEnded?.id;
-    if (turnId === undefined) return { fire: true, earlier };
-    const fired = this.firedCompletions.get(key);
-    if (fired?.turnId === turnId && fired.stamps.has(stamp))
-      return { fire: false, earlier };
-    const claim =
-      fired?.turnId === turnId ? fired : { turnId, stamps: new Set<string>() };
-    claim.stamps.add(stamp);
-    this.firedCompletions.set(key, claim);
-    return {
-      fire: true,
-      unclaim: (): void => {
-        claim.stamps.delete(stamp);
-      },
-      earlier,
-    };
-  }
-
-  /** A wake can start right after background work ends, so idle settles first. */
-  private releaseWhenIdle(change: ChatTurnStateChange): void {
-    const key = chatTurnKey(change.scope);
-    if (
-      !this.busyChatCompletions.has(key) ||
-      !change.effects.some((effect) => effect.type === 'chat.idle')
-    )
-      return;
-    const timer = setTimeout(() => {
-      const held = Array.from(
-        this.busyChatCompletions.get(key)?.values() ?? [],
-      );
-      const latest = held[held.length - 1];
-      if (latest)
-        void this.handleChatTerminalEvent(latest).catch((error: unknown) => {
-          logMainProcessWarn(
-            '[app-advisor-watchers] Failed to report an idle chat completion:',
-            error,
-          );
-        });
-    }, COMPLETION_IDLE_SETTLE_MS);
-    timer.unref?.();
-  }
-
-  private stopObservingIdleChats(): void {
-    if (this.busyChatCompletions.size > 0) return;
-    this.stopObservingTurnState?.();
-    this.stopObservingTurnState = undefined;
-  }
-
   private async legacyEventTarget(event: {
     projectId: string;
     worktreeId: string;
@@ -13653,19 +14822,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       isCoworkWorkspace(projectId) ||
       isBotProjectId(projectId)
     ) {
-      const owner = await resolveWorkEntryForChat(projectId, event.chatId);
+      const owner = await findWorkEntryForChat(projectId, event.chatId);
       if (!owner.entryId || owner.archivedInEntryId) return null;
       worktreeId = owner.entryId;
     }
     return { projectId, worktreeId, chatId: event.chatId };
   }
 
-  /**
-   * Mark a chat's watcher-management modal as open. While held, the chat's
-   * completion firing is deferred (the modal is a staging area), and watcher
-   * creation is relaxed for a momentarily-idle chat (see `isChatTargetHeld`).
-   * Idempotent — a second hold does not discard an already-deferred completion.
-   */
   holdChatFiring(target: AppAdvisorWatcherChatFiringHoldRequest): void {
     const key = chatFiringHoldKey(target);
     if (!this.heldChatTargets.has(key)) {
@@ -13674,18 +14837,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
   }
 
-  /**
-   * Mark a chat's watcher-management modal as closed and fire on close. Clearing
-   * the hold lets future completions fire normally; every completion that
-   * arrived while the modal was open was deferred, so replay them now, in
-   * arrival order with canonical terminals in completion order (see
-   * `heldReplayOrder`) — this is the "send only after the modal closes with the
-   * confirmed watcher set" behavior. Each replays through the shared delivery
-   * path, so a watcher bound to a turn meets that turn's own completion.
-   * Deferred settled-turn catch-ups run again too, against the watchers as
-   * the modal left them: a removed watcher stays silent, and one an earlier
-   * delivery already fired does not fire twice.
-   */
   async releaseChatFiring(
     target: AppAdvisorWatcherChatFiringHoldRequest,
   ): Promise<void> {
@@ -13747,7 +14898,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
   }
 
-  /** Whether a `worktree_chat` target's chat currently has firing held. */
   private isChatTargetHeld(target: AppAdvisorWatcherTarget): boolean {
     if (target.kind !== 'worktree_chat') {
       return false;
@@ -13765,11 +14915,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
   }
 
-  /**
-   * Edit a watcher's follow-up instruction. An empty/whitespace value clears
-   * it. Resolves with `{ ok: false, error }` for known failure paths rather
-   * than throwing so the renderer can surface the message inline.
-   */
   async updateWatcherFollowUp(
     id: string,
     followUpInstruction: string | undefined,
@@ -13808,30 +14953,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
   }
 
-  async handleNewChatStartedEvent(
-    event: AppAdvisorNewChatStartedEvent,
-  ): Promise<void> {
-    const { captureCanonicalChatProducerContext } =
-      await import('../services/active-chat-input');
-    const target = await this.legacyEventTarget(event);
-    const context = target
-      ? await captureCanonicalChatProducerContext(target)
-      : null;
-    if (context)
-      await this.handleCanonicalChatStartedEvent({
-        kind: 'started',
-        eventId: JSON.stringify([
-          'started',
-          context.address,
-          event.userMessageId,
-        ]),
-        ...context,
-        sourceInputId: event.userMessageId,
-        occurredAt: event.startedAt,
-        observedAt: event.startedAt,
-      });
-  }
-
   async handlePipelineTerminalEvent(event: ExecutionEvent): Promise<void> {
     if (!isPipelineWatcherTriggerEvent(event)) {
       return;
@@ -13840,13 +14961,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       await this.fireMatchingWatchers(
         (watcher) => watcherMatchesPipelineEvent(watcher, event),
         event,
-        // An execution event names no worktree; its watchers may be anywhere.
         UNOWNED_WATCHER_MUTATION_SCOPE,
       );
-      // Automation correlations fire on terminal transitions only; pause
-      // notifications are deliberately not forwarded to automation watchers.
       if (!isPipelinePauseEvent(event)) {
-        // CAN-5381: the chat the pipeline sent to rides on the delivered event.
         await this.fireCorrelatedAutomationWatchers(
           (correlation) => correlationMatchesPipelineEvent(correlation, event),
           event,
@@ -13859,11 +14976,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
   }
 
-  /**
-   * The live cloud run watchers (CAN-6391), as the cloud run observer reads
-   * their runs: the run, or the later runs of a workflow, of each, and the
-   * pauses each already reported.
-   */
   async listCloudRunWatchSubscriptions(): Promise<CloudRunWatchSubscription[]> {
     const subscriptions: CloudRunWatchSubscription[] = [];
     for (const watcher of await this.readSharedWatchers()) {
@@ -13877,7 +14989,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         continue;
       subscriptions.push({
         watcherId: watcher.id,
-        // A delivery still pending: not looked at, but its runs stay tracked.
         ...(watcher.status === 'firing' || watcher.pendingLocalDelivery
           ? { held: true }
           : {}),
@@ -13893,7 +15004,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return subscriptions;
   }
 
-  /** Fire one cloud run watcher with what the observer found. */
   handleCloudRunEvent(
     watcherId: string,
     event: AppAdvisorCloudRunEvent,
@@ -13910,48 +15020,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     return this.fireMatchingWatchers(
       (watcher) => watcherMatchesHookEvent(watcher, event),
       event,
-      // A hook fires in one worktree, its subject.
       { projectId: event.projectId, worktreeId: event.worktreeId },
     );
   }
 
-  /**
-   * React to an automation run reaching its outcome. Failed and skipped runs
-   * consume matching `automation_run` watchers immediately; successful runs
-   * either record a durable correlation to the dispatched work (fired later
-   * by the matching chat/pipeline terminal event) or, when nothing
-   * correlatable was dispatched, fire immediately so the watcher is never
-   * stranded. Watchers already latched to an earlier run keep that
-   * correlation.
-   *
-   * Run identity is deliberately NOT part of the match: a watcher observes
-   * the target automation's next run outcome, whichever run that is. An
-   * inline run_now watcher armed just before its manual dispatch can
-   * therefore be consumed by a scheduled run of the same automation that
-   * completes inside that (milliseconds-wide — the scheduler and runNow
-   * mutually exclude overlapping runs) window. The subscriber is still woken
-   * with a truthful outcome carrying the actual runId, so this is a
-   * documented semantic trade-off, not a stranding path. A run is eligible
-   * only when it completed strictly after the watcher was armed; equal
-   * timestamps leave the watcher active for a later run.
-   */
   async handleAutomationRunEvent(
     event: AppAdvisorAutomationRunEvent,
     options?: {
-      /**
-       * When set, only these watcher ids may claim the event. The startup
-       * missed-run replay uses this so a replayed run can only reach the
-       * watcher whose arm-time gate it passed — never a watcher armed after
-       * the run completed.
-       */
       restrictToWatcherIds?: ReadonlySet<string>;
-      /** A restarted chat continues under a new user-message identity. */
       recoveringDispatch?: boolean;
-      /**
-       * Startup replay cannot wait on work dispatched by a prior process.
-       * When present, consume successful matches immediately with this note
-       * instead of recording a current-process correlation.
-       */
       restartRecoveryNote?: string;
     },
   ): Promise<void> {
@@ -13960,7 +15037,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       event.status === 'success' && options?.restartRecoveryNote === undefined
         ? buildAutomationRunCorrelation(event)
         : null;
-    if (options?.recoveringDispatch && correlation?.chat) {
+    if (
+      options?.recoveringDispatch &&
+      correlation?.chat &&
+      isChatStateConstructionAdmitted()
+    ) {
       delete correlation.chat.turnUserMessageId;
     }
     const toFire = await this.enqueueMutation(
@@ -13984,7 +15065,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const writes = new WatcherRowWrites();
         let withheld = false;
         for (const watcher of candidates) {
-          if (!(await writes.admit(watcher))) continue;
+          if (!(await writes.admitEvent(watcher))) continue;
           const access = await this.appAdvisorPromptAccess(watcher, event);
           if (access && !access.allowed) {
             markAutomationRunWithheld(watcher, event.completedAt);
@@ -13995,8 +15076,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
         }
         if (matching.length === 0) {
-          // CAN-9572: the write still runs for a refused custom Bot row,
-          // which it ends (WatcherRowWrites.endRefusedCustomBotRows).
           if (withheld || candidates.some(isCustomBotRow)) {
             await this.writeFile(file, undefined, undefined, { rows: writes });
             this.notifyChange(file.watchers);
@@ -14050,14 +15129,21 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         note: options?.restartRecoveryNote ?? automationRunFireNote(event),
       });
     }
-    // Close the dispatch→correlation race: the dispatched work started before
-    // this correlation was recorded, so its terminal event may already have
-    // come and gone. If the work is already idle/terminal, fire now instead
-    // of waiting for an event that will never arrive.
     if (correlation && toFire.correlated.length > 0) {
       const alreadyComplete =
         await automationCorrelationAlreadyComplete(correlation);
-      if (alreadyComplete) {
+      if (
+        !alreadyComplete &&
+        options?.recoveringDispatch &&
+        correlation.chat &&
+        !isChatStateConstructionAdmitted()
+      )
+        for (const row of toFire.correlated)
+          this.retryAutomationCorrelation(row.id, this.configurationGeneration);
+      if (alreadyComplete === 'unavailable') {
+        for (const row of toFire.correlated)
+          await this.endUnavailableCorrelation(row);
+      } else if (alreadyComplete) {
         await this.fireAutomationWatchersByIds(
           toFire.correlated.map((watcher) => watcher.id),
           'The dispatched work had already completed when the scheduled run was recorded.',
@@ -14067,11 +15153,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
   }
 
-  /**
-   * Consume specific `automation_run` watchers that are still active — used
-   * by the already-complete reconciliation above. Each watcher is re-checked
-   * inside the mutation so a concurrently-fired terminal event wins cleanly.
-   */
   private async fireAutomationWatchersByIds(
     watcherIds: string[],
     note: string,
@@ -14084,7 +15165,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const ids = new Set(watcherIds);
     const build = (watcher: AppAdvisorWatcher): AppAdvisorAutomationRunEvent =>
       this.buildAutomationCompletionEvent(watcher, note, undefined, ended);
-    // One event per watcher: classified, queued and delivered the same.
     const events = new Map<string, AppAdvisorAutomationRunEvent>();
     const eventFor = (
       watcher: AppAdvisorWatcher,
@@ -14133,17 +15213,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               continue;
             }
           }
-          if (!(await writes.admit(watcher))) continue;
-          // Classify against the event delivered, so a chat it names in the
-          // Orchestrator is checked here and kept on the outbox for replays.
+          if (!(await writes.admitEvent(watcher))) continue;
           const event = build(watcher);
           events.set(watcher.id, event);
           const access = await this.appAdvisorPromptAccess(watcher, event);
           admittedCandidates.push({ watcher, refusalKey, access });
         }
-        // Re-check pending refusals synchronously after all awaited admission
-        // and access calls so a refusal recorded while awaiting wins before
-        // any firing mutation or store write.
         for (const { watcher, refusalKey, access } of admittedCandidates) {
           if (refusalKey !== undefined) {
             const recordedRefusal =
@@ -14170,8 +15245,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
         }
         if (watchers.length === 0) {
-          // CAN-9572: the write still runs for a refused custom Bot row,
-          // which it ends (WatcherRowWrites.endRefusedCustomBotRows).
           if (
             withheld ||
             endedRefusalKeys.size > 0 ||
@@ -14219,12 +15292,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
   }
 
-  /**
-   * Fire `automation_run` watchers whose pending correlation matches a chat
-   * or pipeline completion. The delivered event is the automation-run wrapper
-   * (with the sanitized completion embedded), not the raw completion event,
-   * so the subscribing chat sees which automation it was waiting on.
-   */
   private async fireCorrelatedAutomationWatchers(
     matches: (correlation: AutomationRunCorrelation) => boolean,
     completion: WatcherFiringEvent,
@@ -14237,7 +15304,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         sanitizeWatcherEvent(completion),
         ended,
       );
-    // One event per watcher: classified, queued and delivered the same.
     const events = new Map<string, AppAdvisorAutomationRunEvent>();
     const eventFor = (
       watcher: AppAdvisorWatcher,
@@ -14281,17 +15347,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               continue;
             }
           }
-          if (!(await writes.admit(watcher))) continue;
-          // Classify against the event delivered, so a chat it names in the
-          // Orchestrator is checked here and kept on the outbox for replays.
+          if (!(await writes.admitEvent(watcher))) continue;
           const event = build(watcher);
           events.set(watcher.id, event);
           const access = await this.appAdvisorPromptAccess(watcher, event);
           admittedCandidates.push({ watcher, refusalKey, access });
         }
-        // Re-check pending refusals synchronously after all awaited admission
-        // and access calls so a refusal recorded while awaiting wins before
-        // any firing mutation or store write.
         for (const { watcher, refusalKey, access } of admittedCandidates) {
           if (refusalKey !== undefined) {
             const recordedRefusal =
@@ -14318,8 +15379,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           }
         }
         if (watchers.length === 0) {
-          // CAN-9572: the write still runs for a refused custom Bot row,
-          // which it ends (WatcherRowWrites.endRefusedCustomBotRows).
           if (
             withheld ||
             endedRefusalKeys.size > 0 ||
@@ -14401,10 +15460,54 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     };
   }
 
-  /** Recheck durable dispatch targets; a resumable pause keeps its correlation. */
+  private async endUnavailableCorrelation(
+    row: AppAdvisorWatcher,
+  ): Promise<void> {
+    if (row.runtimeState?.kind === 'automation_run')
+      await this.markDeliveryFailed(
+        row.id,
+        'Chat outcome unavailable. The saved turn has no result.',
+        false,
+        row.runtimeState.pendingCorrelation,
+      );
+  }
+
+  private retryAutomationCorrelation(id: string, generation: number): void {
+    this.retryWatcherRecovery('automation:' + id, generation, () =>
+      this.resolvePriorProcessAutomationCorrelations(generation, {
+        includeCurrentProcess: true,
+        watcherId: id,
+      }),
+    );
+  }
+
+  private retryWatcherRecovery(
+    key: string,
+    generation: number,
+    run: () => Promise<void>,
+  ): void {
+    if (
+      !this.configured ||
+      generation !== this.configurationGeneration ||
+      this.pendingDeliveryRetryTimers.has(key)
+    )
+      return;
+    const timer = setTimeout(() => {
+      this.pendingDeliveryRetryTimers.delete(key);
+      if (!this.configured || generation !== this.configurationGeneration)
+        return;
+      void run().catch(() => this.retryWatcherRecovery(key, generation, run));
+    }, 30_000);
+    timer.unref?.();
+    this.pendingDeliveryRetryTimers.set(key, timer);
+  }
+
   private async resolvePriorProcessAutomationCorrelations(
     generation: number,
-    options?: { readonly includeCurrentProcess?: boolean },
+    options?: {
+      readonly includeCurrentProcess?: boolean;
+      readonly watcherId?: string;
+    },
   ): Promise<void> {
     const file = await this.readFile();
     if (this.pendingRefusedAutomationRuns.size > 0) {
@@ -14433,6 +15536,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         watcher.runtimeState?.kind !== 'automation_run'
       )
         continue;
+      if (options?.watcherId && watcher.id !== options.watcherId) continue;
       const correlation = watcher.runtimeState.pendingCorrelation;
       const refusalKey = automationRefusalKey(watcher.id, correlation);
       const recordedRefusal = this.pendingRefusedAutomationRuns.get(refusalKey);
@@ -14445,8 +15549,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         !options?.includeCurrentProcess
       )
         continue;
-      // CAN-9572: a refused custom Bot row whose work is complete ends with
-      // the refusal recorded here; one still waiting keeps waiting.
       let complete = false;
       try {
         if (recordedRefusal !== undefined) {
@@ -14461,12 +15563,18 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const writes = new WatcherRowWrites();
         const admitted = await writes.admit(watcher);
         if (!admitted && !isCustomBotRow(watcher)) continue;
-        if (isCurrentProcess) {
-          if (
-            !(await automationCorrelationAlreadyComplete(
-              watcher.runtimeState.pendingCorrelation,
-            ))
-          ) {
+        const daemonChat =
+          !isChatStateConstructionAdmitted() && !!correlation.chat;
+        if (isCurrentProcess || daemonChat) {
+          const outcome =
+            await automationCorrelationAlreadyComplete(correlation);
+          if (!outcome) {
+            if (daemonChat)
+              this.retryAutomationCorrelation(watcher.id, generation);
+            continue;
+          }
+          if (outcome === 'unavailable') {
+            await this.endUnavailableCorrelation(watcher);
             continue;
           }
         } else if (
@@ -14474,8 +15582,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             watcher.runtimeState.pendingCorrelation,
           )
         ) {
-          // Usage/shutdown resume creates a new user message in the same provider
-          // thread. The pre-restart turn id must not strand this correlation.
           if (
             admitted &&
             watcher.runtimeState.pendingCorrelation.chat?.turnUserMessageId
@@ -14546,16 +15652,22 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           },
         );
       } catch (error) {
+        if (error instanceof WatcherPreparationError) {
+          this.retryAutomationCorrelation(watcher.id, generation);
+          continue;
+        }
         if (watcherAdmissionRefusal(error)) {
-          // CAN-9572: refused after its admission was read: the row ends
-          // with this refusal, not a later admission check.
           if (complete && isCustomBotRow(watcher)) {
-            const reason =
-              this.pendingRefusedAutomationRuns.get(refusalKey) ??
-              (await refusedCustomBotRowReason(watcher));
             try {
+              const reason =
+                this.pendingRefusedAutomationRuns.get(refusalKey) ??
+                (await refusedCustomBotRowReason(watcher));
               await this.endRefusedAutomationRun(watcher, reason, generation);
             } catch (endError: unknown) {
+              if (endError instanceof WatcherPreparationError) {
+                this.retryAutomationCorrelation(watcher.id, generation);
+                continue;
+              }
               if (
                 endError instanceof CanopyOperationError &&
                 endError.payload.kind === 'unavailable'
@@ -14584,13 +15696,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
   }
 
-  /**
-   * CAN-9572: end a custom Bot automation row whose refusal startup recovery
-   * recorded, with that refusal's reason. The decision is final: this
-   * mutation ends the row only while it is still active on the same
-   * correlation, and never checks its admission again, so a Bot back after
-   * the decision can't turn it into a delivery.
-   */
   private async endRefusedAutomationRun(
     watcher: AppAdvisorWatcher,
     reason: string,
@@ -14637,16 +15742,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
   }
 
-  /**
-   * Startup replay for the crash window between an automation run being
-   * persisted and its watcher notification being handled. An active,
-   * still-uncorrelated `automation_run` watcher whose target automation has a
-   * terminal run that completed AFTER the watcher was armed can only mean the
-   * run event was never delivered — replay it through the normal event path
-   * (which fires or correlates as usual). Runs that completed before the
-   * watcher was armed are history, not missed events: the watcher observes
-   * the automation's next run.
-   */
   private async resolveMissedAutomationRuns(generation: number): Promise<void> {
     if (!this.configured || generation !== this.configurationGeneration) {
       return;
@@ -14660,15 +15755,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         watcher.runtimeState === undefined,
     );
     if (pending.length === 0) return;
-    // Imported lazily so the watcher service does not initialize the
-    // automations scheduler graph unless a recovery is actually needed.
     const { getAutomationsService } = await import('../automations/service');
     const automationsService = getAutomationsService();
     for (const watcher of pending) {
       if (!this.configured || generation !== this.configurationGeneration)
         return;
-      // CAN-9572: one watcher's failed history read or replay never stops
-      // the others; startup retries it next time.
       try {
         await this.resolveMissedAutomationRun(watcher, automationsService);
       } catch (error) {
@@ -14686,7 +15777,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
   }
 
-  /** Replay the first run `watcher` missed, read in its own context. */
   private async resolveMissedAutomationRun(
     watcher: AppAdvisorWatcher,
     automationsService: Pick<AutomationsService, 'listRuns'>,
@@ -14699,8 +15789,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       ? Math.max(createdAtMs, lastObservedAtMs)
       : createdAtMs;
     const automationId = watcher.target.automationId;
-    // The watcher's own trusted context, bound at arming, authorizes its
-    // history read; never the current selection.
     const callerContext =
       watcher.executionContext === undefined
         ? undefined
@@ -14730,10 +15818,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             run.status === 'skipped' ||
             run.status === 'canceled' ||
             automationRunAwaitsWorkflow(run)) &&
-          // `already_running` occurrence skips are deliberately never
-          // delivered in the live path (the in-flight run owns the
-          // watcher) — replaying one would consume the watcher with an
-          // outcome the design suppresses.
           run.skipReason !== 'already_running' &&
           runObservedAt(run) > armedAtMs,
       )
@@ -14743,8 +15827,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const executionContext = backgroundExecutionContextEnabled()
       ? missed.executionContext
       : undefined;
-    // A run whose workflow goes on is reported as started, as it is live; one
-    // whose workflow ended since reads its outcome.
     const workflowEnd = automationRunAwaitsWorkflow(missed)
       ? ((await correlatedPipelineCompletion(missed.result ?? {})).outcome ?? {
           status: 'success' as const,
@@ -14780,9 +15862,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       );
       return;
     }
-    // Restrict delivery to this watcher: the arm-time gate above is
-    // per-watcher, so a replayed run must never reach a watcher armed
-    // after it completed.
     await this.handleAutomationRunEvent(missedEvent, {
       restrictToWatcherIds: new Set([watcher.id]),
       recoveringDispatch: true,
@@ -14821,10 +15900,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
   }
 
-  /**
-   * Agent-facing projections redact unavailable chat watchers; the user's own
-   * surfaces and main-process consumers keep the target and see availability.
-   */
   private async addAdvisorAccessAvailability(
     watchers: AppAdvisorWatcher[],
     summaries: AppAdvisorWatcherSummary[],
@@ -14845,8 +15920,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           try {
             const access = await this.chatRowAccess(watcher);
             if (!access.allowed) return unavailable(summary, access.reason);
-            // A firing row is authorized at its project or bot, so only then
-            // resolve the watcher's own target again.
             const row: ChatWatcherRecord = watcher;
             const canonicalTarget = row.pendingChatEvent
               ? await this.resolveChatRow(row).then((resolved) =>
@@ -14890,8 +15963,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         watcher.target.automationId.trim(),
       );
     const dispatchedProjectId = event?.dispatched?.projectId;
-    // A retried delivery keeps the classification recorded when it was
-    // queued, whatever the automation's action is now.
     const queuedAdvisorPrompt =
       watcher.pendingLocalDelivery?.appAdvisorPrompt === true;
     if (
@@ -14915,7 +15986,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     completedAt?: string,
   ): Promise<void> {
     this.cancelPendingDelivery(watcherId);
-    this.clearDelegateDeliveryRetry(watcherId);
+    this.clearPendingDeliveryRetry(watcherId);
     this.presenterHeldWatcherIds.delete(watcherId);
     await this.enqueueMutation(
       async (wait) => {
@@ -14945,7 +16016,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
   }
 
-  /** `scope` is the owner of a single watcher, or a fan-out's subject. */
   private async fireMatchingWatchers(
     predicate: (watcher: AppAdvisorWatcher) => boolean,
     event: WatcherFiringEvent,
@@ -14955,6 +16025,21 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       async () => {
         const file = await this.readFile();
         const now = new Date().toISOString();
+        if (
+          isExecutionEvent(event) &&
+          isPipelineTerminalStatus(event.state.status)
+        ) {
+          for (const watcher of file.watchers) {
+            const pause = watcher.pendingLocalDelivery;
+            if (
+              watcher.status === 'firing' &&
+              pause?.pipelineTransitionKey &&
+              pause.pipelineExecutionId === event.executionId &&
+              predicate(watcher)
+            )
+              this.pipelineFinishes.set(pause.deliveryId, event);
+          }
+        }
         const candidates = file.watchers.filter(
           (watcher) =>
             watcher.status === 'active' &&
@@ -14972,10 +16057,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const watchers: AppAdvisorWatcher[] = [];
         const writes = new WatcherRowWrites();
         for (const watcher of candidates) {
-          if (await writes.admit(watcher)) watchers.push(watcher);
+          if (await writes.admitEvent(watcher)) watchers.push(watcher);
         }
-        // CAN-9532: the write still runs for a refused custom Bot row, which
-        // it ends (WatcherRowWrites.endRefusedCustomBotRows).
         if (watchers.length === 0 && !candidates.some(isCustomBotRow)) {
           return [];
         }
@@ -15018,7 +16101,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           row.pendingLocalDelivery?.deliveryId !== deliveryId
         )
           return false;
-        if (!alreadyQueued && !(await this.chatRowAccess(row)).allowed) {
+        if (
+          !alreadyQueued &&
+          !(
+            await this.chatRowAccess({
+              ...row,
+              destination: watcher.destination,
+            })
+          ).allowed
+        ) {
           this.scheduleCanonicalDeliveryRetry();
           return false;
         }
@@ -15041,6 +16132,19 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       !this.localDeliveriesInFlight.has(
         `${this.configurationGeneration}:${watcher.id}`,
       )
+    );
+  }
+
+  private canDeleteHeldWatcher(watcher: AppAdvisorWatcher): boolean {
+    return (
+      this.canDeletePresenterHeldWatcher(watcher) ||
+      (watcher.status === 'firing' &&
+        heldSinceOf(watcher) !== undefined &&
+        !this.localDeliveriesInFlight.has(
+          `${this.configurationGeneration}:${watcher.id}`,
+        ) &&
+        !this.githubDeliveriesInFlight.has(watcher.id) &&
+        !this.localScheduler.isRunning(watcher.id))
     );
   }
 
@@ -15079,8 +16183,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     stableDeliveryId?: string,
     admission?: BotEffectAdmission,
   ): Promise<void> {
-    // CAN-9632: a row whose delivery was refused is never sent again; only
-    // its ending write is retried.
     const refusal = this.refusedCustomBotDeliveries.get(watcher.id);
     if (refusal !== undefined)
       return this.markDeliveryFailed(watcher.id, refusal, true);
@@ -15093,7 +16195,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         admission,
       );
 
-    // Replay and held deletion reserve the same identity under the mutation queue.
     const reserved = await this.enqueueMutation(
       async () => {
         if (!this.configured) return null;
@@ -15127,9 +16228,51 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         reserved.key,
         admission,
       );
+    } catch (error) {
+      if (error instanceof WatcherChatGoneError)
+        return await this.markDeliveryFailed(watcher.id, error.message);
+      if (!(error instanceof WatcherPreparationError)) throw error;
+      const { deliveryId } = watcher.pendingLocalDelivery;
+      this.retryUnconfirmedDelivery(watcher.id, deliveryId);
+      if (error instanceof WatcherChatUnlistedError)
+        await this.noteWaitingReason(
+          watcher.id,
+          deliveryId,
+          error.message,
+        ).catch((failure: unknown) =>
+          logMainProcessWarn('Watcher waiting reason was not saved.', failure),
+        );
     } finally {
       this.localDeliveriesInFlight.delete(reserved.key);
     }
+  }
+
+  private noteWaitingReason(
+    id: string,
+    deliveryId: string,
+    reason: string,
+  ): Promise<void> {
+    return this.enqueueMutation(
+      async () => {
+        const file = await this.readFile();
+        const row = file.watchers.find((entry) => entry.id === id);
+        const writes = new WatcherRowWrites();
+        if (
+          row?.pendingLocalDelivery?.deliveryId !== deliveryId ||
+          row.deliveryError === reason ||
+          !(await writes.admitOrSkip(row))
+        )
+          return;
+        row.deliveryError = reason;
+        await this.writeFile(file, undefined, undefined, { rows: writes });
+        this.notifyChange(file.watchers);
+      },
+      undefined,
+      {
+        name: 'watcher.note_waiting_reason',
+        scope: this.storedWatcherOwner((watcher) => watcher.id === id),
+      },
+    );
   }
 
   private async deliverWatcherAttempt(
@@ -15140,16 +16283,33 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     carriedAdmission?: BotEffectAdmission,
   ): Promise<void> {
     const generation = this.configurationGeneration;
+    const retired = retiredDestinationReason(watcher);
+    if (
+      retired !== null &&
+      (stableDeliveryId ||
+        watcher.pendingLocalDelivery ||
+        (event && decideWatcherEvent(event).deliver))
+    ) {
+      if (stableDeliveryId) throw new WatcherChatGoneError(retired);
+      await this.markDeliveryFailed(watcher.id, retired);
+      return;
+    }
     let admission = carriedAdmission;
+    if (
+      !event &&
+      !stableDeliveryId &&
+      watcher.pendingLocalDelivery &&
+      needsStandaloneAddress(watcher)
+    )
+      watcher = await resolveStandaloneDelivery(watcher);
     if (isChatWatcher(watcher)) {
       const pending = watcher.pendingLocalDelivery;
-      // Receipt wins over a revoked grant: never resend a committed input.
-      if (
-        pending &&
-        !event &&
-        !stableDeliveryId &&
-        (await this.replayedDeliveryWasCommitted(watcher, pending.deliveryId))
-      ) {
+      const committed =
+        pending && !event && !stableDeliveryId
+          ? await this.chatReplayWasCommitted(watcher, pending.deliveryId)
+          : false;
+      if (committed === 'waits') return;
+      if (pending && committed) {
         if (
           !(await this.prepareChatDeliveryForQueue(
             watcher,
@@ -15173,15 +16333,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       event && 'kind' in event && event.kind === 'automation_run'
         ? event
         : undefined;
-    // Preserve the original synchronous entry/send ordering for other watcher
-    // types. Even awaiting a resolved null adds a delivery-path microtask.
     const initialAdvisorAccess = isPotentialAdvisorAccessWatcher(watcher)
       ? await this.appAdvisorPromptAccess(watcher, automationEvent)
       : null;
     if (initialAdvisorAccess && !initialAdvisorAccess.allowed) {
-      // A startup replay may already be in its destination chat. Finalize it
-      // as delivered, or a consumed one-shot watcher would fire again once
-      // access returns.
       const replay = watcher.pendingLocalDelivery;
       if (
         replay &&
@@ -15234,7 +16389,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const pending = watcher.pendingLocalDelivery;
     if (!this.configured || generation !== this.configurationGeneration) return;
     let decision: ReturnType<typeof decideWatcherEvent>;
-    let message: { text: string; hiddenContextText: string };
+    let message: {
+      text: string;
+      hiddenContextText: string;
+      heldSince?: string;
+    };
     let watcherFired: { kind: string };
     let deliveryId: string;
     if (pending) {
@@ -15245,7 +16404,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     } else {
       if (!event || !stableDeliveryId) return;
       decision = decideWatcherEvent(event);
-      message = buildFiredMessage({ watcher, event });
+      message = {
+        ...buildFiredMessage({ watcher, event }),
+        heldSince: heldSinceOf(watcher),
+      };
       watcherFired = { kind: describeWatcherFiredKind(watcher) };
       deliveryId = stableDeliveryId;
     }
@@ -15256,17 +16418,23 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     )
       return;
     this.localDeliveriesInFlight.add(inFlightKey);
-    // A recovered/previously held outbox may already have crossed ingress.
     const priorQueueHandoff =
       isChatWatcher(watcher) && !this.unsubmittedChatDeliveries.has(deliveryId);
     let queueMayHaveAccepted = priorQueueHandoff;
     try {
+      if (needsStandaloneAddress(watcher))
+        watcher = await resolveStandaloneDelivery(watcher);
+      if (
+        stableDeliveryId &&
+        !isChatStateConstructionAdmitted() &&
+        watcher.runtimeState?.kind === 'local_watcher' &&
+        (watcher.runtimeState.pendingDelivery?.attempts ?? 0) > 1 &&
+        !watcher.destination.delegationId &&
+        (await this.heldReplayWasCommitted(watcher, stableDeliveryId))
+      )
+        return;
       const delegationId = watcher.destination.delegationId;
       if (delegationId) {
-        // A delegate recipient receives the fired message as a host message:
-        // it steers the delegate's active run or starts a follow-up run. The
-        // root chat is never sent the message, and no renderer acknowledges it.
-        // A denied authorization fails the delivery before the delegate resumes.
         const botAdmission = await authorizeWatcherDelivery(watcher);
         try {
           let accessWithheld = false;
@@ -15304,14 +16472,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           );
           if (accessWithheld || !delivered) return;
         } catch (error) {
-          // The scheduler retries its own rows. Other deliveries keep their
-          // durable pending message and retry while the recipient can load.
           if (
             !stableDeliveryId &&
             (error instanceof WatcherRecipientNotReadyError ||
               error instanceof ChildMessageAdmissionRefusedError)
           ) {
-            this.scheduleDelegateDeliveryRetry(watcher.id);
+            this.schedulePendingDeliveryRetry(watcher.id, deliveryId);
             return;
           }
           throw error;
@@ -15325,15 +16491,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         }
         return;
       }
-      // Only a replay (startup recovery of a durable pending delivery, which
-      // carries no event) can find its message already sent: the renderer may
-      // have committed it before the prior process stopped. Its idempotency
-      // record can be evicted, so a re-send would fail instead of no-op.
       if (
         pending &&
         !event &&
         !stableDeliveryId &&
-        (await this.replayedDeliveryWasCommitted(watcher, deliveryId))
+        (await this.heldReplayWasCommitted(watcher, deliveryId))
       ) {
         if (!this.configured || generation !== this.configurationGeneration)
           return;
@@ -15357,7 +16519,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         admission,
         await authorizeWatcherDelivery(watcher),
       );
-      // Recheck access at the last boundary before the chat takes the input.
       if (isChatWatcher(watcher)) {
         const fresh = await this.chatRowAccess(watcher);
         if (!fresh.allowed) {
@@ -15394,13 +16555,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             deliveryId,
             watcherFired,
             undefined,
-            undefined,
             admission,
           ),
         );
       } catch (error) {
-        // Main delivers in process: an outright failure never reached the
-        // chat's queue, but one past its deadline still may.
         if (!(error instanceof WatcherDeliveryDeadlineError))
           queueMayHaveAccepted = priorQueueHandoff;
         throw error;
@@ -15413,19 +16571,33 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         await this.markActiveAfterDelivery(watcher.id);
       }
     } catch (error) {
-      // CAN-9532: a custom Bot row refused at delivery ends with the reason,
-      // before any retry decision. CAN-9632: a scheduler delivery's (stable
-      // id) too, so its refusal is never rethrown into the scheduler's retry;
-      // the refusal is the one the send observed (customBotDeliveryRefusal).
-      const refusal = await customBotDeliveryRefusal(watcher, error);
+      const refusal = await customBotDeliveryRefusal(watcher, error).catch(
+        (check: unknown) => {
+          if (namesOutcome(error)) return undefined;
+          if (!uncertainDelivery(check)) throw check;
+          error = check;
+          return undefined;
+        },
+      );
       const refused = refusal !== undefined;
-      // A refusal is final for its row, also when the ending write below
-      // fails and the chat comes back (refusedCustomBotDeliveries).
       if (refused) this.refusedCustomBotDeliveries.set(watcher.id, refusal);
       const current =
         this.configured && generation === this.configurationGeneration;
-      if (stableDeliveryId && !(refused && current)) throw error;
+      const uncertain = !refused && uncertainDelivery(error);
+      if (stableDeliveryId && !(refused && current)) {
+        if (uncertain && !(error instanceof WatcherChatUnlistedError))
+          throw withCause(
+            new WatcherPreparationError('Watcher delivery is unconfirmed.'),
+            error,
+          );
+        throw error;
+      }
       if (!current) return;
+      if (uncertain && pending) {
+        this.retryUnconfirmedDelivery(watcher.id, deliveryId);
+        return;
+      }
+      this.preparationFailures.delete(watcher.id);
       if (!refused && error instanceof WatcherPresenterUnavailableError) {
         if (isChatWatcher(watcher) && !priorQueueHandoff)
           this.unsubmittedChatDeliveries.add(deliveryId);
@@ -15434,6 +16606,15 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           `[watchers] Watcher ${watcher.id} delivery ${deliveryId} waits for a window that can show its chat.`,
         );
         return;
+      }
+      const waits = refused ? undefined : heldByChat(error);
+      if (waits) {
+        await this.noteHeldDelivery(watcher.id, deliveryId, waits);
+        if (!isChatWatcher(watcher)) {
+          this.presenterHeldWatcherIds.add(watcher.id);
+          this.scheduleHeldDeliveryRetry();
+          return;
+        }
       }
       if (
         isChatWatcher(watcher) &&
@@ -15448,7 +16629,11 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       }
       const message =
         refusal ?? (error instanceof Error ? error.message : String(error));
-      if (decision.consume || refused) {
+      if (
+        decision.consume ||
+        refused ||
+        error instanceof WatcherChatGoneError
+      ) {
         await this.markDeliveryFailed(watcher.id, message, refused);
       } else {
         await this.markActiveAfterDelivery(watcher.id, message);
@@ -15457,10 +16642,102 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         await this.releaseChatDeliveryAuthority(deliveryId);
     } finally {
       this.localDeliveriesInFlight.delete(inFlightKey);
+      const pause = pending;
+      if (
+        pause?.pipelineTransitionKey &&
+        pause.pipelineExecutionId &&
+        watcher.target.kind === 'worktree_pipeline' &&
+        watcher.target.runOn !== 'cloud' &&
+        this.configured &&
+        generation === this.configurationGeneration
+      ) {
+        const current = (await this.readFile()).watchers.find(
+          (row) => row.id === watcher.id,
+        );
+        const finish = this.pipelineFinishes.get(deliveryId);
+        const settled =
+          current?.status === 'active' &&
+          !current.pendingLocalDelivery &&
+          (current.deliveryError !== undefined ||
+            current.observedPipelinePauses?.[pause.pipelineExecutionId] ===
+              pause.pipelineTransitionKey);
+        if (!settled) {
+          if (current?.pendingLocalDelivery?.deliveryId !== deliveryId)
+            this.pipelineFinishes.delete(deliveryId);
+        } else if (finish) {
+          await this.fireMatchingWatchers(
+            (row) =>
+              row.id === watcher.id && watcherMatchesPipelineEvent(row, finish),
+            finish,
+            watcherOwnerScope(watcher.destination),
+          );
+          this.pipelineFinishes.delete(deliveryId);
+        } else if (!event) {
+          await this.reconcileLocalWatchers(
+            generation,
+            new Set([watcher.id]),
+            pause.pipelineExecutionId,
+          );
+        }
+      }
     }
   }
 
-  /** A failed lookup re-sends, preserving the previous replay behavior. */
+  private async heldReplayWasCommitted(
+    watcher: AppAdvisorWatcher,
+    deliveryId: string,
+  ): Promise<boolean> {
+    try {
+      return await this.replayedDeliveryWasCommitted(watcher, deliveryId);
+    } catch (error) {
+      const heldSince = heldSinceOf(watcher);
+      if (
+        heldSince === undefined ||
+        !(error instanceof WatcherPreparationError) ||
+        this.preparationFailures.has(watcher.id) ||
+        error.cause === undefined ||
+        !uncertainDelivery(error.cause)
+      )
+        throw error;
+      return holdUnreadChat(
+        watcher.destination,
+        { deliveryId, heldSince },
+        error.cause,
+      );
+    }
+  }
+
+  private async chatReplayWasCommitted(
+    watcher: AppAdvisorWatcher,
+    deliveryId: string,
+  ): Promise<boolean | 'waits'> {
+    try {
+      return await this.replayedDeliveryWasCommitted(watcher, deliveryId);
+    } catch (error) {
+      if (
+        !(error instanceof WatcherPreparationError) ||
+        error.cause === undefined ||
+        !uncertainDelivery(error.cause)
+      )
+        throw error;
+      const held: unknown = await holdUnreadChat(
+        watcher.destination,
+        { deliveryId, heldSince: heldSinceOf(watcher) },
+        error.cause,
+      ).catch((reason: unknown) => reason);
+      if (held instanceof WatcherHeldTooLongError) {
+        await this.markDeliveryFailed(watcher.id, held.message);
+        await this.releaseChatDeliveryAuthority(deliveryId);
+        return 'waits';
+      }
+      const waits = heldByChat(held);
+      if (!waits) throw error;
+      await this.noteHeldDelivery(watcher.id, deliveryId, waits);
+      this.scheduleCanonicalDeliveryRetry();
+      return 'waits';
+    }
+  }
+
   private async replayedDeliveryWasCommitted(
     watcher: AppAdvisorWatcher,
     deliveryId: string,
@@ -15490,6 +16767,54 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         deliveryId,
       );
     } catch (error) {
+      if (
+        !watcher.destination.delegationId &&
+        !isChatStateConstructionAdmitted()
+      ) {
+        if (
+          isRecord(error) &&
+          isRecord(error.payload) &&
+          error.payload.kind === 'not_found'
+        ) {
+          const { projectId, worktreeId, chatId } = currentDestination(
+            watcher.destination,
+          );
+          const absent = async (): Promise<boolean> => {
+            const { live, archived } = await readSessionChatIds(
+              projectId,
+              worktreeId,
+            );
+            if (
+              !archived ||
+              archived.has(chatId) ||
+              live.some((t) => t.id === chatId)
+            )
+              return false;
+            if (
+              isCoworkWorkspace(projectId) ||
+              isWorkEntryWorkspace(projectId)
+            ) {
+              const owner = await watcherChatOwner(projectId, chatId);
+              if (owner.entryId || owner.archivedInEntryId) return false;
+            }
+            return true;
+          };
+          if (
+            await withWatcherDeliveryDeadline(
+              absent(),
+              10_000,
+              'Watcher destination lookup timed out.',
+            ).catch(() => false)
+          )
+            throw new WatcherChatGoneError();
+        }
+        throw withCause(
+          new WatcherPreparationError(
+            'The delivery receipt could not be read.',
+          ),
+          error,
+        );
+      }
       logMainProcessWarn(
         `[watchers] Could not check whether watcher ${watcher.id} delivery ${deliveryId} was already sent; re-sending it.`,
         error,
@@ -15498,22 +16823,51 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
   }
 
+  private isGitHubDeliveryDue(watcher: AppAdvisorWatcher): boolean {
+    const pending = githubRuntimeStateOf(watcher)?.pendingDelivery;
+    return (
+      watcher.status === 'firing' &&
+      pending !== undefined &&
+      !this.githubDeliveriesInFlight.has(watcher.id) &&
+      Math.max(
+        Date.parse(pending.nextAttemptAt),
+        this.githubAdmissionRetryAt.get(watcher.id) ?? 0,
+        this.githubReplayNotBefore,
+      ) <= Date.now()
+    );
+  }
+
   private async resumePendingGitHubDeliveries(): Promise<void> {
-    const watchers = await this.readSharedWatchers();
-    const now = Date.now();
-    const due = watchers.filter((watcher) => {
-      const pending = githubRuntimeStateOf(watcher)?.pendingDelivery;
-      return (
-        watcher.status === 'firing' &&
-        pending !== undefined &&
-        (this.githubAdmissionRetryAt.get(watcher.id) ?? 0) <= now &&
-        Date.parse(pending.nextAttemptAt) <= now
-      );
-    });
-    for (const watcher of due) {
-      await this.deliverPendingGitHubWatcher(watcher.id);
+    const tried = new Set<string>();
+    try {
+      while (this.githubReplayNotBefore <= Date.now()) {
+        const watchers = await this.readSharedWatchers();
+        if (this.githubReplayNotBefore > Date.now()) break;
+        this.githubReplayRefusals = 0;
+        this.githubReplayNotBefore = 0;
+        const next = watchers.find(
+          (watcher) =>
+            !tried.has(watcher.id) && this.isGitHubDeliveryDue(watcher),
+        );
+        if (!next) break;
+        tried.add(next.id);
+        await this.deliverPendingGitHubWatcher(next.id).catch(
+          (error: unknown) =>
+            logMainProcessWarn('GitHub watcher delivery unavailable.', error),
+        );
+      }
+    } catch (error) {
+      this.holdGitHubReplay(error);
     }
     await this.scheduleNextGitHubDeliveryRetry();
+  }
+
+  private holdGitHubReplay(error: unknown): void {
+    if (this.githubReplayRefusals === 0)
+      logMainProcessWarn('GitHub watcher deliveries were not read.', error);
+    this.githubReplayNotBefore =
+      Date.now() + githubResourceBackoffDelayMs(this.githubReplayRefusals);
+    this.githubReplayRefusals += 1;
   }
 
   private async deliverPendingGitHubWatcher(
@@ -15534,7 +16888,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     let deliverAgain = false;
     try {
       const file = await this.readFile();
-      const watcher = file.watchers.find((entry) => entry.id === watcherId);
+      let watcher = file.watchers.find((entry) => entry.id === watcherId);
       const runtimeState = githubRuntimeStateOf(watcher);
       if (
         !watcher ||
@@ -15561,63 +16915,97 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         return;
       }
 
+      const unsaved = this.unsavedGitHubDeliveries.get(watcherId);
+      const attempted =
+        unsaved?.eventId === pending.eventId &&
+        unsaved.nextAttemptAt === pending.nextAttemptAt
+          ? unsaved
+          : undefined;
+      let writeFailure: Error | undefined;
+      let committed = false;
+      let admission: BotEffectAdmission | undefined;
       try {
-        await authorizeWatcherDelivery(watcher);
+        if (!attempted) {
+          const retired = retiredDestinationReason(watcher);
+          if (retired !== null) throw new WatcherChatGoneError(retired);
+          if (needsStandaloneAddress(watcher))
+            watcher = await resolveStandaloneDelivery(watcher);
+          committed =
+            !isChatStateConstructionAdmitted() &&
+            !watcher.destination.delegationId &&
+            (await this.heldReplayWasCommitted(watcher, pending.eventId));
+          if (!committed) admission = await authorizeWatcherDelivery(watcher);
+        }
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        const refused = await this.enqueueMutation(
-          async () => {
-            const currentFile = await this.readFile();
-            const current = currentFile.watchers.find(
-              (entry) => entry.id === watcherId,
-            );
-            const currentState = githubRuntimeStateOf(current);
-            const writes = new WatcherRowWrites();
-            if (
-              current &&
-              currentState?.pendingDelivery?.eventId === pending.eventId
-            ) {
-              if (!(await writes.admit(current))) return true;
-              delete currentState.pendingDelivery;
-              await this.writeFile(currentFile, undefined, undefined, {
-                rows: writes,
-              });
-              return !writes.has(current.id);
-            }
-            return false;
-          },
-          undefined,
-          {
-            name: 'watcher.deliver_pending_git_hub_watcher',
-            scope: watcherOwnerScope(watcher.destination),
-          },
-        );
-        if (refused) {
-          holdAdmissionRetry();
+        if (
+          error instanceof WatcherChatUnlistedError ||
+          (error instanceof Error && heldByChat(error))
+        )
+          writeFailure = error;
+        else if (uncertainDelivery(error))
+          writeFailure = withCause(
+            new WatcherPreparationError('Watcher delivery is unconfirmed.'),
+            error,
+          );
+        else {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          const fails =
+            error instanceof WatcherChatGoneError ||
+            pending.consumeAfterDelivery ||
+            runtimeState.consumeAfterQueuedDeliveries ||
+            runtimeState.kind === 'github_pull_requests';
+          const refused = await this.enqueueMutation(
+            async () => {
+              const currentFile = await this.readFile();
+              const current = currentFile.watchers.find(
+                (entry) => entry.id === watcherId,
+              );
+              const currentState = githubRuntimeStateOf(current);
+              const writes = new WatcherRowWrites();
+              if (
+                current &&
+                currentState?.pendingDelivery?.eventId === pending.eventId
+              ) {
+                if (!(await writes.admitOrSkip(current))) return true;
+                const now = new Date().toISOString();
+                delete currentState.pendingDelivery;
+                current.status = fails ? 'delivery_failed' : 'active';
+                current.updatedAt = now;
+                if (fails) current.firedAt = now;
+                else delete current.firedAt;
+                current.deliveryError = message;
+                await this.writeFile(currentFile, undefined, undefined, {
+                  rows: writes,
+                });
+                this.notifyChange(currentFile.watchers);
+                return !writes.has(current.id);
+              }
+              return false;
+            },
+            undefined,
+            {
+              name: 'watcher.deliver_pending_git_hub_watcher',
+              scope: watcherOwnerScope(watcher.destination),
+            },
+          );
+          if (refused) holdAdmissionRetry();
           return;
         }
-        // A settled pull request is never observed again, so its dropped
-        // event could not be rebuilt: fail the watcher instead of resuming.
-        if (
-          pending.consumeAfterDelivery ||
-          runtimeState.consumeAfterQueuedDeliveries ||
-          runtimeState.kind === 'github_pull_requests'
-        ) {
-          await this.markDeliveryFailed(watcher.id, message);
-        } else {
-          await this.markActiveAfterDelivery(watcher.id, message);
-        }
-        return;
       }
       this.githubAdmissionRetryAt.delete(watcherId);
 
-      let deliveryError: string | undefined;
-      let recipientNotReady = false;
-      let presenterUnavailable = false;
+      let deliveryError = attempted?.deliveryError;
+      let unconfirmed = attempted?.unconfirmed ?? false;
+      let recipientNotReady = attempted?.recipientNotReady ?? false;
+      let waits = attempted?.waits;
+      let presenterUnavailable = attempted?.presenterUnavailable ?? false;
+      let unreachable = attempted?.unreachable ?? false;
       const delegationId = watcher.destination.delegationId;
       try {
-        if (delegationId) {
-          // A delegate recipient receives the batch as a host message.
+        if (writeFailure) throw writeFailure;
+        if (attempted || committed) markDeliveryStarted();
+        else if (delegationId) {
           const message = buildGitHubWatcherFiredMessage(watcher);
           markDeliveryStarted();
           await this.deliverToDelegateRecipient(
@@ -15635,19 +17023,36 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           markDeliveryStarted();
           await this.deliverWatcherMessageToChat(
             watcher,
-            message,
+            { ...message, heldSince: pending.heldSince },
             pending.eventId,
             watcherFired,
+            undefined,
+            admission,
           );
         }
       } catch (error) {
+        unconfirmed = uncertainDelivery(error);
         recipientNotReady = error instanceof WatcherRecipientNotReadyError;
+        waits = heldByChat(error);
         presenterUnavailable =
           error instanceof WatcherPresenterUnavailableError;
+        unreachable = error instanceof WatcherDelegateUnreachableError;
         deliveryError = error instanceof Error ? error.message : String(error);
       }
 
-      await this.enqueueMutation(
+      if (!writeFailure)
+        this.unsavedGitHubDeliveries.set(watcherId, {
+          eventId: pending.eventId,
+          nextAttemptAt: pending.nextAttemptAt,
+          deliveryError,
+          unconfirmed,
+          recipientNotReady,
+          waits,
+          presenterUnavailable,
+          unreachable,
+          refusals: attempted?.refusals ?? 0,
+        });
+      const saved = await this.enqueueMutation(
         async () => {
           const currentFile = await this.readFile();
           const current = currentFile.watchers.find(
@@ -15659,13 +17064,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             !currentState?.pendingDelivery ||
             currentState.pendingDelivery.eventId !== pending.eventId
           ) {
-            return;
+            return true;
           }
           const currentPending = currentState.pendingDelivery;
           const writes = new WatcherRowWrites();
-          if (!(await writes.admit(current))) {
+          if (!(await writes.admitOrSkip(current))) {
             holdAdmissionRetry();
-            return;
+            return false;
           }
           const now = new Date().toISOString();
           if (!deliveryError) {
@@ -15698,9 +17103,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               delete current.firedAt;
             }
           } else if (recipientNotReady) {
-            // A retained delegate that is not loaded keeps its retry budget.
             current.status = 'firing';
             current.updatedAt = now;
+            if (waits) {
+              current.deliveryError = waits.reason;
+              currentPending.heldSince ??= waits.since;
+            }
             currentPending.nextAttemptAt = new Date(
               Date.now() + DELEGATE_RECIPIENT_RETRY_MS,
             ).toISOString();
@@ -15711,15 +17119,19 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
               Date.now() + PRESENTER_UNAVAILABLE_RETRY_MS,
             ).toISOString();
           } else {
-            currentPending.attempts += 1;
+            if (!unreachable) currentPending.attempts += 1;
             current.updatedAt = now;
             if (
-              currentPending.attempts <= GITHUB_DELIVERY_RETRY_DELAYS_MS.length
+              !unreachable &&
+              (unconfirmed ||
+                currentPending.attempts <=
+                  GITHUB_DELIVERY_RETRY_DELAYS_MS.length)
             ) {
               current.status = 'firing';
+              if (writeFailure instanceof WatcherChatUnlistedError)
+                current.deliveryError = deliveryError;
               currentPending.nextAttemptAt = new Date(
-                Date.now() +
-                  GITHUB_DELIVERY_RETRY_DELAYS_MS[currentPending.attempts - 1],
+                Date.now() + watcherDeliveryRetryDelay(currentPending.attempts),
               ).toISOString();
             } else {
               current.status = 'delivery_failed';
@@ -15736,6 +17148,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             holdAdmissionRetry();
           }
           this.notifyChange(currentFile.watchers);
+          return writes.has(current.id);
         },
         undefined,
         {
@@ -15743,6 +17156,17 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           scope: watcherOwnerScope(watcher.destination),
         },
       );
+      if (saved) this.unsavedGitHubDeliveries.delete(watcherId);
+    } catch (error) {
+      deliverAgain = false;
+      const unsaved = this.unsavedGitHubDeliveries.get(watcherId);
+      const refusals = unsaved?.refusals ?? 0;
+      if (unsaved) unsaved.refusals += 1;
+      this.githubAdmissionRetryAt.set(
+        watcherId,
+        Date.now() + githubResourceBackoffDelayMs(refusals),
+      );
+      throw error;
     } finally {
       markDeliveryStarted();
       this.githubDeliveriesInFlight.delete(watcherId);
@@ -15764,32 +17188,74 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     await getGitHubPullRequestObserver().rescan();
   }
 
-  private async scheduleNextGitHubDeliveryRetry(): Promise<void> {
+  private forgetSavedGitHubDeliveries(
+    attempts: readonly [string, UnsavedGitHubDelivery][],
+    retryTimes: readonly [string, number][],
+    watchers: readonly Readonly<ChatWatcherRecord>[],
+  ): void {
+    if (attempts.length === 0 && retryTimes.length === 0) return;
+    const deliveringIds = new Set(
+      watchers.filter(isDeliveringGitHubWatcher).map((watcher) => watcher.id),
+    );
+    const isDone = (watcherId: string): boolean =>
+      !deliveringIds.has(watcherId) &&
+      !this.githubDeliveriesInFlight.has(watcherId);
+    for (const [watcherId, attempt] of attempts)
+      if (
+        isDone(watcherId) &&
+        this.unsavedGitHubDeliveries.get(watcherId) === attempt
+      )
+        this.unsavedGitHubDeliveries.delete(watcherId);
+    for (const [watcherId, retryAt] of retryTimes)
+      if (
+        isDone(watcherId) &&
+        this.githubAdmissionRetryAt.get(watcherId) === retryAt
+      )
+        this.githubAdmissionRetryAt.delete(watcherId);
+  }
+
+  private async scheduleNextGitHubDeliveryRetry(
+    stored?: readonly AppAdvisorWatcher[],
+  ): Promise<void> {
     if (this.githubDeliveryTimer) {
       clearTimeout(this.githubDeliveryTimer);
       this.githubDeliveryTimer = null;
     }
     if (!this.configured) return;
-    const watchers = await this.readSharedWatchers();
-    const nextAttemptAt = Math.min(
-      ...watchers
-        .flatMap((watcher) => {
-          const runtimeState = githubRuntimeStateOf(watcher);
-          if (
-            watcher.status !== 'firing' ||
-            this.githubDeliveriesInFlight.has(watcher.id) ||
-            !runtimeState?.pendingDelivery
-          ) {
-            return [];
-          }
-          const dueAt = Date.parse(runtimeState.pendingDelivery.nextAttemptAt);
-          return [
-            Math.max(dueAt, this.githubAdmissionRetryAt.get(watcher.id) ?? 0),
-          ];
-        })
-        .filter(Number.isFinite),
-    );
-    if (!Number.isFinite(nextAttemptAt)) return;
+    const generation = ++this.githubScheduleGeneration;
+    let nextAttemptAt = 0;
+    const attempts = Array.from(this.unsavedGitHubDeliveries);
+    const retryTimes = Array.from(this.githubAdmissionRetryAt);
+    try {
+      const watchers = stored ?? (await this.readSharedWatchers());
+      if (!stored)
+        this.forgetSavedGitHubDeliveries(attempts, retryTimes, watchers);
+      nextAttemptAt = Math.min(
+        ...watchers
+          .flatMap((watcher) => {
+            const runtimeState = githubRuntimeStateOf(watcher);
+            if (
+              watcher.status !== 'firing' ||
+              this.githubDeliveriesInFlight.has(watcher.id) ||
+              !runtimeState?.pendingDelivery
+            ) {
+              return [];
+            }
+            const dueAt = Date.parse(
+              runtimeState.pendingDelivery.nextAttemptAt,
+            );
+            return [
+              Math.max(dueAt, this.githubAdmissionRetryAt.get(watcher.id) ?? 0),
+            ];
+          })
+          .filter(Number.isFinite),
+      );
+    } catch (error) {
+      if (this.githubReplayNotBefore <= Date.now())
+        this.holdGitHubReplay(error);
+    }
+    if (generation !== this.githubScheduleGeneration) return;
+    if (!this.configured || !Number.isFinite(nextAttemptAt)) return;
     this.githubDeliveryTimer = setTimeout(
       () => {
         this.githubDeliveryTimer = null;
@@ -15797,7 +17263,10 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           logMainProcessWarn('GitHub watcher replay unavailable.', error),
         );
       },
-      Math.max(0, nextAttemptAt - Date.now()),
+      Math.max(
+        0,
+        Math.max(nextAttemptAt, this.githubReplayNotBefore) - Date.now(),
+      ),
     );
     this.githubDeliveryTimer.unref?.();
   }
@@ -15805,6 +17274,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private async deliverDeletedWatcherNotification(
     watcher: AppAdvisorWatcher,
   ): Promise<void> {
+    if (needsStandaloneAddress(watcher))
+      watcher = await resolveStandaloneDelivery(watcher);
     const effectTarget = resolveBotEffectTarget(watcher.destination);
     if (effectTarget.kind === 'unresolved')
       throw new BotWatcherTargetUnavailableError();
@@ -15816,7 +17287,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       access?.botAdmission,
       await authorizeWatcherDelivery(watcher),
     );
-    // Access can be revoked while root authorization runs.
     if (isChatWatcher(watcher) && !(await this.chatRowAccess(watcher)).allowed)
       return;
     const message = buildDeletedMessage(watcher);
@@ -15827,16 +17297,51 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         randomUUID(),
         undefined,
         WATCHER_DELIVERY_ACK_TIMEOUT_MS,
-        undefined,
         admission,
       ),
     );
   }
 
-  /** Generated system notice, with the same steering and terminal bridge as watchers. */
   async deliverSystemMessage(
     destination: AppAdvisorWatcherDestination,
     text: string,
+  ): Promise<void> {
+    const ids = { watcher: randomUUID(), delivery: randomUUID() };
+    try {
+      await this.sendSystemMessage(destination, text, ids);
+    } catch (error) {
+      if (!heldByChat(error)) throw error;
+      void this.sendSystemMessageOnceTaken(destination, text, ids);
+    }
+  }
+
+  private async sendSystemMessageOnceTaken(
+    destination: AppAdvisorWatcherDestination,
+    text: string,
+    ids: { readonly watcher: string; readonly delivery: string },
+  ): Promise<void> {
+    const generation = this.configurationGeneration;
+    for (;;) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 5000).unref?.();
+      });
+      if (!this.configured || generation !== this.configurationGeneration)
+        return;
+      try {
+        await this.sendSystemMessage(destination, text, ids);
+        return;
+      } catch (error) {
+        if (heldByChat(error)) continue;
+        logMainProcessWarn('A system message was not delivered.', error);
+        return;
+      }
+    }
+  }
+
+  private async sendSystemMessage(
+    destination: AppAdvisorWatcherDestination,
+    text: string,
+    ids: { readonly watcher: string; readonly delivery: string },
   ): Promise<void> {
     const effectTarget = resolveBotEffectTarget(destination);
     if (effectTarget.kind === 'unresolved')
@@ -15847,36 +17352,36 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     );
     await runResolvedBotEffect(effectTarget, admission, () =>
       this.deliverWatcherMessageToChat(
-        { id: randomUUID(), destination },
+        { id: ids.watcher, destination },
         {
           text,
           hiddenContextText:
             'System-origin work entry auto-delete notification. This is not a user request.',
         },
-        randomUUID(),
+        ids.delivery,
         { kind: 'work-entry-auto-delete' },
         WATCHER_DELIVERY_ACK_TIMEOUT_MS,
-        undefined,
         admission,
       ),
     );
   }
 
   private async deliverWatcherMessageToChat(
-    watcher: Pick<AppAdvisorWatcher, 'id' | 'destination' | 'botModeOrigins'>,
-    message: { text: string; hiddenContextText: string },
+    watcher: Pick<
+      AppAdvisorWatcher,
+      'id' | 'destination' | 'botModeOrigins' | 'botModeOriginsRequired'
+    >,
+    message: { text: string; hiddenContextText: string; heldSince?: string },
     deliveryId: string,
     watcherFired?: { kind: string },
     timeoutMs = WATCHER_DELIVERY_COMPLETION_ACK_TIMEOUT_MS,
-    sendTerminalPresenterWithRetry?: (
-      command: ChatWindowCommand,
-    ) => Promise<boolean>,
     carriedAdmission?: BotEffectAdmission,
   ): Promise<WatcherChatDeliveryOutcome> {
     const surfaces = this.surfaces;
     if (!surfaces) {
       throw new Error('App Advisor watcher service is not configured.');
     }
+    if (watcherLostItsBots(watcher)) throw new WatcherBotsUnreadError();
 
     let deadlineExpired = false;
     const delivery = (async (): Promise<WatcherChatDeliveryOutcome> => {
@@ -15894,6 +17399,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       if (isBotProjectId(watcher.destination.projectId)) {
         const resolvedWorktreeId = await resolveBotDestinationWorktreeId(
           watcher.destination,
+        ).catch((error: unknown) =>
+          holdUnreadChat(
+            watcher.destination,
+            { deliveryId, heldSince: message.heldSince },
+            error,
+          ),
         );
         worktreeId = await runResolvedBotEffect(effectTarget, admission, () => {
           if (!resolvedWorktreeId) throw new BotWatcherTargetUnavailableError();
@@ -15914,6 +17425,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           deliveryId,
           text: message.text,
           hiddenContextText: message.hiddenContextText,
+          ...(message.heldSince === undefined
+            ? {}
+            : { heldSince: message.heldSince }),
           ...(watcherFired ? { watcherFired } : {}),
           ...(watcher.botModeOrigins !== undefined
             ? { botModeOrigins: watcher.botModeOrigins }
@@ -15948,9 +17462,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         deliveryId,
         timeoutMs,
       );
-      const sent = await (sendTerminalPresenterWithRetry
-        ? sendTerminalPresenterWithRetry(command)
-        : this.sendChatWindowCommandWithRetry(command));
+      const sent = await this.sendChatWindowCommandWithRetry(command);
       if (!sent) {
         this.cancelPendingDelivery(watcher.id);
         throw new WatcherPresenterUnavailableError(
@@ -15959,6 +17471,8 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       }
       const ack = await ackPromise;
       if (!ack.ok) {
+        if (ack.queueOutcome === 'unknown')
+          throw new WatcherPreparationError(ack.error);
         throw new Error(ack.error ?? 'Watcher message delivery failed.');
       }
       return 'submitted';
@@ -15996,11 +17510,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
 
   private async sendChatWindowCommandWithRetry(
     command: ChatWindowCommand,
-    beforeSend?: () => Promise<boolean>,
   ): Promise<boolean> {
     if (!this.surfaces) return false;
     for (let attempt = 0; ; attempt += 1) {
-      if (beforeSend && !(await beforeSend())) return false;
       if (this.surfaces.sendChatWindowCommand(command)) {
         return true;
       }
@@ -16012,11 +17524,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     }
   }
 
-  /**
-   * Deliver an ordinary watcher's message through its managed delegate's host
-   * message path: steer the active run or start a follow-up, idempotently per
-   * delivery id.
-   */
   private async deliverToDelegateRecipient(
     watcher: AppAdvisorWatcher,
     delegationId: string,
@@ -16025,12 +17532,9 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     beforeDelivery?: () => Promise<boolean>,
     botAdmission?: BotEffectAdmission,
   ): Promise<boolean> {
-    // Defer this import to break the delegation service's watcher cycle.
     const { deliverManagedDelegationWatcherToChild } =
       await import('../agents/delegation/service');
     if (beforeDelivery && !(await beforeDelivery())) return false;
-    // A Bot fact (deletion, Primary chat, access, account) may change after
-    // authorization. A failed refresh is a refusal the caller retries.
     if (botAdmission) {
       try {
         await botAdmission.refresh();
@@ -16038,9 +17542,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         throw new ChildMessageAdmissionRefusedError();
       }
     }
-    // The delegate inbox may wait behind earlier messages. Refuse admission
-    // if access, account or owner context or a Bot fact changed since this
-    // decision.
     const authority = watcherDeliveryAuthorityGeneration();
     const destination = currentDestination(watcher.destination);
     try {
@@ -16061,27 +17562,51 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       );
       return true;
     } catch (error) {
-      // Each caller retries its own refused row or notice.
       if (error instanceof ChildMessageAdmissionRefusedError) throw error;
-      throw await this.classifyDelegateDeliveryFailure(watcher, error);
+      const failure = await this.classifyDelegateDeliveryFailure(
+        watcher,
+        error,
+      );
+      if (
+        (failure instanceof WatcherDelegateParentGoneError ||
+          failure instanceof WatcherDelegateUnreachableError) &&
+        (await this.delegateTookDelivery(watcher, delegationId, deliveryId))
+      )
+        return true;
+      throw failure;
     }
   }
 
-  /**
-   * A retained delegate that is not loaded stays retryable only while its
-   * root chat and worktree exist. Once the root chat is archived or removed,
-   * the recipient can never load again, so the delivery fails instead of
-   * retrying forever.
-   */
+  private async delegateTookDelivery(
+    watcher: AppAdvisorWatcher,
+    delegationId: string,
+    deliveryId: string,
+  ): Promise<boolean> {
+    try {
+      const { projectId, worktreeId } = currentDestination(watcher.destination);
+      const record = await new FileDelegationStorage(
+        join(getWorktreeDataDir(projectId, worktreeId), 'delegation', 'runs'),
+      ).loadOne(delegationId);
+      return (record ? controlsForReplay(record) : []).some(
+        ({ operationId, status }) =>
+          operationId === deliveryId && status === 'completed',
+      );
+    } catch {
+      return false;
+    }
+  }
+
   private async classifyDelegateDeliveryFailure(
     watcher: AppAdvisorWatcher,
     error: unknown,
   ): Promise<Error> {
     if (!(error instanceof WatcherRecipientNotReadyError))
       return error instanceof Error ? error : new Error(String(error));
-    return (await this.delegateRecipientCanLoad(watcher))
+    if (!(await this.delegateRecipientCanLoad(watcher)))
+      return new WatcherDelegateParentGoneError();
+    return electronMainOwnsDelegationRecords(STORAGE_OWNERSHIP)
       ? error
-      : new Error(DELEGATE_RECIPIENT_GONE_ERROR);
+      : new WatcherDelegateUnreachableError();
   }
 
   private async delegateRecipientCanLoad(
@@ -16090,8 +17615,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     const { projectId, worktreeId, chatId } = currentDestination(
       watcher.destination,
     );
-    // Scope removal decides: a commit removes the watcher, and a failed
-    // removal lets delivery resume.
     if (
       this.blockedLocalWorkspaces.has(projectId) ||
       this.blockedLocalScopes.has(localScopeKey(projectId, worktreeId))
@@ -16100,49 +17623,75 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     try {
       if (!(await localWatcherScopeExists({ projectId, worktreeId })))
         return false;
-      const tabs = await readChatTabsForSavedReference(projectId, worktreeId);
-      return tabs.tabs.some((tab) => tab.id === chatId && tab.kind !== 'file');
+      const { live } = await readSessionChatIds(
+        projectId,
+        currentWorktreeIdForSavedReference(projectId, worktreeId),
+      );
+      return live.some((tab) => tab.id === chatId && tab.kind !== 'file');
     } catch {
-      // An unreadable scope is not evidence that the recipient is gone.
       return true;
     }
   }
 
-  private scheduleDelegateDeliveryRetry(watcherId: string): void {
-    if (!this.configured || this.delegateDeliveryRetryTimers.has(watcherId))
+  private retryUnconfirmedDelivery(id: string, deliveryId: string): void {
+    const failures = (this.preparationFailures.get(id) ?? 0) + 1;
+    this.preparationFailures.set(id, failures);
+    this.schedulePendingDeliveryRetry(
+      id,
+      deliveryId,
+      watcherDeliveryRetryDelay(failures),
+    );
+  }
+
+  private schedulePendingDeliveryRetry(
+    watcherId: string,
+    deliveryId: string,
+    delay = DELEGATE_RECIPIENT_RETRY_MS,
+  ): void {
+    if (!this.configured || this.pendingDeliveryRetryTimers.has(watcherId))
       return;
     const generation = this.configurationGeneration;
     const timer = setTimeout(() => {
-      this.delegateDeliveryRetryTimers.delete(watcherId);
+      this.pendingDeliveryRetryTimers.delete(watcherId);
       if (!this.configured || generation !== this.configurationGeneration)
         return;
-      void this.retryDelegateDelivery(watcherId).catch((error: unknown) => {
-        logMainProcessError(
-          `Failed to retry watcher ${watcherId} delegate delivery:`,
-          error,
-        );
-      });
-    }, DELEGATE_RECIPIENT_RETRY_MS);
+      void this.retryPendingDelivery(watcherId, deliveryId).catch(
+        (error: unknown) => {
+          if (this.configured && generation === this.configurationGeneration)
+            this.retryUnconfirmedDelivery(watcherId, deliveryId);
+          logMainProcessError(
+            `Failed to retry watcher ${watcherId} pending delivery:`,
+            error,
+          );
+        },
+      );
+    }, delay);
     timer.unref?.();
-    this.delegateDeliveryRetryTimers.set(watcherId, timer);
+    this.pendingDeliveryRetryTimers.set(watcherId, timer);
   }
 
-  private clearDelegateDeliveryRetry(watcherId: string): void {
-    const timer = this.delegateDeliveryRetryTimers.get(watcherId);
+  private clearPendingDeliveryRetry(watcherId: string): void {
+    this.preparationFailures.delete(watcherId);
+    const timer = this.pendingDeliveryRetryTimers.get(watcherId);
     if (!timer) return;
     clearTimeout(timer);
-    this.delegateDeliveryRetryTimers.delete(watcherId);
+    this.pendingDeliveryRetryTimers.delete(watcherId);
   }
 
-  private async retryDelegateDelivery(watcherId: string): Promise<void> {
+  private async retryPendingDelivery(
+    watcherId: string,
+    deliveryId: string,
+  ): Promise<void> {
+    const generation = this.configurationGeneration;
     const watcher = (await this.readSharedWatchers()).find(
       (entry) => entry.id === watcherId,
     );
     if (
       !watcher ||
+      !this.configured ||
+      generation !== this.configurationGeneration ||
       watcher.status !== 'firing' ||
-      !watcher.pendingLocalDelivery ||
-      !watcher.destination.delegationId
+      watcher.pendingLocalDelivery?.deliveryId !== deliveryId
     )
       return;
     const { projectId, worktreeId } = watcher.destination;
@@ -16150,17 +17699,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       this.blockedLocalWorkspaces.has(projectId) ||
       this.blockedLocalScopes.has(localScopeKey(projectId, worktreeId))
     ) {
-      this.scheduleDelegateDeliveryRetry(watcherId);
+      this.schedulePendingDeliveryRetry(watcherId, deliveryId);
       return;
     }
     await this.deliverWatcher(watcher);
   }
 
-  /**
-   * The deletion already committed, so it is not rolled back. A delegate that
-   * is not loaded yet is retried with the same delivery id while the app runs
-   * and its root chat can still load it.
-   */
   private notifyDelegateOfDeletion(
     watcher: AppAdvisorWatcher,
     delegationId: string,
@@ -16195,18 +17739,17 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     delegationId: string,
     deliveryId: string,
   ): void {
-    // Keyed apart from the watcher's own delivery retry, which deletion clears.
     const key = `deleted:${deliveryId}`;
-    if (!this.configured || this.delegateDeliveryRetryTimers.has(key)) return;
+    if (!this.configured || this.pendingDeliveryRetryTimers.has(key)) return;
     const generation = this.configurationGeneration;
     const timer = setTimeout(() => {
-      this.delegateDeliveryRetryTimers.delete(key);
+      this.pendingDeliveryRetryTimers.delete(key);
       if (!this.configured || generation !== this.configurationGeneration)
         return;
       this.notifyDelegateOfDeletion(watcher, delegationId, deliveryId);
     }, DELEGATE_RECIPIENT_RETRY_MS);
     timer.unref?.();
-    this.delegateDeliveryRetryTimers.set(key, timer);
+    this.pendingDeliveryRetryTimers.set(key, timer);
   }
 
   private async markDelivered(id: string): Promise<void> {
@@ -16216,8 +17759,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         const watcher = file.watchers.find((entry) => entry.id === id);
         const writes = new WatcherRowWrites();
         if (!watcher) return;
-        // CAN-9532: a refused custom Bot row is still written; it was sent,
-        // so it ends as fired (WatcherRowWrites.endRefusedCustomBotRows).
         writes.noteSent(watcher.id);
         if (!(await writes.admit(watcher)) && !isCustomBotRow(watcher)) return;
         wait.attributeOwner(watcherOwnerScope(watcher.destination));
@@ -16238,23 +17779,22 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         scope: this.storedWatcherOwner((watcher) => watcher.id === id),
       },
     );
+    this.clearPendingDeliveryRetry(id);
   }
 
   private async markActiveAfterDelivery(
     id: string,
     deliveryError?: string,
   ): Promise<void> {
-    await this.enqueueMutation(
+    const stillPending = await this.enqueueMutation(
       async (wait) => {
         const file = await this.readFile();
         const watcher = file.watchers.find((entry) => entry.id === id);
         const writes = new WatcherRowWrites();
-        if (!watcher) return;
-        // CAN-9532: a refused custom Bot row is still written, which ends
-        // it (WatcherRowWrites.endRefusedCustomBotRows); without an error
-        // its delivery was sent.
+        if (!watcher) return false;
         if (!deliveryError) writes.noteSent(watcher.id);
-        if (!(await writes.admit(watcher)) && !isCustomBotRow(watcher)) return;
+        if (!(await writes.admit(watcher)) && !isCustomBotRow(watcher))
+          return true;
         wait.attributeOwner(watcherOwnerScope(watcher.destination));
         const now = new Date().toISOString();
         const pending = watcher.pendingLocalDelivery;
@@ -16278,6 +17818,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         }
         await this.writeFile(file, undefined, undefined, { rows: writes });
         this.notifyChange(file.watchers);
+        return writes.deferred.has(id);
       },
       undefined,
       {
@@ -16285,6 +17826,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         scope: this.storedWatcherOwner((watcher) => watcher.id === id),
       },
     );
+    if (!stillPending) this.clearPendingDeliveryRetry(id);
   }
 
   private waitForWatcherDelivery(
@@ -16337,34 +17879,41 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     id: string,
     deliveryError: string,
     refused = false,
+    expected?: AutomationRunCorrelation,
   ): Promise<void> {
-    await this.enqueueMutation(
+    const stillPending = await this.enqueueMutation(
       async (wait) => {
         const file = await this.readFile();
         const watcher = file.watchers.find((entry) => entry.id === id);
         const writes = new WatcherRowWrites();
         if (!watcher) {
           this.refusedCustomBotDeliveries.delete(id);
-          return;
+          return false;
         }
-        // CAN-9532: a refused custom Bot row is still written, which ends
-        // it (WatcherRowWrites.endRefusedCustomBotRows); so is one whose
-        // delivery was refused while its admission holds.
-        if (!(await writes.admit(watcher)) && !isCustomBotRow(watcher)) return;
+        if (
+          expected &&
+          (watcher.status !== 'active' ||
+            watcher.runtimeState?.kind !== 'automation_run' ||
+            watcher.runtimeState.pendingCorrelation.runId !== expected.runId ||
+            watcher.runtimeState.pendingCorrelation.recordedAt !==
+              expected.recordedAt)
+        )
+          return false;
+        if (!(await writes.admit(watcher)) && !isCustomBotRow(watcher))
+          return true;
         if (refused && isCustomBotRow(watcher))
           writes.refuseDelivery(watcher.id, deliveryError);
         wait.attributeOwner(watcherOwnerScope(watcher.destination));
         const now = new Date().toISOString();
-        // delivery_failed is terminal: nothing may replay its delivery later.
         delete watcher.pendingLocalDelivery;
         watcher.status = 'delivery_failed';
         watcher.updatedAt = now;
         watcher.firedAt = now;
         watcher.deliveryError = deliveryError;
         await this.writeFile(file, undefined, undefined, { rows: writes });
-        // CAN-9632: the row is stored ended, so its refusal need not stay.
         this.refusedCustomBotDeliveries.delete(id);
         this.notifyChange(file.watchers);
+        return writes.deferred.has(id);
       },
       undefined,
       {
@@ -16372,15 +17921,12 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
         scope: this.storedWatcherOwner((watcher) => watcher.id === id),
       },
     );
+    if (!stillPending) this.clearPendingDeliveryRetry(id);
   }
 
   private notifyChange(watchers: AppAdvisorWatcher[]): void {
-    // Read-only summary publication must not materialize copy-on-write clones
-    // for untouched rows in a mutation's view. The deferred publish reads these
-    // plain rows, so a step calls this after its last change.
+    this.daemonChatSource?.armedChanged();
     const rows = watchers.map(peekCowWatcher);
-    // A cloud run watcher back to active after a held delivery needs the
-    // observer looking again (CAN-6391); the rescan arms it only then.
     if (
       rows.some(
         (watcher) =>
@@ -16453,14 +17999,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
   private normalizePersistedWatcher(
     watcher: AppAdvisorWatcher,
   ): AppAdvisorWatcher {
-    // Recovery remains the existing lifecycle transition, not migration: a
-    // stale firing row with no outbox must still become delivery_failed.
-    // Older builds kept the pending delivery of a failed consuming delivery.
-    // A terminal watcher has nothing left to deliver. Load-time normalization
-    // drops it too; this covers a row that completed since it was loaded.
     if (
-      COMPLETED_STATUSES.has(watcher.status) &&
-      watcher.pendingLocalDelivery !== undefined
+      watcher.pendingLocalDelivery !== undefined &&
+      (COMPLETED_STATUSES.has(watcher.status) ||
+        (watcher.runtimeState?.kind === 'local_watcher' &&
+          (watcher.target.kind !== 'command_watch' ||
+            watcher.runtimeState.cancellationPending !== undefined ||
+            watcher.runtimeState.pendingDelivery !== undefined)))
     ) {
       const normalized: AppAdvisorWatcher = { ...watcher };
       delete normalized.pendingLocalDelivery;
@@ -16474,10 +18019,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       return watcher;
     }
 
-    // Main-owned delivery promises have a 30-minute completion bound and do
-    // not use the terminal-presenter acknowledgement record below. A stale
-    // persisted updatedAt must not make an active generation look interrupted
-    // while that promise is still pending (notably for managed ROOT fires).
     if (
       this.localDeliveriesInFlight.has(
         `${this.configurationGeneration}:${watcher.id}`,
@@ -16515,14 +18056,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     };
   }
 
-  /**
-   * The store as last read or written. Watcher reads run several times per
-   * poll, chat completion, and renderer refresh, so the parsed rows are kept
-   * and reread only when the file's signature changes (another writer, or a
-   * test seeding the file). Reads never share mutable
-   * rows with a mutation: mutations receive copy-on-write views from
-   * {@link readFile}.
-   */
   private applyLegacyRead(
     legacy: { revision: string | null; raw: string | null } | undefined,
   ): WatchersFileSnapshot | null {
@@ -16584,14 +18117,16 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     };
   }
 
-  /**
-   * A copy-on-write view of the store that a mutation may edit and write back.
-   * Its rows are views until the mutation queue releases them; a read outside
-   * the queue must not send one across IPC or structured clone (use
-   * {@link readSharedWatchers} for read-only scans).
-   */
   private readFile(): Promise<AppAdvisorWatchersFile> {
     return withinChatWaitPhase('storage_read', () => this.readStoreCopy());
+  }
+
+  private async readFileForObserver(): Promise<AppAdvisorWatchersFile> {
+    try {
+      return await this.readFile();
+    } catch (error) {
+      throw new GitHubWatcherStoreUnreadableError(error);
+    }
   }
 
   private async readStoreCopy(): Promise<AppAdvisorWatchersFile> {
@@ -16612,12 +18147,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     };
   }
 
-  /**
-   * The cached snapshot rows themselves, shared by every reader and never
-   * copied. Callers may only read them: a write would change the cache for
-   * every later read without reaching disk. Edit through {@link readFile}
-   * inside a mutation instead.
-   */
   private async readSharedWatchers(): Promise<Readonly<ChatWatcherRecord>[]> {
     const { snapshot, sidecar } = await this.loadStorePair();
     return retainRecentCompletedWatchers([
@@ -16649,14 +18178,36 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           );
           if (effect && 'rows' in effect) {
             effect.rows.finish();
-            // CAN-9632: an ended wakeup or command runs nothing further. Not
-            // awaited: the ending write may be the scheduler task's own.
+            let retryGitHub = false;
+            for (const id of effect.rows.deferred) {
+              const row = file.watchers.find((entry) => entry.id === id);
+              if (row?.pendingLocalDelivery)
+                this.retryUnconfirmedDelivery(
+                  id,
+                  row.pendingLocalDelivery.deliveryId,
+                );
+              else if (githubRuntimeStateOf(row)?.pendingDelivery) {
+                this.githubAdmissionRetryAt.set(
+                  id,
+                  Date.now() + GITHUB_DELIVERY_RETRY_DELAYS_MS[0],
+                );
+                retryGitHub = true;
+              } else if (row?.runtimeState?.kind === 'automation_run')
+                this.retryAutomationCorrelation(
+                  id,
+                  this.configurationGeneration,
+                );
+            }
+            if (retryGitHub)
+              await this.scheduleNextGitHubDeliveryRetry(file.watchers);
             for (const id of effect.rows.ended)
               void this.localScheduler.cancel(id).catch(() => undefined);
           }
           return;
         } catch (error) {
           if (!(error instanceof WatcherRowPublishRefused)) throw error;
+          if (effect && 'rows' in effect && effect.rows.allOrNothing)
+            throw new BotWatcherTargetUnavailableError();
         }
       }
     });
@@ -16735,7 +18286,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       await rowWrites.endRefusedCustomBotRows(file, previousRows);
       const retainedIds = new Set(file.watchers.map(({ id }) => id));
       file.watchers = file.watchers.flatMap((row) => {
-        if (rowWrites.includes(row.id)) return [row];
+        if (
+          rowWrites.includes(row.id) &&
+          (!rowWrites.deferred.has(row.id) ||
+            row.pendingLocalDelivery ||
+            row.runtimeState?.kind === 'automation_run' ||
+            githubRuntimeStateOf(row)?.pendingDelivery)
+        )
+          return [row];
         const previous = previousRows.get(row.id);
         return previous ? [wrapCowWatcher(previous)] : [];
       });
@@ -16761,10 +18319,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       if (!rowWrites.size) return;
     }
     file.watchers = retainRecentCompletedWatchers(file.watchers);
-    // Serialize plain rows without exposing them back to callers: the file
-    // retains its private views for any later mutations in the same step.
-    // These are shared snapshot rows or this step's private copies; the cache
-    // is refilled only from disk, never from them.
     const persistedWatchers = file.watchers.map(peekCowWatcher);
     const oldLegacyIds = new Set(previousLegacy.map((row) => row.id));
     const oldCanonicalIds = new Set(
@@ -16778,7 +18332,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       rowWrites && !rowWrites.includes(row.id)
         ? oldCanonicalIds.has(row.id)
         : isCanonicalChatWatcherTrigger(row.trigger);
-    // A pending row is inert in either file, so it needs no batch witness.
     const newLegacy = persistedWatchers.filter(
       (row) => inLegacy(row) && !oldLegacyIds.has(row.id) && !isPending(row),
     );
@@ -16786,8 +18339,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       (row) =>
         inCanonical(row) && !oldCanonicalIds.has(row.id) && !isPending(row),
     );
-    // Only mixed setup additions need a two-store witness. Existing rows keep
-    // their IDs and facts, and single-store batches commit with one rename.
     const batchId =
       newLegacy.length && newCanonical.length ? randomUUID() : undefined;
     const newLegacyIds = new Set(newLegacy.map((row) => row.id));
@@ -16821,7 +18372,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           : [],
       ),
     );
-    // Watcher history can outlive a released receipt; never resurrect consumed IDs.
     const previousDeliveryIds = new Set(
       [
         ...previousLegacy,
@@ -17005,6 +18555,13 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
           !('rows' in effect) &&
           effect.admission !== undefined),
     );
+    const stored: WatcherStoreRows = {
+      canonical: storeRead.canonical?.rows,
+      legacy:
+        snapshot && this.savedLegacyRevision === snapshot.signature
+          ? snapshot.storedRows
+          : undefined,
+    };
     checkRegistrationSignal(signal);
     let commitResult: Awaited<ReturnType<typeof commitWatcherStore>>;
     let lastAdmissionRefusal: Error | undefined;
@@ -17033,13 +18590,14 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             {
               expectedCanonicalRevision,
               expectedLegacyRevision,
-              canonicalRows: toStoreJsonRows(
+              canonicalRows: keepStoredRows(
                 rollbackRows?.canonical ?? sidecarRows,
+                stored.canonical,
               ),
               legacy: {
                 version: 1,
                 updatedAt: updatedFile.updatedAt,
-                watchers: toStoreJsonRows(legacyWatchers),
+                watchers: keepStoredRows(legacyWatchers, stored.legacy),
               },
               ...(promotedCanonicalRows
                 ? {
@@ -17054,6 +18612,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
             },
             beforePublish,
             signal,
+            stored,
           );
         } finally {
           verifier?.dispose();
@@ -17090,8 +18649,7 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
     if (!rollbackRows)
       for (const deliveryId of Array.from(releaseIds))
         this.unsubmittedChatDeliveries.delete(deliveryId);
-    // Parse what the daemon committed, so the snapshot holds exactly what a
-    // read of the store would produce without a follow-up RPC.
+    this.savedLegacyRevision = commitResult.legacyRevision;
     this.snapshot =
       commitResult.legacyRevision !== null && commitResult.legacyRaw !== null
         ? parseWatchersSnapshot(
@@ -17120,7 +18678,6 @@ class AppAdvisorWatcherService implements InlineChatWatcherReservationPort {
       });
   }
 
-  /** One queued step of an operation that `wait` already names and scopes. */
   private enqueueMutationStep<T>(
     fn: (wait: ChatWaitOperation) => Promise<T>,
     wait: ChatWaitOperation,

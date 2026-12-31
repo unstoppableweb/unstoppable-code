@@ -166,11 +166,8 @@ function fixture(
   };
 }
 
-/** Exercise real disclosure, validation, focus, confirmation and async states without IPC. */
 export function McpRemovalSpecimen(): JSX.Element {
   const [scenario, setScenario] = useState<Scenario>(scenarios[0]);
-  // Repair accepts requests only with a port, so the unavailable fixture
-  // opens with one and loses it once the panel lists servers.
   const [repairOff, setRepairOff] = useState(false);
   const client = useMemo(
     () =>
@@ -179,14 +176,12 @@ export function McpRemovalSpecimen(): JSX.Element {
       }),
     [scenario, repairOff],
   );
-  // Repair shows only when a failed delete asks for it, so each fixture asks.
   const [requests, setRequests] = useState(0);
   const [accepted, setAccepted] = useState(true);
   const request = (): void => {
     setRepairOff(false);
     setRequests((count) => count + 1);
   };
-  // Runs after the panel's listener takes the port this render gave it.
   useEffect(() => {
     setAccepted(requestMcpRemovalRepair(fixtureServerId(scenario)));
   }, [scenario, requests]);

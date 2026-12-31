@@ -14,17 +14,11 @@ import { MoreHorizontalIcon } from '@canopy/ui-shared/icons/AppIcons';
 export interface WorkflowsSearchFieldProps {
   readonly value: string;
   readonly onChange: (value: string) => void;
-  /** `Search workflows`; also the field's accessible name. */
   readonly placeholder: string;
   readonly testId: string;
-  /** Result count while there is a query: `2 of 6`. */
   readonly count?: ReactNode;
 }
 
-/**
- * The search of the Runs and Library rows: the page search field, filling
- * the row ahead of the filters and sort.
- */
 export function WorkflowsSearchField({
   value,
   onChange,
@@ -49,28 +43,21 @@ export function WorkflowsSearchField({
 export interface WorkflowsRowMenuItem {
   readonly id: string;
   readonly label: string;
-  /**
-   * Leading icon. Consecutive rows in one group that pass the same icon
-   * element (Share… and Copy share link) show it once, on the first row.
-   */
   readonly icon: ReactNode;
-  /** Rows sharing a group sit together; a hairline divides the groups. */
   readonly group?: string;
-  /** Destructive rows (red) close the menu in their own last group. */
   readonly destructive?: boolean;
-  /** A plain row that removes the item from view, grouped with removals. */
   readonly removal?: boolean;
+  readonly disabled?: boolean;
+  readonly disabledReason?: string;
   readonly onSelect: () => void;
 }
 
 export interface WorkflowsRowMenuProps {
-  /** Accessible name of the trigger: `More actions for Standup notes`. */
   readonly label: string;
   readonly items: readonly WorkflowsRowMenuItem[];
   readonly testId: string;
 }
 
-/** The rows in menu order: removal rows last, a divider between groups. */
 export function workflowsRowMenuActionItems(
   items: readonly WorkflowsRowMenuItem[],
   testId: string,
@@ -81,7 +68,6 @@ export function workflowsRowMenuActionItems(
     ...items.filter((item) => !isRemoval(item)),
     ...items.filter(isRemoval),
   ];
-  // Removal rows form their own group, apart from any named group.
   const groupOf = (item: WorkflowsRowMenuItem): string | null =>
     isRemoval(item) ? null : (item.group ?? '');
   return ordered.map((item, index) => {
@@ -94,17 +80,14 @@ export function workflowsRowMenuActionItems(
       separatorBefore:
         previous !== undefined && groupOf(previous) !== groupOf(item),
       testId: `${testId}-item-${item.id}`,
+      ...(item.disabled === true
+        ? { disabled: true, tooltip: item.disabledReason }
+        : {}),
       onSelect: item.onSelect,
     };
   });
 }
 
-/**
- * A row's More menu, on the shared action-menu recipe: a leading icon on
- * every row, groups split by hairlines, and removal rows in their own last
- * group. Renders nothing when no item applies, so a row never shows an empty
- * menu.
- */
 export function WorkflowsRowMenu({
   label,
   items,
@@ -136,7 +119,6 @@ export function WorkflowsRowMenu({
             items={workflowsRowMenuActionItems(items, testId)}
             onSelect={(item): void => {
               setOpen(false);
-              // Hand focus back to the trigger, as a Menu pick does.
               anchorRef.current
                 ?.querySelector<HTMLElement>('button')
                 ?.focus({ preventScroll: true });

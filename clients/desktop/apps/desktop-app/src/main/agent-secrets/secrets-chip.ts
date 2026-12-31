@@ -1,8 +1,11 @@
 import type {
   AgentSecretsActionResponse,
+  AgentSecretsChangedEvent,
   AgentSecretsChatScope,
   AgentSecretsListResponse,
+  ChatTabMetadataPatch,
 } from '@canopy/desktop-shared/types';
+import { registerDaemonChatCommitStep } from '../canopy-runtime/daemon-chat-commits';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   ambientSecretEnvStatus,
@@ -12,13 +15,6 @@ import {
 } from './ambient-env';
 import { getChatSecretStore, type ChatSecretScope } from './chat-secret-store';
 
-/*
- * The Secrets chip (PLAN.md §6.8, mockups §2): the chat's held secrets by
- * name, scope and last use, with Revoke, and Codex's Restart to apply. Only
- * metadata crosses to the renderer; values never leave the store but through
- * execution grants.
- */
-
 function scopeOf(request: AgentSecretsChatScope): ChatSecretScope {
   return {
     projectId: request.projectId,
@@ -27,7 +23,6 @@ function scopeOf(request: AgentSecretsChatScope): ChatSecretScope {
   };
 }
 
-/** The chat's held secrets and what its own commands get. */
 export async function listChatSecrets(
   request: AgentSecretsChatScope,
 ): Promise<AgentSecretsListResponse> {
@@ -56,12 +51,6 @@ export async function listChatSecrets(
   }
 }
 
-/**
- * Revoke: the chat can no longer use the value. Its commands lose it from
- * their next run (the ambient env follows the store), and an audit `revoked`
- * event is recorded. Kept encrypted for redaction only where CONTRACTS.md
- * §4a's retired values are kept.
- */
 export async function revokeChatSecret(
   request: AgentSecretsChatScope & { name: string },
 ): Promise<AgentSecretsActionResponse> {
@@ -71,7 +60,6 @@ export async function revokeChatSecret(
   try {
     removed = await store.remove(scope, [request.name]);
   } catch {
-    // The store retries a revocation it couldn't apply on its next read.
     return { ok: false, error: "Couldn't revoke the secret. Try again." };
   }
   if (removed.length)
@@ -81,19 +69,15 @@ export async function revokeChatSecret(
       names: removed,
       reason: 'person',
     });
-  // The chat's commands lose it before Revoke reports success; if its
-  // values file can't be removed, say so rather than claim it.
   if (!(await settleAmbientSecretEnv(scope, request.name)))
     return {
       ok: false,
-      // No name: the chip's notice isn't blocked from session replay.
       error:
         "Revoked, but this chat's commands may still read it until the chat stops. Stop the chat to be sure.",
     };
   return { ok: true };
 }
 
-/** Codex's Restart to apply. */
 export async function restartChatForSecrets(
   request: AgentSecretsChatScope,
 ): Promise<AgentSecretsActionResponse> {
@@ -102,32 +86,60 @@ export async function restartChatForSecrets(
     : { ok: false, error: 'Nothing to restart in this chat.' };
 }
 
+const SETTINGS_BEHIND_THE_STATE: ReadonlySet<string> = new Set<
+  keyof ChatTabMetadataPatch
+>([
+  'approvalMode',
+  'executionContext',
+  'model',
+  'planMode',
+  'providerType',
+  'sessionApprovalRules',
+]);
+
 let stopNotifications: (() => void) | null = null;
 
-/**
- * Tells windows a chat's secrets or ambient status changed, by scope only, so
- * the chip refetches. Idempotent.
- */
 export function startChatSecretNotifications(
-  send: (scope: AgentSecretsChatScope) => void,
+  send: (event: AgentSecretsChangedEvent) => void,
 ): void {
   if (stopNotifications) return;
-  const forward = (scope: ChatSecretScope): void => {
+  const forward = (scope: ChatSecretScope, valuesChanged: boolean): void => {
     try {
       send({
         projectId: scope.projectId,
         worktreeId: scope.worktreeId,
         chatId: scope.chatId,
+        valuesChanged,
       });
     } catch {
       logMainProcessWarn("[agent-secrets] Couldn't notify a chat's secrets");
     }
   };
-  stopNotifications = getChatSecretStore().subscribe((scope) => forward(scope));
+  stopNotifications = getChatSecretStore().subscribe((scope, change) =>
+    forward(scope, change === 'values' || change === 'redaction'),
+  );
   const stopStore = stopNotifications;
-  const stopAmbient = subscribeAmbientSecretEnvStatus(forward);
+  const stopAmbient = subscribeAmbientSecretEnvStatus((scope) =>
+    forward(scope, false),
+  );
+  const stopSettings = registerDaemonChatCommitStep({
+    name: 'chat secrets state',
+    onCommit: ({ workspaceId: projectId, worktreeId, event }): void => {
+      for (const change of event.changes)
+        if (change.type === 'tab.upserted')
+          forward({ projectId, worktreeId, chatId: change.tab.id }, false);
+        else if (
+          change.type === 'tab.metadata_patched' &&
+          Object.keys(change.patch).some((field) =>
+            SETTINGS_BEHIND_THE_STATE.has(field),
+          )
+        )
+          forward({ projectId, worktreeId, chatId: change.tabId }, false);
+    },
+  });
   stopNotifications = (): void => {
     stopStore();
     stopAmbient();
+    stopSettings();
   };
 }

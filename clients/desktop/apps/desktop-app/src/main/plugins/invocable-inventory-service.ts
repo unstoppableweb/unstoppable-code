@@ -2,12 +2,14 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { BrowserWindow } from 'electron';
+import { readClaudeSettingsFile } from '@canopy/core-runtime/node/claude-settings-file';
 import { INVOCABLE_INVENTORY_CHANNELS } from '@canopy/desktop-shared/constants/invocable-inventory-channels';
 import { isOrganizationSkillSourceId } from '@canopy/desktop-shared/lib/organization-capabilities';
 import type { PipelinePackageSourceDescriptor } from '@canopy/desktop-shared/node/pipelines/package-analyzer';
 import type {
   InvocableInventoryCache,
   InvocableInventoryEntry,
+  InvocableInventoryProvider,
   ListInvocableInventoryRequest,
   ListInvocableInventoryResponse,
   ResolveInvocableSelectionRequest,
@@ -37,22 +39,6 @@ import {
 } from '../skills/resource-lanes';
 import { assertStoredSkillContext } from '../skills/skill-install-context';
 import { loadMarketplacesCacheOnly } from './plugin-service';
-
-/*
- * Thin Electron main facade for the desktop slash-invocable inventory
- * (CAN-9911). `core-daemon` is the single writer of
- * `<data>/invocable-inventory-cache.json` and executes cache reads, rebuilds,
- * and per-tab selection resolution. Electron main keeps only:
- * - BrowserWindow `invocable-inventory:changed` push fan-out and in-process
- *   subscription listeners,
- * - live Codex CLI disabled-plugin policy observation (`readInstalledItemPolicy`),
- * - unconditional organization skill authorization (`organizationSkillAllowed`)
- *   and, when `skillResourceContextEnabled()` is true, hosted workspace skill
- *   context admission (`assertStoredSkillContext`) plus Collection authorization,
- * - path-free Claude project scope hashing (`projectPathHash` + merged
- *   `.claude/settings[.local].json` overrides) when `projectPath` is given,
- * - local source-root projection for `loadPipelinePackageInventorySources()`.
- */
 
 const MAX_CLAUDE_PROJECT_PLUGINS = 512;
 const MAX_CLAUDE_PLUGIN_KEY_LENGTH = 512;
@@ -117,9 +103,9 @@ export async function readExtraDisabledPluginRefs(): Promise<
   return extractExtraDisabledPluginRefs(policy.disabledPluginRefs);
 }
 
-function readClaudeProjectScope(
+async function readClaudeProjectScope(
   projectPath: string,
-): InvocableInventoryClaudeProjectScope {
+): Promise<InvocableInventoryClaudeProjectScope> {
   let canonical: string;
   try {
     canonical = fs.realpathSync(projectPath);
@@ -127,9 +113,13 @@ function readClaudeProjectScope(
     canonical = path.resolve(projectPath);
   }
   const projectPathHash = createHash('sha256').update(canonical).digest('hex');
-  const readEnabledPlugins = (filePath: string): Record<string, boolean> => {
+  const readEnabledPlugins = async (
+    filePath: string,
+  ): Promise<Record<string, boolean>> => {
     try {
-      const parsed = parseClaudeJsonFile(fs.readFileSync(filePath));
+      const parsed = parseClaudeJsonFile(
+        await readClaudeSettingsFile(filePath),
+      );
       if (!isRecord(parsed) || !isRecord(parsed.enabledPlugins)) return {};
       const out: Record<string, boolean> = {};
       for (const [key, value] of Object.entries(parsed.enabledPlugins)) {
@@ -147,10 +137,12 @@ function readClaudeProjectScope(
     }
   };
   const merged = {
-    ...readEnabledPlugins(path.join(canonical, '.claude', 'settings.json')),
-    ...readEnabledPlugins(
+    ...(await readEnabledPlugins(
+      path.join(canonical, '.claude', 'settings.json'),
+    )),
+    ...(await readEnabledPlugins(
       path.join(canonical, '.claude', 'settings.local.json'),
-    ),
+    )),
   };
   const enabledPlugins: Record<string, boolean> = {};
   let count = 0;
@@ -182,11 +174,6 @@ async function filterEntriesForSkillContext(
   return entries.filter((_entry, index) => allowed[index]);
 }
 
-/**
- * The `<sourceId>/<skillName>` keys of `refs` main refuses (CAN-9911
- * chatList): organization skills it does not allow and, under the hosted
- * resource context, skills outside it; as the list filter applies them.
- */
 export async function excludedInventorySkillKeys(
   refs: readonly { sourceId: string; skillName: string }[],
 ): Promise<string[]> {
@@ -218,16 +205,17 @@ function scheduleBackgroundCatchup(priorBuiltAt: string | undefined): void {
         notifyInvocableInventoryChanged();
       }
     } catch {
-      // Observational only; callers still hold the last response.
     } finally {
       backgroundCatchupInFlight = null;
     }
   })();
 }
 
-export async function loadCachedInventory(): Promise<InvocableInventoryCache | null> {
+export async function loadCachedInventory(
+  providerType: InvocableInventoryProvider | null = null,
+): Promise<InvocableInventoryCache | null> {
   const response = await loadInvocableInventoryInDaemon({
-    providerType: null,
+    providerType,
     allowBackgroundRebuild: false,
     includeDisabled: true,
   });
@@ -324,12 +312,6 @@ function memberPathForEntry(
   );
 }
 
-/**
- * The invocable inventory a package analysis resolves against: refreshed when
- * missing or stale, with the skills this person's resource context refuses
- * removed. Also what the load asked the daemon for, so core-daemon's own
- * analysis (CAN-9911 `analyzeSubject`) reads the same inventory.
- */
 export async function loadPipelinePackageInventory(): Promise<{
   inventory: InvocableInventoryCache;
   includeDisabled: boolean;
@@ -381,10 +363,6 @@ export async function loadPipelinePackageInventory(): Promise<{
   };
 }
 
-/**
- * Resolve the cached invocation inventory to authoritative local source roots.
- * These paths stay in Electron main and are never serialized to the renderer.
- */
 export async function loadPipelinePackageInventorySources(): Promise<{
   inventory: InvocableInventoryCache;
   sources: Record<string, PipelinePackageSourceDescriptor>;
@@ -447,17 +425,9 @@ export async function loadPipelinePackageInventorySources(): Promise<{
 }
 
 export function refreshInvocableInventoryAfterMutation(reason: string): void {
-  void refreshInvocableInventory(reason).catch(() => {
-    // Daemon preserves the last good cache when a rebuild fails.
-  });
+  void refreshInvocableInventory(reason).catch(() => {});
 }
 
-/**
- * Main-process counterpart of the renderer `invocable-inventory:changed`
- * push: fires after every completed rebuild so services that mirror the
- * inventory elsewhere (the cloud inventory sync, CAN-2830) can react without
- * a BrowserWindow. Listener failures never affect the rebuild.
- */
 export function subscribeInvocableInventoryChanges(
   listener: () => void,
 ): () => void {
@@ -479,9 +449,7 @@ export function notifyInvocableInventoryChanged(): void {
   inventoryChangeListeners.forEach((listener): void => {
     try {
       listener();
-    } catch {
-      // Observational only; see subscribeInvocableInventoryChanges.
-    }
+    } catch {}
   });
 }
 
@@ -532,11 +500,9 @@ export async function resolveInvocableSelection(
   }
 }
 
-/** The daemon resolve request for one row from what only main reads (CAN-9911); throws when refused. */
 export async function invocableResolveParams(
   request: ResolveInvocableSelectionRequest,
 ): Promise<CatalogInvocableInventoryResolveParams> {
-  // The block keeps the body as resolveInvocableSelection wrote it.
   {
     if (!entryKindMatchesEnableRef(request.entry)) {
       throw new Error('Inventory row kind does not match its reference.');
@@ -560,13 +526,6 @@ export async function invocableResolveParams(
       }
     }
 
-    // Expand selected Collections through the trusted Electron host
-    // (`readCollectionConfig`) so hosted Collection authorization,
-    // shared-source access, disabled-collection policy, and skill context
-    // admission all apply before the request reaches `core-daemon`.
-    // Preserve session collision ordering: direct selections, then the
-    // selected entry (matching `withSelectionEntry`), then enabled Collection
-    // members.
     const rawCollectionIds = Array.from(
       new Set([
         ...(request.selections.collectionIds ?? []),
@@ -661,7 +620,7 @@ export async function invocableResolveParams(
     }
 
     const claudeProjectScope = request.projectPath
-      ? readClaudeProjectScope(request.projectPath)
+      ? await readClaudeProjectScope(request.projectPath)
       : undefined;
     return {
       providerType: request.providerType,

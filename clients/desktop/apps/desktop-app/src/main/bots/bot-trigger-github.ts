@@ -1,13 +1,3 @@
-/**
- * CAN-10219 (Bot triggers S4): GitHub events on the person's pull requests
- * start a Bot. The source is the app's own PR poller: each time it advances
- * a tracked PR's snapshot (a worktree branch's PR) it hands the change here
- * before the snapshot moves, so no GitHub read is added. A CI failure, a
- * merge or a review request on a PR the person wrote or is asked to review,
- * in a project a Bot pins, goes to that Bot through trigger delivery
- * (CAN-10217), which stores it once per GitHub transition and re-checks the
- * release switch and the Bot's toggle when it stores and when it sends.
- */
 import { createHash } from 'node:crypto';
 import type { BotId } from '@canopy/protocol/chat-targets';
 import {
@@ -29,15 +19,11 @@ import {
 
 type GitHubKind = BotTriggerEventKind<'github'>;
 
-/** A poll this long after the last one was missed: its events catch up. */
 export const GITHUB_CAUGHT_UP_GAP_MS = 15 * 60_000;
-/** How long a PR advance waits for its Bot events to be stored. */
 const OBSERVE_DEADLINE_MS = 10_000;
-/** After the login can't be read, advances skip it this long. */
 const LOGIN_RETRY_MS = 5 * 60_000;
 const MAX_CHECK_NAMES = 20;
 
-/** One event's GitHub content; delivery adds the Bot and the source. */
 export interface GitHubTriggerContent {
   readonly kind: GitHubKind;
   readonly dedupeKey: string;
@@ -54,7 +40,6 @@ function reviewerLogins(snapshot: PersistedPrSnapshotFileV1 | null): string[] {
   return (snapshot?.pr.requestedReviewers ?? []).map((one) => lower(one.login));
 }
 
-/** What changed, for anyone: the events this advance could start. */
 function candidateKinds(advance: PrAdvanceObservation): GitHubKind[] {
   const kinds: GitHubKind[] = [];
   if (advance.triggers.includes('pr:checks:finished:has-fail'))
@@ -81,14 +66,6 @@ function latest(times: readonly (string | null)[], fallback: string): string {
   return best;
 }
 
-/**
- * The events this advance starts for the person signed in as `login`, each
- * keyed by its GitHub content so reading the same change again (after a
- * restart, or in a second worktree) gives the same key. `caughtUp` when the
- * poll before this one was more than 15 minutes earlier, or this is the
- * first read of this PR on a branch already tracked: what it shows may be
- * old.
- */
 export function githubBotTriggerEvents(
   advance: PrAdvanceObservation,
   login: string,
@@ -158,8 +135,6 @@ export function githubBotTriggerEvents(
       ...base,
       kind: 'review_requested',
       dedupeKey: `review_requested:${item}:${viewer}:${current.branch.headSha}`,
-      // Asked at some point since the poll before: the earliest it can be,
-      // so catching up keeps a merge or a failure seen in the same read.
       occurredAt: latest([advance.previousCapturedAt], current.capturedAt),
       title: `PR #${number}: review requested from you`,
       body: `You’re asked to review ${where}.`,
@@ -170,15 +145,9 @@ export function githubBotTriggerEvents(
 const login: {
   pending: Promise<string | null> | null;
   retryAt: number;
-  /** The GitHub credential the failure was for; a new one retries at once. */
   failedGeneration: number | null;
 } = { pending: null, retryAt: 0, failedGeneration: null };
 
-/**
- * The app's one cached read of who is signed in (PR reconcile's), shared by
- * every advance waiting on it; after a failure, none is tried for a while
- * unless the GitHub credential changes.
- */
 async function viewerLogin(): Promise<string | null> {
   const { getGitHubBroker } = await import('../lib/github-broker');
   const generation = getGitHubBroker().getCredentialGeneration();
@@ -208,10 +177,7 @@ async function listeningBots(
   const { readBotSettingsForArchive } = await import('./bot-settings');
   const listening: { botId: BotId; kinds: GitHubKind[] }[] = [];
   for (const bot of await readVisibleBots()) {
-    // CAN-10646: the default Bot listens too, on its own pinned projects.
     if (!bot.pins.some((pin) => pin.projectId === projectId)) continue;
-    // CAN-10694: a pin outside the Bot's scope wakes nothing. A scope that
-    // can't be read keeps the pin, as an unknown owner does.
     const pins = await readBotPinsInScope(bot).catch(() => bot.pins);
     if (!pins.some((pin) => pin.projectId === projectId)) continue;
     const triggers = await readBotSettingsForArchive(bot.botId, {
@@ -263,11 +229,6 @@ async function deliver(
   }
 }
 
-/**
- * The PR poller's observer for one project's advance. Never throws, and
- * gives up waiting after 10 seconds so a slow login read or a Bot busy
- * sending never holds up the poll; what it started still finishes.
- */
 export async function observeGitHubPrAdvanceForBots(
   projectId: string,
   advance: PrAdvanceObservation,

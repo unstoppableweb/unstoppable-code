@@ -9,6 +9,7 @@ import type { CoreFeatureFlagHandlers } from '@canopy/core-runtime/feature-flag'
 import {
   FEATURE_FLAG_ERROR_CODES,
   FEATURE_FLAG_GRANTS,
+  featureFlagTargetingFor,
   type CanopyCallerDescriptor,
   type FeatureFlagDesktopState,
   type FeatureFlagTargetingPublishParams,
@@ -23,10 +24,6 @@ import { markUnreachable } from './electron-daemon-connection';
 import { getElectronDaemonHealth } from './electron-daemon-health';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
-// Electron main's feature flags on core-daemon (CAN-9905), its one evaluator:
-// main publishes targeting (no credential), mirrors its state, relays the rest.
-
-/** Every desktop platform takes feature flags from core-daemon. */
 export const DAEMON_FEATURE_FLAG_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -40,12 +37,10 @@ const RETRY = 'core.featureFlag.retry.request';
 const LABS_CHOICE = 'core.featureFlag.labs.choice.set';
 const LABS_EVENTS = 'core.featureFlag.labs.events';
 const LABS_OPEN = { cursor: null } as const;
-/** Runs 4-6: a reply that never comes ends the wait; the caller retries. */
 const DEADLINE_MS = 20_000;
 const bounded = (): { metadata: { deadlineAt: string } } => ({
   metadata: { deadlineAt: new Date(Date.now() + DEADLINE_MS).toISOString() },
 });
-/** Run 6: an open whose reply never comes fails closed; a late one closes. */
 function openWithin<T extends { close(): void }>(
   open: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
@@ -86,7 +81,6 @@ export type FeatureFlagDaemonClient = Pick<
 >;
 
 const owner = new AbortController();
-/** The session carries the desktop grant: the daemon proved this app its launcher. */
 const holdsDesktopGrant = (client: FeatureFlagDaemonClient): boolean =>
   client.manifest.has('operations', PUBLISH);
 const notLaunchingDesktop = (): CanopyOperationError =>
@@ -99,12 +93,10 @@ type FeatureFlagSession = {
   close(): Promise<void>;
 };
 type Grants = CanopyCallerDescriptor['grants'];
-/** The mirror's session asks for the desktop grant; the daemon decides. */
 const MIRROR_GRANTS: Grants = [
   FEATURE_FLAG_GRANTS.read,
   FEATURE_FLAG_GRANTS.desktop,
 ];
-/** The relay serves only the core view, which every caller may read. */
 const RELAY_GRANTS: Grants = [FEATURE_FLAG_GRANTS.read];
 
 async function attachSession(
@@ -132,8 +124,6 @@ async function attachSession(
   return getElectronDaemonConnections().get(caller, owner.signal);
 }
 
-// Run 3 F2: main keeps no lease on a daemon that does not know this app as
-// its launcher; the mirror probes only after these lease-free gaps.
 const STAND_DOWN_GAPS_MS = [1_000, 2_000, 5_000, 15_000, 45_000] as const;
 let standDown: { probes: number; nextProbeAt: number } | null = null;
 let probing: Promise<FeatureFlagDaemonClient> | null = null;
@@ -150,8 +140,6 @@ function releaseRelay(): void {
   void held?.close().catch(() => undefined);
 }
 
-// Run 4: the relay is fenced with main's mirror until the daemon confirms the
-// newest invalidation: streams end; nothing, nor a crossing reply, is served.
 let relayFence = { pending: false, raised: 0 };
 export function fenceDaemonFeatureFlagRelay(pending: boolean): void {
   relayFence = { pending, raised: relayFence.raised + (pending ? 1 : 0) };
@@ -170,7 +158,6 @@ function standDownMirror(): CanopyOperationError {
   return notLaunchingDesktop();
 }
 
-/** Quit and tests: forgets the stand-down and fence, releases the relay. */
 export function resetDaemonFeatureFlagSessions(): void {
   standDown = null;
   probing = null;
@@ -178,21 +165,16 @@ export function resetDaemonFeatureFlagSessions(): void {
   releaseRelay();
 }
 
-/** Attaches the mirror's session; one without the grant is closed at once. */
 async function attachMirror(): Promise<FeatureFlagDaemonClient | null> {
   const session = await attachSession(
     'electron-main:feature-flags',
     MIRROR_GRANTS,
   );
   if (holdsDesktopGrant(session.client)) return session.client;
-  // No proof rode on it: never kept, so no lease of it holds the daemon.
   await session.close().catch(() => undefined);
   return null;
 }
 
-// Main's peer session, the only desktop grant holder, never borrowed. CAN-6986
-// owner lifecycle takes over an exited desktop's daemon; a CLI's offers none
-// (CAN-5771), so main stands down until it exits. One probe at a time.
 async function defaultSession(): Promise<FeatureFlagDaemonClient> {
   if (standDown && Date.now() < standDown.nextProbeAt)
     throw notLaunchingDesktop();
@@ -205,7 +187,6 @@ async function defaultSession(): Promise<FeatureFlagDaemonClient> {
 async function probeMirror(): Promise<FeatureFlagDaemonClient> {
   let client = await attachMirror();
   if (!client && peekElectronDaemonHost()?.owner.hasSpawned() !== true) {
-    // Loaded only on this path: the owner lifecycle is the trusted takeover.
     const { getDaemonOwnerSession } = await import('./electron-daemon-owner');
     try {
       await getDaemonOwnerSession();
@@ -213,14 +194,12 @@ async function probeMirror(): Promise<FeatureFlagDaemonClient> {
       throw standDownMirror();
     }
   }
-  // Attached before this app owned the daemon: once more, with its proof.
   client ??= await attachMirror();
   if (!client) throw standDownMirror();
   standDown = null;
   return client;
 }
 
-/** The relay's session: the core view only, so no desktop grant is asked. */
 async function relayDefaultSession(): Promise<FeatureFlagDaemonClient> {
   if (standDown) throw notLaunchingDesktop();
   const session = await attachSession(
@@ -228,7 +207,6 @@ async function relayDefaultSession(): Promise<FeatureFlagDaemonClient> {
     RELAY_GRANTS,
   );
   if (standDown) {
-    // The mirror stood down while this attached: never kept.
     if (session !== relayHeld) await session.close().catch(() => undefined);
     throw notLaunchingDesktop();
   }
@@ -236,14 +214,11 @@ async function relayDefaultSession(): Promise<FeatureFlagDaemonClient> {
   return session.client;
 }
 
-/** The calls main's mirror makes; tests replace the daemon. */
 export interface FeatureFlagDaemonTransport {
   publishTargeting(params: FeatureFlagTargetingPublishParams): Promise<void>;
   refresh(mode: 'refresh' | 'invalidate'): Promise<FeatureFlagDesktopState>;
   requestRetry(trigger: 'window_focus' | 'power_resume'): Promise<void>;
-  /** Core-daemon's Labs choice (CAN-9905), answered with the snapshot. */
   setChoice(request: LabsExperimentChoiceRequest): Promise<unknown>;
-  /** The desktop-scope stream (whole states); `onEnd` runs once at its end. */
   subscribe(
     onState: (state: FeatureFlagDesktopState) => void,
     onEnd: () => void,
@@ -252,7 +227,6 @@ export interface FeatureFlagDaemonTransport {
 
 export function createDaemonFeatureFlagTransport(
   session: () => Promise<FeatureFlagDaemonClient> = defaultSession,
-  /** Set: `subscribe` follows the Labs snapshots instead (CAN-9905). */
   labs?: (snapshot: unknown) => void,
 ): FeatureFlagDaemonTransport {
   const call = async <T>(
@@ -268,7 +242,12 @@ export function createDaemonFeatureFlagTransport(
   return {
     publishTargeting: (params) =>
       call(async (client) => {
-        await client.instruction(PUBLISH, params, bounded());
+        const revision = client.manifest.schemaRevisions?.get(PUBLISH) ?? 0;
+        await client.instruction(
+          PUBLISH,
+          featureFlagTargetingFor(revision, params),
+          bounded(),
+        );
       }),
     refresh: (mode) =>
       call((client) => client.instruction(REFRESH, { mode }, bounded())),
@@ -281,7 +260,7 @@ export function createDaemonFeatureFlagTransport(
     subscribe: (onState, onEnd) =>
       call(async (client) => {
         const handle = await openWithin((signal) =>
-          labs // Labs frames carry `snapshot` (read below), never `desktop`.
+          labs
             ? (client.openStream(LABS_EVENTS, LABS_OPEN, { signal }) as never)
             : client.openStream(EVENTS, DESKTOP_EVENTS, { signal }),
         );
@@ -296,7 +275,6 @@ export function createDaemonFeatureFlagTransport(
         const ended = (): void => {
           if (stop()) onEnd();
         };
-        // Run 5: attached before onFrame drains buffered frames (early end).
         client.signal.addEventListener('abort', ended, { once: true });
         if (client.signal.aborted) ended();
         handle.onFrame((frame) => {
@@ -321,16 +299,10 @@ function desktopScopeRefused(): CanopyOperationError {
   });
 }
 
-/** The core view's snapshot and events for main's other clients, read grant
- * only; retryable unavailable while main stands down (Run 3 F2) or is fenced
- * (Run 4). The desktop scope is refused unsent. */
-export function createDaemonFeatureFlagRelay(
-  session: () => Promise<FeatureFlagDaemonClient> = relayDefaultSession,
-): CoreFeatureFlagHandlers {
-  // No session: the daemon is unreachable and nothing was sent.
+export function createDaemonFeatureFlagRelay(): CoreFeatureFlagHandlers {
   const relaySession = async (): Promise<FeatureFlagDaemonClient> => {
     try {
-      return await session();
+      return await relayDefaultSession();
     } catch (error) {
       if (error instanceof CanopyOperationError) throw error;
       throw canopyUnavailableError(
@@ -398,7 +370,6 @@ export function createDaemonFeatureFlagRelay(
             sink.end(frame.outcome, frame.error ?? undefined);
             return;
           }
-          // The stream's own schema validated the item on arrival.
           if (sink.emitAt(frame.cursor, frame.item) === null) close();
         });
         return close;

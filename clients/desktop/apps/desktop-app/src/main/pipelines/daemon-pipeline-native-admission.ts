@@ -43,14 +43,9 @@ export type NativePipelineRouteBlocker =
 export interface NativePipelineRouteInspection {
   readonly evidence?: WorkerPipelineNativeRouteEvidence;
   readonly blockers: readonly NativePipelineRouteBlocker[];
-  /**
-   * CAN-10602: every `gateway` blocker is a gateway model that an inspection
-   * with the daemon's account could admit, so admission waits for it.
-   */
   readonly accountGateway?: true;
 }
 
-/** A redirect or a transport proxy is not a self-contained vendor route. */
 function hasEnvironmentRoute(
   environment: Readonly<Record<string, string>>,
 ): boolean {
@@ -60,9 +55,6 @@ function hasEnvironmentRoute(
     'ALL_PROXY',
     'AZURE_OPENAI_ENDPOINT',
   ]);
-  // Credential values stay in the existing secret handoff; config roots are
-  // independently projected by the start manifest. No other provider setting
-  // may bypass those facts, including settings added by a future vendor SDK.
   const classifiedKeys = new Set([
     'ANTHROPIC_API_KEY',
     'ANTHROPIC_AUTH_TOKEN',
@@ -83,22 +75,11 @@ function hasEnvironmentRoute(
   });
 }
 
-/**
- * Produces evidence only from the resolver's effective decision for every
- * static selection, never from a provider label or a successful inference.
- * The launch keeps these observations host-local; selection still requires
- * daemon revalidation and the product/native-auth qualification gates.
- */
 export async function inspectNativePipelineLaunch(input: {
   readonly params: WorkerPipelineExecutionStartParams;
   readonly selections: readonly DaemonPipelineModelSelection[];
   readonly environment: Readonly<Record<string, string>>;
   readonly modelCatalog?: Readonly<Record<string, string | undefined>>;
-  /**
-   * The daemon holds the Cloud account (CAN-6997): organization policy and
-   * AI Credits chosen for every attempt become evidence the daemon re-checks,
-   * instead of blockers. Off until account authority is active.
-   */
   readonly managedAccount?: boolean;
   readonly expectedAccountIdentity?: string;
 }): Promise<NativePipelineRouteInspection> {
@@ -112,8 +93,6 @@ export async function inspectNativePipelineLaunch(input: {
   const blockers = new Set<NativePipelineRouteBlocker>();
   const routes: WorkerPipelineNativeRouteEvidence['routes'] = [];
   let governed = params.owner !== 'personal';
-  // Only an account gateway route refused for want of the daemon's account
-  // waits for it; any other `gateway` blocker no account removes.
   let accountGatewayRefused = false;
   let otherGatewayRefused = false;
   if (governed && !managed) blockers.add('policy');
@@ -127,10 +106,6 @@ export async function inspectNativePipelineLaunch(input: {
   if (selections.length === 0 || selections.length > 256)
     blockers.add('dynamic-selection');
   for (const selection of selections) {
-    // Other bundled model actions can make helper/side-model calls. They do
-    // not inherit evidence for only their declared primary model.
-    // Historical sessions can reload Mods and configuration outside this
-    // launch's manifest. In-run resume provenance is not implemented yet.
     if (
       selection.action !== 'agent-prompt' ||
       selection.step.with?.session_id !== undefined
@@ -138,8 +113,6 @@ export async function inspectNativePipelineLaunch(input: {
       blockers.add('dynamic-selection');
       continue;
     }
-    // The setup producer separately proves and leases any Agent alias. Route
-    // evidence alone never admits an alias or its resources.
     const resolved =
       selection.model === null
         ? undefined
@@ -148,7 +121,6 @@ export async function inspectNativePipelineLaunch(input: {
       blockers.add('ollama');
       continue;
     }
-    // CAN-10602: an AI gateway model the daemon can route after quit.
     const gateway =
       PIPELINE_GATEWAY_SURVIVAL && !resolved && selection.model !== null
         ? resolveGatewayPipelineModel(selection.model, catalog)
@@ -166,7 +138,6 @@ export async function inspectNativePipelineLaunch(input: {
           executionContext: params.owner,
         },
         managed,
-        true,
       );
       if (decision.kind === 'app-dependent') {
         if (decision.accountGateway) accountGatewayRefused = true;
@@ -191,7 +162,6 @@ export async function inspectNativePipelineLaunch(input: {
         harness: selection.harness,
         source: 'ai-gateway',
         effectiveRoute: 'gateway',
-        // The gateway key is daemon-held; the child gets a broker route.
         authentication: 'vendor-profile',
         gateway: {
           variant: decision.variant,
@@ -217,14 +187,12 @@ export async function inspectNativePipelineLaunch(input: {
         executionContext: params.owner,
       },
       managed,
-      true,
     );
     if (decision.kind === 'app-dependent') {
       if (decision.reason === 'gateway') otherGatewayRefused = true;
       blockers.add(decision.reason);
       continue;
     }
-    // Only a gateway model's inspection answers a gateway route (above).
     if (decision.kind === 'gateway') {
       otherGatewayRefused = true;
       blockers.add('gateway');
@@ -236,7 +204,6 @@ export async function inspectNativePipelineLaunch(input: {
         blockers.add('dynamic-selection');
         continue;
       }
-      // The account credential is daemon-held; the child gets a broker route.
       routes.push({
         ...resolved,
         runtimeModel: decision.runtimeModel,
@@ -288,7 +255,6 @@ export async function inspectNativePipelineLaunch(input: {
     (route) => route.effectiveRoute === 'ai-credits',
   );
   const hasGateway = routes.some((route) => route.effectiveRoute === 'gateway');
-  // The daemon admits AI Credits and a gateway only apart, as the app routes.
   if (hasCredits && hasGateway) {
     otherGatewayRefused = true;
     blockers.add('gateway');
@@ -322,8 +288,6 @@ export async function inspectNativePipelineLaunch(input: {
       workspaceId: params.workspaceId,
       worktreeId: params.worktreeId,
     },
-    // This names an observation, not a promise that configuration is forever
-    // current. The daemon must supply the epoch validator before using it.
     configurationEpoch: createHash('sha256')
       .update(
         JSON.stringify({
@@ -333,10 +297,6 @@ export async function inspectNativePipelineLaunch(input: {
       )
       .digest('hex'),
     policy: governed ? 'required' : 'account-independent-personal',
-    // Custody provisioning proves the target understands managed evidence.
-    // Keep the original strict v1 shape for native launches on older daemons.
-    // A gateway route was judged under this scope, managed or not (CAN-10602);
-    // the daemon's own default is the wider union.
     ...((managed || hasGateway) && { policyScope }),
     ...(managed && { expectedAccountIdentity: input.expectedAccountIdentity }),
     ...(attribution && {
@@ -366,12 +326,6 @@ export async function inspectNativePipelineLaunch(input: {
     : { blockers: ['unknown'] };
 }
 
-/**
- * The launch's route inspection, again with the daemon's account (CAN-6997)
- * only when that account could remove every blocker: policy and AI Credits,
- * and a gateway blocker only for an account gateway route (CAN-10602). A
- * device-only gateway run never waits for the account.
- */
 export async function inspectNativePipelineLaunchForAccount(
   input: Omit<
     Parameters<typeof inspectNativePipelineLaunch>[0],

@@ -1,8 +1,3 @@
-/**
- * Copy for the Bots section, pinned Bots and the Bots list (BOTS-08). "Bot"
- * and "Bots" name the product surface, as "Orchestrator" does, so they keep
- * their capital inside a sentence.
- */
 import type { BotsWriteFailureReason } from '@canopy/app-core';
 import {
   SHARED_BOT_MAX_ROUTINES,
@@ -17,13 +12,11 @@ export const BOTS_COPY = {
   openList: 'All Bots',
   pageTitle: 'Bots',
   pageDescription: 'Teammates you name and give a job.',
-  /** The New Bot split button's chevron and its menu rows. */
   newBotMore: 'More ways to make a Bot',
   newFromTemplate: 'New from template',
   archivedBots: 'Archived Bots',
   noArchivedBots: 'No archived Bots.',
   pageUnavailable: 'Bots are not available right now.',
-  /** The Bots section's row when the registry could not be read. */
   listFailed: "Couldn't load Bots",
   searchPlaceholder: 'Search Bots',
   resultCount: (count: number): string =>
@@ -31,23 +24,14 @@ export const BOTS_COPY = {
   projectFilterTitle: 'Project',
   projectFilterAny: 'Any project',
   defaultBadge: 'Default',
-  // BOTS-15: how many workflows run in a Bot, in its settings.
   workflowCountInBot: (count: number, botName: string): string =>
     `${count} ${count === 1 ? 'workflow runs' : 'workflows run'} in ${botName}.`,
   noMatches: 'No Bots match',
   clearFilters: 'Clear filters',
-  // Sidebar placement (BOTS-08). Hide from sidebar hides the Bots section
-  // row only: the Bot keeps running, and its primary chat and pins stay.
-  // Archive (BOTS-56) is a separate entry below it. Settings, first in a
-  // row's menu and the row's hover cog, opens the Bot's settings, as the Bot
-  // page header's gear does.
   rowMenuLabel: 'Bot actions',
   openSettings: 'Settings',
-  // The spinner standing in for a row's glyph while its chat opens
-  // (CAN-8917). The Bot page's line meanwhile reads "Opening <name>…".
+  searchHistory: 'Search history',
   rowOpening: 'Opening',
-  // CAN-10683: a Bot of an organization the person left, listed under
-  // Personal so it can still be found and deleted.
   rowUnavailable: 'Unavailable',
   rowUnavailableTooltip:
     'This Bot belongs to an organization you’re no longer in. You can still delete it.',
@@ -57,7 +41,6 @@ export const BOTS_COPY = {
   noProjects: 'No projects yet',
   hideFromSidebar: 'Hide from sidebar',
   unpinFromProject: 'Unpin from this project',
-  // A project's own menu: one row per Bot pinned to it (CAN-8938).
   unpinBotFromProject: (name: string): string => `Unpin ${name} Bot`,
   sectionMenuLabel: 'More actions for Bots',
   hiddenBotsSection: 'Hidden Bots',
@@ -65,8 +48,6 @@ export const BOTS_COPY = {
   writePending: 'Saving this change',
   writeFailedTitle: 'Couldn’t update this Bot',
   dismissWriteFailure: 'Dismiss',
-  // Archive (BOTS-56): it stops all of a custom Bot's activity first and
-  // archives it only when all of it has stopped.
   archive: 'Archive',
   archiveConfirm: 'Archive Bot',
   archiveBusy: 'Archiving…',
@@ -81,18 +62,12 @@ export const BOTS_COPY = {
     'Bot unarchived. Its schedules stay off until you turn them back on.',
   unarchiveFailedTitle: 'Couldn’t unarchive this Bot',
   dismissNote: 'Dismiss',
-  // A custom Bot opened where its chats can't load yet (BOTS-09): the top
-  // bar still names the Bot, and the list is one step away.
   chatsUnavailableTitle: 'This Bot’s chats aren’t available here yet',
   chatsUnavailableBody:
     'Open the Bot on your computer to read and send its chats.',
   showInList: 'Show in Bots list',
 } as const;
 
-/**
- * New Bot (BOTS-26): its entry label, and the identity and instructions
- * fields Bot settings and Migrate into a Bot share.
- */
 export const NEW_BOT_COPY = {
   newBot: 'New Bot',
   name: 'Name',
@@ -103,21 +78,18 @@ export const NEW_BOT_COPY = {
   descriptionPlaceholder: 'What this Bot is for',
   pins: 'Pinned projects',
   pinsHelp: 'The Bot also shows under these projects.',
-  /** The picker's trigger with nothing pinned; pinned projects show by name. */
   pinsNone: 'None',
-  // CAN-10683: pins outside the Bot's Personal/organization scope, which
-  // the next pin save drops. `where` is the scope's name.
   pinsOutOfScope: (where: string, projects: string): string =>
     `Pinned outside ${where}: ${projects}. Changing pinned projects unpins them.`,
+  pinsOwnerUnread: (projects: readonly string[]): string =>
+    projects.length === 1
+      ? `This Bot isn’t using ${projects.join('')} because the project’s owner can’t be read. The project stays pinned and counts again once its workspace.json can be read.`
+      : `This Bot isn’t using these projects because their owners can’t be read: ${projects.join(', ')}. They stay pinned and count again once each workspace.json can be read.`,
   instructions: 'Instructions',
   instructionsHelp:
     'Prefilled from the orchestration template and the template’s job, which follow the name and description until you edit them.',
 } as const;
 
-/**
- * The conversational New Bot setup (CAN-10617): the Bot's own lines, as the
- * onboarding bot steps say them, and the step controls.
- */
 export const NEW_BOT_SETUP_COPY = {
   hello: 'Hi! Let’s make me yours: give me a name and a face.',
   askJob: 'What should I start? Pick a template, or describe my job below.',
@@ -132,7 +104,7 @@ export const NEW_BOT_SETUP_COPY = {
     `Use the ${templateName} template.`,
   creating: 'Setting myself up…',
   done: (name: string, job: string): string =>
-    `Done. I’m **${name}**. My job: ${job}`,
+    `Done. I'm **${name}**. My job description: “${job}”`,
   editIdentity: 'Edit name and avatar',
   editJob: 'Edit job',
   saving: 'Saving…',
@@ -144,26 +116,21 @@ export const NEW_BOT_SETUP_COPY = {
   setupNotFinished:
     'I was created, but part of my setup wasn’t saved. Try again to finish it.',
   tryAgain: 'Try again',
-  // CAN-10625: the first job, sent into the new Bot's Primary chat. Fixed
-  // copy: it never repeats the job.
   firstJobSending: (name: string): string => `Sending to ${name}…`,
   firstJobNotShown: (name: string): string =>
     `${name} didn’t get this message.`,
   sendAgain: 'Send again',
-  // CAN-10626: a chat's create proposal, as one card that opens this setup.
   proposalUnnamed: 'A new Bot',
   setUpProposal: (name: string): string =>
     name === '' ? 'Set up' : `Set up ${name}`,
   openProposalBot: (name: string): string =>
     name === '' ? 'Open' : `Open ${name}`,
-  // CAN-10651: Back from a draft with edits asks first.
   discardTitle: 'Discard this new Bot?',
   discardMessage: 'What you entered so far won’t be kept.',
   discard: 'Discard',
   backWhileCreating: 'Creating your Bot…',
 } as const;
 
-/** CAN-10622: the New Bot setup's steps 3 (project) and 4 (how I start). */
 export const BOT_START_COPY = {
   askProject: 'Which project should I work in?',
   pickProject: 'Pick a project',
@@ -214,49 +181,33 @@ export const BOT_START_COPY = {
   },
   gmailNote: 'New email starts me once Gmail is connected in Claude.',
   gmailConnect: 'Connect Gmail in Claude',
-  /** Telegram's one event in step 4 (CAN-10623). */
   telegramMessages: 'Telegram messages',
   telegramChecking: 'Checking your Telegram connection…',
 } as const;
 
-/** Why a field can't be used, as one sentence. */
-/** CAN-10100: a Bot's Work at once in Bot settings. */
 export const BOT_WORK_AT_ONCE_COPY = {
   label: 'Work at once',
   description:
     'How many tasks this Bot can work on at the same time. Lowering it doesn’t stop tasks already running.',
-  /** What the skeleton announces while the value is read. */
   loading: 'Loading Work at once',
   loadFailed: 'Couldn’t load how many tasks this Bot works on at once.',
   unreadable:
     'Couldn’t save Work at once, because this Bot’s settings file couldn’t be read. Try again.',
 } as const;
 
-/** CAN-10174: a custom Bot's Resume after usage limits switch. */
 export const BOT_RESUME_AFTER_USAGE_LIMITS_COPY = {
   label: 'Resume after usage limits',
   description: 'Continue on its own after a usage limit clears.',
-  /** What the skeleton announces while the value is read. */
   loading: 'Loading Resume after usage limits',
   loadFailed: 'Couldn’t load whether this Bot resumes after usage limits.',
   unreadable:
     'Couldn’t save Resume after usage limits, because this Bot’s settings file couldn’t be read. Try again.',
 } as const;
 
-/**
- * Bot settings (BOTS-26): the Orchestrator's settings dialog, generalized.
- * Delete (BOTS-27, D6) is refused while the Bot has a running chat; it stops
- * everything else the Bot is doing first, as Archive does, then moves its
- * tasks to Archived and deleted; the default Bot can't be deleted. A task
- * it started in one of the person's projects is the person's (CAN-10391):
- * delete neither waits for it nor stops it. A start still held for a free
- * slot is dropped once the Bot is archived.
- */
 export const BOT_SETTINGS_COPY = {
   settings: 'Bot settings',
-  generalTab: 'General',
-  readOnlyTitle: 'Read-only here',
-  readOnlyBody: 'Change this Bot’s settings in the app on your computer.',
+  description: 'Description (optional)',
+  readOnlyBody: 'These settings are read-only. Edit them in the desktop app.',
   saveFailedTitle: 'Couldn’t save this Bot',
   deleteTitle: 'Delete Bot',
   deleteDescription:
@@ -276,13 +227,6 @@ export const BOT_SETTINGS_COPY = {
     'Adds the orchestration paragraphs that new Bots start with. Your own text stays as it is.',
 } as const;
 
-/**
- * Settings' Always allow Bot changes (CAN-9953). A consent: it names every
- * Bot, and both lists say exactly what `botProposalChangeDecision` does.
- * Change them together. Adding, changing, pausing and removing routines
- * never asks, whatever this switch says, so that is said only in the
- * description; a wake check is still a proposal and is listed.
- */
 export const BOT_ALWAYS_ALLOW_COPY = {
   label: 'Always allow Bot changes',
   description:
@@ -316,7 +260,6 @@ export const BOT_ALWAYS_ALLOW_COPY = {
   },
 } as const;
 
-/** Why a Bot settings Save failed, as one sentence. */
 export const BOT_SETTINGS_FAILURE_COPY = {
   name_conflict: 'Another Bot already uses this name.',
   unknown_project: 'A pinned project is no longer available.',
@@ -325,13 +268,9 @@ export const BOT_SETTINGS_FAILURE_COPY = {
   experiment_off: "Bots aren't available.",
   offline:
     'The change may not have been saved. Check the settings and try again.',
-  // Retention saves last, after the Bot's identity and instructions, so
-  // only it is named as unsaved (CAN-9525).
   settings_unreadable:
     'Couldn’t save how long to keep chats, because this Bot’s settings file couldn’t be read. Your other changes were saved.',
   fallback: 'The change wasn’t saved. Try again.',
-  // Plugins save on their own as soon as they change, so nothing else is
-  // claimed as saved.
   pluginsUnreadable:
     'Couldn’t save plugins, because this Bot’s settings file couldn’t be read. Try again.',
 } as const;
@@ -345,7 +284,6 @@ export const NEW_BOT_FIELD_ERRORS = {
   instructionsTooLong: 'These instructions are too long.',
 } as const;
 
-/** Why a Create failed, as one sentence. */
 export const NEW_BOT_FAILURE_COPY = {
   name_conflict: 'Another Bot already uses this name.',
   unknown_project: 'A pinned project is no longer available.',
@@ -354,7 +292,6 @@ export const NEW_BOT_FAILURE_COPY = {
   fallback: 'The Bot wasn’t created. Try again.',
 } as const;
 
-/** Why a Create failed, as one sentence. */
 export function newBotFailureCopy(reason: BotsWriteFailureReason): string {
   switch (reason) {
     case 'name_conflict':
@@ -367,23 +304,12 @@ export function newBotFailureCopy(reason: BotsWriteFailureReason): string {
   }
 }
 
-/**
- * Migrate into a Bot (CAN-9530): a legacy Orchestrator task moves into a new
- * Bot of its own and is archived; the task's handoff waits in the Bot's chat
- * as a draft (CAN-9556).
- */
 export const MIGRATE_TO_BOT_COPY = {
   action: 'Migrate into a Bot',
   title: 'Migrate into a Bot',
-  /** Follows the quoted task title, which the dialog masks for replay. */
   bodyAfterTitle:
     'moves into a new Bot of its own in the Bots list, and the task is archived. The Bot’s chat then has a handoff from this task as a draft for you to send. You can restore the task from Archived and deleted.',
-  /** Followed by the Bot's name while main holds this task's migration. */
   archiveIntoPrefix: 'Archive into',
-  /**
-   * The sidebar's entry for a migration main still holds, followed by the
-   * quoted Bot name; its action is Try again (CAN-9556 Rule P).
-   */
   pendingEntryPrefix: 'Still finishing the migration into',
   moreOptions: 'More options',
   confirm: 'Migrate',
@@ -391,14 +317,9 @@ export const MIGRATE_TO_BOT_COPY = {
   tryAgain: 'Try again',
   cancel: 'Cancel',
   failedTitle: 'Couldn’t migrate this task',
-  /** A step's outcome isn't known yet; Try again continues from it. */
   pending: 'Still finishing. Try again to complete it.',
 } as const;
 
-/**
- * Why a migration stopped, one sentence per step it stopped at; the task
- * stays where it is.
- */
 export const MIGRATE_TO_BOT_FAILURE_COPY = {
   admission: 'This task can’t be migrated right now.',
   create: 'The Bot wasn’t created. Try again.',
@@ -407,39 +328,27 @@ export const MIGRATE_TO_BOT_FAILURE_COPY = {
   archive: 'The new Bot is ready, but this task wasn’t archived. Try again.',
 } as const;
 
-/**
- * Why a migration stopped, one sentence per reason the host names (CAN-9556);
- * a reason without its own line shows its step's line above.
- */
 export const MIGRATE_TO_BOT_REASON_COPY = {
   no_conversation: 'This task has no conversation to hand off.',
   handoff_model_unavailable:
     'The handoff summary model isn’t available. Choose another in Settings, then try again.',
   handoff_failed: 'The handoff couldn’t be written. Try again.',
-  /** Refused before any call: even an empty draft can't hold it. */
   handoff_too_long:
     'The handoff is too long for a chat draft, so this task wasn’t migrated.',
   instructions_not_saved:
     'The Bot was created, but its instructions weren’t saved. Try again to save them.',
   destination_unavailable:
     'The new Bot or its chat isn’t available, so this task wasn’t archived. Check the Bot, then try again.',
-  /**
-   * `bot_inactive` from the archive step or later: main may already have
-   * archived the task before it found the Bot gone (Rule J), so this line
-   * holds either way.
-   */
   destination_removed:
     'The new Bot isn’t available anymore. If this task was archived, you can restore it from Archived and deleted.',
   archive_failed:
     'The new Bot is ready, but this task wasn’t archived. Try again.',
   source_removed:
     'Another app action removed this task first. The new Bot is in the Bots list.',
-  /** A turn or background work ran when the archive began. */
   task_busy:
     'This task is still working, so it wasn’t archived. Try again when it finishes.',
 } as const;
 
-/** Each kind of activity an archive stops, in the order it stops them. */
 export const BOT_ARCHIVE_STEP_LABELS = {
   schedules: 'Schedules',
   workflow_runs: 'Workflow runs',
@@ -448,7 +357,6 @@ export const BOT_ARCHIVE_STEP_LABELS = {
   watchers: 'Watchers and wakeups',
 } as const;
 
-/** One step's state under its label. */
 export const BOT_ARCHIVE_STEP_COPY = {
   stopping: (remaining: number, found: number): string =>
     `Stopping, ${remaining} of ${found} left`,
@@ -460,28 +368,17 @@ export const BOT_ARCHIVE_STEP_COPY = {
       : `Could not be stopped, ${remaining} still running`,
 } as const;
 
-/**
- * The creator mark on work a Bot created (BOTS-21).
- * "Monitoring" is the Bot following the item's activity in its Primary chat.
- */
 export const BOT_CREATOR_COPY = {
-  // The mark's accessible name is "Open" followed by the Bot's masked name.
   open: 'Open',
   createdAndMonitoring: (name: string): string =>
     `${name} created this and is monitoring it.`,
   created: (name: string): string => `${name} created this.`,
-  // The monitor list could not be read: say so rather than "not monitoring".
   createdMonitoringUnknown: (name: string): string =>
     `${name} created this. Monitoring could not be checked.`,
   stopMonitoring: 'Stop monitoring',
   stopFailed: 'Monitoring could not be stopped. Try again.',
 } as const;
 
-/**
- * A Bot task held until its Bot has a free slot (CAN-10290, Sergii's design
- * 2026-12-16): one quiet line in its chat and a quiet row status. Waiting is
- * a state, not a failure, so nothing here reads as an error.
- */
 export const BOT_HELD_TASK_COPY = {
   title: 'Waiting for a free slot',
   limit: (workAtOnce: number): string =>
@@ -491,30 +388,59 @@ export const BOT_HELD_TASK_COPY = {
   status: 'Waiting',
 } as const;
 
-/**
- * A Bot's monitors listed in the background tray and the Workflows panel
- * (CAN-8332). A row names the task, then the Bot ("Monitored by" and the
- * Bot's masked name).
- */
+export const BOT_SIGN_IN_COPY = {
+  regionLabel: 'Sites that need you to log in',
+  title: (site: string): string => `${site} needs you to log in`,
+  skipped: (botName: string): string =>
+    `${botName} couldn't use it in that run.`,
+  openOnComputer: (botName: string): string =>
+    `Open ${botName} in the app on your computer to log in.`,
+  lastNeeded: (when: string, runTitle: string | null): string =>
+    runTitle === null
+      ? `Last needed ${when}`
+      : `Last needed ${when} in ${runTitle}`,
+  dismiss: 'Dismiss',
+  markDone: 'Mark done',
+  open: 'Open and log in',
+  saving: 'Saving',
+  failed: "Couldn't save that. Try again.",
+  dot: (sites: readonly string[]): string =>
+    sites.length === 1
+      ? `Needs you to log in to ${sites[0]}`
+      : `Needs you to log in to ${sites.length} sites`,
+  markedDoneTitle: (site: string): string => `${site} marked done`,
+  markedDoneMessage: (botName: string): string =>
+    `${botName} uses your login on its next run.`,
+  notificationTitle: (botName: string, site: string): string =>
+    `${botName} needs you to log in to ${site}`,
+  notificationBody: (site: string, runTitle: string | null): string =>
+    runTitle === null
+      ? `It couldn't use ${site} in its last run.`
+      : `It couldn't use ${site} in ${runTitle}.`,
+} as const;
+
+export function botSignInSite(origin: string): string {
+  try {
+    const host = new URL(origin).host;
+    return host.startsWith('www.') ? host.slice(4) : host;
+  } catch {
+    return origin;
+  }
+}
+
 export const BOT_MONITOR_LIST_COPY = {
-  // The Workflows panel's kind word, as it says "Watcher" for a watcher.
   kind: 'Monitor',
   filter: 'Monitors',
   monitoredBy: 'Monitored by',
-  // A Bot the directory cannot name (rows list only live Bots).
   unnamedBot: 'a Bot',
-  // A monitor whose task title the host could not read.
   untitledTask: 'Untitled task',
   openTask: 'Open task',
   stopMonitoring: BOT_CREATOR_COPY.stopMonitoring,
   stopFailed: BOT_CREATOR_COPY.stopFailed,
-  // The monitor list could not be read: say so rather than list none.
   unchecked: 'Bot monitors could not be checked.',
-  // The Library's search and filter match nothing while it lists monitors.
   noMatch: 'No workflows, watchers or monitors match.',
 } as const;
 
-/** Why a sidebar placement write failed, as one sentence. */
 export const BOTS_WRITE_FAILURE_COPY = {
   revision_conflict: 'It changed somewhere else. Try again.',
   unknown_project: 'That project is no longer available.',
@@ -526,10 +452,8 @@ export const BOTS_WRITE_FAILURE_COPY = {
   fallback: 'Try again in a moment.',
 } as const;
 
-/** Where a Bot lives: Personal or one organization (CAN-10684). */
 export const BOT_SCOPE_COPY = {
   livesIn: 'Lives in',
-  // A Bot saved before scopes that nothing places yet.
   notChosen: 'Not chosen yet',
   moveTo: 'Move to…',
   moveTitle: 'Move this Bot to',
@@ -537,8 +461,6 @@ export const BOT_SCOPE_COPY = {
   moving: 'Moving…',
   cancel: 'Cancel',
   unpinnedTitle: 'These pinned projects will be unpinned',
-  // Asked on the first click of a Bot saved before scopes, when nothing
-  // tells which of the person's scopes it belongs to.
   belongsTitle: (name: string): string => `Where does ${name} belong?`,
   belongsDetail:
     'Afterwards it’s listed only where you choose. Its routines and triggers keep running either way.',
@@ -547,7 +469,6 @@ export const BOT_SCOPE_COPY = {
   moveFailed: 'Couldn’t move this Bot. Close this and try again.',
 } as const;
 
-/** Publish update's "what changed" for a shared Bot (CAN-10655). */
 export const BOT_PUBLISH_CHANGES_COPY = {
   unavailable:
     'Couldn’t load what changed. Publishing sends the Bot as it is now.',
@@ -569,10 +490,6 @@ export const BOT_PUBLISH_CHANGES_COPY = {
   otherDetail: 'Settings that aren’t listed here changed',
 } as const;
 
-/**
- * CAN-10682: Hide from sidebar's choice to pause a Bot's routines and
- * triggers, its Paused mark and Resume.
- */
 export const BOT_PAUSE_COPY = {
   hideTitlePrefix: 'Hide',
   hideChoices: 'What happens to its work',
@@ -585,8 +502,6 @@ export const BOT_PAUSE_COPY = {
   cancel: 'Cancel',
   pausedTitle: 'Paused',
   pausedDetail: 'Its routines and triggers don’t run.',
-  // A pause whose schedules weren't all turned off yet (main retries it at
-  // the next start, or Try again now).
   pauseUnfinishedDetail:
     'Pausing didn’t finish, so some routines may still run.',
   pauseAgain: 'Try again',
@@ -596,15 +511,11 @@ export const BOT_PAUSE_COPY = {
   resumeFailed: 'Couldn’t resume this Bot. Try again.',
 } as const;
 
-/** Share a Bot (CAN-9525). */
 export const BOT_SHARE_COPY = {
-  // CAN-9529: a newer version of a shared Bot's copy.
   updateAvailable: 'Update available',
-  // CAN-10655: the notice names the change and what Update keeps.
   newVersion: (name: string): string => `New version of ${name}`,
   newVersionDetail:
     'Its creator published an update. Your copy stays as it is until you update.',
-  // CAN-10655: `source-gone`, the share stopped or this account can't see it.
   noUpdates: (name: string): string =>
     `${name} isn’t getting updates right now. Its creator may have stopped sharing it, or you may have lost access. Your copy keeps working.`,
   ok: 'OK',
@@ -616,32 +527,22 @@ export const BOT_SHARE_COPY = {
   instructionsEmpty: 'No instructions yet.',
   pluginCount: (count: number): string =>
     count === 1 ? '1 plugin' : `${String(count)} plugins`,
-  // With a GitHub source listed. A saved plugin list can't tell that a
-  // repository is private, so the person checks the names (CAN-9924).
   pluginSourcesVisible:
     'People who open this Bot can see these names and sources, including any private repository names.',
-  // Neutral counts, as for plugins: adding a shared Bot's routines on the
-  // other side is CAN-9833, so this copy promises nothing about them.
   routineCount: (count: number): string =>
     count === 1 ? '1 routine' : `${String(count)} routines`,
   workflowRoutines: 'Workflow routines',
-  // The whole text travels; only the values set on the routine stay behind.
   workflowTextShared:
     'Each workflow’s whole text is shared, including its prompts and default values. Values you set on a routine aren’t shared, only their names.',
   notIncluded: 'Not included',
   exclusionReason: {
     'local-only': 'only on this computer',
-    // Its marketplace may be removed, or never or badly loaded: the place to
-    // look is the same, and Share never loads the list itself.
     'not-in-catalog':
       'not in this computer’s plugin list. Check your marketplaces in Customize',
     'not-set-up': 'not set up yet',
     'project-target': 'sends to one task',
     'if-command': 'has a custom condition',
     'one-time': 'runs only once',
-    // A workflow routine travels (CAN-9550) unless its workflow is in a
-    // project or the cloud, came from a share, can't be read, or isn't set to
-    // this Bot. One the install check refuses says why itself.
     workflow: 'runs a workflow that can’t be shared with the Bot',
     'agent-limits':
       'runs with its agent’s limits. Save the workflow yourself to share it',
@@ -652,8 +553,6 @@ export const BOT_SHARE_COPY = {
     'too-many': `over the ${String(SHARED_BOT_MAX_ROUTINES)} routine limit`,
     'not-installable': 'can’t be added on another computer',
   },
-  // CAN-10029: every problem in one callout and one table, never one line
-  // each. Any problem blocks Share until it is fixed.
   problems: (count: number): string =>
     count === 1
       ? '1 problem to fix before sharing'
@@ -668,7 +567,6 @@ export const BOT_SHARE_COPY = {
     email: 'Has an email address. Remove it to share this Bot.',
   },
   fixProblemsFirst: 'Fix the problems below to share this Bot.',
-  // CAN-10030: AI rewrites flagged lines; nothing is saved until Apply.
   fix: 'Fix',
   fixAll: 'Fix all',
   fixing: 'Fixing…',
@@ -680,7 +578,6 @@ export const BOT_SHARE_COPY = {
   fixDiscard: 'Discard',
   fixChanged: 'The instructions changed. Fix again.',
   fixSaveFailed: 'Couldn’t save the instructions.',
-  // Fixed copy: it never repeats the instructions or what the model wrote.
   fixErrors: {
     no_access:
       'Fixing needs access to a model. Check your provider in Settings.',
@@ -700,7 +597,6 @@ export const BOT_SHARE_COPY = {
     count === 1 ? '1 line' : `${String(count)} lines`,
   instructionsOnly: 'Instructions only',
   sharedWithIt: 'Shared with it',
-  // CAN-9924 rule O: the repositories themselves, which may be private.
   gitHubSources: (repos: readonly string[]): string =>
     `People who open this Bot can see its plugin sources: ${repos.join(', ')}.`,
   field: {
@@ -720,10 +616,8 @@ export const BOT_SHARE_COPY = {
   unconfirmedShare:
     'Couldn’t confirm whether this Bot is still shared. This account may have lost access to the team or organization it was shared with. Forget this share to stop tracking it here; anyone who still has access keeps it.',
   forgetShare: 'Forget this share',
-  /** Rule Q″: the share read cancelled an earlier Share that didn't finish. */
   earlierShareCancelled:
     'Your earlier share didn’t finish, so it was cancelled. Share again to share it.',
-  /** Rule U: the share couldn't be read or confirmed gone; nothing stopped. */
   deleteAnyway: 'Delete anyway',
   archiveAnyway: 'Archive anyway',
   deleteAnywayForgets:
@@ -733,7 +627,6 @@ export const BOT_SHARE_COPY = {
   loading: 'Checking what this Bot shares…',
 } as const;
 
-/** The shared Bot preview (CAN-9526): web page, install modal, share dialog. */
 export const SHARED_BOT_PREVIEW_COPY = {
   byAuthor: (username: string): string => `by @${username}`,
   showDetails: 'Show details',
@@ -742,18 +635,13 @@ export const SHARED_BOT_PREVIEW_COPY = {
   needs: 'Needs',
   needsNothing: 'No plugins or skills.',
   needKind: { skill: 'Skill', plugin: 'Plugin' },
-  // Where a plugin or skill comes from, when it isn't a GitHub repository.
   source: {
     builtIn: 'Built in',
     codexCatalog: 'Codex catalog',
     otherCodex: 'Another Codex marketplace',
   },
   routines: 'Routines',
-  // CAN-9833 and CAN-9819: a routine runs only once the person turns it
-  // on, in the Add dialog's "Turn on routines" or later in the app.
   routinesArrivePaused: 'Each routine runs only after you turn it on.',
-  // CAN-9550: what a workflow routine runs, the same in Share, in Add and on
-  // the Bot's page.
   workflowRoutines: 'Workflow routines',
   workflowSteps: (steps: readonly string[]): string =>
     `Uses: ${steps.join(', ')}`,
@@ -767,17 +655,13 @@ export const SHARED_BOT_PREVIEW_COPY = {
   showWorkflow: 'Show workflow',
   workflowRoutinesArriveOff:
     'They’re added turned off. Review each workflow, then turn its routine on. Times are in your time zone, and inputs start with the workflow’s defaults.',
-  // Next to "Turn on routines", which covers chat routines only.
   turnOnRoutinesNotWorkflows:
     'This doesn’t turn on the workflow routines. Each stays off until you review it.',
   neverIncluded: 'Never included',
-  // CAN-9819: the Add dialog's consent, ticked by default.
   turnOnRoutines: 'Turn on routines',
   turnOnRoutinesOn: 'They run on their schedules once the Bot is added.',
   turnOnRoutinesOff:
     'They’re added turned off. Review and turn on each one in the Bot’s routines.',
-  // After Add: the shared plugins and skills it couldn't install, and which
-  // of them were pinned to a commit that couldn't be downloaded (CAN-10045).
   notInstalled: (
     names: readonly string[],
     reviewedUnavailable: readonly string[],
@@ -793,10 +677,6 @@ export const SHARED_BOT_PREVIEW_COPY = {
   },
 } as const;
 
-/**
- * A shared Bot's landing card on the web (CAN-10052): one line of chips that
- * sums up what it carries; each chip opens a dialog with that part in full.
- */
 export const SHARED_BOT_LANDING_COPY = {
   chipInstructions: 'Instructions',
   chipPlugins: (count: number): string =>
@@ -809,37 +689,26 @@ export const SHARED_BOT_LANDING_COPY = {
   skillsTitle: 'Skills',
   sharedWithTeam: 'Shared with your team',
   sharedWithOrganization: 'Shared with your organization',
-  // Said above Add, which names the app.
   addConsent: (addLabel: string): string =>
     `By clicking “${addLabel}”, you get your own copy.`,
   terms: 'Terms',
 } as const;
 
-/**
- * An organization's suggested Bot in the member's Bots list (CAN-9818). The
- * row names who suggests it in its tooltip; Turn on opens the normal Add dialog, and Hide
- * takes the row away for this member only.
- */
 export const SUGGESTED_BOT_COPY = {
   suggestedBy: (organizationName: string | null): string =>
     organizationName === null || organizationName.trim() === ''
       ? 'Suggested by your organization'
       : `Suggested by ${organizationName}`,
   turnOn: 'Turn on',
-  /** The ✓ icon's tooltip; the source line is otherwise only the row's. */
   turnOnTooltip: (source: string): string => `Turn on · ${source}`,
-  /** Read with the Bot's name after it. */
   hideSuggestion: 'Hide suggestion',
-  /** The preview's Hide suggestion button while it is answered (CAN-10751). */
   hiding: 'Hiding…',
   hideFailed: 'Couldn’t hide this Bot. Try again.',
 } as const;
 
-/** A custom Bot's Triggers tab (CAN-10216). */
 export const BOT_TRIGGERS_COPY = {
   tab: 'Triggers',
   tabsLabel: 'Trigger source',
-  /** New trigger's dialog for one source. */
   add: (count: number): string =>
     count > 1 ? `Add ${String(count)} triggers` : 'Add',
   allAdded: (source: string): string =>
@@ -847,12 +716,7 @@ export const BOT_TRIGGERS_COPY = {
   cancel: 'Cancel',
   close: 'Close',
   save: 'Save',
-  /** New trigger's GitHub step: pins the picked project, then the events. */
   continue: 'Continue',
-  /**
-   * The add and edit dialogs' titles: fixed words and a source or event
-   * name only, never the person's own words.
-   */
   dialog: {
     add: (source: string): string => `New ${source} trigger`,
     edit: (event: string): string => `Edit “${event}”`,
@@ -863,7 +727,6 @@ export const BOT_TRIGGERS_COPY = {
     webhook: 'Webhook',
     gmail: 'Gmail',
   },
-  /** A source's heading before it is set up: what it does, verb first. */
   notSetUp: {
     linear: 'Start when Linear issues change',
     github: 'Start when something happens on GitHub',
@@ -875,7 +738,6 @@ export const BOT_TRIGGERS_COPY = {
     linear: 'Connect Linear and pick which issues I watch.',
     github: 'Pick a project and the events I react to.',
     githubNoPins: 'Pin a project first, then pick the events I react to.',
-    /** GitHub with the project picker inline (CAN-10616 P7). */
     githubPickProject: 'Pick a project and the events I react to.',
     webhook: 'Get a URL that any app can call to start me.',
     gmail: 'Turn it on and I start when new mail reaches your inbox.',
@@ -896,13 +758,8 @@ export const BOT_TRIGGERS_COPY = {
     call: 'Webhook call',
     new_mail: 'New email',
   },
-  /**
-   * CAN-10493: a source not set up on a Bot made from a template. The
-   * template's name is the catalog's, never typed by a person.
-   */
   suggestedBy: (templateName: string, events: readonly string[]): string =>
     `Suggested by ${templateName}: ${events.join(', ')}`,
-  /** GitHub's event lines, before any project is pinned. */
   pinnedProjects: 'its pinned projects',
   webhookAvailableSoon: 'Available soon',
   webhookUrlLoading: 'Loading the webhook URL',
@@ -931,11 +788,8 @@ export const BOT_TRIGGERS_COPY = {
   unreadable:
     'Couldn’t save, because this Bot’s settings file couldn’t be read. Try again.',
   saveFailed: 'The change wasn’t saved. Try again.',
-  /** The inline project picker's placeholder (CAN-10616 P7). */
   pickProject: 'Pick a project',
-  /** The inline project picker's pin was refused (CAN-10616 P7). */
   pinFailed: 'The project wasn’t pinned. Try again.',
-  /** Where triggers can't be changed: web Remote Control (CAN-10466). */
   readOnly: {
     title: 'Read-only here',
     body: 'Change this Bot’s triggers in the app on your computer.',
@@ -946,10 +800,8 @@ export const BOT_TRIGGERS_COPY = {
     unsupported:
       'Update the app on your computer to see this Bot’s triggers here.',
     gmailUnknown: 'Gmail settings can’t be shown for this computer.',
-    /** A filter field with nothing set. */
     notSet: 'Not set',
   },
-  /** Setting this computer up from the Linear and Webhook tabs (CAN-10271). */
   thisComputer: {
     line: 'Linear and webhooks reach your Bots through this computer. Set it up once to continue.',
     action: 'Set up this computer',
@@ -960,28 +812,23 @@ export const BOT_TRIGGERS_COPY = {
       `Your other devices and ${appName} agents can then reach and control this computer, including running commands.${allowsUpdates ? ' Your other devices can also install its app updates.' : ''} You can turn this off in Settings, under Remote control.`,
     confirm: 'Set up',
   },
-  /** The Linear tab's connection for this computer (CAN-10221). */
   linear: {
     turnOn: 'Turn on',
     connectAgain: 'Connect again',
     connectHere: 'Connect this computer',
     connecting: 'Opening Linear…',
-    /** Stops waiting for the browser (CAN-10457). */
     cancel: 'Cancel',
     retry: 'Try again',
     signedOut:
       'Log in first, then connect Linear and pick which issues I watch.',
-    /** Signed out, where this window can log in (CAN-10689). */
     logIn: 'Log in',
     logInTitle: 'Log in to connect Linear',
     logInToast: 'You’re logged in. You can connect Linear now.',
     loadFailed: 'Couldn’t check your Linear connection.',
     unavailable: 'Linear isn’t available for your account.',
-    /** Only where the host can't set this computer up in place. */
     notPaired:
       'Linear can’t reach this computer yet. Set it up for agents in Settings.',
     continueInBrowser: 'Finish connecting to Linear in your browser.',
-    /** Around the linked workspace's name, which is shown masked. */
     connectedTo: ['Connected to ', ' in Linear.'] as const,
     connectedAnyWorkspace: 'Connected to Linear.',
     disconnect: 'Disconnect',
@@ -990,15 +837,12 @@ export const BOT_TRIGGERS_COPY = {
     disconnectBody:
       'Linear events stop starting your Bots on this computer. You can connect again at any time.',
     needsAttention: 'Your Linear connection needs attention.',
-    /** The Linear app's name in a workspace: its assignee and installs. */
     appName: LINEAR_APP_NAME,
     askAdminAnyWorkspace: `Ask a Linear admin to install the ${LINEAR_APP_NAME} app.`,
-    /** Around the workspace's name, which is shown masked. */
     askAdmin: [
       `Ask a Linear admin to install the ${LINEAR_APP_NAME} app in `,
       '.',
     ] as const,
-    /** Around the other computer's name, which is shown masked. */
     elsewhere: ['Linear starts Bots on ', '.'] as const,
     moveBody: [
       'Bots on ',
@@ -1020,10 +864,6 @@ export const BOT_TRIGGERS_COPY = {
     sharedHandle:
       'Its name has no letters or numbers, so other such Bots share this too.',
   },
-  /**
-   * The Telegram tab (CAN-10499). Telegram's own states (paused, needs
-   * attention, unavailable, not listening) use the Connections page's words.
-   */
   telegram: {
     tab: 'Telegram',
     answer: 'Answer Telegram messages',
@@ -1031,19 +871,14 @@ export const BOT_TRIGGERS_COPY = {
     turningOn: 'Turning on…',
     retry: 'Try again',
     loadFailed: 'Couldn’t check your Telegram connection.',
-    /** Around the Telegram account's name. */
     unknownComputer: ['Telegram connected as ', '.'] as const,
-    /** Around the account's name, then the computer. */
     ready: ['Connected as ', ' on '] as const,
     thisComputer: 'this computer',
-    /** Web Remote Control, when the computer is too old to say. */
     answersUnknown: 'Update the app on your computer to see this here.',
-    /** The setup steps (T6) and the ready tab's worked example (T9). */
     steps: {
       notSetUpLine:
         'Telegram reaches your Bots through this computer. Set it up once to continue.',
       connectTitle: 'Connect Telegram',
-      /** Around the Bot's name. */
       connectLine: [
         'Link your Telegram account so you can message ',
         ' from your phone.',
@@ -1055,11 +890,8 @@ export const BOT_TRIGGERS_COPY = {
       waiting: 'Waiting for Telegram…',
       connectFailed: 'Telegram wasn’t connected. Try again.',
       elsewhereShared: 'Telegram goes to your other computer',
-      /** Followed by the computer's name. */
       elsewhereNamed: ['Telegram goes to '],
-      /** Around the Bot's name. */
       elsewhereLine: ['Send it here so ', ' can answer on this computer.'],
-      /** Web Remote Control: after the Bot's name, around its computer's. */
       elsewhereControlled: [' runs on ', ', so it doesn’t get these messages.'],
       sendHere: 'Send Telegram here',
       sending: 'Moving…',
@@ -1079,24 +911,17 @@ export const BOT_TRIGGERS_COPY = {
       cancel: 'Cancel',
       theBot: 'the Telegram bot',
       messageIntro: 'Message ',
-      /** Each after the Bot's name. */
       exampleReplies: ' replies',
       exampleKeeps: ' keeps answering until you name another Bot',
-      /** The example's first message: the Bot's name, then this. */
       exampleHi: ', hi',
       exampleNext: 'what’s next?',
       groupIntro: 'In a group, mention ',
       groupOutro: ' first.',
     },
   },
-  /**
-   * The Gmail tab (CAN-10507). The status line only ever names fixed kinds
-   * from the computer's poller (CAN-10506), never mail or filter text.
-   */
   gmail: {
     eventLine:
       'New email that matches the filter below starts this Bot. Anyone can send email, so these runs are read only.',
-    /** New trigger's checkbox: the filter is set in the row's Edit. */
     addLine:
       'New email that matches its filter starts this Bot. Anyone can send email, so these runs are read only.',
     filterTitle: 'Filter',
@@ -1129,7 +954,6 @@ export const BOT_TRIGGERS_COPY = {
     checked: (ago: string): string =>
       `Gmail was checked ${ago}. It’s checked every 10 minutes while the app is open.`,
     stale: (ago: string): string => `Gmail was last checked ${ago}.`,
-    /** The check's age in its first minute. */
     justNow: 'just now',
     notLinked:
       'Gmail isn’t connected in Claude, or you aren’t logged in to Claude.',
@@ -1155,76 +979,28 @@ export const BOT_TRIGGERS_COPY = {
   },
 } as const;
 
-/**
- * A Bot's conversations (CAN-10248): its Primary chat, pinned first under a
- * stable role name that a generated title never replaces (the wording the
- * mobile app's Primary chat row uses), and its other chats, Tasks and
- * messaging channel conversations, found from the Bot page.
- */
 export const BOT_CONVERSATIONS_COPY = {
   primaryChat: 'Primary chat',
-  primaryChatDetail: 'Your ongoing conversation',
-  open: 'Conversations',
-  panelLabel: (botName: string): string => `${botName} conversations`,
-  searchLabel: 'Search conversations',
-  searchPlaceholder: 'Search conversations',
-  filterLabel: 'Show',
-  filterAll: 'All',
-  filterChats: 'Chats',
-  filterTasks: 'Tasks',
-  filterChannels: 'Channels',
-  filterAttention: 'Needs you',
-  sourceChat: 'Chat',
-  sourceTask: 'Task',
-  /** A Task's chat count in its row, when it has more than one. */
-  taskChats: (count: number): string => `${count} chats`,
-  noMatches: 'No conversations match.',
-  /** The row closing a list capped to its most recent conversations. */
-  showAll: 'Show all conversations',
-  /** How many conversations that row holds back. */
-  hiddenCount: (count: number): string => `${count} more`,
-  /** A conversation's ••• menu beside its row. */
   rowActions: 'Conversation actions',
-  /** A conversation tab's menu: takes the tab off the strip, archives nothing. */
   closeTab: 'Close tab',
   archive: 'Archive',
-  working: 'Working',
   unread: 'Unread',
-  needsAttention: 'Needs your answer',
-  /** A conversation tab whose chat asks the person something: the grid's own label. */
   questionWaiting: 'Question waiting',
-  /**
-   * What the ⌄'s dot stands for, spoken after its name: the other
-   * conversations with something new, a waiting answer outranking unread
-   * replies.
-   */
-  countLabel: (count: number, needsAttention: boolean): string =>
-    needsAttention
-      ? `${count} ${count === 1 ? 'needs' : 'need'} you`
-      : `${count} unread`,
 } as const;
 
-/**
- * A custom Bot's Schedules tab (CAN-10489 slice 2, CAN-10510): the routines
- * that start this Bot on a schedule, as `BotSchedulesPanel` lists them.
- */
 export const BOT_SCHEDULES_COPY = {
   tab: 'Schedules',
   loading: 'Loading schedules',
   loadFailed: 'Couldn’t load this Bot’s schedules.',
-  /** The computer answered that Bots are off there (web Portal). */
   off: 'Bots are off on your computer.',
   emptyTitle: 'No schedules yet',
-  /** Where schedules can't be changed: web Remote Control. */
   readOnly: {
     title: 'Read-only here',
     body: 'Change this Bot’s schedules in the app on your computer.',
-    /** The computer is older and doesn't serve the read (CAN-10513). */
     unsupported:
       'Update the app on your computer to see this Bot’s schedules here.',
   },
   timeZone: (zone: string): string => `Times are in ${zone}.`,
-  /** A one-time schedule's date and time, as `formatOneTimeTrigger` says it. */
   once: (when: string): string => `Once, ${when}`,
   onceUnknownTime: 'Once',
   unknownSchedule: 'This schedule can’t be shown here',
@@ -1246,7 +1022,6 @@ export const BOT_SCHEDULES_COPY = {
   },
   deleteTitle: 'Delete this schedule?',
   deleteBody: 'It stops running, and it’s removed from Workflows.',
-  /** The editor's preset picker (CAN-10511). */
   picker: {
     repeats: 'Repeats',
     hourly: 'Every hour',
@@ -1254,7 +1029,6 @@ export const BOT_SCHEDULES_COPY = {
     weekdays: 'Every weekday',
     weekly: 'Every week',
     custom: 'Custom',
-    // Custom's own field, where a host shows none of its own.
     cron: 'Cron expression',
     cronHint:
       'Minute, hour, day of month, month, day of week. Example: 0 9 * * 1-5',

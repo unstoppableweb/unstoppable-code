@@ -13,8 +13,6 @@ async function directory(path: string): Promise<boolean> {
   }
 }
 
-// Complete the copy before opening any legacy replica. Never publish a
-// partial backup, follow links, or write over a previous handoff.
 export async function backupMemoryReplicas(root: string): Promise<void> {
   const source = join(root, 'memory-replicas');
   const backups = join(root, 'backups');

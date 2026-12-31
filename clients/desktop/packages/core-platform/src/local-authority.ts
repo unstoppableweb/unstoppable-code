@@ -7,7 +7,6 @@ import {
 } from '@canopy/core-runtime/node/relocation/transition';
 import { isFullyQualified } from './paths';
 
-/** Closed reason an `invalid_root` refusal came from the filesystem, not the root's shape. */
 export type LocalAuthorityRootCause = 'root_missing' | 'root_denied';
 
 export class LocalAuthorityIdentityError extends Error {
@@ -20,14 +19,9 @@ export class LocalAuthorityIdentityError extends Error {
   }
 }
 
-/** Trusted host observation only; never accept these inputs from a renderer. */
 export interface LocalAuthorityObservation {
   readonly platform: string;
   readonly getuid: () => number | undefined;
-  /**
-   * Windows only: the host's trusted TokenUser observer
-   * (`windowsPrincipalObserver` over its selected helper path). Absent refuses.
-   */
   readonly windowsPrincipal?: () => Promise<string>;
 }
 
@@ -36,7 +30,6 @@ export interface LocalAuthorityIdentity {
   readonly canonicalDataRoot: string;
 }
 
-/** This process's platform and user, plus a host-selected Windows principal. */
 export function hostLocalAuthorityObservation(
   windowsPrincipal?: () => Promise<string>,
 ): LocalAuthorityObservation {
@@ -47,10 +40,6 @@ export function hostLocalAuthorityObservation(
   };
 }
 
-/**
- * Canonical SID text: revision 1, an unsigned decimal 48-bit identifier
- * authority and 0..15 unsigned decimal 32-bit subauthorities, no leading zeroes.
- */
 export function isCanonicalWindowsSid(sid: string): boolean {
   const row = /^S-1-(0|[1-9]\d{0,14})((?:-(?:0|[1-9]\d{0,9})){0,15})$/.exec(
     sid,
@@ -85,20 +74,10 @@ async function observePrincipal(
       if (uid !== undefined && Number.isSafeInteger(uid) && uid >= 0)
         return ['posix-uid', uid];
     }
-  } catch {
-    // Observer failures carry no detail past the fixed refusal.
-  }
+  } catch {}
   throw new LocalAuthorityIdentityError('principal_unavailable');
 }
 
-/**
- * SHA-256 of the UTF-8 JSON tuple
- * ["canopy.local-authority", 1, brandId, canonicalDataRoot, principal], where
- * principal is ["posix-uid", uid] on Darwin and Linux and
- * ["windows-sid", canonical SID text] on Windows. JSON boundaries and the
- * version tag prevent ambiguous concatenation. This authority digest is
- * separate from the transport's existing root-only hash.
- */
 export async function deriveLocalAuthorityIdentity(
   input: { readonly brandId: string; readonly dataRoot: string },
   observation: LocalAuthorityObservation = hostLocalAuthorityObservation(),
@@ -127,8 +106,6 @@ async function deriveAuthorityForPrincipal(
   input: { readonly brandId: string; readonly dataRoot: string },
   principal: Principal,
 ): Promise<LocalAuthorityIdentity> {
-  // Root rules follow the filesystem that resolves the root: on Windows,
-  // drive or UNC only, never drive-relative, rooted-only or a device namespace.
   const qualified = (path: string): boolean =>
     process.platform === 'win32'
       ? isFullyQualified('win32', path)
@@ -168,7 +145,6 @@ function authorityIdentity(
   return { authorityId, canonicalDataRoot };
 }
 
-/** Trusted cold host only: project the absent destination using its real parent. */
 export async function observeLocalAuthorityRelocation(
   input: {
     brandId: string;

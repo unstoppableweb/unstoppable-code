@@ -15,8 +15,6 @@ import {
   CODEX_MCP_STDIO_LAUNCHER_COMMAND,
 } from './mcp-stdio-auth';
 import { ensureCodexMcpBrokerRuntimeDir } from './mcp-runtime-dir';
-import type { McpAvailabilityObserver } from './mcp-availability-observer';
-import { observeMcpStdio } from './mcp-stdio-observer';
 import {
   relayGovernedMcpStdio,
   type CodexStdioMcpToolCallGate,
@@ -38,7 +36,6 @@ export interface CodexStdioMcpLaunchRequest {
   command: string;
   args?: string[];
   cwd?: string;
-  /** Explicit base for restricted delegated routes; ordinary routes use the host profile. */
   baseEnv?: Record<string, string>;
   env?: Record<string, string>;
 }
@@ -55,9 +52,7 @@ export interface CodexStdioMcpRegistrationOptions {
   signal?: AbortSignal;
   toolCallGate?: CodexStdioMcpToolCallGate;
   toolCallTransform?: CodexStdioMcpToolCallTransform;
-  /** Applied only on gated routes; see `relayGovernedMcpStdio`. */
   toolListTransform?: CodexStdioMcpToolListTransform;
-  observeConnection?: () => McpAvailabilityObserver;
 }
 
 interface RouteRecord extends CodexStdioMcpLaunchRequest {
@@ -68,7 +63,6 @@ interface RouteRecord extends CodexStdioMcpLaunchRequest {
   toolCallGate?: CodexStdioMcpToolCallGate;
   toolCallTransform?: CodexStdioMcpToolCallTransform;
   toolListTransform?: CodexStdioMcpToolListTransform;
-  observeConnection?: () => McpAvailabilityObserver;
   revoked: boolean;
 }
 
@@ -86,11 +80,6 @@ interface BrokerRouteAuth {
   parentPid: number;
 }
 
-/**
- * A stdio MCP server's capability id: the digest of what it runs, not of how
- * a host launches it. The broker's launch route carries it, and the capability
- * snapshot reads it, so the same server has the same id on every host.
- */
 export function codexStdioMcpCapabilityId(
   request: Pick<
     CodexStdioMcpLaunchRequest,
@@ -253,8 +242,7 @@ export class CodexMcpSecretBroker {
       existing.digest === digest &&
       existing.toolCallGate === options.toolCallGate &&
       existing.toolCallTransform === options.toolCallTransform &&
-      existing.toolListTransform === options.toolListTransform &&
-      existing.observeConnection === options.observeConnection
+      existing.toolListTransform === options.toolListTransform
     ) {
       return this.toLaunchRoute(existingId, existing.digest);
     }
@@ -270,7 +258,6 @@ export class CodexMcpSecretBroker {
       toolCallGate: options.toolCallGate,
       toolCallTransform: options.toolCallTransform,
       toolListTransform: options.toolListTransform,
-      observeConnection: options.observeConnection,
       revoked: false,
     };
     this.routes.set(routeId, route);
@@ -369,7 +356,7 @@ export class CodexMcpSecretBroker {
     };
   }
 
-  private async revokeRoute(routeId: string): Promise<void> {
+  async revokeRoute(routeId: string): Promise<void> {
     const route = this.routes.get(routeId);
     if (!route) return;
     route.revoked = true;
@@ -530,8 +517,6 @@ export class CodexMcpSecretBroker {
     response.writeHead(200, { 'content-type': 'application/octet-stream' });
     const connection = new AbortController();
     route.activeConnections.add(connection);
-    // The app-server must never receive child diagnostics that could include
-    // resolved environment values. Drain stderr inside the trusted parent.
     child.stderr.resume();
 
     const terminate = (): void => {
@@ -548,21 +533,12 @@ export class CodexMcpSecretBroker {
         gate: route.toolCallGate,
         toolCallTransform: route.toolCallTransform,
         toolListTransform: route.toolListTransform,
-        observer: route.observeConnection?.(),
         signal: connection.signal,
       }).catch(() => {
         terminate();
         response.destroy();
       });
     } else {
-      const observer = route.observeConnection?.();
-      if (observer)
-        observeMcpStdio({
-          input: request,
-          upstreamOutput: child.stdout,
-          observer,
-          signal: connection.signal,
-        });
       request.pipe(child.stdin);
       child.stdout.pipe(response);
     }

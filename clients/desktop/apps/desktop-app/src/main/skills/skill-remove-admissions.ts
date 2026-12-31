@@ -1,15 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 
-/* CAN-9911 (S2a): per-localId FIFO skill remove admissions with parentId binding. */
 export interface SkillRemoveAdmission {
   readonly context?: WorkspaceContext;
   readonly validateCurrent?: () => Promise<void>;
   readonly parentId?: number;
-  /**
-   * The remove request's own key (CAN-9911): a callback carrying another
-   * request's key never binds this admission.
-   */
   readonly requestKey?: string;
 }
 export class SkillRemoveAdmissionChangedError extends Error {
@@ -71,7 +66,6 @@ function makeSnapshot(
   };
 }
 
-/** FIFO per case-folded localId; blocks re-entry and occupied nested waits. */
 export async function runWithSkillRemoveAdmission<T>(
   localId: string,
   admission: SkillRemoveAdmission,
@@ -129,15 +123,12 @@ export async function runWithSkillRemoveAdmission<T>(
   }
 }
 
-/** Binds active admission to parentId (owning ALS or daemon reverse stream). */
 export function bindSkillRemoveAdmissionParent(
   localId: string,
   parentId: number,
   requestKey?: string,
 ): SkillRemoveAdmissionSnapshot {
   const entry = active.get(localId);
-  // A keyed admission binds only its own request's callback: a late one from
-  // a timed-out earlier remove of the same skill is refused.
   if (entry?.requestKey !== undefined && entry.requestKey !== requestKey)
     throw new SkillRemoveAdmissionChangedError();
   const outer = heldKeys.getStore();
@@ -150,7 +141,6 @@ export function bindSkillRemoveAdmissionParent(
   return makeSnapshot(localId, entry, parentId);
 }
 
-/** Snapshots active admission; omitted parentId requires exact live ALS entry. */
 export function snapshotSkillRemoveAdmission(
   localId: string,
   parentId?: number,
@@ -165,7 +155,6 @@ export function snapshotSkillRemoveAdmission(
   return makeSnapshot(localId, entry, parentId);
 }
 
-/** Runs `run` with no remove admission in its async context (long-lived listeners). */
 export function outsideSkillRemoveAdmission<T>(run: () => T): T {
   return heldKeys.exit(run);
 }

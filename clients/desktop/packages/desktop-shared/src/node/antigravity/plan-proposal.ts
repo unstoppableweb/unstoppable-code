@@ -1,19 +1,11 @@
-import type { SessionUpdate } from '@agentclientprotocol/sdk';
+import type { SessionUpdate } from '@agentclientprotocol/sdk/unstable';
 
-/** The failed plan artifact write's tool result in a plan-mode turn. */
 export const ANTIGRAVITY_PLAN_ARTIFACT_MESSAGE =
   "Google's plan file was not written; the plan is shown below for review.";
 
-/** A failed artifact write's tool result outside plan mode. */
 export const ANTIGRAVITY_ARTIFACT_NOT_WRITTEN_MESSAGE =
   "Google's artifact file was not written here.";
 
-/**
- * The content of an artifact Gemini hands in as a native `write_file` call:
- * an `edit` tool call whose raw input carries `ArtifactMetadata` and a
- * non-blank `Content`. The path is not consulted; in plan mode the runtime
- * never writes the file, so the call's content is the only copy of the plan.
- */
 export function antigravityPlanArtifact(
   update: SessionUpdate,
 ): { toolCallId: string; content: string } | undefined {
@@ -28,17 +20,6 @@ export function antigravityPlanArtifact(
     : { toolCallId: update.toolCallId, content };
 }
 
-/**
- * The plan a finished plan-mode turn proposes for review: the latest ACP plan
- * as a markdown list, else the content of the turn's plan artifact write, else
- * the turn's final response, else nothing. Each ACP `plan` update replaces the
- * whole plan, so only the last one counts.
- *
- * A final response that is a bare question is not a plan and proposes nothing.
- * A bare question has no usable plan entries, no code fence, at most two
- * non-blank lines, no line starting with a list marker (`-`, `*`, `+`, `1.`)
- * or `#`, and a last non-blank line ending in `?`.
- */
 export function collectAntigravityPlanProposal(
   updates: readonly SessionUpdate[],
   finalAgentText: string,
@@ -48,7 +29,6 @@ export function collectAntigravityPlanProposal(
   for (const update of updates)
     if (update.sessionUpdate === 'plan')
       entries = update.entries
-        // A malformed entry is skipped rather than failing the turn.
         .flatMap((entry) =>
           typeof entry.content === 'string' ? [entry.content.trim()] : [],
         )

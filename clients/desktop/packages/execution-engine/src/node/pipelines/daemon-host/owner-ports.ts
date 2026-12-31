@@ -10,7 +10,9 @@ import type {
 import {
   CanopyJsonValueSchema,
   canopyJsonValueSchemaWithin,
+  isKeepableWorkerPipelinePlan,
   WORKER_PIPELINE_OWNER_LEDGER_JSON_MAX_BYTES,
+  WORKER_PIPELINE_OWNER_PLAN_CONTENT_MAX_BYTES,
   WORKER_PIPELINE_OWNER_PRECOMMIT_ERROR_MAX,
   WORKER_PIPELINE_OWNER_PRECOMMIT_REPOS_MAX,
   WORKER_PIPELINE_OWNER_TOOL_JSON_MAX_BYTES,
@@ -26,7 +28,15 @@ import {
   isModelHarnessSource,
 } from '@canopy/execution-engine/model-harnesses';
 import { isClaudeModAdmission } from '@canopy/execution-engine/types/claude-mod-admission';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import {
+  buildDisplacedClaudeLaunchEnv,
+  DisplacedClaudeLaunchRefusedError,
+  type DisplacedClaudeAgentActionRoute,
+  type DisplacedClaudeStepLaunch,
+} from '../../lib/displaced-claude-launch';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
+import { FileSizeLimitError } from '../../lib/contained-file';
 import { pipelinePluginSelectionsAddPlugins } from '../executor/step-runner';
 import { CodexHttpMcpProxyService } from '../../codex-runtime/http-mcp-proxy';
 import {
@@ -35,8 +45,10 @@ import {
 } from '../../plugins/plugin-resolver';
 import {
   DAEMON_CODEX_PLUGINS_UNAVAILABLE,
+  daemonCodexLegacyMcpAuthorityIds,
   daemonCodexMcpAuthorityIds,
   daemonCodexPluginResolution,
+  ownerCodexPluginResolution,
 } from './codex-plugin-mcp';
 import { CodexCapabilityStore } from '../../codex-runtime/capability-store';
 import { createOwnerMcpCredentials } from './owner-mcp-credentials';
@@ -45,14 +57,12 @@ import { randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import * as path from 'node:path';
 import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
-import type { DynamicToolCallParams } from '../../codex-runtime/generated/v2/DynamicToolCallParams';
-import type { DynamicToolCallResponse } from '../../codex-runtime/generated/v2/DynamicToolCallResponse';
-import type { DynamicToolSpec } from '../../codex-runtime/generated/v2/DynamicToolSpec';
 import { ledgerCodexToolPolicy } from '../../ledger-tools/codex';
 import {
   AGENT_ACTION_NOT_SENT,
   agentActionLostAnswer,
   agentActionMcpTools,
+  maskAgentActionReviews,
   mergeAgentActionCodexTools,
   type PipelineAgentActionToolsHandle,
 } from '../../ledger-tools/agent-action-tools';
@@ -70,7 +80,6 @@ import type { LedgerToolsRuntime } from '../../ledger-tools/runtime';
 import type { PipelineLedgerOwnerLifetime } from './ledger-owner-lifetime';
 import type {
   CodexPipelineEnvironmentProfile,
-  CodexPipelineLedgerTools,
   CodexPipelinePromptPorts,
 } from '../codex-pipeline-prompt';
 import type {
@@ -80,18 +89,15 @@ import type {
   PipelineLedgerPort,
 } from '../executor/types';
 import {
+  createAppTurnRunners,
+  type AppTurnRunners,
+  type AppTurnStep,
+} from './app-turns';
+import {
   PIPELINE_OWNER_DEADLINE_MS,
   type PipelineOwnerClient,
   type PipelineOwnerStep,
 } from './owner-client';
-
-/*
- * The pipeline host's model ports (CAN-5095 D1, D10 to D12): each call a
- * model step makes into an owner-held service becomes one owner request to
- * the core that owns the run, which answers with its own functions and the
- * run's own scope. Capabilities return host-locally in the settlement's
- * values and are handed straight to the step.
- */
 
 export interface DaemonPipelineOwnerPorts extends Pick<
   ExecutionRuntime,
@@ -101,11 +107,13 @@ export interface DaemonPipelineOwnerPorts extends Pick<
   | 'isModelBlockedByOrgPolicy'
   | 'isOrgModelPolicyActive'
   | 'recordModelPolicyRefusal'
+  | 'checkNativeModelGatewayRoute'
   | 'pipelineLedger'
   | 'resolveClaudeModAdmissionContext'
+  | 'admitDisplacedClaudeLaunch'
   | 'resolvePipelineAgentModelAlias'
+  | keyof AppTurnRunners
 > {
-  /** The Codex runner's ports, apart from the runtime itself. */
   readonly codex: Omit<CodexPipelinePromptPorts, 'runtime'>;
 }
 
@@ -117,13 +125,6 @@ const ledgerOperationJson = canopyJsonValueSchemaWithin(
   WORKER_PIPELINE_OWNER_LEDGER_JSON_MAX_BYTES,
 );
 
-/** A tool call as JSON, or a refusal the policy reports as a failed call. */
-function toolCall(call: DynamicToolCallParams): CanopyJsonValue {
-  const json = toolCallJson.safeParse(call).data;
-  if (json === undefined) throw new Error(UNANSWERED);
-  return json;
-}
-/** A step's plugin selections as JSON for the owner (CAN-6168). */
 function selectionsJson(selections: unknown): CanopyJsonValue {
   const json = CanopyJsonValueSchema.safeParse(
     JSON.parse(JSON.stringify(selections)),
@@ -133,7 +134,6 @@ function selectionsJson(selections: unknown): CanopyJsonValue {
 }
 const NEVER = new AbortController().signal;
 
-/** The run owner as a global Ledger's owner, or null for one that can't be parsed. */
 function ledgerGlobalOwnerOf(
   owner: WorkerPipelineHostRequest['owner'],
 ): LedgerGlobalOwner | null {
@@ -146,13 +146,11 @@ function ledgerGlobalOwnerOf(
 type Kind = WorkerPipelineOwnerResult['kind'];
 type ResultOf<K extends Kind> = Extract<WorkerPipelineOwnerResult, { kind: K }>;
 
-/** The owner value of kind `kind`, or the failure's message as a throw. */
-function expectKind<K extends Kind>(
+export function expectKind<K extends Kind>(
   settlement: PipelineOwnerSettlement,
   kind: K,
 ): ResultOf<K> {
   const { result } = settlement;
-  // CAN-5727: the owner refused the step's model for want of AI Credits.
   if (result.status === 'failure' && result.failureReason === 'no_credits')
     throw new PipelineCreditsRefusalError(result.message, {
       billing_owner: result.outputs.billing_owner ?? '',
@@ -172,19 +170,12 @@ function isKind<K extends Kind>(
   return value.kind === kind;
 }
 
-/**
- * The daemon's one loopback proxy for its Codex steps' plugin HTTP MCP
- * servers (CAN-6168). Each step's routes go when the step releases its
- * route session.
- */
 let codexMcpProxy: CodexHttpMcpProxyService | undefined;
 
-/** Where daemon Codex steps build their capability folders, each its own. */
 function codexCapabilityRoot(): string {
   return path.join(getCanopyDataDir(), 'pipeline-plugins', 'codex-daemon');
 }
 
-/** The content-addressed store every host publishes Codex capability roots to. */
 let codexCapabilityStore: CodexCapabilityStore | undefined;
 function daemonCodexCapabilityStore(): CodexCapabilityStore {
   codexCapabilityStore ??= new CodexCapabilityStore(getCanopyDataDir());
@@ -200,16 +191,15 @@ export function createDaemonPipelineOwnerPorts(
   run: {
     readonly executionId: string;
     readonly owner: WorkerPipelineHostRequest['owner'];
+    readonly projectId?: string;
+    readonly worktreeId?: string;
     readonly codexEnvironment?: CodexPipelineEnvironmentProfile;
-    /** Aborts when the run is paused or cancelled: its pending requests are withdrawn. */
     readonly signal?: AbortSignal;
-    /**
-     * The owner is remote (a cloud run's web core, CAN-6422): the Feed tools
-     * run here, over `owner.ledger.operation`, instead of in the owner.
-     */
     readonly remoteOwner?: boolean;
-    /** Local Ledger tools are hosted here, but their writer remains in the app. */
+    readonly detachedLedger?: boolean;
     readonly ledgerOwner?: PipelineLedgerOwnerLifetime;
+    readonly codexPlugins?: 'owner';
+    readonly modelTurns?: boolean;
   },
 ): DaemonPipelineOwnerPorts {
   const step = (
@@ -222,8 +212,6 @@ export function createDaemonPipelineOwnerPorts(
     >,
   ): PipelineOwnerStep => ({
     executionId: run.executionId,
-    // A child workflow's request names the child (CAN-6868): its owner
-    // answers its routes and Ledger attempts under the child's own id.
     childExecutionId: at?.childExecutionId ?? null,
     jobId: at?.jobId ?? '_run',
     stepId: at?.stepId ?? '_run',
@@ -232,7 +220,6 @@ export function createDaemonPipelineOwnerPorts(
     owner: run.owner,
     deadlineMs,
   });
-  /** The child a route session names (`pipeline:<child>:...`), if not the run. */
   const sessionChild = (
     routeSessionId: string | undefined,
   ): { readonly childExecutionId: string } | undefined => {
@@ -241,7 +228,6 @@ export function createDaemonPipelineOwnerPorts(
       ? undefined
       : { childExecutionId: named };
   };
-  /** The child an execution id names, if not the run. */
   const executionChild = (
     executionId: string | undefined,
   ): { readonly childExecutionId: string } | undefined =>
@@ -262,13 +248,6 @@ export function createDaemonPipelineOwnerPorts(
         : (signal ?? run.signal ?? NEVER),
     );
 
-  // A plugin MCP server's OAuth credential stays with Electron main (CAN-6168,
-  // X1 (a)): the daemon binds a route by the declaration's hash and asks for
-  // one authorization per upstream request.
-  // The owner's bindings last for the run (part 2), so the same declaration
-  // binds once per run, however many steps reach it. A route the owner calls
-  // stale (bound under an earlier owner subscription) binds once more, and
-  // every step that found that same route stale shares the replacement.
   const mcpBinds = new Map<string, Promise<string | null>>();
   const mcpBind = async (
     source: {
@@ -289,7 +268,6 @@ export function createDaemonPipelineOwnerPorts(
     if (known && options?.staleRef === undefined) return known;
     if (known && options?.staleRef !== undefined) {
       const current = await known.catch(() => null);
-      // Another step already replaced the stale route, or is replacing it.
       const latest = mcpBinds.get(key);
       if (latest !== known && latest !== undefined) return latest;
       if (current !== null && current !== options.staleRef) return current;
@@ -300,7 +278,6 @@ export function createDaemonPipelineOwnerPorts(
       undefined,
     ).then((settlement) => expectKind(settlement, 'mcp.bind').routeRef);
     mcpBinds.set(key, bound);
-    // A failed bind is asked again by the next step.
     bound.catch(() => {
       if (mcpBinds.get(key) === bound) mcpBinds.delete(key);
     });
@@ -332,8 +309,6 @@ export function createDaemonPipelineOwnerPorts(
         .catch(() => undefined),
   });
 
-  // Cleanup that outlives a cancel or pause of its run, which Electron main
-  // also releases at settle (D16), so no step waits for it.
   const release = (routeSessionId: string): Promise<void> => {
     void client
       .request(
@@ -403,7 +378,6 @@ export function createDaemonPipelineOwnerPorts(
       'model.policy',
     ).answer;
 
-  /** The Feed tools of this run's open attempts, when they run here. */
   const hostedAttempts = new Map<
     string,
     {
@@ -412,7 +386,6 @@ export function createDaemonPipelineOwnerPorts(
       readonly tools: LedgerToolsRuntime;
       readonly ownerSignal?: AbortSignal;
       readonly setCwd: (cwd: string) => void;
-      /** The step's agent action tools, asked once per attempt (CAN-7742). */
       readonly agentActions: (
         cwd: string,
       ) => Promise<PipelineAgentActionToolsHandle | null>;
@@ -420,13 +393,6 @@ export function createDaemonPipelineOwnerPorts(
     }
   >();
 
-  /**
-   * Asks a local owner for an attempt's agent action tools (CAN-7742): only
-   * a step the app lets post a code review as the GitHub App gets them. Any
-   * refusal or failure, including an app that doesn't know the request,
-   * means none; it never fails the step or its Feed tools. A remote owner is
-   * never asked.
-   */
   const openAgentActions = async (
     ownerAttemptKey: string,
     cwd: string,
@@ -443,8 +409,6 @@ export function createDaemonPipelineOwnerPorts(
             attemptKey: ownerAttemptKey,
             cwd,
           },
-          // The step's agent waits for its tools: an app that can't answer
-          // quickly leaves the step without them.
           PIPELINE_OWNER_DEADLINE_MS.start,
           ownerSignal,
           at,
@@ -480,17 +444,12 @@ export function createDaemonPipelineOwnerPorts(
           );
           return { text: answer.text, isError: answer.isError };
         } catch {
-          // Sent but unanswered: the owner may have posted (CAN-7742).
           return agentActionLostAnswer(key);
         }
       },
     };
   };
   const hostedOwner = ledgerGlobalOwnerOf(run.owner);
-  const hostedLedgerTools =
-    run.remoteOwner === true || run.ledgerOwner !== undefined;
-
-  /** One Ledger operation as the attempt the remote owner opened. */
   const operate =
     (
       attemptKey: string,
@@ -505,7 +464,6 @@ export function createDaemonPipelineOwnerPorts(
     async (operation, params, signal) => {
       const cwd = cwdOf?.();
       const json = ledgerOperationJson.safeParse(params).data;
-      // Params no request can carry are the agent's to fix.
       if (json === undefined)
         return { kind: 'refused', error: { reason: 'INVALID_INPUT' } };
       return expectKind(
@@ -527,13 +485,11 @@ export function createDaemonPipelineOwnerPorts(
 
   const pipelineLedger: PipelineLedgerPort = {
     openAttempt: async (request) => {
-      // The background service hosts no OpenCode step (daemon eligibility
-      // keeps them in the app), and the owner request names only the
-      // harnesses it hosts; an OpenCode attempt here opens nothing.
-      if (request.harness === 'opencode') return null;
-      if (hostedLedgerTools && hostedOwner === null) return null;
+      const inApp = request.harness === 'opencode';
+      if (inApp && !run.modelTurns) return null;
+      if (!inApp && hostedOwner === null) return null;
       const ownerSignal = run.ledgerOwner?.current();
-      if (ownerSignal === null) return null;
+      if (ownerSignal === null && !run.detachedLedger) return null;
       const at = {
         jobId: request.physicalJobId,
         stepId: request.stepId,
@@ -574,7 +530,7 @@ export function createDaemonPipelineOwnerPorts(
             : {}),
         },
         PIPELINE_OWNER_DEADLINE_MS.short,
-        ownerSignal,
+        ownerSignal ?? undefined,
         at,
       ).catch((error: unknown) => {
         if (ownerSignal?.aborted)
@@ -589,28 +545,13 @@ export function createDaemonPipelineOwnerPorts(
       const opened = expectKind(await opening, 'ledger.open').attempt;
       if (ownerSignal?.aborted) return null;
       if (opened === null) return null;
-      if (hostedLedgerTools)
-        return hostedAttempt(request, opened, at, ownerSignal);
-      const attempt: PipelineLedgerAttempt = {
+      if (!inApp)
+        return hostedAttempt(request, opened, at, ownerSignal ?? undefined);
+      return {
         attemptKey: opened.attemptKey,
         agentSessionId: opened.agentSessionId,
         instructions: opened.instructions,
-        openSubprocessTools: async (cwd) => {
-          const settlement = await ask(
-            {
-              action: 'owner.ledger.subprocessTools',
-              attemptKey: opened.attemptKey,
-              cwd,
-            },
-            PIPELINE_OWNER_DEADLINE_MS.short,
-            undefined,
-            at,
-          );
-          expectKind(settlement, 'ledger.subprocessTools');
-          const tools = settlement.values?.ledgerSubprocessTools;
-          if (!tools) throw new Error(UNANSWERED);
-          return tools;
-        },
+        openSubprocessTools: () => Promise.reject(new Error(UNANSWERED)),
         close: (outcome) => {
           void ask(
             {
@@ -624,17 +565,10 @@ export function createDaemonPipelineOwnerPorts(
           ).catch(() => undefined);
         },
       };
-      return attempt;
     },
-    // Resume runs in process (CAN-5095 D11).
     noteResuming: () => Promise.resolve(),
   };
 
-  /**
-   * An attempt whose Feed tools run here (CAN-6422): the shared tools runtime,
-   * dispatching through `owner.ledger.operation`, served to a Claude
-   * subprocess on a loopback MCP route and to Codex as dynamic tools.
-   */
   function hostedAttempt(
     request: Parameters<PipelineLedgerPort['openAttempt']>[0],
     opened: { readonly attemptKey: string; readonly agentSessionId: string },
@@ -689,8 +623,6 @@ export function createDaemonPipelineOwnerPorts(
           ownerSignal ? AbortSignal.any([signal, ownerSignal]) : signal,
         ),
     });
-    // A facade is issued from the start. Losing the app never leaves a child
-    // pointing at an Electron HTTP route, nor revives its handles on reconnect.
     const tools: LedgerToolsRuntime = {
       execute: async (key, args, invocation) => {
         if (ownerSignal?.aborted)
@@ -701,8 +633,6 @@ export function createDaemonPipelineOwnerPorts(
         } catch (error) {
           if (!ownerSignal?.aborted) throw error;
         }
-        // An aborted mutation may already be durable in the app. No retry or
-        // replay is issued here, even if that app attaches again.
         return ledgerUnavailableResult(
           key === 'search_ledger_entries'
             ? 'ledger_runtime_unavailable'
@@ -716,15 +646,23 @@ export function createDaemonPipelineOwnerPorts(
     const agentActionsAt = (
       folder: string,
     ): Promise<PipelineAgentActionToolsHandle | null> => {
-      // The app grants them only to a `dangerous_all` step and stays the
-      // authority for it; no other step waits for a certain refusal.
-      if (request.permissionPreset !== 'dangerous_all')
+      if (
+        request.permissionPreset !== 'dangerous_all' ||
+        request.launchSecrets.unread
+      )
         return Promise.resolve(null);
       agentActions ??= openAgentActions(
         opened.attemptKey,
         folder,
         at,
         ownerSignal,
+      ).then(
+        (actions) =>
+          actions &&
+          maskAgentActionReviews(actions, () => [
+            ...request.secretValues,
+            ...request.launchSecrets.values,
+          ]),
       );
       return agentActions;
     };
@@ -792,18 +730,12 @@ export function createDaemonPipelineOwnerPorts(
     if (hosted !== undefined) {
       if (hosted.ownerSignal?.aborted) return undefined;
       hosted.setCwd(cwd);
-      // A remote owner's attempt: the tools run here, and an unattended step
-      // may call exactly the three Feed tools.
       const ledger = ledgerCodexToolPolicy(hosted.tools, (_call, tool) =>
         Promise.resolve(
-          // A withdrawn epoch can only execute the no-Ledger facade above.
-          // Let it answer explicitly instead of substituting a policy denial.
           hosted.ownerSignal?.aborted === true ||
             headlessLedgerToolAllowed(hosted.permissionPreset, tool),
         ),
       );
-      // A step the app lets post a review as the GitHub App also gets the
-      // two action tools; Codex takes one policy per turn (CAN-7742).
       const actions = await hosted.agentActions(cwd);
       const { specs, policy } =
         actions === null
@@ -818,76 +750,165 @@ export function createDaemonPipelineOwnerPorts(
     }
     if (run.ledgerOwner !== undefined)
       throw new Error('This Ledger attempt is not open.');
-    if (hostedLedgerTools) return undefined;
-    const { tools } = expectKind(
-      await ask(
-        { action: 'owner.ledger.codexTools', attemptKey, cwd },
-        PIPELINE_OWNER_DEADLINE_MS.short,
-        undefined,
-      ),
-      'ledger.codexTools',
-    );
-    if (tools === null) return undefined;
-    const ledgerTools: CodexPipelineLedgerTools = {
-      instructions: tools.instructions,
-      specs: tools.specs.flatMap((spec) =>
-        isDynamicToolSpec(spec) ? [spec] : [],
-      ),
-      policy: (threadId) => ({
-        allowedTools: tools.allowedTools,
-        ...(tools.timeoutMs !== undefined
-          ? { timeoutMs: tools.timeoutMs }
-          : {}),
-        authorize: async (call: DynamicToolCallParams, signal: AbortSignal) =>
-          expectKind(
-            await ask(
-              {
-                action: 'owner.ledger.codexToolAuthorize',
-                toolsKey: tools.toolsKey,
-                threadId,
-                call: toolCall(call),
-              },
-              PIPELINE_OWNER_DEADLINE_MS.long,
-              signal,
-            ),
-            'ledger.codexToolAuthorize',
-          ).authorized,
-        execute: async (
-          call: DynamicToolCallParams,
-          signal: AbortSignal,
-        ): Promise<DynamicToolCallResponse> => {
-          const { response } = expectKind(
-            await ask(
-              {
-                action: 'owner.ledger.codexToolExecute',
-                toolsKey: tools.toolsKey,
-                threadId,
-                call: toolCall(call),
-              },
-              PIPELINE_OWNER_DEADLINE_MS.long,
-              signal,
-            ),
-            'ledger.codexToolExecute',
-          );
-          if (!isDynamicToolCallResponse(response)) throw new Error(UNANSWERED);
-          return response;
-        },
-      }),
-      dispose: () => {
-        void ask(
-          {
-            action: 'owner.ledger.codexToolsDispose',
-            toolsKey: tools.toolsKey,
-          },
-          PIPELINE_OWNER_DEADLINE_MS.short,
-          undefined,
-        ).catch(() => undefined);
-      },
-    };
-    return ledgerTools;
+    return undefined;
   };
 
+  const admitDisplacedClaudeLaunch: NonNullable<
+    ExecutionRuntime['admitDisplacedClaudeLaunch']
+  > = async (request): Promise<DisplacedClaudeStepLaunch> => {
+    const { site } = request;
+    if (site !== 'workflow_step' && site !== 'agent_resume')
+      throw new DisplacedClaudeLaunchRefusedError(
+        'host_gate_unavailable',
+        site,
+      );
+    const settlement = await ask(
+      {
+        action: 'owner.claude.displacedLaunch.admit',
+        site,
+        cwd: request.cwd,
+        fullAccess: request.fullAccess,
+        planMode: request.planMode === true,
+        ...(request.sessionId !== undefined && {
+          sessionId: request.sessionId,
+        }),
+      },
+      PIPELINE_OWNER_DEADLINE_MS.short,
+      undefined,
+    );
+    const { outcome } = expectKind(settlement, 'claude.displacedLaunch.admit');
+    if (outcome.kind === 'refused')
+      throw new DisplacedClaudeLaunchRefusedError(outcome.reason, site);
+    const launch = settlement.values?.displacedLaunch;
+    if (launch === undefined) throw new Error(UNANSWERED);
+    const { launchKey } = outcome;
+    const env = buildDisplacedClaudeLaunchEnv(
+      [launch.env, request.trustedEnvOverride ?? {}],
+      hostOperatingSystem() === 'win32',
+      request.sessionId,
+    );
+    return {
+      ...env,
+      projectId: run.projectId,
+      hostPreferences: {
+        localMemoryEnabled: outcome.localMemoryEnabled,
+        ...(launch.pipelinesGlobalInstructions !== undefined && {
+          pipelinesGlobalInstructions: launch.pipelinesGlobalInstructions,
+        }),
+      },
+      terminalSecretValues: launch.terminalSecretValues,
+      readLaunchSecretEnv: async (): Promise<
+        Readonly<Record<string, string>>
+      > => {
+        const read = await ask(
+          { action: 'owner.claude.displacedLaunch.secrets', launchKey },
+          PIPELINE_OWNER_DEADLINE_MS.short,
+          undefined,
+        );
+        expectKind(read, 'claude.displacedLaunch.secrets');
+        const secretEnv = read.values?.env;
+        if (secretEnv === undefined) throw new Error(UNANSWERED);
+        return secretEnv;
+      },
+      ...(outcome.agentActions && {
+        openAgentActionTools: async (
+          cwd: string,
+        ): Promise<DisplacedClaudeAgentActionRoute> => {
+          const opened = await ask(
+            {
+              action: 'owner.claude.displacedLaunch.openTools',
+              launchKey,
+              cwd,
+            },
+            PIPELINE_OWNER_DEADLINE_MS.short,
+            undefined,
+          );
+          const { toolsKey } = expectKind(
+            opened,
+            'claude.displacedLaunch.openTools',
+          );
+          const close = (): void => {
+            void client
+              .request(
+                {
+                  action: 'owner.claude.displacedLaunch.closeTools',
+                  toolsKey,
+                },
+                step(PIPELINE_OWNER_DEADLINE_MS.short),
+                NEVER,
+              )
+              .catch(() => undefined);
+          };
+          const tools = opened.values?.ledgerSubprocessTools;
+          if (tools === undefined) {
+            close();
+            throw new Error(UNANSWERED);
+          }
+          return { ...tools, close };
+        },
+      }),
+    };
+  };
+
+  const askForTurn = (
+    body: WorkerPipelineOwnerRequest,
+    deadlineMs: number,
+    signal: AbortSignal,
+    at?: AppTurnStep,
+  ): Promise<PipelineOwnerSettlement> =>
+    client.request(body, step(deadlineMs, at), signal);
+  const appTurns = run.modelTurns
+    ? createAppTurnRunners(
+        {
+          preflight: async (signal) =>
+            expectKind(
+              await ask(
+                { action: 'owner.turn.preflight' },
+                PIPELINE_OWNER_DEADLINE_MS.short,
+                signal,
+              ),
+              'turn.preflight',
+            ).refusal,
+          start: async (body, signal, at) =>
+            expectKind(
+              await askForTurn(
+                body,
+                PIPELINE_OWNER_DEADLINE_MS.short,
+                signal,
+                at,
+              ),
+              'turn.start',
+            ).refusal,
+          read: async (turnId, offset, signal, at) => {
+            const { text, done } = expectKind(
+              await askForTurn(
+                { action: 'owner.turn.read', turnId, offset },
+                PIPELINE_OWNER_DEADLINE_MS.long,
+                signal,
+                at,
+              ),
+              'turn.read',
+            );
+            return { text, done };
+          },
+          stop: async (turnId, signal, at) => {
+            await askForTurn(
+              { action: 'owner.turn.stop', turnId },
+              PIPELINE_OWNER_DEADLINE_MS.short,
+              signal,
+              at,
+            );
+          },
+        },
+        {
+          executionId: run.executionId,
+          ...(run.signal && { signal: run.signal }),
+        },
+      )
+    : {};
+
   return {
+    ...appTurns,
     resolveModelHarnessInvocation: async (model, options) => {
       const harness =
         options?.harness ??
@@ -952,6 +973,23 @@ export function createDaemonPipelineOwnerPorts(
       }),
     isOrgModelPolicyActive: () =>
       policy({ action: 'owner.model.policy', check: 'active' }),
+    ...(!run.remoteOwner && {
+      checkNativeModelGatewayRoute: async (
+        modelId: string,
+      ): Promise<{ ok: true } | { ok: false; message: string }> => {
+        const { refusal } = expectKind(
+          await ask(
+            { action: 'owner.model.gatewayRoute', modelId },
+            PIPELINE_OWNER_DEADLINE_MS.short,
+            undefined,
+          ),
+          'model.gatewayRoute',
+        );
+        return refusal === null
+          ? { ok: true }
+          : { ok: false, message: refusal };
+      },
+    }),
     recordModelPolicyRefusal: (context) => {
       void ask(
         {
@@ -960,12 +998,14 @@ export function createDaemonPipelineOwnerPorts(
         },
         PIPELINE_OWNER_DEADLINE_MS.short,
         undefined,
-        { jobId: context.jobId, stepId: context.stepId },
+        {
+          jobId: context.jobId,
+          stepId: context.stepId,
+          ...(!run.remoteOwner && executionChild(context.executionId)),
+        },
       ).catch(() => undefined);
     },
     pipelineLedger,
-    // Fails closed (CAN-5095): any refusal, absence, deadline or invalid
-    // answer fails the step before its CLI starts, never with ambient Mods.
     resolveClaudeModAdmissionContext: async (request) => {
       const { context } = expectKind(
         await ask(
@@ -975,6 +1015,10 @@ export function createDaemonPipelineOwnerPorts(
             settingSources: [...request.settingSources],
             ...(request.claudeConfigDir !== undefined && {
               claudeConfigDir: request.claudeConfigDir,
+            }),
+            ...(request.home !== undefined && { home: request.home }),
+            ...(request.sessionId !== undefined && {
+              sessionId: request.sessionId,
             }),
           },
           PIPELINE_OWNER_DEADLINE_MS.short,
@@ -1006,14 +1050,21 @@ export function createDaemonPipelineOwnerPorts(
         }),
       };
     },
-    // An Agent model alias (CAN-5832), resolved by the run's core with the
-    // run's own scope. An Agent's standalone MCP servers are dropped, as an
-    // SDK step drops them in process (CAN-6011, CAN-6277). Codex steps refuse
-    // any other plugins in their runner.
-    resolvePipelineAgentModelAlias: async (agentId) => {
+    admitDisplacedClaudeLaunch,
+    resolvePipelineAgentModelAlias: async (agentId, scope) => {
+      const target =
+        !run.remoteOwner &&
+        (scope?.projectId !== run.projectId ||
+          scope?.worktreeId !== run.worktreeId)
+          ? scope?.projectId
+          : undefined;
       const { alias } = expectKind(
         await ask(
-          { action: 'owner.model.agentAlias', agentId },
+          {
+            action: 'owner.model.agentAlias',
+            agentId,
+            ...(target !== undefined && { projectId: target }),
+          },
           PIPELINE_OWNER_DEADLINE_MS.short,
           undefined,
         ),
@@ -1031,16 +1082,10 @@ export function createDaemonPipelineOwnerPorts(
         ...(alias.instructions !== undefined && {
           instructions: alias.instructions,
         }),
-        // Kept, though empty, so the step records what it does in process.
         ...(pluginSelections && { pluginSelections }),
       };
     },
     codex: {
-      // Selections that add nothing (an Agent's empty ones) resolve to no
-      // plugins. Plugins resolve here with the shared resolver; their MCP
-      // servers are served only as daemonCodexPluginResolution allows
-      // (CAN-6168). A package overlay or a standalone MCP server stays in
-      // process.
       resolvePlugins: async (request, routeSessionId) => {
         if (
           request.packageOverlay === undefined &&
@@ -1051,14 +1096,47 @@ export function createDaemonPipelineOwnerPorts(
             selectedCapabilityRoots: [],
             codexMcpServers: {},
           };
+        if (run.codexPlugins === 'owner') {
+          const settlement = await ask(
+            {
+              action: 'owner.codex.plugins',
+              routeSessionId,
+              ...(request.pluginSelections !== undefined && {
+                selections: selectionsJson(request.pluginSelections),
+              }),
+              ...(request.packageOverlay !== undefined && {
+                package: {
+                  digest: request.packageOverlay.packageDigest,
+                  resourceIds: [
+                    ...new Set(
+                      request.packageOverlay.resources.map(
+                        (resource) => resource.resourceId,
+                      ),
+                    ),
+                  ],
+                },
+              }),
+            },
+            PIPELINE_OWNER_DEADLINE_MS.long,
+            request.signal,
+            {
+              jobId: request.jobId,
+              stepId: request.stepId,
+              attempt: request.attempt,
+              ...executionChild(request.executionId),
+            },
+          );
+          return ownerCodexPluginResolution(
+            expectKind(settlement, 'codex.plugins'),
+            settlement.values?.codexPlugins?.mcpServers,
+            daemonCodexCapabilityStore(),
+          );
+        }
         if (
           request.packageOverlay !== undefined ||
           request.pluginSelections === undefined
         )
           throw new Error(DAEMON_CODEX_PLUGINS_UNAVAILABLE);
-        // The owner's own policy decides what the step may load, as in
-        // process: collections expanded, disabled items out, skill
-        // contexts checked (CAN-6168).
         const effective = expectKind(
           await ask(
             {
@@ -1070,25 +1148,18 @@ export function createDaemonPipelineOwnerPorts(
           ),
           'codex.pluginRefs',
         );
-        // Null: no policy answered (a remote owner), so nothing loads.
         if (!isRecord(effective.selections))
           throw new Error(DAEMON_CODEX_PLUGINS_UNAVAILABLE);
         const selections = normalizePluginSelections(effective.selections);
-        // In process installs a missing plugin and builds a compatibility
-        // one; here either would leave the step without it.
         const plugins = resolveCodexPluginMcpServers(selections);
         if (
           selections.collectionIds.length > 0 ||
-          // Built differently in process, so their root ids would differ.
           selections.skillRefs.length > 0 ||
           (selections.mcpServerRefs?.length ?? 0) > 0 ||
           plugins.compatibilityPlugins ||
           plugins.unresolvedPlugins
         )
           throw new Error(DAEMON_CODEX_PLUGINS_UNAVAILABLE);
-        // Each step builds in its own folder; the finished build is
-        // published by its contents, so the same capabilities keep the same
-        // root ids across steps and a resumed session.
         const rootDir = path.join(
           codexCapabilityRoot(),
           'builds',
@@ -1109,9 +1180,6 @@ export function createDaemonPipelineOwnerPorts(
         );
         resolved.warnings.unshift(...effective.warnings);
         try {
-          // Published by content, as Electron main and the CLI publish
-          // theirs: the same capabilities get the same root ids on every
-          // host, step and resumed session.
           resolved.selectedCapabilityRoots = (
             await daemonCodexCapabilityStore().publishSelectedRoots(
               resolved.selectedCapabilityRoots,
@@ -1138,6 +1206,7 @@ export function createDaemonPipelineOwnerPorts(
         });
       },
       mcpCapabilityAuthorityIds: daemonCodexMcpAuthorityIds,
+      legacyMcpCapabilityAuthorityIds: daemonCodexLegacyMcpAuthorityIds,
       resolveRouting: (model, routeSessionId, request) =>
         resolveAiCreditsRouting(model, 'codex', {
           routeSessionId,
@@ -1167,31 +1236,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isDynamicToolSpec(value: unknown): value is DynamicToolSpec {
-  return (
-    isRecord(value) &&
-    (value.type === 'function' || value.type === 'namespace') &&
-    typeof value.name === 'string'
-  );
+function keepablePlan(content: string): string {
+  if (!isKeepableWorkerPipelinePlan(content))
+    throw new FileSizeLimitError(WORKER_PIPELINE_OWNER_PLAN_CONTENT_MAX_BYTES);
+  return content;
 }
 
-function isDynamicToolCallResponse(
-  value: unknown,
-): value is DynamicToolCallResponse {
-  return (
-    isRecord(value) &&
-    typeof value.success === 'boolean' &&
-    Array.isArray(value.contentItems)
-  );
-}
-
-/**
- * The pipeline host's plan port (CAN-6327): each plan write a run makes
- * becomes an `owner.plan.*` request to the core that owns the run, which
- * keeps the plan in its own plans. Raised at the run's start, within the
- * start's bound, and at its end, including after a cancel, so it never takes
- * the run's signal: a missing owner settles it as the owner timers decide.
- */
 export function createDaemonPipelinePlanPorts(
   client: PipelineOwnerClient,
   run: {
@@ -1225,7 +1275,7 @@ export function createDaemonPipelinePlanPorts(
         await ask(
           {
             action: 'owner.plan.create',
-            content,
+            content: keepablePlan(content),
             ...(starting === true && { initial: true as const }),
           },
           starting === true,
@@ -1240,7 +1290,9 @@ export function createDaemonPipelinePlanPorts(
           {
             action: 'owner.plan.update',
             planId,
-            ...(content !== undefined ? { content } : {}),
+            ...(content !== undefined
+              ? { content: keepablePlan(content) }
+              : {}),
             approve,
           },
           starting === true,
@@ -1251,11 +1303,6 @@ export function createDaemonPipelinePlanPorts(
   };
 }
 
-/**
- * CAN-10162 R5: a daemon run's step port, asking the desktop owner whether
- * one step of a run Bots started may run now. Each step asks under its own
- * identity; an answer the owner doesn't give rejects, which refuses the step.
- */
 export function createDaemonBotModeStepPort(
   client: PipelineOwnerClient,
   run: {
@@ -1275,7 +1322,6 @@ export function createDaemonBotModeStepPort(
           },
           {
             executionId: run.executionId,
-            // A nested workflow's step asks under its parent run.
             childExecutionId: null,
             jobId: request.jobId,
             stepId: request.stepId,
@@ -1301,7 +1347,6 @@ export function createDaemonBotModeStepPort(
 
 const GIT_COMMIT_PUSH = 'builtin/git-commit-push';
 
-/** One failed repository of a `git-commit-push` step, as its outputs report it. */
 type PrecommitRepository = Extract<
   WorkerPipelineOwnerRequest,
   { action: 'owner.precommit.failure' }
@@ -1316,15 +1361,9 @@ function boundedText(value: unknown, max: number): string | undefined {
   return value.length > max ? value.slice(0, max) : value;
 }
 
-/**
- * The repositories a `git-commit-push` step's `results_json` says a
- * pre-commit hook refused (`failurePhase: 'commit'`), bounded to what the
- * owner request carries. The action already redacted every field; the
- * absolute `repoPath` is left out. Empty when none, or when the output is
- * not the action's.
- */
 export function precommitFailedRepositories(
   outputs: Readonly<Record<string, string>>,
+  nested = false,
 ): PrecommitRepository[] {
   let parsed: unknown;
   try {
@@ -1339,7 +1378,13 @@ export function precommitFailedRepositories(
     if (result.status !== 'failed' || result.failurePhase !== 'commit')
       continue;
     const text = (
-      key: 'repoId' | 'repoName' | 'relativePath' | 'branchName',
+      key:
+        | 'repoId'
+        | 'repoName'
+        | 'relativePath'
+        | 'branchName'
+        | 'repoPath'
+        | 'commitMessage',
       max: number,
     ): Partial<PrecommitRepository> => {
       const value = boundedText(result[key], max);
@@ -1350,6 +1395,10 @@ export function precommitFailedRepositories(
       ...text('repoName', 512),
       ...text('relativePath', 4096),
       ...text('branchName', 512),
+      ...(nested && {
+        ...text('repoPath', 4096),
+        ...text('commitMessage', WORKER_PIPELINE_OWNER_PRECOMMIT_ERROR_MAX),
+      }),
       error:
         boundedText(result.error, WORKER_PIPELINE_OWNER_PRECOMMIT_ERROR_MAX) ??
         '',
@@ -1364,36 +1413,32 @@ export function precommitFailedRepositories(
   return failed;
 }
 
-/**
- * CAN-6739: a brokered host's `git-commit-push` pre-commit failures, raised
- * to the run's owner as `owner.precommit.failure` after the step settles, as
- * desktop's Electron main fires its hook from the stored outputs (CAN-6012
- * D3). Only the run's own top-level steps report: the classifier refuses the
- * action inside a composite. Best effort: a report the owner doesn't settle
- * never changes the step.
- */
 export function createDaemonPrecommitReporter(
   client: PipelineOwnerClient,
   run: {
     readonly executionId: string;
     readonly owner: WorkerPipelineHostRequest['owner'];
-    /** The run's own: a cancelled or checkpointed run withdraws its report. */
     readonly signal?: AbortSignal;
+    readonly nested?: true;
   },
 ): NonNullable<ExecutionRuntime['onStepPostProcess']> {
   return async (ctx) => {
     if (
       ctx.step.uses !== GIT_COMMIT_PUSH ||
-      (ctx.depth ?? 0) !== 0 ||
+      (ctx.depth ?? 0) > 0 !== (run.nested === true) ||
       ctx.jobId === undefined ||
       (ctx.executionId !== undefined && ctx.executionId !== run.executionId)
     )
       return;
-    const repositories = precommitFailedRepositories(ctx.outputs);
+    const repositories = precommitFailedRepositories(ctx.outputs, run.nested);
     if (repositories.length === 0) return;
     await client
       .request(
-        { action: 'owner.precommit.failure', repositories },
+        {
+          action: 'owner.precommit.failure',
+          ...(run.nested && { nested: true as const }),
+          repositories,
+        },
         {
           executionId: run.executionId,
           childExecutionId: null,

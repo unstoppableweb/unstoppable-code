@@ -14,23 +14,16 @@ import {
 
 const NO_FILTER = {};
 
-/**
- * Customize's tabs, shared by desktop and web: what you have, what was
- * suggested to you, and what you can add. The item type is a filter in the
- * search row's menu. Workflows have their own page (CAN-7691).
- */
 export function CustomizeModeTabs({
   value,
   onChange,
 }: Pick<MarketplaceTypeTabsProps, 'value' | 'onChange'>): JSX.Element {
   const { mode, setMode, installedCount } = useCustomizeMode();
-  // The same read the Recommended tab lists, so the count matches its cards.
   const recommended = useRecommendedConnectorCues(NO_FILTER);
   const recommendedCount =
     recommended === null
       ? undefined
       : recommendedConnectorsOpen(recommended).length;
-  // Workflows and Marketplaces are views of their own, outside the tabs.
   const outside = value === 'workflow' || value === 'sources';
   return (
     <div

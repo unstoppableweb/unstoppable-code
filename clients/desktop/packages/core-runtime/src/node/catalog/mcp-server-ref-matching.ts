@@ -5,7 +5,6 @@ import type {
 import type { McpServerRef } from '@canopy/protocol/mcp-servers';
 import type { CatalogMcpServerRefsRewriteParams } from '@canopy/protocol/canopy-core';
 
-/** One server (any config) or one server config that moved. */
 export type McpServerRefMatcher =
   CatalogMcpServerRefsRewriteParams['from'][number];
 
@@ -20,7 +19,6 @@ function matchesRef(
   );
 }
 
-/** Replaces matching refs with `to`, keeping order and dropping duplicates. */
 export function rewriteMcpServerRefList(
   refs: readonly McpServerRef[],
   from: readonly McpServerRefMatcher[],
@@ -41,10 +39,6 @@ export function rewriteMcpServerRefList(
   return next;
 }
 
-/**
- * Selections pointing at the moved server. A per-chat handler override for
- * the old server no longer applies once it changes scope, so it is dropped.
- */
 export function rewriteMcpSelections<T extends ChatTabPluginSelections>(
   selections: T,
   from: readonly McpServerRefMatcher[],

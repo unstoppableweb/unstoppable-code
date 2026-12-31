@@ -5,12 +5,10 @@ export type OperationLedgerErrorCode =
   | 'BACKUP_UNVERIFIED'
   | 'NEWER_STATE';
 
-/** The ledger itself could not be used; nothing was recorded. */
 export class OperationLedgerError extends Error {
   constructor(
     readonly code: OperationLedgerErrorCode,
     message: string,
-    /** The storage error behind this one, when there is one. */
     readonly underlying?: unknown,
   ) {
     super(message);
@@ -37,7 +35,6 @@ export type OperationLedgerRefusal =
   | 'invalid-state'
   | 'revision-conflict';
 
-/** A ledger write the current state refuses. A refusal changes nothing. */
 export class OperationLedgerRefusedError extends Error {
   readonly refusal: OperationLedgerRefusal;
   readonly details: Readonly<Record<string, unknown>>;

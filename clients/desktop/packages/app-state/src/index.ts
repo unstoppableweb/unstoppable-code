@@ -1,13 +1,6 @@
-/**
- * `@canopy/app-state` holds the shared Zustand stores and the
- * {@link CanopyClientProvider} that injects a transport into the React tree.
- *
- * Browser-safe: depends only on `@canopy/app-core`, `zustand`, and React. No
- * Electron, Node, Prisma, Next, or `window.api` imports — the transport
- * arrives via the injected {@link CanopyClient}.
- */
 export * from './CanopyClientProvider';
 export * from './create-client-store';
+export { reuseEqualValue, sameJsonValue } from './reuse-equal-value';
 export * from './delegation/lifetime-limit-store';
 export * from './transcripts/delegation-pages-store';
 export {
@@ -110,12 +103,10 @@ export {
   type BackgroundTaskStopState,
   type BackgroundTaskStopStore,
 } from './activity/background-task-stop';
-// The review's store loads with the review: `@canopy/app-state/lifecycle-journal`.
 export {
   offerLifecycleJournalQuarantine,
   useLifecycleJournalQuarantineRequest,
 } from './lifecycle-journal/quarantine-offer';
-// The confirmation's store loads with it: `@canopy/app-state/worktree-discard`.
 export {
   archiveRefusalOutcome,
   offerWorktreeDiscard,
@@ -220,7 +211,15 @@ export {
   githubPreviewKey,
   githubTitleSlot,
   invalidateReferencePreviews,
+  issueCatalogKey,
+  issueEpochOf,
+  issueKeyCatalogOf,
+  issuePreviewKey,
+  issuePreviewViewOf,
+  issueTitleSlot,
+  jiraPreviewSource,
   linearPreviewKey,
+  linearPreviewSource,
   linearTitleSlot,
   setReferenceEnrichmentModes,
   useLinearPreviewStore,
@@ -230,7 +229,11 @@ export {
   REFERENCE_PREVIEW_STORAGE_KEY,
   type GitHubPreviewView,
   type GitHubRepositoryName,
+  type IssueKeyCatalogState,
+  type IssuePreviewSource,
+  type IssuePreviewStoreView,
   type LinearPreviewStoreDeps,
+  type LinearPreviewStoreOptions,
   type LinearPreviewStoreState,
   type LinearPreviewView,
   type LinearTeamCatalog,
@@ -277,7 +280,9 @@ export {
   compareSidebarActivityEntries,
   sidebarActivityStandaloneChatKey,
   sidebarActivityWorktreeChatKey,
-  SIDEBAR_ACTIVITY_UNREPLIED_PAGE_SIZE,
+  groupSidebarActivity,
+  sidebarActivityChatStatus,
+  type SidebarActivityChatStatus,
   type SidebarActivityBuildInput,
   type SidebarActivityChatSummary,
   type SidebarActivityEntry,

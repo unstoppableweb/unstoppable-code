@@ -1,7 +1,3 @@
-/**
- * Serialize a JSON-only value with sorted object keys so value-equal objects
- * produce identical strings regardless of insertion order.
- */
 export function stableStringify(value: unknown): string {
   return JSON.stringify(value, (_key, val: unknown) => {
     if (val !== null && typeof val === 'object' && !Array.isArray(val)) {
@@ -16,10 +12,6 @@ export function stableStringify(value: unknown): string {
   });
 }
 
-/**
- * FNV-1a 32-bit hash. Fast, dependency-free, and stable across processes.
- * NOT a cryptographic hash; do not use for security decisions.
- */
 export function fnv1aHex(input: string): string {
   let hash = 0x811c9dc5;
   for (let i = 0; i < input.length; i++) {

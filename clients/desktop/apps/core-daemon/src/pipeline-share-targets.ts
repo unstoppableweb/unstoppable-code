@@ -29,26 +29,11 @@ import {
   type DaemonCatalogCloudCredentials,
 } from './catalog-mcp-curated';
 
-/*
- * CAN-9910: the workflow share dialogs' organization and team pickers and
- * the Run dialog's cloud runs availability, on the daemon's Cloud account
- * (CAN-6997 custody). Electron main admits each read as it admits the shared
- * workflow ops (daemon-shared-route.ts) and keeps no copy of the answer.
- * Refusals use the core.pipeline.shared.* codes, so main projects them the
- * same way.
- */
-
 const CODE = 'core.pipeline.shared';
 const READ_TIMEOUT_MS = 15_000;
 const RETRY_DELAYS_MS = [400, 1_500] as const;
-/**
- * The longest Retry-After a read waits out, as main's Cloud client had it.
- * Main then retried anyway; a longer one is this read's final failure.
- */
 const MAX_RETRY_AFTER_MS = 5_000;
-/** Node fires a longer timer at once. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
-// A picker page is a few hundred rows at most.
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_ERROR_BYTES = 16 * 1024;
 
@@ -101,11 +86,6 @@ function errorKind(status: number, validated: boolean): CanopyErrorKind {
   return 'invalid_argument';
 }
 
-/**
- * Whether a refusal is the Cloud's own JSON error envelope, as the shared
- * workflow ops read it. A gateway or captive portal can answer any status,
- * so its page proves nothing about the account.
- */
 function isCloudErrorEnvelope(response: Response, body: unknown): boolean {
   const type = response.headers.get('content-type') ?? '';
   if (
@@ -123,11 +103,6 @@ function isCloudErrorEnvelope(response: Response, body: unknown): boolean {
   return typeof message === 'string' && message.trim().length > 0;
 }
 
-/**
- * A hosted refusal, by status and whether the Cloud itself sent it: no
- * server text crosses, so nothing the cloud wrote (or a credential echoed in
- * it) reaches the desktop.
- */
 function failure(
   status: number,
   validated: boolean,
@@ -154,7 +129,6 @@ function failure(
   });
 }
 
-/** The delay a refusal asked for, in seconds or as a date. */
 function retryAfterOf(response: Response): number | undefined {
   const value = response.headers.get('retry-after');
   if (!value) return undefined;
@@ -186,8 +160,6 @@ async function readBody(response: Response, limit: number): Promise<unknown> {
       if (chunk.done) break;
       length += chunk.value.byteLength;
       if (length > limit) {
-        // Not awaited: cancelling one branch of a cloned body settles only
-        // once the other branch is read or cancelled.
         void reader.cancel().catch(() => undefined);
         return null;
       }
@@ -204,11 +176,6 @@ async function readBody(response: Response, limit: number): Promise<unknown> {
   }
 }
 
-/**
- * `withCloudAccountRejection` for a read whose 401 may come from a gateway
- * or captive portal: only the Cloud's own error envelope rejects the
- * credential. The caller gets the answer itself, its body unread.
- */
 export function withCloudEnvelopeRejection(
   authority: DaemonCloudAccountServices['authority'],
   fetcher: typeof fetch = globalThis.fetch,
@@ -223,7 +190,6 @@ export function withCloudEnvelopeRejection(
         if (answer.status !== 401) return answer;
         const copy = answer.clone();
         const body = await readBody(copy, MAX_ERROR_BYTES).catch(() => null);
-        // Any other status leaves custody alone.
         return isCloudErrorEnvelope(copy, body)
           ? answer
           : new Response(null, { status: 502 });
@@ -233,10 +199,6 @@ export function withCloudEnvelopeRejection(
   };
 }
 
-/**
- * How long to wait before sending a failed read again, or null when it is
- * final. A server that asks for longer than a read waits gets no early retry.
- */
 function retryDelay(error: unknown, fallbackMs: number): number | null {
   if (!(error instanceof CanopyOperationError)) return null;
   const { details } = error.payload;
@@ -257,24 +219,16 @@ function retryDelay(error: unknown, fallbackMs: number): number | null {
 }
 
 export interface DaemonShareTargetReads {
-  /** One authenticated GET under `/api/v1/{apiNamespace}`; a 2xx body. */
   read(
     ctx: CanopyHandlerContext,
     credentialGeneration: number,
     path: '/organizations' | '/teams',
     query: URLSearchParams,
-    /** A dialog's shorter limit for each attempt (CAN-9628). */
     attemptTimeoutMs?: number,
+    attempts?: 'once' | 'retry',
   ): Promise<unknown>;
 }
 
-/**
- * Signed GETs to the hosted organization and team lists, each under one
- * lease of the generation main admitted and fenced to the account it
- * expects: the account, generation and session are re-read after the
- * answer, and a validated 401 is recorded, once, against the credential it
- * was sent with. The fetcher must not record it too.
- */
 export function createDaemonShareTargetReads(
   { authority }: DaemonCloudAccountServices,
   cloud: DaemonCloudEndpoint,
@@ -324,14 +278,8 @@ export function createDaemonShareTargetReads(
           response.ok ? MAX_BODY_BYTES : MAX_ERROR_BYTES,
         );
       } catch {
-        // A refusal whose body failed to read keeps its status.
         if (response.ok) throw unavailable(true);
       }
-      // The answer counts only for the account, generation and live session
-      // it was sent under. A received refusal re-reads once past another
-      // read's 401, which moves the account under this check; one 401
-      // notifies more than once, so a second superseded read still keeps the
-      // refusal, whose status is all that crosses.
       const superseded = (error: unknown): null => {
         const refusal = refusalOf(error);
         if (refusal === 'stale-lease' && !response.ok) return null;
@@ -373,10 +321,9 @@ export function createDaemonShareTargetReads(
       path,
       query,
       attemptTimeoutMs = READ_TIMEOUT_MS,
+      attempts = 'retry',
     ) {
       const url = base + path + (query.size ? `?${query.toString()}` : '');
-      // A client that stops waiting does not cancel a query here, so the
-      // call's own deadline ends the read and its retries.
       const deadline = Date.parse(ctx.metadata.deadlineAt ?? '');
       const signal = Number.isNaN(deadline)
         ? ctx.signal
@@ -386,15 +333,13 @@ export function createDaemonShareTargetReads(
               Math.min(MAX_TIMER_MS, Math.max(0, deadline - Date.now())),
             ),
           ]);
-      for (const wait of RETRY_DELAYS_MS) {
+      for (const wait of attempts === 'retry' ? RETRY_DELAYS_MS : []) {
         try {
           return await attempt(ctx, generation, url, attemptTimeoutMs, signal);
         } catch (error) {
           const ms = retryDelay(error, wait);
-          // No retry could answer in time: the caller gets this failure now.
           if (signal.aborted || ms === null || Date.now() + ms >= deadline)
             throw error;
-          // A caller that leaves mid-wait gets the attempt's own failure.
           await delay(ms, undefined, { signal }).catch(() => {
             throw error;
           });
@@ -406,7 +351,6 @@ export function createDaemonShareTargetReads(
 }
 
 const AVAILABILITY_TTL_MS = 60_000;
-/** As main's own read: a stalled web core reads unavailable in 30 s. */
 const AVAILABILITY_TIMEOUT_MS = 30_000;
 
 export interface DaemonCloudRunsAvailabilityOptions {
@@ -417,21 +361,11 @@ export interface DaemonCloudRunsAvailabilityOptions {
   readonly now?: () => number;
 }
 
-/** The account and credential generation main admitted the read under. */
 export interface CloudRunsAvailabilityFor {
   readonly accountId: string;
   readonly credentialGeneration: number;
 }
 
-/**
- * Whether the hosted web core serves every cloud run operation to the
- * daemon's Cloud account, from its runtime manifest, as Electron main read
- * it (pipelineCloudRunsFromManifest). One answer per account and credential
- * generation for about a minute; fails closed: signed out, another account
- * or generation than main admitted, an unreachable web core or a manifest
- * missing any of them reads false. A failed read is not kept: the next
- * dialog asks again, as main's did.
- */
 export function createDaemonCloudRunsAvailability(
   options: DaemonCloudRunsAvailabilityOptions,
 ): (expected: CloudRunsAvailabilityFor) => Promise<boolean> {
@@ -485,8 +419,6 @@ export function createDaemonCloudRunsAvailability(
       })
         .then(
           (raw) => {
-            // Custody moved on while the answer was in flight: not this
-            // account's answer, so neither cached nor reported available.
             if (credentials.fence?.signal.aborted) return false;
             const manifest = CoreRuntimeManifestGetResultSchema.safeParse(raw);
             if (!manifest.success) return false;
@@ -513,18 +445,12 @@ export function createDaemonCloudRunsAvailability(
 }
 
 export interface DaemonPipelineShareTargetsOptions {
-  /** Absent without Cloud custody: the pickers' reads are refused. */
   readonly reads?: DaemonShareTargetReads;
   readonly cloudRunsAvailable: (
     expected: CloudRunsAvailabilityFor,
   ) => Promise<boolean>;
 }
 
-/**
- * The hosted rows as this build reads them. A role this build does not know
- * is dropped, never kept or guessed: consumers read an absent role as
- * MEMBER, the least, and the server checks the real one on every operation.
- */
 const HostedOrganizationSchema = PipelineShareOrganizationSchema.extend({
   role: PipelineShareOrganizationSchema.shape.role.catch(undefined),
 });
@@ -542,10 +468,6 @@ function setText(query: URLSearchParams, key: string, value?: string): void {
   if (value) query.set(key, value);
 }
 
-/**
- * `core.pipeline.shared.organizations.list`, `core.pipeline.shared.teams.list`
- * and `core.pipeline.cloudRuns.availability.get` (CAN-9910).
- */
 export function createDaemonPipelineShareTargetsModule(
   options: DaemonPipelineShareTargetsOptions,
 ): RuntimeModule {

@@ -7,11 +7,6 @@ export const MAX_FILE_BYTES = 64 * 1024;
 function sameFileIdentity(a: BigIntStats, b: BigIntStats): boolean {
   return a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
 }
-/**
- * A POSIX path relative to a root, the rule the archive wire uses too: no
- * leading `/`, no drive, no `\`, no `:`, no empty, `.` or `..` part, no
- * control character, at most 2,048 characters.
- */
 export function validRelativePath(value: string): boolean {
   return isArchiveRelativePath(value);
 }
@@ -22,7 +17,6 @@ export function contained(root: string, path: string): boolean {
     (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
   );
 }
-/** Reject links at every component, including in-root aliases, to avoid cycles. */
 export async function safePath(root: string, path: string): Promise<string> {
   if (!validRelativePath(path)) throw new Error('unsafe-path');
   const canonical = await realpath(root);
@@ -37,7 +31,6 @@ export async function safePath(root: string, path: string): Promise<string> {
   return current;
 }
 export type ConfinedWindow = 'full' | 'head' | 'tail';
-/** Local to the read. Two windows may be combined only for the same revision. */
 export interface BoundedWindow {
   readonly bytes: Buffer;
   readonly truncated: boolean;
@@ -65,7 +58,6 @@ export type ConfinedWindowResult =
       readonly reason: 'unsafe-path' | 'not-file' | 'io';
     };
 
-/** The Windows host's native, root-handle-relative reader. */
 export interface ConfinedWindowReader {
   readWindow(
     root: string,
@@ -76,14 +68,8 @@ export interface ConfinedWindowReader {
 }
 
 export interface BoundedReadOptions {
-  /** When supplied, use only native handles, even if the addon is unavailable. */
   readonly windowsFs?: () => ConfinedWindowReader;
-  /**
-   * Refuse a file with more than one hard link as an unsafe path: another
-   * name for it may live outside the root, which no path check can see.
-   */
   readonly singleLink?: boolean;
-  /** Shared by sequential reads. Charge even a read whose final identity check fails. */
   readonly budget?: { remaining: number };
 }
 export async function readBounded(
@@ -94,7 +80,6 @@ export async function readBounded(
   return (await readBoundedBytes(root, path, limit)).toString('utf8');
 }
 
-/** Reads a whole file or a bounded preview, sharing a byte budget across calls. */
 export async function readBoundedWindow(
   root: string,
   path: string,
@@ -130,7 +115,6 @@ export async function readBoundedWindow(
       case 'too-large':
         throw new Error('too-large');
       case 'unreadable':
-        // A failed post-read check may have consumed the entire window.
         if (budget) budget.remaining -= bound;
         throw new Error(result.reason === 'io' ? 'unreadable' : 'unsafe-path');
       case 'root-changed':
@@ -170,7 +154,6 @@ export async function readBoundedWindow(
       length: Math.min(fileSize, limit),
     };
     if (budget && span.length > budget.remaining) throw new Error('too-large');
-    // Never probe past a prefix or the budget. The final stat still checks for growth.
     const probe =
       span.start + span.length === fileSize &&
       (!budget || span.length < budget.remaining);

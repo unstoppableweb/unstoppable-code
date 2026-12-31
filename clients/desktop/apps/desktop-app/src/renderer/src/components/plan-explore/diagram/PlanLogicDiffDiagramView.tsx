@@ -60,16 +60,11 @@ type LogicFlowInstance = ReactFlowInstance<LogicFlowNode, LogicFlowEdge>;
 
 export interface PlanLogicDiffDiagramProps {
   artifact: PlanDiagramArtifact<LogicDiffDiagram> | undefined;
-  /** Trigger on-demand generation/refresh of the diagrams. */
   onGenerate?: () => void;
-  /** True while a generation run is in flight. */
   isGenerating?: boolean;
-  /** Stage a comment anchored to the selected node. */
   onAddNodeComment?: (input: AddNodeCommentInput) => void;
   commentsReadOnly?: boolean;
-  /** Override the current/planned view labels (defaults preserve plan-mode copy). */
   viewLabels?: { current: string; planned: string };
-  /** Host-owned actions aligned at the end of the view picker row. */
   toolbarActions?: ReactNode;
 }
 
@@ -99,7 +94,6 @@ const CHANGE_STYLES: Record<
   },
 };
 
-/** Custom React Flow node: bold label + optional detail, diff annotations. */
 function LogicFlowNodeView({ data }: NodeProps<LogicFlowNode>): JSX.Element {
   const change = data.changeType;
   const style = change ? CHANGE_STYLES[change] : undefined;
@@ -117,7 +111,7 @@ function LogicFlowNodeView({ data }: NodeProps<LogicFlowNode>): JSX.Element {
             {style.label}
           </Badge>
         )}
-        <span className="min-w-0 truncate text-xs font-semibold fg-primary">
+        <span className="min-w-0 truncate text-xs font-medium fg-primary">
           {data.label}
         </span>
       </div>
@@ -162,7 +156,6 @@ function SelectedNodeDetail({
     onAddNodeComment({
       diagramKind: 'logicDiff',
       nodeId: node.id,
-      // Logic nodes carry `label` instead of `title`.
       title: data.label,
       detail: data.detail,
       files: data.files,
@@ -334,12 +327,10 @@ function LogicFlowGraph({
   );
 }
 
-/** Lowercased searchable text for a logic node. */
 function nodeSearchText(data: LogicFlowNodeData): string {
   return `${data.label} ${data.detail ?? ''} ${data.changeNote ?? ''}`.toLowerCase();
 }
 
-/** Merge the search outline state into a layout's nodes for rendering. */
 function withSearchState(
   nodes: LogicFlowNode[],
   matchIds: Set<string>,
@@ -359,14 +350,6 @@ function withSearchState(
   });
 }
 
-/**
- * Renders the persisted Current/Planned/Diff logic diagram. A primary toggle
- * picks Current, Planned, or Diff; in Diff a secondary toggle switches between a
- * single annotated Unified graph and stacked Current/Planned Split graphs.
- * Surfaces the same loading / updating / error states as the sequence diagram.
- * Exposes a `DiagramSearchHandle` so the Explore modal search can highlight and
- * reveal matching nodes in the currently-visible view.
- */
 export const PlanLogicDiffDiagram = forwardRef<
   DiagramSearchHandle,
   PlanLogicDiffDiagramProps
@@ -415,7 +398,6 @@ export const PlanLogicDiffDiagram = forwardRef<
     return computeLogicFlowLayout(unified, changeByNodeId, noteByNodeId);
   }, [data]);
 
-  // Base nodes for the currently-visible view, fed to the search handle.
   const visibleNodes = useMemo<LogicFlowNode[]>(() => {
     if (primaryView === 'current') {
       return currentLayout.nodes;
@@ -435,13 +417,6 @@ export const PlanLogicDiffDiagram = forwardRef<
     unifiedLayout.nodes,
   ]);
 
-  // Keep the latest visible nodes and live React Flow instances in refs so the
-  // imperative search handle (deps `[]`) always reads fresh values. The split
-  // view mounts two graphs, so instances are tracked as a set scoped to the
-  // current view mode — the scope-key reset (mirroring
-  // `PlanDataModelDiffDiagram`) prunes instances from unmounted views, so
-  // `reveal()`'s centering never lands on a stale instance after view
-  // switches.
   const nodesRef = useRef<LogicFlowNode[]>(visibleNodes);
   nodesRef.current = visibleNodes;
   const instanceScopeKey = `${primaryView}:${presentation}`;
@@ -518,15 +493,6 @@ export const PlanLogicDiffDiagram = forwardRef<
             }
           }
         };
-        // The node may not exist in whichever primary view/presentation this
-        // diagram is currently showing (e.g. an added node revealed while
-        // "Current" is the active view — it only exists in "Planned"). The
-        // Diff/Unified presentation is the only one guaranteed to contain
-        // every current+planned node (`buildUnifiedLogicFlow` unions both by
-        // id), so switch to it first and defer centering a frame so the
-        // freshly-mounted graph has registered its React Flow instance —
-        // mirrors the tab-switch reveal deferral in
-        // `CodeReviewDiagramsPanel`'s `revealNodeRequest` effect.
         const visibleInCurrentView = nodesRef.current.some(
           (candidate) => candidate.id === nodeId,
         );
@@ -570,8 +536,6 @@ export const PlanLogicDiffDiagram = forwardRef<
     setSelected(null);
   }, []);
 
-  // Idle: no artifact has ever been generated for this plan, and nothing is in
-  // flight. Offer an explicit Generate action instead of a misleading spinner.
   if (artifact === undefined && !isGenerating) {
     return (
       <div
@@ -600,8 +564,6 @@ export const PlanLogicDiffDiagram = forwardRef<
     );
   }
 
-  // Loading: actively generating (or optimistically requested) with no prior
-  // data to show.
   if (
     !data &&
     (isGenerating || status === 'pending' || status === 'generating')
@@ -619,7 +581,6 @@ export const PlanLogicDiffDiagram = forwardRef<
     );
   }
 
-  // Error with no usable prior data.
   if (status === 'error' && !data) {
     return (
       <div

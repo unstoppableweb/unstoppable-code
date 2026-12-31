@@ -17,12 +17,6 @@ import {
   type ResolvedActionTarget,
 } from '../frames/action-targets';
 
-/**
- * The file input for an upload's target: the target itself, an input inside
- * it (a drop zone usually hides one), one beside it or around it within three
- * levels, then the file input in its document nearest the viewport's centre.
- * The browser checks the found node's type again before anything is attached.
- */
 export const NEAREST_FILE_INPUT_FUNCTION = `function () {
   const isFile = (node) => !!node && node.nodeType === 1 &&
     node.localName === 'input' &&
@@ -78,11 +72,9 @@ export interface FileInputInfo {
   backendNodeId: number;
   multiple: boolean;
   accept?: string;
-  /** The input picks a folder (`webkitdirectory`). */
   directory?: boolean;
 }
 
-/** The target's file input, read from the browser's own view of the node. */
 export async function describeFileInput(
   send: HostSend,
   target: Pick<ResolvedActionTarget, 'objectId' | 'objectGroup' | 'identity'>,
@@ -106,7 +98,6 @@ export async function describeFileInput(
   );
 }
 
-/** Whether a file input is still in its frame's current document; false when it can't be read. */
 export async function fileInputConnected(
   send: HostSend,
   sessionId: string,
@@ -138,7 +129,6 @@ export async function fileInputConnected(
   }
 }
 
-/** A file input by its node, as a chooser names it; undefined once it is gone. */
 export async function describeFileInputNode(
   send: HostSend,
   sessionId: string,
@@ -212,10 +202,6 @@ function rootFrame(tree: unknown): FrameRecord | undefined {
   return id && isCDPRecord(tree) ? findFrame(tree.frameTree, id) : undefined;
 }
 
-/**
- * The browser's security origin for a frame and for the page, with the
- * frame's current document. Undefined when the frame is gone.
- */
 export async function frameOrigins(
   send: HostSend,
   sessionId: string,

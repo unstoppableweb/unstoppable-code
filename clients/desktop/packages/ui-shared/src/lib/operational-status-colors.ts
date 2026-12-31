@@ -1,15 +1,3 @@
-/**
- * Run-state colors shared by chats, pipelines, scripts, terminals, browsers,
- * pull requests, and worktree status indicators.
- *
- * Each state uses an intent role, whose hue is fixed in every theme: failed
- * is destructive, succeeded is success, merged is special, unread is info, and
- * paused is the secondary neutral. Inks, dots, borders, and rings take the
- * intent's `-strong` ink, which carries small text at 4.5:1 on light
- * surfaces; tints take the intent's `-subtle` surface. Running takes info
- * like unread: it draws a spinner and unread a dot, so shape tells them
- * apart. Never use the accent for a run state: it changes with the theme.
- */
 export const OPERATIONAL_STATUS_COLORS = {
   unread: {
     foreground: 'fg-info',
@@ -105,11 +93,6 @@ export const OPERATIONAL_STATUS_COLORS = {
   },
 } as const;
 
-/**
- * One generic blue for compact sidebar indicators. Their labels and tooltips
- * preserve status meaning; the rail itself deliberately avoids three nearly
- * identical operational/accent blues.
- */
 export const SIDEBAR_INDICATOR_COLORS = {
   blue: 'fg-blue',
   destructive: 'fg-destructive',

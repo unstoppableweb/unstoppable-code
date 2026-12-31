@@ -20,15 +20,10 @@ import {
 } from '@canopy/ui-shared/lib';
 import { resolveIpcAppError } from './ipc-app-error';
 
-/** Fixed names only: never a boundary's label, which can name user content. */
 export type RendererErrorBoundaryId = 'root' | 'panel' | 'chart' | 'lazy-load';
 
 let activeRecorder: SurfacedErrorRecorder | null = null;
 
-/**
- * Resolve IPC rejections before recording so the existing reference is linked
- * to this renderer. Only caught values go through the resolver.
- */
 function recordCaughtValue(
   recorder: SurfacedErrorRecorder,
   input: SurfacedErrorInput,
@@ -40,11 +35,6 @@ function recordCaughtValue(
   );
 }
 
-/**
- * Connects the shared UI's error choke points to the renderer's app-error
- * handler for this renderer runtime. The returned disposer drops the
- * registrations and the recorder's dedupe cache, which can hold sensitive text.
- */
 export function installSurfacedErrorRecording(): () => void {
   const uninstallResolver = setClientAppErrorResolver(resolveIpcAppError);
   const recorder = createSurfacedErrorRecorder({
@@ -58,8 +48,6 @@ export function installSurfacedErrorRecording(): () => void {
   const uninstallPort = setSurfacedErrorRecorder((input) =>
     recordCaughtValue(recorder, input),
   );
-  // Shared stores swallow failed best-effort saves; only the caught value and
-  // a fixed identifier leave them.
   const uninstallStorePort = setStorePersistenceErrorReporter(
     (identifier, error) => {
       recordSurfacedError({ chokePoint: 'notice', identifier, error });
@@ -74,11 +62,6 @@ export function installSurfacedErrorRecording(): () => void {
   };
 }
 
-/**
- * One report per background failure. `identifier` keeps the `toast:<category>`
- * source; `shown` says a popup was actually raised, so hidden delivery claims
- * no surface. Undefined when no recorder is installed.
- */
 export function recordToastError(
   identifier: string,
   shown: boolean,
@@ -92,7 +75,6 @@ export function recordToastError(
   });
 }
 
-/** One report per caught failure. Never throws into a boundary's recovery. */
 export function recordBoundaryError(
   identifier: RendererErrorBoundaryId,
   surface: AppErrorSurface,

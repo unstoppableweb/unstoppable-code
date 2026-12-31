@@ -4,13 +4,6 @@ import path from 'node:path';
 import { resolveBuildStoragePaths } from '../secure-data-dir';
 import { observeStoragePathSync } from '../storage-path-observation';
 
-/**
- * The directories whose contents are never a person's own projects: Canopy's
- * data roots and the OS temp roots. One definition serves the discovery scan
- * and the presence probe, so the invite never fires for evidence a scan would
- * then drop.
- */
-
 export async function safeRealpath(candidate: string): Promise<string> {
   try {
     return await realpath(candidate);
@@ -21,12 +14,6 @@ export async function safeRealpath(candidate: string): Promise<string> {
 
 type StorageBrand = Parameters<typeof resolveBuildStoragePaths>[0]['brand'];
 
-/**
- * Every data root a brand owns under `home`, as execution-engine's
- * `getBrandOwnedDataDirRoots` names them for the running brand: each build's
- * root, every listed data directory name and the historical internal peers.
- * Discovery exclusions only, never routing candidates.
- */
 export function brandOwnedDataRoots(
   home: string,
   brand: StorageBrand,
@@ -54,13 +41,7 @@ export function brandOwnedDataRoots(
 }
 
 export interface ExcludedRootOptions {
-  /** The app's own data roots: the running one, its secure root and the brand's. */
   readonly dataRoots: readonly string[];
-  /**
-   * Temporary directories never hold real projects, only tool and test
-   * scratch. Only the UI-automation harness lifts this, through an explicit
-   * E2E-build opt-in its host resolves.
-   */
   readonly excludeTemporaryRoots: boolean;
 }
 
@@ -74,8 +55,6 @@ export async function collectExcludedRoots(
   }
   for (const candidate of candidates) {
     roots.add(await safeRealpath(candidate));
-    // Provider stores record paths as the app passed them, which may be the
-    // unresolved spelling; the Claude adapter's slug rule needs both.
     roots.add(path.resolve(candidate));
   }
   return Array.from(roots);

@@ -1,18 +1,4 @@
 #!/usr/bin/env node
-/**
- * B4 retained-delegation replay heap probe.
- *
- * Uses a private Jest harness to exercise the real ChatStateService,
- * ChatStateV2Repository/Backend, FileDelegationStorage, and
- * createManagedDelegationSession path. Only the provider/runner launch path is
- * idle: retained records are already settled, so replay never starts a child.
- *
- * Run unchanged and candidate from the repository root:
- *   node --expose-gc apps/desktop-app/tests/performance/b4-replay-heap-probe.mjs
- *   node --expose-gc apps/desktop-app/tests/performance/b4-replay-heap-probe.mjs --chats 4 --rows 10000
- *
- * All generated files and chat/delegation fixtures are placed under TMPDIR.
- */
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -145,7 +131,6 @@ const measurements = {
   coldScopeLoad: { fullTranscriptCalls: 0, parentTranscripts: 0, unrelatedLiveTranscripts: 0, unrelatedArchivedTranscripts: 0, parentRows: 0, unrelatedLiveRows: 0, unrelatedArchivedRows: 0, peakHeapBytes: 0, retainedAboveStartBytes: 0, heldByReadBytes: 0 },
   replayScan: { fullTranscriptCalls: 0, parentTranscripts: 0, unrelatedLiveTranscripts: 0, unrelatedArchivedTranscripts: 0, parentRows: 0, unrelatedLiveRows: 0, unrelatedArchivedRows: 0, streamedParentReads: 0, peakHeapBytes: 0, retainedAboveStartBytes: 0, heldByReadBytes: 0 },
 };
-// Fixture seeding reads before the measured window are not replay reads.
 let measuring = false;
 let activePhase;
 let peakHeapBytes = 0;
@@ -159,10 +144,6 @@ const sampleHeap = () => {
   peakHeapBytes = Math.max(peakHeapBytes, heapUsedBytes);
   if (activePhase) measurements[activePhase].peakHeapBytes = Math.max(measurements[activePhase].peakHeapBytes, heapUsedBytes);
 };
-// The sampled peak includes garbage V8 has not collected yet, so it varies
-// with GC timing. Retained bytes force a collection where a read holds the
-// most: after a full read returns, or halfway through a streamed parent.
-// Held bytes subtract a collection taken just before that read starts.
 const collectedHeap = () => {
   global.gc();
   return process.memoryUsage().heapUsed;
@@ -179,12 +160,8 @@ ChatStateV2Backend.prototype.consumeTranscript = function(chatId, fullOutputs, c
   if (!parentSet.has(chatId)) return originalConsumeTranscript.call(this, chatId, fullOutputs, consume, options);
   measurements.replayScan.streamedParentReads += 1;
   const half = Math.floor(config.rows / 2);
-  // Collect before the read opens its reader, so active rows and reader
-  // setup count as held.
   const before = global.gc ? collectedHeap() : 0;
   return originalConsumeTranscript.call(this, chatId, fullOutputs, (messages) => consume((async function* () {
-    // The negative control drains every row first, as an eager reader would;
-    // the gate must report it as holding the transcript.
     let rows = messages;
     if (config.eagerControl) {
       const drained = [];
@@ -303,8 +280,6 @@ test('measures real retained delegation replay against a cold fixture scope', as
       recordCount += 1;
     }
   }
-  // Prove the real retained-record reader can load the seeded fixture before
-  // installing the measured service. No decoded record is retained below.
   const records = await new FileDelegationStorage(runsDirectory).load();
   if (records.length !== recordCount) throw new Error('Fixture record count mismatch');
   data.length = 0;
@@ -339,8 +314,6 @@ test('measures real retained delegation replay against a cold fixture scope', as
 
   const coldLoad = { ...measurements.coldScopeLoad };
   const replay = { ...measurements.replayScan };
-  // Keep the aggregate peak consistent even if Jest's async phase sampler
-  // observes a larger phase-local sample than the outer interval callback.
   const measuredPeakHeapBytes = Math.max(
     peakHeapBytes,
     measurements.coldScopeLoad.peakHeapBytes,

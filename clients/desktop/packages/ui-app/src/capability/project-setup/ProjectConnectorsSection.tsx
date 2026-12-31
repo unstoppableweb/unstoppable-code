@@ -73,10 +73,8 @@ import {
 } from './recommended-connectors-model';
 import { ShareYourConnectors } from './ShareYourConnectors';
 
-/** The pending-save key of the Connectors add picker. */
 export const PROJECT_CONNECTOR_ADD_KEY = 'add:connector';
 
-/** The pending-save key of a connection's tool limit. */
 export function projectConnectorLimitKey(row: ProjectConnectorRow): string {
   return `limit:${row.key}`;
 }
@@ -95,40 +93,22 @@ export interface ProjectConnectorsSectionProps {
     on: boolean,
     source: 'organization' | 'project',
   ) => void;
-  /**
-   * Whether the caller may change the project's other items. Someone who may
-   * not change its connections but may change the rest is told who can.
-   */
   readonly setupCanEdit: boolean;
-  /** True while no change may go out: a save is out, or the setup is stale. */
   readonly disabled: boolean;
   readonly pendingKey: string | null;
-  /** The panel's last save failure, shown in the tool limit dialog too. */
   readonly saveError: SettingsFailure | null;
   readonly logger?: SettingsLogger;
   readonly onSwitch: (row: ProjectConnectorRow, on: boolean) => void;
   readonly onRemove: (row: ProjectConnectorRow) => void;
   readonly onAdd: (item: CapabilitySetupConnectorItem) => void;
-  /** Saves a tool limit (null for every tool); resolves true once saved. */
   readonly onLimit: (
     row: ProjectConnectorRow,
     limit: string[] | null,
   ) => Promise<boolean>;
-  /**
-   * Opens the organization's sign-in for "Share with this project"
-   * (CAN-6251). Without it, the admin's own connectors aren't offered.
-   */
   readonly openSignIn?: (signInPath: string) => void;
-  /** Reads the setup again after a connector was shared with the project. */
   readonly onShared?: () => void;
 }
 
-/**
- * The project's shared connections (CAN-6246, CAN-6248; spec FR-4.1–4.3):
- * the organization's default connections, which an owner or admin may switch
- * off here, and the ones the project added, each with the tools the project
- * allows. Everyone else reads them.
- */
 export function ProjectConnectorsSection({
   client,
   organizationId,
@@ -154,23 +134,15 @@ export function ProjectConnectorsSection({
     string,
     readonly ConnectorOtherProject[]
   > | null>(null);
-  /** The admin's own connectors this project doesn't hold a connection for. */
   const [yours, setYours] = useState<readonly SharedConnectionOwn[]>([]);
-  /** Each connection's tools, once its limit editor read them. */
   const [knownTools, setKnownTools] = useState<
     ReadonlyMap<string, readonly SharedConnectionTool[]>
   >(new Map());
   const [editing, setEditing] = useState<ProjectConnectorRow | null>(null);
-  /** The connection whose reconnect is starting. */
   const [reconnecting, setReconnecting] = useState<string | null>(null);
   const [reconnectError, setReconnectError] = useState<SettingsFailure | null>(
     null,
   );
-  /**
-   * A reconnect's sign-in and its connection, until the setup reads that
-   * connection signed in again. Offered again in case the browser blocked
-   * it: on web it opens after the reconnect request, outside the click.
-   */
   const [reconnectSignIn, setReconnectSignIn] = useState<{
     readonly signInPath: string;
     readonly connectionId: string;
@@ -180,8 +152,6 @@ export function ProjectConnectorsSection({
     reconnectSignIn === null
       ? undefined
       : rows.find((row) => row.ref.id === reconnectSignIn.connectionId)?.status;
-  // Done once the setup reads the connection as no longer waiting for a
-  // sign-in (or no longer in the project).
   useEffect(() => {
     if (
       reconnectSignIn !== null &&
@@ -190,8 +160,6 @@ export function ProjectConnectorsSection({
     )
       setReconnectSignIn(null);
   }, [reconnectSignIn, reconnectStatus]);
-  // An owner or admin reconnects an expired connection from here when the
-  // host can open the organization's sign-in (CAN-6253).
   const canReconnect =
     canEdit && openSignIn !== undefined && onShared !== undefined;
   const rememberTools = useCallback(
@@ -201,8 +169,6 @@ export function ProjectConnectorsSection({
     [],
   );
 
-  // "Also in" comes from the organization's Connectors list, which only its
-  // owners and admins read; a failure only leaves it out.
   useEffect(() => {
     if (!canEdit) return;
     let active = true;
@@ -234,8 +200,6 @@ export function ProjectConnectorsSection({
     return (): void => {
       active = false;
     };
-    // The setup changes after a save or a share, which can change which
-    // connections the project holds.
   }, [client, organizationId, projectId, canEdit, logger, connectors]);
 
   useReadAgainOnReturn(awaitingSignIn, onShared);
@@ -274,8 +238,6 @@ export function ProjectConnectorsSection({
     }
   };
 
-  // Both can hold at once (the member who created a member project edits
-  // its skills but not its connections, and may not be on it): say both.
   const notes = [
     ...(setupCanEdit && !canEdit
       ? [
@@ -436,7 +398,6 @@ function ProjectConnectorRowView({
   summary: string;
   alsoIn: readonly ConnectorOtherProject[];
   canEdit: boolean;
-  /** An owner or admin who can sign an expired connection in again here. */
   canReconnect: boolean;
   disabled: boolean;
   busy: boolean;
@@ -450,8 +411,6 @@ function ProjectConnectorRowView({
   const removeId = useId();
   const reconnectId = useId();
   const status = row.available ? sharedConnectionStatus(row.status) : undefined;
-  // Its sign-in expired (CAN-6253): an admin reconnects it; anyone else is
-  // told who can.
   const expired = row.available && row.status === 'needsSignIn';
   return (
     <div
@@ -486,8 +445,6 @@ function ProjectConnectorRowView({
         >
           {PROJECT_SETUP_SOURCE_LABEL[row.source]}
         </p>
-        {/* One detail line, as the setup's other rows have: what the
-            project may use, then where else the connection is used. */}
         {!row.available ? (
           <p className="line-clamp-2 text-xs text-pretty fg-tertiary">
             It was deleted or is no longer the organization’s.
@@ -542,8 +499,6 @@ function ProjectConnectorRowView({
             Reconnect
           </Button>
         )}
-        {/* Its tools are read from the server with the organization's
-            sign-in, so only a connected connection can list them. */}
         {canEdit && row.available && row.on && row.status === 'connected' && (
           <Button
             id={editId}
@@ -551,8 +506,6 @@ function ProjectConnectorRowView({
             size="compact"
             disabled={disabled}
             aria-busy={busy}
-            // The connection's name is masked in replay, so the button is
-            // named by the masked element rather than an aria-label.
             aria-labelledby={`${editId} ${nameId}`}
             data-testid={`project-setup-connector-tools-${row.testKey}`}
             onClick={onEditTools}
@@ -561,8 +514,6 @@ function ProjectConnectorRowView({
           </Button>
         )}
         {row.source === 'organization' ? (
-          // Masked so the switch's accessible name, which holds the
-          // connection's name, stays out of replay; its clicks still record.
           <span className={REPLAY_MASK_CLASS}>
             <SettingsCardSwitch
               checked={row.on}
@@ -597,7 +548,6 @@ const CHOICE_COPY: Record<ConnectorLimitChoice, string> = {
   chosen: 'Chosen tools',
 };
 
-/** Sample tools for the editor while it loads: plain, of the loaded shape. */
 const SAMPLE_TOOLS: readonly SharedConnectionTool[] = [
   { name: 'sample_tool_1', title: 'Sample tool' },
   { name: 'sample_tool_2', title: 'Sample tool' },
@@ -612,12 +562,6 @@ type ToolsRead =
       readonly tools: readonly SharedConnectionTool[];
     };
 
-/**
- * The project's tool limit on one connection: every tool it allows, the
- * tools its server says change nothing, or a chosen list. The tools come
- * from the connection's server, which may be unreachable; then only "All
- * tools" and the names the limit already keeps can be chosen.
- */
 function ConnectorToolsDialog({
   client,
   organizationId,
@@ -658,9 +602,7 @@ function ConnectorToolsDialog({
   const [chosen, setChosen] = useState<ReadonlySet<string>>(
     new Set(row.limit ?? []),
   );
-  /** Whether the person changed the choice, so a late read leaves it be. */
   const touched = useRef(false);
-  // Only the first save failure after opening belongs to this dialog.
   const [showSaveError, setShowSaveError] = useState(false);
   const connectionId = row.ref.id;
   const limit = row.limit;
@@ -707,8 +649,6 @@ function ConnectorToolsDialog({
   const readOnly = tools === null ? [] : connectorReadOnlyTools(tools);
   const options = connectorToolOptions(tools, limit);
   const locked = busy || disabled;
-  // A limit names at most CAPABILITY_SETUP_CONNECTOR_TOOL_LIMIT tools; a
-  // server can list more, so a choice past it can't be saved.
   const pendingLimit = connectorLimitFor(choice, chosen, options);
   const tooMany =
     pendingLimit !== null &&
@@ -802,8 +742,6 @@ function ConnectorToolsDialog({
                 : undefined
             }
             onChange={() => pick(option)}
-            // Pressing the chosen row keeps it over the default the tools
-            // load with; a radio fires no change for that press.
             onClick={choice === option ? () => pick(option) : undefined}
             label={CHOICE_COPY[option]}
           />
@@ -871,7 +809,6 @@ function ToolChoices({
   disabled: boolean;
   onToggle: (name: string) => void;
 }): JSX.Element {
-  // The list scrolls inside a bounded parent; ChoiceList owns its own box.
   return (
     <div className="flex max-h-72 min-h-0 flex-col">
       <ChoiceList

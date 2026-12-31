@@ -1,4 +1,9 @@
+import { claudeFolderInMovedHome } from '@canopy/core-platform/claude-place';
+import type { DaemonClaudeTurnCodeGraph } from './agent-claude-code-graph';
 import { spawn as spawnChild } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import type { Duplex } from 'node:stream';
+import type { WindowsStdioPort } from '@canopy/core-platform/execution-host/windows-stdio';
 import { resolveWindowsGitBash } from '@canopy/core-platform/windows-shells';
 import type {
   AgentSessionHostPort,
@@ -14,38 +19,34 @@ import type {
   ClaudeSessionHostWorkspacePort,
   ClaudeSkillUsageTracker,
 } from '@canopy/desktop-shared/node/agent/providers/claude/session-host-port';
+import { normalizeInvocationToken } from '@canopy/execution-engine/lib/invocation-prefix-normalizer';
 import type { AgentHostClaudeLaunchReaders } from '@canopy/execution-engine/node/agent-host/daemon-host/claude-launch-readers';
 import type { ClaudeTurnRouting } from '@canopy/execution-engine/node/agent-host/daemon-host/claude-turn-routing';
 import type { PluginFreeSessionIsolation } from '@canopy/execution-engine/node/agent-host/daemon-host/plugin-free-session';
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
+import type { AgentChildProcess } from '@canopy/core-runtime/node/agent/process-pid-files';
+import {
+  CLAUDE_STOP_GRACE_MS,
+  recordClaudeTurnProcess,
+} from './agent-process-records';
+import type { DaemonClaudeHostRecords } from './agent-claude-turn-records';
+import {
+  daemonAmbientModeChanged,
+  openDaemonAmbientSecretEnv,
+  type DaemonTurnSecrets,
+} from './agent-secret-turn-guard';
+import {
+  proxiesWithoutSignIn,
+  withOwnNetwork,
+  withProjectEnvironment,
+} from './agent-turn-environment';
+import type { ClaudeLeasedRoute } from './agent-claude-turn-lease';
+import type { DaemonTurnLedgerTools } from './canopy-turn-tools';
 import { isRecord } from '@canopy/core-runtime/node/type-guards';
 import {
   AI_CREDITS_ROUTING_STATUS_EVENT_TYPE,
   type PreferencesData,
 } from '@canopy/desktop-shared/types';
-
-/*
- * The daemon agent host's Claude host ports (CAN-9909 G0-3b-1). The Claude
- * session reaches its host only through three process-wide ports: the Claude
- * runtime host port, its `session` members, and the agent session host port.
- * Electron main answers them from its services; this module answers the
- * narrow set a worktree Claude turn calls in the daemon: a new session, a
- * resume or whole-history fork of the chat's stored session, in plan mode or
- * not (CAN-9909). No plugins, attachments, point-in-time forks, plan review,
- * delegation, ledger tools, code graph, account proxy, AI Credits or gateway
- * routes, Ollama or ambient secrets: the hosted turn gate refuses those
- * turns before launch, and the harness ends a plan exit itself (no plan
- * review port is answered here). Every other member
- * throws `DaemonClaudeHostPortRefusedError` when called, so a turn that
- * reaches one fails typed instead of reaching a main-only service.
- *
- * The G0-3b-2 Claude turn harness composes these.
- * Per-turn answers come from `turn()`, which the harness binds to the turn it
- * runs; with no current turn those members refuse. An unanswered member that
- * is an object refuses on its first property read, so nested calls fail typed
- * too.
- */
 
 export const DAEMON_CLAUDE_HOST_PORT_REFUSED =
   'daemon_claude_host_port_refused';
@@ -58,23 +59,145 @@ export class DaemonClaudeHostPortRefusedError extends Error {
   }
 }
 
-/** What the harness knows about the turn it runs, from its admitted facts. */
+type ClaudeProcess = ReturnType<
+  ClaudeSessionHostProcessPort['spawnClaudeCodeProcessOffMain']
+> &
+  EventEmitter;
+
+class WindowsClaudeChild extends EventEmitter {
+  killed = false;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+}
+
+export function spawnWindowsClaudeProcess(
+  port: WindowsStdioPort | undefined,
+  options: Parameters<
+    ClaudeSessionHostProcessPort['spawnClaudeCodeProcessOffMain']
+  >[0],
+  stopped?: () => boolean,
+): ClaudeProcess & AgentChildProcess & { readonly pid: number } {
+  const refused = (): Error =>
+    new DaemonClaudeHostPortRefusedError('process.ownedTree');
+  const { command, args, cwd, signal } = options;
+  if (!port || !cwd || signal?.aborted) throw refused();
+  const environment: Record<string, string> = {};
+  for (const [key, value] of Object.entries(options.env))
+    if (value !== undefined) environment[key] = value;
+  let tree: ReturnType<WindowsStdioPort['launch']>;
+  try {
+    tree = port.launch({
+      executable: command,
+      argv: [command, ...args],
+      cwd,
+      environment,
+      stdin: true,
+    });
+  } catch {
+    throw refused();
+  }
+
+  const child = new WindowsClaudeChild();
+  child.on('error', () => undefined);
+  let exited = false;
+  let resumed = false;
+  let connected = 0;
+  let ending: Promise<void> | undefined;
+  const pipes: Duplex[] = [];
+  const stop = (): Promise<void> => (ending ??= tree.stop());
+  const kill = (): boolean => {
+    if (child.killed || exited) return false;
+    child.killed = true;
+    if (!resumed) for (const pipe of pipes) pipe.destroy();
+    void stop().catch(() => finish(null, 'SIGKILL', true));
+    return true;
+  };
+  const fail = (): void => {
+    if (kill()) child.emit('error', refused());
+  };
+  const open = (path: string, input: boolean): Duplex => {
+    const pipe = port.connect(path, input);
+    pipes.push(pipe);
+    pipe.on('error', fail);
+    pipe.once('connect', () => {
+      if (++connected !== 3 || child.killed) return;
+      if (stopped?.() || signal?.aborted) return fail();
+      try {
+        tree.resume();
+        resumed = true;
+      } catch {
+        return fail();
+      }
+      child.emit('spawn');
+    });
+    return pipe;
+  };
+  let stdin: Duplex;
+  let stdout: Duplex;
+  try {
+    if (!tree.pipes.stdin) throw refused();
+    stdin = open(tree.pipes.stdin, true);
+    stdout = open(tree.pipes.stdout, false);
+    open(tree.pipes.stderr, false).resume();
+  } catch {
+    for (const pipe of pipes) pipe.destroy();
+    void stop().catch(() => undefined);
+    throw refused();
+  }
+  signal?.addEventListener('abort', kill, { once: true });
+  function finish(
+    code: number | null,
+    termination: NodeJS.Signals | null,
+    failed = false,
+  ): void {
+    if (exited) return;
+    exited = true;
+    signal?.removeEventListener('abort', kill);
+    child.exitCode = code;
+    child.signalCode = termination;
+    stdin.destroy();
+    if (failed) {
+      for (const pipe of pipes) pipe.destroy();
+      child.emit('error', refused());
+    }
+    child.emit('exit', code, termination);
+  }
+  void tree.exited
+    .then(async (result) => {
+      await stop();
+      finish(result.code, result.signal === null ? null : 'SIGKILL');
+    })
+    .catch(async () => {
+      await stop().catch(() => undefined);
+      finish(null, 'SIGKILL', true);
+    });
+  return Object.assign(child, {
+    stdin,
+    stdout,
+    pid: tree.pid,
+    spawnfile: command,
+    kill,
+  });
+}
+
 export interface DaemonClaudeHostTurn {
+  readonly codeGraph?: DaemonClaudeTurnCodeGraph;
   readonly routing: ClaudeTurnRouting;
   readonly owner: WorkOwner | undefined;
   readonly nativeAuthenticated: boolean;
   readonly modelPermitted: boolean;
   readonly localMemoryEnabled: boolean;
-  /**
-   * The bound turn's Bot-mode decision. Null passes this gate only; the
-   * ordinary approval check still applies.
-   */
+  readonly records?: DaemonClaudeHostRecords;
+  readonly readInventory?: () => ReturnType<
+    ClaudeSessionHostToolsPort['loadCachedInventory']
+  >;
   readonly botModeToolRefusal: ClaudeSessionHostToolsPort['botModeToolRefusal'];
-  /**
-   * The turn-scoped loopback lease's env from main's attestation (CAN-6995
-   * native_auth option A), applied last to the CLI's spawn env only.
-   */
   readonly routeEnv?: Readonly<Record<string, string>>;
+  readonly projectEnv?: Readonly<Record<string, string>>;
+  readonly leasedRoute?: ClaudeLeasedRoute;
+  readonly ledger?: DaemonTurnLedgerTools;
+  readonly withoutSecrets?: true;
+  readonly withoutProxySignIn?: true;
 }
 
 export interface DaemonClaudeHostPortsOptions {
@@ -86,23 +209,18 @@ export interface DaemonClaudeHostPortsOptions {
   readonly readers: AgentHostClaudeLaunchReaders;
   readonly isolation: PluginFreeSessionIsolation;
   readonly turnFrames: ChatTurnFrameSink;
-  /** The turn the calling session runs, or undefined outside one. */
   readonly turn: () => DaemonClaudeHostTurn | undefined;
-  /** Read/Edit deny rules for every chat's ambient secret files. */
   readonly ambientSecretDenyRules: () => string[];
-  /** The daemon's own preferences read (the daemon owns preferences). */
+  readonly secrets?: () => DaemonTurnSecrets | undefined;
+  readonly ambientSecretEnv?: () => Readonly<Record<string, string>>;
   readonly readPreferences: () => Promise<PreferencesData>;
-  /**
-   * The daemon's own environment, for host lookups the isolated child env
-   * can't answer (Git Bash on Windows). Defaults to `process.env`.
-   */
   readonly hostEnv?: Readonly<Record<string, string | undefined>>;
-  /** The daemon's tool-route service; without it, route members refuse. */
   readonly mcpHttpProxy?: ClaudeMcpHttpProxyService;
+  readonly windowsStdio?: WindowsStdioPort;
   readonly spawn?: typeof spawnChild;
   readonly platform?: NodeJS.Platform;
-  /** True once the harness stopped (a teardown overran): no CLI spawns. */
   readonly stopped?: () => boolean;
+  readonly onProcess?: (exited: Promise<void>) => void;
 }
 
 export type ClaudeMcpHttpProxyService = ReturnType<
@@ -114,7 +232,6 @@ export interface DaemonClaudeHostPorts {
   readonly session: AgentSessionHostPort;
 }
 
-/** Keys that callers probe on any value (await, Jest, JSON, React). */
 const PROBED_KEYS = new Set([
   'then',
   'toJSON',
@@ -123,10 +240,6 @@ const PROBED_KEYS = new Set([
   'nodeType',
 ]);
 
-/**
- * A refusal for an unanswered member: calling it throws typed, and so does
- * reading a property of it, for members that are objects.
- */
 function refuser(member: string): () => never {
   const refuse = (): never => {
     throw new DaemonClaudeHostPortRefusedError(member);
@@ -146,7 +259,6 @@ function refuser(member: string): () => never {
   });
 }
 
-/** `answered` as `T`; any other member reads as a typed refuser. */
 export function narrow<T extends object>(
   port: string,
   answered: Partial<T>,
@@ -170,7 +282,6 @@ export function narrow<T extends object>(
   }) as T;
 }
 
-/** A dropped event's bounded metadata; never its payload. */
 function droppedEventSummary(drop: unknown): Record<string, unknown> {
   if (!isRecord(drop)) return {};
   const text = (value: unknown): string | undefined =>
@@ -186,12 +297,6 @@ function droppedEventSummary(drop: unknown): Record<string, unknown> {
   };
 }
 
-const MOD_FLAGS: ReadonlySet<string> = new Set([
-  CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModAdmission.key,
-  CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModSurface.key,
-]);
-
-/** Recorders whose every member is a no-op (observability with no sink here). */
 function silent<T extends object>(): T {
   const noop = (): undefined => undefined;
   return new Proxy(Object.freeze({}), {
@@ -199,6 +304,18 @@ function silent<T extends object>(): T {
       typeof key === 'symbol' || key === 'then' ? undefined : noop,
   }) as T;
 }
+
+const NO_CODE_GRAPH = narrow<ClaudeSessionHostWorkspacePort['codeGraph']>(
+  'workspace.codeGraph',
+  {
+    steeringContext: '',
+    steerToolUse: () => Promise.resolve(undefined),
+    isBuildToolName: () => false,
+    isPostToolUse: () => false,
+    isToolName: () => false,
+    loadConfiguredSourceExtensions: () => Promise.resolve([]),
+  },
+);
 
 const noSkillUsage: ClaudeSkillUsageTracker = Object.freeze({
   startTurn: (id: string) => ({ id, eligible: false, used: new Set<string>() }),
@@ -209,6 +326,132 @@ const noSkillUsage: ClaudeSkillUsageTracker = Object.freeze({
   claimToolCall: () => undefined,
   dispose: () => undefined,
 });
+
+const stoppingClaudes = new Set<() => void>();
+const killStoppingClaudes = (): void => {
+  for (const killNow of stoppingClaudes) killNow();
+};
+
+function killOnDaemonExit(killNow: () => void): () => void {
+  if (stoppingClaudes.size === 0) process.on('exit', killStoppingClaudes);
+  stoppingClaudes.add(killNow);
+  return () => {
+    if (stoppingClaudes.delete(killNow) && stoppingClaudes.size === 0)
+      process.off('exit', killStoppingClaudes);
+  };
+}
+
+export interface ClaudeCliSpawnOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly spawn?: typeof spawnChild;
+  readonly windowsStdio?: WindowsStdioPort;
+  readonly stopped?: () => boolean;
+}
+
+export function spawnClaudeCli(
+  spawnOptions: Parameters<
+    ClaudeSessionHostProcessPort['spawnClaudeCodeProcessOffMain']
+  >[0],
+  options: ClaudeCliSpawnOptions = {},
+): ClaudeProcess & { readonly pid?: number | undefined } {
+  if ((options.platform ?? process.platform) === 'win32') {
+    const child = spawnWindowsClaudeProcess(
+      options.windowsStdio,
+      spawnOptions,
+      options.stopped,
+    );
+    recordClaudeTurnProcess(child, spawnOptions.cwd);
+    return child;
+  }
+  const child = (options.spawn ?? spawnChild)(
+    spawnOptions.command,
+    spawnOptions.args,
+    {
+      ...(spawnOptions.cwd !== undefined && { cwd: spawnOptions.cwd }),
+      env: { ...spawnOptions.env },
+      detached: true,
+      killSignal: 'SIGKILL',
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    },
+  );
+  child.on('error', () => undefined);
+  const killOne = child.kill.bind(child);
+  let reaped = false;
+  const killGroup = (signal?: NodeJS.Signals | number): boolean => {
+    if (child.pid === undefined || reaped) return killOne(signal);
+    try {
+      process.kill(-child.pid, signal ?? 'SIGTERM');
+      return true;
+    } catch {
+      return killOne(signal);
+    }
+  };
+  child.kill = killGroup;
+  const killNow = (): void => {
+    killGroup('SIGKILL');
+  };
+  let endGrace: (() => void) | undefined;
+  const { signal } = spawnOptions;
+  if (signal) {
+    const onAbort = (): void => {
+      if (child.pid === undefined || reaped) return;
+      killGroup('SIGTERM');
+      const timer = setTimeout(killNow, CLAUDE_STOP_GRACE_MS);
+      const forget = killOnDaemonExit(killNow);
+      endGrace = (): void => {
+        clearTimeout(timer);
+        forget();
+      };
+    };
+    if (signal.aborted) killNow();
+    else signal.addEventListener('abort', onAbort, { once: true });
+    child.once('close', () => signal.removeEventListener('abort', onAbort));
+  }
+  child.once('exit', () => {
+    endGrace?.();
+    killNow();
+    reaped = true;
+  });
+  recordClaudeTurnProcess(child, spawnOptions.cwd);
+  return child;
+}
+
+export function createDaemonAgentSessionHostPort({
+  log,
+  turnFrames,
+  readPreferences,
+}: Pick<
+  DaemonClaudeHostPortsOptions,
+  'log' | 'turnFrames' | 'readPreferences'
+>): AgentSessionHostPort {
+  return narrow<AgentSessionHostPort>('AgentSessionHostPort', {
+    turnFrames,
+    logging: Object.freeze({
+      warn: (message: string, context?: unknown) => log.warn(message, context),
+      error: (message: string, error: unknown) => log.error(message, error),
+    }),
+    getExecutionObservabilityIngest: () => silent(),
+    rejectAllForSession: () => undefined,
+    setAppliedApprovalReader: () => undefined,
+    readPreferencesFile: () => readPreferences(),
+    readPreferencesFileDetailed: async () => ({
+      authority: 'ok' as const,
+      preferences: await readPreferences(),
+    }),
+    subscribeAiCreditsRoutingModeChanges: () => (): void => undefined,
+    subscribePluginDefaultsRevision: () => (): void => undefined,
+    backgroundAndQueue: narrow<AgentSessionHostPort['backgroundAndQueue']>(
+      'backgroundAndQueue',
+      {
+        flushAndStopOutputPollingForSession: () => Promise.resolve(),
+        flushTelemetryWorktreeNow: () => Promise.resolve(),
+        emitSessionEndedBackgroundTaskNotification: () => undefined,
+        noteInterruptedBotChats: undefined,
+      },
+    ),
+  });
+}
 
 export function createDaemonClaudeHostPorts(
   options: DaemonClaudeHostPortsOptions,
@@ -225,10 +468,15 @@ export function createDaemonClaudeHostPorts(
     );
 
   const billing = narrow<ClaudeSessionHostBillingPort>('billing', {
-    resolveAiCreditsRoutingDecision: (...args) =>
+    resolveAiCreditsRoutingDecision: (routing, provider, checkAuth, override) =>
       current(
         'resolveAiCreditsRoutingDecision',
-      ).routing.billing.resolveAiCreditsRoutingDecision(...args),
+      ).routing.billing.resolveAiCreditsRoutingDecision(
+        routing,
+        provider,
+        checkAuth,
+        override,
+      ),
     getAiCreditsRoutingContext: () =>
       current(
         'getAiCreditsRoutingContext',
@@ -239,15 +487,23 @@ export function createDaemonClaudeHostPorts(
       ).routing.billing.hasUserSuppliedProviderCredential(provider),
     routingAttemptOf: (decision) =>
       decision.kind === 'route' ? decision.attempt : null,
-    // An account proxy never routes a daemon turn: the gate refused those.
     isAiCreditsChosenOverAccountProxy: () => true,
-    emitAiCreditsRoutingStatus: (emit, provider, active, accountProxyRouted) =>
-      emit({
+    emitAiCreditsRoutingStatus: (
+      emit,
+      provider,
+      active,
+      accountProxyRouted,
+    ) => {
+      const leased = options.turn()?.leasedRoute;
+      return emit({
         type: AI_CREDITS_ROUTING_STATUS_EVENT_TYPE,
-        active,
-        ...(accountProxyRouted ? { accountProxyRouted: true } : {}),
+        active: active || leased === 'ai_credits' || leased === 'model_gateway',
+        ...(accountProxyRouted || leased === 'account_proxy'
+          ? { accountProxyRouted: true }
+          : {}),
         provider,
-      }),
+      });
+    },
     checkModelGatewayRoute: () =>
       Promise.resolve(
         current('checkModelGatewayRoute').modelPermitted
@@ -274,17 +530,17 @@ export function createDaemonClaudeHostPorts(
       logError: (message, error) => log.error(message, error),
       recordChatEventDropped: (drop) =>
         log.warn('[claude-host] chat event dropped', droppedEventSummary(drop)),
-      // No account proxy routes a daemon turn: the gate refused those.
       buildAccountProxyUsageLimitedEntry: () => null,
-      // No account-change auto-resume here: the error frame is delivered as is.
       classifyAccountChangeResume: () => null,
       noteChatSessionEvent: () => null,
       getAttentionTracker: () => silent(),
       getExecutionObservabilityIngest: () => silent(),
-      // No context-usage sink on this host: the snapshot is not recorded.
-      claudeContextEndTokens: () => undefined,
-      captureClaudeContextSnapshot: ({ summary }) => {
-        summary.catch(() => undefined);
+      claudeContextEndTokens: (usage) =>
+        options.turn()?.records?.claudeContextEndTokens(usage),
+      captureClaudeContextSnapshot: (capture) => {
+        const records = options.turn()?.records;
+        if (records) records.captureClaudeContextSnapshot(capture);
+        else capture.summary.catch(() => undefined);
       },
     },
   );
@@ -301,8 +557,13 @@ export function createDaemonClaudeHostPorts(
             skillRefs: [...selections.skillRefs],
           },
         })),
-    loadCachedInventory: () => isolation.tools.loadCachedInventory(),
-    createSkillUsageTracker: () => noSkillUsage,
+    loadCachedInventory: () =>
+      options.turn()?.readInventory?.() ??
+      isolation.tools.loadCachedInventory(),
+    normalizeInvocationToken: (text, entries) =>
+      normalizeInvocationToken(text, entries),
+    createSkillUsageTracker: (chat) =>
+      options.turn()?.records?.createSkillUsageTracker(chat) ?? noSkillUsage,
     getMcpHttpProxyService: () =>
       options.mcpHttpProxy ??
       narrow<ClaudeMcpHttpProxyService>('mcpHttpProxy', {
@@ -310,7 +571,9 @@ export function createDaemonClaudeHostPorts(
         unregisterCanopyWorktreeSessionRoute: () => undefined,
       }),
     rejectAllPendingMcpRequestsForSession: () => undefined,
-    mayExposeLedgerTools: () => false,
+    mayExposeLedgerTools: () => options.turn()?.ledger?.mayExpose() === true,
+    openLedgerChatTools: ({ readSettings }) =>
+      options.turn()?.ledger?.open({ readSettings }) ?? Promise.resolve(null),
     managedDelegationEnabled: () => false,
     botModeToolRefusal: (chat, toolName, toolInput) =>
       current('botModeToolRefusal').botModeToolRefusal(
@@ -320,21 +583,31 @@ export function createDaemonClaudeHostPorts(
       ),
   });
 
-  const workspace = narrow<ClaudeSessionHostWorkspacePort>('workspace', {
-    // No code graph on this host: the session's per-call checks all say no.
-    isCodeGraphAvailableForWorkspace: () => false,
-    buildCodeGraphAvailabilityPrompt: () => undefined,
-    codeGraph: narrow<ClaudeSessionHostWorkspacePort['codeGraph']>(
-      'workspace.codeGraph',
-      {
-        steeringContext: '',
-        buildPreToolUseContext: () => undefined,
-        isBuildToolName: () => false,
-        isPostToolUse: () => false,
-        isToolName: () => false,
+  const codeGraph = (): ClaudeSessionHostWorkspacePort['codeGraph'] =>
+    options.turn()?.codeGraph?.steering ?? NO_CODE_GRAPH;
+  const turnCodeGraph: ClaudeSessionHostWorkspacePort['codeGraph'] =
+    Object.freeze({
+      get steeringContext(): string {
+        return codeGraph().steeringContext;
       },
-    ),
-    // The gate admits no attachment turns; one that names files refuses.
+      steerToolUse: (...args) => codeGraph().steerToolUse(...args),
+      isBuildToolName: (name) => codeGraph().isBuildToolName(name),
+      isPostToolUse: (...args) => codeGraph().isPostToolUse(...args),
+      isToolName: (name) => codeGraph().isToolName(name),
+      loadConfiguredSourceExtensions: (scope) =>
+        codeGraph().loadConfiguredSourceExtensions(scope),
+      beginToolCall: (...args) => codeGraph().beginToolCall(...args),
+      readToolAnswer: (response) => codeGraph().readToolAnswer(response),
+      recordOrientation: (...args) => codeGraph().recordOrientation(...args),
+    });
+  const workspace = narrow<ClaudeSessionHostWorkspacePort>('workspace', {
+    isCodeGraphAvailableForWorkspace: () =>
+      options.turn()?.codeGraph !== undefined,
+    buildCodeGraphAvailabilityPrompt: (_projectId, _worktreeId, offered) =>
+      offered?.toolsAdvertised === false
+        ? undefined
+        : options.turn()?.codeGraph?.prompt,
+    codeGraph: turnCodeGraph,
     bindInMemoryAttachments: (_binding, _turnId, refs) => {
       if (Array.isArray(refs) && refs.length > 0)
         throw new DaemonClaudeHostPortRefusedError(
@@ -346,10 +619,27 @@ export function createDaemonClaudeHostPorts(
       Promise.resolve(
         current('readLocalMemoryEnabledPreference').localMemoryEnabled,
       ),
-    // The gate admits only turns with no secrets: no ambient env, no redirect.
-    openClaudeAmbientSecretEnv: () => Promise.resolve(null),
-    secretFileReadRedirect: () => Promise.resolve(null),
-    ambientSecretModeChanged: () => Promise.resolve(),
+    openClaudeAmbientSecretEnv: (input) => {
+      const secrets = options.turn()?.withoutSecrets
+        ? undefined
+        : options.secrets?.();
+      const inheritedEnvFile = options.turn()?.projectEnv?.CLAUDE_ENV_FILE;
+      return secrets
+        ? openDaemonAmbientSecretEnv(secrets, {
+            ...input,
+            ...(inheritedEnvFile && { inheritedEnvFile }),
+          })
+        : Promise.resolve(null);
+    },
+    secretFileReadRedirect: (filePath, cwd) =>
+      options.secrets?.()?.guard.readRedirect(filePath, cwd) ??
+      Promise.resolve(null),
+    ambientSecretModeChanged: (chat) => {
+      const secrets = options.secrets?.();
+      return secrets
+        ? daemonAmbientModeChanged(secrets, chat)
+        : Promise.resolve();
+    },
     ambientSecretDenyRules: () => options.ambientSecretDenyRules(),
     addSessionSlashCommands: () => Promise.resolve(),
   });
@@ -360,112 +650,71 @@ export function createDaemonClaudeHostPorts(
   };
   const hostProcess = narrow<ClaudeSessionHostProcessPort>('process', {
     spawnClaudeCodeProcessOffMain: (spawnOptions, owner) => {
-      // The SDK builds its arguments synchronously after the attempt hook's
-      // check: a deadline that passed meanwhile stops the CLI, before any
-      // other refusal and again right before the spawn.
       refuseIfStopped();
-      // Fail closed on Windows: without the owned-tree adapter (a
-      // kill-on-close job, G0-3b-2b) a CLI's tools could outlive it.
-      if ((options.platform ?? process.platform) === 'win32')
-        throw new DaemonClaudeHostPortRefusedError('process.ownedTree');
-      // Main's lease for this turn wins over anything the session composed.
+      const windows = (options.platform ?? process.platform) === 'win32';
       const env: NodeJS.ProcessEnv = {
-        ...spawnOptions.env,
+        ...withProjectEnvironment(
+          spawnOptions.env,
+          withOwnNetwork(
+            options.hostEnv ?? process.env,
+            options.turn()?.projectEnv,
+          ),
+          windows,
+        ),
         ...options.turn()?.routeEnv,
+        ...options.ambientSecretEnv?.(),
       };
-      // Claude's Bash tool needs Git Bash on Windows; the isolated env drops it.
-      if (
-        (options.platform ?? process.platform) === 'win32' &&
-        !env.CLAUDE_CODE_GIT_BASH_PATH
-      ) {
+      if (options.turn()?.withoutProxySignIn)
+        Object.assign(env, proxiesWithoutSignIn(env));
+      if (windows && !env.CLAUDE_CODE_GIT_BASH_PATH) {
         const gitBash = resolveWindowsGitBash(options.hostEnv ?? process.env);
         if (gitBash) env.CLAUDE_CODE_GIT_BASH_PATH = gitBash;
       }
       const startedAt = Date.now();
-      // POSIX: the CLI leads its own process group, so a kill or abort
-      // reaches the tools it started too. Windows tree ownership (job
-      // object) comes with the daemon's owned-child spawn in G0-3b-2b.
-      const group = (options.platform ?? process.platform) !== 'win32';
       refuseIfStopped();
-      const child = (options.spawn ?? spawnChild)(
-        spawnOptions.command,
-        spawnOptions.args,
+      const child = spawnClaudeCli(
+        { ...spawnOptions, env },
         {
-          ...(spawnOptions.cwd !== undefined && { cwd: spawnOptions.cwd }),
-          env,
-          ...(group
-            ? { detached: true }
-            : spawnOptions.signal && { signal: spawnOptions.signal }),
-          killSignal: 'SIGKILL',
-          stdio: ['pipe', 'pipe', 'ignore'],
-          windowsHide: true,
+          ...(options.platform && { platform: options.platform }),
+          ...(options.spawn && { spawn: options.spawn }),
+          ...(options.windowsStdio && { windowsStdio: options.windowsStdio }),
+          ...(options.stopped && { stopped: options.stopped }),
         },
       );
-      if (group) {
-        const killOne = child.kill.bind(child);
-        // Once the leader exits, its group is reaped and never signalled
-        // again, so a recycled group id can't be hit.
-        let reaped = false;
-        const killGroup = (signal?: NodeJS.Signals | number): boolean => {
-          if (child.pid === undefined || reaped) return killOne(signal);
-          try {
-            // The group signal reaches the leader too; it is not sent twice.
-            process.kill(-child.pid, signal ?? 'SIGTERM');
-            return true;
-          } catch {
-            return killOne(signal);
-          }
-        };
-        child.kill = killGroup;
-        const { signal } = spawnOptions;
-        if (signal) {
-          const onAbort = (): void => {
-            killGroup('SIGKILL');
-          };
-          if (signal.aborted) onAbort();
-          else signal.addEventListener('abort', onAbort, { once: true });
-          // `close` also follows a failed spawn, which emits no `exit`.
-          child.once('close', () =>
-            signal.removeEventListener('abort', onAbort),
-          );
-        }
-        // Tools the CLI left running die with it: nothing reads them after.
-        // The group id can't be reused while a member lives; an empty one
-        // only after the pid space wraps, not within this tick. Windows and
-        // full tree ownership come with the owned-child spawn in G0-3b-2b.
-        child.once('exit', () => {
-          killGroup('SIGKILL');
-          reaped = true;
-        });
-      }
-      // The SDK listens too; this keeps an unheard abort from throwing here.
-      child.on('error', () => undefined);
-      child.once('spawn', () => {
+      const events: EventEmitter = child;
+      if (child.pid !== undefined)
+        options.onProcess?.(
+          new Promise((resolve) => events.once('exit', () => resolve())),
+        );
+      events.once('spawn', () => {
         if (child.pid !== undefined)
           owner?.recordDiagnostic({
             kind: 'claude_process_started',
             pid: child.pid,
           });
       });
-      child.once('exit', (exitCode, signal) => {
-        owner?.recordDiagnostic(
-          child.pid === undefined
-            ? {
-                kind: 'claude_process_untracked',
-                uptimeMs: Date.now() - startedAt,
-              }
-            : {
-                kind: 'claude_process_exited',
-                pid: child.pid,
-                exitCode,
-                signal,
-                uptimeMs: Date.now() - startedAt,
-              },
-        );
-      });
+      events.once(
+        'exit',
+        (exitCode: number | null, signal: NodeJS.Signals | null) => {
+          owner?.recordDiagnostic(
+            child.pid === undefined
+              ? {
+                  kind: 'claude_process_untracked',
+                  uptimeMs: Date.now() - startedAt,
+                }
+              : {
+                  kind: 'claude_process_exited',
+                  pid: child.pid,
+                  exitCode,
+                  signal,
+                  uptimeMs: Date.now() - startedAt,
+                },
+          );
+        },
+      );
       return child;
     },
-    // A direct child has pipe backpressure; there is no proxy credit to hold.
+    createE2eClaudeQueryWithPrelude: (input) => input.createQuery(input.prompt),
     withholdClaudeProcessStdoutCreditUntil: () => undefined,
     recordHostedClaudeProcessDiagnostic: () => undefined,
     admitClaudeSessionMods: () => isolation.process.admitClaudeSessionMods(),
@@ -479,19 +728,34 @@ export function createDaemonClaudeHostPorts(
     process: hostProcess,
   });
 
+  const namedFolder = (): string | undefined => {
+    const env = options.turn()?.projectEnv ?? {};
+    return env.CLAUDE_CONFIG_DIR ?? claudeFolderInMovedHome(env);
+  };
   const runtime = narrow<ClaudeRuntimeHostPort>('ClaudeRuntimeHostPort', {
-    // Mods need main's preferences and consent: never on for a daemon turn.
     isFeatureFlagEnabled: (key) =>
-      !MOD_FLAGS.has(key) &&
-      (options.turn()?.routing.isFeatureFlagEnabled(key) ?? false),
+      options.turn()?.routing.isFeatureFlagEnabled(key) ?? false,
+    readPreferencesFileDetailed: async () => ({
+      authority: 'ok' as const,
+      preferences: await options.readPreferences(),
+    }),
     logWarn: (message, context) => log.warn(message, context),
     getDataDir: () => options.dataDir,
     resolveAmbientClaudePluginIds: readers.resolveAmbientClaudePluginIds,
     readClaudeEnabledPlugins: readers.readClaudeEnabledPlugins,
-    getClaudeCodeProjectsDir: readers.getClaudeCodeProjectsDir,
+    getClaudeCodeProjectsDir: (configDir = namedFolder(), cwd) =>
+      readers.getClaudeCodeProjectsDir(configDir, cwd),
     claudeProjectDirCandidates: readers.claudeProjectDirCandidates,
-    findClaudeCodeSessionTranscriptCandidates:
-      readers.findClaudeCodeSessionTranscriptCandidates,
+    findClaudeCodeSessionTranscriptCandidates: (
+      sessionId,
+      cwd,
+      configDir = namedFolder(),
+    ) =>
+      readers.findClaudeCodeSessionTranscriptCandidates(
+        sessionId,
+        cwd,
+        configDir,
+      ),
     reportPluginLaunchFailure: (error, source) =>
       log.warn(`[claude-host] ${source} failed`, error),
     session,
@@ -501,33 +765,7 @@ export function createDaemonClaudeHostPorts(
     }),
   });
 
-  const agentSession = narrow<AgentSessionHostPort>('AgentSessionHostPort', {
-    turnFrames: options.turnFrames,
-    logging: Object.freeze({
-      warn: (message: string, context?: unknown) => log.warn(message, context),
-      error: (message: string, error: unknown) => log.error(message, error),
-    }),
-    getExecutionObservabilityIngest: () => silent(),
-    rejectAllForSession: () => undefined,
-    // Each turn's routing and plugin defaults are fixed at launch, and no
-    // applied-approval registry is read here: nothing to subscribe to.
-    setAppliedApprovalReader: () => undefined,
-    readPreferencesFile: () => options.readPreferences(),
-    subscribeAiCreditsRoutingModeChanges: () => (): void => undefined,
-    subscribePluginDefaultsRevision: () => (): void => undefined,
-    backgroundAndQueue: narrow<AgentSessionHostPort['backgroundAndQueue']>(
-      'backgroundAndQueue',
-      {
-        flushAndStopOutputPollingForSession: () => Promise.resolve(),
-        // No telemetry sink on this host.
-        flushTelemetryWorktreeNow: () => Promise.resolve(),
-        // No background-task UI on this host: nothing to notify at session end.
-        emitSessionEndedBackgroundTaskNotification: () => undefined,
-        // Optional: absent, so the session skips it.
-        noteInterruptedBotChats: undefined,
-      },
-    ),
-  });
+  const agentSession = createDaemonAgentSessionHostPort(options);
 
   return Object.freeze({ runtime, session: agentSession });
 }

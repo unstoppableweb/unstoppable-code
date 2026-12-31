@@ -1,6 +1,7 @@
 import {
   buildSessionKey,
   chatCloseBlockReason,
+  chatHasNativeBackgroundWork,
   destroySession,
   markChatSessionIdle,
   markSessionTeardownCause,
@@ -11,25 +12,15 @@ import type {
   WorkerPipelineOwnerResult,
 } from '@canopy/protocol/canopy-core';
 import { revokeClosedChatSecretsDurably } from '../agent-secrets/lifecycle';
+import {
+  ARCHIVE_RELOAD_REASON,
+  deferredToolsReloadCoordinator,
+} from '../deferred-tools/reload-coordinator';
+import type * as Watchers from '../app-advisor/watchers';
 import type * as ArchiveBookkeeping from '../lib/chat-archive-bookkeeping';
+import { chatCloseReplay, captureCloseSession } from '../lib/chat-close-replay';
 import { logMainProcessError } from '../lib/main-process-logging';
 import type { DaemonPipelineOwnerAnswer } from '../pipelines/daemon-pipeline-owner';
-
-/*
- * CAN-9908: Electron main's answers to core-daemon's chat close hooks
- * (`owner.chat.close.*`, scope `core:chat-close`). The daemon commits chat
- * closes for every client; what only main holds runs here:
- * - `prepare`: the live close-blocking work main's own close checks
- *   (live delegates, close-blocking background work, a running Claude
- *   terminal automation turn), then fence manual delegation scopes before
- *   the daemon commits;
- * - `revokeSecrets`: deletes a closed chat's agent secrets from main's vault,
- *   durably, before it answers `revoked: true`;
- * - `handback`: the Ledger session-end intent keyed by the committed archive time;
- * - `teardown`: the provider session and held sends main keeps for the
- *   closed chat, plus an archived chat's deferred-tools reload and delegate
- *   watchers, as the `chat:archive-tab` and in-process close paths do.
- */
 
 export interface ChatCloseOwnerHost {
   closeBlockReason(
@@ -37,12 +28,20 @@ export interface ChatCloseOwnerHost {
     worktreeId: string,
     chatId: string,
   ): Promise<ChatCloseOwnerBlockReason | null>;
-  closeDelegations(target: ChatCloseTarget): Promise<void>;
-  revokeSecrets(target: ChatCloseTarget): Promise<void>;
+  closeDelegations(
+    target: ChatCloseTarget,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  revokeSecrets(
+    target: ChatCloseTarget,
+    cutoffMs?: number,
+    closeId?: string,
+  ): Promise<void>;
   handback(target: ChatCloseTarget, archivedAt: string): Promise<boolean>;
   teardown(
     target: ChatCloseTarget,
     options: { keepSession: boolean; archived: boolean },
+    signal?: AbortSignal,
   ): Promise<void>;
 }
 
@@ -65,21 +64,22 @@ const UNHANDLED: DaemonPipelineOwnerAnswer = {
   },
 };
 
-/** Main supplies the admitted service only while it hosts chat state. */
 export interface ChatCloseTeardownPort {
   teardownChatClosedOnDaemon(
     target: ChatCloseTarget,
     keepSession: boolean,
+    signal?: AbortSignal,
   ): Promise<void>;
 }
 
 interface ChatCloseOwnerPorts {
   getPort?: () => Partial<ChatCloseTeardownPort> | null;
   hasTerminalTurn(target: ChatCloseTarget): Promise<boolean>;
+  holdsUnopenedTurn?(target: ChatCloseTarget): Promise<boolean>;
   loadBookkeeping(): Promise<typeof ArchiveBookkeeping>;
+  loadWatchers?(): Promise<typeof Watchers>;
 }
 
-/** Resolve the same admitted port as the desktop runtime at teardown time. */
 export function createElectronChatCloseOwnerHost(
   ports: ChatCloseOwnerPorts,
 ): ChatCloseOwnerHost {
@@ -87,65 +87,141 @@ export function createElectronChatCloseOwnerHost(
     closeBlockReason: async (projectId, worktreeId, chatId) => {
       const live = chatCloseBlockReason(projectId, worktreeId, chatId);
       if (live) return live;
-      return (await ports.hasTerminalTurn({ projectId, worktreeId, chatId }))
-        ? 'terminal'
-        : null;
+      const target = { projectId, worktreeId, chatId };
+      if (await ports.hasTerminalTurn(target)) return 'terminal';
+      return (await ports.holdsUnopenedTurn?.(target)) ? 'terminal' : null;
     },
-    closeDelegations: async (target) => {
-      // An admitted service already closes delegations in cleanupSession.
-      // Without one, even a cold scope may still have daemon-owned work.
+    closeDelegations: async (target, signal) => {
       if (ports.getPort?.()?.teardownChatClosedOnDaemon) return;
       const { closeDelegationScopeForDaemonChat } =
         await import('../agents/delegation/lifecycle');
-      await closeDelegationScopeForDaemonChat(target);
+      signal?.throwIfAborted();
+      await closeDelegationScopeForDaemonChat(target, signal);
     },
-    revokeSecrets: (target) => revokeClosedChatSecretsDurably(target),
+    revokeSecrets: (target, cutoffMs, closeId) =>
+      revokeClosedChatSecretsDurably(target, cutoffMs, closeId),
     handback: async (target, archivedAt) => {
       const { recordChatArchiveHandback } = await ports.loadBookkeeping();
       return recordChatArchiveHandback(target, archivedAt);
     },
-    teardown: async (target, { keepSession, archived }) => {
-      const bookkeeping = await ports.loadBookkeeping();
-      if (archived && !keepSession) {
-        try {
-          markSessionTeardownCause(
-            buildSessionKey(target.projectId, target.worktreeId, target.chatId),
-            'archive',
+    teardown: async (target, { keepSession, archived }, signal) => {
+      const replay = chatCloseReplay(signal);
+      const currentSession = captureCloseSession(target, signal);
+      if (signal?.aborted) return;
+      let retired: Promise<boolean> | undefined;
+      if (signal && archived && !keepSession) {
+        deferredToolsReloadCoordinator.captureCancellation(
+          target,
+          ARCHIVE_RELOAD_REASON,
+        )();
+        const watchers = await (
+          ports.loadWatchers?.() ?? import('../app-advisor/watchers')
+        ).catch((error: unknown) => {
+          logMainProcessError(
+            '[chat-close] Could not load delegate watchers',
+            error,
           );
-        } catch {
-          // Session-cause bookkeeping never blocks a close's teardown.
-        }
-        bookkeeping.cancelArchivedChatDeferredToolsReload(target);
+          return undefined;
+        });
+        while (replay?.paused) await replay.paused;
+        if (signal.aborted) return;
+        const retireWatchers = async (): Promise<boolean> => {
+          if (!watchers) return false;
+          const service = watchers.getAppAdvisorWatcherService();
+          const ids = await service.captureDelegateWatcherIds(target);
+          if (replay?.isOrphan) return false;
+          await service.removeDelegateWatchersForChat(
+            target,
+            undefined,
+            undefined,
+            ids,
+          );
+          return true;
+        };
+        if (!replay?.isOrphan)
+          retired = retireWatchers().catch((error: unknown) => {
+            logMainProcessError(
+              '[chat-close] Could not retire delegate watchers',
+              error,
+            );
+            return false;
+          });
       }
-      // Once the daemon hosts chats main never builds its chat state service:
-      // then only the process session registry holds the chat's session.
-      const service = ports.getPort?.();
-      if (service?.teardownChatClosedOnDaemon)
-        await service.teardownChatClosedOnDaemon(target, keepSession);
-      else if (keepSession) {
-        const { releaseArchivedChatSessionWhenIdle } =
-          await import('../lib/archived-chat-session-release');
-        markChatSessionIdle(target.projectId, target.worktreeId, target.chatId);
-        releaseArchivedChatSessionWhenIdle(target, 'daemon');
-      } else
-        await destroySession(
-          target.projectId,
-          target.worktreeId,
-          target.chatId,
-          {
-            retainDelegations: true,
-          },
-        );
+      const bookkeeping = signal ? undefined : await ports.loadBookkeeping();
+      while (replay?.paused) await replay.paused;
+      if (signal?.aborted) return;
+      if (archived && !keepSession) {
+        if (currentSession()) {
+          try {
+            markSessionTeardownCause(
+              buildSessionKey(
+                target.projectId,
+                target.worktreeId,
+                target.chatId,
+              ),
+              'archive',
+            );
+          } catch {}
+        }
+        if (signal?.aborted) return;
+        bookkeeping?.cancelArchivedChatDeferredToolsReload(target);
+      }
+      if (!keepSession) {
+        const { forgetMainHostedChats } =
+          await import('./daemon-chat-provider-event-route');
+        while (replay?.paused) await replay.paused;
+        if (signal?.aborted) return;
+        if (!replay?.isOrphan || currentSession())
+          forgetMainHostedChats(target);
+      }
+      const closeSession = async (): Promise<void> => {
+        if (!currentSession()) return;
+        if (signal?.aborted) return;
+        const service = ports.getPort?.();
+        if (service?.teardownChatClosedOnDaemon)
+          await service.teardownChatClosedOnDaemon(target, keepSession, signal);
+        else if (keepSession) {
+          const { releaseArchivedChatSessionWhenIdle } =
+            await import('../lib/archived-chat-session-release');
+          while (replay?.paused) await replay.paused;
+          if (!currentSession()) return;
+          markChatSessionIdle(
+            target.projectId,
+            target.worktreeId,
+            target.chatId,
+          );
+          releaseArchivedChatSessionWhenIdle(target, 'daemon');
+        } else
+          await destroySession(
+            target.projectId,
+            target.worktreeId,
+            target.chatId,
+            {
+              retainDelegations: true,
+            },
+          );
+      };
+      const [session, watchers] = await Promise.allSettled([
+        closeSession(),
+        retired,
+      ]);
+      if (session.status === 'rejected')
+        throw session.reason instanceof Error
+          ? session.reason
+          : new Error('Session cleanup failed');
+      if (watchers.status === 'rejected' || watchers.value === false)
+        throw new Error('Delegate watcher cleanup failed');
+      while (replay?.paused) await replay.paused;
       if (archived && !keepSession)
-        await bookkeeping.removeArchivedChatDelegateWatchers(target);
+        await bookkeeping?.removeArchivedChatDelegateWatchers(target);
     },
   };
 }
 
-/** Answers one `core:chat-close` owner request. */
 export async function answerChatCloseOwnerRequest(
   envelope: Pick<WorkerPipelineHostRequest, 'request'>,
   host: ChatCloseOwnerHost,
+  signal?: AbortSignal,
 ): Promise<DaemonPipelineOwnerAnswer> {
   const request = envelope.request;
   switch (request.action) {
@@ -154,22 +230,34 @@ export async function answerChatCloseOwnerRequest(
         [];
       const ids = new Set(request.chatIds);
       for (const chatId of ids) {
-        // An unreadable check fails the request: the daemon then commits nothing.
+        signal?.throwIfAborted();
         const reason = await host.closeBlockReason(
           request.projectId,
           request.worktreeId,
           chatId,
         );
+        signal?.throwIfAborted();
         if (reason) blocked.push({ chatId, reason });
       }
-      // Check the whole batch before closing any scope. A failed fence
-      // rejects prepare, so the daemon cannot commit or start teardown.
       if (!request.keepSession && blocked.length === 0) {
         const { projectId, worktreeId } = request;
-        for (const chatId of ids)
-          await host.closeDelegations({ projectId, worktreeId, chatId });
+        for (const chatId of ids) {
+          signal?.throwIfAborted();
+          await host.closeDelegations(
+            { projectId, worktreeId, chatId },
+            signal,
+          );
+          signal?.throwIfAborted();
+        }
       }
       return owner({ kind: 'chat.close.prepare', blocked });
+    }
+    case 'owner.chat.backgroundWork.read': {
+      const { projectId, worktreeId, chatId } = request;
+      return owner({
+        kind: 'chat.backgroundWork.read',
+        running: chatHasNativeBackgroundWork(projectId, worktreeId, chatId),
+      });
     }
     case 'owner.chat.close.revokeSecrets': {
       const target = {
@@ -178,7 +266,7 @@ export async function answerChatCloseOwnerRequest(
         chatId: request.chatId,
       };
       try {
-        await host.revokeSecrets(target);
+        await host.revokeSecrets(target, request.cutoffMs, request.closeId);
         return owner({ kind: 'chat.close.revokeSecrets', revoked: true });
       } catch (error) {
         logMainProcessError(
@@ -203,11 +291,18 @@ export async function answerChatCloseOwnerRequest(
         chatId: request.chatId,
       };
       try {
-        await host.teardown(target, {
-          keepSession: request.keepSession,
-          archived: request.archived,
+        await host.teardown(
+          target,
+          {
+            keepSession: request.keepSession,
+            archived: request.archived,
+          },
+          signal,
+        );
+        return owner({
+          kind: 'chat.close.teardown',
+          settled: !signal?.aborted,
         });
-        return owner({ kind: 'chat.close.teardown', settled: true });
       } catch (error) {
         logMainProcessError(
           `[chat-close] Couldn't tear down ${target.worktreeId}/${target.chatId} after core-daemon closed it`,

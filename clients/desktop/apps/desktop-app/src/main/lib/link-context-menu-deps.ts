@@ -19,11 +19,6 @@ export interface LinkContextMenuHostDeps<TContents = WebContents> {
   openExternalGuarded: (url: string) => Promise<void>;
 }
 
-/**
- * Link context menu actions for a page (CAN-2632). The window label is read
- * at right-click, after pull-outs registered theirs; "Open in browser" places
- * the tab through the main renderer, as left-click app links do.
- */
 export function createLinkContextMenuDeps<TContents = WebContents>(
   contents: TContents,
   host: LinkContextMenuHostDeps<TContents>,

@@ -38,7 +38,6 @@ const caller: CanopyCallerDescriptor = {
   grants: ['core.catalog.read', MCP_REMOVAL_GRANT],
 };
 
-/** Explicit local-user repair or saved approved repair only; never ordinary-delete fallback. */
 export function forceMcpRemovalThroughCore(
   request: ForceMcpRemovalRequest,
   validateCurrent?: () => Promise<void>,
@@ -72,7 +71,6 @@ export function listMcpRemovalCandidatesThroughCore(): Promise<McpRemovalCandida
   );
 }
 
-/** Main's own caller for S14 harness-install and provider-connector ops. */
 const MCP_HARNESS_INSTALL_CALLER: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
   clientInstanceId: 'electron-main:mcp-harness-installs',
@@ -88,7 +86,6 @@ function unwrapMcpHarnessInstallError(error: unknown): never {
     throw new McpHarnessInstallsNewerError();
   if (error.payload.code === MCP_PROVIDER_CONNECTOR_HOME_MISMATCH_CODE)
     throw error;
-  // The route's fail-closed answers keep their kind and retry for the caller.
   if (
     error.payload.kind === 'unavailable' ||
     error.payload.kind === 'capability_unavailable'
@@ -97,7 +94,6 @@ function unwrapMcpHarnessInstallError(error: unknown): never {
   throw new Error(error.payload.message);
 }
 
-/** The install record writer, on the core (CAN-3166 S14). */
 export const mcpHarnessInstallRecordsThroughCore: McpHarnessInstallRecords = {
   list: () =>
     getDesktopCanopyRuntime()
@@ -122,7 +118,6 @@ export const mcpHarnessInstallRecordsThroughCore: McpHarnessInstallRecords = {
         caller: MCP_HARNESS_INSTALL_CALLER,
       })
       .then(({ record }) => {
-        // The core answers a retry with the record it wrote or a refusal.
         if (record === null) throw new Error('This server was removed.');
         return record;
       }, unwrapMcpHarnessInstallError),
@@ -142,9 +137,6 @@ export const mcpHarnessInstallRecordsThroughCore: McpHarnessInstallRecords = {
       .then(({ removed }) => removed, unwrapMcpHarnessInstallError),
 };
 
-/**
- * Preserve lease refusals and typed availability errors from the daemon.
- */
 const staging: McpHarnessStagingOnCore = {
   stage: (request) =>
     getDesktopCanopyRuntime()
@@ -170,9 +162,6 @@ function waitForReconciliation(ms: number): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, ms).unref());
 }
 
-// A lost reply can precede publication. Only reads may be retried. Keep
-// the IPC error independent of the follow-up and limit outage retries to
-// one lease lifetime.
 async function reconcileCommit(
   read: () => Promise<boolean>,
   onLeaseRefusal?: () => void,
@@ -187,8 +176,6 @@ async function reconcileCommit(
         (error.payload.kind === 'invalid_argument' ||
           error.payload.kind === 'capability_unavailable')
       ) {
-        // Older daemons cannot wait for afterLease. Refresh soon without
-        // resending the query, and still cover a late write at the deadline.
         const remaining = deadline - Date.now();
         if (onLeaseRefusal && remaining > OLD_DAEMON_REFRESH_MS) {
           void waitForReconciliation(OLD_DAEMON_REFRESH_MS)
@@ -243,8 +230,6 @@ function withRefresh(refresh: () => void): {
           refresh,
         ),
     },
-    // Remote Control and Copilot retry still use the direct record ops.
-    // These have no lease. Look for the staged state on the daemon.
     records: {
       ...records,
       retry: (request) =>
@@ -276,7 +261,6 @@ function withRefresh(refresh: () => void): {
 
 export const mcpHarnessStagingThroughCore = { ...staging, withRefresh };
 
-/** The served catalog's filter and Codex's directory, on the core (CAN-3166 S14). */
 export function listProviderConnectorsThroughCore(
   catalog: readonly ProviderConnectorCatalogEntry[],
 ): Promise<CatalogProviderConnectorListResult> {

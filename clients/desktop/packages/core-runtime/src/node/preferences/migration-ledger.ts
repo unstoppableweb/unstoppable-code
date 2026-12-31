@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { isRecord } from '../w5/commit-log/is-record';
 import {
   PREFERENCES_FLIP_ENVELOPE_VERSION,
@@ -8,13 +8,6 @@ import {
   type PreferencesLog,
 } from './document';
 import type { PreferenceMigrationLedger } from './domain/preference-format-migrations';
-
-/*
- * The app's migration record, `<data>/migrations.json` (row
- * `startup_migrations`), as Electron main and the daemon both parse it
- * (CAN-8140, CAN-5722 slice F1b). Electron main is the row's only writer; the
- * daemon reads it, never writes or repairs it.
- */
 
 export const MIGRATION_LEDGER_VERSION = 1;
 
@@ -54,7 +47,6 @@ export function parseMigrationLedger(bytes: Buffer): MigrationLedgerFile {
   };
 }
 
-/** Any read failure but a missing file rejects. */
 export async function readMigrationLedgerFile(
   filePath: string,
 ): Promise<MigrationLedgerFile> {
@@ -66,22 +58,17 @@ export async function readMigrationLedgerFile(
   }
 }
 
-type TrustedRecord =
+export type TrustedRecord =
   | { readonly kind: 'trusted'; readonly state: MigrationLedgerState }
   | {
       readonly kind: 'untrusted';
       readonly reason: 'damaged' | 'newer_version';
     };
 
-/**
- * Electron main's trust decision (`loadLedger` in `main/lib/migrations`)
- * without its repairs: a damaged or missing primary falls back to last-good
- * as it stands, and is never restored or copied aside here.
- */
-async function readTrustedRecord(dataRoot: string): Promise<TrustedRecord> {
-  const primary = await readMigrationLedgerFile(
-    join(dataRoot, MIGRATIONS_FILE_NAME),
-  );
+export async function readTrustedRecord(
+  dataRoot: string,
+): Promise<TrustedRecord> {
+  const primary = await readMigrationLedgerFile(migrationRecordPath(dataRoot));
   if (primary.kind === 'ready')
     return { kind: 'trusted', state: primary.state };
   if (primary.kind === 'newer')
@@ -96,9 +83,48 @@ async function readTrustedRecord(dataRoot: string): Promise<TrustedRecord> {
   return { kind: 'untrusted', reason: 'damaged' };
 }
 
+export function migrationRecordPath(dataRoot: string): string {
+  return join(dataRoot, MIGRATIONS_FILE_NAME);
+}
+
+export interface MigrationRecordLock {
+  ensurePrivateLockDirectory(directory: string): Promise<void>;
+  withOwnerLockFile<T>(
+    lockPath: string,
+    operation: () => Promise<T>,
+    options: { maxWaitMs: number; timeoutMessage: string },
+  ): Promise<T>;
+}
+
+export async function withMigrationRecordLock<T>(
+  dataRoot: string,
+  lock: MigrationRecordLock,
+  maxWaitMs: number,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const directory = join(dataRoot, 'locks', 'startup-migrations');
+  await lock.ensurePrivateLockDirectory(directory);
+  return lock.withOwnerLockFile(join(directory, 'active.lock'), operation, {
+    maxWaitMs,
+    timeoutMessage:
+      'Another process is still finishing the setup of this data folder.',
+  });
+}
+
+export async function recordMigration(
+  filePath: string,
+  state: MigrationLedgerState,
+  migrationKey: string,
+  write: (path: string, content: string) => Promise<void>,
+): Promise<Buffer> {
+  const content = `${JSON.stringify({ ...state, [migrationKey]: true }, null, 2)}\n`;
+  await write(join(dirname(filePath), MIGRATIONS_LAST_GOOD_FILE_NAME), content);
+  await write(filePath, content);
+  return Buffer.from(content, 'utf8');
+}
+
 type StoredEnvelope = 'absent' | 'unparsed' | 'version-2' | 'other';
 
-/** Any read failure but a missing file rejects. */
 async function storedEnvelope(filePath: string): Promise<StoredEnvelope> {
   let text: string;
   try {
@@ -119,11 +145,6 @@ async function storedEnvelope(filePath: string): Promise<StoredEnvelope> {
     : 'other';
 }
 
-/**
- * Whether the stored preferences are a version 2 envelope: the primary, or
- * its last-good when the primary is missing or unparseable, as recovery
- * would serve it. Nothing is restored here.
- */
 async function isVersion2Stored(dataRoot: string): Promise<boolean> {
   const primary = await storedEnvelope(join(dataRoot, 'preferences.json'));
   if (primary === 'version-2') return true;
@@ -151,23 +172,10 @@ export interface DaemonPreferenceMigrationLedgerOptions {
   readonly log: PreferencesLog;
 }
 
-/**
- * The daemon's preference migration ledger. A migration has run when the
- * app's record says so, or when the stored preferences were already version 2
- * when this opened: only a flipped daemon writes version 2, and it runs these
- * migrations right after converting. Open it before the owner-flip
- * activation converts the primary.
- *
- * A crash between that conversion and the migrations, on a profile last
- * saved before them, loses their inference (CAN-5722 accepted it; revisit if
- * the conversion save starts carrying the migrations' patch).
- */
 export async function openDaemonPreferenceMigrationLedger(
   options: DaemonPreferenceMigrationLedgerOptions,
 ): Promise<PreferenceMigrationLedger> {
   const { dataRoot, log } = options;
-  // A failed read rejects every `hasRun`; the daemon's load then skips the
-  // migrations, as on an untrusted record (CAN-8139).
   const stored = await sampleStored(dataRoot);
   let warned = false;
   return {
@@ -177,7 +185,6 @@ export async function openDaemonPreferenceMigrationLedger(
       const record = await readTrustedRecord(dataRoot);
       if (record.kind === 'trusted')
         return key !== 'version' && record.state[key] === true;
-      // As Electron main: an untrusted record skips its migrations.
       if (!warned) {
         warned = true;
         logPreferencesWarning(
@@ -188,8 +195,6 @@ export async function openDaemonPreferenceMigrationLedger(
       }
       return true;
     },
-    // Writes nothing, so `startup_migrations` keeps its one writer: the
-    // version 2 save of the activation or of the migration is the mark.
     markRun: () => Promise.resolve(),
   };
 }

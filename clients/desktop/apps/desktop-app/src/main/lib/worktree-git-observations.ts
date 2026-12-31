@@ -18,37 +18,10 @@ import {
 export { areEquivalentPrStatuses } from './worktree-record-decision-apply';
 export type { WorktreeBaseRetargetOutcome } from './worktree-record-decisions';
 
-/**
- * `internal.worktree.git.observe` (CAN-3820): what the desktop's Git and
- * pull-request observers persist on worktree rows. It is a host command, not
- * a wire operation (CAN-3799 D9): it takes no client revision and makes no
- * idempotency guarantee. Each observation changes only the fields it owns,
- * under the per-workspace worktree list lock, so a concurrent create, update,
- * archive or other observation keeps its rows and fields. A worktree that is
- * not in the list, or whose list is missing or unreadable, is never written:
- * the list is not created or replaced, and an archived row is not brought
- * back. The Git and GitHub reads behind each observation stay with its
- * observer; this command only persists their result.
- *
- * The observations, each owned by one observer (a closed set):
- *
- * - `branch`: the HEAD watcher saw a checkout change branch. A root or
- *   single-repository change stores the sidebar `branchName`; any change
- *   clears the PR status, which belonged to the old branch.
- * - `pr-status`: the GitHub poller's PR status. An equivalent status (same
- *   repositories, newer check time) is not rewritten. Every known PR merged
- *   marks the worktree `done`; an open or draft PR clears that.
- * - `split-child-grouping`: the PR splitter groups a child worktree it created.
- * - `split-original-retarget`: the PR splitter moved the original worktree to
- *   its integration branch and base.
- * - `merged-base-retarget`: a PR merged, so every worktree of one workspace
- *   whose base tracked the merged branch now tracks the branch it merged into.
- */
 export type WorktreeRowGitObservation = WorktreeRowTarget &
   (
     | {
         kind: 'branch';
-        /** The repository whose checkout changed; absent for single-repo. */
         repoId?: string;
         branchName: string;
       }
@@ -64,19 +37,9 @@ export type WorktreeRowGitObservation = WorktreeRowTarget &
 export interface WorktreeBaseRetargetObservation {
   kind: 'merged-base-retarget';
   workspaceId: string;
-  /**
-   * The repositories of this workspace that track the merged PR's
-   * repository: `null` for a single-repository workspace's scalar base, or a
-   * repository id (including the source-backed root) for a per-repository
-   * base.
-   */
   repoIds: ReadonlyArray<string | null>;
   mergedBranchName: string;
   mergedIntoBranchName: string;
-  /**
-   * The merged worktree, when it is in this workspace: it is not retargeted
-   * itself, and each worktree retargeted here is grouped under it.
-   */
   mergedWorktreeId?: string;
 }
 
@@ -105,8 +68,6 @@ function admitId(value: unknown, label: string): void {
 }
 
 function admitRepoId(value: unknown, label: string): void {
-  // Source-backed workspaces address the workspace root through the synthetic
-  // root repository id, which is not a plain slug.
   if (value !== WORKSPACE_ROOT_REPO_ID) admitId(value, label);
 }
 
@@ -124,11 +85,6 @@ function isPrStatus(value: unknown): value is WorktreePrStatus | null {
   );
 }
 
-/**
- * Records one Git or pull-request observation. A row observation reports
- * `recorded`, `unchanged` (the row already held it; nothing was written) or
- * `not-found`; a merged-PR retarget reports the bases it moved.
- */
 export async function observeWorktreeGit(
   observation: WorktreeRowGitObservation,
 ): Promise<WorktreeRecordOutcome>;

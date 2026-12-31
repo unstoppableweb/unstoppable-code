@@ -1,20 +1,14 @@
-/**
- * CAN-9909 B2b: the portable delegation broker actor host. It holds one
- * `AgentDelegationBroker` per worktree scope, with that scope's lifetime
- * owner and generation-store policy (B2a, `./actor-policy`, shared with
- * Electron main's actor). The core daemon composes it over its own data root
- * and chat repository. An actor's broker keeps admission closed, refusing
- * every route and authorization, until the host attaches its child runs
- * (`childRuns`, B4); parent tools (B5) are not wired yet. Its startup stream
- * repair step (S4 R1) repairs a scope
- * that has no actor with a repair-only broker; an actor build waits for it.
- */
 import { join } from 'node:path';
 import type { AgentDelegationResult } from '@canopy/protocol/delegation';
+import { normalizeManagedDelegationMaxDepth } from '@canopy/protocol/delegation/discovery';
 import {
   AgentDelegationBroker,
+  DELEGATION_APPLY_RESPONSE_WAIT_MS,
   type AgentDelegationBrokerOptions,
+  type DelegationApplyJournal,
   type DelegationLifetimePolicy,
+  type DelegationWorkspaceHooks,
+  type StoredDelegation,
 } from '../../chat/delegation/broker';
 import {
   installDelegationHostPorts,
@@ -26,6 +20,7 @@ import {
 } from '../../chat/delegation/runner-registry';
 import { FileDelegationStorage } from '../../chat/delegation/storage';
 import type { DelegationTranscriptPort } from '../../chat/delegation/transcript-port';
+import type { DelegationParentContext } from '../../chat/delegation/types';
 import type { StorageOwnershipRow } from '../../../storage';
 import { isValidId } from '../../identifiers';
 import type {
@@ -43,11 +38,9 @@ import { GuardedDelegationStorage } from './run-storage';
 export interface DelegationActorScope {
   readonly projectId: string;
   readonly worktreeId: string;
-  /** The worktree's working directory: the broker's default child cwd. */
   readonly cwd: string;
 }
 
-/** A scope's ids, all that storage and transcript lookups take. */
 export type DelegationScopeKey = Pick<
   DelegationActorScope,
   'projectId' | 'worktreeId'
@@ -58,7 +51,6 @@ export interface DelegationActor {
   readonly directory: string;
   readonly broker: AgentDelegationBroker;
   readonly lifetime: ManagedDelegationLifetimeOwner;
-  /** Releases this actor's hold on the delegation host ports. */
   readonly releasePorts: () => void;
 }
 
@@ -68,7 +60,6 @@ export type DelegationActorUnavailableReason =
   | 'scope_refused'
   | 'transcript_unavailable';
 
-/** An actor the host will not build or hand out; retry after the cause clears. */
 export class DelegationActorUnavailableError extends Error {
   constructor(readonly reason: DelegationActorUnavailableReason) {
     super(
@@ -84,7 +75,6 @@ export class DelegationActorUnavailableError extends Error {
   }
 }
 
-/** The runner and route types a host's child runs are written against (B4). */
 export type {
   AgentRunnerAdapter,
   AgentRunRequest,
@@ -97,29 +87,75 @@ export type {
   RunnerAvailability,
 } from '../../chat/delegation/types';
 
-/**
- * CAN-9909 B4: how a host's actors admit and run delegated children: its
- * runner registrations and the admission fence, route resolution and
- * authorization they decide by. Absent keeps every actor's admission closed.
- */
+export interface DelegationActorWorkspaces {
+  create(input: {
+    readonly source: string;
+    readonly directory: string;
+    readonly signal: AbortSignal;
+    readonly retain: (
+      workspace:
+        | {
+            readonly cwd: string;
+            readonly revision: string;
+            readonly ready: boolean;
+          }
+        | undefined,
+    ) => Promise<void>;
+  }): Promise<{ readonly cwd: string; readonly revision: string }>;
+  reconcile(input: {
+    readonly source: string;
+    readonly directory: string;
+    readonly retained: string;
+    readonly revision: string;
+    readonly hurried: () => boolean;
+  }): Promise<void>;
+  rollback(input: {
+    readonly journal: DelegationApplyJournal;
+    readonly directory: string;
+    readonly delegationId: string;
+  }): ReturnType<
+    NonNullable<AgentDelegationBrokerOptions['rollbackWorkspaceApply']>
+  >;
+}
+
+export interface DelegationWorkspaceCommand {
+  readonly parent: DelegationParentContext;
+  readonly record: StoredDelegation;
+  readonly operation: 'apply' | 'discard';
+  readonly directory: string;
+  readonly cwd: string;
+  readonly signal: AbortSignal;
+  readonly hooks: DelegationWorkspaceHooks;
+}
+
 export interface DelegationActorChildRuns {
+  readonly parentCwd?: (parent: DelegationParentContext) => string | undefined;
+  readonly maxDepth?: (parent: DelegationParentContext) => number | undefined;
+  readonly manageWorkspace?: (
+    command: DelegationWorkspaceCommand,
+  ) => Promise<void>;
   readonly runners: readonly AgentRunnerRegistration[];
   readonly admissionOpen: () => boolean;
+  readonly preflight?: AgentDelegationBrokerOptions['preflight'];
   readonly resolveRoute: AgentDelegationBrokerOptions['resolveRoute'];
   readonly authorize: AgentDelegationBrokerOptions['authorize'];
+  readonly checkContinuation?: AgentDelegationBrokerOptions['checkContinuation'];
+  readonly onAdmitted?: AgentDelegationBrokerOptions['onAdmitted'];
+  readonly deliverUpward?: AgentDelegationBrokerOptions['deliverUpward'];
+}
+
+export interface DelegationSessionEnd {
+  readonly parent: DelegationParentContext;
+  readonly delegationId: string;
+  readonly parentDelegationId?: string;
+  readonly runGeneration: number;
+  readonly settledAt: number;
 }
 
 export interface DelegationActorHostOptions {
-  /**
-   * The host's child runs, read at admission time so a host can attach them
-   * after its actors are composed (B4). Undefined keeps admission closed.
-   */
   readonly childRuns?: () => DelegationActorChildRuns | undefined;
-  /** Scopes this host never touches storage for (ids are always validated). */
   readonly refuseScope?: (scope: DelegationScopeKey) => boolean;
-  /** The scope's `delegation` directory; its runs live under `runs/`. */
   readonly directory: (scope: DelegationScopeKey) => string;
-  /** The scope's transcript port; undefined when this host may not write transcripts. */
   readonly transcriptPort: (
     scope: DelegationScopeKey,
   ) => DelegationTranscriptPort | undefined;
@@ -127,20 +163,11 @@ export interface DelegationActorHostOptions {
     typeof createDelegationGenerationStore
   >[0];
   readonly lifetime: ManagedDelegationLifetimeService;
-  /**
-   * The delegation host ports each actor holds from before its first storage
-   * read (the lifetime baseline) until it closes. Different ports already
-   * installed refuse the build (`DelegationHostPortsConflictError`).
-   */
   readonly hostPorts: DelegationHostPorts;
-  /** The configured lifetime limit, read when an actor is built. */
   readonly lifetimeSetting?: () => Promise<number | undefined>;
-  /**
-   * The ownership rows deciding the actor's record writes (default: the
-   * compiled rows). While `delegation_records` does not name the daemon,
-   * the build refuses before any storage is made.
-   */
   readonly ownership?: readonly StorageOwnershipRow[];
+  readonly onSettled?: (end: DelegationSessionEnd) => void;
+  readonly workspaces?: DelegationActorWorkspaces;
 }
 
 function refused(): Promise<AgentDelegationResult<never>> {
@@ -154,22 +181,31 @@ function refused(): Promise<AgentDelegationResult<never>> {
   });
 }
 
-/** One broker actor per scope directory, built once and closed with its scope or the host. */
 export class DelegationActorHost {
   private readonly actors = new Map<string, Promise<DelegationActor>>();
-  /** In-flight scope closes; each fences its scope until its teardown settles. */
   private readonly closing = new Map<string, Promise<void>>();
-  /** In-flight startup stream repairs; an actor build waits for its scope's. */
   private readonly repairs = new Map<
     string,
     Promise<StartupStreamRepairScopeResult>
   >();
-  /** Held scope closes: a scope's hold fences actors and repairs; a chat's, repairs. */
+  private readonly idleWork = new Map<string, Promise<void>>();
   private readonly holds = new Map<string, number>();
   private readonly chatHolds = new Map<string, number>();
   private closed: Promise<void> | undefined;
+  private actorGate: (() => Promise<unknown>) | undefined;
 
   constructor(private readonly options: DelegationActorHostOptions) {}
+
+  gateActors(gate: () => Promise<unknown>): () => void {
+    this.actorGate = gate;
+    return (): void => {
+      if (this.actorGate === gate) this.actorGate = undefined;
+    };
+  }
+
+  hasActors(): boolean {
+    return this.actors.size > 0;
+  }
 
   isScopeClosing(directory: string): boolean {
     return (
@@ -179,7 +215,6 @@ export class DelegationActorHost {
     );
   }
 
-  /** The scope's actor, built on first use; concurrent callers share one build. */
   actor(scope: DelegationActorScope): Promise<DelegationActor> {
     if (this.closed !== undefined)
       return Promise.reject(new DelegationActorUnavailableError('host_closed'));
@@ -199,13 +234,15 @@ export class DelegationActorHost {
     const prior = this.actors.get(directory);
     if (prior) return prior;
     const repairing = this.repairs.get(directory);
-    const pending = repairing
-      ? repairing.then(() => {
-          if (this.isScopeClosing(directory))
-            throw new DelegationActorUnavailableError('scope_closing');
-          return this.build(scope, directory);
-        })
-      : this.build(scope, directory);
+    const idleWork = this.idleWork.get(directory);
+    const pending =
+      repairing || idleWork
+        ? Promise.all([repairing, idleWork]).then(() => {
+            if (this.isScopeClosing(directory))
+              throw new DelegationActorUnavailableError('scope_closing');
+            return this.build(scope, directory);
+          })
+        : this.build(scope, directory);
     this.actors.set(directory, pending);
     pending.catch(() => {
       if (this.actors.get(directory) === pending) this.actors.delete(directory);
@@ -213,11 +250,6 @@ export class DelegationActorHost {
     return pending;
   }
 
-  /**
-   * CAN-9909: the scope's actor, built or still building, for a control that
-   * must never build one. Undefined when the scope has none or its build
-   * failed; `'closing'` while a close is tearing it down.
-   */
   async existingActor(
     scope: DelegationScopeKey,
   ): Promise<DelegationActor | 'closing' | undefined> {
@@ -228,8 +260,141 @@ export class DelegationActorHost {
     if (!pending) return undefined;
     if (this.isScopeClosing(directory)) return 'closing';
     const actor = await pending.catch(() => undefined);
-    // A close that began while the build settled owns the actor now.
     return this.isScopeClosing(directory) ? 'closing' : actor;
+  }
+
+  whileIdle<Result>(
+    scope: DelegationScopeKey,
+    work: (runs: FileDelegationStorage) => Promise<Result>,
+  ): Promise<{ readonly result: Result } | undefined> {
+    if (
+      !isValidId(scope.projectId) ||
+      !isValidId(scope.worktreeId) ||
+      this.options.refuseScope?.(scope)
+    )
+      return Promise.reject(
+        new DelegationActorUnavailableError('scope_refused'),
+      );
+    const directory = this.options.directory(scope);
+    if (this.isScopeClosing(directory))
+      return Promise.reject(
+        new DelegationActorUnavailableError(
+          this.closed === undefined ? 'scope_closing' : 'host_closed',
+        ),
+      );
+    if (this.actors.has(directory)) return Promise.resolve(undefined);
+    const prior = this.idleWork.get(directory) ?? Promise.resolve();
+    const run = prior.then(async () => {
+      const releasePorts = installDelegationHostPorts(this.options.hostPorts);
+      try {
+        const runs = new FileDelegationStorage(join(directory, 'runs'));
+        return { result: await work(runs) };
+      } finally {
+        releasePorts();
+      }
+    });
+    const settled = run
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .then(() => {
+        if (this.idleWork.get(directory) === settled)
+          this.idleWork.delete(directory);
+      });
+    this.idleWork.set(directory, settled);
+    return run;
+  }
+
+  private settled(
+    broker: () => AgentDelegationBroker | undefined,
+  ): AgentDelegationBrokerOptions['onSettled'] {
+    const { onSettled } = this.options;
+    if (!onSettled) return undefined;
+    return (
+      parent,
+      delegationId,
+      { runGeneration, settledAt },
+    ): Promise<void> => {
+      const parentDelegationId =
+        broker()?.delegationLineage(delegationId)?.parentDelegationId;
+      onSettled({
+        parent,
+        delegationId,
+        ...(parentDelegationId && { parentDelegationId }),
+        runGeneration,
+        settledAt,
+      });
+      return Promise.resolve();
+    };
+  }
+
+  private workspaces(
+    directory: string,
+    broker: () => AgentDelegationBroker,
+    children: () => DelegationActorChildRuns | undefined,
+  ): Pick<
+    AgentDelegationBrokerOptions,
+    | 'prepareWorkspace'
+    | 'reconcileWorkspaceJournal'
+    | 'rollbackWorkspaceApply'
+    | 'manageWorkspace'
+    | 'applyResponseWaitMs'
+  > {
+    const { workspaces } = this.options;
+    if (!workspaces) return {};
+    const checkout = (delegationId: string): string =>
+      join(directory, 'worktrees', delegationId);
+    return {
+      applyResponseWaitMs: DELEGATION_APPLY_RESPONSE_WAIT_MS,
+      prepareWorkspace: async (parent, _task, id, signal, retain) => {
+        const baseCwd = broker().parentCwd(parent);
+        const workspace = await workspaces.create({
+          source: baseCwd,
+          directory: checkout(id),
+          signal,
+          retain: (journal) => retain(journal && { ...journal, baseCwd }),
+        });
+        return { ...workspace, baseCwd };
+      },
+      reconcileWorkspaceJournal: async (record): Promise<void> => {
+        if (!record.executionCwd || !record.isolationRevision)
+          throw new Error('Incomplete isolated workspace journal is invalid.');
+        await workspaces.reconcile({
+          source: record.isolationBaseCwd ?? broker().parentCwd(record.parent),
+          directory: checkout(record.state.delegationId),
+          retained: record.executionCwd,
+          revision: record.isolationRevision,
+          hurried: () => this.isScopeClosing(directory),
+        });
+      },
+      rollbackWorkspaceApply: (record, journal) =>
+        workspaces.rollback({
+          journal,
+          directory,
+          delegationId: record.state.delegationId,
+        }),
+      manageWorkspace: async (
+        parent,
+        record,
+        operation,
+        signal,
+        hooks,
+      ): Promise<void> => {
+        const manage = children()?.manageWorkspace;
+        if (!manage)
+          throw new Error('Isolated workspace ownership is unavailable');
+        await manage({
+          parent,
+          record,
+          operation,
+          directory,
+          cwd: record.isolationBaseCwd ?? broker().parentCwd(record.parent),
+          signal,
+          hooks,
+        });
+      },
+    };
   }
 
   private async build(
@@ -245,20 +410,19 @@ export class DelegationActorHost {
       {},
       this.options.ownership,
     );
-    // Only the row's writer builds an actor: before anything, the lifetime
-    // baseline directory included, is made.
     runs.assertWritable();
+    await this.actorGate?.();
     const service = this.options.lifetime;
     const initialSetting = await this.options.lifetimeSetting?.();
-    // Before either store is built and the lifetime owner's first baseline
-    // read: storage refuses without them. A conflicting install throws here.
     const releasePorts = installDelegationHostPorts(this.options.hostPorts);
     let lifetime: ManagedDelegationLifetimeOwner | undefined;
     let broker: AgentDelegationBroker | undefined;
+    const running = (): AgentDelegationBroker => {
+      if (!broker) throw new Error('The delegation broker has not started.');
+      return broker;
+    };
     const registry = new AgentRunnerRegistry();
     let attached: DelegationActorChildRuns | undefined;
-    // B4: read at admission time. The first attachment this actor sees
-    // registers its runners; a later, different one keeps it closed.
     const children = (): DelegationActorChildRuns | undefined => {
       const current = this.options.childRuns?.();
       if (!current) return undefined;
@@ -282,6 +446,11 @@ export class DelegationActorHost {
         storage: runs,
         registry,
         cwd: scope.cwd,
+        resolveCwd: (parent): string | undefined =>
+          children()?.parentCwd?.(parent),
+        maxDepthForParent: (parent): number =>
+          normalizeManagedDelegationMaxDepth(children()?.maxDepth?.(parent)),
+        ...this.workspaces(directory, running, children),
         transcriptPort,
         generationStore: createDelegationGenerationStore(
           this.options.generationStoreReadiness,
@@ -292,13 +461,13 @@ export class DelegationActorHost {
             ? { ...policy, cap: service.cap }
             : policy;
         },
-        // B4-0: messages too, after their replays.
         admissionGatesMessages: true,
-        // B4: closed until the host attaches its child runs, and while the
-        // scope closes.
         admissionOpen: (): boolean =>
           !this.isScopeClosing(directory) &&
           children()?.admissionOpen() === true,
+        preflight: (...asked): Promise<AgentDelegationResult<void>> =>
+          children()?.preflight?.(...asked) ??
+          Promise.resolve({ ok: true, value: undefined }),
         resolveRoute: (
           parent,
           task,
@@ -318,9 +487,35 @@ export class DelegationActorHost {
           const current = children();
           return current ? current.authorize(parent, route, signal) : refused();
         },
+        checkContinuation: (
+          parent,
+          target,
+        ): Promise<AgentDelegationResult<void>> => {
+          const current = children();
+          if (!current) return refused();
+          return (
+            current.checkContinuation?.(parent, target) ??
+            Promise.resolve({ ok: true, value: undefined })
+          );
+        },
+        onAdmitted: (...admitted): Promise<void> =>
+          children()?.onAdmitted?.(...admitted) ?? Promise.resolve(),
+        steersLiveParentsOnly: true,
+        deliverUpward: (
+          parent,
+          source,
+          message,
+          attemptId,
+        ): ReturnType<NonNullable<DelegationActorChildRuns['deliverUpward']>> =>
+          children()?.deliverUpward?.(parent, source, message, attemptId) ??
+          Promise.resolve({
+            kind: 'rejected',
+            attemptId,
+            reason: 'The direct parent session is unavailable',
+          }),
+        onSettled: this.settled(() => broker),
       });
       await broker.initialize();
-      // A close that began during the build owns this actor's teardown too.
       if (this.isScopeClosing(directory))
         throw new DelegationActorUnavailableError(
           this.closed === undefined ? 'scope_closing' : 'host_closed',
@@ -332,11 +527,6 @@ export class DelegationActorHost {
     }
   }
 
-  /**
-   * Electron main's `repairStartupStreamScope` for a scope with no actor:
-   * skipped while closing, with an actor or repair, or without a transcript
-   * port; a scope gone since discovery fails, so the pass keeps its checkpoint.
-   */
   repairStartupScope(
     scope: StartupStreamRepairScope,
     cutoff: number | undefined,
@@ -392,15 +582,14 @@ export class DelegationActorHost {
         },
         this.options.ownership,
       );
-      // Only the row's writer repairs, before any read.
       storage.assertWritable();
       releasePorts = installDelegationHostPorts(this.options.hostPorts);
       if (!(await scope.revalidateScope())) return failed;
-      const broker = new AgentDelegationBroker({
+      const broker: AgentDelegationBroker = new AgentDelegationBroker({
         repairOnly: true,
         storage,
         transcriptPort,
-        // Storage and provider errors can hold private paths or chat content.
+        onSettled: this.settled(() => broker),
         onError: (): void => undefined,
       });
       const result = await broker.repairStreams({
@@ -417,12 +606,6 @@ export class DelegationActorHost {
     }
   }
 
-  /**
-   * Holds the scope closed until the returned release runs: no actor builds
-   * and no startup repair starts meanwhile. The hold resolves once the scope's
-   * in-flight repair and actor teardown settle. A chat's hold keeps the actor
-   * and only fences repairs. Invalid ids hold nothing.
-   */
   async holdScope(
     scope: DelegationScopeKey,
     chat = false,
@@ -449,18 +632,10 @@ export class DelegationActorHost {
     return release;
   }
 
-  /** Closes the scope's actor, then lifts the fence so `actor()` builds afresh. */
   async closeScope(scope: DelegationScopeKey): Promise<void> {
     (await this.holdScope(scope))();
   }
 
-  /**
-   * CAN-9909 B5a: retires every live actor's runs authorized by `harnessId`
-   * (their subtrees too), as Electron main's `revokeManagedDelegations` does
-   * on a sign-out, account change or policy change. An actor still building
-   * is revoked once built; a failed build has no runs. Raises the first
-   * failure after every actor was tried.
-   */
   revokeHarness(harnessId: string): Promise<void> {
     return settleAll(
       Array.from(this.actors.values(), async (pending) => {
@@ -470,7 +645,6 @@ export class DelegationActorHost {
     );
   }
 
-  /** Closes every actor and waits for repairs; repeat calls share one close. */
   close(): Promise<void> {
     this.closed ??= settleAll([
       ...Array.from(
@@ -478,6 +652,7 @@ export class DelegationActorHost {
         (directory) => this.fence(directory),
       ),
       ...Array.from(this.repairs.values(), (repair) => repair.then(() => {})),
+      ...this.idleWork.values(),
     ]);
     return this.closed;
   }
@@ -493,12 +668,11 @@ export class DelegationActorHost {
   }
 
   private async release(directory: string): Promise<void> {
-    // A repair sees the fence at its next check; the close waits for it.
     await this.repairs.get(directory);
+    await this.idleWork.get(directory);
     const pending = this.actors.get(directory);
     if (!pending) return;
     try {
-      // A build in flight sees the fence and tears itself down.
       const actor = await pending.catch(() => undefined);
       if (actor) await closeDelegationActor(actor);
     } finally {
@@ -507,7 +681,6 @@ export class DelegationActorHost {
   }
 }
 
-/** Waits for every close, then raises the first failure. */
 async function settleAll(work: readonly Promise<void>[]): Promise<void> {
   const failed = (await Promise.allSettled(work)).find(
     (outcome) => outcome.status === 'rejected',

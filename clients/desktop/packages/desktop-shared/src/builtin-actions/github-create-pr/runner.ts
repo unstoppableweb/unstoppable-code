@@ -46,10 +46,10 @@ import {
 } from '@canopy/execution-engine/lib/redaction';
 import { setOutput, writeOutputFile } from '../_lib/output';
 import { runWithActionEnvironment } from '../_lib/action-env';
+import { takeAgentSecretValues } from '../_lib/agent-secret-values';
 import { parseThinkingLevelInput } from '@canopy/execution-engine/builtin-actions/_lib/thinking';
 import {
   redactNormalizedPreservingFormat,
-  parseAgentSecretValuesEnv,
   redactNormalizedText,
 } from '@canopy/execution-engine/builtin-actions/agent-prompt/logic';
 import {
@@ -103,25 +103,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 const GH_OUTPUT_PREVIEW_CHARS = 200;
 
-/**
- * Malformed `gh` output, carried WITHOUT its raw payload in `message`.
- *
- * The diagnostic this used to build truncated the raw output to its first
- * 200 characters inline, long before `processRepo`'s catch redacts the
- * message against the configured secret values. A secret straddling that
- * cut survived as a shorter fragment that the exact-value match could no
- * longer recognise, so a real key's prefix reached `results_json` —
- * reproduced by the controller with `sk-live-ab` left in a durable output.
- *
- * Keeping the raw payload in a dedicated field instead of the message means
- * no code path can stringify this error into a leak, and lets
- * `describeGhError` do the only safe ordering: redact the FULL output first,
- * truncate the already-masked result second.
- *
- * `parseMessage` is deliberately NOT V8's `JSON.parse` message: that embeds its
- * own shortened excerpt of the input, which reproduced the same fragment leak
- * one level down. See `describeJsonParseFailure`.
- */
 class GhJsonParseError extends Error {
   constructor(
     readonly rawOutput: string,
@@ -132,20 +113,6 @@ class GhJsonParseError extends Error {
   }
 }
 
-/**
- * Renders a caught error for a durable result field, masking configured
- * secret values BEFORE any length-limiting so a truncation boundary can
- * never split a value out of the matcher's reach.
- *
- * The masking must be whitespace-insensitive here, not just verbatim.
- * Ordering redact-before-truncate is necessary but not sufficient: `gh` can
- * echo a configured value with its internal whitespace reformatted, which a
- * verbatim pass does not match, and the truncation then leaves a cleartext
- * prefix that the outer normalized pass at the result-construction site can
- * no longer match either: 29 characters of a real key survive into
- * `results_json` that way. `redactNormalizedText`
- * also collapses whitespace, which this preview wanted regardless.
- */
 function describeGhError(
   error: unknown,
   secretValues: readonly string[],
@@ -166,9 +133,6 @@ function parseGhJson(raw: string): unknown {
     const parsed: unknown = JSON.parse(raw);
     return parsed;
   } catch (err) {
-    // NOT `err.message`: V8 embeds a shortened excerpt of the input there,
-    // which is a fragment no configured-value match can recognise and so
-    // survived `describeGhError`'s masking into `results_json`.
     throw new GhJsonParseError(raw, describeJsonParseFailure(err));
   }
 }
@@ -275,13 +239,6 @@ function resolvePreferredBaseForRepo(
   };
 }
 
-/**
- * Fetches the branch into its remote-tracking ref, which the diff and log
- * reads below use, and says whether the remote has it. A host that leaves a
- * preferred base's existence unset (a cloud run's recorded base, CAN-6739)
- * has it checked here, with the run's own credentials; any failure counts as
- * absent, so the pull request falls back to the default branch.
- */
 async function fetchRemoteBranch(
   repoPath: string,
   branch: string,
@@ -316,7 +273,6 @@ async function runGh(args: string[], cwd: string): Promise<string> {
   return result.stdout.trim();
 }
 
-/** `--repo` for a gh call pinned to a captured repository (CAN-6702). */
 function ghRepoArgs(ghRepo: string | undefined): string[] {
   return ghRepo ? ['--repo', ghRepo] : [];
 }
@@ -489,9 +445,7 @@ async function getDefaultBranch(repoPath: string): Promise<string> {
         }
       }
     }
-  } catch {
-    // Fall back to git remote detection below.
-  }
+  } catch {}
 
   return (await getRemoteDefaultBranch(repoPath)) ?? 'main';
 }
@@ -650,10 +604,6 @@ function renderSummary(results: CreatePrRepoResult[]): string {
   ].join('\n');
 }
 
-/**
- * Refuses when HEAD, the branch or origin's push URL is no longer what a
- * host-run turn was built from.
- */
 async function assertTargetUnchanged(
   repoPath: string,
   target: RepoTarget,
@@ -667,21 +617,11 @@ async function assertTargetUnchanged(
     );
 }
 
-/** The `owner/name` in a remote URL, or null when it has none. */
 function ownerRepoFromUrl(url: string): string | null {
   const match = /[:/]([^/:]+)\/([^/]+?)(?:\.git)?\/?$/.exec(url.trim());
   return match ? `${match[1] ?? ''}/${match[2] ?? ''}`.toLowerCase() : null;
 }
 
-/**
- * Refuses when gh would act on another repository than origin names, so the
- * pull request cannot open somewhere the push did not go. origin's configured
- * fetch URL and every effective push URL of the target (after `pushurl` and
- * `insteadOf`/`pushInsteadOf` rewriting, which is what git pushes to) must all
- * name gh's repository: a push URL alone could send the commit to another
- * repository before the pull request is created against this one. The URLs
- * are read without their credentials and never logged.
- */
 async function assertOriginIsGhRepo(
   repoPath: string,
   ghRepo: string,
@@ -705,7 +645,7 @@ async function assertOriginIsGhRepo(
 
 async function ensureBranchIsPushed(repoPath: string): Promise<void> {
   const hasTracking = await hasRemoteTrackingBranch(repoPath);
-  const needsPush = hasTracking ? await hasUnpushedCommits(repoPath) : true; // No upstream: always push to ensure origin is current
+  const needsPush = hasTracking ? await hasUnpushedCommits(repoPath) : true;
 
   if (needsPush) {
     await pushBranch(repoPath);
@@ -764,11 +704,6 @@ async function processRepo(
       if (mode.kind === 'inline') {
         await ensureBranchIsPushed(repo.repoPath);
       } else {
-        // A branch with a pull request needs no model turn, but its push is
-        // still a host-run push: prepare records where it would go, and
-        // apply pushes exactly that commit there only while HEAD, the
-        // branch and the push URL are unchanged. A branch switched during
-        // the turns has no prepared target and is refused (CAN-6702).
         const target = await repoTarget(repo.repoPath);
         assertPushableTarget(target);
         await assertOriginIsGhRepo(
@@ -781,8 +716,6 @@ async function processRepo(
           return null;
         }
         requirePreparedTarget(mode, repo.repoPath, target);
-        // As `ensureBranchIsPushed`: a branch origin already has, or is
-        // ahead of, is left alone rather than pushed non-fast-forward.
         const hasTracking = await hasRemoteTrackingBranch(repo.repoPath);
         if (!hasTracking || (await hasUnpushedCommits(repo.repoPath)))
           await pushCheckedCommit({
@@ -832,9 +765,6 @@ async function processRepo(
     }
 
     let content: { title: string; body: string };
-    // Host-run turn: where the request was built from (HEAD, branch, push
-    // URL and GitHub repository), checked again right before the push and
-    // before the pull request is created.
     let checked: { target: RepoTarget; ghRepo: string } | undefined;
     if (mode.kind === 'inline') {
       await ensureBranchIsPushed(repo.repoPath);
@@ -846,11 +776,6 @@ async function processRepo(
         commitLog,
         model: config.model,
         thinkingLevel: config.thinkingLevel,
-        // Builtin actions are plain Node subprocesses: the desktop step
-        // runner projects the opt-in local memory preference into the
-        // branded `PREF_LOCAL_MEMORY_ENABLED` env var; absent (CLI-native
-        // runs) means OFF, keeping provider-native memory defaults
-        // (CAN-1969).
         localMemoryEnabled: localMemoryEnabledFromEnv(),
         instructions: config.instructions,
         instructionMode: config.instructionMode,
@@ -862,9 +787,6 @@ async function processRepo(
       }
       content = generated.content;
     } else {
-      // On a host-run harness the request is rebuilt from the current state.
-      // Apply looks up the host's result before it pushes, so a repository
-      // that changed since prepare is refused with nothing pushed (CAN-6702).
       const request = await buildPrContentModelRequest({
         repoPath: repo.repoPath,
         branchName,
@@ -896,7 +818,6 @@ async function processRepo(
           'The model did not return a pull request title and body.',
         );
       await assertTargetUnchanged(repo.repoPath, target, 'pushed');
-      // Exactly the checked commit, to the checked branch.
       await pushCheckedCommit({
         repoPath: repo.repoPath,
         target,
@@ -905,25 +826,7 @@ async function processRepo(
       content = parsed;
     }
 
-    // Redacted BEFORE they become the actual PR title/body posted to
-    // GitHub, not just before they're reported: the model generating this
-    // content inherits `secretEnv` in its own process and can read a
-    // pipeline secret, and a secret posted to a real (possibly shared or
-    // public) PR is effectively permanent — reporting a redacted copy
-    // while posting the raw content would leave that exfiltration wide
-    // open one step earlier than this fix's own local-output redaction.
-    // `title` uses `redactNormalizedText` (a PR title is single-line by
-    // convention, so normalizing is safe and closes the
-    // whitespace-reformatted-secret gap); `body` uses
-    // `redactNormalizedPreservingFormat`, which gets the SAME matching
-    // strength without flattening the multi-line markdown (paragraphs, lists,
-    // code fences) a PR body legitimately contains. This comment used to say
-    // the body stayed on plain `redactValues` as a deliberate tradeoff; that
-    // tradeoff no longer exists and the sentence outlived it.
     const redactedTitle = redactNormalizedText(content.title, secretValues);
-    // The body is posted to a possibly-public PR, so this is the site where a
-    // reflowed value costs the most. Formatting-preserving normalized matching
-    // gives the same strength as the inline title without flattening the body.
     const redactedBody = redactNormalizedPreservingFormat(
       content.body,
       secretValues,
@@ -931,8 +834,6 @@ async function processRepo(
 
     if (checked) {
       await assertTargetUnchanged(repo.repoPath, checked.target, 'created');
-      // The pull request opens on origin's branch, so that must be the
-      // checked commit too.
       if (
         (await remoteBranchTip(repo.repoPath, checked.target.branch)) !==
         checked.target.head
@@ -967,8 +868,6 @@ async function processRepo(
       error: '',
     };
   } catch (error) {
-    // A repository that cannot be read yet records no request; apply reads
-    // it again and reports the failure.
     if (mode.kind === 'prepare') return null;
     const message = describeGhError(error, secretValues);
     return {
@@ -984,13 +883,6 @@ async function processRepo(
       prUrl: '',
       title: '',
       bodyFile,
-      // `redactNormalizedText` (see its doc comment in
-      // agent-prompt/logic.ts): the underlying `gh`/git error can echo a
-      // multi-line configured secret (e.g. a PEM key) verbatim, and a
-      // single redact-then-normalize pass alone misses it — normalizing
-      // first would collapse the secret's own newlines and break the
-      // exact-string match, while redacting first alone misses a secret
-      // whose internal whitespace differs from the raw echo.
       error: redactNormalizedText(message, secretValues),
     };
   }
@@ -1000,21 +892,11 @@ export async function runGitHubCreatePrAction(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   await runWithActionEnvironment(env, async () => {
+    const secretValues = takeAgentSecretValues(env);
     hydrateModelRegistryFromEnv();
     const config = resolveCreatePrConfig(env);
     const repos = await discoverWorkspaceRepos();
     const results: CreatePrRepoResult[] = [];
-    // generatePrContentWithUsage invokes the configured model with this
-    // subprocess's own env, which inherits `secretEnv` alongside every
-    // other var — the model CAN read a pipeline secret, and if it echoes
-    // one into the generated PR title/body, these outputs write straight
-    // to disk, bypassing the parent process's stdout-level
-    // `SecretValueRedactor` entirely. Threaded into `processRepo` so the
-    // title/body are redacted BEFORE they become the actual PR posted to
-    // GitHub, not just before they're reported (see the comment there).
-    const secretValues = parseAgentSecretValuesEnv(
-      getBrandEnv(env, 'AGENT_SECRET_VALUES'),
-    );
 
     const mode = readHostHelperBatchMode(env);
 
@@ -1022,8 +904,6 @@ export async function runGitHubCreatePrAction(
       const result = await processRepo(repo, config, secretValues, mode);
       if (result) results.push(result);
     }
-    // A preparing run only hands its requests to the host; it reports no
-    // outputs, and the step's outputs come from the apply run.
     if (mode.kind === 'prepare') {
       writeHostHelperBatchRequests(mode);
       return;

@@ -18,17 +18,11 @@ import {
 export { mergeToolResults } from '@canopy/agent-transcript/lib/message-transforms';
 export type { TurnOutcomeStep } from '@canopy/agent-transcript/turn-messages';
 
-/** What a counted step does and whether a result arrived, by step id. */
 export interface TurnStepCall {
   kind: string;
   answered: boolean;
 }
 
-/**
- * The display helpers the persisted turn index is built from. The index must
- * match what the UI renders, so the store never carries its own copy: each
- * host installs the one shared implementation.
- */
 export interface ChatTranscriptProjection {
   isArtifactDispatchTool(toolName: string): boolean;
   groupIntoTurns(
@@ -90,7 +84,6 @@ export class ChatTranscriptProjectionConflictError extends Error {
 const projectionSlot: ChatInstallSlot<ChatTranscriptProjection> =
   emptyChatInstallSlot<ChatTranscriptProjection>();
 
-/** Installs the host's projection once, as `installIntoChatSlot` does; returns its uninstall handle. */
 export function installChatTranscriptProjection(
   projection: ChatTranscriptProjection,
 ): () => void {

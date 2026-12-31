@@ -44,7 +44,6 @@ export interface CodexMarketplaceOperationResult {
   marketplaceName?: string;
   installedRoot?: string;
   alreadySatisfied?: boolean;
-  /** The Codex process that answered an accepted `marketplace/add`. */
   codexProcess?: number;
   error?: string;
   structurallyInvalidAtRevision?: string;
@@ -104,8 +103,6 @@ async function withConnection<T>(
   );
 }
 
-/** `withConnection`, running `onSend` at the last point before the write; a
- * throw there sends nothing. Only the process it names can answer. */
 function withConnectionOnSend<T>(
   onSend: (processNumber: number) => void,
   action: (admin: CodexRuntimeAdmin) => Promise<T>,
@@ -123,8 +120,6 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-// Codex app-server currently exposes marketplace failures as human-readable
-// messages, so these patterns must be checked when the bundled Codex bumps.
 function isAlreadyAddedError(message: string): boolean {
   return /already (added|exists|installed|registered)/i.test(message);
 }
@@ -190,19 +185,6 @@ export async function readCodexMarketplaceInstallMetadata(
   };
 }
 
-/**
- * Structural = this marketplace has no Codex facet at this revision, and that
- * will not change until the revision does. Transient failures (network,
- * timeout, app-server unavailable, an incomplete checkout) must never match,
- * because a structural verdict deregisters the marketplace from Codex.
- *
- * `did not report any plugins` covers the case where Codex itself lists the
- * marketplace and reports zero plugins for it - the most clearly permanent
- * shape, and one the PR's stated contract calls structural. It is emitted by
- * `resolveCodexPluginInstallRoots` when `plugins.length === 0`, which means
- * Codex parsed the manifest and found no Codex plugins, not that it failed to
- * read it.
- */
 export function isStructuralCodexMarketplaceFailure(
   message: string | undefined,
 ): boolean {
@@ -239,7 +221,6 @@ export async function addCodexMarketplace(
     repairMissingLocalSourceConflict?: (input: {
       marketplaceName: string;
       existingSource: string;
-      requestedSource: string;
     }) => boolean;
   } = {
     repairEquivalentSourceConflict: true,
@@ -285,7 +266,6 @@ export async function addCodexMarketplace(
         options.repairMissingLocalSourceConflict?.({
           marketplaceName,
           existingSource,
-          requestedSource: source,
         }) === true;
       if (
         (sameSource && options.repairEquivalentSourceConflict !== false) ||
@@ -371,14 +351,11 @@ export async function removeCodexMarketplace(
   }
 }
 
-export async function listCodexPlugins(
-  cwds?: string[],
-): Promise<PluginListResponse> {
-  return (await checkCodexPlugins(cwds)).listing;
+export async function listCodexPlugins(): Promise<PluginListResponse> {
+  return (await checkCodexPlugins()).listing;
 }
 
-/** The list, and the Codex process that answered it. */
-export async function checkCodexPlugins(cwds?: string[]): Promise<{
+export async function checkCodexPlugins(): Promise<{
   listing: PluginListResponse;
   codexProcess: CheckedProcess | undefined;
 }> {
@@ -389,13 +366,7 @@ export async function checkCodexPlugins(cwds?: string[]): Promise<{
   const listing = await readPluginCopyProviderEvidence('plugin/list', () =>
     withConnectionOnSend(recordProcess, (connection) =>
       connection.request('plugin/list', {
-        cwds: cwds ?? null,
-        // Explicit kinds, never null/omitted: non-explicit kinds add the
-        // signed-in remote global catalog, whose unbounded pagination fetch has
-        // hung plugin/list indefinitely (Codex 0.144.x — see
-        // docs/planning/2026-07-12-codex-app-server-plugin-list-hang/). Canopy
-        // marketplaces are local; the locally cached curated marketplace is
-        // still included when kinds are explicit.
+        cwds: null,
         marketplaceKinds: ['local'],
       } satisfies PluginListParams),
     ),
@@ -409,32 +380,20 @@ export async function checkCodexPlugins(cwds?: string[]): Promise<{
   };
 }
 
-// A desktop process number is meaningful only on the desktop connection.
-// For a daemon write bind the actual checked row to the daemon's own check.
 type CheckedProcess = number | { listing: PluginListResponse };
 const digest = (value: unknown): string =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 export type CodexPluginInstallOutcome =
-  /** Never sent, and never will be. */
   | { kind: 'dropped'; error: Error }
   | { kind: 'answered'; response?: PluginInstallResponse }
-  /** Codex's own error, in time. */
   | { kind: 'failed'; error: CodexAppServerJsonRpcError }
-  /** Sent, and Codex may still finish it. */
   | { kind: 'unknown'; error: Error };
 
 const INSTALL_ANSWER_LIMIT_MS = 30_000;
 
-/** Names (lowercase) of plugins whose install was sent and isn't over. */
 const installsInFlight = new Set<string>();
 
-/**
- * Cross-process CAN-7546 install fence for core-daemon's shared Codex
- * checkout updates: while Electron main has any Codex install in flight,
- * keep a per-PID marker under `codex-shared-marketplaces/` so the daemon
- * leaves existing shared checkouts in place until the install settles.
- */
 let installFenceChain: Promise<void> = Promise.resolve();
 function syncCodexInstallFence(): void {
   const open = installsInFlight.size > 0;
@@ -448,15 +407,12 @@ function syncCodexInstallFence(): void {
       } else {
         await fs.promises.rm(marker, { force: true });
       }
-    } catch {
-      // Best-effort cross-process hint; never block installs.
-    }
+    } catch {}
   });
 }
 
 export const codexInstallOpen = (): boolean => installsInFlight.size > 0;
 
-/** Why the plugin can't be installed or uninstalled in Codex right now. */
 export function codexPluginInstallConflict(pluginName: string): Error | null {
   return installsInFlight.has(pluginName.toLowerCase())
     ? new Error('Codex is still adding this plugin. Try again in a moment.')
@@ -470,8 +426,6 @@ async function announceLateInstallEnd(): Promise<void> {
   notifyInstalledItemsChanged();
 }
 
-// Codex can list a different manifest in the same checkout, or spell a
-// symlinked root differently. Only its listed identity goes over the wire.
 async function sameMarketplace(
   market: PluginMarketplaceEntry,
   params: PluginInstallParams,
@@ -507,7 +461,6 @@ async function checkedInstallTarget(
   params: PluginInstallParams,
   checked: CheckedProcess,
 ): Promise<{ marketplace: string; listing: string } | undefined> {
-  // marketplace/add supplies a process number but no listing.
   const source =
     typeof checked === 'number' ? await listCodexPlugins() : checked.listing;
   let match: { marketplace: string; listing: string } | undefined;
@@ -589,7 +542,6 @@ async function installOnDaemon(
       };
     pending = result.pending;
   } catch {
-    // A lost reply is not evidence that the daemon didn't send the write.
     pending = true;
   } finally {
     if (!pending) installsInFlight.delete(name);
@@ -606,13 +558,6 @@ async function installOnDaemon(
   return { kind: 'unknown', error: unknown };
 }
 
-/**
- * Owns one `plugin/install` until it is over (CAN-7546). It is sent only while
- * the caller still waits for it, and only to `checkedProcess`, the process that
- * answered the caller's own check. Once sent it isn't over until Codex answers,
- * its process ends or the connection stops waiting, even after the caller was
- * told `unknown`.
- */
 export function installCodexPlugin(
   params: PluginInstallParams,
   checkedProcess: CheckedProcess | undefined,
@@ -655,14 +600,12 @@ export function installCodexPlugin(
       installsInFlight.add(name);
       syncCodexInstallFence();
       clearTimeout(timer);
-      // Its own clock: the connection's stops while Codex's output is paused.
       timer = setTimeout(() => {
         state = 'unanswered';
         resolve(unanswered);
       }, INSTALL_ANSWER_LIMIT_MS);
     };
     const fail = (error: unknown): void => {
-      // The connection keeps a request it timed out: `onLateResponse` ends it.
       if (state !== 'waiting' && isCodexAppServerRequestTimeoutError(error))
         return;
       const cause = error instanceof Error ? error : new Error(String(error));
@@ -683,10 +626,6 @@ export function installCodexPlugin(
   });
 }
 
-/** plugin/read describes the marketplace, not the installed revision.
- * Locate only cache roots the runtime skills inventory actually executes.
- * A plugin without usable runtime evidence stays unresolved (no artwork).
- */
 export async function readCuratedCodexInstalledRoots(
   marketplaceName: string,
   plugins: ReadonlyArray<Pick<PluginSummary, 'id' | 'name'>>,
@@ -756,14 +695,8 @@ async function readCuratedCodexState<T>(
   }
 }
 
-// One bounded attempt per revision per process. Failed installs are retried on
-// app restart or a subsequent catalog revision, never by a rescan loop.
 const curatedRefreshAttempts = new Map<string, string>();
 
-/** Called only by curated sync, under the catalog mutation lock. No settings
- * restore can make plugin/install atomic for disabled plugins, so leave them
- * untouched. Reinstalling an enabled copy preserves its current enabled state.
- */
 export async function refreshCuratedCodexPlugins(
   marketplaceName: string,
   sourceRoot: string,
@@ -809,7 +742,6 @@ export async function refreshCuratedCodexPlugins(
     );
     const attemptKey = `${codexHome}:${plugin.id}`;
     if (!hash || curatedRefreshAttempts.get(attemptKey) === hash) continue;
-    // Bound memory without evicting failures into a retry loop.
     if (
       !curatedRefreshAttempts.has(attemptKey) &&
       curatedRefreshAttempts.size >= 256
@@ -828,7 +760,6 @@ export async function refreshCuratedCodexPlugins(
       refreshed = true;
       continue;
     }
-    // Nothing was sent, so the next sync may try this revision again.
     if (outcome.kind === 'dropped') curatedRefreshAttempts.delete(attemptKey);
     process.stderr.write(
       `[plugins] Curated Codex refresh failed for ${plugin.name}: ${outcome.error.message}\n`,
@@ -865,19 +796,6 @@ function sourceKind(source: PluginSource): PluginSource['type'] {
   return source.type;
 }
 
-/**
- * Path of the default `marketplace.json` manifest for a Codex marketplace
- * root. It does not reverse {@link codexMarketplaceRootFromPath}: one checkout
- * can hold other manifests, such as the `api_marketplace.json` Codex lists
- * while signed out.
- *
- * This is how a LOCAL marketplace is addressed to `plugin/install`.
- * `remoteMarketplaceName` is not an alternative spelling of the same thing: it
- * names a marketplace served by the remote plugin catalog, and setting it makes
- * the app-server resolve the plugin against `chatgpt.com/backend-api/ps/plugins`
- * instead of the marketplace on disk — which 404s for anything Canopy manages
- * locally, curated or built-in.
- */
 export function codexMarketplaceManifestPath(root: string): string {
   return path.join(root, '.agents', 'plugins', 'marketplace.json');
 }
@@ -923,7 +841,6 @@ export async function resolveCodexPluginInstallRoots(
     sourceKind: 'git' | 'remote' | 'local-missing' | 'local-incomplete';
     reason: string;
   }>;
-  /** Catalogs `plugin/installed` failed to load: what it says of them is unknown. */
   marketplaceLoadErrors: PluginInstalledResponse['marketplaceLoadErrors'];
 }> {
   const response = await readPluginCopyProviderEvidence(
@@ -972,15 +889,6 @@ export async function resolveCodexPluginInstallRoots(
   }> = [];
 
   if (plugins.length === 0) {
-    // Symmetric with the per-plugin branch below: a zero-plugin result is only
-    // a STABLE structural signal when the marketplace checkout is actually
-    // present. Codex also reports zero plugins when the registration exists
-    // but its checkout is partial or its manifest unreadable - the
-    // mid-`marketplace-upgrade` swap state this sweep cleans up after - and
-    // that resolves itself. The revision guard alone is not enough: a checkout
-    // that still has `.git` and stale `.codex-marketplace-install.json`
-    // resolves a revision and would be deregistered and suppressed until the
-    // source revision moved.
     const marketplaceRootPresent =
       !!marketplaceRoot && fs.existsSync(marketplaceRoot);
     unresolved.push(
@@ -1026,33 +934,14 @@ export async function resolveCodexPluginInstallRoots(
           installRoot,
         });
       } else if (fs.existsSync(installRoot)) {
-        // The checkout is present and simply carries no Codex manifest - a
-        // genuine, STABLE structural signal that this plugin is not a Codex
-        // plugin. `isStructuralCodexMarketplaceFailure` matches this wording,
-        // and a marketplace whose plugins all land here is deregistered from
-        // Codex.
         unresolved.push({
           pluginName: plugin.name,
           sourceKind: 'local-missing',
           reason: `Local Codex plugin "${plugin.name}" did not contain .codex-plugin/plugin.json at ${installRoot}.`,
         });
       } else {
-        // `resolveLocalPluginRoot` is pure path arithmetic with no existence
-        // check, so an install root that does not exist on disk means the
-        // checkout itself is incomplete (interrupted clone, a mid-upgrade swap
-        // through `marketplace-backup-*`, a sparse/LFS checkout) - NOT that
-        // this is a Claude-only plugin. Deliberately worded so it does NOT
-        // match `isStructuralCodexMarketplaceFailure`: a transient condition
-        // must never deregister a working marketplace, which would then stay
-        // suppressed until the source revision moves or the user clicks Retry
-        // refresh.
         unresolved.push({
           pluginName: plugin.name,
-          // Distinct from 'local-missing' so callers can classify PER ENTRY.
-          // The structural regex runs over the JOINED reason string, so one
-          // structural entry in a mixed set would otherwise make the whole
-          // marketplace structural; this kind is the discriminator that stops
-          // a transient entry from being averaged away.
           sourceKind: 'local-incomplete',
           reason: `Local Codex plugin "${plugin.name}" has no checkout at ${installRoot} yet; the marketplace checkout looks incomplete.`,
         });

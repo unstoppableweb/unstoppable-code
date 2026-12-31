@@ -1,35 +1,36 @@
 'use client';
 
-import { useMemo, useState, type JSX } from 'react';
-import type { BotWorkItem, BotWorkLink } from '@canopy/protocol/canopy-core';
-import {
-  Button,
-  EmptyState,
-  ErrorState,
-  Heading,
-  ListRow,
-  OverlayScrollArea,
-  SegmentedControl,
-  Skeleton,
-  StatusGlyph,
-  Surface,
-  Tooltip,
-  type SegmentedControlOption,
-} from '@canopy/ui-shared/components';
-import { CloseIcon, RepeatIcon } from '@canopy/ui-shared/icons/AppIcons';
-import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import { BOT_WORK_COPY } from './bot-work-copy';
-import {
-  BOT_WORK_FILTERS,
-  botWorkStatusView,
-  filterBotWork,
-  groupBotWorkByDay,
-  type BotWorkFilter,
-} from './bot-work-model';
+import { useState, type JSX, type ReactNode } from 'react';
 import type { BotWorkCheckIns } from '@canopy/app-core';
-import { BotWorkItemView, type BotWorkItemActions } from './BotWorkItemView';
+import type { BotWorkItem } from '@canopy/protocol/canopy-core';
+import {
+  ActivityActionRow,
+  ActivityCardItem,
+  ActivityCardShowMore,
+  ActivityCardText,
+  Surface,
+  OverlayScrollArea,
+  Button,
+  StatusGlyph,
+  Tooltip,
+} from '@canopy/ui-shared/components';
+import {
+  AppAdvisorIcon,
+  SettingsIcon,
+  ShareIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
+import {
+  REPLAY_BLOCK_CLASS,
+  REPLAY_MASK_CLASS,
+} from '@canopy/ui-shared/lib/replay-privacy';
+import { BOTS_COPY } from '../bots-copy';
+import {
+  ActivityCardView,
+  type ActivityCardRow,
+} from '../../code/activity/ActivityCardView';
+import { BOT_WORK_COPY as copy } from './bot-work-copy';
+import { botWorkStatusView, filterBotWork } from './bot-work-model';
 
-/** What the panel shows: loading, the record, or a failed read. */
 export type BotWorkPanelState =
   | { readonly status: 'loading' }
   | { readonly status: 'failed' }
@@ -39,229 +40,211 @@ export type BotWorkPanelState =
       readonly checkIns: BotWorkCheckIns;
     };
 
-export interface BotWorkPanelProps {
-  readonly state: BotWorkPanelState;
-  /** The item shown in place of the list, or null for the list. */
-  readonly selectedItemId: string | null;
-  readonly onSelectItem: (itemId: string | null) => void;
-  readonly onClose: () => void;
-  readonly onRetry: () => void;
-  /** Absent where the panel is read-only (web Remote Control). */
-  readonly actions?: BotWorkItemActions;
-  readonly busy?: boolean;
-  readonly problem?: string | null;
-  /** The name of the chat an item started in, when the host knows it. */
-  readonly originLabel?: (item: BotWorkItem) => string | null;
-  readonly onOpenLink?: (item: BotWorkItem, link: BotWorkLink) => void;
-  readonly onOpenOrigin?: (item: BotWorkItem) => void;
-  /** The clock the day groups and times read; tests pin it. */
-  readonly now?: number;
-  readonly testIdPrefix?: string;
-}
-
-const FILTER_OPTIONS = (
-  prefix: string,
-): SegmentedControlOption<BotWorkFilter>[] =>
-  BOT_WORK_FILTERS.map((filter) => ({
-    value: filter,
-    label: BOT_WORK_COPY.filters[filter],
-    dataTestId: `${prefix}-filter-${filter}`,
-  }));
-
-function ItemRow({
-  item,
-  onSelect,
+export function BotActivityHeader({
+  name,
+  glyph,
+  onShare,
+  onSettings,
+  settingsLabel = 'Bot settings',
   testIdPrefix,
 }: {
-  readonly item: BotWorkItem;
-  readonly onSelect: () => void;
+  readonly name: string;
+  readonly glyph: ReactNode;
+  readonly onShare?: () => void;
+  readonly onSettings?: () => void;
+  readonly settingsLabel?: string;
   readonly testIdPrefix: string;
 }): JSX.Element {
-  const status = botWorkStatusView(item.status);
   return (
-    <ListRow
-      size="md"
-      focusInset
-      icon={<StatusGlyph state={status.glyph} size={14} />}
-      description={
-        <span className="truncate">
-          <span>{status.word}</span>
-          {item.summary !== null ? (
-            <span className={REPLAY_BLOCK_CLASS}> · {item.summary}</span>
-          ) : null}
-        </span>
-      }
-      onClick={onSelect}
-      data-testid={`${testIdPrefix}-row-${item.itemId}`}
-    >
-      <span className="flex min-w-0 items-center gap-1">
-        <span className={`truncate ${REPLAY_BLOCK_CLASS}`}>{item.title}</span>
-        {item.repeats ? (
-          <RepeatIcon
-            size={14}
-            title={BOT_WORK_COPY.repeats}
-            className="shrink-0 fg-secondary"
-            data-testid={`${testIdPrefix}-row-repeats`}
-          />
-        ) : null}
-      </span>
-    </ListRow>
-  );
-}
-
-/**
- * A Bot's Work panel: one list of what the Bot is doing and has done, from
- * every chat of the Bot, grouped by the day each item last changed, with a
- * filter. A row opens the item in place of the list. Pure display over the
- * host's read; the actions are the host's, and absent read-only.
- */
-export function BotWorkPanel({
-  state,
-  selectedItemId,
-  onSelectItem,
-  onClose,
-  onRetry,
-  actions,
-  busy = false,
-  problem = null,
-  originLabel,
-  onOpenLink,
-  onOpenOrigin,
-  now = Date.now(),
-  testIdPrefix = 'bot-work',
-}: BotWorkPanelProps): JSX.Element {
-  const [filter, setFilter] = useState<BotWorkFilter>('all');
-  const items = state.status === 'ready' ? state.items : null;
-  const groups = useMemo(
-    () =>
-      items === null
-        ? []
-        : groupBotWorkByDay(filterBotWork(items, filter), now),
-    [filter, items, now],
-  );
-  const selected =
-    selectedItemId === null || items === null
-      ? null
-      : (items.find((item) => item.itemId === selectedItemId) ?? null);
-
-  return (
-    <Surface
-      as="section"
-      variant="panel"
-      aria-label={BOT_WORK_COPY.title}
-      extent="parent"
-      className="flex min-h-0 w-full flex-col"
-      data-testid={`${testIdPrefix}-panel`}
-    >
-      {selected !== null && state.status === 'ready' ? (
-        <BotWorkItemView
-          item={selected}
-          checkInsEnabled={state.checkIns.enabled}
-          now={now}
-          {...(actions === undefined ? {} : { actions })}
-          busy={busy}
-          problem={problem}
-          originLabel={originLabel?.(selected) ?? null}
-          {...(onOpenLink === undefined
-            ? {}
-            : {
-                onOpenLink: (link: BotWorkLink): void =>
-                  onOpenLink(selected, link),
-              })}
-          {...(onOpenOrigin === undefined
-            ? {}
-            : { onOpenOrigin: (): void => onOpenOrigin(selected) })}
-          onBack={(): void => onSelectItem(null)}
-          onClose={onClose}
-          testIdPrefix={testIdPrefix}
-        />
-      ) : (
+    <ActivityCardItem
+      testId={testIdPrefix + '-identity'}
+      icon={glyph}
+      label={<span className={REPLAY_MASK_CLASS}>{name}</span>}
+      actions={
         <>
-          <div className="flex shrink-0 items-center gap-1 px-3 pt-2 pb-1">
-            <Heading
-              level={2}
-              variant="title"
-              truncate
-              className="min-w-0 flex-1"
-            >
-              {BOT_WORK_COPY.title}
-            </Heading>
-            {state.status === 'ready' && state.items.length > 0 ? (
-              <SegmentedControl
-                value={filter}
-                options={FILTER_OPTIONS(testIdPrefix)}
-                onChange={setFilter}
-                label={BOT_WORK_COPY.filterLabel}
-                dataTestId={`${testIdPrefix}-filter`}
-              />
-            ) : null}
-            <Tooltip label={BOT_WORK_COPY.close}>
+          {onShare && (
+            <Tooltip label="Share Bot">
               <Button
                 variant="ghost"
                 size="compact"
                 iconOnly
-                aria-label={BOT_WORK_COPY.close}
-                onClick={onClose}
-                data-testid={`${testIdPrefix}-close`}
+                iconShape="nested"
+                aria-label="Share Bot"
+                onClick={onShare}
+                data-testid={testIdPrefix + '-share'}
               >
-                <CloseIcon size={16} aria-hidden="true" />
+                <ShareIcon size={16} />
               </Button>
             </Tooltip>
-          </div>
-          {state.status === 'failed' ? (
-            <ErrorState
-              message={BOT_WORK_COPY.loadFailed}
-              onRetry={onRetry}
-              testId={`${testIdPrefix}-failed`}
-            />
-          ) : state.status === 'loading' ? (
-            <Skeleton loading>
-              <div className="flex flex-col gap-1 px-1.5">
-                {[0, 1, 2].map((index) => (
-                  <ListRow key={index} size="md" description="…">
-                    {BOT_WORK_COPY.title}
-                  </ListRow>
-                ))}
-              </div>
-            </Skeleton>
-          ) : state.items.length === 0 ? (
-            <EmptyState
-              title={BOT_WORK_COPY.emptyTitle}
-              subtitle={BOT_WORK_COPY.emptyBody}
-              testId={`${testIdPrefix}-empty`}
-            />
-          ) : (
-            <OverlayScrollArea className="min-h-0 flex-1">
-              <div
-                className="flex flex-col px-1.5 pb-1.5"
-                data-testid={`${testIdPrefix}-list`}
+          )}
+          {onSettings && (
+            <Tooltip label={settingsLabel}>
+              <Button
+                variant="ghost"
+                size="compact"
+                iconOnly
+                iconShape="nested"
+                aria-label={settingsLabel}
+                onClick={onSettings}
+                data-testid={testIdPrefix + '-settings'}
               >
-                {groups.length === 0 ? (
-                  <p className="px-1.5 py-3 text-s fg-tertiary">
-                    {BOT_WORK_COPY.emptyFiltered}
-                  </p>
-                ) : (
-                  groups.map((group) => (
-                    <section key={group.label} aria-label={group.label}>
-                      <div className="px-1.5 pt-2 pb-1 text-xs fg-tertiary">
-                        {group.label}
-                      </div>
-                      {group.items.map((item) => (
-                        <ItemRow
-                          key={item.itemId}
-                          item={item}
-                          onSelect={(): void => onSelectItem(item.itemId)}
-                          testIdPrefix={testIdPrefix}
-                        />
-                      ))}
-                    </section>
-                  ))
-                )}
-              </div>
-            </OverlayScrollArea>
+                <SettingsIcon size={16} />
+              </Button>
+            </Tooltip>
           )}
         </>
+      }
+    />
+  );
+}
+
+function WorkRows({
+  open,
+  closed,
+  onSelect,
+  testIdPrefix,
+}: {
+  readonly open: readonly BotWorkItem[];
+  readonly closed: readonly BotWorkItem[];
+  readonly onSelect: (id: string) => void;
+  readonly testIdPrefix: string;
+}): JSX.Element {
+  const [expanded, setExpanded] = useState(false);
+  const completed = closed.every((item) => item.status === 'done');
+  const closedLabel = completed ? copy.completed : copy.closed;
+  const row = (item: BotWorkItem): JSX.Element => {
+    const status = botWorkStatusView(item.status);
+    return (
+      <ActivityActionRow
+        key={item.itemId}
+        testId={testIdPrefix + '-row-' + item.itemId}
+        icon={
+          <StatusGlyph state={status.glyph} label={status.word} size={14} />
+        }
+        label={<span className={REPLAY_BLOCK_CLASS}>{item.title}</span>}
+        onClick={() => onSelect(item.itemId)}
+      />
+    );
+  };
+  return (
+    <>
+      {open.map(row)}
+      {closed.length > 0 && (
+        <ActivityCardShowMore
+          testId={testIdPrefix + '-completed'}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? closedLabel.hide : closedLabel.show} {closed.length}
+        </ActivityCardShowMore>
       )}
+      {expanded && closed.map(row)}
+    </>
+  );
+}
+
+export function botWorkSection(
+  state: BotWorkPanelState,
+  onSelect: (id: string) => void,
+  onRetry: () => void,
+  testIdPrefix: string,
+): ActivityCardRow | undefined {
+  if (
+    state.status === 'loading' ||
+    (state.status === 'ready' && !state.items.length)
+  )
+    return undefined;
+  const items = state.status === 'ready' ? state.items : [];
+  const open = filterBotWork(items, 'open').sort(
+    (a, b) =>
+      Number(b.status === 'needs_you') - Number(a.status === 'needs_you'),
+  );
+  const closed = filterBotWork(items, 'done');
+  return {
+    key: 'bot-work',
+    label: copy.title,
+    title: copy.title,
+    group: 'work',
+    block: 'work',
+    icon: null,
+    value: open.length ? String(open.length) + ' open' : null,
+    renderBody: () =>
+      state.status === 'failed' ? (
+        <>
+          <ActivityCardText>Couldn't load this Bot's work.</ActivityCardText>
+          <ActivityCardShowMore onClick={onRetry}>
+            Try again
+          </ActivityCardShowMore>
+        </>
+      ) : (
+        <WorkRows
+          open={open}
+          closed={closed}
+          onSelect={onSelect}
+          testIdPrefix={testIdPrefix}
+        />
+      ),
+  };
+}
+
+export function BotActivityCard({
+  header,
+  work,
+  onOpenBotsList,
+}: {
+  readonly header: ReactNode;
+  readonly work: ActivityCardRow | undefined;
+  readonly onOpenBotsList: () => void;
+}): JSX.Element {
+  const [expanded, setExpanded] = useState(
+    () => new Set(['bot-work', 'actions']),
+  );
+  const [actionsFirst, setActionsFirst] = useState(false);
+  const actions: ActivityCardRow = {
+    key: 'actions',
+    group: 'work',
+    block: 'work',
+    label: 'Actions',
+    title: 'Actions',
+    icon: null,
+    renderBody: () => (
+      <ActivityActionRow
+        label={BOTS_COPY.openList}
+        icon={<AppAdvisorIcon size={16} />}
+        onClick={onOpenBotsList}
+      />
+    ),
+  };
+  return (
+    <Surface
+      as="section"
+      variant="panel"
+      aria-label="Activity"
+      extent="parent"
+      className="flex min-h-0 w-full flex-col"
+    >
+      <OverlayScrollArea className="min-h-0 flex-1">
+        <ActivityCardView
+          header={header}
+          rows={
+            work
+              ? actionsFirst
+                ? [actions, work]
+                : [work, actions]
+              : [actions]
+          }
+          expandedKeys={expanded}
+          onToggleExpanded={(key) =>
+            setExpanded((prev) => {
+              const next = new Set(prev);
+              if (!next.delete(key)) next.add(key);
+              return next;
+            })
+          }
+          onReorder={(from, to) => {
+            if (from !== to) setActionsFirst((first) => !first);
+          }}
+        />
+      </OverlayScrollArea>
     </Surface>
   );
 }

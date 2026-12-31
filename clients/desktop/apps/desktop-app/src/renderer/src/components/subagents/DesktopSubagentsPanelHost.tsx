@@ -52,19 +52,15 @@ import {
 
 const EMPTY_MESSAGES: readonly ChatMessage[] = [];
 
-/**
- * The root chat's loaded messages, read when a workflow control is used. Not a
- * subscription: the panel must not re-render on every streamed root message.
- */
 function readRootMessages(
   scopeKey: string,
   rootChatId: string,
 ): readonly ChatMessage[] {
   const tab = useChatStore
     .getState()
-    .worktreeChats[
-      scopeKey
-    ]?.tabs.find((candidate) => candidate.id === rootChatId && candidate.kind !== 'file');
+    .worktreeChats[scopeKey]?.tabs.find(
+      (candidate) => candidate.id === rootChatId && candidate.kind !== 'file',
+    );
   return tab?.messages ?? EMPTY_MESSAGES;
 }
 
@@ -74,7 +70,6 @@ export interface DesktopSubagentsPanelHostProps {
   readonly isActive: boolean;
 }
 
-/** Desktop-only, sanitized awareness; never exposes refusal identities or a setter. */
 function LifetimeLimitUiReporter({
   scope,
   enabled,
@@ -112,10 +107,6 @@ function LifetimeLimitUiReporter({
   return null;
 }
 
-/**
- * Desktop adapter for the shared Subagents panel. A cloud scope's panel
- * mounts the reading host only once the web core serves it (CAN-7133).
- */
 export function DesktopSubagentsPanelHost(
   props: DesktopSubagentsPanelHostProps,
 ): JSX.Element {
@@ -153,12 +144,10 @@ export function DesktopSubagentsPanelHost(
   );
 }
 
-/** Try again on a failed manifest read; the read stays one at a time. */
 function retryManifest(): void {
   retryWebCoreServedOperations();
 }
 
-/** The panel over its IPC-backed or web core data. */
 function ServedSubagentsPanelHost({
   scope,
   isVisible,

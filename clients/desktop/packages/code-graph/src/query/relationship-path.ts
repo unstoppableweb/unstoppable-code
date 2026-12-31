@@ -13,7 +13,6 @@ import {
   type CodeGraphDatabase,
 } from '../store/database';
 
-/** All limits bound work, including unsuccessful searches. Never load the graph. */
 export function findRelationshipPath(
   db: CodeGraphDatabase,
   input: CodeGraphPathRequest,

@@ -316,7 +316,6 @@ export async function ensureLinuxNodeBinary({ nodeCacheRoot, distribution }) {
   return ensurePinnedNodeBinary({ nodeCacheRoot, distribution });
 }
 
-/** Verified upstream bytes; receipts are invalidated before a failed publication. */
 export async function ensurePinnedNodeBinary({
   nodeCacheRoot,
   distribution,
@@ -386,9 +385,6 @@ export async function ensurePinnedNodeBinary({
     return nodePath;
   }
 
-  // When an explicit executableSha256 pin is provided, refuse existing
-  // mismatched, non-regular, or incomplete cache entries without removing
-  // anything so the caller clears the cache manually.
   if (distribution.executableSha256) {
     const existingNodeStat = lstatPinnedOptional(
       nodePath,
@@ -686,8 +682,6 @@ export async function ensurePinnedNodeBinary({
           published.push(pub(licenseRel, licenseBytes, licenseSha256));
         }
         const receiptBytes = Buffer.from(receiptText, 'utf8');
-        // Receipt commits the publication; rollback undoes earlier files from
-        // this attempt if receipt publication fails.
         pub(receiptRel, receiptBytes, sha256Bytes(receiptBytes));
       } catch (publishError) {
         rollbackPublishedPinnedEntries(
@@ -705,8 +699,6 @@ export async function ensurePinnedNodeBinary({
       renameSync(extractedNodePath, nodePath);
       if (requireLicense)
         renameSync(join(tempDir, 'LICENSE'), join(targetDir, 'LICENSE'));
-      // The receipt is the publication marker; an interrupted Node rename alone
-      // must never make an unverified runtime reusable.
       renameSync(tempReceiptPath, receiptPath);
     }
     console.log(
@@ -720,9 +712,7 @@ export async function ensurePinnedNodeBinary({
     if (releasePublishLock) {
       try {
         rmSync(releasePublishLock, { force: true });
-      } catch {
-        // Ignore lock cleanup errors after publish or reuse completes.
-      }
+      } catch {}
     }
     try {
       rmSync(tempDir, { recursive: true, force: true });
@@ -745,7 +735,6 @@ export async function ensurePinnedNodeBinary({
   }
 }
 
-/** Plain upstream Node is thin Mach-O or PE32+ (x64/ARM64), never a universal SEA. */
 export function assertPinnedNodeExecutable(target, bytes, label) {
   assertCliExecutable(target, bytes, label);
   if (target.startsWith('darwin-')) {
@@ -778,12 +767,6 @@ const OFFICIAL_NODE_DISTRIBUTIONS = {
   'win32-arm64': 'win-arm64',
 };
 
-/**
- * This Node's version from nodejs.org for a macOS or Windows target, checked
- * against the release's SHASUMS256.txt and cached under
- * `<nodeCacheRoot>/<version>/<dist>/`. The CLI and core daemon cross-builds
- * share the cache.
- */
 export async function ensureOfficialNodeBinary({
   nodeCacheRoot,
   target,
@@ -925,7 +908,6 @@ export async function ensureOfficialNodeBinary({
     }
 
     mkdirSync(dirname(cachedNodePath), { recursive: true });
-    // Publish by rename: an interrupted copy must never become the cache.
     cpSync(extractedNodePath, temporaryNodePath);
     renameSync(temporaryNodePath, cachedNodePath);
     return cachedNodePath;
@@ -936,7 +918,6 @@ export async function ensureOfficialNodeBinary({
   }
 }
 
-// Preserve the x64-only acceptance harness API while sharing pin/cache handling.
 export function getLinuxX64NodeDistribution(packageJson) {
   return getLinuxNodeDistribution(packageJson, 'linux-x64');
 }

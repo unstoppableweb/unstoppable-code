@@ -1,24 +1,24 @@
 import {
-  CORE_INTEGRATION_LINEAR_ISSUES_QUERY_DEFINITIONS,
   CoreIntegrationLinearIssueAttachmentSchema,
   CoreIntegrationLinearIssueSearchItemSchema,
   type CoreIntegrationLinearCredentialCheckParams,
   type CoreIntegrationLinearCredentialCheckResult,
   type CoreIntegrationLinearIssueAttachment,
   type CoreIntegrationLinearIssueSearchItem,
-  type CoreIntegrationLinearIssuesSearchErrorCode,
-  type CoreIntegrationLinearIssuesSearchParams,
   type CoreIntegrationLinearIssuesSearchResult,
+  type IssueTrackerFailureKind,
 } from '@canopy/protocol/canopy-core';
 import {
   LINEAR_ISSUE_IDENTIFIER_PATTERN,
   parseLinearIssueSearchQuery,
 } from '@canopy/protocol/reference-previews';
-import {
-  defineRuntimeModule,
-  type RuntimeModule,
-} from '../../kernel/runtime-profile-graph';
 import { CanopyOperationError } from '../../runtime/errors';
+import type { CanopyHandlerContext } from '../../runtime/types';
+import {
+  IssueTrackerProviderError,
+  type IssueTrackerCredentialCheckRequest,
+  type IssueTrackerSearchRequest,
+} from '../issue-tracker';
 import type {
   GitHubCredentialReason,
   GitHubCredentialUse,
@@ -65,7 +65,7 @@ export type LinearTokenResolution =
       readonly admit: LinearTokenAdmit;
     }
   | { readonly kind: 'absent' }
-  | { readonly kind: 'stale' }
+  | { readonly kind: 'stale'; readonly message?: string }
   | { readonly kind: 'blocked' };
 
 export type LinearSearchFailureKind =
@@ -250,13 +250,6 @@ function redactAndValidateIssue(
   return parsed.data;
 }
 
-/**
- * Shared endpoint resolver for Electron main and core-daemon so both agree on
- * the target Linear GraphQL endpoint. In E2E builds, prefers the runtime
- * `CANOPY_LINEAR_API_BASE_URL` override, falls back to the build-time
- * `__CANOPY_LINEAR_API_BASE_URL__` constant, and fails closed (`null`) when
- * neither is configured. Non-E2E builds always target `LINEAR_GRAPHQL_ENDPOINT`.
- */
 export function resolveLinearApiEndpoint(options?: {
   readonly explicitEndpoint?: string | null;
   readonly isE2e?: boolean;
@@ -339,9 +332,7 @@ async function readBoundedBytes(
     if (onAbort) signal.removeEventListener('abort', onAbort);
     try {
       reader.releaseLock();
-    } catch {
-      // Pending read may still be unwinding after abort.
-    }
+    } catch {}
   }
 }
 
@@ -630,46 +621,28 @@ async function fetchIssueAttachments(options: {
   }
 }
 
+const LINEAR_FAILURE_MESSAGES: Record<IssueTrackerFailureKind, string> = {
+  notAuthenticated: 'Connect Linear to look up this issue.',
+  credentialStale: 'Linear credential mirror requires seeding.',
+  unauthorized: 'Reconnect Linear to look up this issue.',
+  rateLimited: 'Linear is rate limiting requests. Try again shortly.',
+  unreachable: 'Couldn’t reach Linear. Try again.',
+};
+
+function deadlineAtMsOf(
+  context: Pick<CanopyHandlerContext, 'metadata'>,
+): number | undefined {
+  const parsed = context.metadata.deadlineAt
+    ? Date.parse(context.metadata.deadlineAt)
+    : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
 function searchError(
-  code: CoreIntegrationLinearIssuesSearchErrorCode,
-): CanopyOperationError {
-  switch (code) {
-    case 'core.integration.notAuthenticated':
-      return new CanopyOperationError({
-        kind: 'failed_precondition',
-        code,
-        message: 'Connect Linear to look up this issue.',
-        retry: { kind: 'never' },
-      });
-    case 'core.integration.linear.credentialStale':
-      return new CanopyOperationError({
-        kind: 'failed_precondition',
-        code,
-        message: 'Linear credential mirror requires seeding.',
-        retry: { kind: 'same_request' },
-      });
-    case 'core.integration.linear.unauthorized':
-      return new CanopyOperationError({
-        kind: 'permission_denied',
-        code,
-        message: 'Reconnect Linear to look up this issue.',
-        retry: { kind: 'never' },
-      });
-    case 'core.integration.linear.rateLimited':
-      return new CanopyOperationError({
-        kind: 'unavailable',
-        code,
-        message: 'Linear is rate limiting requests. Try again shortly.',
-        retry: { kind: 'same_request' },
-      });
-    case 'core.integration.linear.unreachable':
-      return new CanopyOperationError({
-        kind: 'unavailable',
-        code,
-        message: 'Couldn’t reach Linear. Try again.',
-        retry: { kind: 'same_request' },
-      });
-  }
+  kind: IssueTrackerFailureKind,
+  message = LINEAR_FAILURE_MESSAGES[kind],
+): IssueTrackerProviderError {
+  return new IssueTrackerProviderError(kind, message);
 }
 
 function resolveIdentifier(
@@ -695,11 +668,6 @@ const CHECK_ABSENT: CoreIntegrationLinearCredentialCheckResult = {
   errorKind: 'absent',
 };
 
-/**
- * The saved-token verdict: the issue-search guards (endpoint, egress, mirror
- * resolution, vault `admit` with a synchronous egress check), then the same
- * viewer probe and classification as the candidate `validate`.
- */
 async function checkStoredLinearCredential(input: {
   readonly params: CoreIntegrationLinearCredentialCheckParams;
   readonly options: CoreIntegrationLinearIssuesSearchOptions;
@@ -721,7 +689,7 @@ async function checkStoredLinearCredential(input: {
 
   const resolved = await options.resolveToken();
   if (resolved.kind === 'stale') {
-    throw searchError('core.integration.linear.credentialStale');
+    throw searchError('credentialStale', resolved.message);
   }
   if (resolved.kind === 'blocked') return CHECK_UNREACHABLE;
   if (resolved.kind === 'absent') return CHECK_ABSENT;
@@ -739,8 +707,6 @@ async function checkStoredLinearCredential(input: {
       : input.timeoutMs;
   if (remainingMs <= 0) throw deadlineExceededError();
 
-  // `validateLinearApiToken` reports any send failure as unreachable; keep the
-  // admission refusal and deadline so they answer as issue search does.
   const sendFailure: { error?: unknown } = {};
   const admittedSend: typeof fetch = async (target, init) => {
     try {
@@ -772,7 +738,7 @@ async function checkStoredLinearCredential(input: {
   const failure = sendFailure.error;
   if (failure instanceof LinearAdmissionRefusedError) {
     if (failure.reason === 'stale') {
-      throw searchError('core.integration.linear.credentialStale');
+      throw searchError('credentialStale');
     }
     return failure.reason === 'absent' ? CHECK_ABSENT : CHECK_UNREACHABLE;
   }
@@ -793,104 +759,154 @@ async function checkStoredLinearCredential(input: {
 export interface CoreIntegrationLinearIssuesSearchOptions {
   readonly resolveToken: () => Promise<LinearTokenResolution>;
   readonly isBlockedByEgress?: (endpoint: string) => Promise<boolean>;
-  /** Synchronous egress check invoked inside vault admission right before `fetch`. */
   readonly isBlockedByEgressSync?: (endpoint: string) => boolean;
-  /** Whether this host enforces a guarded egress profile (local-only / self-host). */
   readonly isGuardedEgress?: boolean;
   readonly send: typeof fetch;
-  /** Target GraphQL endpoint, or null when explicitly disabled (e.g. unconfigured E2E). */
   readonly endpoint?: string | null;
   readonly timeoutMs?: number;
   readonly logError?: (failure: LinearGraphqlFailure) => void;
 }
 
-export function createCoreIntegrationLinearIssuesSearchModule(
+function linearSearchSettings(
   options: CoreIntegrationLinearIssuesSearchOptions,
-): RuntimeModule {
-  const endpoint =
-    options.endpoint === undefined ? LINEAR_GRAPHQL_ENDPOINT : options.endpoint;
+): {
+  readonly endpoint: string | null;
+  readonly timeoutMs: number;
+} {
+  return {
+    endpoint:
+      options.endpoint === undefined
+        ? LINEAR_GRAPHQL_ENDPOINT
+        : options.endpoint,
+    timeoutMs: options.timeoutMs ?? REQUEST_TIMEOUT_MS,
+  };
+}
+
+export async function searchLinearIssues(
+  options: CoreIntegrationLinearIssuesSearchOptions,
+  params: IssueTrackerSearchRequest,
+  context: Pick<CanopyHandlerContext, 'metadata' | 'signal'>,
+): Promise<CoreIntegrationLinearIssuesSearchResult> {
+  const { endpoint, timeoutMs } = linearSearchSettings(options);
   const { send } = options;
-  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const normalizedQuery = parseLinearIssueSearchQuery(params.query);
+  if (normalizedQuery === null) return { issues: [] };
+  const identifier = resolveIdentifier(normalizedQuery, params.exactIdentifier);
+  const reportsFailure =
+    identifier !== null || params.reportsTextFailures === true;
 
-  return defineRuntimeModule({
-    name: 'core.integration.linear.issues.search',
-    plane: 'core',
-    definitions: {
-      queries: CORE_INTEGRATION_LINEAR_ISSUES_QUERY_DEFINITIONS,
-      instructions: {},
-      streams: {},
-    },
-    handlers: {
-      queries: {
-        'core.integration.linear.issues.search': async (
-          params: CoreIntegrationLinearIssuesSearchParams,
-          context,
-        ): Promise<CoreIntegrationLinearIssuesSearchResult> => {
-          const normalizedQuery = parseLinearIssueSearchQuery(params.query);
-          if (normalizedQuery === null) return { issues: [] };
-          const identifier = resolveIdentifier(
-            normalizedQuery,
-            params.exactIdentifier,
-          );
+  if (
+    endpoint === null ||
+    (params.expectedEndpoint !== undefined &&
+      !linearEndpointsMatch(endpoint, params.expectedEndpoint)) ||
+    (params.requireGuardedEgress === true && !options.isGuardedEgress)
+  ) {
+    if (reportsFailure) {
+      throw searchError('unreachable');
+    }
+    return { issues: [] };
+  }
 
-          if (
-            endpoint === null ||
-            (params.expectedEndpoint !== undefined &&
-              !linearEndpointsMatch(endpoint, params.expectedEndpoint)) ||
-            (params.requireGuardedEgress === true && !options.isGuardedEgress)
-          ) {
-            if (identifier) {
-              throw searchError('core.integration.linear.unreachable');
-            }
-            return { issues: [] };
-          }
+  if (await options.isBlockedByEgress?.(endpoint)) {
+    if (reportsFailure) {
+      throw searchError('unreachable');
+    }
+    return { issues: [] };
+  }
 
-          if (await options.isBlockedByEgress?.(endpoint)) {
-            if (identifier) {
-              throw searchError('core.integration.linear.unreachable');
-            }
-            return { issues: [] };
-          }
+  const resolved = await options.resolveToken();
+  if (resolved.kind === 'stale') {
+    throw searchError('credentialStale', resolved.message);
+  }
+  if (resolved.kind === 'blocked') {
+    if (reportsFailure) {
+      throw searchError('unreachable');
+    }
+    return { issues: [] };
+  }
+  if (resolved.kind === 'absent') {
+    throw searchError('notAuthenticated');
+  }
 
-          const resolved = await options.resolveToken();
-          if (resolved.kind === 'stale') {
-            throw searchError('core.integration.linear.credentialStale');
-          }
-          if (resolved.kind === 'blocked') {
-            if (identifier) {
-              throw searchError('core.integration.linear.unreachable');
-            }
-            return { issues: [] };
-          }
-          if (resolved.kind === 'absent') {
-            throw searchError('core.integration.notAuthenticated');
-          }
+  let apiKey = '';
+  try {
+    apiKey = new TextDecoder('utf-8').decode(resolved.material).trim();
+  } finally {
+    resolved.material.fill(0);
+  }
+  if (!apiKey) {
+    throw searchError('notAuthenticated');
+  }
 
-          let apiKey = '';
-          try {
-            apiKey = new TextDecoder('utf-8').decode(resolved.material).trim();
-          } finally {
-            resolved.material.fill(0);
-          }
-          if (!apiKey) {
-            throw searchError('core.integration.notAuthenticated');
-          }
+  const redactionForms = tokenRedactionForms(apiKey);
+  const deadlineAtMs = deadlineAtMsOf(context);
 
-          const redactionForms = tokenRedactionForms(apiKey);
-          const parsedDeadline = context.metadata.deadlineAt
-            ? Date.parse(context.metadata.deadlineAt)
-            : Number.NaN;
-          const deadlineAtMs = Number.isFinite(parsedDeadline)
-            ? parsedDeadline
-            : undefined;
-
-          try {
-            const data = await sendLinearGraphql({
-              operation: 'searchIssues',
+  try {
+    const data = await sendLinearGraphql({
+      operation: 'searchIssues',
+      apiKey,
+      admit: resolved.admit,
+      query: SEARCH_ISSUES_QUERY,
+      variables: { term: identifier ?? normalizedQuery },
+      endpoint,
+      isBlockedByEgress: options.isBlockedByEgress,
+      isBlockedByEgressSync: options.isBlockedByEgressSync,
+      send,
+      timeoutMs,
+      deadlineAtMs,
+      signal: context.signal,
+    });
+    const searchIssues = isPlainRecord(data) ? data.searchIssues : null;
+    if (!isPlainRecord(searchIssues) || !Array.isArray(searchIssues.nodes)) {
+      throw new LinearSearchRequestError({
+        kind: 'unreachable',
+        operation: 'searchIssues',
+        status: null,
+      });
+    }
+    const parsedIssues: CoreIntegrationLinearIssueSearchItem[] = [];
+    for (const node of searchIssues.nodes) {
+      if (
+        isPlainRecord(node) &&
+        ((typeof node.id === 'string' &&
+          containsCredentialForm(node.id, redactionForms)) ||
+          (typeof node.identifier === 'string' &&
+            containsCredentialForm(node.identifier, redactionForms)))
+      ) {
+        continue;
+      }
+      const parsed = parseIssueNode(node);
+      if (!parsed) {
+        throw new LinearSearchRequestError({
+          kind: 'unreachable',
+          operation: 'searchIssues',
+          status: null,
+        });
+      }
+      parsedIssues.push(parsed);
+    }
+    const exactIssues = identifier
+      ? parsedIssues.filter(
+          (issue) => issue.identifier.toUpperCase() === identifier,
+        )
+      : [];
+    const otherIssues = identifier
+      ? parsedIssues.filter(
+          (issue) => issue.identifier.toUpperCase() !== identifier,
+        )
+      : parsedIssues;
+    const ordered = [...exactIssues, ...otherIssues].slice(
+      0,
+      MAX_SEARCH_RESULTS,
+    );
+    const enriched = await Promise.all(
+      ordered.map((issue) =>
+        identifier && issue.identifier.toUpperCase() === identifier
+          ? fetchIssueAttachments({
               apiKey,
               admit: resolved.admit,
-              query: SEARCH_ISSUES_QUERY,
-              variables: { term: identifier ?? normalizedQuery },
+              redactionForms,
+              issue,
               endpoint,
               isBlockedByEgress: options.isBlockedByEgress,
               isBlockedByEgressSync: options.isBlockedByEgressSync,
@@ -898,141 +914,72 @@ export function createCoreIntegrationLinearIssuesSearchModule(
               timeoutMs,
               deadlineAtMs,
               signal: context.signal,
-            });
-            const searchIssues = isPlainRecord(data) ? data.searchIssues : null;
-            if (
-              !isPlainRecord(searchIssues) ||
-              !Array.isArray(searchIssues.nodes)
-            ) {
-              throw new LinearSearchRequestError({
-                kind: 'unreachable',
-                operation: 'searchIssues',
-                status: null,
-              });
-            }
-            const parsedIssues: CoreIntegrationLinearIssueSearchItem[] = [];
-            for (const node of searchIssues.nodes) {
-              if (
-                isPlainRecord(node) &&
-                ((typeof node.id === 'string' &&
-                  containsCredentialForm(node.id, redactionForms)) ||
-                  (typeof node.identifier === 'string' &&
-                    containsCredentialForm(node.identifier, redactionForms)))
-              ) {
-                continue;
-              }
-              const parsed = parseIssueNode(node);
-              if (!parsed) {
-                throw new LinearSearchRequestError({
-                  kind: 'unreachable',
-                  operation: 'searchIssues',
-                  status: null,
-                });
-              }
-              parsedIssues.push(parsed);
-            }
-            const exactIssues = identifier
-              ? parsedIssues.filter(
-                  (issue) => issue.identifier.toUpperCase() === identifier,
-                )
-              : [];
-            const otherIssues = identifier
-              ? parsedIssues.filter(
-                  (issue) => issue.identifier.toUpperCase() !== identifier,
-                )
-              : parsedIssues;
-            const ordered = [...exactIssues, ...otherIssues].slice(
-              0,
-              MAX_SEARCH_RESULTS,
-            );
-            const enriched = await Promise.all(
-              ordered.map((issue) =>
-                identifier && issue.identifier.toUpperCase() === identifier
-                  ? fetchIssueAttachments({
-                      apiKey,
-                      admit: resolved.admit,
-                      redactionForms,
-                      issue,
-                      endpoint,
-                      isBlockedByEgress: options.isBlockedByEgress,
-                      isBlockedByEgressSync: options.isBlockedByEgressSync,
-                      send,
-                      timeoutMs,
-                      deadlineAtMs,
-                      signal: context.signal,
-                      logError: options.logError,
-                    })
-                  : Promise.resolve(issue),
-              ),
-            );
-            const sanitized: CoreIntegrationLinearIssueSearchItem[] = [];
-            for (const issue of enriched) {
-              const cleaned = redactAndValidateIssue(issue, redactionForms);
-              if (cleaned !== null) sanitized.push(cleaned);
-            }
-            return { issues: sanitized };
-          } catch (error) {
-            if (context.signal.aborted || isDeadlineExceededError(error)) {
-              throw error;
-            }
-            if (error instanceof LinearEgressBlockedError) {
-              if (identifier) {
-                throw searchError('core.integration.linear.unreachable');
-              }
-              return { issues: [] };
-            }
-            if (error instanceof LinearAdmissionRefusedError) {
-              if (error.reason === 'stale') {
-                throw searchError('core.integration.linear.credentialStale');
-              }
-              if (error.reason === 'absent') {
-                throw searchError('core.integration.notAuthenticated');
-              }
-              if (identifier) {
-                throw searchError('core.integration.linear.unreachable');
-              }
-              return { issues: [] };
-            }
-            if (error instanceof LinearSearchRequestError) {
-              options.logError?.(error.failure);
-              if (identifier) {
-                if (error.failure.kind === 'unauthorized') {
-                  throw searchError('core.integration.linear.unauthorized');
-                }
-                if (error.failure.kind === 'rateLimited') {
-                  throw searchError('core.integration.linear.rateLimited');
-                }
-                throw searchError('core.integration.linear.unreachable');
-              }
-              return { issues: [] };
-            }
-            if (identifier) {
-              throw searchError('core.integration.linear.unreachable');
-            }
-            return { issues: [] };
-          }
-        },
-        'core.integration.linear.credential.check': async (
-          params: CoreIntegrationLinearCredentialCheckParams,
-          context,
-        ): Promise<CoreIntegrationLinearCredentialCheckResult> => {
-          const parsedDeadline = context.metadata.deadlineAt
-            ? Date.parse(context.metadata.deadlineAt)
-            : Number.NaN;
-          return checkStoredLinearCredential({
-            params,
-            options,
-            endpoint,
-            timeoutMs,
-            signal: context.signal,
-            ...(Number.isFinite(parsedDeadline)
-              ? { deadlineAtMs: parsedDeadline }
-              : {}),
-          });
-        },
-      },
-      instructions: {},
-      streams: {},
-    },
+              logError: options.logError,
+            })
+          : Promise.resolve(issue),
+      ),
+    );
+    const sanitized: CoreIntegrationLinearIssueSearchItem[] = [];
+    for (const issue of enriched) {
+      const cleaned = redactAndValidateIssue(issue, redactionForms);
+      if (cleaned !== null) sanitized.push(cleaned);
+    }
+    return { issues: sanitized };
+  } catch (error) {
+    if (context.signal.aborted || isDeadlineExceededError(error)) {
+      throw error;
+    }
+    if (error instanceof LinearEgressBlockedError) {
+      if (reportsFailure) {
+        throw searchError('unreachable');
+      }
+      return { issues: [] };
+    }
+    if (error instanceof LinearAdmissionRefusedError) {
+      if (error.reason === 'stale') {
+        throw searchError('credentialStale');
+      }
+      if (error.reason === 'absent') {
+        throw searchError('notAuthenticated');
+      }
+      if (reportsFailure) {
+        throw searchError('unreachable');
+      }
+      return { issues: [] };
+    }
+    if (error instanceof LinearSearchRequestError) {
+      options.logError?.(error.failure);
+      if (reportsFailure) {
+        if (error.failure.kind === 'unauthorized') {
+          throw searchError('unauthorized');
+        }
+        if (error.failure.kind === 'rateLimited') {
+          throw searchError('rateLimited');
+        }
+        throw searchError('unreachable');
+      }
+      return { issues: [] };
+    }
+    if (reportsFailure) {
+      throw searchError('unreachable');
+    }
+    return { issues: [] };
+  }
+}
+
+export function checkLinearCredential(
+  options: CoreIntegrationLinearIssuesSearchOptions,
+  params: IssueTrackerCredentialCheckRequest,
+  context: Pick<CanopyHandlerContext, 'metadata' | 'signal'>,
+): Promise<CoreIntegrationLinearCredentialCheckResult> {
+  const { endpoint, timeoutMs } = linearSearchSettings(options);
+  const deadlineAtMs = deadlineAtMsOf(context);
+  return checkStoredLinearCredential({
+    params,
+    options,
+    endpoint,
+    timeoutMs,
+    signal: context.signal,
+    ...(deadlineAtMs === undefined ? {} : { deadlineAtMs }),
   });
 }

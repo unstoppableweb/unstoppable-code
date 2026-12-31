@@ -7,15 +7,6 @@ import { ShareFirstRunTip } from './ShareFirstRunTip';
 import type { SharedArtifactShareControlState } from './share-control';
 import { useSharedArtifactSourceShareState } from './shared-artifact-source-access';
 
-/**
- * The one Share button on an artifact preview surface (CAN-8230): the
- * in-app browser's HTML page, the file viewer and a visual's expanded view
- * put it top right. It is share panel v2's labeled `ShareActionButton`: the
- * label is always `Share`, the glyph shows who can open what `source`
- * published (a lock until it is shared) and the tooltip names them. A
- * disabled control keeps the button, with the reason as its tooltip, and
- * shows no tip. The first one a person sees carries the first-run tip.
- */
 export function SharedArtifactShareButton({
   source,
   control,
@@ -27,27 +18,17 @@ export function SharedArtifactShareButton({
   dataTestId,
   placement = 'detail',
 }: {
-  /** What the button shares, for its state; null while it isn't known. */
   readonly source: SharedArtifactSource | null;
-  /** Hidden controls render nothing; the caller decides from the host. */
   readonly control: Exclude<
     SharedArtifactShareControlState,
     { readonly state: 'hidden' }
   >;
   readonly ariaLabel: string;
-  /** Opens sharing, anchored to the button. */
   readonly onShare: (anchor: HTMLButtonElement | null) => void;
-  /** The button element, for a menu the caller anchors to it. */
   readonly buttonRef?: RefObject<HTMLButtonElement | null>;
-  /** The panel or menu this button opens is showing. */
   readonly expanded?: boolean;
-  /** What it opens, when `expanded` is given: the panel or a menu. */
   readonly popup?: 'dialog' | 'menu';
   readonly dataTestId?: string;
-  /**
-   * `detail`, the labeled button at the top right of a preview, or
-   * `toolbar`, the icon tile among a toolbar's controls (the browser bar).
-   */
   readonly placement?: 'detail' | 'toolbar';
 }): JSX.Element {
   const enabled = control.state === 'enabled';

@@ -78,8 +78,6 @@ export async function listInstalledItemStatusInDaemon(
   context: WorkspaceContext | null,
 ): Promise<InstalledItemSnapshot> {
   if (!selectDaemonMcpCuratedPeer()) throw daemonUnavailableError();
-  // Capture aliases and empty servers in this call, before concurrent reads
-  // can replace the mutation service’s last-observed catalog.
   const inventory: Pick<
     InstalledItemStatusFacts,
     'marketplaces' | 'deviceServerIds'
@@ -106,8 +104,6 @@ export async function listInstalledItemStatusInDaemon(
       );
     },
   );
-  // Resolve global aliases before applying project tombstones. Project and
-  // organization aliases are resolved by the daemon after the overlay.
   const preferences = await readPreferencesFile();
   const global = normalizePluginSelections(preferences.globalPluginSelections);
   const pluginDefaults = global.pluginRefs.map((ref) => {
@@ -123,8 +119,6 @@ export async function listInstalledItemStatusInDaemon(
         }
       : ref;
   });
-  // This port applies resource-context admission for collection members,
-  // using the daemon's connectorScope.get and organizationLayer.overlay.
   const { collectionIds, pluginRefs, skillRefs, mcpServerRefs } =
     await scopePluginSelections(context, {
       ...preferences,
@@ -149,9 +143,7 @@ export async function listInstalledItemStatusInDaemon(
   return answer;
 }
 
-/** `core.workspace.context.get`'s revision that names the core's instance. */
 const CONTEXT_GET_INSTANCE_REVISION = 2;
-/** A concurrent save moved the document: recompute from it, at most so often. */
 const SET_STATUS_COMMIT_ATTEMPTS = 3;
 const SET_STATUS_GRANTS = [
   CATALOG_GRANTS.write,
@@ -166,7 +158,6 @@ function scopeChangedError(): Error {
   );
 }
 
-/** The fields a set-status save may change; any other field refuses unsent. */
 function intentOf(patch: Partial<PreferencesData>): InstalledItemStatusIntent {
   const {
     disabledInstalledItems,
@@ -183,7 +174,6 @@ function intentOf(patch: Partial<PreferencesData>): InstalledItemStatusIntent {
   };
 }
 
-/** The base fields `next` changes, as this save read them. */
 function expectedOf(
   base: PreferencesData,
   next: InstalledItemStatusIntent,
@@ -203,7 +193,6 @@ function expectedOf(
   };
 }
 
-/** The core's current intent over the base this save read. */
 function rebase(
   base: PreferencesData,
   current: InstalledItemStatusIntent,
@@ -218,7 +207,6 @@ function rebase(
   };
 }
 
-/** One set-status save on the daemon session, or `IN_PROCESS` unsent. */
 function sendSetStatus(
   request: SetInstalledItemStatusRequest,
   scope: ReturnType<typeof installedItemDeleteScope>,
@@ -226,8 +214,6 @@ function sendSetStatus(
   next: InstalledItemStatusIntent,
 ): Promise<CatalogInstalledItemSetStatusResult | typeof IN_PROCESS> {
   return onDaemonSession(async (session) => {
-    // Never sent to a core without the commit, or whose strict params
-    // would refuse the context's instance revision.
     if (
       !session.manifest.has(
         'operations',
@@ -243,7 +229,6 @@ function sendSetStatus(
       }),
     );
     if (!context.success) throw daemonUnavailableError('never');
-    // The core must hold the revision main admitted: refused unsent.
     if (context.data.revision !== scope.revision) throw scopeChangedError();
     const params = CatalogInstalledItemSetStatusParamsSchema.parse({
       target: request.target,
@@ -271,20 +256,12 @@ function sendSetStatus(
   }, SET_STATUS_GRANTS);
 }
 
-/**
- * One preference save of a set-status, committed by the core (CAN-9911):
- * it reads the core's context instance, refuses unsent if the core's
- * revision is not the one main admitted, and sends the scope fence with the
- * change, which the core checks against its context and document in one turn.
- */
 async function commitSetStatusIntent(
   request: SetInstalledItemStatusRequest,
   requestedScope: WorkspaceContext | null,
   update: (current: PreferencesData) => Promise<Partial<PreferencesData>>,
   bridge: boolean,
 ): Promise<PreferencesData> {
-  // A Remote Control bridge window keeps the in-process fallback; this
-  // computer's own windows refuse the outage with nothing saved.
   const inProcess = (): Promise<PreferencesData> => {
     if (!bridge) throw daemonUnavailableError('never');
     return updatePreferencesFile(update);
@@ -303,14 +280,11 @@ async function commitSetStatusIntent(
         next,
       );
     } catch (error) {
-      // Declined before dispatch (a core without the operation, a lapsed
-      // lease): nothing was saved, so only a bridge window replays it.
       if (declinedKind(error) !== null) return inProcess();
       throw error;
     }
     if (answer === IN_PROCESS) return inProcess();
     if (answer.outcome === 'committed') {
-      // Main's reads (the verification and refreshed snapshot) see the commit.
       await syncPreferencesFromAuthority();
       return readPreferencesFile();
     }
@@ -322,12 +296,6 @@ async function commitSetStatusIntent(
   );
 }
 
-/**
- * `installed-items:set-status` with its preference intent committed by the
- * core (CAN-9911). Provider steps (Claude, Codex, the device MCP toggle) and
- * main's admission stay where they run; every intent save carries the
- * admission's scope fence, which the core enforces, failing closed.
- */
 export function setInstalledItemStatusInDaemon(
   request: SetInstalledItemStatusRequest,
   admission: InstalledItemMutationAdmission,

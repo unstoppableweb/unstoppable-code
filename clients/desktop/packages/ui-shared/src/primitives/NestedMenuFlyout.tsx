@@ -28,22 +28,14 @@ const HOVER_CLOSE_DELAY_MS = 180;
 interface OpenFlyout {
   readonly trigger: HTMLElement;
   readonly menuRef: { readonly current: HTMLElement | null };
-  /** Closes at once; `focusTarget` takes focus if the flyout held it. */
   readonly closeNow: (focusTarget: HTMLElement) => void;
 }
 
-/**
- * Open flyouts per document. Only one submenu shows at a time: opening one
- * closes every other open flyout at once (no hover grace), except the
- * flyouts it sits inside.
- */
 const openFlyouts = new WeakMap<Document, Set<OpenFlyout>>();
 
 function closeOtherFlyouts(trigger: HTMLElement): void {
   const flyouts = openFlyouts.get(trigger.ownerDocument);
   if (!flyouts) return;
-  // Each flyout is portaled to the body, so walk up the chain of flyouts
-  // holding the trigger, each one's trigger, and so on.
   const ancestors = new Set<OpenFlyout>();
   let node = trigger;
   for (;;) {
@@ -70,42 +62,17 @@ export interface NestedMenuFlyoutProps {
   readonly triggerTestId: string;
   readonly menuTestId: string;
   readonly children: ReactNode;
-  /** False when row actions close the parent menu and restore its focus. */
   readonly closeOnSelect?: boolean;
   readonly leading?: ReactNode;
-  /**
-   * Quiet text before the chevron, such as how many entries the flyout
-   * holds. Not drawn in `disclosure`, whose chevron leads.
-   */
   readonly trailing?: ReactNode;
-  /** Ink of the leading slot; see {@link MenuItemIconTone}. */
   readonly leadingTone?: MenuItemIconTone;
-  /**
-   * `parent` matches the width of the menu the flyout opens from (the
-   * model picker's 16rem), so a label truncates no differently in the
-   * flyout than in the list; `compact` is the sidebar account menu's 14rem,
-   * so long labels truncate instead of widening the flyout; `default` sizes
-   * the flyout to its rows.
-   */
   readonly menuWidth?: 'default' | 'parent' | 'compact';
   readonly menuWidthPx?: number;
-  /**
-   * `disclosure` reads as a quiet expander: supporting ink with the chevron
-   * leading the label, and no leading slot unless `keepLeadingSlot`.
-   */
   readonly appearance?: 'default' | 'disclosure';
-  /** Keep the leading slot in `disclosure` so the label lines up with rows. */
   readonly keepLeadingSlot?: boolean;
-  /**
-   * The flyout holds the current selection, in a menu that marks its choice
-   * with a fill: the row keeps that fill in place of a checkmark. Only the
-   * page Filter menu and the harness model browser do (interaction.md,
-   * Decisions, 2026-12-12).
-   */
   readonly containsSelection?: boolean;
 }
 
-/** Shared right/left-colliding submenu used by action and picker menus. */
 export function NestedMenuFlyout({
   label,
   description,
@@ -132,7 +99,6 @@ export function NestedMenuFlyout({
   const leftAnchorRef = useRef<HTMLSpanElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [open, setOpen] = useState(false);
-  // Only a keyboard open moves focus into the flyout; a pointer open keeps it.
   const [focusOnOpen, setFocusOnOpen] = useState(false);
   const [side, setSide] = useState<'right' | 'left'>('right');
   const closeTimerRef = useRef<number | null>(null);
@@ -161,7 +127,6 @@ export function NestedMenuFlyout({
       menuRef,
       closeNow: (focusTarget): void => {
         cancelPendingClose();
-        // A keyboard-opened flyout holds focus; keep it in the menu.
         if (menuRef.current?.contains(doc.activeElement) === true)
           focusTarget.focus();
         setOpen(false);
@@ -176,7 +141,6 @@ export function NestedMenuFlyout({
   const scheduleClose = useCallback(
     (event: PointerEvent<HTMLElement>): void => {
       cancelPendingClose();
-      // Touch emits pointerleave after a tap; keep the choice's outcome visible.
       if (event.pointerType === 'touch') return;
       const view = triggerRef.current?.ownerDocument.defaultView;
       if (!view) return;

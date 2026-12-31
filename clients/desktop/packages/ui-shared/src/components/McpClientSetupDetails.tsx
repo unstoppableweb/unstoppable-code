@@ -7,25 +7,15 @@ import {
 import { CopyButton } from '../primitives/CopyButton';
 
 export interface McpClientSetupDetailsProps {
-  /** Catalog or connection name, used in the explanation. */
   serverName: string;
-  /** Redirect URI the user registers with their OAuth app, exactly. */
   redirectUri: string;
-  /** Vendor instructions for creating the app, when the catalog has them. */
   docsUrl?: string;
   clientSecretRequired: boolean;
   clientSecretAccepted: boolean;
-  /** The server refused registration by policy: it takes approved apps only. */
   registrationRefused?: boolean;
-  /** Prefix for the block's test IDs. */
   dataTestId?: string;
 }
 
-/**
- * Why a server needs the user's own OAuth app, the redirect URI to register
- * (with a copy action), and the vendor's docs. Hosts render the client ID and
- * secret fields beneath it with their own form controls.
- */
 export function McpClientSetupDetails({
   serverName,
   redirectUri,

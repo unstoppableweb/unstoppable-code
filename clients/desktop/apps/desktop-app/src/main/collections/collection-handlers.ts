@@ -7,6 +7,10 @@ import {
 } from '../sharing/share-operation-result';
 import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
 import {
+  asyncRemovalCheck,
+  remoteBridgeRemovalCheck,
+} from '../remote-control/host/removal-authorization';
+import {
   CatalogPackageAnalysisCancelParamsSchema,
   CatalogPackageAnalysisCommitParamsSchema,
   type CatalogCollectionSharedListResult,
@@ -105,13 +109,11 @@ import type { PipelinePackageEnvironmentRequirement } from '@canopy/protocol/pip
 
 const COLLECTIONS_CAPABILITY = 'collections-crud-v1';
 
-/** Whether `path` is still there; a stat that fails but not with ENOENT counts as there. */
 async function pathRemains(path: string): Promise<boolean> {
   try {
     await lstat(path);
     return true;
   } catch (error) {
-    // Read by field: Node's errors fail `instanceof Error` under Jest's realms.
     return !(
       typeof error === 'object' &&
       error !== null &&
@@ -125,13 +127,6 @@ async function assertCollectionsSupported(): Promise<void> {
   await assertCanopyCloudCapability(COLLECTIONS_CAPABILITY);
 }
 
-/**
- * Whether the custom skill list reads `name`, by its own test
- * (skill-service.ts loadCustomSkills): a folder entry with exactly this
- * stored name, not hidden, a real folder, and a root SKILL.md. Comparing the
- * stored name catches a disk that finds the path under another case or
- * Unicode form, which entry.get's exact match won't.
- */
 async function listedAsSkill(name: string): Promise<boolean> {
   if (name.startsWith('.')) return false;
   const source = getSourceDir('custom:app');
@@ -147,16 +142,10 @@ async function listedAsSkill(name: string): Promise<boolean> {
   }
 }
 
-/**
- * A package's MCP requirements against this device's servers, over one index
- * read. A refused read throws, before the caller writes anything; an
- * unusable index or a missing server leaves the requirement unmet.
- */
 export async function resolveCollectionMcpRequirements(
   requirements: readonly PipelinePackageEnvironmentRequirement[],
   options: {
     readonly signal?: AbortSignal;
-    /** Exact server or catalog identity only, never the name heuristic. */
     readonly catalogIdOnly?: boolean;
   } = {},
 ): Promise<{
@@ -214,11 +203,6 @@ export async function inspectSharedCollectionImport(
   return { collection, requirements: readiness?.requirements ?? [] };
 }
 
-/*
- * The window's collection calls as owners, so App Advisor's collection
- * actions in Electron main make the same ones (CAN-6003).
- */
-
 export async function saveCollectionForCaller(
   collection: Partial<CollectionConfig> & { name: string },
 ): Promise<Awaited<ReturnType<CollectionsAPI['saveCollection']>>> {
@@ -243,25 +227,11 @@ export async function saveCollectionForCaller(
   }
 }
 
-/*
- * Hosted sharing (CAN-9911 T04): each call goes to core-daemon, which makes
- * the hosted call under its own cloud account and changes the source
- * Collection's share link in its store in the same call. Main keeps every
- * authorization decision and runs it before the call is sent; it runs a call
- * in process only when the daemon could not take it before anything was
- * sent (see daemon-collection-shared-route), and then stores links through the
- * daemon's store as before.
- */
-
 const LINK_FAILED = 'Failed to store Collection share link.';
 const LINK_FAILED_CODE = 'core.catalog.collection.shared.linkFailed';
 const SAVED_UNREADABLE =
   'The shared Collection was saved, but it is too large to load. Reload to see it.';
 
-/**
- * The daemon's typed failures, as main's share classifier and callers know
- * them; an in-process failure passes unchanged.
- */
 function sharedError(error: unknown): unknown {
   if (!(error instanceof CollectionSharedDaemonError)) return error;
   const { kind, message, details } = error.payload;
@@ -316,15 +286,10 @@ async function shared<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-/** A share link the daemon changed: main's subscribers re-read Collections. */
 function noteLinks(inventoryChanged: boolean): void {
   if (inventoryChanged) notifyDesktopInventoryChanged(['collections']);
 }
 
-/**
- * One share's detail, through the daemon when it takes the read; with
- * `failClosed` (a window's call), a daemon outage refuses (CAN-9913 7.11be).
- */
 const readViaDaemon =
   (failClosed?: boolean): SharedCollectionDetailRead =>
   (collectionId, signal) =>
@@ -340,13 +305,6 @@ const readViaDaemon =
         : routed.result;
     });
 
-/**
- * A routed create/update's detail. A receipt (`detailOmitted`: the write
- * landed, but its reply was too large to keep the Collection document) is
- * never handed on as a detail: the share is read again, and when that read
- * fails too, or carries no Collection document either, the write is reported
- * landed (`finish`), not as a detail callers would hydrate from.
- */
 async function writtenDetail(
   result: CatalogCollectionSharedWriteResult,
   failClosed?: boolean,
@@ -370,7 +328,6 @@ async function writtenDetail(
   return detail;
 }
 
-/** One list page, through the daemon when it takes the read. */
 const pageViaDaemon =
   (failClosed?: boolean): SharedCollectionPageFetch =>
   (query, etag) =>
@@ -394,18 +351,9 @@ const pageViaDaemon =
       };
     });
 
-/**
- * A window's share call (CAN-9913 7.11be): this computer's own windows fail
- * closed on a daemon outage; Remote Control bridge senders keep the
- * in-process fallback, as App Advisor's direct calls do.
- */
 const windowCall = (event: { sender: { id: number } }): boolean =>
   !isRemoteBridgeSender(event.sender);
 
-/**
- * A window's create/update the daemon couldn't take before anything was sent:
- * a retryable failure that published nothing, never the in-process write.
- */
 function outageFailure(error: unknown): unknown {
   const cause = error instanceof ShareStageError ? error.failureCause : error;
   return cause instanceof CollectionSharedOutageError
@@ -418,8 +366,6 @@ export async function listSharedCollectionsForCaller(
   failClosed?: boolean,
 ): Promise<Awaited<ReturnType<CollectionsAPI['listShared']>>> {
   await assertCollectionsSupported();
-  // Each policy keeps its own lane inventory, so a window's read never joins
-  // a fallback read in flight, nor the reverse.
   return listSharedCollections(request, pageViaDaemon(failClosed), failClosed);
 }
 
@@ -435,15 +381,10 @@ export async function getSharedCollectionForCaller(
   );
 }
 
-/** A share write as main sends it: the request plus main's own pins. */
 type ReviewedShareWrite<T extends CreateSharedCollectionRequest> = T & {
   pluginPins?: PinnedShareablePluginRef[];
 };
 
-/**
- * CAN-10044 rule C1: the pins come from main's catalog for this write's own
- * document, and replace any `pluginPins` a renderer request carried.
- */
 async function withReviewedPins<T extends CreateSharedCollectionRequest>(
   request: T,
 ): Promise<ReviewedShareWrite<T>> {
@@ -455,7 +396,6 @@ async function withReviewedPins<T extends CreateSharedCollectionRequest>(
   };
 }
 
-/** The write's params as the daemon takes them; nothing main-local but the source id. */
 function shareWriteParams(
   request: ReviewedShareWrite<CreateSharedCollectionRequest>,
 ): Record<string, unknown> {
@@ -474,7 +414,6 @@ function shareWriteParams(
   );
 }
 
-/** Stores a share's link on its source Collection, or throws. */
 async function storeShareLink(
   sourceCollectionId: string,
   detail: SharedCollectionDetail,
@@ -491,7 +430,6 @@ async function storeShareLink(
     throw new Error(LINK_FAILED);
 }
 
-/** The in-process create: main's cloud client, links through the daemon's store. */
 async function createSharedCollectionInProcess(
   request: ReviewedShareWrite<CreateSharedCollectionRequest>,
 ): Promise<SharedCollectionDetail> {
@@ -501,7 +439,6 @@ async function createSharedCollectionInProcess(
       await storeShareLink(request.sourceCollectionId, detail);
     } catch {
       await deleteSharedCollection({ collectionId: detail.id });
-      // The share was removed again, so nothing stayed published.
       throw new ShareOperationError('unknown', LINK_FAILED);
     }
   }
@@ -531,7 +468,6 @@ export function createSharedCollectionForCaller(
         failClosed,
       );
     } catch (error) {
-      // The daemon removed the share again, so nothing stayed published.
       if (isLinkFailure(error))
         throw new ShareOperationError('unknown', LINK_FAILED);
       throw outageFailure(sharedError(error));
@@ -545,7 +481,6 @@ async function updateSharedCollectionInProcess(
   const detail = await updateSharedCollection(request);
   const { sourceCollectionId } = request;
   if (sourceCollectionId) {
-    // The update has landed; only storing its local link can fail here.
     await withShareStage('finish', () =>
       storeShareLink(sourceCollectionId, detail),
     );
@@ -582,7 +517,6 @@ export function updateSharedCollectionForCaller(
         failClosed,
       );
     } catch (error) {
-      // The update has landed; only storing its local link failed.
       if (isLinkFailure(error))
         throw new ShareStageError('finish', new Error(LINK_FAILED));
       throw outageFailure(sharedError(error));
@@ -593,20 +527,23 @@ export function updateSharedCollectionForCaller(
 export async function deleteSharedCollectionForCaller(
   request: DeleteSharedCollectionRequest,
   failClosed?: boolean,
+  assertCanRemove?: () => void,
 ): Promise<Awaited<ReturnType<CollectionsAPI['deleteShared']>>> {
   await assertCollectionsSupported();
   const routed = await shared(() =>
     daemonCollectionShared.delete(
       { collectionId: request.collectionId },
       async () => {
-        await deleteSharedCollection(request);
+        await deleteSharedCollection(request, assertCanRemove);
         await clearCollectionRemoteMetadataByRemoteId(request.collectionId);
       },
-      () =>
-        assertSharedCollectionAccess(
+      async () => {
+        await assertSharedCollectionAccess(
           request.collectionId,
           readViaDaemon(failClosed),
-        ),
+        );
+        assertCanRemove?.();
+      },
       failClosed,
     ),
   );
@@ -652,7 +589,6 @@ export async function revokeCollectionPublicShareForCaller(
   );
 }
 
-/** Why a guarded install stopped before it wrote anything it keeps (CAN-4170 PR 4d). */
 export class CollectionInstallConflictError extends Error {
   constructor(
     readonly reason: 'package' | 'share' | 'targetMissing' | 'targetRevision',
@@ -661,26 +597,15 @@ export class CollectionInstallConflictError extends Error {
   }
 }
 
-/**
- * What `core.catalog.entry.import` mode install pins (CAN-4170 PR 4d); the IPC
- * and App Advisor callers pass none.
- */
 export interface CollectionInstallGuard {
-  /** The existing target's revision the caller read. */
   expectedRevision?: string;
-  /** Throws to stop: before the download, each blob, the first write and the final save. */
   checkpoint(): void;
-  /** Aborts the install's hosted reads, also before they are sent. */
   signal?: AbortSignal;
-  /** The caller's deadline (epoch ms): sent with the package materialize. */
   deadlineAt?: number;
-  /** Throws when the share moved since the caller read it; before materialization. */
   shareCurrent(): Promise<void>;
-  /** Which of the package's non-MCP requirements this host doesn't meet. */
   unmetOtherRequirements(
     requirements: PipelinePackageEnvironmentRequirement[],
   ): Promise<PipelinePackageEnvironmentRequirement[]>;
-  /** Throws to refuse the final save of `prepared` with the install's answer. */
   validateAnswer(
     prepared: CollectionConfig,
     answer: {
@@ -739,9 +664,6 @@ export async function installCollectionPackageForCaller(
         request.packageRef.digest,
         guard?.signal,
       );
-  // The digest pins the package. Its pipelineContentHash covers the bytes
-  // submitted at share time, not the share's canonical document, so it is
-  // not compared with the share's content hash.
   if (guard && download.digest !== request.packageRef.digest)
     throw new CollectionInstallConflictError('package');
   guard?.checkpoint();
@@ -758,12 +680,9 @@ export async function installCollectionPackageForCaller(
         ),
       )),
     );
-  // A cancel during the download is seen before anything is written.
   guard?.checkpoint();
   let ownedWrite: CollectionConfig | undefined;
   let ownedInitial: CollectionConfig | undefined;
-  // What a failed guarded install must leave absent: each skill folder it
-  // made, and in a reused folder each packaged path that was missing.
   const mustBeGone: Array<{ path: string; label: string }> = [];
   try {
     const initial = request.createCollection
@@ -782,17 +701,14 @@ export async function installCollectionPackageForCaller(
           guard
             ? {
                 expectedRevision: undefined,
-                // Under the store lock, just before the first write.
                 assertCurrent: (): Promise<void> => {
                   guard.checkpoint();
                   return Promise.resolve();
                 },
-                // And once the file is staged, before each rename.
                 beforeRename: (): Promise<void> => {
                   guard.checkpoint();
                   return Promise.resolve();
                 },
-                // Before each of the save's hosted reads and its index read.
                 checkpoint: (): void => guard.checkpoint(),
                 signal: guard.signal,
               }
@@ -806,7 +722,6 @@ export async function installCollectionPackageForCaller(
     }
     const collection = { collection: initial };
     let savedCollection: CollectionConfig | undefined;
-    // The revision the final save prepared, once its config reached rename.
     let renamedRevision: string | undefined;
     let preparedRevision: string | undefined;
     const installed = await installSubjectCapabilityPackage({
@@ -820,9 +735,6 @@ export async function installCollectionPackageForCaller(
               try {
                 return await run();
               } catch (error) {
-                // The installer rolls back inside `run`, and drops failed
-                // removals. Still under the skill lock, so no other writer
-                // has made these paths since: confirm each is gone.
                 for (const { path, label } of mustBeGone)
                   if (await pathRemains(path))
                     throw new Error(
@@ -840,9 +752,6 @@ export async function installCollectionPackageForCaller(
             }),
             checkBeforeMaterialization: async (): Promise<void> => {
               guard.checkpoint();
-              // In the daemon's publish gate, after its write turn and hosted
-              // lookups and before any file is copied (CAN-9911), within
-              // PR-C's check budget.
               await guard.shareCurrent();
               guard.checkpoint();
             },
@@ -886,14 +795,7 @@ export async function installCollectionPackageForCaller(
       },
       finalizeInstall: async (result) => {
         guard?.checkpoint();
-        // The answer counts each installed skill as resolved; entry.get does
-        // only if (1) loadSkills succeeds, (2) the custom list reads the folder,
-        // (3) the context filter keeps it and (4) its name matches exactly.
-        // listedAsSkill covers 2 and 4; the context check covers 3. The
-        // installer rolls back a refusal.
         if (guard) {
-          // A cancel starts no further read: each skill's checks, the hosted
-          // read inside the context check, and the final save's.
           const cancelled = (): boolean => {
             try {
               guard.checkpoint();
@@ -916,7 +818,6 @@ export async function installCollectionPackageForCaller(
               );
             } catch (error) {
               guard.checkpoint();
-              // A cloud outage is retryable (remoteUnavailable); a denial isn't.
               if (
                 error instanceof CanopyCloudClientError &&
                 ![401, 403, 404].includes(error.status ?? 0)
@@ -944,8 +845,6 @@ export async function installCollectionPackageForCaller(
           skills: Array.from(skills.values()),
           mcpServers: mcpServerRefs,
         };
-        // A guarded install keeps an existing target's MCP members and adds
-        // the servers it matched.
         if (guard) {
           const kept = collection.collection.mcpServers;
           nextCollection.mcpServers = [
@@ -956,30 +855,24 @@ export async function installCollectionPackageForCaller(
                   (member) =>
                     member.serverId === ref.serverId &&
                     member.configId === ref.configId &&
-                    // Matched refs are local. An organization's ref resolves
-                    // through another connection (plugin-resolver), so both stay.
                     member.owner?.type !== 'organization',
                 ),
             ),
           ];
         }
-        // The guarded save keeps the implicit read-revision guard.
         const saveGuard =
           guard && nextCollection.revision
             ? {
                 expectedRevision: nextCollection.revision,
-                // Under the store lock, just before the write.
                 assertCurrent: (): Promise<void> => {
                   guard.checkpoint();
                   return Promise.resolve();
                 },
-                // And once the file is staged, before each rename.
                 beforeRename: (): Promise<void> => {
                   guard.checkpoint();
                   renamedRevision = preparedRevision;
                   return Promise.resolve();
                 },
-                // Before each of the save's hosted reads and its index read.
                 checkpoint: (): void => guard.checkpoint(),
                 signal: guard.signal,
                 validatePrepared: (prepared: CollectionConfig): void =>
@@ -1015,12 +908,8 @@ export async function installCollectionPackageForCaller(
             expectedRevision: savedCollection.revision,
           });
         } else if (renamedRevision) {
-          // The store restores the target when a later write fails, and that
-          // restore can fail too.
           const { id } = collection.collection;
           const stored = await readCollectionConfig(id);
-          // A listing that can't be read, or that hides the target (another
-          // context), leaves the restore unconfirmed.
           const listed = (
             await readCollectionIndex().catch(() => null)
           )?.collections.find((entry) => entry.id === id);
@@ -1063,7 +952,6 @@ export function registerCollectionHandlers(): void {
     async (event, request: DuplicateLocalCollectionRequest) => {
       const { duplicateLocalCollection, CollectionUpdateError } =
         await import('./collection-mutations');
-      // CAN-9911 L5: the daemon owns the duplicate; main only when declined.
       return duplicateCollectionOnDaemon(
         request?.collectionId,
         () => duplicateLocalCollection(request),
@@ -1077,7 +965,6 @@ export function registerCollectionHandlers(): void {
     async (event, request: ApplyCollectionUpdateRequest) => {
       const { applyCollectionUpdate, CollectionUpdateError } =
         await import('./collection-mutations');
-      // CAN-9911 L5: core-daemon owns shared updates; main only when declined.
       return applyCollectionSharedUpdateOnDaemon(
         request,
         () => applyCollectionUpdate(request),
@@ -1107,7 +994,15 @@ export function registerCollectionHandlers(): void {
 
   registerIpcHandler(
     COLLECTIONS_CHANNELS.DELETE_COLLECTION,
-    async (_event, id: string) => deleteCollectionConfig(id),
+    async (event, id: string) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
+      await deleteCollectionConfig(
+        id,
+        undefined,
+        asyncRemovalCheck(assertCanRemove),
+      );
+    },
   );
 
   registerIpcHandler(
@@ -1136,8 +1031,15 @@ export function registerCollectionHandlers(): void {
 
   registerIpcHandler(
     COLLECTIONS_CHANNELS.SHARED_DELETE,
-    (event, request: DeleteSharedCollectionRequest) =>
-      deleteSharedCollectionForCaller(request, windowCall(event)),
+    async (event, request: DeleteSharedCollectionRequest) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
+      await deleteSharedCollectionForCaller(
+        request,
+        windowCall(event),
+        assertCanRemove,
+      );
+    },
   );
 
   registerIpcHandler(
@@ -1158,7 +1060,6 @@ export function registerCollectionHandlers(): void {
       const order = beginSubjectPackageAnalysis();
       const collection = await readCollectionConfig(request.collectionId);
       if (!collection) throw new Error('Collection not found');
-      // CAN-9911: analyzed and registered by core-daemon.
       return analyzeSubjectPackageOnDaemon({
         subject: { kind: 'collection', id: request.collectionId },
         order,
@@ -1206,9 +1107,6 @@ export function registerCollectionHandlers(): void {
           );
         }
         const raw: Record<string, unknown> = { ...request };
-        // The protocol schema bounds every field the daemon would refuse, so
-        // a local refusal never reaches progress, the daemon session, or the
-        // uncertain-publish classification below.
         const parsed = CatalogPackageAnalysisCommitParamsSchema.safeParse({
           analysisId: raw['analysisId'],
           ...(raw['selectedOptionalResourceIds'] !== undefined
@@ -1250,16 +1148,8 @@ export function registerCollectionHandlers(): void {
       }, 'prepare'),
   );
   registerIpcHandler(
-    COLLECTIONS_CHANNELS.IMPORT_READINESS,
-    async (_event, collectionId: string) => {
-      await assertCollectionsSupported();
-      return inspectSharedCollectionImport(collectionId);
-    },
-  );
-  registerIpcHandler(
     COLLECTIONS_CHANNELS.PACKAGE_INSTALL,
     (event, request: InstallCollectionCapabilityPackageRequest) =>
-      // CAN-9911 L5: core-daemon owns package installs; main only when declined.
       installCollectionPackageOnDaemon(
         request,
         () => installCollectionPackageForCaller(request),

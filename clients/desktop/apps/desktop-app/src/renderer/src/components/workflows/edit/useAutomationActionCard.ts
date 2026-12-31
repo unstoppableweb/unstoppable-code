@@ -10,13 +10,6 @@ import {
   type AutomationActionCardModel,
 } from './automationDesignerModel';
 
-/**
- * The Designer's action card for the draft (CAN-8715). An Orchestrator prompt
- * sent to a custom Bot names that Bot, read from the window's Bot directory
- * as the form's Runs in line reads it, and follows the pick as it changes.
- * The default Bot stays the Orchestrator; a Bot the window cannot name
- * (Bots off, or deleted) is "a Bot".
- */
 export function useAutomationActionCard(
   state: FormState,
   activity: ScheduledActivity | null,

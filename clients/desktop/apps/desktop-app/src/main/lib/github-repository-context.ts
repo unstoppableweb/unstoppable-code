@@ -23,13 +23,8 @@ function repositoryFromRemote(remoteUrl: string): string | null {
   return `${segments[0].toLowerCase()}/${segments[1].toLowerCase()}`;
 }
 
-/** Characters GitHub allows in an owner and a repository name. */
 const GITHUB_REPOSITORY_NAME = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/;
 
-/**
- * The lowercase `owner/name` of a checkout's GitHub.com origin, if any. Only
- * names GitHub allows: agents put it in commands such as `gh -R`.
- */
 export async function repositoryForPath(
   repoPath: string,
 ): Promise<string | null> {
@@ -40,11 +35,6 @@ export async function repositoryForPath(
     : null;
 }
 
-/**
- * Resolve only trusted GitHub.com remotes from the active worktree context.
- * A cowork folder is not a worktree: only its own checkout is inferred, and
- * otherwise callers must name the repository.
- */
 export async function resolveGitHubRepositoryCandidates(options: {
   projectId: string;
   worktreeId: string;

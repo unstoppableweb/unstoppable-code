@@ -18,11 +18,6 @@ export interface SidebarRowFrameProps extends Omit<
   readonly children: ReactNode;
   readonly selected?: boolean;
   readonly density?: SidebarDensity;
-  /**
-   * `chrome` supplies the standard row spacing and interaction visuals.
-   * `bare` keeps the semantic row as a real layout box while leaving all
-   * padding, hover, and selection visuals to the child row component.
-   */
   readonly variant?: SidebarRowFrameVariant;
   readonly leading?: ReactNode;
   readonly trailing?: ReactNode;
@@ -30,10 +25,6 @@ export interface SidebarRowFrameProps extends Omit<
   readonly elementRef?: Ref<HTMLDivElement>;
 }
 
-/**
- * Sidebar row geometry only. Selection, menus, badges and DnD behavior are
- * supplied by the host through props and slots.
- */
 export function SidebarRowFrame({
   children,
   selected = false,
@@ -64,8 +55,6 @@ export function SidebarRowFrame({
     }
   };
 
-  // Slots commonly contain buttons, menus, and drag controls. Keep their
-  // interactions from bubbling into row selection/keyboard activation.
   const containSlotClick = (event: MouseEvent<HTMLElement>): void => {
     event.stopPropagation();
   };
@@ -88,7 +77,6 @@ export function SidebarRowFrame({
       data-sidebar-density={density}
       onClick={onClick}
       onKeyDown={handleKeyDown}
-      // Lets a row inside find its own frame (the worktree row's focus card).
       data-sidebar-row-frame=""
       data-sidebar-variant={variant}
       className={className}

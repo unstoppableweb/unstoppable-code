@@ -37,42 +37,25 @@ const REOPEN_ENDED = 'That login has ended. Log in again.';
 const REOPEN_FAILED = "Couldn't open the login page. Try again.";
 
 interface PendingConnection {
-  /** Settles after cancellation rollback and owned-key release. */
   readonly done: Promise<void>;
   readonly serverKey: string | undefined;
   readonly configId: string;
   id?: string;
-  /** Requested credential to revoke if start fails before binding an ID. */
   cancelledConnectionId?: string;
   cancelled: boolean;
   observing: boolean;
-  /** See {@link AccountMcpConnectOptions.discardOnAbandon}. */
   readonly discard: boolean;
-  /** See {@link AccountMcpConnectOptions.discardNamedRowOnly}. */
   readonly discardNamedRowOnly: boolean;
-  /** The cloud account the start was made under, once it is known. */
   accountId?: string;
-  /** Shared cleanup barrier for both cancellation paths. */
   releasePromise?: Promise<void>;
-  /** The OAuth app and endpoint the start sent, so a reopen sends them too. */
   readonly oauthClient?: AccountMcpOAuthClientCredentials;
   readonly endpointUrl?: string;
-  /** Successful reopens so far; a poll covers those made before it began. */
   reopens: number;
-  /** A reopen whose start hasn't answered yet; a timed-out poll waits for it. */
   reopening?: Promise<void>;
-  /** Settles once the start has answered and any rollback of it is done. */
   readonly written: Promise<void>;
-  /** Failures its discard reported, so a canceller can tell it did. */
   discardReports: number;
-  /** A cancelled removal left unresolved, which later cleanups only refresh. */
   readonly cancelledRemoval: CancelledRemovalState;
 }
-/**
- * A custom start the cloud answered whose new row was never found: the list
- * that finds it failed (a daemon outage, say). A retry of the same URL under
- * the same account finds and binds that row instead of starting again.
- */
 interface UnboundCustomStart {
   readonly customUrl: string;
   readonly accountId: string | undefined;
@@ -81,84 +64,28 @@ interface UnboundCustomStart {
 }
 export type AccountMcpErrorOperation = 'connect' | 'disconnect' | 'promote';
 export interface AccountMcpConnectOptions {
-  /** The action whose failure this sign-in should explain. */
   errorOperation?: 'connect' | 'promote';
-  /** Text, or a device server's saved token named by `secretSource`. */
   bearerToken?: SecretValueInput;
   endpointUrl?: string;
   oauthClient?: AccountMcpOAuthClientCredentials;
-  /** Account the credentials were captured under; see useAccountMcpSignIn. */
   expectedAccountId?: string;
-  /** Creates a custom connection for this HTTPS URL instead of a server key. */
   customUrl?: string;
   displayName?: string;
-  /** The name of an account the person adds beside another (CAN-6226). */
   label?: string;
-  /**
-   * The connection is new to this sign-in (an added account): when the
-   * sign-in is cancelled or fails, it is removed from the account instead of
-   * kept disconnected, so no copy of it is left in the list.
-   */
   discardOnAbandon?: boolean;
-  /**
-   * With {@link discardOnAbandon}, remove only the row this start named,
-   * never one found by its configuration, and only while the cloud account
-   * the start was made under is still signed in. For a configuration other
-   * clients share, such as a first account's `default` (CAN-6226), where a
-   * row found that way, or under another account, may be another sign-in's.
-   */
   discardNamedRowOnly?: boolean;
-  /** Extra upstream headers stored with a new custom connection. */
   headers?: Record<string, SecretValueInput>;
-  /** The device server whose saved secrets the request keeps. */
   secretSource?: AccountMcpSecretSource;
-  /** Target key; defaults to the server or custom URL plus configuration. */
   pendingKey?: string;
-  /**
-   * The "All projects" choice this sign-in carries (CAN-8552). A start
-   * without it ends any other choice waiting on the same account.
-   */
   placementAttemptId?: string;
-  /** Receives the message for a recognized failure the caller shows itself. */
   onFailure?: (message: string) => void;
-  /**
-   * The server registers no OAuth clients itself: the caller collects the
-   * user's own app and retries. `clientSetup` is absent from older clouds.
-   * Without this callback the refusal is reported like any other failure.
-   */
   onOAuthClientRequired?: (clientSetup?: AccountMcpClientSetup) => void;
-  /**
-   * The server has several endpoints and the start named none the cloud
-   * could keep (`endpoint_required`): the caller asks which one and retries.
-   * Without this callback the refusal is reported like any other failure.
-   */
   onEndpointRequired?: () => void;
-  /**
-   * Runs once the connection exists, before any browser sign-in settles. If it
-   * throws, the new connection is disconnected before the failure surfaces.
-   */
   onStarted?: (connection: AccountMcpConnectionSummary) => Promise<void>;
-  /**
-   * Undoes `onStarted` when the flow is cancelled after it resolved. Runs
-   * before the connection is disconnected; its failures are swallowed.
-   */
   onCancelled?: (connection: AccountMcpConnectionSummary) => Promise<void>;
-  /** Runs once the connection reports connected, after any browser sign-in. */
   onConnected?: (connection: AccountMcpConnectionSummary) => Promise<void>;
-  /**
-   * Answers a browser sign-in with its one-shot page instead of opening the
-   * default browser. Only a local window may ask; see `startAccountConnection`.
-   */
   browser?: 'embedded';
-  /**
-   * Runs once a browser sign-in is waiting, with the embedded page when
-   * {@link browser} asked for one. Never persist or log that URL.
-   */
   onAuthorizing?: (embeddedUrl: string | undefined) => void;
-  /**
-   * Runs exactly once with how this call ended. `recovering` hands the flow
-   * to {@link onOAuthClientRequired} or {@link onEndpointRequired}.
-   */
   onOutcome?: (outcome: AccountMcpConnectOutcome) => void;
 }
 export type AccountMcpConnectOutcome =
@@ -167,37 +94,22 @@ export type AccountMcpConnectOutcome =
   | { kind: 'recovering' }
   | { kind: 'failed'; message: string | null };
 export interface AccountMcpActions {
-  /** Stops UI observation without disconnecting or removing credentials. */
   stopObserving: () => void;
   pending: ReadonlySet<string>;
   pendingCount: number;
-  /** Initiating key of this connection's flow, including before ID binding. */
   pendingKeyForConnection: (
     connection: Pick<
       AccountMcpConnectionSummary,
       'id' | 'serverKey' | 'configId'
     >,
   ) => string | undefined;
-  /**
-   * Opens a waiting sign-in's page again: the same account start, sent once
-   * more, so the cloud replaces its state and main opens a fresh page in the
-   * browser. The flow already waiting on the connection keeps its poll and
-   * cleanup. `null` once the page is opened, else the sentence to show.
-   */
   reopen: (
     connection: Pick<
       AccountMcpConnectionSummary,
       'id' | 'serverKey' | 'configId'
     >,
   ) => Promise<string | null>;
-  /** Settles once the flow under `targetKey` has ended and released. */
-  /**
-   * Settles once the start of the flow under `targetKey` has answered and any
-   * rollback of it is done, so nothing it sends can write the row back. It
-   * doesn't wait for the browser sign-in itself.
-   */
   written: (targetKey: string) => Promise<void>;
-  /** Matches the bound id, or its server/configuration while start is pending. */
   isConnectingConnection: (
     connection: Pick<
       AccountMcpConnectionSummary,
@@ -205,11 +117,9 @@ export interface AccountMcpActions {
     >,
   ) => boolean;
   error: string | null;
-  /** Initiating target key for Connect, or canonical connection key. */
   errorKey: string | null;
   errorFor: (targetKey: string) => string | null;
   errorOperation: AccountMcpErrorOperation | null;
-  /** The cloud's code behind {@link error}, kept out of the sentence. */
   errorCode: string | null;
   clearError: () => void;
   connect: (
@@ -217,7 +127,6 @@ export interface AccountMcpActions {
     configId?: string,
     options?: AccountMcpConnectOptions,
   ) => Promise<AccountMcpConnectionErrorCode | undefined>;
-  /** Resolves true when the cancellation reported a failed discard. */
   cancel: (targetKey: string, knownConnectionId?: string) => Promise<boolean>;
   disconnect: (
     id: string,
@@ -246,11 +155,6 @@ export function accountMcpRowKey(row: McpServerIndexEntry): string | undefined {
       : undefined;
 }
 
-/**
- * A missing OAuth client or endpoint is recoverable: a caller that collects
- * it retries, so the refusal is handed to it rather than shown as a failure.
- * Without such a caller it is a failure like any other.
- */
 function startRecovery(
   code: AccountMcpConnectionErrorCode | undefined,
   details: AccountMcpConnectionErrorDetails,
@@ -295,7 +199,6 @@ export function useAccountMcpActions(
         : { message, code, key, connectionKey, operation },
     );
   const updatePending = (): void => setPending(new Set(flows.current.keys()));
-  // Whether the row was signed out, whatever the panel still observes.
   const signOut = async (
     id: string,
     onFailure?: (message: string) => void,
@@ -328,24 +231,13 @@ export function useAccountMcpActions(
       ? (async (): Promise<void> => {
           if (!(await signOut(id))) flow.releasePromise = undefined;
         })()
-      : window.mcpServers.disconnectAccountConnection(id).catch((): void => {
-          // A caller's own failure is what the abandoned start reports.
-        });
-  // An added account whose sign-in ended without connecting leaves no row
-  // behind. A start that failed before naming its row (a browser that would
-  // not open) finds it by its new configuration. A failed sign-in asks the
-  // cloud to keep a row that connected meanwhile (a poll that failed after
-  // the sign-in finished), which the cloud checks in the delete itself; a
-  // cancelled one is removed, or at least signed out when the cloud can't.
+      : window.mcpServers.disconnectAccountConnection(id).catch((): void => {});
   const discard = async (
     flow: PendingConnection,
     knownId: string | undefined,
   ): Promise<void> => {
     let id = knownId;
     if (flow.discardNamedRowOnly) {
-      // The row was named by a lookup under the account active then, so it
-      // is this start's only while that account is still the one signed in;
-      // after a switch it may be the new account's own row.
       if (id === undefined || flow.accountId === undefined) return;
       let active: string | undefined;
       try {
@@ -380,9 +272,6 @@ export function useAccountMcpActions(
         reportClientAppError(error);
         flow.discardReports += 1;
       }
-      // A Cancel made while the abandon was in flight shares this cleanup.
-      // The abandon may still have taken effect, so it is the flow's removal
-      // left unresolved: refresh, and sign the row out only if still listed.
       if (!flow.cancelled) return;
       flow.cancelledRemoval.uncertainRemovalId = id;
     }
@@ -400,8 +289,6 @@ export function useAccountMcpActions(
           return resolveIpcOperationFailure(error);
         },
         list: () => window.mcpServers.listAccountConnections(),
-        // A failed sign-out keeps the removal unresolved: no later cleanup
-        // sends it again, each one refreshes and signs out if still listed.
         disconnect: async (): Promise<void> => {
           if (!(await signOut(removedId)))
             throw new Error('Could not disconnect.');
@@ -410,7 +297,6 @@ export function useAccountMcpActions(
     );
     if (cleanup === 'unresolved') flow.releasePromise = undefined;
   };
-  // Share an in-flight/successful revocation; a failure must allow Retry.
   const release = async (flow: PendingConnection): Promise<void> => {
     const id = flow.id ?? flow.cancelledConnectionId;
     if (flow.discard) flow.releasePromise ??= discard(flow, id);
@@ -422,8 +308,6 @@ export function useAccountMcpActions(
     configId = 'default',
     options: AccountMcpConnectOptions = {},
   ): Promise<AccountMcpConnectionErrorCode | undefined> => {
-    // When this sign-in started, before anything awaits: Needs you counts it
-    // for a Connect only if it started after the click.
     const startedAt = Date.now();
     const revision = observationRevision.current;
     const target = serverKey ?? options.customUrl;
@@ -437,8 +321,6 @@ export function useAccountMcpActions(
       outcome = next;
       options.onOutcome?.(next);
     };
-    // Retry may be activated before the old polling call has observed Cancel.
-    // Finish its disconnect before another start can own the same connection.
     const existing = (): PendingConnection | undefined =>
       (key ? flows.current.get(key) : undefined) ??
       (serverKey
@@ -484,30 +366,21 @@ export function useAccountMcpActions(
       reopens: 0,
       written,
     };
-    // Every key this flow is registered under; a row can change key mid-flow.
     const keys = [key];
     flows.current.set(key, flow);
     updatePending();
     setError(null);
     let started: AccountMcpConnectionSummary | undefined;
-    // A cancelled flow unbinds whatever onStarted bound before the connection
-    // goes, so nothing is left routed to a disconnected connection.
     const rollBack = async (): Promise<undefined> => {
       if (started) {
         try {
           await options.onCancelled?.(started);
-        } catch {
-          // The connection still goes; the row keeps what it could.
-        }
+        } catch {}
       }
       await release(flow);
       return undefined;
     };
     try {
-      // Bind any credential in this request to the account it was captured
-      // under (the dialog's account when one was open, else the account the
-      // panel shows). A sign-in change in between is refused here, before any
-      // secret leaves the renderer; main repeats the check as defense in depth.
       const currentAccountId = (await window.api?.loadCanopyCloudAccount?.())
         ?.account?.id;
       if (
@@ -536,9 +409,6 @@ export function useAccountMcpActions(
         kept.accountId === expectedAccountId
           ? kept
           : undefined;
-      // A browser sign-in answers with only its URL, and a new custom
-      // connection's key is minted by the cloud, so the new row is found by
-      // diffing the account's connections around the start.
       const knownIds =
         resumed?.knownIds ??
         (customUrl
@@ -568,7 +438,6 @@ export function useAccountMcpActions(
           };
       if (!flow.observing) return undefined;
       if (flow.cancelled) return await rollBack();
-      // Never started twice: a kept start is found again, not resent.
       const result =
         resumed?.result ??
         (await window.mcpServers.startAccountConnection(request));
@@ -623,25 +492,18 @@ export function useAccountMcpActions(
       if ('authorizationUrl' in result && !flow.cancelled)
         options.onAuthorizing?.(result.embeddedUrl);
       flow.id = connection.id;
-      // A cancelled start settles only after its rollback (in `finally`); a
-      // cancel from here on awaits its own release, as `cancel` does.
       if (!flow.cancelled) wrote();
-      // Keep the initiating surface and the bound connection as aliases of
-      // this one flow, never of every configuration belonging to the server.
       const connectionKey = accountMcpConnectionKey(connection);
       if (!flows.current.has(connectionKey)) {
         flows.current.set(connectionKey, flow);
         keys.push(connectionKey);
         updatePending();
       }
-      // Cancelled before the connection was known: bind nothing to it.
       if (!flow.observing) return undefined;
       if (flow.cancelled) return await rollBack();
       try {
         await options.onStarted?.(connection);
       } catch (startedError) {
-        // Nothing is bound to the new connection; drop it so a retry does not
-        // leave another one behind. The caller's failure is what is reported.
         await release(flow);
         throw startedError;
       }
@@ -651,11 +513,7 @@ export function useAccountMcpActions(
       await refresh();
       if (!flow.observing) return undefined;
       if (flow.cancelled) return await rollBack();
-      // A poll that throws is held as a result too, so it waits for a reopen
-      // like any other ending before its error is reported.
       let thrown: { readonly error: unknown } | undefined;
-      // The reopens the latest poll already covers: one made before it began
-      // is waited out by that poll's own deadline.
       let covered = flow.reopens;
       const poll = async (): Promise<
         | Awaited<ReturnType<typeof window.mcpServers.awaitAccountConnection>>
@@ -666,17 +524,12 @@ export function useAccountMcpActions(
         try {
           return await window.mcpServers.awaitAccountConnection(connection.id);
         } catch (error) {
-          // Recorded here, and rethrown below unless a reopen takes over.
           reportClientAppError(error);
           thrown = { error };
           return undefined;
         }
       };
       let settled = connection.status === 'PENDING' ? await poll() : connection;
-      // A page reopened (or being reopened) while this poll ran gets its own
-      // wait: whatever the first page's poll ended with (its deadline, a
-      // refusal it recorded before the reopen replaced it, or a failed read)
-      // never ends or cleans up the reopened one.
       while (
         flow.observing &&
         !flow.cancelled &&
@@ -754,8 +607,6 @@ export function useAccountMcpActions(
         known === 'oauth-client-required'
           ? ACCOUNT_MCP_CLIENT_CREDENTIALS_REQUIRED
           : details.serverCode;
-      // The account can't sign in to this server; it never asks for an
-      // OAuth app, and says when adding it to this device signs in instead.
       const message =
         known === 'connect-refused' &&
         serverCode === ACCOUNT_MCP_SIGN_IN_UNAVAILABLE
@@ -769,8 +620,6 @@ export function useAccountMcpActions(
               ? new AccountMcpConnectionError(known, header).message
               : 'Could not connect. Try again.';
       if (known) options.onFailure?.(message);
-      // A failed added account goes with its sign-in, unless the app signed
-      // in to another account meanwhile: the connection isn't that one's.
       if (flow.discard && !flow.cancelled && known !== 'account-changed')
         await release(flow);
       if (!flow.cancelled)
@@ -786,14 +635,11 @@ export function useAccountMcpActions(
       );
       return known;
     } finally {
-      // Every early return above that ends a cancelled flow lands here.
       report(
         flow.cancelled
           ? { kind: 'cancelled' }
           : { kind: 'failed', message: null },
       );
-      // Keep Retry behind the actual disconnect, including when polling
-      // settles independently while cancellation is still in flight.
       await flow.releasePromise;
       for (const registered of keys)
         if (flows.current.get(registered) === flow)
@@ -815,7 +661,6 @@ export function useAccountMcpActions(
     if (!flow.id) return false;
     const reported = flow.discardReports;
     await release(flow);
-    // A release shared with an earlier attempt reports nothing new.
     return flow.discardReports > reported;
   };
   const stopObserving = (): void => {
@@ -847,8 +692,6 @@ export function useAccountMcpActions(
     const flow = Array.from(flows.current.values()).find((candidate): boolean =>
       flowOfConnection(candidate, connection),
     );
-    // A flow that is ending (cancelled, or taking down its row) would undo
-    // what a new start writes, so only a live wait is reopened.
     if (
       !flow?.serverKey ||
       !flow.observing ||
@@ -856,10 +699,7 @@ export function useAccountMcpActions(
       flow.releasePromise !== undefined
     )
       return REOPEN_ENDED;
-    // Its own start hasn't answered yet, and opens the page when it does.
     if (flow.id === undefined || flow.reopening) return null;
-    // Recorded before the start is sent, so a poll timing out meanwhile
-    // waits for this reopen instead of cleaning up its fresh sign-in.
     let failure: string | null = null;
     const owned = flow;
     const request: StartAccountMcpConnectionRequest = {

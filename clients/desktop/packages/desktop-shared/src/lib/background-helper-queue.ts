@@ -3,9 +3,6 @@ import type {
   HelperQueue,
 } from '@canopy/core-runtime/node/agent/helpers';
 
-// A short macrotask gap prevents a queue of completed helpers from turning
-// into a continuous child-process spawn train. It is deliberately unrelated
-// to foreground agent state: helpers keep progressing while agents run.
 export const DEFAULT_BACKGROUND_HELPER_INITIAL_DELAY_MS = 1_000;
 export const DEFAULT_BACKGROUND_HELPER_INTER_TASK_DELAY_MS = 500;
 
@@ -30,18 +27,15 @@ interface PendingBackgroundHelperTask {
   reject: (error: Error) => void;
 }
 
-/**
- * Runs background LLM helpers one at a time. Pending work is priority
- * ordered, while an already-running helper is allowed to finish. Pending
- * entries whose `signal` aborts before they start are dropped immediately so
- * cleanup callers never wait behind unrelated queued tasks. Foreground
- * agents do not gate this queue and are never enqueued into it. Each host
- * process owns one instance.
- */
+export interface BackgroundHelperQueueCapacity {
+  readonly slots: () => number;
+  readonly lanes: Readonly<Partial<Record<BackgroundHelperPriority, string>>>;
+}
+
 export class BackgroundHelperQueue implements HelperQueue {
   private nextSequence = 0;
   private drainScheduled = false;
-  private taskRunning = false;
+  private readonly running = new Set<PendingBackgroundHelperTask>();
   private shuttingDown = false;
   private drainTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly pending: PendingBackgroundHelperTask[] = [];
@@ -53,6 +47,10 @@ export class BackgroundHelperQueue implements HelperQueue {
     private delays: { initialMs: number; interTaskMs: number } = {
       initialMs: DEFAULT_BACKGROUND_HELPER_INITIAL_DELAY_MS,
       interTaskMs: DEFAULT_BACKGROUND_HELPER_INTER_TASK_DELAY_MS,
+    },
+    private readonly capacity: BackgroundHelperQueueCapacity = {
+      slots: (): number => 1,
+      lanes: {},
     },
   ) {}
 
@@ -72,11 +70,7 @@ export class BackgroundHelperQueue implements HelperQueue {
         if (index === -1) return;
         this.pending.splice(index, 1);
         entry.cleanup();
-        if (
-          this.pending.length === 0 &&
-          !this.taskRunning &&
-          this.drainTimer !== null
-        ) {
+        if (this.pending.length === 0 && this.drainTimer !== null) {
           clearTimeout(this.drainTimer);
           this.drainTimer = null;
           this.drainScheduled = false;
@@ -115,11 +109,6 @@ export class BackgroundHelperQueue implements HelperQueue {
     return promise;
   }
 
-  /**
-   * Permanently stops the queue during teardown. Already-running work is
-   * left for the provider/session cleanup sweep, while queued work is
-   * rejected so callers do not retain promises that never settle.
-   */
   shutdown(): void {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
@@ -134,7 +123,6 @@ export class BackgroundHelperQueue implements HelperQueue {
     }
   }
 
-  /** Test support: clears all state and switches to zero delays. */
   resetForTests(): void {
     if (this.drainTimer !== null) clearTimeout(this.drainTimer);
     for (const entry of this.pending.splice(0, this.pending.length)) {
@@ -142,15 +130,15 @@ export class BackgroundHelperQueue implements HelperQueue {
     }
     this.nextSequence = 0;
     this.drainScheduled = false;
-    this.taskRunning = false;
+    this.running.clear();
     this.shuttingDown = false;
     this.drainTimer = null;
-    // Test callers need deterministic promise flushing, not wall-clock waits.
     this.delays = { initialMs: 0, interTaskMs: 0 };
   }
 
   private scheduleDrain(delayMs = 0): void {
-    if (this.shuttingDown || this.drainScheduled || this.taskRunning) return;
+    if (this.shuttingDown || this.drainScheduled || !this.hasRunnableTask())
+      return;
     this.drainScheduled = true;
     const start = (): void => {
       this.drainScheduled = false;
@@ -165,30 +153,49 @@ export class BackgroundHelperQueue implements HelperQueue {
     }
   }
 
-  private async drain(): Promise<void> {
-    if (this.shuttingDown || this.taskRunning) return;
+  private mayRun(entry: PendingBackgroundHelperTask): boolean {
+    const lane = this.capacity.lanes[entry.priority];
+    if (lane === undefined) return true;
+    for (const { priority } of this.running)
+      if (this.capacity.lanes[priority] === lane) return false;
+    return true;
+  }
+
+  private hasRunnableTask(): boolean {
+    return (
+      this.running.size < this.capacity.slots() &&
+      this.pending.some((entry) => this.mayRun(entry))
+    );
+  }
+
+  private takeRunnableTask(): PendingBackgroundHelperTask | undefined {
+    if (this.running.size >= this.capacity.slots()) return undefined;
     this.pending.sort(
       (left, right) =>
         left.priority - right.priority || left.sequence - right.sequence,
     );
-    let entry: PendingBackgroundHelperTask | undefined;
-    while ((entry = this.pending.shift()) !== undefined) {
+    for (;;) {
+      const index = this.pending.findIndex((entry) => this.mayRun(entry));
+      if (index === -1) return undefined;
+      const [entry] = this.pending.splice(index, 1);
+      if (entry === undefined) return undefined;
       entry.cleanup();
-      if (entry.signal?.aborted) {
-        entry.reject(abortedHelperError(entry.signal));
-        continue;
-      }
-      break;
+      if (!entry.signal?.aborted) return entry;
+      entry.reject(abortedHelperError(entry.signal));
     }
+  }
+
+  private async drain(): Promise<void> {
+    if (this.shuttingDown) return;
+    const entry = this.takeRunnableTask();
     if (!entry) return;
-    this.taskRunning = true;
+    this.running.add(entry);
+    this.scheduleDrain(this.delays.interTaskMs);
     try {
       await entry.run();
     } finally {
-      this.taskRunning = false;
-      if (!this.shuttingDown && this.pending.length > 0) {
-        this.scheduleDrain(this.delays.interTaskMs);
-      }
+      this.running.delete(entry);
+      this.scheduleDrain(this.delays.interTaskMs);
     }
   }
 }

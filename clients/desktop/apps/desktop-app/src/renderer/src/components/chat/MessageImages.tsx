@@ -9,22 +9,14 @@ import { getFilenameFromPath } from '@/lib/file-type';
 import type { SentAttachment } from '@/hooks/useSentAttachments';
 import { isCloudAttachmentPath } from '@/cloud-chats/cloud-chat-attachments';
 import { useWorkspaceIsReadOnly } from '@/lib/workspace-access';
-import { useGitHubStore } from '@/stores/githubStore';
+import { chatFailurePlace } from '@/stores/actionFailureStore';
+import { raiseCardFailure } from './agent-artifact-navigation';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isLegacyWorkflowArchiveScopeId } from '@canopy/protocol/chat-targets';
 import { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/desktop-shared/types';
 import { captureWorkflowOwnerSelection } from '@/components/pipeline/pipelineAssistantScope';
 import { ChatMarkdownFileTargetContext } from './chat-markdown-file-target';
 
-/**
- * Everything sent with a user message, inside its bubble, in the shared
- * media row the web also mounts: images and videos as the pictures
- * themselves (a video as its first frame with a play mark), other files as
- * tiles with their type and name. Clicking an image or a video opens the
- * message's pictures and videos in the in-app viewer, at that one; clicking
- * a file opens it in the system's default app. A cloud chat's attachments
- * are the shared message media's instead (CAN-6775).
- */
 export function MessageImages({
   attachments,
   alone = false,
@@ -32,12 +24,10 @@ export function MessageImages({
   messageId,
 }: {
   readonly attachments: readonly SentAttachment[];
-  /** The message has no text under the row. */
   readonly alone?: boolean;
   readonly chatId?: string;
   readonly messageId?: string;
 }): JSX.Element | null {
-  const addToast = useGitHubStore((state) => state.addToast);
   const chatTarget = useContext(ChatMarkdownFileTargetContext);
   const isPairedScope =
     chatTarget !== null && isPairedComputerId(chatTarget.projectId);
@@ -46,9 +36,9 @@ export function MessageImages({
     chatTarget.projectId === PIPELINE_EDITOR_PROJECT_ID &&
     isLegacyWorkflowArchiveScopeId(chatTarget.worktreeId);
   const open = useCallback(
-    (absolutePath: string): void => {
+    async (absolutePath: string): Promise<void> => {
       if (isPairedScope) return;
-      void (async (): Promise<void> => {
+      await (async (): Promise<void> => {
         if (!workflowArchive || !chatTarget) {
           await window.api.openExternalFile({ absolutePath });
           return;
@@ -63,7 +53,6 @@ export function MessageImages({
         if (!selection.isCurrent()) return;
         if (result.status !== 'ready')
           throw new Error('Attachment unavailable');
-        // Download inert bytes. The archive viewer never executes a document.
         const url = URL.createObjectURL(
           new Blob([Uint8Array.from(result.bytes)], {
             type: 'application/octet-stream',
@@ -74,25 +63,21 @@ export function MessageImages({
         link.download = result.filename;
         link.click();
         URL.revokeObjectURL(url);
-      })().catch(() => {
-        addToast(
-          `Couldn't open ${getFilenameFromPath(absolutePath)}.`,
-          'error',
-          undefined,
-          { forceInApp: true },
-        );
+      })().catch((error: unknown) => {
+        const origin =
+          chatTarget && chatId
+            ? chatFailurePlace({ ...chatTarget, chatId })
+            : undefined;
+        raiseCardFailure(origin, {
+          source: 'chat-attachment-open',
+          message: `Couldn't open ${getFilenameFromPath(absolutePath)}.`,
+          caught: error,
+          retry: () => open(absolutePath),
+        });
       });
     },
-    [addToast, chatId, chatTarget, isPairedScope, messageId, workflowArchive],
+    [chatId, chatTarget, isPairedScope, messageId, workflowArchive],
   );
-  // The message's images and videos, in attach order: the viewer's set. A
-  // cloud chat's attachment has no file on this computer to show. A video is
-  // read through the chat's own worktree, which need not be the selected one
-  // (a chat in a pulled-out panel).
-  // A read-only transcript's videos cannot be read for the viewer: a
-  // retained chat's review scope has no file roots, so there the viewer holds
-  // the images. A retained chat's files are this computer's own, so its
-  // videos open in their default app, as they did before the viewer.
   const readOnly = useWorkspaceIsReadOnly();
   const {
     open: openViewer,
@@ -125,7 +110,6 @@ export function MessageImages({
     },
     [media, openViewer],
   );
-  // The tile's ramka trigger: its place in the viewer's set and its id.
   const lightboxFor = (absolutePath: string): ReturnType<typeof tileLightbox> =>
     tileLightbox(
       absolutePath,
@@ -138,10 +122,11 @@ export function MessageImages({
         {attachments.map((attachment) => {
           const { absolutePath } = attachment;
           const name = getFilenameFromPath(absolutePath);
-          // A cloud chat's attachment has no file on this computer to open.
           const cloud = isCloudAttachmentPath(absolutePath);
           const onOpen =
-            isPairedScope || cloud ? undefined : (): void => open(absolutePath);
+            isPairedScope || cloud
+              ? undefined
+              : (): void => void open(absolutePath);
           return attachment.kind === 'file' ? (
             <MessageFileTile
               key={absolutePath}

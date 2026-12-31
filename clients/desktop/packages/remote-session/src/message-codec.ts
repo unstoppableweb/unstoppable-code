@@ -10,17 +10,6 @@ import {
   V8SerializationError,
 } from './v8-serializer';
 
-/**
- * Encodes session messages for the encrypted channel, wire-identical to the
- * desktop's `message-codec.ts`: V8 serialization, raw deflate for messages of
- * at least 8 KiB when it is smaller, and fragments of at most 65,470 bytes
- * that, sealed and framed, fill one relay frame.
- *
- * Fragment: `[flags u8][bytes]`. Bit 0 marks the final fragment; bit 1 marks
- * a deflated message (set on every fragment of that message). Every fragment
- * but the last is full. Compression uses `CompressionStream('deflate-raw')`,
- * so compressed bytes differ from Node's level-1 output but inflate alike.
- */
 export const FRAGMENT_FLAG_FINAL = 0x01;
 export const FRAGMENT_FLAG_COMPRESSED = 0x02;
 const KNOWN_FLAGS = FRAGMENT_FLAG_FINAL | FRAGMENT_FLAG_COMPRESSED;
@@ -43,14 +32,9 @@ export class MessageCodecError extends Error {
 }
 
 export interface MessageCodecOptions {
-  /** Largest serialized (uncompressed) message; both sides check the same. */
   maxMessageBytes?: number;
 }
 
-/**
- * Serializes synchronously, so the value is captured when the caller sends
- * it; compression and fragmentation happen later in `fragmentMessage`.
- */
 export function serializeMessage(
   value: unknown,
   options: MessageCodecOptions = {},
@@ -92,7 +76,6 @@ async function readAll(
   return concatBytes(chunks);
 }
 
-/** Raw deflate, or null when it would not be smaller than the input. */
 async function deflateRaw(input: Bytes): Promise<Bytes | null> {
   const stream = new CompressionStream('deflate-raw');
   const writer = stream.writable.getWriter();
@@ -105,10 +88,6 @@ async function deflateRaw(input: Bytes): Promise<Bytes | null> {
   return output;
 }
 
-/**
- * Inflates raw deflate, stopping as soon as the output passes `limit`, so a
- * compression bomb never allocates more than the limit.
- */
 export async function inflateRawBounded(
   input: Bytes,
   limit: number,
@@ -136,7 +115,6 @@ export async function inflateRawBounded(
   return output;
 }
 
-/** Compresses (when worthwhile) and splits one serialized message. */
 export async function fragmentMessage(serialized: Bytes): Promise<Bytes[]> {
   let payload = serialized;
   let compressed = false;
@@ -162,7 +140,6 @@ export async function fragmentMessage(serialized: Bytes): Promise<Bytes[]> {
   return fragments;
 }
 
-/** `serializeMessage` then `fragmentMessage`. */
 export async function encodeMessage(
   value: unknown,
   options: MessageCodecOptions = {},
@@ -170,11 +147,6 @@ export async function encodeMessage(
   return fragmentMessage(serializeMessage(value, options));
 }
 
-/**
- * Reassembles fragments from one ordered session into whole messages. Calls
- * must not overlap (a session feeds it from one serialized chain). Size is
- * enforced as fragments accumulate and again while inflating.
- */
 export class MessageAssembler {
   private parts: Uint8Array[] = [];
   private size = 0;
@@ -186,7 +158,6 @@ export class MessageAssembler {
     this.maxMessageBytes = options.maxMessageBytes ?? MAX_MESSAGE_BYTES;
   }
 
-  /** Returns the decoded message once its final fragment arrives. */
   async push(
     fragment: Uint8Array,
   ): Promise<{ complete: true; value: unknown } | null> {
@@ -218,8 +189,6 @@ export class MessageAssembler {
     }
     const body = fragment.subarray(1);
     const final = (flags & FRAGMENT_FLAG_FINAL) !== 0;
-    // Senders split only at full fragments, so every fragment but the last
-    // is full: this bounds how many one message can arrive in.
     if (!final && body.byteLength !== MAX_FRAGMENT_BYTES) {
       throw new MessageCodecError(
         'malformed_fragment',

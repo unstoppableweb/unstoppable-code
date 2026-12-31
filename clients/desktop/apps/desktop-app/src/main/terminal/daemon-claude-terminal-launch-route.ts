@@ -32,19 +32,6 @@ import {
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { canonicalDaemonRoutedChatScope } from '../lib/cowork-migration-map';
 
-/*
- * CAN-9905: `claude-terminal:launch` under the daemon
- * agent host route on macOS, Linux and Windows. Under `daemon`, core-daemon
- * owns `chat_storage_v2` and authoritatively executes the launch chat-tab
- * read/seed/starting-state commit (`core.terminal.claude.launch`) and final
- * spawn/failure settlement (`core.terminal.claude.launch.settle`) with zero
- * in-process fallback to `ChatStateService`.
- *
- * Both send the scope core-daemon serves: a standalone chat goes as its cowork
- * workspace's `home` entry, where the daemon also saves the terminal's session
- * approval rules, so a relaunch reads them back.
- */
-
 const LAUNCH_OPERATION = 'core.terminal.claude.launch';
 const SETTLE_OPERATION = 'core.terminal.claude.launch.settle';
 
@@ -62,7 +49,6 @@ export interface ClaudeTerminalLaunchRouteOptions {
   >;
 }
 
-/** Whether `claude-terminal:launch` routes its chat-tab transaction to core-daemon. */
 export function resolveClaudeTerminalLaunchRoute(
   options: Pick<ClaudeTerminalLaunchRouteOptions, 'route' | 'platform'> = {},
 ): () => AgentHostRoute {
@@ -72,7 +58,6 @@ export function resolveClaudeTerminalLaunchRoute(
   );
 }
 
-/** Refuses a launch whose session deny rules the portable seed cannot carry. */
 export class ClaudeTerminalLaunchSeedRulesError extends Error {
   public constructor(message: string) {
     super(message);
@@ -80,13 +65,6 @@ export class ClaudeTerminalLaunchSeedRulesError extends Error {
   }
 }
 
-/**
- * Projects session approval rules into the portable launch DTO. A deny rule is
- * never dropped, because dropping it would let the terminal run what the user
- * denied: a deny rule without a portable form, or more deny rules than the
- * cap, refuses the launch. Allow rules past the cap are dropped (they only
- * ask again), after every deny rule.
- */
 export function toPortableLaunchSessionRules(
   rules: readonly ApprovalRule[],
 ): CoreApprovalStoredRule[] {
@@ -121,7 +99,6 @@ export function toPortableLaunchSessionRules(
   );
 }
 
-/** Projects a renderer fallback tab snapshot into the strict portable seed DTO. */
 export function toClaudeTerminalLaunchSeedTab(
   snapshot: PersistedChatTab,
 ): CoreTerminalClaudeLaunchSeedTab {
@@ -205,14 +182,12 @@ export function toClaudeTerminalLaunchSeedTab(
   };
 }
 
-/** Projects portable daemon session approval rules back to Electron host rules. */
 export function fromPortableLaunchSessionRules(
   rules: readonly CoreApprovalStoredRule[],
 ): ApprovalRule[] {
   return rules.map((rule) => fromPortableApprovalRule(rule));
 }
 
-/** Sends `core.terminal.claude.launch` under the daemon route; null in process. */
 export async function prepareClaudeTerminalLaunchOnDaemon(
   params: CoreTerminalClaudeLaunchParams,
   options: ClaudeTerminalLaunchRouteOptions = {},
@@ -251,7 +226,6 @@ export async function prepareClaudeTerminalLaunchOnDaemon(
   }
 }
 
-/** Sends `core.terminal.claude.launch.settle` under the daemon route; null in process. */
 export async function settleClaudeTerminalLaunchOnDaemon(
   params: CoreTerminalClaudeLaunchSettleParams,
   options: ClaudeTerminalLaunchRouteOptions = {},

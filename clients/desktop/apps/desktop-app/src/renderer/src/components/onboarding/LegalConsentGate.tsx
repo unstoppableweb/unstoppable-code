@@ -21,17 +21,7 @@ import {
 import { useConsentDataChoices } from './useConsentDataChoices';
 
 export interface LegalConsentGateProps {
-  /**
-   * Called once the user has accepted and the acceptance has been persisted.
-   * The host (`App.tsx`) unmounts the gate and lets startup proceed.
-   */
   onAccepted: () => void;
-  /**
-   * The preferences `App.tsx` already loaded at startup. Seeds the "What you
-   * share" switches from the stored choices as they are (never from the
-   * policy snapshot, which is all off until consent), so a fresh profile
-   * starts pre-checked and a recovered one keeps its journaled opt-outs.
-   */
   preferences: Pick<PreferencesData, 'usageData' | 'telemetrySharing'> | null;
 }
 
@@ -45,13 +35,6 @@ interface LegalDocumentLinkProps {
   children: ReactNode;
 }
 
-/**
- * An inline link on the gate: a legal document name in the consent sentence,
- * or the source repository. Document names sit outside the checkbox's label
- * (`ChoiceField`), so clicking one never toggles acceptance (CAN-2621).
- * It opens the Cloud-hosted page once the base URL resolves; until then, or
- * in a local build with no base URL configured, it is inert text.
- */
 function LegalDocumentLink({
   url,
   testId,
@@ -71,7 +54,6 @@ function LegalDocumentLink({
   );
 }
 
-/** A short line led by its glyph. */
 function ConsentFact({
   icon,
   testId,
@@ -92,14 +74,6 @@ function ConsentFact({
   );
 }
 
-/**
- * Blocking first-run legal gate (CAN-934). Presented before the app shell on
- * every first run, independent of the guest-mode / cloud-sign-in feature flags,
- * so every user accepts the Terms of Service and Privacy Policy before using the
- * app. Acceptance is persisted to `PreferencesData.legalConsentAcceptedAt` +
- * `legalConsentTosVersion`; until it is recorded the shell stays gated. All
- * product names come from the brand runtime per the branding rules.
- */
 export function LegalConsentGate({
   onAccepted,
   preferences,
@@ -110,7 +84,6 @@ export function LegalConsentGate({
   const dataChoices = useConsentDataChoices(preferences);
   const { sharingAvailable } = dataChoices;
   const { termsUrl, privacyUrl } = useCanopyLegalUrls();
-  // Brands without a public client repository make no open-source claim.
   const sourceUrl = brand.web.marketing?.sourceRepository?.url ?? null;
 
   const handleContinue = async (): Promise<void> => {
@@ -131,19 +104,15 @@ export function LegalConsentGate({
   };
 
   return (
-    // The window's whole content in place of the shell, not a layer over it.
     <Surface
       variant="startup-pane"
       extent="viewport"
       className="flex w-full flex-col items-center justify-center overflow-hidden"
       data-testid="legal-consent-gate"
     >
-      {/* Keep the window draggable behind the centered content. */}
       {!usesNativeWindowFrame(localPlatform()) && (
         <div className="electron-drag h-10 shrink-0 w-full" />
       )}
-      {/* `my-auto`, not `items-center`: auto margins collapse when the window
-          is shorter than the content, so the top stays scrollable. */}
       <div className="flex flex-1 w-full justify-center overflow-y-auto px-6 pb-10">
         <div className="my-auto w-full max-w-md flex flex-col items-center gap-8">
           <div className="flex flex-col items-center gap-4 text-center">
@@ -153,8 +122,6 @@ export function LegalConsentGate({
             </Heading>
           </div>
 
-          {/* Shrink-wrapped so the rows share one icon column while the
-              block itself centers under the heading. */}
           <div className="flex w-fit flex-col gap-3">
             {sourceUrl && (
               <ConsentFact
@@ -204,10 +171,6 @@ export function LegalConsentGate({
             testId="legal-consent-error"
           />
 
-          {/* One sentence: the agreement phrase is the checkbox's label
-              (clicking it toggles), and the document names continue it
-              outside that label, so clicking one never accepts them
-              (CAN-2621). */}
           <Surface
             variant="base"
             corner="16"

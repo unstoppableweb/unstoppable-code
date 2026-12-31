@@ -54,7 +54,6 @@ export interface ArchiveResolutionOfferInspection {
   blocking: readonly DestructiveRecoveryRecord[];
 }
 
-/** Qualifies original resource admission only while its effects remain unperformed. */
 export async function admitResolution(
   receipt: ArchiveRecoveryReceipt,
 ): Promise<void> {
@@ -74,7 +73,6 @@ async function admitResolutionInspection(
     record.worktreeId !== worktreeId ||
     record.createdAt !== receipt.createdAt ||
     record.operation !== 'worktree-archive' ||
-    // An ownerless `active` journal is a crash (CAN-7014, q-26 2a).
     (record.state !== 'recovery-required' && record.state !== 'active') ||
     !isDestructiveRecoveryOwnerless(record)
   )
@@ -227,7 +225,6 @@ async function admitResolutionInspection(
     throw new Error('Retained Git evidence changed or became unavailable.');
 }
 
-/** Writers defer exact payload admission to prepare; selected-entry checks keep contents mode. */
 export async function readArchiveResolutionPreparation(
   operation: ArchiveJournalOperation,
   action: ArchiveRecoveryPreparation['action'],
@@ -237,7 +234,6 @@ export async function readArchiveResolutionPreparation(
   return readResolutionPreparation(operation, action, mode, readReceipts);
 }
 
-/** Passive offers use metadata; selected-entry rechecks verify exact contents. */
 export async function admitArchiveResolutionOffer(
   operation: ArchiveJournalOperation,
   action: ArchiveRecoveryPreparation['action'],
@@ -325,7 +321,6 @@ async function readResolutionPreparation(
             ? 'unpublished'
             : 'none',
   };
-  // Reuse preparation's namespace snapshot; settlement rechecks before effects.
   await admitResolutionInspection(
     {
       ...preparation,

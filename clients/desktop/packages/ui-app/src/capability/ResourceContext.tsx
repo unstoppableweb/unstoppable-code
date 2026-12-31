@@ -20,10 +20,6 @@ import {
 interface ResourceContextValue {
   context: WorkspaceContext | undefined;
   personalOrganizationId: string | null;
-  /**
-   * `false` while the host has not yet learned whether context policy
-   * applies. An undefined `context` then means "loading", not "disabled".
-   */
   ready: boolean;
 }
 
@@ -33,7 +29,6 @@ const ResourceContext = createContext<ResourceContextValue>({
   ready: true,
 });
 
-/** Hosts replace this projection from their current authoritative account. */
 export function ResourceContextProvider({
   children,
   context,
@@ -43,7 +38,6 @@ export function ResourceContextProvider({
   children: ReactNode;
   context: WorkspaceContext | undefined;
   personalOrganizationId: string | null | undefined;
-  /** Pass `false` while organization scoping is on but not yet hydrated. */
   ready?: boolean;
 }): JSX.Element {
   const kind = context?.kind;

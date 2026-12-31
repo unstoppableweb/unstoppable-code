@@ -12,11 +12,6 @@ function placeholder(value: string): string {
   return `Preview screenshot, ${bytes} bytes, not stored`;
 }
 
-/**
- * Replace each image entry with a text placeholder in the provider's own
- * text-item shape: Codex reads only `inputText` items, Claude, Cursor and
- * OpenCode `text`.
- */
 function removeImages(
   value: unknown,
   textType: 'text' | 'inputText' = 'text',
@@ -94,15 +89,12 @@ function projectClaude(
     message === value
       ? { ...value, content }
       : { ...value, message: { ...message, content } };
-  // Claude repeats a tool's result, images included, in a structured copy
-  // beside the message: `tool_use_result` live, `toolUseResult` in its log.
   for (const key of CLAUDE_STRUCTURED_RESULT_KEYS) {
     if (key in projected) projected[key] = removeImages(projected[key]);
   }
   return projected;
 }
 
-/** Per-turn identity state. Create once before provider events are admitted. */
 export interface PreviewVisualTracker {
   claudeToolIds: Set<string>;
 }
@@ -111,13 +103,11 @@ export function createPreviewVisualTracker(): PreviewVisualTracker {
   return { claudeToolIds: new Set<string>() };
 }
 
-/** Remove screenshots at the first shared event seam, before any delivery. */
 export function projectPreviewVisualResult(
   event: unknown,
   tracker: PreviewVisualTracker,
 ): unknown {
   if (!record(event)) return event;
-  // The Codex app-server client delivers each notification in an envelope.
   if (event.type === 'codex' && record(event.event)) {
     const inner = projectPreviewVisualResult(event.event, tracker);
     return inner === event.event ? event : { ...event, event: inner };
@@ -153,9 +143,6 @@ export function projectPreviewVisualResult(
       },
     };
   }
-  // The Cursor session attaches this host-authored list after the ACP
-  // invocation hook has verified providerIdentifier and toolName; the
-  // OpenCode session after its native pre-tool gate authorized the call.
   if (
     event.type === 'canopy_assistant_patch' &&
     (event.provider === 'cursor' || event.provider === 'opencode') &&

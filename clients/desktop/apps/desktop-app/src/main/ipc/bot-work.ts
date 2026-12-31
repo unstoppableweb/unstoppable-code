@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { IpcMainInvokeEvent } from 'electron';
 import { z } from 'zod';
-import type {
-  BotWorkApplyResponse,
-  BotWorkListResponse,
-  BotWorkPanelOpenRequest,
+import {
+  BOT_WORK_PANEL_ENTRY_POINTS,
+  type BotWorkApplyResponse,
+  type BotWorkListResponse,
+  type BotWorkPanelOpenRequest,
 } from '@canopy/desktop-shared/lib/bot-work';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { CanopyOperationError } from '@canopy/core-runtime';
@@ -23,25 +24,9 @@ import {
   recordBotWorkPanelView,
 } from '../bots/work-telemetry';
 
-/*
- * A Bot's Work panel on this computer: `bots:work:list` reads the Bot's work
- * record and `bots:work:apply` sends the person's Pause, Resume, Mark as
- * done, Stop or Delete. Both are thin projections over `core.bots.work.*`
- * on core-daemon, the record's only writer. Main sets who made the change
- * (the person); nothing here reads or writes the file. `bots:work:open-panel`
- * is window navigation only: a Bot chat's Open shows the panel in the main
- * window, where it lives.
- */
-
 export interface BotWorkHandlerDependencies {
-  /** True only for the live main frame of this computer's own app window. */
   readonly isTrustedSender: (event: IpcMainInvokeEvent) => boolean;
-  /** The Bots gate and the Bot work switch. */
   readonly isEnabled: () => boolean;
-  /**
-   * Shows the panel in the main window: Open on a chat's tracking line or
-   * the check-in card, from the Bot page or the main window.
-   */
   readonly showPanel: (request: BotWorkPanelOpenRequest) => void;
 }
 
@@ -67,7 +52,8 @@ const ApplySchema = z.strictObject({
 const OpenPanelSchema = z.strictObject({
   botId: BotIdSchema,
   itemId: BotWorkItemIdSchema.nullable(),
-  entryPoint: z.enum(['header', 'chat_line', 'check_in_card']),
+  entryPoint: z.enum(BOT_WORK_PANEL_ENTRY_POINTS),
+  inPlace: z.boolean(),
 });
 
 const REFUSALS = new Set([
@@ -120,7 +106,12 @@ export function createBotWorkHandlers(
           botId: parsed.data.botId,
           status: 'all',
         });
-        return { kind: 'ok', items: result.items, checkIns: result.checkIns };
+        if (!dependencies.isEnabled()) return { kind: 'unavailable' };
+        return {
+          kind: 'ok',
+          items: result.items,
+          checkIns: result.checkIns,
+        };
       } catch {
         return { kind: 'unavailable' };
       }
@@ -159,10 +150,9 @@ export function createBotWorkHandlers(
       const parsed = OpenPanelSchema.safeParse(request);
       if (!parsed.success) throw new Error('Invalid Work panel request.');
       if (!dependencies.isEnabled()) return;
-      recordBotWorkPanelView(parsed.data.botId, parsed.data.entryPoint);
-      // The header opens the panel beside itself.
-      if (parsed.data.entryPoint !== 'header')
-        dependencies.showPanel(parsed.data);
+      const { inPlace, ...shown } = parsed.data;
+      recordBotWorkPanelView(shown.botId, shown.entryPoint);
+      if (!inPlace) dependencies.showPanel(shown);
     },
   };
 }

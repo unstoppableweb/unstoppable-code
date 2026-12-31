@@ -85,7 +85,6 @@ export interface SortableWorkspacesSidebarProps extends Omit<
 
 const SORTABLE_SIDEBAR_COLLISION_DETECTION = closestCenter;
 
-/** The worktree list's drag frame, read by each row's drop line. */
 const WorktreeDropIndicatorContext =
   createContext<SidebarDragFrameStore | null>(null);
 
@@ -122,11 +121,6 @@ function sortableStyle(
   };
 }
 
-/**
- * Rows hold still while one is dragged, as on the desktop rail: the drop
- * line previews the landing edge instead of the list reflowing. A reflowing
- * list moved the row under the pointer, which is what the line marks.
- */
 const staticListSortingStrategy: SortingStrategy = () => null;
 
 function isWorkspaceLabelDragActivator(target: EventTarget | null): boolean {
@@ -153,16 +147,10 @@ function SortableWorkspaceSection({
     transition,
     isDragging,
   } = useSortable({ id: context.workspace.localId });
-  // The header's name button doubles as a drag activator, as on desktop: a
-  // press that travels past the sensor's distance threshold reorders the
-  // workspace, while a plain click still toggles the section. dnd-kit only
-  // listens on the handle, so the wrapper forwards the label's pointer-down.
   const clickGuard = usePostDragClickGuard(isDragging);
   const forwardLabelPointerDown = (
     event: ReactPointerEvent<HTMLDivElement>,
   ): void => {
-    // Touch stays with the long-press sensor, as on worktree rows, so a
-    // scroll that starts on a name never begins a reorder.
     if (event.pointerType === 'touch') return;
     if (!isWorkspaceLabelDragActivator(event.target)) return;
     listeners?.onPointerDown?.(event);
@@ -252,7 +240,6 @@ function SortableWorktreeRow({
   );
 }
 
-/** Only this line re-renders as a drag moves over its row. */
 function WorktreeDropLine({
   worktreeLocalId,
 }: {
@@ -273,7 +260,6 @@ function WorktreeDropLine({
   );
 }
 
-/** The dragged row's floating copy; subscribes to the dragged id alone. */
 function WorktreeDragPreview({
   frames,
   renderDragPreview,
@@ -308,11 +294,6 @@ function WorkspaceDragHandle({
       presentation="workspace-drag-handle"
       appearance={{ mark: 'icon' }}
       data-workspace-drag-activator="icon"
-      // No click swallowing here: a pointer click that never became a drag
-      // must bubble to the header's row-background handler, which is what
-      // makes the hover-revealed chevron toggle collapse (desktop's rule).
-      // A post-drag click is already suppressed by the sortable header's
-      // click-capture, and keyboard activation is filtered by the header.
       {...sortable?.attributes}
       {...sortable?.listeners}
     >
@@ -331,9 +312,6 @@ function WorktreeDragHandle({
   const sortable = useContext(WorktreeSortableStateContext);
   return (
     <ControlButton
-      // "Move", not "Reorder": desktop names only its workspace handles
-      // "Reorder …", and its automation finds a workspace's handle by that
-      // prefix inside the workspace root — where these rows also live.
       aria-label={`Move ${sidebarRowLabel(context.workspace, context.worktree)}`}
       aria-roledescription="sortable"
       presentation="workspace-drag-handle"
@@ -361,11 +339,7 @@ function WorktreeSortableContext({
   readonly children: ReactNode;
 }): JSX.Element {
   const sensors = useSidebarDragSensors(true);
-  // The drag's frame lives outside React state, so a frame re-renders the
-  // drop line and the preview, not this list.
   const [frames] = useState(createSidebarDragFrameStore);
-  // Only rows whose own capabilities allow reordering are registered, so a
-  // non-reorderable row in a mixed list is neither draggable nor a drop target.
   const itemIds = [...context.sortableWorktreeIds];
   const itemIdSet = new Set(itemIds);
   const containerOf = context.containerByWorktreeId;
@@ -426,8 +400,6 @@ function WorktreeSortableContext({
       onDragEnd={handleDragEnd}
       onDragCancel={(): void => frames.reset()}
     >
-      {/* Portaled like the workspace preview, so the copy escapes the rail's
-          hard-clipped rows wrapper; the in-flow row only dims. */}
       {typeof document === 'undefined' || !context.renderDragPreview
         ? null
         : createPortal(
@@ -448,7 +420,6 @@ function WorktreeSortableContext({
   );
 }
 
-/** The dragged project's floating header; subscribes to the dragged id alone. */
 function WorkspaceDragPreview({
   frames,
   state,
@@ -491,8 +462,6 @@ function WorkspaceDragPreview({
         }
         pinnedToTop={isWorkspacePinned?.(activeWorkspace.localId) === true}
         textScale="sidebar"
-        // A fifth copy of the header while dragging; suffix its fixed
-        // ids so the bare ones still resolve to the in-flow header.
         testIdSuffix="-drag-overlay"
         collapsed={activeWorkspace.collapsed === true}
         canToggleCollapse={false}
@@ -530,14 +499,7 @@ function EnabledSortableWorkspacesSidebar({
   ) => void;
 }): JSX.Element | null {
   const sensors = useSidebarDragSensors(true);
-  // A drag's frame (the dragged project, the line under the pointer) lives
-  // outside React state: a frame re-renders the line and the preview, never
-  // this list and every section in it.
   const [frames] = useState(createSidebarDragFrameStore);
-  // Mounting this wrapper IS a host's opt-in to reordering, so without a
-  // per-row resolver the flat capability is raised to match (unchanged
-  // behavior). A host that supplies `capabilitiesFor` is the authority on
-  // which rows reorder, and raising the fallback there would widen its answer.
   const hasRowResolver = sectionsProps.capabilitiesFor !== undefined;
   const fallbackCapabilities = hasRowResolver
     ? sectionsProps.capabilities
@@ -562,9 +524,6 @@ function EnabledSortableWorkspacesSidebar({
     .visible.filter(
       (workspace) =>
         resolveCapabilities(workspace.localId).workspaceReordering === true &&
-        // Same per-row split on the transient axis: a row whose host cannot
-        // accept commands right now must be neither draggable nor a drop
-        // target, without withdrawing reorder from the rest of a mixed list.
         sectionsProps.isWorkspaceCommandDisabled?.(workspace.localId) !== true,
     )
     .map((workspace) => workspace.localId);
@@ -614,10 +573,6 @@ function EnabledSortableWorkspacesSidebar({
       onDragCancel={(): void => frames.reset()}
       onDragEnd={handleDragEnd}
     >
-      {/* dnd-kit renders the overlay where it is declared; portal it to the
-          document so it escapes the rail's hard-clipped rows wrapper, as the
-          desktop section's preview does. A server render has no document to
-          portal into, and never has a drag to preview. */}
       {typeof document === 'undefined'
         ? null
         : createPortal(
@@ -702,8 +657,6 @@ export function SortableWorkspacesSidebar(
     void onReorderWorkspace;
     void onReorderWorktree;
     void renderWorkspaceDragHandleContent;
-    // No DnD wrapper is mounted, so no row can be sortable regardless of what
-    // its own client reports — the narrowing rides along the resolver too.
     const rowCapabilities = props.capabilitiesFor;
     return (
       <WorkspacesSidebarSections

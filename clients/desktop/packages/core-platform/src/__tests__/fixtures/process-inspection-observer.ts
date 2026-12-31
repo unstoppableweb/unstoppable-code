@@ -4,7 +4,6 @@ import { createProcessInspector } from '../../supervision/inspect';
 import { windowsProcessObserver } from '../../supervision/windows-process';
 import { NODE_SUPERVISION } from '../../supervision/shared';
 
-// The IPC channel is the independent lifeline; no inspector result creates it.
 process.on('disconnect', () => process.exit(0));
 const watchdog = setTimeout(() => process.exit(2), 180_000);
 process.on('message', async (message: unknown): Promise<void> => {

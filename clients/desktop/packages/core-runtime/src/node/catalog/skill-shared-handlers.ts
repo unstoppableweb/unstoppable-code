@@ -34,9 +34,6 @@ import {
   type SharedPluginCloudPort,
 } from './plugin-shared-handlers';
 
-// CAN-9911 S2: main's shared-skill requests (`skills/canopy-server-client`)
-// through the CAN-6997 request port and the shared-plugin sender.
-
 const ENTITY_TAG = /^[!-~](?:[ -~]*[!-~])?$/;
 
 export function createCoreCatalogSkillSharedModule(port: {
@@ -57,8 +54,6 @@ export function createCoreCatalogSkillSharedModule(port: {
     metadata: context.metadata,
     retryable: read,
   });
-  // Main's create and update send this client's package version and never
-  // step down: only the read negotiates.
   const packageHeaders = {
     [PIPELINE_PACKAGE_VERSION_HEADER]: String(PIPELINE_PACKAGE_CLIENT_VERSION),
   };
@@ -77,7 +72,6 @@ export function createCoreCatalogSkillSharedModule(port: {
           params: CatalogSkillSharedListParams,
           context: CanopyHandlerContext,
         ): Promise<CatalogSkillSharedListResult> => {
-          // Main's query order: limit, cursor, q, createdBy, then the lane.
           const search = new URLSearchParams();
           if (params.limit !== undefined)
             search.set('limit', String(params.limit));
@@ -113,7 +107,6 @@ export function createCoreCatalogSkillSharedModule(port: {
           { skillId }: { skillId: string },
           context: CanopyHandlerContext,
         ) => {
-          // Steps down once, as main's `withPackageVersionNegotiation` does.
           const read = (
             version: number,
           ): Promise<
@@ -171,8 +164,6 @@ export function createCoreCatalogSkillSharedModule(port: {
             ...call(context, false),
             result: DISCARD_BODY,
           }),
-        // CAN-10540: main's `deleteSharedSkill`; main has already checked the
-        // share's resource context and clears its own links after the answer.
         'core.catalog.skill.shared.delete': (
           { skillId }: { skillId: string },
           context: CanopyHandlerContext,
@@ -184,9 +175,6 @@ export function createCoreCatalogSkillSharedModule(port: {
             ...call(context, false),
             result: DISCARD_BODY,
           }),
-        // CAN-10540: main's `createSharedSkill` and `updateSharedSkill`
-        // sends. Main has checked the share and its bytes and links its local
-        // skill after the answer; the body is built as main builds it.
         'core.catalog.skill.shared.create': (
           params: CatalogSkillSharedCreateParams,
           context: CanopyHandlerContext,

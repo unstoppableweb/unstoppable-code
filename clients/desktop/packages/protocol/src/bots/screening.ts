@@ -1,13 +1,3 @@
-/**
- * Content screening for a shared Bot (CAN-9524). The server runs it before
- * it stores or publishes a Bot, and the desktop share dialog runs the same
- * function to preview the result, so both sides agree on what is blocked.
- *
- * A secret blocks the share. An absolute path that only exists on one
- * machine, or an email address, is a warning only. Findings name the part,
- * the line and the kind (and, for a secret, the rule), never the matched
- * text. Pure: no I/O, network or logging.
- */
 import {
   findSharedTextCredentialRule,
   sharedContainerDefinitionTextContainsMachinePath,
@@ -16,13 +6,10 @@ import {
 import { sharedSkillSecretRuleLabel } from '../skills/secret-scan';
 import type { SharedBotDocument } from './share';
 
-/** The error code a host returns when a shared Bot holds a secret. */
 export const SHARED_BOT_SECRET_DETECTED_CODE = 'bot_secret_detected';
 
-/** Most findings of each list a screening returns. */
 export const SHARED_BOT_SCREENING_MAX_FINDINGS = 100;
 
-/** The text of a routine a finding points to. */
 export type SharedBotRoutineField =
   | 'id'
   | 'name'
@@ -33,10 +20,6 @@ export type SharedBotRoutineField =
   | 'workflow'
   | 'inputs';
 
-/**
- * Where in the Bot a finding is. A routine is named by its 1-based position,
- * never by its id: the id is screened too, so a finding must not echo it.
- */
 export type SharedBotScreenedPart =
   | 'name'
   | 'description'
@@ -49,26 +32,16 @@ export type BotContentFindingKind = 'secret' | 'local-path' | 'email';
 
 export interface BotContentFinding {
   part: SharedBotScreenedPart;
-  /** 1-based line within the part's text. */
   line: number;
   kind: BotContentFindingKind;
-  /** For a secret, which check it tripped. */
   rule?: SharedTextCredentialRule;
 }
 
 export interface SharedBotScreeningResult {
-  /** Secrets: the share is refused while any remain. */
   blocked: BotContentFinding[];
-  /**
-   * Local paths and email addresses. Main still shares them; the Share
-   * dialog lists them with the secrets as problems and offers Share only once
-   * none remain (CAN-10029).
-   */
   warnings: BotContentFinding[];
 }
 
-// Starts only at the beginning of a run of address characters, so a long
-// run is not rescanned from every position; dots delimit the domain labels.
 const EMAIL_PATTERN =
   /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/;
 
@@ -77,7 +50,6 @@ interface ScreenedText {
   text: string;
 }
 
-/** Every string a value holds, depth first, one per line of the result. */
 function stringLeaves(value: unknown): string[] {
   if (typeof value === 'string') return [value];
   if (Array.isArray(value)) return value.flatMap(stringLeaves);
@@ -93,15 +65,6 @@ function glyphText(glyph: SharedBotDocument['glyph']): string {
   return '';
 }
 
-/**
- * Every free text a validated Bot keeps. The fields left out are fixed by
- * the validator to a Bot id (`bot_` plus a ULID), enum, color, cron
- * expression or a slice of the prompt (a reference's `displayText`); the
- * CAN-9524 screening golden lists them and fails on any other string. A
- * routine id only has a loose id pattern, which an access key also fits, so
- * it is screened. A workflow routine's text is screened whole, and its
- * input names one per line; its source and hash are fixed in shape.
- */
 function screenedTexts(doc: SharedBotDocument): ScreenedText[] {
   const texts: ScreenedText[] = [
     { part: 'name', text: doc.name },
@@ -142,7 +105,6 @@ function screenedTexts(doc: SharedBotDocument): ScreenedText[] {
   return texts;
 }
 
-/** Findings collected up to {@link SHARED_BOT_SCREENING_MAX_FINDINGS}. */
 class FindingList {
   readonly items: BotContentFinding[] = [];
   get full(): boolean {
@@ -153,11 +115,6 @@ class FindingList {
   }
 }
 
-/**
- * The secret findings of one text, one per line that trips a check. A
- * secret only the whole text trips (one spread over lines) is reported on
- * the first line where the text up to it trips the check.
- */
 function addSecretFindings(
   into: FindingList,
   part: SharedBotScreenedPart,
@@ -186,7 +143,6 @@ function addSecretFindings(
   into.add({ part, line: low, kind: 'secret', rule: whole });
 }
 
-/** The warning kinds one line trips: a local path, an email address. */
 function lineWarningKinds(line: string): BotContentFindingKind[] {
   return [
     ...(sharedContainerDefinitionTextContainsMachinePath(line)
@@ -196,11 +152,6 @@ function lineWarningKinds(line: string): BotContentFindingKind[] {
   ];
 }
 
-/**
- * Every kind one line trips on its own, uncapped: the screener's per-line
- * checks. A secret only a run of lines trips is not seen here; callers check
- * the whole text with `findSharedTextCredentialRule` too (CAN-10030).
- */
 export function screenSharedBotLine(
   line: string,
 ): readonly BotContentFindingKind[] {
@@ -225,12 +176,6 @@ function addWarningFindings(
   }
 }
 
-/**
- * Screens every free text a Bot keeps (see `screenedTexts`). Pass a
- * validated document. Each list holds at most
- * {@link SHARED_BOT_SCREENING_MAX_FINDINGS} findings, capped while they are
- * collected.
- */
 export function screenSharedBotContent(
   doc: SharedBotDocument,
 ): SharedBotScreeningResult {
@@ -273,10 +218,6 @@ function partPhrase(part: SharedBotScreenedPart): string {
   }
 }
 
-/**
- * Why sharing a Bot stopped. It names where and which kind of secret, never
- * the value, and never claims the Bot is otherwise free of secrets.
- */
 export function sharedBotSecretMessage(finding: BotContentFinding): string {
   const what =
     finding.rule === undefined

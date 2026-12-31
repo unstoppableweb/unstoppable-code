@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
   parsePipelinePackageInstallRow,
+  pipelinePackageInstallStorePath,
   readCapabilityPackageInstalls,
   pipelinePackageInstallOwnerKey,
   wireInstalledAt,
@@ -16,34 +17,16 @@ import type {
 import { syncDirectory } from '../lib/atomic-file';
 import { writeStoreFileDurably } from '../lib/durable-store-write';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-// Read-only desktop projection. Ledger mutations go through core-daemon.
+import { isRecord } from '../lib/type-guards';
 
-// A committed edit immediately retires its previous package, even when
-// the YAML did not change. Keep retiring rows out of resolution in memory
-// and in a durable pending-detach marker under electron-main's package cache
-// directory so a desktop restart during a daemon outage cannot reactivate a
-// retired pin, and startup reconcile finishes removing it. A later reinstall
-// with a new row remains visible and cannot be detached.
 const retiring = new Map<
   string,
   Set<Promise<CapabilityPackageInstallRecordV1 | null>>
 >();
 const pendingDetachQueues = new Map<string, Promise<void>>();
 const retirementBindingQueues = new Map<string, Promise<void>>();
-/**
- * Moves whenever a retirement starts or settles (CAN-9910). A ledger read
- * that saw it move may hold a row whose retirement began and ended between
- * its two snapshots, so it reads again.
- */
 let retirementGeneration = 0;
-/** Reads that keep seeing retirements move fail closed after this many. */
 const MAX_RETIREMENT_READ_ATTEMPTS = 8;
-/**
- * CAN-9910: how long a pre-commit retirement binding keeps its row out of
- * package resolution on its own, far beyond any write's delivery deadline.
- * Once the write commits, its durable pending-detach marker holds the row; a
- * binding left by a write refused after its owner effect stops blocking then.
- */
 const RETIREMENT_BINDING_BLOCK_MS = 60 * 60 * 1000;
 
 export interface PendingPipelineDetach {
@@ -51,16 +34,13 @@ export interface PendingPipelineDetach {
   readonly record: CapabilityPackageInstallRecordV1;
 }
 
-/** Operation whose keyed write retires a workflow's package install (CAN-9910). */
 export type PipelinePackageRetirementOp = 'upsert' | 'delete';
 
-/** Full replay identity for a keyed edit or delete retirement (CAN-9910). */
 export interface PipelinePackageRetirementReplay {
   readonly op: PipelinePackageRetirementOp;
   readonly ownerKey: string;
 }
 
-/** Pre-commit ledger row bound to a keyed edit or delete replay (CAN-9910). */
 export type BoundPipelineRetirement =
   | {
       readonly found: true;
@@ -234,11 +214,6 @@ async function readPendingDetachEntriesFile(
   return entries;
 }
 
-/**
- * Durably records that `record` for `localPipelineId` has been retired by an
- * edit or delete and awaits daemon removal under `idempotencyKey`. Returns the
- * key to use (reusing an existing key if the exact same row was already recorded).
- */
 export async function recordPendingPipelineDetach(
   dataRoot: string,
   localPipelineId: string,
@@ -271,7 +246,6 @@ export async function recordPendingPipelineDetach(
   });
 }
 
-/** Removes a confirmed pending-detach marker for `record` once daemon removal settled. */
 export async function clearPendingPipelineDetach(
   dataRoot: string,
   localPipelineId: string,
@@ -302,7 +276,6 @@ export async function clearPendingPipelineDetach(
   });
 }
 
-/** Lists every durable pending-detach entry under `dataRoot` for startup reconcile. */
 export async function listPendingPipelineDetaches(
   dataRoot: string,
 ): Promise<PendingPipelineDetach[]> {
@@ -331,11 +304,6 @@ export async function listPendingPipelineDetaches(
   return results;
 }
 
-/**
- * Durably binds the ledger row observed before commit to a keyed edit or
- * delete replay under its full `(op, ownerKey)` identity, so same-key retries
- * retire only that row and never a pin a reinstall wrote meanwhile (CAN-9910).
- */
 export async function recordBoundPipelineRetirement(
   dataRoot: string,
   localPipelineId: string,
@@ -381,12 +349,6 @@ export async function recordBoundPipelineRetirement(
   });
 }
 
-/**
- * The rows fresh pre-commit retirement bindings name (CAN-9910): from the
- * owner effect before an edit or delete commits, package resolution leaves
- * them out, so a run never selects a pin that write retires. An unreadable
- * binding fails the read closed.
- */
 async function listBoundRetirementRows(
   dataRoot: string,
 ): Promise<CapabilityPackageInstallRecordV1[]> {
@@ -426,10 +388,6 @@ async function listBoundRetirementRows(
   return rows;
 }
 
-/**
- * Reads the current package install row for `localPipelineId` and durably
- * binds it to `replay` before the edit or delete commits (CAN-9910).
- */
 export async function bindPipelinePackageRetirementInStore(
   dataRoot: string,
   localPipelineId: string,
@@ -447,11 +405,6 @@ export async function bindPipelinePackageRetirementInStore(
   );
 }
 
-/**
- * Reads the pre-commit package retirement binding for `(op, ownerKey, localPipelineId)`.
- * Returns `{ found: false }` when missing or mismatched so retries fail closed
- * instead of reading the live ledger (CAN-9910).
- */
 export async function readBoundPipelineRetirement(
   dataRoot: string,
   localPipelineId: string,
@@ -495,11 +448,6 @@ export async function readBoundPipelineRetirement(
   });
 }
 
-/**
- * Whether a pre-commit binding exists for `replay` (CAN-9910). A binding found
- * before a same-key resend is sent belongs to an earlier attempt, which may
- * have committed and still owe its retirement.
- */
 export async function hasBoundPipelineRetirement(
   dataRoot: string,
   replay: PipelinePackageRetirementReplay,
@@ -510,7 +458,6 @@ export async function hasBoundPipelineRetirement(
   );
 }
 
-/** Removes the pre-commit binding once a keyed write has definitively settled. */
 export async function clearBoundPipelineRetirement(
   dataRoot: string,
   replay: PipelinePackageRetirementReplay,
@@ -527,19 +474,9 @@ export async function clearBoundPipelineRetirement(
   });
 }
 
-/** Clears in-memory retiring markers (test helper to simulate desktop restart). */
-export function resetRetiringPipelineDetachesForTests(): void {
-  retiring.clear();
-}
-
 export function observePipelineDetach(
   root: string,
   localPipelineId: string,
-  /**
-   * CAN-9910: the row an earlier attempt of the same write observed, or the
-   * pending read of it. It is registered before it settles, so readers that
-   * resolve packages meanwhile wait for it, and fail closed if it fails.
-   */
   known?:
     | CapabilityPackageInstallRecordV1
     | null
@@ -578,11 +515,6 @@ export function observePipelineDetach(
 export async function listPipelinePackageInstalls(
   dataRoot: string,
 ): Promise<PipelinePackageInstallRecordV1[]> {
-  // Check the retirements (in memory and on disk) both before and after
-  // reading the ledger. A marker is cleared only after the daemon removed its
-  // row, so one taken before the read covers a marker cleared mid-read; one
-  // taken after covers a retirement that started mid-read, while its row is
-  // still in the ledger.
   const snapshot = async (): Promise<
     (record: CapabilityPackageInstallRecordV1) => Promise<boolean>
   > => {
@@ -615,9 +547,6 @@ export async function listPipelinePackageInstalls(
       return false;
     };
   };
-  // A retirement that starts and settles between the two snapshots leaves
-  // neither holding it while the ledger read kept its row: read again until
-  // no retirement moved across the whole read (CAN-9910).
   let read:
     | {
         retiredBefore: (
@@ -676,6 +605,47 @@ export async function listPipelinePackageInstalls(
   return pipelineRecords;
 }
 
+export async function pipelinePackageInstallState(
+  dataRoot: string,
+  localPipelineId: string,
+): Promise<'installed' | 'not_installed' | 'unknown'> {
+  let raw: string;
+  try {
+    raw = await readFile(pipelinePackageInstallStorePath(dataRoot), 'utf8');
+  } catch (error) {
+    return isRecord(error) && error.code === 'ENOENT'
+      ? 'not_installed'
+      : 'unknown';
+  }
+  let ledger: unknown;
+  try {
+    ledger = JSON.parse(raw);
+  } catch {
+    return 'unknown';
+  }
+  if (
+    !isRecord(ledger) ||
+    !(
+      ledger.version === 1 ||
+      (ledger.version === 2 && ledger.writer === 'core-daemon')
+    ) ||
+    !Array.isArray(ledger.records)
+  )
+    return 'unknown';
+  let installed = false;
+  for (const row of ledger.records) {
+    const record = parsePipelinePackageInstallRow(row);
+    if (!record) return 'unknown';
+    if (
+      record.owner.kind === 'pipeline' &&
+      record.owner.localPipelineId === localPipelineId &&
+      record.distributionMode !== 'definition_only'
+    )
+      installed = true;
+  }
+  return installed ? 'installed' : 'not_installed';
+}
+
 export async function listCapabilityPackageInstalls(
   dataRoot: string,
 ): Promise<CapabilityPackageInstallRecordV1[]> {
@@ -715,7 +685,6 @@ export async function findPipelinePackageInstall(
   );
 }
 
-/** A pipeline-owned install row in the ledger's owner shape. */
 export function pipelineInstallAsCapabilityRecord(
   record: PipelinePackageInstallRecordV1,
 ): CapabilityPackageInstallRecordV1 {

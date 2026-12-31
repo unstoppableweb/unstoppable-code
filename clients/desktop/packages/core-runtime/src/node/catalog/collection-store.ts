@@ -31,23 +31,6 @@ import {
   type ShareRemoteMetadata,
 } from '@canopy/protocol/sharing';
 
-// ---------------------------------------------------------------------------
-// The local Collection store (CAN-9911 T02): `<data>/collections/index.json`,
-// `<data>/collections/collection-<id>.json`, the damaged or newer index copies
-// set aside beside it, and the one-time conversion of legacy
-// `<data>/bundles`, which it reads and never writes.
-//
-// The core daemon is this store's one writer. Every read, repair, migration,
-// guarded save, delete, author link change and rollback runs on one queue,
-// so no two of them interleave. Callers hold every authorization decision
-// (resource context, hosted share reads, install receipts) and pass the
-// revision they read; the store checks it under the queue before it writes,
-// so a decision made on an older snapshot never lands on a newer one.
-// Nothing here reads a credential, a network resource or a path outside the
-// two folders above.
-// ---------------------------------------------------------------------------
-
-/** File envelope for `collections/index.json`. */
 export interface CollectionStoreIndexFile {
   version: 2;
   entrySchema?: 2;
@@ -56,7 +39,6 @@ export interface CollectionStoreIndexFile {
   collections: CatalogCollectionStoreIndexEntry[];
 }
 
-/** File envelope for `collections/collection-<id>.json`. */
 export interface CollectionStoreConfigFile {
   version: 2;
   collection: CatalogCollectionStoreConfig;
@@ -73,7 +55,6 @@ interface LegacyBundle {
   updatedAt: string;
 }
 
-/** The host's folder flush (`@canopy/core-platform`), which this package does not import. */
 export interface CollectionStoreDiskPlatform {
   flushDirectory(directory: string): Promise<unknown>;
 }
@@ -81,14 +62,11 @@ export interface CollectionStoreDiskPlatform {
 export interface CollectionStoreOptions {
   dataRoot: string;
   platform: CollectionStoreDiskPlatform;
-  /** Keep a pending receipt's publication witness intact until settlement. */
   assertMutable?: (id: string, reservation?: string) => Promise<void>;
-  /** Warnings for repairs that are retried on the next read. */
   warn?: (message: string) => void;
   now?: () => Date;
 }
 
-/** A refusal the store reports by code; the message is the one main always showed. */
 export class CollectionStoreRefusal extends Error {
   constructor(
     readonly code:
@@ -114,7 +92,6 @@ export type CollectionStoreConfigRead =
       message: string;
     };
 
-/** How a write expects the stored config to look under the queue. */
 export type CollectionStoreExpectation =
   | { kind: 'absent' }
   | { kind: 'revision'; revision: string };
@@ -139,7 +116,6 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Windows refuses a rename while another process briefly holds the file. */
 const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const RENAME_ATTEMPTS = 5;
 
@@ -150,7 +126,6 @@ async function renameWithRetry(
 ): Promise<void> {
   for (let attempt = 1; ; attempt += 1) {
     try {
-      // A cancelled call never starts another attempt after a retry wait.
       beforeAttempt?.();
       await rename(from, to);
       return;
@@ -171,8 +146,6 @@ function toIndexEntry(
   collection: CatalogCollectionStoreConfig,
   includeCreatedAt = false,
 ): CatalogCollectionStoreIndexEntry {
-  // Only mutations persist this optional field. Existing index repairs and
-  // migrations triggered by reads are not installation-date backfills.
   const createdAt = includeCreatedAt
     ? normalizeInstalledAt(collection.createdAt)
     : undefined;
@@ -208,7 +181,6 @@ function toIndexEntry(
   };
 }
 
-/** A re-projected row keeps the date the index already stores for it (CAN-5239). */
 function withStoredCreatedAt(
   row: CatalogCollectionStoreIndexEntry,
   stored: CatalogCollectionStoreIndexEntry,
@@ -218,10 +190,6 @@ function withStoredCreatedAt(
     : { ...row, createdAt: stored.createdAt };
 }
 
-// Stored files are unvalidated. The web rejects the whole Collections list for
-// one row that fails isCollectionRow
-// (apps/web/src/lib/desktop-inventory/inventory-result-parsers.ts), its only
-// row check, so this mirrors every clause of it.
 function isValidRevision(revision: unknown): boolean {
   return (
     revision === undefined ||
@@ -244,8 +212,6 @@ function isListableRow(row: CatalogCollectionStoreIndexEntry): boolean {
   );
 }
 
-/** Keeps each member that reads; one malformed member never drops its siblings. */
-/** The one method of a member schema this file uses. */
 interface MemberSchema<T> {
   safeParse(value: unknown): { success: true; data: T } | { success: false };
 }
@@ -275,7 +241,6 @@ function fromLegacyBundle(bundle: LegacyBundle): CatalogCollectionStoreConfig {
   };
 }
 
-/** What a config read throws for bytes it can't parse or validate. */
 function isConfigParseFailure(error: unknown, id: string): boolean {
   return (
     error instanceof SyntaxError ||
@@ -299,7 +264,6 @@ const COMPLETE_SCHEMA = {
   authorLinkSchema: 1 as const,
 };
 
-/** A legacy id the store cannot name (an overlong one fails lstat) is skipped. */
 function isStoreId(id: string): boolean {
   return CatalogCollectionStoreIdSchema.safeParse(id).success;
 }
@@ -309,10 +273,6 @@ function assertSafeId(id: string): void {
     throw new CollectionStoreRefusal('invalid', `Invalid Collection id: ${id}`);
 }
 
-/**
- * Validate a prepared config exactly as main's save always did before it
- * wrote one. A caller can name only a store id, never a path.
- */
 export function assertPreparedCollection(
   collection: CatalogCollectionStoreConfig,
 ): void {
@@ -363,17 +323,13 @@ export function assertPreparedCollection(
         'Invalid MCP server reference in Collection',
       );
   }
-  // `remote` and `sharedSource` round-trip as the store returned them: a save
-  // carries a stored link over unchanged, as main's store always did.
 }
 
-/** Per-operation effects the caller reports to its own subscribers. */
 interface StoreCall {
   inventoryChanged: boolean;
 }
 
 export interface CollectionStore {
-  /** The listed index: read, repaired, migrated or rebuilt as needed. */
   readIndex(
     view: 'listed' | 'all',
     signal?: AbortSignal,
@@ -387,7 +343,6 @@ export interface CollectionStore {
     signal?: AbortSignal,
   ): Promise<{ read: CollectionStoreConfigRead; inventoryChanged: boolean }>;
   readBytesState(id: string): Promise<CatalogCollectionStoreBytesState>;
-  /** Write one prepared config and its index row, checking `expected` first. */
   write(
     collection: CatalogCollectionStoreConfig,
     expected: CollectionStoreExpectation,
@@ -423,13 +378,11 @@ export interface CollectionStore {
     signal?: AbortSignal,
   ): Promise<{
     outcome: CatalogCollectionStoreCorruptDeleteOutcome;
-    /** The install source the corrupt bytes still name, for the caller's subscriptions. */
     sharedSource: NonNullable<
       CatalogCollectionStoreConfig['sharedSource']
     > | null;
     inventoryChanged: boolean;
   }>;
-  /** Remove an aborted install's own write, only while it is still that write. */
   rollback(
     id: string,
     acceptedRevisions: readonly string[],
@@ -449,17 +402,11 @@ export function createCollectionStore(
     options.warn ?? ((message: string): void => process.emitWarning(message));
   const now = options.now ?? ((): Date => new Date());
 
-  // Lazily, once per daemon run: set once a reconcile's result is on disk.
   let indexReconciled = false;
-  // Set while a rebuilt index still lacks configs an I/O error left unread.
   let rebuildIncomplete = false;
   let tail: Promise<unknown> = Promise.resolve();
-  // The running call's cancellation (the queue runs one call at a time). A
-  // cancelled or lease-ended call stops before its next rename or unlink;
-  // the writes that restore files after a failed write are never cancelled.
   let activeSignal: AbortSignal | undefined;
 
-  /** One queue for every read, repair and write: nothing here interleaves. */
   function queued<T>(
     work: (call: StoreCall) => Promise<T>,
     signal?: AbortSignal,
@@ -477,12 +424,10 @@ export function createCollectionStore(
     return result;
   }
 
-  /** Stops a cancelled call before an irreversible change. */
   function assertWanted(): void {
     activeSignal?.throwIfAborted();
   }
 
-  /** A synced temporary file renamed over the target, then the folder flushed. */
   async function writeDurably(
     path: string,
     text: string,
@@ -529,7 +474,6 @@ export function createCollectionStore(
       JSON.stringify(payload, null, 2),
       cancellable,
     );
-    // The index is what the portal (and the cloud inventory sync) projects.
     call.inventoryChanged = true;
   }
 
@@ -550,7 +494,6 @@ export function createCollectionStore(
       configPath(collection.id),
       JSON.stringify(payload, null, 2),
       true,
-      // Restores run only once a config was actually replaced.
       onWriteStarted,
     );
     return payload;
@@ -561,7 +504,6 @@ export function createCollectionStore(
     | { status: 'missing' }
     | { status: 'damaged' | 'newer' };
 
-  /** Absence, damage and a newer version stay distinct; a read error throws. */
   async function readIndexFile(): Promise<IndexRead> {
     let raw: string;
     try {
@@ -601,7 +543,6 @@ export function createCollectionStore(
       const remote = parseShareRemoteMetadata(rawRemote);
       const row = CatalogCollectionStoreIndexEntrySchema.safeParse({
         ...rest,
-        // An invalid optional date is dropped; the row itself is kept.
         ...(typeof rawCreatedAt === 'string'
           ? { createdAt: rawCreatedAt }
           : {}),
@@ -611,8 +552,6 @@ export function createCollectionStore(
           : {}),
         ...(sharedSource ? { sharedSource } : {}),
       });
-      // A row that is not a listing row (hand edited or damaged) is left
-      // out; the reconcile re-lists its config when that config is readable.
       if (row.success) collections.push(row.data);
     }
     return {
@@ -631,14 +570,6 @@ export function createCollectionStore(
     };
   }
 
-  /**
-   * Every legacy bundle to convert (CAN-10233): the ids the legacy index
-   * lists, in its order, then every other bundle file by name. The legacy
-   * writer saved a bundle before listing it, so the index alone can miss
-   * one; a damaged index lists nothing. Null when there is neither a legacy
-   * index nor a bundle file. An I/O failure throws, so no index is published
-   * that ends the conversion.
-   */
   async function listLegacyBundleIds(): Promise<string[] | null> {
     const listed = await readLegacyBundleIndexIds();
     let entries: Dirent[] = [];
@@ -647,7 +578,6 @@ export function createCollectionStore(
     } catch (error) {
       if (errnoOf(error) !== 'ENOENT') throw error;
     }
-    // Files only: a directory by a bundle's name would fail every conversion.
     const files = entries
       .filter((entry) => entry.isFile())
       .map((entry) => entry.name)
@@ -660,7 +590,6 @@ export function createCollectionStore(
     return [...new Set([...(listed ?? []), ...files])];
   }
 
-  /** Null when there is no legacy index; a damaged one lists nothing. */
   async function readLegacyBundleIndexIds(): Promise<string[] | null> {
     let raw: string;
     try {
@@ -686,7 +615,6 @@ export function createCollectionStore(
     );
   }
 
-  /** Any entry at a config's path, readable or not, is the record to keep. */
   async function configExists(id: string): Promise<boolean> {
     try {
       await lstat(configPath(id));
@@ -728,13 +656,10 @@ export function createCollectionStore(
       });
       if (!isListableRow(toIndexEntry(collection)))
         throw new Error(`Bundle config for ${id} has no listable row`);
-      // Only a conversion the store can read back is written.
       if (!CatalogCollectionStoreConfigSchema.safeParse(collection).success)
         throw new Error(`Bundle config for ${id} does not convert`);
       return collection;
     } catch (error) {
-      // An I/O failure retries the conversion on the next read; content that
-      // cannot convert is skipped for good, and the file stays on disk.
       if (isErrno(error) && errnoOf(error) !== 'ENOENT') throw error;
       warn(
         `Skipping malformed legacy bundle config ${id}: ${messageOf(error)}`,
@@ -747,14 +672,9 @@ export function createCollectionStore(
     call: StoreCall,
   ): Promise<CollectionStoreIndexFile> {
     const ids = await listLegacyBundleIds();
-    // Nothing legacy on disk (fresh installs) leaves the store as it was. A
-    // legacy index with nothing to convert still publishes an empty index,
-    // which also ends the plugin catalog's legacy-index fallback.
     if (!ids) return { version: 2, collections: [] };
     const collections: CatalogCollectionStoreConfig[] = [];
     for (const id of ids) {
-      // A Collection config is newer than its bundle: never replace it. The
-      // reconcile after a conversion lists it from disk.
       if (isStoreId(id) && (await configExists(id))) continue;
       const collection = await readLegacyBundleConfig(id);
       if (collection) {
@@ -782,9 +702,7 @@ export function createCollectionStore(
           const file = await readConfigUnqueued(call, entry.id, false);
           if (file)
             return withStoredCreatedAt(toIndexEntry(file.collection), entry);
-        } catch {
-          // Keep the stored entry; the config stays readable through its own path.
-        }
+        } catch {}
         complete = false;
         return {
           ...entry,
@@ -810,12 +728,6 @@ export function createCollectionStore(
     };
   }
 
-  /**
-   * Bring the index in line with the configs, the authoritative records: drop
-   * rows whose config is gone, re-project rows an interrupted edit left stale
-   * and list configs an interrupted save never indexed. Unreadable configs keep
-   * their row and stay on disk unlisted otherwise.
-   */
   async function reconcileIndexWithConfigs(
     call: StoreCall,
     index: CollectionStoreIndexFile,
@@ -843,9 +755,7 @@ export function createCollectionStore(
       try {
         const file = await readConfigUnqueued(call, id, false);
         if (file?.collection.id !== id) return null;
-        // The row drops a falsy revision, so check the stored one too.
         if (!isValidRevision(file.collection.revision)) return null;
-        // CAN-5239: a rebuilt row stays undated; a backfill is a follow-up.
         const row = toIndexEntry(file.collection);
         return isListableRow(row)
           ? { createdAt: String(file.collection.createdAt), row }
@@ -860,8 +770,6 @@ export function createCollectionStore(
         [...unindexed].map(async (id) => [id, await project(id)] as const),
       ),
     );
-    // Listing reads fail until a reconcile reads every config, so callers such
-    // as inventory sync keep their last good list.
     if (mustWrite || !retry) rebuildIncomplete = retry;
     let changed = mustWrite;
     const collections: CatalogCollectionStoreIndexEntry[] = [];
@@ -897,15 +805,11 @@ export function createCollectionStore(
       await writeIndexFile(call, collections, complete);
       indexReconciled = !retry;
     } catch (error) {
-      // A set-aside index must be replaced before it is reported as recovered;
-      // otherwise the next read retries the reconcile.
       if (mustWrite) throw error;
       warn(
         `Could not save the reconciled collections/index.json: ${messageOf(error)}`,
       );
     }
-    // A rebuild that could not read every config is written, so the damaged
-    // index is copied aside once, but it is not reported as recovered.
     if (mustWrite && retry)
       throw new Error(
         'Some Collection configs could not be read; the next read finishes rebuilding collections/index.json.',
@@ -917,7 +821,6 @@ export function createCollectionStore(
     };
   }
 
-  /** Keep a damaged or newer index as evidence; nothing is written if the copy fails. */
   async function setIndexAside(status: 'damaged' | 'newer'): Promise<void> {
     await copyFile(
       indexPath,
@@ -990,15 +893,12 @@ export function createCollectionStore(
       const remote = parseShareRemoteMetadata(rawRemote);
       const collection = CatalogCollectionStoreConfigSchema.safeParse({
         ...stored,
-        // An unknown creation date (missing, null, not a string) stays absent.
         ...(typeof createdAt === 'string' ? { createdAt } : {}),
         revision:
           stored.revision ?? createHash('sha256').update(raw).digest('hex'),
         mcpServers: Array.isArray(stored.mcpServers) ? stored.mcpServers : [],
         ...(remote ? { remote } : {}),
       });
-      // Bytes that are not a Collection config read as invalid, never as a
-      // half-typed one.
       if (!collection.success)
         throw new Error(`Invalid Collection config for ${id}`);
       return { version: 2, collection: collection.data };
@@ -1014,7 +914,6 @@ export function createCollectionStore(
 
   function classifyRead(id: string, error: unknown): CollectionStoreConfigRead {
     if (error instanceof CollectionStoreRefusal) throw error;
-    // An I/O message names the host path, so only its code crosses the wire.
     if (isErrno(error))
       return {
         status: 'failed',
@@ -1022,8 +921,6 @@ export function createCollectionStore(
         errno: errnoOf(error),
         message: `Could not read Collection ${id} (${errnoOf(error) ?? 'unknown'}).`,
       };
-    // A parser's own message can quote the stored bytes, so it stays here;
-    // the error class still crosses for callers that branch on it.
     if (isConfigParseFailure(error, id))
       return error instanceof SyntaxError
         ? {
@@ -1065,8 +962,6 @@ export function createCollectionStore(
       if (!file) return { status: 'missing' };
       revision = file.collection.revision;
     } catch (error) {
-      // Only a failure to parse or validate the bytes makes them corrupt; a
-      // read error, or anything else, never unlocks the hash delete.
       if (isErrno(error))
         return errnoOf(error) === 'ENOENT'
           ? { status: 'missing' }
@@ -1081,10 +976,6 @@ export function createCollectionStore(
         };
   }
 
-  /**
-   * The install source a stored config names, read from its bytes alone, so
-   * a config that no longer reads as a whole still ends its subscription.
-   */
   async function storedSharedSource(
     id: string,
   ): Promise<NonNullable<CatalogCollectionStoreConfig['sharedSource']> | null> {
@@ -1107,10 +998,7 @@ export function createCollectionStore(
     id: string,
   ): Promise<NonNullable<CatalogCollectionStoreConfig['sharedSource']> | null> {
     assertSafeId(id);
-    // Read before the file goes: it is the only record of the install source.
-    // An unreadable file never blocks the delete.
     const sharedSource = await storedSharedSource(id);
-    // An unreadable index refuses the delete before the config goes.
     const index = await readIndexUnqueued(call);
     assertWanted();
     try {
@@ -1118,7 +1006,6 @@ export function createCollectionStore(
     } catch (error) {
       if (errnoOf(error) !== 'ENOENT') throw error;
     }
-    // The config is gone: the index follows it even if the call is cancelled.
     await writeIndexFile(
       call,
       index.collections.filter((entry) => entry.id !== id),
@@ -1139,7 +1026,6 @@ export function createCollectionStore(
             'index_rebuilding',
             'Some Collection configs could not be read; collections/index.json is still being rebuilt.',
           );
-        // CAN-5239: an invalid stored date is unknown; the row itself is kept.
         return {
           index: {
             ...index,
@@ -1201,9 +1087,6 @@ export function createCollectionStore(
             'invalid',
             'A save must carry a new revision.',
           );
-        // CAN-5239: set once, on the copy's first save. A re-save keeps a
-        // stored valid date; an unknown one stays absent. A caller's date
-        // never wins.
         const storedCreatedAt = existing?.collection.createdAt;
         const createdAt = existing
           ? typeof storedCreatedAt === 'string' &&
@@ -1232,7 +1115,6 @@ export function createCollectionStore(
             : {}),
         };
         const index = await readIndexUnqueued(call);
-        // Preserve stable index order, including multiple copies of one source.
         const nextEntries = index.collections.map((entry) =>
           entry.id === ordered.id ? toIndexEntry(ordered, true) : entry,
         );
@@ -1250,8 +1132,6 @@ export function createCollectionStore(
             indexSchemaComplete(index) || index.collections.length === 0,
           );
         } catch (error) {
-          // A durable write can reject after rename (directory sync). Restore
-          // both files even when the failure came from the config save.
           if (writeStarted) {
             if (existing) {
               await writeDurably(
@@ -1321,8 +1201,6 @@ export function createCollectionStore(
           for (let at = 0; at < index.collections.length; at += 1) {
             const entry = index.collections[at];
             if (!entry) continue;
-            // The cloud share is already gone; one unreadable config must not
-            // keep the others linked to it.
             const file = await readConfigUnqueued(call, entry.id).catch(
               () => null,
             );
@@ -1376,8 +1254,6 @@ export function createCollectionStore(
 
     deleteCorrupt: (id, storedBytesHash, signal) =>
       queued(async (call) => {
-        // Recovery first: a missing index can convert a legacy bundle onto
-        // this config, which the checks below must then see.
         await readIndexUnqueued(call);
         const state = await bytesStateUnqueued(call, id);
         if (state.status !== 'corrupt')
@@ -1411,8 +1287,6 @@ export function createCollectionStore(
             'rollback_changed',
             'Collection changed during installation; cleanup was not applied.',
           );
-        // Read (and repair) the index before the config goes, so nothing
-        // cancellable runs between the unlink and the index write.
         const index = await readIndexUnqueued(call);
         assertWanted();
         try {
@@ -1420,7 +1294,6 @@ export function createCollectionStore(
         } catch (error) {
           if (errnoOf(error) !== 'ENOENT') throw error;
         }
-        // The config is gone: the index follows it even if the call is cancelled.
         await writeIndexFile(
           call,
           index.collections.filter((entry) => entry.id !== id),

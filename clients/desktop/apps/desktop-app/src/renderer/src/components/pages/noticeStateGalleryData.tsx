@@ -1,4 +1,6 @@
 import {
+  QUEUED_MESSAGES_START_NOW_LABEL,
+  QUEUED_MESSAGES_STALL_COPY,
   SESSION_RESUME_NOTICE_COPY,
   SETTINGS_NEXT_TURN_NOTICE_COPY,
 } from '@canopy/ui-shared/components';
@@ -53,13 +55,20 @@ import {
   type HandoffModelRepairFacts,
 } from '@/lib/handoff-model-repair';
 import { brandText } from '@/lib/brand';
+import { summarizeLoadErrors } from '@/lib/summarizeLoadErrors';
 import { SKILL_SHARE_NUDGE_COPY } from '@/components/chat/SkillShareNudgeBanner';
 import {
   DRAFT_RESTORE_FAILED_MESSAGE,
   DRAFT_RESTORE_FAILED_TITLE,
   DRAFT_HANDOFF_WAITING_MESSAGE,
   DRAFT_HANDOFF_WAITING_RETRY,
+  EARLIER_SEND_WAITING,
+  EARLIER_SEND_WAITING_SEND,
   DRAFT_HANDOFF_WAITING_TITLE,
+  RETURNED_TOO_LONG_COPY,
+  RETURNED_TOO_LONG_DISCARD,
+  RETURNED_TOO_LONG_TITLE,
+  returnedTooLongMessage,
   DRAFT_SAVE_FAILED_TITLE,
   draftSaveFailedMessage,
 } from '@/components/chat/chatDraftNoticeCopy';
@@ -84,20 +93,6 @@ import {
   CHAT_STATE_REFRESH_RETRY_LABEL,
   CHAT_STATE_REFRESHING_TOAST,
 } from '@/stores/chat/revisioned-copy';
-
-/**
- * Fixtures for the Notice States gallery page
- * ({@link ../pages/NoticeStateGalleryPage}).
- *
- * The composer notices and the other title-first notices, as the props they
- * hand the shared `Notice`, grouped by the surface they appear on. Static
- * copy is quoted from the shipping component (or imported where a constant
- * exists); rows whose copy is built from runtime data (a data-folder path, a
- * transcript timestamp, a pipeline pause reason) carry a representative
- * example instead. When a notice's wording changes, update the entry here in
- * the same change. Fixture facts (org names, counts, times) are examples and
- * are labelled as such on the page.
- */
 
 const brand = brandText.appName;
 
@@ -127,6 +122,29 @@ function handoffModelRepairEntry(
   };
 }
 
+function customizeLoadErrorEntry(
+  id: string,
+  title: string,
+  note: string,
+  stale: boolean,
+): NoticeGalleryEntry {
+  const summary = summarizeLoadErrors([
+    {
+      source: 'Shared workflows',
+      message: `The app didn't get a reply from ${brand} Cloud.`,
+      stale,
+    },
+  ]);
+  return {
+    id,
+    title,
+    note,
+    intent: 'destructive',
+    heading: summary?.title,
+    message: summary?.message ?? '',
+  };
+}
+
 export interface NoticeGalleryAction {
   label: string;
   variant?: NoticeButtonVariant;
@@ -134,24 +152,18 @@ export interface NoticeGalleryAction {
 }
 
 export interface NoticeGalleryEntry {
-  /** Stable id; also the row's test id suffix. */
   id: string;
-  /** Row caption: which notice and which of its states this is. */
   title: string;
-  /** What raises it, or what to look at. */
   note?: string;
   intent: NoticeIntent;
-  /** Override the intent glyph; `null` hides the icon column. */
   icon?: ReactNode | null;
   heading?: ReactNode;
   message: ReactNode;
   detail?: ReactNode;
   actions?: readonly NoticeGalleryAction[];
-  /** Plain trailing content in the actions slot (a live value, not a button), ahead of any buttons. */
   aside?: ReactNode;
   actionsPlacement?: NoticeActionsPlacement;
   dismissible?: boolean;
-  /** Static prose rendered without a live region. */
   live?: boolean;
 }
 
@@ -844,13 +856,29 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
         actions: [{ label: 'Switch to subscription' }],
       },
       {
-        id: 'resource-guard-memory',
-        title: 'Resource guard: memory pressure',
+        id: 'memory-hold-one',
+        title: 'Memory hold: one message',
+        note: 'Messages held while memory is high (CAN-11017). Send stays enabled; Start now sends the oldest held message.',
         intent: 'attention',
-        heading: 'Sending paused',
+        heading: '1 message waiting for memory',
         message:
-          'Memory pressure is high, so sends resume when active work finishes.',
-        actions: [{ label: 'Open performance settings' }],
+          'Memory is high, so new turns wait while running ones finish. Your message starts on its own.',
+        actions: [
+          { label: 'Open performance settings' },
+          { label: 'Start now', variant: 'primary' },
+        ],
+      },
+      {
+        id: 'memory-hold-several',
+        title: 'Memory hold: several messages',
+        intent: 'attention',
+        heading: '3 messages waiting for memory',
+        message:
+          'Memory is high, so new turns wait while running ones finish. They start in order on their own.',
+        actions: [
+          { label: 'Open performance settings' },
+          { label: 'Start now', variant: 'primary' },
+        ],
       },
       {
         id: 'resource-guard-concurrency',
@@ -918,6 +946,26 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
         heading: DRAFT_HANDOFF_WAITING_TITLE,
         message: DRAFT_HANDOFF_WAITING_MESSAGE,
         actions: [{ label: DRAFT_HANDOFF_WAITING_RETRY, variant: 'primary' }],
+      },
+      {
+        id: 'earlier-send-waiting',
+        title: 'Message waiting for an earlier one',
+        note: 'CAN-9908. Shown once a message has waited ten seconds for an earlier one in its chat, also when the chat is opened again. Send now skips only that wait. A scheduled message says Schedule now.',
+        intent: 'attention',
+        message: EARLIER_SEND_WAITING,
+        actions: [{ label: EARLIER_SEND_WAITING_SEND, variant: 'primary' }],
+      },
+      {
+        id: 'returned-message-too-long',
+        title: 'Unsent message too long for the message box',
+        note: 'CAN-9908. A refused or stopped message that no draft can hold stays stored, over a reload too, until Discard. The sentence before it is why it was refused, when known.',
+        intent: 'attention',
+        heading: RETURNED_TOO_LONG_TITLE,
+        message: returnedTooLongMessage(),
+        actions: [
+          { label: RETURNED_TOO_LONG_DISCARD },
+          { label: RETURNED_TOO_LONG_COPY, variant: 'primary' },
+        ],
       },
       {
         id: 'cloud-chat-deleted-elsewhere',
@@ -1023,6 +1071,25 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
         message: CHAT_STATE_COMMAND_FAILED_NOTICE,
         dismissible: true,
       },
+      {
+        id: 'queue-stall-turn-failed',
+        title: "Queue stopped: last reply failed and didn't let go",
+        note: 'Above the queued messages of an idle chat whose queue has not started for 30 seconds. Start now sends the first queued message (CAN-11026).',
+        intent: 'attention',
+        heading: QUEUED_MESSAGES_STALL_COPY.turn_failed.title,
+        message: QUEUED_MESSAGES_STALL_COPY.turn_failed.message,
+        actions: [
+          { label: QUEUED_MESSAGES_START_NOW_LABEL, variant: 'primary' },
+        ],
+      },
+      {
+        id: 'queue-stall-question',
+        title: 'Queue waiting: question pending',
+        note: 'A hold that clears by itself names what it waits for and offers no Start now (CAN-11026).',
+        intent: 'neutral',
+        heading: QUEUED_MESSAGES_STALL_COPY.question.title,
+        message: QUEUED_MESSAGES_STALL_COPY.question.message,
+      },
     ],
   },
   {
@@ -1034,7 +1101,6 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
         id: 'proxy-error-no-response',
         title: "Proxy error: provider didn't respond",
         intent: 'attention',
-        // The shared catalog's words, which the live notice renders.
         heading: "The service didn't respond",
         message: 'It may be busy; try again in a moment.',
         actions: [
@@ -1391,6 +1457,18 @@ export const NOTICE_GALLERY_SECTIONS: readonly NoticeGallerySection[] = [
         heading: "Couldn't load skills.",
         message: 'Try again.',
       },
+      customizeLoadErrorEntry(
+        'customize-shared-workflows-refresh-failed',
+        'Customize: shared workflows refresh failed',
+        'A refresh of shared workflows failed while the earlier rows stay listed.',
+        true,
+      ),
+      customizeLoadErrorEntry(
+        'customize-shared-workflows-load-failed',
+        'Customize: shared workflows load failed',
+        'The first load of shared workflows failed, so none are listed.',
+        false,
+      ),
       {
         id: 'automation-installed-off',
         title: 'Workflows: installed from a share link, off',

@@ -15,6 +15,7 @@ import {
 } from '../../definitions';
 import { CanopyErrorPayloadSchema } from '../../errors';
 import { inherentOperationErrorSchema } from '../shared';
+import { CoreWorkspaceContextSelectionSchema } from '../workspace/context';
 import {
   GITHUB_ONLY_PLUGIN_REVISION,
   githubOnlyPluginRevision,
@@ -54,8 +55,6 @@ export const CORE_AGENT_SHARING_ERROR_CODES = [
   'core.agentSharing.unauthorized',
   'core.agentSharing.hostUnavailable',
   'core.agentSharing.unavailable',
-  // A desktop host step refused by an outage or a missing service (revision 3
-  // `operation` host errors); one code per kind and retry, so each presents.
   'core.agentSharing.hostServiceUnavailable',
   'core.agentSharing.hostServiceUnavailableNotRetried',
   'core.agentSharing.hostServiceNotOffered',
@@ -65,14 +64,8 @@ export type CoreAgentSharingErrorCode =
   (typeof CORE_AGENT_SHARING_ERROR_CODES)[number];
 
 const id = z.string().min(1).max(512);
-/** IDs of stored local Agents: unbounded in the legacy store, so read wide. */
 const storedAgentId = z.string().min(1).max(16_384);
 const shortText = z.string().max(512);
-/**
- * Names of stored Agent definitions. The legacy desktop store never bounded a
- * name, so the read contract stays wide enough for any persisted definition
- * (bounded only to keep the wire record finite).
- */
 const storedName = z.string().max(16_384);
 const text = z.string().max(4_096);
 const longText = z.string().max(MAX_SHARED_AGENT_BYTES);
@@ -124,11 +117,6 @@ export type CoreAgentSharingPluginRef = z.output<
   typeof CoreAgentSharingPluginRefSchema
 >;
 
-/**
- * CAN-10044: a GitHub marketplace's plugin may name the commit the sharer's
- * copy was downloaded at. Only the daemon reads this shape (the Cloud reply
- * and its host requests); no operation param or result carries it.
- */
 const pinnablePluginRefFields = {
   marketplace: ShareablePluginSourceSchema,
   plugin_name: shortText,
@@ -653,11 +641,6 @@ export type CoreAgentSharingDetail = z.output<
   typeof CoreAgentSharingDetailSchema
 >;
 
-/**
- * CAN-10044: a shared Agent as the Cloud serves it to a reader that reads
- * pins (reader version 2). The daemon parses replies with it and hands every
- * caller the unpinned projection.
- */
 export const CoreAgentSharingCloudDetailSchema =
   CoreAgentSharingDetailSchema.extend({
     agent: CoreAgentSharingDocumentSchema.extend({
@@ -670,30 +653,26 @@ export type CoreAgentSharingCloudDetail = z.output<
   typeof CoreAgentSharingCloudDetailSchema
 >;
 
-/** CAN-10044: the shared Agent reader version a pin-reading host asks for. */
 export const SHARED_AGENT_READER_VERSION = 2;
 export const SHARED_AGENT_READER_VERSION_HEADER =
   'X-Shared-Agent-Reader-Version';
 
-/**
- * Minor schema revisions of this module (protocol rule 5). Revision 2 of
- * `core.agentSharing.hostRequests` admits `pinnedPluginRefs`: a host that
- * sends it reads plugin pins in its requests (CAN-10044). Revision 3 admits
- * the `operation` host error kind in `core.agentSharing.hostRequest.respond`
- * (CAN-10577).
- */
 export const CORE_AGENT_SHARING_SCHEMA_REVISIONS = {
-  'core.agentSharing.hostRequests': 3,
+  'core.agentSharing.hostRequests': 4,
 } as const;
 
-/**
- * CAN-10577: the `core.agentSharing.hostRequests` revision from which a
- * daemon accepts `kind: 'operation'` host errors. A host sends `plain` to
- * any older daemon, whose strict `respond` schema would reject the reply.
- */
 export const CORE_AGENT_SHARING_OPERATION_HOST_ERROR_REVISION = 3;
 
-// ---- Operation parameter & result schemas ----------------------------------
+export const CORE_AGENT_SHARING_CHECKED_INSTALLS_REVISION = 4;
+
+export const CoreAgentCheckedContextSchema = z.strictObject({
+  accountId: id.nullable(),
+  context: CoreWorkspaceContextSelectionSchema,
+  revision: z.number().int().nonnegative(),
+});
+export type CoreAgentCheckedContext = z.output<
+  typeof CoreAgentCheckedContextSchema
+>;
 
 export const CoreAgentSharingListParamsSchema = z.strictObject({
   limit: z.number().int().min(1).max(200).optional(),
@@ -1009,14 +988,7 @@ export type CoreAgentSharingPackageCommitResult = z.output<
   typeof CoreAgentSharingPackageCommitResultSchema
 >;
 
-// ---- Host-request reverse callback schemas (auth/safeStorage/OS stay in Electron) ----
-
 export const CoreAgentSharingSerializedHostErrorSchema = z.strictObject({
-  /**
-   * Revision 3 (CAN-10577): `operation` is a typed host refusal, an outage
-   * (`unavailable`) or a missing service (`capability_unavailable`), with
-   * `operationKind` and `retry`. Sent only to a daemon that advertises it.
-   */
   kind: z.enum(['cloud', 'share', 'resource_refusal', 'plain', 'operation']),
   message: text,
   operationKind: z.enum(['unavailable', 'capability_unavailable']).optional(),
@@ -1128,17 +1100,16 @@ export const CoreAgentSharingHostRequestPayloadSchema = z.discriminatedUnion(
       action: z.literal('context.recordInstall'),
       detail: CoreAgentSharingDetailSchema,
       localId: storedAgentId,
+      checkedFor: CoreAgentCheckedContextSchema.optional(),
     }),
     z.strictObject({
       action: z.literal('plugins.resolveRefs'),
-      // Pinned only for a host that subscribed with `pinnedPluginRefs`.
       refs: z
         .array(CoreAgentSharingPinnedPluginRefSchema)
         .max(MAX_SELECTION_ITEMS),
       baseModel: shortText,
       installMissing: z.boolean(),
       forImport: z.boolean().optional(),
-      /** Revision 2: return the reviewed commit of each matched plugin. */
       pinRevisions: z.literal(true).optional(),
     }),
     z.strictObject({
@@ -1225,11 +1196,8 @@ export function isCoreAgentSharingHostRequestWithdrawal(
 
 export const CoreAgentSharingHostRequestsParamsSchema = z.strictObject({
   cursor: z.null().optional(),
-  /**
-   * Revision 2 (CAN-10044): this host reads plugin pins in its requests.
-   * Sent only to a daemon that advertises revision 2.
-   */
   pinnedPluginRefs: z.literal(true).optional(),
+  checkedInstalls: z.literal(true).optional(),
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 export type CoreAgentSharingHostRequestsParams = z.output<
@@ -1286,10 +1254,6 @@ export const CoreAgentSharingHostResolveRefsResultSchema = z.strictObject({
   selections: CoreAgentSharingPluginSelectionsSchema,
   matchedRefs: z.array(z.string()),
   unmatchedRefs: z.array(z.string()),
-  /**
-   * Only when asked with `pinRevisions`: each matched plugin's reviewed
-   * commit, by its ref key (CAN-10044).
-   */
   revisions: boundedRecord(
     z.record(z.string().max(1_024), z.string().regex(/^[0-9a-f]{40}$/)),
     MAX_SELECTION_ITEMS,
@@ -1318,8 +1282,6 @@ export const CoreAgentSharingCloudPublishPublicShareResponseSchema =
     publicShare: CoreAgentSharingPublicShareInfoSchema,
   });
 
-// ---- Error & stream end schemas --------------------------------------------
-
 export const CoreAgentSharingErrorSchema = inherentOperationErrorSchema(
   CORE_AGENT_SHARING_ERROR_CODES,
 );
@@ -1337,8 +1299,6 @@ export const CoreAgentSharingHostRequestsEndSchema =
 export type CoreAgentSharingHostRequestsEnd = z.output<
   typeof CoreAgentSharingHostRequestsEndSchema
 >;
-
-// ---- Operation registries --------------------------------------------------
 
 const BASE = {
   plane: 'core',

@@ -11,19 +11,10 @@ import {
   type RemoteBridgeResultMessage,
 } from '@canopy/desktop-shared/remote-control/bridge-channels';
 
-/**
- * Preload for the hidden bridge window on a computer being controlled from
- * another one. Main hands it each tunneled call; it makes the call through
- * Electron IPC exactly as the app renderer would, so the real handler runs
- * with a real sender, and reports the outcome back. It exposes nothing to
- * the page.
- */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-// Electron prefixes handler errors with the IPC plumbing; keep the handler's
-// own message so the controlling renderer sees what a local one would.
 const INVOKE_ERROR_PREFIX =
   /^Error invoking remote method '[^']*': (?:Error: )?/;
 

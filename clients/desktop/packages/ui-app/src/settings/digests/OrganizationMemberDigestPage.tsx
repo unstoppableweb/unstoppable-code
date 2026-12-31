@@ -24,16 +24,6 @@ function memberDigestPath(
       });
 }
 
-/**
- * `/organization/[orgId]/members/[userId]/digests/[digestId]`: a personal
- * digest its owner deliberately featured on their profile for this
- * organization.
- *
- * The projection is share-safe by construction, and `linkPolicy="inert"`
- * keeps any link inside the narrative from becoming a live capability URL.
- * There is deliberately no Share control and no cadence-settings link: the
- * viewer owns neither.
- */
 export function OrganizationMemberDigestPage({
   page,
 }: SettingsPageProps<'organization.memberDigest'>): JSX.Element {
@@ -47,7 +37,6 @@ export function OrganizationMemberDigestPage({
   });
 
   return (
-    // The report keeps its reading measure inside the shared column.
     <SettingsPageColumn>
       <div className="flex w-full max-w-3xl flex-col gap-4">
         <SettingsLink
@@ -55,8 +44,6 @@ export function OrganizationMemberDigestPage({
           data-testid="featured-digest-back"
           className="text-s font-medium fg-secondary transition-colors hover:fg-primary"
         >
-          {/* The member's name is blocked from replay; the link itself stays
-            observable. */}
           ← Back to{' '}
           <span className={blockClassName === '' ? undefined : blockClassName}>
             {member.name}
@@ -67,8 +54,6 @@ export function OrganizationMemberDigestPage({
         <DigestDetailNavigation
           olderHref={memberDigestPath(org.id, member.id, neighbors.olderId)}
           newerHref={memberDigestPath(org.id, member.id, neighbors.newerId)}
-          // Cadence belongs to the digest's OWNER; a viewer has nothing to
-          // configure here.
           settingsHref={null}
         />
       </div>

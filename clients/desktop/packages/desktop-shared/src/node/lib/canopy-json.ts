@@ -177,9 +177,7 @@ export async function findExistingProjectConfigFile(
       recordMetadataRead('config.probe.project-config');
       await access(candidate);
       return candidate;
-    } catch {
-      // Try the next configured fallback.
-    }
+    } catch {}
   }
   return null;
 }
@@ -861,9 +859,6 @@ function parseManifestApprovals(
     if (defaultMode === 'ask' || defaultMode === 'auto') {
       approvals.defaultMode = defaultMode;
     } else if (defaultMode !== 'full-access') {
-      // Repo-committed canopy.json may only de-escalate the default mode to
-      // 'ask' or 'auto'. 'full-access' is silently dropped (non-escalation);
-      // any other invalid value is a genuine config error.
       throw new Error(
         `${context}: approvals.defaultMode must be "ask" or "auto"`,
       );
@@ -1203,9 +1198,6 @@ function parseHookAction(value: unknown, context: string): HookAction {
       action.modelConfig = parseHookModelConfig(value.modelConfig, context);
     }
 
-    // Unlike most chat-action fields, an invalid or escalating approvalMode
-    // is silently dropped rather than throwing. Repository-authored hooks may
-    // select ask/auto, but cannot grant themselves full access.
     if (
       value.approvalMode !== undefined &&
       isApprovalMode(value.approvalMode) &&
@@ -1302,8 +1294,6 @@ function parseHookAction(value: unknown, context: string): HookAction {
     if (value.modelConfig !== undefined) {
       const modelConfig = parseHookModelConfig(value.modelConfig, context);
       if (modelConfig.speed === 'ultrafast') {
-        // Pipeline hooks keep boolean Fast mode authoring; reject Ultra fast
-        // explicitly rather than dropping it or running another speed.
         throw new Error(
           `${context}: pipeline hooks do not support Ultra fast; use modelConfig.fastMode`,
         );

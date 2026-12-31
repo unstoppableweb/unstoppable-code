@@ -11,10 +11,12 @@ import {
 import {
   createCoreBotsWorkModule,
   type BotWorkCheckInSettings,
+  type CoreBotsWorkModuleOptions,
 } from '@canopy/core-runtime/node/bots/work-module';
 import type { BotWorkStore } from '@canopy/core-runtime/node/bots/work-store';
+import type { BotWorkApplyResult } from '@canopy/protocol/canopy-core';
 import type { BotId } from '@canopy/protocol/chat-targets';
-import { raiseBotOwnerRequest } from './bots-monitors-proposals';
+import { raiseBotOwnerRequest, requestBot } from './bots-monitors-proposals';
 import type { DaemonBotsCoreBundle } from './bots';
 
 const BOT_WORK_OWNER_DEADLINE_MS = 30_000;
@@ -34,14 +36,34 @@ const CHECK_INS_OFF: StoredCheckInSettings = {
   offerDismissed: false,
 };
 
-/**
- * Serves `core.bots.work.*`, a Bot's work record, from core-daemon, its only
- * writer, and runs the check-in timer that brings a Bot back to due work.
- * Electron main reaches the record through `daemon-bots-route.ts`; there is
- * no in-process path. A check-in is posted into the Bot's Primary chat
- * through Electron main's `owner.bots.deliverWatcherMessage`, so the timer
- * runs only while the desktop owner is subscribed.
- */
+type WorkMutationListener = (change: {
+  readonly botId: string;
+  readonly item: BotWorkApplyResult['item'];
+  readonly deleted: boolean;
+}) => void;
+
+interface BotWorkWrites {
+  readonly tell: NonNullable<CoreBotsWorkModuleOptions['onWritten']>;
+  readonly listen: (listener: WorkMutationListener) => () => void;
+}
+
+export function createBotWorkWrites(): BotWorkWrites {
+  const listeners = new Set<WorkMutationListener>();
+  return {
+    tell: (botId, { kind, item }) => {
+      if (kind === 'question') return;
+      for (const listener of [...listeners])
+        listener({ botId, item, deleted: kind === 'delete' });
+    },
+    listen: (listener) => {
+      listeners.add(listener);
+      return (): void => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
 export function createDaemonBotsWork(options: {
   readonly dataRoot: string;
   readonly botsBundle: DaemonBotsCoreBundle;
@@ -49,16 +71,15 @@ export function createDaemonBotsWork(options: {
     readonly displayName: string;
     readonly toolNamespace: string;
   };
-  /** The rollout switch (`canopy-desktop-bot-work`); on when absent. */
-  readonly rolloutEnabled?: () => boolean;
+  readonly rolloutEnabled: () => boolean;
+  readonly onWritten?: BotWorkWrites['tell'];
   readonly owner?: Pick<
     PipelineOwnerChannel,
     'broker' | 'ownerSubscribed' | 'onOwnerChange'
   >;
 }): DaemonBotsWork {
   const { core, gate } = options.botsBundle;
-  const owner = options.owner;
-  const rolloutEnabled = options.rolloutEnabled ?? ((): boolean => true);
+  const { owner, rolloutEnabled } = options;
   const log = (message: string, error?: unknown): void => {
     const detail = error instanceof Error ? error.message : '';
     process.stderr.write(
@@ -77,7 +98,6 @@ export function createDaemonBotsWork(options: {
         offerDismissed: stored.checkIns.offerDismissedAt !== null,
       };
     } catch {
-      // An unreadable or unavailable settings file reads as check-ins off.
       return CHECK_INS_OFF;
     }
   }
@@ -111,13 +131,15 @@ export function createDaemonBotsWork(options: {
           activeHours: stored.activeHours,
         };
       } catch {
-        // An unreadable settings file allows no suggestion.
         return { suggestionsPerDay: 0, activeHours: null };
       }
     },
     nextDueAt: async (botId, record) =>
       nextCheckInDueAt(record, await readCheckInSettings(botId), new Date()),
-    onWritten: () => service?.poke(),
+    onWritten: (botId, change) => {
+      service?.poke();
+      options.onWritten?.(botId, change);
+    },
     log,
   });
 
@@ -154,7 +176,6 @@ export function createDaemonBotsWork(options: {
     store: composed.store,
     ids: composed.ids,
     candidates,
-    // Idle only when the gate and switch are on and still no Bot opted in.
     idleWhenEmpty: () => gate.isEnabled() && rolloutEnabled(),
     readLivePrimary: async (botId) => {
       await core.store.loadForRead();
@@ -163,8 +184,8 @@ export function createDaemonBotsWork(options: {
         .find((candidate) => candidate.botId === botId);
       if (record === undefined || botArchiveLifecycle(record) !== 'active')
         return null;
-      const answer = await raiseBotOwnerRequest(
-        owner,
+      const answer = await requestBot(
+        options,
         { action: 'owner.bots.readPrimary', botId },
         BOT_WORK_OWNER_DEADLINE_MS,
       );
@@ -198,14 +219,12 @@ export function createDaemonBotsWork(options: {
 
   let unsubscribeOwner: (() => void) | null = null;
   let unsubscribeSettings: (() => void) | null = null;
-  // Without an owner there is no chat to post into, so no timer runs.
   if (owner) {
     service = checkIns;
     unsubscribeSettings = core.onCheckInSettingsSaved(() => checkIns.poke());
     unsubscribeOwner = owner.onOwnerChange((subscribed) => {
       if (subscribed) checkIns.poke();
     });
-    // Started after the daemon is up, never on its start path.
     if (owner.ownerSubscribed()) checkIns.poke();
   }
 

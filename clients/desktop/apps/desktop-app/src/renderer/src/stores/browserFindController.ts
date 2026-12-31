@@ -1,8 +1,3 @@
-/**
- * Browser-mode controller for the floating find bar (CAN-3048). Drives the
- * page's native find (`webContents.findInPage`) and turns the asynchronous
- * `find-result` browser events into the bar's counts.
- */
 import type {
   BrowserEvent,
   BrowserFindInPageRequest,
@@ -29,14 +24,12 @@ export interface BrowserFindApi {
 export interface BrowserFindControllerHandle {
   controller: FindController;
   handleFindResult: (event: BrowserFindResultEvent) => void;
-  /** Re-runs the current query after a page load finished. */
   handlePageLoad: () => void;
   dispose: () => void;
 }
 
 const handles = new Map<string, BrowserFindControllerHandle>();
 
-/** Routes a native find result to the controller of its browser tab. */
 export function routeBrowserFindResult(event: BrowserFindResultEvent): void {
   handles.get(event.browserId)?.handleFindResult(event);
 }
@@ -59,7 +52,6 @@ export function createBrowserFindController({
 }: {
   browserId: string;
   anchor: HTMLElement;
-  /** Scope-menu label; the surface keeps it current via the store. */
   title?: string;
   api?: () => BrowserFindApi;
 }): BrowserFindControllerHandle {
@@ -124,8 +116,6 @@ export function createBrowserFindController({
   const startSearch = (): void => {
     clearTimer();
     if (text.length === 0) return;
-    // A new search makes every earlier request stale, even before its own
-    // request id is known.
     latestRequestId = null;
     bufferedResult = null;
     find(false, true);
@@ -146,11 +136,8 @@ export function createBrowserFindController({
     title,
     anchor,
     setQuery: (query) => {
-      // Like the chat and file searches (and the bar's counter), one
-      // character is not a search yet.
       const trimmed =
         query.trim().length >= BROWSER_FIND_MIN_LENGTH ? query.trim() : '';
-      // Padding-only edits keep the active match instead of restarting.
       if (trimmed.length > 0 && trimmed === text) return;
       clearTimer();
       const wasSearching = text.length > 0 || latestRequestId !== null;
@@ -182,7 +169,6 @@ export function createBrowserFindController({
     handleFindResult: (event) => {
       if (disposed || text.length === 0) return;
       if (latestRequestId === null || event.requestId > latestRequestId) {
-        // The result can arrive before `findInPage` resolves with its id.
         bufferedResult = event;
         return;
       }

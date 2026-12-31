@@ -5,22 +5,16 @@ import type {
 } from '@canopy/core-runtime';
 import { createDaemonApprovalPendingModule } from '@canopy/core-runtime/node/agent/approvals';
 import {
+  CORE_APPROVAL_GRANTS,
   CORE_APPROVAL_PENDING_GRANTS,
   CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS,
   CORE_APPROVAL_PENDING_QUERY_DEFINITIONS,
   CORE_APPROVAL_PENDING_STREAM_DEFINITIONS,
   type CanopyCallerDescriptor,
   type CoreApprovalPendingEventItem,
+  type CoreApprovalPendingOpenResult,
+  type CoreApprovalPendingPresentation,
 } from '@canopy/protocol/canopy-core';
-
-/**
- * The production core-daemon approval module behind main's route functions,
- * in-process (CAN-9909). Every call is validated against the wire schemas
- * the transport enforces, with the abort signal kept as a call option, so a
- * malformed payload fails here as it would on the wire. Only the transport is
- * replaced: the broker, its revalidation and its answer checks are the real
- * ones.
- */
 
 type Definitions = Readonly<
   Record<string, { params: { parse(value: unknown): unknown } }>
@@ -35,10 +29,8 @@ type ResultDefinitions = Readonly<
   >
 >;
 
-/** Active requests one daemon connection admits. */
 export const APPROVAL_DAEMON_ACTIVE_REQUESTS = 128;
 
-/** Main's own caller identity on its approval connection. */
 const MAIN_CALLER: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
   clientInstanceId: 'electron-main:approval-host',
@@ -48,8 +40,22 @@ const MAIN_CALLER: CanopyCallerDescriptor = {
     CORE_APPROVAL_PENDING_GRANTS.host,
     CORE_APPROVAL_PENDING_GRANTS.read,
     CORE_APPROVAL_PENDING_GRANTS.respond,
+    CORE_APPROVAL_GRANTS.write,
   ],
 };
+
+const DAEMON_TURN_CALLER: CanopyCallerDescriptor = {
+  principalId: 'core',
+  clientInstanceId: 'daemon-chat-turn-approvals',
+  authorityId: 'authority-test',
+  interfaceKind: 'daemon',
+  grants: [CORE_APPROVAL_PENDING_GRANTS.host],
+};
+
+const createModule = (): RuntimeModule =>
+  createDaemonApprovalPendingModule({
+    holdsWithoutClient: (caller) => caller.interfaceKind === 'daemon',
+  });
 
 export interface ApprovalDaemonCall {
   readonly op: string;
@@ -57,26 +63,25 @@ export interface ApprovalDaemonCall {
 }
 
 export interface InMemoryApprovalDaemon {
-  /** Every call main made, in order, as validated wire params. */
   readonly calls: ApprovalDaemonCall[];
-  /** The route module's implementation, for `jest.mock`. */
   readonly route: Record<string, unknown>;
-  /** Drops the connection: open calls end and the daemon starts fresh. */
   disconnect(): void;
-  /**
-   * Runs once before the next answer is dispatched, where the real route
-   * waits for its daemon session; tests use it to land a change there.
-   */
+  dropConnection(): void;
+  revisePolicy(): Promise<void>;
+  openFromTurn(request: {
+    requestId: string;
+    presentation: CoreApprovalPendingPresentation;
+    timeoutMs: number;
+    signal?: AbortSignal;
+  }): Promise<CoreApprovalPendingOpenResult>;
   beforeNextDispatch(hook: () => void): void;
-  /**
-   * Holds the next `open` call in flight after it leaves main and before it
-   * reaches the broker, so a test can deliver a `revise` or `cancel` first.
-   */
+  afterNextFullList(hook: () => Promise<void> | void): void;
+  setListsEveryScope(offered: boolean): void;
   holdNextOpen(): { readonly reached: Promise<void>; release(): void };
 }
 
 export function createInMemoryApprovalDaemon(): InMemoryApprovalDaemon {
-  let module: RuntimeModule = createDaemonApprovalPendingModule();
+  let module: RuntimeModule = createModule();
   let connection = new AbortController();
   const calls: ApprovalDaemonCall[] = [];
   let nextRequest = 1;
@@ -85,9 +90,9 @@ export function createInMemoryApprovalDaemon(): InMemoryApprovalDaemon {
     notifyReached: () => void;
     released: Promise<void>;
   } | null = null;
-  // A connection's active-request capacity (DEFAULT_MAX_ACTIVE_REQUESTS):
-  // calls in flight and open streams both hold a slot.
   let active = 0;
+  let listsEveryScope = true;
+  let afterListHook: (() => Promise<void> | void) | null = null;
   const take = (): void => {
     if (active >= APPROVAL_DAEMON_ACTIVE_REQUESTS) {
       throw new Error('active request capacity exhausted');
@@ -128,7 +133,6 @@ export function createInMemoryApprovalDaemon(): InMemoryApprovalDaemon {
     if (!handler) throw new Error(`no handler for ${op}`);
     if (signal?.aborted) throw new Error('cancelled');
     take();
-    // The call's own abort and a dropped connection both reach the handler.
     const callAbort = new AbortController();
     const forward = (): void => callAbort.abort();
     const current = connection.signal;
@@ -167,7 +171,11 @@ export function createInMemoryApprovalDaemon(): InMemoryApprovalDaemon {
   }): Promise<() => void> {
     const op = 'core.approval.pending.events';
     const { onEvent, onEnd, ...rest } = params;
-    const wire = streamParams[op]?.params.parse({ ...rest, cursor: null });
+    const wire = streamParams[op]?.params.parse({
+      ...rest,
+      cursor: null,
+      secretPlaces: true,
+    });
     calls.push({ op, params: wire });
     const handler = module.handlers.streams[op];
     if (!handler) throw new Error(`no handler for ${op}`);
@@ -209,7 +217,6 @@ export function createInMemoryApprovalDaemon(): InMemoryApprovalDaemon {
   }
 
   const route: Record<string, unknown> = {
-    // The host choice also checks the session's manifest (proven peer).
     DAEMON_APPROVAL_PENDING_PLATFORMS: {
       darwin: true,
       linux: true,
@@ -229,8 +236,6 @@ export function createInMemoryApprovalDaemon(): InMemoryApprovalDaemon {
         if (signal?.aborted) throw new Error('cancelled');
         gate.notifyReached();
         await gate.released;
-        // Simulate an already-in-flight frame arriving at the broker after a
-        // reordered revise/cancel, even if the local signal aborted in transit.
         return call('instructions', 'core.approval.pending.open', params);
       }
       return call('instructions', 'core.approval.pending.open', params, signal);
@@ -246,7 +251,6 @@ export function createInMemoryApprovalDaemon(): InMemoryApprovalDaemon {
       params: unknown,
       stillEligible?: () => boolean,
     ) => {
-      // As the route does once its session is up.
       const hook = dispatchHook;
       dispatchHook = null;
       hook?.();
@@ -254,13 +258,35 @@ export function createInMemoryApprovalDaemon(): InMemoryApprovalDaemon {
         return Promise.reject(new Error('responder no longer eligible'));
       return call('instructions', 'core.approval.pending.hostRelease', params);
     },
-    listApprovalsPendingInDaemon: (params: unknown) =>
-      call('queries', 'core.approval.pending.list', params),
+    listApprovalsPendingInDaemon: (params: object) =>
+      call('queries', 'core.approval.pending.list', {
+        ...params,
+        secretPlaces: true,
+      }),
+    listEveryApprovalPendingInDaemon: async ({
+      forPairedDevice,
+    }: {
+      forPairedDevice: boolean;
+    }): Promise<unknown> => {
+      if (!listsEveryScope) return null;
+      const answer = await call('queries', 'core.approval.pending.list', {
+        projectId: null,
+        worktreeId: null,
+        chatId: null,
+        ...(forPairedDevice && { forPairedDevice }),
+        secretPlaces: true,
+      });
+      const hook = afterListHook;
+      afterListHook = null;
+      await hook?.();
+      return CORE_APPROVAL_PENDING_QUERY_DEFINITIONS[
+        'core.approval.pending.list'
+      ].result.parse(answer).pending;
+    },
     respondApprovalInDaemon: (
       params: unknown,
       stillEligible?: () => boolean,
     ) => {
-      // As the route does once its session is up.
       const hook = dispatchHook;
       dispatchHook = null;
       hook?.();
@@ -272,7 +298,6 @@ export function createInMemoryApprovalDaemon(): InMemoryApprovalDaemon {
       params: unknown,
       stillEligible?: () => boolean,
     ) => {
-      // As the route does once its session is up.
       const hook = dispatchHook;
       dispatchHook = null;
       hook?.();
@@ -284,7 +309,6 @@ export function createInMemoryApprovalDaemon(): InMemoryApprovalDaemon {
       params: unknown,
       stillEligible?: () => boolean,
     ) => {
-      // As the route does once its session is up.
       const hook = dispatchHook;
       dispatchHook = null;
       hook?.();
@@ -302,6 +326,7 @@ export function createInMemoryApprovalDaemon(): InMemoryApprovalDaemon {
     revise: route.reviseApprovalPolicyInDaemon,
     hostRelease: route.hostReleaseApprovalInDaemon,
     list: route.listApprovalsPendingInDaemon,
+    listEvery: route.listEveryApprovalPendingInDaemon,
     respond: route.respondApprovalInDaemon,
     dismiss: route.dismissApprovalInDaemon,
     secretInput: route.secretInputApprovalInDaemon,
@@ -316,6 +341,12 @@ export function createInMemoryApprovalDaemon(): InMemoryApprovalDaemon {
     route,
     beforeNextDispatch(hook: () => void): void {
       dispatchHook = hook;
+    },
+    afterNextFullList(hook: () => Promise<void> | void): void {
+      afterListHook = hook;
+    },
+    setListsEveryScope(offered: boolean): void {
+      listsEveryScope = offered;
     },
     holdNextOpen(): { readonly reached: Promise<void>; release(): void } {
       let notifyReached: () => void = () => undefined;
@@ -334,14 +365,46 @@ export function createInMemoryApprovalDaemon(): InMemoryApprovalDaemon {
       connection.abort();
       connection = new AbortController();
       active = 0;
-      module = createDaemonApprovalPendingModule();
+      module = createModule();
+    },
+    dropConnection(): void {
+      connection.abort();
+      connection = new AbortController();
+    },
+    async revisePolicy(): Promise<void> {
+      await call('instructions', 'core.approval.pending.revise', {
+        verdicts: [],
+      });
+    },
+    async openFromTurn({ signal, ...request }) {
+      const { params, result } =
+        CORE_APPROVAL_PENDING_INSTRUCTION_DEFINITIONS[
+          'core.approval.pending.open'
+        ];
+      const handler =
+        module.handlers.instructions['core.approval.pending.open'];
+      if (!handler) throw new Error('no handler for open');
+      return result.parse(
+        await handler(
+          params.parse({
+            ...request,
+            sessionKey: 'chatTurn:turn-1',
+            delivery: 'wait',
+          }),
+          {
+            requestId: `request-${nextRequest++}`,
+            caller: DAEMON_TURN_CALLER,
+            metadata: {},
+            signal: signal ?? new AbortController().signal,
+          },
+        ),
+      );
     },
   };
 }
 
 let shared: InMemoryApprovalDaemon | null = null;
 
-/** One daemon per test file, shared by the `jest.mock` factory and the tests. */
 export function sharedApprovalDaemon(): InMemoryApprovalDaemon {
   shared ??= createInMemoryApprovalDaemon();
   return shared;

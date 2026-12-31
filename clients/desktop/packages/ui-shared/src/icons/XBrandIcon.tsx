@@ -5,7 +5,6 @@ interface XBrandIconProps {
   size?: IconSize | number;
 }
 
-/** Monochrome X (formerly Twitter) wordmark glyph, per the official brand mark. */
 export function XBrandIcon({ size = 'lg' }: XBrandIconProps): JSX.Element {
   const dimension = isIconSize(size) ? ICON_SIZE_PX[size] : size;
   return (

@@ -8,7 +8,6 @@ import {
   GlyphSection,
 } from './MarkersLabPage';
 
-/** Sheets that gather several specimens, for the components library. */
 export function MarkersSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-8">

@@ -3,16 +3,29 @@ import {
   LOCAL_INFORMATION_REFUSAL,
   SUBAGENT_REFUSAL,
 } from '@canopy/core-runtime/node/agent/daemon-host-protocol';
+import type { BotAppToolGate } from '@canopy/core-runtime/node/bots/approvals-module';
+import { ambientClaudeToolRefusal } from '@canopy/protocol/bots/ambient-turn-tools';
+import { BOT_DAEMON_TOOL_RULES } from '@canopy/protocol/bots/daemon-bot-tools';
+import { buildInjectedToolNamesForBrand } from '@canopy/protocol/brand';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import {
   BotToolCheckParamsSchema,
+  WORKER_AGENT_BOT_APP_TOOLS,
+  WORKER_AGENT_BOT_DAEMON_TOOLS,
   type BotToolCheckParams,
   type CanopyAgentCustodyMode,
   type BotToolCheckResult,
+  type BotTurnOrigins,
+  type WorkerAgentBotAppTool,
+  type WorkerAgentBotDaemonTool,
+  type WorkerAgentBotTool,
   type WorkerAgentTurnScope,
 } from '@canopy/protocol/canopy-core';
 import type { DaemonClaudeHostTurn } from './agent-claude-host-ports';
-import type { DaemonTurnStarter } from './chat-turn-starter';
+import type { DaemonBotTurn, DaemonBotTurnReader } from './bots-turn-origins';
+import { type DaemonTurnStarter, mayUseChatTools } from './chat-turn-starter';
+import { outsideEventToolRefusal } from './outside-event-tools';
+import type { ProjectTurnGate } from './project-turn-tools';
 
 export const DAEMON_REFUSED_DELEGATE_TOOLS: readonly string[] = Object.freeze([
   'Agent',
@@ -24,7 +37,6 @@ export const DAEMON_REFUSED_DELEGATE_TOOLS: readonly string[] = Object.freeze([
   'RemoteTrigger',
 ]);
 
-// The CLI can handle a slash command directly, without invoking a tool.
 export function serviceCommandRefusal(
   text: string,
   custody: CanopyAgentCustodyMode,
@@ -40,7 +52,6 @@ export function serviceCommandRefusal(
     /^\s*\/(?:ultrareview|(?:code-review|review)\s+ultra)(?:\s|$)/i.test(text)
   )
     return CLOUD_REVIEW_REFUSAL;
-  // Neither session loads user or project skills. Plugin names stay qualified.
   if (/^\s*\/(?:code-review|review)(?:\s|$)/i.test(text))
     return SUBAGENT_REFUSAL;
   return null;
@@ -59,19 +70,22 @@ function isReviewSkill(input: unknown): boolean {
 export const DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE =
   'This Bot chat cannot use tools on the daemon agent host.';
 
-export const DAEMON_CLAUDE_TURN_STARTER_UNKNOWN =
-  "This turn cannot use tools on the daemon agent host, because it isn't known who started it.";
+export const DAEMON_CLAUDE_BOT_ANSWERS_LATER =
+  "This tool isn't available in a Bot chat, because it could start an answer later that has the person's shell variables. Use the Bot's own ScheduleWakeup, SetupWatchers or WatchCommand instead.";
 
-/** Reads who started a turn of a chat outside a Bot's project. */
+const STARTS_AN_ANSWER_LATER: ReadonlySet<string> = new Set([
+  'CronCreate',
+  'Monitor',
+]);
+
+export const DAEMON_CLAUDE_TURN_STARTER_UNKNOWN =
+  "The tool didn't run, because it isn't known who started this turn. Send a new message to continue.";
+
 export type DaemonTurnStarterReader = (
   scope: WorkerAgentTurnScope,
   messageId: string,
 ) => Promise<DaemonTurnStarter>;
 
-/**
- * The starter read of one turn (CAN-10760 R7a). None without an approval
- * port: nothing behind the gate would check the tool, so it stays shut.
- */
 export function ordinaryTurnStarter(
   options: {
     readonly approvals?: unknown;
@@ -89,15 +103,91 @@ export function ordinaryTurnStarter(
 export type DaemonBotToolCheck = (
   params: BotToolCheckParams,
   signal: AbortSignal,
+  turn: BotTurnOrigins,
 ) => Promise<BotToolCheckResult>;
 
-// A bound question is still the only tool served by the daemon's Canopy
-// route. A Bot mode allow does not replace the ordinary approval broker.
-//
-// Outside a Bot's project, `starter` says whose turn it is (CAN-10760 R7a). An
-// ordinary one passes here with no answer of its own: the approval check that
-// follows decides the tool. A turn a Bot started keeps the refusal, and one
-// whose starter is not known is refused.
+export type DaemonBotOwnToolCheck = BotAppToolGate['check'];
+
+export interface HeldBotTurn {
+  readonly checkOwnTool?: DaemonBotOwnToolCheck;
+  readonly read: () => Promise<DaemonBotTurn>;
+  readonly toolPrefix: string;
+  readonly ownToolsAskLater?: true;
+}
+
+const BOT_APP_TOOL_NAMES: Readonly<Record<WorkerAgentBotAppTool, string>> = {
+  dispatch_action: 'DispatchAction',
+  search_actions: 'SearchActions',
+  get_current_ui_state: 'GetCurrentUiState',
+  show_capabilities: 'ShowCapabilities',
+  start_forked_agent: 'StartForkedAgent',
+  run_approved_action: 'RunApprovedAction',
+  run_check: 'RunCheck',
+  search_deferred_tools: 'SearchDeferredTools',
+  load_deferred_tools: 'LoadDeferredTools',
+  get_github_pull_request_status: 'GetGitHubPullRequestStatus',
+  set_auto_archive: 'SetChatAutoArchive',
+  set_work_entry_auto_delete: 'SetWorkEntryAutoDelete',
+  set_project_work_entry_auto_delete: 'SetProjectWorkEntryAutoDelete',
+  save_memory: 'SaveMemory',
+  search_memory: 'SearchMemory',
+  read_memory: 'ReadMemory',
+};
+
+const botToolPrefix = (namespace: string): string =>
+  buildInjectedToolNamesForBrand({ tools: { namespace } }).appAdvisor
+    .claudeNamespacePrefix;
+
+export function botAppToolNames(
+  namespace: string,
+): ReadonlyMap<string, WorkerAgentBotAppTool> {
+  const prefix = botToolPrefix(namespace);
+  return new Map(
+    WORKER_AGENT_BOT_APP_TOOLS.map((tool) => [
+      `${prefix}${BOT_APP_TOOL_NAMES[tool]}`,
+      tool,
+    ]),
+  );
+}
+
+function botDaemonToolNames(
+  prefix: string,
+): ReadonlyMap<string, WorkerAgentBotDaemonTool> {
+  return new Map(
+    WORKER_AGENT_BOT_DAEMON_TOOLS.map((tool) => [
+      `${prefix}${BOT_DAEMON_TOOL_RULES[tool].name}`,
+      tool,
+    ]),
+  );
+}
+
+export function botTurnToolNames(
+  namespace: string,
+): ReadonlyMap<string, WorkerAgentBotTool> {
+  return new Map<string, WorkerAgentBotTool>([
+    ...botAppToolNames(namespace),
+    ...botDaemonToolNames(botToolPrefix(namespace)),
+  ]);
+}
+
+export function botTurnOf(
+  options: {
+    readonly botTurn?: DaemonBotTurnReader;
+    readonly checkOwnBotTool?: DaemonBotOwnToolCheck;
+    readonly toolsNamespace: string;
+  },
+  scope: WorkerAgentTurnScope,
+  messageId: string,
+): HeldBotTurn | undefined {
+  const { botTurn, checkOwnBotTool, toolsNamespace } = options;
+  if (!botTurn || !isBotProjectId(scope.workspaceId)) return undefined;
+  return {
+    read: () => botTurn(scope, messageId),
+    toolPrefix: botToolPrefix(toolsNamespace),
+    ...(checkOwnBotTool && { checkOwnTool: checkOwnBotTool }),
+  };
+}
+
 export function bindClaudeBotTools(
   scope: WorkerAgentTurnScope,
   check: DaemonBotToolCheck | undefined,
@@ -106,13 +196,13 @@ export function bindClaudeBotTools(
   question: () => string | undefined,
   starter: (() => Promise<DaemonTurnStarter>) | undefined,
   custody: CanopyAgentCustodyMode,
+  botTurn?: () => HeldBotTurn | undefined,
+  project?: () => ProjectTurnGate | undefined,
 ): DaemonClaudeHostTurn['botModeToolRefusal'] {
   return async (chat, toolName, toolInput) => {
     const deny = DAEMON_CLAUDE_BOT_TOOLS_UNAVAILABLE;
     try {
       if (signal.aborted || !active()) return deny;
-      // Native tools bypass managed delegation. Neither a Bot grant nor an
-      // ordinary approval can authorize a child on the service's own login.
       if (
         custody === 'daemon' &&
         (DAEMON_REFUSED_DELEGATE_TOOLS.includes(toolName) ||
@@ -129,20 +219,74 @@ export function bindClaudeBotTools(
         const refusal = serviceCommandRefusal(toolInput.prompt, custody);
         if (refusal) return refusal;
       }
+      const bot = isBotProjectId(scope.workspaceId);
+      if (bot && STARTS_AN_ANSWER_LATER.has(toolName))
+        return DAEMON_CLAUDE_BOT_ANSWERS_LATER;
+      const own = bot ? botTurn?.() : undefined;
+      const held = await own?.read();
+      if (bot && (!held || signal.aborted || !active())) return deny;
+      if (own && held?.ambient) {
+        const refusal = ambientClaudeToolRefusal(
+          toolName,
+          toolInput,
+          own.toolPrefix,
+        );
+        if (refusal !== null) return refusal;
+      }
       if (question() === toolName) return null;
+      if (
+        own &&
+        held &&
+        (WORKER_AGENT_BOT_APP_TOOLS.some(
+          (tool) => toolName === `${own.toolPrefix}${BOT_APP_TOOL_NAMES[tool]}`,
+        ) ||
+          (own.ownToolsAskLater &&
+            botDaemonToolNames(own.toolPrefix).has(toolName)))
+      )
+        return held.unknown === true ? deny : null;
       if (
         chat.projectId !== scope.workspaceId ||
         chat.worktreeId !== scope.worktreeId ||
         chat.chatId !== scope.chatId
       )
         return deny;
-      if (!isBotProjectId(scope.workspaceId)) {
+      if (!held) {
         if (!starter) return deny;
+        const gate = project?.();
+        if (gate) {
+          const { toolUseId, cwd } = chat;
+          const refusal = await gate({ toolName, toolInput, toolUseId, cwd });
+          return signal.aborted || !active() ? deny : refusal;
+        }
         const started = await starter();
         if (signal.aborted || !active() || started === 'bot') return deny;
-        return started === 'ordinary'
+        if (started === 'outside_event_held') {
+          const refusal = await outsideEventToolRefusal(toolName, toolInput);
+          return signal.aborted || !active() ? deny : refusal;
+        }
+        return mayUseChatTools(started)
           ? null
           : DAEMON_CLAUDE_TURN_STARTER_UNKNOWN;
+      }
+      const daemonTool =
+        own?.checkOwnTool && botDaemonToolNames(own.toolPrefix).get(toolName);
+      if (own?.checkOwnTool && daemonTool) {
+        if (held.unknown === true) return deny;
+        const { refusal } = await own.checkOwnTool(
+          {
+            chat: {
+              projectId: scope.workspaceId,
+              worktreeId: scope.worktreeId,
+              chatId: scope.chatId,
+            },
+            tool: daemonTool,
+            input: toolInput,
+            toolUseId: chat.toolUseId || null,
+          },
+          held.origins,
+          signal,
+        );
+        return signal.aborted || !active() ? deny : refusal;
       }
       if (!check) return deny;
       const params = BotToolCheckParamsSchema.parse({
@@ -155,7 +299,7 @@ export function bindClaudeBotTools(
         toolInput,
         toolUseId: chat.toolUseId || null,
       });
-      const result = await check(params, signal);
+      const result = await check(params, signal, held.origins);
       if (signal.aborted || !active()) return deny;
       return result.refusal === null ? null : result.refusal || deny;
     } catch {

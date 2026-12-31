@@ -31,7 +31,6 @@ export const AppErrorCopySchema = z
     description: z.string().min(1).max(1024).optional(),
   })
   .strict();
-/** System error code (`EACCES`, `ERR_*`). Telemetry never coerces or truncates. */
 export const AppErrorErrnoSchema = z
   .string()
   .max(64)
@@ -48,7 +47,6 @@ const BUILT_IN_ERROR_CLASSES: ReadonlySet<string> = new Set([
   'AbortError',
   'TimeoutError',
 ]);
-/** Built-in names or a conventionally named product class; nothing else. */
 export const AppErrorClassSchema = z
   .string()
   .refine(

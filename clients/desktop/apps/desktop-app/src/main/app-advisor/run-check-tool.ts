@@ -1,20 +1,3 @@
-/**
- * CAN-10170 RC3 (Bot modes): the `RunCheck` tool. It ties RC1's plan, RC2's
- * reads and runner and the S3b gate together for one call:
- *
- * - The checkout comes from `{projectId, worktreeId, repo}` of a Code
- *   project, and the git dir is the one Canopy recorded for that repository
- *   (R3, R6). A Bot home, a Cowork project or an unknown worktree is
- *   `not_a_package`.
- * - The gate classifies the call from its plan, resolved at most once (R7);
- *   the handler runs that same frozen plan.
- * - Right before spawn the runner resolves the plan again from fresh reads
- *   and the mode is read again, so a lowered mode or a changed trusted set
- *   between plan and spawn runs nothing.
- *
- * Every refusal is a fixed sentence per reason; program output is returned
- * as output, never inside a message Canopy composes (R9).
- */
 import { realpath } from 'node:fs/promises';
 import {
   runCheckInputSchema,
@@ -47,7 +30,6 @@ export type RunCheckResolution =
 const realpathOrNull = (path: string): Promise<string | null> =>
   realpath(path).catch(() => null);
 
-/** Resolves one call from fresh reads: its checkout, then its plan. */
 export async function resolveRunCheckCall(
   rawInput: unknown,
 ): Promise<RunCheckResolution> {
@@ -69,19 +51,15 @@ export async function resolveRunCheckCall(
     : result;
 }
 
-/**
- * The call's plan: resolved on first use and at most once, so the gate and
- * the handler see the same object (R7). A resolution that throws runs
- * nothing.
- */
 export function onceRunCheckPlan(
   resolve: () => Promise<RunCheckResolution>,
 ): () => Promise<RunCheckResolution> {
   let pending: Promise<RunCheckResolution> | undefined;
   return () =>
-    (pending ??= resolve().catch(
-      (): RunCheckResolution => ({ ok: false, reason: 'not_a_package' }),
-    ));
+    (pending ??= resolve().catch((): RunCheckResolution => ({
+      ok: false,
+      reason: 'not_a_package',
+    })));
 }
 
 const REFUSALS: Readonly<Record<RunCheckRefusal | RunCheckRunRefusal, string>> =
@@ -130,21 +108,12 @@ function refusal(reason: RunCheckRefusal | RunCheckRunRefusal): {
 
 export type RunCheckToolDeps = {
   readonly isEnabled: () => boolean;
-  /** Fresh reads on every call: the re-checks around the run. */
   readonly resolveAgain: () => Promise<RunCheckResolution>;
-  /** The gate's dependencies; the production gate's when absent. */
   readonly gate?: BotModeGateDeps;
   readonly spawn?: RunCheckSpawn;
   readonly signal?: AbortSignal;
 };
 
-/**
- * Runs the plan `plan()` resolved, after the gate allowed it. The runner
- * calls `currentDigest` right before spawn and once after exit. Before
- * spawn a fresh plan with another digest runs nothing (`plan_changed`), and
- * for an unchanged one the mode is read again, so a mode lowered since the
- * gate refuses with the gate's own refusal and spawns nothing.
- */
 export async function runCheckTool(
   destination: BotChat,
   rawArgs: unknown,
@@ -163,15 +132,12 @@ export async function runCheckTool(
     currentDigest: async () => {
       const first = !atSpawn.checked;
       atSpawn.checked = true;
-      // Switched off since the gate: nothing re-checks the mode, so nothing runs.
       if (first && !deps.isEnabled()) {
         atSpawn.switchedOff = true;
         return null;
       }
       const fresh = await deps.resolveAgain();
       if (!fresh.ok) return null;
-      // Only the plan that will run is classed again: a changed one is
-      // `plan_changed` before the mode is read.
       if (first && fresh.plan.planDigest === resolved.plan.planDigest) {
         atSpawn.refusal = await botModeRefusal(
           destination,

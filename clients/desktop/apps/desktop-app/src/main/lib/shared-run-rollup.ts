@@ -1,12 +1,6 @@
 import type { AgentAuditEntry } from '@canopy/execution-engine/types/observability';
 import type { SharedRunRollup } from '@canopy/protocol/runs';
 
-/**
- * Sum a finished chat session's audit entries into a run rollup snapshot
- * (CAN-395). Pure — no Electron/IO imports — so it can be unit-tested in
- * isolation. `provider`/`model`/`status` come from the latest (last) entry; the
- * caller passes entries in oldest-first order.
- */
 export function rollupFromEntries(entries: AgentAuditEntry[]): SharedRunRollup {
   let inputTokens = 0;
   let outputTokens = 0;

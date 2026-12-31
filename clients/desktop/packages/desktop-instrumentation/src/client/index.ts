@@ -21,7 +21,6 @@ import {
 import { buildPostHogSessionRecordingOptions } from './posthog-replay-options';
 import { maskReplaySnapshotData } from './posthog-replay-stylesheets';
 
-/** The session recording options the desktop starts PostHog with. */
 export { buildPostHogSessionRecordingOptions } from './posthog-replay-options';
 import { POSTHOG_CLICK_INIT_OPTIONS } from './posthog-autocapture-options';
 import { createPostHogScreenTracker } from './posthog-screen-tracking';
@@ -88,9 +87,7 @@ type ExceptionReporter = (
 function safelyInvoke(callback: () => void): void {
   try {
     callback();
-  } catch {
-    // Instrumentation must never affect the app path.
-  }
+  } catch {}
 }
 
 let disposePostHog: (() => void) | undefined;
@@ -100,16 +97,13 @@ let reportPostHogAppError: AppErrorReporter | undefined;
 let reportPostHogException: ExceptionReporter | undefined;
 let posthogAppErrorSession: AppErrorTelemetrySessions['posthog'];
 let isPostHogOperationStartEligible: (() => boolean) | undefined;
-/** Bounds operations that finish while the SDK is still initializing. */
 const MAX_PENDING_POSTHOG_OPERATIONS = 50;
-/** Bounds handled errors reported while the SDK is still initializing. */
 const MAX_PENDING_POSTHOG_EXCEPTIONS = 20;
 let posthogInitialization:
   | Promise<DesktopInstrumentationInitResult>
   | undefined;
 
 export function disposePostHogInstrumentationClient(): void {
-  // Pending summaries need the provider this is about to tear down.
   disposeClientAppErrorHandler();
   const dispose = disposePostHog;
   disposePostHog = undefined;
@@ -140,8 +134,6 @@ async function initializePostHogClient(
   let posthog: PostHog | undefined;
   let account: PostHogAccountTracker | undefined;
   let releaseIdentityWait: (() => void) | undefined;
-  // Before the first snapshot, buffer; afterwards each category follows the
-  // LaunchDarkly capture flag and the member's effective usage-data choice.
   const eventsPermitted = (): boolean =>
     waitingForFlags ||
     (flags?.captureEnabled === true && flags.productAnalytics === true);
@@ -156,14 +148,10 @@ async function initializePostHogClient(
     if (disposed) return;
     if (!posthog || !controller) {
       if (!eventsPermitted()) return;
-      // Flag-store hydration need not wait for the SDK or its host identity.
-      // Retain current state, not an unbounded history of startup snapshots.
       pendingEvaluations.set(key, value);
       return;
     }
     if (!controller.allowsEvent('$feature_flag_called')) return;
-    // A disconnected session bridge drops the SDK event in before_send.
-    // Leave this value eligible for the next evaluation after recovery.
     if (!session?.allowsCapture()) return;
     if (reportedEvaluations.has(key) && reportedEvaluations.get(key) === value)
       return;
@@ -203,8 +191,6 @@ async function initializePostHogClient(
     error: unknown;
     properties: DesktopInstrumentationContext | undefined;
   }> = [];
-  // Handled errors only. SDK autocapture owns uncaught errors and rejections,
-  // which before_send drops until the capture flag is known.
   const reportException: ExceptionReporter = (error, properties) => {
     if (disposed) return;
     if (!posthog || !controller) {
@@ -273,11 +259,8 @@ async function initializePostHogClient(
       options.posthogAccount,
       (): void => undefined,
     );
-    // Subscribe before reading, and never let a stale read undo a push.
     unsubscribe = options.posthogFlags?.onSnapshotChanged((next) => {
       if (disposed) return;
-      // Close disabled-period folds while both the reporter and controller
-      // still reject errors. The first eligible recurrence gets its own record.
       if (!errorsPermitted() && next.captureEnabled && next.errorReports) {
         appErrorHandler?.flush();
       }
@@ -297,14 +280,9 @@ async function initializePostHogClient(
     try {
       const initialFlags = await options.posthogFlags?.getSnapshot();
       if (revision === initialRevision) flags = initialFlags;
-    } catch {
-      // Unknown configuration is not the LaunchDarkly-unconfigured mode.
-      // Remain closed; a later authoritative push can recover capture.
-    }
+    } catch {}
     waitingForFlags = false;
     discardRefusedPending();
-    // Asking the host for the identity creates `posthog-context.json`, so
-    // wait while both categories are closed; a later push or dispose ends it.
     if (!disposed && !eventsPermitted() && !errorsPermitted()) {
       await new Promise<void>((resolve) => {
         releaseIdentityWait = resolve;
@@ -313,8 +291,6 @@ async function initializePostHogClient(
     }
     if (disposed)
       return { enabled: false, provider: 'posthog', reason: 'disabled' };
-    // The host owns this provider-specific UUID. Neither the SDK's own random
-    // identity nor the account identity may be used as a fallback.
     const [module, anonymousId] = await Promise.all([
       import('posthog-js/dist/module.full.no-external'),
       options.getPostHogAnonymousId?.(),
@@ -353,7 +329,6 @@ async function initializePostHogClient(
         sessionID: session.sessionId,
       },
       opt_out_capturing_by_default: true,
-      // Uncaught errors and unhandled rejections; console errors stay off.
       capture_exceptions: true,
       capture_performance: false,
       enable_recording_console_log: false,
@@ -365,8 +340,6 @@ async function initializePostHogClient(
       capture_pageview: false,
       capture_pageleave: false,
       person_profiles: 'identified_only',
-      // No remote configuration or extensions are needed for explicit events.
-      // Pin both switches so an SDK/project default cannot add a CDN request.
       advanced_disable_flags: true,
       disable_external_dependency_loading: true,
       property_denylist: [...POSTHOG_PROPERTY_DENYLIST],
@@ -395,8 +368,6 @@ async function initializePostHogClient(
                 return null;
             }
           }
-          // Main alone owns the installation profile. SDK-cached person
-          // properties must not restore an earlier account on a later event.
           const properties: Record<string, unknown> = { ...event.properties };
           delete properties.$set;
           delete properties.$set_once;
@@ -410,8 +381,6 @@ async function initializePostHogClient(
           const envelope = { ...event };
           delete envelope.$set;
           delete envelope.$set_once;
-          // The account domain and person profile follow Usage analytics,
-          // not Error reports, as they do in main.
           const domain = eventsPermitted() ? account?.domain : undefined;
           return (
             session?.filter(
@@ -441,7 +410,6 @@ async function initializePostHogClient(
             ) ?? null
           );
         } catch {
-          // Fail closed: the SDK otherwise retains an event when a hook throws.
           return null;
         }
       },
@@ -505,7 +473,6 @@ async function initializePostHogClient(
   } catch {
     dispose();
     if (disposePostHog === dispose) disposePostHog = undefined;
-    // Never the error's message: it can quote paths or received values.
     return { enabled: false, provider: 'posthog', reason: failureReason };
   }
 }
@@ -522,7 +489,6 @@ function forwardPostHogOperation(
   options: DesktopInstrumentationOperationOptions | undefined,
 ): void {
   safelyInvoke(() => {
-    // Finish even without a reporter so the start time is released.
     const operation = posthogOperations.finish(
       name,
       outcome,
@@ -584,11 +550,6 @@ export function failClientOperation(
   forwardPostHogOperation(name, { status: 'failure', failureReason }, options);
 }
 
-/**
- * Reports a handled error as a PostHog `$exception`. Uncaught errors and
- * unhandled rejections reach PostHog through SDK autocapture; do not route
- * them here as well, or each would be reported twice.
- */
 export function captureClientInstrumentationError(
   error: unknown,
   options?: DesktopInstrumentationErrorOptions,
@@ -645,14 +606,12 @@ function createClientAppErrorHandler(appVersion: string): AppErrorHandler {
   });
 }
 
-/** Created on first use so importing this module starts nothing. */
 export function getClientAppErrorHandler(): AppErrorHandler {
   if (appErrorHandler) return appErrorHandler;
   const appVersion = getDesktopInstrumentationConfig().appVersion ?? 'unknown';
   try {
     appErrorHandler = createClientAppErrorHandler(appVersion);
   } catch {
-    // An unusable build version must not stop errors from being classified.
     appErrorHandler = createClientAppErrorHandler('unknown');
   }
   return appErrorHandler;
@@ -664,12 +623,6 @@ let appErrorResolverRegistration: {
   readonly resolver: ClientAppErrorResolver;
 } | null = null;
 
-/**
- * Lets the host swap a caught value for the shape its origin already built, so
- * a failure another process recorded is not recorded again. The returned
- * uninstaller only removes its own registration, so a stale one cannot remove a
- * newer install.
- */
 export function setClientAppErrorResolver(
   resolver: ClientAppErrorResolver,
 ): () => void {
@@ -684,10 +637,6 @@ export function setClientAppErrorResolver(
 const MAX_VIEWED_APP_ERROR_REFERENCES = 128;
 const viewedAppErrorReferences = new Set<string>();
 
-/**
- * `recordedBy` keeps this renderer from recording a second failure, which would
- * also lose its link to this session's replay. This marker keeps the link.
- */
 function linkRecordedAppErrorToSession(error: AppError): void {
   if (
     error.recordedBy === undefined ||
@@ -709,7 +658,6 @@ function linkRecordedAppErrorToSession(error: AppError): void {
   });
 }
 
-/** Never throws: a failed lookup keeps the caught value. */
 export function resolveClientAppError(value: unknown): unknown {
   try {
     const resolved = appErrorResolverRegistration?.resolver(value);
@@ -717,7 +665,6 @@ export function resolveClientAppError(value: unknown): unknown {
     safelyInvoke(() => linkRecordedAppErrorToSession(resolved));
     return resolved;
   } catch {
-    // The caught value still reaches the existing classification.
     return value;
   }
 }
@@ -732,9 +679,6 @@ export function reportClientAppError(
       options,
     );
   } catch (error) {
-    // Recovery must survive unavailable configuration, clocks or randomness.
-    // Do not recursively report a failure of the reporting infrastructure.
-    // Keep only its V8 frames: a validation message can quote received values.
     const failure = new Error('App error reporting failed');
     failure.stack = [failure.toString(), ...appErrorNativeFrames(error)].join(
       '\n',
@@ -744,12 +688,10 @@ export function reportClientAppError(
   }
 }
 
-/** Validated session links for an error caught right now. */
 export function readClientErrorTelemetry(): FeedbackReportTelemetry {
   return buildFeedbackReportTelemetry(appErrorSessions);
 }
 
-/** Flushes pending summaries; the next use reads current configuration. */
 export function disposeClientAppErrorHandler(): void {
   appErrorHandler?.dispose();
   appErrorHandler = undefined;

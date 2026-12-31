@@ -6,7 +6,6 @@ import {
   type InstallReceipt,
 } from '@canopy/protocol/install-receipt';
 
-/** The install receipts file's name under the data root. */
 export const RESOURCE_INSTALL_RECEIPTS_FILE_NAME =
   'resource-install-receipts.json';
 
@@ -65,7 +64,6 @@ function normalizeReceipt(receipt: InstallReceipt): InstallReceipt {
 }
 
 interface ReadReceiptFile extends ReceiptFile {
-  /** Accounts whose entry is not a list; non-strict reads skip them. */
   unreadableAccounts: string[];
 }
 
@@ -122,8 +120,6 @@ async function readReceipts(
         unreadableAccounts.push(account);
         return [account, []];
       }
-      // Mutations retain raw rows, including malformed or future-version data.
-      // Only lookup results are filtered and normalized.
       return [account, receipts];
     },
   );
@@ -154,8 +150,6 @@ async function readReceipts(
       throw new Error('Invalid pending skill receipts');
     const { revision, accountId, receipt, publishing } = pending;
     state.pendingSkills = { revision, accountId, receipt, publishing };
-    // Publish intent precedes all copies. If the daemon stops partway through,
-    // keep the provenance of any bytes that may already be visible.
     if (project && publishing) projectReceipt(state, accountId, receipt);
     return state;
   }
@@ -209,10 +203,6 @@ function projectReceipt(
   };
 }
 
-/**
- * Provenance lookups fail closed: a row this build cannot read may still
- * record an organization origin for the resource being looked up.
- */
 function assertNoUnreadableProvenance(
   state: ReadReceiptFile,
   family: string,
@@ -236,10 +226,6 @@ function assertNoUnreadableProvenance(
   if (unreadable) throw new Error('Unreadable resource install receipt');
 }
 
-/**
- * The receipt that names a local resource, under any account. A row this
- * build can't read that may name it fails the lookup closed.
- */
 async function findLocalInstallReceipt(
   file: string,
   family: string,
@@ -277,9 +263,6 @@ export {
 };
 export type { ReceiptFile };
 
-// A crash on either side of the config rename has a deterministic result.
-// Until compaction, the exact revision is the publication witness. A missing
-// file is an unpublished create. All other I/O and decoding failures fail closed.
 async function collectionPublished(
   file: string,
   localId: string,

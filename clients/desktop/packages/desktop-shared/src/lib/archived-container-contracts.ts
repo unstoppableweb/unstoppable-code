@@ -14,6 +14,8 @@ import type {
 } from '../types';
 import { worktreeNameOf } from '@canopy/protocol/worktree-reference';
 
+export { archivedGitStateVersion } from '@canopy/core-runtime/node/archive/io/archived-git-state';
+
 type UnknownRecord = Record<string, unknown>;
 
 function isRecord(value: unknown): value is UnknownRecord {
@@ -55,7 +57,6 @@ function hasOwn(value: UnknownRecord, key: string): boolean {
 const GIT_OBJECT_ID_RE = /^[0-9a-f]{40,64}$/;
 const ARCHIVED_GIT_REF_PREFIX = 'refs/app/archived-containers';
 
-/** Both pre-generation archives and isolated captures remain readable. */
 export function isArchivedGitSnapshotRef(
   workspaceId: string,
   containerId: string,
@@ -156,22 +157,6 @@ function hasValidManifestBase(value: UnknownRecord): boolean {
               isNonEmptyString(ref.connectionId)),
         )))
   );
-}
-
-/**
- * CAN-6776: 2 when any repository's snapshots ignore in-tree attributes.
- * Builds before it read only version 1 and would restore those snapshots with
- * the checkout's attributes, then purge the archive. Readers accept either
- * version whatever the policy.
- */
-export function archivedGitStateVersion(
-  repositories: readonly Pick<ArchivedGitRepositoryState, 'attributePolicy'>[],
-): ArchivedGitState['version'] {
-  return repositories.some(
-    (repository) => repository.attributePolicy !== undefined,
-  )
-    ? 2
-    : 1;
 }
 
 function isArchivedGitRepositoryState(
@@ -348,11 +333,6 @@ function isArchivedPullRequestCapture(
   );
 }
 
-/**
- * The archived row is the worktree the container was made from: its ID at
- * archive time is the container ID. A row saved before UUID IDs carries that
- * ID as `id`, and once normalized as its `storageKey`; a newer row as `uuid`.
- */
 function isContainerWorktreeRow(
   row: Record<string, unknown>,
   containerId: unknown,
@@ -361,7 +341,6 @@ function isContainerWorktreeRow(
   return row.uuid === containerId || row.storageKey === containerId;
 }
 
-/** Runtime validator for both persisted archive-manifest versions. */
 export function isArchivedContainerManifest(
   value: unknown,
 ): value is ArchivedContainerManifest {
@@ -624,11 +603,6 @@ function clonePullRequestCapture(
   };
 }
 
-/**
- * Whitelist projection from persisted metadata to the renderer contract.
- * Never replace this with a broad object spread: version 2 deliberately drops
- * Git object ids, refs, and absolute repository paths from `gitState`.
- */
 export function toArchivedContainerSummary(
   manifest: ArchivedContainerManifest,
 ): ArchivedContainerSummary {

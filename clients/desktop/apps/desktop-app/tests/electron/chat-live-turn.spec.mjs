@@ -19,55 +19,11 @@ import {
   startFakeAccountProxy,
 } from './fixtures/fake-account-proxy.mjs';
 
-// Live-turn pilot — proves the full E2E provider seam end to end:
-//
-//   composer send → chatStore.sendMessage IPC → Claude session spawns the
-//   bundled `claude` binary with the E2E `envOverride`
-//   (ANTHROPIC_BASE_URL=http://127.0.0.1:4011) → the binary POSTs the Anthropic
-//   Messages request to the shared mock server's `/v1/messages` SSE surface →
-//   the mock resolves the scenario registered under the `[Canopy-CPILOT]` marker
-//   embedded in the user message → the scripted assistant text streams back →
-//   the renderer's chat transcript renders it.
-//
-// This is the de-risk spec for the whole "live tier": every other live-turn
-// spec depends on this exact path working. It does NOT assert a seeded block —
-// the asserted assistant text can ONLY come from the mock provider answering
-// the live turn, so a green run is proof the bundled Claude SDK actually drove
-// a turn against the mock.
-//
-// Prereqs already wired by the harness (see launchCanopy.mjs / claude-session.ts
-// / mock-server/routes/llm.mjs):
-//   - `out/` is a `build:e2e` build (`__CANOPY_E2E__` compiled to true), so the
-//     `claude-session.ts` default `prepareInvocation` returns the mock
-//     `envOverride` only when `CANOPY_MOCK_LLM_BASE_URL` is set.
-//   - `launchCanopy` injects `CANOPY_MOCK_LLM_BASE_URL=http://127.0.0.1:4011`
-//     and `CANOPY_MOCK_API_KEY=mock` into the Electron env.
-//   - The bundled `claude` binary is staged at `.cache/bin/darwin-<arch>/claude`.
-//
-// ENVIRONMENT HYGIENE (why we scrub `CANOPY_*_BINARY_PATH` below):
-//   The dev binary directory is resolved by `getBundledBinDir()`
-//   (packages/execution-engine/src/pipelines/config-paths.ts). Its FIRST check is
-//   `getPipelineBundledBinDirOverride()`, which derives the bundled bin dir from
-//   any `CANOPY_<TOOL>_BINARY_PATH` override env var (CLAUDE/CODEX/GH/OLLAMA/RTK/
-//   RG/DICTATE). A machine with the packaged app installed exports e.g.
-//   `CANOPY_RTK_BINARY_PATH=/Applications/Canopy.app/Contents/Resources/bin/rtk`
-//   in the developer's login shell. `launchCanopy` spreads `process.env`, so that
-//   override leaks into the test Electron, repointing the WHOLE bin dir at
-//   `/Applications/Canopy.app/.../bin`. The bundled `claude` there belongs to a
-//   different (possibly quarantined) build and "exists but failed to launch",
-//   so every in-app SDK turn errors out before reaching the mock. Scrubbing the
-//   overrides from the parent process env BEFORE launch (launchCanopy reads
-//   `process.env` at spawn time) restores the dev `.cache/bin/<target>`
-//   resolution. This is harness/environment hygiene, not an app change.
-
 const WORKSPACE_ID = 'demo-ts-pnpm-vite';
 const WORKTREE_ID = 'demo-main';
 const WORKTREE_BRANCH = 'demo-main';
 
 const CONVERSATION_MARKER = 'Canopy-CPILOT';
-// No trailing punctuation: the assistant text streams into a markdown <span>,
-// and a trailing '.' is not reliably part of the same matched text node. A
-// punctuation-free phrase makes the transcript assertion deterministic.
 const ASSISTANT_REPLY = 'Greetings from the deterministic Canopy mock provider';
 
 test.describe('chat live turn (pilot)', () => {
@@ -76,12 +32,8 @@ test.describe('chat live turn (pilot)', () => {
       path.join(os.tmpdir(), 'canopy-chat-live-turn-'),
     );
 
-    // Phase 1: real git worktree (plain `ts-pnpm-vite` fixture).
     seedDemoWorkspaces({ userDataDir, apps: ['ts-pnpm-vite'] });
 
-    // Phase 1: a Claude-backed empty chat tab so the composer mounts ready to
-    // send. No seeded transcript blocks — the only assistant text in this spec
-    // must come from the live turn against the mock.
     seedWorktreeChat({
       userDataDir,
       workspaceId: WORKSPACE_ID,
@@ -90,9 +42,6 @@ test.describe('chat live turn (pilot)', () => {
       tabs: [{ id: 't1', title: 'Chat', model: 'sonnet' }],
     });
 
-    // Register the scripted conversation under the `[Canopy-CPILOT]` marker. The
-    // LLM route resolves the scenario from the marker found in the user message
-    // text, so the single scripted step drives the streamed reply.
     await registerScenario(DEFAULT_MOCK_BASE_URL, CONVERSATION_MARKER, {
       llm: {
         steps: [{ text: ASSISTANT_REPLY, stopReason: 'end_turn' }],
@@ -112,12 +61,9 @@ test.describe('chat live turn (pilot)', () => {
 
       await app.selectWorktree(WORKTREE_BRANCH);
 
-      // The Claude chat panel + composer mount.
       const panel = window.getByTestId('panel-content-chat');
       await expect(panel).toBeVisible();
 
-      // Type the marker-bearing message into the Slate composer (a
-      // contenteditable with role="textbox") and send it.
       const userMessage = `[${CONVERSATION_MARKER}] Say hello.`;
       const composer = window.getByRole('textbox').first();
       await expect(composer).toBeVisible();
@@ -126,16 +72,10 @@ test.describe('chat live turn (pilot)', () => {
 
       await window.getByRole('button', { name: 'Send message' }).click();
 
-      // The user message renders in the transcript once sent.
       await expect(panel.getByText(userMessage).first()).toBeVisible({
         timeout: 30_000,
       });
 
-      // The live turn is the real validator: the bundled `claude` binary POSTs
-      // to the mock and streams the scripted reply back. The SDK turn takes a
-      // few seconds (process spawn + handshake + stream), so allow a generous
-      // timeout. This text can ONLY originate from the mock provider, scoped to
-      // the chat transcript panel.
       await expect(panel.getByText(ASSISTANT_REPLY).first()).toBeVisible({
         timeout: 90_000,
       });
@@ -146,8 +86,6 @@ test.describe('chat live turn (pilot)', () => {
       await expect(
         window.getByTestId('chat-model-option-sonnet'),
       ).toHaveAttribute('aria-checked', 'true');
-      // Rows that would bill to AI Credits say so; Sonnet stays on its
-      // subscription, so its row carries no AI credits label.
       await expect(
         window.locator('[data-testid="chat-model-row-credits-sonnet"]:visible'),
       ).toHaveCount(0);
@@ -236,7 +174,6 @@ test('switches a Persistent Codex chat to Claude with the destination effort', a
     await picker.click();
     await selectModelOption(window, 'sonnet');
     await window.getByTestId('switch-chat-provider-confirm').click();
-    // The host can finish the switch even when the renderer fails to apply it.
     await expect(
       window.getByTestId('switch-chat-provider-dialog'),
     ).toBeHidden();
@@ -283,7 +220,6 @@ test('restores a resolved Sonnet chat as native Sonnet with subscription billing
     await expect(
       window.getByTestId('chat-model-option-sonnet'),
     ).toHaveAttribute('aria-checked', 'true');
-    // The restored Sonnet chat stays on its subscription.
     await expect(
       window.locator('[data-testid="chat-model-row-credits-sonnet"]:visible'),
     ).toHaveCount(0);
@@ -294,7 +230,6 @@ test('restores a resolved Sonnet chat as native Sonnet with subscription billing
     await selectModelOption(window, 'sonnet');
     await expect(picker).toContainText('Sonnet 5.6');
 
-    // The previous Sonnet generation stays selectable under Claude's More.
     await picker.click();
     await expect(
       window.getByTestId('chat-model-option-claude-sonnet-5-5'),
@@ -311,7 +246,6 @@ test('restores a resolved Sonnet chat as native Sonnet with subscription billing
   }
 });
 
-// Chat routing must honor the selected billing account over filesystem defaults.
 const PROXY_MARKER = 'Canopy-CPROXYROUTE';
 const PROXY_FIRST_REPLY = 'Served through the account proxy';
 const PROXY_SECOND_REPLY = 'Still on the same proxy account';
@@ -354,7 +288,6 @@ test('a Claude chat uses the account proxy over its default proxy and records th
       ],
     },
   });
-  // Claude is signed in on this computer, so the chat can choose it.
   const authKey = `account-proxy-routing-${randomUUID()}`;
   await registerScenario(DEFAULT_MOCK_BASE_URL, authKey, {
     authUsage: { scenario: 'authed-low-usage' },
@@ -382,7 +315,6 @@ test('a Claude chat uses the account proxy over its default proxy and records th
     const app = new CanopyAppDriver(window);
     await app.waitForShell({ timeout: 30_000 });
 
-    // Connect through account-proxy:connect, as Settings does.
     const connected = await window.evaluate(
       ({ url, key }) =>
         window.api.accountProxy.connect({ url, managementKey: key }),
@@ -424,7 +356,6 @@ test('a Claude chat uses the account proxy over its default proxy and records th
         proxy.requests.some((entry) => entry.path.includes('/oauth/')),
       ).toBe(false);
     });
-    // This device added its own client key next to the existing one.
     const clientKeys = proxy.state.config.access['api-keys'];
     expect(clientKeys).toHaveLength(2);
     expect(clientKeys[0]).toBe('ck-e2e-client');
@@ -453,20 +384,16 @@ test('a Claude chat uses the account proxy over its default proxy and records th
     );
     expect(messages.length).toBeGreaterThanOrEqual(2);
     for (const entry of messages) {
-      // The broker sends the device key; the harness never had it.
       expect(entry.authorization).toBe(`Bearer ${deviceKey}`);
-      // The session id is stable and does not reveal the chat's location.
       expect(entry.sessionId).toMatch(/^canopy-[a-f0-9]{32}$/);
       expect(entry.sessionId).toBe(messages[0].sessionId);
       expect(entry.sessionId).not.toContain(WORKTREE_ID);
       expect(entry.canopyHeaders).toEqual([]);
     }
-    // Session affinity: every turn of the chat stayed on one account.
     const served = new Set(messages.map((entry) => entry.authIndex));
     expect(served.size).toBe(1);
     const [authIndex] = [...served];
 
-    // The renderer names the chat's worktree by its ID, its row UUID.
     const sessionAccounts = await window.evaluate(
       (chat) => window.api.accountProxy.sessionAccounts(chat),
       {
@@ -489,8 +416,6 @@ test('a Claude chat uses the account proxy over its default proxy and records th
     ]);
     expect(sessionAccounts[0].requests).toBeGreaterThanOrEqual(2);
 
-    // The chat's turns recorded the account, and the usage popover names it
-    // with its share of the turns and an estimate (CAN-4021).
     await panel.getByTestId('usage-indicator').click();
     const accounts = window
       .getByTestId('usage-indicator-popover')
@@ -501,19 +426,12 @@ test('a Claude chat uses the account proxy over its default proxy and records th
     await expect(accounts).toContainText('100% of turns');
     await window.keyboard.press('Escape');
 
-    // The route main reported for the chat's session outranks the route new
-    // work on this device would now take, so disconnecting the proxy does not
-    // move the open session to the user's own plan (CAN-4022).
     await window.evaluate(() => window.api.accountProxy.disconnect());
     await panel.getByTestId('usage-indicator').click();
     await expect(window.getByTestId('usage-indicator-popover')).toBeVisible();
     await expect(accounts).toContainText('100% of turns');
     await window.keyboard.press('Escape');
 
-    // A chat pinned to an account this chat never used sends its next turn
-    // to that account alone, through the account's own model prefix, and
-    // the popover keeps showing the choice (CAN-10365). The popover reads
-    // account-proxy:chat-pin and its Pin action sends account-proxy:set-chat-pin.
     await test.step('pinning a never-used proxy account routes the chat to it', async () => {
       const teamKey = proxy.state.config['api-keys'].claude[0];
       teamKey.prefix = 'team-key';
@@ -557,9 +475,6 @@ test('a Claude chat uses the account proxy over its default proxy and records th
       }
     });
 
-    // The same popover offers the computer's own Claude login for this
-    // chat only (CAN-10320): choosing it replaces the pin, and the chat's
-    // next turn starts a session without the proxy, so nothing reaches it.
     await test.step('choosing the Claude login takes the chat off the proxy', async () => {
       await panel.getByTestId('usage-indicator').click();
       const direct = accounts.getByTestId('usage-indicator-account-direct');

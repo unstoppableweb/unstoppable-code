@@ -19,46 +19,25 @@ import {
 import type { VaultIntentDraft } from './store-records';
 import { refuseVaultWrite, type VaultWriteRefusal } from './write-refusal';
 
-/*
- * `delete` on the durable store (CAN-4500 unit D2), in this synchronous order:
- * validate, close admission, write the delete intent, then the hold point,
- * and the tombstone after it. Nothing here needs the vault key: the receipt
- * is a keyless hash and the tombstone carries no secret. An accepted delete
- * supersedes every put and earlier delete on its entry that has not
- * committed. On a reopened store, unit E writes each accepted intent an
- * uncertain write lost, and `reconcile` applies tombstones that landed.
- */
-
-/** The check that refused a delete, in reporting order. */
 export type VaultDeleteRefusalStep =
   | 'validation'
   | 'managed_family'
   | 'not_found'
   | 'idempotency'
   | 'revision'
-  /** The delete intent was not written; the entry stays closed in-process. */
   | 'intent';
 
 export interface VaultDeleteHooks {
-  /** Test seam: awaited at each delete's hold point, after its intent is durable. */
   readonly holdDelete?: (sequence: number) => Promise<void>;
-  /** Observes every refused delete; it cannot change the outcome. */
   readonly onDeleteRefused?: (
     refusal: VaultWriteRefusal<VaultDeleteRefusalStep>,
   ) => void;
 }
 
-/**
- * The delete that superseded a write, whose intent may still be lost; null
- * when the store's records show the supersession.
- */
 type VaultSupersession = { readonly sequence: number | null } | null;
 
-/** The put path's side of the keys and entries both paths share. */
 interface VaultDeletePuts {
-  /** True when the receipt key names an accepted put. */
   hasKey(key: string): boolean;
-  /** Fences every put on the entry that has not committed. */
   supersede(entryId: string, by: VaultSupersession): void;
 }
 
@@ -66,28 +45,20 @@ interface VaultDeletePathOptions extends VaultDeleteHooks {
   readonly view: VaultReadView;
   readonly store: VaultStore;
   readonly receiptKey: (family: string, idempotencyKey: string) => string;
-  /** Reopens a faulted store and writes lost delete intents; never throws. */
   readonly recover: () => void;
   readonly puts: VaultDeletePuts;
-  /**
-   * The family's custody record fence (CF-0b): its CAS commits in the delete
-   * intent's transaction. Throws when the record no longer matches.
-   */
   readonly custodyIntent?: (
     draft: VaultIntentDraft,
   ) => VaultMigrationUpdate | undefined;
 }
 
 interface VaultDeletePath {
-  /** True when the receipt key names an accepted delete. */
   hasKey(key: string): boolean;
   delete(
     family: string,
     request: VaultDeleteRequest,
   ): Promise<VaultDeleteOutcome>;
-  /** Writes each accepted intent an uncertain write lost, on an open store. */
   recordUnrecorded(): void;
-  /** Settles each uncertain tombstone from the records, as a restart would. */
   reconcile(): void;
 }
 
@@ -107,25 +78,19 @@ type Retained =
   | { readonly kind: 'outcome_unknown' }
   | { readonly kind: 'superseded' };
 
-/** An accepted delete key and the outcome it replays. */
 interface DeleteReceipt {
   readonly family: string;
   readonly idempotencyKey: string;
   readonly entryId: string;
   readonly expectedRevision: number;
   readonly hash: Uint8Array;
-  /** Null while the intent write is uncertain, until a reopened store shows it. */
   sequence: number | null;
-  /** Set once a later accepted delete owns the entry. */
   superseded: boolean;
-  /** The first delete that superseded it. */
   supersededBy: VaultSupersession;
-  /** Set while its tombstone write was uncertain and nothing has settled it. */
   tombstoneUncertain: boolean;
   outcome: Retained;
 }
 
-/** Reads each request field once; anything outside its bounds is a TypeError. */
 function snapshotDelete(request: VaultDeleteRequest): DeleteInput {
   const { idempotencyKey, ...params } = request;
   if (
@@ -152,8 +117,6 @@ function toTypeError(error: unknown): TypeError {
     : new TypeError('Invalid vault delete.');
 }
 
-// At open, the latest pending delete on a live entry did not commit and
-// retains `unavailable`; any other pending one was superseded.
 function replayedReceipts(
   view: VaultReadView,
   receiptKey: VaultDeletePathOptions['receiptKey'],
@@ -201,9 +164,7 @@ export function createVaultDeletePath(
   const { view, store, receiptKey, recover, puts } = options;
   const { vaultId, entries, deleted } = view;
   const hold = options.holdDelete ?? ((): Promise<void> => Promise.resolve());
-  /** By family and key, like put receipts. */
   const receipts = replayedReceipts(view, receiptKey);
-  /** Accepted deletes whose intent write was uncertain and is not yet found. */
   const lost = new Set<DeleteReceipt>();
 
   function refOf(entryId: string): VaultSecretRef {
@@ -214,8 +175,6 @@ export function createVaultDeletePath(
     return !Array.from(lost).some((receipt) => receipt.entryId === entryId);
   }
 
-  // Final only once its own intent and the delete that superseded it are
-  // durable, so a restart cannot revive it; until then nothing knows.
   function reportSuperseded(receipt: DeleteReceipt): VaultDeleteOutcome {
     recover();
     const by = receipt.supersededBy;
@@ -276,11 +235,6 @@ export function createVaultDeletePath(
     }
   }
 
-  /**
-   * Fences every earlier delete on the entry that has not committed. One
-   * whose uncertain tombstone may have landed stays unknown, since a restart
-   * replays a landed one `committed`; `reconcile` settles it.
-   */
   function supersede(entryId: string, by: VaultSupersession): void {
     receipts.forEach((receipt) => {
       if (receipt.entryId !== entryId || receipt.outcome.kind === 'committed')
@@ -300,7 +254,6 @@ export function createVaultDeletePath(
     const { entryId } = receipt;
     const ref = refOf(entryId);
     const tombstoneRevision = receipt.expectedRevision + 1;
-    // The store erases the entry's row, ciphertext included, in this transaction.
     const written = store.commitTombstone(sequence, tombstoneRevision);
     if (written.kind === 'uncertain') {
       receipt.tombstoneUncertain = true;
@@ -313,7 +266,6 @@ export function createVaultDeletePath(
     return { kind: 'committed', ref, tombstoneRevision };
   }
 
-  /** The hold point, then the tombstone, unless a later delete owns the entry. */
   async function commit(
     receipt: DeleteReceipt,
     sequence: number,
@@ -338,7 +290,6 @@ export function createVaultDeletePath(
     sequence: number,
   ): Promise<VaultDeleteOutcome> {
     const settled = commit(receipt, sequence).then((result) => {
-      // Once a later delete is accepted, even mid-settlement, only a commit stands.
       const outcome: VaultDeleteOutcome =
         receipt.superseded &&
         result.kind !== 'committed' &&
@@ -354,7 +305,6 @@ export function createVaultDeletePath(
     return settled.then((outcome) => structuredClone(outcome));
   }
 
-  /** A same-key delete: join, replay, or re-attempt a retained `unavailable`. */
   function replay(
     receipt: DeleteReceipt,
     input: DeleteInput,
@@ -373,7 +323,6 @@ export function createVaultDeletePath(
       return outcome.settled.then((settled) => structuredClone(settled));
     if (outcome.kind !== 'unavailable' || receipt.sequence === null)
       return Promise.resolve(retainedOutcome(receipt, outcome));
-    // The re-attempt reuses its durable intent, so it is never closure_unrecorded.
     if (!('closure' in found)) return notAccepted('not_found', found);
     if (found.revision !== receipt.expectedRevision)
       return notAccepted('revision', {
@@ -384,7 +333,6 @@ export function createVaultDeletePath(
     return run(receipt, receipt.sequence);
   }
 
-  /** A delete under a key this family never accepted. */
   function accept(
     family: string,
     input: DeleteInput,
@@ -416,21 +364,16 @@ export function createVaultDeletePath(
       expectedRevision: input.expectedRevision,
       receipt: hash,
     };
-    // A custody fence that already moved refuses before admission closes.
     let custody: VaultMigrationUpdate | undefined;
     try {
       custody = options.custodyIntent?.(draft);
     } catch {
       return notAccepted('intent', unrecorded);
     }
-    // Fails closed: from here on, a refusal leaves the entry closed for the
-    // rest of the process's life.
     entry.closure = 'delete_pending';
     let sequence: number | null;
     try {
       recover();
-      // A restart orders deletes by sequence, so a lost earlier intent must
-      // land before this one does.
       if (!isRecorded(entry.entryId)) return notAccepted('intent', unrecorded);
       const written = store.recordIntent(draft, custody);
       if (written.kind === 'not_written')
@@ -453,7 +396,6 @@ export function createVaultDeletePath(
     };
     supersede(entry.entryId, receipt);
     receipts.set(receiptKey(family, input.idempotencyKey), receipt);
-    // The intent may have landed: the entry stays closed until reconciliation.
     if (sequence === null) {
       lost.add(receipt);
       return Promise.resolve({
@@ -464,7 +406,6 @@ export function createVaultDeletePath(
     return run(receipt, sequence);
   }
 
-  /** The checks before acceptance, in the contract's reporting order. */
   function route(
     family: string,
     input: DeleteInput,
@@ -484,8 +425,6 @@ export function createVaultDeletePath(
     return accept(family, input, found);
   }
 
-  // A lost intent written late still follows every put its delete
-  // superseded, so that supersession survives a restart.
   function recordUnrecorded(): void {
     for (const receipt of Array.from(lost)) {
       if (store.state !== 'open') return;
@@ -495,7 +434,6 @@ export function createVaultDeletePath(
         if (landed.kind === 'delete' && landed.entryId === receipt.entryId)
           sequence = landed.sequence;
       } else {
-        // An accepted delete lands without its custody fence, which admitted it once.
         const written = store.recordIntent({
           kind: 'delete',
           family: receipt.family,
@@ -512,8 +450,6 @@ export function createVaultDeletePath(
     }
   }
 
-  // A superseded delete is settled here only when its tombstone was uncertain:
-  // landed, a restart replays it `committed`; still pending, `superseded`.
   function reconcile(): void {
     receipts.forEach((receipt) => {
       const { sequence } = receipt;
@@ -533,8 +469,6 @@ export function createVaultDeletePath(
         }
         return;
       }
-      // A restart reads only the intent; retention may already have pruned
-      // the tombstone if this delete was still settling at an earlier reconcile.
       const tombstone = store.readTombstone(receipt.entryId);
       if (tombstone !== null && tombstone.sequence !== sequence) return;
       entries.delete(receipt.entryId);
@@ -543,8 +477,6 @@ export function createVaultDeletePath(
       receipt.outcome = { kind: 'committed', tombstoneRevision: revision };
       supersede(receipt.entryId, null);
     });
-    // An uncertain tombstone that landed before a later delete superseded it
-    // still erased the entry: nothing else on it can commit, as after a restart.
     receipts.forEach((receipt) => {
       const { entryId } = receipt;
       if (deleted.has(entryId) || store.readTombstone(entryId) === null) return;

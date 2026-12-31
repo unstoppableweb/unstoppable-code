@@ -32,19 +32,8 @@ export const DAEMON_WORKTREE_REPAIR_PLATFORMS: Readonly<
   win32: true,
 };
 
-/**
- * Main's refusal of a window's repair that never reached the daemon: it is
- * latched, unreachable or doesn't serve repair, or the session refused the
- * call before forwarding it, so nothing ran (CAN-10428). The IPC boundary
- * presents it as `external.background_service_unavailable`.
- */
 export const WORKTREE_REPAIR_DAEMON_UNAVAILABLE_CODE =
   'core.worktree.repair.daemonUnavailable';
-/**
- * A window's repair main sent without a definite answer (CAN-10428): the
- * daemon may have repaired the worktree, or completed its creation. Main
- * keeps no key, so the person checks the worktree before repairing again.
- */
 export const WORKTREE_REPAIR_OUTCOME_UNKNOWN_CODE =
   'core.worktree.repair.outcomeUnknown';
 
@@ -108,9 +97,6 @@ function payloadOf(error: unknown): CanopyErrorPayload | null {
     : null;
 }
 
-/** Only the local window's IPC uses this proven-peer session. Never replay a
- * lost answer by starting another repair in Electron: an answer that may
- * have landed is named as such, and the person checks first (CAN-10428). */
 export async function repairWorktreeOnDaemon(
   request: WorkspaceRepairWorktreeRequest,
 ): Promise<CoreWorktreeRepairResult> {
@@ -149,9 +135,6 @@ export async function repairWorktreeOnDaemon(
     }
     if (!client.manifest.has('operations', 'core.worktree.repair'))
       throw daemonUnavailable('operation_unadvertised');
-    // Built before the send: main's own refusal of its Git environment sent
-    // nothing, so it passes on as itself, not as an unknown outcome
-    // (CAN-10721).
     const execution = daemonGitRequestExecution('repository-write', platform);
     try {
       let raw: unknown;
@@ -161,17 +144,13 @@ export async function repairWorktreeOnDaemon(
           execution,
         });
       } catch (error) {
-        // The session refused it before forwarding: nothing was sent.
         if (isElectronDaemonPreForwardRefusal(error))
           throw daemonUnavailable(
             options.unreachableReason(error) ?? 'not_forwarded',
           );
-        // A closed transport is uncertain whatever it surfaced as.
         if (client.signal.aborted) throw mayHaveCompleted(idempotencyKey);
         const payload = payloadOf(error);
         if (payload === null) throw mayHaveCompleted(idempotencyKey);
-        // The protocol's own fail-closed reading of a keyed write; any other
-        // answer, a refusal before admission included, is the daemon's own.
         if (isUnknownKeyedWriteOutcome(payload))
           throw mayHaveCompleted(idempotencyKey);
         throw error;
@@ -189,7 +168,6 @@ export async function repairWorktreeOnDaemon(
         throw mayHaveCompleted(idempotencyKey);
       return result;
     } finally {
-      // A completion can have committed even if the answer was lost.
       markDesktopW5ReadCacheDirty([{ kind: 'worktrees', workspaceId }]);
     }
   })();

@@ -20,7 +20,6 @@ export interface CuratedPipelinesController extends Omit<
   onSelectKey: (key: string) => void;
 }
 
-/** Metadata pages are independent of runnable pipelines. Content is selected explicitly. */
 export function useCuratedPipelines({
   q,
   category,
@@ -42,9 +41,6 @@ export function useCuratedPipelines({
   );
   const [rows, setRows] = useState<CuratedPipelineSummary[]>([]);
   const [loading, setLoading] = useState(false);
-  // A changed query is a pending read from the render that changed it, not
-  // only once the fetching effect runs: until then its rows are the previous
-  // query's, and an empty list would read as an empty catalog.
   const [requestedQuery, setRequestedQuery] = useState(query);
   if (requestedQuery !== query) {
     setRequestedQuery(query);
@@ -153,7 +149,6 @@ export function useCuratedPipelines({
         setStale(pageIsStale);
       } catch (failure) {
         if (listSequence.current === sequence) {
-          // Keep already loaded rows if a later page or refresh fails.
           setError(
             failure instanceof Error ? failure.message : String(failure),
           );

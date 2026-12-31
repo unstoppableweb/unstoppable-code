@@ -17,32 +17,14 @@ import type {
 import { createBotWorkIds, localBotWorkDate, type BotWorkIds } from './work';
 import type { BotWorkStore } from './work-store';
 
-/*
- * Check-ins: the Bot coming back to open work without being asked. One host
- * timer fires when an item's next check arrives, inside the Bot's active
- * hours, and posts one message into the Bot's Primary chat. Nothing due
- * means no message and no model call. Every constant is here.
- */
-
-/** The title a check-in shows in the chat (`watcherFired.kind`). */
 export const BOT_CHECK_IN_NOTICE_KIND = BOT_CHECK_IN_WATCHER_KIND;
-/** Minimum spacing between two check-ins of one Bot. */
 export const BOT_CHECK_IN_MIN_SPACING_MS = 15 * 60_000;
-/** Check-ins per Bot per local calendar day. */
 export const BOT_CHECK_IN_MAX_PER_DAY = 24;
-/** Items one check-in carries, oldest due first. */
 export const BOT_CHECK_IN_MAX_ITEMS = 10;
-/** The next check an active item with `doneWhen` gets when none is given. */
-export const BOT_CHECK_IN_DEFAULT_NEXT_CHECK_MINUTES =
-  BOT_WORK_LIMITS.defaultNextCheckMinutes;
-/** Backoff after a check-in: 60 minutes times 2 per miss, capped. */
 export const BOT_CHECK_IN_BACKOFF_BASE_MINUTES = 60;
 export const BOT_CHECK_IN_BACKOFF_CAP_MINUTES = 1440;
-/** Check-ins with no update before the host pauses an item. */
 export const BOT_CHECK_IN_MISSES_BEFORE_PAUSE = 7;
-/** The timer never waits longer than this, so sleep or a clock change heals. */
 export const BOT_CHECK_IN_REARM_CEILING_MS = 15 * 60_000;
-/** The host update an item gets when the loop guard pauses it. */
 export const BOT_CHECK_IN_HOST_PAUSE_TITLE = `Paused after ${String(BOT_CHECK_IN_MISSES_BEFORE_PAUSE)} checks with no update`;
 
 export { DEFAULT_BOT_ACTIVE_HOURS };
@@ -64,7 +46,6 @@ function atClock(day: Date, clock: string): Date {
   );
 }
 
-/** Whether `now` is inside the active hours; `null` is any time. */
 export function isInsideActiveHours(
   activeHours: Readonly<BotActiveHours> | null,
   now: Date,
@@ -78,7 +59,6 @@ export function isInsideActiveHours(
   );
 }
 
-/** The next moment the active hours start: `now` when already inside. */
 export function nextActiveStart(
   activeHours: Readonly<BotActiveHours> | null,
   now: Date,
@@ -97,7 +77,6 @@ export function nextActiveStart(
   return new Date(now.getTime() + DAY_MS);
 }
 
-/** Active items whose next check has passed, oldest due first. */
 export function dueBotWorkItems(record: BotWorkFile, now: Date): BotWorkItem[] {
   return record.items
     .filter(
@@ -111,7 +90,6 @@ export function dueBotWorkItems(record: BotWorkFile, now: Date): BotWorkItem[] {
     );
 }
 
-/** Minutes to the next check after a check-in with no update. */
 export function backoffMinutes(missedChecks: number): number {
   return Math.min(
     BOT_CHECK_IN_BACKOFF_BASE_MINUTES * 2 ** missedChecks,
@@ -128,17 +106,12 @@ export type BotCheckInPlan =
   | { readonly kind: 'nothing'; readonly nextLookAt: Date | null }
   | { readonly kind: 'deliver'; readonly items: readonly BotWorkItem[] };
 
-/** Today's delivered count, zero once the local day has changed. */
 function deliveredToday(record: BotWorkFile, now: Date): number {
   return record.checkIns.day.date === localBotWorkDate(now)
     ? record.checkIns.day.count
     : 0;
 }
 
-/**
- * Whether a check-in should go now and with which items, or else the next
- * time worth looking again (null: nothing will come due by itself).
- */
 export function planCheckIn(
   record: BotWorkFile,
   settings: BotCheckInSettings,
@@ -182,10 +155,6 @@ export function planCheckIn(
   return { kind: 'deliver', items: due.slice(0, BOT_CHECK_IN_MAX_ITEMS) };
 }
 
-/**
- * When a check-in could next pick up one of the Bot's items: now when one
- * would go now, the plan's next look otherwise, null with check-ins off.
- */
 export function nextCheckInDueAt(
   record: BotWorkFile,
   settings: BotCheckInSettings,
@@ -196,13 +165,6 @@ export function nextCheckInDueAt(
   return plan.nextLookAt === null ? null : plan.nextLookAt.toISOString();
 }
 
-/**
- * The record after a delivered check-in, in one write: the delivery count
- * and time, and each delivered item assumed missed until the Bot updates it.
- * An item delivered the most times with no update is paused by the host.
- * With `plannedRevisions`, an item whose revision moved since the check-in
- * was planned (the Bot or the person already changed it) counts no miss.
- */
 export function applyCheckInDelivery(
   record: BotWorkFile,
   itemIds: readonly string[],
@@ -225,8 +187,6 @@ export function applyCheckInDelivery(
       if (!delivered.has(item.itemId) || item.status !== 'active') return item;
       const planned = plannedRevisions?.get(item.itemId);
       if (planned !== undefined && planned !== item.revision) {
-        // Changed since the check-in was planned: no miss. A next check
-        // still overdue moves on, so the item isn't announced again at once.
         if (
           item.nextCheckAt === null ||
           Date.parse(item.nextCheckAt) > now.getTime()
@@ -282,11 +242,6 @@ export function applyCheckInDelivery(
   };
 }
 
-/**
- * The check-in message: one visible line per item, and a hidden system
- * instruction carrying each item's record as data. Its ID comes from the Bot
- * and the time each item's check came due, so a retry posts nothing twice.
- */
 export function checkInMessage(
   botId: BotId,
   items: readonly BotWorkItem[],
@@ -335,7 +290,6 @@ export function checkInMessage(
       count === 1
         ? '1 piece of work is due for a check'
         : `${String(count)} pieces of work are due for a check`,
-      // One line per item: a title's own line breaks can't add lines.
       ...items.map((item) => `- ${item.title.replace(/\s+/g, ' ').trim()}`),
     ].join('\n'),
     hiddenContextText,
@@ -343,11 +297,6 @@ export function checkInMessage(
   };
 }
 
-/**
- * How many items a check-in message names: one line each after its count
- * line, as {@link checkInMessage} writes them. Kept beside it so the two
- * change together.
- */
 export function checkInDueCount(message: { readonly text: string }): number {
   return message.text
     .split('\n')
@@ -355,7 +304,6 @@ export function checkInDueCount(message: { readonly text: string }): number {
     .filter((line) => line.startsWith('- ')).length;
 }
 
-/** A Bot the timer looks at: eligible, with its check-in settings. */
 export interface BotCheckInCandidate {
   readonly botId: BotId;
   readonly settings: BotCheckInSettings;
@@ -364,17 +312,7 @@ export interface BotCheckInCandidate {
 export interface BotCheckInServiceOptions {
   readonly store: BotWorkStore;
   readonly ids?: BotWorkIds;
-  /**
-   * Bots with check-ins on that may check in now: the Bots gate and the
-   * rollout switch on, the Bot active (not archived or deleted).
-   */
   readonly candidates: () => Promise<readonly BotCheckInCandidate[]>;
-  /**
-   * Whether an empty candidate list means no Bot has check-ins on, so no
-   * timer needs to run. False while the gate or switch is off or couldn't be
-   * read: the timer then keeps looking at its ceiling, so a later flip or a
-   * passing failure doesn't leave due work without a timer. True when absent.
-   */
   readonly idleWhenEmpty?: () => boolean;
   readonly readLivePrimary: (botId: BotId) => Promise<{
     projectId: string;
@@ -391,33 +329,19 @@ export interface BotCheckInServiceOptions {
   };
   readonly now: () => Date;
   readonly log: (message: string, error?: unknown) => void;
-  /** After a delivery is recorded, with the due count. */
   readonly onDelivered?: (botId: BotId, dueCount: number) => void;
 }
 
 export interface BotCheckInService {
-  /** Evaluates every candidate once, then re-arms. */
   runOnce(): Promise<void>;
-  /** Asks for an evaluation soon: after a work or settings write. */
   poke(): void;
   stop(): void;
 }
 
 const POKE_DELAY_MS = 1000;
 
-/**
- * How long a Bot waits after a check-in was posted but its record could not
- * be saved: the same check would post nothing (its message ID is taken), so
- * looking again sooner only spins.
- */
 const RECORD_FAILURE_COOLDOWN_MS = 60 * 60_000;
 
-/**
- * The one check-in timer. It fires at the earliest next look of any Bot with
- * check-ins on, and never later than the re-arm ceiling. State is in the
- * work files, so a restart loses nothing and an overdue check fires once.
- * With no Bot opted in, no timer runs.
- */
 export function createBotCheckInService(
   options: BotCheckInServiceOptions,
 ): BotCheckInService {
@@ -426,15 +350,12 @@ export function createBotCheckInService(
   let running: Promise<void> | null = null;
   let again = false;
   let stopped = false;
-  /** Bots whose last delivery couldn't be recorded, until when they wait. */
   const cooldowns = new Map<BotId, number>();
 
   function log(message: string, error?: unknown): void {
     try {
       options.log(message, error);
-    } catch {
-      // Logging never changes an outcome.
-    }
+    } catch {}
   }
 
   function arm(ms: number): void {
@@ -459,7 +380,6 @@ export function createBotCheckInService(
     const plan = planCheckIn(record, settings, options.now());
     if (plan.kind === 'nothing') return plan.nextLookAt;
     const destination = await options.readLivePrimary(botId);
-    // No live Primary chat: nothing is written; the next fire tries again.
     if (destination === null) return null;
     const outcome = await options.deliver(
       checkInMessage(botId, plan.items, destination, options.brand),
@@ -520,8 +440,6 @@ export function createBotCheckInService(
         const look = await checkIn(candidate);
         if (look !== null) next = Math.min(next, look.getTime());
       } catch (error) {
-        // An owner away, a failed read or write: nothing was recorded, and
-        // the next fire tries again.
         log('A Bot check-in was not delivered', error);
       }
     }

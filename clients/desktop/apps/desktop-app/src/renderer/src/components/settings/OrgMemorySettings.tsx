@@ -12,12 +12,6 @@ import { SettingsRow } from './SettingsLayout';
 const TOGGLE_ID = 'settings-org-memory-enabled';
 const TOGGLE_LABEL = 'Use organization memory';
 
-/**
- * Names of the organizations whose projects may use organization memory, in
- * the account's eligibility order (CAN-3457). Memory is searched only in the
- * org that owns a chat's project, so the copy names those orgs instead of a
- * single "your organization".
- */
 function eligibleOrgMemoryOrganizationNames(
   account: Pick<
     CanopyCloudAccountPublicState,
@@ -26,8 +20,6 @@ function eligibleOrgMemoryOrganizationNames(
     | 'organizations'
   >,
 ): string[] {
-  // Same normalization main applies before searching, so the copy names
-  // exactly the organizations a search can reach.
   const ids = normalizeMemorySearchOrganizationExternalIds(
     account.memorySearchOrganizationExternalIds,
     account.memorySearchOrganizationExternalId,
@@ -40,7 +32,6 @@ function eligibleOrgMemoryOrganizationNames(
   return names;
 }
 
-/** Joins names as "A and B" or "A, B, and C". */
 function joinNames(names: readonly string[]): string {
   if (names.length <= 2) return names.join(' and ');
   return `${names.slice(0, -1).join(', ')}, and ${names[names.length - 1]}`;
@@ -56,11 +47,6 @@ function orgMemoryDescription(names: readonly string[]): string {
   return `Add relevant knowledge from past sessions to chats in projects owned by ${joinNames(names)}. Each project uses only its own organization's memory.`;
 }
 
-/**
- * Personalization › Memory's organization row: the switch (unavailable
- * without the account's memory search), with the organization's data-sharing
- * opt-in under it when it applies.
- */
 export function OrgMemoryRow(): JSX.Element {
   const [available, setAvailable] = useState(false);
   const [organizationNames, setOrganizationNames] = useState<string[]>([]);
@@ -85,19 +71,14 @@ export function OrgMemoryRow(): JSX.Element {
           ),
         );
       })
-      .catch(() => {
-        // Keep capability-gated controls unavailable when account state
-        // cannot be loaded.
-      });
+      .catch(() => {});
     void window.api
       .loadPreferences()
       .then((preferences) => {
         if (cancelled) return;
         setEnabled(preferences.orgMemoryInjectionEnabled);
       })
-      .catch(() => {
-        // Keep the enabled-by-default state when preferences cannot load.
-      });
+      .catch(() => {});
     return (): void => {
       cancelled = true;
     };

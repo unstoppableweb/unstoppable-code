@@ -39,7 +39,6 @@ export const W5RecoveryEntrySchema = z.strictObject({
 });
 export type W5RecoveryEntry = z.infer<typeof W5RecoveryEntrySchema>;
 
-/** Native recovery status; Portal projects it read-only, never as authority. */
 export const W5RecoveryStatusSchema = z.strictObject({
   state: z.enum([
     'hidden',
@@ -55,15 +54,9 @@ export const W5RecoveryStatusSchema = z.strictObject({
 export type W5RecoveryStatus = z.infer<typeof W5RecoveryStatusSchema>;
 export interface W5RecoveryApi {
   getStatus(): Promise<W5RecoveryStatus>;
-  /** Queues diagnosis for the next launch, not an authorization to release a key. */
   prepare(): Promise<W5RecoveryStatus>;
 }
 
-/**
- * Reservation diagnostics are same-host opaque text, never Portal content.
- * `canRecover` stays as guidance about the target's startup recovery; Portal
- * offers no action, and preparation is local-principal only.
- */
 export function projectRemoteW5Recovery(
   status: W5RecoveryStatus,
 ): W5RecoveryStatus {

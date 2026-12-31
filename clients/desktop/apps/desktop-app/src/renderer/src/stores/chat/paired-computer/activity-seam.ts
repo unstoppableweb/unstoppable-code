@@ -7,19 +7,11 @@ import type {
   PairedSummaryPush,
 } from './paired-computer-chat-backend';
 
-/**
- * A paired task's summary and plans (CAN-7777) pass between the paired
- * backend and the activity store through this seam rather than an import: the
- * activity store reaches the chat store, which already imports the paired
- * backend.
- */
-
 interface PairedTaskScope {
   readonly projectId: string;
   readonly worktreeId: string;
 }
 
-/** Reads a paired task's summary and plans from its own computer. */
 export interface PairedActivitySources {
   readonly summary: (
     scope: PairedTaskScope,
@@ -27,11 +19,9 @@ export interface PairedActivitySources {
   readonly plans: (
     scope: PairedTaskScope,
   ) => Promise<TrackedPlanListWithSkippedResult>;
-  /** Asks that computer to regenerate a task's summary (CAN-8903). */
   readonly refreshSummary: (scope: PairedTaskScope) => Promise<void>;
 }
 
-/** Where their pushes and rereads land; the activity store registers on load. */
 export interface PairedActivityHandler {
   readonly summaryPush: (push: PairedSummaryPush) => void;
   readonly plansPush: (push: PairedPlansPush) => void;
@@ -65,7 +55,6 @@ export function deliverPairedPlansPush(push: PairedPlansPush): void {
   handler?.plansPush(push);
 }
 
-/** Reads one followed task of `deviceId` again: its summary and plans. */
 export function rereadPairedActivity(deviceId: string, scope: string): void {
   handler?.reread(new Set([deviceId]), scope);
 }

@@ -62,39 +62,15 @@ export interface MaterializeSkillPackageInput {
   readonly verifyStoredContext: boolean;
   readonly signal?: AbortSignal;
   readonly beforeCommit?: () => void;
-  /**
-   * Pre-verified blob bytes keyed by lowercase hex SHA-256 (CAN-9911 L5).
-   * When supplied, files are copied from these verified in-memory blobs rather
-   * than from `<data>/pipeline-packages/v1`, so Collection package installs on
-   * core-daemon never write the legacy package cache directory.
-   */
   readonly verifiedBlobs?: ReadonlyMap<string, Buffer>;
-  /**
-   * Called once every skill folder is reserved (still empty, so never
-   * listed) and before any file is copied: the caller records each folder's
-   * receipt and rechecks its authorization. A throw refuses the install and
-   * the reservations are rolled back (CAN-9911).
-   */
   readonly beforePublish?: (
     folders: readonly MaterializePublishFolder[],
   ) => Promise<void>;
-  /**
-   * Throws once the caller's deadline or cancel has passed. Checked after
-   * `beforePublish`, right before the first copy, even once committed.
-   */
   readonly onRollbackIncomplete?: () => void;
   readonly checkLive?: () => void;
-  /**
-   * CAN-9911 I-R3.4 / I-R3.5: when true, reserve the filesystem identity
-   * `(dev, ino)` of every newly created skill root AND every reused skill root
-   * that received added files or subfolders until the caller settles via
-   * `commitMaterializedSkillPackage` or `rollbackMaterializedSkillPackage`.
-   * Leave false for peer callers that never invoke `commitMaterializedSkillPackage`.
-   */
   readonly trackProvisionalOwnership?: boolean;
 }
 
-/** A reserved folder the caller approves before publication. */
 export interface MaterializePublishFolder {
   readonly resourceId: string;
   readonly localName: string;
@@ -117,11 +93,6 @@ export interface MaterializeSkillPackageResult {
   }>;
   readonly uninstalledResourceLabels: string[];
   readonly keptLocalFiles: string[];
-  /**
-   * CAN-9911 (NEW-SEC-1): true when locally kept files were left out of
-   * `keptLocalFiles` to fit the replayable result; the install is then
-   * incomplete even when the trimmed list is empty.
-   */
   readonly keptLocalFilesTruncated: boolean;
   readonly reservedFolders: MaterializedReservedFolder[];
   readonly rollbackToken: string | null;
@@ -132,13 +103,6 @@ export {
   removeMaterializedSkillFolderInStoreUnlocked,
 } from './package-materializer-fs';
 
-/*
- * CAN-9911: the result is replayed from the operation ledger, whose outcome
- * is bounded (32,768 serialized characters, 1,000 items per collection). The
- * per-file lists are left out (the caller holds the manifest they came
- * from); kept-file paths are trimmed to the budget, and a package whose
- * fixed part cannot fit is refused before anything is written.
- */
 const RESULT_BUDGET_CHARS = 28_000;
 const MAX_KEPT_FILES_IN_RESULT = 500;
 
@@ -159,11 +123,6 @@ function sameFsIdentity(left: FsIdentity, right: FsIdentity): boolean {
   return left.ino !== 0n && left.dev === right.dev && left.ino === right.ino;
 }
 
-/**
- * True when any active (uncommitted) tracked rollback entry owns this directory
- * by filesystem identity `(dev, ino)` — covering both newly created roots and
- * reused roots that received uncommitted supporting files or subfolders.
- */
 function isProvisionalDirectoryStat(stat: FsIdentity): boolean {
   const nowMs = Date.now();
   pruneRollbackEntries(nowMs);
@@ -175,12 +134,6 @@ function isProvisionalDirectoryStat(stat: FsIdentity): boolean {
   return false;
 }
 
-/**
- * Detaches a committed raw-writer directory (by filesystem identity `(dev, ino)`)
- * from any pending package rollback entries while holding the skill mutation
- * queue, so an earlier uncommitted package rollback cannot delete a skill that
- * a raw writer already committed (CAN-9911 I-R2.4).
- */
 export async function adoptProvisionalSkillDirectoryUnlocked(
   directory: string,
 ): Promise<void> {
@@ -194,8 +147,6 @@ export async function adoptProvisionalSkillDirectoryUnlocked(
     return;
   }
   if (dirStat.ino === 0n) return;
-  // Also by path: a file or subfolder nested deeper than one level, which an
-  // identity check of its direct parent would miss (CAN-9911 SEC I3).
   const prefix = `${path.resolve(directory)}${path.sep}`;
   const under = (p: string): boolean => path.resolve(p).startsWith(prefix);
   for (const entry of rollbackEntries.values()) {
@@ -216,24 +167,13 @@ export async function adoptProvisionalSkillDirectoryUnlocked(
           bigint: true,
         });
         if (sameFsIdentity(parentStat, dirStat)) continue;
-      } catch {
-        // Keep entry if parent cannot be inspected.
-      }
+      } catch {}
       remainingFiles.push(file);
     }
     entry.undo.writtenFiles = remainingFiles;
   }
 }
 
-/**
- * CAN-9911 SEC C1: claims a raw skill folder the caller has just created
- * (exclusively, as its identity was in no listing before the write) until it
- * settles. While claimed it is provisional, so no package install reuses it;
- * its rollback removes it only while it still holds exactly the SKILL.md
- * written then, and reports an incomplete rollback otherwise. Settle with
- * {@link commitMaterializedSkillPackage} or
- * {@link rollbackMaterializedSkillPackage}.
- */
 export async function claimCreatedRawSkillFolderUnlocked(
   directory: string,
 ): Promise<string> {
@@ -346,7 +286,6 @@ async function reserveSkillName(
 > {
   assertNewSkillFolderName(baseName, 'rootName');
   const sourceDir = getSourceDir(CUSTOM_SOURCE_ID);
-  // Ancestors are confined from the data root before anything is created.
   await mkdirConfined(getDataDir(), sourceDir);
   for (let attempt = 0; attempt < MAX_SUFFIX_ATTEMPTS; attempt += 1) {
     const candidate = attempt === 0 ? baseName : `${baseName}-${attempt + 1}`;
@@ -363,14 +302,9 @@ async function reserveSkillName(
           !isProvisionalDirectoryStat(stat) &&
           (!reusableIds ||
             reusableIds.has(`${CUSTOM_SOURCE_ID}/${candidate}`)) &&
-          // CAN-9911 SEC I2: only a folder stored under exactly this name. A
-          // case-insensitive volume finds `Team-Skill` for `team-skill`, which
-          // the skill list never reads as this name: isolate to a suffix.
           (await listedExactly(sourceDir, candidate)) &&
           (await skillMdMatches(directory, expectedSkillMd))
         ) {
-          // Reused, so no other pending install's rollback may remove it or
-          // what it holds now (CAN-9911 SEC I3): the reuse keeps it.
           await adoptProvisionalSkillDirectoryUnlocked(directory);
           return { name: candidate, reused: true, stat };
         }
@@ -384,7 +318,6 @@ async function reserveSkillName(
   );
 }
 
-/** Relative `a/b` path of `target` under `root`. */
 function relativeEntry(root: string, target: string): string {
   return path.relative(root, target).split(path.sep).join('/');
 }
@@ -397,13 +330,10 @@ async function copyTreeInto(
   options: {
     skipSkillMd: boolean;
     skipExisting?: boolean;
-    /** A folder this install created: its files and subfolders go here. */
     createdFolder?: RecordedFolderCreation;
     writtenFiles?: RecordedFileWrite[];
     createdSubfolders?: RecordedDirectoryCreation[];
-    /** The caller's deadline/cancel, checked before every file. */
     checkLive?: () => void;
-    /** Pre-verified in-memory blobs keyed by SHA-256 hex. */
     verifiedBlobs?: ReadonlyMap<string, Buffer>;
   },
 ): Promise<{ copied: number; kept: string[] }> {
@@ -420,8 +350,6 @@ async function copyTreeInto(
   if (!treeRoot.startsWith(`${materializedRoot}${path.sep}`)) {
     throw new Error(`Invalid resource tree root: ${resourceId}`);
   }
-  // From the canonical data root: no ancestor (the package folder, `skills`,
-  // the custom source folder) may be a symbolic link either.
   if (!options.verifiedBlobs) {
     await assertNoSymlinkBetween(getDataDir(), treeRoot);
   }
@@ -463,7 +391,6 @@ async function copyTreeInto(
       }
       sourceBytes = source.bytes;
     }
-    // Ancestors are confined before each missing folder is created.
     const madeDirs = await mkdirConfined(
       resolvedDestination,
       path.dirname(target),
@@ -495,8 +422,6 @@ async function copyTreeInto(
         continue;
       }
       written.add(target);
-      // A folder this install created records its own files, also when a
-      // second resource of the install fills it (CAN-9911 round 6).
       if (options.createdFolder)
         options.createdFolder.files.set(entryPath, record);
       else options.writtenFiles?.push(record);
@@ -517,7 +442,6 @@ async function copyTreeInto(
   return { copied, kept };
 }
 
-/** The result as the ledger can replay it, or a refusal before any write. */
 function boundedResult(
   result: MaterializeSkillPackageResult,
 ): MaterializeSkillPackageResult {
@@ -534,14 +458,12 @@ function boundedResult(
     keptLocalFiles.push(kept);
     used += cost;
   }
-  // Decided from the untrimmed list, so an emptied list never reads complete.
   const keptLocalFilesTruncated =
     result.keptLocalFilesTruncated ||
     keptLocalFiles.length < result.keptLocalFiles.length;
   return { ...fixed, keptLocalFiles, keptLocalFilesTruncated };
 }
 
-/** The largest result an install of these resources can return, kept files aside. */
 function assertResultFits(input: MaterializeSkillPackageInput): void {
   const suffix = `-${MAX_SUFFIX_ATTEMPTS}`;
   const installedSkills: MaterializeSkillPackageResult['installedSkills'] = [];
@@ -589,7 +511,6 @@ export async function materializeSkillPackageUnlocked(
     assertNewSkillFolderName(input.primarySkill.localName, 'skillName');
     assertSafeSkillFolderName(input.primarySkill.rootName, 'primaryRootName');
   }
-  // CAN-9911: the verified cache's own layout, as its writer publishes it.
   const cachedPackagePath = resolvePackageCachePath(input.packageDigest);
   const reusableIds =
     input.reusableIds !== null ? new Set(input.reusableIds) : undefined;
@@ -674,8 +595,6 @@ export async function materializeSkillPackageUnlocked(
     }
   };
   try {
-    // 1. Reserve every folder. A reserved folder is empty until step 3, so a
-    //    list never shows a dependency whose receipt is not recorded yet.
     for (const resource of input.resources) {
       input.signal?.throwIfAborted();
       if (resource.kind !== 'standalone_skill') {
@@ -691,10 +610,6 @@ export async function materializeSkillPackageUnlocked(
       const plannedSkillMd = tree.entries.find(
         (entry) => entry.path === 'SKILL.md',
       )?.sha256;
-      // A second resource with this root and the same planned SKILL.md
-      // shares the folder an earlier one reserved in this install, as when
-      // folders were filled as they were reserved: decided from the planned
-      // hash, since a reserved folder stays empty until it is published.
       const sibling =
         plannedSkillMd === undefined
           ? undefined
@@ -737,8 +652,6 @@ export async function materializeSkillPackageUnlocked(
         };
         undo.createdFolders.push(createdFolder);
       } else {
-        // A folder an earlier resource of this install created keeps its own
-        // record, so its rollback covers what a later resource adds to it.
         createdFolder = undo.createdFolders.find(
           (folder) => folder.directory === destination,
         );
@@ -752,7 +665,6 @@ export async function materializeSkillPackageUnlocked(
           input.signal,
         );
       }
-      // The caller rebuilds the file list from the manifest it sent.
       reservedFolders.push({
         resourceId: resource.id,
         localName: reserved.name,
@@ -769,7 +681,6 @@ export async function materializeSkillPackageUnlocked(
       });
     }
 
-    // 2. The caller approves publication: receipts recorded, share rechecked.
     if (input.beforePublish) {
       await input.beforePublish(
         reservedFolders.map(({ resourceId, localName, created }) => ({
@@ -794,7 +705,6 @@ export async function materializeSkillPackageUnlocked(
     input.checkLive?.();
     markCommit();
 
-    // 3. Publish.
     for (const { resourceId, tree } of primaryCopies) {
       input.checkLive?.();
       const primaryDir = getSkillDir(

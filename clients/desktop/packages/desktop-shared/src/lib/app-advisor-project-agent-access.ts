@@ -1,4 +1,3 @@
-/** Compatibility path: these helpers live in `@canopy/protocol/preferences`. */
 export {
   DEFAULT_APP_ADVISOR_PROJECT_AGENT_ACCESS,
   normalizeAppAdvisorProjectAgentAccess,

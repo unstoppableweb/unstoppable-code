@@ -8,15 +8,11 @@ import { COST_NOT_PRICED_LABEL, formatCostAmount } from './cost-format';
 import { ValueRow, ValueRows } from '../settings/ValueRows';
 import { Tooltip } from '../../primitives/Tooltip';
 
-// Account-proxy accounts on cost surfaces (CAN-4021). Labels are often
-// emails, so session replay blocks them.
-
 const PROVIDER_NAMES: Readonly<Record<string, string>> = {
   claude: 'Claude',
   codex: 'Codex',
 };
 
-/** The account's label, or a name for it when the account list lacks it. */
 export function proxyAccountName(account: CostProxyAccountRef): string {
   const label = account.label.trim();
   if (label) return label;
@@ -27,7 +23,6 @@ export function proxyAccountName(account: CostProxyAccountRef): string {
   return provider ? `${provider} account` : 'Proxy account';
 }
 
-/** An API-price estimate: `≈ $0.31`, or `Not priced`. */
 export function formatProxyAccountEstimate(account: {
   readonly usd: number;
   readonly notPricedCount: number;
@@ -38,10 +33,6 @@ export function formatProxyAccountEstimate(account: {
   return `≈ ${formatCostAmount(account.usd)}`;
 }
 
-/**
- * The account's share of the work, as a whole percent of `total` turns:
- * `93% of turns`. A share under one percent reads `<1% of turns`.
- */
 export function formatProxyAccountShare(
   turnShare: number,
   total: number,
@@ -57,10 +48,6 @@ export interface ProxyAccountNamesProps {
   readonly testId?: string;
 }
 
-/**
- * Which accounts served some work: the account's name, or a count when the
- * proxy moved the work between accounts. The full list is in the tooltip.
- */
 export function ProxyAccountNames({
   accounts,
   testId = 'proxy-account-names',
@@ -81,8 +68,6 @@ export function ProxyAccountNames({
   const names = accounts.map(proxyAccountName).join(', ');
   return (
     <span data-testid={testId} className="min-w-0 truncate">
-      {/* The names show on hover and are read with the row; no tab stop,
-          since callers render this inside a row button. */}
       <Tooltip label={names} replayBlock>
         <span className={REPLAY_BLOCK_CLASS}>
           {`${accounts.length} accounts`}
@@ -99,13 +84,11 @@ export function ProxyAccountNames({
 
 export interface ProxyAccountCostListProps {
   readonly accounts: readonly CostProxyAccountRow[];
-  /** Turns or attempts the shares are of. */
   readonly total: number;
   readonly noun?: 'turns' | 'attempts';
   readonly testId?: string;
 }
 
-/** Each account's share of the work and its estimate, most work first. */
 export function ProxyAccountCostList({
   accounts,
   total,

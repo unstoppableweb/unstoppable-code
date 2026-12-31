@@ -9,8 +9,6 @@ import {
   sep,
 } from 'node:path';
 import { Worker } from 'node:worker_threads';
-// Explicit commit-log modules only: the commit-log index loads node:sqlite,
-// which only the worker opens.
 import type {
   W5BackupPosition,
   W5CommitRequest,
@@ -59,81 +57,40 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_QUEUED_READ_TIMEOUT_MS = 30_000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
 const DEFAULT_MAX_QUEUED_CALLS = 256;
-/** Reads sent to the worker at once, beside the one write (CAN-5589). */
 const DEFAULT_READ_CONCURRENCY = 8;
-/** Reads the worker runs beside writes; every other call is a write. */
 const READ_METHODS: ReadonlySet<W5CommitLogMethod> = new Set([
   'capture',
   'revision',
   'recoveryReport',
 ]);
-/** Writes the worker runs with no read in flight. */
 const EXCLUSIVE_METHODS: ReadonlySet<W5CommitLogMethod> = new Set([
   'resolveRecovery',
   'retryRecoveryRequiredCommit',
   'abandonRecoveryRequiredCommit',
 ]);
-// A worker blocked in a native SQLite call stops only once that call returns.
 const DEFAULT_WORKER_EXIT_WAIT_MS = 2_000;
 
 export interface W5CommitLogHostOptions {
-  /** The commit log the worker opens. The host itself never touches it. */
   dbPath: string;
-  /** The W5 data root; every file a commit writes must be inside it. */
   root: string;
-  /**
-   * The canonical data root holding `root` and `dbPath`'s folder, which the
-   * worker makes durable up to it before `ready`. Default: `root` alone.
-   */
   dataRoot?: string;
   healCleanConflictOperations?: readonly string[];
-  /**
-   * win32: the native addon the host's worker entry loads its handle-confined
-   * capture reader from, passed through as worker data. The portable worker
-   * body never reads it.
-   */
   confinementAddon?: string | undefined;
-  /** The worker entry each host bundles beside its own entry. */
   workerEntry: string;
-  /** Bounds the wait for the worker to open the log and recover it. */
   startupTimeoutMs?: number;
-  /** Bounds each request, from send to response. */
   requestTimeoutMs?: number;
-  /** Bounds queue waits for capture, revision and recoveryReport only. */
   queuedReadTimeoutMs?: number;
-  /** Operational warnings only; defaults to stderr outside a logging host. */
   warn?: (message: string, context: Record<string, unknown>) => void;
-  /** Bounds the wait for the in-flight request during shutdown. */
   shutdownTimeoutMs?: number;
-  /** Writes allowed to wait for their turn before new writes are refused. */
   maxQueuedCalls?: number;
-  /** Reads allowed to wait for their turn before new reads are refused. */
   maxQueuedReads?: number;
-  /** Reads sent to the worker at once, beside the one write. */
   readConcurrency?: number;
-  /** Bounds each wait for stopped workers to exit. */
   workerExitWaitMs?: number;
-  /**
-   * Writer admission, awaited before each worker start; a rejection refuses
-   * the waiting calls as `unavailable`. Production hosts must pass one.
-   */
   admission?: () => Promise<void>;
-  /** Cold compositions revalidate operation authority immediately before dispatch. */
   requestAdmission?: (request: W5CommitLogRequest) => Promise<void>;
-  /** Pre-handoff backup: launch recovery and snapshots only, never new decisions. */
   snapshotOnly?: true;
 }
 
-/**
- * Why a call failed outside the commit log itself.
- *
- * - `unavailable`: the call never reached the worker (the host is shutting
- *   down or busy, or the worker could not start), so it changed nothing.
- * - `outcome-unknown`: the call reached the worker, which stopped, did not
- *   answer in time, or failed unexpectedly. A commit may have been made; the
- *   next worker's launch recovery finishes writing it.
- * - `malformed`: the worker rejected the request before running it.
- */
 export type W5CommitLogHostFailure =
   | 'unavailable'
   | 'outcome-unknown'
@@ -153,23 +110,15 @@ export class W5CommitLogHostError extends Error {
   }
 }
 
-/**
- * Admission refused the data folder's service history (CAN-10339): its saved
- * scope names another folder, as after a copy or move from another install,
- * or it can't be read. Every start refuses the same way, so a restart can't
- * help. Still `unavailable`: the call never reached a worker.
- */
 export class W5DataFolderRefusedError extends W5CommitLogHostError {
   constructor(
     readonly evidence: CanopyDataFolderEvidence,
     message = `The W5 commit log is not admitted in this process (data folder evidence: ${evidence})`,
   ) {
-    // Keeps the parent's name, which failure reports match by name.
     super('unavailable', message);
   }
 }
 
-/** A failed call: the commit log's own error, or the host's. */
 type W5CommitLogCallError =
   | WorkspaceConfigUnreadableError
   | W5CommitLogError
@@ -204,8 +153,6 @@ function toCallError(error: W5CommitLogWorkerError): W5CommitLogCallError {
       return new W5CommitLogHostError('malformed', error.message);
     case 'failed':
       return new W5CommitLogHostError('outcome-unknown', error.message);
-    // A read that waited out its bound for writes to settle: not sent to
-    // its work, so retryable, as a queued wait that expired (CAN-5577).
     case 'overloaded':
       return new W5CommitLogHostError(
         'unavailable',
@@ -223,7 +170,6 @@ function outcomeUnknown(message: string): W5CommitLogHostError {
   return new W5CommitLogHostError('outcome-unknown', message);
 }
 
-/** A result of the wrong shape: the call ran, but what it did is unknown. */
 function unexpectedResult(): W5CommitLogHostError {
   return outcomeUnknown('The W5 commit log sent an unexpected result');
 }
@@ -249,11 +195,6 @@ async function isAdmitted(admission: () => Promise<void>): Promise<boolean> {
   }
 }
 
-/**
- * Why worker admission refused, or `undefined` once admitted. Only a refused
- * service history keeps its closed cause; a `publication-failed` history,
- * which the next start may pass, and every other refusal stay generic.
- */
 async function admissionRefusal(
   admission: () => Promise<void>,
 ): Promise<W5CommitLogHostError | undefined> {
@@ -293,7 +234,6 @@ function isInside(folder: string, dataRoot: string): boolean {
   return path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path);
 }
 
-/** A data root must hold the root and the database's folder. */
 function dataRootOption(
   options: W5CommitLogHostOptions,
 ): { dataRoot: string } | undefined {
@@ -308,11 +248,6 @@ function dataRootOption(
   return { dataRoot };
 }
 
-/**
- * The longest a read waits in the worker for writes to settle: within the
- * queued-read bound, and well within the request bound, so a waiting read
- * refuses as overloaded rather than retiring the worker.
- */
 function readWaitBound(options: W5CommitLogHostOptions): number {
   const request = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const queued = options.queuedReadTimeoutMs ?? DEFAULT_QUEUED_READ_TIMEOUT_MS;
@@ -322,11 +257,9 @@ function readWaitBound(options: W5CommitLogHostOptions): number {
 interface PendingCall {
   readonly request: W5CommitLogRequest;
   readonly lane: 'read' | 'write';
-  /** Bounds the call from send to response. */
   timer: ReturnType<typeof setTimeout> | undefined;
   readonly resolve: (result: unknown) => void;
   readonly reject: (error: W5CommitLogCallError) => void;
-  /** A capture that already replaced a worker that had no capture root. */
   reanchored: boolean;
   readonly readySession: WorkerSession | undefined;
   queuedTimer: ReturnType<typeof setTimeout> | undefined;
@@ -335,32 +268,15 @@ interface PendingCall {
 
 interface WorkerSession {
   readonly worker: Worker;
-  /** Its place in start order, as `workersStarted` counted it. */
   readonly number: number;
   ready: boolean;
-  /** Reported a capture root at startup. */
   anchored: boolean;
-  /** The one write in flight. */
   write: PendingCall | undefined;
-  /** Reads in flight beside it, by request id. */
   readonly reads: Map<number, PendingCall>;
-  /** Bounds the worker's startup. */
   timer: ReturnType<typeof setTimeout> | undefined;
   readonly idleWaiters: Array<() => void>;
 }
 
-/**
- * Owns the lazily started worker thread that holds the W5 commit log's only
- * connection, so synchronous SQLite stays off the host's event loop (CAN-3805).
- * Writes go to it one at a time in call order; reads go beside them, up to
- * `readConcurrency` at once, each lane with its own queue and cap
- * (CAN-5589). A host with request admission sends every call one at a time.
- * Nothing starts until the first call; the worker then opens the log and runs
- * launch recovery before it answers. There is no fallback to the main thread:
- * when the worker is unavailable, calls fail with a typed error, and the next
- * call starts a fresh worker, whose recovery finishes any commit the previous
- * one made but did not write.
- */
 export class W5CommitLogHost implements W5CommitLogHostPort {
   private readonly workerData: W5CommitLogHostWorkerData;
   private readonly workerEntry: string;
@@ -376,6 +292,7 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
   private readonly maxQueuedReads: number;
   private readonly readConcurrency: number;
   private readonly workerExitWaitMs: number;
+  private exitWaitStartedAt: number | undefined;
   private readonly admission: (() => Promise<void>) | undefined;
   private readonly requestAdmission:
     | ((request: W5CommitLogRequest) => Promise<void>)
@@ -384,10 +301,8 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
   private readonly snapshotOnly: boolean;
   private readonly writeQueue: PendingCall[] = [];
   private readonly readQueue: PendingCall[] = [];
-  /** Settles when a started worker exits; removed once it has. */
-  private readonly runningWorkers = new Set<Promise<void>>();
+  private readonly runningWorkers = new Set<Worker>();
   private session: WorkerSession | undefined;
-  /** The first worker's anchored root; every later worker is started with it. */
   private anchoredCaptureRoot: string | undefined;
   private launching = false;
   private closing = false;
@@ -461,45 +376,26 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     this.snapshotOnly = options.snapshotOnly === true;
   }
 
-  /**
-   * Workers that have not exited yet. Shutdown waits only a bounded time for
-   * them, so a caller that needs the data root quiet must check this after it.
-   */
   get runningWorkerCount(): number {
     return this.runningWorkers.size;
   }
 
-  /** The W5 data root the worker captures and writes under. */
   get root(): string {
     return this.workerData.root;
   }
 
-  /**
-   * The root's realpath, anchored by this host's first worker before it was
-   * ready; Windows capture reads are confined to it. Undefined until then.
-   */
   get captureRoot(): string | undefined {
     return this.anchoredCaptureRoot;
   }
 
-  /** How many workers this host has started. */
   get workersStarted(): number {
     return this.started;
   }
 
-  /**
-   * The start number of the latest worker whose launch recovery completed, so
-   * its effects are on disk; 0 until one has. A started worker counts only
-   * once it reports ready.
-   */
   get recoveredWorker(): number {
     return this.recovered;
   }
 
-  /**
-   * Calls `listener` after each worker this host started exits, so nothing
-   * it was running can still change the files. Returns its removal.
-   */
   onWorkerExit(listener: () => void): () => void {
     this.exitListeners.add(listener);
     return (): void => {
@@ -507,14 +403,12 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     };
   }
 
-  /** What launch recovery found when the running worker opened the log. */
   async recoveryReport(): Promise<W5HostRecoveryReport> {
     const result = await this.call('recoveryReport', []);
     if (!isW5RecoveryReport(result)) throw unexpectedResult();
     return result;
   }
 
-  /** Commits a change and writes its files before resolving. */
   async commit(request: W5CommitRequest): Promise<W5CommitOutcome> {
     const result = await this.call('commit', [request]);
     if (!isW5CommitOutcome(result)) throw unexpectedResult();
@@ -577,14 +471,12 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     return result;
   }
 
-  /** Exact position and tombstone revisions for namespace backup verification. */
   async snapshot(): Promise<W5BackupPosition> {
     const result = await this.call('snapshot', []);
     if (!isW5BackupPosition(result)) throw unexpectedResult();
     return { ...result, revisions: { ...result.revisions } };
   }
 
-  /** Private single-position read; launch recovery remains a lifecycle prerequisite. */
   async capture(
     request: W5CaptureRequest,
     _signal?: AbortSignal,
@@ -595,7 +487,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
         'malformed',
         'The W5 capture request is malformed',
       );
-    // Own the request while queued; callers cannot change its dependency set.
     const result = await this.call(
       'capture',
       [
@@ -610,23 +501,11 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     return freezeW5Capture(result);
   }
 
-  /*
-   * Manual recovery, for offline maintenance's cold host only (RX1; RX2 is
-   * the one caller). The worker validates the arguments, and a reservation or
-   * commit in the wrong state refuses `invalid-state`.
-   */
-
-  /** Drops a reservation awaiting recovery, so its key may be used again. */
   async resolveRecovery(reservationId: string): Promise<void> {
     const result = await this.call('resolveRecovery', [reservationId]);
     if (result !== null) throw unexpectedResult();
   }
 
-  /**
-   * Puts a commit awaiting recovery back in the apply flow and applies it in
-   * the same request: `applied` once its files took it, `recovery-required`
-   * when they still match neither side.
-   */
   async retryRecoveryRequiredCommit(
     commitId: number,
   ): Promise<W5RecoveryRetryOutcome> {
@@ -636,26 +515,36 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     return result;
   }
 
-  /**
-   * Drops a commit awaiting recovery and its receipt, leaving its files as
-   * they are. Its revision advances stay.
-   */
   async abandonRecoveryRequiredCommit(commitId: number): Promise<void> {
     const result = await this.call('abandonRecoveryRequiredCommit', [commitId]);
     if (result !== null) throw unexpectedResult();
   }
 
-  /**
-   * Refuses new calls and rejects the ones still waiting for their turn, lets
-   * the in-flight call finish within the shutdown bound, then stops the worker
-   * so the commit log's lock is released. Repeated calls share one shutdown.
-   */
-  shutdown(): Promise<void> {
+  shutdown(exitDeadline?: number): Promise<void> {
     if (!this.shutdownPromise) {
       this.closing = true;
       this.shutdownPromise = this.stop();
     }
-    return this.shutdownPromise;
+    if (exitDeadline === undefined) return this.shutdownPromise;
+    return this.shutdownPromise.then(async () => {
+      if (this.runningWorkers.size === 0) return;
+      const remaining = exitDeadline - performance.now();
+      if (remaining > 0) await this.waitForWorkerExits(remaining);
+      if (this.runningWorkers.size > 0) this.reportSlowExit('still running');
+    });
+  }
+
+  private reportSlowExit(state: 'exited' | 'still running'): void {
+    if (this.exitWaitStartedAt === undefined) return;
+    const elapsedMs = Math.round(performance.now() - this.exitWaitStartedAt);
+    if (state === 'exited' && elapsedMs < this.workerExitWaitMs) return;
+    try {
+      this.warn('W5 commit log worker exit delayed', {
+        state,
+        elapsedMs,
+        workerNumber: this.started,
+      });
+    } catch {}
   }
 
   private call(
@@ -679,7 +568,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     if (this.closing) {
       return Promise.reject(unavailable('The W5 commit log is shut down'));
     }
-    // A host that admits each request first keeps one lane, as before.
     const lane =
       READ_METHODS.has(method) && !this.requestAdmission ? 'read' : 'write';
     const queue = lane === 'read' ? this.readQueue : this.writeQueue;
@@ -721,8 +609,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
 
   private armQueuedRead(call: PendingCall): void {
     const method = call.request.method;
-    // Only these reads have an admission/queue deadline. Durable writes keep
-    // their existing wait policy until sent or refused by the host lifecycle.
     if (!READ_METHODS.has(method)) return;
     call.queuedDeadline = performance.now() + this.queuedReadTimeoutMs;
     call.queuedTimer = setTimeout(
@@ -768,7 +654,10 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
         outcomeUnknown('The W5 commit log shut down before it answered'),
       );
     }
+    if (this.runningWorkers.size === 0) return;
+    this.exitWaitStartedAt = performance.now();
     await this.waitForWorkerExits();
+    if (this.runningWorkers.size > 0) this.reportSlowExit('still running');
   }
 
   private pump(): void {
@@ -786,11 +675,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
       this.pumpReads(session);
   }
 
-  /**
-   * Pins no-launch reads to the ready session present at enqueue time: once
-   * that session is gone or not ready, they fail instead of waiting for, or
-   * starting, another worker.
-   */
   private rejectStrandedPinnedCalls(): void {
     const session = this.session;
     for (const queue of [this.writeQueue, this.readQueue]) {
@@ -818,7 +702,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     while (!this.closing && this.session === session && !session.write) {
       const next = this.writeQueue[0];
       if (!next) return;
-      // Worker I/O can run after a deadline but before its timer callback.
       if (
         next.queuedDeadline !== undefined &&
         performance.now() >= next.queuedDeadline
@@ -826,11 +709,9 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
         this.expireQueuedRead(next);
         continue;
       }
-      // Manual recovery runs with no read in flight.
       if (EXCLUSIVE_METHODS.has(next.request.method) && session.reads.size > 0)
         return;
       if (this.needsAnchor(session, next)) {
-        // A no-launch read never replaces the worker it is pinned to.
         if (next.readySession) {
           this.writeQueue.shift();
           this.rejectPinnedCall(
@@ -855,7 +736,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
   }
 
   private pumpReads(session: WorkerSession): void {
-    // Reads wait while manual recovery waits for, or runs with, none in flight.
     const exclusive = (call: PendingCall | undefined): boolean =>
       call !== undefined && EXCLUSIVE_METHODS.has(call.request.method);
     while (
@@ -875,7 +755,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
         continue;
       }
       if (this.needsAnchor(session, next)) {
-        // A no-launch read never replaces the worker it is pinned to.
         if (next.readySession) {
           this.readQueue.shift();
           this.rejectPinnedCall(
@@ -903,7 +782,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     this.checkingRequest = true;
     try {
       const admitted = await isAdmitted(() => admission(call.request));
-      // Shutdown, failure or a queued deadline may retire this call while checking.
       if (
         this.closing ||
         this.session !== session ||
@@ -929,12 +807,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     }
   }
 
-  /**
-   * A capture bound for a worker that could not resolve the root at startup,
-   * while none is pinned. Without a replacement, one transient failure would
-   * refuse every capture until the worker failed for another reason. Once per
-   * capture, so a root that never resolves cannot restart workers in a loop.
-   */
   private needsAnchor(session: WorkerSession, call: PendingCall): boolean {
     return (
       call.request.method === 'capture' &&
@@ -944,10 +816,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     );
   }
 
-  /**
-   * Retires an idle worker without failing the calls queued behind it; they
-   * wait for its replacement, which starts once it has exited.
-   */
   private replaceIdle(session: WorkerSession): void {
     this.session = undefined;
     this.clearTimer(session);
@@ -958,8 +826,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     let refusal: W5CommitLogHostError | undefined;
     this.launching = true;
     try {
-      // Never run two workers at once: a stopping worker can still hold the
-      // exclusive lock the new one needs.
       if (this.runningWorkers.size > 0) await this.waitForWorkerExits();
       if (this.admission) refusal = await admissionRefusal(this.admission);
     } finally {
@@ -971,9 +837,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
       return;
     }
     if (this.runningWorkers.size > 0) {
-      // A stopped worker blocked in a native call may still hold the log's
-      // lock, and every replacement would then pile up behind it. Refuse
-      // until it has exited; the next call starts a worker then.
       this.rejectQueued(
         unavailable('The previous W5 commit log worker has not stopped yet'),
       );
@@ -1012,11 +875,7 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
       idleWaiters: [],
     };
     this.session = session;
-    let markExited = (): void => undefined;
-    const exited = new Promise<void>((resolve) => {
-      markExited = resolve;
-    });
-    this.runningWorkers.add(exited);
+    this.runningWorkers.add(worker);
     worker.on('message', (message: unknown): void =>
       this.receive(session, message),
     );
@@ -1026,13 +885,12 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
         outcomeUnknown('The W5 commit log sent an unreadable message'),
       ),
     );
-    // The worker's own error text is dropped: it could quote a file path.
     worker.on('error', (): void =>
       this.fail(session, outcomeUnknown('The W5 commit log stopped')),
     );
     worker.on('exit', (): void => {
-      this.runningWorkers.delete(exited);
-      markExited();
+      this.runningWorkers.delete(worker);
+      this.reportSlowExit('exited');
       this.fail(session, outcomeUnknown('The W5 commit log stopped'));
       for (const listener of this.exitListeners) listener();
     });
@@ -1047,8 +905,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     try {
       session.worker.postMessage(call.request);
     } catch {
-      // A request that cannot be cloned never reaches the worker, so it
-      // changed nothing and the worker stays usable for the calls behind it.
       this.settle(session, call);
       call.reject(
         new W5CommitLogHostError(
@@ -1060,7 +916,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     }
   }
 
-  /** Takes a sent call off the session and stops its timer. */
   private settle(session: WorkerSession, call: PendingCall): void {
     if (call.timer) clearTimeout(call.timer);
     call.timer = undefined;
@@ -1093,8 +948,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
       return;
     }
     if (!message.ok && message.error.kind === 'failed') {
-      // The call may have committed without writing its files. Retire this
-      // worker, so the next one recovers before it answers anything.
       this.fail(session, toCallError(message.error));
       return;
     }
@@ -1117,9 +970,6 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
       return;
     }
     if (message.type === 'openFailed') {
-      // Keep the worker's reason: a log held by another process and one that
-      // cannot be opened call for different handling. No call was sent, and
-      // the next call tries to open the log again.
       const error = toCallError(message.error);
       this.fail(
         session,
@@ -1133,21 +983,11 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     session.ready = true;
     this.recovered = session.number;
     session.anchored = message.captureRoot !== undefined;
-    // Pinned once, not per worker: a swap that forces a restart must not
-    // re-anchor the root. A worker that could not anchor is replaced before
-    // its first capture, so the next can (`needsAnchor`).
     this.anchoredCaptureRoot ??= message.captureRoot;
     this.clearTimer(session);
     this.pump();
   }
 
-  /**
-   * Retires the session: rejects its in-flight write with `sentError`, and
-   * its in-flight reads and every waiting call with `queuedError` (by
-   * default `unavailable`: a read changes nothing, and a waiting call was
-   * never sent), then terminates the worker, which releases the log's lock.
-   * Events from a retired worker are ignored.
-   */
   private fail(
     session: WorkerSession,
     sentError: W5CommitLogCallError,
@@ -1167,13 +1007,8 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     void session.worker.terminate().catch((): undefined => undefined);
   }
 
-  /**
-   * Bounds one sent call, or with none the worker's startup; past it the
-   * worker is retired.
-   */
   private arm(session: WorkerSession, call: PendingCall | undefined): void {
     const startedAt = performance.now();
-    // The call's bound, or with none the worker's startup bound.
     const slot: { timer: ReturnType<typeof setTimeout> | undefined } =
       call ?? session;
     slot.timer = setTimeout(
@@ -1193,9 +1028,7 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
         };
         try {
           this.warn('W5 commit log request timed out', context);
-        } catch {
-          // A logging failure must not prevent timeout settlement or retirement.
-        }
+        } catch {}
         this.fail(
           session,
           outcomeUnknown(
@@ -1245,8 +1078,19 @@ export class W5CommitLogHost implements W5CommitLogHostPort {
     for (const resolve of session.idleWaiters.splice(0)) resolve();
   }
 
-  private waitForWorkerExits(): Promise<void> {
-    return waitAtMost(Promise.all(this.runningWorkers), this.workerExitWaitMs);
+  private waitForWorkerExits(timeoutMs = this.workerExitWaitMs): Promise<void> {
+    if (this.runningWorkers.size === 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const finish = (): void => {
+        clearTimeout(timer);
+        unsubscribe();
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      const unsubscribe = this.onWorkerExit(() => {
+        if (this.runningWorkers.size === 0) finish();
+      });
+    });
   }
 }
 

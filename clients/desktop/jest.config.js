@@ -4,37 +4,18 @@ const maxWorkers = localJest.getLocalJestMaxWorkers();
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { isCiEnvironment } = require('./scripts/lib/dev-script-safety.mjs');
 
-/** @type {import('jest').Config} */
 const config = {
+  runtime: '<rootDir>/scripts/lib/jest-schema-runtime.cjs',
   testEnvironment:
     '<rootDir>/apps/desktop-app/src/__tests__/jestFileScopedTimersEnvironment.ts',
-  // Local direct runs share the same cap as the checks scripts; CI workflows set their own cap.
   ...(maxWorkers === undefined ? {} : { maxWorkers }),
-  // CI's Tests shards run up to four daemon-starting files at once on 8 vCPU,
-  // where Jest's 5 s default is too short; local runs keep 5 s. A file's own
-  // jest.setTimeout or a test's timeout argument still wins.
   ...(isCiEnvironment() ? { testTimeout: 15_000 } : {}),
-  // A worker keeps the heap of every suite it ran. Each CI leg runs its root
-  // Jest shard as one Jest process, without per-file worker recycling, so a
-  // worker that grows past this between suites is replaced instead of running
-  // out of the process's heap. `--runInBand` runs every suite in the Jest
-  // process itself, where this limit never applies, so serial runs such as
-  // `test:platform-services` use `--maxWorkers=1` instead. That run also passes
-  // `--workerIdleMemoryLimit=512MB` (512,000,000 bytes): on Windows its worker
-  // heap stops near 2,036 MiB, and pipeline-install-qualification alone peaks
-  // at about 1,700 MiB (CAN-10174). The limit is a recycle threshold, not a
-  // hard cap: after a file, Jest asks the worker for its heap and, when that is
-  // over the limit, replaces the worker. The check is asynchronous, so the
-  // next file may start in the old worker; Jest kills it and reruns that file
-  // in the new one.
   workerIdleMemoryLimit: '1GB',
   roots: [
     '<rootDir>/apps/desktop-app/src',
     '<rootDir>/apps/core-daemon/src',
     '<rootDir>/packages',
   ],
-  // Golden tests live in __tests__/ (see scripts/golden-suites.mjs). Local TDD
-  // tests live in gitignored __scratch__/ directories and are never committed.
   testPathIgnorePatterns: ["<rootDir>/packages/desktop-shared/src/node/antigravity/__tests__/isolation-evidence.golden.test.ts","<rootDir>/apps/desktop-app/scripts/main-bytecode-sourcemaps.test.mjs","<rootDir>/apps/desktop-app/src/main/lib/__tests__/internal-root-migration-qualification.test.ts","<rootDir>/scripts/run-internal-root-migration-qualification.mjs","<rootDir>/packages/core-platform/src/__tests__/windows-process-native.test.ts","<rootDir>/packages/desktop-shared/src/node/internal-root-migration/__tests__/cold-proof-qualification.test.ts","<rootDir>/apps/desktop-app/src/main/__tests__/windows-phase3-qualification.test.ts","<rootDir>/apps/desktop-app/scripts/windows-phase3-qualify.mjs","<rootDir>/apps/desktop-app/src/main/__tests__/fixtures/windows-phase3/electron.ts","<rootDir>/apps/desktop-app/src/main/canopy-runtime/__tests__/fixtures/electron-w5-record-port-daemon.ts","<rootDir>/apps/desktop-app/src/main/canopy-runtime/__tests__/daemon-pipeline-definition-route-golden.test.ts","<rootDir>/packages/desktop-shared/src/node/lib/__tests__/admitted-storage-paths-manifest.test.ts","<rootDir>/apps/desktop-app/src/main/canopy-runtime/interface-tools/__tests__/desktop-interface-leases.test.ts","<rootDir>/packages/core-platform/src/__tests__/secret-protection.win32.test.ts","<rootDir>/packages/core-platform/src/__tests__/secret-protection.darwin.test.ts","<rootDir>/packages/core-platform/src/__tests__/secret-protection.linux.test.ts","<rootDir>/apps/desktop-app/src/main/agent-secrets/__tests__/agent-secret-execution.golden.test.ts","<rootDir>/packages/protocol/src/__tests__/ui-labels-mobile-mirror.test.ts","<rootDir>/apps/desktop-app/src/main/w5-commit-log/__tests__/commit-log-host-construction.test.ts","<rootDir>/apps/desktop-app/src/main/canopy-runtime/__tests__/daemon-files-route.test.ts","<rootDir>/apps/desktop-app/src/main/canopy-runtime/__tests__/daemon-files-route-connection.test.ts","<rootDir>/apps/desktop-app/src/main/canopy-runtime/__tests__/daemon-files-route-remote.test.ts","<rootDir>/apps/desktop-app/src/main/canopy-runtime/__tests__/electron-daemon-caller-lifetime.test.ts","<rootDir>/apps/desktop-app/src/main/canopy-runtime/__tests__/electron-w5-record-port.test.ts","<rootDir>/apps/desktop-app/src/main/canopy-runtime/__tests__/electron-w5-record-port-stopped.test.ts","<rootDir>/apps/desktop-app/src/main/canopy-runtime/__tests__/daemon-status-host-change.qualification.test.ts","<rootDir>/apps/desktop-app/src/main/__tests__/pipeline-harness/invariants.test.ts","<rootDir>/apps/desktop-app/src/main/__tests__/provider-turn-contract-fixtures.pipeline.test.ts","<rootDir>/apps/desktop-app/src/main/__tests__/provider-turn-launch-profile.pipeline.test.ts","<rootDir>/packages/protocol/src/__tests__/core-workspace-metadata-contracts.test.ts"],
   testMatch: [
     '**/__tests__/**/*.test.ts',
@@ -42,10 +23,6 @@ const config = {
     '**/__scratch__/**/*.test.ts',
     '**/__scratch__/**/*.test.tsx',
   ],
-  // Tests spawn `git` in temp repositories; drop inherited repository
-  // variables (set when run from a Git hook) and the app's model registry
-  // (set in the shells it starts), and turn off the developer's commit
-  // signing before any worker forks.
   globalSetup: '<rootDir>/scripts/lib/jest-git-env-isolation.mjs',
   globalTeardown: '<rootDir>/scripts/lib/jest-git-env-teardown.mjs',
   setupFiles: [
@@ -62,6 +39,7 @@ const config = {
     '<rootDir>/apps/desktop-app/src/__tests__/jestArchiveStorageDaemonSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestPipelineDefinitionsSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestPipelineProjectDaemonSetup.ts',
+    '<rootDir>/apps/desktop-app/src/__tests__/jestCoworkProvisionDaemonSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestWatcherStoreDaemonSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestUsageLimitedChatsDaemonSetup.ts',
     '<rootDir>/apps/desktop-app/src/__tests__/jestAgentSessionSetup.ts',
@@ -119,9 +97,6 @@ const config = {
       '<rootDir>/packages/copilot-recipient/src/$1',
     '^@canopy/code-graph$': '<rootDir>/packages/code-graph/src/index.ts',
     '^@canopy/code-graph/(.*)$': '<rootDir>/packages/code-graph/src/$1',
-    // CAN-9910: the production store is read-only (the daemon writes the
-    // definitions on every platform); suites that write definitions in
-    // process get the test-only writable store in its place.
     '^@canopy/execution-engine/pipelines/store$':
       '<rootDir>/packages/execution-engine/src/node/pipelines/__tests__/writable-pipeline-store.ts',
     '^@canopy/execution-engine/(.*)$':
@@ -165,7 +140,6 @@ const config = {
     __DEP_OLLAMA_CLI__: '0.14.0',
     __DEP_RTK_CLI__: '0.37.2',
     __DEP_OCTOKIT__: '^4.0.0',
-    // Same projection electron.vite.config.ts injects for the main bundle.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     __CANOPY_CURSOR_CLI__: require('./package.json')['cursor-cli'],
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -193,6 +167,7 @@ const config = {
     __CANOPY_OLLAMA_ENABLED__: true,
     __CANOPY_MOCK_LLM_BASE_URL__: undefined,
     __CANOPY_LINEAR_API_BASE_URL__: undefined,
+    __CANOPY_JIRA_API_BASE_URL__: undefined,
   },
 };
 

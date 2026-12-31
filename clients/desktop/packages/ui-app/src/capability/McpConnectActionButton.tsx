@@ -12,11 +12,6 @@ import {
   mcpUseAccountConnectionActionLabel,
 } from './mcpConnectionCopy';
 
-/**
- * What the primary MCP connection action does. `connect-to-account` and
- * `use-account` move a desktop sign-in to the account; only a host that has
- * device servers offers them.
- */
 export type McpConnectAction =
   | 'add'
   | 'enable'
@@ -25,7 +20,6 @@ export type McpConnectAction =
   | 'connect-to-account'
   | 'use-account';
 
-/** Where the action is: idle, saving, or waiting on the browser sign-in. */
 export type McpConnectActionPhase = 'idle' | 'connecting' | 'waiting';
 
 export function mcpConnectActionButtonLabel(
@@ -62,17 +56,14 @@ export interface McpConnectActionButtonProps {
   readonly action: McpConnectAction;
   readonly phase?: McpConnectActionPhase;
   readonly serviceName?: string;
-  /** Replaces the idle label, e.g. **Connect** where sign-in is not known. */
   readonly label?: string;
   readonly size?: ButtonSize;
-  /** `secondary` when a host primary, such as Try it, owns the accent. */
   readonly variant?: 'primary' | 'secondary';
   readonly disabled?: boolean;
   readonly onClick: () => void;
   readonly 'data-testid'?: string;
 }
 
-/** The primary MCP connection action, shared by the desktop and the web. */
 export function McpConnectActionButton({
   action,
   phase = 'idle',

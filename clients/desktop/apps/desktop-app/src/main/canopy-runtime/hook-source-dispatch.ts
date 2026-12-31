@@ -6,7 +6,6 @@ import {
 } from '@canopy/desktop-shared/types';
 import {
   CORE_INITIATED_WORK_SOURCE_GRANTS,
-  CoreHookConfigSourcesListParamsSchema,
   type CanopyCallerDescriptor,
   type CoreHookAction,
   type CoreHookSourceLayer,
@@ -16,28 +15,16 @@ import {
   effectiveHookSourceActions,
   type HookSourceLayer,
 } from '@canopy/core-runtime/node/initiated-work/hook-sources';
-import {
-  labelHookSourceLayers,
-  type ResolvedHookMap,
-} from '../lib/hook-resolver';
+import { labelHookSourceLayers } from '../lib/hook-resolver';
 import { validateId } from '../lib/validation';
 import { isStoredHookAction } from '../lib/workspace-persistence';
-import { getDaemonHooksConfigRoute } from './daemon-hooks-config-route';
 import { captureHookSourceProjection } from './core-initiated-work-source-adapter';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from './desktop-runtime-identity';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
 import { preserveRuntimeCauseError } from './runtime-cause-error';
 
-/*
- * The `core.initiatedWork.source.*` projections behind `hook:source-info`,
- * the Portal `portal.hook.source_info` command and the Portal hook list.
- * Each call holds only `core.initiatedWork.read`. Results come back in host
- * types from the in-process handler, so legacy payloads are unchanged.
- */
-
 export type HookSourceDispatcher = Pick<DesktopCanopyDispatcher, 'query'>;
 
-/** Main-process readers with no interface session of their own. */
 export const HOOK_SOURCE_HOST_CALLER: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
   clientInstanceId: 'electron-main-hook-sources',
@@ -58,11 +45,6 @@ function hostHookAction(action: CoreHookAction): HookAction {
   return action;
 }
 
-/**
- * The daemon's layers in host types (CAN-9076). Its actions are main's own
- * stored records, read from the same files and sent as JSON; the route reads
- * in process instead when one isn't.
- */
 export function hostHookSourceLayers(
   layers: readonly CoreHookSourceLayer[],
 ): HookSourceLayer<HookAction>[] {
@@ -73,14 +55,12 @@ export function hostHookSourceLayers(
   }));
 }
 
-// Legacy readers treated an empty worktree ID as absent.
 function worktreeField(worktreeId: unknown): { worktreeId?: string } {
   return typeof worktreeId === 'string' && worktreeId.length > 0
     ? { worktreeId }
     : {};
 }
 
-/** Validates identifiers first so a rejected ID keeps its legacy message. */
 export function hookSourceTarget(
   request: HookSourceInfoRequest,
 ): CoreHookSourceTarget {
@@ -108,7 +88,6 @@ export function hookSourceTarget(
   };
 }
 
-/** `core.initiatedWork.source.get`, projected to the legacy source info. */
 export async function getHookSourceInfoThroughCore(
   dispatcher: HookSourceDispatcher,
   caller: CanopyCallerDescriptor,
@@ -125,7 +104,6 @@ export async function getHookSourceInfoThroughCore(
       ),
     ),
   );
-  // A window's read the daemon answered captures nothing in process.
   const layers = projection.layers ?? hostHookSourceLayers(result.layers);
   return {
     triggerName,
@@ -133,24 +111,4 @@ export async function getHookSourceInfoThroughCore(
     effectiveActions: effectiveHookSourceActions(layers),
     layers: labelHookSourceLayers(layers),
   };
-}
-
-/** `core.hookConfig.sources.list`, projected to the resolved hook map. */
-export async function listHookSourcesThroughCore(
-  _dispatcher: HookSourceDispatcher,
-  _caller: CanopyCallerDescriptor,
-  target: CoreHookSourceTarget,
-): Promise<ResolvedHookMap> {
-  const params = CoreHookConfigSourcesListParamsSchema.parse({ target });
-  const { sources } = await getDaemonHooksConfigRoute().listSources(params);
-  const resolved: ResolvedHookMap = {};
-  for (const source of sources) {
-    resolved[source.triggerName] = {
-      source: source.origin,
-      ...(source.actions !== null
-        ? { actions: source.actions.map(hostHookAction) }
-        : {}),
-    };
-  }
-  return resolved;
 }

@@ -95,8 +95,9 @@ import type {
   BrowserAutomationCommand,
   BrowserKeyModifier,
   BrowserMouseButton,
-  BrowserProfileSwitchRequest,
   BrowserProfileSwitchResult,
+  BrowserReadElementsRequest,
+  BrowserReadElementsResponse,
 } from '@canopy/execution-engine/types/browser';
 import {
   isMcpOAuthBrowserScope,
@@ -114,10 +115,12 @@ import {
 } from './remote-preview-certificates';
 import type {
   BrowserClearPreview,
+  BrowserProfileBindingSelection,
   BrowserProfileRecord,
   BrowserProfileUsage,
 } from '@canopy/protocol/browser-profiles';
 import {
+  isBrowserProfileBindingSelection,
   isBrowserProfileSelection,
   isProfileId,
   type BrowserTaskScope,
@@ -141,6 +144,7 @@ import { fileURLToPath } from 'node:url';
 import { handFocusWithoutActivating } from '../lib/focus-handoff';
 import { KeyedAsyncLock } from '../lib/keyed-async-lock';
 import { logMainProcessWarn } from '../lib/main-process-logging';
+import { reportMainAppError } from '@canopy/desktop-instrumentation/node';
 import {
   openExternalGuarded,
   openFileInDefaultWebBrowser,
@@ -168,12 +172,14 @@ import { BrowserProfileData } from './browser-profile-data';
 import type { BrowserProfileResolution } from './browser-profile-service';
 import {
   getBrowserProfileService,
+  requestMatchesBinding,
   type BrowserProfileAuthority,
 } from './browser-profile-service';
 import {
   BrowserSwitchJournal,
   browserProfileSwitchDigest,
   performBrowserProfileSwitch,
+  type BrowserProfileSwitchInput,
 } from './browser-profile-switch';
 import {
   resolveBrowserShortcutAction,
@@ -229,7 +235,7 @@ import {
   type ActionTargetRequest,
   type ResolvedActionTarget,
 } from './frames/action-targets';
-import { nodeAtViewportPoint } from './frames/host-cdp';
+import { nodeAtViewportPoint, type HostSend } from './frames/host-cdp';
 import { type DocumentMapping } from './actions/actionability';
 import { LocatorRequestError } from './frames/locator-requests';
 import {
@@ -321,8 +327,11 @@ import {
   workspaceUploadSource,
   type UploadSource,
 } from './files/uploads';
+import { daemonChatAttachmentPaths } from '../canopy-runtime/daemon-chat-attachment-check';
 import { readChatTranscript } from '../lib/chat-tabs-reader';
+import { DaemonTurnRequestUnhiddenError } from '../approvals/daemon-turn-requests';
 import { resolveAgentAttachmentsDir } from '../lib/agent-attachments';
+import { fileNameInRequest, uploadsInRequest } from './files/name-in-request';
 import {
   BrowserTaskFiles,
   type BrowserTaskFilesScope,
@@ -334,6 +343,15 @@ import {
   type CopyDestination,
 } from './files/workspace-copy';
 import { requestChatApproval } from '../approvals/approval-session-registry';
+import {
+  approveBotUpload,
+  BOT_UPLOAD_STOPPED_MESSAGE,
+  BOT_UPLOAD_UNAVAILABLE_MESSAGE,
+  isWorkflowUploadStopping,
+  type BotUploadApprovalInput,
+  type BotUploadApprovalOutcome,
+  type BotUploadCheck,
+} from './bot-upload-approval';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { getObservabilityService } from '../observability';
 import { statSync } from 'node:fs';
@@ -350,10 +368,12 @@ import {
   type BrowserFileChooser,
   type BrowserFileInputTarget,
 } from '@canopy/desktop-shared/types';
-import { denyPermission, onPermissionDenied } from './permission-denials';
+import { onPermissionDenied } from './permission-denials';
+import { useBrowserSitePermissions } from './site-permissions';
+import { BrowserScreenshotUnavailableError } from './browser-screenshot-error';
 import { guardBotEntry } from '../bots/bot-entry-guard';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
 
-/** A host window is still resizing this long after its last `resize`. */
 const HOST_RESIZE_ACTIVE_MS = 400;
 const CONSOLE_LIMIT = 500;
 const NETWORK_LIMIT = 1000;
@@ -362,57 +382,32 @@ const JAVASCRIPT_DIALOG_MESSAGE_LIMIT = 10_000;
 const JAVASCRIPT_DIALOG_PROMPT_LIMIT = 10_000;
 const JAVASCRIPT_DIALOG_CLOSE_TIMEOUT_MS = 3000;
 const NAVIGATION_ACTION_RETURN_TIMEOUT_MS = 1500;
-/** How long an agent tab's first load waits for its pane to show it. */
 const INITIAL_LOAD_PANE_WAIT_MS = 1500;
-/** A profile switch's source page closes, or shows its prompt, within this. */
+const DEFAULT_PAGE_SIZE = { width: 1280, height: 800 } as const;
+const AGENT_HIDDEN_DRAW_MS = 30_000;
+const HIDDEN_DRAW_SETTLE_MS = 500;
 const PROFILE_SWITCH_CLOSE_WAIT_MS = 5_000;
-/** How long the source page's leave/stay prompt waits for the person. */
 const PROFILE_SWITCH_PROMPT_WAIT_MS = 300_000;
-/** How long a late veto of a failed switch's close keeps the page silently. */
 const PROFILE_SWITCH_LATE_VETO_MS = 30_000;
-/** Bounds an action's fill and describe, as the preload's former prepared commands were. */
 const PREPARED_COMMAND_TIMEOUT_MS = 15_000;
 const APP_PROMPT_BRIDGE_KEY = '__canopyBrowserAppPromptBridge_v1';
 const APP_PROMPT_BRIDGE_MARKER = 'canopy-browser-app-prompt-v1';
-/** Chromium `ERR_ABORTED` — a navigation superseded by a newer one or stopped. */
 const ERR_ABORTED_CODE = -3;
-/**
- * Chromium `ERR_FAILED`. Electron's `loadURL` rejects with it when a load
- * stops and nothing finished or failed it, as when its response is saved as a
- * download.
- */
 const ERR_FAILED_CODE = -2;
-/** How DevTools reports a request Chromium aborted. */
 const ABORTED_REQUEST_ERROR = 'net::ERR_ABORTED';
-/** How long a download's start may precede the report that its request was aborted. */
 const SAVED_REQUEST_WINDOW_MS = 10_000;
 const SAVED_REQUEST_LIMIT = 20;
-/**
- * How long a navigate that was aborted waits to hear that a download took its
- * response. Chromium aborts the navigation first and announces the download after.
- */
 const DOWNLOAD_ANNOUNCEMENT_WAIT_MS = 400;
-/** Chromium `ERR_FILE_NOT_FOUND`. */
 const ERR_FILE_NOT_FOUND_CODE = -6;
-/** Chromium `ERR_ACCESS_DENIED`. */
 const ERR_ACCESS_DENIED_CODE = -10;
-/** Upper bound for a single CDP `debugger.sendCommand` so it cannot hang. */
 const DEBUGGER_COMMAND_TIMEOUT_MS = 2000;
 
-/**
- * The page's emulated `prefers-color-scheme`. `system` clears the override
- * (an empty value), so the page follows the app's own theme.
- */
 function emulatedColorScheme(mode: BrowserThemeMode): string {
   return mode === 'system' ? '' : mode;
 }
 const SCREENSHOT_CAPTURE_ATTEMPTS = 3;
 const SCREENSHOT_REPAINT_INTERVAL_MS = 16;
 const SCREENSHOT_DATA_URL_PREFIX = 'data:image/png;base64,';
-// Overlay freeze frames stand in for the native view for as long as a menu or
-// dialog covers it, so they must arrive within a frame or two. PNG-encoding a
-// full-resolution page takes about a second for noisy or gradient-heavy
-// content; JPEG at this quality takes milliseconds and is visually equivalent.
 const FREEZE_FRAME_JPEG_QUALITY = 90;
 const FREEZE_FRAME_DATA_URL_PREFIX = 'data:image/jpeg;base64,';
 let browserScreenshotObservationSequence = 0;
@@ -443,7 +438,6 @@ function isProfilelessBrowserScope(
   );
 }
 
-/** Tabs agents may not see or drive: sign-in pages and preview tabs. */
 function isAgentHiddenBrowserScope(
   projectId: string,
   worktreeId: string,
@@ -479,10 +473,6 @@ function isTrustedLocalFileSource(url: string | undefined): boolean {
 
 const PRELOAD_RESULT_CHANNEL = 'canopy-browser-view:result';
 const PRELOAD_EVENT_CHANNEL = 'canopy-browser-view:event';
-/**
- * The only request the E2E measurement hook accepts: one page-model build,
- * timed, with or without the cache and the optional stages.
- */
 interface PageModelMeasurementRequest {
   kind: 'build';
   browserId: string;
@@ -490,8 +480,6 @@ interface PageModelMeasurementRequest {
 }
 
 declare global {
-  // Measures page-model builds for the performance scenario and the
-  // page-model spec; assigned only in E2E builds. It cannot change routing.
   var __CANOPY_E2E_BROWSER_PAGE_MODEL__:
     | ((request: PageModelMeasurementRequest) => Promise<unknown>)
     | undefined;
@@ -500,7 +488,6 @@ declare global {
 const MEASUREMENT_REQUEST_MESSAGE =
   'The page-model hook only measures a build: { kind: "build", browserId, options: { cache: "use" | "bypass", accessibility?, listeners? } }.';
 
-/** The hook's request, or a thrown error naming the one shape it takes. */
 function measurementRequest(value: unknown): PageModelMeasurementRequest {
   const options = isRecord(value) ? value.options : undefined;
   if (
@@ -529,8 +516,6 @@ function measurementRequest(value: unknown): PageModelMeasurementRequest {
   };
 }
 
-// Agent snapshots, inspect, waits and actions run on the page model; the
-// preload takes only pick mode and recording.
 type BrowserPreloadCommandType = 'setPickMode' | 'setRecording';
 
 interface BrowserPreloadCommand {
@@ -548,13 +533,10 @@ interface BrowserPreloadResult {
 
 interface AgentActionWindow {
   from: number;
-  /** Set, with `secret`, when the action ends. */
   to?: number;
   secret?: boolean;
-  /** A step was left out, so the omission is already recorded. */
   omitted?: boolean;
   held: Array<{ step: BrowserRecordingStep; secretElement: boolean }>;
-  /** Downloads the action started, recorded after its own steps. */
   downloads?: BrowserRecordingStep[];
 }
 
@@ -567,7 +549,6 @@ interface BrowserPreloadEvent {
   browserId?: string;
   snapshot?: BrowserElementSnapshot;
   step?: BrowserRecordingStep;
-  /** The page recorder treated the step's element as secret. */
   secretElement?: boolean;
   interaction?: {
     type: string;
@@ -635,29 +616,15 @@ interface PrearmedPageDialogCapture {
 interface LiveBrowserSession {
   snapshot: BrowserSessionSnapshot;
   view: WebContentsView;
-  /** Views that place and round `view` in its host window. */
   viewFrame: BrowserViewFrame;
-  /**
-   * The window whose renderer owns the page: it gets the page's events and
-   * dialogs, and closing it closes the page.
-   */
   hostWindow: BrowserWindow | null;
-  /**
-   * Where the page's views are attached and placed (see
-   * `BrowserServiceOptions.resolveViewPlacement`); null until attached.
-   */
   viewPlacement: BrowserViewPlacement | null;
   hostClosedHandler?: () => void;
+  externalOpensMayMovePerson?: () => boolean;
   resourceHandle?: ResourceRegistrationHandle;
   bounds: BrowserRectangle;
   visible: boolean;
-  /**
-   * A tab-cycle chord came from this page, so the page held keyboard focus.
-   * The next visibility change consumes it: hiding hands focus to the host
-   * (see `showView`).
-   */
   cycledFromPage?: boolean;
-  /** The page area's corner radii in host CSS px (see `setBounds`). */
   cornerRadii: BrowserCornerRadii;
   console: BrowserConsoleEntry[];
   network: BrowserNetworkEntry[];
@@ -665,28 +632,15 @@ interface LiveBrowserSession {
   inflightRequestIds: Set<string>;
   lastNetworkActivityAt?: number;
   recordingSteps: BrowserRecordingStep[];
-  /** When recording last started; downloads that began earlier are not steps. */
   recordingStartedAt?: number;
-  /**
-   * Downloads already recorded since then, so a cleared or trimmed
-   * recording never gets a running download's step back.
-   */
   recordedDownloads?: Set<string>;
   navigationSequence: number;
-  /** The `navigationSequence` the main frame last finished loading under. */
   finishedLoadSequence?: number;
-  /**
-   * The load in progress and what the tab showed before it. A response saved
-   * as a download ends its load without finishing or failing it, and the tab
-   * is then as it was.
-   */
   load?: {
     origin: Pick<BrowserSessionSnapshot, 'url' | 'status' | 'lastError'>;
     savedAsDownload: boolean;
-    /** Aborted navigates waiting to hear whether a download took their response. */
     announced: Array<(saved: boolean) => void>;
   };
-  /** When each response was saved as a download, by URL, until its request is reported aborted. */
   savedRequests?: Map<string, number>;
   actionDocumentRevision?: number;
   actionMutationCount?: number;
@@ -702,21 +656,8 @@ interface LiveBrowserSession {
     expiresAt: number;
     confirm?: () => void;
   }>;
-  /**
-   * When recent agent drags ran. The page recorder sees the events a drag
-   * causes (a slider's input and change, the click after it); the drag is
-   * recorded once, as itself, so page steps from inside a window are dropped.
-   */
   agentDragWindows?: Array<{ from: number; to?: number }>;
   agentEditorWindows?: Array<{ from: number; to?: number }>;
-  /**
-   * Recent targeted agent actions. The page recorder knows a secret form
-   * control, not everything the page model holds secret: an ARIA list, an
-   * editing host, or what is inside one. A page step from inside a window
-   * waits for the action to end. When the action's target was secret, the
-   * step is kept only if the recorder itself treated its element as secret;
-   * the others become one omission.
-   */
   agentActionWindows?: AgentActionWindow[];
   activeActionDialog?: (dialog: BrowserJavaScriptDialog) => void;
   activeActionContext?: ActionLaneContext;
@@ -724,23 +665,17 @@ interface LiveBrowserSession {
   presentationChangedAt?: number;
   inputPresentationRevision?: number;
   hasBeenShown?: boolean;
-  /**
-   * An agent tab's first load, held until its pane shows the view at a real
-   * size. A view that was never shown lays its page out at 0×0.
-   */
+  defaultPageSize?: boolean;
+  agentUseUntil?: number;
+  agentCallsRunning?: number;
+  agentUseTimer?: ReturnType<typeof setTimeout>;
+  drawsHidden?: boolean;
   deferredInitialLoad?: {
     url: string;
     timer: ReturnType<typeof setTimeout>;
     started: Promise<BrowserSessionSnapshot>;
-    /** Starts the load (`true`) or drops it for a newer navigation. */
     settle: (load: boolean) => void;
   };
-  /**
-   * The URL a held first load started. A request for it while it still loads
-   * (the renderer's create for the placed tab) is not a new navigation:
-   * restarting the load would leave its first request unfinished. Cleared when
-   * loading stops, a navigation starts, or the page starts another load.
-   */
   heldLoadUrl?: string;
   navigationChainAllowsFileTargets: boolean;
   mainFrameId?: string;
@@ -754,21 +689,13 @@ interface LiveBrowserSession {
   >;
   pendingDialogWaiters: Set<(dialog: BrowserJavaScriptDialog) => void>;
   pendingDialog?: BrowserJavaScriptDialog;
-  /** One chooser an agent's action opened, until answered or ended. */
   pendingFileChooser?: PendingFileChooser;
-  /** The native picker is open for a chooser the user opened. */
   userFileChooserOpen?: boolean;
-  /** Reading a chooser an agent's action opened, so the action can report it. */
   fileChooserOpening?: Promise<void>;
-  /** One print an agent's action asked for, until answered or ended. */
   pendingPrintRequest?: PendingPrintRequest;
-  /** Reading a print an agent's action asked for, so the action can report it. */
   printRequestOpening?: Promise<void>;
-  /** Print calls whose frame is still being read. */
   printCalls?: Set<PrintCall>;
-  /** One HTTP sign-in the page waits on, until the user answers or it ends. */
   pendingAuthRequest?: PendingAuthRequest;
-  /** Popups and denied permission requests agents' actions caused. */
   actionPopups?: Array<{
     actionId: string;
     popup: NonNullable<BrowserActionEffects['popup']>;
@@ -789,15 +716,10 @@ interface LiveBrowserSession {
   pendingBeforeUnloadAction?: BeforeUnloadAction;
   profileSwitchDecision?: (accept: boolean) => void;
   profileSwitchClosingAccepted?: boolean;
-  /** The page's own leave prompt (published only by DevTools) was answered. */
   profileSwitchPageAnswer?: (accept: boolean) => void;
-  /** Until then, a late veto of a close a failed switch issued keeps the page. */
   abandonedSwitchCloseUntil?: number;
-  /** That close has not been answered by a veto yet. */
   abandonedSwitchCloseOpen?: boolean;
-  /** A veto arrived since the switch last asked the page to close. */
   switchCloseVetoed?: boolean;
-  /** How many vetoes have shown a profile switch's leave/stay prompt. */
   switchVetoes?: number;
   allowNextBeforeUnload: boolean;
   appPromptPause?: AppOwnedPromptPause;
@@ -816,13 +738,7 @@ interface LiveBrowserSession {
   frameUrls: Map<string, string>;
   observationSessions: Set<string>;
   pageModel: PageModelHost;
-  /** Whether a main-frame navigation's document is on its way (E2). */
   mainFrameNavigation: MainFrameNavigationGate;
-  /**
-   * Page model commands bound to the main document (wait probes, an
-   * action's fill and describe), cancelled when it is replaced or the
-   * renderer is lost, as the preload's prepared commands were.
-   */
   documentCommands?: DocumentCommands['documentCommands'];
   attachmentPaths: Set<string>;
 }
@@ -892,7 +808,6 @@ function canonicalAutomationJson(value: unknown): string {
 function browserAutomationTimeoutMs(
   command: Exclude<BrowserAutomationCommand, { kind: 'inspect' }>,
 ): number {
-  // request_files waits for the user without a limit; this bounds its steps.
   if (command.kind === 'request_files') return REQUEST_FILES_STEP_TIMEOUT_MS;
   return (
     command.timeoutMs ??
@@ -1002,55 +917,48 @@ export {
   setBrowserService,
 } from './browser-service-registry';
 
-/**
- * Where a host renderer shows: the window holding it, its top-left corner in
- * that window's content (DIP), where browser pane rectangles start, and
- * whether it shows at all (a hidden or covered renderer hides its pages).
- */
 export interface BrowserViewPlacement {
   readonly window: BrowserWindow;
   readonly origin: { readonly x: number; readonly y: number };
   readonly visible: boolean;
 }
 
+export interface WorkflowBrowserTabGuard {
+  allows(url: string): boolean;
+  allowsFrame(url: string): boolean;
+  refused(url: string, how: 'navigation' | 'popup'): void;
+  stopping(): boolean;
+}
+
+interface WorkflowBrowserTab {
+  readonly guard: WorkflowBrowserTabGuard;
+  readonly workspaceRoot: string;
+  pagesOpened: number;
+  releaseLimit?: () => void;
+}
+
 export interface BrowserServiceOptions {
-  /** Legacy/default host used for non-App-Advisor projects. */
   getWindow: () => BrowserWindow | null;
-  /** Selects the renderer window that owns a project's native browser views. */
   resolveHostWindow?: (projectId: string) => BrowserWindow | null;
-  /** Hosts paired computers' preview tabs; defaults to Remote Control's. */
   remotePreview?: RemotePreviewBrowserPort;
-  /**
-   * Runs after a browser view joins a window's native views, so a view that
-   * must stay on top there (the early access App Advisor panel) can re-raise.
-   */
   onViewAttached?: (window: BrowserWindow) => void;
-  /**
-   * Where a host window's renderer shows now, when that is not the host
-   * window itself: the docked Orchestrator page is a view in the main window,
-   * while its browsers belong to the Orchestrator's own window. Null keeps
-   * the views in the host window. Call `refreshViewPlacement` when it
-   * changes.
-   */
   resolveViewPlacement?: (host: BrowserWindow) => BrowserViewPlacement | null;
   profileAuthority?: BrowserProfileAuthority;
-  /** Reads the browser retention experiment; defaults to main's Labs projection. */
   experimentalFeaturesEnabled?: () => boolean;
-  /** The workspace root `browser.save_download` paths are relative to. */
   resolveWorkspaceRoot?: (scope: BrowserTaskFilesScope) => string;
-  /** The native open dialog for a file chooser; the chosen paths, or none. */
   showOpenDialog?: (
     window: BrowserWindow | null,
     options: OpenDialogOptions,
   ) => Promise<string[]>;
-  /** The files a chat's messages attached, by path; defaults to its transcript. */
   chatAttachmentPaths?: (
     chat: NonNullable<BrowserAutomationRequest['approvalChat']>,
   ) => Promise<string[]>;
-  /** The folder a chat's attachments are kept in. */
   resolveAttachmentsFolder?: (
     chat: NonNullable<BrowserAutomationRequest['approvalChat']>,
   ) => string;
+  approveBotUpload?: (
+    input: BotUploadApprovalInput,
+  ) => Promise<BotUploadApprovalOutcome | null>;
 }
 
 const FRAME_OWNER_NAMES = new Set([
@@ -1062,11 +970,6 @@ const FRAME_OWNER_NAMES = new Set([
   'PORTAL',
 ]);
 
-/**
- * Whether the browser's own hit test at `point` (the session's viewport)
- * finds a node of `frameId` that hosts no other frame, so a drop there
- * reaches that frame's document.
- */
 async function dropLandsInFrame(
   send: (
     method: string,
@@ -1098,10 +1001,13 @@ async function dropLandsInFrame(
   }
 }
 
-/** The files the user attached to a chat, as its messages name them. */
 async function transcriptAttachmentPaths(
   chat: NonNullable<BrowserAutomationRequest['approvalChat']>,
+  files: readonly { attachmentId?: string }[],
+  signal: AbortSignal | undefined,
 ): Promise<string[]> {
+  const onDaemon = await daemonChatAttachmentPaths(chat, files, signal);
+  if (onDaemon) return onDaemon;
   const messages = await readChatTranscript(
     chat.projectId,
     chat.worktreeId,
@@ -1115,22 +1021,17 @@ async function transcriptAttachmentPaths(
   ]);
 }
 
-/** A file input as an upload or a file request attaches to it. */
 type ResolvedFileInput = FileInputInfo & {
   sessionId: string;
   frameId: string;
   loaderId: string;
   frameOrigin: string;
   topOrigin: string;
-  /** The pending chooser it came from, which ends once files are attached. */
   chooserId?: string;
-  /** When that chooser opened, to tell whether the recording saw it open. */
   chooserOpenedAt?: number;
-  /** While recording: the input's replayable locator, if it has one. */
   recordingLocator?: string;
 };
 
-/** A chooser an agent's action opened, with what the browser needs to answer it. */
 interface PendingFileChooser extends BrowserFileChooser {
   sessionId: string;
   frameId: string;
@@ -1141,7 +1042,6 @@ interface PendingFileChooser extends BrowserFileChooser {
 }
 
 interface PendingAuthRequest extends BrowserAuthRequest {
-  /** Chromium's callbacks for the challenge, and any same-realm repeats. */
   callbacks: Array<(username?: string, password?: string) => void>;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -1161,16 +1061,12 @@ function authRequestDto(request: PendingAuthRequest): BrowserAuthRequest {
   };
 }
 
-/** A sign-in the user leaves unanswered is cancelled after this long. */
 const AUTH_REQUEST_LIFETIME_MS = 5 * 60_000;
-/** Effects keep this many popups and permission denials per browser. */
 const ACTION_EFFECT_RECORD_LIMIT = 50;
 
-/** A page's `print()` call while main reads its frame. */
 interface PrintCall {
   sessionId: string;
   frameId: string;
-  /** Its frame or the page navigated or went away meanwhile. */
   stale: boolean;
 }
 
@@ -1212,7 +1108,6 @@ function fileChooserDto(chooser: PendingFileChooser): BrowserFileChooser {
   };
 }
 
-/** A site's host for a prompt title; the origin itself when it has none. */
 function originHost(origin: string): string {
   try {
     return new URL(origin).host || origin;
@@ -1221,7 +1116,6 @@ function originHost(origin: string): string {
   }
 }
 
-/** A chosen file's size; a folder (from a folder input) counts as 0. */
 function chosenFileSize(path: string): number {
   try {
     const stat = statSync(path);
@@ -1243,7 +1137,6 @@ async function showNativeOpenDialog(
 
 const SNAPSHOT_PERSISTENCE_DELAY_MS = 250;
 const SAVE_DOWNLOAD_TIMEOUT_MS = 30_000;
-/** How long `upload_files` waits for staging before it reports progress. */
 const UPLOAD_STAGING_WAIT_MS = 30_000;
 const UPLOAD_ATTACH_TIMEOUT_MS = 30_000;
 const REQUEST_FILES_STEP_TIMEOUT_MS = 30_000;
@@ -1257,7 +1150,6 @@ const PDF_PAGE_SIZES = {
   a3: 'A3',
   tabloid: 'Tabloid',
 } as const;
-/** `save_pdf`'s request as Electron's print options: browser-use's set. */
 function pdfOptions(
   request: BrowserSavePdfRequest,
 ): Parameters<WebContents['printToPDF']>[0] {
@@ -1278,7 +1170,6 @@ function pdfOptions(
     preferCSSPageSize: true,
   };
 }
-/** The same options under Playwright's `page.pdf()` names. */
 function playwrightPdfOptions(
   request: BrowserSavePdfRequest,
 ): Record<string, unknown> {
@@ -1299,10 +1190,6 @@ function playwrightPdfOptions(
     preferCSSPageSize: options.preferCSSPageSize,
   };
 }
-/**
- * Rejects when `promise` outlasts `ms` or `signal` aborts; the work itself
- * goes on.
- */
 function withTimeout<T>(
   promise: Promise<T>,
   ms: number,
@@ -1325,20 +1212,16 @@ function withTimeout<T>(
   });
 }
 const FILE_INPUT_LEFT =
-  'The file input left the page before the files were attached, so nothing was attached.';
+  'The file input left the page before the files were attached, so nothing was attached. Try the upload again.';
 const DROP_TARGET_LEFT =
   'The drop target left the page before the files were dropped, so nothing was dropped.';
-/** How long a drop waits for its target to be reachable after approval. */
 const DROP_TARGET_WAIT_MS = 5_000;
-/** How long an action waits to report a chooser it opened that is still being read. */
 const CHOOSER_REPORT_WAIT_MS = 1_000;
 const SAVE_DOWNLOAD_MAX_TIMEOUT_MS = 120_000;
 const COPY_CANCEL_WAIT_MS = 10_000;
 
-/** Host operations a Files panel command may need. */
 interface BrowserTransferHost {
   revealInFolder(path: string): void;
-  /** Opens the save dialog with this file name. Undefined when dismissed. */
   chooseSavePath?(defaultName: string): Promise<string | undefined>;
 }
 
@@ -1354,7 +1237,6 @@ function worktreeKey(projectId: string, worktreeId: string): string {
   return `${projectId}\0${worktreeId}`;
 }
 
-/** Key handling follows the host OS; an unsupported one behaves like Linux. */
 function hostKeyPlatform(): NodeJS.Platform {
   return hostOperatingSystem() ?? 'linux';
 }
@@ -1397,7 +1279,6 @@ function pushRing<T>(items: T[], item: T, max: number): void {
   }
 }
 
-/** The inside of a single-quoted script literal: line breaks are escaped too. */
 function escapePlaywrightString(value: string): string {
   return value
     .replace(/\\/g, '\\\\')
@@ -1442,28 +1323,14 @@ function rectangleFromCapture(rect?: BrowserRectangle): Rectangle {
   };
 }
 
-/**
- * The zoom of the renderer a pane rectangle was measured in. The interface
- * scale is a page zoom (`lib/ui-zoom.ts`), so one CSS px of the host renderer
- * is `zoomFactor` window DIPs, which is what a native child view is
- * positioned in.
- */
 function hostZoomFactor(win: BrowserWindow | null): number {
   if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return 1;
-  // The renderer the window stands for: App Advisor's is a view, which may
-  // show in another window, so the window's own blank page is not it.
   const renderer = rendererContentsOf(win.webContents);
   if (renderer.isDestroyed()) return 1;
   const factor = renderer.getZoomFactor();
   return Number.isFinite(factor) && factor > 0 ? factor : 1;
 }
 
-/**
- * The host renderer's viewport in its own CSS px, from the window's size.
- * Only for a renderer that fills its window: a page placed elsewhere (see
- * `BrowserViewPlacement`) has another viewport, so its resizes are not
- * predicted.
- */
 function hostViewport(
   win: BrowserWindow | null,
 ): { width: number; height: number } | null {
@@ -1522,10 +1389,6 @@ function browserCdpCommandError(command: string, cause: unknown): Error {
   return new Error(`Browser CDP command failed: ${command}: ${detail}`);
 }
 
-/**
- * WebContentsView does not expose Electron's internal owner-window hook in
- * its public types, so resolve and validate the method at runtime.
- */
 function setWebContentsOwnerWindow(
   webContents: WebContents,
   window: BrowserWindow | null,
@@ -1573,9 +1436,7 @@ function trustedBrowserFrameUrl(
       ) {
         return parsed.href;
       }
-    } catch {
-      // Ignore opaque or malformed frame origins.
-    }
+    } catch {}
   }
   return null;
 }
@@ -1623,10 +1484,8 @@ function thrownBrowserLoadErrorCode(error: unknown): number | undefined {
 
 const PREVIEW_LOCAL_SERVERS_ONLY =
   "Preview tabs only show the other computer's local servers.";
-/** Chromium's net::ERR_BLOCKED_BY_CLIENT: a request filter cancelled it. */
 const ERR_BLOCKED_BY_CLIENT_CODE = -20;
 
-/** Why a preview tab's partition refused its page (CAN-8762). */
 function previewRefusal(
   projectId: string,
   errorCode: number | undefined,
@@ -1802,11 +1661,12 @@ function isInternalBrowserConsoleNoise(entry: BrowserConsoleCapture): boolean {
   return entry.text.includes('Electron Security Warning');
 }
 
-/** Preview content never opens links in this computer's browser (CAN-8762). */
 const PREVIEW_STAYS_IN_TAB =
   "A preview tab never opens links in this computer's browser.";
 const PREVIEW_OPENS_NO_POPUPS =
   "A preview tab doesn't open popups, new tabs or windows.";
+const EXTERNAL_OPEN_HELD_TEXT =
+  "This page tried to open a link in the system browser while an agent the person didn't start was using this tab, so it didn't open.";
 
 export class BrowserService {
   private dataRuntime?: BrowserProfileData;
@@ -1850,7 +1710,6 @@ export class BrowserService {
   private shuttingDown = false;
   private userInteractionGeneration = 0;
   private readonly actionLanes = new ActionLaneRegistry();
-  /** `save_pdf` prints still running, by download id, so they can be cancelled. */
   private readonly printing = new Map<
     string,
     { cancel: AbortController; done: Promise<void> }
@@ -1865,22 +1724,15 @@ export class BrowserService {
   >();
   private readonly postDispatchUnknownResults = new WeakSet<object>();
   private readonly sessions = new Map<string, LiveBrowserSession>();
-  /** Source pages a profile switch stopped waiting on while they closed. */
   private readonly lateCloseWatched = new WeakSet<WebContents>();
-  /** Tabs whose page closed late while another switch of them was running. */
   private readonly closedDuringSwitch = new Map<string, LiveBrowserSession>();
-  /** How each live page's area has been moving with its window. */
   private readonly pageAreaFollowers = new WeakMap<
     LiveBrowserSession,
     PageAreaFollower
   >();
-  /** Host windows whose `resize` already moves their pages. */
   private readonly resizeFollowedHosts = new WeakSet<BrowserWindow>();
-  /** Host pages whose reload or crash hides the pages they showed. */
   private readonly reloadWatchedHosts = new WeakSet<WebContents>();
-  /** When each host window last resized. */
   private readonly hostResizedAt = new WeakMap<BrowserWindow, number>();
-  /** Whether a host's renderer viewport was the window's size at rest. */
   private readonly hostViewportTracked = new WeakMap<BrowserWindow, boolean>();
   private readonly worktreeStates = new Map<string, WorktreeBrowserState>();
   private readonly sessionArtifacts = new Map<
@@ -1888,16 +1740,15 @@ export class BrowserService {
     BrowserSessionArtifacts
   >();
   private readonly destroying = new Map<string, Promise<void>>();
-  /**
-   * Tabs main asked the renderer to open for a page's new-window request,
-   * until their session exists: the opener's profile, and whether an agent's
-   * action caused it, so a create or its Retry keeps both.
-   */
   private readonly popupTabs = new Map<
     string,
-    { selection?: BrowserCreateRequest['selection']; agent: boolean }
+    {
+      opener?: BrowserProfileBindingSelection;
+      agent: boolean;
+      externalOpensMayMovePerson?: () => boolean;
+    }
   >();
-  /** Paired computers' certificate prompts in preview tabs (CAN-8745). */
+  private readonly workflowTabs = new Map<string, WorkflowBrowserTab>();
   private readonly certificatePrompts = new RemotePreviewCertificatePrompts({
     now: (): number => Date.now(),
     show: (deviceId, request): void =>
@@ -1916,10 +1767,13 @@ export class BrowserService {
     reopen: (deviceId, url): Promise<void> =>
       this.reopenRemotePreviewTab(deviceId, url),
   });
-  /** Native popup windows of tabs' scripted `window.open` calls. */
   private readonly popupWindows = new BrowserPopupWindows({
     isUrlAllowedInApp: (url): boolean => this.isUrlAllowedInApp(url),
-    openUrlExternally: (url): Promise<void> => this.openExternal(url),
+    openUrlExternally: (browserId, url): Promise<void> => {
+      const state = this.sessions.get(browserId);
+      if (state && this.externalOpenHeld(state, url)) return Promise.resolve();
+      return this.openExternal(url);
+    },
     requestPopupTab: (browserId, url): void => {
       const state = this.sessions.get(browserId);
       if (state) this.requestPopupTab(state, url);
@@ -1928,13 +1782,10 @@ export class BrowserService {
       const state = this.sessions.get(browserId);
       if (state) this.captureConsole(state, { level: 'warning', text });
     },
-    // Popups open over the window the page shows in.
     hostWindowFor: (browserId): BrowserWindow | null => {
       const state = this.sessions.get(browserId);
       return state?.viewPlacement?.window ?? state?.hostWindow ?? null;
     },
-    // A tab being disposed is gone for its popups: `closeFor` has already
-    // run, so a popup adopted now would outlive the tab and hold its session.
     isOpenerLive: (browserId): boolean =>
       this.sessions.has(browserId) && !this.liveDisposals.has(browserId),
   });
@@ -1973,7 +1824,6 @@ export class BrowserService {
     );
     ipcMain.on(PRELOAD_RESULT_CHANNEL, this.preloadResultHandler);
     ipcMain.on(PRELOAD_EVENT_CHANNEL, this.preloadEventHandler);
-    // The measurement hook is compile-time E2E-only and never routes reads.
     if (__CANOPY_E2E__) {
       globalThis.__CANOPY_E2E_BROWSER_PAGE_MODEL__ =
         this.pageModelMeasurementHook;
@@ -2005,13 +1855,12 @@ export class BrowserService {
     BrowserSessionSnapshot
   >();
   private readonly creationProfiles = new Map<string, string>();
+  private readonly creationExternalOpenHolds = new Map<string, () => boolean>();
   private readonly taskCreations = new Map<
     string,
     Set<Promise<BrowserSessionSnapshot>>
   >();
 
-  // Carry the captured account through asynchronous dispatch helpers. Checking
-  // only the returned result is too late for a queued click or navigation.
   private readonly runtimeCommand = new AsyncLocalStorage<{
     browserId: string;
     generation?: number;
@@ -2027,9 +1876,6 @@ export class BrowserService {
     const snapshot =
       state?.snapshot ??
       this.findBrowserOwner(browserId)?.snapshots.get(browserId);
-    // Restoring a profiled session starts its next runtime generation. A
-    // profile-less session (sign-in pages, preview tabs) has no
-    // generation to advance, so it keeps none rather than expecting one.
     const expected =
       command.rehydrate && !command.state && state?.snapshot.profile
         ? (command.generation ?? 0) + 1
@@ -2073,7 +1919,6 @@ export class BrowserService {
     if (
       snapshot?.profile &&
       target.expectedRuntimeGeneration !== snapshot.profile.runtimeGeneration &&
-      // The first generation has never changed, so omitting it is not stale.
       !(
         target.expectedRuntimeGeneration === undefined &&
         snapshot.profile.runtimeGeneration === 1
@@ -2100,11 +1945,6 @@ export class BrowserService {
         ? (state.presentationRevision += 1)
         : undefined;
     if (options.presentation && state) this.noteInputPresentation(state);
-    // Experimental: presentation (bounds/visibility) only moves or hides a
-    // live view whose profile was authorized when the view was created, and
-    // profile retirement disposes that view. Re-resolving the profile here
-    // costs several serialized registry reads per call, so the native view
-    // lagged a frame-rate stream of resize and tab-switch updates.
     const skipPresentationAuthorization =
       options.presentation === true &&
       state !== undefined &&
@@ -2138,8 +1978,6 @@ export class BrowserService {
         'operation_conflict',
         'A newer presentation request replaced this command.',
       );
-    // assertCommandTarget updates this admission when an inert view rehydrates.
-    // Keep it independently of the session map: disposal removes that live view.
     const admission = {
       browserId: target.browserId,
       generation,
@@ -2176,8 +2014,6 @@ export class BrowserService {
           'The browser changed while this command was running. Its old result was discarded.',
         );
     }
-    // Include the captured epoch on non-snapshot wire responses as well. The
-    // broker's compound responses already include the browser snapshot.
     if (
       generation !== undefined &&
       !options.removesView &&
@@ -2214,9 +2050,10 @@ export class BrowserService {
   }
 
   async switchProfile(
-    request: BrowserProfileSwitchRequest,
+    request: BrowserProfileSwitchInput,
     actor: 'user' | 'agent' = 'user',
     signal?: AbortSignal,
+    externalOpensMayMovePerson?: () => boolean,
   ): Promise<BrowserProfileSwitchResult> {
     signal?.throwIfAborted();
     if (
@@ -2224,13 +2061,18 @@ export class BrowserService {
       !isProfileId(request.browserId) ||
       !Number.isSafeInteger(request.expectedRuntimeGeneration) ||
       request.expectedRuntimeGeneration < 1 ||
-      !isBrowserProfileSelection(request.selection) ||
+      !(
+        isBrowserProfileSelection(request.selection) ||
+        (actor === 'agent' &&
+          isBrowserProfileBindingSelection(request.selection))
+      ) ||
       !['replace', 'new-tab'].includes(request.mode)
     )
       throw new BrowserProfileError(
         'invalid_request',
         'Invalid profile switch request. Refresh the tab and try again.',
       );
+    if (actor === 'user') this.releaseExternalOpens(request.browserId);
     const digest = browserProfileSwitchDigest(request);
     const running = this.switchOperations.get(request.operationId);
     if (running) {
@@ -2248,7 +2090,12 @@ export class BrowserService {
       this.findBrowserOwner(request.browserId)?.snapshots.get(request.browserId)
         ?.profile
     )?.resolvedProfileId;
-    const operation = this.performProfileSwitch(request, actor, signal);
+    const operation = this.performProfileSwitch(
+      request,
+      actor,
+      signal,
+      externalOpensMayMovePerson,
+    );
     this.switchOperations.set(request.operationId, {
       digest,
       browserId: request.browserId,
@@ -2271,7 +2118,7 @@ export class BrowserService {
   }
 
   private async switchResultOrDialog(
-    request: BrowserProfileSwitchRequest,
+    request: BrowserProfileSwitchInput,
     operation: Promise<BrowserProfileSwitchResult>,
   ): Promise<BrowserProfileSwitchResult> {
     const state = this.sessions.get(request.browserId);
@@ -2308,9 +2155,10 @@ export class BrowserService {
   }
 
   private async performProfileSwitch(
-    request: BrowserProfileSwitchRequest,
+    request: BrowserProfileSwitchInput,
     actor: 'user' | 'agent',
     signal?: AbortSignal,
+    turnHold?: () => boolean,
   ): Promise<BrowserProfileSwitchResult> {
     const journal = this.switchJournal();
     const previous = await journal.find(request);
@@ -2348,6 +2196,11 @@ export class BrowserService {
         'stale_runtime',
         'The tab changed profiles. Refresh before issuing another command.',
       );
+    if (request.selection.kind === 'bot' && !isBotProjectId(source.projectId))
+      throw new BrowserProfileError(
+        'invalid_request',
+        "Only a Bot's chats have a Bot browser profile.",
+      );
     this.assertProfileAvailable(source.profile.resolvedProfileId);
     this.switchOperations
       .get(request.operationId)
@@ -2360,12 +2213,18 @@ export class BrowserService {
     const authority =
       this.options.profileAuthority ?? getBrowserProfileService();
     let sourceState = this.sessions.get(request.browserId);
+    const externalOpensMayMovePerson =
+      actor === 'agent'
+        ? (turnHold ?? sourceState?.externalOpensMayMovePerson)
+        : undefined;
     try {
       const resolution = await authority.resolve(
         source.projectId,
         source.worktreeId,
         undefined,
-        { selection: request.selection, actor },
+        request.selection.kind === 'bot'
+          ? { selection: { kind: 'task' }, actor }
+          : { selection: request.selection, switching: true, actor },
       );
       this.switchOperations
         .get(request.operationId)
@@ -2463,8 +2322,6 @@ export class BrowserService {
               }
             });
           } catch (error) {
-            // A replaced tab is restored by reloadSource. A new tab has its
-            // own id, so nothing else removes a target that reached the file.
             if (request.mode === 'new-tab' && targetWritten)
               await this.withdrawUnconfirmedBinding(target, undefined);
             throw error;
@@ -2472,7 +2329,6 @@ export class BrowserService {
           resolution.agentEnableRequired = false;
         },
         openTarget: async (view) => {
-          // Recorded attachments retain source ownership; only runtime observations reset.
           const artifacts = this.sessionArtifacts.get(target.id);
           if (artifacts) {
             artifacts.console.length = 0;
@@ -2490,13 +2346,13 @@ export class BrowserService {
             },
             'user',
             { resolution, view },
+            undefined,
+            undefined,
+            externalOpensMayMovePerson,
           );
         },
         reloadSource: async () => {
           if (request.mode === 'new-tab') return sourceCopy;
-          // Retirement can cancel a save queued behind its workspace lock.
-          // Validate the original owner before attempting rollback persistence
-          // so the retirement drain never waits for that same lock again.
           if (controller.signal.aborted)
             await authority.assertActive(
               await authority.resolve(
@@ -2520,12 +2376,19 @@ export class BrowserService {
           };
           await saveSnapshot(restored);
           try {
-            return await this.createSerialized({
-              projectId: source.projectId,
-              worktreeId: source.worktreeId,
-              browserId: source.id,
-              url: sourceCopy.url,
-            });
+            return await this.createSerialized(
+              {
+                projectId: source.projectId,
+                worktreeId: source.worktreeId,
+                browserId: source.id,
+                url: sourceCopy.url,
+              },
+              'user',
+              undefined,
+              undefined,
+              undefined,
+              externalOpensMayMovePerson,
+            );
           } catch (error) {
             restored.status = 'failed';
             restored.lastError =
@@ -2539,8 +2402,6 @@ export class BrowserService {
     } finally {
       signal?.removeEventListener('abort', cancelFromCaller);
       this.switching.delete(request.browserId);
-      // An earlier attempt's page closed during this switch, which neither
-      // opened the tab again nor kept its view.
       const closed = this.closedDuringSwitch.get(request.browserId);
       this.closedDuringSwitch.delete(request.browserId);
       if (closed)
@@ -2582,8 +2443,6 @@ export class BrowserService {
         'dialog_pending',
         'Resolve the current page dialog before switching profiles.',
       );
-    // A retry's source may have been retired meanwhile by an earlier
-    // attempt's late close, which clears its view.
     const contents: WebContents | undefined = state.view.webContents;
     if (this.sessions.get(state.snapshot.id) !== state || !contents)
       throw new BrowserProfileError(
@@ -2594,7 +2453,6 @@ export class BrowserService {
     return new Promise<boolean>((resolve, reject) => {
       let settled = false;
       let closeIssued = false;
-      /** This switch took over a failed attempt's unanswered close. */
       let tookOverClose = false;
       let timeout: ReturnType<typeof setTimeout>;
       const finish = (accepted: boolean, error?: unknown): void => {
@@ -2607,14 +2465,10 @@ export class BrowserService {
         state.profileSwitchPageAnswer = undefined;
         state.profileSwitchClosingAccepted = false;
         if (!accepted) {
-          // An accepted close that never reached its prompt must not let a
-          // later, unrelated navigation skip the page's own prompt.
           state.allowNextBeforeUnload = false;
           if (closeIssued) {
             state.abandonedSwitchCloseUntil =
               Date.now() + PROFILE_SWITCH_LATE_VETO_MS;
-            // A close taken over once and still unanswered is not offered
-            // again: the next retry asks the page itself.
             state.abandonedSwitchCloseOpen =
               !tookOverClose && !state.switchCloseVetoed;
             this.retireSourceIfClosedLater(state);
@@ -2652,7 +2506,6 @@ export class BrowserService {
             "Couldn't close the current page to switch profiles. The tab was kept; try the switch again.",
           ),
         );
-      /** Asks the page to close; a page already gone settles the switch. */
       const requestClose = (): void => {
         if (settled) return;
         if (contents.isDestroyed()) {
@@ -2666,9 +2519,6 @@ export class BrowserService {
           return;
         }
         closeIssued = true;
-        // A failed attempt's close the page has not answered yet is still
-        // running: this switch takes it over once rather than asking twice,
-        // so its veto is this switch's one prompt.
         tookOverClose =
           state.abandonedSwitchCloseOpen === true &&
           Date.now() < (state.abandonedSwitchCloseUntil ?? 0);
@@ -2679,8 +2529,6 @@ export class BrowserService {
       };
       signal.addEventListener('abort', cancelled, { once: true });
       contents.once('destroyed', destroyed);
-      // The page's own prompt: Stay keeps the page now; Leave lets Chromium
-      // carry on with the same close, which gets the close bound again.
       state.profileSwitchPageAnswer = (accept): void => {
         if (settled) return;
         if (!accept) {
@@ -2695,14 +2543,11 @@ export class BrowserService {
           finish(false);
           return;
         }
-        // The person chose to leave: the first close's bound no longer
-        // applies while the accepted close is authorized.
         clearTimeout(timeout);
         timeout = setTimeout(
           () => finish(false),
           PROFILE_SWITCH_PROMPT_WAIT_MS,
         );
-        // The original native veto must settle before a second close is issued.
         setImmediate(() => {
           void authorize()
             .then(() => {
@@ -2722,22 +2567,12 @@ export class BrowserService {
       void authorize()
         .then(() => {
           if (settled) return;
-          // A failed attempt's late veto showed this switch's prompt while
-          // the switch was being authorized: that prompt (or the person's
-          // answer to it, Leave included) settles the switch. No close is
-          // asked for on top of it. A veto whose prompt was suppressed does
-          // not count, so the switch still asks the page itself.
           if ((state.switchVetoes ?? 0) !== vetoesAtStart) {
             closeIssued = true;
             state.abandonedSwitchCloseOpen = false;
             state.abandonedSwitchCloseUntil = undefined;
             return;
           }
-          // The close either destroys the page or shows a leave/stay prompt,
-          // which then waits for the person. A close that does neither (a
-          // veto with no prompt, a stalled unload, a close the runtime
-          // dropped) fails the switch and keeps the tab, never holding the
-          // switch, and the picker, for minutes.
           clearTimeout(timeout);
           timeout = setTimeout(() => {
             if (this.showsLeavePrompt(state))
@@ -2753,7 +2588,6 @@ export class BrowserService {
     });
   }
 
-  /** A beforeunload for a failed switch's close, with nothing asked since. */
   private isLateSwitchVeto(state: LiveBrowserSession): boolean {
     return (
       state.pendingBeforeUnloadAction === undefined &&
@@ -2761,7 +2595,6 @@ export class BrowserService {
     );
   }
 
-  /** A leave/stay prompt the person may be answering, however published. */
   private showsLeavePrompt(state: LiveBrowserSession): boolean {
     return (
       state.appBeforeUnloadDialog?.action.kind === 'profile-switch' ||
@@ -2769,11 +2602,6 @@ export class BrowserService {
     );
   }
 
-  /**
-   * A close Electron already started can't be withdrawn. If a switch stops
-   * waiting for it and the page closes later, the tab's live view is retired
-   * then, so no live session keeps destroyed contents. One watch per page.
-   */
   private retireSourceIfClosedLater(state: LiveBrowserSession): void {
     const contents = state.view.webContents;
     if (contents.isDestroyed() || this.lateCloseWatched.has(contents)) return;
@@ -2781,8 +2609,6 @@ export class BrowserService {
     contents.once('destroyed', () => {
       const id = state.snapshot.id;
       if (this.sessions.get(id) !== state) return;
-      // Always disposed. While a switch of this tab is still settling it
-      // owns the saved snapshot, and the pane is updated once it ends.
       const switching = this.switching.has(id);
       if (switching) this.closedDuringSwitch.set(id, state);
       void this.disposeLiveViewInternal(id, !switching)
@@ -2793,11 +2619,6 @@ export class BrowserService {
     });
   }
 
-  /**
-   * A tab whose page closed with no live view left shows as failed, not
-   * blank; its Try again (or the toolbar's reload) opens it again through
-   * the normal create.
-   */
   private showClosedTab(state: LiveBrowserSession): void {
     const id = state.snapshot.id;
     if (this.sessions.has(id)) return;
@@ -2827,8 +2648,6 @@ export class BrowserService {
       isRemotePreviewBrowserScope(projectId)
     )
       return;
-    // Register before the first journal read. Removal can begin while an open
-    // is still recovering, before it appears in taskCreations or bindingCommits.
     const key = worktreeKey(projectId, worktreeId);
     const controller = new AbortController();
     const recovery = {
@@ -2871,8 +2690,6 @@ export class BrowserService {
       );
       signal.throwIfAborted();
       if (slot.incarnationId !== record.source.profile?.taskIncarnationId) {
-        // The decision belongs to an earlier owner. Preserve the current task's
-        // binding; an old journal is never authority to restore retired storage.
         await journal.update(record, 'aborted', {
           status: 'cancelled',
           browser: record.source,
@@ -2939,8 +2756,6 @@ export class BrowserService {
   }
 
   async drainProfileCreations(profileId: string): Promise<void> {
-    // Unresolved creations have not passed profile admission yet. They will
-    // observe the fence after resolving; only admitted work needs draining.
     await Promise.allSettled([
       ...Array.from(this.creations.entries())
         .filter(
@@ -2955,16 +2770,22 @@ export class BrowserService {
     bounds: Rectangle;
     visible: boolean;
     cornerRadii: BrowserCornerRadii;
+    externalOpensMayMovePerson?: () => boolean;
   }[] {
     return Array.from(this.sessions.values())
       .filter(
-        (state) => state.snapshot.profile?.resolvedProfileId === profileId,
+        (state) =>
+          state.snapshot.profile?.resolvedProfileId === profileId &&
+          !this.workflowTabs.has(state.snapshot.id),
       )
       .map((state) => ({
         snapshot: structuredClone(state.snapshot),
         bounds: { ...state.bounds },
         visible: state.visible,
         cornerRadii: { ...state.cornerRadii },
+        ...(state.externalOpensMayMovePerson
+          ? { externalOpensMayMovePerson: state.externalOpensMayMovePerson }
+          : {}),
       }));
   }
 
@@ -2987,6 +2808,7 @@ export class BrowserService {
             },
             'user',
             snapshot.profile,
+            tab.externalOpensMayMovePerson,
           );
           this.setBounds({
             browserId: snapshot.id,
@@ -2995,12 +2817,9 @@ export class BrowserService {
             cornerRadii: tab.cornerRadii,
           });
           this.setVisible(snapshot.id, tab.visible);
-        } catch {
-          // A task may retire during maintenance. Never recreate its owner or account.
-        }
+        } catch {}
       }
     };
-    // Bound native view allocation without letting one slow page delay every tab.
     await Promise.all(Array.from({ length: Math.min(4, tabs.length) }, resume));
   }
 
@@ -3268,19 +3087,25 @@ export class BrowserService {
   async create(
     request: BrowserCreateRequest,
     actor: 'user' | 'agent' = 'user',
-    // Main-owned maintenance identity, never read from caller request fields.
     restoreBinding?: BrowserProfileResolution['binding'],
+    externalOpensMayMovePerson?: () => boolean,
   ): Promise<BrowserSessionSnapshot> {
     const popup =
       request.browserId === undefined
         ? undefined
         : this.popupTabs.get(request.browserId);
-    if (!popup) return this.createSession(request, actor, restoreBinding);
-    // An agent's popup tab is the agent's new tab: its profile must allow it.
+    if (!popup)
+      return this.createSession(
+        request,
+        actor,
+        restoreBinding,
+        externalOpensMayMovePerson,
+      );
     const snapshot = await this.createSession(
-      { ...request, selection: request.selection ?? popup.selection },
+      request,
       popup.agent ? 'agent' : actor,
       restoreBinding,
+      externalOpensMayMovePerson ?? popup.externalOpensMayMovePerson,
     );
     this.popupTabs.delete(snapshot.id);
     return snapshot;
@@ -3290,8 +3115,8 @@ export class BrowserService {
     request: BrowserCreateRequest,
     actor: 'user' | 'agent',
     restoreBinding?: BrowserProfileResolution['binding'],
+    externalOpensMayMovePerson?: () => boolean,
   ): Promise<BrowserSessionSnapshot> {
-    // Agents can't open a paired computer's preview tabs (CAN-8762).
     if (actor === 'agent' && isRemotePreviewBrowserScope(request.projectId))
       throw new Error(agentHiddenMessage(request.projectId));
     const browserId = request.browserId ?? uuid();
@@ -3299,7 +3124,6 @@ export class BrowserService {
       browserId,
       worktreeKey(request.projectId, request.worktreeId),
       async (assertCreationCurrent) => {
-        // Transient consent pages never join the persistent profile registry.
         if (!isProfilelessBrowserScope(request.projectId, request.worktreeId)) {
           if (!this.options.profileAuthority)
             await this.profileData.ensureReady();
@@ -3315,6 +3139,11 @@ export class BrowserService {
             'operation_conflict',
             'This tab has a pending profile switch.',
           );
+        if (externalOpensMayMovePerson)
+          this.creationExternalOpenHolds.set(
+            browserId,
+            externalOpensMayMovePerson,
+          );
         const operation = (this.creations.get(browserId) ?? Promise.resolve())
           .catch(() => undefined)
           .then(() =>
@@ -3324,6 +3153,7 @@ export class BrowserService {
               undefined,
               restoreBinding,
               assertCreationCurrent,
+              externalOpensMayMovePerson,
             ),
           );
         this.creations.set(browserId, operation);
@@ -3340,6 +3170,11 @@ export class BrowserService {
             this.creations.delete(browserId);
             this.creationProfiles.delete(browserId);
           }
+          if (
+            this.creationExternalOpenHolds.get(browserId) ===
+            externalOpensMayMovePerson
+          )
+            this.creationExternalOpenHolds.delete(browserId);
           pending.delete(operation);
           if (pending.size === 0) this.taskCreations.delete(key);
         }
@@ -3352,7 +3187,6 @@ export class BrowserService {
     taskKey: string,
     operation: (assertCurrent: () => void) => Promise<T>,
   ): Promise<T> {
-    // Keep cancellation alive across destroy's completion without retaining closed IDs.
     const admission = { cancelled: false, taskKey };
     const pending = this.creationAdmissions.get(browserId) ?? new Set();
     pending.add(admission);
@@ -3377,6 +3211,7 @@ export class BrowserService {
     prepared?: { resolution: BrowserProfileResolution; view: WebContentsView },
     restoreBinding?: BrowserProfileResolution['binding'],
     assertCreationCurrent?: () => void,
+    externalOpensMayMovePerson?: () => boolean,
   ): Promise<BrowserSessionSnapshot> {
     if (!assertCreationCurrent) {
       const browserId = request.browserId ?? uuid();
@@ -3390,6 +3225,7 @@ export class BrowserService {
             prepared,
             restoreBinding,
             assertCurrent,
+            externalOpensMayMovePerson,
           ),
       );
     }
@@ -3415,23 +3251,28 @@ export class BrowserService {
       }
       this.assertRestoreBinding(existing.snapshot.profile, restoreBinding);
       if (
-        request.selection &&
-        (request.selection.kind !== existing.snapshot.profile?.selection.kind ||
-          (request.selection.kind === 'named' &&
-            request.selection.profileId !==
-              existing.snapshot.profile?.resolvedProfileId))
-      )
-        throw new BrowserProfileError(
-          'invalid_request',
-          'Use profile switching to change an existing tab.',
-        );
-      if (
         existing.snapshot.projectId !== request.projectId ||
         existing.snapshot.worktreeId !== request.worktreeId
       ) {
         throw new Error(
           `Browser ${existing.snapshot.id} does not belong to the supplied project/worktree.`,
         );
+      }
+      if (request.selection) {
+        const matches = await requestMatchesBinding(
+          this.options.profileAuthority ?? getBrowserProfileService(),
+          request.projectId,
+          request.selection,
+          existing.snapshot.profile?.selection,
+          existing.snapshot.profile?.resolvedProfileId,
+        );
+        assertCreationCurrent();
+        this.assertCurrentLiveSession(existing);
+        if (!matches)
+          throw new BrowserProfileError(
+            'invalid_request',
+            'Use profile switching to change an existing tab.',
+          );
       }
       const normalizedUrl =
         request.url !== undefined ? normalizeBrowserUrlInput(request.url) : '';
@@ -3474,6 +3315,7 @@ export class BrowserService {
         `Browser ${browserId} does not belong to the supplied project/worktree.`,
       );
     }
+    const workflowTab = this.workflowTabs.get(browserId);
     const persistedSnapshot = worktreeState.snapshots.get(browserId);
     this.assertRestoreBinding(persistedSnapshot?.profile, restoreBinding);
     const createdAt = now();
@@ -3492,6 +3334,7 @@ export class BrowserService {
       );
     const profileAuthority =
       this.options.profileAuthority ?? getBrowserProfileService();
+    const opener = this.popupTabs.get(browserId)?.opener;
     const resolution = profileless
       ? undefined
       : (prepared?.resolution ??
@@ -3499,7 +3342,11 @@ export class BrowserService {
           request.projectId,
           request.worktreeId,
           persistedSnapshot,
-          { selection: request.selection, actor },
+          {
+            selection: request.selection,
+            ...(opener ? { opener } : {}),
+            actor,
+          },
         )));
     assertCreationCurrent();
     this.assertRestoreBinding(resolution?.binding, restoreBinding);
@@ -3508,7 +3355,6 @@ export class BrowserService {
         this.creationProfiles.set(browserId, resolution.profile.profileId);
       this.assertProfileAvailable(resolution.profile.profileId);
     }
-    // A paired computer's preview keeps no task files (CAN-8762).
     if (!isRemotePreviewBrowserScope(request.projectId))
       await this.taskFiles.bind({
         projectId: request.projectId,
@@ -3532,13 +3378,11 @@ export class BrowserService {
       useBrowserUserAgent(nativeSession);
       this.downloads.observe(nativeSession);
     } else if (previewPort) {
-      // The preview partition keeps its own permission and request policy.
       useBrowserUserAgent(session.fromPartition(partition));
     } else {
       const nativeSession = session.fromPartition(partition);
       useBrowserUserAgent(nativeSession);
-      nativeSession.setPermissionRequestHandler(denyPermission);
-      nativeSession.setPermissionCheckHandler(() => false);
+      useBrowserSitePermissions(nativeSession);
     }
     const view =
       prepared?.view ?? this.allocateProfileView(partition, privateSignIn);
@@ -3577,7 +3421,13 @@ export class BrowserService {
     const artifacts =
       this.sessionArtifacts.get(browserId) ?? this.createSessionArtifacts();
     this.sessionArtifacts.set(browserId, artifacts);
+    const heldExternalOpens =
+      externalOpensMayMovePerson ??
+      this.creationExternalOpenHolds.get(browserId);
     const sessionState: LiveBrowserSession = {
+      ...(heldExternalOpens
+        ? { externalOpensMayMovePerson: heldExternalOpens }
+        : {}),
       snapshot,
       view,
       viewFrame: createBrowserViewFrame(view),
@@ -3619,45 +3469,53 @@ export class BrowserService {
     try {
       if (!prepared && resolution) {
         this.assertProfileAvailable(resolution.profile.profileId);
-        await this.mutateBindingState(
-          request.projectId,
-          request.worktreeId,
-          (nextState) => {
-            assertCreationCurrent();
-            this.assertRestoreBinding(
-              nextState.snapshots.get(browserId)?.profile,
-              restoreBinding,
-            );
-            // First binding ownership is not published until its save completes.
-            this.pendingBrowserBindings.set(browserId, snapshot);
-            nextState.snapshots.set(browserId, { ...snapshot });
-            if (!nextState.browserOrder.includes(browserId)) {
-              nextState.browserOrder.push(browserId);
-            }
-            return true;
-          },
-          async (write) => {
-            const commit = async (): Promise<void> => {
+        if (workflowTab)
+          await this.bindWorkflowTab(
+            profileAuthority,
+            resolution,
+            view,
+            workflowTab,
+          );
+        else
+          await this.mutateBindingState(
+            request.projectId,
+            request.worktreeId,
+            (nextState) => {
               assertCreationCurrent();
-              this.assertProfileAvailable(resolution.profile.profileId);
-              await write();
-            };
-            if (profileAuthority.commitBinding)
-              await profileAuthority.commitBinding(resolution, commit);
-            else {
-              await profileAuthority.assertActive(resolution);
-              await commit();
-            }
-          },
-        ).finally(() => {
-          if (this.pendingBrowserBindings.get(browserId) === snapshot)
-            this.pendingBrowserBindings.delete(browserId);
-        });
+              this.assertRestoreBinding(
+                nextState.snapshots.get(browserId)?.profile,
+                restoreBinding,
+              );
+              this.pendingBrowserBindings.set(browserId, snapshot);
+              nextState.snapshots.set(browserId, { ...snapshot });
+              if (!nextState.browserOrder.includes(browserId)) {
+                nextState.browserOrder.push(browserId);
+              }
+              return true;
+            },
+            async (write) => {
+              const commit = async (): Promise<void> => {
+                assertCreationCurrent();
+                this.assertProfileAvailable(resolution.profile.profileId);
+                await write();
+              };
+              if (profileAuthority.commitBinding)
+                await profileAuthority.commitBinding(resolution, commit);
+              else {
+                await profileAuthority.assertActive(resolution);
+                await commit();
+              }
+            },
+          ).finally(() => {
+            if (this.pendingBrowserBindings.get(browserId) === snapshot)
+              this.pendingBrowserBindings.delete(browserId);
+          });
         assertCreationCurrent();
         try {
           await profileAuthority.assertActive(resolution);
         } catch (error) {
-          await this.withdrawUnconfirmedBinding(snapshot, persistedSnapshot);
+          if (!workflowTab)
+            await this.withdrawUnconfirmedBinding(snapshot, persistedSnapshot);
           throw error;
         }
         resolution.agentEnableRequired = false;
@@ -3668,9 +3526,7 @@ export class BrowserService {
         if (view.webContents && !view.webContents.isDestroyed()) {
           view.webContents.close({ waitForBeforeUnload: false });
         }
-      } catch {
-        // Creation failed before the view became service-owned.
-      }
+      } catch {}
       if (
         !this.sessions.has(browserId) &&
         this.sessionArtifacts.get(browserId) === artifacts
@@ -3686,6 +3542,12 @@ export class BrowserService {
     this.attachAppOwnedDialogController(sessionState);
     if (sessionState.hostWindow) {
       const hostClosedHandler = (): void => {
+        if (this.workflowTabs.has(browserId)) {
+          sessionState.hostWindow = null;
+          sessionState.viewPlacement = null;
+          sessionState.hostClosedHandler = undefined;
+          return;
+        }
         void this.disposeLiveView(browserId);
       };
       sessionState.hostClosedHandler = hostClosedHandler;
@@ -3695,6 +3557,7 @@ export class BrowserService {
     this.attachView(sessionState);
     this.attachWebContentsListeners(sessionState);
     this.attachDebugger(sessionState);
+    if (actor === 'agent') this.noteAgentUse(sessionState);
     assertPublished();
     try {
       if (resolution) await profileAuthority.assertActive(resolution);
@@ -3704,9 +3567,6 @@ export class BrowserService {
       throw error;
     }
     assertPublished();
-    // Apply theme emulation without blocking view creation/navigation: the CDP
-    // command can stall on a slow page, and the snapshot already carries the
-    // theme, so awaiting it here would needlessly delay (or hang) `create`.
     void this.setTheme(browserId, snapshot.themeMode);
 
     const normalizedUrl = normalizeBrowserUrlInput(
@@ -3716,8 +3576,6 @@ export class BrowserService {
       normalizedUrl !== 'about:blank' &&
       this.isUrlAllowedInApp(normalizedUrl)
     ) {
-      // An agent tab opens behind a tab already on screen, so its pane never
-      // shows it and holding its load would only delay it.
       if (
         actor === 'agent' &&
         !sessionState.hasBeenShown &&
@@ -3735,9 +3593,6 @@ export class BrowserService {
     } else {
       this.emitSnapshot(sessionState);
     }
-    // A sign-in page closes itself at its callback, sometimes before its
-    // first load returns. That is how sign-in ends, not a failed open: the
-    // sign-in flow reports the outcome, and closing the pane destroys the tab.
     if (privateSignIn && this.pageClosedItself(sessionState)) {
       assertCreationCurrent();
       return sessionState.snapshot;
@@ -3748,13 +3603,126 @@ export class BrowserService {
     return sessionState.snapshot;
   }
 
-  /**
-   * Restores the prior tab state when a saved binding fails confirmation.
-   * `previous` is what the tab held before the save; a tab with no earlier
-   * snapshot is removed. A failure after the state file was written but before
-   * memory took the save leaves the tab absent from memory, so the file is
-   * rewritten from memory. A tab written again since the save is left alone.
-   */
+  private async bindWorkflowTab(
+    authority: BrowserProfileAuthority,
+    resolution: BrowserProfileResolution,
+    view: WebContentsView,
+    tab: WorkflowBrowserTab,
+  ): Promise<void> {
+    if (!authority.limitFrames)
+      throw new BrowserProfileError(
+        'recovery_required',
+        "This browser profile can't keep a workflow on its declared sites.",
+      );
+    const { guard } = tab;
+    view.webContents.on('will-frame-navigate', (event) => {
+      if (!event.isMainFrame && !guard.allowsFrame(event.url))
+        event.preventDefault();
+    });
+    tab.releaseLimit = authority.limitFrames(
+      view.webContents.session,
+      view.webContents.id,
+      (url, frame) => {
+        if (frame === 'sub') return guard.allowsFrame(url);
+        if (guard.allows(url)) return true;
+        guard.refused(url, 'navigation');
+        return false;
+      },
+    );
+    if (authority.commitBinding)
+      await authority.commitBinding(resolution, () => Promise.resolve());
+    else await authority.assertActive(resolution);
+  }
+
+  async workflowTabProfile(scope: {
+    projectId: string;
+    worktreeId: string;
+  }): Promise<string> {
+    if (!this.options.profileAuthority) await this.profileData.ensureReady();
+    const resolution = await (
+      this.options.profileAuthority ?? getBrowserProfileService()
+    ).resolve(scope.projectId, scope.worktreeId, undefined, {
+      actor: 'agent',
+    });
+    return resolution.profile.profileId;
+  }
+
+  async openWorkflowTab(
+    scope: { projectId: string; worktreeId: string },
+    workspaceRoot: string,
+    profileId: string,
+    guard: WorkflowBrowserTabGuard,
+  ): Promise<BrowserSessionSnapshot> {
+    const browserId = uuid();
+    this.workflowTabs.set(browserId, { guard, workspaceRoot, pagesOpened: 0 });
+    try {
+      const snapshot = await this.create(
+        { ...scope, browserId },
+        'agent',
+        undefined,
+        () => false,
+      );
+      if (snapshot.profile?.resolvedProfileId !== profileId)
+        throw new BrowserProfileError(
+          'operation_conflict',
+          'The browser profile changed while the tab was opening.',
+        );
+      this.endWorkflowTabWithPage(browserId);
+      return snapshot;
+    } catch (error) {
+      await this.closeWorkflowTab(browserId);
+      throw error;
+    }
+  }
+
+  private endWorkflowTabWithPage(browserId: string): void {
+    const contents = this.sessions.get(browserId)?.view.webContents;
+    const end = (): void => {
+      this.disposeLiveViewInternal(browserId, false).catch((error: unknown) =>
+        reportMainAppError(error, { source: 'workflow_browser_tab_ended' }),
+      );
+    };
+    if (!contents || contents.isDestroyed()) return end();
+    contents.once('destroyed', end);
+    contents.once('render-process-gone', end);
+  }
+
+  async closeWorkflowTab(browserId: string): Promise<void> {
+    const tab = this.workflowTabs.get(browserId);
+    if (!tab) return;
+    try {
+      await this.destroy(browserId);
+      if (this.sessionArtifacts.has(browserId))
+        await this.cleanupBrowserArtifacts(browserId);
+    } finally {
+      this.sessionArtifacts.delete(browserId);
+      tab.releaseLimit?.();
+      this.workflowTabs.delete(browserId);
+    }
+  }
+
+  workflowTabSnapshot(browserId: string): BrowserSessionSnapshot | null {
+    const state = this.workflowTabs.has(browserId)
+      ? this.sessions.get(browserId)
+      : undefined;
+    return state ? { ...state.snapshot } : null;
+  }
+
+  workflowTabPagesOpened(browserId: string): number {
+    return this.workflowTabs.get(browserId)?.pagesOpened ?? 0;
+  }
+
+  private refuseWorkflowNavigation(
+    state: LiveBrowserSession,
+    url: string,
+    how: 'navigation' | 'popup',
+  ): boolean {
+    const guard = this.workflowTabs.get(state.snapshot.id)?.guard;
+    if (!guard || (how === 'navigation' && guard.allows(url))) return false;
+    guard.refused(url, how);
+    return true;
+  }
+
   private async withdrawUnconfirmedBinding(
     saved: BrowserSessionSnapshot,
     previous: BrowserSessionSnapshot | undefined,
@@ -3789,9 +3757,6 @@ export class BrowserService {
         return true;
       },
     ).catch((error: unknown) => {
-      // The caller reports the refused confirmation. A withdrawal that could
-      // not be saved leaves the binding in the file, so it must not go
-      // unrecorded. Only the code: the message can name a local path.
       logMainProcessWarn('Browser binding withdrawal could not be saved', {
         operation: 'browser_binding_withdrawal',
         code:
@@ -3823,7 +3788,6 @@ export class BrowserService {
     this.assertCommandTarget(browserId);
     this.popupTabs.delete(browserId);
     browserHandoffs.releaseBrowser(browserId);
-    // Ownerless and queued admissions must also observe this permanent close.
     for (const admission of Array.from(
       this.creationAdmissions.get(browserId) ?? [],
     ))
@@ -3952,7 +3916,8 @@ export class BrowserService {
         const snapshot = sessionState.snapshot;
         if (
           snapshot.projectId !== projectId ||
-          snapshot.worktreeId !== worktreeId
+          snapshot.worktreeId !== worktreeId ||
+          this.workflowTabs.has(snapshot.id)
         ) {
           continue;
         }
@@ -4054,16 +4019,11 @@ export class BrowserService {
     if (request.visible) state.hasBeenShown = true;
     state.bounds = request.bounds;
     state.visible = request.visible;
-    // A native view paints over the renderer's rounded card corners, so the
-    // page rounds the corners its area rounds and keeps the rest square.
     if (request.cornerRadii) {
       state.cornerRadii = { ...request.cornerRadii };
     }
     const follower = this.pageAreaFollower(state);
     let area = request.bounds;
-    // Resizes are followed in the host window only: a renderer shown in
-    // another window (the docked Orchestrator page) is not that window's
-    // size, and its own next report places the page.
     const inHostWindow =
       state.viewPlacement === null ||
       state.viewPlacement.window === state.hostWindow;
@@ -4074,10 +4034,6 @@ export class BrowserService {
         at: Date.now(),
       });
       this.followHostResize(state.hostWindow);
-      // During a resize the report is for a size the window has already
-      // left. Placing the view by it would pull the page back to where it
-      // was a frame or two ago, so it only updates where the area is
-      // heading and the view stays at the window's current size.
       const current = this.resizingHostViewport(
         state.hostWindow,
         request.viewport,
@@ -4097,20 +4053,13 @@ export class BrowserService {
       state.deferredInitialLoad?.settle(true);
   }
 
-  /** Places the page's views over `bounds` (host renderer CSS px). */
   private placePageArea(
     state: LiveBrowserSession,
     bounds: BrowserRectangle,
   ): void {
-    // The pane reports its client rect in the host renderer's CSS px; the
-    // view is positioned in window DIPs, which differ under the interface
-    // scale zoom. The pane resends on every `resize`, which a zoom change
-    // fires, so the view follows the zoom without a separate hook.
     const zoom = hostZoomFactor(state.hostWindow);
     const radii = state.cornerRadii;
     const area = rectangleFromCapture(cssRectToWindowDips(bounds, zoom));
-    // The rectangle is in the host renderer's own page, which can sit
-    // anywhere in the window that holds it (the docked Orchestrator page).
     const origin = state.viewPlacement?.origin ?? { x: 0, y: 0 };
     applyBrowserViewFrameLayout(
       state.viewFrame,
@@ -4136,12 +4085,6 @@ export class BrowserService {
     return follower;
   }
 
-  /**
-   * Moves this window's shown pages as the window resizes, in the `resize`
-   * event itself, to where their last reports say they are heading (see
-   * `browser-view-resize-follow.ts`). The renderer's next report places
-   * each one exactly; `state.bounds` keeps only what the renderer said.
-   */
   private followHostResize(host: BrowserWindow | null): void {
     if (!host || host.isDestroyed() || this.resizeFollowedHosts.has(host)) {
       return;
@@ -4151,9 +4094,6 @@ export class BrowserService {
       if (host.isDestroyed()) return;
       this.hostResizedAt.set(host, Date.now());
       const viewport = hostViewport(host);
-      // Only while the renderer's viewport is the window's own size: with
-      // docked developer tools it is not, and a size it never has would
-      // send the page somewhere it never is.
       if (!viewport || this.hostViewportTracked.get(host) !== true) return;
       for (const state of this.sessions.values()) {
         if (state.hostWindow !== host || !state.visible) continue;
@@ -4166,42 +4106,24 @@ export class BrowserService {
     });
   }
 
-  /**
-   * The host's viewport when a resize is under way and has already moved
-   * past `reported`, the viewport a page-area report was measured in. `null`
-   * when the report is current, and whenever the renderer's viewport is not
-   * known to follow the window's size.
-   */
   private resizingHostViewport(
     host: BrowserWindow | null,
     reported: { width: number; height: number },
   ): { width: number; height: number } | null {
     const current = hostViewport(host);
     if (!host || !current) return null;
-    // A px of rounding apart at a fractional zoom is the same viewport.
     const same =
       Math.abs(current.width - reported.width) <= 1 &&
       Math.abs(current.height - reported.height) <= 1;
     const resizing =
       Date.now() - (this.hostResizedAt.get(host) ?? 0) <= HOST_RESIZE_ACTIVE_MS;
     if (!resizing) {
-      // At rest the two agree, unless something else takes part of the
-      // window from the renderer.
       this.hostViewportTracked.set(host, same);
       return null;
     }
     return same || this.hostViewportTracked.get(host) !== true ? null : current;
   }
 
-  /**
-   * A host page that reloads or crashes forgets which Browser pages it showed
-   * and never hides them, so they stayed over whatever page it loaded next
-   * (the New task page after a reload). They hide once the host's next page
-   * commits; the new page shows each one again when it lays its area out.
-   * `did-navigate` fires only for a committed main-frame, cross-document
-   * navigation, so a navigation the window cancels (an app link, a stray
-   * file drop) leaves them alone.
-   */
   private hidePagesWhenHostReloads(host: BrowserWindow): void {
     if (host.isDestroyed()) return;
     const hideAll = (): void => {
@@ -4213,7 +4135,6 @@ export class BrowserService {
         this.updateBrowserResource(state);
       }
     };
-    // The window's own page, and the app's page when another view hosts it.
     for (const contents of new Set([
       host.webContents,
       rendererContentsOf(host.webContents),
@@ -4236,21 +4157,98 @@ export class BrowserService {
     this.updateBrowserResource(state);
   }
 
-  /**
-   * The frame takes input over the page area, so it hides with the page.
-   * Hiding the page that owns keyboard focus hands focus to the host
-   * renderer; otherwise keystrokes would go to a hidden page until the user
-   * clicks. A tab-cycle chord pressed in the page relies on this, since the
-   * renderer only hides the page when it selects another tab, so the chord
-   * also records that the page held focus.
-   *
-   * The page can still be its window's first responder while the app is in
-   * the background, and focusing the renderer then would bring the app in
-   * front of the one the person is working in. The hand-off waits for the
-   * window to regain OS focus instead.
-   */
+  private takeShownPageSize(state: LiveBrowserSession): void {
+    if (
+      !state.defaultPageSize ||
+      !state.view.getVisible() ||
+      state.bounds.width <= 1 ||
+      state.bounds.height <= 1
+    )
+      return;
+    state.defaultPageSize = false;
+    void state.view.webContents.debugger
+      .sendCommand('Emulation.clearDeviceMetricsOverride')
+      .catch(() => {
+        state.defaultPageSize = true;
+      });
+  }
+
+  private applyDefaultPageSize(state: LiveBrowserSession): void {
+    state.defaultPageSize = true;
+    void state.view.webContents.debugger
+      .sendCommand('Emulation.setDeviceMetricsOverride', {
+        ...DEFAULT_PAGE_SIZE,
+        deviceScaleFactor: 0,
+        mobile: false,
+      })
+      .catch(() => {
+        state.defaultPageSize = false;
+      });
+  }
+
+  private noteAgentUse(state: LiveBrowserSession): boolean {
+    state.agentUseUntil = Date.now() + AGENT_HIDDEN_DRAW_MS;
+    clearTimeout(state.agentUseTimer);
+    state.agentUseTimer = setTimeout(() => {
+      state.agentUseTimer = undefined;
+      state.agentUseUntil = undefined;
+      this.updateHiddenDrawing(state);
+    }, AGENT_HIDDEN_DRAW_MS);
+    const drew = state.drawsHidden === true;
+    this.updateHiddenDrawing(state);
+    return !drew && state.drawsHidden === true;
+  }
+
+  private async useForAgent(state: LiveBrowserSession): Promise<() => void> {
+    state.agentCallsRunning = (state.agentCallsRunning ?? 0) + 1;
+    let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      state.agentCallsRunning = Math.max(0, (state.agentCallsRunning ?? 1) - 1);
+      if (this.isCurrentLiveSession(state)) this.noteAgentUse(state);
+    };
+    if (!this.noteAgentUse(state) || !state.pageModel.hasNavigatedRoot())
+      return release;
+    try {
+      await this.settleHiddenDrawing(state);
+    } catch (error) {
+      release();
+      throw error;
+    }
+    return release;
+  }
+
+  private async settleHiddenDrawing(state: LiveBrowserSession): Promise<void> {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, HIDDEN_DRAW_SETTLE_MS);
+      void state.view.webContents.debugger
+        .sendCommand('Runtime.evaluate', {
+          expression:
+            'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))',
+          awaitPromise: true,
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+    });
+  }
+
+  private updateHiddenDrawing(state: LiveBrowserSession): void {
+    const contents: WebContents | undefined = state.view.webContents;
+    if (!contents || contents.isDestroyed()) return;
+    const draw =
+      !state.view.getVisible() &&
+      ((state.agentCallsRunning ?? 0) > 0 ||
+        (state.agentUseUntil ?? 0) > Date.now());
+    if (draw === (state.drawsHidden === true)) return;
+    state.drawsHidden = draw;
+    contents.setBackgroundThrottling(!draw);
+  }
+
   private showView(state: LiveBrowserSession, visible: boolean): void {
-    // The page shows only while its renderer does (see `viewPlacement`).
     const shown = visible && (state.viewPlacement?.visible ?? true);
     const hidesFocusedPage =
       !shown &&
@@ -4259,12 +4257,10 @@ export class BrowserService {
     state.cycledFromPage = undefined;
     state.viewFrame.frame.setVisible(shown);
     state.view.setVisible(shown);
+    this.takeShownPageSize(state);
+    this.updateHiddenDrawing(state);
     const host = state.hostWindow;
     if (shown && host) this.hidePagesWhenHostReloads(host);
-    // Focus goes back to the renderer, in the window that holds it now. A
-    // renderer shown in another window and hidden there with the page (the
-    // docked Orchestrator page left or covered) can't take it: that window's
-    // own page, which is what shows, gets it instead.
     const placement = state.viewPlacement;
     const holder = placement?.window ?? host;
     const recipient =
@@ -4291,7 +4287,6 @@ export class BrowserService {
     const url = normalizeBrowserUrlInput(request.url);
     if (this.holdsInitialLoad(state, url))
       return state.deferredInitialLoad?.started ?? state.snapshot;
-    // Any other navigation replaces the held first load.
     state.deferredInitialLoad?.settle(false);
     state.heldLoadUrl = undefined;
     if (!this.isUrlAllowedInApp(url)) {
@@ -4342,19 +4337,6 @@ export class BrowserService {
     return Promise.resolve(this.refreshNavigationState(state));
   }
 
-  /**
-   * Executes one browser-page hotkey action (see `browser-shortcuts.ts`).
-   * History navigation uses the focused tab's own `webContents` history and
-   * is a safe no-op when the direction is unavailable (`back`/`forward`
-   * already guard with `canGoBack`/`canGoForward`). Renderer-focus actions
-   * (`new-tab` / `focus-address-bar` / `find-in-page` / `close-tab`) hand
-   * keyboard focus back to the host renderer first so it can focus its own
-   * input, or keep focus after the page's panel closes. `toggle-sidebar` and
-   * the tab-cycle actions (`select-next-tab` / `select-previous-tab`)
-   * preserve focus in the browser page: a cycle that selects another tab
-   * hides this page, and `showView` then hands focus to the host, while one
-   * with nothing to select leaves the page focused.
-   */
   private handleBrowserShortcut(
     state: LiveBrowserSession,
     action: BrowserShortcutAction,
@@ -4380,8 +4362,6 @@ export class BrowserService {
       host &&
       !host.isDestroyed()
     ) {
-      // The renderer the window stands for: under early access the App
-      // Advisor window's own page is blank and its renderer is a view.
       rendererContentsOf(host.webContents).focus();
     }
     this.emitForSession(state, {
@@ -4403,33 +4383,22 @@ export class BrowserService {
   stop(browserId: string): Promise<BrowserSessionSnapshot> {
     const state = this.requireSession(browserId);
     this.endAuthRequest(state);
-    // A held first load has not started, so stopping the page cannot end it.
     state.deferredInitialLoad?.settle(false);
     state.view.webContents.stop();
     return Promise.resolve(this.refreshNavigationState(state));
   }
 
-  /**
-   * Native find in the page (CAN-3048). Electron throws on empty text, so
-   * whitespace-only text is rejected here. `findNext` follows the contract
-   * (true moves within the current search). Counts arrive later as
-   * `find-result` events carrying the returned request id.
-   */
   findInPage(
     browserId: string,
     text: string,
     options: Pick<BrowserFindInPageRequest, 'findNext' | 'forward'>,
   ): Promise<number> {
-    // The executor runs synchronously; a throw becomes a rejection.
     return new Promise((resolvePromise) => {
       const state = this.requireSession(browserId);
       if (text.trim().length === 0) {
         throw new Error('Find text must not be empty.');
       }
       this.assertCurrentLiveSession(state);
-      // Electron's `findNext: true` begins a new find session, the inverse of
-      // the contract's `findNext` (a follow-up request). A fresh query sent
-      // with Electron's `false` never reports `found-in-page`.
       const isFollowUp = options.findNext ?? false;
       resolvePromise(
         state.view.webContents.findInPage(text, {
@@ -4458,16 +4427,11 @@ export class BrowserService {
   ): Promise<BrowserSessionSnapshot> {
     const state = this.requireSession(browserId);
     updateSnapshot(state, { themeMode });
-    // Early access: show the new mode now. The page emulation below can wait
-    // up to its bounded timeout on a busy page, and the menu should not wait
-    // with it.
     if ((this.options.experimentalFeaturesEnabled ?? ((): boolean => true))()) {
       this.emitSnapshot(state);
     }
     try {
       if (state.view.webContents.debugger.isAttached()) {
-        // The CDP command can hang indefinitely when the target page is
-        // unresponsive; bound it so callers (notably `create`) never block.
         await this.sendDebuggerCommandWithBoundedWait(
           state,
           'Emulation.setEmulatedMedia',
@@ -4637,7 +4601,6 @@ export class BrowserService {
   clearRecording(browserId: string): void {
     const state = this.requireSession(browserId);
     state.recordingSteps.length = 0;
-    // What began before the clear stays out of the cleared recording.
     if (state.snapshot.recording) state.recordingStartedAt = now();
   }
 
@@ -4832,16 +4795,11 @@ export class BrowserService {
     };
   }
 
-  /** The browser's pending file chooser, if one waits for an answer. */
   getFileChooser(browserId: string): BrowserFileChooser | null {
     const chooser = this.requireSession(browserId).pendingFileChooser;
     return chooser ? fileChooserDto(chooser) : null;
   }
 
-  /**
-   * `browser.save_pdf`: prints the page to a PDF and saves it as a `print`
-   * download in the task's files, named from the page title.
-   */
   async savePdf(request: BrowserSavePdfRequest): Promise<BrowserSavePdfResult> {
     const scope = this.transferScope(request.browserId);
     const state = this.requireSession(request.browserId);
@@ -4849,9 +4807,10 @@ export class BrowserService {
       code: BrowserTransferErrorCode,
       message: string,
     ): BrowserSavePdfResult => ({ ok: false, error: { code, message } });
-    const title = (request.fileName ?? state.view.webContents.getTitle())
-      .trim()
-      .slice(0, PDF_NAME_LENGTH);
+    const fullTitle = (
+      request.fileName ?? state.view.webContents.getTitle()
+    ).trim();
+    const title = fullTitle.slice(0, PDF_NAME_LENGTH);
     const suggestedName = /\.pdf$/i.test(title)
       ? title
       : `${title || 'page'}.pdf`;
@@ -4865,6 +4824,7 @@ export class BrowserService {
       },
       downloadId,
       suggestedName,
+      ...(title !== fullTitle && { fullName: `${fullTitle}.pdf` }),
       url: state.snapshot.url,
       mimeType: 'application/pdf',
       totalBytes: null,
@@ -4878,7 +4838,6 @@ export class BrowserService {
             'This browser has too many downloads right now. Try again shortly.',
           )
         : failure('download_failed', "The PDF couldn't be saved.");
-    // cancel_transfer and the Files panel's Cancel stop the print here.
     const cancel = new AbortController();
     const work = this.printToTaskFile(
       state,
@@ -4900,36 +4859,23 @@ export class BrowserService {
     }
   }
 
-  /**
-   * Files that attached, recorded where they attach, so an attach that ends
-   * after its action's wait is a step too. The step takes the time the
-   * attach was sent, so it goes before a download the attach started.
-   */
   private recordUploadStep(
     state: LiveBrowserSession,
     step: Parameters<typeof uploadRecording>[0],
     sentAt: number,
-    /** When the chooser it answers opened. */
     chooserOpenedAt?: number,
   ): void {
-    // Sent before this recording started: it belongs to an earlier one.
     if (!state.snapshot.recording || sentAt < (state.recordingStartedAt ?? 0))
       return;
     this.addRecordingStep(state, {
       ...uploadRecording(step),
       timestamp: sentAt,
-      // The script waits for the chooser from the step that opened it.
       ...(step.via === 'chooser' && chooserOpenedAt !== undefined
         ? { chooserOpenedAt }
         : {}),
     });
   }
 
-  /**
-   * How an upload's step replays: on its input, its chooser, or a drop. A
-   * chooser opened before recording started has no recorded step that
-   * opens it, so a wait for it would never end.
-   */
   private uploadStep(
     state: LiveBrowserSession,
     input: ResolvedFileInput,
@@ -4958,7 +4904,6 @@ export class BrowserService {
     );
   }
 
-  /** A download that began while recording: the step before it started it. */
   private recordDownloadStep(transfer: BrowserTransfer): void {
     if (
       transfer.kind !== 'download' ||
@@ -4980,8 +4925,6 @@ export class BrowserService {
       id: `download:${transfer.id}`,
       timestamp: transfer.startedAt,
     };
-    // An agent action's own step can be written once it settles, after a
-    // download it started; the download waits for the action to end.
     const action = (state.agentActionWindows ?? []).find(
       (window) => window.to === undefined,
     );
@@ -5019,8 +4962,6 @@ export class BrowserService {
         signal,
       );
       if (!signal.aborted) {
-        // Recorded where the page was printed, before the file is saved, so a
-        // step taken meanwhile comes after it.
         if (
           state.snapshot.recording &&
           printedAt >= (state.recordingStartedAt ?? 0)
@@ -5048,7 +4989,6 @@ export class BrowserService {
         return failure(message);
       }
     }
-    // A cancel during the write is honored too: the file is removed.
     if (signal.aborted) {
       await this.taskFiles.discardDownload(downloadId, 'cancelled');
       return failure('The PDF was cancelled before it was saved.');
@@ -5064,12 +5004,6 @@ export class BrowserService {
         );
   }
 
-  /**
-   * Copies a finished download into the browser task's workspace after the
-   * calling chat's approval session allows the `file-write`, so it follows
-   * that chat's mode. Without a chat to ask, the write is denied. Returns the
-   * finished copy, or its progress once `timeoutMs` passes; the copy goes on.
-   */
   async saveDownload(
     request: BrowserSaveDownloadRequest & { actionId?: string },
     options: { signal?: AbortSignal } = {},
@@ -5143,7 +5077,11 @@ export class BrowserService {
           chat.chatId,
           { kind: 'file-write', path: destination.path },
           {
-            title: `Save ${download.fileName} to ${displayPath}?`,
+            title: `Save ${await fileNameInRequest(
+              chat,
+              download.fileName,
+              this.taskFiles.fullDownloadName(scope, download.id),
+            )} to ${displayPath}?`,
             ...(destination.exists
               ? { description: 'This replaces the file that has this name.' }
               : {}),
@@ -5204,7 +5142,6 @@ export class BrowserService {
     };
   }
 
-  /** Save a copy: the user picks the place in the save dialog, so no approval is asked. */
   private async saveCopy(
     scope: BrowserTaskFilesScope,
     transfer: BrowserDownloadTransfer,
@@ -5223,7 +5160,6 @@ export class BrowserService {
     try {
       chosen = await host.chooseSavePath(transfer.fileName);
     } catch {
-      // Host errors may name local paths; only the bounded failure reaches callers.
       return {
         ok: false,
         transfer,
@@ -5239,7 +5175,6 @@ export class BrowserService {
       source: 'user',
       destinationName: prepared.destination.name,
       destination: prepared.destination,
-      // The save dialog has already asked about replacing a file.
       overwrite: true,
     });
     return started.ok
@@ -5279,9 +5214,7 @@ export class BrowserService {
           command.transferId,
         );
         if (path) return { ok: true, transfer, attachPath: path };
-      } catch {
-        // Host errors may name local paths; only the bounded failure reaches callers.
-      }
+      } catch {}
       return {
         ok: false,
         transfer,
@@ -5319,9 +5252,7 @@ export class BrowserService {
         host.revealInFolder(path);
         return { ok: true, transfer };
       }
-    } catch {
-      // Host errors may name local paths; only the bounded failure reaches callers.
-    }
+    } catch {}
     return {
       ok: false,
       transfer,
@@ -5339,8 +5270,6 @@ export class BrowserService {
       request.browserId,
       'external.state_changed',
     );
-    // The pane asks for a freeze-frame of every tab it shows; a private
-    // sign-in tab has none to give, which is not a failure.
     if (
       request.purpose === 'freeze-frame' &&
       isAgentHiddenBrowserScope(
@@ -5355,68 +5284,77 @@ export class BrowserService {
       const dataUrl = await this.captureFreezeFrame(state);
       return dataUrl === undefined ? {} : { dataUrl };
     }
-    let observation: BrowserScreenshotObservationContext | undefined;
-    if (__CANOPY_E2E__) {
-      try {
-        const descriptor = Object.getOwnPropertyDescriptor(
-          globalThis,
-          '__CANOPY_E2E_BROWSER_SCREENSHOT_DIAGNOSTICS__',
-        );
-        if (
-          descriptor &&
-          Object.prototype.hasOwnProperty.call(descriptor, 'value') &&
-          isScreenshotObservationCallback(descriptor.value)
-        ) {
-          const boundId = (
-            value: string,
-          ): { value: string; truncated: boolean } => {
-            let bounded = '';
-            let bytes = 0;
-            for (const character of value) {
-              const characterBytes = Buffer.byteLength(character);
-              if (bytes + characterBytes > 128) {
-                return { value: bounded, truncated: true };
+    const release = await this.useForAgent(state);
+    try {
+      let observation: BrowserScreenshotObservationContext | undefined;
+      if (__CANOPY_E2E__) {
+        try {
+          const descriptor = Object.getOwnPropertyDescriptor(
+            globalThis,
+            '__CANOPY_E2E_BROWSER_SCREENSHOT_DIAGNOSTICS__',
+          );
+          if (
+            descriptor &&
+            Object.prototype.hasOwnProperty.call(descriptor, 'value') &&
+            isScreenshotObservationCallback(descriptor.value)
+          ) {
+            const boundId = (
+              value: string,
+            ): { value: string; truncated: boolean } => {
+              let bounded = '';
+              let bytes = 0;
+              for (const character of value) {
+                const characterBytes = Buffer.byteLength(character);
+                if (bytes + characterBytes > 128) {
+                  return { value: bounded, truncated: true };
+                }
+                bounded += character;
+                bytes += characterBytes;
               }
-              bounded += character;
-              bytes += characterBytes;
-            }
-            return { value: bounded, truncated: false };
-          };
-          const requested = boundId(request.browserId);
-          const resolved = boundId(state.snapshot.id);
-          browserScreenshotObservationSequence =
-            browserScreenshotObservationSequence >= Number.MAX_SAFE_INTEGER
-              ? 1
-              : browserScreenshotObservationSequence + 1;
-          observation = {
-            callback: descriptor.value,
-            requestSequence: browserScreenshotObservationSequence,
-            requestedBrowserId: requested.value,
-            requestedBrowserIdTruncated: requested.truncated,
-            resolvedBrowserId: resolved.value,
-            resolvedBrowserIdTruncated: resolved.truncated,
-          };
+              return { value: bounded, truncated: false };
+            };
+            const requested = boundId(request.browserId);
+            const resolved = boundId(state.snapshot.id);
+            browserScreenshotObservationSequence =
+              browserScreenshotObservationSequence >= Number.MAX_SAFE_INTEGER
+                ? 1
+                : browserScreenshotObservationSequence + 1;
+            observation = {
+              callback: descriptor.value,
+              requestSequence: browserScreenshotObservationSequence,
+              requestedBrowserId: requested.value,
+              requestedBrowserIdTruncated: requested.truncated,
+              resolvedBrowserId: resolved.value,
+              resolvedBrowserIdTruncated: resolved.truncated,
+            };
+          }
+        } catch {
+          observation = undefined;
         }
-      } catch {
-        observation = undefined;
       }
-    }
-    if (!request.saveToAttachments) {
+      if (!request.saveToAttachments) {
+        const capture = await this.captureValidScreenshot(
+          state,
+          false,
+          observation,
+        );
+        this.assertCurrentLiveSession(state, 'external.state_changed');
+        return { dataUrl: capture.dataUrl };
+      }
       const capture = await this.captureValidScreenshot(
         state,
-        false,
+        true,
         observation,
       );
-      this.assertCurrentLiveSession(state, 'external.state_changed');
-      return { dataUrl: capture.dataUrl };
+      const filePath = await this.writeAttachment(
+        state,
+        `browser-screenshot-${state.snapshot.id}-${timestampForFilename()}-${uuid().slice(0, 8)}.png`,
+        capture.png,
+      );
+      return { attachmentPath: filePath, dataUrl: capture.dataUrl };
+    } finally {
+      release();
     }
-    const capture = await this.captureValidScreenshot(state, true, observation);
-    const filePath = await this.writeAttachment(
-      state,
-      `browser-screenshot-${state.snapshot.id}-${timestampForFilename()}-${uuid().slice(0, 8)}.png`,
-      capture.png,
-    );
-    return { attachmentPath: filePath, dataUrl: capture.dataUrl };
   }
 
   private async captureFreezeFrame(
@@ -5439,7 +5377,6 @@ export class BrowserService {
         this.assertCurrentLiveSession(state, 'external.state_changed');
       }
     }
-    // A blank page is not an error for a placeholder frame.
     return undefined;
   }
 
@@ -5530,9 +5467,7 @@ export class BrowserService {
                 if ([x, y, width, height].every(Number.isFinite)) {
                   return { x, y, width, height };
                 }
-              } catch {
-                /* Report the fixed unavailable code below. */
-              }
+              } catch {}
               nativeUnavailableField(field);
               return null;
             };
@@ -5543,14 +5478,10 @@ export class BrowserService {
               try {
                 const value = read();
                 if (typeof value === 'boolean') return value;
-              } catch {
-                /* Report the fixed unavailable code below. */
-              }
+              } catch {}
               nativeUnavailableField(field);
               return null;
             };
-            // The page's place in the window is its frame's (the page itself
-            // is positioned inside the frame's rounded clip).
             const viewBounds = rectangle('view-bounds', () =>
               state.viewFrame.frame.getBounds(),
             );
@@ -5588,7 +5519,6 @@ export class BrowserService {
                 nativeUnavailableField(field);
               }
             };
-            // The window holding the page's views, where they are placed.
             const host = state.viewPlacement?.window ?? state.hostWindow;
             if (host) {
               hostDestroyed = boolean('host-destroyed', () =>
@@ -5696,9 +5626,7 @@ export class BrowserService {
             ...(nativeGeometry ?? {}),
             ...details,
           });
-        } catch {
-          /* A diagnostic observer must not change the screenshot result. */
-        }
+        } catch {}
       };
     }
     for (let attempt = 0; attempt < SCREENSHOT_CAPTURE_ATTEMPTS; attempt += 1) {
@@ -5723,7 +5651,21 @@ export class BrowserService {
             thrownType: error === null ? 'null' : typeof error,
           });
         }
-        throw error;
+        this.assertCurrentLiveSession(state, 'external.state_changed');
+        if (
+          state.view.webContents.isDestroyed() ||
+          state.view.webContents.isCrashed()
+        )
+          throw error;
+        logMainProcessWarn('Browser screenshot capture failed', {
+          operation: 'browser_screenshot_capture',
+          attempt: attemptNumber,
+          error: error instanceof Error ? error.message : typeof error,
+        });
+        if (attempt + 1 < SCREENSHOT_CAPTURE_ATTEMPTS) {
+          await this.repaintBeforeNextCapture(state, attemptNumber, observe);
+        }
+        continue;
       }
       const captureReturnedNs =
         __CANOPY_E2E__ && observe
@@ -5823,35 +5765,7 @@ export class BrowserService {
         return { dataUrl, ...(png !== undefined ? { png } : {}) };
       }
       if (attempt + 1 < SCREENSHOT_CAPTURE_ATTEMPTS) {
-        try {
-          state.view.webContents.invalidate();
-        } catch (error) {
-          if (__CANOPY_E2E__ && observe) {
-            observe('operation-threw', {
-              attempt: attemptNumber,
-              operation: 'invalidate',
-              outcome: 'threw',
-              thrownType: error === null ? 'null' : typeof error,
-            });
-          }
-          throw error;
-        }
-        await new Promise<void>((resolve) => {
-          setTimeout(resolve, SCREENSHOT_REPAINT_INTERVAL_MS);
-        });
-        try {
-          this.assertCurrentLiveSession(state, 'external.state_changed');
-        } catch (error) {
-          if (__CANOPY_E2E__ && observe) {
-            observe('operation-threw', {
-              attempt: attemptNumber,
-              operation: 'post-invalidate-live-session-assertion',
-              outcome: 'threw',
-              thrownType: error === null ? 'null' : typeof error,
-            });
-          }
-          throw error;
-        }
+        await this.repaintBeforeNextCapture(state, attemptNumber, observe);
       }
     }
     if (__CANOPY_E2E__ && observe) {
@@ -5859,12 +5773,47 @@ export class BrowserService {
         attempt: SCREENSHOT_CAPTURE_ATTEMPTS,
       });
     }
-    throw new Error(
-      `Browser screenshot is unavailable.${this.signInNotice(state)}`,
-    );
+    throw new BrowserScreenshotUnavailableError(this.signInNotice(state));
   }
 
-  /** E2E only: times one page-model build (see `measurementRequest`). */
+  private async repaintBeforeNextCapture(
+    state: LiveBrowserSession,
+    attemptNumber: number,
+    observe:
+      | ((phase: string, details?: Record<string, unknown>) => void)
+      | undefined,
+  ): Promise<void> {
+    try {
+      state.view.webContents.invalidate();
+    } catch (error) {
+      if (__CANOPY_E2E__ && observe) {
+        observe('operation-threw', {
+          attempt: attemptNumber,
+          operation: 'invalidate',
+          outcome: 'threw',
+          thrownType: error === null ? 'null' : typeof error,
+        });
+      }
+      throw error;
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, SCREENSHOT_REPAINT_INTERVAL_MS);
+    });
+    try {
+      this.assertCurrentLiveSession(state, 'external.state_changed');
+    } catch (error) {
+      if (__CANOPY_E2E__ && observe) {
+        observe('operation-threw', {
+          attempt: attemptNumber,
+          operation: 'post-invalidate-live-session-assertion',
+          outcome: 'threw',
+          thrownType: error === null ? 'null' : typeof error,
+        });
+      }
+      throw error;
+    }
+  }
+
   private readonly pageModelMeasurementHook = async (
     input: PageModelMeasurementRequest,
   ): Promise<unknown> => {
@@ -5887,8 +5836,6 @@ export class BrowserService {
         inputs: model.nodes.filter((node) =>
           ['input', 'textarea', 'select'].includes(node.tagName.toLowerCase()),
         ).length,
-        // What the optional stages found, so a spec can tell a stage
-        // that ran from one that saw nothing.
         accessibilityNodes: model.accessibility.length,
         listenerHits: model.listeners.reduce(
           (total, entry) => total + entry.backendNodeIds.length,
@@ -5901,8 +5848,6 @@ export class BrowserService {
   };
 
   private async ensurePageModelReady(state: LiveBrowserSession): Promise<void> {
-    // A never-navigated view holds renderer CDP commands indefinitely. Do not
-    // await discovery for it; the builder reports root_not_navigated instead.
     const host = state.pageModel;
     const url = state.view.webContents.getURL();
     if (url && url !== 'about:blank' && !host.hasNavigatedRoot()) {
@@ -5946,14 +5891,6 @@ export class BrowserService {
     };
   }
 
-  /**
-   * A read that arrives while the main frame navigates waits for the new
-   * document, up to READ_NAVIGATION_WAIT_MS, so the document being
-   * replaced does not answer it (phase 04b E2): until it has committed and
-   * fired DOMContentLoaded, or the navigation failed or stopped. A dialog,
-   * the request's abort or the view closing ends the wait early; after the
-   * bound the read proceeds with whatever document is there.
-   */
   private async awaitMainFrameDocument(
     state: LiveBrowserSession,
     signal?: AbortSignal,
@@ -5985,9 +5922,35 @@ export class BrowserService {
     if (state.pendingDialog) {
       throw new BrowserDialogPendingError(state.pendingDialog);
     }
+    const release = await this.useForAgent(state);
+    try {
+      await this.awaitMainFrameDocument(state, signal);
+      await this.ensurePageModelReady(state);
+      const result = await state.pageModel.inspect(
+        request,
+        () => this.pageModelPage(state),
+        frame === undefined ? {} : { frame },
+      );
+      this.assertCurrentLiveSession(state);
+      return result;
+    } finally {
+      release();
+    }
+  }
+
+  async readElements(
+    request: BrowserReadElementsRequest,
+    signal?: AbortSignal,
+  ): Promise<BrowserReadElementsResponse> {
+    const state = this.requireSession(request.browserId);
+    this.assertAutomationAllowed(state);
+    const frame = requestFrame(request.frame);
+    if (state.pendingDialog) {
+      throw new BrowserDialogPendingError(state.pendingDialog);
+    }
     await this.awaitMainFrameDocument(state, signal);
     await this.ensurePageModelReady(state);
-    const result = await state.pageModel.inspect(
+    const result = await state.pageModel.readElements(
       request,
       () => this.pageModelPage(state),
       frame === undefined ? {} : { frame },
@@ -6005,15 +5968,20 @@ export class BrowserService {
     if (state.pendingDialog) {
       throw new BrowserDialogPendingError(state.pendingDialog);
     }
-    await this.awaitMainFrameDocument(state);
-    await this.ensurePageModelReady(state);
-    const result = await state.pageModel.snapshot(
-      request,
-      () => this.pageModelPage(state),
-      frame === undefined ? {} : { frame },
-    );
-    this.assertCurrentLiveSession(state);
-    return result;
+    const release = await this.useForAgent(state);
+    try {
+      await this.awaitMainFrameDocument(state);
+      await this.ensurePageModelReady(state);
+      const result = await state.pageModel.snapshot(
+        request,
+        () => this.pageModelPage(state),
+        frame === undefined ? {} : { frame },
+      );
+      this.assertCurrentLiveSession(state);
+      return result;
+    } finally {
+      release();
+    }
   }
 
   getDialog(browserId: string): BrowserJavaScriptDialog | null {
@@ -6031,8 +5999,6 @@ export class BrowserService {
     state.dialogAnswers = answers;
     const existing = answers.get(request.dialogId);
     if (existing) return await existing;
-    // Claim a dialog answer once across private Electron and CDP transports.
-    // Retain the same result for late duplicates, even after the close event.
     const answer = this.performHandleDialog(state, request);
     answers.set(request.dialogId, answer);
     while (answers.size > 64) {
@@ -6040,7 +6006,6 @@ export class BrowserService {
       if (oldest === undefined) break;
       answers.delete(oldest);
     }
-    // Observe immediately; callers still receive the original rejection.
     void answer.catch((): void => {
       if (
         state.pendingDialog?.id === request.dialogId &&
@@ -6196,54 +6161,57 @@ export class BrowserService {
         },
       };
     }
-    if (request.command.kind !== 'inspect') {
-      return this.runBrowserAutomationCommand(
-        state,
-        request.command,
-        signal,
-        request.approvalChat,
-      );
-    }
-    if (state.pendingDialog) {
-      return {
-        ok: true,
-        completed: false,
-        browser: state.snapshot,
-        dialog: { ...state.pendingDialog },
-      };
-    }
+    const release = await this.useForAgent(state);
     try {
-      const element = await this.inspect(
-        { ...request.command, browserId },
-        signal,
-      );
-      return { ok: true, completed: true, browser: state.snapshot, element };
-    } catch (error) {
-      // An abort while the read waited rejects, as one before it does.
-      if (signal?.aborted && error === signal.reason) throw error;
-      if (error instanceof BrowserDialogPendingError)
+      if (request.command.kind !== 'inspect') {
+        return await this.runBrowserAutomationCommand(
+          state,
+          request.command,
+          signal,
+          request.approvalChat,
+        );
+      }
+      if (state.pendingDialog) {
         return {
           ok: true,
           completed: false,
           browser: state.snapshot,
-          dialog: { ...error.dialog },
+          dialog: { ...state.pendingDialog },
         };
-      // A target that did not resolve fails like an action refusal (E3).
-      const readFailure = decodeBrowserReadTargetError(error);
-      if (readFailure)
+      }
+      try {
+        const element = await this.inspect(
+          { ...request.command, browserId },
+          signal,
+        );
+        return { ok: true, completed: true, browser: state.snapshot, element };
+      } catch (error) {
+        if (signal?.aborted && error === signal.reason) throw error;
+        if (error instanceof BrowserDialogPendingError)
+          return {
+            ok: true,
+            completed: false,
+            browser: state.snapshot,
+            dialog: { ...error.dialog },
+          };
+        const readFailure = decodeBrowserReadTargetError(error);
+        if (readFailure)
+          return {
+            ok: false,
+            browser: state.snapshot,
+            error: browserReadTargetFailure(readFailure),
+          };
         return {
           ok: false,
           browser: state.snapshot,
-          error: browserReadTargetFailure(readFailure),
+          error: {
+            code: 'execution_failed',
+            message: error instanceof Error ? error.message : String(error),
+          },
         };
-      return {
-        ok: false,
-        browser: state.snapshot,
-        error: {
-          code: 'execution_failed',
-          message: error instanceof Error ? error.message : String(error),
-        },
-      };
+      }
+    } finally {
+      release();
     }
   }
 
@@ -6330,8 +6298,6 @@ export class BrowserService {
     const entry: BrowserAutomationReplayEntry = { fingerprint };
     const entries = store.entries;
     entries.set(actionId, entry);
-    // Start now, not on a later microtask, so the action enters the lane in
-    // arrival order relative to commands without an actionId.
     let started: Promise<BrowserAutomationRuntimeResult>;
     try {
       started = execute();
@@ -6368,7 +6334,6 @@ export class BrowserService {
     void pending.then((outcome): void => {
       entry.outcome = outcome;
       entry.pending = undefined;
-      // Nothing reached the page, so a retry or a new command may use the id.
       if (
         outcome.kind === 'response' &&
         outcome.response.receipt?.status === 'not_executed' &&
@@ -6418,7 +6383,6 @@ export class BrowserService {
     signal: AbortSignal,
     budget: { deadline?: number },
   ): Promise<void> {
-    // Initial attachment is deliberately hidden; it must never hold up agents.
     if (!state.visible && !state.hasBeenShown) return;
     const changedAt = state.presentationChangedAt;
     const recent = changedAt !== undefined && Date.now() - changedAt < 250;
@@ -6477,7 +6441,6 @@ export class BrowserService {
       }
       signal.throwIfAborted();
     };
-    // A slow CDP sample is bounded too. The race observes late rejections.
     try {
       await Promise.race([wait(), stopped]);
     } finally {
@@ -6506,7 +6469,6 @@ export class BrowserService {
     signal.throwIfAborted();
   }
 
-  /** Phase 03: input only is serialized; reads and dialog answers stay independent. */
   private async runBrowserInputAction(
     state: LiveBrowserSession,
     command: Exclude<
@@ -6569,8 +6531,6 @@ export class BrowserService {
     const outcome = await lane.run(
       async (context): Promise<BrowserAutomationResponse> => {
         const host = state.pageModel;
-        // D11: tracking is not released from here until the action's
-        // cleanup, so never between its effect baseline and its effects.
         context.registerCleanup(host.beginActivity());
         host.actionBoundary();
         context.registerCleanup((): void => host.actionBoundary());
@@ -6594,8 +6554,6 @@ export class BrowserService {
             'This keyboard shortcut is reserved or could paste private clipboard data.',
           );
         if (state.mainFrameId === undefined) {
-          // Page.enable may miss the initial commit. Discover identity only on
-          // the input-action path, before resolution or any dispatch boundary.
           const revision = state.actionDocumentRevision ?? 0;
           const value: unknown =
             await state.view.webContents.debugger.sendCommand(
@@ -6631,8 +6589,6 @@ export class BrowserService {
             reject(new BrowserDialogPendingError(dialog));
           this.rejectPendingCommandsForDialog(state, dialog);
         };
-        // Observe the real completion/rejection, but do not drain a command that
-        // Chromium has suspended on a dialog already reported to the caller.
         const dialogAwareCommand = <T>(command: Promise<T>): Promise<T> =>
           new Promise((resolve, reject) => {
             const fail = (error: Error): void => {
@@ -6658,9 +6614,6 @@ export class BrowserService {
         let dispatched = false;
         let editorInput = false;
         let editorValueInputSent = false;
-        // Set once the target resolves: input by coordinates or keys goes to
-        // whatever document the target's frame shows, so it must still be
-        // the target's (review R2 finding 1).
         const fence = { document: (): void => undefined };
         const dispatchContext: ActionLaneContext = {
           ...context,
@@ -6668,6 +6621,8 @@ export class BrowserService {
             if (!dispatched) {
               fence.document();
               if (state.pendingDialog) fail('dialog_pending');
+              if (this.workflowTabs.get(state.snapshot.id)?.guard.stopping())
+                fail('cancelled');
               state.activeActionDialog =
                 inputMode !== 'synthetic' ? onActionDialog : undefined;
             }
@@ -6678,19 +6633,13 @@ export class BrowserService {
             state.activeActionContext = dispatchContext;
           },
         };
-        // Called after a press reached the page, for a frame target's
-        // delivery confirmation; set once its recorder is armed.
         let afterPress: (() => void) | undefined;
-        /** Any CDP session; `''` or none is the root (the top-level page). */
         const send = (
           method: string,
           params: Record<string, unknown>,
           sessionId?: string,
         ): Promise<unknown> => {
           context.signal.throwIfAborted();
-          // Synchronously before every input event, the click's move,
-          // press and release included (held input is released through
-          // cleanupSend, unfenced, so nothing stays pressed).
           if (
             method.startsWith('Input.') ||
             method === 'DOM.focus' ||
@@ -6738,7 +6687,8 @@ export class BrowserService {
         });
         if (
           (command.kind === 'hover' || command.kind === 'drag') &&
-          !state.hasBeenShown
+          !state.hasBeenShown &&
+          !state.defaultPageSize
         )
           fail(
             'target_not_visible',
@@ -6746,12 +6696,8 @@ export class BrowserService {
           );
         const request = actionTargetRequest(command);
         if (!request) fail('target_not_found');
-        // Page.enable can miss the initial commit; the model needs the
-        // root frame's identity before it can resolve anything.
         await this.ensurePageModelReady(state);
         context.signal.throwIfAborted();
-        // D7: one resolution to an identity and a retained object in the
-        // target's own session; nothing re-runs a locator after dispatch.
         const hold = async (
           request: Parameters<typeof holdActionTarget>[0]['request'],
         ): Promise<ResolvedActionTarget> => {
@@ -6776,9 +6722,6 @@ export class BrowserService {
             throw error;
           }
         };
-        // A hover past the top or left edge leaves the page (exit-intent
-        // popups watch for it): the target is the page, and the move goes to
-        // the point itself.
         const offPagePoint =
           command.kind === 'hover' &&
           command.x !== undefined &&
@@ -6821,7 +6764,6 @@ export class BrowserService {
             scrollFences.every((owner) => host.isTargetDocumentCurrent(owner))
           )
             return;
-          // After dispatch began, the lane reports the outcome unknown.
           if (dispatched)
             throw new Error(
               'The frame showed another document before all input was sent.',
@@ -6837,8 +6779,6 @@ export class BrowserService {
           command.kind === 'set_checked' ||
           command.kind === 'select_option';
         let hostTarget: ResolvedActionTarget | undefined;
-        // Read before input for every target, so the receipt keeps it
-        // secret even when the page drops its secret marker.
         let secret = true;
         if (formAction || command.kind === 'click') {
           hostTarget = await host.hostActionTarget(target);
@@ -6858,22 +6798,16 @@ export class BrowserService {
           secret = await host.isActionTargetSecret(target);
           context.signal.throwIfAborted();
         }
-        // What the page recorder reports from here on waits for the action
-        // to end, when it is known whether the target was secret: a list
-        // can turn out secret when it opens, or only as the input runs.
         const actionWindow: AgentActionWindow = { from: Date.now(), held: [] };
         pushRing((state.agentActionWindows ??= []), actionWindow, 8);
         context.registerCleanup(async (): Promise<void> => {
           this.taskFiles.setAttribution(runtime, undefined);
           const held = actionWindow.held.length > 0 && state.snapshot.recording;
-          // A failed check counts as secret.
           actionWindow.secret =
             secret ||
             (held &&
               (await host.isActionTargetSecret(target).catch(() => true)));
           actionWindow.to = Date.now();
-          // Page steps and downloads in the order they happened; on a tie the
-          // page step goes first, as it is what started the download.
           const entries = [
             ...actionWindow.held.splice(0).map((page) => ({
               at: page.step.timestamp,
@@ -6888,8 +6822,6 @@ export class BrowserService {
               a.at - b.at || Number('download' in a) - Number('download' in b),
           );
           for (const entry of entries) {
-            // What began before this recording started, or was cleared,
-            // belongs to an earlier one.
             if (
               !state.snapshot.recording ||
               entry.at < (state.recordingStartedAt ?? 0)
@@ -6907,13 +6839,10 @@ export class BrowserService {
         });
         const targetSession = target.identity.sessionId;
         const targetFrame = host.registry.getFrame(target.identity.frameId);
-        // The top-level document: its delivery confirmation, dialog rules
-        // and focus are phase 03's. Any other frame uses its own.
         const topDocument =
           targetSession === '' && targetFrame?.parentId === undefined;
         const frameUrl = targetFrame?.url;
         let mapping: DocumentMapping | undefined;
-        // One coordinate rule for every target (see actionability.ts).
         const frameMapping = async (): Promise<DocumentMapping | undefined> => {
           mapping = await host.documentMapping(target);
           return mapping;
@@ -6953,8 +6882,6 @@ export class BrowserService {
           !exactHoverPoint
         )
           fail('frame_unavailable');
-        // A form action waits, as `focus` does, for an attached and enabled
-        // target until timeoutMs; its own algorithm reads the rest.
         const actionable: ActionabilityResult =
           command.kind === 'scroll'
             ? { status: 'ready' }
@@ -6995,8 +6922,6 @@ export class BrowserService {
         if (actionable.status === 'fallback' && !forcedClick)
           warnings.push(actionable.warning);
         context.signal.throwIfAborted();
-        // D11: DOM events flow for every session before the baseline, so
-        // effects.domChanged and the settle window see the whole page.
         await host.establishTracking();
         context.signal.throwIfAborted();
         let dragEnd: { x: number; y: number } | undefined;
@@ -7081,7 +7006,6 @@ export class BrowserService {
               'The drag destination is not in view with the source.',
             );
           dragEnd = endCheck.point;
-          // Destination holding/checks may take time; refresh the source without scrolling again.
           const sourceCheck = await checkActionability({
             send,
             sessionId: targetSession,
@@ -7100,8 +7024,6 @@ export class BrowserService {
             fail('target_not_visible');
           actionable.point = sourceCheck.point;
         }
-        // A hover or drag on an element scrolled it into view before its
-        // point was measured; a hover at a point scrolled nothing.
         const elementSource =
           command.kind === 'drag' ||
           (command.kind === 'hover' && command.x === undefined);
@@ -7119,8 +7041,6 @@ export class BrowserService {
           actionable.point
             ? await host.topPoint(target, actionable.point)
             : undefined;
-        // Where the element's box was when that point was measured, so the
-        // recorded step can find the point from the element again.
         const recordingOrigin =
           recordingStart && recordingLocator && elementSource
             ? await host.boxOrigin(target).catch(() => undefined)
@@ -7170,8 +7090,6 @@ export class BrowserService {
                 });
               },
             );
-            // For a text match these start at the text node, so they hold
-            // the element around the text and any scroller around its slot.
             for (const owner of ancestors) {
               scrollOwners.push({
                 target: owner,
@@ -7225,10 +7143,6 @@ export class BrowserService {
         let handling: Promise<void> | undefined;
         const consumed = new Set<string>();
         let responseConsumed = false;
-        // The document the action ran in: the top-level page's, as in
-        // phase 03, or the target frame's, which a dialog from that frame
-        // must come from (same frame, same document, same URL) to be
-        // answered by a pre-armed response.
         const dialogMatchesDocument = (
           dialog: BrowserJavaScriptDialog,
         ): boolean => {
@@ -7273,8 +7187,6 @@ export class BrowserService {
           responseConsumed = true;
           handling = Promise.resolve()
             .then(async (): Promise<void> => {
-              // A private callback alone supplies no CDP frame identity. Wait for
-              // its correlated CDP report before exposing any pre-armed text.
               const deadline = Date.now() + 250;
               while (
                 state.pendingDialog?.id === dialog.id &&
@@ -7324,10 +7236,6 @@ export class BrowserService {
             item.expiresAt = Math.min(item.expiresAt, Date.now() + 2_000);
           });
         });
-        // The main frame's preload reports trusted input only for its own
-        // document. Input to a target in any other frame is confirmed by a
-        // recorder in that frame's document; without one it stays
-        // unconfirmed, and the receipt says so.
         fence.document();
         const recorder =
           topDocument || command.kind === 'hover' || command.kind === 'scroll'
@@ -7424,8 +7332,6 @@ export class BrowserService {
             modifiers?: BrowserKeyModifier[];
           },
         ): Promise<void> => {
-          // The retained single-evaluation wrapper consumes only its first dialog.
-          // A second native dialog must not reuse that already-consumed answer.
           state.activeActionDialog = undefined;
           const capture = await this.dispatchTrustedBrowserAction(
             state,
@@ -7447,7 +7353,6 @@ export class BrowserService {
           if (actionable.status !== 'ready' || !actionable.point)
             fail('target_not_visible');
           inputMode = 'trusted';
-          // Leaving fires only for a pointer that was inside: enter at the edge first.
           if (offPagePoint) {
             const viewport = await host.readDocumentViewport(target);
             const inside = (value: number, size = Infinity): number =>
@@ -7464,12 +7369,10 @@ export class BrowserService {
           }
           await dispatchHover({
             send,
-            // The off-page point is in top-level viewport coordinates.
             sessionId: offPagePoint ? '' : targetSession,
             lane: dispatchContext,
             point: actionable.point,
           });
-          // shortcut: an off-page move is not recorded; add a mouse.move step if recordings need it.
           if (state.snapshot.recording && !offPagePoint)
             this.addRecordingStep(
               state,
@@ -7612,11 +7515,6 @@ export class BrowserService {
             inputMode = 'direct';
             const scrollNode =
               target.scrollNode ?? target.identity.backendNodeId;
-            // Chromium rejects the scroll for a node with no layout
-            // (display: none), for which it reports no quads. Ask first, so
-            // that is a refusal with a reason and not an unknown outcome
-            // after the boundary. A display: contents element has quads
-            // and scrolls.
             const quads = await send(
               'DOM.getContentQuads',
               { backendNodeId: scrollNode },
@@ -7630,10 +7528,6 @@ export class BrowserService {
                 'target_not_visible',
                 'The element is not rendered, so it cannot be scrolled into view.',
               );
-            // One text node can hold a whole log, and Chromium does not
-            // move a node that is partly in view. Given where the words are
-            // inside the node, it brings them into view itself, through
-            // every scroller, slot, transform and frame around them.
             const words =
               command.toText === undefined
                 ? undefined
@@ -7810,11 +7704,6 @@ export class BrowserService {
                 text: command.text,
                 platform: hostKeyPlatform(),
                 fillDirect: async (): Promise<unknown> => {
-                  // A fill is completion-only, as the preload's was: cancelling
-                  // the action does not end the wait, so the lane admits the
-                  // next action only after this fill stopped (or its document
-                  // went away, or 15 s passed). A cancelled fill stops before
-                  // its setter, and nothing writes once this wait gives up.
                   const stopFill = new AbortController();
                   const stop = (): void => stopFill.abort();
                   context.signal.addEventListener('abort', stop, {
@@ -7881,9 +7770,6 @@ export class BrowserService {
             if (error instanceof FormActionError) failure = error.error;
             throw error;
           }
-          // A control already in the requested state needs no input. The
-          // action still ran, so it crosses the boundary to settle and
-          // describe the target like any other.
           if (!dispatched) dispatchContext.beginDispatch();
           inputMode = formResult.inputMode;
           warnings.push(...(formResult.warnings ?? []));
@@ -7894,10 +7780,6 @@ export class BrowserService {
                 .recordingLocator(formResult.recordingTarget)
                 .catch(() => undefined)
             : recordingLocator;
-          // The input's real target can be secret when the original was
-          // not: the page may mark the editor on focus, or the input went to
-          // a secret editing host. Both are checked again before the text is
-          // recorded, and a failed check counts as secret.
           const inputTarget = formResult.recordingTarget;
           const recordSecret = async (): Promise<boolean> =>
             secret ||
@@ -7913,13 +7795,7 @@ export class BrowserService {
             (command.kind === 'fill' || command.kind === 'type') &&
             !(await recordSecret())
           ) {
-            // A fill replaces the editor's text; a type adds to it at the
-            // caret, so it replays as typing.
             const text = escapePlaywrightString(command.text);
-            // A readback says the text was not entered as asked: typing
-            // stopped when the editor lost focus, or the editor did not end
-            // up holding it. The step then carries no text, since a replay
-            // would enter what this run did not.
             const entered = formResult.readback === undefined;
             this.addRecordingStep(state, {
               id: randomUUID(),
@@ -8011,8 +7887,6 @@ export class BrowserService {
             }
             if ('warning' in pressed) warnings.push(pressed.warning);
           } else {
-            // Keys go to the focused element's session (an out-of-process
-            // frame's focus is in its own widget).
             const pressed = await dispatchPress({
               send,
               cleanupSend,
@@ -8086,7 +7960,6 @@ export class BrowserService {
             };
           },
         });
-        // A chooser or print this action opened is still being read; report it.
         const openings = [
           state.fileChooserOpening,
           state.printRequestOpening,
@@ -8164,16 +8037,12 @@ export class BrowserService {
         let described: BrowserActionTargetState | undefined;
         if (!state.pendingDialog) {
           try {
-            // The retained node, read after the action (costs one model
-            // build for names and refs); identity may be gone after
-            // navigation, and the locator is never re-run.
             described = await context.trackCommand(
               documentCommand(
                 state,
                 'describe-prepared',
                 host.describeActionTarget(
                   formResult?.recordingTarget ?? target,
-                  // Secret before input stays secret in the receipt.
                   { secret },
                 ),
                 context.signal,
@@ -8303,13 +8172,6 @@ export class BrowserService {
     };
   }
 
-  /**
-   * `browser.upload_files`: finds the file input in the action lane, stages
-   * the named files outside it, asks the calling chat's approval session, and
-   * attaches the staged copies in the lane again only while the input's
-   * document and origin are the ones approved and the copies still hold the
-   * approved bytes. Any failure attaches nothing.
-   */
   private async runBrowserUploadFiles(
     state: LiveBrowserSession,
     command: Extract<
@@ -8371,8 +8233,6 @@ export class BrowserService {
       };
     };
 
-    // 1. The file input or drop target, its frame's document, and the
-    // origins, in the lane.
     const drop = command.kind === 'drop_files';
     const found = await this.resolveFileInput(
       state,
@@ -8389,7 +8249,6 @@ export class BrowserService {
         found.failure ?? browserInputError('execution_failed'),
       );
 
-    // 2. The files: all eligible, or nothing is staged and nothing prompts.
     if (command.files.length > 1 && !input.multiple)
       return refuse(
         sequence,
@@ -8426,8 +8285,9 @@ export class BrowserService {
       }
       if (file.attachmentId !== undefined) {
         attached ??= await (
-          this.options.chatAttachmentPaths ?? transcriptAttachmentPaths
-        )(approvalChat).catch((): undefined => undefined);
+          this.options.chatAttachmentPaths?.(approvalChat) ??
+          transcriptAttachmentPaths(approvalChat, command.files, signal)
+        ).catch((): undefined => undefined);
         const folder = attached
           ? (
               this.options.resolveAttachmentsFolder ??
@@ -8435,8 +8295,6 @@ export class BrowserService {
                 resolveAgentAttachmentsDir(target.projectId, target.worktreeId))
             )(approvalChat)
           : undefined;
-        // A custom Bot's attachments sit in its own home (CAN-7410): nothing
-        // is uploaded out of it before the Bot entry guard passes.
         const guarded =
           folder === undefined ||
           (await guardBotEntry(approvalChat.projectId, [folder]).then(
@@ -8468,11 +8326,13 @@ export class BrowserService {
         continue;
       }
       try {
-        root ??= (
-          this.options.resolveWorkspaceRoot ??
-          ((target: BrowserTaskFilesScope): string =>
-            resolveWorktreeCwd(target.projectId, target.worktreeId))
-        )(scope);
+        root ??=
+          this.workflowTabs.get(browserId)?.workspaceRoot ??
+          (
+            this.options.resolveWorkspaceRoot ??
+            ((target: BrowserTaskFilesScope): string =>
+              resolveWorktreeCwd(target.projectId, target.worktreeId))
+          )(scope);
       } catch {
         return refuse(
           sequence,
@@ -8491,7 +8351,6 @@ export class BrowserService {
       sources.push(resolved.source);
     }
 
-    // 3. Stage, then ask and attach; past the wait, staging goes on.
     const started = this.taskFiles.startUpload(scope, {
       browserId,
       actionId,
@@ -8511,8 +8370,15 @@ export class BrowserService {
       uploadId,
       input,
       approvalChat,
-      sources.map((source) => source.requestedPath),
+      sources,
       drop ? actionTargetRequest(command) : undefined,
+      !drop && command.locator !== undefined
+        ? {
+            kind: 'locator',
+            locator: command.locator,
+            ...(command.frame === undefined ? {} : { frame: command.frame }),
+          }
+        : undefined,
     );
     const stagingWait = new AbortController();
     const timer = setTimeout(() => stagingWait.abort(), timeoutMs);
@@ -8608,18 +8474,11 @@ export class BrowserService {
     );
   }
 
-  /**
-   * The file input an action names, read in the action lane: the target, an
-   * input inside or near it, or the input of a pending chooser. The lane
-   * reports a run that sent no input as not executed, so the read hands its
-   * result out here.
-   */
   private async resolveFileInput(
     state: LiveBrowserSession,
     command: BrowserFileInputTarget,
     signal: AbortSignal | undefined,
     timeoutMs: number,
-    /** `drop_files`: the target itself is where the files go, input or not. */
     drop = false,
   ): Promise<{
     sequence: number;
@@ -8632,8 +8491,6 @@ export class BrowserService {
       throw new Error(failure.message);
     };
     const lane = this.actionLaneFor(state);
-    // The lane reports a run that sent no input as not executed, so this
-    // read hands its result out here.
     let resolved: ResolvedFileInput | undefined;
     const found = await lane.run(
       async (context): Promise<void> => {
@@ -8706,7 +8563,6 @@ export class BrowserService {
             fail(error.code, resolutionMessage(error));
           throw error;
         }
-        // holdActionTarget releases the target in the lane's cleanup.
         const held = target;
         const input = drop
           ? { backendNodeId: held.identity.backendNodeId, multiple: true }
@@ -8721,9 +8577,6 @@ export class BrowserService {
           held.identity.sessionId,
           held.identity.frameId,
         );
-        // The browser's own record of the frame's document; the attach
-        // compares against it, since a cross-site frame's model identity can
-        // name another loader.
         if (!origins) fail('frame_unavailable');
         if (
           !origins?.frameOrigin.startsWith('https://') &&
@@ -8734,8 +8587,6 @@ export class BrowserService {
             'This frame has no web origin to approve an upload for.',
           );
         if (!input || !origins) return fail('target_not_found');
-        // The input the files go to, which can be a hidden one beside the
-        // target: replay sets the files there.
         const recordingLocator = state.snapshot.recording
           ? await host
               .recordingLocator({
@@ -8776,11 +8627,6 @@ export class BrowserService {
     };
   }
 
-  /**
-   * `browser.request_files`: asks the calling chat's user to choose files for
-   * a file input, then attaches what they pick, unstaged, as the page's own
-   * picker would. Waits for the user without a limit, like an approval.
-   */
   private async runBrowserRequestFiles(
     state: LiveBrowserSession,
     command: Extract<BrowserAutomationCommand, { kind: 'request_files' }>,
@@ -8906,7 +8752,6 @@ export class BrowserService {
     }));
     let reason: { code: BrowserActionErrorCode; message: string } | undefined;
     let sent: Promise<unknown> | undefined;
-    /** When the files were sent to the page, for the recorded step's place. */
     let sentAt = Date.now();
     const attached = await this.actionLaneFor(state).run(
       async (context): Promise<boolean> => {
@@ -8947,10 +8792,8 @@ export class BrowserService {
           input.sessionId,
           input.backendNodeId,
         ));
-        // A chooser whose input left the page has ended.
         if (left && input.chooserId)
           this.endFileChooser(state, input.chooserId);
-        // The user may have answered or dismissed the chooser meanwhile.
         if (this.chooserEnded(state, input)) {
           reason = {
             code: 'chooser_expired',
@@ -8992,7 +8835,6 @@ export class BrowserService {
       };
     }
     if (attached.status === 'outcome_unknown') {
-      // The browser may still attach the files; once it does, the chooser is answered.
       if (sent)
         void sent.then(
           () => {
@@ -9025,7 +8867,6 @@ export class BrowserService {
     );
   }
 
-  /** Debugger commands for chooser reads and answers outside the action lane. */
   private chooserSend(
     state: LiveBrowserSession,
   ): (
@@ -9041,7 +8882,6 @@ export class BrowserService {
     };
   }
 
-  /** Whether a chooser an input came from has ended since it was read. */
   private chooserEnded(
     state: LiveBrowserSession,
     input: ResolvedFileInput,
@@ -9052,7 +8892,6 @@ export class BrowserService {
     );
   }
 
-  /** The input of pending chooser `chooserId`, while its frame shows the same document. */
   private async pendingChooserInput(
     state: LiveBrowserSession,
     chooserId: string,
@@ -9091,11 +8930,6 @@ export class BrowserService {
     };
   }
 
-  /**
-   * A page opened a file chooser. Inside an agent's action it waits for the
-   * agent or the user; otherwise the user opened it, and the native picker
-   * opens as it would without interception.
-   */
   private handleFileChooserOpened(
     state: LiveBrowserSession,
     params: Record<string, unknown>,
@@ -9201,7 +9035,6 @@ export class BrowserService {
     });
   }
 
-  /** The user's own chooser: the native picker, then their picks, unstaged. */
   private async openUserFileChooser(
     state: LiveBrowserSession,
     opened: {
@@ -9230,7 +9063,6 @@ export class BrowserService {
         }),
       );
       if (paths.length === 0) return;
-      // Ended first, so the agent can't replace the user's pick.
       this.endChooserFor(state, opened);
       await this.attachPickedFiles(
         state,
@@ -9247,8 +9079,6 @@ export class BrowserService {
     state: LiveBrowserSession,
     options: OpenDialogOptions,
   ): Promise<string[]> {
-    // The window the page shows in: a sheet on its hidden host window would
-    // never be seen.
     const shownIn = state.viewPlacement?.window ?? state.hostWindow;
     const window =
       shownIn && !shownIn.isDestroyed() ? shownIn : this.options.getWindow();
@@ -9258,7 +9088,6 @@ export class BrowserService {
     );
   }
 
-  /** Attaches files the user picked while the frame still shows the same document. */
   private async attachPickedFiles(
     state: LiveBrowserSession,
     target: {
@@ -9268,7 +9097,6 @@ export class BrowserService {
       backendNodeId: number;
     },
     paths: string[],
-    /** When the chooser opened. */
     openedAt: number,
   ): Promise<boolean> {
     if (!this.isCurrentLiveSession(state)) return false;
@@ -9285,7 +9113,6 @@ export class BrowserService {
       { files: paths, backendNodeId: target.backendNodeId },
       target.sessionId || undefined,
     );
-    // The page recorder sees only the click that opened the chooser.
     this.recordUploadStep(
       state,
       {
@@ -9300,7 +9127,6 @@ export class BrowserService {
     return true;
   }
 
-  /** Files for an input answer the pending chooser for that input, however the input was named. */
   private endChooserFor(
     state: LiveBrowserSession,
     input: { sessionId: string; frameId: string; backendNodeId: number },
@@ -9328,7 +9154,6 @@ export class BrowserService {
     });
   }
 
-  /** A pending chooser ends when its frame shows another document or goes away. */
   private expireFileChooserFor(
     state: LiveBrowserSession,
     method: string,
@@ -9346,10 +9171,6 @@ export class BrowserService {
       this.endFileChooser(state);
   }
 
-  /**
-   * A page's `print()`: during an agent's action it becomes the browser's
-   * pending print request; otherwise the native print dialog opens.
-   */
   private handlePrintCalled(
     state: LiveBrowserSession,
     params: Record<string, unknown>,
@@ -9361,8 +9182,6 @@ export class BrowserService {
         ? state.pageModel.contextFrame(sessionId, contextId)
         : undefined;
     if (!frameId) return;
-    // One print at a time: a request still waiting, even after the action
-    // that asked for it ended, holds any later call.
     if (state.pendingPrintRequest) {
       this.captureConsole(state, {
         level: 'warning',
@@ -9396,7 +9215,6 @@ export class BrowserService {
     if (actionId !== undefined) state.printRequestOpening = routing;
   }
 
-  /** A navigation or detach while a print call is handled makes it stale. */
   private trackPrintCall(
     state: LiveBrowserSession,
     frame: { sessionId: string; frameId: string },
@@ -9413,12 +9231,10 @@ export class BrowserService {
     call: PrintCall,
     actionId: string | undefined,
   ): Promise<void> {
-    // Blink's own print, replayed, applies Blink's rules itself.
     if (actionId === undefined) {
       await this.openNativePrint(state, call);
       return;
     }
-    // A held request never reaches Blink, so main applies its sandbox rule.
     const blocked = await printBlockedBySandbox(
       {
         getFrame: (frameId) => state.pageModel.registry.getFrame(frameId),
@@ -9482,14 +9298,6 @@ export class BrowserService {
     });
   }
 
-  /**
-   * The native print dialog for a call outside an agent's action: Blink's own
-   * `print()` in an isolated world of the calling frame, so its sandbox,
-   * throttling, and frame rules apply as they did before interception. The
-   * call is dropped if its document went, or a request opened, while the
-   * world was created. The evaluation returns once the dialog closes, so
-   * nothing waits on it.
-   */
   private async openNativePrint(
     state: LiveBrowserSession,
     call: PrintCall,
@@ -9511,8 +9319,6 @@ export class BrowserService {
       return;
     void send(
       'Runtime.evaluate',
-      // No userGesture: a forged activation would let any page loop the
-      // dialog past Blink's throttling, or use activation-gated APIs.
       { expression: NATIVE_PRINT_EXPRESSION, contextId },
       session,
     ).catch(() => undefined);
@@ -9531,7 +9337,6 @@ export class BrowserService {
     });
   }
 
-  /** A pending print request ends when its frame or the page navigates. */
   private expirePrintRequestFor(
     state: LiveBrowserSession,
     method: string,
@@ -9542,24 +9347,17 @@ export class BrowserService {
       method === 'Page.frameDetached'
         ? params.frameId === frameId
         : !!frame && (frame.id === frameId || frame.parentId === undefined);
-    // Calls still being read belong to the document that just went.
     for (const call of Array.from(state.printCalls ?? []))
       if (ends(call.frameId)) call.stale = true;
     const request = state.pendingPrintRequest;
     if (request && ends(request.frameId)) this.endPrintRequest(state);
   }
 
-  /** The browser's pending print request, if one waits for an answer. */
   getPrintRequest(browserId: string): BrowserPrintRequest | null {
     const request = this.requireSession(browserId).pendingPrintRequest;
     return request ? printRequestDto(request) : null;
   }
 
-  /**
-   * Answers the pending print request: `save_pdf` (an agent's accept, or the
-   * banner) saves the page as a PDF task file, `print` (the banner only)
-   * opens the native print dialog, and `dismiss` ends it.
-   */
   async answerPrintRequest(
     request: BrowserAnswerPrintRequestRequest,
   ): Promise<BrowserAnswerPrintRequestResult> {
@@ -9583,12 +9381,6 @@ export class BrowserService {
     return this.savePdf({ browserId: request.browserId });
   }
 
-  /**
-   * An HTTP authentication challenge: held for the user, who answers it from
-   * the pane notice and the app's credentials dialog. Agents can read or
-   * cancel it, never answer it. A same-realm repeat joins the pending one;
-   * anything else waiting at the same time is cancelled.
-   */
   private handleLogin(
     state: LiveBrowserSession,
     url: string,
@@ -9604,9 +9396,7 @@ export class BrowserService {
       origin = authInfo.isProxy
         ? `${authInfo.host}:${String(authInfo.port)}`
         : new URL(url).origin;
-    } catch {
-      // The host alone names it.
-    }
+    } catch {}
     const pending = state.pendingAuthRequest;
     if (pending) {
       if (
@@ -9645,7 +9435,6 @@ export class BrowserService {
     });
   }
 
-  /** Ends a pending sign-in, cancelling it unless it was just answered. */
   private endAuthRequest(state: LiveBrowserSession, requestId?: string): void {
     const request = state.pendingAuthRequest;
     if (!request || (requestId !== undefined && request.id !== requestId))
@@ -9660,7 +9449,6 @@ export class BrowserService {
     });
   }
 
-  /** Why the page shows nothing while an HTTP sign-in waits for the user. */
   private signInNotice(state: LiveBrowserSession): string {
     const pending = state.pendingAuthRequest;
     return pending
@@ -9668,17 +9456,11 @@ export class BrowserService {
       : '';
   }
 
-  /** The browser's pending sign-in, if one waits for the user. */
   getAuthRequest(browserId: string): BrowserAuthRequest | null {
     const request = this.requireSession(browserId).pendingAuthRequest;
     return request ? authRequestDto(request) : null;
   }
 
-  /**
-   * Answers a pending sign-in: the user's credentials from the app's dialog,
-   * passed to Chromium and never kept, or a cancel (the user, an agent, or
-   * the timer).
-   */
   answerAuthRequest(request: BrowserAnswerAuthRequestRequest): {
     ok: boolean;
   } {
@@ -9702,10 +9484,31 @@ export class BrowserService {
     return { ok: true };
   }
 
-  /**
-   * A `window.open` during an agent's action, for its `effects.popup`.
-   * Returns the record so a failed external open can mark it blocked.
-   */
+  holdExternalOpens(browserId: string, mayMovePerson: () => boolean): void {
+    const state = this.sessions.get(browserId);
+    if (state) state.externalOpensMayMovePerson = mayMovePerson;
+  }
+
+  releaseExternalOpens(browserId: string): void {
+    const state = this.sessions.get(browserId);
+    if (state) state.externalOpensMayMovePerson = undefined;
+  }
+
+  private externalOpenHeld(state: LiveBrowserSession, url: string): boolean {
+    const mayMovePerson = state.externalOpensMayMovePerson;
+    if (!mayMovePerson) return false;
+    if (mayMovePerson()) {
+      state.externalOpensMayMovePerson = undefined;
+      return false;
+    }
+    this.noteActionPopup(state, url, 'blocked');
+    this.captureConsole(state, {
+      level: 'warning',
+      text: EXTERNAL_OPEN_HELD_TEXT,
+    });
+    return true;
+  }
+
   private noteActionPopup(
     state: LiveBrowserSession,
     url: string,
@@ -9716,8 +9519,6 @@ export class BrowserService {
     const popups = state.actionPopups ?? [];
     state.actionPopups = popups;
     const popup = {
-      // Origin and path only, as navigation effects report a URL; for
-      // another scheme, such as mailto:, the scheme alone.
       url:
         sanitizeNavigationUrl(url) ??
         /^[a-z][a-z\d+.-]*:/i.exec(url)?.[0].toLowerCase() ??
@@ -9729,10 +9530,6 @@ export class BrowserService {
     return popup;
   }
 
-  /**
-   * A paired computer's page can't open a link this way (CAN-8762); `reason`
-   * says why, in the tab's console.
-   */
   private refusePreviewOpen(
     state: LiveBrowserSession,
     url: string,
@@ -9742,7 +9539,6 @@ export class BrowserService {
     this.captureConsole(state, { level: 'warning', text: reason });
   }
 
-  /** The agent action in flight on a tab, if any. */
   private actionAttribution(state: LiveBrowserSession): string | undefined {
     return this.taskFiles.attributionFor({
       browserId: state.snapshot.id,
@@ -9751,13 +9547,8 @@ export class BrowserService {
     });
   }
 
-  /**
-   * A tab that opened a popup it does not hold as a window: a new tab (in
-   * the background for an agent), or in place in the sign-in pane.
-   */
   private requestPopupTab(state: LiveBrowserSession, url: string): void {
     const { projectId, worktreeId } = state.snapshot;
-    // A sign-in view has no tabs, so its popups continue in it.
     if (isMcpOAuthBrowserScope(projectId, worktreeId)) {
       this.noteActionPopup(state, url, 'opened_in_tab');
       void this.navigate({
@@ -9769,12 +9560,13 @@ export class BrowserService {
     const newBrowserId = randomUUID();
     const popup = this.noteActionPopup(state, url, 'opened_in_tab');
     if (popup) popup.browserId = newBrowserId;
-    const selection = state.snapshot.profile?.selection;
+    const opener = state.snapshot.profile?.selection;
+    const held = state.externalOpensMayMovePerson;
     this.popupTabs.set(newBrowserId, {
-      ...(selection ? { selection } : {}),
+      ...(opener ? { opener } : {}),
       agent: popup !== undefined,
+      ...(held ? { externalOpensMayMovePerson: held } : {}),
     });
-    // The new tab is a separate session, so the page keeps no opener.
     this.emitForSession(state, {
       type: 'new-tab-requested',
       browserId: state.snapshot.id,
@@ -9785,22 +9577,15 @@ export class BrowserService {
     });
   }
 
-  /**
-   * Whether a tab's `window.open` gets a native popup window linked to the
-   * page (CAN-6497): a scripted popup the person caused, from a tab they
-   * can see, below the cap. Everything else keeps the tab path.
-   */
   private opensPopupWindow(
     state: LiveBrowserSession,
     details: HandlerDetails,
   ): boolean {
-    // Shift+click is a `new-window` with no features.
     if (details.disposition !== 'new-window' || !details.features) return false;
     const url = details.url || 'about:blank';
     if (isFileBrowserUrl(url) || !this.isUrlAllowedInApp(url)) return false;
     if (isRemotePreviewBrowserScope(state.snapshot.projectId)) return false;
     if (this.actionAttribution(state) !== undefined) return false;
-    // A hidden tab's popup cannot come from the person.
     if (!state.visible || !state.hostWindow || state.hostWindow.isDestroyed())
       return false;
     if (!this.popupWindows.hasRoomFor(state.snapshot.id)) {
@@ -9813,7 +9598,6 @@ export class BrowserService {
     return true;
   }
 
-  /** The opener tab of a popup window's guest. */
   private popupOpenerState(
     webContentsId: number,
   ): LiveBrowserSession | undefined {
@@ -9821,7 +9605,6 @@ export class BrowserService {
     return browserId === undefined ? undefined : this.sessions.get(browserId);
   }
 
-  /** A denied permission request during an agent's action. */
   private notePermissionDenied(
     contents: WebContents,
     permission: string,
@@ -9842,7 +9625,6 @@ export class BrowserService {
     denied.splice(0, Math.max(0, denied.length - ACTION_EFFECT_RECORD_LIMIT));
   }
 
-  /** The user answers a pending chooser from its banner. */
   async answerFileChooser(
     request: BrowserAnswerFileChooserRequest,
   ): Promise<{ ok: boolean }> {
@@ -9874,18 +9656,12 @@ export class BrowserService {
     );
     if (paths.length === 0 || state.pendingFileChooser !== chooser)
       return { ok: false };
-    // Ended first, so an agent's attach checked meanwhile attaches nothing.
     this.endFileChooser(state, chooser.id);
     return {
       ok: await this.attachPickedFiles(state, chooser, paths, chooser.openedAt),
     };
   }
 
-  /**
-   * Drops files at a point, as a user dragging them there would: dragenter,
-   * dragover, then drop (spike S6). A drag left open by a failure is
-   * cancelled, so the page is not left mid-drag.
-   */
   private async dispatchFileDrop(
     state: LiveBrowserSession,
     context: ActionLaneContext,
@@ -9927,24 +9703,80 @@ export class BrowserService {
     }
   }
 
-  /**
-   * Waits for staging, asks the chat, then attaches; resolves with the
-   * upload's end, or with why it is unknown when the attach outlasted its time.
-   */
+  private async refindFileInput(
+    state: LiveBrowserSession,
+    context: ActionLaneContext,
+    send: HostSend,
+    request: Extract<ActionTargetRequest, { kind: 'locator' }>,
+    approved: ResolvedFileInput,
+    fileCount: number,
+  ): Promise<
+    | { backendNodeId: number }
+    | {
+        failure: {
+          code: 'upload_failed';
+          message: string;
+        };
+      }
+  > {
+    const gone = {
+      failure: { code: 'upload_failed' as const, message: FILE_INPUT_LEFT },
+    };
+    const host = state.pageModel;
+    context.registerCleanup(host.beginActivity());
+    await this.ensurePageModelReady(state);
+    const target = await holdActionTarget({
+      host,
+      request,
+      lane: context,
+      isDispatched: () => false,
+      watchDialogs: (listener) => {
+        state.pendingDialogWaiters.add(listener);
+        if (state.pendingDialog) listener(state.pendingDialog);
+        return (): void => {
+          state.pendingDialogWaiters.delete(listener);
+        };
+      },
+    }).catch((): undefined => undefined);
+    if (!target) return gone;
+    if (
+      target.identity.sessionId !== approved.sessionId ||
+      target.identity.frameId !== approved.frameId
+    )
+      return {
+        failure: {
+          code: 'upload_failed',
+          message:
+            'The file input is now in another frame than the one approved, so nothing was attached. Try the upload again.',
+        },
+      };
+    const found = await describeFileInput(send, target).catch(
+      (): undefined => undefined,
+    );
+    if (!found) return gone;
+    if (fileCount > 1 && !found.multiple)
+      return {
+        failure: {
+          code: 'upload_failed',
+          message:
+            'The file input the page shows now takes one file, so nothing was attached.',
+        },
+      };
+    return { backendNodeId: found.backendNodeId };
+  }
+
   private async finishUpload(
     state: LiveBrowserSession,
     scope: BrowserTaskFilesScope,
     uploadId: string,
     input: ResolvedFileInput,
     chat: NonNullable<BrowserAutomationRequest['approvalChat']>,
-    /** Per file, the path asked for when a link made it differ. */
-    requestedPaths: Array<string | undefined>,
-    /** `drop_files`: the target, found again to drop the files on it. */
+    sources: readonly UploadSource[],
     dropTarget?: ActionTargetRequest,
+    refind?: Extract<ActionTargetRequest, { kind: 'locator' }>,
   ): Promise<{
     upload?: BrowserUploadTransfer;
     unknown?: ActionLaneUnknownReason;
-    /** The chooser the input came from ended before the files were attached. */
     chooserEnded?: true;
   }> {
     const staged = await this.taskFiles.waitForTransfer(scope, uploadId, {
@@ -9959,13 +9791,25 @@ export class BrowserService {
       staged.files.map((file) => file.name),
       dropTarget !== undefined,
     );
-    const files = staged.files.map((file) => ({
-      displayPath: file.displayPath,
-      sizeBytes: file.sizeBytes,
+    const shown = await uploadsInRequest(chat, staged.files, sources).catch(
+      (error: unknown) => {
+        if (error instanceof DaemonTurnRequestUnhiddenError) return error;
+        throw error;
+      },
+    );
+    if (shown instanceof Error)
+      return {
+        upload: await this.taskFiles.endUpload(scope, uploadId, {
+          status: 'denied',
+          error: { code: 'approval_denied', message: shown.message },
+        }),
+      };
+    const files = shown.map(({ displayPath, sizeBytes }) => ({
+      displayPath,
+      sizeBytes,
     }));
-    // Deny rules also match the link a file was asked for by.
     const checked = staged.files.map((file, index) => {
-      const requestedPath = requestedPaths[index];
+      const requestedPath = sources[index]?.requestedPath;
       return {
         displayPath: file.displayPath,
         ...(requestedPath ? { requestedPath } : {}),
@@ -9979,30 +9823,72 @@ export class BrowserService {
         return input.frameOrigin;
       }
     })();
-    const outcome = await requestChatApproval(
-      chat.projectId,
-      chat.worktreeId,
-      chat.chatId,
-      {
-        kind: 'browser-upload',
-        origin: input.frameOrigin,
-        topOrigin: input.topOrigin,
-        files: checked,
-      },
-      {
-        title:
-          files.length === 1
-            ? `Upload ${staged.files[0]?.name ?? 'a file'} to ${host}?`
-            : `Upload ${files.length} files to ${host}?`,
-        details: {
-          kind: 'browser-upload',
-          origin: input.frameOrigin,
-          topOrigin: input.topOrigin,
-          files,
+    const uploadCheck: BotUploadCheck = {
+      kind: 'browser-upload',
+      origin: input.frameOrigin,
+      topOrigin: input.topOrigin,
+      files: checked,
+    };
+    const uploadEnded = new AbortController();
+    const stopWatching = new AbortController();
+    const endWait = (): void => {
+      if (!stopWatching.signal.aborted) uploadEnded.abort();
+    };
+    void this.taskFiles
+      .waitForTransfer(scope, uploadId, { signal: stopWatching.signal })
+      .then(endWait, endWait);
+    const botOutcome = await (
+      this.options.approveBotUpload ?? approveBotUpload
+    )({
+      chat,
+      actionKey:
+        dropTarget === undefined
+          ? 'browser.upload_files'
+          : 'browser.drop_files',
+      uploadId,
+      check: uploadCheck,
+      files: shown.map((file, index) => {
+        const sha256 = staged.files[index]?.sha256;
+        return sha256 === undefined ? file : { ...file, sha256 };
+      }),
+      signal: uploadEnded.signal,
+    })
+      .catch((): BotUploadApprovalOutcome => ({
+        decision: 'deny',
+        message: BOT_UPLOAD_UNAVAILABLE_MESSAGE,
+      }))
+      .finally(() => stopWatching.abort());
+    if (botOutcome !== null && botOutcome.decision !== 'allow')
+      return {
+        upload: await this.taskFiles.endUpload(scope, uploadId, {
+          status: 'denied',
+          error: { code: 'approval_denied', message: botOutcome.message },
+        }),
+      };
+    const outcome =
+      botOutcome ??
+      (await requestChatApproval(
+        chat.projectId,
+        chat.worktreeId,
+        chat.chatId,
+        uploadCheck,
+        {
+          title:
+            files.length === 1
+              ? `Upload ${shown[0]?.name ?? 'a file'} to ${host}?`
+              : `Upload ${files.length} files to ${host}?`,
+          details: {
+            kind: 'browser-upload',
+            origin: input.frameOrigin,
+            topOrigin: input.topOrigin,
+            files,
+          },
+          suggestedTarget: {
+            kind: 'browser-upload',
+            origin: input.frameOrigin,
+          },
         },
-        suggestedTarget: { kind: 'browser-upload', origin: input.frameOrigin },
-      },
-    );
+      ));
     if (outcome.decision !== 'allow')
       return {
         upload: await this.taskFiles.endUpload(scope, uploadId, {
@@ -10013,7 +9899,6 @@ export class BrowserService {
           },
         }),
       };
-    // A cancel while the prompt was open wins; so does a closed browser.
     if (!this.taskFiles.beginAttach(scope, uploadId)) {
       const current = this.taskFiles.get(scope, uploadId);
       return { upload: current?.kind === 'upload' ? current : undefined };
@@ -10039,7 +9924,6 @@ export class BrowserService {
         }
       | undefined;
     let sent: Promise<unknown> | undefined;
-    /** When the files were sent to the page, for the recorded step's place. */
     let sentAt = Date.now();
     let chooserEnded = false;
     const attached = await this.actionLaneFor(state).run(
@@ -10055,23 +9939,31 @@ export class BrowserService {
             ? debug.sendCommand(method, params, sessionId)
             : debug.sendCommand(method, params);
         };
-        const now = await frameOrigins(send, input.sessionId, input.frameId);
-        if (!now || now.frameOrigin !== input.frameOrigin) {
-          reason = {
-            code: 'origin_changed',
-            message:
-              'The page that asked for the files now shows another site, so nothing was attached.',
-          };
-          return false;
-        }
-        if (now.loaderId !== input.loaderId) {
-          reason = {
-            code: 'upload_failed',
-            message:
-              'The page changed before the files were attached, so nothing was attached.',
-          };
-          return false;
-        }
+        const approvedDocument = async (): Promise<boolean> => {
+          const now = await frameOrigins(send, input.sessionId, input.frameId);
+          if (
+            !now ||
+            now.frameOrigin !== input.frameOrigin ||
+            now.topOrigin !== input.topOrigin
+          ) {
+            reason = {
+              code: 'origin_changed',
+              message:
+                'The page that asked for the files now shows another site, so nothing was attached.',
+            };
+            return false;
+          }
+          if (now.loaderId !== input.loaderId) {
+            reason = {
+              code: 'upload_failed',
+              message:
+                'The page changed before the files were attached, so nothing was attached. Try the upload again.',
+            };
+            return false;
+          }
+          return true;
+        };
+        if (!(await approvedDocument())) return false;
         const paths = this.taskFiles.stagedUploadPaths(scope, uploadId);
         if (
           !paths ||
@@ -10084,8 +9976,6 @@ export class BrowserService {
           };
           return false;
         }
-        // A drop goes to the target's point now, so the target is found
-        // again; it must be the node that was approved.
         let dropPoint: { x: number; y: number } | undefined;
         if (dropTarget) {
           const host = state.pageModel;
@@ -10128,8 +10018,6 @@ export class BrowserService {
             frameMapping: () => host.documentMapping(target),
             outerHitTest: (point) => host.outerHitTest(target, point),
           });
-          // A drop goes to whichever frame is at the point: one embedded in
-          // the target would get files approved for the target's site.
           const lands =
             actionable.status === 'ready' && actionable.point
               ? await dropLandsInFrame(
@@ -10164,10 +10052,8 @@ export class BrowserService {
           input.sessionId,
           input.backendNodeId,
         ));
-        // A chooser whose input left the page has ended.
         if (left && input.chooserId)
           this.endFileChooser(state, input.chooserId);
-        // The user may have answered or dismissed the chooser meanwhile.
         if (this.chooserEnded(state, input)) {
           chooserEnded = true;
           reason = {
@@ -10177,10 +10063,33 @@ export class BrowserService {
           };
           return false;
         }
-        if (left) {
+        let backendNodeId = input.backendNodeId;
+        if (left && refind && !input.chooserId) {
+          const again = await this.refindFileInput(
+            state,
+            context,
+            send,
+            refind,
+            input,
+            paths.length,
+          );
+          if ('failure' in again) {
+            reason = again.failure;
+            return false;
+          }
+          if (!(await approvedDocument())) return false;
+          backendNodeId = again.backendNodeId;
+        } else if (left) {
           reason = {
             code: 'upload_failed',
             message: dropTarget ? DROP_TARGET_LEFT : FILE_INPUT_LEFT,
+          };
+          return false;
+        }
+        if (await isWorkflowUploadStopping(chat)) {
+          reason = {
+            code: 'upload_failed',
+            message: BOT_UPLOAD_STOPPED_MESSAGE,
           };
           return false;
         }
@@ -10202,7 +10111,7 @@ export class BrowserService {
         }
         sent = send(
           'DOM.setFileInputFiles',
-          { files: paths, backendNodeId: input.backendNodeId },
+          { files: paths, backendNodeId },
           input.sessionId,
         );
         await context.trackCommand(sent);
@@ -10212,8 +10121,6 @@ export class BrowserService {
     );
     if (attached.status === 'executed' && attached.value) {
       this.endChooserFor(state, input);
-      // Recorded as the files land, before the record is saved, so a step
-      // the user takes meanwhile comes after it.
       this.recordUploadStep(state, attachedStep, sentAt, input.chooserOpenedAt);
       return {
         upload: await this.taskFiles.endUpload(scope, uploadId, {
@@ -10222,8 +10129,6 @@ export class BrowserService {
       };
     }
     if (attached.status === 'outcome_unknown') {
-      // The browser may still attach and read the copies, so the upload
-      // keeps them and ends when its command does; a closed browser ends it.
       void (sent ?? Promise.reject(new Error('Nothing was sent.')))
         .then(
           () => {
@@ -10280,7 +10185,6 @@ export class BrowserService {
       this.waitForControllers.set(state, controllers);
     }
     controllers.add(controller);
-    // D11: a wait is agent activity; tracking is not released during it.
     const endActivity = state.pageModel.beginActivity();
     const currentRuntime = (): boolean =>
       this.waitForControllers.get(state)?.has(controller) === true &&
@@ -10375,11 +10279,7 @@ export class BrowserService {
             };
           const documentRevision = state.actionDocumentRevision ?? 0;
           try {
-            // Every non-URL probe reads the top document, even load-state
-            // waits that build no model. Page.enable can miss its commit.
             await this.ensurePageModelReady(state);
-            // The page model's probe, in every frame or the `frame` scope;
-            // bounded like the preload command it replaced.
             const value = await documentCommand(
               state,
               'wait-for-probe',
@@ -10503,7 +10403,8 @@ export class BrowserService {
         (sessionState) =>
           sessionState.snapshot.projectId === projectId &&
           sessionState.snapshot.worktreeId === worktreeId &&
-          !orderedIds.has(sessionState.snapshot.id),
+          !orderedIds.has(sessionState.snapshot.id) &&
+          !this.workflowTabs.has(sessionState.snapshot.id),
       )
       .map((sessionState) => ({ ...sessionState.snapshot }));
     return [...ordered, ...untrackedLive];
@@ -10524,7 +10425,8 @@ export class BrowserService {
       Array.from(this.sessions.values()).find(
         (sessionState) =>
           sessionState.snapshot.projectId === projectId &&
-          sessionState.snapshot.worktreeId === worktreeId,
+          sessionState.snapshot.worktreeId === worktreeId &&
+          !this.workflowTabs.has(sessionState.snapshot.id),
       )?.snapshot.id ??
       null;
     if (fallback !== state.activeBrowserId) {
@@ -10536,7 +10438,8 @@ export class BrowserService {
           Array.from(this.sessions.values()).find(
             (sessionState) =>
               sessionState.snapshot.projectId === projectId &&
-              sessionState.snapshot.worktreeId === worktreeId,
+              sessionState.snapshot.worktreeId === worktreeId &&
+              !this.workflowTabs.has(sessionState.snapshot.id),
           )?.snapshot.id ??
           null;
         if (nextState.activeBrowserId === nextFallback) return false;
@@ -10557,11 +10460,6 @@ export class BrowserService {
     await openExternalGuarded(url);
   }
 
-  /**
-   * Open a tab's current local file page in the default web browser. Only
-   * the tab's current page URL is accepted, so this path cannot reach a file
-   * the tab has not navigated to.
-   */
   async openFilePageExternally(
     browserId: string,
     rawUrl: string,
@@ -10605,10 +10503,6 @@ export class BrowserService {
     );
   }
 
-  /**
-   * Opens `url` in a paired computer's preview tab (CAN-8744) and tells its
-   * window, whose preview dock shows the tab.
-   */
   async openRemotePreviewTab(
     deviceId: string,
     url: string,
@@ -10625,7 +10519,6 @@ export class BrowserService {
     return snapshot;
   }
 
-  /** Closes a paired computer's preview tabs and tells its window why. */
   async closeRemotePreview(deviceId: string): Promise<void> {
     this.certificatePrompts.endAll(deviceId);
     this.emit(
@@ -10635,10 +10528,6 @@ export class BrowserService {
     await this.destroyWorktree(REMOTE_PREVIEW_BROWSER_PROJECT_ID, deviceId);
   }
 
-  /**
-   * The person's answer to a certificate prompt, from `senderDeviceId`'s
-   * main window (CAN-8745); only the prompt that window shows.
-   */
   async answerRemotePreviewCertificate(
     request: BrowserAnswerCertificateRequestRequest,
     senderDeviceId: string,
@@ -10648,29 +10537,19 @@ export class BrowserService {
     };
   }
 
-  /**
-   * After a grant (CAN-8745), closes `deviceId`'s preview tabs and makes
-   * only the prompting one again, in the new partition, at `url`: the page
-   * whose certificate the person trusted. The others stay closed. A tab's
-   * last address can be a page the request rules refused, and reopening it
-   * as a fresh, browser-started load would send it anyway.
-   */
   private async reopenRemotePreviewTab(
     deviceId: string,
     url: string,
   ): Promise<void> {
     await this.destroyWorktree(REMOTE_PREVIEW_BROWSER_PROJECT_ID, deviceId);
-    // Checked again here: only the paired computer's own page reopens.
     if (allowPreviewMainFrame(url))
       await this.openRemotePreviewTab(deviceId, url);
   }
 
-  /** Ends `deviceId`'s certificate prompts, as when its session ended. */
   endRemotePreviewCertificatePrompts(deviceId: string): void {
     this.certificatePrompts.endAll(deviceId);
   }
 
-  /** Whether `browserId` is a live preview tab of `deviceId`. */
   isRemotePreviewTab(browserId: string, deviceId: string): boolean {
     const snapshot = this.sessions.get(browserId)?.snapshot;
     return (
@@ -10685,8 +10564,6 @@ export class BrowserService {
     worktreeId: string,
     options?: { clearStorage?: boolean; deletingTarget?: boolean },
   ): Promise<void> {
-    // Credential retirement is coordinated with owner commit by the profile
-    // lifecycle service. This method only stops/removes logical browser tabs.
     const scope = { projectId, worktreeId };
     if (options?.deletingTarget) this.taskFiles.fence(scope);
     browserHandoffs.releaseWorktree(projectId, worktreeId);
@@ -10698,9 +10575,7 @@ export class BrowserService {
       for (const id of this.ensureWorktreeState(projectId, worktreeId)
         .browserOrder)
         browserIds.add(id);
-    } catch {
-      // Invalid persisted state must not prevent live view or storage cleanup.
-    }
+    } catch {}
     for (const state of Array.from(this.sessions.values())) {
       if (
         state.snapshot.projectId === projectId &&
@@ -10741,8 +10616,6 @@ export class BrowserService {
     }
     this.cancelSnapshotPersistence(key);
     if (!options?.deletingTarget) {
-      // Split stops browsers while keeping the worktree. Persist its empty list
-      // so old tabs cannot reappear; target deletion removes this file itself.
       try {
         await this.persistWorktreeState(
           this.createEmptyWorktreeState(projectId, worktreeId),
@@ -10762,14 +10635,9 @@ export class BrowserService {
   async disposeWorktreeViews(
     projectId: string,
     worktreeId: string,
-    /** Runs after in-flight opens settle, right before downloads are
-     * cancelled, and again before each view closes; a throw stops the
-     * remaining teardown. */
     beforeTeardown?: () => void,
   ): Promise<void> {
     const taskKey = worktreeKey(projectId, worktreeId);
-    // Admission precedes metadata/session acquisition. Retirement must also
-    // cancel opens that have not reached the binding-save queue yet.
     this.creationAdmissions.forEach((pending) => {
       pending.forEach((admission) => {
         if (admission.taskKey === taskKey) admission.cancelled = true;
@@ -10818,9 +10686,6 @@ export class BrowserService {
     beforeTeardown?.();
     this.downloads.cancelTask(projectId, worktreeId);
     for (const id of ids) {
-      // Each close awaits; recheck before the next one. A close that already
-      // started finishes, so no view is left half torn down; closing a view
-      // destroys no data, and the deletion rechecks before its data steps.
       beforeTeardown?.();
       await this.disposeLiveView(id);
     }
@@ -10893,7 +10758,6 @@ export class BrowserService {
     );
   }
 
-  /** Presentation metadata only; registration does not grant filesystem deletion authority. */
   registerArtifact(browserId: string, filePath: string): void {
     if (!this.findBrowserOwner(browserId)) {
       throw new Error(`Browser ${browserId} not found.`);
@@ -10968,8 +10832,6 @@ export class BrowserService {
         ? runtimeStateFromPersisted(projectId, worktreeId, response.state)
         : this.createEmptyWorktreeState(projectId, worktreeId);
     if (response.status === 'fallback' || response.status === 'rejected') {
-      // Keep the rejected file recoverable and block new bindings until a later
-      // explicit load observes a valid or missing file.
       this.rejectedWorktreeStates.set(key, response.error);
     } else {
       this.rejectedWorktreeStates.delete(key);
@@ -11071,6 +10933,7 @@ export class BrowserService {
   }
 
   private scheduleSnapshotPersistence(state: LiveBrowserSession): void {
+    if (this.workflowTabs.has(state.snapshot.id)) return;
     const key = worktreeKey(
       state.snapshot.projectId,
       state.snapshot.worktreeId,
@@ -11091,6 +10954,7 @@ export class BrowserService {
   }
 
   private rememberLiveSnapshot(state: LiveBrowserSession): void {
+    if (this.workflowTabs.has(state.snapshot.id)) return;
     const key = worktreeKey(
       state.snapshot.projectId,
       state.snapshot.worktreeId,
@@ -11108,7 +10972,8 @@ export class BrowserService {
       const snapshot = sessionState.snapshot;
       if (
         snapshot.projectId !== state.projectId ||
-        snapshot.worktreeId !== state.worktreeId
+        snapshot.worktreeId !== state.worktreeId ||
+        this.workflowTabs.has(snapshot.id)
       ) {
         continue;
       }
@@ -11123,6 +10988,7 @@ export class BrowserService {
     state: LiveBrowserSession,
     assertCurrent?: () => void,
   ): Promise<void> {
+    if (this.workflowTabs.has(state.snapshot.id)) return;
     await this.mutateWorktreeState(
       state.snapshot.projectId,
       state.snapshot.worktreeId,
@@ -11255,10 +11121,7 @@ export class BrowserService {
     this.certificatePrompts.end(browserId);
     const state = this.sessions.get(browserId);
     if (!state) return;
-    // First: a later early return or listener removal must not leave a
-    // popup holding the tab's session (CAN-6497).
     await this.popupWindows.closeFor(browserId);
-    // Its pages can no longer read the staged copies of its uploads.
     await this.taskFiles
       .releaseUploads(
         {
@@ -11271,7 +11134,6 @@ export class BrowserService {
     if (state.pendingFileChooser) {
       clearTimeout(state.pendingFileChooser.timer);
       state.pendingFileChooser = undefined;
-      // The renderer keeps the browser across a worktree switch; end its notice.
       this.emit(
         {
           type: 'file-chooser',
@@ -11310,6 +11172,8 @@ export class BrowserService {
         state.hostWindow,
       );
     }
+    clearTimeout(state.agentUseTimer);
+    state.agentUseTimer = undefined;
     const waits = this.waitForControllers.get(state);
     this.waitForControllers.delete(state);
     waits?.forEach((controller) =>
@@ -11369,19 +11233,13 @@ export class BrowserService {
     }
     try {
       this.showView(state, false);
-    } catch {
-      // The native view may already be gone during teardown.
-    }
+    } catch {}
     try {
       state.viewPlacement?.window.contentView.removeChildView(
         state.viewFrame.frame,
       );
-    } catch {
-      // The parent view may already be gone during teardown.
-    }
+    } catch {}
     state.viewPlacement = null;
-    // Electron clears WebContentsView.webContents after a successful native
-    // close. The profile-switch path deliberately waits for that close first.
     if (!webContents) {
       if (persistenceError)
         throw persistenceError instanceof Error
@@ -11393,18 +11251,14 @@ export class BrowserService {
       if (!webContents.isDestroyed()) {
         setWebContentsOwnerWindow(webContents, null);
       }
-    } catch {
-      // Owner cleanup is best-effort once the host or contents is gone.
-    }
+    } catch {}
     await new Promise<void>((resolve) => {
       setImmediate(() => {
         try {
           if (webContents.debugger.isAttached()) {
             webContents.debugger.detach();
           }
-        } catch {
-          // Debugger may already be detached as the contents closes.
-        }
+        } catch {}
         try {
           if (
             typeof webContents.isDevToolsOpened === 'function' &&
@@ -11412,17 +11266,13 @@ export class BrowserService {
           ) {
             webContents.closeDevTools();
           }
-        } catch {
-          // DevTools may already be closed.
-        }
+        } catch {}
         webContents.removeAllListeners();
         try {
           if (!webContents.isDestroyed()) {
             webContents.close({ waitForBeforeUnload: false });
           }
-        } catch {
-          // Close is best-effort after ownership has been released.
-        }
+        } catch {}
         resolve();
       });
     });
@@ -11443,7 +11293,6 @@ export class BrowserService {
     projectId: string,
     worktreeId: string,
   ): BrowserWindow | null {
-    // A preview tab belongs in its paired computer's window, or nowhere.
     if (isRemotePreviewBrowserScope(projectId))
       return this.optionalRemotePreviewPort()?.hostWindow(worktreeId) ?? null;
     return (
@@ -11473,11 +11322,6 @@ export class BrowserService {
     this.options.onViewAttached?.(win);
   }
 
-  /**
-   * Where `host`'s renderer shows (see
-   * `BrowserServiceOptions.resolveViewPlacement`): by default the host window
-   * itself, with nothing offset or hidden. Null without a live host.
-   */
   private resolveViewPlacement(
     host: BrowserWindow | null,
   ): BrowserViewPlacement | null {
@@ -11487,18 +11331,12 @@ export class BrowserService {
     return { window: host, origin: { x: 0, y: 0 }, visible: true };
   }
 
-  /**
-   * Moves the pages `host`'s renderer owns to where that renderer shows now:
-   * into the window holding it, offset to its place there, and hidden while
-   * it is. Call after the renderer moves, resizes in place or is covered.
-   */
   refreshViewPlacement(host: BrowserWindow): void {
     const placement = this.resolveViewPlacement(host);
     if (!placement) return;
     for (const state of this.sessions.values()) {
       if (state.hostWindow !== host) continue;
       const previous = state.viewPlacement;
-      // Not attached yet: the attach places it.
       if (!previous) continue;
       const moved = previous.window !== placement.window;
       if (
@@ -11515,7 +11353,6 @@ export class BrowserService {
         }
         placement.window.contentView.addChildView(state.viewFrame.frame);
       }
-      // Recorded once the frame is where it says.
       state.viewPlacement = placement;
       this.noteInputPresentation(state);
       if (moved) {
@@ -11523,7 +11360,6 @@ export class BrowserService {
         if (contents && !contents.isDestroyed()) {
           setWebContentsOwnerWindow(contents, placement.window);
         }
-        // Its resize predictions were for the other window.
         this.pageAreaFollowers.get(state)?.forget();
       }
       this.placePageArea(state, state.bounds);
@@ -11532,12 +11368,6 @@ export class BrowserService {
     }
   }
 
-  /**
-   * Own Electron's private JavaScript-dialog callback so the renderer can
-   * present one consistent app-owned surface for alert(), confirm(), prompt(),
-   * and beforeunload. Leaving the callback unresolved preserves the browser's
-   * synchronous modal semantics while the app UI responds asynchronously.
-   */
   private attachAppOwnedDialogController(state: LiveBrowserSession): void {
     const contents = state.view.webContents;
     attachElectronPrivateDialogEvents(
@@ -11584,8 +11414,6 @@ export class BrowserService {
       event.preventDefault();
       return;
     }
-    // The page vetoes a close that a failed switch already stopped waiting
-    // for: the veto stands, and no prompt offers to reload or leave it.
     if (this.isLateSwitchVeto(state)) return;
     if (state.pendingDialog && state.pendingDialog.type !== 'beforeunload') {
       return;
@@ -11604,7 +11432,6 @@ export class BrowserService {
       dialogId: dialog.id,
       action,
     };
-    // Counted only when it shows a switch's prompt.
     if (action.kind === 'profile-switch')
       state.switchVetoes = (state.switchVetoes ?? 0) + 1;
     this.publishPendingDialog(state, dialog);
@@ -11813,8 +11640,6 @@ export class BrowserService {
     if (recent) {
       recent.privateSeen = true;
       this.notifyActionSettle(state);
-      // Chromium has already accepted this answer. Release Electron's delayed
-      // callback with the identical answer, never a second/default dismissal.
       if (recent.answer) {
         try {
           this.answerPrivateDialog(
@@ -11840,8 +11665,6 @@ export class BrowserService {
       (state.appDialog?.dialogId === existing.id ||
         state.pendingDialogClose?.dialogId === existing.id)
     ) {
-      // This is the private notification for the already claimed native
-      // dialog. Calling its callback would race the selected answer transport.
       this.correlateDialogSource(state, existing, 'private');
       return;
     }
@@ -12005,8 +11828,6 @@ export class BrowserService {
   }
 
   private registerBrowserResource(state: LiveBrowserSession): void {
-    // A paired computer's preview stays off the resource monitor, whose
-    // snapshots reach this computer's own controllers (CAN-8762).
     if (isRemotePreviewBrowserScope(state.snapshot.projectId)) return;
     state.resourceHandle = getResourceMonitorService().registerProcess({
       id: `browser:${state.snapshot.id}`,
@@ -12029,12 +11850,6 @@ export class BrowserService {
 
   private attachWebContentsListeners(state: LiveBrowserSession): void {
     const contents = state.view.webContents;
-    // Browser-owned hotkeys must work while the native page owns keyboard
-    // focus (ECW-7984): the renderer's global shortcut handler never sees
-    // keydowns routed to this webContents, so the chords are intercepted
-    // here. `event.preventDefault()` consumes a handled chord exactly once —
-    // it never reaches page JavaScript, and it cannot also fire in the main
-    // renderer window (focus is here, not there).
     contents.on('before-input-event', (event, input) => {
       const action = resolveBrowserShortcutAction(input, process.platform);
       if (action === null) {
@@ -12067,7 +11882,6 @@ export class BrowserService {
     contents.on('did-stop-loading', () => {
       state.heldLoadUrl = undefined;
       state.mainFrameNavigation.stopped();
-      // Nothing finishes or fails a load whose response was saved as a download.
       if (state.load?.savedAsDownload && state.snapshot.status === 'loading') {
         this.restoreLoadOrigin(state);
         return;
@@ -12078,7 +11892,6 @@ export class BrowserService {
       state.mainFrameNavigation.domContentLoaded();
     });
     contents.on('did-finish-load', () => {
-      // Set during the event, before loadURL's settle handlers run.
       state.finishedLoadSequence = state.navigationSequence;
       this.refreshNavigationState(state, { status: 'ready', loading: false });
       void this.observeCommittedFrameTree(state);
@@ -12089,11 +11902,6 @@ export class BrowserService {
       'did-fail-load',
       (_event, errorCode, description, url, isMainFrame) => {
         if (!isMainFrame) return;
-        // ERR_ABORTED (-3) is not a real load failure: it fires when a newer
-        // navigation (or an explicit stop) supersedes the current one. Surfacing
-        // it as "failed" would flash an error page while the superseding load is
-        // still resolving, so ignore it. A read waiting on the navigation
-        // waits for the newer one, or for the stop's `did-stop-loading`.
         if (errorCode === ERR_ABORTED_CODE) return;
         state.mainFrameNavigation.stopped();
         state.navigationChainAllowsFileTargets = isFileBrowserUrl(
@@ -12124,6 +11932,12 @@ export class BrowserService {
       this.emitSnapshot(state);
     });
     contents.on('did-navigate', (_event, url) => {
+      if (state.drawsHidden) contents.setBackgroundThrottling(false);
+      if (url !== 'about:blank') {
+        this.refuseWorkflowNavigation(state, url, 'navigation');
+        const workflowTab = this.workflowTabs.get(state.snapshot.id);
+        if (workflowTab) workflowTab.pagesOpened += 1;
+      }
       state.mainFrameNavigation.committed();
       state.actionDocumentRevision = (state.actionDocumentRevision ?? 0) + 1;
       cancelDocumentCommands(
@@ -12139,14 +11953,11 @@ export class BrowserService {
     });
     contents.on('did-start-navigation', (details) => {
       if (!details.isMainFrame || details.isSameDocument) return;
-      // A page-started load (link, form, history) is not the held first load.
       if (
         state.heldLoadUrl !== undefined &&
         !sameBrowserUrl(details.url, state.heldLoadUrl)
       )
         state.heldLoadUrl = undefined;
-      // A sign-in belongs to the load that hit it; the next page's own
-      // challenge must reach the user. So does a certificate prompt.
       this.endAuthRequest(state);
       this.certificatePrompts.end(state.snapshot.id);
       state.mainFrameNavigation.started();
@@ -12162,17 +11973,26 @@ export class BrowserService {
       this.guardInAppNavigation(state, event, url);
     });
     contents.on('will-redirect', (event, url) => {
+      const frameGuard = event.isMainFrame
+        ? undefined
+        : this.workflowTabs.get(state.snapshot.id)?.guard;
+      if (frameGuard) {
+        if (!frameGuard.allowsFrame(url)) event.preventDefault();
+        return;
+      }
       this.guardInAppNavigation(state, event, url);
     });
     contents.on('will-prevent-unload', (event) => {
       this.handleWillPreventUnload(state, event);
     });
     contents.setWindowOpenHandler((details) => {
+      if (this.refuseWorkflowNavigation(state, details.url, 'popup')) {
+        this.noteActionPopup(state, details.url, 'blocked');
+        return { action: 'deny' };
+      }
       if (this.opensPopupWindow(state, details)) {
         return this.popupWindows.windowOpenResponse(state.snapshot.id);
       }
-      // A preview tab opens no popup, new tab or window (CAN-8762): main
-      // would replay it without the page's initiator or request body.
       if (isRemotePreviewBrowserScope(state.snapshot.projectId)) {
         this.refusePreviewOpen(state, details.url, PREVIEW_OPENS_NO_POPUPS);
         return { action: 'deny' };
@@ -12189,7 +12009,7 @@ export class BrowserService {
           level: 'warning',
           text: 'A web page cannot navigate directly to a local file.',
         });
-      } else if (!targetIsFile) {
+      } else if (!this.externalOpenHeld(state, details.url)) {
         const popup = this.noteActionPopup(
           state,
           details.url,
@@ -12198,7 +12018,6 @@ export class BrowserService {
             : 'blocked',
         );
         void this.openExternal(details.url).catch((error) => {
-          // shortcut: a failure after the action's receipt is not corrected there.
           if (popup) popup.handled = 'blocked';
           this.captureConsole(state, {
             level: 'warning',
@@ -12208,8 +12027,6 @@ export class BrowserService {
       }
       return { action: 'deny' };
     });
-    // A paired computer's untrusted certificate may prompt its window; the
-    // listener never answers the error itself (CAN-8745).
     if (isRemotePreviewBrowserScope(state.snapshot.projectId))
       contents.on(
         'certificate-error',
@@ -12218,10 +12035,8 @@ export class BrowserService {
           deviceId: state.snapshot.worktreeId,
         }),
       );
-    // HTTP auth waits for the user's own credentials; see handleLogin.
     contents.on('login', (event, details, authInfo, callback) => {
       event.preventDefault();
-      // A preview tab's proxy is answered from main, never by the person.
       if (
         isRemotePreviewBrowserScope(state.snapshot.projectId) &&
         this.optionalRemotePreviewPort()?.answerProxyLogin(
@@ -12290,8 +12105,6 @@ export class BrowserService {
       return Promise.resolve();
     const sequence = state.navigationSequence;
     const operation = (async (): Promise<void> => {
-      // Page.enable can still be pending when a new renderer first navigates.
-      // Reading the committed tree fills that gap without running page code.
       const value = await this.sendDebuggerCommandResultWithBoundedWait(
         state,
         'Page.getFrameTree',
@@ -12366,23 +12179,14 @@ export class BrowserService {
       debug.on('message', (_event, method, params, sessionId) => {
         this.handleDebuggerMessage(state, method, params, sessionId);
       });
-      // Queued, never awaited: a view that has not navigated yet has no
-      // renderer, so Chromium holds renderer-bound commands until the first
-      // navigation starts one. Waiting here delayed every new tab by the full
-      // command timeout without the commands ever answering in time. Closing
-      // a tab before it navigates rejects them; that session no longer
-      // captures console entries, so the report is dropped.
+      this.applyDefaultPageSize(state);
       void this.installAppOwnedPromptBridge(state).catch(reportFailure);
       void Promise.allSettled([
         this.enableFrameObservations(state),
         debug.sendCommand('Runtime.enable'),
-        // Only a session's first DOM.enable decides whether DOM.getDocument
-        // reports whitespace-only text, which textContent-derived names need.
-        // Nothing sends a DOM command to the root session before this one.
         debug.sendCommand('DOM.enable', { includeWhitespace: 'all' }),
         debug.sendCommand('Network.enable'),
         debug.sendCommand('Log.enable'),
-        // CDP does not expose Emulation.enable; setting emulated media initializes the domain.
         debug.sendCommand('Emulation.setEmulatedMedia', {
           features: [
             {
@@ -12391,11 +12195,6 @@ export class BrowserService {
             },
           ],
         }),
-        // CAN-1993: automations must keep working while the user is in another
-        // app. Focus emulation makes the page (`document.hasFocus()`, `:focus`,
-        // focus-gated input handlers) behave as focused without the native
-        // view ever requesting OS focus, so a background run never has a
-        // reason to pull the window forward.
         debug.sendCommand('Emulation.setFocusEmulationEnabled', {
           enabled: true,
         }),
@@ -12405,11 +12204,6 @@ export class BrowserService {
     }
   }
 
-  // Electron 42 cancels prompt() before either its private dialog event or
-  // CDP reports it. Install a main-world wrapper for every new document and
-  // enable the Debugger domain so the wrapper can preserve the synchronous
-  // call stack while the app-owned prompt UI responds asynchronously. The
-  // first document is covered by `ensureAppOwnedPromptBridge` after its load.
   private async installAppOwnedPromptBridge(
     state: LiveBrowserSession,
   ): Promise<void> {
@@ -12418,19 +12212,11 @@ export class BrowserService {
       debug.sendCommand('Debugger.enable'),
       debug.sendCommand('Page.enable'),
     ]);
-    // The page model's document-start trackers (D4), queued right behind
-    // Page.enable in this same turn. Commands wait for the renderer the first
-    // navigation starts and then run in order, so the trackers are in place
-    // before that navigation's child documents. Awaiting Page.enable first
-    // let same-process frames of the first page start untracked. Registered
-    // after every Page.enable, since Page.disable drops registered scripts.
     const trackers = state.pageModel.installTrackers('').catch(() => false);
     await enabled;
-    // Choosers the page opens come here instead of opening a native picker.
     void debug
       .sendCommand('Page.setInterceptFileChooserDialog', { enabled: true })
       .catch(() => undefined);
-    // So do the page's prints, through the wrapper's binding (09b).
     void debug
       .sendCommand('Runtime.addBinding', { name: PRINT_BINDING })
       .then(() =>
@@ -12479,7 +12265,6 @@ export class BrowserService {
     } finally {
       state.pendingAppPromptBridgeSourceUrls.delete(sourceUrl);
     }
-    // The first document may start before the print wrapper is registered.
     await this.sendDebuggerCommandResultWithBoundedWait(
       state,
       'Runtime.evaluate',
@@ -12487,10 +12272,6 @@ export class BrowserService {
     ).catch(() => undefined);
   }
 
-  /**
-   * A child session's prints: the binding first, then the wrapper for later
-   * documents and for the document the session attached to.
-   */
   private async installPrintBridge(
     state: LiveBrowserSession,
     sessionId: string,
@@ -12521,10 +12302,6 @@ export class BrowserService {
     state: LiveBrowserSession,
     sessionId?: string,
   ): Promise<void> {
-    // A child session's first DOM.enable decides whether DOM.getDocument
-    // reports whitespace-only text. It is sent synchronously here, from the
-    // attach event that registered the session with the page model, so no
-    // page model request can reach the session before it.
     const domEnabled = sessionId
       ? this.sendDebuggerCommandResultWithBoundedWait(
           state,
@@ -12565,8 +12342,6 @@ export class BrowserService {
         sessionId,
       ).catch(() => undefined);
       await this.installPrintBridge(state, sessionId);
-      // Later documents of this session are tracked from their start; the
-      // current one may have started first and stays unknown (D4).
       await state.pageModel.installTrackers(sessionId).catch(() => false);
       await state.pageModel.discoverFrames(sessionId);
       await this.observeCommittedFrameTree(state, sessionId);
@@ -12597,10 +12372,6 @@ export class BrowserService {
     params: unknown,
     sessionId?: string,
   ): void {
-    // Registry, contexts and cache revisions must observe ALL sessions before
-    // child events return below (every Runtime.executionContext* event of
-    // every session too); actionMutationCount counts DOM events of every
-    // session, which flow while tracking is on (D11).
     state.pageModel.noteEvent(method, params, sessionId ?? '');
     if (method.startsWith('DOM.')) {
       state.actionMutationCount = (state.actionMutationCount ?? 0) + 1;
@@ -12614,7 +12385,6 @@ export class BrowserService {
         return;
       const childId = params.sessionId;
       if (state.observationSessions.size >= 1000) {
-        // The capped session is not usable even before CDP confirms detachment.
         state.pageModel.detachSession(childId);
         const binding = state.snapshot.profile;
         if (binding)
@@ -12664,7 +12434,6 @@ export class BrowserService {
     if (method === 'Page.frameNavigated' || method === 'Page.frameDetached') {
       this.expireFileChooserFor(state, method, params);
       this.expirePrintRequestFor(state, method, params);
-      // A sign-in belongs to the load that hit it; a new page ends it.
       const frame = isRecord(params.frame) ? params.frame : undefined;
       if (
         method === 'Page.frameNavigated' &&
@@ -12673,8 +12442,6 @@ export class BrowserService {
       )
         this.endAuthRequest(state);
     }
-    // Child Page events use their own CDP namespace; they must never replace
-    // the top-level URL, prompt state, execution contexts, or network entries.
     if (sessionId) {
       if (!state.observationSessions.has(sessionId)) return;
       const binding = state.snapshot.profile;
@@ -12776,8 +12543,6 @@ export class BrowserService {
       return;
     }
     if (method === 'Page.javascriptDialogClosed') {
-      // The native veto closes Chromium's temporary beforeunload dialog. The
-      // app's choice remains open until the user/agent explicitly answers it.
       if (
         state.appBeforeUnloadDialog?.dialogId === state.pendingDialog?.id &&
         state.appBeforeUnloadDialog
@@ -12827,7 +12592,6 @@ export class BrowserService {
         ? params.exceptionDetails
         : {};
       const text = optionalString(details.text, 'Uncaught exception');
-      // Chromium puts only "Uncaught" in text; the message is in the exception.
       const description = isRecord(details.exception)
         ? optionalString(details.exception.description)
         : '';
@@ -12977,7 +12741,6 @@ export class BrowserService {
         timestamp: now(),
         method: '',
         url: '',
-        // Chromium aborts the request of a response it saves as a download.
         ...(saved ? { failed: false } : { failed: true, errorText }),
         durationMs: this.consumeNetworkDuration(state, requestId),
       });
@@ -13181,16 +12944,12 @@ export class BrowserService {
     state.pendingDialog = dialog;
 
     this.correlateDialogSource(state, dialog, 'cdp');
-    // A switch's prompt the page published itself.
     if (
       type === 'beforeunload' &&
       state.pendingBeforeUnloadAction?.kind === 'profile-switch'
     )
       state.switchVetoes = (state.switchVetoes ?? 0) + 1;
 
-    // Electron's private event can arrive before CDP. Re-publish here so the
-    // renderer receives CDP-only metadata such as prompt default text and the
-    // exact frame URL even when it already rendered the initial dialog.
     this.publishPendingDialog(state, dialog);
   }
 
@@ -13215,9 +12974,6 @@ export class BrowserService {
       resolve = (): void => resolvePromise();
       reject = (error: Error): void => rejectPromise(error);
     });
-    // The close event can fail while the debugger command is still in flight.
-    // Attach a rejection observer now; handleDialog still awaits the original
-    // promise and propagates the same error to its caller.
     void promise.catch(() => undefined);
     const close: NonNullable<LiveBrowserSession['pendingDialogClose']> = {
       dialogId,
@@ -13277,6 +13033,11 @@ export class BrowserService {
     event: { preventDefault: () => void },
     url: string,
   ): void {
+    if (this.refuseWorkflowNavigation(state, url, 'navigation')) {
+      state.pendingBeforeUnloadAction = undefined;
+      event.preventDefault();
+      return;
+    }
     const targetIsFile = isFileBrowserUrl(url);
     if (
       this.isUrlAllowedInApp(url) &&
@@ -13300,6 +13061,7 @@ export class BrowserService {
       this.refusePreviewOpen(state, url, PREVIEW_STAYS_IN_TAB);
       return;
     }
+    if (this.externalOpenHeld(state, url)) return;
     void this.openExternal(url).catch((error) => {
       this.captureConsole(state, {
         level: 'warning',
@@ -13343,7 +13105,6 @@ export class BrowserService {
     return state.snapshot;
   }
 
-  /** Remembers what the tab showed as a load starts. A load already under way keeps its origin. */
   private beginLoad(state: LiveBrowserSession): void {
     const { url, status, lastError } = state.snapshot;
     const superseded = state.load;
@@ -13358,10 +13119,6 @@ export class BrowserService {
     for (const settle of superseded?.announced ?? []) settle(false);
   }
 
-  /**
-   * Whether a download took the response of the load that was just aborted.
-   * Chromium announces the download after it aborts the navigation.
-   */
   private downloadAnnounced(state: LiveBrowserSession): Promise<boolean> {
     const load = state.load;
     if (!load || load.savedAsDownload)
@@ -13382,7 +13139,6 @@ export class BrowserService {
     });
   }
 
-  /** The response was saved, not shown: the tab still shows what it did before that load. */
   private restoreLoadOrigin(state: LiveBrowserSession): void {
     const origin = state.load?.origin;
     if (!origin) return;
@@ -13401,18 +13157,12 @@ export class BrowserService {
     });
   }
 
-  /**
-   * A navigation that turns into a download is not a failed load, and the
-   * request Chromium aborts for it is not a failed request.
-   */
   private noteDownloadStarted(browserId: string, url: string): void {
     const state = this.sessions.get(browserId);
     if (!state) return;
     const load = state.load;
     if (load && state.snapshot.status === 'loading') {
       load.savedAsDownload = true;
-      // Chromium aborts the navigation before it announces the download, so
-      // this load has usually stopped already.
       if (!state.view.webContents.isLoading()) this.restoreLoadOrigin(state);
       for (const settle of load.announced.splice(0)) settle(true);
     }
@@ -13445,7 +13195,6 @@ export class BrowserService {
     return Date.now() - savedAt <= SAVED_REQUEST_WINDOW_MS;
   }
 
-  /** A new tab's first load; a refused or failed load marks the tab failed. */
   private async loadInitialUrl(
     state: LiveBrowserSession,
     url: string,
@@ -13469,22 +13218,12 @@ export class BrowserService {
     }
   }
 
-  /**
-   * Holds a never-shown agent tab's first load until its pane shows the view
-   * at a real size, or for `INITIAL_LOAD_PANE_WAIT_MS` when no pane does.
-   * Sizing a hidden view does not reach its page, and a page that measures
-   * the window while loading keeps the 0×0 it saw.
-   */
   private deferInitialLoad(state: LiveBrowserSession, url: string): void {
-    // The blank tab is the load's origin: a first load that becomes a
-    // download, or a stopped hold, returns the tab to it.
     const origin = {
       url: state.snapshot.url,
       status: state.snapshot.status,
       lastError: state.snapshot.lastError,
     };
-    // `loading: false` lets the pane show the view so it can size it; status
-    // `loading` keeps the pane's idle backstop from requesting the page again.
     updateSnapshot(state, {
       url,
       status: 'loading',
@@ -13502,15 +13241,11 @@ export class BrowserService {
           resolve(state.snapshot);
           return;
         }
-        // Restored before any load starts, so `beginLoad` records it as the
-        // origin; the caller emits the state that follows.
         updateSnapshot(state, { ...origin, loading: false });
         if (!load) {
           resolve(state.snapshot);
           return;
         }
-        // navigate marks the tab loading before its first await, so the
-        // marker only covers requests made while this load is in flight.
         const loaded = this.loadInitialUrl(state, url).catch(
           () => state.snapshot,
         );
@@ -13527,7 +13262,6 @@ export class BrowserService {
     state.deferredInitialLoad = deferred;
   }
 
-  /** Whether another of the task's tabs is on screen. */
   private hasShownBrowser(
     projectId: string,
     worktreeId: string,
@@ -13542,7 +13276,6 @@ export class BrowserService {
     );
   }
 
-  /** Whether a held first load of `url` is waiting for its pane or loading. */
   private holdsInitialLoad(state: LiveBrowserSession, url: string): boolean {
     if (state.deferredInitialLoad)
       return sameBrowserUrl(state.deferredInitialLoad.url, url);
@@ -13553,7 +13286,6 @@ export class BrowserService {
     );
   }
 
-  /** Resolves once a held first load has started, or at once without one. */
   waitForInitialLoad(browserId: string): Promise<BrowserSessionSnapshot> {
     const state = this.requireSession(browserId);
     return (
@@ -13597,12 +13329,6 @@ export class BrowserService {
     };
     const guardedLoad = loadPromise.then(settleLoaded, async (error) => {
       const code = thrownBrowserLoadErrorCode(error);
-      // A loadURL made while an earlier one is still starting keeps that
-      // load's ERR_ABORTED and rejects with it once its own page has finished
-      // loading. The page loaded. loadURL settles at the first finish after
-      // it starts, so no other abort can follow a finish under this load,
-      // and a response saved as a download never finishes. A same-document
-      // load settles without a finish and is not covered.
       if (
         code === ERR_ABORTED_CODE &&
         state.finishedLoadSequence === navigationSequence
@@ -13610,8 +13336,6 @@ export class BrowserService {
         await settleLoaded();
         return;
       }
-      // loadURL rejects when its response was saved as a download. That
-      // load did not fail.
       if (
         (code === ERR_FAILED_CODE || code === ERR_ABORTED_CODE) &&
         (await this.downloadAnnounced(state))
@@ -13640,14 +13364,6 @@ export class BrowserService {
     return state.snapshot;
   }
 
-  /**
-   * A reload or history step supersedes the load `loadURL` is tracking, which
-   * then rejects with ERR_ABORTED. That rejection must not mark the tab
-   * failed: the newer navigation reports how the page loaded. If a
-   * beforeunload prompt then cancels the step, the page's own load events
-   * still settle the tab. A same-URL reload the page starts itself is not
-   * covered: it still aborts the tracked load with the URL unchanged.
-   */
   private supersedeTrackedLoad(state: LiveBrowserSession): void {
     state.navigationSequence += 1;
   }
@@ -13770,12 +13486,6 @@ export class BrowserService {
     return startedAt === undefined ? undefined : Math.max(0, now() - startedAt);
   }
 
-  /**
-   * Records a page step from a finished agent action. When the action's
-   * target was secret and the page recorder did not treat the step's element
-   * as secret, its locator or value can hold the secret: the step is left
-   * out, and the first one left out is recorded as an omission.
-   */
   private recordActionPageStep(
     state: LiveBrowserSession,
     action: AgentActionWindow,
@@ -13802,13 +13512,8 @@ export class BrowserService {
     step: BrowserRecordingStep,
   ): void {
     if (!this.isCurrentLiveSession(state)) return;
-    // A page step can reach main after the download it started, held for
-    // its agent action or reported late; it goes before that download.
     const steps = state.recordingSteps;
     let index = steps.length;
-    // An upload or print is recorded after the files land or the page is
-    // printed, under the time it began, so it goes before any step taken
-    // since.
     const backdated = step.action === 'upload' || step.action === 'print';
     while (index > 0) {
       const previous = steps[index - 1];
@@ -13816,8 +13521,7 @@ export class BrowserService {
         !previous ||
         !(backdated && previous.action !== 'download'
           ? previous.timestamp > step.timestamp
-          : // A download that started in the same millisecond came after it too.
-            previous.action === 'download' &&
+          : previous.action === 'download' &&
             previous.timestamp >= step.timestamp)
       )
         break;
@@ -13843,7 +13547,6 @@ export class BrowserService {
     }
   }
 
-  /** Pick mode and recording, in the main frame's preload. */
   private async sendPreloadCommand(
     state: LiveBrowserSession,
     type: BrowserPreloadCommandType,
@@ -13889,15 +13592,6 @@ export class BrowserService {
     });
   }
 
-  /**
-   * Invoke the action's retained target through CDP with a Chromium user
-   * gesture, in the target's own session (the forced, covered and
-   * no-focus fallbacks). When a dialog response is supplied, the dialog
-   * wrappers and the requested action run in the same main-world
-   * evaluation. This prevents unrelated page activity from consuming a
-   * response between interceptor installation and action dispatch. The
-   * retained object is the action's; its lane cleanup releases it.
-   */
   private async dispatchTrustedBrowserAction(
     state: LiveBrowserSession,
     kind: 'click' | 'press',
@@ -13985,10 +13679,6 @@ export class BrowserService {
       if ('completed' in outcome) {
         return outcome.capture;
       }
-      // The private Electron event and the CDP event describe the same
-      // dialog. CDP commonly follows immediately with richer prompt/frame
-      // metadata, so let that event run and return the merged state rather
-      // than the private event's earlier snapshot.
       await new Promise<void>((resolve) => setImmediate(resolve));
       const pendingDialog =
         state.pendingDialog?.id === outcome.id ? state.pendingDialog : outcome;
@@ -14051,6 +13741,7 @@ export class BrowserService {
         return;
       }
       this.userInteractionGeneration += 1;
+      state.externalOpensMayMovePerson = undefined;
       this.emitForSession(state, {
         type: 'user-interaction',
         browserId: state.snapshot.id,
@@ -14062,7 +13753,6 @@ export class BrowserService {
       return;
     }
     if (payload.type === 'recording-step' && payload.step) {
-      // A report can arrive after agent input ended; the step's own time decides.
       const at = payload.step.timestamp;
       if (
         [
@@ -14172,7 +13862,6 @@ export class BrowserService {
     );
   }
 
-  /** The page closed its own contents; no one is destroying the tab. */
   private pageClosedItself(state: LiveBrowserSession): boolean {
     return (
       !this.destroying.has(state.snapshot.id) &&
@@ -14225,6 +13914,7 @@ export class BrowserService {
   }): LiveBrowserSession[] {
     const sessions = Array.from(this.sessions.values()).filter(
       (state) =>
+        !this.workflowTabs.has(state.snapshot.id) &&
         !isAgentHiddenBrowserScope(
           state.snapshot.projectId,
           state.snapshot.worktreeId,
@@ -14254,11 +13944,6 @@ export class BrowserService {
     });
   }
 
-  /**
-   * Session-scoped browser events only. App-link routing events ride the same
-   * `browser:event` channel but are emitted by `app-link-router.ts`, and carry
-   * no `browserId`, so they are excluded here rather than guarded per-branch.
-   */
   private emitForSession(
     state: LiveBrowserSession,
     event: Exclude<BrowserServiceEvent, AppLinkBrowserEvent>,
@@ -14293,6 +13978,7 @@ export class BrowserService {
         this.updateBrowserResource(state);
       }
     }
+    if ('browserId' in event && this.workflowTabs.has(event.browserId)) return;
     const state =
       'browserId' in event ? this.sessions.get(event.browserId) : undefined;
     sendToWindow(
@@ -14340,12 +14026,6 @@ function timestampForFilename(): string {
     .replace('.', '-')
     .replace('Z', '');
 }
-
-export const BROWSER_VIEW_PRELOAD_CHANNELS = {
-  command: PRELOAD_COMMAND_CHANNEL,
-  result: PRELOAD_RESULT_CHANNEL,
-  event: PRELOAD_EVENT_CHANNEL,
-} as const;
 
 function browserInputError(
   code: BrowserActionErrorCode,

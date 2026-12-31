@@ -71,8 +71,6 @@ function observeLegacyTerminalPanels(
   hydration: Promise<void>,
 ): MaterializationScope {
   const lifetime = requireTerminalClientLifetime();
-  // Retain successful bindings across pane unmounts: Close must not become
-  // an invitation to reopen a session while close-sync catches up.
   const materialized = new Set(getTerminalPanelBindings(worktreeKey));
   let timer: ReturnType<typeof setTimeout> | undefined;
   let active = true;
@@ -89,7 +87,6 @@ function observeLegacyTerminalPanels(
       !layoutScopeServesPanelKind(worktreeKey, 'terminal')
     )
       return;
-    // An explicit spawn binds its own shell; settling reschedules this pass.
     if (hasPendingTerminalPlacement(projectId, worktreeId)) return;
     rememberBindings();
     const bucket = selectBucket(
@@ -107,15 +104,12 @@ function observeLegacyTerminalPanels(
           title: terminalTitle(session),
           focus: false,
         });
-        // No destination yet is retryable, not a completed materialization.
         if (placed !== null) materialized.add(id);
       }
     }
   };
   const schedule = (): void => {
     if (timer !== undefined) return;
-    // Spawn publishes its session before binding the requested main/aux pane.
-    // Let the originating action finish, then re-read its binding.
     timer = setTimeout((): void => {
       timer = undefined;
       reconcile();
@@ -184,9 +178,6 @@ export function ensureLegacyTerminalPanelsMaterialized(
   worktreeId: string,
   worktreeKey: string,
 ): Promise<void> {
-  // A cloud chat's terminals are its terminal client's. With them off, a
-  // panel still mounted while the cowork page closes it has nothing to load,
-  // and main must never be asked with the chat's ids (CAN-6175 R10).
   if (
     isWebCoreScope(worktreeId) &&
     !layoutScopeServesPanelKind(worktreeKey, 'terminal')
@@ -197,8 +188,6 @@ export function ensureLegacyTerminalPanelsMaterialized(
   if (existing?.hydration === hydration) return existing.promise;
 
   let scope = scopes.get(worktreeKey);
-  // Purge can invalidate an initial load before it publishes any bucket.
-  // Its replacement hydration must not inherit that scope's suppression.
   if (
     scope !== undefined &&
     scope.hydration !== hydration &&

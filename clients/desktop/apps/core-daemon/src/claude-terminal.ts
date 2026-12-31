@@ -9,12 +9,15 @@ import type { CanopyLeaseEnd } from '@canopy/core-runtime/node';
 import {
   CORE_CLAUDE_TERMINAL_GRANT,
   CORE_CLAUDE_TERMINAL_INSTRUCTION_DEFINITIONS,
+  CORE_CLAUDE_TERMINAL_INTERRUPT_SETTLES_REVISION,
   CORE_CLAUDE_TERMINAL_QUERY_DEFINITIONS,
   type CanopyCallerDescriptor,
   type CoreClaudeTerminalEvent,
   type CoreClaudeTerminalScope,
   type CoreClaudeTerminalState,
 } from '@canopy/protocol/canopy-core';
+import type { DaemonClaudeTerminalInterruptChats } from './chat-host-claude-terminal-launch';
+import type { DaemonChatTerminals } from './chat-turn-terminal';
 
 export const CLAUDE_TERMINAL_CALLER_GRANTS = [
   CORE_CLAUDE_TERMINAL_GRANT,
@@ -31,8 +34,6 @@ function keyFor(
       retry: { kind: 'never' },
     });
   }
-  // A resumed lease carries the same desktop peer id across reconnects.
-  // A new desktop must never pick up the old desktop's hook bindings.
   return JSON.stringify([
     caller.clientInstanceId,
     scope.projectId,
@@ -50,29 +51,141 @@ function stale(): never {
   });
 }
 
-export function createClaudeTerminalModule(): {
+const PRESENT_WAIT_MS = 60_000;
+
+export interface ClaudeTerminalModuleOptions {
+  readonly cancelApprovals: (
+    sessionKey: string,
+    scope: CoreClaudeTerminalScope,
+  ) => void;
+  readonly chats: () => DaemonClaudeTerminalInterruptChats | undefined;
+  readonly now?: () => number;
+  readonly presentWaitMs?: number;
+  readonly log?: (message: string, details: Record<string, unknown>) => void;
+}
+
+interface SettledInterrupt {
+  readonly startedAt: number;
+  superseded?: true;
+  ended?: true;
+}
+
+interface TerminalRecord {
+  readonly scope: CoreClaudeTerminalScope;
+  leaseId: string | null;
+  sequence: number;
+  state: CoreClaudeTerminalState;
+  event?: CoreClaudeTerminalEvent;
+  syncRequests?: Set<string>;
+  released?: true;
+  interrupt?: SettledInterrupt;
+}
+
+function scopeOf({
+  projectId,
+  worktreeId,
+  chatId,
+}: CoreClaudeTerminalScope): CoreClaudeTerminalScope {
+  return { projectId, worktreeId, chatId };
+}
+
+export function createClaudeTerminalModule(
+  options: ClaudeTerminalModuleOptions,
+): {
   readonly module: RuntimeModule;
   leaseEnded(leaseId: string, reason: CanopyLeaseEnd): void;
-} {
-  const records = new Map<
-    string,
-    {
-      // Null only while waiting for the same peer to resume after eviction.
-      leaseId: string | null;
-      sequence: number;
-      state: CoreClaudeTerminalState;
-      // Recovery installs a snapshot, not a replayable lifecycle event.
-      event?: CoreClaudeTerminalEvent;
-      // The transcript sync requests this generation already admitted.
-      syncRequests?: Set<string>;
-      // A spent release admission.
-      released?: true;
-    }
-  >();
-  // A desktop host that still runs a session after a daemon restart, or after
-  // its record was evicted, is the only live generation; releasing or
-  // interrupting it cannot reach another session. A different live record
-  // means the peer and the daemon disagree on the generation.
+  readonly isLive: (sessionKey: string) => boolean;
+  readonly interrupted: (terminalId: string) => void;
+  readonly interruptPending: (terminalId: string) => boolean;
+} & Pick<DaemonChatTerminals, 'find' | 'beginClose'> {
+  const now = options.now ?? Date.now;
+  const log =
+    options.log ??
+    ((message: string, details: Record<string, unknown>): void => {
+      process.stderr.write(
+        `${JSON.stringify({ level: 'warn', message, ...details })}\n`,
+      );
+    });
+  const records = new Map<string, TerminalRecord>();
+  function pendingInterrupt(
+    record: TerminalRecord,
+  ): SettledInterrupt | undefined {
+    const { interrupt, state } = record;
+    return interrupt &&
+      !interrupt.superseded &&
+      !record.released &&
+      interrupt.startedAt === state.startedAt
+      ? interrupt
+      : undefined;
+  }
+  function failed(step: 'plan' | 'state', error: unknown): void {
+    log('claude_terminal_interrupt_unsaved', {
+      step,
+      name: error instanceof Error ? error.name : 'error',
+    });
+  }
+  async function cancelPlan(
+    scope: CoreClaudeTerminalScope,
+    sessionKey: string,
+    planUserMessageId?: string,
+  ): Promise<void> {
+    await options.chats()?.cancelPlan({
+      ...scopeOf(scope),
+      sessionKey,
+      ...(planUserMessageId !== undefined && { planUserMessageId }),
+    });
+  }
+  function saveState({ scope, state }: TerminalRecord): void {
+    void options
+      .chats()
+      ?.saveState({ ...scope, sessionKey: state.sessionKey }, state)
+      .catch((error: unknown) => failed('state', error));
+  }
+  function awaitPresentation(key: string, record: TerminalRecord): void {
+    if (pendingInterrupt(record)) return;
+    const interrupt: SettledInterrupt = { startedAt: record.state.startedAt };
+    record.interrupt = interrupt;
+    setTimeout(() => {
+      const current = records.get(key);
+      if (
+        current?.interrupt !== interrupt ||
+        !pendingInterrupt(current) ||
+        current.state.turnState !== 'running'
+      )
+        return;
+      const state = projectClaudeTerminalState(current.state, {
+        kind: 'interrupt',
+        startedAt: interrupt.startedAt,
+        at: now(),
+      });
+      if (!state) return;
+      interrupt.ended = true;
+      current.state = state;
+      saveState(current);
+      void cancelPlan(current.scope, state.sessionKey).catch((error: unknown) =>
+        failed('plan', error),
+      );
+    }, options.presentWaitMs ?? PRESENT_WAIT_MS).unref();
+  }
+  function interruptAfter(
+    interrupt: SettledInterrupt | undefined,
+    event: CoreClaudeTerminalEvent | undefined,
+    state: CoreClaudeTerminalState,
+  ): SettledInterrupt | undefined {
+    if (
+      !interrupt ||
+      interrupt.startedAt !== state.startedAt ||
+      (event?.kind === 'interrupt' && event.startedAt === state.startedAt) ||
+      !(
+        state.turnState === 'running' ||
+        (state.turnState === 'idle' && interrupt.ended)
+      )
+    )
+      return undefined;
+    if (event?.kind === 'hook' && event.name === 'UserPromptSubmit')
+      interrupt.superseded = true;
+    return interrupt;
+  }
   function assertHostedGeneration(
     current: { state: CoreClaudeTerminalState } | undefined,
     sessionKey: string,
@@ -136,7 +249,6 @@ export function createClaudeTerminalModule(): {
           ) {
             if (JSON.stringify(current.event) !== JSON.stringify(event))
               return stale();
-            // The first update on the new lease may replay a lost reply.
             current.leaseId ??= leaseId;
             return { state: current.state };
           }
@@ -154,7 +266,13 @@ export function createClaudeTerminalModule(): {
               startedAt: event.at,
               turnState: 'starting',
             };
-            records.set(key, { leaseId, sequence, state, event });
+            records.set(key, {
+              scope: scopeOf(params),
+              leaseId,
+              sequence,
+              state,
+              event,
+            });
             return { state };
           }
           if (
@@ -169,17 +287,21 @@ export function createClaudeTerminalModule(): {
             return stale();
           const state =
             projectClaudeTerminalState(current.state, event) ?? stale();
-          if (event.kind === 'exit') records.delete(key);
-          else
-            records.set(key, {
-              // Release lasts for the generation, sync IDs for one observation.
-              ...current,
-              syncRequests: undefined,
-              leaseId: current.leaseId ?? leaseId,
-              sequence,
-              state,
-              event,
-            });
+          if (event.kind === 'exit') {
+            records.delete(key);
+            return { state };
+          }
+          const next: TerminalRecord = {
+            ...current,
+            syncRequests: undefined,
+            leaseId: current.leaseId ?? leaseId,
+            sequence,
+            state,
+            event,
+            interrupt: interruptAfter(current.interrupt, event, state),
+          };
+          records.set(key, next);
+          if (event.kind === 'interrupt') saveState(next);
           return { state };
         },
         'core.agent.claudeTerminal.syncTranscript': (params, context) => {
@@ -191,10 +313,9 @@ export function createClaudeTerminalModule(): {
           if (!current) {
             if (!recovery) return stale();
             makeRoom();
-            // An unanswered request leaves either no record or the whole
-            // hosted turn, including the PTY and interrupt timestamp.
             const state = { ...recovery, sessionKey };
             records.set(key, {
+              scope: scopeOf(params),
               leaseId,
               sequence,
               state,
@@ -221,8 +342,6 @@ export function createClaudeTerminalModule(): {
                 terminalId !== recovery.terminalId)
             )
               return stale();
-            // Adopt missed observations with their sequence, or repair a
-            // partial open. An equal sequence otherwise keeps daemon state.
             if (
               (sequence > current.sequence ||
                 (!terminalId && recovery.terminalId)) &&
@@ -235,6 +354,13 @@ export function createClaudeTerminalModule(): {
                 terminalId: terminalId ?? recovery.terminalId,
               };
               current.event = undefined;
+              current.interrupt = interruptAfter(
+                current.interrupt,
+                undefined,
+                current.state,
+              );
+              if (current.interrupt && sequence > current.sequence)
+                current.interrupt.superseded = true;
             }
           }
           if (sequence > current.sequence) {
@@ -243,7 +369,6 @@ export function createClaudeTerminalModule(): {
             current.syncRequests = undefined;
           }
           current.leaseId ??= leaseId;
-          // Keep the 64 most recent admissions at this observation.
           const admitted = current.syncRequests ?? new Set<string>();
           if (admitted.size >= 64) {
             const oldest = admitted.values().next();
@@ -263,8 +388,6 @@ export function createClaudeTerminalModule(): {
           const current = records.get(key);
           const { sessionKey, reason } = params;
           if (sessionKey === null) {
-            // The desktop hosts nothing, so a live record is another
-            // launch's: never remove the folder that launch is using.
             if (
               current &&
               !['error', 'exited'].includes(current.state.turnState)
@@ -279,14 +402,13 @@ export function createClaudeTerminalModule(): {
           }
           assertHostedGeneration(current, sessionKey);
           if (current?.state.sessionKey === sessionKey) {
-            // Spent, or main's own teardown of it is already under way.
             if (current.released || current.state.turnState === 'cleaning_up')
               return { decision: 'dropped' as const };
             current.released = true;
           }
           return { decision: 'release' as const };
         },
-        'core.agent.claudeTerminal.interrupt': (params, context) => {
+        'core.agent.claudeTerminal.interrupt': async (params, context) => {
           const key = admissionKey(
             context.caller,
             params,
@@ -294,29 +416,103 @@ export function createClaudeTerminalModule(): {
             context.signal,
           );
           const current = records.get(key);
-          const { sessionKey, startedAt } = params;
+          const { sessionKey, startedAt, planImplementationUserMessageId } =
+            params;
           assertHostedGeneration(current, sessionKey);
-          // A repeat Escape for the same running turn is admitted again: main
-          // settles a turn once, and an attempt that could not finish (daemon
-          // unavailable mid-settle) must stay retryable. Once main reports
-          // the turn ended, it is no longer running here and is dropped.
+          const record =
+            current?.state.sessionKey === sessionKey ? current : undefined;
+          const running = record?.state.turnState === 'running';
           if (
-            current?.state.sessionKey === sessionKey &&
-            (current.released ||
-              current.state.turnState !== 'running' ||
-              current.state.startedAt !== startedAt)
+            record &&
+            (record.released ||
+              record.state.startedAt !== startedAt ||
+              !(running || pendingInterrupt(record)?.ended))
           )
             return { decision: 'dropped' as const };
+          if (!record || running)
+            options.cancelApprovals(sessionKey, scopeOf(params));
+          if (record && running) awaitPresentation(key, record);
+          if (planImplementationUserMessageId === undefined)
+            return { decision: 'interrupt' as const };
+          try {
+            await cancelPlan(
+              params,
+              sessionKey,
+              planImplementationUserMessageId,
+            );
+          } catch (error) {
+            failed('plan', error);
+            throw new CanopyOperationError(
+              {
+                kind: 'unavailable',
+                message: "The interrupted turn couldn't be saved to its chat.",
+                retry: { kind: 'same_request', delayMs: 1_000 },
+              },
+              error,
+            );
+          }
           return { decision: 'interrupt' as const };
         },
       },
       streams: {},
     },
+    schemaRevisions: {
+      'core.agent.claudeTerminal.interrupt':
+        CORE_CLAUDE_TERMINAL_INTERRUPT_SETTLES_REVISION,
+    },
   });
+  const byTerminal = (
+    terminalId: string,
+  ): [string, TerminalRecord] | undefined =>
+    [...records].find(([, { state }]) => state.terminalId === terminalId);
+  const bySession = (sessionKey: string): TerminalRecord | undefined =>
+    [...records.values()].find(({ state }) => state.sessionKey === sessionKey);
   return {
     module,
-    // A sleeping desktop can outlive its lease. Preserve the session and
-    // sequence fence until a valid update from that peer or capacity pressure.
+    find: (sessionKey) => {
+      const record = bySession(sessionKey);
+      return record && { ...record.state, held: record.leaseId !== null };
+    },
+    beginClose: (sessionKey) => {
+      const record = bySession(sessionKey);
+      const before = record?.state;
+      if (
+        !record ||
+        !before ||
+        record.released ||
+        !['idle', 'error', 'exited'].includes(before.turnState)
+      )
+        return undefined;
+      const closing = { ...before, turnState: 'cleaning_up' as const };
+      record.released = true;
+      record.state = closing;
+      return () => {
+        if (record.state !== closing) return;
+        delete record.released;
+        record.state = before;
+      };
+    },
+    interrupted(terminalId): void {
+      const found = byTerminal(terminalId);
+      if (!found) return;
+      const [key, record] = found;
+      if (
+        record.released ||
+        record.state.turnState !== 'running' ||
+        record.interrupt?.startedAt === record.state.startedAt
+      )
+        return;
+      const { sessionKey } = record.state;
+      options.cancelApprovals(sessionKey, record.scope);
+      awaitPresentation(key, record);
+      void cancelPlan(record.scope, sessionKey).catch((error: unknown) =>
+        failed('plan', error),
+      );
+    },
+    interruptPending: (terminalId): boolean => {
+      const record = byTerminal(terminalId)?.[1];
+      return record !== undefined && pendingInterrupt(record) !== undefined;
+    },
     leaseEnded(leaseId, reason): void {
       for (const [key, record] of records) {
         if (record.leaseId !== leaseId) continue;
@@ -324,5 +520,12 @@ export function createClaudeTerminalModule(): {
         else record.leaseId = null;
       }
     },
+    isLive: (sessionKey): boolean =>
+      [...records.values()].some(
+        ({ leaseId, state }) =>
+          leaseId !== null &&
+          state.sessionKey === sessionKey &&
+          !['error', 'exited'].includes(state.turnState),
+      ),
   };
 }

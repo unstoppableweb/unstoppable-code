@@ -6,7 +6,10 @@ import {
   drainDirectoryEffects,
 } from './directory-effect-admission';
 import { rm } from 'node:fs/promises';
-import { CODE_REVIEW_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
+import {
+  CODE_REVIEW_CHAT_PROJECT_ID,
+  parseCodeReviewScopeKey,
+} from '@canopy/desktop-shared/types';
 import {
   acquireWorktreePanelLayoutCleanupHold,
   removeWorktreeDataDirectoryPreservingPanelLayout,
@@ -23,6 +26,7 @@ import {
   markCodeReviewTargetRetiring,
   removeCodeReviewTarget,
   type CodeReviewTargetEntry,
+  type CodeReviewTargetRef,
 } from './code-review-registry';
 import {
   assertCodeReviewStorageWriter,
@@ -40,13 +44,14 @@ import {
   getWorktreeDataRootDir,
   withCodeReviewStorageIdentity,
 } from './paths';
+import { hasChatStorage, listStoredChatScopes } from './plan-explore-cleanup';
 import { removeTreeWithoutAsar } from './remove-tree-without-asar';
 
-/** Caller holds the root/key lease; restart recovery reuses this exact path. */
 export async function retireCodeReviewTarget(
   registryPath: string,
   scopeKey: string,
   owner: CodeReviewTargetEntry,
+  onChatRemoved?: () => void,
 ): Promise<void> {
   const path = join(
     getWorktreeDataRootDir(CODE_REVIEW_CHAT_PROJECT_ID),
@@ -61,6 +66,7 @@ export async function retireCodeReviewTarget(
       owner,
       () => {
         committed = true;
+        onChatRemoved?.();
       },
     );
   } finally {
@@ -96,21 +102,14 @@ async function retireCodeReviewTargetWithDirectory(
       assertCodeReviewStorageWriter(namespace, 'main/lib/code-review-cleanup');
   };
   assertIdentity();
-  // CAN-9909: the scope's chats go through whichever process writes them
-  // (main's chat state service, or the daemon's fence and fenced wipe once
-  // main builds no chat state service), never main's service directly.
   const chats = getChatScopeDeletion();
   noteCodeReviewNamespaceEffect('cleanup');
   await chats.runWithScopeDeletionLifecycle(scope, async () => {
     assertIdentity();
     await markCodeReviewTargetRetiring(registryPath, scopeKey, owner);
     assertIdentity();
-    // Service admission is closed, but teardown can still settle repository writes.
     await cleanupLiveWorktreeState(scope.projectId, scopeKey);
     assertIdentity();
-    // Under the daemon route deleteScope takes its own service and storage
-    // fences inside the lifecycle fence above; another service fence around
-    // it would be a fourth begin (develop's `routed ? operation() : ...`).
     const deletion = <T>(operation: () => Promise<T>): Promise<T> =>
       chats.routesToDaemon?.(scope) === true
         ? operation()
@@ -125,7 +124,6 @@ async function retireCodeReviewTargetWithDirectory(
           scopeKey,
         );
       } catch (error) {
-        // Search rows are rebuildable; keep today's best-effort outcome.
         // eslint-disable-next-line no-console
         console.error(
           `[code-review-cleanup] Failed to remove derived chat search rows for legacy review chat ${scopeKey}`,
@@ -139,7 +137,6 @@ async function retireCodeReviewTargetWithDirectory(
       // eslint-disable-next-line admitted-writers/no-unadmitted-write -- Removes only the captured attachment directory, never registry.json; remove when cleanup no longer resolves the registry identity.
       await rm(attachments, { recursive: true, force: true });
       assertIdentity();
-      // The worktree's terminal record goes with its data (CAN-7051).
       await terminalPersistenceStore.retireTerminalRecord({
         projectId: scope.projectId,
         worktreeId: scopeKey,
@@ -170,13 +167,6 @@ async function retireCodeReviewTargetWithDirectory(
   });
 }
 
-/**
- * Like retirement, drain admitted scope work first, so a send that resolved
- * the deleted checkout cannot start a session after teardown. Then detach,
- * so no later turn resolves it, and stop the scope's live sessions. Admission
- * reopens afterwards: the kept chats stay readable. Every step repeats on
- * every retry.
- */
 async function keepCodeReviewTarget(
   registryPath: string,
   scopeKey: string,
@@ -186,8 +176,6 @@ async function keepCodeReviewTarget(
     projectId: CODE_REVIEW_CHAT_PROJECT_ID,
     worktreeId: scopeKey,
   };
-  // Writes no chat storage; under the daemon route the fence tears the
-  // scope's live turns down there (CAN-9909).
   noteCodeReviewNamespaceEffect('cleanup');
   await getChatScopeDeletion().runWithScopeDeletionLifecycle(
     scope,
@@ -198,37 +186,82 @@ async function keepCodeReviewTarget(
   );
 }
 
-/** Ordinary cleanup warns; archive purge's caller rejects these warnings. */
+function isReviewOf(
+  owner: CodeReviewTargetRef,
+  projectId: string,
+  worktreeId: string,
+): boolean {
+  return (
+    owner.projectId === projectId &&
+    (owner.worktreeId === worktreeId ||
+      worktreeIdForSavedReference(owner.projectId, owner.worktreeId) ===
+        worktreeId)
+  );
+}
+
+function outlivesItsWorktree(
+  scopeKey: string,
+  owner: CodeReviewTargetEntry,
+): boolean {
+  return (
+    owner.state !== 'retiring' &&
+    (owner.detached === true ||
+      isAmbiguousHistoricalCodeReviewKey(scopeKey, owner))
+  );
+}
+
+export function mayHaveReviewChat(
+  projectId: string,
+  worktreeId?: string,
+): Promise<boolean> {
+  return withCodeReviewStorageIdentity(async () => {
+    const mayOwn = (owner: CodeReviewTargetRef): boolean =>
+      worktreeId === undefined
+        ? owner.projectId === projectId
+        : isReviewOf(owner, projectId, worktreeId);
+    const targets = await listCodeReviewTargets(
+      getCodeReviewRegistryFilePath(),
+    ).catch(() => undefined);
+    if (targets === undefined) {
+      const stored = await listStoredChatScopes(
+        CODE_REVIEW_CHAT_PROJECT_ID,
+      ).catch(() => undefined);
+      return (
+        stored === undefined ||
+        stored.some((scopeKey) => keyOwners(scopeKey).some(mayOwn))
+      );
+    }
+    for (const [scopeKey, owner] of Object.entries(targets))
+      if (
+        mayOwn(owner) &&
+        !outlivesItsWorktree(scopeKey, owner) &&
+        (await hasChatStorage(CODE_REVIEW_CHAT_PROJECT_ID, scopeKey))
+      )
+        return true;
+    return false;
+  });
+}
+
+function keyOwners(scopeKey: string): readonly CodeReviewTargetRef[] {
+  const identity = parseCodeReviewScopeKey(scopeKey);
+  if (identity.version === 2) return [identity.target];
+  return identity.version === 1 ? identity.candidates : [];
+}
+
 export async function removeCodeReviewChatsForWorktree(
   projectId: string,
   worktreeId: string,
+  onChatKept?: (warning: string) => void,
 ): Promise<string[]> {
   return withCodeReviewStorageIdentity(async () => {
     const warnings: string[] = [];
-    // Read the registry after any in-flight reconciliation, failed or not.
     await ensureCodeReviewNamespaceQualification();
     noteCodeReviewNamespaceEffect('cleanup');
     const registryPath = getCodeReviewRegistryFilePath();
-    for (const [scopeKey, owner] of Object.entries(
-      await listCodeReviewTargets(registryPath),
-    )) {
-      // An entry saved before the UUID switch names its worktree by the old id.
-      if (
-        owner.projectId !== projectId ||
-        (owner.worktreeId !== worktreeId &&
-          worktreeIdForSavedReference(owner.projectId, owner.worktreeId) !==
-            worktreeId)
-      )
-        continue;
-      // CAN-6848 PR 4: leak rather than delete chats another target may own.
-      // Not a warning: archive purge would reject it. A committed retirement
-      // already authorized deletion, so it still finishes, including one an
-      // earlier build (which ignores `detached`) started on a detached row.
-      if (
-        owner.state !== 'retiring' &&
-        (owner.detached === true ||
-          isAmbiguousHistoricalCodeReviewKey(scopeKey, owner))
-      ) {
+    const targets = await listCodeReviewTargets(registryPath);
+    for (const [scopeKey, owner] of Object.entries(targets)) {
+      if (!isReviewOf(owner, projectId, worktreeId)) continue;
+      if (outlivesItsWorktree(scopeKey, owner)) {
         try {
           await withCodeReviewTargetLifecycle(registryPath, scopeKey, () =>
             keepCodeReviewTarget(registryPath, scopeKey, owner),
@@ -239,22 +272,23 @@ export async function removeCodeReviewChatsForWorktree(
           );
         } catch (error) {
           const message = `Failed to detach legacy review chat ${scopeKey}: ${error instanceof Error ? error.message : 'unknown error'}`;
-          // Base had already removed a detached row, so only a first
-          // detachment, which replaces a retirement, may warn.
           if (owner.detached === true)
             logMainProcessWarn(`[code-review-cleanup] ${message}`);
           else warnings.push(message);
         }
         continue;
       }
+      let chatRemoved = false;
       try {
         await withCodeReviewTargetLifecycle(registryPath, scopeKey, () =>
-          retireCodeReviewTarget(registryPath, scopeKey, owner),
+          retireCodeReviewTarget(registryPath, scopeKey, owner, () => {
+            chatRemoved = true;
+          }),
         );
       } catch (error) {
-        warnings.push(
-          `Failed to remove legacy review chat ${scopeKey}: ${error instanceof Error ? error.message : 'unknown error'}`,
-        );
+        const warning = `Failed to remove legacy review chat ${scopeKey}: ${error instanceof Error ? error.message : 'unknown error'}`;
+        warnings.push(warning);
+        if (!chatRemoved) onChatKept?.(warning);
       }
     }
     return warnings;

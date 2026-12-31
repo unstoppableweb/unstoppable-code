@@ -1,7 +1,6 @@
 import { PluginMutationQueue } from '../../../../../core-daemon/src/plugin-mutation';
 import type * as Route from '../../lib/daemon-plugin-mutation-route';
 
-/** Real daemon FIFO and desktop ticket lifecycle for suites without a socket. */
 export function pluginMutationPeer(): Pick<
   typeof Route,
   'runDaemonPluginMutation'

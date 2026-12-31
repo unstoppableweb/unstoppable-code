@@ -7,35 +7,16 @@ import {
 import type { PipelineOwnerChannel } from '@canopy/core-runtime/node/pipeline';
 import { WORKER_PIPELINE_OWNER_SERVED_REVISIONS } from '@canopy/protocol/canopy-core';
 
-/*
- * `core.operation.cancel` on core-daemon (CAN-9907, Option A pattern). The
- * daemon owns cancel admission and the ledger. A kind whose domain still runs
- * in Electron main (main claimed it with `core.operationLedger.registerDomains`)
- * is cancelled by that domain: the daemon records the intent, then raises ONE
- * typed owner request, `owner.operation.cancel` under `core:operation-ledger`,
- * on its one owner subscription (`worker.pipeline.hostRequests`). Only the
- * daemon raises it, and only the proven owner holds the grant that subscribes
- * to and answers it, so no window, renderer relay or Remote Control peer can
- * forge one. It carries the initiator the ledger recorded.
- *
- * Fail closed: no owner subscribed, an owner that does not serve the request,
- * no answer within the wait, or an answer of another kind is a typed refusal
- * (`OperationOwnerCancelUnavailableError`), never a silent success. The wait's
- * end withdraws the request, so a late answer changes nothing.
- */
-
 export const OPERATION_OWNER_CANCEL_SCOPE = 'core:operation-ledger';
 export const OPERATION_OWNER_CANCEL_ACTION = 'owner.operation.cancel';
 const OPERATION_OWNER_CANCEL_REVISION =
   WORKER_PIPELINE_OWNER_SERVED_REVISIONS[OPERATION_OWNER_CANCEL_ACTION];
 
-/** How long a cancel waits for the owner's domain to answer. */
 export const OPERATION_OWNER_CANCEL_WAIT_MS = 15_000;
 
 export interface DaemonOperationOwnerCancelOptions {
   readonly owner: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>;
   readonly waitMs?: number;
-  /** A signal that aborts after `ms`; `AbortSignal.timeout` by default. */
   readonly timeout?: (ms: number) => AbortSignal;
   readonly now?: () => number;
 }

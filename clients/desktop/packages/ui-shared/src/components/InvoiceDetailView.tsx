@@ -1,26 +1,3 @@
-// ---------------------------------------------------------------------------
-// The invoice document itself — the shareable page body, rendered identically
-// by the personal (`/account/billing/invoices/[invoiceId]`) and org
-// (`/organization/[orgId]/billing/invoices/[invoiceId]`) routes. The org
-// invoice route kept its URL when billing moved to
-// `/organization/[orgId]/settings?tab=billing`.
-//
-// Presentation-only, NO hooks and NO `'use client'`, so it renders as a React
-// Server Component inside both routes (precedent: `app/invite/[code]/page.tsx`,
-// `app/share/skills/[shareId]/page.tsx`; `transpilePackages` already includes
-// `@canopy/ui-shared`).
-//
-// Invoice-LEVEL dates (issue date, period bounds) format in UTC via
-// `invoice-display`. The injected `formatDate` is used ONLY for per-line-item
-// `chargedAt`, which is an ordinary wall-clock timestamp — matching the
-// Transactions list on the same surfaces.
-//
-// AI CREDITS ARE NEVER MONEY HERE. The credits section is prepaid and
-// credits-denominated: it renders in credits, sits visually apart from the USD
-// totals, states in copy why it is not part of the total, and shows no USD
-// equivalent — a dollar sign next to it would invite someone to add it in.
-// ---------------------------------------------------------------------------
-
 import { Stack } from '../primitives/Stack';
 import { Surface } from '../primitives/Surface';
 import type { JSX, ReactNode } from 'react';
@@ -41,7 +18,6 @@ import { BILLING_STATUS_TONE_CLASSES } from '../lib/billing-status-tone';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 import { Heading } from '../primitives/Heading';
 
-/** One charge rendered as an invoice line item. Enums widened to `string`. */
 export interface InvoiceDetailLineItem {
   id: string;
   kind: string;
@@ -50,14 +26,6 @@ export interface InvoiceDetailLineItem {
   quantity: number | null;
   unitPriceUsd: number | null;
   amountUsd: number;
-  /**
-   * Total reversed on this charge by refunds/chargebacks. Optional so callers
-   * predating the refund webhook still satisfy the shape; absent means `0`.
-   *
-   * `amountUsd` stays the GROSS line amount so the line items keep summing to
-   * `subtotalUsd`; the reversal is disclosed per line and settled in the
-   * document totals ("Paid" / "Refunded"), never by quietly shrinking a line.
-   */
   amountRefundedUsd?: number;
   servicePeriodStart: string | null;
   servicePeriodEnd: string | null;
@@ -95,12 +63,6 @@ export interface InvoiceDetailBillTo {
   email: string | null;
 }
 
-/**
- * Browser-safe invoice document shape. Mirrors the service `InvoiceDetail`
- * (`invoice-service.ts`) with discriminants widened to `string` — the same
- * trick `BillingHistoryCharge` uses so both the Prisma-enum-typed service shape
- * and a plain contract shape satisfy it.
- */
 export interface InvoiceDetailViewInvoice {
   id: string;
   number: string;
@@ -122,26 +84,9 @@ export interface InvoiceDetailViewInvoice {
 
 export interface InvoiceDetailViewProps {
   invoice: InvoiceDetailViewInvoice;
-  /**
-   * Per-surface local date formatter, used ONLY for line-item `chargedAt`.
-   * Invoice-level dates format in UTC internally and are not injectable.
-   */
   formatDate: (iso: string) => string;
-  /** Optional "Back to billing" affordance rendered above the document. */
   backLink?: ReactNode;
-  /**
-   * Heading level for the invoice number.
-   *
-   * Defaults to `h1` (the org route renders this document under a layout with no
-   * page heading of its own). The account route nests inside a layout that
-   * already emits an `h1`, so it passes `h2` to avoid shipping two `h1`s and
-   * breaking the document outline.
-   */
   headingLevel?: 'h1' | 'h2';
-  /**
-   * Block the bill-to name and email from session replay (hosts that record
-   * replay). Defaults to `false`, which leaves the markup unchanged.
-   */
   blockBillToFromReplay?: boolean;
 }
 
@@ -161,7 +106,6 @@ function descriptionFor(item: InvoiceDetailLineItem): string {
   return item.description ?? humanizeBillingChargeKind(item.kind);
 }
 
-/** `Mar 7 – Apr 7` service period for a line item, when the charge carries one. */
 function servicePeriodFor(item: InvoiceDetailLineItem): string | null {
   if (!item.servicePeriodStart || !item.servicePeriodEnd) {
     return null;
@@ -169,14 +113,6 @@ function servicePeriodFor(item: InvoiceDetailLineItem): string | null {
   return formatUtcDateRange(item.servicePeriodStart, item.servicePeriodEnd);
 }
 
-/**
- * Per-line reversal disclosure, or `null` when nothing came back.
- *
- * Reads as "Refunded $10.00" / "Fully refunded" rather than a bare number: on a
- * financial document a lone negative figure next to a line is ambiguous about
- * whether the line above it already accounts for it. Clamped to the line amount
- * so an over-refund cannot claim more came back than went out.
- */
 function refundedNoteFor(item: InvoiceDetailLineItem): string | null {
   const refunded = item.amountRefundedUsd ?? 0;
   if (!Number.isFinite(refunded) || refunded <= 0) {
@@ -219,7 +155,6 @@ function TotalsRow({
   );
 }
 
-/** The AI-credit activity block. Credits-denominated, never in the USD totals. */
 function CreditsSection({
   credits,
 }: {
@@ -229,7 +164,6 @@ function CreditsSection({
     credits.usageGroups.length > 0 || credits.addedGroups.length > 0;
 
   return (
-    // A well inside the invoice card: `inset` nests its corners in the card's.
     <Surface
       as="section"
       variant="sunken"
@@ -242,21 +176,6 @@ function CreditsSection({
           <Heading level={2} variant="title">
             AI Credits activity
           </Heading>
-          {/*
-        Says WHY the credits are not in the total, not just THAT they aren't.
-        A reader looking at `Credit purchases · 12 credits` here while
-        `Credit purchase · $5.00` and `· $7.00` sit in the line items above will
-        otherwise read "not included in the invoice total" as a second, unbilled
-        charge, when those are the same two payments counted in the other unit.
-
-        Both qualifiers are load-bearing. "Credits you bought" scopes the
-        reconciliation to purchased credits: granted and dripped credits are
-        free, and `Credits used` is spend against a balance that may have been
-        bought in an earlier period, so a blanket "these are covered by your
-        payments above" would claim a payment that need not exist. And the
-        closing clause has to point OUT of the total, not into it, so someone
-        adding up the page knows these figures are not part of the arithmetic.
-      */}
           <p className="mt-0.5 text-xs fg-tertiary">
             How your AI Credits balance moved during this period. AI Credits you
             bought are already billed above, so nothing here adds to the invoice
@@ -356,10 +275,6 @@ function CreditsSection({
   );
 }
 
-/**
- * The full invoice document: header + status, bill-to, line items, USD totals,
- * and the credits section.
- */
 export function InvoiceDetailView({
   invoice,
   formatDate,
@@ -544,7 +459,6 @@ export function InvoiceDetailView({
                 label="Subtotal"
                 value={formatUsd(invoice.subtotalUsd)}
               />
-              {/* Literal 0 from the service — Canopy collects no tax today. */}
               <TotalsRow label="Tax" value={formatUsd(invoice.taxUsd)} />
             </div>
             <div className="border-t pt-2">

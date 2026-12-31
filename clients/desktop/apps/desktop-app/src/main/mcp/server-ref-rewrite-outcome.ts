@@ -10,7 +10,6 @@ import {
   type McpServerDeleteResult,
 } from '@canopy/protocol/canopy-core/core';
 
-/** The MCP catalog operations that report a typed outcome. */
 type McpCatalogOperation = 'rewrite' | 'delete';
 
 interface Failure {
@@ -46,14 +45,12 @@ const retirementPhases = new Set<McpRefRewritePhase>([
   'indexUpdate',
 ]);
 
-/** Each operation's failure messages and the code for an unfinished removal. */
 const OPERATIONS: Readonly<
   Record<
     McpCatalogOperation,
     {
       phase: McpRefRewritePhase;
       removalIncomplete: McpRefRewriteCode;
-      /** The definition is removed; its sign-ins were not cleared after it. */
       signInNotCleared: McpRefRewriteCode;
       failed: string;
       invalid: string;
@@ -98,13 +95,6 @@ function removalIncompleteCode(
     : entry.removalIncomplete;
 }
 
-/**
- * The code an unfinished device removal reports at this step of the running
- * operation. A daemon delete removes the server before main clears its
- * sign-ins (CAN-10242), so a delete's `signInNotCleared` means "removed;
- * sign-in not cleared"; any other unfinished step reports
- * `deleteIncomplete`.
- */
 export function mcpRemovalIncompleteCode(
   phase: McpRefRewritePhase,
   serverUnlinked: boolean,
@@ -116,7 +106,6 @@ export function mcpRemovalIncompleteCode(
   );
 }
 
-/** Associate evidence with the rejection, never with unrelated caught work. */
 export function recordMcpRefRewriteFailure<T>(
   error: T,
   phase: McpRefRewritePhase,
@@ -147,7 +136,6 @@ export function recordMcpRefRewriteFailure<T>(
   return error;
 }
 
-/** Observe only: keep the original rejection, writer, ordering and locks. */
 export async function inMcpRefRewritePhase<T>(
   phase: McpRefRewritePhase,
   run: () => Promise<T>,
@@ -188,14 +176,12 @@ function failurePayload(
     details: {
       phase: failure?.phase ?? messages.phase,
       phases: failure?.phases ?? [],
-      // Rejections cannot prove durability or which token clears applied.
       effects: invalid || refused ? 'none' : 'unknown',
     },
     retry: { kind: 'never' },
   };
 }
 
-/** One run of an operation; validation follows it and never repeats a step. */
 async function captureMcpCatalogOutcome<Result>(
   operation: McpCatalogOperation,
   validate: (value: Result) => unknown,
@@ -211,7 +197,6 @@ async function captureMcpCatalogOutcome<Result>(
     async (): Promise<McpCatalogOutcome<Result>> => {
       try {
         const value = await run();
-        // Validation cannot turn a successful legacy mutation into a rejection.
         try {
           validate(value);
         } catch {
@@ -232,7 +217,6 @@ async function captureMcpCatalogOutcome<Result>(
           error: failurePayload(operation, context.failures.get(legacyError)),
         };
       } finally {
-        // Detached work can retain the ALS store after the response has settled.
         context.active = false;
         context.failures.clear();
       }
@@ -240,8 +224,6 @@ async function captureMcpCatalogOutcome<Result>(
   );
 }
 
-/** Internal representation; the legacy adapter keeps its rejection and only
- * marks it so IPC can carry the retry directive and effects beside the text. */
 export function captureMcpRefRewriteOutcome(
   run: () => Promise<McpRefRewriteResult>,
 ): Promise<McpRefRewriteOutcome> {
@@ -252,7 +234,6 @@ export function captureMcpRefRewriteOutcome(
   );
 }
 
-/** A device delete's typed outcome (CAN-8607); the legacy result is unchanged. */
 export function captureMcpServerDeleteOutcome(
   run: () => Promise<McpServerDeleteResult>,
 ): Promise<McpServerDeleteOutcome> {

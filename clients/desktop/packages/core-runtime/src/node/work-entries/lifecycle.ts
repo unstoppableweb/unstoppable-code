@@ -16,13 +16,6 @@ import {
 } from './registry';
 import type { WorkEntryReorderOutcome } from './repository';
 
-/*
- * The `core.workEntry` writes (CAN-4727 L7b). Handlers own validation, keyed
- * replay, the revision compare-and-swap and typed errors; the host binds the
- * repository and resolves workspaces through its existing functions.
- */
-
-/** Why a host refused a Work Entry workspace before any registry read. */
 export type WorkEntryWorkspaceRefusal =
   | 'notWorkEntryWorkspace'
   | 'workspaceUnavailable';
@@ -36,7 +29,6 @@ export class WorkEntryWorkspaceRefusedError extends Error {
   }
 }
 
-/** Why a host refused to remove a Work Entry. */
 export type WorkEntryRemovalRefusal =
   | 'readOnlyScope'
   | 'protected'
@@ -53,10 +45,6 @@ export class WorkEntryRemovalRefusedError extends Error {
   }
 }
 
-/**
- * The host refused an update before writing anything: the entry is being
- * archived or automatically deleted.
- */
 export class WorkEntryUpdateRefusedError extends Error {
   public constructor(
     public readonly refusal: 'removalInProgress',
@@ -73,10 +61,6 @@ export interface WorkEntryUpdatePatch {
 }
 
 export interface WorkEntryLifecycleHost {
-  /**
-   * The registry workspace a call addresses; throws
-   * {@link WorkEntryWorkspaceRefusedError} for a refused one.
-   */
   resolveWorkspace(workspaceId: string): Promise<string>;
   reorder(
     workspaceId: string,
@@ -87,16 +71,7 @@ export interface WorkEntryLifecycleHost {
       onInstalled: () => void;
     },
   ): Promise<WorkEntryReorderOutcome>;
-  /**
-   * Refuses a read-only scope before anything else, for every caller
-   * (CAN-7446); throws {@link WorkEntryRemovalRefusedError}.
-   */
   assertWritableScope(workspaceId: string): Promise<void>;
-  /**
-   * Removes the entry through the host's existing deletion path, which keeps
-   * its own rollback. `onArchiveCommitted` runs once the archive capture
-   * commits; throws {@link WorkEntryRemovalRefusedError} for a refusal.
-   */
   delete(
     workspaceId: string,
     entryId: string,
@@ -106,21 +81,13 @@ export interface WorkEntryLifecycleHost {
       onArchiveCommitted: () => void;
     },
   ): Promise<CoreWorkEntryDeleteResult>;
-  /**
-   * Applies the patch in one registry write and answers whether it wrote the
-   * row; throws {@link WorkEntryUpdateRefusedError} for a refusal raised
-   * before that write.
-   */
   update(
     workspaceId: string,
     entryId: string,
     patch: WorkEntryUpdatePatch,
-    /** The call: its signal (aborted at a deadline or cancel) and deadline. */
     call?: { signal: AbortSignal; deadlineAt?: string },
   ): Promise<boolean>;
-  /** True once the workspace was deleted and its registry retired. */
   isRetired(workspaceId: string): Promise<boolean>;
-  /** Signals the list after a write; a failure never fails the write. */
   onListChanged(workspaceId: string): void;
 }
 
@@ -136,7 +103,6 @@ function workEntryError(
   return new CanopyOperationError(payload, cause);
 }
 
-/** Keyed replay for the `core.workEntry` writes. */
 export class WorkEntryKeyedReplay<T> extends CoreKeyedReplay<T> {
   public constructor() {
     super('core.workEntry');
@@ -144,8 +110,6 @@ export class WorkEntryKeyedReplay<T> extends CoreKeyedReplay<T> {
 }
 
 function typedReorderError(error: unknown, retired: boolean): unknown {
-  // A workspace deleted while the call waited wins over every other refusal,
-  // including a revision conflict its deletion caused.
   if (error instanceof Error && retired)
     return workEntryError(
       {
@@ -229,8 +193,6 @@ const REMOVAL_REFUSALS: Record<
 };
 
 function typedDeleteError(error: unknown, retired: boolean): unknown {
-  // A read-only scope is refused before the workspace resolves, so nothing
-  // else can win over it.
   if (
     error instanceof WorkEntryRemovalRefusedError &&
     error.refusal === 'readOnlyScope'
@@ -239,7 +201,6 @@ function typedDeleteError(error: unknown, retired: boolean): unknown {
       { ...REMOVAL_REFUSALS.readOnlyScope, message: error.message },
       error.hostError,
     );
-  // The workspace refusals and the deletion-wins rule are reorder's.
   if (retired || error instanceof WorkEntryWorkspaceRefusedError)
     return typedReorderError(error, retired);
   if (error instanceof WorkEntryRemovalRefusedError)
@@ -295,7 +256,6 @@ export function createWorkEntryLifecycleHandlers(
             ...(params.expectedRevision === undefined
               ? {}
               : { expectedRevision: params.expectedRevision }),
-            // A Bot registry must not exist before its first Task commits.
             ifPresent: isBotProjectId(params.workspaceId),
             onInstalled: markPersisted,
           });
@@ -305,10 +265,6 @@ export function createWorkEntryLifecycleHandlers(
           throw typedReorderError(error, await host.isRetired(workspaceId));
         }
       }),
-    // The key is consumed at the archive capture: a failure before it rolls
-    // back in the host and frees the key; from the capture on, a failure is
-    // the key's recorded outcome, and recovery is a delete under a new key.
-    // Success is recorded when the host's deletion returns.
     'core.workEntry.delete': (params, context) =>
       deleteReplay.run(context, params, async (markPersisted) => {
         let workspaceId = params.workspaceId;
@@ -326,9 +282,6 @@ export function createWorkEntryLifecycleHandlers(
           throw typedDeleteError(error, await host.isRetired(workspaceId));
         }
       }),
-    // The host can't see the update's one registry install, so only the
-    // refusals raised before it free the key; any other failure is the key's
-    // recorded outcome.
     'core.workEntry.update': (params, context) =>
       updateReplay.run(context, params, async (markPersisted) => {
         let workspaceId = params.workspaceId;

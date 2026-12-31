@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef, useState, type JSX } from 'react';
+import { memo, useCallback, useRef, useState, type JSX } from 'react';
 import { useOptionalCanopyClient } from '@canopy/app-state';
 import { botIdForProjectId } from '@canopy/protocol/chat-targets';
 import {
@@ -16,24 +16,19 @@ import {
 } from '@canopy/ui-app/bots/work';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { brand } from '@/lib/brand';
-import { openBotWorkPanelFromChat } from '@/components/bots/DesktopBotWork';
+import { openBotWork } from '@/lib/bots/open-bot-work';
 import { useChatTabRenderState, type ChatMessage } from '@/stores/chatStore';
 import { localProposalChat } from './bot-proposal-rows';
-import { resolveChat } from './resolve-chat-target';
+import { useChatHere } from './resolve-chat-target';
 
 const NO_MESSAGES: readonly ChatMessage[] = [];
 const SAVE_FAILED = "Couldn't save. Try again.";
 
-// One scan per transcript snapshot, shared by every tracking line of the chat.
 const offerLineByTranscript = new WeakMap<
   readonly ChatMessage[],
   string | null
 >();
 
-/**
- * The newest tracking line in a chat whose result offered check-ins: the only
- * line that may show the card.
- */
 function newestOfferLine(messages: readonly ChatMessage[]): string | null {
   const cached = offerLineByTranscript.get(messages);
   if (cached !== undefined) return cached;
@@ -59,11 +54,6 @@ function newestOfferLine(messages: readonly ChatMessage[]): string | null {
   return newest;
 }
 
-/**
- * The check-in card under the newest tracking line that offered it, while
- * the Bot's live settings still say off and not dismissed. Turn on check-ins
- * and Not now save through the host's client; either hides the card.
- */
 function TrackingLineCheckInCard({
   botId,
 }: {
@@ -123,18 +113,12 @@ function TrackingLineCheckInCard({
       onNotNow={() => save({ dismissOffer: true })}
       onTurnOn={() => {
         save({ enabled: true, surface: 'chat_card' });
-        openBotWorkPanelFromChat(botId, null, 'check_in_card');
+        openBotWork(botId, null, 'check_in_card');
       }}
     />
   );
 }
 
-/**
- * A Bot's TrackWork call as one quiet line, "Tracking" or "Updated" with
- * Open, and under the newest one that offered it the check-in card; a
- * granted Suggest as the "Suggestion" line. Open and the card show only in
- * this computer's own chat of a Bot.
- */
 export const BotWorkToolLine = memo(function BotWorkToolLine({
   call,
   toolUseId,
@@ -145,14 +129,9 @@ export const BotWorkToolLine = memo(function BotWorkToolLine({
   chatId: string | undefined;
 }): JSX.Element {
   const localChat = localProposalChat(chatId);
-  const target = useMemo(
-    () => (localChat ? (resolveChat(localChat)?.target ?? null) : null),
-    [localChat],
-  );
+  const { target } = useChatHere(localChat);
   const botId = target === null ? null : botIdForProjectId(target.projectId);
   const offers = call.kind === 'track' && botWorkCallOffersCheckIns(call);
-  // Only whether this line is the chat's newest offer, so other commits don't
-  // re-render it.
   const isNewestOffer = useChatTabRenderState(
     offers && botId !== null ? target : null,
     ({ tab }) =>
@@ -169,8 +148,7 @@ export const BotWorkToolLine = memo(function BotWorkToolLine({
         {...(botId === null
           ? {}
           : {
-              onOpen: () =>
-                openBotWorkPanelFromChat(botId, call.itemId, 'chat_line'),
+              onOpen: () => openBotWork(botId, call.itemId, 'chat_line'),
             })}
       />
       {offers && botId !== null && isNewestOffer === true ? (

@@ -18,7 +18,6 @@ import {
   type LabsDesktopChoices,
 } from './errors';
 
-/** The module the three Labs storage rows admit as their one writer. */
 export const LABS_WRITER_MODULE =
   'packages/core-runtime/src/node/labs/store.ts';
 
@@ -30,17 +29,10 @@ const CHOICES = ['labs-experiments', 'choices.json'] as const;
 const MAX_BYTES = 512 * 1024;
 const RENAME_RETRY_DELAYS_MS = [50, 100, 150, 200, 250] as const;
 
-/**
- * Generic host primitives core-daemon supplies (core-platform adapters):
- * path safety, JSON reads, the folder flush and the in-process sandbox gate
- * cache. Every byte of the three Labs files is written here.
- */
 export interface LabsStoragePorts {
   flushDirectory(dir: string): Promise<void>;
   sandbox: {
-    /** Runs sandbox state work, wrapping unexpected errors. */
     operation<T>(work: () => Promise<T>): Promise<T>;
-    /** A safe app-data path: no symlink, single link, regular file. */
     stateFile(
       dataRoot: string,
       parts: readonly string[],
@@ -50,7 +42,6 @@ export interface LabsStoragePorts {
     invalid(message: string): Error;
     isInvalid(error: unknown): boolean;
   };
-  /** The installed choices for this process's sandbox gate; undefined: unknown. */
   noteChoices(
     dataRoot: string,
     installed: { desktop: LabsDesktopChoices } | undefined,
@@ -105,7 +96,6 @@ export interface LabsStorage {
   ): Promise<void>;
 }
 
-/** Core-daemon's Labs store (CAN-9905): the admitted writer of its 3 files. */
 export function createLabsStorage(
   dataRoot: string,
   ports: LabsStoragePorts,
@@ -126,7 +116,6 @@ export function createLabsStorage(
     [pendingSyncPath, 'labs_experiment_pending_sync'],
     [availabilityPath, 'labs_experiment_availability_cache'],
   ]);
-  /** A synced sibling renamed over the target, then the folder flushed. */
   const install = async (
     namespace: LabsNamespace,
     path: string,
@@ -166,7 +155,6 @@ export function createLabsStorage(
         throw ports.sandbox.invalid('Local Labs choices are invalid.');
       return parsed.data.desktop;
     });
-  /** Merges into the installed file, keeping its other desktop keys. */
   const writeChoices = async (
     value: unknown,
     options: { recoverByDisablingSandbox?: boolean } = {},
@@ -225,7 +213,6 @@ export function createLabsStorage(
     ): Promise<void> => {
       const namespace = namespaces.get(path);
       if (namespace === undefined) throw new Error('Not a Labs store file.');
-      // Admitted before anything is created or written.
       assertAdmittedWriter(
         namespace,
         'daemon',

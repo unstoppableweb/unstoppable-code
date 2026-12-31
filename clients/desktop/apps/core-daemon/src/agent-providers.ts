@@ -21,14 +21,6 @@ import {
   type WorkerAgentProviderPlatformGetResult,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * Daemon worker-plane provider platform module (CAN-9909):
- * - `worker.agent.provider.platform.get`: answered natively in core-daemon from
- *   the pinned runtime artifacts and platform/architecture checks alone (no
- *   executable lookup, hashing, status read, rollout flag, or Electron round-trip).
- */
-
-/** Grants held by the launching desktop's proven peer for provider platform queries. */
 export const WORKER_AGENT_PROVIDERS_CALLER_GRANTS = [
   WORKER_AGENT_GRANTS.read,
 ] as const;
@@ -81,10 +73,6 @@ function readRootManifest(): Readonly<Record<string, unknown>> | null {
   return cachedRootManifest;
 }
 
-/**
- * Artifact fields the in-process loaders require of a manifest entry
- * (`@canopy/desktop-shared/node/{cursor,copilot,opencode,antigravity}`).
- */
 const CURSOR_ARTIFACT_FIELDS = {
   url: 'string',
   sha256: 'string',
@@ -98,11 +86,6 @@ const EXECUTABLE_ARTIFACT_FIELDS = {
   executableSha256: 'string',
 } as const;
 
-/**
- * Same shape check the in-process loaders apply to the root manifest entry:
- * a string version (semver for the executable runtimes) and every artifact
- * carrying the typed fields the installer reads.
- */
 function isPinnedRuntimeConfig(
   value: unknown,
   fields: Readonly<Record<string, 'string' | 'number'>>,
@@ -124,11 +107,6 @@ function isPinnedRuntimeConfig(
   );
 }
 
-/**
- * Build-injected metadata is trusted as the in-process loaders trust it; the
- * source-mode manifest fallback must pass their shape check, and like them a
- * missing or malformed entry fails the read instead of reporting unsupported.
- */
 function artifactsRecord(
   injected: PinnedArtifactManifest | undefined,
   manifestKey: string,
@@ -157,7 +135,6 @@ function hasPinnedArtifact(
   );
 }
 
-/** Fixed provider order, no repeats, so clients can compare answers. */
 function orderedProviderIds(
   providerIds: readonly WorkerAgentProviderId[],
 ): WorkerAgentProviderId[] {
@@ -173,10 +150,6 @@ function orderedProviderIds(
   return [...providerIds];
 }
 
-/**
- * Providers this worker's platform can run, from pinned runtime artifacts and
- * platform checks alone, in canonical `WORKER_AGENT_PROVIDER_IDS` order.
- */
 export function readDaemonProviderPlatformSupport(
   platform: string,
   arch: string = process.arch,
@@ -239,7 +212,6 @@ export function readDaemonProviderPlatformSupport(
   );
 }
 
-/** Host port for native `worker.agent.provider.platform.get`. */
 export interface WorkerAgentProviderPlatformHost extends WorkerAgentServedSelection {
   platformSupport(
     context: CanopyHandlerContext,
@@ -263,10 +235,6 @@ const WORKER_AGENT_PROVIDER_PLATFORM_QUERY_DEFINITIONS = {
     ],
 };
 
-/**
- * Composes native `worker.agent.provider.platform.get` on the daemon's worker
- * plane (CAN-9909).
- */
 export function createDaemonAgentProvidersModule(
   options: DaemonAgentProvidersOptions,
 ): RuntimeModule {

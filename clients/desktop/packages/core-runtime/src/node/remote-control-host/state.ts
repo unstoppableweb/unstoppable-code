@@ -1,30 +1,20 @@
 import { randomBytes } from 'node:crypto';
-import { CORE_REMOTE_CONTROL_HOST_PAIRING_WINDOW_MS } from '@canopy/protocol/canopy-core';
+import {
+  CORE_REMOTE_CONTROL_HOST_PAIRING_WINDOW_MS,
+  type CoreRemoteControlHostFile,
+} from '@canopy/protocol/canopy-core';
 import type { CanopyObligationRegistry } from '../daemon/leases';
 import type { RemoteControlHostKey } from './host-key';
 import type { RemoteControlHostStore } from './store';
 
-/**
- * The daemon's one Remote Control host (CAN-10761): its list, its key, its
- * clock and the single pending pairing, shared by every module that serves
- * the host. The pending pairing lives in memory only, as on the desktop: a
- * restart, `disable`, a new pairing or a replaced key ends it, and so does
- * its ten-minute window. While it is pending it holds a daemon obligation,
- * so an idle daemon doesn't exit and drop a link it advertised. Every change
- * runs through `serialized`, so a vault write and the list write it goes
- * with never interleave with another.
- */
-
 const PAIRING_SECRET_BYTES = 32;
 
 export interface RemoteControlHostPendingPairing {
-  /** The raw secret; zeroed when the pairing ends. */
   readonly secret: Buffer;
   readonly expiresAt: number;
   readonly workspaceIds: readonly string[];
 }
 
-/** Calls `run` after `ms`; returns the cancel. */
 export type RemoteControlHostSchedule = (
   ms: number,
   run: () => void,
@@ -35,13 +25,28 @@ export interface RemoteControlHostState {
   readonly key: RemoteControlHostKey;
   readonly now: () => number;
   readonly serialized: <T>(task: () => Promise<T>) => Promise<T>;
-  /** The pending pairing, or null once none is pending or it expired. */
   readonly livePairing: () => RemoteControlHostPendingPairing | null;
-  /** Opens a pairing, ending any earlier one. */
   readonly openPairing: (
     workspaceIds: readonly string[],
   ) => RemoteControlHostPendingPairing;
   readonly endPairing: () => void;
+  readonly onDevicesChanged: (
+    listener: (change: RemoteControlHostDevicesChange) => void,
+  ) => () => void;
+  readonly onHostChanged: (
+    listener: (change: RemoteControlHostChange) => void,
+  ) => () => void;
+}
+
+export interface RemoteControlHostChange {
+  readonly enabled: boolean;
+  readonly hostPublicKey: string | null;
+}
+
+export interface RemoteControlHostDevicesChange {
+  readonly removed: readonly string[];
+  readonly lostProjects: readonly string[];
+  readonly disabled: boolean;
 }
 
 const unrefTimer: RemoteControlHostSchedule = (ms, run) => {
@@ -54,10 +59,6 @@ export function createRemoteControlHostState(options: {
   readonly store: RemoteControlHostStore;
   readonly key: RemoteControlHostKey;
   readonly now?: () => number;
-  /**
-   * The daemon's obligations, bound once its control plane serves (as the
-   * pipelines' are); a pairing opened before then holds none.
-   */
   readonly obligations?: {
     readonly current?: Pick<CanopyObligationRegistry, 'hold'>;
   };
@@ -68,6 +69,59 @@ export function createRemoteControlHostState(options: {
   let pending: RemoteControlHostPendingPairing | null = null;
   let releasePending: (() => void) | null = null;
   let tail: Promise<unknown> = Promise.resolve();
+  const listeners = new Set<(change: RemoteControlHostDevicesChange) => void>();
+  const hostListeners = new Set<(change: RemoteControlHostChange) => void>();
+  const inner = options.store;
+  let order: Promise<unknown> = Promise.resolve();
+  const exclusive = <T>(task: () => Promise<T>): Promise<T> => {
+    const run = order.then(task, task);
+    order = run.catch(() => undefined);
+    return run;
+  };
+  const writeOnce = async (file: CoreRemoteControlHostFile): Promise<void> => {
+    const before = await inner.read().catch(() => null);
+    const kept = new Set(
+      file.devices.map((device) => `${device.deviceId}:${device.publicKey}`),
+    );
+    const lostProject = ({
+      deviceId,
+      workspaceIds,
+    }: CoreRemoteControlHostFile['devices'][number]): boolean => {
+      const now = file.devices.find((device) => device.deviceId === deviceId);
+      return (
+        now !== undefined &&
+        workspaceIds.some((id) => !now.workspaceIds.includes(id))
+      );
+    };
+    const change: RemoteControlHostDevicesChange = {
+      removed: (before?.devices ?? [])
+        .filter((device) => !kept.has(`${device.deviceId}:${device.publicKey}`))
+        .map((device) => device.deviceId),
+      lostProjects: (before?.devices ?? [])
+        .filter(lostProject)
+        .map((device) => device.deviceId),
+      disabled: before?.enabled !== false && !file.enabled,
+    };
+    try {
+      await inner.write(file);
+    } finally {
+      if (
+        change.removed.length > 0 ||
+        change.lostProjects.length > 0 ||
+        change.disabled
+      )
+        for (const listener of Array.from(listeners)) listener(change);
+      const host: RemoteControlHostChange = {
+        enabled: file.enabled,
+        hostPublicKey: file.host?.publicKey ?? null,
+      };
+      for (const listener of Array.from(hostListeners)) listener(host);
+    }
+  };
+  const store: RemoteControlHostStore = {
+    read: () => exclusive(() => inner.read()),
+    write: (file) => exclusive(() => writeOnce(file)),
+  };
   const endPairing = (): void => {
     pending?.secret.fill(0);
     pending = null;
@@ -76,7 +130,7 @@ export function createRemoteControlHostState(options: {
     release?.();
   };
   return {
-    store: options.store,
+    store,
     key: options.key,
     now,
     serialized: (task) => {
@@ -112,5 +166,13 @@ export function createRemoteControlHostState(options: {
       return pairing;
     },
     endPairing,
+    onDevicesChanged: (listener) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+    onHostChanged: (listener) => {
+      hostListeners.add(listener);
+      return () => void hostListeners.delete(listener);
+    },
   };
 }

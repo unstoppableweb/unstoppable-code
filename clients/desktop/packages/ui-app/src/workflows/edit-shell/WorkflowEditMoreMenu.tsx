@@ -21,19 +21,12 @@ export interface WorkflowEditMenuItem {
 }
 
 export interface WorkflowEditMoreMenuProps {
-  /** The item's name, for the trigger's and menu's accessible names. */
   readonly name: string;
-  /** Visible items in menu order. Delete sits below a divider. */
   readonly items: readonly WorkflowEditMenuItem[];
   readonly contributedItems: readonly DetailMoreMenuItem[];
-  /** The trigger's size, as `DetailMoreMenu` takes it. */
   readonly size?: 'compact';
 }
 
-/**
- * The ⋯ menu that leads the edit shell's action bar: Turn on/off, Duplicate
- * and Delete, on the shared detail More menu.
- */
 export function WorkflowEditMoreMenu({
   name,
   items,

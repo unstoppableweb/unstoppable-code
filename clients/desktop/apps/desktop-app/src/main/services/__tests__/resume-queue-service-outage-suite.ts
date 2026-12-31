@@ -1,4 +1,3 @@
-/** CAN-9908: a transient core-daemon outage never latches the resume queue pause. */
 import type {
   ResumeQueueEntry,
   ResumeQueueSnapshot,
@@ -120,7 +119,6 @@ export function registerResumeQueueOutageSuite(): void {
       expect(daemon.snapshot?.paused).toBe(false);
       expect(changed.some((snapshot) => snapshot.paused)).toBe(false);
 
-      // Once the daemon is back the same instance commits the pause.
       const paused = await service.control('pause');
       expect(paused.paused).toBe(true);
       expect(paused.error).toBeUndefined();
@@ -137,7 +135,6 @@ export function registerResumeQueueOutageSuite(): void {
       let enqueueCalls = 0;
       deps.enqueue = (): Promise<never> => {
         enqueueCalls += 1;
-        // The daemon accepted the entry, but the reply missed the call deadline.
         daemon.snapshot = {
           version: 1,
           revision: 2,

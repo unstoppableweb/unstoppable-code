@@ -1,16 +1,4 @@
 #!/usr/bin/env bash
-# Test whether two commits merge cleanly, without touching the current checkout.
-# Run inside the repository. Both commits must already be fetched.
-#
-# Usage:
-#   conflict-check.sh OURS THEIRS
-#
-# Prints one JSON line: {"conflict": bool, "files": [...], "method": "merge-tree"|"worktree"}
-#
-# Exit codes:
-#   0  Merges cleanly
-#   1  Conflicts (files lists the conflicting paths)
-#   2  Usage or git error
 set -uo pipefail
 
 if [ $# -ne 2 ]; then
@@ -21,13 +9,12 @@ fi
 ours=$(git rev-parse --verify --quiet --end-of-options "$1^{commit}") || { jq -cn --arg r "$1" '{error: ("unknown commit: " + $r)}'; exit 2; }
 theirs=$(git rev-parse --verify --quiet --end-of-options "$2^{commit}") || { jq -cn --arg r "$2" '{error: ("unknown commit: " + $r)}'; exit 2; }
 
-report() { # method, newline-separated files
+report() {
   jq -cn --arg m "$1" --arg f "$2" \
     '{conflict: ($f != ""), files: ($f | split("\n") | map(select(. != "")) | unique), method: $m}'
   [ -n "$2" ] && exit 1 || exit 0
 }
 
-# git 2.38+ can merge without a working tree. `-h` exits 129, so capture before matching.
 help=$(git merge-tree -h 2>&1)
 if printf '%s' "$help" | grep -q -- '--write-tree'; then
   errfile=$(mktemp "${TMPDIR:-/tmp}/merge-pr-merge-tree.XXXXXX")
@@ -42,8 +29,6 @@ if printf '%s' "$help" | grep -q -- '--write-tree'; then
   esac
 fi
 
-# Older git: try the merge in a throwaway detached worktree. Repository hooks (post-checkout, husky)
-# and the Git LFS smudge filter are disabled so the probe stays fast and side-effect free.
 export GIT_LFS_SKIP_SMUDGE=1
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/merge-pr-conflict.XXXXXX")
 cleanup() {

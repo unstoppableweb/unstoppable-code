@@ -1,4 +1,3 @@
-/** A Google account challenge confirmed by the native Antigravity runtime. */
 export interface AntigravityVerification {
   url?: string;
 }
@@ -19,7 +18,6 @@ export function readAntigravityVerification(
   return { url: raw };
 }
 
-/** A provider rejected resume before accepting a prompt. Never authorizes replay. */
 export interface SessionResumeFailure {
   kind: 'resume-failed';
   provider: 'antigravity';
@@ -49,7 +47,6 @@ export function readSessionResumeFailure(
   };
 }
 
-/** Only the latest user turn may offer recovery; later user input retires it. */
 export function resumeFailureUserIndex<T extends { role: string }>(
   messages: readonly T[],
   failuresFor: (message: T) => readonly unknown[],
@@ -63,7 +60,6 @@ export function resumeFailureUserIndex<T extends { role: string }>(
       failuresFor(message).some((failure) => readSessionResumeFailure(failure))
     )
       failed = true;
-    // A subsequent assistant response means that recovery offer is obsolete.
     else if (message.role === 'assistant' && !failed) return undefined;
   }
   return undefined;

@@ -5,43 +5,6 @@ import { expect } from '@playwright/test';
 import { signInRealCloudAccount } from './cloud-sign-in.mjs';
 import { PERFORMANCE_MOCK_BASE_URL } from './mock-server.mjs';
 
-/*
- * Turn cards with sharing on (CAN-8249).
- *
- * Opt-in. Every changed file and file chip a turn card shows looks up its
- * own share state once it comes near the viewport (CAN-8230, CAN-8241): the
- * renderer resolves the file's share source, then asks main
- * `shared-artifacts:find-by-source`, which reads the source index and, for a
- * file already shared, the hosted artifact. The chat scenarios run signed
- * out, where none of that happens; this one signs a real account in with
- * shared artifacts on.
- *
- * The fixture is one chat in the demo worktree whose turns each changed
- * CHANGED_FILES_PER_TURN files (four of them HTML or Markdown, so shareable)
- * and wrote CHIPS_PER_TURN HTML or Markdown files the diff does not list, so
- * every turn card holds SHAREABLE_PER_TURN shareable files. At the baseline
- * profile's 40 turns that is 320 sources, past the 256 each of the renderer's
- * share state and remembered source caches keeps, so their pruning runs.
- * Forty turns of short replies stay under the transcript's virtualization
- * threshold (80 turns or 128 KiB of text), so every card stays mounted and
- * only the viewport gate decides when a file looks itself up. One turn in
- * SHARED_TURN_EVERY has its first changed HTML file and first chip shared
- * before the measured window, so those lookups also read the hosted
- * artifact.
- *
- * The measured window expands the cards one per painted frame without
- * scrolling, wheel-scrolls the transcript from the bottom to the top and back
- * at a fixed step and cadence, and waits for the lookups to finish after each pass. It then times
- * direct `findBySource` round trips, shared and not, on both builds. A
- * build without the lookups (before CAN-8230) runs the same journey and
- * makes none, so an interleaved pair against it measures their whole cost:
- * the harness's frames, long tasks, main heartbeat and memory, plus the
- * lookups main served and how long each took there.
- *
- * Seeding goes through the on-disk workspace and chat storage both sides of
- * a comparison read, not through either build's own API.
- */
-
 export const TURN_CARDS_SHARING_SCENARIO = 'turn-cards-sharing';
 
 const CHAT_ID = 'turn-cards-sharing-chat';
@@ -93,7 +56,6 @@ function changedPath(turn, name) {
   return `${FILES_DIR}/turn-${turnLabel(turn)}/${name}`;
 }
 
-/** About 2 KiB of the file's own type, so a shared one publishes real bytes. */
 function fileContent(relativePath, turn) {
   const lines = Array.from(
     { length: 24 },
@@ -107,7 +69,6 @@ function fileContent(relativePath, turn) {
   return `${lines.map((line) => `// ${line}`).join('\n')}\nexport const turn = ${turn + 1};\n`;
 }
 
-/** One turn: the prompt, the chip writes and a short reply. */
 function turnMessages(turn, worktreePath) {
   const prefix = `turn-cards-${turnLabel(turn)}`;
   const timestamp = Date.parse('2026-11-01T12:00:00Z') + turn * 600_000;
@@ -247,41 +208,41 @@ export async function prepareTurnCardsSharing(
     '../../../../packages/core-runtime/src/node/chat/storage/chat-delta-journal/writer-lock.ts',
     import.meta.url,
   );
-  // Chat storage sits under the worktree's storage key, not its UUID.
   const storage = new ChatStorageV2(workspaceRoot, worktreeStorageKey);
-  await storage.migrate(async () => ({
-    revision: 1,
-    index: { activeTabId: CHAT_ID, runtimeByChatId: {} },
-    recovery: {
-      receipts: [],
-      mutationIds: [],
-      removedTabIds: [],
-      removedArchiveEntryIds: [],
-      removedMessageIds: [],
-    },
-    chats: (async function* () {
-      yield {
-        metadata: {
-          id: CHAT_ID,
-          title: CHAT_TITLE,
-          createdAt,
-          kind: 'chat',
-          providerType: 'claude',
-          turnDiffs,
-        },
-        messages: (async function* () {
-          yield* messages;
-        })(),
-      };
-    })(),
-  }));
+  await storage.migrate(
+    async () => ({
+      revision: 1,
+      index: { activeTabId: CHAT_ID, runtimeByChatId: {} },
+      recovery: {
+        receipts: [],
+        mutationIds: [],
+        removedTabIds: [],
+        removedArchiveEntryIds: [],
+        removedMessageIds: [],
+      },
+      chats: (async function* () {
+        yield {
+          metadata: {
+            id: CHAT_ID,
+            title: CHAT_TITLE,
+            createdAt,
+            kind: 'chat',
+            providerType: 'claude',
+            turnDiffs,
+          },
+          messages: (async function* () {
+            yield* messages;
+          })(),
+        };
+      })(),
+    }),
+    undefined,
+    { writerPrincipal: 'daemon' },
+  );
   const indexes = await storage.indexes();
   const tab = indexes.live.tabs.find((entry) => entry.id === CHAT_ID);
   if (Object.keys(tab?.turnDiffs ?? {}).length !== turns)
     throw new Error('Turn cards fixture did not keep its turn diffs');
-  // The seed takes the scope's cross-process writer lock, which this harness
-  // process would hold until it exits; hand it back so main can write the
-  // scope after launch.
   await releaseChatScopeWriterLock(storage.directory);
 
   const reset = await fetch(
@@ -295,8 +256,6 @@ export async function prepareTurnCardsSharing(
     workspaceId,
     worktreeId,
     worktreeStorageKey,
-    // The worktree id share sources name: the UUID, or the storage key on a
-    // build from before CAN-8003 (see `publishSharedFiles`).
     sourceWorktreeId: worktreeId,
     turns,
     changedFiles: turns * CHANGED_FILES_PER_TURN,
@@ -326,14 +285,6 @@ async function mockCounters(apiKey) {
   return (await response.json()).counters;
 }
 
-/**
- * Shares the fixture's shared files. Main may still be applying the new
- * account when the first call arrives, so an unavailable answer retries.
- * A build from before CAN-8003 names worktrees by storage key, not UUID, so
- * it can't find the UUID's worktree: the sources then name the storage key,
- * here and in the direct round trips, and the pair against such a baseline
- * (CAN-8327) runs the same journey.
- */
 async function publishSharedFiles(page, fixture) {
   const deadline = Date.now() + PUBLISH_TIMEOUT_MS;
   for (const relativePath of fixture.sharedPaths) {
@@ -377,11 +328,6 @@ async function publishSharedFiles(page, fixture) {
   }
 }
 
-/**
- * Counts and times every `findBySource` main serves, on its own handler, so
- * a production bundle reports them too: calls, failures, the most in flight
- * at once, and each call's time in main.
- */
 async function countFindBySource(electronApp) {
   const wrapped = await electronApp.evaluate(
     ({ ipcMain }, { channel, key }) => {
@@ -435,7 +381,6 @@ function findBySourceState(electronApp) {
   );
 }
 
-/** The chips, share states and changed-file rows the transcript shows. */
 function cardCounts(page) {
   return page.evaluate(() => ({
     cards: document.querySelectorAll('[data-testid="turn-files"]').length,
@@ -455,10 +400,6 @@ function cardCounts(page) {
   }));
 }
 
-/**
- * No lookup in flight or started for SETTLE_QUIET_MS, and the cards'
- * counts unchanged as long. Returns how long that took, quiet time included.
- */
 async function waitUntilSettled(page, electronApp, label) {
   const startedAt = Date.now();
   let last = '';
@@ -484,11 +425,6 @@ async function waitUntilSettled(page, electronApp, label) {
   }
 }
 
-/**
- * Marks the transcript scroller and finds a point over it but outside every
- * turn card, so the fixed pointer never hovers a changed-file row into its
- * diff preview while the transcript moves under it.
- */
 async function scrollTarget(page) {
   const target = await page.evaluate(
     ({ selector, mark }) => {
@@ -534,7 +470,6 @@ function scrollPosition(page) {
   }, SCROLL_MARK);
 }
 
-/** Wheel-scrolls to the transcript's top or end; returns the steps taken. */
 async function wheelToEnd(page, direction) {
   const startedAt = performance.now();
   for (let steps = 0; steps < SCROLL_MAX_STEPS; steps += 1) {
@@ -543,7 +478,6 @@ async function wheelToEnd(page, direction) {
       startedAt + (steps + 1) * SCROLL_INTERVAL_MS - performance.now();
     if (wait > 0) await delay(wait);
     const position = await scrollPosition(page);
-    // A missing scroller is a failed pass, never an end reached.
     if (position === null)
       throw new Error(
         `${TURN_CARDS_SHARING_SCENARIO}: the transcript scroller went away mid-scroll`,
@@ -559,7 +493,6 @@ async function wheelToEnd(page, direction) {
   );
 }
 
-/** Runs in the renderer: `count` direct lookups of `source`, timed. */
 async function probeFindBySource({ source, count }) {
   const durations = [];
   for (let call = 0; call < count; call += 1) {
@@ -580,10 +513,6 @@ function percentile(values, fraction) {
   ];
 }
 
-/**
- * Definitions with the harness helpers injected, so this file never imports
- * `scenarios.mjs`, which imports it.
- */
 export function turnCardsSharingScenarios({
   recordTask,
   recordFrameWindow,
@@ -604,10 +533,6 @@ export function turnCardsSharingScenarios({
           worktreeId,
           worktreeStorageKey,
         }),
-      // Not timed: a real account signed in (a production bundle comes up as
-      // a guest, which gets no Share controls), the shared files published,
-      // the chat open at its last turn with every card collapsed, and main's
-      // lookups counted from here on.
       beforeCapture: async ({ page, app, electronApp, fixture }) => {
         await app.waitForShell({ timeout: 60_000 });
         fixture.apiKey = await signInRealCloudAccount(page, electronApp, {
@@ -634,8 +559,6 @@ export function turnCardsSharingScenarios({
       run: async ({ page, electronApp, tasks, fixture }) => {
         const settle = {};
         await recordTask(tasks, 'turn_cards_expand', async () => {
-          // One card per painted frame, as a person expands them, not one
-          // commit that mounts every card's files at once.
           const expanded = await page.evaluate(async () => {
             const toggles = document.querySelectorAll(
               '[data-testid="turn-files"] button[aria-label="Expand changed files"]',
@@ -699,8 +622,6 @@ export function turnCardsSharingScenarios({
         const lookups = await findBySourceState(electronApp);
         const mockAfter = await mockCounters(fixture.apiKey);
 
-        // Direct round trips, the same on a build whose cards look nothing
-        // up: one shared source and one that is not, each PROBE_CALLS times.
         const probes = {};
         for (const [kind, relativePath] of [
           ['shared', fixture.sharedPaths[0]],
@@ -734,8 +655,6 @@ export function turnCardsSharingScenarios({
             settleMs: { beforeCapture: fixture.settleBeforeMs, ...settle },
             cardsAfterUp: afterUp,
             cardsAfterDown: afterDown,
-            // The cards' own lookups: every call main served from the open
-            // chat to the end of the second pass, before the direct probes.
             findBySource: {
               calls: lookups.calls,
               failures: lookups.failures,

@@ -34,24 +34,8 @@ import {
   type AuditJournalItem,
 } from './audit-event-journal';
 
-/**
- * The read side of one ingest host's audit and usage stores. The host that
- * writes them serves the reads, so every client reads the same records and
- * the same aggregation; nothing is copied or recounted here.
- */
 export interface ObservabilityReadModel {
-  /**
-   * The overview as the host holds it now. The audit events stream opens and
-   * re-bases on it in step with its journal, so it is read synchronously.
-   */
   loadAuditOverview(): ObservabilityAuditOverview;
-  /**
-   * The overview `core.observability.summary.get` answers, when the host
-   * reads it elsewhere (CAN-9913: Electron main reads it on its daemon).
-   * Without it the query answers `loadAuditOverview()`. `prepare` runs on
-   * the rows read before they are accepted, so work it awaits (an owner
-   * lookup) is covered by the same freshness check as the read.
-   */
   readAuditOverview?(
     prepare?: (overview: ObservabilityAuditOverview) => Promise<void>,
   ): Promise<ObservabilityAuditOverview>;
@@ -95,7 +79,6 @@ export interface CoreObservabilityHandlers {
 }
 
 export interface CoreObservabilityHandlerOptions {
-  /** Names this host's audit journal; defaults to a random epoch. */
   readonly epoch?: string;
   readonly journalCapacity?: number;
 }
@@ -161,25 +144,12 @@ async function summaryGet(
 type AuditEventsStreamHandler =
   ObservabilityStreamHandlers['core.observability.audit.events'];
 
-/**
- * What the audit events stream reads: the overview as the host holds it now,
- * read synchronously in step with the journal, and the changes it publishes.
- * An ingest host's read model is one; so is a core that holds the changes an
- * ingest host publishes to it (CAN-9905).
- */
 export interface AuditEventSource {
   loadAuditOverview(): ObservabilityAuditOverview;
   getRetentionDays(): number;
   subscribe(listener: (event: AuditFeedEvent) => void): () => void;
 }
 
-/**
- * `core.observability.audit.events` over one source. The stream opens with
- * the overview and then sends each audit change the source publishes; a
- * client that reconnects with its last cursor gets every entry that changed
- * meanwhile in its latest state, so terminal states are never lost to a
- * disconnect. One journal serves every stream; it is made on the first.
- */
 export function createAuditEventsStreamHandler(
   source: AuditEventSource,
   options: CoreObservabilityHandlerOptions = {},
@@ -236,8 +206,6 @@ export function createAuditEventsStreamHandler(
     }
 
     let stop = (): void => undefined;
-    // The sink refuses items once the stream has ended, including when a
-    // slow client overflows its buffer.
     stop = journalSource.listen((item) => {
       if (!emit(item)) stop();
     });
@@ -245,11 +213,6 @@ export function createAuditEventsStreamHandler(
   };
 }
 
-/**
- * `core.observability.*` over one ingest host's stores (CAN-4137). Reads go
- * to the host's read model; the audit events stream journals the changes the
- * host publishes (see {@link createAuditEventsStreamHandler}).
- */
 export function createCoreObservabilityHandlers(
   model: ObservabilityReadModel,
   options: CoreObservabilityHandlerOptions = {},

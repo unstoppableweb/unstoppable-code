@@ -1,10 +1,3 @@
-// Proposed target: packages/code-graph/src/resolve/
-// resolution-dependency-index.ts
-//
-// Closure-owned consumer of the capture worker's schema-v5 writer/metadata
-// API. Parent engine integration supplies the before/after fact keys and the
-// compatibility snapshot read before fact writes begin.
-
 import {
   CODE_GRAPH_SYMBOL_KINDS,
   type CodeGraphSymbolKind,
@@ -44,59 +37,41 @@ export type ResolutionClosureFallbackReason =
   | 'unsupported-capture';
 
 export interface ResolutionClosureCounters {
-  /** Distinct changed/deleted/consumer source IDs discovered by closure. */
   visitedSourceFiles: number;
-  /** Distinct (dependencyKind, dependencyKey) addresses enqueued/visited. */
   visitedDependencyKeys: number;
-  /** Reverse-index rows returned from resolution_dependencies. */
   reverseOwnersRead: number;
-  /** Current producer facts enumerated for changed files and fresh owners. */
   producerKeysRead: number;
-  /** Changed symbol IDs admitted for owner lookup or cap decision. */
   changedSymbolIdsVisited: number;
-  /** CALLS/TESTED_BY source-file rows returned across symbol queries. */
   changedSymbolSourceFilesRead: number;
 }
 
 export type ResolutionClosureResult =
   | {
       mode: 'incremental';
-      /** Exact set passed to scoped W2 reset; [] means no reset. */
       resetSourceFileIds: readonly string[];
-      /** Files whose dependency rows must be replaced, including deletions. */
       dependencyReplacementFileIds: readonly string[];
       counters: ResolutionClosureCounters;
       fallbackReason: null;
-      /** Set only by the pass runner from actual W2 enumeration counters. */
       fullPassInspectedSourceFiles: null;
     }
   | {
       mode: 'full';
-      /** Absence means full-repository resolution; never a truncated scope. */
       resetSourceFileIds: undefined;
-      /** Full capture replaces all rows; no partial replacement list exists. */
       dependencyReplacementFileIds: undefined;
       counters: ResolutionClosureCounters;
       fallbackReason: ResolutionClosureFallbackReason;
-      /** The parent pass runner fills this only from its actual source scan. */
       fullPassInspectedSourceFiles: number | null;
     };
 
 export interface ResolutionClosureSeeds {
-  /** Public repoId selects metadata/keys; SQL uses repositoryRowId(repoId). */
   repoId: string;
   rootPath: string;
   changedFileIds: readonly string[];
   deletedFileIds?: readonly string[];
-  /** Every old and new external/fact key from the parent pre/post emitter. */
   changedDependencyKeys?: readonly ResolutionDependencyKey[];
-  /** All changed symbol IDs, including surviving IDs whose membership changed. */
   changedSymbolIds?: readonly string[];
-  /** This snapshot was checked before the facts writer invalidated metadata. */
   priorCompatibleMetadata: ResolutionDependencyCaptureMetadata | null;
-  /** Global namespaces/configuration explicitly choose a repo-wide full pass. */
   repositoryGlobalChange?: boolean;
-  /** Custom grammar, parse degradation, or nonlocalizable resolver input. */
   unsupportedCapture?: boolean;
 }
 
@@ -105,18 +80,12 @@ export interface ResolutionDependencyOwner {
   sourceFileId: string;
 }
 
-/**
- * Implemented by the schema-v5 index reader or a deterministic in-memory
- * oracle. `producerKeys` are outputs of a file, not observations owned by its
- * input edges. This distinction is what allows alias/barrel fixed points.
- */
 export interface ResolutionDependencyClosureIndex {
   producerKeys(sourceFileId: string): readonly ResolutionDependencyKey[];
   reverseOwners(
     key: ResolutionDependencyKey,
   ): readonly ResolutionDependencyOwner[];
   sourceFilesUsingChangedSymbol(symbolId: string): readonly string[];
-  /** All source owners that may need retirement on repository-only fallback. */
   dependencySourceFileIds(): readonly string[];
 }
 
@@ -164,7 +133,6 @@ function compareKeys(
     : compareText(left.dependencyKey, right.dependencyKey);
 }
 
-/** A bounded deterministic min-heap avoids insertion-order-dependent closure. */
 class DependencyKeyQueue {
   private readonly heap: ResolutionDependencyKey[] = [];
 
@@ -273,7 +241,6 @@ function fullClosure(
   };
 }
 
-/** Schema-v5 reverse index reader; repository_id is opaque, never public ID. */
 export class SqliteResolutionDependencyIndex implements ResolutionDependencyClosureIndex {
   private readonly repositoryId: string;
 
@@ -284,12 +251,6 @@ export class SqliteResolutionDependencyIndex implements ResolutionDependencyClos
     this.repositoryId = repositoryRowId(repoId);
   }
 
-  /**
-   * Produce current provider addresses from canonical facts. This is not a
-   * query of resolution_dependencies: resolver rows are consumer observations
-   * and may be edge-owned (`source_edge_id <> ''`). Deleted providers rely on
-   * the parent's old+new pre/post changedDependencyKeys.
-   */
   public producerKeys(
     sourceFileId: string,
   ): readonly ResolutionDependencyKey[] {
@@ -353,7 +314,6 @@ export class SqliteResolutionDependencyIndex implements ResolutionDependencyClos
     return Array.from(keys.values()).sort(compareKeys);
   }
 
-  /** Reverse lookup is by (kind,key), preserving independent repo identity. */
   public reverseOwners(
     key: ResolutionDependencyKey,
   ): readonly ResolutionDependencyOwner[] {
@@ -401,12 +361,6 @@ export class SqliteResolutionDependencyIndex implements ResolutionDependencyClos
     );
   }
 
-  /**
-   * A symbol target can change membership without changing a call's source
-   * facts. Include old persisted CALLS callers and generated TESTED_BY owners;
-   * TESTED_BY source_file_id is the test source file. Newly possible matches
-   * are found through the parent's old+new store-symbols-by-kind-name keys.
-   */
   public sourceFilesUsingChangedSymbol(symbolId: string): readonly string[] {
     const rows = this.db
       .prepare(
@@ -429,11 +383,6 @@ export class SqliteResolutionDependencyIndex implements ResolutionDependencyClos
   }
 }
 
-/**
- * Follow old observed inputs to owner files, then follow each owner's current
- * producer outputs. The heap makes traversal independent of seed input order;
- * visited-address and visited-file sets terminate alias/star cycles.
- */
 export function computeAffectedResolutionClosure(
   index: ResolutionDependencyClosureIndex,
   seeds: ResolutionClosureSeeds,

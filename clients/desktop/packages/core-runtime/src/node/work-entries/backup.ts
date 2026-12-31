@@ -33,51 +33,26 @@ import {
 import type { WorkEntryRegistryRow } from './registry';
 import type { WorkEntryRepository } from './repository';
 
-/*
- * Backup and restore of the Work Entry registries (CAN-4476): every
- * `<container>/<workspace>/<fileName>` the work_entries row's patterns match,
- * under one namespace_backup record. Copies are taken in each workspace's
- * repository queue and restored through its raw install, so this module never
- * writes the row. Dormant: no production code calls it, and it issues a
- * record only while the row is required_before_flip.
- */
-
 export const WORK_ENTRIES_NAMESPACE_ID = 'work_entries';
-/** The rollback migration each record names: {@link restoreWorkEntryRegistriesBackup}. */
 export const WORK_ENTRIES_ROLLBACK_MIGRATION =
   'restoreWorkEntryRegistriesBackup';
-/** Data-root-relative folder holding one folder per backup. */
 export const WORK_ENTRIES_BACKUPS_FOLDER = 'backups/work-entries';
-/** The row's patterns are `<data>/<container>/{}/<fileName>`. */
 const CONTAINERS: readonly string[] = ['app-workspaces', 'workspaces'];
-/** In the backup folder while a restore from it is unfinished. */
 const RESTORE_JOURNAL = 'restore-journal.json';
-/** No dots, so no name is one of the dotted folders and files placed beside a backup. */
 const BACKUP_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 interface RegistryOptions<Row extends WorkEntryRegistryRow> {
   readonly dataRoot: string;
-  /** The registry's name in each workspace folder: `work-entries.json`. */
   readonly fileName: string;
   readonly repository: Pick<
     WorkEntryRepository<Row>,
     'transact' | 'installRaw'
   >;
-  /**
-   * The data-root-relative, slash-separated path the repository writes for a
-   * workspace; it may throw for a folder name that is no workspace id. A
-   * registry elsewhere, such as a stale `workspaces/app-advisor` copy, has
-   * no writer.
-   */
   readonly registryPathOf: (workspaceId: string) => string;
-  /** Trusted host proof that a path is outside every checkout. */
   readonly isOutsideCheckouts: (dataRootRelativePath: string) => boolean;
-  /** The secure-files port's `syncDirectory`; anything but `flushed` refuses. */
   readonly syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>;
-  /** Host fact: a file flush needs a handle opened for writing (Windows). */
   readonly flushRequiresWriteHandle: boolean;
-  /** The ownership rows records are checked against. */
   readonly ownership?: readonly StorageOwnershipRow[];
   readonly clock?: () => number;
 }
@@ -85,13 +60,10 @@ interface RegistryOptions<Row extends WorkEntryRegistryRow> {
 export interface WorkEntryBackupOptions<
   Row extends WorkEntryRegistryRow,
 > extends RegistryOptions<Row> {
-  /** The backup's folder name under {@link WORK_ENTRIES_BACKUPS_FOLDER}. */
   readonly name: string;
-  /** The registry codec's parse; the restore test compares through it. */
   readonly parse: (text: string) => unknown;
 }
 
-/** What a confirmed restore is about to replace, logged before any change. */
 export interface WorkEntryNewerLoss {
   readonly backupPath: string;
   readonly files: readonly string[];
@@ -100,11 +72,6 @@ export interface WorkEntryNewerLoss {
 export interface WorkEntryRestoreOptions<
   Row extends WorkEntryRegistryRow,
 > extends RegistryOptions<Row> {
-  /**
-   * Restores over registries changed since the backup, setting them aside.
-   * Only a person's explicit confirmation sets it; never choose it
-   * automatically. `log` records the loss before anything changes.
-   */
   readonly acceptNewerLoss?: {
     readonly confirmedBy: 'person';
     readonly log: (loss: WorkEntryNewerLoss) => void;
@@ -112,19 +79,12 @@ export interface WorkEntryRestoreOptions<
 }
 
 export interface WorkEntryRestoreResult {
-  /** Registries this run installed. */
   readonly restored: readonly string[];
-  /** Data-root-relative folder holding the replaced registries, if any. */
   readonly setAside?: string;
-  /**
-   * Backed-up registries no writer serves or whose workspace folder is gone.
-   * Workspace folders are outside this namespace, so none is recreated.
-   */
   readonly notInstalled: readonly string[];
 }
 
 interface Registry {
-  /** Data-root-relative: `<container>/<workspaceId>/<fileName>`. */
   readonly path: string;
   readonly workspaceId: string;
 }
@@ -144,7 +104,6 @@ function confirmedFlush(
   };
 }
 
-/** Flushes `from` and each folder above it, up to and including `top`. */
 async function flushUpTo(
   from: string,
   top: string,
@@ -164,7 +123,6 @@ function sha256(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-/** A file's sha256, or undefined when nothing is there. */
 async function fileDigest(path: string): Promise<string | undefined> {
   const manifest = await fileSetManifest(path);
   if (manifest.kind === 'directory')
@@ -200,7 +158,6 @@ function isServed(
   }
 }
 
-/** Every registry the row's patterns match under `root`, refusing symbolic links. */
 async function findRegistries(
   root: string,
   fileName: string,
@@ -227,7 +184,6 @@ async function findRegistries(
   return found;
 }
 
-/** A backup folder's registries and their sha256, unless it holds anything else. */
 function backedUpRegistries(
   copy: FileSetManifest,
   fileName: string,
@@ -252,7 +208,6 @@ function parsesEqual(
   restored: Uint8Array,
   live: Uint8Array,
 ): boolean {
-  // Decoded as the repository's raw install decodes before it parses.
   const decode = (bytes: Uint8Array): string =>
     new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
   try {
@@ -262,16 +217,6 @@ function parsesEqual(
   }
 }
 
-/**
- * Take a verified backup of every Work Entry registry into
- * `<WORK_ENTRIES_BACKUPS_FOLDER>/<name>` and return its `namespace_backup`
- * record. Each served registry is copied and flushed in its workspace's
- * queue; one no writer serves is copied as it is. The copy is checked against
- * the bytes read and restore-tested into a scratch folder, compared byte for
- * byte and through `parse`, so a registry that does not parse refuses the
- * backup: its restore could not install it. A failed backup removes what it
- * wrote.
- */
 export async function backupWorkEntryRegistries<
   Row extends WorkEntryRegistryRow,
 >(options: WorkEntryBackupOptions<Row>): Promise<NamespaceBackupRecord> {
@@ -288,7 +233,6 @@ export async function backupWorkEntryRegistries<
   if (pathError !== undefined) throw unverified(pathError);
   const root = options.dataRoot;
   const base = await resolveInsideDataRoot(root, backupPath);
-  // A backup never replaces anything, an earlier backup included.
   if (await isOccupied(base))
     throw unverified('The backup path already exists.');
   const createdAt = new Date(clock()).toISOString();
@@ -301,7 +245,6 @@ export async function backupWorkEntryRegistries<
         const bytes = await readFile(hostPath(root, registry.path)).catch(
           whenMissing(null),
         );
-        // Removed with its workspace since it was found.
         if (bytes === null) return;
         const target = hostPath(base, registry.path);
         await mkdir(dirname(target), { recursive: true });
@@ -323,10 +266,8 @@ export async function backupWorkEntryRegistries<
       })
     )
       throw unverified('The copy does not match the registries.');
-    // Walk order lists each folder before its children; flush them first.
     for (const folder of [...manifest.directories].reverse())
       await flush(hostPath(base, folder));
-    // Each folder's entry is in its parent, up to the data root.
     await flushUpTo(base, await realpath(root), flush);
     const digest = fileSetDigest(manifest);
 
@@ -366,12 +307,9 @@ export async function backupWorkEntryRegistries<
   }
 }
 
-/** An unfinished restore. */
 interface Journal {
   readonly digest: string;
-  /** Each target registry's sha256 before the restore began, when present. */
   readonly before: ReadonlyMap<string, string>;
-  /** Data-root-relative set-aside folder beside the backup folder. */
   readonly aside: string;
 }
 
@@ -379,11 +317,6 @@ function isFields(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * The journal of an unfinished restore from `backupPath`. One this build
- * can't read, or one for another record, refuses the restore; it is never
- * resumed or rewritten.
- */
 async function readJournal(
   path: string,
   backupPath: string,
@@ -425,7 +358,6 @@ async function writeJournal(
   flush: Flush,
   writeHandle: boolean,
 ): Promise<void> {
-  // Beside the backup folder: a leftover inside it would fail its digest.
   const temporary = `${dirname(path)}.restore-journal-${randomUUID()}.tmp`;
   const { digest, before, aside } = journal;
   await writeFile(
@@ -443,7 +375,6 @@ async function writeJournal(
   await flush(dirname(path));
 }
 
-/** Whether the workspace folder is there; a symbolic link refuses the restore. */
 async function hasWorkspaceFolder(
   root: string,
   { path }: Registry,
@@ -458,16 +389,6 @@ async function hasWorkspaceFolder(
   return true;
 }
 
-/**
- * The rollback migration the row's records name. It checks the backup against
- * its record and the live registries against the backup before changing
- * anything. Registries that differ are refused unless a person confirmed the
- * loss. Each registry installs through the repository's `installRaw`, whose
- * `beforeInstall` sets the replaced bytes aside beside the backup in the same
- * queue slot, so no write lands unsaved between them; nothing is deleted. A
- * journal in the backup folder marks the restore unfinished until every
- * registry is in place, so an interrupted restore completes when rerun.
- */
 export async function restoreWorkEntryRegistriesBackup<
   Row extends WorkEntryRegistryRow,
 >(
@@ -533,8 +454,6 @@ export async function restoreWorkEntryRegistriesBackup<
           now.get(path) === progress.get(path) || now.get(path) === want,
       )
     ) {
-      // Installing where no registry is, or was when a restore began, loses
-      // nothing.
       const files = pending
         .filter(({ path }) => now.has(path) || progress?.has(path) === true)
         .map(({ path }) => path);
@@ -546,7 +465,6 @@ export async function restoreWorkEntryRegistriesBackup<
           );
         options.acceptNewerLoss.log({ backupPath, files });
       }
-      // A confirmed restart keeps the earlier set-aside folder.
       const asideBase = `${backupPath}.pre-restore-${String(clock())}`;
       let aside = asideBase;
       for (let n = 1; await isOccupied(hostPath(root, aside)); n += 1)
@@ -583,8 +501,6 @@ export async function restoreWorkEntryRegistriesBackup<
       await flush(dirname(live));
       restored.push(path);
     }
-    // Read back before the journal goes, so no misstep that didn't throw
-    // becomes a finished restore.
     for (const { path, sha256: want } of targets)
       if ((await fileDigest(hostPath(root, path))) !== want)
         throw unverified('The restored registries do not match the backup.');

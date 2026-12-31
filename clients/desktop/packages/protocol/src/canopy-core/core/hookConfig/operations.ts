@@ -32,13 +32,6 @@ import {
   CoreWorkspacePluginSelectionsSchema,
 } from '../workspace/guarded-commands';
 
-/*
- * `core.hookConfig.*` operations (CAN-9909 / CAN-3166): hooks configuration
- * and worktree pause settings served by `core-daemon` over W5 workspace
- * manifests, worktree lists, layered `canopy.json` sources, and persisted PR
- * tracking snapshots. All operations are core-only and path-free.
- */
-
 export const CORE_HOOK_CONFIG_GRANTS = {
   read: 'core.hookConfig.read',
   write: 'core.hookConfig.write',
@@ -79,11 +72,8 @@ const maxStr = (max: number): z.ZodString => z.string().max(max);
 const optBool = (): z.ZodOptional<z.ZodBoolean> => z.boolean().optional();
 const optStr = (max: number): z.ZodOptional<z.ZodString> => str(max).optional();
 
-/** Identifier charset matching desktop `validateId`. */
 const slug = str(512).regex(/^[a-z0-9][a-z0-9-]*$/);
 const revision = z.number().int().nonnegative();
-// Composite hook keys include target + optional repoId + triggerName
-// (`workspace-repo:<slug(<=512)>:<triggerName(<=512)>` -> max 1040 chars).
 const hookKeySchema = str(1088);
 const keyedMeta = CanopyRequestMetadataSchema.extend({
   idempotencyKey: str(512),
@@ -222,7 +212,6 @@ export const CoreHookConfigSummarySchema = s({
   worktreeLocalId: slug,
   hookId: hookKeySchema,
   hookKey: hookKeySchema,
-  // Accommodates `repoName (<=1024) + " — " (3) + triggerName (<=512)`.
   name: str(2048),
   triggerName: str(512),
   target: CoreHookConfigTargetKindSchema,
@@ -233,8 +222,6 @@ export const CoreHookConfigSummarySchema = s({
   runDisabled: optBool(),
   runDisabledReason: optStr(512),
 });
-
-// --- core.hookConfig.sources.list ------------------------------------------
 
 const coreHookConfigSourceTargetSchema = z.discriminatedUnion('kind', [
   s({
@@ -270,8 +257,6 @@ export const CoreHookConfigSourcesListParamsSchema = s({
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
-// Up to 3 hook layers (repo canopy.json, workspace manifest, machine-local
-// overrides) can each contribute up to CORE_WORKSPACE_HOOK_MAP_MAX_ENTRIES.
 const CORE_HOOK_CONFIG_SOURCES_MAX_ITEMS =
   CORE_WORKSPACE_HOOK_MAP_MAX_ENTRIES * 4;
 
@@ -280,8 +265,6 @@ export const CoreHookConfigSourcesListResultSchema = s({
     .array(coreHookConfigSourceSchema)
     .max(CORE_HOOK_CONFIG_SOURCES_MAX_ITEMS),
 });
-
-// --- core.hookConfig.list & paused.get -------------------------------------
 
 const worktreeQueryShape = {
   workspaceId: slug,
@@ -306,8 +289,6 @@ export const CoreHookConfigPausedGetResultSchema = s({
   pausedHookKeys: z.array(hookKeySchema),
 });
 
-// --- core.hookConfig.save --------------------------------------------------
-
 export const CoreHookConfigSaveParamsSchema = s({
   workspaceId: slug,
   expectedRevision: revision.optional(),
@@ -325,8 +306,6 @@ export const CoreHookConfigSaveParamsSchema = s({
 });
 
 export const CoreHookConfigSaveResultSchema = s({ saved: z.literal(true) });
-
-// --- core.hookConfig.delete ------------------------------------------------
 
 export const CoreHookConfigDeleteParamsSchema = s({
   workspaceId: slug,
@@ -346,8 +325,6 @@ export const CoreHookConfigDeleteParamsSchema = s({
 });
 
 export const CoreHookConfigDeleteResultSchema = s({ deleted: z.literal(true) });
-
-// --- core.hookConfig.pause.change & core.hookConfig.pause.set --------------
 
 export const CoreHookConfigPauseChangeParamsSchema = s({
   workspaceId: slug,
@@ -376,8 +353,6 @@ export const CoreHookConfigPauseResultSchema = s({
   changed: z.boolean(),
 });
 
-// --- Errors ----------------------------------------------------------------
-
 export const CoreHookConfigQueryErrorSchema = CanopyErrorPayloadSchema.extend({
   code: z.enum(CORE_HOOK_CONFIG_QUERY_ERROR_CODES).optional(),
   retry: CanopyQueryRetryDirectiveSchema,
@@ -392,8 +367,6 @@ export const CoreHookConfigPauseErrorSchema = CanopyErrorPayloadSchema.extend({
   code: z.enum(CORE_HOOK_CONFIG_PAUSE_ERROR_CODES).optional(),
   retry: CanopyKeyedRetryDirectiveSchema,
 });
-
-// --- Types -----------------------------------------------------------------
 
 export type CoreHookConfigSummary = z.output<
   typeof CoreHookConfigSummarySchema
@@ -437,8 +410,6 @@ export type CoreHookConfigPauseSetParams = z.output<
 export type CoreHookConfigPauseResult = z.output<
   typeof CoreHookConfigPauseResultSchema
 >;
-
-// --- Operation registries --------------------------------------------------
 
 const hookQuery = <P extends z.ZodType, R extends z.ZodType>(
   params: P,

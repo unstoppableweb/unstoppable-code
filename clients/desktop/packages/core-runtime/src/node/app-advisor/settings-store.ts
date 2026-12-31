@@ -55,7 +55,6 @@ function resolveAutoArchiveDays(
     : null;
 }
 
-/** Normalizes `settings.json` identically to Electron main's `normalizeSettings`. */
 export function normalizeAppAdvisorWorkspaceSettings(
   value: unknown,
 ): AppAdvisorWorkspaceSettings {
@@ -89,33 +88,20 @@ export function normalizeAppAdvisorWorkspaceSettings(
 }
 
 export interface AppAdvisorSettingsStoreOptions {
-  /** Canonical daemon data root. */
   readonly dataRoot: string;
-  /** Host platform supplied by `PlatformServices.os`; defaults to `'linux'`. */
   readonly platform?: NodeJS.Platform;
-  /** Directory flush callback; defaults to platform `syncDirectory`. */
   readonly syncDirectory?: (directoryPath: string) => Promise<void>;
-  /** Best-effort warning sink for non-fatal directory flush failures. */
   readonly warn?: (message: string, error?: unknown) => void;
-  /**
-   * Stamps `lastTouchedAt` on every live Work Entry in `app-advisor` when a
-   * save turns Auto Delete from off to on (matching `touchAllWorkspaceTargets`).
-   * `options.assertCanCommit` runs inside the registry transaction after lock
-   * acquisition and at rename (including Windows retries) so an expired or
-   * cancelled request never mutates `work-entries.json`.
-   */
   readonly touchAllWorkEntries: (
     touchedAt: string,
     options?: { readonly assertCanCommit?: () => void },
   ) => Promise<void>;
-  /** Optional clock seam for deterministic baseline timestamps in tests. */
   readonly now?: () => number;
 }
 
 export interface AppAdvisorSettingsStore {
   readonly settingsFilePath: string;
   read(): Promise<AppAdvisorWorkspaceSettings>;
-  /** Serialize retention with settings saves so a newer interval cannot overtake the sweep. */
   load<T>(
     apply: (current: AppAdvisorWorkspaceSettings) => Promise<T>,
   ): Promise<T>;
@@ -125,10 +111,6 @@ export interface AppAdvisorSettingsStore {
   ): Promise<AppAdvisorWorkspaceSettings>;
 }
 
-/**
- * Single-writer store for `<data>/app-workspaces/app-advisor/settings.json`
- * (`app_advisor_settings`, CAN-9910).
- */
 export function createAppAdvisorSettingsStore(
   options: AppAdvisorSettingsStoreOptions,
 ): AppAdvisorSettingsStore {

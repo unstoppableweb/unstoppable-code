@@ -3,15 +3,9 @@ import {
   startDesktopOperation,
   succeedDesktopOperation,
 } from '@canopy/desktop-instrumentation/node';
+import type { BotWorkPanelEntryPoint } from '@canopy/desktop-shared/lib/bot-work';
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import type { BotWorkStatus } from '@canopy/protocol/canopy-core';
-
-/*
- * Bot work product events (CAN-10696). Each carries the Bot's kind
- * (`default` for the Orchestrator, `custom` otherwise) and fixed values only:
- * never a Bot's name, an item's text or a suggestion. Capture follows the
- * desktop's product-event consent; telemetry never affects the work.
- */
 
 type BotKind = 'default' | 'custom';
 
@@ -41,9 +35,7 @@ function send(
     const full = { ...context, bot_kind: botKind(botId) };
     startDesktopOperation(operation, { operationKey, context: full });
     succeedDesktopOperation(operation, { operationKey, context: full });
-  } catch {
-    // Telemetry never affects the work.
-  }
+  } catch {}
 }
 
 const CLOSED: ReadonlySet<BotWorkStatus> = new Set([
@@ -54,7 +46,7 @@ const CLOSED: ReadonlySet<BotWorkStatus> = new Set([
 
 export function recordBotWorkPanelView(
   botId: string,
-  entryPoint: 'header' | 'chat_line' | 'check_in_card',
+  entryPoint: BotWorkPanelEntryPoint,
 ): void {
   send('canopy.bot_work_panel_view', botId, { entry_point: entryPoint });
 }
@@ -70,10 +62,6 @@ export function recordBotCheckInsUpdate(
   });
 }
 
-/**
- * After a change to one item: created, and closed when this change moved it
- * to a closed status.
- */
 export function recordBotWorkItemChange(
   botId: string,
   change: {

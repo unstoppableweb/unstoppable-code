@@ -26,7 +26,6 @@ const PROBE_LISTENER_EVENTS = [
   'pointerdown',
   'pointerup',
 ];
-/** Accessible names that come from an attribute the model already exposes. */
 const ATTRIBUTE_NAME_SOURCES = new Set([
   'aria-label',
   'title',
@@ -34,14 +33,12 @@ const ATTRIBUTE_NAME_SOURCES = new Set([
   'placeholder',
   'aria-placeholder',
 ]);
-/** Text leaves carry raw page text, including a secret field's contents. */
 const TEXT_ROLES = new Set(['StaticText', 'InlineTextBox', 'LineBreak']);
 
 interface CachedAXNode {
   backendNodeId?: number;
   role?: string;
   name?: string;
-  /** Whether the name came only from an exposed attribute. */
   attributeName: boolean;
 }
 
@@ -59,7 +56,6 @@ function decodeAXText(value: unknown): string | undefined {
   return readCDPString(value.value);
 }
 
-/** The winning name source: the first one with a value that is not superseded. */
 function isAttributeName(name: unknown): boolean {
   if (!isCDPRecord(name)) return false;
   const sources = readCDPArray(name.sources);
@@ -100,12 +96,6 @@ function frameRedaction(
   return { modelIds, sensitiveIds, hasSecrets: frame.hasSecrets };
 }
 
-/**
- * Keeps a name only for a model element that is not secret and has no secret
- * descendant. Text leaves never keep names. In a frame with any secret, only
- * names from an exposed attribute survive: content and `aria-labelledby` or
- * `<label>` names can carry a secret field's live value.
- */
 function redactAXNodes(
   nodes: CachedAXNode[],
   redaction: FrameRedaction,
@@ -162,11 +152,6 @@ async function fetchAccessibility(
   }
 }
 
-/**
- * Fetches `Accessibility.getFullAXTree` per frame and caches it per document.
- * Names are redacted before they are cached and again on every read, so the
- * cache never holds a name the current secret state would withhold.
- */
 export async function collectAccessibility(
   deps: PageModelDeps,
   frames: FrameFacts[],
@@ -218,25 +203,9 @@ type ListenerScan =
   | { kind: 'scanned'; hits: ListenerHit[] }
   | { kind: 'skipped'; reason: string };
 
-/** Deepest element path accepted from a scan; anything longer is dropped. */
 const MAX_LISTENER_PATH_DEPTH = 512;
 const ELEMENT_NAME = /^[a-z][a-z0-9-]*$/i;
 
-/**
- * The scan runs in the page's main world: `getEventListeners` reports only
- * listeners registered from the context it is called in, so an isolated
- * world sees none (verified in Chromium). Page scripts there can replace
- * built-ins, so the host treats whatever comes back as untrusted: a throw
- * or a malformed result is a skipped frame, and only element paths are
- * read back, never page data.
- *
- * It first counts the elements of the document and its open shadow roots
- * (closed roots are unreachable from script), stopping as soon as there are
- * more than 10,000, then looks for click-like listeners until 100 elements
- * have one. A path climbs `parentNode` to its scope root, counting each
- * step among same-name element siblings. Scope order: the document, then
- * each open shadow root as its host is reached, depth first.
- */
 function listenerExpression(): string {
   return `(() => {
     const events = ${JSON.stringify(PROBE_LISTENER_EVENTS)};
@@ -279,10 +248,6 @@ function listenerExpression(): string {
   })()`;
 }
 
-/**
- * Decodes a scan result through guards. Only `node_limit` is accepted as a
- * skip reason, so no page-chosen string reaches the model.
- */
 function decodeListenerScan(value: unknown): ListenerScan {
   const failed: ListenerScan = { kind: 'skipped', reason: 'scan_failed' };
   if (!isCDPRecord(value)) return failed;
@@ -329,7 +294,6 @@ function decodeListenerScan(value: unknown): ListenerScan {
   return { kind: 'scanned', hits };
 }
 
-/** The scan's scope order: the document, then open roots as discovered. */
 function listenerScopes(document: DomTreeNode): DomTreeNode[] {
   const scopes: DomTreeNode[] = [];
   const addScope = (root: DomTreeNode): void => {
@@ -375,12 +339,6 @@ function nodeForPath(
   return current;
 }
 
-/**
- * Runs the scan in one main world: the session's top frame without a
- * context id, any other frame in its default context. The evaluation is
- * silent and terminated by Chromium at the request timeout, so a page that
- * loops or throws cannot hold or fail the build.
- */
 async function listenerScanInMainWorld(
   deps: PageModelDeps,
   sessionId: string,
@@ -414,13 +372,6 @@ async function listenerScanInMainWorld(
   }
 }
 
-/**
- * Bounded click-listener detection (02's limits) in each frame's main
- * world. Hits are mapped to model nodes by walking the scan's paths over
- * the frame's own tree. A frame that shares its session with its parent
- * needs its main-world context id; without one it is skipped, never scanned
- * in an isolated world, where the page's listeners are invisible.
- */
 export async function collectListeners(
   deps: PageModelDeps,
   frames: FrameFacts[],

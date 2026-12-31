@@ -6,10 +6,6 @@ export {
   type GitCloneProgressUpdate,
 } from '@canopy/core-runtime/node/git';
 
-/**
- * True for stderr lines that only report progress, so failures can surface
- * the lines that explain them (`fatal: …`) without the progress noise.
- */
 export function isGitCloneProgressLine(line: string): boolean {
   const trimmed = line.trim();
   return (
@@ -20,10 +16,6 @@ export function isGitCloneProgressLine(line: string): boolean {
   );
 }
 
-/**
- * Remove URI user info before a remote is broadcast to renderers. Preserve
- * scp-style (`git@host:path`) remotes and local paths.
- */
 export function redactRemoteUrlCredentials(remoteUrl: string): string {
   const trimmed = remoteUrl.trim();
   if (!/^[a-z][a-z\d+.-]*:\/\//i.test(trimmed)) return trimmed;
@@ -38,12 +30,10 @@ export function redactRemoteUrlCredentials(remoteUrl: string): string {
   }
 }
 
-/** A display and destination name derived only from the remote path. */
 export function inferCloneRepoName(remoteUrl: string): string {
   return repositoryNameFromCloneUrl(redactRemoteUrlCredentials(remoteUrl));
 }
 
-/** Remove URI user info echoed inside git's explanatory stderr text. */
 export function redactRemoteUrlCredentialsInText(text: string): string {
   return text.replace(/\b([a-z][a-z\d+.-]*:\/\/)[^\s/?#'"<>]+@/gi, '$1');
 }

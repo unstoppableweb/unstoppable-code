@@ -12,23 +12,7 @@ import {
   type CodeGraphDatabase,
 } from './store/database';
 
-/**
- * Phase timings for one `CodeGraphEngine.buildOrUpdate`.
- *
- * Each phase's duration is written to `graph_metadata` as a
- * `build_timing:<name>` key when the phase ends, inside the build
- * transaction, so a graph always describes the build that last wrote it. A
- * build first deletes the previous build's keys: a key that is absent names a
- * phase the last build did not run. What only exists after the commit (its
- * duration, the WAL it left, the process's peak memory, and time to first
- * graph) is written in one small transaction right after it.
- *
- * Timing observes the build and never changes what a phase does; a failure to
- * record a timing never fails the build.
- */
-
 export const CODE_GRAPH_BUILD_TIMING_KEY_PREFIX = 'build_timing:';
-/** Written once, by the build that completes a database's first graph. */
 export const CODE_GRAPH_TIME_TO_FIRST_GRAPH_KEY = 'time_to_first_graph_ms';
 
 type ResolverPass = keyof CodeGraphResolverTimings;
@@ -65,7 +49,6 @@ const PHASE_METADATA_NAMES: Readonly<Record<CodeGraphBuildPhase, string>> = {
   diagnostics: 'diagnostics_ms',
 };
 
-/** The prelude durations with their metadata names. */
 function preludeEntries(
   prelude: CodeGraphBuildPrelude,
 ): Array<[string, number | undefined]> {
@@ -99,8 +82,6 @@ function totalChanges(db: CodeGraphDatabase): number {
 
 function peakRssBytes(): number | undefined {
   try {
-    // `maxRSS` is in kibibytes. The desktop runs each build in its own worker
-    // process, so its peak is the build's.
     const kibibytes = process.resourceUsage().maxRSS;
     return Number.isFinite(kibibytes) && kibibytes > 0
       ? kibibytes * 1024
@@ -113,16 +94,12 @@ function peakRssBytes(): number | undefined {
 function attempt(write: () => void): void {
   try {
     write();
-  } catch {
-    // Timings are diagnostics; they must never fail or alter a build.
-  }
+  } catch {}
 }
 
 export interface CodeGraphBuildTimerOptions {
   db: CodeGraphDatabase;
-  /** Monotonic clock in milliseconds. */
   now: () => number;
-  /** The database's `-wal` file, sampled at phase boundaries. */
   walPath: string | undefined;
   prelude: CodeGraphBuildPrelude | undefined;
 }
@@ -144,15 +121,8 @@ export class CodeGraphBuildTimer {
     return this.options.now();
   }
 
-  /**
-   * Opens the build inside its transaction: clears the previous build's
-   * timings and records the prelude. `firstGraph` is whether no build had
-   * completed this database before.
-   */
   public begin(firstGraph: boolean): void {
     this.firstGraph = firstGraph;
-    // SQLite reuses the WAL file without shrinking it, so its size here is
-    // what an earlier transaction left; only growth past it is this build's.
     this.walStart = this.walSize() ?? (this.options.walPath ? 0 : undefined);
     attempt(() => {
       this.options.db
@@ -179,12 +149,10 @@ export class CodeGraphBuildTimer {
     this.sampleWal();
   }
 
-  /** Adds time to a phase without ending it (per-file and per-repo work). */
   public add(phase: CodeGraphBuildPhase, elapsedMs: number): void {
     this.phases.set(phase, (this.phases.get(phase) ?? 0) + elapsedMs);
   }
 
-  /** Total time recorded for a phase so far. */
   public total(phase: CodeGraphBuildPhase): number {
     return this.phases.get(phase) ?? 0;
   }
@@ -198,7 +166,6 @@ export class CodeGraphBuildTimer {
     }
   }
 
-  /** Ends phases at their boundary: writes their keys and samples the WAL. */
   public persist(...phases: CodeGraphBuildPhase[]): void {
     for (const phase of phases) {
       this.persisted.add(phase);
@@ -207,7 +174,6 @@ export class CodeGraphBuildTimer {
     this.sampleWal();
   }
 
-  /** The last in-transaction write: rows written so far and memory. */
   public persistTransactionTotals(): void {
     attempt(() => {
       this.rowsWritten = Math.max(
@@ -219,10 +185,6 @@ export class CodeGraphBuildTimer {
     this.writePeaks();
   }
 
-  /**
-   * Records what exists only once the transaction has committed, in one
-   * small transaction of its own.
-   */
   public persistAfterCommit(commitMs: number, wallClockNow: number): void {
     this.commitMs = roundMs(commitMs);
     this.sampleWal();
@@ -326,7 +288,6 @@ export class CodeGraphBuildTimer {
     try {
       return statSync(walPath).size;
     } catch {
-      // No WAL yet, or an in-memory database.
       return undefined;
     }
   }
@@ -337,7 +298,6 @@ export class CodeGraphBuildTimer {
   }
 }
 
-/** Removes a time-to-first-graph copied from another database. */
 export function clearCopiedTimeToFirstGraph(db: CodeGraphDatabase): void {
   attempt(() => deleteMetadataValue(db, CODE_GRAPH_TIME_TO_FIRST_GRAPH_KEY));
 }

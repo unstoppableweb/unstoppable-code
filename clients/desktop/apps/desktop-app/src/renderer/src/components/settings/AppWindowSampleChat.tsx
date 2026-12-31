@@ -20,18 +20,9 @@ import { ONE_LINE_COMPOSER_CLASS_NAMES } from '@canopy/ui-shared/components/comp
 import { ClaudeIcon, Plus } from '@canopy/ui-shared/icons/AppIcons';
 import { ApprovalModePicker } from '@/components/chat/ApprovalModePicker';
 
-/**
- * The chat in Settings → Appearance's preview: one turn still at work, with
- * a few tool calls behind it and one running, drawn by the app's own turn
- * component. It exists so chat detail has something to change, and the
- * three levels only differ while an agent works: every step as its own row,
- * one folded row with the latest steps kept in view, or one folded row
- * alone. The messages are fixed sample data and never leave the page.
- */
 export const SAMPLE_CHAT_TITLE = 'Dark mode toggle';
 
 const SAMPLE_CHAT_ID = 'appearance-preview-chat';
-/** How long the sample turn has been working when the preview opens. */
 const WORKING_FOR_MS = 12_000;
 
 function message(
@@ -51,7 +42,6 @@ function message(
   };
 }
 
-/** One tool call; without `output` it is still running. */
 function toolCall(
   toolUseId: string,
   toolName: string,
@@ -69,7 +59,6 @@ function toolCall(
   };
 }
 
-/** The sample turn's messages, for a turn that started at `startedAt`. */
 function sampleMessages(
   startedAt: number,
 ): readonly RemoteControlChatMessage[] {
@@ -116,7 +105,6 @@ function sampleMessages(
       ),
     ]),
     {
-      // The step the turn is on: no result yet.
       ...message('test', 'assistant', '', [
         toolCall('run-tests', 'Bash', {
           command: 'pnpm test',
@@ -134,7 +122,6 @@ function sampleMessages(
   ];
 }
 
-/** The turn is still open: its work so far, and the timer that counts it. */
 const TURN_GROUP: RemoteControlChatTurnGroup = {
   userMessageId: 'prompt',
   intermediateMessageIds: ['read', 'edit', 'test'],
@@ -143,8 +130,6 @@ const TURN_GROUP: RemoteControlChatTurnGroup = {
 };
 
 export function AppWindowSampleChat(): JSX.Element {
-  // The turn started a moment before the preview opened, and its timer
-  // counts up from there while the preview is on screen.
   const [startedAt] = useState(() => Date.now() - WORKING_FOR_MS);
   const messagesById = useMemo<
     Readonly<Record<string, RemoteControlChatMessage>>
@@ -167,10 +152,8 @@ export function AppWindowSampleChat(): JSX.Element {
 
 const noop = (): void => undefined;
 
-/** The effort levels the sample model offers; High is the one shown. */
 const SAMPLE_EFFORT_LEVELS = ['low', 'medium', 'high'] as const;
 
-/** A quarter of the sample model's context in use, so the meter shows. */
 const SAMPLE_USAGE: UsageIndicatorUsage = {
   contextTokens: 52_000,
   contextWindow: 200_000,
@@ -181,11 +164,6 @@ const SAMPLE_USAGE: UsageIndicatorUsage = {
   model: 'claude-opus-5-5',
 };
 
-/**
- * The composer under the sample chat: the app's own composer box with a
- * draft in it, so its send button is live and takes the theme's accent. The
- * model, effort and access under it are sample words, not this computer's.
- */
 export function AppWindowSampleComposer(): JSX.Element {
   return (
     <>
@@ -217,9 +195,6 @@ export function AppWindowSampleComposer(): JSX.Element {
           </div>
         </div>
       </ChatComposerShell>
-      {/* The row under the box, from the controls the chat composer puts
-          there (`ChatInput`): the model and its effort lead, the permission
-          level and the context meter trail. */}
       <ComposerStatusRow
         fill="start"
         start={

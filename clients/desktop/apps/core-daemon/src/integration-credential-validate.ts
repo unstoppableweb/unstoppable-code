@@ -21,8 +21,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { GATEWAY_VALIDATE_REVISION } from '@canopy/protocol/model-gateway/discovery';
 import {
-  createCustodyGatewayValidationPort,
-  createGatewayValidationPort,
+  createDaemonGatewayValidationPort,
   type GatewayValidationCustody,
 } from './gateway-credential-validation';
 import { readDeviceGateway } from './local-model-gateway';
@@ -35,7 +34,6 @@ import type { DaemonEgressPolicy } from './egress-policy';
 
 declare const __CANOPY_E2E__: boolean | undefined;
 
-/** CAN-9905: serves `core.integration.credential.validate` (Linear, Cloud, AI gateway). */
 export const CORE_INTEGRATION_CREDENTIAL_VALIDATE_OPERATIONS: readonly string[] =
   ['core.integration.credential.validate'];
 
@@ -49,10 +47,6 @@ const normHost = (h: string): string =>
     .toLowerCase()
     .replace(/\.$/, '')
     .replace(/^\[(.*)\]$/, '$1');
-/**
- * Whether a local-only or self-host build refuses `endpoint`'s host: only a
- * loopback host or one in `local-only.json` `allowedHosts` is reachable.
- */
 export async function isBlockedByEgress(
   endpoint: string,
   dataRoot: string,
@@ -85,10 +79,6 @@ export async function isBlockedByEgress(
   }
 }
 
-/**
- * The gateway validate's refusal of `url`: {@link isBlockedByEgress}, except
- * that a self-host build exempts a target the policy or device configured.
- */
 export async function isGatewayValidateBlocked(
   url: string,
   configured: boolean,
@@ -107,16 +97,11 @@ export function createDaemonIntegrationCredentialValidate(options: {
   readonly validateLinearToken?: LinearIntegrationPort['validate'];
   readonly send?: typeof fetch;
   readonly endpoint?: string;
-  /** The daemon's Cloud; without it no Cloud key is validated here. */
   readonly cloud?: DaemonCloudEndpoint | null;
   readonly cloudDisplayName?: string;
   readonly gateway?: {
     readonly secureDataRoot: string;
     readAccount(): Promise<CloudAccountAuthorityRead>;
-    /**
-     * CAN-10598 (G-2c): the custody the validate re-points at once it is
-     * served; the probe runs under the validate's own context.
-     */
     readonly custody?: Omit<GatewayValidationCustody, 'probe'> & {
       probe(
         params: Parameters<GatewayValidationCustody['probe']>[0],
@@ -157,8 +142,6 @@ export function createDaemonIntegrationCredentialValidate(options: {
     ...(cloud &&
       cloudPort && {
         cloudAccount: {
-          // A local-only profile that blocks the Cloud host sends nothing:
-          // unavailable here, so the caller keeps its own policy and probe.
           validate: async (
             secret,
             probeOptions,
@@ -186,48 +169,41 @@ export function createDaemonIntegrationCredentialValidate(options: {
       instructions: {
         'core.integration.credential.validate': async (params, context) => {
           const gateway = options.gateway;
-          // Only the launching desktop peer can project a provisional device
-          // id and consult local gateway settings. Other holders of the write
-          // grant get the ordinary unsupported-kind refusal.
           if (
             params.credentialKind === 'modelGateway.apiKey' &&
             gateway &&
             context.caller.grants.includes(LOCAL_MODEL_GATEWAY_READ)
           ) {
-            const legacy = createGatewayValidationPort(
-              {
-                readAccount: () => gateway.readAccount(),
-                readDevice: () => readDeviceGateway(gateway.secureDataRoot),
-                send: options.send ?? globalThis.fetch,
-                isBlocked: (url, configured) =>
-                  isGatewayValidateBlocked(
-                    url,
-                    configured,
-                    options.dataRoot,
-                    options.egressPolicy,
-                  ),
-              },
-              params.provisionalDeviceOrganizationId,
-            );
-            const custody = gateway.custody;
+            const held = gateway.custody;
+            const custody: GatewayValidationCustody | undefined = held && {
+              served: held.served,
+              authorize: (input) => held.authorize(input),
+              probe: (probeParams, signal) =>
+                held.probe(probeParams, { ...context, signal }),
+              readDevice: () => held.readDevice(),
+            };
             const validateGateway = createCredentialValidateHandler({
-              modelGateway: custody
-                ? createCustodyGatewayValidationPort(
-                    {
-                      served: custody.served,
-                      authorize: (input) => custody.authorize(input),
-                      probe: (probeParams, signal) =>
-                        custody.probe(probeParams, { ...context, signal }),
-                      readDevice: () => custody.readDevice(),
-                    },
-                    legacy,
-                  )
-                : legacy,
+              modelGateway: createDaemonGatewayValidationPort(
+                {
+                  readAccount: () => gateway.readAccount(),
+                  readDeviceFile: () =>
+                    readDeviceGateway(gateway.secureDataRoot),
+                  send: options.send ?? globalThis.fetch,
+                  isBlocked: (url, configured) =>
+                    isGatewayValidateBlocked(
+                      url,
+                      configured,
+                      options.dataRoot,
+                      options.egressPolicy,
+                    ),
+                  ...(custody && { custody }),
+                },
+                params.provisionalDeviceOrganizationId,
+              ),
             });
             return validateGateway(params, context);
           }
           const result = await handler(params, context);
-          // Only a caller that asked gets the status: v1 callers never see it.
           if (
             params.credentialKind === 'canopyCloud.apiKey' &&
             params.includeCloudStatus
@@ -241,7 +217,6 @@ export function createDaemonIntegrationCredentialValidate(options: {
       },
       streams: {},
     },
-    // Fixed text on every failed keyed Cloud request (cloud-key-status.ts).
     schemaRevisions: {
       'core.integration.credential.validate': options.gateway
         ? GATEWAY_VALIDATE_REVISION

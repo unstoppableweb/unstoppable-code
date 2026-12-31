@@ -68,8 +68,6 @@ function retainedRecord({
       )
     : undefined;
 
-  // Earlier runs (a node's `earlierRuns`) are retained as history, as after
-  // a watcher notification or a user follow-up started a later run.
   const earlierRuns = node.earlierRuns ?? [];
   const runGeneration = earlierRuns.length + 1;
   const history = earlierRuns.map((run, index) => ({
@@ -207,24 +205,6 @@ function retainedRecord({
   };
 }
 
-/**
- * Writes fake, private retained-delegation records for terminal subagent
- * viewer nodes only. Live nodes belong in the transcript fixture instead:
- * broker recovery settles retained live records when no host owns a handle.
- * The isolated delegate intentionally has no materialized worktree; its
- * reader returns the durable "Isolated · missing" state without invoking an
- * agent or creating a worktree.
- *
- * @param {object} options
- * @param {string} options.userDataDir isolated CANOPY_DATA_DIR
- * @param {string} options.workspaceId seeded workspace id
- * @param {string} options.worktreeId seeded worktree id
- * @param {string} options.chatId seeded root chat id
- * @param {Array<object>} options.nodes terminal managed tree node definitions
- * @param {'workspaces' | 'app-workspaces'} [options.storageRoot] data-dir
- *   folder the workspace lives in; App Advisor needs `app-workspaces`
- * @returns {{ directory: string, files: string[] }} seeded record paths
- */
 export function seedSubagentViewerManagedRecords(options) {
   const {
     userDataDir,

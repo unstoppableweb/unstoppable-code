@@ -21,22 +21,11 @@ import { collectTurnAgentArtifacts } from './turn-agent-artifacts';
 const NO_HOST_ACTION: CapabilityTileAction = { kind: 'none' };
 
 export interface TurnAgentArtifactsProps {
-  /** The turn's assistant messages, in transcript order. */
   readonly messages: readonly RemoteControlChatMessage[];
-  /**
-   * The receipts to list instead of collecting them from `messages`. A chat
-   * view supplies them after placing each run in one turn across the chat
-   * (`placeAgentActivity`, CAN-4690).
-   */
   readonly receipts?: readonly AgentArtifactReceiptV1[];
   readonly defaultExpanded?: boolean;
 }
 
-/**
- * A turn's capability tiles and pipeline run cards inside the shared Agent
- * activity section. Run cards overlay the mounted run host's state on their
- * receipt snapshot. Renders nothing when the turn produced neither.
- */
 export const TurnAgentArtifacts = memo(function TurnAgentArtifacts({
   messages,
   receipts: placedReceipts,

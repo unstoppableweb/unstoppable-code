@@ -1,32 +1,37 @@
+import { CanopyClientError } from '@canopy/core-client';
 import { CanopyOperationError } from '@canopy/core-runtime';
-import type { CoreChatRuntimeTurn } from '@canopy/protocol/canopy-core';
+import type {
+  CanopyCallerDescriptor,
+  CanopyQueryResult,
+  CoreChatRuntimeTurn,
+} from '@canopy/protocol/canopy-core';
 import type {
   ChatQueueUpdatedEvent,
   ChatStateSnapshot,
   ChatTabsFile,
+  PersistedChatTab,
 } from '@canopy/desktop-shared/types';
 import type { ChatReadSelection } from './chat-state-v2-backend';
+import type { DesktopCanopyDispatcher } from '../canopy-runtime/desktop-runtime';
+import { refusalHasReason } from '../canopy-runtime/daemon-chat-refusal';
+import type * as DaemonChatScopeReads from '../canopy-runtime/daemon-chat-scope-reads';
 import { isChatStateConstructionAdmitted } from './chat-state-construction-gate';
 import { readChatTabsFile } from '../lib/chat-tabs-reader';
 
-/**
- * A scope's live turn and queue facts as core-daemon reports them, when it
- * owns chats. Main's own chat state and queue services are never built then.
- */
 export interface SessionDaemonChatScope {
   readonly runtimeByChatId: ChatStateSnapshot['runtimeByChatId'];
   readonly queue: readonly ChatQueueUpdatedEvent[];
-  /** Each chat's canonical turn, when the daemon records one. */
   readonly turnByChatId: Readonly<Record<string, SessionChatTurn>>;
+  readonly runningMessageIds?: Readonly<Record<string, string>>;
+  readonly staleChatIds: ReadonlySet<string>;
+  readonly archivedChatIds: ReadonlySet<string>;
+  readonly queuedInputsByChatId?: Readonly<
+    Record<string, readonly { queueId: string; inputId: string }[]>
+  >;
 }
 
-/**
- * A chat's canonical turn as a summary row renders it, from main's own turn
- * state or the daemon's `runtimeByChatId[id].turn` (CAN-9908).
- */
 export type SessionChatTurn = CoreChatRuntimeTurn;
 
-/** Main's reducer state in the same summary shape. */
 export function sessionChatTurnFromState(
   turn:
     | {
@@ -55,7 +60,6 @@ export function sessionChatTurnFromState(
   };
 }
 
-/** The background spinner's count (D15): delegations plus live tasks. */
 export function sessionChatBackgroundTasks(turn: SessionChatTurn): number {
   const { delegations, tasks } = turn.background;
   return delegations.live + delegations.queued + tasks;
@@ -63,11 +67,9 @@ export function sessionChatBackgroundTasks(turn: SessionChatTurn): number {
 
 export interface SessionChatScopeRead {
   readonly tabsFile: ChatTabsFile;
-  /** Present only when the daemon served the read (CAN-9908). */
   readonly daemon?: SessionDaemonChatScope;
 }
 
-// A chat is working while its turn runs; an awaited question pauses it.
 const ACTIVE_DAEMON_STATUSES: ReadonlySet<string> = new Set([
   'starting',
   'streaming',
@@ -98,52 +100,228 @@ function daemonChatsUnavailable(): CanopyOperationError {
   });
 }
 
-/**
- * One chat scope for the session snapshot and the Cowork listings (CAN-9908).
- * While main owns chats this is its compatibility tabs read. Once the
- * compiled rows hand chats to core-daemon, main must not build its chat
- * state, so the scope comes from `core.chat.snapshot.get` through the
- * dispatcher's daemon port, with the daemon's turn and queue facts. A daemon
- * that is not reachable fails the read typed; there is no main fallback.
- */
+async function storedPluginSelections(
+  tabs: ChatTabsFile['tabs'],
+  scope: { readonly projectId: string; readonly worktreeId: string },
+): Promise<ChatTabsFile['tabs']> {
+  const [{ withStoredPluginSelections }, { readHostedTurnSettings }] =
+    await Promise.all([
+      import('../canopy-runtime/daemon-chat-window-plugins'),
+      import('../canopy-runtime/daemon-chat-hosted-turn-settings'),
+    ]);
+  return withStoredPluginSelections(tabs, scope, readHostedTurnSettings);
+}
+
+const UNREAD_KINDS: ReadonlySet<string> = new Set([
+  'internal',
+  'resource_exhausted',
+]);
+
+const unreadScopes = new WeakSet<object>();
+
+const CAUSE_DEPTH = 6;
+
+export function isUnreadSessionChatScope(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < CAUSE_DEPTH; depth += 1) {
+    if (typeof current !== 'object' || current === null) return false;
+    if (unreadScopes.has(current)) return true;
+    current = 'cause' in current ? current.cause : undefined;
+  }
+  return false;
+}
+
 export async function readSessionChatScope(
   projectId: string,
   worktreeId: string,
   selection?: ChatReadSelection,
+  options: {
+    readonly withoutQuestions?: true;
+    readonly pluginSelections?: boolean;
+    readonly askOnce?: true;
+  } = {},
 ): Promise<SessionChatScopeRead> {
   if (isChatStateConstructionAdmitted())
     return {
       tabsFile: await readChatTabsFile(projectId, worktreeId, selection),
     };
-  // Lazy: the runtime imports the chat services that import this module.
-  const [
-    { getActiveDesktopRuntimeIfAccepting },
-    { readDaemonChatScopeSnapshot },
-    { desktopChatReader },
-    { assertWorkflowChatScopeAccess },
-  ] = await Promise.all([
-    import('../canopy-runtime/desktop-runtime'),
-    import('../canopy-runtime/core-chat-state-adapter'),
-    import('../canopy-runtime/desktop-runtime-identity'),
-    import('../pipeline-editor/workflow-scope-access'),
-  ]);
-  const runtime = getActiveDesktopRuntimeIfAccepting();
-  // The installed daemon port marks the daemon read route. Read as that port
-  // does, with its caller and its workflow scope guard before and after.
-  if (!runtime?.daemonChatStatePort) throw daemonChatsUnavailable();
-  await assertWorkflowChatScopeAccess(projectId, worktreeId);
-  const { state, turnByChatId } = await readDaemonChatScopeSnapshot(
-    runtime,
-    { projectId, worktreeId },
-    desktopChatReader('chat-state-port'),
+  const {
+    state,
+    tabsFile,
+    turnByChatId,
+    staleChatIds,
+    queuedInputsByChatId,
+    runningMessageIds,
+  } = await readDaemonScope(
+    projectId,
+    worktreeId,
+    async ({ readDaemonChatScopeState }, ...read) => {
+      const scope = await readDaemonChatScopeState(
+        ...read,
+        options.withoutQuestions,
+        options.askOnce,
+      );
+      const stored = scope.state.tabsFile;
+      return {
+        ...scope,
+        tabsFile: options.pluginSelections
+          ? {
+              ...stored,
+              tabs: await storedPluginSelections(stored.tabs, {
+                projectId,
+                worktreeId,
+              }),
+            }
+          : stored,
+      };
+    },
   );
-  await assertWorkflowChatScopeAccess(projectId, worktreeId);
   return {
-    tabsFile: state.tabsFile,
+    tabsFile,
     daemon: {
       runtimeByChatId: state.runtimeByChatId,
       queue: state.queue,
       turnByChatId,
+      staleChatIds,
+      archivedChatIds: new Set(state.archives.map(({ chatId }) => chatId)),
+      queuedInputsByChatId,
+      ...(runningMessageIds && { runningMessageIds }),
     },
   };
+}
+
+async function readDaemonScope<Result>(
+  projectId: string,
+  worktreeId: string,
+  read: (
+    readers: typeof DaemonChatScopeReads,
+    dispatcher: Pick<DesktopCanopyDispatcher, 'query'> | undefined,
+    scope: { projectId: string; worktreeId: string },
+    caller: CanopyCallerDescriptor,
+  ) => Promise<Result>,
+): Promise<Result> {
+  const [
+    { getActiveDesktopRuntimeIfAccepting },
+    readers,
+    { desktopChatReader },
+    { assertWorkflowChatScopeAccess },
+  ] = await Promise.all([
+    import('../canopy-runtime/desktop-runtime'),
+    import('../canopy-runtime/daemon-chat-scope-reads'),
+    import('../canopy-runtime/desktop-runtime-identity'),
+    import('../pipeline-editor/workflow-scope-access'),
+  ]);
+  const runtime = getActiveDesktopRuntimeIfAccepting();
+  if (!runtime) throw daemonChatsUnavailable();
+  await assertWorkflowChatScopeAccess(projectId, worktreeId);
+  const result = await read(
+    readers,
+    runtime.daemonChatStatePort ? runtime : undefined,
+    { projectId, worktreeId },
+    desktopChatReader('chat-state-port'),
+  ).catch((error: unknown) => {
+    if (
+      (error instanceof CanopyClientError ||
+        error instanceof CanopyOperationError) &&
+      (UNREAD_KINDS.has(error.payload.kind) ||
+        refusalHasReason(error.payload, 'workspace_manifest_unreadable'))
+    )
+      unreadScopes.add(error);
+    throw error;
+  });
+  await assertWorkflowChatScopeAccess(projectId, worktreeId);
+  return result;
+}
+
+export function readDaemonChatTurns(
+  projectId: string,
+  worktreeId: string,
+): Promise<SessionDaemonChatScope['turnByChatId']> {
+  return readDaemonScope(
+    projectId,
+    worktreeId,
+    ({ readDaemonChatScopeTurns }, ...read) =>
+      readDaemonChatScopeTurns(...read),
+  );
+}
+
+export function readDaemonChatRuntimes(
+  projectId: string,
+  worktreeId: string,
+  signal: AbortSignal,
+): Promise<CanopyQueryResult<'core.chat.snapshot.get'>['runtimeByChatId']> {
+  return readDaemonScope(
+    projectId,
+    worktreeId,
+    ({ readDaemonChatScopeRuntimes }, ...read) =>
+      readDaemonChatScopeRuntimes(...read, signal),
+  );
+}
+
+export interface SessionChatIds {
+  readonly live: ReadonlyArray<{
+    readonly id: string;
+    readonly kind?: 'chat' | 'file';
+  }>;
+  readonly archived?: ReadonlySet<string>;
+}
+
+export async function readSessionChatIds(
+  projectId: string,
+  worktreeId: string,
+): Promise<SessionChatIds> {
+  if (isChatStateConstructionAdmitted())
+    return { live: (await readChatTabsFile(projectId, worktreeId)).tabs };
+  return readDaemonScope(
+    projectId,
+    worktreeId,
+    ({ readDaemonChatScopeIds }, ...read) => readDaemonChatScopeIds(...read),
+  );
+}
+
+export async function readSessionChatSettings(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+): Promise<PersistedChatTab | undefined> {
+  if (isChatStateConstructionAdmitted())
+    return (await readChatTabsFile(projectId, worktreeId)).tabs.find(
+      ({ id }) => id === chatId,
+    );
+  return readDaemonScope(
+    projectId,
+    worktreeId,
+    ({ readDaemonChatScopeTab }, ...read) =>
+      readDaemonChatScopeTab(...read, chatId),
+  );
+}
+
+export async function isSessionChatArchived(
+  projectId: string,
+  worktreeId: string,
+  chatId: string,
+): Promise<boolean> {
+  if (!isChatStateConstructionAdmitted()) {
+    const { archived } = await readSessionChatIds(projectId, worktreeId);
+    return archived?.has(chatId) === true;
+  }
+  const { readChatArchivesFile } = await import('../lib/chat-archives');
+  const { archived } = await readChatArchivesFile(projectId, worktreeId, {
+    chatIds: [],
+  });
+  return archived.some(({ tab }) => tab.id === chatId);
+}
+
+export async function readSessionArchivedChatIds(
+  projectId: string,
+  worktreeId: string,
+): Promise<ReadonlySet<string>> {
+  if (!isChatStateConstructionAdmitted()) {
+    const { archived } = await readSessionChatIds(projectId, worktreeId);
+    if (!archived) throw daemonChatsUnavailable();
+    return archived;
+  }
+  const { readChatArchivesFile } = await import('../lib/chat-archives');
+  const { archived } = await readChatArchivesFile(projectId, worktreeId);
+  return new Set(archived.map(({ tab }) => tab.id));
 }

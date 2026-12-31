@@ -1,14 +1,29 @@
 import {
+  LIVE_ARTIFACT_ERROR_CODES,
+  LiveArtifactSourceSchema,
+  LiveArtifactWorkspaceSchema,
   SharedArtifactAudienceInputSchema,
   SharedArtifactListParamsSchema,
+  SharedArtifactPeopleAddParamsSchema,
+  SharedArtifactPeopleRemoveParamsSchema,
+  SharedArtifactRenameParamsSchema,
   SharedArtifactTakedownParamsSchema,
+  type AnySharedArtifact,
+  type AnySharedArtifactGetResult,
+  type AnySharedArtifactListResult,
+  type LiveArtifact,
   type SharedArtifact,
   type SharedArtifactGetResult,
   type SharedArtifactListResult,
+  type SharedArtifactPeople,
+  type SharedArtifactPeopleAddResult,
+  type SharedArtifactPeopleRemoveResult,
 } from '@canopy/protocol/canopy-core';
 import {
   IPC_CHANNELS,
   type SharedArtifactIpcResult,
+  type SharedArtifactLiveIpcRefusal,
+  type SharedArtifactLiveServing,
 } from '@canopy/desktop-shared/types';
 import { sharedArtifactSourceSchema } from '@canopy/desktop-shared/lib/sharing-action-schema';
 import { BRAND } from '@canopy/brand/current';
@@ -21,16 +36,30 @@ import type {
 } from '../canopy-runtime/renderer-relay/relay';
 import type { RendererRelaySurface } from '../canopy-runtime/renderer-relay/surface-allowlist';
 import {
+  forSharedArtifactAccount,
   requireSharedArtifactAccount,
   type SharedArtifactAccount,
 } from '../shared-artifacts/gate';
 import {
   createSharedArtifactHostedClient,
+  SharedArtifactHostedError,
   sharedArtifactFailure,
   toSharedArtifactFailure,
+  type SharedArtifactFailure,
   type SharedArtifactHostedClient,
   type SharedArtifactPosterBytes,
 } from '../shared-artifacts/hosted-client';
+import {
+  liveArtifactServingRows,
+  shareLiveArtifactFromBrowser,
+  type LiveArtifactBrowserShareFailure,
+} from '../shared-artifacts/live-browser-share';
+import {
+  listServedLiveArtifacts,
+  renameArtifact,
+  shareLiveArtifact,
+  unshareArtifact,
+} from '../lib/daemon-live-artifacts-route';
 import { readSharedArtifactPageTitle } from '../shared-artifacts/worker-sources';
 import {
   getAgentShareRegistry,
@@ -42,26 +71,6 @@ import {
 } from '../shared-artifacts/publish';
 import { registerIpcHandler } from './register';
 
-/**
- * Shared artifacts over IPC (CAN-8018, docs/shared-artifacts.md). Main is a
- * client of the hosted service: it reads and prepares sources, uploads them
- * and keeps the source index; the renderer sends locators and keys.
- *
- * Every channel validates its input with the protocol and locator schemas,
- * answers `capability_unavailable` unless an account is signed in, and serves only this computer's main and
- * Orchestrator windows (`SHARED_ARTIFACT_SURFACES`). No channel is tunneled
- * for Remote Control.
- */
-
-/**
- * Which window pages may call these channels. Every relay surface needs an
- * entry, so a surface added to the resolver later doesn't compile until
- * someone decides here whether it gets the desktop key and local file reads.
- * Admitting the Orchestrator window page is safe because agent-authored HTML
- * never runs as that page: chat visuals render in a sandboxed child frame
- * (`AgentVisualFrame`) and browser pages in their own web contents, and the
- * resolver refuses both.
- */
 const SHARED_ARTIFACT_SURFACES: Readonly<
   Record<RendererRelaySurface, boolean>
 > = {
@@ -84,14 +93,23 @@ const ReviseInputSchema = z.strictObject({
   source: sharedArtifactSourceSchema,
   idempotencyKey: key,
 });
+const includeLive = z.literal(true).optional();
+const GetOptionsSchema = z.strictObject({ includeLive }).optional();
 const UpdateAudienceInputSchema = z.strictObject({
   artifactId,
   audience: SharedArtifactAudienceInputSchema,
   idempotencyKey: key,
+  includeLive,
 });
 const SetPublicInputSchema = z.strictObject({
   artifactId,
   public: z.boolean(),
+  idempotencyKey: key,
+  includeLive,
+});
+const RenameInputSchema = z.strictObject({
+  artifactId,
+  title: SharedArtifactRenameParamsSchema.shape.title,
   idempotencyKey: key,
 });
 const UnshareInputSchema = z.strictObject({ artifactId, idempotencyKey: key });
@@ -100,7 +118,57 @@ const TakedownInputSchema = z.strictObject({
   artifactId,
   action: SharedArtifactTakedownParamsSchema.shape.action,
   idempotencyKey: key,
+  includeLive,
 });
+const LiveShareInputSchema = z.strictObject({
+  source: LiveArtifactSourceSchema,
+  title: z.string().min(1).max(1024),
+  audience: SharedArtifactAudienceInputSchema.optional(),
+  public: z.boolean().optional(),
+  artifactId: artifactId.optional(),
+  idempotencyKey: key,
+});
+
+const PeopleRequestSchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('list'), artifactId }),
+  z.strictObject({
+    type: z.literal('add'),
+    artifactId,
+    emails: SharedArtifactPeopleAddParamsSchema.shape.emails,
+  }),
+  z.strictObject({
+    type: z.literal('remove'),
+    artifactId,
+    personId: SharedArtifactPeopleRemoveParamsSchema.shape.personId,
+  }),
+]);
+
+const LIVE_CODE_REFUSALS: Readonly<
+  Partial<Record<string, SharedArtifactLiveIpcRefusal>>
+> = {
+  [LIVE_ARTIFACT_ERROR_CODES.disabled]: 'disabled',
+  [LIVE_ARTIFACT_ERROR_CODES.tooMany]: 'tooMany',
+  [LIVE_ARTIFACT_ERROR_CODES.notConnected]: 'notConnected',
+  [LIVE_ARTIFACT_ERROR_CODES.portInUse]: 'portInUse',
+};
+
+function ipcFailure(
+  error: unknown,
+): SharedArtifactFailure & { readonly live?: SharedArtifactLiveIpcRefusal } {
+  const failure = toSharedArtifactFailure(error);
+  const live =
+    error instanceof SharedArtifactHostedError && error.liveCode !== undefined
+      ? LIVE_CODE_REFUSALS[error.liveCode]
+      : undefined;
+  return live === undefined ? failure : { kind: failure.kind, live };
+}
+
+class LiveShareRefusedError extends Error {
+  public constructor(public readonly failure: LiveArtifactBrowserShareFailure) {
+    super('Live artifact share refused.');
+    this.name = 'LiveShareRefusedError';
+  }
+}
 
 function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   const parsed = schema.safeParse(value);
@@ -112,17 +180,12 @@ export function registerSharedArtifactsHandlers(
   resolveSurface: (event: RendererRelayEvent) => RendererRelaySurfaceResolution,
 ): void {
   const publisher = getSharedArtifactPublisher();
-  // The resolver throws for any sender that isn't one of this computer's
-  // window pages (an iframe, a Remote Control window, anything unknown).
   const requireAppWindow = (event: RendererRelayEvent): void => {
     let trusted = false;
     try {
-      // `=== true`: a surface outside the type reads as undefined, refused.
       trusted =
         SHARED_ARTIFACT_SURFACES[resolveSurface(event).surface] === true;
-    } catch {
-      // An untrusted sender is refused below.
-    }
+    } catch {}
     if (!trusted) throw sharedArtifactFailure('permission_denied');
   };
   const answer = async <T>(
@@ -133,7 +196,9 @@ export function registerSharedArtifactsHandlers(
       requireAppWindow(event);
       return { ok: true, value: await run() };
     } catch (error) {
-      return { ok: false, ...toSharedArtifactFailure(error) };
+      if (error instanceof LiveShareRefusedError)
+        return { ok: false, ...error.failure };
+      return { ok: false, ...ipcFailure(error) };
     }
   };
   const hosted = async (): Promise<{
@@ -148,16 +213,19 @@ export function registerSharedArtifactsHandlers(
   };
 
   registerIpcHandler<
-    [unknown],
-    SharedArtifactIpcResult<SharedArtifactGetResult>
-  >(IPC_CHANNELS.sharedArtifactsGet, (event, id) =>
+    [unknown, unknown],
+    SharedArtifactIpcResult<
+      SharedArtifactGetResult | AnySharedArtifactGetResult
+    >
+  >(IPC_CHANNELS.sharedArtifactsGet, (event, id, options) =>
     answer(event, async () => {
       const valid = parse(artifactId, id);
-      return (await hosted()).client.get({ artifactId: valid });
+      const { client } = await hosted();
+      return parse(GetOptionsSchema, options)?.includeLive === true
+        ? client.anyGet(valid)
+        : client.get({ artifactId: valid });
     }),
   );
-  // A gallery tile's poster (CAN-8231): read with the account's key under
-  // the content's authorization; the bytes cross as a Uint8Array.
   registerIpcHandler<
     [unknown],
     SharedArtifactIpcResult<SharedArtifactPosterBytes>
@@ -169,11 +237,17 @@ export function registerSharedArtifactsHandlers(
   );
   registerIpcHandler<
     [unknown],
-    SharedArtifactIpcResult<SharedArtifactListResult>
+    SharedArtifactIpcResult<
+      SharedArtifactListResult | AnySharedArtifactListResult
+    >
   >(IPC_CHANNELS.sharedArtifactsList, (event, params) =>
     answer(event, async () => {
-      const valid = parse(SharedArtifactListParamsSchema, params);
-      return (await hosted()).client.list(valid);
+      const { includeLive: live, ...valid } = parse(
+        SharedArtifactListParamsSchema,
+        params,
+      );
+      const { client } = await hosted();
+      return live === true ? client.anyList(valid) : client.list(valid);
     }),
   );
   registerIpcHandler<[unknown], SharedArtifactIpcResult<SharedArtifact>>(
@@ -208,19 +282,18 @@ export function registerSharedArtifactsHandlers(
         return readSharedArtifactPageTitle(valid);
       }),
   );
-  // An agent share's outcome (CAN-8230): the window names only main's id;
-  // main reads the source's artifact and builds the link itself.
   registerIpcHandler<[unknown], SharedArtifactIpcResult<boolean>>(
     IPC_CHANNELS.sharedArtifactsAgentShareSettled,
     (event, input) =>
       answer(event, async () => {
         const { agentShareId } = parse(AgentShareSettledInputSchema, input);
+        const { accountId } = await requireSharedArtifactAccount();
         return settleAgentShare(agentShareId, {
           registry: getAgentShareRegistry(),
           findBySource: (source) => publisher.findBySource(source),
-          origin: async () =>
-            marketplaceShareOrigin(
-              (await requireSharedArtifactAccount()).credentials.baseUrl,
+          origin: () =>
+            forSharedArtifactAccount(accountId, ({ credentials }) =>
+              marketplaceShareOrigin(credentials.baseUrl),
             ),
           deliver: async (message) => {
             const { deliverGeneratedWatcherMessageToChat } =
@@ -234,28 +307,50 @@ export function registerSharedArtifactsHandlers(
         });
       }),
   );
-  registerIpcHandler<[unknown], SharedArtifactIpcResult<SharedArtifact>>(
-    IPC_CHANNELS.sharedArtifactsUpdateAudience,
-    (event, input) =>
-      answer(event, async () => {
-        const valid = parse(UpdateAudienceInputSchema, input);
-        return (await hosted()).client.updateAudience({
-          artifactId: valid.artifactId,
-          audience: valid.audience,
-          _meta: { idempotencyKey: valid.idempotencyKey },
-        });
-      }),
+  registerIpcHandler<
+    [unknown],
+    SharedArtifactIpcResult<SharedArtifact | AnySharedArtifact>
+  >(IPC_CHANNELS.sharedArtifactsUpdateAudience, (event, input) =>
+    answer(event, async () => {
+      const valid = parse(UpdateAudienceInputSchema, input);
+      const { client } = await hosted();
+      const params = {
+        artifactId: valid.artifactId,
+        audience: valid.audience,
+        _meta: { idempotencyKey: valid.idempotencyKey },
+      };
+      return valid.includeLive === true
+        ? client.anyUpdateAudience(params)
+        : client.updateAudience(params);
+    }),
   );
-  registerIpcHandler<[unknown], SharedArtifactIpcResult<SharedArtifact>>(
-    IPC_CHANNELS.sharedArtifactsSetPublic,
+  registerIpcHandler<
+    [unknown],
+    SharedArtifactIpcResult<SharedArtifact | AnySharedArtifact>
+  >(IPC_CHANNELS.sharedArtifactsSetPublic, (event, input) =>
+    answer(event, async () => {
+      const valid = parse(SetPublicInputSchema, input);
+      const { client } = await hosted();
+      const params = {
+        artifactId: valid.artifactId,
+        public: valid.public,
+        _meta: { idempotencyKey: valid.idempotencyKey },
+      };
+      return valid.includeLive === true
+        ? client.anySetPublic(params)
+        : client.setPublic(params);
+    }),
+  );
+  registerIpcHandler<[unknown], SharedArtifactIpcResult<AnySharedArtifact>>(
+    IPC_CHANNELS.sharedArtifactsRename,
     (event, input) =>
       answer(event, async () => {
-        const valid = parse(SetPublicInputSchema, input);
-        return (await hosted()).client.setPublic({
-          artifactId: valid.artifactId,
-          public: valid.public,
-          _meta: { idempotencyKey: valid.idempotencyKey },
-        });
+        const valid = parse(RenameInputSchema, input);
+        const { accountId } = await requireSharedArtifactAccount();
+        const outcome = await renameArtifact({ accountId, ...valid });
+        if (outcome.status === 'refused')
+          throw new SharedArtifactHostedError(outcome);
+        return outcome.artifact;
       }),
   );
   registerIpcHandler<
@@ -264,25 +359,82 @@ export function registerSharedArtifactsHandlers(
   >(IPC_CHANNELS.sharedArtifactsUnshare, (event, input) =>
     answer(event, async () => {
       const valid = parse(UnshareInputSchema, input);
-      const { account, client } = await hosted();
-      const result = await client.unshare({
-        artifactId: valid.artifactId,
-        _meta: { idempotencyKey: valid.idempotencyKey },
-      });
-      await publisher.forgetArtifact(account.accountId, valid.artifactId);
-      return result;
+      const { accountId } = await requireSharedArtifactAccount();
+      const outcome = await unshareArtifact({ accountId, ...valid });
+      if (outcome.status === 'refused')
+        throw new SharedArtifactHostedError(outcome);
+      await publisher.forgetArtifact(accountId, valid.artifactId);
+      return { unshared: outcome.unshared };
     }),
   );
-  registerIpcHandler<[unknown], SharedArtifactIpcResult<SharedArtifact>>(
-    IPC_CHANNELS.sharedArtifactsTakedown,
+  registerIpcHandler<
+    [unknown],
+    SharedArtifactIpcResult<SharedArtifact | AnySharedArtifact>
+  >(IPC_CHANNELS.sharedArtifactsTakedown, (event, input) =>
+    answer(event, async () => {
+      const valid = parse(TakedownInputSchema, input);
+      const { client } = await hosted();
+      const params = {
+        artifactId: valid.artifactId,
+        action: valid.action,
+        _meta: { idempotencyKey: valid.idempotencyKey },
+      };
+      return valid.includeLive === true
+        ? client.anyTakedown(params)
+        : client.takedown(params);
+    }),
+  );
+  registerIpcHandler<[unknown], SharedArtifactIpcResult<LiveArtifact>>(
+    IPC_CHANNELS.sharedArtifactsLiveShare,
     (event, input) =>
       answer(event, async () => {
-        const valid = parse(TakedownInputSchema, input);
-        return (await hosted()).client.takedown({
-          artifactId: valid.artifactId,
-          action: valid.action,
-          _meta: { idempotencyKey: valid.idempotencyKey },
-        });
+        const valid = parse(LiveShareInputSchema, input);
+        await requireSharedArtifactAccount();
+        const shared = await shareLiveArtifactFromBrowser(
+          (share) => shareLiveArtifact(share),
+          valid,
+        );
+        if (!shared.ok) throw new LiveShareRefusedError(shared.failure);
+        return shared.artifact;
       }),
+  );
+  registerIpcHandler<
+    [unknown],
+    SharedArtifactIpcResult<
+      | SharedArtifactPeople
+      | SharedArtifactPeopleAddResult
+      | SharedArtifactPeopleRemoveResult
+    >
+  >(IPC_CHANNELS.sharedArtifactsPeople, (event, input) =>
+    answer(event, async () => {
+      const request = parse(PeopleRequestSchema, input);
+      const { client } = await hosted();
+      switch (request.type) {
+        case 'list':
+          return client.peopleList({ artifactId: request.artifactId });
+        case 'add':
+          return client.peopleAdd({
+            artifactId: request.artifactId,
+            emails: request.emails,
+          });
+        case 'remove':
+          return client.peopleRemove({
+            artifactId: request.artifactId,
+            personId: request.personId,
+          });
+      }
+    }),
+  );
+  registerIpcHandler<
+    [unknown],
+    SharedArtifactIpcResult<readonly SharedArtifactLiveServing[]>
+  >(IPC_CHANNELS.sharedArtifactsLiveServed, (event, input) =>
+    answer(event, async () => {
+      const workspace = parse(LiveArtifactWorkspaceSchema, input);
+      const { accountId } = await requireSharedArtifactAccount();
+      return liveArtifactServingRows(
+        await listServedLiveArtifacts(accountId, workspace),
+      );
+    }),
   );
 }

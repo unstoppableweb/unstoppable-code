@@ -7,11 +7,6 @@ import { readAllSidebarItems } from '../lib/sidebar-items';
 import { recordOrganizationPrivateMemory } from '../lib/workspace-private-memory';
 import { sendToAllWindows } from '../lib/window-send';
 
-/*
- * CAN-9912 L6 A1 named residual: the W5 manifest writer for organization
- * private memory stays in main, driven by the daemon catalog's events, until
- * W5 activation moves it. The daemon never writes the W5 manifest.
- */
 export async function reconcileOrgProjectPrivateMemory(
   snapshot: DesktopOrgProjectCatalogSnapshot,
 ): Promise<void> {

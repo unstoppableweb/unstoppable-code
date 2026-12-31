@@ -33,7 +33,6 @@ export {
   CoreWorkspaceRecordsWorktreeIdSchema,
 };
 
-/** Staged record images only; a direct atomic file writer cannot bind here. */
 export type W5RecordImageStore = W5FileStore &
   Pick<W5CommitLogFileStore, 'withCommit'>;
 
@@ -87,7 +86,6 @@ function recordPaths(root: () => string): (target: W5CaptureFile) => string {
   };
 }
 
-/** Root-bound path projections; callers still need a read or staged-image port. */
 export function w5IndexImagePath(root: string): string {
   validateRecordRoot(root);
   return join(root, 'index.json');
@@ -114,7 +112,6 @@ export interface W5RecordImagePaths {
   worktrees(workspaceId: string): string;
 }
 
-/** Read/watch/diagnostic projections only; paths confer no write admission. */
 export function createW5RecordImagePaths(
   root: () => string,
 ): W5RecordImagePaths {
@@ -125,11 +122,6 @@ export function createW5RecordImagePaths(
   };
 }
 
-/**
- * Core owns resource projection and repository semantics. These clients stage
- * images through the bound commit store; the authority remains the applicator.
- * `root` is the trusted host's workspaces root, resolved on each operation.
- */
 export function createW5RecordImageRepositories(bindings: {
   root: () => string;
   store: W5RecordImageStore;
@@ -172,7 +164,6 @@ export function createW5RecordImageRepositories(bindings: {
   };
 }
 
-/** Read-only clients expose neither mutators nor a caller-supplied file path. */
 export function createW5RecordImageReaders(bindings: {
   root: () => string;
   store: Pick<W5FileStore, 'read'>;

@@ -1,4 +1,3 @@
-/** A workflow run's id: `wf_` and a bounded token, never a path. */
 export const WORKFLOW_RUN_ID_RE = /^wf_[A-Za-z0-9_-]{1,128}$/;
 
 export interface WorkflowReceipt {
@@ -14,11 +13,6 @@ function grab(output: string, re: RegExp): string | undefined {
   return match ? match[1].trim() : undefined;
 }
 
-/**
- * True when `output` is the launch receipt the `Workflow` tool returns. Used to
- * distinguish the agent-SDK Workflow tool from the unrelated pipeline
- * "workflow" concept.
- */
 export function isWorkflowLaunchReceipt(output: string): boolean {
   return (
     /Workflow launched in background\./.test(output) &&
@@ -36,7 +30,6 @@ export function parseWorkflowReceipt(output: string): WorkflowReceipt {
   };
 }
 
-/** Pull `name: '<x>'` from the first `meta` block of a Workflow script. */
 export function extractWorkflowNameFromScript(
   script: string,
 ): string | undefined {

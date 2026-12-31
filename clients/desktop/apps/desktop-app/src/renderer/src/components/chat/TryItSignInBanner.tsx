@@ -8,14 +8,6 @@ import {
 import { useChatStore } from '@/stores/chatStore';
 import { useTryItSetup, type TryItSetupPhase } from './useTryItSetup';
 
-/**
- * The guest Try it sign-in notice in the composer's notice stack (CAN-4396).
- * The shared connect gate offers both sign-in and account creation, so the
- * notice carries one sign-in action. Once signed in, a missing account MCP
- * connection offers Authorize (CAN-4451); see `useTryItSetup`. Try it staged
- * its prompt unsent (CAN-5218), so finishing either step only selects the
- * capability; the user sends the draft.
- */
 export function TryItSignInBanner({
   target,
   unresolvedCapabilities,
@@ -30,7 +22,6 @@ export function TryItSignInBanner({
         .find((tab) => tab.id === target.chatId)
         ?.messages.some((message) => message.role === 'user') ?? false,
   );
-  // The chat is still being created, or a turn is starting: no flash.
   const initialSendPending = useChatStore((state) => {
     const tab = state.worktreeChats[scopeKey]?.tabs.find(
       (candidate) => candidate.id === target.chatId,

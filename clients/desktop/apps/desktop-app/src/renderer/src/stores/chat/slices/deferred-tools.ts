@@ -111,10 +111,6 @@ export const createDeferredToolsSlice: StateCreator<
         interfaceMode: tab.interfaceMode,
         userMessageId,
       };
-      // Main keeps canonical runtime active across the reload's session gap
-      // (it drops the internal interrupt's terminal before persistence), so a
-      // revisioned scope already projects `streaming`. Only legacy scopes
-      // hold the tab streaming locally.
       const holdStreaming = !isScopeRevisionedLive(
         get(),
         scope.projectId,

@@ -18,24 +18,6 @@ import { redactRemoteUrlCredentials } from '../lib/git-clone-progress';
 import { runWithWorktreeCreateCaller } from '../lib/daemon-worktree-create-route';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
 
-/*
- * The IPC projections of the registered lifecycle commands: the creates
- * (W7b-3, CAN-5551) #1 `core.workspace.create`, #2 `core.workspace.import`
- * and #21 `core.worktree.create`, and (W7b-2a, CAN-5550) #24
- * `core.worktree.archive`, #5 `core.workspace.delete` and #28
- * `core.archive.container.restore`, plus #25 `core.worktree.delete`
- * (W7b-2b, CAN-5575). Each dispatches its operation with the
- * write grant added for this call, so the dispatcher's grant check, the Q8
- * caller check and draining apply, and hands the handler the host request
- * today's caller makes in an in-process projection context. The handler runs
- * that request unchanged (its source, its unkeyed `desktop-host:*` decision,
- * its trusted path and lifecycle callbacks), so bytes, results and errors
- * stay as they were; the dispatcher key minted per call never reaches a
- * receipt. The params name the target only: the host request checks no
- * revision, so a required `expectedRevision` is a placeholder no handler
- * reads. A request the wire cannot express keeps its in-process call.
- */
-
 type LifecycleOperation =
   | 'core.workspace.create'
   | 'core.workspace.import'
@@ -44,17 +26,13 @@ type LifecycleOperation =
   | 'core.worktree.delete'
   | 'core.workspace.delete'
   | 'core.archive.container.restore'
-  // CAN-9252: the window's archive lock.
   | 'core.archive.container.update'
-  | 'core.workspace.sourceRepo.initialize'
   | 'core.workspace.type.convert'
   | 'core.workspace.sourceChanges.apply'
   | 'core.workspace.composition.promote'
   | 'core.worktree.branch.rename'
-  // CAN-4097: the setup cancel projects the same way.
   | 'core.worktree.setup.cancel';
 
-/** The host request one projected call runs, and how it failed. */
 export interface WorkspaceLifecycleProjection {
   readonly run: () => Promise<unknown>;
   failure?: { readonly error: unknown };
@@ -66,10 +44,6 @@ type ProjectionSlots = Partial<
 
 const projections = new AsyncLocalStorage<ProjectionSlots>();
 
-/**
- * The projection the current call carries for `operation`, taken once so a
- * nested call of the same operation runs as a wire call.
- */
 export function takeWorkspaceLifecycleProjection(
   operation: LifecycleOperation,
 ): WorkspaceLifecycleProjection | undefined {
@@ -79,10 +53,6 @@ export function takeWorkspaceLifecycleProjection(
   return projection;
 }
 
-/**
- * Ends a projected call once its host request answered: the IPC caller reads
- * the host's own outcome, never the wire result.
- */
 export class WorkspaceLifecycleProjectionAnswered extends Error {
   constructor() {
     super('The IPC projection answered from its host request.');
@@ -90,7 +60,6 @@ export class WorkspaceLifecycleProjectionAnswered extends Error {
   }
 }
 
-/** Runs a projection's host request, records a failure, and ends the call. */
 export async function answerWorkspaceLifecycleProjection(
   projection: WorkspaceLifecycleProjection,
 ): Promise<never> {
@@ -120,7 +89,6 @@ type LifecycleGrant =
   | 'core.worktree.write'
   | 'core.archive.write';
 
-/** The operation's write grant, for this call only. */
 function withGrant(
   caller: CanopyCallerDescriptor,
   grant: LifecycleGrant,
@@ -128,7 +96,6 @@ function withGrant(
   return { ...caller, grants: [grant] };
 }
 
-/** The archive channels' fields that decide archive versus Delete. */
 export interface ProjectedArchiveRequest {
   workspaceId: string;
   worktreeId: string;
@@ -137,19 +104,15 @@ export interface ProjectedArchiveRequest {
 }
 
 export interface ProjectedWorkspaceLifecycleCommands {
-  /** #1 for the renderer's new single- or multi-repository project. */
   createWorkspace<T>(
     request: { name: string; workspaceKind: 'single_repo' | 'multi_repo' },
     run: () => Promise<T>,
   ): Promise<T>;
-  /** #2 for an existing folder, named by this call's own selection (D8). */
   importFolder<T>(folderPath: string, run: () => Promise<T>): Promise<T>;
-  /** #2 for a remote clone into the destination the renderer chose. */
   importRemote<T>(
     request: { remoteUrl: string; name: string },
     run: () => Promise<T>,
   ): Promise<T>;
-  /** #21 for the renderer's single- and multi-repository creates. */
   createWorktree<T>(
     request: {
       workspaceId: string;
@@ -159,36 +122,24 @@ export interface ProjectedWorkspaceLifecycleCommands {
       baseBranch?: string;
       baseWorktreeId?: string;
       sidebarItemGroupId?: string;
-      /** A client-claimed worktree id; the result's id is authoritative. */
       worktreeId?: string;
     },
     run: () => Promise<T>,
   ): Promise<T>;
-  /**
-   * #24 for an archive that keeps a locked container; #25 for the Delete
-   * button's unlocked or missing-checkout request (P-1(i)).
-   */
   archiveWorktree<T>(
     request: ProjectedArchiveRequest,
     run: () => Promise<T>,
   ): Promise<T>;
-  /** #5 for a renderer deletion of a whole workspace. */
   deleteWorkspace<T>(
     request: { workspaceId: string },
     run: () => Promise<T>,
   ): Promise<T>;
-  /** #28 for the archive panel's restore into the archive's own project. */
   restoreArchive<T>(
     request: { workspaceId: string; containerId: string },
     run: () => Promise<T>,
   ): Promise<T>;
 }
 
-/**
- * Once the host request settled, it is the answer: its outcome, or its own
- * error whatever the wire mapping made of it. A refusal before the handler
- * (grant, caller, draining) is the dispatcher's.
- */
 export async function projectWorkspaceLifecycleCommand<T>(
   operation: LifecycleOperation,
   dispatch: () => Promise<unknown>,
@@ -216,7 +167,6 @@ interface DispatchOptions {
   metadata?: { idempotencyKey: string };
 }
 
-/** The desktop lifecycle commands, each projected through its registered operation. */
 export function projectedWorkspaceLifecycleCommands(
   target: WorkspaceLifecycleProjectionTarget,
 ): ProjectedWorkspaceLifecycleCommands {
@@ -251,8 +201,6 @@ export function projectedWorkspaceLifecycleCommands(
     },
     importFolder(folderPath, run) {
       const idempotencyKey = randomUUID();
-      // The projection's own selection of its trusted folder (D8): only this
-      // call's context redeems it.
       const params = CoreWorkspaceImportParamsSchema.safeParse({
         source: { kind: 'local_picker_selection', selectionId: randomUUID() },
         name: basename(folderPath),
@@ -272,8 +220,6 @@ export function projectedWorkspaceLifecycleCommands(
     },
     importRemote(request, run) {
       const idempotencyKey = randomUUID();
-      // The host runs the trusted request, so the wire copy never needs the
-      // URL's credentials.
       const params = CoreWorkspaceImportParamsSchema.safeParse({
         source: {
           kind: 'git_url',
@@ -353,7 +299,6 @@ export function projectedWorkspaceLifecycleCommands(
           run,
         );
       }
-      // The inherent archive carries no key.
       const params = CoreWorktreeArchiveParamsSchema.safeParse({
         scope: { workspaceId: request.workspaceId },
         worktreeId: request.worktreeId,
@@ -413,12 +358,6 @@ export function projectedWorkspaceLifecycleCommands(
   };
 }
 
-/**
- * CAN-9252: the window's archive lock projected as
- * `core.archive.container.update`, with the write grant for this call only.
- * The update handler answers it from `run` before it reads the archive list,
- * so the IPC answer, bytes and announcements stay the direct call's.
- */
 export function projectArchiveContainerUpdate<T>(
   target: WorkspaceLifecycleProjectionTarget,
   request: { workspaceId: string; containerId: string; locked: boolean },

@@ -17,20 +17,6 @@ import type {
   ResolutionDependencyObservation,
 } from './resolution-dependency-capture';
 
-// `typescript` MUST stay an esbuild `external` in the SEA CLI build (see
-// scripts/build-cli.mjs), for the same reason as `web-tree-sitter`
-// (packages/code-graph/src/parser/runtime.ts): a Node
-// single-executable application's main-script `require()` only resolves
-// Node built-ins, so a plain `import * as ts from 'typescript'` (which
-// compiles to a bare `require('typescript')` call) throws
-// `ERR_UNKNOWN_BUILTIN_MODULE` — confirmed empirically against a built SEA
-// binary. `loadRequiredNodeModule` uses `createRequire(__filename)`, which
-// Node resolves relative to `process.execPath` inside a SEA main script,
-// walking real node_modules resolution from the binary's own directory —
-// exactly where `scripts/build-cli.mjs` stages a real
-// `node_modules/typescript` alongside every built CLI binary. `CompilerOptions`
-// is a type-only export (an interface, not a runtime value) so it stays a
-// normal `import type` — that never emits a runtime require call.
 function isTsModule(value: unknown): value is typeof TsModule {
   return (
     typeof value === 'object' &&
@@ -41,12 +27,6 @@ function isTsModule(value: unknown): value is typeof TsModule {
   );
 }
 
-// Loaded lazily on first resolver use (not at module evaluation) so importing
-// this module — and, transitively, the code-graph engine/service from Electron
-// main's boot path — never pulls the TypeScript compiler into memory until a
-// build actually resolves imports. The compiler is ~18MB of heap and ~90ms of
-// CPU to evaluate; deferring it keeps main-process startup cheap. The result
-// is memoized, so repeated calls after the first are free.
 let cachedTs: typeof TsModule | null = null;
 
 function getTs(): typeof TsModule {
@@ -60,8 +40,6 @@ function getTs(): typeof TsModule {
   return cachedTs;
 }
 
-// Also lazy: it references `ts.ModuleResolutionKind`, so building it at module
-// load would defeat the deferral above. Memoized after the first construction.
 let cachedDefaultOptions: CompilerOptions | null = null;
 
 function getDefaultOptions(): CompilerOptions {
@@ -144,7 +122,6 @@ function normalizeHostOperation(
   }
 }
 
-/** Stable key for the extra host-operation fingerprints in resolution_inputs. */
 export function resolutionInputHostOperationKey(
   operation: ResolutionInputHostOperation,
 ): string {
@@ -352,7 +329,6 @@ async function currentResolutionInputFingerprint(
   return resolutionInputHash(source);
 }
 
-/** Config inheritance and package maps can live outside the indexed corpus. */
 export async function resolutionInputsChanged(
   rootPath: string,
   saved: string | null,
@@ -378,13 +354,11 @@ export async function resolutionInputsChanged(
   return false;
 }
 
-/** How many `..` steps lead from `rootPath` up to its filesystem root. */
 export function resolutionRootDepth(
   rootPath: string,
   pathModule: Pick<typeof path, 'resolve' | 'parse'> = path,
 ): number {
   const resolved = pathModule.resolve(rootPath);
-  // The root itself (`/`, `C:\`, `\\server\share\`) is not a step.
   return resolved
     .slice(pathModule.parse(resolved).root.length)
     .split(/[\\/]+/)
@@ -399,7 +373,6 @@ function relativeProbePath(key: string): string {
       : key;
 }
 
-/** Leading `..` segments of a recorded probe, and what follows them. */
 function splitProbe(key: string): { ups: number; suffix: string[] } {
   const segments = relativeProbePath(key)
     .split(/[\\/]+/)
@@ -409,28 +382,6 @@ function splitProbe(key: string): { ups: number; suffix: string[] } {
   return { ups, suffix: segments.slice(ups) };
 }
 
-/**
- * Whether resolution inputs recorded for a repository at `recordedRootPath`
- * can be validated by {@link resolutionInputsChanged} at `rootPath`, a copy
- * of that repository elsewhere (seeding a worktree from a published base).
- *
- * Keys are recorded relative to the root. Probes inside the root map to the
- * same files at any location. Probes that escape it (`../tsconfig.json`,
- * `../node_modules`) walk ancestors, at most up to the filesystem root.
- *
- * - At the same or a shallower depth, every ancestor the resolver could
- *   probe is reached by a recorded key (keys past the filesystem root clamp
- *   to it), so validating the keys there is enough.
- * - A deeper root has ancestors above the recorded walk's end. A walk that
- *   stopped below the old filesystem root (it found its target) stops at the
- *   same validated key at the new root. A walk that reached the old
- *   filesystem root would continue into the extra ancestors, so it is
- *   transferable only if none of its probes exists there: the resolver then
- *   finds nothing more, as it found nothing more before. Anything present
- *   there could change resolution, so the inputs are not transferred.
- *
- * Unreadable fingerprints are never transferable.
- */
 export function resolutionInputsTransferable(
   saved: string,
   recordedRootPath: string,
@@ -475,7 +426,6 @@ export function resolutionInputsTransferable(
 
 interface MemoizedModuleResolution {
   resolution: TsModuleResolution;
-  /** Capture mode: the probes the first lookup recorded, for replay. */
   observations: readonly ResolutionDependencyObservation[] | undefined;
 }
 
@@ -491,23 +441,12 @@ export class TsModuleResolver {
     readonly ResolutionDependencyObservation[]
   >();
 
-  // Per compiler options, this build's exact (containing directory,
-  // specifier) results. Resolution always runs without a resolution mode, so
-  // the mode is not part of the key. TypeScript's own module resolution cache
-  // is deliberately not used: it shares results across directories (a failed
-  // lookup cached for an ancestor ends a later Node10 lookup in its
-  // TypeScript-extension pass, before the JavaScript pass that would succeed)
-  // and folds key case by the host's default volume, not the worktree's.
   private readonly resolutionsByOptions = new Map<
     CompilerOptions,
     Map<string, MemoizedModuleResolution>
   >();
 
   private readonly inputFingerprints = new Map<string, string | null>();
-  // One build's existence probes (booleans only; file text is never kept).
-  // Every call still records its dependency; only the repeated syscall is
-  // skipped, as a build already assumes its
-  // inputs do not change while it runs.
   private readonly fileExistsCache = new Map<string, boolean>();
   private readonly directoryExistsCache = new Map<string, boolean>();
   public constructor(
@@ -593,18 +532,11 @@ export class TsModuleResolver {
     );
   }
 
-  /**
-   * @param enumerateDirectories false when the caller needs no file lists:
-   *   `readDirectory` then answers an empty list without walking the disk
-   *   or recording a dependency.
-   */
   private systemHost(enumerateDirectories = true): typeof TsModule.sys {
     const ts = getTs();
     const noDirectoryEnumeration: Partial<typeof TsModule.sys> =
       enumerateDirectories ? {} : { readDirectory: (): string[] => [] };
     if (this.capture === undefined) {
-      // Preserve the legacy host object and resolution_inputs behavior exactly
-      // when dependency capture is disabled.
       return {
         ...ts.sys,
         ...noDirectoryEnumeration,
@@ -846,8 +778,6 @@ export class TsModuleResolver {
     }
     const memoized = memo.get(key);
     if (memoized !== undefined) {
-      // The same directory, specifier and options resolve the same way in
-      // one build; the capture still sees every probe the lookup depends on.
       if (memoized.observations !== undefined)
         this.capture?.replay(memoized.observations);
       this.observeSpecifierResult(specifier, sourceFileId, memoized.resolution);
@@ -912,10 +842,6 @@ export class TsModuleResolver {
         resolutionDependencyKey.moduleSpecifier(sourceFileId, specifier),
         { kind: result.kind, relativePath },
       );
-      // The import pass records the graph candidate under moduleCandidate.
-      // Physical resolution is already captured by moduleSpecifier and the
-      // host probes; mixing a physical boolean with that graph lookup would
-      // create conflicting values for the same source dependency key.
       return;
     }
     capture.observe(
@@ -1001,8 +927,6 @@ export class TsModuleResolver {
       }
       return fallback;
     }
-    // Only the compiler options are used, never `parsed.fileNames`, so the
-    // config's include/files globs are not expanded against the disk.
     const parsed = ts.parseJsonConfigFileContent(
       readResult.config,
       this.systemHost(false),

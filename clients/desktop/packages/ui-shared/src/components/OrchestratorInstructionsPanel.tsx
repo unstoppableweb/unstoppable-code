@@ -1,7 +1,6 @@
 'use client';
 
 import type { JSX } from 'react';
-import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { Heading } from '../primitives/Heading';
 import { Stack } from '../primitives/Stack';
 import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
@@ -31,10 +30,9 @@ export function OrchestratorInstructionsPanel({
           CLAUDE.md
         </Heading>
         <p id={descriptionId} className="text-xs fg-secondary">
-          Instructions loaded into every {ORCHESTRATOR_LABEL} chat.
+          These instructions apply to every chat with this Bot.
         </p>
       </Stack>
-      {/* The placeholder names the Bot, which is user-authored. */}
       <div className={`contents ${REPLAY_MASK_CLASS}`}>
         <TextArea
           mono

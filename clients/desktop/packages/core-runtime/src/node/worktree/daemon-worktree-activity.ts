@@ -46,22 +46,10 @@ import {
 } from './activity-workflow-run';
 import { ActivityOutputPathError } from './activity-full-output';
 
-/**
- * The daemon's read-only worktree activity module (CAN-9912): serves
- * `core.worktree.activityEntities.list`, `core.worktree.activityWorkflowRun.read`
- * `core.worktree.activityWorkflowAgentTranscript.read` and
- * `core.worktree.activityFullOutput.read` in both bundled and
- * split daemon graphs, and `core.worktree.activityFileDiff.get`
- * and `core.worktree.activityTurnFileDiff.get` in bundled compositions where
- * the worker-side `RecordedWorkerGitHosts` file-diff host is composed.
- * Pure read-only; writes nothing and starts no background work.
- */
-
 export const CORE_WORKTREE_ACTIVITY_OPERATIONS: readonly string[] = Object.keys(
   CORE_WORKTREE_ACTIVITY_QUERY_DEFINITIONS,
 );
 
-/** Grants required for the daemon's worktree activity module (proven desktop peer only). */
 export const CORE_WORKTREE_ACTIVITY_CALLER_GRANTS = [
   'core.worktree.read',
   CORE_WORKTREE_ACTIVITY_GRANTS.read,
@@ -70,7 +58,6 @@ export const CORE_WORKTREE_ACTIVITY_CALLER_GRANTS = [
 const SAFE_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const SAFE_AGENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-/** Keeps the full JSON-RPC frame safely under the 8 MiB transport ceiling. */
 const MAX_DIFF_WIRE_BYTES = 6 * 1024 * 1024;
 const MAX_WORKFLOW_WIRE_BYTES = 6 * 1024 * 1024;
 
@@ -140,11 +127,6 @@ function assertSupportedActivityWorkspace(workspaceId: string): void {
   }
 }
 
-/**
- * A diff reply over the wire cap fails closed as `resource_exhausted`, never
- * `capability_unavailable`: desktop answers that kind from Electron main's
- * legacy reader, which runs Git outside the Windows Job Object (CAN-9912).
- */
 function validateDiffResult(
   raw: CoreWorktreeActivityFileDiffResult,
 ): CoreWorktreeActivityFileDiffResult {
@@ -217,10 +199,6 @@ export interface CoreWorktreeActivityHost {
     },
     context: CanopyHandlerContext,
   ): Promise<ActivityWorkflowAgentTranscript | null>;
-  /**
-   * A background output file's newest lines (CAN-8398). Throws
-   * `ActivityOutputPathError` for a path outside the daemon's temp folders.
-   */
   readFullOutput?(
     this: void,
     params: { readonly outputFile: string },
@@ -228,12 +206,6 @@ export interface CoreWorktreeActivityHost {
   ): Promise<CoreWorktreeActivityFullOutputReadResult>;
 }
 
-/**
- * `core.worktree.activity*` over `host`. Only advertises operations whose
- * corresponding host methods are composed on this daemon graph (bundled serves
- * all 4; split omits the two worker-Git diff queries until `worker.git` serves
- * file-diff reads directly).
- */
 export function createCoreWorktreeActivityModule(
   host: CoreWorktreeActivityHost,
 ): RuntimeModule {
@@ -305,8 +277,6 @@ export function createCoreWorktreeActivityModule(
             throw resourceExhausted(error.message);
           }
           if (error instanceof ActivityWorkflowReaderUnavailableError) {
-            // Refused, never answered by Electron main's unbounded
-            // pathname reader (CAN-9912).
             throw new CanopyOperationError({
               kind: 'unavailable',
               message: error.message,
@@ -334,8 +304,6 @@ export function createCoreWorktreeActivityModule(
       }
     : undefined;
 
-  // A host without the reader refuses as unserved, so a caller reads in
-  // process; the daemon's hosts all compose it.
   const readWorkflowAgentTranscriptHandler = async (
     {
       transcriptDir,
@@ -381,12 +349,9 @@ export function createCoreWorktreeActivityModule(
       }
       throw error;
     }
-    // An absent transcript reads as no lines, as desktop's reader did.
     const lines = [...(transcript?.lines ?? [])];
     let truncated = transcript?.truncated ?? false;
     const initialPrompt = transcript?.initialPrompt;
-    // Escaping can grow 4 MiB of lines past the frame: the oldest lines
-    // go first, and the reply says earlier lines were left out.
     let wireBytes =
       Buffer.byteLength(JSON.stringify(initialPrompt ?? ''), 'utf8') + 64;
     const lineBytes = lines.map(
@@ -416,9 +381,6 @@ export function createCoreWorktreeActivityModule(
     return checked.data;
   };
 
-  // A path outside the temp folders is refused; a file that can't be read
-  // reads as no lines, as Electron main's handler answered. A host without
-  // the reader refuses as unserved, so a caller reads in process.
   const readFullOutputHandler = async (
     { outputFile }: CoreWorktreeActivityFullOutputReadParams,
     context: CanopyHandlerContext,
@@ -441,8 +403,6 @@ export function createCoreWorktreeActivityModule(
       }
       return { lines: [], truncated: false };
     }
-    // Escaping can grow 1 MiB of lines past the frame: the oldest lines
-    // go first, and the reply says earlier lines were left out.
     const lines = [...output.lines];
     let truncated = output.truncated;
     const lineBytes = lines.map(
@@ -497,7 +457,6 @@ export function createCoreWorktreeActivityModule(
             assertWorkspaceWorktreeIds(workspaceId, worktreeId);
             assertSupportedActivityWorkspace(workspaceId);
             assertOptionalRepoId(repoId);
-            // The Git host refuses an unsafe filePath before reading.
             const result = await getFileDiff(
               {
                 workspaceId,
@@ -525,7 +484,6 @@ export function createCoreWorktreeActivityModule(
             assertWorkspaceWorktreeIds(workspaceId, worktreeId);
             assertSupportedActivityWorkspace(workspaceId);
             assertOptionalRepoId(repoId);
-            // The Git host refuses an unsafe filePath before reading.
             if (!SAFE_SHA_RE.test(startTree) || !SAFE_SHA_RE.test(endTree)) {
               throw invalidArgument('Invalid tree SHA');
             }

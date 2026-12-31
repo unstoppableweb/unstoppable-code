@@ -29,12 +29,10 @@ import {
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 
-/** Only the launching desktop's proven peer (Electron main) gets it. */
 export const DAEMON_NOTIFICATION_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [NOTIFICATION_GRANTS.desktop];
 
-/** Focus-triggered refreshes are coalesced to at most one per window. */
 const FOCUS_SYNC_MIN_INTERVAL_MS = 10_000;
 
 class InvalidSpacePolicyResponseError extends SpaceNotificationCloudError {
@@ -61,7 +59,6 @@ function closed(): CanopyOperationError {
   });
 }
 
-/** Every frame is the whole state, so a stream always opens on the current one. */
 function follow<T>(
   sink: CanopyStreamSink<T>,
   epoch: string,
@@ -79,18 +76,10 @@ function follow<T>(
   return Promise.resolve(stop);
 }
 
-/**
- * Space notification policy and served campaign config on core-daemon
- * (CAN-9905). The daemon is the one writer of both replicas and syncs the
- * policy with the Cloud under its own account (CAN-6997); Electron main
- * publishes its spaces as host facts and mirrors both read-only. OS
- * delivery, quiet hours and the campaign scheduler stay in Electron.
- */
 export function createDaemonNotificationsModule(options: {
   readonly dataRoot: string;
   readonly account?: Pick<DaemonCloudAccountServices, 'requests' | 'authority'>;
   readonly cloud: DaemonCloudEndpoint | null;
-  /** Local-only builds fetch no campaign document. */
   readonly localOnly: boolean;
   readonly fetch?: typeof fetch;
 }): { module: RuntimeModule; policy: SpaceNotificationPolicyService } {
@@ -112,7 +101,6 @@ export function createDaemonNotificationsModule(options: {
     onAccountChanged: (listener): (() => void) =>
       account?.requests.onAccountChanged(listener) ?? ((): void => undefined),
     keys,
-    // Nothing is registered before main publishes its spaces.
     producerId: (): Promise<string> =>
       facts
         ? Promise.resolve(facts.producerId)
@@ -132,9 +120,6 @@ export function createDaemonNotificationsModule(options: {
           body: JSON.parse(init.body) as unknown,
         }),
       });
-      // Policy reads use the producer sync POST. The account port streams
-      // both POST and PATCH with CLOUD_ACCOUNT_MAX_RESPONSE_BYTES (5 MiB),
-      // cancelling before JSON parse on overflow. Keep its typed refusal.
       if (result?.kind === 'refused' && result.reason === 'invalid_response')
         throw new InvalidSpacePolicyResponseError();
       const status = result?.kind === 'response' ? result.status : null;
@@ -187,7 +172,6 @@ export function createDaemonNotificationsModule(options: {
       queries: {
         'core.notification.campaignConfig.get': async (params) => {
           if (disposed) throw closed();
-          // Not awaited: a slow endpoint never holds the cached answer.
           if (params.refresh) void campaigns.refresh();
           return (campaignSnapshot = await campaigns.get());
         },
@@ -231,6 +215,7 @@ export function createDaemonNotificationsModule(options: {
           sink,
         ) => {
           await start();
+          if (disposed) throw closed();
           return follow(
             sink,
             epoch,
@@ -240,7 +225,11 @@ export function createDaemonNotificationsModule(options: {
             }),
             (listener) => {
               policyListeners.add(listener);
-              return (): void => void policyListeners.delete(listener);
+              const unwatch = policy.watch();
+              return (): void => {
+                policyListeners.delete(listener);
+                unwatch();
+              };
             },
           );
         },

@@ -20,7 +20,6 @@ export type PipelineFlowStatus =
   | 'skipped'
   | 'none';
 
-/** A step rendered as a nested card inside its job block. */
 export interface PipelineFlowStep {
   stepIndex: number;
   stepId: string | undefined;
@@ -28,24 +27,12 @@ export interface PipelineFlowStep {
   status: PipelineFlowStatus;
 }
 
-/**
- * Variant summary rendered inside a logical matrix node.
- *
- * Variants never become graph nodes of their own — the DAG keeps exactly one
- * node per YAML job, and the matrix is summarized on that node.
- */
 export interface PipelineFlowMatrixSummary {
-  /** `5 variants` (absent before expansion). */
   variantCountLabel?: string;
-  /** `3 / 5 complete`. */
   completionLabel?: string;
-  /** `3 succeeded · 1 failed · 1 running`. */
   breakdownLabel?: string;
-  /** `Max parallel: 3`, rendered from `resolved_max_parallel` verbatim. */
   maxParallelLabel?: string;
-  /** Copy for a dynamic matrix whose expansion is still pending. */
   expandingLabel?: string;
-  /** Copy for a successful matrix that generated no variants. */
   emptyLabel?: string;
 }
 
@@ -54,30 +41,19 @@ export interface PipelineJobNodeData extends Record<string, unknown> {
   label: string;
   status: PipelineFlowStatus;
   steps: PipelineFlowStep[];
-  /**
-   * Present iff this node is a matrix job. Variants are summarized inside it.
-   */
   matrix?: PipelineFlowMatrixSummary;
-  /** Set by the diagram when this job is the active selection. */
   selected?: boolean;
-  /** Set by the diagram when one of this job's steps is the active selection. */
   selectedStepIndex?: number;
-  /**
-   * The editable flow offers `Add step` under this job's steps (CAN-4319),
-   * and its height already holds that row.
-   */
   canAddStep?: boolean;
 }
 
 export interface DefinitionFlowOptions {
-  /** The job whose block offers `Add step`: the selected one, when editable. */
   readonly addStepJobId?: string;
 }
 
 export type PipelineJobNode = Node<PipelineJobNodeData, 'pipelineJob'>;
 export type PipelineFlowEdge = Edge;
 
-/** Layout flow direction: top-to-bottom or left-to-right. */
 export type PipelineFlowDirection = 'TB' | 'LR';
 
 export interface PipelineFlowResult {
@@ -85,8 +61,6 @@ export interface PipelineFlowResult {
   edges: PipelineFlowEdge[];
 }
 
-// Job-block dimensions. Jobs are the primary flow blocks; steps render as
-// nested cards inside them, so a job block's height grows with its step count.
 export const PIPELINE_NODE_WIDTH = 240;
 export const JOB_HEADER_HEIGHT = 34;
 export const STEP_ROW_HEIGHT = 26;
@@ -96,12 +70,9 @@ export const STEP_LIST_PADDING_BOTTOM = 8;
 const EMPTY_BODY_PADDING = 6;
 const RANK_SEP = 70;
 const NODE_SEP = 40;
-/** The editable flow's `Add step` row: a compact `Button`. */
 export const ADD_STEP_ROW_HEIGHT = 28;
-/** Height of one summary line inside a logical matrix node's body. */
 export const MATRIX_SUMMARY_ROW_HEIGHT = 15;
 
-/** Total pixel height of a job block holding `stepCount` nested step cards. */
 export function jobNodeHeight(stepCount: number): number {
   if (stepCount === 0) {
     return JOB_HEADER_HEIGHT + EMPTY_BODY_PADDING;
@@ -115,7 +86,6 @@ export function jobNodeHeight(stepCount: number): number {
   );
 }
 
-/** A job block's height with the `Add step` row under its steps. */
 export function jobNodeHeightWithAddStep(stepCount: number): number {
   return stepCount === 0
     ? JOB_HEADER_HEIGHT +
@@ -125,7 +95,6 @@ export function jobNodeHeightWithAddStep(stepCount: number): number {
     : jobNodeHeight(stepCount) + STEP_ROW_GAP + ADD_STEP_ROW_HEIGHT;
 }
 
-/** Number of summary lines a matrix node body will render. */
 function countMatrixSummaryLines(
   summary: PipelineFlowMatrixSummary | undefined,
 ): number {
@@ -142,7 +111,6 @@ function countMatrixSummaryLines(
   ].filter((line) => line !== undefined && line !== '').length;
 }
 
-/** Pixel height of a job block that renders a matrix summary. */
 export function matrixJobNodeHeight(
   summary: PipelineFlowMatrixSummary | undefined,
 ): number {
@@ -158,7 +126,6 @@ export function matrixJobNodeHeight(
   );
 }
 
-/** Build the compact runtime summary for one logical matrix group. */
 export function buildMatrixFlowSummary(
   group: JobGroupResult | undefined,
   statuses: readonly string[],
@@ -184,7 +151,6 @@ export function buildMatrixFlowSummary(
   };
 }
 
-/** A job held for memory (CAN-6325) shows as queued in the flow. */
 function flowJobStatus(
   status: Exclude<PipelineFlowStatus, 'none'> | 'waiting_for_capacity',
 ): PipelineFlowStatus {
@@ -287,9 +253,6 @@ export function buildExecutionFlow(
 ): PipelineFlowResult {
   const snapshot = state.pipeline_snapshot;
   const presentJobs = jobOrder.filter((id) => snapshot.jobs[id] !== undefined);
-  // The details-modal flow is job-level only: each node is a job block colored
-  // by job status, with no nested step cards (per-step status is shown in the
-  // job view). The editor flow keeps nested steps via `buildDefinitionFlow`.
   const nodes: RawNodeEntry[] = presentJobs.map((jobId) => {
     const job = snapshot.jobs[jobId];
     const group = state.job_groups?.[jobId];

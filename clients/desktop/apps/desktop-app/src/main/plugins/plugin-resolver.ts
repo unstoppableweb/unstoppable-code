@@ -1,6 +1,9 @@
 import { BRAND } from '@canopy/brand/current';
 import { resolveCachedConnectorScope } from './connector-scope';
-import { SHARED_CONNECTION_CLAIM_HEADER } from '@canopy/protocol/canopy-core';
+import {
+  SHARED_CONNECTION_CLAIM_HEADER,
+  type WorkerAgentTurnCapabilities,
+} from '@canopy/protocol/canopy-core';
 import {
   sharedConnectionSessions,
   type SharedConnectionSessionRead,
@@ -16,8 +19,10 @@ import { STANDALONE_CHAT_PROJECT_ID } from '@canopy/desktop-shared/types';
 import {
   isAccountMcpInstanceConfigId,
   mcpCapabilityIdentityKey,
+  readMcpServerVaultSlots,
   type AccountMcpRefResolution,
   type McpCapabilityIdentity,
+  type McpServerVaultSlots,
 } from '@canopy/protocol/mcp-servers';
 import {
   accountMcpServerAccount,
@@ -25,7 +30,10 @@ import {
   recordAccountMcpServerAccount,
 } from '../mcp/account-mcp-server-accounts';
 import { skillResourceContextEnabled } from '../skills/resource-lanes';
-import { readInstalledItemPolicy } from '../installed-items/installed-item-policy';
+import {
+  readInstalledItemPolicy,
+  type InstalledItemPolicyOptions,
+} from '../installed-items/installed-item-policy';
 import {
   installedItemKey,
   type InstalledItemRef,
@@ -39,7 +47,9 @@ import {
   accountMcpConnectionForRef,
   accountPickedOver,
   isCustomAccountMcpServerKey,
+  accountMcpPinnedServerKey,
   legacyAccountMcpConnectionId,
+  VISUALIZE_PLUGIN,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import type { AccountMcpConnection } from '@canopy/execution-engine/types/mcp-servers';
 import {
@@ -55,8 +65,10 @@ import {
   pluginMcpCuratedKey,
 } from '../mcp/account-routing';
 import {
+  adoptMcpOAuthPluginAliasInDaemon,
   deviceIndexOnce,
   type McpDeviceIndex,
+  type McpOAuthPluginAliasAdoption,
 } from '../lib/daemon-mcp-server-route';
 import {
   CURATED_PLUGIN_MCP_AMBIGUOUS,
@@ -72,9 +84,18 @@ import {
   findCuratedDeviceMcpServer,
 } from '../mcp/curated-plugin-binding';
 import {
+  deviceMcpExecutionFile,
+  deviceMcpExecutionSkipMessage,
+  fillDeviceMcpExecutionValues,
+  type DeviceMcpExecutionFill,
+  type DeviceMcpExecutionTarget,
+} from '../mcp/device-mcp-execution-values';
+import { daemonOutageError } from '../lib/daemon-mcp-curated-route';
+import {
   readCachedCuratedMcpDesktopOnlyKeys,
   readCachedCuratedMcpServerEntries,
 } from '../mcp/curated-catalog';
+import type { SkippedPick } from '@canopy/protocol/skipped-picks';
 import type { CuratedMcpServerEntry } from '@canopy/protocol/mcp-catalog';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
@@ -106,6 +127,7 @@ import {
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
   buildAccountMcpServerName,
+  buildManagedMcpServerIdentityDigest,
   buildManagedMcpServerName,
   normalizeManagedMcpServerLabel,
 } from '@canopy/execution-engine/node/plugins/mcp-server-name';
@@ -116,37 +138,44 @@ import {
 import { readPluginManifest } from './plugin-manifest';
 import { safeReadJson, safeReadJsonAsync, safeReadText } from '../lib/fs-utils';
 import { readPreferencesFile } from '../lib/preferences-store';
-import { getDataDir, getMcpServerFilePath } from '../lib/paths';
+import {
+  getDataDir,
+  getMcpServerFilePath,
+  getWorktreeDataDir,
+} from '../lib/paths';
 import { isPathInside } from '../lib/path-safety';
 import {
-  assignCursorInvocationIds,
-  cursorInvocationKey,
-  cursorLoadsPluginMemberKind,
   emptyCursorCapabilityProjection,
-  inheritedCursorEntryLabel,
-  renderCursorCommandMarkdown,
-  sortCursorPluginMembers,
   type CursorCapabilityProjection,
-  type CursorInvocationSource,
 } from '@canopy/desktop-shared/lib/cursor-capabilities';
 import type { InheritedCursorCapabilities } from '@canopy/desktop-shared/node/cursor/inherited-capabilities';
-import {
-  canonicalPathInside,
-  discoverPluginCommandSources,
-  discoverPluginSkills,
-  type ClaudeSkillSource,
-  type PluginCommandSource,
-} from './plugin-members';
-import { parseFrontmatter, parseFrontmatterAndBody } from '../lib/frontmatter';
+import { buildCursorCapabilityProjection } from '@canopy/desktop-shared/node/cursor/capability-projection';
+import { canonicalPathInside, discoverPluginSkills } from './plugin-members';
+import { parseFrontmatter } from '../lib/frontmatter';
 import { harnessInstallItemKey } from '@canopy/protocol/plugins';
 import {
   createPendingAwareHarnessInstallReader,
   itemInstalledFor,
 } from './harness-installs';
 import {
+  getBundledPluginsDir,
   getBundledSkillDir,
   getBundledSkillsDir,
+  getEnhancedEnv,
 } from '../pipelines/config-paths';
+import { IMPLICIT_VISUALIZE_ONLY } from '../lib/chat-visuals-feature-flag';
+import { ChatPluginsUncheckedError } from '@canopy/desktop-shared/node/claude/chat-plugins-unchecked-error';
+import {
+  claudeSessionCodexPolicy,
+  codexPolicyForTurn,
+} from './codex-plugin-state-need';
+import type { EffectiveChatPluginContext } from './global-plugin-overlay';
+import {
+  isGoneMcpServer,
+  isGonePlugin,
+  isGoneSkill,
+  type GonePick,
+} from './gone-picks';
 import {
   getSkillDir,
   getSkillsRootDir,
@@ -178,8 +207,23 @@ import type {
   PluginManifest,
 } from '@canopy/execution-engine/types/plugins';
 import { createGeneratedSkillName } from '@canopy/plugin-interop';
-import { scanPluginMods, resolveHooks } from './plugin-scanner';
+import { resolveHooks } from './plugin-scanner';
 import { opencodeSupportsCommandHook } from '@canopy/plugin-interop/opencode-support';
+import {
+  getBundledBinaryMember,
+  getCursorRuntimeStateDir,
+  resolveBundledBinary,
+} from '@canopy/execution-engine/pipelines/config-paths';
+import {
+  copilotInheritedEnvironment,
+  fillCopilotMcpServer,
+} from '@canopy/copilot-recipient/runtime-environment';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import { cursorRuntimeEnvironment } from '@canopy/desktop-shared/node/cursor/runtime-environment';
+import { getCursorProfileDirectory } from '@canopy/desktop-shared/node/cursor/profile-directory';
+import { resolveMcpExecutable } from '@canopy/desktop-shared/node/cursor/mcp-servers';
+import { buildSessionKey } from '@canopy/core-runtime/node/agent/session';
+import { buildOpenCodeMcpServers } from '@canopy/desktop-shared/node/opencode/mcp-servers';
 import { installPluginForPrincipal } from './remote-install-source-gate';
 import {
   installPlugin,
@@ -190,14 +234,15 @@ import {
 } from './plugin-service';
 import {
   buildPluginHttpMcpServerForAuth,
-  getPluginMcpAuthNamespace,
-  getLegacyPluginMcpAuthNamespace,
-  getLegacyPluginMcpOAuthIds,
-  getPreviousDeclarationPluginMcpOAuthIds,
   hasPluginOAuthLikeMetadata,
+  pluginMcpAliasesNeedAdoption,
+  readPluginMcpConfigObjects as readPluginMcpConfigObjectsWith,
   resolvePluginHttpHeaders,
+  resolvePluginMcpAuthEntry,
+  type PluginHttpMcpServerForAuth,
   type PluginMcpAuthIdentity,
-} from './plugin-mcp-auth';
+} from '@canopy/core-runtime/node/mcp-oauth/plugin-server';
+import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   materializeChatSkillPluginDir,
   projectChatPlugin,
@@ -209,14 +254,14 @@ import {
   registeredClaudePluginId,
 } from '@canopy/execution-engine/node/claude/claude-enabled-plugins';
 import { probeMcpHttpOAuthRequirement } from '../mcp/oauth-probe';
-import { standaloneMcpOAuthProbeCacheKey } from '../mcp/oauth-probe-inputs';
+import { standaloneMcpOAuthProbeCacheKey } from '@canopy/core-runtime/node/mcp-oauth/oauth-probe';
 import {
   mcpOAuthSubjectForRegistration,
   type McpOAuthSubject,
 } from '../mcp/oauth-credentials';
 import { pluginMcpServerContentHash } from '@canopy/execution-engine/node/plugins/plugin-mcp-content-hash';
-import { migratePluginMcpOAuthToken } from '../mcp/oauth-token-store';
 import { getDesktopCodexCapabilityStore } from '@canopy/core-runtime/node/agent/providers/codex';
+import { uniqueCodexCapabilityPlugins } from '@canopy/core-runtime/node/catalog/codex-capability-plugins';
 import { materializeCodexPluginsOffMain } from './codex-plugin-materialization-runner';
 import type { SettingSource } from '@anthropic-ai/claude-agent-sdk';
 import {
@@ -255,7 +300,6 @@ interface PluginResolvedPath {
   category: string;
   provider: 'claude' | 'codex';
   mode: 'native' | 'compat';
-  /** Present only for a native Codex facet alongside a Claude facet. */
   primaryAuthPluginPath?: string | null;
 }
 
@@ -276,7 +320,6 @@ interface ResolvedStandaloneMcpServer {
   headers?: Record<string, string>;
 }
 
-/** The connection a resolved HTTP server is bound to, whoever asked for it. */
 export type ResolvedMcpServerBindingTarget =
   | {
       kind: 'account';
@@ -286,8 +329,7 @@ export type ResolvedMcpServerBindingTarget =
     }
   | { kind: 'device'; serverId: string; configId: string };
 
-/** A selection that asked for a bound server: a standalone ref or a plugin member. */
-export type ResolvedMcpServerSource =
+type ResolvedMcpServerSource =
   | { kind: 'standalone'; serverId: string; configId: string }
   | {
       kind: 'plugin';
@@ -296,12 +338,6 @@ export type ResolvedMcpServerSource =
       serverName: string;
     };
 
-/**
- * Provenance of one bound `mcpServers` entry. The managed name carries the
- * connection identity only; which plugin or ref selected it lives here so
- * warnings, inventory, and delegation can say "provided by plugin X" without
- * a second runtime server.
- */
 export interface ResolvedMcpServerBinding {
   binding: ResolvedMcpServerBindingTarget;
   displayName: string;
@@ -335,10 +371,6 @@ export interface McpHttpProxyServiceForResolver {
   registerRoute(route: McpHttpProxyRouteInput): Promise<string>;
   unregisterRoute(routeId: string): void;
   getProxyUrl(routeId: string): string;
-  getSessionMcpAuthTargets?(
-    sessionId: string,
-    servers: Record<string, unknown>,
-  ): Record<string, { serverId: string; configId: string }>;
 }
 
 export interface McpStdioBrokerForResolver {
@@ -350,92 +382,43 @@ export interface McpStdioBrokerForResolver {
 
 export interface ResolvePluginsOptions {
   purpose?:
-    | 'discovery'
     | 'claude-session'
     | 'codex-session'
-    | 'codex-discovery'
-    /** Codex-facet MCP resolution for managed delegation; no live plugin publication. */
     | 'delegation-codex-mcp'
-    /**
-     * Local Cursor chat: resolves the same MCP servers a Claude session would
-     * (plugin, standalone, and HTTP-proxied definitions) without materializing
-     * Claude SDK skill plugins or projections, which Cursor cannot load.
-     */
     | 'cursor-session'
     | 'copilot-session'
     | 'opencode-session'
     | 'antigravity-session';
   installExternalPlugins?: boolean;
-  /**
-   * Leave every MCP server unresolved: no MCP upstream probe, route, MCP
-   * credential read or MCP warning. Each plugin's manifest and MCP config
-   * files are still read to report declared servers. Selection evaluation can
-   * still read account MCP connection state. For a workflow step whose preset can never call an MCP server.
-   */
   skipMcpServers?: boolean;
+  expandPluginRoot?: true;
   enableHttpMcpProxy?: boolean;
   mcpHttpProxyService?: McpHttpProxyServiceForResolver;
   mcpStdioBroker?: McpStdioBrokerForResolver;
+  mcpStdioBaseEnv?: Record<string, string>;
   sessionId?: string;
-  /** Actual cwd and settings sources for a fresh Claude launch decision. */
   cwd?: string;
   settingSources?: readonly SettingSource[];
-  /**
-   * A per-launch host policy snapshot. An explicitly present `undefined`
-   * means the caller already checked the flag and it is off; omitting this
-   * property asks the resolver to read a fresh context itself.
-   */
   claudeModAdmissionContext?: ClaudeModAdmissionContext;
-  proxyOperationTimeoutMs?: number;
-  /** Reuses the preference snapshot read by the global-overlay preflight. */
   preferences?: PreferencesData;
   packageOverlay?: PipelinePackageCapabilityOverlay;
-  /**
-   * Per-target handlers a delegating parent pinned from its own defaults.
-   * They set the handler like a default would, below an explicit preference
-   * in `selections`, and never count as a user override.
-   */
   mcpHttpAuthPins?: readonly McpHttpAuthPreference[];
-  /**
-   * The user's home-folder skills and commands a Cursor, Copilot or
-   * OpenCode chat inherits
-   * (docs/planning/2026-10-05-cursor-inherited-capabilities/design.md).
-   * Read for those three session purposes only. Appended after the
-   * selection, so an explicit pick keeps its id on a collision.
-   */
   inheritedCursorCapabilities?: InheritedCursorCapabilities;
-  /**
-   * Claude Code plugins a Cursor chat inherits (`inheritedClaudePluginRefs`).
-   * Appended after the selection and its Collections, in this order, so a
-   * pick keeps its id on a collision and the inventory, which numbers ids the
-   * same way, agrees. A ref the selection already holds adds nothing. Each
-   * ref carries the folder Claude Code installed, and its skills, commands,
-   * and MCP servers are read from that folder alone: never a marketplace
-   * copy, a cache, or a fresh install.
-   */
   inheritedPluginRefs?: readonly {
     marketplaceId: string;
     pluginName: string;
     installPath: string;
   }[];
-  /**
-   * How a connector with several accounts resolves (CAN-6232). `attended`
-   * (the default) is a chat a person runs: a ref with no exact account
-   * reaches their default account. `unattended` is a pipeline prompt or an
-   * automation's turn: only the exact account, or the connector's only
-   * account; with several and none named, the connector is left out.
-   */
   accountResolution?: AccountMcpRefResolution;
-  /**
-   * An unattended resolution's allowed writes on its project's shared
-   * connections (CAN-6252), tool names by connection id; absent allows none.
-   * An unattended resolution asks for a scheduled claim with them.
-   */
   sharedConnectionWrites?: Readonly<Record<string, readonly string[]>>;
+  pluginDefaults?: Pick<
+    EffectiveChatPluginContext,
+    'defaultsUnread' | 'untouchedAppPlugins' | 'layers'
+  >;
 }
 
 const parentBrokeredStdioServers = new WeakSet<object>();
-const DEFAULT_MCP_PROXY_OPERATION_TIMEOUT_MS = 3_000;
+const MCP_PROXY_OPERATION_TIMEOUT_MS = 3_000;
 
 async function withResolverTimeout<T>(
   operation: Promise<T>,
@@ -462,14 +445,6 @@ async function withResolverTimeout<T>(
   }
 }
 
-function proxyOperationTimeoutMs(
-  options: ResolvePluginsOptions | undefined,
-): number {
-  return (
-    options?.proxyOperationTimeoutMs ?? DEFAULT_MCP_PROXY_OPERATION_TIMEOUT_MS
-  );
-}
-
 function claudeModPluginIdentity(
   pluginPath: string,
   index: number,
@@ -484,7 +459,6 @@ function claudeModPluginIdentity(
   );
   if (resolved) {
     return {
-      // Consent keys a natively installed plugin by its registered name.
       pluginId: registeredPluginId(
         `${resolved.pluginName}@${resolved.marketplaceId}`,
       ),
@@ -531,7 +505,6 @@ interface McpProxyRouteScope {
   routeKey?: string;
 }
 
-/** Non-secret identity captured from the exact installed declarations used by this turn. */
 export interface InheritedPluginBinding {
   readonly installationDigest: string;
   readonly marketplaceId: string;
@@ -549,46 +522,19 @@ export interface ResolvedPlugins {
   };
   inheritedPluginBindings?: readonly InheritedPluginBinding[];
   sdkPlugins: SdkPluginConfig[];
-  /**
-   * Claude purposes: `sdkPlugins` with each plugin's id, so a later launch
-   * decision (discovery, helpers) checks consent for the plugin the person
-   * allowed. A bare path reads as an `@inline` plugin nobody allowed.
-   */
   identifiedSdkPlugins?: (SdkPluginConfig & {
     pluginId: string;
-    /** The installed copy a projected `path` was made from. */
     sourcePath?: string;
   })[];
   skillPluginDir: string | null;
   selectedCapabilityRoots: CodexSelectedCapabilityRoot[];
-  /**
-   * Plugin-declared MCP servers translated to Codex's thread config shape.
-   * Standalone MCP selections continue to load through the aggregate plugin.
-   */
   codexMcpServers: CodexConfig;
   mcpServers: Record<string, unknown>;
-  /** Provenance for every `mcpServers` entry bound to a connection, by name. */
   mcpServerBindings: Record<string, ResolvedMcpServerBinding>;
-  /** Selected resource identities for every runtime server, including stdio. */
   mcpCapabilityIdentities?: Record<string, McpCapabilityIdentity[]>;
-  /** Credential route selectors, captured from this resolver's own proxy routes. */
-  mcpAuthTargets?: Record<string, { serverId: string; configId: string }>;
-  /**
-   * Problems every provider shares (a selection that no longer exists, a
-   * server that could not be proxied). Callers log these; Claude and Codex
-   * never show them in a transcript.
-   */
   warnings: string[];
-  /**
-   * Limits specific to a Cursor session: a selection the other providers load
-   * but Cursor cannot. The Cursor session shows these once per session so the
-   * difference is visible without repeating on every turn.
-   */
+  skippedPicks?: readonly SkippedPick[];
   cursorNotices: string[];
-  /**
-   * Skills and commands to materialize into the chat's private Cursor root.
-   * Populated for `cursor-session` only; empty for every other purpose.
-   */
   cursorCapabilities: CursorCapabilityProjection;
   timings?: {
     selectionMs: number;
@@ -637,12 +583,15 @@ async function brokerCodexStdioMcpServers(
               ? { cwd: rawServer.cwd }
               : {}),
             ...(isStringRecord(rawServer.env) ? { env: rawServer.env } : {}),
+            ...(options.mcpStdioBaseEnv
+              ? { baseEnv: options.mcpStdioBaseEnv }
+              : {}),
           },
           {
             signal: registrationController.signal,
           },
         ),
-        proxyOperationTimeoutMs(options),
+        MCP_PROXY_OPERATION_TIMEOUT_MS,
         `Registering stdio MCP broker route for "${serverName}"`,
         () => registrationController.abort(),
       );
@@ -680,11 +629,7 @@ async function brokerCodexStdioMcpServers(
 function isCodexPluginResolutionPurpose(
   purpose: ResolvePluginsOptions['purpose'],
 ): boolean {
-  return (
-    purpose === 'codex-session' ||
-    purpose === 'codex-discovery' ||
-    purpose === 'delegation-codex-mcp'
-  );
+  return purpose === 'codex-session' || purpose === 'delegation-codex-mcp';
 }
 
 function sortStringRecord(
@@ -837,36 +782,87 @@ function buildMcpProxyRouteScope(
 
 interface HttpMcpResolutionContext {
   capabilityIdentities: Record<string, McpCapabilityIdentity[]>;
+  skippedMcpServers: NonNullable<
+    WorkerAgentTurnCapabilities['skippedMcpServers']
+  >;
   selections: ChatTabPluginSelections;
   defaultHandler: McpHttpAuthHandler;
   proxyAvailable: boolean;
   proxyFallbackWarningEmitted: boolean;
-  /**
-   * Servers already bound to a connection, keyed by {@link accountBindingKey}
-   * or {@link deviceBindingKey}. Shared by the standalone pass and the plugin
-   * pass so a connection resolves once however many selections name it.
-   */
   boundServers: Map<string, BoundMcpServer>;
-  /** The account connection list, read at most once per resolution. */
+  skippedDeviceBindings: Set<string>;
+  unconnectedPluginServers: Set<string>;
   accountConnections?: Promise<AccountMcpConnection[] | null>;
-  /** The device MCP index, read at most once per resolution (CAN-10371). */
   deviceIndex: McpDeviceIndex;
-  /** The cached catalog's desktop-only keys, read at most once per resolution. */
   desktopOnlyCuratedKeys?: Promise<ReadonlySet<string>>;
-  /** The cached catalog's servers, read at most once per resolution. */
   curatedCatalogServers?: Promise<readonly CuratedMcpServerEntry[] | null>;
-  /**
-   * Whether each direct ref the standalone pass resolved named a device
-   * server file, by server id, so a plugin's account choice reads the same
-   * answer that pass loaded rather than the file a second time.
-   */
   standaloneDeviceRefs: Map<string, boolean>;
-  /** Delegated default pins by {@link mcpHttpAuthTargetKey}; see `mcpHttpAuthPins`. */
   pinnedHandlers?: ReadonlyMap<string, McpHttpAuthHandler>;
 }
 
 interface McpProxyStartState {
   port: number | null;
+}
+
+function createHttpMcpContext(
+  selections: ChatTabPluginSelections,
+  preferences: PreferencesData,
+  options: ResolvePluginsOptions | undefined,
+): HttpMcpResolutionContext {
+  return {
+    capabilityIdentities: {},
+    skippedMcpServers: [],
+    selections,
+    defaultHandler:
+      preferences.mcpHttpAuthDefaultHandler ?? DEFAULT_MCP_HTTP_AUTH_HANDLER,
+    proxyAvailable:
+      options?.enableHttpMcpProxy === true && !!options.mcpHttpProxyService,
+    proxyFallbackWarningEmitted: false,
+    boundServers: new Map(),
+    skippedDeviceBindings: new Set(),
+    unconnectedPluginServers: new Set(),
+    deviceIndex: deviceIndexOnce(),
+    standaloneDeviceRefs: new Map(),
+    ...(options?.mcpHttpAuthPins?.length
+      ? {
+          pinnedHandlers: new Map(
+            options.mcpHttpAuthPins.map((pin) => [
+              mcpHttpAuthTargetKey(pin.target),
+              pin.handler,
+            ]),
+          ),
+        }
+      : {}),
+  };
+}
+
+interface UnconnectedAccount {
+  readonly serverId?: string;
+}
+
+async function unconnectedPinnedAccount(
+  context: HttpMcpResolutionContext,
+): Promise<UnconnectedAccount | undefined> {
+  const sendAsPins = (context.selections.mcpServerRefs ?? []).filter(
+    (ref) =>
+      ref.owner === undefined &&
+      accountMcpPinnedServerKey(ref.serverId) !== undefined,
+  );
+  if (sendAsPins.length === 0) return undefined;
+  const connections = (await loadSharedAccountMcpConnections(context)) ?? [];
+  for (const pin of sendAsPins) {
+    const connection = accountMcpConnectionForRef(pin, connections);
+    if (!connection || accountMcpConnectionUnusableReason(connection) !== null)
+      return { serverId: pin.serverId };
+  }
+  return undefined;
+}
+
+async function requireUsablePinnedAccounts(
+  context: HttpMcpResolutionContext,
+): Promise<void> {
+  if (await unconnectedPinnedAccount(context))
+    throw new Error('Account MCP connection is unavailable. Connect again.');
 }
 
 function accountBindingKey(accountConnectionId: string): string {
@@ -886,7 +882,6 @@ function recordBoundServer(
   return entry;
 }
 
-/** Reuse a bound server for another selection; the caller decides whether to warn. */
 function adoptBoundServer(
   entry: BoundMcpServer,
   source: ResolvedMcpServerSource,
@@ -961,15 +956,12 @@ interface PluginMcpResolutionResult {
 
 export interface EffectivePluginSelectionRefs {
   disabledRefs: InstalledItemRef[];
+  unreadPluginNames?: string[];
   skillRefs: Array<{ sourceId: string; skillName: string }>;
   pluginRefs: Array<{ marketplaceId: string; pluginName: string }>;
   mcpServerRefs: Array<{ serverId: string; configId: string }>;
-  /**
-   * Connector refs the organization owns (CAN-6246): a project's shared
-   * connections, bound through a claim, never a device file or a person's
-   * own account.
-   */
   sharedConnectionRefs?: SharedConnectionRef[];
+  missingCollectionIds?: string[];
   warnings: string[];
 }
 
@@ -1003,13 +995,6 @@ function realpathOrNull(target: string): string | null {
   }
 }
 
-/**
- * The canonical directory of a selected standalone skill as a Cursor session
- * copies it: inside the skills root with every symbolic link resolved, and
- * holding a `SKILL.md`. Null (with a warning, when `warnings` is given and the
- * directory exists but escapes) otherwise. The inventory filters with this
- * too, so both sides assign ids over the same skills.
- */
 export function cursorSkillSourceDir(
   ref: { sourceId: string; skillName: string },
   warnings?: string[],
@@ -1020,8 +1005,6 @@ export function cursorSkillSourceDir(
     ? getBundledSkillDir(ref.skillName)
     : getSkillDir(ref.sourceId, ref.skillName);
   if (!fs.existsSync(path.join(skillDir, 'SKILL.md'))) return null;
-  // One realpath for the root and one for the skill: this runs on the main
-  // process, per selected skill, at selection time and on every turn.
   const canonical = canonicalPathInside(skillsRoot, skillDir);
   if (!canonical || canonical === realpathOrNull(skillsRoot)) {
     warnings?.push(
@@ -1036,12 +1019,6 @@ type InheritedPluginRefOption = NonNullable<
   ResolvePluginsOptions['inheritedPluginRefs']
 >[number];
 
-/**
- * Inherited plugins follow the selection and its Collections, so a pick keeps
- * its id on a collision and the inventory, which orders the same way, agrees.
- * A plugin the selection already names is the user's pick and resolves as
- * one; its inherited copy adds nothing.
- */
 function inheritedPluginsToResolve(
   effective: EffectivePluginSelectionRefs,
   inherited: readonly InheritedPluginRefOption[] | undefined,
@@ -1060,15 +1037,6 @@ function inheritedPluginsToResolve(
   return refs;
 }
 
-/**
- * An inherited Claude Code plugin resolves from the folder Claude Code
- * installed and nowhere else: not the marketplace checkout, not Canopy's
- * cache, and never a fresh install. The session then loads exactly the
- * skills, commands, and MCP servers the user installed there, and an
- * inherited plugin, which no one picked, can never start a server version
- * the user never installed. A folder that is gone is skipped and reported,
- * not replaced.
- */
 function resolveInheritedPlugin(
   ref: InheritedPluginRefOption,
   warnings: string[],
@@ -1096,12 +1064,16 @@ export async function resolveEffectivePluginSelectionRefs(
   projectId?: string,
   preferences?: PreferencesData,
   accountResolution: AccountMcpRefResolution = 'attended',
+  policyOptions?: InstalledItemPolicyOptions,
 ): Promise<EffectivePluginSelectionRefs> {
   const selections = normalizePluginSelections(rawSelections);
-  const policy = await readInstalledItemPolicy(preferences);
+  const policy = await readInstalledItemPolicy(preferences, policyOptions);
   const disabledRefs = new Map<string, InstalledItemRef>();
+  const unreadPluginNames = new Set<string>();
   const disabled = (ref: InstalledItemRef): boolean => {
     if (!policy.isDisabled(ref)) return false;
+    if (ref.kind === 'plugin' && policy.isUnreadInClaude(ref))
+      unreadPluginNames.add(ref.pluginName);
     const canonical = policy.canonical(ref);
     disabledRefs.set(installedItemKey(canonical), canonical);
     return true;
@@ -1113,8 +1085,6 @@ export async function resolveEffectivePluginSelectionRefs(
   >();
   const mcpRefs = new Map<string, { serverId: string; configId: string }>();
 
-  // Installed-item identity is the ref's own fields: an owner (CAN-6235)
-  // says who selected it, not which installed item it is.
   for (const { sourceId, skillName } of selections.skillRefs) {
     const ref = { sourceId, skillName };
     skillRefs.set(installedItemKey({ kind: 'skill', ...ref }), ref);
@@ -1123,10 +1093,22 @@ export async function resolveEffectivePluginSelectionRefs(
     const ref = { marketplaceId, pluginName };
     pluginRefs.set(installedItemKey({ kind: 'plugin', ...ref }), ref);
   }
+  let accountConnections: AccountMcpConnection[] | null | undefined;
+  const pins = (selections.mcpServerRefs ?? []).filter(
+    (ref) =>
+      !ref.owner && accountMcpPinnedServerKey(ref.serverId) !== undefined,
+  );
+  if (pins.length > 0) {
+    accountConnections = await loadAccountMcpRefConnections();
+  }
+  const pinnedKeys = new Set(
+    pins.flatMap((ref) => {
+      const key = accountMcpPinnedServerKey(ref.serverId);
+      return key ? [key] : [];
+    }),
+  );
   const sharedConnectionRefs = new Map<string, SharedConnectionRef>();
   for (const { serverId, configId, owner } of selections.mcpServerRefs ?? []) {
-    // An organization's connector is one of its project's shared
-    // connections (CAN-6246), never the person's own of the same server.
     if (owner?.type === 'organization') {
       sharedConnectionRefs.set(
         JSON.stringify([owner.organizationId, serverId, configId]),
@@ -1134,10 +1116,17 @@ export async function resolveEffectivePluginSelectionRefs(
       );
       continue;
     }
+    if (
+      owner === undefined &&
+      legacyAccountMcpConnectionId(serverId) === undefined &&
+      pinnedKeys.has(serverId)
+    )
+      continue;
     const ref = { serverId, configId };
     mcpRefs.set(installedItemKey({ kind: 'mcp-config', ...ref }), ref);
   }
 
+  const missingCollectionIds: string[] = [];
   const safeCollectionId = /^[a-f0-9-]+$/;
   for (const collectionId of selections.collectionIds) {
     if (disabled({ kind: 'collection', collectionId })) continue;
@@ -1148,6 +1137,7 @@ export async function resolveEffectivePluginSelectionRefs(
 
     const collectionFile = await readCollectionConfig(collectionId);
     if (!collectionFile?.collection) {
+      missingCollectionIds.push(collectionId);
       warnings.push(`Collection "${collectionId}" not found, skipping.`);
       continue;
     }
@@ -1165,10 +1155,16 @@ export async function resolveEffectivePluginSelectionRefs(
       }
     }
     for (const ref of collectionFile.collection.mcpServers ?? []) {
-      // The selection's own account pick of a connector stands in for a
-      // collection's other account of it (CAN-6233), as it does for the
-      // project's and the person's.
-      if (accountPickedOver(ref, selections.mcpServerRefs ?? [])) continue;
+      const pinnedKey =
+        accountMcpPinnedServerKey(ref.serverId) ??
+        (legacyAccountMcpConnectionId(ref.serverId) !== undefined
+          ? accountMcpConnectionForRef(ref, accountConnections ?? [])?.serverKey
+          : ref.serverId);
+      if (
+        (!ref.owner && pinnedKey !== undefined && pinnedKeys.has(pinnedKey)) ||
+        accountPickedOver(ref, selections.mcpServerRefs ?? [])
+      )
+        continue;
       if (ref.owner?.type === 'organization') {
         sharedConnectionRefs.set(
           JSON.stringify([
@@ -1197,7 +1193,6 @@ export async function resolveEffectivePluginSelectionRefs(
   for (const [key, ref] of Array.from(pluginRefs)) {
     if (disabled({ kind: 'plugin', ...ref })) pluginRefs.delete(key);
   }
-  let accountConnections: AccountMcpConnection[] | null | undefined;
   for (const [key, ref] of Array.from(mcpRefs)) {
     const accountOnly =
       legacyAccountMcpConnectionId(ref.serverId) !== undefined ||
@@ -1212,15 +1207,10 @@ export async function resolveEffectivePluginSelectionRefs(
         enabled = file.server.configs.find(
           (config) => config.id === ref.configId,
         )?.enabled;
-      } catch {
-        // Missing/invalid resources retain the existing missing-selection path.
-      }
+      } catch {}
     }
     if (enabled === undefined && accountMcpConnectionsAvailable()) {
       accountConnections ??= await loadAccountMcpRefConnections();
-      // The account the session would load (CAN-6226): its own, else the
-      // default when none carries its config id; unattended, the only
-      // account (CAN-6232).
       enabled = accountMcpConnectionForRef(
         ref,
         accountConnections ?? [],
@@ -1234,9 +1224,6 @@ export async function resolveEffectivePluginSelectionRefs(
     }
   }
   for (const ref of Array.from(skillRefs.values())) {
-    // An organization's skill copy has no install receipt: it loads only
-    // while its workspace's organization layer holds it (CAN-6240), however
-    // it was reached (a pick, the layer, or a collection).
     if (isOrganizationSkillSourceId(ref.sourceId)) {
       if (!(await organizationSkillAllowed(projectId, ref))) {
         skillRefs.delete(installedItemKey({ kind: 'skill', ...ref }));
@@ -1259,7 +1246,1131 @@ export async function resolveEffectivePluginSelectionRefs(
       ? { sharedConnectionRefs: Array.from(sharedConnectionRefs.values()) }
       : {}),
     disabledRefs: Array.from(disabledRefs.values()),
+    ...(unreadPluginNames.size > 0 && {
+      unreadPluginNames: Array.from(unreadPluginNames),
+    }),
+    ...(missingCollectionIds.length > 0 && { missingCollectionIds }),
     warnings,
+  };
+}
+
+async function skillTargetProject(
+  projectId: string,
+  worktreeId: string,
+): Promise<string> {
+  if (
+    !skillResourceContextEnabled() ||
+    projectId !== STANDALONE_CHAT_PROJECT_ID
+  )
+    return projectId;
+  const { resolveCoworkWorkspaceId } =
+    await import('../lib/cowork-migration-map');
+  return resolveCoworkWorkspaceId(worktreeId);
+}
+
+export interface TurnCapabilitySources extends Pick<
+  WorkerAgentTurnCapabilities,
+  'skippedMcpServers'
+> {
+  skills: {
+    name: string;
+    description: string;
+    sourceDir: string;
+    plugin?: { marketplaceId: string; pluginName: string };
+    from: TurnItemRef;
+  }[];
+  plugins: {
+    marketplaceId: string;
+    pluginName: string;
+    path: string;
+    provider: 'claude' | 'codex';
+    mode: 'native' | 'compat';
+    category: string;
+    removeMcpServers?: true;
+    from: TurnItemRef;
+  }[];
+  mcpServers?: Record<string, unknown>;
+  mcpCapabilityIdentities?: Record<string, McpCapabilityIdentity[]>;
+  unprepared: string[];
+  gone?: GonePick[];
+}
+
+export type TurnItemRef =
+  | { kind: 'skill'; sourceId: string; skillName: string }
+  | { kind: 'plugin'; marketplaceId: string; pluginName: string };
+
+interface TurnPluginSource {
+  readonly marketplaces: readonly MarketplaceInfo[];
+  readonly compatDisabled: ReadonlySet<string>;
+  readonly userMutationGeneration: number;
+}
+
+async function turnPluginSource(
+  refs: readonly { marketplaceId: string; pluginName: string }[],
+  preferences: PreferencesData,
+): Promise<TurnPluginSource> {
+  const needed = refs.filter((ref) => !isVisualizePlugin(ref));
+  const catalog =
+    needed.length > 0 ? await loadMarketplaces(undefined, needed) : undefined;
+  return {
+    marketplaces:
+      catalog?.success && catalog.data ? catalog.data.marketplaces : [],
+    compatDisabled: new Set(preferences.codexCompatDisabledPlugins ?? []),
+    userMutationGeneration: getPluginUserMutationGeneration(),
+  };
+}
+
+async function resolveTurnPlugin(
+  ref: { marketplaceId: string; pluginName: string },
+  provider: 'claude' | 'codex' | 'opencode',
+  { marketplaces, compatDisabled, userMutationGeneration }: TurnPluginSource,
+): Promise<PluginResolvedPath | 'other-agent' | null> {
+  const codex = provider === 'codex';
+  const marketplace = marketplaces.find(({ id }) => id === ref.marketplaceId);
+  const info = marketplace?.plugins.find(
+    ({ name }) => name.toLowerCase() === ref.pluginName.toLowerCase(),
+  );
+  const facets = marketplace && info && getPluginFacets(info, marketplace);
+  const forOtherAgent =
+    facets !== undefined &&
+    !facets.codex &&
+    (!facets.claude ||
+      (codex &&
+        compatDisabled.has(
+          buildCodexCompatDisabledKey(ref.marketplaceId, ref.pluginName),
+        )));
+  if (forOtherAgent) return 'other-agent';
+  const notes: string[] = [];
+  return isVisualizePlugin(ref)
+    ? resolveBundledVisualizePlugin(codex, notes)
+    : resolvePluginSelection(
+        ref.marketplaceId,
+        ref.pluginName,
+        marketplaces,
+        notes,
+        !codex,
+        `${provider}-session`,
+        compatDisabled,
+        userMutationGeneration,
+      );
+}
+
+export interface TurnPluginServers {
+  readonly pluginName: string;
+  readonly servers: readonly {
+    readonly name: string;
+    readonly digest: string;
+  }[];
+}
+
+export async function describeTurnPlugins(
+  refs: readonly { marketplaceId: string; pluginName: string }[],
+  provider: 'claude' | 'codex',
+  preferences: PreferencesData,
+): Promise<(TurnPluginServers | 'other-agent' | null)[]> {
+  const source = await turnPluginSource(refs, preferences);
+  const found: (TurnPluginServers | 'other-agent' | null)[] = [];
+  for (const ref of refs) {
+    const plugin = await resolveTurnPlugin(ref, provider, source);
+    if (plugin === null || plugin === 'other-agent') {
+      found.push(plugin);
+      continue;
+    }
+    const declared = readPluginMcpConfigObjects(
+      plugin.pluginPath,
+      loadPluginManifest(plugin.pluginPath, plugin.provider),
+    );
+    found.push({
+      pluginName: plugin.pluginName,
+      servers: Object.entries(declared)
+        .filter(([, server]) => server.enabled !== false)
+        .map(([name]) => ({
+          name,
+          digest: buildManagedMcpServerIdentityDigest({
+            kind: 'plugin',
+            identityParts: [plugin.marketplaceId, plugin.pluginName, name],
+          }),
+        })),
+    });
+  }
+  return found;
+}
+
+export async function describeTurnServer(
+  ref: { serverId: string; configId: string },
+  shared: boolean,
+): Promise<{ readonly name: string; readonly digests: readonly string[] }> {
+  const connection =
+    !shared && accountMcpConnectionsAvailable()
+      ? accountMcpConnectionForRef(
+          ref,
+          (await loadAccountMcpRefConnections()) ?? [],
+          'attended',
+        )
+      : undefined;
+  const server = shared
+    ? undefined
+    : (await readStandaloneMcpServerFile(ref.serverId)).file?.server;
+  const config = server?.configs.find(({ id }) => id === ref.configId);
+  const named =
+    server &&
+    (config && normalizeManagedMcpServerLabel(config.name) !== 'default'
+      ? `${server.definition.name} / ${config.name}`
+      : server.definition.name);
+  const identities = [
+    [ref.serverId, ref.configId],
+    ...(connection ? [[connection.serverKey, connection.configId]] : []),
+  ];
+  return {
+    name: named ?? connection?.displayName ?? ref.serverId,
+    digests: [
+      ...new Set(
+        identities.flatMap((identityParts) =>
+          (['dynamic', 'proxy'] as const).map((kind) =>
+            buildManagedMcpServerIdentityDigest({ kind, identityParts }),
+          ),
+        ),
+      ),
+    ],
+  };
+}
+
+export interface TurnMcpRoutes {
+  readonly cowork?: {
+    readonly harness: 'cursor' | 'copilot' | 'opencode' | 'antigravity';
+    readonly planMode: boolean;
+  };
+  readonly chatId: string;
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly accountResolution: AccountMcpRefResolution;
+  readonly sharedConnectionWrites?: Readonly<Record<string, readonly string[]>>;
+  readonly proxy: McpHttpProxyServiceForResolver;
+  readonly broker: McpStdioBrokerForResolver;
+  isRoute(url: string): boolean;
+}
+
+const REMOVE_IN_PLUGINS = 'Remove it in Plugins.';
+const DELETED_MCP_SERVER = 'A deleted MCP server';
+const DELETED_MCP_SERVER_SELECTED = `${DELETED_MCP_SERVER} is still selected. ${REMOVE_IN_PLUGINS}`;
+
+type PickOrigin = (key: string) => string | undefined;
+
+const fromElsewhere = (isDefault: boolean, collection?: string): string =>
+  isDefault
+    ? 'from your defaults'
+    : collection === undefined
+      ? 'from a collection'
+      : `from the collection "${collection}"`;
+
+async function collectionOrigins(
+  own: ChatTabPluginSelections,
+): Promise<PickOrigin> {
+  const names = new Map<string, string>();
+  for (const id of own.collectionIds) {
+    if (!/^[a-f0-9-]+$/.test(id)) continue;
+    const collection = (await readCollectionConfig(id).catch(() => null))
+      ?.collection;
+    if (!collection?.name) continue;
+    const keys = [
+      ...collection.skills.map(({ skillName }) => `skill:${skillName}`),
+      ...collection.plugins.map(({ pluginName }) => `plugin:${pluginName}`),
+      ...(collection.mcpServers ?? []).map(
+        ({ serverId, configId }) => `mcp:${serverId}/${configId}`,
+      ),
+    ];
+    for (const key of keys)
+      if (!names.has(key)) names.set(key, collection.name);
+  }
+  return (key) => names.get(key);
+}
+
+const accountServerName = (serverId: string): string | undefined => {
+  const key = accountMcpPinnedServerKey(serverId);
+  return key !== undefined && /^[a-z0-9][a-z0-9 _-]{0,63}$/i.test(key)
+    ? key
+    : undefined;
+};
+
+function asReason(warning: string, own: ChatTabPluginSelections): string {
+  const name = /"(.*)"/s.exec(warning)?.[1];
+  const aboutSkill = warning.startsWith('Skill ');
+  const picked = aboutSkill
+    ? own.skillRefs.some(({ skillName }) => skillName === name)
+    : own.collectionIds.some((id) => id === name);
+  if (picked)
+    return aboutSkill
+      ? `${warning.replace(/, skipping\.$/, '.')} ${REMOVE_IN_PLUGINS}`
+      : `A deleted collection is still selected. ${REMOVE_IN_PLUGINS}`;
+  return aboutSkill
+    ? "A skill from your defaults or a collection isn't available in this project."
+    : "A collection from your defaults wasn't found.";
+}
+
+async function chosenMcpServerLabel(
+  ref: { serverId: string; configId: string },
+  selections: ChatTabPluginSelections,
+  own: ChatTabPluginSelections,
+  origin: PickOrigin,
+): Promise<string> {
+  const isIn = ({ mcpServerRefs = [] }: ChatTabPluginSelections): boolean =>
+    mcpServerRefs.some(
+      ({ serverId, configId }) =>
+        serverId === ref.serverId && configId === ref.configId,
+    );
+  const name = (await readStandaloneMcpServerFile(ref.serverId)).file?.server
+    .definition.name;
+  if (!name) {
+    if (legacyAccountMcpConnectionId(ref.serverId) === undefined)
+      return DELETED_MCP_SERVER;
+    const account = accountServerName(ref.serverId);
+    return account && isIn(own)
+      ? `The MCP server "${account}" from your account`
+      : 'An MCP server from your account';
+  }
+  return isIn(own)
+    ? `The MCP server "${name}"`
+    : `An MCP server ${fromElsewhere(isIn(selections), origin(`mcp:${ref.serverId}/${ref.configId}`))}`;
+}
+
+const SHARED_MCP_SERVER = 'An MCP server shared by your organization';
+
+const NAMES_SHOWN = 3;
+
+function namedPicks(picks: readonly { readonly name: string }[]): string {
+  const names = picks.map(({ name }) => name.trim()).filter(Boolean);
+  if (names.length === 0)
+    return "Some skills or plugins chosen for this chat aren't installed";
+  const more = names.length - NAMES_SHOWN;
+  const shown = names
+    .slice(0, NAMES_SHOWN)
+    .map((name) => `"${name}"`)
+    .join(', ');
+  return more > 0
+    ? `${shown} and ${String(more)} more aren't installed`
+    : `${shown} ${names.length === 1 ? "isn't" : "aren't"} installed`;
+}
+
+const unservedReason = (server: string): string =>
+  `${server} can't be used in background turns yet.`;
+
+async function unservedMcpServers(
+  refs: EffectivePluginSelectionRefs,
+  selections: ChatTabPluginSelections,
+  own: ChatTabPluginSelections,
+  origin: PickOrigin,
+): Promise<{ unprepared: string[]; gone: GonePick[] }> {
+  const servers = await Promise.all(
+    refs.mcpServerRefs.map(async (ref) => {
+      const label = await chosenMcpServerLabel(ref, selections, own, origin);
+      const reason =
+        label === DELETED_MCP_SERVER
+          ? DELETED_MCP_SERVER_SELECTED
+          : unservedReason(label);
+      const saved = await readStandaloneMcpServerFile(ref.serverId);
+      return { ref, reason, isGone: await isGoneMcpServer(ref, saved) };
+    }),
+  );
+  return {
+    unprepared: [
+      ...servers.map(({ reason }) => reason),
+      ...(refs.sharedConnectionRefs?.length
+        ? [unservedReason(SHARED_MCP_SERVER)]
+        : []),
+    ],
+    gone: servers
+      .filter(({ isGone }) => isGone)
+      .map(({ ref, reason }) => ({
+        ref: { kind: 'mcp-config', ...ref },
+        reason,
+      })),
+  };
+}
+
+function expandMcpVariables(
+  value: string,
+  environment: Readonly<Record<string, string | undefined>>,
+): string {
+  return value.replace(
+    /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g,
+    (whole: string, name: string, fallback: string | undefined) =>
+      environment[name] ?? fallback ?? whole,
+  );
+}
+
+function stdioTurnServer(
+  server: Record<string, unknown>,
+  cwd: string,
+  expand: (value: string) => string,
+): Record<string, unknown> {
+  return {
+    ...server,
+    ...(typeof server.command === 'string' && {
+      command: expand(server.command),
+    }),
+    ...(Array.isArray(server.args) && {
+      args: (readStringArray(server.args) ?? []).map(expand),
+    }),
+    ...(isStringRecord(server.env) && {
+      env: Object.fromEntries(
+        Object.entries(server.env).map(([key, value]) => [key, expand(value)]),
+      ),
+    }),
+    cwd: typeof server.cwd === 'string' ? server.cwd : cwd,
+  };
+}
+
+function copilotTurnServer(
+  server: Record<string, unknown>,
+  cwd: string,
+  inherited: Readonly<Record<string, string>>,
+): Record<string, unknown> {
+  const { command, url, env, headers } = server;
+  const args = readStringArray(server.args);
+  const stdio = server.type === 'stdio';
+  return {
+    ...server,
+    ...fillCopilotMcpServer(
+      {
+        ...(typeof command === 'string' && { command }),
+        ...(args && { args }),
+        ...(isStringRecord(env) && { env }),
+        ...(stdio && {
+          cwd: typeof server.cwd === 'string' ? server.cwd : cwd,
+        }),
+        ...(typeof url === 'string' && { url }),
+        ...(isStringRecord(headers) && { headers }),
+      },
+      inherited,
+    ),
+  };
+}
+
+function openCodeTurnServer(
+  name: string,
+  server: Record<string, unknown>,
+  cwd: string,
+): Record<string, unknown> {
+  const [launch] = buildOpenCodeMcpServers({
+    definitions: { [name]: server },
+    cwd,
+  });
+  if (!launch || !('command' in launch)) return server;
+  return {
+    type: 'stdio',
+    command: launch.command,
+    args: launch.args,
+    env: Object.fromEntries(launch.env.map(({ name, value }) => [name, value])),
+    cwd: launch.cwd ?? cwd,
+  };
+}
+
+async function serverEnvironment(
+  target: { projectId: string; worktreeId: string },
+  { chatId, cwd, cowork }: TurnMcpRoutes,
+): Promise<Record<string, string>> {
+  const { projectId, worktreeId } = target;
+  let env = getEnhancedEnv({
+    includeCanopySecrets: false,
+    environment:
+      cowork?.harness === 'antigravity'
+        ? false
+        : { runtime: 'agent', workspaceId: projectId },
+  });
+  if (cowork?.harness === 'cursor') {
+    const owner =
+      projectId === STANDALONE_CHAT_PROJECT_ID
+        ? ((await import('../lib/resolve-worktree')).resolveWorktreeTargetIds(
+            projectId,
+            worktreeId,
+          ) ?? target)
+        : target;
+    const profile = getCursorProfileDirectory(
+      getWorktreeDataDir(owner.projectId, owner.worktreeId),
+      createHash('sha256')
+        .update(
+          JSON.stringify([buildSessionKey(projectId, worktreeId, chatId), cwd]),
+        )
+        .digest('hex'),
+    );
+    env = cursorRuntimeEnvironment(
+      getCursorRuntimeStateDir(),
+      env,
+      hostPlatformOperatingSystem(),
+      { homeOverlay: path.join(profile, 'home') },
+    );
+  }
+  if (cowork?.harness === 'copilot') env = copilotInheritedEnvironment(env);
+  return Object.fromEntries(
+    Object.entries(env).filter(
+      (entry): entry is [string, string] => typeof entry[1] === 'string',
+    ),
+  );
+}
+
+async function routedTurnServer(
+  name: string,
+  server: Record<string, unknown>,
+  routes: TurnMcpRoutes,
+  proxyPort: number,
+): Promise<Record<string, unknown>> {
+  const { url, headers, ...rest } = server;
+  if (typeof url !== 'string' || routes.isRoute(url)) return server;
+  await withResolverTimeout(
+    routes.proxy.ensureStarted(proxyPort),
+    MCP_PROXY_OPERATION_TIMEOUT_MS,
+    'Starting the local MCP proxy',
+  );
+  const routeId = await withResolverTimeout(
+    routes.proxy.registerRoute({
+      sessionId: routes.sessionId,
+      serverId: name,
+      configId: 'direct',
+      displayName: name,
+      upstreamUrl: url,
+      headers: isStringRecord(headers) ? headers : {},
+      oauthEnabled: false,
+      oauthRequired: false,
+    }),
+    MCP_PROXY_OPERATION_TIMEOUT_MS,
+    'Registering an MCP proxy route',
+  );
+  return { ...rest, url: routes.proxy.getProxyUrl(routeId) };
+}
+
+interface TurnMcpPlugin {
+  readonly plugin: PluginResolvedPath;
+  readonly label: string;
+  readonly inherited?: true;
+}
+
+async function resolveTurnMcpServers(args: {
+  refs: EffectivePluginSelectionRefs;
+  plugins: readonly TurnMcpPlugin[];
+  selections: ChatTabPluginSelections;
+  own: ChatTabPluginSelections;
+  origin: PickOrigin;
+  target: { projectId: string; worktreeId: string };
+  provider: 'claude' | 'codex' | 'opencode';
+  preferences: PreferencesData;
+  routes: TurnMcpRoutes;
+}): Promise<{
+  servers: Record<string, unknown>;
+  identities?: Record<string, McpCapabilityIdentity[]>;
+  unprepared: string[];
+  gone?: GonePick[];
+  skippedMcpServers?: WorkerAgentTurnCapabilities['skippedMcpServers'];
+}> {
+  const { refs, plugins, selections, own, origin, preferences, routes } = args;
+  const codex = args.provider === 'codex';
+  if (routes.cowork?.planMode) return { servers: {}, unprepared: [] };
+  const harness = routes.cowork?.harness ?? args.provider;
+  const openCode = harness === 'opencode';
+  const proxyPort = preferences.mcpProxyPort;
+  const unshown: string[] = [];
+  const options: ResolvePluginsOptions = {
+    purpose: `${harness}-session`,
+    installExternalPlugins: false,
+    expandPluginRoot: true,
+    enableHttpMcpProxy: true,
+    mcpHttpProxyService: routes.proxy,
+    mcpStdioBroker: routes.broker,
+    sessionId: routes.sessionId,
+    cwd: routes.cwd,
+    preferences,
+    accountResolution: routes.accountResolution,
+    ...(routes.sharedConnectionWrites && {
+      sharedConnectionWrites: routes.sharedConnectionWrites,
+    }),
+  };
+  const context = createHttpMcpContext(selections, preferences, options);
+  const unconnected = await unconnectedPinnedAccount(context).catch(
+    (): UnconnectedAccount => ({}),
+  );
+  if (unconnected) {
+    const name =
+      unconnected.serverId === undefined
+        ? undefined
+        : accountServerName(unconnected.serverId);
+    return {
+      servers: {},
+      unprepared: [
+        name === undefined
+          ? "An account this chat's MCP servers use isn't connected. Connect it again, or turn the server off."
+          : `The account for the MCP server "${name}" isn't connected. Connect it again, or turn the server off.`,
+      ],
+    };
+  }
+  const shared = await resolveSharedConnectionServers({
+    refs: refs.sharedConnectionRefs ?? [],
+    target: { ...args.target, chatId: routes.chatId },
+    warnings: unshown,
+    options,
+    context,
+    proxyPortPreference: proxyPort,
+  });
+  const found: Record<string, unknown> = {
+    ...(await resolveStandaloneMcpServers(
+      new Map(
+        refs.mcpServerRefs.map((ref) => [
+          `${ref.serverId}/${ref.configId}`,
+          ref,
+        ]),
+      ),
+      unshown,
+      options,
+      context,
+      proxyPort,
+    )),
+    ...shared,
+  };
+  for (const { plugin } of plugins)
+    Object.assign(
+      found,
+      (
+        await resolvePluginMcpServers(
+          plugin,
+          unshown,
+          options,
+          context,
+          proxyPort,
+        )
+      ).servers,
+    );
+
+  if (
+    (openCode || routes.cowork) &&
+    Object.values(found).some(
+      (server) =>
+        isRecord(server) && (server.type === 'stdio' || harness === 'copilot'),
+    )
+  )
+    options.mcpStdioBaseEnv = await serverEnvironment(args.target, routes);
+  const environment =
+    codex || routes.cowork
+      ? {}
+      : getEnhancedEnv({ includeCanopySecrets: false });
+  const expand = (value: string): string =>
+    codex ? value : expandMcpVariables(value, environment);
+  const { skippedMcpServers } = context;
+  const ready: Record<string, unknown> = {};
+  for (const [name, given] of Object.entries(found)) {
+    if (!isRecord(given) || given.enabled === false) continue;
+    let server = given;
+    try {
+      if (openCode) server = openCodeTurnServer(name, given, routes.cwd);
+      else if (harness === 'copilot')
+        server = copilotTurnServer(
+          given,
+          routes.cwd,
+          options.mcpStdioBaseEnv ?? {},
+        );
+      else if (given.type === 'stdio' && typeof given.command === 'string') {
+        if (harness === 'cursor') {
+          const command = await resolveMcpExecutable(
+            given.command.split(path.sep).join('/'),
+            options.mcpStdioBaseEnv?.PATH,
+            typeof given.cwd === 'string' ? given.cwd : routes.cwd,
+            routes.cwd,
+          );
+          if (!command) {
+            skippedMcpServers.push({
+              name,
+              reason: path.isAbsolute(given.command)
+                ? 'absolute'
+                : given.command.includes('/') ||
+                    given.command.includes(path.sep)
+                  ? 'relative'
+                  : 'path',
+            });
+            continue;
+          }
+          server = { ...given, command, cwd: routes.cwd };
+        } else if (harness === 'antigravity') {
+          const bundled = getBundledBinaryMember(given.command);
+          server = {
+            ...given,
+            command: bundled
+              ? resolveBundledBinary(bundled).path
+              : given.command,
+            cwd: given.cwd ?? routes.cwd,
+          };
+        }
+      }
+    } catch {
+      continue;
+    }
+    ready[name] =
+      server.type === 'stdio'
+        ? openCode || routes.cowork
+          ? server
+          : stdioTurnServer(server, routes.cwd, expand)
+        : await routedTurnServer(name, server, routes, proxyPort).catch(
+            () => undefined,
+          );
+  }
+  const brokered = await brokerCodexStdioMcpServers(ready, options, unshown);
+  const servers: Record<string, unknown> = codex
+    ? buildCodexPluginMcpServers(brokered, unshown)
+    : Object.fromEntries(
+        Object.entries(brokered).filter(([, server]) => isRecord(server)),
+      );
+
+  const identities = mcpCapabilityIdentitiesByName(context, servers);
+  const accountedFor = new Set(
+    Object.values(identities).flat().map(mcpCapabilityIdentityKey),
+  );
+  for (const { name } of skippedMcpServers)
+    for (const identity of context.capabilityIdentities[name] ?? [])
+      accountedFor.add(mcpCapabilityIdentityKey(identity));
+  const unprepared: string[] = [];
+  const gone: GonePick[] = [];
+  const notReady = (label: string): string => {
+    const reason =
+      label === DELETED_MCP_SERVER
+        ? DELETED_MCP_SERVER_SELECTED
+        : `${label} isn't ready. Check its connection in MCP Servers, or turn it off.`;
+    unprepared.push(reason);
+    return reason;
+  };
+  for (const ref of refs.mcpServerRefs) {
+    if (
+      accountedFor.has(mcpCapabilityIdentityKey({ kind: 'standalone', ...ref }))
+    )
+      continue;
+    const connection = accountMcpConnectionsAvailable()
+      ? accountMcpConnectionForRef(
+          ref,
+          (await loadSharedAccountMcpConnections(context)) ?? [],
+          routes.accountResolution,
+        )
+      : undefined;
+    if (
+      connection &&
+      accountedFor.has(
+        mcpCapabilityIdentityKey({
+          kind: 'account',
+          connectionId: connection.id,
+          configId: connection.configId,
+        }),
+      )
+    )
+      continue;
+    const reason = notReady(
+      await chosenMcpServerLabel(ref, selections, own, origin),
+    );
+    if (
+      connection === undefined &&
+      (await isGoneMcpServer(
+        ref,
+        await readStandaloneMcpServerFile(ref.serverId),
+      ))
+    )
+      gone.push({ ref: { kind: 'mcp-config', ...ref }, reason });
+  }
+  if (
+    Object.keys(shared).filter((name) => servers[name] !== undefined).length !==
+    (refs.sharedConnectionRefs?.length ?? 0)
+  )
+    notReady(SHARED_MCP_SERVER);
+  for (const { plugin, label, inherited } of plugins) {
+    if (inherited && !routes.cowork) continue;
+    const declared = readPluginMcpConfigObjects(
+      plugin.pluginPath,
+      loadPluginManifest(plugin.pluginPath, plugin.provider),
+    );
+    const missing = Object.entries(declared).some(([serverName, rawValue]) => {
+      const key = mcpCapabilityIdentityKey({
+        kind: 'plugin',
+        marketplaceId: plugin.marketplaceId,
+        pluginName: plugin.pluginName,
+        serverName,
+      });
+      return (
+        rawValue.enabled !== false &&
+        !accountedFor.has(key) &&
+        (inherited || !context.unconnectedPluginServers.has(key))
+      );
+    });
+    if (missing && inherited) {
+      logMainProcessWarn(
+        'An inherited MCP server was unavailable and was skipped for this turn.',
+      );
+      continue;
+    }
+    if (missing)
+      unprepared.push(
+        `${label} has an MCP server that isn't ready. Check it in MCP Servers, or turn the plugin off.`,
+      );
+  }
+  return {
+    servers,
+    identities,
+    unprepared,
+    ...(gone.length > 0 && { gone }),
+    ...(skippedMcpServers.length > 0 && { skippedMcpServers }),
+  };
+}
+
+function packageItemRef(
+  packageDigest: string,
+  resource: PipelinePackageCapabilityOverlay['resources'][number],
+): InstalledItemRef {
+  return (
+    resource.installedItemRef ??
+    (resource.kind === 'standalone_skill'
+      ? {
+          kind: 'skill',
+          sourceId: resource.virtualSourceId,
+          skillName: path.basename(resource.rootPath),
+        }
+      : {
+          kind: 'plugin',
+          marketplaceId: `pipeline-package:${packageDigest}`,
+          pluginName: resource.resourceId,
+        })
+  );
+}
+
+const unreadInClaude = (plugin: string): string =>
+  `${plugin} can't be used, because Claude's plugin settings on this computer can't be read. Fix settings.json or plugins/installed_plugins.json in your Claude folder, then try again.`;
+
+const packagedPlugin = (name: string): string =>
+  `The packaged plugin "${name}"`;
+
+async function packageTurnItems(
+  { packageDigest, resources }: PipelinePackageCapabilityOverlay,
+  provider: 'claude' | 'codex' | 'opencode',
+  preferences: PreferencesData,
+  policyOptions: InstalledItemPolicyOptions | undefined,
+  usedSkillNames: Map<string, number>,
+): Promise<{
+  skills: TurnCapabilitySources['skills'];
+  plugins: PluginResolvedPath[];
+  unprepared: string[];
+}> {
+  const policy = await readInstalledItemPolicy(preferences, policyOptions);
+  const native = provider === 'codex' ? 'codex' : 'claude';
+  const skills: TurnCapabilitySources['skills'] = [];
+  const plugins: PluginResolvedPath[] = [];
+  const unprepared: string[] = [];
+  for (const resource of resources) {
+    if (resource.provider !== native) continue;
+    const isSkill = resource.kind === 'standalone_skill';
+    if (policy.isUnreadInClaude(packageItemRef(packageDigest, resource))) {
+      unprepared.push(unreadInClaude(packagedPlugin(resource.displayName)));
+      continue;
+    }
+    if (
+      !resource.installedItemRef &&
+      policy.hasDisabledKind(isSkill ? 'skill' : 'plugin')
+    )
+      continue;
+    if (policy.isDisabled(packageItemRef(packageDigest, resource))) continue;
+    const { rootPath } = resource;
+    if (!isSkill) {
+      plugins.push({
+        pluginPath: rootPath,
+        pluginName: resource.resourceId,
+        marketplaceId: `pipeline-package:${packageDigest}`,
+        category: 'pipeline-package',
+        provider: resource.provider,
+        mode: 'native',
+      });
+      continue;
+    }
+    const skillMdPath = path.join(rootPath, 'SKILL.md');
+    if (!(await fs.promises.stat(skillMdPath).catch(() => undefined))) {
+      unprepared.push(
+        `The packaged skill "${resource.displayName}" is missing on this computer. Install the automation's workflow again.`,
+      );
+      continue;
+    }
+    const skillName = path.basename(rootPath);
+    skills.push({
+      name: deduplicateName(skillName, usedSkillNames),
+      description: readSkillDescription(skillMdPath),
+      sourceDir: await fs.promises.realpath(rootPath),
+      from: { kind: 'skill', sourceId: resource.virtualSourceId, skillName },
+    });
+  }
+  return { skills, plugins, unprepared };
+}
+
+function withoutLeftOut(
+  refs: EffectivePluginSelectionRefs,
+  leaveOut: ReadonlySet<string>,
+): EffectivePluginSelectionRefs {
+  if (leaveOut.size === 0) return refs;
+  return {
+    ...refs,
+    skillRefs: refs.skillRefs.filter(
+      (ref) => !leaveOut.has(installedItemKey({ kind: 'skill', ...ref })),
+    ),
+    pluginRefs: refs.pluginRefs.filter(
+      (ref) => !leaveOut.has(installedItemKey({ kind: 'plugin', ...ref })),
+    ),
+    mcpServerRefs: refs.mcpServerRefs.filter(
+      (ref) => !leaveOut.has(installedItemKey({ kind: 'mcp-config', ...ref })),
+    ),
+  };
+}
+
+export async function resolveTurnCapabilitySources(
+  rawSelections: ChatTabPluginSelections,
+  target: { projectId: string; worktreeId: string },
+  provider: 'claude' | 'codex' | 'opencode',
+  ownSelections: ChatTabPluginSelections,
+  suppliedPreferences?: PreferencesData,
+  mcpRoutes?: TurnMcpRoutes,
+  inheritedPluginRefs: readonly InheritedPluginRefOption[] = [],
+  givenPolicy: InstalledItemPolicyOptions | undefined = codexPolicyForTurn(
+    provider,
+  ),
+  packageOverlay?: PipelinePackageCapabilityOverlay,
+  leaveOut: ReadonlySet<string> = new Set(),
+): Promise<TurnCapabilitySources> {
+  const policyOptions = { ...givenPolicy, forTurn: true };
+  const served = mcpRoutes && { provider, routes: mcpRoutes };
+  const preferences = suppliedPreferences ?? (await readPreferencesFile());
+  const selections = normalizePluginSelections(rawSelections);
+  const own = normalizePluginSelections(ownSelections);
+  const skillLabel = (skillName: string): string => {
+    const isIn = ({ skillRefs }: ChatTabPluginSelections): boolean =>
+      skillRefs.some((ref) => ref.skillName === skillName);
+    return isIn(own)
+      ? `The skill "${skillName}"`
+      : `A skill ${fromElsewhere(isIn(selections), origin(`skill:${skillName}`))}`;
+  };
+  const pluginLabel = (pluginName: string): string => {
+    const isIn = ({ pluginRefs }: ChatTabPluginSelections): boolean =>
+      pluginRefs.some((ref) => ref.pluginName === pluginName);
+    return isIn(own)
+      ? `The plugin "${pluginName}"`
+      : `A plugin ${fromElsewhere(isIn(selections), origin(`plugin:${pluginName}`))}`;
+  };
+  const warnings: string[] = [];
+  const refs = withoutLeftOut(
+    await resolveEffectivePluginSelectionRefs(
+      {
+        ...selections,
+        collectionIds: selections.collectionIds.filter(
+          (collectionId) =>
+            !leaveOut.has(
+              installedItemKey({ kind: 'collection', collectionId }),
+            ),
+        ),
+      },
+      warnings,
+      await skillTargetProject(target.projectId, target.worktreeId),
+      preferences,
+      undefined,
+      policyOptions,
+    ),
+    leaveOut,
+  );
+  const gone: GonePick[] = (refs.missingCollectionIds ?? []).map(
+    (collectionId) => ({
+      ref: { kind: 'collection', collectionId },
+      reason: asReason(
+        `Collection "${collectionId}" not found, skipping.`,
+        own,
+      ),
+    }),
+  );
+  const origin = await collectionOrigins(own);
+  const isPicked = (pluginName: string): boolean =>
+    own.pluginRefs.some((ref) => ref.pluginName === pluginName) ||
+    origin(`plugin:${pluginName}`) !== undefined;
+  const unprepared = [
+    ...warnings.map((warning) => asReason(warning, own)),
+    ...(refs.unreadPluginNames ?? [])
+      .filter(isPicked)
+      .map((pluginName) => unreadInClaude(pluginLabel(pluginName))),
+    ...(selections.unresolvedCapabilities?.length
+      ? [
+          `${namedPicks(own.unresolvedCapabilities ?? [])} on this computer. Install what is missing, or remove it in Plugins.`,
+        ]
+      : []),
+  ];
+  if (!served) {
+    const unserved = await unservedMcpServers(refs, selections, own, origin);
+    unprepared.push(...unserved.unprepared);
+    gone.push(...unserved.gone);
+  }
+  const mcpPlugins: TurnMcpPlugin[] = [];
+  const usedSkillNames = new Map<string, number>();
+  const skills: TurnCapabilitySources['skills'] = [];
+  for (const ref of refs.skillRefs) {
+    const sourceDir = resolveSelectedSkillDirectory(ref, []);
+    const skillMdPath = sourceDir && path.join(sourceDir, 'SKILL.md');
+    if (
+      !sourceDir ||
+      !skillMdPath ||
+      !(await fs.promises.stat(skillMdPath).catch(() => undefined))
+    ) {
+      const reason = `${skillLabel(ref.skillName)} isn't installed on this computer. Install it again, or remove it in Plugins.`;
+      unprepared.push(reason);
+      if (sourceDir && (await isGoneSkill(ref)))
+        gone.push({ ref: { kind: 'skill', ...ref }, reason });
+      continue;
+    }
+    skills.push({
+      name: deduplicateName(ref.skillName, usedSkillNames),
+      description: readSkillDescription(skillMdPath),
+      sourceDir,
+      from: { kind: 'skill', sourceId: ref.sourceId, skillName: ref.skillName },
+    });
+  }
+
+  const plugins: TurnCapabilitySources['plugins'] = [];
+  const source = await turnPluginSource(refs.pluginRefs, preferences);
+  for (const ref of refs.pluginRefs) {
+    const plugin = await resolveTurnPlugin(ref, provider, source);
+    if (plugin === 'other-agent') continue;
+    const from = {
+      kind: 'plugin' as const,
+      marketplaceId: ref.marketplaceId,
+      pluginName: ref.pluginName,
+    };
+    if (!plugin) {
+      const reason = `${pluginLabel(ref.pluginName)} isn't ready on this computer. Install it again, or turn it off.`;
+      unprepared.push(reason);
+      if (await isGonePlugin(ref, source.marketplaces))
+        gone.push({ ref: { kind: 'plugin', ...ref }, reason });
+      continue;
+    }
+    const hasMcpServers = pluginDeclaresMcpServers(plugin);
+    if (hasMcpServers) {
+      if (!served) {
+        unprepared.push(
+          `${pluginLabel(ref.pluginName)} has its own MCP servers, which can't be used in background turns yet.`,
+        );
+        continue;
+      }
+      mcpPlugins.push({ plugin, label: pluginLabel(ref.pluginName) });
+    }
+    if (provider === 'claude' && plugin.provider === 'codex') {
+      for (const {
+        name,
+        description,
+        sourceDir,
+      } of await convertedCodexPluginSkillsForClaude(
+        [{ plugin, pluginName: ref.pluginName }],
+        usedSkillNames,
+        [],
+      ))
+        skills.push({
+          name,
+          description,
+          sourceDir,
+          plugin: {
+            marketplaceId: ref.marketplaceId,
+            pluginName: plugin.pluginName,
+          },
+          from,
+        });
+      continue;
+    }
+    plugins.push({
+      marketplaceId: ref.marketplaceId,
+      pluginName: plugin.pluginName,
+      path: plugin.pluginPath,
+      provider: plugin.provider,
+      mode: plugin.mode,
+      category: plugin.category,
+      ...(hasMcpServers && { removeMcpServers: true as const }),
+      from,
+    });
+  }
+  const policy =
+    inheritedPluginRefs.length > 0
+      ? await readInstalledItemPolicy(preferences, policyOptions)
+      : undefined;
+  for (const ref of inheritedPluginsToResolve(refs, inheritedPluginRefs)) {
+    const { marketplaceId, pluginName } = ref;
+    if (policy?.isDisabled({ kind: 'plugin', marketplaceId, pluginName }))
+      continue;
+    const plugin = resolveInheritedPlugin(ref, [], []);
+    if (!plugin) continue;
+    const hasMcpServers = pluginDeclaresMcpServers(plugin);
+    if (hasMcpServers) {
+      const label = "A plugin turned on in Claude's settings";
+      if (!served) {
+        unprepared.push(
+          `${label} has its own MCP servers, which can't be used in background turns yet.`,
+        );
+        continue;
+      }
+      mcpPlugins.push({ plugin, label, inherited: true });
+    }
+    plugins.push({
+      marketplaceId,
+      pluginName,
+      path: plugin.pluginPath,
+      provider: plugin.provider,
+      mode: plugin.mode,
+      category: plugin.category,
+      ...(hasMcpServers && { removeMcpServers: true as const }),
+      from: { kind: 'plugin', marketplaceId, pluginName },
+    });
+  }
+  if (packageOverlay) {
+    const brought = await packageTurnItems(
+      packageOverlay,
+      provider,
+      preferences,
+      policyOptions,
+      usedSkillNames,
+    );
+    skills.push(...brought.skills);
+    unprepared.push(...brought.unprepared);
+    for (const plugin of brought.plugins) {
+      const label = `The packaged plugin "${plugin.pluginName}"`;
+      const hasMcpServers = pluginDeclaresMcpServers(plugin);
+      if (hasMcpServers && !served) {
+        unprepared.push(
+          `${label} has its own MCP servers, which can't be used in background turns yet.`,
+        );
+        continue;
+      }
+      if (hasMcpServers) mcpPlugins.push({ plugin, label });
+      const { marketplaceId, pluginName } = plugin;
+      plugins.push({
+        marketplaceId,
+        pluginName,
+        path: plugin.pluginPath,
+        provider: plugin.provider,
+        mode: plugin.mode,
+        category: plugin.category,
+        ...(hasMcpServers && { removeMcpServers: true as const }),
+        from: { kind: 'plugin', marketplaceId, pluginName },
+      });
+    }
+  }
+  const mcp =
+    served && unprepared.length === 0
+      ? await resolveTurnMcpServers({
+          refs,
+          plugins: mcpPlugins,
+          selections,
+          own,
+          origin,
+          target,
+          preferences,
+          ...served,
+        })
+      : undefined;
+  unprepared.push(...(mcp?.unprepared ?? []));
+  gone.push(...(mcp?.gone ?? []));
+  return {
+    skills,
+    plugins,
+    ...(mcp && { mcpServers: mcp.servers }),
+    ...(mcp?.identities && { mcpCapabilityIdentities: mcp.identities }),
+    ...(mcp?.skippedMcpServers && { skippedMcpServers: mcp.skippedMcpServers }),
+    unprepared: Array.from(new Set(unprepared)),
+    ...(gone.length > 0 && { gone }),
   };
 }
 
@@ -1300,7 +2411,9 @@ export function codexAggregateSkillInvocationNamesForRefs(
 }
 
 export async function resolvePlugins(
-  rawSelections: ChatTabPluginSelections,
+  rawSelections: ChatTabPluginSelections & {
+    [IMPLICIT_VISUALIZE_ONLY]?: boolean;
+  },
   projectId: string,
   worktreeId: string,
   chatId: string,
@@ -1334,54 +2447,51 @@ export async function resolvePlugins(
   const sdkPlugins: SdkPluginConfig[] = [];
   let skillPluginDir: string | null = null;
   let selectedCapabilityRoots: CodexSelectedCapabilityRoot[] = [];
-  // The global default-plugin overlay is applied by the caller via
-  // `resolveEffectiveChatPluginSelections` (global-plugin-overlay.ts) before
-  // this function runs; `rawSelections` are already effective selections.
   const preferences = options?.preferences ?? (await readPreferencesFile());
   const selections = normalizePluginSelections(rawSelections);
   const codexCompatDisabledKeys = new Set<string>(
     preferences.codexCompatDisabledPlugins ?? [],
   );
-  const proxyAvailable =
-    options?.enableHttpMcpProxy === true && !!options.mcpHttpProxyService;
-  const httpMcpContext: HttpMcpResolutionContext = {
-    capabilityIdentities: {},
-    selections,
-    defaultHandler:
-      preferences.mcpHttpAuthDefaultHandler ?? DEFAULT_MCP_HTTP_AUTH_HANDLER,
-    proxyAvailable,
-    proxyFallbackWarningEmitted: false,
-    boundServers: new Map(),
-    deviceIndex: deviceIndexOnce(),
-    standaloneDeviceRefs: new Map(),
-    ...(options?.mcpHttpAuthPins?.length
-      ? {
-          pinnedHandlers: new Map(
-            options.mcpHttpAuthPins.map((pin) => [
-              mcpHttpAuthTargetKey(pin.target),
-              pin.handler,
-            ]),
-          ),
-        }
-      : {}),
-  };
-  let skillTargetProjectId = projectId;
-  if (
-    skillResourceContextEnabled() &&
-    projectId === STANDALONE_CHAT_PROJECT_ID
-  ) {
-    const { resolveCoworkWorkspaceId } =
-      await import('../lib/cowork-migration-map');
-    skillTargetProjectId = resolveCoworkWorkspaceId(worktreeId);
-  }
+  const httpMcpContext = createHttpMcpContext(selections, preferences, options);
+  await requireUsablePinnedAccounts(httpMcpContext);
+  const skillTargetProjectId = await skillTargetProject(projectId, worktreeId);
+  const policyOptions = options?.pluginDefaults
+    ? claudeSessionCodexPolicy(
+        projectId,
+        { ...options.pluginDefaults, selections },
+        options.packageOverlay !== undefined,
+      )
+    : undefined;
+  const optionalGuideOnly =
+    rawSelections[IMPLICIT_VISUALIZE_ONLY] &&
+    !options?.packageOverlay &&
+    !options?.inheritedPluginRefs?.length &&
+    !options?.inheritedCursorCapabilities?.skills.length &&
+    !options?.inheritedCursorCapabilities?.commands.length;
   const effectiveRefs = await resolveEffectivePluginSelectionRefs(
     selections,
     warnings,
     skillTargetProjectId,
     preferences,
     options?.accountResolution,
-  );
-  const policy = await readInstalledItemPolicy(preferences);
+    policyOptions,
+  ).catch((error: unknown): EffectivePluginSelectionRefs => {
+    if (!optionalGuideOnly) throw error;
+    warnings.push(
+      'Skipped Visualize because plugin settings could not be verified.',
+    );
+    return {
+      disabledRefs: [],
+      skillRefs: [],
+      pluginRefs: [],
+      mcpServerRefs: [],
+      warnings,
+    };
+  });
+  const policy =
+    options?.packageOverlay || options?.inheritedPluginRefs?.length
+      ? await readInstalledItemPolicy(preferences, policyOptions)
+      : undefined;
   const disabledRefs = new Map(
     (effectiveRefs.disabledRefs ?? []).map((ref) => [
       installedItemKey(ref),
@@ -1390,6 +2500,12 @@ export async function resolvePlugins(
   );
   const packageResources = (options?.packageOverlay?.resources ?? []).filter(
     (resource) => {
+      if (!policy) return false;
+      const digest = options?.packageOverlay?.packageDigest ?? '';
+      if (policy.isUnreadInClaude(packageItemRef(digest, resource)))
+        throw new ChatPluginsUncheckedError([
+          unreadInClaude(packagedPlugin(resource.displayName)),
+        ]);
       const kind = resource.kind === 'standalone_skill' ? 'skill' : 'plugin';
       if (!resource.installedItemRef && policy.hasDisabledKind(kind)) {
         const warning = `Pinned ${kind} resources without an original installed identity cannot be checked against Disabled items. Re-export the package before executing it.`;
@@ -1418,6 +2534,7 @@ export async function resolvePlugins(
   const inheritedRefs = inheritedPluginsToResolve(
     effectiveRefs,
     options?.inheritedPluginRefs?.filter((ref) => {
+      if (!policy) return false;
       const item: InstalledItemRef = {
         kind: 'plugin',
         marketplaceId: ref.marketplaceId,
@@ -1458,9 +2575,7 @@ export async function resolvePlugins(
     },
   );
   let marketplaces: MarketplaceInfo[] = [];
-  // Each projected plugin copy, by the install it was made from.
   const projectionSources = new Map<string, string>();
-  // Claude's config folder, resolved once, on the first plugin id named.
   let registeredLookupDir: string | undefined;
   const registeredPluginId = (catalogPluginId: string): string => {
     registeredLookupDir ??=
@@ -1475,32 +2590,34 @@ export async function resolvePlugins(
       registeredLookupDir,
     );
   };
-  // Codex facets a non-Codex session resolved, by the name the selection
-  // used (the record's key), for the CAN-6816 conversion below.
   const codexPluginSelections: {
     plugin: PluginResolvedPath;
     pluginName: string;
   }[] = [];
   if (effectiveRefs.pluginRefs.length > 0) {
-    // Read before the snapshot so a later user change makes its repairs stale.
     const userMutationGeneration = getPluginUserMutationGeneration();
-    const cacheResult = await loadMarketplaces();
+    const needsCatalog = effectiveRefs.pluginRefs.some(
+      (ref) => !isVisualizePlugin(ref),
+    );
+    const cacheResult = needsCatalog ? await loadMarketplaces() : undefined;
     marketplaces =
-      cacheResult.success && cacheResult.data
+      cacheResult?.success && cacheResult.data
         ? cacheResult.data.marketplaces
         : [];
 
     for (const ref of effectiveRefs.pluginRefs) {
-      const resolvedPlugin = await resolvePluginSelection(
-        ref.marketplaceId,
-        ref.pluginName,
-        marketplaces,
-        warnings,
-        options?.installExternalPlugins === true,
-        purpose,
-        codexCompatDisabledKeys,
-        userMutationGeneration,
-      );
+      const resolvedPlugin = isVisualizePlugin(ref)
+        ? await resolveBundledVisualizePlugin(codexPurpose, warnings)
+        : await resolvePluginSelection(
+            ref.marketplaceId,
+            ref.pluginName,
+            marketplaces,
+            warnings,
+            options?.installExternalPlugins === true,
+            purpose,
+            codexCompatDisabledKeys,
+            userMutationGeneration,
+          );
       if (!resolvedPlugin) {
         continue;
       }
@@ -1519,8 +2636,6 @@ export async function resolvePlugins(
       }
     }
   }
-  // After the selection and its Collections, the inventory's order. These
-  // need no marketplace lookup: the folder to read is known.
   for (const ref of inheritedRefs) {
     const resolvedPlugin = resolveInheritedPlugin(ref, warnings, cursorNotices);
     if (!resolvedPlugin) continue;
@@ -1548,8 +2663,6 @@ export async function resolvePlugins(
     },
   );
   const usedSkillNames = new Map<string, number>();
-  // Standalone skills the capability projection loads from its private root, in
-  // selection order; ids are assigned with the plugin members below.
   const cursorStandaloneSkills: {
     ref: { sourceId: string; skillName: string };
     sourceDir: string;
@@ -1573,8 +2686,6 @@ export async function resolvePlugins(
               sourceId: resource.virtualSourceId,
               skillName: path.basename(resource.rootPath),
             },
-            // Private package roots may inherit a host alias such as /var.
-            // The capability loader requires canonical roots, like local skills.
             sourceDir: fs.realpathSync(resource.rootPath),
             ...readSkillMetadata(skillMdPath),
           },
@@ -1599,10 +2710,6 @@ export async function resolvePlugins(
       purpose === 'opencode-session' ||
       purpose === 'antigravity-session'
     ) {
-      // Copied into the chat's root, so the directory must really be inside
-      // the skills root once links are resolved, not only by its spelling.
-      // Claude and Codex sessions still accept the skill, so this is a
-      // Cursor-only gap the user is told about, not only a logged warning.
       const cursorWarnings: string[] = [];
       const canonicalDir = cursorSkillSourceDir(ref, cursorWarnings);
       warnings.push(...cursorWarnings);
@@ -1624,11 +2731,7 @@ export async function resolvePlugins(
     });
   }
 
-  // One Add for every harness (CAN-6816): a Claude session converts a
-  // Codex-only plugin's skills once one Add installed it for Claude Code.
-  // Without that record (the experiment off, or an older install) the
-  // session keeps loading only the plugin's MCP servers, as before.
-  if (purpose === 'claude-session' || purpose === 'discovery') {
+  if (purpose === 'claude-session') {
     explicitSkills.push(
       ...(await convertedCodexPluginSkillsForClaude(
         codexPluginSelections,
@@ -1638,10 +2741,7 @@ export async function resolvePlugins(
     );
   }
 
-  if (
-    (purpose === 'claude-session' || purpose === 'discovery') &&
-    explicitSkills.length > 0
-  ) {
+  if (purpose === 'claude-session' && explicitSkills.length > 0) {
     const pluginDir = await buildClaudeSkillPluginDir(
       { projectId, worktreeId, chatId },
       explicitSkills,
@@ -1653,7 +2753,7 @@ export async function resolvePlugins(
     }
   }
 
-  if (purpose === 'claude-session' && claudeModAdmissionContext?.enabled) {
+  if (purpose === 'claude-session' && claudeModAdmissionContext) {
     selectedClaudeModInputs = sdkPlugins.map((plugin, index) =>
       claudeModPluginIdentity(
         plugin.path,
@@ -1696,7 +2796,6 @@ export async function resolvePlugins(
         warnings,
       )
     : rawStandaloneMcpServers;
-  // A project's shared connections (CAN-6246), behind local proxy routes.
   const sharedConnectionServers = options?.skipMcpServers
     ? {}
     : await resolveSharedConnectionServers({
@@ -1722,10 +2821,6 @@ export async function resolvePlugins(
       options?.skipMcpServers
         ? {
             servers: {},
-            // Declared, not resolved: only the plugin's manifest and MCP
-            // config files are read (no credential store, migration or
-            // network), so the plugin keeps an accurate notice. A file that
-            // cannot be read counts as none rather than failing the step.
             hasMcpServers: pluginDeclaresMcpServers(plugin),
           }
         : await resolvePluginMcpServers(
@@ -1752,7 +2847,12 @@ export async function resolvePlugins(
     if (pluginMcpResolution.hasMcpServers) {
       cursorPluginsWithMcpServers.add(plugin.pluginPath);
     }
-    if (plugin.provider === 'claude' && pluginMcpResolution.hasMcpServers) {
+    if (
+      plugin.provider === 'claude' &&
+      (pluginMcpResolution.hasMcpServers ||
+        (purpose === 'claude-session' &&
+          (await pluginMayTurnServerOff(plugin.pluginPath))))
+    ) {
       pluginsWithMcpServers.add(plugin.pluginPath);
     }
     if (codexPurpose && pluginMcpResolution.hasMcpServers) {
@@ -1784,8 +2884,6 @@ export async function resolvePlugins(
           cursorPluginsWithMcpServers,
           cursorNotices,
           warnings,
-          // Cursor, Copilot and OpenCode read the user's home folders every
-          // turn, through the same projection.
           options?.inheritedCursorCapabilities,
           purpose === 'opencode-session'
             ? new Set(
@@ -1829,22 +2927,22 @@ export async function resolvePlugins(
         selected !== undefined && stripKeys.has(claudeModPluginKey(selected));
       const removeMcpServers = mcpPaths.has(sourcePath);
       if (!removeModules && !removeMcpServers) continue;
-      // With no Mod to strip, remove MCP servers exactly as flag-off does; an
-      // admitted Mod's digest already refused any symlink in its tree.
       const mcpOnlySource = removeModules
         ? undefined
         : resolvedPlugins.find(
             (plugin) => path.resolve(plugin.pluginPath) === sourcePath,
           );
+      const withoutServers =
+        mcpOnlySource &&
+        (await projectChatPluginWithoutMcpServers(
+          chatScope,
+          mcpOnlySource,
+          warnings,
+        ));
       const projection = mcpOnlySource
-        ? {
-            ok: true as const,
-            path: await projectChatPluginWithoutMcpServers(
-              chatScope,
-              mcpOnlySource,
-              warnings,
-            ),
-          }
+        ? withoutServers === undefined
+          ? { ok: false as const, error: undefined }
+          : { ok: true as const, path: withoutServers }
         : await projectChatPluginForLaunch(
             chatScope,
             {
@@ -1906,6 +3004,15 @@ export async function resolvePlugins(
         plugin,
         warnings,
       );
+      if (projectedPath === undefined) {
+        warnings.push(
+          `Claude plugin projection failed for selected plugin "${plugin.marketplaceId}/${plugin.pluginName}"; it was omitted from this launch.`,
+        );
+        for (let index = sdkPlugins.length - 1; index >= 0; index--)
+          if (sdkPlugins[index]?.path === plugin.pluginPath)
+            sdkPlugins.splice(index, 1);
+        continue;
+      }
       for (const sdkPlugin of sdkPlugins) {
         if (sdkPlugin.path === plugin.pluginPath) {
           projectionSources.set(projectedPath, plugin.pluginPath);
@@ -1934,7 +3041,7 @@ export async function resolvePlugins(
       materializationMs = Date.now() - stageStartedAt;
       warnings.push(...materialized.warnings);
 
-      const uniqueSelectedPlugins = selectUniqueCapabilityPlugins(
+      const uniqueSelectedPlugins = uniqueCodexCapabilityPlugins(
         materialized.selectedPlugins,
         warnings,
       );
@@ -2012,7 +3119,6 @@ export async function resolvePlugins(
       ? {}
       : {
           identifiedSdkPlugins: validatedSdkPlugins.map((plugin, index) => {
-            // A projection keeps the identity of the install it was made from.
             const sourcePath = projectionSources.get(plugin.path);
             return {
               ...plugin,
@@ -2035,12 +3141,6 @@ export async function resolvePlugins(
       httpMcpContext,
       mcpServers,
     ),
-    mcpAuthTargets: options?.sessionId
-      ? options.mcpHttpProxyService?.getSessionMcpAuthTargets?.(
-          options.sessionId,
-          mcpServers,
-        )
-      : undefined,
     warnings,
     cursorNotices,
     cursorCapabilities,
@@ -2054,7 +3154,6 @@ export async function resolvePlugins(
   };
 }
 
-/** Read-only here; the core daemon owns writes (CAN-6816, CAN-9911). */
 const itemHarnessInstallRecords = createPendingAwareHarnessInstallReader();
 
 async function convertedCodexPluginSkillsForClaude(
@@ -2095,11 +3194,6 @@ async function convertedCodexPluginSkillsForClaude(
 const CHAT_PLUGIN_SERVICE_UNAVAILABLE =
   "The app's background service couldn't prepare this chat's plugin folder";
 
-/**
- * Builds the chat's generated skill plugin in core-daemon, the sole writer of
- * `<data>/chat-plugins` (CAN-9911). When the daemon can't, the launch goes on
- * without the generated plugin and says so; main never writes it instead.
- */
 async function buildClaudeSkillPluginDir(
   scope: { projectId: string; worktreeId: string; chatId: string },
   skills: readonly PluginResolvedSkill[],
@@ -2120,12 +3214,14 @@ async function buildClaudeSkillPluginDir(
   }
 }
 
-/** The installed path when the copy can't be made, as before (CAN-9911). */
 async function projectChatPluginWithoutMcpServers(
   scope: { projectId: string; worktreeId: string; chatId: string },
   plugin: { pluginPath: string; marketplaceId: string; pluginName: string },
   warnings: string[],
-): Promise<string> {
+): Promise<string | undefined> {
+  const original = (await pluginMayTurnServerOff(plugin.pluginPath))
+    ? undefined
+    : plugin.pluginPath;
   try {
     const result = await projectChatPlugin(scope, {
       kind: 'withoutMcpServers',
@@ -2134,16 +3230,16 @@ async function projectChatPluginWithoutMcpServers(
       pluginName: plugin.pluginName,
     });
     warnings.push(...result.warnings);
-    return result.ok ? result.path : plugin.pluginPath;
+    return result.ok ? result.path : original;
   } catch {
-    warnings.push(
-      `${CHAT_PLUGIN_SERVICE_UNAVAILABLE}; using original plugin path for "${plugin.marketplaceId}/${plugin.pluginName}".`,
-    );
-    return plugin.pluginPath;
+    if (original !== undefined)
+      warnings.push(
+        `${CHAT_PLUGIN_SERVICE_UNAVAILABLE}; using original plugin path for "${plugin.marketplaceId}/${plugin.pluginName}".`,
+      );
+    return original;
   }
 }
 
-/** A failed Mod projection omits the plugin from the launch, as before. */
 async function projectChatPluginForLaunch(
   scope: { projectId: string; worktreeId: string; chatId: string },
   projection: Extract<ChatPluginProjection, { kind: 'launch' }>,
@@ -2300,7 +3396,6 @@ async function resolveAccountHttpMcp(args: {
   }
 }
 
-/** Register the cloud-authenticated proxy route for one account upstream. */
 async function registerAccountMcpProxyRoute(args: {
   options: ResolvePluginsOptions;
   proxyPortPreference: number;
@@ -2308,7 +3403,6 @@ async function registerAccountMcpProxyRoute(args: {
   configId: string;
   displayName: string;
   upstreamUrl: string;
-  /** Sent on every call to the cloud proxy; a shared connection's claim. */
   headers?: Record<string, string>;
 }): Promise<ResolvedStandaloneMcpServer> {
   const { options } = args;
@@ -2317,7 +3411,7 @@ async function registerAccountMcpProxyRoute(args: {
     throw new Error('the local proxy is unavailable');
   await withResolverTimeout(
     options.mcpHttpProxyService.ensureStarted(args.proxyPortPreference),
-    proxyOperationTimeoutMs(options),
+    MCP_PROXY_OPERATION_TIMEOUT_MS,
     'Starting the local MCP proxy',
   );
   const routeKey = buildCodexMcpProxyRouteKey({
@@ -2342,7 +3436,7 @@ async function registerAccountMcpProxyRoute(args: {
       oauthEnabled: false,
       oauthRequired: false,
     }),
-    proxyOperationTimeoutMs(options),
+    MCP_PROXY_OPERATION_TIMEOUT_MS,
     'Registering account MCP proxy route',
   );
   try {
@@ -2357,19 +3451,12 @@ async function registerAccountMcpProxyRoute(args: {
   }
 }
 
-/**
- * Bind a selection to the account connection its target names. The lookup
- * runs first so every selection that lands on one connection, by id or by
- * curated key, shares the entry, the route, and the connection-derived name
- * another selection in this resolution already produced.
- */
 async function bindAccountMcpConnection(args: {
   options: ResolvePluginsOptions | undefined;
   context: HttpMcpResolutionContext;
   warnings: string[];
   proxyPortPreference: number;
   target: AccountMcpConnectionTarget;
-  /** Names the selection in the skip warning, as the caller knows it. */
   displayName: string;
   source: ResolvedMcpServerSource;
 }): Promise<{ entry: BoundMcpServer; reused: boolean } | undefined> {
@@ -2392,9 +3479,6 @@ async function bindAccountMcpConnection(args: {
       displayName: connection.displayName,
       upstreamUrl,
     });
-    // One of several accounts of a connector (CAN-6228): an added account's
-    // tools carry its name, and approvals name every account. The original
-    // account keeps its name, which saved approval rules match exactly.
     const account = accountMcpServerAccount(
       connection,
       (await loadSharedAccountMcpConnections(context)) ?? [],
@@ -2437,8 +3521,6 @@ async function determineStandaloneProxyAuth(args: {
   config: McpServerConfigData;
   headers: Record<string, string>;
 }): Promise<{ oauthEnabled: boolean; oauthRequired: boolean | undefined }> {
-  // Match the proxy headers, inventory, and explicit connection checks: a
-  // configured bearer token owns this config even with optional OAuth metadata.
   if (args.config.authToken) {
     return { oauthEnabled: false, oauthRequired: false };
   }
@@ -2451,7 +3533,6 @@ async function determineStandaloneProxyAuth(args: {
     return { oauthEnabled: false, oauthRequired: false };
   }
 
-  // Inventory reads this entry by the same value-free key.
   const probe = await probeMcpHttpOAuthRequirement(
     args.definition.url,
     args.headers,
@@ -2469,30 +3550,58 @@ async function determineStandaloneProxyAuth(args: {
   };
 }
 
-/**
- * Registers the integration server's loopback route for one enabled HTTP
- * config of a device server, as a local chat's would be: the route injects
- * the config's token, headers or OAuth credential, so none leaves main.
- * Used by cloud reach-back (CAN-6176 D25), which answers a cloud chat's
- * request through the route. Null for a config that isn't an enabled HTTP
- * one, or whose server an account connection handles (the cloud reaches
- * that one itself). The caller unregisters the route.
- */
 export async function registerDeviceHttpMcpRoute(args: {
+  readonly serverId: string;
   readonly serverFile: McpServerFile;
+  readonly vaultSlots?: McpServerVaultSlots;
   readonly configId: string;
   readonly sessionId: string;
   readonly service: McpHttpProxyServiceForResolver;
   readonly port: number;
-}): Promise<{ readonly routeId: string; readonly url: string } | null> {
-  const definition = args.serverFile.server.definition;
-  const config = args.serverFile.server.configs.find(
+  readonly signal?: AbortSignal;
+}): Promise<
+  { readonly routeId: string; readonly url: string } | null | 'configChanged'
+> {
+  const { signal } = args;
+  const withdrawn = (): Error => new Error('The request was withdrawn.');
+  const fileConfig = args.serverFile.server.configs.find(
     (candidate) => candidate.id === args.configId,
   );
-  if (definition.type !== 'http' || !definition.url || !config?.enabled)
+  const upstreamUrl = args.serverFile.server.definition.url;
+  if (
+    args.serverFile.server.definition.type !== 'http' ||
+    !upstreamUrl ||
+    !fileConfig?.enabled
+  )
     return null;
-  const indexEntry = await readMcpAccountIndexEntry(definition.id);
+  const indexEntry = await readMcpAccountIndexEntry(
+    args.serverFile.server.definition.id,
+  );
   if (indexEntry?.accountConnectionId) return null;
+  let filled: McpServerFile | 'changed';
+  try {
+    filled = await deviceMcpExecutionFile(
+      {
+        serverId: args.serverId,
+        file: args.serverFile,
+        configId: args.configId,
+        ...(args.vaultSlots === undefined
+          ? {}
+          : { vaultSlots: args.vaultSlots }),
+      },
+      'mcp.upstream.forward',
+      signal === undefined ? {} : { cancel: signal },
+    );
+  } catch (error) {
+    throw signal?.aborted ? withdrawn() : error;
+  }
+  if (signal?.aborted) throw withdrawn();
+  if (filled === 'changed') return 'configChanged';
+  const definition = filled.server.definition;
+  const config = filled.server.configs.find(
+    (candidate) => candidate.id === args.configId,
+  );
+  if (!config) return null;
   const headers: Record<string, string> = {
     ...(definition.headers ?? {}),
     ...config.extraHeaders,
@@ -2504,19 +3613,19 @@ export async function registerDeviceHttpMcpRoute(args: {
     config,
     headers,
   });
+  if (signal?.aborted) throw withdrawn();
   const routeId = await args.service.registerRoute({
     sessionId: args.sessionId,
     serverId: definition.id,
     configId: config.id,
     displayName: definition.name,
-    upstreamUrl: definition.url,
+    upstreamUrl,
     headers,
     oauthEnabled: proxyAuth.oauthEnabled,
     oauthRequired: proxyAuth.oauthRequired,
-    oauthDefinition: proxyAuth.oauthEnabled ? definition : undefined,
-    oauthConfig: proxyAuth.oauthEnabled ? config : undefined,
   });
   try {
+    if (signal?.aborted) throw withdrawn();
     return { routeId, url: args.service.getProxyUrl(routeId) };
   } catch (error) {
     args.service.unregisterRoute(routeId);
@@ -2527,20 +3636,43 @@ export async function registerDeviceHttpMcpRoute(args: {
 interface ResolvedDeviceHttpMcpServer {
   serverName: string;
   server: ResolvedStandaloneMcpServer;
-  /** Set when the device server routed through an account connection. */
   bound?: BoundMcpServer;
-  /** True when another selection already produced `bound`; nothing new to load. */
   reused: boolean;
 }
 
-/**
- * Resolve one enabled HTTP config of a device server file: the handler
- * decision, the proxy route, and the managed name are the same whether a
- * standalone ref or a curated plugin member asked for it.
- */
+async function deviceHttpMcpHandler(args: {
+  warnings: string[];
+  context: HttpMcpResolutionContext;
+  definition: McpServerDefinitionData;
+  configId: string;
+}): Promise<{
+  handler: McpHttpAuthHandler;
+  indexEntry: ReturnType<typeof mcpAccountRoutingFields>;
+}> {
+  const { definition } = args;
+  const indexEntry = mcpAccountRoutingFields(
+    lookupMcpAccountIndexEntry(await args.context.deviceIndex(), definition.id),
+    definition.id,
+  );
+  const { handler } = resolveHttpMcpHandler({
+    warnings: args.warnings,
+    context: args.context,
+    definition,
+    indexEntry,
+    target: {
+      kind: 'standalone',
+      serverId: definition.id,
+      configId: args.configId,
+    },
+  });
+  return { handler, indexEntry };
+}
+
 async function resolveDeviceHttpMcpServer(args: {
   serverFile: McpServerFile;
   config: McpServerConfigData;
+  serverId: string;
+  execution: DeviceMcpExecutionFill;
   warnings: string[];
   options: ResolvePluginsOptions | undefined;
   context: HttpMcpResolutionContext;
@@ -2548,48 +3680,26 @@ async function resolveDeviceHttpMcpServer(args: {
   proxyState: McpProxyStartState;
   source: ResolvedMcpServerSource;
 }): Promise<ResolvedDeviceHttpMcpServer | undefined> {
-  const {
-    config,
-    warnings,
-    options,
-    context,
-    proxyPortPreference,
-    proxyState,
-  } = args;
-  const definition = args.serverFile.server.definition;
-  if (definition.type !== 'http' || !definition.url) return undefined;
+  const { warnings, options, context, proxyPortPreference, proxyState } = args;
+  const { config: fileConfig } = args;
+  const fileDefinition = args.serverFile.server.definition;
+  if (fileDefinition.type !== 'http' || !fileDefinition.url) return undefined;
   const friendlyParts =
-    normalizeManagedMcpServerLabel(config.name) !== 'default'
-      ? [definition.name, config.name]
-      : [definition.name];
-  const identityParts = [definition.id, config.id];
+    normalizeManagedMcpServerLabel(fileConfig.name) !== 'default'
+      ? [fileDefinition.name, fileConfig.name]
+      : [fileDefinition.name];
+  const identityParts = [fileDefinition.id, fileConfig.id];
   const dynamicServerName = buildManagedMcpServerName({
     kind: 'dynamic',
     friendlyParts,
     identityParts,
   });
-  const headers: Record<string, string> = {
-    ...(definition.headers ?? {}),
-    ...config.extraHeaders,
-  };
-  if (config.authToken) {
-    headers.Authorization = `Bearer ${config.authToken}`;
-  }
 
-  const indexEntry = mcpAccountRoutingFields(
-    lookupMcpAccountIndexEntry(await context.deviceIndex(), definition.id),
-    definition.id,
-  );
-  const { handler } = resolveHttpMcpHandler({
+  const { handler, indexEntry } = await deviceHttpMcpHandler({
     warnings,
     context,
-    definition,
-    indexEntry,
-    target: {
-      kind: 'standalone',
-      serverId: definition.id,
-      configId: config.id,
-    },
+    definition: fileDefinition,
+    configId: fileConfig.id,
   });
 
   if (handler === 'account') {
@@ -2599,16 +3709,14 @@ async function resolveDeviceHttpMcpServer(args: {
       warnings,
       proxyPortPreference,
       target: {
-        curatedKey: definition.curated?.key,
+        curatedKey: fileDefinition.curated?.key,
         accountConnectionId: indexEntry?.accountConnectionId,
-        configId: config.id,
-        // A device row routed to the account: unattended, only the
-        // connector's sole account (CAN-6232).
+        configId: fileConfig.id,
         ...(options?.accountResolution
           ? { resolution: options.accountResolution }
           : {}),
       },
-      displayName: definition.name,
+      displayName: fileDefinition.name,
       source: args.source,
     });
     if (!bound) return undefined;
@@ -2620,6 +3728,28 @@ async function resolveDeviceHttpMcpServer(args: {
     };
   }
 
+  if (args.execution.kind !== 'filled') {
+    context.skippedDeviceBindings.add(
+      deviceBindingKey(args.serverId, fileConfig.id),
+    );
+    warnings.push(
+      `MCP server "${args.serverId}" skipped: ${deviceMcpExecutionSkipMessage(args.execution)}`,
+    );
+    return undefined;
+  }
+  const definition = args.execution.file.server.definition;
+  const config = args.execution.file.server.configs.find(
+    (candidate) => candidate.id === fileConfig.id,
+  );
+  if (!config) return undefined;
+  const headers: Record<string, string> = {
+    ...(definition.headers ?? {}),
+    ...config.extraHeaders,
+  };
+  if (config.authToken) {
+    headers.Authorization = `Bearer ${config.authToken}`;
+  }
+
   if (
     handler === 'canopy' &&
     context.proxyAvailable &&
@@ -2629,7 +3759,7 @@ async function resolveDeviceHttpMcpServer(args: {
       if (proxyState.port === null) {
         await withResolverTimeout(
           options.mcpHttpProxyService.ensureStarted(proxyPortPreference),
-          proxyOperationTimeoutMs(options),
+          MCP_PROXY_OPERATION_TIMEOUT_MS,
           'Starting the local MCP OAuth proxy',
         );
         proxyState.port = proxyPortPreference;
@@ -2645,7 +3775,7 @@ async function resolveDeviceHttpMcpServer(args: {
         kind: 'standalone',
         serverId: definition.id,
         configId: config.id,
-        upstreamUrl: definition.url,
+        upstreamUrl: fileDefinition.url,
         headers,
         oauthEnabled: proxyAuth.oauthEnabled,
         oauthRequired: proxyAuth.oauthRequired === true,
@@ -2656,14 +3786,12 @@ async function resolveDeviceHttpMcpServer(args: {
           serverId: definition.id,
           configId: config.id,
           displayName: definition.name,
-          upstreamUrl: definition.url,
+          upstreamUrl: fileDefinition.url,
           headers,
           oauthEnabled: proxyAuth.oauthEnabled,
           oauthRequired: proxyAuth.oauthRequired,
-          oauthDefinition: proxyAuth.oauthEnabled ? definition : undefined,
-          oauthConfig: proxyAuth.oauthEnabled ? config : undefined,
         }),
-        proxyOperationTimeoutMs(options),
+        MCP_PROXY_OPERATION_TIMEOUT_MS,
         `Registering MCP proxy route for "${definition.name || definition.id}"`,
       );
       const proxyServerName = buildManagedMcpServerName({
@@ -2753,14 +3881,13 @@ async function resolveDeviceHttpMcpServer(args: {
     serverName: dynamicServerName,
     server: {
       type: 'http',
-      url: definition.url,
+      url: fileDefinition.url,
       headers: Object.keys(headers).length > 0 ? headers : undefined,
     },
     reused: false,
   };
 }
 
-/** Record a device server's binding for every later selection that names it. */
 function recordDeviceHttpMcpServer(
   context: HttpMcpResolutionContext,
   serverFile: McpServerFile,
@@ -2770,8 +3897,6 @@ function recordDeviceHttpMcpServer(
 ): BoundMcpServer {
   const definition = serverFile.server.definition;
   const key = deviceBindingKey(definition.id, config.id);
-  // An account-routed device server is already recorded under its connection
-  // (with this source); only the device alias is new.
   if (resolved.bound) return recordBoundServer(context, [key], resolved.bound);
   return recordBoundServer(context, [key], {
     serverName: resolved.serverName,
@@ -2784,19 +3909,15 @@ function recordDeviceHttpMcpServer(
   });
 }
 
-/**
- * A selected server's device file, or `undefined` when it is missing,
- * unreadable or damaged; the launch then treats all three alike. Only an
- * unreadable or damaged file is reported, since a missing one is expected.
- */
-async function readStandaloneMcpServerFile(
-  serverId: string,
-): Promise<McpServerFile | undefined> {
+async function readStandaloneMcpServerFile(serverId: string): Promise<{
+  readonly file?: McpServerFile;
+  readonly vaultSlots?: McpServerVaultSlots;
+  readonly absent?: boolean;
+}> {
   let raw: string;
   try {
     raw = await fs.promises.readFile(getMcpServerFilePath(serverId), 'utf-8');
   } catch (error) {
-    // An unsafe id throws before any read, with no errno.
     const code: unknown =
       typeof error === 'object' && error !== null
         ? Reflect.get(error, 'code')
@@ -2804,28 +3925,29 @@ async function readStandaloneMcpServerFile(
     if (typeof code === 'string' && code !== 'ENOENT' && code !== 'ENOTDIR') {
       reportPluginLaunchFailure(error, 'plugin.mcp_server_read');
     }
-    return undefined;
+    return { absent: code === 'ENOENT' };
   }
   try {
-    return normalizeMcpServerFile(JSON.parse(raw), serverId);
+    const parsed: unknown = JSON.parse(raw);
+    return {
+      file: normalizeMcpServerFile(parsed, serverId),
+      vaultSlots: readMcpServerVaultSlots(parsed),
+    };
   } catch {
-    // The parse or shape error can quote the file, so report a fixed one.
     reportPluginLaunchFailure(
       new Error('MCP server file is damaged'),
       'plugin.mcp_server_read',
     );
-    return undefined;
+    return {};
   }
 }
 
-/** A connector ref the organization owns (CAN-6246). */
 interface SharedConnectionRef {
   readonly serverId: string;
   readonly configId: string;
   readonly organizationId: string;
 }
 
-/** Whether a claim's connection list holds a shared ref. */
 function listsSharedRef(
   session: SharedConnectionSessionRead,
   ref: SharedConnectionRef,
@@ -2839,15 +3961,6 @@ function listsSharedRef(
   );
 }
 
-/**
- * Binds a project's shared connections (CAN-6246) for one chat: asks the web
- * core for the chat's claim and the connections in force, and registers a
- * cloud proxy route per connection that carries the claim. The proxy decides
- * every call (CAN-6243); a ref the list does not hold is skipped with a
- * reason. Outside an organization project or without a chat, nothing is
- * bound. An unattended run asks for a scheduled claim limited to its
- * allowed writes (CAN-6252).
- */
 async function resolveSharedConnectionServers(args: {
   refs: readonly SharedConnectionRef[];
   target: { projectId: string; worktreeId: string; chatId: string };
@@ -2859,9 +3972,6 @@ async function resolveSharedConnectionServers(args: {
   const result: Record<string, ResolvedStandaloneMcpServer> = {};
   if (args.refs.length === 0 || !args.target.chatId) return result;
   const { options, warnings } = args;
-  // No one attends an automation's turn or a pipeline step: it asks for a
-  // scheduled claim, which may call read-only tools and the writes its
-  // automation allowed, nothing else (CAN-6252).
   const scheduled =
     (options?.accountResolution ?? 'attended') === 'unattended'
       ? {
@@ -2890,7 +4000,6 @@ async function resolveSharedConnectionServers(args: {
       args.target.chatId,
       scheduled === undefined ? undefined : { scheduled },
     );
-    // A kept list may predate a connection just added to the project.
     if (
       session.kind === 'ok' &&
       args.refs.some((ref) => !listsSharedRef(session, ref))
@@ -2962,6 +4071,104 @@ async function resolveSharedConnectionServers(args: {
   return result;
 }
 
+interface StandaloneMcpLaunches {
+  readonly selected: readonly {
+    readonly ref: { serverId: string; configId: string };
+    readonly accountOnly: boolean;
+    readonly serverFile: McpServerFile | undefined;
+    readonly vaultSlots: McpServerVaultSlots | undefined;
+  }[];
+  readonly executionFills: ReadonlyMap<number, DeviceMcpExecutionFill>;
+}
+
+async function readStandaloneMcpLaunches(
+  mcpRefs: ReadonlyMap<string, { serverId: string; configId: string }>,
+  warnings: string[],
+  context: HttpMcpResolutionContext,
+): Promise<StandaloneMcpLaunches> {
+  const selected: {
+    ref: { serverId: string; configId: string };
+    accountOnly: boolean;
+    serverFile: McpServerFile | undefined;
+    vaultSlots: McpServerVaultSlots | undefined;
+  }[] = [];
+  for (const ref of Array.from(mcpRefs.values())) {
+    const accountOnly =
+      legacyAccountMcpConnectionId(ref.serverId) !== undefined ||
+      isCustomAccountMcpServerKey(ref.serverId);
+    const read = accountOnly
+      ? undefined
+      : await readStandaloneMcpServerFile(ref.serverId);
+    const serverFile = read?.file;
+    context.standaloneDeviceRefs.set(ref.serverId, serverFile !== undefined);
+    selected.push({
+      ref,
+      accountOnly,
+      serverFile,
+      vaultSlots: read?.vaultSlots,
+    });
+  }
+  const launches = (
+    type: 'command' | 'http',
+  ): { index: number; target: DeviceMcpExecutionTarget }[] =>
+    selected.flatMap(({ ref, serverFile, vaultSlots }, index) => {
+      const definition = serverFile?.server.definition;
+      const launched =
+        serverFile !== undefined &&
+        definition?.type === type &&
+        Boolean(type === 'command' ? definition.command : definition.url) &&
+        serverFile.server.configs.find((entry) => entry.id === ref.configId)
+          ?.enabled === true;
+      return launched
+        ? [
+            {
+              index,
+              target: {
+                serverId: ref.serverId,
+                file: serverFile,
+                configId: ref.configId,
+                vaultSlots,
+              },
+            },
+          ]
+        : [];
+    });
+  const commandLaunches = launches('command');
+  const httpLaunches: { index: number; target: DeviceMcpExecutionTarget }[] =
+    [];
+  const [commandFills, httpFills] = await Promise.all([
+    fillDeviceMcpExecutionValues(
+      commandLaunches.map(({ target }) => target),
+      'harness.spawnEnv',
+    ),
+    (async (): Promise<DeviceMcpExecutionFill[]> => {
+      for (const launch of launches('http')) {
+        const { handler } = await deviceHttpMcpHandler({
+          warnings,
+          context,
+          definition: launch.target.file.server.definition,
+          configId: launch.target.configId,
+        });
+        if (handler !== 'account') httpLaunches.push(launch);
+      }
+      return fillDeviceMcpExecutionValues(
+        httpLaunches.map(({ target }) => target),
+        'mcp.upstream.forward',
+      );
+    })(),
+  ]);
+  const executionFills = new Map<number, DeviceMcpExecutionFill>();
+  for (const [group, fills] of [
+    [commandLaunches, commandFills],
+    [httpLaunches, httpFills],
+  ] as const)
+    for (const [n, { index }] of group.entries()) {
+      const fill = fills[n];
+      if (fill) executionFills.set(index, fill);
+    }
+  return { selected, executionFills };
+}
+
 async function resolveStandaloneMcpServers(
   mcpRefs: ReadonlyMap<string, { serverId: string; configId: string }>,
   warnings: string[],
@@ -2972,17 +4179,16 @@ async function resolveStandaloneMcpServers(
   const result: Record<string, ResolvedStandaloneMcpServer> = {};
   const proxyState: McpProxyStartState = { port: null };
 
-  for (const ref of Array.from(mcpRefs.values())) {
-    // Account servers are selected by server key (curated key or
-    // `custom:<uuid>`) plus config; legacy `account:<connectionId>` refs map
-    // to the same connection. A device file with the ref's id still wins.
-    const accountOnly =
-      legacyAccountMcpConnectionId(ref.serverId) !== undefined ||
-      isCustomAccountMcpServerKey(ref.serverId);
-    const serverFile = accountOnly
-      ? undefined
-      : await readStandaloneMcpServerFile(ref.serverId);
-    context.standaloneDeviceRefs.set(ref.serverId, serverFile !== undefined);
+  let launches = await readStandaloneMcpLaunches(mcpRefs, warnings, context);
+  if (
+    [...launches.executionFills.values()].some(
+      (fill) => fill.kind === 'changed',
+    )
+  )
+    launches = await readStandaloneMcpLaunches(mcpRefs, warnings, context);
+  const { selected, executionFills } = launches;
+
+  for (const [index, { ref, accountOnly, serverFile }] of selected.entries()) {
     if (!serverFile) {
       if (!accountMcpConnectionsAvailable()) {
         warnings.push(
@@ -2992,9 +4198,6 @@ async function resolveStandaloneMcpServers(
         );
         continue;
       }
-      // A curated ref with no exact account reaches the person's default
-      // account; an added account's ref only that account (CAN-6226). An
-      // unattended run reaches only the connector's sole account (CAN-6232).
       const connection = accountMcpConnectionForRef(
         ref,
         (await loadSharedAccountMcpConnections(context)) ?? [],
@@ -3021,7 +4224,6 @@ async function resolveStandaloneMcpServers(
           configId: connection.configId,
         },
       });
-      // Two refs to one connection load it once, as before.
       if (bound && !bound.reused)
         result[bound.entry.serverName] = bound.entry.server;
       continue;
@@ -3062,14 +4264,24 @@ async function resolveStandaloneMcpServers(
       },
     ];
 
+    const execution = executionFills.get(index);
     if (definition.type === 'command' && definition.command) {
+      if (execution?.kind !== 'filled') {
+        warnings.push(
+          `MCP server "${ref.serverId}" skipped: ${execution === undefined ? daemonOutageError().message : deviceMcpExecutionSkipMessage(execution)}`,
+        );
+        continue;
+      }
+      const filledConfig = execution.file.server.configs.find(
+        (entry) => entry.id === config.id,
+      );
       result[dynamicServerName] = {
         type: 'stdio',
         command: definition.command,
         args: [...(definition.args ?? []), ...config.extraArgs],
         env:
           Object.keys(config.envVars).length > 0
-            ? sanitizeEnvVars(config.envVars)
+            ? sanitizeEnvVars(filledConfig?.envVars ?? {})
             : undefined,
       };
       continue;
@@ -3087,9 +4299,20 @@ async function resolveStandaloneMcpServers(
         adoptBoundServer(existing, source);
         continue;
       }
+      if (
+        context.skippedDeviceBindings.has(
+          deviceBindingKey(ref.serverId, config.id),
+        )
+      )
+        continue;
       const resolved = await resolveDeviceHttpMcpServer({
         serverFile,
         config,
+        serverId: ref.serverId,
+        execution: execution ?? {
+          kind: 'skipped',
+          message: daemonOutageError().message,
+        },
         warnings,
         options,
         context,
@@ -3100,16 +4323,14 @@ async function resolveStandaloneMcpServers(
       if (!resolved) continue;
       recordDeviceHttpMcpServer(context, serverFile, config, resolved, source);
       if (!resolved.reused) result[resolved.serverName] = resolved.server;
+      continue;
     }
+    warnings.push(`MCP server "${ref.serverId}" is invalid, skipping.`);
   }
 
   return result;
 }
 
-/**
- * Load a provider-specific plugin manifest. For backwards compatibility,
- * Claude lookups fall back to a Codex manifest when no Claude manifest exists.
- */
 export function loadPluginManifest(
   pluginPath: string,
   provider: PluginResolvedPath['provider'] = 'claude',
@@ -3119,27 +4340,41 @@ export function loadPluginManifest(
   );
 }
 
-function extractPluginMcpServers(
-  config: Record<string, unknown>,
-): Record<string, Record<string, unknown>> {
-  const servers =
-    isRecord(config.mcpServers) && !Array.isArray(config.mcpServers)
-      ? config.mcpServers
-      : config;
-  if (!isRecord(servers)) {
-    return {};
-  }
-
-  const result: Record<string, Record<string, unknown>> = {};
-  for (const [name, value] of Object.entries(servers)) {
-    if (isRecord(value)) {
-      result[name] = value;
+async function pluginMayTurnServerOff(pluginPath: string): Promise<boolean> {
+  const contents = new Map<string, unknown>();
+  const wanted = new Set<string>();
+  const read = (file: string): unknown => {
+    if (!contents.has(file)) wanted.add(file);
+    return contents.get(file) ?? null;
+  };
+  const readServers = (): Record<string, Record<string, unknown>> => {
+    wanted.clear();
+    const manifest = readPluginManifest('claude', (relativePath) => {
+      const parsed = read(path.join(pluginPath, relativePath));
+      return isRecord(parsed) ? parsed : null;
+    });
+    return readPluginMcpConfigObjectsWith(pluginPath, manifest, read);
+  };
+  let servers = readServers();
+  while (wanted.size > 0) {
+    for (const file of Array.from(wanted)) {
+      try {
+        contents.set(
+          file,
+          JSON.parse(await fs.promises.readFile(file, 'utf8')) as unknown,
+        );
+      } catch (error) {
+        if (Reflect.get(Object(error), 'code') !== 'ENOENT') return true;
+        contents.set(file, null);
+      }
     }
+    servers = readServers();
   }
-  return result;
+  return Object.values(servers).some(
+    ({ enabled }) => enabled !== undefined && enabled !== true,
+  );
 }
 
-/** Local manifest and config reads only; never throws. */
 function pluginDeclaresMcpServers(plugin: PluginResolvedPath): boolean {
   try {
     return (
@@ -3159,50 +4394,11 @@ export function readPluginMcpConfigObjects(
   pluginPath: string,
   manifest: PluginManifest | null,
 ): Record<string, Record<string, unknown>> {
-  const manifestValue = manifest?.mcpServers;
-  if (manifestValue) {
-    if (typeof manifestValue === 'string') {
-      const resolvedPath = path.resolve(pluginPath, manifestValue);
-      if (isPathInside(pluginPath, resolvedPath)) {
-        const config = safeReadJson<Record<string, unknown>>(resolvedPath);
-        return config ? extractPluginMcpServers(config) : {};
-      }
-      return {};
-    }
-
-    if (Array.isArray(manifestValue)) {
-      const merged: Record<string, Record<string, unknown>> = {};
-      for (const entry of manifestValue) {
-        if (typeof entry !== 'string') {
-          continue;
-        }
-
-        const resolvedPath = path.resolve(pluginPath, entry);
-        if (!isPathInside(pluginPath, resolvedPath)) {
-          continue;
-        }
-
-        const config = safeReadJson<Record<string, unknown>>(resolvedPath);
-        if (!config) {
-          continue;
-        }
-
-        Object.assign(merged, extractPluginMcpServers(config));
-      }
-      return merged;
-    }
-
-    if (isRecord(manifestValue)) {
-      return extractPluginMcpServers(manifestValue);
-    }
-  }
-
-  const defaultPath = path.join(pluginPath, '.mcp.json');
-  const defaultConfig = safeReadJson<Record<string, unknown>>(defaultPath);
-  return defaultConfig ? extractPluginMcpServers(defaultConfig) : {};
+  return readPluginMcpConfigObjectsWith(pluginPath, manifest, (file) =>
+    safeReadJson<unknown>(file),
+  );
 }
 
-/** Read the same declaration and credential identity for inventory, login and execution. */
 export async function readPluginMcpAuthEntries(
   pluginPath: string,
   marketplaceId: string,
@@ -3228,86 +4424,47 @@ export async function readPluginMcpAuthEntries(
     : {};
   return Promise.all(
     Object.entries(rawServers).map(async ([serverName, rawValue]) => {
-      const authNamespace =
-        provider === 'codex' && primaryPluginPath !== undefined
-          ? getPluginMcpAuthNamespace(rawValue, primaryServers[serverName])
-          : undefined;
-      const identity: PluginMcpAuthIdentity = {
+      const { identity, server, aliasSources } = resolvePluginMcpAuthEntry({
         marketplaceId,
         pluginName,
         serverName,
-        authNamespace,
-      };
-      const server = buildPluginHttpMcpServerForAuth(identity, rawValue, true);
-      if (server) {
-        const legacyNamespace =
-          provider === 'codex' && primaryPluginPath !== undefined
-            ? getLegacyPluginMcpAuthNamespace(
-                rawValue,
-                primaryServers[serverName],
-              )
-            : undefined;
-        const sources = [
-          {
-            ...getPreviousDeclarationPluginMcpOAuthIds(identity, rawValue),
-            allowDiscoveredClient: true,
-          },
-          {
-            ...getLegacyPluginMcpOAuthIds({
-              ...identity,
-              authNamespace: legacyNamespace,
-            }),
-            allowDiscoveredClient: true,
-          },
-        ];
-        const primary = primaryServers[serverName];
-        if (provider === 'codex' && primary && authNamespace === undefined) {
-          // The complete declarations are equivalent, so the primary's old
-          // declaration-bound grant belongs to this same connection as well.
-          sources.push({
-            ...getPreviousDeclarationPluginMcpOAuthIds(identity, primary),
-            allowDiscoveredClient: true,
-          });
-        }
-        if (provider === 'codex') {
-          // Older versions used a shared slot even for distinct Codex facets.
-          // Adopt the other slot only with an explicit matching client binding;
-          // never guess a dynamically registered client across provider slots.
-          sources.push({
-            ...getLegacyPluginMcpOAuthIds({
-              ...identity,
-              authNamespace: legacyNamespace ? undefined : 'codex',
-            }),
-            allowDiscoveredClient: false,
-          });
-        }
-        await migratePluginMcpOAuthToken(
-          server.definition,
-          server.config,
-          sources,
-        );
-      }
+        provider,
+        rawValue,
+        primary: primaryServers[serverName],
+        comparesPrimary: primaryPluginPath !== undefined,
+      });
+      if (server) await adoptPluginMcpOAuthAliases(server, aliasSources);
       return { serverName, rawValue, identity };
     }),
   );
 }
 
-/** The credential and upstream this app binds for one plugin HTTP MCP server (CAN-6168). */
+async function adoptPluginMcpOAuthAliases(
+  server: PluginHttpMcpServerForAuth,
+  sources: McpOAuthPluginAliasAdoption['sources'],
+): Promise<void> {
+  const { definition, config } = server;
+  if (
+    definition.type !== 'http' ||
+    !pluginMcpAliasesNeedAdoption(server, sources)
+  )
+    return;
+  await adoptMcpOAuthPluginAliasInDaemon({
+    definition: { ...definition, type: 'http' },
+    config,
+    sources,
+  }).catch((error: unknown) => {
+    logMainProcessWarn('MCP plugin sign-in adoption skipped', {
+      error: error instanceof Error ? error.name : 'unknown',
+    });
+  });
+}
+
 export interface PluginMcpOAuthRoute {
   readonly subject: McpOAuthSubject;
   readonly upstreamUrl: string;
 }
 
-/**
- * The OAuth credential subject and upstream of one plugin HTTP MCP server, as
- * this app's own Codex resolution binds them, for a daemon run that names the
- * server and the hash of the declaration it read (CAN-6168). Everything is
- * read here: the plugin's install, its declaration and this app's settings;
- * the request contributes only names and the hash. Null refuses: a different
- * declaration, an unknown or disabled plugin or server, a server this app
- * reaches some other way (a curated member, an account handler, static
- * headers) or without OAuth.
- */
 export async function resolvePluginMcpOAuthRoute(request: {
   marketplaceId: string;
   pluginName: string;
@@ -3396,21 +4553,9 @@ export async function resolvePluginAuthPrimaryPath(
     : undefined;
 }
 
-/** Mirrors the cloud producer's skip wording so both surfaces read the same. */
 const CURATED_PLUGIN_MCP_NOT_CONNECTED =
   'is not connected; connect it from the MCP Servers panel';
 
-/**
- * Bind a curated plugin's HTTP member, in order: a connected account
- * connection for its key, else the device server file carrying that key,
- * else nothing. A desktop-only key (REG-3035) skips the account lookup: an
- * account connection made before the catalog marked it binds nothing and
- * never blocks the device server, matching the Plugins card. A bound member
- * shares the entry, route, and name of whatever already resolved that
- * connection in this resolution. Unbound members are reported and skipped;
- * the plugin never runs its own OAuth, because that is how a grant the MCP
- * Servers card never knew about used to come to exist.
- */
 async function bindCuratedPluginMcpMember(args: {
   plugin: PluginResolvedPath;
   serverName: string;
@@ -3436,9 +4581,6 @@ async function bindCuratedPluginMcpMember(args: {
     return entry;
   };
 
-  // The account lookup must succeed before a device file is considered: an
-  // unreadable list or an ambiguous key fails closed rather than binding a
-  // grant the account card does not know.
   if (
     accountMcpConnectionsAvailable() &&
     !(await loadSharedDesktopOnlyCuratedKeys(context)).has(curatedKey)
@@ -3450,10 +4592,6 @@ async function bindCuratedPluginMcpMember(args: {
       );
       return undefined;
     }
-    // The account the selection picks for this connector, else the default
-    // (CAN-6232): a project that chose an account reaches it through its
-    // plugins too. The picks are read before any is turned off, so turning
-    // the chosen account off never moves a plugin onto another one.
     const lookup = findCuratedAccountMcpConnection(connections, curatedKey, {
       ...(options?.accountResolution
         ? { resolution: options.accountResolution }
@@ -3482,31 +4620,60 @@ async function bindCuratedPluginMcpMember(args: {
         displayName: label,
         source,
       });
-      // A failed account route already warned; never fall back to a local grant.
       if (!bound) return undefined;
       return bound.reused ? collapsed(bound.entry) : bound.entry;
     }
-    // A connection that exists but is not usable fails closed: the member
-    // never falls back to a device grant the account card does not know.
     if (unusable !== null) {
       warnings.push(`Account MCP server "${label}" skipped: ${unusable}`);
       return undefined;
     }
   }
 
-  const device = await findCuratedDeviceMcpServer(
-    curatedKey,
-    context.deviceIndex,
-  );
-  if (device) {
-    const definition = device.serverFile.server.definition;
-    const existing = context.boundServers.get(
-      deviceBindingKey(definition.id, device.config.id),
+  for (const retried of [false, true]) {
+    const device = await findCuratedDeviceMcpServer(
+      curatedKey,
+      context.deviceIndex,
     );
+    if (!device) break;
+    const definition = device.serverFile.server.definition;
+    const key = deviceBindingKey(definition.id, device.config.id);
+    const existing = context.boundServers.get(key);
     if (existing) return collapsed(adoptBoundServer(existing, source));
+    if (
+      context.skippedDeviceBindings.has(
+        deviceBindingKey(device.serverId, device.config.id),
+      )
+    )
+      return undefined;
+    const { handler } = await deviceHttpMcpHandler({
+      warnings,
+      context,
+      definition,
+      configId: device.config.id,
+    });
+    const [execution] =
+      handler === 'account'
+        ? []
+        : await fillDeviceMcpExecutionValues(
+            [
+              {
+                serverId: device.serverId,
+                file: device.serverFile,
+                configId: device.config.id,
+                vaultSlots: device.vaultSlots,
+              },
+            ],
+            'mcp.upstream.forward',
+          );
+    if (execution?.kind === 'changed' && !retried) continue;
     const resolved = await resolveDeviceHttpMcpServer({
       serverFile: device.serverFile,
       config: device.config,
+      serverId: device.serverId,
+      execution: execution ?? {
+        kind: 'skipped',
+        message: daemonOutageError().message,
+      },
       warnings,
       options,
       context,
@@ -3525,25 +4692,13 @@ async function bindCuratedPluginMcpMember(args: {
     return resolved.reused ? collapsed(entry) : entry;
   }
 
+  context.unconnectedPluginServers.add(mcpCapabilityIdentityKey(source));
   warnings.push(
     `plugin "${plugin.pluginName}" mcp server "${curatedKey}" ${CURATED_PLUGIN_MCP_NOT_CONNECTED}`,
   );
   return undefined;
 }
 
-/**
- * Bind a third-party plugin's member to the account of the catalog connector
- * its URL names that the selection picks, by
- * {@link connectorPluginMcpAccountChoice}, the choice the MCP servers card
- * shows. With no pick it is `fallback`: the member keeps its own sign-in, as
- * it did before this binding existed, whatever accounts the person holds.
- * With a pick it never runs as anyone else: it binds the picked account, or
- * is `skipped` with the reason (the pick can't be honored, this resolution
- * has no local proxy to route it, its route fails). A member whose account an
- * earlier selection in this resolution already loaded is `shared`: that
- * entry, and any tool policy it carries, stays the only one under the
- * account's name.
- */
 async function bindConnectorPluginMcpMember(args: {
   plugin: PluginResolvedPath;
   serverName: string;
@@ -3578,8 +4733,6 @@ async function bindConnectorPluginMcpMember(args: {
     );
     return { kind: 'skipped' };
   }
-  // No proxy (a helper launch): the picked account can't be reached, as the
-  // selection's own ref to it can't; the warning comes from the bind.
   const bound = await bindAccountMcpConnection({
     options,
     context,
@@ -3621,12 +4774,11 @@ async function resolvePluginMcpServers(
   const result: Record<string, unknown> = {};
   let hasMcpServers = false;
   const proxyState: McpProxyStartState = { port: null };
+  const purpose = options?.purpose ?? 'claude-session';
   const codexPurpose = isCodexPluginResolutionPurpose(options?.purpose);
-  // Codex and Cursor launch the server directly from this definition, so the
-  // plugin-root placeholder must be expanded here; Claude's plugin runtime
-  // expands it itself.
   const expandsPluginRoot =
     codexPurpose ||
+    options?.expandPluginRoot === true ||
     options?.purpose === 'cursor-session' ||
     options?.purpose === 'copilot-session' ||
     options?.purpose === 'opencode-session' ||
@@ -3639,26 +4791,10 @@ async function resolvePluginMcpServers(
   for (const { serverName, rawValue, identity } of entries) {
     hasMcpServers = true;
     if (
-      options?.purpose === 'antigravity-session' &&
+      (purpose === 'claude-session' || purpose === 'antigravity-session') &&
       rawValue.enabled === false
     )
       continue;
-    if (
-      options?.purpose === 'antigravity-session' &&
-      [
-        'enabled_tools',
-        'disabled_tools',
-        'default_tools_approval_mode',
-        'tools',
-        'allowedTools',
-        'disabledTools',
-      ].some((key) => Object.prototype.hasOwnProperty.call(rawValue, key))
-    ) {
-      warnings.push(
-        `MCP server "${serverName}" was skipped because Google chats cannot apply its tool filters or per-tool policy. Choose another provider to use this server.`,
-      );
-      continue;
-    }
     const resolvedName = buildManagedMcpServerName({
       kind: 'plugin',
       friendlyParts: [plugin.pluginName, serverName],
@@ -3672,6 +4808,26 @@ async function resolvePluginMcpServers(
         serverName,
       },
     ];
+    if (
+      options?.purpose === 'antigravity-session' &&
+      [
+        'enabled_tools',
+        'disabled_tools',
+        'default_tools_approval_mode',
+        'tools',
+        'allowedTools',
+        'disabledTools',
+      ].some((key) => Object.prototype.hasOwnProperty.call(rawValue, key))
+    ) {
+      context.skippedMcpServers.push({
+        name: resolvedName,
+        reason: 'tool-policy',
+      });
+      warnings.push(
+        `MCP server "${serverName}" was skipped because Google chats cannot apply its tool filters or per-tool policy. Choose another provider to use this server.`,
+      );
+      continue;
+    }
     if (
       rawValue.enabled === false &&
       typeof rawValue.url === 'string' &&
@@ -3716,23 +4872,12 @@ async function resolvePluginMcpServers(
         options?.purpose === 'opencode-session' ||
         options?.purpose === 'antigravity-session';
       const command = replacePluginRoot(rawValue.command);
-      // Only Codex starts the server in a declared cwd; the Claude CLI
-      // ignores the field and ACP has none. A script path written relative
-      // to a declared directory is therefore made absolute, with the
-      // placeholder always expanded for the lookup even where the emitted
-      // definition leaves it to the harness. Without a declared cwd the
-      // harness legitimately starts the server in the chat's working
-      // directory, so args stay as written. The rewrite applies to Codex
-      // sessions as well so every session shares one output shape; on Codex
-      // the absolute path names the same file it would have resolved itself.
       const declaredCwd =
         typeof rawValue.cwd === 'string'
           ? resolvePluginServerCwd(rawValue.cwd, plugin.pluginPath)
           : undefined;
       result[resolvedName] = {
         type: 'stdio',
-        // ACP has no cwd field, so a plugin-relative command is made
-        // absolute here for Cursor; Codex keeps its pinned cwd instead.
         command:
           cursorPurpose && command.includes('/') && !path.isAbsolute(command)
             ? path.resolve(plugin.pluginPath, command)
@@ -3742,7 +4887,9 @@ async function resolvePluginMcpServers(
             ? replacePluginRoot(arg)
             : resolveCwdRelativePathArg(replacePluginRoot(arg), declaredCwd),
         ),
-        ...((codexPurpose || cursorPurpose) &&
+        ...((codexPurpose ||
+          cursorPurpose ||
+          options?.expandPluginRoot === true) &&
         typeof rawValue.enabled === 'boolean'
           ? { enabled: rawValue.enabled }
           : {}),
@@ -3793,9 +4940,6 @@ async function resolvePluginMcpServers(
           ? buildCodexMcpToolPolicy(rawValue)
           : {}),
       };
-      // A curated member names the connection it reaches. Unless the chat
-      // overrides the handler for this member, it binds to that connection
-      // or is skipped; it never starts a sign-in of its own.
       const curatedKey = curatedPluginMcpMemberKey(
         plugin.marketplaceId,
         rawValue,
@@ -3815,11 +4959,6 @@ async function resolvePluginMcpServers(
           result[bound.serverName] = { ...bound.server, ...codexExtras };
         continue;
       }
-      // A third-party member whose URL is a catalog connector's endpoint uses
-      // the person's account of that connector when one is chosen; otherwise
-      // it carries on below exactly as before.
-      // A chat override keeps the member's own handler; so does a delegated
-      // launch, whose parent pinned the handler its snapshot approved.
       const connectorMember =
         handlerResolution.source === 'override' ||
         handlerResolution.source === 'pinned' ||
@@ -3830,8 +4969,6 @@ async function resolvePluginMcpServers(
               rawValue,
               await loadSharedCuratedCatalogServers(context),
             );
-      // With no catalog to tell which connector it reaches, a member that a
-      // pick may cover is left out rather than run on its own sign-in.
       if (connectorMember?.kind === 'catalog-unavailable') {
         if (
           accountMcpConnectionsAvailable() &&
@@ -3915,7 +5052,7 @@ async function resolvePluginMcpServers(
             if (proxyState.port === null) {
               await withResolverTimeout(
                 options.mcpHttpProxyService.ensureStarted(proxyPortPreference),
-                proxyOperationTimeoutMs(options),
+                MCP_PROXY_OPERATION_TIMEOUT_MS,
                 'Starting the local MCP OAuth proxy',
               );
               proxyState.port = proxyPortPreference;
@@ -3935,8 +5072,6 @@ async function resolvePluginMcpServers(
             const routeId = await withResolverTimeout(
               options.mcpHttpProxyService.registerRoute({
                 ...buildMcpProxyRouteScope(options, routeKey),
-                // The capability snapshot names a plugin server the same
-                // way on every host (fingerprint v2, CAN-6168).
                 ...(routeKey && {
                   snapshotKey: codexPluginMcpSnapshotKey({
                     marketplaceId: plugin.marketplaceId,
@@ -3956,7 +5091,7 @@ async function resolvePluginMcpServers(
                 oauthDefinition: pluginServer.definition,
                 oauthConfig: pluginServer.config,
               }),
-              proxyOperationTimeoutMs(options),
+              MCP_PROXY_OPERATION_TIMEOUT_MS,
               `Registering MCP proxy route for "${plugin.pluginName}/${serverName}"`,
             );
             try {
@@ -4101,6 +5236,40 @@ async function resolvePluginMcpServers(
   };
 }
 
+function isVisualizePlugin(ref: {
+  marketplaceId: string;
+  pluginName: string;
+}): boolean {
+  return (
+    ref.marketplaceId === VISUALIZE_PLUGIN.marketplaceId &&
+    ref.pluginName === VISUALIZE_PLUGIN.pluginName
+  );
+}
+
+async function resolveBundledVisualizePlugin(
+  codex: boolean,
+  warnings: string[],
+): Promise<PluginResolvedPath | null> {
+  const provider = codex ? 'codex' : 'claude';
+  const pluginPath = path.join(
+    getBundledPluginsDir(),
+    `${provider}-plugins`,
+    VISUALIZE_PLUGIN.pluginName,
+  );
+  const skill = path.join(pluginPath, 'skills', 'visualize', 'SKILL.md');
+  if (!(await fs.promises.stat(skill).catch(() => undefined))?.isFile()) {
+    warnings.push('The bundled Visualize skill is missing.');
+    return null;
+  }
+  return {
+    ...VISUALIZE_PLUGIN,
+    pluginPath,
+    provider,
+    mode: 'native',
+    category: 'productivity',
+  };
+}
+
 async function resolvePluginSelection(
   marketplaceId: string,
   pluginName: string,
@@ -4154,8 +5323,6 @@ async function resolvePluginSelection(
     }
 
     if (facets.codex) {
-      // Don't auto-install Codex-native plugins during a Claude session; only
-      // surface MCP servers from already-installed plugins.
       const warningCount = warnings.length;
       const pluginPath = await resolveFacetPath(
         pluginInfo,
@@ -4273,7 +5440,6 @@ async function resolvePluginSelection(
   };
 }
 
-/** Presence check only; no credentials, transports, proxy routes or runtime files are materialized. */
 export async function isSelectedAgentMcpAvailable(ref: {
   serverId: string;
   configId: string;
@@ -4291,9 +5457,7 @@ export async function isSelectedAgentMcpAvailable(ref: {
         (entry) => entry.id === ref.configId,
       );
       if (config) return config.enabled !== false;
-    } catch {
-      // The account catalog may own the reference instead of a device file.
-    }
+    } catch {}
   }
   if (!accountMcpConnectionsAvailable()) return false;
   const connections = await loadAccountMcpRefConnections();
@@ -4301,7 +5465,6 @@ export async function isSelectedAgentMcpAvailable(ref: {
   return config !== undefined && config.enabled !== false;
 }
 
-/** Read-only facet choice for Agent model admission; never materializes compatibility files. */
 export async function inspectSelectedAgentPlugin(
   selection: { marketplaceId: string; pluginName: string },
   marketplaces: readonly MarketplaceInfo[],
@@ -4319,7 +5482,6 @@ export async function inspectSelectedAgentPlugin(
   );
 }
 
-/** Fail configured prompt mentions closed using the same path and provider checks as chat selection. */
 export async function isConfiguredPromptPluginUsable(
   selection: { marketplaceId: string; pluginName: string },
   marketplaces: readonly MarketplaceInfo[],
@@ -4363,7 +5525,6 @@ async function canKeepBoundPluginCopy(
       plugin.provenance.sourceIdentityComplete === true,
     ) === 'different'
   ) {
-    // Drift or unqualified provenance must not turn damage into an implicit Update.
     warnings.push(
       `Plugin "${plugin.name}" couldn't be verified, so its installed copy will be used. Its source changed or couldn't be confirmed; update it from the plugin catalog to replace it.`,
     );
@@ -4391,8 +5552,6 @@ async function automaticallyInstallPlugin(
       pluginName: plugin.name,
       sourceUrl,
     },
-    // Unprovable identities keep base's plain automatic install behavior,
-    // under the restricted policy any copy it replaces records.
     (id, name, url, options) =>
       installPlugin(id, name, url, {
         ...options,
@@ -4401,7 +5560,6 @@ async function automaticallyInstallPlugin(
           repairIdentity: { ...repairIdentity, sourceUrl },
         }),
       }),
-    // The repair source is already this computer's catalog record.
     () => Promise.resolve(sourceUrl),
   );
 }
@@ -4567,7 +5725,6 @@ async function resolveFacetPath(
       ? externalSource.url
       : undefined;
 
-  // Execution pins the catalog snapshot; index reconciliation belongs to refresh.
   if (
     facet.cachePath &&
     fs.existsSync(facet.cachePath) &&
@@ -4645,231 +5802,6 @@ async function resolveFacetPath(
   return null;
 }
 
-/**
- * Projects a Cursor session's selection into the skills and commands its
- * private root will hold. Standalone skills are assigned ids first, then each
- * plugin's skills and commands, so a plugin member never displaces a skill the
- * user installed by name. Plugin commands are rewritten into the markdown
- * shape the pinned CLI parses (see `renderCursorCommandMarkdown`).
- */
-/** One plugin member as a Cursor session loads it, in id-assignment order. */
-export type CursorPluginMember =
-  | { kind: 'plugin_skill'; name: string; skill: ClaudeSkillSource }
-  | { kind: 'plugin_command'; name: string; command: PluginCommandSource };
-
-/**
- * The members of an installed plugin a Cursor session loads, read from disk
- * and in the order ids are assigned. The inventory resolves a selection
- * against this same listing so the token it inserts is the id the chat root
- * will hold. The member rule itself is `@canopy/plugin-interop`'s
- * `cursor-support`, which the surfaces that show per-harness support read
- * over catalog facets; the resolver test checks the two agree.
- */
-export function discoverCursorPluginMembers(
-  pluginPath: string,
-  provider: PluginResolvedPath['provider'],
-  warnings?: string[],
-): CursorPluginMember[] {
-  const manifest = loadPluginManifest(pluginPath, provider);
-  const members: CursorPluginMember[] = discoverPluginSkills(
-    pluginPath,
-    manifest,
-    warnings,
-  ).map((skill) => ({ kind: 'plugin_skill', name: skill.name, skill }));
-  if (cursorLoadsPluginMemberKind(provider, 'commands'))
-    for (const command of discoverPluginCommandSources(
-      pluginPath,
-      manifest,
-      warnings,
-    ))
-      members.push({ kind: 'plugin_command', name: command.name, command });
-  return sortCursorPluginMembers(members);
-}
-
-export function buildCursorCapabilityProjection(
-  standaloneSkills: readonly {
-    ref: { sourceId: string; skillName: string };
-    sourceDir: string;
-    description: string;
-    userInvocable?: boolean;
-  }[],
-  plugins: readonly PluginResolvedPath[],
-  pluginsWithMcpServers: ReadonlySet<string>,
-  cursorNotices: string[],
-  warnings: string[],
-  inherited?: InheritedCursorCapabilities,
-  additionalPluginMembers?: ReadonlySet<string>,
-): CursorCapabilityProjection {
-  const sources: CursorInvocationSource[] = [];
-  const skills: {
-    source: CursorInvocationSource;
-    sourceDir: string;
-    description: string;
-    label: string;
-    userInvocable: boolean;
-  }[] = [];
-  const commands: {
-    source: CursorInvocationSource;
-    markdown: (id: string) => string;
-    description: string;
-    label: string;
-  }[] = [];
-  for (const skill of standaloneSkills) {
-    const source: CursorInvocationSource = { kind: 'skill', ...skill.ref };
-    sources.push(source);
-    skills.push({
-      source,
-      sourceDir: skill.sourceDir,
-      description: skill.description,
-      label: skill.ref.skillName,
-      userInvocable: skill.userInvocable !== false,
-    });
-  }
-  for (const plugin of plugins) {
-    // A member root the plugin declares but that resolves outside it is a
-    // Cursor-only gap (the same plugin still loads elsewhere): tell the user.
-    const memberWarnings: string[] = [];
-    const members = discoverCursorPluginMembers(
-      plugin.pluginPath,
-      plugin.provider,
-      memberWarnings,
-    );
-    warnings.push(...memberWarnings);
-    cursorNotices.push(...memberWarnings);
-    if (
-      scanPluginMods(
-        plugin.pluginPath,
-        loadPluginManifest(plugin.pluginPath, plugin.provider),
-      ).length > 0
-    ) {
-      cursorNotices.push(
-        `Plugin "${plugin.pluginName}" has a mod. Its mod runs in Claude chats only.`,
-      );
-    }
-    for (const member of members) {
-      const source: CursorInvocationSource = {
-        kind: member.kind,
-        marketplaceId: plugin.marketplaceId,
-        pluginName: plugin.pluginName,
-        memberName: member.name,
-      };
-      sources.push(source);
-      const label = `${plugin.pluginName}:${member.name}`;
-      if (member.kind === 'plugin_skill') {
-        skills.push({
-          source,
-          sourceDir: member.skill.sourceDir,
-          description: member.skill.description,
-          label,
-          userInvocable: member.skill.metadata['user-invocable'] !== false,
-        });
-        continue;
-      }
-      const { command } = member;
-      const body = parseFrontmatterAndBody(command.content).body;
-      commands.push({
-        source,
-        markdown: (id) =>
-          renderCursorCommandMarkdown({
-            id,
-            description: command.description,
-            body,
-          }),
-        description: command.description,
-        label,
-      });
-    }
-    if (
-      !pluginsWithMcpServers.has(plugin.pluginPath) &&
-      !additionalPluginMembers?.has(plugin.pluginPath) &&
-      members.length === 0 &&
-      memberWarnings.length === 0
-    ) {
-      // The picker lets every plugin through; one that carries nothing a
-      // Cursor session loads is reported once rather than silently ignored.
-      cursorNotices.push(
-        `Plugin "${plugin.pluginName}" in marketplace "${plugin.marketplaceId}" declares no MCP servers, skills, or commands, so it adds nothing to a Cursor session.`,
-      );
-    }
-  }
-  // The user's own home-folder entries come last: a Canopy selection keeps
-  // its id on a collision and the inherited copy takes the suffix. An
-  // inherited directory that IS a selected skill's directory adds nothing.
-  const selectedSkillDirs = new Set(skills.map((skill) => skill.sourceDir));
-  for (const skill of inherited?.skills ?? []) {
-    if (selectedSkillDirs.has(skill.sourceDir)) continue;
-    // `satisfies` keeps the literal `kind`, which the label helper needs;
-    // an annotation of the whole union would widen it. A cached Cursor
-    // plugin member carries its plugin, which is part of its identity.
-    const source =
-      skill.plugin === undefined
-        ? ({
-            kind: 'inherited_skill',
-            origin: skill.origin,
-            name: skill.name,
-          } satisfies CursorInvocationSource)
-        : ({
-            kind: 'inherited_skill',
-            origin: skill.origin,
-            name: skill.name,
-            plugin: skill.plugin,
-          } satisfies CursorInvocationSource);
-    sources.push(source);
-    skills.push({
-      source,
-      sourceDir: skill.sourceDir,
-      description: skill.description,
-      label: inheritedCursorEntryLabel(source),
-      userInvocable: skill.userInvocable,
-    });
-  }
-  for (const command of inherited?.commands ?? []) {
-    const source =
-      command.plugin === undefined
-        ? ({
-            kind: 'inherited_command',
-            origin: command.origin,
-            name: command.name,
-          } satisfies CursorInvocationSource)
-        : ({
-            kind: 'inherited_command',
-            origin: command.origin,
-            name: command.name,
-            plugin: command.plugin,
-          } satisfies CursorInvocationSource);
-    sources.push(source);
-    commands.push({
-      source,
-      markdown: () => command.markdown,
-      description: command.description,
-      label: inheritedCursorEntryLabel(source),
-    });
-  }
-  const ids = assignCursorInvocationIds(sources);
-  const idFor = (source: CursorInvocationSource): string =>
-    ids.get(cursorInvocationKey(source)) ?? '';
-  return {
-    skills: skills.map((skill) => ({
-      id: idFor(skill.source),
-      source: skill.source,
-      sourceDir: skill.sourceDir,
-      description: skill.description,
-      label: skill.label,
-      userInvocable: skill.userInvocable,
-    })),
-    commands: commands.map((command) => {
-      const id = idFor(command.source);
-      return {
-        id,
-        markdown: command.markdown(id),
-        source: command.source,
-        description: command.description,
-        label: command.label,
-      };
-    }),
-  };
-}
-
 function readSkillDescription(skillMdPath: string): string {
   return readSkillMetadata(skillMdPath).description;
 }
@@ -4902,34 +5834,6 @@ function deduplicateName(
   return `${baseName}-${counter}`;
 }
 
-interface SelectedCodexPlugin {
-  pluginName: string;
-  category: string;
-  cacheDir: string;
-}
-
-function selectUniqueCapabilityPlugins(
-  plugins: readonly SelectedCodexPlugin[],
-  warnings: string[],
-): SelectedCodexPlugin[] {
-  const seen = new Set<string>();
-  const result: SelectedCodexPlugin[] = [];
-
-  for (const plugin of plugins) {
-    const key = plugin.pluginName.toLowerCase();
-    if (seen.has(key)) {
-      warnings.push(
-        `Skipping duplicate Codex compatibility plugin "${plugin.pluginName}".`,
-      );
-      continue;
-    }
-    seen.add(key);
-    result.push(plugin);
-  }
-
-  return result;
-}
-
 function readStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) {
     return undefined;
@@ -4947,8 +5851,3 @@ function isStringRecord(value: unknown): value is Record<string, string> {
   }
   return Object.values(value).every((entry) => typeof entry === 'string');
 }
-
-export {
-  cleanupChatSkillPluginDir,
-  cleanupWorktreeChatPluginDirs,
-} from './plugin-cleanup';

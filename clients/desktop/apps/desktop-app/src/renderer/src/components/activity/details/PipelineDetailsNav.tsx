@@ -35,17 +35,6 @@ import {
   FilterIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 
-/**
- * Nav selection target: `null` is the run "Summary" overview, otherwise a job
- * plus an optional physical matrix variant.
- *
- * `null` (rather than a `'summary'` sentinel) keeps the overview distinct from
- * a job that is literally named/id'd `summary`, so such a job stays reachable
- * instead of colliding with the overview entry.
- *
- * `variantJobId` absent means the logical group row is selected. A variant is
- * never a top-level nav row; it always lives under its logical matrix group.
- */
 export interface PipelineDetailsTarget {
   jobId: string;
   variantJobId?: string;
@@ -55,7 +44,6 @@ export interface PipelineDetailsCostTarget {
   entry: 'cost';
 }
 
-/** The pipeline definition the run started with (its recorded snapshot). */
 export interface PipelineDetailsDefinitionTarget {
   entry: 'definition';
 }
@@ -77,24 +65,17 @@ export function PipelineDetailsNav({
   onStatusFilter,
   onOpenDefinition,
 }: {
-  /** DOM id, so a toggle elsewhere can name this list in `aria-controls`. */
   id?: string;
   state: ExecutionState;
   jobOrder: string[];
   selected: PipelineDetailsSelection;
-  /** Present when the owned run has an observed cost breakdown. */
   costEntry?: { amount: string };
   statusFilter: JobStatus | 'all';
   onSelect: (target: PipelineDetailsSelection) => void;
   onStatusFilter: (status: JobStatus | 'all') => void;
-  /**
-   * Opens the pipeline's current definition in the editor. Never closes the
-   * detail.
-   */
   onOpenDefinition: (link: PipelineEditDeepLink) => void;
 }): JSX.Element {
   const present = getPresentJobStatuses(state);
-  // A matrix group stays visible when any variant matches the filter.
   const visibleJobs = jobOrder.filter((id) => {
     if (statusFilter === 'all') return true;
     const group = state.job_groups[id];
@@ -113,8 +94,6 @@ export function PipelineDetailsNav({
     selected !== null && 'entry' in selected && selected.entry === 'cost';
   const definitionSelected = isPipelineDetailsDefinitionSelection(selected);
 
-  // The list scrolls and would cut off a ring outside its rows, so every row
-  // draws its focus ring inside.
   return (
     <Surface
       as="nav"
@@ -230,8 +209,6 @@ function PipelineNavJob({
   const selectedInJob = selectedJob?.jobId === jobId;
   const parentActive = selectedInJob && selectedJob?.variantJobId === undefined;
 
-  // A filtered nav reveals the matching children rather than hiding them, so
-  // failed work under a `continue_on_error` parent stays reachable.
   const filteredChildren = useMemo(
     () =>
       statusFilter === 'all'
@@ -297,8 +274,6 @@ function PipelineNavJob({
         </ListRow>
       </div>
       {expanded && (
-        // A neutral rail: it names no color utility, so the base
-        // `* { border-color }` rule draws it in `--line-base`.
         <Surface
           as="ul"
           variant="section"
@@ -324,10 +299,6 @@ function PipelineNavJob({
   );
 }
 
-/**
- * One matrix variant row. Renders purely from summary fields rather than
- * `steps`, so a large matrix stays cheap to list.
- */
 function PipelineNavMatrixVariant({
   jobId,
   child,
@@ -395,11 +366,6 @@ function PipelineStatusFilter({
     })),
   ];
 
-  // The picker owns placement and outside-press dismissal, in whichever
-  // window shows the list. Escape on the button is taken here: an enclosing
-  // preview handles Escape as the key bubbles through React, before the
-  // picker's document listener would see it, so the menu closes first, focus
-  // stays on its button, and the preview sees the key as handled.
   return (
     <div
       className="relative"

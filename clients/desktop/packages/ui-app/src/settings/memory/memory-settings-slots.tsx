@@ -13,15 +13,7 @@ export interface MemoryTranscriptMessageProps {
   readonly message: ExplorerTranscriptMessage;
 }
 
-/**
- * Host-supplied pieces the shared Memory pages render inline. Every slot is
- * optional: a missing slot renders the shared fallback, never a host fork.
- */
 export interface MemorySettingsSlots {
-  /**
-   * Renders one source-transcript message. Web supplies the Portal chat
-   * message renderer; without it the message text renders as Markdown.
-   */
   readonly TranscriptMessage?: ComponentType<MemoryTranscriptMessageProps>;
 }
 

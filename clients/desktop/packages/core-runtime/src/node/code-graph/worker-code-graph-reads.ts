@@ -18,15 +18,6 @@ import { CanopyOperationError } from '../../runtime/errors';
 import { KeyedOutcomes } from './worker-code-graph-builds';
 import type { CanopyHandlerContext } from '../../runtime/types';
 
-/*
- * The worker's code-graph reads (CAN-4150): status, queries (including a
- * repository's workspace base summary, CAN-5621), snapshot export and import,
- * and custom-language validation. The trusted host
- * resolves graphs to its own databases and read hosts and answers with closed
- * outcomes; this module turns each refusal into its typed operation error.
- */
-
-/** A read host's refusal, as the read scheduler reports it. */
 export type CodeGraphReadRefusal =
   | 'busy'
   | 'queue-timeout'
@@ -36,7 +27,6 @@ export type CodeGraphReadRefusal =
   | 'invalid-response'
   | 'database-error';
 
-/** A request the worker refuses before any graph work starts. */
 export type CodeGraphReadRequestRefusal =
   | 'invalid-argument'
   | 'not-found'
@@ -48,11 +38,9 @@ export type CodeGraphReadOutcome<Value> =
   | {
       ok: false;
       request: CodeGraphReadRequestRefusal;
-      /** Fixed text naming what was wrong; never a path. */
       message: string;
     };
 
-/** What a snapshot import wrote. */
 export interface CodeGraphSnapshotImportCounts {
   filesImported: number;
   symbolsImported: number;
@@ -60,10 +48,6 @@ export interface CodeGraphSnapshotImportCounts {
   warnings: string[];
 }
 
-/**
- * A query's answer before it crosses the boundary: the handler converts the
- * read host's value to JSON, as a transport would.
- */
 export interface CodeGraphReadQueryAnswer extends Omit<
   WorkerCodeGraphQueryResult,
   'result'
@@ -74,7 +58,6 @@ export interface CodeGraphReadQueryAnswer extends Omit<
   };
 }
 
-/** The trusted host side of the code-graph reads. */
 export interface CodeGraphReadWorker {
   status(
     scope: WorkerCodeGraphScope,
@@ -103,7 +86,6 @@ export interface CodeGraphSnapshotWorker {
 type CodeGraphReadFailureCode =
   (typeof WORKER_CODE_GRAPH_READ_FAILURE_CODES)[number];
 
-/** Each read host refusal and its operation code, kind and retry. */
 export const CODE_GRAPH_READ_REFUSAL_ERRORS: Readonly<
   Record<
     CodeGraphReadRefusal,
@@ -161,7 +143,6 @@ const READ_REFUSALS: readonly CodeGraphReadRefusal[] = [
   'database-error',
 ];
 
-/** The read host refusal a code-graph operation error carries, if any. */
 export function codeGraphReadRefusalOf(
   error: unknown,
 ): CodeGraphReadRefusal | null {
@@ -187,7 +168,6 @@ function refusalError(
       kind: mapped.kind,
       code: mapped.code,
       message: READ_FAILURE_MESSAGE,
-      // A keyed import retries with its idempotency key, never as a new request.
       retry:
         writer && mapped.retry.kind === 'same_request'
           ? { kind: 'same_idempotency_key' }
@@ -259,7 +239,6 @@ export interface WorkerCodeGraphSnapshotHandlers {
   };
 }
 
-/** The code-graph reads over one worker (CAN-4150). */
 export function createWorkerCodeGraphReadHandlers(
   worker: CodeGraphReadWorker,
 ): WorkerCodeGraphReadHandlers {
@@ -284,7 +263,6 @@ export function createWorkerCodeGraphReadHandlers(
   };
 }
 
-/** Only the daemon registers snapshot transfers and owns keyed import replay. */
 export function createWorkerCodeGraphSnapshotHandlers(
   worker: CodeGraphSnapshotWorker,
 ): WorkerCodeGraphSnapshotHandlers {
@@ -307,11 +285,6 @@ export function createWorkerCodeGraphSnapshotHandlers(
   };
 }
 
-/**
- * Graph payloads cross the boundary as JSON, as they would over a transport:
- * what `JSON.stringify` keeps, with dates as ISO text and non-finite numbers
- * and unrepresentable array items as `null`.
- */
 export function toJsonValue(value: unknown): CanopyJsonValue {
   if (value === null || typeof value === 'string' || typeof value === 'boolean')
     return value;

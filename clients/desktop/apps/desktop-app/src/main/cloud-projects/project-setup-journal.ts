@@ -13,17 +13,6 @@ import {
   normalizeDestinationRoot,
 } from './destination-root';
 
-/*
- * The write-ahead journal of one cloud project setup on this device
- * (CAN-5192, design section 23). It follows the organization setup journal's
- * state machine (docs/org-project-materialization.md): every mutation is
- * preceded by an atomic journal replacement, and a run the app exits during
- * is resumed or retired from the phase it recorded, never from a guess about
- * what is on disk. Before `promoted` nothing outside the journal's own
- * staging directory exists, so those phases are retired; from `promoted` on
- * the run finishes without cloning again.
- */
-
 export const PROJECT_SETUP_PHASES = [
   'claimed',
   'cloning',
@@ -37,7 +26,6 @@ export const PROJECT_SETUP_PHASES = [
 ] as const;
 export type ProjectSetupPhase = (typeof PROJECT_SETUP_PHASES)[number];
 
-/** Phases a run the app exited during resumes from. */
 export const RESUMABLE_PHASES: readonly ProjectSetupPhase[] = [
   'promoted',
   'bound',
@@ -62,15 +50,8 @@ export const ProjectSetupRepositorySchema = z.strictObject({
   repositoryId: MemoryUuidSchema,
   fingerprint: RepoFingerprintSchema,
   directoryName: CloudProjectRepositorySchema.shape.directoryName,
-  /** The local repository's id when it is nested: a canopy.json id. */
   sourceKey: z.string().max(128).refine(isCanopyJsonId).nullable(),
-  /**
-   * The nested repository's ID in the workspace, chosen once before the
-   * claim: its `sourceKey`, else one made from its directory name. Null for
-   * the root or a single repository.
-   */
   localRepoId: LocalRepoIdSchema.nullable(),
-  /** Its checkout under the project folder; null for the root or a single repository. */
   relativePath: RelativePathSchema.nullable(),
   cloned: z.boolean(),
 });
@@ -78,7 +59,6 @@ export type ProjectSetupRepository = z.output<
   typeof ProjectSetupRepositorySchema
 >;
 
-/** One claim of a project's instance: what a binding's fence names. */
 export const SetupClaimSchema = z.strictObject({
   projectId: MemoryProjectIdSchema,
   instanceId: MemoryUuidSchema,
@@ -106,7 +86,6 @@ export const SetupCreationSchema = z.strictObject({
   suppressedRepoIds: z.array(z.string().min(1).max(128)).max(100),
   idempotencyKey: z.string().min(1).max(256),
 });
-export type SetupCreation = z.output<typeof SetupCreationSchema>;
 
 export const ProjectSetupJournalSchema = z
   .strictObject({
@@ -123,14 +102,7 @@ export const ProjectSetupJournalSchema = z
     instanceId: MemoryUuidSchema,
     operationId: MemoryUuidSchema,
     fencingGeneration: z.int().min(0),
-    /** The feed position the claim answered with; older servers omit it. */
     eventsCursor: CloudProjectEventCursorSchema.optional(),
-    /**
-     * How far the setup has read its project's feed for this claim, from the
-     * first event: the next run reads on from here, so a feed longer than
-     * one read is never read from its start again. A claim it does not name
-     * (another project, instance or generation) reads from the start.
-     */
     claimFeed: z
       .strictObject({
         projectId: MemoryProjectIdSchema,
@@ -146,32 +118,9 @@ export const ProjectSetupJournalSchema = z
           .nullable(),
       })
       .optional(),
-    /**
-     * The claim a redirect moved this setup away from, while the workspace's
-     * `cloudBinding` may still name it: set with the move (before the project
-     * it led to is claimed) and cleared once the binding names that project.
-     * A journal with it is never done before that rebind.
-     */
     rebinding: SetupClaimSchema.optional(),
-    /**
-     * The claim the workspace's `cloudBinding` was last written with by this
-     * setup. A reclaim journals its new claim before it moves the binding,
-     * so the two differ until that write lands. Older journals omit it.
-     */
     bound: SetupClaimSchema.optional(),
-    /**
-     * The ids this setup put in the workspace's `suppressedRepoIds` (a
-     * declined repository's `sourceKey`, or its repository ID): what a later
-     * write of the declined list replaces, leaving the user's own alone.
-     */
     suppressed: z.array(z.string().min(1).max(128)).max(100).optional(),
-    /**
-     * The multi-repository workspace creation exactly as first sent, before
-     * it was sent: a resume sends it again unchanged under its key, which a
-     * receipt answers only for the same details. Declined repositories that
-     * change later reach the workspace through the binding write. Older
-     * journals omit it.
-     */
     creation: SetupCreationSchema.optional(),
     attemptNonce: MemoryUuidSchema,
     idempotencyKey: z.string().regex(/^[0-9a-f]{64}$/),
@@ -179,17 +128,8 @@ export const ProjectSetupJournalSchema = z
     destinationRoot: z.string().min(1),
     finalPath: z.string().min(1),
     stagingPath: z.string().min(1),
-    /**
-     * `cloned`: the manifest's root repository is the project folder;
-     * `generated`: a local root repository holds a remote-less project's
-     * repositories; `none`: a single repository is the project folder.
-     */
     root: z.enum(['none', 'cloned', 'generated']),
     repositories: z.array(ProjectSetupRepositorySchema).min(1).max(100),
-    /**
-     * Manifest repositories the user did not pick, declined on this device.
-     * The fingerprint finds each again in the project a merge leads to.
-     */
     declined: z
       .array(
         z.strictObject({
@@ -253,7 +193,6 @@ export const ProjectSetupJournalSchema = z
   });
 export type ProjectSetupJournal = z.output<typeof ProjectSetupJournalSchema>;
 
-/** A journal read from disk, or null when it cannot authorize anything. */
 export function parseProjectSetupJournal(
   value: unknown,
 ): ProjectSetupJournal | null {
@@ -261,7 +200,6 @@ export function parseProjectSetupJournal(
   return parsed.success ? parsed.data : null;
 }
 
-/** Where a repository of the journal is checked out. */
 export function repositoryPath(
   journal: Pick<ProjectSetupJournal, 'finalPath' | 'stagingPath'>,
   repository: Pick<ProjectSetupRepository, 'relativePath'>,

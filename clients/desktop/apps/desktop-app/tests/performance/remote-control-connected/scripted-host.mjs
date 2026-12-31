@@ -1,36 +1,3 @@
-/**
- * One scripted paired computer for `--remote-control controller`
- * (CAN-7852): a Node process, not Electron, that the scenario app pairs with
- * and holds in one-window mode. Each peer runs in its own process, so it
- * neither delays nor is delayed by Playwright or the app.
- *
- * It runs the desktop app's own transport, bundled from the measured
- * checkout by `bundleTransportEntry` (`canopy-transport/*` imports): the relay
- * client, device keys, the encrypted handshake, resume and the RPC peer, over
- * the real `apps/device-relay` the runner starts. It answers what a desktop
- * host answers for the one-window sidebar and one chat, and nothing more:
- *
- * - `pair.request` from any computer of the account, approved at once, as a
- *   person approving the prompt would; control sessions only from the
- *   controller that paired.
- * - `session.hello` in one-window mode, announcing every capability the
- *   measured build's host announces (`ONE_WINDOW_CAPABILITIES`) and resume
- *   when offered.
- * - `ipc.invoke` of `desktop:session-snapshot`: a session snapshot holding
- *   `tasks` tasks across a few projects.
- * - Every `statusIntervalMs`, one task's status flips and the stale push
- *   `desktop:session-snapshot-stale` goes out, as the host's own snapshot
- *   invalidation sends it.
- * - The chat of task 1 (`scripted-chat.mjs`, CAN-7934): its state,
- *   transcript, live pushes and send. A send plays `chatTurn` when the
- *   configuration carries one and is refused otherwise.
- *   `chat:set-state-scopes` and `chat:set-interest` filter each session's
- *   chat pushes as the host's declarations do.
- *
- * The runner talks to it over newline-delimited JSON: lines it writes to
- * stdout start with `PEER_LINE_PREFIX`; it reads commands from stdin.
- * Configuration comes in `CANOPY_PERF_REMOTE_CONTROL_PEER` (JSON).
- */
 import { generateDeviceKeyPair } from 'canopy-transport/device-key';
 import { RelayClient } from 'canopy-transport/relay-client';
 import {
@@ -83,9 +50,7 @@ function emit(message) {
 }
 
 const identity = generateDeviceKeyPair();
-/** The controller key that paired; control sessions only from it. */
 let pairedControllerKey = null;
-/** Control sessions in their hello or serving, by RPC peer. */
 const controlPeers = new Set();
 let statusTimer = null;
 let flips = 0;
@@ -97,7 +62,6 @@ const stats = {
   controlSessions: 0,
   hellos: 0,
   snapshotsServed: 0,
-  /** Bytes of the last snapshot as JSON; the wire carries it compressed. */
   lastSnapshotJsonBytes: null,
   pushesSent: 0,
   pushesRefused: 0,
@@ -105,8 +69,6 @@ const stats = {
   sessionStates: [],
   sessionsClosed: [],
 };
-
-// ------------------------------------------------------------------ snapshot
 
 const createdAt = new Date().toISOString();
 const workspaces = Array.from({ length: PROJECTS }, (_, index) => ({
@@ -124,8 +86,6 @@ const taskStates = Array.from({ length: tasks }, (_, index) => ({
 }));
 
 function sessionSnapshot({ includeChatSummaries = false } = {}) {
-  // With a scripted turn, task 1 runs while its chat's turn runs, as the
-  // host's snapshot shows it; without one it flips like every other task.
   const running = (task) =>
     task.index === 0 && chatTurn ? chat.turnActive() : task.running;
   const worktrees = taskStates.map((task) => ({
@@ -141,8 +101,6 @@ function sessionSnapshot({ includeChatSummaries = false } = {}) {
     lastActivityAt: task.lastActivityAt,
     diffStats: { insertions: task.insertions, deletions: task.deletions },
   }));
-  // Like the desktop host, only a request that asks for chat summaries gets
-  // them; the default overview (`{}`) leaves them out.
   const chatSummaries = !includeChatSummaries
     ? []
     : taskStates.map((task) => ({
@@ -184,7 +142,6 @@ function sessionSnapshot({ includeChatSummaries = false } = {}) {
   };
 }
 
-/** Flips one task, round-robin, and tells every controller to re-read. */
 function flipStatus() {
   const task = taskStates[flips % taskStates.length];
   flips += 1;
@@ -193,7 +150,6 @@ function flipStatus() {
   sendStalePush();
 }
 
-/** Tells every controller to re-read the session snapshot. */
 function sendStalePush() {
   for (const rpc of controlPeers) {
     if (!rpc.greeted) continue;
@@ -206,21 +162,12 @@ function sendStalePush() {
   }
 }
 
-// --------------------------------------------------------------------- chat
-
-/** Task 1's chat, as the session snapshot lists it. */
 const CHAT_SCOPE = Object.freeze({
   projectId: workspaces[0].localId,
   worktreeId: 'perf-rc-task-1',
   chatId: 'perf-rc-chat-1',
 });
 
-/**
- * A raw chat event the host drops for a chat the session doesn't show
- * (`shouldDropChatEvent` in the desktop's `chat-event-interest.ts`): a text
- * or thinking delta, or a Codex `item.updated`. Every other event reaches the
- * session whatever its interest.
- */
 function isInterestDroppable(payload) {
   const data = payload?.data;
   const event = data?.event;
@@ -233,13 +180,6 @@ function isInterestDroppable(payload) {
   );
 }
 
-/**
- * Whether a session's declarations admit a push for `target`, as the host
- * filters its own: `chat:state-changed` only for declared scopes (every
- * scope before a declaration); a droppable `chat:event` only for chats the
- * session shows or showed recently (every chat before a declaration), and
- * any other `chat:event` always.
- */
 function admits(entry, channel, payload, target) {
   if (channel === SCRIPTED_CHAT_CHANNELS.stateChanged) {
     const scopes = entry.stateScopes;
@@ -266,7 +206,6 @@ function admits(entry, channel, payload, target) {
   );
 }
 
-/** Sends one chat push to every greeted session it admits; returns the count sent. */
 function pushChat(channel, payload, target) {
   let sent = 0;
   for (const entry of controlPeers) {
@@ -299,8 +238,6 @@ function syncStatusTimer() {
   }
 }
 
-// ----------------------------------------------------------------- sessions
-
 function helloResult() {
   return {
     name,
@@ -315,7 +252,6 @@ function helloResult() {
       pairingProof: true,
       hostedDelegation: true,
       pairRevoke: true,
-      // Every capability, as a desktop host of this build announces them.
       oneWindow: { capabilities: [...ONE_WINDOW_CAPABILITIES] },
     },
   };
@@ -326,7 +262,6 @@ function handlePairing(session) {
   return new RpcPeer(session, {
     onEvent: () => undefined,
     onRequest: async (method, params) => {
-      // Identity only, as a desktop host answers on a pairing session.
       if (method === REMOTE_METHODS.hello) {
         HelloParamsSchema.parse(params);
         const hello = helloResult();
@@ -377,8 +312,6 @@ function handleControl(session) {
         }
         const resume =
           (hello.transport?.resume ?? 0) >= REMOTE_TRANSPORT_RESUME_VERSION;
-        // Before the answer is sealed, as the desktop host does, so every
-        // frame from here on is held for resume.
         session.setResumeNegotiated(resume);
         entry.greeted = true;
         syncStatusTimer();
@@ -485,8 +418,6 @@ const manager = new RemoteSessionManager({
 
 relay.start();
 
-// -------------------------------------------------------------- the runner
-
 let stopping = false;
 function stop() {
   if (stopping) return;
@@ -497,7 +428,6 @@ function stop() {
   manager.dispose();
   relay.stop();
   emit({ type: 'stopped', stats: { ...stats, chat: { ...chat.stats } } });
-  // Let stdout drain before the process ends.
   setTimeout(() => process.exit(0), 50);
 }
 
@@ -526,7 +456,6 @@ process.stdin.on('data', (chunk) => {
     else if (command.type === 'stop') stop();
   }
 });
-// The runner went away: nothing will ask again.
 process.stdin.on('end', stop);
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);

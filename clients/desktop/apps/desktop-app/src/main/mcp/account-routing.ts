@@ -1,35 +1,18 @@
-import type {
-  McpServerIndexEntry,
-  McpServerDefinitionData,
-  McpServerConfigData,
-} from '@canopy/execution-engine/types/mcp-servers';
+import type { McpServerIndexEntry } from '@canopy/execution-engine/types/mcp-servers';
 import {
   deviceIndexOnce,
   readMcpServerIndexFromDaemon,
-  type McpDeviceIndex,
   type McpServerIndexRead,
   type McpServerReadOptions,
   type McpServerIndexRoutingRow,
 } from '../lib/daemon-mcp-server-route';
 import { logMainProcessWarn } from '../lib/main-process-logging';
-import { resolveAccountMcpProxyTarget } from '../canopy-cloud/mcp-connections';
-import type { McpHttpProxyServiceForResolver } from '../plugins/plugin-resolver';
 
 export type McpAccountIndexFields = Pick<
   McpServerIndexEntry,
   'scope' | 'authHandler' | 'accountConnectionId'
 >;
 
-/** An account connection already looked up; `undefined` id: none bound. */
-export interface McpAccountRouting {
-  readonly accountConnectionId: string | undefined;
-}
-
-/**
- * One server's index row (CAN-10371): `row` with its routing fields, `none`
- * when the index has no row for it, or `unknown` when the daemon couldn't
- * classify the index and has no row to show, so a binding may exist.
- */
 export type McpAccountIndexLookup =
   | { readonly kind: 'row'; readonly fields: McpAccountIndexFields }
   | { readonly kind: 'none' }
@@ -60,12 +43,6 @@ function warnOnce(message: string, serverId: string): void {
   logMainProcessWarn(message, { serverId });
 }
 
-/**
- * The routing fields of one server, from an index read in hand. A
- * `presentation` read carries every stored row's routing fields and is
- * matched as main's own file read matched before CAN-10371: the first row
- * with the id, whatever its other fields.
- */
 export function lookupMcpAccountIndexEntry(
   read: Pick<McpServerIndexRead, 'index' | 'state' | 'routing'>,
   serverId: string,
@@ -88,10 +65,6 @@ export function lookupMcpAccountIndexEntry(
     : { kind: 'none' };
 }
 
-/**
- * A lookup as routing uses it: an `unknown` row routes with no binding, as
- * before CAN-10371, and is logged (D-c: never refuse what that routed).
- */
 export function mcpAccountRoutingFields(
   lookup: McpAccountIndexLookup,
   serverId: string,
@@ -103,7 +76,6 @@ export function mcpAccountRoutingFields(
   return undefined;
 }
 
-/** {@link lookupMcpAccountIndexEntry} over a fresh daemon read. */
 export async function readMcpAccountIndexLookup(
   serverId: string,
   options?: McpServerReadOptions,
@@ -114,12 +86,6 @@ export async function readMcpAccountIndexLookup(
   );
 }
 
-/**
- * The index is the owner of scope and account binding, not the definition.
- * Read through the daemon (CAN-10371): an outage throws its refusal rather
- * than reading as "no binding". Hot paths that already hold an index use
- * {@link lookupMcpAccountIndexEntry}.
- */
 export async function readMcpAccountIndexEntry(
   serverId: string,
   options?: McpServerReadOptions,
@@ -130,14 +96,10 @@ export async function readMcpAccountIndexEntry(
   );
 }
 
-/**
- * {@link readMcpAccountIndexEntry} for a batch, such as one delegation
- * projection: the index is read once, on first use, and a refusal stays
- * refused for the batch (rule 4, CAN-10371).
- */
-export function mcpAccountIndexEntriesOnce(
-  index: McpDeviceIndex = deviceIndexOnce(),
-): (serverId: string) => Promise<McpAccountIndexFields | undefined> {
+export function mcpAccountIndexEntriesOnce(): (
+  serverId: string,
+) => Promise<McpAccountIndexFields | undefined> {
+  const index = deviceIndexOnce();
   return async (serverId) =>
     mcpAccountRoutingFields(
       lookupMcpAccountIndexEntry(await index(), serverId),
@@ -155,50 +117,4 @@ export function pluginMcpCuratedKey(
     typeof curated.key === 'string'
     ? curated.key
     : undefined;
-}
-
-/**
- * Register a temporary route for discovery/health and always dispose it. An
- * account row has no device definition, so it names its connection directly.
- */
-export async function withAccountMcpProxy<T>(
-  definition: McpServerDefinitionData,
-  config: McpServerConfigData,
-  proxy: McpHttpProxyServiceForResolver,
-  port: number,
-  run: (definition: McpServerDefinitionData) => Promise<T>,
-  /**
-   * The connection the caller already resolved, possibly none; omitted, the
-   * index is read for it.
-   */
-  routing?: McpAccountRouting,
-): Promise<T> {
-  const { upstreamUrl } = await resolveAccountMcpProxyTarget({
-    curatedKey: definition.curated?.key,
-    accountConnectionId: routing
-      ? routing.accountConnectionId
-      : (await readMcpAccountIndexEntry(definition.id))?.accountConnectionId,
-    configId: config.id,
-  });
-  await proxy.ensureStarted(port);
-  const routeId = await proxy.registerRoute({
-    sessionId: null,
-    serverId: definition.id,
-    configId: config.id,
-    displayName: definition.name,
-    upstreamUrl,
-    headers: {},
-    oauthEnabled: false,
-    authSupplier: 'canopy-cloud',
-  });
-  try {
-    return await run({
-      ...definition,
-      url: proxy.getProxyUrl(routeId),
-      headers: undefined,
-      oauth: undefined,
-    });
-  } finally {
-    proxy.unregisterRoute(routeId);
-  }
 }

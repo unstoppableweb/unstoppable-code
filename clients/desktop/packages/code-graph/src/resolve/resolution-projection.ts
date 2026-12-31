@@ -201,21 +201,11 @@ export interface ResolutionProjectionStore {
 }
 
 export interface ResolutionProjectionCounters {
-  /** Rows returned from resolver-facing edge enumeration and diff reads. */
   inspectedEdges: number;
-  /** Distinct edge IDs compared during the final all-field apply diff. */
   candidateEdges: number;
-  /** Edge rows changed by apply inside the writer transaction. */
   finalChangedEdges: number;
-  /**
-   * Logical UTF-8 bytes in canonical JSON proposal payloads submitted to the
-   * TEMP tables and candidate-ID snapshot. This is not measured SQLite page,
-   * disk, or WAL I/O; SQLite record/index overhead is excluded.
-   */
   tempIoBytes: number;
-  /** No physical temporary-storage I/O measurement is available here. */
   tempIoBytesMeasured: null;
-  /** Identifies tempIoBytes as a logical serialized payload counter. */
   tempIoKind: 'logical-payload';
 }
 
@@ -238,7 +228,6 @@ function normalizedJsonValue(value: unknown): unknown {
   return normalized;
 }
 
-/** Preserve the resolver's evidence ordering in stored and public payloads. */
 function serializedJson(value: unknown): string {
   const serialized = JSON.stringify(value);
   if (serialized === undefined) {
@@ -247,7 +236,6 @@ function serializedJson(value: unknown): string {
   return serialized;
 }
 
-/** Stable object-key ordering for comparisons; arrays retain semantic order. */
 function stableJson(value: unknown): string {
   return serializedJson(normalizedJsonValue(value));
 }
@@ -298,16 +286,6 @@ function placeholders(count: number): string {
   return new Array(count).fill('?').join(', ');
 }
 
-/**
- * A TEMP-backed logical extracted view for full resolver recomputation.
- *
- * The committed graph is never reset by this class. Its view applies the exact
- * resetResolutions predicate/evidence removal and nullDanglingEdgeTargets
- * target guard, while overlaying proposal rows from every earlier pass and
- * inferred test-link rows. Call apply inside the graph writer's existing
- * transaction after all resolver passes succeed; always call close from the
- * owning build finally block.
- */
 export class SqliteResolutionProjection implements ResolutionProjectionStore {
   private readonly counters: ResolutionProjectionCounters = {
     inspectedEdges: 0,
@@ -336,9 +314,7 @@ export class SqliteResolutionProjection implements ResolutionProjectionStore {
     } catch (error) {
       try {
         this.close();
-      } catch {
-        // Preserve the setup failure that caused construction to abort.
-      }
+      } catch {}
       throw error;
     }
   }

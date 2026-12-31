@@ -2,6 +2,7 @@ import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import type { WorkspaceType } from '@canopy/desktop-shared/types';
 import { backgroundExecutionDeniedMessage } from '@canopy/desktop-shared/node/background-execution-context';
 import type { readWorkspaceConfigDetailed } from '../lib/workspace-persistence';
+import { workspaceStorageUnavailable } from '../lib/workspace-storage-availability';
 
 export type WorkspaceOwnerManifestRead = Awaited<
   ReturnType<typeof readWorkspaceConfigDetailed>
@@ -11,19 +12,27 @@ export interface BackgroundWorkspaceTarget {
   workspaceOwner: WorkspaceContext;
   linkedPersonalCandidate: boolean;
   ownershipTransferred: boolean;
-  /** Absent for App Advisor, which has no workspace. */
   workspaceType?: WorkspaceType;
   privateMemory: boolean;
-  /** Private-memory callers fail closed when its fields failed validation. */
   memoryMalformed: boolean;
 }
 
-/** Owner provenance is identical for fresh execution reads and snapshot evidence. */
+function unknownProvenance(cause?: unknown): Error {
+  const error = new Error(
+    backgroundExecutionDeniedMessage('unknown-provenance'),
+  );
+  if (cause !== undefined)
+    Object.defineProperty(error, 'cause', { value: cause, configurable: true });
+  return error;
+}
+
 export function projectBackgroundWorkspaceTarget(
   read: WorkspaceOwnerManifestRead | undefined,
 ): BackgroundWorkspaceTarget {
+  if (read?.authority === 'unreadable')
+    throw unknownProvenance(workspaceStorageUnavailable(read.unserved));
   if (!read || read.authority !== 'ok' || read.ownerMalformed)
-    throw new Error(backgroundExecutionDeniedMessage('unknown-provenance'));
+    throw unknownProvenance();
   return {
     workspaceOwner: read.config.owner
       ? {

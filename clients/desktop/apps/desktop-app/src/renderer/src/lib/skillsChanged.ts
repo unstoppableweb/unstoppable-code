@@ -1,16 +1,7 @@
 import { useEffect } from 'react';
 
-/**
- * Dispatched after a local skill mutation. Discovery, the Installed Skills
- * list, and the publisher catalog each own a separate inventory instance and
- * refresh on it. Older dispatchers send a plain `Event` of this type.
- */
 export const SKILLS_CHANGED_EVENT = 'canopy:skills-changed';
 
-/**
- * A skills-changed notification that listeners can attach their refresh to,
- * so the sender can wait until every inventory shows the change.
- */
 class SkillsChangedEvent extends Event {
   readonly refreshes: Promise<unknown>[] = [];
 
@@ -19,7 +10,6 @@ class SkillsChangedEvent extends Event {
   }
 }
 
-/** Attaches a listener's inventory refresh to the event it is handling. */
 export function trackSkillsRefresh(
   event: Event,
   refresh: Promise<unknown>,
@@ -28,11 +18,6 @@ export function trackSkillsRefresh(
   else void refresh.catch(() => undefined);
 }
 
-/**
- * Announces a skill mutation and resolves once every listener that tracked a
- * refresh has finished it. Legacy callers settle failures; update actions can
- * opt in to rejection to distinguish a committed update from a refresh failure.
- */
 export async function notifySkillsChanged(
   options: { rejectOnFailure?: boolean } = {},
 ): Promise<void> {
@@ -45,10 +30,6 @@ export async function notifySkillsChanged(
   }
 }
 
-/**
- * Re-announces skill changes Electron main made (agent skill actions) as the
- * renderer's skills-changed event, so every inventory listener refreshes.
- */
 export function bridgeMainSkillsChanged(
   subscribe: (listener: () => void) => () => void,
 ): () => void {
@@ -57,10 +38,6 @@ export function bridgeMainSkillsChanged(
   });
 }
 
-/**
- * Runs `refresh` on every skills-changed event and tracks it, so a sender can
- * wait until this inventory shows the change.
- */
 export function useSkillsChangedRefresh(refresh: () => Promise<unknown>): void {
   useEffect(() => {
     const handleSkillsChanged = (event: Event): void => {

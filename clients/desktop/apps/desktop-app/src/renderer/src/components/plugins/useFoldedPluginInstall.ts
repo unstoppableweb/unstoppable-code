@@ -11,17 +11,9 @@ import { curatedPluginKey } from '@/lib/onboarding/curatedOnboardingPlugins';
 export interface FoldedPluginInstallState {
   status: 'idle' | 'installing' | 'installed' | 'error';
   message?: string;
-  /** Main already recorded this failure, so its banner records nothing. */
   recorded?: true;
 }
 
-/**
- * Installs the curated plugin folded into an integration card (REG-3033).
- * Every card with a folded plugin installs it the same way, whether or not
- * it has an app connection: on its own (Install skills only), once a
- * connection exists, or when the host requests it as a provider route starts.
- * Each increment of `installRequest` installs once; `0` requests nothing.
- */
 export function useFoldedPluginInstall(
   foldedPlugin: UnifiedEntryFoldedPlugin | undefined,
   installRequest: number,
@@ -85,7 +77,6 @@ export function useFoldedPluginInstall(
         }
       } catch (cause) {
         if (!canUpdateUi()) return;
-        // Main recorded it; the banner records nothing but links it to this session.
         linkRecordedError(cause, 'mcp-browse-detail-skills-error');
         setPluginInstall({
           status: 'error',

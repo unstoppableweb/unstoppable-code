@@ -10,7 +10,14 @@ import type {
   PendingSkillSuggestion,
   SkillSuggestionResolution,
 } from '@canopy/desktop-shared/lib/skill-suggestions';
-import { useCreateSkillFromSuggestion } from '@/lib/createSkillFromSuggestion';
+import {
+  CREATE_SKILL_FROM_SUGGESTION_ERROR,
+  useCreateSkillFromSuggestion,
+} from '@/lib/createSkillFromSuggestion';
+import {
+  chatFailurePlace,
+  raiseActionFailure,
+} from '@/stores/actionFailureStore';
 import {
   forgetAcknowledgedSkillSuggestionResolutions,
   reportSkillSuggestionResolution,
@@ -21,26 +28,10 @@ interface SkillSuggestionBannerHostProps {
   projectId: string;
   worktreeId: string;
   chatId: string;
-  /** Hidden while a turn streams; a hidden banner is never reported shown. */
   streaming: boolean;
-  /** Whether this composer is actually on screen (not a background mount). */
   isComposerVisible: () => boolean;
 }
 
-/**
- * Offers to turn a request the user keeps repeating into a skill (CAN-385).
- *
- * Main matches the turn, applies the throttles and owns the pending entry;
- * this host reads it for the chat and reports `shown` only once the banner is
- * really on screen, so a streaming or background composer never spends one
- * of the suggestion's shows.
- *
- * It also takes part in one-at-a-time suggestions (CAN-4343): it claims the
- * shared slot only while visible in an on-screen composer and renders only
- * while the claim is active. It stays in the composer, an explicit temporary
- * deviation from the corner placement for event-driven offers; see
- * `docs/in-app-suggestions.md`.
- */
 export function SkillSuggestionBannerHost({
   projectId,
   worktreeId,
@@ -48,7 +39,6 @@ export function SkillSuggestionBannerHost({
   streaming,
   isComposerVisible,
 }: SkillSuggestionBannerHostProps): JSX.Element | null {
-  // Suggestions come from the local runtime's skill scans.
   const { localExecution } = useScopeCapabilities({ projectId });
   const suggestionsEnabled = localExecution === true;
   const originKey = JSON.stringify([projectId, worktreeId, chatId]);
@@ -60,8 +50,6 @@ export function SkillSuggestionBannerHost({
   const resolutionIntent = useBannerResolutionIntent(pending?.id ?? null);
   const create = useCreateSkillFromSuggestion();
 
-  // Read the chat's pending suggestion, and re-read whenever main says it
-  // moved. Events without an origin (scans, modal resolutions) apply to all.
   useEffect(() => {
     if (!suggestionsEnabled) {
       setSnapshot(null);
@@ -95,8 +83,6 @@ export function SkillSuggestionBannerHost({
     load();
     const unsubscribe = window.skillSuggestions.onChanged((changed) => {
       const target = changed.origin;
-      // Global changes include membership loss. Retire the actionable
-      // snapshot immediately, even when the replacement read stalls.
       if (!target) setSnapshot(null);
       if (
         !target ||
@@ -136,17 +122,11 @@ export function SkillSuggestionBannerHost({
     suggestionsEnabled && pending !== null && !streaming && !locallySettled;
   const pendingState = pending?.state ?? null;
 
-  // A composer mounted behind another page becomes visible without any of
-  // this host's inputs changing, so the check runs after every render.
   const [composerShown, setComposerShown] = useState(false);
   useEffect(() => {
     const shown = visible && isComposerVisible();
     if (shown !== composerShown) setComposerShown(shown);
   });
-  // The chat's one-notice slot first, the shared suggestion slot second: an
-  // offer waiting behind another composer notice claims nothing and isn't
-  // reported shown. One the shared slot refuses lets go of the composer slot
-  // until the next suggestion, so it never holds that slot empty.
   const [composerSlotReleasedFor, setComposerSlotReleasedFor] = useState<
     string | null
   >(null);
@@ -172,7 +152,6 @@ export function SkillSuggestionBannerHost({
   const onScreen = visible && composerShown && slotShown && claim.allowed;
   const confirmShown = claim.confirmShown;
 
-  // `report` sends each resolution once.
   useEffect(() => {
     if (!pending || !onScreen) return;
     confirmShown();
@@ -183,7 +162,6 @@ export function SkillSuggestionBannerHost({
 
   const { suggestion } = pending;
   return (
-    // Its own claim above holds its place, so the notice doesn't register.
     <ComposerNoticeClaimed>
       <SkillSuggestionBanner
         count={suggestion.occurrenceCount}
@@ -191,7 +169,22 @@ export function SkillSuggestionBannerHost({
         chainSkills={suggestion.chainSkills}
         busy={create.pendingId !== null}
         onCreate={() => {
-          create.start(suggestion, () => report(pending, 'accepted'));
+          const start = (): Promise<void> =>
+            create.start(
+              suggestion,
+              () => report(pending, 'accepted'),
+              (error) =>
+                raiseActionFailure(
+                  chatFailurePlace({ projectId, worktreeId, chatId }),
+                  {
+                    source: 'chat-create-skill',
+                    message: CREATE_SKILL_FROM_SUGGESTION_ERROR,
+                    caught: error,
+                    retry: start,
+                  },
+                ),
+            );
+          void start();
         }}
         onDismiss={() => report(pending, 'dismissed')}
         {...(claim.gated

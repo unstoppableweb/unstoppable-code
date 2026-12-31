@@ -1,7 +1,7 @@
 import type {
   ContentBlock,
   SessionNotification,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 
 type IgnoredUpdate = Exclude<
   SessionNotification['update']['sessionUpdate'],
@@ -18,7 +18,6 @@ export interface OpenCodeUpdateDiagnostics {
   ignoredContent: Partial<Record<IgnoredContent, number>>;
 }
 
-/** Only fixed protocol kinds and saturated counts survive; never provider data. */
 export class OpenCodeUpdateAccounting {
   private readonly counts: OpenCodeUpdateDiagnostics = {
     ignoredUpdates: {},

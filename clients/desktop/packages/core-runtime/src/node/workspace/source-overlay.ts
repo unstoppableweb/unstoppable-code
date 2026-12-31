@@ -1,11 +1,3 @@
-/**
- * The source overlay: the repositories a multi-repo workspace's source
- * checkout config declares, laid over the ones its local config stores.
- * Electron main applies it when it reads a workspace's effective config, and
- * the daemon when it projects `core.workspace.list` and `core.workspace.get`.
- */
-
-/** A stored repository the overlay keeps, or takes the place of by id. */
 export interface SourceOverlayLocalRepo {
   readonly id: string;
   readonly name: string;
@@ -14,7 +6,6 @@ export interface SourceOverlayLocalRepo {
   readonly hooks?: unknown;
 }
 
-/** A repository the source checkout's config declares. */
 export interface SourceOverlayManifestRepo {
   readonly id: string;
   readonly url?: string;
@@ -53,7 +44,6 @@ function normalizeSuppressedRepoIds(value: unknown): string[] | undefined {
   return repoIds.length > 0 ? repoIds : undefined;
 }
 
-/** A stored suppression list, as Electron main's config read normalizes it. */
 export { normalizeSuppressedRepoIds };
 
 export function overlaySourceRepos<
@@ -66,7 +56,6 @@ export function overlaySourceRepos<
   },
   manifest: { readonly repos?: readonly ManifestRepo[] },
 ): SourceOverlay<LocalRepo, ManifestRepo> {
-  // Named as in Electron main, where this block was moved from unchanged.
   type WorkspaceRepoData = SourceOverlayRepo<LocalRepo>;
   type CanopyJsonRepoEntry = ManifestRepo;
 

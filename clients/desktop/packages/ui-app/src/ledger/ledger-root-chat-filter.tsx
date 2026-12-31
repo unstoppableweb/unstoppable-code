@@ -17,11 +17,9 @@ import {
 import { ChatIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
-/** A chat a person started in the task: a root of its own agents' work. */
 export interface LedgerFeedRootChat {
   readonly chatId: string;
   readonly title: string;
-  /** Working now, as the chat's tab shows. */
   readonly live: boolean;
 }
 
@@ -29,7 +27,6 @@ export const LEDGER_ROOT_CHAT_PICKER_LABEL = 'Root chat';
 export const LEDGER_ROOT_CHAT_ALL_LABEL = 'All';
 export const LEDGER_ROOT_ACTIVITY_ONLY_LABEL = 'Root activity only';
 
-/** The filter for a picked chat (null for All) and the switch. */
 export function ledgerRootChatFilter(
   chatId: string | null,
   rootOnly: boolean,
@@ -44,11 +41,6 @@ export interface LedgerRootChatFilterBarProps {
   readonly onChange: (filter: LedgerRootChatFilter | null) => void;
 }
 
-/**
- * The Feed panel's root chat picker, All by default, and its Root activity
- * only switch. A picked chat shows its line of agents' work; the switch keeps
- * only what root chats themselves added, from the picked chat or any.
- */
 export function LedgerRootChatFilterBar({
   rootChats,
   filter,

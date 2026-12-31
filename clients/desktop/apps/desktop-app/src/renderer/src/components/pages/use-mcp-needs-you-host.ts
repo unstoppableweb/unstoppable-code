@@ -24,7 +24,6 @@ import type { RecommendedConnectorsClient } from '@canopy/app-core/client';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { accountMcpConnectedHereSince } from '@/lib/accountMcpConnectedHere';
 
-/** The organization projects the host reads recommendations for. */
 function listingTargets(
   targetsKey: string,
 ): { id: string; projectId: string }[] {
@@ -42,12 +41,9 @@ function listingTargets(
   );
 }
 
-/** Projects Use here writes at once. */
 const USE_HERE_CONCURRENCY = 4;
-/** Accounts per connector the recommendation read lists, and Use here sends. */
 const RECOMMENDED_ACCOUNTS_LIMIT = 64;
 
-/** A write the signed-in account no longer owns: stop the rest. */
 function errorKind(error: unknown): unknown {
   if (typeof error !== 'object' || error === null || !('payload' in error))
     return undefined;
@@ -87,14 +83,12 @@ export function useMcpNeedsYouHost({
   loading: boolean;
   error: string | null;
   accountConnectionsAvailable: boolean | undefined;
-  /** Why account connections are off: a failed read is `'unavailable'`. */
   accountConnectionsUnavailableReason?: 'sign-in-required' | 'unavailable';
   hasConnectTarget: (serverKey: string) => boolean;
   openConnect: McpNeedsYouHost['openConnect'];
   openAccount: McpNeedsYouHost['openAccount'];
   signIn: McpNeedsYouHost['signIn'];
   addAnotherAccount: McpNeedsYouHost['addAnotherAccount'];
-  /** Whether Needs you is shown: the per-project reads run only then. */
   active?: boolean;
 }): McpNeedsYouHost {
   const projects = useProjectsStore((state) => state.projects);
@@ -109,11 +103,6 @@ export function useMcpNeedsYouHost({
     client?.capabilities.recommendedConnectors === true
       ? client.recommendedConnectors
       : undefined;
-  // What each organization project here still recommends, from the member
-  // read filtered to it: a project that switched a recommendation off or
-  // serves it another way leaves it out, which the organization-wide read
-  // can't show. Read again when the projects or the account change, when the
-  // window regains focus, and after a Use here.
   const targetsKey = useMemo(
     (): string =>
       JSON.stringify(
@@ -145,9 +134,6 @@ export function useMcpNeedsYouHost({
   } | null>(null);
   const listingBase = `${targetsKey}|${accountsKey}`;
   const listingKey = `${listingBase}|${String(listingRefresh)}`;
-  // One batch of reads at a time, until its reads settle: a refresh asked
-  // for while one runs (or a change of tab, projects or account) waits for
-  // it, and several such asks make one more batch.
   const listingBatch = useRef<{ queued: boolean } | null>(null);
   const refreshListings = useCallback((): void => {
     const batch = listingBatch.current;
@@ -165,8 +151,6 @@ export function useMcpNeedsYouHost({
     if (port === undefined || queue.length === 0) return;
     const pending = listingBatch.current;
     if (pending !== null) {
-      // Its reads still run; its results, if any, are for before this
-      // change and are dropped. Read again once they settle.
       pending.queued = true;
       return;
     }
@@ -185,10 +169,6 @@ export function useMcpNeedsYouHost({
       ) {
         try {
           const read = await port.list({ projectId: target.projectId });
-          // The scopes each recommendation still reaches the project
-          // through. A project's read sets an inherited organization scope
-          // aside after a Not now for the project, so this is what Use here
-          // checks before it writes; Not now and Undo read it again.
           byProject.set(
             target.id,
             new Map(
@@ -203,7 +183,6 @@ export function useMcpNeedsYouHost({
             ),
           );
         } catch (error) {
-          // Unknown for this project: it keeps counting, as before a read.
           reportClientAppError(error);
         }
       }
@@ -223,13 +202,8 @@ export function useMcpNeedsYouHost({
       current = false;
     };
   }, [active, port, targetsKey, listingBase, listingKey]);
-  // A refresh keeps the last reads of the same projects and account until
-  // its own land, so the rows don't flicker while it runs.
   const recommendedHere =
     listings?.base === listingBase ? listings.byProject : undefined;
-  // Until the first batch for these projects and account lands, whether a
-  // project still needs a connector isn't known: a row decided without it
-  // would show, then vanish when the reads arrive (CAN-10195).
   const listingsPending =
     active &&
     port !== undefined &&
@@ -238,11 +212,7 @@ export function useMcpNeedsYouHost({
   const host = useMemo((): McpNeedsYouHost => {
     const catalogReady = !curatedLoading && curatedError === null;
     const rows = flattenMcpServerRows(servers);
-    // Curated accounts sign in through their catalog entry: Sign in waits
-    // until a loaded catalog still lists the connector.
     const curatedAccounts = new Set<string>();
-    // A failed inventory read is unknown, which keeps recommendations the
-    // member has an account for; while it loads there is nothing to show.
     const listed: readonly McpNeedsYouAccount[] | null =
       loading || error !== null || accountConnectionsAvailable !== true
         ? null
@@ -274,31 +244,21 @@ export function useMcpNeedsYouHost({
                       ? 'disabled'
                       : connection.status === 'REAUTH_REQUIRED'
                         ? 'expired'
-                        : // A refresh error the resolver recovers from leaves
-                          // the account connected, as on web.
-                          connection.status === 'CONNECTED'
+                        : connection.status === 'CONNECTED'
                           ? 'connected'
                           : 'unusable',
-                // Still signing in only while its authorization is pending: one
-                // refused, denied or disconnected has ended, and a Connect waiting
-                // on it stops rather than wait for a later sign-in.
                 signingIn:
                   connection.status === 'PENDING' &&
                   isAccountMcpAuthorizationPending(connection),
               },
             ];
           });
-    // The inventory failed, or the hosted account read did: unknown. Signed
-    // out has no accounts to show.
     const accounts =
       (error !== null && accountConnectionsAvailable === true) ||
       (accountConnectionsAvailable === false &&
         accountConnectionsUnavailableReason === 'unavailable')
         ? 'unknown'
         : listed;
-    // Whether project selections can be answered at all: a failed project
-    // read is unknown, so the row stays; while the inventory first loads,
-    // Use here simply isn't offered yet.
     const selectionKnown = (): true | 'unknown' | null =>
       listed === null
         ? accounts === 'unknown'
@@ -309,8 +269,6 @@ export function useMcpNeedsYouHost({
           : inventoryStatus === 'ready' && !listingsPending
             ? true
             : null;
-    // This computer's projects bound to the organization (and its project),
-    // both IDs matched; temporary workspaces are no one's defaults.
     const organizationProjects = (
       organizationId: string | undefined,
       projectId?: string,
@@ -331,11 +289,6 @@ export function useMcpNeedsYouHost({
     ): ProjectSelection => {
       if (failedWorkspaceIds.has(project.id)) return 'unknown';
       const refs = project.defaultPluginSelections?.mcpServerRefs ?? [];
-      // A project that shares the organization's connection of the server is
-      // served: the recommendation doesn't ask anything of it. A stored
-      // organization ref proves that only while the project's own read
-      // leaves the recommendation out; once the organization stops sharing
-      // it there, the read lists it again and the ref no longer counts.
       const stillRecommended =
         (recommendedHere?.get(project.id)?.get(serverKey)?.size ?? 0) > 0;
       if (
@@ -349,16 +302,10 @@ export function useMcpNeedsYouHost({
       const personal = refs.filter(
         (ref): boolean => ref.owner === undefined && ref.serverId === serverKey,
       );
-      // With none of this server's accounts chosen, an unresolved legacy
-      // account ref may be this server: the write guard leaves the project
-      // alone, so the row opens it rather than Use here. The guard checks
-      // a chosen account first, and so does this.
       if (personal.length === 0)
         return hasLegacyAccountMcpRefs({ mcpServerRefs: refs })
           ? 'unknown'
           : false;
-      // One of their accounts is selected; Use here would leave it. If it no
-      // longer works, the row opens it instead (unknown), never Use here.
       return personal.some((ref): boolean => {
         const selected = resolveAccountMcpRef(listed ?? [], ref);
         return (
@@ -391,10 +338,6 @@ export function useMcpNeedsYouHost({
       ): ProjectSelection => {
         const known = selectionKnown();
         if (known !== true) return known;
-        // Projects whose own read doesn't reach the recommendation through
-        // this organization scope (switched off, served another way or
-        // recommended only for the project) don't count: the row asks only
-        // about projects Use here would write for it.
         const scopeKey = recommendedScopeKey({
           kind: 'organization',
           organizationId,
@@ -420,23 +363,13 @@ export function useMcpNeedsYouHost({
       ...(port?.useHere === undefined
         ? {}
         : {
-            // Connect finishes the setup only after this window's own sign-in
-            // connected the account (CAN-8460 phase 04d).
             signedInHere: (account, since): boolean =>
               accountMcpConnectedHereSince(account.connectionId, since),
-            // Signed out: account connections are unavailable for a reason
-            // other than a failed read.
             signedOut:
               accountConnectionsAvailable === false &&
               accountConnectionsUnavailableReason !== 'unavailable',
-            // Connect's finish waits for a successful project read: after a
-            // failed one, which projects qualify is unknown, and the row
-            // offers Use here once the account connects.
             useHereReady: inventoryStatus === 'ready',
             useHere: async ({ serverKey, account, scopes, isCurrent }) => {
-              // Their other accounts of the connector give way there (CAN-6229).
-              // Within the request's limit: the add only happens where none of
-              // their accounts is chosen, so there is rarely anything to drop.
               const replaceConfigIds = (listed ?? [])
                 .flatMap((other) =>
                   other.serverKey === serverKey &&
@@ -445,16 +378,10 @@ export function useMcpNeedsYouHost({
                     : [],
                 )
                 .slice(0, RECOMMENDED_ACCOUNTS_LIMIT);
-              // Each project once, both IDs verified: a project scope names
-              // exactly one, an organization scope every one of it here. Each
-              // keeps the scopes that named it, so its fresh read must still
-              // list one of exactly those.
               const destinations = new Map<
                 string,
                 { project: OrganizationProject; scopeKeys: Set<string> }
               >();
-              // Projects whose workspace couldn't be read are left alone,
-              // and counted as not turned on.
               const unreadable = new Set<string>();
               for (const scope of scopes) {
                 const matches =
@@ -478,8 +405,6 @@ export function useMcpNeedsYouHost({
                   destinations.set(project.id, entry);
                 }
               }
-              // Nothing here to turn it on in: no project of the scope on this
-              // computer yet. Said as such, not as a withdrawn recommendation.
               if (destinations.size === 0 && unreadable.size === 0)
                 return {
                   added: 0,
@@ -514,13 +439,7 @@ export function useMcpNeedsYouHost({
                   const { project, scopeKeys } = next;
                   const { organizationId, projectId } = project.owner;
                   try {
-                    // The member read for this project, as the signed-in
-                    // account sees it now: it must still list one of the
-                    // exact scopes that named the project, not set aside,
-                    // and still list this account as theirs.
                     const read = await port.list({ projectId });
-                    // Another worker may have stopped the run meanwhile;
-                    // checked with no await before the write below.
                     if (stopped) continue;
                     const item = read.items.find(
                       (candidate) => candidate.serverKey === serverKey,
@@ -532,21 +451,13 @@ export function useMcpNeedsYouHost({
                     const fresh = item.accounts.find(
                       (theirs) => theirs.connectionId === account.connectionId,
                     );
-                    // The read lists at most this many accounts per
-                    // connector: past it, an account it leaves out may still
-                    // be theirs and connected, as the inventory says.
                     const listedAll =
                       item.accounts.length < RECOMMENDED_ACCOUNTS_LIMIT;
                     if (fresh === undefined && listedAll) {
-                      // The account is gone from the member's read: removed,
-                      // so they connect it again. A sign-in to another
-                      // account is refused by main as an account change.
                       accountRemoved = true;
                       stopped = true;
                       continue;
                     }
-                    // Past the read's limit, the inventory is the only word on
-                    // the account: it must still say connected.
                     const state =
                       fresh?.state ??
                       listed?.find(
@@ -554,20 +465,14 @@ export function useMcpNeedsYouHost({
                           theirs.connectionId === account.connectionId,
                       )?.state;
                     if (state !== 'connected') {
-                      // Turned off or signed out since the row was read: the
-                      // member fixes the account first.
                       accountNeedsAttention = true;
                       stopped = true;
                       continue;
                     }
-                    // The rows came from the read that started this run: if
-                    // the account behind the recommendations changed since,
-                    // stop rather than write for the new one.
                     if (port.accountSession?.() !== runSession) {
                       stopped = true;
                       continue;
                     }
-                    // A newer action superseded this run: write no more.
                     if (isCurrent !== undefined && !isCurrent()) {
                       stopped = true;
                       continue;
@@ -603,12 +508,8 @@ export function useMcpNeedsYouHost({
                       signedOut = true;
                       stopped = true;
                     } else if (kind === 'failed_precondition') {
-                      // The account changed: main refused the key, or the
-                      // client saw the identity change. A `cancelled` read
-                      // (a timeout) counts as a failed project instead.
                       stopped = true;
                     } else {
-                      // The row reports the count; the cause goes to reports.
                       reportClientAppError(error);
                       failed += 1;
                     }
@@ -621,7 +522,6 @@ export function useMcpNeedsYouHost({
                   writeNext,
                 ),
               );
-              // What each project recommends may have changed: read again.
               refreshListings();
               await useProjectsStore.getState().loadProjects({ silent: true });
               return {

@@ -4,25 +4,29 @@ import type {
   BotWorkPersonStatus,
 } from '@canopy/protocol/canopy-core';
 
-/** `window.api.botWork`: this computer's own app windows only. */
 export interface BotWorkApi {
   list(request: { readonly botId: string }): Promise<BotWorkListResponse>;
   apply(request: {
     readonly botId: string;
     readonly change: BotWorkPersonChange;
   }): Promise<BotWorkApplyResponse>;
-  /**
-   * Shows the Bot's Work panel in the main window, on one item when given:
-   * Open on a chat's tracking line and the check-in card, from whichever
-   * window shows the chat. The header's own open only records the event.
-   */
-  openPanel(request: BotWorkPanelOpenRequest): Promise<void>;
-  /** The main window: a request main checked, to show the panel. */
+  openPanel(
+    request: BotWorkPanelOpenRequest & { readonly inPlace: boolean },
+  ): Promise<void>;
   onPanelOpen(callback: (request: BotWorkPanelOpenRequest) => void): () => void;
 }
 
-/** Where the person opened the Work panel from. */
-export type BotWorkPanelEntryPoint = 'header' | 'chat_line' | 'check_in_card';
+export const BOT_WORK_PANEL_ENTRY_POINTS = [
+  'primary_tab',
+  'bot_menu',
+  'activity',
+  'chat_line',
+  'check_in_card',
+  'agent_action',
+] as const;
+
+export type BotWorkPanelEntryPoint =
+  (typeof BOT_WORK_PANEL_ENTRY_POINTS)[number];
 
 export interface BotWorkPanelOpenRequest {
   readonly botId: string;
@@ -30,7 +34,6 @@ export interface BotWorkPanelOpenRequest {
   readonly entryPoint: BotWorkPanelEntryPoint;
 }
 
-/** A Bot's Work panel read over `bots:work:list`. */
 export type BotWorkListResponse =
   | {
       readonly kind: 'ok';
@@ -44,7 +47,6 @@ export type BotWorkListResponse =
     }
   | { readonly kind: 'unavailable' };
 
-/** The person's change from the Work panel, over `bots:work:apply`. */
 export type BotWorkPersonChange =
   | {
       readonly kind: 'set_status';
@@ -69,5 +71,4 @@ export type BotWorkApplyResponse =
         | 'invalid_change';
     }
   | { readonly kind: 'unavailable' }
-  /** The write may have landed; the panel reads the record again. */
   | { readonly kind: 'outcome_unknown' };

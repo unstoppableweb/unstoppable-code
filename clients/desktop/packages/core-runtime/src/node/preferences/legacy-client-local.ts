@@ -9,14 +9,6 @@ import type {
   PreferencesServedRead,
 } from './repository';
 
-/**
- * The client-local values `served` keeps a frozen copy of, by that read's own
- * outcome, as Electron main's seed source reads them. `pending` serves this
- * session only: a latched recovery, or a restore served before it may be
- * written (CAN-8592), proves nothing. Nothing is probed again, so
- * `core.config.document.get` never pairs a document with another read's
- * verdict.
- */
 export function legacyClientLocalOf<T extends object>(
   served: PreferencesServedRead<T>,
 ): ConfigLegacyClientLocalGetResult {
@@ -32,7 +24,6 @@ export function legacyClientLocalOf<T extends object>(
   );
 }
 
-/** `core.config.legacyClientLocal.get` (CAN-7956): `legacyClientLocalOf` on a read of its own. */
 export async function readLegacyClientLocal<T extends object>(
   repository: Pick<PreferencesRepository<T>, 'readServed'>,
 ): Promise<ConfigLegacyClientLocalGetResult> {

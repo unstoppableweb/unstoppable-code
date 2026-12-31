@@ -39,8 +39,6 @@ function under(file: string, root: string, os: NativeOS): boolean {
 }
 async function canonical(file: string, os: NativeOS): Promise<string> {
   const host = os === 'win32' ? path.win32 : path.posix;
-  // Node can reject the extended spelling of an existing drive root as UNKNOWN.
-  // Only this exact form is equivalent without changing Win32 filename semantics.
   const target =
     os === 'win32' && /^\\\\\?\\[A-Za-z]:\\$/.test(file) ? file.slice(4) : file;
   try {
@@ -63,7 +61,6 @@ async function canonical(file: string, os: NativeOS): Promise<string> {
   }
 }
 
-/** Additional conservative hints only. Missing registries never establish absence. */
 export async function readInternalRootManagedPids(
   roots: readonly string[],
 ): Promise<ReadonlySet<number>> {
@@ -124,8 +121,6 @@ export async function readInternalRootManagedPids(
       )
         throw new Error('Invalid managed process registry');
       const key = name.startsWith('claude') ? 'processes' : 'pids';
-      // Version 2 (CAN-9909, core-daemon its writer) holds one slice per
-      // owner; every owner's PIDs are hints.
       const slices: readonly unknown[] =
         value.version === 1
           ? [value]
@@ -187,7 +182,6 @@ export async function readInternalRootManagedPids(
   return pids;
 }
 
-/** Policy over complete host evidence, not a substitute process enumerator. */
 export async function assertInternalRootNativeCold(options: {
   readonly os: NativeOS;
   readonly rows: readonly NativeColdProcess[];
@@ -206,7 +200,6 @@ export async function assertInternalRootNativeCold(options: {
   )
     throw new Error('Incomplete trusted cold evidence');
   const host = os === 'win32' ? path.win32 : path.posix;
-  // Image and live-PID policy must win over unrelated path inspection failures.
   for (const row of rows) {
     if (row.scope === 'linux-root-principal' && os !== 'linux')
       throw new Error('Unexpected Linux process scope');
@@ -228,7 +221,7 @@ export async function assertInternalRootNativeCold(options: {
         'writer-active',
         `Managed process hint ${row.pid} is live or reused; stop it before retrying.`,
       );
-    if (!row.executable) continue; // Exited rows and root-principal residuals have no image.
+    if (!row.executable) continue;
     const image = normalize(row.executable, os);
     const name = host
       .basename(image)
@@ -331,8 +324,6 @@ export async function assertInternalRootNativeCold(options: {
         )
       )
         throw unavailable(error);
-      // Native names are post-reparse. Unknown short-name suffixes are safe only
-      // beneath an accessible canonical ancestor disjoint from every root.
       let ancestor = host.dirname(file);
       const suffix = [host.basename(file)];
       for (let depth = 0; depth < 256; ++depth) {
@@ -340,14 +331,12 @@ export async function assertInternalRootNativeCold(options: {
         try {
           resolved = await realpath(ancestor);
         } catch (failure) {
-          if (
-            !(
-              typeof failure === 'object' &&
-              failure !== null &&
-              'code' in failure &&
-              ['EPERM', 'EACCES', 'ENOENT'].includes(String(failure.code))
-            )
-          )
+          if (!(
+            typeof failure === 'object' &&
+            failure !== null &&
+            'code' in failure &&
+            ['EPERM', 'EACCES', 'ENOENT'].includes(String(failure.code))
+          ))
             throw unavailable(failure);
         }
         if (resolved !== undefined) {
@@ -463,9 +452,6 @@ export async function assertInternalRootNativeCold(options: {
         'writer-active',
         `Process ${row.pid} maps an affected tree.`,
       );
-    // Self's open coordination files are exempt; its cwd and script are not.
-    // windowsUnlinkedFiles and NTFS windowsDeletedMappings are nameless, not paths.
-    // Their holding process still passed the mandatory image/live-PID policy above.
     const files =
       (os === 'linux' && row.linuxExecutableRoot) ||
       (row.scope === 'post-t' && !/^(?:[A-Za-z]:\\|\\\\)/.test(row.executable))
@@ -489,7 +475,6 @@ export async function assertInternalRootNativeCold(options: {
   }
 }
 
-/** Probe the platform address even when daemon discovery/descriptor files are missing. */
 export async function assertInternalRootNativeDaemonStopped(
   root: string,
   os: NativeOS,
@@ -527,7 +512,6 @@ function requireWindowsLocalDrivePath(value: string): string {
   return value;
 }
 
-/** Trusted deployment selection only; no PATH search or fallback to another helper. */
 export function internalRootColdHost(
   os: NativeOS,
   location:

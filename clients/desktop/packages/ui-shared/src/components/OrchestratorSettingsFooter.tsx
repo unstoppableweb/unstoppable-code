@@ -11,7 +11,6 @@ export function OrchestratorSettingsFooter({
   testId,
 }: {
   disabled: boolean;
-  /** The save is running: the spinner sits inside the button at its width. */
   busy?: boolean;
   error?: ReactNode;
   label: string;
@@ -19,12 +18,7 @@ export function OrchestratorSettingsFooter({
   testId: string;
 }): JSX.Element {
   return (
-    <Surface
-      variant="section"
-      boundary="top"
-      padding="dialog-footer"
-      gap="item"
-    >
+    <Surface variant="section" padding="dialog-footer" gap="item">
       {error}
       <div className="flex items-center justify-end">
         <Button

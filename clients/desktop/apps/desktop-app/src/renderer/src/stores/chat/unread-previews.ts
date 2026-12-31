@@ -1,5 +1,3 @@
-// Module-level registries for unread-chat agent response previews and
-// App Advisor mirror provider-type hints.
 import { markdownToPlainText } from '@canopy/ui-shared/lib/markdown-plain-text';
 import { registerPairedTeardown } from '@/lib/paired-teardown';
 import { isRecord } from './utils';
@@ -16,7 +14,6 @@ let stalePreviewCount = 0;
 
 const appAdvisorMirrorProviderTypes = new Map<string, AgentProviderType>();
 
-/** One line of plain text: agent replies are Markdown, previews are not. */
 export function normalizeUnreadChatPreview(text: string): string | undefined {
   const normalized = markdownToPlainText(text);
   if (!normalized) return undefined;
@@ -41,7 +38,6 @@ export function getUnreadChatAgentResponsePreview(
     const preview = key ? unreadChatAgentResponsePreviews.get(key) : undefined;
     if (preview) return preview;
   } else if (tab.id && keys) {
-    // Sidebar callers have no scope; ambiguous ids must never select a preview.
     for (const staleKey of Array.from(keys)) {
       if (!scope || staleKey === key) clearStalePreview(tab.id, staleKey);
     }
@@ -61,12 +57,6 @@ export function getUnreadChatAgentResponsePreview(
   return undefined;
 }
 
-/**
- * Public wrapper around {@link getUnreadChatAgentResponsePreview} so sidebar
- * surfaces (e.g. the worktree row's unread / awaiting-approval tooltips) can
- * derive the same normalized last-agent-response preview shown in unread-chat
- * toasts without duplicating the message-walking logic.
- */
 export function getChatTabAgentResponsePreview(
   tab: Pick<ChatTab, 'messages'> &
     Partial<Pick<ChatTab, 'id' | 'transcriptStale'>>,
@@ -259,8 +249,6 @@ function clearStalePreview(chatId: string, key: string): void {
   if (keys?.size === 0) stalePreviewKeysByChatId.delete(chatId);
 }
 
-// A paired computer's reply previews quote its chats: they go with its
-// access (CAN-8042).
 registerPairedTeardown('unread reply previews', (drops) => {
   for (const [chatId, keys] of stalePreviewKeysByChatId)
     for (const key of keys) if (drops(key)) clearStalePreview(chatId, key);

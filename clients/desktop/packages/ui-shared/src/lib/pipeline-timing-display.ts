@@ -8,11 +8,6 @@ const TIMESTAMP_FORMAT_OPTIONS: Intl.DateTimeFormatOptions = {
   second: '2-digit',
 };
 
-/**
- * One formatter for every timestamp. `toLocaleString` builds a new one per
- * call, which is the slow part: a list of runs formats one per row on every
- * render.
- */
 let cachedTimestampFormatter: Intl.DateTimeFormat | null = null;
 function timestampFormatter(): Intl.DateTimeFormat {
   cachedTimestampFormatter ??= new Intl.DateTimeFormat(
@@ -22,7 +17,6 @@ function timestampFormatter(): Intl.DateTimeFormat {
   return cachedTimestampFormatter;
 }
 
-/** Parses an ISO timestamp to epoch ms, or null when absent/invalid. */
 export function parseIsoToEpoch(iso: string | undefined): number | null {
   if (!iso) {
     return null;
@@ -32,7 +26,6 @@ export function parseIsoToEpoch(iso: string | undefined): number | null {
   return Number.isNaN(timestamp) ? null : timestamp;
 }
 
-/** Locale-formatted timing timestamp used across pipeline surfaces. */
 export function formatTimingTimestamp(iso: string | undefined): string {
   const timestamp = parseIsoToEpoch(iso);
   if (timestamp === null) {
@@ -45,27 +38,12 @@ export function formatTimingTimestamp(iso: string | undefined): string {
 export interface PipelineElapsedOptions {
   startedAt?: string;
   completedAt?: string;
-  /**
-   * ISO instant the *execution* entered its current whole-run pause, set only
-   * while it is still paused. A single paused step inside an otherwise running
-   * execution does not stop the run clock.
-   */
   pausedAt?: string;
-  /** Milliseconds already banked by earlier, closed whole-run pauses. */
   pausedMs?: number;
   nowMs: number;
   fallbackToNow?: boolean;
 }
 
-/**
- * Elapsed run time, excluding whole-run pauses.
- *
- * The clock ends at `completedAt` for a finished entity, at `pausedAt` while a
- * run is paused, and at `nowMs` otherwise; `pausedMs` removes pause windows
- * that already closed. When a terminal timestamp was written without closing
- * the open pause (cancelling a paused run), the earlier of the two wins so the
- * pause is never counted as work.
- */
 export function getElapsedMs({
   startedAt,
   completedAt,
@@ -94,7 +72,6 @@ export function getElapsedMs({
   return Math.max(0, endMs - startedAtMs - Math.max(0, pausedMs));
 }
 
-/** Human-readable elapsed label, floored rather than rounded. */
 export function formatElapsed(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms) || ms < 0) {
     return TIMING_NOT_AVAILABLE;

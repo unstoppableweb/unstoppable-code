@@ -24,7 +24,6 @@ import { generateChatSummary } from '@canopy/core-runtime/node/agent/session';
 
 export const PENDING_TITLE_MAX_ATTEMPTS = 3;
 export const PENDING_TITLE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-/** The first sweep waits for launch to settle, as Ledger sync does. */
 export const PENDING_TITLE_STARTUP_DELAY_MS = 15 * 1000;
 export const PENDING_TITLE_SWEEP_INTERVAL_MS = 60 * 1000;
 export const PENDING_TITLE_GENERATION_TIMEOUT_MS = 30 * 1000;
@@ -32,13 +31,6 @@ export const PENDING_TITLE_GENERATION_TIMEOUT_MS = 30 * 1000;
 export interface PendingTitleEntryContext {
   readonly container: LedgerContainer;
   readonly entry: Pick<LedgerEntry, 'entryId' | 'content'>;
-  readonly titlePending: boolean;
-}
-
-export interface PendingTitleResolvedEntry {
-  readonly entryId: string;
-  readonly revision: number;
-  readonly scope: { readonly container: LedgerContainer };
 }
 
 export interface PendingTitleOrchestratorHost {
@@ -54,10 +46,7 @@ export interface PendingTitleOrchestratorHost {
   resolvePendingTitle(input: {
     readonly entryId: string;
     readonly title: string | null;
-  }): Promise<{
-    readonly resolved: boolean;
-    readonly entry: PendingTitleResolvedEntry | null;
-  }>;
+  }): Promise<unknown>;
 }
 
 export interface PendingTitleGenerationInput {
@@ -73,7 +62,6 @@ export interface PendingTitleSummaryInvocation {
   readonly model?: string;
   readonly thinkingLevel?: ThinkingLevel;
   readonly modelConfig?: AgentModelConfig;
-  /** Explicit null pins a missing owner instead of resolving live selection. */
   readonly workOwner: WorkOwner | null;
 }
 
@@ -85,10 +73,6 @@ export interface PendingTitleSummarySettings {
 
 export interface PendingTitleSummaryGeneratorHost {
   readSettings(): Promise<PendingTitleSummarySettings>;
-  /**
-   * The task a container's title helper runs in; null for a global
-   * (workflow) Ledger, which has no worktree to run it in.
-   */
   resolveScope(container: LedgerContainer): {
     readonly projectId: string;
     readonly worktreeId: string;
@@ -111,11 +95,6 @@ export type PendingTitleSummaryGenerator = (
   input: PendingTitleGenerationInput,
 ) => Promise<string | null>;
 
-/**
- * Thrown by the title generator when the helper was not started because its
- * provider is signed out with no billing source (CAN-7062). The orchestrator
- * leaves the title pending instead of resolving it.
- */
 export class PendingTitleGenerationSkippedError extends Error {
   constructor() {
     super('The title helper was skipped.');
@@ -123,13 +102,11 @@ export class PendingTitleGenerationSkippedError extends Error {
   }
 }
 
-/** Builds the injectable adapter used by both production and unit tests. */
 export function createPendingTitleSummaryGenerator(
   host: PendingTitleSummaryGeneratorHost,
 ): PendingTitleSummaryGenerator {
   return async (input: PendingTitleGenerationInput): Promise<string | null> => {
     const scope = host.resolveScope(input.container);
-    // A global entry keeps its provisional title: no task to generate in.
     if (scope === null) return null;
     const settings = await host.readSettings();
     let workOwner: WorkOwner | undefined;
@@ -138,9 +115,7 @@ export function createPendingTitleSummaryGenerator(
         projectId: scope.projectId,
         worktreeId: scope.worktreeId,
       });
-    } catch {
-      // Fail closed to no organization when the captured owner is unavailable.
-    }
+    } catch {}
     const result = await host.generateChatSummary(input.entry.content, {
       projectId: scope.projectId,
       cwd: scope.cwd,
@@ -163,7 +138,6 @@ export function createPendingTitleSummaryGenerator(
   };
 }
 
-/** A title helper's answer, or that the deadline came first. */
 type GenerationOutcome =
   | { readonly timedOut: false; readonly title: string | null }
   | { readonly timedOut: true };
@@ -175,36 +149,13 @@ export interface PendingTitleOrchestratorOptions {
     task: () => Promise<void>,
     priority: BackgroundHelperPriority,
   ) => Promise<unknown> | void;
-  readonly notifyResolved: (change: {
-    readonly container: LedgerContainer;
-    readonly ledgerId: string;
-    readonly entryId: string;
-    readonly revision: number;
-    readonly titleResolved: true;
-  }) => void;
-  /**
-   * Whether a marker's helper is known, from caches alone, to be refused
-   * because its provider is signed out with no billing source (CAN-7062).
-   * A skipped marker records no attempt and stays pending for a later sweep.
-   * `readEntry` reads the marker's entry through the orchestrator's storage
-   * tracking, for a check that needs the entry's workspace.
-   */
   readonly isGenerationSkipped?: (
     readEntry: () => Promise<PendingTitleEntryContext | null>,
   ) => Promise<boolean>;
-  readonly now?: () => number;
-  readonly startupDelayMs?: number;
-  readonly sweepIntervalMs?: number;
-  readonly generationTimeoutMs?: number;
 }
 
-/** Durable, retry-bounded title generation over the local storage host. */
 export class PendingTitleOrchestrator {
   private readonly options: PendingTitleOrchestratorOptions;
-  private readonly now: () => number;
-  private readonly startupDelayMs: number;
-  private readonly sweepIntervalMs: number;
-  private readonly generationTimeoutMs: number;
   private readonly scheduled = new Set<string>();
   private readonly activeStorage = new Set<Promise<unknown>>();
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -213,25 +164,13 @@ export class PendingTitleOrchestrator {
 
   constructor(options: PendingTitleOrchestratorOptions) {
     this.options = options;
-    this.now = options.now ?? Date.now;
-    this.startupDelayMs =
-      options.startupDelayMs ?? PENDING_TITLE_STARTUP_DELAY_MS;
-    this.sweepIntervalMs =
-      options.sweepIntervalMs ?? PENDING_TITLE_SWEEP_INTERVAL_MS;
-    this.generationTimeoutMs =
-      options.generationTimeoutMs ?? PENDING_TITLE_GENERATION_TIMEOUT_MS;
   }
 
-  /**
-   * Schedules the sweeps. None runs at launch: the first waits for the
-   * startup delay, then one runs every interval.
-   */
   start(): void {
     if (this.stopped || this.timer !== undefined) return;
-    this.scheduleSweep(this.startupDelayMs);
+    this.scheduleSweep(PENDING_TITLE_STARTUP_DELAY_MS);
   }
 
-  /** Schedules a marker after its add transaction committed. */
   enqueue(record: LedgerPendingTitleRecord): void {
     if (this.stopped || this.scheduled.has(record.entryId)) return;
     const cleanupOnly = this.needsCleanup(record);
@@ -241,7 +180,6 @@ export class PendingTitleOrchestrator {
       try {
         await this.process(record);
       } catch {
-        // The marker remains durable and the next sweep will retry it.
       } finally {
         this.scheduled.delete(record.entryId);
       }
@@ -259,10 +197,6 @@ export class PendingTitleOrchestrator {
     }
   }
 
-  /**
-   * Scans the durable markers while the Ledger is on. With it off, sync is
-   * off too, so a held scope waits for it without a probe or a store read.
-   */
   async sweep(): Promise<void> {
     if (this.stopped) return;
     if (this.sweepInProgress !== undefined) return this.sweepInProgress;
@@ -275,7 +209,6 @@ export class PendingTitleOrchestrator {
     }
   }
 
-  /** Stops enqueues and waits only for in-flight storage operations, not providers. */
   async shutdown(): Promise<void> {
     this.stopped = true;
     if (this.timer !== undefined) clearTimeout(this.timer);
@@ -291,7 +224,7 @@ export class PendingTitleOrchestrator {
         .catch((): void => undefined)
         .finally((): void => {
           if (!this.stopped && this.timer === sweepTimer) {
-            this.scheduleSweep(this.sweepIntervalMs);
+            this.scheduleSweep(PENDING_TITLE_SWEEP_INTERVAL_MS);
           }
         });
     }, delayMs);
@@ -321,9 +254,7 @@ export class PendingTitleOrchestrator {
       if (this.needsCleanup(record)) {
         try {
           await this.resolve(record, null);
-        } catch {
-          // A future sweep will retry direct stale/exhaustion cleanup.
-        }
+        } catch {}
       } else {
         this.enqueue(record);
       }
@@ -337,10 +268,6 @@ export class PendingTitleOrchestrator {
       return;
     }
     if (!this.isEnabled()) return;
-    // Checked before the attempt is recorded, so a skip the cached auth state
-    // predicts uses none of the marker's bounded attempts. On a cold auth
-    // cache the check can't predict it: the attempt is recorded and the
-    // generation is then skipped, which costs that one attempt.
     if (await this.isGenerationSkipped(record)) return;
 
     const attempted = await this.withStorage(() =>
@@ -356,7 +283,7 @@ export class PendingTitleOrchestrator {
       this.options.host.readEntry(attempted),
     );
     if (this.stopped) return;
-    if (context === null || !context.titlePending) {
+    if (context === null) {
       await this.resolve(record, null);
       return;
     }
@@ -373,7 +300,6 @@ export class PendingTitleOrchestrator {
       timedOut = outcome.timedOut;
       title = outcome.timedOut ? null : outcome.title;
     } catch (error) {
-      // A skipped helper never started (CAN-7062): the title stays pending.
       if (
         !(error instanceof PendingTitleGenerationSkippedError) &&
         attempted.attempts >= PENDING_TITLE_MAX_ATTEMPTS
@@ -389,9 +315,6 @@ export class PendingTitleOrchestrator {
         await this.resolve(record, null);
       }
     }
-    // The helper can't be cancelled, so a timed-out task keeps its queue slot
-    // until the provider settles; later helpers never run beside it. Its
-    // marker was released above, so the scope's sync does not wait.
     if (timedOut) await generation.catch((): null => null);
   }
 
@@ -402,15 +325,16 @@ export class PendingTitleOrchestrator {
     const deadline = new Promise<GenerationOutcome>((resolve) => {
       timer = setTimeout(
         () => resolve({ timedOut: true }),
-        this.generationTimeoutMs,
+        PENDING_TITLE_GENERATION_TIMEOUT_MS,
       );
       timer.unref?.();
     });
     try {
       return await Promise.race([
-        generation.then(
-          (title): GenerationOutcome => ({ timedOut: false, title }),
-        ),
+        generation.then((title): GenerationOutcome => ({
+          timedOut: false,
+          title,
+        })),
         deadline,
       ]);
     } finally {
@@ -419,26 +343,14 @@ export class PendingTitleOrchestrator {
   }
 
   private async resolve(
-    record: Pick<LedgerPendingTitleRecord, 'entryId' | 'ledgerId'>,
+    record: Pick<LedgerPendingTitleRecord, 'entryId'>,
     title: string | null,
   ): Promise<void> {
     if (this.stopped) return;
     const { entryId } = record;
-    const result = await this.withStorage(() =>
+    await this.withStorage(() =>
       this.options.host.resolvePendingTitle({ entryId, title }),
     );
-    if (this.stopped || !result.resolved || result.entry === null) return;
-    try {
-      this.options.notifyResolved({
-        container: result.entry.scope.container,
-        ledgerId: record.ledgerId,
-        entryId: result.entry.entryId,
-        revision: result.entry.revision,
-        titleResolved: true,
-      });
-    } catch {
-      // The durable marker was cleared already; next reads still see the result.
-    }
   }
 
   private withStorage<Result>(
@@ -480,7 +392,7 @@ export class PendingTitleOrchestrator {
     const createdAt = Date.parse(record.createdAt);
     return (
       !Number.isFinite(createdAt) ||
-      this.now() - createdAt >= PENDING_TITLE_MAX_AGE_MS
+      Date.now() - createdAt >= PENDING_TITLE_MAX_AGE_MS
     );
   }
 
@@ -493,7 +405,6 @@ export class PendingTitleOrchestrator {
 
 let desktopOrchestrator: PendingTitleOrchestrator | undefined;
 
-/** Creates the concrete desktop host adapter without touching storage yet. */
 export function startDesktopPendingTitleOrchestrator(options: {
   readonly isEnabled: () => boolean;
 }): void {
@@ -564,8 +475,6 @@ export function startDesktopPendingTitleOrchestrator(options: {
   const host: PendingTitleOrchestratorHost = {
     databaseMayExist: ledgerDatabaseMayExist,
     isEnabled: options.isEnabled,
-    // Gap fix 3 (LG-3b2): the store is the daemon's, so each step is one
-    // of its operations.
     listPendingTitles: () => LEDGER_PENDING_TITLES_ON_DAEMON.list(),
     recordPendingTitleAttempt: ({ entryId }) =>
       LEDGER_PENDING_TITLES_ON_DAEMON.attempt(entryId),
@@ -579,28 +488,12 @@ export function startDesktopPendingTitleOrchestrator(options: {
         : {
             container: read.container,
             entry: { entryId: read.entryId, content: read.content },
-            titlePending: true,
           };
     },
-    resolvePendingTitle: async ({ entryId, title }) => {
-      const { resolved, entry } = await LEDGER_PENDING_TITLES_ON_DAEMON.resolve(
-        entryId,
-        title,
-      );
-      return {
-        resolved,
-        entry:
-          entry === null
-            ? null
-            : { ...entry, scope: { container: entry.container } },
-      };
-    },
+    resolvePendingTitle: ({ entryId, title }) =>
+      LEDGER_PENDING_TITLES_ON_DAEMON.resolve(entryId, title),
   };
 
-  // Cache-only: with the provider signed out and nothing to pay for the
-  // helper (CAN-7062), a sweep leaves the marker pending without an attempt.
-  // The workspace check runs only when the global one predicts a refusal,
-  // because a workspace Environment credential replaces the global one.
   const isGenerationSkipped = async (
     readEntry: () => Promise<PendingTitleEntryContext | null>,
   ): Promise<boolean> => {
@@ -616,7 +509,6 @@ export function startDesktopPendingTitleOrchestrator(options: {
       context === null
         ? null
         : ledgerTaskViewScopeForContainer(context.container);
-    // A missing entry or a global Ledger is resolved by the normal path.
     if (scope === null) return false;
     return isHelperNoBillingSourceRefusalCached(
       { model, projectId: scope.projectId },
@@ -633,20 +525,16 @@ export function startDesktopPendingTitleOrchestrator(options: {
         priority,
         task,
       }),
-    // The daemon reports a resolved title on core.ledger.changes.
-    notifyResolved: (): void => undefined,
   });
   desktopOrchestrator.start();
 }
 
-/** Queues a just-committed marker when the desktop scheduler is running. */
 export function enqueueDesktopPendingTitle(
   record: LedgerPendingTitleRecord,
 ): void {
   desktopOrchestrator?.enqueue(record);
 }
 
-/** Quiesces title jobs and drains storage before the storage host closes. */
 export async function shutdownDesktopPendingTitleOrchestrator(): Promise<void> {
   const orchestrator = desktopOrchestrator;
   desktopOrchestrator = undefined;

@@ -59,11 +59,6 @@ export function parseClaudeAssistantBlocks(
   return blocks;
 }
 
-/**
- * The `tool_result` blocks of a Claude `user` message. `toolNameOf` names the
- * call a result answers, when the caller saw it, so result text that repeats
- * the call's input is masked as the input is (CAN-9904).
- */
 export function parseClaudeToolResults(
   content: unknown[],
   toolNameOf: (toolUseId: string) => string | undefined,

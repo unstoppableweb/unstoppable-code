@@ -39,7 +39,6 @@ import {
 import { markUnreachable } from './electron-daemon-connection';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
-/** Platforms where `core.search.query` routes to core-daemon once the agent host owns chat search. */
 export const DAEMON_SEARCH_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -48,7 +47,6 @@ export const DAEMON_SEARCH_PLATFORMS: Readonly<
   win32: true,
 };
 
-/** The daemon's side of a routed `core.search.query`; tests inject one. */
 export interface DaemonSearchReads {
   query(
     params: CanopyQueryParams<'core.search.query'>,
@@ -63,7 +61,6 @@ export interface CoreSearchReadRoute {
   readonly daemon?: DaemonSearchReads;
 }
 
-/** Where `core.search.query` runs: `'daemon'` iff platform is selected and agent-host rows are daemon-owned. */
 export function selectDaemonSearchRoute(
   rows: readonly StorageOwnershipRow[] = STORAGE_OWNERSHIP,
   platform?: PlatformOperatingSystem | null,
@@ -141,6 +138,25 @@ export async function daemonPaletteQuery(
   });
 }
 
+type PaletteResult = NonNullable<
+  CanopyQueryResult<'core.search.query'>['results']
+>[number];
+
+export async function daemonResultsWithoutBotMemory(
+  hits: readonly PaletteResult[],
+  query: string,
+): Promise<readonly PaletteResult[]> {
+  const { results } = await daemonPaletteQuery({
+    query,
+    limit: 1,
+    cursor: null,
+    sources: [],
+    scope: {},
+    palette: { linkedPersonalWorkspaceIds: [], withoutBotMemory: [...hits] },
+  });
+  return results ?? [];
+}
+
 const electronDaemonSearchReads: DaemonSearchReads = {
   query: async (params, attempt, signal, metadata) => {
     const client = await searchSession(attempt);
@@ -159,16 +175,8 @@ const electronDaemonSearchReads: DaemonSearchReads = {
   },
 };
 
-/** How long a lost search update stream waits before it is followed again. */
 const SEARCH_UPDATES_RETRY_MS = 5_000;
 
-/**
- * CAN-9199 B2: follows the daemon's `core.search.indexChanged` events and
- * calls `notify` (the windows' chat-search-updated notice) once per event,
- * and once per resync, when the index may have moved unseen. Under the
- * in-process route it attaches nothing: main's own index broadcasts then.
- * Returns the stop.
- */
 export function followDaemonSearchUpdates(
   notify: () => void,
   route: () => AgentHostRoute = () => selectDaemonSearchRoute(),
@@ -217,9 +225,7 @@ export function followDaemonSearchUpdates(
       ).client;
       attached = client;
       await subscription.attach(client);
-    } catch {
-      // Followed again below: search still answers, only the notice waits.
-    }
+    } catch {}
   };
   const timer = setInterval(() => void follow(), SEARCH_UPDATES_RETRY_MS);
   timer.unref?.();
@@ -231,7 +237,6 @@ export function followDaemonSearchUpdates(
   };
 }
 
-/** Wraps the in-process `core.search.query` adapter with the daemon search route. */
 export function routeCoreSearchQueries(
   inProcess: CoreSearchAdapter,
   options: CoreSearchReadRoute = {},
@@ -245,8 +250,6 @@ export function routeCoreSearchQueries(
         params: CanopyQueryParams<'core.search.query'>,
         context: CanopyHandlerContext,
       ): Promise<CanopyQueryResult<'core.search.query'>> => {
-        // Only the palette IPC adapter may attach navigation hints. A
-        // general dispatcher caller cannot borrow main's peer identity.
         if (params.palette !== undefined)
           throw canopyInvalidArgumentError(
             'Palette hints require the desktop search handler.',

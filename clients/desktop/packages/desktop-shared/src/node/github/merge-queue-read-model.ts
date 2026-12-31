@@ -18,12 +18,6 @@ import {
 } from './broker-host';
 import { GitHubGraphQlRateLimitError } from '@canopy/core-runtime/node/github/broker/errors';
 
-/**
- * On-demand read of one branch's merge queue for the PR bar's queue popover.
- * The popover asks while it is open, so answers are cached briefly and
- * concurrent asks for the same queue share one GraphQL read.
- */
-
 export const GITHUB_MERGE_QUEUE_TTL_MS = 20_000;
 export const GITHUB_MERGE_QUEUE_PAGE_SIZE = 50;
 
@@ -186,11 +180,6 @@ function repositoryOf(body: unknown): Record<string, unknown> {
       );
 }
 
-/**
- * Map a merge queue query body to the display view. Entries that are not a
- * well-formed pull request are dropped, the rest are bounded and sorted by
- * position. Throws when the body names no repository.
- */
 export function readGitHubMergeQueue(
   body: unknown,
   baseBranch: string,
@@ -297,11 +286,6 @@ function isCredentialFailure(error: unknown): boolean {
   );
 }
 
-/**
- * One branch's merge queue. A cached answer younger than
- * {@link GITHUB_MERGE_QUEUE_TTL_MS} returns without a request; otherwise
- * concurrent callers share one read.
- */
 export async function getGitHubMergeQueue(
   request: GitHubMergeQueueRequest,
 ): Promise<GitHubMergeQueueResponse> {
@@ -332,17 +316,14 @@ export async function getGitHubMergeQueue(
   return read;
 }
 
-/** Drops cached responses only; reads in flight keep their generation. */
 export function dropGitHubMergeQueueReadCache(): void {
   cache.clear();
 }
 
-/** Forget every cached queue; call when GitHub credentials change. */
 export function resetGitHubMergeQueueReadModel(): void {
   generation += 1;
   cache.clear();
   inFlight.clear();
 }
 
-/** The GraphQL document the merge queue read sends (CAN-4109). */
 export const GITHUB_MERGE_QUEUE_READ_DOCUMENT = MERGE_QUEUE_QUERY;

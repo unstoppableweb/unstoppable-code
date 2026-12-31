@@ -35,7 +35,6 @@ const collectionSchema = z.object({
   }),
 });
 
-/** Read provenance without repairing it or taking over the desktop writer. */
 async function authorizeCollection(
   id: string,
   shared: boolean,

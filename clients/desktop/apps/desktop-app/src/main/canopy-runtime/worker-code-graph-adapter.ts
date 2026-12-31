@@ -5,7 +5,6 @@ import {
   createCodeGraphBuildQueueWorker,
   createWorkerCodeGraphHandlers,
   KeyedOutcomes,
-  projectCodeGraphBuildQueue as projectSchedulerQueue,
   type CodeGraphBuildQueueWorker,
   type WorkerCodeGraphHandlers,
 } from '@canopy/core-runtime/node/code-graph';
@@ -43,16 +42,6 @@ import {
 import { selectDaemonCodeGraphForMainExclusion } from '../code-graph/daemon-code-graph-route';
 import type { MergedGenerationQueue } from '../code-graph/merged-generation-queue';
 
-/*
- * Registers the code-graph build queue controls (CAN-4149) on the desktop
- * dispatcher, and projects the `code-graph:*-generation-queue` channels over
- * the daemon's queue with Electron main's placeholder builds appended
- * (CAN-5628, CAN-9905). Electron main's scheduler, which builds only those
- * placeholders, loads on the first call, because its host modules import
- * back into main.
- */
-
-/** The scheduler surface the build and queue operations need. */
 export interface DesktopCodeGraphBuildQueue {
   build(
     graphScope: WorkerCodeGraphBuildParams['graphScope'],
@@ -66,9 +55,6 @@ export interface DesktopCodeGraphBuildQueue {
   ): Promise<CodeGraphQueueEntry['status'] | null>;
   cancelWorktree(workspaceId: string, worktreeId: string): Promise<number>;
 }
-
-/** Projects the scheduler's queue; see `@canopy/core-runtime/node/code-graph`. */
-export const projectCodeGraphBuildQueue = projectSchedulerQueue;
 
 export function createDesktopCodeGraphBuildQueueWorker(
   scheduler: DesktopCodeGraphBuildQueue,
@@ -89,9 +75,6 @@ export function createWorkerCodeGraphAdapter(
       queueStatus: runner.getCodeGraphBuildQueueStatus,
       reorderQueue: runner.reorderCodeGraphGenerationQueue,
       cancelQueueItem: runner.cancelCodeGraphQueueItem,
-      // As worktree cleanup does in process: generations still preparing,
-      // then the fingerprint and every build of the key together, resolving
-      // once each host has exited.
       cancelWorktree: async (workspaceId, worktreeId) => {
         const key = `${workspaceId}/${worktreeId}`;
         const unqueued = builds.abortPreparingCodeGraphBuilds(
@@ -145,10 +128,6 @@ export function createWorkerCodeGraphAdapter(
             context,
           );
         const { graphScope } = params;
-        // Workspace bases build in core-daemon only, and fail closed when it
-        // can't be reached or main's health latch holds it (CAN-9905). A
-        // resent request joins its caller's key; other parameters under the
-        // key are refused, as the worker's keyed builds do.
         if (graphScope.kind === 'workspace_base') {
           if (selectDaemonCodeGraphForMainExclusion(graphScope.workspaceId))
             return Promise.reject(codeGraphUnavailableError());
@@ -162,9 +141,6 @@ export function createWorkerCodeGraphAdapter(
           );
         }
         if (graphScope.kind !== 'worktree') return inProcess();
-        // Every worktree build runs in the daemon and fails closed
-        // (CAN-9905), except a placeholder workspace's, which borrows its
-        // worktree through Electron main's registries.
         const exclusion = selectDaemonCodeGraphForMainExclusion(
           graphScope.workspaceId,
         );
@@ -194,8 +170,6 @@ export function createWorkerCodeGraphAdapter(
     },
   };
 }
-
-// --- The generation queue channels over the dispatcher ----------------------
 
 export interface WorkerCodeGraphDispatcher {
   query(
@@ -239,7 +213,6 @@ function queueEntry(item: WorkerCodeGraphQueueItem): CodeGraphQueueEntry {
   };
 }
 
-/** The renderer's queue snapshot of a worker queue. */
 export function generationQueueSnapshot(
   queue: WorkerCodeGraphBuildQueue,
 ): CodeGraphGenerationQueueSnapshot {
@@ -254,7 +227,6 @@ function writeCaller(caller: CanopyCallerDescriptor): CanopyCallerDescriptor {
   return { ...caller, grants: [WORKER_CODE_GRAPH_GRANTS.write] };
 }
 
-/** `code-graph:get-generation-queue` over `worker.codeGraph.buildQueue.get`. */
 export async function readGenerationQueue(
   dispatcher: WorkerCodeGraphDispatcher,
   caller: CanopyCallerDescriptor,
@@ -268,12 +240,6 @@ export async function readGenerationQueue(
   );
 }
 
-/**
- * `code-graph:reorder-generation-queue` over
- * `worker.codeGraph.buildQueue.update`. A refusal keeps the channel's
- * envelope: a changed queue answers `conflict` with the current snapshot,
- * and a wrong order `invalid-request` with the scheduler's message.
- */
 export async function reorderGenerationQueue(
   dispatcher: WorkerCodeGraphDispatcher,
   caller: CanopyCallerDescriptor,
@@ -315,11 +281,6 @@ export async function reorderGenerationQueue(
   }
 }
 
-/**
- * `code-graph:build-worktree` and `code-graph:build-workspace` over
- * `worker.codeGraph.build`, holding only the write grant. Refusals stay
- * typed so each channel keeps its envelope.
- */
 export function buildCodeGraphThroughWorker(
   dispatcher: WorkerCodeGraphDispatcher,
   caller: CanopyCallerDescriptor,

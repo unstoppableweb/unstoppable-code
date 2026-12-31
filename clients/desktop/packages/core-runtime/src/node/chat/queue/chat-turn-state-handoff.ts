@@ -37,7 +37,6 @@ export interface ChatTurnStateChange {
   state: PersistedChatTurnState;
   effects: readonly ChatTurnEffect[];
   generation: number;
-  /** The producing entry; generations restart when eviction recreates it. */
   incarnation?: number;
   cause: ChatTurnStateChangeCause;
 }
@@ -46,16 +45,13 @@ export interface ChatTurnStateCommit {
   effects?: readonly ChatTurnEffect[];
   lifecycle?: readonly TurnLifecycleOwnership[];
   timerMessages?: readonly PersistedChatMessage[];
-  /** The tab's Auto-routed models by user message id, for the timer chip. */
   autoRoutedModels?: Readonly<Record<string, string>>;
   scope: ChatTurnStateScope;
   state: PersistedChatTurnState;
   generation: number;
-  /** See {@link ChatTurnStateChange.incarnation}. */
   incarnation?: number;
 }
 
-/** Whether `commit` ended a turn in its chat, with any outcome. */
 export function chatTurnEnded(commit: ChatTurnStateCommit): boolean {
   return (
     commit.state.phase === 'idle' &&
@@ -78,20 +74,12 @@ export interface ChatTurnStateHandoffSnapshot {
   readonly generation: number;
   readonly scope: ChatTurnStateHandoffScope;
   readonly turn: PersistedChatTurnState;
-  /** Ordered, unacknowledged effects through this snapshot's generation. */
   readonly effects?: readonly ChatTurnEffect[];
   readonly lifecycle?: readonly TurnLifecycleOwnership[];
-  /** Latest retained record per T, including intermediate executions. */
   readonly turnRecords?: readonly ChatTurnRecord[];
-  /** Set on a staged Stop's snapshot; only that exact stage may adopt it. */
   readonly stageToken?: number;
 }
 
-/**
- * An explicit Stop reduced into a draft that only its owning transaction can
- * see. It is published only when that transaction's repository commit
- * applies; otherwise it is discarded and leaves no trace for a fallback.
- */
 export interface ChatTurnStopStage {
   readonly key: string;
   readonly identity: number;
@@ -106,7 +94,6 @@ interface StagedStop {
   readonly state: ChatTurnState;
   readonly effects: readonly ChatTurnEffect[];
   readonly journal: JournalGeneration;
-  /** Resolves once the stage is published or dropped. */
   readonly settled: Promise<void>;
   readonly release: () => void;
 }
@@ -140,32 +127,21 @@ interface HandoffEntry {
   readonly pendingEvents: QueuedTurnEvent[];
   readonly pausedOwners: Map<string, string>;
   loading: Promise<void>;
-  /** The persisted state has been read (or failed to read) into `state`. */
   loaded: boolean;
-  /** A canonical restart transaction is preparing to replace this state. */
   restartPending: boolean;
-  /** Suppress reentrant receipts while an invalidation is being published. */
   invalidating: boolean;
-  /** A monotonic repository acknowledgement makes older generations duplicates. */
   committedGeneration: number;
   timer?: ReturnType<typeof setTimeout>;
   flushing?: Promise<void>;
-  /**
-   * A Stop awaiting its repository commit. While set, receipts queue
-   * unreduced, the fallback is suspended, and neither the live state nor a
-   * snapshot is exposed to anyone but the stage's owner.
-   */
   stagedStop?: StagedStop;
   disposed: boolean;
 }
 
 export interface ChatTurnStateHandoffOptions {
   load: (scope: ChatTurnStateHandoffScope) => Promise<unknown>;
-  /** `written` is the snapshot actually committed, when it differs from the request. */
   commit: (snapshot: ChatTurnStateHandoffSnapshot) => Promise<{
     applied: boolean;
     written?: ChatTurnStateHandoffSnapshot;
-    /** The timer rows the commit wrote, passed on to commit listeners. */
     timerMessages?: readonly PersistedChatMessage[];
     autoRoutedModels?: Readonly<Record<string, string>>;
   }>;
@@ -219,11 +195,6 @@ function hasDurableChanges(
   );
 }
 
-/**
- * Bridges provider-host observations into the chat-state transaction stream.
- * Provider cursors remain process-local; only serialized reducer state crosses
- * the repository boundary.
- */
 export class ChatTurnStateHandoff {
   private readonly entries = new Map<string, HandoffEntry>();
   private readonly recentResetKeys = new Map<string, number>();
@@ -242,7 +213,6 @@ export class ChatTurnStateHandoff {
 
   public constructor(private readonly options: ChatTurnStateHandoffOptions) {
     this.now = options.now ?? Date.now;
-    // Resolve the globals per call so installed fake timers apply.
     this.setTimer =
       options.setTimer ??
       ((callback, delayMs): ReturnType<typeof setTimeout> =>
@@ -277,7 +247,6 @@ export class ChatTurnStateHandoff {
     this.enqueuePause(entry, observation);
   }
 
-  /** Use the transaction's already-serialized snapshot when no entry exists. */
   public observePauseFromState(
     scope: ChatTurnStateHandoffScope,
     observation: ChatTurnPauseObservation,
@@ -288,13 +257,6 @@ export class ChatTurnStateHandoff {
     this.enqueuePause(entry, observation);
   }
 
-  /**
-   * Read the installed reducer state without starting an asynchronous load.
-   * Withheld while a Stop is staged: the pre-Stop state would be stale beside
-   * a repository that may already hold the Stop optimistically, and the Stop
-   * itself is speculative until its commit applies. Callers fall back to the
-   * canonical `runtime.turn`; the stage's owner reads {@link stagedSnapshot}.
-   */
   public getState(
     scope: ChatTurnStateHandoffScope,
   ): PersistedChatTurnState | undefined {
@@ -304,10 +266,6 @@ export class ChatTurnStateHandoff {
     return serializeChatTurnState(entry.state);
   }
 
-  /**
-   * The chats with a turn open now, or with received events still to reduce.
-   * In-memory only. A Stop being committed still counts as open.
-   */
   public runningScopes(): ChatTurnStateScope[] {
     return Array.from(this.entries.values())
       .filter(
@@ -318,14 +276,6 @@ export class ChatTurnStateHandoff {
       .map((entry) => ({ ...entry.scope }));
   }
 
-  /**
-   * Reduce an explicit Stop into a draft without touching the live entry.
-   * Returns undefined when nothing settles, the entry cannot take a Stop, or
-   * another Stop is already staged for the chat. The owner must resolve the
-   * stage: {@link acknowledge} of its {@link stagedSnapshot} with an applied
-   * commit publishes it, and {@link discardStop} drops it. Until then later receipts queue, so a discarded Stop rolls back
-   * nothing else and they reduce, in order, on whichever state wins.
-   */
   public stageStop(
     scope: ChatTurnStateHandoffScope,
     turnId: string,
@@ -361,7 +311,6 @@ export class ChatTurnStateHandoff {
       settled,
       release,
     };
-    // A fallback must not commit around the draft while its write is open.
     this.cancelFallback(entry);
     return {
       key: entry.key,
@@ -372,7 +321,6 @@ export class ChatTurnStateHandoff {
     };
   }
 
-  /** The owner's view of its draft; undefined once published, dropped or stale. */
   public stagedSnapshot(
     stage: ChatTurnStopStage,
   ): ChatTurnStateHandoffSnapshot | undefined {
@@ -390,11 +338,6 @@ export class ChatTurnStateHandoff {
     };
   }
 
-  /**
-   * Drop a Stop whose commit failed, did not apply, or did not carry its
-   * snapshot; a no-op once published. Call it unconditionally when the
-   * owning transaction settles.
-   */
   public discardStop(stage: ChatTurnStopStage): void {
     const entry = this.stagedEntry(stage);
     const staged = entry?.stagedStop;
@@ -403,15 +346,12 @@ export class ChatTurnStateHandoff {
     this.resumeAfterStage(entry, staged);
   }
 
-  /** Stop a stale fallback from racing the repository's restart settlement. */
   public prepareRestart(scope: ChatTurnStateHandoffScope): void {
     if (this.disposed) return;
     const key = keyFor(scope);
     let entry = this.entries.get(key);
     if (entry?.invalidating) return;
     if (!entry || entry.disposed) {
-      // An unloaded fence queues receipts that arrive while the restart
-      // publishes; adopting the settlement drains them.
       entry = this.createEntry(scope, initialChatTurnState(), false);
       this.entries.set(key, entry);
       this.recentResetKeys.delete(key);
@@ -419,22 +359,17 @@ export class ChatTurnStateHandoff {
     }
     this.cancelFallback(entry);
     entry.restartPending = true;
-    // Preserve queued receipts while restart settles; success drains them from
-    // the canonical settlement and failure resumes them from the old state.
   }
 
-  /** Resume a suspended fallback when canonical restart settlement fails. */
   public cancelRestart(scope: ChatTurnStateHandoffScope): void {
     const entry = this.entries.get(keyFor(scope));
     if (!entry || entry.disposed || entry.invalidating) return;
     entry.restartPending = false;
-    // A fence installed without an entry never started its load.
     if (!entry.loaded) entry.loading = this.loadEntry(entry);
     this.processWhenLoaded(entry);
     this.scheduleFallback(entry);
   }
 
-  /** Adopt the restart transaction's durable turn without grafting a handoff snapshot. */
   public restartFromState(
     scope: ChatTurnStateHandoffScope,
     persisted: unknown,
@@ -451,8 +386,6 @@ export class ChatTurnStateHandoff {
       this.trimEntries(entry);
     } else {
       this.cancelFallback(entry);
-      // The restart transaction is ordered after any Stop write, so its
-      // persisted turn already holds that Stop when the write applied.
       this.dropStage(entry);
       entry.state = persistedTurn(persisted);
       entry.hostSequence = Math.max(
@@ -489,7 +422,6 @@ export class ChatTurnStateHandoff {
     this.processWhenLoaded(entry);
   }
 
-  /** Wait for receipt-ordered events and snapshot only unacknowledged state. */
   public async prepare(
     scope: ChatTurnStateHandoffScope,
   ): Promise<ChatTurnStateHandoffSnapshot | undefined> {
@@ -516,7 +448,6 @@ export class ChatTurnStateHandoff {
     };
   }
 
-  /** Hydrates a still-loading entry from a transaction's committed turn, then reduces its queue. */
   public seedFromState(
     scope: ChatTurnStateHandoffScope,
     persisted: unknown,
@@ -534,13 +465,6 @@ export class ChatTurnStateHandoff {
     this.drainPending(entry);
   }
 
-  /**
-   * Reduced, unacknowledged state for a transaction that cannot await.
-   * Undefined while a Stop is staged: the repository admits later
-   * transactions before the Stop is durable, and they already carry it in
-   * their optimistic state, so only the owner attaches it (via
-   * {@link stagedSnapshot}).
-   */
   public snapshotNow(
     scope: ChatTurnStateHandoffScope,
   ): ChatTurnStateHandoffSnapshot | undefined {
@@ -586,11 +510,6 @@ export class ChatTurnStateHandoff {
     const entry = this.entries.get(snapshot.key);
     let published: StagedStop | undefined;
     if (snapshot.stageToken !== undefined) {
-      // Only the owner's applied commit of its own staged Stop publishes it,
-      // before the acknowledgement below finds the Stop in the live journal.
-      // A commit that did not apply leaves the stage for its owner to
-      // discard, and a dropped or superseded stage's snapshot (whose retry
-      // can reuse its generation) acknowledges nothing.
       if (
         !applied ||
         entry === undefined ||
@@ -645,12 +564,10 @@ export class ChatTurnStateHandoff {
     if (entry.generation > entry.durableGeneration)
       this.scheduleFallback(entry);
     else this.cancelFallback(entry);
-    // Receipts queued behind the Stop reduce on the published state.
     if (published) this.resumeAfterStage(entry, published);
     this.trimEntries(entry);
   }
 
-  /** Commit this chat's unacknowledged state now rather than on its fallback. */
   public async flush(scope: ChatTurnStateHandoffScope): Promise<void> {
     if (this.disposed) return;
     const entry = this.entries.get(keyFor(scope));
@@ -660,7 +577,6 @@ export class ChatTurnStateHandoff {
     await this.flushEntry(entry);
   }
 
-  /** Flush pending durable generations before the owning repository drains. */
   public async flushAll(): Promise<void> {
     if (this.disposed) return;
     await Promise.all(
@@ -791,8 +707,6 @@ export class ChatTurnStateHandoff {
           !candidate.invalidating &&
           !candidate.restartPending &&
           candidate.stagedStop === undefined &&
-          // A turn parked on the person is the one touched longest ago, and
-          // `runningScopes` must still name it (CAN-9962).
           candidate.state.current === undefined &&
           candidate.pendingEvents.length === 0 &&
           candidate.generation <= candidate.durableGeneration &&
@@ -803,7 +717,6 @@ export class ChatTurnStateHandoff {
     }
   }
 
-  /** Capacity eviction forgets an idle entry; it is not a user-visible reset. */
   private evict(entry: HandoffEntry): void {
     if (this.entries.get(entry.key) !== entry) return;
     this.cancelFallback(entry);
@@ -828,7 +741,6 @@ export class ChatTurnStateHandoff {
   private async loadEntry(entry: HandoffEntry): Promise<void> {
     try {
       const persisted = await this.options.load(entry.scope);
-      // A transaction may have seeded the entry from newer committed state.
       if (
         entry.disposed ||
         entry.loaded ||
@@ -844,8 +756,6 @@ export class ChatTurnStateHandoff {
       this.notifyChange(entry, 'hydrate', []);
     } catch (error) {
       this.report(error);
-      // An unavailable read must not lose received events. Start from an
-      // empty state and let a later repository transaction durably carry them.
       if (
         entry.disposed ||
         entry.loaded ||
@@ -858,14 +768,12 @@ export class ChatTurnStateHandoff {
     }
   }
 
-  /** Reduce now when loaded, so a transaction already running sees its own events. */
   private processWhenLoaded(entry: HandoffEntry): void {
     if (entry.restartPending || entry.invalidating || entry.disposed) return;
     if (entry.loaded) this.drainPending(entry);
     else void this.processPending(entry);
   }
 
-  /** Waits for a staged Stop to resolve, so receipts reduce in order after it. */
   private async processPending(entry: HandoffEntry): Promise<void> {
     await entry.loading;
     while (entry.stagedStop) await entry.stagedStop.settled;
@@ -1068,14 +976,11 @@ export class ChatTurnStateHandoff {
       ) {
         return;
       }
-      // Returning the promise lets async fake timers and lifecycle shutdown
-      // callers observe completion of the bounded fallback transaction.
       return this.flushEntry(entry);
     }, this.fallbackDelayMs);
     entry.timer.unref?.();
   }
 
-  /** The live entry a stage token still owns, if any. */
   private stagedEntry(stage: ChatTurnStopStage): HandoffEntry | undefined {
     if (this.disposed) return undefined;
     const entry = this.entries.get(stage.key);
@@ -1090,12 +995,10 @@ export class ChatTurnStateHandoff {
     return entry;
   }
 
-  /** Install a committed Stop as the live state; receipts stay queued. */
   private adoptStage(entry: HandoffEntry): StagedStop | undefined {
     const staged = entry.stagedStop;
     if (!staged) return undefined;
     entry.stagedStop = undefined;
-    // Nothing else advances the generation while a Stop is staged.
     if (entry.generation >= staged.generation) {
       this.resumeAfterStage(entry, staged);
       return undefined;
@@ -1107,14 +1010,12 @@ export class ChatTurnStateHandoff {
     return staged;
   }
 
-  /** Release waiters and reduce the receipts queued behind a resolved stage. */
   private resumeAfterStage(entry: HandoffEntry, staged: StagedStop): void {
     staged.release();
     this.drainPending(entry);
     this.scheduleFallback(entry, true);
   }
 
-  /** Forget a stage whose entry is reset, restarted, evicted or disposed. */
   private dropStage(entry: HandoffEntry): void {
     const staged = entry.stagedStop;
     if (!staged) return;
@@ -1215,9 +1116,7 @@ export class ChatTurnStateHandoff {
   private report(error: unknown): void {
     try {
       this.onError(error);
-    } catch {
-      // Handoff diagnostics are observational and never escape to producers.
-    }
+    } catch {}
   }
 }
 

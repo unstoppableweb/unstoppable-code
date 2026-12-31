@@ -13,14 +13,6 @@ import {
   CanopyKeyedRetryDirectiveSchema,
 } from '../../errors';
 
-/*
- * The Zod of the cataloged `core.archive.container.restore` page (CAN-5524,
- * W7b-2a, #28). The desktop dispatcher composes it in process; like the
- * web-only registries it stays out of CORE_INSTRUCTION_DEFINITIONS, whose
- * daemon dispatcher requires a handler for every definition. The web core
- * does not serve it.
- */
-
 const id = z.string().min(1).max(512);
 
 export const CoreArchiveContainerRestoreParamsSchema = z.strictObject({
@@ -34,7 +26,6 @@ export type CoreArchiveContainerRestoreParams = z.output<
   typeof CoreArchiveContainerRestoreParamsSchema
 >;
 
-// The page's operation statuses, which predate OperationStatusSchema.
 export const CoreArchiveContainerRestoreResultSchema = z
   .object({
     operation: z
@@ -67,9 +58,7 @@ export const CoreArchiveContainerRestoreErrorSchema =
         'core.archive.destinationConflict',
         'core.archive.expired',
         'core.archive.incomplete',
-        // CAN-9275: a caller of another authority, refused before restore runs.
         'core.archive.foreignAuthority',
-        // The keyed W5 codes, additively (A7, q-14 D2(a)).
         'core.archive.idempotencyKeyReused',
         'core.archive.requestInProgress',
         'core.archive.recoveryRequired',

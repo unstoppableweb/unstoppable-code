@@ -1,22 +1,7 @@
-/**
- * A strict, streaming JSON reader for one oversized object reply (CAN-9910).
- * It keeps the top-level members a caller needs and drops the members it
- * names (`omit`), validating the full RFC 8259 grammar of every byte,
- * including the dropped values. Memory is bounded by the kept bytes plus a
- * nesting stack capped at `maxDepth`, never by the reply's size, so a caller
- * bounds the reply only by time and a total byte cap.
- *
- * The credential check runs on the raw text and on every decoded string
- * (keys and values, dropped or kept), so a JSON-escaped echo in a dropped
- * field is still refused.
- */
-
 export type JsonOmitFeed = 'ok' | 'fail' | 'echo';
 
 export interface JsonFieldOmitter {
-  /** Feeds the next decoded piece of the reply. */
   feed(piece: string): JsonOmitFeed;
-  /** The kept object's text once the reply ended on a complete object. */
   finish():
     | { readonly kind: 'ok'; readonly text: string }
     | { readonly kind: 'fail' | 'echo' };
@@ -78,7 +63,6 @@ function isHex(ch: string): boolean {
   );
 }
 
-/** UTF-8 bytes of one UTF-16 unit; a surrogate pair counts 4 on its high half. */
 function utf8Units(code: number): number {
   if (code < 0x80) return 1;
   if (code < 0x800) return 2;
@@ -101,26 +85,22 @@ export function createJsonFieldOmitter(options: {
   let keptBytes = 0;
   let rawOverlap = '';
 
-  // Container stack: '{' or '['. The top-level object is stack[0].
   const stack: string[] = [];
   let expect: Expect = 'start';
   let failed: 'fail' | 'echo' | null = null;
 
-  // Top-level member bookkeeping.
   let skipping = false;
   let hasKept = false;
   let topKeyRaw = '';
 
-  // Token state.
   let inString = false;
   let stringIsKey = false;
-  let escape = 0; // 0 none, 1 after '\', 2..5 reading \u hex digits
+  let escape = 0;
   let hex = '';
   let decodedTail = '';
   let numberState: NumberState | null = null;
   let literal = '';
 
-  // Chars produced while one member is kept; flushed per feed.
   let out = '';
 
   const emit = (ch: string): boolean => {
@@ -145,14 +125,12 @@ export function createJsonFieldOmitter(options: {
     decodedTail += ch;
     if (decodedTail.length >= apiKey.length) {
       if (decodedTail.includes(apiKey)) return false;
-      // Keep only what could start an echo; a one-character key keeps none.
       decodedTail =
         apiKey.length > 1 ? decodedTail.slice(-(apiKey.length - 1)) : '';
     }
     return true;
   };
 
-  /** A value ended: the container now expects a comma or its close. */
   const valueEnded = (): void => {
     expect = stack.length === 0 ? 'done' : 'commaOrEnd';
   };
@@ -164,7 +142,6 @@ export function createJsonFieldOmitter(options: {
     return true;
   };
 
-  /** Starts a value at `ch`; false refuses the reply. */
   const startValue = (ch: string): boolean => {
     if (ch === '{' || ch === '[') {
       if (!emit(ch)) return false;
@@ -191,14 +168,12 @@ export function createJsonFieldOmitter(options: {
     return false;
   };
 
-  /** Closes the container at `ch`; false refuses the reply. */
   const close = (ch: string): boolean => {
     const top = stack[stack.length - 1];
     if ((ch === '}' && top !== '{') || (ch === ']' && top !== '['))
       return false;
     stack.pop();
     if (stack.length === 0) {
-      // The top-level object's close is always kept.
       skipping = false;
       if (!emitText('}')) return false;
       expect = 'done';
@@ -210,7 +185,6 @@ export function createJsonFieldOmitter(options: {
     return true;
   };
 
-  /** Advances a number by `ch`; returns 'more' while the number continues. */
   const stepNumber = (ch: string): 'more' | 'end' | 'fail' => {
     const s = numberState;
     if (s === null) return 'fail';
@@ -324,7 +298,6 @@ export function createJsonFieldOmitter(options: {
       if (r === 'fail') return 'fail';
       if (r === 'more') return 'ok';
       valueEnded();
-      // The delimiter is processed below.
     }
 
     if (isWs(ch)) return 'ok';
@@ -370,7 +343,6 @@ export function createJsonFieldOmitter(options: {
         if (ch === '}' || ch === ']') return close(ch) ? 'ok' : 'fail';
         if (ch !== ',') return 'fail';
         if (stack.length === 1) {
-          // Top-level separators are written with the next kept key.
           skipping = false;
           expect = 'objKey';
           return 'ok';

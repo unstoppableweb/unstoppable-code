@@ -9,6 +9,7 @@ import { terminalPresentationTurnId } from '@canopy/desktop-shared/lib/terminal-
 import {
   canopyJsonValueSchemaWithin,
   CORE_CLAUDE_TERMINAL_GRANT,
+  CORE_TERMINAL_CLAUDE_BOT_MEMORY_MAX_CHARS,
   CORE_TERMINAL_CLAUDE_HOOK_PAYLOAD_MAX_BYTES,
   isClaudeTerminalDaemonHookScope,
   type CanopyJsonValue,
@@ -17,31 +18,26 @@ import {
   type CoreTerminalClaudeSessionOpenParams,
   type CoreTerminalClaudeSessionUpdateParams,
 } from '@canopy/protocol/canopy-core';
-import { takeTerminalPromptOrigin } from '../remote-control/host/terminal-input-origin';
+import {
+  holdTerminalPromptRemote,
+  nextTerminalPromptOrder,
+  takeTerminalPromptOrigin,
+  withoutTerminalPromptSubmission,
+  withTerminalPromptSubmission,
+} from '../remote-control/host/terminal-input-origin';
+import {
+  noteTerminalCompacted,
+  noteTerminalPrompt,
+  noteTerminalTurnEnded,
+  noteTerminalTurnKnown,
+} from '../remote-control/host/terminal-typing';
+import { recordTerminalPickupLater } from './daemon-claude-terminal-chat-route';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
-
-/*
- * CAN-9905: Electron main's side of a daemon-owned interactive Claude Code
- * terminal (worktree chats under the daemon agent host route). Main keeps the
- * loopback hook listener (CAN-9911) as a thin forwarder: every hook the CLI
- * posts reaches core-daemon as one `core.terminal.claude.hook`, carrying who
- * wrote a submitted prompt (main's own input record, CAN-8335), and the
- * daemon's answer goes back to the CLI unchanged. Main's terminal session
- * service never sees the hook; the daemon hands it back for presentation
- * once it has answered (`claudeTerminal.hook.observed`).
- *
- * Main mints each launch's route token and vouches for the launch once
- * (`vouchClaudeTerminalLaunch`): the daemon redeems it with one
- * `claudeTerminal.launch.credentials` request and puts the token into that
- * CLI's environment only. Bot, App Advisor and app-scope chats keep main's own
- * hook handling.
- */
 
 export const DAEMON_CLAUDE_TERMINAL_HOOK_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = Object.freeze({ darwin: true, linux: true, win32: true });
 
-/** Whether a launch's hooks and CLI start belong to core-daemon. */
 export function usesDaemonClaudeTerminalHooks(
   scope: { readonly projectId: string; readonly worktreeId: string },
   launchRoute: AgentHostRoute,
@@ -77,11 +73,19 @@ async function defaultSession(): Promise<HookClient> {
 }
 
 export interface ClaudeTerminalHookRouteOptions {
-  /** Test seam: the daemon connection. */
   readonly session?: () => Promise<HookClient>;
-  /** Test seam: main's prompt-origin record. */
+}
+
+interface HookForwarderOptions extends ClaudeTerminalHookRouteOptions {
+  readonly ownsTerminal: () => boolean;
+  readonly admitBotPrompt?: (
+    hookPayload: unknown,
+  ) => Promise<string | undefined>;
+  readonly endBotTurn?: () => void;
+  readonly promptNoted?: () => void;
+  readonly refreshApprovalDefault?: (prompt: boolean) => Promise<void>;
   readonly takePromptOrigin?: (
-    chatId: string,
+    scope: CoreTerminalClaudeHookScope,
     consume: boolean,
   ) => CoreTerminalClaudePromptOrigin;
 }
@@ -100,7 +104,19 @@ function denied(reason: string): Record<string, unknown> {
   };
 }
 
-/** The prompt a UserPromptSubmit hook carries, if any. */
+function submittedPayload(
+  scope: CoreTerminalClaudeHookScope,
+  order: number,
+  payload: CanopyJsonValue,
+): CanopyJsonValue {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload))
+    return payload;
+  const named = hookPayloadSchema.safeParse(
+    withTerminalPromptSubmission(scope, order, payload),
+  );
+  return named.success ? named.data : payload;
+}
+
 function promptOf(payload: CanopyJsonValue): string | undefined {
   if (typeof payload !== 'object' || payload === null || Array.isArray(payload))
     return undefined;
@@ -108,53 +124,103 @@ function promptOf(payload: CanopyJsonValue): string | undefined {
   return typeof prompt === 'string' ? prompt : undefined;
 }
 
-/**
- * The listener's hook handler for one daemon-owned session: one
- * `core.terminal.claude.hook` per hook, nothing else. A hook the daemon did
- * not answer leaves a tool call denied and every other hook unanswered.
- */
+const TURN_END_HOOKS: ReadonlySet<string> = new Set([
+  'Stop',
+  'StopFailure',
+  'SessionEnd',
+]);
+
 export function createClaudeTerminalHookForwarder(
   scope: CoreTerminalClaudeHookScope,
   sessionKey: string,
-  options: ClaudeTerminalHookRouteOptions = {},
-): (body: ClaudeTerminalHookCallbackBody) => Promise<unknown> {
+  options: HookForwarderOptions,
+): (
+  body: ClaudeTerminalHookCallbackBody,
+  ownsRoute?: () => boolean,
+) => Promise<unknown> {
   const session = options.session ?? defaultSession;
   const takeOrigin = options.takePromptOrigin ?? takeTerminalPromptOrigin;
-  return async (body) => {
-    const parsed = hookPayloadSchema.safeParse(body.hookPayload ?? null);
-    if (!parsed.success)
+  return async (body, ownsRoute) => {
+    const current = (): boolean =>
+      options.ownsTerminal() && (ownsRoute?.() ?? true);
+    const unavailable = (): unknown =>
+      body.hookEventName === 'PreToolUse'
+        ? denied('Approval session is unavailable.')
+        : undefined;
+    if (!current()) return unavailable();
+    if (TURN_END_HOOKS.has(body.hookEventName)) options.endBotTurn?.();
+    const submits = body.hookEventName === 'UserPromptSubmit';
+    const order = submits ? nextTerminalPromptOrder() : undefined;
+    const admission = submits
+      ? options.admitBotPrompt?.(body.hookPayload)
+      : undefined;
+    const parsed = hookPayloadSchema.safeParse(
+      withoutTerminalPromptSubmission(body.hookPayload ?? null),
+    );
+    if (!parsed.success) {
+      if (submits) {
+        noteTerminalPrompt(scope, undefined, false, sessionKey);
+        options.promptNoted?.();
+        holdTerminalPromptRemote(scope, order);
+        await admission;
+      }
       return body.hookEventName === 'PreToolUse'
         ? denied('Malformed approval hook payload.')
         : undefined;
-    // Main keeps who wrote the terminal's input (CAN-8335). A typed prompt
-    // (no presentation marker) consumes the record; one main submitted only
-    // reads it.
-    const origin =
-      body.hookEventName === 'UserPromptSubmit'
-        ? takeOrigin(
-            scope.chatId,
-            terminalPresentationTurnId(promptOf(parsed.data)) === undefined,
-          )
-        : undefined;
+    }
+    const prompt = submits ? promptOf(parsed.data) : undefined;
+    const submittedId = terminalPresentationTurnId(prompt);
+    const typed = submittedId === undefined;
+    const origin = submits ? takeOrigin(scope, typed) : undefined;
+    if (submits) {
+      noteTerminalPrompt(scope, prompt, false, sessionKey);
+      options.promptNoted?.();
+      if (typed && (origin === 'remote' || origin === 'none'))
+        holdTerminalPromptRemote(scope, order);
+    } else if (TURN_END_HOOKS.has(body.hookEventName)) {
+      noteTerminalTurnKnown(scope);
+      noteTerminalTurnEnded(scope);
+    } else if (body.hookEventName === 'PostCompact') {
+      noteTerminalCompacted(scope);
+    }
+    const hookPayload =
+      order === undefined
+        ? parsed.data
+        : submittedPayload(scope, order, parsed.data);
     try {
+      const botMemory = await admission;
+      if (!current()) return unavailable();
+      if (submits || body.hookEventName === 'PreToolUse') {
+        await options.refreshApprovalDefault?.(submits);
+        if (!current()) return unavailable();
+      }
       const client = await session();
+      if (!current()) return unavailable();
       const { output } = await client.instruction('core.terminal.claude.hook', {
         scope,
         sessionKey,
         hookEventName: body.hookEventName,
-        hookPayload: parsed.data,
+        hookPayload,
         ...(origin !== undefined && { origin }),
+        ...(botMemory &&
+          botMemory.length <= CORE_TERMINAL_CLAUDE_BOT_MEMORY_MAX_CHARS && {
+            botMemoryContext: botMemory,
+          }),
       });
+      if ((submits || body.hookEventName === 'PreToolUse') && current())
+        noteTerminalTurnKnown(scope);
       return output ?? undefined;
     } catch {
-      return body.hookEventName === 'PreToolUse'
-        ? denied('Approval session is unavailable.')
-        : undefined;
+      if (submits && !typed && origin !== 'main' && current())
+        holdTerminalPromptRemote(scope, order);
+      return unavailable();
+    } finally {
+      if (submittedId !== undefined)
+        recordTerminalPickupLater(scope, submittedId);
     }
   };
 }
 
-/** Opens the daemon's session for a launch: it stages and redeems the token. */
 export async function openDaemonClaudeTerminalSession(
   params: Omit<CoreTerminalClaudeSessionOpenParams, '_meta'>,
   options: ClaudeTerminalHookRouteOptions = {},
@@ -164,17 +230,17 @@ export async function openDaemonClaudeTerminalSession(
   ).instruction('core.terminal.claude.session.open', params);
 }
 
-/** Tells the daemon's session about a mode change or a cancelled turn. */
 export async function updateDaemonClaudeTerminalSession(
   params: Omit<CoreTerminalClaudeSessionUpdateParams, '_meta'>,
   options: ClaudeTerminalHookRouteOptions = {},
 ): Promise<void> {
-  await (
+  const { applied } = await (
     await (options.session ?? defaultSession)()
   ).instruction('core.terminal.claude.session.update', params);
+  if (params.approvalMode !== undefined && !applied)
+    throw canopyUnavailableError();
 }
 
-/** Ends the daemon's session; its token and open cards go with it. */
 export async function closeDaemonClaudeTerminalSession(
   scope: CoreTerminalClaudeHookScope,
   sessionKey: string,
@@ -185,12 +251,6 @@ export async function closeDaemonClaudeTerminalSession(
   ).instruction('core.terminal.claude.session.close', { scope, sessionKey });
 }
 
-/*
- * Launch vouchers: main answers `claudeTerminal.launch.credentials` only for
- * a launch it started and has not yet answered, within a short window.
- */
-
-/** How long a launch's voucher waits for the daemon to redeem it. */
 const VOUCHER_TTL_MS = 60_000;
 const VOUCHERS_MAX = 256;
 
@@ -203,7 +263,6 @@ interface Voucher {
 
 const vouchers = new Map<string, Voucher>();
 
-/** Main vouches for one launch: the daemon may redeem its token once. */
 export function vouchClaudeTerminalLaunch(
   launchId: string,
   voucher: Omit<Voucher, 'expiresAt'>,
@@ -218,15 +277,10 @@ export function vouchClaudeTerminalLaunch(
   vouchers.set(launchId, { ...voucher, expiresAt: now + VOUCHER_TTL_MS });
 }
 
-/** A launch that will not start withdraws its voucher. */
 export function withdrawClaudeTerminalLaunch(launchId: string): void {
   vouchers.delete(launchId);
 }
 
-/**
- * The token for a launch main vouched for, once, when every field matches;
- * otherwise null (main does not vouch).
- */
 export function redeemClaudeTerminalLaunch(
   request: CoreTerminalClaudeHookScope & {
     readonly launchId: string;
@@ -248,7 +302,6 @@ export function redeemClaudeTerminalLaunch(
   return voucher.token;
 }
 
-/** Test seam. */
 export function resetClaudeTerminalLaunchVouchersForTests(): void {
   vouchers.clear();
 }

@@ -7,11 +7,6 @@ export interface PipelineExecutionScopeMeta {
   description: string;
 }
 
-/**
- * Display metadata for each pipeline execution scope. Shared by the pipelines
- * table and every other surface that badges a pipeline's scopes so the labels
- * and descriptions stay in sync.
- */
 export const PIPELINE_EXECUTION_SCOPE_META: Record<
   PipelineExecutionScope,
   PipelineExecutionScopeMeta

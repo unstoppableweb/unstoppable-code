@@ -1,12 +1,17 @@
+import { isRootUserTurnBoundary } from '@canopy/agent-transcript/lib/turn-boundary';
 import {
+  chatTurnPausedDurationMs,
   chatTurnTimerId,
   hydrateChatTurnState,
   initialChatTurnState,
   reduceChatTurnHostEvent,
   serializeChatTurnState,
+  settleChatTurnForRestart,
+  settleChatTurnForStop,
 } from '@canopy/agent-transcript/turn';
 import type {
   ChatTurnEffect,
+  ChatTurnOutcome,
   ChatTurnRecord,
   PersistedChatTurnState,
 } from '@canopy/agent-transcript/turn';
@@ -14,16 +19,19 @@ import type {
   ChatCoreMutation,
   ChatRuntimeState,
   PersistedChatMessage,
+  PersistedPendingQuestion,
 } from '@canopy/agent-transcript/chat-state/types';
 import type { PersistedChatBlock } from '@canopy/agent-transcript/types';
+import { closeOpenPersistedTurnTimers } from '../lib/persisted-chat-settle';
 import { reduceChatState, type CanonicalChatState } from './chat-state-reducer';
 import type { ChatTurnOwnershipSnapshot } from '../../queue/chat-turn-ownership';
 import type { ChatTurnStateHandoffSnapshot } from '../../queue/chat-turn-state-handoff';
 
+export { chatTurnPausedDurationMs };
+
 type TimerBlock = Extract<PersistedChatBlock, { type: 'turn_timer' }>;
 type TimerEffect = Extract<ChatTurnEffect, { timerId: string }>;
 
-/** Duration of the union, not the sum, of overlapping host-owned pauses. */
 function pausedDuration(record: ChatTurnRecord, through: number): number {
   const intervals = record.pauses
     .map((pause) => ({
@@ -46,7 +54,6 @@ function applyTimerEffect(
   effect: TimerEffect,
   record: ChatTurnRecord,
 ): TimerBlock {
-  // Replaying a captured prefix must never reopen or alter a settled timer.
   if (block.completedAt !== null || effect.type === 'timer.open') return block;
   const timerStart = block.startedAt ?? record.startedAtMs;
   if (effect.type === 'timer.pause') {
@@ -55,7 +62,6 @@ function applyTimerEffect(
       effect.atMs <= (block.resumedAt ?? -Infinity)
     )
       return block;
-    // A pause owner opened before the start still pauses, from the start.
     return {
       ...block,
       pausedAt: Math.max(effect.atMs, timerStart),
@@ -63,8 +69,6 @@ function applyTimerEffect(
     };
   }
   if (effect.type === 'timer.resume') {
-    // An earlier resume belongs to an earlier interval, unless the pause began
-    // at the start, where no earlier interval exists.
     if (
       block.pausedAt == null ||
       block.resumedAt != null ||
@@ -92,10 +96,6 @@ function applyTimerEffect(
     Math.max(0, effect.atMs - record.startedAtMs - paused);
   return {
     ...block,
-    // A turn that waited on the user keeps the same elapsed-time origin at
-    // completion as during every approval. Provider duration can use a different
-    // boundary; encoding it as a new start would change whole-turn active time.
-    // Unpaused turns retain the existing provider-duration projection.
     startedAt:
       record.pauses.length > 0
         ? timerStart
@@ -109,21 +109,10 @@ function applyTimerEffect(
   };
 }
 
-/**
- * Synchronous mutation builder, with no IO, clocks or notifications. Fold the
- * caller's content/pickup mutations first; S3b wires this into each transaction.
- * Transcript storage is append-only, so a new timer row appends and an existing
- * one changes in place, never moving; projections place a timer in its turn by
- * `turnId` and `userMessageId`, so its anchor need not be in the selected view.
- */
 export function applyTurnEffects(
   current: CanonicalChatState,
   mutations: ChatCoreMutation[],
   snapshot: ChatTurnStateHandoffSnapshot,
-  /**
-   * Skip a turn whose timer cannot be placed instead of failing the whole
-   * snapshot; the other turns' effects still apply. Returns the skipped ids.
-   */
   options: { skipUnplaceable?: boolean } = {},
 ): string[] {
   const scratch = reduceChatState(current, mutations);
@@ -159,7 +148,6 @@ export function applyTurnEffects(
     effectsByTurn.set(effect.turnId, effects);
   }
   let messages = [...tab.messages];
-  // Process effect owners in receipt order, followed by binding-only records.
   const turnIds = new Set([
     ...Array.from(effectsByTurn.keys()),
     ...Array.from(records.keys()),
@@ -167,7 +155,6 @@ export function applyTurnEffects(
   const additions: ChatCoreMutation[] = [];
   for (const turnId of Array.from(turnIds)) {
     if (skipped.has(turnId)) continue;
-    // A turn fails before it adds any mutation, so skipping it is clean.
     try {
       const record = records.get(turnId);
       if (!record) continue;
@@ -193,9 +180,7 @@ export function applyTurnEffects(
         }
         timer = applyTimerEffect(timer, effect, record);
       }
-      if (!timer) continue; // Binding alone cannot invent a timer.
-      // Provider reduction may already have closed the timer. Only the
-      // canonical record for this exact execution can establish its outcome.
+      if (!timer) continue;
       if (
         timer.completedAt !== null &&
         timer.outcome === undefined &&
@@ -203,13 +188,9 @@ export function applyTurnEffects(
         record.outcome !== undefined
       )
         timer = { ...timer, outcome: record.outcome };
-      // The anchor follows the binding, including a late one, so projections
-      // can tell executions that share an anchor apart from other turns.
       const anchorId = record.userMessageId ?? record.inputIds?.[0];
       if (anchorId !== undefined && timer.userMessageId !== anchorId)
         timer = { ...timer, userMessageId: anchorId };
-      // A wake's cause follows the record too, and leaves once a prompt binds;
-      // a continuation after a tools load keeps it, to head its own turn.
       const spawnedBy =
         record.origin === 'autonomous' || record.spawnedBy?.toolsLoaded
           ? record.spawnedBy
@@ -237,7 +218,6 @@ export function applyTurnEffects(
           additions.push({ type: 'message.upserted', chatId, message: row });
         messages[index] = row;
       } else {
-        // A plain append: an open timer stays in the live turn's active tail.
         additions.push({ type: 'message.upserted', chatId, message: row });
         messages = [...messages, row];
       }
@@ -250,11 +230,6 @@ export function applyTurnEffects(
   return Array.from(skipped);
 }
 
-/**
- * The timer rows a commit wrote for a snapshot's turns, the last write of
- * each, so its acknowledgement can publish them (the Portal projection). A
- * binding alone can change a row's anchor or wake cause, with no timer effect.
- */
 export function snapshotTimerRows(
   mutations: readonly ChatCoreMutation[],
   snapshot: ChatTurnStateHandoffSnapshot,
@@ -280,11 +255,6 @@ export function snapshotTimerRows(
   return Array.from(rows.values());
 }
 
-/**
- * The root status of a chat whose turn `current` runs: awaiting input while
- * a decision or any pause is open, else streaming. Shared by the projection
- * below and the daemon's host pause commit (CAN-6995).
- */
 export function projectRunningTurnRuntime(
   previous: ChatRuntimeState | undefined,
   turn: PersistedChatTurnState & {
@@ -300,8 +270,6 @@ export function projectRunningTurnRuntime(
     ...base,
     turn,
     status: paused ? 'awaiting_input' : 'streaming',
-    // An unbound root (no root receipt to bind it) keeps its host's
-    // dispatch identity; the host never mints a T, it only labels this one.
     activeTurn: current.userMessageId
       ? {
           userMessageId: current.userMessageId,
@@ -315,7 +283,6 @@ export function projectRunningTurnRuntime(
   };
 }
 
-/** Pure root-status projection. Host queues and metadata never create a T. */
 export function projectTurnRuntime(
   previous: ChatRuntimeState | undefined,
   turn: PersistedChatTurnState,
@@ -335,7 +302,6 @@ export function projectTurnRuntime(
   return {
     ...base,
     turn,
-    // Before T, an owned dispatch keeps its row's identity (phase 15a).
     activeTurn: ownership.dispatchOwners.some(
       (owner) =>
         owner.reason === 'awaiting-start' &&
@@ -354,7 +320,61 @@ export function projectTurnRuntime(
   };
 }
 
-/** A host pause committed for Electron main (CAN-9909 Z-ING-a2). */
+export function openHostChatTurn(
+  runtime: ChatRuntimeState | undefined,
+  turn: {
+    readonly id: string;
+    readonly startedAtMs: number;
+  } & (
+    | { readonly userMessageId: string }
+    | {
+        readonly userMessageId?: undefined;
+        readonly spawnedBy?: ChatTurnRecord['spawnedBy'];
+      }
+  ),
+): PersistedChatTurnState {
+  const before = hydrateChatTurnState(runtime?.turn) ?? initialChatTurnState();
+  return serializeChatTurnState({
+    ...before,
+    phase: 'foreground',
+    decisionPending: false,
+    catchingUp: false,
+    current:
+      turn.userMessageId === undefined
+        ? {
+            id: turn.id,
+            startedAtMs: turn.startedAtMs,
+            origin: 'autonomous',
+            ...(turn.spawnedBy && { spawnedBy: turn.spawnedBy }),
+            inputIds: [],
+            pauses: [],
+          }
+        : {
+            ...turn,
+            origin: 'user',
+            inputIds: [turn.userMessageId],
+            pauses: [],
+          },
+  });
+}
+
+export function closeHostChatTurn(
+  runtime: ChatRuntimeState | undefined,
+  turnId: string,
+  outcome: ChatTurnOutcome | 'interrupted',
+  atMs: number,
+): PersistedChatTurnState {
+  const before = hydrateChatTurnState(runtime?.turn) ?? initialChatTurnState();
+  if (before.current?.id !== turnId) return serializeChatTurnState(before);
+  if (outcome === 'interrupted')
+    return serializeChatTurnState(settleChatTurnForRestart(before, atMs).state);
+  const { state } = settleChatTurnForStop(before, turnId, atMs);
+  return serializeChatTurnState({
+    ...state,
+    ...(state.lastEnded && { lastEnded: { ...state.lastEnded, outcome } }),
+  });
+}
+
 export interface ChatTurnPauseCommit {
   readonly type: 'PauseOpened' | 'PauseClosed';
   readonly ownerKind: 'approval' | 'question';
@@ -362,15 +382,6 @@ export interface ChatTurnPauseCommit {
   readonly turnId?: string;
 }
 
-/**
- * The chat runtime a host pause leaves, or undefined when it changes
- * nothing: the pause reduced into the committed turn with the shared turn
- * reducer at `atMs`. Without `turnId` an open binds to the current turn and a
- * close to the current turn while it holds that owner's open pause, as main's
- * turn handoff binds them; a pause on any other turn changes nothing. Timer
- * rows are left as they are until the provider-event reducer composes
- * (CAN-9199 S6b-4b).
- */
 export function planChatTurnPauseCommit(
   runtime: ChatRuntimeState | undefined,
   pause: ChatTurnPauseCommit,
@@ -406,4 +417,185 @@ export function planChatTurnPauseCommit(
   )
     return undefined;
   return projectRunningTurnRuntime(runtime, { ...turn, current: running });
+}
+
+export function planPendingQuestionUpsert(
+  current: Readonly<Pick<CanonicalChatState, 'runtimeByChatId'>>,
+  question: PersistedPendingQuestion,
+  atMs: number,
+): ChatCoreMutation[] {
+  const { chatId, requestId } = question;
+  const waiting: ChatRuntimeState = {
+    ...(current.runtimeByChatId[chatId] ?? { queuedMessageIds: [] }),
+    status: 'awaiting_input',
+    lastActivityAt: atMs,
+  };
+  const paused =
+    question.delivery === 'async'
+      ? undefined
+      : planChatTurnPauseCommit(
+          waiting,
+          { type: 'PauseOpened', ownerKind: 'question', ownerId: requestId },
+          atMs,
+        );
+  return [
+    { type: 'pending_question.upserted', question },
+    { type: 'runtime.patched', chatId, runtime: paused ?? waiting },
+  ];
+}
+
+export type PendingQuestionConsumed = 'removed' | 'retained' | 'absent';
+
+export type PendingQuestionSettlement = Required<
+  Pick<PersistedPendingQuestion, 'answers'>
+> &
+  Pick<PersistedPendingQuestion, 'remoteAnswerTurnId'>;
+
+export function planPendingQuestionConsume(
+  current: Readonly<CanonicalChatState>,
+  chatId: string,
+  requestId: string,
+  atMs: number,
+  settlement?: PendingQuestionSettlement,
+): {
+  consumed: PendingQuestionConsumed;
+  question?: PersistedPendingQuestion;
+  mutations: ChatCoreMutation[];
+} {
+  const questions = current.tabsFile.pendingQuestions ?? [];
+  const question = questions.find(
+    (row) => row.requestId === requestId && row.chatId === chatId,
+  );
+  const previous = current.runtimeByChatId[chatId];
+  const close = {
+    type: 'PauseClosed',
+    ownerKind: 'question',
+    ownerId: requestId,
+  } as const;
+  if (!question) {
+    const closed = planChatTurnPauseCommit(previous, close, atMs);
+    return {
+      consumed: 'absent',
+      mutations: closed
+        ? [{ type: 'runtime.patched', chatId, runtime: closed }]
+        : [],
+    };
+  }
+  const stillWaiting = questions.some(
+    (other) =>
+      other.chatId === chatId &&
+      other.requestId !== requestId &&
+      other.delivery !== 'async' &&
+      other.answeredAt === undefined &&
+      !other.questions.some((entry) => entry.secretRequest !== undefined),
+  );
+  const base: ChatRuntimeState = previous ?? {
+    status: 'streaming',
+    queuedMessageIds: [],
+  };
+  const settled: ChatRuntimeState = {
+    ...base,
+    status:
+      base.status === 'awaiting_input' && !stillWaiting
+        ? 'streaming'
+        : base.status,
+    lastActivityAt: atMs,
+  };
+  const runtime =
+    question.delivery === 'async'
+      ? settled
+      : (planChatTurnPauseCommit(settled, close, atMs) ?? settled);
+  const patched: ChatCoreMutation = {
+    type: 'runtime.patched',
+    chatId,
+    runtime,
+  };
+  if (question.answeredAt !== undefined)
+    return { consumed: 'retained', question, mutations: [patched] };
+  if (settlement === undefined)
+    return {
+      consumed: 'removed',
+      mutations: [
+        { type: 'pending_question.removed', requestId, chatId },
+        patched,
+      ],
+    };
+  const answered = { ...question, ...settlement, answeredAt: atMs };
+  return {
+    consumed: 'retained',
+    question: answered,
+    mutations: [
+      { type: 'pending_question.upserted', question: answered },
+      patched,
+    ],
+  };
+}
+
+const timerOf = (message: PersistedChatMessage): TimerBlock | undefined =>
+  message.blocks.find(
+    (block): block is TimerBlock => block.type === 'turn_timer',
+  );
+
+export function hostedTurnTimerMutations(
+  chatId: string,
+  messages: readonly PersistedChatMessage[],
+  ended: ChatTurnRecord | undefined,
+): ChatCoreMutation[] {
+  const { userMessageId, endedAtMs } = ended ?? {};
+  if (!ended || userMessageId === undefined || endedAtMs === undefined)
+    return [];
+  const prompt = messages.findIndex(({ id }) => id === userMessageId);
+  const after = messages.slice(prompt + 1);
+  const next = prompt < 0 ? -1 : after.findIndex(isRootUserTurnBoundary);
+  const own = (next < 0 ? after : after.slice(0, next)).filter((message) => {
+    const timer = timerOf(message);
+    return (
+      timer !== undefined &&
+      (timer.turnId === undefined ? prompt >= 0 : timer.turnId === ended.id) &&
+      (timer.completedAt === null || timer.completedAt >= ended.startedAtMs)
+    );
+  });
+  const paused = chatTurnPausedDurationMs(ended);
+  if (own.length === 0)
+    return [
+      {
+        type: 'message.upserted',
+        chatId,
+        message: {
+          id: chatTurnTimerId(ended.id),
+          role: 'system',
+          timestamp: ended.startedAtMs,
+          blocks: [
+            {
+              type: 'turn_timer',
+              turnId: ended.id,
+              userMessageId,
+              startedAt: ended.startedAtMs,
+              completedAt: endedAtMs,
+              accumulatedPausedDurationMs: paused,
+              ...(ended.outcome && { outcome: ended.outcome }),
+            },
+          ],
+        },
+      },
+    ];
+  return closeOpenPersistedTurnTimers(own, endedAtMs).flatMap(
+    (message, index): ChatCoreMutation[] =>
+      message === own[index]
+        ? []
+        : [
+            {
+              type: 'message.upserted',
+              chatId,
+              message: {
+                ...message,
+                blocks: message.blocks.map((block) =>
+                  block.type === 'turn_timer' && ended.pauses.length > 0
+                    ? { ...block, accumulatedPausedDurationMs: paused }
+                    : block,
+                ),
+              },
+            },
+          ],
+  );
 }

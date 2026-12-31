@@ -25,16 +25,6 @@ import {
 import { readRawSkill } from '../skills/skill-service';
 import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
-/**
- * A shared import in Electron main (CAN-6003): the owners the window's skill
- * and plugin handlers call, with no progress events. `remote` is whether a
- * controlling computer drives the chat: its window ran this import before,
- * so a plugin install keeps the remote principal's source checks (CAN-5764).
- * A plugin a share names installs under the strict source rule wherever the
- * turn runs (CAN-9986). Only `organizationRequired`, the plugins an
- * organization requires, keeps the principal's own install: an organization
- * may host them on a private server on purpose.
- */
 export function mainSharedImportPort(options: {
   remote: boolean;
   organizationRequired?: true;
@@ -57,7 +47,6 @@ export function mainSharedImportPort(options: {
         pluginService.loadMarketplacesForPresentation(undefined, true),
       refreshMarketplaces: (providerUpdates) =>
         refreshMarketplacesForCaller(providerUpdates),
-      // An organization's own plugins are outside the share rule (CAN-9985).
       addMarketplace: async (repo, fromShare) => {
         const refused =
           fromShare === undefined || options.organizationRequired === true
@@ -65,8 +54,6 @@ export function mainSharedImportPort(options: {
             : await recordMarketplaceShare(fromShare, repo);
         return refused ?? addMarketplaceForCaller(repo);
       },
-      // No address: a plugin its marketplace hosts, which an organization's
-      // own import neither downloads nor records (CAN-10027).
       installSharedPlugin: async (ref, marketplaceId, pluginName, sourceUrl) =>
         options.organizationRequired !== true
           ? installSharedPluginForCaller(ref, {
@@ -86,11 +73,6 @@ export function mainSharedImportPort(options: {
   };
 }
 
-/**
- * A plugin an organization requires, with the principal's own install
- * (CAN-9985). A commit the ref pins is downloaded exactly or refused, as a
- * share's is (CAN-10044); a plugin its marketplace hosts can't be pinned.
- */
 async function installOrganizationPlugin(
   fromShare: unknown,
   target: {

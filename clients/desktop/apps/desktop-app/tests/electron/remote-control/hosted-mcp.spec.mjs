@@ -1,19 +1,21 @@
-// Hosted MCP Remote Control over the direct device-relay protocol (CAN-5985),
-// end to end: the real web server and Postgres, the real relay, the E2E
-// desktop, and an outside agent with a real OAuth grant on
-// `/api/v1/mcp/tasks`. Hosted pairing runs through the SSE route and the
-// desktop's own approval prompt. Test-driven protocol clients present the
-// hosted credentials directly to prove the desktop and relay, not just the
-// web server, refuse what agents must not do. The direct Tasks tools run
-// against what the desktop holds: seeded plans, a pipeline, a cowork project,
-// a secret question and worktree changes, with mock provider turns.
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
 import { expect, test } from './harness/fixtures.mjs';
-import { REMOTE_CONTROL_WEB_ORIGIN_LOOPBACK } from './harness/config.mjs';
+import {
+  REMOTE_CONTROL_WEB_ORIGIN_LOOPBACK,
+  repoRoot,
+} from './harness/config.mjs';
 import { ensureRemoteControlSchema } from './harness/remoteControlHarness.mjs';
 import { seedRemoteControlWebUser } from './harness/seedWebUser.mjs';
 import {
@@ -62,10 +64,8 @@ test.describe.configure({ mode: 'serial' });
 
 const PROJECT_NAME = 'TypeScript pnpm Vite';
 const WORKSPACE_ID = 'demo-ts-pnpm-vite';
-/** The demo worktree's name and branch; seeded files are stored under it. */
 const WORKTREE_NAME = 'demo-main';
 const SEEDED_CHAT = { id: 'hosted-seed', title: 'Hosted agents seed' };
-/** A chat whose agent asked for a credential: only the person may answer. */
 const SECRET_CHAT = {
   id: 'hosted-secret',
   title: 'Hosted secret question',
@@ -79,21 +79,16 @@ const PIPELINE = {
   name: 'Hosted agents pipeline',
   output: 'HOSTED_PIPELINE_RAN',
 };
-/** The desktop's refusal for a channel or argument outside the profile. */
 const HOST_PROFILE_REFUSAL =
   /is not available while controlling another computer/;
-/** `HOSTED_SECRET_ANSWER_REFUSAL` in hosted-chat-dispatch.ts. */
 const SECRET_ANSWER_REFUSAL = "Agents can't answer a secret question.";
-/** The brand's injected AskUserQuestion tool for Claude chats. */
-const ASK_USER_TOOL = 'mcp__canopy_ui__AskUserQuestion';
-/** `task_diff_get`'s patch bound (Portal's `MAX_PATCH_BYTES`). */
+const ASK_USER_TOOL = 'mcp__canopy__AskUserQuestion';
 const MAX_PATCH_BYTES = 32_768;
 const POLL = { timeout: 30_000, intervals: [250, 500, 1_000] };
-/** Polls of the agent's tools, within its 60 calls a minute. */
 const TOOL_POLL = { timeout: 30_000, intervals: [1_000, 2_000] };
-/** The reply to a Work Entry chat's opening message (`startWorkEntryChat`). */
 const OPEN_STEPS = { open: [{ text: 'Note opened.', stopReason: 'end_turn' }] };
 
+let claudeLinkDir = null;
 let relay = null;
 let webServer = null;
 let browser = null;
@@ -102,7 +97,6 @@ let userA = null;
 let userB = null;
 let agentA = null;
 let agentB = null;
-/** Resolved once pairing succeeds: host code, project and worktree. */
 const target = {};
 
 function randomRelayDeviceId() {
@@ -120,7 +114,6 @@ async function hostedRootDeviceId() {
   return root.deviceId;
 }
 
-/** The paired link: relay device, host code and the desktop's pinned key. */
 async function pairedLink(userId) {
   const links = await readHostedLinks(userId);
   return links.find((link) => link.relay_device_id !== null) ?? null;
@@ -146,9 +139,6 @@ async function openAgent(seeded) {
   const context = await browser.newContext();
   const page = await context.newPage();
   const agent = await connectTasksAgent(page, seeded, { webServer });
-  // The suite makes more tool calls than a connection's 60 a minute. A call
-  // refused by that limit never ran, so it waits out the window and calls
-  // again.
   async function call(name, args) {
     for (let attempt = 0; ; attempt += 1) {
       const result = await agent.call(name, args);
@@ -187,7 +177,6 @@ function chatMessages(workspaceId, scopeId, chatId) {
   return readChatStorageMessages(workspaceRoot(workspaceId), scopeId, chatId);
 }
 
-/** The demo worktree's UUID, the ID a controller names it by. */
 function demoWorktreeId() {
   return seededWorktreeIdentity(
     desktop.userDataDir,
@@ -196,7 +185,6 @@ function demoWorktreeId() {
   ).id;
 }
 
-/** Where the demo worktree's chats are stored: its name, as seeded. */
 function demoStorageKey() {
   return seededWorktreeIdentity(
     desktop.userDataDir,
@@ -209,7 +197,6 @@ function demoWorktreePath() {
   return desktop.demo.workspaces[0].worktreePath;
 }
 
-/** Polls `task_chat_get` until `predicate` holds for the chat; returns it. */
 async function waitForChat({ taskId, chatId }, predicate, message) {
   let chat = null;
   try {
@@ -239,17 +226,8 @@ function chatIdsOf(taskId) {
     .then((read) => read.chats.map((chat) => chat.chatId));
 }
 
-/** How long a direct create may stay in progress while its checkout sets up. */
 const CREATE_POLL = { timeout: 120_000, intervals: [1_000, 2_000] };
 
-/**
- * Calls `task_create` with one idempotency key until it settles. A direct
- * code task's first chat waits for its checkout: until Git setup finishes the
- * call returns `host_in_progress` naming the task, and calling again with the
- * same key creates the chat and sends the prompt. An answer given before the
- * host reports the task names none. Returns the settled result and the task
- * IDs the in-progress answers named.
- */
 async function createTaskSettled(args) {
   const input = { host: target.host, idempotencyKey: randomUUID(), ...args };
   const pendingTaskIds = [];
@@ -274,13 +252,6 @@ async function createTaskSettled(args) {
   return { created: result.structuredContent, pendingTaskIds };
 }
 
-/**
- * Starts an empty chat on the computer over a raw hosted session with the
- * `chat.create_tab` the hosted profile allows, so the spec knows the desktop
- * tab ID it reads from storage. The agent-facing `task_create` and
- * `task_chat_create` are covered by their own cases. Returns the desktop tab
- * ID and the Tasks chat ID the agent reads it under.
- */
 async function startHostedChat({ taskId, projectId, worktreeId }) {
   const before = await chatIdsOf(taskId);
   const tabId = randomUUID();
@@ -309,16 +280,19 @@ async function startHostedChat({ taskId, projectId, worktreeId }) {
   return { tabId, taskId, chatId: added[0] };
 }
 
-/**
- * A Work Entry in the cowork project with one chat, made over a raw hosted
- * session so the spec knows the entry ID: an empty entry, its chat, and an
- * opening message (a Work Entry chat is listed once it has one). The desktop
- * reuses an empty entry, so the chat may land in an existing task. Resolves
- * once that opening turn has ended, with it as `opening`. `marker`'s scenario
- * answers the opening message under its `open` request tag
- * ({@link OPEN_STEPS}).
- */
+async function workEntryTaskIds(coworkProjectId) {
+  const listed = await agentA.ok('task_list', {
+    host: target.host,
+    projectId: coworkProjectId,
+    limit: 50,
+  });
+  return listed.items
+    .filter((item) => item.kind === 'work_entry')
+    .map((item) => item.taskId);
+}
+
 async function startWorkEntryChat(coworkProjectId, marker) {
+  const before = await workEntryTaskIds(coworkProjectId);
   const session = await openHostedSession();
   let entryId;
   try {
@@ -351,19 +325,13 @@ async function startWorkEntryChat(coworkProjectId, marker) {
   } finally {
     session.stop();
   }
-  // The entry and its chat are titled by the opening message.
   let taskId = null;
   await expect
     .poll(async () => {
-      const listed = await agentA.ok('task_list', {
-        host: target.host,
-        projectId: coworkProjectId,
-        limit: 50,
-      });
       taskId =
-        listed.items.find(
-          (item) => item.kind === 'work_entry' && item.title.includes(marker),
-        )?.taskId ?? null;
+        (await workEntryTaskIds(coworkProjectId)).find(
+          (id) => !before.includes(id),
+        ) ?? null;
       return taskId;
     }, TOOL_POLL)
     .not.toBeNull();
@@ -371,7 +339,7 @@ async function startWorkEntryChat(coworkProjectId, marker) {
     host: target.host,
     taskId,
   });
-  const opened = chats.find((item) => item.title.includes(marker));
+  const opened = chats.length === 1 ? chats[0] : undefined;
   expect(opened, JSON.stringify(chats)).toBeTruthy();
   const task = { taskId, chatId: opened.chatId };
   const chat = { entryId, ...task };
@@ -385,7 +353,6 @@ async function startWorkEntryChat(coworkProjectId, marker) {
   return { ...chat, opening: ended.lastTurn };
 }
 
-/** Sends `text` to a chat as the agent, as a plain queued message. */
 async function sendToChat(chat, text) {
   const sent = await agentA.ok('task_chat_send', {
     host: target.host,
@@ -399,11 +366,6 @@ async function sendToChat(chat, text) {
   return sent;
 }
 
-/**
- * The chat read live. A worktree chat's cached read comes from the task
- * listing, which names no turn until it ends; a live read (one of the
- * connection's per-minute live reads) names the running one.
- */
 async function readChatLive(chat) {
   return (
     await agentA.ok('task_chat_get', {
@@ -415,7 +377,6 @@ async function readChatLive(chat) {
   ).chat;
 }
 
-/** A delegated hosted session to the paired desktop, as the pool opens one. */
 async function openHostedSession() {
   return openDelegatedTestSession({
     relay,
@@ -431,8 +392,6 @@ function chatEnvelope(projectId, worktreeId) {
 }
 
 test.beforeAll(async ({ remoteControlServerManager }) => {
-  // A cold Turbopack compile of the web routes and consent page can take
-  // minutes; the budget absorbs it here instead of inside a case.
   test.setTimeout(900_000);
   await ensureRemoteControlSchema();
   await truncateWebTestState();
@@ -457,9 +416,8 @@ test.beforeAll(async ({ remoteControlServerManager }) => {
   desktop = await launchRemoteControlDesktop({
     relay,
     seeded: userA,
-    // Telegram's and the webhook's sends land in their own conversations
-    // entries beside Slack's.
     env: {
+      CLAUDE_CODE_EXECUTABLE: linkClaudeExecutable(),
       CANOPY_E2E_CLIENT_FEATURE_FLAGS: JSON.stringify({
         'canopy-desktop-webhook-orchestrator-requests': true,
       }),
@@ -556,7 +514,6 @@ test.beforeAll(async ({ remoteControlServerManager }) => {
         seedMessage: false,
         mergeIndex: true,
       });
-      // The managed folder a cowork project's chats run in.
       mkdirSync(path.join(userDataDir, 'workspaces', COWORK.id, 'home'), {
         recursive: true,
       });
@@ -575,6 +532,7 @@ test.afterAll(async () => {
   await desktop?.teardown();
   await webServer?.stop();
   await relay?.stop();
+  if (claudeLinkDir) rmSync(claudeLinkDir, { recursive: true, force: true });
 });
 
 test('cancelling the pairing stream dismisses the desktop prompt and frees the slot', async () => {
@@ -585,7 +543,6 @@ test('cancelling the pairing stream dismisses the desktop prompt and frees the s
   expect(first.event).toBe('code');
   expect(first.data.code).toMatch(/^\d{6}$/);
 
-  // The desktop asks, as an agents request, showing the same code.
   const prompt = desktop.window.getByTestId(
     'remote-access-incoming-pairing-body',
   );
@@ -619,8 +576,6 @@ test('cancelling the pairing stream dismisses the desktop prompt and frees the s
 
 test('pairs through the SSE route with desktop approval, retrying a failed link write without duplicates', async () => {
   test.setTimeout(180_000);
-  // Fail every in-place attempt to record the link after the desktop
-  // approves. A sequence is not transactional, so it counts failed writes.
   await withRemoteControlDbClient(async (client) => {
     await client.query(`
       DROP TRIGGER IF EXISTS e2e_fail_hosted_link ON agent_remote_identities;
@@ -647,7 +602,6 @@ test('pairs through the SSE route with desktop approval, retrying a failed link 
       event: 'failed',
       data: { type: 'failed', reason: 'link_failed' },
     });
-    // The desktop approved and pinned the root; the link was not recorded.
     expect(await hostedControllers()).toHaveLength(1);
     const links = await readHostedLinks(userA.userId);
     expect(links).toHaveLength(1);
@@ -664,8 +618,6 @@ test('pairs through the SSE route with desktop approval, retrying a failed link 
     );
   }
 
-  // Connect again: the desktop asks again, and the retry links the same
-  // identity instead of creating another.
   const paired = await pairHostedAgents({ seeded: userA, desktop });
   expect(paired.result).toMatchObject({
     event: 'paired',
@@ -712,7 +664,6 @@ test('host_list reports the paired computer online; task_chat_send and task_chat
   const project = projects.items.find((item) => item.name === PROJECT_NAME);
   expect(project, JSON.stringify(projects)).toBeTruthy();
   target.projectId = project.projectId;
-  // The worktree is one task; its chats, the seeded ones included, are in it.
   const tasks = await agentA.ok('task_list', {
     host: target.host,
     projectId: target.projectId,
@@ -731,8 +682,6 @@ test('host_list reports the paired computer online; task_chat_send and task_chat
     expect.arrayContaining([SEEDED_CHAT.title, SECRET_CHAT.title]),
   );
 
-  // The provider reply waits on a barrier, so the turn is still running
-  // while task_chat_wait subscribes, and completes only when released.
   const marker = `Canopy-CHOSTEDWAIT${randomBytes(4).toString('hex')}`;
   await registerScenario(DEFAULT_MOCK_BASE_URL, marker, {
     llm: {
@@ -762,8 +711,6 @@ test('host_list reports the paired computer online; task_chat_send and task_chat
       status: 'running',
     });
 
-    // A host-wide task_list reads the desktop's chat activity and filters it
-    // before paging; host "all" reads every host in one call.
     const working = await agentA.ok('task_list', {
       host: target.host,
       activity: ['active', 'blocked'],
@@ -790,8 +737,6 @@ test('host_list reports the paired computer online; task_chat_send and task_chat
       ),
     ).toBe(true);
 
-    // Completion during the subscription: the wait is in flight when the
-    // turn ends, and returns that completion rather than timing out.
     const waitStartedAt = Date.now();
     const waiting = agentA.call('task_chat_wait', {
       host: target.host,
@@ -813,7 +758,6 @@ test('host_list reports the paired computer online; task_chat_send and task_chat
       status: 'complete',
     });
 
-    // Already complete: a second wait answers from the current state.
     const again = await agentA.call('task_chat_wait', {
       host: target.host,
       taskId: chat.taskId,
@@ -826,9 +770,6 @@ test('host_list reports the paired computer online; task_chat_send and task_chat
     expect(again.structuredContent.chat.lastTurn?.status).toBe('complete');
     expect(again.ms).toBeLessThan(10_000);
 
-    // The computer started the new chat on its default model (stamped as the
-    // default, and the prompt above ran on it) and stamped who sent the
-    // message, derived from the session.
     const tab = readChatStorageTabs(
       workspaceRoot(WORKSPACE_ID),
       demoStorageKey(),
@@ -863,7 +804,6 @@ test('host_list reports the paired computer online; task_chat_send and task_chat
 test('task_create makes a code task over the direct host, retrying the same key through checkout setup until its chat runs the prompt; task_chat_create adds a chat to it', async () => {
   test.setTimeout(240_000);
   expect(target.projectId).toBeTruthy();
-  // A title is not available over a direct host yet: refused before effects.
   expectToolError(
     await agentA.call('task_create', {
       host: target.host,
@@ -884,8 +824,6 @@ test('task_create makes a code task over the direct host, retrying the same key 
     projectId: target.projectId,
     chat: { prompt: `[${marker}] Summarize the README.` },
   });
-  // A new worktree task, its first chat, and the prompt handed to the turn.
-  // While the checkout set up, each in-progress answer named the same task.
   expect(created.host).toBe(target.host);
   expect(created.taskId).not.toBe(target.taskId);
   expect(created.chatId, JSON.stringify(created)).toBeTruthy();
@@ -910,15 +848,12 @@ test('task_create makes a code task over the direct host, retrying the same key 
     listed.items.find((item) => item.taskId === created.taskId),
     JSON.stringify(listed),
   ).toMatchObject({ kind: 'worktree' });
-  // A queued first message may not have a turn yet, so wait for the turn
-  // itself to complete rather than for the chat to be idle.
   await waitForChat(
     created,
     (current) => current.lastTurn?.status === 'complete',
     'the created task turn to complete',
   );
 
-  // task_chat_create adds an empty chat to the created task.
   const added = await agentA.ok('task_chat_create', {
     host: target.host,
     taskId: created.taskId,
@@ -983,7 +918,6 @@ test('task_chat_cancel stops only the named running turn; an older turn answers 
     const secondTurn = second.lastTurn.turnId;
     expect(secondTurn).not.toBe(firstTurn);
 
-    // Stopping the finished turn never stops the newer one.
     const stale = await agentA.ok('task_chat_cancel', {
       host: target.host,
       taskId: chat.taskId,
@@ -1005,7 +939,6 @@ test('task_chat_cancel stops only the named running turn; an older turn answers 
     expect(stillRunning.activity.status).toBe('active');
     expect(await mockBarrierWaiting(marker, 'second')).toBeGreaterThan(0);
 
-    // The computer refuses a hosted plain Stop that names no turn.
     const plainStop = await settle(
       session.transport.invoke('chat:cancel', {
         projectId: WORKSPACE_ID,
@@ -1017,7 +950,6 @@ test('task_chat_cancel stops only the named running turn; an older turn answers 
     expect(plainStop.message).toMatch(HOST_PROFILE_REFUSAL);
     expect(await mockBarrierWaiting(marker, 'second')).toBeGreaterThan(0);
 
-    // Stopping the named running turn stops exactly that turn.
     const stop = await agentA.ok('task_chat_cancel', {
       host: target.host,
       taskId: chat.taskId,
@@ -1117,14 +1049,12 @@ test('task_chat_respond answers an ordinary question and the turn continues; sec
   expect(done.timedOut).toBe(false);
   expect(done.chat.lastTurn?.status).toBe('complete');
   expect(done.chat.pendingQuestion).toBeNull();
-  // The agent received the answer and finished its turn with it.
   const transcript = JSON.stringify(
     chatMessages(WORKSPACE_ID, demoStorageKey(), chat.tabId),
   );
   expect(transcript).toContain('Blue');
   expect(transcript).toContain('Using the chosen color.');
 
-  // A secret question: the web refuses before anything is sent...
   const chats = (
     await agentA.ok('task_get', { host: target.host, taskId: target.taskId })
   ).chats;
@@ -1144,8 +1074,6 @@ test('task_chat_respond answers an ordinary question and the turn continues; sec
     }),
     'host_unsupported',
   );
-  // ...and the computer refuses the same answer, and any approval answer,
-  // from a valid hosted session.
   const session = await openHostedSession();
   try {
     const secret = await settle(
@@ -1200,8 +1128,6 @@ test('a Work Entry chat in a cowork project runs the turn an agent sends and rea
   });
   const cowork = projects.items.find((item) => item.name === COWORK.name);
   expect(cowork, JSON.stringify(projects)).toBeTruthy();
-  // A direct no-repository create makes a Work Entry, its chat, and sends
-  // the prompt. A Work Entry has no checkout, so its setup is null.
   const createMarker = `Canopy-CHOSTEDENTRY${randomBytes(4).toString('hex')}`;
   await registerScenario(DEFAULT_MOCK_BASE_URL, createMarker, {
     llm: {
@@ -1258,7 +1184,6 @@ test('a Work Entry chat in a cowork project runs the turn an agent sends and rea
       chat,
       `[${marker}] [Canopy-Mock-Request:solo] Draft a note.`,
     );
-    // The prompt runs on the computer: the provider call is held open.
     await expect
       .poll(() => mockBarrierWaiting(marker, 'solo'), POLL)
       .toBeGreaterThan(0);
@@ -1282,7 +1207,6 @@ test('a Work Entry chat in a cowork project runs the turn an agent sends and rea
   expect(done.chat.activity.status).toBe('idle');
   expect(done.chat.lastTurn).toMatchObject({ turnId, status: 'complete' });
 
-  // The chat ran in the Work Entry the hosted session added.
   const entries = (
     await desktop.window.evaluate(
       (projectId) => window.api.workEntries.list({ projectId }),
@@ -1302,25 +1226,26 @@ test('a Work Entry chat in a cowork project runs the turn an agent sends and rea
   expect(transcript).toContain('No-repository turn complete.');
 });
 
-/** Points the computer's Claude executable at `missing`; returns a restore. */
-async function overrideClaudeExecutable(missing) {
-  const saved = await desktop.electronApp.evaluate((_electron, override) => {
-    const names = [
-      'CANOPY_CLAUDE_BINARY_PATH',
-      'UNSTOPPABLE_CODE_CLAUDE_BINARY_PATH',
-      'CLAUDE_CODE_EXECUTABLE',
-    ];
-    const previous = names.map((name) => [name, process.env[name] ?? null]);
-    for (const name of names) process.env[name] = override;
-    return previous;
-  }, missing);
-  return () =>
-    desktop.electronApp.evaluate((_electron, previous) => {
-      for (const [name, value] of previous) {
-        if (value === null) delete process.env[name];
-        else process.env[name] = value;
-      }
-    }, saved);
+function linkClaudeExecutable() {
+  claudeLinkDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-hosted-claude-'));
+  const link = path.join(claudeLinkDir, 'claude');
+  symlinkSync(
+    path.join(
+      repoRoot,
+      '.cache',
+      'bin',
+      `${process.platform}-${process.arch}`,
+      'claude',
+    ),
+    link,
+  );
+  return link;
+}
+
+function takeClaudeExecutableAway() {
+  const link = path.join(claudeLinkDir, 'claude');
+  renameSync(link, `${link}-away`);
+  return () => renameSync(`${link}-away`, link);
 }
 
 test('a failed no-repository turn reads as failed in task_chat_get and task_chat_wait, and a running one reads the same in both', async () => {
@@ -1331,8 +1256,6 @@ test('a failed no-repository turn reads as failed in task_chat_get and task_chat
   });
   const cowork = projects.items.find((item) => item.name === COWORK.name);
   expect(cowork, JSON.stringify(projects)).toBeTruthy();
-  // The provider holds the request open, then refuses it, so the turn runs
-  // while it is read and then ends failed on the computer.
   const marker = `Canopy-CHOSTEDFAIL${randomBytes(4).toString('hex')}`;
   await registerScenario(DEFAULT_MOCK_BASE_URL, marker, {
     llm: {
@@ -1365,8 +1288,6 @@ test('a failed no-repository turn reads as failed in task_chat_get and task_chat
       'the no-repository turn to run',
     );
     turnId = running.lastTurn.turnId;
-    // A wait that times out on the running turn sees the turn task_chat_get
-    // sees.
     const waiting = await agentA.ok('task_chat_wait', {
       host: target.host,
       taskId: chat.taskId,
@@ -1413,7 +1334,6 @@ test('a failed no-repository turn reads as failed in task_chat_get and task_chat
     startedAt: done.chat.lastTurn.startedAt,
     endedAt: done.chat.lastTurn.endedAt,
   });
-  // task_get's cheaper listing may leave the turn out, never reads it complete.
   const listed = (
     await agentA.ok('task_get', { host: target.host, taskId: chat.taskId })
   ).chats.find((item) => item.chatId === chat.chatId);
@@ -1421,18 +1341,13 @@ test('a failed no-repository turn reads as failed in task_chat_get and task_chat
     'complete',
   );
 
-  // The provider cannot start at all ("spawn ... ENOENT"): the chat's first
-  // turn fails with no live session left on the computer, and still never
-  // reads as complete.
   const unstartedMarker = `Canopy-CHOSTEDNOEXE${randomBytes(4).toString('hex')}`;
-  const restore = await overrideClaudeExecutable(
-    path.join(desktop.userDataDir, 'missing-provider', 'claude'),
-  );
+  const restore = takeClaudeExecutableAway();
   let unstarted;
   try {
     unstarted = await startWorkEntryChat(cowork.projectId, unstartedMarker);
   } finally {
-    await restore();
+    restore();
   }
   expect(unstarted.opening, JSON.stringify(unstarted.opening)).toMatchObject({
     status: 'failed',
@@ -1501,8 +1416,6 @@ test('pipeline_list and pipeline_run_get return a seeded pipeline and the run it
     latestRun: null,
   });
 
-  // Run it on the desktop, as the Dispatch modal does, and read it once it
-  // has finished (no live output stream is involved).
   const started = await desktop.window.evaluate(
     async ({ id, projectId, worktreeId }) => {
       const loaded = await window.pipelines.get(id);
@@ -1579,7 +1492,6 @@ test('task_diff_get returns the combined worktree diff and cuts the patch at its
   const lines = (count) =>
     `${Array.from({ length: count }, (_, index) => line(index)).join('\n')}\n`;
   mkdirSync(dir, { recursive: true });
-  // a.txt and c.txt are small; b.txt alone is larger than the patch bound.
   writeFileSync(path.join(dir, 'a.txt'), lines(3));
   writeFileSync(path.join(dir, 'b.txt'), lines(500));
   writeFileSync(path.join(dir, 'c.txt'), lines(3));
@@ -1607,8 +1519,6 @@ test('task_diff_get returns the combined worktree diff and cuts the patch at its
     expect(
       diff.files.find((file) => file.path === 'hosted-diff/b.txt'),
     ).toMatchObject({ insertions: 500, deletions: 0 });
-    // Patches are read in roster order until the bound: a whole, b cut, and
-    // c never read.
     expect(Buffer.byteLength(diff.patch, 'utf8')).toBeLessThanOrEqual(
       MAX_PATCH_BYTES,
     );
@@ -1624,7 +1534,6 @@ test('task_diff_get returns the combined worktree diff and cuts the patch at its
 
 test('task_pull_request_get answers no pull request for a worktree without a GitHub remote', async () => {
   test.setTimeout(60_000);
-  // No remote at all, so nothing can reach GitHub.
   expect(
     execFileSync('git', ['remote'], {
       cwd: demoWorktreePath(),
@@ -1662,7 +1571,6 @@ test('the desktop refuses forbidden effects from a valid delegated hosted sessio
     .sort();
   expect(tabsBefore).toContain(SEEDED_CHAT.id);
   try {
-    // The session is authorized: an allowlisted read works.
     const snapshot = await settle(
       session.transport.invoke('desktop:session-snapshot'),
     );
@@ -1686,8 +1594,6 @@ test('the desktop refuses forbidden effects from a valid delegated hosted sessio
     const archive = await settle(
       session.transport.invoke('chat:command', {
         ...envelope,
-        // A hosted archive names only the tab (CAN-7446): keeping the
-        // session is refused.
         command: {
           type: 'chat.archive_tab',
           tabId: SEEDED_CHAT.id,
@@ -1710,7 +1616,6 @@ test('the desktop refuses forbidden effects from a valid delegated hosted sessio
     expect(fullAccess.ok).toBe(false);
     expect(fullAccess.message).toMatch(HOST_PROFILE_REFUSAL);
 
-    // Refusals leave the seeded chat untouched and the session usable.
     const after = await settle(
       session.transport.invoke('desktop:session-snapshot'),
     );
@@ -1728,7 +1633,6 @@ test('the desktop refuses forbidden effects from a valid delegated hosted sessio
   }
 });
 
-/** The worktrees the desktop lists for the demo project. */
 async function demoWorktrees() {
   const { items } = await desktop.window.evaluate(() =>
     window.api.loadProjects(),
@@ -1743,10 +1647,6 @@ function archivedContainers(projectId) {
   );
 }
 
-/**
- * Waits for one archived container that `matches`, expects it locked, and
- * returns it.
- */
 async function expectLockedArchive(projectId, matches) {
   let containers = [];
   try {
@@ -1772,11 +1672,6 @@ async function expectLockedArchive(projectId, matches) {
   return containers.find(matches);
 }
 
-/**
- * Calls a tool that always asks first (`task_delete`): confirms the pending
- * action as the signed-in person, then retries the same call with the same
- * arguments until it settles.
- */
 async function callConfirmed(name, args) {
   let result = await agentA.call(name, args);
   if (result.structuredContent?.code !== 'confirmation_required') return result;
@@ -1827,7 +1722,6 @@ test('task_chat_archive and task_delete archive chats and tasks on the computer 
   const worktree = (await demoWorktrees()).find((row) => !before.has(row.uuid));
   expect(worktree, 'the created task has a worktree').toBeTruthy();
   const scope = workspaceRoot(WORKSPACE_ID);
-  // A new worktree's chats are stored under its UUID.
   const storageKey = worktree.storageKey ?? worktree.uuid;
   const archivedTabIds = () =>
     readChatStorageIndexes(scope, storageKey).archive.archived.map(
@@ -1841,7 +1735,6 @@ test('task_chat_archive and task_delete archive chats and tasks on the computer 
   const liveBefore = liveTabIds();
   expect(archivedTabIds()).toEqual([]);
 
-  // One chat archived: its tab leaves the live index for the archive one.
   const archivedChat = await agentA.ok('task_chat_archive', {
     host: target.host,
     taskId: created.taskId,
@@ -1861,8 +1754,6 @@ test('task_chat_archive and task_delete archive chats and tasks on the computer 
   expect(liveBefore).toContain(archivedTab);
   expect(liveTabIds()).not.toContain(archivedTab);
 
-  // The last chats may be archived too. The task stays, and the desktop
-  // shows its empty state: one fresh, empty chat in place of the archived ones.
   const remaining = await chatIdsOf(created.taskId);
   expect(remaining).toContain(created.chatId);
   for (const chatId of remaining) {
@@ -1882,10 +1773,14 @@ test('task_chat_archive and task_delete archive chats and tasks on the computer 
           taskId: created.taskId,
         })
       ).chats;
-      return emptyState.some((chat) => remaining.includes(chat.chatId));
+      return {
+        archived: emptyState.filter((chat) => remaining.includes(chat.chatId))
+          .length,
+        fresh: emptyState.filter((chat) => !remaining.includes(chat.chatId))
+          .length,
+      };
     }, TOOL_POLL)
-    .toBe(false);
-  expect(emptyState, JSON.stringify(emptyState)).toHaveLength(1);
+    .toEqual({ archived: 0, fresh: 1 });
   expect(emptyState[0]).toMatchObject({ title: 'New Chat', lastTurn: null });
   expect(archivedTabIds()).toEqual(expect.arrayContaining(liveBefore));
   const [freshTab, ...otherTabs] = readChatStorageTabs(scope, storageKey).tabs;
@@ -1896,7 +1791,6 @@ test('task_chat_archive and task_delete archive chats and tasks on the computer 
     worktree.uuid,
   );
 
-  // A delete is refused before it asks or writes; the task is unchanged.
   expectToolError(
     await agentA.call('task_delete', {
       host: target.host,
@@ -1910,7 +1804,6 @@ test('task_chat_archive and task_delete archive chats and tasks on the computer 
     worktree.uuid,
   );
 
-  // The task archives as locked, and its branch stays.
   const archivedTask = await callConfirmed('task_delete', {
     host: target.host,
     taskId: created.taskId,
@@ -1936,8 +1829,6 @@ test('task_chat_archive and task_delete archive chats and tasks on the computer 
     WORKSPACE_ID,
     (row) => row.kind === 'worktree' && row.id === worktree.uuid,
   );
-  // The branch the archive recorded (the checkout's own, which a turn may
-  // have renamed) is still in the repository.
   expect(container.branchName).toBeTruthy();
   expect(
     execFileSync('git', ['branch', '--list', container.branchName], {
@@ -1946,7 +1837,6 @@ test('task_chat_archive and task_delete archive chats and tasks on the computer 
     }).trim(),
   ).not.toBe('');
 
-  // A no-repository task archives as locked too.
   const projects = await agentA.ok('project_list', {
     host: target.host,
     limit: 50,
@@ -2008,7 +1898,6 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
   const slack = await open('slack');
   const agents = await open();
   const channelSessions = [];
-  // The caller's tab ID is per Slack thread and per sender.
   const slackThread = `slack-thread-${randomBytes(6).toString('hex')}`;
   const thread = `${slackThread}-sender-a`;
   const otherSender = `${slackThread}-sender-b`;
@@ -2037,8 +1926,6 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
     expect(read.ok, read.message).toBe(true);
     return read.value;
   };
-  // A settled turn in an open tab: no `closed`, and nothing armed or pending.
-  // Watcher facts are reported only where this computer may wake the web.
   const NO_WATCHERS = { armedThisTurn: false, pending: false };
   const expectSettledOpen = async (userMessageId, chatId = thread) => {
     const settled = await status(userMessageId, chatId);
@@ -2052,20 +1939,17 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
       )
     ).entries.filter((entry) => entry.title === 'Slack conversations');
   try {
-    // Off by default: refused, and nothing is created.
     const off = await send(slack, 'slack-message-0', 'Are you there?');
     expect(off.ok, off.message).toBe(true);
     expect(off.value).toMatchObject({ outcome: 'rejected' });
     expect(await slackEntries()).toEqual([]);
 
-    // The Orchestrator's own model here differs from the worktree default.
     await desktop.window.evaluate(() =>
       window.api.savePreferences({
         slackOrchestratorRequestsEnabled: true,
         appAdvisorModel: 'sonnet',
       }),
     );
-    // An agents session never reaches the Orchestrator, gate or not.
     const fromAgents = await send(agents, 'slack-message-0', 'Are you there?');
     expect(fromAgents.ok).toBe(false);
     expect(fromAgents.message).toMatch(HOST_PROFILE_REFUSAL);
@@ -2087,8 +1971,6 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
     expect(sent.value).toMatchObject({ outcome: 'applied', entityId: thread });
     const entryId = sent.value.worktreeId;
     expect(entryId).toMatch(/\S/);
-    // The turn completes and its tab stays open in the Slack conversations
-    // entry, so the person finds the answer there.
     await expect
       .poll(() => status('slack-message-1'), { ...POLL, timeout: 90_000 })
       .toMatchObject({ state: 'completed', worktreeId: entryId });
@@ -2100,12 +1982,9 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
           worktreeId,
         )
       ).tabsFile.tabs.find((tab) => tab.id === chatId);
-    // Open, and carrying no marker that would close it later.
     expect((await tabOf(entryId, thread))?.autoArchive).not.toBe(true);
-    // Its status reads it open, not closed, with nothing armed or pending.
     await expectSettledOpen('slack-message-1');
 
-    // The Slack sender, verified, on the Orchestrator's own model.
     const page = await settle(
       slack.transport.invoke('chat:get-transcript-page', {
         projectId: 'app-advisor',
@@ -2124,7 +2003,6 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
       'Three pull requests merged.',
     );
 
-    // A resend to the open tab starts nothing.
     const resentOpen = await send(
       slack,
       'slack-message-1',
@@ -2135,8 +2013,6 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
       worktreeId: entryId,
     });
 
-    // The person closes the thread's tab. A resend then starts nothing and
-    // reopens nothing; the thread's next message restores the same tab.
     const closedByPerson = await desktop.window.evaluate(
       ({ worktreeId, tabId }) =>
         window.api.chat.command({
@@ -2160,7 +2036,6 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
     });
     expect(await status('slack-message-1')).toMatchObject({ closed: true });
 
-    // The thread's next message restores the same tab in the same entry.
     const second = `Canopy-CSLACK${randomBytes(4).toString('hex')}`;
     await registerScenario(DEFAULT_MOCK_BASE_URL, second, {
       llm: {
@@ -2180,10 +2055,8 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
       .poll(() => status('slack-message-2'), { ...POLL, timeout: 90_000 })
       .toMatchObject({ state: 'completed', worktreeId: entryId });
     await expectSettledOpen('slack-message-2');
-    // Restored open, under the same ID, with no marker carried over.
     expect((await tabOf(entryId, thread))?.autoArchive).not.toBe(true);
 
-    // Another person asking in the same Slack thread gets their own tab.
     const third = `Canopy-CSLACK${randomBytes(4).toString('hex')}`;
     await registerScenario(DEFAULT_MOCK_BASE_URL, third, {
       llm: {
@@ -2215,8 +2088,6 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
         window.api.chat.getState({ projectId: 'app-advisor', worktreeId }),
       entryId,
     );
-    // One tab for each person's thread, both still open. Any other tab is
-    // the empty one the Orchestrator window opens on an entry with none open.
     const tabs = [
       ...state.tabsFile.tabs,
       ...state.archives.map((archive) => ({
@@ -2236,7 +2107,6 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
         [otherSender, false],
       ]),
     );
-    // The thread ran on the Orchestrator's own model, not the worktree one.
     expect(state.tabsFile.tabs.find((tab) => tab.id === thread)?.model).toBe(
       'sonnet',
     );
@@ -2249,8 +2119,6 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
       ).toBe(0);
     }
 
-    // Deleted by the person: the next Slack message makes a new entry under
-    // a new ID, never reusing the deleted one's.
     await desktop.window.evaluate(
       (entryId) =>
         window.api.workEntries.delete({ projectId: 'app-advisor', entryId }),
@@ -2277,14 +2145,11 @@ test('a Slack session reaches the Orchestrator only behind its gate, in one Slac
       .toMatchObject({ state: 'completed', worktreeId: newEntryId });
     await expectSettledOpen('slack-message-4');
 
-    // A Slack session reads no other entry, and no ordinary project.
     const elsewhere = await settle(
       slack.transport.invoke('desktop:session-snapshot'),
     );
     expect(elsewhere.ok).toBe(false);
 
-    // Telegram and the webhook each land in their own conversations entry,
-    // never Slack's, and their tab stays open there after the turn.
     for (const [client, title] of [
       ['telegram', 'Telegram conversations'],
       ['webhook', 'Webhook messages'],
@@ -2391,7 +2256,6 @@ test("an ambient Slack turn runs read-only: a task creation and a file read are 
     expiresAt: Date.now() + 5 * 60_000,
     firstPartyClient: 'slack',
   });
-  // The owner's tab for the thread; the web derives it from the owner.
   const thread = `slack-thread-${randomBytes(6).toString('hex')}-owner`;
   const send = (userMessageId, text, ambient) =>
     settle(
@@ -2430,9 +2294,29 @@ test("an ambient Slack turn runs read-only: a task creation and a file read are 
     expect(page.ok, page.message).toBe(true);
     return JSON.stringify(page.value.messages);
   };
-  // `AMBIENT_TURN_TOOL_REFUSAL` in ambient-turn-policy.ts.
   const REFUSAL = "Not available while answering someone else's Slack message.";
   const refusals = (text) => text.split(REFUSAL).length - 1;
+  const toolResults = (text) => {
+    const blocks = JSON.parse(text).flatMap((message) => message.blocks ?? []);
+    const results = new Map(
+      blocks
+        .filter((block) => block.type === 'tool_result')
+        .map((block) => [block.toolUseId, block]),
+    );
+    return [
+      'Refused calls. Every tool call in the chat, with its saved result:',
+      ...blocks
+        .filter((block) => block.type === 'tool_use')
+        .map((call) => {
+          const result = results.get(call.toolUseId);
+          return `${call.toolName}: ${
+            result === undefined
+              ? 'no saved result'
+              : JSON.stringify(result.output ?? result).slice(0, 500)
+          }`;
+        }),
+    ].join('\n');
+  };
   const DISPATCH_ACTION = 'mcp__canopy_app_advisor__DispatchAction';
   const SEARCH_WATCHERS = 'mcp__canopy_app_advisor__SearchWatchers';
   try {
@@ -2464,7 +2348,6 @@ test("an ambient Slack turn runs read-only: a task creation and a file read are 
             stopReason: 'tool_use',
           },
           { text: '[[no-reply-needed]]', stopReason: 'end_turn' },
-          // The owner's own next turn in the same tab.
           {
             toolCalls: [{ name: SEARCH_WATCHERS, input: {} }],
             stopReason: 'tool_use',
@@ -2482,7 +2365,6 @@ test("an ambient Slack turn runs read-only: a task creation and a file read are 
     expect(sent.ok, sent.message).toBe(true);
     expect(sent.value).toMatchObject({ outcome: 'applied', entityId: thread });
     const entryId = sent.value.worktreeId;
-    // It completes without ever waiting on the owner: nothing asked.
     await expect
       .poll(
         async () => {
@@ -2493,23 +2375,27 @@ test("an ambient Slack turn runs read-only: a task creation and a file read are 
         { ...POLL, timeout: 90_000 },
       )
       .toBe('completed');
+    await expect(async () => {
+      const text = await transcript(entryId);
+      expect(refusals(text), toolResults(text)).toBe(3);
+    }).toPass(POLL);
     const afterAmbient = await transcript(entryId);
-    // The task creation, the file read and the watcher search: refused.
     expect(refusals(afterAmbient)).toBe(3);
     expect(afterAmbient).not.toContain('127.0.0.1');
 
-    // The owner's own next message in the thread is a turn of their own.
     const ownerId = `slack-message-${randomBytes(6).toString('hex')}`;
     const fromOwner = await send(ownerId, `[${ambient}] Yes, go ahead.`, false);
     expect(fromOwner.value).toMatchObject({ outcome: 'applied' });
     await expect
       .poll(() => status(ownerId), { ...POLL, timeout: 90_000 })
       .toMatchObject({ state: 'completed' });
+    await expect
+      .poll(() => transcript(entryId), POLL)
+      .toContain('Picking it up.');
     const afterOwner = await transcript(entryId);
     expect(afterOwner).toContain('Picking it up.');
     expect(refusals(afterOwner)).toBe(3);
 
-    // A send whose turn and message ID disagree is refused before any turn.
     const mismatched = await send(
       `slack-message-${randomBytes(6).toString('hex')}`,
       'Hello',
@@ -2577,7 +2463,6 @@ test('the desktop refuses expired, overlong and unpinned delegations and ends a 
   });
   expect(unpinned.ok).toBe(false);
 
-  // A short delegation: usable until it lapses, then the desktop ends it.
   const expiresAt = Date.now() + 5_000;
   const session = await openDelegatedTestSession({
     relay,
@@ -2637,8 +2522,6 @@ test('an expired trial refuses neither the next call on a pooled session nor a p
   expect(pooled?.purpose).toBe('control');
   expect(relay.connectedDeviceIds().has(pooled.relay_device_id)).toBe(true);
 
-  // Remote control no longer depends on subscription state, so a trial that
-  // ended in tier mode refuses nothing.
   await withRemoteControlDbClient((client) =>
     client.query(
       `UPDATE users SET trial_ends_at = clock_timestamp() - interval '1 day' WHERE id = $1`,
@@ -2706,12 +2589,9 @@ test('global slots: pooled calls share one slot, a fifth admission is refused, a
     return relayDeviceId;
   };
   try {
-    // Other pods hold the three free slots.
     const freeSlots = [0, 1, 2, 3].filter((slot) => slot !== ours[0].slot);
     for (const slot of freeSlots) await holdSlot(slot, 10 * 60_000);
 
-    // Five concurrent admissions: four tool calls share this pod's pooled
-    // session; the pairing needs a fifth slot and is refused, typed.
     const [pairing, ...calls] = await Promise.all([
       startHostedPairing(userA, desktop.deviceId),
       read(),
@@ -2729,8 +2609,6 @@ test('global slots: pooled calls share one slot, a fifth admission is refused, a
       (await readHostedLeases(userA.userId)).filter((l) => l.live),
     ).toHaveLength(4);
 
-    // Disconnect agents on the desktop: the pooled session ends and its
-    // slot is released.
     const rootDeviceId = await hostedRootDeviceId();
     await desktop.window.evaluate(
       (deviceId) => window.api.remoteControl.disconnectController(deviceId),
@@ -2746,15 +2624,11 @@ test('global slots: pooled calls share one slot, a fifth admission is refused, a
       )
       .toBe(false);
 
-    // Every slot held by live pods: a new session is refused with the typed
-    // capacity error after the bounded queue wait.
     const fourth = await holdSlot(ours[0].slot, 10 * 60_000);
     const refused = await read();
     expectToolError(refused, 'resource_exhausted', 'hosted_capacity');
     expect(refused.structuredContent.retryAfterSeconds).toBe(15);
 
-    // That holder crashes: its renewal stops, the lease lapses, and the
-    // next admission reclaims the slot without anyone releasing it.
     await withRemoteControlDbClient((client) =>
       client.query(
         `UPDATE hosted_remote_session_leases
@@ -2798,7 +2672,6 @@ test('another account cannot see, pair with, reach or remove this computer', asy
   expect(computersB.status).toBe(200);
   expect(computersB.body.computers).toEqual([]);
 
-  // B's root reaches only B's relay namespace: the computer is not there.
   const pairing = await startHostedPairing(userB, desktop.deviceId);
   expect(pairing.ok, JSON.stringify(pairing.body)).toBe(true);
   expect(await pairing.next()).toMatchObject({
@@ -2819,8 +2692,6 @@ test('another account cannot see, pair with, reach or remove this computer', asy
     desktop.deviceId,
   );
 
-  // A device of B on the relay never sees A's computer and cannot open a
-  // session to it, even with A's pinned host key.
   const { generateDeviceIdentity } = await import('@canopy/remote-session');
   const probe = await connectTestRelayDevice({
     relay,
@@ -2867,7 +2738,6 @@ test('removing the agents pairing on the desktop closes the pooled session and r
     .poll(async () => (await readHostedLeases(userA.userId)).length, POLL)
     .toBe(0);
 
-  // The link still exists, but the desktop no longer trusts the root.
   expectToolError(await read(), 'host_unreachable');
   expect(
     (await readHostedLeases(userA.userId)).filter((l) => l.live),

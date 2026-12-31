@@ -15,30 +15,17 @@ import {
   type TaskReplyTurnLike,
 } from '@/lib/bot-task-results';
 
-/**
- * The transcript a chat list is showing, live or archived (CAN-9060). Cards
- * inside it read its rows and reveal one of them through it, so a card in an
- * archived transcript resolves the same rows the person sees.
- */
 export interface DisplayedTranscript {
   readonly messages: () => readonly TaskReplyRowLike[];
-  /** The loaded window's turn summaries, which name its unloaded rows. */
   readonly turns: () => readonly TaskReplyTurnLike[] | undefined;
-  /** Each loaded row's transcript ordinal, which places it against a gap. */
   readonly ordinals: () => TaskReplyOrdinals | undefined;
   readonly subscribe: (listener: () => void) => () => void;
-  /**
-   * Scrolls the transcript to a loaded message and highlights it: its own
-   * item, or its row inside the turn that holds it (an inline reply), which
-   * the reveal opens first when the turn or a step row folds it away.
-   */
   readonly reveal: (messageId: string) => void;
 }
 
 export const DisplayedTranscriptContext =
   createContext<DisplayedTranscript | null>(null);
 
-/** The chat list's side: a stable transcript handle over its current rows. */
 export function useDisplayedTranscriptHandle(
   messages: readonly TaskReplyRowLike[],
   turns: readonly TaskReplyTurnLike[] | undefined,
@@ -86,10 +73,6 @@ export interface DisplayedTaskReply {
   readonly reveal: ((messageId: string) => void) | null;
 }
 
-/**
- * A work card's side: the reply of the task chat `identity` names in the
- * transcript the card is shown in. Outside a chat list there is none.
- */
 export function useDisplayedTaskReply(
   identity: TaskReplyIdentity | null,
 ): DisplayedTaskReply {

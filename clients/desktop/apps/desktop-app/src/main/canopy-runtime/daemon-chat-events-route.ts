@@ -1,7 +1,7 @@
 import {
   runAgentHostRead,
+  toCanopyClientError,
   type AgentHostReadAttempt,
-  type CanopyClientStreamFrame,
 } from '@canopy/core-client';
 import type {
   CanopyHandlerContext,
@@ -12,62 +12,81 @@ import {
   selectAgentHostRoute,
   type AgentHostRoute,
 } from '@canopy/desktop-shared/node/agent-host-route/selector';
-import {
-  IPC_CHANNELS,
-  type ChatQueueUpdatedEvent,
-  type ChatStateChangedEvent,
-} from '@canopy/desktop-shared/types';
-import { BrowserWindow } from 'electron';
+import type { ChatStateChangedEvent } from '@canopy/desktop-shared/types';
 import type {
+  CanopyErrorPayload,
   CanopyStreamCursor,
-  CanopyStreamEnd,
-  CanopyStreamItem,
-  CanopyStreamParams,
 } from '@canopy/protocol/canopy-core';
+import { logMainProcessWarn } from '../lib/main-process-logging';
+import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
 import {
-  isOutboundMessageBlocked,
-  recordWebContentsSend,
-  runRendererDeliveryBarriers,
-} from '../lib/web-contents-send';
-import { isRemoteBridgeSender } from '../remote-control/host/bridge-window';
-import { readDaemonChatQueueSnapshot } from './daemon-chat-live-turns-route';
-import { staleCoworkChatQueue } from '../services/cowork-chat-queue-stale';
+  noteDaemonChatChange,
+  noteDaemonChatConnected,
+} from './daemon-chat-activity';
 import { refuseUnservedChatReader } from './daemon-routable-caller';
+import { daemonTakeovers, type DaemonTakeovers } from './daemon-takeovers';
+import { followDaemonChatCosts } from './daemon-chat-cost-updates';
+import {
+  withPushedFilePaths,
+  type DataRootSpellings,
+} from './daemon-chat-pushed-file-paths';
 import { daemonLegacyChatEvent } from './daemon-chat-view';
+import { createTurnRecordRelay } from './daemon-chat-turn-records-route';
+import {
+  daemonChatCommitFeed,
+  type DaemonChatCommitFeed,
+} from './daemon-chat-commits';
 import {
   createChatRetryBannerRelay,
   type ChatRetryBannerEvent,
 } from './daemon-chat-retry-banner';
+import { relayUsageLimitNotices } from './daemon-usage-limit-notice';
+import { readHostedTurnSettings } from './daemon-chat-hosted-turn-settings';
+import { stalePlanSummariesOnChatEvent } from './daemon-chat-plan-review-list';
+import {
+  notePlanReviewsPushed,
+  openPlanReviewPush,
+} from './daemon-chat-plan-push';
+import {
+  notePushedSettings,
+  readPushedSettings,
+} from './daemon-chat-window-plugins';
+import {
+  framesInOrder,
+  openLiveAttachments,
+  type LiveAttachmentsOptions,
+} from './daemon-chat-live-attachments';
+import { unwiredStoredAttachments } from './daemon-chat-stored-attachments';
 import {
   chatHostPlatform,
   openDaemonChatSession,
   typedChatDaemonError,
 } from './daemon-chat-session';
+import {
+  pauseBeforeReopen,
+  reopenDelayMs,
+  untilAnyAborted,
+  type OnReconnected,
+} from './chat-events-reopen';
+import { isLegacyChatEvent, type ChatEventsItem } from './legacy-chat-events';
+import {
+  createSharedChatEvents,
+  sharesAllChatEvents,
+  type ChatEventsFrame,
+  type ChatEventsParams,
+  type OpenChatEvents,
+} from './shared-daemon-chat-events';
+import {
+  createChatQueueRefresh,
+  electronQueueRefresh,
+  sendLocalTurnRecord,
+  type ChatQueueRefreshOptions,
+} from './window-chat-queue-push';
+import {
+  catchUpWindowChats,
+  type CatchUpWindowChats,
+} from './window-chat-catch-up';
 
-/*
- * CAN-9199 S26: `core.chat.events` follows the agent host route. Under
- * `in_process`, which production compiles to, main's ChatStateService and
- * replay log answer as before. Under `daemon` the stream opens on the
- * daemon's chat host over main's own daemon session and nowhere else: main
- * holds no chat store then, so a daemon that was never reached ends the open
- * typed instead of falling back, and a reached daemon's refusal stays typed.
- * The daemon's cursors are kept (`emitAt`), so a cursor from the daemon's
- * `core.chat.snapshot.get` resumes here. Main's workflow scope filter
- * (`withVisibleWorkflowChatEvents`) still runs around it, and main's legacy
- * chat push still captures each batch; it gets the portable batch the daemon
- * sent, with host paths, hidden content and queued bodies left out.
- *
- * CAN-9199 read admission: only main's windows, relay surfaces, read-only
- * features, legacy chat push and initiated presentation open the stream on
- * the daemon; any other caller is refused before the daemon is called.
- */
-
-type ChatEventsItem = CanopyStreamItem<'core.chat.events'>;
-type ChatEventsEnd = CanopyStreamEnd<'core.chat.events'>;
-type ChatEventsParams = CanopyStreamParams<'core.chat.events'>;
-type ChatEventsFrame = CanopyClientStreamFrame<ChatEventsItem, ChatEventsEnd>;
-
-/** Platforms whose chat events follow the agent host route; win32 included (CAN-5771 D19). */
 export const DAEMON_CHAT_EVENTS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -76,27 +95,32 @@ export const DAEMON_CHAT_EVENTS_PLATFORMS: Readonly<
   win32: true,
 };
 
-/** The daemon's side of a routed stream; tests inject one. */
+export interface ChatEventsConnection {
+  readonly signal: AbortSignal;
+  replace(): void;
+}
+
 export interface DaemonChatEventsSession {
   open(
     params: ChatEventsParams,
     options: {
       readonly signal: AbortSignal;
       readonly onFrame: (frame: ChatEventsFrame) => void;
+      readonly onConnection?: (connection: ChatEventsConnection) => void;
     },
     attempt: AgentHostReadAttempt,
   ): Promise<{ close(): void }>;
+  readonly onReconnected?: OnReconnected;
+  readonly takeovers?: DaemonTakeovers;
 }
 
-/** Runs before a batch is emitted; the result takes its assigned cursor. */
 export type ChatEventCapture = (
   event: ChatStateChangedEvent,
 ) => ((cursor: CanopyStreamCursor | null) => void) | void;
 
 export interface ChatEventsRoute {
-  /** Whether this open goes to the daemon. */
   selected(): boolean;
-  /** Opens the stream on the daemon, forwarding its frames to `sink`. */
+  waitToReopen(signal: AbortSignal, attempt: number): Promise<void>;
   open(
     params: ChatEventsParams,
     context: CanopyHandlerContext,
@@ -109,208 +133,61 @@ export interface ChatEventsRouteOptions {
   readonly route?: () => AgentHostRoute;
   readonly platform?: () => PlatformOperatingSystem | null;
   readonly daemon?: DaemonChatEventsSession;
-  /** CAN-9199 CQ-2a: the queue push's daemon read and window send; tests inject one. */
   readonly queueRefresh?: ChatQueueRefreshOptions;
-  /** CAN-9908: the retry banner push's window send; tests inject one. */
+  readonly storedSettings?: typeof readHostedTurnSettings;
+  readonly settingsWaitMs?: number;
   readonly retryBanner?: (event: ChatRetryBannerEvent) => void;
+  readonly turnRecords?: (event: ChatStateChangedEvent) => void;
+  readonly commits?: DaemonChatCommitFeed;
+  readonly liveAttachments?: LiveAttachmentsOptions;
+  readonly dataRoots?: () => Promise<DataRootSpellings>;
+  readonly catchUpWindows?: CatchUpWindowChats;
 }
 
-type QueueScope = { readonly projectId: string; readonly worktreeId: string };
+export { isLegacyChatEvent } from './legacy-chat-events';
+export {
+  createChatQueueRefresh,
+  deliverLocalChatQueueUpdate,
+  deliverLocalTurnRecord,
+  type ChatQueueRefreshOptions,
+} from './window-chat-queue-push';
 
-/** CAN-9199 CQ-2a: where the queue push reads and whom it tells. */
-export interface ChatQueueRefreshOptions {
-  readonly read: (
-    scope: QueueScope,
-  ) => Promise<readonly ChatQueueUpdatedEvent[] | null>;
-  readonly send: (event: ChatQueueUpdatedEvent) => void;
-  /** A batch changed this scope's queue, before it is read (CAN-9939). */
-  readonly changed?: (scope: QueueScope) => void;
-  readonly delayMs?: number;
-}
-
-/** The client main's legacy chat push opens `core.chat.events` as. */
 const LEGACY_CHAT_PUSH_CLIENT = 'electron-main-chat-push';
 
-/**
- * CAN-9199 CQ-2a: the daemon queue push carries this computer's host paths
- * (attachments, file references), so it is local-only: it goes to this
- * computer's own windows, never a Remote Control bridge, and through the
- * outbound gate, delivery barriers and send counter but not the send
- * observers Remote Control mirrors a window's pushes from (Ruling 17:46 Q2).
- */
-export function deliverLocalChatQueueUpdate(
-  windows: readonly Pick<BrowserWindow, 'isDestroyed' | 'webContents'>[],
-  event: ChatQueueUpdatedEvent,
-  isBridge: (contents: { id: number }) => boolean = isRemoteBridgeSender,
-): void {
-  const channel = IPC_CHANNELS.chatQueueUpdated;
-  if (isOutboundMessageBlocked(channel, [event])) return;
-  for (const window of windows) {
-    if (window.isDestroyed()) continue;
-    const { webContents } = window;
-    if (webContents.isDestroyed() || isBridge(webContents)) continue;
-    runRendererDeliveryBarriers(webContents, channel);
-    try {
-      webContents.send(channel, event);
-    } catch {
-      // A closing window misses one push; it pulls the queue when it opens.
-      continue;
-    }
-    recordWebContentsSend(webContents, channel, [event]);
-  }
-}
+const CHAT_EVENTS_CLIENT = 'electron-main:chat-events';
 
-/** Production: this computer's queue snapshot (host paths, as in process). */
-const electronQueueRefresh: ChatQueueRefreshOptions = {
-  read: (scope) => readDaemonChatQueueSnapshot(scope),
-  send: (event) => {
-    deliverLocalChatQueueUpdate(BrowserWindow.getAllWindows(), event);
-  },
-  changed: (scope) => {
-    staleCoworkChatQueue(scope.projectId);
-  },
-};
+let everyChatConnection = new AbortController();
 
-/**
- * CAN-9199 CQ-2a: under the daemon route main holds no queue, so its
- * `chatQueueUpdated` push is rebuilt from the daemon. A batch that patches a
- * chat runtime (every durable queue change commits one) schedules one
- * debounced, single-flight `core.chat.queue.snapshot.get` of its scope; each
- * snapshot goes to the windows, and a touched chat the snapshot leaves out
- * goes as an empty queue. Nothing is kept once sent. A failed read pushes
- * nothing; windows still pull `chat:queue-get-snapshot`.
- */
-export function createChatQueueRefresh(
-  options: ChatQueueRefreshOptions,
-): (event: ChatStateChangedEvent) => void {
-  const scopes = new Map<
-    string,
-    {
-      scope: QueueScope;
-      chats: Set<string>;
-      timer?: ReturnType<typeof setTimeout>;
-      running?: boolean;
-    }
-  >();
-  const schedule = (key: string): void => {
-    const entry = scopes.get(key);
-    if (!entry || entry.timer || entry.running) return;
-    entry.timer = setTimeout(() => void run(key), options.delayMs ?? 50);
-    entry.timer.unref?.();
-  };
-  const run = async (key: string): Promise<void> => {
-    const entry = scopes.get(key);
-    if (!entry) return;
-    entry.timer = undefined;
-    entry.running = true;
-    const chats = entry.chats;
-    entry.chats = new Set();
-    let failed = false;
-    let newerDuringFailure = false;
-    try {
-      // Null: the route left the daemon, so there is no daemon queue to tell.
-      const snapshots = (await options.read(entry.scope)) ?? null;
-      if (snapshots === null) chats.clear();
-      for (const snapshot of snapshots ?? []) {
-        chats.delete(snapshot.chatId);
-        options.send(snapshot);
-      }
-      for (const chatId of chats)
-        options.send({ ...entry.scope, chatId, queue: [] });
-    } catch {
-      // Nothing pushed. The failed read's chats go back ahead of any that
-      // arrived meanwhile, keeping their order. Batches that arrived during
-      // the read get one follow-up; with nothing newer the chats wait for the
-      // scope's next change (no retry loop), and windows still pull.
-      failed = true;
-      const newer = entry.chats;
-      newerDuringFailure = newer.size > 0;
-      entry.chats = new Set([...chats, ...newer]);
-    } finally {
-      entry.running = false;
-      if (!failed || newerDuringFailure) {
-        if (entry.chats.size > 0) schedule(key);
-        else scopes.delete(key);
-      }
-    }
-  };
-  return (event): void => {
-    const chatIds = event.changes.flatMap((change) =>
-      change.type === 'runtime.patched' ? [change.chatId] : [],
-    );
-    if (chatIds.length === 0) return;
-    const scope = { projectId: event.projectId, worktreeId: event.worktreeId };
-    options.changed?.(scope);
-    const key = JSON.stringify([scope.projectId, scope.worktreeId]);
-    const entry = scopes.get(key) ?? { scope, chats: new Set<string>() };
-    for (const chatId of chatIds) entry.chats.add(chatId);
-    scopes.set(key, entry);
-    schedule(key);
-  };
-}
-
-/** Electron main's chat events on its own daemon session. */
 export const electronDaemonChatEvents: DaemonChatEventsSession = {
-  open: async (params, options, attempt) => {
-    const client = await openDaemonChatSession('electron-main:chat-events', [
-      'core.chat.read',
-    ]);
+  open: async (params, { signal, onFrame, onConnection }, attempt) => {
+    const lifetime = everyChatConnection;
+    const client = await (params.scope === 'all'
+      ? openDaemonChatSession(
+          CHAT_EVENTS_CLIENT,
+          ['core.chat.read', 'core.chat.events.all'],
+          lifetime.signal,
+        )
+      : openDaemonChatSession(CHAT_EVENTS_CLIENT, ['core.chat.read']));
     attempt.markReached();
-    return client.openStream('core.chat.events', params, options);
+    onConnection?.({
+      signal: client.signal,
+      replace: () => {
+        if (everyChatConnection === lifetime)
+          everyChatConnection = new AbortController();
+        lifetime.abort();
+      },
+    });
+    return client.openStream('core.chat.events', params, { signal, onFrame });
   },
+  onReconnected: async (listener) =>
+    (await import('./electron-daemon-access')).onElectronDaemonLeaseActive(
+      listener,
+    ),
+  takeovers: daemonTakeovers,
 };
 
-/** Every change a legacy `ChatStateChangedEvent` carries; exhaustive by type. */
-const LEGACY_CHANGE_TYPES: Readonly<
-  Record<ChatStateChangedEvent['changes'][number]['type'], true>
-> = {
-  'archive.read_state_changed': true,
-  'archive.removed': true,
-  'archive.upserted': true,
-  'chat.initiated': true,
-  'delegation.card_state_updated': true,
-  'message.removed': true,
-  'messages.omitted': true,
-  'messages.replaced': true,
-  'message.upserted': true,
-  'pending_question.removed': true,
-  'pending_question.upserted': true,
-  'runtime.patched': true,
-  'tab.active_changed': true,
-  'tab.metadata_patched': true,
-  'tab.order_changed': true,
-  'tab.removed': true,
-  'tab.upserted': true,
-  'transcript.updated': true,
-};
-
-const isLegacyChangeType = (
-  type: unknown,
-): type is keyof typeof LEGACY_CHANGE_TYPES =>
-  typeof type === 'string' &&
-  Object.prototype.hasOwnProperty.call(LEGACY_CHANGE_TYPES, type);
-
-/**
- * Whether a daemon batch reads as the legacy push's event: the committed
- * envelope, and only change types the legacy push applies. The daemon's
- * batch is the portable projection of that event (host-only fields left
- * out), the documented limit of the legacy push under the daemon route.
- */
-export function isLegacyChatEvent(
-  item: ChatEventsItem,
-): item is ChatEventsItem & ChatStateChangedEvent {
-  return (
-    item.schemaVersion === 1 &&
-    item.eventId.length > 0 &&
-    item.projectId.length > 0 &&
-    item.worktreeId.length > 0 &&
-    Number.isSafeInteger(item.baseRevision) &&
-    Number.isSafeInteger(item.revision) &&
-    item.revision > item.baseRevision &&
-    item.changes.length > 0 &&
-    item.changes.every((change) => isLegacyChangeType(change.type))
-  );
-}
+const isRefusedOnConnection = (error: CanopyErrorPayload | null): boolean =>
+  error?.kind === 'permission_denied' && error.retry.kind === 'never';
 
 const UNREADABLE_BATCH = {
   kind: 'internal' as const,
@@ -318,7 +195,39 @@ const UNREADABLE_BATCH = {
   retry: { kind: 'never' as const },
 };
 
-/** The chat events route over the agent host route and the platform map. */
+const MAIN_ONLY_FILE_FIELDS = ['filePath', 'fileDiffContext'] as const;
+
+function withoutFileFields<Value extends object>(value: Value): Value {
+  const portable = { ...value };
+  for (const field of MAIN_ONLY_FILE_FIELDS)
+    Reflect.deleteProperty(portable, field);
+  return portable;
+}
+
+function withoutFileTabFields(item: ChatEventsItem): ChatEventsItem {
+  return {
+    ...item,
+    changes: item.changes.map((change) => {
+      if (change.type === 'tab.upserted')
+        return { ...change, tab: withoutFileFields(change.tab) };
+      if (change.type === 'tab.metadata_patched')
+        return { ...change, patch: withoutFileFields(change.patch) };
+      return change;
+    }),
+  };
+}
+
+function readableEvent(
+  item: ChatEventsItem,
+): ChatStateChangedEvent | undefined {
+  if (!isLegacyChatEvent(item)) return undefined;
+  try {
+    return daemonLegacyChatEvent(item);
+  } catch {
+    return undefined;
+  }
+}
+
 export function createChatEventsRoute(
   options: ChatEventsRouteOptions = {},
 ): ChatEventsRoute {
@@ -329,69 +238,234 @@ export function createChatEventsRoute(
     options.queueRefresh ?? electronQueueRefresh,
   );
   const relayRetryBanners = createChatRetryBannerRelay(options.retryBanner);
+  const readStored =
+    options.storedSettings ??
+    (options.daemon ? undefined : readHostedTurnSettings);
+  const relayTurnRecords =
+    options.turnRecords ?? createTurnRecordRelay(sendLocalTurnRecord);
+  const commitFeed = options.commits ?? daemonChatCommitFeed;
+  const { dataRoots } = options;
+  const catchUpWindows =
+    options.catchUpWindows ?? (options.daemon ? undefined : catchUpWindowChats);
+  const { takeovers } = daemon;
+  let takeoversAnswered = takeovers?.count() ?? 0;
+  let windowsAreBehind = false;
+  let refusedOn: ChatEventsConnection | undefined;
+  let lastAsk: { reached: boolean; answeredAt?: number } | undefined;
+  const openOwn: OpenChatEvents = async (params, { signal, onFrame }) => {
+    let connection: ChatEventsConnection | undefined;
+    const ask: NonNullable<typeof lastAsk> = { reached: false };
+    if (params.scope === 'all') lastAsk = ask;
+    const noteEnd = (error: CanopyErrorPayload | null): void => {
+      if (params.scope !== 'all' || !isRefusedOnConnection(error)) return;
+      refusedOn = connection;
+      windowsAreBehind = true;
+      ask.answeredAt = performance.now();
+    };
+    try {
+      const stream = await runAgentHostRead({
+        operation: 'core.chat.events',
+        daemon: (attempt) =>
+          daemon.open(
+            params,
+            {
+              signal,
+              onFrame: (frame) => {
+                if (frame.kind === 'end') noteEnd(frame.error);
+                onFrame(frame);
+              },
+              onConnection: (opened) => {
+                connection = opened;
+                ask.reached = !opened.signal.aborted;
+              },
+            },
+            attempt,
+          ),
+      });
+      ask.answeredAt ??= performance.now();
+      return stream;
+    } catch (error) {
+      noteEnd(toCanopyClientError(error).payload);
+      throw error;
+    }
+  };
+  const openShared = createSharedChatEvents(openOwn);
+  const selected = (): boolean => {
+    if (route() !== 'daemon') return false;
+    const os = platform();
+    return os !== null && DAEMON_CHAT_EVENTS_PLATFORMS[os];
+  };
+  const replaceAfterTakeover = (): void => {
+    const count = takeovers?.count() ?? 0;
+    if (!refusedOn || refusedOn.signal.aborted || count === takeoversAnswered)
+      return;
+    takeoversAnswered = count;
+    refusedOn.replace();
+  };
+  const untilConnectionReplaced = async (
+    signal: AbortSignal,
+    refused: ChatEventsConnection,
+  ): Promise<void> => {
+    const stopListening = takeovers?.onTakeover(replaceAfterTakeover);
+    try {
+      replaceAfterTakeover();
+      await untilAnyAborted([signal, refused.signal]);
+    } finally {
+      stopListening?.();
+    }
+  };
+  const catchUpAfterRefusal = async (): Promise<void> => {
+    if (!windowsAreBehind || !catchUpWindows) return;
+    windowsAreBehind = false;
+    try {
+      await catchUpWindows(refreshQueues.ofChats);
+    } catch (error) {
+      windowsAreBehind = true;
+      logMainProcessWarn(
+        'Chats on screen could not all catch up after a takeover',
+        { error },
+      );
+    }
+  };
   return {
-    selected: (): boolean => {
-      if (route() !== 'daemon') return false;
-      const os = platform();
-      return os !== null && DAEMON_CHAT_EVENTS_PLATFORMS[os];
+    selected,
+    waitToReopen: async (signal, attempt): Promise<void> => {
+      if (refusedOn) await untilConnectionReplaced(signal, refusedOn);
+      const answeredAt = lastAsk?.answeredAt;
+      const servedMs =
+        answeredAt === undefined ? 0 : performance.now() - answeredAt;
+      await pauseBeforeReopen(
+        signal,
+        reopenDelayMs(attempt, servedMs),
+        selected() && !lastAsk?.reached ? daemon.onReconnected : undefined,
+      );
     },
     open: async (params, context, sink, capture): Promise<() => void> => {
       refuseUnservedChatReader('core.chat.events', context.caller);
       let ended = false;
-      // CAN-9199 CQ-2a: only main's own legacy push drives the queue push,
-      // so a window's direct stream never adds reads.
       const pushesQueues =
         context.caller.clientInstanceId === LEGACY_CHAT_PUSH_CLIENT;
-      const onFrame = (frame: ChatEventsFrame): void => {
+      const costs =
+        pushesQueues && !isChatStateConstructionAdmitted()
+          ? followDaemonChatCosts()
+          : undefined;
+      const endStream = (): void => {
+        ended = true;
+        if (pushesQueues) commitFeed.lost();
+        costs?.closed();
+      };
+      const files = pushesQueues
+        ? openLiveAttachments(
+            options.liveAttachments ??
+              (options.daemon ? { read: unwiredStoredAttachments } : {}),
+          )
+        : undefined;
+      const inOrder = framesInOrder();
+      const pass = (
+        frame: ChatEventsFrame,
+        event?: ChatStateChangedEvent,
+        settings?: Awaited<ReturnType<typeof readPushedSettings>>,
+      ): void => {
         if (ended) return;
         if (frame.kind === 'end') {
-          ended = true;
-          // At the daemon's cursor, so a resume from the end reaches it.
+          endStream();
           sink.endAt(frame.cursor, frame.outcome, frame.error ?? undefined);
           return;
         }
+        if (!event) {
+          endStream();
+          sink.end('error', UNREADABLE_BATCH);
+          handle?.close();
+          return;
+        }
         const { item } = frame;
-        if (!isLegacyChatEvent(item)) {
-          // Schema-valid items always pass; fail closed if one ever does not.
-          ended = true;
-          sink.end('error', UNREADABLE_BATCH);
-          handle?.close();
-          return;
-        }
-        let legacy: ChatStateChangedEvent;
-        try {
-          legacy = daemonLegacyChatEvent(item);
-        } catch {
-          ended = true;
-          sink.end('error', UNREADABLE_BATCH);
-          handle?.close();
-          return;
-        }
+        const legacy = event;
+        if (settings) notePushedSettings(legacy, settings);
         const settle = capture(legacy);
+        costs?.event(legacy);
         if (pushesQueues) {
-          refreshQueues(legacy);
+          relayUsageLimitNotices(legacy);
+          refreshQueues.afterEvent(legacy);
           relayRetryBanners(legacy);
+          stalePlanSummariesOnChatEvent(legacy);
+          noteDaemonChatChange({
+            projectId: legacy.projectId,
+            worktreeId: legacy.worktreeId,
+          });
+          relayTurnRecords(legacy);
+          commitFeed.commit(legacy);
         }
-        // Null is not an end: main's workflow filter skips a hidden batch
-        // without ending the stream. A real end runs the cleanup below.
-        // Direct subscribers have no legacy capture but still receive each item.
-        const cursor = sink.emitAt(frame.cursor, item);
+        const cursor = sink.emitAt(frame.cursor, withoutFileTabFields(item));
         settle?.(cursor);
+        if (settings) notePlanReviewsPushed(legacy, settings);
+      };
+      const onFrame = (frame: ChatEventsFrame): void => {
+        if (ended) return;
+        const event =
+          frame.kind === 'item' ? readableEvent(frame.item) : undefined;
+        const reading =
+          pushesQueues && readStored && event
+            ? readPushedSettings(event, readStored, options.settingsWaitMs)
+            : null;
+        let settings: Awaited<typeof reading> | undefined;
+        const readingSettings = reading?.then((answer): void => {
+          settings = answer;
+        });
+        let shown = event;
+        const spelling =
+          pushesQueues && dataRoots && event
+            ? withPushedFilePaths(event, dataRoots)
+            : undefined;
+        const spellingPaths = spelling?.then((answer): void => {
+          shown = answer;
+        });
+        const reads = [
+          event && files?.read(event),
+          readingSettings,
+          spellingPaths,
+        ].filter((read) => read !== undefined);
+        const wait =
+          reads.length > 1
+            ? Promise.all(reads).then(() => undefined)
+            : reads[0];
+        inOrder(wait, () => {
+          try {
+            pass(frame, shown, settings ?? undefined);
+          } catch {
+            if (ended) return;
+            endStream();
+            sink.end('error', UNREADABLE_BATCH);
+            handle?.close();
+          }
+        });
       };
       let handle: { close(): void } | undefined;
       try {
-        handle = await runAgentHostRead({
-          operation: 'core.chat.events',
-          daemon: (attempt) =>
-            daemon.open(params, { signal: context.signal, onFrame }, attempt),
-        });
+        const openEvents = sharesAllChatEvents(
+          params,
+          context.caller.clientInstanceId,
+        )
+          ? openShared
+          : openOwn;
+        handle = await openEvents(params, { signal: context.signal, onFrame });
       } catch (error) {
+        files?.close();
         throw typedChatDaemonError(error);
       }
       if (ended) handle.close();
+      else if (pushesQueues) {
+        noteDaemonChatConnected();
+        commitFeed.opened();
+        costs?.attached();
+        void catchUpAfterRefusal();
+      }
+      const closePlanPush = pushesQueues ? openPlanReviewPush() : undefined;
+      if (ended) closePlanPush?.();
       return (): void => {
-        ended = true;
+        if (!ended) endStream();
+        files?.close();
         handle?.close();
+        closePlanPush?.();
       };
     },
   };

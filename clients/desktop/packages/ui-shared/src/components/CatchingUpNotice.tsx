@@ -7,7 +7,6 @@ export interface CatchingUpNoticeProps {
   lagMs: number;
 }
 
-/** Returns the lag description that is visible for the current copy range. */
 export function catchingUpMessage(lagMs: number): string {
   if (!Number.isFinite(lagMs) || lagMs < 60_000) {
     return 'Updates are a few seconds behind the agent.';
@@ -21,10 +20,6 @@ export function catchingUpMessage(lagMs: number): string {
   return `Updates are about ${String(minutes)} minutes behind the agent.`;
 }
 
-/**
- * Renders only the visible copy range, so new lag samples within that range
- * leave the live region unchanged and do not cause another announcement.
- */
 export function CatchingUpNotice({
   lagMs,
 }: CatchingUpNoticeProps): JSX.Element {

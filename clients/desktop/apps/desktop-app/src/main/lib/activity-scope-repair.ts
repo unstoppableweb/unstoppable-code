@@ -1,19 +1,3 @@
-// ---------------------------------------------------------------------------
-// Repair of activity uploaded under the wrong scope before CAN-3515
-// (CAN-3517).
-//
-// Before CAN-3515 the sidebar selection chose where activity was uploaded, so
-// some organization-project work landed as the member's private rows and some
-// Personal work landed in an organization. The desktop is the authority on who
-// owns each local workspace, so once per workspace after upgrade the startup
-// sweep asks the server to move the member's rows to where they belong; the
-// server verifies everything before it moves anything and records every move.
-//
-// This module holds the pure decisions and the device-local ledger that makes
-// the repair run once per workspace. The coordinator
-// (`org-project-materialization.ts`) drives it.
-// ---------------------------------------------------------------------------
-
 import { mkdir, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type {
@@ -23,29 +7,16 @@ import type {
 import { CanopyCloudClientError } from '../canopy-cloud/client';
 import { writeFileAtomically } from './atomic-file';
 
-/** What the sweep does for one workspace's already-uploaded activity. */
 export type ActivityRepairTarget =
-  /**
-   * Converted into its current project (CAN-3418): the project's past moves
-   * with it, retried on every launch until the server has it.
-   */
   | { kind: 'converted'; projectId: string }
-  /** Bound to an organization project: move its private rows there. */
   | {
       kind: 'organization';
       organizationId: string;
       projectId: string;
       key: string;
     }
-  /** Personal: return its rows filed in an organization. */
   | { kind: 'personal'; key: 'personal' };
 
-/**
- * The repair a workspace needs, from its authoritative ownership, or `null`
- * for none. A workspace moved back to Personal is skipped: while it was
- * bound, its organization rows were that project's, and the move back already
- * returned its recorded past.
- */
 export function activityRepairTarget(ownership: {
   owner?: WorkspaceOwnerBinding;
   ownershipTransfer?: WorkspaceOwnershipTransfer;
@@ -70,11 +41,6 @@ export function activityRepairTarget(ownership: {
   return { kind: 'personal', key: 'personal' };
 }
 
-/**
- * Server refusals no later launch can change; anything else (offline, a
- * server without the route, rate limits, a transient conflict, an instance
- * not READY yet) is retried on the next launch.
- */
 const TERMINAL_REFUSALS = new Set([
   'forbidden',
   'invalid_request',
@@ -94,19 +60,8 @@ export function classifyActivityRepairFailure(
   return TERMINAL_REFUSALS.has(code) ? `refused-${code}` : 'retry';
 }
 
-// ===========================================================================
-// Ledger: `activity-scope-repair.json` in the data directory.
-// ===========================================================================
-
-/** The repair recorded for one workspace. */
 export interface ActivityRepairRecord {
-  /**
-   * The ownership the repair ran for: `personal`, or
-   * `organization:<organization id>:<project id>`. A workspace whose
-   * ownership changed since is repaired again for its new owner.
-   */
   target: string;
-  /** Server outcome, `kept-private`, or `refused-<code>`. */
   outcome: string;
   at: string;
 }
@@ -167,7 +122,6 @@ export function normalizeActivityRepairLedger(
 }
 
 export interface ActivityRepairLedger {
-  /** The account's records by workspace id; empty when none or unreadable. */
   read(accountId: string): Promise<Record<string, ActivityRepairRecord>>;
   record(
     accountId: string,
@@ -176,11 +130,6 @@ export interface ActivityRepairLedger {
   ): Promise<void>;
 }
 
-/**
- * The ledger that makes the repair run once per workspace. A missing or
- * corrupt file reads as empty: repeating a repair is safe, since the server
- * answers a replay with nothing to move.
- */
 export function createActivityRepairLedger(
   filePath: () => string,
 ): ActivityRepairLedger {

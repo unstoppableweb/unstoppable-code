@@ -7,10 +7,10 @@ import { BRAND } from '@canopy/brand/current';
 import {
   chatSettingsResult,
   emptyChatTabPluginSelections,
-  pluginSelectionsResult,
   tabUsesCodexSpeed,
   updatePluginSelection,
 } from '@canopy/desktop-shared/lib/app-advisor-chat-reads';
+import { withSavedRemoteSelectionFields } from '@canopy/desktop-shared/lib/chat-plugin-selections-merge';
 import { withRequiredPipelineEditorSkill } from '@canopy/desktop-shared/lib/pipeline-editor-tools';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { codexSpeedFromFastMode } from '@canopy/execution-engine/lib/codex-speed';
@@ -32,21 +32,14 @@ import {
 } from '../lib/chat-settings-route';
 import {
   PIPELINE_ASSISTANT_UNAVAILABLE,
+  PLUGINS_UNAVAILABLE,
+  advisorPluginSelections,
   pipelineAssistantScope,
   resolveChatTarget,
   resolveScope,
   type AdvisorChatReadHost,
   type ChatTarget,
 } from './advisor-chat-reads';
-
-/*
- * CAN-5999 part 2: App Advisor's model, thinking, plan and speed changes, in
- * Electron main through core.chat.update and main's settings host. A change
- * the core route cannot make (the guards the Portal uses, CAN-4110 D7) is
- * presented through the main window's lease for model, plan and thinking,
- * and refused with its reason for fast mode and speed; with no lease every
- * one is refused. None is applied without the window when a guard fails.
- */
 
 export const ADVISOR_CHAT_SETTING_ACTION_TYPES = [
   'worktree-chat.set_model',
@@ -110,7 +103,6 @@ export function isAdvisorChatSettingAction(action: {
   return ADVISOR_CHAT_SETTING_ACTION_TYPES.some((type) => type === action.type);
 }
 
-/** The lifecycle outcomes core.chat.update answers. */
 export type ChatUpdateOutcome =
   | 'applied'
   | 'already_applied'
@@ -118,19 +110,15 @@ export type ChatUpdateOutcome =
   | 'not_found'
   | 'rejected';
 
-/** The main owners these changes use; tests replace them. */
 export interface AdvisorChatSettingsHost extends Pick<
   AdvisorChatReadHost,
   'readUiState' | 'readTabs' | 'locateCoworkChat' | 'pipelineAssistantScope'
 > {
   isMainWindowOpen(): boolean;
-  /** Whether the main window's lease serves App Advisor presentation. */
   hasPresentationLease(): Promise<boolean>;
-  /** Applies the action in the main window through its lease. */
   presentInMainWindow(
     action: AdvisorChatSettingAction,
   ): Promise<AppAdvisorActionResponse>;
-  /** One keyed core.chat.update as the advisor chat with core.chat.write. */
   updateChat(request: {
     projectId: string;
     worktreeId: string;
@@ -139,19 +127,10 @@ export interface AdvisorChatSettingsHost extends Pick<
     isCurrent?: () => boolean;
     isRouteCurrent?: () => Promise<boolean>;
   }): Promise<{ outcome: ChatUpdateOutcome; reason?: string }>;
-  /**
-   * Applies committed plugin selections to the chat's live provider session
-   * (applyChatPluginSelectionsUpdate), as the window's chat.updatePlugins does.
-   * False when the session could not take them now; the commit stands and
-   * the next session uses it. Never throws.
-   */
-  applyLivePluginSelections(request: {
-    projectId: string;
-    worktreeId: string;
-    chatId: string;
-    pluginSelections: ChatTabPluginSelections;
-  }): Promise<boolean>;
-  /** Restarts a Claude terminal after its settings changed; never throws. */
+  applyLivePluginSelections(
+    target: ChatTarget,
+    pluginSelections: ChatTabPluginSelections,
+  ): Promise<boolean>;
   restartTerminal(target: {
     projectId: string;
     worktreeId: string;
@@ -161,7 +140,6 @@ export interface AdvisorChatSettingsHost extends Pick<
 
 export interface AdvisorChatSettingsCall {
   requestId: string;
-  /** The idempotency key of this tool call's core write. */
   idempotencyKey: string;
 }
 
@@ -173,7 +151,6 @@ function failure(error: AppAdvisorActionError): Outcome {
 
 const appName = BRAND.displayName;
 
-/** The reason a change needs the window, when no window can take it. */
 const GUARD_REASONS: Record<ChatSettingsGuard, AppAdvisorActionError> = {
   model_with_window: {
     code: 'surface_unavailable',
@@ -215,7 +192,6 @@ const ARCHIVED_STANDALONE: AppAdvisorActionError = {
     'Archived standalone chats are read-only. Restore the chat before applying mutations.',
 };
 
-/** The chat a setter names: a worktree chat, the Pipeline Assistant or a Cowork chat. */
 async function resolveTarget(
   action: AdvisorChatSettingAction,
   host: AdvisorChatSettingsHost,
@@ -324,7 +300,6 @@ function coreAction(
   }
 }
 
-/** The renderer's own refusals, before any chat is read. */
 function refusedUpfront(action: ValueSetterAction): Outcome | null {
   if (
     (action.type === 'worktree-chat.set_model' ||
@@ -341,7 +316,6 @@ function refusedUpfront(action: ValueSetterAction): Outcome | null {
   return null;
 }
 
-/** The renderer's refusals for a speed change on this chat. */
 function refusedSpeed(
   action: ValueSetterAction,
   target: ChatTarget,
@@ -357,7 +331,6 @@ function refusedSpeed(
       code: 'invalid_target',
       message: 'Speed is only available for Codex chats.',
     });
-  // Auto cannot promise a model that offers Ultra fast.
   if (action.speed === 'ultrafast' && target.tab.modelSelectionMode === 'auto')
     return failure({
       code: 'invalid_target',
@@ -386,10 +359,6 @@ function changedFields(
   }
 }
 
-/**
- * The action with the chat main checked, so the window applies it to that
- * chat rather than to whatever its selection shows by then.
- */
 function pinnedAction(
   action: ValueSetterAction,
   target: ChatTarget,
@@ -439,8 +408,6 @@ async function present(
       ok: false,
       error: presented.error ?? GUARD_REASONS[guard],
     };
-  // CAN-10533: a turn the person didn't start never changes the window; the
-  // setting stays as it was and the agent is told why.
   if (isPresentationDeferred(presented))
     return { ok: true, result: { ...settingHeldBackNote(), guard } };
   const result =
@@ -455,6 +422,19 @@ async function present(
   };
 }
 
+function reportedSettings(
+  target: ChatTarget,
+  pluginSelections: ChatTabPluginSelections | null | undefined,
+): Record<string, AppAdvisorJson> {
+  return chatSettingsResult({
+    ...target,
+    tab: { ...target.tab, pluginSelections: pluginSelections ?? undefined },
+    pluginSelectionsError:
+      pluginSelections === null ? PLUGINS_UNAVAILABLE.message : undefined,
+    settingsAvailable: target.tab.daemonSnapshot?.settingsAvailable,
+  });
+}
+
 async function run(
   action: AdvisorChatSettingAction,
   host: AdvisorChatSettingsHost,
@@ -466,7 +446,6 @@ async function run(
   if ('error' in target) return failure(target.error);
   if (target.isCurrent?.() === false)
     return failure(PIPELINE_ASSISTANT_UNAVAILABLE);
-  // Every setter refuses these tabs before any route, the window included.
   if (target.tab.kind === 'file') return failure(GUARD_REASONS.file_tab);
   if (target.tab.readOnly === true) return failure(GUARD_REASONS.read_only);
   if (isPluginSetter(action))
@@ -478,8 +457,6 @@ async function run(
     target.tab,
     host.isMainWindowOpen(),
   );
-  // Use the guarded main-process write for Pipeline Assistant model changes.
-  // The composer observes the canonical update through the chat state stream.
   if (
     route.route === 'window' &&
     !(
@@ -526,35 +503,49 @@ async function run(
   return {
     ok: true,
     result: {
-      ...chatSettingsResult({ ...target, tab: refreshed ?? target.tab }),
+      ...reportedSettings(
+        { ...target, tab: refreshed ?? target.tab },
+        await advisorPluginSelections(
+          refreshed ?? target.tab,
+          target.worktreeId,
+        ),
+      ),
       ...changedFields(action),
     },
   };
 }
 
-/**
- * A plugin selection change: committed through core.chat.update against the
- * selections main read, then applied to the live provider session. Any
- * attached window refreshes the chat's slash commands from the commit.
- */
+function refusedPluginChange({
+  outcome,
+  reason,
+}: Awaited<ReturnType<AdvisorChatSettingsHost['updateChat']>>): string {
+  if (outcome !== 'conflict')
+    return reason ?? 'The plugin selection change was not accepted.';
+  return reason
+    ? `${reason} Read the chat's plugins again before you retry.`
+    : "The chat's plugins changed while this change was being made. Read them again and retry.";
+}
+
 async function runPluginSetter(
   action: PluginSetterAction,
   target: ChatTarget,
   host: AdvisorChatSettingsHost,
   call: AdvisorChatSettingsCall,
 ): Promise<Outcome> {
-  const requested =
-    action.type.endsWith('.update_plugin_selection') && 'kind' in action
-      ? updatePluginSelection(
-          target.tab.pluginSelections ?? emptyChatTabPluginSelections(),
-          action.kind,
-          action.key,
-          action.enabled,
-        )
-      : 'selections' in action
-        ? action.selections
-        : emptyChatTabPluginSelections();
-  // The Pipeline Assistant always keeps its required skill.
+  const current = await advisorPluginSelections(target.tab, target.worktreeId);
+  if (current === null) return failure(PLUGINS_UNAVAILABLE);
+  let requested: ChatTabPluginSelections;
+  if ('kind' in action) {
+    const changed = updatePluginSelection(
+      current ?? emptyChatTabPluginSelections(),
+      action.kind,
+      action.key,
+      action.enabled,
+    );
+    requested = target.tab.daemonSnapshot
+      ? withSavedRemoteSelectionFields(changed, current)
+      : changed;
+  } else requested = action.selections;
   const selections = isPipelineEditorChatScope(
     target.projectId,
     target.worktreeId,
@@ -568,10 +559,7 @@ async function runPluginSetter(
       type: 'chat.patch_tab_settings',
       tabId: target.chatId,
       patch: { pluginSelections: selections },
-      // Always compared, so a concurrent edit to an empty selection conflicts.
-      expectedPluginSelections: normalizePluginSelections(
-        target.tab.pluginSelections,
-      ),
+      expectedPluginSelections: normalizePluginSelections(current),
     },
     idempotencyKey: call.idempotencyKey,
     ...(target.isCurrent ? { isCurrent: target.isCurrent } : {}),
@@ -585,33 +573,28 @@ async function runPluginSetter(
           : updated.outcome === 'conflict'
             ? 'stale_ui_state'
             : 'invalid_target',
-      message:
-        updated.reason ??
-        (updated.outcome === 'conflict'
-          ? "The chat's plugins changed while this change was being made. Read them again and retry."
-          : 'The plugin selection change was not accepted.'),
+      message: refusedPluginChange(updated),
       ...(updated.outcome === 'conflict' ? { retryable: true } : {}),
     });
-  const liveSessionUpdated = await host.applyLivePluginSelections({
-    projectId: target.projectId,
-    worktreeId: target.worktreeId,
-    chatId: target.chatId,
-    pluginSelections: selections,
-  });
+  const liveSessionUpdated = await host.applyLivePluginSelections(
+    target,
+    selections,
+  );
   const refreshed = (
     await host.readTabs(target.projectId, target.worktreeId)
   )?.tabs.find((tab) => tab.id === target.chatId);
   return {
     ok: true,
     result: {
-      ...chatSettingsResult({ ...target, tab: refreshed ?? target.tab }),
-      pluginSelections: pluginSelectionsResult(selections),
+      ...reportedSettings(
+        { ...target, tab: refreshed ?? target.tab },
+        selections,
+      ),
       liveSessionUpdated,
     },
   };
 }
 
-/** One of {@link ADVISOR_CHAT_SETTING_ACTION_TYPES}, in main. Never throws. */
 export async function dispatchAdvisorChatSetting(
   action: AdvisorChatSettingAction,
   host: AdvisorChatSettingsHost,

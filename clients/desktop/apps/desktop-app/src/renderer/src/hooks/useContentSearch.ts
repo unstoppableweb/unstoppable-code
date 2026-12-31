@@ -11,27 +11,10 @@ interface ContentSearchResult {
   totalCount: number;
   goToNext: () => void;
   goToPrevious: () => void;
-  /** Clears query, highlights, and resets state. */
   close: () => void;
-  /**
-   * Re-run the current query against the (possibly changed) container and
-   * re-register the highlights, preserving the current match position. Used to
-   * restore highlights that another surface clobbered — the CSS Custom
-   * Highlight registry is document-global and single-keyed, so a sibling
-   * search panel's `findMatches` overwrites this one's highlights until they
-   * are re-applied (e.g. when this panel regains focus). No-op when the query
-   * is below the minimum length.
-   */
   refresh: () => void;
 }
 
-/**
- * Core search state hook.
- *
- * Accepts a `SearchExecutor` ref that handles the actual
- * find-and-highlight logic (either ANSI string-level or DOM-based).
- * This hook manages query debouncing, match navigation, and lifecycle.
- */
 export function useContentSearch(
   executorRef: React.RefObject<SearchExecutor | null>,
 ): ContentSearchResult {
@@ -121,9 +104,6 @@ export function useContentSearch(
     setTotalCount(count);
 
     if (count > 0) {
-      // Preserve the user's current position when it is still in range;
-      // otherwise fall back to the first match. Deliberately does not scroll —
-      // regaining focus should restore highlights in place, not jump the view.
       const nextIndex =
         currentIndex >= 0 && currentIndex < count ? currentIndex : 0;
       setCurrentIndex(nextIndex);
@@ -141,7 +121,6 @@ export function useContentSearch(
     executorRef.current?.clearHighlights();
   }, [clearPendingSearch, executorRef]);
 
-  // Cleanup on unmount
   useEffect(() => {
     const executor = executorRef.current;
     return (): void => {

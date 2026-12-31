@@ -29,9 +29,7 @@ import {
   canonicalWorktreeFields,
   type WorktreeFieldPair,
 } from '../project-discovery/task-reference';
-import { pageActiveWatchers } from '@canopy/desktop-shared/lib/app-advisor-watchers';
 import {
-  isCanonicalChatWatcherTrigger,
   type CanonicalChatWatcherProjection,
   type CanonicalChatWatcherSetupInput,
   type CanonicalChatWatcherSetupResult,
@@ -41,7 +39,7 @@ import {
   withAgentArtifacts,
 } from '@canopy/desktop-shared/lib/agent-artifacts';
 import { BOT_SHARE_NEEDS_THIS_COMPUTER } from '@canopy/desktop-shared/lib/sharing-action-schema';
-import { isDelegationReadAction } from './delegation-read-actions';
+import { isDelegationReadAction } from './delegation-read-action';
 import { isAdvisorDelegationControlAction } from './advisor-delegation-control';
 import { isAdvisorPipelineAction } from './advisor-pipeline-actions';
 import { isAdvisorCatalogAction } from './advisor-catalog-actions';
@@ -119,6 +117,7 @@ import type { PipelineYamlReadResult } from '../canopy-tools/pipeline-yaml-reade
 import {
   getCachedAppAdvisorUiStateForChat,
   requestAppAdvisorRendererTool,
+  type ResumeBotWork,
   routeRendererToolRequest,
   takeAppAdvisorAnswerProvenance,
   takeAppAdvisorRemoteAnswer,
@@ -145,10 +144,16 @@ import {
   isAdvisorChatSettingAction,
 } from './advisor-chat-settings';
 import { withAppAdvisorListUiEnvelope } from './list-ui-envelope';
-import { getChatStateService } from '../services/chat-state-service';
+import { chatStateConstructionRefusal } from '../services/chat-state-construction-gate';
+import {
+  commitChatTurnPause,
+  type ChatTurnPause,
+} from '../canopy-runtime/daemon-chat-ingest-route';
+import { recordRemoteChatAnswer } from '../canopy-runtime/daemon-chat-remote-answer-route';
 import { getPipelineFailureDebugContext } from '../services/pipelines-service';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
+import { searchAdvisorWatchers } from './advisor-watcher-tools';
 import { getAppAdvisorWatcherService } from './watchers';
 import { resolveGitHubRepositoryCandidates } from '../lib/github-repository-context';
 import type { InterfaceToolName } from '@canopy/protocol/canopy-core';
@@ -173,6 +178,7 @@ import { appAdvisorActionDisposition } from '@canopy/desktop-shared/lib/app-advi
 import { APP_ADVISOR_ACTION_TEXTS } from './action-router';
 import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { createApprovalSession } from '../approvals/approval-service';
+import { hideQuestionsForDaemonTurn } from '../approvals/daemon-turn-requests';
 import {
   installedItemUninstallApproval,
   installedItemUninstallCheck,
@@ -183,14 +189,8 @@ import {
   isAdvisorChatAction,
 } from './advisor-chat-actions';
 
-/**
- * App Advisor's calls run its own chats' turns: the Bot mode declaration
- * (CAN-10162 C4) of every session, fork and watcher row its runtime starts.
- */
 const ADVISOR_CHAT_TURN = { chatTurn: true } as const;
 
-// Only explicit code-worktree fields belong here. Process handles, bot Work
-// Entries and omitted selection fallbacks retain their existing semantics.
 const ACTION_WORKTREE_FIELDS: Partial<
   Record<AppAdvisorDispatchAction['type'], readonly WorktreeFieldPair[]>
 > = {
@@ -330,6 +330,7 @@ const ACTION_WORKTREE_FIELDS: Partial<
   'browser.screenshot': [['worktreeId', 'projectId']],
   'browser.input_snapshot': [['worktreeId', 'projectId']],
   'browser.inspect': [['worktreeId', 'projectId']],
+  'browser.read_elements': [['worktreeId', 'projectId']],
   'browser.get_console': [['worktreeId', 'projectId']],
   'browser.get_network': [['worktreeId', 'projectId']],
   'browser.start_recording': [['worktreeId', 'projectId']],
@@ -349,8 +350,6 @@ const ACTION_WORKTREE_FIELDS: Partial<
   'projects.create_task_chat': [['taskId', 'projectId']],
 };
 
-// Sidebar items and anchors name worktrees in a code project's scope; a
-// group ID never matches a worktree's name or UUID, so it stays unchanged.
 const SIDEBAR_WORKTREE_FIELDS: Partial<
   Record<AppAdvisorDispatchAction['type'], readonly string[]>
 > = {
@@ -413,25 +412,19 @@ export interface AppAdvisorPipelineYamlInput extends ReadPipelineYamlInput {
 }
 
 export interface AppAdvisorToolRuntime extends CanopyInjectedToolRuntime {
+  requestUserAnswers(
+    questions: McpQuestion[],
+    options?: { toolUseId?: string; signal?: AbortSignal },
+    resumeWork?: ResumeBotWork,
+  ): Promise<McpQuestionAnswer[]>;
   watcherDestination: AppAdvisorWatcherDestination;
   startForkedAgent?(
     followUpInstruction: string,
     signal?: AbortSignal,
   ): Promise<unknown>;
   requestUiState(signal?: AbortSignal): Promise<AppAdvisorUiStateWithRouting>;
-  /**
-   * CAN-4131: the GetCurrentUiState tool's own read, through the interface
-   * lease. `bound` says whether the calling session or route bound the tool.
-   */
-  /** The window accessors this runtime was created with (CAN-4133). */
   readonly appAdvisorSurfaces: AppAdvisorToolRuntimeSurfaces;
-  /**
-   * CAN-4133: records the interface tools this runtime's session or route
-   * bound, as each tool call reports them; SDK sessions and Claude terminal
-   * routes both carry them in the call context.
-   */
   rememberInterfaceTools(tools: readonly InterfaceToolName[]): void;
-  /** The recorded bound tools, else the SDK session's. */
   boundInterfaceTools(): Promise<readonly InterfaceToolName[]>;
   requestUiStateForTool(options: {
     bound: boolean;
@@ -547,11 +540,6 @@ function resolveSnapshotWorktree(
   return { projectId: selected.projectId, worktreeId: selected.worktreeId };
 }
 
-/**
- * WatchCommand's refusal when its chat has no folder to run the command in:
- * no worktree is selected, or the selection is a Bot, whose own folder runs
- * no command (CAN-9632). Fixed copy that never names the command (CAN-9797).
- */
 export const NO_COMMAND_FOLDER_REFUSAL =
   'This chat has no project worktree to run the command in. Select a project worktree, then watch the command.';
 
@@ -693,6 +681,12 @@ function triggerForInlineWatcherTarget(
   }
 }
 
+const refuseMainChatWrite = (): Promise<never> =>
+  Promise.reject(chatStateConstructionRefusal());
+
+const commitQuestionPause = (pause: ChatTurnPause): Promise<void> =>
+  commitChatTurnPause(pause, refuseMainChatWrite);
+
 export function createAppAdvisorToolRuntime(
   surfaces: AppAdvisorToolRuntimeSurfaces,
   destination: AppAdvisorWatcherDestination,
@@ -702,11 +696,6 @@ export function createAppAdvisorToolRuntime(
     sessionApprovalRules?: ApprovalRule[];
     pluginSelections?: ChatTabPluginSelections;
     deferredToolsAllowed?: boolean;
-    /**
-     * False for managed Claude terminal chats: an active terminal turn is not
-     * in the canonical transcript yet, so a fork would start from stale
-     * context. Such runtimes neither advertise nor run StartForkedAgent.
-     */
     canFork?: boolean;
   },
 ): AppAdvisorToolRuntime {
@@ -718,12 +707,9 @@ export function createAppAdvisorToolRuntime(
   const boundInterfaceTools = async (): Promise<readonly InterfaceToolName[]> =>
     rememberedInterfaceTools ??
     (await boundAppAdvisorInterfaceTools(destination));
-  // The calling Bot's project: a custom Bot's own, else the default Bot's.
   const ownBotProjectId = isBotProjectId(destination.projectId)
     ? destination.projectId
     : APP_ADVISOR_PROJECT_ID;
-  // File tools without an explicit project target the calling Bot's own
-  // Work Entry (BOTS-09), never the Orchestrator's for a custom Bot.
   const ownFileTarget = (): ShowFilesWorkspaceTarget => ({
     projectId: ownBotProjectId,
     worktreeId: destination.worktreeId,
@@ -731,12 +717,8 @@ export function createAppAdvisorToolRuntime(
   const runtime: AppAdvisorToolRuntime = {
     watcherDestination: destination,
     worktreeWatcherRuntime: { ...destination, ...ADVISOR_CHAT_TURN },
-    // Hosted settings live in the main window, even when the Advisor runs in
-    // its own window.
     settingsWindow: () => surfaces.getMainWindow(),
     appAdvisorPipelineWindow: surfaces.getMainWindow,
-    // Approval cards a port asks for show where the Advisor's other cards
-    // do: its own window when open, else the main window (CAN-7262).
     approvalWindow: () => {
       const window = surfaces.getAppAdvisorWindow() ?? surfaces.getMainWindow();
       return window && !window.isDestroyed() ? window : null;
@@ -755,7 +737,6 @@ export function createAppAdvisorToolRuntime(
           ): Promise<unknown> => {
             if (
               !isBotProjectId(destination.projectId) ||
-              // Default Bot only: the legacy global slot belongs to the Orchestrator.
               (destination.projectId === APP_ADVISOR_PROJECT_ID &&
                 destination.worktreeId === APP_ADVISOR_WORKTREE_ID)
             ) {
@@ -763,8 +744,6 @@ export function createAppAdvisorToolRuntime(
                 'Starting an Orchestrator fork requires a Work Entry chat.',
               );
             }
-            // Deferred: the split-agent runtime pulls in worktree creation and
-            // provider session code that ordinary Advisor turns never need.
             const { startSplitAgent } =
               await import('../canopy-tools/start-split-agent-runtime');
             return startSplitAgent(
@@ -794,18 +773,15 @@ export function createAppAdvisorToolRuntime(
       allowed: context?.deferredToolsAllowed !== false,
     },
 
-    requestUserAnswers: async (
-      questions: McpQuestion[],
-      options?: { toolUseId?: string; signal?: AbortSignal },
-    ) => {
+    requestUserAnswers: async (asked, options, resumeWork) => {
+      const { questions, answered } = await hideQuestionsForDaemonTurn(
+        destination,
+        asked,
+      );
       const answers: McpQuestionAnswer[] = [];
-      // CAN-10533: read once, before any wait, from the turn that asks.
       const presentationFieldsAtAsk = questionPresentationFields(destination);
       for (const question of questions) {
         const requestId = randomUUID();
-        // CAN-5827: the wait pauses the canonical turn, the one source of the
-        // turn's duration. A question whose pause cannot be committed is not
-        // asked, as a worktree question whose pending entry fails.
         const pause = {
           projectId: destination.projectId,
           worktreeId: destination.worktreeId,
@@ -814,19 +790,12 @@ export function createAppAdvisorToolRuntime(
           ownerId: requestId,
         } as const;
         let response: Awaited<ReturnType<typeof requestAppAdvisorRendererTool>>;
-        // The reducer sees the pause open even when its commit fails, so the
-        // close runs whenever the open was attempted.
         try {
           try {
-            await getChatStateService().commitTurnPause({
-              ...pause,
-              type: 'PauseOpened',
-            });
+            await commitQuestionPause({ ...pause, type: 'PauseOpened' });
           } catch {
             throw new Error('ask_user_persistence_failed');
           }
-          // As for worktree chats, the audit keeps its own tally for the
-          // shared fallback when the canonical record is late or unmatched.
           const ingest = getExecutionObservabilityIngest();
           ingest.pauseChatTurn(
             destination.projectId,
@@ -839,19 +808,18 @@ export function createAppAdvisorToolRuntime(
                 kind: 'ask_user_question',
                 requestId,
                 question,
-                // Chat attribution so the pending-request registry can surface
-                // this question on the owning chat's portal summary (CAN-2565).
                 chatId: destination.chatId,
                 originWorktreeId: destination.worktreeId,
-                // A custom Bot's question opens that Bot (BOTS-09).
                 ...(isBotProjectId(destination.projectId)
                   ? { originProjectId: destination.projectId }
                   : {}),
-                // CAN-10533: unless the person didn't start this turn.
                 ...presentationFieldsAtAsk,
               },
               surfaces,
-              options?.signal ? { signal: options.signal } : undefined,
+              {
+                ...(options?.signal ? { signal: options.signal } : {}),
+                ...(resumeWork ? { resumeWork } : {}),
+              },
             );
           } finally {
             ingest.resumeChatTurn(
@@ -861,29 +829,26 @@ export function createAppAdvisorToolRuntime(
             );
           }
         } finally {
-          await getChatStateService()
-            .commitTurnPause({ ...pause, type: 'PauseClosed' })
-            .catch((error: unknown) => {
-              // The reducer ends an open pause with its turn.
+          await commitQuestionPause({ ...pause, type: 'PauseClosed' }).catch(
+            (error: unknown) => {
               logMainProcessWarn(
                 '[app-advisor] question pause could not be closed',
                 error,
               );
-            });
+            },
+          );
         }
         const answeredBy = takeAppAdvisorAnswerProvenance(requestId);
-        // Another computer's answer makes the waiting turn that computer's
-        // before the turn sees it; a failed write fails the question.
         if (takeAppAdvisorRemoteAnswer(requestId) && response.ok)
-          await getChatStateService().recordRemoteAnswer(
+          await recordRemoteChatAnswer(
             destination,
             requestId,
+            refuseMainChatWrite,
           );
         if (!response.ok || !response.answer) {
           if (response.error?.code === 'timeout') {
             throw new Error('ask_user_timeout');
           }
-          // A window that could not show the question is not a dismissal.
           if (response.error?.code === 'surface_unavailable')
             throw new Error(response.error.message);
           throw new AskUserDismissedError(
@@ -898,7 +863,7 @@ export function createAppAdvisorToolRuntime(
           answeredBy,
         });
       }
-      return answers;
+      return answered(answers);
     },
 
     appAdvisorSurfaces: surfaces,
@@ -940,14 +905,11 @@ export function createAppAdvisorToolRuntime(
         {
           files,
           target,
-          // The calling chat, where its turn was recorded: a custom Bot's
-          // chat is in its own project (BOTS-09).
           origin: {
             projectId: ownBotProjectId,
             worktreeId: destination.worktreeId,
             chatTabId: destination.chatId,
           },
-          // The calling Bot's own Work Entry resolves paths in its home.
           ...(target.projectId === ownBotProjectId
             ? { cwd: getBotHomeDirForProjectId(ownBotProjectId) }
             : {}),
@@ -1007,10 +969,18 @@ export function createAppAdvisorToolRuntime(
         caller,
       );
       if (
+        action.type === 'pipeline.execution_resume' ||
+        action.type === 'pipeline.execution_retry' ||
+        action.type === 'pipeline.execution_retry_matrix_job'
+      ) {
+        const { noteTurnContinuesRun } =
+          await import('../pipelines/browser-step-remote-runs');
+        await noteTurnContinuesRun(action.executionId, destination);
+      }
+      if (
         action.type === 'chat.history.search' ||
         action.type === 'chat.history.excerpt'
       ) {
-        // Its trusted root scope is the Orchestrator chat, outside a project.
         const family = createChatHistoryActionFamily(desktopChatHistoryPort);
         const parsed = family.parse(action);
         if (!parsed?.ok)
@@ -1062,8 +1032,6 @@ export function createAppAdvisorToolRuntime(
         );
       }
       if (isAppAdvisorCodeGraphAction(action)) {
-        // Reuse the worktree tools' live feature gate, target guards, input
-        // validation and worker-backed graph access. Never use Advisor's home.
         const { type, projectId, worktreeId, ...args } = action;
         const { executeCanopyInjectedTool } =
           await import('../canopy-tools/core');
@@ -1096,9 +1064,6 @@ export function createAppAdvisorToolRuntime(
           };
         const projectId = browserAction.projectId ?? destination.projectId;
         const worktreeId = browserAction.worktreeId ?? destination.worktreeId;
-        // Captured task identity is authoritative even if the sidebar focus moves.
-        // Defer the broad worktree-action dispatcher until a browser action is
-        // actually requested; non-browser App Advisor turns do not need it.
         const { dispatchScopedBrowserAction } =
           await import('../canopy-tools/worktree-actions');
         const result = await dispatchScopedBrowserAction(
@@ -1111,10 +1076,8 @@ export function createAppAdvisorToolRuntime(
               worktreeId: destination.worktreeId,
               chatTabId: destination.chatId,
             },
-            // CAN-10712: the system browser opens on the person's screen.
             mayOpenExternal: () => botTurnMayMovePerson(destination),
             chatId: destination.chatId,
-            // The browser may be another task's; approvals go to this chat.
             approvalChat: {
               projectId: destination.projectId,
               worktreeId: destination.worktreeId,
@@ -1141,8 +1104,6 @@ export function createAppAdvisorToolRuntime(
         return { ...(await dispatchDelegationReadAction(action)), requestId };
       }
       if (isAdvisorDelegationControlAction(action)) {
-        // CAN-6000: a delegate's live run is stopped by core.operation.cancel
-        // on its core.agent.subagent.run, never by an id from the action.
         const [
           { dispatchAdvisorDelegationControl },
           { mainAdvisorDelegationControlHost },
@@ -1159,8 +1120,6 @@ export function createAppAdvisorToolRuntime(
         };
       }
       if (isAdvisorAutomationSharingAction(action)) {
-        // CAN-6003 part B: automation sharing on the window's owners, with
-        // its readiness checks.
         const [
           { dispatchAdvisorAutomationSharingAction },
           { mainAdvisorAutomationSharingHost },
@@ -1177,8 +1136,6 @@ export function createAppAdvisorToolRuntime(
         };
       }
       if (isAdvisorCollectionSharingAction(action)) {
-        // CAN-6003 part B: collection sharing on the window's owners; a
-        // person confirms every import, which installs skills and plugins.
         const [
           { dispatchAdvisorCollectionSharingAction },
           { mainAdvisorCollectionSharingHost },
@@ -1192,8 +1149,6 @@ export function createAppAdvisorToolRuntime(
           ...(await dispatchAdvisorCollectionSharingAction(
             action,
             mainAdvisorCollectionSharingHost({
-              // The calling turn decides its principal, read after each
-              // confirmation (CAN-8335).
               resolveRemote: () => isRemoteTurn(destination),
               requestUserAnswers: (questions) =>
                 runtime.requestUserAnswers(
@@ -1206,8 +1161,6 @@ export function createAppAdvisorToolRuntime(
         };
       }
       if (isAdvisorSharingAction(action)) {
-        // CAN-6003: sharing on the window's hosted owners; a public agent
-        // link only after a person confirms.
         const [
           { dispatchAdvisorSharingAction },
           { mainAdvisorSharingActionHost },
@@ -1244,15 +1197,11 @@ export function createAppAdvisorToolRuntime(
         };
       }
       if (isAdvisorCredentialAction(action)) {
-        // CAN-10546: signing in opens the system browser on the person's
-        // screen, so a turn they didn't start can't start it.
         if (
           action.type === 'canopy_cloud.start_oauth_login' &&
           !botTurnMayMovePerson(destination)
         )
           return backgroundTurnNeedsPersonResponse(requestId);
-        // CAN-6008: the router let these through only with the main window's
-        // lease bound; they run on the owners the Settings handlers call.
         const [
           { dispatchAdvisorCredentialAction },
           { mainAdvisorCredentialActionHost },
@@ -1265,8 +1214,6 @@ export function createAppAdvisorToolRuntime(
             action,
             mainAdvisorCredentialActionHost({
               getMainWindow: surfaces.getMainWindow,
-              // Best effort: held back for a turn the person didn't start
-              // (CAN-10533), which then shows nothing.
               revealOllamaSettings: async () => {
                 await presentAppAdvisorAction({
                   action: {
@@ -1285,8 +1232,6 @@ export function createAppAdvisorToolRuntime(
         };
       }
       if (isAdvisorFileTreeAction(action)) {
-        // CAN-6006: the explorer's mutation owners as the advisor chat, with
-        // only worker.filesystem.write; a delete always goes to the Trash.
         const [
           { dispatchAdvisorFileTreeAction },
           { mainAdvisorFileTreeActionHost },
@@ -1303,8 +1248,6 @@ export function createAppAdvisorToolRuntime(
         };
       }
       if (isAdvisorMemoryAction(action)) {
-        // CAN-6005: the core.memory maintenance operations as the advisor
-        // chat; a rebuild, restore or import only after a person confirms.
         const [
           { dispatchAdvisorMemoryAction },
           { mainAdvisorMemoryActionHost },
@@ -1329,9 +1272,6 @@ export function createAppAdvisorToolRuntime(
         };
       }
       if (isAdvisorRecordsAction(action)) {
-        // CAN-6007: the Feed as the advisor chat, every watcher read-only,
-        // and the archive through core.archive.*; another chat's watcher and
-        // an archive unlock only after a person confirms.
         const [
           { dispatchAdvisorRecordsAction },
           { mainAdvisorRecordsActionHost },
@@ -1356,9 +1296,6 @@ export function createAppAdvisorToolRuntime(
         };
       }
       if (isAdvisorSettingsAction(action)) {
-        // CAN-6004: settings through core.config.*, as the advisor chat; a
-        // person confirms before delegation widens, the proxy's routing
-        // changes, or recording stops or archived chats are deleted sooner.
         const [
           { dispatchAdvisorSettingsAction },
           { mainAdvisorSettingsActionHost },
@@ -1383,8 +1320,6 @@ export function createAppAdvisorToolRuntime(
         };
       }
       if (isAdvisorCatalogAction(action)) {
-        // CAN-6002: agents and collections on the window's owners;
-        // marketplace writes through core.catalog.source.*.
         const [
           { dispatchAdvisorCatalogAction },
           { mainAdvisorCatalogActionHost },
@@ -1410,8 +1345,6 @@ export function createAppAdvisorToolRuntime(
         };
       }
       if (isAdvisorPipelineAction(action)) {
-        // CAN-6001: each reads only the execution main resolves; a send names
-        // only the report or plan path main read for it.
         const [
           { dispatchAdvisorPipelineAction },
           { mainAdvisorPipelineActionHost },
@@ -1430,11 +1363,10 @@ export function createAppAdvisorToolRuntime(
         });
         const host = mainAdvisorPipelineActionHost({
           getWindow: surfaces.getMainWindow,
+          turnChat: destination,
           readTabs: (projectId, worktreeId) =>
             reads.readTabs(projectId, worktreeId),
           sendToChat: async (target, text) => {
-            // CAN-10128: the route-following target read; the send re-checks
-            // admission at its commit.
             const authorized = await resolveAuthorizedChatTarget(
               {
                 projectId: target.projectId,
@@ -1460,8 +1392,6 @@ export function createAppAdvisorToolRuntime(
               },
             );
           },
-          // Best effort: held back for a turn the person didn't start
-          // (CAN-10533), which then shows nothing.
           revealChat: async (target) => {
             await presentAppAdvisorAction({
               action: {
@@ -1513,10 +1443,11 @@ export function createAppAdvisorToolRuntime(
         action.type === 'bots.read_history'
       ) {
         const { dispatchBotAction } = await import('../project-discovery/bots');
-        const result = await dispatchBotAction(action, {
-          kind: 'app_advisor',
-          chatId: destination.chatId,
-        });
+        const result = await dispatchBotAction(
+          action,
+          { kind: 'app_advisor', chatId: destination.chatId },
+          destination,
+        );
         if (
           result.ok &&
           (action.type === 'bots.list' ||
@@ -1568,16 +1499,41 @@ export function createAppAdvisorToolRuntime(
         return { ...result, requestId };
       }
       if (
+        action.type === 'bots.decision.list' ||
+        action.type === 'bots.decision.open' ||
+        action.type === 'bots.decision.update' ||
+        action.type === 'bots.decision.withdraw' ||
+        action.type === 'bots.decision.replace'
+      ) {
+        const { dispatchBotDecisionAction } =
+          await import('../project-discovery/bots/decisions');
+        const result = await dispatchBotDecisionAction(
+          action,
+          { kind: 'app_advisor', chatId: destination.chatId },
+          {
+            chat: {
+              projectId: destination.projectId,
+              worktreeId: destination.worktreeId,
+              chatId: destination.chatId,
+            },
+            requestKey: requestId,
+            ...(signal ? { signal } : {}),
+          },
+        );
+        return { ...result, requestId };
+      }
+      if (
         action.type === 'projects.get_last_user_message' ||
         action.type === 'projects.get_last_agent_response' ||
         action.type === 'projects.read_history'
       ) {
         const { dispatchProjectReadAction } =
           await import('../project-discovery/reads');
-        const result = await dispatchProjectReadAction(action, {
-          kind: 'app_advisor',
-          chatId: destination.chatId,
-        });
+        const result = await dispatchProjectReadAction(
+          action,
+          { kind: 'app_advisor', chatId: destination.chatId },
+          destination,
+        );
         return { ...result, requestId };
       }
       if (
@@ -1587,7 +1543,6 @@ export function createAppAdvisorToolRuntime(
       ) {
         const { dispatchProjectDiscoveryAction } =
           await import('../project-discovery');
-        // The calling Bot's pinned projects lead its listing (BOTS-05 P3).
         const callingBotId = botIdForProjectId(destination.projectId);
         const pinnedProjectIds =
           action.type === 'projects.list' && callingBotId !== null
@@ -1710,7 +1665,6 @@ export function createAppAdvisorToolRuntime(
             control,
             {
               ...context,
-              // A stopped turn schedules nothing.
               ...(signal ? { signal } : {}),
             },
           );
@@ -1738,7 +1692,9 @@ export function createAppAdvisorToolRuntime(
                 error: {
                   code: 'execution_failed',
                   message:
-                    'The queued message could not be steered. It remains in the queue.',
+                    cause.code === 'missing_capability'
+                      ? 'The queued message could not be steered. It remains in the queue.'
+                      : cause.message,
                 },
               };
             return {
@@ -1778,8 +1734,6 @@ export function createAppAdvisorToolRuntime(
             action.type === 'standalone-chat.send_message';
           let sendAction: ChatSendAction;
           let legacySettings: AppAdvisorJson | undefined;
-          // CAN-10533: a turn the person didn't start sends without opening
-          // the chat, so no window reports its settings.
           let navigationHeldBack = false;
           if (legacy) {
             const owner =
@@ -1884,12 +1838,9 @@ export function createAppAdvisorToolRuntime(
             watcherChatTurn: ADVISOR_CHAT_TURN.chatTurn,
             toolUseId: requestId,
             surfaces,
-            // CAN-10290 R13: a first message into a held task is held.
             acceptsHeld: true,
           });
           if (!legacy) return { requestId, ok: true, result: { ...receipt } };
-          // Legacy callers keep their old result plus inline watcher feedback;
-          // a held message (never with watchers) says it was held.
           const legacyHeld: AppAdvisorJson | undefined =
             receipt.disposition === 'held' ? { ...receipt.held } : undefined;
           const inlineWatcherSetup: AppAdvisorJson | undefined =
@@ -1951,8 +1902,6 @@ export function createAppAdvisorToolRuntime(
             watcherChatTurn: ADVISOR_CHAT_TURN.chatTurn,
             toolUseId: requestId,
             surfaces,
-            // CAN-9023: the canonical receipt names its scope, so the
-            // Orchestrator's own Task may open beside its Primary.
             ownTaskPrimaryTab: true,
           });
           return { requestId, ok: true, result: { ...receipt } };
@@ -2004,10 +1953,6 @@ export function createAppAdvisorToolRuntime(
         action.type === 'worktree.list_scripts' ||
         action.type === 'worktree.run_script'
       ) {
-        // Script runs are main-process work: dispatch them with the requested
-        // worktree through the same handler worktree chats use, rather than
-        // through the renderer. The handler rejects Cowork and assistant
-        // sentinel targets. Deferred like the browser dispatcher above.
         const { projectId, worktreeId, ...scriptAction } = action;
         const { dispatchWorktreeAction } =
           await import('../canopy-tools/worktree-actions');
@@ -2017,10 +1962,8 @@ export function createAppAdvisorToolRuntime(
             projectId,
             worktreeId,
             chatId: destination.chatId,
-            // Script actions resolve paths from the target ids; cwd is unused.
             cwd: getAppAdvisorHomeDir(),
             executionScope: 'worktree',
-            // The Scripts section that shows the run lives in the main window.
             getWindow: surfaces.getMainWindow,
             interfacePort: windowAgentInterfacePort(surfaces.getMainWindow),
             ...(signal ? { signal } : {}),
@@ -2029,9 +1972,6 @@ export function createAppAdvisorToolRuntime(
         return { ...result, requestId };
       }
       if (isAdvisorChatSettingAction(action)) {
-        // CAN-5999 part 2: model, thinking, plan and speed changes through
-        // core.chat.update. A change its guard sends to the window is
-        // applied there through the main window's lease, never headless.
         const { mainAdvisorChatSettingsHost } =
           await import('./advisor-chat-settings-host');
         return dispatchAdvisorChatSetting(
@@ -2065,9 +2005,6 @@ export function createAppAdvisorToolRuntime(
         );
       }
       if (isAdvisorChatReadAction(action)) {
-        // CAN-5999: chat history, tab, plugin, Cowork project and workspace
-        // item reads in main. A target the action leaves out comes from the
-        // main window's UI state through its lease, never a cached one.
         const { mainAdvisorChatReadHost } =
           await import('./advisor-chat-read-host');
         return dispatchAdvisorChatRead(
@@ -2078,7 +2015,6 @@ export function createAppAdvisorToolRuntime(
               (await runtime.requestUiState(signal)).pipelineAssistantContext,
             readUiState: async () => {
               const envelope = await runtime.requestUiState(signal);
-              // Revision 0 is the fallback state: no window answered.
               return envelope.revision === 0 ? null : envelope.snapshot;
             },
           }),
@@ -2086,9 +2022,6 @@ export function createAppAdvisorToolRuntime(
         );
       }
       if (isAdvisorWorkspaceAction(action)) {
-        // CAN-5998: project, organization project, sidebar group and
-        // tracked-plan reads and the sidebar group writes, from main's own
-        // owners on the action's target.
         const { mainAdvisorWorkspaceActionHost } =
           await import('./advisor-workspace-action-host');
         return dispatchAdvisorWorkspaceAction(
@@ -2101,16 +2034,11 @@ export function createAppAdvisorToolRuntime(
         );
       }
       if (isAdvisorWorktreeAction(action)) {
-        // CAN-5997: worktree settings, creation and fix-chat starts in main
-        // on the action's target; selecting the worktree is a best-effort
-        // presentation through the main window's lease.
         const { mainAdvisorWorktreeActionHost } =
           await import('./advisor-worktree-action-host');
         const host = mainAdvisorWorktreeActionHost({
-          // CAN-8697: the trusted destination names the creating Bot.
           chatProjectId: destination.projectId,
-          // CAN-10546: a fix chat a background turn starts is not activated.
-          activateFixChatTab: () => botTurnMayMovePerson(destination),
+          turnMayMovePerson: () => botTurnMayMovePerson(destination),
           getMainWindow: surfaces.getMainWindow,
           selectWorktree: async (projectId, worktreeId) => {
             try {
@@ -2121,10 +2049,7 @@ export function createAppAdvisorToolRuntime(
                 boundTools: await boundInterfaceTools(),
                 ...(signal ? { signal } : {}),
               });
-            } catch {
-              // Selecting is presentation (held back for a turn the person
-              // didn't start, CAN-10533); the action's result never depends on it.
-            }
+            } catch {}
           },
         });
         return dispatchAdvisorWorktreeAction(action, host, {
@@ -2134,9 +2059,6 @@ export function createAppAdvisorToolRuntime(
         });
       }
       if (action.type === 'worktree.set_base_branch') {
-        // CAN-6024: the main base-branch flow worktree chats' SetBaseBranch
-        // uses, on the requested worktree; an open PR's choice is asked in
-        // this chat unless it has Full access (CAN-7222).
         const { setWorktreeBaseBranchForAgent } =
           await import('../canopy-tools/set-base-branch-runtime');
         return setWorktreeBaseBranchForAgent({
@@ -2166,9 +2088,6 @@ export function createAppAdvisorToolRuntime(
         action.type === 'hook.resume' ||
         action.type === 'tracked-plan.import'
       ) {
-        // CAN-5829: the main handlers worktree chats use, on the requested
-        // worktree, instead of the renderer. Deferred like the dispatchers
-        // above.
         const { projectId, worktreeId, ...worktreeAction } = action;
         const [{ isCoworkWorkspace }, { dispatchWorktreeAction }] =
           await Promise.all([
@@ -2215,12 +2134,6 @@ export function createAppAdvisorToolRuntime(
         }
       }
       if (action.type === 'workspace.find_repository_owner') {
-        // The Add project dialog's create-time nudge, read-only, answered in
-        // main (CAN-3592). The lookup itself answers `none` for no match,
-        // ambiguity, a missing flag or capability, any error and its time
-        // box; the try/catch only keeps a lookup bug (reject or throw) from
-        // reaching the model as a tool error. Deferred like the dispatchers
-        // above. The abort signal is unused: the lookup has its own time box.
         const request: OrgRepositoryOwnerRequest =
           action.path !== undefined
             ? { path: action.path }
@@ -2231,13 +2144,11 @@ export function createAppAdvisorToolRuntime(
             await import('../lib/org-repository-owner');
           result = await getOrgRepositoryOwnerLookup().find(request);
         } catch (error) {
-          // Fail open; the model sees `none`, never the failure.
           logMainProcessWarn(
             '[app-advisor] Repository owner lookup failed',
             error,
           );
         }
-        // Copy the protocol DTO into a plain JSON object for the tool result.
         return { requestId, ok: true, result: { ...result } };
       }
       const inlineWatchers = getInlineWatchers(action);
@@ -2256,13 +2167,6 @@ export function createAppAdvisorToolRuntime(
           input: { ...createWithInlineWatchers.input, enabled: false },
         };
       }
-      // automation.run_now reports the run to watchers before the action
-      // returns, so its inline watchers must be armed BEFORE the dispatch —
-      // and the two must stay atomic: if arming fails, do not run the
-      // automation unwatched. Watchers match the automation's next run, not
-      // this specific run: a scheduled run completing inside the
-      // arm→dispatch window can consume the watcher first (see
-      // handleAutomationRunEvent).
       let preArmedRunNow: Extract<
         SetupAppAdvisorWatchersResult,
         { ok: true }
@@ -2302,8 +2206,6 @@ export function createAppAdvisorToolRuntime(
         }
         preArmedRunNow = setup;
       }
-      // CAN-10162 C1c: a send the renderer makes for this call carries the
-      // calling turn's Bots, read now from durable chat state.
       const botModeOrigins = await (
         await import('../bots/bot-mode-origins')
       ).routedSendBotModeOrigins(rendererAction, destination);
@@ -2319,14 +2221,11 @@ export function createAppAdvisorToolRuntime(
           : {}),
         originChatTabId: destination.chatId,
         ...(botModeOrigins === undefined ? {} : { botModeOrigins }),
-        // CAN-10546: a write from a turn the person didn't start keeps their
-        // selection; the one place main marks it, never from the action.
         ...rendererWritePresentationFields(destination),
       };
       const actionSurfaces = mainWindowOnlyToolSurfaces(surfaces.getMainWindow);
       const dispatchAutomation = async (
         resourceAction: AppAdvisorAction,
-        /** Host-only: this create's own enable after its inline watchers. */
         hostFollowUp = false,
       ): Promise<AppAdvisorActionResponse> => {
         const {
@@ -2360,10 +2259,6 @@ export function createAppAdvisorToolRuntime(
             : {}),
         });
       };
-      // CAN-9548: a Bot's Share dialog opens only for the person at this
-      // computer. An Orchestrator chat driven from another computer would
-      // send it to that controller's window, which can't read or share this
-      // computer's Bots.
       if (
         action.type === 'sharing.open_dialog' &&
         action.target.kind === 'bot' &&
@@ -2402,8 +2297,6 @@ export function createAppAdvisorToolRuntime(
               rendererRequest,
               actionSurfaces,
             );
-      // CAN-10391: the window creates the worktree; main names it, from its
-      // own copy of the action, once the answer names the worktree.
       const rawResponse: typeof relayedResponse =
         (action.type === 'worktree.create_from' ||
           action.type === 'worktree.create_from_link') &&
@@ -2413,12 +2306,10 @@ export function createAppAdvisorToolRuntime(
               result: await applyAgentWorktreeTitle(
                 action.title,
                 relayedResponse.result,
-                // Loaded inside the write, so a failure only skips the name.
                 async (request) =>
                   (await import('./advisor-worktree-action-host'))
                     .mainAdvisorWorktreeActionHost({
                       getMainWindow: surfaces.getMainWindow,
-                      // Naming never selects; selection stays the window's.
                       selectWorktree: async () => {},
                     })
                     .updateWorktree(request),
@@ -2455,10 +2346,6 @@ export function createAppAdvisorToolRuntime(
       };
       if (preArmedRunNow) {
         if (!response.ok) {
-          // The run never dispatched; remove the pre-armed watchers so they
-          // do not linger waiting on a future unrelated run. Best-effort —
-          // a lingering automation watcher is inert until the automation
-          // actually runs.
           const createdIds = preArmedRunNow.results.flatMap((entry) =>
             entry.status === 'created' ? [entry.watcher.id] : [],
           );
@@ -2520,7 +2407,6 @@ export function createAppAdvisorToolRuntime(
           setup.ok &&
           requestedCreateEnabled
         ) {
-          // The person allowed this create, turned on, before it was saved.
           const enableResponse = await dispatchAutomation(
             {
               type: 'automation.update',
@@ -2594,6 +2480,8 @@ export function createAppAdvisorToolRuntime(
             toolUseId: toolContext?.toolUseId,
           },
         );
+        if (outcome.decision !== 'allow' && outcome.stopTurn)
+          await toolContext?.stopTurn?.();
         return outcome.decision === 'allow' && !toolContext?.signal?.aborted;
       } catch {
         return false;
@@ -2625,6 +2513,8 @@ export function createAppAdvisorToolRuntime(
           installedItemUninstallCheck(request),
           installedItemUninstallApproval(request, toolContext?.toolUseId),
         );
+        if (outcome.decision !== 'allow' && outcome.stopTurn)
+          await toolContext?.stopTurn?.();
         return outcome.decision === 'allow' && !toolContext?.signal?.aborted;
       } finally {
         toolContext?.signal?.removeEventListener('abort', cancel);
@@ -2634,58 +2524,8 @@ export function createAppAdvisorToolRuntime(
     getPipelineDebugContext: (executionId: string) =>
       getPipelineFailureDebugContext(executionId),
 
-    searchWatchers: async (input: SearchAppAdvisorWatchersInput) => {
-      if (
-        input.targetBotId === undefined &&
-        typeof input.targetProjectId === 'string' &&
-        typeof input.targetTaskId === 'string'
-      ) {
-        input = await canonicalWorktreeFields(
-          input,
-          [['targetTaskId', 'targetProjectId']],
-          caller,
-        );
-      }
-      const service = getAppAdvisorWatcherService();
-      const result = await service.search(input, destination);
-      if (input.includeActive === false)
-        return {
-          catalog: result.catalog,
-          activeWatchers: [],
-          activeReturned: 0,
-          activeTotalMatches: 0,
-        };
-      const projected = await service.projectCanonicalChatWatchers({
-        destination,
-        recipient: { kind: 'root' },
-      });
-      // C projects both spellings with current access. Never publish the raw
-      // chat rows (including target-derived labels) alongside that projection.
-      const page = pageActiveWatchers(
-        [
-          ...result.activeWatchers.filter(
-            (watcher) =>
-              !isCanonicalChatWatcherTrigger(watcher.trigger) &&
-              watcher.trigger !== 'worktree_chat_completion' &&
-              watcher.trigger !== 'standalone_chat_completion' &&
-              watcher.trigger !== 'worktree_new_chat_started' &&
-              watcher.trigger !== 'standalone_new_chat_started',
-          ),
-          ...projected,
-        ],
-        input,
-      );
-      if (!page.ok) return page;
-      return {
-        catalog: result.catalog,
-        activeWatchers: page.activeWatchers,
-        activeReturned: page.activeReturned,
-        activeTotalMatches: page.activeTotalMatches,
-        ...(page.activeNextCursor
-          ? { activeNextCursor: page.activeNextCursor }
-          : {}),
-      };
-    },
+    searchWatchers: (input: SearchAppAdvisorWatchersInput) =>
+      searchAdvisorWatchers(input, destination),
     scheduleWakeup: (input, context) =>
       getAppAdvisorWatcherService().createLocalWatcher(
         {

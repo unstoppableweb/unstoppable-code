@@ -17,11 +17,9 @@ export interface EntityEditModalFooterProps {
   onDelete: () => void;
   onClose: () => void;
   onSave: () => void;
-  /** Replaces **Save**, **Saving…** and **Cancel** on a task-specific form. */
   saveLabel?: string;
   savingLabel?: string;
   cancelLabel?: string;
-  /** Visible action scope, outside the scrollable form and its disclosures. */
   notice?: ReactNode;
 }
 

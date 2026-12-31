@@ -10,30 +10,17 @@ import {
   type LinearIssuePreviewResult,
   type LinearTeamKeysResult,
 } from '@canopy/protocol/reference-previews';
+import { boundedText, descriptionExcerpt } from '../issue-tracker/preview-text';
 import type { LinearTokenAdmit } from './search-issues';
 import { LINEAR_GRAPHQL_ENDPOINT } from './validate-api-token';
-
-/*
- * CAN-9907 L0: the Linear reference-preview reader behind
- * `core.integration.resource.get` (issues) and `.resource.list` (team keys),
- * moved from Electron main so core-daemon reads Linear with its own copy of
- * the token. Safety, as main's helper had it: fixed GraphQL documents with
- * data only in variables, inputs checked before any request, the key only in
- * `Authorization`, response bytes capped, shapes checked, and no key or body
- * kept in an error.
- */
 
 const REQUEST_TIMEOUT_MS = 20_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const TEAM_PAGE_SIZE = 250;
-// 5,000 teams; a larger catalog fails closed rather than publishing a prefix.
 const MAX_TEAM_PAGES = 20;
 const MAX_CURSOR_LENGTH = 512;
 const TEAM_KEYS_FRESH_MS = 5 * 60 * 1000;
 const TEAM_KEYS_RETRY_MS = 60 * 1000;
-const MAX_DESCRIPTION_SOURCE = 4_000;
-const MAX_DESCRIPTION_EXCERPT = 280;
-const MAX_FIELD = 200;
 const ISSUE_URL_RE = /^https:\/\/linear\.app\/([^/]+)\/issue\//i;
 const API_KEY_PATTERN = /^[\x21-\x7e]{1,512}$/;
 const JSON_CONTENT_TYPE_PATTERN =
@@ -41,8 +28,6 @@ const JSON_CONTENT_TYPE_PATTERN =
 // eslint-disable-next-line no-control-regex -- cursors containing controls are rejected.
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f-\u009f]/;
 
-// Keep these selections byte-for-byte aligned with the reference-preview
-// contract. Field and argument names follow the current Linear GraphQL schema.
 const ISSUE_PREVIEW_QUERY = `query referencePreviewIssue($id: String!) {
   issue(id: $id) {
     identifier
@@ -56,7 +41,6 @@ const ISSUE_PREVIEW_QUERY = `query referencePreviewIssue($id: String!) {
   }
 }`;
 
-// Cursor pagination uses Linear's first/after/pageInfo convention.
 const TEAM_KEYS_QUERY = `query referencePreviewTeams($first: Int!, $after: String) {
   teams(first: $first, after: $after) {
     nodes { key }
@@ -74,13 +58,11 @@ export type LinearPreviewErrorType =
   | 'internal'
   | 'unknown';
 
-/** The only error the transport throws; it keeps no provider or request data. */
 export class LinearPreviewRequestError extends Error {
   override readonly name = 'LinearPreviewRequestError';
   constructor(
     readonly type: LinearPreviewErrorType,
     readonly retryAfterMs: number | null,
-    /** True only when Linear names a missing entity in an error message. */
     readonly notFound: boolean,
   ) {
     super(`Linear reference preview request failed (${type})`);
@@ -105,7 +87,6 @@ export interface LinearIssuePreviewNode {
   readonly project: { readonly name: string | null } | null;
 }
 
-/** The token one read uses, and the admission its request runs under. */
 export interface LinearPreviewCredential {
   readonly token: string;
   readonly admit: LinearTokenAdmit;
@@ -128,7 +109,6 @@ function readNullableString(value: unknown): string | null {
 }
 
 function readRetryAfter(response: Response): number | null {
-  // A numeric Retry-After is Linear's documented rate-limit retry delay.
   const value = response.headers.get('retry-after');
   if (value === null) return null;
   const milliseconds = Number(value) * 1_000;
@@ -146,8 +126,6 @@ function statusErrorType(status: number): LinearPreviewErrorType {
   return 'unknown';
 }
 
-// The first GraphQL error decides before the HTTP fallback, as Linear's SDK
-// classifies it; Linear's documented RATELIMITED code is an extra.
 function graphqlErrorType(error: unknown): LinearPreviewErrorType {
   const extensions =
     isRecord(error) && isRecord(error.extensions) ? error.extensions : null;
@@ -220,11 +198,6 @@ async function readBoundedBody(
   return out;
 }
 
-/**
- * The reader's Linear requests, sent by the host's `send` under the token's
- * admission and egress checks. Nothing a caller passes can choose the
- * document or the endpoint.
- */
 export function createLinearPreviewTransport(options: {
   readonly send: typeof fetch;
   readonly endpoint?: string;
@@ -248,7 +221,6 @@ export function createLinearPreviewTransport(options: {
       const admitted = await credential.admit(() => {
         if (options.isBlockedByEgressSync?.(endpoint))
           throw new LinearPreviewRequestError('network', null, false);
-        // Linear's GraphQL endpoint accepts the API key raw in Authorization.
         return options.send(endpoint, {
           method: 'POST',
           headers: {
@@ -263,7 +235,6 @@ export function createLinearPreviewTransport(options: {
           signal,
         });
       });
-      // A refused admission: the copy changed or the vault closed under it.
       if (admitted.kind !== 'admitted')
         throw new LinearPreviewRequestError('network', null, false);
       response = await admitted.value;
@@ -396,11 +367,6 @@ function readTeamPage(
   return { keys, next };
 }
 
-/**
- * The opaque reference-preview scope of a Canopy account and Linear token:
- * the same value wherever it is derived, so Electron main's scope channel and
- * core-daemon's reads agree.
- */
 export function deriveLinearPreviewScope(
   accountId: string,
   token: string,
@@ -409,34 +375,6 @@ export function deriveLinearPreviewScope(
     .update(`reference-preview\0${accountId}\0${token}`)
     .digest('base64url')
     .slice(0, 24);
-}
-
-/** Collapses whitespace and bounds by code point; a cut ends with `…`. */
-function boundedText(value: unknown, max = MAX_FIELD): string | null {
-  if (typeof value !== 'string') return null;
-  const text = value.replace(/\s+/g, ' ').trim();
-  if (!text) return null;
-  const codePoints = Array.from(text);
-  return codePoints.length > max
-    ? `${codePoints
-        .slice(0, max - 1)
-        .join('')
-        .trimEnd()}…`
-    : text;
-}
-
-/** Markdown to a short plain-text excerpt; never rendered as HTML. */
-function descriptionExcerpt(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  return boundedText(
-    value
-      .slice(0, MAX_DESCRIPTION_SOURCE)
-      .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-      .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-      .replace(/<[^>]*>/g, ' ')
-      .replace(/[`*_~#>|]/g, ''),
-    MAX_DESCRIPTION_EXCERPT,
-  );
 }
 
 function nestedName(
@@ -458,8 +396,6 @@ function toPreview(
   const title = boundedText(node.title, LINEAR_ISSUE_TITLE_MAX_CODE_POINTS);
   const url = typeof node.url === 'string' ? node.url : '';
   const workspace = ISSUE_URL_RE.exec(url)?.[1]?.toLowerCase();
-  // A token belongs to one workspace: a URL naming another workspace must not
-  // preview this workspace's issue that shares its identifier.
   if (
     !identifier ||
     !title ||
@@ -504,9 +440,7 @@ function issueFailure(error: unknown, scope: string): LinearIssuePreviewResult {
 }
 
 export interface LinearReferencePreviewReaderDeps {
-  /** The token in use and its admission; `null` when none is usable. */
   readonly resolveCredential: () => Promise<LinearPreviewCredential | null>;
-  /** The Canopy account the scope binds; `''` when signed out. */
   readonly resolveAccountId: () => Promise<string>;
   readonly transport: LinearPreviewTransport;
   readonly now?: () => number;
@@ -520,17 +454,10 @@ export interface LinearReferencePreviewReader {
   readTeamKeys(): Promise<LinearTeamKeysResult>;
 }
 
-/**
- * One reader per host, shared by every caller so they share its revocation
- * hold-back, issue coalescing and five-minute team-key catalog.
- */
 export function createLinearReferencePreviewReader(
   deps: LinearReferencePreviewReaderDeps,
 ): LinearReferencePreviewReader {
   const now = deps.now ?? Date.now;
-  // A credential Linear rejected reads as disconnected for one freshness
-  // window, so no caller sends it again until the key changes (a new scope)
-  // or the window passes.
   const revokedUntil = new Map<string, number>();
   let teamKeys: {
     scope: string;
@@ -546,7 +473,6 @@ export function createLinearReferencePreviewReader(
   const resolveScope = async (): Promise<
     (LinearPreviewCredential & { readonly scope: string }) | null
   > => {
-    // The token is read last, so a sign-out during the account lookup is seen.
     const accountId = await deps.resolveAccountId().catch(() => '');
     const credential = await deps.resolveCredential();
     const token = credential?.token.trim() ?? '';
@@ -620,8 +546,6 @@ export function createLinearReferencePreviewReader(
       issueReads.set(key, read);
       return read;
     },
-    // One catalog per credential: fresh for five minutes, coalesced while
-    // loading, and held back during a retry cooldown.
     readTeamKeys: async () => {
       const identity = await resolveScope();
       if (!identity) {

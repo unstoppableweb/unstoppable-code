@@ -1,3 +1,4 @@
+import { sidebarFailureMeta } from '@/lib/sidebar-failure-toast';
 import { useMemo, useState } from 'react';
 import { useShallow } from 'zustand/shallow';
 import {
@@ -17,22 +18,13 @@ import { useGitHubStore } from '@/stores/githubStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
 export interface DesktopWorkspaceContextSwitcher {
-  /**
-   * The org-projects flag is on (`sidebarContextSwitcherAvailable`), signed
-   * in or not, with or without organizations.
-   */
   readonly available: boolean;
-  /** The last conclusive Cloud account read, or `null` before the first. */
   readonly account: CanopyCloudAccountPublicState | null;
-  /** Signed in with a known account; a guest's device token is not. */
   readonly authenticated: boolean;
   readonly context: WorkspaceContext;
   readonly organizations: readonly WorkspaceContextOrganization[];
-  /** The current organization, or `null` in Personal. */
   readonly currentOrganization: WorkspaceContextOrganization | null;
-  /** A switch is in flight. */
   readonly switching: boolean;
-  /** Contexts with work left running, unread, or interrupted (CAN-2959). */
   readonly contextsWithUpdates: ReadonlySet<string>;
   readonly select: (context: WorkspaceContext) => void;
 }
@@ -44,7 +36,6 @@ export interface DesktopWorkspaceContextAvailability {
   readonly available: boolean;
 }
 
-/** Account availability without subscribing the sidebar shell to activity. */
 export function useDesktopWorkspaceContextAvailability(): DesktopWorkspaceContextAvailability {
   const orgProjectsEnabled = useCanopyOrgProjectsEnabled();
   const { account } = useCanopyCloudAccountState();
@@ -57,12 +48,6 @@ export function useDesktopWorkspaceContextAvailability(): DesktopWorkspaceContex
   };
 }
 
-/**
- * Desktop's Personal/organization scope state (CAN-2953), wired to the
- * workspace-context store. Main owns the switch; the store round-trips
- * through IPC. Drives the sidebar's top context switcher
- * (`DesktopSidebarContextSwitcher`).
- */
 export function useDesktopWorkspaceContextSwitcher({
   account,
   orgProjectsEnabled,
@@ -81,16 +66,28 @@ export function useDesktopWorkspaceContextSwitcher({
     (state) => state.setContext,
   );
   const [switching, setSwitching] = useState(false);
-  // CAN-2959: activity left running, unread, or interrupted in another
-  // context is flagged by a blue dot on that context in the picker's menu,
-  // and on its trigger so the user knows to look. The shared rule (running,
-  // unread, or interrupted) is the one the web portal applies to its own
-  // carryover. Keyed `personal` or by organization id.
   const contextsWithUpdates = useMemo(
     () => contextKeysWithUpdates(foreignActivity),
     [foreignActivity],
   );
   const { context, organizations } = workspaceContext;
+  const select = (next: WorkspaceContext): void => {
+    setSwitching(true);
+    void setWorkspaceContext(next)
+      .catch((error: unknown) => {
+        addToast(
+          "You're still where you were.",
+          'error',
+          undefined,
+          sidebarFailureMeta({
+            title: "Couldn't switch context",
+            caught: error,
+            retry: () => select(next),
+          }),
+        );
+      })
+      .finally(() => setSwitching(false));
+  };
   return {
     available,
     account,
@@ -105,15 +102,6 @@ export function useDesktopWorkspaceContextSwitcher({
         : null,
     switching,
     contextsWithUpdates,
-    select: (next: WorkspaceContext): void => {
-      setSwitching(true);
-      void setWorkspaceContext(next)
-        .catch((error: unknown) => {
-          addToast("Couldn't switch context. Try again.", 'error', undefined, {
-            caught: error,
-          });
-        })
-        .finally(() => setSwitching(false));
-    },
+    select,
   };
 }

@@ -188,7 +188,6 @@ function SourceRow({
       ) : (
         <div
           data-testid={`session-breakdown-source-${source}`}
-          // The same box as the rows that open, so the columns line up.
           className="flex items-center gap-1 py-0.5 pr-1 text-xs font-medium pointer-coarse:min-h-11"
         >
           {rowContent}
@@ -223,8 +222,6 @@ function WhereItWent({
   const subagents = bySource.subagents.items;
   const delegations = bySource.delegations.items;
   const backgroundRows = bySource.background.rows;
-  // An included item's cost is part of the turns that started it. Chat turns
-  // holds what is left after those shares, so the whole is the two together.
   const turnsWithIncludedUsd = [...subagents, ...delegations].reduce(
     (sum, item) =>
       item.inclusion === 'included' && item.usd !== undefined
@@ -652,10 +649,8 @@ function StatRows({
   );
 }
 
-/** The tool group that counts the app's own tools, under its wire name. */
 const APP_TOOLS_GROUP = 'canopy';
 
-/** A tool group's name: the app's own tools carry the host's app name. */
 function toolGroupLabel(tool: string, appName: string | undefined): string {
   return tool === APP_TOOLS_GROUP && appName !== undefined
     ? appName
@@ -738,7 +733,6 @@ export interface SessionBreakdownContentProps {
   readonly completedRefreshes: number;
   readonly onRefresh: () => void;
   readonly now?: number;
-  /** The host's app name, for the group that counts the app's own tools. */
   readonly appName?: string;
 }
 
@@ -794,8 +788,6 @@ function Header({
     <div className="flex flex-col gap-2">
       <div className="flex flex-col gap-1">
         <div className="flex min-w-0 items-center gap-2">
-          {/* A chat's name is user-written: masked in session replay, and
-              in no attribute, which replay would record as written. */}
           <Heading level={2} variant="title" truncate className="min-w-0">
             <span className={REPLAY_MASK_CLASS}>{view.chat.label}</span>
           </Heading>
@@ -867,7 +859,6 @@ export function SessionBreakdownContent({
       data-testid="session-breakdown-view"
       className="flex min-h-0 w-full flex-col"
     >
-      {/* The header and tabs stay in view; only the chosen tab scrolls. */}
       <div className="flex w-full max-w-2xl shrink-0 flex-col gap-6 px-3 pt-3">
         <Header
           view={view}

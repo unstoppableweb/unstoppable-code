@@ -103,7 +103,6 @@ export const WorktreeRecoveryDescriptionSchema: z.ZodType<WorktreeRecoveryDescri
         finishArchive: action,
         discard: action,
         keepWorktree: action,
-        // Optional: an older desktop never sends it.
         setAside: action.optional(),
       }),
       destination: z.discriminatedUnion('kind', [
@@ -132,12 +131,6 @@ export const WorktreeRecoveryDescriptionSchema: z.ZodType<WorktreeRecoveryDescri
           description.actions.setAside?.eligible !== true),
       { message: 'Unreadable journal review cannot authorize removal actions' },
     );
-
-/**
- * CAN-5336: parses the paired desktop's discard answers on the web. Loaded
- * with the first discard offer, never with a route. Unknown fields are
- * dropped so a newer desktop's additions don't fail an older browser.
- */
 
 const causeSchema = z.enum([
   'stranded-removal-journal',
@@ -176,8 +169,6 @@ const targetKindSchema = z.enum([
 
 const displayPathSchema = z.string().max(4096);
 
-// The same payload is a response on the paired interface and an input
-// on the removal host port. Only the latter needs bounded request lists.
 function discardSchemas(hostReply: boolean): {
   description: z.ZodType<WorktreeDiscardDescription>;
   result: z.ZodType<WorktreeDiscardResult>;
@@ -252,7 +243,6 @@ function discardSchemas(hostReply: boolean): {
     verifyAtDiscard: z.literal('quarantine-against-snapshots').optional(),
     confirmation: z.string().min(1),
   });
-  // Recovery diagnosis is a desktop projection, never part of a host acknowledgement.
   const description: z.ZodType<WorktreeDiscardDescription> = hostReply
     ? descriptionWithRecovery.omit({ recovery: true })
     : descriptionWithRecovery;

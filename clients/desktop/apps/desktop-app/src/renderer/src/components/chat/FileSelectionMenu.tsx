@@ -10,11 +10,6 @@ interface FileSelectionMenuProps {
   onClose: () => void;
 }
 
-/**
- * Compact action pill shown after selecting text in Monaco: the shared
- * selection pill the terminal also draws, with the file-specific option to
- * turn the selection into a comment thread.
- */
 export function FileSelectionMenu({
   anchorRect,
   onSendToChat,
@@ -37,9 +32,6 @@ export function FileSelectionMenu({
       onClose();
     };
     document.addEventListener('mousedown', handleMouseDown);
-    // Monaco consumes several editing shortcuts before they bubble. Capture
-    // keyboard input first so any attempt to resume typing dismisses the
-    // selection pill without interfering with the editor's own command.
     document.addEventListener('keydown', handleKeyDown, true);
     return (): void => {
       document.removeEventListener('mousedown', handleMouseDown);

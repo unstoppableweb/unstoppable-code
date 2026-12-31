@@ -63,15 +63,6 @@ class SetAsideRefused extends Error {
   }
 }
 
-/**
- * CAN-7014, user-only: moves one reviewed, readable, ownerless archive
- * operation into its scoped lifecycle-journal quarantine hold. One copy is a
- * single atomic rename; several copies (CAN-7284) go through a per-operation
- * record that a later attempt finishes. Admission is the list's Set aside
- * offer. Nothing else moves or is deleted: saved files, Git snapshots and
- * retained archives stay where they are. Undo is a manual put-back while the
- * app is quit. The existing CAN-5335 entry point keeps refusing readable records.
- */
 export async function setAsideWorktreeRecovery(
   request: WorktreeRecoverySetAsideParams,
 ): Promise<WorktreeRecoverySetAsideResult> {
@@ -100,7 +91,6 @@ export async function setAsideWorktreeRecovery(
             async () => {
               if (await hasUnfinishedResolution(workspaceId, operationId))
                 throw new SetAsideRefused('resolution-pending');
-              // Outside journal access: the scan's shared access waits on exclusive access.
               const listed = await listWorktreeRecovery(
                 { workspaceId, operationId },
                 describeWorktreeDiscard,
@@ -111,8 +101,6 @@ export async function setAsideWorktreeRecovery(
                 throw new SetAsideRefused('evidence-unreadable');
               if (entry?.diagnosis?.revision !== request.revision)
                 throw new SetAsideRefused('revision-changed');
-              // Match Check again's exact check, not passive list metadata.
-              // Unrelated receipt damage cannot withdraw this journal-only move.
               if (
                 !worktreeRecoveryOfferedActions(entry, {
                   canResolve: true,
@@ -177,7 +165,6 @@ export async function setAsideWorktreeRecovery(
       operationId,
       error,
     });
-    // Nothing was moved. A changed or vanished copy means the review is stale.
     return {
       status: 'refused',
       operationId,
@@ -204,13 +191,6 @@ async function hasUnfinishedResolution(
   );
 }
 
-/**
- * Re-checks the reviewed copies under exclusive journal access, then moves
- * them. One copy with no unfinished record keeps CAN-7014's single rename;
- * several copies, or a record left by an interrupted attempt, take the
- * CAN-7284 record path. Callers first pass the list's Set aside offer; crash
- * tests call this directly.
- */
 export function setAsideReviewedJournalCopies(
   workspaceId: string,
   reviewed: ArchiveJournalOperation,
@@ -266,7 +246,6 @@ export function setAsideReviewedJournalCopies(
     const contents = await readLiveJournal(copy.name);
     if (!contents?.equals(copy.bytes))
       throw new SetAsideRefused('revision-changed');
-    // One rename carries the retention hold; no partial multi-copy move.
     const quarantinedName = await setAsideReadableLifecycleJournalFile(
       setAsideHost(),
       copy.name,
@@ -279,11 +258,6 @@ export function setAsideReviewedJournalCopies(
   });
 }
 
-/**
- * Q1/Q3: an unreadable record adds no fence, so it doesn't redirect this move
- * either. One copy then keeps CAN-7014's single rename, which lands it in a
- * hold of its own beside whatever the unreadable folder holds.
- */
 async function readSetAsideRecordFoldersFailingOpen(
   workspaceId: string,
   worktreeId: string,
@@ -358,7 +332,6 @@ function setAsideResult(
   };
 }
 
-/** The list shows an operation while one of these copies stays live. */
 function keepsEntryListed(
   record: DestructiveRecoveryRecord,
   workspaceId: string,
@@ -371,13 +344,6 @@ function keepsEntryListed(
   );
 }
 
-/**
- * CAN-7284: a record names its copies before any of them moves, so an
- * interrupted attempt leaves a state the next one finishes. The fence keeps
- * every other removal off the worktree meanwhile, and the copy that keeps the
- * entry listed moves last, so Set aside stays offered until the move is
- * complete. A copy no unfinished record owns gets a new record first.
- */
 async function setAsideIntoRecord(input: {
   workspaceId: string;
   worktreeId: string;
@@ -491,14 +457,6 @@ interface LiveCopy {
   sha256: string;
 }
 
-/**
- * Which unfinished record takes each live copy. The newest record listing a
- * copy with its digest, whose folder has that name free, takes it; a copy no
- * record can take (changed, unlisted, or its name taken in the folder) goes
- * to a new record, so no folder state refuses the move. Entries already in a
- * folder are never touched, except an empty placeholder a crash left beside
- * the live copy it was claimed for.
- */
 async function planRecordedMoves(
   unfinished: readonly SetAsideRecordFolder[],
   live: readonly LiveCopy[],
@@ -530,8 +488,6 @@ async function planRecordedMoves(
           candidate.bytes.length === listed.size &&
           !moves.some((move) => move.copy === candidate),
       );
-      // Only beside its live copy is an empty file a crash placeholder; alone
-      // it may be a truncated held copy, which stays (a taken name).
       if (copy && entry?.isFile() && entry.nlink === 1 && entry.size === 0) {
         await unlink(path);
         removed = true;

@@ -1,4 +1,3 @@
-// Coordinator only: run through run-guarded-dev-script.mjs --suite e2e.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';

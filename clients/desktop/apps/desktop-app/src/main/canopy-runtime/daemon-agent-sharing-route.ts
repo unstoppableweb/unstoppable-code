@@ -9,6 +9,7 @@ import {
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { type PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
+  CORE_AGENT_SHARING_CHECKED_INSTALLS_REVISION,
   CORE_AGENT_SHARING_GRANTS,
   isCoreAgentSharingHostRequestWithdrawal,
   type CORE_AGENT_SHARING_INSTRUCTION_DEFINITIONS,
@@ -38,10 +39,6 @@ import {
   type CoreAgentSharingPackageCancelAnalysisResult,
   type CoreAgentSharingPackageCommitParams,
   type CoreAgentSharingPackageCommitResult,
-  type CoreAgentSharingPackageFinalizeImportParams,
-  type CoreAgentSharingPackageFinalizeImportResult,
-  type CoreAgentSharingPackageRollbackImportParams,
-  type CoreAgentSharingPackageRollbackImportResult,
   type CoreAgentSharingPublicSharePublishParams,
   type CoreAgentSharingPublicSharePublishResult,
   type CoreAgentSharingPublicShareRevokeParams,
@@ -62,35 +59,6 @@ import {
   getElectronDaemonFilesContext,
 } from './electron-daemon-access';
 
-/*
- * `core.agentSharing.*` over core-daemon (CAN-9909).
- *
- * All 11 Agent sharing operations and the 2 reverse host-request operations
- * route through core-daemon on darwin, linux and Windows (see
- * {@link DAEMON_AGENT_SHARING_PLATFORMS}); there is no legacy Electron main
- * dual path:
- *   - core.agentSharing.list
- *   - core.agentSharing.get
- *   - core.agentSharing.create
- *   - core.agentSharing.update
- *   - core.agentSharing.delete
- *   - core.agentSharing.publicShare.publish
- *   - core.agentSharing.publicShare.revoke
- *   - core.agentSharing.import
- *   - core.agentSharing.package.analyze
- *   - core.agentSharing.package.cancelAnalysis
- *   - core.agentSharing.package.commit
- *   - core.agentSharing.hostRequests
- *   - core.agentSharing.hostRequest.respond
- */
-
-/**
- * Platforms where Agent sharing is served by core-daemon. Every
- * `core.agentSharing.*` grant, including the `hostRequests` reverse bridge
- * that carries Cloud auth, is granted only to the proven desktop peer. On
- * Electron main mints its owner credential on every OS (CAN-5771 D19), so
- * Windows selects the same proven-peer daemon route as macOS and Linux.
- */
 export const DAEMON_AGENT_SHARING_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -107,7 +75,6 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** Whether Agent sharing routes to core-daemon on this host (CAN-5771 D19). */
 export function selectDaemonAgentSharing(
   platform: PlatformOperatingSystem | null = hostPlatform(),
 ): boolean {
@@ -120,7 +87,6 @@ type AgentSharingCanopyClient = CanopyClient<
   typeof CORE_AGENT_SHARING_STREAM_DEFINITIONS
 >;
 
-/** The calls this route makes: a daemon connection or the in-process module. */
 export type AgentSharingDaemonClient = Pick<
   AgentSharingCanopyClient,
   'query' | 'instruction' | 'openStream' | 'signal'
@@ -134,11 +100,8 @@ export type AgentSharingHostRequestHandler = (
 ) => Promise<CoreAgentSharingHostResponsePayload>;
 
 export interface DaemonAgentSharingRouteOptions {
-  /** Acquires a connected daemon client for an Agent sharing call or host bridge. */
   readonly connect: () => Promise<AgentSharingDaemonClient>;
-  /** Executes host requests received over `core.agentSharing.hostRequests`. */
   readonly handleHostRequest?: AgentSharingHostRequestHandler;
-  /** Supplies the active window for OS/UI progress callbacks. */
   readonly getWindow?: () => BrowserWindow | null;
 }
 
@@ -162,6 +125,7 @@ export interface DaemonAgentSharingRoute {
   delete(
     params: CoreAgentSharingDeleteParams,
     options?: CanopyClientInstructionOptions,
+    assertCanRemove?: () => void,
   ): Promise<CoreAgentSharingDeleteResult>;
   publishPublicShare(
     params: CoreAgentSharingPublicSharePublishParams,
@@ -200,31 +164,12 @@ export interface DaemonAgentSharingRoute {
     options?: CanopyClientInstructionOptions,
     getWindow?: () => BrowserWindow | null,
   ): Promise<CoreAgentSharingPackageCommitResult>;
-  finalizePackageImport(
-    params: CoreAgentSharingPackageFinalizeImportParams,
-    options?: CanopyClientInstructionOptions,
-  ): Promise<CoreAgentSharingPackageFinalizeImportResult>;
-  rollbackPackageImport(
-    params: CoreAgentSharingPackageRollbackImportParams,
-    options?: CanopyClientInstructionOptions,
-  ): Promise<CoreAgentSharingPackageRollbackImportResult>;
-  /** Ensures the host-request reverse callback bridge is open on the daemon. */
   ensureHostBridge(): Promise<void>;
-  /** Closes active host-request stream state owned by this route. */
   close(): void;
 }
 
-/**
- * The cloud's answer the daemon classified for an Agent sharing call
- * (core-runtime `toAgentSharingOperationError`): 404, 403, or 401 / no key.
- */
 export type AgentSharingRefusal = 'not-found' | 'forbidden' | 'unauthenticated';
 
-/**
- * A daemon Agent sharing error whose cloud answer is known (CAN-10125). It is
- * a plain `Error` with the same message and `name`; only `refusal` is added,
- * never `code` or `payload`, so IPC classification is unchanged.
- */
 export class AgentSharingRefusalError extends Error {
   constructor(
     message: string,
@@ -234,7 +179,6 @@ export class AgentSharingRefusalError extends Error {
   }
 }
 
-/** Only these exact daemon `(kind, code)` pairs are a cloud answer. */
 function agentSharingRefusal(
   payload: CanopyClientError['payload'],
 ): AgentSharingRefusal | undefined {
@@ -249,23 +193,12 @@ function agentSharingRefusal(
   return undefined;
 }
 
-/**
- * A desktop host step's outage or missing service the daemon rebuilt
- * (CAN-10577): IPC presents these by code, status, retry and effects.
- */
 const AGENT_SHARING_HOST_SERVICE_CODES: ReadonlySet<string> = new Set([
   'core.agentSharing.hostServiceUnavailable',
   'core.agentSharing.hostServiceUnavailableNotRetried',
   'core.agentSharing.hostServiceNotOffered',
 ]);
 
-/**
- * Unwraps a daemon protocol error into a plain `Error` preserving the legacy
- * IPC error message contract expected by renderer and main callers. A cloud
- * refusal keeps its typed outcome (`AgentSharingRefusalError`); a host step's
- * outage keeps its payload on the IPC marker, never as `code` or `payload`
- * (CAN-10577); every other daemon error stays an untyped message.
- */
 export function unwrapAgentSharingError(error: unknown): never {
   if (error instanceof CanopyClientError) {
     const refusal = agentSharingRefusal(error.payload);
@@ -283,13 +216,6 @@ export function unwrapAgentSharingError(error: unknown): never {
   throw error;
 }
 
-/**
- * Returns true only when a daemon RPC error is guaranteed to have failed
- * before any Cloud publication write could have been sent. Lost replies,
- * disconnects, timeouts, and unknown errors return false so share handlers
- * preserve an uncertain (`commitState: 'unknown'`) failure instead of enabling
- * duplicate publication.
- */
 export function isDefinitelyPreWriteAgentSharingError(error: unknown): boolean {
   if (!(error instanceof CanopyClientError)) {
     return false;
@@ -404,14 +330,14 @@ export function createDaemonAgentSharingRoute(
       if (closed || client.signal.aborted) {
         throw new Error('Agent sharing daemon connection is closed.');
       }
-      const handle = await client.openStream(
-        'core.agentSharing.hostRequests',
-        // This host reads plugin pins (CAN-10044); say so only to a daemon
-        // whose schema admits it (protocol rule 5).
-        agentSharingHostRequestsRevision(client.manifest) >= 2
-          ? { cursor: null, pinnedPluginRefs: true }
-          : { cursor: null },
-      );
+      const revision = agentSharingHostRequestsRevision(client.manifest);
+      const handle = await client.openStream('core.agentSharing.hostRequests', {
+        cursor: null,
+        ...(revision >= 2 ? { pinnedPluginRefs: true as const } : {}),
+        ...(revision >= CORE_AGENT_SHARING_CHECKED_INSTALLS_REVISION
+          ? { checkedInstalls: true as const }
+          : {}),
+      });
       if (closed || client.signal.aborted) {
         handle.close();
         throw new Error('Agent sharing daemon connection closed during open.');
@@ -452,21 +378,18 @@ export function createDaemonAgentSharingRoute(
               controller.signal,
             );
         void executeRequest
-          .catch(
-            (error): CoreAgentSharingHostResponsePayload => ({
-              ok: false,
-              // Compatibility debt (CAN-10577): an older daemon gets `plain`.
-              error: (daemonReadsOperationHostErrors(client.manifest)
-                ? operationHostError(error, false)
-                : undefined) ?? {
-                kind: 'plain',
-                message:
-                  error instanceof Error
-                    ? error.message
-                    : 'Agent sharing host request failed.',
-              },
-            }),
-          )
+          .catch((error): CoreAgentSharingHostResponsePayload => ({
+            ok: false,
+            error: (daemonReadsOperationHostErrors(client.manifest)
+              ? operationHostError(error, false)
+              : undefined) ?? {
+              kind: 'plain',
+              message:
+                error instanceof Error
+                  ? error.message
+                  : 'Agent sharing host request failed.',
+            },
+          }))
           .then(async (response) => {
             inFlightRequests.delete(item.requestId);
             if (controller.signal.aborted || client.signal.aborted) return;
@@ -520,8 +443,9 @@ export function createDaemonAgentSharingRoute(
         callOptions,
       );
     },
-    delete: async (params, callOptions) => {
+    delete: async (params, callOptions, assertCanRemove) => {
       const client = await ensureConnectedWithHostBridge();
+      assertCanRemove?.();
       return client.instruction(
         'core.agentSharing.delete',
         params,
@@ -608,22 +532,6 @@ export function createDaemonAgentSharingRoute(
         }
       }
     },
-    finalizePackageImport: async (params, callOptions) => {
-      const client = await ensureConnectedWithHostBridge();
-      return client.instruction(
-        'core.agentSharing.package.finalizeImport',
-        params,
-        callOptions,
-      );
-    },
-    rollbackPackageImport: async (params, callOptions) => {
-      const client = await ensureConnectedWithHostBridge();
-      return client.instruction(
-        'core.agentSharing.package.rollbackImport',
-        params,
-        callOptions,
-      );
-    },
     ensureHostBridge: async () => {
       await ensureConnectedWithHostBridge();
     },
@@ -675,12 +583,4 @@ export function getDaemonAgentSharingRoute(): DaemonAgentSharingRoute {
       : connectUnsupportedPlatformAgentSharingClient,
   });
   return defaultRoute;
-}
-
-/** Test-only seam for injecting a route backed by a live test daemon. */
-export function setDaemonAgentSharingRouteForTests(
-  route: DaemonAgentSharingRoute | undefined,
-): void {
-  defaultRoute?.close();
-  defaultRoute = route;
 }

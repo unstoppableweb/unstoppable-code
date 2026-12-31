@@ -2,12 +2,14 @@ import {
   createDaemonModelDefaultHandler,
   createDaemonModelPolicyHandler,
   UNAVAILABLE_MODEL_POLICY_FACTS,
+  type AgentHostRequestOf,
   type AgentHostSelfCustodyHandlers,
   type DaemonNoModelCause,
   type ModelDefaultPreferences,
   type ModelPolicyFactsPort,
   type WorkOwnershipReader,
 } from '@canopy/core-runtime/node/agent/host-requests';
+import type { DaemonTurnCredentials } from './chat-turn-credentials';
 import { isNativeClaudeModel } from './agent-host-worker';
 import {
   custodyRefusalOf,
@@ -17,35 +19,18 @@ import {
 import { governedModelIdOf } from './connector-read-helper-policy';
 import { isOllamaModel } from './preference-model-facts';
 
-/*
- * The daemon's own answers to `owner.model.default` and
- * `helper.policy.check` (CAN-10760), over its own records. Compose them only
- * for daemon custody: in desktop custody the owner answers both.
- */
-
 export interface DaemonModelAnswersOptions {
-  /** The turn credentials' own login checks, so both keep one set of rules. */
   readonly login: Pick<
     DaemonClaudeLoginChecks,
     'requireRoute' | 'requireLogin'
   >;
   readonly workOwnership: WorkOwnershipReader;
-  /** The preference document; `undefined` when it can't be read. */
+  readonly forRun?: DaemonTurnCredentials['forRun'];
   readonly readPreferences: () => Promise<ModelDefaultPreferences | undefined>;
-  /**
-   * The Cloud account's facts; absent, organization work is refused.
-   *
-   * MUST NOT be wired yet (CAN-10760): the turn gate takes the owner from the
-   * chat alone (`createDaemonHostedClaudeFacts`), so work in an organization's
-   * workspace would be checked as the organization's here and then run as
-   * Personal. Fix that first.
-   */
   readonly modelPolicyFacts?: ModelPolicyFactsPort;
-  /** The turn credentials' own reporter: a reason and fixed text only. */
   readonly onRefused?: DaemonClaudeTurnCustodyDeps['onRefused'];
 }
 
-/** Why a launch got no default model, in fixed text. */
 function noModelRefusal(
   cause: DaemonNoModelCause,
   error: unknown,
@@ -76,11 +61,6 @@ function noModelRefusal(
   }
 }
 
-/**
- * The id organization policies name the model by; `undefined` for a model that
- * runs on this computer. Policies use gateway ids (`anthropic/…`), so a model
- * the daemon can't map to one can't be judged, and this throws.
- */
 function policyModelId(model: string): string | undefined {
   if (isOllamaModel(model)) return undefined;
   const governed = governedModelIdOf(model);
@@ -89,16 +69,76 @@ function policyModelId(model: string): string | undefined {
   return governed;
 }
 
+type ProbeKind = 'owner.model.routing' | 'owner.model.invocation';
+
+const PROBE_REFUSED = {
+  status: 'failure',
+  message: 'This turn has no verified native model route.',
+} as const;
+
+async function nativeProbeModel(
+  { login, forRun }: DaemonModelAnswersOptions,
+  request: AgentHostRequestOf<ProbeKind>,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  const grant = forRun?.(request.turnRunId);
+  const harness =
+    request.kind === 'owner.model.routing' ? request.provider : request.harness;
+  if (!grant || harness !== 'claude') return undefined;
+  const { binding, boundModel } = grant;
+  const { workspaceId, worktreeId } = binding.scope;
+  if (
+    binding.provider !== 'claude' ||
+    binding.route !== 'native' ||
+    grant.profile !== 'default' ||
+    !boundModel ||
+    request.model !== boundModel ||
+    !isNativeClaudeModel(boundModel) ||
+    (request.workspaceId !== undefined &&
+      request.workspaceId !== workspaceId) ||
+    (request.worktreeId !== undefined && request.worktreeId !== worktreeId) ||
+    (request.workOwner !== undefined && request.workOwner?.kind !== 'personal')
+  )
+    return undefined;
+  try {
+    await login.requireRoute(workspaceId, signal);
+    await login.requireLogin(signal);
+    await login.requireRoute(workspaceId, signal);
+    if (!signal.aborted && forRun?.(request.turnRunId)?.binding === binding)
+      return boundModel;
+  } catch {}
+  return undefined;
+}
+
 export function createDaemonModelAnswers(
   options: DaemonModelAnswersOptions,
 ): Required<
   Pick<
     AgentHostSelfCustodyHandlers,
-    'owner.model.default' | 'helper.policy.check'
+    'owner.model.default' | 'helper.policy.check' | ProbeKind
   >
 > {
   const { login } = options;
   return {
+    'owner.model.routing': async (request, signal) =>
+      (await nativeProbeModel(options, request, signal))
+        ? { status: 'model.routing', override: null }
+        : PROBE_REFUSED,
+    'owner.model.invocation': async (request, signal) => {
+      const runtimeModel = await nativeProbeModel(options, request, signal);
+      if (!runtimeModel) return PROBE_REFUSED;
+      return {
+        status: 'model.invocation',
+        invocation: {
+          source: 'claude-managed',
+          harness: 'claude',
+          runtimeModel,
+          aiCreditsRouted: false,
+          modelGatewayRouted: false,
+          accountProxyRouted: false,
+        },
+      };
+    },
     'owner.model.default': createDaemonModelDefaultHandler({
       readPreferences: options.readPreferences,
       requireClaudeOwnLogin: async (workspaceId, signal) => {
@@ -115,7 +155,6 @@ export function createDaemonModelAnswers(
       facts: options.modelPolicyFacts ?? UNAVAILABLE_MODEL_POLICY_FACTS,
       ownership: options.workOwnership,
       governedModelId: policyModelId,
-      // CAN-10760: else a launch it refuses says only model_policy_unavailable.
       onRefused: (message): void => {
         options.onRefused?.('route_unsupported', `Model policy: ${message}`);
       },

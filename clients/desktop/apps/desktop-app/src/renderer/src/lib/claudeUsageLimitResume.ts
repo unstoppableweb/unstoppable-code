@@ -1,4 +1,3 @@
-import type { AgentUsageOverview } from '@canopy/desktop-shared/types';
 import { selectProviderUsageLimitResumeAt } from '@canopy/desktop-shared/lib/usage-limit-resume-outlook';
 import type { PipelineStatusReason } from '@canopy/execution-engine/types/pipeline';
 
@@ -12,20 +11,6 @@ function parseFutureResetMs(value: unknown, nowMs: number): number | null {
   return Number.isFinite(resetMs) && resetMs > nowMs ? resetMs : null;
 }
 
-export function selectClaudeUsageLimitResumeAt(
-  usage: AgentUsageOverview,
-  now: Date = new Date(),
-): string | null {
-  return selectProviderUsageLimitResumeAt(usage, 'claude', now);
-}
-
-/**
- * Select a safe one-time resume timestamp for a group of pipeline usage-limit
- * reasons. Every reason must have a future reset. Native-provider reasons may
- * use the provider usage snapshot as a fallback; AI Credits and local-account
- * reasons must carry their own reset so they are never scheduled against an
- * unrelated native account window.
- */
 export function selectPipelineUsageLimitResumeAt(
   reasons: readonly PipelineStatusReason[],
   nativeProviderFallback: string | null,

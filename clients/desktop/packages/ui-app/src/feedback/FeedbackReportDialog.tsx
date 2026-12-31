@@ -13,6 +13,7 @@ import {
   FeedbackDiagnosticsExpiredError,
   FeedbackOutcomeUnknownError,
   FeedbackSubmissionConflictError,
+  type FeedbackCrashReportAvailability,
   type FeedbackReportClient,
   type FeedbackReportContext,
   type FeedbackReportError,
@@ -39,6 +40,7 @@ import {
   FeedbackSubmissionHeldError,
   type FeedbackDialogSubmission,
 } from './FeedbackDialog';
+import { formatDate } from '@canopy/ui-shared/lib/format-date';
 import { FeedbackDiagnosticsPreview } from './FeedbackDiagnosticsPreview';
 import { useFeedbackDiagnostics } from './use-feedback-diagnostics';
 
@@ -60,7 +62,6 @@ interface ContextRow {
   readonly label: string;
   readonly value: string;
   readonly masked?: boolean;
-  /** Failure text, such as command output, which replay must not record. */
   readonly blocked?: boolean;
 }
 
@@ -70,7 +71,6 @@ function joinParts(parts: ReadonlyArray<string | undefined>): string {
     .join(' · ');
 }
 
-/** Human-readable summary rows for the read-only auto-captured context block. */
 function toContextRows(context: FeedbackReportContext): ContextRow[] {
   const rows: ContextRow[] = [];
   if (context.activePage)
@@ -86,7 +86,6 @@ function toContextRows(context: FeedbackReportContext): ContextRow[] {
   return rows;
 }
 
-/** Every captured identifier, for the full disclosure. */
 function toIdentifierRows(context: FeedbackReportContext): ContextRow[] {
   const rows: ContextRow[] = [];
   if (context.workspaceId)
@@ -157,7 +156,6 @@ function DisclosureSection({
   );
 }
 
-/** An explicit error wins; ordinary Bug feedback takes the remembered one. */
 function selectedReportError(
   state: DraftState,
   type: FeedbackDialogSubmission['type'],
@@ -174,12 +172,6 @@ function selectedReportError(
   );
 }
 
-/**
- * The form hosts mount for feedback and for error reports: it owns the draft,
- * the diagnostics snapshot and delivery, and hosts supply only the transport.
- * Everything an opening knows (its context, error and submission intent) lives
- * and dies with this component, so hosts unmount it to close.
- */
 export function FeedbackReportDialog({
   appName,
   client,
@@ -210,7 +202,6 @@ export function FeedbackReportDialog({
   function selectedTelemetry(
     state: DraftState,
   ): FeedbackReportTelemetry | undefined {
-    // Session links belong to error reports; ordinary feedback never gains them.
     if (!explicitError) return undefined;
     return (
       telemetry ??
@@ -224,6 +215,7 @@ export function FeedbackReportDialog({
   const inlineContents = client.diagnosticTextVisibility === 'inline';
   const [downloading, setDownloading] = useState(false);
   const [includeDiagnostics, setIncludeDiagnostics] = useState(true);
+  const [includeCrashReport, setIncludeCrashReport] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
   const [disclosureOpen, setDisclosureOpen] = useState(false);
@@ -242,8 +234,6 @@ export function FeedbackReportDialog({
     )
       return;
     diagnosticsSelection.current = { type: form.type, explicitReference };
-    // The archive's scope is its context and error; a type change that keeps
-    // both keeps the archive the person inspected.
     if (
       filedRequest ||
       (previous.explicitReference === explicitReference &&
@@ -264,7 +254,6 @@ export function FeedbackReportDialog({
     filedRequest,
     discardDiagnostics,
   ]);
-  // One per opening, retained across retries so nothing is filed twice.
   const [submissionId] = useState(() => crypto.randomUUID());
   const [delivery, setDelivery] = useState<
     FeedbackReportResult['diagnosticsStatus'] | null
@@ -274,9 +263,6 @@ export function FeedbackReportDialog({
   const [deliveryError, setDeliveryError] = useState<string | null>(null);
   const [reviewingReplacement, setReviewingReplacement] = useState(false);
 
-  // Runs once per opening, so the context reflects where the person was when
-  // they decided to report, not where they end up after. A failed draft leaves
-  // the form usable; a late one after closing has nothing left to update.
   useEffect(() => {
     const opening = openingGeneration.current;
     const loading =
@@ -314,6 +300,12 @@ export function FeedbackReportDialog({
   const telemetryRows = reportTelemetry ? toTelemetryRows(reportTelemetry) : [];
   const offersDiagnostics =
     mode !== 'none' || (draft.status === 'loading' && diagnosticsSupported);
+  const crashReport =
+    !filedRequest && mode === 'snapshot' && draft.status === 'ready'
+      ? draft.draft.crashReport
+      : undefined;
+  const attachCrashReport =
+    crashReport !== undefined && includeDiagnostics && includeCrashReport;
   const diagnosticsHeld =
     mode === 'snapshot' &&
     includeDiagnostics &&
@@ -323,11 +315,15 @@ export function FeedbackReportDialog({
   function diagnosticsScope(scopeContext: FeedbackReportContext): {
     context: FeedbackReportContext;
     error?: FeedbackReportError;
+    includeCrashReport?: boolean;
   } {
-    return { context: scopeContext, ...(error ? { error } : {}) };
+    return {
+      context: scopeContext,
+      ...(error ? { error } : {}),
+      ...(attachCrashReport ? { includeCrashReport: true } : {}),
+    };
   }
 
-  // Inspecting prepares the archive, even if the draft settles after opening.
   const { ensure: ensureDiagnostics, state: diagnosticsState } = diagnostics;
   useEffect(() => {
     if (
@@ -340,13 +336,13 @@ export function FeedbackReportDialog({
       ensureDiagnostics({
         context: draft.draft.context,
         ...(error ? { error } : {}),
-      }).catch(() => {
-        // The state shows the failure and the choice it needs.
-      });
+        ...(attachCrashReport ? { includeCrashReport: true } : {}),
+      }).catch(() => {});
   }, [
     disclosureOpen,
     mode,
     includeDiagnostics,
+    attachCrashReport,
     diagnosticsState.status,
     draft,
     error,
@@ -358,15 +354,17 @@ export function FeedbackReportDialog({
     if (!checked) diagnostics.discard();
   }
 
+  function toggleCrashReport(checked: boolean): void {
+    setIncludeCrashReport(checked);
+    diagnostics.discard();
+  }
+
   async function prepareRequest(
     submission: FeedbackDialogSubmission,
   ): Promise<FeedbackReportSubmission> {
     const opening = openingGeneration.current;
     const selection = diagnosticsSelection.current;
-    // Sending before the draft settled still sends what the opening captured.
     const settled = (await draftPromise.current) ?? draft;
-    // A selection change may discard diagnostics before this wait finishes. Do not
-    // let the old request prepare an archive for the newly selected error.
     if (
       opening !== openingGeneration.current ||
       selection !== diagnosticsSelection.current ||
@@ -382,6 +380,12 @@ export function FeedbackReportDialog({
     );
     const settledError = selectedError(settled, submission.type);
     const settledTelemetry = selectedTelemetry(settled);
+    const settledCrashReport =
+      includeDiagnostics &&
+      includeCrashReport &&
+      settledMode === 'snapshot' &&
+      settled.status === 'ready' &&
+      settled.draft.crashReport !== undefined;
     let snapshotId: string | undefined;
     if (includeDiagnostics && settledMode === 'snapshot') {
       if (diagnostics.state.status === 'expired')
@@ -391,10 +395,10 @@ export function FeedbackReportDialog({
           await diagnostics.ensure({
             context: settledContext,
             ...(settledError ? { error: settledError } : {}),
+            ...(settledCrashReport ? { includeCrashReport: true } : {}),
           })
         ).id;
       } catch {
-        // The block shows the failure; a different archive is never sent.
         throw new FeedbackSubmissionHeldError();
       }
     }
@@ -412,6 +416,7 @@ export function FeedbackReportDialog({
       ...(settledError ? { error: settledError } : {}),
       ...(settledTelemetry ? { telemetry: settledTelemetry } : {}),
       ...(snapshotId ? { diagnosticsSnapshotId: snapshotId } : {}),
+      ...(snapshotId && settledCrashReport ? { includeCrashReport: true } : {}),
     };
   }
 
@@ -428,8 +433,6 @@ export function FeedbackReportDialog({
       throw new FeedbackSubmissionHeldError();
     try {
       const result = await client.submit(request);
-      // A changed selection may have prepared another scope during filing.
-      // Delivery retries belong only to the immutable request the host accepted.
       if (selection !== diagnosticsSelection.current) diagnostics.discard();
       setFiledRequest(request);
       setDelivery(result.diagnosticsStatus ?? null);
@@ -452,8 +455,6 @@ export function FeedbackReportDialog({
     const opening = openingGeneration.current;
     setDownloading(true);
     try {
-      // This is the decoded request passed to the host's submit adapter.
-      // Transport encoding and the separately saved ZIP do not alter its trace.
       const request = await prepareRequest(form);
       if (opening !== openingGeneration.current)
         throw new FeedbackSubmissionHeldError();
@@ -484,15 +485,15 @@ export function FeedbackReportDialog({
     setRetryingDelivery(true);
     setDeliveryError(null);
     setSavedMessage(null);
-    // Only the snapshot this retry attached can expire; never a replacement.
     let snapshotId: string | undefined;
     try {
       const needsReview = diagnostics.state.status !== 'ready';
-      // An expired snapshot is replaced only by this explicit preparation.
-      // Show the replacement before a second action attaches its exact bytes.
       const snapshot = await diagnostics.ensure({
         context: request.context,
         ...(request.error ? { error: request.error } : {}),
+        ...(request.includeCrashReport === true
+          ? { includeCrashReport: true }
+          : {}),
       });
       if (opening !== openingGeneration.current) return;
       snapshotId = snapshot.id;
@@ -523,7 +524,6 @@ export function FeedbackReportDialog({
   async function saveDiagnostics(): Promise<void> {
     setSaving(true);
     setSavedMessage(null);
-    // Only the snapshot this save used can expire; never a replacement.
     let snapshotId: string | undefined;
     try {
       if (mode === 'snapshot' && client.saveDiagnostics) {
@@ -569,7 +569,6 @@ export function FeedbackReportDialog({
       onClick={(): void => {
         void saveDiagnostics();
       }}
-      // An expired archive is replaced only through the choice shown for it.
       disabled={saving || diagnosticsHeld}
       data-testid="feedback-modal-save-diagnostics"
     >
@@ -688,10 +687,6 @@ export function FeedbackReportDialog({
             gap="group"
             data-testid="feedback-modal-attachments"
           >
-            {/* The heading asserts something is attached, so it is gated on
-                there actually being something: every field feeding the rows
-                is optional, and a heading over nothing would be a lie about
-                what leaves the user's machine. */}
             {(contextRows.length > 0 ||
               includeDiagnostics ||
               error !== undefined) && (
@@ -714,10 +709,6 @@ export function FeedbackReportDialog({
             {offersDiagnostics ? (
               <>
                 {contextRows.length > 0 ? <Divider /> : null}
-                {/* The whole row is the label, so clicking the text toggles it.
-                    `aria-labelledby` keeps the accessible name to the two
-                    words a screen reader needs; the helper line is the
-                    description. */}
                 <ChoiceField
                   id="feedback-modal-diagnostics-input"
                   data-testid="feedback-modal-include-diagnostics"
@@ -738,6 +729,34 @@ export function FeedbackReportDialog({
                     </span>
                   }
                 />
+                {crashReport && includeDiagnostics ? (
+                  <ChoiceField
+                    id="feedback-modal-crash-report-input"
+                    data-testid="feedback-modal-include-crash-report"
+                    checked={includeCrashReport}
+                    aria-labelledby="feedback-modal-crash-report-label"
+                    aria-describedby="feedback-modal-crash-report-description"
+                    onChange={(e: ChangeEvent<HTMLInputElement>): void => {
+                      toggleCrashReport(e.target.checked);
+                    }}
+                    label={
+                      <span id="feedback-modal-crash-report-label">
+                        Include crash report
+                      </span>
+                    }
+                    description={
+                      <span
+                        id="feedback-modal-crash-report-description"
+                        data-testid="feedback-modal-crash-report-description"
+                      >
+                        {crashReportDescription(
+                          crashReport,
+                          includeCrashReport,
+                        )}
+                      </span>
+                    }
+                  />
+                ) : null}
               </>
             ) : null}
             {diagnosticsHeld ? (
@@ -751,7 +770,6 @@ export function FeedbackReportDialog({
                       variant="secondary"
                       size="compact"
                       onClick={(): void => {
-                        // Back to idle first, so ensure prepares a new one.
                         diagnostics.discard();
                         diagnostics
                           .ensure(diagnosticsScope(context))
@@ -952,7 +970,20 @@ function DiagnosticsSection({
   );
 }
 
-/** Exact inspection needs the capability, every method and the host's yes. */
+function crashReportDescription(
+  crashReport: FeedbackCrashReportAvailability,
+  included: boolean,
+): string {
+  const latest = formatDate(crashReport.latestAt);
+  const dumps =
+    crashReport.count === 1
+      ? `the crash dump from ${latest}`
+      : `the ${crashReport.count} latest crash dumps, the newest from ${latest}`;
+  return included
+    ? `Included: ${dumps}. A crash dump can hold fragments of what was open, such as chat text.`
+    : `Attach ${dumps}. A crash dump can hold fragments of what was open, such as chat text.`;
+}
+
 function diagnosticsModeFor(
   client: FeedbackReportClient,
   supported: boolean,

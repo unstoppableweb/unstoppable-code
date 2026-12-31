@@ -137,16 +137,12 @@ export function codexExecutableNamesForTarget(target) {
   );
 }
 
-/** Helpers Codex's elevated Windows sandbox launches from the directory that
- * holds codex.exe. Desktop-only: the CLI never runs delegated workers. */
 export const CODEX_WINDOWS_SANDBOX_BASENAMES = [
   'codex-windows-sandbox-setup',
   'codex-command-runner',
 ];
 
-/** Codex executables staged for the desktop app on a target. */
 export function codexDesktopBasenamesForTarget(target) {
-  // Codex's Linux filesystem sandbox requires bwrap beside its executable.
   if (target.startsWith('linux-')) {
     return [...CODEX_BINARY_BASENAMES, 'bwrap'];
   }
@@ -246,9 +242,7 @@ function isPe32PlusFileForArch(filePath, arch) {
     if (fd !== undefined) {
       try {
         closeSync(fd);
-      } catch {
-        // Ignore close errors after read attempt.
-      }
+      } catch {}
     }
   }
 }

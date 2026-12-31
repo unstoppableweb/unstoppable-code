@@ -8,18 +8,9 @@ import { isWebCoreScope } from '@/lib/chat-authority';
 import { useProjectsStore } from './projectsStore';
 import { connectorScopeWorkspaceId } from './chat/tab-utils';
 
-/**
- * Renderer mirror of each chat workspace's organization layer (CAN-6237):
- * the organization's shared skills and plugins its chats inherit, read from
- * main, which owns and resolves it. Display-only: the composer and pickers
- * use it to show the set a turn loads and to keep owners on saved picks.
- */
 interface OrganizationLayerState {
-  /** By `projectId/worktreeId`; null when the workspace has none. */
   views: Record<string, OrganizationLayerView | null>;
-  /** Reads the target's layer; settles once the newest answer is stored. */
   load: (projectId: string, worktreeId: string) => Promise<void>;
-  /** Drops what any read in flight answers and reads again. */
   reload: (projectId: string, worktreeId: string) => Promise<void>;
 }
 
@@ -27,10 +18,6 @@ const targetKey = (projectId: string, worktreeId: string): string =>
   `${projectId}/${worktreeId}`;
 
 const inFlight = new Map<string, Promise<void>>();
-/**
- * Bumped when a target's layer may have changed: a read stores its answer
- * only when no bump came while it ran, else it reads again.
- */
 const generations = new Map<string, number>();
 let changeSubscribed = false;
 
@@ -43,13 +30,9 @@ export const useOrganizationLayerStore = create<OrganizationLayerState>(
     views: {},
     load: (projectId, worktreeId): Promise<void> => {
       const api = window.api?.organizationCapabilities;
-      // Partial window.api mocks in app-shell tests have no bridge.
       if (!api) return Promise.resolve();
       if (!changeSubscribed) {
         changeSubscribed = true;
-        // Main serves a layer only to the account that read it, and a
-        // sign-out or account switch sends no layer change: drop every view
-        // at once, so no other account's items show, and read them again.
         window.addEventListener?.(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT, () => {
           const keys = new Set([
             ...Object.keys(get().views),
@@ -62,9 +45,6 @@ export const useOrganizationLayerStore = create<OrganizationLayerState>(
             void get().load(key.slice(0, slash), key.slice(slash + 1));
           }
         });
-        // App-lifetime subscription. A change names the layer's workspace,
-        // which several chat targets can share, so every known target reads
-        // again; a read already running reads once more when it settles.
         api.onLayerChanged(() => {
           const keys = new Set([
             ...Object.keys(get().views),
@@ -78,8 +58,6 @@ export const useOrganizationLayerStore = create<OrganizationLayerState>(
         });
       }
       const key = targetKey(projectId, worktreeId);
-      // A cloud chat's ids never reach main's local IPC; its organization
-      // items come with its cloud workspace, not from this desktop.
       if (
         isWebCoreScope(projectId) ||
         isWebCoreScope(worktreeId) ||
@@ -99,7 +77,6 @@ export const useOrganizationLayerStore = create<OrganizationLayerState>(
           try {
             view = await api.getLayer(projectId, worktreeId);
           } catch (error: unknown) {
-            // Keep what was shown; the next change or open reads again.
             reportClientAppError(error);
             return;
           }
@@ -118,12 +95,6 @@ export const useOrganizationLayerStore = create<OrganizationLayerState>(
   }),
 );
 
-/**
- * The organization layer of a chat's workspace, read on first use and again
- * when the workspace's owner changes (a move between an organization and
- * Personal sends no layer change); undefined while unread or for no target,
- * null when the workspace has none.
- */
 export function useOrganizationLayer(
   projectId: string | null | undefined,
   worktreeId: string | null | undefined,

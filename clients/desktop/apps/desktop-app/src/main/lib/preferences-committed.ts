@@ -16,7 +16,6 @@ function notify(
   }
 }
 
-/** Synchronous so consumers revoke admission before a save acknowledges. */
 export function publishCommittedPreferences(
   preferences: Readonly<PreferencesData>,
 ): void {
@@ -24,7 +23,6 @@ export function publishCommittedPreferences(
   for (const listener of listeners) notify(listener, preferences);
 }
 
-/** Late consumers receive the last committed state without loading the store. */
 export function subscribeCommittedPreferences(listener: Listener): () => void {
   listeners.add(listener);
   if (committed) notify(listener, committed);

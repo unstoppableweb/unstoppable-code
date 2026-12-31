@@ -1,4 +1,3 @@
-/** Client-supplied metadata stored alongside an opaque session bundle. */
 export interface SessionExportUploadMetadata {
   title: string;
   workspaceName: string;
@@ -16,7 +15,6 @@ export interface SessionExportUploadMetadata {
   contentHash: string;
 }
 
-/** Metadata returned for a persisted session export. */
 export interface SessionExportRecord extends SessionExportUploadMetadata {
   id: string;
   sizeBytes: number;

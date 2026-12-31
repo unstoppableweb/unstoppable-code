@@ -28,9 +28,7 @@ export async function resolveWorkspaceTarget(
   projectId: string,
   options: {
     organizationId?: string;
-    /** Trusted persisted owner used by background execution paths. */
     workspaceOwner?: WorkspaceContext;
-    /** Trusted workspace kind check; links apply only to Personal single repos. */
     linkedPersonalCandidate?: boolean;
   } = {},
 ): Promise<ResolvedWorkspaceTarget> {

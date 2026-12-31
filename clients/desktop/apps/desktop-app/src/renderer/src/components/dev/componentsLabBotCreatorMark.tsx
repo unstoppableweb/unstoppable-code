@@ -8,14 +8,12 @@ const BOT_NAME = 'Research Bot';
 
 interface MarkState {
   readonly label: string;
-  /** Null when no mark renders: Bots off, or the Bot is deleted or archived. */
   readonly description: string | null;
   readonly canStop: boolean;
   readonly pending: boolean;
   readonly error: string | null;
 }
 
-// Copy mirrors BOT_CREATOR_COPY in @canopy/ui-app/bots.
 const states: readonly MarkState[] = [
   {
     label: 'Monitoring',

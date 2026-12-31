@@ -12,7 +12,6 @@ export function createDaemonGmail(options: {
   dataRoot: string;
   os: PlatformOperatingSystem;
   bots: DaemonBotsCoreBundle;
-  /** Daemon custody can poll only for Bots stored as Personal. */
   personalOnly: boolean;
   locked: () => boolean;
   enabled: (
@@ -35,8 +34,6 @@ export function createDaemonGmail(options: {
       options.enabled(CLIENT_FEATURE_FLAGS.canopyDesktopBotModesShell.key),
     visible: () => core.visibility.readVisibleBots(),
     ...(options.personalOnly && {
-      // The default Bot belongs to every scope. Never infer a legacy Bot's
-      // owner from its pins or the current workspace.
       personalBots: async (): Promise<ReadonlySet<BotId>> => {
         await core.store.loadForRead();
         return new Set(

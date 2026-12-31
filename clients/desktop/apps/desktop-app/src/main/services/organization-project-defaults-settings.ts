@@ -18,17 +18,6 @@ import type { SettingsOrchestratedOperation } from './account-organization-setti
 import { isRecord } from '../lib/type-guards';
 import { isCuratedPreSendOutageError } from '../lib/daemon-mcp-curated-route';
 
-// ---------------------------------------------------------------------------
-// The organization Settings Project defaults and recommended connectors calls
-// on desktop (CAN-6237, CAN-8460).
-//
-// Their settings table entries name web compatibility routes; desktop main
-// answers them through `core.catalog.organizationDefaults.*` and
-// `core.catalog.recommendedConnectors.*` on the web core instead, as the
-// signed-in account. A refusal becomes the settings error the web route would
-// have answered, so the shared pages handle both hosts alike.
-// ---------------------------------------------------------------------------
-
 const READ = 'organization.settings.projectDefaults';
 const CANDIDATES =
   'organization.settings.projectDefaults.recommendedConnectorCandidates';
@@ -46,11 +35,6 @@ function payloadOf(error: unknown): CanopyErrorPayload | null {
   return null;
 }
 
-/**
- * The settings error for a failed call. A write whose refusal does not prove
- * it never applied (a dropped connection, a timeout, an internal failure) is
- * `uncertain`, never retried.
- */
 export function projectDefaultsSettingsError(
   error: unknown,
   write: boolean,
@@ -60,9 +44,6 @@ export function projectDefaultsSettingsError(
     code: write ? 'uncertain' : 'failed',
   });
   if (payload === null) return fallback;
-  // Defense-in-depth (CAN-9913): an untrusted `not_sent` claim or spoofed
-  // control-plane lease message on a write must stay `uncertain` (never 404,
-  // 409, or `offline`), even on a stale daemon or direct hand-back.
   if (
     write &&
     !isCuratedPreSendOutageError(error) &&
@@ -103,7 +84,6 @@ export function projectDefaultsSettingsError(
     case 'not_found':
       return new SettingsOperationError({ code: 'not_found', status: 404 });
     case 'unauthenticated':
-      // The account changed after the daemon sent the write (CAN-9911).
       return write &&
         isRecord(payload.details) &&
         payload.details.outcome === 'unknown'
@@ -112,7 +92,6 @@ export function projectDefaultsSettingsError(
     case 'capability_unavailable':
       return new SettingsOperationError({ code: 'unsupported_server' });
     case 'unavailable':
-      // Fail-closed daemon outage minted before the send, or any unavailable read (CAN-9913).
       return !write ||
         (isCuratedPreSendOutageError(error) &&
           payload.code === undefined &&
@@ -125,7 +104,6 @@ export function projectDefaultsSettingsError(
   }
 }
 
-/** The organization a validated Project defaults or recommendations save is for, or null. */
 export function projectDefaultsUpdateOrganizationId(
   name: SettingsOperationName,
   validatedInput: unknown,
@@ -145,11 +123,6 @@ export function projectDefaultsUpdateOrganizationId(
   return null;
 }
 
-/**
- * The web core call that answers a Project defaults or recommended connectors
- * table entry, or null for any other entry. `getCalls` is lazy so the web core
- * client loads only when the page is opened.
- */
 export function projectDefaultsOrchestration(
   name: SettingsOperationName,
   validatedInput: unknown,

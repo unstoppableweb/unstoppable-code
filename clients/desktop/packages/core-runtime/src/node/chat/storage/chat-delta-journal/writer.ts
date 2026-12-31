@@ -10,49 +10,6 @@ import type {
   DelegationRegistryReceiptMutation,
   DelegationRegistrySettleMutation,
 } from './delegation-registry-api';
-/**
- * Delta-journal writer: commits append one framed, checksummed, hash-chained
- * record and sync the journal once; the version 2 index and transcript files
- * become lazy checkpoints.
- *
- * Only the chat state backend (`services/chat-state-v2-backend.ts`) and the
- * canonical repository's promotion use it. Writable scopes default to the
- * journal (`chat-delta-journal-write-surface.test.ts` enforces the allowlist).
- *
- * Commit order:
- * 1. Validate the revision, mutation identities and index membership.
- * 2. Externalize tool outputs over the inline budget; each artifact is synced
- *    and published before the record that references it.
- * 3. Admit the record against the in-memory transcript view, exactly where a
- *    checkpoint applying it would throw, so a journaled record always applies.
- * 4. Write the frame at the end of the verified prefix and sync the journal.
- *    Only then is the commit acknowledged. A failure once the write began
- *    leaves the writer unusable until it is reopened, because the record may
- *    be durable; its artifacts are kept.
- *
- * Group commit (`admit`, `group-commit.ts`): steps 1 to 3 run per
- * transaction and advance the in-memory state at once; step 4 is shared.
- * With no append in flight a record is written and synced immediately;
- * records admitted meanwhile are written with one append and one sync when
- * it completes, at most 256 records or 1 MiB per batch. Until a record's
- * batch is synced the in-memory state is ahead of the journal: a caller must
- * not acknowledge or publish before the record's `durable` promise resolves,
- * and every operation other than the next admission waits for the queue to
- * drain first.
- *
- * Checkpoint order (see `docs/desktop-chat-state-ownership.md`):
- * marker → transcript effects → staged index files, synced → marker
- * `publishing` → renames → directory sync → journal rotation → marker
- * removal. Recovery resumes any step.
- *
- * Transcript effects are applied in record order, except that a chat's run
- * of active-projection updates that carry their resulting transcript
- * revision is written once, at the end of the run, with that revision: the
- * files equal those of writing every update in turn. A run never spans a
- * record that changes committed rows; such a record is applied on its own,
- * between progress markers, after every open run is written. Each run write
- * is absolute, so a resumed checkpoint may repeat it.
- */
 import { createHash, randomUUID } from 'node:crypto';
 import {
   canonicalCardState,
@@ -60,15 +17,6 @@ import {
 } from '../../delegation/card-state-rules';
 import { CardStateV2Schema } from '@canopy/protocol/canopy-core';
 import { isDeepStrictEqual } from 'node:util';
-import {
-  mkdir,
-  open,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  stat,
-} from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import type { TranscriptDescriptor } from '@canopy/agent-transcript/transcript-storage';
 import type { DelegationChildRow } from '@canopy/agent-transcript';
@@ -109,6 +57,18 @@ import {
 } from '../cooperative-json';
 import type { FileHandle } from 'node:fs/promises';
 import { mapWithConcurrency } from '../../../concurrency';
+import {
+  confinedFsFor,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  rename,
+  rethrowConfinementError,
+  rm,
+  stat,
+} from '../confined-fs';
+import { ChatScopePathEscapeError } from '../../host/workspace/chat-scope-paths';
 import { fsyncDirectory } from '../directory-sync';
 import { isPathInside } from '../../../path-safety';
 import { isErrnoException, isRecord } from '../../../type-guards';
@@ -119,7 +79,6 @@ import {
   type ChatStorageWriterAdmission,
 } from './writer-lock';
 
-// Desktop callers reach the lock through this module (CAN-6995).
 export {
   admitChatStorageWriter,
   CHAT_SCOPE_WRITER_LOCKS_DIRECTORY,
@@ -296,12 +255,10 @@ import {
   type ChildStreamPageOptions,
 } from './child-overlay';
 
-/** The commit recreates a chat whose deletion a checkpoint must apply first. */
 export class DeltaJournalCheckpointRequiredError extends Error {
   public override readonly name = 'DeltaJournalCheckpointRequiredError';
 }
 
-/** Journal size at which a checkpoint is due (P1 §A size trigger). */
 export const DELTA_JOURNAL_CHECKPOINT_BYTES = 4 * 1024 * 1024;
 const QUARANTINE_TEMPORARY_PREFIX = `.${DELTA_JOURNAL_QUARANTINE_PREFIX}`;
 
@@ -318,23 +275,15 @@ const TAIL_QUARANTINE: QuarantineFamily = {
   extension: '.bin',
   boundary: 'tail-quarantined',
 };
-/** Active rows startup recovery could not reconcile with history (CAN-6902). */
 const ECHO_QUARANTINE: QuarantineFamily = {
   prefix: DELTA_JOURNAL_ECHO_QUARANTINE_PREFIX,
   extension: '.json',
   boundary: 'echo-quarantined',
 };
-/** Streams, or stream metadata files, a checkpoint writes at once. */
 const STREAM_METADATA_IO_CONCURRENCY = 16;
 
 type Settled<T> = { ok: true; value: T } | { ok: false };
 
-/**
- * Bounded concurrent `task` over independent streams or their metadata files, results
- * in input order. After a failure no further task starts, and every started
- * one settles before the first failure is rethrown, so no write outlives a
- * failed checkpoint into its retry.
- */
 async function eachStreamMetadataFile<T, R>(
   items: readonly T[],
   task: (item: T) => Promise<R>,
@@ -357,13 +306,6 @@ async function eachStreamMetadataFile<T, R>(
   return settled.flatMap((outcome): R[] => (outcome.ok ? [outcome.value] : []));
 }
 
-/**
- * Per scope directory, advanced before this process publishes a version 2
- * manifest over a version 3 one. A writer captures it when it opens and
- * refuses every operation once it moves, so no writer can append a record
- * while the manifest on disk is version 2, even if removing the journal
- * then fails. A map lookup per operation, never a manifest read.
- */
 const manifestGenerations = new Map<string, number>();
 
 function manifestGeneration(directory: string): number {
@@ -387,10 +329,6 @@ function isQuarantineTemporary(name: string): boolean {
   return name.startsWith(QUARANTINE_TEMPORARY_PREFIX) && name.endsWith('.tmp');
 }
 
-/**
- * An unpublished journal segment or checkpoint marker a crash left behind:
- * its atomic rename never happened, so nothing selects it.
- */
 function isJournalTemporary(name: string): boolean {
   return /^(?:delta-journal(?:-v2)?\.log|delta-checkpoint\.json|(?:live|archive|recovery)-index\.json\.checkpoint)\.[0-9a-f-]{36}\.tmp$/i.test(
     name,
@@ -415,13 +353,10 @@ async function removeJournalTemporaries(directory: string): Promise<boolean> {
   return removed;
 }
 
-/** Retained mutation identities, as in version 2 recovery indexes. */
 export const DELTA_JOURNAL_MUTATION_ID_WINDOW = 4096;
 
-/** Who opens a scope's writer, for the entry points that write without one. */
 export type ChatScopeWriterAdmission = ChatStorageWriterAdmission;
 
-/** The admission fields of writer options, for the entry points they reach. */
 function admissionOf(
   options: ChatScopeWriterAdmission,
 ): ChatScopeWriterAdmission {
@@ -440,7 +375,6 @@ function admitChatScopeWriter(
   return admitChatStorageWriter(store.directory, options);
 }
 
-/** A transcript effect, in the shape a scope transaction receives. */
 export type DeltaJournalWrite =
   | {
       chatId: string;
@@ -469,39 +403,24 @@ export type DeltaJournalWrite =
 
 export interface DeltaJournalCommitInput {
   expectedRevision: number;
-  /** The complete next indexes, as a version 2 transaction receives them. */
   next: ChatStorageIndexes;
   writes: readonly DeltaJournalWrite[];
-  /** Identities this commit adds to `next.recovery.mutationIds`. */
   mutationIds: readonly string[];
-  /** Empty-stream registrations; format 4 only. */
   streamRegistrations?: readonly {
     target: Extract<TranscriptTarget, { kind: 'delegation' }>;
     streamKey: string;
     openedAt?: number;
   }[];
-  /** Card-only descriptor revisions for registered delegation streams. */
   streamDescriptorUpdates?: readonly {
     target: Extract<TranscriptTarget, { kind: 'delegation' }>;
     update: TranscriptStreamDescriptorUpdate;
   }[];
   childWrites?: readonly DelegationRegistryChildWrite[];
-  /** Registry effects joined to the same durable journal record. */
   registryEffects?: readonly DelegationRegistryJournalEffect[];
-  /** Artifacts the caller externalized; reclaimed only if nothing is written. */
   created?: CreatedArtifacts;
-  /** Refreshes asynchronous authorization inputs before the record is written. */
   preparePublish?: () => Promise<void>;
-  /** Synchronous authorization check immediately before the record is written. */
   beforePublish?: () => void;
-  /** Synchronous notification once the record write starts (uncertain boundary). */
   onPublished?: () => void;
-  /**
-   * Group commit's counterpart of `beforePublish`: a synchronous check as the
-   * prepared record is queued; throwing discards it unqueued. It holds for
-   * the record's place in the journal, because every later checkpoint first
-   * makes the queued records durable.
-   */
   beforeAdmit?: () => void;
 }
 
@@ -509,49 +428,27 @@ export type DeltaJournalCommitResult =
   | { applied: true; revision: number; indexes: ChatStorageIndexes }
   | { applied: false; revision: number };
 
-/** A record admitted for group commit ({@link ChatDeltaJournalWriter.admit}). */
 export interface DeltaJournalAdmission {
-  /** The admitted revision and indexes; not durable until `durable` settles. */
   result: DeltaJournalCommitResult;
-  /**
-   * Resolves once the record's batch is synced; rejects when that batch, or
-   * one before it, failed. For a retried mutation (`applied: false`) it
-   * settles with the records admitted before the retry. Only then may the
-   * commit be acknowledged or published.
-   */
   durable: Promise<void>;
 }
 
-/**
- * Content-free, in `ChatStateStorageDiagnostic`'s field names: the caller
- * adds the scope, `occurredAt` and `storageAuthority`, and records it as a
- * session-events storage diagnostic (never a global app event).
- */
 export type DeltaJournalDiagnostic =
   | DeltaJournalTornTailDiagnostic
   | DeltaJournalConflictingEchoDiagnostic;
 
-/**
- * Startup recovery copied active rows it could not reconcile with history
- * to a quarantine file, then replayed the journal without them (CAN-6902).
- */
 export interface DeltaJournalConflictingEchoDiagnostic {
   kind: 'delta_journal_conflicting_echo_quarantined';
   rowCount: number;
-  /** Base name of the quarantine copy. */
   journalQuarantineFile: string;
 }
 
 export interface DeltaJournalTornTailDiagnostic {
   kind: 'delta_journal_torn_tail_dropped';
-  /** Verified journal bytes kept. */
   journalBytes: number;
-  /** Unacknowledged bytes dropped after them. */
   recordBytes: number;
-  /** Verified records kept. */
   recordCount: number;
   journalTailReason: DeltaJournalTailReason;
-  /** Base name of the quarantine copy (`checksum_mismatch` only). */
   journalQuarantineFile?: string;
 }
 
@@ -559,7 +456,6 @@ export type DeltaJournalBoundary =
   | 'record-written'
   | 'record-synced'
   | 'tail-quarantined'
-  /** A conflicting active row is copied aside before recovery drops it. */
   | 'echo-quarantined'
   | 'tail-truncated'
   | 'catalog-temp-written'
@@ -585,35 +481,19 @@ export type DeltaJournalBoundary =
   | 'checkpoint-journal-rotated'
   | 'checkpoint-removed-parents'
   | 'marker-removed'
-  /** Answer body is durable but the settlement record is not yet admitted. */
   | 'registry-answer-published'
-  /** The durable settlement record and in-memory registry overlay are visible. */
   | 'registry-settle-admitted'
-  /** Final-row artifact preparation has completed, before journal admission. */
   | 'finalize-artifact'
-  /** A finalize journal record is about to be admitted. */
   | 'finalize-journal'
-  /** A finalize record's transcript rows have been materialized by checkpoint. */
   | 'finalize-checkpoint'
-  /** A receipt effect is about to be admitted to the journal. */
   | 'receipt-effect';
 
 export interface ChatDeltaJournalWriterOptions {
-  /**
-   * The process opening the writer, checked against the chat storage rows
-   * before anything is read or written (CAN-6995). Electron main is every
-   * production caller today; the daemon chat host passes `daemon`. A wrong
-   * default can't widen authority: once a row names the daemon, Electron
-   * main is refused.
-   */
   writerPrincipal?: ChatStorageWriterPrincipal;
-  /** Test seam: the ownership rows to check; the compiled rows otherwise. */
   ownershipRows?: readonly StorageOwnershipRow[];
-  /** Test seam: runs after each write/sync step the counters do not cover. */
   onBoundary?: (boundary: DeltaJournalBoundary) => Promise<void>;
   onDiagnostic?: (diagnostic: DeltaJournalDiagnostic) => void;
   checkpointJournalBytes?: number;
-  /** Test evidence for the two intentional committed-log hash passes on settle. */
   onChildLogTotals?: (metrics: {
     readonly committedBytesRead: number;
     readonly committedRowCount: number;
@@ -623,45 +503,19 @@ export interface ChatDeltaJournalWriterOptions {
     readonly hashBufferBytesPerAllocation: number;
   }) => void;
   maxManifestVersion?: 3 | 4;
-  /**
-   * A format 4 checkpoint restages only the streams, registries and parents
-   * its records change, and publishes the catalog. Readers accept the older
-   * metadata it leaves in place; readers released before that relaxation do
-   * not, so this stays off wherever a promoted scope can reach one.
-   */
   incrementalStreamMetadata?: boolean;
-  /**
-   * The log a checkpoint writes the transcripts through. The chat state
-   * backend passes the log its read paths use, so their derived caches see
-   * every checkpoint. Its active projection is ignored while the writer
-   * materializes or recovers.
-   */
   log?: ChatTranscriptLog;
-  /**
-   * Optional bounds for segmented/archived live-index checkpoints. Scopes
-   * below the active budget stay monolithic `live-index.json`.
-   */
   liveIndexSegmentation?: LiveIndexSegmentationOptions;
-  /**
-   * Stage unsealed checkpoint index files and archived live-index segments in
-   * a background `worker_threads` worker so checkpoint serialization never
-   * blocks the event loop. Defaults to `true`.
-   */
   offThreadCheckpoint?: boolean;
 }
 
-/** A chat's open run of active-projection updates during a checkpoint. */
 interface ActiveRun {
-  /** The full active rows once known; otherwise the sidecar's rows. */
   messages?: PersistedChatMessage[];
-  /** Upserts to fold over the sidecar's rows, oldest first. */
   upserts: PersistedChatMessage[][];
   transcriptRevision: number;
 }
 
-/** A record framed and admitted against the in-memory view, not written. */
 interface PreparedRecord {
-  /** The record without a batch offset, to frame again if its batch changes. */
   base: JournalCommit;
   encoded: { frame: Buffer; digest: string };
   record: JournalCommit;
@@ -673,11 +527,8 @@ interface PreparedRecord {
 }
 
 interface WriterState {
-  /** Indexes of the last checkpoint, as on disk. */
   checkpointIndexes: ChatStorageIndexes;
-  /** Metadata after every record; descriptors of touched chats are stale. */
   indexes: ChatStorageIndexes;
-  /** Records after the checkpoint, in order. */
   records: JournalCommit[];
   overlays: Map<string, ChatTranscriptOverlay>;
   childOverlays: Map<string, ChildJournalOverlay>;
@@ -687,7 +538,6 @@ interface WriterState {
   mutationIds: Set<string>;
   registeredTargets: TranscriptTarget[];
   primaryRecordCount: number;
-  /** Archived live-index segment tracking for incremental checkpoints. */
   liveIndexTracking?: LiveIndexSegmentTracking;
 }
 
@@ -776,11 +626,6 @@ function referencedSegmentIds(
   return new Set(tracking?.segments.map((segment) => segment.id) ?? []);
 }
 
-/**
- * `record` with the rows of its primary active effects replaced by those of
- * `applied`, the effects recovery replayed, in `primaryEffects` order. Only
- * rows ever differ; a record recovery replayed unchanged is returned as is.
- */
 function withPrimaryEffects(
   record: JournalCommit,
   applied: readonly DeltaJournalTranscriptEffect[],
@@ -839,7 +684,6 @@ function indexedTranscriptRevision(
   return entry?.transcript?.transcriptRevision ?? 0;
 }
 
-/** Write all of `bytes` at `position`, however the system splits it. */
 async function writeAt(
   handle: FileHandle,
   bytes: Buffer,
@@ -864,10 +708,6 @@ function assertUniqueIds(messages: readonly PersistedChatMessage[]): void {
   }
 }
 
-/**
- * `record` names a scope's whole-file record, which a workflow scope seals.
- * Without one the file is written as plain JSON.
- */
 async function writeAtomicJson(
   record: ChatScopeRecord | undefined,
   path: string,
@@ -885,6 +725,7 @@ async function writeAtomicJson(
     directorySynced: 'manifest-directory-synced',
   },
 ): Promise<void> {
+  const files = confinedFsFor(dirname(path));
   const temporary = `${path}.${randomUUID()}.tmp`;
   let renamed = false;
   try {
@@ -892,7 +733,7 @@ async function writeAtomicJson(
       const bytes = record
         ? await encodeChatScopeRecord(record, value)
         : Buffer.from(JSON.stringify(value));
-      const handle = await open(temporary, 'wx', 0o600);
+      const handle = await files.open(temporary, 'wx', 0o600);
       try {
         await writeAt(handle, bytes, 0);
         recordChatStorageFileWrite(temporary, bytes.length, true);
@@ -909,7 +750,7 @@ async function writeAtomicJson(
       });
     else
       await writeJsonValuesCooperatively(temporary, [value], { pretty: false });
-    await rename(temporary, path);
+    await files.rename(temporary, path);
     renamed = true;
     recordChatStorageAtomicReplacement(path);
     if (boundaryPoints.published) await boundary?.(boundaryPoints.published);
@@ -917,14 +758,10 @@ async function writeAtomicJson(
     if (boundaryPoints.directorySynced)
       await boundary?.(boundaryPoints.directorySynced);
   } finally {
-    if (!renamed) await rm(temporary, { force: true });
+    if (!renamed) await files.rm(temporary, { force: true });
   }
 }
 
-/**
- * Frame a journal record as it is stored at `offset`: its JSON, or for a
- * sealed scope an envelope of it bound to that offset.
- */
 async function encodeJournalFrame(
   sealing: ChatScopeSealing,
   offset: number,
@@ -940,10 +777,6 @@ async function encodeJournalFrame(
   );
 }
 
-/**
- * Atomically replace the journal with a new segment holding no records. A
- * caller passing `syncDirectory: false` syncs the directory itself.
- */
 async function writeJournalSegment(
   directory: string,
   scopeId: string,
@@ -999,10 +832,6 @@ type ChildAdmissionEffect = Extract<
   { kind: 'child-admission' }
 >;
 
-/**
- * Split one write's admission items into effects that each fit the registry
- * entry bound, in item order, so a large batch never exceeds it.
- */
 function childAdmissionEffects(
   target: ChildAdmissionEffect['target'],
   items: ChildAdmissionEffect['items'],
@@ -1015,7 +844,6 @@ function childAdmissionEffects(
   let chunk: ChildAdmissionEffect['items'][number][] = [];
   let bytes = envelope;
   for (const item of items) {
-    // One byte for the separating comma.
     const size = Buffer.byteLength(canonicalDelegationJson(item), 'utf8') + 1;
     if (
       chunk.length > 0 &&
@@ -1568,8 +1396,6 @@ export class ChatDeltaJournalWriter {
         'The delegation settlement digest does not match its content.',
       );
 
-    // A keyed replay is decided before stream/card state and before publishing
-    // any new artifact. The digest is the complete logical operation identity.
     const existing = await this.registry.resultBySettlementKey({
       ...identity,
       settlementKey: input.resultEntry.settlementKey,
@@ -1679,8 +1505,6 @@ export class ChatDeltaJournalWriter {
 
       const sourceRows = [...input.finalRows];
       if (input.openRows === 'finalize') {
-        // Synthesize only from the pending overlay's open set. Committed
-        // history stays in the streaming totals pass, not a history-sized map.
         for (const row of validationOverlay.openRows) {
           if (!Number.isSafeInteger(row.itemRevision + 1))
             registryError(
@@ -1950,16 +1774,12 @@ export class ChatDeltaJournalWriter {
   private poisoned?: Error;
   private tail: Promise<unknown> = Promise.resolve();
   private registryTail: Promise<void> = Promise.resolve();
-  /** Records admitted for group commit that are not durable yet. */
   private readonly groupCommit: GroupCommitQueue;
-  /** True while a checkpoint or recovery reads and writes the files. */
   private materializing = false;
-  /** Rows startup recovery quarantined, and their quarantine files. */
   private readonly quarantinedEchoes: Array<{
     file: string;
     rowCount: number;
   }> = [];
-  /** {@link manifestGenerations} when this writer opened. */
   private readonly manifestGenerationAtOpen: number;
 
   private constructor(
@@ -2003,8 +1823,6 @@ export class ChatDeltaJournalWriter {
     this.groupCommit = new GroupCommitQueue(
       (batch) => this.writeBatch(batch),
       (error): void => {
-        // Any prefix of the batch may be durable, and the in-memory state
-        // is ahead of the journal: a reopen decides from the bytes on disk.
         this.poisoned ??= error;
       },
     );
@@ -2048,16 +1866,10 @@ export class ChatDeltaJournalWriter {
     };
   }
 
-  /**
-   * Open a delta-journal scope: drop a torn tail (with a diagnostic), finish
-   * an interrupted checkpoint, verify the chain and every referenced
-   * artifact, and rebuild the in-memory state from checkpoint + records.
-   */
   public static async open(
     store: ChatStorageV2,
     options: ChatDeltaJournalWriterOptions = {},
   ): Promise<ChatDeltaJournalWriter> {
-    // Before any read: recovery itself writes (torn tails, checkpoints).
     await admitChatScopeWriter(store, options);
     const manifest: unknown = JSON.parse(
       await readChatScopeRecordText(
@@ -2093,8 +1905,6 @@ export class ChatDeltaJournalWriter {
         writer.state.indexes,
       );
     if (writer.quarantinedEchoes.length > 0) {
-      // Fold the reconciled state into the files, so no reader replays the
-      // record that held the quarantined rows again (CAN-6902).
       await writer.checkpoint();
       for (const { file, rowCount } of writer.quarantinedEchoes)
         options.onDiagnostic?.({
@@ -2141,7 +1951,6 @@ export class ChatDeltaJournalWriter {
     return next;
   }
 
-  /** Open and usable; false once a failed write requires a reopen. */
   public isOpen(): boolean {
     return (
       this.state !== undefined &&
@@ -2150,7 +1959,6 @@ export class ChatDeltaJournalWriter {
     );
   }
 
-  /** Chats that records after the checkpoint touched and did not delete. */
   public journaledChatIds(): string[] {
     return Array.from(this.current().overlays.values())
       .filter((overlay) => !overlay.isDeleted)
@@ -2161,8 +1969,6 @@ export class ChatDeltaJournalWriter {
     return this.current().indexes.live.revision;
   }
 
-  /** Metadata after every record. Descriptors of chats changed since the
-   * last checkpoint are those of that checkpoint. */
   public indexes(): ChatStorageIndexes {
     return this.current().indexes;
   }
@@ -2175,25 +1981,18 @@ export class ChatDeltaJournalWriter {
     return this.current().records.length;
   }
 
-  /** Pending records that change primary content or non-revision indexes. */
   public pendingPrimaryRecordCount(): number {
     return this.current().primaryRecordCount;
   }
 
-  /** Registered child targets, including registrations still in the journal. */
   public childTargets(): Iterable<TranscriptTarget> {
     return this.current().registeredTargets.values();
   }
 
-  /** Cheap guard for primary-only overlays that need no child-stream work. */
   public hasChildStreams(): boolean {
     return this.current().registeredTargets.length > 0;
   }
 
-  /**
-   * The registered stream descriptor after replaying all admitted journal
-   * updates, including a pending card-state update.
-   */
   public async childDescriptor(
     target: Extract<TranscriptTarget, { kind: 'delegation' }>,
   ): Promise<TranscriptStreamDescriptor> {
@@ -2213,10 +2012,6 @@ export class ChatDeltaJournalWriter {
     });
   }
 
-  /**
-   * Read a bounded page from the registered stream, overlaid with open and
-   * journal-pending rows in the same sequence order as replay readers.
-   */
   public async childPage(
     target: Extract<TranscriptTarget, { kind: 'delegation' }>,
     options: ChildStreamPageOptions = {},
@@ -2245,7 +2040,6 @@ export class ChatDeltaJournalWriter {
     });
   }
 
-  /** Sequence metadata plus uncommitted rows for a compatibility reader. */
   public async childCompatibilitySnapshot(
     target: Extract<TranscriptTarget, { kind: 'delegation' }>,
   ): Promise<ChildStreamCompatibilitySource> {
@@ -2273,7 +2067,6 @@ export class ChatDeltaJournalWriter {
     });
   }
 
-  /** Resolve a row from the pending overlay first, then the committed index. */
   public async childRow(
     target: Extract<TranscriptTarget, { kind: 'delegation' }>,
     id: string,
@@ -2303,7 +2096,6 @@ export class ChatDeltaJournalWriter {
     });
   }
 
-  /** Child open rows are measured separately from primary active turns. */
   public childOpenBytes(): number {
     let bytes = 0;
     for (const overlay of Array.from(this.current().childOverlays.values()))
@@ -2311,23 +2103,14 @@ export class ChatDeltaJournalWriter {
     return bytes;
   }
 
-  /**
-   * How this writer's rows store body fields, from the manifest it captured
-   * at open: format 4 (journal version 2) prepares them; older is legacy.
-   */
   public get fieldMode(): TranscriptFieldMode {
     return this.journalVersion === 2 ? 'format4' : 'legacy';
   }
 
-  /** Checkpoint and recovery re-apply prepared rows: verify, never publish. */
   private get materializeFieldMode(): TranscriptFieldMode {
     return this.journalVersion === 2 ? 'format4-verify' : 'legacy';
   }
 
-  /**
-   * The size trigger (P1 §A). While a turn's active rows are journaled, the
-   * journal may grow to a multiple of them first (`active-turn.ts`).
-   */
   public needsCheckpoint(): boolean {
     return journalCheckpointDue(
       this.current().journalBytes,
@@ -2336,12 +2119,6 @@ export class ChatDeltaJournalWriter {
     );
   }
 
-  /**
-   * Serialized bytes of the active rows records hold ahead of the files:
-   * what a checkpoint now would rewrite into active sidecars. Each overlay
-   * maintains its own total, so this costs one step per journaled chat, not
-   * a pass over a turn's rows: it runs after every commit.
-   */
   public activeTurnBytes(): number {
     let bytes = 0;
     for (const overlay of Array.from(this.current().overlays.values()))
@@ -2349,12 +2126,6 @@ export class ChatDeltaJournalWriter {
     return bytes;
   }
 
-  /**
-   * Whether a chat's in-progress turn holds active rows only in the journal.
-   * The repository's idle checkpoint then waits for the turn to end, whose
-   * record changes committed rows and is checkpointed before it is
-   * acknowledged; the size trigger still applies.
-   */
   public holdsActiveTurn(): boolean {
     for (const overlay of Array.from(this.current().overlays.values()))
       if (overlay.hasOrdinaryActiveRows) return true;
@@ -2365,24 +2136,12 @@ export class ChatDeltaJournalWriter {
     return this.current().mutationIds.has(mutationId);
   }
 
-  /**
-   * Whether records after the checkpoint change a chat's committed rows, or
-   * create or delete a chat, rather than only active projections and index
-   * metadata. The chat state backend checkpoints such a record before it
-   * acknowledges it.
-   */
   public hasCommittedRowChanges(): boolean {
     for (const overlay of Array.from(this.current().overlays.values()))
       if (overlay.changesCommittedRows) return true;
     return false;
   }
 
-  /**
-   * A chat's active rows and transcript revision that records after the
-   * checkpoint hold ahead of its files, for the log's read paths. Undefined
-   * while the writer materializes, so checkpoints and recovery read the
-   * files. Committed rows must already be checkpointed.
-   */
   public activeProjection(
     chatId: string,
   ): TranscriptActiveProjection | undefined {
@@ -2396,13 +2155,6 @@ export class ChatDeltaJournalWriter {
     return overlay.activeProjection();
   }
 
-  /**
-   * The active rows of a chat's in-progress turn that records changed after
-   * transcript revision `since`, for chat search's incremental projection
-   * (see `active-turn.ts`). Undefined while the writer materializes, when
-   * the journal holds no active projection for the chat, or when the change
-   * since `since` is not a run of upserts: the reader then reads the rows.
-   */
   public activeTurnDelta(
     chatId: string,
     since: number,
@@ -2420,7 +2172,6 @@ export class ChatDeltaJournalWriter {
     );
   }
 
-  /** Committed rows in log order, including records not checkpointed yet. */
   public async committedMessages(
     chatId: string,
   ): Promise<PersistedChatMessage[]> {
@@ -2457,9 +2208,6 @@ export class ChatDeltaJournalWriter {
     );
     const torn = journal.tornTail;
     if (torn) {
-      // An append that was never synced was never acknowledged. Remove it
-      // before anything else is appended after the verified prefix. A
-      // complete frame with a bad checksum is kept for inspection first.
       const quarantineFile =
         torn.reason === 'checksum_mismatch'
           ? await this.quarantineTail(journal.validEnd, torn.bytes)
@@ -2577,7 +2325,6 @@ export class ChatDeltaJournalWriter {
         record,
         assertChatStorageIndexes,
       );
-      // Every format 3 record is primary; only format 4 has child-only records.
       if (
         record.v === 1 ||
         primaryEffects(record).length ||
@@ -2587,15 +2334,11 @@ export class ChatDeltaJournalWriter {
       priorIndexes = nextIndexes;
     }
     const overlays = new Map<string, ChatTranscriptOverlay>();
-    // The records as replayed: a quarantined row is left out of the
-    // checkpoint too, which applies these instead of the journal's bytes.
     const replayed: JournalCommit[] = [];
     for (const record of records) {
       const applied: DeltaJournalTranscriptEffect[] = [];
       for (const effect of primaryEffects(record)) {
         const overlay = await this.overlayFor(overlays, effect);
-        // Outside the `try`: a failed quarantine copy is not a record that
-        // doesn't apply, and the next start copies it again.
         const kept = await this.withoutConflictingEchoes(
           overlay,
           effect,
@@ -2605,8 +2348,7 @@ export class ChatDeltaJournalWriter {
           await overlay.apply(kept, record.toRevision);
           applied.push(kept);
         } catch (error) {
-          // Integrity failures stay integrity failures; an operating-system
-          // error may clear, so it is not made sticky.
+          rethrowConfinementError(error);
           if (
             error instanceof ChatDeltaJournalIntegrityError ||
             isErrnoException(error)
@@ -2623,8 +2365,6 @@ export class ChatDeltaJournalWriter {
     }
     const childOverlays = new Map<string, ChildJournalOverlay>();
     const descriptorOverlays = new Map<string, TranscriptStreamDescriptor>();
-    // Replay validates journal history, so a stream whose parent a later
-    // record deleted still counts as registered for its earlier effects.
     const knownTargets = new Set(checkpointedTargets.map(transcriptTargetKey));
     for (const record of records) {
       if (record.v !== 2) continue;
@@ -2687,10 +2427,6 @@ export class ChatDeltaJournalWriter {
     };
   }
 
-  /**
-   * A quarantine copy that was never published is not evidence yet: the
-   * tail it copies is still in the journal and is copied again.
-   */
   private async removeQuarantineTemporaries(): Promise<void> {
     let removed = false;
     for (const name of await readdir(this.directory))
@@ -2701,11 +2437,6 @@ export class ChatDeltaJournalWriter {
     if (removed) await fsyncDirectory(this.directory);
   }
 
-  /**
-   * An active row the chat has already committed, in the same form or as the
-   * open form of its final form, is skipped by the overlay and every reader.
-   * It is left out of the record, so the journal never carries it (CAN-6902).
-   */
   private async withoutCommittedEchoes(
     overlays: ReadonlyMap<string, ChatTranscriptOverlay>,
     staged: Map<string, ChatTranscriptOverlay>,
@@ -2724,13 +2455,6 @@ export class ChatDeltaJournalWriter {
       : { ...effect, messages };
   }
 
-  /**
-   * Startup recovery only (CAN-6902): an active row the files' history
-   * already holds in another form, which the writers' rule can't prove is the
-   * same row, would make the chat unreadable at every start. Each such row is
-   * copied to a synced quarantine file first, then left out of the replayed
-   * effect. A live commit still refuses it.
-   */
   private async withoutConflictingEchoes(
     overlay: ChatTranscriptOverlay,
     effect: DeltaJournalTranscriptEffect,
@@ -2752,7 +2476,6 @@ export class ChatDeltaJournalWriter {
     const file = await this.publishQuarantine(
       await encodeChatScopeRecordText(echoRecord, text),
       ECHO_QUARANTINE,
-      // A sealed copy's bytes differ on every write; compare what it holds.
       this.sealing.sealed
         ? async (existing): Promise<boolean> =>
             (await decodeChatScopeRecordText(echoRecord, existing)) === text
@@ -2767,20 +2490,10 @@ export class ChatDeltaJournalWriter {
     };
   }
 
-  /**
-   * Echo quarantine copies hold chat rows, so a sealed scope seals them. The
-   * AAD names the family, because a copy's ordinal is chosen as it publishes.
-   */
   private echoQuarantineRecord(): ChatScopeRecord {
     return chatIndexRecord(this.sealing, DELTA_JOURNAL_ECHO_QUARANTINE_PREFIX);
   }
 
-  /**
-   * `records` without the rows the published echo quarantine copies hold
-   * (CAN-6902). Recovery publishes a copy before the checkpoint that leaves
-   * its rows out starts, and the journal still holds them, so a checkpoint
-   * resumed after a crash applies what recovery replayed, not the journal.
-   */
   private async withoutQuarantinedEchoes(
     records: readonly JournalCommit[],
   ): Promise<JournalCommit[]> {
@@ -2801,6 +2514,7 @@ export class ChatDeltaJournalWriter {
           ),
         );
       } catch (error) {
+        rethrowConfinementError(error);
         if (isErrnoException(error)) throw error;
         throw new ChatDeltaJournalIntegrityError(
           'Echo quarantine copy is unreadable',
@@ -2846,12 +2560,6 @@ export class ChatDeltaJournalWriter {
     return kept;
   }
 
-  /**
-   * Copy the journal's dropped tail to a synced quarantine file and sync the
-   * directory, before the caller truncates it. Idempotent: if a crash came
-   * between an earlier copy and the truncation, the published copy with the
-   * same bytes is synced and reused, never duplicated.
-   */
   private async quarantineTail(
     offset: number,
     length: number,
@@ -2876,15 +2584,9 @@ export class ChatDeltaJournalWriter {
     return this.publishQuarantine(tail, TAIL_QUARANTINE);
   }
 
-  /**
-   * Publish bytes as a synced quarantine file of a family and sync the
-   * directory. Idempotent: a published copy with the same bytes is synced and
-   * reused, never duplicated.
-   */
   private async publishQuarantine(
     content: Buffer,
     family: QuarantineFamily,
-    /** Whether a published copy holds the same content, when bytes can't tell. */
     sameContent?: (existing: Buffer) => Promise<boolean>,
   ): Promise<string> {
     let next = 1;
@@ -2899,7 +2601,6 @@ export class ChatDeltaJournalWriter {
         if ((await stat(path)).size !== content.length) continue;
         if (!content.equals(await readFile(path))) continue;
       }
-      // Windows requires write access to sync a file handle.
       const existing = await open(path, 'r+');
       try {
         await existing.sync();
@@ -2970,10 +2671,6 @@ export class ChatDeltaJournalWriter {
     );
   }
 
-  /**
-   * The child log's totals once `appended` finals follow its committed rows.
-   * `published` is the last checkpoint's prefix, verified before it is re-signed.
-   */
   private async childLogTotals(
     target: Extract<TranscriptTarget, { kind: 'delegation' }>,
     appended: readonly DelegationChildRow[],
@@ -3000,7 +2697,6 @@ export class ChatDeltaJournalWriter {
     try {
       await stat(logPath);
     } catch (error) {
-      // A stream registered since the last checkpoint has no log yet.
       if (!(isErrnoException(error) && error.code === 'ENOENT')) throw error;
       if (published && published.committedByteLength > 0)
         throw new ChatDeltaJournalIntegrityError('Child log truncated');
@@ -3015,7 +2711,6 @@ export class ChatDeltaJournalWriter {
       if (published && published.committedByteLength > committedByteLength)
         throw new ChatDeltaJournalIntegrityError('Child log truncated');
       if (codec && committedByteLength > 0) {
-        // A sealed log's digest is over its rows' JSON, so each row is opened.
         for await (const row of readCompleteTranscriptRows(logPath, codec)) {
           if (row.end > committedByteLength)
             throw new ChatDeltaJournalIntegrityError('Child log truncated');
@@ -3040,8 +2735,7 @@ export class ChatDeltaJournalWriter {
           const chunk = Buffer.alloc(64 * 1024);
           hashBufferAllocationCount += 1;
           hashBufferBytesPerAllocation = chunk.length;
-          for (let offset = 0; offset < committedByteLength; ) {
-            // Stop at the published prefix so its digest can be checked.
+          for (let offset = 0; offset < committedByteLength;) {
             const end =
               published && offset < published.committedByteLength
                 ? published.committedByteLength
@@ -3088,9 +2782,6 @@ export class ChatDeltaJournalWriter {
       hashBufferAllocationCount,
       hashBufferBytesPerAllocation,
     });
-    // Checkpoint appends write each final row as one JSON line, which a
-    // sealed scope stores sealed: its digest still covers the JSON line, and
-    // its stored length follows from the JSON's.
     for (const row of appended) {
       const line = Buffer.from(`${JSON.stringify(row)}\n`, 'utf8');
       hash.update(line);
@@ -3173,12 +2864,6 @@ export class ChatDeltaJournalWriter {
     }
   }
 
-  /**
-   * Prepare one write: externalize under this writer's field mode, bound
-   * rows, and shape the effect. A row's finality is where the effect puts
-   * it: committed rows are final, active rows and an active suffix open. A
-   * row the caller already prepared under the same mode is only verified.
-   */
   private async prepareEffect(
     write: DeltaJournalWrite,
     create: boolean,
@@ -3266,7 +2951,6 @@ export class ChatDeltaJournalWriter {
     return { chatId: write.chatId, kind: write.kind, create, messages };
   }
 
-  /** The version 2 transaction's checks of `next` and of the writes. */
   private validateCommit(
     state: WriterState,
     input: DeltaJournalCommitInput,
@@ -3289,11 +2973,15 @@ export class ChatDeltaJournalWriter {
       throw new Error('Committed mutation ids must be retained');
     const existing = chatIds(state.indexes);
     const remaining = chatIds(next);
-    assertChatStorageIndexes(next, {
-      pendingTranscriptChatIds: new Set(
-        Array.from(remaining).filter((id) => !existing.has(id)),
-      ),
-    });
+    for (const { id, transcript } of [
+      ...next.live.tabs,
+      ...next.archive.archived.map((entry) => entry.tab),
+    ])
+      if (
+        existing.has(id) &&
+        transcript?.format !== 'complete-message-jsonl-v1'
+      )
+        throw new Error('Invalid or duplicate chat index entry');
     const changed = new Set<string>();
     for (const write of input.writes) {
       if (
@@ -3341,7 +3029,8 @@ export class ChatDeltaJournalWriter {
     state: WriterState,
   ): Promise<TranscriptStreamRegistration[]> {
     const requested = input.streamRegistrations ?? [];
-    if (requested.length && this.journalVersion !== 2)
+    if (requested.length === 0) return [];
+    if (this.journalVersion !== 2)
       throw new Error('Stream registration requires format 4');
     const parents = chatIds(input.next);
     const seen = new Set<string>();
@@ -3394,11 +3083,6 @@ export class ChatDeltaJournalWriter {
     return entries;
   }
 
-  /**
-   * Whether the commit retries an applied one: every mutation id is retained
-   * (a synced record whose acknowledgement was lost, or a record admitted
-   * ahead of it).
-   */
   private async isAppliedRetry(
     state: WriterState,
     input: DeltaJournalCommitInput,
@@ -3408,7 +3092,6 @@ export class ChatDeltaJournalWriter {
       input.mutationIds.length > 0 &&
       input.mutationIds.every((id) => state.mutationIds.has(id))
     ) {
-      // A retry repeats its child content; different content would be dropped.
       if (!childIdentical)
         throw new Error(
           'Commit reuses an applied mutation with different child content or registry effects',
@@ -3469,18 +3152,11 @@ export class ChatDeltaJournalWriter {
     return false;
   }
 
-  /**
-   * Durable child row state, not the bounded mutation window, decides replay.
-   * `identical`: the child rows and settlements match what is stored.
-   */
   private async childReplay(
     state: WriterState,
     input: DeltaJournalCommitInput,
     created: CreatedArtifacts,
   ): Promise<{ replay: boolean; identical: boolean }> {
-    // Only durable child, registry or descriptor state can make a commit a
-    // replay; a commit with none of them (index or mutation-window only) is
-    // never one.
     if (
       !input.childWrites?.length &&
       !input.registryEffects?.length &&
@@ -3496,7 +3172,6 @@ export class ChatDeltaJournalWriter {
       const stored: DelegationChildRow[] = [];
       for (const row of write.rows) {
         if (!isDelegationChildRow(row)) throw new Error('Invalid child row');
-        // Compare the prepared row: a replay matches only the stored form.
         const externalized = await this.log.artifacts.externalize(
           write.target.chatId,
           row,
@@ -3515,7 +3190,6 @@ export class ChatDeltaJournalWriter {
           write.target,
         );
         const update = write.settle.descriptorUpdate;
-        // A reused settlement key is a replay only with the same settlement.
         if (
           descriptor.status !== 'settled' ||
           descriptor.settleReceipt?.mutationId !== write.settle.key ||
@@ -3533,9 +3207,6 @@ export class ChatDeltaJournalWriter {
             messageId: row.id,
             itemRevision: row.itemRevision,
           });
-          // An identical current revision replays under any mutation key and
-          // keeps its original admission (P8); only inconsistent metadata
-          // conflicts.
           if (
             (admission && admission.id !== row.id) ||
             (admission !== undefined &&
@@ -3615,6 +3286,11 @@ export class ChatDeltaJournalWriter {
       return true;
     }
     if (effect.kind === 'delegation-result') {
+      await this.registry.result({
+        chatId: effect.target.chatId,
+        delegationId: effect.target.delegationId,
+        resultIndex: effect.entry.resultIndex,
+      });
       const stored = await this.registry.resultBySettlementKey({
         chatId: effect.target.chatId,
         delegationId: effect.target.delegationId,
@@ -3654,11 +3330,6 @@ export class ChatDeltaJournalWriter {
     return true;
   }
 
-  /**
-   * A sealed scope's frame: the record decoded from its plain JSON, as
-   * recovery decodes it once it opens the frame, and the envelope framed for
-   * writing.
-   */
   private async encodeSealedRecord(
     state: WriterState,
     base: JournalCommit,
@@ -3676,7 +3347,6 @@ export class ChatDeltaJournalWriter {
     };
   }
 
-  /** Frame a record and decode exactly the bytes that will be written. */
   private encodeRecord(
     state: WriterState,
     base: JournalCommit,
@@ -3685,7 +3355,6 @@ export class ChatDeltaJournalWriter {
     const encoded = encodeDeltaJournalFrame(
       batchStart === undefined ? base : { ...base, batchStart },
     );
-    // Apply exactly the bytes being written, as recovery will.
     const decode =
       this.journalVersion === 1
         ? decodeDeltaJournalRecord
@@ -3701,12 +3370,6 @@ export class ChatDeltaJournalWriter {
     return { encoded, record };
   }
 
-  /**
-   * Steps 1 to 3 of the commit order: validate the transaction, externalize
-   * its tool outputs, frame its record after `state` and admit that record
-   * against the in-memory transcript view. Nothing is written to the
-   * journal and `state` is not changed.
-   */
   private async prepareRecord(
     state: WriterState,
     input: DeltaJournalCommitInput,
@@ -3719,8 +3382,6 @@ export class ChatDeltaJournalWriter {
       );
     const { existing } = this.validateCommit(state, input);
     const effects: DeltaJournalTranscriptEffect[] = [];
-    // Each chat's overlay before this record, shared by the echo check below
-    // and the admission after encoding.
     const staged = new Map<string, ChatTranscriptOverlay>();
     for (const write of input.writes) {
       const effect = await this.withoutCommittedEchoes(
@@ -3733,8 +3394,6 @@ export class ChatDeltaJournalWriter {
           created,
         ),
       );
-      // One effect per chat per record: an active update leaves the log
-      // index one revision past the chat's current one.
       if (isActiveEffect(effect))
         effect.transcriptRevision =
           (state.overlays.get(effect.chatId)?.transcriptRevision ??
@@ -3821,8 +3480,6 @@ export class ChatDeltaJournalWriter {
         changedRows,
       );
       const settleUpdate = write.settle?.descriptorUpdate;
-      // The writer derives the timestamp from the rows; a caller that states
-      // one must agree with it.
       if (
         settleUpdate?.latestRowTimestamp !== undefined &&
         settleUpdate.latestRowTimestamp !== latestRowTimestamp
@@ -3856,14 +3513,12 @@ export class ChatDeltaJournalWriter {
         if (
           write.settle.key.length === 0 ||
           rows.some((row) => !row.final) ||
-          // A settled stream is immutable, so no admitted row may stay open.
           overlay.openRows.length > 0 ||
           write.settle.descriptorUpdate.status !== 'settled' ||
           receipt?.mutationId !== write.settle.key ||
           receipt.scopeRevision !== input.expectedRevision + 1
         )
           throw new Error('Invalid child settlement');
-        // The checkpoint verifies the same totals; reject now rather than journal a receipt it cannot publish.
         if (
           !receiptMatches(
             receipt,
@@ -3996,7 +3651,6 @@ export class ChatDeltaJournalWriter {
     };
   }
 
-  /** The in-memory state once `prepared` follows `state`. */
   private advanced(state: WriterState, prepared: PreparedRecord): WriterState {
     const registrations =
       prepared.record.v === 2 ? prepared.record.streamRegistrations : [];
@@ -4050,12 +3704,6 @@ export class ChatDeltaJournalWriter {
     };
   }
 
-  /**
-   * Durably commit one transaction, alone: append its record and sync before
-   * returning. Records admitted for group commit are made durable first.
-   * Retrying a commit whose every mutation id is retained (a synced record
-   * whose acknowledgement was lost) returns `applied: false` without writing.
-   */
   public async commit(
     input: DeltaJournalCommitInput,
   ): Promise<DeltaJournalCommitResult> {
@@ -4064,9 +3712,6 @@ export class ChatDeltaJournalWriter {
       let wrote = false;
       try {
         await this.drainGroupCommit();
-        // Inside the `try`: a batch that failed while this commit waited
-        // left the writer unusable. Nothing of this commit was written, so
-        // its artifacts are discarded below.
         const state = this.current();
         const child = await this.childReplay(state, input, created);
         if (child.replay) {
@@ -4074,8 +3719,6 @@ export class ChatDeltaJournalWriter {
           return { applied: false, revision: state.indexes.live.revision };
         }
         if (await this.isAppliedRetry(state, input, child.identical)) {
-          // Files the caller created for this retry are referenced by
-          // nothing: the applied record found its own artifacts in place.
           await created.discard();
           return { applied: false, revision: state.indexes.live.revision };
         }
@@ -4095,8 +3738,6 @@ export class ChatDeltaJournalWriter {
             )
           )
             await this.boundary('receipt-effect');
-          // Finish file setup before checking publication authority. After the
-          // async check, start the append with only synchronous guards.
           await input.preparePublish?.();
           input.beforePublish?.();
           wrote = true;
@@ -4120,8 +3761,6 @@ export class ChatDeltaJournalWriter {
         };
       } catch (error) {
         if (wrote) {
-          // The record may be durable. Keep its artifacts and require a
-          // reopen, whose recovery decides from the bytes on disk.
           this.poisoned =
             error instanceof Error ? error : new Error(String(error));
         } else await created.discard();
@@ -4130,26 +3769,6 @@ export class ChatDeltaJournalWriter {
     });
   }
 
-  /**
-   * Admit one transaction for group commit (P1 §B): steps 1 to 3 of the
-   * commit order run now, against the latest admitted state, and the
-   * in-memory state advances at once so the next transaction is prepared
-   * against it. Step 4 is shared: with no append in flight the record is
-   * written and synced immediately; otherwise it is written with the other
-   * records admitted meanwhile, as one append and one sync (see
-   * `group-commit.ts`). The record must not be acknowledged or published
-   * before `durable` resolves.
-   *
-   * A record that is not the first of its batch names the batch's start, so
-   * recovery can tell that batch's unsynced tail from corruption.
-   *
-   * A failed append or sync leaves the writer unusable and rejects every
-   * record not yet durable; their artifacts are kept, because any of them
-   * may be on disk. A transaction that reaches the unusable writer was never
-   * queued: it is rejected and its artifacts are discarded. A commit with
-   * publish hooks is not group committed: its check belongs at the exact
-   * write boundary ({@link commit}).
-   */
   public async admit(
     input: DeltaJournalCommitInput,
   ): Promise<DeltaJournalAdmission> {
@@ -4159,9 +3778,6 @@ export class ChatDeltaJournalWriter {
       const created = input.created ?? new CreatedArtifacts();
       let queued = false;
       try {
-        // Inside the `try`: a batch that failed while this transaction was
-        // being built left the writer unusable. A record that was never
-        // queued cannot be durable, so its artifacts are discarded below.
         const state = this.current();
         const child = await this.childReplay(state, input, created);
         if (child.replay) {
@@ -4175,7 +3791,6 @@ export class ChatDeltaJournalWriter {
           await created.discard();
           return {
             result: { applied: false, revision: state.indexes.live.revision },
-            // Not acknowledged before the record it repeats is durable.
             durable: this.groupCommit.settled(),
           };
         }
@@ -4186,14 +3801,10 @@ export class ChatDeltaJournalWriter {
           created,
           openBatch,
         );
-        // A sealed record can't be framed again below without an await, so
-        // its frame for starting a new batch is ready before then.
         const sealedUnjoined =
           this.sealing.sealed && openBatch !== undefined
             ? await this.encodeSealedRecord(state, prepared.base, undefined)
             : undefined;
-        // Synchronous from here: the checks, the queueing and the new state
-        // are one step. A batch that failed meanwhile poisoned the writer.
         if (this.current() !== state)
           throw new Error('Delta journal state changed during admission');
         input.beforeAdmit?.();
@@ -4203,8 +3814,6 @@ export class ChatDeltaJournalWriter {
           (this.groupCommit.joinableStart() !== joined ||
             !this.groupCommit.fits(prepared.encoded.frame.length))
         ) {
-          // Its batch is being written already, or is full: the record
-          // starts the next batch and names none.
           joined = undefined;
           prepared = {
             ...prepared,
@@ -4224,8 +3833,6 @@ export class ChatDeltaJournalWriter {
             }
             this.restoreCreatedChatFences(prepared.record, created);
           });
-        // As the queue's own promise: a dropped one must not turn a failed
-        // batch into an unhandled rejection.
         durable.catch(() => undefined);
         queued = true;
         this.state = this.advanced(state, prepared);
@@ -4244,10 +3851,7 @@ export class ChatDeltaJournalWriter {
     });
   }
 
-  /** Append one batch's frames at its offset and sync the journal once. */
   private async writeBatch(batch: GroupCommitBatch): Promise<void> {
-    // A demotion retired this writer: nothing may reach the journal a
-    // version 2 load ignores.
     if (manifestGeneration(this.directory) !== this.manifestGenerationAtOpen)
       throw new Error('Delta journal writer is closed: its scope is version 2');
     const bytes =
@@ -4267,37 +3871,22 @@ export class ChatDeltaJournalWriter {
     }
   }
 
-  /** Wait until no admitted record is pending; a failure poisons the writer. */
   private async drainGroupCommit(): Promise<void> {
     while (this.groupCommit.active)
       await this.groupCommit.settled().catch(() => undefined);
   }
 
-  /**
-   * Settles when every record admitted so far is durable; rejects when a
-   * batch failed (the writer is then no longer open). Undefined when nothing
-   * is pending. Until it settles, the writer's state is ahead of the
-   * journal: readers other than the next admission wait for it.
-   */
   public pendingDurability(): Promise<void> | undefined {
     return this.groupCommit.active ? this.groupCommit.settled() : undefined;
   }
 
-  /**
-   * A chat deleted since the last checkpoint can be written again only after
-   * a checkpoint removes its old files, because its new tool outputs share
-   * the directory that deletion removes. Callers checkpoint first, before
-   * externalizing anything for it.
-   */
   public checkpointRequiredFor(chatIds: readonly string[]): boolean {
     const { overlays } = this.current();
     return chatIds.some((chatId) => overlays.get(chatId)?.isDeleted === true);
   }
 
-  /** Materialize every record into the version 2 files and rotate. */
   public async checkpoint(): Promise<ChatStorageIndexes> {
     return this.serial(async () => {
-      // A checkpoint applies records the journal already holds durably.
       await this.drainGroupCommit();
       return this.checkpointLocked();
     });
@@ -4352,11 +3941,6 @@ export class ChatDeltaJournalWriter {
     );
   }
 
-  /**
-   * Save sidecar-owned anchors before a checkpoint rewrite removes the
-   * active sidecar. The synced capture is reusable after an interrupted
-   * rewrite; format-3 effects deliberately remain anchor-free.
-   */
   private async checkpointAnchors(
     workDirectory: string,
     checkpointFromRevision: number,
@@ -4402,12 +3986,6 @@ export class ChatDeltaJournalWriter {
     return anchors;
   }
 
-  /**
-   * Apply records after `appliedThrough` to the transcript files. A
-   * progress marker is on disk before the first file changes (`markerOnDisk`
-   * when a resumed checkpoint already has one); it advances only around
-   * records that are not runs of revisioned active updates.
-   */
   private async applyTranscriptRecords(
     records: readonly JournalCommit[],
     fromRevision: number,
@@ -4428,13 +4006,10 @@ export class ChatDeltaJournalWriter {
       });
       marked = through;
     };
-    // Re-applying from `appliedThrough` is what recovery does, so the first
-    // file change needs a marker saying so.
     const beforeWrite = async (): Promise<void> => {
       if (marked === undefined) await mark(appliedThrough);
     };
     const runs = new Map<string, ActiveRun>();
-    /** A chat's open run, removed and folded to its resulting rows. */
     const takeRun = async (
       chatId: string,
     ): Promise<
@@ -4486,9 +4061,6 @@ export class ChatDeltaJournalWriter {
     for (const record of records) {
       if (record.toRevision <= appliedThrough) continue;
       const effects = primaryEffects(record);
-      // A child-only record changes no primary transcript: its rows are
-      // applied from every record below, so it neither flushes the open runs
-      // nor needs a progress marker of its own.
       if (effects.length === 0) continue;
       const coalesced =
         effects.length > 0 &&
@@ -4502,9 +4074,6 @@ export class ChatDeltaJournalWriter {
             foldRun(effect, effect.transcriptRevision);
         continue;
       }
-      // Everything before this record is applied before it is, except a run
-      // this record's own append finalizes (a turn end): its rows reach the
-      // log through that append, never through a sidecar rewrite.
       const finalizing = new Set(
         effects
           .filter(
@@ -4517,13 +4086,8 @@ export class ChatDeltaJournalWriter {
       );
       for (const chatId of Array.from(runs.keys()))
         if (!finalizing.has(chatId)) await writeRun(chatId);
-      // The marker claims this record's predecessors only once their runs
-      // are written. Otherwise a resumed checkpoint folds the run again from
-      // the records after the marker, and the append is idempotent.
       if (marked !== undefined && finalizing.size === 0)
         await mark(record.fromRevision);
-      // Anchor captures are keyed by the effect's index among the primary
-      // effects, as materialization reads them back.
       for (
         let effectIndex = 0;
         effectIndex < effects.length;
@@ -4574,8 +4138,6 @@ export class ChatDeltaJournalWriter {
           );
         }
       }
-      // After the last record the `publishing` marker follows; until it is
-      // written, recovery re-applies this record, which converges.
       if (marked !== undefined && record !== last)
         await mark(record.toRevision);
     }
@@ -4630,8 +4192,6 @@ export class ChatDeltaJournalWriter {
         return overlay?.hasChanges ? [overlay] : [];
       });
       if (overlays.length > 0) await beforeWrite();
-      // Each stream's files are its own, so streams overlap their writes and
-      // syncs. Recovery re-applies a stream a crash stops, by committed row id.
       await eachStreamMetadataFile(overlays, async (overlay) => {
         const store = this.childStore(overlay.target, false, true);
         const streamKey = delegationStreamKey(overlay.target);
@@ -4662,11 +4222,8 @@ export class ChatDeltaJournalWriter {
     const registrations = new Map<string, TranscriptStreamRegistration[]>();
     const childTimestamps = new Map<string, number>();
     const updates = new Map<string, TranscriptStreamDescriptorUpdate[]>();
-    // Streams whose log, status or settlement these records may change.
     const changedStreams = new Set<string>();
     const changedParents = new Set<string>();
-    // Reader-first: released readers before the relaxed closure checks need
-    // every descriptor and registry restamped at each checkpoint.
     const incremental = this.options.incrementalStreamMetadata === true;
     for (const record of records) {
       for (const effect of primaryEffects(record))
@@ -4706,8 +4263,6 @@ export class ChatDeltaJournalWriter {
     }
     const digest = (bytes: Buffer): string =>
       createHash('sha256').update(bytes).digest('hex');
-    // The marker pins each staged file by the digest of its stored bytes,
-    // which a sealed scope seals; the catalog pins each registry's own bytes.
     const stage = async (path: string, bytes: Buffer): Promise<string> => {
       const stored = await encodeStreamMetadata(
         this.transcriptsRoot,
@@ -4734,7 +4289,6 @@ export class ChatDeltaJournalWriter {
         committedRowCount: totals.committedRowCount,
         committedByteLength: totals.committedByteLength,
         committedSha256: totals.committedSha256,
-        // Revisions keep their row's original time; never move backwards.
         latestRowTimestamp:
           windowLatest === undefined
             ? descriptor.latestRowTimestamp
@@ -4749,9 +4303,6 @@ export class ChatDeltaJournalWriter {
         );
       return next;
     };
-    // A stream these records leave alone keeps its committed totals, so its
-    // log is not reread. A log whose size moved takes the verifying path;
-    // deep closure checks at capture, copy and recovery still hash it.
     const unchangedDescriptor = async (
       entry: TranscriptStreamRegistration,
       existing: ReturnType<typeof createEmptyStreamDescriptor>,
@@ -4779,8 +4330,6 @@ export class ChatDeltaJournalWriter {
       ).parents,
     };
     const present = chatIds(indexes);
-    // A parent removed outside the journal (a compatibility transaction)
-    // leaves the catalog like one deleted in these records.
     for (const parent of Object.keys(parents))
       if (!present.has(parent)) removedParents.add(parent);
     for (const parent of Array.from(removedParents)) delete parents[parent];
@@ -4796,8 +4345,6 @@ export class ChatDeltaJournalWriter {
     )) {
       const entries = registrations.get(parent) ?? [];
       if (removedParents.has(parent) || !present.has(parent)) continue;
-      // Incrementally, a parent these records leave alone keeps its registry,
-      // its descriptors and its catalog entry from an earlier checkpoint.
       if (
         incremental &&
         entries.length === 0 &&
@@ -4819,7 +4366,6 @@ export class ChatDeltaJournalWriter {
         ).entries;
       } catch (error) {
         if (!(isErrnoException(error) && error.code === 'ENOENT')) throw error;
-        // Only a first registration has no registry; a catalogued one is lost.
         if (catalogued.has(parent))
           throw new ChatDeltaJournalIntegrityError(
             'Missing known stream registry',
@@ -4827,8 +4373,6 @@ export class ChatDeltaJournalWriter {
       }
       plans.push({ parent, registry: paths.registry, prior, entries });
     }
-    // Every stream to restage in the scope does so in one bounded pool:
-    // incrementally only the changed ones, otherwise every registered one.
     descriptors.push(
       ...(await eachStreamMetadataFile(
         plans.flatMap(({ parent, prior }) =>
@@ -4897,8 +4441,6 @@ export class ChatDeltaJournalWriter {
           entry.streamKey,
         );
         await mkdir(entryPaths.streamDirectory, { recursive: true });
-        // Every directory mkdir may have created: v2, the parent, delegations,
-        // and the transcripts root that holds delegations.
         const chatDirectory = dirname(entryPaths.parentDirectory);
         for (const directory of [
           entryPaths.parentDirectory,
@@ -4928,7 +4470,6 @@ export class ChatDeltaJournalWriter {
         });
         prior.push(entry);
       }
-      // Its registry changes only with a registration.
       if (incremental && entries.length === 0 && catalogued.has(parent))
         continue;
       registryFiles.push({
@@ -5073,8 +4614,6 @@ export class ChatDeltaJournalWriter {
         }
         if (writtenSegments.length > 0) {
           await fsyncDirectory(liveIndexSegmentsDirectory(this.directory));
-          // The segments directory entry itself must be durable before any
-          // staged index can reference files inside it.
           await fsyncDirectory(this.directory);
           await this.boundary('checkpoint-live-segments-written');
         }
@@ -5113,8 +4652,6 @@ export class ChatDeltaJournalWriter {
         recordChatStorageIndexSerializations(1);
       }
     };
-    // A thread is only worth its start-up cost for a large index or a
-    // segment rollover; small scopes stage in-process as before.
     const worthAThread =
       livePlan.kind === 'segmented'
         ? livePlan.newSegments.length > 0 || indexes.live.tabs.length > 64
@@ -5130,11 +4667,7 @@ export class ChatDeltaJournalWriter {
       }
       await stage(session);
     } catch (error) {
-      // A worker failure (spawn, heap limit, timeout, exit) is an
-      // infrastructure fault, not an integrity fault: stage again in-process
-      // rather than failing the checkpoint and poisoning the writer. Segment
-      // ids are content-addressed and every write is temp + rename, so the
-      // retry is idempotent over whatever the worker left behind.
+      rethrowConfinementError(error);
       if (!session) throw error;
       await session.close();
       session = undefined;
@@ -5220,9 +4753,6 @@ export class ChatDeltaJournalWriter {
         identities.set(registryIdentityKey(identity), identity);
       }
     }
-    // Each chat's registry is its own files, so chats overlap their appends
-    // and syncs. A chat's identities write their segments together and share
-    // one manifest update, folded in this order.
     const chats = new Map<string, RegistryIdentity[]>();
     for (const identity of Array.from(identities.values()))
       chats.set(identity.chatId, [
@@ -5237,12 +4767,10 @@ export class ChatDeltaJournalWriter {
         await this.registry.checkpointChat(highWaters);
       }),
     );
-    // Every chat has stopped writing before a failure poisons the writer.
     for (const result of settled)
       if (result.status === 'rejected') throw result.reason;
   }
 
-  /** Publish one staged stream metadata file, verifying its digest. */
   private async publishStagedStreamItem(item: {
     path: string;
     sha256: string;
@@ -5273,17 +4801,10 @@ export class ChatDeltaJournalWriter {
     }
   }
 
-  /**
-   * A compatibility transaction on checkpointed format 4 advances the indexes
-   * without touching stream metadata. Re-stamp it at the checkpoint revision;
-   * the catalog publishes last, so an interrupted run repeats on next open.
-   */
   private async restampStreamMetadata(
     indexes: ChatStorageIndexes,
   ): Promise<void> {
     const metadata = await this.stageCheckpointStreamMetadata([], indexes);
-    // The indexes already exclude these parents, so their trees go before the
-    // catalog stops naming them; a crash in between repeats the removal.
     for (const parent of metadata.removedParents) {
       assertTranscriptIdentity(parent);
       await rm(join(this.transcriptsRoot, 'delegations', parent), {
@@ -5299,7 +4820,6 @@ export class ChatDeltaJournalWriter {
     if (metadata.catalog) await publish(metadata.catalog);
   }
 
-  /** Publish staged indexes, rotate the journal, then clear the marker. */
   private async finishPublication(
     targetRevision: number,
     lastDigest: string,
@@ -5311,7 +4831,6 @@ export class ChatDeltaJournalWriter {
     const publish = (item: { path: string; sha256: string }): Promise<void> =>
       this.publishStagedStreamItem(item);
     if (metadata) {
-      // Each phase publishes independent files; phases keep their order.
       await eachStreamMetadataFile(metadata.descriptors, publish);
       await this.boundary('checkpoint-descriptors-published');
       await eachStreamMetadataFile(metadata.registries, publish);
@@ -5335,10 +4854,6 @@ export class ChatDeltaJournalWriter {
     await fsyncDirectory(this.directory);
     onIndexesPublished?.();
     await this.boundary('checkpoint-indexes-published');
-    // One directory sync makes the rotation and the marker's removal durable.
-    // Recovery accepts either surviving alone: a rotated journal under a
-    // `publishing` marker finishes publication, and an unrotated journal
-    // without a marker continues from the published checkpoint.
     const rotated = alreadyRotated
       ? undefined
       : await writeJournalSegment(
@@ -5380,7 +4895,6 @@ export class ChatDeltaJournalWriter {
     return { digest: journal.lastDigest, journalBytes: journal.validEnd };
   }
 
-  /** Recovery: finish the checkpoint a crash interrupted. */
   private async resumeCheckpoint(
     journal: DeltaJournalContents,
     checkpoint: DeltaCheckpointState,
@@ -5452,14 +4966,6 @@ function isPromotableManifest(
   );
 }
 
-/**
- * Promote a settled version 2 scope to the delta journal: a fresh segment at
- * the current revision, then the version 3 manifest. The caller holds the
- * scope lease. Before the manifest is published the scope stays version 2
- * and the journal file is ignored. The version 3 manifest keeps the version
- * 2 manifest verbatim (`demotesTo`), so demotion restores its exact bytes.
- */
-/** Leftovers of an earlier delta-journal life must not be resumed. */
 async function clearCheckpointLeftovers(directory: string): Promise<void> {
   await rm(join(directory, DELTA_CHECKPOINT_MARKER_NAME), { force: true });
   await rm(join(directory, DELTA_CHECKPOINT_WORK_DIRECTORY), {
@@ -5474,7 +4980,6 @@ async function clearCheckpointLeftovers(directory: string): Promise<void> {
   await fsyncDirectory(directory);
 }
 
-/** Whether the version 2 metadata journal holds no pending transaction. */
 function metadataJournalClear(store: ChatStorageV2): Promise<boolean> {
   return isChatScopeRecordEmpty(
     chatIndexRecord(store.sealing, 'metadata-journal.jsonl'),
@@ -5556,7 +5061,6 @@ export async function promoteToDeltaJournal(
   );
 }
 
-/** Explicit, opt-in format-3 to format-4 authority transition. */
 export async function promoteToFormat4Journal(
   store: ChatStorageV2,
   options: DeltaJournalDemotionOptions = {},
@@ -5635,15 +5139,14 @@ export async function promoteToFormat4Journal(
   try {
     await rm(join(store.directory, DELTA_JOURNAL_FILE_NAME), { force: true });
     await fsyncDirectory(store.directory);
-  } catch {
-    /* An unselected empty v1 segment is harmless. */
+  } catch (error) {
+    if (error instanceof ChatScopePathEscapeError) throw error;
   }
   const opened = await ChatDeltaJournalWriter.open(store, writerOptions);
   await options.onBoundary?.('writer-reopened');
   return opened;
 }
 
-/** Retire a journaled format-4 writer and retain format-4 checkpoint authority. */
 export async function transitionFormat4ToCheckpointed(
   store: ChatStorageV2,
   options: DeltaJournalDemotionOptions = {},
@@ -5692,18 +5195,15 @@ export async function transitionFormat4ToCheckpointed(
       force: true,
     });
     await fsyncDirectory(store.directory);
-  } catch {
-    /* The unselected segment can be removed on a later load. */
+  } catch (error) {
+    if (error instanceof ChatScopePathEscapeError) throw error;
   }
   return true;
 }
 
-/** The version 2 manifest a demoted scope returns to. */
 function demotedManifest(manifest: DeltaJournalStorageManifest): unknown {
   if (isPromotableManifest(manifest.demotesTo, manifest.scopeId))
     return manifest.demotesTo;
-  // A version 3 manifest written without its predecessor (tests, or a scope
-  // promoted by another build): reconstruct the version 2 fields.
   return {
     version: 2,
     scopeId: manifest.scopeId,
@@ -5714,7 +5214,6 @@ function demotedManifest(manifest: DeltaJournalStorageManifest): unknown {
   };
 }
 
-/** Outcome of {@link removeStrayDeltaJournal}. */
 export type StrayDeltaJournalOutcome = 'absent' | 'removed' | 'retained';
 
 async function exists(path: string): Promise<boolean> {
@@ -5727,14 +5226,6 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-/**
- * Remove the delta-journal files a version 2 scope no longer selects: an
- * empty journal left by a promotion that never published its manifest or by
- * a demotion that published the version 2 manifest before removing it, and
- * any checkpoint leftovers. A journal holding records, or bytes that are not
- * a verified empty segment, is retained: nothing proves it is redundant.
- * Quarantined journal tails are evidence and always stay.
- */
 export async function removeStrayDeltaJournal(
   store: ChatStorageV2,
   options: ChatScopeWriterAdmission = {},
@@ -5758,7 +5249,6 @@ export async function removeStrayDeltaJournal(
     (manifest.version !== 2 && manifest.version !== 3 && manifest.version !== 4)
   )
     return 'absent';
-  // Before the temporaries go: another process's writer may own them.
   await admitChatScopeWriter(store, options);
   const selected = journalFileFor(manifest);
   const candidates = [
@@ -5808,7 +5298,8 @@ export async function removeStrayDeltaJournal(
             },
       );
       empty = journal.records.length === 0 && !journal.tornTail;
-    } catch {
+    } catch (error) {
+      rethrowConfinementError(error);
       empty = false;
     }
     if (!empty) return 'retained';
@@ -5821,26 +5312,9 @@ export async function removeStrayDeltaJournal(
 }
 
 export interface DeltaJournalDemotionOptions extends ChatDeltaJournalWriterOptions {
-  /** The scope's open writer; otherwise one is opened, recovering the scope. */
   writer?: ChatDeltaJournalWriter;
 }
 
-/**
- * Demote a delta-journal scope to version 2 storage. The caller holds the
- * scope lease, so no commit interleaves.
- *
- * 1. A full checkpoint writes every record into the version 2 files and
- *    rotates the journal to an empty segment.
- * 2. The version 2 manifest the scope had before promotion is restored,
- *    atomically, with its original bytes.
- * 3. The empty journal is removed.
- *
- * A crash before step 2 leaves a readable version 3 scope that a retry
- * demotes; after it, a version 2 scope whose empty journal
- * {@link removeStrayDeltaJournal} removes. Quarantined journal tails stay in
- * the scope directory. Returns false when the scope was not version 3; its
- * leftovers are still removed.
- */
 export async function demoteFromDeltaJournal(
   store: ChatStorageV2,
   options: DeltaJournalDemotionOptions = {},
@@ -5872,14 +5346,10 @@ export async function demoteFromDeltaJournal(
   await writer.checkpoint();
   if (writer.pendingRecordCount !== 0)
     throw new Error('Delta journal demotion requires an empty journal');
-  // Retire every writer of this scope before the version 2 manifest can
-  // appear: from here on no record can be appended.
   manifestGenerations.set(
     store.directory,
     manifestGeneration(store.directory) + 1,
   );
-  // Materialize a monolithic live-index.json if the scope used segmented
-  // live-index archives, so pure version 2 readers never need segment files.
   const materializedIndexes = await readCheckpointState(
     store.directory,
     scopeId,
@@ -5900,9 +5370,8 @@ export async function demoteFromDeltaJournal(
   );
   try {
     await removeStrayDeltaJournal(store, admissionOf(options));
-  } catch {
-    // The scope is version 2 and never reads the leftover journal; the next
-    // load of the scope removes it.
+  } catch (error) {
+    if (error instanceof ChatScopePathEscapeError) throw error;
   }
   return true;
 }

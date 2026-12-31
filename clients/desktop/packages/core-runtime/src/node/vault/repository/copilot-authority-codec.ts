@@ -106,7 +106,6 @@ export function copilotAuthorityBundle(
     return corruptCopilotAuthority();
   const authority = CopilotAuthorityRecordSchema.parse(input.authority);
   if (input.version !== authority.version) return corruptCopilotAuthority();
-  // P4 validates DTO shape; this persistence boundary additionally rejects lossy text and foreign pins.
   function validateTree(value: unknown): void {
     if (typeof value === 'string' && !isWellFormedText(value))
       return corruptCopilotAuthority();
@@ -273,7 +272,6 @@ export function copilotAuthorityBundle(
     controls,
   };
 }
-/** Sorted object keys, exact validated DTOs and well-formed text make the JSON injective. */
 export function canonicalCopilotJson(value: unknown): string {
   if (Array.isArray(value))
     return `[${value.map(canonicalCopilotJson).join(',')}]`;

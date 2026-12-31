@@ -16,22 +16,11 @@ import {
 } from '../../../../core-daemon/src/installed-item-uninstall';
 import { PluginMutationQueue } from '../../../../core-daemon/src/plugin-mutation';
 
-/*
- * CAN-9911 L5: the core daemon's installed-item uninstall, in this process,
- * for goldens that drive main's IPC handlers. Main's route reaches it as its
- * own daemon session (`electron-main:installed-items`), apart from any MCP
- * session a golden closes, and the daemon's host requests reach main's real
- * handlers over that session's host channel, as in production. The daemon's
- * context is main's own, as a synced core holds it; its preference document
- * is main's (each golden keeps it in memory).
- */
-
 const OPERATIONS = new Set<string>([
   ...Object.keys(CORE_CATALOG_INSTALLED_ITEM_UNINSTALL_INSTRUCTIONS),
   'core.catalog.installedItems.hostRequests',
 ]);
 
-/** Whether `clientInstanceId` is main's uninstall session. */
 export function isInstalledItemUninstallCaller(caller: unknown): boolean {
   return (
     typeof caller === 'object' &&
@@ -42,12 +31,7 @@ export function isInstalledItemUninstallCaller(caller: unknown): boolean {
 }
 
 export interface InstalledItemDaemonLoop {
-  /** The daemon session main's route acquires; rejects while unreachable. */
   connection(): Promise<{ client: unknown; signal: AbortSignal }>;
-  /**
-   * Syncs main's account into the daemon's own context, as main does on a
-   * (re)connect: the daemon's epoch moves on its own counter.
-   */
   syncAccount(): Promise<void>;
   readonly log: string[];
   close(): void;
@@ -72,8 +56,6 @@ export function installedItemDaemonLoop(options: {
       grants: [INSTALLED_ITEM_HOST_GRANT],
     },
   } as unknown as CanopyHandlerContext;
-  // The daemon's own workspace context, on its own counters (C1): main
-  // starts at epoch 0, the daemon bumps on its first account sync.
   const store = createDaemonWorkspaceContextStore({
     dataRoot: join(options.dataRoot(), 'installed-item-daemon-loop'),
   });
@@ -140,6 +122,7 @@ export function installedItemDaemonLoop(options: {
         Promise.resolve({ removed: true }),
     }),
     claudeLauncher: () => undefined,
+    skillInstallState: () => undefined,
     readHarnessRecords: () => Promise.resolve({}),
     log: (line) => log.push(line),
   });
@@ -210,7 +193,6 @@ export function installedItemDaemonLoop(options: {
   return {
     connection: async () => {
       if (options.reachable?.() === false) {
-        // As the connection service refuses a daemon it can't reach.
         const { markUnreachable } =
           await import('../canopy-runtime/electron-daemon-connection');
         throw markUnreachable(

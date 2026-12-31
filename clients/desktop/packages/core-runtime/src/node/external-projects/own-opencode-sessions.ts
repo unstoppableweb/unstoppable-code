@@ -5,46 +5,22 @@ import { isRecord } from '../type-guards';
 import { DEFAULT_DISCOVERY_LIMITS } from './discovery-limits';
 import { createReadPool, readFileHead, type ReadPool } from './file-head';
 
-/**
- * The native OpenCode session ids Canopy's own runs recorded. OpenCode keeps
- * no origin on a session and Canopy does not tag the ones it creates, but the
- * three places Canopy runs OpenCode each persist a binding file holding the
- * native id, so those files are the one precise signal that a session in
- * OpenCode's database is Canopy's rather than the user's. Only the binding
- * files are read; OpenCode's own database is never opened here.
- *
- * - Chats: `<worktree-data>/<worktree>/opencode-sessions/<profile>/host-session.json`
- * - Delegates: `<worktree-data>/<worktree>/delegation/opencode-sessions/<delegation>/host-session.json`
- * - Pipelines: `pipeline-executions/<execution>/opencode-sessions/<digest>.json`
- *
- * Each records the id as `sessionId`. Every data root this brand owns is
- * scanned (the running build's, and the other builds' and historical ones),
- * since another build's chats land in the same OpenCode database. The set is
- * best-effort: an unreadable or malformed binding is skipped, and past the
- * file cap only the most recently written bindings are read.
- */
-
 export interface OwnOpenCodeSessionOptions {
-  /** The data directories to scan: the running one and every root the brand owns. */
   dataDirs: readonly string[];
   limits?: { maxFiles: number };
-  /** Called with the number of binding files left unread past the cap. */
   onTruncated?: (skipped: number) => void;
 }
 
 const DEFAULT_MAX_FILES = 20000;
-/** A binding is a few hundred bytes; anything larger is not one. */
 const BINDING_HEAD_BYTES = 64 * 1024;
 const BINDING_FILE = 'host-session.json';
 const OPENCODE_SESSIONS = 'opencode-sessions';
-/** Workspace roots under the data directory; app-managed chats live apart. */
 const WORKSPACE_ROOTS = ['workspaces', 'app-workspaces'];
 
 async function listEntries(pool: ReadPool, dir: string): Promise<Dirent[]> {
   try {
     return await pool.run(() => readdir(dir, { withFileTypes: true }));
   } catch {
-    // A root that was never created, or removed mid-scan, holds nothing.
     return [];
   }
 }
@@ -66,7 +42,6 @@ async function flatMapAsync<T, R>(
   return (await Promise.all(items.map(fn))).flat();
 }
 
-/** Worktree chat and delegate bindings: one `host-session.json` per profile directory. */
 async function hostSessionBindings(
   pool: ReadPool,
   dataDir: string,
@@ -87,7 +62,6 @@ async function hostSessionBindings(
   return profiles.map((profile) => join(profile, BINDING_FILE));
 }
 
-/** Pipeline bindings: one `<digest>.json` per native session, beside the profile directories. */
 async function pipelineBindings(
   pool: ReadPool,
   dataDir: string,
@@ -128,7 +102,6 @@ async function modifiedMs(pool: ReadPool, file: string): Promise<number> {
   }
 }
 
-/** The newest `maxFiles` of `files` by modification time. */
 async function newestFiles(
   pool: ReadPool,
   files: string[],

@@ -1,4 +1,3 @@
-// Merging watched-run snapshots into a chat tab's persisted turn carry.
 import type {
   AgentArtifactCarryByTurn,
   AgentArtifactCarryReceiptV1,
@@ -12,27 +11,14 @@ import { latestGitHubRunObservation } from '@canopy/protocol/agent-artifacts';
 import { refreshCarriedGitHubWorkflowRun } from '@/components/chat/agent-artifact-projection';
 import type { ChatMessage } from './types';
 
-/** Receipts to record into one user turn's carry. */
 export interface AgentArtifactCarryRecord {
   readonly userMessageId: string;
   readonly receipts: readonly AgentArtifactCarryReceiptV1[];
 }
 
-/**
- * Record batches that left a stored carry unchanged, keyed by that carry
- * object (CAN-9294). Over the size budget, normalize stores a GitHub run as a
- * summary without its jobs, while every watcher broadcast brings the full
- * snapshot again. Each repeat differs from the stored summary but normalizes
- * back to it, so without this a chat re-ran the whole budget pass on every
- * broadcast. Any write, reload or echo from main replaces the carry object,
- * which drops its entries. A batch is the turn owners plus the records,
- * kept as a fixed-size fingerprint of their JSON, so only an identical batch
- * is skipped and an entry never holds the snapshots themselves.
- */
 const settledCarryRecords = new WeakMap<AgentArtifactCarryByTurn, string[]>();
 const MAX_SETTLED_CARRY_RECORDS = 8;
 
-/** The text's length and two independent 32-bit hashes (FNV-1a, djb2). */
 function batchFingerprint(text: string): string {
   let fnv = 0x811c9dc5;
   let djb = 5381;
@@ -44,11 +30,6 @@ function batchFingerprint(text: string): string {
   return `${text.length}:${(fnv >>> 0).toString(36)}:${(djb >>> 0).toString(36)}`;
 }
 
-/**
- * The batch's fingerprint, with each distinct job list or definition graph
- * written once: the hook's per-turn records share their run's snapshot
- * objects, so a settled hit serializes each run once rather than per turn.
- */
 function batchKey(
   owners: readonly string[],
   owned: readonly AgentArtifactCarryRecord[],
@@ -66,7 +47,6 @@ function batchKey(
   return batchFingerprint(records + JSON.stringify([...shared.keys()]));
 }
 
-/** An older run attempt, or an older observation of the same attempt. */
 function isOlderGitHubObservation(
   current: AgentArtifactCarryReceiptV1,
   next: AgentArtifactCarryReceiptV1,
@@ -87,19 +67,6 @@ function isOlderGitHubObservation(
   );
 }
 
-/**
- * Merge `records` into the tab's carry: each record's receipts replace that
- * turn's receipts of the same identity unless they describe the same
- * observation, and every turn carrying the same GitHub run follows it to the
- * newest snapshot, so each turn's persisted card reaches the final state.
- * Records for a turn that is not one of the tab's user messages are ignored.
- *
- * Returns the normalized carry to store, or `undefined` when nothing would
- * change. Normalize runs at most once per call, and not at all when the
- * records repeat a batch that already left this carry unchanged. It still
- * runs when the records match the carry, since a carry written elsewhere,
- * such as by transcript sync, may not be normalized yet.
- */
 export function mergeAgentArtifactCarryRecords(
   tab: {
     readonly messages: readonly ChatMessage[];

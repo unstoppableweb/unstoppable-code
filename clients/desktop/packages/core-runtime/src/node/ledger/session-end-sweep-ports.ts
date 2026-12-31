@@ -1,9 +1,3 @@
-/*
- * Host-facing, data-only session-end ports. This module intentionally has no
- * imports from delegation, pipelines, or the Ledger service: lifecycle hosts
- * can register here before the Ledger's operation handlers have loaded.
- */
-
 export type LedgerSessionEndActor = {
   readonly kind: 'chat' | 'managed_delegation' | 'pipeline_agent';
   readonly originKey: string;
@@ -33,7 +27,7 @@ export type LedgerDelegateSweepAdmission = (
   apply: (signal: AbortSignal) => Promise<void>,
 ) => Promise<'applied' | 'superseded' | 'unknown'>;
 
-type LedgerDelegateGenerationSource = (
+export type LedgerDelegateGenerationSource = (
   target: { readonly projectId: string; readonly worktreeId: string },
   delegationId: string,
 ) => Promise<number | null | 'gone'>;
@@ -48,7 +42,6 @@ export function registerLedgerSessionEndSink(
   registeredSink = sink;
 }
 
-/** Awaits only the durable intent write; the sink must schedule replay itself. */
 export async function notifyLedgerSessionEnded(
   transition: LedgerSessionEndTransition,
 ): Promise<'recorded' | 'not_needed' | 'failed'> {
@@ -101,7 +94,6 @@ export async function withLedgerDelegateSweepAdmission(
   }
 }
 
-/** Whether a chat is archived now; `null` when that can't be read. */
 type LedgerChatArchivedSource = (
   target: { readonly projectId: string; readonly worktreeId: string },
   chatId: string,

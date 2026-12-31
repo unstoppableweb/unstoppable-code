@@ -1,15 +1,6 @@
 import type { AgentBrokerPort } from '../agents/agent-broker-port';
 import type { AgentInterfacePort } from '../agents/agent-interface-port';
 import type { createManagedDelegationSession } from '../agents/delegation/service';
-/*
- * Electron main's composition of `CodexProviderHostPort` (CAN-9909, Lane 3 PR 5).
- *
- * Only the composition root (`canopy-runtime/desktop-runtime.ts`) constructs
- * and installs this port; Codex provider modules in
- * `@canopy/desktop-shared/node/agent/providers/codex/*` never import Electron
- * or anything from `apps/desktop-app`. `app.isPackaged` for the Codex MCP
- * launcher flows exclusively through this adapter.
- */
 import { app } from 'electron';
 import type { GatewayModelEntry } from '@canopy/protocol/llm-gateway';
 import type { CodexProviderHostPort } from '@canopy/core-runtime/node/agent/providers/codex';
@@ -26,11 +17,7 @@ import type { GetAccountResponse } from '@canopy/execution-engine/node/codex-run
 import type { SandboxMode } from '@canopy/execution-engine/node/codex-runtime/generated/v2/SandboxMode';
 import type { SandboxPolicy } from '@canopy/execution-engine/node/codex-runtime/generated/v2/SandboxPolicy';
 import type { ThreadStartParams } from '@canopy/execution-engine/node/codex-runtime/generated/v2/ThreadStartParams';
-import type {
-  CodexSpeedAvailability,
-  CodexSpeedRouteFacts,
-  CodexSpeedRouteProfile,
-} from '@canopy/execution-engine/lib/codex-speed-availability';
+import type { CodexSpeedAvailability } from '@canopy/execution-engine/lib/codex-speed-availability';
 import type { ReadCodexSpeedRouteRequest } from '@canopy/execution-engine/types/codex-speed-capabilities';
 import type { CodexReasoningProviderType } from '@canopy/execution-engine/lib/gateway-model-availability';
 import type {
@@ -69,8 +56,6 @@ declare module '@canopy/core-runtime/node/agent/providers/codex' {
     getAccountResponse: GetAccountResponse | null;
     getAccountRateLimitsResponse: GetAccountRateLimitsResponse | null;
     codexSpeedAvailability: CodexSpeedAvailability;
-    codexSpeedRouteProfile: CodexSpeedRouteProfile;
-    codexSpeedRouteFacts: CodexSpeedRouteFacts;
     readCodexSpeedRouteRequest: ReadCodexSpeedRouteRequest;
     modelHarnessSource: ModelHarnessSource;
     aiCreditsScopeRequest: AiCreditsScopeRequest;
@@ -173,6 +158,7 @@ import {
   resolveSessionAiCreditsAttribution,
   routingAttemptOf,
 } from '../agents/ai-credits-routing';
+import { assertBotSessionPays } from '../agents/bot-session-payer';
 import { delegateAppToolGuidance } from '../agents/delegation/canopy-tools';
 import { DelegationChildNormalizer } from '../agents/delegation/child-row-normalizers';
 import {
@@ -267,7 +253,6 @@ import {
   getGitPreferencesJsonSchema,
   getGitHubPullRequestStatusJsonSchema,
   getImpactRadiusJsonSchema,
-  getReviewCommentsSchema,
   getReviewContextJsonSchema,
   getScriptOutputJsonSchema,
   previewVisualJsonSchema,
@@ -275,7 +260,6 @@ import {
   readChatExcerptJsonSchema,
   readMemoryJsonSchema,
   readPipelineYamlJsonSchema,
-  respondToCommentSchema,
   respondToFileCommentJsonSchema,
   saveMemoryJsonSchema,
   searchActionsJsonSchema,
@@ -502,20 +486,13 @@ const CANOPY_TOOL_DEFINITIONS = Object.freeze({
     loadDeferredToolsJsonSchema,
     searchDeferredToolsJsonSchema,
   }),
-  parseRespondToComment: (args: unknown) =>
-    respondToCommentSchema.safeParse(args),
-  parseGetReviewComments: (args: unknown) =>
-    getReviewCommentsSchema.safeParse(args),
   parseWatchCommand: (args: unknown) => watchCommandSchema.safeParse(args),
 });
 
 export function createDesktopCodexProviderHostPort(): CodexProviderHostPort {
   return {
     isPackaged: () => Boolean(app?.isPackaged),
-    ensureRuntimeHostHooksConfigured: () => {
-      // Side-effect import `../codex/runtime-host-adapter` configures Electron's
-      // CodexRuntimeService host hooks (app version, resource monitor, diagnostics).
-    },
+    ensureRuntimeHostHooksConfigured: () => {},
     paths: {
       getDataDir: (...args) => getDataDir(...args),
       getAgentSecretAmbientEnvDir: (...args) =>
@@ -591,8 +568,11 @@ export function createDesktopCodexProviderHostPort(): CodexProviderHostPort {
       resolveGatewayModelEntry: (...args) => resolveGatewayModelEntry(...args),
       resolveOrgGatewayCredential: (...args) =>
         resolveOrgGatewayCredential(...args),
-      resolveSessionAiCreditsAttribution: (...args) =>
-        resolveSessionAiCreditsAttribution(...args),
+      resolveSessionAiCreditsAttribution: async (session) =>
+        assertBotSessionPays(
+          session,
+          await resolveSessionAiCreditsAttribution(session),
+        ),
       routingAttemptOf: (...args) => routingAttemptOf(...args),
     },
     auth: {
@@ -728,8 +708,8 @@ export function createDesktopCodexProviderHostPort(): CodexProviderHostPort {
       get builtinAppPluginName() {
         return BUILTIN_APP_PLUGIN_NAME;
       },
-      resolveEffectiveChatPluginContext: (...args) =>
-        resolveEffectiveChatPluginContext(...args),
+      resolveEffectiveChatPluginContext: (selections, target, overlay) =>
+        resolveEffectiveChatPluginContext(selections, target, overlay, 'codex'),
       loadCachedInventory: (...args) => loadCachedInventory(...args),
       matchInvocationEntry: (...args) => matchInvocationEntry(...args),
       normalizeInvocationToken: (...args) => normalizeInvocationToken(...args),

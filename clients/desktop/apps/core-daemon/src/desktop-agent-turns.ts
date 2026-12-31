@@ -7,7 +7,10 @@ import {
   type TurnExecutionWorker,
   type TurnControlWorker,
 } from '@canopy/core-runtime/node/agent/turns';
-import type { WorkerAgentTurnScope } from '@canopy/protocol/canopy-core';
+import {
+  WORKER_AGENT_TURN_SESSION_MISSING,
+  type WorkerAgentTurnScope,
+} from '@canopy/protocol/canopy-core';
 import type {
   DaemonAgentTurnBinding,
   DaemonAgentWorker,
@@ -16,6 +19,7 @@ import type {
   DaemonChatTurnAttempts,
   DaemonChatTurnRun,
 } from './chat-turn-launch';
+import { isDaemonChatSplitLockedError } from './chat-turn-split-lock';
 
 import type { DaemonChatTransientRetryHost } from './chat-host-transient-retry';
 
@@ -23,20 +27,13 @@ interface BoundRun {
   readonly run: DaemonChatTurnRun;
   readonly binding: DaemonAgentTurnBinding;
   readonly scope: WorkerAgentTurnScope;
-  /** The turn's user message, which a Stop must name. */
   readonly turnId: string;
 }
 
-/**
- * The public worker instruction names the desktop core's child operation.
- * Only the durable claim winner learns the private run id. Never accept a
- * private id on the public control path, even from the proven desktop owner.
- */
 export function createDesktopAgentTurns(
   worker: Pick<DaemonAgentWorker, 'turns' | 'sessions'>,
   attemptsForHost: () => DaemonChatTurnAttempts | undefined,
   revision: (scope: WorkerAgentTurnScope) => number | null,
-  /** The chat's committed approval mode; null when unknown. */
   committedMode: (scope: WorkerAgentTurnScope) => Promise<string | null>,
   stopRetry?: DaemonChatTransientRetryHost['stopForwarded'],
 ): TurnExecutionWorker & TurnControlWorker {
@@ -72,13 +69,20 @@ export function createDesktopAgentTurns(
         if (!owned || outcome.disposition !== 'accepted')
           throw agentRunLaunchUnavailableError();
         const result = await owned.binding.result;
-        await attempts.settleRun(owned.run, result.status);
+        const resumed = params.launch?.session.providerSessionId;
+        await attempts.settleRun(
+          result.status === 'failed' &&
+            result.error.reason === WORKER_AGENT_TURN_SESSION_MISSING &&
+            resumed
+            ? { ...owned.run, missingSession: resumed }
+            : owned.run,
+          result.status,
+        );
         return { ...result, turnRunId };
-      } catch {
+      } catch (error) {
+        if (!owned && isDaemonChatSplitLockedError(error)) throw error;
         if (owned) {
           owned.binding.revoke();
-          // A spent grant may have reached the provider even if the
-          // acceptance or settlement write was lost.
           throw canopyUnavailableError(
             'The turn outcome could not be confirmed.',
             { kind: 'never' },
@@ -90,8 +94,6 @@ export function createDesktopAgentTurns(
       }
     },
     control: async ({ turnRunId, control }, signal, markDispatched) => {
-      // A Stop or interrupt between the bind and the host's acceptance
-      // revokes the binding, so nothing starts and the Stop is not lost.
       const pending = owners.get(turnRunId);
       if (
         pending &&
@@ -114,8 +116,6 @@ export function createDesktopAgentTurns(
       }
       const owner = current(turnRunId);
       if (control.kind === 'approvalMode') {
-        // Only the chat's committed mode at the current revision reaches the
-        // provider; the owner cannot widen a live turn past its chat.
         if (revision(owner.scope) !== control.authorityRevision)
           throw controlRevisionStaleError();
         if ((await committedMode(owner.scope)) !== control.mode)
@@ -128,7 +128,6 @@ export function createDesktopAgentTurns(
         signal,
         markDispatched,
       );
-      // Both controls revoke this worker input. A missed Stop revokes nothing.
       if (
         result.kind === 'interrupt' ||
         (result.kind === 'stop' && result.outcome === 'stop_requested')
@@ -140,9 +139,6 @@ export function createDesktopAgentTurns(
       const owner = current(params.turnRunId);
       const attempts = attemptsForHost();
       if (!worker.turns.steer || !attempts) throw steeringUnavailableError();
-      // CAN-10760, `daemon` custody: refused. This path neither claims the
-      // queued message nor ties the text to it, so it could run twice or carry
-      // other text; the queued steer (`chat-host-steer.ts`) does both.
       if (attempts.ownerAtSend) throw steeringUnavailableError();
       return worker.turns.steer(
         { ...params, turnRunId: owner.run.turnRunId },

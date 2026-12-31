@@ -31,8 +31,9 @@ import type { ThinkingLevel } from '@canopy/protocol/thinking';
 import type {
   ContentBlock,
   McpServer,
+  PromptSuggestion,
   SessionConfigOption,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 import { openCodeModelsFromConfig } from '@canopy/execution-engine/lib/opencode-models';
 import { CursorEventProjection } from '../cursor/events';
 import {
@@ -62,21 +63,18 @@ export interface OpenCodeTurnRequest extends Pick<
   secretValues?: readonly string[];
   model?: string;
   sessionId?: string;
-  /** Explicit/headless resumes never replace missing provider context. */
   resumePolicy?: 'strict' | 'recover';
   contextReset?: boolean;
   capabilityContext?: unknown;
   capabilityRoots?: readonly string[];
   mcpSnapshot?: OpenCodeCapabilitySnapshot['mcp'];
-  /** Interactive changes are announced; unattended resumes require an exact table. */
   capabilityChanges?: 'announce' | 'reject';
   prompt: string;
-  /** Attachment bytes prepared by the host from an explicit user selection. */
   promptContent?: ContentBlock[];
   instructions?: string;
-  /** Host-owned visible history; acknowledged only for this native session. */
   initialContext?: { text: string; appliedSessionId?: string };
   mcpServers?: McpServer[];
+  projectVariableNames?: readonly string[];
 }
 
 export interface OpenCodeTurnHost {
@@ -96,21 +94,13 @@ export interface OpenCodeTurnHost {
   beforePrompt?(): Promise<void>;
   onPromptAccepted?(): void;
   onToolCompleted?(name: string, input: unknown): void;
-  /**
-   * Each transcript tool block the turn writes. `toolCallId` is the ACP call
-   * the block shows, set only once that call has reached `authorize`, so a
-   * host can tie its own decision for the call to the transcript's
-   * `toolUseId`. The ACP title and input are provider-reported and never
-   * establish identity.
-   */
   onToolBlock?(block: { toolUseId: string; toolCallId?: string }): void;
+  onPromptSuggestions?(suggestions: PromptSuggestion[]): void;
 }
 
-/** A local admission refusal, never a provider transport or cleanup failure. */
 class OpenCodeRequestError extends Error {}
 
 export interface OpenCodeTurnResult {
-  /** An explicit worker refusal before prompt submission. */
   requestRejected?: boolean;
   diagnostics?: OpenCodeUpdateDiagnostics;
   sessionId?: string;
@@ -118,12 +108,10 @@ export interface OpenCodeTurnResult {
   isError: boolean;
   cancelled: boolean;
   message: string;
-  /** Redacted ACP explanation for Copy details, separate from the headline. */
   providerErrorDetails?: string;
   usage?: OpenCodeUsage;
 }
 
-/** New/load, exact model selection, streaming and cancellation share one driver. */
 export async function runOpenCodeTurn(
   request: OpenCodeTurnRequest,
   host: OpenCodeTurnHost,
@@ -144,10 +132,7 @@ export async function runOpenCodeTurn(
   let contextLost = request.contextReset === true;
   let capabilitiesChanged = false;
   let previous: OpenCodeCapabilityBinding | undefined;
-  // The authorized ACP call the projection is writing a block for, if any.
   let authorizedCallId: string | undefined;
-  // Gated calls that completed: a trailing update for the same invocation
-  // still shows that call. A new tool_call reusing the ID is gated again.
   const completedCalls = new Set<string>();
   const projection = new CursorEventProjection(
     'OpenCode response exceeded the local chat limit.',
@@ -201,8 +186,6 @@ export async function runOpenCodeTurn(
       }
     }
     if (previous) {
-      // Legacy native snapshots never recorded a connection. Do not silently
-      // attach their private history to whichever account happens to be active.
       if (!inference && previous.version === 1)
         throw new OpenCodeRequestError(
           "Couldn't verify the connection used by this saved OpenCode session. Start a new chat.",
@@ -235,12 +218,22 @@ export async function runOpenCodeTurn(
         });
         return outcome;
       },
+      ...(host.onPromptSuggestions
+        ? {
+            onPromptSuggestions: (
+              updateSessionId: string,
+              suggestions: PromptSuggestion[],
+            ): void => {
+              if (loading || updateSessionId !== sessionId) return;
+              host.onPromptSuggestions?.(suggestions);
+            },
+          }
+        : {}),
       onUpdate: async (notification) => {
         if (loading || notification.sessionId !== sessionId) return;
         const update = notification.update;
         accounting.observe(update);
         if (update.sessionUpdate === 'usage_update') {
-          // ACP's cost is a session estimate; only its context belongs here.
           const reported = parseOpenCodeReportedUsage({
             context: { usedTokens: update.used, maxTokens: update.size },
           });
@@ -348,8 +341,6 @@ export async function runOpenCodeTurn(
           });
         } catch (error) {
           request.signal.throwIfAborted();
-          // A pin that no longer advertises session/load is a known loss of
-          // resumability. Generic provider or transport errors are not.
           let missing =
             error instanceof AcpClientError && error.code === 'unsupported';
           if (error instanceof AcpClientError && error.code === 'provider') {
@@ -357,9 +348,6 @@ export async function runOpenCodeTurn(
               const metadata = await runtime?.readMetadata(
                 `/sessions/${encodeURIComponent(sessionId)}`,
               );
-              // V2 can reject load before initializing the location plugin.
-              // Confirm absence through the complete ACP catalog in that case;
-              // failed or incomplete pagination must preserve the saved context.
               if (metadata === undefined) {
                 let cursor: string | undefined;
                 const seen = new Set<string>();
@@ -471,9 +459,9 @@ export async function runOpenCodeTurn(
         return await readOpenCodeConnectionDigest(
           (pathname) => owned.readMetadata(pathname),
           request.rawModelId,
+          request.projectVariableNames,
         );
       } catch (error) {
-        // Stop during the read is a cancellation, not an admission refusal.
         request.signal.throwIfAborted();
         if (error instanceof Error)
           throw new OpenCodeRequestError(error.message);
@@ -483,8 +471,6 @@ export async function runOpenCodeTurn(
     const nativeConnectionDigest = inference
       ? undefined
       : await connectionDigest();
-    // The digest covers the provider too, so selecting another provider's
-    // model is refused the same way as switching that provider's account.
     const connectionChanged = (): OpenCodeRequestError =>
       new OpenCodeRequestError(
         "Couldn't continue this chat because its OpenCode provider or connection changed. Switch back to the earlier model and connection, or start a new chat.",
@@ -602,8 +588,6 @@ export async function runOpenCodeTurn(
         'OpenCode attachments and instructions exceed the message size limit. Send fewer or smaller files.',
       );
     await host.beforePrompt?.();
-    // Host preparation can wait for approvals. Check again after that wait;
-    // interactive capability announcements never authorize an account switch.
     if (
       nativeConnectionDigest &&
       nativeConnectionDigest !== (await connectionDigest())
@@ -618,7 +602,6 @@ export async function runOpenCodeTurn(
     );
     if (response.stopReason === 'end_turn') admitPrompt();
     const usage = openCodePromptUsage(response.usage);
-    // Injected model metadata has no native prices. App billing is host-owned.
     if (inference && usage) delete usage.estimated_cost_usd;
     if (usage || context)
       await host.emit({

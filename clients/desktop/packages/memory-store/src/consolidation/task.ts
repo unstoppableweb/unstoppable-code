@@ -124,11 +124,6 @@ import {
 import { readConsolidationState, type ConsolidationTaskResult } from './state';
 import { deleteStaleUsageRows } from './usage-cleanup';
 
-/**
- * Thrown by a host model callback when Electron reports the helper provider is
- * signed out with no billing source (CAN-7062). Rethrown on a failed run so the
- * caller records `skipped` without consuming any input.
- */
 export class HelperNoBillingSourceSignalError extends Error {
   constructor(message: string) {
     super(message);
@@ -136,11 +131,6 @@ export class HelperNoBillingSourceSignalError extends Error {
   }
 }
 
-/**
- * Thrown by a host model callback when Electron re-checks preferences/model
- * policy inside the background helper queue and refuses execution (for example,
- * local memory was disabled while the task waited in queue).
- */
 export class HelperRefusedSignalError extends Error {
   readonly result: 'skipped' | 'failed';
 
@@ -158,23 +148,8 @@ export interface RunDeviceLocalConsolidationOptions {
   ) => Promise<MemoryConsolidationModelResponse>;
   readonly shouldContinue?: () => boolean | Promise<boolean>;
   readonly snapshotBeforeWrite?: boolean;
-  /**
-   * Whether topic usage is fully visible to this process when validating prune
-   * candidates. Set `false` when another process (for example, Electron chat
-   * recall's `recordUsageSoon` batch) may hold unflushed topic usage so
-   * pruning is conservatively vetoed. Defaults to `true`.
-   */
   readonly allowTopicPruning?: boolean;
-  /**
-   * The selected model's context window in tokens, from the model registry
-   * (CAN-10328). Input is selected to fit it; absent, a conservative default
-   * window is assumed.
-   */
   readonly contextWindowTokens?: number;
-  /**
-   * The window the model reports, when `contextWindowTokens` is a smaller
-   * budget set after a failed request. Refusals name both.
-   */
   readonly reportedContextWindowTokens?: number;
   readonly now?: Date;
   readonly warn?: (message: string, code: string) => void;
@@ -363,12 +338,7 @@ async function selectFilesWithinBudget(options: {
   usage: Map<string, MemoryUsageEntry>;
   candidates: ConsolidationInputCandidate[];
   budgetBytes: number;
-  /** Estimated prompt tokens this section may use (CAN-10328). */
   budgetTokens: number;
-  /**
-   * The first file selected may use this much instead, so a leading import
-   * larger than its share still drains once it has the room to itself.
-   */
   firstFileBudgetTokens?: number;
   tokenCost: (file: ConsolidationInputFile) => number;
   maxFiles: number;
@@ -612,11 +582,6 @@ function sha256Hex(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex');
 }
 
-/**
- * A synced run may consume only the notes the cloud holds as pending: a note
- * still queued for sync, kept on this device, or an import never sent stays
- * for a later run.
- */
 function consumablePending(
   pending: PendingSources,
   consumable: ReadonlyMap<string, LocalMemorySyncedNote> | undefined,
@@ -633,11 +598,6 @@ function consumablePending(
   };
 }
 
-/**
- * Whether a file holds the note the cloud holds pending under its key: an
- * inbox note by the ID in its content, an import by the hash of its body. A
- * file replaced after the listing was read is left for a later run.
- */
 function holdsConsumableNote(
   consumable: ReadonlyMap<string, LocalMemorySyncedNote>,
 ): (file: ConsolidationInputFile) => boolean {
@@ -650,10 +610,6 @@ function holdsConsumableNote(
   };
 }
 
-/**
- * The prompt budget for a model with `contextWindowTokens` (CAN-10328),
- * counting the consolidation instructions, schema and output reserves.
- */
 export function consolidationInputTokenBudget(
   contextWindowTokens: number | undefined,
   reportedContextWindowTokens?: number,
@@ -668,11 +624,6 @@ export function consolidationInputTokenBudget(
   });
 }
 
-// Pending notes take up to half of the room the instructions and index
-// leave, imports up to half of what remains, and topics the rest. The oldest
-// note or import may use all of the room, so one larger than its share still
-// drains instead of waiting forever. That pass may leave no room for topics:
-// the model then can't rewrite them, so it files the facts in new topics.
 const PENDING_SECTION_SHARE = 0.5;
 
 export async function collectConsolidationInput(
@@ -1179,12 +1130,6 @@ async function writableEditRevision(
   }
 }
 
-/**
- * Runs one device-local consolidation pass over `options.scopeDir` using
- * `@canopy/memory-consolidation/run`, delegating model generation to the
- * injected `options.model` port and applying results under the cross-process
- * scope write lock with a pre-write snapshot and compensating rollback.
- */
 export async function runDeviceLocalConsolidation(
   options: RunDeviceLocalConsolidationOptions,
 ): Promise<ConsolidationTaskResult> {
@@ -1328,11 +1273,8 @@ function carriedFiles(result: ConsolidationTaskResult): number {
   );
 }
 
-// At most this many halvings below the window the model reports.
 const MAX_WINDOW_HALVINGS = 2;
 
-// The smaller window a scope's next request uses after a model call failed.
-// Keyed by scope and the window the model reports; held in this process.
 const reducedWindows = new Map<
   string,
   { window: number; halvings: number; floor?: true }
@@ -1342,10 +1284,6 @@ function windowKey(scopeDir: string, reportedWindow: number): string {
   return `${scopeDir}\0${reportedWindow}`;
 }
 
-/**
- * The window the scope's next consolidation request is budgeted to: the
- * reported one, or a smaller one after a failed model call (CAN-10328).
- */
 export function consolidationWindowFor(
   scopeDir: string,
   contextWindowTokens: number | undefined,
@@ -1360,16 +1298,6 @@ export function consolidationWindowFor(
   };
 }
 
-/**
- * Records how a consolidation pass ended for the scope's next budget. The
- * token estimate has no tokenizer, and a failed model call's reason doesn't
- * reach the run: the daemon only learns that the helper failed. So a sent
- * request that failed halves the next budget, up to twice in all, and then
- * the budget holds. A budget the input proved too small steps back and is
- * kept as a floor, which a later failure doesn't halve, even at the full
- * window. A run that consumes everything waiting, or finds nothing to do,
- * restores the reported window. Returns whether the budget changed.
- */
 export function recordConsolidationWindow(
   scopeDir: string,
   contextWindowTokens: number | undefined,
@@ -1388,8 +1316,6 @@ export function recordConsolidationWindow(
     return reducedWindows.delete(key);
   }
   if (result.status !== 'failed') return false;
-  // Refused before sending under a reduced budget: that budget is too small
-  // for this input, so step back one halving. Nothing was sent.
   if (result.budgetRefused === true) {
     if (reduced === undefined || reduced.halvings === 0) return false;
     reducedWindows.set(key, {
@@ -1399,8 +1325,6 @@ export function recordConsolidationWindow(
     });
     return true;
   }
-  // A budget stepped back from a refusal is the smallest that fits; a later
-  // failure there doesn't shrink it below the input again.
   if (result.requestFailed !== true || reduced?.floor === true) return false;
   const halvings = reduced?.halvings ?? 0;
   if (halvings >= MAX_WINDOW_HALVINGS) return false;
@@ -1411,24 +1335,6 @@ export function recordConsolidationWindow(
   return true;
 }
 
-/**
- * Consolidates in bounded passes (CAN-10328). Each pass is one model call
- * that fits the model's context window and commits before the next starts.
- * Passes continue while notes or imports the budget left out remain and each
- * pass leaves fewer, up to `maxPasses`; the rest wait for the next run. The
- * first pass takes the snapshot.
- *
- * Each pass is budgeted to {@link consolidationWindowFor}, and its outcome is
- * recorded with {@link recordConsolidationWindow}, so a request that failed
- * is followed by a smaller one.
- *
- * Once a pass has committed, the run reports that pass. A later pass that
- * fails or throws without writing ends the run with a warning: what it
- * couldn't consume stays pending, and the next run starts with it, so a
- * failure that persists is reported then. A later partial pass did write, so
- * the run reports it. The result's metrics and input hash describe the last
- * pass the run reports.
- */
 export async function runDeviceLocalConsolidationPasses(
   options: RunDeviceLocalConsolidationOptions & { readonly maxPasses?: number },
 ): Promise<ConsolidationTaskResult & { readonly passes: number }> {
@@ -1462,7 +1368,6 @@ export async function runDeviceLocalConsolidationPasses(
           ...(committed ? { snapshotBeforeWrite: false } : {}),
         });
       } catch (error) {
-        // Only a later pass's error is contained; the first one is the run's.
         if (!committed || error instanceof LocalMemoryWriteAdmissionError)
           throw error;
         next = {
@@ -1470,8 +1375,6 @@ export async function runDeviceLocalConsolidationPasses(
           reason: error instanceof Error ? error.message : String(error),
         };
       }
-      // A refusal under a reduced budget sent nothing: step the budget back
-      // and try this pass again, without spending a model call.
       const steppedBack =
         next.status === 'failed' &&
         next.budgetRefused === true &&
@@ -1489,7 +1392,6 @@ export async function runDeviceLocalConsolidationPasses(
 
   let result = await runPass();
   committed = result.status === 'success';
-  // Whether the loop stopped because what's left doesn't fit the budget.
   let budgetLimited = false;
   let stoppedEarly = false;
   while (passes < maxPasses && result.status === 'success') {
@@ -1517,7 +1419,6 @@ export async function runDeviceLocalConsolidationPasses(
         );
       break;
     }
-    // A notice from an earlier pass, such as a cut index, stays the run's.
     result =
       result.notice !== undefined && next.notice === undefined
         ? { ...next, notice: result.notice }
@@ -1541,13 +1442,6 @@ export async function runDeviceLocalConsolidationPasses(
   return { ...result, passes };
 }
 
-/**
- * The document changes a complete commit of `output` over `prior` makes: a
- * put for every new or changed document and a delete for every topic the
- * output dropped or pruned (design §12.1 step 5). Documents are compared and
- * sent as the cloud holds them, with LF line endings: what a run keeps from
- * the replica may have been saved with CRLF.
- */
 function consolidationChanges(
   prior: LocalMemoryState,
   output: ConsolidationOutput,
@@ -1575,8 +1469,6 @@ function consolidationChanges(
   for (const topic of target.topicFiles) {
     const identity = topicIdentity(topic.filename);
     targetIdentities.add(identity);
-    // A topic keeps its identity across a change of case; the cloud
-    // replaces the version of that identity, so one put is the change.
     const before = priorTopics.get(identity);
     const content = normalizeMemoryDocumentContent(topic.content);
     if (
@@ -1595,7 +1487,6 @@ function consolidationChanges(
   return changes;
 }
 
-/** Whether the cloud would refuse a change as holding a secret (design §10.5). */
 function holdsSecret(change: MemoryDocumentChange): boolean {
   return (
     change.op === 'put' &&
@@ -1603,17 +1494,11 @@ function holdsSecret(change: MemoryDocumentChange): boolean {
   );
 }
 
-/** A note a synced run read, as it read it: by file key, its ID and content hash. */
 type PinnedInputs = ReadonlyMap<
   string,
   { noteId: string; contentHash: string }
 >;
 
-/**
- * The identity of every note and import in a synced run's input, taken
- * before generation from what the prompt holds, so the commit consumes
- * exactly those notes whatever their files hold by then.
- */
 function pinInputs(
   input: ConsolidationInput,
   consumable: ReadonlyMap<string, LocalMemorySyncedNote>,
@@ -1643,10 +1528,6 @@ function consumedNoteIds(
   );
 }
 
-/**
- * Whether a pinned input is still the note it was, pending in the cloud as
- * far as this replica knows, with the bytes the run read.
- */
 async function pinnedInputCurrent(
   scopeDir: string,
   fileKey: string,
@@ -1665,11 +1546,6 @@ async function pinnedInputCurrent(
   );
 }
 
-/**
- * Prune candidates the cloud's usage also shows unused (design §15), under
- * the local rule: the cloud must have tracked uses for the whole unused
- * window, and a use on any device keeps a topic.
- */
 function unusedAcrossDevices(
   usage: MemoryUsageAggregate,
   candidates: ConsolidationInputFile[],
@@ -1693,7 +1569,6 @@ function unusedAcrossDevices(
 export interface SyncModel {
   model: string;
   thinkingLevel?: string;
-  /** The model's context window in tokens, when the registry knows it. */
   contextWindowTokens?: number;
   generate: MemoryConsolidationPorts['model'];
   shouldContinue: () => boolean;
@@ -1728,9 +1603,6 @@ export async function consolidateReplica(
         : {}),
   });
   const pinned = pinInputs(input, synced.consumable);
-  // The local path's checks, for a commit the cloud cannot make stale: no
-  // edit through the app, no other change to the index or a topic, and every
-  // note the run read still pending here with the bytes it read.
   const inputsCurrent =
     (consolidation: LocalMemorySyncedConsolidation) => (): Promise<boolean> =>
       withMemoryWriteLock(scopeDir, async () => {
@@ -1757,9 +1629,6 @@ export async function consolidateReplica(
       : [];
     const consumed = consumedNoteIds(plan, pinned);
     if (changes.length === 0 && consumed.length === 0) return true;
-    // The output is redacted, but the index line and sources a run keeps
-    // come from the replica as it is, which may hold a local edit never
-    // committed for its secret: nothing with a secret leaves the device.
     if (changes.some(holdsSecret)) {
       throw new Error(LOCAL_MEMORY_SYNCED_SECRET_MESSAGE);
     }
@@ -1783,7 +1652,6 @@ export async function consolidateReplica(
     return true;
   };
 
-  // A refused or unbilled call says nothing about the request's size.
   let refused = false;
   const result = await runMemoryConsolidation(input, {
     model: async (request) => {
@@ -1814,9 +1682,6 @@ export async function consolidateReplica(
     warn: (_message, code) => process.emitWarning(code),
     now: () => new Date(),
   });
-  // A refusal under a reduced budget steps it back for the next synced run;
-  // unlike device-local passes, this run doesn't retry, since the cloud
-  // holds the notes and a later run consumes them.
   if (!refused)
     recordConsolidationWindow(scopeDir, model.contextWindowTokens, result);
   return result;

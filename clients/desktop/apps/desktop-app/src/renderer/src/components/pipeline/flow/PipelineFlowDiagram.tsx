@@ -6,8 +6,6 @@ export type {
   PipelineFlowSource,
 } from './PipelineFlowDiagramView';
 
-// React Flow (`@xyflow/react`) loads with the first pipeline diagram, not at
-// startup. The diagram fills its container, which stays empty meanwhile.
 const LazyPipelineFlowDiagram = lazy(() =>
   import('./PipelineFlowDiagramView').then((module) => ({
     default: module.PipelineFlowDiagram,

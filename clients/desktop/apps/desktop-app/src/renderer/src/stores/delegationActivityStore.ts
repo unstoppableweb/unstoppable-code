@@ -1,35 +1,14 @@
-/**
- * Renderer mirror of main's per-chat managed delegation activity.
- *
- * A root chat "has live delegates" while any delegation in its tree is
- * queued, starting or running (`live + queued > 0`), even after the parent
- * turn ended. Tabs, closing, auto-archive and the sidebar read this store to
- * keep such a chat open and shown as working.
- *
- * Deliberately separate from `tab.status`: session restore closes streaming
- * tabs that main does not report as active, and `verifyStreamingTabs`
- * downgrades them to idle, either of which would drop the close guard while a
- * delegate is still running.
- *
- * Hydrated from `window.api.managedDelegation.listActivity()` and kept current
- * by `onActivityChanged`; main emits every aggregate change, including the
- * change to 0/0, which removes the chat's entry here.
- */
 import { create } from 'zustand';
 import type { ChatDelegationActivity } from '@canopy/desktop-shared/types';
 
-/** One chat's live delegation counts. Only chats with work are stored. */
 export interface ChatDelegationActivityEntry {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
-  /** Slot holders: starting or running. */
   readonly live: number;
-  /** Waiting for a slot. */
   readonly queued: number;
 }
 
-/** A chat identity whose delegates just finished (its count reached 0/0). */
 export interface ChatDelegationTarget {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -37,19 +16,13 @@ export interface ChatDelegationTarget {
 }
 
 export interface DelegationActivityState {
-  /** Keyed by {@link chatDelegationKey}; entries always have work. */
   byChat: Readonly<Record<string, ChatDelegationActivityEntry>>;
-  /** Whether the first `listActivity()` snapshot has been applied. */
   hydrated: boolean;
-  /** Replace every entry with main's snapshot. */
   hydrate: (activities: readonly ChatDelegationActivity[]) => void;
-  /** Apply one chat's absolute aggregate (0/0 removes the entry). */
   applyActivity: (activity: ChatDelegationActivity) => void;
-  /** Forget every entry (tests and teardown). */
   reset: () => void;
 }
 
-/** The store key for one chat: `${projectId}/${worktreeId}/${chatId}`. */
 export function chatDelegationKey(
   projectId: string,
   worktreeId: string,
@@ -82,17 +55,11 @@ function notifySettled(targets: readonly ChatDelegationTarget[]): void {
     settledListeners.forEach((listener: SettledListener): void => {
       try {
         listener(target);
-      } catch {
-        // One listener's failure must not starve the others.
-      }
+      } catch {}
     });
   }
 }
 
-/**
- * Subscribe to chats whose delegates just finished: their aggregate went from
- * `live + queued > 0` to zero (an event or a fresh snapshot without them).
- */
 export function subscribeChatDelegatesSettled(
   listener: SettledListener,
 ): () => void {
@@ -165,7 +132,6 @@ export const useDelegationActivityStore = create<DelegationActivityState>(
   }),
 );
 
-/** Whether this chat has any queued, starting or running delegation. */
 export function selectChatHasLiveDelegates(
   state: DelegationActivityState,
   projectId: string,
@@ -176,7 +142,6 @@ export function selectChatHasLiveDelegates(
   return entry !== undefined && hasWork(entry);
 }
 
-/** Whether any chat in this worktree (or Cowork Work Entry) has live delegates. */
 export function selectWorktreeHasLiveDelegates(
   state: DelegationActivityState,
   projectId: string,
@@ -194,7 +159,6 @@ export function selectWorktreeHasLiveDelegates(
   return false;
 }
 
-/** Queued and live delegations per worktree (or Work Entry) of a project. */
 export function selectDelegationCountsByWorktree(
   state: DelegationActivityState,
   projectId: string,
@@ -208,7 +172,6 @@ export function selectDelegationCountsByWorktree(
   return counts;
 }
 
-/** Non-reactive read of {@link selectChatHasLiveDelegates}. */
 export function chatHasLiveDelegates(
   projectId: string,
   worktreeId: string,
@@ -224,12 +187,6 @@ export function chatHasLiveDelegates(
 
 let disposeInitialization: (() => void) | null = null;
 
-/**
- * Hydrate the store from main and keep it current. Idempotent; returns a
- * disposer. Events that arrive while the snapshot is loading are replayed on
- * top of it (each event is an absolute per-chat aggregate, so replay is
- * safe). A renderer without the bridge (tests, older preload) is a no-op.
- */
 export function initializeDelegationActivityStore(): () => void {
   if (disposeInitialization !== null) {
     return disposeInitialization;
@@ -272,8 +229,6 @@ export function initializeDelegationActivityStore(): () => void {
     .listActivity()
     .then(applySnapshot)
     .catch((): void => {
-      // Degrade to live events only: nothing is known to be running, and
-      // each later change arrives as an absolute aggregate.
       applySnapshot([]);
     });
 

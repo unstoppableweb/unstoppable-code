@@ -31,21 +31,15 @@ export interface ChatTurnOwnershipSnapshot extends Omit<
   'callerToken'
 > {
   readonly scope: ChatTurnStateScope;
-  /** Changes when the state service is replaced; generations are local to it. */
   readonly serviceEpoch: symbol;
-  /** Monotonic within this aggregate/scope, including after reset and rebind. */
   readonly operationEpoch: number;
-  /** Disk background is not proof that a runtime survived a cold restart. */
   readonly backgroundFreshness: 'unknown' | 'reconciling' | 'fresh';
-  /** A known live background owner is retained across reconciliation. */
   readonly backgroundWorkRetained?: boolean;
-  /** Latest active-runtime background observation, distinct from persistence. */
   readonly runtimeBackground?: ChatTurnBackground;
   readonly hostQueuedInputCount: number;
   readonly removalAwaitingSettle: boolean;
 }
 
-/** Existing ChatStateService read/notification methods, without its host surface. */
 export interface ChatTurnStateSource {
   getTurnState(scope: ChatTurnStateScope): PersistedChatTurnState | undefined;
   onTurnStateChange(
@@ -62,7 +56,6 @@ export interface TurnOwnerRegistration {
   readonly turnId?: string;
 }
 
-/** Queue/Stop/reconciliation hooks layered onto the state projection. */
 export interface ChatTurnOwnershipHost {
   registerDispatchOwner(
     scope: ChatTurnStateScope,
@@ -88,14 +81,12 @@ export interface ChatTurnOwnershipHost {
     token: symbol,
     operationEpoch: number,
   ): boolean;
-  /** Atomic authorization continuation hand-off; `replacement` is the fresh D. */
   replaceOwner(
     scope: ChatTurnStateScope,
     token: symbol,
     operationEpoch: number,
     replacement: TurnOwnershipRecord,
   ): boolean;
-  /** Convenience form that also fences a caller-captured service epoch. */
   replaceDispatchOwner(
     scope: ChatTurnStateScope,
     previous: { readonly token: symbol; readonly operationEpoch: number },
@@ -110,18 +101,15 @@ export interface ChatTurnOwnershipHost {
     scope: ChatTurnStateScope,
     background: ChatTurnBackground,
   ): void;
-  /** Release this scope only after its owned reset/removal has durably settled. */
   resetScope(scope: ChatTurnStateScope): void;
 }
 
 export interface ChatTurnOwnershipSource extends ChatTurnOwnershipHost {
   getSnapshot(scope: ChatTurnStateScope): ChatTurnOwnershipSnapshot;
-  /** Loads through the service outside repository mutation callbacks. */
   hydrate(scope: ChatTurnStateScope): Promise<void>;
   subscribe(
     listener: (snapshot: ChatTurnOwnershipSnapshot) => void,
   ): () => void;
-  /** Bind an isolated aggregate; subscription is installed before any hydrate. */
   bind(
     source: ChatTurnStateSource,
     loadCommitted: (
@@ -143,7 +131,6 @@ interface ScopeEntry {
   knowledge: ChatTurnOwnershipSnapshot['knowledge'];
   receipt?: TurnCanonicalView;
   committed?: TurnCanonicalView;
-  /** Handoff incarnations of the cached views; see {@link isOlderNotification}. */
   receiptIncarnation?: number;
   committedIncarnation?: number;
   receiptServiceEpoch?: symbol;
@@ -477,12 +464,6 @@ function snapshotOf(
   };
 }
 
-/** Service-bound per-chat ownership, admission, and power projection. */
-/**
- * Whether `incoming` is older than the cached view. Generations restart when
- * eviction recreates a handoff entry, so compare them only within one
- * incarnation; a higher incarnation always supersedes.
- */
 function isOlderNotification(
   incoming: { readonly generation: number; readonly incarnation?: number },
   cached: { readonly generation: number; readonly incarnation?: number },
@@ -505,7 +486,6 @@ export class ChatTurnOwnershipAggregate implements ChatTurnOwnershipSource {
   private binding: ServiceBinding | undefined;
   private disposed = false;
 
-  /** Whether a state service is bound; unbound means no canonical state exists. */
   public isBound(): boolean {
     return this.binding !== undefined && this.isCurrentBinding(this.binding);
   }
@@ -516,7 +496,6 @@ export class ChatTurnOwnershipAggregate implements ChatTurnOwnershipSource {
     return snapshotOf(entry, this.serviceEpoch);
   }
 
-  /** The scopes this process tracks turn state for that hold `chatId`. */
   public scopesForChat(chatId: string): ChatTurnStateScope[] {
     return Array.from(this.scopes.values(), (entry) => entry.scope)
       .filter((scope) => scope.chatId === chatId)
@@ -594,7 +573,7 @@ export class ChatTurnOwnershipAggregate implements ChatTurnOwnershipSource {
       return entry.hydration.promise;
     }
 
-    entry.knowledge = 'loading';
+    if (entry.knowledge !== 'known') entry.knowledge = 'loading';
     if (entry.backgroundFreshness === 'unknown') {
       entry.backgroundFreshness = 'reconciling';
     }
@@ -1068,7 +1047,6 @@ export class ChatTurnOwnershipAggregate implements ChatTurnOwnershipSource {
       this.addLifecycle(entry, value, binding.serviceEpoch);
       this.bindDispatchOwnersForLifecycle(entry, value);
     }
-    // Hydration reads persisted membership, not a surviving execution.
     if (change.cause !== 'hydrate' && change.cause !== 'reset') {
       entry.runtimeBackground = copyBackground(state.background);
       entry.backgroundFreshness = 'fresh';
@@ -1311,7 +1289,6 @@ export class ChatTurnOwnershipAggregate implements ChatTurnOwnershipSource {
     }));
   }
 
-  /** Test isolation: a new harness must not inherit another run's owners. */
   public resetScopesForTests(): void {
     this.scopes.clear();
   }
@@ -1341,14 +1318,10 @@ export class ChatTurnOwnershipAggregate implements ChatTurnOwnershipSource {
     binding.active = false;
     try {
       binding.unsubscribeChange?.();
-    } catch {
-      // Listener cleanup is best effort; the binding identity fences callbacks.
-    }
+    } catch {}
     try {
       binding.unsubscribeCommitted?.();
-    } catch {
-      // Listener cleanup is best effort; the binding identity fences callbacks.
-    }
+    } catch {}
   }
 
   private isCurrentBinding(binding: ServiceBinding): boolean {
@@ -1365,9 +1338,7 @@ export class ChatTurnOwnershipAggregate implements ChatTurnOwnershipSource {
     for (const listener of Array.from(this.listeners)) {
       try {
         listener(snapshot);
-      } catch {
-        // An ownership observer cannot block a provider or host operation.
-      }
+      } catch {}
     }
   }
 
@@ -1396,7 +1367,6 @@ export function bindChatTurnOwnership(
   return getChatTurnOwnership().bind(source, loadCommitted);
 }
 
-/** Admission uses knowledge and canonical ownership; power also owns D/S/T and background. */
 export function shouldHoldChatWake(
   snapshot: ChatTurnOwnershipSnapshot,
 ): boolean {

@@ -48,11 +48,6 @@ function pluginEntry(
   };
 }
 
-/**
- * The activity drawer's footer actions and the small Customize entry
- * metadata: where an entry comes from and where it runs. Hover the watcher
- * actions for the preview, and the surface icons for their tooltips.
- */
 export function DrawerAndEntriesSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

@@ -1,7 +1,6 @@
 import type { PreferencesData } from '@canopy/protocol/preferences';
 import { installedItemKey } from '@canopy/protocol/installed-items';
 
-/** Runtime-disabled intent, including removals whose local cleanup is pending. */
 export function disabledInstalledItemIntentKeys(
   preferences: Pick<
     PreferencesData,

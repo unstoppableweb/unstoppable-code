@@ -1,4 +1,3 @@
-/** Build-owned trust anchor. Adjacent payload receipts never supply expectations. */
 export const NATIVE_CATALOG_PREFIX = 'CANOPY_NATIVE_CATALOG_V1:';
 export const NATIVE_CATALOG_SUFFIX = ':END_NATIVE_CATALOG';
 export const NATIVE_VAULT_FILE = 'core-secret-protection.node';

@@ -43,6 +43,7 @@ import type {
   RemoteControlPairingWindowCloseReason,
   RemoteControlRespondToPairingRequest,
   RemoteControlInventoryDeleteStatus,
+  RemoteControlSetComputerNameResult,
   RemoteControlState,
   RemoteControlUpdateHostRequest,
   RemoteIncomingPairing,
@@ -103,7 +104,12 @@ import type {
 } from './host/controller-bot-identity';
 import type { MainWindowPushSource } from './host/main-window-pushes';
 import type { RemoteUploadStore } from './host/uploads';
-import { TunnelBudget, TunnelDialer } from './host/tunnel-dialer';
+import {
+  TunnelBudget,
+  TunnelDialer,
+  webPreviewControllerKind,
+} from '@canopy/core-runtime/node/loopback-tunnel';
+import { MAIN_TUNNEL_LISTENERS } from '../lib/loopback-listeners';
 import {
   isServableHtmlFile,
   type HtmlFileServers,
@@ -123,6 +129,7 @@ import {
   type RemoteAccessStore,
   type RemoteControlFile,
 } from './remote-access-store';
+import type { AppComputerName } from './computer-name';
 import {
   HelloParamsSchema,
   PairRequestParamsSchema,
@@ -164,14 +171,12 @@ import {
 
 export type { RemoteControlWindows, RemoteRelay };
 
-/** The part of `RemoteAccountProxySignIns` a host connection drives. */
 export interface AccountProxySignInListener {
   open(params: AccountProxySignInOpenParams): Promise<void>;
   end(state: string): void;
   closeAll(): void;
 }
 
-/** The part of `RemoteMcpSignIns` a host connection drives (CAN-7788). */
 export interface McpSignInListener {
   open(params: McpSignInOpenParams): Promise<void>;
   end(state: string): void;
@@ -181,142 +186,63 @@ export interface McpSignInListener {
 export interface RemoteRelayFactoryOptions {
   fetchToken: () => Promise<DeviceRelayTokenResponse>;
   deviceInfo: () => DeviceRelayDeviceInfo;
-  /** What this device serves beyond relaying (`live-share`, CAN-10120). */
   features: () => readonly string[];
   onStatusChange: (status: RelayConnectionStatus, detail?: string) => void;
   onPeersChange: () => void;
   onDiagnostic: (diagnostic: RelayClientDiagnostic) => void;
 }
 
-/** See {@link RemoteControlServiceDeps.onInventorySyncSettingChanged}. */
 export interface RemoteInventorySyncChange {
   cause: 'loaded' | 'set';
   allowIncoming: boolean;
   inventorySyncEnabled: boolean;
-  /** The accounts whose documents still need deleting; empty for none. */
   deletePendingForUserIds: readonly string[];
 }
 
-/**
- * Live share's host side as Remote Control's relay carries it (CAN-10120).
- * Remote Control's "Allow incoming" does not gate it (D4): the relay runs
- * while this computer hosts live shares, advertises `live-share`, and hands
- * the live-share traffic to the attached transport, which shares nothing
- * with paired controllers.
- */
 export interface RemoteLiveShareHosting {
-  /** Whether this computer hosts live shares now. */
   hosting(): boolean;
-  /** Serves live-share viewers over one relay; returns the detach. */
   attach(relay: RemoteRelay, identity: () => DeviceKeyPair): () => void;
 }
 
 export interface RemoteControlServiceDeps {
-  /** Live share hosting over the same relay (CAN-10120); absent in tests. */
   liveShare?: RemoteLiveShareHosting;
   recordPairing?: PairingTelemetryRecorder;
-  /** Host product events (`remote_control:*`); bounded values only. */
   recordTelemetry?: RemoteControlTelemetryRecorder;
-  /** Connection diagnostics kept on this computer; bounded values only. */
   recordDiagnostic?: (diagnostic: RemoteControlDiagnostic) => void;
   store: RemoteAccessStore;
   createRelay: (options: RemoteRelayFactoryOptions) => RemoteRelay;
   fetchToken: (deviceId: string) => Promise<DeviceRelayTokenResponse>;
-  /**
-   * Binds a relay revocation to the account signed in now, or null when
-   * there is none: the returned call has the relay close a device's open
-   * connections and refuse its earlier tokens (CAN-7468). Used for a
-   * forgotten controller; best effort, since the host has already ended
-   * that controller's sessions.
-   */
   prepareRelayRevocation?: () => ((deviceId: string) => Promise<void>) | null;
-  /**
-   * A stable key for the signed-in account, or null when signed out. The
-   * relay and every session belong to the account they started under.
-   */
   signedInAccount: () => string | null;
-  /**
-   * Every key the signed-in account is known by, `signedInAccount` among
-   * them: its server ID and its credential digest. When the account key
-   * changes form but the old key is one of these, it is the same account
-   * and the relay keeps running. Absent, only `signedInAccount` counts.
-   */
   signedInAccountKeys?: () => ReadonlyArray<string>;
-  /**
-   * Keeps the computer awake while it hosts a session, so a host does not
-   * sleep under a controller. The wake-lock preference still applies.
-   */
   wakeLock?: RemoteWakeLock;
   deviceName: () => string;
-  /**
-   * The Orchestrator's custom name for a phone's hello (CAN-10102). `read`
-   * answers from the Bots registry as last read, undefined without a custom
-   * name; `refresh` re-reads it when a phone's session opens, and the
-   * session cues the phone to read it again once that settles (CAN-10020).
-   * Absent, phones show "Orchestrator".
-   */
+  computerName?: Pick<
+    AppComputerName,
+    'state' | 'loaded' | 'save' | 'onChange'
+  >;
   orchestratorName?: {
     readonly read: () => string | undefined;
     readonly refresh: () => Promise<void>;
   };
-  /**
-   * A chat's Bot for a phone's `chat:get-state`, and the Orchestrator's
-   * avatar for its hello (CAN-10020), from the Bots registry as
-   * `orchestratorName.refresh` last loaded it. Absent, phones get no Bot
-   * identity and fall back to their own marks.
-   */
   chatBotIdentity?: ControllerBotIdentityRead;
-  /**
-   * Where the cloud stores a Bot's image avatar, for that identity
-   * (CAN-10020), and the changes that may move it. Absent, phones get no
-   * picture.
-   */
   botImageUrl?: ControllerBotImageUrlRead;
   botImageChanges?: (listener: () => void) => () => void;
-  /**
-   * The Orchestrator's Primary chat ID a person's send may address, null
-   * while the Bots experiment is off, for a phone's `bots:list`. Absent,
-   * phones read null and open a new Orchestrator chat.
-   */
   orchestratorPrimaryChatId?: () => Promise<string | null>;
-  /**
-   * The custom Bots a phone lists (the Bots section's rule and order) and
-   * their Primary chat IDs, for a phone's `bots:list`. Absent, phones list
-   * the Orchestrator alone.
-   */
   customBots?: ControllerCustomBotsRead;
   platform: DevicePlatform;
-  /** Called when whether paired computers may update this one changes. */
   onRemoteUpdatesAllowedChange?: () => void;
-  /**
-   * Web preview: this computer's consent (CAN-7712), saved in its own file,
-   * and the `canopy-remote-web-preview` flag (CAN-7705). Without it web
-   * preview is off: hello never advertises it and no stream is dialed.
-   */
   webPreview?: {
     store: RemoteWebPreviewStore;
     flag: {
       isEnabled(): boolean;
-      /** Told whenever the evaluated flags change; returns the removal. */
       onChange(listener: () => void): () => void;
     };
-    /**
-     * Serves this computer's HTML files to the controllers that open them
-     * (CAN-8743). Without it `preview.html-file` is unknown and remote
-     * windows copy HTML files as before.
-     */
     htmlFiles?: {
       servers: HtmlFileServers;
-      /** The roots a request's file must be inside; null when it names none. */
       authorize(target: RemoteFileTarget): Promise<AuthorizedFileRoots | null>;
     };
   };
-  /**
-   * Previews of paired computers' local web servers, this computer being
-   * the controller (CAN-8742): makes each computer's preview proxy and
-   * partition. The window session offers web preview while the
-   * `webPreview` flag is on; without this it never does.
-   */
   webPreviewController?: {
     startProxy(
       deviceId: string,
@@ -328,110 +254,47 @@ export interface RemoteControlServiceDeps {
       trust: WebPreviewTrust,
     ): Promise<WebPreviewPartition>;
   };
-  /** This computer's version; sessions need the same protocol on both sides. */
   version: RemoteVersion;
-  /**
-   * This computer's release flavor and shown version, for the notice when
-   * one of two paired computers needs an update.
-   */
   release?: LocalRelease;
   createBridge: (
     controllerDeviceId: string,
     surface: RemoteSurface,
     exactWorktreeBaseBranch: boolean,
-    /**
-     * The session's authorization: a send or new chat its bridge replays
-     * commits only while it holds (CAN-7872).
-     */
     isAuthorized: () => boolean,
-    /** Whether the session is a one-window session (CAN-7854). */
     oneWindow: boolean,
-    /** Whether the controller reads `refusedSend` (CAN-8169). */
     readsSendRefusal: boolean,
-    /** The session's queued-message edit hold owner, one per session (CAN-8548). */
     holdOwner: string,
-    /**
-     * Whether the controller is a full-control desktop, not one-window: its
-     * sends keep the system instructions they carry (CAN-9188).
-     */
     fullControl: boolean,
-    /** The controller's kind: a browser's voice calls open quietly. */
     controllerKind: DeviceKind,
     supportsCodexPersistentEffort: boolean,
+    isOwnerDevice: () => boolean,
   ) => Promise<HostBridge>;
-  /**
-   * Releases the queued-message edit holds a closed session took
-   * (CAN-8548). Absent in tests that take no holds.
-   */
+  phoneDecisionsEnabled?: () => boolean;
   releaseRemoteHolds?: (holdOwner: string) => Promise<void>;
-  /**
-   * The App Advisor window a controller shows for this computer, made per
-   * session. Absent in tests that do not exercise App Advisor.
-   */
   createAppAdvisorSurface?: (
     session: RemoteHostSession,
   ) => RemoteAppAdvisorSurface;
   mainWindowPushes: MainWindowPushSource;
   uploads: RemoteUploadStore;
-  /** Serves controllers' reads of files they open in their own apps. */
   readHostFile: HostFileReader;
-  /** The start pages a project stores, for controllers' writes (CAN-7082). */
   storedStartPages?: StoredStartPages;
-  /** Copies of the controlled computers' files opened on this one. */
   openedFiles: RemoteUploadStore;
-  /** Marks a copy the way the OS marks a download; failing refuses the open. */
   markDownloaded: (path: string) => Promise<void>;
-  /** Opens a file on this computer in its default app. */
   openLocalFile: (path: string) => Promise<void>;
-  /**
-   * Opens `url` in a paired computer's preview dock (CAN-8744), for an HTML
-   * file that computer serves (CAN-8743). Without it HTML files are copied.
-   */
   openPreviewTab?: (deviceId: string, url: string) => Promise<void>;
-  /** Bytes per `file.read`; tests shorten it. */
   fileReadChunkBytes?: number;
-  /** Core operations served to paired controllers, whatever their protocol. */
   core?: RemoteCoreAccess;
-  /**
-   * The local RequestSecrets form's settlement, served to paired browser and
-   * mobile controllers (`secret-request.settle`, U7).
-   */
   secretRequests?: RemoteSecretRequestPort;
-  /**
-   * Serves a hosted agent session's `chat:command` with the attribution this
-   * computer derived from the session (CAN-5985). Without it hosted sessions
-   * cannot start chats, send messages or answer questions.
-   */
   dispatchHostedChatCommand?: (
     request: unknown,
     attribution: HostedChatAttribution,
   ) => Promise<unknown>;
-  /**
-   * A Slack session's Orchestrator reads (CAN-7604): which entries' transcripts
-   * it may read, and one message's turn status. Without them a Slack session
-   * reads nothing in the Orchestrator.
-   */
   hostedOrchestratorReads?: {
     readsChat(entryId: string, chatId: string): Promise<boolean>;
-    /**
-     * The project a transcript read of this chat is served from, or null to
-     * refuse it (CAN-9804): a Slack chat routed to a custom Bot lives in that
-     * Bot's home. The host then admits the read with this one call instead
-     * of `readsChat`. Without it every read stays in the Orchestrator's
-     * project.
-     */
     readProject?(entryId: string, chatId: string): Promise<string | null>;
     turnStatus(request: unknown): Promise<unknown>;
-    /** A Slack session's relevance check (CAN-9803). */
     relevance?(request: unknown): Promise<unknown>;
   };
-  /**
-   * Every later messaging channel's Orchestrator reads (CAN-9004), the same
-   * reads held to that channel's own conversations entries. Without it
-   * those channels' sessions read nothing in the Orchestrator. `readProject`
-   * serves a chat the channel recorded in a custom Bot's own entry from that
-   * Bot's home (CAN-10497), as Slack's does.
-   */
   hostedMessagingReads?: (
     channel: Exclude<HostedMessagingFirstPartyClient, 'slack'>,
   ) => {
@@ -439,87 +302,42 @@ export interface RemoteControlServiceDeps {
     readProject?(entryId: string, chatId: string): Promise<string | null>;
     turnStatus(request: unknown): Promise<unknown>;
   };
-  /**
-   * The workflow webhook binding authority's calls, served to a session
-   * whose verified delegation names the `webhook-workflow` client. Without
-   * it those sessions are refused every call.
-   */
   serveWorkflowWebhookCall?: (
     channel: string,
     request: unknown,
   ) => Promise<unknown>;
-  /**
-   * Takes the cloud's Bot trigger events (CAN-10221) for a session whose
-   * verified delegation names the `bot-triggers` client. Without it those
-   * sessions are refused the call.
-   */
   serveBotTriggerDelivery?: (request: unknown) => Promise<unknown>;
-  /** Hands a controller's account proxy sign-in redirect to the proxy here. */
   completeAccountProxySignIn?: (
     controllerDeviceId: string,
     callback: AccountProxySignInCallbackParams,
   ) => Promise<void>;
-  /**
-   * Account proxy sign-ins a controlled computer opens in this computer's
-   * browser, one set per controlled computer.
-   */
   createAccountProxySignIns?: (options: {
     forward: (callback: AccountProxySignInCallbackParams) => Promise<void>;
   }) => AccountProxySignInListener;
-  /**
-   * Hands an MCP sign-in redirect a controller caught to the sign-in that
-   * controller's session started here (CAN-7788).
-   */
   completeMcpSignIn?: (
     from: { controllerDeviceId: string; session: object },
     callback: McpSignInCallbackParams,
   ) => Promise<McpSignInCallbackResult>;
-  /**
-   * MCP sign-ins a controlled computer opens in this computer's browser,
-   * one set per controlled computer (CAN-7788).
-   */
   createMcpSignIns?: (options: {
     forward: (
       callback: McpSignInCallbackParams,
     ) => Promise<McpSignInCallbackResult>;
   }) => McpSignInListener;
   windows: RemoteControlWindows;
-  /**
-   * The hello profile and channel list of the main process's own session
-   * with a paired computer (`holdComputer`), separate from that computer's
-   * window. Absent, no such session opens and every channel is refused:
-   * the window's full tunnel is never offered this way. Main passes it, and
-   * later `setWindowlessSession`, only while the one-window switch is on.
-   */
   windowlessSession?: WindowlessSessionPolicy;
   broadcastState: (state: RemoteControlState) => void;
-  /**
-   * The inventory sync setting loaded or changed (CAN-5986). Main drives the
-   * inventory service from it: `loaded` restores a pending delete, `set`
-   * starts the opt-out or opt-in the user confirmed.
-   */
   onInventorySyncSettingChanged?: (change: RemoteInventorySyncChange) => void;
   broadcastPairingEvent?: (event: RemoteControlPairingEvent) => void;
-  /**
-   * Reads the legacy Portal opt-in from `portal-state.json`, read-only, for the
-   * one-time `allowIncoming` migration.
-   */
   readLegacyPortalOptIn: () => Promise<LegacyPortalOptInRead>;
-  /** The web origin pairing links open; throws when it is not configured. */
   webOrigin: () => string;
-  /** How long a pairing link stays valid; tests shorten it. */
   pairingWindowMs?: number;
-  /** How long a Connect Slack pairing expectation stays armed; tests shorten it. */
   expectedPairingMs?: number;
-  /** Delay before retrying an opt-in migration that could not read Portal. */
   migrationRetryMs?: number;
   log?: (message: string, context?: unknown) => void;
   now?: () => number;
-  /** How long a discovery request keeps the relay up; tests shorten it. */
   discoveryWindowMs?: number;
 }
 
-/** See `RemoteControlService.armExpectedPairing` (CAN-7606). */
 interface ExpectedPairing {
   readonly account: string;
   readonly controllerDeviceId: string;
@@ -527,7 +345,6 @@ interface ExpectedPairing {
   readonly timer: ReturnType<typeof setTimeout>;
 }
 
-/** The wake-lock holders a host takes; the desktop's wake-lock service. */
 export interface RemoteWakeLock {
   acquire(key: string, reason: string): void;
   release(key: string): void;
@@ -536,42 +353,29 @@ export interface RemoteWakeLock {
 const DISCOVERY_WINDOW_MS = 5 * 60_000;
 const PAIRING_DECISION_TIMEOUT_MS = 3 * 60_000;
 const PAIRING_WINDOW_MS = 10 * 60_000;
-/** How long a Connect Slack pairing expectation stays armed (CAN-7606). */
 const EXPECTED_PAIRING_MS = 2 * 60_000;
-/** How often a wait for relay presence re-checks it. */
 const ACCEPTING_POLL_MS = 200;
 const PAIRING_SECRET_BYTES = 32;
 const MIGRATION_RETRY_MS = 60_000;
-/** One holder for every hosted session: held while any is live. */
 const HOST_WAKE_LOCK_ID = 'host';
 
-/** What `stopRelay` was asked to stop for; the rest it fills in. */
 type RelayStop = Pick<
   RemoteRelayStoppedDiagnostic,
   'cause' | 'accountFormChanged'
 >;
 
-/** `account` or `key`: how `signedInAccount` identified the account. */
 function accountKeyForm(account: string): string {
   return account.slice(0, Math.max(0, account.indexOf(':')));
 }
 
-/**
- * How long a paired host stays shown online while this computer's session
- * with it is suspended, so a relay rotation or a brief drop on either side
- * passes without the host flickering offline. Presence still follows the
- * relay once the grace ends, or at once when the session closes.
- */
 const HOST_PRESENCE_GRACE_MS = 10_000;
 
 interface PairingWindow {
-  /** Single-use link secret; held only in this process's memory. */
   secret: Buffer;
   expiresAt: number;
   timer: ReturnType<typeof setTimeout>;
 }
 
-/** What a pairing that may still be saved was admitted under. */
 interface PairingAdmission {
   incomingEpoch: number;
   removalMark: number;
@@ -608,38 +412,17 @@ interface OutgoingPairingEntry {
   view: RemoteOutgoingPairing;
   rpc: RpcPeer | null;
   cancelled: boolean;
-  /**
-   * Set once the other computer approves. Approval is the decision to pair,
-   * so from then on the pairing finishes even if cancelled; forgetting the
-   * computer is the way to undo it.
-   */
   committed: boolean;
 }
 
-/** How many accounts' key forms `inventoryAccountKeyForms` keeps. */
 const INVENTORY_ACCOUNT_KEY_FORMS_LIMIT = 10;
 
-/**
- * Credential digests kept per account, newest first. The server ID names
- * the account for good, so it is always kept; a digest names one
- * credential, and matters only for a sign-in that has not resolved its
- * server ID yet. Three covers a few re-sign-ins or key rotations, so a delete
- * queued under a recent credential still matches, while repeated sign-ins
- * can't grow the list, or an opt-out's marker, without bound.
- */
 const INVENTORY_ACCOUNT_DIGESTS_LIMIT = 3;
 
-/** A credential digest, as `signedInAccountKeys` spells it. */
 function isCredentialDigest(key: string): boolean {
   return key.startsWith('key:');
 }
 
-/**
- * One account's forms, newest first: every server ID (one, in practice), its
- * newest digests, and any digest `pinned` (the pending-delete marker) still
- * lists, which stays until that delete or an opt-in drops it, so the marker
- * is always cleared under the forms it was saved with.
- */
 function capAccountForms(
   keys: readonly string[],
   pinned: ReadonlySet<string>,
@@ -653,7 +436,6 @@ function capAccountForms(
   );
 }
 
-/** Every remembered form of the account `signedIn` names, uncapped. */
 function accountKeyForms(
   forms: ReadonlyArray<readonly string[]>,
   signedIn: readonly string[],
@@ -663,10 +445,6 @@ function accountKeyForms(
   return [...new Set([...signedIn, ...forms.filter(same).flat()])];
 }
 
-/**
- * The key forms of each account seen signed in, newest first, reading the
- * single key an earlier build wrote as one account.
- */
 function inventoryKeyForms(
   file: RemoteControlFile,
 ): ReadonlyArray<readonly string[]> {
@@ -678,13 +456,6 @@ function inventoryKeyForms(
     : [[file.inventoryLastSignedInAccount]];
 }
 
-/**
- * The key forms once `signedIn` (the signed-in account's keys, empty when
- * signed out) is seen: every remembered account sharing a key with it is
- * the same account, so their forms merge into one entry, first; the others
- * follow, up to the limit. `pending`, the pending-delete marker, pins what
- * it lists: neither cap drops a digest it lists or an account it names.
- */
 function nextKeyForms(
   forms: ReadonlyArray<readonly string[]>,
   signedIn: readonly string[],
@@ -716,51 +487,43 @@ function sameKeyForms(
   );
 }
 
+const DELIVERY_ONLY_CLIENTS: ReadonlySet<string> = new Set([
+  'bot-triggers',
+  'webhook-workflow',
+]);
+
 export class RemoteControlService {
   private relay: RemoteRelay | null = null;
   private sessions: RemoteSessionManager | null = null;
   private relayAccount: string | null = null;
-  /** Detaches the live-share host transport from the running relay. */
   private liveShareDetach: (() => void) | null = null;
-  /** Every key `relayAccount`'s account was known by when last checked. */
   private relayAccountKeys: ReadonlySet<string> = new Set();
   private hostWakeLockHeld = false;
-  /** When the current relay connection was started. */
   private relayStartedAt = 0;
   private relayStatus: RelayConnectionStatus = 'stopped';
   private relayDetail: string | null = null;
   private discoveryUntil = 0;
   private discoveryTimer: ReturnType<typeof setTimeout> | null = null;
-  /**
-   * Each suspended session with a host, true while its presence grace runs
-   * and false once its timer has ended it, until the session is active again.
-   */
   private readonly presenceGrace = new WeakMap<SecureSession, boolean>();
-  /** Each running grace's timer, which ends it and broadcasts. */
   private readonly presenceGraceTimers = new Map<
     SecureSession,
     ReturnType<typeof setTimeout>
   >();
   private reconcileChain: Promise<void> = Promise.resolve();
   private readonly hostSessions = new Set<RemoteHostSession>();
+  private readonly controllingSessions = new Set<RemoteHostSession>();
+  private lastControllingSessionEndedAt: number | null = null;
   private readonly appAdvisorSurfaces = new Map<
     RemoteHostSession,
     RemoteAppAdvisorSurface
   >();
   private readonly connections = new Map<string, RemoteHostConnection>();
-  /** Sessions held without a window; see `holdComputer`. */
   private readonly windowless: PairedComputerConnections;
-  /** Paired computers being unpaired; no windowless hold until it settles. */
   private readonly unpairingHosts = new Set<string>();
   private readonly incoming = new Map<string, IncomingPairingEntry>();
   private outgoing: OutgoingPairingEntry | null = null;
-  /**
-   * Revocations whose save is still queued. Refused at once, so a device
-   * cannot slip back in before the settings cache catches up.
-   */
   private readonly revokingControllers = new Set<string>();
   private disallowingIncoming = 0;
-  /** Remote-update opt-outs still saving; a cache refresh cannot undo them. */
   private disallowingRemoteUpdates = 0;
   private settingsCache: {
     allowIncoming: boolean;
@@ -768,69 +531,42 @@ export class RemoteControlService {
   } = { allowIncoming: false, allowRemoteUpdates: false };
   private lastRemoteUpdatesAllowed = false;
   private lastWebPreviewAllowed = false;
-  /**
-   * Each desktop session's current tunnel dialer. Revoking web preview
-   * closes it; a session that never carried preview gets a fresh one, so it
-   * serves again once preview is allowed again.
-   */
   private readonly webPreviewDialers = new Map<
     RemoteHostSession,
     { dialer: TunnelDialer; create: () => TunnelDialer }
   >();
   private readonly stopWatchingWebPreviewFlag: (() => void) | null;
-  /** This computer's previews of paired computers' servers (CAN-8742). */
   private readonly webPreviews: RemoteWebPreviews | null;
-  /**
-   * Each paired computer's web preview limits, shared by its sessions and
-   * kept across reconnects, by attributed device.
-   */
   private readonly webPreviewBudgets = new Map<string, TunnelBudget>();
-  /**
-   * Paired computers whose pairing is being narrowed, with the number of
-   * narrowings in flight: their preview opens are refused until each save
-   * settles, whatever the cached pairing still says.
-   */
   private readonly webPreviewPaused = new Map<string, number>();
-  /** Whether the first settings read reported the inventory sync setting. */
   private inventorySyncSettingLoaded = false;
   private inventoryDeleteStatus: RemoteControlInventoryDeleteStatus = 'idle';
-  /** `inventoryAccountKeyForms` as last read or written. */
   private inventoryAccountKeyFormsCache: ReadonlyArray<readonly string[]> = [];
-  /** Paired controllers' names, for the update notice and status. */
   private controllerNames = new Map<string, string>();
   private pairingWindow: PairingWindow | null = null;
-  /** Serializes proof verification, consumption and pinning. */
   private proofChain: Promise<unknown> = Promise.resolve();
-  /** Bumped by every disable; pairings admitted before it cannot save. */
   private incomingEpoch = 0;
-  /** Bumped by every explicit opt-in change; the migration yields to it. */
   private allowIncomingGeneration = 0;
-  /** Removal marks per controller, so a removal beats a racing pairing. */
   private removalCounter = 0;
   private readonly removalMarks = new Map<string, number>();
+  private readonly agentRoots = new Map<string, string>();
   private readonly sessionExpiries = new Map<
     RemoteHostSession,
     { expiresAt: number; timer: ReturnType<typeof setTimeout> }
   >();
   private migrationRun: Promise<void> | null = null;
-  /** Why each live session is being ended, for its `session_end` event. */
   private readonly sessionEndReasons = new Map<
     RemoteHostSession,
     RemoteControlSessionEndReason
   >();
-  /** The last pairing window was spent by a proof (not expired or closed). */
   private pairingWindowConsumed = false;
-  /**
-   * The one hosted pairing this computer's own Connect Slack click expects
-   * (CAN-7606): memory only, bound to the signed-in account and the
-   * account's hosted root relay device, single use, two minutes.
-   */
   private expectedPairing: ExpectedPairing | null = null;
   private migrationTimer: ReturnType<typeof setTimeout> | null = null;
   private identityCache: { deviceId: string; publicKey: string } | null = null;
   private broadcastScheduled = false;
+  private relayName: string | null = null;
+  private readonly stopFollowingName: (() => void) | null;
   private disposed = false;
-  /** The relay is stopping; its windowless sessions are closing. */
   private stoppingRelay = false;
 
   constructor(private readonly deps: RemoteControlServiceDeps) {
@@ -870,6 +606,11 @@ export class RemoteControlService {
               : {}),
           })
         : null;
+    this.stopFollowingName =
+      deps.computerName?.onChange(() => {
+        this.announceName();
+        this.scheduleBroadcast();
+      }) ?? null;
     this.stopWatchingWebPreviewFlag =
       webPreviewFlag?.onChange(() => {
         this.noteWebPreviewAllowed();
@@ -880,10 +621,6 @@ export class RemoteControlService {
   private now(): number {
     return this.deps.now?.() ?? Date.now();
   }
-
-  // -------------------------------------------------------------------------
-  // Lifecycle
-  // -------------------------------------------------------------------------
 
   async initialize(): Promise<void> {
     await this.refreshCaches();
@@ -896,10 +633,6 @@ export class RemoteControlService {
     await this.reconcile();
   }
 
-  /**
-   * Re-evaluates whether the relay should run; call on any input change.
-   * Runs one at a time, so overlapping calls never start two relays.
-   */
   reconcile(): Promise<void> {
     const run = this.reconcileChain.then(() => this.reconcileNow());
     this.reconcileChain = run.then(
@@ -930,7 +663,6 @@ export class RemoteControlService {
     if (this.relay && this.relayAccount !== account && account !== null) {
       this.adoptSameAccountKey(account);
     }
-    // Another account signed in: nothing set up under the old one survives.
     if (this.relay && this.relayAccount !== account) {
       this.cancelOutgoing();
       this.stopRelay(
@@ -963,11 +695,6 @@ export class RemoteControlService {
     this.scheduleBroadcast();
   }
 
-  /**
-   * The account key changed form (a credential digest and a server ID) for
-   * the same account: keep the relay, now under the new key. Any other
-   * change is another account, and `reconcileNow` stops the relay.
-   */
   private adoptSameAccountKey(account: string): void {
     const keys = new Set([
       account,
@@ -984,7 +711,6 @@ export class RemoteControlService {
     this.relayAccountKeys = keys;
   }
 
-  /** A finished pairing stays on screen but no longer needs the relay. */
   private pairingInProgress(): boolean {
     const status = this.outgoing?.view.status;
     return status === 'connecting' || status === 'awaiting-approval';
@@ -998,22 +724,13 @@ export class RemoteControlService {
     this.migrationTimer = null;
     this.endPairingWindow('disabled');
     this.stopRelay({ cause: 'dispose' });
+    this.stopFollowingName?.();
     this.stopWatchingWebPreviewFlag?.();
     this.webPreviews?.closeAll();
     this.deps.webPreview?.htmlFiles?.servers.closeAll();
     this.deps.webPreview?.store.dispose();
   }
 
-  // -------------------------------------------------------------------------
-  // One-time opt-in migration
-  // -------------------------------------------------------------------------
-
-  /**
-   * Folds the Portal opt-in into `allowIncoming` once:
-   * `allowIncoming = allowIncoming || Portal active`, saved together with
-   * `migratedOptIn` in one atomic write. When Portal state cannot be read
-   * reliably the settings stay as they are and the migration retries later.
-   */
   migrateOptIn(): Promise<void> {
     this.migrationRun ??= this.runOptInMigration().finally(() => {
       this.migrationRun = null;
@@ -1039,7 +756,6 @@ export class RemoteControlService {
     const remoteControlActive = portal.active;
     await this.deps.store.update((current) => {
       if (current.migratedOptIn === true) return current;
-      // An explicit choice made meanwhile wins over the Portal opt-in.
       const explicit = generation !== this.allowIncomingGeneration;
       return {
         ...current,
@@ -1069,7 +785,6 @@ export class RemoteControlService {
     Awaited<ReturnType<RemoteAccessStore['read']>>
   > {
     const settings = await this.deps.store.read();
-    // Loads the consent once; it is read from its store from then on.
     await this.deps.webPreview?.store.read();
     this.setSettingsCache({
       allowIncoming: settings.allowIncoming,
@@ -1077,8 +792,6 @@ export class RemoteControlService {
     });
     this.inventoryAccountKeyFormsCache = inventoryKeyForms(settings);
     if (!this.inventorySyncSettingLoaded) {
-      // Reuses the read the service makes anyway, so start-up gains no file
-      // read for the inventory gate or a pending delete.
       this.inventorySyncSettingLoaded = true;
       this.deps.onInventorySyncSettingChanged?.({
         cause: 'loaded',
@@ -1097,28 +810,15 @@ export class RemoteControlService {
     return settings;
   }
 
-  /**
-   * This device's relay id when its key is already loaded, else null. Never
-   * loads or creates the key, so callers cannot make startup touch the OS
-   * keychain; the id appears once the relay has started.
-   */
   loadedDeviceId(): string | null {
     return this.identityCache?.deviceId ?? null;
   }
 
-  /**
-   * This device's relay id from its saved key, or null when it has none.
-   * Reads the key after a restart but never creates one (CAN-7468).
-   */
   async savedDeviceId(): Promise<string | null> {
     if (this.identityCache) return this.identityCache.deviceId;
     return (await this.deps.store.savedIdentity())?.deviceId ?? null;
   }
 
-  /**
-   * Loads or creates this device's key. Deferred until remote control is
-   * used, so startup never touches the OS keychain for people who don't.
-   */
   private async ensureIdentity(): Promise<DeviceKeyPair> {
     const identity = await this.deps.store.identity();
     this.identityCache = {
@@ -1143,7 +843,13 @@ export class RemoteControlService {
     }
     if (this.disposed) return;
     const relay = this.deps.createRelay({
-      fetchToken: () => this.deps.fetchToken(identity.deviceId),
+      fetchToken: async () => {
+        const [token] = await Promise.all([
+          this.deps.fetchToken(identity.deviceId),
+          this.deps.computerName?.loaded(),
+        ]);
+        return token;
+      },
       deviceInfo: () => this.deviceInfo(),
       features: () =>
         this.deps.liveShare?.hosting() === true
@@ -1158,12 +864,14 @@ export class RemoteControlService {
         }
         this.relayStatus = status;
         this.relayDetail = detail ?? null;
-        if (status === 'connected') this.retryHostConnections();
+        if (status === 'connected') {
+          this.announceName();
+          this.retryHostConnections();
+        }
         this.scheduleBroadcast();
       },
       onPeersChange: () => {
         this.retryHostConnections();
-        // A held computer that is still connecting may have gone offline.
         this.windowless.noteStatesChanged();
         this.scheduleBroadcast();
       },
@@ -1205,39 +913,24 @@ export class RemoteControlService {
     relay.start();
   }
 
-  /**
-   * The computer woke from sleep: its relay socket may have died silently
-   * meanwhile. Reconnecting now takes every session over it through the
-   * peers going offline, then online, so resumable sessions resume and the
-   * rest end at once, and host windows come back without waiting for a
-   * keepalive to time out.
-   */
   handleSystemResume(): void {
     this.relay?.reconnectNow();
   }
 
-  /**
-   * Starts a host's presence grace when this computer's session with it
-   * suspends, and ends it when the session is active again.
-   */
   private handleSessionStateChange(
     session: SecureSession,
     state: SessionState,
   ): void {
     if (session.role !== 'initiator' || session.purpose !== 'control') return;
     if (state === 'active') {
-      // A later suspension starts a grace of its own.
       clearTimeout(this.presenceGraceTimers.get(session));
       this.presenceGraceTimers.delete(session);
       this.presenceGrace.delete(session);
     } else if (!this.presenceGrace.has(session)) {
       this.presenceGrace.set(session, true);
-      // The timer alone ends the grace: a clock read here could still fall
-      // just inside it when the timer fires, leaving the host shown online.
       const timer = setTimeout(() => {
         this.presenceGraceTimers.delete(session);
         this.presenceGrace.set(session, false);
-        // A held computer still reconnecting now reads offline.
         this.windowless.noteStatesChanged();
         this.scheduleBroadcast();
       }, HOST_PRESENCE_GRACE_MS);
@@ -1247,14 +940,12 @@ export class RemoteControlService {
     this.scheduleBroadcast();
   }
 
-  /** Whether a host that left the relay is still shown online. */
   private inPresenceGrace(hostDeviceId: string): boolean {
     return (this.sessions?.suspendedSessions(hostDeviceId) ?? []).some(
       (session) => this.presenceGrace.get(session) === true,
     );
   }
 
-  /** Reconnects every wanted host connection whose host is online now. */
   private retryHostConnections(): void {
     const online = new Set(
       (this.relay?.peers ?? []).map((peer) => peer.deviceId),
@@ -1266,7 +957,6 @@ export class RemoteControlService {
   }
 
   private stopRelay(stop: RelayStop): void {
-    // Windows that held a paired computer hear remote-control-off, not idle.
     this.stoppingRelay = true;
     try {
       this.stopRelayNow(stop);
@@ -1287,7 +977,6 @@ export class RemoteControlService {
       this.diagnostic({ kind: 'remote_relay_stopped', remoteRelayStopped });
       this.deps.log?.('Remote control relay stopped', remoteRelayStopped);
     }
-    // A window left without its connection could never reconnect; close it.
     for (const [deviceId, connection] of Array.from(this.connections)) {
       connection.release();
       this.deps.windows.close(deviceId);
@@ -1295,14 +984,11 @@ export class RemoteControlService {
     this.connections.clear();
     this.windowless.closeAll();
     this.endPairingWindow('disabled');
-    // Sign-out, an account change, quit: the expectation never outlives the
-    // relay it was armed under.
     this.clearExpectedPairing();
     for (const session of Array.from(this.hostSessions))
       session.close('shutdown');
     this.setHostWakeLock(false);
     for (const entry of Array.from(this.incoming.values())) entry.cancel();
-    // A finished pairing's outcome stays on screen.
     if (this.pairingInProgress()) this.cancelOutgoing();
     this.sessions?.dispose();
     this.sessions = null;
@@ -1319,10 +1005,6 @@ export class RemoteControlService {
     this.scheduleBroadcast();
   }
 
-  /**
-   * Holds the computer awake while it hosts any session: asleep, it would
-   * miss the relay's pings and drop every controller.
-   */
   private setHostWakeLock(held: boolean): void {
     const wakeLock = this.deps.wakeLock;
     if (!wakeLock || held === this.hostWakeLockHeld) return;
@@ -1342,11 +1024,16 @@ export class RemoteControlService {
     }
   }
 
+  private announceName(): void {
+    if (this.deps.deviceName() !== this.relayName) this.relay?.announce();
+  }
+
   private deviceInfo(): DeviceRelayDeviceInfo {
     const identity = this.identityOrThrow();
+    this.relayName = this.deps.deviceName();
     return {
       deviceId: identity.deviceId,
-      name: this.deps.deviceName(),
+      name: this.relayName,
       platform: this.deps.platform,
       appVersion: this.deps.version.appVersion,
       publicKey: identity.publicKey,
@@ -1361,21 +1048,15 @@ export class RemoteControlService {
     return this.identityCache;
   }
 
-  // -------------------------------------------------------------------------
-  // State
-  // -------------------------------------------------------------------------
-
   async getState(
     request: { discover?: boolean } = {},
   ): Promise<RemoteControlState> {
     if (request.discover) {
       const windowMs = this.deps.discoveryWindowMs ?? DISCOVERY_WINDOW_MS;
       this.discoveryUntil = this.now() + windowMs;
-      // Let a relay started only for discovery stop when the window ends.
       if (this.discoveryTimer) clearTimeout(this.discoveryTimer);
       this.discoveryTimer = setTimeout(() => {
         this.discoveryTimer = null;
-        // Timers may fire a moment before the clock reads the deadline.
         this.discoveryUntil = 0;
         void this.reconcile().catch(() => undefined);
       }, windowMs);
@@ -1400,13 +1081,10 @@ export class RemoteControlService {
       settings.pairedHosts.map((host) => host.deviceId),
     );
     return {
-      // Always on since the Labs switch and its flag retired (CAN-5986);
-      // kept for controllers that still read it.
       available: true,
       signedIn: this.deps.signedInAccount() !== null,
       relayStatus: this.relayStatus,
       relayDetail: this.relayDetail,
-      // Null until remote control is first used and the key exists.
       thisDevice: identity
         ? {
             deviceId: identity.deviceId,
@@ -1414,6 +1092,9 @@ export class RemoteControlService {
             platform: this.deps.platform,
           }
         : null,
+      ...(this.deps.computerName && {
+        computerName: this.deps.computerName.state(),
+      }),
       allowIncoming: settings.allowIncoming,
       allowRemoteUpdates: this.remoteUpdatesSetting(settings),
       allowWebPreview: this.deps.webPreview?.store.peek() ?? false,
@@ -1471,7 +1152,6 @@ export class RemoteControlService {
     };
   }
 
-  /** Delegated sessions attributed to a hosted root. */
   private hostedChildren(
     rootDeviceId: string,
   ): RemoteControlState['controllers'][number]['hostedSessions'] {
@@ -1494,20 +1174,15 @@ export class RemoteControlService {
   private diagnostic(diagnostic: RemoteControlDiagnostic): void {
     try {
       this.deps.recordDiagnostic?.(diagnostic);
-    } catch {
-      // Diagnostics never affect Remote Control.
-    }
+    } catch {}
   }
 
   private telemetry(event: RemoteControlTelemetryEvent): void {
     try {
       this.deps.recordTelemetry?.(event);
-    } catch {
-      // Telemetry never affects Remote Control.
-    }
+    } catch {}
   }
 
-  /** Ends a session on purpose, remembering why for its `session_end`. */
   private endHostSession(
     session: RemoteHostSession,
     reason: RemoteSessionEndReason,
@@ -1540,21 +1215,12 @@ export class RemoteControlService {
     });
   }
 
-  // -------------------------------------------------------------------------
-  // Settings
-  // -------------------------------------------------------------------------
-
-  /**
-   * Whether paired computers may install this computer's updates. Off by
-   * default on Linux, where an install needs administrator approval.
-   */
   private remoteUpdatesSetting(settings: {
     allowRemoteUpdates?: boolean | undefined;
   }): boolean {
     return settings.allowRemoteUpdates ?? this.deps.platform !== 'linux';
   }
 
-  /** Paired computers controlling this one may install its updates now. */
   remoteUpdatesAllowed(): boolean {
     return (
       this.disallowingRemoteUpdates === 0 &&
@@ -1577,10 +1243,6 @@ export class RemoteControlService {
     this.deps.onRemoteUpdatesAllowedChange?.();
   }
 
-  /**
-   * Paired desktop controllers may open this computer's local web servers
-   * now: Allow incoming, this computer's consent and the flag are all on.
-   */
   webPreviewAllowed(): boolean {
     const webPreview = this.deps.webPreview;
     return (
@@ -1592,16 +1254,6 @@ export class RemoteControlService {
     );
   }
 
-  /**
-   * Revokes web preview when it stops being allowed. Every stream resets at
-   * once and no new one is dialed, and a session that carried preview ends
-   * without resume (`RemoteHostSession.endWithoutResume`), so nothing it
-   * held for a resume is replayed; its controller reconnects to a hello that
-   * offers no preview. Frames already handed to the relay still drain. When
-   * Allow incoming turned off, `endAllControl` ends every session instead,
-   * so each controller still hears it was revoked, and none of those
-   * sessions resumes either (`RemoteHostSession.end`).
-   */
   private noteWebPreviewAllowed(): void {
     const allowed = this.webPreviewAllowed();
     if (allowed === this.lastWebPreviewAllowed) return;
@@ -1613,8 +1265,6 @@ export class RemoteControlService {
     for (const [hostSession, entry] of Array.from(this.webPreviewDialers)) {
       entry.dialer.close();
       if (endingAllControl) continue;
-      // The session's own record, not the dialer's: a narrowing may have
-      // given it a fresh dialer after it carried preview.
       if (hostSession.carriedPreviewData) {
         this.webPreviewDialers.delete(hostSession);
         hostSession.endWithoutResume();
@@ -1624,12 +1274,6 @@ export class RemoteControlService {
     }
   }
 
-  /**
-   * Serves one HTML file, with its folder, to `controllerDeviceId`'s preview
-   * tabs (CAN-8743). The host session already checked that this controller
-   * negotiated preview and that preview is allowed; the file must name its
-   * project and be inside that project's roots.
-   */
   private async serveHtmlFile(
     controllerDeviceId: string,
     params: PreviewHtmlFileParams,
@@ -1649,7 +1293,6 @@ export class RemoteControlService {
       params.absolutePath,
       roots,
     );
-    // Preview may have been revoked while the file was checked.
     if (
       !this.webPreviewAllowed() ||
       this.webPreviewPaused.has(controllerDeviceId)
@@ -1671,12 +1314,6 @@ export class RemoteControlService {
     return budget;
   }
 
-  /**
-   * Resets every preview stream of one paired computer's sessions now and
-   * refuses its opens until the returned resume is called. A session that
-   * carried preview ends without resume; any other gets a fresh dialer, which still checks authorization and that preview is
-   * allowed on every open once resumed.
-   */
   private pauseWebPreviewFor(deviceId: string): () => void {
     this.deps.webPreview?.htmlFiles?.servers.closeFor(deviceId);
     this.webPreviewPaused.set(
@@ -1687,8 +1324,6 @@ export class RemoteControlService {
       if (hostSession.controllerDeviceId !== deviceId) continue;
       entry.dialer.close();
       if (hostSession.carriedPreviewData) {
-        // It may hold preview bytes for a resume: it ends now, without
-        // resume, whether or not the narrowing saves.
         this.webPreviewDialers.delete(hostSession);
         hostSession.endWithoutResume();
       } else {
@@ -1702,29 +1337,36 @@ export class RemoteControlService {
     };
   }
 
-  /**
-   * This computer's web preview consent (CAN-7712). Turning it off applies
-   * at once, before the save, and holds even if the save fails, until an
-   * opt-in saves; turning it on counts only once saved.
-   */
   async setAllowWebPreview(allow: boolean): Promise<RemoteControlState> {
     const webPreview = this.deps.webPreview;
     if (!webPreview) throw new Error('Web preview is not available.');
     const saving = webPreview.store.set(allow);
-    // An opt-out already reads as off; revoke before the save settles.
     this.noteWebPreviewAllowed();
     try {
       await saving;
     } finally {
       this.noteWebPreviewAllowed();
-      // The Settings switch hears that a failed opt-out holds, though the
-      // call fails.
       this.scheduleBroadcast();
     }
     return this.snapshot();
   }
 
-  /** A paired controller's name, or null for a device this one doesn't know. */
+  controllerPairing(deviceId: string): boolean | undefined {
+    if (this.revokingControllers.has(deviceId)) return false;
+    return this.deps.store.hasPairedController(deviceId);
+  }
+
+  incomingSwitchedOff(): boolean {
+    return !this.incomingAllowed();
+  }
+
+  agentPairing(connectionId: string): boolean | undefined {
+    const rootDeviceId = this.agentRoots.get(connectionId);
+    return rootDeviceId === undefined
+      ? undefined
+      : this.hostedRootStillPaired(rootDeviceId);
+  }
+
   controllerName(deviceId: string): string | null {
     return this.controllerNames.get(deviceId) ?? null;
   }
@@ -1735,8 +1377,6 @@ export class RemoteControlService {
       allowRemoteUpdates: allow,
     }));
     if (!allow) {
-      // Refused at once, without waiting for the save, and a cache refresh
-      // that reads the old value meanwhile cannot turn it back on.
       this.disallowingRemoteUpdates += 1;
       this.setSettingsCache({
         ...this.settingsCache,
@@ -1745,7 +1385,6 @@ export class RemoteControlService {
     }
     try {
       await saving;
-      // An opt-in counts only once saved; a failed one leaves it off.
       this.setSettingsCache({
         ...this.settingsCache,
         allowRemoteUpdates: allow,
@@ -1760,26 +1399,9 @@ export class RemoteControlService {
     return this.snapshot();
   }
 
-  /**
-   * This computer's inventory sync switch (CAN-5986). Turning it off
-   * persists the switch and adds the account whose documents must be
-   * deleted to the pending list, in one write; the inventory service then
-   * deletes them while that account is signed in. Signed out, that is the
-   * last account signed in on this install, so its delete runs at its next
-   * sign-in; with none ever signed in, nothing is added or deleted. Turning
-   * it on drops that same account's pending delete only: another account
-   * confirmed its own, and this account's re-sync does not replace its
-   * documents. Neither direction depends on Allow incoming. A data-sharing
-   * choice, not a grant, so it never reconciles the relay.
-   */
   async setInventorySyncEnabled(enabled: boolean): Promise<RemoteControlState> {
     const keys = this.signedInAccountKeys();
-    // `undefined` drops the key when the file is written.
     const saved = await this.deps.store.update((current) => {
-      // Every form of the account this switch speaks for: the signed-in
-      // one (with any forms remembered for it), or signed out the last one
-      // signed in here. Matching on all of them drops or keeps a marker
-      // whichever form it was saved under.
       const forms = nextKeyForms(
         inventoryKeyForms(current),
         keys,
@@ -1790,8 +1412,6 @@ export class RemoteControlService {
       const accountPending = stored.some((key) => accountKeys.includes(key));
       let next = stored;
       if (enabled) next = stored.filter((key) => !accountKeys.includes(key));
-      // Every form goes in, so the delete matches at a sign-in that knows
-      // only one of them, even after another account was remembered here.
       else if (accountKeys.length > 0 && !accountPending)
         next = [...stored, ...accountKeys];
       return {
@@ -1816,17 +1436,6 @@ export class RemoteControlService {
     return this.snapshot();
   }
 
-  /**
-   * Records the signed-in account's key forms (`signedInKeys`, the same
-   * source `setInventorySyncEnabled` uses) as the last account signed in on
-   * this install, for an inventory opt-out made while signed out. Called
-   * only when they changed, so a reconcile adds no write otherwise; a
-   * failed write is retried by the next reconcile and never holds the relay
-   * back. It also migrates the single `inventoryLastSignedInAccount` an
-   * earlier build wrote: reconcile calls it while that field is present,
-   * even signed out, and every write drops the field, so the migration is
-   * idempotent and runs until the field is gone.
-   */
   private async rememberInventoryAccountKeys(
     signedInKeys: readonly string[],
   ): Promise<void> {
@@ -1853,12 +1462,6 @@ export class RemoteControlService {
     }
   }
 
-  /**
-   * One account's delete succeeded: drop `accountKeys`, every form that
-   * account had when its delete started, from the pending list. Nothing is
-   * read from the current sign-in, which may have changed meanwhile. Other
-   * accounts' pending deletes stay.
-   */
   async clearInventoryDeletePending(
     accountKeys: readonly string[],
   ): Promise<void> {
@@ -1874,31 +1477,18 @@ export class RemoteControlService {
     });
   }
 
-  /** The inventory service reports its delete progress for the settings row. */
   setInventoryDeleteStatus(status: RemoteControlInventoryDeleteStatus): void {
     if (this.inventoryDeleteStatus === status) return;
     this.inventoryDeleteStatus = status;
     this.scheduleBroadcast();
   }
 
-  /**
-   * The keys a pending inventory delete may be saved under for the
-   * signed-in account: its current forms and, when they share a key with
-   * the remembered account, every form remembered for it, so a marker saved
-   * under the server ID still matches a sign-in that knows only the
-   * digest. Empty when signed out: a delete runs only while signed in.
-   */
   inventoryAccountKeys(): string[] {
     const keys = this.signedInAccountKeys();
     if (keys.length === 0) return [];
     return [...accountKeyForms(this.inventoryAccountKeyFormsCache, keys)];
   }
 
-  /**
-   * Every key the signed-in account is known by, the marker's form first,
-   * so a key that changed form between a credential digest and a server ID
-   * still matches its pending delete. Empty when signed out.
-   */
   signedInAccountKeys(): string[] {
     const primary = this.deps.signedInAccount();
     if (primary === null) return [];
@@ -1908,33 +1498,37 @@ export class RemoteControlService {
     return [primary, ...others];
   }
 
-  /**
-   * Whether a paired device controls this computer right now: one or more
-   * host sessions are open. Chat waits count it as an attached client.
-   */
   hasConnectedController(): boolean {
     return this.hostSessions.size > 0;
   }
 
+  lastControlledAt(): number | null {
+    return this.controllingSessions.size > 0
+      ? performance.now()
+      : this.lastControllingSessionEndedAt;
+  }
+
+  async setComputerName(
+    typed: string,
+  ): Promise<RemoteControlSetComputerNameResult> {
+    const { computerName } = this.deps;
+    const problem = computerName
+      ? await computerName.save(typed)
+      : 'unreachable';
+    return { state: await this.snapshot(), problem };
+  }
+
   async setAllowIncoming(allow: boolean): Promise<RemoteControlState> {
     this.allowIncomingGeneration += 1;
-    // An explicit choice also settles the one-time Portal migration.
     const saving = this.deps.store.update((current) => ({
       ...current,
       allowIncoming: allow,
       migratedOptIn: true,
     }));
     if (!allow) {
-      // Revocation takes effect at once, without waiting for the save, and
-      // holds even if saving fails; the error still reaches the caller.
       this.disallowingIncoming += 1;
       this.incomingEpoch += 1;
       this.setSettingsCache({ ...this.settingsCache, allowIncoming: false });
-      // Announce from the cache just updated, before ending sessions, so
-      // controllers see this computer stop accepting control and do not
-      // reconnect into a refusal they would read as a removed pairing. The
-      // relay can still deliver it late or drop it; web controllers also
-      // forget such a refusal once this computer comes back.
       this.relay?.announce();
       this.endPairingWindow('disabled');
       this.clearExpectedPairing();
@@ -1944,7 +1538,6 @@ export class RemoteControlService {
       await saving;
     } finally {
       if (!allow) {
-        // The cache now refuses on its own; drop anything that got through.
         this.endAllControl();
         this.disallowingIncoming -= 1;
       }
@@ -1958,8 +1551,6 @@ export class RemoteControlService {
     request: RemoteControlForgetDeviceRequest,
   ): Promise<RemoteControlState> {
     if (request.role === 'host') {
-      // Cut the windowless session off before the save, and keep new holds,
-      // calls and sends out while it is pending (CAN-7756).
       this.unpairingHosts.add(request.deviceId);
       this.windowless.close(request.deviceId);
       try {
@@ -1970,8 +1561,6 @@ export class RemoteControlService {
           ),
         }));
       } finally {
-        // The pairing is already gone from the cache; drop its connection
-        // too, even if saving failed.
         this.connections.get(request.deviceId)?.release();
         this.connections.delete(request.deviceId);
         this.windowless.close(request.deviceId);
@@ -1979,13 +1568,10 @@ export class RemoteControlService {
         this.deps.windows.close(request.deviceId);
       }
     } else {
-      // Bound before the save, so an account change during it can't move
-      // the revocation to another account.
       const revokeAtRelay = this.deps.prepareRelayRevocation?.() ?? null;
       try {
         await this.removeController(request.deviceId, { cutOffFirst: true });
       } finally {
-        // Local authorization is already cut, even if the save failed.
         revokeAtRelay?.(request.deviceId).catch((error: unknown) => {
           this.deps.log?.(
             'Remote control could not revoke a forgotten controller at the relay',
@@ -1998,13 +1584,6 @@ export class RemoteControlService {
     return this.snapshot();
   }
 
-  /**
-   * Removes one controller's pairing and ends every session attributed to
-   * it, delegated hosted sessions included. A pairing of that device still
-   * in progress can no longer save. `cutOffFirst` ends sessions before the
-   * save; otherwise they end once it settles, so a controller revoking its
-   * own pairing hears the answer first.
-   */
   private async removeController(
     deviceId: string,
     options: { cutOffFirst: boolean },
@@ -2028,10 +1607,10 @@ export class RemoteControlService {
         (controller) => controller.deviceId !== deviceId,
       ),
     }));
-    // Refused at once, even before the save lands and if saving fails.
     this.revokingControllers.add(deviceId);
-    // Attachment pictures stop now, not when the session ends: a controller
-    // revoking its own pairing gets its reply first and its ending later.
+    if (options.cutOffFirst) {
+      this.closeControllerSessions(deviceId, 'revoked', 'removed');
+    }
     for (const session of Array.from(this.hostSessions)) {
       if (
         session.controllerDeviceId === deviceId ||
@@ -2039,16 +1618,12 @@ export class RemoteControlService {
       )
         session.stopAttachmentPreviews();
     }
-    if (options.cutOffFirst) {
-      this.closeControllerSessions(deviceId, 'revoked', 'removed');
-    }
     try {
       await saving;
     } finally {
       if (options.cutOffFirst) {
         this.closeControllerSessions(deviceId, 'revoked', 'removed');
       } else {
-        // After the reply to the revoking request has been sent.
         setImmediate(() =>
           this.closeControllerSessions(deviceId, 'revoked', 'removed'),
         );
@@ -2058,10 +1633,6 @@ export class RemoteControlService {
     }
   }
 
-  /**
-   * Ends the controller's current session. It stays paired, but does not
-   * reconnect on its own: it waits until its user opens this computer again.
-   */
   async disconnectController(deviceId: string): Promise<RemoteControlState> {
     this.closeControllerSessions(deviceId, 'disconnected', 'disconnected');
     return this.snapshot();
@@ -2074,7 +1645,6 @@ export class RemoteControlService {
     for (const entry of Array.from(this.incoming.values())) entry.cancel();
   }
 
-  /** Sessions of the device itself and those attributed to it. */
   private closeControllerSessions(
     deviceId: string,
     reason: RemoteSessionEndReason,
@@ -2090,15 +1660,6 @@ export class RemoteControlService {
     }
   }
 
-  // -------------------------------------------------------------------------
-  // Pairing window
-  // -------------------------------------------------------------------------
-
-  /**
-   * Arms a ten-minute, single-use pairing secret, replacing any earlier one,
-   * and returns the link that carries it. The secret lives only in this
-   * process: disabling Remote Control or restarting the app invalidates it.
-   */
   async openPairingWindow(): Promise<RemoteControlOpenPairingWindowResult> {
     if (this.deps.signedInAccount() === null) {
       throw new Error(`${REMOTE_CONTROL_LABEL} is not available.`);
@@ -2153,11 +1714,6 @@ export class RemoteControlService {
     this.scheduleBroadcast();
   }
 
-  // -------------------------------------------------------------------------
-  // Host side: this computer being controlled
-  // -------------------------------------------------------------------------
-
-  /** Synchronous: uses the settings snapshot refreshed on every change. */
   private incomingAllowed(): boolean {
     return (
       this.disallowingIncoming === 0 &&
@@ -2165,7 +1721,6 @@ export class RemoteControlService {
     );
   }
 
-  /** What the relay authenticated this peer as, or null when unknown. */
   private presenceKind(peerDeviceId: string): DeviceKind | null {
     const relay = this.relay;
     if (!relay) return null;
@@ -2175,17 +1730,11 @@ export class RemoteControlService {
     );
   }
 
-  /**
-   * Authorizes an incoming handshake, before hello2 and again after hello3.
-   * The grant names the controller profile the session is held to.
-   */
   private async authorizeHandshake(
     request: HandshakeAdmission,
   ): Promise<SessionGrant | null> {
     if (!this.incomingAllowed()) return null;
     const presence = this.presenceKind(request.peerDeviceId);
-    // A relay that authenticates kinds lists every connected peer, so a peer
-    // missing from its presence is refused, never read as a legacy desktop.
     if (
       presence === null &&
       this.relay?.features.includes(DEVICE_RELAY_FEATURE_DEVICE_KIND) === true
@@ -2193,8 +1742,6 @@ export class RemoteControlService {
       return null;
     if (request.purpose === 'pair') {
       if (request.delegation !== null) return null;
-      // Pairing ignores versions and pins; the kind is what the relay says,
-      // or the legacy desktop profile when it cannot say.
       return {
         kind: presence ?? 'desktop',
         kindAuthenticated: presence !== null,
@@ -2225,8 +1772,6 @@ export class RemoteControlService {
         expiresAt: null,
       };
     }
-    // Narrow desktop to the authenticated restricted kind, durably, before
-    // granting anything.
     const narrowed = await this.narrowController(record, decision.kind);
     if (
       !narrowed ||
@@ -2256,14 +1801,10 @@ export class RemoteControlService {
       );
   }
 
-  /** Persists a desktop pairing's narrowing; false when it did not save. */
   private async narrowController(
     record: PairedDevice,
     kind: Exclude<DeviceKind, 'desktop'>,
   ): Promise<boolean> {
-    // Preview streams of the wider profile stop now, and no new one opens
-    // until the save settles: until then the cached pairing may still say
-    // desktop.
     const resumePreview = this.pauseWebPreviewFor(record.deviceId);
     try {
       return await this.saveNarrowing(record, kind);
@@ -2305,7 +1846,6 @@ export class RemoteControlService {
       return false;
     }
     if (narrowed) {
-      // Sessions opened under the wider profile lose their authority now.
       for (const session of Array.from(this.hostSessions)) {
         if (
           session.controllerDeviceId === record.deviceId &&
@@ -2319,11 +1859,6 @@ export class RemoteControlService {
     return narrowed;
   }
 
-  /**
-   * The Orchestrator reads a first-party session's channel gets: Slack's own
-   * (CAN-7604), or a later channel's held to that channel's entries
-   * (CAN-9004). Nothing for any other session.
-   */
   private hostedOrchestratorFor(client: HostedFirstPartyClient | undefined): {
     hostedOrchestrator?: {
       readsChat(entryId: string, chatId: string): Promise<boolean>;
@@ -2349,7 +1884,6 @@ export class RemoteControlService {
   ): SessionGrant | null {
     const delegation = request.delegation;
     if (delegation === null || request.purpose !== 'control') return null;
-    // Only a relay-authenticated hosted device may present a delegation.
     if (presence !== 'hosted') return null;
     if (!verifyHostedDelegation(delegation, request.initiatorKey, this.now())) {
       return null;
@@ -2373,11 +1907,6 @@ export class RemoteControlService {
     };
   }
 
-  /**
-   * Whether a live session keeps its authority. Checked on every request and
-   * event, so a revocation, a narrowing or a lapsed delegation holds even if
-   * the session outlived it. Nothing is cached past the current settings.
-   */
   private sessionStillAuthorized(session: SecureSession): boolean {
     const grant = session.grant;
     if (grant === null || !this.incomingAllowed()) return false;
@@ -2395,11 +1924,6 @@ export class RemoteControlService {
     return record !== undefined && deviceKindOrDefault(record) === grant.kind;
   }
 
-  /**
-   * Whether a hosted root is still paired here as hosted, is not being
-   * revoked, and Allow incoming is on. Its delegated sessions come and go;
-   * this is the pairing they all act for.
-   */
   private hostedRootStillPaired(rootDeviceId: string): boolean {
     if (!this.incomingAllowed() || this.revokingControllers.has(rootDeviceId))
       return false;
@@ -2414,18 +1938,12 @@ export class RemoteControlService {
     );
   }
 
-  /**
-   * Whether a live session may still commit a send or new chat its
-   * controller started (CAN-7872): it has not ended and keeps its authority.
-   */
-
   private sessionStillServes(
     hostSession: RemoteHostSession,
     session: SecureSession,
   ): boolean {
     return (
       this.hostSessions.has(hostSession) &&
-      // Ending (a disconnect draining its last replies): it no longer serves.
       !session.isEnding &&
       this.sessionStillAuthorized(session)
     );
@@ -2437,19 +1955,14 @@ export class RemoteControlService {
       return;
     }
     const grant = session.grant;
-    // Authorized at the handshake, but revoked while it finished.
     if (grant === null || !this.sessionStillAuthorized(session)) {
       session.close('closed');
       return;
     }
     const attributedDeviceId = grant.rootDeviceId ?? session.peerDeviceId;
     let appAdvisor: RemoteAppAdvisorSurface | null = null;
-    // Web preview serves desktop controllers only; the host session refuses
-    // the method to every other kind before it reaches the dialer. It adds
-    // no IPC channel or agent tool, so it has no agent action surface; the
-    // CAN-7705 security review and inventory record that disposition.
     const webPreview =
-      grant.kind === 'desktop' && this.deps.webPreview
+      webPreviewControllerKind(grant.kind) && this.deps.webPreview
         ? {
             tunnelOpen: (
               ...args: Parameters<TunnelDialer['open']>
@@ -2460,7 +1973,7 @@ export class RemoteControlService {
                 : Promise.resolve({ ok: false, code: 'unavailable' });
             },
             webPreview: { allowed: (): boolean => this.webPreviewAllowed() },
-            ...(this.deps.webPreview.htmlFiles
+            ...(grant.kind === 'desktop' && this.deps.webPreview.htmlFiles
               ? {
                   serveHtmlFile: (
                     controllerDeviceId: string,
@@ -2469,20 +1982,19 @@ export class RemoteControlService {
                     this.serveHtmlFile(controllerDeviceId, params),
                 }
               : {}),
-            // One stream ceiling for the session, its hello and its dialer:
-            // the paired computer's budget.
             tunnelMaxStreams:
               this.webPreviewBudget(attributedDeviceId).limits.maxStreams,
           }
         : {};
-    // Before the phone's hello, which names its Orchestrator and carries its
-    // avatar (CAN-10102, CAN-10020).
     const registryRead =
       grant.kind === 'mobile'
         ? this.deps.orchestratorName?.refresh()
         : undefined;
-    // Every window of the session takes and releases edit holds as one owner.
     const holdOwner = `remote-session:${randomUUID()}`;
+    const isOwnerDevice = (): boolean =>
+      grant.kindAuthenticated &&
+      grant.rootDeviceId === null &&
+      this.relayAccountHolds();
     const hostSession = new RemoteHostSession({
       ...webPreview,
       session,
@@ -2492,18 +2004,16 @@ export class RemoteControlService {
           surface,
           exactWorktreeBaseBranch,
           (): boolean => this.sessionStillServes(hostSession, session),
-          // Bridges start after the hello, which fixes the session's mode.
           hostSession.isOneWindow,
           hostSession.readsSendRefusal,
           holdOwner,
-          // Only an authenticated, directly paired desktop: a legacy grant
-          // defaults to desktop without proof (CAN-9188).
           grant.kind === 'desktop' &&
             grant.kindAuthenticated &&
             grant.rootDeviceId === null &&
             !hostSession.isOneWindow,
           grant.kind,
           hostSession.supportsCodexPersistentEffort,
+          isOwnerDevice,
         ),
       onAppAdvisorWindowState: (state): void => appAdvisor?.applyState(state),
       mainWindowPushes: this.deps.mainWindowPushes,
@@ -2521,6 +2031,8 @@ export class RemoteControlService {
         name: this.deps.deviceName(),
         platform: this.deps.platform,
       }),
+      servesDecisions: (): boolean =>
+        isOwnerDevice() && this.deps.phoneDecisionsEnabled?.() === true,
       orchestratorName: (): string | undefined =>
         this.deps.orchestratorName?.read(),
       ...(this.deps.chatBotIdentity
@@ -2539,8 +2051,6 @@ export class RemoteControlService {
       ...(this.deps.customBots ? { customBots: this.deps.customBots } : {}),
       relayQueuedBytes: (): number | undefined => this.relay?.queuedBytes,
       onClose: (reason): void => {
-        // Its holds go with it, however it ends: a disconnect, a crashed
-        // window, or a revoked pairing (CAN-8548).
         void this.deps.releaseRemoteHolds?.(holdOwner).catch(() => undefined);
         if (this.hostSessions.has(hostSession)) {
           const endReason =
@@ -2560,7 +2070,8 @@ export class RemoteControlService {
         this.webPreviewDialers.get(hostSession)?.dialer.close();
         this.webPreviewDialers.delete(hostSession);
         this.hostSessions.delete(hostSession);
-        // Its HTML file servers close with the controller's last session.
+        if (this.controllingSessions.delete(hostSession))
+          this.lastControllingSessionEndedAt = performance.now();
         if (
           !Array.from(this.hostSessions).some(
             (other) => other.controllerDeviceId === session.peerDeviceId,
@@ -2586,7 +2097,6 @@ export class RemoteControlService {
         ? { completeMcpSignIn: this.deps.completeMcpSignIn }
         : {}),
       ...(this.deps.core ? { core: this.deps.core } : {}),
-      // The session serves it to browser and mobile people only.
       ...(this.deps.secretRequests
         ? { secretRequests: this.deps.secretRequests }
         : {}),
@@ -2619,13 +2129,16 @@ export class RemoteControlService {
     });
     if (hostSession.rpc.isClosed) return;
     this.hostSessions.add(hostSession);
-    // A registry first loaded after the phone's hello and its own read of
-    // the Orchestrator's identity: the phone reads it again (CAN-10020).
+    if (
+      grant.firstPartyClient === undefined ||
+      !DELIVERY_ONLY_CLIENTS.has(grant.firstPartyClient)
+    )
+      this.controllingSessions.add(hostSession);
     void registryRead?.then(
       () => hostSession.cueBotIdentities(),
       () => undefined,
     );
-    if (grant.kind === 'desktop' && this.deps.webPreview) {
+    if (webPreviewControllerKind(grant.kind) && this.deps.webPreview) {
       const create = (): TunnelDialer =>
         new TunnelDialer({
           kind: grant.kind,
@@ -2642,6 +2155,7 @@ export class RemoteControlService {
               : 'other';
           },
           deps: {
+            ...MAIN_TUNNEL_LISTENERS,
             log: (message, fields): void => this.deps.log?.(message, fields),
           },
         });
@@ -2654,7 +2168,6 @@ export class RemoteControlService {
       is_delegated: grant.rootDeviceId !== null,
     });
     if (grant.expiresAt !== null) {
-      // A delegated session closes when its delegation does.
       const timer = setTimeout(
         () => {
           if (!this.sessionEndReasons.has(hostSession)) {
@@ -2680,11 +2193,6 @@ export class RemoteControlService {
     this.scheduleBroadcast();
   }
 
-  /**
-   * A hosted session's chat command, attributed to the pinned hosted root it
-   * acts for and this computer's signed-in account, both read now. Refused
-   * when either is unknown: an agent's message is never sent unattributed.
-   */
   private dispatchHostedChat(
     request: unknown,
     rootDeviceId: string,
@@ -2720,23 +2228,12 @@ export class RemoteControlService {
       sessionDeviceId,
       ...(firstPartyClient === undefined ? {} : { firstPartyClient }),
     };
+    this.agentRoots.set(sender.connectionId, rootDeviceId);
     if (
       firstPartyClient === undefined ||
       !isHostedMessagingFirstPartyClient(firstPartyClient)
     )
       return dispatch(request, { ...attribution, canCommit });
-    // A messaging channel sends over pooled sessions the web closes about a
-    // minute after each send, while its message may wait in the chat's queue
-    // behind a running turn far longer. Until the command is accepted, the
-    // session's own check decides (CAN-7872); a command that fails keeps it.
-    // After acceptance, a row it left queued or held is the hosted root's, so
-    // it is held to the root's pairing (CAN-7877): unpairing or Allow incoming
-    // off still refuses it, and the session closing no longer cancels it
-    // unsent. The session's delegation expiry deliberately doesn't apply
-    // then: a hosted delegation lives at most HOSTED_DELEGATION_MAX_MS (10
-    // minutes), so bounding the row by it would drop any message queued
-    // longer. The web's reply worker re-resolves the sender's link before it
-    // posts anything, so a revoked link still gets no reply.
     let admitted = false;
     const rowCheck = (): boolean =>
       admitted ? this.hostedRootStillPaired(rootDeviceId) : canCommit();
@@ -2748,7 +2245,6 @@ export class RemoteControlService {
     );
   }
 
-  /** A connected controller's App Advisor window, for its calls and tools. */
   appAdvisorSurfaceForController(
     deviceId: string,
   ): RemoteAppAdvisorSurface | null {
@@ -2756,14 +2252,6 @@ export class RemoteControlService {
     return session ? (this.appAdvisorSurfaces.get(session) ?? null) : null;
   }
 
-  /**
-   * The live session that owns a bridge, for the bridge's dialog, App
-   * Advisor and sign-in requests. A controller can hold several sessions,
-   * such as its window's and a windowless one (CAN-7756), each with its own
-   * bridges, so the controller alone does not say which one asked.
-   * One-window sessions (CAN-7758) have no window for these requests, so a
-   * bridge of one gets none: the request is answered here as cancelled.
-   */
   hostSessionForBridge(sender: { id: number }): RemoteHostSession | null {
     for (const session of Array.from(this.hostSessions)) {
       if (!session.servesControllerWindows) continue;
@@ -2781,7 +2269,6 @@ export class RemoteControlService {
     return null;
   }
 
-  /** The App Advisor window of the session that owns a bridge. */
   appAdvisorSurfaceForBridge(sender: {
     id: number;
   }): RemoteAppAdvisorSurface | null {
@@ -2789,12 +2276,6 @@ export class RemoteControlService {
     return session ? (this.appAdvisorSurfaces.get(session) ?? null) : null;
   }
 
-  /**
-   * A live session of the controller that serves its windows, for requests
-   * not tied to a bridge. One-window sessions (CAN-7758) have no window for
-   * them, so only a session whose hello confirmed the separate window per
-   * computer is returned.
-   */
   hostSessionForController(deviceId: string): RemoteHostSession | null {
     for (const session of Array.from(this.hostSessions)) {
       if (
@@ -2813,7 +2294,6 @@ export class RemoteControlService {
     };
   }
 
-  /** Whether a pairing admitted under `admission` may still be saved. */
   private pairingStillAdmissible(
     deviceId: string,
     admission: PairingAdmission,
@@ -2825,11 +2305,6 @@ export class RemoteControlService {
     );
   }
 
-  /**
-   * Pins the controller, atomically refusing when the connection closed,
-   * Remote Control was turned off or the device was removed meanwhile.
-   * True only once the pairing is durable.
-   */
   private async persistController(
     session: SecureSession,
     rpc: RpcPeer,
@@ -2863,12 +2338,6 @@ export class RemoteControlService {
     return persisted && !rpc.isClosed;
   }
 
-  /**
-   * Link pairing: verifies `HMAC-SHA256(secret, label || transcriptHash)` in
-   * constant time, consumes the secret, and pins the device, one request at
-   * a time so a proof is never used twice. Any failure refuses outright; it
-   * never falls back to asking on this computer.
-   */
   private pairWithProof(
     session: SecureSession,
     rpc: RpcPeer,
@@ -2895,7 +2364,6 @@ export class RemoteControlService {
     grant: SessionGrant,
     admission: PairingAdmission,
   ): Promise<ProofOutcome> {
-    // Only a relay-authenticated interactive kind may pair by link.
     if (!grant.kindAuthenticated || !kindMayPairByProof(grant.kind)) {
       return { approved: false, reason: 'denied' };
     }
@@ -2921,7 +2389,6 @@ export class RemoteControlService {
     ) {
       return { approved: false, reason: 'proof_invalid' };
     }
-    // Single use: spent before pinning, so a failed save needs a new link.
     this.endPairingWindow('consumed');
     try {
       const persisted = await this.persistController(
@@ -2952,8 +2419,6 @@ export class RemoteControlService {
     const rpc = new RpcPeer(session, {
       onEvent: (): void => undefined,
       onRequest: async (method: string, params: unknown): Promise<unknown> => {
-        // Portable controllers check this computer's features before they
-        // pair. Identity only: a pairing session serves nothing else.
         if (method === REMOTE_METHODS.hello) {
           HelloParamsSchema.parse(params);
           const hello: HelloResult = {
@@ -3024,7 +2489,6 @@ export class RemoteControlService {
     });
   }
 
-  /** A pairing without a link: the person here compares codes and decides. */
   private async askToPair(
     session: SecureSession,
     rpc: RpcPeer,
@@ -3033,8 +2497,6 @@ export class RemoteControlService {
     admission: PairingAdmission,
     pairingId: string,
   ): Promise<boolean> {
-    // Checked before the request is listed in `incoming` or any pairing event
-    // is emitted, so an expected pairing never shows a prompt or a code.
     if (this.takeExpectedPairing(session, grant)) {
       return this.approveExpectedPairing(
         session,
@@ -3096,8 +2558,6 @@ export class RemoteControlService {
     stopWatchingClose();
     this.incoming.delete(pairingId);
     this.scheduleBroadcast();
-    // The other device saves the pairing only once it hears the answer;
-    // after the connection closes it never will, so neither does this one.
     const fail = (failure_reason: RemoteControlPairingFailureReason): void =>
       this.telemetry({
         event: 'pairing_fail',
@@ -3158,18 +2618,6 @@ export class RemoteControlService {
     return false;
   }
 
-  // -------------------------------------------------------------------------
-  // Connect Slack: the one expected hosted pairing (CAN-7606)
-  // -------------------------------------------------------------------------
-
-  /**
-   * Arms the expectation that the account's hosted root `controllerDeviceId`
-   * is about to pair this computer, replacing any earlier one. The next
-   * hosted pairing from exactly that device, under the account signed in
-   * now, while Allow incoming is on and within two minutes, is approved with
-   * no prompt. Null when no account is signed in. `clear` disarms it unless
-   * a later arm replaced it.
-   */
   armExpectedPairing(controllerDeviceId: string): { clear(): void } | null {
     const account = this.deps.signedInAccount();
     if (account === null || controllerDeviceId.length === 0) return null;
@@ -3200,12 +2648,6 @@ export class RemoteControlService {
     this.expectedPairing = null;
   }
 
-  /**
-   * Consumes the expectation for a pairing request from its bound device and
-   * says whether that request is the expected one. A request from any other
-   * device leaves it armed. Consumed before deciding, so a second request
-   * from the same device, or one after a refusal, gets the normal prompt.
-   */
   private takeExpectedPairing(
     session: SecureSession,
     grant: SessionGrant,
@@ -3224,7 +2666,6 @@ export class RemoteControlService {
     );
   }
 
-  /** Pins an expected hosted pairing: no prompt, no code shown. */
   private async approveExpectedPairing(
     session: SecureSession,
     rpc: RpcPeer,
@@ -3277,16 +2718,10 @@ export class RemoteControlService {
     return true;
   }
 
-  /** This computer's relay device ID, creating its key on first use. */
   async thisRelayDeviceId(): Promise<string> {
     return (await this.ensureIdentity()).deviceId;
   }
 
-  /**
-   * This computer's relay identity and device info, for a live-share viewer
-   * connection of its own (CAN-10120): the same key, so the relay attests
-   * the same device the token names.
-   */
   async liveShareViewerIdentity(): Promise<{
     identity: DeviceKeyPair;
     deviceInfo: () => DeviceRelayDeviceInfo;
@@ -3295,7 +2730,6 @@ export class RemoteControlService {
     return { identity, deviceInfo: () => this.deviceInfo() };
   }
 
-  /** Whether this computer holds a pairing with a hosted controller. */
   hasHostedController(): boolean {
     return (
       this.deps.store
@@ -3306,11 +2740,6 @@ export class RemoteControlService {
     );
   }
 
-  /**
-   * Resolves true once the relay is connected with Allow incoming on, which
-   * is when the relay lists this computer as accepting Remote Control; false
-   * after `timeoutMs` or when `signal` aborts.
-   */
   async waitUntilAcceptingRemoteControl(
     timeoutMs: number,
     signal?: AbortSignal,
@@ -3340,10 +2769,6 @@ export class RemoteControlService {
     this.incoming.get(request.pairingId)?.decide(request.approve);
     return this.snapshot();
   }
-
-  // -------------------------------------------------------------------------
-  // Controller side: this computer controlling paired ones
-  // -------------------------------------------------------------------------
 
   async startPairing(deviceId: string): Promise<RemoteControlState> {
     this.cancelOutgoing();
@@ -3449,8 +2874,6 @@ export class RemoteControlService {
     const entry = this.outgoing;
     if (!entry) return;
     if (entry.committed) {
-      // An approved pairing is already decided: while it saves, it finishes
-      // and stays shown; once it has an outcome, this only dismisses it.
       if (entry.view.status !== 'awaiting-approval') this.outgoing = null;
       return;
     }
@@ -3481,19 +2904,11 @@ export class RemoteControlService {
     this.scheduleBroadcast();
   }
 
-  /**
-   * Runs an update step on a paired computer this one can't control because
-   * it runs an older protocol (CAN-5899).
-   */
   async updateHost(request: RemoteControlUpdateHostRequest): Promise<void> {
     await this.connectionForDevice(request.deviceId).updateHost(request.action);
     this.scheduleBroadcast();
   }
 
-  /**
-   * The partition a paired computer's preview tabs load in (CAN-8762);
-   * fails unless that computer offers web preview now.
-   */
   openWebPreview(deviceId: string): Promise<string> {
     if (!this.webPreviews)
       return Promise.reject(
@@ -3505,10 +2920,6 @@ export class RemoteControlService {
     return this.webPreviews.open(deviceId);
   }
 
-  /**
-   * A person's grant of one certificate in `deviceId`'s preview (CAN-8745):
-   * its preview moves to a partition that also trusts `key`.
-   */
   trustWebPreviewCertificate(
     deviceId: string,
     key: string,
@@ -3518,27 +2929,22 @@ export class RemoteControlService {
     return this.webPreviews.trust(deviceId, key, session);
   }
 
-  /** `deviceId`'s open preview session, which a grant is bound to (CAN-8745). */
   webPreviewSession(deviceId: string): object | null {
     return this.webPreviews?.session(deviceId) ?? null;
   }
 
-  /** Whether `deviceId` offers web preview to this computer now. */
   webPreviewAvailable(deviceId: string): boolean {
     return this.webPreviews?.available(deviceId) ?? false;
   }
 
-  /** Told when a paired computer's preview closes, so its tabs close too. */
   onWebPreviewClosed(listener: (deviceId: string) => void): () => void {
     return this.webPreviews?.onClosed(listener) ?? ((): void => undefined);
   }
 
-  /** Told when a computer's open preview loses its session (CAN-8745). */
   onWebPreviewSessionLost(listener: (deviceId: string) => void): () => void {
     return this.webPreviews?.onSessionLost(listener) ?? ((): void => undefined);
   }
 
-  /** Called when a remote window closes. */
   releaseMachine(deviceId: string): void {
     this.connections.get(deviceId)?.release();
     this.connections.delete(deviceId);
@@ -3593,7 +2999,6 @@ export class RemoteControlService {
       onSessionEnded: (reason): void => {
         signIns?.closeAll();
         mcpSignIns?.closeAll();
-        // The ended session's pickers and waiting reveals no longer apply.
         this.deps.windows.endSession?.(host.deviceId);
         if (reason === 'released') this.webPreviews?.close(host.deviceId);
         this.deps.log?.('Remote control host connection ended', { reason });
@@ -3631,24 +3036,12 @@ export class RemoteControlService {
     });
   }
 
-  /**
-   * Opens this computer's own session with a paired computer, without a
-   * window, or joins the one already open. It is separate from the
-   * computer's window, which keeps its own session. It reconnects and
-   * resumes as the window's does, and stays until every hold is released,
-   * the computer is unpaired, remote control stops or the app quits. Calls
-   * and sends go through `invokeComputer` and `sendToComputer`; what the
-   * computer reports reaches `onComputerEvent`. Refused unless
-   * `windowlessSession` was given. `joinOnly` never opens a session.
-   */
   async holdComputer(
     deviceId: string,
     options?: { joinOnly?: boolean },
   ): Promise<PairedComputerHold> {
     this.assertCanHold();
     await this.deps.store.read();
-    // The cache, not the read: an unpairing that started during the read
-    // has already left it.
     const host = this.unpairingHosts.has(deviceId)
       ? undefined
       : this.deps.store
@@ -3660,7 +3053,6 @@ export class RemoteControlService {
         'external.state_changed',
       );
     }
-    // Remote control may have stopped during the read.
     this.assertCanHold();
     return this.windowless.hold(host, options);
   }
@@ -3674,10 +3066,6 @@ export class RemoteControlService {
     }
   }
 
-  /**
-   * Calls a channel the windowless policy allows on a held computer.
-   * `stillWanted` is asked again right before dispatch; false sends nothing.
-   */
   invokeComputer(
     deviceId: string,
     channel: string,
@@ -3692,12 +3080,6 @@ export class RemoteControlService {
     );
   }
 
-  /**
-   * Whether the relay still runs under the signed-in account, in any of its
-   * key forms. Another account's sign-in stops the relay only once
-   * `reconcile` has read the settings, so a call that waited for a
-   * connection meanwhile is refused here, as it goes (CAN-9439).
-   */
   private relayAccountHolds(): boolean {
     if (this.relay === null || this.relayAccount === null) return false;
     return this.signedInAccountKeys().some(
@@ -3705,10 +3087,6 @@ export class RemoteControlService {
     );
   }
 
-  /**
-   * Runs an update step on a held computer that needs an update before the
-   * two can connect (CAN-7770); see `updateHost` for a computer's window.
-   */
   updateComputer(
     deviceId: string,
     action: PairedComputerUpdateAction,
@@ -3717,48 +3095,18 @@ export class RemoteControlService {
     return this.windowless.updateComputer(deviceId, action, allowed);
   }
 
-  /** Sends to a held computer; see `invokeComputer`. */
-  sendToComputer(
-    deviceId: string,
-    channel: string,
-    args: unknown[],
-    stillWanted?: () => boolean,
-  ): void {
-    this.windowless.send(
-      deviceId,
-      channel,
-      args,
-      () => this.relayAccountHolds() && (stillWanted?.() ?? true),
-    );
-  }
-
-  /**
-   * Pushes, reconnects and closes of every windowless session, each tagged
-   * with its computer. Returns the removal.
-   */
   onComputerEvent(listener: PairedComputerListener): () => void {
     return this.windowless.addListener(listener);
   }
 
-  /** Closes every windowless session, as the app quits. */
   closeWindowlessConnections(): void {
     this.windowless.closeAll();
   }
 
-  /**
-   * Turns windowless sessions on with `policy`, or off with null (the
-   * one-window switch, CAN-7761). Either way every open one closes and its
-   * holds are dropped, reported to `onComputerEvent` as `closed`.
-   */
   setWindowlessSession(policy: WindowlessSessionPolicy | null): void {
     this.windowless.setPolicy(policy);
   }
 
-  /**
-   * A paired computer's state for the main window: why it can't be used
-   * (with both versions when one needs an update), or what it serves. From
-   * memory only: the pairing cache, presence and the held connection.
-   */
   computerState(deviceId: string): PairedComputerState {
     const paired =
       !this.unpairingHosts.has(deviceId) &&
@@ -3791,7 +3139,6 @@ export class RemoteControlService {
     return connection;
   }
 
-  /** A computer's App Advisor window here opened, closed, or changed focus. */
   reportAppAdvisorWindowState(
     deviceId: string,
     state: AppAdvisorWindowStateParams,
@@ -3799,7 +3146,6 @@ export class RemoteControlService {
     this.connections.get(deviceId)?.reportAppAdvisorWindowState(state);
   }
 
-  /** A remote window's tunneled call. */
   invoke(
     deviceId: string,
     channel: string,
@@ -3820,19 +3166,12 @@ export class RemoteControlService {
     return this.connectionForDevice(deviceId).invoke(channel, args, surface);
   }
 
-  /**
-   * Opening a file in its default app would happen on the controlled
-   * computer's screen, so the file opens in this computer's default app
-   * instead, from a copy read through the session and stored here.
-   */
   private async openFileLocally(
     deviceId: string,
     args: unknown[],
     surface: RemoteSurface,
   ): Promise<void> {
     const target = parseFileOpenTarget(args);
-    // One session carries the whole copy: if the window closes or the session
-    // drops, the copy fails instead of reconnecting, and nothing opens.
     const session = await this.connectionForDevice(deviceId).pinSession();
     if (await this.openHtmlFileInPreview(deviceId, target, surface, session))
       return;
@@ -3872,13 +3211,6 @@ export class RemoteControlService {
     await this.deps.openLocalFile(path);
   }
 
-  /**
-   * A person's click on a paired computer's HTML file, in that computer's
-   * main window, opens in its preview dock with the file's folder served by
-   * that computer (CAN-8743). Returns false to copy the file as before: the
-   * window isn't the main one, the click names no project, the computer
-   * offers no preview, it refused, or it predates `preview.html-file`.
-   */
   private async openHtmlFileInPreview(
     deviceId: string,
     target: RemoteFileTarget,
@@ -3922,10 +3254,6 @@ export class RemoteControlService {
     return true;
   }
 
-  /**
-   * A host released before `file.read` can still send a picture of up to
-   * 5 MB through its preview; anything else stays unavailable there.
-   */
   private async copyRemotePreviewImage(
     deviceId: string,
     session: PinnedHostSession,
@@ -3951,7 +3279,6 @@ export class RemoteControlService {
     this.connections.get(deviceId)?.post(channel, args, surface);
   }
 
-  /** Sends a file from this computer; returns its path on the other one. */
   upload(
     deviceId: string,
     fileName: string,

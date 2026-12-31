@@ -1,2930 +1,1793 @@
-import { createGitHubCredentialLeasePort } from '../../git/github-credential-lease';
-// CAN-4109: the daemon's pull request reads lease the stored GitHub token
-// under the `github-api` purpose, one dispatch and one operation at a time;
-// the Git purposes and Git operations never cross over (CAN-9912).
 import { createHash, randomBytes } from 'node:crypto';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   deriveVaultSeedKey,
   openVaultFamilySeed,
   sealVaultFamilySeed,
 } from '@canopy/core-transport';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import {
+  CORE_VAULT_COPILOT_CONNECTION_GRANT,
+  CORE_VAULT_INSTRUCTION_DEFINITIONS,
+  CORE_VAULT_QUERY_DEFINITIONS,
+  VaultEntryMetadataSchema,
+  type CanopyCallerDescriptor,
+} from '@canopy/protocol/canopy-core';
+import type { CopilotHostSelection } from '@canopy/protocol/copilot-selection';
+import { createFakeSecretProtection } from '../../../platform/testing/fake-secret-protection';
+import { createCanopyDispatcher } from '../../../runtime/dispatcher';
+import type { VaultPutOutcome } from '../../../vault/contracts';
+import {
+  createGitHubCredentialLeasePort,
   type GitHubCredentialLeasePort,
   type GitHubCredentialLeaseRequest,
   type GitHubCredentialPurpose,
 } from '../../git/github-credential-lease';
-import { createFakeSecretProtection } from '../../../platform/testing/fake-secret-protection';
-import { createDaemonVault, type DaemonVault } from '../daemon-vault';
+import { createCopilotVaultGrantAuthority } from '../copilot-grant-authority';
+import type {
+  CopilotAuthorityRecord,
+  CopilotGrantAuthorityOptions,
+  CopilotGrantHead,
+  CopilotGrantResult,
+  CopilotVaultGrant,
+  CopilotVaultGrantAuthority,
+} from '../copilot-grant-contracts';
+import {
+  createCopilotImportControls,
+  type CopilotImportControls,
+} from '../copilot-import';
+import {
+  COPILOT_LEGACY_CREDENTIAL_FILE,
+  createCopilotLegacyGenerationReader,
+  createCopilotSealedImport,
+  type CopilotSealedImport,
+  type CopilotSealedImportResult,
+  type CopilotSealedImportSelection,
+} from '../copilot-sealed-import';
+import { createCopilotSealedImportModule } from '../copilot-sealed-import-module';
+import {
+  createCopilotMigrationUse,
+  type CopilotUseCompletion,
+} from '../copilot-use';
+import { createDaemonVault, type DaemonVaultOptions } from '../daemon-vault';
+import {
+  DAEMON_VAULT_FAMILY_ROWS,
+  GITHUB_PAT_OWNED_FAMILY_ROW,
+} from '../families';
 import {
   createGitHubCredentialAuthority,
   createVaultFamilyAuthority,
   type GitHubCredentialAuthority,
 } from '../github-credential-authority';
 import { createGitHubCredentialFenceStore } from '../github-credential-fence-store';
-import {
-  DAEMON_VAULT_FAMILY_ROWS,
-  GITHUB_PAT_OWNED_FAMILY_ROW,
-  type DaemonVaultFamily,
-  type DaemonVaultFamilyRow,
-} from '../families';
-import {
-  openVaultReadRepository,
-  type VaultReadRepository,
-} from '../repository/read-repository';
+import type { MigrationLineageContext } from '../migration-ports';
 import {
   recordingSecureFiles,
   storeFixtureClock,
   storeFolder,
   type StoreFolder,
 } from '../repository/__tests__/store-fixtures';
-import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import {
-  CORE_VAULT_INSTRUCTION_DEFINITIONS,
-  CORE_VAULT_QUERY_DEFINITIONS,
-  VaultEntryMetadataSchema,
-} from '@canopy/protocol/canopy-core';
-import type {
-  VaultFamilyWriter,
-  VaultPutOutcome,
-  VaultRepository,
-} from '../../../vault/contracts';
-import { createMemoryVaultRepository } from '../../../vault/testing/memory-repository';
-import { createCopilotVaultGrantAuthority } from '../copilot-grant-authority';
-import type {
-  CopilotVaultGrantAuthority,
-  CopilotAuthorityJournal,
-  CopilotAuthorityRecord,
-  CopilotGrantAuthorityOptions,
-  CopilotGrantHead,
-  CopilotGrantResult,
-  CopilotVaultGrant,
-} from '../copilot-grant-contracts';
-import { createCopilotImportControls } from '../copilot-import';
-import {
-  COPILOT_LEGACY_CREDENTIAL_FILE,
-  createCopilotLegacyGenerationReader,
-  createCopilotSealedImport,
-  type CopilotSealedImport,
-  type CopilotSealedImportEpoch,
-  type CopilotSealedImportSelection,
-  type CopilotSealedImportRequest,
-  type CopilotSealedImportResult,
-} from '../copilot-sealed-import';
-import {
-  COPILOT_SEALED_IMPORT_FAMILY,
-  createCopilotSealedImportModule,
-} from '../copilot-sealed-import-module';
-import type { RuntimeModule } from '../../../kernel/runtime-profile-graph';
-import {
-  createCopilotMigrationUse,
-  type CopilotUseCompletion,
-} from '../copilot-use';
-import type { MigrationLineageContext } from '../migration-ports';
 import type { CopilotPilotState } from '../repository/copilot-pilot-state';
-import type { CopilotHostSelection } from '@canopy/protocol/copilot-selection';
+import {
+  openVaultReadRepository,
+  type VaultReadRepository,
+} from '../repository/read-repository';
 import type { VaultStore } from '../repository/store';
+import type {
+  VaultBlockReason,
+  VaultMutationFailure,
+} from '../../../vault/contracts';
 
-const identity = { brandId: 'canopy', build: 'development' };
-const READS = [
-  'core.pullRequest.get',
-  'core.pullRequest.list',
-  'core.pullRequest.mergeQueue.get',
-] as const;
+const FAMILY = 'copilot-account';
+let folder: StoreFolder;
+let protection: ReturnType<typeof createFakeSecretProtection>;
+let store: VaultStore;
+let vault: VaultReadRepository;
 
-let root: string;
-let vault: DaemonVault;
-let authority: GitHubCredentialAuthority;
-let leases: GitHubCredentialLeasePort;
-
+const keychain = (): typeof protection =>
+  createFakeSecretProtection({ backend: 'macos_keychain' });
+const yields = (work: Promise<unknown>, expected: unknown): Promise<void> =>
+  expect(work).resolves.toEqual(expected);
+async function open(): Promise<void> {
+  store = await folder.opened();
+  const opened = await openVaultReadRepository({
+    store,
+    slots: protection.port,
+    signal: new AbortController().signal,
+    minProbeIntervalMs: 0,
+    clock: storeFixtureClock,
+  });
+  if (opened.kind !== 'opened') throw new Error('Vault failed to open');
+  vault = opened.vault;
+}
+const close = (): void => {
+  vault.dispose();
+  store.close();
+};
 beforeEach(async () => {
-  root = await mkdtemp(join(tmpdir(), 'github-api-lease-'));
-  const secureFiles = {
-    ...recordingSecureFiles(),
-    rename: async (move: {
-      from: string;
-      to: string;
-    }): Promise<{ kind: 'renamed'; sourceState: 'removed' }> => {
-      await rename(move.from, move.to);
-      return { kind: 'renamed', sourceState: 'removed' };
-    },
-  };
-  vault = createDaemonVault({
-    secureDataRoot: root,
-    platform: { os: 'darwin', secureFiles },
-    slots: createFakeSecretProtection({ backend: 'macos_keychain' }).port,
-  });
-  const repository = await vault.repository();
-  const writer = await vault.writer('github-pat');
-  authority = createGitHubCredentialAuthority({
-    identity,
-    repository: () => Promise.resolve(repository),
-    probeKeyIfDue: () => vault.probeKeyIfDue(),
-    writer: () => Promise.resolve(writer),
-    fences: createGitHubCredentialFenceStore({
-      secureDataRoot: root,
-      secureFiles,
-    }),
-    legacyGeneration: () => Promise.resolve('one'),
-  });
-  leases = createGitHubCredentialLeasePort({ source: authority });
-  expect(
-    await authority.set({
-      source: identity,
-      legacyGeneration: 'one',
-      material: Buffer.from('test-only-pat'),
-    }),
-  ).toEqual({ kind: 'committed' });
+  folder = storeFolder();
+  protection = keychain();
+  await open();
+});
+afterEach(() => {
+  close();
+  folder.remove();
 });
 
-afterEach(async () => {
-  await vault.dispose();
-  await rm(root, { recursive: true, force: true });
-});
-
-function readRequest(
-  operation: (typeof READS)[number],
-  key = 'dispatch-one',
-): GitHubCredentialLeaseRequest {
-  return {
-    purpose: 'github-api',
+describe('stored GitHub token', () => {
+  const identity = { brandId: 'canopy', build: 'development' };
+  const READS = [
+    'core.pullRequest.get',
+    'core.pullRequest.list',
+    'core.pullRequest.mergeQueue.get',
+  ] as const;
+  const WRITES = [
+    'core.pullRequest.create',
+    'core.pullRequest.update',
+    'core.pullRequest.merge',
+    'core.pullRequest.close',
+    'core.pullRequest.reopen',
+    'core.pullRequest.labels.replace',
+    'core.pullRequest.reviewers.request',
+  ] as const;
+  const GIT = [
+    'worker.git.push',
+    'worker.git.fetch',
+    'worker.git.pull',
+  ] as const;
+  type Operation = GitHubCredentialLeaseRequest['audience']['operation'];
+  const ask = (
+    purpose: GitHubCredentialPurpose,
+    operation: Operation,
+    key = 'dispatch-one',
+  ): GitHubCredentialLeaseRequest => ({
+    purpose,
     audience: { operation, key },
     expiresAt: performance.now() + 30_000,
-  };
-}
-
-describe('the github-api credential purpose (CAN-4109)', () => {
-  it.each(READS)(
-    'leases the stored token once for %s, then refuses a second delivery',
-    async (operation) => {
-      const request = readRequest(operation);
-      const minted = await leases.mint(request);
-      if (minted.kind !== 'minted') throw new Error(minted.reason);
-      expect(minted.lease.audience).toEqual(request.audience);
-      const seen: string[] = [];
-      expect(
-        await minted.lease.deliver(request, (material) => {
-          seen.push(Buffer.from(material).toString());
-          return 'sent';
-        }),
-      ).toEqual({ kind: 'delivered', value: 'sent' });
-      expect(seen).toEqual(['test-only-pat']);
-      expect(await minted.lease.deliver(request, () => 'again')).toEqual({
-        kind: 'refused',
-        reason: 'consumed',
-      });
-    },
-  );
-
-  it('refuses github-api for a Git operation and the Git purposes for a read', async () => {
-    for (const operation of [
-      'worker.git.push',
-      'worker.git.fetch',
-      'worker.git.pull',
-    ] as const)
-      expect(
-        await leases.mint({
-          ...readRequest('core.pullRequest.get'),
-          audience: { operation, key: 'dispatch-one' },
-        }),
-      ).toEqual({ kind: 'refused', reason: 'purpose' });
-    for (const purpose of ['git-push', 'git-fetch'] as const)
-      for (const operation of READS)
-        expect(
-          await leases.mint({ ...readRequest(operation), purpose }),
-        ).toEqual({ kind: 'refused', reason: 'purpose' });
   });
-
-  it('delivers only to the dispatch and operation it was minted for', async () => {
-    const request = readRequest('core.pullRequest.get');
-    for (const recipient of [
-      readRequest('core.pullRequest.list'),
-      readRequest('core.pullRequest.get', 'dispatch-two'),
-    ]) {
-      const minted = await leases.mint(request);
-      if (minted.kind !== 'minted') throw new Error(minted.reason);
-      const spawn = jest.fn();
-      expect(await minted.lease.deliver(recipient, spawn)).toEqual({
-        kind: 'refused',
-        reason: 'audience',
-      });
-      expect(spawn).not.toHaveBeenCalled();
-    }
-  });
-
-  it('refuses a read lease without a dispatch key', async () => {
-    expect(await leases.mint(readRequest('core.pullRequest.get', ' '))).toEqual(
-      { kind: 'refused', reason: 'audience' },
+  const refused = (reason: string): object => ({ kind: 'refused', reason });
+  const save = (
+    authority: Pick<GitHubCredentialAuthority, 'set'>,
+    token: string,
+  ): Promise<void> =>
+    yields(
+      authority.set({
+        source: identity,
+        legacyGeneration: 'one',
+        material: Buffer.from(token),
+      }),
+      { kind: 'committed' },
     );
-  });
-});
-
-const WRITES = [
-  'core.pullRequest.create',
-  'core.pullRequest.update',
-  'core.pullRequest.merge',
-  // CAN-9912 (Ruling 13:12 Dec 15): every pull request write leases the same
-  // way, so the gh fallback serves these as it serves create and update.
-  'core.pullRequest.close',
-  'core.pullRequest.reopen',
-  'core.pullRequest.labels.replace',
-  'core.pullRequest.reviewers.request',
-] as const;
-
-function writeRequest(
-  operation: (typeof WRITES)[number],
-): GitHubCredentialLeaseRequest {
-  return {
-    purpose: 'github-api-write',
-    audience: { operation, key: 'dispatch-one' },
-    expiresAt: performance.now() + 30_000,
-  };
-}
-
-describe('the github-api-write credential purpose (CAN-9259)', () => {
-  it.each(WRITES)('leases the stored token once for %s', async (operation) => {
-    const request = writeRequest(operation);
+  async function lease(
+    leases: GitHubCredentialLeasePort,
+    request: GitHubCredentialLeaseRequest,
+    recipient = request,
+  ): Promise<unknown[]> {
     const minted = await leases.mint(request);
     if (minted.kind !== 'minted') throw new Error(minted.reason);
-    const seen: string[] = [];
-    expect(
-      await minted.lease.deliver(request, (material) => {
-        seen.push(Buffer.from(material).toString());
-        return 'sent';
+    const send = (): Promise<unknown> =>
+      minted.lease.deliver(recipient, (token) => Buffer.from(token).toString());
+    return [await send(), await send()];
+  }
+  let leases: GitHubCredentialLeasePort;
+
+  beforeEach(async () => {
+    const secureFiles = {
+      ...recordingSecureFiles(),
+      rename: async (move: {
+        from: string;
+        to: string;
+      }): Promise<{ kind: 'renamed'; sourceState: 'removed' }> => {
+        await rename(move.from, move.to);
+        return { kind: 'renamed', sourceState: 'removed' };
+      },
+    };
+    const writer = vault.writer('github-pat');
+    const authority = createGitHubCredentialAuthority({
+      identity,
+      repository: () => Promise.resolve(vault.repository),
+      probeKeyIfDue: () => vault.probeKeyIfDue(),
+      writer: () => Promise.resolve(writer),
+      fences: createGitHubCredentialFenceStore({
+        secureDataRoot: folder.root,
+        secureFiles,
       }),
-    ).toEqual({ kind: 'delivered', value: 'sent' });
-    expect(seen).toEqual(['test-only-pat']);
+      legacyGeneration: () => Promise.resolve('one'),
+    });
+    await save(authority, 'test-only-pat');
+    leases = createGitHubCredentialLeasePort({ source: authority });
   });
 
-  // CAN-9912 (Ruling 13:12 Dec 15): no per-operation list for the GitHub
-  // API purposes; only the Git operations stay apart.
-  it('leases github-api-write for any GitHub operation, never a Git one', async () => {
-    for (const operation of READS) {
-      const minted = await leases.mint({
-        ...writeRequest('core.pullRequest.merge'),
-        audience: { operation, key: 'dispatch-one' },
-      });
-      expect(minted.kind).toBe('minted');
-      if (minted.kind === 'minted') minted.lease.revoke();
-    }
-    for (const operation of [
-      'worker.git.push',
-      'worker.git.fetch',
-      'worker.git.pull',
+  it('is sent once, only by the request it was leased for', async () => {
+    for (const [purpose, operations] of [
+      ['github-api', READS],
+      ['github-api-write', WRITES],
     ] as const)
-      expect(
-        await leases.mint({
-          ...writeRequest('core.pullRequest.merge'),
-          audience: { operation, key: 'dispatch-one' },
-        }),
-      ).toEqual({ kind: 'refused', reason: 'purpose' });
+      for (const operation of operations) {
+        const request = ask(purpose, operation);
+        await yields(lease(leases, request), [
+          { kind: 'delivered', value: 'test-only-pat' },
+          refused('consumed'),
+        ]);
+        for (const recipient of [
+          ask(purpose, operation, 'dispatch-two'),
+          ask(purpose, READS[operation === READS[0] ? 1 : 0]),
+        ])
+          expect((await lease(leases, request, recipient))[0]).toEqual(
+            refused('audience'),
+          );
+      }
+    await yields(
+      leases.mint(ask('github-api', READS[0], ' ')),
+      refused('audience'),
+    );
   });
 
-  it('leases a write operation under github-api, never under a Git purpose', async () => {
-    for (const operation of WRITES) {
-      const minted = await leases.mint({
-        ...writeRequest(operation),
-        purpose: 'github-api',
-      });
-      expect(minted.kind).toBe('minted');
-      if (minted.kind === 'minted') minted.lease.revoke();
+  it('is never leased to Git for a GitHub request, nor to GitHub for a Git one', async () => {
+    for (const purpose of ['github-api', 'github-api-write'] as const) {
+      for (const operation of [...READS, ...WRITES])
+        expect(await leases.mint(ask(purpose, operation))).toMatchObject({
+          kind: 'minted',
+        });
+      for (const operation of GIT)
+        await yields(leases.mint(ask(purpose, operation)), refused('purpose'));
     }
     for (const purpose of ['git-push', 'git-fetch'] as const)
-      for (const operation of WRITES)
-        expect(
-          await leases.mint({ ...writeRequest(operation), purpose }),
-        ).toEqual({ kind: 'refused', reason: 'purpose' });
+      for (const operation of [...READS, ...WRITES])
+        await yields(leases.mint(ask(purpose, operation)), refused('purpose'));
   });
-});
 
-// CAN-10265 CF-0b: the owned PAT row serves the same purposes from the vault
-// and its custody journal, with no sidecar fence; reserved until CAN-4736.
-describe('the owned PAT row (CF-0b)', () => {
-  it('leases github-api from the vault-owned copy and keeps the Git purposes apart', async () => {
-    const dir = storeFolder();
-    const store = await dir.opened();
-    const read = await openVaultReadRepository({
-      store,
-      slots: createFakeSecretProtection({ backend: 'macos_keychain' }).port,
-      signal: new AbortController().signal,
-      clock: storeFixtureClock,
+  it('is leased from the vault once its old file is gone', async () => {
+    const row = GITHUB_PAT_OWNED_FAMILY_ROW;
+    const journal = vault.openFamilyJournal(row.family);
+    if (!journal) throw new Error('No custody journal');
+    const writer = vault.writer(row.family);
+    let generation: string | null = 'one';
+    const owned = createVaultFamilyAuthority<GitHubCredentialPurpose>({
+      row: { ...row, state: 'active' },
+      identity,
+      repository: () => Promise.resolve(vault.repository),
+      probeKeyIfDue: () => vault.probeKeyIfDue(),
+      writer: () => Promise.resolve(writer),
+      journal: () => Promise.resolve(journal),
+      legacyGeneration: () => Promise.resolve(generation),
     });
-    if (read.kind !== 'opened') throw new Error('Vault did not open');
-    const reader = read.vault;
-    try {
-      const journal = reader.openFamilyJournal('github-pat.owned');
-      if (!journal) throw new Error('No custody journal');
-      const writer = reader.writer('github-pat.owned');
-      let generation: string | null = 'one';
-      const owned = createVaultFamilyAuthority<GitHubCredentialPurpose>({
-        row: { ...GITHUB_PAT_OWNED_FAMILY_ROW, state: 'active' },
-        identity,
-        repository: () => Promise.resolve(reader.repository),
-        probeKeyIfDue: () => reader.probeKeyIfDue(),
-        writer: () => Promise.resolve(writer),
-        journal: () => Promise.resolve(journal),
-        legacyGeneration: () => Promise.resolve(generation),
-      });
-      expect(
-        await owned.set({
-          source: identity,
-          legacyGeneration: 'one',
-          material: Buffer.from('owned-pat'),
-        }),
-      ).toEqual({ kind: 'committed' });
-      // Owned: the legacy file going away does not drop the vault copy.
-      generation = null;
-      const ownedLeases = createGitHubCredentialLeasePort({ source: owned });
-      const request = readRequest('core.pullRequest.get');
-      const minted = await ownedLeases.mint(request);
-      if (minted.kind !== 'minted') throw new Error(minted.reason);
-      const seen: string[] = [];
-      expect(
-        await minted.lease.deliver(request, (material) => {
-          seen.push(Buffer.from(material).toString());
-          return 'sent';
-        }),
-      ).toEqual({ kind: 'delivered', value: 'sent' });
-      expect(seen).toEqual(['owned-pat']);
-      for (const purpose of ['git-push', 'git-fetch'] as const)
-        expect(await ownedLeases.mint({ ...request, purpose })).toEqual({
-          kind: 'refused',
-          reason: 'purpose',
-        });
-      // The mirror PAT beside it is untouched: its own family and sidecar.
-      const mirrored = await leases.mint(readRequest('core.pullRequest.list'));
-      if (mirrored.kind !== 'minted') throw new Error(mirrored.reason);
-      expect(
-        await mirrored.lease.deliver(
-          readRequest('core.pullRequest.list'),
-          (material) => Buffer.from(material).toString(),
-        ),
-      ).toEqual({ kind: 'delivered', value: 'test-only-pat' });
-    } finally {
-      reader.dispose();
-      store.close();
-      dir.remove();
-    }
+    await save(owned, 'owned-pat');
+    generation = null;
+    const [sent] = await lease(
+      createGitHubCredentialLeasePort({ source: owned }),
+      ask('github-api', READS[0]),
+    );
+    expect(sent).toEqual({ kind: 'delivered', value: 'owned-pat' });
   });
 });
 
-// CAN-10601: the Copilot vault pilot's P4–P8 lifecycle, cited by the
-// CAN-5851, CAN-5913, CAN-6836 and CAN-6837 inventories. The authority and
-// the pilot state are core-runtime; the local recipient host is covered in
-// packages/copilot-recipient/src/__tests__/recipient-boundary.test.ts.
-const COPILOT_ACCESS = 'copilot-access-sentinel';
-const COPILOT_REFRESH = 'copilot-refresh-sentinel';
-const COPILOT_NOW = Date.parse('2026-11-06T10:00:00Z');
-const COPILOT_SOURCE = {
-  brand: 'canopy',
-  build: 'internal',
-  sourceFlavor: 'canopy-internal',
-  sourceMode: 'development',
-  slot: 'copilot-account',
-  generation: 'ciphertext-generation-1',
-} as const;
-
-function copilotGrant(suffix = '', expiresIn = 7_200_000): CopilotVaultGrant {
-  return {
+describe('Copilot account', () => {
+  const ACCESS = 'copilot-access-sentinel';
+  const REFRESH = 'copilot-refresh-sentinel';
+  const NOW = Date.parse('2026-11-06T10:00:00Z');
+  const ACCOUNT = { host: 'github.com', login: 'pilot', id: '123' };
+  const removed = { kind: 'removed' };
+  const blocked = (reason: string): object => ({ kind: 'blocked', reason });
+  const grant = (suffix = '', expiresIn = 7_200_000): CopilotVaultGrant => ({
     version: 1,
     clientId: 'client',
-    host: 'github.com',
-    login: 'pilot',
-    id: '123',
-    accessToken: COPILOT_ACCESS + suffix,
-    refreshToken: COPILOT_REFRESH + suffix,
-    accessTokenExpiresAt: new Date(COPILOT_NOW + expiresIn).toISOString(),
-    refreshTokenExpiresAt: new Date(
-      COPILOT_NOW + 30 * 86_400_000,
-    ).toISOString(),
-  };
-}
-function readyHead(result: CopilotGrantResult): CopilotGrantHead {
-  if (result.kind !== 'ready')
-    throw new Error(`Expected ready, got ${result.kind}`);
-  return result.head;
-}
-function pendingOperation(result: CopilotGrantResult): string {
-  if (result.kind !== 'pending')
-    throw new Error(`Expected pending, got ${result.kind}`);
-  return result.operationId;
-}
-function settles<T>(): { promise: Promise<T>; resolve(value: T): void } {
-  let resolve: (value: T) => void = () => {
-    throw new Error('Not initialized');
-  };
-  const promise = new Promise<T>((done) => {
-    resolve = done;
+    ...ACCOUNT,
+    accessToken: ACCESS + suffix,
+    refreshToken: REFRESH + suffix,
+    accessTokenExpiresAt: new Date(NOW + expiresIn).toISOString(),
+    refreshTokenExpiresAt: new Date(NOW + 30 * 86_400_000).toISOString(),
   });
-  return { promise, resolve };
-}
-function expectNoCopilotSecrets(value: unknown): void {
-  const encoded = JSON.stringify(value);
-  expect(encoded).not.toContain(COPILOT_ACCESS);
-  expect(encoded).not.toContain(COPILOT_REFRESH);
-}
-/** JSON renders a Uint8Array as numeric keys, so stored bytes are searched as bytes. */
-function expectNoCopilotSecretBytes(bytes: Uint8Array): void {
-  const raw = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  expect(raw.includes(Buffer.from(COPILOT_ACCESS))).toBe(false);
-  expect(raw.includes(Buffer.from(COPILOT_REFRESH))).toBe(false);
-}
-type RefreshOutcome = Awaited<
-  ReturnType<CopilotGrantAuthorityOptions['refresh']>
->;
-
-interface CopilotHarness {
-  readonly memory: ReturnType<typeof createMemoryVaultRepository>;
-  readonly repository: VaultRepository;
-  readonly options: CopilotGrantAuthorityOptions;
-  readonly confirm: jest.MockedFunction<
-    CopilotGrantAuthorityOptions['selection']['confirm']
-  >;
-  readonly deliver: jest.MockedFunction<
-    CopilotGrantAuthorityOptions['recipient']['deliver']
-  >;
-  readonly probe: jest.MockedFunction<CopilotGrantAuthorityOptions['probe']>;
-  readonly refresh: jest.MockedFunction<
-    CopilotGrantAuthorityOptions['refresh']
-  >;
-  readonly put: jest.MockedFunction<VaultFamilyWriter['put']>;
-  readonly deletion: jest.MockedFunction<VaultFamilyWriter['delete']>;
-  readonly writerFactory: jest.Mock<Promise<VaultFamilyWriter>, []>;
-  create(): CopilotVaultGrantAuthority;
-  state(): CopilotAuthorityRecord;
-  block(reason?: 'locked' | 'corrupt' | 'unavailable'): void;
-  failCAS(): void;
-  losePut(): void;
-  writesSettled(): Promise<PromiseSettledResult<unknown>[]>;
-}
-
-/** A P4 authority over a memory (or real) repository and an in-memory journal. */
-function copilotHarness(base?: {
-  repository: VaultRepository;
-  writer: VaultFamilyWriter;
-  probeKeyIfDue(): Promise<void>;
-}): CopilotHarness {
-  const memory = createMemoryVaultRepository();
-  const raw = base?.writer ?? memory.writer('copilot-account');
-  let state: CopilotAuthorityRecord = {
-    version: 1,
-    sequence: 0,
-    head: null,
-    mutation: null,
-    removal: null,
-    completed: null,
+  const bytes = (value: unknown): Uint8Array =>
+    new TextEncoder().encode(
+      typeof value === 'string' ? value : JSON.stringify(value),
+    );
+  const headOf = (result: CopilotGrantResult): CopilotGrantHead => {
+    if (result.kind !== 'ready') throw new Error(`Not ready: ${result.kind}`);
+    return result.head;
   };
-  let block: 'locked' | 'corrupt' | 'unavailable' | undefined;
-  let failCAS = false;
-  let losePut = false;
-  const resolutions = new Map<
-    string,
-    Awaited<ReturnType<CopilotAuthorityJournal['reconcile']>>
-  >();
-  const writes: Promise<unknown>[] = [];
-  const source = base?.repository ?? memory.repository;
-  const repository: VaultRepository = {
-    ...source,
-    get: async (ref) =>
-      block ? { kind: 'blocked', reason: block } : source.get(ref),
+  const pendingOf = (result: CopilotGrantResult): string => {
+    if (result.kind !== 'pending')
+      throw new Error(`Not pending: ${result.kind}`);
+    return result.operationId;
   };
-  const put = jest.fn(
-    async (
-      request: Parameters<VaultFamilyWriter['put']>[0],
-    ): Promise<VaultPutOutcome> => {
-      resolutions.set(request.idempotencyKey, { kind: 'unconfirmed' });
-      const result = await raw.put(request);
-      if (result.kind === 'committed') {
-        resolutions.set(request.idempotencyKey, {
-          kind: 'committed',
-          pin: result.pin,
+  const expectNoTokens = (content: string | Buffer): void => {
+    expect(content.includes(ACCESS)).toBe(false);
+    expect(content.includes(REFRESH)).toBe(false);
+  };
+  const stored = (): ReturnType<typeof vault.repository.list> =>
+    vault.repository.list();
+
+  let state: CopilotPilotState;
+  beforeEach(() => {
+    state = vault.openCopilotPilotState({
+      kind: 'initialize-unused',
+      hostFence: 'absent',
+    });
+  });
+  async function restart(): Promise<void> {
+    close();
+    await open();
+    state = vault.openCopilotPilotState({ kind: 'existing' });
+  }
+
+  type Options = CopilotGrantAuthorityOptions;
+  type Mock<F extends (...args: never[]) => unknown> = jest.Mock<
+    ReturnType<F>,
+    Parameters<F>
+  >;
+  const mock = <F extends (...args: never[]) => unknown>(
+    run: (...args: Parameters<F>) => ReturnType<F>,
+  ): Mock<F> => jest.fn(run);
+  type Put = (run: () => Promise<VaultPutOutcome>) => Promise<VaultPutOutcome>;
+  interface Provider {
+    readonly probe: Mock<Options['probe']>;
+    readonly refresh: Mock<Options['refresh']>;
+    readonly confirm: Mock<Options['selection']['confirm']>;
+    readonly deliver: Mock<Options['recipient']['deliver']>;
+    readonly materials: Uint8Array[];
+    readonly writes: Promise<unknown>[];
+    readonly deletes: unknown[];
+    readonly connect: (
+      selection?: Partial<Options['selection']>,
+    ) => CopilotVaultGrantAuthority;
+    onPut: Put;
+    unreadable: 'locked' | 'corrupt' | 'unavailable' | null;
+    failRecord: boolean;
+  }
+  function provider(): Provider {
+    const made: Provider = {
+      probe: mock<Options['probe']>(() => Promise.resolve()),
+      refresh: mock<Options['refresh']>(() =>
+        Promise.resolve({ kind: 'success', grant: grant('-next') }),
+      ),
+      confirm: jest.fn((request) =>
+        Promise.resolve({
+          kind: 'confirmed',
+          receipt: {
+            ...structuredClone(request),
+            pinGeneration: `pin-${request.operationId}`,
+          },
+        }),
+      ),
+      deliver: jest.fn(),
+      materials: [],
+      writes: [],
+      deletes: [],
+      onPut: (run) => run(),
+      unreadable: null,
+      failRecord: false,
+      connect: (selection) => {
+        const { writer, journal } = state;
+        const { repository } = vault;
+        return createCopilotVaultGrantAuthority({
+          repository: () =>
+            Promise.resolve({
+              list: () => repository.list(),
+              admit: (pin) => repository.admit(pin),
+              status: () => repository.status(),
+              get: (ref) =>
+                made.unreadable
+                  ? Promise.resolve({
+                      kind: 'blocked',
+                      reason: made.unreadable,
+                    })
+                  : repository.get(ref),
+            }),
+          writer: () =>
+            Promise.resolve({
+              family: writer.family,
+              put: (request) => {
+                made.materials.push(request.material);
+                const putting = made.onPut(() => writer.put(request));
+                made.writes.push(putting);
+                return putting;
+              },
+              delete: (request) => {
+                made.deletes.push(request);
+                return writer.delete(request);
+              },
+            }),
+          probeKeyIfDue: () => vault.probeKeyIfDue(),
+          journal: {
+            lifetime: journal.lifetime,
+            read: () => journal.read(),
+            reconcile: (id) => journal.reconcile(id),
+            compareExchange: (sequence, next) => {
+              if (!made.failRecord)
+                return journal.compareExchange(sequence, next);
+              made.failRecord = false;
+              return Promise.reject(new Error(REFRESH));
+            },
+          },
+          probe: made.probe,
+          refresh: made.refresh,
+          selection: {
+            confirm: made.confirm,
+            disable: () => Promise.resolve({ kind: 'disabled' }),
+            ...selection,
+          },
+          recipient: {
+            admitted: () => true,
+            deliver: made.deliver,
+            revoke: () => undefined,
+          },
+          now: () => NOW,
         });
-        if (losePut) {
-          losePut = false;
-          return { kind: 'outcome_unknown', ref: result.pin.ref };
-        }
-      } else if (result.kind === 'unavailable')
-        resolutions.set(request.idempotencyKey, { kind: 'retryable' });
-      else if (result.kind !== 'outcome_unknown')
-        resolutions.set(request.idempotencyKey, { kind: 'not_accepted' });
-      return result;
-    },
-  );
-  const deletion = jest.fn(
-    (request: Parameters<VaultFamilyWriter['delete']>[0]) =>
-      raw.delete(request),
-  );
-  const writer: VaultFamilyWriter = {
-    family: 'copilot-account',
-    put(request) {
-      const task = put(request);
-      writes.push(task);
-      return task;
-    },
-    delete: deletion,
-  };
-  const journal: CopilotAuthorityJournal = {
-    lifetime: { isExclusive: () => true },
-    read: () => Promise.resolve(structuredClone(state)),
-    compareExchange: (sequence, next) => {
-      if (failCAS) {
-        failCAS = false;
-        return Promise.reject(new Error(COPILOT_REFRESH));
-      }
-      if (sequence !== state.sequence) return Promise.resolve(false);
-      state = structuredClone(next);
-      return Promise.resolve(true);
-    },
-    reconcile: (id) =>
-      Promise.resolve(resolutions.get(id) ?? { kind: 'not_accepted' }),
-  };
-  const confirm = jest.fn<
-    ReturnType<CopilotGrantAuthorityOptions['selection']['confirm']>,
-    Parameters<CopilotGrantAuthorityOptions['selection']['confirm']>
-  >((request) =>
-    Promise.resolve({
-      kind: 'confirmed',
-      receipt: {
-        ...structuredClone(request),
-        pinGeneration: `pin-${request.operationId}`,
       },
-    }),
-  );
-  const disable = jest
-    .fn<
-      ReturnType<CopilotGrantAuthorityOptions['selection']['disable']>,
-      Parameters<CopilotGrantAuthorityOptions['selection']['disable']>
-    >()
-    .mockResolvedValue({ kind: 'disabled' });
-  const deliver = jest.fn<
-    ReturnType<CopilotGrantAuthorityOptions['recipient']['deliver']>,
-    Parameters<CopilotGrantAuthorityOptions['recipient']['deliver']>
-  >();
-  const probe = jest
-    .fn<
-      ReturnType<CopilotGrantAuthorityOptions['probe']>,
-      Parameters<CopilotGrantAuthorityOptions['probe']>
-    >()
-    .mockResolvedValue(undefined);
-  const refresh = jest
-    .fn<
-      ReturnType<CopilotGrantAuthorityOptions['refresh']>,
-      Parameters<CopilotGrantAuthorityOptions['refresh']>
-    >()
-    .mockResolvedValue({ kind: 'success', grant: copilotGrant('-next') });
-  const writerFactory = jest.fn<Promise<VaultFamilyWriter>, []>(() =>
-    Promise.resolve(writer),
-  );
-  const options: CopilotGrantAuthorityOptions = {
-    repository: () => Promise.resolve(repository),
-    writer: writerFactory,
-    probeKeyIfDue: () => (base ? base.probeKeyIfDue() : Promise.resolve()),
-    journal,
-    selection: { confirm, disable },
-    probe,
-    refresh,
-    recipient: { deliver, admitted: () => true, revoke: jest.fn() },
-    now: () => COPILOT_NOW,
+    };
+    return made;
+  }
+  type Refreshed = Awaited<ReturnType<Options['refresh']>>;
+  const held = (
+    github: Provider,
+  ): { started: Promise<void>; answer: (value: Refreshed) => void } => {
+    const started = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<Refreshed>();
+    github.refresh.mockImplementationOnce(() => {
+      started.resolve();
+      return answer.promise;
+    });
+    return { started: started.promise, answer: answer.resolve };
   };
-  return {
-    memory,
-    repository,
-    options,
-    confirm,
-    deliver,
-    probe,
-    refresh,
-    put,
-    deletion,
-    writerFactory,
-    create: (): CopilotVaultGrantAuthority =>
-      createCopilotVaultGrantAuthority(options),
-    state: (): CopilotAuthorityRecord => structuredClone(state),
-    block(reason?: 'locked' | 'corrupt' | 'unavailable'): void {
-      block = reason;
-    },
-    failCAS(): void {
-      failCAS = true;
-    },
-    losePut(): void {
-      losePut = true;
-    },
-    writesSettled: (): Promise<PromiseSettledResult<unknown>[]> =>
-      Promise.allSettled(writes),
-  };
-}
+  const renewed: Refreshed = { kind: 'success', grant: grant('-next') };
+  const setUp = async (
+    authority: CopilotVaultGrantAuthority,
+    expiresIn?: number,
+  ): Promise<CopilotGrantHead> =>
+    headOf(await authority.create(grant('', expiresIn), 'setup'));
 
-const COPILOT_ACCOUNT = { host: 'github.com', login: 'pilot', id: '123' };
-const RETIRED_SETUP = { operationId: 'retire', epoch: 'retired-epoch' };
-/** The disabled receipt a lineage composition retired with a disconnect. */
-function retiredPredecessor(vaultId: string): CopilotHostSelection {
-  return {
-    version: 1,
-    identity: {
-      operationId: 'retired-setup',
-      epoch: RETIRED_SETUP.epoch,
-      account: COPILOT_ACCOUNT,
-      origin: 'setup',
-    },
-    pinGeneration: 'predecessor-nonce',
-    pin: { ref: { vaultId, entryId: 'retired-entry' }, revision: 1 },
-    state: 'disabled',
-  };
-}
-/** The v2 record that disconnect leaves: the completed delete and its retired witness. */
-function retiredRecord(vaultId: string): CopilotAuthorityRecord {
-  return {
-    version: 2,
-    sequence: 1,
-    head: null,
-    mutation: null,
-    removal: null,
-    completed: { ...RETIRED_SETUP, kind: 'delete' },
-    setupLineage: {
-      version: 1,
-      predecessor: retiredPredecessor(vaultId),
-      successor: RETIRED_SETUP,
-      phase: 'retired',
-      successorGeneration: null,
-    },
-  };
-}
-/** The setup successor's own disabled receipt, as the host reports it after a cancellation. */
-function successorReceipt(
-  successor: { operationId: string; epoch: string },
-  pinGeneration: string,
-): CopilotHostSelection {
-  return {
-    version: 1,
-    identity: { ...successor, account: COPILOT_ACCOUNT, origin: 'setup' },
-    pinGeneration,
-    pin: null,
-    state: 'disabled',
-  };
-}
-
-describe('Copilot authority demand, renewal and rejection clear (CAN-10601)', () => {
-  it('probes before its durable create, publishes one pin, and demand admits it without provider contact', async () => {
-    const h = copilotHarness();
-    const authority = h.create();
-    const putsAtProbe: number[] = [];
-    h.probe.mockImplementation(() => {
-      putsAtProbe.push(h.put.mock.calls.length);
+  it('is checked with GitHub, then stored only encrypted, and works after a restart', async () => {
+    const github = provider();
+    const authority = github.connect();
+    github.probe.mockImplementation(() => {
+      expect(github.materials).toEqual([]);
       return Promise.resolve();
     });
-    const head = readyHead(await authority.create(copilotGrant(), 'setup'));
-    expect(putsAtProbe).toEqual([0]);
-    expect(h.confirm).toHaveBeenCalledWith(
+    const head = await setUp(authority);
+    expect(github.confirm).toHaveBeenCalledWith(
       expect.objectContaining({ pin: head.pin, operationId: head.operationId }),
     );
-    expect(await authority.demand()).toEqual({ kind: 'ready', head });
-    expect(await authority.present('recipient', head.epoch)).toEqual(
-      expect.objectContaining({ kind: 'delivered', committedPin: head.pin }),
-    );
-    expect(h.deliver).toHaveBeenLastCalledWith(
-      'recipient',
-      COPILOT_ACCESS,
-      COPILOT_NOW + 7_200_000,
-    );
-    expect(h.refresh).not.toHaveBeenCalled();
-    expect(h.writerFactory).toHaveBeenCalledTimes(1);
+    const files = readdirSync(folder.root, {
+      recursive: true,
+      withFileTypes: true,
+    }).filter((entry) => entry.isFile());
+    expect(files.length).toBeGreaterThan(0);
+    for (const { parentPath, name } of files)
+      expectNoTokens(readFileSync(join(parentPath, name)));
+    expect(github.materials[0].every((byte) => byte === 0)).toBe(true);
+    await restart();
+    const restarted = github.connect();
+    await yields(restarted.status(), { kind: 'ready', head });
+    await yields(restarted.demand(), { kind: 'ready', head });
+    expect(await restarted.present('recipient', head.epoch)).toMatchObject({
+      kind: 'delivered',
+      committedPin: head.pin,
+    });
+    expect(github.deliver.mock.calls).toEqual([
+      ['recipient', ACCESS, NOW + 7_200_000],
+    ]);
+    expect(github.refresh).not.toHaveBeenCalled();
   });
 
-  it('renews at the one-hour boundary with one refresh for concurrent demand and commits the successor revision', async () => {
-    const h = copilotHarness();
-    const authority = h.create();
-    const head = readyHead(
-      await authority.create(copilotGrant('', 3_600_000), 'setup'),
-    );
-    const started = settles<void>();
-    const response = settles<RefreshOutcome>();
-    h.refresh.mockImplementationOnce(() => {
-      started.resolve();
-      return response.promise;
-    });
-    const calls = Array.from({ length: 8 }, () =>
+  it('is renewed once in its last hour, however many ask', async () => {
+    const github = provider();
+    const authority = github.connect();
+    const head = await setUp(authority, 3_600_000);
+    const refresh = held(github);
+    const asking = Array.from({ length: 8 }, () =>
       authority.present('recipient', head.epoch),
     );
-    await started.promise;
-    response.resolve({ kind: 'success', grant: copilotGrant('-next') });
-    const results = await Promise.all(calls);
-    expect(results.every((result) => result.kind === 'delivered')).toBe(true);
-    expect(h.refresh).toHaveBeenCalledTimes(1);
-    expect(h.deliver).toHaveBeenLastCalledWith(
+    await refresh.started;
+    refresh.answer(renewed);
+    for (const answer of await Promise.all(asking))
+      expect(answer.kind).toBe('delivered');
+    expect(github.deliver).toHaveBeenLastCalledWith(
       'recipient',
-      COPILOT_ACCESS + '-next',
-      COPILOT_NOW + 7_200_000,
+      `${ACCESS}-next`,
+      NOW + 7_200_000,
     );
-    await h.writesSettled();
-    const renewed = readyHead(
-      await authority.resume(pendingOperation(await authority.status())),
+    await Promise.all(github.writes);
+    const next = headOf(
+      await authority.resume(pendingOf(await authority.status())),
     );
-    expect(h.refresh).toHaveBeenCalledTimes(1);
-    expect(renewed.epoch).toBe(head.epoch);
-    expect(renewed.pin).toEqual({
-      ref: head.pin.ref,
-      revision: head.pin.revision + 1,
+    expect(github.refresh).toHaveBeenCalledTimes(1);
+    expect(next).toMatchObject({
+      epoch: head.epoch,
+      pin: { ref: head.pin.ref, revision: head.pin.revision + 1 },
     });
   });
 
-  it('delivers the retained successor while its put is held, then resumes the same operation', async () => {
-    const h = copilotHarness();
-    const authority = h.create();
-    const head = readyHead(
-      await authority.create(copilotGrant('', 1), 'setup'),
-    );
-    const hold = h.memory.holdNextCommit();
-    expect(await authority.present('recipient', head.epoch)).toEqual({
-      kind: 'delivered',
-      expiresAt: COPILOT_NOW + 7_200_000,
-      committedPin: null,
-    });
-    expect((await authority.present('recipient', head.epoch)).kind).toBe(
-      'delivered',
-    );
-    expect(h.refresh).toHaveBeenCalledTimes(1);
-    const operationId = pendingOperation(await authority.status());
-    hold.release({ kind: 'committed' });
-    await h.writesSettled();
-    const successor = readyHead(await authority.resume(operationId));
-    expect(successor.pin.revision).toBe(head.pin.revision + 1);
-  });
-
-  it('a rejected refresh clears the account with a revision-bound delete; a lost response retries only on the next demand', async () => {
-    const h = copilotHarness();
-    const authority = h.create();
-    const head = readyHead(
-      await authority.create(copilotGrant('', -1), 'setup'),
-    );
-    h.refresh.mockResolvedValueOnce({ kind: 'lost' });
-    expect(await authority.present('recipient', head.epoch)).toEqual({
-      kind: 'blocked',
-      reason: 'network',
-    });
-    expect(h.refresh).toHaveBeenCalledTimes(1);
-    expect(h.deletion).not.toHaveBeenCalled();
-    h.refresh.mockResolvedValueOnce({ kind: 'rejected' });
-    expect(await authority.present('recipient', head.epoch)).toEqual({
-      kind: 'blocked',
-      reason: 'expired',
-    });
-    expect(h.refresh).toHaveBeenCalledTimes(2);
-    expect(h.refresh.mock.calls[1]?.[0].refreshToken).toBe(COPILOT_REFRESH);
-    const anyKey: unknown = expect.any(String);
-    expect(h.deletion).toHaveBeenCalledWith({
-      ref: head.pin.ref,
-      expectedRevision: head.pin.revision,
-      idempotencyKey: anyKey,
-    });
-    expect(h.state().head).toBeNull();
-    expect(await h.repository.list()).toEqual([]);
-    expect(h.deliver).not.toHaveBeenCalled();
-  });
-
-  it('keeps a genuine rejection across a failed journal write instead of replaying the refresh', async () => {
-    const h = copilotHarness();
-    const authority = h.create();
-    const head = readyHead(
-      await authority.create(copilotGrant('', -1), 'setup'),
-    );
-    h.refresh.mockImplementationOnce(() => {
-      h.failCAS();
-      return Promise.resolve({ kind: 'rejected' });
-    });
-    expect(await authority.present('recipient', head.epoch)).toEqual({
-      kind: 'blocked',
-      reason: 'unavailable',
-    });
-    expect(await authority.present('recipient', head.epoch)).toEqual({
-      kind: 'blocked',
-      reason: 'expired',
-    });
-    expect(h.refresh).toHaveBeenCalledTimes(1);
-    expect(h.deletion).toHaveBeenCalledTimes(1);
-  });
-
-  it('never returns grants in authority results, journal records, pin requests or any core.vault.* result', async () => {
-    const h = copilotHarness();
-    const authority = h.create();
-    const result = await authority.create(copilotGrant(), 'setup');
-    const head = readyHead(result);
-    const delivered = await authority.present('recipient', head.epoch);
-    const row = (await h.repository.list())[0];
-    if (!row) throw new Error('Missing metadata');
-    const planted = {
-      accessToken: COPILOT_ACCESS,
-      refreshToken: COPILOT_REFRESH,
-      grant: copilotGrant(),
+  it('serves a renewed token while it is still being saved', async () => {
+    const github = provider();
+    const authority = github.connect();
+    const head = await setUp(authority, 1);
+    const saving = Promise.withResolvers<void>();
+    github.onPut = async (run): Promise<VaultPutOutcome> => {
+      await saving.promise;
+      return run();
     };
+    for (let count = 0; count < 2; count++)
+      await yields(authority.present('recipient', head.epoch), {
+        kind: 'delivered',
+        expiresAt: NOW + 7_200_000,
+        committedPin: null,
+      });
+    expect(github.refresh).toHaveBeenCalledTimes(1);
+    const operationId = pendingOf(await authority.status());
+    saving.resolve();
+    await Promise.all(github.writes);
+    expect(headOf(await authority.resume(operationId)).pin.revision).toBe(
+      head.pin.revision + 1,
+    );
+  });
+
+  it.each([false, true])(
+    'is removed when GitHub rejects it, but not when its answer is lost (record write fails: %s)',
+    async (failRecord) => {
+      const github = provider();
+      const authority = github.connect();
+      const head = await setUp(authority, -1);
+      const present = (): ReturnType<typeof authority.present> =>
+        authority.present('recipient', head.epoch);
+      github.refresh.mockResolvedValueOnce({ kind: 'lost' });
+      await yields(present(), blocked('network'));
+      expect(github.deletes).toEqual([]);
+      github.refresh.mockImplementationOnce(({ refreshToken }) => {
+        expect(refreshToken).toBe(REFRESH);
+        github.failRecord = failRecord;
+        return Promise.resolve({ kind: 'rejected' });
+      });
+      if (failRecord) await yields(present(), blocked('unavailable'));
+      await yields(present(), blocked('expired'));
+      expect(github.refresh).toHaveBeenCalledTimes(2);
+      expect(github.deletes).toMatchObject([
+        { ref: head.pin.ref, expectedRevision: head.pin.revision },
+      ]);
+      expect(state.read().authority.head).toBeNull();
+      await yields(stored(), []);
+      expect(github.deliver).not.toHaveBeenCalled();
+    },
+  );
+
+  it('never shows its tokens in a result', async () => {
+    const github = provider();
+    const authority = github.connect();
+    const created = await authority.create(grant(), 'setup');
+    const { epoch, pin } = headOf(created);
+    const [row] = await stored();
+    const planted = { ...grant(), grant: grant() };
     const queries = CORE_VAULT_QUERY_DEFINITIONS;
     const instructions = CORE_VAULT_INSTRUCTION_DEFINITIONS;
     for (const output of [
-      result,
-      delivered,
-      h.state(),
-      h.confirm.mock.calls,
-      VaultEntryMetadataSchema.parse({ ...row, ...planted }),
+      created,
+      await authority.present('recipient', epoch),
+      state.read(),
+      store.readCopilotAuthority(),
+      github.confirm.mock.calls,
+      ...[
+        VaultEntryMetadataSchema,
+        queries['core.vault.entry.get'].result,
+        instructions['core.vault.entry.put'].result,
+      ].map((schema) => schema.parse({ ...row, ...planted })),
       queries['core.vault.status.get'].result.parse({
-        ...h.repository.status(),
+        ...vault.repository.status(),
         ...planted,
       }),
-      queries['core.vault.entry.get'].result.parse({ ...row, ...planted }),
       queries['core.vault.entry.list'].result.parse({
         items: [{ ...row, ...planted }],
         nextCursor: null,
         ...planted,
       }),
-      instructions['core.vault.entry.put'].result.parse({ ...row, ...planted }),
       instructions['core.vault.entry.delete'].result.parse({
-        ref: head.pin.ref,
-        tombstoneRevision: head.pin.revision + 1,
+        ref: pin.ref,
+        tombstoneRevision: pin.revision + 1,
         revokedGrantCount: 0,
         ...planted,
       }),
     ])
-      expectNoCopilotSecrets(output);
-  });
-});
-
-describe('Copilot setup and pin recovery after restart (CAN-10601)', () => {
-  it('reconciles a lost create result after restart before publishing any pin', async () => {
-    const h = copilotHarness();
-    h.losePut();
-    const operationId = pendingOperation(
-      await h.create().create(copilotGrant(), 'setup'),
-    );
-    expect(h.confirm).not.toHaveBeenCalled();
-    const head = readyHead(await h.create().resume(operationId));
-    expect(head.operationId).toBe(operationId);
-    expect(h.put).toHaveBeenCalledTimes(1);
-    expect(h.confirm).toHaveBeenCalledTimes(1);
-    expect(await h.repository.list()).toHaveLength(1);
+      expectNoTokens(JSON.stringify(output));
   });
 
-  it('a lost pin acknowledgement resumes the same operation without a second probe, create or compensation', async () => {
-    const h = copilotHarness();
-    h.confirm.mockResolvedValueOnce({ kind: 'unconfirmed' });
-    const authority = h.create();
-    expect(await authority.create(copilotGrant(), 'setup')).toEqual({
-      kind: 'blocked',
-      reason: 'unconfirmed',
-    });
-    const operationId = pendingOperation(await authority.status());
-    expect(
-      await authority.present('recipient', h.state().mutation?.epoch ?? ''),
-    ).toEqual({ kind: 'blocked', reason: 'changed' });
-    const head = readyHead(await h.create().resume(operationId));
-    expect(head.operationId).toBe(operationId);
-    expect(h.probe).toHaveBeenCalledTimes(1);
-    expect(h.put).toHaveBeenCalledTimes(1);
-    expect(h.deletion).not.toHaveBeenCalled();
-    expect(h.confirm.mock.calls[0]).toEqual(h.confirm.mock.calls[1]);
+  it.each(['save', 'selection'])(
+    'finishes setting up after a restart when the answer to its %s was lost',
+    async (lost) => {
+      const github = provider();
+      if (lost === 'save')
+        github.onPut = async (
+          run,
+        ): Promise<
+          | {
+              readonly kind: 'blocked';
+              readonly reason: Exclude<VaultBlockReason, 'expired'>;
+            }
+          | VaultMutationFailure
+        > => {
+          const result = await run();
+          return result.kind === 'committed'
+            ? { kind: 'outcome_unknown', ref: result.pin.ref }
+            : result;
+        };
+      else github.confirm.mockResolvedValueOnce({ kind: 'unconfirmed' });
+      const authority = github.connect();
+      await authority.create(grant(), 'setup');
+      const operationId = pendingOf(await authority.status());
+      const { mutation } = state.read().authority;
+      await yields(
+        authority.present('recipient', mutation?.epoch ?? ''),
+        blocked('changed'),
+      );
+      expect(github.confirm).toHaveBeenCalledTimes(lost === 'save' ? 0 : 1);
+      await restart();
+      const restarted = github.connect();
+      expect(headOf(await restarted.resume(operationId)).operationId).toBe(
+        operationId,
+      );
+      expect(github.probe).toHaveBeenCalledTimes(1);
+      expect(github.materials).toHaveLength(1);
+      expect(github.deletes).toEqual([]);
+      const [first, again = first] = github.confirm.mock.calls;
+      expect(again).toEqual(first);
+      expect(await stored()).toHaveLength(1);
+    },
+  );
+
+  const RETIRED = { operationId: 'retire', epoch: 'retired-epoch' };
+  const receiptFor = (
+    successor: { operationId: string; epoch: string },
+    pinGeneration: string,
+    pin: CopilotHostSelection['pin'] = null,
+  ): CopilotHostSelection => ({
+    version: 1,
+    identity: { ...successor, account: ACCOUNT, origin: 'setup' },
+    pinGeneration,
+    pin,
+    state: 'disabled',
+  });
+  const retired = (): CopilotAuthorityRecord & {
+    setupLineage: { predecessor: CopilotHostSelection };
+  } => ({
+    version: 2,
+    sequence: 1,
+    head: null,
+    mutation: null,
+    removal: null,
+    completed: { ...RETIRED, kind: 'delete' },
+    setupLineage: {
+      version: 1,
+      predecessor: receiptFor(
+        { ...RETIRED, operationId: 'retired-setup' },
+        'predecessor-nonce',
+        {
+          ref: {
+            vaultId: store.header?.vaultId ?? '',
+            entryId: 'retired-entry',
+          },
+          revision: 1,
+        },
+      ),
+      successor: RETIRED,
+      phase: 'retired',
+      successorGeneration: null,
+    },
   });
 
-  it('never saves an unprobed setup after restart, and cancels only a proven unaccepted operation', async () => {
-    const h = copilotHarness();
-    const probing = settles<void>();
-    const started = settles<void>();
-    h.probe.mockImplementationOnce(() => {
-      started.resolve();
-      return probing.promise;
-    });
-    const creating = h.create().create(copilotGrant(), 'setup');
-    await started.promise;
-    const operationId = pendingOperation(await h.create().status());
-    expect(await h.create().resume(operationId)).toEqual({
-      kind: 'blocked',
-      reason: 'unconfirmed',
-    });
-    expect(await h.create().cancel(operationId)).toEqual({ kind: 'removed' });
-    probing.resolve();
-    expect((await creating).kind).toBe('blocked');
-    expect(h.put).not.toHaveBeenCalled();
-  });
-
-  // CAN-7141: the setup intent mints its successor's nonce, and a cancellation
-  // after restart records the successor's own receipt only with that nonce.
-  it('binds a cancelled setup to the nonce minted with its intent, so a nonce-only survivor keeps the predecessor', async () => {
-    async function cancelAfterRestart(
-      survivorNonce: (minted: string) => string,
-    ): Promise<{
-      h: CopilotHarness;
-      predecessor: CopilotHostSelection;
-      survivor: CopilotHostSelection;
-      minted: string;
-    }> {
-      const h = copilotHarness();
-      const predecessor = retiredPredecessor('vault');
-      expect(
-        await h.options.journal.compareExchange(0, retiredRecord('vault')),
-      ).toBe(true);
-      let hostReceipt = predecessor;
-      h.options.selection.setupPredecessor =
-        (): Promise<CopilotHostSelection> => Promise.resolve(hostReceipt);
-      const atProbe: CopilotAuthorityRecord[] = [];
-      const probing = settles<void>();
-      const started = settles<void>();
-      h.probe.mockImplementationOnce(() => {
-        atProbe.push(h.state());
+  it.each([false, true])(
+    'can be cancelled before GitHub answers, and set up again only from the cancelled one (forged: %s)',
+    async (forged) => {
+      const github = provider();
+      const record = retired();
+      await yields(state.journal.compareExchange(0, record), true);
+      let receipt = record.setupLineage.predecessor;
+      const probing = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      github.probe.mockImplementationOnce(() => {
         started.resolve();
         return probing.promise;
       });
-      const creating = h.create().create(copilotGrant(), 'setup');
+      const selection: Partial<Options['selection']> = {
+        setupPredecessor: () => Promise.resolve(receipt),
+        cancelledReceipt: () => Promise.resolve(survivor),
+      };
+      const creating = github.connect(selection).create(grant(), 'setup');
       await started.promise;
-      const witness = atProbe[0]?.setupLineage;
-      if (witness?.phase !== 'creating' || !witness.successorGeneration)
-        throw new Error('The setup intent minted no nonce');
-      const survivor = successorReceipt(
+      const witness = state.read().authority.setupLineage;
+      const minted = witness?.successorGeneration;
+      if (!minted) throw new Error('The setup minted no nonce');
+      const survivor = receiptFor(
         witness.successor,
-        survivorNonce(witness.successorGeneration),
+        forged ? 'forged-nonce' : minted,
       );
-      h.options.selection.cancelledReceipt =
-        (): Promise<CopilotHostSelection> => Promise.resolve(survivor);
-      // The restarted process cancels the setup it finds pending.
-      const operationId = pendingOperation(await h.create().status());
-      expect(await h.create().cancel(operationId)).toEqual({ kind: 'removed' });
+      const restarted = github.connect(selection);
+      const operationId = pendingOf(await restarted.status());
+      await yields(restarted.resume(operationId), blocked('unconfirmed'));
+      await yields(github.connect(selection).cancel(operationId), removed);
       probing.resolve();
       expect((await creating).kind).toBe('blocked');
-      hostReceipt = survivor;
-      return { h, predecessor, survivor, minted: witness.successorGeneration };
-    }
-
-    const valid = await cancelAfterRestart((minted) => minted);
-    expect(valid.h.state().setupLineage).toEqual({
-      version: 1,
-      predecessor: valid.survivor,
-      successor: {
-        operationId: valid.survivor.identity.operationId,
-        epoch: valid.survivor.identity.epoch,
-      },
-      phase: 'cancelled',
-      successorGeneration: valid.minted,
-    });
-    // The user's next setup proceeds from the recorded survivor.
-    const head = readyHead(
-      await valid.h.create().create(copilotGrant(), 'setup'),
-    );
-    expect(head.origin).toBe('setup');
-    expect(valid.h.state().setupLineage).toBeNull();
-
-    const forged = await cancelAfterRestart(() => 'forged-nonce');
-    expect(forged.h.state().setupLineage).toMatchObject({
-      predecessor: forged.predecessor,
-      phase: 'cancelled',
-      successorGeneration: forged.minted,
-    });
-    const before = forged.h.state();
-    expect(await forged.h.create().create(copilotGrant(), 'setup')).toEqual({
-      kind: 'blocked',
-      reason: 'changed',
-    });
-    expect(forged.h.state()).toEqual(before);
-  });
-
-  it('an import skips the setup probe and stays unselected until its handoff acknowledgement', async () => {
-    const h = copilotHarness();
-    h.confirm.mockResolvedValueOnce({ kind: 'unconfirmed' });
-    const authority = h.create();
-    await authority.create(copilotGrant(), 'import');
-    expect(h.probe).not.toHaveBeenCalled();
-    const operationId = pendingOperation(await authority.status());
-    const head = readyHead(await authority.resume(operationId));
-    expect(head.origin).toBe('import');
-    expect((await authority.present('recipient', head.epoch)).kind).toBe(
-      'delivered',
-    );
-    expect(h.deletion).not.toHaveBeenCalled();
-  });
-});
-
-describe('Copilot revoke, disconnect and quit teardown (CAN-10601)', () => {
-  it('never delivers to a revoked recipient when a refresh finishes late; reopen admits the retained successor', async () => {
-    const h = copilotHarness();
-    const started = settles<void>();
-    const response = settles<RefreshOutcome>();
-    h.refresh.mockImplementation(() => {
-      started.resolve();
-      return response.promise;
-    });
-    const authority = h.create();
-    const head = readyHead(
-      await authority.create(copilotGrant('', -1), 'setup'),
-    );
-    const presenting = authority.present('recipient', head.epoch);
-    await started.promise;
-    authority.revoke();
-    response.resolve({ kind: 'success', grant: copilotGrant('-next') });
-    expect((await presenting).kind).toBe('blocked');
-    await h.writesSettled();
-    expect(h.deliver).not.toHaveBeenCalled();
-    authority.reopen();
-    expect((await authority.present('recipient', head.epoch)).kind).toBe(
-      'delivered',
-    );
-    expect(h.refresh).toHaveBeenCalledTimes(1);
-  });
-
-  it('Disconnect removes by revision even when the material is unreadable, and a stale removal cannot touch a replacement', async () => {
-    for (const reason of ['locked', 'corrupt', 'unavailable'] as const) {
-      const h = copilotHarness();
-      const authority = h.create();
-      const head = readyHead(await authority.create(copilotGrant(), 'setup'));
-      h.block(reason);
-      expect(await authority.present('recipient', head.epoch)).toEqual({
-        kind: 'blocked',
-        reason,
-      });
-      expect(await authority.remove(head.epoch)).toEqual({ kind: 'removed' });
-      expect(h.deletion.mock.calls[0]?.[0].expectedRevision).toBe(
-        head.pin.revision,
-      );
-      h.block(undefined);
-      const next = readyHead(
-        await authority.create(copilotGrant('-new'), 'setup'),
-      );
-      expect(await authority.remove(head.epoch)).toEqual({
-        kind: 'blocked',
-        reason: 'changed',
-      });
-      expect((await authority.present('recipient', next.epoch)).kind).toBe(
-        'delivered',
-      );
-      expect(h.deletion).toHaveBeenCalledTimes(1);
-    }
-  });
-
-  it('removing a pending operation fences its live provider so a late successor cannot resurrect or deliver', async () => {
-    jest.useFakeTimers({ now: COPILOT_NOW });
-    try {
-      const h = copilotHarness();
-      const authority = h.create();
-      const head = readyHead(
-        await authority.create(copilotGrant('', 1), 'setup'),
-      );
-      const started = settles<void>();
-      const response = settles<RefreshOutcome>();
-      h.refresh.mockImplementationOnce(() => {
-        started.resolve();
-        return response.promise;
-      });
-      const presenting = authority.present('old', head.epoch);
-      await started.promise;
-      const operationId = h.state().mutation?.operationId;
-      if (!operationId) throw new Error('Missing live operation');
-      const removing = authority.removePending(operationId);
-      await jest.advanceTimersByTimeAsync(2_000);
-      expect(await removing).toEqual({ kind: 'removed' });
-      response.resolve({ kind: 'success', grant: copilotGrant('-late') });
-      expect((await presenting).kind).toBe('blocked');
-      await h.writesSettled();
-      expect(h.state().head).toBeNull();
-      expect(h.state().mutation).toBeNull();
-      expect(await h.repository.list()).toEqual([]);
-      expect(h.deliver).not.toHaveBeenCalled();
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-
-  it('quit quiesces the family for good: setup, reopen and a later factory sharing the owner stay fenced', async () => {
-    const h = copilotHarness();
-    const authority = h.create();
-    const drained = authority.quiesce();
-    expect(authority.quiesce()).toBe(drained);
-    authority.reopen();
-    expect(authority.recipientGeneration()).toBeUndefined();
-    expect((await authority.create(copilotGrant(), 'setup')).kind).toBe(
-      'blocked',
-    );
-    const later = h.create();
-    later.reopen();
-    expect(later.recipientGeneration()).toBeUndefined();
-    expect((await later.create(copilotGrant(), 'setup')).kind).toBe('blocked');
-    expect(h.probe).not.toHaveBeenCalled();
-    expect(h.put).not.toHaveBeenCalled();
-    await drained;
-  });
-});
-
-describe('Copilot import, actual use and source cleanup on the encrypted vault (CAN-10601)', () => {
-  let folder: StoreFolder;
-  let store: VaultStore;
-  let encrypted: VaultReadRepository;
-  let protection: ReturnType<typeof createFakeSecretProtection>;
-  async function reopen(): Promise<void> {
-    encrypted?.dispose();
-    store?.close();
-    store = await folder.opened();
-    const opened = await openVaultReadRepository({
-      store,
-      slots: protection.port,
-      signal: new AbortController().signal,
-      minProbeIntervalMs: 0,
-      clock: storeFixtureClock,
-    });
-    if (opened.kind !== 'opened')
-      throw new Error(`Vault failed to open: ${opened.step}`);
-    encrypted = opened.vault;
-  }
-  beforeEach(async () => {
-    folder = storeFolder();
-    protection = createFakeSecretProtection({ backend: 'macos_keychain' });
-    await reopen();
-  });
-  afterEach(() => {
-    encrypted.dispose();
-    store.close();
-    folder.remove();
-  });
-
-  function pilotState(): CopilotPilotState {
-    return encrypted.openCopilotPilotState({
-      kind: 'initialize-unused',
-      hostFence: 'absent',
-    });
-  }
-  const IMPORT_SOURCE = {
-    flavorId: 'canopy-internal',
-    secureMode: 'development',
-  };
-  const IMPORT_ACCOUNT = { host: 'github.com', login: 'pilot', id: '123' };
-  function serialized(value: unknown): Uint8Array {
-    return new TextEncoder().encode(
-      typeof value === 'string' ? value : JSON.stringify(value),
-    );
-  }
-  interface PublishedImport {
-    readonly attemptId: string;
-    readonly accountEpoch: string;
-    readonly head: CopilotGrantHead;
-    readonly context: MigrationLineageContext;
-    readonly prepared: number;
-  }
-  /**
-   * P2 ingress through the production importer: begin binds the attempt,
-   * import parses and commits the serialized grant, and finalize publishes
-   * only after the host receipt matches the committed pin.
-   */
-  async function publishImport(
-    state: CopilotPilotState,
-  ): Promise<PublishedImport> {
-    const attempt = state.migration.prepare(COPILOT_SOURCE, 1);
-    const key = state.migration.importKey(attempt.id);
-    const attemptContext = {
-      attemptId: attempt.id,
-      epoch: 1,
-      source: IMPORT_SOURCE,
-      generation: COPILOT_SOURCE.generation,
-    };
-    let prepared = 0;
-    const published: CopilotGrantHead[] = [];
-    const controls = createCopilotImportControls({
-      state,
-      admitted: () => true,
-      epoch: () => 1,
-      selection: {
-        prepare: () => {
-          prepared += 1;
-          return Promise.resolve(true);
-        },
-        confirm: (request) =>
-          Promise.resolve({
-            kind: 'confirmed',
-            receipt: { ...structuredClone(request), pinGeneration: 'import' },
-          }),
-        disable: () => Promise.resolve({ kind: 'disabled' }),
-      },
-      closeAdmission: () => undefined,
-      published: (head) => published.push(head),
-    });
-    await controls.begin({
-      ...attemptContext,
-      idempotencyKey: key,
-      account: IMPORT_ACCOUNT,
-      predecessorGeneration: null,
-    });
-    const ingress = { ...attemptContext, idempotencyKey: key };
-    // A value that is not a grant, or a grant for another account, is
-    // refused before the host is prepared or anything is written.
-    await expect(
-      controls.import({ ...ingress, value: serialized('credential-sentinel') }),
-    ).rejects.toThrow();
-    await expect(
-      controls.import({
-        ...ingress,
-        value: serialized({ ...copilotGrant(), id: '999' }),
-      }),
-    ).rejects.toThrow('Import account changed.');
-    expect(prepared).toBe(0);
-    expect(await encrypted.repository.list()).toEqual([]);
-    await controls.import({ ...ingress, value: serialized(copilotGrant()) });
-    expect(prepared).toBe(1);
-    expect(state.read().binding?.phase).toBe('committed');
-    // Supply commits; only finalize publishes, once P1 selects the attempt.
-    expect(state.read().authority.head).toBeNull();
-    state.migration.reconcile(attempt.id, 1);
-    state.migration.select(attempt.id, 1);
-    await controls.finalize(attemptContext);
-    expect(controls.current()).toBe(true);
-    const b = state.read().binding;
-    const head = state.read().authority.head;
-    if (b?.phase !== 'published' || !head) throw new Error('Not published');
-    expect(published).toEqual([head]);
-    expect(head).toMatchObject({
-      operationId: key,
-      origin: 'import',
-      account: IMPORT_ACCOUNT,
-      pin: b.destination,
-    });
-    const resolved = state.migration.resolve(attempt.id);
-    if (resolved.kind !== 'committed') throw new Error('Import not resolved');
-    return {
-      attemptId: attempt.id,
-      accountEpoch: b.accountEpoch,
-      head,
-      prepared,
-      context: {
-        ...attemptContext,
-        pin: resolved.pin,
-        successorKeys: resolved.successorKeys,
-      },
-    };
-  }
-  /** Presents through the P4 authority over the pilot state's journal and writer. */
-  function stateAuthority(
-    state: CopilotPilotState,
-    delivered: string[],
-  ): CopilotVaultGrantAuthority {
-    return createCopilotVaultGrantAuthority({
-      repository: () => Promise.resolve(encrypted.repository),
-      writer: () => Promise.resolve(state.writer),
-      probeKeyIfDue: () => encrypted.probeKeyIfDue(),
-      journal: state.journal,
-      probe: () => Promise.reject(new Error('An import is never probed')),
-      refresh: () => Promise.reject(new Error('No refresh is due')),
-      selection: {
-        confirm: () => Promise.reject(new Error('Already published')),
-        disable: () => Promise.resolve({ kind: 'disabled' }),
-      },
-      recipient: {
-        admitted: () => true,
-        deliver: (_handle, access) => {
-          delivered.push(access);
-        },
-        revoke: (): void => undefined,
-      },
-      now: () => COPILOT_NOW,
-    });
-  }
-  /** Evidence shaped as the local host reports an admitted model discovery. */
-  function modelsCompletion(
-    published: PublishedImport,
-    operationId: string,
-    pin: CopilotUseCompletion['binding']['head']['pin'],
-    committedPin: typeof pin | null = pin,
-  ): CopilotUseCompletion {
-    const binding = {
-      head: {
-        epoch: published.accountEpoch,
-        account: { host: IMPORT_ACCOUNT.host, id: IMPORT_ACCOUNT.id },
-        pin,
-      },
-      authorityGeneration: 0,
-      publicationGeneration: 0,
-      purpose: 'models',
-      audience: { kind: 'create', operationId },
-    };
-    return {
-      handle: 'handle',
-      binding,
-      presentations: [
-        {
-          id: 'presentation',
-          handle: 'handle',
-          binding,
-          committedPin,
-          expiresAt: Date.now() + 60_000,
-        },
-      ],
-      providerSuccess: true,
-      admittedCompletion: true,
-    };
-  }
-
-  it('imports a serialized grant through the production importer, publishes on the matching host receipt, and presents it', async () => {
-    const state = pilotState();
-    const published = await publishImport(state);
-    const stored = store.readEntry(published.head.pin.ref.entryId);
-    if (!stored) throw new Error('Missing imported entry');
-    expectNoCopilotSecretBytes(stored.sealed.ciphertext);
-    expectNoCopilotSecrets(state.read());
-    const delivered: string[] = [];
-    const authority = stateAuthority(state, delivered);
-    expect(await authority.status()).toEqual({
-      kind: 'ready',
-      head: published.head,
-    });
-    expect(
-      await authority.present('recipient', published.accountEpoch),
-    ).toEqual({
-      kind: 'delivered',
-      expiresAt: COPILOT_NOW + 7_200_000,
-      committedPin: published.head.pin,
-    });
-    expect(delivered).toEqual([COPILOT_ACCESS]);
-    // The published import survives a restart and still presents.
-    await reopen();
-    const reopened = encrypted.openCopilotPilotState({ kind: 'existing' });
-    expect(reopened.migration.resolve(published.attemptId)).toMatchObject({
-      kind: 'committed',
-      pin: published.context.pin,
-    });
-    expect(
-      (
-        await stateAuthority(reopened, delivered).present(
-          'recipient',
-          published.accountEpoch,
-        )
-      ).kind,
-    ).toBe('delivered');
-    expect(delivered).toEqual([COPILOT_ACCESS, COPILOT_ACCESS]);
-  });
-
-  it('finalize refuses a host receipt for another pin and leaves the import unpublished', async () => {
-    const state = pilotState();
-    const attempt = state.migration.prepare(COPILOT_SOURCE, 1);
-    const key = state.migration.importKey(attempt.id);
-    const attemptContext = {
-      attemptId: attempt.id,
-      epoch: 1,
-      source: IMPORT_SOURCE,
-      generation: COPILOT_SOURCE.generation,
-    };
-    const controls = createCopilotImportControls({
-      state,
-      admitted: () => true,
-      epoch: () => 1,
-      selection: {
-        prepare: () => Promise.resolve(true),
-        confirm: (request) =>
-          Promise.resolve({
-            kind: 'confirmed',
-            receipt: {
-              ...structuredClone(request),
-              pin: { ...request.pin, revision: request.pin.revision + 1 },
-              pinGeneration: 'import',
-            },
-          }),
-        disable: () => Promise.resolve({ kind: 'disabled' }),
-      },
-      closeAdmission: () => undefined,
-      published: () => {
-        throw new Error('Never published');
-      },
-    });
-    await controls.begin({
-      ...attemptContext,
-      idempotencyKey: key,
-      account: IMPORT_ACCOUNT,
-      predecessorGeneration: null,
-    });
-    await controls.import({
-      ...attemptContext,
-      idempotencyKey: key,
-      value: serialized(copilotGrant()),
-    });
-    state.migration.reconcile(attempt.id, 1);
-    state.migration.select(attempt.id, 1);
-    await expect(controls.finalize(attemptContext)).rejects.toThrow(
-      'Host receipt unconfirmed.',
-    );
-    expect(controls.current()).toBe(false);
-    expect(state.read().authority.head).toBeNull();
-    expect(state.read().binding?.phase).toBe('committed');
-  });
-
-  it('actual use refuses provisional, repeated, foreign-audience and changed-lineage evidence', async () => {
-    const state = pilotState();
-    const published = await publishImport(state);
-    const { context } = published;
-    const reports: ((
-      operationId: string,
-      completed: (evidence: CopilotUseCompletion) => void,
-    ) => void)[] = [
-      (id, completed) =>
-        completed(modelsCompletion(published, id, context.pin, null)),
-      (id, completed) => {
-        completed(modelsCompletion(published, id, context.pin));
-        completed(modelsCompletion(published, id, context.pin));
-      },
-      (_id, completed) =>
-        completed(
-          modelsCompletion(published, 'another-operation', context.pin),
-        ),
-      (id, completed) =>
-        completed(
-          modelsCompletion(
-            published,
-            id,
-            { ...context.pin, revision: 99 },
-            context.pin,
-          ),
-        ),
-      () => undefined,
-    ];
-    for (const report of reports) {
-      const use = createCopilotMigrationUse({
-        state,
-        current: () => true,
-        discoverModels: (operationId, completed) => {
-          report(operationId, completed);
-          return Promise.resolve();
-        },
-      });
-      expect(await use.use(context)).toEqual({ kind: 'unavailable' });
-    }
-    // The same evidence for this operation is accepted: the refusals above
-    // are each one fault, not a use port that refuses everything. The real
-    // recipient path is covered in model-harness-overrides-golden.test.ts.
-    const accepted = createCopilotMigrationUse({
-      state,
-      current: () => true,
-      discoverModels: (operationId, completed) => {
-        completed(modelsCompletion(published, operationId, context.pin));
-        return Promise.resolve();
-      },
-    });
-    expect((await accepted.use(context)).kind).toBe('used');
-    const discoverModels = jest.fn(() => Promise.resolve());
-    const stale = createCopilotMigrationUse({
-      state,
-      current: () => true,
-      discoverModels,
-    });
-    expect(
-      await stale.use({ ...context, generation: 'ciphertext-generation-2' }),
-    ).toEqual({ kind: 'unavailable' });
-    expect(discoverModels).not.toHaveBeenCalled();
-  });
-
-  it('setup survives reopening the store: only encrypted grant bytes are stored and the restarted authority reads the same head', async () => {
-    const h = copilotHarness({
-      repository: encrypted.repository,
-      writer: encrypted.writer('copilot-account'),
-      probeKeyIfDue: () => encrypted.probeKeyIfDue(),
-    });
-    const head = readyHead(await h.create().create(copilotGrant(), 'setup'));
-    const stored = store.readEntry(head.pin.ref.entryId);
-    if (!stored) throw new Error('Missing stored entry');
-    expectNoCopilotSecrets(stored);
-    expectNoCopilotSecretBytes(stored.sealed.ciphertext);
-    // Every store file, WAL included, as raw bytes.
-    for (const entry of readdirSync(folder.root, {
-      recursive: true,
-      withFileTypes: true,
-    }))
-      if (entry.isFile())
-        expectNoCopilotSecretBytes(
-          readFileSync(join(entry.parentPath, entry.name)),
-        );
-    expectNoCopilotSecrets(await encrypted.repository.list());
-    expect(h.put.mock.calls[0]?.[0].material.every((byte) => byte === 0)).toBe(
-      true,
-    );
-    await reopen();
-    const restarted = createCopilotVaultGrantAuthority({
-      ...h.options,
-      repository: () => Promise.resolve(encrypted.repository),
-      writer: () => Promise.resolve(encrypted.writer('copilot-account')),
-      probeKeyIfDue: () => encrypted.probeKeyIfDue(),
-    });
-    expect(await restarted.status()).toEqual({ kind: 'ready', head });
-    expect((await restarted.present('recipient', head.epoch)).kind).toBe(
-      'delivered',
-    );
-    expect(h.deliver).toHaveBeenLastCalledWith(
-      'recipient',
-      COPILOT_ACCESS,
-      COPILOT_NOW + 7_200_000,
-    );
-  });
-
-  it('the pilot state is the sole journal and writer across reconstruction, and holds no grant', async () => {
-    const effects: string[] = [];
-    const confirms: unknown[] = [];
-    let acknowledge = false;
-    function authority(state: CopilotPilotState): CopilotVaultGrantAuthority {
-      return createCopilotVaultGrantAuthority({
-        repository: () => Promise.resolve(encrypted.repository),
-        writer: () =>
-          Promise.resolve({
-            family: state.writer.family,
-            put: (request) => {
-              effects.push('put');
-              return state.writer.put(request);
-            },
-            delete: (request) => {
-              effects.push('delete');
-              return state.writer.delete(request);
-            },
-          }),
-        probeKeyIfDue: () => encrypted.probeKeyIfDue(),
-        journal: state.journal,
-        probe: () => {
-          effects.push('probe');
-          return Promise.resolve();
-        },
-        refresh: () => Promise.resolve({ kind: 'rejected' }),
-        selection: {
-          confirm: (request) => {
-            confirms.push(structuredClone(request));
-            return Promise.resolve(
-              acknowledge
-                ? {
-                    kind: 'confirmed',
-                    receipt: { ...request, pinGeneration: 'generation' },
-                  }
-                : { kind: 'unconfirmed' },
-            );
-          },
-          disable: () => {
-            effects.push('disable');
-            return Promise.resolve({ kind: 'disabled' });
-          },
-        },
-        recipient: {
-          admitted: () => true,
-          deliver: (): void => undefined,
-          revoke: (): void => undefined,
-        },
-        now: () => COPILOT_NOW,
-      });
-    }
-    expect(store.readCopilotAuthority()).toBeNull();
-    const state = pilotState();
-    // The pin's acknowledgement is lost; the process stops with it pending.
-    expect(await authority(state).create(copilotGrant(), 'setup')).toEqual({
-      kind: 'blocked',
-      reason: 'unconfirmed',
-    });
-    const operationId = pendingOperation(await authority(state).status());
-    expectNoCopilotSecrets(store.readCopilotAuthority());
-    await reopen();
-    // The restarted process resumes the original operation from the store.
-    acknowledge = true;
-    const reopened = encrypted.openCopilotPilotState({ kind: 'existing' });
-    expect(pendingOperation(await authority(reopened).status())).toBe(
-      operationId,
-    );
-    const head = readyHead(await authority(reopened).resume(operationId));
-    expect(head.operationId).toBe(operationId);
-    expect(effects).toEqual(['probe', 'put']);
-    expect(confirms).toHaveLength(2);
-    expect(confirms[1]).toEqual(confirms[0]);
-    expect(await reopened.journal.reconcile(operationId)).toEqual({
-      kind: 'committed',
-      pin: head.pin,
-    });
-    expect(await encrypted.repository.list()).toHaveLength(1);
-    expectNoCopilotSecrets(store.readCopilotAuthority());
-    await reopen();
-    expect(
-      await authority(
-        encrypted.openCopilotPilotState({ kind: 'existing' }),
-      ).status(),
-    ).toEqual({ kind: 'ready', head });
-  });
-
-  // CAN-7141: the successor nonce is authenticated v2 state; the store
-  // refuses a witness that omits, misplaces or misbinds it.
-  it('stores the setup successor nonce under the authority MAC and refuses a witness that misplaces it', async () => {
-    const state = pilotState();
-    const vaultId = store.header?.vaultId;
-    if (!vaultId) throw new Error('Vault has no header');
-    expect(await state.journal.compareExchange(0, retiredRecord(vaultId))).toBe(
-      true,
-    );
-    const successor = { operationId: 'setup', epoch: 'setup-epoch' };
-    const minted = 'minted-nonce';
-    const creating: CopilotAuthorityRecord = {
-      ...retiredRecord(vaultId),
-      sequence: 2,
-      mutation: {
-        ...successor,
-        account: COPILOT_ACCOUNT,
-        origin: 'setup',
-        kind: 'create',
-        from: null,
-        committed: null,
-        probeConfirmed: false,
-        cancelling: false,
-      },
-      setupLineage: {
-        version: 1,
-        predecessor: retiredPredecessor(vaultId),
-        successor,
-        phase: 'creating',
+      expect(github.materials).toEqual([]);
+      const cancelled = state.read().authority;
+      expect(cancelled.setupLineage).toMatchObject({
+        predecessor: forged ? receipt : survivor,
+        phase: 'cancelled',
         successorGeneration: minted,
-      },
-    };
-    function variant(
-      record: CopilotAuthorityRecord,
-      change: (witness: object) => void,
-    ): CopilotAuthorityRecord {
-      const next = structuredClone(record);
-      if (next.setupLineage) change(next.setupLineage);
-      return next;
-    }
-    const stored = store.readCopilotAuthority();
-    const refused = [
-      variant(creating, (w) =>
-        Reflect.deleteProperty(w, 'successorGeneration'),
-      ),
-      variant(creating, (w) => Object.assign(w, { successorGeneration: null })),
-      variant(creating, (w) => Object.assign(w, { successorGeneration: '' })),
-      variant(creating, (w) =>
-        Object.assign(w, { successorGeneration: 'n'.repeat(513) }),
-      ),
-      variant(creating, (w) => Object.assign(w, { extra: minted })),
-      variant({ ...retiredRecord(vaultId), sequence: 2 }, (w) =>
-        Object.assign(w, { successorGeneration: minted }),
-      ),
-    ];
-    for (const record of refused)
-      await expect(state.journal.compareExchange(1, record)).rejects.toThrow();
-    expect(store.readCopilotAuthority()).toBe(stored);
-    expect(
-      await state.journal.compareExchange(
-        1,
-        variant(creating, (w) =>
-          Object.assign(w, { successorGeneration: 'n'.repeat(512) }),
-        ),
-      ),
-    ).toBe(true);
-    expect(
-      await state.journal.compareExchange(2, { ...creating, sequence: 3 }),
-    ).toBe(true);
+      });
+      receipt = survivor;
+      const again = await github.connect(selection).create(grant(), 'setup');
+      if (forged) {
+        expect(again).toEqual(blocked('changed'));
+        expect(state.read().authority).toEqual(cancelled);
+      } else expect(headOf(again).origin).toBe('setup');
+    },
+  );
 
-    // Only the successor's own receipt with the minted nonce may survive it.
+  it('refuses a setup record that was altered or misplaces its nonce', async () => {
+    const { journal } = state;
+    const nonce = 'minted-nonce';
+    const base = retired();
+    await yields(journal.compareExchange(0, base), true);
+    const successor = { operationId: 'setup', epoch: 'setup-epoch' };
+    const creating = (
+      witness: object = {},
+      sequence = 2,
+    ): CopilotAuthorityRecord => {
+      const record: CopilotAuthorityRecord = {
+        ...base,
+        sequence,
+        mutation: {
+          ...successor,
+          account: ACCOUNT,
+          origin: 'setup',
+          kind: 'create',
+          from: null,
+          committed: null,
+          probeConfirmed: false,
+          cancelling: false,
+        },
+        setupLineage: {
+          version: 1,
+          predecessor: base.setupLineage.predecessor,
+          successor,
+          phase: 'creating',
+          successorGeneration: nonce,
+        },
+      };
+      Object.assign(record.setupLineage ?? {}, witness);
+      return record;
+    };
+    const before = store.readCopilotAuthority();
+    const misplaced = { ...retired(), sequence: 2 };
+    Object.assign(misplaced.setupLineage, { successorGeneration: nonce });
+    for (const record of [
+      misplaced,
+      ...[
+        { successorGeneration: undefined },
+        { successorGeneration: null },
+        { successorGeneration: '' },
+        { successorGeneration: 'n'.repeat(513) },
+        { extra: nonce },
+      ].map((witness) => creating(witness)),
+    ])
+      await expect(journal.compareExchange(1, record)).rejects.toThrow();
+    expect(store.readCopilotAuthority()).toBe(before);
+    const longest = creating({ successorGeneration: 'n'.repeat(512) });
+    await yields(journal.compareExchange(1, longest), true);
+    await yields(journal.compareExchange(2, creating({}, 3)), true);
     const cancelled = (pinGeneration: string): CopilotAuthorityRecord => ({
-      ...creating,
+      ...base,
       sequence: 4,
-      mutation: null,
       completed: {
-        operationId: `${successor.operationId}:cancel`,
+        operationId: 'setup:cancel',
         epoch: successor.epoch,
         kind: 'delete',
       },
       setupLineage: {
         version: 1,
-        predecessor: successorReceipt(successor, pinGeneration),
+        predecessor: receiptFor(successor, pinGeneration),
         successor,
         phase: 'cancelled',
-        successorGeneration: minted,
+        successorGeneration: nonce,
       },
     });
     await expect(
-      state.journal.compareExchange(3, cancelled('forged-nonce')),
+      journal.compareExchange(3, cancelled('forged-nonce')),
     ).rejects.toThrow();
-    expect(await state.journal.compareExchange(3, cancelled(minted))).toBe(
-      true,
-    );
-    await reopen();
-    const reopened = encrypted.openCopilotPilotState({ kind: 'existing' });
-    expect(await reopened.journal.read()).toEqual(cancelled(minted));
-
-    // The nonce is under the MAC: rewriting it in place reads as corrupt.
-    const sealed = store.readCopilotAuthority();
-    if (!sealed?.includes(minted)) throw new Error('Nonce not stored');
-    expect(
-      store.writeCopilotAuthority({
-        expected: sealed,
-        next: sealed.replaceAll(minted, 'forged-nonce'),
-      }).kind,
-    ).toBe('written');
-    await expect(reopened.journal.read()).rejects.toMatchObject({
+    await yields(journal.compareExchange(3, cancelled(nonce)), true);
+    await restart();
+    await yields(state.journal.read(), cancelled(nonce));
+    const sealed = store.readCopilotAuthority() ?? '';
+    expect(sealed).toContain(nonce);
+    store.writeCopilotAuthority({
+      expected: sealed,
+      next: sealed.replaceAll(nonce, 'forged-nonce'),
+    });
+    await expect(state.journal.read()).rejects.toMatchObject({
       reason: 'corrupt',
     });
   });
 
-  // CAN-10636: the one sealed Copilot import. Main seals the legacy grant to
-  // the daemon's spawn epoch; the daemon imports it under a seed attempt in
-  // this journal, with no qualification channel.
-  describe('the sealed seed import (CAN-10636)', () => {
-    const FAMILY = 'copilot-account';
-    const DATA_ROOT_HASH = 'ab'.repeat(32);
-    let legacyRoot: string;
-    let legacyPath: string;
-    let key: Buffer;
-    let epochOpen: boolean;
-    beforeEach(async () => {
-      legacyRoot = await mkdtemp(join(tmpdir(), 'copilot-legacy-'));
-      legacyPath = join(legacyRoot, COPILOT_LEGACY_CREDENTIAL_FILE);
-      key = await deriveVaultSeedKey(randomBytes(32), DATA_ROOT_HASH, FAMILY);
-      epochOpen = true;
-    });
-    afterEach(async () => {
-      key.fill(0);
-      await rm(legacyRoot, { recursive: true, force: true });
-    });
+  it('is never sent to someone cut off while it was renewing', async () => {
+    const github = provider();
+    const authority = github.connect();
+    const head = await setUp(authority, -1);
+    const refresh = held(github);
+    const presenting = authority.present('recipient', head.epoch);
+    await refresh.started;
+    authority.revoke();
+    refresh.answer(renewed);
+    expect((await presenting).kind).toBe('blocked');
+    await Promise.all(github.writes);
+    expect(github.deliver).not.toHaveBeenCalled();
+    authority.reopen();
+    expect((await authority.present('recipient', head.epoch)).kind).toBe(
+      'delivered',
+    );
+    expect(github.refresh).toHaveBeenCalledTimes(1);
+  });
 
-    function hash(content: string): string {
-      return createHash('sha256').update(Buffer.from(content)).digest('hex');
-    }
-    async function writeLegacy(content: string): Promise<string> {
-      await writeFile(legacyPath, content);
-      return hash(content);
-    }
-    function seal(
-      generation: string,
-      material: Uint8Array = serialized(copilotGrant()),
-      sealKey: Uint8Array = key,
-      family = FAMILY,
-    ): Uint8Array {
-      return Buffer.from(
-        sealVaultFamilySeed({ key: sealKey, family, generation, material }),
+  it.each(['locked', 'corrupt', 'unavailable'] as const)(
+    'can be disconnected while it is %s, without touching the next account',
+    async (reason) => {
+      const github = provider();
+      const authority = github.connect();
+      const head = await setUp(authority);
+      github.unreadable = reason;
+      await yields(authority.present('recipient', head.epoch), blocked(reason));
+      await yields(authority.remove(head.epoch), removed);
+      expect(github.deletes).toMatchObject([
+        { expectedRevision: head.pin.revision },
+      ]);
+      await yields(stored(), []);
+      github.unreadable = null;
+      const next = await setUp(authority);
+      await yields(authority.remove(head.epoch), blocked('changed'));
+      expect((await authority.present('recipient', next.epoch)).kind).toBe(
+        'delivered',
       );
-    }
-    function request(
-      generation: string,
-      envelope: Uint8Array = seal(generation),
-      predecessorGeneration: string | null = null,
-    ): Parameters<CopilotSealedImport['importSealed']>[0] {
-      return { generation, predecessorGeneration, envelope };
-    }
+    },
+  );
 
-    interface HostReceipt {
-      readonly identity: string;
-      readonly pinGeneration: string;
-      readonly pin: string | null;
-      readonly state: 'prepared' | 'selected' | 'disabled';
+  it('stays disconnected when a renewal answers late', async () => {
+    jest.useFakeTimers({ now: NOW });
+    try {
+      const github = provider();
+      const authority = github.connect();
+      const head = await setUp(authority, 1);
+      const refresh = held(github);
+      const presenting = authority.present('old', head.epoch);
+      await refresh.started;
+      const { mutation } = state.read().authority;
+      const removing = authority.removePending(mutation?.operationId ?? '');
+      await jest.advanceTimersByTimeAsync(2_000);
+      await yields(removing, removed);
+      refresh.answer(renewed);
+      expect((await presenting).kind).toBe('blocked');
+      await Promise.all(github.writes);
+      expect(state.read().authority).toMatchObject({
+        head: null,
+        mutation: null,
+      });
+      await yields(stored(), []);
+      expect(github.deliver).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
     }
-    interface Host {
-      readonly port: CopilotSealedImportSelection;
-      readonly calls: { prepare: number; confirm: number; abandon: number };
-      receipt(): HostReceipt | undefined;
-      refusePrepare: boolean;
-      unconfirmed: boolean;
-      onPrepare: (() => void) | undefined;
-      onAbandon: (() => Promise<void>) | undefined;
-    }
-    function identityKey(value: {
-      operationId: string;
-      epoch: string;
-      account: { host: string; login: string; id: string };
-      origin: string;
-    }): string {
-      const { operationId, epoch, account, origin } = value;
-      return JSON.stringify([operationId, epoch, account, origin]);
-    }
-    /** Main's selection receipt as selection-receipt.ts keeps it: each new prepare mints a nonce. */
-    function hostSelection(): Host {
-      let record: HostReceipt | undefined;
-      let minted = 0;
-      const host: Host = {
-        calls: { prepare: 0, confirm: 0, abandon: 0 },
-        receipt: () => record && { ...record },
-        refusePrepare: false,
-        unconfirmed: false,
-        onPrepare: undefined,
-        onAbandon: undefined,
-        port: {
-          prepare: (identity, expected) => {
-            host.calls.prepare += 1;
-            host.onPrepare?.();
-            if (host.refusePrepare) return Promise.resolve(false);
-            const id = identityKey(identity);
-            if (record?.identity === id)
-              return Promise.resolve(record.state === 'prepared');
-            if (
-              (record?.pinGeneration ?? null) !== expected ||
-              (record && record.state !== 'disabled')
-            )
-              return Promise.resolve(false);
-            minted += 1;
-            record = {
-              identity: id,
-              pinGeneration: `nonce-${minted}`,
-              pin: null,
-              state: 'prepared',
-            };
-            return Promise.resolve(true);
-          },
-          confirm: (input) => {
-            host.calls.confirm += 1;
-            if (host.unconfirmed)
-              return Promise.resolve({ kind: 'unconfirmed' });
-            const id = identityKey(input);
-            if (record?.identity === id && record.state === 'prepared')
-              record = {
-                ...record,
-                pin: JSON.stringify(input.pin),
-                state: 'selected',
-              };
-            return Promise.resolve(
-              record?.identity === id &&
-                record.state === 'selected' &&
-                record.pin === JSON.stringify(input.pin)
-                ? {
-                    kind: 'confirmed',
-                    receipt: {
-                      ...structuredClone(input),
-                      pinGeneration: record.pinGeneration,
-                    },
-                  }
-                : { kind: 'unconfirmed' },
-            );
-          },
-          disable: () => {
-            if (record) record = { ...record, state: 'disabled' };
-            return Promise.resolve({ kind: 'disabled' });
-          },
-          abandon: async (identity) => {
-            host.calls.abandon += 1;
-            await host.onAbandon?.();
-            if (
-              record?.identity === identityKey(identity) &&
-              record.state === 'prepared'
-            )
-              record = { ...record, state: 'disabled' };
-          },
-        },
-      };
-      return host;
-    }
+  });
 
-    interface Harness {
-      readonly importer: CopilotSealedImport;
-      readonly unseal: jest.Mock<Uint8Array, [string, string, Uint8Array]>;
-      readonly read: jest.Mock<Promise<string | null>, []>;
+  it('cannot be set up or reopened once the app is quitting', async () => {
+    const github = provider();
+    const authority = github.connect();
+    const drained = authority.quiesce();
+    for (const each of [authority, github.connect()]) {
+      each.reopen();
+      expect(each.recipientGeneration()).toBeUndefined();
+      expect((await each.create(grant(), 'setup')).kind).toBe('blocked');
+    }
+    expect(github.probe).not.toHaveBeenCalled();
+    expect(github.materials).toEqual([]);
+    await drained;
+  });
+
+  describe('import', () => {
+    const SOURCE = {
+      brand: 'canopy',
+      build: 'internal',
+      sourceFlavor: 'canopy-internal',
+      sourceMode: 'development',
+      slot: 'copilot-account',
+      generation: 'ciphertext-generation-1',
+    } as const;
+    interface Importing {
+      readonly controls: CopilotImportControls;
+      readonly attempt: Omit<MigrationLineageContext, 'pin' | 'successorKeys'>;
       readonly published: CopilotGrantHead[];
+      readonly send: (value: unknown) => Promise<unknown>;
+      readonly select: () => Promise<unknown>;
     }
-    function sealedImport(
-      state: CopilotPilotState,
-      host: Host,
-      build = 'seed-build',
-      source: Partial<
-        Record<'brand' | 'sourceFlavor' | 'sourceMode', string>
-      > = {},
-    ): Harness {
-      const unseal = jest.fn(
-        (family: string, generation: string, envelope: Uint8Array) =>
-          openVaultFamilySeed({ key, family, generation, envelope }),
-      );
-      const epoch: CopilotSealedImportEpoch = {
-        state: () => (epochOpen ? 'open' : 'closed'),
-        unseal,
+    async function begin(revisionOffset = 0): Promise<Importing> {
+      const { id: attemptId } = state.migration.prepare(SOURCE, 1);
+      const idempotencyKey = state.migration.importKey(attemptId);
+      const attempt = {
+        attemptId,
+        epoch: 1,
+        source: { flavorId: 'canopy-internal', secureMode: 'development' },
+        generation: SOURCE.generation,
       };
-      const read = jest.fn(
-        createCopilotLegacyGenerationReader({ path: legacyPath }),
-      );
       const published: CopilotGrantHead[] = [];
-      const importer = createCopilotSealedImport({
-        state,
-        // A later build than COPILOT_SOURCE's: admission never compares it.
-        identity: {
-          brand: COPILOT_SOURCE.brand,
-          build,
-          sourceFlavor: COPILOT_SOURCE.sourceFlavor,
-          sourceMode: COPILOT_SOURCE.sourceMode,
-          ...source,
-        },
-        legacyGeneration: read,
-        epoch,
-        selection: host.port,
-        published: (head) => published.push(head),
-        closeAdmission: () => undefined,
-      });
-      return { importer, unseal, read, published };
-    }
-    const PUBLISHED = { kind: 'published' };
-    const UNRESOLVED = { kind: 'unresolved' };
-    const refused = (reason: string): object => ({ kind: 'refused', reason });
-
-    it('refuses a stale, missing or linked legacy generation before it unseals or writes anything', async () => {
-      const state = pilotState();
-      const host = hostSelection();
-      const h = sealedImport(state, host);
-      const current = await writeLegacy('legacy-ciphertext-1');
-      const older = hash('legacy-ciphertext-0');
-      // Sealed for a generation the file no longer has.
-      expect(await h.importer.importSealed(request(older))).toEqual(
-        refused('stale'),
-      );
-      // A link to the same bytes is not main's file.
-      const target = join(legacyRoot, 'target');
-      await rename(legacyPath, target);
-      await symlink(target, legacyPath);
-      expect(await h.importer.importSealed(request(current))).toEqual(
-        refused('stale'),
-      );
-      await rm(legacyPath);
-      expect(await h.importer.importSealed(request(current))).toEqual(
-        refused('stale'),
-      );
-      await writeFile(legacyPath, '');
-      expect(await h.importer.importSealed(request(current))).toEqual(
-        refused('stale'),
-      );
-      expect(h.read).toHaveBeenCalledTimes(4);
-      expect(h.unseal).not.toHaveBeenCalled();
-      expect(host.calls).toEqual({ prepare: 0, confirm: 0, abandon: 0 });
-      expect(state.unused()).toBe(true);
-      expect(await encrypted.repository.list()).toEqual([]);
-      // The same request over main's file as it stands imports.
-      await rm(legacyPath);
-      await writeLegacy('legacy-ciphertext-1');
-      expect(await h.importer.importSealed(request(current))).toEqual(
-        PUBLISHED,
-      );
-    });
-
-    it('gives a closed or unproven epoch nothing, and opens only a seal for this family and generation', async () => {
-      const state = pilotState();
-      const host = hostSelection();
-      const h = sealedImport(state, host);
-      const generation = await writeLegacy('legacy-ciphertext-1');
-      epochOpen = false;
-      expect(await h.importer.importSealed(request(generation))).toEqual(
-        refused('denied'),
-      );
-      expect(h.read).not.toHaveBeenCalled();
-      expect(h.unseal).not.toHaveBeenCalled();
-      epochOpen = true;
-      const MIRROR = 'remote-control-device-key.mirror';
-      const otherKey = await deriveVaultSeedKey(
-        randomBytes(32),
-        DATA_ROOT_HASH,
-        FAMILY,
-      );
-      const mirrorKey = await deriveVaultSeedKey(
-        randomBytes(32),
-        DATA_ROOT_HASH,
-        MIRROR,
-      );
-      const grant = serialized(copilotGrant());
-      const envelopes = [
-        seal(hash('another-generation')),
-        seal(generation, grant, otherKey),
-        seal(generation, grant, mirrorKey, MIRROR),
-        Buffer.from('cvs1.forged'),
-        seal(generation, serialized('credential-sentinel')),
-        seal(generation, serialized({ ...copilotGrant(), extra: true })),
-      ];
-      otherKey.fill(0);
-      mirrorKey.fill(0);
-      for (const envelope of envelopes)
-        expect(
-          await h.importer.importSealed(request(generation, envelope)),
-        ).toEqual(refused('denied'));
-      expect(h.unseal).toHaveBeenCalledTimes(envelopes.length);
-      expect(host.calls).toEqual({ prepare: 0, confirm: 0, abandon: 0 });
-      expect(state.unused()).toBe(true);
-      expect(await encrypted.repository.list()).toEqual([]);
-    });
-
-    it('does nothing on a second import after selection, in this process or after a restart', async () => {
-      const state = pilotState();
-      const host = hostSelection();
-      const h = sealedImport(state, host);
-      const generation = await writeLegacy('legacy-ciphertext-1');
-      const first = h.importer.importSealed(request(generation));
-      expect(await h.importer.importSealed(request(generation))).toEqual(
-        refused('busy'),
-      );
-      expect(await first).toEqual(PUBLISHED);
-      expect(h.importer.current()).toBe(true);
-      const head = state.read().authority.head;
-      expect(h.published).toEqual([head]);
-      expect(head).toMatchObject({
-        origin: 'import',
-        account: IMPORT_ACCOUNT,
-        pinGeneration: 'nonce-1',
-      });
-      const receipt = host.receipt();
-      expect(receipt?.state).toBe('selected');
-      const calls = { ...host.calls };
-      const sequence = state.read().authority.sequence;
-      const revision = state.migration.read().revision;
-      const intents = store.listIntents().length;
-      expect(await h.importer.importSealed(request(generation))).toEqual(
-        PUBLISHED,
-      );
-      expect(host.calls).toEqual(calls);
-      expect(state.read().authority.sequence).toBe(sequence);
-      expect(state.migration.read().revision).toBe(revision);
-      expect(store.listIntents()).toHaveLength(intents);
-      // After a restart main's confirm answers again; nothing is prepared or put.
-      await reopen();
-      const reopened = encrypted.openCopilotPilotState({ kind: 'existing' });
-      const restarted = sealedImport(reopened, host);
-      expect(restarted.importer.current()).toBe(false);
-      expect(
-        await restarted.importer.importSealed(
-          request(generation, seal(generation), receipt?.pinGeneration),
-        ),
-      ).toEqual(PUBLISHED);
-      expect(host.calls.prepare).toBe(calls.prepare);
-      expect(host.receipt()).toEqual(receipt);
-      expect(reopened.read().authority.sequence).toBe(sequence);
-      expect(reopened.migration.read().revision).toBe(revision);
-      expect(reopened.migration.read().attempts).toHaveLength(1);
-      expect(store.listIntents()).toHaveLength(intents);
-      expect(restarted.importer.current()).toBe(true);
-    });
-
-    it('recovers after a restart as resupply, and a resupply keeps the predecessor it bound', async () => {
-      let state = pilotState();
-      const host = hostSelection();
-      let h = sealedImport(state, host);
-      expect(await h.importer.recover()).toBe('resupply');
-      const generation = await writeLegacy('legacy-ciphertext-1');
-      // Main prepares (and re-mints its nonce), then the epoch closes before the put.
-      host.onPrepare = (): void => {
-        epochOpen = false;
-      };
-      expect(await h.importer.importSealed(request(generation))).toEqual(
-        UNRESOLVED,
-      );
-      host.onPrepare = undefined;
-      expect(state.read().binding?.phase).toBe('ingress_accepted');
-      expect(await encrypted.repository.list()).toEqual([]);
-      const prepared = host.receipt();
-      expect(prepared?.state).toBe('prepared');
-      await reopen();
-      state = encrypted.openCopilotPilotState({ kind: 'existing' });
-      // An app update in between: the binding's build is provenance only.
-      h = sealedImport(state, host, 'later-build');
-      // Recovery needs no epoch: a daemon started before main still asks for it.
-      expect(await h.importer.recover()).toBe('resupply');
-      epochOpen = true;
-      // Main now reports its prepared nonce; the binding still holds null.
-      expect(
-        await h.importer.importSealed(
-          request(generation, seal(generation), prepared?.pinGeneration),
-        ),
-      ).toEqual(PUBLISHED);
-      expect(host.receipt()).toMatchObject({
-        pinGeneration: prepared?.pinGeneration,
-        state: 'selected',
-      });
-      expect(state.migration.read().attempts).toHaveLength(1);
-      expect(state.read().binding?.identity.build).toBe('seed-build');
-      expect(h.importer.current()).toBe(true);
-    });
-
-    it('resupplies a put a stop left pending after restart, and commits it once', async () => {
-      let state = pilotState();
-      const host = hostSelection();
-      const generation = await writeLegacy('legacy-ciphertext-1');
-      // The put intent is durable; the process stops before the entry commits.
-      const stop = jest
-        .spyOn(store, 'commitEntry')
-        .mockImplementationOnce(() => {
-          throw new Error('Stopped before commit.');
-        });
-      expect(
-        await sealedImport(state, host).importer.importSealed(
-          request(generation),
-        ),
-      ).toEqual(UNRESOLVED);
-      stop.mockRestore();
-      const pending = store.listIntents().filter((i) => i.family === FAMILY);
-      expect(pending.map((i) => i.state)).toEqual(['pending']);
-      await reopen();
-      state = encrypted.openCopilotPilotState({ kind: 'existing' });
-      const h = sealedImport(state, host);
-      expect(await h.importer.recover()).toBe('resupply');
-      expect(
-        await h.importer.importSealed(
-          request(generation, seal(generation), host.receipt()?.pinGeneration),
-        ),
-      ).toEqual(PUBLISHED);
-      expect(
-        store
-          .listIntents()
-          .filter((i) => i.family === FAMILY)
-          .map((i) => [i.sequence, i.state]),
-      ).toEqual([[pending[0]?.sequence, 'committed']]);
-      expect(state.migration.read().attempts).toHaveLength(1);
-      expect(h.importer.current()).toBe(true);
-    });
-
-    it('recovers a committed import as unresolved until main confirms it, without the epoch', async () => {
-      const state = pilotState();
-      const host = hostSelection();
-      host.unconfirmed = true;
-      const h = sealedImport(state, host);
-      const generation = await writeLegacy('legacy-ciphertext-1');
-      expect(await h.importer.importSealed(request(generation))).toEqual(
-        UNRESOLVED,
-      );
-      expect(state.read().binding?.phase).toBe('committed');
-      expect(state.read().authority.head).toBeNull();
-      await reopen();
-      // A CLI-first daemon has no spawn epoch; recovery still finishes.
-      epochOpen = false;
-      const reopened = encrypted.openCopilotPilotState({ kind: 'existing' });
-      const restarted = sealedImport(reopened, host);
-      expect(await restarted.importer.recover()).toBe('unresolved');
-      expect(restarted.published).toEqual([]);
-      host.unconfirmed = false;
-      expect(await restarted.importer.recover()).toBe('published');
-      expect(restarted.importer.current()).toBe(true);
-      expect(restarted.published).toEqual([reopened.read().authority.head]);
-      expect(host.calls.prepare).toBe(1);
-      expect(restarted.unseal).not.toHaveBeenCalled();
-    });
-
-    it('retires an unaccepted binding when the source refreshed, and imports the new generation', async () => {
-      const state = pilotState();
-      const host = hostSelection();
-      const h = sealedImport(state, host);
-      const first = await writeLegacy('legacy-ciphertext-1');
-      host.refusePrepare = true;
-      expect(await h.importer.importSealed(request(first))).toEqual(UNRESOLVED);
-      host.refusePrepare = false;
-      const old = state.read().binding;
-      expect(old?.phase).toBe('ingress_accepted');
-      const second = await writeLegacy('legacy-ciphertext-2');
-      expect(await h.importer.importSealed(request(first))).toEqual(
-        refused('stale'),
-      );
-      // The replacing call only retires; main's resend then imports.
-      expect(await h.importer.importSealed(request(second))).toEqual(
-        UNRESOLVED,
-      );
-      expect(state.read().binding).toMatchObject({
-        phase: 'retired',
-        operationId: old?.operationId,
-      });
-      expect(await h.importer.recover()).toBe('resupply');
-      expect(await h.importer.importSealed(request(second))).toEqual(PUBLISHED);
-      const b = state.read().binding;
-      expect(b?.phase).toBe('published');
-      expect(b?.identity.generation).toBe(second);
-      expect(b?.operationId).not.toBe(old?.operationId);
-      expect(state.read().controls).toEqual([
-        expect.objectContaining({
-          kind: 'retirement',
-          operationId: old?.operationId,
-          phase: 'retired',
-        }),
-      ]);
-      expect(state.migration.read().attempts.map((a) => a.disposition)).toEqual(
-        ['cancelled', 'committed'],
-      );
-      expect(host.calls.abandon).toBe(1);
-      expect(h.importer.current()).toBe(true);
-    });
-
-    it("never retires or supersedes another source's unaccepted import for a refreshed generation", async () => {
-      const state = pilotState();
-      const host = hostSelection();
-      const h = sealedImport(state, host);
-      const first = await writeLegacy('legacy-ciphertext-1');
-      /** Each other source leaves the vault, journal and main's receipt as they were. */
-      async function othersRefused(generation: string): Promise<void> {
-        const bundle = structuredClone(state.read());
-        const journal = structuredClone(state.migration.read());
-        const calls = { ...host.calls };
-        const receipt = host.receipt();
-        // Only the build is provenance; each other source field is a different source.
-        for (const source of [
-          { brand: 'other-brand' },
-          { sourceFlavor: 'other-flavor' },
-          { sourceMode: 'production' },
-        ]) {
-          const other = sealedImport(state, host, 'seed-build', source);
-          expect(
-            await other.importer.importSealed(request(generation)),
-          ).toEqual(refused('occupied'));
-          expect(state.read()).toEqual(bundle);
-          expect(state.migration.read()).toEqual(journal);
-          expect(host.calls).toEqual(calls);
-          expect(host.receipt()).toEqual(receipt);
-          expect(other.published).toEqual([]);
-        }
-      }
-      // A stop between the seed attempt and begin leaves it unbound at the head.
-      const held = state.migration.prepare(
-        { ...COPILOT_SOURCE, build: 'seed-build', generation: first },
-        Math.max(
-          state.migration.read().head.epoch,
-          state.read().migrationEpoch,
-        ),
-      );
-      const second = await writeLegacy('legacy-ciphertext-2');
-      await othersRefused(second);
-      await writeLegacy('legacy-ciphertext-1');
-      // Its own source resumes it; main prepares, then the epoch closes before the put.
-      host.onPrepare = (): void => {
-        epochOpen = false;
-      };
-      expect(await h.importer.importSealed(request(first))).toEqual(UNRESOLVED);
-      host.onPrepare = undefined;
-      epochOpen = true;
-      const inFlight = state.read().binding;
-      expect(inFlight).toMatchObject({
-        phase: 'ingress_accepted',
-        attemptId: held.id,
-      });
-      const prepared = host.receipt();
-      expect(prepared?.state).toBe('prepared');
-      await writeLegacy('legacy-ciphertext-2');
-      await othersRefused(second);
-      // The original generation's bytes return; its own source resumes and publishes it.
-      await writeLegacy('legacy-ciphertext-1');
-      expect(
-        await h.importer.importSealed(
-          request(first, seal(first), prepared?.pinGeneration),
-        ),
-      ).toEqual(PUBLISHED);
-      expect(state.read().binding).toMatchObject({
-        phase: 'published',
-        operationId: inFlight?.operationId,
-        identity: { generation: first },
-      });
-      expect(host.receipt()).toMatchObject({
-        pinGeneration: prepared?.pinGeneration,
-        state: 'selected',
-      });
-      expect(state.migration.read().attempts).toHaveLength(1);
-      expect(host.calls.abandon).toBe(0);
-      expect(h.published).toEqual([state.read().authority.head]);
-    });
-
-    it('seeds no replacement attempt when a stop lands while main abandons the old binding', async () => {
-      let state = pilotState();
-      const host = hostSelection();
-      const h = sealedImport(state, host);
-      const first = await writeLegacy('legacy-ciphertext-1');
-      host.refusePrepare = true;
-      expect(await h.importer.importSealed(request(first))).toEqual(UNRESOLVED);
-      host.refusePrepare = false;
-      const old = state.read().binding;
-      const second = await writeLegacy('legacy-ciphertext-2');
-      let release = (): void => undefined;
-      let revision = -1;
-      const abandoning = new Promise<void>((reached) => {
-        host.onAbandon = (): Promise<void> =>
-          new Promise<void>((resume) => {
-            revision = state.migration.read().revision;
-            release = resume;
-            reached();
-          });
-      });
-      const replacing = h.importer.importSealed(request(second));
-      await abandoning;
-      h.importer.stop();
-      release();
-      expect(await replacing).toEqual(UNRESOLVED);
-      host.onAbandon = undefined;
-      // The retirement finishes; no attempt for the replacement is journalled.
-      expect(state.read().binding).toMatchObject({
-        phase: 'retired',
-        operationId: old?.operationId,
-      });
-      expect(state.migration.read().revision).toBe(revision);
-      expect(
-        state.migration.read().attempts.map((a) => a.identity.generation),
-      ).toEqual([first]);
-      expect(state.migration.read().head.attemptId).toBeNull();
-      // After a restart the journal and authority agree, and the replacement imports.
-      await reopen();
-      state = encrypted.openCopilotPilotState({ kind: 'existing' });
-      const restarted = sealedImport(state, host);
-      expect(await restarted.importer.recover()).toBe('resupply');
-      expect(await restarted.importer.importSealed(request(second))).toEqual(
-        PUBLISHED,
-      );
-      expect(state.migration.read().attempts.map((a) => a.disposition)).toEqual(
-        ['cancelled', 'committed'],
-      );
-    });
-
-    it('finishes a retirement a stop interrupted before the refreshed generation imports', async () => {
-      let state = pilotState();
-      const host = hostSelection();
-      const first = await writeLegacy('legacy-ciphertext-1');
-      host.refusePrepare = true;
-      expect(
-        await sealedImport(state, host).importer.importSealed(request(first)),
-      ).toEqual(UNRESOLVED);
-      host.refusePrepare = false;
-      const old = state.read().binding;
-      if (!old) throw new Error('Not bound');
-      // The fence commits; the process stops before the retirement does.
-      createCopilotImportControls({
+      const controls = createCopilotImportControls({
         state,
         admitted: () => true,
-        selection: host.port,
-        closeAdmission: () => undefined,
-        published: () => undefined,
-      }).beginCancellation(old.operationId);
-      expect(state.read().binding?.phase).toBe('cancelling');
-      await reopen();
-      state = encrypted.openCopilotPilotState({ kind: 'existing' });
-      const h = sealedImport(state, host);
-      // The fenced generation is refused without finishing the retirement.
-      const sequence = state.read().authority.sequence;
-      const revision = state.migration.read().revision;
-      expect(await h.importer.importSealed(request(first))).toEqual(
-        refused('occupied'),
-      );
-      expect(state.read().authority.sequence).toBe(sequence);
-      expect(state.migration.read().revision).toBe(revision);
-      expect(state.read().binding?.phase).toBe('cancelling');
-      expect(host.calls.abandon).toBe(0);
-      // The refreshed generation leaves the cancellation to recover().
-      const second = await writeLegacy('legacy-ciphertext-2');
-      expect(await h.importer.importSealed(request(second))).toEqual(
-        UNRESOLVED,
-      );
-      expect(state.read().authority.sequence).toBe(sequence);
-      expect(state.migration.read().revision).toBe(revision);
-      expect(host.calls.abandon).toBe(0);
-      expect(await h.importer.recover()).toBe('resupply');
-      expect(state.read().binding?.phase).toBe('retired');
-      expect(host.calls.abandon).toBe(1);
-      expect(await h.importer.importSealed(request(second))).toEqual(PUBLISHED);
-      expect(state.read().binding?.identity.generation).toBe(second);
-      expect(state.read().controls).toEqual([
-        expect.objectContaining({
-          operationId: old.operationId,
-          phase: 'retired',
-        }),
-      ]);
-    });
-
-    it('never imports a retired generation again, even under a later build', async () => {
-      const state = pilotState();
-      const host = hostSelection();
-      const first = await writeLegacy('legacy-ciphertext-1');
-      host.refusePrepare = true;
-      expect(
-        await sealedImport(state, host).importer.importSealed(request(first)),
-      ).toEqual(UNRESOLVED);
-      host.refusePrepare = false;
-      const old = state.read().binding;
-      if (!old) throw new Error('Not bound');
-      await createCopilotImportControls({
-        state,
-        admitted: () => true,
-        selection: host.port,
-        closeAdmission: () => undefined,
-        published: () => undefined,
-      }).cancel(old.operationId);
-      expect(state.read().binding?.phase).toBe('retired');
-      const sequence = state.read().authority.sequence;
-      const revision = state.migration.read().revision;
-      const prepared = host.calls.prepare;
-      // The identity differs only by build; the legacy bytes are the same.
-      const later = sealedImport(state, host, 'later-build');
-      expect(await later.importer.importSealed(request(first))).toEqual(
-        refused('occupied'),
-      );
-      expect(state.read().authority.sequence).toBe(sequence);
-      expect(state.migration.read().revision).toBe(revision);
-      expect(host.calls.prepare).toBe(prepared);
-      expect(await encrypted.repository.list()).toEqual([]);
-      const second = await writeLegacy('legacy-ciphertext-2');
-      expect(await later.importer.importSealed(request(second))).toEqual(
-        PUBLISHED,
-      );
-    });
-
-    it('refuses a vault that already holds a setup account as occupied, without a migration write', async () => {
-      const state = pilotState();
-      const record = await state.journal.read();
-      expect(
-        await state.journal.compareExchange(0, {
-          ...record,
-          sequence: 1,
-          mutation: {
-            operationId: 'setup',
-            epoch: 'setup-epoch',
-            account: COPILOT_ACCOUNT,
-            origin: 'setup',
-            kind: 'create',
-            from: null,
-            committed: null,
-            probeConfirmed: false,
-            cancelling: false,
-          },
-        }),
-      ).toBe(true);
-      const host = hostSelection();
-      const h = sealedImport(state, host);
-      const generation = await writeLegacy('legacy-ciphertext-1');
-      expect(await h.importer.importSealed(request(generation))).toEqual(
-        refused('occupied'),
-      );
-      expect(state.migration.read()).toMatchObject({
-        revision: 0,
-        attempts: [],
-      });
-      expect(state.read().binding).toBeNull();
-      expect(host.calls).toEqual({ prepare: 0, confirm: 0, abandon: 0 });
-    });
-
-    it('refuses a vault with a completed setup account as occupied, without a migration write', async () => {
-      const state = pilotState();
-      const setup = createCopilotVaultGrantAuthority({
-        repository: () => Promise.resolve(encrypted.repository),
-        writer: () => Promise.resolve(state.writer),
-        probeKeyIfDue: () => encrypted.probeKeyIfDue(),
-        journal: state.journal,
-        probe: () => Promise.resolve(),
-        refresh: () => Promise.reject(new Error('No refresh is due')),
+        epoch: () => 1,
         selection: {
-          confirm: (input) =>
+          prepare: () => Promise.resolve(true),
+          confirm: (request) =>
             Promise.resolve({
               kind: 'confirmed',
               receipt: {
-                ...structuredClone(input),
-                pinGeneration: 'setup-pin',
+                ...structuredClone(request),
+                pin: {
+                  ...request.pin,
+                  revision: request.pin.revision + revisionOffset,
+                },
+                pinGeneration: 'import',
               },
             }),
           disable: () => Promise.resolve({ kind: 'disabled' }),
         },
-        recipient: {
-          admitted: () => true,
-          deliver: (): void => undefined,
-          revoke: (): void => undefined,
+        closeAdmission: () => undefined,
+        published: (head) => published.push(head),
+      });
+      await controls.begin({
+        ...attempt,
+        idempotencyKey,
+        account: ACCOUNT,
+        predecessorGeneration: null,
+      });
+      return {
+        controls,
+        attempt,
+        published,
+        send: (value) =>
+          controls.import({ ...attempt, idempotencyKey, value: bytes(value) }),
+        select: () => {
+          state.migration.reconcile(attemptId, 1);
+          state.migration.select(attemptId, 1);
+          return controls.finalize(attempt);
         },
-        now: () => COPILOT_NOW,
-      });
-      const head = readyHead(await setup.create(copilotGrant(), 'setup'));
-      expect(head.origin).toBe('setup');
-      expect(state.read().authority.head).toEqual(head);
-      expect(state.read().authority.mutation).toBeNull();
-      const sequence = state.read().authority.sequence;
-      const host = hostSelection();
-      const h = sealedImport(state, host);
-      const generation = await writeLegacy('legacy-ciphertext-1');
-      expect(await h.importer.importSealed(request(generation))).toEqual(
-        refused('occupied'),
-      );
-      expect(state.migration.read()).toMatchObject({
-        revision: 0,
-        attempts: [],
-      });
-      expect(state.read().binding).toBeNull();
-      expect(state.read().authority.head).toEqual(head);
-      expect(state.read().authority.sequence).toBe(sequence);
-      expect(host.calls).toEqual({ prepare: 0, confirm: 0, abandon: 0 });
-      expect(h.published).toEqual([]);
-    });
-
-    it('never imports again after an accepted import was removed, even a new generation', async () => {
-      const state = pilotState();
-      const host = hostSelection();
-      const h = sealedImport(state, host);
-      const first = await writeLegacy('legacy-ciphertext-1');
-      // Due for refresh, so presenting rotates the entry before removal.
-      expect(
-        await h.importer.importSealed(
-          request(first, seal(first, serialized(copilotGrant('', 600_000)))),
-        ),
-      ).toEqual(PUBLISHED);
-      const head = state.read().authority.head;
-      if (!head) throw new Error('Not published');
-      const authority = createCopilotVaultGrantAuthority({
-        repository: () => Promise.resolve(encrypted.repository),
-        writer: () => Promise.resolve(state.writer),
-        probeKeyIfDue: () => encrypted.probeKeyIfDue(),
-        journal: state.journal,
-        probe: () => Promise.reject(new Error('An import is never probed')),
-        refresh: () =>
-          Promise.resolve({ kind: 'success', grant: copilotGrant('-rotated') }),
-        selection: {
-          confirm: (input) => host.port.confirm(input),
-          disable: (input) => host.port.disable(input),
-        },
-        recipient: {
-          admitted: () => true,
-          deliver: (): void => undefined,
-          revoke: (): void => undefined,
-        },
-        now: () => COPILOT_NOW,
-      });
-      expect((await authority.present('recipient', head.epoch)).kind).toBe(
-        'delivered',
-      );
-      expect(await authority.remove(head.epoch)).toEqual({ kind: 'removed' });
-      // The binding keeps the import's pin; its retirement pins the deleted rotation.
-      const old = state.read().binding;
-      expect(old).toMatchObject({ phase: 'retired', destination: head.pin });
-      expect(state.read().controls).toEqual([
-        expect.objectContaining({
-          kind: 'retirement',
-          operationId: old?.operationId,
-          destination: { ...head.pin, revision: head.pin.revision + 1 },
-        }),
-      ]);
-      const sequence = state.read().authority.sequence;
-      const revision = state.migration.read().revision;
-      expect(await h.importer.importSealed(request(first))).toEqual(
-        refused('occupied'),
-      );
-      expect(state.read().authority.sequence).toBe(sequence);
-      expect(state.migration.read().revision).toBe(revision);
-      // Reconnecting after Disconnect is a setup (P8), never a second import.
-      const prepared = host.calls.prepare;
-      const second = await writeLegacy('legacy-ciphertext-2');
-      expect(
-        await h.importer.importSealed(
-          request(second, seal(second), host.receipt()?.pinGeneration),
-        ),
-      ).toEqual(refused('occupied'));
-      expect(state.read().authority.sequence).toBe(sequence);
-      expect(state.migration.read().revision).toBe(revision);
-      expect(host.calls.prepare).toBe(prepared);
-      expect(await encrypted.repository.list()).toEqual([]);
-      expect(state.read().binding).toMatchObject({
-        phase: 'retired',
-        identity: { generation: first },
-      });
-      expect(h.published).toEqual([head]);
-    });
-
-    it('never commits a generation the source replaced while main prepared, and imports the replacement', async () => {
-      const state = pilotState();
-      const host = hostSelection();
-      const h = sealedImport(state, host);
-      const first = await writeLegacy('legacy-ciphertext-1');
-      // The legacy writer replaces the file while main's prepare is in flight.
-      host.onPrepare = (): void => {
-        writeFileSync(legacyPath, 'legacy-ciphertext-2');
       };
-      expect(await h.importer.importSealed(request(first))).toEqual(UNRESOLVED);
-      host.onPrepare = undefined;
-      expect(state.read().binding?.phase).toBe('ingress_accepted');
+    }
+    async function publish(): Promise<{
+      head: CopilotGrantHead;
+      context: MigrationLineageContext;
+    }> {
+      const importing = await begin();
+      await importing.send(grant());
+      await importing.select();
+      const resolved = state.migration.resolve(importing.attempt.attemptId);
+      const { head } = state.read().authority;
+      if (resolved.kind !== 'committed' || !head)
+        throw new Error('Import not published');
+      const { pin, successorKeys } = resolved;
+      return { head, context: { ...importing.attempt, pin, successorKeys } };
+    }
+
+    it('takes only the account it was started for, and is used once the app selected it', async () => {
+      const importing = await begin();
+      for (const wrong of ['not a grant', { ...grant(), id: '999' }])
+        await expect(importing.send(wrong)).rejects.toThrow();
+      await yields(stored(), []);
+      await importing.send(grant());
       expect(state.read().authority.head).toBeNull();
-      expect(h.published).toEqual([]);
-      expect(await encrypted.repository.list()).toEqual([]);
-      expect(store.listIntents().filter((i) => i.family === FAMILY)).toEqual(
-        [],
-      );
-      const prepared = host.receipt();
-      expect(prepared?.state).toBe('prepared');
-      const second = hash('legacy-ciphertext-2');
-      // The replacing call only retires; main's resend then imports.
-      expect(
-        await h.importer.importSealed(
-          request(second, seal(second), prepared?.pinGeneration),
-        ),
-      ).toEqual(UNRESOLVED);
-      expect(state.read().binding).toMatchObject({
-        phase: 'retired',
-        identity: { generation: first },
-      });
-      expect(await h.importer.recover()).toBe('resupply');
-      expect(
-        await h.importer.importSealed(
-          request(second, seal(second), prepared?.pinGeneration),
-        ),
-      ).toEqual(PUBLISHED);
-      expect(state.read().binding?.identity.generation).toBe(second);
-      expect(h.published).toEqual([state.read().authority.head]);
-      expect(host.calls.abandon).toBe(1);
-    });
-
-    it('refuses a retired generation that returns while another awaits main, without recovering that import for it', async () => {
-      const state = pilotState();
-      const host = hostSelection();
-      const h = sealedImport(state, host);
-      const first = await writeLegacy('legacy-ciphertext-1');
-      host.refusePrepare = true;
-      expect(await h.importer.importSealed(request(first))).toEqual(UNRESOLVED);
-      host.refusePrepare = false;
-      // The source refreshes; the new generation commits, main doesn't confirm it.
-      const second = await writeLegacy('legacy-ciphertext-2');
-      host.unconfirmed = true;
-      // The first call only retires the old binding; the resend commits.
-      expect(await h.importer.importSealed(request(second))).toEqual(
-        UNRESOLVED,
-      );
-      expect(state.read().binding).toMatchObject({
-        phase: 'retired',
-        identity: { generation: first },
-      });
-      expect(await h.importer.importSealed(request(second))).toEqual(
-        UNRESOLVED,
-      );
-      host.unconfirmed = false;
-      expect(state.read().binding).toMatchObject({
-        phase: 'committed',
-        identity: { generation: second },
-      });
-      // The retired generation's bytes come back as main's file, and a later
-      // build's identity is not in the journal.
-      await writeLegacy('legacy-ciphertext-1');
-      const later = sealedImport(state, host, 'later-build');
-      const sequence = state.read().authority.sequence;
-      const revision = state.migration.read().revision;
-      const calls = { ...host.calls };
-      expect(await later.importer.importSealed(request(first))).toEqual(
-        refused('occupied'),
-      );
-      expect(state.read().authority.sequence).toBe(sequence);
-      expect(state.migration.read().revision).toBe(revision);
-      expect(host.calls).toEqual(calls);
-      expect(later.published).toEqual([]);
-      // A newer generation neither retires nor recovers the accepted import.
-      const third = await writeLegacy('legacy-ciphertext-3');
-      expect(await later.importer.importSealed(request(third))).toEqual(
-        UNRESOLVED,
-      );
-      expect(state.read().authority.sequence).toBe(sequence);
-      expect(state.migration.read().revision).toBe(revision);
-      expect(host.calls).toEqual(calls);
-      expect(later.published).toEqual([]);
-      expect(state.read().binding?.phase).toBe('committed');
-      // The committed generation still publishes through its own recovery.
-      expect(await later.importer.recover()).toBe('published');
-      expect(state.read().binding).toMatchObject({
-        phase: 'published',
-        identity: { generation: second },
-      });
-      expect(later.published).toEqual([state.read().authority.head]);
-    });
-
-    it('refuses a journal-only generation without retiring another generation it could resupply', async () => {
-      const state = pilotState();
-      const host = hostSelection();
-      const h = sealedImport(state, host);
-      const first = await writeLegacy('legacy-ciphertext-1');
-      // A stop between the seed prepare and begin leaves only a journal attempt.
-      const prepare = state.migration.prepare.bind(state.migration);
-      const stop = jest
-        .spyOn(state.migration, 'prepare')
-        .mockImplementationOnce((identity, epoch) => {
-          prepare(identity, epoch);
-          throw new Error('Stopped before begin.');
+      await importing.select();
+      expect(importing.controls.current()).toBe(true);
+      const { head } = state.read().authority;
+      expect(head).toMatchObject({ origin: 'import', account: ACCOUNT });
+      expect(importing.published).toEqual([head]);
+      expectNoTokens(JSON.stringify(state.read()));
+      const github = provider();
+      for (let run = 0; run < 2; run++) {
+        const authority = github.connect();
+        await yields(authority.status(), { kind: 'ready', head });
+        await yields(authority.present('recipient', head?.epoch ?? ''), {
+          kind: 'delivered',
+          expiresAt: NOW + 7_200_000,
+          committedPin: head?.pin,
         });
-      expect(await h.importer.importSealed(request(first))).toEqual(UNRESOLVED);
-      stop.mockRestore();
-      expect(state.read().binding).toBeNull();
-      // The source refreshes; the new generation binds but main refuses to prepare.
-      const second = await writeLegacy('legacy-ciphertext-2');
-      host.refusePrepare = true;
-      expect(await h.importer.importSealed(request(second))).toEqual(
-        UNRESOLVED,
-      );
-      host.refusePrepare = false;
-      const resuppliable = state.read().binding;
-      expect(resuppliable).toMatchObject({
-        phase: 'ingress_accepted',
-        identity: { generation: second },
-      });
-      // The superseded generation's bytes come back as main's file.
-      await writeLegacy('legacy-ciphertext-1');
-      const sequence = state.read().authority.sequence;
-      const revision = state.migration.read().revision;
-      expect(await h.importer.importSealed(request(first))).toEqual(
-        refused('occupied'),
-      );
-      expect(state.read().binding).toEqual(resuppliable);
-      expect(state.read().controls).toEqual([]);
-      expect(state.read().authority.sequence).toBe(sequence);
-      expect(state.migration.read().revision).toBe(revision);
-      expect(host.calls.abandon).toBe(0);
-      // A later build's identity for it isn't journalled; the generation is.
-      const calls = { ...host.calls };
-      const later = sealedImport(state, host, 'later-build');
-      expect(await later.importer.importSealed(request(first))).toEqual(
-        refused('occupied'),
-      );
-      expect(state.read().binding).toEqual(resuppliable);
-      expect(state.read().controls).toEqual([]);
-      expect(state.read().authority.sequence).toBe(sequence);
-      expect(state.migration.read().revision).toBe(revision);
-      expect(host.calls).toEqual(calls);
-      expect(later.published).toEqual([]);
-      // The resuppliable generation still imports once its bytes return.
-      await writeLegacy('legacy-ciphertext-2');
-      expect(await h.importer.importSealed(request(second))).toEqual(PUBLISHED);
-      expect(state.read().binding).toMatchObject({
-        phase: 'published',
-        operationId: resuppliable?.operationId,
-      });
-      expect(h.importer.current()).toBe(true);
-    });
-  });
-});
-
-// CAN-4513 P9-S1b: the daemon module over the sealed import, and the vault's
-// gated pilot state it opens.
-type Handler = (params: object) => Promise<unknown>;
-function handler(module: RuntimeModule, name: string): Handler {
-  const instructions = module.handlers.instructions as Record<string, Handler>;
-  const found = instructions[name];
-  if (!found) throw new Error(`Missing handler ${name}`);
-  return found;
-}
-
-const GENERATION = 'a'.repeat(64);
-
-function fakeImport(result: CopilotSealedImportResult): {
-  readonly importer: CopilotSealedImport;
-  readonly seen: { generation: string; predecessor: string | null }[];
-  readonly envelopes: Uint8Array[];
-  readonly copies: string[];
-  stopped: number;
-} {
-  const fake = {
-    seen: [] as { generation: string; predecessor: string | null }[],
-    envelopes: [] as Uint8Array[],
-    copies: [] as string[],
-    stopped: 0,
-    importer: undefined as unknown as CopilotSealedImport,
-  };
-  fake.importer = {
-    importSealed: (
-      request: CopilotSealedImportRequest,
-    ): Promise<CopilotSealedImportResult> => {
-      fake.seen.push({
-        generation: request.generation,
-        predecessor: request.predecessorGeneration,
-      });
-      fake.envelopes.push(request.envelope);
-      fake.copies.push(Buffer.from(request.envelope).toString('utf8'));
-      return Promise.resolve(result);
-    },
-    recover: (): Promise<'published'> => Promise.resolve('published'),
-    current: (): boolean => true,
-    stop: (): void => {
-      fake.stopped += 1;
-    },
-  };
-  return fake;
-}
-
-describe('the sealed Copilot import module (CAN-4513 P9-S1b)', () => {
-  it('opens the Copilot pilot state only for a composition that selected the active copilot-account row, and issues it once', async () => {
-    let made = 0;
-    const make = (
-      selectedFamilies?: readonly DaemonVaultFamily[],
-      rows?: readonly DaemonVaultFamilyRow[],
-    ): DaemonVault =>
-      createDaemonVault({
-        secureDataRoot: join(root, `copilot-${String((made += 1))}`),
-        platform: { os: 'darwin', secureFiles: recordingSecureFiles() },
-        slots: createFakeSecretProtection({ backend: 'macos_keychain' }).port,
-        ...(selectedFamilies && { selectedFamilies }),
-        ...(rows && { rows }),
-      });
-    const mode = { kind: 'initialize-unused', hostFence: 'absent' } as const;
-    // CAN-10637: a reserved row is never opened, even when listed.
-    const reserved = DAEMON_VAULT_FAMILY_ROWS.map((row) =>
-      row.family === 'copilot-account'
-        ? { ...row, state: 'reserved' as const }
-        : row,
-    );
-    for (const unselected of [
-      make(),
-      make([]),
-      make(['workflow-vault-keys']),
-      make(['copilot-account'], reserved),
-    ]) {
-      try {
-        await expect(unselected.copilotPilotState(mode)).rejects.toMatchObject({
-          payload: { code: 'core.vault.entry.writerRefused' },
-        });
-        // ADR 7 custody mints no writer of its own.
-        await expect(
-          unselected.writer('copilot-account'),
-        ).rejects.toMatchObject({
-          payload: { code: 'core.vault.entry.writerRefused' },
-        });
-      } finally {
-        await unselected.dispose();
+        expect(github.deliver.mock.lastCall?.[1]).toBe(ACCESS);
+        await restart();
       }
-    }
-    const selected = make(['copilot-account']);
-    try {
-      const state = await selected.copilotPilotState(mode);
-      expect(state.unused()).toBe(true);
-      await expect(selected.copilotPilotState(mode)).rejects.toThrow();
-      await expect(selected.writer('copilot-account')).rejects.toMatchObject({
+      expect(github.probe).not.toHaveBeenCalled();
+    });
+
+    it('is not used when the app selected another one', async () => {
+      const importing = await begin(1);
+      await importing.send(grant());
+      await expect(importing.select()).rejects.toThrow(
+        'Host receipt unconfirmed.',
+      );
+      expect(importing.controls.current()).toBe(false);
+      expect(importing.published).toEqual([]);
+      expect(state.read()).toMatchObject({
+        authority: { head: null },
+        binding: { phase: 'committed' },
+      });
+    });
+
+    it('counts as used only after GitHub answered one request made with it', async () => {
+      const { head, context } = await publish();
+      const { pin } = context;
+      const completion = (
+        operationId: string,
+        used = pin,
+        committedPin: typeof pin | null = pin,
+      ): CopilotUseCompletion => {
+        const binding = {
+          head: {
+            epoch: head.epoch,
+            account: { host: ACCOUNT.host, id: ACCOUNT.id },
+            pin: used,
+          },
+          authorityGeneration: 0,
+          publicationGeneration: 0,
+          purpose: 'models',
+          audience: { kind: 'create', operationId },
+        };
+        const handle = 'handle';
+        const expiresAt = Date.now() + 60_000;
+        return {
+          handle,
+          binding,
+          presentations: [
+            { id: 'presentation', handle, binding, committedPin, expiresAt },
+          ],
+          providerSuccess: true,
+          admittedCompletion: true,
+        };
+      };
+      const use = (
+        report: (operationId: string) => CopilotUseCompletion[],
+        generation = context.generation,
+      ): Promise<{ kind: string }> =>
+        createCopilotMigrationUse({
+          state,
+          current: () => true,
+          discoverModels: (operationId, completed) => {
+            report(operationId).forEach(completed);
+            return Promise.resolve();
+          },
+        }).use({ ...context, generation });
+      for (const report of [
+        (): never[] => [],
+        (id): CopilotUseCompletion[] => [completion(id, pin, null)],
+        (id): CopilotUseCompletion[] => [completion(id), completion(id)],
+        (): CopilotUseCompletion[] => [completion('another-operation')],
+        (id): CopilotUseCompletion[] => [
+          completion(id, { ...pin, revision: 99 }),
+        ],
+      ] satisfies Parameters<typeof use>[0][])
+        await yields(use(report), { kind: 'unavailable' });
+      expect((await use((id) => [completion(id)])).kind).toBe('used');
+      const report = jest.fn(() => []);
+      await yields(use(report, 'ciphertext-generation-2'), {
+        kind: 'unavailable',
+      });
+      expect(report).not.toHaveBeenCalled();
+    });
+
+    describe('from the desktop, sealed', () => {
+      const PUBLISHED = { kind: 'published' };
+      const UNRESOLVED = { kind: 'unresolved' };
+      const refused = (reason: string): object => ({ kind: 'refused', reason });
+      const DATA_ROOT_HASH = 'ab'.repeat(32);
+      const seedKey = (family = FAMILY): Promise<Buffer> =>
+        deriveVaultSeedKey(randomBytes(32), DATA_ROOT_HASH, family);
+      let legacyRoot: string;
+      let legacyPath: string;
+      let key: Buffer;
+      let epochOpen: boolean;
+      let host: Host;
+      beforeEach(async () => {
+        legacyRoot = await mkdtemp(join(tmpdir(), 'copilot-legacy-'));
+        legacyPath = join(legacyRoot, COPILOT_LEGACY_CREDENTIAL_FILE);
+        key = await seedKey();
+        epochOpen = true;
+        host = desktopHost();
+      });
+      afterEach(() => rm(legacyRoot, { recursive: true, force: true }));
+
+      const hash = (content: string): string =>
+        createHash('sha256').update(content).digest('hex');
+      const signedIn = async (account: string): Promise<string> => {
+        await writeFile(legacyPath, account);
+        return hash(account);
+      };
+      const seal = (
+        generation: string,
+        value: unknown = grant(),
+        sealKey = key,
+        family = FAMILY,
+      ): Uint8Array =>
+        Buffer.from(
+          sealVaultFamilySeed({
+            key: sealKey,
+            family,
+            generation,
+            material: bytes(value),
+          }),
+        );
+
+      type Identity = Pick<
+        CopilotHostSelection['identity'],
+        'operationId' | 'epoch' | 'account' | 'origin'
+      >;
+      interface Receipt {
+        readonly identity: string;
+        readonly pinGeneration: string;
+        readonly pin: string | null;
+        readonly state: 'prepared' | 'selected' | 'disabled';
+      }
+      interface Host {
+        readonly port: CopilotSealedImportSelection;
+        readonly calls: { prepare: number; confirm: number; abandon: number };
+        receipt: Receipt | null;
+        refuses: boolean;
+        silent: boolean;
+        onPrepare: () => void;
+        onAbandon: () => Promise<void>;
+      }
+      function desktopHost(): Host {
+        const named = ({
+          operationId,
+          epoch,
+          account,
+          origin,
+        }: Identity): string =>
+          JSON.stringify([operationId, epoch, account, origin]);
+        const disabled = (): Receipt | null =>
+          made.receipt && { ...made.receipt, state: 'disabled' };
+        const made: Host = {
+          calls: { prepare: 0, confirm: 0, abandon: 0 },
+          receipt: null,
+          refuses: false,
+          silent: false,
+          onPrepare: () => undefined,
+          onAbandon: () => Promise.resolve(),
+          port: {
+            prepare: (identity, expected) => {
+              made.calls.prepare += 1;
+              made.onPrepare();
+              const { receipt } = made;
+              if (made.refuses) return Promise.resolve(false);
+              if (receipt?.identity === named(identity))
+                return Promise.resolve(receipt.state === 'prepared');
+              if (
+                (receipt?.pinGeneration ?? null) !== expected ||
+                (receipt && receipt.state !== 'disabled')
+              )
+                return Promise.resolve(false);
+              made.receipt = {
+                identity: named(identity),
+                pinGeneration: `nonce-${made.calls.prepare}`,
+                pin: null,
+                state: 'prepared',
+              };
+              return Promise.resolve(true);
+            },
+            confirm: (input) => {
+              made.calls.confirm += 1;
+              const pin = JSON.stringify(input.pin);
+              const mine =
+                !made.silent && made.receipt?.identity === named(input);
+              if (mine && made.receipt?.state === 'prepared')
+                made.receipt = { ...made.receipt, pin, state: 'selected' };
+              const { receipt } = made;
+              return Promise.resolve(
+                mine && receipt?.state === 'selected' && receipt.pin === pin
+                  ? {
+                      kind: 'confirmed',
+                      receipt: {
+                        ...structuredClone(input),
+                        pinGeneration: receipt.pinGeneration,
+                      },
+                    }
+                  : { kind: 'unconfirmed' },
+              );
+            },
+            disable: () => {
+              made.receipt = disabled();
+              return Promise.resolve({ kind: 'disabled' });
+            },
+            abandon: async (identity) => {
+              made.calls.abandon += 1;
+              await made.onAbandon();
+              if (
+                made.receipt?.identity === named(identity) &&
+                made.receipt.state === 'prepared'
+              )
+                made.receipt = disabled();
+            },
+          },
+        };
+        return made;
+      }
+
+      interface Desktop {
+        readonly importer: CopilotSealedImport;
+        readonly unseal: jest.Mock;
+        readonly published: CopilotGrantHead[];
+        readonly send: (
+          generation: string,
+          envelope?: Uint8Array,
+        ) => Promise<CopilotSealedImportResult>;
+      }
+      function desktop(
+        source: Partial<
+          Record<'brand' | 'build' | 'sourceFlavor' | 'sourceMode', string>
+        > = {},
+      ): Desktop {
+        const { brand, sourceFlavor, sourceMode } = SOURCE;
+        const unseal = jest.fn(
+          (family: string, generation: string, envelope: Uint8Array) =>
+            openVaultFamilySeed({ key, family, generation, envelope }),
+        );
+        const published: CopilotGrantHead[] = [];
+        const importer = createCopilotSealedImport({
+          state,
+          identity: {
+            brand,
+            build: 'seed-build',
+            sourceFlavor,
+            sourceMode,
+            ...source,
+          },
+          legacyGeneration: createCopilotLegacyGenerationReader({
+            path: legacyPath,
+          }),
+          epoch: { state: () => (epochOpen ? 'open' : 'closed'), unseal },
+          selection: host.port,
+          published: (head) => published.push(head),
+          closeAdmission: () => undefined,
+        });
+        return {
+          importer,
+          unseal,
+          published,
+          send: (generation, envelope = seal(generation)) =>
+            importer.importSealed({
+              generation,
+              envelope,
+              predecessorGeneration: host.receipt?.pinGeneration ?? null,
+            }),
+        };
+      }
+      const binding = (): NonNullable<
+        ReturnType<CopilotPilotState['read']>['binding']
+      > => {
+        const found = state.read().binding;
+        if (!found) throw new Error('Not bound');
+        return found;
+      };
+      const snapshot = async (): Promise<unknown> =>
+        structuredClone([
+          state.read(),
+          state.migration.read(),
+          store.listIntents(),
+          await stored(),
+          host.calls,
+          host.receipt,
+        ]);
+      const changesNothing = async (
+        run: () => Promise<unknown>,
+        expected: unknown,
+      ): Promise<void> => {
+        const before = await snapshot();
+        await yields(run(), expected);
+        expect(await snapshot()).toEqual(before);
+      };
+      const strand = async (generation: string): Promise<string> => {
+        host.refuses = true;
+        await yields(desktop().send(generation), UNRESOLVED);
+        host.refuses = false;
+        expect(binding().phase).toBe('ingress_accepted');
+        return binding().operationId;
+      };
+      const cancelling = (): CopilotImportControls =>
+        createCopilotImportControls({
+          state,
+          admitted: () => true,
+          selection: host.port,
+          closeAdmission: () => undefined,
+          published: () => undefined,
+        });
+
+      it('takes nothing once the old sign-in changed, moved or is only a link', async () => {
+        const { send, unseal } = desktop();
+        const current = await signedIn('one');
+        const stale = (generation = current): Promise<void> =>
+          changesNothing(() => send(generation), refused('stale'));
+        await stale(hash('zero'));
+        const target = join(legacyRoot, 'target');
+        await rename(legacyPath, target);
+        await stale();
+        await symlink(target, legacyPath);
+        await stale();
+        await rm(legacyPath);
+        await writeFile(legacyPath, '');
+        await stale();
+        expect(unseal).not.toHaveBeenCalled();
+        expect(state.unused()).toBe(true);
+        await signedIn('one');
+        await yields(send(current), PUBLISHED);
+      });
+
+      it('opens only an envelope sealed for this account, sign-in and start of the app', async () => {
+        const { send, unseal } = desktop();
+        const generation = await signedIn('one');
+        epochOpen = false;
+        await changesNothing(() => send(generation), refused('denied'));
+        expect(unseal).not.toHaveBeenCalled();
+        epochOpen = true;
+        const other = 'remote-control-device-key.mirror';
+        for (const envelope of [
+          seal(hash('another')),
+          seal(generation, grant(), await seedKey()),
+          seal(generation, grant(), await seedKey(other), other),
+          Buffer.from('cvs1.forged'),
+          seal(generation, 'not a grant'),
+          seal(generation, { ...grant(), extra: true }),
+        ])
+          await changesNothing(
+            () => send(generation, envelope),
+            refused('denied'),
+          );
+        expect(state.unused()).toBe(true);
+      });
+
+      it('happens once, even when asked again or after a restart', async () => {
+        const { importer, send, published } = desktop();
+        const generation = await signedIn('one');
+        const first = send(generation);
+        await yields(send(generation), refused('busy'));
+        await yields(first, PUBLISHED);
+        const { head } = state.read().authority;
+        expect(head).toMatchObject({
+          origin: 'import',
+          account: ACCOUNT,
+          pinGeneration: host.receipt?.pinGeneration,
+        });
+        expect(host.receipt?.state).toBe('selected');
+        expect(published).toEqual([head]);
+        expect(importer.current()).toBe(true);
+        await changesNothing(() => send(generation), PUBLISHED);
+        await restart();
+        const again = desktop();
+        expect(again.importer.current()).toBe(false);
+        const { confirm } = host.calls;
+        await yields(again.send(generation), PUBLISHED);
+        expect(host.calls).toMatchObject({ prepare: 1 });
+        expect(host.calls.confirm).toBeGreaterThanOrEqual(confirm);
+        expect(state.read().authority.head).toEqual(head);
+        expect(state.migration.read().attempts).toHaveLength(1);
+        expect(again.importer.current()).toBe(true);
+      });
+
+      it.each(['while the app was answering', 'while it was being saved'])(
+        'is sent again and finished once after stopping %s',
+        async (when) => {
+          await yields(desktop().importer.recover(), 'resupply');
+          const generation = await signedIn('one');
+          if (when === 'while the app was answering')
+            host.onPrepare = (): void => {
+              epochOpen = false;
+            };
+          else
+            jest.spyOn(store, 'commitEntry').mockImplementationOnce(() => {
+              throw new Error('Stopped before commit.');
+            });
+          await yields(desktop().send(generation), UNRESOLVED);
+          expect((await stored()).map((entry) => entry.state)).not.toContain(
+            'available',
+          );
+          const prepared = host.receipt?.pinGeneration;
+          expect(prepared).toBeDefined();
+          await restart();
+          const later = desktop({ build: 'later-build' });
+          await yields(later.importer.recover(), 'resupply');
+          host.onPrepare = (): undefined => undefined;
+          epochOpen = true;
+          await yields(later.send(generation), PUBLISHED);
+          expect(host.receipt).toMatchObject({
+            pinGeneration: prepared,
+            state: 'selected',
+          });
+          expect(state.migration.read().attempts).toHaveLength(1);
+          expect(binding().identity.build).toBe('seed-build');
+          const intents = store
+            .listIntents()
+            .filter(({ family }) => family === FAMILY);
+          expect(intents).toMatchObject([{ state: 'committed' }]);
+          expect(later.importer.current()).toBe(true);
+        },
+      );
+
+      it('waits for the app to confirm it, even after a restart', async () => {
+        host.silent = true;
+        await yields(desktop().send(await signedIn('one')), UNRESOLVED);
+        expect(binding().phase).toBe('committed');
+        await restart();
+        epochOpen = false;
+        const { importer, published, unseal } = desktop();
+        await yields(importer.recover(), 'unresolved');
+        expect(published).toEqual([]);
+        host.silent = false;
+        await yields(importer.recover(), 'published');
+        expect(importer.current()).toBe(true);
+        expect(published).toEqual([state.read().authority.head]);
+        expect(host.calls.prepare).toBe(1);
+        expect(unseal).not.toHaveBeenCalled();
+      });
+
+      it.each(['before the app took it', 'while the app took it'])(
+        'moves to the new sign-in when the user signed in again %s',
+        async (when) => {
+          const { importer, send, published } = desktop();
+          const first = await signedIn('one');
+          if (when === 'before the app took it') await strand(first);
+          else {
+            host.onPrepare = (): void => writeFileSync(legacyPath, 'two');
+            await yields(send(first), UNRESOLVED);
+            host.onPrepare = (): undefined => undefined;
+          }
+          const { operationId } = binding();
+          await yields(stored(), []);
+          const second = await signedIn('two');
+          await yields(send(first), refused('stale'));
+          await yields(send(second), UNRESOLVED);
+          expect(binding()).toMatchObject({ phase: 'retired', operationId });
+          await yields(importer.recover(), 'resupply');
+          await yields(send(second), PUBLISHED);
+          expect(binding().identity.generation).toBe(second);
+          expect(state.read().controls).toMatchObject([
+            { kind: 'retirement', operationId, phase: 'retired' },
+          ]);
+          expect(
+            state.migration.read().attempts.map((each) => each.disposition),
+          ).toEqual(['cancelled', 'committed']);
+          expect(host.calls.abandon).toBe(1);
+          expect(published).toEqual([state.read().authority.head]);
+        },
+      );
+
+      it('never replaces an unfinished import of another app or build type', async () => {
+        const first = await signedIn('one');
+        const othersRefused = async (): Promise<void> => {
+          const second = await signedIn('two');
+          for (const source of [
+            { brand: 'other-brand' },
+            { sourceFlavor: 'other-flavor' },
+            { sourceMode: 'production' },
+          ])
+            await changesNothing(
+              () => desktop(source).send(second),
+              refused('occupied'),
+            );
+          await signedIn('one');
+        };
+        const { id } = state.migration.prepare(
+          { ...SOURCE, build: 'seed-build', generation: first },
+          Math.max(
+            state.migration.read().head.epoch,
+            state.read().migrationEpoch,
+          ),
+        );
+        await othersRefused();
+        await strand(first);
+        const { operationId, attemptId } = binding();
+        expect(attemptId).toBe(id);
+        await othersRefused();
+        await yields(desktop().send(first), PUBLISHED);
+        expect(binding()).toMatchObject({ phase: 'published', operationId });
+        expect(host.calls.abandon).toBe(0);
+      });
+
+      it('starts no replacement once stopped', async () => {
+        await strand(await signedIn('one'));
+        const second = await signedIn('two');
+        const { importer, send } = desktop();
+        const reached = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        host.onAbandon = (): Promise<void> => {
+          reached.resolve();
+          return release.promise;
+        };
+        const replacing = send(second);
+        await reached.promise;
+        importer.stop();
+        release.resolve();
+        await yields(replacing, UNRESOLVED);
+        expect(binding().phase).toBe('retired');
+        expect(state.migration.read()).toMatchObject({
+          attempts: [{ identity: { generation: hash('one') } }],
+          head: { attemptId: null },
+        });
+        await restart();
+        const restarted = desktop();
+        await yields(restarted.importer.recover(), 'resupply');
+        await yields(restarted.send(second), PUBLISHED);
+      });
+
+      it('finishes giving up the old sign-in before it takes the new one', async () => {
+        const first = await signedIn('one');
+        cancelling().beginCancellation(await strand(first));
+        expect(binding().phase).toBe('cancelling');
+        await restart();
+        const { importer, send } = desktop();
+        await changesNothing(() => send(first), refused('occupied'));
+        const second = await signedIn('two');
+        await changesNothing(() => send(second), UNRESOLVED);
+        await yields(importer.recover(), 'resupply');
+        expect(binding().phase).toBe('retired');
+        expect(host.calls.abandon).toBe(1);
+        await yields(send(second), PUBLISHED);
+        expect(binding().identity.generation).toBe(second);
+      });
+
+      it('never takes a sign-in it already gave up, not even in a later build', async () => {
+        const first = await signedIn('one');
+        await cancelling().cancel(await strand(first));
+        expect(binding().phase).toBe('retired');
+        const later = desktop({ build: 'later-build' });
+        await changesNothing(() => later.send(first), refused('occupied'));
+        const second = await signedIn('two');
+        host.silent = true;
+        await yields(later.send(second), UNRESOLVED);
+        host.silent = false;
+        await signedIn('one');
+        await changesNothing(() => later.send(first), refused('occupied'));
+        const third = await signedIn('three');
+        await changesNothing(() => later.send(third), UNRESOLVED);
+        await yields(later.importer.recover(), 'published');
+        expect(binding().identity.generation).toBe(second);
+        expect(later.published).toEqual([state.read().authority.head]);
+      });
+
+      it('keeps the import it can finish when an older unfinished sign-in returns', async () => {
+        const first = await signedIn('one');
+        const prepare = state.migration.prepare.bind(state.migration);
+        const stop = jest
+          .spyOn(state.migration, 'prepare')
+          .mockImplementationOnce((identity, epoch) => {
+            prepare(identity, epoch);
+            throw new Error('Stopped before begin.');
+          });
+        await yields(desktop().send(first), UNRESOLVED);
+        stop.mockRestore();
+        expect(state.read().binding).toBeNull();
+        const second = await signedIn('two');
+        const operationId = await strand(second);
+        await signedIn('one');
+        for (const build of ['seed-build', 'later-build'])
+          await changesNothing(
+            () => desktop({ build }).send(first),
+            refused('occupied'),
+          );
+        await signedIn('two');
+        await yields(desktop().send(second), PUBLISHED);
+        expect(binding()).toMatchObject({ phase: 'published', operationId });
+      });
+
+      it.each([false, true])(
+        'never replaces an account the user set up (finished: %s)',
+        async (finished) => {
+          const github = provider();
+          if (!finished)
+            github.confirm.mockResolvedValue({ kind: 'unconfirmed' });
+          await github.connect().create(grant(), 'setup');
+          const { send, published } = desktop();
+          const generation = await signedIn('one');
+          await changesNothing(() => send(generation), refused('occupied'));
+          expect(state.migration.read().attempts).toEqual([]);
+          expect(published).toEqual([]);
+        },
+      );
+
+      it('never brings back an account the user removed', async () => {
+        const { send, published } = desktop();
+        const first = await signedIn('one');
+        await yields(send(first, seal(first, grant('', 600_000))), PUBLISHED);
+        const { head } = state.read().authority;
+        if (!head) throw new Error('Not published');
+        const authority = provider().connect(host.port);
+        expect((await authority.present('recipient', head.epoch)).kind).toBe(
+          'delivered',
+        );
+        await yields(authority.remove(head.epoch), removed);
+        expect(binding()).toMatchObject({
+          phase: 'retired',
+          destination: head.pin,
+        });
+        await changesNothing(() => send(first), refused('occupied'));
+        const second = await signedIn('two');
+        await changesNothing(() => send(second), refused('occupied'));
+        await yields(stored(), []);
+        expect(published).toEqual([head]);
+      });
+    });
+
+    describe('request', () => {
+      const generation = 'a'.repeat(64);
+      const writerRefused = {
         payload: { code: 'core.vault.entry.writerRefused' },
+      };
+      interface Fake extends CopilotSealedImport {
+        readonly envelopes: Uint8Array[];
+        readonly seen: unknown[];
+        stopped: number;
+      }
+      const fakeImport = (
+        result: CopilotSealedImportResult = { kind: 'published' },
+      ): Fake => {
+        const fake: Fake = {
+          envelopes: [],
+          seen: [],
+          stopped: 0,
+          importSealed: ({ envelope, ...rest }) => {
+            fake.envelopes.push(envelope);
+            fake.seen.push([rest, Buffer.from(envelope).toString()]);
+            return Promise.resolve(result);
+          },
+          recover: () => Promise.resolve('published'),
+          current: () => true,
+          stop: () => {
+            fake.stopped += 1;
+          },
+        };
+        return fake;
+      };
+      const serve = (
+        importer: () => Promise<CopilotSealedImport>,
+      ): {
+        stop: () => void;
+        send: Send;
+        recover: Send;
+      } => {
+        const served = createCopilotSealedImportModule({
+          open: importer,
+        });
+        const dispatcher = createCanopyDispatcher({
+          profile: 'core',
+          ...served.module,
+        });
+        const call =
+          (name: `core.${string}`, params: object): Send =>
+          (grants = [CORE_VAULT_COPILOT_CONNECTION_GRANT]) =>
+            dispatcher.instruction(name, params, {
+              caller: {
+                principalId: 'local-user',
+                clientInstanceId: 'desktop-peer',
+                authorityId: 'local',
+                interfaceKind: 'desktop',
+                grants,
+              },
+            });
+        return {
+          stop: () => served.stop(),
+          send: call('core.vault.copilot.import', {
+            generation,
+            predecessorGeneration: 'nonce-1',
+            envelope: 'v1.sealed-envelope',
+          }),
+          recover: call('core.vault.copilot.import.recover', {}),
+        };
+      };
+      type Send = (
+        grants?: CanopyCallerDescriptor['grants'],
+      ) => Promise<unknown>;
+
+      it('is served only where the Copilot account was chosen, and to one owner', async () => {
+        const mode = {
+          kind: 'initialize-unused',
+          hostFence: 'absent',
+        } as const;
+        let count = 0;
+        const make = (
+          options: Partial<DaemonVaultOptions> = {},
+        ): ReturnType<typeof createDaemonVault> =>
+          createDaemonVault({
+            secureDataRoot: join(folder.root, `daemon-${++count}`),
+            platform: { os: 'darwin', secureFiles: recordingSecureFiles() },
+            slots: keychain().port,
+            ...options,
+          });
+        const rows = DAEMON_VAULT_FAMILY_ROWS.map((row) =>
+          row.family === FAMILY ? { ...row, state: 'reserved' as const } : row,
+        );
+        for (const unselected of [
+          make(),
+          make({ selectedFamilies: ['workflow-vault-keys'] }),
+          make({ selectedFamilies: [FAMILY], rows }),
+        ]) {
+          for (const refusal of [
+            (): Promise<unknown> => unselected.copilotPilotState(mode),
+            (): Promise<unknown> => unselected.writer(FAMILY),
+          ])
+            await expect(refusal()).rejects.toMatchObject(writerRefused);
+          await unselected.dispose();
+        }
+        const selected = make({ selectedFamilies: [FAMILY] });
+        expect((await selected.copilotPilotState(mode)).unused()).toBe(true);
+        await expect(selected.copilotPilotState(mode)).rejects.toThrow();
+        await expect(selected.writer(FAMILY)).rejects.toMatchObject(
+          writerRefused,
+        );
+        await selected.dispose();
       });
-    } finally {
-      await selected.dispose();
-    }
-  });
 
-  it('binds the copilot-account family the spawn epoch seals', () => {
-    expect(COPILOT_SEALED_IMPORT_FAMILY).toBe('copilot-account');
-  });
-
-  it('passes the sealed envelope through as its UTF-8 bytes, answers with the import result, and zero-fills the bytes afterwards', async () => {
-    for (const result of [
-      { kind: 'published' },
-      { kind: 'refused', reason: 'stale' },
-      { kind: 'refused', reason: 'denied' },
-      { kind: 'refused', reason: 'busy' },
-      { kind: 'refused', reason: 'occupied' },
-      { kind: 'unresolved' },
-    ] as const) {
-      const fake = fakeImport(result);
-      const { module } = createCopilotSealedImportModule({
-        open: () => Promise.resolve(fake.importer),
+      it('needs the Copilot connection grant, and wipes the envelope after use', async () => {
+        for (const result of [
+          { kind: 'published' },
+          { kind: 'refused', reason: 'occupied' },
+          { kind: 'unresolved' },
+        ] as const) {
+          const fake = fakeImport(result);
+          const { send, recover } = serve(() => Promise.resolve(fake));
+          for (const grants of [['core.vault.seed'], []] as const)
+            for (const call of [send, recover])
+              await expect(call([...grants])).rejects.toMatchObject({
+                payload: { kind: 'permission_denied' },
+              });
+          expect(fake.seen).toEqual([]);
+          await yields(send(), result);
+          await yields(recover(), { outcome: 'published' });
+          expect(fake.seen).toEqual([
+            [
+              { generation, predecessorGeneration: 'nonce-1' },
+              'v1.sealed-envelope',
+            ],
+          ]);
+          expect(fake.envelopes[0].every((byte) => byte === 0)).toBe(true);
+        }
       });
-      await expect(
-        handler(
-          module,
-          'core.vault.copilot.import',
-        )({
-          generation: GENERATION,
-          predecessorGeneration: 'nonce-1',
-          envelope: 'v1.sealed-envelope',
-        }),
-      ).resolves.toEqual(result);
-      expect(fake.seen).toEqual([
-        { generation: GENERATION, predecessor: 'nonce-1' },
-      ]);
-      expect(fake.copies).toEqual(['v1.sealed-envelope']);
-      expect(fake.envelopes[0]?.every((byte) => byte === 0)).toBe(true);
-    }
-  });
 
-  it('opens the import once, and a failed open answers storage unavailable without keeping the failure', async () => {
-    const fake = fakeImport({ kind: 'published' });
-    const open = jest
-      .fn<Promise<CopilotSealedImport>, []>()
-      .mockRejectedValueOnce(new Error('locked /secret/path'))
-      .mockResolvedValue(fake.importer);
-    const { module } = createCopilotSealedImportModule({ open });
-    const params = {
-      generation: GENERATION,
-      predecessorGeneration: null,
-      envelope: 'v1.sealed',
-    };
-    const run = handler(module, 'core.vault.copilot.import');
-    const refusal = await run(params).catch((error: unknown) => error);
-    expect(refusal).toMatchObject({
-      payload: { code: 'core.vault.family.storageUnavailable' },
-    });
-    // The refusal carries a code, never the path or the envelope.
-    expect(JSON.stringify(refusal)).not.toContain('/secret/path');
-    expect(JSON.stringify(refusal)).not.toContain('v1.sealed');
-    await expect(run(params)).resolves.toEqual({ kind: 'published' });
-    await expect(run(params)).resolves.toEqual({ kind: 'published' });
-    await expect(
-      handler(module, 'core.vault.copilot.import.recover')({}),
-    ).resolves.toEqual({ outcome: 'published' });
-    expect(open).toHaveBeenCalledTimes(2);
-  });
+      it('can be repeated after the vault could not be opened, and hides why', async () => {
+        const opening = jest
+          .fn(() => Promise.resolve<CopilotSealedImport>(fakeImport()))
+          .mockRejectedValueOnce(new Error('locked /secret/path'));
+        const { send } = serve(opening);
+        const refusal: unknown = await send().catch((error: unknown) => error);
+        expect(refusal).toMatchObject({
+          payload: { code: 'core.vault.family.storageUnavailable' },
+        });
+        expect(JSON.stringify(refusal)).not.toMatch(/secret\/path|v1\.sealed/);
+        for (let count = 0; count < 2; count++)
+          await yields(send(), { kind: 'published' });
+        expect(opening).toHaveBeenCalledTimes(2);
+      });
 
-  it('after stop opens nothing, answers busy and unresolved, and stops the opened import', async () => {
-    const fake = fakeImport({ kind: 'published' });
-    const open = jest.fn(() => Promise.resolve(fake.importer));
-    const composed = createCopilotSealedImportModule({ open });
-    const run = handler(composed.module, 'core.vault.copilot.import');
-    const params = {
-      generation: GENERATION,
-      predecessorGeneration: null,
-      envelope: 'v1.sealed',
-    };
-    await expect(run(params)).resolves.toEqual({ kind: 'published' });
-    composed.stop();
-    expect(fake.stopped).toBe(1);
-    await expect(run(params)).resolves.toEqual({
-      kind: 'refused',
-      reason: 'busy',
+      it.each([false, true])(
+        'is refused once the app is stopping (while opening: %s)',
+        async (opening) => {
+          const fake = fakeImport();
+          const ready = Promise.withResolvers<CopilotSealedImport>();
+          const { send, recover, stop } = serve(() => ready.promise);
+          const busy = { kind: 'refused', reason: 'busy' };
+          const pending = send();
+          if (!opening) {
+            ready.resolve(fake);
+            await yields(pending, { kind: 'published' });
+          } else await new Promise((resolve) => setImmediate(resolve));
+          stop();
+          ready.resolve(fake);
+          if (opening) {
+            await yields(pending, busy);
+            expect(fake.seen).toEqual([]);
+          }
+          expect(fake.stopped).toBe(1);
+          await yields(send(), busy);
+          await yields(recover(), { outcome: 'unresolved' });
+        },
+      );
     });
-    await expect(
-      handler(composed.module, 'core.vault.copilot.import.recover')({}),
-    ).resolves.toEqual({ outcome: 'unresolved' });
-    expect(open).toHaveBeenCalledTimes(1);
-  });
-
-  it('stops an import whose open settles after stop, and never hands it out', async () => {
-    const fake = fakeImport({ kind: 'published' });
-    let release: (value: CopilotSealedImport) => void = () => undefined;
-    const composed = createCopilotSealedImportModule({
-      open: () =>
-        new Promise<CopilotSealedImport>((resolve) => {
-          release = resolve;
-        }),
-    });
-    const pending = handler(
-      composed.module,
-      'core.vault.copilot.import',
-    )({
-      generation: GENERATION,
-      predecessorGeneration: null,
-      envelope: 'v1.sealed',
-    });
-    composed.stop();
-    release(fake.importer);
-    await expect(pending).resolves.toEqual({ kind: 'refused', reason: 'busy' });
-    expect(fake.stopped).toBe(1);
-    expect(fake.seen).toEqual([]);
   });
 });

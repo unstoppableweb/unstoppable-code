@@ -52,11 +52,6 @@ export interface AgentChatTarget {
   projectId: string;
   worktreeId: string;
   chatId: string;
-  /**
-   * An automation's turn (CAN-6232). A session passes its own options as its
-   * plugin overlay target, so the project defaults it inherits leave out the
-   * accounts an "All projects" fill put there (CAN-10104).
-   */
   accountResolution?: 'unattended';
 }
 
@@ -93,15 +88,12 @@ export interface AgentSessionIngestionLagEventData {
   lag: AgentSessionIngestionLag | null;
 }
 
-/**
- * Structural minimum of `AgentInterfacePort` that session-core modules read
- * directly; providers receive the full host interface port opaquely.
- */
 export interface AgentSessionInterfacePort {
   publishPromptSuggestion(
     target: AgentChatTarget,
     data: AgentSessionPromptSuggestionEventData,
-  ): void;
+    isCurrent?: () => boolean,
+  ): void | Promise<void>;
   publishIngestionLag(
     target: AgentChatTarget,
     data: AgentSessionIngestionLagEventData,
@@ -113,11 +105,6 @@ type HostInterfacePort<K extends string> =
     ? AgentSessionHostExtensionRegistry[K] & AgentSessionInterfacePort
     : AgentSessionInterfacePort;
 
-/**
- * Full interface port type when augmented by a host process (e.g. Electron
- * main's `AgentInterfacePort`), defaulting to `AgentSessionInterfacePort` in
- * core packages.
- */
 export type AgentSessionHostInterfacePort = HostInterfacePort<'interfacePort'>;
 
 export interface AgentSessionOptions<
@@ -127,7 +114,6 @@ export interface AgentSessionOptions<
   TPackageOverlay = PipelinePackageCapabilityOverlay,
 > {
   cwd: string;
-  /** Host composition identifies the eligible parent surface. */
   managedDelegationSurface?: ManagedDelegationSurface;
   managedDelegationMode?: ManagedDelegationMode;
   managedDelegationMaxConcurrent?: number;
@@ -137,10 +123,6 @@ export interface AgentSessionOptions<
   projectId: string;
   worktreeId: string;
   chatId: string;
-  /**
-   * Trusted background-run binding (`personal` / `org:<uuid>`). Interactive
-   * sessions omit it and capture the live navigation context at creation.
-   */
   executionContext?: string;
   planMode?: boolean;
   approvalMode?: ApprovalMode;
@@ -150,83 +132,29 @@ export interface AgentSessionOptions<
   model?: ChatModel;
   selectedModel?: ChatModel;
   sdkSessionId?: string;
-  /**
-   * Keep no native provider history on disk (workflow assistant chats). The
-   * harness ignores `sdkSessionId`, never resumes by id, and prefixes the first
-   * message of each new native conversation with `recoverHistory`, the chat's
-   * earlier turns rebuilt from the Canopy transcript.
-   */
   nativeHistory?: {
     readonly persist: false;
     readonly recoverHistory: (
       userMessageId: string | undefined,
     ) => Promise<string>;
-    /**
-     * Forget the stored id of the previous native conversation before a new
-     * one starts, so its events are not read against a root that is gone.
-     */
     readonly forgetNativeConversation: () => Promise<void>;
   };
   codexReconstructionSeedId?: string;
-  /** Fork the resumed Claude session instead of continuing it in place. */
   claudeForkSession?: boolean;
-  /**
-   * Chain uuid the forked resume must stop at (SDK `resumeSessionAt`). Only
-   * applied together with `sdkSessionId` + `claudeForkSession`.
-   */
   claudeForkResumeAt?: string;
-  /** Start fresh and tag the init event so fork provenance discloses it. */
   claudeForkStartsFresh?: boolean;
-  /**
-   * Answers for tool calls left open at `claudeForkResumeAt`, sent as
-   * `tool_result` blocks ahead of the fork's first prompt text.
-   */
+  claudeRestartLostSession?: boolean;
   claudeForkToolResults?: ClaudeForkToolResult[];
   pluginSelections?: ChatTabPluginSelections;
   packageOverlay?: TPackageOverlay;
-  /**
-   * `unattended` for a turn an automation sent (CAN-6232): a connector with
-   * several accounts loads only the exact or the only account, never the
-   * person's default. Omitted for a chat a person runs. Part of the session's
-   * capability signature, so the two never share a live session.
-   */
   accountResolution?: 'unattended';
-  /**
-   * An unattended turn's allowed writes on its project's shared connections
-   * (CAN-6252), tool names by connection id; absent allows none. Part of the
-   * session's capability signature.
-   */
   sharedConnectionWrites?: Readonly<Record<string, readonly string[]>>;
-  /**
-   * CAN-8019: the automation whose standing republish grant this turn holds
-   * (its own send only). Host state, read by the `shared_artifact.republish`
-   * port; part of the session's capability signature.
-   */
   artifactRepublishAutomationId?: string;
-  /** Host-private snapshot of this turn's successfully materialized home content. */
   inheritedCapabilityOverlay?: TInheritedCapabilityOverlay;
-  /**
-   * Opts this session into the global default-plugin overlay: plugin
-   * resolution unions `PreferencesData.globalPluginSelections` (minus
-   * workspace/chat tombstones read from persisted state) into the session's
-   * selections. Set by worktree/cowork chat surfaces; helper surfaces
-   * (App Advisor, pipeline editor, one-shot helpers) leave it unset so their
-   * explicit selections stay authoritative.
-   */
   applyGlobalPluginDefaults?: boolean;
   deferredToolsAllowed?: boolean;
   systemPromptAppend?: string;
-  /**
-   * Opaque Global Instructions plus opted-in repository instructions, captured
-   * only for a new provider session. Excluded from logical-session matching so
-   * preference and repository edits do not replace a running conversation.
-   */
   globalInstructionsBlock?: string;
-  /**
-   * Opaque inline instruction text and rule index captured at session creation.
-   * Resumes reuse this value; files read through index entries or @file
-   * references remain live rather than becoming historical file snapshots.
-   */
   globalInstructionsSnapshot?: string;
   providerType?: AgentProviderType;
   executionHarness?: ModelHarness;
@@ -234,78 +162,31 @@ export interface AgentSessionOptions<
   codexMultiAgentEnabled?: boolean;
   codexMaxConcurrentSubagents?: number | null;
   modelConfig?: AgentModelConfig;
-  /** @deprecated Use modelConfig.speed. Legacy alias read after modelConfig. */
   codexFastModeEnabled?: boolean;
   rtkEnabled?: boolean;
   assistantMode?: AssistantMode;
   toolProfileHash?: string;
-  /** Code Graph tool advertisement captured for this logical chat session. */
   codeGraphToolsAdvertised?: boolean;
-  /**
-   * Interface tools bound when the session was created (CAN-4131). Set by the
-   * session manager, never by callers; absent means none.
-   */
   interfaceTools?: readonly InterfaceToolName[];
   appAdvisorRuntime?: TAppAdvisorRuntime;
-  /**
-   * BOTS-25 phase 02c: a Bot chat session that started while the `bots`
-   * experiment was on gets SaveMemory, SearchMemory and ReadMemory. Set by
-   * the App Advisor chat service from its start-time record, never by other
-   * callers; absent means none.
-   */
   appAdvisorMemoryTools?: boolean;
-  /**
-   * CAN-10156: a Bot chat session that has the memory tools and started with
-   * the Bot modes switch on gets RecordDecision. Set by the App Advisor chat
-   * service only; absent means none.
-   */
   appAdvisorDecisionTool?: boolean;
-  /**
-   * A Bot chat session that has the memory tools and started with the Bot
-   * work switch on, outside a restricted Slack turn, gets TrackWork, ListWork
-   * and Suggest. Set by the App Advisor chat service only; absent means none.
-   */
   appAdvisorWorkTools?: boolean;
   pipelineEditorRuntime?: TPipelineEditorRuntime;
-  /**
-   * Per-session AI Credits fallback routing decision (CAN-838). When
-   * `active`, the provider session injects gateway proxy env at spawn and
-   * routes through the caller's AI Credits instead of native provider auth.
-   */
   aiCreditsRouting?: AiCreditsRoutingState;
-  /**
-   * Per-chat billing-framework override forcing the user's native
-   * Claude/Codex subscription for this session, even when a global AI Credits
-   * routing mode (`on` / `on-quota`) is active.
-   */
   subscriptionBillingOverride?: boolean;
-  /**
-   * Whether the account proxy takes this session (CAN-4020), decided once by
-   * the session manager when it creates the session so the registry and the
-   * session agree on how it is billed.
-   */
   accountProxyRouting?: 'proxy' | 'off';
-  /** Trusted quota continuation: refuse any other billing connection. */
   requiredAccountProxyConnectionId?: string;
 }
 
 export interface AgentSessionSendOptions {
-  /** Effort admitted for this Codex send, independent of subsequent live settings changes. */
   codexThinkingLevel?: ThinkingLevel;
-  /** The dispatcher identified this particular send as direct interactive input. */
   userInitiatedTurn?: boolean;
-  /** Explicit selection plus the canonical host-owned attachment directory. */
   attachments?: { baseDir: string; paths: readonly string[] };
-  /** Explicit user-authored sends only; continuations/automation default to false. */
   countsTowardSkillUsage?: boolean;
   userMessageId?: string;
-  /** Host execution identity, independent of a reused visible prompt anchor. */
   lifecycleExecutionId?: string;
-  /** Antigravity acknowledges a seeded prompt after the native turn completes. */
   onPromptCompleted?: () => Promise<void>;
-  /**
-   * Sealed workflow assistant attachments the turn delivers (phase 01e4).
-   */
   inMemoryAttachments?: readonly AgentSessionWorkflowAttachmentRef[];
 }
 
@@ -314,7 +195,6 @@ export type ChatInputSubmitResult =
   | {
       kind: 'pending';
       attemptId: string;
-      /** Resolves once with the provider's final answer to a soft-timed-out submit. */
       settlement?: Promise<ChatInputAdmission>;
     };
 
@@ -325,45 +205,29 @@ export interface SteeringTarget {
 
 export interface TypedSteeringHandoff {
   expectedTurnId: string;
-  /** Synchronous check of the queue head and the captured settings revision. */
   canHandoff(): boolean;
 }
 
-/** What a running turn applied, for typed steer admission (CAN-10286). */
 export interface TypedSteerAppliedSettings {
   readonly provider: ChatSteeringCapabilities['provider'];
   readonly thinkingLevel: ThinkingLevel;
   readonly aiCreditsRouted: boolean;
-  /** Codex only: the service tier the turn started with. */
   readonly serviceTier?: string;
-  /** Codex only: the live thread's context window selection. */
   readonly contextWindow?: CodexContextWindowSetting;
 }
 
 export interface AgentSession {
   sendMessage(text: string, options?: AgentSessionSendOptions): void;
   getSteeringCapabilities?(): ChatSteeringCapabilities;
-  /** Window selection on the live Codex thread, when a steerable turn is known. */
   getAppliedCodexContextWindow?(): CodexContextWindowSetting | undefined;
   getAppliedCodexThinkingLevel?(turnId: string): ThinkingLevel | undefined;
-  /** Whether Codex started the running `turnId` through AI Credits. */
   getAppliedCodexAiCreditsRouted?(turnId: string): boolean | undefined;
-  /** The service tier Codex started the running `turnId` with. */
   getAppliedCodexServiceTier?(turnId: string): string | undefined;
   getSteeringWorkingDirectory?(): string;
-  /**
-   * The settings the running user turn `turnId` applied, as a typed steer
-   * compares them; undefined for any other turn or when unknown (CAN-10286).
-   */
   getTypedSteerAppliedSettings?(
     turnId: string,
   ): TypedSteerAppliedSettings | undefined;
-  /**
-   * Where a steer submitted now would land: the provider session (Claude SDK
-   * session id, Codex thread id) and, for Codex, the active root turn.
-   */
   getSteeringTarget?(): SteeringTarget | undefined;
-  /** With `target`, a provider whose live turn no longer matches refuses locally. */
   submitSteeringInput?(
     text: string,
     attemptId: string,
@@ -372,11 +236,11 @@ export interface AgentSession {
     handoff?: TypedSteeringHandoff,
   ): Promise<ChatInputSubmitResult>;
   withdrawSteeringInput?(attemptId: string): Promise<ChatInputWithdrawal>;
-  /** Settles the old result before returning; preserves the reusable query. */
   interruptWithPendingSweep?(): Promise<void>;
   hasPendingSteeringInput?(): boolean;
   isDisposed?(): boolean;
   getProviderSessionId?(): string | undefined;
+  continuesConversation?(approvalMode: ApprovalMode): boolean;
   usesMcpServerConfig?(
     serverId: string,
     configId: string,
@@ -394,9 +258,7 @@ export interface AgentSession {
   getAppliedApprovalMode?(): ApprovalMode | undefined;
   getAppliedApprovalRules?(): readonly ApprovalRule[] | undefined;
   setSpeed?(speed: CodexSpeed): Promise<void>;
-  /** @deprecated Use setSpeed. Regular/Fast-only compatibility adapter. */
   setFastMode?(enabled: boolean): Promise<void>;
-  /** @deprecated Use setSpeed. */
   setCodexFastMode?(enabled: boolean): Promise<void>;
   setContextWindow?(
     setting: CodexContextWindowSetting | undefined,
@@ -614,38 +476,25 @@ export type CodexNativeSubagentInterruptState =
   | 'running';
 export type SessionKeyOwnership = 'registered' | 'released' | 'replaced';
 
-/** Aggregated per root chat; sessionKey is `${projectId}/${worktreeId}/${chatId}`. */
 export interface DelegationActivityEntry {
   readonly sessionKey: string;
-  /** Slot holders: starting or running. */
   readonly live: number;
-  /** Waiting for a slot. */
   readonly queued: number;
 }
 
-/** Refusal for closing or archiving a chat whose delegates are still live. */
 export const LIVE_DELEGATES_CHAT_REFUSAL =
   'Delegates are still running in this chat. Stop them first.';
-/** Refusal for removing a worktree, Work Entry or project with live delegates. */
 export const LIVE_DELEGATES_REMOVAL_REFUSAL =
   'Delegates are still running here. Stop them first.';
-/** SetAutoArchive result when the archive waits for live delegates. */
 export const AUTO_ARCHIVE_DEFERRED_FOR_DELEGATES =
   'Auto-archive is on. This chat will be archived after its delegates finish.';
-/** Refusal for closing or archiving a chat whose provider agents or workflows are live. */
 export const BACKGROUND_WORK_CHAT_REFUSAL =
   'Background agents or workflows are still running in this chat. Stop them first.';
-/** Refusal for removing a worktree, Work Entry or project with live provider agents or workflows. */
 export const BACKGROUND_WORK_REMOVAL_REFUSAL =
   'Background agents or workflows are still running here. Stop them first.';
-/** SetAutoArchive result when the archive waits for provider agents or workflows. */
 export const AUTO_ARCHIVE_DEFERRED_FOR_BACKGROUND_WORK =
   'Auto-archive is on. This chat will be archived after its background agents and workflows finish.';
 
-/**
- * A close, archive or removal refused because delegates are live. `code`
- * lets Portal adapters report it as a conflict rather than a failure.
- */
 export class LiveDelegationsError extends Error {
   readonly code = 'conflict';
 
@@ -655,31 +504,19 @@ export class LiveDelegationsError extends Error {
   }
 }
 
-/** Why a chat cannot close: its delegates first, then provider agents or workflows. */
 export type CloseBlockReason = 'delegates' | 'background';
 
 export interface DelegationLifecycle {
-  /**
-   * Whether the delegation service itself has loaded, for a host that installs
-   * a lifecycle facade at startup; absent, the installed lifecycle is it.
-   */
   isInstalled?(): boolean;
-  /**
-   * Whether teardown of this scope must close delegation state, which a
-   * daemon may hold before the in-process service loads; absent, only an
-   * installed lifecycle needs it.
-   */
   needsScopeClose?(scope: {
     readonly projectId: string;
     readonly worktreeId: string;
   }): boolean;
   shutdown(): Promise<void>;
-  /** Absent: nothing in this lifecycle to revoke. */
   revoke?(
     harnessId?: string,
     options?: { readonly retainOnFailure?: boolean },
   ): Promise<void>;
-  /** Absent: nothing in this lifecycle to close. */
   closeScope?(
     target: Omit<ChatQueueTarget, 'chatId'> & { chatId?: string },
   ): Promise<void>;
@@ -778,11 +615,11 @@ export type TurnRouteLifecycle = Omit<
   Partial<
     Pick<PendingTurnRouteLifecycle, 'dispatchOwner' | 'operationEpoch'>
   > & {
-    /**
-     * The session policy revision at which the send chose to keep a session
-     * an organization change retired, for its background work (CAN-9961).
-     */
     keepsRetiredSessionAtRevision?: number;
+    reloadSession?: {
+      readonly signal: AbortSignal;
+      destroyIfCurrent?: (isStillMeant?: () => boolean) => Promise<void>;
+    };
   };
 
 export interface RoutedSessionPressureSnapshot {

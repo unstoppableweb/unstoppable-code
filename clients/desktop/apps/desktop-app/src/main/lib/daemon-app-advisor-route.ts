@@ -43,32 +43,6 @@ import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-hos
 import { getDaemonOwnerSession } from '../canopy-runtime/electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from './paths';
 
-/*
- * Electron main's Orchestrator (App Advisor) instructions and workspace
- * settings on core-daemon (CAN-9910):
- * - `core.appAdvisor.instructions.scaffold`
- * - `core.appAdvisor.instructions.load`
- * - `core.appAdvisor.instructions.save`
- * - `core.appAdvisor.settings.load`
- * - `core.appAdvisor.settings.read`
- * - `core.appAdvisor.settings.save`
- * - `core.appAdvisor.fileIndex.get` (CAN-9909: the configuration composer's
- *   index of the Orchestrator home)
- *
- * - `core.appAdvisor.settings.view` (CAN-9910)
- *
- * All eight run only on core-daemon as the launching desktop's proven peer,
- * on macOS, Linux, and Windows. They fail closed: an outage, a missing grant,
- * or a daemon on another data folder is a typed refusal, and Electron main
- * never reads or writes `settings.json` or writes `instruction-save.json` or
- * the managed `AGENTS.md`/`CLAUDE.md` pair in process instead.
- *
- * Each keyed save gets one fresh idempotency key and one dispatch. If the
- * reply is lost, cancelled after dispatch, lease-fenced, or hits the daemon's
- * queued-writer deadline, the route throws a typed unconfirmed outcome
- * (`CANOPY_OUTCOME_UNKNOWN_CODE`, `retry: never`) and never resends.
- */
-
 const SCAFFOLD = 'core.appAdvisor.instructions.scaffold' as const;
 const LOAD = 'core.appAdvisor.instructions.load' as const;
 const SAVE_INSTRUCTIONS = 'core.appAdvisor.instructions.save' as const;
@@ -88,7 +62,6 @@ type WorkspaceOp =
   | typeof SAVE_SETTINGS
   | typeof FILE_INDEX;
 
-/** Every desktop platform routes; Windows main is its daemon's proven peer. */
 export const DAEMON_APP_ADVISOR_WORKSPACE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -104,7 +77,6 @@ export function selectDaemonAppAdvisorWorkspace(): boolean {
   }
 }
 
-/** Raised when `core.appAdvisor.settings.save` fails an `expectedConfigRevision` guard. */
 export class AppAdvisorSettingsRevisionConflictError extends Error {
   constructor(
     message = 'The appAdvisor settings changed since they were read. Read them again first.',
@@ -216,14 +188,9 @@ export interface DaemonAppAdvisorWorkspaceSender {
     params: CoreAppAdvisorSettingsSaveParams,
     idempotencyKey: string,
   ): Promise<AppAdvisorWorkspaceSettingsFile>;
-  /** One page of the Orchestrator home's file index (CAN-9909). */
   readFileIndex(cursor?: string): Promise<CoreAppAdvisorFileIndexGetResult>;
 }
 
-/**
- * Builds the Orchestrator workspace sender on main's proven peer route
- * session. Exported for tests that inject a fake daemon connection.
- */
 export function appAdvisorWorkspaceSender(
   host: Omit<
     ElectronDaemonRouteSessionOptions<ElectronDaemonClient>,
@@ -404,7 +371,6 @@ function production(): DaemonAppAdvisorWorkspaceSender {
   }));
 }
 
-/** Tests only: replaces the sender used by `app-advisor-workspace.ts`. */
 export function setDaemonAppAdvisorWorkspaceSenderForTests(
   next: DaemonAppAdvisorWorkspaceSender | undefined,
 ): void {
@@ -465,11 +431,6 @@ export function saveAppAdvisorSettingsInDaemon(
   return production().saveSettings(params, idempotencyKey ?? randomUUID());
 }
 
-/**
- * The Orchestrator home's file index for the configuration composer, every
- * page read from core-daemon (CAN-9909). Electron main never walks the home
- * itself; an outage is the route's typed refusal.
- */
 export async function readAppAdvisorFileIndexInDaemon(): Promise<
   CoreAppAdvisorFileIndexGetResult['repos']
 > {

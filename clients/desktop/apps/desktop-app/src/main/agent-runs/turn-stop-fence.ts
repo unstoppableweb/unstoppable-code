@@ -5,13 +5,8 @@ import type {
   ClaudeStopOutcome,
 } from '@canopy/desktop-shared/node/agent/providers/claude/claude-session';
 
-export type { ClaudeStopFence, ClaudeStopOutcome };
+export type { ClaudeStopFence };
 
-/**
- * The fences the worker holds, by the handle the Stop keeps (CAN-9115). A
- * handle has the fence's turn identity and a token of its own, never the
- * provider process's; it resolves only to the fence it was captured as.
- */
 const heldFences = new WeakMap<ClaudeStopFence, ClaudeStopFence>();
 
 function handleFor(fence: ClaudeStopFence): ClaudeStopFence {
@@ -54,11 +49,6 @@ export async function interruptClaudeSessionForStop(
   return { outcome: outcome.outcome, fence: fence ?? handleFor(outcome.fence) };
 }
 
-/**
- * The window Stop's provider cancel, in process on the worker plane
- * (CAN-9115). The Stop keeps today's outcome handling; the out-of-process
- * form is recorded debt.
- */
 export function cancelTurnOnWorker(session: AgentSession): Promise<void> {
   return session.cancel();
 }

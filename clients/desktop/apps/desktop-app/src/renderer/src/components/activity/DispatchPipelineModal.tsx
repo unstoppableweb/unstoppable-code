@@ -44,7 +44,6 @@ export type DispatchPipelinePluginCollectionContext =
 interface DispatchPipelineModalProps {
   projectId?: string;
   worktreeId?: string;
-  /** Preselects a pipeline in the select step (see PipelineTriggerModal). */
   initialPipelineId?: string;
   onClose: () => void;
   onRun: (
@@ -84,12 +83,6 @@ export function DispatchPipelineModal({
     worktreeId,
   );
 
-  // A resolved worktree cwd means this dispatch surface runs in a worktree
-  // context (so it should also list `directory`/legacy pipelines via the
-  // capability relation); otherwise treat it as a `directory` surface.
-  // Cowork workspaces resolve a cwd too (the workspace folder), but they are
-  // never a git worktree — their dispatches are directory-scoped, so only
-  // directory-satisfiable pipelines are listed.
   const isCowork = projectId !== undefined && isCoworkChatTarget(projectId);
   const executionScope = isCowork
     ? 'directory'
@@ -138,10 +131,8 @@ export function DispatchPipelineModal({
 }
 
 interface WorkflowsRunPipelineModalProps {
-  /** The selected task, offered as **Current task** when it can run the pipeline. */
   currentTarget?: { projectId: string; worktreeId: string };
   initialPipelineId?: string;
-  /** Opens on `initialPipelineId`'s run settings, as its editor's Run does. */
   startOnSettings?: boolean;
   onClose: () => void;
   onRun: (
@@ -150,18 +141,12 @@ interface WorkflowsRunPipelineModalProps {
     selectedRepoId: string | undefined,
     pluginCollectionContext: PipelinePluginCollectionRunContext,
     destination: PipelineRunDestination,
-    /** Where the run executes, apart from where it goes (CAN-6187). */
     runOn: PipelineRunOn,
   ) => Promise<void>;
   isRunning?: boolean;
-  /**
-   * A cloud launch is waiting for its cloud worktree (CAN-6869): Run and the
-   * run settings stay off, while Cancel and close stay available.
-   */
   waiting?: boolean;
   runError?: string | null;
   onClearError?: () => void;
-  /** Changing it re-reads the pipelines and their saved owners. */
   reloadToken?: number;
   watcherRecipientGroups?: WatcherRecipientGroup[];
   onWatcherSelectionChange?: (
@@ -169,11 +154,6 @@ interface WorkflowsRunPipelineModalProps {
   ) => void;
 }
 
-/**
- * Workflows' Run dialog (CAN-4542): opens without a selected task, runs a
- * global pipeline with no project, and asks who owns a run of a pipeline
- * with no saved owner.
- */
 export function WorkflowsRunPipelineModal({
   currentTarget,
   initialPipelineId,
@@ -206,7 +186,6 @@ export function WorkflowsRunPipelineModal({
   );
   const choices = usePipelineRunOwnerChoices();
   const selection = usePipelineRunOwnerSelection(choices);
-  // Retry after a pipeline's owner couldn't be read reads it again.
   const [ownerReread, setOwnerReread] = useState(0);
   const rereadPipeline = useCallback((): void => {
     setOwnerReread((current) => current + 1);
@@ -216,8 +195,6 @@ export function WorkflowsRunPipelineModal({
     location: PipelineRunLocation;
   } | null>(null);
 
-  // CAN-6187: "Run on" shows only while this computer's web core reports
-  // cloud runs available, and remembers the last choice per workflow.
   const cloudRuns = usePipelineCloudRuns();
   const [chosenRunOn, setChosenRunOn] = useState<{
     pipelineId: string;
@@ -263,8 +240,6 @@ export function WorkflowsRunPipelineModal({
       const global = context.location === 'global';
       const runOn = runOnFor(pipeline);
       const cloud = runOn.value === 'cloud';
-      // A task runs in the cloud at its pushed branch (CAN-6869), so it
-      // needs a Git worktree; a Cowork task has none.
       const cloudBlockedReason =
         cloud && !global && taskScope !== 'worktree'
           ? PIPELINE_RUN_CONTEXT_COPY.cloudDestinationUnavailable
@@ -306,8 +281,6 @@ export function WorkflowsRunPipelineModal({
             {...(context.owner ? { owner: context.owner } : {})}
           />
         ),
-        // A task-only pipeline keeps today's Run; anything with a choice or
-        // an owner to confirm is reviewed first.
         needsReview:
           global ||
           context.showLocation ||
@@ -317,10 +290,7 @@ export function WorkflowsRunPipelineModal({
         ...(context.blockedReason !== undefined
           ? { blockedReason: context.blockedReason }
           : {}),
-        // Repository, watcher and model choices apply to a run on this
-        // computer; a cloud run takes its models from the cloud preflight.
         targeted: !global && !cloud,
-        // A task's cloud run goes with the repository picked here (CAN-6869).
         repositoryApplies: !global,
         executesElsewhere: cloud,
       };

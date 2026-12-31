@@ -2,61 +2,80 @@ import type {
   McpServerConfigData,
   McpServerDefinitionData,
 } from '@canopy/protocol/mcp-servers';
-import type { McpCredentialOwner } from '../mcp-auth/types';
+import { McpOAuthUpstreamMismatchError } from './errors';
 import {
-  mcpOAuthScope,
+  mcpOAuthStoredUpstreamUrl,
   mcpOAuthSubjectIds,
   type McpOAuthSubject,
 } from './subject';
 import type { McpOAuthTokenAuthority } from './token-authority';
 import type { McpOAuthTokenClient } from './token-client';
 
-/**
- * Lane 5's owner over the portable subject: main's
- * `createMcpOAuthCredentialOwner` with the daemon's authority and refresh
- * client. A device subject's definition comes from the injected repository
- * read (null when the server or config is gone).
- */
-export function createPortableMcpOAuthCredentialOwner(deps: {
-  tokens: McpOAuthTokenClient;
-  authority: McpOAuthTokenAuthority;
+function sameUpstream(
+  definition: McpServerDefinitionData,
+  upstreamUrl: string,
+): boolean {
+  try {
+    return (
+      definition.url !== undefined &&
+      mcpOAuthStoredUpstreamUrl(definition.url) ===
+        mcpOAuthStoredUpstreamUrl(upstreamUrl)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function createMcpOAuthAccessCustody(deps: {
+  tokens: Pick<McpOAuthTokenClient, 'getValidAccessToken'>;
+  authority: Pick<McpOAuthTokenAuthority, 'rejectAccessToken'>;
   readDeviceSubject(
     serverId: string,
     configId: string,
+    signal?: AbortSignal,
   ): Promise<{
     definition: McpServerDefinitionData;
     config: McpServerConfigData;
   } | null>;
-  /** Reports an invalidation failure; the owner never throws from invalidate. */
-  reportInvalidationFailure?(error: unknown): void;
-}): McpCredentialOwner<McpOAuthSubject> {
+}): {
+  read(request: {
+    readonly subject: McpOAuthSubject;
+    readonly upstreamUrl: string;
+    readonly signal: AbortSignal;
+  }): Promise<string | null>;
+  reject(request: {
+    readonly subject: McpOAuthSubject;
+    readonly upstreamUrl: string;
+    readonly accessTokenSha256: string;
+  }): Promise<{ readonly invalidated: boolean }>;
+} {
   return {
-    scopeOf: (subject): string => {
-      const { serverId, configId } = mcpOAuthSubjectIds(subject);
-      return mcpOAuthScope(serverId, configId);
-    },
-    resolve: async (subject, signal): Promise<string | null> => {
-      if (subject.kind === 'declared')
-        return deps.tokens.getValidAccessToken(
-          subject.definition,
-          subject.config,
-          signal,
-        );
-      const loaded = await deps
-        .readDeviceSubject(subject.serverId, subject.configId)
-        .catch(() => null);
+    read: async ({ subject, upstreamUrl, signal }) => {
+      const loaded =
+        subject.kind === 'declared'
+          ? subject
+          : await deps.readDeviceSubject(
+              subject.serverId,
+              subject.configId,
+              signal,
+            );
       if (!loaded) return null;
+      if (!sameUpstream(loaded.definition, upstreamUrl))
+        throw new McpOAuthUpstreamMismatchError();
       return deps.tokens.getValidAccessToken(
         loaded.definition,
         loaded.config,
         signal,
       );
     },
-    invalidate: async (subject, token, upstreamUrl): Promise<void> => {
+    reject: ({ subject, upstreamUrl, accessTokenSha256 }) => {
       const { serverId, configId } = mcpOAuthSubjectIds(subject);
-      await deps.authority
-        .invalidateAccessToken(serverId, configId, token, upstreamUrl)
-        .catch((error: unknown) => deps.reportInvalidationFailure?.(error));
+      return deps.authority.rejectAccessToken({
+        serverId,
+        configId,
+        upstreamUrl,
+        accessTokenSha256,
+      });
     },
   };
 }

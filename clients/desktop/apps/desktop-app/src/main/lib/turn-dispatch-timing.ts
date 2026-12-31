@@ -24,14 +24,13 @@ export interface TurnDispatchPhaseDuration {
   elapsedMs: number;
 }
 
-export interface TurnDispatchSlowDiagnostic {
+interface TurnDispatchSlowDiagnostic {
   kind: 'turn_dispatch_slow';
   totalMs: number;
   endpoint: 'enqueued' | 'first_event';
   phases: TurnDispatchPhaseDuration[];
 }
 
-/** Content-free monotonic timing for one prompt-to-provider handoff. */
 export class TurnDispatchTiming {
   private readonly startedAt: number;
   private readonly now: () => number;
@@ -86,8 +85,6 @@ export class TurnDispatchTiming {
   }
 
   markFirstProviderEvent(): TurnDispatchSlowDiagnostic | undefined {
-    // An event before the enqueue (a reused session's tail) says nothing
-    // about this handoff and must not use up the milestone.
     if (!this.enqueued || this.firstProviderEventSeen) return undefined;
     this.firstProviderEventSeen = true;
     if (!this.slowEnqueue || this.firstEventRecorded) return undefined;

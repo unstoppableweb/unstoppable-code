@@ -13,32 +13,22 @@ import { parseAuthorityQualifiedId } from '@canopy/protocol/authority-qualified-
 
 export interface WorkflowRunCacheTarget {
   readonly runId: string;
-  /** This computer's run dir; absent for a paired chat's run. */
   readonly transcriptDir?: string;
-  /** A paired chat's run, read on its computer by these ids (CAN-9433). */
   readonly pairedChat?: PairedWorkflowRunChat;
   readonly taskId?: string;
   readonly toolUseId?: string;
 }
 
 export interface WorkflowRunCacheEntry {
-  /** False until the first read settles (result, null, or definitive failure). */
   readonly loaded: boolean;
   readonly state: WorkflowRunState | null;
-  /** True when the first read threw (definitive failure). */
   readonly failed: boolean;
-  /** Derived with workflowRunStatus; undefined until loaded. */
   readonly status: WorkflowRunInputStatus | undefined;
 }
 
 export const WORKFLOW_RUN_POLL_INTERVAL_MS = 2_000;
 
-/**
- * Per lane: this computer has one and each paired computer its own, so one
- * computer's slow reads never hold another's slots (CAN-9641).
- */
 const MAX_IN_FLIGHT_READS = 2;
-/** A read can fail in transit or while the local daemon restarts: retry while shown. */
 const FAILED_READ_RETRIES = 3;
 
 const UNLOADED_ENTRY: WorkflowRunCacheEntry = Object.freeze({
@@ -65,7 +55,6 @@ const readQueue: string[] = [];
 const listeners = new Set<() => void>();
 
 const inFlightReads = new Map<string, number>();
-// Keyed by the paired computer, which its projects share.
 const readLane = (record: CacheRecord): string => {
   const projectId = record.target.pairedChat?.projectId;
   if (projectId === undefined) return 'local';
@@ -92,7 +81,6 @@ export function workflowRunCacheKey(
     : `${target.transcriptDir ?? ''}\u0000${target.runId}`;
 }
 
-/** Adds one consumer for a run; returns an idempotent release. */
 export function acquireWorkflowRun(target: WorkflowRunCacheTarget): () => void {
   const key = workflowRunCacheKey(target);
   let record = records.get(key);
@@ -147,7 +135,6 @@ export function acquireWorkflowRun(target: WorkflowRunCacheTarget): () => void {
   };
 }
 
-/** Current entry or the shared unloaded value for an unknown run. */
 export function getWorkflowRunEntry(
   target: Pick<
     WorkflowRunCacheTarget,
@@ -157,7 +144,6 @@ export function getWorkflowRunEntry(
   return records.get(workflowRunCacheKey(target))?.entry ?? UNLOADED_ENTRY;
 }
 
-/** Fires after any entry changes (new object). */
 export function subscribeWorkflowRunCache(listener: () => void): () => void {
   listeners.add(listener);
   let subscribed = true;
@@ -168,12 +154,10 @@ export function subscribeWorkflowRunCache(listener: () => void): () => void {
   };
 }
 
-/** Monotonic counter bumped on every published change. */
 export function getWorkflowRunCacheVersion(): number {
   return cacheVersion;
 }
 
-/** Clear module state between isolated unit tests. */
 export function resetWorkflowRunCacheForTests(): void {
   cacheGeneration += 1;
   records.forEach((record): void => {
@@ -190,9 +174,6 @@ export function resetWorkflowRunCacheForTests(): void {
   unsubscribeFromActivityStore();
 }
 
-// A paired chat's runs go with its computer on sign-out, another account's
-// sign-in or unpairing (CAN-9433); a read still in flight finds its record
-// gone and is dropped.
 registerPairedTeardown('subagent workflow runs', (drops): void => {
   let dropped = false;
   records.forEach((record, key): void => {
@@ -212,8 +193,6 @@ function ensureActivityStoreSubscription(): void {
   if (activityStoreUnsubscribe !== null) return;
   activityStoreUnsubscribe = useActivityStore.subscribe(
     (state, previous): void => {
-      // Output, summaries and plans change this store often; only background
-      // process changes can affect a run's liveness.
       if (state.bgProcesses === previous.bgProcesses) return;
       records.forEach((record): void => {
         if (record.consumers > 0 && record.entry.loaded) refreshStatus(record);
@@ -273,7 +252,6 @@ function clearRetry(record: CacheRecord): void {
   record.retry = null;
 }
 
-/** Reads a run again after a failed read, a few times, while shown. */
 function retryFailedRead(record: CacheRecord): void {
   if (
     record.consumers === 0 ||
@@ -339,7 +317,7 @@ function enqueueRead(record: CacheRecord): void {
 }
 
 function pumpReadQueue(): void {
-  for (let index = 0; index < readQueue.length; ) {
+  for (let index = 0; index < readQueue.length;) {
     const record = records.get(readQueue[index] ?? '');
     if (
       record &&
@@ -357,7 +335,6 @@ function pumpReadQueue(): void {
   }
 }
 
-/** This computer's run by its dir, or a paired chat's on its computer. */
 function readTargetRun(
   target: WorkflowRunCacheTarget,
 ): Promise<WorkflowRunState | null> {

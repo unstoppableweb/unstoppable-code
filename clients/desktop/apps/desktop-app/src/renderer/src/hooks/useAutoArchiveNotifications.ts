@@ -8,8 +8,6 @@ import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { useChatStore } from '@/stores/chatStore';
 
 export function useAutoArchiveNotifications(): void {
-  // An agent-armed removal leaves the sidebar well before it completes; leave
-  // the item as soon as removal starts, as a manual delete does.
   useEffect(
     () =>
       window.api.workEntryAutoDelete.onChanged(({ workspaceId, targets }) => {
@@ -72,7 +70,6 @@ export function useAutoArchiveNotifications(): void {
         worktreeId: notification.targetId,
         persistent: notification.status === 'failure' || hasWarnings,
         forceInApp: true,
-        // The message names a user-authored worktree or work entry title.
         blockMessageFromReplay: true,
       };
       if (notification.status === 'failure') {

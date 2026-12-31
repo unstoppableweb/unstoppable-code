@@ -1,4 +1,3 @@
-/** Bounded local inspection; only these scalar identifiers may leave an error. */
 export interface W5ErrorDiagnostics {
   errorName?: string;
   errorCode?: string;
@@ -98,7 +97,6 @@ export function isW5SqliteErrcode(value: unknown): value is number {
   return typeof value === 'number' && SQLITE_NUMBERS.has(value);
 }
 
-/** A hostile proxy/getter must not replace the failure being diagnosed. */
 function field(value: unknown, key: string): unknown {
   try {
     return (typeof value === 'object' && value !== null) ||
@@ -110,7 +108,6 @@ function field(value: unknown, key: string): unknown {
   }
 }
 
-/** Revalidate projected fields without copying arbitrary keys. */
 export function sanitizeW5Diagnostics(value: unknown): W5ErrorDiagnostics {
   const name = field(value, 'errorName');
   const code = field(value, 'errorCode');
@@ -122,7 +119,6 @@ export function sanitizeW5Diagnostics(value: unknown): W5ErrorDiagnostics {
   };
 }
 
-/** Root depth zero; DFS cause/underlying/failure; first node wins depth ties. */
 export function w5ErrorDiagnostics(error: unknown): W5ErrorDiagnostics {
   const seen = new Set<object>();
   let best: W5ErrorDiagnostics = {};
@@ -161,7 +157,6 @@ export function w5ErrorDiagnostics(error: unknown): W5ErrorDiagnostics {
   return best;
 }
 
-/** Local warnings and recovery records deliberately omit numeric SQLite codes. */
 export function w5FailureDiagnostics(
   error: unknown,
 ): Pick<W5ErrorDiagnostics, 'errorName' | 'errorCode'> {

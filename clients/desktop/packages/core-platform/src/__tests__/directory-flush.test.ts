@@ -30,8 +30,6 @@ it('opens Windows directories read-write and POSIX directories read-only', () =>
   );
 });
 
-// Core-runtime tests that copy this flush, which they may not import, check
-// the same contract (vault crash.test.ts).
 it('ships the Windows flush the platform contract declares', () => {
   const contract = PLATFORM_SERVICE_METHODS.find(
     (method) => method.id === 'secureFiles.syncDirectory',
@@ -110,8 +108,6 @@ windowsIt(
   },
 );
 
-// CAN-5153: the anchor of every default data root (`~/.canopy*`), which a
-// standard user owns. `C:\Users` and `C:\` above it are never flushed.
 windowsIt('flushes the home folder read-write on Windows', async () => {
   await expect(flushDirectory(homedir(), { os: 'win32' })).resolves.toBe(
     'flushed',

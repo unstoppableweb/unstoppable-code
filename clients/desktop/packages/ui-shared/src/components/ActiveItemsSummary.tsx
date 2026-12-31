@@ -10,13 +10,6 @@ import { Skeleton } from '../primitives/Skeleton';
 import { EmptyStateText } from '../primitives/StatusBlocks';
 import { StatusLabel } from '../primitives/StatusLabel';
 
-/**
- * Settings summary of what loads into new chats (CAN-4255). Counts come
- * from `countActiveInstalledItems`, so an MCP server counts once whatever its
- * configurations, and other kinds count unique installed items.
- */
-
-/** The action that opens Customize, on both read-only Settings pages. */
 export const MANAGE_IN_CUSTOMIZE_LABEL = `Manage in ${CUSTOMIZE_LABEL}`;
 
 export const ACTIVE_ITEMS_SUMMARY_DESCRIPTION =
@@ -31,7 +24,6 @@ const COUNT_NOUNS: ReadonlyArray<
   ['collections', 'collection', 'collections'],
 ];
 
-/** `3 plugins, 1 skill and 2 MCP servers`, or null when nothing is active. */
 export function activeItemsSummaryText(
   counts: ActiveInstalledItemCounts,
 ): string | null {
@@ -51,18 +43,15 @@ export type ActiveItemsSummaryState =
   | {
       readonly kind: 'ready';
       readonly counts: ActiveInstalledItemCounts;
-      /** Set when the counts come from a synced copy; see below. */
       readonly syncedAt?: string;
     };
 
 export interface ActiveItemsSummaryProps {
   readonly state: ActiveItemsSummaryState;
-  /** Opens the Installed list filtered to Active items. */
   readonly onManage: () => void;
   readonly testId?: string;
 }
 
-/** The counts the loading line is measured from: a typical summary. */
 const SAMPLE_COUNTS: ActiveInstalledItemCounts = {
   plugins: 2,
   skills: 3,
@@ -70,7 +59,6 @@ const SAMPLE_COUNTS: ActiveInstalledItemCounts = {
   collections: 0,
 };
 
-/** `2 plugins and 3 skills are active.`, or the empty line. */
 function ActiveItemsLine({
   counts,
 }: {
@@ -88,11 +76,6 @@ function ActiveItemsLine({
   );
 }
 
-/**
- * `Updated 5m ago`, under a summary read from a synced copy of the desktop's
- * installed items rather than a live read (CAN-6037). It does not tick on its
- * own; it moves when the host reads the copy again.
- */
 export function InstalledItemsSyncedAt({
   syncedAt,
   testId,

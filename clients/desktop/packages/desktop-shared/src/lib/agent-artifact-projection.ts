@@ -1,14 +1,3 @@
-/**
- * Pure attribution of agent artifact receipts to chat turns (CAN-3619).
- *
- * The desktop renderer's Agent activity panel and Electron main's Portal
- * `pipeline_run` chat-turn links share this single implementation, so a run
- * appears under exactly the turns desktop shows it under. It parses receipts
- * from successful action-dispatch tool results, assigns each to the user turn
- * that made the call (including late results), and merges persisted watcher
- * carry per turn. Browser-safe: no Node, Electron, React or store imports.
- * Host instrumentation and presentation selection stay with each host.
- */
 import type {
   AgentArtifactCarryByTurn,
   AgentArtifactCarryReceiptV1,
@@ -33,7 +22,6 @@ export interface AgentArtifactProjection {
   chatInitiatedPipelineRuns: Record<string, PipelineRunArtifactReceiptV1>;
 }
 
-/** Work counters reported to host instrumentation after each projection. */
 export interface AgentArtifactProjectionStats {
   turns: number;
   segments: number;
@@ -74,10 +62,6 @@ const ARTIFACT_DISPATCH_TOOL_NAMES = buildTrustedArtifactDispatchToolNames(
   Array.from(new Set([BRAND.tools.namespace, ...KNOWN_APP_TOOL_NAMESPACES])),
 );
 
-/**
- * True for exact raw tool names owned by the app action-dispatch, capability,
- * and workflow-editor servers. Display-only tool aliases are never trusted.
- */
 export function isArtifactDispatchTool(toolName: string): boolean {
   return ARTIFACT_DISPATCH_TOOL_NAMES.has(toolName);
 }
@@ -278,9 +262,6 @@ function receiptsFromResult(
   const canonical = serializeAgentArtifactReceipts(result.agentArtifacts);
   if (canonical.length > 0) return canonical;
 
-  // Narrow compatibility for early receipt-producing builds which returned a
-  // singular receipt before the additive array contract was finalized. This
-  // deliberately does not infer snapshots from response prose or arbitrary ids.
   const singular = serializeAgentArtifactReceipts([
     result.agentArtifact ?? result.artifactReceipt,
   ]);
@@ -294,27 +275,17 @@ interface ToolOwner {
 }
 
 interface ArtifactContribution {
-  /** Turn that owns the dispatch call; may precede the segment's own turn. */
   turnId: string;
   toolUseId: string;
-  /** Inputs the receipts were parsed from, so a recompute can reuse them. */
   output: string;
   input: string;
   receipts: AgentArtifactReceiptV1[];
   metadata?: AgentArtifactReceiptV1[];
 }
 
-/**
- * The projection of one user turn's message span (its user message through
- * the message before the next user message). A segment is reused verbatim
- * while its span still matches on artifact-relevant content and every tool
- * owner it resolved from earlier turns still resolves the same way.
- */
 interface AgentArtifactSegment {
   messages: readonly PersistedChatMessage[];
-  /** Tool calls declared inside this span, in declaration order. */
   ownersAdded: ReadonlyMap<string, ToolOwner>;
-  /** Owners looked up from earlier turns (the carry this span consumed). */
   foreignOwners: ReadonlyMap<string, ToolOwner | undefined>;
   contributions: readonly ArtifactContribution[];
 }
@@ -325,13 +296,6 @@ interface MergedTurnArtifacts {
   merged: AgentArtifactReceiptV1[];
 }
 
-/**
- * Per-transcript memo for `projectAgentArtifactsWithCarry`. The caller owns
- * it (for example via `useRef`) and the projection mutates it in place, the
- * same way `TurnGroupCache` works for `computeIncrementalTurnGroups`: a
- * streaming delta in the live turn must hand every completed turn the same
- * `agentArtifacts` array reference so `React.memo` can skip it.
- */
 export interface AgentArtifactProjectionCache {
   segments: Map<string, AgentArtifactSegment>;
   turns: Map<string, MergedTurnArtifacts>;
@@ -355,11 +319,6 @@ function toolOwnersMatch(
   );
 }
 
-/**
- * True when two messages project to the same artifacts: same identity and
- * role, and identical tool_use / tool_result fields. Other block types never
- * feed the projection, so a streamed text delta does not bust the cache.
- */
 function artifactInputsMatch(
   a: PersistedChatMessage,
   b: PersistedChatMessage,
@@ -418,12 +377,6 @@ function segmentReusable(
   return carryUnchanged;
 }
 
-/**
- * Recompute one span. Tool results whose owner, input, and output are
- * unchanged from `previous` keep their parsed receipts array, so a span that
- * recomputes because a neighbour changed still hands unaffected turns the
- * same identities and skips the JSON parse.
- */
 function computeSegment(
   messages: readonly PersistedChatMessage[],
   turnId: string,
@@ -507,21 +460,12 @@ function pipelineRunsMatch(
   return aKeys.every((key) => a[key] === b[key]);
 }
 
-/**
- * Project presentation-safe receipts from a persisted transcript. Tool calls
- * are owned by the most recent user turn; only successful, recognized action
- * dispatch results participate.
- */
 export function projectAgentArtifacts(
   messages: readonly PersistedChatMessage[],
 ): AgentArtifactProjection {
   return projectAgentArtifactsWithCarry(messages);
 }
 
-/**
- * One turn's receipts: carry merged over the projected ones, then collapsed
- * so each item shows once (run > created/updated > recommended > found).
- */
 export function mergeAgentArtifactTurn(
   projected: readonly AgentArtifactReceiptV1[] | undefined,
   carried: readonly AgentArtifactCarryReceiptV1[] | undefined,
@@ -534,14 +478,6 @@ export function mergeAgentArtifactTurn(
   return collapsed === merged ? merged : [...collapsed];
 }
 
-/**
- * Project the transcript one user turn at a time, merging persisted carry
- * into each owning turn. With a `cache`, turns whose artifact inputs are
- * unchanged keep their previous array identity; a turn is recomputed only
- * when its own span changes or an earlier turn it resolved a tool owner
- * from changes. Late tool results that land in a later span still attribute
- * to the turn that made the call, exactly as the uncached walk did.
- */
 export function projectAgentArtifactsWithCarry(
   messages: readonly PersistedChatMessage[],
   carryByTurn?: AgentArtifactCarryByTurn,
@@ -641,23 +577,14 @@ export function projectAgentArtifactsWithCarry(
   return { byTurn, chatInitiatedPipelineRuns };
 }
 
-/** How a chat turn relates to a pipeline run it lists. */
 export type PipelineRunChatTurnRelation = 'launched' | 'watching';
 
 export interface PipelineRunTurnLink {
   executionId: string;
-  /** The owning (non-hidden) user message id. */
   userMessageId: string;
   relation: PipelineRunChatTurnRelation;
 }
 
-/**
- * One link per (run, turn) from a projection's merged per-turn receipts.
- * The merged receipt's operation decides the relation: a carried
- * `pipeline.watch` receipt is `watching`; run, resume and retry receipts are
- * `launched`. Turns follow `turnOrder` (transcript order); receipts outside
- * `scope` are ignored so links never cross a workspace/worktree.
- */
 export function projectPipelineRunTurnLinks(
   projection: Pick<AgentArtifactProjection, 'byTurn'>,
   turnOrder: readonly string[],

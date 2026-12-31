@@ -60,19 +60,11 @@ import {
 } from '@/lib/runnableWorkflows';
 import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
 
-/** The longest workflow name, input description or choice shown. */
 const MAX_LABEL = 200;
 
-/** The most a value's parts are walked before it's called too large. */
 const MAX_VALUE_PARTS = 10_000;
-/** The longest default shown. */
 const MAX_DEFAULT_TEXT = 200;
 
-/**
- * Whether a value read from YAML is small enough to write out: every part
- * is counted each time it's reached, so aliases that share a node (which
- * expand when written) and cycles both stop at the cap.
- */
 function withinSize(value: unknown): boolean {
   const stack: unknown[] = [value];
   let parts = 0;
@@ -102,8 +94,6 @@ function defaultText(value: unknown): string | undefined {
       : value;
   if (typeof value === 'number' || typeof value === 'boolean')
     return String(value);
-  // A structured default is written out only when it's small; a larger one
-  // is named rather than shown.
   if (!withinSize(value)) return 'a large value';
   const text = JSON.stringify(value);
   return text.length > MAX_DEFAULT_TEXT
@@ -111,12 +101,6 @@ function defaultText(value: unknown): string | undefined {
     : text;
 }
 
-/**
- * The inputs a child run reads, under the trigger it runs as. When this
- * workflow's triggers would run it under triggers that declare different
- * inputs, which applies isn't known until a run starts: the inputs are
- * written as JSON instead.
- */
 function declaredInputs(
   content: Pipeline,
   parentTriggers: readonly PipelineTriggerType[],
@@ -125,12 +109,9 @@ function declaredInputs(
     resolvePipelineTriggerInputs(content, trigger),
   );
   if (resolved.some((entry) => entry.error !== null)) return LOAD_FAILED;
-  // Compared and shown only when small enough to write out.
   if (resolved.some((entry) => !withinSize(entry.inputDefs))) return TOO_LARGE;
   const [first] = resolved;
   if (first === undefined) return LOAD_FAILED;
-  // The executor reads inputs by name, so their order doesn't matter: the
-  // first trigger's order is the one shown.
   if (
     resolved.some(
       (entry) => sortedJson(entry.inputDefs) !== sortedJson(first.inputDefs),
@@ -141,8 +122,6 @@ function declaredInputs(
       message:
         'This workflow takes different inputs depending on how this one starts, so they’re written as JSON.',
     };
-  // Read from the child's own file, whatever it holds: anything a field
-  // can't show writes the inputs as JSON instead.
   const entries: readonly [string, unknown][] = Object.entries(first.inputDefs);
   if (entries.length > MAX_INPUTS) return TOO_LARGE;
   const inputs: WorkflowInputSpec[] = [];
@@ -167,11 +146,8 @@ const LOAD_FAILED: WorkflowInputsState = {
 
 interface DeclaredWorkflow {
   readonly inputs: WorkflowInputsState;
-  /** The scopes its definition declares, once read. */
   readonly scopes: readonly PipelineExecutionScope[] | null;
 }
-
-/** The chosen workflow's declared inputs and scopes, read through the host. */
 
 function useDeclaredInputs(
   lookup: PipelineLookupRequest | null,
@@ -180,12 +156,8 @@ function useDeclaredInputs(
   returns: number,
 ): DeclaredWorkflow {
   const key = lookup === null ? null : JSON.stringify(lookup);
-  // Read through its key: a new object for the same workflow reads nothing
-  // again.
   const latest = useRef(lookup);
   latest.current = lookup;
-  // The definition is kept, so a change to this workflow's own triggers
-  // reads its inputs again without another read.
   const [loaded, setLoaded] = useState<{
     readonly key: string;
     readonly content: Pipeline | null;
@@ -210,7 +182,6 @@ function useDeclaredInputs(
     return (): void => {
       live = false;
     };
-    // Read again when the window comes back; the last read shows meanwhile.
   }, [key, returns]);
   if (chosen === null) return { inputs: { kind: 'none' }, scopes: null };
   if (lookup === null) return { inputs: LOAD_FAILED, scopes: null };
@@ -223,7 +194,6 @@ function useDeclaredInputs(
       };
 }
 
-/** The most declared inputs shown as fields. */
 const MAX_INPUTS = 200;
 
 const INPUT_TYPES: readonly WorkflowInputSpec['type'][] = [
@@ -244,11 +214,6 @@ function finiteNumber(value: unknown): number | undefined {
     : undefined;
 }
 
-/**
- * A declared input as a field shows it, or null when it's not one a field
- * can: a type it doesn't know, or a choice without text choices. Anything
- * else of the wrong kind (a description that's a map) is left out.
- */
 function inputSpecOf(name: string, def: unknown): WorkflowInputSpec | null {
   if (typeof def !== 'object' || def === null || Array.isArray(def))
     return null;
@@ -268,9 +233,6 @@ function inputSpecOf(name: string, def: unknown): WorkflowInputSpec | null {
     return null;
   const fallback: unknown = Reflect.get(def, 'default');
   return {
-    // The executor reads the `model` input's choice through the pipeline
-    // model aliases (`resolvePipelineModelAlias`), so `$cheap` matches the
-    // model its options hold.
     ...(name === 'model' && type === 'choice'
       ? { resolveChoice: resolvePipelineModelAliasLenient }
       : {}),
@@ -285,13 +247,7 @@ function inputSpecOf(name: string, def: unknown): WorkflowInputSpec | null {
   };
 }
 
-/**
- * Whether a stored `target` is one the fields show and write back as it
- * is. Any other (a field of the wrong kind, or one they don't edit) stays as
- * written.
- */
 function targetShowable(target: PipelineRunTarget | undefined): boolean {
-  // Read from YAML, whatever it holds: `target: null` inherits, as unset.
   const raw: unknown = target;
   if (raw === undefined || raw === null) return true;
   if (typeof raw !== 'object' || raw === null || !withinSize(raw)) return false;
@@ -317,7 +273,6 @@ function targetShowable(target: PipelineRunTarget | undefined): boolean {
     )
       return false;
   }
-  // Only a target the fields write back as it is, whatever its key order.
   return (
     target === undefined ||
     sortedJson(buildStepTargetFromForm(readStepTargetForm(target))) ===
@@ -325,7 +280,6 @@ function targetShowable(target: PipelineRunTarget | undefined): boolean {
   );
 }
 
-/** JSON with each object's keys sorted: the same value whatever the order. */
 function sortedJson(value: unknown): string {
   return JSON.stringify(value, (_key, inner: unknown) => {
     if (typeof inner !== 'object' || inner === null || Array.isArray(inner))
@@ -336,10 +290,6 @@ function sortedJson(value: unknown): string {
   });
 }
 
-/**
- * Where the child workflow runs: the step's `target`, as the step panel's
- * Target block edits it.
- */
 function WhereItRuns({
   target,
   cwd,
@@ -348,9 +298,7 @@ function WhereItRuns({
   readonly,
 }: {
   readonly target: PipelineRunTarget | undefined;
-  /** The step's `cwd` input, as stored. */
   readonly cwd: string;
-  /** What the executor would refuse in the step as it is. */
   readonly problems: RunWorkflowStepProblems;
   readonly onTargetChange: (target: PipelineRunTarget) => void;
   readonly readonly: boolean;
@@ -369,8 +317,6 @@ function WhereItRuns({
       </FormField>
     );
   const form = readStepTargetForm(target);
-  // Written as typed: what the step's settings can't do together is shown
-  // from the step as it is, and the save refuses it.
   const update = (patch: Partial<StepTargetFormState>): void => {
     onTargetChange(buildStepTargetFromForm({ ...form, ...patch }));
   };
@@ -457,11 +403,6 @@ function WhereItRuns({
   );
 }
 
-/**
- * Setup for Run another workflow in the desktop Designer (CAN-7836 phase
- * 05b): the shared form with this computer's workflows to choose from, the
- * chosen one's declared inputs, and where it runs (the step's `target`).
- */
 const RUN_WORKFLOW_BY_REFERENCE =
   'This workflow is set by reference, so its inputs are written as JSON.';
 
@@ -483,12 +424,6 @@ export function DesignerRunWorkflowSetup({
   action,
 }: {
   readonly pipeline: Pipeline;
-  /**
-   * The workflow runs with an installed package: the child resolver reads a
-   * reference as one of the package's own workflows first
-   * (`resolveUncheckedChildPipeline`'s `packageOverlay` branch, before any
-   * saved or bundled ID), which this window can't see.
-   */
   readonly packaged: boolean;
   readonly step: object;
   readonly inputs: Record<string, PipelineScalar>;
@@ -504,13 +439,7 @@ export function DesignerRunWorkflowSetup({
     loading,
     disabled: disabledPipelineIds,
   } = useRunnableWorkflows(returns);
-  // Which workflows this one may run depends on who owns each, once
-  // workflows have owners (the organization projects gate the host's
-  // `pipelineResourceContextEnabled` reads): the child resolver then admits
-  // a child only by `validateDependencyGraph` (execution-engine's
-  // resource-context-policy.ts), and owners aren't in this window's list.
   const ownersDecide = useCanopyOrgProjectsEnabled();
-  // Why no listed workflow is sure to run as shown, if none is.
   const byReference = packaged
     ? RUN_WORKFLOW_PACKAGED
     : ownersDecide
@@ -527,11 +456,6 @@ export function DesignerRunWorkflowSetup({
     () => runnableWorkflowOptions(runnable),
     [runnable],
   );
-  // Read as the child resolver reads it (`pipelineRef?.trim()` in
-  // `resolveUncheckedChildPipeline`): spaces around it are kept as typed,
-  // but name the same workflow.
-  // Any value is read as its text (`resolveActionInputs`), so `pipeline:
-  // 42` names the workflow `42`.
   const named = inputs.pipeline === undefined ? '' : String(inputs.pipeline);
   const chosen =
     named.trim() !== '' && !isWorkflowInputExpression(named)
@@ -539,9 +463,6 @@ export function DesignerRunWorkflowSetup({
       : null;
   const listed = runnable.find(({ ref }) => ref === chosen)?.info;
   const lookup = listed === undefined ? null : lookupOf(listed);
-  // The child's inputs under the triggers that can reach this step, as the
-  // save checks them (`stepReachingTriggers`); all the workflow's when that
-  // can't be told, or when none reaches it.
   const reaching = stepReachingTriggers(pipeline, step);
   const { inputs: declared, scopes: childScopes } = useDeclaredInputs(
     lookup,
@@ -552,15 +473,10 @@ export function DesignerRunWorkflowSetup({
     returns,
   );
 
-  // The Designer save checks a step against the child scopes read here;
-  // while they load, or can't be read, the executor checks them at run
-  // time.
   const listedRef = listed === undefined ? null : chosen;
   useEffect(() => {
     rememberListedChild(step, listedRef);
   }, [step, listedRef]);
-  // Only a listed workflow's inputs are known: any other reference may run
-  // a file this window can't see, so its inputs are written as JSON.
   const shownDeclared: WorkflowInputsState =
     chosen === null || listed !== undefined
       ? declared
@@ -572,22 +488,20 @@ export function DesignerRunWorkflowSetup({
           };
   const spec: ActionSetupSpec = {
     ...RUN_WORKFLOW_SETUP,
-    fields: RUN_WORKFLOW_SETUP.fields.map(
-      (field): ActionSetupField =>
-        field.kind === 'workflow'
-          ? {
-              ...field,
-              workflows: loading ? 'loading' : workflows,
-              ...(byReference !== null
-                ? {
-                    description:
-                      'Name the workflow to run as Another workflow.',
-                  }
-                : {}),
-            }
-          : field.kind === 'workflow-inputs'
-            ? { ...field, declared: shownDeclared }
-            : field,
+    fields: RUN_WORKFLOW_SETUP.fields.map((field): ActionSetupField =>
+      field.kind === 'workflow'
+        ? {
+            ...field,
+            workflows: loading ? 'loading' : workflows,
+            ...(byReference !== null
+              ? {
+                  description: 'Name the workflow to run as Another workflow.',
+                }
+              : {}),
+          }
+        : field.kind === 'workflow-inputs'
+          ? { ...field, declared: shownDeclared }
+          : field,
     ),
   };
   const cwdInput = inputs.cwd;

@@ -21,7 +21,6 @@ import { emitPreferencesUpdated } from '@/lib/preferences-events';
 const DATA_TEST_ID = 'settings-provider-ollama';
 const INSTALL_FAILED_MESSAGE = "Couldn't install Ollama.";
 
-/** The row's install failure: its sentence, the reason behind Copy details. */
 function installFailure(message: string, details?: string): SettingsRowFailure {
   return {
     message,
@@ -32,29 +31,10 @@ function installFailure(message: string, details?: string): SettingsRowFailure {
 }
 
 interface OllamaConnectRowProps {
-  /**
-   * Ollama's status, from the page: it read it to place this row and follows
-   * Ollama's own broadcasts, so the row asks nothing itself. `undefined`
-   * until that read answers.
-   */
   readonly hostState: OllamaState | undefined;
-  /**
-   * Opens Ollama's settings (mode, your own installation, port, models). The
-   * page renders that dialog, so it stays open when a change made in it sets
-   * Ollama up and this row gives way to the connected one.
-   */
   readonly onOpenSettings: () => void;
 }
 
-/**
- * Ollama on Settings, Providers while it is not set up: the whole row is the
- * action, with the plus of a provider not connected yet (Daniil, 2026-11-26).
- * One press installs Ollama; the subtitle follows the install and says when it
- * fails. Its settings (your own server, the port) stay one step away, in the
- * row's More menu. A Linux computer installs Ollama by hand, and a server you
- * run yourself (manual mode) is never installed by this app, so there the
- * press opens the settings, which hold the instructions.
- */
 export function OllamaConnectRow({
   hostState: state,
   onOpenSettings,
@@ -62,14 +42,10 @@ export function OllamaConnectRow({
   const [progress, setProgress] = useState<OllamaInstallProgress | null>(null);
   const [installing, setInstalling] = useState(false);
   const [failure, setFailure] = useState<SettingsRowFailure | null>(null);
-  // An install this row started and still waits on.
   const ownInstall = useRef(false);
 
   useEffect(() => {
     let current = true;
-    // A kept Settings page is hidden with this state and without this
-    // listener, so the end of an install another surface started may have
-    // gone unheard. Only this row's own install is known to still run.
     if (!ownInstall.current) {
       setInstalling(false);
       setProgress(null);
@@ -87,7 +63,6 @@ export function OllamaConnectRow({
     };
   }, []);
 
-  // The Ollama service rejects an install in manual mode, on every platform.
   const manualInstall =
     state?.installation.platform === 'linux' || state?.mode === 'manual';
   const install = async (): Promise<void> => {
@@ -98,9 +73,6 @@ export function OllamaConnectRow({
     try {
       const next = await window.api.installOllama();
       if (!next.installation.ready) {
-        // Main does not reject for an install that failed (a download that
-        // stopped, a package that would not open): it resolves with a status
-        // that is not ready and carries the reason.
         setFailure(
           installFailure(
             INSTALL_FAILED_MESSAGE,
@@ -109,8 +81,6 @@ export function OllamaConnectRow({
         );
         return;
       }
-      // The Providers page reads its two lists again on this broadcast, so
-      // the row moves to Connected once Ollama is ready.
       emitPreferencesUpdated(await window.api.loadPreferences());
     } catch (cause) {
       const appError = toAppError(resolveClientAppError(cause));
@@ -177,7 +147,6 @@ export function OllamaConnectRow({
       data-testid={manualInstall ? `${DATA_TEST_ID}-open` : 'ollama-install'}
       aria-label={manualInstall ? 'Set up Ollama' : 'Install Ollama'}
       aria-haspopup={manualInstall ? 'dialog' : undefined}
-      // Until the page's read says how this computer installs Ollama.
       disabled={state === undefined}
       onClick={(): void => {
         if (manualInstall) onOpenSettings();

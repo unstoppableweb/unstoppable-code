@@ -4,12 +4,6 @@ import {
   type PageColumnWidth,
 } from '@canopy/ui-shared/components';
 
-/**
- * Space kept below the content. `default` (32px) ends a scrolling page body;
- * `tight` (16px) and `compact` (24px) close a fixed header block (heading,
- * tabs, filters) that a scrolling body follows; `spacious` (64px) ends a long
- * catalog so its last card clears the bottom edge.
- */
 export type PageContentBottomInset =
   | 'tight'
   | 'compact'
@@ -26,13 +20,10 @@ const BOTTOM_INSET_CLASS_NAMES: Record<PageContentBottomInset, string> = {
 export interface PageContentProps extends HTMLAttributes<HTMLDivElement> {
   children: ReactNode;
   bottomInset?: PageContentBottomInset;
-  /** Stack children as page sections, 24px apart. */
   stack?: boolean;
-  /** The column's maximum width, one of the shared page widths. */
   width?: PageColumnWidth;
 }
 
-/** Shared centered maximum width and gutter for top-level pages. */
 export function PageContent({
   children,
   className,

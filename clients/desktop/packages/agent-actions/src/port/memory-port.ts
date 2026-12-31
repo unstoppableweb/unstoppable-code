@@ -17,26 +17,14 @@ import type {
 } from '../tools/memory';
 import { AgentPortError } from './environment-port';
 
-/** One file a memory search matched. */
 export interface AgentMemorySearchHit {
   memory: AgentMemoryScope;
   fileKey: string;
   heading: string | null;
-  /** Archived hits carry their save date at the start of the snippet. */
   snippet: string;
 }
 
-/**
- * Host-side memory behind SaveMemory, SearchMemory and ReadMemory, for the
- * calling chat's owner. Each call resolves which memory the chat may use;
- * a refusal is an `AgentPortError` whose message the agent reads.
- */
 export interface AgentMemoryPort<H> {
-  /**
-   * The host owns durable replay and live authorization. Call it for every
-   * save, including retries, instead of replaying a surface receipt.
-   * Omitted keeps the existing receipt policy (desktop).
-   */
   saveManagesIdempotency?: true;
   searchPage?(
     input: SearchMemoryInput,
@@ -46,10 +34,6 @@ export interface AgentMemoryPort<H> {
     input: ReadMemoryInput,
     call: AgentActionCall<H>,
   ): Promise<MemoryEntryGetResult>;
-  /**
-   * Saves a note into the named memory and returns its file key. The same
-   * `idempotencyKey` saves at most one note.
-   */
   save(
     input: {
       memory: AgentMemoryScope;
@@ -62,14 +46,12 @@ export interface AgentMemoryPort<H> {
     query: string,
     call: AgentActionCall<H>,
   ): Promise<readonly AgentMemorySearchHit[]>;
-  /** One file's content, or a `not_found` refusal. */
   read(
     input: { memory: AgentMemoryScope; fileKey: string },
     call: AgentActionCall<H>,
   ): Promise<string>;
 }
 
-/** The memory tools the surface runs, after their inputs are validated. */
 export interface AgentActionMemoryTools<H> {
   save(
     input: SaveMemoryInput,
@@ -97,15 +79,6 @@ function formatHit(hit: AgentMemorySearchHit, index: number): string {
   return `${index + 1}. [${hit.memory}] ${hit.fileKey}${context}\n${hit.snippet}`;
 }
 
-/**
- * The memory tools over a host port. Results read as desktop's do: a saved
- * note's scope and file key, numbered hits with their scope, file key,
- * heading and snippet, and a file's content. SaveMemory is a write behind
- * the host's receipts, keyed by the tool call, so a retried call replays the
- * note it saved instead of saving another; it takes no agent action limits
- * slot, since it starts no work, and the port applies the memory store's
- * own rate limits.
- */
 export function createMemoryTools<H>(options: {
   port: AgentMemoryPort<H>;
   receipts: AgentActionReceiptStore<H>;

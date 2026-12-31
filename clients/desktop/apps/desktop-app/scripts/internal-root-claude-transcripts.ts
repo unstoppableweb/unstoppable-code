@@ -1,4 +1,3 @@
-/** Offline only: never import this copier into startup or chat execution. */
 import { constants, createReadStream } from 'node:fs';
 import {
   copyFile,
@@ -171,7 +170,6 @@ async function plainDirectory(path: string): Promise<void> {
     throw new Error('Expected a directory, not a link or file');
 }
 
-/** Stage a complete independent inode; link publishes atomically without replacement. */
 async function publishFile(
   source: string,
   destination: string,
@@ -249,7 +247,6 @@ async function publishSession(
         throw new Error('Expected a sidecar directory, not a link or file');
       await copySidecar(sidecar, join(newProject, sidecarName), staging);
     }
-    // Transcript is published last: a retry can fill an interrupted sidecar.
     const published = await publishFile(
       join(projectPath, fileName),
       join(newProject, fileName),
@@ -291,7 +288,6 @@ async function copyTranscript(
       if (await exists(join(targetProjects, candidate, fileName)))
         return 'skippedExisting';
     } catch (error) {
-      // An untruncated legacy slug may exceed this filesystem's name limit.
       if (!hasCode(error, 'ENAMETOOLONG')) throw error;
     }
   }
@@ -392,7 +388,6 @@ export async function copyInternalRootClaudeTranscripts(options: {
           `Couldn't copy transcripts into a config folder inside the retained source; config-directory overrides are not rewritten. Retain both folders, point shell, workspace agent and terminal overrides at ${JSON.stringify(relocatedConfigDir)}, and rerun with --claude-config-dir=${JSON.stringify(relocatedConfigDir)}.`,
         );
       if (!(await exists(projects))) continue;
-      // Snapshot project membership before creating new slugs; never scan sidecars.
       const projectEntries = await readdir(projects, { withFileTypes: true });
       for (const project of projectEntries) {
         internalRootMigrationProgress('inspected Claude project directory');

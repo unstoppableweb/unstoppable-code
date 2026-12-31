@@ -1,9 +1,3 @@
-// Launcher-channel peer identity (Darwin only).
-//
-// In the daemon, claims the inherited launcher channel on fd 3 and captures
-// the launcher's evidence from it. In the launcher, checks the code identity
-// of the audit token the owned-child addon captured for its spawned daemon.
-// The fd never reaches JS. Errors carry fixed text: no paths or input.
 #ifndef __APPLE__
 #error "core-peer-identity supports Darwin only"
 #endif
@@ -30,21 +24,16 @@
 #define CHANNEL_FD 3
 #define MAX_CHANNEL_BYTES (64 * 1024)
 #define MAX_REQUIREMENT_BYTES 4096
-// Dynamic code-signing status bits (kern/cs_blobs.h).
 #define CS_STATUS_VALID 0x00000001u
 #define CS_STATUS_RUNTIME 0x00010000u
 
 typedef struct {
-  // CHANNEL_FD once claimed and until closed, else -1.
   int fd;
   uint64_t received;
-  // The parent and its pidversion when the channel was claimed.
   pid_t launcher;
   int launcher_version;
 } channel;
 
-// One claim attempt per process image: fd 3 is meaningful only at startup,
-// before anything else can have opened it.
 static bool claim_attempted = false;
 static channel claimed = {-1, 0, 0, 0};
 
@@ -92,8 +81,6 @@ static napi_value refused(napi_env env, const char *reason) {
   return out;
 }
 
-// A refusal that also carries the failing Security call's OSStatus, when one
-// failed (CAN-10397): the reason strings stay as they were.
 static napi_value refused_status(napi_env env, const char *reason, OSStatus status) {
   napi_value out = refused(env, reason);
   if (status != errSecSuccess) napi_set_named_property(env, out, "status", make_int(env, status));
@@ -114,15 +101,12 @@ static bool task_pidversion(pid_t pid, int *version) {
   return true;
 }
 
-// An unnamed AF_UNIX address: socketpair ends have no path.
 static bool unnamed(const struct sockaddr_un *address, socklen_t size) {
   return address->sun_family == AF_UNIX &&
          (size <= offsetof(struct sockaddr_un, sun_path) ||
           address->sun_path[0] == '\0');
 }
 
-// fd 3 must be a connected, unnamed AF_UNIX stream socket: a socketpair end,
-// not a client of a published endpoint. A listener has no peer address.
 static bool socketpair_end(int fd) {
   struct stat info;
   int type = 0;
@@ -178,8 +162,6 @@ static void set_text(napi_env env, napi_value out, const char *key, const char *
   napi_set_named_property(env, out, key, value);
 }
 
-// Lowercase hex of the 20-byte CodeDirectory hash. The live capture and the
-// static read share it, so both report one form.
 static bool cdhash_hex(CFDictionaryRef signing, char hex[41]) {
   CFDataRef digest = CFDictionaryGetValue(signing, kSecCodeInfoUnique);
   if (!digest || CFGetTypeID(digest) != CFDataGetTypeID() || CFDataGetLength(digest) != 20)
@@ -194,7 +176,6 @@ static bool cdhash_hex(CFDictionaryRef signing, char hex[41]) {
   return true;
 }
 
-// Snapshot the same SecCode used for the verdict, never a path-based recheck.
 static napi_value capture_code(napi_env env, SecCodeRef code,
                                const audit_token_t *token,
                                const char *requirement, uint32_t status) {
@@ -233,8 +214,6 @@ static napi_value capture_code(napi_env env, SecCodeRef code,
   return out;
 }
 
-// The audit token pins the exact process instance: a token whose pidversion
-// is no longer current (exec, exit) has no code.
 static code_verdict check_code(const audit_token_t *token,
                                const char *requirement_text, napi_env env,
                                napi_value *capture) {
@@ -292,7 +271,6 @@ done:
   return verdict;
 }
 
-// Copies a bounded JS string without embedded NULs, or returns NULL.
 static char *copy_requirement(napi_env env, napi_value value) {
   napi_valuetype type;
   size_t size = 0;
@@ -318,9 +296,6 @@ static void finalize_handle(napi_env env, void *data, void *hint) {
   (void)hint;
 }
 
-// claimLauncherChannel() -> { state: 'channel', handle } |
-// { state: 'refused', reason }. CLOEXEC is set first, before any check, so
-// no later spawn can co-hold fd 3 whatever it turns out to be.
 static napi_value claim_channel(napi_env env, napi_callback_info info) {
   size_t argc = 0;
   if (napi_get_cb_info(env, info, &argc, NULL, NULL, NULL) != napi_ok ||
@@ -328,7 +303,6 @@ static napi_value claim_channel(napi_env env, napi_callback_info info) {
     invalid_call(env);
     return NULL;
   }
-  // Atomic: worker threads load this addon into the same process.
   if (__atomic_exchange_n(&claim_attempted, true, __ATOMIC_SEQ_CST)) {
     throw_code(env, "ERR_PEER_IDENTITY_CLAIMED",
                "Launcher channel was already claimed.");
@@ -364,7 +338,6 @@ static napi_value claim_channel(napi_env env, napi_callback_info info) {
   return out;
 }
 
-// Resolves (handle, ...) for an open claimed channel; `extra` arguments follow.
 static channel *channel_args(napi_env env, napi_callback_info info,
                              napi_value *extra, size_t count, bool open) {
   size_t argc = 3;
@@ -404,8 +377,6 @@ static void channel_failed(napi_env env, channel *ch) {
              "Launcher channel is unavailable.");
 }
 
-// channelRead(handle, max) -> Buffer (empty while nothing is ready) | null at
-// end of stream.
 static napi_value channel_read(napi_env env, napi_callback_info info) {
   napi_value extra[1];
   channel *ch = channel_args(env, info, extra, 1, true);
@@ -434,8 +405,6 @@ static napi_value channel_read(napi_env env, napi_callback_info info) {
   return out;
 }
 
-// channelWrite(handle, Uint8Array) -> bytes written; 0 while the launcher is
-// not reading.
 static napi_value channel_write(napi_env env, napi_callback_info info) {
   napi_value extra[1];
   channel *ch = channel_args(env, info, extra, 1, true);
@@ -462,7 +431,6 @@ static napi_value channel_write(napi_env env, napi_callback_info info) {
   return make_int(env, n > 0 ? n : 0);
 }
 
-// channelClose(handle) -> true; idempotent.
 static napi_value channel_close(napi_env env, napi_callback_info info) {
   channel *ch = channel_args(env, info, NULL, 0, false);
   if (!ch) return NULL;
@@ -470,9 +438,6 @@ static napi_value channel_close(napi_env env, napi_callback_info info) {
   return make_bool(env, true);
 }
 
-// launcherEvidence(handle, requirement) -> { state: 'launcher', pid,
-// pidversion } | { state: 'refused', reason }. The kernel reports the last
-// process to use the launcher's end, so this follows the launcher's frame.
 static napi_value launcher_evidence(napi_env env, napi_callback_info info) {
   napi_value extra[1];
   channel *ch = channel_args(env, info, extra, 1, true);
@@ -526,8 +491,6 @@ static napi_value launcher_evidence(napi_env env, napi_callback_info info) {
   return out;
 }
 
-// checkGuest(token, requirement) -> { state: 'satisfied' } |
-// { state: 'refused', reason }, for a token the owned-child addon captured.
 static napi_value check_guest_impl(napi_env env, napi_callback_info info, bool with_capture) {
   size_t argc = 2;
   napi_value argv[2];
@@ -572,7 +535,6 @@ static napi_value capture_guest(napi_env env, napi_callback_info info) {
   return check_guest_impl(env, info, true);
 }
 
-// A requirement compiled from a JS string; NULL when it is not one.
 static SecRequirementRef copy_sec_requirement(napi_env env, napi_value value) {
   char *source = copy_requirement(env, value);
   CFStringRef text =
@@ -597,9 +559,6 @@ static SecStaticCodeRef static_code_at(const char *path, OSStatus *status) {
   return code;
 }
 
-// The static cdhash of the signed file at `path` after strict validation
-// against `requirement`: NULL, or the refusal reason, with `status` the
-// failing Security call's OSStatus (errSecSuccess when none failed).
 static const char *read_static_cdhash(const char *path, SecRequirementRef requirement,
                                       char hex[41], OSStatus *status) {
   const char *reason = "unavailable";
@@ -619,9 +578,6 @@ static const char *read_static_cdhash(const char *path, SecRequirementRef requir
   return reason;
 }
 
-// staticCdhash(path, requirement) -> { state: 'satisfied', cdhash } |
-// { state: 'refused', reason }. Strictly validates the signed file on disk
-// against `requirement`; any non-zero status refuses (CAN-9055 B1).
 static napi_value static_cdhash(napi_env env, napi_callback_info info) {
   size_t argc = 2;
   napi_value argv[2];
@@ -648,9 +604,6 @@ static napi_value static_cdhash(napi_env env, napi_callback_info info) {
   return out;
 }
 
-// Whether the app's signed resource seal (Contents/_CodeSignature/
-// CodeResources, files2) records the content of `resource`, a path relative
-// to Contents: a file hash or a nested cdhash, not an omission or a symlink.
 static bool sealed_resource(const char *app, const char *resource) {
   char file[PATH_MAX];
   int size = snprintf(file, sizeof file, "%s/Contents/_CodeSignature/CodeResources", app);
@@ -682,12 +635,6 @@ static bool sealed_resource(const char *app, const char *resource) {
   return sealed;
 }
 
-// sealedDaemonCdhash(app, resource, appRequirement, daemonRequirement) ->
-// { state: 'satisfied', cdhash } | { state: 'refused', reason } (CAN-9921).
-// The app's seal must record the content of <app>/Contents/<resource>; the
-// whole app must strictly validate, nested code included, against
-// `appRequirement`; and the daemon's static cdhash, read under
-// `daemonRequirement`, must be the same before and after that validation.
 static napi_value sealed_daemon_cdhash(napi_env env, napi_callback_info info) {
   size_t argc = 4;
   napi_value argv[4];
@@ -725,7 +672,6 @@ static napi_value sealed_daemon_cdhash(napi_env env, napi_callback_info info) {
       (status = SecStaticCodeCheckValidity(bundle, kSecCSStrictValidate | kSecCSCheckNestedCode,
                                            app_requirement)) != errSecSuccess)
     goto done;
-  // A daemon swapped while the app was validated reads differently here.
   if (read_static_cdhash(daemon, daemon_requirement, after, &status) ||
       strcmp(before, after) != 0)
     goto done;

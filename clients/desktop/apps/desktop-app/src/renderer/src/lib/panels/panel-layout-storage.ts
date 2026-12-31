@@ -13,7 +13,6 @@ import { namesPairedComputer } from '@/lib/paired-storage';
 import { registerPairedTeardown } from '@/lib/paired-teardown';
 
 const STORAGE_KEY = 'canopy.webCorePanelLayouts.v1';
-/** Layouts kept for cloud tasks; the least recently saved drop first. */
 const STORED_LAYOUT_LIMIT = 200;
 
 interface StoredScope {
@@ -23,10 +22,8 @@ interface StoredScope {
 
 type StoredScopes = Record<string, StoredScope>;
 
-/** A paired computer's task layouts: this session only, never stored. */
 const pairedScopes: StoredScopes = {};
 
-// They hold its chat tab titles: they go with its access (CAN-8042).
 registerPairedTeardown('paired panel layout copies', (drops) => {
   for (const key of Object.keys(pairedScopes))
     if (drops(key)) delete pairedScopes[key];
@@ -70,7 +67,6 @@ function writeScope(key: string, patch: StoredScope): void {
       JSON.stringify(Object.fromEntries([...kept, [key, next]])),
     );
   } catch (error) {
-    // Storage full or unavailable: the layout still holds for this session.
     reportClientAppError(error);
   }
 }
@@ -83,12 +79,6 @@ function scopeFor(key: string): StoredScope | undefined {
   return namesPairedComputer(key) ? pairedScopes[key] : readScopes()[key];
 }
 
-/**
- * A cloud task's panel layout and layout mode, kept in this renderer's
- * storage (CAN-6175 D5). Main resolves layout files from local project and
- * worktree ids and must never receive a web core id; callers use this for a
- * web core scope and `window.api.panelLayout` otherwise.
- */
 export const webCorePanelLayouts = {
   loadLayout: (
     request: LoadWorktreePanelLayoutRequest,

@@ -15,24 +15,16 @@ import {
   inherentOperationErrorSchema,
 } from '../shared';
 
-/** Launching desktop proven peer only (CAN-9912 L6). */
 export const CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_GRANTS = {
   host: 'core.workspace.externalProjectLedger.host',
 } as const;
 
-/** Chats one import entry records at most; a batch past it is refused whole. */
 export const CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_MAX_SESSIONS = 10_000;
 
-/**
- * The code of a write refused because the ledger is full (an entry's chat
- * limit or the file's size limit). Only this code means "full"; any other
- * `resource_exhausted`, such as daemon backpressure, is not.
- */
 export const CORE_WORKSPACE_EXTERNAL_PROJECT_LEDGER_FULL_CODE =
   'core.workspace.externalProjectLedger.full';
 
 const BAD = new Set(['__proto__', 'constructor', 'prototype']);
-/** Covers legacy T3 thread ids, which have no upstream length cap. */
 const VAL = z.string().min(1).max(4_096);
 const KEY = VAL.refine((v) => !BAD.has(v), 'Forbidden ledger key.');
 const ISO = z
@@ -66,7 +58,6 @@ const Ledger = z.strictObject({
 });
 const SesIn = z.strictObject({ sessionId: KEY, ...SesBase });
 const Cursor = z.strictObject({
-  /** Ledger content digest; a cursor from another generation is refused. */
   generation: z.string().min(1).max(128),
   importOffset: z.number().int().min(0),
   sessionOffset: z.number().int().min(0),
@@ -84,7 +75,6 @@ const Action = z.discriminatedUnion('kind', [
     kind: z.literal('recordChatDestination'),
     candidateId: KEY,
     worktreeId: VAL,
-    /** When main decided it; an older or replayed write never wins. */
     at: ISO,
   }),
   z.strictObject({
@@ -92,14 +82,11 @@ const Action = z.discriminatedUnion('kind', [
     candidateId: KEY,
     sessions: z.array(SesIn).max(2_000),
     importedAt: ISO.optional(),
-    /** Checks the batch against both ledger limits and writes nothing. */
     dryRun: z.literal(true).optional(),
   }),
   z.strictObject({ kind: z.literal('markScan'), at: ISO.optional() }),
   z.strictObject({ kind: z.literal('acknowledgeInvite'), at: ISO.optional() }),
 ]);
-// The scan and transcript bytes stay on the desktop. Each step carries only
-// the facts needed to decide the next host effect, or to commit its receipt.
 const ImportAction = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('select'),

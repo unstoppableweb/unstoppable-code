@@ -43,15 +43,8 @@ type McpServersCardBodyProps = Pick<
   | 'onOpenLoadFailure'
 >;
 
-/** Names past this many collapse into "and N more". */
 const MCP_WARNING_NAMES_SHOWN = 3;
 
-/**
- * The note under the MCP servers list when some could not be loaded, naming
- * them. Each load warning quotes what failed (`MCP server "github" could not
- * be loaded.`, `Plugin "linear" is not installed.`); a warning that names
- * nothing keeps the general sentence.
- */
 export function mcpWarningsNote(warnings: readonly string[]): string {
   const names: string[] = [];
   for (const warning of warnings) {
@@ -72,19 +65,12 @@ export function mcpWarningsNote(warnings: readonly string[]): string {
   return `Couldn't load ${list}.`;
 }
 
-/** One thing a load warning names, and how it failed, as a short label. */
 interface McpLoadFailure {
   readonly name: string;
   readonly state: string;
-  /** The warning itself, for the name's tooltip. */
   readonly detail: string;
 }
 
-/**
- * The card's rows for load warnings: each quoted name with how it failed
- * (`Plugin "linear" is not installed.` is linear, Not installed). Warnings
- * that name nothing come back apart, for the general note.
- */
 function mcpLoadFailures(warnings: readonly string[]): {
   readonly failures: readonly McpLoadFailure[];
   readonly unnamed: boolean;
@@ -108,11 +94,6 @@ function mcpLoadFailures(warnings: readonly string[]): {
   return { failures, unnamed };
 }
 
-/**
- * What failed to load, as rows like the servers': a failed glyph, the name,
- * and how it failed at the right end. A warning that names nothing keeps
- * the general note.
- */
 function McpLoadWarnings({
   warnings,
   onOpen,
@@ -172,11 +153,6 @@ function authGlyph(
   return 'done';
 }
 
-/**
- * The MCP servers section inside the Activity card: one row per server, its
- * state as a status glyph, and the one action it needs (`Log in`,
- * `Reconnect`) as a link.
- */
 export function McpServersCardBody({
   servers,
   warnings,
@@ -311,8 +287,6 @@ function McpServerCardItem({
     (signInUrl !== undefined ||
       (server.canCancelSignIn === true && connecting));
 
-  // A waiting sign-in reopens its page from the row; otherwise the row
-  // opens the server's details, as the panel's name did.
   const onClick =
     signInUrl !== undefined
       ? (): void => {
@@ -371,7 +345,6 @@ function McpServerCardItem({
       <ActivityCardItem
         icon={<StatusGlyph state={glyph} />}
         label={
-          // A name another person chose (an organization's connection).
           server.source === 'shared' ? (
             <span className={REPLAY_MASK_CLASS}>{server.displayName}</span>
           ) : (

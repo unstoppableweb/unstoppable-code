@@ -28,11 +28,6 @@ interface TypingBaseOptions {
   getPendingDialog?: () => BrowserJavaScriptDialog | undefined;
 }
 
-/**
- * Whether the element, or one inside it, has focus. Resolved outward from the
- * element through each shadow root's host, so a closed shadow root, whose
- * host has no readable `shadowRoot`, works the same as an open one.
- */
 export const HAS_FOCUS_FUNCTION = `function() {
   const owner = this.ownerDocument;
   let root = this.getRootNode();
@@ -47,13 +42,8 @@ export const HAS_FOCUS_FUNCTION = `function() {
   return true;
 }`;
 
-/** The common trusted, character-at-a-time keyboard path for type and fill. */
 export interface TypingDispatchOptions extends TypingBaseOptions {
   text: string;
-  /**
-   * Asked before every character after the first, without moving focus.
-   * Keys go to whatever has focus, so typing stops once it says false.
-   */
   keepsFocus?: () => Promise<boolean>;
 }
 
@@ -83,12 +73,6 @@ function characterEvents(character: string): KeyEvent[] {
   ];
 }
 
-/**
- * Sends trusted key events for each Unicode code point. The keyDown carries
- * the character, so a page that cancels the keydown inserts nothing (see
- * `buildKeyEventSequence`). CRLF and a lone CR are one line break: a CR sent
- * as its own key is a second Enter.
- */
 export async function dispatchTyping(
   options: TypingDispatchOptions,
 ): Promise<TypingDispatchResult> {
@@ -129,13 +113,6 @@ interface NormalizedEditorTarget {
   recordingTarget?: ResolvedActionTarget;
 }
 
-/**
- * Whether an element is editable through its contenteditable attributes, as
- * snapshot rows decide it: the nearest `true`, empty, or `plaintext-only`
- * value makes it editable and `false` does not; any other value, such as
- * `inherit`, leaves it to the parent. `designMode` is not considered, so a
- * whole document is never taken as one editor.
- */
 export const CONTENT_EDITABLE_FUNCTION = `(element) => {
   for (let node = element; node; node = node.parentElement) {
     const value = node.getAttribute('contenteditable');
@@ -229,7 +206,6 @@ async function callTarget(
   options: FormActionOptions,
   objectId: string,
   functionDeclaration: string,
-  returnByValue: boolean,
 ): Promise<unknown> {
   options.lane.signal.throwIfAborted();
   const response = await options.send(
@@ -237,13 +213,13 @@ async function callTarget(
     {
       objectId,
       functionDeclaration,
-      returnByValue,
+      returnByValue: true,
       objectGroup: options.target.objectGroup,
     },
     options.target.identity.sessionId,
   );
   options.lane.signal.throwIfAborted();
-  return returnByValue ? valueOf(response) : objectIdOf(response);
+  return valueOf(response);
 }
 
 function refusal(
@@ -331,7 +307,6 @@ export interface RunTypeOptions extends FormActionOptions {
   targeted: boolean;
 }
 
-/** The type action: validate, optionally focus, then send trusted key events. */
 export async function runType(
   options: RunTypeOptions,
 ): Promise<FormActionResult> {
@@ -339,7 +314,6 @@ export async function runType(
     options,
     options.target.objectId,
     TYPE_TARGET_FUNCTION,
-    true,
   );
   const read = decodeTargetRead(rawRead);
   if (!read)
@@ -355,8 +329,6 @@ export async function runType(
     : undefined;
   const recordingTarget = editorTarget?.recordingTarget;
   options.lane.signal.throwIfAborted();
-  // The editing host receives the keys and is what the receipt describes:
-  // its secrecy is read before it is focused.
   if (editorTarget && options.classifyInputTarget)
     await options.classifyInputTarget(editorTarget.target);
   options.lane.signal.throwIfAborted();
@@ -400,8 +372,6 @@ export async function runType(
     }
   }
 
-  // A targeted type stops once its target loses focus; an untargeted one
-  // types into whatever has focus.
   const focusTarget = editorTarget?.target.objectId ?? options.target.objectId;
   const dispatched = await dispatchTyping({
     send: options.send,
@@ -415,12 +385,8 @@ export async function runType(
     ...(options.targeted
       ? {
           keepsFocus: async (): Promise<boolean> =>
-            (await callTarget(
-              options,
-              focusTarget,
-              HAS_FOCUS_FUNCTION,
-              true,
-            )) === true,
+            (await callTarget(options, focusTarget, HAS_FOCUS_FUNCTION)) ===
+            true,
         }
       : {}),
   });

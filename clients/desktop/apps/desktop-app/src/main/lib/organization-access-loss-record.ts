@@ -12,12 +12,10 @@ export {
 
 export interface OrganizationAccessLossWorkspace {
   workspaceId: string;
-  /** Captured before attempting the write; includes the complete fence. */
   owner?: WorkspaceOwnerBinding;
   complete?: boolean;
 }
 
-/** Account-store handoff, committed with the authoritative membership snapshot. */
 export interface OrganizationAccessLossRecord {
   version: 1;
   accountId: string;

@@ -1,9 +1,7 @@
-/** Commands bound to a browser's main document, cancellable together. */
 export interface DocumentCommands {
   documentCommands?: Set<(error: Error) => void>;
 }
 
-/** Rejects every command bound to the document (it was replaced or lost). */
 export function cancelDocumentCommands(
   owner: DocumentCommands,
   error: Error,
@@ -11,13 +9,6 @@ export function cancelDocumentCommands(
   for (const cancel of Array.from(owner.documentCommands ?? [])) cancel(error);
 }
 
-/**
- * A page model command bound to the main document, as the preload's
- * prepared and probe commands were: rejected when the document is
- * replaced or the renderer lost (`cancelDocumentCommands`), when `signal`
- * aborts, and after `timeoutMs` (the timeouts those commands had), so a
- * command that never answers cannot hold an action lane or a wait.
- */
 export function documentCommand<T>(
   owner: DocumentCommands,
   name: string,

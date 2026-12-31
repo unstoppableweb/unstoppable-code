@@ -25,7 +25,6 @@ export { OPERATION_RECEIPT_SEAL };
 
 type Handler = (params: unknown, context: CanopyHandlerContext) => unknown;
 
-/** Seal params without the instruction's `_meta`, which carries no target. */
 function sealParams(
   raw: unknown,
 ): ReturnType<typeof WorkerOperationReceiptSealParamsSchema.parse> {
@@ -38,21 +37,13 @@ function sealParams(
   );
 }
 
-/** Filled in by the worker that owns the receipts, and by the core's runtime. */
 export interface OperationReceiptState {
   query?: ReturnType<typeof createWorkerOperationReceiptQuery>;
   seal?: ReturnType<typeof createWorkerOperationReceiptSeal>;
   daemonEpoch?: string;
-  /** A supervised worker's incarnation; absent for a bundled worker. */
   workerIncarnation?: () => number;
 }
 
-/**
- * The worker-plane module that serves `worker.operation.receipt.get` and
- * `worker.operation.receipt.seal` (CAN-4733). Its handlers use the worker's
- * executor receipts, which exist only once the worker is composed, so they
- * answer through `state`.
- */
 export function operationReceiptModule(
   state: OperationReceiptState,
 ): RuntimeModule {
@@ -95,10 +86,6 @@ interface RouteOptions {
   state: OperationReceiptState;
 }
 
-/**
- * The run answering now: the core's epoch, with the worker incarnation once
- * a supervised worker has restarted.
- */
 function answeringEpoch(
   state: OperationReceiptState,
   incarnation: number | undefined,
@@ -110,14 +97,6 @@ function answeringEpoch(
     : epoch;
 }
 
-/**
- * Forwards one scoped lookup or seal and answers with the run answering now.
- * A worker that restarted lost the tags and seals its predecessor kept. A
- * lookup's absent is then never more than unknown, so it reads forgotten
- * after any restart. A seal was checked against its expected epoch before
- * forwarding, so it reads forgotten only when the worker restarted during
- * the call.
- */
 async function forwardScoped(
   forward: Handler,
   scoped: unknown,
@@ -158,14 +137,6 @@ function epochChanged(current: string | undefined): CanopyOperationError {
   });
 }
 
-/**
- * The core's forwarder for `worker.operation.receipt.get`. The worker sees
- * only the owning core, so the core refuses an operation it does not serve
- * as an instruction, checks the interface caller's grants for the looked-up
- * instruction, scopes the key or tag to that caller exactly as
- * the dispatch was scoped, and answers with its own runtime epoch, the one
- * `core.runtime.initialize` reported.
- */
 export function routeOperationReceiptLookups(
   queries: Readonly<Record<string, Handler>>,
   options: RouteOptions,
@@ -209,14 +180,6 @@ export function routeOperationReceiptLookups(
   };
 }
 
-/**
- * The core's forwarder for `worker.operation.receipt.seal`, scoped like a
- * lookup. A seal the caller may not make (`sealTargetFor`), or one naming
- * another run than the one answering now, is refused here, before anything
- * reaches the worker: only the core knows both its epoch and the worker's
- * incarnation, and a sealed absent from another run would wrongly say a
- * dispatch the old run may have executed was never received.
- */
 export function routeOperationReceiptSeals(
   instructions: Readonly<Record<string, Handler>>,
   options: RouteOptions,

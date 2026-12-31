@@ -9,27 +9,14 @@ import {
 } from '@canopy/protocol/ui-labels';
 import { terminalDraftBody } from '../../code/composer/terminal-mode/terminal-command';
 
-/**
- * The repository id script actions use for a single-repository project. The
- * desktop resolves a single repository's checkout from an omitted
- * `selectedRepoId`, so this id is never sent as a terminal target. Mirrors
- * `SINGLE_REPO_USAGE_REPO_ID` in `@canopy/desktop-shared`, which browser
- * packages cannot import.
- */
 export const SINGLE_REPOSITORY_TARGET_ID = '__single_repo__';
 
-/** Where the composer would run a raw command. */
 export interface ScriptInvocationContext {
   readonly projectId: string;
   readonly worktreeId: string;
-  /** The composer's selected repository; null for the project's default. */
   readonly selectedRepoId: string | null;
 }
 
-/**
- * A script picked from the `!` typeahead, kept separately from the draft text.
- * It only applies while the draft still starts with `command`.
- */
 export interface ScriptInvocation {
   readonly actionId: string;
   readonly revision: string;
@@ -37,7 +24,6 @@ export interface ScriptInvocation {
   readonly repoId: string | null;
   readonly repoName: string | null;
   readonly packagePath: string | null;
-  /** The picked command, trimmed; the draft reads `!<command>`. */
   readonly command: string;
   readonly context: ScriptInvocationContext;
 }
@@ -58,17 +44,10 @@ export function createScriptInvocation(
   };
 }
 
-/** The draft a picked script leaves in the composer. */
 export function scriptInvocationDraft(invocation: ScriptInvocation): string {
   return `!${invocation.command}`;
 }
 
-/**
- * Text appended after the picked command, or null when the draft no longer
- * starts with the command at a whitespace boundary (or equals it). Appended
- * arguments stay on the command's last line: a new line of input ends the
- * invocation, so a raw multiline draft keeps first-line semantics.
- */
 export function scriptInvocationArguments(
   invocation: ScriptInvocation,
   draftText: string,
@@ -103,7 +82,6 @@ export type ScriptInvocationCheck =
   | { readonly ok: true; readonly action: ScriptAction }
   | { readonly ok: false; readonly reason: ScriptInvocationStaleReason };
 
-/** Re-check a picked script against a snapshot before it may run. */
 export function checkScriptInvocation(
   invocation: ScriptInvocation,
   snapshot: ScriptActionsSnapshot,
@@ -126,7 +104,6 @@ export function checkScriptInvocation(
   return { ok: true, action };
 }
 
-/** Why a picked script did not run; shown in the terminal mode label's place. */
 export function scriptInvocationStaleMessage(
   reason: ScriptInvocationStaleReason | 'unverified',
 ): string {
@@ -148,7 +125,6 @@ function terminalRepoId(repoId: string): string | undefined {
   return repoId === SINGLE_REPOSITORY_TARGET_ID ? undefined : repoId;
 }
 
-/** The repository a picked script's terminal opens in, as a spawn `selectedRepoId`. */
 export function scriptInvocationRepoId(
   invocation: ScriptInvocation,
 ): string | undefined {
@@ -156,7 +132,6 @@ export function scriptInvocationRepoId(
     case 'repository':
       return terminalRepoId(invocation.target.repoId);
     case 'workspace-root':
-      // An explicit root, so a selected repository is never used instead.
       return WORKSPACE_ROOT_REPO_ID;
     case 'selected-repository':
       return invocation.context.selectedRepoId === null
@@ -166,13 +141,11 @@ export function scriptInvocationRepoId(
 }
 
 export interface ScriptInvocationSubmission {
-  /** The full picked body plus appended arguments. */
   readonly command: string;
   readonly selectedRepoId?: string;
   readonly relativeCwd?: string;
 }
 
-/** What a valid invocation sends, or null when the draft no longer carries it. */
 export function scriptInvocationSubmission(
   invocation: ScriptInvocation,
   draftText: string,
@@ -187,11 +160,6 @@ export function scriptInvocationSubmission(
   };
 }
 
-/**
- * `Runs in <repo>/<package>` when a picked script runs somewhere other than
- * the composer's own directory; null when that needs no clarification.
- * `multiRepo` false means the project has one repository to run in.
- */
 export function scriptInvocationHint(
   invocation: ScriptInvocation,
   multiRepo: boolean,

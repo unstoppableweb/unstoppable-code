@@ -12,11 +12,6 @@ export function dataTransferHasFiles(
   return Array.from(dataTransfer.types ?? []).includes('Files');
 }
 
-/**
- * Paths the backend can open for the dropped files. The host may need to
- * upload them first (a window that shows another computer), so this is
- * asynchronous; files it cannot resolve are left out.
- */
 export async function resolveDroppedFilePaths(
   dataTransfer: TerminalFileDataTransfer | null | undefined,
   getPathsForFiles: (files: ReadonlyArray<File>) => Promise<string[]>,

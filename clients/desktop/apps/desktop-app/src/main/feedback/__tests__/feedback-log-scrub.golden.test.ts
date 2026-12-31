@@ -1,35 +1,17 @@
-/**
- * CAN-7620: credential-shaped text in the logs a feedback bundle copies never
- * reaches the bundle. main.log is checked one logger entry at a time (a header
- * line and its continuation lines), the diagnostics and audit JSONL one record
- * at a time, and the observability snapshot as a whole document. A tripped unit
- * is replaced by a neutral marker; everything else is copied byte for byte.
- * Every value below is a fake built at runtime, and every file is a fixture in
- * a temp root: no real log or app data directory is read.
- *
- * CAN-9083: a person with a long, busy observability history can still attach
- * diagnostics to a report. Through the real snapshot preparation, the
- * day-bucketed logs fill a budget newest day first and older days are listed
- * as too large, so the archive stays inside its limits. A size failure keeps
- * its own name on the way out, even through a stable build's IPC rejection, so
- * the report dialog can say why. The budget leaves out whole days only, and
- * counts exactly the files the archive admits: an unreadable folder leaves the
- * budget on for its readable siblings, a symlinked folder the archive refuses
- * costs nothing, and a rewrite temporary never pushes out a real day.
- * Unbounded collection (direct downloads) is not trimmed. Those files are
- * sparse fixtures. Saved pipeline executions from the Pipelines page fill
- * their own byte and file budgets the same way: whole executions, newest
- * first, with every older one listed as too large.
- */
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import type * as FileSystem from 'node:fs/promises';
 import {
   chmod,
   mkdir,
   mkdtemp,
   open,
+  readFile,
+  rename,
   rm,
   symlink,
   truncate,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -43,33 +25,69 @@ import { findSecretMaterialRule } from '@canopy/protocol/capability-files';
 import { findSharedTextCredentialRule } from '@canopy/protocol/shared-containers';
 import type { MainLogFlushResult } from '../../lib/async-main-log-sink';
 
-const mockPaths = { logs: '' };
+const mockHistorySession = jest.fn<
+  Promise<ReturnType<typeof historyDaemonForGolden>>,
+  []
+>();
+jest.mock('../../canopy-runtime/daemon-chat-session', () => ({
+  ...jest.requireActual<object>('../../canopy-runtime/daemon-chat-session'),
+  openDaemonChatSession: (): ReturnType<typeof mockHistorySession> =>
+    mockHistorySession(),
+}));
+
+const mockPaths = { logs: '', crashDumps: '', exe: '' };
 jest.mock('electron', () => ({
   app: {
     getPath: (name: string): string =>
-      name === 'logs' ? mockPaths.logs : tmpdir(),
+      name === 'logs'
+        ? mockPaths.logs
+        : name === 'crashDumps'
+          ? mockPaths.crashDumps
+          : name === 'exe'
+            ? mockPaths.exe
+            : tmpdir(),
     getVersion: (): string => '0.0.0-test',
     isPackaged: false,
   },
   BrowserWindow: { getAllWindows: (): never[] => [] },
 }));
-// Linux keeps includeAppLogs away from macOS DiagnosticReports under ~/Library.
 jest.mock('@canopy/core-platform', () => ({
   ...jest.requireActual<object>('@canopy/core-platform'),
   hostPlatformOperatingSystem: (): string => 'linux',
 }));
-// A stable build: IPC rejections carry catalog copy unless a contract keeps them.
 jest.mock('../../ipc/app-error-policy', () => ({
   ipcShowsRawErrorDetail: (): boolean => false,
 }));
-// core-daemon is the only reader of the hook run logs (CAN-9909): the bundle
-// asks it for a worktree's runs and never copies the folder.
 const mockReadHookRunHistory = jest.fn<Promise<unknown[]>, [unknown]>(() =>
   Promise.resolve([]),
 );
 jest.mock('../../canopy-runtime/daemon-hooks-route', () => ({
   readHookRunHistoryInDaemon: (request: unknown): Promise<unknown[]> =>
     mockReadHookRunHistory(request),
+}));
+const mockCloudRequests: { path: string; body: unknown }[] = [];
+jest.mock('../../canopy-cloud/client', () => ({
+  ...jest.requireActual<object>('../../canopy-cloud/client'),
+  resolveCanopyCloudCredentialContext: (): Promise<object> =>
+    Promise.resolve({}),
+  requestCanopyCloudJson: (
+    path: string,
+    init: { body?: string },
+  ): Promise<unknown> => {
+    mockCloudRequests.push({
+      path,
+      body: init.body === undefined ? undefined : JSON.parse(init.body),
+    });
+    return Promise.resolve(
+      path.endsWith('/attachment-commit')
+        ? { ok: true }
+        : {
+            reportId: 'report-1',
+            uploadUrl: 'https://uploads.invalid/report-1.zip',
+            filePath: 'reports/report-1.zip',
+          },
+    );
+  },
 }));
 jest.mock('../../lib/main-process-logging', () => ({
   ...jest.requireActual<object>('../../lib/main-process-logging'),
@@ -92,7 +110,21 @@ import {
   FeedbackBundleBuilder,
   MAX_FEEDBACK_MANIFEST_BYTES,
 } from '../feedback-archive';
+import { historyDaemonForGolden } from '../../__tests__/helpers/chat-history-daemon';
+import { includeStandaloneChatHistory } from '../feedback-history';
 import { feedbackLogsForTests } from '../feedback-bundle';
+import { submitFeedback } from '../feedback-submit';
+import { getCrashReports } from '../../crash-reports';
+import { CRASH_REPORT_DECISIONS_FILE } from '../../crash-reports/crash-reports';
+import { TSX_EXEC_ARGV } from '../../ledger/__tests__/fixtures/tsx-worker-threads';
+import { createMemoryLog } from '../../memory-log/memory-log';
+import {
+  chatEventBacklogMemoryReading,
+  chatEventBacklogObserver,
+  chatEventBacklogTestExports,
+  noteChatEventBacklogCapped,
+} from '@canopy/core-runtime/node/heap-guard/chat-event-backlog';
+import type { ResourceMonitorSnapshot } from '@canopy/desktop-shared/types';
 import {
   prepareFeedbackDiagnostics,
   releaseFeedbackDiagnostics,
@@ -113,6 +145,8 @@ import {
   getWorktreeDataDir,
   w5RecordReadPaths,
 } from '../../lib/paths';
+import { generateUniqueAnimalName } from '../../lib/animals';
+import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 
 const MANIFEST: Parameters<FeedbackBundleBuilder['addManifest']>[0] = {
   version: 1,
@@ -149,7 +183,6 @@ const MANIFEST: Parameters<FeedbackBundleBuilder['addManifest']>[0] = {
 const MAIN_LOG_ZIP_PATH = `system-logs/${BRAND.internalName}-ui/main.log`;
 const DAY = '2026-11-23';
 
-/** A fake credential and a run of its text no marker or clean line contains. */
 interface Fake {
   text: string;
   body: string;
@@ -159,7 +192,6 @@ function fake(text: string, body: string): Fake {
   return { text, body };
 }
 
-// Assembled from parts so this file never holds a credential-shaped literal.
 const FAKES: Record<string, Fake> = {
   githubPat: fake(`github${'_pat_'}${'A1b2'.repeat(6)}`, 'A1b2A1b2A1b2'),
   githubToken: fake(`gh${'p_'}${'C3d4'.repeat(9)}`, 'C3d4C3d4C3d4'),
@@ -198,12 +230,10 @@ function looksLikeCredential(text: string): boolean {
   );
 }
 
-/** An entry prefix as electron-log writes it: the level padded to align text. */
 function header(time: string, level: string): string {
   return `[2026-11-23 ${time}] [${`${level}]`.padEnd(6)} `;
 }
 
-/** The parts of electron-log's own formatter that write a main.log prefix. */
 interface ElectronLogFormat {
   format(input: {
     message: { data: unknown[]; date: Date; level: string };
@@ -213,7 +243,6 @@ interface ElectronLogFormat {
   concatFirstStringElements(input: { data: unknown[] }): unknown[];
 }
 
-// main.log's file format (lib/main-process-logging.ts).
 const MAIN_LOG_FORMAT = '[{y}-{m}-{d} {h}:{i}:{s}.{ms}] [{level}] {text}';
 
 function entry(time: string, level: string, text: string): string {
@@ -249,6 +278,9 @@ beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'feedback-log-scrub-'));
   dataDir = join(root, 'data');
   mockPaths.logs = join(root, 'logs');
+  mockPaths.crashDumps = join(root, 'crash-dumps');
+  mockPaths.exe = join(root, 'app', 'Canopy');
+  mockCloudRequests.length = 0;
   process.env.CANOPY_DATA_DIR = dataDir;
   process.env.FEEDBACK_BUNDLE_HOME_DIR_FOR_TEST = join(root, 'home');
   resetResolvedCanopyDataDirForTests();
@@ -304,7 +336,6 @@ async function readZip(path: string): Promise<Map<string, Buffer>> {
   });
 }
 
-/** Collects into a real builder, writes the zip and reads every entry back. */
 async function bundle(
   collect: (builder: FeedbackBundleBuilder) => Promise<void>,
 ): Promise<Map<string, Buffer>> {
@@ -340,6 +371,124 @@ function holdsAnyBody(bytes: Buffer, fakes: readonly Fake[]): boolean {
 function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
+
+describe('legacy history ZIP pages (CAN-9908)', () => {
+  const workspaceId = 'feedback-workspace';
+  const chatId = 'archived';
+  const base = `workspaces/${workspaceId}/chat-history/${chatId}`;
+  const storage = `${base}/chat-storage-v2/${chatId}`;
+  const scope = { workspaceId, worktreeId: 'home' };
+
+  afterEach(() => {
+    mockHistorySession.mockReset();
+  });
+
+  it('collects original bytes through the dispatcher and skips links, staging, sensitive and changed files', async () => {
+    const host = join(root, 'daemon');
+    const daemon = historyDaemonForGolden(host);
+    mockHistorySession.mockResolvedValue(daemon);
+    const original = Buffer.alloc(256 * 1024 + 8, 205);
+    await put(join(host, base, 'meta.json'), '{"title":"Old title"}');
+    await put(join(host, base, 'summary.md'), 'summary');
+    await put(join(host, base, 'conversation.json'), 'legacy');
+    await put(
+      join(host, base, 'chat-storage-manifests', chatId + '.json'),
+      'manifest',
+    );
+    await put(join(host, storage, 'rows.bin'), original);
+    await put(join(host, storage, 'nested', 'empty'), '');
+    await put(join(host, storage, 'visual-staging', 'private'), 'staged');
+    await put(join(host, storage, 'torn.json'), '{"antigravityVerification":');
+    await put(join(host, storage, 'other.sqlite'), 'excluded');
+    await symlink(host, join(host, storage, 'linked'), 'junction');
+    const files = await bundle(async (builder) => {
+      await includeStandaloneChatHistory(builder, workspaceId);
+      expect(builder.includedFileSizes().get(storage + '/rows.bin')).toBe(
+        original.length,
+      );
+      await put(
+        join(host, base, 'conversation.json'),
+        'changed after admission',
+      );
+    });
+    expect(files.get(storage + '/rows.bin')?.equals(original)).toBe(true);
+    expect(files.get(storage + '/nested/empty')).toEqual(Buffer.alloc(0));
+    expect(files.get(base + '/summary.md')?.toString()).toBe('summary');
+    expect(files.get(base + '/meta.json')?.toString()).toBe(
+      '{"title":"Old title"}',
+    );
+    expect(
+      files
+        .get(base + '/chat-storage-manifests/' + chatId + '.json')
+        ?.toString(),
+    ).toBe('manifest');
+    expect(files.get(base + '/conversation.json')).toEqual(Buffer.alloc(0));
+    expect(files.get(storage + '/torn.json')).toEqual(Buffer.alloc(0));
+    expect(files.has(storage + '/visual-staging/private')).toBe(false);
+    expect(files.has(storage + '/other.sqlite')).toBe(false);
+    expect(files.has(storage + '/linked')).toBe(false);
+    const report: unknown = JSON.parse(
+      files.get('feedback.json')?.toString() ?? '{}',
+    );
+    expect(report).toMatchObject({
+      skippedFiles: expect.arrayContaining([
+        { path: base + '/conversation.json', reason: 'changed' },
+        { path: storage + '/torn.json', reason: 'policy-excluded' },
+        { path: storage + '/linked', reason: 'symlink' },
+      ]) as unknown,
+    });
+  });
+
+  it('refuses untrusted callers, traversal and unrelated members and pages large directories', async () => {
+    const host = join(root, 'daemon');
+    const daemon = historyDaemonForGolden(host);
+    const name = 'core.chat.history.zip.page';
+    const params = { scope, chatId, source: 'storage', members: [] };
+    await expect(daemon.untrustedQuery(name, params)).rejects.toMatchObject({
+      payload: { kind: 'permission_denied' },
+    });
+    await expect(
+      daemon.query(name, { ...params, members: ['..'] }),
+    ).rejects.toThrow();
+    await expect(
+      daemon.query(name, {
+        ...params,
+        source: 'summary',
+        members: ['private'],
+      }),
+    ).resolves.toMatchObject({ kind: 'skip' });
+    const names = Array.from(
+      { length: 65 },
+      (_, i) => 'file-' + String(i).padStart(2, '0'),
+    );
+    for (const file of names) await put(join(host, storage, file), '');
+    await expect(daemon.query(name, params)).resolves.toEqual({
+      kind: 'directory',
+      entries: names.slice(0, 64),
+      next: names[63],
+    });
+    await expect(
+      daemon.query(name, {
+        ...params,
+        cursor: { kind: 'entries', after: names[63] },
+      }),
+    ).resolves.toEqual({ kind: 'directory', entries: names.slice(64) });
+  });
+
+  it('records an outage without trying the desktop file', async () => {
+    await put(join(dataDir, base, 'conversation.json'), 'desktop');
+    mockHistorySession.mockRejectedValue(new Error('offline'));
+    const builder = new FeedbackBundleBuilder();
+    await includeStandaloneChatHistory(builder, workspaceId);
+    expect(builder.includedFiles()).toEqual([]);
+    expect(builder.skippedFiles()).toEqual([
+      {
+        path: 'workspaces/' + workspaceId + '/chat-history',
+        reason: 'inaccessible',
+      },
+    ]);
+  });
+});
 
 describe('the seeded fakes (precondition)', () => {
   it('every fake trips the shared credential check and no clean entry does', () => {
@@ -468,7 +617,6 @@ describe('main.log in a feedback bundle (CAN-7620)', () => {
   it('catches a token that straddles a read chunk boundary', async () => {
     const secret = `${header('00:34:00.000', 'warn')}[sync] ${FAKES.awsKey.text}\n`;
     const tokenOffset = secret.indexOf(FAKES.awsKey.text);
-    // The token starts 6 bytes before the 64 KiB read boundary.
     const fillerLength = 65_536 - 6 - tokenOffset;
     const fillerPrefix = header('00:33:59.000', 'info');
     const filler = `${fillerPrefix}${'x'.repeat(fillerLength - fillerPrefix.length - 1)}\n`;
@@ -534,6 +682,690 @@ describe('main.log in a feedback bundle (CAN-7620)', () => {
 function jsonl(...records: unknown[]): string {
   return records.map((record) => `${JSON.stringify(record)}\n`).join('');
 }
+
+describe('the memory log in a feedback bundle (CAN-11017)', () => {
+  const chatKey =
+    'project-acme-payroll::worktree-q3-layoffs::chat-salary-review';
+  const processLabel = 'claude: review acme payroll';
+  const processes = (): ResourceMonitorSnapshot => {
+    const item: ResourceMonitorSnapshot['groups'][number]['items'][number] = {
+      id: 'process-1',
+      kind: 'chat-provider',
+      groupId: 'claude',
+      label: processLabel,
+      pid: 4242,
+      cpuPercent: 12,
+      memoryRssBytes: 300 * 1024 * 1024,
+      processCount: 2,
+      status: 'running',
+      metadata: { type: 'generic' },
+    };
+    return {
+      version: 1,
+      sampledAt: '2026-12-23T12:00:00.000Z',
+      appPid: 1,
+      cpuPercent: 30,
+      memoryRssBytes: 2 * 1024 * 1024 * 1024,
+      processCount: 9,
+      pressure: {
+        level: 'ok',
+        reasons: [`${processLabel} is large`],
+        warningMemoryBytes: 0,
+        criticalMemoryBytes: 0,
+      },
+      groups: [
+        {
+          id: 'claude',
+          label: processLabel,
+          cpuPercent: 12,
+          memoryRssBytes: 300 * 1024 * 1024,
+          processCount: 2,
+          items: [item],
+        },
+      ],
+      guards: {
+        chatTurns: {
+          activeTurns: 1,
+          pendingMessages: 0,
+          maxConcurrentTurns: null,
+          blocked: false,
+        },
+        pipelines: {
+          activeExecutions: 0,
+          maxConcurrentExecutions: null,
+          blocked: false,
+        },
+        codexPools: { activeConnections: 0, liveProcesses: 0, activeTurns: 0 },
+      },
+    };
+  };
+
+  afterEach(() => {
+    chatEventBacklogTestExports.reset();
+  });
+
+  it('copies each heap sample and chat cap record, which hold numbers, kinds and one-way chat references only', async () => {
+    const log = createMemoryLog({
+      directory: mockPaths.logs,
+      resourceSnapshot: processes,
+      heapGuard: () => ({ level: 'warn', shedEvents: 1 }),
+      components: { chatEventBacklog: chatEventBacklogMemoryReading },
+      warn: () => undefined,
+    });
+    await log.sample();
+    chatEventBacklogTestExports.setLimits({
+      perChatBytes: 1024,
+      totalBytes: 64 * 1024,
+    });
+    const observer = chatEventBacklogObserver(chatKey, 'claude');
+    observer.onCharge(4096, 3);
+    noteChatEventBacklogCapped(chatKey, 'chat', 'claude');
+    observer.onCharge(-4096, -3);
+    await log.sample();
+    log.stop();
+
+    const written = await readFile(join(mockPaths.logs, 'memory.log'));
+    const files = await bundle(feedbackLogsForTests.includeAppLogs);
+    const bundled = files.get(
+      `system-logs/${BRAND.internalName}-ui/memory.log`,
+    );
+    expect(bundled).toEqual(written);
+
+    const records = (bundled ?? Buffer.alloc(0))
+      .toString('utf8')
+      .trimEnd()
+      .split('\n')
+      .map((line): unknown => JSON.parse(line));
+    expect(
+      records.map((record) => (isRecordValue(record) ? record.kind : null)),
+    ).toEqual([
+      'sample',
+      'chat_backlog_capped',
+      'chat_backlog_drained',
+      'sample',
+    ]);
+    const [first, capped] = records;
+    const main = isRecordValue(first) ? first.main : undefined;
+    const spaces = isRecordValue(main) ? main.spaces : undefined;
+    expect(isRecordValue(first) && first.v).toBe(1);
+    expect(isRecordValue(main) && typeof main.heapUsedMiB).toBe('number');
+    expect(isRecordValue(main) && typeof main.heapLimitMiB).toBe('number');
+    expect(isRecordValue(spaces) && typeof spaces.old_space).toBe('number');
+    expect(isRecordValue(main) && main.guard).toEqual({
+      level: 'warn',
+      shedEvents: 1,
+    });
+    const components = isRecordValue(first) ? first.components : undefined;
+    expect(isRecordValue(components) && Object.keys(components)).toEqual([
+      'chatEventBacklog',
+    ]);
+    expect(
+      isRecordValue(components) && components.chatEventBacklog,
+    ).toMatchObject({ MiB: 0, items: 0 });
+    expect(isRecordValue(first) && first.processes).toMatchObject({
+      rssMiB: 2048,
+      groups: { claude: { rssMiB: 300, processes: 2 } },
+      kinds: { 'chat-provider': { rssMiB: 300, processes: 2 } },
+    });
+    expect(isRecordValue(capped) && capped.chat).toMatch(/^[0-9a-f]{12}$/);
+    expect(capped).toMatchObject({ provider: 'claude', scope: 'chat' });
+    const text = (bundled ?? Buffer.alloc(0)).toString('utf8');
+    for (const name of ['acme', 'payroll', 'layoffs', 'salary', '4242'])
+      expect(text).not.toContain(name);
+  });
+});
+
+function crashpadString(text: string): Buffer {
+  const bytes = Buffer.from(text, 'utf8');
+  const out = Buffer.alloc(4 + bytes.length + 1);
+  out.writeUInt32LE(bytes.length, 0);
+  bytes.copy(out, 4);
+  return out;
+}
+
+function minidump(executablePath: string, processType: string): Buffer {
+  const directory = 32;
+  const moduleList = directory + 24;
+  const crashpadInfo = moduleList + 4 + 108;
+  const annotations = crashpadInfo + 52;
+  const key = annotations + 12;
+  const keyBytes = crashpadString('ptype');
+  const value = key + keyBytes.length;
+  const valueBytes = crashpadString(processType);
+  const name = value + valueBytes.length;
+  const nameText = Buffer.from(executablePath, 'utf16le');
+  const body = Buffer.from(`dump memory ${processType} ${executablePath}`);
+  const out = Buffer.alloc(name + 4 + nameText.length + body.length);
+  out.writeUInt32LE(0x504d444d, 0);
+  out.writeUInt32LE(0xa793, 4);
+  out.writeUInt32LE(2, 8);
+  out.writeUInt32LE(directory, 12);
+  out.writeUInt32LE(4, directory);
+  out.writeUInt32LE(4 + 108, directory + 4);
+  out.writeUInt32LE(moduleList, directory + 8);
+  out.writeUInt32LE(0x43500001, directory + 12);
+  out.writeUInt32LE(52, directory + 16);
+  out.writeUInt32LE(crashpadInfo, directory + 20);
+  out.writeUInt32LE(1, moduleList);
+  out.writeUInt32LE(name, moduleList + 4 + 20);
+  out.writeUInt32LE(1, crashpadInfo);
+  out.writeUInt32LE(12, crashpadInfo + 36);
+  out.writeUInt32LE(annotations, crashpadInfo + 40);
+  out.writeUInt32LE(1, annotations);
+  out.writeUInt32LE(key, annotations + 4);
+  out.writeUInt32LE(value, annotations + 8);
+  keyBytes.copy(out, key);
+  valueBytes.copy(out, value);
+  out.writeUInt32LE(nameText.length, name);
+  nameText.copy(out, name + 4);
+  body.copy(out, name + 4 + nameText.length);
+  return out;
+}
+
+const CRASH_DUMPS_ZIP_PREFIX = 'system-logs/crash-dumps/';
+const MEMORY_LOG_ZIP_PATH = `system-logs/${BRAND.internalName}-ui/memory.log`;
+
+describe('crash dumps leave the machine only with consent (CAN-11017)', () => {
+  const uploads: Buffer[] = [];
+  let fetchSpy: jest.SpyInstance | undefined;
+  let crashSequence = 0;
+
+  async function crash(
+    processType = 'browser',
+  ): Promise<{ id: string; name: string; bytes: Buffer }> {
+    crashSequence += 1;
+    const id = `${String(crashSequence).padStart(8, '0')}-0000-4000-8000-000000000000.dmp`;
+    const name = `pending/${id}`;
+    const bytes = minidump(mockPaths.exe, processType);
+    const path = join(mockPaths.crashDumps, name);
+    await put(path, bytes);
+    const at = new Date(Date.UTC(2026, 11, 20, 12, crashSequence));
+    await utimes(path, at, at);
+    return { id, name, bytes };
+  }
+
+  function crashDumpEntries(paths: Iterable<string>): string[] {
+    return [...paths]
+      .filter(
+        (path) =>
+          path.startsWith(CRASH_DUMPS_ZIP_PREFIX) && path.endsWith('.dmp'),
+      )
+      .sort();
+  }
+
+  beforeEach(async () => {
+    uploads.length = 0;
+    await mkdir(dirname(mockPaths.exe), { recursive: true });
+    await writeFile(mockPaths.exe, '');
+    fetchSpy = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation((_url, init) => {
+        const body = init?.body;
+        if (body instanceof Uint8Array) uploads.push(Buffer.from(body));
+        return Promise.resolve(new Response(null, { status: 200 }));
+      });
+  });
+
+  afterEach(() => {
+    fetchSpy?.mockRestore();
+    Object.assign(globalThis, { __CANOPY_LOCAL_ONLY__: false });
+  });
+
+  it('keeps crash dumps out of diagnostics unless the person adds the crash report, and refuses a report that changes the choice', async () => {
+    const main = await crash();
+    const plain = await prepareFeedbackDiagnostics('crash-owner', {
+      context: { activePage: 'overview' },
+    });
+    const withCrash = await prepareFeedbackDiagnostics('crash-owner', {
+      context: { activePage: 'overview' },
+      includeCrashReport: true,
+    });
+    try {
+      expect(
+        crashDumpEntries(plain.entries.map((entry) => entry.path)),
+      ).toEqual([]);
+      expect(
+        crashDumpEntries(withCrash.entries.map((entry) => entry.path)),
+      ).toEqual([`${CRASH_DUMPS_ZIP_PREFIX}${main.name}`]);
+      await expect(
+        submitFeedback(
+          {
+            type: 'bug',
+            description: 'It crashed',
+            context: { activePage: 'overview' },
+            includeDiagnostics: true,
+            diagnosticsSnapshotId: plain.id,
+            includeCrashReport: true,
+            submissionId: '6f1d7c1e-2b3a-4c5d-8e9f-0a1b2c3d4e5f',
+          },
+          { owner: 'crash-owner', exact: true },
+        ),
+      ).rejects.toThrow('Report context changed');
+      expect(mockCloudRequests).toEqual([]);
+      expect(uploads).toEqual([]);
+    } finally {
+      await releaseFeedbackDiagnostics('crash-owner', plain.id);
+      await releaseFeedbackDiagnostics('crash-owner', withCrash.id);
+    }
+  });
+
+  it('asks once about each later main-process crash; Don’t send sends nothing, Send report uploads only that dump and the memory log, and a retry reuses the report', async () => {
+    const reports = getCrashReports();
+    await crash();
+    await reports.prime();
+    expect(await reports.pending()).toEqual({ crashes: [] });
+
+    const declined = await crash();
+    await crash('renderer');
+    expect((await reports.pending()).crashes.map((item) => item.id)).toEqual([
+      declined.id,
+    ]);
+    expect(await reports.decide([declined.id], 'decline')).toEqual({
+      ok: true,
+      referenceId: null,
+      sent: 0,
+      tooLarge: 0,
+      remaining: 0,
+    });
+    expect(mockCloudRequests).toEqual([]);
+    expect(uploads).toEqual([]);
+    expect(await reports.pending()).toEqual({ crashes: [] });
+
+    await put(
+      join(mockPaths.logs, 'memory.log'),
+      `${JSON.stringify({ v: 1, kind: 'sample', at: '2026-12-20T12:00:00.000Z', main: { heapUsedMiB: 3900 } })}\n`,
+    );
+    await put(join(mockPaths.logs, 'main.log'), CLEAN_ENTRIES.join(''));
+    const failed = await crash();
+    fetchSpy?.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    expect(await reports.decide([failed.id], 'send')).toMatchObject({
+      ok: false,
+      reason: 'not-attached',
+    });
+    expect((await reports.pending()).crashes.map((item) => item.id)).toEqual([
+      failed.id,
+    ]);
+    const failedReport = mockCloudRequests.find(
+      (request) => request.path === '/api/v1/feedback/reports',
+    )?.body;
+    const failedSubmissionId = isRecordValue(failedReport)
+      ? failedReport.submissionId
+      : undefined;
+    expect(failedSubmissionId).toEqual(expect.any(String));
+
+    mockCloudRequests.length = 0;
+    expect(await reports.decide([failed.id], 'send')).toEqual({
+      ok: true,
+      referenceId: null,
+      sent: 1,
+      tooLarge: 0,
+      remaining: 0,
+    });
+    expect(mockCloudRequests.map((request) => request.path)).toEqual([
+      '/api/v1/feedback/reports',
+      '/api/v1/feedback/reports/attachment-commit',
+    ]);
+    expect(mockCloudRequests[0]?.body).toMatchObject({
+      type: 'bug',
+      title: 'Crash report',
+      submissionId: failedSubmissionId,
+      attachDiagnostics: true,
+    });
+    const uploaded = uploads.at(-1);
+    if (!uploaded) throw new Error('Nothing was uploaded');
+    const zipPath = join(root, 'uploaded.zip');
+    await writeFile(zipPath, uploaded);
+    const files = await readZip(zipPath);
+    expect(crashDumpEntries(files.keys())).toEqual([
+      `${CRASH_DUMPS_ZIP_PREFIX}${failed.name}`,
+    ]);
+    expect(files.get(`${CRASH_DUMPS_ZIP_PREFIX}${failed.name}`)).toEqual(
+      failed.bytes,
+    );
+    expect(files.get(MEMORY_LOG_ZIP_PATH)).toEqual(
+      await readFile(join(mockPaths.logs, 'memory.log')),
+    );
+    expect(files.has(MAIN_LOG_ZIP_PATH)).toBe(false);
+    expect(await reports.pending()).toEqual({ crashes: [] });
+    expect(await reports.decide([failed.id], 'send')).toMatchObject({
+      ok: false,
+      reason: 'not-found',
+    });
+  });
+
+  it('never marks a crash dump sent when it was too large to go out, says so, and does not ask about it again', async () => {
+    const reports = getCrashReports();
+    await crash();
+    await reports.prime();
+    async function oversized(): Promise<{ id: string; name: string }> {
+      const dump = await crash();
+      const path = join(mockPaths.crashDumps, dump.name);
+      await writeFile(
+        path,
+        Buffer.concat([dump.bytes, Buffer.alloc(17 * 1024 * 1024)]),
+      );
+      const at = new Date(Date.UTC(2026, 11, 20, 12, crashSequence));
+      await utimes(path, at, at);
+      return dump;
+    }
+    async function decisions(): Promise<unknown> {
+      return JSON.parse(
+        await readFile(
+          join(mockPaths.crashDumps, CRASH_REPORT_DECISIONS_FILE),
+          'utf8',
+        ),
+      );
+    }
+    const large = await oversized();
+    const small = await crash();
+    expect(
+      (await reports.pending()).crashes.map((item) => item.id).sort(),
+    ).toEqual([large.id, small.id].sort());
+
+    fetchSpy?.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    expect(await reports.decide([large.id, small.id], 'send')).toMatchObject({
+      ok: false,
+      reason: 'not-attached',
+    });
+    expect(
+      (await reports.pending()).crashes.map((item) => item.id).sort(),
+    ).toEqual([large.id, small.id].sort());
+
+    expect(await reports.decide([large.id, small.id], 'send')).toEqual({
+      ok: true,
+      referenceId: null,
+      sent: 1,
+      tooLarge: 1,
+      remaining: 0,
+    });
+    const uploaded = uploads.at(-1);
+    if (!uploaded) throw new Error('Nothing was uploaded');
+    const zipPath = join(root, 'uploaded.zip');
+    await writeFile(zipPath, uploaded);
+    expect(crashDumpEntries((await readZip(zipPath)).keys())).toEqual([
+      `${CRASH_DUMPS_ZIP_PREFIX}${small.name}`,
+    ]);
+    expect(await reports.pending()).toEqual({ crashes: [] });
+    expect(await decisions()).toMatchObject({
+      decided: { [small.id]: 'sent', [large.id]: 'too-large' },
+    });
+
+    const alone = await oversized();
+    const uploadsBefore = uploads.length;
+    mockCloudRequests.length = 0;
+    expect(await reports.decide([alone.id], 'send')).toMatchObject({
+      ok: false,
+      reason: 'too-large',
+    });
+    expect(uploads.length).toBe(uploadsBefore);
+    expect(mockCloudRequests).toEqual([]);
+    expect(await reports.pending()).toEqual({ crashes: [] });
+    expect(await decisions()).toMatchObject({
+      decided: { [alone.id]: 'too-large' },
+    });
+  });
+
+  it('records a crash sent with a feedback report while a prompt upload is still in flight', async () => {
+    const reports = getCrashReports();
+    await reports.prime();
+    const prompted = await crash();
+    const withFeedback = await crash();
+    let markStarted: () => void = () => undefined;
+    let release: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fetchSpy?.mockImplementationOnce(
+      async (_url: unknown, init?: RequestInit) => {
+        const body = init?.body;
+        if (body instanceof Uint8Array) uploads.push(Buffer.from(body));
+        markStarted();
+        await gate;
+        return new Response(null, { status: 200 });
+      },
+    );
+    const decided = reports.decide([prompted.id], 'send');
+    await started;
+    const recorded = reports.recordSent([withFeedback.name]);
+    release();
+    expect(await decided).toMatchObject({ ok: true, sent: 1 });
+    await recorded;
+    expect(await reports.pending()).toEqual({ crashes: [] });
+  });
+
+  (process.platform === 'win32' || process.getuid?.() === 0 ? it.skip : it)(
+    'does not ask about a crash again when its upload went out but saving the decision failed',
+    async () => {
+      const reports = getCrashReports();
+      await reports.prime();
+      const main = await crash();
+      let probeWrite: 'refused' | 'written' | 'not-tried' = 'not-tried';
+      fetchSpy?.mockImplementationOnce(
+        async (_url: unknown, init?: RequestInit) => {
+          const body = init?.body;
+          if (body instanceof Uint8Array) uploads.push(Buffer.from(body));
+          await chmod(mockPaths.crashDumps, 0o500);
+          probeWrite = await writeFile(
+            join(mockPaths.crashDumps, 'write-probe'),
+            '',
+          ).then(
+            () => 'written',
+            () => 'refused',
+          );
+          return new Response(null, { status: 200 });
+        },
+      );
+      let result: unknown;
+      try {
+        result = await reports.decide([main.id], 'send');
+      } finally {
+        await chmod(mockPaths.crashDumps, 0o700);
+        await rm(join(mockPaths.crashDumps, 'write-probe'), { force: true });
+      }
+      expect(probeWrite).toBe('refused');
+      const uploadsBefore = uploads.length;
+      expect(await reports.pending()).toEqual({ crashes: [] });
+      expect(result).toMatchObject({ ok: true, sent: 1 });
+      expect(await reports.decide([main.id], 'send')).toMatchObject({
+        ok: false,
+        reason: 'not-found',
+      });
+      expect(uploads.length).toBe(uploadsBefore);
+    },
+  );
+
+  it('records a crash sent with a feedback report and does not ask about it again', async () => {
+    const reports = getCrashReports();
+    await reports.prime();
+    const main = await crash();
+    expect((await reports.pending()).crashes.map((item) => item.id)).toEqual([
+      main.id,
+    ]);
+    const prepared = await prepareFeedbackDiagnostics('crash-owner', {
+      context: { activePage: 'overview' },
+      includeCrashReport: true,
+    });
+    try {
+      expect(
+        await submitFeedback(
+          {
+            type: 'bug',
+            description: 'It crashed',
+            context: { activePage: 'overview' },
+            includeDiagnostics: true,
+            diagnosticsSnapshotId: prepared.id,
+            includeCrashReport: true,
+            submissionId: '7a2e8d2f-3c4b-4d6e-9f0a-1b2c3d4e5f60',
+          },
+          { owner: 'crash-owner', exact: true },
+          (names) => reports.recordSent(names),
+        ),
+      ).toMatchObject({ submitted: true, diagnosticsStatus: 'attached' });
+    } finally {
+      await releaseFeedbackDiagnostics('crash-owner', prepared.id);
+    }
+    const uploaded = uploads.at(-1);
+    if (!uploaded) throw new Error('Nothing was uploaded');
+    const zipPath = join(root, 'uploaded.zip');
+    await writeFile(zipPath, uploaded);
+    expect(crashDumpEntries((await readZip(zipPath)).keys())).toEqual([
+      `${CRASH_DUMPS_ZIP_PREFIX}${main.name}`,
+    ]);
+    expect(await reports.pending()).toEqual({ crashes: [] });
+    const uploadsBefore = uploads.length;
+    expect(await reports.decide([main.id], 'send')).toMatchObject({
+      ok: false,
+      reason: 'not-found',
+    });
+    expect(uploads.length).toBe(uploadsBefore);
+  });
+
+  it('treats a damaged decisions file like a first run and never asks about the crashes already on disk', async () => {
+    const reports = getCrashReports();
+    const before = await crash();
+    await put(
+      join(mockPaths.crashDumps, CRASH_REPORT_DECISIONS_FILE),
+      '{"v":1,"decided":',
+    );
+    expect(await reports.pending()).toEqual({ crashes: [] });
+    await reports.prime();
+    expect(await reports.pending()).toEqual({ crashes: [] });
+    const later = await crash();
+    expect((await reports.pending()).crashes.map((item) => item.id)).toEqual([
+      later.id,
+    ]);
+    expect(await reports.decide([before.id], 'send')).toMatchObject({
+      ok: false,
+      reason: 'not-found',
+    });
+    expect(uploads).toEqual([]);
+  });
+
+  it('never asks about or sends a crash report in a local-only build', async () => {
+    Object.assign(globalThis, { __CANOPY_LOCAL_ONLY__: true });
+    const reports = getCrashReports();
+    await crash();
+    await reports.prime();
+    const later = await crash();
+    expect(await reports.pending()).toEqual({ crashes: [] });
+    expect(await reports.decide([later.id], 'send')).toMatchObject({
+      ok: false,
+      reason: 'local-only-build',
+    });
+    await expect(
+      readFile(join(mockPaths.crashDumps, CRASH_REPORT_DECISIONS_FILE)),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(mockCloudRequests).toEqual([]);
+    expect(uploads).toEqual([]);
+  });
+});
+
+describe('the memory log after a main-process heap crash (CAN-11017)', () => {
+  const CHILD = join(__dirname, 'fixtures', 'heap-crash-child.ts');
+  const LEAKED = 'acme-payroll-row';
+  const HEAP_CRASH_TIMEOUT_MS = 30_000;
+
+  it(
+    'samples allocations only once the heap guard warns, names the function that filled the heap, and holds none of what it allocated',
+    async () => {
+      const run = await new Promise<{
+        code: number | null;
+        signal: NodeJS.Signals | null;
+        stderr: string;
+      }>((resolveRun, reject) => {
+        const child = spawn(
+          process.execPath,
+          [
+            '--max-old-space-size=256',
+            '--max-semi-space-size=1',
+            ...TSX_EXEC_ARGV,
+            CHILD,
+            mockPaths.logs,
+            LEAKED,
+          ],
+          { stdio: ['ignore', 'ignore', 'pipe'] },
+        );
+        let stderr = '';
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', (chunk: string): void => {
+          if (stderr.length < 4096) stderr += chunk;
+        });
+        child.once('error', reject);
+        child.once('close', (code, signal) =>
+          resolveRun({ code, signal, stderr }),
+        );
+      });
+      expect(run.code).not.toBe(0);
+      expect(run.stderr).toContain('JavaScript heap out of memory');
+
+      const text = await readFile(join(mockPaths.logs, 'memory.log'), 'utf8');
+      expect(text).not.toContain(LEAKED);
+      const records = text
+        .trimEnd()
+        .split('\n')
+        .map((line): unknown => JSON.parse(line));
+      const firstPressure = records.findIndex(
+        (record) =>
+          isRecordValue(record) &&
+          record.kind === 'sample' &&
+          isRecordValue(record.main) &&
+          isRecordValue(record.main.guard) &&
+          record.main.guard.level !== 'normal',
+      );
+      expect(firstPressure).toBeGreaterThan(0);
+      expect(
+        records
+          .slice(0, firstPressure)
+          .filter(
+            (record) => isRecordValue(record) && record.kind === 'allocations',
+          ),
+      ).toEqual([]);
+      const last = records.at(-1);
+      expect(
+        isRecordValue(last) &&
+          (isRecordValue(last.main) || last.kind === 'heap_shed'),
+      ).toBe(true);
+      const allocations = records.filter(
+        (record): record is Record<string, unknown> =>
+          isRecordValue(record) &&
+          record.kind === 'allocations' &&
+          record.trigger === 'high-heap',
+      );
+      const nearest = allocations.at(-1);
+      expect(nearest).toBeDefined();
+      const sites: unknown[] = Array.isArray(nearest?.sites)
+        ? nearest.sites
+        : [];
+      const top = sites[0];
+      expect(isRecordValue(top) && Array.isArray(top.stack)).toBe(true);
+      const stack: unknown[] =
+        isRecordValue(top) && Array.isArray(top.stack) ? top.stack : [];
+      expect(
+        stack.some(
+          (frame) =>
+            typeof frame === 'string' &&
+            frame.startsWith('retainCustomerLedgerRows (heap-crash-child.ts:'),
+        ),
+      ).toBe(true);
+      const largest: unknown[] = Array.isArray(nearest?.largest)
+        ? nearest.largest
+        : [];
+      expect(
+        largest.every(
+          (item: unknown) =>
+            isRecordValue(item) &&
+            typeof item.KiB === 'number' &&
+            Array.isArray(item.stack),
+        ),
+      ).toBe(true);
+      expect(largest.length).toBeGreaterThan(0);
+    },
+    HEAP_CRASH_TIMEOUT_MS,
+  );
+});
 
 describe('observability JSONL in a feedback bundle (CAN-7620)', () => {
   const cleanSession = {
@@ -772,24 +1604,17 @@ describe('pipeline execution errors in a feedback bundle (CAN-7620)', () => {
   });
 });
 
-// CAN-7623: the process output a bundle copies (script runs, hook runs and
-// pipeline executions) and the legacy discovery rows in worktrees.json are
-// checked as they are written into the zip. Text logs are checked one line at
-// a time, a private key block from its header to its end line, JSON files
-// field by field, JSONL one record at a time, and a binary file as a whole.
 const WORKSPACE = 'ws-feedback';
 const WORKTREE = 'wt-feedback';
 const SELECTION = [{ workspaceId: WORKSPACE, worktreeIds: [WORKTREE] }];
 const FILE_WITHHELD =
   'This file was withheld from the feedback bundle because it looks like it holds a credential.\n';
-// A process output file with any hit is replaced whole by one stub naming it.
 const fileWithheld = (name: string): string =>
   `[${name} withheld: may hold a credential]\n`;
 const jsonFileWithheld = (name: string): string =>
   `${JSON.stringify({ file: name, withheld: 'may hold a credential' })}\n`;
 const KEY_BODY = ['MIIEvQ' + 'r5S6'.repeat(10), 't7U8'.repeat(12)];
 const PRIVATE = 'PRIVATE';
-// Every key format the shared private_key rule names, with its end line.
 const KEY_BLOCKS: readonly (readonly [string, readonly string[]])[] = [
   [
     'PEM',
@@ -862,6 +1687,7 @@ function bundledFile(path: string, files: Map<string, Buffer>): string {
 
 function bundledManifest(files: Map<string, Buffer>): {
   withheldContent?: unknown;
+  skippedFiles?: unknown;
 } {
   const file = files.get('feedback.json');
   if (file === undefined) throw new Error('feedback.json is not in the bundle');
@@ -947,8 +1773,6 @@ describe('script run output in a feedback bundle (CAN-7623)', () => {
     },
   );
 
-  // The accepted over-redaction cost of failing closed: a key header named in
-  // prose withholds the log.
   it('withholds a log that names a key header in prose', async () => {
     await put(
       scriptRunPath('dev-1.log'),
@@ -1098,8 +1922,6 @@ describe('hook run output in a feedback bundle (CAN-7623, CAN-9909)', () => {
         }),
       ]),
     );
-    // Logs an older build wrote in process are left out: the bundle never
-    // copies the folder (q-4 accepted debt).
     const legacy = join(
       getWorktreeDataDir(WORKSPACE, WORKTREE),
       'hook-invocations',
@@ -1134,7 +1956,6 @@ describe('hook run output in a feedback bundle (CAN-7623, CAN-9909)', () => {
         }),
       ],
     });
-    // Nothing under the worktree's data folder is copied for hook runs.
     expect(
       [...files.keys()].filter((path) => path.includes('hook-invocations')),
     ).toEqual([]);
@@ -1255,6 +2076,36 @@ describe('pipeline execution output in a feedback bundle (CAN-7623)', () => {
     );
   });
 
+  it("leaves the background service's own record of a run out (CAN-10760)", async () => {
+    const definition = 'sample definition text';
+    const record = JSON.stringify({ version: 1, launch: { run: definition } });
+    const left = [
+      'host/no-app-run.json',
+      'host/no-app-run.json.3f2b9c1e-0d4a-4c1e-9a7b-2b8f0e6d1a42.tmp',
+    ].map(executionPath);
+    for (const path of left) await put(path, record);
+    await put(executionPath('host/daemon-run.json'), '{"version":1}\n');
+    let skipped: unknown;
+    const files = await bundle(async (builder) => {
+      await feedbackLogsForTests.includePipelineDiagnostics(builder);
+      skipped = builder.skippedFiles();
+    });
+    expect(skipped).toEqual(
+      expect.arrayContaining(
+        left.map((path) => ({
+          path: zipPathOf(path),
+          reason: 'policy-excluded',
+        })),
+      ),
+    );
+    expect(Buffer.concat([...files.values()]).toString('utf8')).not.toContain(
+      definition,
+    );
+    expect(files.has(zipPathOf(executionPath('host/daemon-run.json')))).toBe(
+      true,
+    );
+  });
+
   it('copies a clean execution byte for byte, binary files included', async () => {
     const log = Buffer.from('step 1\r\n\u001b[33mwarn\u001b[0m\r\n');
     const blob = Buffer.from([0, 1, 2, 3, 0xff, 0]);
@@ -1341,6 +2192,358 @@ describe('legacy worktrees.json discovery in a feedback bundle (CAN-7623)', () =
   });
 });
 
+describe('the worktree list in a report on one worktree', () => {
+  const at = '2026-07-01T09:00:00.000Z';
+  const earlier = '2026-06-01T09:00:00.000Z';
+  const state = {
+    createdAt: at,
+    lastTouchedAt: '2026-07-02T09:00:00.000Z',
+    status: 'active',
+    setupPhase: 'git-ready',
+    hidden: true,
+  };
+  const [firstUuid, secondUuid] = [
+    '0193a1b2-1111-4000-8000-000000000001',
+    '0193a1b2-1111-4000-8000-000000000002',
+  ];
+  const firstName = generateUniqueAnimalName(new Set());
+  const secondName = generateUniqueAnimalName(new Set([firstName]));
+  const shownName = generateUniqueAnimalName(new Set([firstName, secondName]));
+  const wordsOf = (name: string): Record<string, unknown> => ({
+    branchName: `${name}-branch`,
+    trackedBaseBranch: `${name}-base`,
+    label: `${name}-label`,
+    ...state,
+    chatBadges: {
+      version: 2,
+      chatName: `${name}-chat`,
+      unreadChats: [
+        {
+          chatId: 'unread',
+          providerType: 'codex',
+          markedUnread: true,
+          title: `${name}-title`,
+          preview: `${name}-preview`,
+        },
+      ],
+      approvalChats: [{ chatId: 'waiting', title: `${name}-waiting` }],
+      needsHydration: true,
+      updatedAt: at,
+    },
+    lastKnownPrStatus: {
+      repos: [
+        {
+          repoId: 'repo',
+          repoName: 'repo',
+          status: { prNumber: 1, title: `${name}-pr`, body: `${name}-body` },
+        },
+      ],
+      lastCheckedAt: at,
+    },
+    discovery: {
+      mcpServers: [{ name: `${name}-server`, error: `${name}-error` }],
+    },
+  });
+  const badgesWithoutWords = {
+    version: 2,
+    unreadChats: [
+      { chatId: 'unread', providerType: 'codex', markedUnread: true },
+    ],
+    approvalChats: [{ chatId: 'waiting' }],
+    needsHydration: true,
+    updatedAt: at,
+  };
+  const second = {
+    uuid: secondUuid,
+    storageKey: secondName,
+    displayName: secondName,
+  };
+  const chosen = {
+    uuid: firstUuid,
+    displayName: firstName,
+    ...wordsOf('first'),
+  };
+  const savedList = JSON.stringify({
+    version: 2,
+    worktrees: [{ ...second, ...wordsOf('second') }, chosen],
+  });
+
+  const listPath = (): string => w5RecordReadPaths.worktrees(WORKSPACE);
+
+  async function saveOver(list: string): Promise<void> {
+    await put(`${listPath()}.new`, list);
+    await rename(`${listPath()}.new`, listPath());
+  }
+
+  const save = (): Promise<void> => saveOver(savedList);
+
+  async function listIn(
+    worktreeId: string,
+    list: string,
+    includeChatDetails = true,
+    savedMeanwhile = list,
+  ): Promise<{ list: string; files: Map<string, Buffer> }> {
+    await put(listPath(), list);
+    const files = await bundle(async (builder) => {
+      await feedbackLogsForTests.includeWorkspaceDiagnostics(
+        builder,
+        [{ workspaceId: WORKSPACE, worktreeIds: [worktreeId] }],
+        includeChatDetails,
+      );
+      await saveOver(savedMeanwhile);
+    });
+    return {
+      files,
+      list: bundledFile(w5RecordReadPaths.worktrees(WORKSPACE), files),
+    };
+  }
+
+  async function listOpenedAfter(
+    beforeEachOpen: (() => Promise<void>)[],
+    includeChatDetails = true,
+  ): Promise<{ list: string; files: Map<string, Buffer> }> {
+    const fs = jest.requireActual<typeof FileSystem>('node:fs/promises');
+    const openFile = fs.open;
+    const waiting = [...beforeEachOpen];
+    const opened = jest
+      .spyOn(fs, 'open')
+      .mockImplementation(async (path, flags, mode) => {
+        if (path === listPath()) await waiting.shift()?.();
+        return openFile(path, flags, mode);
+      });
+    try {
+      return await listIn(
+        firstUuid,
+        '{"version":2,"worktrees":[]}',
+        includeChatDetails,
+      );
+    } finally {
+      opened.mockRestore();
+    }
+  }
+
+  it.each<[string, string, Record<string, unknown>, boolean]>([
+    ['UUID', firstUuid, { uuid: firstUuid, displayName: firstName }, true],
+    ['old ID', firstName, { id: firstName }, true],
+    [
+      'storage key',
+      firstName,
+      { uuid: firstUuid, storageKey: firstName, displayName: shownName },
+      true,
+    ],
+    [
+      'UUID calculated from its old ID, without chat details',
+      deriveWorktreeUuid(WORKSPACE, firstName, at),
+      { id: firstName },
+      false,
+    ],
+  ])(
+    'holds the words of that worktree and only the state of the others: known by its %s',
+    async (_, worktreeId, keys, includeChatDetails) => {
+      const first = { ...keys, ...wordsOf('first') };
+      const [version, other] =
+        'uuid' in keys ? [2, second] : [1, { id: secondName }];
+      const { files, list } = await listIn(
+        worktreeId,
+        JSON.stringify({
+          version,
+          worktrees: [{ ...other, ...wordsOf('second') }, first],
+        }),
+        includeChatDetails,
+      );
+      expect(JSON.parse(list)).toEqual({
+        version,
+        worktrees: [
+          { ...other, ...state },
+          includeChatDetails
+            ? first
+            : { ...first, chatBadges: badgesWithoutWords },
+        ],
+      });
+      for (const [name, bytes] of files)
+        expect([name, bytes.toString('utf8').includes('second-')]).toEqual([
+          name,
+          false,
+        ]);
+    },
+  );
+
+  it('leaves out a folder name of another worktree that is not one of the names the app gives', async () => {
+    const { list } = await listIn(
+      firstUuid,
+      JSON.stringify({
+        version: 2,
+        worktrees: [
+          {
+            uuid: secondUuid,
+            id: 'fix-the-invoice',
+            storageKey: 'fix-the-invoice',
+            displayName: 'fix-the-invoice',
+            ...wordsOf('second'),
+          },
+        ],
+      }),
+    );
+    expect(JSON.parse(list)).toEqual({
+      version: 2,
+      worktrees: [{ uuid: secondUuid, ...state }],
+    });
+  });
+
+  it('has only the state of a worktree whose storage key is the UUID of the report', async () => {
+    const { list } = await listIn(
+      firstUuid,
+      JSON.stringify({
+        version: 2,
+        worktrees: [{ ...second, storageKey: firstUuid, ...wordsOf('second') }],
+      }),
+    );
+    expect(JSON.parse(list)).toEqual({
+      version: 2,
+      worktrees: [{ uuid: secondUuid, displayName: secondName, ...state }],
+    });
+  });
+
+  it('leaves out a field of another worktree that holds an object', async () => {
+    const { list } = await listIn(
+      firstUuid,
+      JSON.stringify({
+        version: 2,
+        worktrees: [
+          {
+            uuid: secondUuid,
+            displayName: { toString: null },
+            createdAt: at,
+            status: { text: 'second-words' },
+          },
+        ],
+      }),
+    );
+    expect(JSON.parse(list)).toEqual({
+      version: 2,
+      worktrees: [{ uuid: secondUuid, createdAt: at }],
+    });
+  });
+
+  it.each<[string, string, Record<string, unknown>[], unknown[]]>([
+    [
+      'has only the state of both when two have the ID of the report',
+      firstName,
+      [
+        { id: firstName, ...wordsOf('first') },
+        { id: firstName, ...wordsOf('second'), createdAt: earlier },
+      ],
+      [
+        { id: firstName, ...state },
+        { id: firstName, ...state, createdAt: earlier },
+      ],
+    ],
+    [
+      'takes the one with the UUID of the report before an older one that has it as its old ID',
+      firstUuid,
+      [
+        { id: firstName, uuid: firstUuid, ...wordsOf('first') },
+        { id: firstUuid, ...wordsOf('second'), createdAt: earlier },
+      ],
+      [
+        { id: firstName, uuid: firstUuid, ...wordsOf('first') },
+        { ...state, createdAt: earlier },
+      ],
+    ],
+  ])('%s', async (_, worktreeId, saved, worktrees) => {
+    const { list } = await listIn(
+      worktreeId,
+      JSON.stringify({ version: 1, worktrees: saved }),
+    );
+    expect(JSON.parse(list)).toEqual({ version: 1, worktrees });
+  });
+
+  it.each([true, false])(
+    'is withheld as a whole when a credential stands outside the tool settings (chat details: %s)',
+    async (includeChatDetails) => {
+      const { files, list } = await listIn(
+        firstUuid,
+        JSON.stringify({
+          version: 2,
+          worktrees: [{ ...chosen, label: FAKES.githubToken.text }],
+        }),
+        includeChatDetails,
+      );
+      expect(list).toBe('{"withheld":"looks like it holds a credential"}\n');
+      expect(bundledManifest(files).withheldContent).toEqual([
+        {
+          path: zipPathOf(w5RecordReadPaths.worktrees(WORKSPACE)),
+          mode: 'json-fields',
+          units: 1,
+          reasons: ['credential'],
+        },
+      ]);
+    },
+  );
+
+  it('is whole when it grows while the report is made', async () => {
+    const saved = { version: 2, worktrees: [chosen] };
+    const { list } = await listIn(
+      firstUuid,
+      '{"version":2,"worktrees":[]}',
+      true,
+      JSON.stringify(saved),
+    );
+    expect(JSON.parse(list)).toEqual(saved);
+  });
+
+  it.each([true, false])(
+    'is whole when it is saved while the archive opens it (chat details: %s)',
+    async (includeChatDetails) => {
+      const { list } = await listOpenedAfter([save], includeChatDetails);
+      expect(JSON.parse(list)).toEqual({
+        version: 2,
+        worktrees: [
+          { ...second, ...state },
+          includeChatDetails
+            ? chosen
+            : { ...chosen, chatBadges: badgesWithoutWords },
+        ],
+      });
+    },
+  );
+
+  const refuse = (code: string) => (): Promise<void> =>
+    Promise.reject(Object.assign(new Error('refused'), { code }));
+
+  it.each<[string, string, (() => Promise<void>)[]]>([
+    ['the archive may not open it', 'inaccessible', [refuse('EACCES')]],
+    ['it is busy when the archive opens it', 'inaccessible', [refuse('EBUSY')]],
+    [
+      'it is saved at the first open and busy at the second one',
+      'inaccessible',
+      [save, refuse('EBUSY')],
+    ],
+    ['it is saved at each of two opens', 'changed', [save, save]],
+  ])(
+    'has a note in its place, and its path in the skipped files, when %s',
+    async (_, reason, beforeEachOpen) => {
+      const { files, list } = await listOpenedAfter(beforeEachOpen);
+      expect(list).toBe('{"withheld":"could not be read"}\n');
+      expect(bundledManifest(files).skippedFiles).toContainEqual({
+        path: zipPathOf(listPath()),
+        reason,
+      });
+    },
+  );
+
+  it('has a note in its place, and no path in the skipped files, when its text is broken JSON', async () => {
+    const { files, list } = await listIn(
+      firstUuid,
+      '{"worktrees": [second-words',
+    );
+    expect(list).toBe('{"withheld":"could not be read"}\n');
+    expect(bundledManifest(files).skippedFiles).not.toContainEqual(
+      expect.objectContaining({ path: zipPathOf(listPath()) }),
+    );
+  });
+});
+
 describe('the feedback manifest lists what was withheld (CAN-7623)', () => {
   it('names each withheld file with its mode, unit count and reasons, never its text', async () => {
     await put(scriptRunPath('dev-1.log'), `${FAKES.npmToken.text}\nok\n`);
@@ -1377,7 +2580,6 @@ describe('the feedback manifest lists what was withheld (CAN-7623)', () => {
   });
 
   it('shortens a withheld list past the manifest bound and counts what it left out', async () => {
-    // About 4,000 entries fill the 1 MiB manifest; 6,000 overflow it.
     const total = 6000;
     const builder = new FeedbackBundleBuilder(true, true);
     for (let index = 0; index < total; index += 1)
@@ -1412,8 +2614,6 @@ describe('the feedback manifest lists what was withheld (CAN-7623)', () => {
   });
 });
 
-// Green on develop since CAN-7625 named these headers private_key: CAN-7620's
-// entry and record modes withhold the whole entry or record with the key.
 describe('PGP, SSH2 and PuTTY keys in main.log and the diagnostics JSONL (CAN-7623)', () => {
   it.each(KEY_BLOCKS.slice(1))(
     'withholds a %s key in a main.log entry and in a session-events record',
@@ -1443,9 +2643,6 @@ describe('PGP, SSH2 and PuTTY keys in main.log and the diagnostics JSONL (CAN-76
   );
 });
 
-// CAN-7623: every check reads a text in each of its
-// readings (as written, and with terminal escapes removed or read as spaces,
-// raw or written out as text), and parses each reading that is JSON.
 async function scrubbed(
   mode: FeedbackScrubMode,
   path: string,
@@ -1467,7 +2664,6 @@ async function scrubbed(
 describe('a credential that a terminal escape hides, in every check (CAN-7623)', () => {
   const ESC = '\u001b';
   const token = FAKES.githubToken.text;
-  // A color code glued before the token, raw and written out as text.
   const rawColored = `ok${ESC}[0m${token}`;
   const encodedColored = `ok\\u001b[0m${token}`;
 
@@ -1672,8 +2868,6 @@ describe('a private key split across JSON values or JSONL records (CAN-7623)', (
   const block = KEY_BLOCKS[0]?.[1] ?? [];
   const record = (text: string): string =>
     `${JSON.stringify({ timestamp: '2026-11-23T00:00:00.000Z', kind: 'note', text })}\n`;
-  // Inside a key block a record's marker copies no field: base64 key text
-  // trips no check, so it could sit in the timestamp or kind.
   const recordWithheld = DOCUMENT_WITHHELD;
   const keyLines = `${block.map(record).join('')}`;
 
@@ -1704,8 +2898,6 @@ describe('a private key split across JSON values or JSONL records (CAN-7623)', (
     expect(out).toBe(jsonFileWithheld('transcript.jsonl'));
   });
 
-  // Fail closed: no end record closes a key in the diagnostics JSONL, so
-  // every record from the header on is withheld, the clean ones after it too.
   it('withholds a key written one line per record, and every record after it, in the diagnostics JSONL', async () => {
     const out = await scrubbed(
       'jsonl-records',
@@ -1717,7 +2909,6 @@ describe('a private key split across JSON values or JSONL records (CAN-7623)', (
     );
   });
 
-  // F2: key text in the fields a marker would otherwise copy.
   it.each([
     [
       'kind',
@@ -1885,8 +3076,6 @@ describe('a JSON file whose credential a field walk cannot place (CAN-7623)', ()
 
 describe('every mode writes through the output gate (CAN-7623)', () => {
   type Factory = typeof feedbackScrubForTests.createScrubber;
-  // The real scrubber for the mode, then one more unit through the same emit.
-  // The wrapper doesn't claim to check its own units, so the gate checks each.
   const withExtraUnit =
     (unit: string): Factory =>
     (mode, path, emit, tally) => {
@@ -2014,7 +3203,6 @@ describe('every mode writes through the output gate (CAN-7623)', () => {
     },
   );
 
-  // No unit holds the header on its own; the whole output does.
   it.each(ROWS)(
     'withholds the whole file when a key header spans two units, in %s',
     async (_label, mode, path, bytes, stub) => {
@@ -2051,9 +3239,6 @@ describe('every mode writes through the output gate (CAN-7623)', () => {
     },
   );
 
-  // Process output checks every unit itself before it emits any, so the gate
-  // checks each only for a scrubber that doesn't, and still scans the whole
-  // output for a key header.
   it('leaves process output units to its scrubber and still scans for a key header', async () => {
     const run = async (unit: string): Promise<string> => {
       const factory: Factory = (factoryMode, factoryPath, emit, tally) => {
@@ -2104,14 +3289,9 @@ describe('every mode writes through the output gate (CAN-7623)', () => {
   );
 });
 
-// A known limit, pinned so a change to it is seen: line mode checks one line
-// at a time, so a value on the line after its key is copied, as on develop,
-// where process output wasn't checked at all. CAN-7621 owns this class. A
-// main.log entry spans both lines, so CAN-7620's entry check catches it.
 describe('a value on the line after its key (CAN-7621)', () => {
   const password = `pass${'word'}`;
   const value = 'Z9x8C7v6B5n4';
-  // Each shape, and whether a line of it trips on its own in process output.
   const SHAPES = [
     [
       'a YAML key with its value indented below',
@@ -2158,9 +3338,6 @@ describe('a value on the line after its key (CAN-7621)', () => {
   );
 });
 
-// A credential or key header that only a decoded reading shows: JSON escapes
-// decoded wherever they sit, after a prefix, inside a string, or as a whole
-// line that parses. A header seen only decoded has no trusted end line.
 describe('a credential that only decoded JSON escapes show (CAN-7623)', () => {
   const block = KEY_BLOCKS[0]?.[1] ?? [];
   const escapedDashes = `${String.fromCharCode(92)}u002d`.repeat(5);
@@ -2177,7 +3354,6 @@ describe('a credential that only decoded JSON escapes show (CAN-7623)', () => {
     expect(looksLikeCredential(`result: ${twice}`)).toBe(false);
   });
 
-  // N1: a whole JSON line, and the same JSON after a prefix.
   it.each([
     ['a JSON line', escapedHeader],
     ['JSON after a prefix', `stdout: ${escapedHeader}`],
@@ -2194,7 +3370,6 @@ describe('a credential that only decoded JSON escapes show (CAN-7623)', () => {
     },
   );
 
-  // N2 and N3 in main.log: the entry line, with its prefix, or a continuation.
   it.each([
     [
       'an escaped key header on the entry line, the body below',
@@ -2215,7 +3390,6 @@ describe('a credential that only decoded JSON escapes show (CAN-7623)', () => {
     expect(out).toBe(`${head}${ENTRY_WITHHELD}\n${head}next\n`);
   });
 
-  // N3 in a JSONL record: JSON after a prefix inside a string value.
   it('withholds a diagnostics record whose string holds a twice-serialized password after a prefix', async () => {
     const out = await scrubbed(
       'jsonl-records',
@@ -2229,7 +3403,6 @@ describe('a credential that only decoded JSON escapes show (CAN-7623)', () => {
     );
   });
 
-  // Every mode, with both shapes: the structural rows for the one readings source.
   const MODES: readonly (readonly [
     string,
     FeedbackScrubMode,
@@ -2317,9 +3490,6 @@ describe('a credential that only decoded JSON escapes show (CAN-7623)', () => {
   );
 });
 
-// Two keys written back to back, the first with no trailing line break, as
-// `cat a.pem b.pem` prints them: one line holds an end line and the next
-// header. Whole-file withholding leaves no key follow for this to slip past.
 describe('two private keys joined on one line (CAN-7623)', () => {
   const [header = '', ...rest] = KEY_BLOCKS[0]?.[1] ?? [];
   const end = rest[rest.length - 1] ?? '';
@@ -2388,10 +3558,6 @@ describe('clean process output passes byte for byte (CAN-7623)', () => {
   );
 });
 
-// The stated cost of whole-file withholding (measured in the PR's Known
-// limits): one line with a credential-named field and no value withholds the
-// whole log. CAN-7624 owns these value shapes; placeholders such as
-// `token: <your token>` are kept since CAN-7630 (see below).
 describe('a log with one credential-named field and no value is withheld whole (CAN-7623)', () => {
   it.each([
     ['jest', '    Received: {"token": undefined}'],
@@ -2407,13 +3573,8 @@ describe('a log with one credential-named field and no value is withheld whole (
   });
 });
 
-// A JSON or JSONL process output file above 2 MiB (2,097,152 bytes) is
-// withheld whole without being parsed: reading every value of a larger one
-// would hold the main process for seconds. Fail closed; at or below the cap
-// the file is checked as before.
 describe('a JSON or JSONL process output file above the 2 MiB cap (CAN-7623)', () => {
   const CAP = 2 * 1024 * 1024;
-  // A clean file of exactly `bytes` bytes, padded inside its last value.
   function cleanJsonl(bytes: number): Buffer {
     const record = (pad: string): string =>
       `${JSON.stringify({ type: 'text', text: `ok${pad}` })}\n`;
@@ -2498,11 +3659,6 @@ describe('a JSON or JSONL process output file above the 2 MiB cap (CAN-7623)', (
   });
 });
 
-// Everything a scrub holds to the end of a file is held in buffers of about
-// 64 KiB, not one per line, record or entry, so a newline-heavy file costs
-// about its own size in every mode. The gate writes what it holds as it holds
-// it, so the chunks written are the parts held; they are counted as the
-// stream writes them, since reading with for-await joins what is buffered.
 describe('a file is held in bounded chunks in every mode (CAN-7623)', () => {
   async function writtenChunks(
     mode: FeedbackScrubMode,
@@ -2621,10 +3777,6 @@ describe('a file is held in bounded chunks in every mode (CAN-7623)', () => {
   );
 });
 
-// A terminal OSC escape can run across a line break, and its escape reading
-// then joins the two lines. A line that leaves an OSC or DCS escape open
-// withholds a process output file, and the gate scans every unit whole, so a
-// key header broken that way is caught wherever it sits in a held part.
 describe('a key header broken by a terminal escape across a line break (CAN-7623)', () => {
   const ESC = '\u001b';
   const BEL = '\u0007';
@@ -2705,8 +3857,6 @@ describe('a key header broken by a terminal escape across a line break (CAN-7623
     expect(out).toBe(log);
   });
 
-  // The gate reads every unit whole, not just where it meets the last, even
-  // from a mode that checked its own units.
   it('withholds a unit with a key header deep inside it, from a mode that checks its own units', async () => {
     const header = KEY_BLOCKS[0]?.[1][0] ?? '';
     const unit = `${'step ok\n'.repeat(9 * 1024)}${header}\n`;
@@ -2746,8 +3896,6 @@ describe('a key header broken by a terminal escape across a line break (CAN-7623
   });
 });
 
-// A key header nested past the depth limit counts as holding a credential, so
-// it opens a key block too, and the diagnostics JSONL withholds to the end.
 describe('a key header nested past the depth limit (CAN-7623)', () => {
   const block = KEY_BLOCKS[0]?.[1] ?? [];
   const escapedDashes = `${String.fromCharCode(92)}u002d`.repeat(5);
@@ -2782,11 +3930,6 @@ describe('a key header nested past the depth limit (CAN-7623)', () => {
   });
 });
 
-// Every terminal string (OSC, DCS, SOS, PM and APC) runs to BEL or ST, as ESC
-// and a character, as its 8-bit control, or as the raw byte of that control,
-// which reads as U+FFFD. A key header such a string splits is caught, ended
-// on its line or on the next; a string left open is withheld; and terminal
-// strings that end are copied byte for byte.
 describe('a key header split by any terminal string (CAN-7623)', () => {
   const ESC = '\u001b';
   const BEL = '\u0007';
@@ -2797,7 +3940,6 @@ describe('a key header split by any terminal string (CAN-7623)', () => {
     '\n',
   );
   const head = '[2026-11-23 00:00:00.000] [info]  ';
-  // [kind, opener, terminator, encoding]
   const strings: [string, string, string, BufferEncoding][] = [
     ['DCS', `${ESC}P`, `${ESC}\\`, 'utf8'],
     ['SOS', `${ESC}X`, `${ESC}\\`, 'utf8'],
@@ -2827,8 +3969,6 @@ describe('a key header split by any terminal string (CAN-7623)', () => {
         ],
       ] as const,
   );
-  // A raw byte is not told apart from a broken one, so only the 7-bit and
-  // 8-bit forms can be known to be left open.
   const open = strings
     .filter(([, , , encoding]) => encoding === 'utf8')
     .flatMap(
@@ -2928,10 +4068,6 @@ describe('a key header split by any terminal string (CAN-7623)', () => {
   );
 });
 
-// A Windows main.log copy is given the account's names, and each name in a
-// path segment is replaced with <user>. The output gate checks every entry
-// as written first, so a replaced name never changes a verdict; no other mode
-// is redacted.
 describe('account names replaced in a Windows main.log copy (CAN-7623)', () => {
   const head = '[2026-11-26 09:00:00.000] [info]  ';
   const token = FAKES.githubToken.text;
@@ -3147,9 +4283,6 @@ describe('account names replaced in a Windows main.log copy (CAN-7623)', () => {
   });
 });
 
-// A process output line whose only credential-looking part is a placeholder
-// assignment is copied. Any value left beside, inside or glued onto the
-// placeholder still withholds the whole file.
 describe('a placeholder assignment in process output (CAN-7630)', () => {
   const ESC = '\u001b';
   const DOLLAR = '$';
@@ -3189,11 +4322,8 @@ describe('a placeholder assignment in process output (CAN-7630)', () => {
     ['JSON pair', `{"token":"${DOLLAR}{{ secrets.DEPLOY_TOKEN }}"}`],
     ['$DEPLOY_PAT', 'token: $DEPLOY_PAT'],
     ['NPM_TOKEN=$NPM_TOKEN', 'NPM_TOKEN=$NPM_TOKEN'],
-    // Review round 3: closing punctuation that ends at the line end, a quote
-    // or whitespace.
     ['JSON pair and another field', '{"token":"<your token>","b":1}'],
     ['shell statement', 'export TOKEN=$TOKEN; next'],
-    // Review round 4: a color code or a flag dash before the key.
     ['colored key', `${ESC}[32mtoken: <your token>`],
     [
       'two color codes before the key',
@@ -3233,8 +4363,6 @@ describe('a placeholder assignment in process output (CAN-7630)', () => {
       'a JSON placeholder and a real field',
       `{"token":"${DOLLAR}{{ secrets.X }}","pass${'word'}":"${value}"}`,
     ],
-    // Review round 1: a literal inside the quotes or the brackets, without
-    // the digits a value-like run needs.
     [
       'a literal after it inside the quotes',
       `{"pass${'word'}":"<your pass${'word'}> ${word}"}`,
@@ -3254,8 +4382,6 @@ describe('a placeholder assignment in process output (CAN-7630)', () => {
       'a bare name that takes the next key',
       `token: process.env.TOKENNPM_TOKEN = "${word} <t>"`,
     ],
-    // Review round 3: a literal glued on after closing punctuation or a
-    // closing quote, or in URL user-info.
     ['a URL password and ;', `https://token:$API_KEY;${word}@host`],
     ['a URL <> password', `https://token:<your token>;${word}@host`],
     [
@@ -3282,8 +4408,6 @@ describe('a placeholder assignment in process output (CAN-7630)', () => {
     ['a literal glued after ]', `token: <your token>]${word}`],
     ['a literal glued after }', `token: $API_KEY}${word}`],
     ['a literal glued after @', `token: $API_KEY@${word}`],
-    // Review round 4: text glued on before the key, such as a token whose
-    // last characters spell the key word.
     ['an npm token ending in token', `${npmTail}: <your token>`],
     ['an npm token ending in token, then $NAME', `${npmTail}: $API_KEY`],
     [
@@ -3339,7 +4463,6 @@ describe('a placeholder assignment in process output (CAN-7630)', () => {
     },
   );
 
-  // A long line after a placeholder, or a long word before a bare name.
   it.each([
     ['letters after a placeholder', `token: <x> ${'a'.repeat(250_000)}`],
     ['a long word before a bare name', `${'a'.repeat(250_000)} token=$TOKEN`],
@@ -3356,7 +4479,6 @@ describe('a placeholder assignment in process output (CAN-7630)', () => {
 const TEST_TIMEOUT_MS = 120_000;
 const MiB = 1024 * 1024;
 const HEAVY_HISTORY_OWNER = 'heavy-history-golden';
-// Seven days of about 22 MiB each: 154 MiB, past the 100 MiB expanded limit.
 const DAYS = [
   '2026-11-25',
   '2026-11-26',
@@ -3367,7 +4489,6 @@ const DAYS = [
   '2026-12-01',
 ];
 
-/** A sparse file of `bytes` zeros: its size counts, its disk use does not. */
 async function sized(path: string, bytes: number): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, '');
@@ -3407,7 +4528,6 @@ describe('diagnostics for a heavy observability history (CAN-9083)', () => {
         const kept = DAYS.filter((day) =>
           streams.every((stream) => included.has(dayZipPath(day, stream))),
         );
-        // An unbroken run of the newest days, inside the 48 MiB budget.
         expect(kept).toEqual(['2026-11-30', '2026-12-01']);
         for (const day of DAYS.filter((item) => !kept.includes(item)))
           for (const stream of streams) {
@@ -3424,8 +4544,6 @@ describe('diagnostics for a heavy observability history (CAN-9083)', () => {
   it(
     'leaves out a whole day when only part of it fits the budget',
     async () => {
-      // 40 MiB newest day leaves 8 MiB: the older day's audit and app events
-      // (6 MiB) would fit on their own, its session events (15 MiB) would not.
       await sized(
         getAgentObservabilitySessionEventsDayFilePath(DAYS[6]),
         20 * MiB,
@@ -3464,7 +4582,6 @@ describe('diagnostics for a heavy observability history (CAN-9083)', () => {
     TEST_TIMEOUT_MS,
   );
 
-  // Root reads a mode 000 folder; Windows ignores the mode.
   (process.platform === 'win32' || process.getuid?.() === 0 ? it.skip : it)(
     'still budgets the readable logs next to an unreadable folder',
     async () => {
@@ -3482,7 +4599,6 @@ describe('diagnostics for a heavy observability history (CAN-9083)', () => {
         await feedbackLogsForTests.includeCoreDiagnostics(builder);
         const included = new Set(builder.includedFiles());
         const streams = ['app-events', 'audit'];
-        // 16 MiB a day: the newest three fill the 48 MiB budget exactly.
         const kept = DAYS.slice(4);
         for (const day of DAYS)
           for (const stream of streams)
@@ -3520,7 +4636,6 @@ describe('diagnostics for a heavy observability history (CAN-9083)', () => {
       const builder = new FeedbackBundleBuilder(true);
       await feedbackLogsForTests.includeCoreDiagnostics(builder);
       const included = new Set(builder.includedFiles());
-      // As if the audit folder were absent: 16 MiB a day, newest three fit.
       for (const day of DAYS)
         expect(included.has(dayZipPath(day, 'session-events'))).toBe(
           DAYS.slice(4).includes(day),
@@ -3539,7 +4654,6 @@ describe('diagnostics for a heavy observability history (CAN-9083)', () => {
     'keeps the current day when a rewrite temporary sits next to it',
     async () => {
       const current = getAgentObservabilitySessionEventsDayFilePath(DAYS[6]);
-      // Each at the 25 MiB per-file limit: together past the 48 MiB budget.
       await sized(current, 25 * MiB);
       await sized(`${current}.tmp`, 25 * MiB);
       await sized(
@@ -3594,7 +4708,6 @@ describe('diagnostics for a heavy observability history (CAN-9083)', () => {
       channel,
       new FeedbackArchiveSizeLimitError('archive'),
     );
-    // Electron's invoke: the handler's rejection behind its own prefix.
     const invoked = new Error(
       `Error invoking remote method '${channel}': ${String(rejection)}`,
     );
@@ -3624,7 +4737,6 @@ describe('diagnostics for a heavy observability history (CAN-9083)', () => {
 
 const PIPELINES_OWNER = 'heavy-pipelines-golden';
 
-/** One saved execution: its state file and one output log. */
 async function seedSavedExecution(
   name: string,
   day: string,
@@ -3657,7 +4769,6 @@ describe('diagnostics from the Pipelines page with many saved executions', () =>
   it(
     'attaches the newest executions and lists every older one as too large',
     async () => {
-      // Seven 15 MiB executions: 105 MiB, past the 100 MiB expanded limit.
       for (const [index, day] of DAYS.entries())
         await seedSavedExecution(`exec-${index}`, day, 15 * MiB);
 
@@ -3671,7 +4782,6 @@ describe('diagnostics from the Pipelines page with many saved executions', () =>
             .filter((entry) => entry.reason === 'too-large')
             .map((entry) => entry.path),
         );
-        // Only the newest fits the 16 MiB budget whole.
         for (const path of executionZipPaths('exec-6'))
           expect(included.has(path)).toBe(true);
         for (let index = 0; index < 6; index += 1) {
@@ -3692,7 +4802,6 @@ describe('diagnostics from the Pipelines page with many saved executions', () =>
   it(
     'leaves out older executions past the file budget',
     async () => {
-      // 601 files and a folder each: the newest fits 1,000, the next would not.
       await seedSavedExecution('exec-new', DAYS[6], 1, 599);
       await seedSavedExecution('exec-old', DAYS[5], 1, 599);
 
@@ -3735,3 +4844,7 @@ describe('diagnostics from the Pipelines page with many saved executions', () =>
     TEST_TIMEOUT_MS,
   );
 });
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}

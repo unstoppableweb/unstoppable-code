@@ -32,7 +32,6 @@ export interface PreparedW5Metadata {
   index: W5MetadataSlot<W5IndexDetail>;
   manifest(workspaceId: string): W5MetadataSlot<W5ManifestDetail>;
   worktrees(workspaceId: string): W5MetadataSlot<W5WorktreesDetail>;
-  /** Join started decodes before effects or closing; tags never reject. */
   join(): Promise<void>;
   close(): void;
 }
@@ -47,7 +46,6 @@ export class W5MetadataPhaseClosedError extends Error {
   }
 }
 
-/** Restore rejection at the caller's original operation, not after settleAll. */
 export function consumeW5Metadata<T>(slot: W5MetadataSlot<T>): Promise<T> {
   return slot.consume().then(unwrapW5Metadata);
 }
@@ -109,7 +107,6 @@ export async function prepareW5Metadata(
   }
   const manifests = new Map<string, W5MetadataSlot<W5ManifestDetail>>();
   const lists = new Map<string, W5MetadataSlot<W5WorktreesDetail>>();
-  // Even undeclared IDs decode only through the binding's missing-capture evidence.
   return {
     status: 'prepared',
     phase: Symbol('w5-metadata-phase'),
@@ -144,13 +141,10 @@ export async function prepareW5Metadata(
   };
 }
 
-/** Hints trigger the ordinary fresh locked repair, never a write from captured rows. */
 export function readPreparedW5Worktrees(
   metadata: PreparedW5Metadata,
   workspaceId: string,
 ): Promise<W5WorktreesDetail> {
-  // Unwrap at the same promise depth as manifest reads: an extra await here
-  // reverses competing initial-stage failures for multi-repo entries.
   return metadata
     .worktrees(workspaceId)
     .consume()

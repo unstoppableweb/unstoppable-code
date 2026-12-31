@@ -31,7 +31,7 @@ inputs:
     description: For source-backed multi-repo workspace repair, restore CLAUDE.md from the workspace source repo.
     required: false
   worktree_setup:
-    description: 'Setup scripts after creation: skip, run (start and continue), or run_and_wait (wait for results). Desktop app only for run and run_and_wait.'
+    description: Skip setup with skip, start it with run, or wait for results with run_and_wait. A workflow that starts without the desktop app can run noninteractive setup on the background service.
     required: false
     default: skip
   group:

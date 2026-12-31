@@ -37,11 +37,14 @@ import {
 import {
   BOT_WORK_AT_ONCE_DEFAULT,
   BotActiveHoursSchema,
+  BotBrowserProfileSettingSchema,
   DEFAULT_BOT_ACTIVE_HOURS,
   DEFAULT_BOT_SUGGESTIONS_PER_DAY,
   defaultBotActiveHours,
   normalizeBotWorkAtOnce,
   type BotActiveHours,
+  type BotBrowserProfileGetResult,
+  type BotBrowserProfileSetting,
   type BotCheckInsSetting,
   type BotSuggestionsPerDay,
   type BotSettingsSaveParams,
@@ -50,7 +53,11 @@ import {
   type BotWorkAtOnce,
 } from '@canopy/protocol/canopy-core';
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/protocol/archive-retention';
-import { parseBotMode, type BotMode } from '@canopy/protocol/bots/bot-mode';
+import {
+  BOT_MODES,
+  parseStoredBotMode,
+  type BotMode,
+} from '@canopy/protocol/bots/bot-mode';
 import { parseBotModeIntroSeenAt } from '@canopy/protocol/bots/bot-mode-intro';
 import {
   applyBotTriggerChange,
@@ -96,6 +103,7 @@ import {
   withBotFileLock,
   writeBotFileAtomically,
   BotRegistryError,
+  readBotRegistryLoadState,
   type BotRegistryFailure,
   type BotRegistryStore,
 } from './registry-store';
@@ -115,7 +123,6 @@ const ORCHESTRATION_PARAGRAPHS = [
   'When someone asks for a new Bot or a change to one, read the existing Bots with bots.get first, then propose it with bots.propose; never describe settings for the person to copy by hand.',
 ] as const;
 
-/** Control and bidirectional formatting characters. */
 const UNSAFE_INSTRUCTION_CHARACTERS =
   /[\p{Cc}\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;
 
@@ -129,7 +136,6 @@ function quoteInstructionLine(value: string, maxLength: number): string {
   return JSON.stringify(line);
 }
 
-/** The instructions a new custom Bot starts with, as Markdown. */
 export function renderBotDefaultInstructions(
   input: BotDefaultInstructionsInput,
 ): string {
@@ -144,12 +150,6 @@ export function renderBotDefaultInstructions(
   return `${[intro.join('\n'), ...ORCHESTRATION_PARAGRAPHS].join('\n\n')}\n`;
 }
 
-/**
- * A custom Bot turn or entry refused before any effect: the `bots`
- * experiment is off, the registry does not list the Bot as an active custom
- * Bot, or its folder, or a path the entry uses, holds a link or leads
- * outside the Bot's folder.
- */
 export class BotHomeUnavailableError extends Error {
   readonly reason:
     | 'experiment_off'
@@ -174,7 +174,6 @@ export class BotHomeUnavailableError extends Error {
   }
 }
 
-/** Raised when `saveCustomBotInstructions` observes a stale revision. */
 export class BotInstructionsConflictError extends Error {
   constructor(
     message = 'The instructions changed before your save completed. Reload and try again.',
@@ -185,19 +184,10 @@ export class BotInstructionsConflictError extends Error {
 }
 
 export interface BotHomeAvailabilityOptions {
-  /**
-   * CAN-9525: an archived Bot passes too. Only for cleanup that starts
-   * nothing, such as clearing a stopped share's record during a delete.
-   */
   readonly allowArchived?: boolean;
 }
 
 export interface BotShareRecordOptions extends BotHomeAvailabilityOptions {
-  /**
-   * CAN-9808: a retained deleted Bot passes too, for clearing the record
-   * only (`recordShare` with `null`), and only after the cloud confirmed the
-   * share gone. The clear never creates the Bot's folder or settings file.
-   */
   readonly allowDeleted?: boolean;
 }
 
@@ -219,10 +209,6 @@ export interface BotHomeServiceDependencies {
   readonly onInstructionsSaved?: (botId: BotId) => Promise<void> | void;
   readonly platform?: NodeJS.Platform;
   readonly syncDirectory?: (directoryPath: string) => Promise<void>;
-  /**
-   * Optional test-only seam invoked between persisting the copy-save receipt
-   * and rewriting the mirrored counterpart (`AGENTS.md`).
-   */
   readonly beforeMirrorWrite?: () => Promise<void> | void;
 }
 
@@ -231,9 +217,7 @@ export interface BotHomeService {
   customBotFolder(botId: BotId): string;
   customBotHomeDir(botId: BotId): string;
   customBotSettingsFilePath(botId: BotId): string;
-  /** CAN-10646: the default Bot's own Bot settings, beside the Orchestrator's. */
   defaultBotSettingsFilePath(): string;
-  /** CAN-10646: the default Bot's settings are read and written with Bots on. */
   assertDefaultBotSettingsAvailable(): void;
   customHomeQueue(botId: BotId): ReturnType<typeof createSerialQueue>;
   assertCustomBotHomeAvailable(
@@ -312,11 +296,6 @@ async function realLocationOf(path: string): Promise<string> {
   }
 }
 
-/**
- * Verifies every existing component of `target` below `folder` is a real
- * file or directory (never a link or junction), and the deepest existing one
- * resolves inside `folder`.
- */
 export async function assertBotFolderPathContained(
   folder: string,
   target: string,
@@ -414,12 +393,6 @@ interface ObservedInstructionPair {
   readonly revision: string;
 }
 
-/**
- * Version 2 pending copy-save receipt, wire-compatible with
- * `chat-project-instructions.ts` (`instruction-save.json`).
- * Only a verified, synced primary (`CLAUDE.md`) write authorizes recovery of
- * `AGENTS.md` on the next load.
- */
 function copySaveReceipt(
   root: Stats,
   primary: Stats,
@@ -469,12 +442,6 @@ async function hasCopySaveReceipt(
   }
 }
 
-/**
- * Rewrites a hard-linked `AGENTS.md`/`CLAUDE.md` pair in place to preserve the
- * shared inode. Because in-place write+truncate is not atomic, a crash mid-write
- * could leave a partial file; this is an intentional trade-off to avoid breaking
- * hard-linked pairs (copy-mirror pairs use atomic temp+rename + v2 receipt).
- */
 async function writeInPlaceDurably(
   homeDir: string,
   filePath: string,
@@ -646,9 +613,6 @@ async function observeInstructionPair(
     !agents.bytes.equals(claude.bytes);
   const isCopyMirror = bothRegular && !isHardLinkPair && !divergent;
 
-  // Match `chat-project-instructions.ts`: a mirrored regular-file pair writes
-  // `CLAUDE.md` first and mirrors `AGENTS.md` with a v2 pending-save receipt;
-  // a divergent pair displays `CLAUDE.md` and refuses saves until reconciled.
   const primaryName: InstructionFileName =
     isCopyMirror || divergent
       ? 'CLAUDE.md'
@@ -661,9 +625,6 @@ async function observeInstructionPair(
     primaryName === 'AGENTS.md' ? 'CLAUDE.md' : 'AGENTS.md';
   const primary = entries[primaryName];
 
-  // Hash the portable botId rather than the host-specific absolute `home` path
-  // so daemon (canonicalDataRoot) and main (getDataDir()) compute matching
-  // revisions even when dataRoot traverses a symlink.
   const hash = createHash('sha256').update(
     JSON.stringify([botId, primaryName]),
   );
@@ -753,8 +714,6 @@ export function createBotHomeService(
     join(customBotFolder(botId), 'settings.json');
   const customBotInstructionSavePath = (botId: BotId): string =>
     join(customBotFolder(botId), 'instruction-save.json');
-  // Not the Orchestrator's `settings.json`: `core.appAdvisor.settings` owns
-  // that file (description, retention).
   const defaultBotSettingsFilePath = (): string =>
     join(appWorkspacesRoot, APP_ADVISOR_PROJECT_ID, 'bot-settings.json');
   const assertDefaultBotSettingsAvailable = (): void => {
@@ -940,9 +899,7 @@ export function createBotHomeService(
           `[bots] The new Bot's home could not be prepared yet: ${error instanceof Error ? error.name : 'unknown error'}.`,
           error,
         );
-      } catch {
-        // Logging failure must not fail creation.
-      }
+      } catch {}
     }
   }
 
@@ -1217,6 +1174,26 @@ export function createBotHomeService(
   };
 }
 
+export async function isCustomBotHomeAvailable(
+  home: Pick<BotHomeService, 'assertCustomBotHomeAvailable'>,
+  store: BotRegistryStore,
+  botId: BotId,
+): Promise<boolean> {
+  try {
+    await home.assertCustomBotHomeAvailable(botId);
+    return true;
+  } catch (error) {
+    if (!(error instanceof BotHomeUnavailableError)) throw error;
+    if (error.reason !== 'unknown_bot') return false;
+    const { status } = await readBotRegistryLoadState(store, botId, {
+      readOnly: true,
+    });
+    if (status === 'unreadable' || status === 'unsupported')
+      throw new BotRegistryError('storage_failed');
+    return false;
+  }
+}
+
 interface BotOperationErrorMapping {
   readonly kind:
     | 'not_found'
@@ -1389,20 +1366,17 @@ export function toCoreBotOperationError(error: unknown): CanopyOperationError {
   });
 }
 
-/** The only definition version this build reads and writes. */
 export const BOT_DEFINITION_VERSION = 1;
 
 export type BotSharedSource =
   | {
       readonly kind: 'public';
       readonly externalId: string;
-      /** CAN-9780: the link it was read through; absent on older copies. */
       readonly linkId?: string;
     }
   | { readonly kind: 'shared'; readonly sharedBotId: string };
 
 export interface BotCopyBaseline {
-  /** The shared name (S7b); absent on a copy added before it. */
   readonly name?: string;
   readonly routines: Readonly<Record<string, string>>;
   readonly plugins: ReadonlyArray<{
@@ -1413,19 +1387,12 @@ export interface BotCopyBaseline {
 
 export interface BotPendingUpdate {
   readonly contentHash: string;
-  /** Every part an unfinished Update may have written (rule B). */
   readonly touched: {
     readonly identity: boolean;
     readonly instructions: boolean;
     readonly routines: readonly string[];
-    /** Every creator's name an unfinished Update may have given the copy. */
     readonly names: readonly string[];
-    /** Routine ids any unfinished Update may have deleted (rule B). */
     readonly removed: readonly string[];
-    /**
-     * CAN-9550: hashes of every workflow text, and of every workflow
-     * routine as Review projects it, one may have written.
-     */
     readonly workflowHashes: readonly string[];
   };
 }
@@ -1443,7 +1410,6 @@ export interface BotInstalledFrom {
   readonly installedAt: string;
   readonly dismissedContentHash: string | null;
   readonly copyBaseline?: BotCopyBaseline;
-  /** CAN-9529 S7b: an Update that started and hasn't finished (rule U3). */
   readonly pendingUpdate?: BotPendingUpdate;
 }
 
@@ -1460,10 +1426,6 @@ export interface BotSharePendingCreate {
   readonly body: CreateSharedBotBody;
 }
 
-/**
- * CAN-9794 rule S: a Stop this desktop saved before sending its delete,
- * under the account that sent it.
- */
 export interface BotSharePendingStop {
   readonly accountId: string;
 }
@@ -1493,63 +1455,17 @@ export interface BotSettingsFile {
   };
   readonly share: BotShareRecord | null;
   readonly installedFrom: BotInstalledFrom | null;
-  /**
-   * CAN-10100: how many tasks the Bot runs at once, always 1-3 in memory.
-   * Written to the file only when it is not 1.
-   */
   readonly workAtOnce: BotWorkAtOnce;
-  /**
-   * CAN-10151: the Bot's own mode, or `null` to use the default. A stored
-   * value that is not a mode reads as `null`. Written only when set.
-   */
   readonly botMode: BotMode | null;
-  /**
-   * CAN-10174: whether the Bot's chats resume on their own after a usage
-   * limit clears. Only `false` is stored; any other value reads as on.
-   */
   readonly resumeAfterUsageLimits: boolean;
-  /**
-   * CAN-10161: when the one-time "switch to Autopilot?" card was first shown
-   * in this Bot's chat, or `null` if never. Write-once: the first time stays.
-   * A stored value that isn't an ISO time reads as `null`. Written only when
-   * set.
-   */
   readonly botModeIntroSeenAt: string | null;
-  /**
-   * CAN-10216: what starts the Bot from Linear, GitHub, a webhook or Gmail
-   * (CAN-10501), read through `parseBotTriggerSettings`. Written only when a source is set up;
-   * a write without a triggers change keeps the stored value as it was.
-   */
   readonly triggers: BotTriggerSettings;
-  /**
-   * CAN-10495: whether the Bot answers Telegram messages that name it. Only
-   * `true` is stored; any other value reads as off.
-   */
   readonly answersTelegram: boolean;
-  /**
-   * CAN-10491: the template the Bot was created from, read through
-   * `parseBotTemplateProvenance`, or `null`. Write-once: once the file holds
-   * any value (a newer app's or an unreadable one included), every write
-   * keeps it as stored.
-   */
   readonly createdFromTemplate: BotTemplateProvenance | null;
-  /**
-   * Whether the Bot checks in on its own when a work item is due, and when
-   * the person chose Not now on the chat's offer. Off until the person turns
-   * it on. Written only when on or dismissed.
-   */
   readonly checkIns: BotCheckInsSetting;
-  /**
-   * When the Bot may check in or offer a suggestion; `null` is any time. A
-   * missing or unreadable value reads as weekdays, 9:00 AM to 6:00 PM.
-   * Written only when it differs from that default.
-   */
   readonly activeHours: BotActiveHours | null;
-  /**
-   * How many unprompted suggestions a check-in may offer per rolling 24
-   * hours: 0, 1 or 3. Anything else reads as 1. Written only when not 1.
-   */
   readonly suggestionsPerDay: BotSuggestionsPerDay;
+  readonly browserProfile: BotBrowserProfileSetting;
 }
 
 export type BotShareCleanupRead =
@@ -1570,30 +1486,16 @@ export type BotSettingsPatch = Partial<
     | 'answersTelegram'
     | 'activeHours'
     | 'suggestionsPerDay'
+    | 'browserProfile'
   > & {
-    /**
-     * A change to check-ins, applied inside the write: turn them on or off,
-     * or record Not now on the chat's offer (stamped with the writer's
-     * clock; the first time stays).
-     */
     readonly checkInsChange: {
       readonly enabled?: boolean;
       readonly dismissOffer?: true;
     };
-    /** CAN-10161: records the card as shown unless it already was. */
     readonly botModeIntroSeenAt: string;
-    /**
-     * CAN-10216: one change to the Bot's triggers, applied to the stored
-     * value inside the settings write.
-     */
     readonly triggersChange: BotTriggerChange;
-    /** CAN-10491: recorded only when the file holds no provenance yet. */
     readonly createdFromTemplate: BotTemplateProvenance;
     readonly pluginSelections: ChatTabPluginSelections;
-    /**
-     * CAN-9774: skills and plugins added to the current selections, inside
-     * the settings write, so the person's own picks and collections stay.
-     */
     readonly addedPluginSelections: Pick<
       ChatTabPluginSelections,
       'skillRefs' | 'pluginRefs'
@@ -1601,7 +1503,6 @@ export type BotSettingsPatch = Partial<
   }
 >;
 
-/** `current` plus `added`, each skill and plugin once. */
 function withAddedSelections(
   current: ChatTabPluginSelections,
   added: Pick<ChatTabPluginSelections, 'skillRefs' | 'pluginRefs'>,
@@ -1775,7 +1676,6 @@ function normalizeAuthPreferences(value: unknown): McpHttpAuthPreference[] {
   return result;
 }
 
-/** Electron-free normalization matching `normalizePluginSelections`. */
 export function normalizeBotPluginSelections(
   input: unknown,
   brandInternalName?: string,
@@ -2088,7 +1988,6 @@ function normalizePendingUpdate(value: unknown): BotPendingUpdate | null {
     value.touched.removed === undefined
       ? routines
       : nonEmptyStrings(value.touched.removed);
-  // A record from before workflow routines wrote none.
   const workflowHashes = nonEmptyStrings(value.touched.workflowHashes ?? []);
   if (
     !nonEmptyString(value.contentHash) ||
@@ -2180,7 +2079,8 @@ export function normalizeBotSettings(
     workAtOnce: normalizeBotWorkAtOnce(
       isRecord(value) ? value.workAtOnce : undefined,
     ),
-    botMode: parseBotMode(isRecord(value) ? value.botMode : undefined) ?? null,
+    botMode:
+      parseStoredBotMode(isRecord(value) ? value.botMode : undefined) ?? null,
     resumeAfterUsageLimits: !(
       isRecord(value) && value.resumeAfterUsageLimits === false
     ),
@@ -2201,7 +2101,16 @@ export function normalizeBotSettings(
     suggestionsPerDay: parseBotSuggestionsPerDay(
       isRecord(value) ? value.suggestionsPerDay : undefined,
     ),
+    browserProfile: parseBotBrowserProfile(
+      isRecord(value) ? value.browserProfile : undefined,
+    ),
   };
+}
+
+function parseBotBrowserProfile(value: unknown): BotBrowserProfileSetting {
+  if (value === undefined) return { kind: 'own' };
+  const parsed = BotBrowserProfileSettingSchema.safeParse(value);
+  return parsed.success ? parsed.data : { kind: 'per_task' };
 }
 
 function parseBotCheckIns(value: unknown): BotCheckInsSetting {
@@ -2217,7 +2126,6 @@ function parseBotCheckIns(value: unknown): BotCheckInsSetting {
   };
 }
 
-/** A stored `null` is any time; a missing or unreadable value, the default. */
 function parseBotActiveHours(value: unknown): BotActiveHours | null {
   if (value === null) return null;
   const parsed = BotActiveHoursSchema.safeParse(value);
@@ -2262,12 +2170,10 @@ export function botSettingsForWrite(
   raw: string | null,
   patch: BotSettingsPatch,
   brandInternalName?: string,
-  /** The writer's clock: Gmail's `since` when this write sets Gmail up. */
   now: Date = new Date(),
 ): {
   readonly settings: BotSettingsFile;
   readonly text: string;
-  /** The stored settings the patch applied to. */
   readonly previous: BotSettingsFile;
 } {
   const shareRead: BotShareCleanupRead =
@@ -2280,20 +2186,14 @@ export function botSettingsForWrite(
   const storedTriggers: unknown = isRecord(stored)
     ? stored.triggers
     : undefined;
-  // CAN-10491: write-once. Whatever is stored stays as stored; the patch
-  // fills it only when nothing is.
   const storedProvenance: unknown = isRecord(stored)
     ? stored.createdFromTemplate
     : undefined;
-  // CAN-10216: triggers a newer app wrote are kept, never overwritten.
   if (
     patch.triggersChange !== undefined &&
     isNewerBotTriggerSettings(storedTriggers)
   )
     throw new BotDefinitionVersionError(undefined);
-  // CAN-10493: a template's suggested setup applies only while the Bot's
-  // stored template still suggests exactly those events; otherwise nothing
-  // is written and the reply is the triggers as stored.
   const triggersChange =
     patch.triggersChange !== undefined &&
     isBotTriggerChangeSuggested(
@@ -2326,12 +2226,10 @@ export function botSettingsForWrite(
           ? patch.installedFrom
           : current.installedFrom,
       workAtOnce: patch.workAtOnce ?? current.workAtOnce,
-      // `null` is "use default" and clears it (CAN-10151).
       botMode: patch.botMode !== undefined ? patch.botMode : current.botMode,
       resumeAfterUsageLimits:
         patch.resumeAfterUsageLimits ?? current.resumeAfterUsageLimits,
       answersTelegram: patch.answersTelegram ?? current.answersTelegram,
-      // Write-once: the first time the card showed stays (CAN-10161).
       botModeIntroSeenAt:
         current.botModeIntroSeenAt ?? patch.botModeIntroSeenAt ?? null,
       triggers:
@@ -2350,7 +2248,6 @@ export function botSettingsForWrite(
           : storedProvenance,
       checkIns: {
         enabled: patch.checkInsChange?.enabled ?? current.checkIns.enabled,
-        // Not now is recorded once: the first time stays.
         offerDismissedAt:
           current.checkIns.offerDismissedAt ??
           (patch.checkInsChange?.dismissOffer === true
@@ -2362,11 +2259,10 @@ export function botSettingsForWrite(
           ? patch.activeHours
           : current.activeHours,
       suggestionsPerDay: patch.suggestionsPerDay ?? current.suggestionsPerDay,
+      browserProfile: patch.browserProfile ?? current.browserProfile,
     },
     brandInternalName,
   );
-  // A Bot left at the defaults keeps its file as it was (CAN-10100,
-  // CAN-10151, CAN-10161, CAN-10174, CAN-10495, and the check-in settings).
   const {
     workAtOnce,
     botMode,
@@ -2378,15 +2274,22 @@ export function botSettingsForWrite(
     checkIns,
     activeHours,
     suggestionsPerDay,
+    browserProfile,
     ...rest
   } = settings;
-  // A new record is written as read; a stored one, byte for byte.
   const writtenProvenance =
     storedProvenance === undefined
       ? (createdFromTemplate ?? undefined)
       : storedProvenance;
-  // CAN-10216: a write without a triggers change keeps what is stored, as
-  // stored (a newer app's, or an unreadable one, included).
+  const storedBrowserProfile: unknown = isRecord(stored)
+    ? stored.browserProfile
+    : undefined;
+  const writtenBrowserProfile: unknown =
+    patch.browserProfile === undefined
+      ? storedBrowserProfile
+      : browserProfile.kind === 'own'
+        ? undefined
+        : browserProfile;
   const writtenTriggers =
     triggersChange === undefined
       ? storedTriggers
@@ -2409,6 +2312,9 @@ export function botSettingsForWrite(
     ...(suggestionsPerDay === DEFAULT_BOT_SUGGESTIONS_PER_DAY
       ? {}
       : { suggestionsPerDay }),
+    ...(writtenBrowserProfile === undefined
+      ? {}
+      : { browserProfile: writtenBrowserProfile }),
   };
   const written =
     patch.share === undefined &&
@@ -2423,10 +2329,6 @@ export function botSettingsForWrite(
   };
 }
 
-/**
- * CAN-9529 Not now, pure: the provenance after dismissing `contentHash`.
- * Rule A: refused while any Update is unfinished, whatever version it names.
- */
 export function dismissedInstalledFrom(
   stored: BotInstalledFrom,
   contentHash: string,
@@ -2437,29 +2339,12 @@ export function dismissedInstalledFrom(
     : { ...stored, dismissedContentHash: contentHash };
 }
 
-/**
- * Not now on a shared Bot update (CAN-9529, served by core-daemon since
- * CAN-9910 B4a). The one implementation both the daemon and Electron main's
- * pre-send fallback run.
- *
- * Rule R3: Not now only hides a version this computer read from the share,
- * for the account that read it, and only while the installed copy is the one
- * that read saw. Electron main reads the share, so it answers which version
- * it last read (`seen`); the dismissal is then one compare-and-set on the
- * copy's `settings.json` (`dismissUpdate`), which writes nothing when the copy
- * changed since that read.
- */
 export interface SharedBotUpdateDismissPorts {
   readonly isEnabled: () => boolean;
-  /**
-   * The installed copy the last read of the share saw, when `contentHash` is
-   * the version that read returned for this copy and reader; otherwise null.
-   */
   readonly seen: (
     botId: BotId,
     contentHash: string,
   ) => Promise<{ readonly installedContentHash: string } | null>;
-  /** The settings CAS: false when nothing was written. */
   readonly dismissUpdate: (
     botId: BotId,
     expected: { readonly installedContentHash: string },
@@ -2472,7 +2357,6 @@ export async function dismissSharedBotUpdate(
   botId: BotId,
   contentHash: string,
 ): Promise<boolean> {
-  // The default Bot is never a copy of a shared Bot.
   if (botId === APP_ADVISOR_BOT_ID) return false;
   if (!ports.isEnabled()) return false;
   const seen = await ports.seen(botId, contentHash);
@@ -2480,63 +2364,29 @@ export async function dismissSharedBotUpdate(
   return ports.dismissUpdate(botId, seen, contentHash);
 }
 
-/**
- * The share reads behind "Update available" for a shared Bot's copy
- * (CAN-9529), served by core-daemon since CAN-9910 B4b, where they are the
- * one cache: Review's read is recorded in them too (`noteRead`/`noteGone`).
- * Electron main keeps the same reads only for when no core-daemon serves
- * the copy (its in-process fallback) and for Update's own read.
- *
- * - R1: a copy has an update iff the server's content hash is neither the
- *   version added nor the one dismissed. The state is computed on every call
- *   against the provenance read then; the cache keeps only the last hash.
- * - R2: checks, backoff and the cached hash are keyed by Bot and reader
- *   (`public`, or the signed-in account), and one check per key runs at a
- *   time. A stopped share or lost access (404/403) is `source-gone` and
- *   waits an hour; another failure reads as no update, is logged once, and
- *   waits from a minute doubling to an hour. Memory only.
- * - R3: `seen` is the hash this computer last read for the Bot and reader,
- *   with the installed copy that read saw (see `dismissSharedBotUpdate`).
- */
 const SHARED_UPDATE_SUCCESS_INTERVAL_MS = 60_000;
 const SHARED_UPDATE_FIRST_BACKOFF_MS = 60_000;
 const SHARED_UPDATE_MAX_BACKOFF_MS = 60 * 60_000;
 const SHARED_UPDATE_SOURCE_GONE_BACKOFF_MS = 60 * 60_000;
 const SHARED_UPDATE_CONTENT_HASH = /^[0-9a-f]{64}$/;
 
-/** What one read of a share returned, as the update check needs it. */
 export interface SharedBotUpdateRead {
-  /** The server's hash of the document. */
   readonly contentHash: string;
-  /**
-   * Rule I: the account whose credential read a Team or Organization share,
-   * as `currentAccount` names it; null for a public share.
-   */
   readonly reader: string | null;
 }
 
-/**
- * A share read's failure as the cloud answered it: an HTTP status, `login`
- * for signed out or a refused credential, undefined for anything else.
- */
 export type SharedBotUpdateCloudStatus = number | 'login' | undefined;
 
 export interface SharedBotUpdateReadDependencies {
+  readonly bindSource?: boolean;
   readonly isEnabled: () => boolean;
-  /** The signed-in person's account, or null for a guest or signed out. */
   readonly currentAccount: () => Promise<string | null>;
-  /**
-   * Reads `source`, the share copy `botId` was added from. Throws when the
-   * cloud refuses; `cloudStatus` says how.
-   */
   readonly fetch: (
     source: BotSharedSource,
     botId: BotId,
   ) => Promise<SharedBotUpdateRead>;
   readonly cloudStatus: (error: unknown) => SharedBotUpdateCloudStatus;
-  /** This computer's active custom Bots. */
   readonly listBotIds: () => Promise<readonly BotId[]>;
-  /** A Bot's provenance, or null; throws when its settings can't be read. */
   readonly readInstalledFrom: (
     botId: BotId,
   ) => Promise<BotInstalledFrom | null>;
@@ -2545,7 +2395,6 @@ export interface SharedBotUpdateReadDependencies {
 }
 
 interface SharedUpdateCacheEntry {
-  /** The server's hash at the last successful read, and the copy it saw. */
   readonly latest: {
     readonly contentHash: string;
     readonly installedContentHash: string;
@@ -2559,23 +2408,12 @@ interface SharedUpdateCacheEntry {
 export interface SharedBotUpdateReads {
   check: (botId: BotId) => Promise<BotSharedUpdateState | null>;
   checkAll: () => Promise<Record<string, BotSharedUpdateState>>;
-  /**
-   * R3: the installed copy the last read of the share saw, when
-   * `contentHash` is the version that read returned for this Bot and its
-   * reader; otherwise null.
-   */
   seen: (
     botId: BotId,
     contentHash: string,
   ) => Promise<{ readonly installedContentHash: string } | null>;
-  /** R2: `public`, the signed-in account, or null when none can read it. */
   readerOf: (source: BotSharedSource) => Promise<string | null>;
-  /**
-   * Review's own read found the share stopped or out of reach (R2). A
-   * check's read already under way when Review read records nothing.
-   */
   noteGone: (botId: BotId, reader: string) => void;
-  /** Review's own read of `contentHash`, for the copy it saw (R2, R3). */
   noteRead: (
     botId: BotId,
     reader: string,
@@ -2589,11 +2427,6 @@ const SHARED_UPDATE_SOURCE_GONE: BotSharedUpdateState = {
   status: 'source-gone',
 };
 
-/**
- * Rule A: the copy is up to date only when it records `latest` and no
- * Update is unfinished. A pending record, whatever version it names, means
- * the copy is mid-update; only the commit that removes it ends that.
- */
 export function sharedBotCopyUpToDate(
   installed: BotInstalledFrom,
   latest: string,
@@ -2604,7 +2437,6 @@ export function sharedBotCopyUpToDate(
   );
 }
 
-/** Rule A: `latest` is offered; no Not now hides a copy that is mid-update. */
 export function sharedBotUpdateOffered(
   installed: BotInstalledFrom,
   latest: string,
@@ -2616,7 +2448,6 @@ export function sharedBotUpdateOffered(
   );
 }
 
-/** Whether the last read saw another installed copy than `installed`. */
 function readOfAnotherCopy(
   entry: SharedUpdateCacheEntry,
   installed: BotInstalledFrom,
@@ -2627,7 +2458,6 @@ function readOfAnotherCopy(
   );
 }
 
-/** R1, pure: the state of `installed` given the last hash read. */
 function sharedUpdateStateFor(
   installed: BotInstalledFrom,
   entry: SharedUpdateCacheEntry | undefined,
@@ -2645,8 +2475,6 @@ export function createSharedBotUpdateReads(
 ): SharedBotUpdateReads {
   const cache = new Map<string, SharedUpdateCacheEntry>();
   const inFlight = new Map<string, Promise<void>>();
-  // Bumped by each note of Review's read, so a check's read that started
-  // before it never replaces it with what may be an older version.
   const notes = new Map<string, number>();
   const noted = (key: string): void => {
     notes.set(key, (notes.get(key) ?? 0) + 1);
@@ -2663,8 +2491,14 @@ export function createSharedBotUpdateReads(
   };
   const readerOf = async (source: BotSharedSource): Promise<string | null> =>
     source.kind === 'public' ? 'public' : dependencies.currentAccount();
-  const keyOf = (botId: BotId, reader: string): string =>
-    `${botId}\u0000${reader}`;
+  const keyOf = (
+    botId: BotId,
+    reader: string,
+    source?: BotSharedSource,
+  ): string =>
+    dependencies.bindSource && source
+      ? JSON.stringify([botId, reader, source])
+      : `${botId}\u0000${reader}`;
 
   const markGone = (key: string): void => {
     cache.set(key, {
@@ -2713,7 +2547,6 @@ export function createSharedBotUpdateReads(
     });
   };
 
-  /** One read of the share for `key`; updates the cache, never throws. */
   const refresh = async (
     botId: BotId,
     key: string,
@@ -2732,7 +2565,6 @@ export function createSharedBotUpdateReads(
       return;
     }
     if (notes.get(key) !== notesBefore) return;
-    // R2: a read made as another account is not this key's.
     if (installed.source.kind === 'shared' && fetched.reader !== reader) return;
     if (!SHARED_UPDATE_CONTENT_HASH.test(fetched.contentHash)) {
       failed(key, new Error('Unexpected shared Bot content hash.'), undefined);
@@ -2747,13 +2579,11 @@ export function createSharedBotUpdateReads(
     if (installed === null) return null;
     const reader = await readerOf(installed.source);
     if (reader === null) return SHARED_UPDATE_NONE;
-    const key = keyOf(botId, reader);
+    const key = keyOf(botId, reader, installed.source);
     const entry = cache.get(key);
     if (
       entry === undefined ||
       dependencies.now() >= entry.nextCheckAt ||
-      // The copy changed since that read (an Update elsewhere, such as
-      // main's): read again now, unless the share is backing off.
       (entry.failures === 0 && readOfAnotherCopy(entry, installed))
     ) {
       let running = inFlight.get(key);
@@ -2766,11 +2596,9 @@ export function createSharedBotUpdateReads(
       }
       await running;
     }
-    // R1: against the provenance as it is now (a Not now meanwhile). A
-    // read that saw another copy offers nothing: it may name an older
-    // version than the copy now is.
     const now = await readInstalled(botId);
     if (now === null) return null;
+    if (keyOf(botId, reader, now.source) !== key) return SHARED_UPDATE_NONE;
     const latest = cache.get(key);
     return latest !== undefined && readOfAnotherCopy(latest, now)
       ? SHARED_UPDATE_NONE
@@ -2783,7 +2611,7 @@ export function createSharedBotUpdateReads(
     if (installed === null) return null;
     const reader = await readerOf(installed.source);
     if (reader === null) return null;
-    const latest = cache.get(keyOf(botId, reader))?.latest;
+    const latest = cache.get(keyOf(botId, reader, installed.source))?.latest;
     if (latest === undefined || latest === null) return null;
     if (latest.contentHash !== contentHash) return null;
     return { installedContentHash: latest.installedContentHash };
@@ -2794,7 +2622,6 @@ export function createSharedBotUpdateReads(
     checkAll: async () => {
       const updates: Record<string, BotSharedUpdateState> = {};
       if (!dependencies.isEnabled()) return updates;
-      // One at a time: a background read per copy, off the startup path.
       for (const botId of await dependencies.listBotIds()) {
         const state = await check(botId);
         if (state !== null) updates[botId] = state;
@@ -2816,7 +2643,6 @@ export function createSharedBotUpdateReads(
   };
 }
 
-/** The key of what was last reported for a copy's update state. */
 function sharedUpdateStateKey(state: BotSharedUpdateState | null): string {
   if (state === null) return 'none';
   return state.status === 'available'
@@ -2824,12 +2650,6 @@ function sharedUpdateStateKey(state: BotSharedUpdateState | null): string {
     : state.status;
 }
 
-/**
- * Tells the windows when a copy's state differs from the last one reported,
- * so a check or a Not now in one window reaches the others. A window's
- * re-check reads the cache and reports no change, so it ends there. A
- * caller that announces the change itself passes `notifyChange: false`.
- */
 export function createSharedBotUpdateReporter(
   notify: () => void,
 ): (
@@ -2878,12 +2698,6 @@ export interface BotSettingsStore {
     share: BotShareRecord | null,
     options?: BotShareRecordOptions,
   ): Promise<BotSettingsFile>;
-  /**
-   * CAN-10161: records that the one-time Autopilot card showed in the Bot's
-   * chat. `recorded` is true only when no time was stored before this write,
-   * decided under the same lock, so a retry, a second window or a second
-   * process never shows the card twice. Refusals throw as `update` does.
-   */
   recordBotModeIntroSeen(
     botId: BotId,
     now?: Date,
@@ -2893,14 +2707,6 @@ export interface BotSettingsStore {
   }>;
 }
 
-/**
- * CAN-10491: records the template a new Bot was created from, for
- * `core.bots.settings.save` kind `templateProvenance` in either host.
- * CAN-10567: `snapshot` is what main resolved; core never looks a template
- * up. One that fails `checkBotTemplateSnapshot` is refused with a fixed
- * reason before anything is written. A Bot that already records a template
- * keeps it as stored, and the answer is what is stored.
- */
 export async function saveBotTemplateProvenance(
   store: Pick<BotSettingsStore, 'update'>,
   botId: BotId,
@@ -2916,15 +2722,6 @@ export async function saveBotTemplateProvenance(
   return saved.createdFromTemplate;
 }
 
-/**
- * CAN-10646: the one read of a Bot's triggers for display
- * (`core.bots.triggers.get`), every live Bot's, the default Bot's included.
- * The store decides whether it can be read now (the Bots gate; an active
- * custom home). Only what every Bot owns in its Bot settings file is
- * answered: the default Bot's other settings have their own owners, and it
- * has no Answer Telegram switch (it answers every Telegram message no other
- * Bot takes), so `answersTelegram` is absent for it.
- */
 export async function readBotTriggerView(
   store: Pick<BotSettingsStore, 'read'>,
   botId: BotId,
@@ -2939,16 +2736,28 @@ export async function readBotTriggerView(
   };
 }
 
-/**
- * CAN-10646: what `core.bots.settings.save` writes for the default Bot. Its
- * instructions, plugins, mode and retention have their own owners (its
- * Defaults tab), so its own Bot settings are only these: its triggers and
- * its check-in settings (every Bot has a work record and check-ins).
- */
-const DEFAULT_BOT_SETTINGS_KINDS: ReadonlySet<BotSettingsSaveParams['kind']> =
-  new Set(['triggers', 'checkIns', 'activeHours', 'suggestionsPerDay']);
+export async function readBotBrowserProfileView(
+  store: Pick<BotSettingsStore, 'read'>,
+  botId: BotId,
+): Promise<BotBrowserProfileGetResult> {
+  try {
+    return { browserProfile: (await store.read(botId)).browserProfile };
+  } catch (error) {
+    if (error instanceof BotSettingsUnreadableError)
+      return { browserProfile: { kind: 'per_task' } };
+    throw error;
+  }
+}
 
-/** The one check every `core.bots.settings.save` host runs first. */
+const DEFAULT_BOT_SETTINGS_KINDS: ReadonlySet<BotSettingsSaveParams['kind']> =
+  new Set([
+    'triggers',
+    'checkIns',
+    'activeHours',
+    'suggestionsPerDay',
+    'browserProfile',
+  ]);
+
 export function assertBotSettingsKindWritable(
   botId: BotId,
   kind: BotSettingsSaveParams['kind'],
@@ -2967,7 +2776,6 @@ export interface BotSettingsStoreDependencies {
     contents: string,
     options?: { readonly mode?: number; readonly durable?: boolean },
   ) => Promise<void>;
-  /** The clock a triggers write stamps Gmail's `since` with. */
   readonly now?: () => Date;
 }
 
@@ -2979,9 +2787,6 @@ export function createBotSettingsStore(
   const customSettingsFilePath =
     dependencies.settingsFilePath ??
     ((botId: BotId): string => home.customBotSettingsFilePath(botId));
-  // CAN-10646: the one place that says where a Bot's settings live and
-  // whether they can be read or written now. The default Bot can't be
-  // archived or deleted, so only the Bots gate applies to it.
   const settingsFilePath = (botId: BotId): string =>
     botId === APP_ADVISOR_BOT_ID
       ? home.defaultBotSettingsFilePath()
@@ -3072,7 +2877,14 @@ export function createBotSettingsStore(
           normalizeBotInstalledFrom(parsed.installedFrom) === null))
     )
       throw new BotSettingsUnreadableError();
-    return normalizeBotSettings(parsed, brandInternalName);
+    const settings = normalizeBotSettings(parsed, brandInternalName);
+    return isRecord(parsed)
+      ? settings
+      : {
+          ...settings,
+          botMode: BOT_MODES[0],
+          browserProfile: { kind: 'per_task' },
+        };
   }
 
   async function writeBotSettings(
@@ -3083,11 +2895,6 @@ export function createBotSettingsStore(
     existingOnly = false,
     observePrevious?: (previous: BotSettingsFile) => void,
   ): Promise<BotSettingsFile> {
-    // CAN-9808: an existing-only write (a share-record clear) never creates
-    // the folder, the settings file or the lock's folder. With the file or
-    // folder gone (a purge removed them), there is no record to clear. It
-    // then answers the defaults, not a stored file; its one caller ignores
-    // the answer.
     const unchanged = (): BotSettingsFile =>
       botSettingsForWrite(null, patch, brandInternalName).settings;
     const locked = async (
@@ -3100,7 +2907,6 @@ export function createBotSettingsStore(
           createDirectory: false,
         });
       } catch (error) {
-        // Only a folder that is really gone means nothing to clear.
         if (
           errorCode(error) === 'ENOENT' &&
           (await lstat(dirname(filePath)).then(
@@ -3274,9 +3080,6 @@ export function createBotSettingsStore(
         dismissedInstalledFrom(stored, contentHash),
       ),
     recordShare: (botId, share, options) => {
-      // CAN-9808: only a clear passes on a retained deleted Bot. A clear
-      // passed `allowDeleted` (live, archived or deleted) only rewrites a
-      // settings file that is still there; without one there is no record.
       const allowDeleted = share === null && options?.allowDeleted === true;
       return writeBotSettings(
         botId,

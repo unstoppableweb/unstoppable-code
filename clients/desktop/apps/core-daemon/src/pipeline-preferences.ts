@@ -28,19 +28,8 @@ import {
   type PipelinePluginCollectionsSetResult,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * Pipeline model alias choices and plugin collection preferences on
- * core-daemon (CAN-9910 P1a). The daemon writes `pipeline_plugin_preferences`
- * through its one admitted store module, as an opted-in legacy writer beside
- * Electron main and the CLI: the store's cross-process lock serializes all
- * three. Only the launching desktop's proven peer reads or writes; Electron
- * main's model alias IPC and its plugin collection save IPC send them on
- * every desktop platform (daemon-pipeline-preferences-route.ts).
- */
-
 const NEVER = { kind: 'never' } as const;
 
-/** The launching desktop's proven peer, holding the grant; or a refusal. */
 function admit(
   { caller }: CanopyHandlerContext,
   grant: (typeof PIPELINE_PREFERENCE_GRANTS)[keyof typeof PIPELINE_PREFERENCE_GRANTS],
@@ -53,13 +42,10 @@ function admit(
       message: 'Only the launching desktop reads or saves workflow models.',
       retry: NEVER,
     });
-  // The store keys off the process data dir; refuse rather than touch another root.
   try {
     const resolve = (path: string): string => realpathSync.native(path);
     if (resolve(getCanopyDataDir()) === resolve(dataRoot)) return;
-  } catch {
-    // An unresolvable root is refused below.
-  }
+  } catch {}
   throw new CanopyOperationError({
     kind: 'unavailable',
     message: "Workflow models aren't available on this daemon's data folder.",
@@ -67,7 +53,6 @@ function admit(
   });
 }
 
-/** Stored choices only: the store never keeps a `reset` entry. */
 function stored(
   saved: Readonly<ReturnType<typeof loadPipelineModelAliasPreferences>>,
 ): PipelineModelAliasesGetResult['preferences'] {
@@ -77,7 +62,6 @@ function stored(
   return preferences;
 }
 
-/** A refused write as its typed failure; anything else rethrown. */
 function refused(error: unknown): never {
   if (isStorageOutcomeUnknownError(error))
     throw new CanopyOperationError(
@@ -101,7 +85,6 @@ function refused(error: unknown): never {
   );
 }
 
-/** Trims collection IDs and rejects blank, reserved or duplicate IDs. */
 function trimUniqueCollectionKeys(
   map: PipelinePluginCollectionsSetParams['preferences'],
 ): PipelinePluginCollectionsSetParams['preferences'] {
@@ -125,14 +108,11 @@ function trimUniqueCollectionKeys(
   return Object.fromEntries(entries);
 }
 
-/** Saves the plugin collections as the daemon writer. */
 async function savePluginCollections(
   locator: NonNullable<PipelinePluginCollectionsSetParams['locator']>,
   params: PipelinePluginCollectionsSetParams,
 ): Promise<Extract<PipelinePluginCollectionsSetResult, { ok: true }>> {
   try {
-    // `merged` is computed under the store's writer lock, against the same
-    // locked field the save replaces.
     const { preferences, merged } =
       await savePipelinePluginCollectionPreferences(
         locator,
@@ -146,7 +126,6 @@ async function savePluginCollections(
   }
 }
 
-/** Saves as the daemon writer; a refused write is a typed failure. */
 async function save(
   locator: NonNullable<PipelineModelAliasesSetParams['locator']>,
   params: PipelineModelAliasesSetParams,
@@ -180,13 +159,11 @@ interface TrackedReplay {
   readonly remove: () => void;
 }
 
-/** A keyed save remembered for replay: its request digest and typed outcome. */
 interface Replay<T> extends TrackedReplay {
   readonly digest: string;
   readonly outcome: Promise<T>;
 }
 
-/** The request as canonical JSON: object keys sorted, arrays kept in order. */
 function digestOf(operation: string, params: object): string {
   const json = JSON.stringify([operation, params], (_key, value: unknown) =>
     value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -199,9 +176,7 @@ function digestOf(operation: string, params: object): string {
 }
 
 export function createDaemonPipelinePreferencesModule(options: {
-  /** The daemon's canonical data root; the store must resolve to it. */
   readonly dataRoot: string;
-  /** Replay bounds: the oldest saves are forgotten first (tests lower them). */
   readonly replayLimits?: { readonly entries: number; readonly bytes: number };
 }): RuntimeModule {
   const limits = options.replayLimits ?? { entries: 256, bytes: 32 << 20 };
@@ -228,12 +203,6 @@ export function createDaemonPipelinePreferencesModule(options: {
       forget(entry);
     }
   };
-  /**
-   * Runs one keyed save at most once per peer-scoped idempotency key. A save
-   * fenced by its lease or a dropped connection may still commit, so a
-   * same-key retry answers the first outcome instead of saving again. The
-   * dispatcher refuses a keyed instruction without a key.
-   */
   const keyed = <T>(
     bucket: Map<string, Replay<T>>,
     operation: string,
@@ -254,7 +223,6 @@ export function createDaemonPipelinePreferencesModule(options: {
         retry: NEVER,
       });
     if (replay) {
-      // A joined save may still be queued: a late abort is outcome unknown.
       context.markDispatched?.();
       return replay.outcome;
     }
@@ -288,8 +256,6 @@ export function createDaemonPipelinePreferencesModule(options: {
       },
       (error: unknown) => {
         entry.settled = true;
-        // Refused writes and outcome-unknown saves stay pinned so a same-key
-        // retry does not write again; unexpected failures clear the key.
         if (!(error instanceof CanopyOperationError)) forget(entry);
         else evict();
       },

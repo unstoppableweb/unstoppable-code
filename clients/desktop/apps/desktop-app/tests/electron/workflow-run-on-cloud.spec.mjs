@@ -6,30 +6,10 @@ import { expect, test } from '@playwright/test';
 import { CanopyAppDriver } from './canopyApp.mjs';
 import { seedDemoWorkspaces } from './demoWorkspaces.mjs';
 import { startCloudPipelinesWebCore } from './fixtures/cloudPipelinesWebCore.mjs';
-import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
+import { closeCanopy, launchCanopy, launchCanopyApp } from './launchCanopy.mjs';
 import { connectMockCloudAccount } from './seeders/connectMockCloudAccount.mjs';
+import { seedAutomations } from './seeders/seedAutomations.mjs';
 import { seedStoredPipeline } from './seeders/seedStoredPipeline.mjs';
-
-// CAN-6187 (cloud pipelines CP-37): the workflow Run dialog's "Run on: This
-// computer / Cloud" choice, against the built app and a fake web core (there
-// is no cloud runner yet). The location is its own field, apart from where
-// the run goes:
-//   - Run on shows only while this computer's web core reports cloud runs
-//     available, as `pipelines:cloud-runs-availability` answers;
-//   - each destination (No project, the current task) runs on this computer
-//     through the unchanged local start, and the web core is never asked;
-//   - Cloud with No project asks for a cloud model for the step the cloud
-//     can't run as written, then starts in the web core with scope.targetId
-//     set to the cloud target and the confirmed model, and nothing runs here;
-//   - Cloud with the current task (CAN-6869) runs at the task's pushed
-//     branch: a task whose origin isn't on GitHub is refused; unpushed
-//     commits and uncommitted changes are warned about first, nothing is
-//     pushed until the person confirms, and the start names the branch and
-//     pushed head, sent again while its cloud worktree is set up; a workflow
-//     that exists only on this computer can't pick Cloud;
-//   - the last choice is remembered per workflow;
-//   - `pipelines:execute` with any other execution target is refused, never
-//     run on this computer.
 
 const WORKTREE_BRANCH = 'demo-main';
 const CLOUD_WORKFLOW = 'Anywhere review';
@@ -38,7 +18,6 @@ const LOCAL_PIPELINE = 'Local-only review';
 const RUNNABLE = (name) =>
   `name: ${name}\non: dispatch\nscope: [global, worktree, directory]\njobs:\n  review:\n    steps:\n      - run: echo reviewed\n`;
 
-/** Picks the first owner when the account offers more than Personal. */
 async function pickOwner(window) {
   const ownerSelect = window.getByTestId('pipeline-run-owner-select');
   if (await ownerSelect.isVisible().catch(() => false)) {
@@ -47,7 +26,6 @@ async function pickOwner(window) {
   }
 }
 
-/** Opens the Run dialog from the local workflow's Library row and picks `name`. */
 async function openRunDialog(window, app, name) {
   await app.openPipelinesPage();
   await app.searchWorkflowsLibrary(LOCAL_PIPELINE);
@@ -61,7 +39,6 @@ async function openRunDialog(window, app, name) {
   await expect(continueButton).toBeEnabled();
   await continueButton.click();
   await expect(window.getByTestId('pipeline-run-context-fields')).toBeVisible();
-  // A run with no project names its owner.
   await pickOwner(window);
   return modal;
 }
@@ -110,7 +87,6 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     const app = new CanopyAppDriver(window);
     await app.waitForShell({ timeout: 30_000 });
 
-    // Signed out, no web core reports cloud runs: no Run on at all.
     await app.openMainPage();
     await app.selectWorktree(WORKTREE_BRANCH);
     await openRunDialog(window, app, LOCAL_PIPELINE);
@@ -127,14 +103,12 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
       await window.evaluate(() => window.pipelines.cloudRunsAvailability()),
     ).toEqual({ pipelineCloudRuns: true });
 
-    // A workflow only this computer has can't pick Cloud.
     await openRunDialog(window, app, LOCAL_PIPELINE);
     await expect(window.getByTestId('pipeline-run-on')).toBeVisible();
     await expect(window.getByTestId('pipeline-run-on-local')).toBeChecked();
     await expect(window.getByTestId('pipeline-run-on-cloud')).toBeDisabled();
     await window.getByTestId('pipeline-trigger-modal-cancel').click();
 
-    // This computer, No project: the local start, nothing in the cloud.
     const before = (await listExecutions(window)).length;
     await openRunDialog(window, app, CLOUD_WORKFLOW);
     await window.getByTestId('pipeline-run-location-global').click();
@@ -148,7 +122,6 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     );
     expect(globalRun).toBeTruthy();
 
-    // This computer, the current task.
     await openRunDialog(window, app, CLOUD_WORKFLOW);
     await window.getByTestId('pipeline-run-location-current-task').click();
     await expect(window.getByTestId('pipeline-run-on-local')).toBeChecked();
@@ -164,9 +137,6 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     expect(cloud.state.starts).toEqual([]);
     expect(cloud.state.preflights).toEqual([]);
 
-    // Cloud, No project: the web core refuses the start until the model step
-    // has a confirmed cloud model, recording nothing; the dialog asks, then
-    // the start goes with the choice.
     await openRunDialog(window, app, CLOUD_WORKFLOW);
     await window.getByTestId('pipeline-run-location-global').click();
     await window.getByTestId('pipeline-run-on-cloud').click();
@@ -198,11 +168,8 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
       _meta: { idempotencyKey: expect.any(String) },
     });
     expect(cloud.state.preflights).toHaveLength(1);
-    // Nothing ran on this computer for the cloud run.
     expect((await listExecutions(window)).length).toBe(before + 2);
 
-    // An execution target this computer doesn't place runs on is refused
-    // before anything starts, here or in the cloud.
     const elsewhere = await window.evaluate(() =>
       window.pipelines.execute(
         { name: 'Elsewhere', on: 'dispatch', jobs: {} },
@@ -223,30 +190,21 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     expect(cloud.state.starts).toHaveLength(1);
     expect((await listExecutions(window)).length).toBe(before + 2);
 
-    // Cloud, the current task (CAN-6869): its origin isn't on GitHub, so it
-    // can't run in the cloud; nothing starts.
     await openRunDialog(window, app, CLOUD_WORKFLOW);
     await window.getByTestId('pipeline-run-location-current-task').click();
     await window.getByTestId('pipeline-run-on-cloud').click();
     await expect(window.getByTestId('pipeline-run-on-blocked')).toHaveCount(0);
-    // A task's cloud run names its owner too, whose cloud worktree it uses.
     await pickOwner(window);
     await window.getByTestId('pipeline-trigger-modal-run').click();
-    // The refusal shows in the dialog's error banner.
     await expect(window.getByText("isn't on GitHub")).toBeVisible();
     expect(cloud.state.starts).toHaveLength(1);
 
-    // On GitHub (pushes go to a local repository instead), with a commit
-    // GitHub doesn't have and an uncommitted change.
     const remote = mkdtempSync(path.join(os.tmpdir(), 'run-on-cloud-remote-'));
     execFileSync('git', ['init', '--bare', '-q', remote]);
     try {
       git('remote', 'remove', 'origin');
-    } catch {
-      // The seed may have no origin.
-    }
+    } catch {}
     git('remote', 'add', 'origin', 'https://github.com/acme/app.git');
-    // The user's own URL rewriting (trusted), so pushes stay on this machine.
     git(
       'config',
       `url.${remote}.pushInsteadOf`,
@@ -285,8 +243,6 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
       }).trim();
     expect(remoteHead()).not.toBe(head);
 
-    // A configured push URL that isn't the GitHub repository the cloud reads
-    // is refused before any warning: a push could publish the branch there.
     git(
       'config',
       'remote.origin.pushurl',
@@ -297,7 +253,6 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
       window.getByText('pushes somewhere other than its GitHub repository'),
     ).toBeVisible();
     git('config', '--unset', 'remote.origin.pushurl');
-    // So is a second URL on origin, which git pushes to as well.
     git(
       'config',
       '--add',
@@ -310,7 +265,6 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     ).toBeVisible();
     git('config', '--unset', 'remote.origin.url', 'someone/else');
 
-    // The dialog warns first; cancelling pushes nothing and starts nothing.
     await window.getByTestId('pipeline-trigger-modal-run').click();
     const warning = window.getByTestId('cloud-run-checkout-dialog');
     await expect(warning).toBeVisible();
@@ -321,8 +275,6 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     expect(remoteHead()).not.toBe(head);
     expect(cloud.state.starts).toHaveLength(1);
 
-    // A commit made after the warning was shown: confirming refuses, and
-    // neither commit is pushed.
     await window.getByTestId('pipeline-trigger-modal-run').click();
     await expect(warning).toBeVisible();
     commit('Made after the warning');
@@ -333,8 +285,6 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     await warning.getByTestId('cloud-run-checkout-cancel').click();
     head = git('rev-parse', 'HEAD');
 
-    // Another branch at the same commit while the warning is shown: the
-    // confirmation names the branch too, so it refuses and pushes nothing.
     await window.getByTestId('pipeline-trigger-modal-run').click();
     await expect(warning).toBeVisible();
     git('checkout', '-q', '-b', 'same-commit-elsewhere');
@@ -352,9 +302,6 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     git('checkout', '-q', branch);
     git('branch', '-q', '-D', 'same-commit-elsewhere');
 
-    // Confirmed: exactly the confirmed commit is pushed, then the start names
-    // it at the pushed head; while its cloud worktree is set up the warning
-    // closes and the same start goes again.
     cloud.state.preparing = 1;
     await window.getByTestId('pipeline-trigger-modal-run').click();
     await expect(warning).toBeVisible();
@@ -376,14 +323,11 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
       definitionId: cloud.curatedId,
     });
     expect(cloud.state.starts[1].scope).not.toHaveProperty('workspaceId');
-    // One launch: every send of it carried the same key.
     expect(cloud.state.preparingStarts[0]._meta.idempotencyKey).toBe(
       cloud.state.starts[1]._meta.idempotencyKey,
     );
-    // Nothing ran on this computer for it.
     expect((await listExecutions(window)).length).toBe(before + 2);
 
-    // Opens the Run dialog for the task's cloud run and presses Run.
     const runTaskInCloud = async () => {
       await openRunDialog(window, app, CLOUD_WORKFLOW);
       await window.getByTestId('pipeline-run-location-current-task').click();
@@ -392,10 +336,6 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
       await window.getByTestId('pipeline-trigger-modal-run').click();
     };
 
-    // While a cloud worktree is set up, the dialog's settings stay as sent,
-    // and the resends go at the branch the first send named, even for a
-    // clean, pushed task that needed no warning: once the task moves to
-    // another branch, at the same commit, the next resend is refused.
     rmSync(path.join(worktreePath, 'scratch.txt'));
     cloud.state.preparing = 5;
     const waitedFrom = cloud.state.preparingStarts.length;
@@ -423,10 +363,6 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     git('checkout', '-q', branch);
     git('branch', '-q', '-D', 'moved-while-waiting');
 
-    // Once a send of it was resent while the cloud worktree was set up, the
-    // launch keeps its first checkout whatever comes back in between: after
-    // a refusal that keeps its key, a task moved to another branch is
-    // refused rather than sent under that key.
     cloud.state.preparing = 1;
     cloud.state.signedOut = 1;
     await runTaskInCloud();
@@ -447,8 +383,6 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     git('branch', '-q', '-D', 'moved-after-refusal');
     writeFileSync(path.join(worktreePath, 'scratch.txt'), 'not committed\n');
 
-    // Closing the Run dialog while a cloud worktree is set up stops asking:
-    // no further start goes out. (The uncommitted file still asks first.)
     cloud.state.preparing = 5;
     await openRunDialog(window, app, CLOUD_WORKFLOW);
     await window.getByTestId('pipeline-run-location-current-task').click();
@@ -461,7 +395,6 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
       timeout: 30_000,
     });
     await expect(warning).toBeHidden();
-    // Nothing else can start meanwhile; Cancel stays available.
     await expect(
       window.getByTestId('pipeline-trigger-modal-run'),
     ).toBeDisabled();
@@ -474,15 +407,7 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     expect(cloud.state.preparingStarts).toHaveLength(asked);
     expect(cloud.state.starts).toHaveLength(2);
 
-    // Closed while a resend is out: that start may yet be recorded, so the
-    // launch stays. Running the same workflow again, while it is still out
-    // and once its answer was lost, resends it under its key; the person is
-    // told it may have started.
     cloud.state.preparing = 1;
-    // Runs the task's cloud run again and checks the resend went under the
-    // held key. The count is read before Run is pressed: the resend leaves
-    // in the click's handler, so its refusal can be in before the click
-    // returns.
     const resendsUnderItsKey = async () => {
       const refused = cloud.state.refusedStarts.length;
       await runTaskInCloud();
@@ -516,12 +441,169 @@ test('Run on keeps each destination on this computer and starts a cloud run in t
     ).toBeVisible({ timeout: 15_000 });
     await resendsUnderItsKey();
 
-    // The choice is remembered for this workflow.
     await openRunDialog(window, app, CLOUD_WORKFLOW);
     await expect(window.getByTestId('pipeline-run-on-cloud')).toBeChecked();
     await window.getByTestId('pipeline-trigger-modal-cancel').click();
   } finally {
     await closeCanopy(electronApp, userDataDir);
     await cloud.close();
+  }
+});
+
+const SCHEDULE_ID = 'streak-schedule';
+const PIPELINE_ID = 'streak-check';
+const WORKFLOW = 'Nightly report';
+
+function pipelineYaml(marker) {
+  return [
+    `name: ${WORKFLOW}`,
+    'on: dispatch',
+    'scope: [global]',
+    'jobs:',
+    '  check:',
+    '    steps:',
+    `      - run: cat "${marker.replaceAll('\\', '/')}"`,
+    '',
+  ].join('\n');
+}
+
+function schedule(now) {
+  return {
+    version: 1,
+    id: SCHEDULE_ID,
+    name: WORKFLOW,
+    enabled: false,
+    schedule: { kind: 'cron', expression: '0 3 * * *', timezone: 'local' },
+    action: {
+      type: 'worktree_pipeline',
+      target: { kind: 'global' },
+      pipelineId: PIPELINE_ID,
+      pipelineSource: 'user',
+      pipelineName: WORKFLOW,
+    },
+    createdAt: now,
+    updatedAt: now,
+    failureCount: 0,
+  };
+}
+
+async function routine(window) {
+  return window.evaluate(async (id) => {
+    const snapshot = await window.api.automations.list();
+    return snapshot.activities.find((activity) => activity.id === id) ?? null;
+  }, SCHEDULE_ID);
+}
+
+async function runOnce(window, expected) {
+  const before = (await routine(window))?.lastRunAt ?? null;
+  const started = await window.evaluate(
+    (id) => window.api.automations.runNow({ id }),
+    SCHEDULE_ID,
+  );
+  expect(started.ok, JSON.stringify(started)).toBe(true);
+  await expect
+    .poll(
+      async () => {
+        const current = await routine(window);
+        return current && current.lastRunAt !== before
+          ? current.lastResult?.status
+          : null;
+      },
+      { timeout: 60_000 },
+    )
+    .toBe(expected);
+  return routine(window);
+}
+
+function noticeToast(window) {
+  return window.locator('[data-toast-id]').filter({
+    has: window.getByTestId('schedule-failure-notice-open'),
+  });
+}
+
+async function openLibraryRow(app) {
+  await app.openPipelinesPage();
+  await app.searchWorkflowsLibrary(WORKFLOW);
+  const row = app.workflowsLibraryAutomationRow(SCHEDULE_ID);
+  await expect(row).toBeVisible();
+  return row;
+}
+
+test('A schedule that fails three runs in a row tells the person once per streak', async () => {
+  test.setTimeout(240_000);
+  const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'schedule-streak-'));
+  const markerDir = mkdtempSync(path.join(os.tmpdir(), 'schedule-marker-'));
+  const marker = path.join(markerDir, 'ok.txt');
+  const now = new Date().toISOString();
+  seedStoredPipeline({
+    userDataDir,
+    id: PIPELINE_ID,
+    name: WORKFLOW,
+    yaml: pipelineYaml(marker),
+  });
+  seedAutomations({ userDataDir, activities: [schedule(now)] });
+
+  let launched = await launchCanopyApp({ userDataDir });
+  try {
+    let { window, app } = launched;
+    const open = window.getByTestId('schedule-failure-notice-open');
+
+    await runOnce(window, 'failure');
+    const second = await runOnce(window, 'failure');
+    expect(second).toMatchObject({ failureCount: 2 });
+    await expect(open).toHaveCount(0);
+
+    const third = await runOnce(window, 'failure');
+    expect(third.failureCount).toBe(3);
+    expect(typeof third.failureStreakStartedAt).toBe('string');
+    await expect(open).toHaveCount(1, { timeout: 15_000 });
+    const toast = noticeToast(window);
+    await expect(toast).toContainText(WORKFLOW);
+    await expect(toast).toContainText('3 runs in a row');
+    const row = await openLibraryRow(app);
+    await expect(row.getByTestId('workflows-library-failing')).toBeVisible();
+
+    await open.click();
+    await expect(window.getByTestId('workflow-edit-shell')).toBeVisible();
+
+    const fourth = await runOnce(window, 'failure');
+    expect(fourth).toMatchObject({
+      failureCount: 4,
+      failureStreakStartedAt: third.failureStreakStartedAt,
+    });
+    await expect(await openLibraryRow(app)).toContainText(
+      'Failed the last 4 runs',
+    );
+    await expect(open).toHaveCount(0);
+
+    await closeCanopy(launched.electronApp, userDataDir, {
+      keepUserData: true,
+    });
+    launched = await launchCanopyApp({ userDataDir });
+    ({ window, app } = launched);
+    const reopened = window.getByTestId('schedule-failure-notice-open');
+    const reopenedRow = await openLibraryRow(app);
+    const badge = reopenedRow.getByTestId('workflows-library-failing');
+    await expect(badge).toBeVisible();
+    await expect(reopenedRow).toContainText('Failed the last 4 runs');
+    await expect(reopened).toHaveCount(0);
+
+    writeFileSync(marker, 'ok\n');
+    const success = await runOnce(window, 'success');
+    expect(success.failureCount).toBe(0);
+    expect(success.failureStreakStartedAt).toBeUndefined();
+    await expect(badge).toHaveCount(0);
+
+    rmSync(marker);
+    await runOnce(window, 'failure');
+    await runOnce(window, 'failure');
+    await expect(reopened).toHaveCount(0);
+    const again = await runOnce(window, 'failure');
+    expect(again.failureStreakStartedAt).not.toBe(third.failureStreakStartedAt);
+    await expect(reopened).toHaveCount(1, { timeout: 15_000 });
+    await expect(badge).toBeVisible();
+  } finally {
+    await closeCanopy(launched.electronApp, userDataDir).catch(() => undefined);
+    rmSync(markerDir, { recursive: true, force: true });
   }
 });

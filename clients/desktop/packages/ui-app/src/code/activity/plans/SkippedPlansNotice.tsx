@@ -1,11 +1,6 @@
 import type { JSX } from 'react';
 import { Notice } from '@canopy/ui-shared/components';
 
-/**
- * Plans stored for a worktree that couldn't be read, so the list leaves them
- * out (CAN-6695). Their records stay on disk as they were. Shared by the
- * desktop and Portal Plans sections; nothing renders without a count.
- */
 export function SkippedPlansNotice({
   count,
 }: {

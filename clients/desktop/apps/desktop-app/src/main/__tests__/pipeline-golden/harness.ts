@@ -1,37 +1,13 @@
-// CAN-5061 golden callers: thin drivers for the desktop IPC handlers and agent
-// actions, so every golden reaches pipelines through the
-// same entry point a real caller uses.
 import { EventEmitter } from 'node:events';
-import type { PipelineDefinitionService } from '@canopy/core-runtime/node/pipeline';
 import { windowAgentInterfacePort } from '../../agent-host-adapters/window-agent-interface-port';
 import type { CanopyInjectedToolRuntime } from '../../canopy-tools/core';
 import type { WorktreeActionRuntime } from '../../canopy-tools/worktree-actions';
 import { GOLDEN_WORKSPACE_ID, GOLDEN_WORKTREE_ID } from './world';
 
-const unusedDefinitionMethod = (): never => {
-  throw new Error('unused pipeline definition method');
-};
-
-export const unusedPipelineDefinitionMethods = {
-  setRemoteLink: unusedDefinitionMethod,
-  clearRemoteLinks: unusedDefinitionMethod,
-  storedRevision: unusedDefinitionMethod,
-  remoteLinks: unusedDefinitionMethod,
-  upsertText: unusedDefinitionMethod,
-} satisfies Pick<
-  PipelineDefinitionService,
-  | 'setRemoteLink'
-  | 'clearRemoteLinks'
-  | 'storedRevision'
-  | 'remoteLinks'
-  | 'upsertText'
->;
-
 export type GoldenIpcHandler = (event: unknown, ...args: unknown[]) => unknown;
 
 const goldenIpcHandlers = new Map<string, GoldenIpcHandler>();
 
-/** Called by the test's `jest.mock('../../ipc/register')` factory. */
 export function registerGoldenIpcHandler(
   channel: string,
   handler: GoldenIpcHandler,
@@ -39,7 +15,6 @@ export function registerGoldenIpcHandler(
   goldenIpcHandlers.set(channel, handler);
 }
 
-/** The sender id of this computer's own window in `invokeIpc`. */
 const LOCAL_WINDOW_SENDER = 1;
 
 export function invokeIpc(
@@ -49,10 +24,6 @@ export function invokeIpc(
   return invokeIpcFromSender(LOCAL_WINDOW_SENDER, channel, ...args);
 }
 
-/**
- * `invokeIpc` from another sender, such as a Remote Control bridge window a
- * test maps to a controller.
- */
 export function invokeIpcFromSender(
   senderId: number,
   channel: string,
@@ -80,10 +51,6 @@ export function goldenWorktreeActionRuntime(
   };
 }
 
-/**
- * Run one `DispatchAction` call through the desktop agent action surface and
- * return the parsed tool result. `signal` is the turn's Stop.
- */
 export async function dispatchAgentAction(
   action: Record<string, unknown>,
   worktreeRuntime: WorktreeActionRuntime,
@@ -113,11 +80,6 @@ export async function dispatchAgentAction(
   }
 }
 
-/**
- * Electron's `utilityProcess.fork`, served in process: the real pipeline
- * process host worker runs over a message channel, so steps spawn real
- * child processes exactly as the desktop host does.
- */
 export function forkGoldenUtilityProcess(): EventEmitter {
   const child = new EventEmitter();
   const parentPort = new EventEmitter();

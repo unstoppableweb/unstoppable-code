@@ -1,6 +1,3 @@
-// Persistence contract behind detected-plans:scan and detected-plans:update:
-// the daemon's writer (CAN-9910), its clear of a deleted worktree's file
-// (CAN-4494) and main's display read, all on the same file.
 import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +12,6 @@ jest.mock('../lib/resolve-worktree', () => ({
 
 const projectId = 'project';
 const worktreeId = 'worktree';
-// The daemon's writer over the same resolved file main reads.
 const writer = createDetectedPlansWriter((project, worktree) =>
   resolveDetectedPlansFilePath(project, worktree),
 );
@@ -25,7 +21,6 @@ const appendDetectedPlans = (
 const updateDetectedPlan = (
   ...args: Parameters<typeof writer.update>
 ): Promise<DetectedPlanEntry[]> => writer.update(...args);
-// The daemon's clear of a deleted worktree's file (core.plan.detected.clear).
 const clearDetectedPlans = (): Promise<boolean> => writer.clear(filePath);
 function entry(
   id: string,
@@ -276,9 +271,6 @@ test('valid UTF-8 paths, including literal replacement characters, stay mutable'
   await expect(fs.readFile(filePath)).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
-// The clear shares the writer's per-file queue, and the daemon runs it only
-// under the fence's dataCleanup hold, which admits no other daemon write
-// until it is released.
 test('append, update and append share the writer per-file queue ordering', async () => {
   await Promise.all([
     appendDetectedPlans(projectId, worktreeId, [entry('first')]),

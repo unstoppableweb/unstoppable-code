@@ -17,7 +17,6 @@ export interface AuthenticatedCloudPageIpc {
   ): Promise<unknown>;
 }
 
-/** Strict objects never retry through the legacy string overload. */
 export function createAuthenticatedCloudPageApi(
   ipc: AuthenticatedCloudPageIpc,
 ): Pick<CanopyApi, 'openAuthenticatedCloudPage'> {

@@ -1,8 +1,9 @@
 import type { IPCResult } from '@canopy/execution-engine/types/pipeline';
+import { unlistedSkillFiles } from '@canopy/desktop-shared/lib/custom-skill-action-files';
 import type { SkillFilesResponse } from '@canopy/desktop-shared/types/skills';
 
 type SupportingFilePathsResult =
-  | { success: true; paths: string[] }
+  | { success: true; paths: string[]; unlisted: string }
   | { success: false; error: string };
 
 export function resolveSupportingFilePaths(
@@ -16,16 +17,11 @@ export function resolveSupportingFilePaths(
         'Failed to load supporting files. Saving is disabled to protect existing files.',
     };
   }
-  if (result.data.truncated) {
-    return {
-      success: false,
-      error:
-        'This skill has too many files to load safely. Saving is disabled to protect files that were not listed.',
-    };
-  }
+  const { files, truncated, folder } = result.data;
   return {
     success: true,
-    paths: result.data.files.filter((filePath) => filePath !== 'SKILL.md'),
+    paths: truncated ? [] : files.filter((path) => path !== 'SKILL.md'),
+    unlisted: truncated ? unlistedSkillFiles(folder) : '',
   };
 }
 
@@ -43,7 +39,6 @@ export function isSkillEditorSaveEnabled(input: {
   );
 }
 
-/** The skill editor's saveable fields, for detecting unsaved changes. */
 export interface SkillEditorSnapshotInput {
   name: string;
   description: string;
@@ -52,10 +47,6 @@ export interface SkillEditorSnapshotInput {
   files: ReadonlyArray<{ path: string; content: string; editable: boolean }>;
 }
 
-/**
- * A comparable fingerprint of the editor's fields. The editor has unsaved
- * changes when its current fingerprint differs from the loaded one.
- */
 export function skillEditorSnapshot(input: SkillEditorSnapshotInput): string {
   return JSON.stringify([
     input.name,

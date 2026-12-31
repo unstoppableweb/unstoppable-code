@@ -45,7 +45,6 @@ const WATCHERS_FIELD = {
   description: `Up to ${ENVIRONMENT_MAX_INLINE_WATCHERS} watchers armed with the message: each { label?, followUpInstruction? } notifies this chat when the target chat finishes the turn this action starts.`,
 };
 
-/** The environment actions' catalog rows for one brand. */
 export function environmentActionCatalog(
   brand: AgentActionBrand,
 ): readonly EnvironmentCatalogEntry[] {
@@ -230,11 +229,6 @@ export function environmentActionCatalog(
   ];
 }
 
-/**
- * The environment actions' DispatchAction payload properties. Without a
- * placement (no chat.create) `placement` is omitted: an empty `enum` is not
- * valid JSON Schema.
- */
 export function environmentDispatchJsonSchema(
   placements: readonly AgentChatCreatePlacement[],
 ): AgentActionFamilyJsonSchema {

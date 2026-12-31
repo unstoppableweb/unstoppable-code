@@ -19,34 +19,17 @@ import {
 } from '@/lib/invocableMentionIndex';
 import { SHARED_PLUGINS_CHANGED_EVENT } from './useSharedMarketplaceShares';
 
-/**
- * One cache of what the chat-side Share entry points need (CAN-3611), shared
- * by every mention, artifact card, rail row and nudge in a renderer.
- *
- * Nothing loads until a surface asks (`useChatShareData(true)`); after that
- * the cache stays subscribed to the events that can change an answer. Local
- * inventory and the account-specific audience are tracked separately so a
- * failed audience request never blocks resolving what can be shared.
- */
-
-/** Dispatched on `window` when installed skills change. */
 const SKILLS_CHANGED_EVENT = 'canopy:skills-changed';
 
 export interface ChatShareData {
-  /** `null` until loaded, and again after a failed load. */
   installedSkills: readonly InstalledSkillInfo[] | null;
-  /** Cache-only marketplaces; `null` until loaded or after a failed load. */
   marketplaces: readonly MarketplaceInfo[] | null;
-  /** True once a local load has settled, even if it failed. */
   localSettled: boolean;
   skillsSettled: boolean;
   marketplacesSettled: boolean;
   skillAudienceReady: boolean;
-  /** This account's visible plugin shares; `null` while unknown. */
   sharedPlugins: readonly SharedPluginSummary[] | null;
-  /** Connected cloud account, or `null` when signed out or unresolved. */
   accountId: string | null;
-  /** All provider rows of the invocable inventory, for the activity rail. */
   inventoryEntries: readonly InvocableInventoryEntry[] | null;
   mentionIndex: InvocableMentionIndex | null;
 }
@@ -76,7 +59,6 @@ let inventoryGeneration = 0;
 let inventorySignature = '';
 let audienceLoad: Promise<void> | null = null;
 let audienceFailed = false;
-/** Bumped on every identity change so a late response is discarded. */
 let audienceGeneration = 0;
 
 function setState(patch: Partial<ChatShareData>): void {
@@ -138,8 +120,6 @@ function loadInventory(): Promise<void> {
       .catch(() => null);
     if (generation !== inventoryGeneration) return;
     if (!result?.success || !result.data) return;
-    // Keep the shown rows while the backend serves an empty placeholder
-    // during a rebuild, as `useInvocableInventory` does.
     if (result.data.rebuilding && result.data.entries.length === 0) return;
     const signature = JSON.stringify(result.data.entries);
     if (signature === inventorySignature && state.inventoryEntries) return;
@@ -203,7 +183,6 @@ function loadAudience(): Promise<void> {
   return tracked;
 }
 
-/** Re-reads installed skills and marketplaces, superseding any load in flight. */
 function refreshLocal(): void {
   if (!shareStarted) return;
   localLoad = null;
@@ -222,7 +201,6 @@ function refreshInventory(): void {
   void loadInventory();
 }
 
-/** Re-reads who the account's plugins are shared with. */
 export function refreshChatShareAudience(): void {
   if (!shareStarted) return;
   audienceGeneration += 1;
@@ -231,7 +209,6 @@ export function refreshChatShareAudience(): void {
   void loadAudience();
 }
 
-/** Re-reads everything a completed share or a closed dialog can change. */
 export function refreshChatShareData(): void {
   refreshLocal();
   refreshChatShareAudience();
@@ -239,7 +216,6 @@ export function refreshChatShareData(): void {
 
 function handleIdentityChanged(): void {
   if (!shareStarted) return;
-  // Drop the previous account's audience before the new one loads.
   audienceGeneration += 1;
   audienceLoad = null;
   setState({
@@ -254,7 +230,6 @@ function handleIdentityChanged(): void {
       }) ?? null,
   });
   void loadAudience();
-  // A skill's author-side link is stored per account.
   refreshLocal();
 }
 
@@ -263,7 +238,6 @@ function handleInventoryChanged(): void {
   refreshLocal();
 }
 
-/** One set of subscriptions for the renderer, whichever part starts first. */
 function subscribeEvents(): void {
   if (unsubscribeEvents) return;
   const unsubscribeInventory = window.invocableInventory?.onChanged(
@@ -292,11 +266,8 @@ function subscribeEvents(): void {
   };
 }
 
-/** Installed skills, marketplaces and the account's audience. */
 function startShareData(): void {
   if (shareStarted) {
-    // Retry only failures when a surface returns or a new pending use arrives.
-    // In-flight loads are shared; successful caches and signed-out state stay cached.
     if (
       !localLoad &&
       state.localSettled &&
@@ -312,7 +283,6 @@ function startShareData(): void {
   void loadAudience();
 }
 
-/** The invocable inventory only: local, and needed to list a chat's usage. */
 function startInventory(): void {
   if (inventoryStarted) return;
   inventoryStarted = true;
@@ -320,7 +290,6 @@ function startInventory(): void {
   void loadInventory();
 }
 
-/** Starts the cache and resolves once the local inventory load has settled. */
 export async function loadChatShareLocalData(
   kind?: 'skill' | 'plugin',
 ): Promise<ChatShareData> {
@@ -346,10 +315,6 @@ export async function loadChatShareLocalData(
   return state;
 }
 
-export function getChatShareData(): ChatShareData {
-  return state;
-}
-
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   return (): void => {
@@ -361,10 +326,6 @@ function getSnapshot(): ChatShareData {
   return state;
 }
 
-/**
- * The shared cache. Pass `false` while the surface has nothing to resolve so
- * a transcript full of mentions costs nothing until one is opened.
- */
 export function useChatShareData(
   active: boolean,
   retryKey?: string,
@@ -379,10 +340,6 @@ function getMentionIndexSnapshot(): InvocableMentionIndex | null {
   return state.mentionIndex;
 }
 
-/**
- * The mention index over every provider's inventory rows. Reads the local
- * inventory cache only; it never loads skills, marketplaces or the account.
- */
 export function useChatMentionIndex(): InvocableMentionIndex | null {
   useEffect(() => {
     startInventory();

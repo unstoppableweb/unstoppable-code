@@ -71,6 +71,7 @@ import { BotHeldTaskSpecimen } from './componentsLabBotHeldTask';
 import { BotDecisionLineSpecimen } from './componentsLabBotDecisionLine';
 import { BotApprovalLineSpecimen } from './componentsLabBotApprovalLine';
 import { BotWorkLineSpecimen } from './componentsLabBotWorkLine';
+import { PipelineRunResumeSpecimen } from './componentsLabRunResume';
 import {
   BotModeIntroSpecimen,
   BotModeNudgeSpecimen,
@@ -103,6 +104,7 @@ import {
   ArchiveRecoveryListSpecimen,
   WorktreeRecoverySpecimen,
   ProjectDeletionRecoverySpecimen,
+  ProjectRepositoriesDeletionSpecimen,
 } from './componentsLabArchiveRecovery';
 import {
   CloudCopyGitUncheckedSpecimen,
@@ -155,22 +157,10 @@ export interface ComponentsLabEntry {
   readonly id: string;
   readonly name: string;
   readonly group: ComponentsLabGroup;
-  /** One sentence: what it is for and the rule it carries. */
   readonly note: string;
-  /** Where the shared component lives. */
   readonly source: string;
-  /**
-   * The exported components the sheet documents, when a source file's name
-   * is not one of them (`Field.tsx` exports `TextInput`). They lead the
-   * sheet's import line and are searched as names.
-   */
   readonly components?: readonly string[];
-  /** The pull requests that unified it. */
   readonly prs: readonly number[];
-  /**
-   * A stageshow stage: the component in a believable Canopy window with a
-   * short cursor story, above the exhaustive specimen sheet.
-   */
   readonly Stage?: () => JSX.Element;
   readonly View: () => JSX.Element;
 }
@@ -401,7 +391,7 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'progress',
     name: 'Progress',
     group: 'Unified',
-    note: 'ProgressBar (6px, label and value above it), ProgressRing (16px) inside a small control, and ProgressSteps as 12px status glyphs; tones, never colors. SegmentsBar is the stacked share beside them: chart colors, for data, not for work in progress.',
+    note: 'ProgressBar (6px) shows a label and value. ProgressRing comes in 16px and 24px sizes. ProgressSteps uses 12px status glyphs. All three use tones. SegmentsBar uses chart colors to show shares of a total.',
     source: 'packages/ui-shared/src/primitives/Progress.tsx',
     prs: [7358, 7364, 7365],
     View: ProgressSpecimen,
@@ -542,6 +532,16 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     View: BotWorkLineSpecimen,
   },
   {
+    id: 'pipeline-run-resume',
+    name: 'Resume a paused run',
+    group: 'Unified',
+    note: 'The Resume control of a run’s details, in the paused notice and among the run’s actions: ready, resuming, and while another action runs.',
+    source:
+      'packages/ui-app/src/code/activity/pipeline/PipelineRunResumeButton.tsx',
+    prs: [15666],
+    View: PipelineRunResumeSpecimen,
+  },
+  {
     id: 'bot-approval-line',
     name: 'Bot Waiting for you row',
     group: 'Unified',
@@ -572,7 +572,7 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'bot-mode-intro',
     name: 'Bot modes tip',
     group: 'Unified',
-    note: 'The one-time Bot modes tip among a chat\'s messages: Settings, Not now and Switch to the friendly typed AUTOPILOT confirmation, and a × that ends it; saving and the "Mode changed to Autopilot by you." line after it.',
+    note: 'The one-time Bot modes tip among a chat\'s messages: Settings, Not now and Switch to the friendly typed AUTOPILOT confirmation, and a × that ends it; saving and the "Mode changed to Autopilot by you." line after it. Also the Bot mode setting in a Bot\'s settings: normal, under an organization limit, a failed save and a failed load.',
     source: 'packages/ui-app/src/bots/bot-mode/BotModeIntroCard.tsx',
     prs: [],
     View: BotModeIntroSpecimen,
@@ -644,7 +644,7 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'bot-empty-state',
     name: 'Bot empty state',
     group: 'Unified',
-    note: "An empty Bot chat on desktop and the web Portal (CAN-10615): the Bot's job, when it starts, where it works, its mode and where it answers, with pencils into settings where the Bot can be changed.",
+    note: "An empty Bot chat shows the Bot's name, avatar and description or first message prompt. Desktop also offers a name edit button and the current mode when available.",
     source: 'packages/ui-app/src/bots/BotEmptyState.tsx',
     prs: [],
     View: BotEmptyStateSpecimen,
@@ -677,7 +677,7 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     id: 'worktree-row-trailing',
     name: 'Worktree row trailing cluster',
     group: 'Unified',
-    note: 'The compact worktree row’s right end in every combination of title length, Bot badge, live status, merged state, archive badge, age and line changes, at narrow and wide sidebar widths.',
+    note: 'The compact worktree row’s right end in every combination of title length, Bot badge, live status, pull request state, archive badge, pin and line changes, at narrow and wide sidebar widths.',
     source: 'packages/ui-shared/src/components/WorktreeRow.tsx',
     prs: [14533],
     View: WorktreeRowTrailingSpecimen,
@@ -845,6 +845,16 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
       'packages/ui-shared/src/components/ProjectDeletionDiscardDialog.tsx',
     prs: [9361],
     View: ProjectDeletionRecoverySpecimen,
+  },
+  {
+    id: 'project-repositories-deletion',
+    name: 'Delete a project with repositories in its folder',
+    group: 'Unified',
+    note: "The confirmation before a project's own folder is deleted with Git repositories in it: checking, one, two and many repositories, an unfinished check, deleting and a changed list. The person types the project's name first. Callbacks only close the fixture.",
+    source:
+      'packages/ui-shared/src/components/ProjectRepositoriesDeletionDialog.tsx',
+    prs: [],
+    View: ProjectRepositoriesDeletionSpecimen,
   },
   {
     id: 'cloud-copy-plugin',
@@ -1128,9 +1138,9 @@ export const COMPONENTS_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   },
   {
     id: 'onboarding-bot-identity',
-    name: 'First-run Make it yours',
+    name: 'Bot name and avatar fields',
     group: 'Unified',
-    note: 'The Orchestrator’s name and avatar in first run: the name field with suggestions (the step draws them at random and fills the field with the first), tile avatars in a circle with Shuffle, and Describe one when a generator is passed. As it opens, cleared, picked, taken name, failed save, saving, a long name and no generator.',
+    note: 'A Bot’s name and avatar in the New Bot setup: the name field with suggestions (the host draws them at random), tile avatars in a circle with Shuffle, and Describe one when a generator is passed. As it opens, cleared, picked, taken name, failed save, saving, a long name and no generator.',
     source:
       'packages/ui-shared/src/components/onboarding/OnboardingBotIdentity.tsx',
     components: ['OnboardingBotIdentity'],

@@ -37,22 +37,12 @@ import {
 } from './feature-gate';
 import { memberOrganizationsNow, type MemberOrganizations } from './owners';
 
-// CAN-9911: main's client for the skill suggestions core-daemon owns, on
-// every platform. The daemon is the single writer of the state file; this
-// client sends each of main's writes as its own typed instruction. No
-// fallback: an outage shows no banner and fails a resolution or a scan.
 export const DAEMON_SKILL_SUGGESTION_PLATFORMS = {
   darwin: true,
   linux: true,
   win32: true,
 } as const;
 
-export interface WorkspacePurgeResult {
-  suggestionsRemoved: number;
-  matchesRemoved: number;
-}
-
-/** What a decided resolution reports for telemetry. */
 export interface SkillSuggestionResolveResult {
   resolved: boolean;
   action: {
@@ -61,13 +51,7 @@ export interface SkillSuggestionResolveResult {
   } | null;
 }
 
-/**
- * The state writes main's scan pass and backfill make, each one typed.
- * `epoch` is the gate epoch the work started under; the daemon refuses a
- * write (`applied: false`) once the gate closed or moved since.
- */
 export interface SkillSuggestionStatePort {
-  /** The gate epoch now; work captures it when it starts. */
   epoch(): number;
   readScanState(): Promise<CatalogSkillSuggestionScanState>;
   expireStale(
@@ -75,11 +59,6 @@ export interface SkillSuggestionStatePort {
     now: number,
     organizations: MemberOrganizations,
   ): Promise<{ applied: boolean; expiredIds: string[] }>;
-  /**
-   * Purges every workspace the state names that no longer exists: a
-   * deletion whose purge never reached the daemon. Kept and retried like a
-   * purge; the first call of a run always sends it first.
-   */
   purgeMissingWorkspaces(): Promise<void>;
   markScanned(epoch: number, partition: string, at: number): Promise<boolean>;
   commitScan(
@@ -110,13 +89,9 @@ export interface SkillSuggestionClient extends SkillSuggestionStatePort {
     windowId: number,
   ): Promise<SkillSuggestionResolveResult>;
   matchTurn(epoch: number, turn: SurfacingTurn): Promise<void>;
-  /** Kept and retried before any later call until the daemon has it. */
   resetForPreferenceOff(): Promise<void>;
-  /** Kept and retried before any later call until the daemon has it. */
-  purgeWorkspace(workspaceId: string): Promise<WorkspacePurgeResult>;
-  /** A disposed chat session's pending banner goes. */
+  purgeWorkspace(workspaceId: string): Promise<void>;
   clear(origin: SkillSuggestionOrigin): void;
-  /** Chats with a pending banner, from the daemon's events. */
   pendingOrigins(): SkillSuggestionOrigin[];
   subscribe(listener: (event: SkillSuggestionChangedEvent) => void): () => void;
 }
@@ -128,19 +103,15 @@ export interface SkillSuggestionClientDeps {
   subscribeGate: (listener: () => void) => () => void;
   organizations: () => MemberOrganizations;
   subscribeOrganizations: (listener: () => void) => () => void;
-  /** Workspaces that exist; null when they could not be read. */
   existingWorkspaces?: () => Promise<ReadonlySet<string> | null>;
-  /** First backoff of a queued purge's retry (tests shorten it). */
   purgeRetryMs?: number;
 }
 
 type Session = ElectronDaemonSession<ElectronDaemonClient>;
 
-/** Backoff for a queued purge the daemon has not acknowledged yet. */
 const PURGE_RETRY_MIN_MS = 5_000;
 const PURGE_RETRY_MAX_MS = 5 * 60_000;
 
-/** Workspaces purged this run that a restarted daemon is told about. */
 const RECENT_PURGES_MAX = 1024;
 
 const originKey = (origin: SkillSuggestionOrigin): string =>
@@ -157,10 +128,6 @@ const organizationList = (
     .sort((a, b) => a.id.localeCompare(b.id))
     .slice(0, CORE_CATALOG_SKILL_SUGGESTION_MAX_ORGANIZATIONS);
 
-/**
- * A prompt shape as the state keeps it: the registry reads back at most 200
- * tokens and 50 tools per member, so no longer shape ever reaches the daemon.
- */
 const boundedShape = (shape: {
   tokens: readonly string[];
   tools: readonly string[];
@@ -169,11 +136,6 @@ const boundedShape = (shape: {
   tools: shape.tools.slice(0, 50),
 });
 
-/**
- * Every workspace that still exists, app-managed ones (Bots, review and
- * editor chats) included; `null` when either root cannot be read, so the
- * deletion catch-up never purges on a failed read.
- */
 async function existingWorkspaceIds(): Promise<ReadonlySet<string> | null> {
   try {
     const roots = await Promise.all(
@@ -195,7 +157,6 @@ async function existingWorkspaceIds(): Promise<ReadonlySet<string> | null> {
   }
 }
 
-/** Main's session on its daemon, refused for another data root's daemon. */
 async function openDaemonSession(signal: AbortSignal): Promise<Session> {
   const { authorityId, canonicalDataRoot } =
     await getElectronDaemonFilesContext();
@@ -230,10 +191,7 @@ export function createSkillSuggestionClient(
   const listeners = new Set<(event: SkillSuggestionChangedEvent) => void>();
   let stream: AbortController | null = null;
   let opened: Promise<Session> | null = null;
-  // Every gate change moves the epoch; work started before it is refused.
   let epoch = 0;
-  // Keep only delivery metadata across daemon reconnects, never banner text.
-  // A renderer cannot supply the issuing daemon or attest another window.
   const deliveries = new Map<
     string,
     {
@@ -244,9 +202,7 @@ export function createSkillSuggestionClient(
       shownBy?: number;
     }
   >();
-  // The configuration the daemon last acknowledged; null before any.
   let acked: string | null = null;
-  // The first configure of this main drops banners its old windows held.
   let resetSent = false;
   let watchOrganizations: (() => void) | null = null;
 
@@ -267,7 +223,6 @@ export function createSkillSuggestionClient(
       notify({ origin: changed });
       return;
     }
-    // A (re)opened stream may differ anywhere: every chat and list refetch.
     if (reopened) {
       for (const origin of [...previous.values(), ...pendingOrigins])
         notify({ origin });
@@ -306,18 +261,11 @@ export function createSkillSuggestionClient(
     }
   }
 
-  // Purges the daemon has not acknowledged yet (an opt-out, a deleted
-  // workspace), drained in order by one flush before any other call, so an
-  // outage at the moment of the purge never keeps the data.
   let resetsWanted = 0;
   let resetsDone = 0;
   const purges = new Set<string>();
-  const purged = new Map<string, WorkspacePurgeResult>();
   let flushing: Promise<void> | null = null;
-  // A deletion catch-up still to send; the first call of a run always has
-  // one, so nothing is read before it.
   let catchUpWanted = deps.existingWorkspaces !== undefined;
-  // Workspaces purged this run, passed to a restarted daemon.
   const recentPurges = new Set<string>();
   const rememberPurge = (workspaceId: string): void => {
     recentPurges.delete(workspaceId);
@@ -330,8 +278,6 @@ export function createSkillSuggestionClient(
   const purgesPending = (): boolean =>
     resetsDone !== resetsWanted || purges.size > 0 || catchUpWanted;
   async function flushPurges(client: ElectronDaemonClient): Promise<void> {
-    // A purge asked for while a flush runs is sent by the next round, and a
-    // caller never overtakes a flush still in flight.
     while (purgesPending() || flushing) {
       flushing ??= (async (): Promise<void> => {
         while (resetsDone !== resetsWanted) {
@@ -343,12 +289,9 @@ export function createSkillSuggestionClient(
           resetsDone = wanted;
         }
         for (const workspaceId of purges) {
-          purged.set(
-            workspaceId,
-            await client.instruction(
-              'core.catalog.skillSuggestion.purgeWorkspace',
-              { workspaceId },
-            ),
+          await client.instruction(
+            'core.catalog.skillSuggestion.purgeWorkspace',
+            { workspaceId },
           );
           rememberPurge(workspaceId);
           purges.delete(workspaceId);
@@ -373,18 +316,11 @@ export function createSkillSuggestionClient(
       await flushing;
     }
   }
-  /**
-   * Sends pending purges as soon as the daemon answers again, configuring
-   * a restarted daemon that refuses as unconfigured first. A failed attempt
-   * retries on a backoff (a resumed lease replays no registration), so an
-   * opt-out never waits for a call a closed gate never makes.
-   */
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   const retryMinMs = deps.purgeRetryMs ?? PURGE_RETRY_MIN_MS;
   let retryDelayMs = retryMinMs;
   function retryPurges(): void {
     if (!purgesPending()) return;
-    // A reconnect or gate change retries now, ahead of the backoff.
     if (retryTimer) {
       clearTimeout(retryTimer);
       retryTimer = null;
@@ -406,15 +342,11 @@ export function createSkillSuggestionClient(
     retryDelayMs = Math.min(retryDelayMs * 2, PURGE_RETRY_MAX_MS);
   }
 
-  // Runs at the acknowledged gate after any pending purge; a restarted
-  // daemon refuses as unconfigured and gets the gate again.
   async function call<T>(
     send: (client: ElectronDaemonClient) => Promise<T>,
   ): Promise<T> {
     const { client } = await session();
     await reconcile(client);
-    // A stream that just failed reopens on its backoff, never per call: a
-    // refused open would otherwise loop through the windows' refetches.
     if (!stream && !reopenTimer) openEvents(client);
     try {
       await flushPurges(client);
@@ -432,7 +364,6 @@ export function createSkillSuggestionClient(
     }
   }
   const flushed = (): Promise<void> => call(() => Promise.resolve());
-  /** Rethrows after arming the backoff retry of what stays queued. */
   const retryLater = (error: unknown): never => {
     scheduleRetry();
     throw error;
@@ -456,18 +387,13 @@ export function createSkillSuggestionClient(
         handle = events;
         let first = true;
         for await (const frame of events.frames) {
-          if (stream !== controller) return; // replaced: stale frames
+          if (stream !== controller) return;
           if (frame.kind !== 'item') continue;
-          // A stream that delivers is healthy: the reopen backoff restarts.
           reopenDelayMs = retryMinMs;
           onEvent(frame.item, first);
           first = false;
         }
-      } catch {
-        // Unreachable or replaced: the next call reopens it.
-      }
-      // Ended, not replaced: the mirror is stale. The next call reopens
-      // it, and so does a backoff retry (a resumed lease replays nothing).
+      } catch {}
       handle?.close();
       if (stream !== controller) return;
       stream = null;
@@ -485,8 +411,6 @@ export function createSkillSuggestionClient(
       if (stream) return;
       void session()
         .then(({ client }) => {
-          // A stream that just failed reopens on its backoff, never per call: a
-          // refused open would otherwise loop through the windows' refetches.
           if (!stream && !reopenTimer) openEvents(client);
         })
         .catch(() => scheduleReopen());
@@ -500,10 +424,7 @@ export function createSkillSuggestionClient(
       return Promise.reject(new Error('Core daemon unavailable'));
     opened ??= (async (): Promise<Session> => {
       const next = await deps.open(owner.signal);
-      // Membership changes reach the daemon without waiting for a call.
       if (!watchOrganizations) {
-        // Track the local membership independently of configure replies.
-        // A departure must reach windows even while a reconnect is pending.
         let membership = JSON.stringify(desired().organizations);
         watchOrganizations = deps.subscribeOrganizations(() => {
           const current = JSON.stringify(desired().organizations);
@@ -530,7 +451,6 @@ export function createSkillSuggestionClient(
     return pending;
   }
 
-  /** Pushes the gate or membership now, so banners drop without a call. */
   function push(): void {
     if (!opened) return;
     void opened
@@ -543,13 +463,11 @@ export function createSkillSuggestionClient(
   deps.subscribeGate(() => {
     epoch += 1;
     deliveries.clear();
-    // Fail closed until the daemon has the new gate: no stale banner shows.
     onEvent({ pendingOrigins: [], changed: null }, true);
     push();
   });
 
   const applied = (result: { applied: boolean }): boolean => result.applied;
-  /** Checked again in main against its membership now, as reads return. */
   const isMemberOwned = (suggestion: SkillSuggestion): boolean =>
     suggestion.owner.kind === 'personal' ||
     deps.organizations().has(suggestion.owner.organizationId);
@@ -586,7 +504,6 @@ export function createSkillSuggestionClient(
         }
         return pending;
       } catch {
-        // An unreachable daemon has no banner to show.
         return null;
       }
     },
@@ -596,8 +513,6 @@ export function createSkillSuggestionClient(
       const { suggestions } = await call((client) =>
         client.query('core.catalog.skillSuggestion.list', {}),
       );
-      // A gate change while the read was queued shows nothing, and an
-      // organization the person left meanwhile shows none of its own.
       return observed === epoch ? suggestions.filter(isMemberOwned) : [];
     },
     async resolve(request, windowId) {
@@ -718,17 +633,12 @@ export function createSkillSuggestionClient(
       );
     },
     async resetForPreferenceOff() {
-      // Kept until the daemon acknowledges it, even across an outage.
       resetsWanted += 1;
       await flushed().catch(retryLater);
     },
     async purgeWorkspace(workspaceId) {
       purges.add(workspaceId);
-      purged.delete(workspaceId);
       await flushed().catch(retryLater);
-      const result = purged.get(workspaceId);
-      purged.delete(workspaceId);
-      return result ?? { suggestionsRemoved: 0, matchesRemoved: 0 };
     },
     clear(origin) {
       for (const [id, delivery] of deliveries) {

@@ -59,10 +59,6 @@ function subscribeToReview(
           failure.retry.kind === 'same_request' &&
           !isRemoteWindow()
         ) {
-          // A lapsed lease may never change service health. Try briefly on a
-          // timer, then keep listening for recovery until this read is settled.
-          // Each recovery signal re-arms the bounded retries, since health is
-          // global and this session's lease may still be coming back.
           unsubscribeRecovery ??= window.api.backgroundService.onStatusChanged(
             (status) => {
               if (status.state !== 'ok') return;
@@ -106,7 +102,6 @@ function subscribeToReview(
   };
 }
 
-/** Shared worktree artifacts, with no selected file, modal, or chat owner. */
 export function useWorktreeReview(
   projectId: string,
   worktreeId: string,

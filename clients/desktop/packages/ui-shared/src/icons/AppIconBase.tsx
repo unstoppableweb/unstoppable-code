@@ -1,24 +1,11 @@
 import type { JSX, SVGProps } from 'react';
 
 export type AppIconBaseProps = SVGProps<SVGSVGElement> & {
-  /** Rendered as `${size}px` width and height when numeric. Default 24. */
   size?: number | string;
-  /** Hidden from assistive technology unless set to false. Default true. */
   ariaHidden?: boolean;
-  /** Accessible name, applied as `aria-label` (never a `<title>` element). */
   title?: string;
-  /** Catalog artwork uses the shared 14px compact / 20px regular size tiers. */
   artworkFamily?: 'lucide';
-  /**
-   * Renders Lucide artwork at the requested size instead of snapping it to
-   * the 14px / 20px tiers, for a surface that sizes every glyph to one box.
-   */
   exactSize?: boolean;
-  /**
-   * Lucide artwork only: the line's drawn width in CSS px at the rendered
-   * size, rather than the catalog's 2 of 24 units scaled down (about 1.17px
-   * at the compact 14px tier).
-   */
   drawnStrokeWidth?: number;
 };
 
@@ -41,11 +28,6 @@ function lucideDimension(
   return numeric === undefined ? value : numeric <= 16 ? 14 : 20;
 }
 
-/**
- * The one SVG root every app glyph renders through: generated Lucide icons
- * and brand marks, Canopy-authored glyphs, and app-local banner glyphs. It
- * paints `currentColor` by default; stroke art passes `fill="none"`.
- */
 export function AppIconBase({
   children,
   size = 24,
@@ -68,7 +50,6 @@ export function AppIconBase({
       : size;
   const dimension =
     typeof resolvedSize === 'number' ? `${resolvedSize}px` : resolvedSize;
-  // User units that draw `drawnStrokeWidth` CSS px at the rendered size.
   const renderedPx = numericDimension(resolvedSize);
   const viewBoxWidth = Number(String(viewBox).trim().split(/\s+/)[2]);
   const strokeWidth =

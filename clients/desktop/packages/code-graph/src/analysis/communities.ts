@@ -3,30 +3,10 @@ import type {
   CodeGraphCommunityMembershipRecord,
   CodeGraphCommunityRecord,
   CodeGraphEdgeKind,
-  CodeGraphEdgeRecord,
+  CodeGraphEdgeLink,
   CodeGraphSymbolRecord,
 } from '../types/code-graph';
 
-// --- Deterministic Louvain-style community detection -----------------------
-//
-// Pure module: takes symbol/edge arrays (plus optional previous memberships
-// for stable-id retention) and returns a fresh community partition. No
-// database access, no store imports -- callers (a later Phase 6 task's
-// engine wiring) own persistence via `CodeGraphStore.replaceDerivedForRepo`.
-//
-// Determinism is a hard invariant: no `Math.random`, no `Date.now`, no
-// wall-clock/iteration-order dependence. Every tie is broken by a
-// lexicographic string compare over a stable identifier (a node/community
-// id, or a directory-prefix label), and nodes/communities are always visited
-// in a freshly-sorted order rather than relying on Map/Set insertion order.
-
-// One weight per `CODE_GRAPH_EDGE_KINDS` entry -- typed as
-// `Record<CodeGraphEdgeKind, number>` so omitting or mistyping a kind is a
-// COMPILE-TIME error (TypeScript's excess/missing-property checking on an
-// object literal assigned to a `Record<K, V>` requires every key of `K`,
-// no more, no less). `communities.test.ts` also asserts this runtime shape
-// against `CODE_GRAPH_EDGE_KINDS` and the brief's verbatim values, as a
-// redundant regression guard.
 export const CODE_GRAPH_COMMUNITY_EDGE_WEIGHTS: Record<
   CodeGraphEdgeKind,
   number
@@ -47,32 +27,17 @@ export const CODE_GRAPH_COMMUNITY_EDGE_WEIGHTS: Record<
   CONTAINS: 0.3,
 };
 
-// Above this many symbols, use a bounded file projection. Expanded
-// memberships retain every symbol and community metadata labels the approximation.
 export const CODE_GRAPH_COMMUNITY_MAX_SYMBOLS = 50_000;
 
-// Greedy stable-id remap only claims a previous community when the Jaccard
-// overlap is at least this strong; below it, the new community is treated as
-// unrelated and gets a freshly-minted id.
 const STABLE_ID_MIN_JACCARD = 0.5;
 
-// Local-moving passes within one Louvain level repeat until a full pass moves
-// zero nodes, or this many passes have run -- whichever comes first.
 const MAX_LOCAL_MOVE_PASSES = 20;
 
 export interface CommunityDetectionInput {
   repoId: string;
   symbols: readonly CodeGraphSymbolRecord[];
-  edges: readonly CodeGraphEdgeRecord[];
-  // symbol.fileId -> file.relativePath. `CodeGraphSymbolRecord` only carries
-  // `fileId`, not a path, so this lookup is how community labels resolve a
-  // member's directory. A later engine-wiring task builds this from the same
-  // repo's already-loaded `CodeGraphFileRecord[]`.
+  edges: readonly CodeGraphEdgeLink[];
   fileRelativePathById: ReadonlyMap<string, string>;
-  // Previous run's memberships (if any), consulted only for stable-id
-  // retention. Assumed to already be a partition (each symbolId appears at
-  // most once), matching the store's own invariant -- if violated, the
-  // first membership encountered for a given symbolId wins.
   previousMemberships?: readonly CodeGraphCommunityMembershipRecord[];
 }
 
@@ -91,10 +56,6 @@ function compareStrings(a: string, b: string): number {
   return a < b ? -1 : 1;
 }
 
-// Unordered pair key -- `a <= b` lexicographically, and `a === b` represents
-// a self-loop. Used both for the level-0 projection and every aggregated
-// (coarser) level's edge map, so the same weighted-graph representation
-// carries through the whole multi-level algorithm.
 function pairKey(a: string, b: string): string {
   return a <= b ? `${a} ${b}` : `${b} ${a}`;
 }
@@ -104,12 +65,8 @@ function unpackPair(key: string): [string, string] {
   return [key.slice(0, separatorIndex), key.slice(separatorIndex + 1)];
 }
 
-// Projects the raw edge list onto an undirected, kind-weighted graph over
-// only the known symbol ids: edges with a null endpoint, or an endpoint
-// outside `knownSymbolIds` (e.g. an unresolved target), are dropped. Parallel
-// edges between the same unordered pair (any kind, any direction) sum.
 function buildLevelZeroEdges(
-  edges: readonly CodeGraphEdgeRecord[],
+  edges: readonly CodeGraphEdgeLink[],
   knownSymbolIds: ReadonlySet<string>,
 ): Map<string, number> {
   const weights = new Map<string, number>();
@@ -137,12 +94,6 @@ interface GraphView {
   totalWeight: number;
 }
 
-// Derives adjacency (non-self edges only), degree (k_i, with each self-loop
-// counted TWICE per the standard Louvain/nx convention so aggregation stays
-// consistent -- see `aggregateEdges`), and total graph weight `m` (each
-// unordered pair, including self-loops, counted once) from the canonical
-// pairKey->weight edge map. `nodes` is passed separately so a node with zero
-// edges (isolated) is still represented, with degree 0.
 function buildGraphView(
   nodes: readonly string[],
   edges: ReadonlyMap<string, number>,
@@ -180,17 +131,6 @@ function buildGraphView(
   return { adjacency, degree, totalWeight };
 }
 
-// One Louvain "local moving" stage: repeatedly scans every node (ascending id
-// order, a fresh full pass each time) and moves it to the neighboring
-// community that gives the strictly-highest modularity gain relative to
-// staying put -- ties broken by smallest candidate community id. Stops when
-// a full pass moves nothing, or after `MAX_LOCAL_MOVE_PASSES`.
-//
-// Returns each CURRENT node re-keyed to its final community's smallest
-// member id (a stable, deterministic representative that survives
-// aggregation -- see the module header comment). A node whose gain is never
-// strictly better than its own baseline keeps its original singleton
-// identity, which is how isolated/undominated nodes end up as singletons.
 function runLocalMovingStage(
   nodes: readonly string[],
   edges: ReadonlyMap<string, number>,
@@ -301,13 +241,6 @@ function runLocalMovingStage(
   return representativeByNode;
 }
 
-// Remaps every edge (including pre-existing self-loops) through a
-// current-node -> new-representative mapping. Two distinct members of the
-// same new community produce a new self-loop (their formerly-internal edge
-// weight becomes the aggregate node's loop weight); a pre-existing self-loop
-// simply carries forward since its endpoints map to the same representative
-// either way. This is the one rule that correctly handles BOTH cases with no
-// special-casing (see `buildGraphView`'s doubled-self-loop degree comment).
 function aggregateEdges(
   edges: ReadonlyMap<string, number>,
   representativeByNode: ReadonlyMap<string, string>,
@@ -323,13 +256,6 @@ function aggregateEdges(
   return next;
 }
 
-// Runs the full multi-level Louvain algorithm and returns each ORIGINAL
-// symbol id mapped to its final community's representative id (the smallest
-// original symbol id in that community -- a byproduct of always re-keying by
-// smallest member id at every level, see `runLocalMovingStage`). Stops as
-// soon as one level's local-moving stage makes no move at all (an "identity"
-// partition), which also correctly terminates immediately for a graph with
-// no edges at all (every node stays its own singleton).
 function runLouvain(
   symbolIds: readonly string[],
   levelZeroEdges: ReadonlyMap<string, number>,
@@ -343,8 +269,6 @@ function runLouvain(
     finalAssignment.set(id, id);
   }
 
-  // Each successful (non-identity) level strictly reduces the distinct node
-  // count, so this is a safe hard upper bound on the number of levels.
   const maxLevels = currentNodes.length + 1;
   for (let level = 0; level < maxLevels; level++) {
     const representativeByNode = runLocalMovingStage(
@@ -384,12 +308,6 @@ function runLouvain(
   return finalAssignment;
 }
 
-// Single O(edges) pass: for every level-0 edge, both endpoints in the same
-// final community add to that community's internal weight; a cross-boundary
-// edge adds to BOTH communities' external weight. Cohesion is
-// internal/(internal+external); a community with neither (a fully isolated
-// singleton) defines cohesion as 0 -- an honest "no connectivity to measure"
-// rather than a misleading 1.0 or NaN.
 function computeCohesion(
   levelZeroEdges: ReadonlyMap<string, number>,
   representativeBySymbol: ReadonlyMap<string, string>,
@@ -420,20 +338,10 @@ function computeCohesion(
   return cohesion;
 }
 
-// Top-2-path-segment directory prefix, e.g. 'packages/desktop-shared' from
-// 'packages/desktop-shared/src/foo.ts'. A path with fewer than 2 segments
-// (e.g. a root-level file) uses its full (single-segment) path as-is.
 function topTwoSegmentPrefix(relativePath: string): string {
   return relativePath.split('/').slice(0, 2).join('/');
 }
 
-// Label = most common top-2-segment directory prefix among member file
-// paths, counted once per member SYMBOL (not deduped by file), so a
-// directory hosting many of the community's symbols dominates the label. A
-// member whose file cannot be resolved (missing fileId/path lookup) is
-// skipped rather than guessed at. Ties broken lexicographically by iterating
-// candidate prefixes in sorted order and only updating on a strictly higher
-// count, so the first (smallest) prefix wins any tie.
 function computeLabel(
   members: readonly string[],
   symbolFileId: ReadonlyMap<string, string>,
@@ -465,8 +373,6 @@ function computeLabel(
   return bestPrefix;
 }
 
-// communityId -> its member symbol id set, from the previous run's
-// memberships -- the input to Jaccard overlap scoring below.
 function groupPreviousMembers(
   previousMemberships: readonly CodeGraphCommunityMembershipRecord[],
 ): Map<string, Set<string>> {
@@ -482,11 +388,6 @@ function groupPreviousMembers(
   return sets;
 }
 
-// Greedy stable-id remap: processes new communities largest-first (ties
-// broken by smallest representative id), and for each one claims the
-// not-yet-claimed previous community with the highest Jaccard overlap that
-// clears `STABLE_ID_MIN_JACCARD`. A community that claims nothing mints a
-// fresh `com_` + sha256(sorted member ids) id instead.
 function assignCommunityIds(
   membersByRepresentative: ReadonlyMap<string, readonly string[]>,
   previousMemberships: readonly CodeGraphCommunityMembershipRecord[],
@@ -565,8 +466,6 @@ export function detectCommunities(
 ): CommunityDetectionResult {
   const symbolCount = input.symbols.length;
   const coarse = symbolCount > CODE_GRAPH_COMMUNITY_MAX_SYMBOLS;
-  // Project a large symbol graph onto files. Every original symbol is retained
-  // in the expanded memberships; this is explicitly a coarse partition.
   const fileIds = new Set(input.symbols.map((symbol) => symbol.fileId));
   if (
     symbolCount > 1_000_000 ||
@@ -603,8 +502,6 @@ export function detectCommunities(
   );
 
   const levelZeroEdges = buildLevelZeroEdges(input.edges, knownSymbolIds);
-  // n=symbolCount clamped to a floor of 10 before log10, so a small repo
-  // never divides by a sub-1 log and never runs at resolution above 1.
   const resolution = Math.max(0.05, 1 / Math.log10(Math.max(symbolCount, 10)));
   let representativeBySymbol: Map<string, string>;
   if (coarse) {

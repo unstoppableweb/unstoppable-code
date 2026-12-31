@@ -5,22 +5,15 @@ import {
 } from '@canopy/memory-store/usage';
 
 export {
-  deleteUsageEntries,
-  flushPendingMemoryUsageForScope,
   readUsage,
   recordUsage,
   recordUsageSignals,
   recordUsageSoon,
   seedEntry,
-  USAGE_BATCH_DELAY_MS,
   usageEntryFor,
   type DeferredUsageKeys,
-  type MemoryUsageEntry,
-  type MemoryUsageSnapshot,
 } from '@canopy/memory-store/usage';
 
-// Keep topic parsing and the daemon round trip off the prompt path. Shutdown
-// drains these calls alongside the user and workspace store's usage batches.
 const pendingBotUsage = new Set<Promise<void>>();
 
 export function recordBotUsageSoon(
@@ -35,9 +28,7 @@ export function recordBotUsageSoon(
       if (deferredKeys) {
         try {
           keys.push(...deferredKeys());
-        } catch {
-          // A topic parse failure must not discard the injected inbox notes.
-        }
+        } catch {}
       }
       if (!keys.length) return;
       const { writeBotUsageInDaemon } =

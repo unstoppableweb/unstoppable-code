@@ -3,6 +3,7 @@ import {
   BrowserWindow,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
+  type WebContents,
 } from 'electron';
 import {
   COST_GRANTS,
@@ -38,7 +39,6 @@ import { validateId } from '../lib/validation';
 import { sendToWebContents } from '../lib/web-contents-send';
 import {
   dropCostScopeWatches,
-  isCostScopeWatched,
   onCostUpdated,
   unwatchCostScope,
   watchCostScope,
@@ -97,10 +97,6 @@ function idsAreValid(
   }
 }
 
-/**
- * The opaque-id shape the cost index (core-daemon cost-index/classifier.ts)
- * keeps for subagents and delegations; IPC accepts the same.
- */
 function safeOpaqueId(value: string): string | undefined {
   const normalized = value.trim();
   if (
@@ -119,8 +115,6 @@ function safeOpaqueId(value: string): string | undefined {
   return normalized;
 }
 
-// Provider subagent ids are not repository ids (Claude keeps its native
-// `toolu_…` id), so they follow the store's own opaque-id rule.
 function subagentIdIsValid(subagentId: string | undefined): boolean {
   return subagentId === undefined || safeOpaqueId(subagentId) === subagentId;
 }
@@ -238,25 +232,9 @@ export async function refreshCostForView(
   );
 }
 
-export interface CostScopeWatchTarget {
-  readonly id: number;
-  isDestroyed(): boolean;
-  once(event: 'destroyed', listener: () => void): unknown;
-  removeListener(event: 'destroyed', listener: () => void): unknown;
-  send(channel: string, ...args: unknown[]): void;
-}
-
-export interface CostScopeWatchEvents {
-  watchCostScope(windowId: number, scope: CostScopeRef): void;
-  unwatchCostScope(windowId: number, scope: CostScopeRef): void;
-  dropCostScopeWatches(windowId: number): void;
-  isCostScopeWatched(scope: CostScopeRef): boolean;
-  onCostUpdated(listener: (event: CostUpdatedEvent) => void): () => void;
-}
-
 export interface CostScopeWatchManager {
-  watch(target: CostScopeWatchTarget, scope: CostScopeRef): void;
-  unwatch(target: CostScopeWatchTarget, scope: CostScopeRef): void;
+  watch(target: WebContents, scope: CostScopeRef): void;
+  unwatch(target: WebContents, scope: CostScopeRef): void;
   dispose(): void;
 }
 
@@ -264,14 +242,6 @@ interface CostScopeWatchEntry {
   readonly scopes: Map<string, { scope: CostScopeRef; count: number }>;
   readonly onDestroyed: () => void;
 }
-
-const DEFAULT_COST_SCOPE_WATCH_EVENTS: CostScopeWatchEvents = {
-  watchCostScope,
-  unwatchCostScope,
-  dropCostScopeWatches,
-  isCostScopeWatched,
-  onCostUpdated,
-};
 
 function validCostUpdatedEvent(
   value: CostUpdatedEvent,
@@ -283,19 +253,15 @@ function validCostUpdatedEvent(
   return parsed.data;
 }
 
-export function createCostScopeWatchManager(
-  events: CostScopeWatchEvents = DEFAULT_COST_SCOPE_WATCH_EVENTS,
-  getTargets: () => readonly CostScopeWatchTarget[] = () =>
-    BrowserWindow.getAllWindows().map((window) => window.webContents),
-): CostScopeWatchManager {
-  const watchers = new Map<CostScopeWatchTarget, CostScopeWatchEntry>();
+export function createCostScopeWatchManager(): CostScopeWatchManager {
+  const watchers = new Map<WebContents, CostScopeWatchEntry>();
 
-  const removeTarget = (target: CostScopeWatchTarget): void => {
+  const removeTarget = (target: WebContents): void => {
     const entry = watchers.get(target);
     if (entry === undefined) return;
     watchers.delete(target);
     target.removeListener('destroyed', entry.onDestroyed);
-    events.dropCostScopeWatches(target.id);
+    dropCostScopeWatches(target.id);
   };
 
   const broadcast = (rawEvent: CostUpdatedEvent): void => {
@@ -304,13 +270,16 @@ export function createCostScopeWatchManager(
     for (const target of watchers.keys()) {
       if (target.isDestroyed()) removeTarget(target);
     }
-    for (const target of getTargets()) {
+    const targets = BrowserWindow.getAllWindows().map(
+      (window) => window.webContents,
+    );
+    for (const target of targets) {
       if (!target.isDestroyed()) {
         sendToWebContents(target, IPC_CHANNELS.costUpdated, event);
       }
     }
   };
-  const unsubscribe = events.onCostUpdated(broadcast);
+  const unsubscribe = onCostUpdated(broadcast);
 
   return {
     watch(target, scope): void {
@@ -329,7 +298,7 @@ export function createCostScopeWatchManager(
         return;
       }
       entry.scopes.set(key, { scope, count: 1 });
-      events.watchCostScope(target.id, scope);
+      watchCostScope(target.id, scope);
     },
     unwatch(target, scope): void {
       const entry = watchers.get(target);
@@ -338,7 +307,7 @@ export function createCostScopeWatchManager(
       if (entry === undefined || watchedScope === undefined) return;
       if (--watchedScope.count > 0) return;
       entry.scopes.delete(key);
-      events.unwatchCostScope(target.id, watchedScope.scope);
+      unwatchCostScope(target.id, watchedScope.scope);
       if (entry.scopes.size === 0) removeTarget(target);
     },
     dispose(): void {

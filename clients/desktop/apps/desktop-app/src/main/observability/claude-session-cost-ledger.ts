@@ -50,7 +50,6 @@ interface SessionRow {
 
 interface QueryState {
   startedFrom?: { sessionId: string; fork: boolean };
-  /** The parent's totals when the fork began; the parent can advance later. */
   forkBaseline?: ClaudeRunningTotals;
   pendingReset: boolean;
   lastSessionId?: string;
@@ -69,8 +68,8 @@ const INPUT_WEIGHT = 1;
 const OUTPUT_WEIGHT = 5;
 const CACHE_READ_WEIGHT = 0.1;
 const CACHE_CREATION_WEIGHT = 1.25;
-const DEFAULT_MAX_SESSIONS = 4096;
-const DEFAULT_MAX_AGE_MS = 45 * 24 * 60 * 60 * 1000;
+const MAX_SESSIONS = 4096;
+const MAX_AGE_MS = 45 * 24 * 60 * 60 * 1000;
 const DEFAULT_PERSIST_DELAY_MS = 2000;
 const COST_TOLERANCE = 1e-9;
 
@@ -177,10 +176,6 @@ function sdkModelTotals(value: unknown): ClaudeModelUsageTotals | undefined {
   };
 }
 
-/**
- * Reads `total_cost_usd` and SDK `modelUsage` fields. An invalid total means
- * that this result does not carry usable running cost totals.
- */
 export function readClaudeRunningTotals(
   result: Record<string, unknown>,
 ): ClaudeRunningTotals | undefined {
@@ -200,7 +195,6 @@ export function readClaudeRunningTotals(
   return { totalCostUsd, modelUsage: Object.fromEntries(modelUsage) };
 }
 
-/** Reads SDK `usage` token counts, treating absent or invalid counts as zero. */
 export function readClaudeMainLoopUsage(
   result: Record<string, unknown>,
 ): ClaudeMainLoopUsage {
@@ -417,56 +411,23 @@ function estimateResult(
   };
 }
 
-function normalizedLimit(value: number | undefined, fallback: number): number {
-  return value !== undefined && Number.isFinite(value) && value >= 0
-    ? Math.floor(value)
-    : fallback;
-}
-
-/**
- * Holds the last known Claude SDK running totals for each native session.
- * Query state is intentionally process-local; session totals survive restart.
- */
 export class ClaudeSessionCostLedger {
   private readonly rows = new Map<string, SessionRow>();
   private readonly queries = new Map<string, QueryState>();
-  private readonly now: () => number;
-  private readonly maxSessions: number;
-  private readonly maxAgeMs: number;
   private readonly persistDelayMs: number;
   private mutationVersion = 0;
   private persistedVersion = 0;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private flushPromise: Promise<void> | undefined;
 
-  constructor(options: {
-    filePath: string;
-    now?: () => number;
-    maxSessions?: number;
-    maxAgeMs?: number;
-    persistDelayMs?: number;
-  }) {
+  constructor(options: { filePath: string; persistDelayMs?: number }) {
     this.filePath = options.filePath;
-    this.now = options.now ?? Date.now;
-    this.maxSessions = normalizedLimit(
-      options.maxSessions,
-      DEFAULT_MAX_SESSIONS,
-    );
-    this.maxAgeMs = normalizedLimit(options.maxAgeMs, DEFAULT_MAX_AGE_MS);
-    this.persistDelayMs = normalizedLimit(
-      options.persistDelayMs,
-      DEFAULT_PERSIST_DELAY_MS,
-    );
+    this.persistDelayMs = options.persistDelayMs ?? DEFAULT_PERSIST_DELAY_MS;
   }
 
   private readonly filePath: string;
   private loadPromise: Promise<void> | undefined;
 
-  /**
-   * Loads once; repeated calls share the first load. Missing or malformed
-   * data is treated as an empty ledger. Rows recorded before the load
-   * finishes are kept when newer than the stored ones.
-   */
   load(): Promise<void> {
     this.loadPromise ??= this.loadFromDisk();
     return this.loadPromise;
@@ -498,7 +459,7 @@ export class ClaudeSessionCostLedger {
       }
     });
     const previousSize = this.rows.size;
-    this.pruneRows(this.currentTime());
+    this.pruneRows(Date.now());
     if (this.rows.size !== previousSize) {
       this.markDirty();
     }
@@ -578,7 +539,6 @@ export class ClaudeSessionCostLedger {
         baseline = query.forkBaseline;
       }
     } else if (query.startedFrom !== undefined) {
-      // A resumed query with no stored session baseline is uncertain.
       baselineRow = existingRow;
     } else {
       baseline = ZERO_TOTALS;
@@ -597,7 +557,7 @@ export class ClaudeSessionCostLedger {
             cumulativeCostUsd: totals.totalCostUsd,
           };
 
-    const updatedAt = this.currentTime();
+    const updatedAt = Date.now();
     this.rows.delete(input.sessionId);
     this.rows.set(input.sessionId, { totals, updatedAt });
     query.lastSessionId = input.sessionId;
@@ -606,7 +566,6 @@ export class ClaudeSessionCostLedger {
     return result;
   }
 
-  /** Writes pending state immediately. */
   flush(): Promise<void> {
     this.clearPersistTimer();
     if (this.flushPromise !== undefined) return this.flushPromise;
@@ -626,18 +585,13 @@ export class ClaudeSessionCostLedger {
     return fresh;
   }
 
-  private currentTime(): number {
-    const timestamp = nonNegativeFiniteNumber(this.now());
-    return timestamp ?? Date.now();
-  }
-
   private pruneRows(now: number): void {
-    const oldest = now - this.maxAgeMs;
+    const oldest = now - MAX_AGE_MS;
     this.rows.forEach((row, sessionId) => {
       if (row.updatedAt < oldest) this.rows.delete(sessionId);
     });
 
-    if (this.rows.size <= this.maxSessions) return;
+    if (this.rows.size <= MAX_SESSIONS) return;
     const newestFirst = Array.from(this.rows.entries()).map(
       ([sessionId, row], insertionOrder) => ({
         sessionId,
@@ -651,7 +605,7 @@ export class ClaudeSessionCostLedger {
         right.insertionOrder - left.insertionOrder,
     );
     const retained = new Set(
-      newestFirst.slice(0, this.maxSessions).map((entry) => entry.sessionId),
+      newestFirst.slice(0, MAX_SESSIONS).map((entry) => entry.sessionId),
     );
     this.rows.forEach((_row, sessionId) => {
       if (!retained.has(sessionId)) this.rows.delete(sessionId);
@@ -674,10 +628,9 @@ export class ClaudeSessionCostLedger {
   }
 
   private async writePending(): Promise<void> {
-    // Never overwrite the stored ledger before it has been read.
     await this.load();
     while (this.persistedVersion < this.mutationVersion) {
-      this.pruneRows(this.currentTime());
+      this.pruneRows(Date.now());
       const version = this.mutationVersion;
       const sessions: [string, SessionRow][] = Array.from(
         this.rows.entries(),
@@ -695,7 +648,6 @@ export class ClaudeSessionCostLedger {
 
 let singleton: ClaudeSessionCostLedger | undefined;
 
-/** Main-process singleton persisted in the agent observability root directory. */
 export function getClaudeSessionCostLedger(): ClaudeSessionCostLedger {
   if (singleton === undefined) {
     const filePath = join(

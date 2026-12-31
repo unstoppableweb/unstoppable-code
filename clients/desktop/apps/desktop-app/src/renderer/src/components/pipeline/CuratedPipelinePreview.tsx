@@ -13,7 +13,6 @@ export interface CuratedPipelinePreviewProps {
   breadcrumbsGap?: SpaceRole;
 }
 
-/** The shared preview dialog, reporting its state to the desktop's UI state. */
 export function CuratedPipelinePreview({
   catalog,
   breadcrumbs,

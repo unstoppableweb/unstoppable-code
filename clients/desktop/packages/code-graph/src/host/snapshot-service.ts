@@ -27,10 +27,6 @@ export interface CodeGraphSnapshotWorker {
   ): Promise<CodeGraphReadWorkerOutcome<CodeGraphSnapshotImportResult>>;
 }
 
-/**
- * Only the daemon composes snapshot transfers. They share the read scheduler
- * and its failure mapping, but the desktop read service needs no snapshot codec.
- */
 export function createCodeGraphSnapshotWorker(
   host: CodeGraphReadServiceHost,
 ): CodeGraphSnapshotWorker {

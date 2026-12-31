@@ -26,6 +26,8 @@ import {
 } from '@canopy/execution-engine/types/mcp-servers';
 import {
   accountMcpConnectionForRef,
+  accountMcpPinnedServerKey,
+  accountPickedOver,
   isCustomAccountMcpServerKey,
   legacyAccountMcpConnectionId,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
@@ -44,7 +46,6 @@ const missing: ResourceContextDecision = {
   allow: false,
   reason: 'missing-dependency',
 };
-/** Missing selections use generic copy; stored refs are internal identifiers. */
 function missingSelection(
   subject: ResourceContextSubject,
 ): ResourceContextDecision {
@@ -54,18 +55,11 @@ const unknown: ResourceContextDecision = {
   allow: false,
   reason: 'unknown-provenance',
 };
-/** Verification could not complete; not a verdict on the resource. */
 const unavailable: Refusal = {
   allow: false,
   reason: 'unknown-provenance',
   transient: true,
 };
-/**
- * A local inventory the resolver needs can't be used right now (CAN-6900).
- * Its decision says whether that clears by itself: a catalog mid-migration or
- * mid-write, or a file not written yet, is transient and retried; a catalog a
- * newer build wrote is not. Never a grant.
- */
 class InventoryRefusal extends Error {
   constructor(readonly decision: Refusal) {
     super('Capability inventory unavailable');
@@ -91,16 +85,9 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined;
 }
 
-/**
- * Only the fields authorization needs from the Agent core-daemon serves:
- * core-daemon is agent-models.json's only writer (CAN-9909); this read goes
- * through it, never the file.
- * Across contexts: this authorization is the context check.
- */
 async function readConfiguredAgent(
   id: string,
 ): Promise<ConfiguredAgent | undefined> {
-  // No stored Agent can have this id; the daemon would refuse the argument.
   if (!isValidSharedAgentModelId(id)) return undefined;
   let agent: AgentModelDefinition | null;
   try {
@@ -111,8 +98,6 @@ async function readConfiguredAgent(
       resourceContextEnabled: false,
     }));
   } catch {
-    // The daemon is down, or it can't read its file: retried within
-    // CAN-6900's bound, never a grant.
     throw new InventoryRefusal(unavailable);
   }
   if (!agent) return undefined;
@@ -125,7 +110,6 @@ async function readConfiguredAgent(
   };
 }
 
-/** Per-authorization inventory, never the currently selected UI context or a durable grant. */
 export function createBackgroundCapabilityResolver(
   decide: (resource: Resource) => Promise<ResourceContextDecision>,
 ): (capabilities: BackgroundCapabilities) => Promise<ResourceContextDecision> {
@@ -135,7 +119,6 @@ export function createBackgroundCapabilityResolver(
     return (skillsPromise ??= (async (): Promise<
       ShareablePluginCatalog['skills']
     > => {
-      // Defer the heavy skill inventory until background authorization needs it.
       const { loadSkills } = await import('../skills/skill-service');
       const result = loadSkills();
       if (!result.success || !result.data)
@@ -145,10 +128,8 @@ export function createBackgroundCapabilityResolver(
   }
   function catalog(): Promise<ShareablePluginCatalog> {
     return (catalogPromise ??= (async (): Promise<ShareablePluginCatalog> => {
-      // Defer plugin inventory and provider scans until a plugin is selected.
       const { loadMarketplaces } = await import('../plugins/plugin-service');
       const marketplaces = await loadMarketplaces();
-      // Mid-migration (legacy) or a refresh that failed.
       if (!marketplaces.success || !marketplaces.data)
         throw new InventoryRefusal(unavailable);
       return {
@@ -167,7 +148,6 @@ export function createBackgroundCapabilityResolver(
     return (accountConnectionsPromise ??= (async (): Promise<
       AccountMcpConnectionSummary[] | ResourceContextDecision
     > => {
-      // Defer cloud MCP inventory until a selection names an account server.
       const { accountMcpConnectionsAvailable } =
         await import('../mcp/account-catalog');
       if (!accountMcpConnectionsAvailable()) return missing;
@@ -176,19 +156,12 @@ export function createBackgroundCapabilityResolver(
       try {
         return await listAccountMcpConnectionsOnMain();
       } catch (error) {
-        // An outage is transient, never "deleted" (CAN-9911 S12-G).
         if (isAccountMcpListUnavailable(error)) return unavailable;
         throw error;
       }
     })());
   }
 
-  /**
-   * The display name of a selected MCP server, or why it can't run. Resolves
-   * refs the way chat sessions do: account servers are selected by server key
-   * (a curated key or `custom:<uuid>`) or a legacy `account:<connectionId>`,
-   * and a device server file with the ref's id wins over an account server.
-   */
   async function mcpServerName(
     ref: McpServerRef,
   ): Promise<string | ResourceContextDecision> {
@@ -205,7 +178,6 @@ export function createBackgroundCapabilityResolver(
           ref.serverId,
         );
       } catch {
-        // No readable device server; the ref may name an account server.
         file = undefined;
       }
       if (file)
@@ -256,24 +228,15 @@ export function createBackgroundCapabilityResolver(
       subject?: ResourceContextSubject;
     } = {},
   ): Promise<ResourceContextDecision> {
-    // findLocal scans every account partition; the key only has to be non-empty.
     const binding = await createResourceInstallReceiptsStore(
       RECEIPT_LOOKUP_PARTITION,
     ).findLocal(family, id);
-    // A definition known to come from a share is never relabelled local. Its
-    // receipt may not be recorded yet (installs made before the gate was on
-    // gain one on a foreground read), so deny without treating it as a verdict.
     if (!binding && requireReceipt) return unavailable;
-    // Items with no install receipt and no remote origin are purely local, so
-    // their authority does not depend on the account; an unreadable account
-    // must not deny them. Anything installed from an account still does.
     if (!binding && !remoteId)
       return authorize({ ...local, ...(subject ? { subject } : {}) });
     const account = await readCanopyCloudAccountWithStatus();
     if (account.status !== 'ok') return unavailable;
     const accountId = account.entry?.account?.id;
-    // A Public share is readable by anyone, so its install is not tied to the
-    // account, if any, that was signed in when it was made.
     const publicCollection =
       family === 'collections' &&
       (binding
@@ -289,12 +252,8 @@ export function createBackgroundCapabilityResolver(
     if (!origin) return decide(local);
     if (!accountId && !publicCollection)
       return { allow: false, reason: 'access-removed' };
-    // The authenticated detail request rechecks current family grants. Its result is
-    // checked below against the persisted background context, never foreground selection.
-    // Defer cloud clients for the common local-only authorization path.
     const { requestCanopyCloudJson, isTransientCanopyCloudFailure } =
       await import('../canopy-cloud/client');
-    // Defer version negotiation with the cloud client on that same remote path.
     const { withPackageVersionNegotiation } =
       await import('../canopy-cloud/package-version-negotiation');
     let detail: { owner?: unknown };
@@ -313,7 +272,6 @@ export function createBackgroundCapabilityResolver(
         );
       }
     } catch (error) {
-      // An outage must not be read as lost access; a real rejection still is.
       if (isTransientCanopyCloudFailure(error)) return unavailable;
       throw error;
     }
@@ -344,7 +302,6 @@ export function createBackgroundCapabilityResolver(
       await import('../canopy-cloud/package-version-negotiation');
     let detail: { owner?: unknown };
     try {
-      // With Cloud custody selected the daemon is the only sender (CAN-9910).
       detail = CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED
         ? await (
             await import('../pipelines/daemon-shared-route')
@@ -365,7 +322,6 @@ export function createBackgroundCapabilityResolver(
         error instanceof CanopyCloudClientError &&
         ((error.isValidatedServerError &&
           (error.status === 403 || error.status === 404)) ||
-          // The daemon route's sign-out or account change.
           error.message === 'Workflow unavailable (access-removed)')
       )
         return { allow: false, reason: 'access-removed' };
@@ -373,9 +329,6 @@ export function createBackgroundCapabilityResolver(
     }
     const after = await readCanopyCloudAccountWithStatus();
     if (after.status !== 'ok') return unavailable;
-    // The daemon route fences the credential itself, so a same-account
-    // renewal it retried through is a lag; only an account change removes
-    // access (which would turn off the schedule).
     if (
       after.entry?.account?.id !== accountId ||
       (!CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED &&
@@ -385,9 +338,43 @@ export function createBackgroundCapabilityResolver(
     return authorize({ owner: detail.owner });
   }
 
+  async function withoutPickedOver(
+    refs: readonly McpServerRef[],
+    picks: readonly McpServerRef[],
+  ): Promise<McpServerRef[]> {
+    const pinnedKeys = new Set(
+      picks.flatMap((ref) => {
+        const key = ref.owner
+          ? undefined
+          : accountMcpPinnedServerKey(ref.serverId);
+        return key ? [key] : [];
+      }),
+    );
+    if (pinnedKeys.size === 0 && picks.length === 0) return [...refs];
+    const kept: McpServerRef[] = [];
+    for (const ref of refs) {
+      let key: string | undefined = accountMcpPinnedServerKey(ref.serverId);
+      if (
+        key === undefined &&
+        legacyAccountMcpConnectionId(ref.serverId) !== undefined
+      ) {
+        const connections = await accountConnections();
+        key = Array.isArray(connections)
+          ? accountMcpConnectionForRef(ref, connections)?.serverKey
+          : undefined;
+      }
+      key ??= ref.serverId;
+      if ((!ref.owner && pinnedKeys.has(key)) || accountPickedOver(ref, picks))
+        continue;
+      kept.push(ref);
+    }
+    return kept;
+  }
+
   async function selections(
     value: ChatTabPluginSelections | undefined,
     visited = new Set<string>(),
+    picks: readonly McpServerRef[] = value?.mcpServerRefs ?? [],
   ): Promise<ResourceContextDecision> {
     if (!value) return { allow: true };
     for (const id of Array.from(
@@ -395,7 +382,6 @@ export function createBackgroundCapabilityResolver(
     )) {
       if (!/^[a-f0-9-]+$/.test(id) || visited.has(id) || visited.size >= 16)
         return unknown;
-      // Defer collection storage until a collection reference is present.
       const { readCollectionConfigForBackgroundAuthorization } =
         await import('../collections/collection-store');
       const file = await readCollectionConfigForBackgroundAuthorization(id);
@@ -413,17 +399,17 @@ export function createBackgroundCapabilityResolver(
           collectionIds: [],
           skillRefs: file.collection.skills,
           pluginRefs: file.collection.plugins,
-          mcpServerRefs: file.collection.mcpServers,
+          mcpServerRefs: await withoutPickedOver(
+            file.collection.mcpServers ?? [],
+            picks,
+          ),
         },
         new Set([...Array.from(visited), id]),
+        picks,
       );
       if (!members.allow) return members;
     }
     for (const ref of value.skillRefs ?? []) {
-      // An organization's skill copy (CAN-6237) has no inventory row or
-      // install receipt: it is the organization's, so the run must be in that
-      // organization's context. The run's resolver then holds it to the
-      // destination workspace's shared set, as on a chat's turn.
       if (isOrganizationSkillSourceId(ref.sourceId)) {
         const organizationId = organizationIdOfSkillSource(ref.sourceId);
         if (organizationId === undefined) return missing;
@@ -483,11 +469,6 @@ export function createBackgroundCapabilityResolver(
       if (!result.allow) return result;
     }
     for (const ref of value.mcpServerRefs ?? []) {
-      // An organization's connector is one of its project's shared
-      // connections (CAN-6246), never a device or account server with the
-      // same key, so neither inventory lists it. Like an organization skill,
-      // the run must be in that organization's context; the turn then binds
-      // only a connection the destination project shares.
       if (ref.owner?.type === 'organization') {
         const result = await authorize({
           owner: {
@@ -521,7 +502,6 @@ export function createBackgroundCapabilityResolver(
     id: string | undefined,
   ): Promise<ResourceContextDecision> {
     if (!id?.startsWith('agent_model_')) return { allow: true };
-    // A chat route id is authorized as the Agent it pins.
     const agentId = parseAgentRouteModelId(id)?.agentId ?? id;
     const agent = await readConfiguredAgent(agentId);
     if (!agent) return missing;
@@ -537,7 +517,6 @@ export function createBackgroundCapabilityResolver(
     refs: NonNullable<BackgroundCapabilities['plugins']>,
   ): Promise<ResourceContextDecision> {
     if (!refs.length) return { allow: true };
-    // Defer portable-plugin matching until the resource graph names one.
     const { matchShareablePluginRef } =
       await import('../plugins/shareable-plugin-resolution');
     const inventory = await catalog();
@@ -591,7 +570,10 @@ export function createBackgroundCapabilityResolver(
       );
       if (!origin.allow) return origin;
     }
-    const selected = await selections(capabilities.selections);
+    const selected = await selections(capabilities.selections, undefined, [
+      ...(capabilities.selections?.mcpServerRefs ?? []),
+      ...(capabilities.selectionPicks ?? []),
+    ]);
     if (!selected.allow) return selected;
     const referenced = await portable(capabilities.plugins ?? []);
     if (!referenced.allow) return referenced;
@@ -600,7 +582,6 @@ export function createBackgroundCapabilityResolver(
     const pipeline = capabilities.pipeline;
     if (!pipeline) return { allow: true };
     const location = capabilities.location;
-    // Keep preference storage out of authorization paths without a pipeline.
     const {
       loadPipelinePluginCollectionPreferences,
       loadPipelineModelAliasPreferences,
@@ -664,8 +645,6 @@ export function createBackgroundCapabilityResolver(
         )
           return result;
       }
-      // MCP/connector/runtime/package requirements are readiness declarations,
-      // not ownership claims. Actual selected MCP configurations are checked above.
     }
     const aliases = {
       ...(locator ? loadPipelineModelAliasPreferences(locator) : {}),

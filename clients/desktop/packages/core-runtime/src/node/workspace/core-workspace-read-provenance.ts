@@ -20,33 +20,20 @@ import {
   type CoreWorkspaceRevisions,
 } from './core-workspace-projection';
 
-/*
- * Internal provenance of one core workspace read (CAN-5318): which W5
- * position served it, each captured file's evidence, and per W5 resource
- * whether its projection is complete and its revision eligible. Path-free
- * and kept off the protocol; only eligible revisions become public
- * (CAN-5319, `publishableRevisions`). Moved from Electron main (CAN-7732);
- * the host names its own uncaptured reasons.
- */
-
-/** The W5 reads one query was served from, as the host's read view reports them. */
 export type CoreWorkspaceReadView<Reason extends string = string> =
   | {
       readonly status: 'captured';
       readonly capture: W5CaptureResult;
-      /** Reads of W5 files the capture lacked; each failed closed. */
       readonly uncapturedReads: readonly W5CaptureFile[];
     }
   | { readonly status: 'uncaptured'; readonly reason: Reason };
 
-/** The uncaptured reason of a projection-only read while the W5 authority is unreachable. */
 const POSSIBLY_STALE_REASON = 'daemon-unavailable';
 
 export interface CoreWorkspaceResourceProvenance {
   readonly resource: W5Resource;
   readonly completeness: W5ProjectionCompleteness;
   readonly filters: readonly CoreWorkspaceReadFilter[];
-  /** Outside the guarantee a revision of `resource` would make. */
   readonly external: readonly CoreWorkspaceExternalField[];
   readonly eligibility: W5RevisionEligibility;
 }
@@ -55,7 +42,6 @@ export interface CoreWorkspaceReadProvenance<Reason extends string = string> {
   readonly position:
     | {
         readonly status: 'captured';
-        /** Allocation high-water mark: an internal position, not a cache key. */
         readonly commitId: number;
         readonly discovery: W5CaptureResult['discovery'];
       }
@@ -67,7 +53,6 @@ export interface CoreWorkspaceReadProvenance<Reason extends string = string> {
     readonly file: W5CaptureFile;
     readonly provenance: W5FileProvenance;
   }[];
-  /** The whole result, including aggregations no W5 resource represents. */
   readonly result: {
     readonly completeness: W5ProjectionCompleteness;
     readonly filters: readonly CoreWorkspaceReadFilter[];
@@ -88,7 +73,6 @@ function presentFilters(
   );
 }
 
-/** The image's file alone, without its bytes. */
 function imageFile(image: W5FileImage): W5CaptureFile {
   const file: W5CaptureFile = image;
   return 'workspaceId' in file
@@ -96,10 +80,6 @@ function imageFile(image: W5FileImage): W5CaptureFile {
     : { kind: file.kind };
 }
 
-/**
- * The revisions a read may publish, by resource key: only eligible ones
- * (decision A1). External fields never withhold one (decision B1).
- */
 export function publishableRevisions(
   provenance: Pick<CoreWorkspaceReadProvenance, 'resources'> | undefined,
 ): CoreWorkspaceRevisions {

@@ -33,18 +33,6 @@ import type {
   WorkspaceOwnershipRecordStatus,
 } from './worktree-record-decisions';
 
-// The ownership and organization private memory members of
-// `W5RecordDecisionPort` (W5c2), applied by the writers the records used,
-// with each record's own updater logic as a pure apply. The Cowork members
-// are in `cowork-record-decision-port.ts`, so these records keep their import
-// graphs.
-
-/**
- * Applies one owner decision through the single ownership writer (CAN-3415),
- * on its authoritative read in the manifest queue: the host's compare, or a
- * re-claim's fence refresh. Everything else in the manifest is kept, and a
- * written replacement notifies the Portal.
- */
 export async function applyWorkspaceOwnerDecision(
   workspaceId: string,
   compare: WorkspaceOwnerCompare,
@@ -75,11 +63,6 @@ export async function applyWorkspaceOwnerDecision(
   return decided.held ? { status, held: decided.held } : { status };
 }
 
-/**
- * Applies a personal catalog enrollment through its writer, which asks
- * `allowed` inside the manifest queue and leaves an organization, temporary,
- * missing or unreadable workspace as it is.
- */
 export function applyPersonalCatalogIdDecision(
   workspaceId: string,
   _decision: PersonalCatalogIdDecision,
@@ -88,10 +71,6 @@ export function applyPersonalCatalogIdDecision(
   return ensurePersonalCatalogId(workspaceId, allowed);
 }
 
-/**
- * Applies a cloud project binding decision (CAN-5190) through its single
- * writer, which changes only `cloudBinding` and never creates a manifest.
- */
 export function applyWorkspaceCloudBindingDecision(
   workspaceId: string,
   compare: WorkspaceCloudBindingCompare,
@@ -99,7 +78,6 @@ export function applyWorkspaceCloudBindingDecision(
   return updateWorkspaceCloudBinding(workspaceId, compare);
 }
 
-/** Applies one ownership decision in the workspace's manifest queue. */
 export async function applyWorkspaceOwnershipDecision(
   workspaceId: string,
   decision: OrganizationHookBindingsDecision,
@@ -122,8 +100,6 @@ export async function applyWorkspaceOwnershipDecision(
 ): Promise<WorkspaceOwnershipDecisionOutcome> {
   switch (decision.kind) {
     case 'ownership.hook-bindings':
-      // The writer checks the flag and the binding first, then binds under
-      // the owner it reads in the queue.
       return ensureOrganizationSourceHookBindings({
         workspaceId,
         ...(decision.repoId === undefined ? {} : { repoId: decision.repoId }),
@@ -132,8 +108,6 @@ export async function applyWorkspaceOwnershipDecision(
         owner: decision.owner,
       });
     case 'ownership.hook-contexts.rebind':
-      // Writes only when a hook was rebound, so a missing manifest stays
-      // missing; an unreadable one is refused.
       return updateWorkspaceConfig(
         workspaceId,
         (config): string[] =>
@@ -150,12 +124,6 @@ export async function applyWorkspaceOwnershipDecision(
   }
 }
 
-/**
- * Applies an adoption release in the manifest queue, writing no manifest: it
- * checks the binding on the read there and, while the workspace is indexed
- * and bound to this instance, removes its index entry there. Resolves whether
- * the adoption is undone.
- */
 export async function applyAdoptedWorkspaceRelease(
   workspaceId: string,
   decision: AdoptedWorkspaceReleaseDecision,

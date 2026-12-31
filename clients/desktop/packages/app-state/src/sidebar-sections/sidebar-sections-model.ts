@@ -1,16 +1,6 @@
-/**
- * The left sidebar's section state, shared by desktop and web: what is
- * collapsed, how Projects and Chats sort, which projects the user hid, and
- * how far each project list is paged, the order of the sections, and the
- * order the person dragged the Bots into.
- *
- * Pure data. Each host persists it its own way through the store's host
- * adapter (desktop preferences, the web account's browser storage); the
- * surface reads and writes it through one store.
- */
-
 import {
   DEFAULT_SIDEBAR_SECTION_LAYOUT,
+  isSidebarActivityCollapseKey,
   isSidebarSectionId,
   normalizeSidebarBotOrder,
   normalizeSidebarPinnedChatOrder,
@@ -19,6 +9,8 @@ import {
   sameSidebarBotOrder,
   sameSidebarPinnedChatOrderList,
   sameSidebarSectionLayout,
+  type SidebarActivityCollapseKey,
+  type SidebarActivitySection,
   type SidebarPinnedChatOrder,
   type SidebarSectionId,
   type SidebarSectionLayout,
@@ -26,19 +18,21 @@ import {
 
 export type { SidebarPinnedChatOrder, SidebarSectionId, SidebarSectionLayout };
 
-/** A section's ordering mode, structurally the protocol's `SidebarSortMode`. */
 export type SidebarSectionSortMode = 'manual' | 'last-updated';
 
-/** The sections that offer a sort choice. */
 export type SidebarSortableSectionId = 'projects' | 'chats';
 
-/**
- * Collapse is keyed by section or by project, so one map answers every
- * disclosure in the rail.
- */
 export type SidebarCollapseKey =
+  | SidebarActivityCollapseKey
   | `section:${SidebarSectionId}`
   | `project:${string}`;
+
+export function sidebarActivityCollapseKey(
+  section: SidebarActivitySection,
+  contextKey: string,
+): SidebarActivityCollapseKey {
+  return `activity:${section}:${contextKey}`;
+}
 
 export function sidebarSectionCollapseKey(
   section: SidebarSectionId,
@@ -52,13 +46,13 @@ export function sidebarProjectCollapseKey(
   return `project:${projectLocalId}`;
 }
 
-/** The project a collapse key names, or `null` for a section key. */
 export function sidebarCollapseKeyProject(key: string): string | null {
   return key.startsWith('project:') ? key.slice('project:'.length) : null;
 }
 
 function isSidebarCollapseKey(key: string): key is SidebarCollapseKey {
   if (key.startsWith('project:')) return key.length > 'project:'.length;
+  if (isSidebarActivityCollapseKey(key)) return true;
   return (
     key.startsWith('section:') &&
     isSidebarSectionId(key.slice('section:'.length))
@@ -66,24 +60,13 @@ function isSidebarCollapseKey(key: string): key is SidebarCollapseKey {
 }
 
 export interface SidebarSectionsPrefs {
-  /** Explicit collapse choices; a missing key falls back to the snapshot. */
   readonly collapsed: Readonly<Record<string, boolean>>;
   readonly sort: Readonly<
     Partial<Record<SidebarSortableSectionId, SidebarSectionSortMode>>
   >;
-  /**
-   * Explicit project visibility; a missing id follows the snapshot's
-   * `hidden` flag.
-   */
   readonly projectVisibility: Readonly<Record<string, boolean>>;
-  /** The sections' order and the ones the user hid. */
   readonly layout: SidebarSectionLayout;
-  /** Manual cross-folder order for hoisted pinned chats, keyed by context. */
   readonly pinnedChatOrder: SidebarPinnedChatOrder;
-  /**
-   * The Bot ids in the order the person dragged them into (CAN-10632);
-   * empty keeps the Bots section's usual order.
-   */
   readonly botOrder: readonly string[];
 }
 
@@ -96,7 +79,6 @@ export const DEFAULT_SIDEBAR_SECTIONS_PREFS: SidebarSectionsPrefs = {
   botOrder: [],
 };
 
-/** One user change, as the host persists it. */
 export type SidebarSectionsPatch =
   | {
       readonly kind: 'collapsed';
@@ -179,17 +161,12 @@ export function applySidebarSectionsPatch(
   }
 }
 
-/** The sections to render, in order, without the hidden ones. */
 export function visibleSidebarSections(
   layout: SidebarSectionLayout,
 ): readonly SidebarSectionId[] {
   return layout.order.filter((section) => !layout.hidden.includes(section));
 }
 
-/**
- * Whether a project is hidden: the user's explicit choice when there is one,
- * otherwise the snapshot's own `hidden` flag (a paired computer's filter).
- */
 export function isSidebarProjectHidden(
   prefs: Pick<SidebarSectionsPrefs, 'projectVisibility'>,
   project: { readonly localId: string; readonly hidden?: boolean },
@@ -217,10 +194,6 @@ function sortMode(value: unknown): SidebarSectionSortMode | undefined {
   return value === 'manual' || value === 'last-updated' ? value : undefined;
 }
 
-/**
- * Reads stored prefs (a host's own copy, which may be older or damaged):
- * anything unrecognized falls back to the default.
- */
 export function parseSidebarSectionsPrefs(
   value: unknown,
 ): SidebarSectionsPrefs {

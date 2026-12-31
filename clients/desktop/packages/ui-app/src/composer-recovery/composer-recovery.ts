@@ -1,49 +1,21 @@
 import type { RemoteControlChatMessage } from '@canopy/protocol/remote-control/shell';
 
-/**
- * Composer recovery after a refused turn (CAN-5348).
- *
- * A send clears the composer and commits the user message before the host
- * knows whether anything can pay for the turn. When the turn is then refused
- * before the agent did any work, the composer gets the submission back so the
- * user can press Send again once billing recovers. This module is the
- * host-agnostic lifecycle and decision: hosts own event delivery, transcript
- * projection, and how editor content and reserved inputs are applied.
- *
- * Identity is the user-message ID supplied to dispatch, never prompt text or
- * transcript position. Refusals carry that ID even before the transcript lands.
- */
-
-/** How the host settled the dispatch of a recorded submission. */
 export type ComposerRecoverySettlement =
-  /** Dispatch has not reported back yet; accepted-send cleanup may still run. */
   | 'pending'
-  /** Dispatch was accepted and its cleanup has finished. */
   | 'accepted'
-  /**
-   * Dispatch was rejected after commit and the host already returned the
-   * reserved inputs to the composer, so only editor content may be restored.
-   */
   | 'reserved-inputs-restored';
 
 export interface ComposerRecoverySubmission<TEditorValue, TReservedInputs> {
-  /** Cloned editor value as submitted, including rich nodes and pills. */
   editorValue: TEditorValue;
-  /** Host-defined reserved inputs (attachments, selections, revert input). */
   reservedInputs: TReservedInputs;
-  /** Final outbound text after prompt expansion and path rewriting. */
   outboundText: string;
-  /** User-message identity supplied to the host dispatch. */
   userMessageId: string;
-  /** Last user message in the transcript just before dispatch. */
   priorLastUserMessageId: string | null;
-  /** Whether the send emptied the composer; a kept newer draft is never replaced. */
   composerCleared: boolean;
 }
 
 export interface ComposerRecoveryAbortBinding {
   userMessageId: string;
-  /** Diagnostic transcript count only; never used as submission identity. */
   userMessageOrdinal: number;
 }
 
@@ -54,20 +26,15 @@ export interface ComposerRecoveryEntry<TEditorValue, TReservedInputs> {
     TReservedInputs
   >;
   readonly settlement: ComposerRecoverySettlement;
-  /** The user changed composer input after the send cleared it. */
   readonly userEdited: boolean;
   readonly abort: ComposerRecoveryAbortBinding | null;
-  /** Application is in progress; other effects must wait. */
   readonly claimed: boolean;
-  /** A failed application remains retained until the host remounts/retries. */
   readonly applicationFailed: boolean;
 }
 
-/** Minimal transcript projection a host supplies for decisions. */
 export interface ComposerRecoveryTranscriptMessage {
   id: string;
   isUser: boolean;
-  /** Assistant output or tool activity, per the host's resume-safety rule. */
   hasAgentActivity: boolean;
 }
 
@@ -77,7 +44,6 @@ export interface ComposerRecoveryTranscriptHead {
 }
 
 export interface ComposerRecoveryOccupancy {
-  /** Editor text or pills. */
   editorContent: boolean;
   attachments: boolean;
   selections: boolean;
@@ -88,9 +54,7 @@ export interface ComposerRecoveryOccupancy {
 export type ComposerRecoveryMode = 'compose' | 'terminal';
 
 export interface ComposerRecoveryLiveState {
-  /** The composer for this target is mounted and has loaded its draft. */
   composerHydrated: boolean;
-  /** `null` while the transcript for this target is not loaded. */
   transcript: readonly ComposerRecoveryTranscriptMessage[] | null;
   occupancy: ComposerRecoveryOccupancy;
   mode: ComposerRecoveryMode;
@@ -120,7 +84,6 @@ export type ComposerRecoveryDecision =
   | { kind: 'skip'; reason: ComposerRecoverySkipReason }
   | { kind: 'restore'; generation: number; restoreReservedInputs: boolean };
 
-/** The newest user message and the count of user messages in a transcript. */
 export function composerRecoveryTranscriptHead(
   transcript: readonly ComposerRecoveryTranscriptMessage[],
 ): ComposerRecoveryTranscriptHead {
@@ -161,7 +124,6 @@ function hasActivityAfter(
     .some((message) => !message.isUser && message.hasAgentActivity);
 }
 
-/** Whether the turn this submission started has visibly done agent work. */
 function submissionTurnProgressed(
   transcript: readonly ComposerRecoveryTranscriptMessage[],
   userMessageId: string,
@@ -172,10 +134,6 @@ function submissionTurnProgressed(
   return ownIndex >= 0 && hasActivityAfter(transcript, ownIndex);
 }
 
-/**
- * Whether the composer already holds input. Reserved inputs a rejection already
- * returned belong to this submission, so they do not count.
- */
 function composerOccupied(
   occupancy: ComposerRecoveryOccupancy,
   includeReservedInputs: boolean,
@@ -189,19 +147,12 @@ function composerOccupied(
   );
 }
 
-/**
- * Decide whether a recorded submission should be restored now, later, or
- * never. `wait` leaves the entry untouched; `skip` is terminal and the host
- * releases the entry; `restore` must be claimed before it is applied.
- */
 export function decideComposerRecovery<TEditorValue, TReservedInputs>(
   entry: ComposerRecoveryEntry<TEditorValue, TReservedInputs> | undefined,
   live: ComposerRecoveryLiveState,
 ): ComposerRecoveryDecision {
   if (!entry) return { kind: 'skip', reason: 'no-submission' };
   if (entry.claimed) return { kind: 'wait', reason: 'claimed' };
-  // The dispatch callbacks still own acceptance bookkeeping and reservation
-  // rollback. Keep their generation alive even when recovery is ineligible.
   if (entry.settlement === 'pending') {
     return { kind: 'wait', reason: 'dispatch-pending' };
   }
@@ -210,7 +161,6 @@ export function decideComposerRecovery<TEditorValue, TReservedInputs>(
   }
   const transcript = live.transcript;
   if (!entry.abort) {
-    // Release once the turn did real work: no refusal can restore it anymore.
     if (
       transcript !== null &&
       submissionTurnProgressed(transcript, entry.submission.userMessageId)
@@ -250,17 +200,10 @@ export function decideComposerRecovery<TEditorValue, TReservedInputs>(
 }
 
 export interface ComposerRecoveryStore<TEditorValue, TReservedInputs> {
-  /** Invalidate older async preparation before the new send yields. */
   beginSubmission(key: string): number;
   isCurrentSubmission(key: string, generation: number): boolean;
-  /** Closing a target also retires its dispatch identity. */
   forget(key: string): void;
-  /** Every key with an entry or a current submission. */
   keys(): string[];
-  /**
-   * Record a dispatched submission for `key`, superseding any earlier one.
-   * Returns the generation that scopes every later transition.
-   */
   record(
     key: string,
     submission: ComposerRecoverySubmission<TEditorValue, TReservedInputs>,
@@ -271,23 +214,15 @@ export interface ComposerRecoveryStore<TEditorValue, TReservedInputs> {
     generation: number,
     settlement: Exclude<ComposerRecoverySettlement, 'pending'>,
   ): void;
-  /** The user changed composer input; a cleared composer is theirs now. */
   noteUserInput(key: string): void;
-  /**
-   * Bind a refusal for `key` to its committed user message. Ignored when the
-   * newest user message predates the submission or an abort is already bound.
-   */
   recordAbort(key: string, head: ComposerRecoveryTranscriptHead): boolean;
   get(
     key: string,
   ): ComposerRecoveryEntry<TEditorValue, TReservedInputs> | undefined;
-  /** Claim the entry for application; `false` when another caller holds it. */
   claim(key: string, generation: number): boolean;
-  /** Return a claimed entry after a failed application. */
   unclaim(key: string, generation: number): void;
   failApplication(key: string, generation: number): void;
   retryApplication(key: string): void;
-  /** Drop the entry, optionally only when it is still `generation`. */
   release(key: string, generation?: number): void;
   subscribe(listener: () => void): () => void;
   getVersion(): number;
@@ -369,9 +304,6 @@ export function createComposerRecoveryStore<
       );
     },
     noteUserInput(key): void {
-      // Preparation can yield before the complete outbound snapshot exists.
-      // Retain edits on its generation so adding then clearing input still
-      // prevents that submission from returning after a later refusal.
       const current = currentSubmissions.get(key);
       if (current) current.userEdited = true;
       update(key, undefined, (entry) =>
@@ -439,7 +371,6 @@ export function createComposerRecoveryStore<
   };
 }
 
-/** Apply under one claim; failed mutations are compensated before retaining a retry. */
 export function applyComposerRecovery<TEditorValue, TReservedInputs>(
   store: ComposerRecoveryStore<TEditorValue, TReservedInputs>,
   key: string,
@@ -456,7 +387,6 @@ export function applyComposerRecovery<TEditorValue, TReservedInputs>(
     try {
       rollback();
     } catch {
-      // The immutable snapshot remains available even if compensation fails.
     } finally {
       store.failApplication(key, generation);
     }
@@ -464,7 +394,6 @@ export function applyComposerRecovery<TEditorValue, TReservedInputs>(
   }
 }
 
-/** Shared guard for returning a rejected draft to the still-current composer. */
 export function canRestoreComposerDraft(input: {
   submittedTarget: string | undefined;
   currentTarget: string | undefined;
@@ -479,10 +408,6 @@ export function canRestoreComposerDraft(input: {
   );
 }
 
-/**
- * What a host says once a refused send's draft is back in the composer
- * (CAN-5972, CAN-6364, CAN-6401). The reason is the server's own sentence.
- */
 export function composerRefusalNotice(reason?: string): string {
   const trimmed = reason?.trim();
   return trimmed
@@ -490,11 +415,6 @@ export function composerRefusalNotice(reason?: string): string {
     : "Your message wasn't sent.";
 }
 
-/**
- * A chat deleted on another device while its composer held unsent work
- * (CAN-6614). The host keeps the draft and attachments, and offers
- * {@link CHAT_DELETED_ELSEWHERE_ACTION} to carry them into a new chat.
- */
 export const CHAT_DELETED_ELSEWHERE_TITLE = 'Chat deleted.';
 export const CHAT_DELETED_ELSEWHERE_ACTION = 'Start new chat';
 
@@ -503,12 +423,6 @@ function listOf(names: readonly string[]): string {
   return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1] ?? ''}`;
 }
 
-/**
- * What a deleted chat's composer still holds, after
- * {@link CHAT_DELETED_ELSEWHERE_TITLE}. `attachAgain` names the files the
- * new chat can't take by itself (a paste has no file to read again): all of
- * them asks for "your files", some of them names each.
- */
 export function chatDeletedElsewhereNotice(kept: {
   readonly draft: boolean;
   readonly attachments: number;
@@ -530,18 +444,12 @@ export function chatDeletedElsewhereNotice(kept: {
   return `It was deleted on another device.${held}`;
 }
 
-/**
- * What the new chat says about files it couldn't take from the deleted one
- * (CAN-6614): a pasted file has nothing to read again, and a file on disk
- * may have moved since.
- */
 export function chatFilesNotAttachedNotice(names: readonly string[]): string {
   return `Couldn't attach ${listOf(names)} to the new chat. Attach ${
     names.length === 1 ? 'it' : 'them'
   } again.`;
 }
 
-/** Explicit host-projected refusal; neither text nor message position grants recovery. */
 export function composerRefusedUserMessageId(
   message: RemoteControlChatMessage,
 ): string | undefined {

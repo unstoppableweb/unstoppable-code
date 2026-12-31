@@ -27,11 +27,6 @@ function isQualifiedWindowsDrivePath(value: string): boolean {
   );
 }
 
-/**
- * Write-once Windows helper and owned-child addon host configuration for W5
- * root presence. Rejects empty, relative, unnormalized, or UNC paths and
- * survives `leaveW5RootPresenceSync()`.
- */
 export function configureW5RootPresenceWindowsHost(
   host: W5RootPresenceWindowsHost,
 ): void {
@@ -90,7 +85,6 @@ async function inspectSelf(
     .supervision.inspectProcess({ pid: process.pid });
 }
 
-/** No lazy retry: a CLI that degraded to reads stays read-only for its lifetime. */
 export async function restrictW5RootPresenceToReads(
   dataRoot: string,
 ): Promise<void> {
@@ -98,7 +92,6 @@ export async function restrictW5RootPresenceToReads(
   readOnlyRoots.add(await realpath(dataRoot).catch(() => resolve(dataRoot)));
 }
 
-// Joins still resolving their root; each settles once `roots` records it.
 const registering = new Set<Promise<unknown>>();
 
 async function registerJoin(
@@ -122,7 +115,6 @@ async function registerJoin(
   return { root, pending };
 }
 
-/** Permanent host presence; historical-peer exclusion remains a separate step. */
 export async function joinW5RootPresence(
   dataRoot: string,
   kind: string,
@@ -148,7 +140,6 @@ export async function joinW5RootPresence(
       throw new W5HostCohortRefusedError('maintenance-held', error);
     throw error;
   }
-  // An uncertain acquired hold stays owned until drain; never orphan or reacquire it.
   if (!presence.isHeld()) throw new Error('W5 root presence lost.');
 }
 
@@ -156,16 +147,11 @@ async function joinsRegistered(): Promise<void> {
   while (registering.size) await Promise.allSettled([...registering]);
 }
 
-/**
- * True while this process holds, or is still joining, host presence for the
- * root. Offline maintenance windows refuse such a caller (CAN-4498).
- */
 export async function hasJoinedW5RootPresence(
   dataRoot: string,
 ): Promise<boolean> {
   await joinsRegistered();
   const root = await realpath(dataRoot).catch(() => resolve(dataRoot));
-  // A join may have started while this resolved the root.
   await joinsRegistered();
   const pending = roots.get(root);
   if (!pending) return false;
@@ -177,11 +163,9 @@ export async function hasJoinedW5RootPresence(
   }
 }
 
-/** CLI beforeExit only: no outstanding asynchronous I/O remains. */
 export function leaveW5RootPresenceSync(): void {
   const pending = [...roots.values()];
   roots.clear();
-  // Settled joins close in this microtask, before another event-loop turn.
   for (const entry of pending)
     void entry.then(
       (presence) => presence.close(),
@@ -189,7 +173,6 @@ export function leaveW5RootPresenceSync(): void {
     );
 }
 
-/** Atomic-writer backstop reacquires after each natural CLI drain. */
 export async function ensureW5RootPresence(): Promise<void> {
   captureConfiguredWindowsHost();
   const { getCanopyDataDir } = await import('../canopy-paths');

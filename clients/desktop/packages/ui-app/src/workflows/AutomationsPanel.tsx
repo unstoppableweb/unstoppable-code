@@ -15,8 +15,10 @@ import type {
   WorkflowsPanelBotView,
   WorkflowsPanelScope,
   WorkflowsPanelIntent,
+  WorkflowsPanelKind,
   WorkflowsPanelMakerLine,
   WorkflowsPanelRowPlace,
+  WorkflowsPanelTab as PanelTab,
   WorkflowsPanelTarget,
   WorkflowsPanelUpcomingEntry as UpcomingEntry,
   WorkflowsPanelLibraryRow as LibraryRow,
@@ -33,6 +35,7 @@ import {
   Notice,
   NoticeButton,
   ListRow,
+  ListRowStatic,
   ProjectAvatarBadge,
   SearchField,
   SegmentedControl,
@@ -56,11 +59,17 @@ import {
   WorkflowIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 import { WORKFLOW_KIND_LABELS } from '@canopy/ui-shared/lib/workflow-labels';
+import { FieldError } from '@canopy/ui-shared/primitives/Field';
 import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { WORKFLOWS_TAB_LABELS } from '@canopy/ui-shared/lib';
 import type { BotMonitor } from '@canopy/protocol/canopy-core/core';
 import { useBotIdentityDirectory } from '@canopy/ui-shared';
 import { WORKFLOW_RUN_STATUS_LABELS } from './workflow-run-model';
+import { formatNextRun } from './workflow-time';
+import {
+  WORKFLOWS_PANEL_PENDING_LABELS,
+  WorkflowsPanelRowActions,
+} from './workflows-panel-row-actions';
 import {
   useBotMonitorListing,
   type BotMonitorListing,
@@ -70,17 +79,35 @@ import {
   BotMonitorListRow,
   BotMonitorsUncheckedNote,
 } from '../bots/bot-monitor-listing';
-import { BOT_MONITOR_LIST_COPY } from '../bots/bots-copy';
+import { BOT_MONITOR_LIST_COPY, BOT_SCHEDULES_COPY } from '../bots/bots-copy';
+import {
+  friendlyTimeZone,
+  knowsTimeZone,
+} from '../bots/schedules/friendly-time-zone';
 
-/** The Library's type filter: the host's kinds, and Bot monitors (CAN-8332). */
 type PanelTypeFilter = LibraryTypeFilter | 'monitors';
 
-/** The panel's tabs, in the Workflows page's order (Runs | Schedule | Library). */
-type PanelTab = 'runs' | 'schedule' | 'library';
+type PanelZone = string | null | undefined;
 
 const PANEL_TABS: readonly PanelTab[] = ['runs', 'schedule', 'library'];
 
-/** Same labels and icons as the Workflows page's tab bar. */
+const PANEL_KINDS: readonly WorkflowsPanelKind[] = [
+  'automation',
+  'pipeline',
+  'watcher',
+];
+
+const KIND_FILTERS: Readonly<
+  Record<
+    WorkflowsPanelKind,
+    { readonly value: LibraryTypeFilter; readonly label: string }
+  >
+> = {
+  automation: { value: 'automations', label: WORKFLOW_KIND_LABELS.automation },
+  pipeline: { value: 'pipelines', label: WORKFLOW_KIND_LABELS.pipeline },
+  watcher: { value: 'watchers', label: 'Watchers' },
+};
+
 const PANEL_TAB_LABELS: Readonly<Record<PanelTab, string>> = {
   runs: WORKFLOWS_TAB_LABELS.workflows,
   schedule: WORKFLOWS_TAB_LABELS['workflows-schedule'],
@@ -93,7 +120,6 @@ const PANEL_TAB_ICONS: Readonly<Record<PanelTab, JSX.Element>> = {
   library: <BulletListIcon size="sm" />,
 };
 
-/** A one-list preset shows that list alone, with no tab bar. */
 const PRESET_TABS: Readonly<
   Record<Exclude<AutomationsPanelVariant, 'full'>, PanelTab>
 > = {
@@ -107,7 +133,6 @@ export interface AutomationsPanelProps {
   readonly variant: AutomationsPanelVariant;
   readonly projectId: string;
   readonly worktreeId: string;
-  /** Host presentation intent, e.g. focus the main window after popout navigation. */
   readonly onNavigate?: () => void;
 }
 
@@ -125,7 +150,6 @@ function EmptyRow({
   );
 }
 
-/** A Bot's display name: the directory's, the built-in Bot's, or "a Bot". */
 function useBotName(botId: string | undefined): string | undefined {
   const identity = useBotIdentity(botId);
   if (botId === undefined) return undefined;
@@ -135,7 +159,6 @@ function useBotName(botId: string | undefined): string | undefined {
   );
 }
 
-/** The header's mark: the project's avatar, or the Bot's glyph. */
 function ScopeMark({
   workspace,
 }: {
@@ -159,7 +182,6 @@ function ScopeMark({
   );
 }
 
-/** A row's target, named: a Bot, a project, or several places. */
 function TargetText({
   target,
 }: {
@@ -168,15 +190,12 @@ function TargetText({
   const botName = useBotName(target.kind === 'bot' ? target.botId : undefined);
   if (target.kind === 'several') return <span>Several places</span>;
   if (target.kind === 'bot') {
-    // An unnamed Bot reads as the Library reads it. A Bot's name is
-    // user-authored, so session replay masks it.
     return botName === undefined ? (
       <span>a Bot</span>
     ) : (
       <span className={REPLAY_MASK_CLASS}>{botName}</span>
     );
   }
-  // A project's title is user-authored, so session replay masks it.
   return target.name === undefined ? (
     <span>another project</span>
   ) : (
@@ -184,7 +203,6 @@ function TargetText({
   );
 }
 
-/** "Made by …" or "Added by …", worded as the Library words it (BOTS-17). */
 function MakerText({
   maker,
 }: {
@@ -215,10 +233,6 @@ function MakerText({
   );
 }
 
-/**
- * The one detail line every row shares (BOTS-19): what the row is, where it
- * runs when that is not this workspace, and who made it, joined by dots.
- */
 function RowDetail({
   lead,
   place,
@@ -255,7 +269,6 @@ function RowDetail({
   );
 }
 
-/** The leading mark of a Schedule or Library row: its Bot, or its kind. */
 function TargetMark({
   target,
   fallback,
@@ -279,14 +292,36 @@ const KIND_ICONS = {
   watcher: <WatcherEyeIcon size="sm" aria-hidden="true" />,
 } as const;
 
+function PanelRow({
+  onOpen,
+  ...row
+}: {
+  readonly onOpen: (() => void) | undefined;
+  readonly 'data-testid': string;
+  readonly title?: string;
+  readonly icon: ReactNode;
+  readonly description: ReactNode;
+  readonly trailing?: ReactNode;
+  readonly actions?: ReactNode;
+  readonly children: ReactNode;
+}): JSX.Element {
+  return onOpen === undefined ? (
+    <ListRowStatic {...row} actionsReveal={false} />
+  ) : (
+    <ListRow {...row} actionsReveal={false} onClick={onOpen} />
+  );
+}
+
 function UpcomingSection({
   entries,
   now,
+  zone,
   onOpen,
 }: {
   entries: readonly UpcomingEntry[];
   now: Date;
-  onOpen: (activityId: string) => void;
+  zone: PanelZone;
+  onOpen: ((activityId: string) => void) | undefined;
 }): JSX.Element {
   if (entries.length === 0) {
     return (
@@ -306,17 +341,31 @@ function UpcomingSection({
         const occursAt = new Date(entry.occursAt);
         return (
           <li key={entry.key}>
-            <ListRow
-              onClick={(): void => onOpen(entry.activityId)}
+            <PanelRow
+              onOpen={onOpen && ((): void => onOpen(entry.activityId))}
               data-testid={`automations-panel-upcoming-${entry.key}`}
-              title={occursAt.toLocaleString()}
+              {...exactTimeTitle(occursAt, zone)}
               icon={
                 <TargetMark
                   target={entry.target}
                   fallback={KIND_ICONS.automation}
                 />
               }
-              description={<RowDetail place={entry} />}
+              description={
+                <RowDetail
+                  place={entry}
+                  {...(typeof zone === 'string'
+                    ? {
+                        lead: formatNextRun(
+                          entry.occursAt,
+                          now.getTime(),
+                          undefined,
+                          zone,
+                        ),
+                      }
+                    : {})}
+                />
+              }
               trailing={
                 <span
                   className={entry.withinSoonWindow ? 'fg-primary' : undefined}
@@ -326,7 +375,7 @@ function UpcomingSection({
               }
             >
               <span className="min-w-0 truncate">{entry.name}</span>
-            </ListRow>
+            </PanelRow>
           </li>
         );
       })}
@@ -334,7 +383,6 @@ function UpcomingSection({
   );
 }
 
-/** A Library row's status note: only what needs the person's eye. */
 function libraryStatusNote(row: LibraryRow): ReactNode {
   if (row.reviewNeeded) return <span className="fg-warning">{row.status}</span>;
   if (row.kind === 'automation' && row.status === 'Disabled') return row.status;
@@ -342,8 +390,66 @@ function libraryStatusNote(row: LibraryRow): ReactNode {
   return undefined;
 }
 
+function LibraryRowItem({
+  row,
+  onOpen,
+  onIntent,
+}: {
+  readonly row: LibraryRow;
+  readonly onOpen: ((row: LibraryRow) => void) | undefined;
+  readonly onIntent: (intent: WorkflowsPanelIntent) => void;
+}): JSX.Element {
+  const refusalId = useId();
+  const controls = row.kind === 'automation' ? row.controls : undefined;
+  const testId = `automations-panel-overview-${row.kind}-${row.id}`;
+  const kindLabel = WORKFLOW_KIND_LABELS[row.kind];
+  const lead =
+    controls === undefined
+      ? kindLabel
+      : controls.pending !== undefined
+        ? WORKFLOWS_PANEL_PENDING_LABELS[controls.pending]
+        : row.trigger || kindLabel;
+  return (
+    <li>
+      <PanelRow
+        onOpen={onOpen && ((): void => onOpen(row))}
+        data-testid={testId}
+        {...(row.title ? { title: row.title } : {})}
+        icon={
+          <TargetMark target={row.target} fallback={KIND_ICONS[row.kind]} />
+        }
+        description={
+          <RowDetail lead={lead} place={row} tail={libraryStatusNote(row)} />
+        }
+        {...(controls === undefined
+          ? { trailing: row.trigger }
+          : {
+              actions: (
+                <WorkflowsPanelRowActions
+                  id={row.id}
+                  name={row.name}
+                  controls={controls}
+                  onIntent={onIntent}
+                />
+              ),
+            })}
+      >
+        <span className="min-w-0 truncate">{row.name}</span>
+      </PanelRow>
+      {controls?.refusal ? (
+        <div className="px-3 pb-2">
+          <FieldError id={refusalId} announce data-testid={`${testId}-refusal`}>
+            {controls.refusal}
+          </FieldError>
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
 function OverviewSection({
   rows,
+  kinds,
   libraryEmpty,
   monitors,
   typeFilter,
@@ -351,11 +457,11 @@ function OverviewSection({
   search,
   onSearchChange,
   onOpen,
+  onIntent,
 }: {
   rows: LibraryRow[];
-  /** The scope has no workflow, watcher or monitor at all, before any filter. */
+  kinds: readonly WorkflowsPanelKind[];
   libraryEmpty: boolean;
-  /** The scope's Bot monitors, listed after its watchers (CAN-8332). */
   monitors: {
     readonly listing: BotMonitorListing;
     readonly rows: readonly BotMonitor[];
@@ -366,18 +472,17 @@ function OverviewSection({
   onTypeFilterChange: (filter: PanelTypeFilter) => void;
   search: string;
   onSearchChange: (value: string) => void;
-  onOpen: (row: LibraryRow) => void;
+  onOpen: ((row: LibraryRow) => void) | undefined;
+  onIntent: (intent: WorkflowsPanelIntent) => void;
 }): JSX.Element {
   const filters: Array<{ value: PanelTypeFilter; label: string }> = [
     { value: 'all', label: 'All' },
-    { value: 'automations', label: WORKFLOW_KIND_LABELS.automation },
-    { value: 'pipelines', label: WORKFLOW_KIND_LABELS.pipeline },
-    { value: 'watchers', label: 'Watchers' },
-    // Only while this window lists Bot monitors (Bots on).
+    ...kinds.map((kind) => KIND_FILTERS[kind]),
     ...(monitors.listing.status === 'off'
       ? []
       : [{ value: 'monitors' as const, label: BOT_MONITOR_LIST_COPY.filter }]),
   ];
+  const servesWatchers = kinds.includes('watcher');
   const showMonitors = typeFilter === 'all' || typeFilter === 'monitors';
   const monitorsUnchecked =
     showMonitors && monitors.listing.status === 'failed';
@@ -398,28 +503,25 @@ function OverviewSection({
       : [];
   return (
     <div className="flex min-h-0 flex-col">
-      {/* A narrow panel cannot fit the type filter beside the search: the
-          search wraps to its own line, and the filter scrolls inside its
-          own strip rather than covering the search. */}
       <div className="flex shrink-0 flex-wrap items-center gap-2 px-3 pb-2">
-        <div
-          className="min-w-0 max-w-full overflow-x-auto overflow-y-hidden"
-          data-testid="automations-panel-filter-strip"
-        >
-          <SegmentedControl
-            value={typeFilter}
-            options={filters.map((filter) => ({
-              value: filter.value,
-              label: filter.label,
-              dataTestId: `automations-panel-filter-${filter.value}`,
-            }))}
-            onChange={onTypeFilterChange}
-            label="Library type filter"
-            // At its full width inside the strip, so the track never
-            // clamps under its own segments.
-            width="control"
-          />
-        </div>
+        {filters.length > 2 ? (
+          <div
+            className="min-w-0 max-w-full overflow-x-auto overflow-y-hidden"
+            data-testid="automations-panel-filter-strip"
+          >
+            <SegmentedControl
+              value={typeFilter}
+              options={filters.map((filter) => ({
+                value: filter.value,
+                label: filter.label,
+                dataTestId: `automations-panel-filter-${filter.value}`,
+              }))}
+              onChange={onTypeFilterChange}
+              label="Library type filter"
+              width="control"
+            />
+          </div>
+        ) : null}
         <SearchField
           value={search}
           onValueChange={onSearchChange}
@@ -431,7 +533,11 @@ function OverviewSection({
       </div>
       {libraryEmpty ? (
         <EmptyRow
-          label="No workflows or watchers yet."
+          label={
+            servesWatchers
+              ? 'No workflows or watchers yet.'
+              : 'No workflows yet.'
+          }
           testId="automations-panel-library-empty"
         />
       ) : rows.length === 0 &&
@@ -440,7 +546,9 @@ function OverviewSection({
         <EmptyRow
           label={
             monitors.listing.status === 'off'
-              ? 'No workflows or watchers match.'
+              ? servesWatchers
+                ? 'No workflows or watchers match.'
+                : 'No workflows match.'
               : BOT_MONITOR_LIST_COPY.noMatch
           }
           testId="automations-panel-library-no-match"
@@ -449,32 +557,15 @@ function OverviewSection({
         <ul
           className="flex flex-col px-1"
           data-testid="automations-panel-overview-body"
-          aria-label="Workflows and watchers"
+          aria-label={servesWatchers ? 'Workflows and watchers' : 'Workflows'}
         >
           {rows.map((row) => (
-            <li key={row.key}>
-              <ListRow
-                onClick={(): void => onOpen(row)}
-                data-testid={`automations-panel-overview-${row.kind}-${row.id}`}
-                {...(row.title ? { title: row.title } : {})}
-                icon={
-                  <TargetMark
-                    target={row.target}
-                    fallback={KIND_ICONS[row.kind]}
-                  />
-                }
-                description={
-                  <RowDetail
-                    lead={WORKFLOW_KIND_LABELS[row.kind]}
-                    place={row}
-                    tail={libraryStatusNote(row)}
-                  />
-                }
-                trailing={row.trigger}
-              >
-                <span className="min-w-0 truncate">{row.name}</span>
-              </ListRow>
-            </li>
+            <LibraryRowItem
+              key={row.key}
+              row={row}
+              onOpen={onOpen}
+              onIntent={onIntent}
+            />
           ))}
           {monitorRows}
           {monitorsUnchecked ? (
@@ -488,7 +579,6 @@ function OverviewSection({
   );
 }
 
-/** The result glyph that leads a Runs row, colored by how the run stands. */
 function RunResultMark({
   status,
 }: {
@@ -525,16 +615,16 @@ function RunsSection({
   rows,
   loading,
   error,
+  zone,
   onRetry,
   onOpen,
 }: {
   rows: readonly WorkflowRunRow[];
-  /** The run history has not loaded yet; an empty list says nothing. */
   loading: boolean;
-  /** The run history could not be listed. */
   error: string | null;
+  zone: PanelZone;
   onRetry: () => void;
-  onOpen: (row: WorkflowRunRow) => void;
+  onOpen: ((row: WorkflowRunRow) => void) | undefined;
 }): JSX.Element {
   if (error !== null) {
     return (
@@ -584,12 +674,11 @@ function RunsSection({
       aria-label="Workflow runs"
     >
       {rows.map((row) => {
-        // The feed sorts by when a run started, as the page does.
         const at = row.startedAt ?? row.endedAt;
         return (
           <li key={row.key}>
-            <ListRow
-              onClick={(): void => onOpen(row)}
+            <PanelRow
+              onOpen={onOpen && ((): void => onOpen(row))}
               data-testid={`automations-panel-completed-${row.key}`}
               icon={<RunResultMark status={row.status} />}
               description={
@@ -602,13 +691,11 @@ function RunsSection({
                   place={row}
                 />
               }
-              trailing={at !== undefined ? formatRanAt(new Date(at)) : ''}
-              {...(at !== undefined
-                ? { title: new Date(at).toLocaleString() }
-                : {})}
+              trailing={at !== undefined ? formatRanAt(new Date(at), zone) : ''}
+              {...(at !== undefined ? exactTimeTitle(new Date(at), zone) : {})}
             >
               <span className="min-w-0 truncate">{row.name}</span>
-            </ListRow>
+            </PanelRow>
           </li>
         );
       })}
@@ -633,7 +720,6 @@ const BOT_VIEW_OPTIONS: ReadonlyArray<{
   },
 ];
 
-/** Shared workspace panel. Hosts supply their data and navigation through the client. */
 export const AutomationsPanel = memo(function AutomationsPanel({
   panelId,
   variant,
@@ -644,7 +730,6 @@ export const AutomationsPanel = memo(function AutomationsPanel({
   const client = useCanopyClient();
   const [worktreeOnly, setWorktreeOnly] = useState(true);
   const [botView, setBotView] = useState<WorkflowsPanelBotView>('runs-in');
-  // Runs first, like the Workflows page. The pick lasts the panel's lifetime.
   const [pickedTab, setPickedTab] = useState<PanelTab>('runs');
   const tabIdPrefix = useId();
   const [pickedTypeFilter, setTypeFilter] = useState<PanelTypeFilter>('all');
@@ -657,8 +742,6 @@ export const AutomationsPanel = memo(function AutomationsPanel({
     botView,
   };
   const { available, header, snapshot } = useWorkflowsPanelFeed(scope);
-  // A Bot workspace lists that Bot's monitors in every project; a project
-  // lists every live Bot's monitors of its tasks (CAN-8332).
   const monitorBotId =
     header?.workspace?.kind === 'bot' ? header.workspace.botId : undefined;
   const headerLoaded = header !== null;
@@ -672,12 +755,17 @@ export const AutomationsPanel = memo(function AutomationsPanel({
     [headerLoaded, monitorBotId, projectId],
   );
   const botMonitors = useBotMonitorListing(monitorScope);
-  // The Monitors filter shows only while Bots lists monitors; once Bots
-  // turns off, a picked Monitors falls back to All.
-  const typeFilter: PanelTypeFilter =
-    pickedTypeFilter === 'monitors' && botMonitors.listing.status === 'off'
-      ? 'all'
-      : pickedTypeFilter;
+  const servedKinds = snapshot?.kinds;
+  const kinds = useMemo(
+    () => PANEL_KINDS.filter((kind) => servedKinds?.includes(kind) !== false),
+    [servedKinds],
+  );
+  const filterServed =
+    pickedTypeFilter === 'monitors'
+      ? botMonitors.listing.status !== 'off'
+      : pickedTypeFilter === 'all' ||
+        kinds.some((kind) => KIND_FILTERS[kind].value === pickedTypeFilter);
+  const typeFilter: PanelTypeFilter = filterServed ? pickedTypeFilter : 'all';
   const overviewRows = useMemo(() => {
     const needle = search.trim().toLowerCase();
     if (typeFilter === 'monitors') return [];
@@ -713,11 +801,14 @@ export const AutomationsPanel = memo(function AutomationsPanel({
     client.workflowsPanel?.dispatch(scope, intent);
     if (navigate) onNavigate?.();
   };
+  const rowsOpen = snapshot?.rowsOpen !== false;
   const openRuns = (id: string): void =>
     dispatch({ kind: 'activity', id }, true);
   const openCreate = (): void => dispatch({ kind: 'create' }, true);
   const openRunRow = (row: WorkflowRunRow): void =>
     dispatch({ kind: 'run', key: row.key }, row.kind !== 'watcher');
+  const openLibraryRow = (row: LibraryRow): void =>
+    dispatch({ kind: 'library', key: row.key }, row.kind !== 'watcher');
   const retryHydration = (): void => dispatch({ kind: 'retry' });
   const retryRuns = (): void => dispatch({ kind: 'retry-runs' });
   const loadErrors = snapshot?.loadErrors ?? [];
@@ -725,25 +816,34 @@ export const AutomationsPanel = memo(function AutomationsPanel({
   const upcomingEntries = snapshot?.upcoming ?? [];
   const runRows = snapshot?.runs ?? [];
   const now = new Date(snapshot?.now ?? Date.now());
+  const timeZone = snapshot?.timeZone;
+  const zone: PanelZone =
+    timeZone === undefined || knowsTimeZone(timeZone) ? timeZone : null;
+  const servedTabs = PANEL_TABS.filter(
+    (id) => snapshot?.tabs?.includes(id) !== false,
+  );
+  const runsServed = servedTabs.includes('runs');
   const isCowork = header?.hasWorktrees !== true;
   const worktreeLabel = header?.worktreeLabel ?? worktreeId;
   const botViews = header?.botViews === true;
   const scopeBotId =
     header?.workspace?.kind === 'bot' ? header.workspace.botId : undefined;
   const scopeBotName = useBotName(scopeBotId);
-  // Nothing at all in this scope: no workflow, schedule, watcher or run, and
-  // nothing still loading or failed that could change that.
   const isEmpty =
     snapshot !== null &&
     upcomingEntries.length === 0 &&
     snapshot.library.length === 0 &&
     monitorCount === 0 &&
-    runRows.length === 0 &&
-    !snapshot.runsLoading &&
-    snapshot.runsError === null;
+    (!runsServed ||
+      (runRows.length === 0 &&
+        !snapshot.runsLoading &&
+        snapshot.runsError === null));
 
-  const hasTabs = variant === 'full';
-  const tab = variant === 'full' ? pickedTab : PRESET_TABS[variant];
+  const hasTabs = variant === 'full' && servedTabs.length > 1;
+  const wantedTab = variant === 'full' ? pickedTab : PRESET_TABS[variant];
+  const tab = servedTabs.includes(wantedTab)
+    ? wantedTab
+    : (servedTabs[0] ?? wantedTab);
   const tabElementId = (id: PanelTab): string => `${tabIdPrefix}-tab-${id}`;
   const tabPanelId = `${tabIdPrefix}-tab-panel`;
   const showTabs =
@@ -757,7 +857,7 @@ export const AutomationsPanel = memo(function AutomationsPanel({
         ? botMonitors.listing.monitors.length
         : 0),
   };
-  const tabItems: readonly TabBarItem<PanelTab>[] = PANEL_TABS.map((id) => ({
+  const tabItems: readonly TabBarItem<PanelTab>[] = servedTabs.map((id) => ({
     id,
     label: PANEL_TAB_LABELS[id],
     icon: PANEL_TAB_ICONS[id],
@@ -804,7 +904,6 @@ export const AutomationsPanel = memo(function AutomationsPanel({
                   </span>
                 ) : null}
                 <span className="min-w-0 truncate">
-                  {/* A Bot's name and a project's title are user-authored. */}
                   <span className={REPLAY_MASK_CLASS}>
                     {scopeBotName ?? header?.workspaceLabel ?? projectId}
                   </span>
@@ -950,11 +1049,13 @@ export const AutomationsPanel = memo(function AutomationsPanel({
                   <UpcomingSection
                     entries={upcomingEntries}
                     now={now}
-                    onOpen={openRuns}
+                    zone={zone}
+                    onOpen={rowsOpen ? openRuns : undefined}
                   />
                 ) : tab === 'library' ? (
                   <OverviewSection
                     rows={overviewRows}
+                    kinds={kinds}
                     libraryEmpty={
                       (snapshot?.library.length ?? 0) + monitorCount === 0
                     }
@@ -968,22 +1069,27 @@ export const AutomationsPanel = memo(function AutomationsPanel({
                     onTypeFilterChange={setTypeFilter}
                     search={search}
                     onSearchChange={setSearch}
-                    onOpen={(row): void =>
-                      dispatch(
-                        { kind: 'library', key: row.key },
-                        row.kind !== 'watcher',
-                      )
-                    }
+                    onOpen={rowsOpen ? openLibraryRow : undefined}
+                    onIntent={dispatch}
                   />
                 ) : (
                   <RunsSection
                     rows={runRows}
                     loading={snapshot?.runsLoading ?? true}
                     error={snapshot?.runsError ?? null}
+                    zone={zone}
                     onRetry={retryRuns}
-                    onOpen={openRunRow}
+                    onOpen={rowsOpen ? openRunRow : undefined}
                   />
                 )}
+                {timeZone !== undefined ? (
+                  <p
+                    className="px-3 py-2 text-xs fg-tertiary"
+                    data-testid="automations-panel-time-zone"
+                  >
+                    {BOT_SCHEDULES_COPY.timeZone(friendlyTimeZone(timeZone))}
+                  </p>
+                ) : null}
               </div>
             )}
           </div>
@@ -993,7 +1099,6 @@ export const AutomationsPanel = memo(function AutomationsPanel({
   );
 });
 
-/** Same minute-rounded Schedule labels as the desktop panel. */
 function formatTimeUntil(now: Date, occursAt: Date): string {
   const deltaMs = occursAt.getTime() - now.getTime();
   if (deltaMs <= 30_000) return 'now';
@@ -1007,9 +1112,18 @@ function formatTimeUntil(now: Date, occursAt: Date): string {
   return `in ${Math.floor(hours / 24)}d`;
 }
 
-/** When a run ran, short enough for a row's trailing slot. */
-function formatRanAt(at: Date): string {
+function exactTimeTitle(
+  at: Date,
+  zone: PanelZone,
+): { readonly title?: string } {
+  if (zone === null) return {};
+  return { title: at.toLocaleString(undefined, { timeZone: zone }) };
+}
+
+function formatRanAt(at: Date, zone: PanelZone): string {
+  if (zone === null) return '';
   return at.toLocaleString(undefined, {
+    timeZone: zone,
     month: 'short',
     day: 'numeric',
     hour: 'numeric',

@@ -1,17 +1,15 @@
-/**
- * Consolidated Electron-main compatibility runtime for Bot home and visibility
- * shims (CAN-9910, Slice B1). All custom Bot home scaffolding, containment
- * checks, atomic instruction I/O, and visibility filtering live in
- * `@canopy/core-runtime/node/bots` and execute in `core-daemon`.
- */
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import {
+  BotHomeUnavailableError,
   createBotHomeService,
+  isCustomBotHomeAvailable,
   type BotHomeAvailabilityOptions,
   type BotShareRecordOptions,
   type BotHomeService,
 } from '@canopy/core-runtime/node/bots/bot-home';
 import {
+  BotRegistryError,
+  readBotRegistryLoadState,
   createBotVisibility,
   type BotRegistryStore,
   type BotVisibility,
@@ -100,8 +98,33 @@ export async function assertBotTurnHomeAvailable(
   const botId = botIdForProjectId(projectId);
   if (botId === null) throw new Error(`${projectId} is not a Bot project.`);
   if (botId === APP_ADVISOR_BOT_ID) return APP_ADVISOR_BOT_ID;
-  await getBotHomeService().assertCustomBotHomeAvailable(botId);
+  try {
+    await getBotHomeService().assertCustomBotHomeAvailable(botId);
+  } catch (error) {
+    if (
+      error instanceof BotHomeUnavailableError &&
+      error.reason === 'unknown_bot'
+    ) {
+      const { status } = await readBotRegistryLoadState(
+        getBotRegistryStore(),
+        botId,
+        { readOnly: true },
+      );
+      if (status === 'unreadable' || status === 'unsupported')
+        throw new BotRegistryError('storage_failed');
+    }
+    throw error;
+  }
   return botId;
+}
+
+export async function isBotAvailable(projectId: string): Promise<boolean> {
+  const botId = botIdForProjectId(projectId);
+  if (botId === null || !isBotsExperimentEnabled()) return false;
+  return (
+    botId === APP_ADVISOR_BOT_ID ||
+    isCustomBotHomeAvailable(getBotHomeService(), getBotRegistryStore(), botId)
+  );
 }
 
 export function customHomeQueue(
@@ -118,21 +141,6 @@ export async function ensureBotTurnHome(botId: BotId): Promise<string> {
     return getAppAdvisorHomeDir();
   }
   return getBotHomeService().ensureCustomBotTurnHome(botId);
-}
-
-export async function scaffoldNewBotHome(botId: BotId): Promise<void> {
-  if (botId === APP_ADVISOR_BOT_ID) return;
-  try {
-    await getBotHomeService().scaffoldNewCustomBotHome(botId);
-  } catch (error) {
-    try {
-      logMainProcessWarn(
-        `[bots] The new Bot's home could not be prepared yet: ${error instanceof Error ? error.name : 'unknown error'}.`,
-      );
-    } catch {
-      // A logging failure must not fail the creation.
-    }
-  }
 }
 
 export async function readBotInstructions(
@@ -217,6 +225,7 @@ export function getBotVisibility(): BotVisibility {
         isEnabled: isBotsExperimentEnabled,
         projectExists: savedLocalProjectExists,
         pinScope: mainBotPinScope,
+        log: (message) => logMainProcessWarn(message),
       }),
     };
   }
@@ -235,7 +244,6 @@ export function projectVisible(record: BotRecord): Promise<BotRecord> {
   return getBotVisibility().projectVisible(record);
 }
 
-/** CAN-10694: the pins that count, those in the Bot's scope. */
 export function readBotPinsInScope(record: BotRecord): Promise<BotPin[]> {
   return getBotVisibility().pinsInScope(record);
 }

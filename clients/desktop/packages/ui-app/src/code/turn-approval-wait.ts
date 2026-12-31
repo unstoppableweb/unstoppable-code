@@ -7,7 +7,6 @@ import {
 import { normalizeChatMessageParts } from './ChatMessageView';
 import { isPendingQuestion } from './clean-turn-steps';
 
-/** Every pending call of a paused turn waits. */
 const PAUSED_TURN_WAIT: ToolApprovalWait = {
   isCallWaiting: () => true,
 };
@@ -22,23 +21,12 @@ function readNumber(value: unknown): number | undefined {
     : undefined;
 }
 
-/** A question still waiting on its answer holds the turn for its own form. */
 function awaitsAnswer(messages: readonly RemoteControlChatMessage[]): boolean {
   return messages.some((message) =>
     normalizeChatMessageParts(message.parts ?? []).some(isPendingQuestion),
   );
 }
 
-/**
- * The Portal's turn-level approval signal. The paired desktop projects no
- * pending-approval collection, only the turn timer's pause, so an unfinished
- * turn whose timer is paused marks every call still without a result as
- * waiting; a resume or the turn's end clears it. This is an approximation:
- * a pause names no single call, so an unrelated unresolved call in the same
- * turn waits too. A pending question is the turn's known other reason to
- * pause, so its turn keeps its own presentation. Cloud timers project no
- * pause, so cloud turns never wait (see `docs/tool-approvals.md`).
- */
 export function remoteControlTurnApprovalWait({
   complete,
   timer,

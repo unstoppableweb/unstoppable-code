@@ -1,4 +1,3 @@
-/** Prerequisite probes only: compiler/link failures are never optional. */
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -8,7 +7,6 @@ export class SecretProtectionToolchainUnavailable extends Error {}
 
 export function secretProtectionUnavailableReason() {
   if (process.platform === 'win32') {
-    // Use the same discovery as node-gyp, without configuring or compiling.
     const gyp = dirname(
       fileURLToPath(import.meta.resolve('node-gyp/package.json')),
     );
@@ -39,7 +37,6 @@ export function secretProtectionUnavailableReason() {
           { stdio: 'ignore' },
         );
       } catch (error) {
-        // Exit 2 is a rejected finder; startup/API and process failures are fatal.
         if (error.status === 2 && !error.signal) return prerequisite;
         throw error;
       }

@@ -37,16 +37,6 @@ import { registerDaemonCatalogOwnerHandler } from './daemon-catalog-selection-ro
 import { ensureDaemonPipelineOwnerSettlement } from '../pipelines/daemon-pipeline-owner';
 import { getDataDir, isSameDataRoot } from './paths';
 
-/**
- * Electron main's daemon route for `core.catalog.invocableInventory.{load,refresh,resolve}`
- * (CAN-9911).
- *
- * macOS, Linux, and Windows route all three operations over Electron main's
- * proven peer; `core-daemon` is the single writer of
- * `<data>/invocable-inventory-cache.json`. An unreachable or latched daemon or
- * a different data root fails closed with `unavailable` (zero silent
- * in-process cache writes).
- */
 export const DAEMON_INVOCABLE_INVENTORY_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -96,8 +86,6 @@ async function acquireSession(
   } catch (error) {
     throw markUnreachable(error, 'host_unavailable');
   }
-  // The chat reads ask main for facts: its owner answer is up before the
-  // peer session, as the catalog selection route does it.
   if (operation === OP_CHAT_LIST || operation === OP_CHAT_RESOLVE)
     await answerCatalogOwner();
   if (!(await isSameDataRoot(context.canonicalDataRoot, getDataDir()))) {
@@ -162,7 +150,6 @@ async function runOnDaemon<T>(
       wrapped instanceof CanopyClientError ||
       wrapped instanceof CanopyOperationError
     ) {
-      // A chat or row the daemon could not find is the answer, not a lapsed lease.
       if (
         wrapped.payload.kind === 'not_found' &&
         !wrapped.payload.code?.startsWith('core.catalog.invocableInventory.')
@@ -202,7 +189,6 @@ export function resolveInvocableSelectionInDaemon(
   );
 }
 
-/** One chat's composer `/` menu, assembled by core-daemon (CAN-9911). */
 export function listChatInvocablesInDaemon(
   params: CatalogInvocableInventoryChatListParams,
 ): Promise<CatalogInvocableInventoryChatListResult> {

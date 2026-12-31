@@ -5,7 +5,11 @@ import {
   type ComposerRecoveryTranscriptHead,
   type ComposerRecoveryTranscriptMessage,
 } from '@canopy/ui-app/composer-recovery';
-import type { AttachmentMeta } from '@canopy/desktop-shared/types';
+import type { LiveShareAttachedQuote } from '@/live-share/live-share-comments';
+import type {
+  AppAdvisorBotContextProject,
+  AttachmentMeta,
+} from '@canopy/desktop-shared/types';
 import { messageHasAgentActivity } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
 import type { EditorSelectionContext } from '@/lib/editorSelectionContext';
 import { chatBannerKey } from '@/stores/aiCreditsBannerStore';
@@ -16,18 +20,15 @@ import type {
   QueuedWithoutDispatchLocation,
 } from '@/stores/chat/types';
 
-/** Composer inputs a send reserves, returned with the editor value. */
 export interface DesktopComposerReservedInputs {
+  localAccountEpoch?: number;
   attachments: readonly AttachmentMeta[];
   selections: readonly EditorSelectionContext[];
   revertAttachmentPath?: string;
+  quote?: LiveShareAttachedQuote;
+  contextProject?: AppAdvisorBotContextProject;
 }
 
-/**
- * Desktop binding of the shared composer recovery lifecycle (CAN-5348). The
- * chat event subscription records no-billing refusals; `ChatInput` records
- * submissions and restores them. Both key by {@link chatBannerKey}.
- */
 export const composerRecoveryStore = createComposerRecoveryStore<
   Descendant[],
   DesktopComposerReservedInputs
@@ -35,13 +36,11 @@ export const composerRecoveryStore = createComposerRecoveryStore<
 
 export const composerRecoveryKey = chatBannerKey;
 
-// A torn-down paired computer's sent composer text goes (CAN-8307).
 registerPairedTeardown('composer recovery', (drops) => {
   for (const key of composerRecoveryStore.keys())
     if (drops(key)) composerRecoveryStore.forget(key);
 });
 
-/** Reservation rollback belongs to its send even after recovery is superseded. */
 export function restoreRejectedComposerInputs(
   key: string,
   generation: number,
@@ -60,11 +59,6 @@ export function restoreRejectedComposerInputs(
   }
 }
 
-/**
- * A host-queued send is recovered by its queue row, which holds it after a
- * credit refusal, so a later refusal of its dispatch must not also return it
- * to the composer (CAN-5618). Releases only this submission's generation.
- */
 export function handOffComposerRecoveryToQueue(
   key: string | undefined,
   generation: number | undefined,
@@ -76,11 +70,6 @@ export function handOffComposerRecoveryToQueue(
   composerRecoveryStore.release(key, generation);
 }
 
-/**
- * Messaging reports acceptance immediately before its synchronous queue callback,
- * including late acknowledgement. Keep refusal recovery pending until that
- * callback has had the opportunity to transfer this submission to its queue.
- */
 export function settleAcceptedComposerRecovery(
   key: string | undefined,
   generation: number | undefined,
@@ -91,24 +80,14 @@ export function settleAcceptedComposerRecovery(
   );
 }
 
-/** Credit-held host queue rows by `hostQueueEntryId`, with their latest text. */
 export type HeldQueueRows = ReadonlyMap<string, string>;
 
-/**
- * Main marks every credit-held row `retryable`; funding clears only its
- * `insufficient_credits` block, and the row stays until it is retried.
- */
 function isCreditHeldQueueRow(row: QueuedChatMessage): boolean {
   return (
     row.retryable === true || row.retryBlockedReason === 'insufficient_credits'
   );
 }
 
-/**
- * Advance held-row tracking to a queue snapshot. A tracked row stays tracked,
- * with its edited text, after funding clears its hold flags; it is released
- * only when it leaves the queue (retried, sent, or deleted).
- */
 export function advanceHeldQueueRows(
   held: HeldQueueRows,
   rows: readonly QueuedChatMessage[] | undefined,
@@ -133,10 +112,6 @@ export function advanceHeldQueueRows(
   return { held: next, releasedTexts };
 }
 
-/**
- * Whether a composer draft is exactly a released held row's prompt. Only outer
- * whitespace is ignored; identical text the user typed independently matches.
- */
 export function draftMatchesReleasedHeldRow(
   draftText: string,
   releasedTexts: readonly string[],
@@ -147,7 +122,6 @@ export function draftMatchesReleasedHeldRow(
   );
 }
 
-/** Current composer inputs that must survive a held-row release. */
 export interface HeldQueueDraft {
   key: string | undefined;
   text: string;
@@ -163,11 +137,6 @@ export interface HeldQueueDraft {
   };
 }
 
-/**
- * Observe only valid queue snapshots for one composer. Missing snapshots and
- * identity changes reset observation, never synthesize deletion. Read editor
- * state only on a real release, and consume it before any recursive draft save.
- */
 export function bindHeldQueueComposerRecovery(port: {
   subscribe: (listener: () => void) => () => void;
   readQueue: () =>
@@ -205,7 +174,6 @@ export function bindHeldQueueComposerRecovery(port: {
   });
 }
 
-/** Project a desktop transcript for recovery decisions. */
 export function composerRecoveryTranscript(
   messages: readonly ChatMessage[],
 ): ComposerRecoveryTranscriptMessage[] {
@@ -216,7 +184,6 @@ export function composerRecoveryTranscript(
   }));
 }
 
-/** Newest committed user message, for binding a refusal to its turn. */
 export function composerRecoveryHead(
   messages: readonly ChatMessage[],
 ): ComposerRecoveryTranscriptHead {

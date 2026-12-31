@@ -26,7 +26,6 @@ const SCOPES = new Set([
   ...Array.from(FUNCTIONS),
 ]);
 
-/** Binding patterns only: never treat identifiers in annotations/default RHS as declarations. */
 function patternNames(node: Node | null): Node[] {
   if (node === null) return [];
   if (
@@ -65,7 +64,6 @@ function patternNames(node: Node | null): Node[] {
   return [];
 }
 
-/** One lexical index per parsed tree, consumed before the tree is disposed. */
 export function indexLexicalBindings(
   root: Node,
   symbols: readonly CodeGraphSymbolRecord[],
@@ -106,7 +104,6 @@ export function indexLexicalBindings(
     if (item === undefined) break;
     const { node } = item;
     let scope = item.scope;
-    // A declaration belongs to the containing scope, not its own function body.
     if (
       [
         'function_declaration',
@@ -179,7 +176,10 @@ export function indexLexicalBindings(
   return (reference, name, capture) => {
     let call: Node | null = capture === 'reference.call' ? reference : null;
     while (call !== null && call.type !== 'call_expression') call = call.parent;
-    const callee = call?.childForFieldName('function') ?? null;
+    const callee =
+      capture === 'reference.jsx'
+        ? reference.childForFieldName('name')
+        : (call?.childForFieldName('function') ?? null);
     const receiver =
       callee?.type === 'member_expression'
         ? (callee.childForFieldName('object')?.text ?? '')

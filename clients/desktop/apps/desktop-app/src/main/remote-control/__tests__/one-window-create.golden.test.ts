@@ -1,37 +1,10 @@
+import * as constructionGate from '../../services/chat-state-construction-gate';
+import type { DeviceKind } from '@canopy/protocol/device-relay';
 import type { CodexSpeedCatalog } from '@canopy/execution-engine/types/codex-speed-capabilities';
 import type * as StorageModule from '@canopy/core-runtime/storage';
 import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
 import type * as HostingModule from '@canopy/core-runtime/node/agent/hosting';
 import type { CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-speed-availability';
-/**
- * One-window `chat.create_tab` (CAN-7907) driven end-to-end through the real
- * `chat:command` IPC handler (`registerChatStateHandlers`), `core.chat.create`
- * (`createDesktopRuntime` + `ChatCommandKeyFingerprints`), `ChatStateService`
- * over a real V2 repository, and the real `resolveLaneAwareDefaultSelection`.
- *
- * Pins the CAN-7907 invariants:
- * 1. A one-window create gets this computer's defaults (model, provider
- *    settings, deferred-tools default and billing seed) while keeping the
- *    controller's tabId, model and planMode; local creates stay unchanged.
- * 2. A bare inheriting Agent ID is pinned to the admitted route while keeping
- *    the resolved billing lane (including AI Credits when native auth is
- *    unavailable) and omitting `defaultStampModel`; the idempotency
- *    fingerprint stays bound to the controller's original request.
- * 3. A retried AI Credits create with the same command ID returns the saved
- *    receipt instead of conflicting on a fresh `activatedAt`, while reusing
- *    the command ID with different controller parameters conflicts both
- *    in-process and across a real disk-backed restart.
- * 4. A create refused at the commit guard (`canCommitCreate`), model preflight
- *    (unavailable explicit model, disconnected Antigravity/Cursor runtime,
- *    gateway requirement, policy block, no dispatchable model), or unreadable
- *    preferences saves no tab, no receipt and no preferences (no recovery
- *    writes, no remembered billing lane).
- * 5. Remembered lane persistence runs only after commit, orders scoped and
- *    scalar writes against committed versions (so unrelated preflights never
- *    drop a committed create's lane, a newer chat write keeps the scalar while
- *    letting worktree persist its scope, and a newer worktree write is never
- *    overwritten by an older create).
- */
 import { randomUUID } from 'node:crypto';
 import {
   appendFileSync,
@@ -55,7 +28,7 @@ import * as fileBrowserRoots from '../../lib/file-browser-roots';
 import * as codexRuntimeService from '../../codex/runtime-service';
 import { ChatStorageV2 } from '../../lib/chat-storage-v2';
 import { buildSubmittedMessageText } from '../../lib/chat-submitted-message';
-import * as senderContext from '../../agent-messaging/sender-context';
+import { getWorkspaceContextService } from '../../lib/workspace-context-service';
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import {
   APP_ADVISOR_PROJECT_ID,
@@ -108,8 +81,9 @@ import type * as Crypto from 'node:crypto';
 import type * as TerminalRuntime from '@canopy/core-runtime/node/terminal';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import type { IpcMainInvokeEvent } from 'electron';
-import * as chatTabsReader from '../../lib/chat-tabs-reader';
+import { setDesktopCanopyRuntime } from '../../canopy-runtime/desktop-runtime-access';
 import * as viewRedaction from '../../agent-secrets/view-redaction';
+import type { SecretSafeView } from '../../agent-secrets/secret-safe-view';
 
 type RegisteredIpcHandler = (
   event: IpcMainInvokeEvent,
@@ -117,12 +91,6 @@ type RegisteredIpcHandler = (
 ) => unknown;
 
 const registeredHandlers = new Map<string, RegisteredIpcHandler>();
-// CAN-6995: this golden runs Electron main as the chat host: its chat
-// state, queue and command handlers behind a one-window session. The
-// compiled rows hand chats to core-daemon, where main builds none of them,
-// so the file runs on the in-process rows (the compiled rows less the two
-// chat writer rows), as chat-storage-newer-manifest does. Lazy: the hosting
-// module reads these rows while it loads.
 jest.mock('@canopy/core-runtime/storage', () => {
   const actual = jest.requireActual<typeof StorageModule>(
     '@canopy/core-runtime/storage',
@@ -155,9 +123,7 @@ jest.mock('../../ipc/register', () => ({
   },
 }));
 
-/** A scripted PTY: input is echoed back as output; kill ends it. */
 const mockPtys: MockPty[] = [];
-/** Runs as each PTY is created, after the start check passed. */
 let mockOnPtySpawn: (() => void) | undefined;
 class MockPty {
   public process = 'bash';
@@ -196,14 +162,6 @@ class MockPty {
   public resume(): void {}
   public clear(): void {}
 }
-// Ids the next shells take, as a restore brings one back under its old id.
-// Only the terminal engine's shell ids draw from the queue: other callers,
-// such as the terminal record's debounced writes, take random ids whenever
-// they run, so a slow machine can't hand them a queued id. Main's engine
-// takes the queue only while terminal/worker-terminal.ts builds it from this
-// barrel; an engine built from a deeper import would not. The queue lives in
-// the mock: main's engine is built while the modules this file imports load,
-// before this file's own constants exist.
 jest.mock('@canopy/core-runtime/node/terminal', () => {
   const actual = jest.requireActual<typeof TerminalRuntime>(
     '@canopy/core-runtime/node/terminal',
@@ -246,8 +204,6 @@ let mockTerminalFolder = '';
 const mockNextIds = jest.requireMock<{ mockNextIds: string[] }>(
   '@canopy/core-runtime/node/terminal',
 ).mockNextIds;
-// The terminal cases name temporary folders; every other caller resolves
-// as before.
 jest.mock('../../lib/resolve-worktree', () => {
   const actual = jest.requireActual<typeof ResolveWorktree>(
     '../../lib/resolve-worktree',
@@ -260,9 +216,6 @@ jest.mock('../../lib/resolve-worktree', () => {
   };
 });
 
-// A hook into the answer's commit transaction: settlement asks whether the
-// question's request was cancelled while it builds the commit's events,
-// after every check before the transaction and before it publishes.
 const mockAnswerStaging: { onStage: (() => void) | undefined } = {
   onStage: undefined,
 };
@@ -284,16 +237,17 @@ jest.mock('../../mcp/pending-requests', () => {
 const oneWindowSenders = new Set<number>();
 const legacyEffortSenders = new Set<number>();
 const commitGuardBySender = new Map<number, () => boolean>();
-// Bridges this computer's pairing record names a device for (CAN-7947).
 const pairedDeviceBySender = new Map<number, string>();
-// Each bridge's session's edit hold owner (CAN-8548).
 const holdOwnerBySender = new Map<number, string>();
+const controllerKindBySender = new Map<number, DeviceKind>();
 jest.mock('../host/bridge-window', () => ({
+  remoteBridgeControllerKind: (sender: { id: number }): DeviceKind | null =>
+    controllerKindBySender.get(sender.id) ??
+    (pairedDeviceBySender.has(sender.id) ? 'desktop' : null),
   remoteBridgeHasLegacyEffort: (sender: { id: number }): boolean =>
     legacyEffortSenders.has(sender.id),
   remoteBridgeIsOneWindow: (sender: { id: number }): boolean =>
     oneWindowSenders.has(sender.id),
-  // What the queue does with a hold owner is chat-state-service's golden.
   remoteBridgeHoldOwner: (sender: { id: number }): string | undefined =>
     holdOwnerBySender.get(sender.id),
   remoteBridgeCommitGuard: (sender: {
@@ -306,8 +260,6 @@ jest.mock('../host/bridge-window', () => ({
     pairedDeviceBySender.get(sender.id) ?? null,
 }));
 
-// A Summary Refresh's scheduled run (CAN-8903); coalescing is the core
-// summary schedule's.
 const mockRefreshWorktreeSummary = jest.fn<
   void,
   [string, string, unknown, (() => void) | undefined]
@@ -392,7 +344,6 @@ jest.mock('../../lib/workspace-registry', () => ({
   ): 'single-repo' | 'multi-repo' | 'cowork' | null =>
     registeredWorkspaces.get(projectId) ?? null,
   useWorkspaceRegistryRoot: (): void => undefined,
-  // The file-browser roots an attachment preview is held to (CAN-8364).
   isMultiRepoWorkspace: (projectId: string): boolean =>
     registeredWorkspaces.get(projectId) === 'multi-repo',
 }));
@@ -425,11 +376,7 @@ jest.mock('../../lib/workspace-persistence', () => ({
     });
   },
   isWorkspaceWorktreeRecentlyRemoved: (): boolean => false,
-  // chat:fork-open-worktree-tabs registers with chat persistence (CAN-8896).
   setBeforeProjectPluginDefaultsChangeHandler: (): void => undefined,
-  // A branch reads its project's defaults, then saves under the project's
-  // manifest queue (CAN-7661). These projects have no workspace.json, so the
-  // real reader answers absent with the default config.
   readWorkspaceConfigDetailed: (): Promise<{
     config: {
       version: 1;
@@ -447,7 +394,6 @@ jest.mock('../../lib/workspace-persistence', () => ({
       ownerMalformed: false,
       memoryMalformed: false,
     }),
-  // One project's work at a time, as the real manifest queue runs it.
   getWorkspaceManifestRepository: (): {
     serialize: <T>(workspaceId: string, work: () => Promise<T>) => Promise<T>;
   } => ({
@@ -581,8 +527,6 @@ jest.mock('../../agents/work-owner', () => ({
 
 jest.mock('../../lib/canopy-cloud-account-store', () => ({
   loadCanopyCloudAccount: (): Promise<null> => Promise.resolve(null),
-  // Recovery (CAN-7866) loads the terminal session service, whose modules
-  // follow the signed-in account; none is signed in here.
   peekCanopyCloudAccount: (): null => null,
   peekCanopyCloudAccountId: (): null => null,
   subscribeCanopyCloudAccountChanges: (): (() => void) => () => undefined,
@@ -614,8 +558,11 @@ jest.mock('../../lib/model-gateway-state', () => ({
   }> => Promise.resolve({ kind: 'unrestricted' }),
 }));
 
-jest.mock('../../lib/model-gateway-credential-store', () => ({
-  hasUsableModelGatewayCredential: (): Promise<boolean> =>
+jest.mock('../../canopy-runtime/model-gateway-custody-callers', () => ({
+  ...jest.requireActual<object>(
+    '../../canopy-runtime/model-gateway-custody-callers',
+  ),
+  hasUsableModelGatewayCredentialInCustody: (): Promise<boolean> =>
     Promise.resolve(false),
 }));
 
@@ -747,6 +694,7 @@ import * as RemoteChatCreate from '../host/remote-chat-create';
 import * as worktreeOpenTabsFork from '../../lib/worktree-open-tabs-fork';
 import { registerChatPersistenceHandlers } from '../../ipc/chat-persistence';
 import { createDesktopRuntime } from '../../canopy-runtime/desktop-runtime';
+import { registerDaemonPairedDismissSuite } from '../../canopy-runtime/__tests__/daemon-paired-dismiss-suite';
 import {
   createOneWindowSessionPolicy,
   oneWindowHostCapabilities,
@@ -822,6 +770,17 @@ import { projectChatStateChanges } from '@canopy/core-runtime/node/chat/state/se
 import { isStreamedChatStateEvent } from '@canopy/desktop-shared/lib/chat-state-cadence';
 import { createV2Scope } from '../../__tests__/helpers/chat-delta-journal-harness';
 import { resolveAgentAttachmentsDirCandidates } from '../../lib/agent-attachments';
+import { remoteBridgeCaller } from '../../canopy-runtime/desktop-ipc-caller';
+import * as chatStateConstruction from '../../services/chat-state-construction-gate';
+import { portableDaemonTranscriptBlocks } from '../../../../../core-daemon/src/chat-host-transcript-projection';
+import { toCanopyClientError } from '@canopy/core-client';
+import {
+  attachmentPreviewRefusal,
+  ChatAttachmentPreviewError,
+  readChatAttachmentPreview,
+} from '@canopy/core-runtime/node/chat/attachment-preview';
+import type { ChatAttachmentPreviewRoute } from '../../canopy-runtime/daemon-chat-route';
+import { openRegularFileForRead } from '../../lib/authorized-file-open';
 import type * as ElectronModule from 'electron';
 import type * as RegisterModule from '../../ipc/register';
 import { PIPELINE_CHANNELS } from '@canopy/desktop-shared/constants/ipc-channels';
@@ -886,8 +845,8 @@ function commandEnvelope(
   };
 }
 
-const mockApprovePlanReview = jest.fn(
-  (): Promise<boolean> => Promise.resolve(true),
+const mockApprovePlanReview = jest.fn((): Promise<boolean> =>
+  Promise.resolve(true),
 );
 
 function createDiskBackedChatState(storageDir: string): {
@@ -916,7 +875,6 @@ function createDiskBackedChatState(storageDir: string): {
     now: (): number => 1_786_104_000_000,
     createId: (): string => `event-${(ids += 1)}`,
     dispatch: (): Promise<void> => Promise.resolve(),
-    onInputPickup: (): Promise<void> => Promise.resolve(),
     authorizeSend: (): Promise<void> => Promise.resolve(),
     approvePlanReview: (): Promise<boolean> => mockApprovePlanReview(),
     withPlanReviewRevision: async <T>(
@@ -936,6 +894,52 @@ function createDiskBackedChatState(storageDir: string): {
       await repository.drainAll();
     },
   };
+}
+
+async function commitPlanReview(
+  repository: ChatStateV2Repository,
+  review: typeof SCOPE & {
+    readonly chatId: string;
+    readonly requestId: string;
+    readonly source: 'opencode';
+    readonly toolInput: Record<string, unknown>;
+    readonly reviewMode?: 'proposal';
+    readonly planId?: string;
+    readonly revisionNumber?: number;
+  },
+): Promise<void> {
+  const { chatId, requestId, source, toolInput, reviewMode } = review;
+  await repository.transactWith(
+    { projectId: review.projectId, worktreeId: review.worktreeId },
+    (current) => {
+      const tab = current.tabsFile.tabs.find(({ id }) => id === chatId);
+      if (!tab) throw new Error('The plan chat is missing');
+      return [
+        {
+          type: 'tab.created',
+          tab: {
+            ...tab,
+            pendingPlanExit: {
+              ...toolInput,
+              source,
+              ...(reviewMode && { reviewMode }),
+            },
+            pendingPlanExitRequestId: requestId,
+            pendingSystemInstructions: undefined,
+            trackedPlanReviewStatus: 'pending',
+            ...(reviewMode && { hasOutstandingProposal: true }),
+            ...(review.planId && { trackedPlanId: review.planId }),
+            trackedPlanSource: source,
+            ...(review.revisionNumber !== undefined && {
+              latestRevisionNumber: review.revisionNumber,
+            }),
+            attentionDismissedAt: undefined,
+          },
+        },
+      ];
+    },
+    { source: 'provider', mutationId: `plan-exit-${requestId}` },
+  );
 }
 
 describe("one-window session's new chat (CAN-7907)", () => {
@@ -1128,9 +1132,67 @@ describe("one-window session's new chat (CAN-7907)", () => {
     }
   });
 
+  it('refuses a chat read and the chat events without asking its own port', async () => {
+    const port = service();
+    const asked = [
+      jest.spyOn(port, 'getState'),
+      jest.spyOn(port, 'getTranscriptPage'),
+      jest.spyOn(port, 'getCommandReceipt'),
+      jest.spyOn(port, 'subscribe'),
+    ];
+    const scope = { workspaceId: 'shop', worktreeId: 'release' };
+    const chat = { ...scope, chatId: 'chat-1' };
+    const refused = { payload: { kind: 'capability_unavailable' } };
+    const heard = jest.fn();
+    try {
+      const runtime = createDesktopRuntime({
+        chatCommandPort: port,
+        getChatStatePort: () => port,
+      });
+      await expect(
+        runtime.query('core.chat.snapshot.get', { scope }, { caller: CALLER }),
+      ).rejects.toMatchObject(refused);
+      await expect(
+        runtime.query('core.chat.list', { scope }, { caller: CALLER }),
+      ).rejects.toMatchObject(refused);
+      await expect(
+        runtime.query(
+          'core.chat.transcript.page',
+          { scope: chat },
+          { caller: CALLER },
+        ),
+      ).rejects.toMatchObject(refused);
+      await expect(
+        runtime.query(
+          'core.chat.send.receipt',
+          { scope: chat, commandId: 'send-1' },
+          { caller: CALLER },
+        ),
+      ).rejects.toMatchObject(refused);
+      const events = await runtime.openStream(
+        'core.chat.events',
+        { scope: 'all' },
+        { caller: CALLER, onFrame: heard },
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      events.close();
+      expect(heard.mock.calls).toMatchObject([
+        [
+          {
+            kind: 'end',
+            outcome: 'error',
+            error: { kind: 'capability_unavailable' },
+          },
+        ],
+      ]);
+      for (const call of asked) expect(call).not.toHaveBeenCalled();
+    } finally {
+      for (const call of asked) call.mockRestore();
+    }
+  });
+
   it("carries a one-window session's hold owner and pairing check into a queued message's edit and hold, and none from this computer (CAN-8586)", async () => {
     holdOwnerBySender.set(ONE_WINDOW_SENDER_ID, 'remote-session:laptop');
-    // What the queue receives: the session's pairing check and hold owner.
     const queue = getChatQueueService();
     const edit = jest.spyOn(queue, 'edit');
     const hold = jest.spyOn(queue, 'setEditLock');
@@ -1171,7 +1233,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       const local = { holdOwner: undefined, guarded: false };
       expect(hold.mock.calls.map(actor)).toEqual([remote, local]);
       expect(edit.mock.calls.map(actor)).toEqual([remote, local]);
-      // A one-window edit is that computer's input.
       expect(edit.mock.calls.map(([request]) => request.remoteInput)).toEqual([
         true,
         undefined,
@@ -1198,13 +1259,11 @@ describe("one-window session's new chat (CAN-7907)", () => {
             }),
           ),
         ).catch(() => undefined);
-      // The session's Run now is held to its pairing; this computer's isn't.
       expect(
         force.mock.calls.map((args) =>
           args.some((arg) => typeof arg === 'function'),
         ),
       ).toEqual([true, false]);
-      // Neither asks to release a hold.
       expect(force.mock.calls.some((args) => args.includes(true))).toBe(false);
     } finally {
       force.mockRestore();
@@ -1214,7 +1273,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
   it('carries no Run now release smuggled into a chat:command force, from another computer or this one (CAN-7947)', async () => {
     const REMOTE_SENDER_ID = 54;
     commitGuardBySender.set(REMOTE_SENDER_ID, () => true);
-    // Watched where a release would act: the queue's Run now.
     const force = jest.spyOn(getChatQueueService(), 'force');
     try {
       for (const sender of [REMOTE_SENDER_ID, LOCAL_SENDER_ID]) {
@@ -1229,7 +1287,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
             }),
           ),
         ).catch((error: unknown) => error);
-        // Refused as a field the command doesn't carry, before any write.
         expect(readErrorClassification(result)?.code).toBe(
           'input.not_accepted',
         );
@@ -1237,6 +1294,80 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(force.mock.calls.some((args) => args.includes(true))).toBe(false);
     } finally {
       force.mockRestore();
+      commitGuardBySender.delete(REMOTE_SENDER_ID);
+    }
+  });
+
+  it("takes a paired window's command with its stamp or without one, and refuses a stale stamp and this computer's own unstamped plan send (CAN-9908)", async () => {
+    const REMOTE_SENDER_ID = 58;
+    commitGuardBySender.set(REMOTE_SENDER_ID, () => true);
+    const generation = jest
+      .spyOn(getWorkspaceContextService(), 'identityGeneration')
+      .mockReturnValue(4);
+    const command = jest.spyOn(service(), 'command');
+    const settings = {
+      type: 'chat.patch_tab_settings',
+      tabId: 'chat-paired',
+      patch: { planMode: true },
+    };
+    const plan = {
+      type: 'chat.send_message',
+      chatId: 'chat-paired',
+      userMessageId: 'paired-plan-1',
+      text: 'Implement the plan',
+      trackedPlanImplementation: {
+        planId: 'plan-1',
+        revisionNumber: 1,
+        userMessageId: 'paired-plan-1',
+        startedAt: '2026-12-24T00:00:00.000Z',
+      },
+    };
+    const run = (
+      sender: number,
+      commandId: string,
+      sent: Record<string, unknown>,
+      stamp: { composerOwner?: number },
+    ): Promise<unknown> =>
+      Promise.resolve(
+        chatCommandHandler(makeEvent(sender), {
+          ...commandEnvelope(commandId, sent),
+          ...stamp,
+        }),
+      ).catch((error: unknown) => error);
+    const reached = (commandId: string): unknown[] =>
+      command.mock.calls
+        .map(([envelope]) => envelope)
+        .filter((envelope) => envelope.commandId === commandId);
+    const departed = (commandId: string): object => ({
+      commandId,
+      revision: 0,
+      outcome: 'rejected',
+    });
+    try {
+      await run(REMOTE_SENDER_ID, 'paired-current', settings, {
+        composerOwner: 4,
+      });
+      await run(REMOTE_SENDER_ID, 'paired-older', settings, {});
+      for (const commandId of ['paired-current', 'paired-older']) {
+        expect(reached(commandId)).toHaveLength(1);
+        expect(reached(commandId)[0]).not.toHaveProperty('composerOwner');
+      }
+      expect(
+        await run(REMOTE_SENDER_ID, 'paired-stale', settings, {
+          composerOwner: 3,
+        }),
+      ).toEqual(departed('paired-stale'));
+      expect(reached('paired-stale')).toHaveLength(0);
+      expect(await run(LOCAL_SENDER_ID, 'local-plan', plan, {})).toEqual(
+        departed('local-plan'),
+      );
+      expect(reached('local-plan')).toHaveLength(0);
+      expect(await run(REMOTE_SENDER_ID, 'paired-plan', plan, {})).not.toEqual(
+        departed('paired-plan'),
+      );
+    } finally {
+      command.mockRestore();
+      generation.mockRestore();
       commitGuardBySender.delete(REMOTE_SENDER_ID);
     }
   });
@@ -1276,10 +1407,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     }
   });
 
-  // CAN-8398 R-a: a browser mentions a file by its root and a path inside it.
-  // The host resolves it against the command's own worktree roots and hands
-  // the chat today's reference: a malformed path refuses the send, and one it
-  // can't resolve is dropped alone (R-a2).
   describe('a browser mention by root and path (CAN-8398 R-a)', () => {
     const BROWSER_SENDER_ID = 57;
     let base: string;
@@ -1342,7 +1469,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
 
     beforeEach(async () => {
       commitGuardBySender.set(BROWSER_SENDER_ID, () => true);
-      // Real paths: the containment check compares them (macOS's /var is a link).
       base = realpathSync(mkdtempSync(join(tmpdir(), 'can8398-mention-')));
       rootOne = join(base, 'worktree-1');
       const rootTwo = join(base, 'worktree-2');
@@ -1357,8 +1483,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         join(rootOne, 'src', 'a.ts'),
         join(rootOne, 'src', 'alias.ts'),
       );
-      // Each worktree has its own roots: the same repo at another path, and
-      // a root only the second one has.
       rootsSpy = jest
         .spyOn(fileBrowserRoots, 'getFileBrowserRoots')
         .mockImplementation((_projectId, worktreeId) =>
@@ -1412,7 +1536,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
           { ...reference, absolutePath: join(rootOne, 'src', 'a.ts') },
         ],
       });
-      // This computer's own window still names any path, unchecked.
       const local = await send(LOCAL_SENDER_ID, 'mention-local', {
         ...reference,
         absolutePath: join(base, 'outside', 'secret.txt'),
@@ -1423,7 +1546,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         ],
       });
 
-      // A plain send behind a mention still being resolved waits its turn.
       const ordered = jest.spyOn(service(), 'command');
       try {
         const sendOf = (
@@ -1460,10 +1582,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         ordered.mockRestore();
       }
 
-      // A retry of an accepted send is answered from its receipt even after
-      // its file and then its root are gone, as the attachments root leaves
-      // the catalog once empty; the same command id naming another message
-      // is not.
       await expect(
         chatCommandHandler(
           makeEvent(LOCAL_SENDER_ID),
@@ -1504,7 +1622,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(await retried('retry-message')).toMatchObject({
         outcome: 'already_applied',
       });
-      // Not once its pairing is gone.
       commitGuardBySender.set(BROWSER_SENDER_ID, () => false);
       expect(await retried('retry-message')).toBeInstanceOf(Error);
       commitGuardBySender.set(BROWSER_SENDER_ID, () => true);
@@ -1518,7 +1635,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       ['an absolute path', { fileRootId: 'repo', relativePath: '/etc/hosts' }],
       ['a NUL', { fileRootId: 'repo', relativePath: 'src/a\0.ts' }],
       ['an empty path', { fileRootId: 'repo', relativePath: '' }],
-      // Joins to src/a.ts, which exists: only the safe-path check refuses it.
       [
         'a current-folder segment',
         { fileRootId: 'repo', relativePath: './src/a.ts' },
@@ -1536,10 +1652,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       },
     );
 
-    // CAN-8398 R-a2, a deliberate contract change: a mention that can't be
-    // resolved is dropped alone, so the send goes through with the rest
-    // (R-a refused the whole send). Its target is never read and no part of
-    // its path reaches the chat.
     const createRemoteChat = async (): Promise<void> => {
       await expect(
         chatCommandHandler(
@@ -1618,11 +1730,7 @@ describe("one-window session's new chat (CAN-7907)", () => {
       });
     });
 
-    // The prompt finds each mention at the first match of its display path
-    // after the previous one, so a later mention whose display path is
-    // inside a dropped one's text would be put there instead.
     const sentByRoot = (): Record<string, unknown> => resolvable;
-    // A mention by path is passed on unchecked, but the prompt finds it too.
     const sentByPath = (): Record<string, unknown> => ({
       displayPath: 'src/a.ts',
       absolutePath: join(rootOne, 'src', 'a.ts'),
@@ -1674,7 +1782,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
           },
           resolvable,
         ],
-        // `@src/a` is the dropped mention, `.ts` the text typed after it.
         'See @src/a.ts and @src/a.ts',
       );
       expect(outcome).toBeInstanceOf(Error);
@@ -1753,7 +1860,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         expect(outcome).toBeInstanceOf(Error);
         expect(sent).toBeUndefined();
       }
-      // A list over the cap is refused before any root is read.
       const looked = rootsSpy?.mock.calls.length;
       const { outcome, sent } = await send(
         BROWSER_SENDER_ID,
@@ -1766,9 +1872,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(outcome).toBeInstanceOf(Error);
       expect(sent).toBeUndefined();
       expect(rootsSpy?.mock.calls.length).toBe(looked);
-      // A malformed request is refused before its preparation, which reads
-      // its receipt and then the roots. (The handler's port binds the
-      // service's getCommandReceipt when built, so a spy on it sees nothing.)
       const malformed = await Promise.resolve(
         chatCommandHandler(makeEvent(BROWSER_SENDER_ID), {
           ...commandEnvelope('refused-version', {
@@ -1791,7 +1894,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       );
       expect(rootsSpy?.mock.calls.length).toBe(looked);
       expect(malformed).toBeInstanceOf(Error);
-      // A pairing removed before a mention resolves reads no root.
       commitGuardBySender.set(BROWSER_SENDER_ID, () => false);
       const unpaired = await send(BROWSER_SENDER_ID, 'refused-unpaired', {
         displayPath: 'src/a.ts',
@@ -1801,8 +1903,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(rootsSpy?.mock.calls.length).toBe(looked);
       expect(unpaired.outcome).toBeInstanceOf(Error);
       expect(unpaired.sent).toBeUndefined();
-      // The size cap measures the request as sent, not the shorter one its
-      // mentions stand in for.
       const oversized = await send(
         BROWSER_SENDER_ID,
         'refused-bytes',
@@ -1813,8 +1913,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       );
       expect(rootsSpy?.mock.calls.length).toBe(looked);
       expect(oversized.outcome).toBeInstanceOf(Error);
-      // A retired scope refuses a mention send as it refuses a plain send:
-      // no receipt is looked up and no root is read.
       const retired = { projectId: PLAN_EXPLORE_CHAT_PROJECT_ID };
       const retiredSend = (
         commandId: string,
@@ -1857,9 +1955,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     });
   });
 
-  // CAN-8704: the host trusts a plan implementation send to drive a managed
-  // terminal only for this computer's own windows, and tells them apart by
-  // these options, so both remote paths must deliver them.
   it.each([
     ['a paired main window', ONE_WINDOW_SENDER_ID],
     ['Remote Control in a browser', 55],
@@ -1898,9 +1993,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     },
   );
 
-  // CAN-8775: delivery tells another computer's plan implementation from this
-  // computer's own by remoteInput alone, so a hosted session's send must
-  // reach the host marked too.
   it("hands a hosted session's send to the host as another computer's", async () => {
     const command = jest.spyOn(service(), 'command');
     try {
@@ -1928,8 +2020,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     }
   });
 
-  // CAN-7877: a remote plan approval carries its controller's pairing check
-  // into both the plan write and the message, like any other remote send.
   it.each(['before', 'during'] as const)(
     'refuses a remote plan approval unpaired %s its plan write, sending nothing and keeping the proposal pending',
     async (when) => {
@@ -1954,7 +2044,7 @@ describe("one-window session's new chat (CAN-7907)", () => {
           patch: { planMode: true },
         }),
       );
-      await service().commitPlanExit({
+      await commitPlanReview(repository(), {
         ...chat,
         requestId: 'proposal-request',
         source: 'opencode',
@@ -2015,16 +2105,9 @@ describe("one-window session's new chat (CAN-7907)", () => {
     },
   );
 
-  // CAN-7865 part 2: the main window answers a chat's question on this
-  // computer through its one-window session. The list admits the answer
-  // under answerQuestions, and a blocking answer commits only while the
-  // session's pairing holds (CAN-7877): one unpaired at entry or while its
-  // commit is in flight saves nothing and resumes nothing.
   it.each(['at entry', 'while its commit is in flight'] as const)(
     'saves nothing for a one-window answer unpaired %s, leaving the question open for this computer',
     async (when) => {
-      // The question's wait stays open with no window of this computer
-      // attached, as it does while one is.
       resetDesktopChatWaitsForTest({ noClientMode: 'wait' });
       let connected = true;
       commitGuardBySender.set(ONE_WINDOW_SENDER_ID, () => connected);
@@ -2069,8 +2152,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       if (when === 'at entry') {
         connected = false;
       } else {
-        // Unpair inside the commit transaction, while it stages the answer
-        // and before it publishes, so only the check at publication holds.
         mockAnswerStaging.onStage = (): void => {
           connected = false;
         };
@@ -2096,7 +2177,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(settled).toBeUndefined();
       expect(mockAnswerStaging.onStage).toBeUndefined();
 
-      // Paired again, the main window's answer settles it once.
       connected = true;
       await expect(
         chatCommandHandler(
@@ -2111,11 +2191,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     },
   );
 
-  // CAN-7866: the main window marks a chat on this computer read, unread or
-  // seen through its one-window session. An acknowledgement names the
-  // chat's marker revision it saw (`attentionVersion`), which every raise of
-  // an unread or attention marker moves (`raiseMarker`), so a late one never
-  // clears a marker raised after it.
   describe('read and attention acknowledgements (CAN-7866)', () => {
     const READ_CHAT = 'read-chat';
     const readTab = async (): Promise<
@@ -2149,7 +2224,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         makeEvent(ONE_WINDOW_SENDER_ID),
         commandEnvelope(commandId, command),
       );
-    /** What a window saw of the chat: its marker and transcript revisions. */
     interface View {
       readonly marker: number;
       readonly transcript: number;
@@ -2172,7 +2246,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         attentionVersion: seen.marker,
         transcriptRevision: seen.transcript,
       });
-    /** A tab write the way main's writers make one: through the reducer. */
     const patchTab = async (
       mutationId: string,
       patch: Record<string, unknown>,
@@ -2208,15 +2281,9 @@ describe("one-window session's new chat (CAN-7907)", () => {
     });
 
     interface RaisePoint {
-      /** What comes before the raise; the window may have seen it. */
       readonly setup?: (id: string) => Promise<void>;
       readonly raise: (id: string) => Promise<void>;
     }
-    /**
-     * Each reason a marker is raised, with every way this computer raises
-     * it. Adding a reason to `CHAT_MARKER_RAISE_REASONS` needs a row here.
-     */
-    /** A late reply row, as a whole-tab write or a provider event carries it. */
     const lateReply = (
       id: string,
       text = 'The late reply',
@@ -2226,7 +2293,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       timestamp: 5,
       blocks: [{ type: 'text', text }],
     });
-    /** Commits the chat's whole tab with `extra` rows, as terminal sync does. */
     const wholeTabWrite = async (
       mutationId: string,
       extra: readonly PersistedChatMessage[],
@@ -2256,7 +2322,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       );
     };
 
-    /** Replaces the chat's transcript with its rows plus `extra`, as recovery can. */
     const replaceTranscript = async (
       mutationId: string,
       extra: readonly PersistedChatMessage[],
@@ -2294,20 +2359,16 @@ describe("one-window session's new chat (CAN-7907)", () => {
       Record<ChatMarkerRaiseReason, Readonly<Record<string, RaisePoint>>>
     > = {
       output: {
-        // Startup recovery can restore a visible row through a replacement.
         'a new row in a transcript replacement': {
           raise: async (id) => {
             await replaceTranscript(`replacement-${id}`, [lateReply(id)]);
           },
         },
-        // Terminal sync commits a late reply through a whole-tab write.
         'a late reply in a whole-tab write': {
           raise: async (id) => {
             await wholeTabWrite(`terminal-sync-${id}`, [lateReply(id)]);
           },
         },
-        // The turn's end and its unread mark committed first; the rest of
-        // the reply commits after, on a chat already unread.
         'trailing output after the turn ended': {
           setup: async (id) => {
             await patchTab(`ended-${id}`, {
@@ -2343,7 +2404,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         },
       },
       unread: {
-        // A new reply's mark, on a chat that is already unread.
         'a repeated mark': {
           setup: async (id) => {
             await local(`unread-before-${id}`, {
@@ -2382,7 +2442,7 @@ describe("one-window session's new chat (CAN-7907)", () => {
             });
           },
           raise: async (id) => {
-            await service().commitPlanExit({
+            await commitPlanReview(repository(), {
               ...chat,
               requestId: `plan-${id}`,
               source: 'opencode',
@@ -2418,8 +2478,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
             );
           },
         },
-        // Turn ends are keyed by prompt id, which may match a name every
-        // object inherits.
         "a prompt's turn whose id is an inherited name": {
           setup: async () => {
             await local('send-constructor', {
@@ -2443,8 +2501,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
             );
           },
         },
-        // A prompt no provider accepted, such as one cancelled from the
-        // queue or whose input failed, records its end apart from the rest.
         "an unaccepted prompt's end": {
           raise: async (id) => {
             await patchTab(`unaccepted-${id}`, {
@@ -2452,7 +2508,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
             });
           },
         },
-        // Late output recovers a turn recorded as failed, under the same key.
         'a failed turn that later completed': {
           setup: async (id) => {
             await patchTab(`failed-${id}`, {
@@ -2465,8 +2520,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
             });
           },
         },
-        // The app restarts with a wake still running, and recovery cancels
-        // it through its own settlement.
         'an autonomous turn cancelled by recovery': {
           setup: async (id) => {
             await observeTurn(
@@ -2483,7 +2536,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
             await service().recoverHostRuntime(SCOPE);
           },
         },
-        // A wake with no prompt records no turn end of its own.
         'an autonomous turn': {
           setup: async (id) => {
             await observeTurn(
@@ -2505,8 +2557,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
             await service().upsertPendingQuestion(SCOPE, question(id));
           },
         },
-        // An async question whose answer became ordinary text asks again
-        // under the same request id.
         'a reopened question': {
           setup: async (id) => {
             await service().upsertPendingQuestion(SCOPE, {
@@ -2515,7 +2565,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
               answeredAt: 1,
             });
           },
-          // The mutations both reopen paths commit.
           raise: async (id) => {
             await repository().transactWith(
               SCOPE,
@@ -2541,10 +2590,8 @@ describe("one-window session's new chat (CAN-7907)", () => {
       ),
     );
 
-    /** The marker revision the latest push for the chat carried. */
     let pushed: number | undefined;
     let unsubscribe: (() => void) | undefined;
-    /** Follows the current service's pushes, also after a restart. */
     const listen = (): void => {
       unsubscribe?.();
       unsubscribe = service().subscribe((event) => {
@@ -2588,7 +2635,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         await point.raise('raise');
         const raised = await view();
         expect(raised.marker).toBeGreaterThan(seen.marker);
-        // Other windows learn the revision from the push itself.
         expect(pushed).toBe(raised.marker);
         const before = await readTab();
 
@@ -2629,7 +2675,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       await patchTab('turn-end-again', {
         turnEnds: { done: { outcome: 'completed', endedAt: 1 } },
       });
-      // The same outcome, written again at another time, is no new end.
       await patchTab('turn-end-later', {
         turnEnds: { done: { outcome: 'completed', endedAt: 2 } },
       });
@@ -2651,7 +2696,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(event?.changes.map((change) => change.type)).toEqual(
         expect.arrayContaining(['message.upserted', 'tab.metadata_patched']),
       );
-      // Batched with the rest of the stream, not delivered on its own.
       expect(
         event !== undefined && isStreamedChatStateEvent(event, () => undefined),
       ).toBe(true);
@@ -2673,8 +2717,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       const events: ChatStateChangedEvent[] = [];
       const stop = service().subscribe((event) => events.push(event));
       try {
-        // The same reply streaming on, beside the runtime that still lists
-        // the turn that ended: neither moves the revision.
         await repository().transactWith(
           SCOPE,
           () => [
@@ -2727,10 +2769,8 @@ describe("one-window session's new chat (CAN-7907)", () => {
           },
           () => undefined,
         );
-      // A translator that drops the revision leaves nothing to show.
       expect(classify({})).toBe(true);
       expect(classify({ markerRevision: 2 })).toBe(true);
-      // Every other patch is delivered at once, as before.
       expect(classify({ title: 'Renamed' })).toBe(false);
       expect(classify({ unread: true })).toBe(false);
       expect(classify({ unread: true, markerRevision: 2 })).toBe(false);
@@ -2743,7 +2783,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       const raised = await markerRevision();
       const marker = (changes: ChatStateChange[]): ChatStateChange[] =>
         changes.filter((change) => change.type === 'tab.metadata_patched');
-      // A raise behind a change that names no revision still reaches windows.
       expect(
         marker(
           projectChatStateChanges(
@@ -2758,7 +2797,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
           patch: { markerRevision: raised },
         },
       ]);
-      // A tab change already carrying it needs no second patch.
       expect(
         marker(
           projectChatStateChanges(
@@ -2779,7 +2817,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
           patch: { unread: true, markerRevision: raised },
         },
       ]);
-      // A chat the commit didn't raise gets none.
       expect(
         marker(
           projectChatStateChanges(
@@ -2797,7 +2834,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     });
 
     it('raises once when a turn ends and its end is recorded in the same commit', async () => {
-      // A real turn first, so the chat has turn state to extend.
       await RAISES.turnEnd["a prompt's turn"].setup?.('first');
       await RAISES.turnEnd["a prompt's turn"].raise('first');
       const seen = await markerRevision();
@@ -2836,9 +2872,7 @@ describe("one-window session's new chat (CAN-7907)", () => {
       const seen = await markerRevision();
       await wholeTabWrite('terminal-sync-first', [lateReply('first')]);
       expect(await markerRevision()).toBe(seen + 1);
-      // The same whole-tab write again adds no row.
       await wholeTabWrite('terminal-sync-again', [lateReply('first')]);
-      // The provider event that follows writes the same row, now committed.
       await repository().transactWith(
         SCOPE,
         () => [
@@ -2929,8 +2963,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     it('fails closed: a transcript commit the marker missed keeps the marker until a window sees it', async () => {
       await RAISES.unread['a repeated mark'].raise('first');
       const seen = await view();
-      // A row from a path that raises no marker: here a system row, standing
-      // in for any raise point missed.
       await repository().transactWith(
         SCOPE,
         () => [
@@ -2963,7 +2995,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         acknowledge('stale-dismiss', 'chat.dismiss_attention', seen),
       ).resolves.toMatchObject({ outcome: 'conflict' });
       expect(await readTab()).toMatchObject({ unread: true });
-      // The next view clears it.
       await expect(
         acknowledge('read', 'chat.mark_read', after),
       ).resolves.toMatchObject({ outcome: 'applied' });
@@ -3044,10 +3075,8 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(allowed(dismiss)).toBe(true);
       expect(allowed(unread)).toBe(true);
       expect(allowed({ ...unread, manual: true })).toBe(true);
-      // An older host that doesn't announce readState serves none of them.
       for (const command of [read, dismiss, unread])
         expect(allowed(command, ['send', 'settings'])).toBe(false);
-      // An acknowledgement must name the revision it saw, as a whole number.
       for (const ack of [read, dismiss]) {
         expect(allowed({ type: ack.type, chatId: READ_CHAT })).toBe(false);
         const { transcriptRevision: _transcript, ...markerOnly } = ack;
@@ -3098,12 +3127,10 @@ describe("one-window session's new chat (CAN-7907)", () => {
       model: DEFAULT_CLAUDE_MODEL,
       providerType: 'claude',
       planMode: true,
-      // Host preference is false, not left undefined (which sends treat as true).
       deferredToolsAllowed: false,
       subscriptionBillingOverride: true,
     });
 
-    // Local creates bypass one-window host seeding and keep caller fields as-is.
     const localResult = await chatCommandHandler(
       makeEvent(LOCAL_SENDER_ID),
       commandEnvelope('cmd-local', {
@@ -3124,8 +3151,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
   it('pins a bare inheriting Agent to the admitted route while keeping the resolved AI Credits billing lane and controller request fingerprint', async () => {
     jest.useFakeTimers();
     jest.setSystemTime(1_700_000_050_000);
-    // Native auth is signed out; AI Credits is the resolved lane even though
-    // lastChatBillingFramework still says subscription.
     mockNativeAuth.claude = false;
     mockNativeAuth.codex = false;
     currentPreferences = makePreferences({
@@ -3165,8 +3190,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     expect(created?.subscriptionBillingOverride).toBeUndefined();
     expect(created?.defaultStampModel).toBeUndefined();
 
-    // Even if the host's default changes later, retrying the controller's
-    // original bare Agent request returns the saved receipt without re-seeding.
     currentPreferences = makePreferences({
       defaultWorktreeProvider: 'codex',
     });
@@ -3227,8 +3250,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       const readsAfterFirst = mockReadPreferencesFileDetailed.mock.calls.length;
 
       nowSpy.mockReturnValue(1_700_000_099_000);
-      // Retrying the identical controller request after Date.now() advanced
-      // must return the saved receipt without re-seeding or conflicting.
       const retry = await chatCommandHandler(
         makeEvent(ONE_WINDOW_SENDER_ID),
         request,
@@ -3244,7 +3265,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       );
       expect(mockReadPreferencesFile).not.toHaveBeenCalled();
 
-      // Reusing the command ID with different controller parameters conflicts in-process.
       await expect(
         chatCommandHandler(
           makeEvent(ONE_WINDOW_SENDER_ID),
@@ -3256,8 +3276,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         ),
       ).rejects.toThrow(/idempotency key was used with other parameters/i);
 
-      // Full disk round-trip restart: close repository + service + runtime,
-      // then reload from the same directory on disk.
       await mountFromDisk();
       const postRestartMismatch = await chatCommandHandler(
         makeEvent(ONE_WINDOW_SENDER_ID),
@@ -3302,7 +3320,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       lastResolvedDefaultLaneByScope: { worktree: 'codex-native' },
     });
 
-    // 1. Pairing revoked at commit guard: zero preference writes, zero chat state.
     let checks = 0;
     commitGuardBySender.set(ONE_WINDOW_SENDER_ID, () => {
       checks += 1;
@@ -3330,8 +3347,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     );
     expect((await service().getState(SCOPE)).tabsFile.tabs).toHaveLength(0);
 
-    // 2. Unrelated non-persisting preflight running while a worktree create
-    // waits to commit must NOT drop the committed create's lane write.
     commitGuardBySender.set(ONE_WINDOW_SENDER_ID, () => true);
     const runBlockedCreate = async (
       commandId: string,
@@ -3395,8 +3410,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       'claude-native',
     );
 
-    // 2b. A newer committed chat-scope lane keeps the scalar while still
-    // letting a waiting worktree create persist its own worktree scope.
     mockNativeAuth.claude = true;
     mockNativeAuth.codex = false;
     currentPreferences = makePreferences({
@@ -3438,8 +3451,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       'claude-native',
     );
 
-    // 3. A newer committed worktree lane must NOT be overwritten when an older
-    // worktree create finishes committing.
     mockNativeAuth.claude = true;
     mockNativeAuth.codex = false;
     const staleWorktree = await runBlockedCreate(
@@ -3475,9 +3486,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       'codex-native',
     );
 
-    // 4. An older create that stalls BEFORE resolveLaneAwareDefaultSelection
-    // settles must still carry an earlier version than a newer create that
-    // starts, resolves, and commits while the older create is mid-await.
     mockNativeAuth.claude = true;
     mockNativeAuth.codex = false;
     currentPreferences = makePreferences({
@@ -3531,7 +3539,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       'codex-native',
     );
 
-    // Now let the older create finish resolving as claude-native and commit.
     mockNativeAuth.claude = true;
     mockNativeAuth.codex = false;
     releaseOlderAuth?.();
@@ -3548,8 +3555,42 @@ describe("one-window session's new chat (CAN-7907)", () => {
     );
   });
 
+  it.each([
+    ["a run's own owner leaves the person's saved default alone", true],
+    ['a choice made for the person is saved as their default', false],
+  ])('%s', async (_what, forRun) => {
+    const lanes = await import('../../lib/default-model-lane-resolver');
+    const { RUN_ORG } =
+      await import('../../automations/__tests__/linked-project-owners');
+    jest.useFakeTimers();
+    mockNativeAuth.claude = false;
+    mockNativeAuth.codex = true;
+    currentPreferences = makePreferences({
+      defaultWorktreeProvider: 'codex',
+      lastResolvedDefaultLane: 'ai-credits',
+      lastResolvedDefaultLaneByScope: { worktree: 'ai-credits' },
+    });
+    const chosen = await lanes.resolveLaneAwareDefaultSelection(
+      currentPreferences,
+      'worktree',
+      {
+        workspaceId: SCOPE.projectId,
+        ...(forRun && { workOwner: RUN_ORG }),
+      },
+      undefined,
+      undefined,
+      false,
+    );
+    expect(chosen).toMatchObject({ outcome: 'resolved', lane: 'codex-native' });
+    await jest.advanceTimersByTimeAsync(5_000);
+    const saved = forRun ? 'ai-credits' : 'codex-native';
+    expect(currentPreferences.lastResolvedDefaultLane).toBe(saved);
+    expect(currentPreferences.lastResolvedDefaultLaneByScope?.worktree).toBe(
+      saved,
+    );
+  });
+
   it('refuses unreadable preferences, unavailable models, disconnected runtimes, gateway exclusions, blocked models, no dispatchable model, or revoked pairing at entry without saving anything', async () => {
-    // 0. Unreadable primary preferences reject without triggering recovery writes.
     mockReadPreferencesFileDetailed.mockResolvedValueOnce({
       preferences: makePreferences(),
       authority: 'unreadable',
@@ -3570,7 +3611,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     });
     expect(mockReadPreferencesFile).not.toHaveBeenCalled();
 
-    // 0b. Unavailable explicit model is refused instead of creating a dead tab.
     const unavailableModel = await chatCommandHandler(
       makeEvent(ONE_WINDOW_SENDER_ID),
       commandEnvelope('cmd-unavailable-model', {
@@ -3587,8 +3627,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         'Model "not-a-real-model-id" is not available on this computer. Choose another model.',
     });
 
-    // 0b2. Uninstalled Ollama model with valid ollama- prefix bypasses the
-    // generic unknown-model guard and is refused by the Ollama install check.
     const uninstalledOllamaModel = toOllamaModelId('not-installed:latest');
     expect(getProviderForModel(uninstalledOllamaModel)).toBe('ollama');
     expect(getExecutionHarnessForModel(uninstalledOllamaModel)).toBe('codex');
@@ -3609,7 +3647,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     });
     expect(mockCheckModelGatewayRoute).not.toHaveBeenCalled();
 
-    // 0c. Disconnected Antigravity (Google) runtime is refused.
     mockAntigravityEnabled.mockResolvedValueOnce(false);
     const noAntigravity = await chatCommandHandler(
       makeEvent(ONE_WINDOW_SENDER_ID),
@@ -3626,8 +3663,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       reason: 'Connect Google in the desktop app to use it here.',
     });
 
-    // 0c'. A connected Google account with no Antigravity runtime installed is
-    //      refused too: its first send couldn't launch.
     mockAntigravityRuntimeInstalled.mockResolvedValueOnce(false);
     const noAntigravityRuntime = await chatCommandHandler(
       makeEvent(ONE_WINDOW_SENDER_ID),
@@ -3644,7 +3679,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       reason: 'Connect Google in the desktop app to use it here.',
     });
 
-    // 0d. Organization gateway requirement refusal.
     mockCheckModelGatewayRoute.mockResolvedValueOnce({
       ok: false,
       message:
@@ -3666,7 +3700,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         'Acme allows only models from its AI gateway. Choose one to send this.',
     });
 
-    // 1. Policy-blocked model.
     mockModelBlocked.mockResolvedValueOnce(true);
     const blocked = await chatCommandHandler(
       makeEvent(ONE_WINDOW_SENDER_ID),
@@ -3683,7 +3716,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       reason: 'This model is blocked by your organization policy.',
     });
 
-    // 2. Disconnected Cursor runtime probes fresh preferences with recovery disabled.
     mockCursorAvailable.mockResolvedValueOnce(false);
     const noCursor = await chatCommandHandler(
       makeEvent(ONE_WINDOW_SENDER_ID),
@@ -3703,7 +3735,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       allowPreferenceRecovery: false,
     });
 
-    // 3. No dispatchable model on model-less create.
     mockNativeAuth.claude = false;
     mockNativeAuth.codex = false;
     mockCreditsContext.mockResolvedValueOnce({
@@ -3725,7 +3756,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         'No model is available for a new chat. Add a billing source, then try again.',
     });
 
-    // 4. Pairing already revoked at IPC entry fails before reading preferences.
     const readsBeforeRevoked =
       mockReadPreferencesFileDetailed.mock.calls.length;
     commitGuardBySender.set(ONE_WINDOW_SENDER_ID, () => false);
@@ -3851,10 +3881,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       ],
     };
 
-    // A. Cold cache on keyed proxy with missing local client key:
-    //    1) one-window preflight refreshes the snapshot with reads only, and
-    //       repairs no key, saves no credentials and recovers no preferences;
-    //    2) local previewAccountProxySessionRoute still repairs and routes.
     let serverKeys = ['existing-other-device-key'];
     mockAccountProxyCredentials.mockResolvedValue({
       managementKey: 'mgmt-secret',
@@ -3918,8 +3944,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     expect(mockSaveAccountProxyCredentials).not.toHaveBeenCalled();
     expect(mockReadPreferencesFile).not.toHaveBeenCalled();
 
-    // Local caller (session-manager / chat-service) with default allowRepair=true
-    // repairs the missing key and keeps proxy routing enabled.
     const localPreviewPromise = previewAccountProxySessionRoute({
       harness: 'claude',
       model: DEFAULT_CLAUDE_MODEL,
@@ -3941,9 +3965,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     ).toBe(true);
     expect(mockSaveAccountProxyCredentials).toHaveBeenCalledTimes(1);
 
-    // B. Healthy keyless proxy with warm cache (populated by local preview):
-    //    one-window remote create routes using the fresh cached snapshot and
-    //    makes ZERO network requests to the proxy.
     await jest.advanceTimersByTimeAsync(65_000);
     mockAccountProxyManagement.mockClear();
     mockSaveAccountProxyCredentials.mockClear();
@@ -3959,7 +3980,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       defaultWorktreeProvider: 'claude',
     });
 
-    // Warm cache via local preview first (no PUT / no credential write for open server).
     const localKeylessPreview = previewAccountProxySessionRoute({
       harness: 'claude',
       model: DEFAULT_CLAUDE_MODEL,
@@ -3980,7 +4000,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     ).toBe(false);
     expect(mockSaveAccountProxyCredentials).not.toHaveBeenCalled();
 
-    // Now one-window create uses the fresh cached snapshot with ZERO proxy requests.
     mockAccountProxyManagement.mockClear();
     mockReadPreferencesFile.mockClear();
     const remoteKeyless = await chatCommandHandler(
@@ -4001,10 +4020,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     await jest.advanceTimersByTimeAsync(5_000);
     expect(currentPreferences.lastResolvedDefaultLane).toBe('claude-native');
 
-    // Once the cached snapshot goes stale, preflight refreshes it with reads
-    // only. The open server's last key check is now stale too, and preflight
-    // never re-checks keys, so this proxy stays unconfirmed and the create is
-    // refused rather than billed elsewhere.
     await jest.advanceTimersByTimeAsync(65_000);
     mockAccountProxyManagement.mockClear();
     mockReadPreferencesFile.mockClear();
@@ -4060,9 +4075,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       defaultWorktreeProvider: 'claude',
     });
 
-    // 1. One-window preflight refreshes the cold snapshot through the shared
-    //    refresh, which sends the key once, hits the 401 and records the
-    //    rejection to disk, then refuses the create.
     const preflight = await chatCommandHandler(
       makeEvent(ONE_WINDOW_SENDER_ID),
       commandEnvelope('cmd-proxy-401-preflight', {
@@ -4082,13 +4094,11 @@ describe("one-window session's new chat (CAN-7907)", () => {
       'mgmt-rejected-key',
     );
 
-    // 2. A later persisting refresh keeps the rejection and sends nothing.
     mockAccountProxyManagement.mockClear();
     await getAccountProxyStatus({ refresh: true });
     expect(mockAccountProxyManagement).not.toHaveBeenCalled();
     expect(mockMarkAccountProxyKeyRejected).toHaveBeenCalledTimes(1);
 
-    // 3. Another preflight, even after the refresh limit passes, sends nothing.
     await jest.advanceTimersByTimeAsync(65_000);
     mockAccountProxyManagement.mockClear();
     const afterReject = await chatCommandHandler(
@@ -4153,8 +4163,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       defaultWorktreeProvider: 'claude',
     });
 
-    // 1. One-window preflight refreshes the cold snapshot and admits the bare
-    //    inheriting Agent on the proxy's Claude route.
     const oneWindowCold = await chatCommandHandler(
       makeEvent(ONE_WINDOW_SENDER_ID),
       commandEnvelope('cmd-one-window-agent-cold-proxy', {
@@ -4173,8 +4181,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       ),
     ).toBe(true);
 
-    // 2. Hosted admission (remoteCreateTabModelRefusal) refreshes the cold
-    //    proxy snapshot and admits the bare inheriting Agent.
     await jest.advanceTimersByTimeAsync(65_000);
     mockAccountProxyManagement.mockClear();
     const hostedColdRefusal = await remoteCreateTabModelRefusal(
@@ -4188,8 +4194,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       ),
     ).toBe(true);
 
-    // 3. After the cached snapshot goes stale, both one-window and hosted
-    //    admission refresh it and still admit.
     await jest.advanceTimersByTimeAsync(65_000);
     mockAccountProxyManagement.mockClear();
 
@@ -4251,7 +4255,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       (tab) => tab.id === 'tab-plugins',
     );
     expect(saved?.pluginSelections?.skillRefs).toEqual(selections.skillRefs);
-    // The same request again returns its receipt; other selections conflict.
     await expect(create(selections)).resolves.toMatchObject({
       outcome: 'already_applied',
     });
@@ -4261,7 +4264,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
   });
 
   it("refuses another device's Auto for a started chat Auto would move to another provider, while this computer's own window may turn it on (CAN-7868)", async () => {
-    // Chats as this computer saved them: started or not, on a harness.
     const seed = async (
       tabId: string,
       executionHarness: ModelHarness,
@@ -4320,12 +4322,7 @@ describe("one-window session's new chat (CAN-7907)", () => {
     await seed('copilot-started', 'copilot', true);
     await seed('claude-started', 'claude', true);
     await seed('cursor-new', 'cursor', false);
-    // Ollama runs on Codex's harness, but Auto has no Ollama candidate
-    // there, so it would move the chat to a hosted Codex model.
     await seed('ollama-started', 'codex', true, 'ollama');
-    // A started Cursor or Copilot chat: Auto would route it to Claude or
-    // Codex with its transcript, so another device's Auto is refused and
-    // nothing changes.
     for (const tabId of [
       'cursor-started',
       'copilot-started',
@@ -4337,19 +4334,12 @@ describe("one-window session's new chat (CAN-7907)", () => {
       });
       await expect(mode(tabId)).resolves.toBeUndefined();
     }
-    // Auto keeps a started Claude chat on Claude, and a chat with no
-    // conversation has nothing to carry over.
     for (const tabId of ['claude-started', 'cursor-new']) {
       await expect(auto(ONE_WINDOW_SENDER_ID, tabId)).resolves.toMatchObject({
         outcome: 'applied',
       });
       await expect(mode(tabId)).resolves.toBe('auto');
     }
-    // A send that passed its checks while the Cursor chat had no
-    // conversation commits its prompt after that Auto (CAN-8186, CAN-8210). The commit
-    // that starts the chat keeps it off Auto, so the next send doesn't route
-    // the started chat to another provider, and another device's Auto is
-    // refused again.
     await expect(
       service().ingestProviderEvent({
         ...SCOPE,
@@ -4378,7 +4368,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       outcome: 'rejected',
       reason: REMOTE_AUTO_PROVIDER_REFUSAL,
     });
-    // The person on this computer may choose it for the started chat.
     await expect(
       auto(LOCAL_SENDER_ID, 'cursor-started'),
     ).resolves.toMatchObject({ outcome: 'applied' });
@@ -4388,9 +4377,9 @@ describe("one-window session's new chat (CAN-7907)", () => {
   it("serves a live chat's picture only to a paired phone's tracked bridge through the real handler, and never after its session ends or loses its pairing, within per-phone and overall limits (PM 262, CAN-8364)", async () => {
     if (!storageDir) throw new Error('storageDir not initialized');
     const previous = process.env.CANOPY_DATA_DIR;
-    process.env.CANOPY_DATA_DIR = join(storageDir, 'data');
+    const dataRoot = join(storageDir, 'data');
+    process.env.CANOPY_DATA_DIR = dataRoot;
     try {
-      // The desktop's own folders under a synthetic data folder.
       const folder = resolveAgentAttachmentsDirCandidates(
         SCOPE.projectId,
         SCOPE.worktreeId,
@@ -4428,6 +4417,81 @@ describe("one-window session's new chat (CAN-7907)", () => {
         ],
       );
       await mountFromDisk();
+      let open = (): void => undefined;
+      let gate: Promise<void> = Promise.resolve();
+      const hold = (): void => {
+        gate = new Promise<void>((resolve) => {
+          open = resolve;
+        });
+      };
+      const coreDaemon = jest.fn<
+        ReturnType<NonNullable<ChatAttachmentPreviewRoute['daemon']>>,
+        Parameters<NonNullable<ChatAttachmentPreviewRoute['daemon']>>
+      >(async ({ scope, messageId, path }, attempt, signal) => {
+        attempt.markReached();
+        await gate;
+        try {
+          const { mediaType, bytes } = await readChatAttachmentPreview(
+            {
+              attachmentPaths: async (target) => {
+                const read = await repository().readLiveCommittedMessage(
+                  {
+                    projectId: target.projectId,
+                    worktreeId: target.worktreeId,
+                  },
+                  target.chatId,
+                  target.messageId,
+                );
+                if (read.kind !== 'read')
+                  throw new ChatAttachmentPreviewError('unavailable');
+                return read.message?.role === 'user'
+                  ? read.message.attachmentPaths
+                  : undefined;
+              },
+              attachmentRoots: () => [{ anchor: dataRoot, root: folder }],
+              excludedRoots: () => [join(dataRoot, 'app-workspaces')],
+            },
+            {
+              projectId: scope.workspaceId,
+              worktreeId: scope.worktreeId,
+              chatId: scope.chatId,
+              messageId,
+              path,
+            },
+            { openFile: openRegularFileForRead, signal },
+          );
+          return {
+            mediaType,
+            data: Buffer.from(bytes).toString('base64'),
+            byteLength: bytes.byteLength,
+          };
+        } catch (error) {
+          throw toCanopyClientError(
+            error instanceof ChatAttachmentPreviewError
+              ? attachmentPreviewRefusal(error)
+              : error,
+          );
+        }
+      });
+      unregister?.();
+      unregister = registerChatStateHandlers(service(), () => [], {
+        dispatcher: createDesktopRuntime({
+          chatCommandPort: service(),
+          getChatStatePort: service,
+          chatAttachmentPreviewRoute: {
+            route: () => 'daemon',
+            daemon: coreDaemon,
+          },
+        }),
+        resolveCaller: ({ sender }) =>
+          remoteBridgeCaller(
+            {
+              controllerDeviceId: pairedDeviceBySender.get(sender.id) ?? '',
+              bridgeId: sender.id,
+            },
+            ['core.chat.read'],
+          ),
+      });
       const handler = registeredHandlers.get(
         IPC_CHANNELS.chatReadAttachmentPreview,
       );
@@ -4457,25 +4521,20 @@ describe("one-window session's new chat (CAN-7907)", () => {
       ): Promise<unknown> =>
         Promise.resolve(handler(phone(senderId).event, value));
 
-      // This computer's own window, or any sender that is not a paired
-      // controller's tracked bridge, is refused before anything is looked
-      // at (a bridge would get unavailable here: the scope is still cold).
       await expect(ask(LOCAL_SENDER_ID)).resolves.toEqual({
         ok: false,
         reason: 'refused',
       });
       await expect(ask(60)).resolves.toEqual({ ok: false, reason: 'refused' });
-      // A paired device with no live pairing guard: indeterminate, refused.
       pairedDeviceBySender.set(60, 'phone-without-guard');
       await expect(ask(60)).resolves.toEqual({ ok: false, reason: 'refused' });
       pairedDeviceBySender.delete(60);
-      // Phones 61 to 67 are paired controllers' tracked bridges.
+      expect(coreDaemon).not.toHaveBeenCalled();
       for (let sender = 61; sender <= 67; sender += 1) {
         pairedDeviceBySender.set(sender, `phone-${sender}`);
         commitGuardBySender.set(sender, () => true);
       }
 
-      // Cold: the scope is not loaded yet, so nothing is read.
       await expect(ask(61)).resolves.toEqual({
         ok: false,
         reason: 'unavailable',
@@ -4487,29 +4546,11 @@ describe("one-window session's new chat (CAN-7907)", () => {
         data: png.toString('base64'),
         byteLength: png.byteLength,
       });
-      // Listed, but in the folder every Bot shares: refused.
       await expect(ask(61, { ...request, path: botPicture })).resolves.toEqual({
         ok: false,
         reason: 'refused',
       });
 
-      // Holds every record read until released.
-      const read = service().readMessageAttachmentPaths.bind(service());
-      let open = (): void => undefined;
-      let gate: Promise<void> = Promise.resolve();
-      const hold = (): void => {
-        gate = new Promise<void>((resolve) => {
-          open = resolve;
-        });
-      };
-      jest
-        .spyOn(service(), 'readMessageAttachmentPaths')
-        .mockImplementation(async (target) => {
-          await gate;
-          return read(target);
-        });
-
-      // The session ends mid-read: its bridge window is destroyed.
       hold();
       const ending = phone(62);
       const ended = Promise.resolve(handler(ending.event, request));
@@ -4522,7 +4563,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       });
       expect(ending.sender.listenerCount('destroyed')).toBe(0);
 
-      // The pairing is revoked mid-read.
       let paired = true;
       commitGuardBySender.set(63, () => paired);
       hold();
@@ -4534,7 +4574,7 @@ describe("one-window session's new chat (CAN-7907)", () => {
         reason: 'unavailable',
       });
 
-      // Two reads in flight per phone, four overall.
+      const askedBefore = coreDaemon.mock.calls.length;
       hold();
       const first = ask(64);
       const second = ask(64);
@@ -4551,6 +4591,7 @@ describe("one-window session's new chat (CAN-7907)", () => {
       open();
       for (const result of await Promise.all([first, second, third, fourth]))
         expect(result).toMatchObject({ ok: true });
+      expect(coreDaemon).toHaveBeenCalledTimes(askedBefore + 4);
       gate = Promise.resolve();
       await expect(ask(67)).resolves.toMatchObject({ ok: true });
     } finally {
@@ -4595,24 +4636,17 @@ describe("one-window session's new chat (CAN-7907)", () => {
         }),
       );
     const wait = async (requestId: string): Promise<void> => {
-      await service().commitPlanExit({
+      await commitPlanReview(repository(), {
         ...chat,
         requestId,
         source: 'opencode',
         toolInput: { source: 'opencode', plan: 'Implement the parser' },
       });
     };
-    // The paired main window can't approve an OpenCode plan by patch: it
-    // approves only through its own atomic send.
     await wait('one-window-request');
     await expect(
       resolve(ONE_WINDOW_SENDER_ID, 'one-window-request'),
     ).resolves.toMatchObject({ outcome: 'rejected' });
-    // (A one-window dismissal never reaches this handler: the one-window
-    // wire admits only the approving resolution, see the contract test.)
-    // Another desktop's separate window dismisses it as on develop, and
-    // clears the next review with the approving patch after its workflow
-    // launch.
     await expect(
       resolve(SEPARATE_WINDOW_SENDER_ID, 'one-window-request', 'dismissed'),
     ).resolves.toMatchObject({ outcome: 'applied' });
@@ -4636,7 +4670,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         }),
       );
 
-    // A one-window create in a scope with no selected tab selects it.
     await expect(
       create(ONE_WINDOW_SENDER_ID, 'tab-remote-first'),
     ).resolves.toMatchObject({ outcome: 'applied' });
@@ -4644,7 +4677,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       'tab-remote-first',
     );
 
-    // The host user's own create still selects its tab.
     await expect(create(LOCAL_SENDER_ID, 'tab-host')).resolves.toMatchObject({
       outcome: 'applied',
     });
@@ -4652,7 +4684,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       'tab-host',
     );
 
-    // A later one-window create adds its tab without moving the selection.
     await expect(
       create(ONE_WINDOW_SENDER_ID, 'tab-remote-second'),
     ).resolves.toMatchObject({ outcome: 'applied' });
@@ -4668,7 +4699,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     jest.setSystemTime(1_700_260_000_000);
     mockNativeAuth.claude = false;
     mockNativeAuth.codex = false;
-    // AI Credits are eligible, so a skipped proxy would bill paid credits.
     mockCreditsContext.mockResolvedValue({
       context: { creditsEligibilityKnown: true, creditsEligible: true },
       degraded: false,
@@ -4732,16 +4762,12 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(tab?.aiCreditsRouting).toBeUndefined();
     };
 
-    // 1. A cold snapshot is refreshed first, so the create takes the proxy's
-    //    Claude lane instead of AI Credits.
     await expect(createDefault('tab-proxy-cold')).resolves.toMatchObject({
       outcome: 'applied',
     });
     expect(refreshedProxy()).toBe(true);
     await expectProxyLane('tab-proxy-cold');
 
-    // 2. Past the snapshot's age limit, the next create refreshes it again
-    //    before choosing and still takes the proxy's lane.
     await jest.advanceTimersByTimeAsync(65_000);
     mockAccountProxyManagement.mockClear();
     await expect(createDefault('tab-proxy-stale')).resolves.toMatchObject({
@@ -4750,9 +4776,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     expect(refreshedProxy()).toBe(true);
     await expectProxyLane('tab-proxy-stale');
 
-    // 3. When the refresh fails, the proxy can't be confirmed, so the create
-    //    is refused instead of falling back to AI Credits. A retry within the
-    //    refresh limit sends nothing and is refused the same way.
     proxyReachable = false;
     await jest.advanceTimersByTimeAsync(65_000);
     mockAccountProxyManagement.mockClear();
@@ -4776,8 +4799,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     expect(ids).not.toContain('tab-proxy-down');
     expect(ids).not.toContain('tab-proxy-down-retry');
 
-    // 4. Once the proxy answers again, the next create past the limit
-    //    refreshes and takes its lane.
     proxyReachable = true;
     await jest.advanceTimersByTimeAsync(65_000);
     await expect(createDefault('tab-proxy-recovered')).resolves.toMatchObject({
@@ -4832,7 +4853,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       defaultWorktreeProvider: 'claude',
     });
 
-    // Warm the snapshot, then let it age to just under its 60-second limit.
     await expect(
       chatCommandHandler(
         makeEvent(ONE_WINDOW_SENDER_ID),
@@ -4844,9 +4864,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     ).resolves.toMatchObject({ outcome: 'applied' });
     await jest.advanceTimersByTimeAsync(59_000);
 
-    // The clock crosses the snapshot's limit while the first route read loads
-    // the proxy's keys, so any later proxy read in this create sees it
-    // expired and would skip the proxy for AI Credits.
     let crossLimitOnKeyLoad = true;
     mockAccountProxyCredentials.mockImplementation(() => {
       if (crossLimitOnKeyLoad) {
@@ -4889,7 +4906,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       clientKey: 'client-key-codex-only',
       keyRejection: null,
     });
-    // The proxy holds only Codex accounts.
     mockAccountProxyManagement.mockImplementation((req) => {
       if (req.path === '/credentials') {
         return Promise.resolve({
@@ -4921,9 +4937,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       defaultWorktreeProvider: 'claude',
     });
 
-    // Claude is the preferred default, but the proxy can't serve Claude, so
-    // the create takes the proxy's Codex lane instead of a Claude chat whose
-    // first send would fail.
     await expect(
       chatCommandHandler(
         makeEvent(ONE_WINDOW_SENDER_ID),
@@ -4948,7 +4961,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     });
     currentPreferences = makePreferences({ defaultWorktreeProvider: 'claude' });
 
-    // The older create is held at its preferences read.
     let releaseOlder!: () => void;
     let notifyOlderHeld!: () => void;
     const olderHeld = new Promise<void>((resolve) => {
@@ -4974,7 +4986,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     );
     await olderHeld;
 
-    // A newer create commits on the Claude lane meanwhile.
     mockNativeAuth.claude = true;
     mockNativeAuth.codex = false;
     await expect(
@@ -4987,7 +4998,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       ),
     ).resolves.toMatchObject({ outcome: 'applied' });
 
-    // The older create then resolves the Codex lane and commits last.
     mockNativeAuth.claude = false;
     mockNativeAuth.codex = true;
     releaseOlder();
@@ -5094,8 +5104,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
 
     await worktreeAuthEntered;
 
-    // Confirm codex-native unavailable while the claude-native create is in
-    // flight (triggers clearStoredLaneDebounced('codex-native')).
     mockNativeAuth.claude = false;
     await resolveLaneAwareDefaultSelection(
       currentPreferences,
@@ -5122,8 +5130,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     });
     expect(currentPreferences.lastResolvedDefaultLane).toBe('claude-native');
 
-    // Clearing claude-native itself still suppresses an older claude-native
-    // deferred write captured before the clear.
     const staleVersion = captureDeferredDefaultLaneVersion();
     mockNativeAuth.claude = false;
     await resolveLaneAwareDefaultSelection(
@@ -5174,7 +5180,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     expect(mockUpdatePreferencesFile).not.toHaveBeenCalled();
     expect(storageDir ? readdirSync(storageDir) : []).toEqual(filesBefore);
 
-    // Target registered at preflight, then deleted concurrently before commit.
     let releaseAuth!: (value: boolean) => void;
     let notifyRaceAuthEntered!: () => void;
     const raceAuthEntered = new Promise<void>((resolve) => {
@@ -5222,7 +5227,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     ).toBeNull();
     expect(mockUpdatePreferencesFile).not.toHaveBeenCalled();
 
-    // Local creates remain unchanged (tracked separately in CAN-7990).
     const localCreate = await chatCommandHandler(makeEvent(LOCAL_SENDER_ID), {
       schemaVersion: 1,
       commandId: 'cmd-local-unregistered-unchanged',
@@ -5241,9 +5245,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     });
   });
 
-  // CAN-8335: a turn is another computer's by its own inputs. The mark rides
-  // the committed message, so a later send from this computer never unlocks
-  // a remote turn that is still running, and a restart keeps it.
   describe("host-only actions by each turn's own inputs (CAN-8335)", () => {
     const chat = { ...SCOPE, chatId: 'turn-chat' };
     let sequence = 0;
@@ -5312,8 +5313,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(await message('local-0')).not.toHaveProperty('remoteInput');
       await observeTurn(service(), turnEnded(chat, turn('t0', ['local-0'])));
 
-      // The one-window send commits marked, and its turn reads remote
-      // before and after its provider binds it.
       await expect(
         send(ONE_WINDOW_SENDER_ID, 'remote-1'),
       ).resolves.toMatchObject({ outcome: 'applied' });
@@ -5322,8 +5321,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       await observeTurn(service(), turnStarted(chat, turn('t1', ['remote-1'])));
       expect(await remote()).toBe(true);
 
-      // A send from this computer while it runs, and its steer into the
-      // running turn, never make the turn local.
       await expect(send(LOCAL_SENDER_ID, 'local-1')).resolves.toMatchObject({
         outcome: 'applied',
       });
@@ -5334,7 +5331,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       );
       expect(await remote()).toBe(true);
 
-      // A restart keeps the mark: the running turn still reads remote.
       await mountFromDisk();
       resetChatStateServiceForTests(service());
       expect(await message('remote-1')).toMatchObject({ remoteInput: true });
@@ -5344,7 +5340,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         turnEnded(chat, turn('t1', ['remote-1', 'local-1'])),
       );
 
-      // A turn of this computer's own is local, and so is its continuation.
       await expect(send(LOCAL_SENDER_ID, 'local-2')).resolves.toMatchObject({
         outcome: 'applied',
       });
@@ -5355,8 +5350,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(await remote()).toBe(false);
       await observeTurn(service(), turnEnded(chat, turn('t3')));
 
-      // Another computer's input steered into this computer's turn makes it
-      // remote, and an autonomous turn after it stays remote.
       await expect(send(LOCAL_SENDER_ID, 'local-4')).resolves.toMatchObject({
         outcome: 'applied',
       });
@@ -5394,8 +5387,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(await message('forged')).toBeUndefined();
     });
 
-    // Writes the way main's writers make them, through the repository's
-    // commit step that keeps the latch.
     const commit = async (
       mutationId: string,
       mutations: (current: CanonicalChatState) => ChatCoreMutation[],
@@ -5474,7 +5465,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         service(),
         turnEnded(chat, turn('ta', ['local-a', 'remote-steer'])),
       );
-      // As when the steer scrolls out of the bounded transcript read.
       await commit('drop-steer', () => [
         {
           type: 'message.removed',
@@ -5516,7 +5506,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         expect(await remote()).toBe(true);
         await observeTurn(service(), turnEnded(chat, turn(`t-${id}`, [id])));
       }
-      // An autonomous wake has no input, and a writer can't clear the latch.
       await observeTurn(service(), turnStarted(chat, turn('t-wake')));
       await commit('clear-attempt', () => [
         {
@@ -5527,7 +5516,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       ]);
       expect(await remote()).toBe(true);
       await observeTurn(service(), turnEnded(chat, turn('t-wake')));
-      // Another agent's send starts a turn of this computer's own.
       await commit('agent-input', () => [
         input('agent-input', { userMessageSource: 'agent' }),
       ]);
@@ -5593,7 +5581,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       await service().recordRemoteAnswer(chat, 'question-r');
       expect(await remote()).toBe(true);
       await observeTurn(service(), turnEnded(chat, turn('tr', ['local-r'])));
-      // The host's restart to load tools runs the same prompt again.
       await observeTurn(service(), {
         ...turnStarted(chat, turn('tr-reload', ['local-r'])),
         spawnedBy: { toolsLoaded: true },
@@ -5603,7 +5590,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         service(),
         turnEnded(chat, turn('tr-reload', ['local-r'])),
       );
-      // So does any turn that reuses a prompt an earlier turn began with.
       await observeTurn(
         service(),
         turnStarted(chat, turn('tr-again', ['local-r'])),
@@ -5614,7 +5600,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     it('decides a native Claude turn when its first input binds after it starts', async () => {
       await startRemoteTurn('t1');
       await observeTurn(service(), turnEnded(chat, turn('t1', ['t1-remote'])));
-      // A local prompt's turn starts unbound and binds in a later commit.
       await expect(send(LOCAL_SENDER_ID, 'local-n')).resolves.toMatchObject({
         outcome: 'applied',
       });
@@ -5623,7 +5608,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       await observeTurn(service(), turnStarted(chat, turn('tn', ['local-n'])));
       expect(await remote()).toBe(false);
       await observeTurn(service(), turnEnded(chat, turn('tn', ['local-n'])));
-      // Another computer's prompt binds the same way and stays latched.
       await expect(
         send(ONE_WINDOW_SENDER_ID, 'remote-n'),
       ).resolves.toMatchObject({ outcome: 'applied' });
@@ -5642,7 +5626,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         input(id, {
           blocks: [{ type: 'text', text: id, steering }],
         });
-      // A local steer is the first input an unbound turn binds.
       await commit('steer-input', () => [
         steered('local-steer', { startsTurn: false }),
       ]);
@@ -5656,7 +5639,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         service(),
         turnEnded(chat, turn('ts', ['local-steer'])),
       );
-      // A steering block that can't be read fails closed.
       const malformed: PersistedChatMessage = {
         id: 'local-malformed',
         role: 'user',
@@ -5678,7 +5660,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         service(),
         turnEnded(chat, turn('tx', ['local-malformed'])),
       );
-      // A delivered input that says it starts its turn clears it.
       await commit('root-input', () => [
         steered('local-root', { startsTurn: true }),
       ]);
@@ -5692,9 +5673,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     it('keeps an archived chat remote, and never fails a write into a chat whose transcript the commit did not load', async () => {
       await startRemoteTurn('t1');
       await observeTurn(service(), turnEnded(chat, turn('t1', ['t1-remote'])));
-      // Unloaded: a commit that selects no chat transcript. An unmarked
-      // input and a local turn's bind both save; the bind can't read its
-      // input, so the latch stays (CAN-8423).
       await commit('save-unloaded-local', () => [input('unloaded-local')]);
       await repository().transactWith(
         SCOPE,
@@ -5729,16 +5707,12 @@ describe("one-window session's new chat (CAN-7907)", () => {
         { source: 'provider', mutationId: 'unloaded', chatIds: [] },
       );
       expect(await message('unloaded-input')).toBeDefined();
-      // The bind persisted, and its input exists but couldn't be read.
       expect(
         (await service().getState(SCOPE)).runtimeByChatId[chat.chatId]?.turn
           ?.current?.id,
       ).toBe('tu');
       expect(await message('unloaded-local')).toBeDefined();
       expect(await remote()).toBe(true);
-      // The archive commit reads the transcript and finds the local turn's
-      // input, so the archived copy takes its clear (CAN-8538). A copy whose
-      // bind stays undecided keeps the latch (see the CAN-8538 cases).
       await commit('archive', (current) => {
         const live = current.tabsFile.tabs.find(
           (candidate) => candidate.id === chat.chatId,
@@ -5759,8 +5733,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(await remote()).toBe(false);
     });
 
-    // CAN-8423: a turn whose first input binds in a commit that can't read
-    // that input is decided at the first commit that reads it.
     const bindMutation = (
       current: CanonicalChatState,
       turnId: string,
@@ -5791,7 +5763,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         },
       },
     });
-    // A bind in a commit that selects no chat transcript.
     const bindUnread = (
       mutationId: string,
       turnId: string,
@@ -5807,7 +5778,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       (await repository().getState(SCOPE, { chatIds: [] })).tabsFile.tabs.find(
         (candidate) => candidate.id === chat.chatId,
       )?.remoteTurnPendingBind;
-    // A commit that reads the chat's transcript and makes an unrelated write.
     const readChat = (mutationId: string): Promise<void> =>
       commit(mutationId, () => [
         {
@@ -5836,7 +5806,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       await remoteTurnEnded();
       await commit('save-local', () => [input('local-n')]);
       await bindUnread('bind-unread', 'tn', 'local-n');
-      // Later commits that don't read the chat change nothing.
       await repository().transactWith(SCOPE, () => [], {
         source: 'provider',
         mutationId: 'unread-again',
@@ -5850,7 +5819,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       await remoteTurnEnded();
       await commit('save-local', () => [input('local-r')]);
       await bindUnread('bind-unread', 'tr', 'local-r');
-      // Another computer's input lands in between.
       await commit('remote-between', () => [
         input('remote-between', { remoteInput: true }),
       ]);
@@ -5866,8 +5834,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         input('local-new'),
       ]);
       await bindUnread('bind-old', 'to', 'local-old');
-      // A newer turn binds a steer, readable here: it never clears, and the
-      // older pending bind goes with it.
       await commit('bind-newer', (current) => [
         bindMutation(current, 'tw', 'local-new', {
           origin: 'steer',
@@ -5904,8 +5870,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       await commit('save-local', () => [input('local-a')]);
       await bindUnread('bind-unread', 'ta', 'local-a');
       expect(await pendingBind()).toEqual({ turnId: 'ta', inputId: 'local-a' });
-      // The archive commit reads the transcript: the archived copy takes the
-      // decision, and the restored chat keeps it.
       await commit('archive', archiveLive);
       await commit('restore', restore);
       expect(await pendingBind()).toBeUndefined();
@@ -5920,7 +5884,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         chatIds: [chat.chatId],
         fullTranscript: true,
       });
-      // A loaded window that doesn't hold the input decides nothing.
       const windowed: CanonicalChatState = {
         ...state,
         tabsFile: {
@@ -5943,8 +5906,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         patch: { title: 'unrelated' },
       };
       expect(withRemoteTurnLatch(windowed, [unrelated])).toEqual([unrelated]);
-      // The drop rules still retire it: another computer's input sets the
-      // latch again.
       const marked = input('remote-w', { remoteInput: true });
       expect(withRemoteTurnLatch(windowed, [marked])).toContainEqual({
         type: 'tab.metadata_patched',
@@ -5957,18 +5918,14 @@ describe("one-window session's new chat (CAN-7907)", () => {
       await remoteTurnEnded();
       await commit('save-local', () => [input('local-e')]);
       await bindUnread('bind-unread', 'te', 'local-e');
-      // A refused command commits nothing, even with the input readable.
       const readable = await repository().getState(SCOPE, {
         chatIds: [chat.chatId],
         fullTranscript: true,
       });
-      // The input is readable here, so only the empty commit holds it back.
       expect(withRemoteTurnLatch(readable, [])).toEqual([]);
       expect(await pendingBind()).toEqual({ turnId: 'te', inputId: 'local-e' });
     });
 
-    // CAN-8423 round 3: every path that writes or carries the latch or the
-    // pending bind follows one rule.
     const archiveLive = (current: CanonicalChatState): ChatCoreMutation[] => {
       const live = current.tabsFile.tabs.find(
         (candidate) => candidate.id === chat.chatId,
@@ -6027,8 +5984,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         turnId: 'tp',
         inputId: 'local-p',
       });
-      // The chat as an archive whose window lacked the input left it: the
-      // archived copy holds the latch and the undecided bind.
       const asArchived = (copy: PersistedChatTab): CanonicalChatState => ({
         ...state,
         tabsFile: {
@@ -6047,7 +6002,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
           ],
         },
       });
-      // A late pickup writes another computer's input into that copy.
       const pickedUp = withRemoteTurnLatch(asArchived(live), [
         {
           type: 'archive.upserted',
@@ -6069,7 +6023,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       if (!copy) throw new Error('no archived copy');
       expect(copy.remoteTurnPendingBind).toBeUndefined();
       expect(typeof copy.remoteTurnLatch).toBe('string');
-      // Restored, then read with the local input found: the latch stays.
       const restored = withRemoteTurnLatch(asArchived(copy), [
         {
           type: 'archive.removed',
@@ -6115,8 +6068,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       await remoteTurnEnded();
       await commit('save-local', () => [input('local-r')]);
       await commit('archive', archiveLive);
-      // The restored copy holds the chat's earlier inputs, so the bind is
-      // checked against them and decided.
       await commit('restore-and-bind', (current) => [
         ...restore(current),
         bindMutation(current, 'tr', 'local-r'),
@@ -6125,8 +6076,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(await pendingBind()).toBeUndefined();
     });
 
-    // CAN-8538: a pending bind travels with the chat's own copies (archive
-    // and restore) and is decided on them; other copies still drop it.
     const archivedAs = (
       state: CanonicalChatState,
       copy: PersistedChatTab,
@@ -6148,7 +6097,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         ],
       },
     });
-    /** The chat's tab as `mutations` leave it, latch and bind patches applied. */
     const finalCopy = (
       mutations: readonly ChatCoreMutation[],
     ): PersistedChatTab | undefined => {
@@ -6249,8 +6197,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       );
       if (!live) throw new Error('no tab');
       expect(live.messages.some(({ remoteInput }) => remoteInput)).toBe(true);
-      // The restore commit rewrites the restored transcript unchanged,
-      // another computer's earlier input included.
       const restored = finalCopy(
         withRemoteTurnLatch(archivedAs(state, live), [
           {
@@ -6280,7 +6226,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         (candidate) => candidate.id === chat.chatId,
       );
       if (!live) throw new Error('no tab');
-      // Archived with the bind undecided, then rewritten with its input.
       const copy = finalCopy(
         withRemoteTurnLatch(archivedAs(state, live), [
           {
@@ -6311,7 +6256,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         ...live,
         messages: live.messages.filter(({ id }) => id !== 'local-o'),
       };
-      // The restored copy comes first; another computer's input lands after.
       const restored = finalCopy(
         withRemoteTurnLatch(archivedAs(state, windowedLive), [
           {
@@ -6367,7 +6311,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
             mutation.patch.remoteTurnLatch === null,
         ),
       ).toBe(false);
-      // Store the bind as that commit left it, then a commit finds the input.
       await repository().transactWith(SCOPE, () => bound, {
         source: 'provider',
         mutationId: 'bind-windowed',
@@ -6388,7 +6331,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         tabId: chat.chatId,
         patch: { title: 'terminal' },
       };
-      // The state as an unread commit sees it: the input isn't loaded.
       const state = await repository().getState(SCOPE, { chatIds: [] });
       expect(
         withRemoteTurnLatch(state, [unrelated], {
@@ -6417,8 +6359,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         turnId: 'ti',
         inputId: 'local-i',
       });
-      // A worktree archive restore, a standalone move and a temporary split
-      // all bring tabs in through this import.
       const imported: CanonicalChatState[] = [];
       const importScope = jest
         .spyOn(repository(), 'importScope')
@@ -6456,7 +6396,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(
         result.archivesFile.archived[0]?.tab.remoteTurnPendingBind,
       ).toBeUndefined();
-      // A readable write in the imported chat leaves the latch set.
       const read = withRemoteTurnLatch(result, [
         {
           type: 'tab.metadata_patched',
@@ -6482,8 +6421,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         (candidate) => candidate.id === chat.chatId,
       );
       if (!live) throw new Error('no tab');
-      // A workspace split, a cowork migration, a branched-agent start, an ad
-      // hoc migration and a worktree fork all write through this copy.
       const copied: CanonicalChatState[] = [];
       const copyChats = jest
         .spyOn(repository(), 'copyChats')
@@ -6519,8 +6456,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       ).toBeUndefined();
     });
 
-    // A non-authoritative whole-scope save loads no transcripts: its own
-    // rows date the chat's marks against the bound input (CAN-8538).
     const saveScope = async (
       rows: (messages: PersistedChatMessage[]) => PersistedChatMessage[],
     ): Promise<void> => {
@@ -6539,8 +6474,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       await remoteTurnEnded();
       await commit('save-local', () => [input('local-s')]);
       await bindUnread('bind-unread', 'ts', 'local-s');
-      // The chat's earlier remote mark comes before the bound input, so it
-      // isn't new: the save decides the bind on that input.
       await saveScope((rows) => rows);
       expect(await pendingBind()).toBeUndefined();
       expect(await remote()).toBe(false);
@@ -6560,7 +6493,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       await remoteTurnEnded();
       await commit('save-local', () => [input('local-s4')]);
       await bindUnread('bind-unread', 'ts4', 'local-s4');
-      // A writer's snapshot from before another computer's input lands.
       const stale = await readable();
       await commit('remote-after-bind', () => [
         {
@@ -6616,7 +6548,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         );
         return creation?.type === 'tab.created' ? creation.tab : undefined;
       };
-      // The writer's copy carries no bind; the stored one stays.
       const { remoteTurnPendingBind: _written, ...writerCopy } = windowedLive;
       void _written;
       expect(
@@ -6626,7 +6557,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
           ]),
         )?.remoteTurnPendingBind,
       ).toEqual({ turnId: 'tw2', inputId: 'local-w2' });
-      // A rewrite that brings another computer's input drops it.
       expect(
         rewritten(
           withRemoteTurnLatch(windowed, [
@@ -6642,9 +6572,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       ).toBeUndefined();
     });
 
-    // The source list of every tab ingress that drops a pending bind is
-    // scripts/check-pending-bind-ingress.mjs, outside the goldens; the cases
-    // here drive each copy boundary's behaviour (CAN-8538).
     it("gives a fork no pending bind of its source's (CAN-8423)", async () => {
       await remoteTurnEnded();
       await commit('save-local', () => [input('local-f')]);
@@ -6699,7 +6626,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         },
       ]);
       expect(await remote()).toBe(false);
-      // Another computer's input is picked up into the archived copy.
       await commit('late-pickup', (current) => {
         const entry = current.archivesFile.archived.find(
           (candidate) => candidate.tab.id === chat.chatId,
@@ -6728,7 +6654,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         ];
       });
       expect(await remote()).toBe(true);
-      // Restored, the chat keeps it.
       await commit('restore-z', (current) => {
         const entry = current.archivesFile.archived.find(
           (candidate) => candidate.tab.id === chat.chatId,
@@ -6746,8 +6671,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(await remote()).toBe(true);
     });
 
-    // CAN-8335 PR B: a Claude terminal turn binds no input, so the terminal
-    // session decides each prompt it submits.
     const terminalPrompt = (
       promptId: string,
       origin: { remote: boolean; startsTurn: boolean },
@@ -6758,16 +6681,12 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(await remote()).toBe(false);
       await terminalPrompt('p1', { remote: true, startsTurn: true });
       expect(await remote()).toBe(true);
-      // A prompt typed here into that running turn joins it: never a clear.
       await terminalPrompt('p1-steer', { remote: false, startsTurn: false });
       expect(await remote()).toBe(true);
       await terminalPrompt('p2', { remote: false, startsTurn: true });
       expect(await remote()).toBe(false);
-      // Another computer's prompt typed into this computer's turn makes it
-      // that computer's.
       await terminalPrompt('p2-steer', { remote: true, startsTurn: false });
       expect(await remote()).toBe(true);
-      // A marked write in the same commit as a local terminal prompt wins.
       await repository().transactWith(
         SCOPE,
         () => [input('marked-with-prompt', { remoteInput: true })],
@@ -6787,8 +6706,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     });
 
     it("reads every remote ingress A1 marks as remote with the chat's driver gone from the check, and a local turn local whoever drives the chat", async () => {
-      // The driver only routes renderer tools now: another computer driving
-      // the chat never makes this computer's own turn remote.
       noteChatDriver(chat.chatId, 'controller-device');
       await expect(send(LOCAL_SENDER_ID, 'local-d')).resolves.toMatchObject({
         outcome: 'applied',
@@ -6808,11 +6725,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         expect(await remote()).toBe(false);
         await observeTurn(service(), turnEnded(chat, turn(id, [id])));
       };
-      // Each ingress A1 marks, with no driver noted for any of them. A
-      // remote bridge's chat:send-message and a hosted controller's command
-      // commit the same mark on the same request (chat-send-message-ipc
-      // qualification, hosted-chat-desktop), and a blocking question's
-      // remote answer is pinned below.
       const ingresses: Record<string, () => Promise<unknown>> = {
         "one-window session's send": () =>
           send(ONE_WINDOW_SENDER_ID, 'ingress-send'),
@@ -6845,7 +6757,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(await remote()).toBe(true);
       const observe = jest.spyOn(service(), 'observeTerminalPrompt');
       const transact = jest.spyOn(repository(), 'transactWith');
-      // What a controller might send to clear the latch.
       const smuggled = {
         terminalPrompt: {
           chatId: chat.chatId,
@@ -6898,29 +6809,21 @@ describe("one-window session's new chat (CAN-7907)", () => {
 
     it('decides every terminal prompt in one place that consults who typed first, named by a host-generated id', () => {
       const root = join(__dirname, '..', '..');
-      // The session passes only what it computed: the input-origin record or
-      // a main-retained input's own mark, and its own turn state.
       const session = readFileSync(
         join(root, 'integration/claude-terminal-session-service.ts'),
         'utf8',
       );
-      // Every prompt the terminal submits (typed, injected, retained or a
-      // reload continuation) goes through one decision, which consults who
-      // typed before it can return, so a marker never decides by itself.
       expect(session.split('observeTerminalPromptOrigin(').length - 1).toBe(2);
       const start = session.indexOf(
         'private async observeTerminalPromptOrigin(',
       );
       const decision = session.slice(start, session.indexOf('\n  }\n', start));
       const consults = decision.indexOf(
-        'takeTerminalPromptOrigin(record.chatId, typed)',
+        'takeTerminalPromptOrigin(record, typed)',
       );
       expect(consults).toBeGreaterThan(-1);
       expect(consults).toBeLessThan(decision.indexOf('return'));
       expect(decision).toContain('{ promptId, remote, startsTurn }');
-      // No id or dedupe key on the decision's path comes from the prompt's
-      // text or its presentation id: the session names each decision with
-      // a host-generated id, and its commit is keyed by that id alone.
       expect(session).toMatch(
         /observeTerminalPromptOrigin\(\s*record,\s*randomUUID\(\),/,
       );
@@ -6952,10 +6855,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       }
     });
 
-    // Census: every chat-state mutation kind is classified, and every kind
-    // that can write an input sets the latch when committed through the
-    // repository. A new kind fails to compile here until it is classified
-    // and committed.
     it('sets the latch through a repository commit for every chat-state mutation kind that can write an input', async () => {
       const blank = (id: string): PersistedChatTab => ({
         id,
@@ -6994,7 +6893,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
           source: 'provider',
           mutationId: `census-${id}-${String((sequence += 1))}`,
           chatIds: [id],
-          // A transcript replacement writes the whole history.
           fullTranscript: true,
         });
       };
@@ -7028,7 +6926,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
           },
         ];
       };
-      // Each kind: an optional setup commit, then the kind's own commit.
       const samples: Record<
         ChatCoreMutation['type'],
         {
@@ -7199,8 +7096,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       }
     });
 
-    // Census on real state: whatever this computer writes for another
-    // computer's inputs, a controller's copy carries none of it.
     it("leaves no host-only key in a controller's copy of real chat state", async () => {
       await startRemoteTurn('t1');
       await service().recordRemoteAnswer(chat, 'question-census');
@@ -7235,6 +7130,93 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(survivors).toEqual([]);
     });
 
+    it('sends an attached Linear issue and an issue worktree action to a controller in the legacy form an older desktop reads (CAN-11058)', () => {
+      const issue = {
+        path: '/tmp/linear-abc-1.md',
+        promptKind: 'issue:linear',
+      };
+      const tab = {
+        id: 'tab-1',
+        messages: [{ id: 'm1', attachmentPromptContexts: [issue] }],
+        queuedMessages: [
+          { id: 'q1', request: { attachmentPromptContexts: [issue] } },
+        ],
+        inputDelivery: {
+          rows: [
+            {
+              payload: { attachmentPromptContexts: [issue] },
+              attempts: [
+                { payloadSnapshot: { attachmentPromptContexts: [issue] } },
+              ],
+            },
+          ],
+        },
+      };
+      const sent = JSON.stringify(projectControllerHostOnly({ tabs: [tab] }));
+      expect(sent).not.toContain('issue:linear');
+      expect(sent.match(/"promptKind":"linear-ticket"/g)).toHaveLength(4);
+
+      const untouched = {
+        attachmentPromptContexts: [
+          { path: '/tmp/a.md', promptKind: 'linear-ticket' },
+          { path: '/tmp/b.md', promptKind: 'in-app-browser-resource' },
+        ],
+        input: { promptKind: 'issue:linear' },
+      };
+      expect(projectControllerHostOnly(untouched)).toBe(untouched);
+
+      const request = (
+        action: Record<string, unknown>,
+      ): Record<string, unknown> => ({
+        kind: 'dispatch_action',
+        action: {
+          type: 'worktree.create_from',
+          workspaceId: 'w1',
+          reference: 'ABC-1',
+          ...action,
+        },
+      });
+      expect(
+        projectControllerHostOnly(
+          request({ source: 'issue', provider: 'linear' }),
+        ),
+      ).toEqual(request({ source: 'linear' }));
+      expect(projectControllerHostOnly(request({ source: 'issue' }))).toEqual(
+        request({ source: 'linear' }),
+      );
+      const linear = request({ source: 'linear' });
+      expect(projectControllerHostOnly(linear)).toBe(linear);
+    });
+
+    it("keeps provider-neutral issue kinds for a controller that reads them, and never sends another tracker's kind to one that doesn't (CAN-11096)", () => {
+      const reads = { issueSnapshotKinds: true };
+      const contexts = {
+        attachmentPromptContexts: [
+          { path: '/tmp/linear-abc-1.md', promptKind: 'issue:linear' },
+          { path: '/tmp/other-abc-1.md', promptKind: 'issue:other' },
+        ],
+      };
+      expect(projectControllerHostOnly(contexts, null, reads)).toBe(contexts);
+      expect(projectControllerHostOnly(contexts)).toEqual({
+        attachmentPromptContexts: [
+          { path: '/tmp/linear-abc-1.md', promptKind: 'linear-ticket' },
+        ],
+      });
+
+      const createFrom = (
+        fields: Record<string, unknown>,
+      ): Record<string, unknown> => ({
+        type: 'worktree.create_from',
+        workspaceId: 'w1',
+        reference: 'ABC-1',
+        ...fields,
+      });
+      const neutral = createFrom({ source: 'issue', provider: 'linear' });
+      expect(projectControllerHostOnly(neutral, null, reads)).toBe(neutral);
+      const other = createFrom({ source: 'issue', provider: 'other' });
+      expect(projectControllerHostOnly(other)).toBe(other);
+    });
+
     it("gives a fork its source's current latch, and a copy of a source it can't read a latch", async () => {
       const fork = async (
         forkId: string,
@@ -7255,7 +7237,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         });
         return isRemoteTurn({ ...chat, chatId: forkId });
       };
-      // An old remote mark, then a local turn that cleared the latch.
       await startRemoteTurn('t1');
       await observeTurn(service(), turnEnded(chat, turn('t1', ['t1-remote'])));
       await expect(send(LOCAL_SENDER_ID, 'local-f')).resolves.toMatchObject({
@@ -7264,14 +7245,11 @@ describe("one-window session's new chat (CAN-7907)", () => {
       await observeTurn(service(), turnStarted(chat, turn('tf', ['local-f'])));
       expect(await remote()).toBe(false);
       expect(await fork('fork-clear', chat.chatId)).toBe(false);
-      // A source another computer drives forks latched.
       await expect(
         send(ONE_WINDOW_SENDER_ID, 'remote-f'),
       ).resolves.toMatchObject({ outcome: 'applied' });
       expect(await remote()).toBe(true);
       expect(await fork('fork-latched', chat.chatId)).toBe(true);
-      // A source the commit can't read (the backend refuses a missing one)
-      // leaves the copy latched.
       const [copied] = withRemoteTurnLatch(
         {
           tabsFile: { version: 1, tabs: [], activeTabId: '' },
@@ -7322,14 +7300,11 @@ describe("one-window session's new chat (CAN-7907)", () => {
             answers: [{ question: 'Pick', selectedOptions: ['A'] }],
           }),
         );
-      // This computer's own answer leaves its turn local.
       await ask('local-question');
       await expect(
         answer(LOCAL_SENDER_ID, 'local-question'),
       ).resolves.toMatchObject({ outcome: 'applied' });
       expect(await remote()).toBe(false);
-      // Another computer's answer resumes it as that computer's turn, also
-      // after a restart, and the next turn of this computer's own is local.
       await ask('remote-question');
       await expect(
         answer(ONE_WINDOW_SENDER_ID, 'remote-question'),
@@ -7354,7 +7329,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       thinkingLevel: jest.fn((): Promise<void> => Promise.resolve()),
       speed: jest.fn((): Promise<void> => Promise.resolve()),
     };
-    // Holds the chat's settings lock, as a change already running does.
     let heldLock: Promise<void> | undefined;
 
     const tab = async (tabId: string): Promise<PersistedChatTab | undefined> =>
@@ -7410,6 +7384,7 @@ describe("one-window session's new chat (CAN-7907)", () => {
           readTab: (target) => tab(target.chatId),
           effects,
           changeModel: () => Promise.reject(new Error('Not in this suite.')),
+          applyModel: () => Promise.reject(new Error('Not in this suite.')),
         }),
       );
       await seed('claude-chat', {
@@ -7430,7 +7405,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
       jest.restoreAllMocks();
     });
 
-    // Paired phones replace modelConfig as a whole on each metadata push.
     function observeModelSettings(tabId: string): {
       configs: Array<PersistedChatTab['modelConfig'] | null>;
       stop: () => void;
@@ -7666,13 +7640,10 @@ describe("one-window session's new chat (CAN-7907)", () => {
       });
       expect((await tab('claude-chat'))?.modelConfig?.speed).toBeUndefined();
       expect(effects.speed).not.toHaveBeenCalled();
-      // A thinking level the chat's route doesn't support is clamped at turn
-      // time, as for this computer's own setters, so it is not refused.
       await expect(
         patch('codex-chat', { modelConfig: { thinkingLevel: 'max' } }),
       ).resolves.toMatchObject({ outcome: 'applied' });
 
-      // This computer's own window is unchanged.
       await expect(
         patch(
           'claude-chat',
@@ -7692,8 +7663,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     ] as const)(
       "refuses %s while the chat's Claude terminal runs, saving nothing",
       async (_name, tabId, value) => {
-        // A terminal of either kind (the terminal golden covers both) takes
-        // these only by relaunching, which would end its session there.
         jest
           .spyOn(getClaudeTerminalSessionService(), 'runsLiveTerminal')
           .mockReturnValue(true);
@@ -7725,14 +7694,11 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect((await tab('claude-chat'))?.modelConfig?.thinkingLevel).toBe(
         'high',
       );
-      // Only the call whose commit applied the change reaches the session.
       await send();
       expect(effects.thinkingLevel).toHaveBeenCalledTimes(1);
     });
 
     it("refuses a top-level thinking level change while the chat's terminal runs", async () => {
-      // An older chat's level, and the one a separate Remote Control window
-      // can send, live outside modelConfig; the terminal reads either.
       await seed('legacy-claude-chat', {
         model: DEFAULT_CLAUDE_MODEL,
         providerType: 'claude',
@@ -7764,7 +7730,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
     });
 
     it("takes a legacy chat's current thinking level and fast mode as no change", async () => {
-      // An older chat keeps these outside modelConfig, as the terminal reads.
       await seed('legacy-cursor-chat', {
         model: 'cursor-fixture-model',
         providerType: 'cursor',
@@ -7813,7 +7778,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         (await tab('codex-auto-chat'))?.modelConfig?.speed,
       ).toBeUndefined();
       expect(effects.speed).not.toHaveBeenCalled();
-      // Fast is fine under Auto.
       await expect(
         patch('codex-auto-chat', { modelConfig: { speed: 'fast' } }),
       ).resolves.toMatchObject({ outcome: 'applied' });
@@ -7859,7 +7823,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         );
       expect(allowed({ modelConfig: { thinkingLevel: 'low' } })).toBe(true);
       expect(allowed({ modelConfig: { speed: 'ultrafast' } })).toBe(true);
-      // One setting per patch, so each remote call makes one live change.
       expect(
         allowed({
           planMode: true,
@@ -7869,14 +7832,11 @@ describe("one-window session's new chat (CAN-7907)", () => {
       expect(
         allowed({ modelConfig: { thinkingLevel: 'high', speed: 'fast' } }),
       ).toBe(false);
-      // A host that doesn't announce `modes` serves none of them.
       expect(
         allowed({ modelConfig: { thinkingLevel: 'low' } }, ['settings']),
       ).toBe(false);
-      // Plan mode stays off until its launch state is designed (CAN-8360).
       expect(allowed({ planMode: true })).toBe(false);
       expect(allowed({ planMode: true }, ['settings', 'modes'])).toBe(false);
-      // Never mixed with Auto or plugins, which stay under `settings`.
       expect(
         allowed(
           { modelConfig: { thinkingLevel: 'low' }, modelSelectionMode: 'auto' },
@@ -7884,7 +7844,6 @@ describe("one-window session's new chat (CAN-7907)", () => {
         ),
       ).toBe(false);
       expect(allowed({ modelSelectionMode: 'auto' })).toBe(false);
-      // Exact keys and values.
       for (const refused of [
         {},
         { planMode: 'yes' },
@@ -7899,221 +7858,9 @@ describe("one-window session's new chat (CAN-7907)", () => {
     });
   });
 
-  describe("a message an agent here sent, from another computer's delivery list (CAN-8710)", () => {
-    const BROWSER_SENDER_ID = 57;
-    const REFUSAL = 'Change this message on the computer running the chat.';
-    const sender = {
-      kind: 'bot' as const,
-      botId: 'app_advisor',
-      taskId: 'source-task',
-      chatId: 'source-chat',
-    };
-
-    // An agent's message on a terminal path, kept by this computer and
-    // waiting, cancelled, in the delivery list with the agent's provenance.
-    async function retainedAgentRow(): Promise<{
-      readonly id: string;
-      readonly revision: number;
-    }> {
-      await expect(
-        chatCommandHandler(
-          makeEvent(LOCAL_SENDER_ID),
-          commandEnvelope('create-agent-chat', {
-            type: 'chat.create_tab',
-            tabId: 'chat-1',
-            model: DEFAULT_CLAUDE_MODEL,
-          }),
-        ),
-      ).resolves.toMatchObject({ outcome: 'applied' });
-      await service().retainTrustedTerminalInput({
-        ...SCOPE,
-        chatId: 'chat-1',
-        userMessageId: 'agent-1',
-        text: 'From the agent',
-        agentSent: { sender, chatTitle: 'Source', projectLabel: 'Advisor' },
-        agentSenderProvenance: {
-          version: 1,
-          sender,
-          owner: { kind: 'none' },
-          capturedAt: '2026-12-01T00:00:00.000Z',
-          acceptedInputId: 'agent-1',
-        },
-        hiddenContext: {
-          kind: 'agent-sender-context',
-          text: '<system_instruction>Private sender</system_instruction>',
-        },
-      });
-      revalidate.mockRejectedValueOnce(new Error('Private lookup detail'));
-      await expect(
-        service().claimRetainedTerminalAgentInputForNative({
-          ...SCOPE,
-          chatId: 'chat-1',
-          userMessageId: 'agent-1',
-          text: 'renderer body',
-        }),
-      ).rejects.toThrow();
-      return row();
-    }
-
-    async function row(): Promise<{
-      readonly id: string;
-      readonly revision: number;
-      readonly state: string;
-      readonly dismissedAt?: number;
-    }> {
-      const found = (await service().getState(SCOPE)).tabsFile.tabs.find(
-        (tab) => tab.id === 'chat-1',
-      )?.inputDelivery?.rows[0];
-      if (!found) throw new Error('The retained row is missing');
-      return found;
-    }
-
-    const resend = (
-      senderId: number,
-      target: { readonly id: string; readonly revision: number },
-    ): Promise<unknown> =>
-      Promise.resolve(
-        chatCommandHandler(
-          makeEvent(senderId),
-          commandEnvelope(`resend-${senderId}`, {
-            type: 'chat.input_delivery_action',
-            chatId: 'chat-1',
-            rowId: target.id,
-            rowRevision: target.revision,
-            action: 'resend',
-          }),
-        ),
-      ).catch((error: unknown) => error);
-
-    let revalidate: jest.SpyInstance;
-    beforeEach(() => {
-      revalidate = jest
-        .spyOn(senderContext, 'revalidateAgentSenderRequest')
-        .mockResolvedValue(undefined);
-      commitGuardBySender.set(BROWSER_SENDER_ID, () => true);
-    });
-    afterEach(() => {
-      revalidate.mockRestore();
-      commitGuardBySender.delete(BROWSER_SENDER_ID);
-    });
-
-    it("refuses a browser's resend, leaving the row as it was", async () => {
-      const before = await retainedAgentRow();
-      const result = await resend(BROWSER_SENDER_ID, before);
-      expect(result).toBeInstanceOf(Error);
-      expect((result as Error).message).toContain(REFUSAL);
-      expect(readErrorClassification(result)?.code).toBe(
-        'input.remote_delivery_change_refused',
-      );
-      expect(await row()).toEqual(before);
-    });
-
-    it("refuses a browser's draft or closing text written into this computer's open editor, leaving the draft as it was", async () => {
-      const retained = await retainedAgentRow();
-      // This computer's own editor opens on it.
-      await expect(
-        chatCommandHandler(
-          makeEvent(LOCAL_SENDER_ID),
-          commandEnvelope('local-edit', {
-            type: 'chat.input_delivery_action',
-            chatId: 'chat-1',
-            rowId: retained.id,
-            rowRevision: retained.revision,
-            action: 'edit',
-          }),
-        ),
-      ).resolves.toMatchObject({ outcome: 'applied' });
-      const editing = await row();
-      expect(editing.state).toBe('editing');
-      for (const action of ['save-draft', 'close-editor']) {
-        const result = await Promise.resolve(
-          chatCommandHandler(
-            makeEvent(BROWSER_SENDER_ID),
-            commandEnvelope(`remote-${action}`, {
-              type: 'chat.input_delivery_action',
-              chatId: 'chat-1',
-              rowId: editing.id,
-              rowRevision: editing.revision,
-              action,
-              text: 'Text from the controller',
-            }),
-          ),
-        ).catch((error: unknown) => error);
-        expect(result).toBeInstanceOf(Error);
-        expect((result as Error).message).toContain(REFUSAL);
-        expect(readErrorClassification(result)?.code).toBe(
-          'input.remote_delivery_change_refused',
-        );
-      }
-      expect(await row()).toEqual(editing);
-    });
-
-    it('still lets a browser dismiss or cancel one, the only actions it may take on it', async () => {
-      const before = await retainedAgentRow();
-      // Cancel is not this refusal: a cancelled row has nothing to withdraw,
-      // so it fails on its state, as for any row.
-      const cancel = await Promise.resolve(
-        chatCommandHandler(
-          makeEvent(BROWSER_SENDER_ID),
-          commandEnvelope('remote-cancel', {
-            type: 'chat.input_delivery_action',
-            chatId: 'chat-1',
-            rowId: before.id,
-            rowRevision: before.revision,
-            action: 'cancel',
-          }),
-        ),
-      ).catch((error: unknown) => error);
-      expect(readErrorClassification(cancel)?.code).not.toBe(
-        'input.remote_delivery_change_refused',
-      );
-      await expect(
-        chatCommandHandler(
-          makeEvent(BROWSER_SENDER_ID),
-          commandEnvelope('remote-dismiss', {
-            type: 'chat.input_delivery_action',
-            chatId: 'chat-1',
-            rowId: before.id,
-            rowRevision: before.revision,
-            action: 'dismiss',
-          }),
-        ),
-      ).resolves.toMatchObject({ outcome: 'applied' });
-      expect(typeof (await row()).dismissedAt).toBe('number');
-    });
-
-    // Handler-level defence in depth: on develop a one-window session's
-    // channel allowlist refuses delivery actions before this handler; once
-    // a paired window may send them (CAN-8532 2a), this refusal is what it
-    // gets.
-    it("refuses a one-window sender's resend at the handler, leaving the row as it was", async () => {
-      const before = await retainedAgentRow();
-      const result = await resend(ONE_WINDOW_SENDER_ID, before);
-      expect(result).toBeInstanceOf(Error);
-      expect((result as Error).message).toContain(REFUSAL);
-      expect(readErrorClassification(result)?.code).toBe(
-        'input.remote_delivery_change_refused',
-      );
-      expect(await row()).toEqual(before);
-    });
-  });
+  registerDaemonPairedDismissSuite();
 });
 
-// CAN-7779 A1, folded in from terminal-task-remote.golden (CAN-7779 kept
-// it, #12066 left no registered slot): the one-window view's task-scoped
-// terminal channels, through the real handlers, terminal service and
-// in-process engine.
-// Golden (CAN-7779 A1): another computer's one-window view reaches only a
-// task's own plain shells on this computer, through the task-scoped
-// terminal channels. The real handlers, terminal service and in-process
-// terminal engine run; node-pty is a scripted PTY (no real shell), the
-// worktree folder lookup names temporary folders, and the bridge's pairing
-// check (remoteBridgeCommitGuard, which reads the session's authorization,
-// CAN-7872) is a switch. A remote caller is one main resolves to a remote
-// device from the IPC sender; a request field never makes it local. A break
-// lets a paired computer run a command, reach another task's, a Bot's or a
-// Claude terminal, probe terminal ids, write after it was unpaired, read
-// past the output caps, or hold a read open forever.
 describe('the IPC edge refuses sparse lists on every channel (CAN-9223)', () => {
   type Wrapper = (
     event: IpcMainInvokeEvent,
@@ -8166,9 +7913,6 @@ describe('the IPC edge refuses sparse lists on every channel (CAN-9223)', () => 
     list[length - 1] = 'birch';
     return list;
   };
-  // The wrapper settles each invoke with runRendererDeliveryBarriers, which
-  // this file's web-contents-send mock leaves out; jest hands the isolated
-  // wrapper that same mock object, so the member is lent for this describe.
   const sends = jest.requireMock<object>('../../lib/web-contents-send');
   beforeEach(() => {
     Reflect.set(sends, 'runRendererDeliveryBarriers', (): void => undefined);
@@ -8254,10 +7998,8 @@ describe('the IPC edge refuses sparse lists on every channel (CAN-9223)', () => 
 });
 
 describe("a paired computer reaches only a task's own shells (CAN-7779)", () => {
-  /** Each bridge's pairing, as its session reports it. */
   const mockPaired = new Map<number, boolean>();
   const READ_WAIT_MS = 300;
-  /** A bridge's sender, an emitter as its web contents are. */
   const bridgeSender = (
     id: number,
   ): EventEmitter & { id: number; isDestroyed: () => boolean } =>
@@ -8268,7 +8010,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
   const TASK = { projectId: 'shop', worktreeId: 'release' };
   const OTHER_TASK = { projectId: 'shop', worktreeId: 'hotfix' };
 
-  /** As main resolves a caller: a bridge sender is its controller's device. */
   const caller = (event: unknown): CanopyCallerDescriptor => {
     const device: unknown = Reflect.get(Object(event), 'remoteDeviceId');
     return {
@@ -8293,7 +8034,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
     return Promise.resolve(handler(event as IpcMainInvokeEvent, request));
   }
 
-  /** The refusal's code and message, or 'answered'. */
   async function outcome(
     channel: string,
     event: unknown,
@@ -8332,7 +8072,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
     })) as TerminalTaskReadOutputResponse;
   const text = (reply: TerminalTaskReadOutputResponse): string =>
     Buffer.from(reply.data).toString('utf8');
-  /** The scripted PTY behind each shell a paired computer opened. */
   const ptys = new Map<string, MockPty>();
   const ptyOf = (terminalId: string): MockPty => {
     const pty = ptys.get(terminalId);
@@ -8354,7 +8093,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
     );
   });
   beforeEach(() => {
-    // The tasks these shells open in are this computer's own.
     registeredWorkspaces.set(TASK.projectId, 'single-repo');
     registeredWorktrees.set(
       TASK.projectId,
@@ -8369,9 +8107,7 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       );
   });
   afterEach(async () => {
-    // The scripted shells end as killed ones do.
     for (const pty of mockPtys.splice(0)) pty.kill();
-    // An id a test queued but no shell took never reaches a later test.
     mockNextIds.splice(0);
     await settle();
   });
@@ -8436,14 +8172,12 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
         request,
         refusal,
       ]);
-    // A profile the host doesn't define.
     expect(
       await spawnRefusal({ ...TASK, terminalProfileId: '/bin/zsh' }),
     ).toMatch(/^unclassified: |^input\.not_accepted: /);
     expect(
       await spawnRefusal({ ...TASK, terminalProfileId: '/bin/zsh' }),
     ).not.toBe('answered');
-    // This computer's own window, and a remote caller claiming to be local.
     const notPaired = 'input.not_accepted: Only a paired computer opens these.';
     expect(await spawnRefusal(TASK, LOCAL)).toBe(notPaired);
     expect(
@@ -8467,7 +8201,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
         rows: 24,
       }).id,
       spawnTerminal({ ...TASK, cols: 80, rows: 24, initialCommand: 'make' }).id,
-      // A chat's Claude terminal and a script's, as their runners open them.
       workerTerminal.create({
         ...TASK,
         cols: 80,
@@ -8509,7 +8242,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
           await outcome(channel, REMOTE, request),
         ]).toEqual([channel, terminalId, notFound]);
     }
-    // The own shell, named under another task, is not found either.
     expect(
       await outcome(IPC_CHANNELS.terminalTaskKill, REMOTE, {
         ...OTHER_TASK,
@@ -8518,10 +8250,8 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
     ).toBe(notFound);
     const listed = await call(IPC_CHANNELS.terminalTaskList, REMOTE, TASK);
     expect(listed).toEqual([expect.objectContaining({ id: own })]);
-    // Every foreign terminal still runs, untouched.
     for (const terminalId of foreign.slice(0, 5))
       expect(workerTerminal.get(terminalId)).not.toBeNull();
-    // The own shell takes all four.
     const target = { ...TASK, terminalId: own };
     expect(
       await call(IPC_CHANNELS.terminalTaskWrite, REMOTE, {
@@ -8539,7 +8269,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
     const signals = killSpy;
     signals.mockClear();
     await call(IPC_CHANNELS.terminalTaskKill, REMOTE, target);
-    // The engine signals the shell's process group; it then ends.
     expect(signals.mock.calls.map(([pid]) => Math.abs(pid))).toContain(
       ptyOf(own).pid,
     );
@@ -8555,8 +8284,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       written.push(chunk);
       write(chunk);
     };
-    // The session lost its pairing (unpaired, or Allow incoming turned off)
-    // after the call left the controller.
     mockPaired.set(REMOTE.sender.id, false);
     const gone = 'input.not_accepted: Only a paired computer opens these.';
     for (const [channel, request] of [
@@ -8568,12 +8295,8 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       expect(await outcome(channel, REMOTE, request)).toBe(gone);
     expect(written).toEqual([]);
     expect(workerTerminal.get(own)).not.toBeNull();
-    // A spawn the pairing outlives starts, but one it ends while the shell is
-    // being prepared starts no shell at all.
     mockPaired.set(REMOTE.sender.id, true);
     const started = mockPtys.length;
-    // The call starts now and checks the pairing; it ends while the shell
-    // is prepared.
     const pending = Promise.resolve(
       call(IPC_CHANNELS.terminalTaskSpawn, REMOTE, {
         ...TASK,
@@ -8600,7 +8323,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
     const end = (await read(own, 0)).nextSeq;
     const waiting = read(own, end);
     await settle(20);
-    // Unpaired, or Allow incoming turned off, while the read waits.
     mockPaired.set(REMOTE.sender.id, false);
     pty.emit('secret after unpair');
     const answer = await waiting;
@@ -8624,7 +8346,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       truncatedBefore: false,
       exited: false,
     });
-    // 100 KiB more: replies come 64 KiB at a time and resume where they left.
     pty.emit('x'.repeat(100 * 1024));
     await settle();
     const big = await read(own, first.nextSeq);
@@ -8632,14 +8353,11 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
     const rest = await read(own, big.nextSeq);
     expect(rest.data.length).toBe(36 * 1024);
     expect(rest.nextSeq).toBe(7 + 100 * 1024);
-    // 300 KiB more passes the 256 KiB replay window: an offset before it
-    // starts at the window's start, marked.
     pty.emit('y'.repeat(300 * 1024));
     await settle();
     const late = await read(own, rest.nextSeq);
     expect(late.truncatedBefore).toBe(true);
     expect(late.nextSeq - late.data.length).toBeGreaterThan(rest.nextSeq);
-    // An offset past the end (another run's) is marked too.
     expect((await read(own, 10 ** 9)).truncatedBefore).toBe(true);
   });
 
@@ -8649,7 +8367,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
     pty.emit('ready\r\n');
     await settle();
     const end = (await read(own, 0)).nextSeq;
-    // Nothing new: empty after the wait, not before.
     const startedAt = Date.now();
     const idle = await read(own, end);
     expect(Date.now() - startedAt).toBeGreaterThanOrEqual(READ_WAIT_MS - 20);
@@ -8659,14 +8376,11 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       exited: false,
     });
     expect(idle.data.length).toBe(0);
-    // Output arriving while a read waits answers it at once.
     const waiting = read(own, end);
     await settle(20);
     pty.write('ls\r');
     const echoed = await waiting;
     expect(text(echoed)).toBe('ls\r');
-    // A newer read from the same caller answers the older one empty; another
-    // computer's read is its own.
     const older = read(own, echoed.nextSeq);
     const elsewhere = read(own, echoed.nextSeq, OTHER_REMOTE);
     await settle(20);
@@ -8679,7 +8393,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
     pty.emit('z');
     expect(text(await newer)).toBe('z');
     expect(text(await elsewhere)).toBe('z');
-    // The shell's end answers a waiting read with its last output.
     const last = read(own, echoed.nextSeq + 1);
     await settle(20);
     pty.emit('bye');
@@ -8691,8 +8404,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
     expect(await final).toMatchObject({ exited: true });
   });
 
-  // CAN-9253: a spawn names a task this computer has, and a read's position
-  // belongs to the shell launch it was read from.
   describe('review (4289e6a), findings 1 and 4', () => {
     it('refuses a spawn for a Work Entry this computer doesn’t have, starting no shell', async () => {
       registeredWorkspaces.set('cowork-t', 'cowork');
@@ -8719,8 +8430,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       expect(text(before)).toContain('first');
       ptyOf(own).kill();
       await settle();
-      // It comes back under its old id, and its output runs past the old
-      // position.
       mockNextIds.push(own);
       expect(await spawn()).toBe(own);
       ptyOf(own).emit('restored, and longer than before');
@@ -8741,7 +8450,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       await settle();
       mockNextIds.push(own);
       expect(await spawn()).toBe(own);
-      // Another computer reads the new launch to the same position.
       ptyOf(own).emit('fresh');
       await settle();
       expect((await read(own, 0, OTHER_REMOTE)).nextSeq).toBe(before.nextSeq);
@@ -8796,7 +8504,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
 
   describe('review (4289e6a)', () => {
     it('refuses a spawn whose Git setup outlasts its deadline, and starts no shell when the setup ends', async () => {
-      // A Git repair waits on this computer's user past the host's 40 s.
       let finish: (outcome: 'ready') => void = () => undefined;
       const setup = jest
         .spyOn(WorktreeGitSetup, 'waitForWorktreeGitSetup')
@@ -8822,20 +8529,17 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
             `${readErrorClassification(error)?.code ?? 'unclassified'}: ${error instanceof Error ? error.message : String(error)}`,
         );
         await jest.advanceTimersByTimeAsync(40_000);
-        // The call is answered at its deadline, not left on the bridge.
         expect(
           await Promise.race([pending, Promise.resolve('still waiting')]),
         ).toBe(
           'external.remote_request_timed_out: This request expired before its shell started.',
         );
-        // The setup goes on for this computer; when it ends, no shell starts.
         finish('ready');
         await jest.advanceTimersByTimeAsync(100);
       } finally {
         jest.useRealTimers();
         setup.mockRestore();
       }
-      // The real clock comes back to before the deadline; keep it past.
       const later = jest
         .spyOn(Date, 'now')
         .mockReturnValue(Date.now() + 45_000);
@@ -8869,7 +8573,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
           rows: 24,
         });
         await jest.advanceTimersByTimeAsync(40_000);
-        // A retryable timeout, not a refusal of bad input.
         expect(
           await Promise.race([pending, Promise.resolve('still waiting')]),
         ).toBe(
@@ -8879,8 +8582,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
         jest.useRealTimers();
         setup.mockRestore();
       }
-      // The real clock, as if set back, is before the deadline again; the
-      // setup then ends.
       finish('ready');
       await settle(200);
       expect(mockPtys.length).toBe(started);
@@ -8888,7 +8589,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
   });
 
   describe('review (2128e2c)', () => {
-    /** The spawn starts now, so its deadline counts from the real clock. */
     const spawnOutcome = (): Promise<string> =>
       Promise.resolve(
         call(IPC_CHANNELS.terminalTaskSpawn, REMOTE, {
@@ -8930,7 +8630,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
         mockOnPtySpawn = undefined;
         clock?.mockRestore();
       }
-      // The engine signals the shell's process group: it doesn't run on.
       const pty = mockPtys.at(-1);
       if (!pty) throw new Error('no PTY started');
       expect(killSpy.mock.calls.map(([pid]) => Math.abs(pid))).toContain(
@@ -8963,7 +8662,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
         (error: unknown) =>
           `${readErrorClassification(error)?.code ?? 'unclassified'}: ${error instanceof Error ? error.message : String(error)}`,
       );
-      // The shell is still being prepared when the controller's 60 s pass.
       const now = Date.now();
       const clock = jest.spyOn(Date, 'now').mockReturnValue(now + 61_000);
       try {
@@ -8987,7 +8685,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       await settle();
       expect(workerTerminal.get(own)).toBeNull();
       expect((await read(own, last.nextSeq)).exited).toBe(true);
-      // It comes back under its old id, as a restore brings it back.
       mockNextIds.push(own);
       expect(await spawn()).toBe(own);
       ptyOf(own).emit('again');
@@ -8997,7 +8694,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
     });
   });
 
-  // CAN-9224: a shell's end never cuts off output a reader hasn't reached.
   describe('an ended shell keeps its last output for reads (CAN-9224)', () => {
     it('pages through more than 64 KiB still unread at its end before it reads as ended', async () => {
       const own = await spawn();
@@ -9005,7 +8701,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       pty.emit('ready\r\n');
       await settle();
       const first = await read(own, 0);
-      // 100 KiB, then a last line, then the end, with no read waiting.
       pty.emit('a'.repeat(100 * 1024));
       pty.emit('THE END');
       pty.kill();
@@ -9034,21 +8729,18 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       pty.emit('working');
       const got = await waiting;
       expect(text(got)).toBe('working');
-      // Its last line and its end come between two reads.
       pty.emit('error: the build failed');
       pty.kill();
       await settle();
       const last = await read(own, got.nextSeq);
       expect(text(last)).toBe('error: the build failed');
       expect(last.exited).toBe(true);
-      // Read again from its end, it's ended with nothing more.
       const after = await read(own, last.nextSeq);
       expect(after).toMatchObject({ exited: true, nextSeq: last.nextSeq });
       expect(after.data.length).toBe(0);
     });
 
     it('keeps at most 4 MiB of ended output, the oldest giving up its bytes first, still read as ended and flagged', async () => {
-      // 18 shells each end with 250 KiB unread: more than 4 MiB in all.
       const shells: Array<{ id: string; from: number }> = [];
       for (let index = 0; index < 18; index += 1) {
         const id = await spawn();
@@ -9078,17 +8770,13 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       const old = await read(own, 0);
       ptyOf(own).kill();
       await settle();
-      // A new shell comes up under the id, as a restore brings one back.
       mockNextIds.push(own);
       expect(await spawn()).toBe(own);
       ptyOf(own).emit('second run, all of it');
       await settle();
-      // Another computer reads it, then it ends too.
       await read(own, 0, OTHER_REMOTE);
       ptyOf(own).kill();
       await settle();
-      // The first run's position is none of the second run's: its output
-      // comes from its first byte, marked, never from mid-way.
       const answer = await read(own, old.nextSeq);
       expect(text(answer)).toBe('second run, all of it');
       expect(answer).toMatchObject({ truncatedBefore: true, exited: true });
@@ -9108,7 +8796,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       await read(own, 0, OTHER_REMOTE);
       ptyOf(own).kill();
       await settle();
-      // Started over from the first byte, flagged, then on to the end.
       const page = await read(own, old.nextSeq);
       expect(page).toMatchObject({ truncatedBefore: true, exited: false });
       expect(page.data.length).toBe(64 * 1024);
@@ -9124,7 +8811,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       await read(own, 0);
       ptyOf(own).kill();
       await settle();
-      // A shell comes back under the id and ends before any read.
       mockNextIds.push(own);
       expect(await spawn()).toBe(own);
       ptyOf(own).emit('second run');
@@ -9144,11 +8830,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
     });
   });
 
-  // CAN-9030: this computer's own shells the daemon runs. A real
-  // RemoteTerminals on a scripted transport mirrors them as main does: status
-  // comes from the events stream, the daemon keeps each record, and main reads
-  // a shell's bytes only on demand, through the production output demand
-  // (no Remote Control session listens, and no window is admitted).
   describe("this computer's own daemon shells (CAN-9030)", () => {
     const SCOPE = { workspaceId: TASK.projectId, worktreeId: TASK.worktreeId };
     const empty = {
@@ -9157,26 +8838,17 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       appendTerminalOutput: (): void => undefined,
       markTerminalExited: (): void => undefined,
     };
-    /** Each shell's output on the daemon, which holds all of it here. */
     const held = new Map<string, string>();
     const frames = new Map<string, (frame: RemoteTerminalFrame) => void>();
-    /** Attachments opening and closing, and the daemon calls main made. */
     const log: string[] = [];
     let events: ((frame: RemoteTerminalEventsFrame) => void) | null = null;
     let created = 0;
-    /** How long an attachment takes to replay what the daemon holds. */
     let replayDelayMs = 1;
-    /** How long the daemon takes to apply a write, holding its queue. */
     const writeDelayMs = 0;
-    /** Holds the daemon's writes, and the calls queued behind them. */
     let writeGate: Promise<void> | null = null;
-    /** Writes the daemon reports as not applied, to be sent again. */
     let writeFailures = 0;
-    /** Shells that end as an attachment replays them. */
     const endOnAttach = new Set<string>();
-    /** The daemon has no attachment slot free, retryable as is. */
     let attachSlotsFull = false;
-    /** Bytes at the end of the shell's output an attachment's replay stops short of. */
     let replayShort = 0;
     const item = (
       terminalId: string,
@@ -9214,8 +8886,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       },
       restore: () => Promise.reject(new Error('unexpected restore')),
       release: () => Promise.reject(new Error('unexpected release')),
-      // Each call asks its caller's authority once the session is open, as
-      // main's transport does.
       write: (params, canSend) => {
         if (canSend?.() === false)
           return Promise.reject(new RemoteTerminalCallRefused());
@@ -9254,7 +8924,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
           {} as Awaited<ReturnType<RemoteTerminalTransport['kill']>>,
         );
       },
-      // An attachment replays what the daemon holds from its offset.
       attach: (params, onFrame) => {
         if (attachSlotsFull)
           return Promise.reject(
@@ -9295,7 +8964,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
     };
     let daemon: RemoteTerminals;
     let stopDemand: () => void;
-    /** What the events stream reports: each live shell and its output so far. */
     const snapshot = (): void =>
       events?.({
         kind: 'item',
@@ -9335,7 +9003,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       held.set(session.id, '');
       snapshot();
       await settle();
-      // Status now comes from the events stream: main lets the shell go.
       log.length = 0;
       return session;
     };
@@ -9376,9 +9043,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       log.length = 0;
     });
 
-    // CAN-9247: a paired computer reaches this computer's own plain daemon
-    // shells in the task as it does main's own, each call through the
-    // daemon under its pairing; never another task's or a one-command shell.
     it("reaches the task's plain daemon shells: lists, reads, writes, resizes and closes them (CAN-9247)", async () => {
       const shell = await daemonShell();
       const elsewhere = await daemonShell(OTHER_TASK);
@@ -9427,9 +9091,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
         ).toBe(notFound);
     });
 
-    // CAN-9478: a close is answered once it ran there. One its pairing
-    // outlived only in the queue was never sent, so the controller is told,
-    // and its tab comes back instead of hiding a shell that still runs.
     it('answers a close once it ran, and refuses one dropped before it ran (CAN-9478)', async () => {
       const shell = await daemonShell();
       const target = { ...TASK, terminalId: shell.id };
@@ -9438,14 +9099,12 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
         release = resolve;
       });
       try {
-        // A write the daemon holds, and the close queued behind it.
         const written = outcome(IPC_CHANNELS.terminalTaskWrite, REMOTE, {
           ...target,
           data: 'make\r',
         });
         const closed = outcome(IPC_CHANNELS.terminalTaskKill, REMOTE, target);
         await settle();
-        // The pairing ends before the close leaves the queue.
         mockPaired.set(REMOTE.sender.id, false);
         release();
         expect(await written).toBe('answered');
@@ -9457,15 +9116,12 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
         writeGate = null;
         mockPaired.set(REMOTE.sender.id, true);
       }
-      // Paired again, the close runs there and is answered.
       expect(await outcome(IPC_CHANNELS.terminalTaskKill, REMOTE, target)).toBe(
         'answered',
       );
       expect(log).toContain(`kill ${shell.id}`);
     });
 
-    // CAN-9478: a close still queued when its controller has stopped waiting
-    // (and given the terminal back) never runs.
     it('never runs a close still queued past its controller deadline (CAN-9478)', async () => {
       const shell = await daemonShell();
       const target = { ...TASK, terminalId: shell.id };
@@ -9482,7 +9138,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
         });
         const closed = outcome(IPC_CHANNELS.terminalTaskKill, REMOTE, target);
         await settle();
-        // A minute later, past the controller's deadline, the queue moves.
         clock.mockReturnValue(now + 60_000);
         release();
         expect(await written).toBe('answered');
@@ -9496,10 +9151,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       }
     });
 
-    // CAN-9224's daemon half: the daemon keeps no output past a shell's
-    // exit, and main drops the shell's record before announcing it. Main
-    // keeps reading a shell a paired computer reads, between its reads too,
-    // and keeps its last window for reads after its end.
     it("keeps a daemon shell's last output, written while no read waited, for reads after its end (CAN-9247)", async () => {
       const shell = await daemonShell();
       held.set(shell.id, 'ready\r\n');
@@ -9508,7 +9159,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       expect(text(first)).toBe('ready\r\n');
       await settle();
       expect(log).not.toContain(`close ${shell.id}`);
-      // Its last line and its end come between two reads.
       const onFrame = frames.get(shell.id);
       if (!onFrame) throw new Error('main stopped reading the shell');
       const last = item(shell.id, first.nextSeq, 'error: the build failed');
@@ -9548,7 +9198,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       ).toBe('answered');
       await settle();
       expect(log).not.toContain(`close ${shell.id}`);
-      // The shell's last line and its end come before the close reaches it.
       const onFrame = frames.get(shell.id);
       if (!onFrame) throw new Error('main stopped reading the shell');
       const last = item(shell.id, first.nextSeq, 'bye');
@@ -9574,11 +9223,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       expect([text(older), text(newer)]).toEqual(['', 'ready\r\n']);
     });
 
-    /**
-     * A replay slower than main's wait for it (5 s) lands while a read
-     * waits, with no output event: the task handlers then get a longer read
-     * deadline than this suite's.
-     */
     const slowReplay = async (run: () => Promise<void>): Promise<void> => {
       replayDelayMs = 5_200;
       registerTerminalTaskHandlers(
@@ -9623,7 +9267,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       });
     }, 20_000);
 
-    /** A paired reader with its own bridge, which it can close. */
     const bridge = (
       id: number,
       device: string,
@@ -9646,7 +9289,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
 
     it("keeps a read's position, not truncated, while the daemon has no attachment slot, then reads on from it (CAN-9226)", async () => {
       await slowReplay(async () => {
-        // Here only the slot is slow: once free, the replay comes at once.
         replayDelayMs = 1;
         const shell = await daemonShell();
         held.set(shell.id, 'hello');
@@ -9654,13 +9296,10 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
         const tablet = bridge(11, 'tablet');
         const first = await read(shell.id, 0, tablet.event);
         expect(text(first)).toBe('hello');
-        // That bridge goes, and main stops reading the shell meanwhile.
         tablet.leave();
         await settle();
         held.set(shell.id, 'hello world');
         snapshot();
-        // The controller comes back on a new bridge while the daemon has
-        // no slot to replay the shell to main for longer than main waits.
         attachSlotsFull = true;
         const phone = bridge(12, 'tablet');
         const reading = read(shell.id, first.nextSeq, phone.event);
@@ -9683,7 +9322,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
         const first = await read(shell.id, 0, tablet.event);
         tablet.leave();
         await settle();
-        // Far more than main's window, and the replay stops short of it.
         held.set(shell.id, `start${'y'.repeat(300 * 1024)}`);
         snapshot();
         replayShort = 1_000;
@@ -9705,7 +9343,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       await slowReplay(async () => {
         replayDelayMs = 1;
         const shell = await daemonShell();
-        // The events stream reports 3 bytes; the controller reads all 5.
         held.set(shell.id, 'hel');
         snapshot();
         held.set(shell.id, 'hello');
@@ -9714,9 +9351,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
         expect(first.nextSeq).toBe(5);
         tablet.leave();
         await settle();
-        // Back on a new bridge with no attachment slot free; the stream
-        // then reports more, and the replay stops at byte 4, whose last
-        // byte reaches main as live output.
         held.set(shell.id, 'hello world');
         attachSlotsFull = true;
         replayShort = 7;
@@ -9752,14 +9386,11 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
           await reading;
           return Date.now() - started;
         };
-        // A newer read from the same caller replaces the waiting one.
         const older = settledIn(read(shell.id, 0, tablet.event));
         await settle(50);
         const newer = read(shell.id, 0, tablet.event);
         expect(await older).toBeLessThan(1_000);
         await newer;
-        // A bridge that closes ends its waiting read and gives up its asks
-        // for the shell, while the replay is still held back.
         const other = await daemonShell();
         held.set(other.id, 'held back too');
         snapshot();
@@ -9801,7 +9432,6 @@ describe("a paired computer reaches only a task's own shells (CAN-7779)", () => 
       await read(shell.id, 0, phone.event as typeof REMOTE);
       await settle();
       expect(log).not.toContain(`close ${shell.id}`);
-      // One reader's bridge closes: the other still holds the shell.
       tablet.leave();
       await settle();
       expect(log).not.toContain(`close ${shell.id}`);
@@ -9878,8 +9508,6 @@ describe("a paired task's Summary Refresh held to its pairing (CAN-8903)", () =>
     expect(mockRefreshWorktreeSummary.mock.calls).toEqual([
       ['shop', 'release', expect.any(Function), expect.any(Function)],
     ]);
-    // Signed out, another account, or unpaired: refused before any run, so
-    // nothing runs on this computer's credits.
     paired = false;
     expect(await refresh(PAIRED)).toBe(
       'input.remote_summary_refresh_refused: The paired session no longer authorizes this change.',
@@ -9891,10 +9519,7 @@ describe("a paired task's Summary Refresh held to its pairing (CAN-8903)", () =>
     expect(await refresh(PAIRED)).toBe('answered');
     const beforeAdmit = mockRefreshWorktreeSummary.mock.calls[0]?.[3];
     if (!beforeAdmit) throw new Error('no admission check');
-    // Still paired as the schedule admits it: the run goes.
     expect(beforeAdmit).not.toThrow();
-    // The schedule can hold it behind another request; a pairing that ends
-    // meanwhile refuses it there, so the schedule admits no run.
     paired = false;
     expect(() => beforeAdmit()).toThrow(
       'The paired session no longer authorizes this change.',
@@ -9911,7 +9536,6 @@ describe("a paired task's Summary Refresh held to its pairing (CAN-8903)", () =>
 
 describe("another computer's worktree branch (CAN-8896)", () => {
   beforeEach(() => {
-    // The branch resolves its approval mode from the preferences file.
     mockReadPreferencesFileDetailed.mockImplementation(() =>
       Promise.resolve({ preferences: {} as PreferencesData, authority: 'ok' }),
     );
@@ -9950,7 +9574,6 @@ describe("another computer's worktree branch (CAN-8896)", () => {
       },
     ],
   };
-  // What a forging controller sends as the branch's metadata.
   const forged: PersistedChatTab = {
     id: 'd1',
     title: 'Branch',
@@ -10003,8 +9626,6 @@ describe("another computer's worktree branch (CAN-8896)", () => {
           }),
         writeTabs: (_p: string, _w: string, data: ChatTabsFile) => record(data),
         copyTabs: (_r: unknown, data: ChatTabsFile) => record(data),
-        // Each repository's checkout; the workspace root's id and an omitted
-        // repository are the same checkout.
         resolveCwd: (_projectId, worktreeId, repoId) =>
           repoId && repoId !== '__workspace_root__'
             ? join('/root', worktreeId, repoId)
@@ -10090,7 +9711,6 @@ describe("another computer's worktree branch (CAN-8896)", () => {
     expect(branch?.forkedFrom).not.toHaveProperty('resumePointRequired');
   });
 
-  // A local model pinned to Claude, whose default harness is Codex.
   const localModel = toOllamaModelId('qwen3:latest');
   const pinned: Partial<PersistedChatTab> = {
     providerType: 'ollama',
@@ -10146,7 +9766,6 @@ describe("another computer's worktree branch (CAN-8896)", () => {
   });
 
   it('keeps an OpenCode branch on OpenCode with its copied context when only its model changes', async () => {
-    // The new model's default harness is Codex; the selected provider wins.
     const branch = await branchAs(
       { ...forged, providerType: 'opencode', model: localModel },
       {
@@ -10232,6 +9851,63 @@ describe("another computer's worktree branch (CAN-8896)", () => {
   });
 });
 
+function installLiveChats(liveChats: () => readonly string[]): void {
+  setDesktopCanopyRuntime({
+    query: (
+      _name: string,
+      {
+        scope,
+        chatId,
+      }: {
+        scope: { workspaceId: string; worktreeId: string };
+        chatId: string;
+      },
+    ) =>
+      Promise.resolve({
+        ...scope,
+        tabs: {
+          items: liveChats()
+            .filter((id) => id === chatId)
+            .map((id) => ({ chatId: id })),
+        },
+      }),
+  } as unknown as Parameters<typeof setDesktopCanopyRuntime>[0]);
+}
+
+describe('a refused branch as the window hears it (CAN-9908)', () => {
+  it.each([
+    [false, { tabBindings: {}, failureCode: 'source_approval_changed' }],
+    [true, { tabBindings: {} }],
+  ])('answers a refusal with unchecked=%s', async (unchecked, answer) => {
+    registerChatPersistenceHandlers();
+    const handler = registeredHandlers.get(
+      IPC_CHANNELS.chatForkOpenWorktreeTabs,
+    );
+    if (!handler)
+      throw new Error('chat:fork-open-worktree-tabs not registered');
+    const spy = jest
+      .spyOn(worktreeOpenTabsFork, 'forkOpenWorktreeTabs')
+      .mockRejectedValue(
+        new worktreeOpenTabsFork.SourceApprovalChangedDuringBranchError(
+          unchecked,
+        ),
+      );
+    try {
+      await expect(
+        Promise.resolve(
+          handler({ sender: { id: 8897 } } as unknown as IpcMainInvokeEvent, {
+            projectId: 'p',
+            sourceWorktreeId: 'w-src',
+            destinationWorktreeId: 'w-dst',
+          }),
+        ),
+      ).resolves.toEqual(answer);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
 describe("another computer's read of an archived chat's tool output (CAN-9186)", () => {
   const sha = 'a'.repeat(64);
   const request = (chatId: string): Record<string, unknown> => ({
@@ -10283,15 +9959,11 @@ describe("another computer's read of an archived chat's tool output (CAN-9186)",
         resolveCaller: () => CALLER,
       },
     );
-    // chat-1 is live; chat-2 has been archived.
-    jest.spyOn(chatTabsReader, 'readChatTabsFile').mockResolvedValue({
-      version: 1,
-      tabs: [{ id: 'chat-1', title: 'chat-1', createdAt: '', messages: [] }],
-      activeTabId: 'chat-1',
-    } as unknown as ChatTabsFile);
+    installLiveChats(() => ['chat-1']);
   });
 
   afterEach(() => {
+    setDesktopCanopyRuntime(null);
     unregister();
     jest.restoreAllMocks();
     oneWindowSenders.clear();
@@ -10305,19 +9977,13 @@ describe("another computer's read of an archived chat's tool output (CAN-9186)",
       'Tool output is unavailable',
     );
     expect(query).not.toHaveBeenCalled();
-    // This computer's own window still reads an archived chat's output.
     await expect(read(1, 'chat-2')).resolves.toEqual(page);
   });
 
   it('refuses a paired window a page whose chat was archived during the read', async () => {
     oneWindowSenders.add(2);
-    // The chat is live when the read starts and archived before it ends.
     query.mockImplementationOnce(() => {
-      jest.spyOn(chatTabsReader, 'readChatTabsFile').mockResolvedValue({
-        version: 1,
-        tabs: [],
-        activeTabId: null,
-      } as unknown as ChatTabsFile);
+      installLiveChats(() => []);
       return Promise.resolve({ legacyResult: page });
     });
     await expect(read(2, 'chat-1')).rejects.toThrow(
@@ -10327,9 +9993,147 @@ describe("another computer's read of an archived chat's tool output (CAN-9186)",
   });
 });
 
+describe('cancelling a chat read from a window (CAN-9908)', () => {
+  const sha = 'a'.repeat(64);
+  const scope = { projectId: 'shop', worktreeId: 'release', chatId: 'chat-1' };
+  const kinds = [
+    {
+      name: 'full tool output',
+      read: IPC_CHANNELS.chatReadToolOutput,
+      cancel: IPC_CHANNELS.chatCancelToolOutput,
+      answer: { text: 'page', byteLength: 4 },
+      request: (requestId: string): Record<string, unknown> => ({
+        ...scope,
+        messageId: 'message-1',
+        toolUseId: 'tool-1',
+        requestId,
+        reference: {
+          version: 1,
+          artifactId: `sha256-v1-${sha}`,
+          byteLength: 4,
+          sha256: sha,
+          encoding: 'utf-8',
+          mediaType: 'text/plain',
+        },
+        offset: 0,
+        limit: 4096,
+      }),
+      naming: (requestId: string): unknown => ({ requestId }),
+    },
+    {
+      name: 'a search inside a chat',
+      read: IPC_CHANNELS.chatSearchTranscript,
+      cancel: IPC_CHANNELS.chatCancelTranscriptSearch,
+      answer: { matches: [], totalCount: 0 },
+      request: (requestId: string): Record<string, unknown> => ({
+        ...scope,
+        query: 'needle',
+        requestId,
+      }),
+      naming: (requestId: string): unknown => requestId,
+    },
+  ];
+
+  describe.each(kinds)('$name', (kind) => {
+    let running: { signal: AbortSignal; finish: () => void }[];
+    let unregister: () => void;
+
+    const invoke = (
+      channel: string,
+      senderId: number,
+      value: unknown,
+    ): Promise<unknown> => {
+      const handler = registeredHandlers.get(channel);
+      if (!handler) throw new Error(`${channel} is not registered`);
+      return Promise.resolve(
+        handler(
+          { sender: { id: senderId } } as unknown as IpcMainInvokeEvent,
+          value,
+        ),
+      );
+    };
+    const read = async (
+      senderId: number,
+      requestId: string,
+    ): Promise<{
+      signal: AbortSignal;
+      finish: () => void;
+      asked: Promise<unknown>;
+    }> => {
+      const before = running.length;
+      const asked = invoke(kind.read, senderId, kind.request(requestId));
+      for (let turn = 0; turn < 100 && running.length === before; turn += 1)
+        await new Promise((resolve) => setImmediate(resolve));
+      const started = running[before];
+      if (!started) throw new Error('The read did not start');
+      return { ...started, asked };
+    };
+    const cancel = (senderId: number, requestId: string): Promise<unknown> =>
+      invoke(kind.cancel, senderId, kind.naming(requestId));
+
+    beforeEach(() => {
+      running = [];
+      registeredHandlers.clear();
+      oneWindowSenders.clear();
+      const query = (
+        _params: unknown,
+        { signal }: { signal: AbortSignal },
+      ): Promise<unknown> =>
+        new Promise((resolve) => {
+          running.push({
+            signal,
+            finish: () => resolve({ legacyResult: kind.answer }),
+          });
+        });
+      unregister = registerChatStateHandlers(
+        {} as unknown as Parameters<typeof registerChatStateHandlers>[0],
+        () => [],
+        {
+          dispatcher: {
+            queryChatToolOutputForLegacyIpc: query,
+            queryChatTranscriptSearchForLegacyIpc: query,
+            closeChatEventsForLegacyIpc: () => undefined,
+          } as unknown as Parameters<
+            typeof registerChatStateHandlers
+          >[2]['dispatcher'],
+          resolveCaller: () => CALLER,
+        },
+      );
+    });
+
+    afterEach(() => {
+      unregister();
+      oneWindowSenders.clear();
+    });
+
+    it("stops the asking window's read and never another window's with the same request id", async () => {
+      const first = await read(1, 'read-1');
+      const second = await read(3, 'read-1');
+      await cancel(3, 'read-1');
+      expect(second.signal.aborted).toBe(true);
+      expect(first.signal.aborted).toBe(false);
+      first.finish();
+      second.finish();
+      await expect(first.asked).resolves.toEqual(kind.answer);
+      await second.asked;
+    });
+
+    it('stops the older read only, and nothing once that read has ended', async () => {
+      const older = await read(1, 'read-1');
+      const newer = await read(1, 'read-2');
+      await cancel(1, 'read-1');
+      expect(older.signal.aborted).toBe(true);
+      older.finish();
+      await older.asked;
+      await cancel(1, 'read-1');
+      expect(newer.signal.aborted).toBe(false);
+      newer.finish();
+      await expect(newer.asked).resolves.toEqual(kind.answer);
+    });
+  });
+});
+
 describe("another computer's read of a chat's saved image (CAN-9186)", () => {
-  // Real files: one image inside the generated-image root, one outside it,
-  // a link inside pointing out, and one over 5 MiB.
   let home: string;
   let outside: string;
   const png = Buffer.from(
@@ -10339,10 +10143,10 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
   const scope = { projectId: 'shop', worktreeId: 'release' };
   let blocks: Record<string, unknown>[];
   let liveChats: string[];
-  // The stored chat, read through the real runtime and its portable blocks
-  // projection, which drops each image's path: only chat-1's messages exist.
   const messages = ['message-1', 'codex-item_1'];
-  const port = {
+  const pairedSender = 1;
+  let codexHome: string | undefined;
+  const stored = {
     getTranscriptBlocks: jest.fn(
       (request: {
         chatId: string;
@@ -10373,7 +10177,7 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
     const handler = registeredHandlers.get(IPC_CHANNELS.chatReadImageBlock);
     if (!handler) throw new Error('chat:read-image-block is not registered');
     return Promise.resolve(
-      handler({ sender: { id: 1 } } as unknown as IpcMainInvokeEvent, {
+      handler(makeEvent(pairedSender), {
         ...scope,
         chatId,
         messageId,
@@ -10383,7 +10187,6 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
   }
 
   beforeEach(async () => {
-    // Real path: the open compares against it (macOS's /var is a link).
     const base = realpathSync(mkdtempSync(join(tmpdir(), 'can9186-images-')));
     home = join(base, 'codex');
     outside = join(base, 'outside');
@@ -10393,7 +10196,6 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
     await writeFile(join(root, 'inside.png'), png);
     await writeFile(join(outside, 'outside.png'), png);
     await symlink(join(outside, 'outside.png'), join(root, 'link.png'));
-    // A link inside the root to a file there that isn't an image.
     await writeFile(join(root, 'notes.txt'), 'not an image');
     await symlink(join(root, 'notes.txt'), join(root, 'notes.png'));
     await writeFile(join(root, 'big.png'), Buffer.alloc(5 * 1024 * 1024 + 1));
@@ -10411,29 +10213,55 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
     } as unknown as ReturnType<
       typeof codexRuntimeService.getCodexRuntimeService
     >);
-    jest.spyOn(chatTabsReader, 'readChatTabsFile').mockImplementation(() =>
-      Promise.resolve({
-        version: 1,
-        tabs: liveChats.map((id) => ({
-          id,
-          title: id,
-          createdAt: '',
-          messages: [],
-        })),
-        activeTabId: liveChats[0] ?? null,
-      } as unknown as ChatTabsFile),
-    );
-    const chatPort = port as unknown as ChatStateService;
-    setChatStateCommandPort(chatPort);
+    codexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = home;
+    installLiveChats(() => liveChats);
+    jest
+      .spyOn(chatStateConstruction, 'isChatStateConstructionAdmitted')
+      .mockReturnValue(false);
+    pairedDeviceBySender.set(pairedSender, 'controller-1');
+    commitGuardBySender.set(pairedSender, () => true);
+    const unused = (): Promise<never> =>
+      Promise.reject(new Error('Only the message blocks are read here.'));
     filePreview.registerFilePreviewHandlers(
       createDesktopRuntime({
-        chatCommandPort: chatPort,
-        getChatStatePort: () => chatPort,
+        chatStateReadRoute: {
+          route: () => 'daemon',
+          daemon: {
+            snapshot: unused,
+            list: unused,
+            transcriptPage: unused,
+            transcriptBlocksPage: async (
+              { scope: { chatId = '' }, messageId, firstBlockOrdinal },
+              attempt,
+            ) => {
+              attempt.markReached();
+              const page = await stored.getTranscriptBlocks({
+                chatId,
+                messageId,
+                firstBlockOrdinal,
+              });
+              return {
+                ...page,
+                blocks: portableDaemonTranscriptBlocks(page.blocks),
+              };
+            },
+          },
+        },
       }),
-      () => CALLER,
+      () =>
+        remoteBridgeCaller(
+          { controllerDeviceId: 'controller-1', bridgeId: pairedSender },
+          ['core.chat.read'],
+        ),
     );
   });
   afterEach(() => {
+    if (codexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = codexHome;
+    pairedDeviceBySender.delete(pairedSender);
+    commitGuardBySender.delete(pairedSender);
+    setDesktopCanopyRuntime(null);
     jest.restoreAllMocks();
   });
 
@@ -10442,7 +10270,6 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
     expect(reply).toEqual({
       dataUrl: `data:image/png;base64,${png.toString('base64')}`,
     });
-    // The path is used here only: no part of it crosses to the paired window.
     expect(reply).not.toHaveProperty('path');
     expect(JSON.stringify(reply)).not.toContain(home);
     expect(JSON.stringify(reply)).not.toContain('inside.png');
@@ -10471,7 +10298,7 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
   });
 
   it('answers null for a chat archived while its image is read', async () => {
-    port.getTranscriptBlocks.mockImplementationOnce((request) => {
+    stored.getTranscriptBlocks.mockImplementationOnce((request) => {
       liveChats = [];
       return Promise.resolve({
         messageId: request.messageId,
@@ -10502,9 +10329,6 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
     await expect(read('chat-1', 4)).resolves.toBeNull();
   });
 
-  // Each read holds its slot while it is screened; the screen waits here.
-  // A case that fails early still lets its reads finish, so the host's
-  // slots are free for the next case.
   const held: Array<Array<() => void>> = [];
   afterEach(async () => {
     for (const waiting of held.splice(0)) await releaseAll(waiting);
@@ -10521,22 +10345,20 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
         most = Math.max(most, inFlight);
         await new Promise<void>((resolve) => waiting.push(resolve));
         inFlight -= 1;
-        return view;
+        return view as SecretSafeView<typeof view>;
       });
     return { waiting, most: () => most };
   }
   const settle = (): Promise<void> =>
     new Promise((resolve) => setTimeout(resolve, 100));
   const image = { dataUrl: `data:image/png;base64,${png.toString('base64')}` };
-  // Lets held reads finish as they reach the screen: until `reads` settle,
-  // or until nothing more arrives for a while.
   async function releaseAll(
     waiting: Array<() => void>,
     reads: ReadonlyArray<Promise<unknown>> = [],
   ): Promise<void> {
     let settled = false;
     void Promise.allSettled(reads).then(() => (settled = true));
-    for (let quiet = 0; quiet < 20 && !(settled && reads.length > 0); ) {
+    for (let quiet = 0; quiet < 20 && !(settled && reads.length > 0);) {
       const next = waiting.splice(0);
       for (const resolve of next) resolve();
       quiet = next.length > 0 ? 0 : quiet + 1;
@@ -10558,7 +10380,6 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
 
   it('answers busy for a read that waits past its turn, which never takes a slot later (CAN-9519, CAN-9639)', async () => {
     const { waiting, most } = holdScreens();
-    // The wait's own timer fires on demand here; every other timer is real.
     const realSetTimeout = setTimeout;
     const giveUps: Array<() => void> = [];
     jest
@@ -10581,7 +10402,6 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
   });
 
   it('holds a read slot until its image file has closed (CAN-9519)', async () => {
-    // Each image file's close waits here; a read is in progress until then.
     const open = fsPromises.open;
     let openNow = 0;
     let most = 0;
@@ -10634,9 +10454,11 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
     await mkdir(join(outside, 'sub'));
     await writeFile(join(root, 'sub', 'swap.png'), png);
     await writeFile(join(outside, 'sub', 'swap.png'), 'outside');
-    blocks.push({ type: 'image', path: join(root, 'sub', 'swap.png') });
-    // The root check sees the real folder; it is swapped right after.
-    // (fs.promises itself: a namespace import would be a copy.)
+    blocks.push({
+      type: 'image',
+      path: join(root, 'sub', 'swap.png'),
+      alt: 'swap',
+    });
     const realpath = fsPromises.realpath;
     let swapped = false;
     jest
@@ -10657,8 +10479,7 @@ describe("another computer's read of a chat's saved image (CAN-9186)", () => {
   it('answers null for an image that grows past 5 MiB after its size is read (CAN-9501)', async () => {
     const path = join(home, 'generated_images', 'grow.png');
     await writeFile(path, png);
-    blocks.push({ type: 'image', path });
-    // The file grows right after the opened file's size is read.
+    blocks.push({ type: 'image', path, alt: 'grow' });
     const open = fsPromises.open;
     let grown = false;
     jest.spyOn(fsPromises, 'open').mockImplementation(async (...args) => {
@@ -10710,6 +10531,7 @@ describe("another computer's read of an archived chat's visual (CAN-9383)", () =
   };
   const query = jest.fn(() => Promise.resolve(range));
   let unregister: () => void;
+  let caller = CALLER;
   function read(senderId: number, chatId: string): Promise<unknown> {
     const handler = registeredHandlers.get(IPC_CHANNELS.chatReadVisual);
     if (!handler) throw new Error('chat:read-visual is not registered');
@@ -10724,6 +10546,7 @@ describe("another computer's read of an archived chat's visual (CAN-9383)", () =
   beforeEach(() => {
     registeredHandlers.clear();
     oneWindowSenders.clear();
+    caller = CALLER;
     query.mockClear();
     unregister = registerChatStateHandlers(
       {} as unknown as Parameters<typeof registerChatStateHandlers>[0],
@@ -10735,21 +10558,20 @@ describe("another computer's read of an archived chat's visual (CAN-9383)", () =
         } as unknown as Parameters<
           typeof registerChatStateHandlers
         >[2]['dispatcher'],
-        resolveCaller: () => CALLER,
+        resolveCaller: () => caller,
       },
     );
-    // chat-1 is live; chat-2 has been archived.
-    jest.spyOn(chatTabsReader, 'readChatTabsFile').mockResolvedValue({
-      version: 1,
-      tabs: [{ id: 'chat-1', title: 'chat-1', createdAt: '', messages: [] }],
-      activeTabId: 'chat-1',
-    } as unknown as ChatTabsFile);
+    installLiveChats(() => ['chat-1']);
   });
 
   afterEach(() => {
+    setDesktopCanopyRuntime(null);
     unregister();
     jest.restoreAllMocks();
     oneWindowSenders.clear();
+    commitGuardBySender.clear();
+    pairedDeviceBySender.clear();
+    controllerKindBySender.clear();
   });
 
   it('serves a paired window a live chat, refuses it an archived one, and keeps archived reads local', async () => {
@@ -10767,19 +10589,43 @@ describe("another computer's read of an archived chat's visual (CAN-9383)", () =
     query.mockClear();
     await expect(read(2, 'chat-2')).rejects.toThrow();
     expect(query).not.toHaveBeenCalled();
-    // This computer's own window still reads an archived chat's visual.
     await expect(read(1, 'chat-2')).resolves.toEqual(range);
+  });
+
+  it('serves a paired phone a visual only while its pairing holds, and never a hosted sender (CAN-11169)', async () => {
+    jest
+      .spyOn(constructionGate, 'isChatStateConstructionAdmitted')
+      .mockReturnValue(false);
+    let paired = true;
+    const pair = (id: number, kind: DeviceKind): void => {
+      commitGuardBySender.set(id, () => paired);
+      pairedDeviceBySender.set(id, 'controller-1');
+      controllerKindBySender.set(id, kind);
+    };
+    pair(3, 'mobile');
+    pair(4, 'hosted');
+    caller = { ...CALLER, clientInstanceId: 'remote-bridge:3' };
+    await expect(read(3, 'chat-1')).resolves.toEqual(range);
+    expect(query).toHaveBeenCalledTimes(1);
+    query.mockClear();
+    caller = { ...CALLER, clientInstanceId: 'remote-bridge:4' };
+    await expect(read(4, 'chat-1')).rejects.toThrow('read failed');
+    expect(query).not.toHaveBeenCalled();
+    caller = { ...CALLER, clientInstanceId: 'remote-bridge:3' };
+    query.mockImplementationOnce(() => {
+      paired = false;
+      return Promise.resolve(range);
+    });
+    await expect(read(3, 'chat-1')).rejects.toThrow('read failed');
+    expect(query).toHaveBeenCalledTimes(1);
+    await expect(read(3, 'chat-1')).rejects.toThrow('read failed');
+    expect(query).toHaveBeenCalledTimes(1);
   });
 
   it('refuses a paired window a range whose chat was archived during the read', async () => {
     oneWindowSenders.add(2);
-    // The chat is live when the read starts and archived before it ends.
     query.mockImplementationOnce(() => {
-      jest.spyOn(chatTabsReader, 'readChatTabsFile').mockResolvedValue({
-        version: 1,
-        tabs: [],
-        activeTabId: null,
-      } as unknown as ChatTabsFile);
+      installLiveChats(() => []);
       return Promise.resolve(range);
     });
     await expect(read(2, 'chat-1')).rejects.toThrow();
@@ -10787,9 +10633,6 @@ describe("another computer's read of an archived chat's visual (CAN-9383)", () =
   });
 });
 
-// CAN-9256: a new chat's id names its transcript files, so a create, fork,
-// replacement or archive restore asking for an id over 128 characters is
-// refused before anything is saved. Stored chats keep their ids.
 describe('new chat ids over the 128-character cap (CAN-9256)', () => {
   let previousCatalog: ReturnType<typeof buildModelRegistrySnapshot>;
   let hadGatewayCatalog = false;
@@ -11231,8 +11074,6 @@ describe('new chat ids over the 128-character cap (CAN-9256)', () => {
   });
 
   it('classifies every chat command the protocol and the desktop define: each one that can make a chat is capped, and the rest are named here', () => {
-    // A chat command type added later fails to compile here until it is
-    // classified, and a protocol or route type fails the row.
     const classified: Record<ChatCommand['type'], 'capped' | 'none'> = {
       'chat.activate_tab': 'none',
       'chat.answer_question': 'none',
@@ -11285,9 +11126,13 @@ describe('new chat ids over the 128-character cap (CAN-9256)', () => {
       ...Object.keys(CHAT_COMMAND_ROUTES),
       ...Object.keys(CHAT_MESSAGE_COMMAND_ROUTES),
     ]);
-    const classes = new Map<string, 'capped' | 'none'>(
-      Object.entries(classified),
-    );
+    const classes = new Map<string, 'capped' | 'none'>([
+      ...Object.entries(classified),
+      ['chat.commit_initial_title', 'none'],
+      ['chat.record_bot_mode_change', 'none'],
+      ['chat.record_lost_bot_trigger', 'none'],
+      ['chat.reopen_plan_review', 'none'],
+    ]);
     const long = 'c'.repeat(129);
     const capped = (type: string): boolean => {
       try {

@@ -69,7 +69,7 @@ import {
   RpcRemoteError,
 } from '../transport/rpc-peer';
 import { PAIRED_EXPIRY_CHANNELS } from './paired-invoke-deadlines';
-import { TunnelStreamMux } from '../tunnel/stream-mux';
+import { TunnelStreamMux } from '@canopy/core-runtime/node/loopback-tunnel';
 import {
   RemoteHostUpdateTracker,
   servesHostUpdates,
@@ -82,93 +82,43 @@ import type {
 } from '../transport/session-manager';
 
 export interface HostConnectionOptions {
-  /** This computer's version; the host must speak the same protocol. */
   version: RemoteVersion;
-  /** This computer's release, shown when one of the two needs an update. */
   release?: LocalRelease;
-  /** Diagnostics kept on this computer, such as a failed update step. */
   log?: (message: string, context?: unknown) => void;
   connect: () => Promise<SecureSession>;
-  /**
-   * The controller profile the hello sends. Absent for the window's
-   * full-tunnel session, whose hello has never sent one. A one-window
-   * profile (CAN-7758) admits a host from the one-window floor
-   * (`oneWindowHostCompatible`); any other session needs the exact protocol.
-   */
   controllerProfile?: () => NonNullable<HelloParams['controller']>;
-  /**
-   * `surface` absent: every window that shows the host. `fromLiveSession`:
-   * the push came over the session whose hello this connection installed,
-   * including while it resumes, not a replacement still in its hello.
-   */
   onPush: (
     channel: string,
     args: unknown[],
     surface: RemoteSurface | undefined,
     fromLiveSession: boolean,
   ) => void;
-  /** Shows a picker for a file dialog raised by a handler on the host. */
   onDialogOpen: (params: DialogOpenParams) => Promise<DialogOpenResult>;
-  /** Shows, creates or hides this computer's App Advisor window for the host. */
   onAppAdvisorWindow: (
     params: AppAdvisorWindowParams,
   ) => Promise<AppAdvisorWindowStateParams>;
   onStatusChange: () => void;
-  /**
-   * Called after a dropped session is replaced by a new handshake. A session
-   * that resumes after a relay drop lost nothing, so this is not called.
-   */
   onReconnected: () => void;
-  /**
-   * Opens an account proxy sign-in page the host asked for and listens for
-   * its redirect here. Without it this computer answers that it does not
-   * serve the method, as releases before it do.
-   */
   onAccountProxySignInOpen?: (
     params: AccountProxySignInOpenParams,
   ) => Promise<void>;
-  /** The host stopped waiting for that sign-in. */
   onAccountProxySignInEnded?: (state: string) => void;
-  /**
-   * Opens an MCP sign-in page the host asked for and catches its redirect
-   * here (CAN-7788). Without it this computer answers that it does not
-   * serve the method.
-   */
   onMcpSignInOpen?: (params: McpSignInOpenParams) => Promise<void>;
-  /** The host stopped waiting for that MCP sign-in. */
   onMcpSignInEnded?: (state: string) => void;
-  /**
-   * The open session closed, with its close reason, or the connection was
-   * released (`released`).
-   */
   onSessionEnded?: (reason: SessionCloseReason | 'released') => void;
-  /**
-   * Whether to offer web preview in the next hello (CAN-8742): the
-   * `canopy-remote-web-preview` flag. A host that accepts it answers
-   * `features.webPreview`, and the session then carries tunnel streams.
-   * Without it the hello never offers web preview.
-   */
   webPreview?: () => boolean;
-  /**
-   * The open session's tunnel streams (`tunnels`) may have changed: a
-   * session finished its hello, with or without web preview, or the one
-   * carrying streams closed.
-   */
   onTunnelsChange?: () => void;
   minRetryDelayMs?: number;
   maxRetryDelayMs?: number;
 }
 
-/** An MCP sign-in start this computer sent, while it is in flight. */
 interface McpSignInStart {
   readonly rpc: RpcPeer;
   readonly expiresAt: number;
 }
 
-/** The longest a start admits its open: the window's own sign-in wait. */
 const MCP_SIGN_IN_START_TTL_MS = 120_000;
 
-/** Shown when the host predates MCP sign-in from a paired computer. */
 export const MCP_SIGN_IN_HOST_OUTDATED_MESSAGE =
   'Update that computer to sign in from here.';
 
@@ -177,19 +127,15 @@ const ENDED_MESSAGES: Record<RemoteSessionEndReason, string> = {
   revoked: 'The other computer no longer allows this computer to control it.',
 };
 
-/** Requests held to one session; see `RemoteHostConnection.pinSession`. */
 export interface PinnedHostSession {
-  /** Whether that session is still this connection's open one. */
   readonly active: boolean;
   readFile: (params: FileReadParams) => Promise<FileReadResult>;
-  /** Asks the host to serve an HTML file to this computer's preview (CAN-8743). */
   serveHtmlFile: (
     params: PreviewHtmlFileParams,
   ) => Promise<PreviewHtmlFileResult>;
   invoke: (channel: string, args: unknown[]) => Promise<unknown>;
 }
 
-/** The connection was released while a session was being set up. */
 class HostConnectionReleasedError extends Error {
   constructor() {
     super('The connection was closed.');
@@ -197,22 +143,12 @@ class HostConnectionReleasedError extends Error {
   }
 }
 
-/**
- * This computer's control connection to one paired computer. Kept warm while
- * a window shows that computer, re-established with backoff after drops.
- */
 export class RemoteHostConnection {
   private rpc: RpcPeer | null = null;
-  /** The session still waiting for hello; release() closes it at once. */
   private pendingRpc: RpcPeer | null = null;
   private connecting: Promise<RpcPeer> | null = null;
   private wanted = false;
-  /** Bumped by release(), so a connect that was under way is abandoned. */
   private generation = 0;
-  /**
-   * Set when the host ended the session on purpose or speaks another protocol; no
-   * retries until reopened.
-   */
   private endedMessage: string | null = null;
   private hadSession = false;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -220,40 +156,19 @@ export class RemoteHostConnection {
   private statusValue: RemoteHostConnectionStatus = 'idle';
   private errorValue: string | null = null;
   private helloValue: HelloResult | null = null;
-  /** MCP sign-in starts in flight, each admitting one open (CAN-7788). */
-  /** Keyed by the id each start sends and its open echoes. */
   private readonly mcpSignInStarts = new Map<string, McpSignInStart>();
-  /**
-   * The host's session clock as of a reading, and when this computer took
-   * it: the base a paired call's deadline is stamped from (CAN-9276).
-   */
   private clockBase: SessionClockBase | null = null;
   private clockRefresh: Promise<void> | null = null;
   private suspensionCount = 0;
-  /**
-   * The answer of the last host this computer could not use for its
-   * version, until a compatible hello or release. One of the two needs an
-   * update; the answer says which and on what version.
-   */
   private incompatibleHelloValue: HelloResult | null = null;
-  /**
-   * A session kept open on a protocol mismatch only for the host's
-   * `core.update.*` operations, so this computer can update it (CAN-5899).
-   * Never `rpc`: nothing else is sent over it.
-   */
   private updateRpc: RpcPeer | null = null;
-  /** Follows the host's update while the two can't connect. */
   private updateTracker: RemoteHostUpdateTracker | null = null;
-  /** Why the open update session can't serve calls. */
   private mismatchMessage: string | null = null;
-  /** An update this computer can't drive over a session, such as its own. */
   private staticUpdate: RemoteHostUpdateStatus | null = null;
-  /** The open session's tunnel streams, when its hello negotiated them. */
   private tunnelMux: { rpc: RpcPeer; mux: TunnelStreamMux } | null = null;
 
   constructor(private readonly options: HostConnectionOptions) {}
 
-  /** How many times the open session has suspended; a resume never lowers it. */
   get suspensions(): number {
     return this.suspensionCount;
   }
@@ -266,7 +181,6 @@ export class RemoteHostConnection {
     return this.errorValue;
   }
 
-  /** The host ended the session or is incompatible; no retries until reopened. */
   get ended(): boolean {
     return this.endedMessage !== null;
   }
@@ -275,38 +189,24 @@ export class RemoteHostConnection {
     return this.helloValue;
   }
 
-  /** The hello of a host refused for its version; see `update`. */
   get incompatibleHostInfo(): HelloResult | null {
     return this.incompatibleHelloValue;
   }
 
-  /**
-   * Whether the session `hostInfo` came from is still open, so a call made
-   * now goes out on it rather than on a replacement that `ensure()` opens.
-   */
   get hasOpenSession(): boolean {
     return this.rpc !== null && !this.rpc.isClosed;
   }
 
-  /**
-   * The open session's tunnel streams, for web preview. Null unless this
-   * computer offered web preview and the host accepted it in the hello of
-   * the session open now; a session that resumes after a relay drop keeps
-   * them, a replacement negotiates again.
-   */
   get tunnels(): TunnelStreamMux | null {
     return this.tunnelMux?.mux ?? null;
   }
 
-  /** One of the two computers needs an update before they can connect. */
   get update(): RemoteHostUpdateStatus | null {
     return this.updateTracker?.status ?? this.staticUpdate;
   }
 
-  /** Runs an update step on the host while the two can't connect. */
   async updateHost(
     action: RemoteControlHostUpdateAction,
-    /** Checked before each write the step sends; see `HostUpdateAllowed`. */
     allowed?: HostUpdateAllowed,
   ): Promise<void> {
     const tracker = this.updateTracker;
@@ -318,8 +218,6 @@ export class RemoteHostConnection {
     }
     switch (action) {
       case 'update':
-        // Steps take as long as the download; progress and failures reach
-        // the window through the status.
         void tracker.update(allowed).catch((error: unknown) => {
           this.options.log?.('Remote host update step failed', {
             message: error instanceof Error ? error.message : String(error),
@@ -335,12 +233,7 @@ export class RemoteHostConnection {
 
   keepConnected(): void {
     this.wanted = true;
-    // Opening the computer again is the user's choice to reconnect; the next
-    // hello says again which computer needs an update, if either does. The
-    // last update status stays until that hello replaces it, so a window
-    // keeps its notice (and Reconnect) while the computer answers (CAN-7770).
     this.endedMessage = null;
-    // The session kept for updates stays; Reconnect reads the host again.
     if (this.updateSessionOpen()) {
       this.updateTracker?.refresh();
       return;
@@ -348,11 +241,6 @@ export class RemoteHostConnection {
     void this.ensure().catch(() => undefined);
   }
 
-  /**
-   * Retries at once instead of waiting out the backoff; called when the
-   * relay is back or the host comes online, so recovery follows the network
-   * rather than the retry timer.
-   */
   retryNow(): void {
     if (
       !this.wanted ||
@@ -437,11 +325,6 @@ export class RemoteHostConnection {
     return this.invokeOn(rpc, channel, args, surface);
   }
 
-  /**
-   * Calls `channel` on the session open now, dispatched before this returns,
-   * so a caller's checks in the same turn still hold when it goes out. It
-   * never reconnects: without an open session it rejects.
-   */
   invokeOnOpenSession(
     channel: string,
     args: unknown[],
@@ -453,21 +336,6 @@ export class RemoteHostConnection {
     return this.invokeOn(rpc, channel, args, 'main', timeoutMs);
   }
 
-  /** Sends on the session open now, in this turn; dropped without one. */
-  postOnOpenSession(channel: string, args: unknown[]): void {
-    if (
-      this.helloValue?.features?.codexPersistentEffort !== true &&
-      requestsCodexPersistentEffort(channel, args[0])
-    )
-      return;
-
-    const rpc = this.rpc;
-    if (rpc && !rpc.isClosed)
-      rpc.notify(REMOTE_EVENTS.ipcSend, { channel, args });
-  }
-
-  // Runs synchronously up to the request, so it is dispatched in the turn
-  // the caller called it.
   private async invokeOn(
     rpc: RpcPeer,
     channel: string,
@@ -480,7 +348,6 @@ export class RemoteHostConnection {
       requestsCodexPersistentEffort(channel, args[0])
     )
       throw new Error('Update the paired computer to use Persistent effort.');
-    // A host released before CAN-7788 refuses MCP sign-ins from here.
     if (
       channel === MCP_SERVER_CHANNELS.START_OAUTH_LOGIN &&
       this.helloValue?.features?.mcpSignIn !== true
@@ -507,9 +374,6 @@ export class RemoteHostConnection {
       if ('reply' in legacy) return legacy.reply;
       sent = [legacy.forward, ...args.slice(1)];
     }
-    // No deadline by default: local IPC has none, and a dropped session
-    // rejects. A paired window's calls pass one (CAN-8536), and it travels on
-    // the host's session clock where the host keeps one (CAN-9276).
     const expiry = PAIRED_EXPIRY_CHANNELS.has(channel)
       ? this.expiryIn(rpc, timeoutMs)
       : undefined;
@@ -534,13 +398,8 @@ export class RemoteHostConnection {
         return { ...result, exactWorktreeBaseBranch: true };
       return result;
     } catch (error) {
-      // A refused expiry may be on a clock generation the host left: read
-      // its clock again for the next call.
       if (expiry && error instanceof RpcRemoteError && error.code === 'timeout')
         this.refreshClock(rpc);
-      // The host bridge already carries Electron's named rejection in the
-      // existing RPC message. Restore that identity before this computer's
-      // IPC wraps it again; no wire change or message-copy matching is needed.
       if (
         channel === IPC_CHANNELS.fileSaveContent &&
         error instanceof RpcRemoteError
@@ -553,8 +412,6 @@ export class RemoteHostConnection {
           );
         if (conflict) throw new FileSaveConflictError(conflict[1]);
       }
-      // A host release without this read-only pre-check keeps the earlier
-      // removal order: its own archive admission, where present, still runs.
       if (
         channel === IPC_CHANNELS.worktreeCheckRemovalAdmission &&
         isRemoteChannelUnavailableError(error)
@@ -570,10 +427,6 @@ export class RemoteHostConnection {
     }
   }
 
-  /**
-   * Admits one `mcp.oauth.sign-in.open` on `rpc` carrying the returned id,
-   * while this sign-in start is in flight there (CAN-7788).
-   */
   private expectMcpSignIn(rpc: RpcPeer): string {
     const id = randomBytes(16).toString('base64url');
     this.mcpSignInStarts.set(id, {
@@ -583,20 +436,12 @@ export class RemoteHostConnection {
     return id;
   }
 
-  /** Takes the start an open from the host answers, once. */
   private takeMcpSignInStart(rpc: RpcPeer, id: string): boolean {
     const start = this.mcpSignInStarts.get(id);
     if (start?.rpc !== rpc || Date.now() > start.expiresAt) return false;
     return this.mcpSignInStarts.delete(id);
   }
 
-  /**
-   * An expiry `budgetMs` from now on the host's session clock: its reading
-   * plus the time since, so the two wall clocks needn't agree. This
-   * computer's monotonic clock pauses while it sleeps, so a base the wall
-   * clock has moved away from is stale: no expiry, and the clock is read
-   * again.
-   */
   private expiryIn(
     rpc: RpcPeer,
     budgetMs: number | null,
@@ -621,9 +466,6 @@ export class RemoteHostConnection {
       return rpc.request(REMOTE_METHODS.sessionClock, {}).then(
         (reading) => {
           if (this.rpc !== rpc) return;
-          // A reply that waited out a suspension was read before it: timed
-          // from its late arrival, it would put the host's clock behind by
-          // the outage. It is read again instead (CAN-9335).
           if (this.suspensionCount !== since) return read();
           const parsed = SessionClockReadingSchema.safeParse(reading);
           if (parsed.success)
@@ -641,7 +483,6 @@ export class RemoteHostConnection {
     });
   }
 
-  /** Settles once a clock read under way has, so a call stamps the new one. */
   clockSettled(): Promise<void> {
     return this.clockRefresh ?? Promise.resolve();
   }
@@ -661,17 +502,12 @@ export class RemoteHostConnection {
     );
   }
 
-  /** Tells the host about its App Advisor window here, while connected. */
   reportAppAdvisorWindowState(state: AppAdvisorWindowStateParams): void {
     if (this.rpc && !this.rpc.isClosed) {
       this.rpc.notify(REMOTE_EVENTS.appAdvisorWindowState, state);
     }
   }
 
-  /**
-   * Sends the redirect an account proxy sign-in caught here to the host, on
-   * the session that is open now; it never reconnects for it.
-   */
   async sendAccountProxySignInCallback(
     callback: AccountProxySignInCallbackParams,
   ): Promise<void> {
@@ -680,11 +516,6 @@ export class RemoteHostConnection {
     await rpc.request(REMOTE_METHODS.accountProxySignInCallback, callback);
   }
 
-  /**
-   * Sends the redirect an MCP sign-in caught here to the host, on the
-   * session that is open now (CAN-7788); it never reconnects for it, since
-   * only the session that started the sign-in may finish it.
-   */
   async sendMcpSignInCallback(
     callback: McpSignInCallbackParams,
   ): Promise<McpSignInCallbackResult> {
@@ -695,26 +526,18 @@ export class RemoteHostConnection {
     );
   }
 
-  /** Stores a file on the host; returns its path there. */
   async upload(fileName: string, bytes: Uint8Array): Promise<string> {
     const rpc = await this.ensure();
     const { path } = UploadPutResultSchema.parse(
       await rpc.request(
         REMOTE_METHODS.uploadPut,
         { fileName, bytes },
-        // Large files take a while; a dropped session still rejects.
         { timeoutMs: null },
       ),
     );
     return path;
   }
 
-  /**
-   * Holds a transfer of several requests, such as copying a file part by
-   * part, to the session that is open now. It never reconnects: once that
-   * session closes or this connection is released, every request fails and
-   * `active` turns false.
-   */
   async pinSession(): Promise<PinnedHostSession> {
     const generation = this.generation;
     const rpc = await this.ensure();
@@ -743,7 +566,6 @@ export class RemoteHostConnection {
           await request(REMOTE_METHODS.previewHtmlFile, params),
         ),
       invoke: (channel: string, args: unknown[]): Promise<unknown> =>
-        // No deadline, as for any tunneled call.
         request(REMOTE_METHODS.invoke, { channel, args }, { timeoutMs: null }),
     };
   }
@@ -775,7 +597,6 @@ export class RemoteHostConnection {
         const openMcpSignIn = this.options.onMcpSignInOpen;
         if (method === REMOTE_METHODS.mcpSignInOpen && openMcpSignIn) {
           const page = McpSignInOpenParamsSchema.parse(params);
-          // Only a sign-in this computer started on this session opens.
           if (!this.takeMcpSignInStart(rpc, page.startId))
             return Promise.reject(
               new RpcPublicError('This computer did not start that sign-in.'),
@@ -789,13 +610,11 @@ export class RemoteHostConnection {
           const ended = SessionEndedParamsSchema.safeParse(payload);
           if (ended.success) {
             this.endedMessage = ENDED_MESSAGES[ended.data.reason];
-            // Ended on purpose: that, not an earlier version answer, is why.
             this.incompatibleHelloValue = null;
           }
           return;
         }
         if (name.startsWith('tunnel.')) {
-          // Only the session whose hello negotiated streams carries them.
           if (this.tunnelMux?.rpc === rpc)
             this.tunnelMux.mux.handleEvent(name, payload);
           return;
@@ -829,8 +648,6 @@ export class RemoteHostConnection {
       },
     });
     rpc.onClose((reason) => this.handleDropped(rpc, reason));
-    // A resumable session rides out a relay drop: show it as connecting
-    // meanwhile, and keep the window, since nothing was lost.
     session.onStateChange((state) => {
       if (this.rpc !== rpc) return;
       if (state !== 'active') this.suspensionCount += 1;
@@ -838,7 +655,6 @@ export class RemoteHostConnection {
     });
     this.pendingRpc = rpc;
     let hello: HelloResult;
-    // Set when the session stays open for the host's updates.
     let keep = false;
     try {
       const controller = this.options.controllerProfile?.();
@@ -846,8 +662,9 @@ export class RemoteHostConnection {
         version: this.options.version,
         ...(controller ? { controller } : {}),
         exactWorktreeBaseBranch: true,
+        queuedHookStatus: true,
         codexPersistentEffort: true,
-        // Its core calls beyond updates carry an expiry (CAN-4182).
+        issueSnapshotKinds: true,
         expiries: true,
         transport: { resume: REMOTE_TRANSPORT_RESUME_VERSION },
         ...(this.options.webPreview?.() === true
@@ -877,8 +694,6 @@ export class RemoteHostConnection {
           ? oneWindowHostCompatible(hello, this.options.version)
           : compatibleRemoteVersions(hello.version, this.options.version));
       if (!compatible) {
-        // Another protocol would read this computer's calls differently;
-        // reopening the computer, after updating, tries again.
         const message = describeHostVersionMismatch(
           hello.name,
           hello.appVersion,
@@ -889,12 +704,9 @@ export class RemoteHostConnection {
         keep = this.handleMismatch(rpc, hello, message);
         throw classifyError(new Error(message), 'external.state_changed');
       }
-      // Hosts released before session resume answer without it.
       session.setResumeNegotiated(
         (hello.transport?.resume ?? 0) >= REMOTE_TRANSPORT_RESUME_VERSION,
       );
-      // It may have closed after answering, before this resumed; its close
-      // was ignored because it was not published yet, so retry from here.
       if (rpc.isClosed) {
         throw classifyError(
           new Error('The connection to the other computer closed.'),
@@ -902,16 +714,12 @@ export class RemoteHostConnection {
         );
       }
     } catch (error) {
-      // Never leave a session open that nothing will use.
       if (!keep) rpc.close('closed');
       throw error;
     } finally {
       if (this.pendingRpc === rpc) this.pendingRpc = null;
     }
     this.helloValue = hello;
-    // Timed from when the hello arrived: the host read its clock before it
-    // answered, so the estimate trails the host's clock by the reply's trip
-    // and an error only shortens a budget.
     this.clockBase = hello.clock
       ? { ...hello.clock, at: performance.now(), wall: Date.now() }
       : null;
@@ -919,8 +727,6 @@ export class RemoteHostConnection {
     this.rpc = rpc;
     this.attempt = 0;
     this.installTunnels(rpc, session, hello);
-    // A host that came back compatible after an update shows a window that
-    // could not load, so it reloads as after any reconnect.
     const updated = this.updateTracker !== null || this.staticUpdate !== null;
     this.closeUpdateSession();
     this.staticUpdate = null;
@@ -934,12 +740,6 @@ export class RemoteHostConnection {
     return rpc;
   }
 
-  /**
-   * Decides what a protocol mismatch leaves open. A host on the older
-   * protocol that serves `core.update.*` keeps this session for its updates;
-   * otherwise the session closes and nothing retries until reopened.
-   * Returns whether the session stays open.
-   */
   private handleMismatch(
     rpc: RpcPeer,
     hello: HelloResult,
@@ -958,8 +758,6 @@ export class RemoteHostConnection {
       !hostIsOlder ||
       (hello.platform === 'win32' && servesHostUpdates(hello))
     ) {
-      // This computer updates itself through its own updater. Windows hosts
-      // wait until their silent install and relaunch is proven.
       this.staticUpdate = {
         target: hostIsOlder ? 'host' : 'this-computer',
         hostVersion: hello.appVersion,
@@ -983,8 +781,6 @@ export class RemoteHostConnection {
       this.endedMessage = message;
       return false;
     }
-    // The tracker carries on across sessions, so it can tell a host that
-    // came back from its restart on the old version.
     if (this.updateRpc !== rpc) this.updateRpc?.close('closed');
     this.mismatchMessage = message;
     this.updateRpc = rpc;
@@ -1001,7 +797,6 @@ export class RemoteHostConnection {
     return this.updateRpc !== null && !this.updateRpc.isClosed;
   }
 
-  /** Ends update mode: its session, its tracker and its restart timer. */
   private closeUpdateSession(): void {
     const rpc = this.updateRpc;
     this.updateRpc = null;
@@ -1011,11 +806,6 @@ export class RemoteHostConnection {
     rpc?.close('closed');
   }
 
-  /**
-   * Starts carrying tunnel streams on a session whose hello negotiated web
-   * preview, with the stream limit and window the host advertised. Every
-   * stream closes with the session.
-   */
   private installTunnels(
     rpc: RpcPeer,
     session: SecureSession,
@@ -1028,8 +818,6 @@ export class RemoteHostConnection {
       feature === undefined ||
       feature.version < REMOTE_TUNNEL_VERSION
     ) {
-      // Said even when nothing changed here: a session that opened without
-      // web preview closes a preview the last one carried.
       this.options.onTunnelsChange?.();
       return;
     }
@@ -1080,11 +868,6 @@ export class RemoteHostConnection {
     this.scheduleRetry();
   }
 
-  /**
-   * The session kept for the host's updates closed: the host is restarting
-   * to install, or the network dropped. Either way it reconnects, and the
-   * host's next hello says whether it can now be controlled.
-   */
   private handleUpdateSessionDropped(reason: SessionCloseReason): void {
     this.updateRpc = null;
     this.updateTracker?.sessionClosed();
@@ -1094,7 +877,6 @@ export class RemoteHostConnection {
       return;
     }
     if (this.endedMessage !== null) {
-      // The host ended the session on purpose; nothing is updating.
       this.closeUpdateSession();
       this.setStatus('error', this.endedMessage);
       return;
@@ -1114,7 +896,6 @@ export class RemoteHostConnection {
     const min = this.options.minRetryDelayMs ?? 1_000;
     const max = this.options.maxRetryDelayMs ?? 15_000;
     const base = Math.min(max, min * 2 ** this.attempt);
-    // Jitter, so controllers that lost a host together do not retry in step.
     const delay = base / 2 + Math.random() * (base / 2);
     this.attempt += 1;
     this.retryTimer = setTimeout(() => {

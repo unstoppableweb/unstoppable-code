@@ -15,25 +15,21 @@ import {
 } from './supervision/windows-process';
 import { createSupervisionServices } from './supervision';
 
+export { processStartedAtMs } from './supervision/process-group-members';
+
 interface HostPolicy {
   readonly tier: PlatformSupportTier;
   readonly endpointSemantics: PlatformEndpointSemantics;
 }
 
-// Families are supplied by composition for every supported host.
 const HOST_POLICIES: Readonly<Record<PlatformOperatingSystem, HostPolicy>> = {
   darwin: { tier: 'primary', endpointSemantics: 'filesystem-socket' },
   win32: { tier: 'primary', endpointSemantics: 'first-instance-pipe' },
   linux: { tier: 'primary', endpointSemantics: 'filesystem-socket' },
 };
 
-/** Trusted host inputs; never operation DTOs. */
 export interface PlatformHostOptions extends PowerHostOptions {
   readonly windowsProcessPath?: string;
-  /**
-   * Passed through as supplied; composition never builds one of its own.
-   * `createNativeTrashServices` builds the native backends.
-   */
   readonly trash?: PlatformTrashServices;
 }
 
@@ -57,7 +53,6 @@ function isPlatformOperatingSystem(
   return platform === 'darwin' || platform === 'win32' || platform === 'linux';
 }
 
-/** Composes services for `platform`; fails closed on an unknown platform or mismatched endpoint semantics. */
 export function createPlatformServices(
   platform: string,
   endpoints: PlatformEndpointServices,
@@ -102,11 +97,6 @@ export function createPlatformServices(
   });
 }
 
-/**
- * The single host-platform read (platform boundary check). Callers outside
- * this package branch on the result instead of reading `process.platform`;
- * an unsupported host fails closed.
- */
 export function hostPlatformOperatingSystem(): PlatformOperatingSystem {
   const platform: string = process.platform;
   if (!isPlatformOperatingSystem(platform)) {
@@ -118,12 +108,10 @@ export function hostPlatformOperatingSystem(): PlatformOperatingSystem {
   return platform;
 }
 
-/** The host CPU architecture (platform boundary check), such as 'arm64' or 'x64'. */
 export function hostPlatformArchitecture(): string {
   return process.arch;
 }
 
-/** Composes services for the host platform. */
 export function hostPlatformServices(
   endpoints: PlatformEndpointServices,
   host: PlatformHostOptions = {},

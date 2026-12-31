@@ -1,61 +1,20 @@
-/**
- * Delivery of a growing output as appends instead of full resends.
- *
- * A producer keeps re-sending one value as it grows: a Codex command's
- * aggregated output, or a delegated child's cumulative transcript. An
- * {@link AppendEncoder} turns each value into either the whole value or a
- * step against the value it sent before; an {@link AppendReassembler} turns
- * them back into exactly the values the producer sent. Both sides use the
- * same {@link AppendCodec}, whose `find` only returns a step that its `apply`
- * turns into the next value, so a reassembled value never differs from a
- * full resend. Two codecs exist: growing text, possibly clamped behind a
- * notice ({@link outputAppendCodec}), and item lists whose tail changes
- * ({@link listAppendCodec}).
- *
- * Revisions come from one counter per encoding process, so a step names the
- * exact value it extends. The reassembler applies a step only to that value:
- * a step for any other base (unknown, out of order, or after a full value
- * without a revision) is a gap, never a guess, and a step it already applied
- * is a duplicate. Out-of-order steps are not buffered: every caller delivers
- * on an ordered channel, where holding one back would reorder it against the
- * channel's other messages; a gap asks the encoder to start over with full
- * values instead.
- *
- * Browser-safe: used by Electron main (encoding) and the preload (decoding).
- */
-
-/** One step of growing text from a base value to the next. */
 export interface OutputAppendStep {
-  /** Length of the value it extends, checked before applying. */
   readonly baseLength: number;
-  /** Leading characters of the base kept as they are (a truncation notice). */
   readonly keep: number;
-  /** Where the kept rest of the base starts; equals `keep` unless a prefix is dropped. */
   readonly from: number;
-  /** Characters added at the end. */
   readonly text: string;
 }
 
-/** A text step with the revisions of the value it produces and extends. */
 export type OutputAppend = OutputAppendStep & AppendRevisions;
 
-/** The whole value, or an append to the previous one. */
 export type OutputEncoding = AppendEncoding<OutputAppendStep>;
 
 export type OutputReassembly = AppendReassembly<string>;
 
-/** Tail anchor searched for when a clamp dropped a prefix. */
 const SLIDE_ANCHOR_CHARS = 64;
-/** Anchor occurrences tried before falling back to a full value. */
 const SLIDE_ANCHOR_ATTEMPTS = 4;
 const DEFAULT_MAX_KEYS = 256;
 
-/**
- * Keep the newest `maxChars` characters behind `notice` once an output grows
- * past them. Clamping a clamped value with more text equals clamping the
- * whole raw output, so an output clamped after every delta is the clamp of
- * everything it received.
- */
 export function clampOutputTail(
   output: string,
   maxChars: number,
@@ -65,11 +24,6 @@ export function clampOutputTail(
   return `${notice}${output.slice(-maxChars)}`;
 }
 
-/**
- * The value an append produces from `base`: its first `keep` characters, the
- * rest from `from`, then `text`. `undefined` when the append does not fit
- * this base.
- */
 export function applyOutputAppend(
   base: string,
   append: OutputAppendStep,
@@ -101,11 +55,6 @@ function verified(
     : undefined;
 }
 
-/**
- * With both values behind `head`, a step that keeps the head, drops a prefix
- * of the previous body and adds text: the previous body's tail is found in
- * the next body by an anchor, and each candidate is verified.
- */
 function findSlide(
   previous: string,
   next: string,
@@ -114,7 +63,6 @@ function findSlide(
   const keep = head.length;
   const previousBody = previous.slice(keep);
   const nextBody = next.slice(keep);
-  // The anchor must survive the dropped prefix: at most a quarter of it.
   const anchorLength = Math.min(
     SLIDE_ANCHOR_CHARS,
     Math.ceil(previousBody.length / 4),
@@ -133,7 +81,6 @@ function findSlide(
     attempt < SLIDE_ANCHOR_ATTEMPTS && position >= 0;
     attempt += 1
   ) {
-    // `nextBody` up to `end` is the kept tail of `previousBody`.
     const end = position + anchorLength;
     const from = previous.length - end;
     const step =
@@ -146,12 +93,6 @@ function findSlide(
   return undefined;
 }
 
-/**
- * An append that turns `previous` into `next`, or `undefined` when only the
- * full value can. `next` either extends `previous`, or both start with one of
- * `heads` (a truncation notice) and `next` drops a prefix of what follows it
- * and adds text. Every returned append reproduces `next` exactly.
- */
 export function findOutputAppend(
   previous: string,
   next: string,
@@ -170,17 +111,11 @@ export function findOutputAppend(
   return undefined;
 }
 
-/**
- * How one kind of value is sent as steps. `apply(previous, find(previous,
- * next))` must equal `next` exactly; `find` returns `undefined` when only the
- * full value can carry `next`.
- */
 export interface AppendCodec<Value, Step> {
   find(previous: Value, next: Value): Step | undefined;
   apply(base: Value, step: Step): Value | undefined;
 }
 
-/** The revisions that tie a step to the exact value it extends. */
 export interface AppendRevisions {
   readonly rev: number;
   readonly baseRev: number;
@@ -196,13 +131,10 @@ export type AppendReassembly<Value> =
   | { readonly status: 'gap' };
 
 interface AppendEncoderOptions {
-  /** Revision source; share one between encoders feeding one process. */
   nextRev(): number;
-  /** Values remembered; the least recently sent is forgotten first. */
   maxKeys?: number;
 }
 
-/** A map that forgets its least recently set key past `maxKeys`. */
 class RecentMap<Key, Entry> {
   private readonly entries = new Map<Key, Entry>();
 
@@ -237,7 +169,6 @@ class RecentMap<Key, Entry> {
   }
 }
 
-/** Remembers the last value sent per key and encodes the next one against it. */
 export class AppendEncoder<Key, Value, Step> {
   private readonly values: RecentMap<Key, { rev: number; value: Value }>;
 
@@ -250,7 +181,6 @@ export class AppendEncoder<Key, Value, Step> {
     );
   }
 
-  /** Encode `value` for `key` and remember it as the base of the next one. */
   encode(key: Key, value: Value): AppendEncoding<Step> {
     const previous = this.values.get(key);
     const rev = this.options.nextRev();
@@ -265,7 +195,6 @@ export class AppendEncoder<Key, Value, Step> {
     return { kind: 'append', append: { ...step, rev, baseRev: previous.rev } };
   }
 
-  /** The next value for `key` is sent in full. */
   forget(key: Key): void {
     this.values.delete(key);
   }
@@ -279,9 +208,7 @@ export class AppendEncoder<Key, Value, Step> {
   }
 }
 
-/** The receiving side: rebuilds each key's value from full values and steps. */
 export class AppendReassembler<Key, Value, Step> {
-  /** A `rev` of `undefined` marks a full value no step applies to. */
   private readonly values: RecentMap<
     Key,
     { rev: number | undefined; value: Value }
@@ -296,10 +223,6 @@ export class AppendReassembler<Key, Value, Step> {
     );
   }
 
-  /**
-   * A full value replaces whatever the key held. Without a revision it ends
-   * the key's chain: later steps are gaps until a revisioned full value.
-   */
   full(key: Key, value: Value, rev?: number): void {
     this.values.set(key, { rev, value });
   }
@@ -330,7 +253,6 @@ export class AppendReassembler<Key, Value, Step> {
   }
 }
 
-/** Text that grows at its end, possibly behind a clamp's notice. */
 export function outputAppendCodec(
   heads: readonly string[] = [],
 ): AppendCodec<string, OutputAppendStep> {
@@ -345,7 +267,6 @@ export function outputAppendCodec(
   };
 }
 
-/** Growing text: {@link AppendEncoder} over {@link outputAppendCodec}. */
 export class OutputAppendEncoder<Key> extends AppendEncoder<
   Key,
   string,
@@ -356,7 +277,6 @@ export class OutputAppendEncoder<Key> extends AppendEncoder<
   }
 }
 
-/** Growing text: {@link AppendReassembler} over {@link outputAppendCodec}. */
 export class OutputReassembler<Key> extends AppendReassembler<
   Key,
   string,
@@ -367,22 +287,12 @@ export class OutputReassembler<Key> extends AppendReassembler<
   }
 }
 
-/** A list whose leading items stay and whose tail changes or grows. */
 export interface ListAppendStep<Item> {
-  /** Items in the base, checked before applying. */
   readonly baseLength: number;
-  /** Leading base items kept. */
   readonly keep: number;
-  /** Items that follow them. */
   readonly items: readonly Item[];
 }
 
-/**
- * Lists of items compared with `same`, which must be exact (as the full list
- * would be delivered): the step keeps the longest equal prefix and carries
- * the rest. Kept items are copied by `copy`, so a rebuilt list never shares
- * an object with an earlier one, as a structured clone would not.
- */
 export function listAppendCodec<Item>(
   same: (left: Item, right: Item) => boolean,
   copy: (item: Item) => Item,

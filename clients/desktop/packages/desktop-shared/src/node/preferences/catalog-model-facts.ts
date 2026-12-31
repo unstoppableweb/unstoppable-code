@@ -11,13 +11,11 @@ import {
   resolveModelAlias,
 } from '../../types';
 
-/** What a host decides itself; the rest is read from the process's live model catalog. */
 export type PreferencesModelHostFacts = Pick<
   PreferencesModelFacts,
   'status' | 'ollamaEnabled' | 'shortcutPlatform'
 >;
 
-/** Model facts over this process's live model catalog. */
 export function createCatalogPreferencesModelFacts(
   host: PreferencesModelHostFacts,
 ): PreferencesModelFacts {

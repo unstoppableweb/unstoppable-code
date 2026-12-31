@@ -15,46 +15,24 @@ import {
 } from '@canopy/protocol/canopy-core';
 import { createDaemonCommandOutputSpools } from './chat-host-ports';
 
-/** One generation's owner, as the host ports' installer builds it. */
 type DelegationCommandSpools = ReturnType<
   typeof createDaemonCommandOutputSpools
 >;
 type CommandSpool = Awaited<ReturnType<DelegationCommandSpools['acquire']>>;
 
-/*
- * Delegated command output spools on core-daemon (CAN-9909), their single
- * writer on macOS, Linux and Windows. Electron main stages a delegated Codex
- * run's command output through these operations as the launching desktop's
- * proven peer and never writes the spool directory itself. The daemon keeps
- * one spool owner per run generation (a UUID main draws), each with its own
- * random directory under `<data>/delegation-transcript-spools`; a command key
- * only names an in-memory spool, never a path. The owner refuses (nothing
- * written, no directory made) on a host whose compiled row does not name the
- * daemon.
- */
-
-/** Live generations: far more delegated runs than one desktop runs at once. */
 export const DAEMON_COMMAND_SPOOL_MAX_GENERATIONS = 1024;
-/** Live spools in one generation: one per command still streaming. */
 export const DAEMON_COMMAND_SPOOL_MAX_KEYS = 4096;
-/**
- * A full table closes the least recently used generation idle this long, so
- * a desktop that quit without closing its runs never blocks new ones.
- */
 export const DAEMON_COMMAND_SPOOL_IDLE_EVICT_MS = 60 * 60 * 1000;
 
 interface Generation {
   readonly owner: DelegationCommandSpools;
   readonly spools: Map<string, CommandSpool>;
-  /** Each spool's whole text once read, shared by every page. */
   readonly reads: Map<string, Promise<string>>;
   lastUsed: number;
 }
 
 export interface DaemonCommandSpoolsOptions {
-  /** Tests only: the compiled storage rows otherwise. */
   readonly ownership?: readonly StorageOwnershipRow[];
-  /** Tests only. */
   readonly now?: () => number;
   readonly maxGenerations?: number;
   readonly maxKeys?: number;
@@ -81,10 +59,6 @@ function notFound(): CanopyOperationError {
   });
 }
 
-/**
- * Every failure is typed and final: the spool latches a failed write, and a
- * row refusal holds on this host. `failed` says what the call couldn't do.
- */
 function failure(error: unknown, failed: string): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   return new CanopyOperationError(
@@ -112,7 +86,6 @@ function createDaemonCommandSpools(
   const generations = new Map<string, Generation>();
   let stopped = false;
 
-  /** Ends a generation: its owner closes every spool and removes its directory. */
   async function end(id: string): Promise<void> {
     const generation = generations.get(id);
     if (!generation) return;
@@ -145,7 +118,6 @@ function createDaemonCommandSpools(
       return existing;
     }
     if (generations.size >= maxGenerations) {
-      // The least recently used idle generation makes room; none, refuse.
       let oldest: [string, Generation] | undefined;
       for (const entry of generations)
         if (!oldest || entry[1].lastUsed < oldest[1].lastUsed) oldest = entry;
@@ -161,8 +133,6 @@ function createDaemonCommandSpools(
           retry: { kind: 'never' },
         });
       await end(oldest[0]).catch(() => undefined);
-      // The daemon may have begun stopping, or a concurrent acquire opened
-      // this generation, while the eviction ran.
       if (stopped) throw stoppingError();
       const opened = generations.get(id);
       if (opened) return opened;
@@ -184,7 +154,6 @@ function createDaemonCommandSpools(
       {
         name: 'core.agent.commandSpool.owners',
         plane: 'core',
-        // Cancel-work: every live owner closes and removes its directory.
         stop: { 3: (): Promise<void> => closeAll() },
       },
     ],
@@ -219,7 +188,6 @@ function createDaemonCommandSpools(
             );
             return {};
           } catch (error) {
-            // A refused first acquire leaves no owner behind.
             if (generation.spools.size === 0)
               await end(params.generation).catch(() => undefined);
             throw failure(error, failed);
@@ -301,11 +269,6 @@ function createDaemonCommandSpools(
   return { module, closeAll };
 }
 
-/**
- * What the daemon composes: the module, the grant only the launching
- * desktop's proven peer gets (`connectionCaller`), and the operations bound
- * to an interface lease.
- */
 export const daemonCommandSpools = {
   create: createDaemonCommandSpools,
   callerGrants: [CORE_AGENT_COMMAND_SPOOL_GRANTS.host],

@@ -7,6 +7,7 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk';
 import type { ExecutionHostProcess } from '@canopy/desktop-shared/node/execution-host/port';
 import { killProcessGroupByPid } from '@canopy/execution-engine/node/lib/process-kill';
+import type { MemoryComponentReading } from '@canopy/core-runtime/node/heap-guard';
 import { getExecutionHostPort } from '../execution-host/utility-process-host';
 import type {
   ClaudeProcessHostRequest,
@@ -22,14 +23,8 @@ const WORKER_SERVICE_NAME = 'claude-process-host';
 const SHUTDOWN_WAIT_MS = 6_000;
 const FORCED_EXIT_CLEANUP_WAIT_MS = 6_000;
 const DEFAULT_CLI_MAX_OUTPUT_BYTES = 1024 * 1024;
-/**
- * Owner consistency check cadence. A CLI is killed on the second check that
- * finds its owner unregistered, so loop-exit teardown (a 5 second grace) and
- * the host's SIGTERM escalation always run first.
- */
 const OWNER_CHECK_INTERVAL_MS = 60_000;
 
-/** Lifecycle diagnostics for a CLI a chat or delegated run spawned. */
 export type HostedClaudeProcessDiagnostic =
   | { kind: 'claude_process_started'; pid: number }
   | {
@@ -41,23 +36,14 @@ export type HostedClaudeProcessDiagnostic =
     }
   | {
       kind: 'claude_process_untracked';
-      /** Absent when the host had not reported the PID yet. */
       pid?: number;
       uptimeMs?: number;
     };
 
-/**
- * The chat a hosted CLI belongs to: a chat session instance's own CLI, or a
- * delegated run's CLI under its parent chat's `sessionKey`.
- */
 export interface HostedClaudeProcessOwner {
   sessionKey: string;
   sessionInstanceId?: string;
   delegationId?: string;
-  /**
-   * Whether the owning session instance is still registered under its key.
-   * Absent for delegated runs, which outlive their parent's session by design.
-   */
   isRegistered?: () => boolean;
   recordDiagnostic(diagnostic: HostedClaudeProcessDiagnostic): void;
 }
@@ -83,6 +69,18 @@ let shuttingDown = false;
 const active = new Map<string, ClaudeProcessProxy>();
 const cleanupProcesses = new Map<string, TrackedClaudeProcess>();
 let ownerCheckTimer: NodeJS.Timeout | null = null;
+
+export function claudeStdoutHeldMemoryReading(): MemoryComponentReading {
+  let bytes = 0;
+  let items = 0;
+  for (const proxy of active.values()) {
+    const held = proxy.stdoutReadAheadBytes();
+    if (held === 0) continue;
+    bytes += held;
+    items += 1;
+  }
+  return { bytes, items, processes: active.size };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -115,10 +113,8 @@ class ClaudeProcessProxy extends EventEmitter implements SpawnedProcess {
   killed = false;
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
-  /** Set once the host reports the spawned CLI's PID. */
   pid: number | null = null;
   private startedAtMs = 0;
-  /** When the owner consistency check first found the owner unregistered. */
   ownerMissingSinceMs: number | null = null;
   ownerCheckKilled = false;
   private finished = false;
@@ -126,13 +122,7 @@ class ClaudeProcessProxy extends EventEmitter implements SpawnedProcess {
   private stdoutPaused = false;
   private pendingStdoutAckBytes = 0;
   private readonly stdoutCreditHolds = new Set<StdoutCreditHold>();
-  /** Stdout bytes received since a credit hold has been pending. */
   private heldStdoutBytes = 0;
-  /**
-   * Bytes that may arrive while a credit hold is pending before credit is
-   * withheld. 0, the default, withholds credit for as long as any hold is
-   * pending.
-   */
   private heldStdoutLimitBytes = 0;
   private readonly abortListener: () => void;
   private readonly stdoutDrainListener = (): void => {
@@ -140,6 +130,10 @@ class ClaudeProcessProxy extends EventEmitter implements SpawnedProcess {
     this.stdoutPaused = false;
     this.acknowledgeStdout();
   };
+
+  stdoutReadAheadBytes(): number {
+    return this.stdoutCreditHolds.size > 0 ? this.heldStdoutBytes : 0;
+  }
 
   private acknowledgeStdout(): void {
     if (
@@ -158,9 +152,7 @@ class ClaudeProcessProxy extends EventEmitter implements SpawnedProcess {
         requestId: this.requestId,
         bytes,
       });
-    } catch {
-      // The host's exit path owns proxy teardown.
-    }
+    } catch {}
   }
 
   constructor(
@@ -205,16 +197,6 @@ class ClaudeProcessProxy extends EventEmitter implements SpawnedProcess {
     if (signal.aborted) this.abortListener();
   }
 
-  /**
-   * Withhold stdout credit while `settlement` (an event's admission) is
-   * pending. With `inFlightLimitBytes` 0 no credit is granted until every
-   * hold is released. With a positive limit, credit keeps flowing while a
-   * hold is pending until that many bytes have arrived since the first
-   * pending hold; only then is it withheld until every hold is released. So
-   * events keep arriving while a commit is in flight, and what can pile up
-   * behind pending admissions stays bounded by the limit plus the host's
-   * forwarding window.
-   */
   withholdStdoutCreditUntil(
     settlement: PromiseLike<unknown>,
     inFlightLimitBytes = 0,
@@ -226,9 +208,6 @@ class ClaudeProcessProxy extends EventEmitter implements SpawnedProcess {
     this.heldStdoutLimitBytes = Number.isFinite(inFlightLimitBytes)
       ? Math.max(0, inFlightLimitBytes)
       : 0;
-    // A route may remain blocked during cancellation. Its promise must not
-    // retain an exited proxy just to release a credit hold that no longer
-    // matters; finish() detaches every token immediately.
     const release = (): void => {
       const current = hold.proxy;
       hold.proxy = null;
@@ -258,7 +237,6 @@ class ClaudeProcessProxy extends EventEmitter implements SpawnedProcess {
   }
 
   markStarted(pid: number, startedAtMs: number): void {
-    // The host reports pid 0 for a spawn that failed before it had one.
     if (
       this.finished ||
       this.pid !== null ||
@@ -293,9 +271,7 @@ class ClaudeProcessProxy extends EventEmitter implements SpawnedProcess {
   recordDiagnostic(diagnostic: HostedClaudeProcessDiagnostic): void {
     try {
       this.owner?.recordDiagnostic(diagnostic);
-    } catch {
-      // Diagnostics never affect process lifecycle.
-    }
+    } catch {}
   }
 
   receiveStdout(dataBase64: string): void {
@@ -318,8 +294,6 @@ class ClaudeProcessProxy extends EventEmitter implements SpawnedProcess {
   }
 
   receiveError(error: Error): void {
-    // One error per process: after an `exitPending` error the proxy stays
-    // live, and a host crash must not emit a second into a `once` listener.
     if (this.finished || this.errorEmitted) return;
     this.errorEmitted = true;
     this.emit('error', error);
@@ -385,8 +359,6 @@ function handleMessage(source: ExecutionHostProcess, message: unknown): void {
     proxy.receiveStderr(payload.dataBase64);
   } else if (payload.type === 'error') {
     proxy.receiveError(new Error(payload.message));
-    // The host still tracks a spawned child; its `exit` finishes the proxy,
-    // which stays killable and in crash cleanup until then.
     if (payload.exitPending === true) return;
     active.delete(payload.requestId);
     cleanupProcesses.delete(payload.requestId);
@@ -458,10 +430,6 @@ function ensureWorker(): ExecutionHostProcess {
   return child;
 }
 
-/**
- * Kill hosted CLIs whose owning session instance is no longer registered:
- * nothing reads them, and every teardown path should already have ended them.
- */
 function checkHostedProcessOwners(): void {
   const now = Date.now();
   let owned = 0;
@@ -550,24 +518,20 @@ function spawnHostedClaudeProcess(
   return proxy;
 }
 
-/**
- * With `owner`, the CLI's lifecycle is reported to the owner's diagnostics,
- * and a chat's CLI is killed once its session instance is no longer
- * registered (see `checkHostedProcessOwners`).
- */
 export function spawnClaudeCodeProcessOffMain(
   options: SpawnOptions,
   owner?: HostedClaudeProcessOwner,
+  onStderr?: (chunk: Buffer) => void,
 ): SpawnedProcess {
-  return spawnHostedClaudeProcess(options, false, owner ?? null);
+  const proxy = spawnHostedClaudeProcess(
+    options,
+    onStderr !== undefined,
+    owner ?? null,
+  );
+  if (onStderr) proxy.stderr.on('data', onStderr);
+  return proxy;
 }
 
-/**
- * Opt-in SDK pressure hook. Other hosted CLI callers keep normal ACK flow.
- * `inFlightLimitBytes` 0 withholds credit until the admission settles; a
- * positive limit lets that many bytes arrive meanwhile (see
- * `ClaudeProcessProxy.withholdStdoutCreditUntil`).
- */
 export function withholdClaudeProcessStdoutCreditUntil(
   process: SpawnedProcess,
   settlement: PromiseLike<unknown>,
@@ -592,12 +556,6 @@ export interface ClaudeCliProcessResult {
   stderr: string;
 }
 
-/**
- * Run a bounded Claude CLI command inside the shared utility host. Native
- * child-process creation can block Electron's main loop for hundreds of
- * milliseconds while macOS validates a large executable, so plugin and
- * marketplace commands must not spawn the bundled Claude binary directly.
- */
 export function runClaudeCliProcessOffMain(
   options: ClaudeCliProcessOptions,
 ): Promise<ClaudeCliProcessResult> {
@@ -624,8 +582,6 @@ export function runClaudeCliProcessOffMain(
     const stopCollecting = (): void => {
       spawned.stdout.off('data', collectStdout);
       spawned.stderr.off('data', collectStderr);
-      // A process that does not exit promptly after SIGKILL must not retain or
-      // buffer additional output on Electron main while the host reaps it.
       spawned.stdout.resume();
       spawned.stderr.resume();
       stdout.length = 0;
@@ -726,9 +682,7 @@ export async function shutdownClaudeProcessHost(): Promise<void> {
   if (!exitState) return;
   try {
     post(child, { type: 'shutdown' });
-  } catch {
-    // The exit listener still completes active proxies and shutdown bookkeeping.
-  }
+  } catch {}
   let timer: NodeJS.Timeout | undefined;
   const exited = await Promise.race([
     exitState.promise.then(() => true),
@@ -744,9 +698,7 @@ export async function shutdownClaudeProcessHost(): Promise<void> {
       child.once('spawn', () => {
         child.kill();
       });
-  } catch {
-    // Best-effort bounded shutdown during app teardown.
-  }
+  } catch {}
   let cleanupTimer: NodeJS.Timeout | undefined;
   await Promise.race([
     exitState.promise,
@@ -756,18 +708,4 @@ export async function shutdownClaudeProcessHost(): Promise<void> {
     }),
   ]);
   if (cleanupTimer) clearTimeout(cleanupTimer);
-}
-
-export function resetClaudeProcessHostForTests(): void {
-  worker = null;
-  workerExitState = null;
-  shuttingDown = false;
-  active.clear();
-  cleanupProcesses.clear();
-  stopOwnerCheck();
-}
-
-/** Test-only: run one owner consistency check now. */
-export function checkHostedClaudeProcessOwnersForTests(): void {
-  checkHostedProcessOwners();
 }

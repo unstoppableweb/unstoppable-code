@@ -10,9 +10,6 @@ import type { CodeGraphFingerprintMetadata } from '../store/database';
 import type { CodeGraphSnapshotEnvelope } from '../types/code-graph-tools';
 import type { CodeGraphSnapshotImportResult } from '../snapshot/import';
 
-// The requests and responses a code-graph read host exchanges with its
-// launcher.
-
 export type CodeGraphReadCall =
   | { method: 'relationship-path'; options: CodeGraphPathRequest }
   | { method: 'status' }
@@ -60,10 +57,6 @@ export type CodeGraphWorkerReadTask =
       gitHead: string | null;
     }
   | { kind: 'fingerprint-metadata' }
-  /**
-   * Checks a published base generation's identifying rows before shadow
-   * maintenance trusts its manifest (skip as current, or seed the next build).
-   */
   | {
       kind: 'validate-base';
       identity: CodeGraphBaseIdentity;
@@ -83,23 +76,13 @@ export type CodeGraphWorkerReadTask =
       resourcesDir: string;
       maxDepth?: number;
     }
-  /** One repository's graph as a deterministic snapshot (no derived tables). */
   | { kind: 'snapshot-export'; repoId: string; generatedAt: string }
-  /**
-   * Replaces one repository's graph with a parsed snapshot. A writer, like the
-   * fingerprint: it shares the lane so cleanup cancels it with the reads.
-   */
   | {
       kind: 'snapshot-import';
       repoId: string;
       rootPath: string;
       envelope: CodeGraphSnapshotEnvelope;
     }
-  /**
-   * Validates a worktree's custom languages end to end: loads each grammar
-   * and compiles its tags queries. Its loaded grammars cannot be freed, so the
-   * worker exits after answering.
-   */
   | { kind: 'languages-validate'; worktreeRoot: string; resourcesDir: string };
 
 export interface CodeGraphWorkerReadRequest {
@@ -125,16 +108,10 @@ export type CodeGraphWorkerReadResult =
       kind: 'change-impact';
       value: { report: ChangeImpactReport; lastBuildAt: number | null };
     }
-  /** Null when the graph holds no rows for the repository (CAN-6010). */
   | { kind: 'snapshot-export'; value: CodeGraphSnapshotEnvelope | null }
   | { kind: 'snapshot-import'; value: CodeGraphSnapshotImportResult }
   | { kind: 'languages-validate'; value: CodeGraphLanguagesValidation };
 
-/**
- * A worktree's custom-language configuration as validation found it. Only a
- * validation that loaded the grammars reports each one's config `index` and
- * `abiVersion`.
- */
 export interface CodeGraphLanguagesValidation {
   config: 'absent' | 'invalid' | 'present';
   languages: Array<{
@@ -150,7 +127,6 @@ export interface CodeGraphLanguagesValidation {
   }>;
 }
 
-/** Host utility-only identity check. No paths or raw marker text in results. */
 export type CodeGraphBaseIdentityReadResult =
   | { state: 'missing' }
   | {
@@ -185,3 +161,24 @@ export type CodeGraphBaseIdentityReadResult =
 export type CodeGraphWorkerReadResponse =
   | { ok: true; result: CodeGraphWorkerReadResult }
   | { ok: false; code: CodeGraphReadFailure; message: string };
+
+const READ_RESULT_KINDS: ReadonlySet<string> = new Set([
+  'calls',
+  'readonly-summary',
+  'fingerprint-metadata',
+  'detect-changed',
+  'change-impact',
+]);
+
+export function isCodeGraphReadResult(
+  value: unknown,
+): value is CodeGraphWorkerReadResult {
+  if (typeof value !== 'object' || value === null) return false;
+  const kind: unknown = Reflect.get(value, 'kind');
+  const payload: unknown = Reflect.get(value, 'value');
+  return (
+    typeof kind === 'string' &&
+    READ_RESULT_KINDS.has(kind) &&
+    (kind !== 'calls' || Array.isArray(payload))
+  );
+}

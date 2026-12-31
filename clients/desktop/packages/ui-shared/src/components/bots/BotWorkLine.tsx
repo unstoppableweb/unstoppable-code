@@ -5,19 +5,12 @@ import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 export interface BotWorkLineProps {
-  /** "Tracking" when the call created the item, "Updated" otherwise. */
   readonly created: boolean;
-  /** The item's title, as plain text. */
   readonly title: string;
-  /** Opens the item in the Work panel; absent where there is no panel. */
   readonly onOpen?: () => void;
   readonly testId?: string;
 }
 
-/**
- * One quiet line for a TrackWork call: "Tracking" or "Updated", the item's
- * title, and Open. Pure display: the title renders as text only.
- */
 function BotWorkLineComponent({
   created,
   title,
@@ -45,7 +38,6 @@ function BotWorkLineComponent({
 
 export const BotWorkLine = memo(BotWorkLineComponent);
 
-/** The label a granted Suggest call draws above the Bot's offer. */
 export const BotSuggestionLine = memo(function BotSuggestionLine({
   testId = 'bot-suggestion-line',
 }: {

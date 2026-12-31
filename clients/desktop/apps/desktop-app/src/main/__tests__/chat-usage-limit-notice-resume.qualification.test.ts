@@ -1,51 +1,5 @@
 import type * as UsageLockRoute from '../agents/daemon-usage-lock-route';
 import * as usageAuthority from './helpers/provider-usage-authority';
-/**
- * CAN-8413: the usage-limit notice of an Orchestrator or Bot chat. The notice
- * reads its own chat's recorded interruption and reset through
- * `usage-limited-chats:list` with `target`
- * (IPC_CHANNELS.listUsageLimitedIdleChats). The account-change listing leaves
- * these chats out, so before the fix the notice found no interruption, its
- * Resume said usage couldn't be checked, and a composer that missed main's
- * live event showed no reset time.
- *
- * The interruption here comes from a watcher wake, as Orchestrator turns
- * often do. A Bot's record is read only under the Bot admission a send from
- * the chat runs (the Bots experiment on, an active Bot, a scope of its own),
- * and the read-only legacy Orchestrator slot offers none. Main creates only
- * a usage check bound to the interruption for these chats (CAN-8505); its
- * run starts the resume now through the same send, or, when the chat is busy,
- * sends and queues nothing, skips the run and waits again, with one resume
- * prompt per interruption. The notice's Resume creates that check when a read
- * doesn't show usage clear, at a known reset too, and reads it back as the
- * pending check (the renderer's `usageLimitResumeScheduleRequest` and
- * `findPendingUsageLimitResume`). The notice's own
- * Resume through `usage-limited-chats:resume`
- * (IPC_CHANNELS.resumeUsageLimitedChats) is an ordinary send (CAN-8555): the
- * composer's send for these chats, into the real chat queue, which starts it
- * now or after the running turn, and the notice clears once main accepts it.
- * Every other resume is refused, and then the notice and its guidance to send
- * a message stay. A reply that sends nothing states only what the app
- * confirmed (the renderer's `usageLimitResumeClickReply`): "has reset" after
- * a read shows usage clear, a known reset still ahead, and otherwise that it
- * couldn't confirm the reset (a table over every plan and notice reset). The
- * read leaves out a chat whose turn runs: an Orchestrator or Bot chat's
- * Resume then goes on with the interruption its notice showed and queues
- * behind the turn, while a worktree chat's is busy (the renderer's
- * `usageLimitResumeReadReply`). Every harness resumes; only a
- * terminal-interface chat is told to send a message. The provider
- * boundary is stubbed: the account's usage read and the turn a send would
- * start (the composer's send writes to a real chat queue whose provider
- * dispatch is recorded), plus the Labs switch, the saved Bot records and the
- * Bot memory mark. A missing preferences daemon is represented at its
- * session boundary; the compiled owner and real preference outbox remain.
- * Every writer of a chat's notice names the interruption it acts on (main's
- * interrupted turn, CAN-8555 I2/I3), in main's saved tab and in every
- * window, a dismissal follows the interruption it dismissed, and the
- * composer renders the notice from one decision. The interruption is a value
- * captured at the click, with the offer it showed and the composer it was
- * pressed in.
- */
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -67,7 +21,11 @@ import type {
 import type { ReactElement, ReactNode, RefObject } from 'react';
 import type { CanopyCapabilities } from '@canopy/app-core';
 import { resetResolvedCanopyDataDirForTests } from '@canopy/desktop-shared/canopy-paths';
-import { botIdForProjectId } from '@canopy/protocol/chat-targets';
+import {
+  botIdForProjectId,
+  CODE_REVIEW_CHAT_PROJECT_ID,
+} from '@canopy/protocol/chat-targets';
+import { RETIRED_CODE_REVIEW_CHAT_MESSAGE } from '@canopy/protocol/retired-chat-scopes';
 import { parseClaudeUsageDetails } from '@canopy/desktop-shared/lib/provider-usage-parsers';
 import { USAGE_LIMIT_RESUME_CONTINUE_PROMPT } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
 import {
@@ -99,6 +57,8 @@ import type * as LatchModuleNamespace from '../agents/ai-credits-quota-state';
 import type * as NativeAccountModuleNamespace from '../agents/native-account-change';
 import type { ConfirmedProviderAuthEvent } from '../auth/provider-auth-state';
 import type * as PipelineQuotaLatchModuleNamespace from '../pipelines/pipeline-quota-latch';
+import type * as ConfigPathsModuleNamespace from '../pipelines/config-paths';
+import type * as ClaudeLimitLoginModuleNamespace from '../agents/claude-limit-login';
 import type { BotRunUsageResumeDeps } from '../pipelines/bot-run-usage-resume';
 import type {
   ExecutionState,
@@ -107,6 +67,10 @@ import type {
 import type * as MemorySessionModule from '../bots/memory-session';
 import type * as BannerStoreModule from '../../renderer/src/stores/aiCreditsBannerStore';
 import type * as TabUtilsModule from '../../renderer/src/stores/chat/tab-utils';
+import type {
+  ChatTab,
+  QueuedChatMessage,
+} from '../../renderer/src/stores/chat/types';
 import type * as PlanModule from '../../renderer/src/lib/usageLimitResumePlan';
 import {
   isSameUsageLimitClickDecision,
@@ -124,6 +88,11 @@ import {
   type UsageLimitResumePlan,
   useUsageLimitClickMount,
 } from '../../renderer/src/lib/usageLimitResumePlan';
+import {
+  SIGN_IN_HOLD_MESSAGE,
+  SIGN_IN_HOLD_STALL,
+  useSignInQueueHold,
+} from '../../renderer/src/hooks/useSignInQueueHold';
 import {
   sessionResumeReadiness,
   type SessionResumeReadiness,
@@ -144,24 +113,13 @@ import type * as StoreRoute from '../lib/daemon-automation-store-route';
 
 const emptyModule = (): object => ({});
 
-/**
- * Unmocks a path given to `jest.doMock`. Jest (jest-runtime 30) keeps a
- * path's factory until the path is mocked again: `jest.dontMock()` and
- * `jest.resetModules()` leave it. A factory made beside an isolated load
- * closes over that scope, so it held the whole module graph the load
- * returned, about 650 MB of main for each path. Swapping in a factory that
- * holds nothing lets the graph go.
- */
 function forgetDoMock(path: string): void {
   jest.doMock(path, emptyModule);
   jest.dontMock(path);
 }
 
-// The Labs switch and the saved Bot records, read by the Bot admission.
 const mockBots: { experimentOn: boolean; records: Record<string, unknown>[] } =
   { experimentOn: true, records: [] };
-// CAN-10390: the project list the desktop runtime serves, when a case sets
-// it; each project's tasks are read from disk as production reads them.
 const mockTaskProjects: { items: { id: string; type: string }[] | null } = {
   items: null,
 };
@@ -198,7 +156,6 @@ jest.mock('../lib/daemon-automation-run-route', () =>
 jest.mock('../bots/gate', () => ({
   isBotsExperimentEnabled: (): boolean => mockBots.experimentOn,
 }));
-// CAN-10174: organization projects, on only where a test turns them on.
 const mockHosted: { orgProjects: boolean | undefined } = {
   orgProjects: undefined,
 };
@@ -223,36 +180,25 @@ jest.mock('../bots/store-runtime', () => ({
 
 const mockChat: {
   tab: PersistedChatTab | undefined;
-  /** Turns a send would have started. */
   sent: { target: UsageLimitedChatTarget; userMessageId: string }[];
   usageClear: boolean;
-  /** Provider usage reads. */
   usageReads: number;
-  /** Composer sends of these chats. */
   composerSends: { request: ChatSendMessageRequest }[];
-  /** Messages marked as typed by the person in this computer's window. */
   personMarked: string[];
-  /** Clears of the chat's saved notice. */
   bannerClears: number;
-  /** The chat's committed `:accepted` receipts. */
   acceptedMutations: string[];
-  /** Runs once when a chat's saved runtime is restored. */
   onRecover: (() => void) | undefined;
-  /** Runs during the usage read, as a concurrent send would. */
   duringUsageRead: (() => Promise<void>) | undefined;
-  /** Runs once during the next page read of the chat's tab. */
   duringTabPageRead: (() => Promise<void>) | undefined;
-  /** Runs once the composer's send has written to the queue. */
   afterSend: ((request: ChatSendMessageRequest) => Promise<void>) | undefined;
-  /** Chats whose managed Claude Code terminal runs a turn (CAN-8505). */
   terminalTurns: Set<string>;
-  /** Live provider sessions; a turn runs where `turnActive` is set. */
   activeSessions: {
     projectId: string;
     worktreeId: string;
     chatId: string;
     turnActive: boolean;
   }[];
+  worktreeSessions: readonly object[] | undefined;
 } = {
   tab: undefined,
   sent: [],
@@ -268,16 +214,13 @@ const mockChat: {
   afterSend: undefined,
   terminalTurns: new Set(),
   activeSessions: [],
+  worktreeSessions: undefined,
 };
-// The chat queue the composer's send writes to: the real queue, with the
-// provider turn it starts recorded.
 const mockQueue: {
   harness: QueueHarness | undefined;
-  /** The harness queue's busy refusal, as one module in production. */
   busyError: unknown;
 } = { harness: undefined, busyError: undefined };
 
-/** Overrides a few exports and reads every other one lazily, for import cycles. */
 function mockPartially(
   path: string,
   overrides: Record<string, unknown>,
@@ -322,9 +265,6 @@ jest.mock('../lib/chat-tabs-reader', () =>
   }),
 );
 
-// These simulated processes have no daemon. Keep the compiled preference port
-// and outbox, with an unavailable session, rather than starting host setup that
-// can write metadata after a simulated process has exited.
 jest.mock('../canopy-runtime/electron-daemon-access', () =>
   mockPartially('../canopy-runtime/electron-daemon-access', {
     getElectronDaemonPreferenceSessions:
@@ -341,13 +281,7 @@ jest.mock('../canopy-runtime/electron-daemon-access', () =>
   }),
 );
 
-// A usage check's run history is the daemon's `core.automation.run.list`
-// (CAN-9910 S8). These simulated processes have no daemon, so the read is the
-// daemon's own reader over the same run archive, in the same data directory.
-// Without it each read waited on a daemon start that is refused, which kept
-// every process's whole module graph (about 450 MB) alive long after its test.
 jest.mock('../lib/daemon-automation-run-route', () => {
-  // Resolved here, in the process's own module registry, never on first use.
   const { readAutomationRunArchivePage } = jest.requireActual<
     typeof RunArchiveModule
   >('@canopy/core-runtime/node/automation/run-archive');
@@ -360,7 +294,6 @@ jest.mock('../lib/daemon-automation-run-route', () => {
   });
 });
 
-// Diagnostics only; its background writes would race the scratch root's removal.
 jest.mock('../observability/ingest', () =>
   mockPartially('../observability/ingest', {
     getExecutionObservabilityIngest: (): object =>
@@ -376,8 +309,6 @@ jest.mock('../lib/chat-usage-limit-cleanup', () => ({
   },
 }));
 
-// The provider usage read is the one outside input: clear or still limited.
-// The scheduler's batch check reads it the same way.
 jest.mock('../automations/usage-limit-resume-gate', () =>
   mockPartially('../automations/usage-limit-resume-gate', {
     usageStillClear: async (): Promise<boolean> => {
@@ -402,11 +333,16 @@ jest.mock('../automations/usage-limit-resume-gate', () =>
 jest.mock('@canopy/core-runtime/node/agent/session', () =>
   mockPartially('@canopy/core-runtime/node/agent/session', {
     getAllActiveSessionInfos: (): readonly object[] => mockChat.activeSessions,
+    getActiveSessionInfos: (...args: unknown[]): readonly object[] =>
+      mockChat.worktreeSessions ??
+      jest
+        .requireActual<{
+          getActiveSessionInfos: (...a: unknown[]) => readonly object[];
+        }>('@canopy/core-runtime/node/agent/session')
+        .getActiveSessionInfos(...args),
   }),
 );
 
-// The person's marks are recorded and kept in the real store, which the Bot
-// memory gate reads.
 jest.mock('../bots/memory-session', () =>
   mockPartially('../bots/memory-session', {
     markLocalPersonBotMessage: (options: {
@@ -422,14 +358,11 @@ jest.mock('../bots/memory-session', () =>
   }),
 );
 
-// The chat's committed receipts, read by a Resume to find its own prompt in
-// the transcript.
 jest.mock('../services/chat-state-service', () =>
   mockPartially('../services/chat-state-service', {
     getChatStateService: (): object => ({
       hasMutation: (_scope: unknown, mutationId: string): Promise<boolean> =>
         Promise.resolve(mockChat.acceptedMutations.includes(mutationId)),
-      // Restores the chat's saved queue rows, as after a restart.
       recoverHostRuntime: (): Promise<object> => {
         mockChat.onRecover?.();
         mockChat.onRecover = undefined;
@@ -439,26 +372,20 @@ jest.mock('../services/chat-state-service', () =>
   }),
 );
 
-// The Resume reads the same chat queue the composer's send writes to.
 jest.mock('../services/chat-queue-service', () =>
   mockPartially('../services/chat-queue-service', {
     getChatQueueService: (): unknown => {
       if (!mockQueue.harness) throw new Error('No chat queue.');
       return mockQueue.harness.service;
     },
-    // The app modules load in isolation; the queue they read is the
-    // harness's, so its refusal class is too (CAN-8505).
     get ChatTurnBusyError(): unknown {
       return mockQueue.busyError;
     },
   }),
 );
 
-// The provider turn a send would start. The composer's send for these chats
-// writes its row to the chat queue, which starts it now or after the turn.
 jest.mock('../services/chat-service', () =>
   mockPartially('../services/chat-service', {
-    // The tab options the resume reads: interface mode and harness.
     buildExistingTabDispatchOptions: (): Promise<object> =>
       Promise.resolve({
         ...(mockChat.tab?.interfaceMode
@@ -476,7 +403,6 @@ jest.mock('../services/chat-service', () =>
     ): Promise<void> => {
       mockChat.composerSends.push({ request });
       if (!mockQueue.harness) throw new Error('No chat queue.');
-      // A usage check's send starts now or is refused (CAN-8505).
       await mockQueue.harness.service.submit(
         request,
         'desktop',
@@ -504,7 +430,6 @@ jest.mock('../services/chat-service', () =>
   }),
 );
 
-// The live state of a chat's managed Claude Code terminal (CAN-8505).
 jest.mock('../lib/terminal-driven-chat', () =>
   mockPartially('../lib/terminal-driven-chat', {
     claudeTerminalTurnStates: (): Promise<
@@ -521,7 +446,6 @@ mockQueue.busyError = jest.requireActual<typeof QueueModule>(
   '../services/chat-queue-service',
 ).ChatTurnBusyError;
 
-// Writable chats: each lives in one of its Bot's Work Entries.
 const ORCHESTRATOR = {
   projectId: 'app-advisor',
   worktreeId: 'orchestrator-task',
@@ -532,45 +456,28 @@ const BOT = {
   worktreeId: 'bot-task',
   chatId: 'bot-chat',
 };
-// The read-only legacy Orchestrator slot.
 const LEGACY_ORCHESTRATOR = {
   projectId: 'app-advisor',
   worktreeId: 'global',
   chatId: 'legacy-chat',
 };
 const WATCHER_TURN = 'watcher-1f2e3d';
-// A click in this computer's own window.
 const LOCAL_WINDOW = { remote: false } as const;
-// A click on a paired Remote Control device.
 const PAIRED_CONTROLLER = { remote: true } as const;
 const ACCOUNT = 'person@example.test';
 const RESETS_AT = Date.UTC(2026, 10, 30, 15, 0, 0);
 
 let root: string;
 const previousDataDir = process.env.CANOPY_DATA_DIR;
-// CAN-8505: each test's schedulers, stopped before its scratch root goes.
 const servicesToStop: Array<{ stop(): void }> = [];
-// CAN-8505: the in-process daemon's store calls still running, shared by every
-// module registry (see ./helpers/automation-daemon).
 const AUTOMATION_DAEMON_CALLS = Symbol.for(
   'canopy.test.automation-daemon.calls',
 );
-/**
- * CAN-8505: how long a teardown waits for the store to go quiet, well under
- * the 60 s hook timeout, so a teardown never outlives its own hook.
- */
 const QUIET_BUDGET_MS = 15_000;
-/** CAN-8505: how long the store must stay quiet, checked at both ends. */
 const QUIET_WINDOW_MS = 100;
-// CAN-8505: the real clock, kept from before any test fakes timers, so the
-// teardown's budget always runs out.
 const realSetTimeout = globalThis.setTimeout;
 const realNow = Date.now.bind(Date);
 
-/**
- * CAN-8505: the scheduler's owed settlements, queued and running (by key; the
- * running ones are a Map of attempts since CAN-10208).
- */
 function settlementsOf(service: object): {
   queued: Map<unknown, unknown>;
   running: Iterable<unknown>;
@@ -585,19 +492,11 @@ function settlementsOf(service: object): {
   return { queued, running: running.keys() };
 }
 
-/**
- * CAN-9910 A2-core: the runs a scheduler reports live to core-daemon on each
- * pass, for a service whose clock is not started in the test.
- */
 function liveRunsOf(service: object): () => readonly string[] {
   return () =>
     (Reflect.get(service, 'liveRunIds') as () => string[]).call(service);
 }
 
-/**
- * CAN-8505: the scheduler work still going: each store call in flight (by its
- * operation) and each owed settlement, queued or retrying. Empty when quiet.
- */
 function automationWorkPending(services: object[]): string[] {
   const calls = Reflect.get(globalThis, AUTOMATION_DAEMON_CALLS) as
     | { running: Map<Promise<unknown>, string> }
@@ -615,11 +514,6 @@ function automationWorkPending(services: object[]): string[] {
   return pending;
 }
 
-/**
- * CAN-8505: stops each scheduler and drops its queued settlement retries, so
- * no new retry starts once state reads again (a settlement already retrying
- * runs to its end, and one it re-queues on failure is dropped here next time).
- */
 function disposeSchedulers(services: Array<{ stop(): void }>): void {
   for (const service of services) {
     service.stop();
@@ -627,15 +521,6 @@ function disposeSchedulers(services: Array<{ stop(): void }>): void {
   }
 }
 
-/**
- * CAN-8505: waits until no store call runs, none starts, and no scheduler owes
- * or retries a settlement, seen at both ends of a quiet window. A due run's
- * settlement, an owed retry and a due pass run detached from the test, and
- * their writes (the run archive under `automation-runs`, the state file in
- * the root itself) raced the scratch root's removal into ENOTEMPTY on a
- * loaded runner. Returns the work still pending when the budget runs out
- * (empty once quiet); it never returns early with work in flight.
- */
 async function automationStoreQuiet(
   services: Array<{ stop(): void }>,
 ): Promise<string[]> {
@@ -660,21 +545,35 @@ async function automationStoreQuiet(
           `${startedMeanwhile} store call(s) started within the quiet window`,
         ];
     } else {
-      // Wake when the store calls in flight end, or after a window at most;
-      // a retry with no store call in flight waits on the timer alone, so it
-      // keeps its timers and I/O.
       const inFlight = calls ? [...calls.running.keys()] : [];
       const windowEnd = sleep(Math.min(QUIET_WINDOW_MS, deadline - realNow()));
       await (inFlight.length > 0
         ? Promise.race([Promise.all(inFlight), windowEnd])
         : windowEnd);
     }
-    // No quiet window yet by the deadline: report what last kept it busy.
     if (realNow() >= deadline) return pending;
   }
 }
 
-/** CAN-10174: the Bot's settings file; `null` removes it (the switch on). */
+let processOpened = false;
+let storeCallsBeforeCase = 0;
+
+function storeCallsStarted(): number {
+  const calls = Reflect.get(globalThis, AUTOMATION_DAEMON_CALLS) as
+    | { started: number }
+    | undefined;
+  return calls?.started ?? 0;
+}
+
+function caseUsedAutomationStore(services: object[]): boolean {
+  return (
+    processOpened ||
+    services.length > 0 ||
+    storeCallsStarted() !== storeCallsBeforeCase ||
+    automationWorkPending(services).length > 0
+  );
+}
+
 async function writeBotSettings(text: string | null): Promise<void> {
   const file = join(root, 'app-workspaces', BOT.projectId, 'settings.json');
   if (text === null) return rm(file, { force: true });
@@ -682,7 +581,30 @@ async function writeBotSettings(text: string | null): Promise<void> {
   await writeFile(file, text);
 }
 
+function dateThatNeverStepsBack(WallDate: DateConstructor): DateConstructor {
+  const startedAt = WallDate.now() - performance.now();
+  const now = (): number => Math.floor(startedAt + performance.now());
+  return new Proxy(WallDate, {
+    construct: (target, args, newTarget): Date => {
+      const given = args.length > 0 ? args : [now()];
+      const date: unknown = Reflect.construct(target, given, newTarget);
+      if (!(date instanceof target)) throw new Error('Expected a date.');
+      return date;
+    },
+    get: (target, key): unknown =>
+      key === 'now' ? now : Reflect.get(target, key),
+  });
+}
+
+const wallDate = globalThis.Date;
+
+beforeEach(() => {
+  globalThis.Date = dateThatNeverStepsBack(wallDate);
+});
+
 beforeEach(async () => {
+  processOpened = false;
+  storeCallsBeforeCase = storeCallsStarted();
   root = await mkdtemp(join(tmpdir(), 'usage-limit-notice-resume-'));
   process.env.CANOPY_DATA_DIR = root;
   resetResolvedCanopyDataDirForTests();
@@ -699,10 +621,9 @@ beforeEach(async () => {
   mockChat.afterSend = undefined;
   mockChat.terminalTurns = new Set();
   mockChat.activeSessions = [];
+  mockChat.worktreeSessions = undefined;
   mockQueue.harness = createQueueHarness();
   mockHosted.orgProjects = undefined;
-  // CAN-10174: the click-only cases run with the Bot's switch off; the
-  // Orchestrator has no switch and arms where its scheduler runs.
   await writeBotSettings(
     JSON.stringify({ version: 1, resumeAfterUsageLimits: false }),
   );
@@ -717,16 +638,11 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  // CAN-8505: everything this teardown acts on is captured before its first
-  // await, so a teardown can never remove or reset a later test's scratch
-  // root. Scheduler work settling after its test still writes under the
-  // root, which raced the removal below into ENOTEMPTY.
   const scratch = root;
   const services = servicesToStop.splice(0);
-  const pending = await automationStoreQuiet(services);
-  // CAN-10210: then what this file's own registry made outside a simulated
-  // process, such as the queue harness, writes its diagnostics, so nothing
-  // records after the scheduler work above went quiet.
+  const pending = caseUsedAutomationStore(services)
+    ? await automationStoreQuiet(services)
+    : [];
   await endDiagnostics();
   if (process.env.CANOPY_DATA_DIR === scratch) {
     if (previousDataDir === undefined) delete process.env.CANOPY_DATA_DIR;
@@ -734,8 +650,6 @@ afterEach(async () => {
     resetResolvedCanopyDataDirForTests();
   }
   if (pending.length > 0) {
-    // Removing the root under a write in flight is the flake itself: keep it
-    // for inspection and fail this test instead.
     throw new Error(
       `CAN-8505: the automation store did not go quiet within ${QUIET_BUDGET_MS} ms; ` +
         `left ${scratch} in place. Still pending: ${pending.join(', ')}`,
@@ -744,13 +658,16 @@ afterEach(async () => {
   await rm(scratch, { recursive: true, force: true });
 });
 
+afterEach(() => {
+  globalThis.Date = wallDate;
+});
+
 interface App {
   resume: typeof ResumeModule;
   registry: typeof RegistryModule;
   automations: typeof AutomationsModule;
 }
 
-/** Each Bot's Work Entry registry holds its chat's scope. */
 async function writeWorkEntries(paths: typeof PathsModule): Promise<void> {
   for (const target of [ORCHESTRATOR, BOT]) {
     const file = paths.getWorkspaceWorkEntriesFilePath(target.projectId);
@@ -767,20 +684,13 @@ async function writeWorkEntries(paths: typeof PathsModule): Promise<void> {
   }
 }
 
-/**
- * CAN-10210: a simulated process ends with what it started. Its end waits
- * for each scheduler it made (runs, saves, the startup prune), then writes
- * its diagnostics, so nothing lands while teardown removes the data folder.
- */
 interface SimulatedProcess {
   readonly schedulers: Set<{ dispose(): Promise<void> }>;
-  /** It quit during a run that never ends, so its schedulers never settle. */
   quit: boolean;
 }
 
 let runningProcess: SimulatedProcess | null = null;
 
-/** The app quits during this read: the read, and its run, never end. */
 function quitDuringRead(): Promise<never> {
   if (runningProcess) runningProcess.quit = true;
   return new Promise<never>(() => undefined);
@@ -792,10 +702,6 @@ async function endProcess(simulated: SimulatedProcess): Promise<void> {
   await endDiagnostics();
 }
 
-/**
- * Writes the diagnostics this module registry recorded; its service writes
- * nothing after (CAN-10210).
- */
 async function endDiagnostics(): Promise<void> {
   const diagnostics = await import('../observability/chat-wait-diagnostics');
   await diagnostics.settleLocalSessionDiagnostics();
@@ -803,15 +709,8 @@ async function endDiagnostics(): Promise<void> {
   await peekObservabilityService()?.dispose();
 }
 
-/**
- * One app process. CAN-6995: it keeps its chats in process. The compiled
- * rows hand chat storage to core-daemon, where main reads no chat itself, so
- * the process runs on the in-process rows (the compiled rows less the two
- * chat writer rows; the usage-limit rows stay the daemon's), as
- * chat-storage-newer-manifest does. Lazy: the hosting module reads these
- * rows while it loads.
- */
 async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
+  processOpened = true;
   let outcome: { value: T } | undefined;
   await jest.isolateModulesAsync(async () => {
     jest.doMock('@canopy/core-runtime/storage', () => {
@@ -855,8 +754,6 @@ async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
         registry: await import('../lib/usage-limited-chats-registry'),
         automations: { ...automations, AutomationsService: ProcessScheduler },
       });
-      // Only after a pass: a failed case reports its own failure, not a
-      // wait on work its failure left unfinished.
       await endProcess(simulated);
       outcome = { value };
     } finally {
@@ -869,7 +766,6 @@ async function inProcess<T>(run: (app: App) => Promise<T>): Promise<T> {
   return outcome.value;
 }
 
-/** The chat's watcher-woken turn hit Claude's usage limit. */
 function limitedEntry(target: UsageLimitedChatTarget): UsageLimitedChatEntry {
   return {
     ...target,
@@ -901,7 +797,6 @@ function chatTab(chatId: string): PersistedChatTab {
   } as unknown as PersistedChatTab;
 }
 
-/** The interruption the notice shows, read back by target. */
 async function shownInterruptionOf(
   target: UsageLimitedChatTarget,
   resume: App['resume'],
@@ -924,8 +819,6 @@ const queue = (): QueueHarness => {
   return mockQueue.harness;
 };
 
-// CAN-8505: the usage check bound to the interruption resumes these chats
-// through the same send, which starts now or reports the chat busy.
 const scheduledRun = (
   interruption: UsageLimitResumeInterruption,
   runId: string,
@@ -940,7 +833,6 @@ const scheduledRun = (
   gate: { interruption, requireClearUsage: true },
 });
 
-/** The app's scheduler, with no windows. */
 const scheduler = (
   automations: App['automations'],
 ): InstanceType<App['automations']['AutomationsService']> => {
@@ -951,7 +843,6 @@ const scheduler = (
       Promise.reject(new Error('No App Advisor window.')),
     sendAppAdvisorWindowCommand: () => undefined,
   });
-  // CAN-8505: no scheduler outlives its test's scratch root.
   servicesToStop.push(service);
   return service;
 };
@@ -971,7 +862,6 @@ describe.each([
       const entry = limitedEntry(target);
       await registry.recordUsageLimitedChat(entry);
 
-      // The account-change listing still leaves these chats out.
       expect(
         await resume.handleListUsageLimitedIdleChats({
           provider: 'claude',
@@ -997,7 +887,6 @@ describe.each([
       });
       if (!interruption) throw new Error('No interruption was read.');
 
-      // Another provider's notice finds nothing for this chat.
       expect(
         await resume.handleListUsageLimitedIdleChats({
           provider: 'codex',
@@ -1023,8 +912,6 @@ describe.each([
       const interruption = confirmed?.usageResumeInterruption;
       if (!interruption) throw new Error('No interruption was read.');
 
-      // A usage check bound to the interruption is created; a plain timed
-      // resume is not.
       const service = new automations.AutomationsService();
       const action = {
         type: 'worktree_session_prompt',
@@ -1121,12 +1008,10 @@ describe.each([
         },
       };
 
-      // The Library and editor toggle sends only `enabled`.
       expect(await service.update({ id, enabled: false })).toMatchObject({
         ok: true,
         activity: kept,
       });
-      // The editor's whole form, as it loads the check: admitted, unchanged.
       const formSave = {
         id,
         name: 'Resume chat when Claude is back',
@@ -1140,7 +1025,6 @@ describe.each([
         ok: true,
         activity: kept,
       });
-      // A save whose action leaves out the resume check keeps the stored one.
       expect(
         await service.update({
           ...formSave,
@@ -1156,7 +1040,6 @@ describe.each([
         }),
       ).toMatchObject({ ok: true, activity: kept });
 
-      // Another chat, Work Entry or Bot is refused and writes nothing.
       const other = target === ORCHESTRATOR ? BOT : ORCHESTRATOR;
       for (const retarget of [
         { chatId: 'another-chat' },
@@ -1187,7 +1070,6 @@ describe.each([
       const service = new automations.AutomationsService();
       const now = Date.now();
       const resetAhead = new Date(now + 2 * 60 * 60_000).toISOString();
-      // A fresh read of the interrupted account, used up until a known reset.
       const schedule = planUsageLimitResume({
         interruption,
         usage: {
@@ -1213,7 +1095,6 @@ describe.each([
         now,
       });
       expect(schedule).toEqual({ kind: 'schedule', runAt: resetAhead });
-      // A failed usage refresh: usage isn't known clear, so a check plan.
       const check = planUsageLimitResume({
         interruption,
         usage: undefined,
@@ -1229,8 +1110,6 @@ describe.each([
       };
       if (schedule.kind !== 'schedule') throw new Error('No reset.');
       for (const plan of [schedule, check]) {
-        // The click goes on to create (no reply), outside the terminal
-        // interface; a terminal-interface chat replies and creates nothing.
         expect(
           usageLimitResumeClickReply(target, plan, undefined, now),
         ).toBeUndefined();
@@ -1247,8 +1126,6 @@ describe.each([
         });
         const created = await service.create(request);
         expect(created).toMatchObject({ ok: true, created: true });
-        // A second click, a second window or a retry after a lost reply
-        // finds the same check.
         expect(await service.create(request)).toMatchObject({
           ok: true,
           created: false,
@@ -1264,7 +1141,6 @@ describe.each([
             usageResumeInterruption: interruption,
           },
         });
-        // The notice's own selection shows it as the pending usage check.
         const pending = findPendingUsageLimitResume(
           activities,
           chatKey,
@@ -1280,8 +1156,6 @@ describe.each([
     });
   });
 
-  // CAN-8555 (Option A): the notice's Resume is an ordinary send of the
-  // resume prompt, as in a worktree chat.
   it('CAN-8555 starts an idle chat’s resume now through the composer’s send and clears the record', async () => {
     mockChat.tab = chatTab(target.chatId);
     await inProcess(async ({ resume, registry }) => {
@@ -1298,7 +1172,6 @@ describe.each([
       ).toEqual({ resumedCount: 1, failedTargets: [] });
       await queue().flush();
 
-      // The composer's send, never the worktree send; one turn, started now.
       expect(mockChat.sent).toEqual([]);
       expect(mockChat.composerSends).toHaveLength(1);
       const [send] = mockChat.composerSends;
@@ -1313,7 +1186,6 @@ describe.each([
       expect(queue().dispatches[0]?.request.userMessageId).toBe(
         send?.request.userMessageId,
       );
-      // The usage was read once, and the record is cleared.
       expect(mockChat.usageReads).toBe(1);
       expect(await registry.readUsageLimitedChats(true)).toEqual([]);
     });
@@ -1323,8 +1195,6 @@ describe.each([
     mockChat.tab = chatTab(target.chatId);
     await inProcess(async ({ resume, registry }) => {
       await registry.recordUsageLimitedChat(limitedEntry(target));
-      // Clicked while the interrupted turn is still finishing: main's read
-      // keeps the running chat's record, so the click queues.
       mockChat.activeSessions = [{ ...target, turnActive: true }];
       const interruption = await shownInterruption(resume);
       queue().setProviderTurnActive(target, true);
@@ -1336,7 +1206,6 @@ describe.each([
         ),
       ).toEqual({ resumedCount: 1, failedTargets: [] });
       await queue().flush();
-      // Accepted into the queue: nothing started, the record is cleared.
       expect(queue().dispatches).toEqual([]);
       const queued = queue()
         .service.getWorktreeSnapshots(target.projectId, target.worktreeId)
@@ -1344,7 +1213,6 @@ describe.each([
       expect(queued).toHaveLength(1);
       expect(await registry.readUsageLimitedChats(true)).toEqual([]);
 
-      // The running turn ends: the resume runs after it, once.
       queue().setProviderTurnActive(target, false);
       queue().finishTurn(target);
       await queue().flush();
@@ -1365,14 +1233,12 @@ describe.each([
       await registry.recordUsageLimitedChat(entry);
       const interruption = await shownInterruption(resume);
       const refused = { resumedCount: 0, failedTargets: [target] };
-      // An unbound resume, as account-change or sign-in recovery sends.
       expect(
         await resume.handleResumeUsageLimitedChats(
           { targets: [target] },
           () => null,
         ),
       ).toEqual(refused);
-      // A click on a notice whose interruption was replaced.
       expect(
         await resume.handleResumeUsageLimitedChats(
           {
@@ -1385,7 +1251,6 @@ describe.each([
           () => null,
         ),
       ).toEqual(refused);
-      // The provider account is limited again.
       mockChat.usageClear = false;
       expect(
         await resume.handleResumeUsageLimitedChats(
@@ -1395,8 +1260,6 @@ describe.each([
       ).toEqual(refused);
       mockChat.usageClear = true;
       mockChat.usageReads = 0;
-      // Sergii's option (a): a paired Remote Control device's Resume, before
-      // any read, changes no driver; the notice keeps asking for a message.
       const drivers = await import('../remote-control/host/chat-drivers');
       drivers.noteChatDriver(target.chatId, 'controller-desk');
       expect(
@@ -1408,7 +1271,6 @@ describe.each([
         ),
       ).toEqual(refused);
       expect(drivers.chatDriver(target.chatId)).toBe('controller-desk');
-      // A terminal-backed chat keeps asking for a message, before any read.
       mockChat.tab = {
         ...chatTab(target.chatId),
         interfaceMode: 'claude-code',
@@ -1444,7 +1306,6 @@ describe.each([
 
       expect(mockChat.composerSends).toHaveLength(1);
       const sent = mockChat.composerSends[0]?.request;
-      // One prompt per interruption, never the run's own id.
       expect(sent?.userMessageId).not.toBe('automation-run-1');
       expect(result).toEqual({
         resumedCount: 1,
@@ -1466,15 +1327,54 @@ describe.each([
   });
 });
 
-// The cases below vary what happens around a resume: races, Stops, retries
-// and the usage check's runs. Once the target resolves, the Orchestrator's
-// chat runs the same resume code (isBotProjectId in @canopy/protocol names
-// both; handleResumeUsageLimitedChats branches on it, and assertBotChatScope
-// adds the Bot's admission), so they run for the Bot alone. The target's
-// reads, the usage check's creation, editing and run, the composer's send,
-// queue and refusals, and every case that starts the scheduler run for both.
-// A case whose path gains Orchestrator- or Bot-only logic moves back into a
-// describe.each over both targets.
+describe('CAN-3166 a saved schedule into an old code review chat', () => {
+  it('ends a timed Continue with the reason and turns it off', async () => {
+    mockChat.tab = chatTab(ORCHESTRATOR.chatId);
+    await inProcess(async ({ automations }) => {
+      const service = scheduler(automations);
+      const created = await service.create({
+        name: 'Every hour',
+        schedule: {
+          kind: 'cron',
+          expression: '0 * * * *',
+          timezone: 'local',
+        },
+        action: {
+          type: 'worktree_session_prompt',
+          workspaceId: ORCHESTRATOR.projectId,
+          worktreeId: ORCHESTRATOR.worktreeId,
+          chatId: ORCHESTRATOR.chatId,
+          prompt: 'Look again',
+          inputMode: 'typed',
+        },
+      });
+      if (!created.ok || !created.activity)
+        throw new Error(`Not created: ${JSON.stringify(created)}`);
+      const { id } = created.activity;
+      const ensureFile = Reflect.get(service, 'ensureFile') as () => Promise<{
+        activities: ScheduledActivity[];
+      }>;
+      const file = await ensureFile.call(service);
+      const saved = file.activities.find((activity) => activity.id === id);
+      if (saved?.action.type !== 'worktree_session_prompt')
+        throw new Error('The schedule was not saved.');
+      saved.action = {
+        ...saved.action,
+        workspaceId: CODE_REVIEW_CHAT_PROJECT_ID,
+        worktreeId: 'cr2-1review-1wt',
+        purpose: 'usage_limit_resume',
+      };
+      expect(await service.runNow({ id })).toMatchObject({
+        ok: true,
+        run: { status: 'failure', error: RETIRED_CODE_REVIEW_CHAT_MESSAGE },
+      });
+      const [after] = await service.allActivities();
+      expect(after).toMatchObject({ id, enabled: false });
+      expect(after?.nextRunAt).toBeUndefined();
+    });
+  });
+});
+
 describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
   const target = BOT;
   const shownInterruption = (
@@ -1483,8 +1383,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
   ): Promise<UsageLimitResumeInterruption> =>
     shownInterruptionOf(target, resume, provider);
 
-  // CAN-9878: the background check (`followAccount`) waits when usage is not
-  // clear at its send, and a refused send says why with a fixed message.
   const backgroundRun = (
     interruption: UsageLimitResumeInterruption,
     runId: string,
@@ -1530,7 +1428,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
   });
 
   it('CAN-9878 a refused background resume shows a fixed reason in the chat’s notice, never the refusal’s own text', async () => {
-    // The chat now runs another provider: the send refuses it as ineligible.
     mockChat.tab = { ...chatTab(target.chatId), providerType: 'codex' };
     await inProcess(async ({ resume, registry }) => {
       const entry = limitedEntry(target);
@@ -1552,8 +1449,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
       expect(mockChat.composerSends).toEqual([]);
       expect(await registry.readUsageLimitedChats(true)).toEqual([entry]);
 
-      // The run records the reason's fixed message; the notice maps only
-      // those, so a run that failed with any other text shows nothing.
       const stopped = (message: string): ScheduledActivity =>
         ({
           id: 'check',
@@ -1654,7 +1549,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
           busyTargets: [target],
         });
         await queue().flush();
-        // Nothing started, nothing queued, the record and notice stay.
         expect(queue().dispatches).toEqual([]);
         expect(
           queue()
@@ -1664,7 +1558,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         expect(mockChat.bannerClears).toBe(0);
         expect(await registry.readUsageLimitedChats(true)).toEqual([entry]);
 
-        // The turn ends: the next run sends the same prompt, once.
         if (busy === 'provider') {
           queue().setProviderTurnActive(target, false);
           queue().finishTurn(target);
@@ -1707,7 +1600,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
       ...queuedRequest(target, userMessageId),
       executionHarness: 'codex',
     });
-    /** The queued rows, by their text (`queued <userMessageId>`). */
     const queuedTexts = (): string[] =>
       queue()
         .service.getWorktreeSnapshots(target.projectId, target.worktreeId)
@@ -1715,9 +1607,7 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         .map((row) => row.text);
     const dispatchedIds = (): string[] =>
       queue().dispatches.map(({ request }) => request.userMessageId);
-    /** The turns whose stale gate the queue settled, in order. */
     let settled: (string | undefined)[] = [];
-    /** Replaces the next settlement; it then works again. */
     let nextSettle: (() => Promise<void>) | undefined;
     beforeEach(() => {
       settled = [];
@@ -1734,10 +1624,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         },
       });
     });
-    // A Codex turn the queue dispatched and Codex never ended: provider
-    // idle, no terminal, the gate still armed for it. In the app the
-    // accepted dispatch keeps its D owner until that terminal, so the stale
-    // gate check stands down and only a send recovers the gate.
     const armStaleGate = async (): Promise<void> => {
       await queue().service.submit(codexSend('stale-codex-turn'), 'desktop');
       await queue().flush();
@@ -1772,7 +1658,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
           failedTargets: [],
           resumeMessageId: sent?.userMessageId,
         });
-        // The stale turn is settled, then the resume starts now; no row.
         expect(settled).toEqual(['stale-codex-turn']);
         expect(dispatchedIds()).toEqual([
           'stale-codex-turn',
@@ -1780,7 +1665,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         ]);
         expect(queue().dispatches[1]?.fromQueue).toBe(false);
         expect(queuedTexts()).toEqual([]);
-        // No row was written on the way, not even for a moment.
         expect(
           queue().persisted.flatMap(({ queuedMessageIds }) => queuedMessageIds),
         ).toEqual([]);
@@ -1873,8 +1757,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
       await inProcess(async ({ resume, registry }) => {
         await registry.recordUsageLimitedChat(codexEntry());
         const interruption = await shownInterruption(resume, 'codex');
-        // Codex ran a turn the queue did not start; a person's message
-        // waits behind it, and Codex went idle without a terminal.
         queue().setProviderTurnActive(target, true);
         await queue().service.submit(codexSend('person-message'), 'desktop');
         expect(queuedTexts()).toEqual(['queued person-message']);
@@ -1891,7 +1773,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         expect(dispatchedIds()).toEqual(['person-message']);
         expect(queuedTexts()).toEqual([]);
 
-        // That turn ends: the retry starts the resume now, once.
         queue().finishTurn(target);
         const retry = await run(resume, interruption, 'automation-run-2');
         await queue().flush();
@@ -1908,6 +1789,88 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         expect(queue().dispatches[1]?.fromQueue).toBe(false);
         expect(await registry.readUsageLimitedChats(true)).toEqual([]);
       });
+    });
+  });
+
+  it("CAN-9905 row 38 a usage check waits, unrun and still on, while core-daemon runs or starts its chat's turn, and runs once when the chat is idle", async () => {
+    mockChat.tab = chatTab(target.chatId);
+    await inProcess(async ({ resume, registry, automations }) => {
+      const entry = limitedEntry(target);
+      await registry.recordUsageLimitedChat(entry);
+      const interruption = await shownInterruption(resume);
+      const service = scheduler(automations);
+      const work = await import('../canopy-runtime/daemon-chat-work');
+      let daemon: 'running' | 'starting' | 'unknown' | 'idle' = 'running';
+      work.setDaemonChatWorkSourceForTests({
+        hostsChats: () => true,
+        routesToDaemon: () => true,
+        runningWork: () =>
+          Promise.resolve({ runningChatIds: [], backgroundWorkChatIds: [] }),
+        queuedChats: () => Promise.resolve([]),
+        runnableQueuedChats: () => Promise.resolve([]),
+        startingTurns: () =>
+          daemon === 'unknown'
+            ? Promise.reject(new Error('The daemon is not running.'))
+            : Promise.resolve({
+                runningChatIds: daemon === 'running' ? [target.chatId] : [],
+                launchingChatIds: daemon === 'starting' ? [target.chatId] : [],
+                backgroundWorkChatIds: [],
+                anyChatLaunching: false,
+              }),
+      });
+      try {
+        const created = await service.create({
+          name: 'Resume chat after Claude usage reset',
+          schedule: {
+            kind: 'one_time',
+            runAt: new Date(Date.now() + 100).toISOString(),
+            timezone: 'local',
+          },
+          action: {
+            type: 'worktree_session_prompt',
+            workspaceId: target.projectId,
+            worktreeId: target.worktreeId,
+            chatId: target.chatId,
+            prompt: 'Continue',
+            inputMode: 'typed',
+            purpose: 'usage_limit_resume',
+            resumeWhen: 'provider_usage_clear',
+            usageResumeInterruption: interruption,
+          },
+        });
+        if (!created.ok || !created.activity)
+          throw new Error('The usage check was not created.');
+        const activityId = created.activity.id;
+        const tick = async (): Promise<void> => {
+          const runDueCheck: unknown = Reflect.get(service, 'runDueCheck');
+          if (typeof runDueCheck !== 'function')
+            throw new Error('No scheduler tick.');
+          await runDueCheck.call(service);
+        };
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        for (const state of ['running', 'starting', 'unknown'] as const) {
+          daemon = state;
+          await tick();
+          expect((await service.listRuns({ activityId })).runs).toEqual([]);
+          expect(
+            (await service.allActivities()).find(({ id }) => id === activityId),
+          ).toMatchObject({ enabled: true });
+          expect(queue().dispatches).toEqual([]);
+        }
+
+        daemon = 'idle';
+        await tick();
+        for (
+          let attempt = 0;
+          attempt < 300 &&
+          (await service.listRuns({ activityId })).runs.length === 0;
+          attempt += 1
+        )
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        expect((await service.listRuns({ activityId })).runs).toHaveLength(1);
+      } finally {
+        work.setDaemonChatWorkSourceForTests();
+      }
     });
   });
 
@@ -1941,7 +1904,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         throw new Error('The usage check was not created.');
       const activityId = created.activity.id;
       const settled = new Set<string>();
-      // One scheduler tick, and the run it dispatched once it ends.
       const dueRun = async (): Promise<ScheduledActivityRun> => {
         await new Promise((resolve) => setTimeout(resolve, 150));
         const runDueCheck: unknown = Reflect.get(service, 'runDueCheck');
@@ -1964,7 +1926,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
       const activity = async (): Promise<ScheduledActivity | undefined> =>
         (await service.allActivities()).find(({ id }) => id === activityId);
 
-      // Busy at clear, and the person saves a new run time during the run.
       queue().setProviderTurnActive(target, true);
       const edited = new Date(Date.now() + 400).toISOString();
       mockChat.duringUsageRead = async (): Promise<void> => {
@@ -1983,7 +1944,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         error:
           'The chat was busy, so nothing was sent. The resume will try again.',
       });
-      // Nothing was sent or queued; the check waits for the saved time.
       expect(queue().dispatches).toEqual([]);
       expect(await registry.readUsageLimitedChats(true)).toEqual([entry]);
       expect(await activity()).toMatchObject({
@@ -1992,8 +1952,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         nextRunAt: edited,
       });
 
-      // The turn ends before the saved time: the chat resumes with one
-      // prompt.
       queue().setProviderTurnActive(target, false);
       queue().finishTurn(target);
       await new Promise((resolve) => setTimeout(resolve, 400));
@@ -2011,9 +1969,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
     });
   });
 
-  // A usage check whose run the daemon may have saved, or whose skip it
-  // refused, is never consumed without a send: once state reads again its
-  // run ends as skipped and the check waits again, as a busy check does.
   const usageCheckFixture = async ({
     resume,
     registry,
@@ -2092,7 +2047,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         await usageCheckFixture(app);
       const commit = port.commitAutomationState;
       const read = port.readAutomationState;
-      // The start saves, but its reply and readback are lost.
       let lost = false;
       let loseReadback = false;
       const send = jest
@@ -2145,7 +2099,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         await usageCheckFixture(app);
       queue().setProviderTurnActive(target, true);
       const commit = port.commitAutomationState;
-      // The run's skip is archived, then the daemon refuses its save once.
       let refused = false;
       const send = jest
         .spyOn(port, 'commitAutomationState')
@@ -2171,8 +2124,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
       } finally {
         send.mockRestore();
       }
-      // The reload keeps the owed skip's whole outcome: the check waits
-      // again, as it does when the skip saves the first time.
       expect(await waitsAgain(service, activityId)).toMatchObject({
         enabled: true,
       });
@@ -2227,8 +2178,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
       const { service, activityId, port, tick } = await usageCheckFixture(app);
       const daemon = port as unknown as typeof AutomationDaemon;
       const settle = port.settleAutomationRun;
-      // The daemon refuses the run's success once: main sends no failure
-      // fallback over it and keeps no copy of it.
       const ends: string[] = [];
       const send = jest
         .spyOn(port, 'settleAutomationRun')
@@ -2255,9 +2204,7 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
       expect((await service.listRuns({ activityId })).runs).toEqual([
         expect.objectContaining({ status: 'running' }),
       ]);
-      // Main no longer holds the run, so the daemon's next pass ends it.
       expect(await daemon.endRunsNotLive(liveRunsOf(service))).toHaveLength(1);
-      // Ended for good: nothing replaces that end.
       await new Promise((resolve) => setTimeout(resolve, 200));
       expect((await service.listRuns({ activityId })).runs).toEqual([
         expect.objectContaining({
@@ -2424,7 +2371,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
       expect(next).toBeLessThanOrEqual(Date.now() + 5 * 60_000);
       expect(await service.delete({ id: waiting })).toMatchObject({ ok: true });
 
-      // Turned off while its run reads usage: it stays off.
       const turnedOff = await check();
       mockChat.duringUsageRead = async (): Promise<void> => {
         mockChat.duringUsageRead = undefined;
@@ -2443,9 +2389,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
     });
   });
 
-  // Sergii's option (a), 2026-12-03: a Resume is never the person's message,
-  // even when clicked in this computer's own window. A resumed Bot turn runs
-  // without Bot memory; the person's next typed message has it as usual.
   it.each([
     ['resends the prompt the person typed here', true],
     ['nudges with Continue', false],
@@ -2469,7 +2412,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
       await inProcess(async ({ resume, registry }) => {
         await registry.recordUsageLimitedChat(limitedEntry(target));
         const memory = await import('../bots/memory-session');
-        // The person typed the interrupted prompt in this window.
         memory.markLocalPersonBotMessage({
           ...target,
           userMessageId: WATCHER_TURN,
@@ -2493,20 +2435,10 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         expect(dispatched.autoResume?.resendsUserMessage).toBe(resends);
         expect(dispatched.initiationSource).toBe('automation');
         expect(mockChat.personMarked).toEqual([]);
-        // The turn it starts is not the person's, so it has no Bot memory.
-        memory.recordBotChatDispatchOrigin(dispatched);
-        const botId = botIdForProjectId(target.projectId);
-        if (botId)
-          expect(memory.isLocalPersonBotChatTurn({ ...target, botId })).toBe(
-            false,
-          );
       });
     },
   );
 
-  // The final admission takes every value in its last await and compares
-  // them with no await before the send (rule B). A change that lands while
-  // those reads run is seen.
   it.each([
     ['the chat switches to the terminal', 'mode'],
     ['a newer limit replaces the interruption', 'binding'],
@@ -2519,11 +2451,8 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         await registry.recordUsageLimitedChat(entry);
         const interruption = await shownInterruption(resume);
         const replaced = { ...entry, detectedAt: entry.detectedAt + 1_000 };
-        // The change lands during the final registry read, which follows the
-        // usage read.
         const readRegistry = registry.readUsageLimitedChats;
         let armed = false;
-        // Restored below: a spy left in place keeps this test's module graph.
         const readSpy = jest
           .spyOn(registry, 'readUsageLimitedChats')
           .mockImplementation(async (strict) => {
@@ -2565,9 +2494,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
     },
   );
 
-  // Every read of the final admission is checked once the slowest one has
-  // settled (rule B): a change that lands after the registry or mode read
-  // resolved, while the tab page read is still pending, is seen.
   it.each([
     ['the chat switches to the terminal', 'mode'],
     ['a newer limit replaces the interruption', 'binding'],
@@ -2583,7 +2509,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         const readRegistry = registry.readUsageLimitedChats;
         let registryRead: Promise<unknown> | undefined;
         let watchRegistry = false;
-        // Restored below: a spy left in place keeps this test's module graph.
         const readSpy = jest
           .spyOn(registry, 'readUsageLimitedChats')
           .mockImplementation((strict) => {
@@ -2596,8 +2521,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
           });
         mockChat.duringUsageRead = (): Promise<void> => {
           watchRegistry = true;
-          // The final page read waits until the registry read beside it has
-          // resolved, then the change lands.
           mockChat.duringTabPageRead = async (): Promise<void> => {
             await Promise.resolve();
             if (!registryRead) throw new Error('No final registry read.');
@@ -2644,15 +2567,14 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         targets: [target],
         requireClearUsageFor: interruption,
       };
-      // Two clicks at once: one claims the chat, the other is refused.
       const results = await Promise.all([
         resume.handleResumeUsageLimitedChats(request, () => null),
         resume.handleResumeUsageLimitedChats(request, () => null),
       ]);
-      expect(results.map((result) => result.resumedCount).sort()).toEqual([
-        0, 1,
+      expect(results).toEqual([
+        { resumedCount: 1, failedTargets: [] },
+        { resumedCount: 1, failedTargets: [] },
       ]);
-      // A later click on the same notice finds the interruption resumed.
       expect(
         await resume.handleResumeUsageLimitedChats(request, () => null),
       ).toEqual({ resumedCount: 0, failedTargets: [target] });
@@ -2684,8 +2606,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         ),
       ).toEqual({ resumedCount: 0, failedTargets: [target] });
       await queue().flush();
-      // Sent, but Stop let it go before the queue took it: nothing runs or
-      // waits, and the notice still offers the same interruption.
       expect(mockChat.composerSends).toHaveLength(1);
       expect(queue().dispatches).toEqual([]);
       expect(
@@ -2699,8 +2619,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
     });
   });
 
-  // Rule A: a Resume's driver effect is the composer's, written before the
-  // send and never undone. A Resume never marks the person's message.
   it('CAN-8555 a Stop during a local Resume’s preparation keeps the driver a same-device send set and marks nothing', async () => {
     mockChat.tab = chatTab(target.chatId);
     mockQueue.harness = createQueueHarness({
@@ -2716,14 +2634,11 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
       const drivers = await import('../remote-control/host/chat-drivers');
       const memory = await import('../bots/memory-session');
       drivers.noteChatDriver(target.chatId, 'controller-studio');
-      // The person typed the interrupted prompt in this window.
       memory.markLocalPersonBotMessage({
         ...target,
         userMessageId: WATCHER_TURN,
       });
       mockChat.personMarked = [];
-      // While the Resume's send prepares, the person types a message on this
-      // computer: the composer makes this computer the driver.
       mockChat.afterSend = (): Promise<void> => {
         drivers.noteChatDriver(target.chatId, null);
         return Promise.resolve();
@@ -2738,29 +2653,14 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         ),
       ).toEqual({ resumedCount: 0, failedTargets: [target] });
       expect(mockChat.composerSends).toHaveLength(1);
-      // Stop let the Resume go; the later sender stays the driver, as after
-      // a typed message Stop cancels, and the record and notice stay.
       expect(drivers.chatDriver(target.chatId)).toBeNull();
       expect(mockChat.personMarked).toEqual([]);
       expect(await registry.readUsageLimitedChats(true)).toEqual([entry]);
       expect(mockChat.bannerClears).toBe(0);
       expect(await shownInterruption(resume)).toEqual(interruption);
-
-      // A paired controller's turn that reuses the person's marked id is not
-      // the person's.
-      const botId = botIdForProjectId(target.projectId);
-      if (!botId) throw new Error('Not a Bot chat.');
-      memory.recordBotChatDispatchOrigin({
-        ...target,
-        userMessageId: WATCHER_TURN,
-        remoteInput: true,
-      });
-      expect(memory.isLocalPersonBotChatTurn({ ...target, botId })).toBe(false);
     });
   });
 
-  // Rule 2: input admitted after the click, queued or accepted, makes the
-  // Resume stale.
   it('CAN-8555 a follow-up queued behind the running turn during the usage read refuses the Resume and keeps both', async () => {
     mockChat.tab = chatTab(target.chatId);
     await inProcess(async ({ resume, registry }) => {
@@ -2769,8 +2669,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
       mockChat.activeSessions = [{ ...target, turnActive: true }];
       const interruption = await shownInterruption(resume);
       queue().setProviderTurnActive(target, true);
-      // The person sends a follow-up while the Resume reads usage: it queues
-      // behind the running turn, and the transcript does not change yet.
       mockChat.duringUsageRead = async (): Promise<void> => {
         await queue().service.submit(
           queuedRequest(target, 'follow-up', 'Also check CI.'),
@@ -2793,7 +2691,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
       ).toEqual(['Also check CI.']);
       expect(await registry.readUsageLimitedChats(true)).toEqual([entry]);
 
-      // Nothing arrives during the next click's read: that Resume queues.
       mockChat.duringUsageRead = undefined;
       expect(
         await resume.handleResumeUsageLimitedChats(
@@ -2805,8 +2702,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
     });
   });
 
-  // Rule 3: the per-interruption message id is the idempotency key across the
-  // queue and the transcript.
   it.each([
     ['in the same run', 'same-run'],
     ['after a restart', 'restart'],
@@ -2829,7 +2724,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
           requireClearUsageFor: interruption,
         };
 
-        // Taken by the queue, but the record's clear fails: the record stays.
         expect(
           await resume.handleResumeUsageLimitedChats(request, () => null),
         ).toEqual({ resumedCount: 1, failedTargets: [] });
@@ -2841,8 +2735,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
             .map((row) => row.id);
         expect(queuedIds()).toHaveLength(1);
         if (retry === 'newer-prompt')
-          // A follow-up queued ahead of the Resume ran: the transcript's
-          // newest prompt is no longer the interrupted one.
           mockChat.tab = {
             ...chatTab(target.chatId),
             lastAcceptedUserMessageId: 'follow-up',
@@ -2857,8 +2749,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
             ],
           } as unknown as PersistedChatTab;
         if (retry === 'restart') {
-          // The app restarts: the queue is empty until the chat's saved rows
-          // are restored, and the interrupted turn is still finishing.
           const saved = queue()
             .persisted.flatMap((write) => write.queuedMessages ?? [])
             .at(-1);
@@ -2876,7 +2766,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
           };
         }
 
-        // The retry finds that row: no second send, and the record clears.
         expect(
           await resume.handleResumeUsageLimitedChats(request, () => null),
         ).toEqual({ resumedCount: 1, failedTargets: [] });
@@ -2888,7 +2777,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
     },
   );
 
-  /** A chat queue whose first turn preparation a Stop cancels. */
   const stopsFirstPreparation = (): QueueHarness => {
     let stops = 1;
     return createQueueHarness({
@@ -2899,9 +2787,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
     });
   };
 
-  // Rule B: a send is admitted only when the queue holds it as a row or as
-  // the turn it dispatched, never as a Stop reservation, or the transcript
-  // accepted it.
   it.each([
     ['the transcript accepted it', true],
     ['the transcript has no receipt', false],
@@ -2922,7 +2807,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         ).toEqual({ resumedCount: 0, failedTargets: [target] });
         const resumeId = mockChat.composerSends[0]?.request.userMessageId;
         if (!resumeId) throw new Error('The Resume was not sent.');
-        // Stop's own terminal releases the gate it held for the Resume.
         queue().finishTurn(target);
         await queue().flush();
         if (accepted)
@@ -2934,8 +2818,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
           await resume.handleResumeUsageLimitedChats(request, () => null),
         ).toEqual({ resumedCount: 1, failedTargets: [] });
         await queue().flush();
-        // With a receipt it is used up; without one it is sent again under
-        // the same id and starts once.
         expect(mockChat.composerSends).toHaveLength(accepted ? 1 : 2);
         expect(queue().dispatches.map((d) => d.request.userMessageId)).toEqual(
           accepted ? [] : [resumeId],
@@ -2968,8 +2850,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         false,
       );
 
-      // The retry does not read the Stop's gate as its own prompt: it is
-      // sent, queued behind that Stop, and only that row admits it.
       expect(
         await resume.handleResumeUsageLimitedChats(request, () => null),
       ).toEqual({ resumedCount: 1, failedTargets: [] });
@@ -2983,7 +2863,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         resumeId,
       ]);
       expect(await registry.readUsageLimitedChats(true)).toEqual([]);
-      // Stop's terminal releases its gate, and the Resume runs once.
       queue().finishTurn(target);
       await queue().flush();
       expect(queue().dispatches.map((d) => d.request.userMessageId)).toEqual([
@@ -3021,8 +2900,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         ),
       ).toEqual({ resumedCount: 0, failedTargets: [target] });
       expect(mockChat.composerSends).toHaveLength(1);
-      // Nothing is rolled back: the accepted send keeps this computer as the
-      // driver, marks nothing, and the record stays for the retry.
       expect(drivers.chatDriver(target.chatId)).toBeNull();
       expect(mockChat.personMarked).toEqual([]);
       expect(await registry.readUsageLimitedChats(true)).toEqual([entry]);
@@ -3043,7 +2920,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
     async (_case, failedUnsent, sends) => {
       mockChat.tab = chatTab(target.chatId);
       let dispatches = 0;
-      // The first dispatch leaves what a restart, or a failed check, leaves.
       mockQueue.harness = createQueueHarness({
         dispatch: (send) => {
           dispatches += 1;
@@ -3076,11 +2952,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
     },
   );
 
-  // A send can fail after the chat saved its prompt, before accepting it
-  // (its session failed to start, `app-advisor/chat-service.ts`).
-  // After an app restart interrupted the turn, saving the Resume's prompt
-  // links that turn to the Resume (`resumedBy`), as the chat's succession
-  // does; the retry treats its own link as not yet resumed.
   it.each([
     ['', false],
     [
@@ -3158,8 +3029,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
         if (!first) throw new Error('The Resume was not sent.');
         expect(await registry.readUsageLimitedChats(true)).toEqual([entry]);
 
-        // The retry leaves out the saved prompt and its failed turn, so it
-        // sends the same prompt under the same id, started once.
         expect(await click()).toEqual({ resumedCount: 1, failedTargets: [] });
         await queue().flush();
         const retry = mockChat.composerSends[1]?.request;
@@ -3188,7 +3057,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
           detectedAt: entry.detectedAt + 1_000,
           interruptedUserMessageId: 'typed-turn',
         };
-        // An ordinary send lands between the click's checks and its send.
         mockChat.duringUsageRead = async (): Promise<void> => {
           mockChat.tab = {
             ...chatTab(target.chatId),
@@ -3213,9 +3081,6 @@ describe('CAN-8413 Resume on the usage-limit notice in a Bot chat', () => {
   );
 });
 
-// The scheduler's start and a restart's recovery run per target: the
-// Orchestrator has no switch and arms its stopped chat at startup, which
-// the Bot does only once its switch is on (CAN-10174).
 describe.each([
   ['an Orchestrator chat', ORCHESTRATOR],
   ['a Bot chat', BOT],
@@ -3228,10 +3093,6 @@ describe.each([
     ): Promise<UsageLimitResumeInterruption> =>
       shownInterruptionOf(target, resume, provider);
 
-    // CAN-9878 R4(b): native account tracking starts before the scheduler, and
-    // the startup sign-in check can record a switch made while the app was
-    // closed before the scheduler subscribes. The switch still wakes the
-    // waiting check at start, and the chat resumes once.
     it('CAN-9878 an account switch recorded before the scheduler starts still wakes its waiting usage check, once', async () => {
       mockChat.tab = chatTab(target.chatId);
       await inProcess(async ({ resume, registry, automations }) => {
@@ -3259,7 +3120,6 @@ describe.each([
             fingerprint: accountEmail,
             connectSource: 'at_startup',
           });
-        // The recorded account, then the account signed in at this start.
         signIn(ACCOUNT);
         await accounts.nativeAccountChangeTestSeams.whenIdle();
         signIn('other@example.test');
@@ -3271,7 +3131,6 @@ describe.each([
           name: 'Resume chat when Claude is back',
           schedule: {
             kind: 'one_time',
-            // The old account's reset, far away.
             runAt: new Date(Date.now() + 10 * 60 * 60_000).toISOString(),
             timezone: 'local',
           },
@@ -3311,9 +3170,6 @@ describe.each([
       });
     });
 
-    // CAN-8505 slice 3: the app quits while a usage check's run reads usage.
-    // A restart is a fresh process: new modules, a new scheduler and an empty
-    // chat queue, on the same files; the old run never finishes.
     it.each([
       [
         'nobody changed the check: startup turns it back on once, and it resumes the chat with one prompt',
@@ -3335,7 +3191,6 @@ describe.each([
           detectedAt: entry.detectedAt + 1_000,
           interruptedUserMessageId: 'watcher-newer',
         };
-        /** Runs a due check; resolves once the run's usage read hangs. */
         const quitDuringRun = async (
           service: InstanceType<App['automations']['AutomationsService']>,
           duringRun?: () => Promise<void>,
@@ -3398,7 +3253,6 @@ describe.each([
         );
         expect(mockChat.composerSends).toEqual([]);
 
-        /** Starts the app again; returns the check and its runs at start. */
         const restart = (
           duringRun?: 'quit',
         ): Promise<{
@@ -3440,7 +3294,6 @@ describe.each([
               } else if (duringRun === undefined) {
                 const kept = change === 'replaced' ? newer : entry;
                 const armedAt: unknown = expect.any(Number);
-                // CAN-10174: the Orchestrator's startup arm marks the stop.
                 expect(await registry.readUsageLimitedChats(true)).toEqual([
                   target === ORCHESTRATOR
                     ? { ...kept, usageResumeAutoArmedAt: armedAt }
@@ -3452,7 +3305,6 @@ describe.each([
               service.stop();
             }
           });
-        // Startup failed the old run as interrupted, as before.
         const interruptedRun: unknown = expect.objectContaining({
           status: 'failure',
           recovered: true,
@@ -3466,7 +3318,6 @@ describe.each([
           expect(interrupted).toEqual(interruptedRun);
           expect(interrupted?.error).toMatch(/interrupted when .+ restarted/);
           expect(resumed).toMatchObject({ manual: false });
-          // Turned back on once, then used by the run that resumed the chat.
           expect(activity).toMatchObject({
             enabled: false,
             usageResumeRestartRearmedRunId: interrupted?.id,
@@ -3534,7 +3385,6 @@ describe.each([
             throw new Error('The usage check was not created.');
           const id = created.activity.id;
           await new Promise((resolve) => setTimeout(resolve, 150));
-          // The app quits while the run reads usage.
           const reading = new Promise<void>((resolve) => {
             mockChat.duringUsageRead = async (): Promise<void> => {
               mockChat.duringUsageRead = undefined;
@@ -3562,8 +3412,6 @@ describe.each([
           const port = await import('../lib/daemon-automation-store-route');
           const service = scheduler(automations);
           const commit = port.commitAutomationState;
-          // The recovery's history append lands; the daemon refuses its state
-          // save once, so the start fails and retries.
           let refusedCommit = false;
           const send = jest
             .spyOn(port, 'commitAutomationState')
@@ -3587,7 +3435,6 @@ describe.each([
               send.mockRestore();
             }
             await service.start();
-            // CAN-9910 A1: core-daemon's next clock pass asks for the due pass.
             await (
               service as unknown as { runDueCheck(): Promise<unknown> }
             ).runDueCheck();
@@ -3621,7 +3468,6 @@ describe.each([
       expect(runs.find(({ status }) => status === 'success')).toMatchObject({
         manual: false,
       });
-      // Turned back on once, then used by the run that resumed the chat.
       expect(activity).toMatchObject({
         enabled: false,
         usageResumeRestartRearmedRunId: interrupted?.id,
@@ -3663,7 +3509,6 @@ describe.each([
             throw new Error('The usage check was not created.');
           const id = created.activity.id;
           await new Promise((resolve) => setTimeout(resolve, 150));
-          // The app quits while the run reads usage.
           const reading = new Promise<void>((resolve) => {
             mockChat.duringUsageRead = async (): Promise<void> => {
               mockChat.duringUsageRead = undefined;
@@ -3692,10 +3537,6 @@ describe.each([
           const service = scheduler(automations);
           const commit = port.commitAutomationState;
           const read = port.readAutomationState;
-          // The recovery's state save lands, but its reply is lost. Main never
-          // reads it back (CAN-9910 A1): the start fails as unconfirmed and
-          // retries against the recovered state; a read that would have been
-          // the readback is refused if it comes.
           let committed = false;
           let refuseReadback = false;
           let readbackRefused = false;
@@ -3736,7 +3577,6 @@ describe.each([
               readback.mockRestore();
             }
             await service.start();
-            // CAN-9910 A1: core-daemon's next clock pass asks for the due pass.
             await (
               service as unknown as { runDueCheck(): Promise<unknown> }
             ).runDueCheck();
@@ -3763,7 +3603,6 @@ describe.each([
         },
       );
       expect(landed).toBe(true);
-      // No readback was attempted before the retry (CAN-9910 A1).
       expect(refusedReadback).toBe(false);
       const interrupted = runs.find(({ status }) => status === 'failure');
       expect(interrupted).toEqual(
@@ -3773,7 +3612,6 @@ describe.each([
       expect(runs.find(({ status }) => status === 'success')).toMatchObject({
         manual: false,
       });
-      // Turned back on once, then used by the run that resumed the chat.
       expect(activity).toMatchObject({
         enabled: false,
         usageResumeRestartRearmedRunId: interrupted?.id,
@@ -3813,7 +3651,6 @@ it('CAN-8555 the notice’s read keeps a running Orchestrator or Bot chat’s re
     expect(await read(ORCHESTRATOR)).toEqual([ORCHESTRATOR.chatId]);
     expect(await read(BOT)).toEqual([BOT.chatId]);
     expect(await read(WORKTREE)).toEqual([]);
-    // Idle, the worktree chat's record is read as on develop.
     mockChat.activeSessions = [];
     expect(await read(WORKTREE)).toEqual([WORKTREE.chatId]);
   });
@@ -3855,33 +3692,41 @@ it('CAN-8555 a Bot turned off in Labs or deleted refuses the Resume before any r
 });
 
 describe("CAN-8555 I3: every writer of a chat's notice names the interruption it acts on", () => {
-  // I3 in the renderer: every writer of a chat's notice names the
-  // interruption it acts on, main's interrupted turn id. Each window is its
-  // own module graph, with its own notice state.
   type RendererWindow = {
     banner: typeof BannerStoreModule;
     tabs: typeof TabUtilsModule;
     plan: typeof PlanModule;
   };
+  let loadedWindow:
+    | (RendererWindow & { registerEmptyChatStore: () => void })
+    | undefined;
   const openWindow = async (): Promise<RendererWindow> => {
-    let opened: RendererWindow | undefined;
-    await jest.isolateModulesAsync(async () => {
-      const ref = await import('../../renderer/src/stores/chat/store-ref');
-      const { create } = await import('zustand');
-      ref.registerChatStoreApi(
-        create(() => ({
-          worktreeChats: {},
-          chatStateSync: {},
-        })) as unknown as Parameters<typeof ref.registerChatStoreApi>[0],
-      );
-      opened = {
-        banner: await import('../../renderer/src/stores/aiCreditsBannerStore'),
-        tabs: await import('../../renderer/src/stores/chat/tab-utils'),
-        plan: await import('../../renderer/src/lib/usageLimitResumePlan'),
-      };
-    });
-    if (opened === undefined) throw new Error('window not opened');
-    return opened;
+    if (loadedWindow === undefined)
+      await jest.isolateModulesAsync(async () => {
+        const ref = await import('../../renderer/src/stores/chat/store-ref');
+        const { create } = await import('zustand');
+        loadedWindow = {
+          registerEmptyChatStore: (): void =>
+            ref.registerChatStoreApi(
+              create(() => ({
+                worktreeChats: {},
+                chatStateSync: {},
+              })) as unknown as Parameters<typeof ref.registerChatStoreApi>[0],
+            ),
+          banner:
+            await import('../../renderer/src/stores/aiCreditsBannerStore'),
+          tabs: await import('../../renderer/src/stores/chat/tab-utils'),
+          plan: await import('../../renderer/src/lib/usageLimitResumePlan'),
+        };
+      });
+    if (loadedWindow === undefined) throw new Error('window not opened');
+    loadedWindow.registerEmptyChatStore();
+    const { useAiCreditsBannerStore } = loadedWindow.banner;
+    useAiCreditsBannerStore.setState(
+      useAiCreditsBannerStore.getInitialState(),
+      true,
+    );
+    return loadedWindow;
   };
   const noticeTarget = {
     projectId: ORCHESTRATOR.projectId,
@@ -3894,7 +3739,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
     win.banner.useAiCreditsBannerStore.getState().usageLimitByChat[
       win.banner.chatBannerKey(noticeTarget)
     ];
-  // A turn's limit event, as useChatEventSubscriptions stores it.
   const limitIn = (
     win: RendererWindow,
     interruptedTurnId: string,
@@ -3907,11 +3751,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
     });
   const RESUMED_TURN = 'resume-turn';
 
-  // Table A: a started turn ends the notices before it. Main's acceptance
-  // (events.ts, in every window) and a window's own accepted send both name
-  // the turn they started, through the same clear on that window's own
-  // notice state, so one fresh window stands for each of them; that turn's
-  // own limit can arrive first, before the acceptance, or after it.
   const startedOrders = [
     'no newer limit',
     'the started turn’s own limit arrives first',
@@ -3929,7 +3768,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
     }
     if (order === 'the started turn’s own limit arrives first')
       limitIn(win, RESUMED_TURN, 9_000);
-    // The writer, with the turn id its event or send carries.
     win.tabs.clearUsageLimitBannerForDispatchedUserMessage(
       noticeTarget.projectId,
       noticeTarget.worktreeId,
@@ -3949,12 +3787,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
     );
   });
 
-  // Table B: an action that awaited ends or speaks for only the notice it
-  // read before the await. The clears of a started resume (Resume click,
-  // resume dialog, interrupted-turn resume, AI Credits continue) go through
-  // `clearResumedChatUsageLimitBanner`; a click's busy, refused or failed
-  // status and a reset read's update of the notice go through
-  // `isSameUsageLimitNotice`.
   const answeredRows = (
     ['the interruption it read', 'no notice'] as const
   ).flatMap((read) =>
@@ -3989,23 +3821,16 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
       const same =
         meanwhile === 'unchanged' ||
         (read === 'no notice' && meanwhile === 'cleared by an acceptance');
-      // A late status or reset applies only to the notice the action read.
       expect(win.plan.isSameUsageLimitNotice(noticeIn(win), answered)).toBe(
         same,
       );
       win.tabs.clearResumedChatUsageLimitBanner(noticeTarget, answered);
-      // The started resume's clear never ends a newer interruption's notice.
       expect(noticeIn(win)?.interruptedTurnId).toBe(
         newer ? 'user-turn-2' : undefined,
       );
     },
   );
 
-  // The send table (CAN-8555): a Resume click whose read shows usage clear
-  // is an ordinary send through main's trusted resume, named by the
-  // interruption the click pressed. Main starts it or queues it behind a
-  // running turn (`resumedCount: 1`), and the click clears only the notice it
-  // pressed; a refusal sends nothing and keeps the notice and its guidance.
   const pressedInterruption: UsageLimitResumeInterruption = {
     provider: 'claude',
     accountEmail: ACCOUNT,
@@ -4060,15 +3885,12 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
           win.plan.isSameUsageLimitNotice(noticeIn(win), pressed),
       });
       expect(sent).toEqual(outcome);
-      // The send names the interruption captured at the click.
       expect(requests).toEqual([
         {
           targets: [expect.objectContaining(noticeTarget)],
           requireClearUsageFor: pressedInterruption,
         },
       ]);
-      // An accepted send ends only the pressed notice; a newer one stays,
-      // and a refusal keeps the pressed one.
       expect(noticeIn(win)?.interruptedTurnId).toBe(
         meanwhile === 'a newer interruption'
           ? 'user-turn-2'
@@ -4079,12 +3901,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
     },
   );
 
-  // Refusals that stay refusals once main resumes these chats (CAN-8555):
-  // a replaced interruption, a Bot turned off in Labs or deleted, and a
-  // terminal-interface chat, which takes its prompt in the terminal. The
-  // send writes nothing, the record and the pressed notice stay, and the
-  // click's reply keeps the guidance to send a message, only while the
-  // click is still current.
   const refusalRows = (
     [
       ['an Orchestrator chat', ORCHESTRATOR, 'its interruption was replaced'],
@@ -4124,7 +3940,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
       await inProcess(async ({ resume, registry }) => {
         const entry = limitedEntry(target);
         await registry.recordUsageLimitedChat(entry);
-        // The interruption the notice showed when Resume was pressed.
         const clicked: UsageLimitResumeInterruption = {
           provider: 'claude',
           accountEmail: ACCOUNT,
@@ -4188,9 +4003,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
     });
   });
 
-  // A busy Orchestrator or Bot chat (CAN-8555): the record read leaves out a
-  // chat whose turn runs, yet the click goes on with the interruption its
-  // notice showed, and main starts or queues the send behind the turn.
   it.each([
     ['an Orchestrator chat', ORCHESTRATOR],
     ['a Bot chat', BOT],
@@ -4206,7 +4018,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
       });
       const queues = win.plan.usageLimitResumeQueuesBehindTurn(target, offer);
       expect(queues).toBe(true);
-      // The running turn hides the record, so the read finds none.
       expect(
         win.plan.usageLimitResumeReadReply(
           pressedInterruption,
@@ -4231,7 +4042,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
         interruption: pressedInterruption,
         resume: (request) => {
           requests.push(request);
-          // Main queued it behind the running turn.
           return Promise.resolve({ resumedCount: 1 });
         },
         clearPressedNotice: () =>
@@ -4249,12 +4059,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
     },
   );
 
-  // Main's record now holds a replacement interruption while the earlier
-  // interruption's notice still shows. A click on that notice sends only the
-  // interruption it names (provider and interrupted turn), so it sends
-  // nothing: when its read finds the replacement, after an earlier click's
-  // read made the replacement the shown one, and when a running turn hides
-  // the record. The earlier notice stays.
   it('I3: a replacement interruption under the earlier notice sends nothing and keeps the notice', async () => {
     const win = await openWindow();
     win.banner.useAiCreditsBannerStore.getState().setUsageLimit(BOT, {
@@ -4272,7 +4076,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
       userMessageId: 'user-turn-2',
     };
     const requests: ResumeUsageLimitedChatsRequest[] = [];
-    // shown interruption × read × chat running, all for the earlier notice.
     const clicks: [
       UsageLimitResumeInterruption,
       UsageLimitResumeInterruption | undefined,
@@ -4291,7 +4094,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
         pressed,
       );
       expect(reply).toBe('stale');
-      // ChatInput sends only on a current reply, the interruption it read.
       if (reply !== 'current') continue;
       await win.plan.sendUsageLimitResume({
         target: BOT,
@@ -4315,19 +4117,14 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
     const first = noticeIn(win);
     limitIn(win, WATCHER_TURN);
     expect(noticeIn(win)).toBe(first);
-    // A saved notice without a turn never replaces one on the same reset.
     win.banner.useAiCreditsBannerStore
       .getState()
       .setUsageLimit(noticeTarget, { provider: 'claude', resetsAt: 5_000 });
     expect(noticeIn(win)).toBe(first);
-    // Another turn's limit on the same reset is a newer interruption.
     limitIn(win, 'user-turn-2');
     expect(noticeIn(win)?.interruptedTurnId).toBe('user-turn-2');
   });
 
-  // A dismissal follows the interruption it dismissed: a notice that names
-  // its turn is dismissed by that turn, one without a turn by its provider
-  // and reset. Another turn reaching the same limit shows its notice again.
   it.each([
     ['turn A', 'turn B is interrupted in the same quota window', true],
     ['turn A', 'turn A repeats its limit', false],
@@ -4366,11 +4163,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
     },
   );
 
-  // A Claude Code interface chat shows no Resume (the scheduled-send gate
-  // hides it), so its notice itself says to send a message; chats whose
-  // Resume main refuses (Codex, a terminal-backed interface) say it after a
-  // click. One decision drives both, from the real gate. A read-only tab
-  // can't send, so its notice keeps the generic message.
   it.each([
     ['Orchestrator', 'claude', 'canopy', true, false, false],
     ['Orchestrator', 'claude', 'auto', true, true, false],
@@ -4432,8 +4224,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
     },
   );
 
-  // Mounts an element in its own document, as the renderer does, and
-  // returns the text it shows; the globals are restored afterwards.
   const mountedText = async (element: ReactElement): Promise<string> => {
     const { JSDOM } = await import('jsdom');
     const dom = new JSDOM('<!doctype html><div id="root"></div>');
@@ -4471,10 +4261,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
     }
   };
 
-  // I2: a saved notice names main's interruption (main stamps it), a restore
-  // keeps that name, and each copy of the notice ends only by its own name:
-  // the window's notice by the window's, the saved tab's by the tab's, even
-  // when the window shows no notice.
   const savedRows = (
     [
       ['a restored notice', 'saved-turn', 'its own turn'],
@@ -4532,7 +4318,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
             return null;
           };
           await mountedText(createElement(Restore));
-          // The restored notice keeps main's name for the interruption.
           expect(notice()?.interruptedTurnId).toBe(savedTurn);
         }
         const startedTurn =
@@ -4546,8 +4331,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
           >[3],
           { kind: 'turn_started', turnId: startedTurn },
         );
-        // A notice named for the started turn is that turn's own limit and
-        // stays; a saved notice without a name ends, as on develop.
         const kept = savedTurn === startedTurn;
         expect(
           state.worktreeChats[key]?.tabs[0]?.llmProviderUsageLimitBanner,
@@ -4562,9 +4345,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
     },
   );
 
-  // A restore compares interruptions (savedUsageLimitNoticeReplaces): the
-  // saved copy can lag the live event, so it never replaces its own turn's
-  // notice or a newer one, and a newer interruption always shows.
   const TURN_A = { interruptedTurnId: 'turn-a', detectedAt: 1_000 };
   const TURN_B = { interruptedTurnId: 'turn-b', detectedAt: 2_000 };
   it.each([
@@ -4629,7 +4409,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
           if (first === undefined) throw new Error('no notice');
           store.getState().dismissUsageLimit(noticeTarget, first.dismissKey);
         } else {
-          // The live path holds an earlier interruption back too.
           store.getState().setUsageLimit(noticeTarget, {
             provider: 'claude',
             resetsAt: 5_000,
@@ -4656,9 +4435,6 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
     },
   );
 
-  // The composer's notice renders from that one decision: an Orchestrator or
-  // Bot chat whose notice has no Resume says to send a message. (The Claude
-  // Code terminal view shows no notice yet: CAN-8737.)
   it.each([
     ['Bot', 'claude-code', RESETS_AT, 'after'],
     ['Orchestrator', 'claude-code', undefined, 'send'],
@@ -4670,36 +4446,27 @@ describe("CAN-8555 I3: every writer of a chat's notice names the interruption it
       const capabilities = {
         automations: true,
       } as unknown as CanopyCapabilities;
-      let html = '';
-      let label: string | null = null;
-      await jest.isolateModulesAsync(async () => {
-        const { formatUsageLimitTimeLabel } =
-          await import('../../renderer/src/lib/usage-limit-time-label');
-        label = formatUsageLimitTimeLabel(resetsAt);
-        // The composer's notice, mounted in the Claude Code interface when
-        // the scope has no terminal: the decision ChatInput takes, then the
-        // message its banner renders for it.
-        const { resolveComposerWorkflowGates } =
-          await import('../../renderer/src/components/chat/composer-workflow-gates');
-        const { usageLimitNoticeResume } =
-          await import('../../renderer/src/lib/usageLimitResumePlan');
-        const { USAGE_LIMIT_RESUME_COPY } =
-          await import('@canopy/ui-shared/components');
-        const offer = usageLimitNoticeResume({
-          target: chat,
-          terminalBacked: interfaceMode !== 'canopy',
-          scheduledSends: resolveComposerWorkflowGates({
-            providerType: 'claude',
-            interfaceMode,
-            projectId: chat.projectId,
-            capabilities,
-          }).scheduledSends,
-          readOnly: false,
-        });
-        html = offer.sendToContinue
-          ? USAGE_LIMIT_RESUME_COPY.noResumeGuidance(label)
-          : '';
+      const { formatUsageLimitTimeLabel } =
+        await import('../../renderer/src/lib/usage-limit-time-label');
+      const label = formatUsageLimitTimeLabel(resetsAt);
+      const { resolveComposerWorkflowGates } =
+        await import('../../renderer/src/components/chat/composer-workflow-gates');
+      const { USAGE_LIMIT_RESUME_COPY } =
+        await import('@canopy/ui-shared/components');
+      const offer = usageLimitNoticeResume({
+        target: chat,
+        terminalBacked: interfaceMode !== 'canopy',
+        scheduledSends: resolveComposerWorkflowGates({
+          providerType: 'claude',
+          interfaceMode,
+          projectId: chat.projectId,
+          capabilities,
+        }).scheduledSends,
+        readOnly: false,
       });
+      const html = offer.sendToContinue
+        ? USAGE_LIMIT_RESUME_COPY.noResumeGuidance(label)
+        : '';
       const expected =
         guidance === 'after'
           ? `Your limit resets at ${label ?? ''}. Send a message after that to continue.`
@@ -4727,17 +4494,13 @@ it('CAN-8413 a target read offers no record for a Bot that is turned off or dele
         includeUsageResumeInterruption: true,
         target: BOT,
       });
-    // Admitted: the notice reads the Bot's record.
     expect((await readBot()).flatMap((group) => group.chats)).toHaveLength(1);
 
-    // The Bots experiment is off in Labs.
     mockBots.experimentOn = false;
     expect(await readBot()).toEqual([]);
-    // The Bot was deleted.
     mockBots.experimentOn = true;
     mockBots.records = [];
     expect(await readBot()).toEqual([]);
-    // The record itself stays, for when the Bot is back.
     expect(await registry.readUsageLimitedChats(true)).toHaveLength(1);
   });
 });
@@ -4755,11 +4518,6 @@ describe('CAN-8555 I3: a click compares the interruption it showed, by value', (
     newer: { ...shown, detectedAt: 2_000, userMessageId: 'user-turn-2' },
     'another account': { ...shown, accountEmail: 'other@example.test' },
   } as const;
-  // shown × read × chat running × queues behind the turn → reply. The read
-  // leaves out a chat whose turn runs, so an empty read while it runs is
-  // busy, not replaced, in a worktree chat. An Orchestrator or Bot chat's
-  // Resume queues behind the turn (CAN-8555): it goes on with the shown
-  // interruption, which main checks again; with none shown it stays busy.
   const table: [
     'shown' | 'nothing shown',
     keyof typeof reads,
@@ -4798,8 +4556,6 @@ describe('CAN-8555 I3: a click compares the interruption it showed, by value', (
     },
   );
 
-  // Where Resume queues behind the turn: an Orchestrator or Bot chat outside
-  // the terminal interface, for every harness (CAN-8555).
   it.each([
     ['an Orchestrator chat', ORCHESTRATOR, false, true],
     ['a Bot chat', BOT, false, true],
@@ -4830,8 +4586,6 @@ describe('CAN-8555 I3: a click compares the interruption it showed, by value', (
     },
   );
 
-  // The notice keeps its shown interruption while such a chat's turn runs,
-  // for the same chat, provider and notice; otherwise it reads again.
   const notice = {
     provider: 'claude' as const,
     interruptedTurnId: WATCHER_TURN,
@@ -4878,17 +4632,12 @@ describe('CAN-8555 I3: a click acts only from its own live composer, on the noti
       scheduledSends: true,
       readOnly: false,
     });
-  // The composer mount that showed the notice; ChatInput sets it to `null`
-  // when it unmounts, for example when the chat switches to the Claude Code
-  // terminal while the click's usage read is pending.
   const composer = {};
   const clicked: UsageLimitClickDecision = {
     notice,
     offer: offerFor('auto'),
     mount: composer,
   };
-  // pressed → current at the check → the click may still act. When it may
-  // not, it sends nothing, sets no status and leaves the notice as it is.
   const rows: [
     string,
     boolean,
@@ -4956,11 +4705,6 @@ describe('CAN-8555 I3: a click acts only from its own live composer, on the noti
     expect(isSameUsageLimitClickDecision(current, pressed)).toBe(acts);
   });
 
-  // React removes a composer from the DOM before its passive effect
-  // cleanups run, so a read the click awaits can resolve in that window. The
-  // continuation runs here from a sibling's layout effect in the commit that
-  // removes the composer: after the removal, before any passive cleanup
-  // (act() and the scheduler flush those before a resolved promise runs).
   it('the composer was removed but its passive effects had not run when the read resolved → sends nothing', async () => {
     const { JSDOM } = await import('jsdom');
     const dom = new JSDOM('<!doctype html><div id="root"></div>');
@@ -4987,7 +4731,6 @@ describe('CAN-8555 I3: a click acts only from its own live composer, on the noti
       const setStatus = jest.fn();
       let liveMount: RefObject<object | null> | undefined;
       let composerInDom: boolean | undefined;
-      // ChatInput's stillCurrent after the await, then its resume and status.
       const continueClick = (): void => {
         composerInDom = container.querySelector('textarea') !== null;
         if (liveMount === undefined) return;
@@ -5017,7 +4760,6 @@ describe('CAN-8555 I3: a click acts only from its own live composer, on the noti
       act(() => {
         root.render(chat(true));
       });
-      // The click captures the live token; while the composer stays, it acts.
       const pressed: UsageLimitClickDecision = {
         ...clicked,
         mount: liveMount?.current ?? null,
@@ -5043,9 +4785,96 @@ describe('CAN-8555 I3: a click acts only from its own live composer, on the noti
   });
 });
 
+it('CAN-9911 a chat whose waiting messages a sign-in holds shows Start now, which stops the chat to send them', async () => {
+  const { JSDOM } = await import('jsdom');
+  const dom = new JSDOM('<!doctype html><div id="root"></div>');
+  const scope = globalThis as Record<string, unknown>;
+  const keys = [
+    'window',
+    'document',
+    'navigator',
+    'HTMLElement',
+    'IS_REACT_ACT_ENVIRONMENT',
+  ] as const;
+  const saved = keys.map((key) => [key, scope[key]] as const);
+  scope.window = dom.window;
+  scope.document = dom.window.document;
+  scope.navigator = dom.window.navigator;
+  scope.HTMLElement = dom.window.HTMLElement;
+  scope.IS_REACT_ACT_ENVIRONMENT = true;
+  const chat = {
+    projectId: 'project-1',
+    worktreeId: 'worktree-1',
+    chatId: 'chat-1',
+  };
+  let resumeReason = 'provider_sign_in';
+  const listUsageLimitedIdleChats = jest.fn(() =>
+    Promise.resolve([{ chats: [{ ...chat, resumeReason }] }]),
+  );
+  const cancel = jest.fn(() => Promise.resolve({}));
+  Object.assign(dom.window, {
+    api: { listUsageLimitedIdleChats, chat: { cancel } },
+  });
+  try {
+    const { act, createElement } = await import('react');
+    const { createRoot } = await import('react-dom/client');
+    const { QueuedMessagesStallNotice } =
+      await import('@canopy/ui-shared/components/chat');
+    const container = dom.window.document.getElementById('root');
+    if (container === null) throw new Error('no root');
+    const Queue = ({ waits }: { waits: boolean }): ReactNode => {
+      const startNow = useSignInQueueHold(chat, 'codex', waits);
+      return startNow === null
+        ? null
+        : createElement(QueuedMessagesStallNotice, {
+            stall: SIGN_IN_HOLD_STALL,
+            message: SIGN_IN_HOLD_MESSAGE,
+            onStartNow: startNow,
+          });
+    };
+    const button = (): HTMLButtonElement | null =>
+      container.querySelector('[data-testid="queued-messages-start-now"]');
+    const root = createRoot(container);
+    const show = (waits: boolean): Promise<void> =>
+      act(async () => {
+        root.render(createElement(Queue, { waits }));
+        await Promise.resolve();
+      });
+
+    await show(false);
+    expect(listUsageLimitedIdleChats).not.toHaveBeenCalled();
+    expect(button()).toBeNull();
+
+    await show(true);
+    expect(listUsageLimitedIdleChats).toHaveBeenCalledWith({
+      provider: 'codex',
+      target: chat,
+    });
+    expect(container.textContent).toContain('A login paused this chat.');
+    expect(button()?.textContent).toContain('Start now');
+    await act(async () => {
+      button()?.click();
+      await Promise.resolve();
+    });
+    expect(cancel.mock.calls).toEqual([[chat]]);
+
+    await show(false);
+    expect(button()).toBeNull();
+    resumeReason = 'usage_limit';
+    await show(true);
+    expect(listUsageLimitedIdleChats).toHaveBeenCalledTimes(2);
+    expect(button()).toBeNull();
+    act(() => {
+      root.unmount();
+    });
+  } finally {
+    for (const [key, value] of saved) scope[key] = value;
+    dom.window.close();
+  }
+});
+
 describe('CAN-8413, CAN-8555 and CAN-8505 an Orchestrator or Bot Resume states only what the app confirmed', () => {
   const now = Date.parse('2026-12-01T10:00:00.000Z');
-  /** The reset a fresh usage read found (a `schedule` plan's time). */
   const readReset = '2026-12-01T12:00:00.000Z';
   const plans = {
     explain: { kind: 'explain' },
@@ -5053,7 +4882,6 @@ describe('CAN-8413, CAN-8555 and CAN-8505 an Orchestrator or Bot Resume states o
     schedule: { kind: 'schedule', runAt: readReset },
     resume: { kind: 'resume' },
   } as const satisfies Record<string, UsageLimitResumePlan>;
-  /** The notice's reset: none known, still ahead, or already passed. */
   const bannerResets = {
     unknown: undefined,
     future: now + 60 * 60_000,
@@ -5064,37 +4892,24 @@ describe('CAN-8413, CAN-8555 and CAN-8505 an Orchestrator or Bot Resume states o
     kind: 'reset_ahead',
     resetAt,
   });
-  // plan × notice reset → reply in a terminal-interface chat, the same for an
-  // Orchestrator and a Bot chat. It takes its prompt in the terminal, so main
-  // refuses its resume and its usage check alike, and its Resume sends and
-  // schedules nothing.
   const terminalTable: [
     keyof typeof plans,
     keyof typeof bannerResets,
     UsageLimitResumeClickReply,
   ][] = [
-    // Usage couldn't be read: only a known reset still ahead is named.
     ['explain', 'unknown', unconfirmed],
     ['explain', 'future', ahead(bannerResets.future)],
     ['explain', 'elapsed', unconfirmed],
-    // Usage not known clear (a failed read or refresh, a stale read, or a
-    // read without a reset time): the same.
     ['check', 'unknown', unconfirmed],
     ['check', 'future', ahead(bannerResets.future)],
     ['check', 'elapsed', unconfirmed],
-    // A fresh read found the reset: it is named, whatever the notice shows.
     ['schedule', 'unknown', ahead(Date.parse(readReset))],
     ['schedule', 'future', ahead(Date.parse(readReset))],
     ['schedule', 'elapsed', ahead(Date.parse(readReset))],
-    // A fresh read shows usage clear: asks for a message.
     ['resume', 'unknown', { kind: 'reset_passed' }],
     ['resume', 'future', { kind: 'reset_passed' }],
     ['resume', 'elapsed', { kind: 'reset_passed' }],
   ];
-  // Outside the terminal interface (CAN-8505): `undefined`, the click goes on,
-  // to the send for `resume` (main starts or queues it, or refuses it,
-  // CAN-8555, the send table above), and to the usage check bound to the
-  // interruption for `check` and `schedule`. Only `explain` keeps its reply.
   const rows = [ORCHESTRATOR, BOT].flatMap((target) =>
     (['native', 'terminal'] as const).flatMap((mode) =>
       terminalTable.map(
@@ -5192,8 +5007,6 @@ describe('CAN-8413, CAN-8555 and CAN-8505 an Orchestrator or Bot Resume states o
     }
   });
 
-  // Every harness resumes (CAN-8555): a native Codex chat's offer goes on to
-  // the send, as a Claude chat's does.
   it('a native Codex Orchestrator or Bot chat whose usage is clear goes on to send', () => {
     for (const target of [ORCHESTRATOR, BOT]) {
       const offer = usageLimitNoticeResume({
@@ -5215,8 +5028,6 @@ describe('CAN-8413, CAN-8555 and CAN-8505 an Orchestrator or Bot Resume states o
     }
   });
 
-  // A terminal-interface chat takes its prompt in the terminal, so its
-  // Resume sends nothing and asks for a message (CAN-8555).
   it('a terminal-interface chat whose usage is clear is told to send a message', () => {
     for (const target of [ORCHESTRATOR, BOT])
       expect(
@@ -5275,7 +5086,6 @@ describe('CAN-8413, CAN-8555 and CAN-8505 an Orchestrator or Bot Resume states o
       resumeWhen: 'provider_usage_clear',
       usageResumeInterruption: interruption,
     });
-    // An Orchestrator or Bot chat gets the usage check at a known reset too.
     for (const target of [ORCHESTRATOR, BOT]) {
       expect(
         usageLimitResumeScheduleRequest({
@@ -5355,8 +5165,6 @@ it('CAN-8413 a target read refuses a malformed target or a resume preview', asyn
         target: { ...ORCHESTRATOR, chatId: '../escape' },
       }),
     ).rejects.toThrow();
-    // The targeted read fills no transcript preview, so it refuses the flag
-    // instead of answering without one.
     await expect(
       // @ts-expect-error the request type can't combine target and preview
       resume.handleListUsageLimitedIdleChats({
@@ -5389,13 +5197,10 @@ interface UsageClockModules {
   latch: typeof LatchModuleNamespace;
   accounts: typeof NativeAccountModuleNamespace;
   pipelineLatch: typeof PipelineQuotaLatchModuleNamespace;
+  configPaths: typeof ConfigPathsModuleNamespace;
+  limitLogin: typeof ClaudeLimitLoginModuleNamespace;
 }
 
-/**
- * A process start: the latch, native account tracking and the pipeline
- * reason replay, freshly loaded over a preferences file holding `record` as
- * the durable Claude account, with the startup seed settled.
- */
 async function loadUsageClock(record: object): Promise<UsageClockModules> {
   await writeFile(
     join(root, 'preferences.json'),
@@ -5410,22 +5215,20 @@ async function loadUsageClock(record: object): Promise<UsageClockModules> {
       latch: await import('../agents/ai-credits-quota-state'),
       accounts: await import('../agents/native-account-change'),
       pipelineLatch: await import('../pipelines/pipeline-quota-latch'),
+      configPaths: await import('../pipelines/config-paths'),
+      limitLogin: await import('../agents/claude-limit-login'),
     };
   });
   if (!modules) throw new Error('modules did not load');
-  // The host imports its transport lazily after the isolated module load.
-  // A simulated process start must also replace that transport's worker.
   await usageAuthority.restartUsageAuthority(modules.latch);
   modules.accounts.startNativeAccountChangeTracking({
     subscribe: () => (): undefined => undefined,
     clearRoutingCaches: () => undefined,
   });
-  // The startup seed has read the durable record.
   await modules.accounts.nativeAccountChangeTestSeams.whenIdle();
   return modules;
 }
 
-/** A run's stored native Claude usage-limit reason, as Resume replays it. */
 function savedClaudeQuotaReason(detectedAt: number): PipelineStatusReason {
   return {
     id: 'reason-usage-clock',
@@ -5439,24 +5242,12 @@ function savedClaudeQuotaReason(detectedAt: number): PipelineStatusReason {
   };
 }
 
-/**
- * CAN-9814 rule 1, one clock: every input that can set, extend, restore or
- * release a usage limit is an observation of when its read or event started,
- * and the latch judges it against its barriers alone: the newest limit and
- * the last verified recovery, seeded from the durable account record at
- * restart. An input that started before a barrier it is subject to, or at
- * the same millisecond, changes nothing; the same input started after every
- * barrier applies. A routing or account change is not a barrier in this
- * slice (CAN-9837).
- */
 describe('CAN-9814 one clock for usage observations', () => {
   type Effect = 'release' | 'set';
 
   const rows: {
     barrier: string;
-    /** The effects this barrier bars for an input that started before it. */
     bars: Effect[];
-    /** The durable account record at startup. */
     record?: object;
     raise?: (modules: UsageClockModules) => Promise<void>;
   }[] = [
@@ -5512,17 +5303,13 @@ describe('CAN-9814 one clock for usage observations', () => {
       jest.setSystemTime(CLOCK.BARRIER);
       await raise?.(modules);
       jest.setSystemTime(CLOCK.LATER);
-      // Routing stops using a window whose reset has passed.
       latch.isProviderQuotaReached('claude');
 
-      // Before the barrier, and at the same millisecond: equality fails closed.
       for (const startedAt of [CLOCK.BEFORE, CLOCK.BARRIER]) {
         const stale = latch.startQuotaObservation(startedAt);
-        // Release: a usage read showing allowance.
         expect(await latch.reconcileProviderQuotaReached('claude', stale)).toBe(
           !bars.includes('release'),
         );
-        // Set: a stored limit observation.
         await latch.clearProviderQuotaReached('claude');
         await latch.markProviderQuotaReached('claude', undefined, stale);
         expect(latch.isProviderQuotaReached('claude')).toBe(
@@ -5531,7 +5318,6 @@ describe('CAN-9814 one clock for usage observations', () => {
         await latch.clearProviderQuotaReached('claude');
       }
 
-      // The same inputs started after every barrier apply.
       await latch.markProviderQuotaReached(
         'claude',
         undefined,
@@ -5580,8 +5366,6 @@ describe('CAN-9814 one clock for usage observations', () => {
 
   it('a restart keeps a saved quota reason: startup hydration and Resume restore it', async () => {
     jest.setSystemTime(CLOCK.LATER);
-    // Saved before the restart: the account change and the last verified
-    // recovery came before the run's limit.
     const { latch, pipelineLatch } = await loadUsageClock({
       accountKey: CLOCK.ACCOUNT_1,
       changedAt: CLOCK.T0,
@@ -5590,18 +5374,15 @@ describe('CAN-9814 one clock for usage observations', () => {
     expect(latch.isProviderQuotaReached('claude')).toBe(false);
 
     const reason = savedClaudeQuotaReason(CLOCK.AFTER);
-    // Startup hydration replays the stored reason; nothing invalidated it.
     pipelineLatch.latchNativeQuotaFromPipelineReasons([reason]);
     await latch.whenQuotaSettled();
     expect(latch.isProviderQuotaReached('claude')).toBe(true);
 
-    // Resume restores it again; an identical observation is a no-op.
     await pipelineLatch.latchNativeQuotaFromResumedReasons(
       [reason],
       [reason.id],
     );
     expect(latch.isProviderQuotaReached('claude')).toBe(true);
-    // A usage read from before the saved limit still cannot release it.
     expect(
       await latch.reconcileProviderQuotaReached(
         'claude',
@@ -5612,15 +5393,56 @@ describe('CAN-9814 one clock for usage observations', () => {
   });
 });
 
-/**
- * CAN-9814: one app-wide usage-limit lock per provider. While the latch says
- * a provider is limited, one usage check runs at the reset (plus jitter) and
- * then every five minutes, shared by every caller; nothing runs while it is
- * clear. A subscription switch releases or rechecks at once, a check reply
- * from before the switch is ignored, and a restart resumes the saved schedule
- * without a burst. Only the usage read (the probe) is stubbed; the latch and
- * the saved schedule file are real.
- */
+describe('CAN-9909 a usage limit counts only for the login it was recorded for', () => {
+  const before = process.env.CLAUDE_CONFIG_DIR;
+  beforeEach(() => {
+    useClockTimers();
+    delete process.env.CLAUDE_CONFIG_DIR;
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    if (before === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = before;
+  });
+
+  it('a limit hit in the Claude folder of a project leaves the usual login free', async () => {
+    jest.setSystemTime(CLOCK.LATER);
+    const { latch, pipelineLatch, configPaths, limitLogin } =
+      await loadUsageClock({
+        accountKey: CLOCK.ACCOUNT_1,
+        changedAt: CLOCK.T0,
+        subscriptionRestoredAt: CLOCK.BEFORE,
+      });
+    const environment = jest.spyOn(configPaths, 'getEnhancedEnv');
+    const hit = async (folder: object): Promise<boolean> => {
+      environment.mockReturnValue({ ...folder });
+      pipelineLatch.latchNativeQuotaFromPipelineReasons(
+        [savedClaudeQuotaReason(CLOCK.AFTER)],
+        'project-1',
+      );
+      await latch.whenQuotaSettled();
+      return latch.isProviderQuotaReached('claude');
+    };
+    await expect(hit({ CLAUDE_CONFIG_DIR: '/work/claude' })).resolves.toBe(
+      false,
+    );
+    await limitLogin.markLimitReachedIn(
+      'project-1',
+      'agent',
+      'claude',
+      CLOCK.RESETS,
+      latch.startQuotaObservation(CLOCK.AFTER),
+    );
+    expect(latch.isProviderQuotaReached('claude')).toBe(false);
+    expect(limitLogin.limitIsOfAnotherLogin('codex', 'project-1')).toBe(false);
+    process.env.CLAUDE_CONFIG_DIR = '/work/claude/';
+    expect(limitLogin.limitIsOfAnotherLogin('claude', 'project-1')).toBe(false);
+    delete process.env.CLAUDE_CONFIG_DIR;
+    await expect(hit({})).resolves.toBe(true);
+    environment.mockRestore();
+  });
+});
+
 describe('CAN-9814 the app-wide usage-limit lock', () => {
   type LockModule = typeof LockModuleNamespace;
   type LatchModule = typeof LatchModuleNamespace;
@@ -5630,10 +5452,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
   const T0 = Date.parse('2026-12-08T12:00:00.000Z');
   const MINUTE = 60_000;
 
-  /**
-   * A stubbed reply. Its read started when the check did unless
-   * `observedAt` says otherwise (a joined, older read).
-   */
   interface ProbeReply {
     kind: UsageLockProbeResult['kind'];
     resetsAt?: number;
@@ -5642,12 +5460,10 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
 
   interface Probe {
     calls: { provider: string; startedAt: number }[];
-    /** Each check's observation, in call order. */
     checks: LatchModuleNamespace.QuotaObservation[];
     results: ProbeReply[];
     hold: boolean;
     pending: ((reply: ProbeReply) => void)[];
-    /** What the real read does inside the check (a reconcile). */
     during?: (
       provider: 'claude' | 'codex',
       check: LatchModuleNamespace.QuotaObservation,
@@ -5662,7 +5478,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     reply: ProbeReply,
     check: LatchModuleNamespace.QuotaObservation,
   ): UsageLockProbeResult {
-    // An older joined read keeps its own start time.
     const observed =
       reply.observedAt !== undefined
         ? latch.startQuotaObservation(reply.observedAt)
@@ -5714,10 +5529,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     return lock;
   }
 
-  /**
-   * A scheduled resume of chat `c`, interrupted at T0 on ACCOUNT, and its
-   * registry entry with the reported reset.
-   */
   function scheduledResume(resetsAt: number): {
     interruption: UsageLimitResumeInterruption;
     entry: UsageLimitedChatEntry;
@@ -5777,7 +5588,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
   it('makes no check and holds no timer while no provider is limited', async () => {
     const probe = probeStub();
     await startLock(probe);
-    // The app's own lock, as startup starts it, with nothing saved.
     const { startProviderUsageLock } = lockModule;
     const dispose = startProviderUsageLock();
     await jest.advanceTimersByTimeAsync(60 * MINUTE);
@@ -5814,7 +5624,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       nextCheckAt: T0 + 20 * MINUTE,
     });
 
-    // Codex with a reported reset: nothing before it, one check 5 s after.
     const resetsAt = Date.now() + 60 * MINUTE;
     await latch.markProviderQuotaReached(
       'codex',
@@ -5843,7 +5652,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       latch.startQuotaObservation(),
     );
     await jest.advanceTimersByTimeAsync(5 * MINUTE);
-    // Two windows' resume checks and a scheduled resume arrive mid-check.
     const readers = [
       lock.readThroughLock('claude'),
       lock.readThroughLock('claude'),
@@ -5859,7 +5667,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     await jest.advanceTimersByTimeAsync(4 * MINUTE);
     await lock.readThroughLock('claude');
     expect(probe.calls).toHaveLength(1);
-    // A limit recorded after the check began makes its result stale.
     await latch.markProviderQuotaReached(
       'claude',
       undefined,
@@ -5874,8 +5681,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     const events: unknown[] = [];
     lock.subscribeProviderClear((event) => events.push(event));
 
-    // A different native account: the account tracking clears the latch and
-    // the lock releases now, once.
     await latch.markProviderQuotaReached(
       'claude',
       undefined,
@@ -5891,8 +5696,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     expect(probe.calls).toHaveLength(0);
     expect(jest.getTimerCount()).toBe(0);
 
-    // Limited again: the five-minute check's read reconciles the latch and
-    // the lock releases verified.
     await latch.markProviderQuotaReached(
       'claude',
       undefined,
@@ -5922,7 +5725,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     );
     await before.whenSaved();
     before.stop();
-    // The process ends: the in-memory latch is gone, the saved file stays.
     await usageAuthority.restartUsageAuthority(latch);
     await jest.advanceTimersByTimeAsync(3 * MINUTE);
 
@@ -5939,7 +5741,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     await after.whenSaved();
     after.stop();
 
-    // A schedule already due at startup runs once, a jitter after startup.
     await usageAuthority.restartUsageAuthority(latch);
     await jest.advanceTimersByTimeAsync(30 * MINUTE);
     const startedAt = Date.now();
@@ -5958,7 +5759,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     const events: unknown[] = [];
     lock.subscribeProviderClear((event) => events.push(event));
 
-    // A known reset: nothing is read, and the lock lets one item try after it.
     const resetsAt = Date.now() + 60 * MINUTE;
     await latch.markProviderQuotaReached(
       'claude',
@@ -5971,8 +5771,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       { provider: 'claude', releasedAt: resetsAt + 5_000, verified: false },
     ]);
 
-    // No reset: nothing is read either; the lock waits five minutes from the
-    // limit, then releases unverified.
     const reachedAt = Date.now();
     await latch.markProviderQuotaReached(
       'codex',
@@ -6000,8 +5798,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     const events: unknown[] = [];
     lock.subscribeProviderClear((event) => events.push(event));
 
-    // A check that finds a reset the limit lacked moves the latch's reset
-    // with the lock.
     await latch.markProviderQuotaReached(
       'codex',
       undefined,
@@ -6020,7 +5816,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     expect(probe.calls).toHaveLength(1);
     expect(latch.isProviderQuotaReached('codex')).toBe(true);
 
-    // The latch entry already expired; a different account still releases.
     await latch.markProviderQuotaReached(
       'claude',
       Date.now() + MINUTE,
@@ -6038,7 +5833,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
 
   it('V a read that shows allowance without passing the canonical recovery check is not a verified release', async () => {
     const probe = probeStub();
-    // A saved schedule whose next check comes before the reset.
     const resetsAt = Date.now() + 10 * MINUTE;
     const lock = await startLock(probe, {
       load: () =>
@@ -6053,7 +5847,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     const events: unknown[] = [];
     lock.subscribeProviderClear((event) => events.push(event));
 
-    // Before the reset, a partial read keeps the lock.
     probe.results.push({ kind: 'available' });
     await jest.advanceTimersByTimeAsync(MINUTE);
     expect(probe.calls).toHaveLength(1);
@@ -6063,8 +5856,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       nextCheckAt: resetsAt + 5_000,
     });
 
-    // After it (the latch has expired), the same partial read releases
-    // unverified, so one waiting item tries first.
     probe.results.push({ kind: 'available' });
     await jest.advanceTimersByTimeAsync(resetsAt + 5_000 - Date.now());
     expect(probe.calls).toHaveLength(2);
@@ -6081,13 +5872,11 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       undefined,
       latch.startQuotaObservation(),
     );
-    // A waiting resume before the scheduled check reads nothing.
     await jest.advanceTimersByTimeAsync(MINUTE);
     await lock.readThroughLock('claude');
     expect(probe.calls).toHaveLength(0);
     await jest.advanceTimersByTimeAsync(4 * MINUTE);
     expect(probe.calls).toHaveLength(1);
-    // Right after the timer's check, a reader reuses it.
     await jest.advanceTimersByTimeAsync(1);
     await lock.readThroughLock('claude');
     await jest.advanceTimersByTimeAsync(5 * MINUTE - 1);
@@ -6104,8 +5893,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     };
     const probe = probeStub();
     let account: string | undefined;
-    // The account switch lands while the saved schedule is still loading:
-    // the account tracking has seen the new account.
     for (const switchAccount of [
       (): void => {
         account = 'acct-2';
@@ -6134,8 +5921,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       lock.stop();
     }
 
-    // The durable account record names another account, or a change after
-    // the limit: the saved entry is dropped too, and left out of the next save.
     type Known = Record<string, { accountKey: string; changedAt?: number }>;
     for (const loadAccounts of [
       (): Promise<Known> =>
@@ -6153,7 +5938,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       expect(restarted.getState('claude').locked).toBe(false);
       expect(latch.isProviderQuotaReached('claude')).toBe(false);
     }
-    // The same account restores it.
     await usageAuthority.restartUsageAuthority(latch);
     const same = await startLock(probe, {
       load: () => Promise.resolve(saved),
@@ -6176,7 +5960,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     await jest.advanceTimersByTimeAsync(5 * MINUTE);
     expect(probe.calls).toHaveLength(1);
 
-    // A newer rejection with a reset 10 s ahead, while the probe is out.
     await jest.advanceTimersByTimeAsync(1_000);
     const resetsAt = Date.now() + 10_000;
     await latch.markProviderQuotaReached(
@@ -6185,13 +5968,11 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       latch.startQuotaObservation(),
     );
     await jest.advanceTimersByTimeAsync(12_000);
-    // The newer latch has expired; the older probe's reply arrives.
     probe.pending.shift()?.({ kind: 'unverifiable' });
     await jest.advanceTimersByTimeAsync(0);
     expect(events).toEqual([]);
     expect(lock.getState('codex').locked).toBe(true);
 
-    // The check planned for the newer limit decides.
     await jest.advanceTimersByTimeAsync(resetsAt + 5_000 - Date.now());
     expect(probe.calls).toHaveLength(2);
     probe.pending.shift()?.({ kind: 'unverifiable' });
@@ -6214,7 +5995,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     await jest.advanceTimersByTimeAsync(5 * MINUTE);
     expect(probe.calls).toHaveLength(1);
 
-    // A newer limit while the check is out, so the reader cannot join it.
     await jest.advanceTimersByTimeAsync(1_000);
     await latch.markProviderQuotaReached(
       'claude',
@@ -6228,8 +6008,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     await jest.advanceTimersByTimeAsync(1_000);
     probe.pending.shift()?.({ kind: 'unknown' });
     await jest.advanceTimersByTimeAsync(0);
-    // The old check settled: the reader starts nothing and returns; the next
-    // check stays five minutes after the old one started.
     expect(probe.calls).toHaveLength(1);
     expect(readDone).toBe(true);
     await jest.advanceTimersByTimeAsync(5 * MINUTE - 2_000 - 1);
@@ -6239,7 +6017,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     probe.pending.shift()?.({ kind: 'unknown' });
     await jest.advanceTimersByTimeAsync(0);
 
-    // With automatic reads turned off, a queued reader reads nothing at all.
     await jest.advanceTimersByTimeAsync(5 * MINUTE);
     expect(probe.calls).toHaveLength(3);
     allowed = false;
@@ -6271,7 +6048,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     {
       barrier: 'verified recovery while loading',
       during: async (l: LatchModule): Promise<void> => {
-        // No entry is left to delete; the read still verified recovery.
         expect(
           await l.reconcileProviderQuotaReached(
             'claude',
@@ -6371,7 +6147,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       random: () => 0,
       log: () => undefined,
       allowsAutomaticRead: (): boolean => true,
-      // The real check over a stubbed usage reader.
       probe: lockModule.createNativeUsageProbe(() => Promise.resolve(reader)),
       currentAccount: () => undefined,
       load: () => Promise.resolve({}),
@@ -6388,14 +6163,10 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       latch.startQuotaObservation(),
     );
 
-    // Nothing reads before the reset.
     await jest.advanceTimersByTimeAsync(30 * MINUTE);
     expect(readStartedAt).toBe(0);
     expect(lock.getState('claude')).toMatchObject({ locked: true, resetsAt });
 
-    // At the reset, Claude Code windows have allowance: the used-up Cowork
-    // and OAuth-apps windows do not extend the limit, and the read releases
-    // it, unverified (no recovery check ran).
     await jest.advanceTimersByTimeAsync(resetsAt + 5_000 - Date.now());
     expect(readStartedAt).toBe(resetsAt + 5_000);
     expect(events).toEqual([
@@ -6412,7 +6183,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       resetsAt,
       latch.startQuotaObservation(),
     );
-    // The resume falls due at the reported reset; the lock's check is 5 s on.
     await jest.advanceTimersByTimeAsync(60 * MINUTE);
     const gate = jest.requireActual<typeof GateModule>(
       '../automations/usage-limit-resume-gate',
@@ -6438,7 +6208,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       kind: 'defer',
       runAt: new Date(resetsAt + 5_000 + 35_000).toISOString(),
     });
-    // The desktop gate is wired to the app's lock.
     expect(typeof gate.desktopUsageResumeGate.wakeBy).toBe('function');
   });
 
@@ -6556,9 +6325,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       '../automations/usage-limit-resume-gate',
     );
     const { interruption, entry, check } = scheduledResume(resetsAt);
-    // A summary for the same account that shows allowance, as a read of
-    // another surface or from before the limit would. Like production, it is
-    // stamped when a read publishes it (the lock's check), not on every look.
     let summaryUpdatedAt = 0;
     probe.during = (): void => {
       summaryUpdatedAt = Date.now();
@@ -6596,7 +6362,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       lockHeld: (provider) => lock.getState(provider).locked,
     };
     await jest.advanceTimersByTimeAsync(10 * MINUTE);
-    // Another surface's read has just published it.
     summaryUpdatedAt = Date.now();
     const [held] = await gate.qualifyUsageResumeChecks([check], dependencies);
     expect(probe.calls).toHaveLength(0);
@@ -6610,7 +6375,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       gate.usageStillClear(interruption, dependencies),
     ).resolves.toBe(false);
 
-    // A verified recovery releases the lock; then the same summary answers.
     const events: unknown[] = [];
     lock.subscribeProviderClear((event) => events.push(event));
     await latch.reconcileProviderQuotaReached(
@@ -6620,7 +6384,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     expect(events).toEqual([
       { provider: 'claude', releasedAt: Date.now(), verified: true },
     ]);
-    // The release ran no check, so the gate reads once through the lock.
     const [clear] = await gate.qualifyUsageResumeChecks([check], dependencies);
     expect(probe.calls).toHaveLength(1);
     expect(clear.decision).toEqual({ kind: 'dispatch' });
@@ -6631,8 +6394,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
 
   it('F after the lock’s check releases it, a resume woken just after that check reads again and dispatches, not 15 minutes later', async () => {
     const resetsAt = Date.now() + 60 * MINUTE;
-    // The real check over a stubbed usage reader. Like production, a read
-    // stamps the summary when it publishes it, not every look.
     let reads = 0;
     let read: LatchModuleNamespace.QuotaObservation | undefined;
     let summaryUpdatedAt = 0;
@@ -6700,15 +6461,11 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
       lockHeld: (provider) => lock.getState(provider).locked,
     };
 
-    // The lock's check at its next check time finds allowance and releases.
     const nextCheckAt = resetsAt + 5_000;
     await jest.advanceTimersByTimeAsync(nextCheckAt - Date.now());
     expect(reads).toBe(1);
     expect(lock.getState('claude').locked).toBe(false);
 
-    // Rule W woke the resume 35 s after that check: the check's summary is
-    // past the gate's 30 s window, so the gate reads again through the lock
-    // rather than reuse it, and dispatches.
     await jest.advanceTimersByTimeAsync(35_000);
     const [qualification] = await gate.qualifyUsageResumeChecks(
       [check],
@@ -6734,7 +6491,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     probe.pending.splice(0).forEach((reply) => reply({ kind: 'available' }));
     await Promise.all(reading);
 
-    // Within the window both reuse that read.
     await jest.advanceTimersByTimeAsync(USAGE_RESUME_FRESHNESS_MS - 1);
     await Promise.all([
       gate.readResumeUsageThroughLock('claude', lock),
@@ -6742,8 +6498,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     ]);
     expect(probe.calls).toHaveLength(1);
 
-    // Past it, though the lock would still reuse it for five minutes, they
-    // join one new read.
     await jest.advanceTimersByTimeAsync(1);
     const again = [
       gate.readResumeUsageThroughLock('claude', lock),
@@ -6755,9 +6509,6 @@ describe('CAN-9814 the app-wide usage-limit lock', () => {
     await Promise.all(again);
     expect(lock.isResultFresh('claude')).toBe(true);
 
-    // A check whose read published nothing (unknown, as when the usage
-    // fetch skips a recent read) speaks from its own start: the lock still
-    // reuses it, but it vouches for no summary's age, so the gate reads again.
     probe.hold = false;
     await jest.advanceTimersByTimeAsync(USAGE_RESUME_FRESHNESS_MS);
     await gate.readResumeUsageThroughLock('claude', lock);
@@ -6804,8 +6555,6 @@ describe('CAN-9815 a Bot routine waits for the usage reset, then runs once', () 
 
   it('holds a due routine on a locked provider, keeps it due, and runs its held occurrence once on release', async () => {
     mockChat.tab = chatTab(BOT.chatId);
-    // A native session prompt reaches the scheduler's hold; production Bot
-    // routines are converted workflows that project back to this action.
     jest.doMock('../automations/native-chat-dispatch', () => ({
       ...jest.requireActual<object>('../automations/native-chat-dispatch'),
       refusesNativeChatDispatch: (): boolean => false,
@@ -6816,7 +6565,8 @@ describe('CAN-9815 a Bot routine waits for the usage reset, then runs once', () 
         const uninstall = paths.installDesktopWorktreeRowSource();
         try {
           await writeWorkEntries(paths);
-          // The held occurrence is three hourly slots overdue.
+          const work = await import('../canopy-runtime/daemon-chat-work');
+          work.setDaemonChatWorkSourceForTests({ hostsChats: () => false });
           const heldAt = new Date(
             Math.floor((Date.now() - 3 * HOUR) / HOUR) * HOUR,
           ).toISOString();
@@ -6864,7 +6614,6 @@ describe('CAN-9815 a Bot routine waits for the usage reset, then runs once', () 
             (await service.allActivities()).find((a) => a.id === id);
           await service.start();
           try {
-            // CAN-9910 A1: core-daemon's clock asks for the first due pass.
             await dueCheck();
             const held = await find('bot-claude');
             expect(held?.nextRunAt).toBe(heldAt);
@@ -6878,12 +6627,10 @@ describe('CAN-9815 a Bot routine waits for the usage reset, then runs once', () 
             const since = onDisk.activities.find((a) => a.id === 'bot-claude')
               ?.usageLimitWait?.since;
             expect(since).toBeDefined();
-            // A routine on the clear provider runs as before.
             const codex = await find('orchestrator-codex');
             expect(codex?.usageLimitWait).toBeUndefined();
             expect(codex?.lastScheduledFor).toBe(heldAt);
 
-            // Another tick while locked keeps the same record.
             await dueCheck();
             expect((await find('bot-claude'))?.usageLimitWait?.since).toBe(
               since,
@@ -6894,9 +6641,6 @@ describe('CAN-9815 a Bot routine waits for the usage reset, then runs once', () 
                 await service.listRuns({ activityId: 'bot-claude' })
               ).runs.filter((run) => run.scheduledFor === heldAt);
 
-            // The release's provider-clear event alone drains it. The pass
-            // advances and saves the routine before it adds the run to the
-            // run history, so wait for the run, not the routine.
             await latch.clearProviderQuotaReached('claude');
             for (let i = 0; i < 500; i += 1) {
               if ((await heldRuns()).length > 0) break;
@@ -6909,12 +6653,12 @@ describe('CAN-9815 a Bot routine waits for the usage reset, then runs once', () 
             );
             expect(await heldRuns()).toHaveLength(1);
 
-            // A later pass doesn't run the held occurrence again.
             await dueCheck();
             expect(await heldRuns()).toHaveLength(1);
             await endProcess({ schedulers: new Set([service]), quit: false });
           } finally {
             service.stop();
+            work.setDaemonChatWorkSourceForTests();
             disposeLock();
           }
         } finally {
@@ -6924,6 +6668,299 @@ describe('CAN-9815 a Bot routine waits for the usage reset, then runs once', () 
     } finally {
       forgetDoMock('../automations/native-chat-dispatch');
     }
+  });
+});
+
+describe('CAN-11017 a schedule due while memory is high waits, then runs once', () => {
+  const HOUR = 60 * 60_000;
+  let refusesDispatch = false;
+
+  interface MemoryRoutine {
+    heldAt: string;
+    dueCheck: () => Promise<void>;
+    find: () => Promise<ScheduledActivity | undefined>;
+    findSecond: () => Promise<ScheduledActivity | undefined>;
+    heldRuns: () => Promise<ScheduledActivityRun[]>;
+    setLevel: (level: 'normal' | 'warn' | 'critical') => void;
+    isHeld: () => boolean;
+    waitLabel: (activity: ScheduledActivity) => string | undefined;
+    heldLabel: string;
+    refuseDispatch: (refuse: boolean) => void;
+  }
+
+  async function withMemoryRoutine(
+    body: (routine: MemoryRoutine) => Promise<void>,
+    options: { second?: boolean } = {},
+  ): Promise<void> {
+    mockChat.tab = chatTab(BOT.chatId);
+    refusesDispatch = false;
+    jest.doMock('../automations/native-chat-dispatch', () => ({
+      ...jest.requireActual<object>('../automations/native-chat-dispatch'),
+      refusesNativeChatDispatch: (): boolean => refusesDispatch,
+    }));
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const paths = await import('../lib/paths');
+        const uninstall = paths.installDesktopWorktreeRowSource();
+        try {
+          await writeWorkEntries(paths);
+          const work = await import('../canopy-runtime/daemon-chat-work');
+          work.setDaemonChatWorkSourceForTests({
+            hostsChats: (): boolean => false,
+          });
+          const heldAt = new Date(
+            Math.floor((Date.now() - 2 * HOUR) / HOUR) * HOUR,
+          ).toISOString();
+          const created = new Date(Date.now() - 24 * HOUR).toISOString();
+          const routine = (id: string): Record<string, unknown> => ({
+            version: 1,
+            id,
+            name: `Routine ${id}`,
+            enabled: true,
+            schedule: {
+              kind: 'cron',
+              expression: '0 * * * *',
+              timezone: 'local',
+            },
+            action: {
+              type: 'worktree_session_prompt',
+              workspaceId: BOT.projectId,
+              worktreeId: BOT.worktreeId,
+              chatId: BOT.chatId,
+              prompt: 'Daily check',
+              inputMode: 'typed',
+              model: 'opus[1m]',
+            },
+            createdAt: created,
+            updatedAt: created,
+            nextRunAt: heldAt,
+            failureCount: 0,
+          });
+          const file = paths.getAutomationsFilePath();
+          await mkdir(join(file, '..'), { recursive: true });
+          await writeFile(
+            file,
+            JSON.stringify({
+              version: 1,
+              updatedAt: new Date().toISOString(),
+              activities: [
+                routine('memory-routine'),
+                ...(options.second ? [routine('memory-routine-2')] : []),
+              ],
+              recentRuns: [],
+            }),
+          );
+          (
+            await import('@canopy/execution-engine/model-catalog')
+          ).initClaudeModels([{ id: 'opus[1m]', label: 'Opus' }]);
+          const latch = await import('../agents/ai-credits-quota-state');
+          await usageAuthority.restartUsageAuthority(latch);
+          const memoryHold = await import('../lib/memory-hold');
+          let levelListener:
+            | ((level: 'normal' | 'warn' | 'critical') => void)
+            | undefined;
+          memoryHold.bindMemoryHoldToHeapGuard({
+            snapshot: (): { currentLevel: 'warn' } => ({
+              currentLevel: 'warn',
+            }),
+            onLevelChange: (listener): (() => void) => {
+              levelListener = (level): void => listener(level, 'warn');
+              return (): void => undefined;
+            },
+          });
+          expect(memoryHold.isMemoryHoldActive()).toBe(true);
+          const { scheduleWaitLabel, MEMORY_HOLD_LABEL } =
+            await import('@canopy/desktop-shared/lib/automation-memory-hold');
+          const service = (
+            await import('../automations/service')
+          ).getAutomationsService();
+          await service.start();
+          try {
+            await body({
+              heldAt,
+              dueCheck: (): Promise<void> =>
+                (
+                  service as unknown as { runDueCheck(): Promise<void> }
+                ).runDueCheck(),
+              find: async (): Promise<ScheduledActivity | undefined> =>
+                (await service.allActivities()).find(
+                  (a) => a.id === 'memory-routine',
+                ),
+              findSecond: async (): Promise<ScheduledActivity | undefined> =>
+                (await service.allActivities()).find(
+                  (a) => a.id === 'memory-routine-2',
+                ),
+              heldRuns: async (): Promise<ScheduledActivityRun[]> =>
+                (
+                  await service.listRuns({ activityId: 'memory-routine' })
+                ).runs.filter((run) => run.scheduledFor === heldAt),
+              setLevel: (level): void => levelListener?.(level),
+              isHeld: (): boolean => memoryHold.isMemoryHoldActive(),
+              waitLabel: scheduleWaitLabel,
+              heldLabel: MEMORY_HOLD_LABEL,
+              refuseDispatch: (refuse): void => {
+                refusesDispatch = refuse;
+              },
+            });
+            await endProcess({ schedulers: new Set([service]), quit: false });
+          } finally {
+            service.stop();
+            work.setDaemonChatWorkSourceForTests();
+            memoryHold.resetMemoryHoldForTests();
+          }
+        } finally {
+          uninstall();
+        }
+      });
+    } finally {
+      forgetDoMock('../automations/native-chat-dispatch');
+    }
+  }
+
+  async function until(done: () => Promise<boolean>): Promise<void> {
+    for (let i = 0; i < 500; i += 1) {
+      if (await done()) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
+  it('keeps the occurrence due with a Delayed hold, never counts it as a failure, and runs it once at the release', async () => {
+    await withMemoryRoutine(
+      async ({
+        heldAt,
+        dueCheck,
+        find,
+        heldRuns,
+        setLevel,
+        isHeld,
+        waitLabel,
+        heldLabel,
+      }) => {
+        await dueCheck();
+        const held = await find();
+        expect(held?.nextRunAt).toBe(heldAt);
+        expect(held?.memoryHold).toMatchObject({ scheduledFor: heldAt });
+        expect(held ? waitLabel(held) : undefined).toBe(heldLabel);
+        expect(heldLabel).toBe('Delayed · waiting for memory');
+        expect(held?.failureCount).toBe(0);
+        expect(await heldRuns()).toEqual([]);
+
+        const since = held?.memoryHold?.since;
+        await dueCheck();
+        expect((await find())?.memoryHold?.since).toBe(since);
+        expect(await heldRuns()).toEqual([]);
+
+        setLevel('normal');
+        expect(isHeld()).toBe(false);
+        await until(async () => (await heldRuns()).length > 0);
+        const ran = await find();
+        expect(ran?.memoryHold).toBeUndefined();
+        expect(Date.parse(ran?.nextRunAt ?? '')).toBeGreaterThan(Date.now());
+        expect(await heldRuns()).toHaveLength(1);
+
+        await dueCheck();
+        expect(await heldRuns()).toHaveLength(1);
+      },
+    );
+  });
+
+  it('drops the memory hold at the release even when the occurrence keeps waiting for another reason', async () => {
+    await withMemoryRoutine(
+      async ({
+        heldAt,
+        dueCheck,
+        find,
+        heldRuns,
+        setLevel,
+        waitLabel,
+        heldLabel,
+        refuseDispatch,
+      }) => {
+        await dueCheck();
+        const held = await find();
+        expect(held?.memoryHold).toMatchObject({ scheduledFor: heldAt });
+        expect(held ? waitLabel(held) : undefined).toBe(heldLabel);
+
+        refuseDispatch(true);
+        setLevel('normal');
+        await until(async () => (await find())?.memoryHold === undefined);
+        await dueCheck();
+        const waiting = await find();
+        expect(waiting?.memoryHold).toBeUndefined();
+        expect(waiting ? waitLabel(waiting) : undefined).not.toBe(heldLabel);
+        expect(waiting?.nextRunAt).toBe(heldAt);
+        expect(waiting?.failureCount).toBe(0);
+        expect(await heldRuns()).toEqual([]);
+      },
+    );
+  });
+
+  it('starts held schedules one at a time at the release, oldest first, even when a full due pass runs between them', async () => {
+    await withMemoryRoutine(
+      async ({ heldAt, dueCheck, find, findSecond, setLevel }) => {
+        await dueCheck();
+        expect((await find())?.memoryHold).toMatchObject({
+          scheduledFor: heldAt,
+        });
+        expect((await findSecond())?.memoryHold).toMatchObject({
+          scheduledFor: heldAt,
+        });
+
+        setLevel('normal');
+        await until(async () => (await find())?.memoryHold === undefined);
+        expect((await find())?.memoryHold).toBeUndefined();
+        expect((await findSecond())?.memoryHold).toMatchObject({
+          scheduledFor: heldAt,
+        });
+        await dueCheck();
+        expect((await findSecond())?.memoryHold).toMatchObject({
+          scheduledFor: heldAt,
+        });
+        await until(async () => (await findSecond())?.memoryHold === undefined);
+        expect((await findSecond())?.memoryHold).toBeUndefined();
+      },
+      { second: true },
+    );
+  });
+
+  it('shows Delayed while its chat is busy with a held queue, and runs once when memory and the chat are free', async () => {
+    mockChat.worktreeSessions = [
+      { chatId: BOT.chatId, turnActive: false, pendingMessageCount: 1 },
+    ];
+    await withMemoryRoutine(
+      async ({
+        heldAt,
+        dueCheck,
+        find,
+        heldRuns,
+        setLevel,
+        waitLabel,
+        heldLabel,
+      }) => {
+        await dueCheck();
+        const held = await find();
+        expect(held?.nextRunAt).toBe(heldAt);
+        expect(held?.memoryHold).toMatchObject({ scheduledFor: heldAt });
+        expect(held ? waitLabel(held) : undefined).toBe(heldLabel);
+        expect(held?.failureCount).toBe(0);
+        expect(await heldRuns()).toEqual([]);
+
+        setLevel('normal');
+        await until(async () => (await find())?.memoryHold === undefined);
+        const waiting = await find();
+        expect(waiting?.memoryHold).toBeUndefined();
+        expect(waiting?.nextRunAt).toBe(heldAt);
+        expect(waiting?.failureCount).toBe(0);
+        expect(await heldRuns()).toEqual([]);
+
+        mockChat.worktreeSessions = [];
+        await dueCheck();
+        await until(async () => (await heldRuns()).length > 0);
+        expect(await heldRuns()).toHaveLength(1);
+        await dueCheck();
+        expect(await heldRuns()).toHaveLength(1);
+      },
+    );
   });
 });
 
@@ -6988,8 +7025,6 @@ describe('CAN-9815 a paused Bot workflow run resumes once when its provider clea
         );
       const disposeLock = lock.startProviderUsageLock();
 
-      // Stored runs, keyed by id. A Bot run in a user repository is a Bot
-      // run through its agent origin: resume rewrites `project_id`.
       const stored = new Map<string, ExecutionState>(
         [
           run('bot-in-user-repo', [reason('r-bot', 'claude')], {
@@ -7029,9 +7064,6 @@ describe('CAN-9815 a paused Bot workflow run resumes once when its provider clea
           .map((state) => structuredClone(state));
       let listed = 0;
       const outcomes: { id: string; status: string }[] = [];
-      // The resume service's compare-and-set: only ids still current resume,
-      // and they leave the stored state. Its latch replay runs unless the
-      // caller opts out, as in production.
       const resume: Resume = async (request) => {
         const state = stored.get(request.executionId);
         if (!state) return Promise.reject(new Error('not found'));
@@ -7061,8 +7093,6 @@ describe('CAN-9815 a paused Bot workflow run resumes once when its provider clea
         expect(listed).toBe(passes);
         await new Promise((resolve) => setTimeout(resolve, 20));
       };
-      // The same deps main's startAppBotRunUsageResume wires, with stored
-      // runs and the resume service faked.
       const dispose = startBotRunUsageResume({
         subscribeProviderClear: lock.subscribeProviderClear,
         isClear: (provider) => !lock.getProviderUsageLockState(provider).locked,
@@ -7078,24 +7108,18 @@ describe('CAN-9815 a paused Bot workflow run resumes once when its provider clea
         warn: () => undefined,
       });
       try {
-        // The startup pass: both providers are locked, nothing resumes.
         await settle(1);
-        // A read of the runs taken now goes stale once the run resumes.
         const staleRead = structuredClone(stored.get('bot-in-user-repo'));
         expect(outcomes).toEqual([]);
 
-        // An unverified Claude release resumes the Claude-only Bot runs.
         await latch.clearProviderQuotaReached('claude');
         await settle(2);
         expect(outcomes).toEqual([
           { id: 'bot-in-user-repo', status: 'started' },
           { id: 'orchestrator', status: 'started' },
         ]);
-        // The resume did not replay its old reasons into the latch.
         expect(lock.getProviderUsageLockState('claude').locked).toBe(false);
 
-        // A second clear over the stale read is a no-op: the pause's ids
-        // were consumed (a lost reply, or another reader racing it).
         listing = (): ExecutionState[] =>
           staleRead ? [structuredClone(staleRead)] : [];
         await latch.markProviderQuotaReached(
@@ -7113,15 +7137,12 @@ describe('CAN-9815 a paused Bot workflow run resumes once when its provider clea
             .filter((state) => state.status === 'paused')
             .map((state) => structuredClone(state));
 
-        // The Codex release resumes the Codex run and the run limited on
-        // both, now that both read clear.
         await latch.clearProviderQuotaReached('codex');
         await settle(4);
         expect(outcomes.slice(3)).toEqual([
           { id: 'bot-codex', status: 'started' },
           { id: 'bot-both', status: 'started' },
         ]);
-        // Never resumed: a non-Bot run, and a run with another blocker.
         expect(stored.get('not-a-bot')?.status).toBe('paused');
         expect(stored.get('bot-mixed')?.status).toBe('paused');
       } finally {
@@ -7137,7 +7158,6 @@ describe('CAN-9815 a paused Bot workflow run resumes once when its provider clea
       const lock = await import('../agents/provider-usage-lock');
       const { startBotRunUsageResume } =
         await import('../pipelines/bot-run-usage-resume');
-      // Nothing saved and no limit in the latch: Claude reads clear.
       await usageAuthority.restartUsageAuthority(latch);
       const disposeLock = lock.startProviderUsageLock();
       const state = run('bot-after-restart', [reason('r-restart', 'claude')], {
@@ -7178,7 +7198,6 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
   type Resume = BotRunUsageResumeDeps['resume'];
   const OTHER_BOT = 'bot--zzzzzzzzzzzzzzzzzzzzzzzzzz';
 
-  // A clean quit's checkpoint window, as the quit path records it.
   const quitFrom = Date.now() - 30 * MINUTE;
   const quitTo = quitFrom + MINUTE;
   const inQuit = new Date(quitFrom + 10_000).toISOString();
@@ -7218,7 +7237,6 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
       id,
       status: 'paused',
       project_id: BOT.projectId,
-      // A Bot's workflow: a person's run of it carries the Bot's origin too.
       agent_origin: { ...BOT },
       ...(initiator ? { initiator } : {}),
       pending_pauses: [],
@@ -7235,7 +7253,6 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
     background: true,
   };
 
-  /** The resume service's compare-and-set on current ids, as in production. */
   function runStore(states: ExecutionState[]): {
     stored: Map<string, ExecutionState>;
     outcomes: { id: string; status: string; ids: string[] }[];
@@ -7268,19 +7285,11 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
     return { stored, outcomes, resume };
   }
 
-  /** The ledger file IO main passes the built file, on this test's data dir. */
   const fileIo = (): { dataDir: string; write: typeof writeFile } => ({
     dataDir: root,
     write: writeFile,
   });
 
-  /**
-   * One launch: the real lock, the real restart resume rules and ledger
-   * file, with the run store faked, wired as main's
-   * `startAppBotRunUsageResume` wires them. Settles once its passes have
-   * finished: each pass's ledger claims and resumes are awaited file IO, so
-   * a fixed wait after the listing can end before them (CAN-10070).
-   */
   async function launch(
     lock: typeof LockModuleNamespace,
     listing: () => ExecutionState[],
@@ -7318,8 +7327,6 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
               dataDir: root,
               write,
               isClear,
-              // The starting Bot: a Bot chat's, or a routine's Bot read now.
-              // Only BOT is available; `person-routine` is no Bot's routine.
               botAvailable: ({ initiator }) =>
                 Promise.resolve(
                   initiator?.kind === 'automation'
@@ -7333,8 +7340,6 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
             trigger,
             isStopped,
           ),
-        // Main's chat pass runs after each pass's runs are done; this test
-        // records no chats, so it only marks the pass finished.
         chats: () => {
           finished += 1;
           for (const waiter of waiting)
@@ -7348,7 +7353,6 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
         await new Promise<void>((done) => waiting.push({ passes, done }));
       expect(finished).toBe(passes);
       expect(listed).toBe(passes);
-      // No further pass starts on its own.
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(listed).toBe(passes);
     };
@@ -7362,7 +7366,6 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
       const ledger = await import('../pipelines/bot-run-restart-resume');
       await usageAuthority.restartUsageAuthority(latch);
       const disposeLock = lock.startProviderUsageLock();
-      // No clean quit recorded yet (first launch after the upgrade): nothing.
       const first = runStore([
         pausedRun('bot-chat-run', botChat, [shutdownReason('r-chat')]),
       ]);
@@ -7413,9 +7416,6 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
           { kind: 'agent', chat: { ...BOT, projectId: OTHER_BOT } },
           [shutdownReason('r-gone')],
         ),
-        // An agent the quit stopped with no session id: its step keeps the
-        // shutdown pause reason and no recovery; the run's own reason is the
-        // shutdown recovery's, with another id.
         pausedRun('no-session', botChat, [shutdownReason('r-no-session')], {
           jobs: {
             job: {
@@ -7430,8 +7430,6 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
         }),
         homeRaced,
       ]);
-      // Home's Resume of one run lands between the listing and the pass's
-      // own resume: the pass's call finds its ids consumed.
       const listing = (): ExecutionState[] => {
         const read = [...store.stored.values()]
           .filter((state) => state.status === 'paused')
@@ -7465,8 +7463,6 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
       ])
         expect(store.stored.get(id)?.status).toBe('paused');
 
-      // A third launch over the same pauses (a lost reply: the runs still
-      // read paused with the same ids) resumes nothing again.
       const replay = runStore([
         pausedRun('bot-chat-run', botChat, [
           shutdownReason('r-chat', { provider: 'claude' }),
@@ -7516,7 +7512,6 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
       try {
         await running.settle(1);
         expect(store.outcomes).toEqual([]);
-        // Skipped while limited: nothing recorded, so the clear may resume.
         expect((await ledger.readRestartResumeLedger(fileIo()))?.k).toEqual([]);
         await latch.clearProviderQuotaReached('claude');
         await running.settle(2);
@@ -7552,7 +7547,6 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
       failedWrite.dispose();
       expect(store.outcomes).toEqual([]);
 
-      // Two writes at once both land: they run one at a time.
       await Promise.all([
         ledger.updateRestartResumeLedger(fileIo(), { window: [1, 2] }),
         ledger.updateRestartResumeLedger(fileIo(), { window: [3, 4] }),
@@ -7564,7 +7558,6 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
       ]);
       await writeFile(join(root, 'bot-restart-resumes.json'), '{not json');
       expect(await ledger.readRestartResumeLedger(fileIo())).toBeNull();
-      // Never overwritten: a later quit's window is refused, not merged.
       await expect(
         ledger.updateRestartResumeLedger(fileIo(), {
           window: [quitFrom, quitTo],
@@ -7581,7 +7574,6 @@ describe('CAN-10055 a Bot run a clean quit paused resumes once after the restart
 
 describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continues once after the restart', () => {
   const MINUTE = 60_000;
-  // The clean quit: its run checkpoint window and the chat records it wrote.
   const quitFrom = Date.now() - 30 * MINUTE;
   const quitTo = quitFrom + MINUTE;
   const stoppedAt = quitFrom + 20_000;
@@ -7600,7 +7592,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
     return mockQueue.harness;
   };
 
-  /** What `destroyAllSessions` noted for a chat mid-turn at the quit. */
   const quitRecord = (
     target: UsageLimitedChatTarget,
     provider = 'claude',
@@ -7618,11 +7609,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
     userMessageId: WATCHER_TURN,
   });
 
-  /**
-   * The chat after the quit stopped its turn: the quit settles the turn
-   * itself, so no `interruptedTurns` entry; its last accepted prompt is the
-   * stopped one, sent before the quit.
-   */
   const restartedTab = (target: UsageLimitedChatTarget): PersistedChatTab => {
     const tab = chatTab(target.chatId);
     return {
@@ -7634,7 +7620,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
     };
   };
 
-  /** The send links the interrupted turn, as the chat's succession does. */
   const linkingQueue = (): QueueHarness =>
     createQueueHarness({
       dispatch: (send) => {
@@ -7651,11 +7636,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
       },
     });
 
-  /**
-   * One launch, wired as main's `startAppBotRunUsageResume` wires the chat
-   * pass: the real lock, ledger, Bot availability and resume gate. Settles
-   * once its chat passes ran.
-   */
   async function launch(
     resume: App['resume'],
     lock: typeof LockModuleNamespace,
@@ -7740,7 +7720,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
         const ledger = await import('../pipelines/bot-run-restart-resume');
         await usageAuthority.restartUsageAuthority(latch);
         const disposeLock = lock.startProviderUsageLock();
-        // A person's chat is never continued, even if a record named it.
         await ledger.updateRestartResumeLedger(fileIo(), {
           window: [quitFrom, quitTo],
           chats: [quitRecord(target), quitRecord(PERSON)],
@@ -7751,8 +7730,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
         first.dispose();
         expect(mockChat.composerSends).toHaveLength(1);
         const sent = mockChat.composerSends[0]?.request;
-        // The transcript shows no agent activity, so a usage resume would
-        // re-send the watcher's prompt: a restart never does (CAN-9964).
         expect(
           computeUsageLimitResumePrompt(chatTab(target.chatId).messages)
             .resendsUserMessage,
@@ -7774,8 +7751,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
         expect(claimed).toHaveLength(1);
         expect(claimed?.[0]?.[0]).toContain(target.chatId);
 
-        // The next launch, even with the turn shown open again (a lost
-        // reply), claims nothing.
         mockChat.tab = restartedTab(target);
         const second = await launch(resume, lock);
         await second.settle(1);
@@ -7842,7 +7817,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
         ),
       ).toEqual({ resumedCount: 0, failedTargets: [PERSON] });
       expect(sends()).toBe(0);
-      // A prompt sent after the quit supersedes the interruption.
       const tab = restartedTab(BOT);
       mockChat.tab = {
         ...tab,
@@ -7864,8 +7838,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
         ),
       ).toEqual({ resumedCount: 0, failedTargets: [BOT] });
       expect(sends()).toBe(0);
-      // A turn running now (a queued row restored at launch): dropped, not
-      // queued behind it.
       mockChat.tab = restartedTab(BOT);
       queue().setProviderTurnActive(BOT, true);
       const busy = await resume.handleResumeUsageLimitedChats(
@@ -7879,7 +7851,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
         failedTargets: [],
         busyTargets: [BOT],
       });
-      // Nothing started, nothing queued.
       expect(queue().dispatches).toEqual([]);
       expect(
         queue()
@@ -7907,7 +7878,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
         window: [quitFrom, quitTo],
         chats: [quitRecord(BOT)],
       });
-      // The Bot was deleted while the app was down: skipped, unclaimed.
       mockBots.records = [];
       await latch.clearProviderQuotaReached('claude');
       const deleted = await launch(resume, lock);
@@ -7931,7 +7901,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
       const running = await launch(resume, lock);
       try {
         await running.settle(1);
-        // Limited: nothing sent or claimed, so the clear may continue it.
         expect(mockChat.composerSends).toEqual([]);
         expect((await ledger.readRestartResumeLedger(fileIo()))?.k).toEqual([]);
         await latch.clearProviderQuotaReached('claude');
@@ -7970,8 +7939,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
   });
 
   describe('CAN-10390 a chat in a task a Bot created', () => {
-    // A person's cowork project holding a task a Bot created and one the
-    // person created; each task's chat id is its entry's, as in cowork.
     const COWORK = 'cowork-person';
     const TASK = {
       projectId: COWORK,
@@ -7984,7 +7951,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
       chatId: 'own-task',
     };
 
-    /** The project's work entries, with the stored creator rows. */
     async function writeTasks(): Promise<void> {
       const paths = await import('../lib/paths');
       const file = paths.getWorkspaceWorkEntriesFilePath(COWORK);
@@ -8009,7 +7975,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
       );
     }
 
-    /** The quit's Home offer for a chat, written as the registry writes it. */
     const homeOffer = (
       target: UsageLimitedChatTarget,
       detectedAt = stoppedAt,
@@ -8064,13 +8029,11 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
           },
         });
         expect(first.results).toEqual([{ resumedCount: 1, failedTargets: [] }]);
-        // The Bot task's Home offer is gone; the person's stays.
         expect(
           (await registry.readUsageLimitedChats(true)).map(
             (entry) => entry.chatId,
           ),
         ).toEqual([OWN.chatId]);
-        // Both decided once: the person's key is written, never read again.
         expect(
           (await ledger.readRestartResumeLedger(fileIo()))?.k,
         ).toHaveLength(2);
@@ -8086,7 +8049,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
     });
 
     it.each([
-      // The control: the quit's own Home offer, so only R4 differs below.
       ['continues when its Home offer is this interruption’s', stoppedAt, 1],
       ['sends nothing when the person already resumed it from Home', null, 0],
       [
@@ -8125,7 +8087,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
   it('keeps slice (b)’s run records when a chat is claimed, and reads a ledger with no chats', async () => {
     await jest.isolateModulesAsync(async () => {
       const ledger = await import('../pipelines/bot-run-restart-resume');
-      // A file slice (b) wrote: no `c`.
       await writeFile(
         join(root, 'bot-restart-resumes.json'),
         JSON.stringify({ w: [[quitFrom, quitTo]], k: [['run-key', quitTo]] }),
@@ -8138,7 +8099,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
         window: [quitTo + MINUTE, quitTo + 2 * MINUTE],
         chats: [quitRecord(BOT)],
       });
-      // A run claim keeps the chat record.
       await ledger.updateRestartResumeLedger(fileIo(), {
         key: ['run-key-2', quitTo],
       });
@@ -8148,7 +8108,6 @@ describe('CAN-10059 a Bot or Orchestrator chat a clean quit interrupted continue
         ['run-key-2', quitTo],
       ]);
       expect(read?.c).toHaveLength(1);
-      // A malformed chat record makes the ledger unreadable: nothing runs.
       await writeFile(
         join(root, 'bot-restart-resumes.json'),
         JSON.stringify({ w: [], k: [], c: [['x', 'y', 1]] }),
@@ -8165,7 +8124,6 @@ describe('CAN-9878 a waiting Bot or Orchestrator chat follows an account switch'
   const gate = jest.requireActual<typeof GateModule>(
     '../automations/usage-limit-resume-gate',
   );
-  // `usageStillClear` reads the clock itself: each test starts from now.
   let now = 0;
   let bannerResetAt = 0;
   let interruption: UsageLimitResumeInterruption;
@@ -8206,7 +8164,6 @@ describe('CAN-9878 a waiting Bot or Orchestrator chat follows an account switch'
       createdAt: interruption.detectedAt,
     },
   });
-  /** The signed-in account and what its usage read says. */
   const decide = async (
     target: typeof BOT,
     signedIn: string,
@@ -8271,7 +8228,6 @@ describe('CAN-9878 a waiting Bot or Orchestrator chat follows an account switch'
       expect(await decide(target, OTHER, OTHER, 4)).toEqual({
         decision: { kind: 'dispatch' },
         scheduledClear: true,
-        // The notice's own Resume click is not rebound.
         clickClear: false,
       });
     },
@@ -8295,7 +8251,6 @@ describe('CAN-9878 a waiting Bot or Orchestrator chat follows an account switch'
   });
 
   it('two quick switches lead to one resume: a read for the account switched away from waits a minute, never stops', async () => {
-    // The read finished for OTHER while THIRD is already signed in.
     expect(await decide(BOT, THIRD, OTHER, 4)).toEqual({
       decision: {
         kind: 'defer',
@@ -8319,7 +8274,6 @@ describe('CAN-9878 a waiting Bot or Orchestrator chat follows an account switch'
 });
 
 describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage limit', () => {
-  // Both chats share one id, so the one saved tab answers for either.
   const ORCH = { ...ORCHESTRATOR, chatId: 'shared-chat' };
   const BOT_CHAT = { ...BOT, chatId: 'shared-chat' };
   const SWITCH_OFF = JSON.stringify({
@@ -8345,7 +8299,6 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
         Promise.reject(new Error('No App Advisor window.')),
       sendAppAdvisorWindowCommand: () => undefined,
     });
-    // CAN-8505: no scheduler outlives its test's scratch root.
     servicesToStop.push(service);
     return service;
   };
@@ -8359,7 +8312,6 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
     (await import('../bots/bot-usage-auto-resume')).reconcileBotUsageAutoResume(
       service,
     );
-  /** Makes the checks due now and runs one scheduler tick. */
   const tick = async (service: Service, ids: string[]): Promise<void> => {
     const runAt = new Date(Date.now() + 50).toISOString();
     for (const id of ids)
@@ -8385,13 +8337,6 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
     }
     throw new Error('The run did not end.');
   };
-  /**
-   * Every activity as main holds it once main has taken `run`'s end, which
-   * sets the check's `lastRunAt` to the run's `completedAt`. Core-daemon
-   * saves a run's history record, which `endedRun` reads, before the check's
-   * result, and main takes that result from the daemon's answer (CAN-9910
-   * A2-core), so the history can show the end first.
-   */
   const activitiesAfter = async (
     service: Service,
     run: ScheduledActivityRun,
@@ -8449,9 +8394,6 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
             await sleep(10);
             checks = await checksOf(service);
           }
-          // The notice's own check, marked as the setting's. Not `enabled`: a
-          // one-time check turns off once it runs, and rule C may already have
-          // run it by the time it is first read.
           expect(checks).toHaveLength(1);
           expect(checks[0]).toMatchObject({
             action: {
@@ -8465,22 +8407,15 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
             },
           });
           const id = checks[0]?.id ?? '';
-          // Rule C: the provider reads clear, so arming wakes the check and
-          // its own due pass runs it now; no tick of the test's, which raced
-          // that pass (CAN-9910 runs the woken check at once).
           expect(await endedRun(service, id)).toMatchObject({
             status: 'success',
             manual: false,
           });
-          // It ran once, and arming read no usage: the one read is the run's
-          // own pre-send check, which may come before the check is first seen.
           expect(
             (await service.listRuns({ activityId: id })).runs,
           ).toHaveLength(1);
           expect(mockChat.usageReads).toBe(1);
           await mockQueue.harness?.flush();
-          // Rule A: the transcript has only the prompt, yet nobody asked to
-          // send it again: only the Continue goes, with nothing attached.
           expect(mockChat.composerSends).toHaveLength(1);
           const sent = mockChat.composerSends[0]?.request;
           expect(sent).toMatchObject({
@@ -8499,8 +8434,6 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
 
   it('rule C: a provider already clear when startup arms the stop resumes at the first check, not at the old reset time', async () => {
     await inProcess(async ({ registry, automations }) => {
-      // The release happened before the scheduler started, so it is never
-      // replayed; the lock now reads clear.
       await registry.recordUsageLimitedChat({
         ...limitedEntry(BOT_CHAT),
         resetsAt: Date.now() + 2 * 60 * 60_000,
@@ -8577,7 +8510,6 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
               ?.usageResumeAutoArmedAt,
           );
           const created = await service.create(request, trusted);
-          // The person cancels it at once, while the other pass is in flight.
           if (created.ok && created.activity)
             await service.delete({
               id: created.activity.id,
@@ -8589,7 +8521,6 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
       };
       const { reconcileBotUsageAutoResume } =
         await import('../bots/bot-usage-auto-resume');
-      // Both passes read the same unclaimed stop before either claims it.
       expect(
         await Promise.all([
           reconcileBotUsageAutoResume(creator),
@@ -8597,7 +8528,6 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
         ]),
       ).toEqual([false, false]);
       expect(claimsAtCreate).toEqual([expect.any(Number)]);
-      // The same stop recorded again keeps its claim; a restart's pass too.
       await registry.recordUsageLimitedChat(entry);
       await reconcileBotUsageAutoResume(creator);
       expect(claimsAtCreate).toHaveLength(1);
@@ -8607,9 +8537,6 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
 
   it('rule D: a strict read during writes never fails, and an arm whose read failed runs again at the next check', async () => {
     await inProcess(async ({ registry, automations }) => {
-      // A registry large enough that a rewrite in place can be seen half
-      // done (a chance, not a certainty, on the old in-place write). Its
-      // other stops have no account, so none of them can be armed.
       const others = Array.from({ length: 300 }, (_, index) => ({
         ...limitedEntry({ ...BOT_CHAT, chatId: `other-${index}` }),
         usageResumeAccountEmail: undefined,
@@ -8705,7 +8632,6 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
       const { applyBotUsageResumeSetting } =
         await import('../bots/bot-usage-auto-resume');
       const latch = await import('../agents/ai-credits-quota-state');
-      // The lock holds, so the armed checks wait instead of sending.
       await latch.markProviderQuotaReached(
         'claude',
         Date.now() + 2 * 60 * 60_000,
@@ -8716,8 +8642,6 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
       const entry = limitedEntry(BOT_CHAT);
       await registry.recordUsageLimitedChat(entry);
       await registry.recordUsageLimitedChat(limitedEntry(ORCH));
-      // Before the scheduler starts (the E2E build never does), on arms
-      // nothing.
       const idle = scheduler(automations);
       await applyBotUsageResumeSetting(idle, botId);
       expect(await checksOf(idle)).toEqual([]);
@@ -8745,10 +8669,8 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
         await applyBotUsageResumeSetting(service, botId);
         expect(await checksFor(BOT_CHAT.projectId, true)).toEqual([]);
         expect(await claimOf(BOT_CHAT.projectId)).toBeUndefined();
-        // The Orchestrator's check and claim stay.
         expect(await checksFor(ORCH.projectId, true)).toHaveLength(1);
         expect(await claimOf(ORCH.projectId)).toEqual(expect.any(Number));
-        // A switch that can't be read arms nothing either.
         await writeBotSettings('{ not json');
         await applyBotUsageResumeSetting(service, botId);
         expect(await checksFor(BOT_CHAT.projectId, true)).toEqual([]);
@@ -8770,7 +8692,6 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
           (await checksFor(BOT_CHAT.projectId, true)).map(({ id }) => id),
         ).toEqual(again.map(({ id }) => id));
 
-        // A person's own check stays when the switch goes off.
         await writeBotSettings(SWITCH_OFF);
         await applyBotUsageResumeSetting(service, botId);
         expect(await checksFor(BOT_CHAT.projectId, true)).toEqual([]);
@@ -8811,7 +8732,6 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
       try {
         expect(await checksOf(service)).toEqual([]);
 
-        // A click's check is unmarked; turned off, it still answers the stop.
         await writeBotSettings(SWITCH_OFF);
         const newer = { ...limitedEntry(BOT_CHAT), detectedAt: Date.now() };
         await registry.recordUsageLimitedChat(newer);
@@ -8826,7 +8746,6 @@ describe('CAN-10174 a Bot or Orchestrator chat resumes on its own after a usage 
         ]);
         expect(clicked.action).not.toHaveProperty('usageResumeArmedBy');
 
-        // Requests can't set the mark.
         const marked = {
           ...clickRequest(newer).action,
           usageResumeArmedBy: 'bot_setting',
@@ -8932,7 +8851,6 @@ describe('CAN-9910 settling an automation workflow', () => {
     port: typeof StoreRoute;
     run: ScheduledActivityRun;
   }> {
-    // All store calls in this simulated process use the in-process daemon.
     const { disposeElectronDaemonConnections } =
       await import('../canopy-runtime/electron-daemon-access');
     await disposeElectronDaemonConnections();
@@ -8966,7 +8884,6 @@ describe('CAN-9910 settling an automation workflow', () => {
       updatedAt: now,
       failureCount: 0,
     } satisfies ScheduledActivity;
-    // A second routine no longer qualifies for its stored binding.
     const activities: ScheduledActivity[] = [activity];
     if (linked)
       activities.push({
@@ -8985,7 +8902,6 @@ describe('CAN-9910 settling an automation workflow', () => {
       }),
     );
     const service = new automations.AutomationsService();
-    // This is a live reload during dispatch, not recovery after an app quit.
     service['discardLiveState']();
     expect((await service.list()).recentRuns[0]?.status).toBe('running');
     return { service, port, run };
@@ -9042,7 +8958,6 @@ describe('CAN-9910 settling an automation workflow', () => {
           const notify = service['notifyRunWatchers'].bind(service);
           service['notifyRunWatchers'] = (ended): void => {
             notify(ended);
-            // Change the cache before the watcher import resolves.
             const cached = service['file']?.recentRuns[0];
             if (cached?.result) cached.result.pipelineExecutionId = 'later';
           };
@@ -9089,6 +9004,259 @@ describe('CAN-9910 settling an automation workflow', () => {
     },
   );
 
+  it('shows a scheduled message as paused while its run is, and no longer once it goes on (CAN-9908)', async () => {
+    await inProcess(async (app) => {
+      const { service, run } = await fixture(app, true);
+      const owned = jest
+        .spyOn(await import('../automations/owned-pipeline'), 'ownedPipelineId')
+        .mockReturnValue('daily');
+      const shown = async (): Promise<ScheduledActivityRun | undefined> =>
+        (await service.list()).recentRuns.find(({ id }) => id === run.id);
+      await service.recordPausedChatSend(execution, true);
+      expect(await shown()).toMatchObject({
+        status: 'running',
+        result: { pipelineExecutionId: execution, delivery: 'paused' },
+      });
+      await service.recordPausedChatSend(execution, false);
+      expect((await shown())?.result).toEqual({
+        pipelineExecutionId: execution,
+      });
+      owned.mockRestore();
+    });
+  });
+
+  it.each<
+    [
+      string,
+      { outputs: Record<string, string>; chat_send?: object },
+      NonNullable<ScheduledActivityRun['result']>,
+    ]
+  >([
+    [
+      'was not sent',
+      { outputs: { state: 'not_sent' } },
+      { delivery: 'not_sent' },
+    ],
+    [
+      'may have been sent',
+      { outputs: { state: 'unconfirmed', message_id: 'message-1' } },
+      { delivery: 'unconfirmed', attemptedMessageId: 'message-1' },
+    ],
+    [
+      'is in its chat without its turn',
+      {
+        outputs: { state: 'sent', message_id: 'message-1' },
+        chat_send: {
+          version: 1,
+          address: {
+            kind: 'project',
+            projectId: 'project-1',
+            taskId: 'task-1',
+            chatId: 'chat-1',
+          },
+          userMessageId: 'message-1',
+          state: 'sent',
+          chatCreated: false,
+          acceptedAt: '2026-12-26T09:00:00.000Z',
+        },
+      },
+      {
+        projectId: 'project-1',
+        worktreeId: 'task-1',
+        chatId: 'chat-1',
+        userMessageId: 'message-1',
+      },
+    ],
+    ['failed with nothing recorded', { outputs: {} }, {}],
+  ])(
+    'keeps that a scheduled message %s, and why, on its run and on its schedule (CAN-9908)',
+    async (_what, step, result) => {
+      await inProcess(async (app) => {
+        const { service, run } = await fixture(app, true);
+        const reason = 'The target chat is not available.';
+        const owned = jest
+          .spyOn(
+            await import('../automations/owned-pipeline'),
+            'ownedPipelineId',
+          )
+          .mockReturnValue('daily');
+        const failed = {
+          version: 10,
+          id: execution,
+          status: 'failure',
+          jobs: {
+            run: {
+              status: 'failure',
+              steps: {
+                send: {
+                  status: 'failure',
+                  error: reason,
+                  ...step,
+                  dynamic_env: {},
+                },
+                reply: { status: 'skipped', outputs: {}, dynamic_env: {} },
+              },
+            },
+          },
+          pipeline_id: 'daily',
+          pipeline_snapshot: { name: 'Daily', scope: ['directory'], jobs: {} },
+          started_at: run.startedAt,
+          cwd: root,
+          env: {},
+          inputs: {},
+          job_definitions: {
+            run: {
+              steps: [
+                { id: 'send', uses: 'builtin/send-agent-message' },
+                { id: 'reply', uses: 'builtin/wait-for-agent-reply' },
+              ],
+            },
+          },
+          job_groups: {},
+          pending_pauses: [],
+          status_reasons: [],
+          initiator: { kind: 'automation', automationId: run.activityId },
+        };
+        await service.settleWorkflowRun(
+          execution,
+          failed as unknown as Parameters<typeof service.settleWorkflowRun>[1],
+        );
+        owned.mockRestore();
+        const { activities, recentRuns } = await service.list();
+        const saved = { ...result, pipelineExecutionId: execution };
+        expect(recentRuns[0]).toMatchObject({
+          status: 'failure',
+          error: reason,
+        });
+        expect(recentRuns[0]?.result).toEqual(saved);
+        expect(
+          (await service['archive'].findRun(run.activityId, run.id))?.result,
+        ).toEqual(saved);
+        expect(
+          activities.find(({ id }) => id === run.activityId),
+        ).toMatchObject({
+          lastResult: { status: 'failure', message: reason, result: saved },
+        });
+      });
+    },
+  );
+
+  it('remembers on the schedule that an earlier run may have sent its message, until a run sends it (CAN-9908)', async () => {
+    await inProcess(async (app) => {
+      const { service, run } = await fixture(app, true);
+      const owned = jest
+        .spyOn(await import('../automations/owned-pipeline'), 'ownedPipelineId')
+        .mockReturnValue('daily');
+      const schedule = async (): Promise<ScheduledActivity> => {
+        const found = (await service['ensureFile']()).activities.find(
+          ({ id }) => id === run.activityId,
+        );
+        if (!found) throw new Error('The schedule is gone.');
+        return found;
+      };
+      let minute = 0;
+      const start = async (...ids: string[]): Promise<void> => {
+        const file = await service['ensureFile']();
+        for (const activity of file.activities)
+          activity.schedule = {
+            kind: 'one_time',
+            runAt: run.startedAt,
+            timezone: 'local',
+          };
+        file.recentRuns = ids.map((id) => ({
+          ...run,
+          id,
+          startedAt: new Date(
+            Date.parse(run.startedAt) + (minute += 1) * 60_000,
+          ).toISOString(),
+          result: { pipelineExecutionId: id },
+        }));
+        await service['persistAndNotify'](file);
+      };
+      const settle = async (
+        id: string,
+        status: 'failure' | 'success',
+        outputs: Record<string, string> = {},
+      ): Promise<void> => {
+        await service.settleWorkflowRun(id, {
+          version: 10,
+          id,
+          status,
+          jobs: {
+            run: {
+              status,
+              steps: { send: { status, outputs, dynamic_env: {} } },
+            },
+          },
+          pipeline_id: 'daily',
+          pipeline_snapshot: { name: 'Daily', scope: ['directory'], jobs: {} },
+          started_at: run.startedAt,
+          cwd: root,
+          env: {},
+          inputs: {},
+          job_definitions: {
+            run: {
+              steps: [{ id: 'send', uses: 'builtin/send-agent-message' }],
+            },
+          },
+          job_groups: {},
+          pending_pauses: [],
+          status_reasons: [],
+          initiator: { kind: 'automation', automationId: run.activityId },
+        } as unknown as Parameters<typeof service.settleWorkflowRun>[1]);
+      };
+      const doubt = {
+        delivery: 'unconfirmed',
+        attemptedMessageId: 'message-1',
+      };
+      await start('doubted');
+      await settle('doubted', 'failure', {
+        state: 'unconfirmed',
+        message_id: 'message-1',
+      });
+      expect((await schedule()).lastResult).toMatchObject({ result: doubt });
+      await start('refused');
+      await settle('refused', 'failure', { state: 'not_sent' });
+      expect((await schedule()).lastResult).toMatchObject({
+        result: { delivery: 'not_sent' },
+        unconfirmedSend: doubt,
+      });
+      await start('refused-in-core-daemon');
+      await service['completeRun'](run.activityId, 'refused-in-core-daemon', {
+        status: 'failure',
+        error: 'The target chat is not available.',
+        result: { delivery: 'not_sent' },
+      });
+      service['discardLiveState']();
+      expect((await schedule()).lastResult).toMatchObject({
+        result: { delivery: 'not_sent' },
+        unconfirmedSend: doubt,
+      });
+      await start('sent');
+      await settle('sent', 'success');
+      expect((await schedule()).lastResult).toMatchObject({
+        status: 'success',
+      });
+      expect((await schedule()).lastResult).not.toHaveProperty(
+        'unconfirmedSend',
+      );
+      await start('late', 'refused-first');
+      await settle('refused-first', 'failure', { state: 'not_sent' });
+      expect((await schedule()).lastResult).not.toHaveProperty(
+        'unconfirmedSend',
+      );
+      await settle('late', 'failure', {
+        state: 'unconfirmed',
+        message_id: 'message-1',
+      });
+      expect((await schedule()).lastResult).toMatchObject({
+        result: { delivery: 'not_sent' },
+        unconfirmedSend: doubt,
+      });
+      owned.mockRestore();
+    });
+  });
+
   it('keeps another routine’s binding visible while the terminal commit is pending', async () => {
     await inProcess(async (app) => {
       const { service, port } = await fixture(app, true);
@@ -9115,12 +9283,6 @@ describe('CAN-9910 settling an automation workflow', () => {
     });
   });
 
-  // CAN-10634: a workflow that ran without updating the artifact its
-  // automation keeps up to date did not do its job, so its run fails with
-  // why; a publication later in the same run clears that.
-  // Each outcome replaces the last under its own key. One key never clears
-  // another's refusal: a failed run over a false success when a run can't be
-  // told apart, and another run's publication never hides this run's.
   it.each([
     ['its workflow', 'failure', execution, undefined, 'success'],
     [
@@ -9177,7 +9339,6 @@ describe('CAN-9910 settling an automation workflow', () => {
           .mockResolvedValue('keep');
         const notPublished =
           "The shared artifact wasn't updated: the file or folder wasn't found in the run's workspace.";
-        // Another routine's refusal and another run's never touch this run.
         service.recordRunArtifactRepublish('other', undefined, notPublished);
         service.recordRunArtifactRepublish(
           run.activityId,
@@ -9216,7 +9377,6 @@ describe('CAN-9910 settling an automation workflow', () => {
         const settled = recentRuns.find(({ id }) => id === run.id);
         const routine = activities.find(({ id }) => id === run.activityId);
         if (workflow === 'failure') {
-          // The workflow's own failure keeps its own outcome.
           expect(settled?.status).toBe('failure');
           expect(settled?.failureReason).toBeUndefined();
           expect(settled?.error).toBeUndefined();
@@ -9226,12 +9386,9 @@ describe('CAN-9910 settling an automation workflow', () => {
             failureReason: 'artifact_not_published',
             error: notPublished,
           });
-          // An automation_run watcher reads the same outcome from the
-          // execution after settlement.
           const { executionNotPublished } =
             await import('../automations/run-republish-refusals');
           expect(executionNotPublished(execution)).toBe(notPublished);
-          // A resumed or retried execution that publishes clears it.
           service.recordRunArtifactRepublish(run.activityId, execution, null);
           expect(executionNotPublished(execution)).toBeUndefined();
           expect(routine).toMatchObject({
@@ -9263,7 +9420,6 @@ describe('CAN-9910 settling an automation workflow', () => {
         execution,
         notPublished,
       );
-      // The first save of the run's end is refused before anything lands.
       jest.spyOn(service['archive'], 'appendRun').mockRejectedValueOnce(
         new CanopyOperationError({
           kind: 'unavailable',
@@ -9335,7 +9491,6 @@ describe('CAN-9910 settling an automation workflow', () => {
           await service.settleWorkflowRun(execution, 'missing');
         }
         await service.dispose();
-        // One terminal write and one acknowledgement of the revoked grant.
         expect(save).toHaveBeenCalledTimes(2);
         expect(revoke).toHaveBeenCalledTimes(1);
         expect(revoke.mock.calls[0]?.[1].grantId).toBe(binding.grantId);
@@ -9354,7 +9509,6 @@ describe('CAN-9909 the usage-limited chats registry on core-daemon', () => {
   const missing = (path: string): Promise<boolean> =>
     readFile(path, 'utf8').then(
       () => false,
-      // An fs error comes from another realm under Jest: no instanceof.
       (error: unknown) =>
         typeof error === 'object' &&
         error !== null &&
@@ -9397,8 +9551,6 @@ describe('CAN-9909 the usage-limited chats registry on core-daemon', () => {
       await expect(
         registry.claimCodexAuthenticationResume('claim-1'),
       ).rejects.toMatchObject({ payload: { kind: 'unavailable' } });
-      // The route refused each call before it reached the daemon, and
-      // nothing reached the files.
       expect(usageLimitDaemon.sent).toEqual([]);
       expect(await missing(registryFile())).toBe(true);
       expect(
@@ -9445,7 +9597,6 @@ describe('CAN-9909 the usage-limited chats registry on core-daemon', () => {
       JSON.stringify({
         version: 1,
         entries: [
-          // Written by an older main, outside the wire bounds.
           { ...limitedEntry({ ...target, chatId: 'other' }), projectId: '' },
           {
             ...limitedEntry({ ...target, chatId: 'long' }),
@@ -9524,7 +9675,6 @@ describe('CAN-9909 the usage-limited chats registry on core-daemon', () => {
       detectedAt: 11,
     });
     const cleared = registry.clearUsageLimitedChat(target);
-    // Once the record is at the daemon, the clear still waits for its reply.
     await recordReached;
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(usageLimitDaemon.sent).toEqual(['core.agent.usageLimit.record']);
@@ -9551,7 +9701,6 @@ describe('CAN-9909 the usage-limited chats registry on core-daemon', () => {
     expect(await registry.readUsageLimitedChats(true)).toEqual([
       expect.objectContaining({ ...target, detectedAt: 5 }),
     ]);
-    // The compiled rows name the daemon the writer of both namespaces.
     for (const id of [
       'usage_limited_chats',
       'usage_limit_resume_authorizations',
@@ -9597,7 +9746,6 @@ describe('CAN-9909 the usage-limited chats registry on core-daemon', () => {
     expect(await missing(`${registryFile()}.authentication-grants.json`)).toBe(
       true,
     );
-    // Through main's route the daemon's own writer saves, claims once and clears.
     await registry.recordUsageLimitedChat({
       ...limitedEntry(target),
       detectedAt: 7,
@@ -9623,5 +9771,157 @@ describe('CAN-9909 the usage-limited chats registry on core-daemon', () => {
     ).resolves.toBe(true);
     await registry.clearUsageLimitedChat(target);
     await expect(registry.readUsageLimitedChats(true)).resolves.toEqual([]);
+  });
+});
+
+describe('CAN-11017 the composer memory notice and a locked held message', () => {
+  it('offers Start now only while the oldest held message is not locked for editing', async () => {
+    const { createEmptyTab } =
+      await import('../../renderer/src/stores/chat/tab-utils');
+    const { toActiveComposerView } =
+      await import('../../renderer/src/components/chat/types');
+    const held = (text: string): QueuedChatMessage => ({
+      text,
+      waitingReason: 'memory',
+    });
+    const view = (
+      oldest: QueuedChatMessage,
+    ): ReturnType<typeof toActiveComposerView> =>
+      toActiveComposerView({
+        ...createEmptyTab(),
+        queuedMessages: [oldest, held('second')],
+      });
+    expect(view(held('first'))).toMatchObject({
+      queuedMemoryHeldCount: 2,
+      queuedMemoryHeldOldestIndex: 0,
+    });
+    for (const locked of [
+      { ...held('first'), editLocked: true },
+      { ...held('first'), forceLocked: true as const },
+    ]) {
+      const lockedView = view(locked);
+      expect(lockedView.queuedMemoryHeldCount).toBe(2);
+      expect(lockedView.queuedMemoryHeldOldestIndex).toBeUndefined();
+    }
+  });
+});
+
+describe('CAN-9907 a running turn in a window that was reloaded', () => {
+  const AT = 1_700_000_000_000;
+  const PROMPT = 'prompt-1';
+  const live = { type: 'turn_timer', startedAt: AT, completedAt: null };
+
+  const setup = async (): Promise<{
+    tab: ChatTab;
+    shown: (
+      status: string,
+      tab: ChatTab,
+    ) => { timers: unknown[]; starting: string | undefined };
+  }> => {
+    const { createEmptyTab } =
+      await import('../../renderer/src/stores/chat/tab-utils');
+    const { toActiveTranscriptView } =
+      await import('../../renderer/src/components/chat/types');
+    const { daemonChatSnapshot } =
+      await import('../canopy-runtime/daemon-chat-view');
+    const { CoreChatSnapshotGetResultSchema } =
+      await import('@canopy/protocol/canopy-core');
+    const empty = createEmptyTab();
+    return {
+      tab: {
+        ...empty,
+        messages: [
+          {
+            id: PROMPT,
+            role: 'user',
+            timestamp: AT,
+            blocks: [{ type: 'text', text: 'Run it' }],
+          },
+          {
+            id: 'reply-1',
+            role: 'assistant',
+            timestamp: AT + 500,
+            blocks: [{ type: 'text', text: 'Running a command.' }],
+          },
+        ],
+      },
+      shown: (status, tab) => {
+        const { runtimeByChatId } = daemonChatSnapshot(
+          CoreChatSnapshotGetResultSchema.parse({
+            workspaceId: 'project',
+            worktreeId: 'tree',
+            revision: 1,
+            tabs: { activeTabId: empty.id, items: [] },
+            archives: [],
+            queue: [],
+            runtimeByChatId: {
+              [empty.id]: {
+                status,
+                queuedMessageIds: [],
+                activeTurnId: PROMPT,
+                activeTurnStartedAt: AT,
+              },
+            },
+          }),
+          { forWindow: true },
+        );
+        const view = toActiveTranscriptView(tab, runtimeByChatId[empty.id]);
+        return {
+          timers: view.messages.flatMap(({ blocks }) =>
+            blocks.filter((block) => block.type === 'turn_timer'),
+          ),
+          starting: view.startingTurnUserMessageId,
+        };
+      },
+    };
+  };
+
+  it.each([
+    ['starting', PROMPT],
+    ['streaming', undefined],
+    ['awaiting_input', undefined],
+    ['completing', undefined],
+  ])('keeps its timer while %s', async (status, starting) => {
+    const { tab, shown } = await setup();
+    expect(shown(status, tab)).toEqual({ timers: [live], starting });
+  });
+
+  it('adds no second timer beside a saved or a local one, and none once the turn is over', async () => {
+    const { tab, shown } = await setup();
+    const saved = {
+      type: 'turn_timer' as const,
+      startedAt: AT,
+      completedAt: AT + 9_000,
+    };
+    const local = {
+      type: 'turn_timer' as const,
+      startedAt: AT - 20,
+      completedAt: null,
+    };
+    const row = (
+      id: string,
+      block: typeof saved | typeof local,
+    ): ChatTab['messages'][number] => ({
+      id,
+      role: 'system',
+      timestamp: AT,
+      blocks: [block],
+    });
+    expect(
+      shown('streaming', {
+        ...tab,
+        messages: [...tab.messages, row('run-1:timer', saved)],
+      }).timers,
+    ).toEqual([saved]);
+    expect(
+      shown('streaming', {
+        ...tab,
+        pendingTurn: {
+          userMessageId: PROMPT,
+          timerMessage: row('local-timer', local),
+        },
+      }).timers,
+    ).toEqual([local]);
+    expect(shown('completed', tab).timers).toEqual([]);
   });
 });

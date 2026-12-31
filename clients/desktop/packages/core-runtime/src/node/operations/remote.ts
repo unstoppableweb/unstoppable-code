@@ -40,15 +40,6 @@ import {
   type OperationServicePort,
 } from './service';
 
-/*
- * The operation service of an owner whose ledger another process holds
- * (CAN-6986 L3): Electron main, when the daemon holds the ledger. Each call
- * is one `core.operationLedger.*` operation on the owner connection, and
- * the domains' own cancellation and recovery run here, where the domains
- * are. Nothing falls back in process: a call that cannot reach the ledger
- * fails as an unavailable ledger.
- */
-
 type Queries = typeof CORE_OPERATION_LEDGER_QUERY_DEFINITIONS;
 type Instructions = typeof CORE_OPERATION_LEDGER_INSTRUCTION_DEFINITIONS;
 type Events =
@@ -69,10 +60,6 @@ export type OperationLedgerEventFrame =
       error: CanopyErrorPayload | null;
     };
 
-/**
- * The calls the remote service makes, which the owner connection's client
- * carries and a leased peer client does not.
- */
 export interface OperationLedgerTransport {
   query<N extends QueryName>(
     name: N,
@@ -92,7 +79,6 @@ export interface OperationLedgerTransport {
 }
 
 export interface RemoteOperationServiceOptions {
-  /** The owner connection's client; read at each call. */
   readonly transport: () => Promise<OperationLedgerTransport>;
   readonly replaceConnection?: (
     stale: OperationLedgerTransport,
@@ -108,23 +94,8 @@ export interface RemoteOperationServiceOptions {
     readonly sameConnectionAttempts?: number;
     readonly timeoutMs?: number;
   };
-  /**
-   * This owner process's run, the same for every owner session it opens,
-   * so a reconnect or a restart of the ledger's process resumes the run
-   * instead of failing the work still running here. A new one per process;
-   * by default, one per service.
-   */
   readonly ownerRun?: string;
-  /** As `OperationServiceOptions.onError`. */
   readonly onError?: (error: unknown, context: string) => void;
-  /**
-   * Kinds whose domain the ledger's own process runs (CAN-9909 H2 A). A
-   * cancel of one records its intent here first, with this request's
-   * `requestedBy`, over the owner lane as for every other kind; `deliver`
-   * then has that process's domain apply it. The ledger keeps the first
-   * recorded intent, so the delivering caller never replaces the requester.
-   * Kinds registered here keep this process's path and refusal.
-   */
   readonly ledgerDomainCancel?: {
     readonly kinds: readonly string[];
     deliver(
@@ -132,65 +103,25 @@ export interface RemoteOperationServiceOptions {
       request: { reason: string },
     ): Promise<{ operation: OperationRecord; outcome: OperationCancelOutcome }>;
   };
-  /**
-   * How long one call waits during a quit, in ms;
-   * {@link REMOTE_OPERATION_QUIT_CALL_WITHIN_MS} by default.
-   */
   readonly quitCallWithinMs?: number;
-  /**
-   * How long an admission's session must answer when the background service
-   * might not be running, in ms; {@link REMOTE_OPERATION_ADMIT_WITHIN_MS} by
-   * default.
-   */
   readonly admitWithinMs?: number;
-  /**
-   * How long a live check waits for a running service's session, in ms;
-   * {@link REMOTE_OPERATION_LIVE_SESSION_CEILING_MS} by default.
-   */
   readonly liveSessionCeilingMs?: number;
-  /**
-   * Whether the background service holding the ledger runs (CAN-6986). Read
-   * before each admission; without it the service is taken as running.
-   */
   readonly liveness?: OwnerLivenessSignal;
 }
 
-/**
- * Whether the background service holding the ledger runs (CAN-6986):
- * `not-running` only on a real signal that it doesn't, `unconfirmed` when
- * that can't be told, `running` otherwise.
- */
 export type OwnerLiveness = 'running' | 'unconfirmed' | 'not-running';
 
 export interface OwnerLivenessSignal {
   read(): Promise<OwnerLiveness>;
-  /** Calls `listener` when the answer may have changed; returns its unsubscribe. */
   onChange?(listener: () => void): () => void;
 }
 
-/**
- * How long an admission's session must answer when the background service
- * might not be running (CAN-6986), before it is refused as not running. A
- * service known to run is never cut at this bound. A connection still being
- * made keeps going for later calls.
- */
 export const REMOTE_OPERATION_ADMIT_WITHIN_MS = 1_500;
 
-/**
- * The longest a live check waits for a running service's session (CAN-6986)
- * before it is refused as late, so a session that never comes can't hold a
- * send forever.
- */
 export const REMOTE_OPERATION_LIVE_SESSION_CEILING_MS = 30_000;
 
-/** What an admission's unavailable error carries when no owner connection came. */
 const OWNER_CONNECTION_LATE = Object.freeze({ ownerConnection: 'late' });
 
-/**
- * Whether `error` is an admission refused because the owner connection
- * didn't come within its deadline (CAN-6986): nothing was sent, and the
- * person can try again once the background service runs.
- */
 export function isOwnerConnectionLate(error: unknown): boolean {
   return (
     error instanceof OperationLedgerError &&
@@ -198,17 +129,10 @@ export function isOwnerConnectionLate(error: unknown): boolean {
   );
 }
 
-/**
- * How long one ledger call waits during a quit (CAN-6986): quit must not
- * wait on a background service that isn't answering. Unfinished work stays
- * recorded, and the next launch reconciles it.
- */
 export const REMOTE_OPERATION_QUIT_CALL_WITHIN_MS = 1_500;
 
-/** Total quit budget, excluding the two bounded checkpoint settlement writes. */
 export const REMOTE_OPERATION_QUIT_BUDGET_MS = 5_000;
 
-/** What a call a quit cut off carries (CAN-6986, the quit hang). */
 const OWNER_CONNECTION_QUITTING = Object.freeze({
   ownerConnection: 'quitting',
 });
@@ -216,7 +140,6 @@ const OWNER_CONNECTION_QUITTING = Object.freeze({
 const AWAITING_PAGE = 500;
 const LIST_PAGE = 500;
 
-/** A remote failure as the in-process ledger would raise it. */
 function fromRemote(error: unknown, sent?: string): unknown {
   if (
     error instanceof OperationLedgerRefusedError ||
@@ -256,7 +179,6 @@ function fromRemote(error: unknown, sent?: string): unknown {
           : {}),
       },
     );
-  // A sent write that the ledger itself didn't answer may have landed.
   if (sent !== undefined) {
     const answer =
       raw === undefined ? null : CanopyErrorPayloadSchema.safeParse(raw);
@@ -274,13 +196,6 @@ function fromRemote(error: unknown, sent?: string): unknown {
   );
 }
 
-/**
- * A reply lost after dispatch to a disconnect, a deadline or the client's
- * shutdown at capacity. Core-client keeps a same-request retry for the
- * ledger's inherent writes and rewrites it to never for the others
- * (`forDefinition`), and the shared keyed check reads either as the core's
- * own answer. The ledger's own refusals carry its codes and are read first.
- */
 const LOST_REPLY_KINDS: ReadonlySet<CanopyErrorPayload['kind']> = new Set([
   'unavailable',
   'deadline_exceeded',
@@ -294,7 +209,6 @@ function isLostReply(payload: CanopyErrorPayload): boolean {
   );
 }
 
-/** A typed reply the daemon sent, not a reply lost on the way or a cancel. */
 function daemonAnswered(error: unknown): boolean {
   const raw =
     typeof error === 'object' && error !== null && 'payload' in error
@@ -323,7 +237,6 @@ function closedError(): OperationLedgerError {
   );
 }
 
-/** A call a quit cut off before it sent anything. */
 function quittingError(): OperationLedgerError {
   return new OperationLedgerError(
     'WRITER_UNAVAILABLE',
@@ -332,17 +245,12 @@ function quittingError(): OperationLedgerError {
   );
 }
 
-/** A call waiting on the owner session, which a quit can end. */
 interface QuitBoundCall {
   readonly arm: (ms: number) => void;
   readonly cut: () => void;
   readonly clock?: QuitCallClock;
 }
 
-/**
- * One call's share of a quit: its session opening and its reply share one
- * per-call bound, counted from the first moment the quit bounds the call.
- */
 interface QuitCallClock {
   startedAt?: number;
 }
@@ -388,40 +296,27 @@ interface TrackedEventStream {
 
 type EventStreamEnd = Extract<OperationLedgerEventFrame, { kind: 'end' }>;
 
-/** The ledger an owner session reached, and the run it claimed there. */
 interface SessionRun {
   readonly ledgerId: string;
   readonly runEpoch: string;
 }
 
-/** A pending waitForTerminal, settled from an event or a fresh read. */
 interface TerminalWait {
   readonly operationId: string;
   settle(operation: OperationRecord | null): void;
   fail(error: Error): void;
 }
 
-/**
- * Where the owner's event stream opens next: `fallback` is used once if the
- * ledger refuses `cursor`; `resync` makes pending waits read their
- * operations again once the stream is subscribed.
- */
 interface EventsPlan {
   readonly cursor: CanopyStreamCursor | null;
   readonly fallback: CanopyStreamCursor | null;
   readonly failures: number;
   readonly resync: boolean;
-  /**
-   * Set after a refused cursor: once subscribed, every subscriber reads the
-   * owner's unfinished work as it is, for the events it may have missed.
-   */
   readonly catchUp: boolean;
 }
 
-/** An empty or failed stream may be reopened this many times in a row. */
 const EVENT_REOPENS_MAX = 3;
 
-/** The refusal of an admission no running background service would take. */
 function notRunningRefusal(): OperationLedgerError {
   return new OperationLedgerError(
     'WRITER_UNAVAILABLE',
@@ -430,10 +325,6 @@ function notRunningRefusal(): OperationLedgerError {
   );
 }
 
-/**
- * `work`'s answer, or the ledger's unavailable error once `ms` pass without
- * it. The work itself is left to finish for later calls.
- */
 function settleWithin<T>(
   work: Promise<T>,
   ms: number,
@@ -448,14 +339,6 @@ function settleWithin<T>(
   return Promise.race([work, late]).finally(() => clearTimeout(timer));
 }
 
-/**
- * Whether an owner session still answers (CAN-6986): one ledger read within
- * `within`, or the late refusal an admission would get. Any answer from the
- * daemon, a value or a typed error, is alive; only a session that can't be
- * had, a lost reply or silence is late. A cached session can outlive its
- * daemon, so anything that would trust it while health is degraded probes it
- * this way. Records nothing.
- */
 export async function ownerSessionAnswering(
   transport: Promise<OperationLedgerTransport> | OperationLedgerTransport,
   within: number = REMOTE_OPERATION_ADMIT_WITHIN_MS,
@@ -478,11 +361,6 @@ export async function ownerSessionAnswering(
   }
 }
 
-/**
- * A failure as the ledger's writers take it: a decoded daemon failure may
- * carry the reference it was shown with, but the ledger gives each failure
- * its own and refuses one in the payload (CAN-8606).
- */
 function forLedger<
   T extends { readonly status: string; readonly error?: CanopyErrorPayload },
 >(value: T): T {
@@ -500,11 +378,7 @@ export class RemoteOperationService implements OperationServicePort {
   private registration: Registration | null = null;
   private registrationGeneration = 0;
   private events: TrackedEventStream | null = null;
-  /** The last event delivered to subscribers, kept across owner sessions. */
   private lastDelivered: CanopyStreamCursor | null = null;
-  /**
-   * Refuse calls while a lost stream has no usable registration.
-   */
   private eventsLost: OperationLedgerError | null = null;
   private eventRecovery: EventRecoveryEpisode | null = null;
   private readonly waits = new Set<TerminalWait>();
@@ -518,21 +392,12 @@ export class RemoteOperationService implements OperationServicePort {
   } | null = null;
   private readonly quitBound = new Set<QuitBoundCall>();
   private readonly ownerRun: string;
-  /**
-   * The ledger's run, as `ledgerId:claimId`, and the kinds whose awaiting
-   * work this process asked its domains to recover in it.
-   */
   private recovered: { run: string; kinds: Set<string> } | null = null;
 
   constructor(private readonly options: RemoteOperationServiceOptions) {
     this.ownerRun = options.ownerRun ?? randomUUID();
   }
 
-  /**
-   * Register a domain here, where its work runs. The owner's domains are
-   * claimed at the ledger when the owner session starts; one registered
-   * later joins that session's run.
-   */
   registerDomain(domain: OperationDomain): void {
     if (domain.restartClass !== 'lost' && !domain.recover)
       throw new Error(
@@ -550,7 +415,6 @@ export class RemoteOperationService implements OperationServicePort {
     if (!registration) return;
     this.track(
       registration.done.then(async () => {
-        // A newer session claimed every domain registered by then.
         if (this.registration !== registration) return;
         const { ledgerId, claimId } = await this.request(() =>
           registration.transport.instruction(
@@ -568,11 +432,6 @@ export class RemoteOperationService implements OperationServicePort {
     );
   }
 
-  /**
-   * Starts a quit (CAN-6986): from now on every call, including one already
-   * waiting, ends within its bound. Only an admitted shutdown checkpoint
-   * can settle after `budgetMs`, on the already registered connection.
-   */
   beginShutdown(budgetMs = REMOTE_OPERATION_QUIT_BUDGET_MS): void {
     if (this.quit) return;
     this.quit = { endsAt: Date.now() + budgetMs };
@@ -583,20 +442,10 @@ export class RemoteOperationService implements OperationServicePort {
     end.unref?.();
   }
 
-  /** The owner session's ledger run started and its domains are claimed. */
   async ready(): Promise<void> {
     await this.connected();
   }
 
-  /**
-   * Whether an admission would get its session (CAN-6986), as the admission
-   * would: refused at once while the background service doesn't run, made to
-   * answer in time while that can't be told, and otherwise waited for. With
-   * `live`, the session must also answer one ledger read in time: while the
-   * service runs, the session is waited for up to a ceiling and only that
-   * read is bounded. Sends no admission and records nothing, so a send can
-   * check it before saving anything.
-   */
   async admitting(options?: { readonly live?: boolean }): Promise<void> {
     const clock: QuitCallClock = {};
     if (!options?.live) {
@@ -621,17 +470,11 @@ export class RemoteOperationService implements OperationServicePort {
     );
   }
 
-  /** The ledger's identity, as its event cursors name it. */
   async ledgerId(): Promise<string> {
     const { ledgerId } = await this.session();
     return ledgerId;
   }
 
-  /**
-   * Durable events from `cursor`, or from now when it is null, for one
-   * subscriber that resumes at its own cursors. `end` receives the stream's
-   * end; the returned function closes it.
-   */
   async streamEvents(
     cursor: CanopyStreamCursor | null,
     deliver: (cursor: CanopyStreamCursor, event: OperationLedgerEvent) => void,
@@ -668,14 +511,6 @@ export class RemoteOperationService implements OperationServicePort {
     };
   }
 
-  /**
-   * A keyed admission carries a token of its own (CAN-8006). After a lost
-   * reply, one receipt lookup with that token recovers it: a row this
-   * attempt made is its acceptance, so exactly one caller runs the work; a
-   * key another sender holds is in progress, or its recorded outcome. Any
-   * other lookup, and every lost unkeyed admission, rejects as an unknown
-   * outcome, so the caller decides. Nothing is sent again.
-   */
   async admit(
     request: Parameters<OperationService['admit']>[0],
     options?: Parameters<OperationService['admit']>[1],
@@ -726,14 +561,6 @@ export class RemoteOperationService implements OperationServicePort {
     }
   }
 
-  /**
-   * As the in-process admission, within the protocol's bounds: a batch
-   * larger than one admission is sent in order, in bounded parts, and the
-   * source's head is recorded only with the last part, so a failed part
-   * leaves the head where it was and a retry answers the parts already
-   * recorded as duplicates. A head beyond its bound is refused before
-   * anything is sent.
-   */
   async admitInitiatedRuns(
     batch: Parameters<OperationService['admitInitiatedRuns']>[0],
     options: Parameters<OperationService['admitInitiatedRuns']>[1] = {},
@@ -763,9 +590,6 @@ export class RemoteOperationService implements OperationServicePort {
           runs: runs.slice(start, start + size),
         },
         undefined,
-        // The owner's ledger is in another process: the last in-process
-        // check runs once the connection is ready, right before each part
-        // is sent.
         options.beforeCommit,
       );
       outcomes.push(...part.outcomes);
@@ -912,7 +736,6 @@ export class RemoteOperationService implements OperationServicePort {
     ).delegation;
   }
 
-  /** A parent's dispatches, oldest first, read page by page. */
   async listDelegations(
     parentOperationId: string,
   ): Promise<DelegationRecord[]> {
@@ -990,11 +813,6 @@ export class RemoteOperationService implements OperationServicePort {
     }
   }
 
-  /**
-   * As the in-process `finishOrRecord`: the ledger's process retries the
-   * write and records a second failure. A call that cannot reach it goes
-   * to `onError` here; a refusal resolves null. Never rejects.
-   */
   finishOrRecord(
     operationId: string,
     terminal: Parameters<OperationService['finish']>[1],
@@ -1018,7 +836,6 @@ export class RemoteOperationService implements OperationServicePort {
     });
   }
 
-  /** As {@link finishOrRecord}, for `transitionOrRecord`. */
   transitionOrRecord(
     operationId: string,
     status: OperationNonTerminalStatus,
@@ -1032,12 +849,6 @@ export class RemoteOperationService implements OperationServicePort {
     });
   }
 
-  /**
-   * Cancel unfinished work, as the in-process service does: the ledger
-   * records the intent first, then the owning domain here applies its
-   * rules; a refusal withdraws the intent. Unfinished children are
-   * cancelled through their own domains.
-   */
   async cancel(
     operationId: string,
     request: OperationCancelRequest & { expectedRevision?: number },
@@ -1123,18 +934,6 @@ export class RemoteOperationService implements OperationServicePort {
     };
   }
 
-  /**
-   * Records a public cancel's requester before the ledger's process admits
-   * it (CAN-9907), for a kind this process's path cancels: a domain here or
-   * a {@link RemoteOperationServiceOptions.ledgerDomainCancel} kind. The
-   * ledger keeps the first recorded intent, so the requester stays what it
-   * was when this process admitted the cancel, whoever delivers it. Resolves
-   * null, writing nothing, for missing, finished or other kinds' work, a
-   * stale `expectedRevision`, or a refused write: the ledger's process
-   * answers those as it answers any cancel. `fresh` says this call wrote
-   * the intent (none was recorded before); `owner` says a domain here runs
-   * the kind, so the ledger's process asks this process to stop it.
-   */
   async recordCancelRequest(
     operationId: string,
     request: OperationCancelRequest & { expectedRevision?: number },
@@ -1176,33 +975,18 @@ export class RemoteOperationService implements OperationServicePort {
       ? {
           operation: intent.operation,
           outcome: 'recorded',
-          // Whether this call wrote it, as the ledger answers atomically; a
-          // concurrent caller's kept intent is never this call's.
           fresh: intent.created === true,
           owner: this.domains.has(current.kind),
         }
       : null;
   }
 
-  /**
-   * Withdraws an intent {@link recordCancelRequest} wrote for a cancel the
-   * ledger's process then refused before any domain heard it (CAN-9907), so
-   * a cancel the caller saw refused never takes effect at the next restart.
-   */
   async withdrawCancelRequest(operationId: string): Promise<void> {
     await this.instruct('core.operationLedger.withdrawCancelIntent', {
       operationId,
     });
   }
 
-  /**
-   * Applies a cancel the ledger's process delivered for work a domain here
-   * runs (CAN-9907, `owner.operation.cancel`). That process admitted it and
-   * recorded the intent and records the outcome, so this writes nothing:
-   * the domain's rules answer, and a kind no domain here runs, or work of
-   * another kind or missing, is `unknown`. A domain's unexpected failure
-   * rejects, which the ledger's process takes as no answer.
-   */
   async answerOwnerCancel(request: {
     readonly operationId: string;
     readonly kind: string;
@@ -1217,7 +1001,6 @@ export class RemoteOperationService implements OperationServicePort {
         const operation = await this.get(request.operationId);
         if (!operation || operation.kind !== request.kind)
           return { outcome: 'unknown' };
-        // Finished while the request crossed: nothing to stop.
         if (isTerminalOperationStatus(operation.status))
           return { outcome: 'requested' };
         try {
@@ -1239,10 +1022,6 @@ export class RemoteOperationService implements OperationServicePort {
     );
   }
 
-  /**
-   * Resolves with the operation once it finishes. The signal only stops the
-   * wait: an aborted wait leaves the operation as it is.
-   */
   async waitForTerminal(
     operationId: string,
     signal?: AbortSignal,
@@ -1299,7 +1078,6 @@ export class RemoteOperationService implements OperationServicePort {
         return;
       }
       signal?.addEventListener('abort', onAbort, { once: true });
-      // Read after subscribing, so a change between the two is not missed.
       this.get(operationId).then(settle, (error: unknown) => {
         fail(
           error instanceof Error
@@ -1310,7 +1088,6 @@ export class RemoteOperationService implements OperationServicePort {
     });
   }
 
-  /** Stop using the ledger. Its work stays recorded where it is held. */
   close(): void {
     this.closed = true;
     this.listeners.clear();
@@ -1325,11 +1102,6 @@ export class RemoteOperationService implements OperationServicePort {
     if (this.registration) this.dropRegistration(this.registration);
   }
 
-  /**
-   * The owner connection's client, with this session's domains claimed. A
-   * new client is a new owner session: its domains are claimed again and
-   * the ledger starts a new run.
-   */
   private async connected(
     within?: number,
     clock?: QuitCallClock,
@@ -1341,13 +1113,6 @@ export class RemoteOperationService implements OperationServicePort {
     return this.options.admitWithinMs ?? REMOTE_OPERATION_ADMIT_WITHIN_MS;
   }
 
-  /**
-   * With `within`, an admission's session (CAN-6986): refused at once while
-   * the background service doesn't run, before anything is sent; made to
-   * answer within `within` while that can't be told; and otherwise waited
-   * for as any call, never cut at `within`, refused only if the service is
-   * seen to stop meanwhile.
-   */
   private async session(
     within?: number,
     clock?: QuitCallClock,
@@ -1365,10 +1130,6 @@ export class RemoteOperationService implements OperationServicePort {
     return opening;
   }
 
-  /**
-   * The owner-session probe before an admission, which a quit bounds
-   * (CAN-6986): once the quit's budget is spent it sends nothing.
-   */
   private quitProbe(
     transport: Promise<OperationLedgerTransport> | OperationLedgerTransport,
     within: number,
@@ -1385,7 +1146,6 @@ export class RemoteOperationService implements OperationServicePort {
     );
   }
 
-  /** The liveness read before an admission, which a quit bounds (CAN-6986). */
   private quitLiveness(clock?: QuitCallClock): Promise<OwnerLiveness> {
     if (this.quitSpent()) return Promise.reject(quittingError());
     return this.quitBounded(this.liveness(), quittingError, clock);
@@ -1401,7 +1161,6 @@ export class RemoteOperationService implements OperationServicePort {
     }
   }
 
-  /** `work`'s answer, or the refusal once the service is seen not running. */
   private unlessStopped<T>(work: Promise<T>): Promise<T> {
     const onChange = this.options.liveness?.onChange?.bind(
       this.options.liveness,
@@ -1420,11 +1179,9 @@ export class RemoteOperationService implements OperationServicePort {
     return Promise.race([work, stopped]).finally(() => stop());
   }
 
-  /** The session's opening, which a quit bounds (CAN-6986). */
   private openSession(
     clock?: QuitCallClock,
   ): Promise<SessionRun & { transport: OperationLedgerTransport }> {
-    // Once a quit's budget is spent, no new connection or registration starts.
     if (this.quitSpent()) return Promise.reject(quittingError());
     return this.quitBounded(this.connectSession(), quittingError, clock);
   }
@@ -1546,13 +1303,7 @@ export class RemoteOperationService implements OperationServicePort {
     );
     if (this.closed) throw closedError();
     const run = { ledgerId, runEpoch };
-    // A newer session claimed the domains while this one registered.
     if (this.registration !== registration) return run;
-    // The events resume from the last one delivered, when it is this
-    // ledger's, and otherwise from the head read before the registration
-    // changed anything, so its reconciliation reaches subscribers. Waits
-    // read their operations again once the stream listens: a session may
-    // reach another ledger, where a waited operation does not exist.
     const head = { daemonEpoch: ledgerId, sequence: eventsHead };
     const last = this.lastDelivered;
     await this.openEvents(registration, {
@@ -1563,8 +1314,6 @@ export class RemoteOperationService implements OperationServicePort {
       catchUp: episode?.catchUp ?? false,
     });
     if (this.registration !== registration) return run;
-    // Kinds already recovered in the ledger's run are not asked again; one
-    // whose recovery an earlier session did not reach is asked now.
     await this.recoverAwaiting(
       registration,
       domains.flatMap(({ kinds }) => kinds),
@@ -1573,17 +1322,6 @@ export class RemoteOperationService implements OperationServicePort {
     return run;
   }
 
-  /**
-   * Durable events from the ledger, delivered to subscribers in order and
-   * once each. An ended stream reopens from the last delivered event while
-   * its session is current. A cursor the ledger no longer holds falls back
-   * once to `fallback`, then to the current position, and pending waits
-   * read their operations again only after the replacement stream is
-   * subscribed, so a change is either in that read or arrives as an event;
-   * a wait settles once either way. A stream that ends or fails to open
-   * without delivering anything is reopened at most EVENT_REOPENS_MAX
-   * times in a row; then the ledger answers unavailable.
-   */
   private async openEvents(
     registration: Registration,
     plan: EventsPlan,
@@ -1709,13 +1447,6 @@ export class RemoteOperationService implements OperationServicePort {
     }
   }
 
-  /**
-   * After a refused cursor, events between it and the replacement stream
-   * may be missed. Every subscriber reads the owner's unfinished work, in
-   * accept order, as a `reconciled` event of its state at the head read
-   * before each page. These move no cursor, and a subscriber reading them
-   * again changes nothing. Work that finished in the gap is not read again.
-   */
   private async catchUp(
     registration: Registration,
     stream: TrackedEventStream,
@@ -1777,8 +1508,6 @@ export class RemoteOperationService implements OperationServicePort {
       return;
     }
     if (ended.stale) {
-      // Events after the refused cursor may be missed: waits read again,
-      // and subscribers catch up, once the replacement stream is subscribed.
       this.lastDelivered = null;
       await this.openEvents(registration, {
         cursor: plan.fallback,
@@ -1798,7 +1527,6 @@ export class RemoteOperationService implements OperationServicePort {
     });
   }
 
-  /** Publish an event once: a resumed stream may repeat delivered ones. */
   private deliver(
     cursor: CanopyStreamCursor,
     event: OperationLedgerEvent,
@@ -1814,7 +1542,6 @@ export class RemoteOperationService implements OperationServicePort {
     this.publish(event);
   }
 
-  /** Read each waited operation again, after events may have been missed. */
   private resyncWaits(): void {
     for (const wait of Array.from(this.waits))
       this.get(wait.operationId).then(
@@ -1825,7 +1552,6 @@ export class RemoteOperationService implements OperationServicePort {
       );
   }
 
-  /** The events can't be resumed: the ledger answers unavailable. */
   private loseEvents(registration: Registration, catchUp: boolean): void {
     const lost = new OperationLedgerError(
       'STORAGE_UNAVAILABLE',
@@ -2049,12 +1775,10 @@ export class RemoteOperationService implements OperationServicePort {
     }
   }
 
-  /** Whether `transport` is still this open service's owner session. */
   private isCurrent(transport: OperationLedgerTransport): boolean {
     return !this.closed && this.registration?.transport === transport;
   }
 
-  /** Detached first, so the end it causes is not taken for a failure. */
   private stopEvents(): void {
     const events = this.events;
     this.events = null;
@@ -2062,12 +1786,6 @@ export class RemoteOperationService implements OperationServicePort {
     events?.handle.close();
   }
 
-  /**
-   * Find the work a registration left awaiting this owner's recovery, page
-   * by page in accept order, and recover it here in that order, as the
-   * in-process service does. Read on the registering connection, which the
-   * session's calls wait for.
-   */
   private async recoverAwaiting(
     registration: Registration,
     kinds: readonly string[],
@@ -2144,12 +1862,6 @@ export class RemoteOperationService implements OperationServicePort {
     }
   }
 
-  /**
-   * Record a domain's answer on the current owner session, fenced to its
-   * run: the domain answered for work running in this process, whichever
-   * session asked. A session replaced while it sends records it again on
-   * the new one. Nothing is recorded once the service closed.
-   */
   private async recordRecovery(
     operationId: string,
     restartClass: 'resumable' | 'reattachable',
@@ -2171,7 +1883,6 @@ export class RemoteOperationService implements OperationServicePort {
           }),
         ));
       } catch (error) {
-        // As the in-process service records nothing once its ledger closed.
         if (this.closed) return null;
         throw error;
       }
@@ -2197,8 +1908,6 @@ export class RemoteOperationService implements OperationServicePort {
           operationId: operation.operationId,
         });
       }
-      // The domain failed unexpectedly; the recorded intent stays, so a
-      // restart cancels the work instead of resuming it.
       throw error;
     }
     if (disposition === 'cancelled')
@@ -2210,7 +1919,6 @@ export class RemoteOperationService implements OperationServicePort {
     operationId: string,
     request: OperationCancelRequest,
   ): Promise<void> {
-    // In accept order, as the in-process service cancels them.
     const children: OperationRecord[] = [];
     let after: number | undefined;
     do {
@@ -2258,7 +1966,6 @@ export class RemoteOperationService implements OperationServicePort {
     send: () => Promise<T>,
     unknown: OperationLedgerOutcomeUnknownError,
   ): Promise<T | OperationRecord> {
-    // During a quit the outcome stays unknown for the next launch to reconcile.
     if (this.quit) throw unknown;
     const current = await this.recover(() => this.get(operationId), unknown);
     if (!current || !isTerminalOperationStatus(current.status)) return send();
@@ -2270,11 +1977,6 @@ export class RemoteOperationService implements OperationServicePort {
     );
   }
 
-  /**
-   * A read that settles a lost reply. The reply is usually lost because the
-   * connection went down, so the read fails too; then the write stays
-   * unknown, never "nothing recorded".
-   */
   private async recover<T>(
     read: () => Promise<T>,
     unknown: OperationLedgerOutcomeUnknownError,
@@ -2297,9 +1999,7 @@ export class RemoteOperationService implements OperationServicePort {
         return null;
       try {
         this.options.onError?.(error, context);
-      } catch {
-        // Callers do not await this; a failing observer changes nothing.
-      }
+      } catch {}
       return null;
     }
   }
@@ -2334,9 +2034,6 @@ export class RemoteOperationService implements OperationServicePort {
     return this.request(() => transport.query(name, params), undefined, clock);
   }
 
-  // Draining starts and pausing workflows can outlast the ordinary quit
-  // budget. Reserve one per-call bound each for this dispatch and its
-  // parent. Never reopen a session or extend the deadline for other work.
   private async settleInstruction<
     N extends
       | 'core.operationLedger.settleDispatch'
@@ -2372,10 +2069,6 @@ export class RemoteOperationService implements OperationServicePort {
     name: N,
     params: CanopySchemaInput<Instructions[N]['params']>,
     within?: number,
-    /**
-     * Runs once the connection is ready, right before the request is sent;
-     * a throw sends nothing.
-     */
     beforeSend?: () => void,
   ): Promise<CanopySchemaOutput<Instructions[N]['result']>> {
     const clock: QuitCallClock = {};
@@ -2389,13 +2082,11 @@ export class RemoteOperationService implements OperationServicePort {
     sent?: string,
     clock?: QuitCallClock,
   ): Promise<T> {
-    // Past a quit's budget nothing more is sent.
     if (this.quitSpent()) throw quittingError();
     try {
       return await this.quitBounded(
         call(),
         () =>
-          // A write already sent may have landed.
           sent === undefined
             ? quittingError()
             : new OperationLedgerOutcomeUnknownError(
@@ -2409,15 +2100,10 @@ export class RemoteOperationService implements OperationServicePort {
     }
   }
 
-  /** Whether a quit began and its budget is spent. */
   private quitSpent(): boolean {
     return this.quit !== null && this.quit.endsAt <= Date.now();
   }
 
-  /**
-   * How long a call may still wait in the quit, if one began. With `clock`,
-   * the call's phases share one per-call bound from its first bounded moment.
-   */
   private quitWithin(clock?: QuitCallClock): number {
     if (!this.quit) return Infinity;
     const now = Date.now();
@@ -2430,11 +2116,6 @@ export class RemoteOperationService implements OperationServicePort {
     return Math.max(0, Math.min(perCall, this.quit.endsAt - now));
   }
 
-  /**
-   * `work`, which a quit ends with `cutOff()`'s error once its bound passes,
-   * including a call that was already waiting when the quit began. The work
-   * itself is left to finish; nothing waits on it.
-   */
   private quitBounded<T>(
     work: Promise<T>,
     cutOff: () => Error,

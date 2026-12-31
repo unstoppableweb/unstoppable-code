@@ -3,7 +3,6 @@ import {
   type ReleaseNotesEntry,
 } from '@canopy/protocol/release-notes';
 
-/** Main authenticates the viewer and enforces the rollout before any read. */
 export async function loadDesktopReleaseNotesEntries(
   installedVersion?: string,
 ): Promise<readonly ReleaseNotesEntry[] | null> {

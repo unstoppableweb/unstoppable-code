@@ -1,11 +1,3 @@
-// ---------------------------------------------------------------------------
-// "Plugin collections" section rendered inside `PipelineTriggerModal`.
-//
-// One `PipelinePluginCollectionEditor` is rendered per collection on the
-// selected pipeline. The section is hidden entirely when the pipeline declares
-// no collections — the trigger modal handles that gating.
-// ---------------------------------------------------------------------------
-
 import { type JSX, useMemo } from 'react';
 import { PipelinePluginCollectionEditor } from './PipelinePluginCollectionEditor';
 import {

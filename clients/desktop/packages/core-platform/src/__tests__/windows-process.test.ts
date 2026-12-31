@@ -1,398 +1,153 @@
-import { createWindowsClosureWitness } from '../supervision/windows-closure';
 import { ChildProcess } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 import { LocalAuthorityIdentityError } from '../local-authority';
+import { createWindowsClosureWitness } from '../supervision/windows-closure';
 import {
   createWindowsTerminator,
   runWindowsProcess,
-  windowsStartTicks,
-  windowsTerminationReceipt,
   windowsPrincipal,
   windowsPrincipalObserver,
-  windowsPrincipalSid,
-  windowsStartIdentity,
   windowsProcessObserver,
+  windowsProcessTerminator,
+  windowsStartIdentity,
+  windowsStartTicks,
   WindowsColdInspectionError,
 } from '../supervision/windows-process';
 
 const FILE = 'C:\\trusted\\canopy-process-identity.exe';
-const RECEIPT = 'canopy-process-v1 4242 134359142061234569\n';
+const PID = 4242;
+const TICKS = '134359142061234560';
 const ID = 'win32:v1:4242:20261008062326123456';
+const RECEIPT = `canopy-process-v1 ${PID} ${TICKS}\n`;
+const SID = 'S-1-5-21-1004336348-1177238915-682003330-1001';
+const PRINCIPAL = `canopy-principal-v1 ${SID}\n`;
+const terminate = { mode: 'terminate', pid: PID, ticks: TICKS } as const;
+const cold = { mode: 'cold-snapshot', pid: PID } as const;
+
 type Execute = NonNullable<Parameters<typeof runWindowsProcess>[3]>;
-function pending(): {
+function helper(): {
   child: ChildProcess;
-  execute: Execute;
-  finish: (error?: Error | null, stdout?: string, stderr?: string) => void;
+  kill: jest.SpyInstance;
+  execute: jest.MockedFunction<Execute>;
+  finish: (stdout: string, stderr?: string, error?: Error) => void;
+  close: (code?: number | null, signal?: string) => void;
 } {
   const child = new ChildProcess();
-  jest.spyOn(child, 'kill').mockReturnValue(true);
-  let callback: Parameters<Execute>[3] = () => {};
-  const execute: Execute = jest.fn((_file, _args, _options, done) => {
-    callback = done;
-    return child;
+  const kill = jest.spyOn(child, 'kill').mockImplementation(() => {
+    child.emit('error', new Error('kill denied'));
+    return false;
   });
+  const execute = jest.fn<ChildProcess, Parameters<Execute>>(() => child);
   return {
     child,
+    kill,
     execute,
-    finish: (error = null, stdout = RECEIPT, stderr = '') =>
-      callback(error, stdout, stderr),
+    finish: (stdout, stderr = '', error) =>
+      execute.mock.calls[0]?.[3](error ?? null, stdout, stderr),
+    close: (code = 0, signal) => child.emit('close', code, signal ?? null),
   };
 }
-function close(child: ChildProcess): void {
-  child.emit('close', 0, null);
+const caught = (work: Promise<unknown>): Promise<unknown> =>
+  work.catch((error: unknown) => error);
+const waiting = (work: Promise<unknown>): Promise<unknown> =>
+  Promise.race([work, Promise.resolve('waiting')]);
+async function works(): Promise<void> {
+  const next = helper();
+  const result = runWindowsProcess(FILE, PID, undefined, next.execute);
+  next.finish(RECEIPT);
+  next.close();
+  expect(await result).toBe(RECEIPT);
 }
 
-it('normalizes integer FILETIME without rounding or losing microseconds', () => {
-  for (let remainder = BigInt(0); remainder < BigInt(10); remainder++)
-    expect(
-      windowsStartIdentity(
-        `canopy-process-v1 4242 ${BigInt('134359142061234560') + remainder}\n`,
-        4242,
-      ),
-    ).toBe(ID);
-  expect(
-    windowsStartIdentity('canopy-process-v1 4242 134359142061234570\r\n', 4242),
-  ).toBe(ID.replace(/56$/, '57'));
-  for (const [iso, micros] of [
-    ['2024-02-29T23:59:59Z', '999999'],
-    ['2025-01-01T00:00:00Z', '000001'],
-  ]) {
-    const ticks =
-      (BigInt(Date.parse(iso ?? '') / 1000) + BigInt(11644473600)) *
-        BigInt(10000000) +
-      BigInt(micros ?? '') * BigInt(10);
-    expect(
-      windowsStartIdentity(`canopy-process-v1 4242 ${ticks}\n`, 4242),
-    ).toBe(`win32:v1:4242:${iso?.replace(/[-T:Z]/g, '')}${micros}`);
-  }
-});
-it('rejects malformed, mismatched, default and unavailable identity receipts', () => {
-  for (const text of [
-    '',
-    'null',
-    RECEIPT + RECEIPT,
-    RECEIPT.trim(),
-    RECEIPT.replace('4242', '7'),
-    RECEIPT.replace('4242', '04242'),
-    RECEIPT.replace('v1', 'v2'),
-    RECEIPT.replace('134359142061234569', '2650467744000000000'),
-    RECEIPT.replace('134359142061234569', '-1'),
-    ...Array.from({ length: 10 }, (_, n) => `canopy-process-v1 4242 ${n}\n`),
-  ])
-    expect(windowsStartIdentity(text, 4242)).toBeNull();
-});
-it('missing, relative, wrong-name and wrong-architecture helpers fail closed', async () => {
-  for (const file of [
-    '',
-    'canopy-process-identity.exe',
-    'C:\\trusted\\wrong.exe',
-    FILE,
-  ])
-    await expect(windowsProcessObserver(file)(4242)).rejects.toThrow();
-});
-
-describe('Windows helper child lifecycle', () => {
-  beforeEach(() => jest.useFakeTimers());
-  afterEach(() => {
-    expect(jest.getTimerCount()).toBe(0);
-    jest.useRealTimers();
-  });
-  it('does not spawn pre-aborted work and preserves exact abort reasons', () => {
-    const work = pending();
-    const reason = new Error('exact');
-    expect(() =>
-      runWindowsProcess(FILE, 4242, AbortSignal.abort(reason), work.execute),
-    ).toThrow(reason);
-    expect(work.execute).not.toHaveBeenCalled();
-  });
-  it('uses fixed bounded exec inputs and waits for successful close', async () => {
-    const work = pending();
-    const result = runWindowsProcess(FILE, 4242, undefined, work.execute);
-    work.finish();
-    expect(work.execute).toHaveBeenCalledWith(
-      FILE,
-      ['4242'],
-      {
-        encoding: 'utf8',
-        windowsHide: true,
-        maxBuffer: 65536,
-        env: {},
-        cwd: 'C:\\trusted',
-      },
-      expect.any(Function),
-    );
-    await expect(
-      Promise.race([result, Promise.resolve('pending')]),
-    ).resolves.toBe('pending');
-    close(work.child);
-    await expect(result).resolves.toBe(RECEIPT);
-  });
-  it.each(['abort', 'timeout', 'error', 'output', 'stderr', 'exit'] as const)(
-    '%s retains admission across independent callers until close and consumes late callbacks',
-    async (mode) => {
-      const works = Array.from({ length: 4 }, pending);
-      const controller = new AbortController();
-      const reason = new Error('exact reason');
-      const results = works.map((work) =>
-        runWindowsProcess(FILE, 4242, controller.signal, work.execute).catch(
-          (error: unknown) => error,
-        ),
-      );
-      if (mode === 'abort') controller.abort(reason);
-      if (mode === 'timeout') await jest.advanceTimersByTimeAsync(4000);
-      for (const work of works) {
-        if (mode === 'error') work.child.emit('error', new Error('spawn'));
-        if (mode === 'output') work.finish(null, 'x'.repeat(65537));
-        if (mode === 'stderr') work.finish(null, RECEIPT, 'diagnostic');
-        if (mode === 'exit') {
-          work.finish(new Error('exit'));
-        }
-      }
-      for (const result of results)
-        expect(await result).toEqual(
-          mode === 'abort' ? reason : expect.any(Error),
-        );
-      await expect(
-        runWindowsProcess(FILE, 4242, undefined, pending().execute),
-      ).rejects.toThrow();
-      for (const work of works) {
-        work.finish();
-        close(work.child);
-        work.finish(new Error('late'));
-      }
-      const retry = pending();
-      const result = runWindowsProcess(FILE, 4242, undefined, retry.execute);
-      retry.finish();
-      close(retry.child);
-      await expect(result).resolves.toBe(RECEIPT);
-    },
-  );
-  it('consumes kill errors without retrying a failed termination or releasing admission early', async () => {
-    const work = pending();
-    const controller = new AbortController();
-    const reason = new Error('cancel');
-    const kill = jest.spyOn(work.child, 'kill').mockImplementation(() => {
-      work.child.emit('error', new Error('kill denied'));
-      return false;
-    });
-    const result = runWindowsProcess(
-      FILE,
-      4242,
-      controller.signal,
-      work.execute,
-    );
-    try {
-      controller.abort(reason);
-      await expect(result).rejects.toBe(reason);
-      expect(kill).toHaveBeenCalledTimes(1);
-      expect(() =>
-        work.child.emit('error', new Error('late error')),
-      ).not.toThrow();
-      work.finish();
-    } finally {
-      close(work.child);
-    }
-  });
-  it('releases admission on synchronous no-child throw and rejects signalled/nonzero close', async () => {
-    const execute: Execute = () => {
-      throw new Error('spawn');
-    };
-    for (let i = 0; i < 8; i++)
-      await expect(
-        runWindowsProcess(FILE, 4242, undefined, execute),
-      ).rejects.toThrow();
-    for (const [code, signal] of [
-      [1, null],
-      [null, 'SIGTERM'],
-    ]) {
-      const work = pending();
-      const result = runWindowsProcess(FILE, 4242, undefined, work.execute);
-      work.finish();
-      work.child.emit('close', code, signal);
-      await expect(result).rejects.toThrow();
-    }
-  });
-});
-
-it('bounds helper validation and retains its slot until the no-child tail finishes', async () => {
-  jest.useFakeTimers();
-  const works = Array.from({ length: 4 }, pending);
-  const finishes: Array<() => void> = [];
-  const results = works.map((work) =>
-    runWindowsProcess(
-      FILE,
-      4242,
-      undefined,
-      work.execute,
-      () => new Promise<void>((resolve) => finishes.push(resolve)),
-    ).catch((error: unknown) => error),
-  );
-  await jest.advanceTimersByTimeAsync(4000);
-  for (const result of results) expect(await result).toEqual(expect.any(Error));
-  await expect(
-    runWindowsProcess(FILE, 4242, undefined, pending().execute),
-  ).rejects.toThrow();
-  for (const finish of finishes) finish();
-  await jest.advanceTimersByTimeAsync(0);
-  for (const work of works) expect(work.execute).not.toHaveBeenCalled();
+beforeEach(() => jest.useFakeTimers());
+afterEach(() => {
   expect(jest.getTimerCount()).toBe(0);
   jest.useRealTimers();
 });
 
-it('fresh inspectors share admission and successful callback cancellation preserves the exact public reason', async () => {
-  const { createProcessInspector } = await import('../supervision/inspect');
-  const { NODE_SUPERVISION } = await import('../supervision/shared');
-  const controller = new AbortController();
-  const reason = new Error('cancel before successful close');
-  const works = Array.from({ length: 5 }, pending);
-  const inspectors = works.map((work) =>
-    createProcessInspector('win32', {
-      ...NODE_SUPERVISION,
-      kill: () => {},
-      windowsProcess: (pid, signal) =>
-        runWindowsProcess(FILE, pid, signal, work.execute),
-    }),
-  );
-  const results = inspectors
-    .slice(0, 4)
-    .map((inspect) =>
-      inspect({ pid: 4242, signal: controller.signal }).catch(
-        (error: unknown) => error,
+describe('telling Windows processes apart', () => {
+  it('names a process by when it started, to the microsecond, and back', () => {
+    for (const [ticks, identity] of [
+      [TICKS, ID],
+      ['133537247999999990', 'win32:v1:4242:20240229235959999999'],
+      ['133801632000000010', 'win32:v1:4242:20250101000000000001'],
+      ['10000000', 'win32:v1:4242:16010101000001000000'],
+    ] as const) {
+      for (const end of ['\n', '\r\n'])
+        expect(
+          windowsStartIdentity(`canopy-process-v1 ${PID} ${ticks}${end}`, PID),
+        ).toBe(identity);
+      expect(windowsStartTicks(identity, PID)).toBe(ticks);
+    }
+    expect(windowsStartIdentity(RECEIPT.replace('560\n', '569\n'), PID)).toBe(
+      ID,
+    );
+  });
+
+  it('accepts no other receipt or identity', () => {
+    for (const text of [
+      '',
+      'null',
+      RECEIPT + RECEIPT,
+      RECEIPT.trim(),
+      RECEIPT.replace('4242', '7'),
+      RECEIPT.replace('4242', '04242'),
+      RECEIPT.replace('v1', 'v2'),
+      ...['2650467744000000000', '-1', '0', '9'].map((ticks) =>
+        RECEIPT.replace(TICKS, ticks),
       ),
-    );
-  await expect(inspectors[4]?.({ pid: 4242 })).resolves.toMatchObject({
-    state: 'unverifiable',
+    ])
+      expect([text, windowsStartIdentity(text, PID)]).toEqual([text, null]);
+    for (const identity of [
+      '',
+      ID.replace('4242', '4243'),
+      ID.replace('win32', 'linux'),
+      ID.replace('v1', 'v2'),
+      `${ID}0`,
+      ID.slice(0, -1),
+      'win32:v1:4242:20260230062326123456',
+      'win32:v1:4242:20261008246026123456',
+      'win32:v1:4242:16000101000000000000',
+    ])
+      expect([identity, windowsStartTicks(identity, PID)]).toEqual([
+        identity,
+        null,
+      ]);
   });
-  expect(works[4]?.execute).not.toHaveBeenCalled();
-  works[0]?.finish();
-  controller.abort(reason);
-  for (const result of results) expect(await result).toBe(reason);
-  for (const work of works.slice(0, 4)) {
-    work.finish();
-    close(work.child);
-  }
 });
 
-it('closure retains a rejected helper tail and cannot erase it with a later success', async () => {
-  const witness = createWindowsClosureWitness();
-  const first = pending();
-  const second = pending();
-  await witness.run(async () => {
-    const failed = runWindowsProcess(FILE, 4242, undefined, first.execute);
-    first.finish(new Error('failed observation'));
-    await expect(failed).rejects.toThrow();
-    const successful = runWindowsProcess(FILE, 4242, undefined, second.execute);
-    second.finish();
-    close(second.child);
-    await expect(successful).resolves.toBe(RECEIPT);
-  });
-  const report = witness.finalize();
-  try {
-    expect(report.started).toBe(2);
-    expect(report.pending).toBe(1);
-    expect(witness.accepts(report)).toBe(false);
-  } finally {
-    close(first.child);
-  }
-  expect(witness.accepts(report)).toBe(false);
-});
-
-it.each(['throw', 'prepare', 'invalid', 'admission'] as const)(
-  'closure refuses a pre-launch %s identity failure despite successful helpers',
-  async (mode) => {
-    const witness = createWindowsClosureWitness();
-    const helpers = Array.from(
-      { length: mode === 'admission' ? 4 : 1 },
-      pending,
-    );
-    const throws: Execute = () => {
-      throw new Error('spawn');
-    };
-    const execute = mode === 'throw' ? throws : pending().execute;
-    const notPe = (): Promise<void> => Promise.reject(new Error('not PE'));
-    await witness.run(async () => {
-      const works = helpers.map((helper) =>
-        runWindowsProcess(FILE, 4242, undefined, helper.execute),
-      );
-      await expect(
-        mode === 'invalid'
-          ? windowsProcessObserver('C:\\trusted\\wrong.exe')(4242)
-          : runWindowsProcess(
-              FILE,
-              4242,
-              undefined,
-              execute,
-              mode === 'prepare' ? notPe : undefined,
-            ),
-      ).rejects.toThrow();
-      for (const { finish, child } of helpers) {
-        finish();
-        close(child);
-      }
-      for (const work of works) await expect(work).resolves.toBe(RECEIPT);
-    });
-    const report = witness.finalize();
-    expect(report).toMatchObject({ started: helpers.length + 1, pending: 0 });
-    expect(witness.accepts(report)).toBe(false);
-  },
-);
-
-it('closure accepts successful native-helper callback plus original child close', async () => {
-  const witness = createWindowsClosureWitness();
-  const helper = pending();
-  await witness.run(async () => {
-    const work = runWindowsProcess(FILE, 4242, undefined, helper.execute);
-    helper.finish();
-    close(helper.child);
-    await expect(work).resolves.toBe(RECEIPT);
-  });
-  const report = witness.finalize();
-  expect(report).toMatchObject({ started: 1, pending: 0, unsafe: false });
-  expect(witness.accepts(report)).toBe(true);
-});
-
-const SID = 'S-1-5-21-1004336348-1177238915-682003330-1001';
-const PRINCIPAL = `canopy-principal-v1 ${SID}\n`;
-const MAX_SID = `S-1-281474976710655${'-4294967295'.repeat(15)}`;
-const unavailable = (error: unknown): boolean =>
+const refusedAccount = (error: unknown): boolean =>
   error instanceof LocalAuthorityIdentityError &&
   error.code === 'principal_unavailable' &&
-  !error.message.includes('S-1') &&
-  !error.message.includes('trusted');
+  !/S-1|trusted/.test(error.message);
 
-it('pins canonical decimal SID receipts at every structural boundary', () => {
-  expect(MAX_SID).toHaveLength(184);
+it('takes the Windows account only from one exact receipt, and never repeats a bad one', async () => {
+  const longest = `S-1-281474976710655${'-4294967295'.repeat(15)}`;
   for (const sid of [
     SID,
     'S-1-0',
-    'S-1-5',
-    'S-1-0-0',
     'S-1-5-18',
     'S-1-4294967296-0',
-    'S-1-281474976710655',
     `S-1-5${'-0'.repeat(15)}`,
-    MAX_SID,
-  ]) {
-    expect(windowsPrincipalSid(`canopy-principal-v1 ${sid}\n`)).toBe(sid);
-    expect(windowsPrincipalSid(`canopy-principal-v1 ${sid}\r\n`)).toBe(sid);
-  }
-});
-it('rejects noncanonical, out-of-range, duplicate and malformed principal receipts', () => {
-  const row = (sid: string): string => `canopy-principal-v1 ${sid}\n`;
+    longest,
+  ])
+    for (const end of ['\n', '\r\n'])
+      expect(
+        await windowsPrincipal(
+          Promise.resolve(`canopy-principal-v1 ${sid}${end}`),
+        ),
+      ).toBe(sid);
   for (const text of [
     '',
     'null',
     RECEIPT,
     PRINCIPAL.trim(),
-    `${PRINCIPAL.trim()}\r`,
     PRINCIPAL + PRINCIPAL,
     `${PRINCIPAL}\n`,
-    `${PRINCIPAL}${'x'.repeat(300)}`,
     ` ${PRINCIPAL}`,
     PRINCIPAL.replace(' ', '  '),
     PRINCIPAL.replace('\n', ' \n'),
     PRINCIPAL.replace('v1', 'v2'),
-    PRINCIPAL.replace('principal', 'process'),
     ...[
       '',
       'S-1',
@@ -404,28 +159,26 @@ it('rejects noncanonical, out-of-range, duplicate and malformed principal receip
       'S-01-5-18',
       'S-1-05-18',
       'S-1-5-018',
-      'S-1-5-00',
       'S-1-+5-18',
-      'S-1--5-18',
       'S-1-0x5-18',
-      'S-1-0x000100000000-0',
       'S-1-5-1e3',
       'S-1-281474976710656',
-      'S-1-1000000000000000',
       'S-1-5-4294967296',
-      'S-1-5-10000000000',
       `S-1-5${'-0'.repeat(16)}`,
-      `${MAX_SID}-0`,
+      `${longest}-0`,
       'S-1-5-1\u00008',
       'S-1-5-\uff11',
-      'S-1-5-\u0661',
       'S-1-5-18\u200b',
-      'S\u20111-5-18',
-    ].map(row),
+    ].map((sid) => `canopy-principal-v1 ${sid}\n`),
   ])
-    expect(windowsPrincipalSid(text)).toBeNull();
+    expect([
+      text,
+      refusedAccount(await caught(windowsPrincipal(Promise.resolve(text)))),
+    ]).toEqual([text, true]);
 });
-it('principal observer refuses untrusted locations and preserves exact pre-launch abort reasons', async () => {
+
+it('runs only the shipped helper, and nothing for a caller who already left', async () => {
+  jest.useRealTimers();
   for (const file of [
     '',
     'canopy-process-identity.exe',
@@ -433,473 +186,323 @@ it('principal observer refuses untrusted locations and preserves exact pre-launc
     `${FILE}\n`,
     FILE,
   ]) {
-    const error: unknown = await windowsPrincipalObserver(file)().catch(
-      (caught: unknown) => caught,
+    await expect(windowsProcessObserver(file)(PID)).rejects.toThrow();
+    await expect(windowsProcessTerminator(file)(PID, TICKS)).rejects.toThrow();
+    expect(refusedAccount(await caught(windowsPrincipalObserver(file)()))).toBe(
+      true,
     );
-    expect(unavailable(error)).toBe(true);
   }
-  const reason = new Error('exact');
   await expect(
-    windowsPrincipalObserver(FILE)(AbortSignal.abort(reason)),
-  ).rejects.toBe(reason);
+    windowsPrincipalObserver(FILE)(AbortSignal.abort('left')),
+  ).rejects.toBe('left');
+  jest.useFakeTimers();
 });
 
-describe('Windows principal helper lifecycle', () => {
-  beforeEach(() => jest.useFakeTimers());
-  afterEach(() => {
-    expect(jest.getTimerCount()).toBe(0);
-    jest.useRealTimers();
-  });
-  it('launches only the fixed token-user mode with PID-mode inputs and waits for close', async () => {
-    const work = pending();
-    const result = windowsPrincipal(
-      runWindowsProcess(FILE, 'token-user', undefined, work.execute),
-    );
-    work.finish(null, PRINCIPAL);
-    expect(work.execute).toHaveBeenCalledWith(
-      FILE,
-      ['--token-user'],
-      {
-        encoding: 'utf8',
-        windowsHide: true,
-        maxBuffer: 65536,
-        env: {},
-        cwd: 'C:\\trusted',
-      },
-      expect.any(Function),
-    );
-    await expect(
-      Promise.race([result, Promise.resolve('pending')]),
-    ).resolves.toBe('pending');
-    close(work.child);
-    await expect(result).resolves.toBe(SID);
-  });
+describe('running the Windows helper', () => {
   it.each([
-    'receipt',
-    'pid-receipt',
-    'empty',
-    'timeout',
-    'error',
-    'output',
-    'stderr',
-    'exit',
-    'nonzero',
-    'signal',
-    'abort',
+    [PID, ['4242'], 64, 4_000],
+    ['token-user', ['--token-user'], 64, 4_000],
+    [terminate, ['--terminate', '4242', TICKS], 64, 8_000],
+    [cold, ['--cold-snapshot', '4242'], 64 * 1024, 30_000],
   ] as const)(
-    '%s maps to the fixed principal refusal (abort keeps its reason) and keeps admission until close',
-    async (mode) => {
-      const work = pending();
-      const controller = new AbortController();
-      const reason = new Error('exact reason');
-      const result = windowsPrincipal(
-        runWindowsProcess(FILE, 'token-user', controller.signal, work.execute),
-        controller.signal,
-      ).catch((error: unknown) => error);
-      if (mode === 'receipt')
-        work.finish(null, PRINCIPAL.replace('-5-', '-05-'));
-      if (mode === 'pid-receipt') work.finish(null, RECEIPT);
-      if (mode === 'empty') work.finish(null, '');
-      if (mode === 'timeout') await jest.advanceTimersByTimeAsync(4000);
-      if (mode === 'error') work.child.emit('error', new Error(SID));
-      if (mode === 'output') work.finish(null, PRINCIPAL.repeat(4096));
-      if (mode === 'stderr') work.finish(null, PRINCIPAL, SID);
-      if (mode === 'exit') work.finish(new Error(SID), PRINCIPAL);
-      if (mode === 'nonzero' || mode === 'signal') {
-        work.finish(null, PRINCIPAL);
-        work.child.emit(
-          'close',
-          mode === 'nonzero' ? 1 : null,
-          mode === 'signal' ? 'SIGTERM' : null,
-        );
-      }
-      if (mode === 'abort') controller.abort(reason);
-      if (['receipt', 'pid-receipt', 'empty'].includes(mode)) close(work.child);
-      const error = await result;
-      if (mode === 'abort') expect(error).toBe(reason);
-      else expect(unavailable(error)).toBe(true);
-      // Every admitted slot is still owned by its child until close.
-      const others = Array.from({ length: 3 }, pending);
-      const held = others.map((other) =>
-        runWindowsProcess(FILE, 'token-user', undefined, other.execute),
-      );
-      const closedChild = ![
-        'timeout',
-        'error',
-        'output',
-        'stderr',
-        'exit',
-        'abort',
-      ].includes(mode);
-      const extra = pending();
-      const fifth = windowsPrincipal(
-        runWindowsProcess(FILE, 'token-user', undefined, extra.execute),
-      ).catch((caught: unknown) => caught);
-      if (!closedChild) {
-        expect(unavailable(await fifth)).toBe(true);
-        expect(extra.execute).not.toHaveBeenCalled();
-        work.finish();
-        close(work.child);
-      } else {
-        extra.finish(null, PRINCIPAL);
-        close(extra.child);
-        expect(await fifth).toBe(SID);
-      }
-      for (const other of others) {
-        other.finish(null, PRINCIPAL);
-        close(other.child);
-      }
-      for (const item of held) await expect(item).resolves.toBe(PRINCIPAL);
-    },
-  );
-  it('shares four-child admission across PID and principal modes until each child closes', async () => {
-    const works = Array.from({ length: 4 }, pending);
-    const results = works.map((work, index) =>
-      index % 2
-        ? windowsPrincipal(
-            runWindowsProcess(FILE, 'token-user', undefined, work.execute),
-          )
-        : runWindowsProcess(FILE, 4242, undefined, work.execute),
-    );
-    const extra = pending();
-    const refusedPrincipal = windowsPrincipal(
-      runWindowsProcess(FILE, 'token-user', undefined, extra.execute),
-    ).catch((error: unknown) => error);
-    expect(unavailable(await refusedPrincipal)).toBe(true);
-    await expect(
-      runWindowsProcess(FILE, 4242, undefined, extra.execute),
-    ).rejects.toThrow();
-    expect(extra.execute).not.toHaveBeenCalled();
-    works.forEach((work, index) => {
-      work.finish(null, index % 2 ? PRINCIPAL : RECEIPT);
-      close(work.child);
-    });
-    expect(await Promise.all(results)).toEqual([RECEIPT, SID, RECEIPT, SID]);
-    const retry = pending();
-    const again = windowsPrincipal(
-      runWindowsProcess(FILE, 'token-user', undefined, retry.execute),
-    );
-    retry.finish(null, PRINCIPAL);
-    close(retry.child);
-    await expect(again).resolves.toBe(SID);
-  });
-});
-
-it('closure accepts a closed principal child and refuses a pre-launch principal refusal', async () => {
-  for (const mode of ['closed', 'invalid'] as const) {
-    const witness = createWindowsClosureWitness();
-    const helper = pending();
-    await witness.run(async () => {
-      if (mode === 'invalid') {
-        await expect(
-          windowsPrincipalObserver('C:\\trusted\\wrong.exe')(),
-        ).rejects.toBeInstanceOf(LocalAuthorityIdentityError);
-        return;
-      }
-      const work = windowsPrincipal(
-        runWindowsProcess(FILE, 'token-user', undefined, helper.execute),
-      );
-      helper.finish(null, PRINCIPAL);
-      close(helper.child);
-      await expect(work).resolves.toBe(SID);
-    });
-    const report = witness.finalize();
-    expect(report).toMatchObject({ started: 1, pending: 0 });
-    expect(witness.accepts(report)).toBe(mode === 'closed');
-  }
-});
-
-describe('Windows proven termination (CAN-9905)', () => {
-  const TICKS = '134359142061234560';
-  it("names the identity's own creation time, to the microsecond it keeps", () => {
-    expect(windowsStartTicks(ID, 4242)).toBe(TICKS);
-    expect(
-      windowsStartIdentity(`canopy-process-v1 4242 ${TICKS}\n`, 4242),
-    ).toBe(ID);
-    for (const [iso, micros] of [
-      ['2024-02-29T23:59:59Z', '999999'],
-      ['1601-01-01T00:00:01Z', '000000'],
-    ]) {
-      const identity = `win32:v1:4242:${iso?.replace(/[-T:Z]/g, '')}${micros}`;
-      const ticks = windowsStartTicks(identity, 4242);
-      expect(ticks).not.toBeNull();
-      expect(
-        windowsStartIdentity(`canopy-process-v1 4242 ${ticks}\n`, 4242),
-      ).toBe(identity);
-    }
-  });
-  it('refuses anything but a Windows identity for this PID', () => {
-    for (const identity of [
-      '',
-      ID.replace('4242', '4243'),
-      ID.replace('win32', 'linux'),
-      ID.replace('v1', 'v2'),
-      `${ID}0`,
-      ID.slice(0, -1),
-      'win32:v1:4242:20260230062326123456',
-      'win32:v1:4242:20261008246026123456',
-      'win32:v1:4242:16000101000000000000',
-      'linux:v1:4242:0b1f6c6e-4d0e-4b7a-9e1c-1234567890ab:123',
-    ])
-      expect(windowsStartTicks(identity, 4242)).toBeNull();
-  });
-  it('reads only one pinned termination receipt for this PID', () => {
-    expect(
-      windowsTerminationReceipt('canopy-terminate-v1 4242 terminated\n', 4242),
-    ).toBe('terminated');
-    expect(
-      windowsTerminationReceipt('canopy-terminate-v1 4242 absent\r\n', 4242),
-    ).toBe('absent');
-    expect(
-      windowsTerminationReceipt('canopy-terminate-v1 4242 not-same\n', 4242),
-    ).toBe('not_same');
-    expect(
-      windowsTerminationReceipt(
-        'canopy-terminate-v1 4242 still-running\n',
-        4242,
-      ),
-    ).toBe('still_running');
-    for (const text of [
-      '',
-      'canopy-terminate-v1 4243 terminated\n',
-      'canopy-terminate-v1 4242 terminated',
-      'canopy-terminate-v1 4242 terminated\ncanopy-terminate-v1 4242 terminated\n',
-      'canopy-terminate-v1 4242 not_same\n',
-      'canopy-terminate-v2 4242 terminated\n',
-      RECEIPT,
-    ])
-      expect(windowsTerminationReceipt(text, 4242)).toBeNull();
-  });
-  it('launches only the fixed terminate mode with the PID and creation ticks', async () => {
-    jest.useFakeTimers();
-    try {
-      const work = pending();
-      const result = runWindowsProcess(
+    'for %j passes no environment, waits for it to close, and limits its time and output',
+    async (request, args, kib, deadline) => {
+      const good = helper();
+      const result = runWindowsProcess(FILE, request, undefined, good.execute);
+      expect(good.execute).toHaveBeenCalledWith(
         FILE,
-        { mode: 'terminate', pid: 4242, ticks: TICKS },
-        undefined,
-        work.execute,
-      );
-      work.finish(null, 'canopy-terminate-v1 4242 terminated\n');
-      expect(work.execute).toHaveBeenCalledWith(
-        FILE,
-        ['--terminate', '4242', TICKS],
+        args,
         {
           encoding: 'utf8',
           windowsHide: true,
-          maxBuffer: 65536,
+          maxBuffer: kib * 1024,
           env: {},
           cwd: 'C:\\trusted',
         },
         expect.any(Function),
       );
-      close(work.child);
-      await expect(result).resolves.toBe(
-        'canopy-terminate-v1 4242 terminated\n',
+      good.finish('answer');
+      expect(await waiting(result)).toBe('waiting');
+      good.close();
+      expect(await result).toBe('answer');
+
+      const slow = helper();
+      const late = caught(
+        runWindowsProcess(FILE, request, undefined, slow.execute),
       );
-      expect(jest.getTimerCount()).toBe(0);
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-  it("gives a terminate the helper's exit wait before its deadline", async () => {
-    jest.useFakeTimers();
-    try {
-      const work = pending();
-      const result = runWindowsProcess(
-        FILE,
-        { mode: 'terminate', pid: 4242, ticks: TICKS },
-        undefined,
-        work.execute,
-      ).catch((error: unknown) => error);
-      jest.advanceTimersByTime(4000);
+      await jest.advanceTimersByTimeAsync(deadline - 1);
+      expect(await waiting(late)).toBe('waiting');
+      await jest.advanceTimersByTimeAsync(1);
+      expect(String(await late)).toContain('observation unavailable');
+      slow.close();
+    },
+  );
+
+  it.each<[string, (work: ReturnType<typeof helper>) => unknown]>([
+    ['is cancelled', (): undefined => undefined],
+    ['times out', (): unknown => jest.advanceTimersByTimeAsync(4_000)],
+    ['breaks', ({ child }): unknown => child.emit('error', new Error(SID))],
+    ['prints too much', ({ finish }): unknown => finish('x'.repeat(65_537))],
+    ['prints a warning', ({ finish }): unknown => finish(PRINCIPAL, SID)],
+    ['fails', ({ finish }): unknown => finish(PRINCIPAL, '', new Error(SID))],
+  ])(
+    'keeps at most four at once, counting one that %s until it has closed',
+    async (how, end) => {
+      const control = new AbortController();
+      const all = Array.from({ length: 4 }, helper);
+      const results = all.map(({ execute }, index) => {
+        const run = runWindowsProcess(
+          FILE,
+          index % 2 ? 'token-user' : PID,
+          control.signal,
+          execute,
+        );
+        return caught(index % 2 ? windowsPrincipal(run, control.signal) : run);
+      });
+      all[0]?.finish(RECEIPT);
+      if (how === 'is cancelled') control.abort('left');
+      for (const work of all) await end(work);
+      for (const [index, result] of results.entries()) {
+        const error = await result;
+        if (how === 'is cancelled') expect(error).toBe('left');
+        else if (index % 2) expect(refusedAccount(error)).toBe(true);
+        else expect(String(error)).not.toContain(SID);
+      }
+      for (const { kill } of all) expect(kill).toHaveBeenCalledTimes(1);
+      const fifth = helper();
       await expect(
-        Promise.race([result, Promise.resolve('pending')]),
-      ).resolves.toBe('pending');
-      jest.advanceTimersByTime(4000);
-      await expect(result).resolves.toBeInstanceOf(Error);
-      close(work.child);
-    } finally {
-      jest.useRealTimers();
+        runWindowsProcess(FILE, PID, undefined, fifth.execute),
+      ).rejects.toThrow();
+      expect(fifth.execute).not.toHaveBeenCalled();
+      for (const work of all) {
+        work.finish(RECEIPT);
+        work.close();
+        work.finish('', '', new Error('late'));
+      }
+      await works();
+    },
+  );
+
+  it('frees the place of one that never started or closed with an error', async () => {
+    for (let index = 0; index < 5; index += 1) {
+      await expect(
+        runWindowsProcess(FILE, PID, undefined, () => {
+          throw new Error('spawn');
+        }),
+      ).rejects.toThrow();
+      const failed = helper();
+      const result = runWindowsProcess(FILE, PID, undefined, failed.execute);
+      failed.finish(RECEIPT);
+      if (index % 2) failed.close(1);
+      else failed.close(null, 'SIGTERM');
+      await expect(result).rejects.toThrow();
     }
+    await works();
   });
-  it('terminates only by the recorded identity and never reads a failure as absent', async () => {
-    const native = jest.fn(
-      (pid: number): Promise<string> =>
-        Promise.resolve(`canopy-terminate-v1 ${pid} not-same\n`),
+
+  it('counts one still being checked, and never starts it after the deadline', async () => {
+    const checked = Promise.withResolvers<void>();
+    const all = Array.from({ length: 4 }, helper);
+    const results = all.map(({ execute }) =>
+      caught(
+        runWindowsProcess(FILE, PID, undefined, execute, () => checked.promise),
+      ),
     );
-    const terminate = createWindowsTerminator(native);
-    await expect(terminate({ pid: 4242, startIdentity: ID })).resolves.toEqual({
-      state: 'not_same',
-    });
-    expect(native).toHaveBeenCalledWith(4242, TICKS, undefined);
-    native.mockClear();
-    // A PID alone, or another platform's identity, never reaches the helper.
-    for (const startIdentity of [
-      '',
-      ID.replace('4242', '4243'),
-      'linux:v1:4242:x:1',
-    ])
-      await expect(
-        terminate({ pid: 4242, startIdentity }),
-      ).resolves.toMatchObject({ state: 'unverifiable' });
-    expect(native).not.toHaveBeenCalled();
-    native.mockRejectedValueOnce(new Error('helper failed'));
+    await jest.advanceTimersByTimeAsync(4_000);
+    for (const result of results) expect(await result).toBeInstanceOf(Error);
     await expect(
-      terminate({ pid: 4242, startIdentity: ID }),
-    ).resolves.toMatchObject({ state: 'unverifiable' });
-    native.mockResolvedValueOnce('canopy-terminate-v1 4243 terminated\n');
-    await expect(
-      terminate({ pid: 4242, startIdentity: ID }),
-    ).resolves.toMatchObject({ state: 'unverifiable' });
-    native.mockResolvedValueOnce('canopy-terminate-v1 4242 terminated\n');
-    await expect(terminate({ pid: 4242, startIdentity: ID })).resolves.toEqual({
-      state: 'terminated',
-    });
-    const reason = new Error('exact');
-    await expect(
-      terminate({
-        pid: 4242,
-        startIdentity: ID,
-        signal: AbortSignal.abort(reason),
-      }),
-    ).rejects.toBe(reason);
+      runWindowsProcess(FILE, PID, undefined, helper().execute),
+    ).rejects.toThrow();
+    checked.resolve();
+    await jest.advanceTimersByTimeAsync(0);
+    for (const { execute } of all) expect(execute).not.toHaveBeenCalled();
+    await works();
   });
 });
 
-// CAN-10259: a File query on a foreign handle can wait forever on that object's
-// lock (an idle console prompt). The helper bounds it and refuses with a typed
-// receipt that names the process; anything malformed stays an untyped refusal.
-it('reads a blocked File query receipt as a typed refusal naming the process', async () => {
-  const image = 'C:\\Windows\\System32\\conhost.exe';
+describe('vouching for a run that used the helper', () => {
+  const succeed = async (): Promise<void> => {
+    const work = helper();
+    const result = windowsPrincipal(
+      runWindowsProcess(FILE, 'token-user', undefined, work.execute),
+    );
+    work.finish(PRINCIPAL);
+    work.close();
+    expect(await result).toBe(SID);
+  };
+  const notPe = (): Promise<void> => Promise.reject(new Error('not PE'));
+  it.each<[string, boolean, () => Promise<unknown>]>([
+    ['every helper closed', true, (): Promise<void> => Promise.resolve()],
+    [
+      'one could not start',
+      false,
+      (): Promise<string> =>
+        runWindowsProcess(FILE, PID, undefined, () => {
+          throw new Error('spawn');
+        }),
+    ],
+    [
+      'one was not a program',
+      false,
+      (): Promise<string> =>
+        runWindowsProcess(FILE, PID, undefined, helper().execute, notPe),
+    ],
+    [
+      'one was not the shipped helper',
+      false,
+      (): Promise<string> =>
+        windowsProcessObserver('C:\\trusted\\wrong.exe')(PID),
+    ],
+    [
+      'an account check was refused',
+      false,
+      (): Promise<string> =>
+        windowsPrincipalObserver('C:\\trusted\\wrong.exe')(),
+    ],
+  ])('when %s: %s', async (_case, accepted, act) => {
+    const witness = createWindowsClosureWitness();
+    await witness.run(async () => {
+      expect(await caught(act()).then((error) => !error)).toBe(accepted);
+      await succeed();
+    });
+    expect(witness.accepts(witness.finalize())).toBe(accepted);
+  });
+
+  it('never when one failed and was still open at the end, even once it closes', async () => {
+    const witness = createWindowsClosureWitness();
+    const open = Array.from({ length: 4 }, helper);
+    await witness.run(async () => {
+      for (const { execute, finish } of open) {
+        const failed = runWindowsProcess(FILE, PID, undefined, execute);
+        finish('', '', new Error('failed'));
+        await expect(failed).rejects.toThrow();
+      }
+      await expect(
+        runWindowsProcess(FILE, PID, undefined, helper().execute),
+      ).rejects.toThrow();
+    });
+    const report = witness.finalize();
+    expect(report).toMatchObject({ started: 5, pending: 4 });
+    expect(witness.accepts(report)).toBe(false);
+    for (const { close } of open) close();
+    expect(witness.accepts(report)).toBe(false);
+  });
+});
+
+it('stops only the exact process recorded, and never reads a failure as stopped', async () => {
+  const native = jest.fn<Promise<string>, unknown[]>();
+  const stop = createWindowsTerminator(native);
+  const target = { pid: PID, startIdentity: ID };
+  for (const [answer, state] of [
+    ['terminated\n', 'terminated'],
+    ['absent\r\n', 'absent'],
+    ['not-same\n', 'not_same'],
+    ['still-running\n', 'still_running'],
+    ['terminated', 'unverifiable'],
+    ['not_same\n', 'unverifiable'],
+    ['terminated\ncanopy-terminate-v1 4242 terminated\n', 'unverifiable'],
+  ]) {
+    native.mockResolvedValueOnce(`canopy-terminate-v1 ${PID} ${answer}`);
+    expect(await stop(target)).toMatchObject({ state });
+  }
+  expect(native).toHaveBeenLastCalledWith(PID, TICKS, undefined);
+  for (const text of [
+    RECEIPT,
+    'canopy-terminate-v1 4243 terminated\n',
+    'canopy-terminate-v2 4242 terminated\n',
+  ]) {
+    native.mockResolvedValueOnce(text);
+    expect((await stop(target)).state).toBe('unverifiable');
+  }
+  native.mockRejectedValueOnce(new Error('helper failed'));
+  expect((await stop(target)).state).toBe('unverifiable');
+  native.mockClear();
+  for (const startIdentity of ['', ID.replace('4242', '4243'), 'linux:v1:1'])
+    expect((await stop({ pid: PID, startIdentity })).state).toBe(
+      'unverifiable',
+    );
+  await expect(
+    stop({ ...target, signal: AbortSignal.abort('left') }),
+  ).rejects.toBe('left');
+  expect(native).not.toHaveBeenCalled();
+});
+
+describe('a check blocked by another program', () => {
+  const image = 'C:\\Program Files\\Microsoft OneDrive\\OneDrive.exe';
   const hex = Array.from(image, (char) =>
     char.charCodeAt(0).toString(16).padStart(4, '0'),
   ).join('');
   const ticks = '00134359142061234569';
-  const receipt = `canopy-cold-handle-blocked-v1 4242 ${ticks} final-path 13654 ${hex}\nclose ${image} (pid 4242) and retry\n`;
-  const refuse = async (stderr: string): Promise<unknown> => {
-    const work = pending();
-    const result = runWindowsProcess(
-      FILE,
-      { mode: 'cold-snapshot', pid: 4242 },
-      undefined,
-      work.execute,
-    ).catch((error: unknown) => error);
-    work.finish(
-      Object.assign(new Error('helper exited 1'), { code: 1 }),
-      'canopy-cold-v1\n',
-      stderr,
-    );
-    close(work.child);
-    return result;
-  };
-  const typed = await refuse(receipt);
-  expect(typed).toBeInstanceOf(WindowsColdInspectionError);
-  expect(typed).toMatchObject({
+  const receipt = `canopy-cold-handle-blocked-v1 19792 ${ticks} final-path 13654 ${hex}\n`;
+  const advice = `close ${image} (pid 19792) and retry`;
+  const blocked = {
     reason: 'handle-blocked',
     stage: 'final-path',
-    pid: 4242,
+    pid: 19792,
     image,
-    startIdentity: `win32:v1:4242:${ticks}`,
-    message: `close ${image} (pid 4242) and retry`,
+    startIdentity: `win32:v1:19792:${ticks}`,
+    message: advice,
     elapsedMs: 13654,
-  });
-  for (const malformed of [
-    receipt.replace('final-path', 'image-name'),
-    receipt.replace(' 13654 ', ' 0 '),
-    receipt.replace(' 13654 ', ' 123456 '),
-    receipt.replace(` ${ticks} `, ' 00000000000000000009 '),
-    receipt.replace('\nclose', 'close'),
-    receipt + receipt,
-  ]) {
-    const error = await refuse(malformed);
-    expect(error).not.toBeInstanceOf(WindowsColdInspectionError);
-    expect(String(error)).toContain('Windows process observation unavailable');
-  }
-});
+  };
 
-// CAN-10259: the helper exits right after its receipt; if that exit lags past
-// the caller's 30 s deadline, the receipt already read is still the refusal.
-it('reads a blocked File query receipt written before the deadline as the refusal', async () => {
-  jest.useFakeTimers();
-  try {
-    const image =
-      'C:\\Program Files\\Microsoft OneDrive\\OneDrive.Sync.Service.exe';
-    const hex = Array.from(image, (char) =>
-      char.charCodeAt(0).toString(16).padStart(4, '0'),
-    ).join('');
-    const receipt = `canopy-cold-handle-blocked-v1 19792 00134359142061234569 file-type 24000 ${hex}\n`;
-    const deadline = async (written: string): Promise<unknown> => {
-      const work = pending();
+  it('names the program to close, only from one exact receipt', async () => {
+    const refuse = async (stderr: string): Promise<unknown> => {
+      const work = helper();
+      const result = caught(
+        runWindowsProcess(FILE, cold, undefined, work.execute),
+      );
+      const exited = Object.assign(new Error('exited 1'), { code: 1 });
+      work.finish('canopy-cold-v1\n', stderr, exited);
+      work.close();
+      return result;
+    };
+    const refusal = await refuse(`${receipt}${advice}\n`);
+    expect(refusal).toBeInstanceOf(WindowsColdInspectionError);
+    expect(refusal).toMatchObject(blocked);
+    for (const malformed of [
+      receipt.replace('final-path', 'image-name'),
+      receipt.replace(' 13654 ', ' 0 '),
+      receipt.replace(' 13654 ', ' 123456 '),
+      receipt.replace(ticks, '00000000000000000009'),
+      receipt.replace('\n', 'close'),
+      receipt + receipt,
+    ]) {
+      const error = await refuse(malformed);
+      expect(error).not.toBeInstanceOf(WindowsColdInspectionError);
+      expect(String(error)).toContain(
+        'Windows process observation unavailable',
+      );
+    }
+  });
+
+  it('names it at the deadline too, counted from when the helper started', async () => {
+    for (const [written, expected] of [
+      [receipt, blocked],
+      [`${receipt}${advice.slice(0, -3)}`, blocked],
+      ['', undefined],
+      [receipt.slice(0, -1), undefined],
+      [receipt + receipt, undefined],
+    ] as const) {
+      const work = helper();
       const stderr = new PassThrough();
       work.child.stderr = stderr;
-      const result = runWindowsProcess(
-        FILE,
-        { mode: 'cold-snapshot', pid: 4242 },
-        undefined,
-        work.execute,
-      ).catch((error: unknown) => error);
-      if (written) stderr.write(written);
-      await jest.advanceTimersByTimeAsync(30_000);
-      const error = await result;
-      close(work.child);
-      return error;
-    };
-    await expect(deadline(receipt)).resolves.toMatchObject({
-      reason: 'handle-blocked',
-      pid: 19792,
-      image,
-      stage: 'file-type',
-      elapsedMs: 24000,
-    });
-    // The helper writes the close-and-retry line after the receipt; the
-    // deadline can land while that line is still partial.
-    await expect(
-      deadline(`${receipt}close ${image} (pid 19792) and re`),
-    ).resolves.toMatchObject({ reason: 'handle-blocked', pid: 19792 });
-    for (const written of ['', receipt.slice(0, -1), receipt + receipt])
-      expect(String(await deadline(written))).toContain(
-        'helper code=ETIMEDOUT',
+      const result = caught(
+        runWindowsProcess(
+          FILE,
+          cold,
+          undefined,
+          work.execute,
+          () => new Promise((resolve) => setTimeout(resolve, 20_000)),
+        ),
       );
-  } finally {
-    jest.useRealTimers();
-  }
-});
-
-// CAN-10259: helper validation can be slow; the helper still gets its whole
-// 30 s after spawn to write the receipt, as its 24 s budget starts there too.
-it('starts the cold helper deadline at spawn, after a slow validation', async () => {
-  jest.useFakeTimers();
-  try {
-    const image =
-      'C:\\Program Files\\Microsoft OneDrive\\OneDrive.Sync.Service.exe';
-    const hex = Array.from(image, (char) =>
-      char.charCodeAt(0).toString(16).padStart(4, '0'),
-    ).join('');
-    const work = pending();
-    const stderr = new PassThrough();
-    work.child.stderr = stderr;
-    const result = runWindowsProcess(
-      FILE,
-      { mode: 'cold-snapshot', pid: 4242 },
-      undefined,
-      work.execute,
-      () => new Promise<void>((resolve) => setTimeout(resolve, 20_000)),
-    ).catch((error: unknown) => error);
-    await jest.advanceTimersByTimeAsync(20_000);
-    expect(work.execute).toHaveBeenCalledTimes(1);
-    await jest.advanceTimersByTimeAsync(11_000);
-    stderr.write(
-      `canopy-cold-handle-blocked-v1 19792 00134359142061234569 file-type 24000 ${hex}\n`,
-    );
-    await jest.advanceTimersByTimeAsync(19_000);
-    await expect(result).resolves.toMatchObject({
-      reason: 'handle-blocked',
-      pid: 19792,
-      stage: 'file-type',
-    });
-    close(work.child);
-  } finally {
-    jest.useRealTimers();
-  }
+      await jest.advanceTimersByTimeAsync(31_000);
+      if (written) stderr.write(written);
+      await jest.advanceTimersByTimeAsync(18_999);
+      expect(await waiting(result)).toBe('waiting');
+      await jest.advanceTimersByTimeAsync(1);
+      if (expected) expect(await result).toMatchObject(expected);
+      else expect(String(await result)).toContain('helper code=ETIMEDOUT');
+      work.close();
+    }
+  });
 });

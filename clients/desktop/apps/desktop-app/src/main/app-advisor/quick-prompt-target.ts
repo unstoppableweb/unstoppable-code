@@ -10,30 +10,12 @@ import { logMainProcessError } from '../lib/main-process-logging';
 import { validateId } from '../lib/validation';
 import { sidebarItemGroupsService } from '../services/sidebar-item-groups-service';
 
-/** Where a quick prompt's new chat opens, as the Orchestrator window reads it. */
 export interface QuickPromptTarget {
-  /** A Work Entry, or the Orchestrator's Primary scope (`home`). */
   readonly entryId: string;
-  /** Whether a failed send removes the Work Entry this prompt created. */
   readonly removeEntryOnFailure: boolean;
-  /** Whether the new chat takes over the created entry's blank starter. */
   readonly replaceActiveEmpty: boolean;
 }
 
-/**
- * Chooses where a quick prompt (⌘⇧L, a pipeline debug run) opens its chat:
- *
- * - A targeted Work Entry receives the new chat as-is: it is neither retitled
- *   nor removed when the send fails.
- * - CAN-9023: with the Bots experiment on and the Orchestrator's Primary
- *   named, a new chat tab beside the Primary (owner decision 2026-12-04:
- *   "Open them as tabs in the Primary chat"). It never takes over a tab the
- *   person has, the Primary included, and no Task is created.
- * - Otherwise a Work Entry is created for the prompt, as before Bots.
- *
- * The Orchestrator window then creates the tab, through the same scope check
- * as + and Cmd/Ctrl+T, and sends.
- */
 export async function resolveQuickPromptTarget(
   request: Pick<
     AppAdvisorWindowOpenRequest,
@@ -79,7 +61,6 @@ export async function resolveQuickPromptTarget(
         name: sidebarGroupName,
       });
     } catch {
-      // Group names are user text; keep this best-effort log content-free.
       logMainProcessError('App Advisor sidebar group assignment failed', {
         operation: 'assign-sidebar-group',
       });

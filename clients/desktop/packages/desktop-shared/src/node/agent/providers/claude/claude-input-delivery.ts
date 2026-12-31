@@ -24,7 +24,6 @@ interface Attempt {
   receivedCancelled?: boolean;
   withdrawn: boolean;
   unknown: boolean;
-  /** Submit returned `pending`; later events, not `settle`, report it. */
   pending?: boolean;
   completed?: boolean;
   receivedCompleted?: boolean;
@@ -39,7 +38,6 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The provider did not answer within the delivery deadline. */
 export class DeliveryDeadlineError extends Error {
   constructor() {
     super('Provider delivery confirmation timed out');
@@ -48,10 +46,6 @@ export class DeliveryDeadlineError extends Error {
 }
 
 export interface ClaudeInputSubmitOptions {
-  /**
-   * A root chat's live session may still take the input after the deadline,
-   * so expiry reads as `pending` and later lifecycle events settle it.
-   */
   pendingOnDeadline?: boolean;
   refuseBeforeHandoffOnDeadline?: boolean;
 }
@@ -81,11 +75,6 @@ export async function withDeliveryDeadline<T>(
   }
 }
 
-/**
- * Pin-sensitive SDK seam (0.3.258 / Claude 2.1.258). These private methods
- * are intentionally checked at runtime; the SDK remains the sole I/O owner.
- * Never infer withdrawal from a false receipt or the absence of a started event.
- */
 export class ClaudeInputDelivery {
   private query: Record<string, unknown> | undefined;
   private capabilities = new Set<string>();
@@ -134,14 +123,12 @@ export class ClaudeInputDelivery {
     );
   }
 
-  /** How many inputs the SDK has started a turn for. */
   startedCount(): number {
     return Array.from(this.attempts.values()).filter(
       (attempt) => attempt.pickedUp,
     ).length;
   }
 
-  /** Inputs the SDK queued that no turn has started yet. */
   admittedUnstarted(): string[] {
     if (this.disposed) return [];
     return Array.from(this.attempts)
@@ -277,8 +264,6 @@ export class ClaudeInputDelivery {
 
   observe(event: unknown): void {
     if (!record(event) || event.parent_tool_use_id != null) return;
-    // A pickup decided on receipt is still reported in order after Stop
-    // disposes the session, while already-read events are admitted.
     if (this.receivedEvents.has(event)) {
       if (
         event.type === 'command_lifecycle' &&
@@ -309,8 +294,6 @@ export class ClaudeInputDelivery {
     if (!attempt) return;
     if (event.state === 'queued' && !attempt.admitted) {
       attempt.admitted = true;
-      // A late acknowledgement returns an uncertain row to pending, so later
-      // cancellations are judged on their own evidence again.
       if (!attempt.withdrawn) attempt.unknown = false;
       this.confirm(attempt);
       this.observation(id, 'accepted');
@@ -336,13 +319,6 @@ export class ClaudeInputDelivery {
     }
   }
 
-  /**
-   * Receipt-time processing of a root `system/init` or `command_lifecycle`,
-   * before the event's durable admission. Confirmations and withdrawals stop
-   * their timers; lifecycle observations are emitted now except `picked-up`,
-   * which stays admission-ordered. A received `started` event stores its
-   * pickup decision for `observe` to report exactly once.
-   */
   receive(event: unknown): void {
     if (!record(event) || event.parent_tool_use_id != null || this.disposed)
       return;
@@ -365,8 +341,6 @@ export class ClaudeInputDelivery {
     if (!attempt) return;
     if (event.state === 'queued' && !attempt.admitted) {
       attempt.admitted = true;
-      // A late acknowledgement returns an uncertain row to pending, so later
-      // cancellations are judged on their own evidence again.
       if (!attempt.withdrawn) attempt.unknown = false;
       this.confirm(attempt);
       this.observation(id, 'accepted');
@@ -434,8 +408,6 @@ export class ClaudeInputDelivery {
         reason: 'This submission identity was already used',
         failure: chatInputDeliveryFailure('duplicate-attempt'),
       };
-    // The durable ledger owns historical facts. Keep a bounded correlation
-    // window here and never evict an input still owned by the live query.
     if (this.attempts.size >= 1024) {
       for (const [previousId, previous] of Array.from(this.attempts)) {
         if ((previous.withdrawn && !previous.unknown) || previous.completed) {
@@ -487,7 +459,6 @@ export class ClaudeInputDelivery {
     }
   }
 
-  /** A failed SDK handoff has not entered the provider's input queue. */
   rejectUnaccepted(
     id: string,
     reason: string,
@@ -496,8 +467,6 @@ export class ClaudeInputDelivery {
     const attempt = this.attempts.get(id);
     if (!attempt || attempt.admitted || attempt.pickedUp || attempt.withdrawn)
       return;
-    // A pending submission has already returned, so nothing would carry this
-    // rejection; leave it to the session end, which reports it as unknown.
     if (attempt.pending) return;
     attempt.withdrawn = true;
     this.confirm(attempt);
@@ -510,7 +479,6 @@ export class ClaudeInputDelivery {
     });
   }
 
-  /** A staged input can be refused with proof up to the SDK yield. */
   refuseBeforeHandoff(
     id: string,
     reason: string,
@@ -602,7 +570,6 @@ export class ClaudeInputDelivery {
         return { kind: 'withdrawn', attemptId: id, evidenceId: id };
       }
     } catch {
-      /* The query may still consume the message. Keep ownership. */
     } finally {
       delete attempt.withdrawalObserved;
     }
@@ -629,8 +596,6 @@ export class ClaudeInputDelivery {
     this.frozen = true;
     this.onEligibilityChanged();
     try {
-      // Prompt normalization can still be awaiting I/O. Withdraw those local
-      // staging entries before sweeping the SDK so they cannot arrive afterward.
       for (const [id, attempt] of Array.from(this.attempts)) {
         if (!attempt.yielded && !attempt.pickedUp) {
           attempt.withdrawn = true;

@@ -1,12 +1,8 @@
-// Inspect `ps -wwE -p <pid> -o command=` output (macOS shows the environment of
-// same-user processes after the command line). Reports variable NAMES only,
-// except HOME/CODEX_HOME values (synthetic paths, compared to the layout).
 import { isCredentialName } from '../shared/child-env.mjs';
 import { isInside } from '../shared/synthetic-root.mjs';
 
 const ASSIGNMENT = /(?:^|\s)([A-Z_][A-Z0-9_]*)=/g;
 
-/** Parse env-looking `NAME=value` tokens (uppercase names only; config keys are lowercase). */
 export function parsePsEnvironment(text) {
   const matches = [...text.matchAll(ASSIGNMENT)];
   const env = {};
@@ -19,15 +15,9 @@ export function parsePsEnvironment(text) {
   return env;
 }
 
-/**
- * @param {string} text ps output
- * @param {{ root: string, home: string, codexHome: string }} layout
- * @returns {{ status: 'pass'|'fail'|'blocked', names: string[], credentialNames: string[], problems: string[] }}
- */
 export function inspectProcessEnvironment(text, layout) {
   const env = parsePsEnvironment(text);
   const names = Object.keys(env).sort();
-  // `ps -E` of a process whose env is hidden prints only the command line.
   if (names.length === 0 || !('HOME' in env))
     return {
       status: 'blocked',

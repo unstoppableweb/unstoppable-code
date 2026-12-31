@@ -17,15 +17,6 @@ import {
   CanopyQueryRetryDirectiveSchema,
 } from '../errors';
 
-/*
- * `worker.codeGraph.build`, `worker.codeGraph.buildQueue.*` and
- * `worker.codeGraph.build.cancel` (CAN-4149): builds and the status, reorder
- * and cancel controls of one worker's code-graph build queue. Worktree and workspace-base builds share that queue
- * with its priority classes, first-build aging and concurrency lanes; the
- * worker keeps that policy. Items name their graph by workspace and worktree
- * or repository IDs, never by a host path.
- */
-
 export const WORKER_CODE_GRAPH_GRANTS = {
   read: 'worker.codeGraph.read',
   write: 'worker.codeGraph.write',
@@ -35,7 +26,6 @@ const id = z.string().min(1).max(512);
 const timestamp = z.iso.datetime({ offset: true });
 const label = z.string().max(512);
 
-/** The most items one queue snapshot or reorder carries. */
 export const WORKER_CODE_GRAPH_QUEUE_MAX_ITEMS = 1_000;
 
 export const WORKER_CODE_GRAPH_BUILD_PRIORITIES = [
@@ -47,36 +37,24 @@ export const WORKER_CODE_GRAPH_BUILD_PRIORITIES = [
 
 export const WorkerCodeGraphQueueItemSchema = z.strictObject({
   queueItemId: id,
-  /** A worktree's graph, or a workspace base graph shared by its owners. */
   graphScope: z.enum(['worktree', 'workspace_base']),
-  /** Every workspace that needs this graph. */
   workspaceIds: z.array(id).max(WORKER_CODE_GRAPH_QUEUE_MAX_ITEMS),
   worktreeId: id.nullable(),
   repositoryId: id.nullable(),
-  /** Display labels; never paths. */
   workspaceLabel: label.nullable(),
   label: label.nullable(),
-  /** Why the build was requested. */
   trigger: z.string().min(1).max(128),
   priority: z.enum(WORKER_CODE_GRAPH_BUILD_PRIORITIES),
   state: z.enum(['queued', 'running']),
-  /** Running items keep their slot; only queued items can be reordered. */
   reorderable: z.boolean(),
   enqueuedAt: timestamp,
   startedAt: timestamp.nullable(),
-  /** Diagnostic timing when the snapshot was taken. */
   timing: z.strictObject({
-    /** Time spent queued: until the build started, or until now. */
     queueWaitMs: z.number().int().min(0),
-    /** Time spent running so far; null while queued. */
     runningMs: z.number().int().min(0).nullable(),
   }),
 });
 
-/**
- * The queue in dispatch order: running items first, then queued items in the
- * order they will start. `revision` changes on every queue change.
- */
 export const WorkerCodeGraphBuildQueueSchema = z.strictObject({
   revision: z.number().int().min(0),
   items: z
@@ -89,9 +67,7 @@ export const WorkerCodeGraphBuildQueueGetParamsSchema = z.strictObject({
 });
 
 export const WorkerCodeGraphBuildQueueUpdateParamsSchema = z.strictObject({
-  /** The revision the caller last read; another revision is refused. */
   expectedRevision: z.number().int().min(0),
-  /** Every queued item, exactly once, in the order to start them. */
   orderedQueueItemIds: z.array(id).max(WORKER_CODE_GRAPH_QUEUE_MAX_ITEMS),
 });
 
@@ -101,7 +77,6 @@ export const WorkerCodeGraphBuildCancelParamsSchema = z.strictObject({
 
 export const WorkerCodeGraphBuildCancelResultSchema = z.strictObject({
   queueItemId: id,
-  /** The state the item was in when it was canceled. */
   canceledState: z.enum(['queued', 'running']),
 });
 
@@ -136,14 +111,12 @@ export const WorkerCodeGraphBuildCancelErrorSchema =
     retry: CanopyKeyedRetryDirectiveSchema,
   });
 
-/** Every build of one worktree: queued, running, or still preparing. */
 export const WorkerCodeGraphBuildsCancelParamsSchema = z.strictObject({
   workspaceId: id,
   worktreeId: id,
 });
 
 export const WorkerCodeGraphBuildsCancelResultSchema = z.strictObject({
-  /** Builds canceled; each one's host had exited before this answer. */
   canceled: z.number().int().min(0),
 });
 
@@ -162,25 +135,17 @@ export const WORKER_CODE_GRAPH_BUILD_MODES = [
   'incremental',
   'verified',
   'full',
-  // Installs a first graph from a published base or another worktree's
-  // graph and builds nothing (CAN-9905).
   'seed',
 ] as const;
 
-/** Why a scheduler started a background build. */
 export const WORKER_CODE_GRAPH_BACKGROUND_TRIGGERS = [
   'worktree-created',
   'refresh',
-  // Rewrites a retained summary that is pending; builds no source (CAN-9905).
   'summary-repair',
 ] as const;
 
 export const WorkerCodeGraphBackgroundBuildSchema = z.strictObject({
   trigger: z.enum(WORKER_CODE_GRAPH_BACKGROUND_TRIGGERS),
-  /**
-   * The worktree fingerprint the scheduler read just before asking, and how
-   * long that read took. The build starts from it instead of reading again.
-   */
   observedFingerprint: z
     .strictObject({
       value: z.string().min(1).max(512),
@@ -189,11 +154,6 @@ export const WorkerCodeGraphBackgroundBuildSchema = z.strictObject({
     .optional(),
 });
 
-/**
- * A workspace base build the app started on its own: the periodic maintenance
- * of every base (CAN-5619), or the repair of one repository's base whose
- * summary is pending (CAN-5621).
- */
 export const WorkerCodeGraphBaseMaintenanceSchema = z.discriminatedUnion(
   'trigger',
   [
@@ -209,23 +169,9 @@ export const WorkerCodeGraphBuildParamsSchema = z.strictObject({
         kind: z.literal('worktree'),
         workspaceId: id,
         worktreeId: id,
-        /**
-         * `incremental` trusts file fingerprints, `verified` rereads content
-         * whose fingerprint matched, and `full` reparses every file.
-         */
         mode: z.enum(WORKER_CODE_GRAPH_BUILD_MODES),
-        /**
-         * Who asked for the build: `agent` for an agent's build tool, `user`
-         * (the default) for a person. Both run in the agent queue class.
-         */
         requestedBy: z.enum(['user', 'agent']).optional(),
-        /**
-         * Present for a build a scheduler started on its own: it runs in the
-         * background class (`worktree`, or `first-build` while the worktree
-         * has no completed graph) instead of the agent class.
-         */
         background: WorkerCodeGraphBackgroundBuildSchema.optional(),
-        /** A `seed` falls back to this worktree's graph when no base fits. */
         seedFrom: id.optional(),
       })
       .refine(
@@ -236,17 +182,9 @@ export const WorkerCodeGraphBuildParamsSchema = z.strictObject({
           path: ['background'],
         },
       ),
-    /** Refreshes every workspace base graph the workspace needs. */
     z.strictObject({
       kind: z.literal('workspace_base'),
       workspaceId: id,
-      /**
-       * Present for a build the app started on its own, in the
-       * `maintenance` class. Periodic maintenance rebuilds each base only
-       * when its shadow moved, one at a time; a summary repair rebuilds the
-       * one repository's base. Absent, every base refreshes now in the
-       * agent class.
-       */
       background: WorkerCodeGraphBaseMaintenanceSchema.optional(),
     }),
   ]),
@@ -263,14 +201,12 @@ export const WORKER_CODE_GRAPH_GENERATION_TRIGGERS = [
   'manual',
 ] as const;
 
-/** The generation stage a failed generation is attributed to. */
 export const WORKER_CODE_GRAPH_GENERATION_STAGES = [
   'preflight',
   'seed-preparation',
   'worker-build',
 ] as const;
 
-/** The telemetry classification of a failed generation. */
 export const WORKER_CODE_GRAPH_GENERATION_FAILURE_REASONS = [
   'timeout',
   'canceled',
@@ -283,7 +219,6 @@ export const WORKER_CODE_GRAPH_GENERATION_FAILURE_REASONS = [
   'unknown',
 ] as const;
 
-/** The local diagnostic's classification, which also names read failures. */
 export const WORKER_CODE_GRAPH_GENERATION_DIAGNOSTIC_FAILURE_REASONS = [
   ...WORKER_CODE_GRAPH_GENERATION_FAILURE_REASONS,
   'queue-timeout',
@@ -304,7 +239,6 @@ export const WorkerCodeGraphResolverTimingsSchema = z.strictObject({
   testsMs: milliseconds,
 });
 
-/** Where one build's time went, as the build host measured it. */
 export const WorkerCodeGraphBuildTimingsSchema = z.strictObject({
   queueWaitMs: milliseconds.optional(),
   fingerprintMs: milliseconds.optional(),
@@ -327,31 +261,16 @@ export const WorkerCodeGraphBuildTimingsSchema = z.strictObject({
   timeToFirstGraphMs: milliseconds.optional(),
 });
 
-/** Flat, privacy-bounded telemetry values: counts, flags and enums. */
 const telemetryValue = z.union([z.string().max(128), z.number(), z.boolean()]);
 
-/**
- * The `core.runtime.initialize` client capability that asks for generation
- * reports. A client that does not announce it gets build results and
- * refusals without them, as before CAN-5627.
- */
 export const WORKER_CODE_GRAPH_GENERATION_REPORT_CAPABILITY =
   'worker.codeGraph.generationReport';
 
-/**
- * One worktree generation as the worker measured it (CAN-5627): the context
- * of its telemetry operation and its local build diagnostic. The requesting
- * interface records both with its own consent and bundled telemetry
- * configuration, so each generation is recorded once, by the client that
- * asked for it. It names no path, label or worker message.
- */
 export const WorkerCodeGraphGenerationReportSchema = z.strictObject({
   trigger: z.enum(WORKER_CODE_GRAPH_GENERATION_TRIGGERS),
   outcome: z.enum(['success', 'failure']),
   repositoryCount: count.nullable(),
-  /** The generation's wall time, from request to settlement. */
   totalMs: milliseconds,
-  /** Result counts the telemetry operation reports on success. */
   telemetry: z
     .record(z.string().regex(/^[a-z][a-z_]{0,63}$/), telemetryValue)
     .refine((context) => Object.keys(context).length <= 64, {
@@ -363,7 +282,6 @@ export const WorkerCodeGraphGenerationReportSchema = z.strictObject({
       reason: z.enum(WORKER_CODE_GRAPH_GENERATION_FAILURE_REASONS),
     })
     .nullable(),
-  /** The local build diagnostic, a session event for this worktree. */
   diagnostic: z.strictObject({
     outcome: z.enum(['success', 'failure', 'deferred']),
     failureStage: z.enum(WORKER_CODE_GRAPH_GENERATION_STAGES).optional(),
@@ -389,7 +307,6 @@ export const WorkerCodeGraphGenerationReportSchema = z.strictObject({
   }),
 });
 
-/** Bounds on the build warnings a result carries; hosts clip to them. */
 export const WORKER_CODE_GRAPH_BUILD_WARNING_LIMITS = {
   diagnostics: 1_024,
   derivedWarnings: 1_000,
@@ -410,12 +327,7 @@ export const WorkerCodeGraphBuildResultSchema = z.discriminatedUnion('kind', [
     edgeCount: count,
     durationMs: count,
     lastBuildAt: timestamp.nullable(),
-    /** The graph is published and derived analysis is still running. */
     derivedPending: z.boolean(),
-    /**
-     * The custom-language entries this build skipped or could not load, or
-     * null when the worktree has no custom-language configuration.
-     */
     customLanguageDiagnostics: z
       .array(
         z.strictObject({
@@ -430,26 +342,19 @@ export const WorkerCodeGraphBuildResultSchema = z.discriminatedUnion('kind', [
       )
       .max(WORKER_CODE_GRAPH_BUILD_WARNING_LIMITS.diagnostics)
       .nullable(),
-    /**
-     * Derived-analysis warnings, each naming its repository, or null when
-     * the build ran no derived analysis.
-     */
     derivedWarnings: z
       .array(
         z.string().max(WORKER_CODE_GRAPH_BUILD_WARNING_LIMITS.messageLength),
       )
       .max(WORKER_CODE_GRAPH_BUILD_WARNING_LIMITS.derivedWarnings)
       .nullable(),
-    /** How the generation went, for the requester's telemetry (CAN-5627). */
     generation: WorkerCodeGraphGenerationReportSchema.optional(),
   }),
-  /** A `seed` build: what it installed, as the eager seed answers. */
   z.strictObject({
     kind: z.literal('worktree_seed'),
     status: z.enum(['seeded', 'existing', 'no-compatible-source']),
     source: z.enum(['base-worktree', 'workspace-shadow']).optional(),
   }),
-  /** A `summary-repair` build: whether a repair now works on the summary. */
   z.strictObject({ kind: z.literal('worktree_repair'), active: z.boolean() }),
   z.strictObject({
     kind: z.literal('workspace_base'),
@@ -461,7 +366,6 @@ export const WorkerCodeGraphBuildResultSchema = z.discriminatedUnion('kind', [
         }),
       )
       .max(WORKER_CODE_GRAPH_QUEUE_MAX_ITEMS),
-    /** The bases' realistic-startup events, for the requester (CAN-9905). */
     startupEvents: z
       .array(
         z.strictObject({
@@ -474,12 +378,6 @@ export const WorkerCodeGraphBuildResultSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
-/**
- * Why a build failed, on `worker.codeGraph.buildFailed`: the build host
- * exited, could not start, could not take the request or answered malformed;
- * the build itself reported a failure (`build_error`); or something else
- * failed (`internal`). The host's own message stays with the worker.
- */
 export const WORKER_CODE_GRAPH_BUILD_FAILURES = [
   'worker_exit',
   'spawn_failed',
@@ -490,9 +388,7 @@ export const WORKER_CODE_GRAPH_BUILD_FAILURES = [
 ] as const;
 
 export const WorkerCodeGraphBuildFailureDetailsSchema = z.strictObject({
-  /** Present on `worker.codeGraph.buildFailed`. */
   failure: z.enum(WORKER_CODE_GRAPH_BUILD_FAILURES).optional(),
-  /** How a worktree generation went before it failed (CAN-5627). */
   generation: WorkerCodeGraphGenerationReportSchema.optional(),
 });
 
@@ -609,8 +505,6 @@ export const WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS =
       idempotency: 'keyed',
       requiredGrants: [WORKER_CODE_GRAPH_GRANTS.write],
     }),
-    // CAN-5089: worktree cleanup ends a worktree's graph work before it
-    // removes the graph, including builds no queue item names yet.
     'worker.codeGraph.builds.cancel': defineCanopyInstruction({
       plane: 'worker',
       domain: 'codeGraph',
@@ -624,12 +518,6 @@ export const WORKER_CODE_GRAPH_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-/*
- * `worker.codeGraph.buildQueue.events` (CAN-5628): the build queue after
- * each change, and the current queue when the stream opens. Each item is
- * the whole queue, so a reopened stream starts from the current queue and
- * nothing is replayed; a cursor only continues numbering.
- */
 export const WorkerCodeGraphBuildQueueEventsParamsSchema = z.strictObject({
   cursor: CanopyStreamCursorSchema.nullable().optional(),
 });
@@ -648,12 +536,6 @@ export type WorkerCodeGraphBuildQueueEventsItem = z.output<
   typeof WorkerCodeGraphBuildQueueEventsItemSchema
 >;
 
-/*
- * `worker.codeGraph.events` (CAN-9073): a worktree graph's build status on
- * this host. The stream opens with one item per worktree building now, then
- * sends each change; nothing is replayed, and a cursor only continues
- * numbering.
- */
 export const WORKER_CODE_GRAPH_BUILD_STATUSES = ['building', 'idle'] as const;
 export const WorkerCodeGraphEventsParamsSchema = z.strictObject({
   cursor: CanopyStreamCursorSchema.nullable().optional(),
@@ -674,7 +556,6 @@ export type WorkerCodeGraphEventsItem = z.output<
   typeof WorkerCodeGraphEventsItemSchema
 >;
 
-/** Composed only where served: the core daemon (CAN-5628). */
 export const WORKER_CODE_GRAPH_STREAM_DEFINITIONS = defineCanopyStreamRegistry(
   'worker',
   {

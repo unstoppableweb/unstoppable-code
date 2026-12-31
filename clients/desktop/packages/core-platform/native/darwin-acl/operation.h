@@ -12,7 +12,6 @@
 #define ACL_ENTRY_CEILING 1024
 #define ACL_PAYLOAD (ATTR_CMN_DEVID | ATTR_CMN_EXTENDED_SECURITY | ATTR_CMN_FILEID)
 
-/* getattrlist packs attributes on four-byte boundaries, including uint64_t. */
 #pragma pack(push, 4)
 struct acl_attributes {
     uint32_t length;

@@ -35,11 +35,6 @@ function isRolloutForThread(path: string, threadId: string): boolean {
   return name.startsWith('rollout-') && name.endsWith(`-${threadId}.jsonl`);
 }
 
-/**
- * The existing rollout finder bounds its traversal but does not report whether
- * it stopped at that bound. Mirror the bounded walk to distinguish a complete
- * scan from a partial one before trusting a negative result.
- */
 async function scanRolloutPaths(
   sessionsRoot: string,
   threadId: string,
@@ -167,12 +162,10 @@ async function readRollout(
   return 'unreadable';
 }
 
-/** Decides from the Codex rollout on disk whether a steer reached the provider. */
 export async function readCodexDeliveryHistory(query: {
   threadId: string;
   turnId?: string;
   attemptId: string;
-  /** The attempt was created before the current app process started. */
   previousRun: boolean;
   codexHome?: string;
 }): Promise<DeliveryHistoryVerdict> {

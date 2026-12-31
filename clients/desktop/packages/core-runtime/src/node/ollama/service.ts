@@ -41,10 +41,11 @@ import {
   createUnavailableOllamaInstallationStatus,
   detectOllamaInstallation,
   installOllama,
+  recoverOllamaInstallation,
+  trustOllamaExecutable,
   validateOllamaExecutable,
 } from './installation';
 
-/** Ollama runs on every desktop the daemon serves; main gates the build. */
 function isOllamaSupportedOnPlatform(): boolean {
   const os = hostOperatingSystem();
   return os === 'darwin' || os === 'win32' || os === 'linux';
@@ -52,13 +53,10 @@ function isOllamaSupportedOnPlatform(): boolean {
 
 const OLLAMA_STARTUP_TIMEOUT_MS = 30_000;
 const OLLAMA_PROBE_TIMEOUT_MS = 1_500;
-/** Extra probes of a live managed server that missed one before a call fails. */
 const LIVE_MANAGED_REPROBES = 3;
 const MANAGED_SHUTDOWN_TIMEOUT_MS = 5_000;
-/** A start-capable call that arrived without main's reservation of the port. */
 export const OLLAMA_PORT_NOT_RESERVED_MESSAGE =
   "Ollama couldn't start because the app hasn't secured its port yet. Try again in a moment.";
-/** An environment change whose old managed server could not be stopped. */
 export const OLLAMA_ENVIRONMENT_DRAIN_MESSAGE =
   "The Ollama server couldn't be stopped, so it still runs with the previous environment. Quit and reopen the app to apply the change.";
 export const OLLAMA_UNSUPPORTED_PLATFORM_MESSAGE =
@@ -66,7 +64,6 @@ export const OLLAMA_UNSUPPORTED_PLATFORM_MESSAGE =
 
 export class OllamaServerUnavailableError extends Error {
   public readonly code = OLLAMA_SERVER_UNAVAILABLE_ERROR_CODE;
-  // `declare`: only some programs' libs (via type-fest) give Error a `cause`.
   declare public readonly cause: unknown;
 
   public constructor(message: string, cause?: unknown) {
@@ -76,7 +73,6 @@ export class OllamaServerUnavailableError extends Error {
   }
 }
 
-/** Nothing started: the call did not carry main's reservation of the port. */
 export class OllamaPortNotReservedError extends OllamaServerUnavailableError {
   public constructor() {
     super(OLLAMA_PORT_NOT_RESERVED_MESSAGE);
@@ -99,26 +95,11 @@ export interface OllamaService {
   initialize(): Promise<void>;
   getState(): Promise<OllamaState>;
   getCachedModels(): OllamaModelEntry[];
-  /**
-   * Cache-only read of the installed models for billing readiness and the
-   * Ollama-only default. `undefined` until startup initialization has an
-   * answer; `[]` when Ollama is unsupported, or in managed mode without a
-   * validated executable. Never probes the server.
-   */
   peekInstalledModels(): OllamaModelEntry[] | undefined;
-  /**
-   * Every managed `ollama serve` this service spawned whose exit it has not
-   * seen yet, with the port it was started on. A reattached Electron main
-   * reconciles its Remote Control deny registry from these (CAN-7679).
-   */
   peekManagedProcesses(): { pid: number; port: number }[];
   broadcastModelRegistryUpdated(): void;
   refreshModels(opts?: { allowStart?: boolean }): Promise<OllamaState>;
   pullModel(rawModelId: unknown): Promise<OllamaState>;
-  /**
-   * `beforeDelete` runs once the service has initialized, inside the call's
-   * start fence, before it starts the server or deletes (CAN-9905).
-   */
   deleteModel(
     rawModelId: unknown,
     beforeDelete?: (model: string) => Promise<void>,
@@ -144,10 +125,6 @@ export interface OllamaService {
       | 'delete',
     fence?: OllamaStartFence,
   ): Promise<void>;
-  /**
-   * `owner-lost`: the owning desktop went away without app quit; stops the
-   * server this service started, like a port change (no install cleanup).
-   */
   shutdown(reason: 'port-changed' | 'app-quit' | 'owner-lost'): Promise<void>;
   assertInstalled(rawModelId: unknown): Promise<void>;
   assertAnthropicCompatibleApi(): Promise<void>;
@@ -219,7 +196,6 @@ function cloneState(state: OllamaState): OllamaState {
   };
 }
 
-/** Seeds a minimal status until the first installation detection pass. */
 function createInitialOllamaInstallationStatus(
   platform: NodeJS.Platform,
 ): OllamaInstallationStatus {
@@ -609,11 +585,6 @@ function assertOllamaEnabled(): void {
   }
 }
 
-/**
- * What a start-capable call captured at its entry: the shutdown epoch and
- * its caller's abort signal. A shutdown after the entry, or the caller going
- * away, fences the call: it launches nothing, whatever it awaited first.
- */
 export interface OllamaStartFence {
   readonly epoch: number;
   readonly signal: AbortSignal | undefined;
@@ -640,14 +611,14 @@ export class OllamaServiceImpl implements OllamaService {
     buildOllamaHost(DEFAULT_OLLAMA_SERVER_PORT),
   );
   private childProcess: ChildProcess | null = null;
-  /** Spawned managed servers until their exit is seen, by child. */
   private readonly liveManagedProcesses = new Map<
     ChildProcess,
     { pid: number; port: number }
   >();
   private startPromise: Promise<void> | null = null;
-  /** Bumped by every shutdown: a start begun before one launches nothing. */
   private shutdownEpoch = 0;
+  private installationEpoch = 0;
+  private serverRecords: Promise<void> = Promise.resolve();
   private startupController: AbortController | null = null;
   private broadcasts: OllamaBroadcastHandlers = {};
   private managedStderr = '';
@@ -724,6 +695,8 @@ export class OllamaServiceImpl implements OllamaService {
       return;
     }
 
+    await this.endLeftoverServers();
+    await recoverOllamaInstallation();
     const preferences = await this.host.readPreferences();
     const cacheFile = await this.readCacheFile();
     this.cacheByPort = new Map(
@@ -739,9 +712,6 @@ export class OllamaServiceImpl implements OllamaService {
     const installation = await detectOllamaInstallation({
       force: true,
       persistedPath: preferences.executablePath,
-      // Preference writes normalize every persisted model selection. Wait
-      // until the cached Ollama models are registered below so saved local
-      // model ids remain valid during startup detection.
       persistDetectedPath: false,
     });
     this.state = this.buildStateFromCache(preferences.port, {
@@ -754,9 +724,6 @@ export class OllamaServiceImpl implements OllamaService {
       installation.path &&
       installation.path !== preferences.executablePath
     ) {
-      // Saving the detected path is best effort: a held or failed save (the
-      // preferences write latch) must not fail initialization, which every
-      // state read and launch waits on. Detection runs again next start.
       try {
         await this.host.writeConfiguration({
           executablePath: installation.path,
@@ -768,6 +735,59 @@ export class OllamaServiceImpl implements OllamaService {
       }
     }
     this.initialized = true;
+  }
+
+  private async endLeftoverServers(): Promise<void> {
+    const { servers } = await this.host.runtimeRecord.read();
+    if (servers.length === 0) return;
+    const ended = await Promise.all(
+      servers.map((server) =>
+        this.host.processes.end(server).catch((error: unknown) => {
+          this.host.logWarn('Ending a leftover Ollama server failed.', {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return false;
+        }),
+      ),
+    );
+    await this.host.runtimeRecord.update((state) => ({
+      ...state,
+      servers: servers.filter((_server, index) => !ended[index]),
+    }));
+  }
+
+  private recordServer(child: ChildProcess, pid: number, port: number): void {
+    const { processes, runtimeRecord } = this.host;
+    const work = async (): Promise<void> => {
+      const startIdentity = await processes.startIdentity(pid);
+      if (startIdentity === null || !this.liveManagedProcesses.has(child))
+        return;
+      await runtimeRecord.update((state) => ({
+        ...state,
+        servers: [...state.servers, { pid, port, startIdentity }],
+      }));
+    };
+    this.serverRecords = this.serverRecords
+      .then(work)
+      .catch((error: unknown) => {
+        this.host.logWarn('The Ollama server could not be recorded.', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }
+
+  private forgetServer(pid: number): void {
+    this.serverRecords = this.serverRecords.then(() =>
+      this.host.runtimeRecord.update((state) => ({
+        ...state,
+        servers: state.servers.filter((server) => server.pid !== pid),
+      })),
+    );
+  }
+
+  async cancelInstallation(): Promise<void> {
+    this.installationEpoch += 1;
+    await cleanupOllamaInstallationWork();
   }
 
   setBroadcastHandlers(handlers: OllamaBroadcastHandlers): void {
@@ -790,14 +810,11 @@ export class OllamaServiceImpl implements OllamaService {
 
   peekInstalledModels(): OllamaModelEntry[] | undefined {
     if (!this.initialized) return undefined;
-    // A managed install whose executable is gone keeps its per-port model
-    // cache on disk; those models cannot run, so they do not count.
     if (this.state.mode === 'managed' && !this.state.installation.ready)
       return [];
     return cloneModels(this.state.models);
   }
 
-  /** A start-capable call's fence, captured before its first await. */
   private captureStartFence(): OllamaStartFence {
     return { epoch: this.shutdownEpoch, signal: this.host.callSignal?.() };
   }
@@ -833,9 +850,7 @@ export class OllamaServiceImpl implements OllamaService {
                 : error,
             ),
           );
-        } catch {
-          // Observation must preserve the original provider failure.
-        }
+        } catch {}
       }
       throw error;
     }
@@ -854,8 +869,6 @@ export class OllamaServiceImpl implements OllamaService {
     const allowStart = opts?.allowStart === true;
     const port = this.state.port;
     const client = this.client;
-    // The caller's signal reaches the first probe: a caller that went away
-    // (or a shutdown since entry) neither lists models nor writes the cache.
     const reachable = await this.probeConfiguredServer(fence.signal);
     if (
       generation !== this.connectionConfigurationGeneration ||
@@ -985,7 +998,6 @@ export class OllamaServiceImpl implements OllamaService {
       );
       throw error;
     }
-    // Refreshed after the try: a refresh failure is not a pull failure.
     return this.refreshModels();
   }
 
@@ -1096,6 +1108,7 @@ export class OllamaServiceImpl implements OllamaService {
     if (status.ready && status.path) {
       this.beginConfigurationMutation();
       await this.shutdown('port-changed');
+      await trustOllamaExecutable(status.path);
       await this.host.writeConfiguration({ executablePath: status.path });
       if (installationRuntimeChanged(this.state.installation, status)) {
         this.markConnectionSetupChanged(true);
@@ -1119,21 +1132,21 @@ export class OllamaServiceImpl implements OllamaService {
   async install(
     onProgress?: Parameters<typeof installOllama>[0],
   ): Promise<OllamaState> {
+    const epoch = this.installationEpoch;
     try {
       return await this.withConfigurationChange(() =>
-        this.installImpl(onProgress),
+        this.installImpl(epoch, onProgress),
       );
     } catch (error) {
       try {
         this.host.recordConnectionFailure(classifyConnectionFailure(error));
-      } catch {
-        // Observation must preserve the original provider failure.
-      }
+      } catch {}
       throw error;
     }
   }
 
   private async installImpl(
+    epoch: number,
     onProgress?: Parameters<typeof installOllama>[0],
   ): Promise<OllamaState> {
     assertOllamaEnabled();
@@ -1148,6 +1161,10 @@ export class OllamaServiceImpl implements OllamaService {
     }
     this.beginConfigurationMutation();
     await this.shutdown('port-changed');
+    if (epoch !== this.installationEpoch)
+      throw new Error(
+        'Ollama installation was canceled because the app closed.',
+      );
     const status = await installOllama(onProgress);
     if (!status.ready) this.host.recordConnectionFailure('runtime_unavailable');
     if (status.ready && status.path) {
@@ -1291,13 +1308,6 @@ export class OllamaServiceImpl implements OllamaService {
       this.startPromise = null;
     }
 
-    // Drain first (Run 6 R6-B): every child this service started and still
-    // tracks runs on the old environment, even one a missed probe left
-    // without `ownership`. Stop them all before anything that can fail, so
-    // the no-replacement guard in ensureServerRunning never blocks the next
-    // start on a server that cannot pick up the change. A server that
-    // outlives SIGTERM and SIGKILL fails the change: it is never reported
-    // as applied while the old server still runs.
     if (this.childProcess || this.liveManagedProcesses.size > 0) {
       const wasManaged = this.ownership === 'managed';
       const managed = this.childProcess;
@@ -1316,9 +1326,6 @@ export class OllamaServiceImpl implements OllamaService {
         });
     }
 
-    // Saving the detected path is best effort, as at initialization: a held
-    // preferences write latch must not fail the change. The state holds the
-    // path; the next detection saves it again.
     const preferences = await this.host.readPreferences();
     const status = await detectOllamaInstallation({
       force: true,
@@ -1351,10 +1358,6 @@ export class OllamaServiceImpl implements OllamaService {
       | 'delete',
     fence: OllamaStartFence = this.captureStartFence(),
   ): Promise<void> {
-    // A shutdown that lands after the calling operation's entry (its own
-    // probe, initialization, this call's probes) fences it: the call
-    // launches nothing afterwards, and a call whose caller went away
-    // launches nothing either. Checked again right before the spawn.
     const callSignal = fence.signal;
     const canceled = (): boolean => this.isFenced(fence);
     assertOllamaEnabled();
@@ -1368,10 +1371,6 @@ export class OllamaServiceImpl implements OllamaService {
         : 'in_app';
 
     let reachable = await this.probeConfiguredServer(callSignal);
-    // A managed server this service started and still tracks is never
-    // replaced: one missed probe of a live server must not spawn a second
-    // `ollama serve` (which would fail to bind) nor drop the first one's
-    // process. Probe it again briefly instead.
     for (
       let retry = 0;
       !reachable &&
@@ -1416,9 +1415,6 @@ export class OllamaServiceImpl implements OllamaService {
       throw new OllamaServerUnavailableError(message);
     }
 
-    // Remote Control must deny the managed server from before it binds
-    // (CAN-7679): main reserves the port before it sends a start-capable
-    // call, so a call without that exact reservation starts nothing.
     if (this.host.reservedPort() !== port) {
       throw new OllamaPortNotReservedError();
     }
@@ -1463,6 +1459,7 @@ export class OllamaServiceImpl implements OllamaService {
       return;
     }
     this.shutdownEpoch += 1;
+    if (reason === 'app-quit') this.installationEpoch += 1;
     await this.initialize();
 
     const pendingStart = this.startPromise;
@@ -1475,16 +1472,13 @@ export class OllamaServiceImpl implements OllamaService {
       }
     }
 
-    // Every child this service started and has not seen exit is stopped,
-    // even when a failed probe has since cleared `ownership` or a later
-    // start replaced `childProcess`: it may still hold the port main is
-    // about to release from its Remote Control deny registry (CAN-7679).
     await this.terminateManagedChild();
     await Promise.all(
       Array.from(this.liveManagedProcesses.keys(), (child) =>
         this.stopChild(child),
       ),
     );
+    await this.serverRecords;
     if (reason === 'app-quit') {
       await cleanupOllamaInstallationWork();
       return;
@@ -1496,7 +1490,6 @@ export class OllamaServiceImpl implements OllamaService {
     });
   }
 
-  /** Whether the managed child is gone (or there was none). */
   private async terminateManagedChild(): Promise<boolean> {
     if (!this.childProcess) {
       return true;
@@ -1508,7 +1501,6 @@ export class OllamaServiceImpl implements OllamaService {
     return this.stopChild(child);
   }
 
-  /** Stops `child`; answers whether it exited (a never-started one counts). */
   private async stopChild(child: ChildProcess): Promise<boolean> {
     const gone = (): boolean =>
       child.pid === undefined ||
@@ -1525,10 +1517,6 @@ export class OllamaServiceImpl implements OllamaService {
         resolve();
       };
 
-      // Settles on the child's exit, so the port is free (and main may
-      // release its reservation) once this returns. `killed` only says a
-      // signal was delivered; a child still running after SIGTERM gets
-      // SIGKILL and one more bounded wait.
       const timeout = setTimeout(() => {
         if (child.exitCode !== null || child.signalCode !== null) {
           finish();
@@ -1625,11 +1613,6 @@ export class OllamaServiceImpl implements OllamaService {
     )
       throw new OllamaServerUnavailableError('Ollama startup canceled.');
     if (!version) {
-      // The version endpoint is the reachability probe: an unreadable version
-      // means no server answered, not that the server refused something.
-      // Callers translate this into "start Ollama" guidance, so it must be
-      // machine-identifiable rather than distinguished by message text — the
-      // rejections below it come from a server that *is* running.
       const message = `Could not determine the Ollama version on port ${String(this.state.port)} before starting a Codex-harness session. Verify the configured Ollama server is running and exposes /api/version.`;
       this.updateState({ error: message });
       throw new OllamaServerUnavailableError(message);
@@ -1691,7 +1674,6 @@ export class OllamaServiceImpl implements OllamaService {
   private markConnectionSetupChanged(resetFingerprint = false): void {
     this.pendingInAppConnection = true;
     if (resetFingerprint || !this.connectionBaselineEstablished) {
-      // A changed executable is setup even when the endpoint stays the same.
       this.connectionBaselineEstablished = true;
       this.host.observeConnection({
         fingerprint: null,
@@ -1722,8 +1704,6 @@ export class OllamaServiceImpl implements OllamaService {
     ) {
       return;
     }
-    // Reuse the first existing probe, not a new startup request. Committed
-    // setup changes seed null first so their eventual connection stays in-app.
     this.connectionBaselineEstablished = true;
     this.host.observeConnection({
       fingerprint,
@@ -1765,7 +1745,6 @@ export class OllamaServiceImpl implements OllamaService {
     );
 
     try {
-      // A loopback probe never follows a redirect off the configured server.
       const response = await fetch(`${buildOllamaHost(port)}/api/version`, {
         signal: controller.signal,
         redirect: 'error',
@@ -1830,10 +1809,6 @@ export class OllamaServiceImpl implements OllamaService {
     });
 
     this.managedStderr = '';
-    // Remote Control never tunnels to the managed server, from before it
-    // binds the port until it exits (CAN-7679): main reserved this exact
-    // port before it sent the call (checked in ensureServerRunning), and
-    // these facts add the process to its deny registry.
     this.host.managedProcess({ port, pid: null, running: true });
     const child = spawn(executablePath, ['serve'], {
       env: withOllamaHost(
@@ -1846,6 +1821,7 @@ export class OllamaServiceImpl implements OllamaService {
     });
     if (child.pid !== undefined) {
       this.liveManagedProcesses.set(child, { pid: child.pid, port });
+      this.recordServer(child, child.pid, port);
       this.host.managedProcess({ port, pid: child.pid, running: true });
     }
     let releasedOnce = false;
@@ -1853,6 +1829,7 @@ export class OllamaServiceImpl implements OllamaService {
       if (releasedOnce) return;
       releasedOnce = true;
       this.liveManagedProcesses.delete(child);
+      if (child.pid !== undefined) this.forgetServer(child.pid);
       this.host.managedProcess({
         port,
         pid: child.pid ?? null,
@@ -1860,7 +1837,6 @@ export class OllamaServiceImpl implements OllamaService {
       });
     };
     child.once('exit', released);
-    // A process that failed to start emits no exit.
     child.once('error', () => {
       if (child.pid === undefined) released();
     });
@@ -2029,7 +2005,6 @@ export class OllamaServiceImpl implements OllamaService {
   }
 }
 
-/** One service per daemon: the one writer of the managed server and its cache. */
 export function createOllamaService(
   host: OllamaServiceHost,
 ): OllamaServiceImpl {

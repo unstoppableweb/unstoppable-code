@@ -15,12 +15,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Pure read-only tracked base branch reader (CAN-9912). Reads only
- * `workspaces/<workspaceId>/workspace.json` and `worktrees.json` under the
- * canonical data root; spawns no Git subprocess and writes nothing.
- */
-
 function nonemptyBranchName(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 && value.length <= 512
     ? value
@@ -61,9 +55,6 @@ async function readIsMultiRepo(
     });
   }
   try {
-    // Desktop workspace.json manifests can be v1 or v2 (whereas
-    // readWorkspaceManifest currently accepts only v1), so we check only that
-    // the file parses as an object and inspect its `type` field.
     const parsed: unknown = JSON.parse(manifestRead.raw);
     if (!isRecord(parsed)) {
       throw new CanopyOperationError({

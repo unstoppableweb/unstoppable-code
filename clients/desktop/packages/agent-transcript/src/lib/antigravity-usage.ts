@@ -3,7 +3,6 @@ import {
   type ReportedTurnUsage,
 } from '@canopy/protocol/remote-control/shell';
 
-/** Read a normalized ACP result as a complete snapshot, including unknowns. */
 export function parseAntigravityTurnUsage(
   value: unknown,
 ): ReportedTurnUsage | null {

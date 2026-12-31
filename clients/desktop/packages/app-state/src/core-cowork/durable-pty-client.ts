@@ -1,23 +1,3 @@
-// ---------------------------------------------------------------------------
-// A cloud terminal on the web core's durable `worker.terminal.*` operations
-// (CAN-4160). The web runtime drives it in place of its direct sandbox PTY
-// socket, with the same surface; the desktop drives it over the renderer
-// relay (CAN-6175).
-//
-// It creates one interactive shell in the chat, or reattaches to one a
-// previous page created (CAN-6094), and reads its output from the browser's
-// web core connection (CAN-6091), whose invoker acknowledges each item it
-// hands over. The terminal outlives a dropped attach and a page reload: the
-// client reattaches from the last item it delivered, so output is neither
-// lost nor repeated, and the exit still arrives after the last output. Input
-// goes through `worker.terminal.write`, one call at a time, and is never
-// resent (write is idempotency `none`).
-//
-// `/chat` constructs this client only for a signed-in user whose web core
-// connection is on with the realtime push stream. No rollout flag of its own
-// gates it (CAN-6924).
-// ---------------------------------------------------------------------------
-
 import {
   CanopyErrorPayloadSchema,
   CanopyStreamCursorSchema,
@@ -37,8 +17,8 @@ import {
   type CoreCoworkInvoker,
   type CoreCoworkStream,
 } from './invoker';
+import { beforePasteMark } from './paste-marks';
 
-/** A terminal's size in character cells. */
 export interface DurablePtyDimensions {
   readonly cols: number;
   readonly rows: number;
@@ -46,18 +26,11 @@ export interface DurablePtyDimensions {
 
 export type DurablePtyClientState = 'idle' | 'connecting' | 'open' | 'closed';
 
-/** What the client uses of a web core connection: the browser's, or the desktop relay's. */
 export interface DurableTerminalConnection {
   readonly invoker: CoreCoworkInvoker;
   readonly signal: AbortSignal;
 }
 
-/**
- * Why a terminal closed; an exit by signal has no code. A sleeping sandbox
- * refused the shell (CAN-6690); `wakeAllowed` is the web core's, for a host
- * that can wake it. `gone`: the web core said the terminal no longer exists
- * for this chat, rather than the connection failing.
- */
 export type DurablePtyCloseReason =
   | {
       readonly kind: 'connection-lost';
@@ -67,10 +40,8 @@ export type DurablePtyCloseReason =
   | {
       readonly kind: 'sandbox-asleep';
       readonly wakeAllowed: boolean;
-      /** REST's not-awake code, when the web core sent it (CAN-6924). */
       readonly cloudCode?: string;
     }
-  /** The web core refused to start the shell for a reason the user can act on (CAN-6924). */
   | {
       readonly kind: 'refused';
       readonly reason: 'insufficient_credits' | 'rate_limited';
@@ -79,28 +50,17 @@ export type DurablePtyCloseReason =
     }
   | { readonly kind: 'exit'; readonly code: number | null };
 
-/** Where a later page reattaches: the terminal and the output it holds. */
 export interface DurablePtyResume {
   readonly terminalId: string;
   readonly offset: number;
 }
 
 export interface DurablePtyClientOptions {
-  /**
-   * The current connection, read at every call: it serves calls only while
-   * online, and a connection that closed is replaced by the next one.
-   */
   readonly client: () => DurableTerminalConnection | undefined;
   readonly chatId: string;
-  /** The size a new shell starts at; a reattach without one keeps its own. */
   readonly dimensions?: DurablePtyDimensions;
-  /** Reattaches to this terminal instead of creating one. */
   readonly resume?: DurablePtyResume;
   readonly env?: Readonly<Record<string, string>>;
-  /**
-   * A new shell wakes a sleeping sandbox, with the same-origin wake proof
-   * (CAN-6924): only the browser's connection carries it.
-   */
   readonly wake?: boolean;
   readonly onData: (bytes: Uint8Array) => void;
   readonly onClose: (reason: DurablePtyCloseReason) => void;
@@ -108,6 +68,13 @@ export interface DurablePtyClientOptions {
   readonly randomUUID?: () => string;
   readonly setTimeout?: typeof globalThis.setTimeout;
   readonly clearTimeout?: typeof globalThis.clearTimeout;
+}
+
+interface PendingInput {
+  rest: Uint8Array;
+  readonly submits: boolean;
+  readonly resolve: () => void;
+  readonly reject: (error: unknown) => void;
 }
 
 type Frame =
@@ -126,12 +93,11 @@ const ROOTS =
   WORKER_FILESYSTEM_QUERY_DEFINITIONS['worker.filesystem.roots.list'];
 const CREATE =
   WORKER_TERMINAL_INSTRUCTION_DEFINITIONS['worker.terminal.create'];
-// Under the 1 MiB `input` limit once base64 encoded.
 const WRITE_MAX_BYTES = 512 * 1024;
+const CUT_WINDOW_BYTES = 8;
 const ATTEMPTS = 5;
 const INITIAL_DELAY_MS = 500;
 const MAX_DELAY_MS = 8_000;
-// How long a disposed client keeps reading for the exit its kill causes.
 const DRAIN_TIMEOUT_MS = 5_000;
 const NO_CONNECTION: CanopyErrorPayload = {
   kind: 'unavailable',
@@ -150,13 +116,11 @@ const GONE_CODES: ReadonlySet<string> = new Set([
 export const DURABLE_PTY_SKIPPED_MARKER =
   '\r\n\x1b[2m[Earlier output skipped]\x1b[0m\r\n';
 
-/** The terminal or this caller's access to it is gone for good. */
 const isGone = (error: CanopyErrorPayload): boolean =>
   error.kind === 'not_found' ||
   error.retry.kind === 'never' ||
   (error.code !== undefined && GONE_CODES.has(error.code));
 
-/** A refusal because the sandbox sleeps, as the web core sends it. */
 function asleepOf(
   error: CanopyErrorPayload,
 ): { wakeAllowed: boolean; cloudCode?: string } | null {
@@ -170,7 +134,6 @@ function asleepOf(
   };
 }
 
-/** A refusal the user can act on: unfunded, or too many requests. */
 function refusedOf(
   error: CanopyErrorPayload,
 ): Extract<DurablePtyCloseReason, { kind: 'refused' }> | null {
@@ -236,6 +199,15 @@ function bytesOf(item: WorkerTerminalAttachItem): Uint8Array {
     : Uint8Array.from(atob(item.data), (char) => char.charCodeAt(0));
 }
 
+function chunkEnd(input: Uint8Array, room: number): number {
+  if (input.length <= room) return input.length;
+  let end = room;
+  while (end > 0 && room - end < 3 && (input[end] & 0xc0) === 0x80) end -= 1;
+  const from = Math.max(0, end - CUT_WINDOW_BYTES);
+  const around = input.subarray(from, end + CUT_WINDOW_BYTES);
+  return from + beforePasteMark(String.fromCharCode(...around), end - from);
+}
+
 function concat(chunks: readonly Uint8Array[]): Uint8Array {
   const all = new Uint8Array(
     chunks.reduce((total, chunk) => total + chunk.length, 0),
@@ -252,14 +224,12 @@ export class DurablePtyClient {
   private readonly readState: () => DurablePtyClientState;
   private readonly readResume: () => DurablePtyResume | undefined;
   readonly connect: () => void;
-  readonly write: (bytes: Uint8Array<ArrayBuffer>) => void;
+  readonly write: (bytes: Uint8Array<ArrayBuffer>) => Promise<void>;
   readonly resize: (dimensions: DurablePtyDimensions) => void;
-  /** Ends the shell: closing the panel or losing the terminal. */
   readonly dispose: () => void;
   get state(): DurablePtyClientState {
     return this.readState();
   }
-  /** Undefined until the shell exists; persisted so a reload can reattach. */
   get resume(): DurablePtyResume | undefined {
     return this.readResume();
   }
@@ -270,36 +240,24 @@ export class DurablePtyClient {
     const randomUUID =
       options.randomUUID ?? ((): string => crypto.randomUUID());
     const scope = { chatId: options.chatId };
-    // Only the size: the caller's object can carry more than create accepts.
     const sizeOf = (size: DurablePtyDimensions): DurablePtyDimensions => ({
       cols: size.cols,
       rows: size.rows,
     });
     let dimensions = options.dimensions && sizeOf(options.dimensions);
-    // The size the shell has; unknown for a reattached one.
     let applied: DurablePtyDimensions | undefined;
     let state: DurablePtyClientState = 'idle';
     let terminalId = options.resume?.terminalId;
     let exited = false;
     let stream: CoreCoworkStream | undefined;
-    // A disposed client's attach, read only to acknowledge through the exit:
-    // the web core ends a subscription once its last item is acknowledged,
-    // and closing the handle locally does not cancel it.
     let draining: CoreCoworkStream | undefined;
     let drainTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
     let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
     let failures = 0;
-    // The last item delivered: a reattach resumes after it.
     let cursor: CanopyStreamCursor | null = null;
     let offset = options.resume?.offset ?? 0;
-    // Input and sizes, sent in order one call at a time: the web core orders
-    // only what a client sends one at a time.
-    let queued: (
-      | { readonly input: Uint8Array }
-      | { readonly size: DurablePtyDimensions }
-    )[] = [];
+    let queued: (PendingInput | { readonly size: DurablePtyDimensions })[] = [];
     let writing = false;
-    // Read through a call: callbacks and awaits change it behind narrowing.
     const closed = (): boolean => state === 'closed';
     const live = (): DurableTerminalConnection => {
       const current = options.client();
@@ -320,7 +278,6 @@ export class DurablePtyClient {
       if (!reply.ok) throw new CoreCoworkRequestError(reply.error);
       return reply.value;
     };
-    /** Retries an unavailable connection, as one that is still coming online. */
     const patiently = async (
       method: string,
       params: Record<string, unknown>,
@@ -337,7 +294,6 @@ export class DurablePtyClient {
           )
             throw error;
           await new Promise((resolve) => schedule(resolve, delayOf(attempt)));
-          // Disposed during the wait: send nothing more, a wake least of all.
           if (closed()) throw error;
         }
       }
@@ -355,12 +311,12 @@ export class DurablePtyClient {
       timer = undefined;
       void stream?.close();
       stream = undefined;
+      for (const next of queued) if ('rest' in next) next.resolve();
       queued = [];
     };
     const finish = (reason: DurablePtyCloseReason): void => {
       if (state === 'closed') return;
       if (reason.kind === 'exit') exited = true;
-      // Nothing will read this shell again; like a dropped socket, end it.
       else kill();
       stop();
       onClose(reason);
@@ -376,7 +332,6 @@ export class DurablePtyClient {
       at: CanopyStreamCursor,
       item: WorkerTerminalAttachItem,
     ): void => {
-      // Already delivered: a replayed item after a reattach.
       if (
         cursor !== null &&
         at.daemonEpoch === cursor.daemonEpoch &&
@@ -387,7 +342,6 @@ export class DurablePtyClient {
       failures = 0;
       if (item.truncatedBefore)
         onData(new TextEncoder().encode(DURABLE_PTY_SKIPPED_MARKER));
-      // A listener may have closed the terminal.
       if (closed()) return;
       const bytes = bytesOf(item).subarray(
         Math.max(0, offset - item.fromOffset),
@@ -407,7 +361,6 @@ export class DurablePtyClient {
       void draining?.close();
       draining = undefined;
     };
-    /** Reads a closed client's attach only to acknowledge through its exit. */
     const drainOn = (handle: CoreCoworkStream): void => {
       if (exited) {
         void handle.close();
@@ -448,7 +401,6 @@ export class DurablePtyClient {
         }
         if (stream !== handle) return;
         if (frame === null) {
-          // The connection ended under the stream: its replacement resumes.
           retry(null);
           return;
         }
@@ -475,8 +427,6 @@ export class DurablePtyClient {
           ...(cursor === null ? {} : { cursor }),
         });
       } catch (error) {
-        // A connection that closed under the call says nothing about the
-        // terminal: the next attempt uses its replacement.
         retry(used?.signal.aborted === false ? payloadOf(error) : null);
         return;
       }
@@ -486,7 +436,6 @@ export class DurablePtyClient {
         failures = 0;
         if (state === 'connecting') {
           state = 'open';
-          // A dispose here leaves the read loop draining the handle.
           onOpen?.();
           if (
             !closed() &&
@@ -504,24 +453,18 @@ export class DurablePtyClient {
       if (terminalId === undefined) {
         const created = dimensions ?? { cols: 80, rows: 24 };
         try {
-          // A shell starts in the chat's first file root: its single
-          // checkout, else its workspace. A waking shell names none: the web
-          // core picks it once the wake has placed the chat, which a rebuild
-          // can move onto a new sandbox, so the create is the only wake.
           const wake = options.wake === true;
           let cwdRootId: string | undefined;
           if (!wake) {
             const { roots } = ROOTS.result.parse(
               await patiently('worker.filesystem.roots.list', { scope }),
             );
-            // Closed during the lookup: start no shell.
             if (closed()) return;
             const [root] = roots;
             if (root === undefined)
               throw new Error('The chat has no file root.');
             cwdRootId = root.fileRootId;
           }
-          // One key for every attempt, so a retry never starts a second shell.
           const terminal = CREATE.result.parse(
             await patiently(
               'worker.terminal.create',
@@ -556,7 +499,6 @@ export class DurablePtyClient {
           else lost();
           return;
         }
-        // Disposed while starting: nobody holds this shell.
         if (closed()) {
           kill();
           return;
@@ -575,7 +517,6 @@ export class DurablePtyClient {
         const head = queued[0];
         if (head !== undefined && 'size' in head) {
           queued.shift();
-          // A newer size right behind it replaces this one.
           const after = queued[0];
           if (after !== undefined && 'size' in after) continue;
           try {
@@ -585,47 +526,43 @@ export class DurablePtyClient {
               ...head.size,
             });
             applied = head.size;
-          } catch {
-            // The next resize corrects a size that did not apply.
-          }
+          } catch {}
           continue;
         }
+        const held: PendingInput[] = [];
         const chunks: Uint8Array[] = [];
-        for (
-          let next = queued[0];
-          next !== undefined && 'input' in next;
-          next = queued[0]
-        ) {
-          chunks.push(next.input);
-          queued.shift();
-          // An Enter ends the frame: a shell switches its terminal mode after
-          // reading a line, and input arriving with it is read in the old mode.
-          if (next.input.includes(13)) break;
+        let room = WRITE_MAX_BYTES;
+        for (const next of queued) {
+          if ('size' in next) break;
+          const end = chunkEnd(next.rest, room);
+          if (end === 0) break;
+          held.push(next);
+          chunks.push(next.rest.subarray(0, end));
+          next.rest = next.rest.subarray(end);
+          room -= end;
+          if (next.submits || next.rest.length > 0) break;
         }
-        const input = concat(chunks);
-        for (
-          let at = 0;
-          at < input.length && state === 'open';
-          at += WRITE_MAX_BYTES
-        ) {
-          try {
-            await request('worker.terminal.write', {
-              scope,
-              terminalId,
-              input: toBase64(input.subarray(at, at + WRITE_MAX_BYTES)),
-              encoding: 'base64',
-            });
-          } catch (error) {
-            const payload = payloadOf(error);
-            if (
-              payload.kind === 'not_found' ||
-              (payload.code !== undefined && GONE_CODES.has(payload.code))
-            )
-              lost();
-            // shortcut: other failures drop the input, since an unknown
-            // outcome is never resent; surface them if users report it.
-          }
+        let settled = held.length;
+        try {
+          await request('worker.terminal.write', {
+            scope,
+            terminalId,
+            input: toBase64(concat(chunks)),
+            encoding: 'base64',
+          });
+          const whole = held.filter(({ rest }) => rest.length === 0);
+          for (const input of whole) input.resolve();
+          settled = whole.length;
+        } catch (error) {
+          const payload = payloadOf(error);
+          if (
+            payload.kind === 'not_found' ||
+            (payload.code !== undefined && GONE_CODES.has(payload.code))
+          )
+            lost();
+          for (const input of held) input.reject(error);
         }
+        queued.splice(0, settled);
       }
       writing = false;
     };
@@ -638,10 +575,17 @@ export class DurablePtyClient {
       state = 'connecting';
       void start();
     };
-    this.write = (bytes): void => {
-      if (state !== 'open') return;
-      queued.push({ input: bytes });
-      if (!writing) void drain();
+    this.write = (bytes): Promise<void> => {
+      if (state !== 'open' || bytes.length === 0) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        queued.push({
+          rest: bytes,
+          submits: bytes.includes(13),
+          resolve,
+          reject,
+        });
+        if (!writing) void drain();
+      });
     };
     this.resize = (next): void => {
       dimensions = sizeOf(next);
@@ -655,7 +599,6 @@ export class DurablePtyClient {
       stream = undefined;
       kill();
       stop();
-      // An attach still opening is drained when it resolves.
       if (open) drainOn(open);
     };
   }

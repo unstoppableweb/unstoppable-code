@@ -6,36 +6,91 @@ import {
   BotToolCheckParamsSchema,
   BotToolFactsSchema,
   type BotToolCheckParams,
+  type BotApprovalRequest,
   type BotToolCheckResult,
   type BotToolFacts,
+  type BotTurnOrigins,
 } from '@canopy/protocol/canopy-core';
 import type { BotApprovalStore } from './approval-store';
 import {
   BOT_MODE_MATRIX,
   BOT_MODE_SHELL_ROW,
+  asStoredCall,
   classifyBotNativeTool,
   isMailTurnNativeRead,
   botApprovalContextKey,
-  botCallFingerprint,
+  heldCallFingerprint,
   refusalMessage,
   storedNativeCall,
 } from './tool-mode';
 
+type HiddenCall = { readonly value: unknown } | undefined;
+
 export interface BotToolSources {
   readonly approvalsChanged?: (chat: BotToolCheckParams['chat']) => void;
   readonly cwd: (botId: BotId) => string;
+  readonly hideStored?: (
+    chat: BotToolCheckParams['chat'],
+    call: BotApprovalRequest['call'],
+    signal?: AbortSignal,
+  ) => HiddenCall | Promise<HiddenCall>;
   readonly readFacts: (
     chat: BotToolCheckParams['chat'],
+    turn?: BotTurnOrigins,
   ) => Promise<BotToolFacts>;
 }
 
-// CAN-9905: no ordinary approval is granted here. Only a native recheck of
-// the same use may spend a matching held grant. Never retry a lost reply.
+export async function storedBotCall(
+  sources: Pick<BotToolSources, 'hideStored'>,
+  chat: BotToolCheckParams['chat'],
+  call: BotApprovalRequest['call'],
+  signal?: AbortSignal,
+): Promise<BotApprovalRequest['call']> {
+  if (!sources.hideStored) return call;
+  const hidden = await sources.hideStored(chat, call, signal);
+  if (!hidden) throw new Error('Saved secrets could not be hidden.');
+  return asStoredCall(hidden.value);
+}
+
+export function heldTurnOrigins(
+  facts: BotToolFacts['origins'],
+  turn: BotTurnOrigins | undefined,
+  botId: BotId,
+): BotToolFacts['origins'] | null {
+  if (turn === undefined || facts.kind === 'floor')
+    return turn?.kind === 'floor' && turn.egress === 'held' ? turn : facts;
+  if (turn.kind === 'floor') return turn;
+  return turn.origins.every(
+    (origin) =>
+      origin === botId || facts.bots.some((bot) => bot.botId === origin),
+  )
+    ? facts
+    : null;
+}
+
+export function admitsBotMessageWithoutToolChecks(
+  facts: BotToolFacts,
+  turn: BotTurnOrigins,
+  botId: BotId,
+): boolean {
+  const origins = heldTurnOrigins(facts.origins, turn, botId);
+  if (origins === null) return false;
+  if (origins.kind === 'floor')
+    return origins.egress !== 'held' && !(facts.enabled && facts.shell);
+  return (
+    !(facts.enabled && facts.shell) ||
+    [facts.mode, ...origins.bots.map(({ mode }) => mode)].every(
+      (mode) => mode === 'autopilot',
+    )
+  );
+}
+
 export async function checkBotTool(
   params: BotToolCheckParams,
   sources: BotToolSources | undefined,
   store: Pick<BotApprovalStore, 'resolve'>,
   signal?: AbortSignal,
+  turn?: BotTurnOrigins,
 ): Promise<BotToolCheckResult> {
   const unavailable = { refusal: refusalMessage('mode_unavailable', null) };
   let failure = unavailable;
@@ -50,7 +105,16 @@ export async function checkBotTool(
       toolInput,
       sources.cwd(botId),
     );
-    const facts = BotToolFactsSchema.parse(await sources.readFacts(chat));
+    if (signal?.aborted) return unavailable;
+    if (
+      action === 'read' &&
+      Object.values(BOT_MODE_MATRIX.read).every(
+        (decision) => decision === 'allowed',
+      ) &&
+      isMailTurnNativeRead(toolName, toolInput)
+    )
+      return allow;
+    const facts = BotToolFactsSchema.parse(await sources.readFacts(chat, turn));
     if (
       signal?.aborted ||
       facts.chat.projectId !== chat.projectId ||
@@ -59,8 +123,9 @@ export async function checkBotTool(
     )
       return unavailable;
 
-    const { origins, context, accountId } = facts;
-    // A mail-triggered turn retains its egress hold with either switch off.
+    const { context, accountId } = facts;
+    const origins = heldTurnOrigins(facts.origins, turn, botId);
+    if (origins === null) return unavailable;
     if (
       origins.kind === 'floor' &&
       origins.egress === 'held' &&
@@ -119,7 +184,11 @@ export async function checkBotTool(
         carried,
       ),
     };
-    const call = storedNativeCall(toolName, toolInput);
+    const named = storedNativeCall(toolName, toolInput);
+    const call = turn
+      ? await storedBotCall(sources, chat, named, signal)
+      : named;
+    if (signal?.aborted) return unavailable;
     const request = BotApprovalRequestSchema.parse({
       botId,
       chat,
@@ -130,10 +199,9 @@ export async function checkBotTool(
       actionClass: action,
       requestedMode: mode,
       call,
-      fingerprint: botCallFingerprint(toolName, call),
+      fingerprint: heldCallFingerprint(toolName, named, call),
       contextKey: botApprovalContextKey(botId, chat, context, accountId),
     });
-    // Also invalidate on an ambiguous write. Never replay it here.
     const answer = await store
       .resolve(request, toolUseId)
       .finally(() => sources.approvalsChanged?.(chat));

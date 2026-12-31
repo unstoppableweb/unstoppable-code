@@ -19,15 +19,6 @@ import {
   Surface,
 } from '@canopy/ui-shared/components';
 
-/**
- * Local readiness of a pipeline's packaged content, shown before Run
- * (Phase 5.4/5.5). Reports which recipient environment requirements are
- * available, missing, or unknown against the *local* machine. An `unknown`
- * check is never presented as available, and an embedded skill/command is
- * never reported missing just because its original private marketplace is
- * absent — that distinction is made by the main-process readiness service.
- */
-
 const UNKNOWN_NOTE = 'Could not be checked on this machine.';
 
 const STATUS_LABELS: Record<
@@ -50,7 +41,6 @@ const STATUS_TONES: Record<
 
 interface CapabilityPackageReadinessProps {
   readiness: PipelinePackageReadinessData | null;
-  /** Definition-only pipelines cannot claim package readiness. */
   definitionOnly?: boolean;
   subjectLabel?:
     | 'pipeline'
@@ -60,7 +50,6 @@ interface CapabilityPackageReadinessProps {
     | 'collection'
     | 'project template'
     | 'session';
-  /** Keep locally available requirements visible in explicit install reviews. */
   showAvailableRequirements?: boolean;
   stepLabelFor?: typeof formatPipelinePackageSteps;
 }
@@ -85,9 +74,6 @@ export function CapabilityPackageReadiness({
   );
   const publisherNotes = readiness.publisherNotes ?? [];
   const includedResources = readiness.includedResources ?? [];
-  // A skill's requirements are what its instructions name, and none of them
-  // blocks it, so the skill note does not claim it cannot run without them.
-  // `pipeline` is the subject id; users call it a workflow (CAN-4651).
   const subjectNoun = subjectLabel === 'pipeline' ? 'workflow' : subjectLabel;
   const setupNote =
     subjectLabel === 'skill'

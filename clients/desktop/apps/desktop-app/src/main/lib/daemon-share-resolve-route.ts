@@ -15,15 +15,6 @@ import { daemonHostPlatform, declinedKind } from './daemon-mcp-curated-route';
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir, isSameDataRoot } from './paths';
 
-/**
- * Electron main's daemon route for the deep-link landing's share read
- * (`core.share.resolve`, CAN-9913 L7). Core-daemon is the only reader: an
- * unselected host, a latched or unreachable daemon, another data root, or a
- * daemon that declines the operation answers `cloud-unreachable`, never a
- * read from main.
- */
-
-/** Every host: the read needs only the daemon's Cloud custody (no POSIX). */
 export const DAEMON_SHARE_RESOLVE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };

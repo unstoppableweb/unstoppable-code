@@ -16,11 +16,6 @@ export interface WorktreeResidueModuleOptions {
   dataRoot: string;
   platform: 'darwin' | 'linux' | 'win32' | null;
   rows: ResidueRowsSource;
-  /**
-   * Windows asynchronous handle-confined listing and reads (the owned-child
-   * addon's, CAN-9905); without them Windows refuses with
-   * `core.worktree.residue.confinementUnavailable`.
-   */
   confinedFs?: ResidueConfinedFsSource;
 }
 export function createWorktreeResidueModule(
@@ -37,7 +32,6 @@ export function createWorktreeResidueModule(
     handlers: {
       queries: {
         'core.worktree.residue.get': async (params, context) => {
-          // No filesystem engine enters the daemon's startup import graph.
           const { getWorktreeResidue } = await import('./engine');
           return getWorktreeResidue(
             options,

@@ -39,28 +39,6 @@ import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-healt
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { isAppManagedChatWorkspace } from './paths';
 
-/**
- * Electron main's daemon route for worktree activity reads (CAN-9912):
- * - `worktree:activity-entities` -> `core.worktree.activityEntities.list`
- * - `activity:file-diff` -> `core.worktree.activityFileDiff.get`
- * - `activity:turn-file-diff` -> `core.worktree.activityTurnFileDiff.get`
- * - `activity:read-workflow-run` -> `core.worktree.activityWorkflowRun.read`
- * - `activity:read-workflow-agent-transcript` ->
- *   `core.worktree.activityWorkflowAgentTranscript.read`
- * - `activity:read-full-output` -> `core.worktree.activityFullOutput.read`
- *   (CAN-8398; main checks the caller and path first)
- *
- * Pure read-only route selected on macOS, Linux, and Windows. An unselected
- * host, a viewer or sentinel workspace, an older daemon that does not
- * advertise the operation (or answers `capability_unavailable`), or a
- * non-proven attached peer (`permission_denied`) reads Electron main's
- * in-process projection. A latched or unreachable daemon (host setup
- * included), a session that closes under the read, or a lapsed lease is
- * refused as unavailable and runs nothing in process (CAN-9913 PR 7.11c).
- * Any other typed refusal propagates unchanged.
- */
-
-/** Which hosts read worktree activity from the daemon. macOS, Linux and Windows. */
 export const DAEMON_WORKTREE_ACTIVITY_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -86,7 +64,6 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** Reads only local state: a host the table selects. */
 export function selectDaemonWorktreeActivity(): boolean {
   const platform = hostPlatform();
   return (
@@ -120,11 +97,6 @@ function unavailableActivityError(operation: string): CanopyOperationError {
   });
 }
 
-/**
- * A workspace whose activity data lives under `<dataRoot>/workspaces/<id>/`.
- * Viewer replicas, bots, reserved sentinels, and app-managed chat projects stay
- * on Electron main's in-process path.
- */
 export function isDaemonWorktreeActivityWorkspaceId(
   workspaceId: unknown,
 ): workspaceId is string {
@@ -147,7 +119,6 @@ function errorPayload(error: unknown): CanopyErrorPayload | undefined {
     : undefined;
 }
 
-/** An older daemon or a non-proven attached peer: read in process. */
 function isFallbackRefusal(error: unknown): boolean {
   const kind = errorPayload(error)?.kind;
   return kind === 'capability_unavailable' || kind === 'permission_denied';
@@ -216,10 +187,6 @@ async function runActivityQuery<T>(
   return outcome.answered ? outcome.value : inProcess();
 }
 
-/**
- * Worktree activity entities: the daemon's answer where selected and eligible,
- * else `inProcess`.
- */
 export async function readWorktreeActivityEntitiesInDaemon(
   params: {
     readonly workspaceId: string;
@@ -251,10 +218,6 @@ export async function readWorktreeActivityEntitiesInDaemon(
   );
 }
 
-/**
- * Activity file diff (`activity:file-diff`): the daemon's answer where
- * selected and eligible, else `inProcess`.
- */
 export async function readActivityFileDiffInDaemon(
   params: {
     readonly workspaceId: string;
@@ -290,10 +253,6 @@ export async function readActivityFileDiffInDaemon(
   );
 }
 
-/**
- * Activity turn file diff (`activity:turn-file-diff`): the daemon's answer
- * where selected and eligible, else `inProcess`.
- */
 export async function readActivityTurnFileDiffInDaemon(
   params: {
     readonly workspaceId: string;
@@ -327,10 +286,6 @@ export async function readActivityTurnFileDiffInDaemon(
   );
 }
 
-/**
- * Activity workflow run read (`activity:read-workflow-run`): the daemon's
- * answer where selected, else `inProcess`.
- */
 export async function readActivityWorkflowRunInDaemon(
   params: {
     readonly transcriptDir: string;
@@ -354,11 +309,6 @@ export async function readActivityWorkflowRunInDaemon(
   );
 }
 
-/**
- * Activity workflow agent transcript read
- * (`activity:read-workflow-agent-transcript`): the daemon's answer where
- * selected, else `inProcess`.
- */
 export async function readActivityWorkflowAgentTranscriptInDaemon(
   params: {
     readonly transcriptDir: string;
@@ -388,12 +338,6 @@ export async function readActivityWorkflowAgentTranscriptInDaemon(
   );
 }
 
-/**
- * A background output file's newest lines (`activity:read-full-output`,
- * CAN-8398): the daemon's answer where selected, else `inProcess`. The path
- * is one main already checked for a local caller; the daemon checks it again
- * against its own temp folders.
- */
 export async function readActivityFullOutputInDaemon(
   params: { readonly outputFile: string },
   inProcess: () => Promise<ActivityReadFullOutputResponse>,
@@ -413,7 +357,6 @@ export async function readActivityFullOutputInDaemon(
   );
 }
 
-/** Tests only: abort and reset the shared main-process activity read session. */
 export function resetDaemonWorktreeActivitySessionForTests(): void {
   owner.abort();
   owner = new AbortController();

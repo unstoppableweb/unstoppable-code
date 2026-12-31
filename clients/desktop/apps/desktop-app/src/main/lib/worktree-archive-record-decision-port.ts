@@ -16,15 +16,6 @@ import type {
   WorktreeRecordTarget,
 } from './worktree-record-decisions';
 
-// The archive journal, row removal and cleanup tombstone members of
-// `W5RecordDecisionPort` (W6c1), applied through the writers the records used,
-// unchanged. Kept apart so the other ports' importers do not load it.
-
-/**
- * Records the journal on the row at the id under the list lock. A row of
- * another incarnation than the running destructive lifecycle's is refused as
- * recovery-required before the write.
- */
 export function applyArchiveJournalRecord(
   target: WorktreeRecordTarget,
   decision: ArchiveJournalDecision,
@@ -39,7 +30,6 @@ export function applyArchiveJournalRecord(
   );
 }
 
-/** Removes the row at the id under the list lock, tombstoning it. */
 export async function applyArchivedWorktreeRowRemoval(
   target: WorktreeRecordTarget,
   decision: ArchivedWorktreeRowRemovalDecision,
@@ -57,7 +47,6 @@ export async function applyArchivedWorktreeRowRemoval(
   return removed.length > 0;
 }
 
-/** Keeps a stale write from listing the archived incarnation again. */
 export function applyArchiveCleanupTombstone(
   target: WorktreeRecordTarget,
   decision: ArchiveCleanupTombstoneDecision,

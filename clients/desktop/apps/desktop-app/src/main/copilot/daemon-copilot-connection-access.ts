@@ -5,7 +5,10 @@ import {
   onElectronDaemonLeaseActive,
 } from '../canopy-runtime/electron-daemon-access';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
-import { getDaemonOwnerSession } from '../canopy-runtime/electron-daemon-owner';
+import {
+  getDaemonOwnerSession,
+  isDaemonHeldElsewhere,
+} from '../canopy-runtime/electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 import {
   createCopilotConnectionDaemonRoute,
@@ -16,9 +19,9 @@ import {
 
 let route: CopilotConnectionDaemonRoute | undefined;
 
-/** The `copilot-connection:*` channels' daemon admission (CAN-9909). */
 export function getCopilotConnectionDaemonRoute(): CopilotConnectionDaemonRoute {
   route ??= createCopilotConnectionDaemonRoute({
+    daemonHeldElsewhere: isDaemonHeldElsewhere,
     sessions: createCopilotConnectionRouteSessions({
       selected: selectDaemonCopilotConnection,
       connections: getElectronDaemonConnections,
@@ -39,14 +42,12 @@ export function getCopilotConnectionDaemonRoute(): CopilotConnectionDaemonRoute 
   return route;
 }
 
-/** The route, only once something used it; quitting builds none. */
 export function peekCopilotConnectionDaemonRoute():
   | CopilotConnectionDaemonRoute
   | undefined {
   return route;
 }
 
-/** Tests install a route over their own daemon session. */
 export function setCopilotConnectionDaemonRouteForTests(
   next: CopilotConnectionDaemonRoute | undefined,
 ): void {

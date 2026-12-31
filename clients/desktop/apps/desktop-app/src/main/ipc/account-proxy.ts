@@ -12,12 +12,12 @@ import type {
 import { accountProxyRemoteSignInFor } from '../account-proxy/remote-sign-in';
 import { listAccountProxySessionAccountsFromDaemon } from '../lib/daemon-account-proxy-session-accounts-route';
 import { validateId } from '../lib/validation';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { registerIpcHandler } from './register';
 import { buildChatSessionKey } from '@canopy/core-runtime/node/agent/session';
 
 const MAX_URL_LENGTH = 2048;
 const MAX_KEY_LENGTH = 4096;
-/** The proxy's account ids are 16 hex characters; allow some headroom. */
 const MAX_AUTH_INDEX_LENGTH = 64;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -62,7 +62,6 @@ function parseSetDisabledRequest(
 function parseRoutingStrategyRequest(
   value: unknown,
 ): AccountProxySetRoutingStrategyRequest {
-  // The proxy saves any string it is sent, so only known strategies go out.
   if (!isRecord(value) || !isAccountProxyRoutingStrategy(value.strategy)) {
     throw new Error('Invalid account proxy account order.');
   }
@@ -118,7 +117,6 @@ function publishStatus(): void {
     .catch(() => undefined);
 }
 
-/** Call after the opt-in or a routing preference changed. */
 export function notifyAccountProxyPreferencesChanged(): void {
   publishStatus();
 }
@@ -209,11 +207,13 @@ export function registerAccountProxyHandlers(): void {
   );
   registerIpcHandler(
     IPC_CHANNELS.accountProxyRemoveAccount,
-    async (_event, request: unknown) => {
+    async (event, request: unknown) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
       const parsed = parseAccountRequest(request);
       const { removeAccountProxyAccount } =
         await import('../account-proxy/service');
-      return removeAccountProxyAccount(parsed.authIndex);
+      return removeAccountProxyAccount(parsed.authIndex, assertCanRemove);
     },
   );
   registerIpcHandler(

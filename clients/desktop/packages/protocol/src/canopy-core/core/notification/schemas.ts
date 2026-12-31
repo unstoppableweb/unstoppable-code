@@ -4,11 +4,7 @@ import { CanopyStreamCursorSchema } from '../../definitions';
 import { CanopyJsonValueSchema } from '../../errors';
 import { spaceNotificationLevelSchema } from '../../../space-notifications';
 
-// CAN-9905: per-space notification policy (CAN-3615) and the served campaign
-// config (CAN-2765) on core-daemon. Electron main mirrors both read-only.
-
 const id = z.string().min(1).max(512);
-/** Far above what one install registers; bounds the replica on the wire. */
 export const SPACE_NOTIFICATION_POLICY_MAX_SPACES = 10_000;
 const MAX_TRANSITIONS = 1_000;
 
@@ -66,10 +62,6 @@ export const SpaceNotificationPolicySetResultSchema = z.strictObject({
   snapshot: SpaceNotificationPolicySnapshotSchema,
 });
 
-/**
- * One local space: a code worktree (`storageKey` when it predates UUID ids)
- * or a Cowork Work Entry. Main reads them; core-daemon reads no W5 state.
- */
 export const SpaceNotificationHostSpaceSchema = z.strictObject({
   workspaceId: id,
   spaceId: id,
@@ -80,17 +72,11 @@ export type SpaceNotificationHostSpace = z.infer<
 >;
 
 export const SpaceNotificationSpacesPublishParamsSchema = z.strictObject({
-  /** The feature-scoped producer id, never the device id it derives from. */
   producerId: z.string().regex(/^[0-9a-f]{64}$/),
   spaces: z
     .array(SpaceNotificationHostSpaceSchema)
     .max(SPACE_NOTIFICATION_POLICY_MAX_SPACES),
-  /** False when some project's spaces could not be read: nothing is pruned. */
   complete: z.boolean(),
-  /**
-   * `changed` syncs now, `focus` at most once per focus window, `facts` only
-   * replaces the list the daemon's interval syncs.
-   */
   reason: z.enum(['changed', 'focus', 'facts']),
 });
 
@@ -105,14 +91,9 @@ export const SpaceNotificationPolicyEventSchema = z.strictObject({
 });
 
 export const CampaignConfigGetParamsSchema = z.strictObject({
-  /** Also fetch the published document in the background. */
   refresh: z.boolean(),
 });
 
-/**
- * The last served document the protocol parser accepted, or null. Main maps
- * it onto its compiled campaign table and validates it again.
- */
 export const CampaignConfigSnapshotSchema = z.strictObject({
   revision: z.number().int().nonnegative(),
   document: CanopyJsonValueSchema.nullable(),

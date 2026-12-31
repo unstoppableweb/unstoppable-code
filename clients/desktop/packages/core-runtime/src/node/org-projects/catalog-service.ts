@@ -34,26 +34,15 @@ import {
 } from '../../kernel/runtime-profile-graph';
 import { canopyCancelledError } from '../../runtime/errors';
 
-/*
- * CAN-9912 L6 A1: the organization project catalog owner, moved from Electron
- * main to the core daemon. Fetches go through the CAN-6997 Cloud account
- * request port, the daemon is the one writer of `<data>/org-project-catalog`,
- * and the selected context comes from the daemon's workspace context store.
- * The W5 private-memory reconcile stays in main as a subscriber.
- */
-
 type DesktopOrgProjectCatalogSnapshot = CoreOrgProjectCatalogSnapshot;
 type OrgProjectCatalogError = NonNullable<
   DesktopOrgProjectCatalogSnapshot['error']
 >;
 
 export interface OrgProjectCatalogDeps {
-  /** `<dataRoot>/org-project-catalog`. */
   readonly root: string;
   readonly requests: CloudAccountRequestPort;
-  /** The account's advertised capabilities; null when none is readable. */
   readonly capabilities: () => Promise<readonly string[] | null>;
-  /** Main's hosted-features flag, as last synced to the context store. */
   readonly available: () => boolean;
   readonly currentContext: () => Promise<WorkspaceContext>;
   readonly subscribeContext: (
@@ -62,7 +51,6 @@ export interface OrgProjectCatalogDeps {
   readonly rename?: RenameReplacingOptions;
 }
 
-/** A Cloud answer the catalog cannot use; `status` is the HTTP status. */
 class CatalogRequestError extends Error {
   constructor(
     readonly code: 'unsupported-capability' | 'invalid-response' | 'failed',
@@ -77,10 +65,6 @@ const detached = (work: () => Promise<unknown>): void => {
   void work().catch(() => undefined);
 };
 
-/**
- * Answers a cancellation once `signal` aborts, without stopping `work`: a
- * shared refresh commits whole for its other waiters (CAN-9910).
- */
 function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return work;
   if (signal.aborted) {
@@ -100,26 +84,13 @@ type RepositoriesRefreshResult = NonNullable<
   DesktopOrgProjectCatalogSnapshot['repositoriesRefresh']
 > | null;
 
-/** Server capability that unlocks the catalog routes. */
 const ORG_PROJECTS_CAPABILITY = 'org-projects-v1';
-/** A cached catalog older than this is refreshed on the next read. */
 const ORG_PROJECT_CATALOG_MAX_AGE_MS = 10 * 60 * 1000;
-/** Background refresh cadence while the app runs. */
 const ORG_PROJECT_CATALOG_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
-/**
- * How long a refresh waits for the server to re-read the organization's
- * repositories from GitHub (CAN-3489). The server answers `timed-out` after
- * its own 8-second time box, so this only covers a server that never answers.
- */
 const ORG_PROJECT_REPOSITORY_REFRESH_TIMEOUT_MS = 12_000;
 
 export interface OrgProjectCatalogRefreshOptions {
-  /** Fetch without `If-None-Match`. */
   force?: boolean;
-  /**
-   * First ask the server to re-read the organization's repositories from
-   * GitHub (the Add project dialog opening, CAN-3489); implies `force`.
-   */
   repositories?: boolean;
 }
 const CATALOG_FILE_VERSION = 1;
@@ -129,71 +100,40 @@ interface CatalogFile {
   revision: string;
   projects: OrgProjectSummary[];
   fetchedAt: string;
-  /** Null for merged catalogs and legacy files with unknown pagination. */
   etag: string | null;
 }
 
 interface CatalogEntry {
-  /**
-   * Null until the context has an answer: a fetch, the disk cache, or a
-   * failure. An in-flight first fetch has nothing to show, and must not pass
-   * off an empty list as the catalog: the same-repository resolver would read
-   * it as "nothing is linked" and flip on-disk repositories to setup rows
-   * (CAN-3388).
-   */
   snapshot: DesktopOrgProjectCatalogSnapshot | null;
-  /** ETag of the first page of the last successful fetch, for `If-None-Match`. */
   etag: string | null;
   inFlight: Promise<DesktopOrgProjectCatalogSnapshot> | null;
 }
 
 export interface OrgProjectCatalogService {
   initialize(): Promise<void>;
-  /** Main's install id, passed once on the events subscribe. */
   setInstallId(installId: string | null): void;
-  /** The last install id reported by main, or `null` before subscribe. */
   getInstallId(): string | null;
-  /**
-   * The cached snapshot for a context; refreshes in the background when stale.
-   * `signal` stops the wait for a first fetch, which still lands for others.
-   */
   list(
     context: WorkspaceContext,
     signal?: AbortSignal,
   ): Promise<DesktopOrgProjectCatalogSnapshot>;
-  /**
-   * The in-memory snapshot for a context, or `null` while it has no answer yet
-   * (including during its first fetch). Unlike `list`, this
-   * neither refreshes a stale entry nor clears an unavailable one, so it never
-   * broadcasts. Readers that are themselves driven by the broadcast — the
-   * desktop session snapshot — must use this, or they and the catalog keep
-   * waking each other up.
-   */
   peek(context: WorkspaceContext): DesktopOrgProjectCatalogSnapshot | null;
-  /** Fetch the context now; `force` ignores the conditional request. */
   refresh(
     context: WorkspaceContext,
     options?: OrgProjectCatalogRefreshOptions,
   ): Promise<DesktopOrgProjectCatalogSnapshot>;
-  /**
-   * `signal` refuses an unsent change and stops the wait; a change it cuts
-   * short may have applied, so the catalog still refreshes after it.
-   */
   setPreference(
     context: WorkspaceContext,
     projectId: string,
     preference: OrgProjectPreference,
     signal?: AbortSignal,
   ): Promise<DesktopOrgProjectCatalogSnapshot>;
-  /** Each changed snapshot; `null` when the account changed. */
   subscribe(
     listener: (snapshot: DesktopOrgProjectCatalogSnapshot | null) => void,
   ): () => void;
   dispose(): void;
 }
 
-/** Windows-safe file name for a serialized context. */
-/** Organization ids name cache files; anything else never reaches the disk. */
 const SAFE_ORGANIZATION_ID = /^[A-Za-z0-9_-]+$/;
 
 function isSafeContext(context: WorkspaceContext): boolean {
@@ -247,10 +187,6 @@ function emptySnapshot(
   };
 }
 
-/**
- * The snapshot with its GitHub re-read mark set or dropped. The mark describes
- * one refresh, so every other answer is built without it.
- */
 function markRepositoriesRefresh(
   snapshot: DesktopOrgProjectCatalogSnapshot,
   result: RepositoriesRefreshResult,
@@ -276,7 +212,6 @@ function classifyError(error: unknown): OrgProjectCatalogError {
   return 'offline';
 }
 
-/** A 2xx body, or a `CatalogRequestError` carrying the HTTP status. */
 function answered(result: CloudAccountRequestResult): {
   body: unknown;
   etag: string | null;
@@ -323,8 +258,6 @@ export function createOrgProjectCatalogService(
 
   function syncPolling(): void {
     if (timer) clearInterval(timer);
-    // The daemon starts before main syncs the hosted-features flag, so the
-    // poll always runs and each refresh checks the flag itself.
     timer = setInterval(() => {
       detached(async () => refresh(await deps.currentContext()));
     }, ORG_PROJECT_CATALOG_REFRESH_INTERVAL_MS);
@@ -367,7 +300,6 @@ export function createOrgProjectCatalogService(
     const directory = accountDir(id);
     const target = join(directory, `${contextFileName(context)}.json`);
     const within = relative(directory, target);
-    // Defense in depth behind isSafeContext: one plain name in the account dir.
     if (
       !within ||
       isAbsolute(within) ||
@@ -399,10 +331,6 @@ export function createOrgProjectCatalogService(
       etag,
       inFlight: current?.inFlight ?? null,
     });
-    // A repeated failure re-remembers the same unavailable or stale snapshot.
-    // Announcing it again tells every subscriber something changed when
-    // nothing did, and subscribers that re-read the catalog would keep the
-    // exchange going.
     if (!unchanged) broadcast(snapshot);
   }
 
@@ -410,7 +338,6 @@ export function createOrgProjectCatalogService(
     return JSON.stringify([id, serializeWorkspaceContext(context)]);
   }
 
-  /** What a superseded request answers: the newer request's latest answer. */
   function settledSnapshot(
     key: string,
     context: WorkspaceContext,
@@ -459,7 +386,6 @@ export function createOrgProjectCatalogService(
       await writeFile(temp, `${JSON.stringify(file, null, 2)}\n`, {
         mode: 0o600,
       });
-      // A purge that ran during the write must not get the file back.
       if (!isCurrent()) {
         await rm(temp, { force: true });
         return;
@@ -472,9 +398,7 @@ export function createOrgProjectCatalogService(
         await rm(temp, { force: true });
         throw error;
       });
-    } catch {
-      // Best effort: the in-memory snapshot remains authoritative.
-    }
+    } catch {}
   }
 
   async function fetchCatalog(
@@ -559,19 +483,11 @@ export function createOrgProjectCatalogService(
     };
   }
 
-  /**
-   * Ask the server to re-read the organization's repositories from GitHub
-   * (CAN-3489). Distinguishes a confirmed missing connection from a failed,
-   * timed-out, or malformed answer. Null means no transient mark; it is not
-   * proof of connectivity, since older servers (404) and unsupported
-   * capabilities also return it.
-   */
   async function refreshRepositories(
     context: WorkspaceContext,
   ): Promise<RepositoriesRefreshResult> {
     if (context.kind !== 'organization') return null;
     try {
-      // The catalog fetch reports a missing capability itself.
       if (!(await deps.capabilities())?.includes(ORG_PROJECTS_CAPABILITY))
         return null;
       const path = '/api/v1/projects/repositories/refresh';
@@ -615,7 +531,6 @@ export function createOrgProjectCatalogService(
     try {
       await commit;
     } catch {
-      // Best effort: capability checks also guard subsequent cache reads.
     } finally {
       if (commitQueues.get(key) === settled) commitQueues.delete(key);
     }
@@ -629,7 +544,6 @@ export function createOrgProjectCatalogService(
     if (!organizationProjectsAvailable())
       return emptySnapshot(context, 'unavailable');
     if (!accountId) {
-      // Custody may have been busy at start or at the last change.
       accountAdoptions = accountAdoptions
         .then(async (): Promise<void> => {
           if (!accountId) await adoptAccount(await readAccountKey());
@@ -663,7 +577,6 @@ export function createOrgProjectCatalogService(
       if (requestGeneration !== requestGenerations.get(key))
         return settledSnapshot(key, context);
       if (result.kind === 'not-modified' && !current?.snapshot) {
-        // Nothing cached to keep: fetch unconditionally.
         return await refreshNow(context, { force: true });
       }
       const snapshot = markRepositoriesRefresh(
@@ -682,7 +595,6 @@ export function createOrgProjectCatalogService(
       const isCurrent = (): boolean =>
         generation === accountGeneration &&
         requestGeneration === requestGenerations.get(key);
-      // Hold the context's queue through persistence so writes cannot overtake.
       const commit = (commitQueues.get(key) ?? Promise.resolve()).then(
         async (): Promise<void> => {
           if (!isCurrent()) return;
@@ -711,9 +623,6 @@ export function createOrgProjectCatalogService(
         return settledSnapshot(key, context);
       const reason = classifyError(error);
       if (reason === 'unavailable') return clearUnavailable(id, context);
-      // Read the entry again: `list()` may have loaded the disk cache while
-      // this fetch was in flight, and a failure must keep it (marked stale)
-      // rather than overwrite it with an empty catalog.
       const latest = entries.get(key)?.snapshot ? entries.get(key) : current;
       const snapshot: DesktopOrgProjectCatalogSnapshot = latest?.snapshot
         ? markRepositoriesRefresh(
@@ -762,7 +671,6 @@ export function createOrgProjectCatalogService(
     const generation = accountGeneration;
     const key = entryKey(context, id);
     if (id) {
-      // An unreadable record is not proof the server lacks the capability.
       const capabilities = await deps.capabilities().catch(() => null);
       const unavailable =
         capabilities !== null &&
@@ -776,7 +684,6 @@ export function createOrgProjectCatalogService(
       const cached = await readCached(id, context);
       if (generation !== accountGeneration)
         return emptySnapshot(context, 'unavailable');
-      // An answer that landed during the read is newer than the file.
       const landed = entries.get(key);
       if (cached && !landed?.snapshot) {
         const snapshot: DesktopOrgProjectCatalogSnapshot = {
@@ -787,19 +694,16 @@ export function createOrgProjectCatalogService(
           stale: false,
           error: null,
         };
-        // Keep a first fetch that is already running; it still owns the entry.
         entries.set(key, {
           snapshot,
           etag: landed?.etag ?? cached.etag,
           inFlight: landed?.inFlight ?? null,
         });
-        // Main's mirror and its private-memory reconcile see the cache too.
         broadcast(snapshot);
       }
       current = entries.get(key);
     }
     if (!current?.snapshot) {
-      // Nothing to show yet: wait for the answer instead of an empty stand-in.
       return untilAborted(refresh(context), signal);
     }
     const age = Date.now() - Date.parse(current.snapshot.fetchedAt);
@@ -815,9 +719,7 @@ export function createOrgProjectCatalogService(
     if (!id) return;
     try {
       await rm(accountDir(id), { recursive: true, force: true });
-    } catch {
-      // Nothing to purge, or the directory is busy; the next sign-in rewrites it.
-    }
+    } catch {}
   }
 
   async function adoptAccount(next: string | null): Promise<void> {
@@ -838,8 +740,8 @@ export function createOrgProjectCatalogService(
         accountId = await readAccountKey();
         unsubscribeAccount = deps.requests.onAccountChanged((): void => {
           accountAdoptions = accountAdoptions
-            .then(
-              async (): Promise<void> => adoptAccount(await readAccountKey()),
+            .then(async (): Promise<void> =>
+              adoptAccount(await readAccountKey()),
             )
             .catch((): void => {});
         });
@@ -890,7 +792,6 @@ export function createOrgProjectCatalogService(
         if (!signal?.aborted) throw error;
       }
       if (signal?.aborted || sent === undefined) {
-        // The PUT may have applied: the catalog still catches up.
         detached(() => refresh(context, { force: true }));
         throw canopyCancelledError();
       }
@@ -914,10 +815,8 @@ export function createOrgProjectCatalogService(
   };
 }
 
-/** `core.orgProject.catalog.*` over one daemon-owned catalog service. */
 export function createCoreOrgProjectCatalogModule(
   deps: OrgProjectCatalogDeps,
-  /** Shared with the daemon's org project links (CAN-10302), which peek it. */
   service: OrgProjectCatalogService = createOrgProjectCatalogService(deps),
 ): RuntimeModule {
   return defineRuntimeModule({

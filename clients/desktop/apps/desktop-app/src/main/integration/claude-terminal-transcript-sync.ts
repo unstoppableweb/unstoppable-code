@@ -25,11 +25,12 @@ import {
   appendUnique,
   applyTerminalImport,
   dropReplayedExistingPrefix,
+  fallbackTurnTimerIndex,
   fallbackTurnTimerMessage,
-  messagesHaveTurnTimer,
   resolveTurnDiffUserMessageId,
   terminalSettingsSync,
   type TerminalRootTurn,
+  type TerminalTurnWindow,
 } from '@canopy/core-runtime/node/chat/state/lib/terminal-transcript-merge';
 import {
   importTerminalTranscriptOnDaemon,
@@ -66,8 +67,6 @@ import {
   resolveCoworkWorkspaceId,
 } from '../lib/cowork-migration-map';
 
-// Main-only acceptance/terminal evidence survives a missing or failed transcript
-// import. Never reconstruct owner or timestamps when replaying an observation.
 const terminalObservationSchema = z.object({
   id: z.string(),
   address: z.union([
@@ -87,7 +86,6 @@ const terminalObservationSchema = z.object({
     resourceIncarnation: z.string().optional(),
   }),
   acceptedAt: z.string(),
-  // Legacy sidecars retain the exclusion set until their pending turn settles.
   previousRootIds: z.array(z.string()).optional(),
   previousRootId: z.string().optional(),
   runtimeGeneration: z.string().optional(),
@@ -105,14 +103,20 @@ const terminalObservationSchema = z.object({
 });
 export type TerminalObservation = z.infer<typeof terminalObservationSchema>;
 
-/** A sibling of the disposable runtime, never part of a tab/renderer DTO. */
 export function terminalWatcherObservationsPath(runtimeDir: string): string {
   return `${runtimeDir}.watcher-observations.json`;
+}
+
+const pendingObservationSaves = new Map<string, Promise<void>>();
+
+async function earlierObservationSaves(destination: string): Promise<void> {
+  await pendingObservationSaves.get(destination)?.catch(() => undefined);
 }
 
 export async function readTerminalWatcherObservations(
   runtimeDir: string,
 ): Promise<TerminalObservation[]> {
+  await earlierObservationSaves(terminalWatcherObservationsPath(runtimeDir));
   let raw: string;
   try {
     raw = await readFile(terminalWatcherObservationsPath(runtimeDir), 'utf8');
@@ -134,6 +138,22 @@ export async function writeTerminalWatcherObservations(
   observations: TerminalObservation[],
 ): Promise<void> {
   const destination = terminalWatcherObservationsPath(runtimeDir);
+  const save = earlierObservationSaves(destination).then(() =>
+    saveObservations(destination, observations),
+  );
+  pendingObservationSaves.set(destination, save);
+  try {
+    await save;
+  } finally {
+    if (pendingObservationSaves.get(destination) === save)
+      pendingObservationSaves.delete(destination);
+  }
+}
+
+async function saveObservations(
+  destination: string,
+  observations: TerminalObservation[],
+): Promise<void> {
   await mkdir(path.dirname(destination), { recursive: true });
   await writeFileAtomically(
     destination,
@@ -160,11 +180,6 @@ export interface TranscriptSyncRequest {
   turnDiff?: TurnDiffData;
   persistChatState?: boolean;
   runtimeDir?: string;
-  /**
-   * Keeps the cursor where main does not own `runtimeDir` (CAN-9909 W-a1':
-   * a Claude worker's folder is core-daemon's). Unset, main reads and writes
-   * `transcript-cursor.json` in the folder itself.
-   */
   cursorStore?: {
     read(): string | undefined;
     write(content: string): Promise<void>;
@@ -174,23 +189,15 @@ export interface TranscriptSyncRequest {
     startedAt?: number;
     completedAt: number;
   };
+  turnWindow?: TerminalTurnWindow;
+  turnReplaced?: () => boolean;
 }
 
 export interface TranscriptSyncResultWithMessages extends TranscriptSyncResult {
-  /** Main-only durable turn context, including previously imported roots. */
   lifecycleMessages?: PersistedChatMessage[];
-  /**
-   * The chat's root turns after the sync, as core-daemon answers them under
-   * the daemon route, where main holds no chat history (CAN-6995).
-   */
   rootTurns?: readonly TerminalRootTurn[];
   transcriptReadComplete?: boolean;
   importedMessages: PersistedChatMessage[];
-  /**
-   * Raw transcript events (parsed JSONL lines) newly imported by this sync,
-   * sanitized of inline base64 attachment payloads. Consumed by the
-   * observability service to mirror terminal turns into audit transcripts.
-   */
   importedEvents: unknown[];
 }
 
@@ -200,16 +207,10 @@ interface CursorFile {
   transcriptIdentity?: TranscriptFileIdentity;
   offset: number;
   importedEventIds: string[];
-  /**
-   * The tools of recent calls whose result text can repeat their input, by
-   * call id: a call and its result often arrive in different syncs
-   * (CAN-9904).
-   */
   toolNames?: Record<string, string>;
   updatedAt: number;
 }
 
-/** Names kept in {@link CursorFile.toolNames}, at most. */
 const MAX_CURSOR_TOOL_NAMES = 64;
 
 interface TranscriptFileIdentity {
@@ -221,7 +222,6 @@ interface TranscriptFileIdentity {
 
 const IGNORED_CLAUDE_TRANSCRIPT_EVENT_TYPES = new Set([
   'ai-title',
-  // Request records repeat conversation messages as API request blobs.
   'api-request',
   'api-request-blob',
   'api-request-shape',
@@ -287,12 +287,6 @@ function claudeChainUuid(event: Record<string, unknown>): string | undefined {
   return isClaudeChainUuid(event.uuid) ? event.uuid : undefined;
 }
 
-/**
- * Build a completed turn-timer block from a turn-end transcript event. The
- * JSONL only records the completion timestamp plus a duration, so derive
- * `startedAt` from the duration — without it the renderer shows a plain
- * "Completed" with no elapsed time.
- */
 function turnTimerBlock(
   completedAt: number,
   durationMs: number | undefined,
@@ -353,13 +347,6 @@ function stripAnsi(text: string): string {
   return text.replace(/\u001b\[[0-9;]*m/g, '');
 }
 
-/**
- * Internal harness notifications (background task completions and the like)
- * arrive as `user` events whose content is a `<task-notification>` /
- * `<task_notification>` block, with `origin.kind: 'task-notification'` on
- * newer Claude versions. They are not user-authored, so the import surfaces
- * them as system messages instead of user bubbles.
- */
 function isClaudeTaskNotificationEvent(
   event: Record<string, unknown>,
   text: string,
@@ -402,11 +389,6 @@ function isDeferredToolsReloadContinuationText(text: string): boolean {
   );
 }
 
-/**
- * `/model` runs inside the TUI surface as a local command whose stdout is
- * `Set model to <model>`. Local-command chatter is normally dropped, but a
- * model change is conversation-relevant state — surface it as a system note.
- */
 function extractClaudeModelChangeText(text: string): string | undefined {
   const match =
     /<local-command-stdout>\s*(Set model to[^<\n]*)/i.exec(text) ??
@@ -418,12 +400,6 @@ function extractClaudeModelChangeText(text: string): string | undefined {
   return stdout.length > 0 ? stdout : undefined;
 }
 
-/**
- * Resolve the configured model id behind a `/model` stdout line so the
- * Canopy model picker can follow terminal-initiated switches. The stdout
- * carries a display label (“Set model to Sonnet 5 and saved as your
- * default for new sessions”) or occasionally a raw id.
- */
 function resolveClaudeModelFromChangeText(text: string): ChatModel | undefined {
   const match = /^Set model to\s+(.+)$/i.exec(text.trim());
   if (!match?.[1]) return undefined;
@@ -435,9 +411,7 @@ function resolveClaudeModelFromChangeText(text: string): ChatModel | undefined {
 }
 
 interface ExtractedEventAttachments {
-  /** Event copy with inline base64 payloads removed. */
   event: Record<string, unknown>;
-  /** Absolute paths of attachment files written to the attachments dir. */
   attachmentPaths: string[];
 }
 
@@ -457,12 +431,6 @@ function isInlineBase64AttachmentItem(item: unknown): item is {
   );
 }
 
-/**
- * Persist inline base64 image/document attachments from a user event into
- * the chat's attachments directory and strip the payloads from the event so
- * neither the chat transcript nor the audit sidecar embeds megabytes of
- * base64. Returns the original event untouched when nothing applies.
- */
 async function extractInlineAttachments(
   event: Record<string, unknown>,
   attachmentsDir: string,
@@ -482,9 +450,6 @@ async function extractInlineAttachments(
     }
     const mediaType = readStringField(item.source, 'media_type') ?? '';
     const extension = ATTACHMENT_MEDIA_TYPE_EXTENSIONS[mediaType] ?? 'bin';
-    // Hash the decoded bytes (not the base64 text) so the filename is
-    // canonical for the binary payload regardless of base64 padding or
-    // line-wrapping differences between transcript writes.
     const payload = Buffer.from(item.source.data, 'base64');
     const digest = createHash('sha256')
       .update(payload)
@@ -496,8 +461,6 @@ async function extractInlineAttachments(
     );
     try {
       await mkdir(attachmentsDir, { recursive: true });
-      // 'wx' keeps replayed syncs idempotent — identical payloads hash to
-      // the same name and the existing file wins.
       await writeFile(filePath, payload, { flag: 'wx' });
       attachmentPaths.push(filePath);
     } catch (error) {
@@ -586,10 +549,6 @@ function projectAssistantContent(content: unknown): PersistedChatBlock[] {
   return blocks;
 }
 
-/**
- * Keeps the tool of each call in a transcript event whose result text can
- * repeat its input, so the result's text is masked as the input is.
- */
 function rememberToolNames(
   event: unknown,
   toolNames: Map<string, string>,
@@ -603,7 +562,6 @@ function rememberToolNames(
     const id = readStringField(item, 'id');
     const name = readStringField(item, 'name');
     if (!id || !name || !isToolResultTextEchoTool(name)) continue;
-    // Newest last: the cursor keeps the last of them.
     toolNames.delete(id);
     toolNames.set(id, name);
   }
@@ -754,8 +712,6 @@ async function readTranscriptSlice(
   offset: number;
   identity: TranscriptFileIdentity;
 }> {
-  // Stat and read through the same handle so a path replacement cannot pair
-  // one file's identity with another file's bytes.
   const file = await open(transcriptPath, 'r');
   try {
     let fileStat = await file.stat();
@@ -782,9 +738,6 @@ async function readTranscriptSlice(
       }
 
       if (position < upperBound && attempt === 0) {
-        // A file can shrink after fstat and before the positioned read. Retry
-        // once from zero on that same handle so the replacement is visible in
-        // this sync, while leaving further racing writes to the next hook.
         const refreshedStat = await file.stat();
         if (
           refreshedStat.size !== upperBound ||
@@ -825,9 +778,7 @@ async function readCursor(cursorPath: string): Promise<CursorFile> {
   let text: string | undefined;
   try {
     text = await readFile(cursorPath, 'utf8');
-  } catch {
-    // Missing cursor starts from the beginning.
-  }
+  } catch {}
   return parseCursor(text);
 }
 
@@ -860,16 +811,10 @@ function parseCursor(text: string | undefined): CursorFile {
           typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
       };
     }
-  } catch {
-    // Missing or malformed cursor starts from the beginning.
-  }
+  } catch {}
   return { version: 1, offset: 0, importedEventIds: [], updatedAt: Date.now() };
 }
 
-/**
- * `toolNames` carries call names from a call's event to its result's, which
- * names no tool; this adds the event's own calls to it.
- */
 function projectEventToMessage(
   event: unknown,
   toolNames: Map<string, string>,
@@ -953,27 +898,15 @@ function projectEventToMessage(
       };
     }
     if (isClaudeTaskNotificationEvent(event, text)) {
-      // Parity with the Canopy-native renderer: harness task notifications
-      // are internal continuation prompts, not conversation content. The
-      // Canopy-native chat never shows them in the transcript (they only
-      // feed agent-usage/background-task state), so keep them out of the
-      // imported chat too. The raw event still reaches the audit-trail
-      // transcript via `importedEvents`.
       return null;
     }
     if (isClaudeUserInterruptionEvent(event, text)) {
-      // Claude Code writes cancellation as a synthetic user transcript entry.
-      // Native Canopy cancellation ends the turn without adding a bubble, so
-      // keep this marker out of imported chat messages.
       return null;
     }
     if (
       options?.suppressDeferredToolsReloadContinuation === true &&
       isDeferredToolsReloadContinuationText(text)
     ) {
-      // Deferred-tools reload continuations are injected system instructions
-      // used only to resume the interrupted provider turn. Keep the raw JSONL
-      // and audit record, but never import it as a visible terminal user row.
       return null;
     }
     if (isClaudeLocalCommandText(text)) {
@@ -998,8 +931,6 @@ function projectEventToMessage(
       };
     }
     if (text) {
-      // The text reduced to pure attachment artifacts (e.g. a standalone
-      // `[Image: source: …]` reference line) — nothing user-authored to show.
       return null;
     }
   }
@@ -1117,14 +1048,6 @@ function projectEventToMessage(
   };
 }
 
-/**
- * Projection of one Claude Code transcript record into a persisted chat
- * message, shared with the bulk project import (CAN-2439) so imported
- * histories render exactly like terminal-mode chats. Returns `null` for
- * records that carry no conversation content. Pass one `toolNames` map for a
- * whole file, its records in order: each record's calls are added to it, and
- * a result is masked by its call's tool.
- */
 export function projectClaudeTranscriptEventToMessage(
   event: unknown,
   toolNames: Map<string, string>,
@@ -1133,12 +1056,6 @@ export function projectClaudeTranscriptEventToMessage(
   return projectEventToMessage(event, toolNames, options);
 }
 
-/**
- * Bulk-import counterpart of the sync path's attachment step (CAN-2439):
- * writes inline base64 image/document payloads into `attachmentsDir` and
- * returns the event with those payloads removed, so imported transcripts
- * never embed megabytes of base64 as text.
- */
 export function extractClaudeTranscriptEventAttachments(
   event: Record<string, unknown>,
   attachmentsDir: string,
@@ -1147,11 +1064,6 @@ export function extractClaudeTranscriptEventAttachments(
   return extractInlineAttachments(event, attachmentsDir, errors);
 }
 
-/**
- * Drops inline base64 payloads without persisting them, for projections
- * that have no attachment directory. Reports whether anything was removed
- * so a text-free image turn still projects as a user message.
- */
 export function stripClaudeTranscriptInlineAttachments(
   event: Record<string, unknown>,
 ): { event: Record<string, unknown>; stripped: boolean } {
@@ -1185,7 +1097,6 @@ export function syncClaudeTerminalTranscript(
 
 async function syncClaudeTerminalTranscriptUnlocked(
   input: TranscriptSyncRequest,
-  /** The daemon asked to read the transcript again from its start. */
   daemonReconcile = false,
 ): Promise<TranscriptSyncResultWithMessages> {
   const runtimeDir =
@@ -1230,8 +1141,6 @@ async function syncClaudeTerminalTranscriptUnlocked(
         )
       : getWorktreeAttachmentsDir(input.projectId, input.worktreeId);
   let replayedFromStart = false;
-  // CAN-6995: under the daemon agent host route core-daemon reads and writes
-  // the chat (`core.chat.terminalTranscript.import`); main parses only.
   const onDaemon = routesTerminalTranscriptToDaemon();
   const tabsFile = onDaemon
     ? undefined
@@ -1286,9 +1195,7 @@ async function syncClaudeTerminalTranscriptUnlocked(
           JSON.parse(trailingLine);
           consumedBytes += Buffer.byteLength(trailingLine, 'utf8');
           linesToImport.push(trailingLine);
-        } catch {
-          // Leave an incomplete trailing write unread for the next sync.
-        }
+        } catch {}
       } else {
         consumedBytes += Buffer.byteLength(trailingLine, 'utf8');
       }
@@ -1298,14 +1205,10 @@ async function syncClaudeTerminalTranscriptUnlocked(
           const parsed: unknown = JSON.parse(line);
           const id = stableId(parsed);
           if (imported.has(id)) {
-            // Its result may still be new.
             rememberToolNames(parsed, toolNames);
             continue;
           }
           imported.add(id);
-          // Terminal-initiated settings changes: `/model` stdout lines and
-          // permission-mode entries reflect TUI-side switches the Canopy
-          // pickers must follow. Later entries win within a sync.
           if (isRecord(parsed)) {
             if (readStringField(parsed, 'type') === 'permission-mode') {
               const permissionMode = readStringField(parsed, 'permissionMode');
@@ -1330,9 +1233,6 @@ async function syncClaudeTerminalTranscriptUnlocked(
               }
             }
           }
-          // Persist inline base64 attachments to disk and work with the
-          // sanitized event from here on so neither the chat transcript nor
-          // the audit sidecar carries the raw payloads.
           let event: unknown = parsed;
           let attachmentPaths: string[] = [];
           if (isRecord(parsed)) {
@@ -1429,43 +1329,45 @@ async function syncClaudeTerminalTranscriptUnlocked(
   let turnDiffs: Record<string, TurnDiffData> | undefined;
   let rootTurns: TerminalRootTurn[] | undefined;
   if (onDaemon) {
-    const daemon = await importTerminalTranscriptOnDaemon({
-      // The daemon serves a legacy standalone scope only as its cowork
-      // workspace's `home` entry, and refuses the standalone alias.
-      scope: canonicalDaemonChatScope({
-        projectId: input.projectId,
-        worktreeId: input.worktreeId,
-      }),
-      chatId: input.chatId,
-      persist: persistChatState,
-      cursorAdvanced:
-        persistChatState &&
-        !daemonReconcile &&
-        Boolean(transcriptPath) &&
-        cursor.offset > 0,
-      replayedFromStart,
-      messages: messages.map((message) =>
-        terminalTranscriptWireMessage(message, attachmentsDir),
-      ),
-      ...(detectedModel !== undefined || detectedPlanMode !== undefined
-        ? {
-            detected: {
-              ...(detectedModel !== undefined ? { model: detectedModel } : {}),
-              ...(detectedPlanMode !== undefined
-                ? { planMode: detectedPlanMode }
-                : {}),
-            },
-          }
-        : {}),
-      ...(input.turnDiff ? { turnDiff: input.turnDiff } : {}),
-      ...(input.fallbackTurnTimer
-        ? { fallbackTurnTimer: input.fallbackTurnTimer }
-        : {}),
-    });
+    const daemon = await importTerminalTranscriptOnDaemon(
+      {
+        scope: canonicalDaemonChatScope({
+          projectId: input.projectId,
+          worktreeId: input.worktreeId,
+        }),
+        chatId: input.chatId,
+        persist: persistChatState,
+        cursorAdvanced:
+          persistChatState &&
+          !daemonReconcile &&
+          Boolean(transcriptPath) &&
+          cursor.offset > 0,
+        replayedFromStart,
+        messages: messages.map((message) =>
+          terminalTranscriptWireMessage(message, attachmentsDir),
+        ),
+        ...(detectedModel !== undefined || detectedPlanMode !== undefined
+          ? {
+              detected: {
+                ...(detectedModel !== undefined
+                  ? { model: detectedModel }
+                  : {}),
+                ...(detectedPlanMode !== undefined
+                  ? { planMode: detectedPlanMode }
+                  : {}),
+              },
+            }
+          : {}),
+        ...(input.turnDiff ? { turnDiff: input.turnDiff } : {}),
+        ...(input.fallbackTurnTimer
+          ? { fallbackTurnTimer: input.fallbackTurnTimer }
+          : {}),
+        ...(input.turnWindow ? { turnWindow: input.turnWindow } : {}),
+      },
+      input.turnReplaced,
+    );
     if (daemon.outcome === 'reconcile')
       return syncClaudeTerminalTranscriptUnlocked(input, true);
-    // The daemon answers ids and outcomes only; the messages are main's own
-    // parse, under the id correlation gave them.
     const parsedById = new Map(
       messages.map((message) => [message.id, message]),
     );
@@ -1514,23 +1416,23 @@ async function syncClaudeTerminalTranscriptUnlocked(
       );
       importedEventCount = importedMessages.length;
     }
-    if (
+    const timerIndex =
       input.fallbackTurnTimer &&
-      !messagesHaveTurnTimer(importedMessages) &&
-      !targetTab?.messages.some(
-        (message) => message.id === input.fallbackTurnTimer?.id,
-      )
-    ) {
+      fallbackTurnTimerIndex(
+        targetTab?.messages ?? [],
+        importedMessages,
+        input.fallbackTurnTimer.id,
+        input.turnWindow,
+      );
+    if (input.fallbackTurnTimer && timerIndex !== undefined) {
       importedMessages = [
-        ...importedMessages,
+        ...importedMessages.slice(0, timerIndex),
         fallbackTurnTimerMessage(input.fallbackTurnTimer),
+        ...importedMessages.slice(timerIndex),
       ];
       importedEventCount += 1;
     }
 
-    // Settings the TUI changed out from under the Canopy tab. Only report a
-    // delta against the persisted tab so replayed session-start entries (which
-    // always restate the launch configuration) stay no-ops.
     settingsSync = terminalSettingsSync(targetTab, {
       ...(detectedModel !== undefined ? { model: detectedModel } : {}),
       ...(detectedPlanMode !== undefined ? { planMode: detectedPlanMode } : {}),
@@ -1541,6 +1443,7 @@ async function syncClaudeTerminalTranscriptUnlocked(
             targetTab.messages,
             importedMessages,
             targetTab.turnDiffs,
+            input.turnWindow,
           )
         : undefined;
     turnDiffs =

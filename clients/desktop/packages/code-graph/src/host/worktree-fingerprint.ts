@@ -1,9 +1,3 @@
-/**
- * The code-graph worktree fingerprint: pure Git and SHA-256 digest
- * computation, run by the fingerprint host. The Git executable is a host
- * fact the caller supplies.
- */
-
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -17,21 +11,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-// Module-private: only the digest below consumes it. Keep it unexported so the
-// worker-safe surface stays the minimum the main-only half actually needs.
 const WORKTREE_FINGERPRINT_VERSION = 'code-graph-worktree-state-v2';
-
-// Deliberately structural rather than `instanceof Error`: Jest's module
-// registry can hand back an Error constructed in another realm, where
-// `instanceof` is false even for a genuine fs rejection.
-export function isFileNotFoundError(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    error.code === 'ENOENT'
-  );
-}
 
 async function gitOutput(
   gitExecutable: string,
@@ -85,9 +65,6 @@ async function hashWorktreePath(
       return;
     }
     hash.update(`\0stat:${stat.size}:${stat.mtimeNs}`);
-    // The graph never reads oversized file contents. Avoid turning a refresh
-    // fingerprint into an unbounded binary-file read while still tracking the
-    // same size/mtime inputs the scanner uses for these skipped files.
     if (stat.size > BigInt(CODE_GRAPH_MAX_FILE_BYTES)) {
       hash.update('\0oversized');
       return;
@@ -134,11 +111,6 @@ export async function fingerprintCodeGraphWorktree(
     ]);
     hash.update(status);
 
-    // Porcelain status describes which paths are dirty, but not the current
-    // bytes of an already-dirty tracked or untracked file. Hash those bytes
-    // so repeated edits that do not change the XY status still invalidate the
-    // graph. Keep the path-list output in the digest too so deletions and Git
-    // failures remain observable even when there are no bytes to read.
     const trackedPaths = await gitOutput(gitExecutable, repository.rootPath, [
       'diff',
       '--name-only',

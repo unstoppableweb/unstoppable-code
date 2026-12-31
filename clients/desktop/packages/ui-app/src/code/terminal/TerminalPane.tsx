@@ -22,7 +22,7 @@ import {
 } from '@canopy/app-state/terminal';
 import type { TerminalOutputEvent } from '@canopy/protocol/terminal';
 import { copyTextToClipboard } from '@canopy/ui-shared';
-import { Button } from '@canopy/ui-shared/components';
+import { Button, ErrorBanner } from '@canopy/ui-shared/components';
 import { useTerminalFind } from '../../find/useTerminalFind';
 import {
   dataTransferHasFiles,
@@ -46,75 +46,31 @@ import {
 } from './terminal-focus-intent';
 import { TerminalSelectionMenu } from './TerminalSelectionMenu';
 import { installTerminalLinks } from './terminal-links';
-import { notifyTerminalInput } from './terminal-input';
+import {
+  exceedsTerminalInputLimit,
+  notifyTerminalInput,
+  useTerminalInputFailures,
+} from './terminal-input';
 
 export interface TerminalPaneProps {
   terminalId: string;
   live: boolean;
   restoreOnMount: boolean;
-  /**
-   * Whether to report the fitted xterm dimensions back to the PTY. Defaults to
-   * {@link live}. A read-only viewer of a *live* PTY (e.g. a Claude Worker card)
-   * must set this true even though `live` is false, otherwise the PTY keeps its
-   * spawn size and the agent renders for the wrong width, garbling the output.
-   * Leave false for historical/exited terminals where resizing a dead PTY is
-   * pointless.
-   */
   reportResize?: boolean;
-  /** Why the pane takes no input, shown over it; `null` for none. */
   readOnlyMessage: ReactNode;
-  /** Restarts a read-only shell while retaining its persisted scrollback. */
   onRestart?: () => void;
-  /**
-   * Hears why the automatic restore on mount failed. The pane itself stays a
-   * read-only historical terminal; a host may show the reason.
-   */
   onRestoreFailed?: (error: unknown) => void;
   restarting?: boolean;
-  /**
-   * Changes when the host's terminal history recovers (CAN-8024). A pane
-   * holding a replay its producer declared partial, or no replay, attaches
-   * again, with a few backed-off retries; a reply declaring the history
-   * available repaints it in place, live output following.
-   */
   historyRevision?: number;
-  /** Enables the terminal selection affordance that inserts text into chat. */
   addToChatSelectionHelper?: boolean;
-  /** Enables the terminal selection affordance that copies text to clipboard. */
   copySelectionHelper?: boolean;
-  /** Enables file drag/drop by pasting dropped file paths into the PTY. */
   pasteDroppedFiles?: boolean;
-  /** Receives selected terminal text for the host's current chat composer. */
   onSendToChat?: (text: string) => void;
-  /**
-   * Resolves dropped browser Files to paths the backend can open; the host
-   * may upload them first.
-   */
   getPathsForFiles?: (files: ReadonlyArray<File>) => Promise<string[]>;
-  /**
-   * Cancels the native right-click menu. The desktop host sets this: its
-   * text-field menu would act on xterm's hidden helper textarea, not the
-   * terminal. Web hosts leave it unset to keep the browser's own menu.
-   */
   suppressNativeContextMenu?: boolean;
-  /** Host browser action for links printed by the terminal. */
   onOpenLink?: (url: string) => void;
-  /**
-   * Opts the pane into the Cmd/Ctrl+F find bar's terminal mode; the title
-   * names it in the bar's scope menu. Unset, the pane is not searchable and
-   * the find chord opens nothing from it.
-   */
   findTitle?: string;
-  /**
-   * True when this pane is the one the user selected within its group, i.e.
-   * it is ELIGIBLE to hold the caret. It is not, on its own, permission to
-   * take the caret: claiming requires a recorded user gesture
-   * (`terminal-focus-intent`) plus a focused app window (CAN-2309).
-   * Going false releases the caret and restores it to whatever held it
-   * before this pane took it.
-   */
   focused: boolean;
-  /** Called when the pane is clicked (for focusing). */
   onFocus: () => void;
 }
 
@@ -148,12 +104,10 @@ function isReplayGeneratedTerminalResponse(data: string): boolean {
   );
 }
 
-// Debounced resize IPC — coalesces events during an active drag.
 const RESIZE_DEBOUNCE_MS = 50;
 const RESTORE_FALLBACK_COLS = 80;
 const RESTORE_FALLBACK_ROWS = 24;
 const POST_MOUNT_REFIT_DELAYS_MS = [100, 300];
-// The terminal store's recovery backoff: 2s doubling to 30s, about a minute.
 const HISTORY_RETRY_BASE_MS = 2_000;
 const HISTORY_RETRY_MAX_MS = 30_000;
 const HISTORY_RETRY_LIMIT = 5;
@@ -181,31 +135,24 @@ function TerminalPaneImpl({
 }: TerminalPaneProps): JSX.Element {
   const paneRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
-  // Stash the instance handle so cleanup knows which container to detach.
   const entryRef = useRef<TerminalInstanceEntry | null>(null);
   const liveRef = useRef(live);
   const onRestoreFailedRef = useRef(onRestoreFailed);
   onRestoreFailedRef.current = onRestoreFailed;
-  // Changes whenever this pane stops showing a terminal (it shows another,
-  // or unmounts), so work that finishes later can tell it is stale.
   const paneGenerationRef = useRef(0);
-  // Resize reporting is decoupled from input: a read-only viewer of a live PTY
-  // still needs to drive the PTY size. Defaults to `live` when unspecified.
   const reportResizeRef = useRef(reportResize ?? live);
   const requestFitRef = useRef<(forceReport?: boolean) => void>(() => {});
-  // Set by the current transport owner: attaches again for recovered history.
   const reattachForHistoryRef = useRef<() => void>(() => {});
   const fileDragDepthRef = useRef(0);
   const [isFileDropActive, setIsFileDropActive] = useState(false);
+  const inputFailure = useTerminalInputFailures(
+    (failures) => failures[terminalId],
+  );
   const [selectionPill, setSelectionPill] = useState<{
     top: number;
     left: number;
   } | null>(null);
 
-  // Stacked Alt-click block selections, in click order. Each entry is a range
-  // of absolute buffer rows. We render our own subtle overlays for these
-  // (xterm's native selection only supports a single contiguous range), and
-  // the "Add to chat" pill aggregates their text.
   interface BlockRange {
     startRow: number;
     endRow: number;
@@ -215,9 +162,6 @@ function TerminalPaneImpl({
   const [blockOverlays, setBlockOverlays] = useState<
     { top: number; height: number }[]
   >([]);
-  // Recompute closure registered by the pill effect so the alt-click effect
-  // and the blockSelections-change effect can request a refresh without
-  // re-subscribing xterm disposables.
   const recomputeRef = useRef<() => void>(() => {});
 
   useEffect(() => {
@@ -239,8 +183,6 @@ function TerminalPaneImpl({
     blockSelectionsRef.current = blockSelections;
   }, [blockSelections]);
 
-  // Wipe stacked blocks when the pane swaps to a different terminal — block
-  // ranges are buffer-row indices that don't carry meaning across instances.
   useEffect(() => {
     setBlockSelections([]);
   }, [terminalId]);
@@ -255,9 +197,6 @@ function TerminalPaneImpl({
     const blocks = blockSelectionsRef.current;
     if (blocks.length > 0) {
       const buffer = entry.term.buffer.active;
-      // Send blocks in their natural top-to-bottom order in the terminal,
-      // not the order the user clicked them, so the resulting context reads
-      // like a contiguous slice of the console.
       const orderedBlocks = [...blocks].sort((a, b) => a.startRow - b.startRow);
       return orderedBlocks
         .map((block) => {
@@ -287,7 +226,6 @@ function TerminalPaneImpl({
     return copyTextToClipboard(text);
   }, [copySelectionHelper, getSelectedText]);
 
-  // Mount: attach cached xterm container + wire attach/output pipeline.
   useEffect(() => {
     const host = hostRef.current;
     if (!host) {
@@ -298,22 +236,13 @@ function TerminalPaneImpl({
     const entry = getOrCreateInstance(terminalId);
     entryRef.current = entry;
 
-    // Re-parent the detached container into this pane. Do NOT call
-    // `term.open()` a second time if we've already opened before — xterm
-    // caches its viewport the first time and re-openening detaches DOM
-    // listeners.
     hostElement.appendChild(entry.container);
-    // xterm requires `open()` to bind to its container. Check if it has
-    // already been opened (re-mount) — xterm sets `.element` once opened.
     const opened =
       entry.container.firstChild !== null && entry.term.element !== undefined;
     if (!opened) {
       entry.term.open(entry.container);
     }
 
-    // The cached terminal has one transport owner even while old and new
-    // panes overlap during navigation. Retiring the old registration also
-    // prevents it from reacquiring output on a later host rebind.
     entry.outputDisposable?.dispose();
     const unregisterOutput = registerTerminalClientLifecycle(
       ({ client, isCurrent }) => {
@@ -334,8 +263,6 @@ function TerminalPaneImpl({
           ) {
             entry.term.resize(dimensions.cols, dimensions.rows);
           }
-          // The fitted xterm size, readable from the DOM without a global
-          // terminal handle (browser tests compare it with the PTY's size).
           paneRef.current?.setAttribute(
             'data-terminal-cols',
             String(dimensions.cols),
@@ -362,13 +289,9 @@ function TerminalPaneImpl({
               cols: dimensions.cols,
               rows: dimensions.rows,
             })
-            .catch(() => {
-              // The backend can disappear during route transitions or app
-              // shutdown; the next successful mount/resize will resync size.
-            });
+            .catch(() => {});
         }
 
-        // Every acquisition fills any gap before accepting live output.
         let readyForLiveOutput = false;
         const queuedOutput: TerminalOutputEvent[] = [];
 
@@ -394,7 +317,6 @@ function TerminalPaneImpl({
           if (event.seq <= entry.lastReplayedSeq) {
             return;
           }
-          // A live chunk can straddle the final byte returned by attach.
           const overlap = Math.max(
             0,
             event.data.length - (event.seq - entry.lastReplayedSeq),
@@ -404,13 +326,10 @@ function TerminalPaneImpl({
           );
           entry.lastReplayedSeq = event.seq;
         };
-        // Scoped to this terminal, so unsubscribing on cleanup releases its
-        // stream on a host that streams each terminal (CAN-8069).
         const unsubOutput = client.subscribe('terminal.output', handleOutput, {
           terminalId,
         });
 
-        // Attach + replay only bytes this cached instance has not consumed.
         async function maybeRestoreTerminal(): Promise<void> {
           if (!restoreOnMount) {
             return;
@@ -431,15 +350,10 @@ function TerminalPaneImpl({
             }
             useTerminalStore.getState().markTerminalLive(session);
           } catch (error: unknown) {
-            // Leave the historical terminal read-only if lazy restore fails,
-            // and tell the host why so it can show an actionable reason.
             if (isActive()) onRestoreFailedRef.current?.(error);
           }
         }
 
-        // Writes the whole replay over what the instance shows. Earlier
-        // queued writes land first, so the reset clears them too. The
-        // instance is cached, so this finishes even if the pane unmounts.
         async function repaintHistory(
           current: TerminalInstanceEntry,
           replay: Uint8Array,
@@ -462,8 +376,6 @@ function TerminalPaneImpl({
             current.pendingReplayWrites -= 1;
             if (current.repaint === repaint) current.repaint = null;
           }
-          // Block ranges are rows of the buffer the reset cleared, even when
-          // its owner retired while it ran.
           if (!current.disposed) setBlockSelections([]);
         }
 
@@ -473,13 +385,8 @@ function TerminalPaneImpl({
         ): Promise<void> {
           try {
             if (restore) await maybeRestoreTerminal();
-            // A repaint still in flight would reset over what this attach
-            // writes, so it lands first.
             await current.repaint;
             if (!isActive()) return;
-            // Resumes after what this cached instance holds; a host that
-            // ignores it replays its whole window, trimmed below. A partial
-            // history asks for the whole window, which a repaint rewrites.
             const response = await client.command('terminal.attach', {
               terminalId,
               ...(current.lastReplayedSeq > 0 &&
@@ -492,43 +399,29 @@ function TerminalPaneImpl({
             }
             const history = response.history?.status;
             const delta = response.seq - current.lastReplayedSeq;
-            // The producer said the bytes shown lacked the terminal's history
-            // and this reply holds it (CAN-8024). The reset would clear live
-            // bytes past the reply, so a pane already ahead of it waits for
-            // a later reply.
             const repaint =
               history === 'available' &&
               current.heldHistory === 'partial' &&
               current.lastReplayedSeq <= response.seq;
-            // Marked before any write, so an overlapping owner neither
-            // repaints twice nor replays bytes already queued.
             if (history === 'available') {
               if (repaint || current.heldHistory !== 'partial')
                 current.heldHistory = 'complete';
             } else if (history === 'unavailable') {
               if (current.heldHistory === 'unknown')
                 current.heldHistory = 'partial';
-            }
-            // No field: the terminal is live or main holds it, so no later
-            // reply can repaint it; resume by delta again.
-            else if (current.heldHistory === 'partial')
+            } else if (current.heldHistory === 'partial')
               current.heldHistory = 'unknown';
             if (repaint) {
-              // A live terminal's output waits for the repaint, then follows it.
               readyForLiveOutput = false;
               current.lastReplayedSeq = response.seq;
               await repaintHistory(current, response.replay);
               if (!isActive()) return;
             } else if (delta > 0) {
-              // A pane holding nothing writes it all: history main put above
-              // a live window (CAN-8024) is past the bytes `seq` counts.
               const replayStart =
                 current.lastReplayedSeq < 0
                   ? 0
                   : Math.max(0, response.replay.length - delta);
               current.pendingReplayWrites += 1;
-              // Account for bytes as soon as they are queued in xterm. A newer
-              // owner must not replay them while this write callback is pending.
               current.lastReplayedSeq = response.seq;
               try {
                 await new Promise<void>((resolve) => {
@@ -553,18 +446,11 @@ function TerminalPaneImpl({
             flushQueuedOutput();
           } catch {
             if (!isActive()) return;
-            // Backend may be missing during early development — leave attached
-            // false so a retry on next mount is possible, but still allow live
-            // frames through for this mount.
             readyForLiveOutput = true;
             flushQueuedOutput();
           }
         }
-        // Attaches run one at a time: a later one must not race a restore.
         let attaching = attachOnce(entry, true);
-        // A recovered host can still answer `unavailable` for a moment, so a
-        // pane left without history retries on the store's recovery
-        // schedule, a bounded number of times per recovery.
         let historyRetries = 0;
         let historyRetryTimer: ReturnType<typeof setTimeout> | null = null;
         const needsHistory = (): boolean =>
@@ -580,7 +466,6 @@ function TerminalPaneImpl({
               HISTORY_RETRY_BASE_MS * 2 ** historyRetries,
             );
             historyRetries += 1;
-            // A recovery that landed mid-attach may already have one queued.
             if (historyRetryTimer !== null) clearTimeout(historyRetryTimer);
             historyRetryTimer = setTimeout((): void => {
               historyRetryTimer = null;
@@ -595,9 +480,6 @@ function TerminalPaneImpl({
           reattachForHistory();
         };
 
-        // ResizeObserver → fit + IPC resize, debounced. Guard proposed sizes so
-        // route transitions / hidden panels cannot shrink the PTY to a transient
-        // handful of columns and hard-wrap Claude Code output.
         let resizeTimer: ReturnType<typeof setTimeout> | null = null;
         const postMountTimers: ReturnType<typeof setTimeout>[] = [];
         const postMountFrames: number[] = [];
@@ -686,15 +568,12 @@ function TerminalPaneImpl({
 
     return (): void => {
       ownedOutput.dispose();
-      // Detach container but do NOT dispose the xterm — the cache survives
-      // unmount so scrollback/attach state is preserved.
       if (entry.container.parentElement === hostElement) {
         hostElement.removeChild(entry.container);
       }
     };
   }, [restoreOnMount, terminalId]);
 
-  // The mount's own attach covers the revision it mounted with.
   const seenHistoryRevisionRef = useRef(historyRevision);
   useEffect(() => {
     if (seenHistoryRevisionRef.current === historyRevision) return;
@@ -702,8 +581,6 @@ function TerminalPaneImpl({
     reattachForHistoryRef.current();
   }, [historyRevision]);
 
-  // Must stay below the mount effect: effects run in declaration order, and
-  // the find controller registers only once that effect has set `entryRef`.
   const terminalFind = useTerminalFind({
     enabled: findTitle !== undefined,
     scopeKey: terminalId,
@@ -735,16 +612,12 @@ function TerminalPaneImpl({
       entry.inputDisposable = null;
       try {
         entry.term.blur();
-      } catch {
-        // ignore — xterm can be mid-mount during lifecycle transitions
-      }
+      } catch {}
       return;
     }
 
     const unregisterInput = registerTerminalClientLifecycle(
       ({ client, isCurrent }) => {
-        // The cache survives panes, but its input handler belongs to the current
-        // pane and host binding. A newer pane takes ownership immediately.
         entry.inputDisposable?.dispose();
         let active = true;
         const notifyUserInput = (): void => {
@@ -757,23 +630,26 @@ function TerminalPaneImpl({
         const notifyTextInput = (event: Event): void => {
           if (event.target === textarea) notifyUserInput();
         };
-        // Xterm already captures input on its textarea. Observe the ancestor
-        // first so paste/IME intent owns the line before xterm sends its data.
         inputContainer.addEventListener('input', notifyTextInput, true);
         inputContainer.addEventListener('paste', notifyTextInput, true);
         const subscription = entry.term.onData((data: string): void => {
           if (!active || !isCurrent()) return;
-          // Historical replay can contain terminal capability/color queries.
-          // Suppress only xterm's control-sequence answers during the replay
-          // write. Real user input remains writable while attach is pending or
-          // after attach fails.
+          if (exceedsTerminalInputLimit(data)) {
+            useTerminalInputFailures.setState({ [terminalId]: 'too-large' });
+            return;
+          }
           if (
             entry.pendingReplayWrites > 0 &&
             isReplayGeneratedTerminalResponse(data)
           ) {
             return;
           }
-          void client.command('terminal.write', { terminalId, data });
+          void client
+            .command('terminal.write', { terminalId, data })
+            .catch(() => {
+              if (!entry.disposed)
+                useTerminalInputFailures.setState({ [terminalId]: 'partial' });
+            });
         });
         const ownedInput = {
           dispose: (): void => {
@@ -796,11 +672,6 @@ function TerminalPaneImpl({
     return unregisterInput;
   }, [live, terminalId]);
 
-  // Track text selection in the xterm instance and position a small action
-  // menu near the end of the selection. xterm's `getSelectionPosition()`
-  // returns absolute buffer-row coordinates, so we offset by the active
-  // viewport to get viewport-relative cell coordinates and convert to pixels
-  // via the rendered cell dimensions inferred from the host bounding rect.
   useEffect(() => {
     if (!selectionMenuEnabled) {
       setSelectionPill(null);
@@ -817,7 +688,6 @@ function TerminalPaneImpl({
     }
 
     const updatePill = (): void => {
-      // Each find step selects its match; that is not a selection to act on.
       if (findActiveRef.current) {
         setSelectionPill(null);
         setBlockOverlays([]);
@@ -846,8 +716,6 @@ function TerminalPaneImpl({
       let endX: number;
 
       if (blocks.length > 0) {
-        // Block mode: render a soft overlay per stacked range, and anchor the
-        // pill to the most recently added block.
         const overlays: { top: number; height: number }[] = [];
         for (const block of blocks) {
           const blockStart = block.startRow - viewportY;
@@ -867,8 +735,6 @@ function TerminalPaneImpl({
         const last = blocks[blocks.length - 1];
         startRowOffset = last.startRow - viewportY;
         endRowOffset = last.endRow - viewportY;
-        // No per-character end column for whole-line blocks — anchor near the
-        // right edge of the host so the pill trails the latest block.
         endX = hostRect.width - 4;
       } else {
         setBlockOverlays([]);
@@ -884,26 +750,15 @@ function TerminalPaneImpl({
         }
         startRowOffset = range.start.y - viewportY;
         endRowOffset = range.end.y - viewportY;
-        // End column is inclusive in xterm — bump by 1 so the pill anchors to
-        // the right edge of the last selected cell.
         endX = (range.end.x + 1) * cellWidth;
       }
 
-      // Top edge of the first row and bottom edge of the last row, in
-      // viewport-relative pixels. Negative / out-of-range values are possible
-      // if part of the selection is scrolled out of view.
       const startTopY = startRowOffset * cellHeight;
       const endBottomY = (endRowOffset + 1) * cellHeight;
       const pillHeight = 28;
       const pillEstimatedWidth = addToChatAvailable ? 200 : 76;
       const margin = 6;
 
-      // Prefer placing the pill ABOVE the start of the selection so it doesn't
-      // visually cover the selected text or the lines immediately below it. If
-      // there's no room above (selection starts near the top of the viewport),
-      // fall back to placing it below the end of the selection. If neither
-      // fits inside the host, pin it to the top of the viewport so it stays
-      // in the field of view.
       const aboveTop = startTopY - pillHeight - margin;
       const belowTop = endBottomY + margin;
       let top: number;
@@ -914,16 +769,11 @@ function TerminalPaneImpl({
       } else {
         top = margin;
       }
-      // Final clamp guards against partial-visibility edge cases (e.g. a
-      // selection that starts above and ends below the visible viewport).
       top = Math.max(
         margin,
         Math.min(top, hostRect.height - pillHeight - margin),
       );
 
-      // Horizontally, anchor near the right end of the last selected line so
-      // the pill follows where the user just released the mouse, but clamp
-      // inside the host with a margin so it always stays in view.
       let left = endX - pillEstimatedWidth;
       if (left < margin) {
         left = Math.min(
@@ -943,8 +793,6 @@ function TerminalPaneImpl({
     const selectionDisposable = entry.term.onSelectionChange(() => {
       updatePill();
     });
-    // Recompute on scroll so the pill tracks the selection as it moves through
-    // the viewport. Dispose alongside the selection subscription.
     const scrollDisposable = entry.term.onScroll(() => {
       updatePill();
     });
@@ -963,17 +811,10 @@ function TerminalPaneImpl({
     };
   }, [addToChatAvailable, findActiveRef, selectionMenuEnabled, terminalId]);
 
-  // Recompute pill + overlays whenever the stacked-block list changes.
   useEffect(() => {
     recomputeRef.current();
   }, [blockSelections]);
 
-  // Alt-click smart "block select": click anywhere in the terminal while
-  // holding Alt/Option to add the surrounding paragraph (run of non-blank
-  // lines) to the stacked block selection. Alt-click again on an existing
-  // block to remove it. A plain (non-Alt) left mousedown clears all stacked
-  // blocks so a fresh drag-select starts from scratch. Listens in the capture
-  // phase on the host so we run before xterm's own mousedown handler.
   useEffect(() => {
     const entry = entryRef.current ?? peekInstance(terminalId);
     if (!selectionMenuEnabled) {
@@ -995,9 +836,6 @@ function TerminalPaneImpl({
         return;
       }
       if (!event.altKey) {
-        // Plain left-click → drop stacked blocks so xterm's normal selection
-        // takes over without competing highlights. Don't preventDefault: we
-        // want xterm to handle drag-select, focus, etc. as usual.
         if (blockSelectionsRef.current.length > 0) {
           setBlockSelections([]);
         }
@@ -1026,13 +864,9 @@ function TerminalPaneImpl({
         return;
       }
 
-      // Suppress xterm's own drag-select for this click — we manage the
-      // selection ourselves via custom overlays.
       event.preventDefault();
       event.stopPropagation();
 
-      // Toggle: if the click lands inside an existing stacked block, remove
-      // it. Otherwise expand to the surrounding paragraph and append it.
       const existingIndex = blockSelectionsRef.current.findIndex(
         (b) => clickedRow >= b.startRow && clickedRow <= b.endRow,
       );
@@ -1044,14 +878,6 @@ function TerminalPaneImpl({
         return;
       }
 
-      // A "boundary" line ends a paragraph block. Two cases:
-      //   1. Truly blank line (only whitespace).
-      //   2. Idle shell prompt — line whose last non-whitespace character is
-      //      a prompt sigil (`%`, `$`, `#`, `>`) with nothing after it. This
-      //      catches both lonely `% ` lines and full prompts like
-      //      `user@host repo (branch) %` where no command was typed.
-      // Without #2, terminal scrollback (which normally has no blank lines)
-      // would be one giant paragraph and Alt-click would grab everything.
       const PROMPT_SIGIL = /[%$#>]$/;
       const isBoundary = (rowIndex: number): boolean => {
         const line = buffer.getLine(rowIndex);
@@ -1061,15 +887,10 @@ function TerminalPaneImpl({
         return PROMPT_SIGIL.test(trimmed);
       };
 
-      // Clicking on a boundary line (blank or idle prompt) has no paragraph
-      // to expand to.
       if (isBoundary(clickedRow)) {
         return;
       }
 
-      // Hard cap as a safety net — even if the heuristic above misclassifies
-      // and there's a long run of non-boundary lines, the selection won't
-      // explode to the entire scrollback.
       const MAX_BLOCK_LINES = 200;
 
       let startRow = clickedRow;
@@ -1089,13 +910,9 @@ function TerminalPaneImpl({
         endRow += 1;
       }
 
-      // Drop xterm's own selection so the stacked overlays are the single
-      // source of truth for "what will be added to chat".
       try {
         entry.term.clearSelection();
-      } catch {
-        // ignore — clearSelection is a no-op when there's nothing selected
-      }
+      } catch {}
 
       setBlockSelections((prev) => [...prev, { startRow, endRow }]);
       onFocus();
@@ -1107,22 +924,9 @@ function TerminalPaneImpl({
     };
   }, [selectionMenuEnabled, terminalId, onFocus]);
 
-  // CAN-2309 — caret ownership.
-  //
-  // `caretOwnerRef` is non-null exactly while this pane believes it holds the
-  // caret, and remembers the element that held it beforehand so the caret can
-  // be handed back on release. Ownership is tracked explicitly rather than
-  // derived from `document.activeElement` because xterm owns a textarea
-  // inside its own container and a detached/cached pane can transition while
-  // the app is in the background.
   const caretOwnerRef = useRef<{
     previous: HTMLElement | null;
     ownerDocument: Document;
-    // Captured at claim time rather than re-resolved from the instance
-    // registry at release time. Closing a terminal tab disposes the entry
-    // first, and a missing entry made the "caret already moved on" check below
-    // read `false` for this pane's OWN (now detached) textarea — so the
-    // predecessor was never restored and the caret was left nowhere.
     container: HTMLElement | null;
   } | null>(null);
   const caretWindowBlurCleanupRef = useRef<(() => void) | null>(null);
@@ -1141,10 +945,6 @@ function TerminalPaneImpl({
       HTMLElementCtor !== undefined && active instanceof HTMLElementCtor
         ? active
         : null;
-    // Something else already took the caret — most often a sibling pane the
-    // user just clicked, whose xterm focuses on mousedown BEFORE this pane
-    // re-renders as deselected. Yanking it back to our predecessor would
-    // undo the click the user just made.
     const caretAlreadyMovedOn =
       activeElement !== null &&
       activeElement !== owner.ownerDocument.body &&
@@ -1152,16 +952,12 @@ function TerminalPaneImpl({
     if (caretAlreadyMovedOn) return;
     try {
       entry?.term.blur();
-    } catch {
-      // ignore — xterm can be mid-mount during lifecycle transitions
-    }
+    } catch {}
     const previous = owner.previous;
     if (previous !== null && previous.isConnected) {
       try {
         previous.focus();
-      } catch {
-        // ignore — the predecessor may have become unfocusable
-      }
+      } catch {}
     }
   }, [terminalId]);
 
@@ -1176,9 +972,6 @@ function TerminalPaneImpl({
       if (active !== null && (entry?.container.contains(active) ?? false)) {
         return;
       }
-      // Focus already moved elsewhere while this pane stayed selected. The
-      // next click begins a new ownership interval and must remember that
-      // latest predecessor, not the element from the prior visit.
       caretOwnerRef.current = null;
       caretWindowBlurCleanupRef.current?.();
       caretWindowBlurCleanupRef.current = null;
@@ -1212,23 +1005,14 @@ function TerminalPaneImpl({
     }
   }, [releaseCaret, terminalId]);
 
-  // Re-evaluate the claim when a reveal/spawn request lands after mount.
   const focusRequestRevision = useSyncExternalStore(
     subscribeTerminalFocusRequests,
     getTerminalFocusRequestRevision,
     getTerminalFocusRequestRevision,
   );
 
-  // Claim the caret ONLY for a recorded user gesture. Becoming the active or
-  // visible panel is deliberately not enough — that is the leak this
-  // replaced. Gestures are invalidated on window blur by the intent module,
-  // so a backgrounded app can never produce a claim.
   useEffect(() => {
     if (!focused || !live) return;
-    // Resolve the xterm instance BEFORE consuming: consuming first would
-    // discard the gesture for good on the (currently unreachable) path where
-    // the cached entry is missing, instead of leaving it pending for the
-    // next evaluation.
     const entry = entryRef.current ?? peekInstance(terminalId);
     if (!entry) return;
     if (
@@ -1239,9 +1023,7 @@ function TerminalPaneImpl({
     rememberCaretPredecessor();
     try {
       entry.term.focus();
-    } catch {
-      // ignore — can happen briefly during mount
-    }
+    } catch {}
   }, [
     focused,
     live,
@@ -1250,18 +1032,6 @@ function TerminalPaneImpl({
     rememberCaretPredecessor,
   ]);
 
-  // Release when this pane stops being the pane the user SELECTED (workspace
-  // or task switch, panel group collapse, sibling pane selected) and on
-  // unmount.
-  //
-  // `live` is deliberately NOT a trigger here. A PTY exiting is not the user
-  // choosing a different surface: the pane stays mounted, still selected, and
-  // still the thing the user is looking at. Releasing on that edge moved the
-  // caret into the predecessor — typically the chat composer, which sends on
-  // Enter — just because a shell exited, which is the same "input landed
-  // somewhere I did not choose" failure this change exists to remove. A dead
-  // pane holding the caret is inert (it accepts no input), and the caret
-  // still leaves normally on deselect, window blur, or unmount.
   useEffect(() => {
     if (focused) {
       return (): void => {
@@ -1272,20 +1042,11 @@ function TerminalPaneImpl({
     return undefined;
   }, [focused, releaseCaret]);
 
-  // A pane that is not eligible to claim must not leave a pending gesture
-  // behind for a later evaluation to redeem. Separate from the release above
-  // so that `live` changes drop the claim without moving the caret.
   useEffect(() => {
     if (focused && live) return;
     clearTerminalFocusRequest(terminalId);
   }, [focused, live, terminalId]);
 
-  // Unmount belt-and-braces. The effect above only returns a cleanup on its
-  // `focused && live` branch, so a pane that took a mousedown while NOT
-  // focused (a split-pane sibling — `TerminalPanelSurface` passes a no-op
-  // `onFocus`) would otherwise unmount still holding ownership, leaking the
-  // window `blur` listener with a stale `caretOwnerRef`. `releaseCaret` is
-  // idempotent, so running it twice on the focused path is a no-op.
   useEffect(
     () => (): void => {
       clearTerminalFocusRequest(terminalId);
@@ -1294,15 +1055,6 @@ function TerminalPaneImpl({
     [releaseCaret, terminalId],
   );
 
-  // Capture phase so the predecessor is recorded before xterm's own mousedown
-  // handler moves the caret into its textarea.
-  //
-  // Read-only panes (`!live`) participate too. xterm keeps focusing its helper
-  // textarea on mousedown even with `disableStdin`, so an exited terminal that
-  // stayed outside this lifecycle would hold the caret across deselect, window
-  // blur, and unmount with nothing to hand it back to. When xterm does NOT
-  // take focus, `releaseCaret`'s "caret already moved on" guard makes the
-  // recorded ownership a harmless no-op.
   const handleMouseDownCapture = (): void => {
     rememberCaretPredecessor();
   };
@@ -1311,8 +1063,6 @@ function TerminalPaneImpl({
     onFocus();
   };
 
-  // Cmd/Ctrl+L while this pane is focused and has a non-empty selection (or
-  // any stacked blocks) pushes the selected text into the chat composer.
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>): void => {
     if (!addToChatSelectionHelper) return;
     const modifier = e.metaKey || e.ctrlKey;
@@ -1388,7 +1138,6 @@ function TerminalPaneImpl({
     }
 
     const dataTransfer = event.dataTransfer;
-    // Bound to the terminal the files were dropped on.
     const generation = paneGenerationRef.current;
     const entry = entryRef.current ?? peekInstance(terminalId);
     if (!entry) {
@@ -1397,8 +1146,6 @@ function TerminalPaneImpl({
     void resolveDroppedFilePaths(dataTransfer, getPathsForFiles)
       .then((paths) => {
         const pasteText = formatFilePathsForTerminalPaste(paths);
-        // While files uploaded, the terminal may have exited, or this pane
-        // may show another one or have unmounted.
         if (
           !pasteText ||
           !liveRef.current ||
@@ -1414,9 +1161,7 @@ function TerminalPaneImpl({
         notifyTerminalInput(terminalId);
         entry.term.paste(pasteText);
       })
-      .catch(() => {
-        // Files that could not be read or sent are not pasted.
-      });
+      .catch(() => {});
   };
 
   return (
@@ -1459,6 +1204,25 @@ function TerminalPaneImpl({
           onCopy={copySelectionToClipboard}
           onAddToChat={addToChatAvailable ? dispatchSelectionToChat : undefined}
         />
+      )}
+      {inputFailure && live && (
+        <div className="absolute inset-x-3 top-3 z-10">
+          <ErrorBanner
+            errorSource="terminal-input"
+            className=""
+            error={
+              inputFailure === 'too-large'
+                ? "Couldn't paste more than 4MB at once. Paste smaller sections."
+                : "Couldn't send all of your input. Part of it may have arrived, so check the terminal before you send it again."
+            }
+            blockMessageFromReplay={false}
+            testId="terminal-input-error"
+            onDismiss={(): void =>
+              useTerminalInputFailures.setState({ [terminalId]: false })
+            }
+            dismissLabel="Dismiss terminal input error"
+          />
+        </div>
       )}
       {readOnlyMessage !== null && readOnlyMessage !== undefined && (
         <div className="pointer-events-none absolute inset-x-3 bottom-3 z-10 flex justify-center">

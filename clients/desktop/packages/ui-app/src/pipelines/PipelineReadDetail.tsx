@@ -29,53 +29,23 @@ import { PipelineStepRow } from './PipelineStepRow';
 export interface PipelineReadDetailProps {
   definition: RemoteControlPipelineDefinitionViewModel;
   onOpenEditor?: () => void;
-  /**
-   * Drop the top padding because the host already spaced this panel — the
-   * marketplace detail shell's Back row owns that gap. A typed flag rather
-   * than a `className` override: both `py-6` and a `pt-0` passed in emit
-   * `padding-top`, so which one wins would come down to stylesheet order,
-   * not the order they appear in the class attribute.
-   */
   flushTop?: boolean;
-  /**
-   * New Customize: the shared detail layout, with the tile's identity, the
-   * page's actions (Run, Open in editor) and its Related section.
-   */
   layout?: PipelineReadDetailLayout;
 }
 
 export interface PipelineReadDetailLayout {
-  /**
-   * The tile's name and description, so the header matches the list row;
-   * the definition's own fill in when the host has no row.
-   */
   readonly title?: string;
   readonly description?: string;
   readonly logo?: ReactNode;
   readonly publisher?: ReactNode;
-  /** `[⋯] [Open in editor] [Share] [Run]`, as a `DetailActionBar`. */
   readonly actions?: ReactNode;
-  /** Where it comes from: Built-in, Yours, Shared by X, a project file. */
   readonly source?: string;
-  /** The Source names a person ("Shared by …"): masked in session replay. */
   readonly sourceIsPerson?: boolean;
-  /** A failure of the page's own reads, said under the facts. */
   readonly notice?: ReactNode;
-  /** When it last changed, formatted; omitted when unknown. */
   readonly updated?: string;
-  /** A header action's outcome (Run), said beside the actions. */
   readonly actionsNotice?: ReactNode;
-  /**
-   * Shown in the Jobs section instead of the table while the definition
-   * loads, or when it could not be read (with its retry).
-   */
   readonly jobsNotice?: ReactNode;
-  /** Said above the Jobs table, which still shows (a truncated read). */
   readonly jobsCaption?: ReactNode;
-  /**
-   * Why this host shows no raw YAML (the Portal never receives a workflow's
-   * raw file); the YAML section says so instead of disappearing.
-   */
   readonly yamlUnavailable?: string;
   readonly related?: ReactNode;
 }
@@ -136,7 +106,6 @@ export function PipelineReadDetail({
               <p className="text-s fg-secondary">{definition.description}</p>
             )}
             <div className="flex flex-wrap gap-1.5">
-              {/* A run's recorded snapshot keeps no triggers. */}
               {definition.triggerSummary !== '' && (
                 <PipelineDetailTag kind="trigger">
                   {definition.triggerSummary}
@@ -195,7 +164,6 @@ export function PipelineReadDetail({
                 YAML truncated in transfer.
               </p>
             )}
-            {/* Raw YAML holds prompts, scripts, and env values. */}
             <Surface variant="subtle" className="overflow-hidden">
               <CodeBlock
                 variant="document"
@@ -235,7 +203,6 @@ export function PipelineReadDetail({
                   ))}
                   <Count value={job.steps.length} />
                 </PipelineDetailJobHeader>
-                {/* 2px inside the job's 12px corners keeps the 10px rows concentric. */}
                 <ol className="flex flex-col p-0.5">
                   {job.steps.length === 0 && (
                     <li>
@@ -262,7 +229,6 @@ export function PipelineReadDetail({
   );
 }
 
-/** New Customize's workflow page on the shared detail layout. */
 function PipelineLayoutDetail({
   definition,
   layout,
@@ -273,7 +239,6 @@ function PipelineLayoutDetail({
   return (
     <CapabilityDetailLayout
       dataTestId="pipeline-detail"
-      // A monogram shows the workflow name's first letter: masked with it.
       logo={
         layout.logo ? (
           <span className={`inline-flex shrink-0 ${REPLAY_MASK_CLASS}`}>
@@ -281,8 +246,6 @@ function PipelineLayoutDetail({
           </span>
         ) : undefined
       }
-      // The workflow file's own name and description: session replay masks
-      // the title and keeps a placeholder for the description.
       title={
         <span className={REPLAY_MASK_CLASS}>
           {layout.title || definition.name}
@@ -315,7 +278,6 @@ function PipelineLayoutDetail({
         ) : undefined,
         entity: (
           <>
-            {/* A run's recorded snapshot keeps no triggers. */}
             {definition.triggerSummary !== '' && (
               <DetailFact label="Triggers" testId="pipeline-detail-triggers">
                 {definition.triggerSummary}
@@ -387,7 +349,6 @@ function PipelineLayoutDetail({
                   YAML truncated in transfer.
                 </p>
               )}
-              {/* Raw YAML holds prompts, scripts, and env values. */}
               <div className={REPLAY_BLOCK_CLASS}>
                 <CodeBlock
                   variant="bare"

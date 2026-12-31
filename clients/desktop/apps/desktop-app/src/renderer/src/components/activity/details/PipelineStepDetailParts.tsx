@@ -19,14 +19,6 @@ import {
   Surface,
 } from '@canopy/ui-shared/components';
 
-/**
- * Shared step-detail building blocks for the pipeline execution details modal.
- *
- * These were previously defined inline in the execution detail modal. They live
- * here so the new `details/` job-view components and the modal can both import
- * them without creating an import cycle back through the modal.
- */
-
 function stringifyValue(value: unknown): string {
   if (typeof value === 'string') {
     return value;
@@ -51,10 +43,6 @@ export function KeyValueTable({
     return null;
   }
 
-  // A container, so a narrow table (a panel beside a chat, a rail) stacks
-  // each value under its key instead of squeezing the value column until it
-  // breaks per character. From 20rem the key and value share a row, with the
-  // value column always wider than a short value.
   return (
     <Surface
       variant="sunken"
@@ -133,8 +121,6 @@ export function DetailSection({
   }
 
   return (
-    // The header action sits at the end of the toggle's row; the body opens
-    // full width under both.
     <div className="relative">
       <Disclosure open={open} onOpenChange={setOpen} label={title}>
         {content}
@@ -204,7 +190,6 @@ export function ShellCommandContent({
           <div className="font-mono text-2xs fg-secondary">{step.shell}</div>
         </div>
       </Surface>
-      {/* Commands can carry interpolated credentials. */}
       <CodeBlock
         variant="log-tail"
         size="2xs"
@@ -219,11 +204,6 @@ export function ShellCommandContent({
   );
 }
 
-/**
- * One timing fact. Labels and values stay on one line (a timestamp never
- * breaks mid-token); a text value in a column narrower than itself
- * truncates with the full text as a tooltip.
- */
 function TimingField({
   label,
   value,
@@ -283,11 +263,6 @@ export function TimingSummaryGrid({
   source?: PipelineTimingSource;
   compact?: boolean;
 }): JSX.Element {
-  // Columns follow the width of the grid's container, not the window's: one
-  // column, then two, then all three once each column fits a full timestamp
-  // on one line (about 7rem compact, 9rem regular). The container is its own
-  // element so the grid can query it; `flex-1` and `min-w-0` let it fill, and
-  // never overflow, a row it shares with a label.
   return (
     <div className="@container min-w-0 flex-1">
       <div

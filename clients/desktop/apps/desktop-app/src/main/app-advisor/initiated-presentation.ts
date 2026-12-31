@@ -8,7 +8,6 @@ import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import type { AppAdvisorToolRuntimeSurfaces } from './runtime';
 
-/** The frames of a `core.chat.events` subscription, pushed in process. */
 export interface InitiatedPresentationStream {
   onFrame(
     listener: (
@@ -21,14 +20,12 @@ export interface InitiatedPresentationStream {
 }
 
 export interface InitiatedPresentationOptions {
-  /** Opens the dispatcher's own `core.chat.events` at revision 4. */
   openChatEvents: (params: {
     scope: 'all';
     cursor: null;
     revision: typeof CORE_CHAT_EVENTS_INITIATED_REVISION;
   }) => Promise<InitiatedPresentationStream>;
   surfaces: Pick<AppAdvisorToolRuntimeSurfaces, 'ensureAppAdvisorWindow'>;
-  /** Injected in tests; the attach time a live change is measured against. */
   now?: () => Date;
 }
 
@@ -42,8 +39,6 @@ const KNOWN_PRESENTATIONS: ReadonlySet<unknown> = new Set([
   'none',
 ]);
 
-// The contract's rule for a presentation value this build doesn't know: read
-// it as the least invasive one, open, which selects no chat.
 function initiatedChange(change: unknown): CoreChatInitiatedChange | null {
   const parsed = CoreChatInitiatedChangeSchema.safeParse(change);
   if (parsed.success) return parsed.data;
@@ -78,18 +73,6 @@ function initiatedChanges(item: unknown): {
   return initiated.length > 0 ? { projectId, changes: initiated } : null;
 }
 
-/**
- * CAN-4174: the desktop's reaction to `chat.initiated`, a host presentation
- * adapter, not core. An automation's own send to an Orchestrator chat that is
- * accepted after this subscribed opens the Orchestrator window: `focus`
- * selects the chat, `open` opens the window without selecting it, and `none`
- * leaves it alone, as the automation's direct calls do on develop. A value
- * this build doesn't know is read as `open`. Project
- * chats and history accepted before it subscribed do nothing. It runs on a
- * later microtask; a failure is logged and never reaches the send or the run.
- *
- * Registered by `registerInitiatedPresentation`, which opens its stream.
- */
 export async function startInitiatedPresentation(
   options: InitiatedPresentationOptions,
 ): Promise<InitiatedPresentation> {

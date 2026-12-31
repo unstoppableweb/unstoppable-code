@@ -13,6 +13,10 @@ import {
   type ButtonVariant,
 } from '@canopy/ui-shared/components';
 import {
+  SplitButton,
+  type SplitButtonProps,
+} from '@canopy/ui-shared/primitives';
+import {
   ChevronRightIcon,
   CloseIcon,
   FolderIcon,
@@ -20,6 +24,7 @@ import {
   PlusIcon,
   RefreshIcon,
   SettingsIcon,
+  SidebarHiddenRightWideIcon,
   TrashIcon,
   WarningIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
@@ -40,13 +45,22 @@ const VARIANTS: readonly ButtonVariant[] = [
   'destructive',
 ];
 
-// `control` is deprecated (use `compact`) and `field` is the dropdown
-// trigger's rectangle, shown with the fields; neither is an action size.
 const ACTION_SIZES: readonly { size: ButtonSize; label: string }[] = [
   { size: 'sm', label: 'sm' },
   { size: 'md', label: 'md (default)' },
   { size: 'lg', label: 'lg' },
   { size: 'compact', label: 'compact, 28px' },
+];
+
+const demoPress = (): void => undefined;
+
+const SPLIT_STATES: readonly ({ state: string } & Partial<
+  Pick<SplitButtonProps, 'menuOpen' | 'loading' | 'disabled'>
+>)[] = [
+  { state: 'resting' },
+  { state: 'menu open', menuOpen: true },
+  { state: 'loading', loading: true },
+  { state: 'disabled', disabled: true },
 ];
 
 export function ButtonsSpecimen(): JSX.Element {
@@ -97,6 +111,32 @@ export function ButtonsSpecimen(): JSX.Element {
               >
                 <FolderIcon />
               </Button>
+            </SpecimenCell>
+          ))}
+        </SpecimenGrid>
+      </SpecimenPanel>
+      <SpecimenPanel title="Split button: an action and its menu">
+        <SpecimenGrid min={320}>
+          {(['primary', 'secondary'] as const).map((variant) => (
+            <SpecimenCell
+              key={variant}
+              label={`${variant}: resting, menu open, loading, disabled`}
+              wide
+            >
+              {SPLIT_STATES.map(({ state, ...props }) => (
+                <SplitButton
+                  key={state}
+                  variant={variant}
+                  size="sm"
+                  menuLabel={`More options (${variant}, ${state})`}
+                  menuOpen={false}
+                  onClick={demoPress}
+                  onMenuToggle={demoPress}
+                  {...props}
+                >
+                  Allow once
+                </SplitButton>
+              ))}
             </SpecimenCell>
           ))}
         </SpecimenGrid>
@@ -220,6 +260,22 @@ export function ButtonsSpecimen(): JSX.Element {
             <Button variant="ghost" iconOnly aria-label="Search" aria-pressed>
               <MagnifyingGlassIcon />
             </Button>
+          </SpecimenCell>
+          <SpecimenCell label='Panel toggle with stateFill="subtle", off and on'>
+            {[false, true].map((pressed) => (
+              <Button
+                key={String(pressed)}
+                variant="ghost"
+                size="sm"
+                iconOnly
+                iconShape="nested"
+                stateFill="subtle"
+                aria-label="Toggle side panel"
+                aria-pressed={pressed}
+              >
+                <SidebarHiddenRightWideIcon size="md" />
+              </Button>
+            ))}
           </SpecimenCell>
           <SpecimenCell label="Destructive with icon">
             <Button variant="destructive" size="compact">

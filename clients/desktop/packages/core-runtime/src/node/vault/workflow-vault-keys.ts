@@ -1,5 +1,6 @@
 import { lstat, open } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
+import { legacySecretNeedsAppMessage } from '@canopy/protocol/canopy-core';
 import type { PlatformSecureFileServices } from '../../platform/platform-services';
 import {
   createWorkflowRecordSealer,
@@ -18,31 +19,18 @@ import type {
 } from './github-credential-authority';
 import type { RemoteControlDeviceKeyMirrorEpoch } from './remote-control-device-key-mirror';
 
-/** The only purpose the `workflow-vault-keys` row resolves. */
 export const WORKFLOW_VAULT_KEYS_PURPOSE = 'workflow-seal';
 
 const denied: GitHubCredentialMutation = { kind: 'blocked', reason: 'denied' };
 
-/** Under the secure data root; secret-free, so it holds only its version. */
 export const WORKFLOW_VAULT_KEYS_CONFLICT_FILE = 'workflow-vault-keys.conflict';
 
-/**
- * CAN-10549 (Val's condition 3): the daemon-only, persisted record that a
- * seed of the workflow data keys hit a conflict, so the vault copy may be
- * planted. Written once, never cleared in-band: removing it, with the vault
- * entry, then restarting the daemon (the latch is per process) is the
- * out-of-band recovery.
- */
 export interface WorkflowVaultKeysConflictMarker {
-  /** False only when it is certainly absent; any read failure fails closed. */
   present(): Promise<boolean>;
-  /** Latches at once, then persists best effort; never throws. */
   record(): Promise<void>;
-  /** Synchronous: a conflict this process recorded or read. */
   latched(): boolean;
 }
 
-/** The marker under `<secure>/`, written like the PAT's fence sidecar. */
 export function createWorkflowVaultKeysConflictMarker(options: {
   readonly secureDataRoot: string;
   readonly secureFiles: Pick<
@@ -54,7 +42,6 @@ export function createWorkflowVaultKeysConflictMarker(options: {
     throw new TypeError('The conflict marker root must be absolute.');
   const folder = options.secureDataRoot;
   const path = join(folder, WORKFLOW_VAULT_KEYS_CONFLICT_FILE);
-  // The latch outlives a marker write that failed, for this process.
   let conflicted = false;
   return {
     latched: () => conflicted,
@@ -63,7 +50,6 @@ export function createWorkflowVaultKeysConflictMarker(options: {
       try {
         await lstat(path);
       } catch (error) {
-        // Any doubt refuses this call, but only a marker latches.
         return !(
           typeof error === 'object' &&
           error !== null &&
@@ -77,7 +63,6 @@ export function createWorkflowVaultKeysConflictMarker(options: {
     async record() {
       conflicted = true;
       try {
-        // `wx`: the first conflict's marker stands; a repeat changes nothing.
         const file = await open(path, 'wx', 0o600);
         try {
           await file.writeFile(JSON.stringify({ version: 1 }));
@@ -95,9 +80,7 @@ export function createWorkflowVaultKeysConflictMarker(options: {
           })
           .catch(() => undefined);
         await options.secureFiles.syncDirectory(folder);
-      } catch {
-        // A marker that couldn't be written leaves the seed's answer alone.
-      }
+      } catch {}
     },
   };
 }
@@ -108,22 +91,12 @@ function zeroKeys(keys: WorkflowRecordKeyBuffers): void {
   keys.metadata.fill(0);
 }
 
-/**
- * CAN-10549 (WF-1b): the `workflow-vault-keys` family's seed. The material is
- * a seal to the daemon's spawn secret, opened only inside the spawn owner
- * epoch (CAN-5865 L10); only the canonical key document reaches the
- * authority, whose install-once seed never replaces a held copy. There is no
- * plain save path, and no public-record check: the daemon can't decrypt
- * main's key file. The epoch is re-checked before the write, with the same
- * accepted window as the device key's mirror.
- */
 export function createWorkflowVaultKeysFamily(options: {
   readonly authority: VaultFamilyAuthority;
   readonly legacyGeneration: (
     source: GitHubCredentialIdentity,
   ) => Promise<string | null>;
   readonly epoch: RemoteControlDeviceKeyMirrorEpoch;
-  /** Records a seed's `conflict`; the answer stays `conflict` either way. */
   readonly conflicts: Pick<WorkflowVaultKeysConflictMarker, 'record'>;
 }): IntegrationCredentialFamily {
   const { authority, epoch, conflicts } = options;
@@ -185,27 +158,16 @@ export function createWorkflowVaultKeysFamily(options: {
   };
 }
 
-/** A record sealer over the daemon's vault copy of the workflow data keys. */
 export type DaemonWorkflowRecordSealerFactory =
   () => Promise<WorkflowRecordSealer>;
 
-/**
- * CAN-10549 (WF-1b): the daemon's workflow record sealer (WF-1a's envelope)
- * over the `workflow-vault-keys` vault copy, so it opens what main's sealer
- * sealed and the reverse. A missing or blocked copy is
- * `secure_storage_unavailable` and a bad document `key_file_invalid`; only a
- * sealer is cached, so a later seed is picked up. While the conflict marker
- * exists every call fails closed with `key_conflict`, and once this process
- * sees a conflict so does every seal and open of a sealer it already handed
- * out: a planted copy is never used. Trusted composition only: the first
- * daemon workflow writer installs it.
- */
 export function createDaemonWorkflowRecordSealer(options: {
   readonly authority: Pick<VaultFamilyAuthority, 'resolve'>;
   readonly conflicts: Pick<
     WorkflowVaultKeysConflictMarker,
     'present' | 'latched'
   >;
+  readonly needsApp?: () => Promise<boolean>;
 }): DaemonWorkflowRecordSealerFactory {
   const { conflicts } = options;
   const refuseConflicted = (): void => {
@@ -218,11 +180,16 @@ export function createDaemonWorkflowRecordSealer(options: {
       WORKFLOW_VAULT_KEYS_PURPOSE,
     );
     if (resolved.kind !== 'available')
-      throw new WorkflowSealedStorageError('secure_storage_unavailable');
+      throw new WorkflowSealedStorageError(
+        'secure_storage_unavailable',
+        null,
+        resolved.kind === 'absent' && (await options.needsApp?.()) === true
+          ? legacySecretNeedsAppMessage('workflow-vault-keys')
+          : undefined,
+      );
     try {
       const keys = decodeWorkflowRecordKeyDocument(resolved.material);
       try {
-        // It copies the keys, so this copy is zero-filled here.
         const inner = createWorkflowRecordSealer(keys);
         return Object.freeze({
           seal: (purpose, aad, plaintext) => {

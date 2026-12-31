@@ -26,32 +26,12 @@ import {
   type MemoryReplicaBinding,
 } from './replica-files';
 
-/*
- * Conflicts resolve themselves (design §13.2). The cloud's version stays
- * live and this device's side is kept under `.sync/conflicts/` and recorded
- * first, as the replica writer does; then the side goes to the cloud as
- * inbox notes, so the next consolidation folds it into the document. The
- * notes are a journal step of the conflict: their IDs follow from the entry
- * and are recorded on it before any is queued, a note already queued, on
- * disk or kept local-only is never queued again, and the entry is marked
- * once all are. Replaying a pass, or meeting an entry an earlier build wrote
- * without notes, finishes the step.
- */
-
 type ConflictEntry = MemorySyncStateFile['conflicts'][number];
 
-/**
- * The largest note body a conflict queues. Sync takes notes up to
- * `noteBodyMaxBytes`, but consolidation reads the inbox oldest first within
- * a 192 KiB prompt budget and stops at the first note over it, so a larger
- * note would hold every later note back. A body this size stays inside the
- * budget even when the prompt's JSON escaping doubles it.
- */
 export const CONFLICT_NOTE_BODY_MAX_BYTES = Math.min(
   MEMORY_SYNC_LIMITS.noteBodyMaxBytes,
   48 * 1024,
 );
-/** A side larger than one synced note is carried as its differing lines. */
 const CONFLICT_HUNK_OVER_BYTES = MEMORY_SYNC_LIMITS.noteBodyMaxBytes;
 const CONTEXT_LINES = 3;
 const MAX_CONFLICT_NOTES = 64;
@@ -64,11 +44,6 @@ function sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-/**
- * The lines where `ours` differs from `current`, as one unified hunk with
- * a little context. Found by trimming the common head and tail, so it stays
- * linear on documents a three-way merge found too costly.
- */
 export function conflictEditHunk(current: string, ours: string): string {
   const before = current.split('\n');
   const after = ours.split('\n');
@@ -107,32 +82,13 @@ export function conflictEditHunk(current: string, ours: string): string {
   ].join('\n');
 }
 
-/**
- * Room left in a split note for the redaction of each finished body to
- * grow it: a cut can start a piece where a secret pattern begins.
- */
 const RESEAL_MARGIN_BYTES = 256;
 
-/**
- * A version of a document a conflict names. `not_text` is bytes that are not
- * UTF-8 text: a lossy decode would carry its U+FFFD replacement into a note
- * and up to the cloud, so nothing carries its content at all.
- */
 export type MemoryConflictSide =
   | { readonly kind: 'text'; readonly text: string }
   | { readonly kind: 'deleted' }
   | { readonly kind: 'not_text' };
 
-/**
- * The note bodies that carry this device's side of a conflict on `path`. A
- * side up to one synced note's size goes whole, and a larger one as the
- * lines that differ from the version in use; either is split into ordered
- * notes when it does not fit one. Both versions are redacted whole, as
- * every saved note is, before anything is measured, compared or split: a
- * secret over several lines, such as a private key, is found only whole,
- * and a split piece holds only redacted text. Each body is redacted once
- * more as it is finished.
- */
 export function conflictNoteBodies(input: {
   path: string;
   deviceLabel: string;
@@ -196,7 +152,6 @@ export function conflictNoteBodies(input: {
   );
 }
 
-/** The ID of note `index` of `entry`: the same on every replay. */
 export function conflictNoteId(entry: ConflictEntry, index: number): string {
   const seed = createHash('sha256')
     .update(`${entry.path}\0${entry.oursFile}\0${index}`, 'utf8')
@@ -205,7 +160,6 @@ export function conflictNoteId(entry: ConflictEntry, index: number): string {
   return encodeMemoryUlid(Math.max(0, Date.parse(entry.detectedAt)), seed);
 }
 
-/** The file at `path` as a conflict side, by its bytes. */
 export async function readMemoryConflictSide(
   path: string,
   scopeDir: string,
@@ -232,11 +186,6 @@ function noteFileKey(
   return `inbox/${stamp}-merged-${stem || 'memory'}${part}.md`;
 }
 
-/**
- * Queues the notes of every conflict whose notes are not all queued yet; the
- * caller holds the scope's write lock. Resolves how many notes it queued. An
- * entry whose kept copy is gone is left as it is.
- */
 export async function queueConflictNotes(
   scopeDir: string,
   binding: MemoryReplicaBinding,
@@ -263,7 +212,6 @@ export async function queueConflictNotes(
             join(scopeDir, entry.oursFile),
             scopeDir,
           );
-    // The kept copy is gone: the entry is left as it is.
     if (entry.oursDeleted !== true && ours.kind === 'deleted') continue;
     const bodies = conflictNoteBodies({
       path: entry.path,

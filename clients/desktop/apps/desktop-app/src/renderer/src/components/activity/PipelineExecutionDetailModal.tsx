@@ -19,7 +19,6 @@ import type {
 import type { PipelineExecutionActions } from './usePipelineExecutionActions';
 import { PIPELINE_DETAIL_MODAL_UI_STATE_KEY } from '@/lib/current-ui-state/pipelineDetailUiState';
 
-/** The current-UI slice the compatibility modal reports under. */
 export { PIPELINE_DETAIL_MODAL_UI_STATE_KEY };
 
 export type { BreadcrumbEntry } from './details/pipelineDetailTypes';
@@ -28,34 +27,13 @@ interface PipelineExecutionDetailModalProps {
   executionId: string;
   onClose: () => void;
   initialJobId?: string;
-  /** Pre-populate breadcrumb navigation when opening directly to a child. */
   initialViewStack?: BreadcrumbEntry[];
-  /**
-   * Explicit target for an already-open modal. Re-opening the same run at a
-   * different job or breadcrumb changes the nonce, and the open detail
-   * applies it instead of ignoring it.
-   */
   revealTarget?: PipelineExecutionDetailRevealTarget;
-  /**
-   * Execution-action controller that outlives the modal (the run list's), so
-   * report and follow-up dialogs survive the modal closing to reveal them.
-   * Omit it for a read-only host; archived runs show no actions.
-   */
   actions?: PipelineExecutionActions;
-  /**
-   * Read-only archived-container source. Execution state, reports, and step
-   * logs are read through the archive transport, and every live-only control
-   * is hidden. Pass a referentially stable (memoized) object.
-   */
   archivedSource?: ArchivedPipelineSource;
-  /**
-   * Owner of this detail's lease. Defaults to the worktree selected when the
-   * modal opened.
-   */
   detailOwner?: PipelineDetailOwner | null;
 }
 
-/** Hands the title the detail shows (it follows the breadcrumb) to the dialog header. */
 function ReportTitle({
   title,
   onTitle,
@@ -69,16 +47,6 @@ function ReportTitle({
   return null;
 }
 
-/**
- * The compatibility host around {@link PipelineExecutionDetail}: a page over
- * the app (`DialogModal variant="page"`) titled with the run being shown. It
- * is the host for runs the Activity run list opens and for archived runs; the
- * detail body carries no modal chrome of its own.
- *
- * Escape closes the page only when nothing else handled it: a nested dialog
- * or menu that owns Escape, or a search field that prevented it, keeps the
- * page open (the shared overlay Escape stack).
- */
 export function PipelineExecutionDetailModal({
   executionId,
   onClose,
@@ -103,10 +71,6 @@ export function PipelineExecutionDetailModal({
     };
   }, []);
 
-  // A covering modal gets out of the way when an action opens another
-  // surface. Report and follow-up dialogs live in `actions`, so closing only
-  // happens when that controller outlives the modal; the report chat
-  // follow-up never closed the modal.
   const handleNavigatedAway = useCallback(
     (destination: PipelineDetailDestination): void => {
       if (
@@ -140,8 +104,6 @@ export function PipelineExecutionDetailModal({
       inset="flush"
       scrollableBody={false}
     >
-      {/* The frame records; `PipelineExecutionDetail` blocks its own body
-          (step logs, output, reports, pause inputs, job and step names). */}
       <PipelineExecutionDetail
         executionId={executionId}
         owner={detailOwner}

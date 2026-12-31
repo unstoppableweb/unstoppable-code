@@ -4,6 +4,8 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { stripEphemeralErrorDetails } from '../../../runtime/errors';
 
 import {
+  CORE_INITIATED_WORK_DAEMON_HOOK_RUN_KIND,
+  CORE_INITIATED_WORK_RUN_KIND,
   CanopyErrorReferenceIdSchema,
   CanopyJsonValueSchema,
   CanopyWorkspaceScopeSchema,
@@ -54,30 +56,25 @@ import {
 } from './database';
 import { OperationLedgerError, OperationLedgerRefusedError } from './errors';
 
-/** Worker instructions whose cancelled child keeps the result it reported. */
 const CANCELLED_OUTCOME_KINDS: ReadonlySet<string> = new Set([
   'worker.agent.helper.run',
-  // CAN-9907: core-daemon's helper dispatch, recorded under its own kind.
   'worker.agent.helper.daemonRun',
   'worker.agent.signIn.run',
   'worker.agent.subagent.run',
   'worker.agent.turn.run',
 ]);
 
+const SHARED_RECEIPT_KIND: ReadonlyMap<string, string> = new Map([
+  [CORE_INITIATED_WORK_RUN_KIND, CORE_INITIATED_WORK_DAEMON_HOOK_RUN_KIND],
+  [CORE_INITIATED_WORK_DAEMON_HOOK_RUN_KIND, CORE_INITIATED_WORK_RUN_KIND],
+]);
+
 export const OPERATION_LEDGER_COMPACTION_BATCH_SIZE = 100;
 export const OPERATION_LEDGER_COMPACTION_INTERVAL = 100;
 export const OPERATION_LEDGER_EVENTS_PAGE_MAX = 500;
 
-/**
- * Root kinds whose settled operation trees are deleted after the identity
- * retention horizon (CAN-5721). A root must be unkeyed and every descendant
- * keyed only by its parent (`core.delegation:<parent>`), so no receipt a
- * caller could still replay is removed. Every other row is kept forever,
- * including hook-chat claims and queued hook work.
- */
 export const OPERATION_LEDGER_PRUNABLE_ROOT_KINDS: readonly string[] = [
   'core.helper.run',
-  // CAN-9907: core-daemon's helper runs, recorded the same way.
   'core.helper.daemonRun',
 ];
 export const OPERATION_LEDGER_IDENTITY_RETENTION_MS = 90 * 24 * 60 * 60 * 1_000;
@@ -87,22 +84,15 @@ export type OperationNonTerminalStatus = Exclude<
   OperationTerminalStatus
 >;
 
-/**
- * A keyed request's identity. The operation kind completes the key, as the
- * operation name does for a W5 receipt.
- */
 export interface OperationReceiptInput {
   caller: string;
   idempotencyKey: string;
-  /** A digest of the request parameters the key is bound to. */
   fingerprint: string;
-  /** The admission attempt's own token, kept with the row it makes. */
   attemptToken?: string;
 }
 
 export interface OperationAcceptRequest {
   kind: string;
-  /** `running` when the domain starts the work as soon as it is accepted. */
   status?: 'queued' | 'running';
   receipt?: OperationReceiptInput;
   origin: OperationOrigin;
@@ -124,17 +114,10 @@ export interface OperationLedgerEvent {
 
 export interface OperationChange {
   operation: OperationRecord;
-  /** Null when the call changed nothing. */
   event: OperationLedgerEvent | null;
-  /**
-   * The reference this call stored for a failure it recorded (CAN-8606). It
-   * is kept beside the record, never in it, so records, results and events
-   * keep their shape.
-   */
   errorReference?: string;
 }
 
-/** A problem the ledger noticed and carried on past; never names a value. */
 export interface OperationLedgerDiagnostic {
   code:
     | 'operation.errorReference.malformed'
@@ -142,13 +125,7 @@ export interface OperationLedgerDiagnostic {
   operationId: string;
 }
 
-/** Ledger-internal options for a write that may record a failure. */
 export interface OperationFailureWriteOptions {
-  /**
-   * The reference to store for this failure instead of a new one: the one a
-   * caller already sent with a reply before the write landed. No handler or
-   * wire field supplies it.
-   */
   errorReference?: string;
 }
 
@@ -158,9 +135,7 @@ export type OperationReceiptLookup =
   | {
       status: 'in-progress';
       operation: OperationRecord;
-      /** Whether the lookup's attempt token made the row. */
       ownAttempt: boolean;
-      /** For its own attempt, the event that admitted the row, while kept. */
       event?: OperationLedgerEvent;
     }
   | {
@@ -179,10 +154,8 @@ export type OperationAcceptResult =
       operation: OperationRecord;
     };
 
-/** A dispatch and its child operation, changed in one transaction. */
 export interface DelegationChange {
   delegation: DelegationRecord;
-  /** The child operation's change; its event is null when it changed nothing. */
   change: OperationChange;
 }
 
@@ -192,7 +165,6 @@ export interface OperationListQuery {
   kinds?: readonly string[];
   parentOperationId?: string;
   limit: number;
-  /** The last item of the previous page; pages run newest first. */
   after?: { createdAt: string; operationId: string };
 }
 
@@ -201,12 +173,10 @@ export interface OperationListPage {
   next: { createdAt: string; operationId: string } | null;
 }
 
-/** Unfinished work of some kinds or under one parent, in accept order. */
 export interface OperationUnfinishedQuery {
   kinds?: readonly string[];
   parentOperationId?: string;
   limit: number;
-  /** The previous page's `next`. */
   after?: number;
 }
 
@@ -215,7 +185,6 @@ export interface OperationUnfinishedPage {
   next: number | null;
 }
 
-/** What one identity retention batch did; never names an operation. */
 export type OperationLedgerRetentionResult =
   | { status: 'pruned'; operations: number }
   | { status: 'indexed'; durationMs: number }
@@ -224,14 +193,10 @@ export type OperationLedgerRetentionResult =
 export interface OperationLedgerOptions {
   openBusyTimeoutMs?: number;
   keepSchema?: boolean;
-  /** Milliseconds since the epoch. */
   clock?: () => number;
   retryWindowMs?: number;
-  /** At least the retry window; see {@link OPERATION_LEDGER_IDENTITY_RETENTION_MS}. */
   identityRetentionMs?: number;
-  /** Told after a retention batch deletes rows or fails. */
   onIdentityRetention?: (result: OperationLedgerRetentionResult) => void;
-  /** Told when a stored or supplied failure reference is set aside. */
   onDiagnostic?: (diagnostic: OperationLedgerDiagnostic) => void;
 }
 
@@ -275,10 +240,6 @@ function asNullableNumber(value: unknown): number | null {
   return value === null || value === undefined ? null : asInteger(value);
 }
 
-/**
- * JSON columns hold values this ledger wrote from validated input. They are
- * parsed again on read, so a damaged row fails loudly instead of leaking.
- */
 function parseColumn<T>(schema: { parse(value: unknown): T }, text: string): T {
   try {
     return schema.parse(JSON.parse(text));
@@ -386,7 +347,6 @@ function toEvent(row: Row): OperationLedgerEvent {
   };
 }
 
-/** Changes a write makes to one operation row. */
 interface OperationPatch {
   status?: OperationStatus;
   progress?: number | null;
@@ -394,18 +354,10 @@ interface OperationPatch {
   error?: CanopyErrorPayload | null;
   cancellation?: OperationCancellation | null;
   restart?: OperationRestart | null;
-  /** Stored beside the record, never in it (CAN-8606). */
   errorReference?: string;
-  /** Whether this process now runs the operation. */
   claim?: boolean;
 }
 
-/**
- * A failure as `error_json` keeps it: without a reference, which has its own
- * column, so older builds still read the row, and without ephemeral
- * `details.commitOutput` (CAN-4731: pre-commit hook output may contain
- * secret-scanner matches and must never be persisted).
- */
 function withoutReference(
   error: CanopyErrorPayload | undefined,
 ): CanopyErrorPayload | null {
@@ -415,27 +367,10 @@ function withoutReference(
   return stored;
 }
 
-/**
- * The durable operation ledger (CAN-4130): one record per unit of accepted
- * work, whichever domain runs it, with its lineage, origin, accountable
- * owner, retry receipt, cancellation intent, restart reconciliation and
- * terminal outcome, plus an ordered log of lifecycle events.
- *
- * Acceptance commits the record and its idempotency key in one SQLite
- * transaction before the caller acknowledges anything, so a retry after a
- * lost acknowledgement finds the record instead of starting the work again.
- * Records carry the run epoch of the process that last ran them; a later
- * process lists the others as interrupted and reconciles them by their
- * domain's restart class.
- *
- * Synchronous, on one exclusively held connection.
- */
 export class OperationLedger {
   readonly ledgerId: string;
-  /** This run's epoch; records it runs carry it. */
   private epoch: string;
   private writesSinceCompaction = 0;
-  /** A retention batch asked for inside a transaction, run once it commits. */
   private identityRetentionPending = false;
   private retentionIndexesReady = false;
   private errorReferenceColumn = false;
@@ -456,16 +391,10 @@ export class OperationLedger {
     this.epoch = randomUUID();
   }
 
-  /** This run's epoch; records it runs carry it. */
   get runEpoch(): string {
     return this.epoch;
   }
 
-  /**
-   * The run of the ledger owner's process that last claimed this ledger
-   * (CAN-6986 L3), or null. It is kept with the ledger identity, so a
-   * restored ledger, which takes a new identity, has none.
-   */
   get ownerRun(): string | null {
     return this.ownerClaim()?.ownerRun ?? null;
   }
@@ -480,12 +409,6 @@ export class OperationLedger {
       : null;
   }
 
-  /**
-   * Run as the ledger owner's process `ownerRun` (CAN-6986 L3): its work
-   * carries that run. A new owner process records its run first, with a new
-   * claim id, so work the earlier one left unfinished reads as interrupted;
-   * the same process resumes its run and claim, and its work stays its own.
-   */
   runAsOwner(ownerRun: string): string {
     const claim = this.ownerClaim();
     const claimId = claim?.ownerRun === ownerRun ? claim.claimId : randomUUID();
@@ -543,7 +466,6 @@ export class OperationLedger {
     if (this.db.isOpen) this.db.close();
   }
 
-  /** The connection, for an online backup taken by the same writer. */
   get connection(): DatabaseSync {
     return this.db;
   }
@@ -553,28 +475,25 @@ export class OperationLedger {
     return row ? toRecord(row) : null;
   }
 
-  /**
-   * What a keyed request should do before any effect: replay a finished
-   * operation's outcome, observe one still in progress, or refuse a key
-   * reused with other parameters.
-   */
   lookupReceipt(
     kind: string,
     receipt: OperationReceiptInput,
   ): OperationReceiptLookup {
-    const row = this.db
-      .prepare(
-        `SELECT * FROM operations
-          WHERE caller = ? AND kind = ? AND idempotency_key = ?`,
-      )
-      .get(receipt.caller, kind, receipt.idempotencyKey);
+    const find = this.db.prepare(
+      `SELECT * FROM operations
+        WHERE caller = ? AND kind = ? AND idempotency_key = ?`,
+    );
+    const shared = SHARED_RECEIPT_KIND.get(kind);
+    const row =
+      find.get(receipt.caller, kind, receipt.idempotencyKey) ??
+      (shared === undefined
+        ? undefined
+        : find.get(receipt.caller, shared, receipt.idempotencyKey));
     if (!row) return { status: 'none' };
     if (asText(row.fingerprint) !== receipt.fingerprint)
       return { status: 'key-reused' };
     let operation = toRecord(row);
     if (!isTerminalOperationStatus(operation.status)) {
-      // A row written without a token, as an older build writes it, is never
-      // taken for anyone's own attempt.
       const ownAttempt =
         receipt.attemptToken !== undefined &&
         row.attempt_token === receipt.attemptToken;
@@ -595,8 +514,6 @@ export class OperationLedger {
           }
         : { status: 'in-progress', operation, ownAttempt };
     }
-    // Compaction runs in batches; a receipt past its window is expired here
-    // too, so an idle ledger never replays an outcome it should have dropped.
     if (
       operation.receipt.outcome === 'recorded' &&
       operation.completedAt !== null &&
@@ -613,12 +530,6 @@ export class OperationLedger {
     };
   }
 
-  /**
-   * Accept work. In one transaction: a keyed request whose key is already
-   * held returns that operation instead (its recorded outcome, or the work
-   * still in progress); otherwise the record, its receipt and a `queued` or
-   * `started` event are committed together.
-   */
   accept(request: OperationAcceptRequest): OperationAcceptResult {
     const result = this.transaction((): OperationAcceptResult => {
       if (request.receipt) {
@@ -702,10 +613,6 @@ export class OperationLedger {
     return result;
   }
 
-  /**
-   * Move unfinished work between `queued`, `running` and `paused`. The
-   * process that moves it takes it over (its run epoch).
-   */
   transition(
     operationId: string,
     status: OperationNonTerminalStatus,
@@ -730,7 +637,6 @@ export class OperationLedger {
     });
   }
 
-  /** Record progress; no lifecycle event. */
   reportProgress(operationId: string, progress: number): OperationRecord {
     if (!Number.isFinite(progress) || progress < 0 || progress > 1)
       throw new RangeError('Progress must be between 0 and 1.');
@@ -740,10 +646,6 @@ export class OperationLedger {
     }).operation;
   }
 
-  /**
-   * Record the terminal outcome. Finishing again with the same status is a
-   * no-op; any other change to a finished operation is refused.
-   */
   finish(
     operationId: string,
     terminal: {
@@ -782,12 +684,6 @@ export class OperationLedger {
     });
   }
 
-  /**
-   * The reference stored with this operation's recorded failure (CAN-8606),
-   * for the call that replays it. Never part of a record, query result or
-   * event. A malformed stored value is reported once to `onDiagnostic` and
-   * read as none.
-   */
   errorReferenceOf(operationId: string): string | undefined {
     if (!this.storesErrorReferences()) return undefined;
     const row = this.db
@@ -806,11 +702,6 @@ export class OperationLedger {
     return undefined;
   }
 
-  /**
-   * Record that someone asked to cancel unfinished work, before the owning
-   * domain is told. A repeated request, or one for finished work, changes
-   * nothing.
-   */
   requestCancel(
     operationId: string,
     cancellation: OperationCancellation,
@@ -823,7 +714,6 @@ export class OperationLedger {
     });
   }
 
-  /** The owning domain refused a recorded cancellation; drop the intent. */
   withdrawCancel(operationId: string): OperationChange {
     return this.write(operationId, undefined, (current) => {
       if (isTerminalOperationStatus(current.status) || !current.cancellation)
@@ -832,10 +722,6 @@ export class OperationLedger {
     });
   }
 
-  /**
-   * Record how a restart left interrupted work: still unfinished (paused,
-   * waiting for its domain) or finished. Writes one `reconciled` event.
-   */
   reconcile(
     operationId: string,
     result:
@@ -874,10 +760,6 @@ export class OperationLedger {
     });
   }
 
-  /**
-   * Register an execution target, or confirm the registered row matches.
-   * A target's identity never changes once registered.
-   */
   registerTarget(target: ExecutionTargetRegistration): ExecutionTargetRecord {
     return this.transaction(() => {
       const existing = this.getTarget(target.targetId);
@@ -917,11 +799,6 @@ export class OperationLedger {
       : parseColumn(ExecutionTargetRecordSchema, asText(text));
   }
 
-  /**
-   * This run's delegation lease on a registered target, acquired on first
-   * use. Leases earlier runs held end with them: they are released, and
-   * their unsettled dispatches settle as the restart left their children.
-   */
   acquireLease(
     targetId: string,
     terms: DelegationLeaseTerms,
@@ -970,9 +847,6 @@ export class OperationLedger {
         .get(targetId, this.runEpoch)?.record_json;
       if (held !== undefined)
         return parseColumn(DelegationLeaseRecordSchema, asText(held));
-      // A run's lease is never granted again, so it carries no lease epoch
-      // or renewal, and ends only with `process-ended`. Rows stay readable
-      // by builds from before the remote executor fields (ADR 31).
       const lease = DelegationLeaseRecordSchema.parse({
         leaseId: randomUUID(),
         targetId,
@@ -1012,11 +886,6 @@ export class OperationLedger {
       : parseColumn(DelegationLeaseRecordSchema, asText(text));
   }
 
-  /**
-   * Accept a delegated child operation and record its dispatch in one
-   * transaction, before anything is sent to the target. A retry with the
-   * child's receipt key returns the recorded child and its dispatch.
-   */
   acceptDispatch(
     request: OperationAcceptRequest & {
       parentOperationId: string;
@@ -1086,7 +955,6 @@ export class OperationLedger {
     });
   }
 
-  /** The prepared dispatch goes to its target; its child starts running. */
   markDispatched(delegationId: string): DelegationChange {
     return this.transaction(() => {
       const delegation = this.requireDelegation(delegationId);
@@ -1110,7 +978,6 @@ export class OperationLedger {
     });
   }
 
-  /** The reply is unknown, or the target cannot be asked for it. */
   markDelegation(
     delegationId: string,
     state: 'reconciling' | 'unreachable',
@@ -1136,11 +1003,6 @@ export class OperationLedger {
     });
   }
 
-  /**
-   * Settle a dispatch and finish its child in one transaction. A child that
-   * already finished, cancelled by its domain for instance, keeps its own
-   * terminal state and the dispatch mirrors it.
-   */
   settleDispatch(
     delegationId: string,
     settlement: {
@@ -1154,8 +1016,6 @@ export class OperationLedger {
       const delegation = this.requireDelegation(delegationId);
       const { resolution, ...terminal } = settlement;
       const current = this.require(delegation.childOperationId);
-      // A settlement's change is its result's shape: the failure's
-      // reference stays with the ledger (CAN-8606).
       const { operation, event } = isTerminalOperationStatus(current.status)
         ? { operation: current, event: null }
         : this.finish(delegation.childOperationId, terminal);
@@ -1206,7 +1066,6 @@ export class OperationLedger {
       : parseColumn(DelegationRecordSchema, asText(text));
   }
 
-  /** A parent's dispatches, oldest first. */
   listDelegations(parentOperationId: string): DelegationRecord[] {
     return this.db
       .prepare(
@@ -1264,7 +1123,6 @@ export class OperationLedger {
       .run(record.releasedAt, JSON.stringify(record), record.leaseId);
   }
 
-  /** Unfinished direct children, oldest first. */
   listActiveChildren(operationId: string): OperationRecord[] {
     return this.db
       .prepare(
@@ -1277,16 +1135,10 @@ export class OperationLedger {
       .map(toRecord);
   }
 
-  /** Unfinished work last run by an earlier process, oldest first. */
-  /**
-   * Run several ledger writes as one transaction: all of them commit, or
-   * none does. Writes that already run in a transaction join it.
-   */
   atomically<T>(run: () => T): T {
     return this.transaction(run);
   }
 
-  /** The last state a source recorded for a subject, or null. */
   sourceHead(source: string, subject: string): string | null {
     const head = this.db
       .prepare(
@@ -1296,10 +1148,6 @@ export class OperationLedger {
     return head === undefined ? null : asText(head);
   }
 
-  /**
-   * Record the state a source has seen for a subject. Call it with
-   * {@link atomically} together with the work that state started.
-   */
   recordSourceHead(source: string, subject: string, head: string): void {
     this.transaction(() => {
       this.db
@@ -1313,11 +1161,6 @@ export class OperationLedger {
     });
   }
 
-  /**
-   * The status an operation had when a restart interrupted it, read from its
-   * latest reconciliation that did not find it already paused. Null once
-   * compaction pruned that event.
-   */
   statusBeforeRestart(operationId: string): OperationStatus | null {
     const previous = this.db
       .prepare(
@@ -1332,11 +1175,6 @@ export class OperationLedger {
       : asStatus(previous);
   }
 
-  /**
-   * Unfinished work of earlier runs, oldest first. The ledger owner's
-   * current run is not one: its process decides when it next claims the
-   * ledger (CAN-6986 L3).
-   */
   listInterrupted(): OperationRecord[] {
     return this.db
       .prepare(
@@ -1349,7 +1187,6 @@ export class OperationLedger {
       .map(toRecord);
   }
 
-  /** Unfinished work of these kinds, oldest first. */
   listUnfinished(kinds: readonly string[]): OperationRecord[] {
     if (kinds.length === 0) return [];
     return this.db
@@ -1363,11 +1200,6 @@ export class OperationLedger {
       .map(toRecord);
   }
 
-  /**
-   * One page of unfinished work of some kinds or under one parent, in
-   * accept order (CAN-6986 L3), resuming after `after`, the previous
-   * page's `next`.
-   */
   listUnfinishedPage(query: OperationUnfinishedQuery): OperationUnfinishedPage {
     const where = ["status IN ('queued', 'running', 'paused')"];
     const values: SQLInputValue[] = [];
@@ -1457,7 +1289,6 @@ export class OperationLedger {
     };
   }
 
-  /** The newest event sequence; 0 before the first event. */
   eventsHead(): number {
     const row = this.db
       .prepare(
@@ -1467,7 +1298,6 @@ export class OperationLedger {
     return row ? asInteger(row.seq) : 0;
   }
 
-  /** A cursor at or after this sequence can resume without a gap. */
   eventsResumableFrom(): number {
     return Number(this.meta('events_pruned_through'));
   }
@@ -1485,16 +1315,6 @@ export class OperationLedger {
       .map(toEvent);
   }
 
-  /**
-   * One bounded batch, at open and every 100 writes: outcomes finished
-   * longer ago than the retry window are dropped, and so are their events.
-   * Receipts and terminal states are kept. Unfinished work is ineligible.
-   *
-   * With `pruneIdentities` (the every-100-writes run, never the one at
-   * open), it also deletes up to one batch of settled trees under
-   * {@link OPERATION_LEDGER_PRUNABLE_ROOT_KINDS} finished longer ago than
-   * the identity retention horizon.
-   */
   compact(options: { pruneIdentities?: boolean } = {}): number {
     const cutoff = new Date(this.clock() - this.retryWindowMs).toISOString();
     const expired = this.transaction(() => {
@@ -1519,11 +1339,6 @@ export class OperationLedger {
     return expired;
   }
 
-  /**
-   * Delete whole settled trees whose root kind is prunable, newest row
-   * finished before the horizon. Runs as its own transaction, after the
-   * caller's commits: a failure here never fails that write.
-   */
   private pruneSettledTrees(): void {
     if (this.db.isTransaction) return;
     const kinds = OPERATION_LEDGER_PRUNABLE_ROOT_KINDS;
@@ -1586,7 +1401,6 @@ export class OperationLedger {
           )
           .run(...ids, ...ids);
         this.deleteEvents(ids);
-        // Children first: each statement is checked against the foreign keys.
         let remaining = ids.length;
         while (remaining > 0) {
           const removed = Number(
@@ -1617,26 +1431,21 @@ export class OperationLedger {
       this.onIdentityRetention?.({ status: 'pruned', operations: deleted });
   }
 
-  /**
-   * Whether retention's indexes exist. A ledger created before them gets
-   * them here, in a batch that then prunes nothing: retention never scans
-   * the table in their place, and the build stays off the open path.
-   */
   private ensureRetentionIndexes(): boolean {
-    const missing = OPERATION_LEDGER_RETENTION_INDEXES.filter(
-      (index) =>
-        this.db
-          .prepare(
-            `SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?`,
-          )
-          .get(index.name) === undefined,
-    );
-    if (missing.length === 0) {
-      this.retentionIndexesReady = true;
-      return true;
-    }
     const started = performance.now();
     try {
+      const missing = OPERATION_LEDGER_RETENTION_INDEXES.filter(
+        (index) =>
+          this.db
+            .prepare(
+              `SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?`,
+            )
+            .get(index.name) === undefined,
+      );
+      if (missing.length === 0) {
+        this.retentionIndexesReady = true;
+        return true;
+      }
       this.transaction(() => {
         for (const index of missing) this.db.exec(index.create);
       });
@@ -1652,7 +1461,6 @@ export class OperationLedger {
     return false;
   }
 
-  /** Drop these finished operations' outcomes and their events. */
   private expireOutcomes(ids: readonly string[]): void {
     const list = ids.map(() => '?').join(', ');
     this.db
@@ -1664,12 +1472,8 @@ export class OperationLedger {
     this.deleteEvents(ids);
   }
 
-  /** Delete these operations' events and raise the resumable floor. */
   private deleteEvents(ids: readonly string[]): void {
     const list = ids.map(() => '?').join(', ');
-    // A cursor below any deleted event would miss it on resume, so the
-    // resumable floor is the newest deleted sequence, not the end of a
-    // contiguous gap.
     const pruned = this.db
       .prepare(
         `SELECT MAX(sequence) AS sequence FROM operation_events
@@ -1801,7 +1605,6 @@ export class OperationLedger {
     };
   }
 
-  /** The supplied reference when valid, else a new one. */
   private failureReference(
     operationId: string,
     options: OperationFailureWriteOptions,
@@ -1818,7 +1621,6 @@ export class OperationLedger {
     return createErrorReferenceId();
   }
 
-  /** Whether the file has the column yet; a kept schema adds it on migrate. */
   private storesErrorReferences(): boolean {
     this.errorReferenceColumn ||= hasErrorReferenceIdColumn(this.db);
     return this.errorReferenceColumn;
@@ -1868,7 +1670,6 @@ export class OperationLedger {
   }
 
   private transaction<T>(run: () => T): T {
-    // A step of a larger transaction commits with it.
     if (this.db.isTransaction) return run();
     this.db.exec('BEGIN IMMEDIATE');
     try {

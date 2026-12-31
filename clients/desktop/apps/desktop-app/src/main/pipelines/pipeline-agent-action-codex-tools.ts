@@ -7,13 +7,6 @@ import type {
   PipelineAgentActionToolKey,
 } from '../canopy-tools/pipeline-agent-actions';
 
-/*
- * A Codex pipeline step's agent action tools (CAN-7742), merged with its
- * Ledger tools: Codex takes one host tool policy per turn. Kept apart from
- * the shared leaf module so that stays free of Codex imports.
- */
-
-/** What the merge uses of the attempt's agent action seam. */
 export interface PipelineAgentActionCodexSeam {
   readonly definitions: readonly PipelineAgentActionToolDefinition[];
   authorize(
@@ -27,7 +20,6 @@ export interface PipelineAgentActionCodexSeam {
   ): Promise<{ readonly text: string; readonly isError?: boolean }>;
 }
 
-/** The two restricted specs as Codex dynamic tools. */
 export function pipelineAgentActionCodexSpecs(
   definitions: readonly PipelineAgentActionToolDefinition[],
 ): DynamicToolSpec[] {
@@ -40,13 +32,6 @@ export function pipelineAgentActionCodexSpecs(
   );
 }
 
-/**
- * The Ledger specs and policy plus the action tools. Calls route by tool
- * name: Ledger tools to the Ledger policy, the two action tools to the seam
- * after the same thread and namespace checks and the step's approval, and
- * any other name is refused. `isLive` reports whether the attempt is still
- * open; a call after it closes runs nothing.
- */
 export function pipelineAgentActionCodexPolicy(
   ledger: {
     readonly specs: DynamicToolSpec[];

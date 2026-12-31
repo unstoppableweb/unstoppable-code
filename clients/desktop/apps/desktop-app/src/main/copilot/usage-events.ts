@@ -1,4 +1,3 @@
-/** Account changes invalidate cached quotas before old requests can finish. */
 const listeners = new Set<(ready: boolean) => void>();
 
 export function onCopilotUsageChanged(

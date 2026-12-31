@@ -17,26 +17,13 @@ import {
   type CloudProjectMatchResponse,
 } from '@canopy/protocol/memory-sync';
 
-/*
- * The cloud project identity routes (CAN-5189) as a typed client for the
- * desktop binding (CAN-5190). The transport is injected, so the binding runs
- * the same against the real Cloud client and a test double. Every response is
- * parsed with its protocol schema; a body that does not parse is an error.
- */
-
-/** The Cloud credential a request goes out with, captured once per operation. */
 export interface CloudProjectCredentials {
   readonly baseUrl: string;
   readonly apiKey: string;
 }
 
-/** The account a request goes out under (the consent fence's). */
 export interface CloudProjectRequestContext {
   readonly credentials: CloudProjectCredentials;
-  /**
-   * Awaited before every network attempt, the transport's retries included;
-   * a rejection sends nothing more.
-   */
   readonly beforeRequest: () => Promise<void>;
 }
 
@@ -53,7 +40,6 @@ const ClaimResponseSchema = z.looseObject({
   operationId: z.uuid(),
   fencingGeneration: z.int().min(0),
   state: z.enum(['CLAIMED', 'READY', 'DETACHED', 'ACCESS_REVOKED']),
-  /** The feed position when the claim was answered; older servers omit it. */
   eventsCursor: CloudProjectEventCursorSchema.optional(),
 });
 export type CloudProjectClaim = z.output<typeof ClaimResponseSchema>;
@@ -107,21 +93,15 @@ export interface CloudProjectClient {
     selection: CloudProjectInstanceSelection,
     context?: CloudProjectRequestContext,
   ): Promise<CloudProjectInstanceSelection>;
-  /** Events after the opaque `after` cursor; null reads from the first event. */
   events(
     projectId: string,
     after: string | null,
     context?: CloudProjectRequestContext,
   ): Promise<CloudProjectLifecycleEventsPage>;
-  /** The account's Personal cloud projects with this installation's setups. */
   list(
     device: { deviceId: string; installationGeneration: number },
     context?: CloudProjectRequestContext,
   ): Promise<CloudProjectList>;
-  /**
-   * Release this device's setup of a project. With a fence, only the claim
-   * it names while still pending; a newer claim of the instance stays.
-   */
   detach(
     instanceId: string,
     fence?: Pick<CloudProjectClaim, 'operationId' | 'fencingGeneration'>,

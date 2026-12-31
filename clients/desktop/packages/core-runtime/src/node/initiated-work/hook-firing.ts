@@ -3,6 +3,7 @@ import {
   isHookKeyPaused,
   type CanopyErrorPayload,
   type CanopyWorkspaceScope,
+  type HookRunCause,
   type InitiatedWorkGate,
   type InitiatedWorkHookOriginContext,
   type OperationOrigin,
@@ -21,25 +22,12 @@ import type {
   InitiatedWorkSubmission,
 } from './engine';
 
-/*
- * Hooks as a source of the initiated-work engine (CAN-4146). Every hook
- * firing, whatever started it (a pull request advance, a pre-commit failure,
- * a manual or Portal run, a restart's recovery), comes through `fire`, which
- * decides its gates in one place: the worktree's pause unless the request
- * explicitly bypasses it, the split lock, the deletion fence, and the
- * project's saved owner read when the hook fires. A paused firing is
- * recorded as a skipped run. Firings for one target reach the engine in
- * the order they were fired, whatever their reads cost.
- */
-
 export type HookProjectOwner = InitiatedWorkHookOriginContext['projectOwner'];
 
-/** Whether a worktree's pause applies to a firing. */
 export type HookPausePolicy = NonNullable<
   InitiatedWorkHookOriginContext['pause']
 >;
 
-/** The hook a firing names; known before its actions are read. */
 export interface HookRef {
   readonly hookKey: string;
   readonly triggerName: string;
@@ -47,7 +35,6 @@ export interface HookRef {
   readonly repoId?: string;
 }
 
-/** The action fields the owner gates consult; hosts keep their own type. */
 export interface HookActionRef {
   readonly type: string;
   readonly executionContext?: string;
@@ -55,36 +42,25 @@ export interface HookActionRef {
 
 export const HOOK_PAUSED_MESSAGE = 'This hook is paused in this worktree.';
 
-/** The code of a skip whose worktree pause state could not be read (CAN-7094). */
 export const HOOK_PAUSE_UNKNOWN_CODE =
   'core.initiatedWork.gate.pauseUnknown' satisfies InitiatedWorkSkipCode;
 
 export const HOOK_PAUSE_UNKNOWN_MESSAGE =
   "This hook was skipped because this worktree's paused hooks could not be read.";
 
-/** A worktree's paused hook keys, or `unknown` when they could not be read. */
 type HookPauseState = ReadonlySet<string> | 'unknown';
 
-/** What the hook source reads from its host. Every effect stays there. */
 export interface HookFiringHost {
-  /**
-   * The hook keys paused in a worktree. Throws when they can't be read; an
-   * enforced firing is then skipped as `pause state unknown`, never run.
-   */
   pausedHookKeys(
     workspaceId: string,
     worktreeId: string,
   ): Promise<ReadonlySet<string>>;
-  /** Throws the host's error while a split holds the worktree. */
   assertNotSplitLocked(workspaceId: string, worktreeId: string): void;
-  /** Throws the host's error while the worktree is archived or deleted. */
   assertStartAllowed(workspaceId: string, worktreeId: string): void;
-  /** The project's saved owner; `unknown` when it cannot be read. */
   projectOwner(
     workspaceId: string,
     worktreeId: string,
   ): Promise<HookProjectOwner>;
-  /** The operation owner of a run in a project without an organization. */
   readonly localAuthorityId: string;
 }
 
@@ -94,21 +70,14 @@ export interface HookFireRequest<T> {
   readonly hook: HookRef;
   readonly invocation: InitiatedWorkHookOriginContext['invocation'];
   readonly pause: HookPausePolicy;
-  /** The firing's stable identity; a repeat answers with the recorded run. */
+  readonly cause?: HookRunCause;
   readonly occurrenceKey?: string;
-  /** The run's operation when the firing was accepted with its state (CAN-4145). */
   readonly acceptedOperationId?: string;
-  /**
-   * Read the hook's actions and build its run. Called after the gates that
-   * need no configuration (pause and split lock) let the firing through.
-   */
   prepare(): Promise<HookFirePreparation<T>>;
 }
 
 export type HookFirePreparation<T> =
-  /** The trigger has no actions here; nothing runs and nothing is recorded. */
   | { kind: 'unconfigured'; value: T }
-  /** A precondition of the source stopped the firing, such as an active PR. */
   | {
       kind: 'refused';
       gate: InitiatedWorkGate;
@@ -118,7 +87,6 @@ export type HookFirePreparation<T> =
   | ({
       kind: 'ready';
       actions: readonly HookActionRef[];
-      /** The pull request whose snapshot the run reads, when it has one. */
       pullRequest?: { repository: string; number: number };
     } & Pick<InitiatedWorkRequest<T>, 'client' | 'onQueued' | 'execute'>);
 
@@ -126,14 +94,13 @@ export type HookFireResult<T> =
   | InitiatedWorkSubmission<T>
   | { disposition: 'unconfigured'; value: T };
 
-/** One firing a source accepts with the state that fired it. */
 export interface HookFiringAdmission {
   readonly hook: HookRef;
   readonly occurrenceKey: string;
+  readonly cause?: HookRunCause;
   readonly pullRequest?: { repository: string; number: number };
 }
 
-/** A queued or running hook run, or a firing still being admitted. */
 export interface LiveHookRun {
   readonly operationId: string | null;
   readonly scope: CanopyWorkspaceScope;
@@ -145,12 +112,6 @@ interface PendingFiring extends LiveHookRun {
   readonly controller: AbortController;
 }
 
-/**
- * A place in a target's admission order. `ready` is set once its holder
- * decided what to hand the engine; it is called when the place reaches the
- * head of its target, and the holder releases the place once the engine
- * has the work.
- */
 interface AdmissionSlot {
   ready: (() => void) | null;
   turn: boolean;
@@ -170,7 +131,6 @@ function scopeOf(
   };
 }
 
-/** Hooks for one repo target of a worktree run one at a time. */
 export function hookTargetKey(
   workspaceId: string,
   worktreeId: string,
@@ -179,7 +139,6 @@ export function hookTargetKey(
   return `${workspaceId}\0${worktreeId}\0${hook.target}\0${hook.repoId ?? ''}`;
 }
 
-/** The pause policy a recorded hook run was fired under. */
 export function recordedHookPause(
   context: InitiatedWorkHookOriginContext,
 ): HookPausePolicy {
@@ -222,12 +181,6 @@ export class HookFiring {
   private readonly engine: InitiatedWorkEngine;
   private readonly host: HookFiringHost;
   private readonly pending = new Set<PendingFiring>();
-  /**
-   * Each target's firings in the order they were fired. A firing reaches
-   * the engine once it and every earlier firing for its target decided
-   * their gates, in the same turn, so firings made together are queued
-   * together.
-   */
   private readonly admissions = new Map<string, AdmissionSlot[]>();
 
   constructor(options: { engine: InitiatedWorkEngine; host: HookFiringHost }) {
@@ -239,10 +192,6 @@ export class HookFiring {
     return this.engine;
   }
 
-  /**
-   * Fire a hook. Resolves once its run ends, or at once when a gate stops
-   * it, it is a duplicate, or its trigger has nothing to run.
-   */
   fire<T>(request: HookFireRequest<T>): Promise<HookFireResult<T>> {
     const scope = scopeOf(
       request.workspaceId,
@@ -266,23 +215,11 @@ export class HookFiring {
     return this.admit(request, { scope, targetKey, pending, slot });
   }
 
-  /**
-   * Accept the firings a source detected with the state that fired them, in
-   * one ledger transaction (CAN-4145). A paused hook is recorded as skipped
-   * there and never started; the others start through {@link fire} with
-   * their accepted operation.
-   */
   async acceptOccurrence(input: {
     workspaceId: string;
     worktreeId: string;
     head: { source: string; subject: string; value: string };
     firings: readonly HookFiringAdmission[];
-    /**
-     * Called synchronously after the pause, owner and admission-slot waits,
-     * and again by the engine right before its ledger admission. A throw
-     * submits nothing and rejects with it: the source's observation no
-     * longer stands (CAN-9912).
-     */
     beforeSubmit?: () => void;
   }): Promise<InitiatedWorkAcceptance[]> {
     const targetKeys = new Set(
@@ -290,8 +227,6 @@ export class HookFiring {
         hookTargetKey(input.workspaceId, input.worktreeId, firing.hook),
       ),
     );
-    // The firings take their places on their targets now, behind earlier
-    // firings still deciding their gates.
     const slots = Array.from(targetKeys, (targetKey) => ({
       targetKey,
       slot: this.takeAdmissionSlot(targetKey),
@@ -315,14 +250,13 @@ export class HookFiring {
         ),
       );
       input.beforeSubmit?.();
-      // The engine takes the accepted runs' places on their targets as it
-      // is called, so the targets can move on at once.
       accepted = this.engine.acceptOccurrence({
         head: input.head,
         ...(input.beforeSubmit && { beforeSubmit: input.beforeSubmit }),
         runs: input.firings.map((firing) => {
           const verdict = this.pauseVerdict(paused, firing.hook.hookKey);
           return {
+            ...(firing.cause ? { cause: firing.cause } : {}),
             origin: this.origin({
               hook: firing.hook,
               invocation: 'automatic',
@@ -352,13 +286,11 @@ export class HookFiring {
     return accepted;
   }
 
-  /**
-   * The gates a recovered run meets again before it resumes, with the owner
-   * read now. The run keeps the pause policy it was fired under.
-   */
   async recoveredGates(
     operation: OperationRecord,
     actions: readonly HookActionRef[],
+    checkedPause?: HookPauseState,
+    checkedOwner?: HookProjectOwner,
   ): Promise<InitiatedWorkGateCheck[]> {
     const context = InitiatedWorkHookOriginContextSchema.parse(
       operation.origin.context,
@@ -369,9 +301,9 @@ export class HookFiring {
     const pause = recordedHookPause(context);
     const [paused, projectOwner] = await Promise.all([
       pause === 'enforce'
-        ? this.readPaused(workspaceId, worktreeId)
+        ? (checkedPause ?? this.readPaused(workspaceId, worktreeId))
         : Promise.resolve(null),
-      this.host.projectOwner(workspaceId, worktreeId),
+      checkedOwner ?? this.host.projectOwner(workspaceId, worktreeId),
     ]);
     return [
       ...this.configurationFreeGates(
@@ -384,7 +316,6 @@ export class HookFiring {
     ];
   }
 
-  /** Queued and running hook runs, and firings still being admitted. */
   liveRuns(): LiveHookRun[] {
     const admitting = Array.from(this.pending, (firing) => ({
       operationId: firing.operationId,
@@ -413,11 +344,6 @@ export class HookFiring {
     return [...admitting, ...engineRuns];
   }
 
-  /**
-   * Cancel the hook runs a host selects. A firing still being admitted
-   * never starts; a queued or running run is cancelled through its
-   * operation, where any client sees it.
-   */
   async cancelWhere(
     select: (run: LiveHookRun) => boolean,
     request: OperationCancelRequest,
@@ -438,11 +364,6 @@ export class HookFiring {
     );
   }
 
-  /**
-   * Decide a firing's gates and hand it to the engine once the target's
-   * earlier firings are there, so submission keeps the order firings were
-   * made in.
-   */
   private async admit<T>(
     request: HookFireRequest<T>,
     placement: {
@@ -454,7 +375,6 @@ export class HookFiring {
   ): Promise<HookFireResult<T>> {
     const { workspaceId, worktreeId, hook } = request;
     const { pending, slot } = placement;
-    // Hands the firing to the engine in its turn.
     const enter = (
       submit: () => Promise<HookFireResult<T>>,
     ): Promise<HookFireResult<T>> =>
@@ -478,7 +398,6 @@ export class HookFiring {
     const abandoned = (): boolean =>
       pending.controller.signal.aborted &&
       request.acceptedOperationId === undefined;
-    // The owner is read when the hook fires, alongside its pause.
     const owner = this.host.projectOwner(workspaceId, worktreeId);
     owner.catch((): void => undefined);
     try {
@@ -559,7 +478,6 @@ export class HookFiring {
       );
     } catch (error) {
       if (slot.ready === null) {
-        // The firing never reached its turn; later firings go on without it.
         this.pending.delete(pending);
         this.releaseAdmissionSlot(placement.targetKey, slot);
       }
@@ -575,7 +493,6 @@ export class HookFiring {
     return slot;
   }
 
-  /** Calls `ready` once the place reaches the head of its target. */
   private awaitAdmissionTurn(
     targetKey: string,
     slot: AdmissionSlot,
@@ -627,6 +544,7 @@ export class HookFiring {
       scope: placement.scope,
       targetKey: placement.targetKey,
       gates: run.gates,
+      ...(request.cause ? { cause: request.cause } : {}),
       ...(run.client ? { client: run.client } : {}),
       ...(run.onQueued ? { onQueued: run.onQueued } : {}),
       execute: run.execute,
@@ -636,7 +554,6 @@ export class HookFiring {
       : this.engine.submit(engineRequest);
   }
 
-  /** Fails closed: a pause state that can't be read is `unknown`. */
   private async readPaused(
     workspaceId: string,
     worktreeId: string,
@@ -658,16 +575,11 @@ export class HookFiring {
         message: HOOK_PAUSE_UNKNOWN_MESSAGE,
         code: HOOK_PAUSE_UNKNOWN_CODE,
       };
-    // A bare trigger name stored by an older writer pauses its hooks too.
     return paused !== null && isHookKeyPaused(paused, hookKey)
       ? { decision: 'skipped', message: HOOK_PAUSED_MESSAGE }
       : { decision: 'passed' };
   }
 
-  /**
-   * Pause and split lock, which need nothing from the hook's configuration.
-   * `paused` is null when the request bypasses the pause.
-   */
   private configurationFreeGates(
     workspaceId: string,
     worktreeId: string,
@@ -697,12 +609,6 @@ export class HookFiring {
     ];
   }
 
-  /**
-   * The deletion fence, then the owner gates: an organization execution
-   * context runs only for a project that organization owns. The owner gate
-   * refuses when that owner cannot be read; the execution-context gate
-   * refuses another organization's context.
-   */
   private configuredGates(
     workspaceId: string,
     worktreeId: string,

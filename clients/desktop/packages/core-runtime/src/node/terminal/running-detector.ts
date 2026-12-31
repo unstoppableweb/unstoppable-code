@@ -8,20 +8,13 @@ const TERMINAL_TYPE_PROCESS_NAMES = new Set(['xterm', 'xterm-256color']);
 export interface RunningDetectorTerminalSnapshot {
   id: string;
   shellBasename: string;
-  /** Current foreground process name as reported by the PTY. */
   processName: string | null | undefined;
-  /** Last-emitted running state (used for change detection only). */
   running: boolean;
-  /** Last-emitted processName (used for change detection only). `null` when idle. */
   lastProcessName: string | null;
 }
 
 export interface RunningDetectorStore {
   getTerminalSnapshots(): Iterable<RunningDetectorTerminalSnapshot>;
-  /**
-   * Record the latest computed status for a terminal. Implementers are
-   * responsible for deduplication and for fan-out to the IPC layer.
-   */
   setTerminalStatus(
     id: string,
     running: boolean,
@@ -35,7 +28,6 @@ interface ComputeTerminalRunningStateOptions {
 
 interface RunningDetectorOptions {
   store: RunningDetectorStore;
-  /** The host OS, read at each tick. */
   platform: () => PlatformOperatingSystem | null;
   setIntervalFn?: (
     callback: () => void,
@@ -61,11 +53,6 @@ export function isTerminalTypeProcessName(
   return processName !== null && TERMINAL_TYPE_PROCESS_NAMES.has(processName);
 }
 
-// A terminal is "running" iff a foreground process other than the shell is
-// attached to the PTY. We deliberately do NOT fall back to recent-output
-// timing here: every keystroke the user types is echoed back by the shell as
-// PTY output, which would otherwise make idle-but-typed-in shells appear to
-// be running for the echo-visibility window after the last keypress.
 export function computeTerminalRunningState(
   terminal: Pick<
     RunningDetectorTerminalSnapshot,

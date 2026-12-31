@@ -1,5 +1,3 @@
-// Imported by build and release scripts under plain Node: no imports.
-
 export const CODE_GRAPH_BUILTIN_GRAMMAR_WASM = Object.freeze({
   swift: 'grammars/tree-sitter-swift.wasm',
   typescript: 'grammars/tree-sitter-typescript.wasm',

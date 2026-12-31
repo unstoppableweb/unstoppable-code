@@ -31,7 +31,6 @@ export function BackgroundTrayKindMark({
 }
 
 type TrayRowSurfaceProps = Omit<ComponentPropsWithRef<'li'>, 'className'> & {
-  /** `div` for a row outside the lists, such as View completed. */
   readonly as?: 'li' | 'div';
   readonly modal: boolean;
   readonly open: boolean;

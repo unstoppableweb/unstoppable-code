@@ -21,20 +21,6 @@ import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-id
 import { withDaemonCodeGraphRoute } from './daemon-code-graph-route-context';
 import { selectDaemonCodeGraphForMain } from './daemon-code-graph-route';
 
-/*
- * The code-graph scheduler's automatic builds as core initiated work
- * (CAN-5617). Once the scheduler has decided a worktree needs a build (its
- * fingerprint changed, or it has no completed graph), the build is one
- * `core.initiatedWork.run` with a `system` origin, and the run dispatches
- * `worker.codeGraph.build` as a background request carrying the scheduler's
- * trigger and observed fingerprint. The worker queues it in the background
- * class it always had, so queue policy is unchanged. Debounce, coalescing and
- * the fingerprint check stay with the scheduler: an unchanged fingerprint
- * starts no build and records no run. On eligible hosts the build takes the
- * daemon route (CAN-5625); the run, its gates and its outcomes stay in
- * Electron main.
- */
-
 const SCHEDULED_BUILDS_CALLER: CanopyCallerDescriptor = {
   principalId: 'desktop-code-graph-scheduler',
   clientInstanceId: 'desktop-main',
@@ -48,37 +34,21 @@ export type ScheduledCodeGraphBuildRuntime = Pick<
   'instruction' | 'initiatedWork'
 >;
 
-let runtimeForTests: ScheduledCodeGraphBuildRuntime | null = null;
-
-/** Test seam: run scheduled builds over a runtime built from real parts. */
-export function setScheduledCodeGraphBuildRuntimeForTests(
-  runtime: ScheduledCodeGraphBuildRuntime | null,
-): void {
-  runtimeForTests = runtime;
-}
-
 function activeRuntime(): ScheduledCodeGraphBuildRuntime | null {
-  return runtimeForTests ?? getActiveDesktopRuntimeIfAccepting();
+  return getActiveDesktopRuntimeIfAccepting();
 }
 
 export interface ScheduledCodeGraphBuild {
   projectId: string;
   worktreeId: string;
   trigger: Exclude<WorkerCodeGraphBackgroundBuild['trigger'], 'summary-repair'>;
-  /** The bounded signal that asked for the build, for its origin. */
   refreshSource: string;
   observedFingerprint: string;
   observedFingerprintMs: number;
-  /** The code graph is still on for the project. */
   available(): boolean;
-  /** Cleanup canceled the worktree's builds after the fingerprint was read. */
   canceled(): boolean;
 }
 
-/**
- * How a scheduled build ended. `not-started`: no runtime accepts work (the
- * app is starting or quitting), so nothing was recorded.
- */
 export type ScheduledCodeGraphBuildOutcome =
   | InitiatedWorkRunResult['status']
   | 'skipped'
@@ -128,10 +98,6 @@ async function execute(
   build: ScheduledCodeGraphBuild,
   control: InitiatedWorkRunControl,
 ): Promise<InitiatedWorkRunResult['status']> {
-  // A run cancelled before it dispatched never starts its build. Once it
-  // has, the build belongs to the worker's queue, which may share it with
-  // other callers for the worktree: the run waits for it and ends cancelled,
-  // and worker.codeGraph.build.cancel stops the build itself.
   if (control.signal.aborted) throw new Error('The run was cancelled.');
   try {
     await withDaemonCodeGraphRoute(
@@ -159,18 +125,15 @@ async function execute(
           },
           {
             caller: SCHEDULED_BUILDS_CALLER,
-            // One build per run: a retry of the run's dispatch joins it.
             metadata: { idempotencyKey: control.operationId },
           },
         ),
     );
     return 'succeeded';
   } catch (error) {
-    // A cancelled run reports its cancellation, not the build's refusal.
     if (control.signal.aborted) throw error;
     const refusal = codeGraphBuildRefusalOf(error);
     if (refusal?.code === 'worker.codeGraph.buildTimedOut') return 'timedOut';
-    // Turned off or stopped by someone else while it ran.
     if (
       refusal?.code === 'worker.codeGraph.unavailable' ||
       refusal?.code === 'worker.codeGraph.buildCanceled'
@@ -180,10 +143,6 @@ async function execute(
   }
 }
 
-/**
- * Runs one scheduled build as initiated work and resolves once it ends.
- * Never rejects: the scheduler's builds are fire-and-forget.
- */
 export async function startScheduledCodeGraphBuild(
   build: ScheduledCodeGraphBuild,
 ): Promise<ScheduledCodeGraphBuildOutcome> {
@@ -201,7 +160,6 @@ export async function startScheduledCodeGraphBuild(
         sourceId: INITIATED_WORK_CODE_GRAPH_SCHEDULER_SOURCE,
         context,
       },
-      // Local graph maintenance: the desktop authority is accountable.
       owner: { kind: 'system', id: LOCAL_DESKTOP_AUTHORITY_ID },
       scope: { workspaceId: build.projectId, worktreeId: build.worktreeId },
       targetKey: targetKey(build.projectId, build.worktreeId),
@@ -231,16 +189,10 @@ export async function startScheduledCodeGraphBuild(
         return 'not-started';
     }
   } catch {
-    // The run could not be recorded, or its executor failed after cancel;
-    // the engine recorded what it could.
     return 'failed';
   }
 }
 
-/**
- * Cancels the worktree's live scheduled-build runs, recording why on each.
- * Their worker builds are stopped by the scheduler's own cancel.
- */
 export function cancelScheduledCodeGraphBuilds(
   projectId: string,
   worktreeId: string,

@@ -11,7 +11,6 @@ export { ANTIGRAVITY_RUNTIME_VERSION } from './runtime-metadata';
 export { verifyAntigravityExecutable } from './runtime-integrity';
 export { verifyManagedExecutable } from '../managed-runtime/verification';
 
-/** Google ships the executable at the root of each platform archive. */
 export class AntigravityRuntimeInstaller extends ManagedRuntimeInstaller {
   private verifiedStamp?: string;
   constructor(options: {

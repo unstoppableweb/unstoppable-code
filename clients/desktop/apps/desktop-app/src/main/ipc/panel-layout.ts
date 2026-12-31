@@ -1,16 +1,8 @@
-/**
- * IPC handlers for per-worktree panel-layout persistence (Phase 5).
- * Thin validation + dispatch onto the existing grid/default stores and the
- * injected mode-persistence contract. Persistence implementations own all
- * file shapes and write semantics.
- */
 import {
   IPC_CHANNELS,
   isPanelLayoutSurface,
   isWorkspaceLayoutMode,
   type DeleteWorktreePanelLayoutRequest,
-  type InitializeWorktreeModeRequest,
-  type InitializeWorktreeModeResponse,
   type LoadDefaultPanelLayoutRequest,
   type LoadDefaultPanelLayoutResponse,
   type LoadWorktreeModeRequest,
@@ -24,6 +16,11 @@ import {
   type SaveWorktreePanelLayoutRequest,
   type WorkspaceLayoutMode,
 } from '@canopy/desktop-shared/types';
+import {
+  BOT_PRIMARY_SCOPE_ID,
+  botIdForProjectId,
+} from '@canopy/protocol/chat-targets';
+import { isTombstonedBotPrimaryScope } from '../bots/primary-chat';
 import { isWorkEntryWorkspace } from '../lib/workspace-registry';
 import { KeyedAsyncLock } from '../lib/keyed-async-lock';
 import { validateId } from '../lib/validation';
@@ -35,6 +32,7 @@ import {
   saveDefaultPanelLayoutInDaemon,
   saveWorktreePanelLayoutInDaemon,
 } from '../panels/daemon-panel-layout-route';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { registerIpcHandler } from './register';
 
 export interface PanelLayoutModePersistence {
@@ -54,16 +52,6 @@ export interface PanelLayoutModePersistence {
   ): Promise<void>;
 }
 
-const unconfiguredPanelLayoutModePersistence: PanelLayoutModePersistence = {
-  load: () => Promise.reject(panelLayoutModePersistenceUnavailable()),
-  initialize: () => Promise.reject(panelLayoutModePersistenceUnavailable()),
-  save: () => Promise.reject(panelLayoutModePersistenceUnavailable()),
-};
-
-function panelLayoutModePersistenceUnavailable(): Error {
-  return new Error('Panel layout mode persistence is not configured');
-}
-
 const workEntryGridLayoutOps = new KeyedAsyncLock();
 const workEntryModeLayoutOps = new KeyedAsyncLock();
 
@@ -72,7 +60,7 @@ function workEntryLayoutLockKey(projectId: string, worktreeId: string): string {
 }
 
 export function registerPanelLayoutHandlers(
-  modePersistence: PanelLayoutModePersistence = unconfiguredPanelLayoutModePersistence,
+  modePersistence: PanelLayoutModePersistence,
 ): void {
   registerIpcHandler<
     [LoadWorktreePanelLayoutRequest],
@@ -117,9 +105,6 @@ export function registerPanelLayoutHandlers(
         await save();
         return;
       }
-      // Serialize the customization check and persistence submission per Work
-      // Entry in IPC arrival order so an earlier check finishing late cannot
-      // overwrite a newer edit.
       await workEntryGridLayoutOps.run(
         workEntryLayoutLockKey(request.projectId, request.worktreeId),
         async () => {
@@ -127,9 +112,6 @@ export function registerPanelLayoutHandlers(
             await save();
             return;
           }
-          // Marked before it is written, so a rollback of a new Work Entry
-          // either sees the change and keeps the entry, or removed it first
-          // and nothing is written for it.
           if (
             await markWorkEntryCustomized(request.projectId, request.worktreeId)
           ) {
@@ -142,13 +124,16 @@ export function registerPanelLayoutHandlers(
 
   registerIpcHandler<[DeleteWorktreePanelLayoutRequest], void>(
     IPC_CHANNELS.panelLayoutDelete,
-    async (_event, request): Promise<void> => {
+    async (event, request): Promise<void> => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
       validateId(request.projectId, 'projectId');
       validateId(request.worktreeId, 'worktreeId');
       const remove = (): Promise<void> =>
         deleteWorktreePanelLayoutInDaemon(
           request.projectId,
           request.worktreeId,
+          assertCanRemove,
         );
       if (!isWorkEntryWorkspace(request.projectId)) {
         await remove();
@@ -174,30 +159,6 @@ export function registerPanelLayoutHandlers(
     },
   );
 
-  registerIpcHandler<
-    [InitializeWorktreeModeRequest],
-    InitializeWorktreeModeResponse
-  >(
-    IPC_CHANNELS.panelLayoutInitializeMode,
-    async (_event, request): Promise<InitializeWorktreeModeResponse> => {
-      validateId(request.projectId, 'projectId');
-      validateId(request.worktreeId, 'worktreeId');
-      const validatedMode = validateWorkspaceLayoutMode(request.mode);
-      const run = async (): Promise<InitializeWorktreeModeResponse> => ({
-        mode: await modePersistence.initialize(
-          request.projectId,
-          request.worktreeId,
-          validatedMode,
-        ),
-      });
-      if (!isWorkEntryWorkspace(request.projectId)) return run();
-      return workEntryModeLayoutOps.run(
-        workEntryLayoutLockKey(request.projectId, request.worktreeId),
-        run,
-      );
-    },
-  );
-
   registerIpcHandler<[SaveWorktreeModeRequest], SaveWorktreeModeResponse>(
     IPC_CHANNELS.panelLayoutSaveMode,
     async (_event, request): Promise<SaveWorktreeModeResponse> => {
@@ -208,8 +169,6 @@ export function registerPanelLayoutHandlers(
         await modePersistence.save(request.projectId, request.worktreeId, mode);
         return;
       }
-      // Serialize the customization check and mode submission per Work Entry
-      // in IPC arrival order; see panelLayoutSave.
       await workEntryModeLayoutOps.run(
         workEntryLayoutLockKey(request.projectId, request.worktreeId),
         async () => {
@@ -266,12 +225,6 @@ function validateWorkspaceLayoutMode(value: unknown): WorkspaceLayoutMode {
   return value;
 }
 
-/**
- * Existing unmigrated panel persistence owns these entry-local UI changes.
- * Marks the Work Entry customized before its change is written; false only
- * when the entry is proven gone (a rollback removed it), so nothing is
- * written for it.
- */
 async function markWorkEntryCustomized(
   projectId: string,
   entryId: string,
@@ -281,5 +234,11 @@ async function markWorkEntryCustomized(
     await import('../lib/cowork-work-entries');
   if (await updateWorkEntry(projectId, entryId, { hasUserChanges: true }))
     return true;
-  return (await readWorkEntryRegistryRowState(projectId, entryId)) !== 'absent';
+  if ((await readWorkEntryRegistryRowState(projectId, entryId)) !== 'absent')
+    return true;
+  return (
+    entryId === BOT_PRIMARY_SCOPE_ID &&
+    botIdForProjectId(projectId) !== null &&
+    !isTombstonedBotPrimaryScope(projectId, entryId)
+  );
 }

@@ -17,14 +17,11 @@ import {
   type HomeGetCoworkRootRequest,
 } from '@canopy/desktop-shared/types';
 import { getCoworkWorkspaceRootDir } from '../lib/paths';
-import { chatSurfaceUsesGlobalPluginDefaults } from '@canopy/desktop-shared/lib/effective-plugin-selections';
-import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import {
   isWorkspaceTargetRemovalPending,
   subscribeWorkspaceTargetRemoval,
 } from '../lib/workspace-target-exclusion';
 
-/** The configuration composer's discovery scope: no chat of this id exists. */
 export const CONFIGURATION_COMPOSER_DISCOVERY_CHAT_ID =
   'configuration-composer-discovery';
 import { ensureAppAdvisorHomeScaffold } from '../lib/app-advisor-workspace';
@@ -54,21 +51,10 @@ import {
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
 
-/**
- * True when `repoId` scopes a multi-repo target to a child repo rather than
- * the workspace root (`undefined` and the `WORKSPACE_ROOT_REPO_ID` sentinel
- * both mean "project root").
- */
 function isChildRepoScope(repoId: string | undefined): repoId is string {
   return repoId !== undefined && repoId !== WORKSPACE_ROOT_REPO_ID;
 }
 
-/**
- * CAN-9912 G2b: who may have main send a Home baseline's shadow on its own
- * session. Only main's window for this exact IPC sender, or a paired
- * controller's bridge bound to it, is admitted; read-only and fence-reserved
- * projects are refused. A refusal sends nothing, and nothing runs in process.
- */
 function admitShadowLeg(
   caller: CanopyCallerDescriptor | undefined,
   senderId: number | undefined,
@@ -110,14 +96,6 @@ function shadowRefusal(
   });
 }
 
-/**
- * `home:discover-environment` (CAN-9912): keeps only input validation and the
- * native Electron window/bridge admission gate for baseline targets in main,
- * then delegates target resolution, 5-minute TTL caching, baseline shadow
- * ensure, and Claude/Codex provider discovery to core-daemon
- * (`core.workspace.homeEnvironment.discover`). Nothing spawns or caches in
- * Electron main.
- */
 export async function handleHomeDiscoverEnvironment(
   request: HomeDiscoverEnvironmentRequest,
   workspaceRead?: WorkspaceReadIpcOptions,
@@ -148,8 +126,6 @@ export async function handleHomeDiscoverEnvironment(
     await guardBotEntry(request.workspaceId);
     admitShadowLeg(workspaceRead?.caller, senderId, request.workspaceId);
   }
-  // Main owns worktree removal: a retiring target is never sent, and its
-  // removal aborts the daemon request (and with it the provider) mid-run.
   const target = request.target;
   if (
     target.kind === 'worktree' &&
@@ -196,13 +172,6 @@ function handleGetCoworkRoot(request: HomeGetCoworkRootRequest): string {
   return getCoworkWorkspaceRootDir(request.workspaceId);
 }
 
-/**
- * `home:file-index` (CAN-9912 G3). A worktree is `file-index:get`'s own
- * walk, scoped to a child repo before the cap; a baseline is the daemon's
- * `core.workspace.baselineFileIndex.get`, admitted here first; the cowork
- * folder is `core.workspace.coworkFileIndex.get` (Ruling 08:25). None walks
- * in main.
- */
 export async function handleHomeFileIndex(
   request: HomeFileIndexRequest,
   route: {
@@ -239,15 +208,6 @@ export async function handleHomeFileIndex(
   );
 }
 
-/**
- * `configuration-composer:advisor-environment` (CAN-9909): the Orchestrator
- * configuration composer's environment, served by core-daemon on every
- * desktop platform. The home scaffold (`core.appAdvisor.instructions.scaffold`),
- * provider discovery with the advisor's effective plugin selections
- * (`core.workspace.worktreeEnvironment.discover`) and the home's file index
- * (`core.appAdvisor.fileIndex.get`) all run there; main only validates the
- * request and joins the two answers. Nothing walks or spawns in main.
- */
 export async function handleConfigurationComposerAdvisorEnvironment(
   request: Omit<
     ConfigurationComposerAdvisorEnvironmentRequest,
@@ -265,25 +225,14 @@ export async function handleConfigurationComposerAdvisorEnvironment(
     throw new Error('Unsupported App Advisor discovery provider.');
   }
   await ensureAppAdvisorHomeScaffold();
-  const cwd = resolveWorktreeCwd(
-    APP_ADVISOR_PROJECT_ID,
-    APP_ADVISOR_WORKTREE_ID,
-  );
   const [discovery, repos] = await Promise.all([
     request.providerType
       ? runProviderDiscovery({
-          cwd,
           providerType: request.providerType,
           projectId: APP_ADVISOR_PROJECT_ID,
           worktreeId: APP_ADVISOR_WORKTREE_ID,
-          // A valid id (lowercase alphanumeric and hyphens): the daemon
-          // validates every chat id it is sent.
           chatId: CONFIGURATION_COMPOSER_DISCOVERY_CHAT_ID,
           pluginSelections: request.pluginSelections,
-          applyGlobalDefaults: chatSurfaceUsesGlobalPluginDefaults(
-            APP_ADVISOR_PROJECT_ID,
-          ),
-          signal: new AbortController().signal,
         })
       : Promise.resolve(null),
     readAppAdvisorFileIndexInDaemon(),
@@ -303,7 +252,6 @@ export function registerHomeSurfaceHandlers(runtime: {
   >(IPC_CHANNELS.configurationComposerAdvisorEnvironment, (_event, request) =>
     handleConfigurationComposerAdvisorEnvironment(request),
   );
-  // ---- Branch targets (worker.git.branch.list) ----
   registerIpcHandler<[HomeBranchTargetsRequest], HomeBranchTargetsResponse>(
     IPC_CHANNELS.homeListBranchTargets,
     (event, request) =>

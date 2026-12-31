@@ -5,14 +5,21 @@ import { isStorageOutcomeUnknownError } from '../../storage/outcome-unknown';
 import {
   BOT_APPROVALS_VERSION,
   BOT_MODE_EXCEPTIONS_VERSION,
+  BOT_UPLOAD_RULES_VERSION,
   BotApprovalFileSchema,
   BotModeExceptionsFileSchema,
+  BotUploadRulesFileSchema,
+  type BotApprovalRemoveRuleParams,
+  type BotApprovalRemoveRuleResult,
   type BotApprovalRequest,
   type BotApprovalRow,
   type BotModeException,
+  type BotUploadRule,
 } from '@canopy/protocol/canopy-core';
 import {
   addBotModeException,
+  addBotUploadRule,
+  removeBotRule,
   answerApproval,
   claimApproval,
   markApprovalNoticesDelivered,
@@ -28,11 +35,6 @@ import {
   writeBotFileAtomically,
 } from './registry-store';
 
-/**
- * The store can't be read or written. Nothing is granted while it is: the
- * gate refuses with `approval_unavailable`. `outcomeUnknown` is a write
- * whose rename may have landed.
- */
 export class BotApprovalStoreError extends Error {
   constructor(readonly outcomeUnknown: boolean) {
     super('Bot approvals are unavailable');
@@ -42,22 +44,16 @@ export class BotApprovalStoreError extends Error {
 
 export interface BotApprovalStoreDependencies {
   filePath: string;
-  /** Mode exceptions (S6d); `bot-mode-exceptions.json` beside `filePath`. */
   exceptionsFilePath?: string;
+  uploadRulesFilePath?: string;
   now: () => Date;
   log: (message: string, error: unknown) => void;
   newId?: () => string;
-  /**
-   * The host's folder flush for durable writes (CAN-10870). Default
-   * `syncBotDirectory` with no host OS, which Windows refuses to flush.
-   */
   syncDirectory?: (directoryPath: string) => Promise<void>;
-  /** Test seam for a write that fails before or after it lands. */
   writeAtomically?: (filePath: string, contents: string) => Promise<void>;
 }
 
 export interface BotApprovalStore {
-  /** The gate's write for a `needs_approval` call (D0 §4). */
   resolve(
     request: BotApprovalRequest,
     toolUseId: string | null,
@@ -68,25 +64,16 @@ export interface BotApprovalStore {
   answer(
     request: Parameters<typeof answerApproval>[1],
   ): Promise<BotApprovalAnswer>;
-  /** Every current row, lapsed ones already expired. */
   list(): Promise<BotApprovalRow[]>;
-  /**
-   * The mode exceptions (S6d). Read without the lock: every write is an
-   * atomic rename made under the approvals lock, the only writer.
-   */
   exceptions(): Promise<BotModeException[]>;
-  /** Notices the Bot has not been sent yet, oldest first (R8). */
+  uploadRules(): Promise<BotUploadRule[]>;
+  removeRule(
+    target: BotApprovalRemoveRuleParams['rule'],
+  ): Promise<BotApprovalRemoveRuleResult>;
   undeliveredNotices(): Promise<{ noticeId: string; row: BotApprovalRow }[]>;
   markNoticesDelivered(noticeIds: readonly string[]): Promise<void>;
 }
 
-/**
- * One store for every pending approval and grant (R1). Each call is one run
- * under the cross-process file lock: reread and validate the file, lapse
- * expired rows, apply one transition, write atomically. The lock, not the
- * process, makes it the single writer: the daemon and main's in-process
- * fallback may both hold a store over the same file.
- */
 export function createBotApprovalStore(
   dependencies: BotApprovalStoreDependencies,
 ): BotApprovalStore {
@@ -103,22 +90,18 @@ export function createBotApprovalStore(
   const exceptionsFilePath =
     dependencies.exceptionsFilePath ??
     join(dirname(dependencies.filePath), 'bot-mode-exceptions.json');
+  const uploadRulesFilePath =
+    dependencies.uploadRulesFilePath ??
+    join(dirname(dependencies.filePath), 'bot-upload-rules.json');
+  const newRuleId = (): string => `bot_upload_rule_${randomUUID()}`;
   let queue: Promise<void> = Promise.resolve();
 
   function log(message: string, error: unknown): void {
     try {
       dependencies.log(message, error);
-    } catch {
-      // Logging never changes an outcome.
-    }
+    } catch {}
   }
 
-  /**
-   * Reads one of the store's files and validates it. A garbled file never
-   * grants: this call fails, and under the lock (`setAside`) the file is
-   * set aside, so the next call starts empty (open requests are asked
-   * again; exceptions are gone). A newer build's file is never written over.
-   */
   async function readChecked<T>(
     file: {
       path: string;
@@ -203,10 +186,19 @@ export function createBotApprovalStore(
       setAside,
     );
 
-  /**
-   * Checked like a read, so a bad write (an extra field, an id out of
-   * bounds) is refused here instead of making the whole file unreadable.
-   */
+  const loadUploadRules = (setAside = true): Promise<BotUploadRule[]> =>
+    readChecked(
+      {
+        path: uploadRulesFilePath,
+        label: 'Bot upload rules',
+        version: BOT_UPLOAD_RULES_VERSION,
+        parse: (decoded) =>
+          BotUploadRulesFileSchema.safeParse(decoded).data?.rules,
+      },
+      [],
+      setAside,
+    );
+
   async function writeChecked(
     path: string,
     label: string,
@@ -235,7 +227,30 @@ export function createBotApprovalStore(
     );
   }
 
-  /** Runs `body` alone under the approvals lock. */
+  async function saveExceptions(
+    exceptions: readonly BotModeException[],
+  ): Promise<void> {
+    const contents = { version: BOT_MODE_EXCEPTIONS_VERSION, exceptions };
+    await writeChecked(
+      exceptionsFilePath,
+      'Bot mode exceptions',
+      BotModeExceptionsFileSchema.safeParse(contents),
+      contents,
+    );
+  }
+
+  async function saveUploadRules(
+    rules: readonly BotUploadRule[],
+  ): Promise<void> {
+    const contents = { version: BOT_UPLOAD_RULES_VERSION, rules };
+    await writeChecked(
+      uploadRulesFilePath,
+      'Bot upload rules',
+      BotUploadRulesFileSchema.safeParse(contents),
+      contents,
+    );
+  }
+
   function locked<T>(body: (now: Date) => Promise<T>): Promise<T> {
     const attempt = (): Promise<T> =>
       withBotRegistryFileLock(dependencies.filePath, () =>
@@ -253,7 +268,6 @@ export function createBotApprovalStore(
     return result;
   }
 
-  /** Runs one transition alone; writes only when it changed a row. */
   function run<T>(
     transition: (
       rows: BotApprovalRow[],
@@ -269,13 +283,6 @@ export function createBotApprovalStore(
     });
   }
 
-  /**
-   * The person's answer (R6). Always allow (S6d) writes the answered row
-   * first, then its exception, both under the approvals lock. A lost
-   * exception write fails the call as `outcomeUnknown` with the row already
-   * approved, which grants less, never more; retrying the same answer is
-   * `ok` and writes the missing exception.
-   */
   function answer(
     request: Parameters<typeof answerApproval>[1],
   ): Promise<BotApprovalAnswer> {
@@ -290,31 +297,32 @@ export function createBotApprovalStore(
           await save(next.rows);
         return result;
       }
-      const exceptions = await loadExceptions();
-      const added = addBotModeException(exceptions, result.row, now);
-      if (added === null) {
-        // The exception list is full: nothing more is written.
+      const notEligible = (): BotApprovalAnswer => {
         const row = rows.find((r) => r.approvalId === request.approvalId);
         if (row !== undefined) return { kind: 'not_eligible', row };
         throw new BotApprovalStoreError(false);
+      };
+      if (result.row.upload !== undefined) {
+        const rules = await loadUploadRules();
+        const added = addBotUploadRule(rules, result.row, now, newRuleId);
+        if (added === null) return notEligible();
+        if (JSON.stringify(next.rows) !== JSON.stringify(rows))
+          await save(next.rows);
+        if (added.length !== rules.length)
+          await saveUploadRules(added).catch(() => {
+            throw new BotApprovalStoreError(true);
+          });
+        return result;
       }
+      const exceptions = await loadExceptions();
+      const added = addBotModeException(exceptions, result.row, now);
+      if (added === null) return notEligible();
       if (JSON.stringify(next.rows) !== JSON.stringify(rows))
         await save(next.rows);
-      if (added.length !== exceptions.length) {
-        const contents = {
-          version: BOT_MODE_EXCEPTIONS_VERSION,
-          exceptions: added,
-        };
-        await writeChecked(
-          exceptionsFilePath,
-          'Bot mode exceptions',
-          BotModeExceptionsFileSchema.safeParse(contents),
-          contents,
-        ).catch(() => {
-          // The answered row is on disk: the outcome is a partial write.
+      if (added.length !== exceptions.length)
+        await saveExceptions(added).catch(() => {
           throw new BotApprovalStoreError(true);
         });
-      }
       return result;
     });
   }
@@ -327,9 +335,20 @@ export function createBotApprovalStore(
     claim: (request) => run((rows, now) => claimApproval(rows, request, now)),
     answer,
     list: () => run((rows) => ({ rows, result: rows })),
-    // Unlocked: a garbled file is only set aside by a locked answer, so a
-    // late rename never moves a file an answer just wrote.
     exceptions: () => loadExceptions(false),
+    uploadRules: () => loadUploadRules(false),
+    removeRule: (target) =>
+      locked(async () => {
+        const [exceptions, rules] = await Promise.all([
+          loadExceptions(),
+          loadUploadRules(),
+        ]);
+        const next = removeBotRule(exceptions, rules, target);
+        if (!next.removed) return { kind: 'not_found' };
+        if (target.kind === 'upload') await saveUploadRules(next.rules);
+        else await saveExceptions(next.exceptions);
+        return { kind: 'removed' };
+      }),
     undeliveredNotices: () =>
       run((rows) => ({
         rows,

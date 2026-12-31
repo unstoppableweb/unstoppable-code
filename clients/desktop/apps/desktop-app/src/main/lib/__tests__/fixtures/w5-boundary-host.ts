@@ -13,7 +13,6 @@ export async function shutdownW5BoundaryHost(
       workerData.dbPath === dbPath,
   );
   await host.shutdown();
-  // Host shutdown is bounded; fixture deletion and replacement need real exit.
   await Promise.all(workers.map((worker) => worker.exited));
   expect(host.runningWorkerCount).toBe(0);
 }

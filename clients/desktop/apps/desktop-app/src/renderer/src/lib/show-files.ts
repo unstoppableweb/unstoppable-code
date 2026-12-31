@@ -85,12 +85,6 @@ function supportsRichView(file: FileContentResponse): boolean {
   );
 }
 
-/**
- * An HTML page opens rendered in the in-app browser, which loads its linked
- * styles and scripts. The sandboxed preview cannot, and is deliberately left
- * that way. Asking for source (`view: 'raw'`), a line, or annotations is
- * about the code, so those keep the file viewer.
- */
 function opensInBrowser(
   request: ShowFileRequest,
   file: FileContentResponse,
@@ -235,16 +229,9 @@ function buildAnnotations(
   return { annotations, commentThreads, quoteBytes, skipped };
 }
 
-/**
- * Main resolves the presentation before the request reaches the renderer.
- * Agent work is also rechecked against the renderer's handoff mirror, so a
- * handoff that started while this request was in flight still wins.
- */
 function presentsInBackground(payload: ShowFilesRendererRequest): boolean {
   if (payload.intent === 'user') return false;
   if (payload.presentation === 'background') return true;
-  // A file read or browser startup can outlive the requesting chat's
-  // selection. Keep the result available without taking focus back.
   const { selectedWorktree, worktreeChats } = useChatStore.getState();
   const { projectId, worktreeId, chatTabId } = payload.origin;
   if (
@@ -255,8 +242,6 @@ function presentsInBackground(payload: ShowFilesRendererRequest): boolean {
   const key = `${projectId}/${worktreeId}`;
   const chat = worktreeChats[key];
   if (chat?.activeTabId !== chatTabId) {
-    // A previous ShowFiles can focus a file beside the conversation.
-    // Only that file focus can stand in for the selected origin chat.
     if (
       !chat?.tabs.some(
         (tab) => tab.id === chat.activeTabId && tab.kind === 'file',
@@ -309,7 +294,6 @@ export async function showFilesInRenderer(
   surface: 'main' | 'app-advisor',
   options: { reuseBrowserId?: string } = {},
 ): Promise<ShowFilesRendererResult> {
-  // Main never forwards a deferred request; refuse to open one regardless.
   if (payload.intent !== 'user' && payload.presentation === 'deferred') {
     return deferredResult(payload);
   }
@@ -402,8 +386,6 @@ export async function showFilesInRenderer(
       });
       continue;
     }
-    // Videos, PDFs and Office files read as unsupported text, but the file tab
-    // previews them from their bytes.
     const previewsBytes =
       file.kind === 'unsupported' &&
       isRichDocumentRenderKind(resolveFileRenderKind({ path: file.filename }));
@@ -424,8 +406,6 @@ export async function showFilesInRenderer(
     }
 
     if (opensInBrowser(request, file)) {
-      // Opened after the file panels, below, so the browser can take focus
-      // when the page was requested first.
       pages.push({ resultIndex: results.length, absolutePath });
       results.push({
         path: request.path,
@@ -438,17 +418,15 @@ export async function showFilesInRenderer(
 
     const alreadyOpen = useChatStore
       .getState()
-      .worktreeChats[
-        `${projectId}/${worktreeId}`
-      ]?.tabs.some((tab) => tab.kind === 'file' && tab.filePath === absolutePath);
+      .worktreeChats[`${projectId}/${worktreeId}`]?.tabs.some(
+        (tab) => tab.kind === 'file' && tab.filePath === absolutePath,
+      );
     const tabId = useChatStore.getState().openFileTab(
       {
         absolutePath,
         filename: file.filename,
       },
       target,
-      // Creation itself never activates. Foreground selection happens
-      // after its canonical acknowledgement and a fresh handoff-policy check.
       { activate: false },
     );
     if (!tabId) {
@@ -489,9 +467,9 @@ export async function showFilesInRenderer(
         !alreadyOpen &&
         useChatStore
           .getState()
-          .worktreeChats[
-            `${projectId}/${worktreeId}`
-          ]?.tabs.some((tab) => tab.id === tabId)
+          .worktreeChats[`${projectId}/${worktreeId}`]?.tabs.some(
+            (tab) => tab.id === tabId,
+          )
       ) {
         useChatStore.getState().closeTab(tabId, target);
       }
@@ -614,7 +592,6 @@ export async function showFilesInRenderer(
         path: result.path,
         ok: false,
         absolutePath: page.absolutePath,
-        // Main's reason tells the agent what to do next.
         error: failure
           ? `The page could not be opened in the browser. ${failure}`
           : 'The page could not be opened in the browser.',
@@ -622,8 +599,6 @@ export async function showFilesInRenderer(
     }
   }
 
-  // The first file that opened, in request order, becomes active, unless
-  // this is background presentation, rechecked now that the opens settled.
   const firstPage = openedPages[0];
   const firstFile = opened[0];
   const firstFileIndex = firstFile
@@ -633,8 +608,6 @@ export async function showFilesInRenderer(
   const pageFirst =
     firstFileIndex === -1 ||
     (firstPage !== undefined && firstPage.resultIndex < firstFileIndex);
-  // Placement itself can select a file and change the chat store's active
-  // tab. Only activate once all results and the final focus policy are known.
   if (opened.length > 0 && originChatTabId !== undefined) {
     placeFilePanelsBesideChat(
       projectId,

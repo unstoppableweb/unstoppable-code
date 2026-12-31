@@ -251,13 +251,6 @@ export interface CoworkInstructionsStore {
   ): Promise<CoreCoworkInstructionsSaveResult>;
 }
 
-/**
- * Portable Cowork instructions store (CLAUDE.md / AGENTS.md pair), matching
- * desktop main's byte-identical observation, revision-hash, no-follow write,
- * mirror/counterpart pairing, and external-folder presence checks.
- *
- * Host platform is supplied by `PlatformServices.os` (defaults to `'linux'`).
- */
 export function createCoworkInstructionsStore(
   platform: NodeJS.Platform = 'linux',
 ): CoworkInstructionsStore {

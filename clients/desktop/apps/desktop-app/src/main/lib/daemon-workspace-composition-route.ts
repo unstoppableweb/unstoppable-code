@@ -14,24 +14,6 @@ import type { BackgroundServiceUnreachableReason } from '@canopy/desktop-shared/
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { hostPlatform, payloadOf } from './daemon-workspace-metadata-route';
 
-/**
- * `core.workspace.composition.{combine,retry,split}` on the daemon
- * (CAN-9912). No desktop host runs them, so each answers with the typed
- * refusal its page documents (CAN-5710, CAN-3823). The dispatcher checks the
- * original caller's lifecycle rule here first, because the daemon sees only
- * main's own session; an admitted call is then sent on that session, and
- * the daemon's refusal is the answer.
- *
- * The operations read and write nothing on either side. A host that isn't
- * selected, a latched or unreachable daemon, one that doesn't offer the
- * operation, or a call that never got an answer is refused in process with
- * the same handler, so the answer never depends on where it was decided.
- */
-
-/**
- * Which hosts send them to the daemon: every one. The daemon's module needs
- * no peer proof, filesystem or Git, so nothing about it is POSIX-only.
- */
 export const DAEMON_WORKSPACE_COMPOSITION_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -44,7 +26,6 @@ const COMBINE = 'core.workspace.composition.combine';
 const RETRY = 'core.workspace.composition.retry';
 const SPLIT = 'core.workspace.composition.split';
 
-/** One of the three, with the params the dispatcher already validated. */
 export type DaemonCompositionRequest =
   | { operation: typeof COMBINE; params: CoreWorkspaceCompositionCombineParams }
   | { operation: typeof RETRY; params: CoreWorkspaceCompositionRetryParams }
@@ -57,13 +38,8 @@ export interface DaemonWorkspaceCompositionClient {
 }
 
 export interface DaemonWorkspaceCompositionRouteOptions {
-  /** Test-only; production reads the host's platform. */
-  readonly platform?: PlatformOperatingSystem | null;
-  /** False while the daemon is latched unreachable: no attach is tried. */
   readonly reachable?: () => boolean;
-  /** Main's own session; throws an unreachable daemon as such. */
   readonly session: () => Promise<DaemonWorkspaceCompositionClient>;
-  /** Why an error means no daemon was reached, or null. */
   readonly unreachableReason: (
     error: unknown,
   ) => BackgroundServiceUnreachableReason | null;
@@ -71,17 +47,12 @@ export interface DaemonWorkspaceCompositionRouteOptions {
 }
 
 export interface DaemonWorkspaceCompositionRoute {
-  /**
-   * Throws the daemon's typed refusal. Resolves only when no daemon answered,
-   * so the caller refuses in process.
-   */
   refuse(
     request: DaemonCompositionRequest,
     idempotencyKey: string,
   ): Promise<void>;
 }
 
-/** The daemon accepted an operation no host can run. */
 function unexpectedResult(operation: string): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'internal',
@@ -90,12 +61,10 @@ function unexpectedResult(operation: string): CanopyOperationError {
   });
 }
 
-/** Constructing the route makes no daemon contact. */
 export function createDaemonWorkspaceCompositionRoute(
   options: DaemonWorkspaceCompositionRouteOptions,
 ): DaemonWorkspaceCompositionRoute {
-  const platform =
-    options.platform === undefined ? hostPlatform() : options.platform;
+  const platform = hostPlatform();
   const selected =
     platform !== null &&
     DAEMON_WORKSPACE_COMPOSITION_PLATFORMS[platform] === true;
@@ -140,8 +109,6 @@ export function createDaemonWorkspaceCompositionRoute(
         await send(client, request, idempotencyKey);
       } catch (error) {
         const payload = payloadOf(error);
-        // The daemon's typed answer stands. A lost one decided nothing,
-        // since none of the three has an effect: refuse in process.
         if (payload !== null) throw new CanopyOperationError(payload);
         return;
       }
@@ -152,7 +119,6 @@ export function createDaemonWorkspaceCompositionRoute(
 
 let active: DaemonWorkspaceCompositionRoute | null = null;
 
-/** Composition owns the route; an older registration cannot clear a newer one. */
 export function registerDaemonWorkspaceCompositionRoute(
   route: DaemonWorkspaceCompositionRoute,
 ): () => void {
@@ -162,11 +128,6 @@ export function registerDaemonWorkspaceCompositionRoute(
   };
 }
 
-/**
- * The dispatcher's combine, retry and split: an admitted lifecycle caller's
- * call goes to the daemon where a route is registered; everything else, and
- * any call no daemon answered, is refused by `inProcess`.
- */
 export function daemonCompositionRefusalHandlers(
   inProcess: CoreCompositionRefusalHandlers,
 ): CoreCompositionRefusalHandlers {

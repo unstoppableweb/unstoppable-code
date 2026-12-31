@@ -1,8 +1,3 @@
-/**
- * A Bot's history in the desktop UI (BOTS-24, 07-primary-chat.md › History
- * search and Handoff): which project the Search history entries narrow the
- * search to, and which chats of a Bot read "Earlier Primary · <harness>".
- */
 import {
   BOT_PRIMARY_SCOPE_ID,
   isBotProjectId,
@@ -13,14 +8,8 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { getProviderLabel } from '@/lib/providerLabels';
 
-/** The search field's placeholder while it searches one Bot's history. */
 export const BOT_HISTORY_SEARCH_PLACEHOLDER = "Search this Bot's history";
 
-/**
- * The project a Search history entry narrows the search to: the Bot project
- * of the surface the person clicked, while Bots is on. `null` hides the
- * entry. Never taken from a model or from the query.
- */
 export function botHistorySearchProjectId(
   projectId: string,
   botsEnabled: boolean,
@@ -30,14 +19,6 @@ export function botHistorySearchProjectId(
 
 type LineageTab = Pick<PersistedChatTab, 'id' | 'role' | 'forkedFrom'>;
 
-/**
- * The harness a former Primary ran on, or `null` when `tabId` is not one.
- * A handoff forks the Primary into a chat that records the harness it was
- * continued from, and only a handoff makes a chat the Primary. So walking
- * back from the current Primary through those handoff forks visits exactly
- * the earlier Primaries; an ordinary continue of another chat is never on
- * that path. A closed (archived) link ends the walk.
- */
 export function earlierPrimaryProvider(
   worktreeChats: Readonly<
     Record<string, { readonly tabs: readonly LineageTab[] } | undefined>
@@ -75,7 +56,6 @@ export function earlierPrimaryProvider(
   return null;
 }
 
-/** The label a former Primary's tab shows, for example `Earlier Primary · Claude`. */
 export function earlierPrimaryLabel(provider: AgentProviderType): string {
   return `Earlier Primary · ${getProviderLabel(provider)}`;
 }

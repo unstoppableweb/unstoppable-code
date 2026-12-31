@@ -12,8 +12,6 @@ import { useWorkspaceItemsStore } from '@/stores/workspaceItemsStore';
 
 const PREVIEW_RETRY_DELAYS_MS = [200, 400, 800, 1600];
 
-// A restored transcript can mount many messages at once. Queue their reads
-// in this renderer and back off if other callers occupy core's read slots.
 let previewTail = Promise.resolve();
 
 export function WorkflowMessageAttachments({

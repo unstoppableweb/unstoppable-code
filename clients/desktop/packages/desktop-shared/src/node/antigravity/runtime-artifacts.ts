@@ -63,7 +63,6 @@ function isAntigravityRuntimeConfig(
 function config(): AntigravityRuntimeConfig {
   if (typeof __CANOPY_ANTIGRAVITY_CLI__ !== 'undefined')
     return __CANOPY_ANTIGRAVITY_CLI__;
-  // Direct tsx/CLI development fallback; packaged builds inject only this entry.
   const manifest: unknown = createRequire(__filename)(
     '../../../../../package.json',
   );
@@ -73,15 +72,8 @@ function config(): AntigravityRuntimeConfig {
   return entry;
 }
 
-// A source-mode host can load provider modules without resolving a CLI.
-// Read the manifest only on first use, as a bundled host does with its pin.
 let metadata: AntigravityRuntimeConfig | undefined;
 
-/**
- * The pinned artifact for a host, or undefined where none is qualified. Linux
- * pins Google's glibc builds; the desktop app needs glibc, and the musl builds
- * are not pinned. Windows pins the x64 release.
- */
 export function getAntigravityRuntimeArtifact(
   platform: string = hostPlatformOperatingSystem(),
   arch: string = hostPlatformArchitecture(),
@@ -96,12 +88,6 @@ export function getAntigravityRuntimeArtifact(
   return artifact ? { version: metadata.version, ...artifact } : undefined;
 }
 
-/**
- * Whether Google subscription chats can run on this host: a pinned artifact
- * exists for it. Every launch also verifies the file it runs, by Google's
- * Developer ID signature on macOS and by the pinned executable digest on
- * Linux. Windows requires both the pinned digest and Google's signature.
- */
 export function isAntigravityPlatformSupported(
   platform: string = hostPlatformOperatingSystem(),
   arch: string = hostPlatformArchitecture(),

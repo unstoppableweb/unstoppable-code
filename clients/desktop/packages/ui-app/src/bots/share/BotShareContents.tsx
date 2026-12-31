@@ -8,6 +8,7 @@ import {
 import {
   AgentInstructionsMarkdown,
   Button,
+  ControlLabel,
   DataTableBody,
   DataTableCell,
   DataTableFrame,
@@ -16,15 +17,15 @@ import {
   DataTableRow,
   DialogModal,
   Heading,
+  Inline,
   Notice,
   NoticeButton,
 } from '@canopy/ui-shared/components';
-import { DocumentIcon, WarningIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { WarningIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   REPLAY_BLOCK_CLASS,
   REPLAY_MASK_CLASS,
 } from '@canopy/ui-shared/lib/replay-privacy';
-import { SharePanelRow } from '../../sharing/share-panel/SharePanel';
 import { BOT_SHARE_COPY } from '../bots-copy';
 import { sharedBotNeededPlugins } from './SharedBotPreview';
 import {
@@ -46,18 +47,14 @@ import {
 } from './BotShareFix';
 
 export interface BotShareContentsProps {
-  /** The copy Share would send: main's latest preview, as main hashed it. */
   readonly document: SharedBotDocument;
   readonly excluded: readonly BotShareExclusionRow[];
-  /** From `botShareProblems`: the one list the callout and table read. */
   readonly problems: readonly BotShareProblem[];
-  /** CAN-10030: Fix and Fix all, where the host can reach a helper model. */
   readonly fix?: BotShareFixPort;
 }
 
 type PreviewSection = 'instructions' | 'problems' | 'contents' | null;
 
-/** Whether the preview's "Shared with it" section has rows to show. */
 function hasSharedRows(
   document: SharedBotDocument,
   excluded: readonly BotShareExclusionRow[],
@@ -69,7 +66,6 @@ function hasSharedRows(
   );
 }
 
-/** The problems table: where each one is and what is wrong. */
 function BotShareProblemsTable({
   problems,
   fix,
@@ -121,12 +117,6 @@ function BotShareProblemsTable({
   );
 }
 
-/**
- * What a Bot's share carries, compactly (CAN-10029): an Instructions row
- * that opens them rendered, one callout for every problem, which opens the
- * same preview at its table, and one line of counts. Shared by every host
- * that shares a Bot; it shows main's preview and decides nothing.
- */
 export function BotShareContents({
   document,
   excluded,
@@ -144,7 +134,6 @@ export function BotShareContents({
   const open = (next: Exclude<PreviewSection, null>): void => {
     setSection(next);
     if (next === 'instructions') return;
-    // Scroll once the dialog has mounted its sections.
     requestAnimationFrame(() => {
       (next === 'problems' ? problemsRef : contentsRef).current?.scrollIntoView(
         { block: 'start' },
@@ -153,30 +142,29 @@ export function BotShareContents({
   };
   return (
     <div className="flex flex-col gap-2" data-testid="bot-share-contents">
-      <SharePanelRow
-        element="div"
-        icon={<DocumentIcon size="sm" aria-hidden />}
-        name={BOT_SHARE_COPY.instructions}
-        trailing={
-          empty
-            ? BOT_SHARE_COPY.instructionsEmpty
-            : BOT_SHARE_COPY.instructionLines(lineCount)
-        }
-        testId="bot-share-instructions"
-        action={
-          empty ? undefined : (
-            <Button
-              type="button"
-              variant="ghost"
-              size="compact"
-              data-testid="bot-share-instructions-preview-open"
-              onClick={(): void => open('instructions')}
-            >
-              {BOT_SHARE_COPY.preview}
-            </Button>
-          )
-        }
-      />
+      <Inline justify="between" data-testid="bot-share-instructions">
+        <Inline>
+          <ControlLabel appearance="field">
+            {BOT_SHARE_COPY.instructions}
+          </ControlLabel>
+          <span className="text-xs fg-tertiary">
+            {empty
+              ? BOT_SHARE_COPY.instructionsEmpty
+              : BOT_SHARE_COPY.instructionLines(lineCount)}
+          </span>
+        </Inline>
+        {!empty && (
+          <Button
+            type="button"
+            variant="secondary"
+            size="compact"
+            data-testid="bot-share-instructions-preview-open"
+            onClick={(): void => open('instructions')}
+          >
+            {BOT_SHARE_COPY.preview}
+          </Button>
+        )}
+      </Inline>
       {problems.length > 0 && (
         <Notice
           intent="attention"
@@ -199,26 +187,27 @@ export function BotShareContents({
         className="flex flex-col gap-0.5 text-xs fg-tertiary"
         data-testid="bot-share-counts"
       >
-        <p>
-          <span data-testid="bot-share-counts-summary">
-            {botShareIncludedSummary(document)}
-          </span>
-          {hasDetails && (
-            <>
-              {' · '}
-              <Button
-                type="button"
-                variant="link"
-                data-testid="bot-share-details"
-                onClick={(): void => open('contents')}
-              >
-                {BOT_SHARE_COPY.details}
-              </Button>
-            </>
-          )}
-        </p>
+        {(hasDetails || document.routines.length > 0) && (
+          <p>
+            <span data-testid="bot-share-counts-summary">
+              {botShareIncludedSummary(document)}
+            </span>
+            {hasDetails && (
+              <>
+                {' · '}
+                <Button
+                  type="button"
+                  variant="link"
+                  data-testid="bot-share-details"
+                  onClick={(): void => open('contents')}
+                >
+                  {BOT_SHARE_COPY.details}
+                </Button>
+              </>
+            )}
+          </p>
+        )}
         {repos.length > 0 && (
-          // Repository names, which may be private: never recorded.
           <p
             className={REPLAY_BLOCK_CLASS}
             data-testid="bot-share-counts-sources"
@@ -236,12 +225,13 @@ export function BotShareContents({
       {section !== null && (
         <DialogModal
           title={
-            // The Bot's name, as the share panel's title: masked.
             <span className={REPLAY_MASK_CLASS}>
               {BOT_SHARE_COPY.previewTitle(document.name)}
             </span>
           }
-          maxWidth="2xl"
+          maxWidth="md"
+          motion="stack-sheet"
+          retainContentHeight
           onClose={(): void => setSection(null)}
           dataTestId="bot-share-preview"
         >
@@ -259,10 +249,6 @@ export function BotShareContents({
   );
 }
 
-/**
- * The preview dialog's body: the problems table, the instructions rendered
- * as markdown, and what else the share carries.
- */
 export function BotSharePreviewBody({
   document,
   excluded,
@@ -279,13 +265,11 @@ export function BotSharePreviewBody({
   return (
     <div className="flex flex-col gap-4">
       {problems.length > 0 && (
-        // The table's caption names it.
         <div ref={problemsRef} className="flex flex-col gap-2">
           <BotShareProblemsTable problems={problems} fix={fixState} />
           {fixState !== null && <BotShareFixFooter state={fixState} />}
         </div>
       )}
-      {/* Bot content, which may hold a flagged secret: never recorded. */}
       <div
         className={REPLAY_BLOCK_CLASS}
         data-testid="bot-share-instructions-rendered"
@@ -295,8 +279,6 @@ export function BotSharePreviewBody({
             {BOT_SHARE_COPY.instructionsEmpty}
           </p>
         ) : (
-          // The Agent page's Instructions renderer (CAN-10035): a leading
-          // `---` block is plain markdown, never a metadata table.
           <AgentInstructionsMarkdown
             instructions={document.instructions}
             dataTestId="bot-share-instructions-markdown"

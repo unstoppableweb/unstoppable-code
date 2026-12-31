@@ -4,14 +4,6 @@ import { registerBotMemoryFolderCommit } from '@canopy/memory-store/bot-memory-c
 import { logMainProcessWarn } from '../../lib/main-process-logging';
 import { hostOwnedChildAddon } from '../../w5-commit-log/confinement-addon';
 
-/**
- * Commits Bot memory writes through checked folder handles (CAN-7392): on
- * macOS and Linux the owned-child addon renames, links and removes relative
- * to an opened, identity-checked parent folder. When the addon cannot be
- * found or loaded there, Bot memory commits are refused rather than run by
- * path. Windows has no `*at` calls, so it keeps the by-path commit with its
- * identity checks (see `@canopy/memory-store/bot-memory-commit`).
- */
 export function installBotMemoryFolderCommit(): void {
   const os = hostOperatingSystem();
   if (os !== 'darwin' && os !== 'linux') return;

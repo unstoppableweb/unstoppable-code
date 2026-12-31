@@ -11,7 +11,6 @@ function hasUnsafeCloudPageCharacters(value: string): boolean {
   );
 }
 
-/** Validate before URL parsing can trim whitespace or normalize backslashes. */
 export const authenticatedCloudPagePathSchema = z
   .string()
   .refine(
@@ -19,7 +18,6 @@ export const authenticatedCloudPagePathSchema = z
       isBillingWebReturnPath(value) && !hasUnsafeCloudPageCharacters(value),
   );
 
-/** An asserted web origin, never a destination URL or credential. */
 export function normalizeAuthenticatedCloudPageOrigin(
   value: unknown,
 ): string | null {
@@ -77,7 +75,6 @@ export type AuthenticatedCloudPageResult = z.infer<
   typeof authenticatedCloudPageResultSchema
 >;
 
-/** Classify a validated path without rebuilding its query or fragment. */
 export function classifyAuthenticatedCloudPagePath(
   value: unknown,
 ): AuthenticatedCloudPageRequest['kind'] | null {

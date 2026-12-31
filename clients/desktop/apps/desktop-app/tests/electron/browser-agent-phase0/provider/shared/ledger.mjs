@@ -1,8 +1,5 @@
-// Item-by-item requirement ledger for S0.1/S0.2. Every requirement ends with
-// an explicit status per applicable phase; nothing is silently omitted.
 import { CANARY_CATALOG } from './canaries.mjs';
 
-/** Statuses. `pass`/`fail` are observed; the rest explain why not. */
 export const STATUS = Object.freeze({
   pass: 'pass',
   fail: 'fail',
@@ -13,7 +10,6 @@ export const STATUS = Object.freeze({
   unresolved: 'unresolved',
 });
 
-/** Phases of 05/README §8 "before first inference, after tools, compaction, completion, launch failure". */
 export const PHASES = Object.freeze([
   'launch',
   'before-inference',
@@ -27,11 +23,6 @@ export const PHASES = Object.freeze([
 
 const BOTH = ['codex', 'claude'];
 
-/**
- * Requirement catalog. `ref` points at the plan text; `phases` lists where a
- * result is expected. Sources: 05 §1.4, §1.12, §5 Phase 0 (lines 410-426),
- * 06 §1/§4, README §4 bounds and §8 assertions.
- */
 export const REQUIREMENTS = Object.freeze([
   {
     id: 'followup.codex-surface',
@@ -81,7 +72,6 @@ export const REQUIREMENTS = Object.freeze([
     text: '125k context usage/checkpoint signals, continuation and compaction scope; synthetic calibration labeled.',
     followUp: true,
   },
-  // Canonical state, verified before any turn.
   {
     id: 'canonical.home',
     providers: BOTH,
@@ -124,7 +114,6 @@ export const REQUIREMENTS = Object.freeze([
     ref: '05 §1.12',
     text: 'Browser threads use the unchanged delegation spawn profile (restricted env, no secrets, :delegation environment, delegationCodexConfigArgs).',
   },
-  // Launch controls.
   {
     id: 'launch.empty-cwd',
     providers: BOTH,
@@ -167,7 +156,6 @@ export const REQUIREMENTS = Object.freeze([
     ref: '05 §5 S0.1 exit',
     text: 'init message tools, skills, plugins, mcp_servers, slash_commands, output_style recorded and minimal.',
   },
-  // Must-close checklist (05 lines 417-426).
   {
     id: 'close.claude-md-user',
     providers: ['claude'],
@@ -245,7 +233,6 @@ export const REQUIREMENTS = Object.freeze([
     ref: '05 L424-426',
     text: 'Organization-managed instructions/hooks can be excluded, else the provider is unavailable for that account.',
   },
-  // Codex accepted exception (06 §1).
   {
     id: 'codex.global-agents-counted',
     providers: ['codex'],
@@ -267,7 +254,6 @@ export const REQUIREMENTS = Object.freeze([
     ref: '05 §5 S0.1; README §8',
     text: 'Browser threads run on the same warm pooled process that served a coding thread; PID/profile/thread identities recorded.',
   },
-  // Rotation.
   {
     id: 'rotation.old-canary-absent',
     providers: BOTH,
@@ -289,7 +275,6 @@ export const REQUIREMENTS = Object.freeze([
     ref: '05 §1.3',
     text: 'A multi-step native tool loop with the derived tools completes.',
   },
-  // Phases that cannot be observed here.
   {
     id: 'phase.compaction',
     providers: BOTH,
@@ -311,7 +296,6 @@ export const REQUIREMENTS = Object.freeze([
     ref: 'README §8',
     text: 'Canary absence in whatever was sent before an induced launch/turn failure.',
   },
-  // Budgeting and S0.2.
   {
     id: 'budget.pre-request',
     providers: BOTH,
@@ -354,7 +338,6 @@ export const REQUIREMENTS = Object.freeze([
     ref: '06 §4',
     text: 'Per-page context guard and finite epoch cap recommendation, or unresolved.',
   },
-  // Hygiene.
   {
     id: 'hygiene.no-external-requests',
     providers: BOTH,
@@ -369,7 +352,6 @@ export const REQUIREMENTS = Object.freeze([
     ref: 'task precondition',
     text: 'No leaked descendants or listening sockets; synthetic root removed.',
   },
-  // One canary requirement per catalog source.
   ...CANARY_CATALOG.map((entry) => ({
     id: `canary.${entry.id}`,
     providers: entry.providers,
@@ -383,17 +365,10 @@ const BY_ID = new Map(
   REQUIREMENTS.map((requirement) => [requirement.id, requirement]),
 );
 
-/** A ledger for one provider. */
 export function createLedger(provider, { followUp = false } = {}) {
   const entries = [];
   return {
     provider,
-    /**
-     * @param {string} id requirement id
-     * @param {string} phase one of PHASES
-     * @param {string} status one of STATUS
-     * @param {unknown} evidence small JSON-serializable evidence or reason
-     */
     record(id, phase, status, evidence) {
       const requirement = BY_ID.get(id);
       if (!requirement) throw new Error(`Unknown requirement ${id}`);
@@ -408,7 +383,6 @@ export function createLedger(provider, { followUp = false } = {}) {
       entries.push({ id, phase, status, evidence: evidence ?? null });
     },
     entries: () => entries.map((entry) => ({ ...entry })),
-    /** Fill every missing (requirement, phase) as unobserved and summarize. */
     finalize(unreachedReason = 'not reached in this run') {
       const out = [];
       for (const requirement of REQUIREMENTS.filter(

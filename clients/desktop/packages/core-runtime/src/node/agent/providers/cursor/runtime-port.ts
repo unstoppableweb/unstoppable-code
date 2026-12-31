@@ -1,6 +1,3 @@
-/*
- * Cursor provider runtime port (CAN-9909, Lane 3 PR 6).
- */
 import type { AgentChatTarget } from '../../session/types';
 import { createPortSlot } from '../port-slot';
 import type {

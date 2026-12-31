@@ -6,7 +6,6 @@ import { openCodeHostPort } from '@canopy/core-runtime/node/agent/providers/open
 
 const MAX_FORK_CONTEXT_BYTES = 256 * 1024;
 
-/** Read only the destination snapshot. The source can advance or be deleted. */
 export function buildOpenCodeForkContext(
   messages: readonly PersistedChatMessage[],
   fork: PersistedChatTab['forkedFrom'],
@@ -33,7 +32,6 @@ export function buildOpenCodeForkContext(
       .flatMap((block) => (block.type === 'text' ? [block.text] : []))
       .join('\n');
     if (!text) continue;
-    // Keep history inside the data envelope even when a message contains its closing tag.
     const line = JSON.stringify({ role: message.role, text })
       .replace(/</g, '\\u003c')
       .replace(/>/g, '\\u003e');
@@ -53,7 +51,6 @@ export function buildOpenCodeForkContext(
   ].join('\n');
 }
 
-/** Existing canonical reader, using the same scope as the private runtime profile. */
 export async function readOpenCodeForkContext(scope: {
   projectId: string;
   worktreeId: string;

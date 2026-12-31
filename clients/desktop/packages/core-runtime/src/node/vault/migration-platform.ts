@@ -1,7 +1,5 @@
-/** The daemon's own flavor, compiled into the daemon (C-11). */
 export interface MigrationLauncherExpectation {
   readonly teamId: string;
-  /** `brand.appId` for this flavor; a `.dev` suffix is not special (W6). */
   readonly flavorId: string;
   readonly secureMode: string;
   readonly buildId: string;
@@ -10,7 +8,6 @@ export interface MigrationLauncherExpectation {
 export interface MigrationDaemonExpectation {
   readonly teamId: string;
   readonly identifier: string;
-  /** §3.2.5: a custom entitlement (preferred) or the embedded daemon cdhash. */
   readonly binding:
     | {
         readonly kind: 'entitlement';
@@ -20,7 +17,6 @@ export interface MigrationDaemonExpectation {
     | { readonly kind: 'cdhash'; readonly cdhash: string };
 }
 
-/** Host-only identities; Windows FILETIME and Linux start ticks are never JS numbers. */
 export type MigrationProcessIdentity =
   | {
       readonly os: 'darwin';
@@ -37,7 +33,6 @@ export type MigrationProcessIdentity =
       readonly pid: number;
       readonly bootId: string;
       readonly startTime: string;
-      /** starttime/pidfd proves process-instance, not executable continuity. */
       readonly continuity: 'process-instance';
     };
 
@@ -50,7 +45,6 @@ export type MigrationLinuxProcessIdentity = Extract<
   { readonly os: 'linux' }
 >;
 
-/** Observations, not authorization. W2/L2 must authenticate package membership. */
 export interface MigrationPackageObservation {
   readonly flavorId: string;
   readonly secureMode: string;
@@ -75,7 +69,6 @@ export interface MigrationWindowsArtifact {
 export interface MigrationLinuxArtifact {
   readonly executableDigest: string;
   readonly role: 'electron-main' | 'daemon' | 'other';
-  /** Installed-package trust is separate from executable digest and pidfd. */
   readonly installedPackage: {
     readonly identity: string | null;
     readonly status: 'verified' | 'invalid' | 'unavailable';
@@ -83,11 +76,6 @@ export interface MigrationLinuxArtifact {
   readonly package: MigrationPackageObservation;
 }
 
-/**
- * Contract inputs for future platform verifiers, not a prepared-trust capability.
- * Expectations must come from authenticated artifacts/update observation (unit T),
- * never a sidecar or protocol payload. No Windows/Linux verifier is installed here.
- */
 export type MigrationPlatformExpectations =
   | {
       readonly os: 'darwin';
@@ -120,7 +108,6 @@ export type MigrationPlatformPeer<Identity, Artifact> =
   | { readonly kind: 'peer-gone' }
   | { readonly kind: 'capture-failed' };
 
-/** Custody observations from the private launch channel, not payload claims. */
 export interface MigrationLaunchChannel<Kind extends string> {
   readonly kind: Kind;
   readonly nonInheritable: boolean;
@@ -143,7 +130,6 @@ export interface MigrationLinuxLauncherEvidence {
   readonly os: 'linux';
   readonly launched: boolean;
   readonly channel: MigrationLaunchChannel<'socketpair'> & {
-    /** Separate from start identity, executable digest and package trust. */
     readonly peerPidfd: 'held' | 'lost' | 'unavailable';
   };
   readonly startupParent: MigrationLinuxProcessIdentity;
@@ -170,7 +156,6 @@ export interface MigrationLinuxDestinationEvidence {
   readonly peer: MigrationLinuxLauncherEvidence['peer'];
 }
 
-/** Preserve Darwin's diagnostic while comparing every platform's whole identity. */
 export function migrationIdentityMismatch(
   expected: MigrationProcessIdentity,
   actual: MigrationProcessIdentity,

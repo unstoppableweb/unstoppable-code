@@ -33,7 +33,6 @@ function workspaceDirectory(userDataDir) {
 }
 
 function persistedWorktrees(userDataDir) {
-  // The list is replaced atomically, so a read can briefly find no file.
   const text = readIfPresent(
     path.join(workspaceDirectory(userDataDir), 'worktrees.json'),
   );
@@ -125,15 +124,12 @@ function seedUuidStorageSentinels(userDataDir, worktree) {
   });
 
   const worktreeData = path.join(workspace, 'worktree-data', worktree.uuid);
-  // The real panel layout stays as the UI wrote it, so restore shows the
-  // original chat; this marker is not read by the layout reader.
   writeJsonFile(path.join(worktreeData, 'panel-layout-reuse-sentinel.json'), {
     sentinel: sentinels.panelLayout,
   });
   return sentinels;
 }
 
-/** The live app replaces files atomically, so a listed temp file can vanish. */
 function readIfPresent(filePath) {
   try {
     return readFileSync(filePath).toString('utf8');
@@ -189,8 +185,6 @@ async function withFirstAnimalName(electronApp, window, action) {
     Math.random = globalThis.__worktreeNameReuseRandom;
     delete globalThis.__worktreeNameReuseRandom;
   };
-  // The renderer claims the name (CAN-6957) and main generates one when the
-  // claim is taken, so both pick the first animal.
   await electronApp.evaluate(stub);
   await window.evaluate(stub);
   try {
@@ -201,7 +195,6 @@ async function withFirstAnimalName(electronApp, window, action) {
   }
 }
 
-/** The sidebar's create-worktree control for the demo workspace. */
 async function workspaceCreateButton(page) {
   const sidebar = page.getByTestId('app-sidebar');
   const header = sidebar
@@ -223,20 +216,19 @@ async function workspaceCreateButton(page) {
   return create;
 }
 
-/**
- * Create a real worktree in the UI with the deterministic first animal name.
- * `Math.random` is stubbed in Electron main and the renderer only for this
- * creation.
- */
 async function createWorktree({ electronApp, userDataDir, window, rows, row }) {
   const beforeRecords = persistedWorktrees(userDataDir);
-  const priorUuids = new Set(beforeRecords.map((record) => record.uuid));
+  const isNew = (record) =>
+    !beforeRecords.some((prior) =>
+      prior.uuid === undefined
+        ? prior.id === (record.storageKey ?? record.id)
+        : prior.uuid === record.uuid,
+    );
   const priorCount = await rows.count();
   await withFirstAnimalName(electronApp, window, async () => {
     let button;
     await expect(async () => {
       button = await workspaceCreateButton(window);
-      // Hydration can replace the shortcut with the workspace header.
       await button.focus();
       await expect(button).toBeFocused({ timeout: 1_500 });
       await button.click({ trial: true, timeout: 1_500 });
@@ -245,22 +237,14 @@ async function createWorktree({ electronApp, userDataDir, window, rows, row }) {
     await expect(rows).toHaveCount(priorCount + 1, { timeout: 60_000 });
   });
   await expect
-    .poll(
-      () =>
-        persistedWorktrees(userDataDir).some(
-          (record) => !priorUuids.has(record.uuid),
-        ),
-      { timeout: 60_000 },
-    )
+    .poll(() => persistedWorktrees(userDataDir).some(isNew), {
+      timeout: 60_000,
+    })
     .toBe(true);
-  const created = persistedWorktrees(userDataDir).find(
-    (record) => !priorUuids.has(record.uuid),
-  );
+  const created = persistedWorktrees(userDataDir).find(isNew);
   expect(created?.uuid).toMatch(
     /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
   );
-  // Creation finishes Git setup after the row appears; later steps (archive,
-  // restart) need a settled row, not a pending reservation.
   await expect
     .poll(
       () => {
@@ -300,10 +284,6 @@ function makeRows(window) {
   return { rows, row };
 }
 
-/**
- * A name stays reserved until its removal finishes: the checkout is gone and
- * no archive or delete journal for the workspace is still open.
- */
 async function waitForRemovalToSettle(userDataDir, worktree) {
   const checkout = path.join(
     workspaceDirectory(userDataDir),
@@ -358,7 +338,6 @@ async function archiveWorktree(window, userDataDir, worktree) {
   await expectLateChatReadCreatesNoStore(window, userDataDir, worktree);
 }
 
-/** Plan IDs through the production reader, which rejects invalid plans. */
 function listedPlanIds(window, worktreeUuid) {
   return window.evaluate(
     async ({ projectId, worktreeId }) =>
@@ -369,11 +348,6 @@ function listedPlanIds(window, worktreeUuid) {
   );
 }
 
-/**
- * A late chat:get-state read (IPC_CHANNELS.chatGetState) for an archived
- * worktree must not recreate its chat store, or restore could not keep the
- * archived UUID.
- */
 async function expectLateChatReadCreatesNoStore(window, userDataDir, worktree) {
   const state = await window.evaluate(
     ({ projectId, worktreeId }) =>
@@ -401,7 +375,6 @@ async function deleteWorktreePermanently(window, app, userDataDir, worktree) {
   const confirmation = window.getByRole('dialog', {
     name: /^Delete worktree/,
   });
-  // Delete confirms only when the worktree has local work to lose.
   await expect
     .poll(
       async () =>
@@ -470,19 +443,11 @@ async function expectReplacementIsEmpty({
   );
 }
 
-/**
- * The persistent background-service notice sits over the viewer's header
- * actions in this environment, so press them without a pointer hit test.
- */
 async function pressHeaderAction(action) {
   await expect(action).toBeAttached({ timeout: 30_000 });
   await action.dispatchEvent('click');
 }
 
-/**
- * Opens the project's one retained worktree, archived or deleted, from its
- * More worktrees page, through the item's Open action.
- */
 async function openArchivedViewer(window) {
   const archivedLink = window.getByTestId(
     `sidebar-project-${WORKSPACE_ID}-archived-link`,
@@ -537,22 +502,21 @@ async function restoreOriginal(window, userDataDir, original, originalChatId) {
   const originalTab = window.getByTestId(
     `panel-tab-panel-chat-${originalChatId}`,
   );
-  // Restore does not carry the panel layout, so reopen the original chat
-  // from the add-tab menu when the restored layout has no tab for it. Wait
-  // for the layout to settle into one or the other before deciding.
   const emptyGroupAdd = window
     .locator('[data-testid^="panel-empty-group-add-"]')
     .first();
   await expect(originalTab.or(emptyGroupAdd)).toBeVisible({ timeout: 60_000 });
-  if (!(await originalTab.isVisible())) {
-    await emptyGroupAdd.click();
-    await window
-      .getByTestId(`panel-add-menu-item-chat-${originalChatId}`)
-      .click();
-  }
-  await expect(originalTab).toBeVisible({ timeout: 60_000 });
+  await expect(async () => {
+    if (!(await originalTab.isVisible())) {
+      await window.keyboard.press('Escape');
+      await emptyGroupAdd.click({ timeout: 2_000 });
+      await window
+        .getByTestId(`panel-add-menu-item-chat-${originalChatId}`)
+        .click({ timeout: 2_000 });
+    }
+    await expect(originalTab).toBeVisible({ timeout: 5_000 });
+  }).toPass({ timeout: 60_000 });
   await originalTab.click();
-  // The seeded plan comes back with the worktree, through the plan reader.
   expect(await listedPlanIds(window, original.uuid)).toContain(
     `name-reuse-${original.uuid}`,
   );
@@ -561,13 +525,6 @@ async function restoreOriginal(window, userDataDir, original, originalChatId) {
   ).toBeVisible({ timeout: 30_000 });
 }
 
-/**
- * Runs one of the product lifecycle name-reuse scenarios using real UI actions,
- * a mock provider, and on-disk UUID-keyed sentinels. `mode` is one of
- * `archive-restore`, `permanent-delete`, or `restart`.
- *
- * @param {{ mode: 'archive-restore' | 'permanent-delete' | 'restart' }} options
- */
 export async function exerciseWorktreeNameReuse({ mode }) {
   const userDataDir = mkdtempSync(
     path.join(os.tmpdir(), `canopy-worktree-name-reuse-${mode}-`),
@@ -595,9 +552,10 @@ export async function exerciseWorktreeNameReuse({ mode }) {
 
   let electronApp;
   try {
-    ({ electronApp } = await launchCanopy({ userDataDir }));
-    // Keep the private fixture directory off the app's public surface; the
-    // helper needs it only to read the persisted UUID list after UI creation.
+    ({ electronApp } = await launchCanopy({
+      userDataDir,
+      sharesClaudeFolderWithCoreDaemon: true,
+    }));
     let window = await electronApp.firstWindow();
     let app = new CanopyAppDriver(window);
     await app.waitForShell();
@@ -636,7 +594,6 @@ export async function exerciseWorktreeNameReuse({ mode }) {
       .toContain(TERMINAL_OUTPUT);
 
     const sentinels = seedUuidStorageSentinels(userDataDir, original);
-    // The plan reader accepts the seed, so its later return is meaningful.
     await expect
       .poll(() => listedPlanIds(window, original.uuid), { timeout: 30_000 })
       .toContain(`name-reuse-${original.uuid}`);
@@ -676,10 +633,12 @@ export async function exerciseWorktreeNameReuse({ mode }) {
     });
 
     if (mode === 'restart') {
-      // Keep the data directory: the relaunch must read the same state.
       await closeCanopy(electronApp, userDataDir, { keepUserData: true });
       electronApp = undefined;
-      ({ electronApp } = await launchCanopy({ userDataDir }));
+      ({ electronApp } = await launchCanopy({
+        userDataDir,
+        sharesClaudeFolderWithCoreDaemon: true,
+      }));
       window = await electronApp.firstWindow();
       app = new CanopyAppDriver(window);
       await app.waitForShell();

@@ -3,7 +3,6 @@ import { logMainProcessWarn } from '../lib/main-process-logging';
 
 const ACQUIRE = 'core.client.lease.acquire';
 const RENEW = 'core.client.lease.renew';
-/** While a lease call waits, how often main shows its event loop still runs. */
 const TICK_MS = 1_000;
 
 interface WaitingCall {
@@ -14,21 +13,13 @@ interface WaitingCall {
 }
 
 export interface LeaseCallWatch {
-  /** Follows an acquire or renewal until its reply, which it hands back. */
   sent<T>(name: string, reply: Promise<T>): Promise<T>;
-  /** Writes the one main.log line for an established lease that failed. */
   logLost(error: CanopyClientError, socketOpen: boolean): void;
 }
 
-/**
- * What one session's lease calls showed main, for the line that says why its
- * lease was lost: a daemon that never answered, or a main process too busy to
- * read the answer. It only observes; the lease owns every deadline and retry.
- */
 export function createLeaseCallWatch(): LeaseCallWatch {
   let renewedAt: number | undefined;
   let waiting: WaitingCall | undefined;
-  /** The longest the tick ran late, a tick still due now included. */
   const blockedMs = (call: WaitingCall): number =>
     Math.max(call.blockedMs, performance.now() - call.tickAt - TICK_MS);
   return {

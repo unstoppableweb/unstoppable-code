@@ -12,7 +12,6 @@ import { FoldReveal } from './FoldReveal';
 
 import { ChevronDownMediumIcon } from '../icons/AppIcons';
 
-// The fold threshold and rendered slot must agree at every browser font size.
 const TRIGGER_ICON_GAP_PX = 6;
 export const TRIGGER_ICON_SLOT_PX = 16 + TRIGGER_ICON_GAP_PX;
 
@@ -27,15 +26,9 @@ export interface ModelPickerTriggerControlProps extends ButtonHTMLAttributes<HTM
   hideChevron?: boolean;
   foldIcon?: boolean;
   iconFolded?: boolean;
-  /**
-   * The model can't run for this account (CAN-6444). The label takes the
-   * warning ink; the caller swaps the icon for a warning glyph and says why in
-   * the tooltip, so color never carries the state alone.
-   */
   unavailable?: boolean;
 }
 
-/** The shared model capsule, including read-only/managed projections without a catalog. */
 export const ModelPickerTriggerControl = forwardRef<
   HTMLButtonElement,
   ModelPickerTriggerControlProps
@@ -71,9 +64,6 @@ export const ModelPickerTriggerControl = forwardRef<
       {...props}
     >
       {foldIcon ? (
-        // Center smaller glyphs in the provider icon's 16px slot so they
-        // line up with the composer +. The fold cancels the button gap and
-        // takes the 6px gap with it when it closes.
         <FoldReveal
           open={!iconFolded}
           className={variant === 'capsule' && !compact ? '-mr-1.5' : '-mr-1'}
@@ -94,7 +84,6 @@ export const ModelPickerTriggerControl = forwardRef<
       {!hideLabel && (
         <span
           ref={labelRef}
-          // Long names stop at 12rem unless the host sets its own width.
           className={`min-w-0 truncate ${labelClassName ?? 'max-w-48'}`}
         >
           {label}

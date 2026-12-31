@@ -5,7 +5,17 @@ import type {
   WorkflowChatLocator,
 } from '@canopy/desktop-shared/types';
 import { toAppError } from '@canopy/protocol/app-errors';
-import { resolvePausedHookKeys } from '@canopy/protocol/canopy-core';
+import {
+  BotDecisionIdSchema,
+  resolvePausedHookKeys,
+} from '@canopy/protocol/canopy-core';
+import { requestDecisionFocus } from '@canopy/ui-app/bots/decisions';
+import { issueTrackerProvider } from '@canopy/protocol/issue-trackers';
+import {
+  isIssueTrackerOffered,
+  isJiraOffered,
+  otherIssueTrackerShapes,
+} from '@/lib/offeredIssueTrackers';
 import {
   captureWorkflowOwnerSelection,
   mountedWorkflowAssistantBinding,
@@ -30,7 +40,11 @@ import {
   WORKFLOW_BOT_FILTER_UNCLASSIFIED_WARNING,
 } from '@canopy/desktop-shared/lib/workflow-target';
 import { portablePipelineTriggerTypes } from '@canopy/protocol/pipelines';
-import { APP_ADVISOR_BOT_ID, isBotId } from '@canopy/protocol/chat-targets';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+  isBotId,
+} from '@canopy/protocol/chat-targets';
 import {
   routedSendBotModeFields,
   type RoutedBotModeOrigins,
@@ -64,13 +78,22 @@ import {
   homeLinkPromptWithIssueContext,
   selectHomeLink,
   type HomeLinkAction,
+  type HomeLinkResolution,
+  type HomeLinkResolveContext,
+  type HomeLinkSelection,
 } from '@/components/home/homeLinkTarget';
+import {
+  homeLinkChoicesFor,
+  withHomeLinkStartPoint,
+} from '@/components/home/homeLinkChoices';
 import {
   createHomeLinkMaterializeDeps,
   createHomeLinkResolveDeps,
   currentHomeLinkResolveContext,
   homeLinkScopeKey,
+  splitHomeLinkProjects,
 } from '@/components/home/homeLinkTargetHost';
+import { getWorkspaceDisplayName } from '@/lib/workspaceDisplayName';
 import { createOptionsForBranchTarget } from '@/stores/homeComposerStore';
 import {
   sharingArtifactResolvedTargetSchema,
@@ -415,7 +438,6 @@ import {
   buildPipelineArtifactReceipt,
   buildPipelineRunArtifactReceipt,
   buildSkillArtifactReceipt,
-  createAgentArtifactDedupeKey,
   withAgentArtifacts as withTransportAgentArtifacts,
 } from '@canopy/desktop-shared/lib/agent-artifacts';
 import {
@@ -482,17 +504,9 @@ import {
   type BranchSyncAction,
 } from '@/lib/githubBranchActions';
 import type {
-  InstalledSkillInfo,
   InstallSkillCapabilityPackageResult,
-  SaveCustomSkillRequest,
   SharedSkillDetail,
-  SkillContentResponse,
-  SkillEditableFile,
 } from '@canopy/desktop-shared/types/skills';
-import {
-  customSkillCreateFiles,
-  mergeCustomSkillActionFiles,
-} from '@canopy/desktop-shared/lib/custom-skill-action-files';
 import { importSharedSkill } from '@/lib/sharedSkillImport';
 import { resolveSharedResourceErrorMessage } from '@/lib/sharedResourceErrors';
 import { requestBrowserPanel } from '@/lib/browserPanelActivation';
@@ -505,6 +519,7 @@ import {
 import { raiseLocalOnlyConflictToast } from '@/lib/localOnlyConflictToast';
 import { registerPendingBrowserActivation } from '@/lib/panels/browser-panel-activation';
 import { browserPanelIdFor } from '@/lib/panels/browser-panel-identity';
+import { isDesktopBotWorkEnabled } from '@/lib/bots/bot-work-enabled';
 import { ensureMinimalDestination } from '@/lib/panels/minimal-layout';
 import { openDesktopChatVisualsPanel } from '@/lib/panels/chat-visuals-panel-open';
 import {
@@ -539,13 +554,9 @@ import { chatStateNoticeShowsInChat } from '@/stores/chat/chat-state-notices';
 import { PIPELINE_ASSISTANT_CREATION_UNCONFIRMED_MESSAGE } from '@canopy/desktop-shared/lib/app-advisor-replay';
 import { pendingTabCreationDetails } from '@/stores/chat/pending-tab-creation';
 import { chatBackendFor } from '@/stores/chat/backend';
+import { trackChatCommand } from '@/stores/chat/in-flight-chat-commands';
+import { isEmptyFileTab } from '@/stores/chat/tab-utils';
 
-/**
- * A worktree failure as an agent reads it: the reason behind our sentence,
- * so it can tell a branch conflict from running setup. A stable build sends
- * a classified error's code as its reason (CAN-10101); the agent then reads
- * the catalog sentence, such as a Bot's work limit, instead of the bare code.
- */
 function worktreeFailureAgentText(
   failure: InlineFailure | null,
 ): string | null {
@@ -563,22 +574,193 @@ function worktreeFailureAgentText(
   return reason ?? inlineFailureText(failure);
 }
 
-/**
- * A link block only the person can settle: it offers a project or context
- * choice and no retry. The agent asks instead of picking a project itself
- * and creating through another action (CAN-9806).
- */
-function homeLinkBlockAsksUser(actions: readonly HomeLinkAction[]): boolean {
-  return (
-    !actions.some((action) => action.kind === 'retry') &&
-    actions.some(
-      (action) =>
-        action.kind === 'use-project' ||
-        action.kind === 'add-new-project' ||
-        action.kind === 'choose-project' ||
-        action.kind === 'switch-context',
-    )
+function homeLinkBlockAsksUser(
+  selection: HomeLinkSelection,
+  actions: readonly HomeLinkAction[],
+): boolean {
+  const isIssue =
+    selection.kind === 'single' && selection.reference.kind === 'issue';
+  if (!isIssue && actions.some(({ kind }) => kind === 'retry'))
+    return actions.some(({ kind }) => kind === 'use-project');
+  return actions.some(
+    (action) =>
+      action.kind === 'use-project' ||
+      action.kind === 'add-new-project' ||
+      action.kind === 'choose-project' ||
+      action.kind === 'switch-context' ||
+      action.kind === 'choose-attachment' ||
+      action.kind === 'choose-reference',
   );
+}
+
+function homeLinkQuestion(
+  message: string,
+  actions: readonly HomeLinkAction[],
+  startFrom: readonly string[],
+): string {
+  const answers = homeLinkAnswers(actions);
+  const links = answers.flatMap(({ action }) =>
+    action.kind === 'choose-attachment' ? [action.label] : [],
+  );
+  const given = startFrom.map((label) => JSON.stringify(label));
+  const projects = [
+    ...new Set(
+      answers.flatMap(({ action, label, isListed }) =>
+        (isListed || nameIsShared(label, action)) &&
+        action.kind !== 'choose-attachment'
+          ? [JSON.stringify(label)]
+          : [],
+      ),
+    ),
+    ...(actions.some(({ kind }) => kind === 'choose-project')
+      ? ['"Use <project name>" for any other code project']
+      : []),
+  ];
+  const runAgain = `Then run worktree.create_from_link again with the same url and prompt, and startFrom [${[...given, '<their choice>'].join(', ')}].`;
+  const question =
+    links.length > 0
+      ? `Ask the user which to use: ${links.join(', ')}. ${runAgain}`
+      : projects.length > 0
+        ? `Ask the user which project to use: ${projects.join(', ')}. ${runAgain}`
+        : `Ask the user which project to use.${given.length > 0 ? ` When you run worktree.create_from_link again, keep startFrom [${given.join(', ')}].` : ''}`;
+  const wayOut = answers.find(
+    ({ action }) => action.kind === 'use-project' && action.leavesLinks,
+  );
+  const statement =
+    wayOut?.action.kind === 'use-project'
+      ? message.replace(`“${wayOut.action.label}”`, () => `“${wayOut.label}”`)
+      : message;
+  return `${statement} Nothing was created. ${question} Don’t retry through another create action, such as worktree.create_from.`;
+}
+
+interface HomeLinkAnswer {
+  readonly label: string;
+  readonly action: Extract<
+    HomeLinkAction,
+    { kind: 'choose-attachment' | 'use-project' | 'add-new-project' }
+  >;
+  readonly isListed: boolean;
+}
+
+function nameIsShared(
+  label: string,
+  action: HomeLinkAnswer['action'],
+): boolean {
+  return action.kind === 'use-project' && label !== action.label;
+}
+
+function homeLinkAnswers(actions: readonly HomeLinkAction[]): HomeLinkAnswer[] {
+  const projects = splitHomeLinkProjects().projects.filter(
+    (project) => project.type !== 'cowork',
+  );
+  const labelOf = (projectId: string, label: string): string =>
+    projects.some(
+      (project) =>
+        project.id !== projectId &&
+        `Use ${getWorkspaceDisplayName(project)}` === label,
+    )
+      ? `${label} (${projectId})`
+      : label;
+  return actions.flatMap((action): HomeLinkAnswer[] => {
+    switch (action.kind) {
+      case 'choose-attachment':
+        return [{ label: action.label, action, isListed: true }];
+      case 'use-project':
+        return [
+          {
+            label: labelOf(action.workspaceId, action.label),
+            action,
+            isListed: true,
+          },
+        ];
+      case 'add-new-project':
+        return [{ label: 'Add as new project', action, isListed: true }];
+      case 'choose-project':
+        return projects.map((project) => {
+          const label = `Use ${getWorkspaceDisplayName(project)}`;
+          return {
+            label: labelOf(project.id, label),
+            action: { kind: 'use-project', workspaceId: project.id, label },
+            isListed: false,
+          };
+        });
+      default:
+        return [];
+    }
+  });
+}
+
+function answeredHomeLinkContext(
+  context: HomeLinkResolveContext,
+  linkKey: string,
+  action: HomeLinkAnswer['action'],
+): HomeLinkResolveContext {
+  const choices = homeLinkChoicesFor(context.choices, linkKey);
+  switch (action.kind) {
+    case 'choose-attachment':
+      return {
+        ...context,
+        choices: withHomeLinkStartPoint(choices, {
+          issueKey: action.issueKey,
+          key: action.key,
+        }),
+      };
+    case 'use-project':
+      return {
+        ...context,
+        workspaceId: action.workspaceId,
+        workspaceSelectionExplicit: true,
+        selectionYieldsToRepositoryMatch: false,
+        choices: {
+          ...choices,
+          project: {
+            kind: 'use-project',
+            projectId: action.workspaceId,
+            ...(action.leavesLinks ? { leavesLinks: true } : {}),
+          },
+        },
+      };
+    case 'add-new-project':
+      return {
+        ...context,
+        workspaceSelectionExplicit: false,
+        choices: {
+          ...choices,
+          project:
+            action.issueProjectId === undefined
+              ? choices.project
+              : { kind: 'add-repository', projectId: action.issueProjectId },
+        },
+      };
+  }
+}
+
+async function resolveAnsweredHomeLink(
+  selection: HomeLinkSelection,
+  unansweredContext: Omit<HomeLinkResolveContext, 'choices'>,
+  startFrom: readonly string[],
+): Promise<{
+  resolution: HomeLinkResolution;
+  used: readonly string[];
+  unused: readonly string[];
+}> {
+  const deps = createHomeLinkResolveDeps();
+  const used: string[] = [];
+  const unused = [...startFrom];
+  let context: HomeLinkResolveContext = { ...unansweredContext, choices: null };
+  for (;;) {
+    const resolution = await resolveHomeLink(selection, context, deps);
+    if (resolution.status !== 'blocked' || selection.kind !== 'single')
+      return { resolution, used, unused };
+    const answers = homeLinkAnswers(resolution.actions);
+    const index = unused.findIndex((label) =>
+      answers.some((answer) => answer.label === label),
+    );
+    const answer = answers.find(({ label }) => label === unused[index]);
+    if (!answer) return { resolution, used, unused };
+    used.push(...unused.splice(index, 1));
+    context = answeredHomeLinkContext(context, selection.key, answer.action);
+  }
 }
 
 interface CacheEntry {
@@ -593,10 +775,6 @@ const ENVIRONMENT_RUNTIMES: readonly EnvironmentRuntime[] = [
 ];
 const ENVIRONMENT_RUNTIME_KEYS = new Set<string>(ENVIRONMENT_RUNTIMES);
 
-/**
- * Narrows an untrusted action field to a known role id. Mirrors the
- * main-process preferences normalizer, which drops unrecognized ids.
- */
 function isProfileRoleId(value: unknown): value is ProfileRoleId {
   return typeof value === 'string' && VALID_PROFILE_ROLES.has(value);
 }
@@ -606,8 +784,6 @@ function isManagedDelegationMode(value: unknown): boolean {
 }
 
 const RESPONSE_CACHE_LIMIT = 100;
-// Keyed by origin chat plus request ID: request IDs are only unique within a
-// chat, so one chat must never replay another chat's response (CAN-3976).
 const responseCache = new Map<string, CacheEntry>();
 
 function responseCacheKey(
@@ -618,37 +794,18 @@ function responseCacheKey(
     request.originChatTabId,
   );
 }
-/**
- * Actions the Ledger keys by request ID. A failure of one is not cached: its
- * outcome can be unclear, and sending it again with the same key lets the
- * Ledger return what it recorded instead of recording it twice.
- */
 const LEDGER_KEYED_ACTION_TYPES: ReadonlySet<string> = new Set([
   'ledger.add_entry',
 ]);
-/** The retired Agents page id, translated at the `go_to_page` boundary. */
 const LEGACY_AGENTS_PAGE = 'agents';
 const NAVIGATION_PAGES = new Set([
   'mcp-account-connections',
   'main',
-  // The Home surface renderer plan adds a top-level Home page (chat-centric
-  // draft composer) reachable from the sidebar's New Task button. The
-  // dispatcher validates the payload against this set before delegating to
-  // `navigationStore.navigate`, so the value must be listed here for
-  // `navigation.go_to_page` to reach it.
   'home',
   'chat',
   'pipelines',
-  // The Automations frontend plan adds a new top-level page that lives in
-  // the sidebar between Pipelines and Plugins. The dispatcher validates the
-  // payload against this set before delegating to `navigationStore.navigate`,
-  // so the new value must be listed here for `navigation.go_to_page` to
-  // succeed.
   'automations',
-  // Legacy Workflows id (CAN-3980): `navigate` resolves it to Runs filtered
-  // to watchers, as it resolves `automations` and `pipelines` to the Library.
   'watchers',
-  // The Workflows tabs (CAN-3981): Runs, Schedule and Library.
   'workflows',
   'workflows-schedule',
   'workflows-library',
@@ -657,47 +814,19 @@ const NAVIGATION_PAGES = new Set([
   'statistics',
   'usage',
   'environments',
-  // The Claude Workers frontend plan adds a top-level page (a grid of
-  // read-only worker terminals) above Audit Trail. The dispatcher validates
-  // the payload against this set before delegating to
-  // `navigationStore.navigate`, so the value must be listed here for
-  // `navigation.go_to_page` to reach it.
   'workers',
-  // The retired Agents page (CAN-4266). Not a page any more: requests for it
-  // open the Marketplace Agents tab instead, so stored prompts keep working.
   LEGACY_AGENTS_PAGE,
-  // The retired Overview and Kanban pages: requests for them open Home and
-  // the Code page, so stored prompts keep working.
   'overview',
   'kanban',
-  // The global Ledger Feed (phase 14). Reachable only while
-  // `canopy-ledger-enabled` is on; see the gate where the action runs.
   'feed',
-  // Shared artifacts (CAN-8018). Reachable only where a cloud account is
-  // available; see the page gate.
   'shared-artifacts',
-  // The Bots list (BOTS-08). Reachable only while the Bots Labs experiment
-  // is on; see the page gate.
   'bots',
-  // Dev-only Header States reference page. The sidebar entry routes through
-  // `navigation.go_to_page` like every other destination, and the dispatcher
-  // validates against this set before delegating to `navigationStore.navigate`
-  // — an omitted value is dropped SILENTLY, so the menu item would appear and
-  // do nothing. Visibility is still gated by `header-states-page-flag.ts`.
+  'decisions',
   'header-states',
-  // Dev/E2E-only WorktreeRow state reference page. Listed so the sidebar
-  // More-menu entry (which routes through `navigation.go_to_page`) can reach
-  // it; the entry itself is gated to dev and E2E builds.
   'worktree-states',
-  // Dev/E2E-only Activity card state-machine reference page.
   'activity-states',
-  // Dev/E2E-only message-bubble state reference page; same gating model as
-  // 'worktree-states'.
   'message-bubble-states',
-  // Dev/E2E-only review page for a batch of landed UI fixes; same gating
-  // model as 'header-states' (page-level gate, localStorage opt-in).
   'change-review',
-  // Dev/E2E-only reference page for every inline notice; page-level gate.
   'notice-states',
 ]);
 const WORKSPACE_SETTINGS_TABS = new Set([
@@ -745,6 +874,7 @@ const SETTINGS_SECTIONS = new Set([
   'account-proxy',
   'git',
   'linear',
+  'jira',
   'plan-detection',
   'applications',
   'mcp',
@@ -755,8 +885,6 @@ const SETTINGS_SECTIONS = new Set([
   'feedback',
   'legal',
 ]);
-const SKILL_LIST_DEFAULT_LIMIT = 50;
-const SKILL_LIST_MAX_LIMIT = 200;
 const PLUGIN_KINDS = new Set(['collection', 'skill', 'plugin', 'mcp']);
 const PLUGIN_PROVIDERS = new Set(['claude', 'codex']);
 const AGENT_PROVIDER_TYPES = new Set(['claude', 'codex', 'ollama']);
@@ -765,7 +893,6 @@ const PIPELINE_LIST_DEFAULT_LIMIT = 50;
 const PIPELINE_LIST_MAX_LIMIT = 200;
 const SHARED_PIPELINE_PAGE_SIZE = 100;
 const SHARED_PIPELINE_MAX_PAGES = 4;
-// Server contract for shared-Automation listing (web MAX_LIMIT).
 const SHARED_AUTOMATION_LIST_MAX_LIMIT = 100;
 const PIPELINE_EXECUTION_LIST_DEFAULT_LIMIT = 25;
 const PIPELINE_EXECUTION_LIST_MAX_LIMIT = 200;
@@ -839,7 +966,6 @@ function claudeTuiChatsUnavailableError(): AppAdvisorActionError {
   };
 }
 
-/** Refuses a Browser open in a window that cannot host the in-app browser. */
 function inAppBrowserUnavailableError(): AppAdvisorActionError {
   return {
     code: 'surface_unavailable',
@@ -847,7 +973,6 @@ function inAppBrowserUnavailableError(): AppAdvisorActionError {
   };
 }
 
-/** Refuses a known page the availability policy has switched off. */
 function pageUnavailableError(
   unavailable: PageUnavailable,
 ): AppAdvisorActionError {
@@ -857,11 +982,6 @@ function pageUnavailableError(
   };
 }
 
-/**
- * `pipeline.open_run`'s response for an opener result. `applied` and
- * `ownerless` are shown runs; each opener error keeps its reason, and the
- * message is the same user-facing copy the UI toasts.
- */
 function pipelineOpenRunResponse(result: OpenPipelineExecutionResult): {
   ok: boolean;
   result?: AppAdvisorJson;
@@ -904,7 +1024,6 @@ function pipelineOpenRunError(
     case 'navigation_failed':
       return { code: 'navigation_failed', message, retryable: true };
     case 'superseded':
-      // A newer navigation replaced this one; retrying would undo it.
       return { code: 'navigation_failed', message };
   }
 }
@@ -951,8 +1070,6 @@ interface PipelineInputSummary {
   options: AppAdvisorJson;
   min: AppAdvisorJson;
   max: AppAdvisorJson;
-  // Plus `picker` when the Run form shows one (`hint-picker`, declared or
-  // inferred; `project` and `task` render today), carried by the index signature.
 }
 
 interface PipelineListRow {
@@ -987,7 +1104,6 @@ interface PipelineExecutionRow {
   inputRequestCount: number;
 }
 
-/** Canopy Cloud is the only shared-pipeline server this dispatcher resolves. */
 function parseCanopyCloudPipelineLocalId(
   pipelineId: string,
 ): { remoteId: string } | null {
@@ -1193,8 +1309,6 @@ function pipelineInputCount(
   ).length;
 }
 
-// `workflow` starts only from the Workflows page, never an agent run, so it
-// is never listed as a run mode (CAN-5782).
 function pipelineRunModes(pipeline: PipelineData): PipelineRunModeSummary[] {
   return portablePipelineTriggerTypes(getTriggerTypes(pipeline.content.on)).map(
     (mode) => ({
@@ -1353,7 +1467,6 @@ async function appAdvisorPipelineReceipt(
       : {}),
     enabled: !disabled.has(pipeline.info.id),
     scopes: normalized.scope,
-    // `workflow` starts only from the Workflows page, never an agent run.
     runModes: portablePipelineTriggerTypes(
       getTriggerTypes(pipeline.content.on),
     ),
@@ -1401,9 +1514,6 @@ function truncateContent(
   };
 }
 
-// Uses the sidebar's retirement rule so every action can reach exactly the
-// combinations the sidebar shows, including empty ones kept by explicit
-// Always show or by retained archived containers.
 function visibleWorkspaces(): SidebarItem[] {
   return useProjectsStore
     .getState()
@@ -1474,12 +1584,6 @@ function getWorkspaceOrError(
   return workspace;
 }
 
-/**
- * Same as {@link getWorkspaceOrError}, but also rejects cowork workspaces.
- * Cowork workspaces have no git worktrees; real cowork App Advisor support
- * lands in a later phase, so worktree-scoped actions reject them explicitly
- * rather than fabricating git data.
- */
 function getGitWorkspaceOrError(
   workspaceId: string,
 ):
@@ -1509,41 +1613,11 @@ async function ensureProjectsHydrated(): Promise<void> {
   await projects.loadProjects({ silent: true });
 }
 
-/**
- * The memory scope an action names explicitly. A project scope must name a
- * project that still exists; it never falls back to the selected project.
- */
-/**
- * Dispatch a single {@link AppAdvisorAction} against the renderer. Used by
- * both the renderer-side App Advisor tool bridge (for assistant tool
- * calls) and UI handlers that funnel button clicks through the same typed
- * action surface.
- *
- * Idempotency:
- *  - The dispatcher keeps an LRU of the last 100 `requestId → response`
- *    entries. A repeated `requestId` returns the cached response without
- *    re-executing the action. A retryable failure is not kept, so a
- *    repeated `requestId` runs the action again.
- *  - Failures of actions the Ledger keys by request ID are not cached, so a
- *    repeated `requestId` reaches the Ledger, which answers it idempotently.
- *
- * Staleness:
- *  - Actions that mutate UI honor `expectedUiRevision` when supplied. A
- *    revision mismatch returns `stale_ui_state`. Pure-open/close/navigation
- *    actions skip the check so simple "open settings" flows still work.
- */
 type AppAdvisorActionRequestInput = Omit<AppAdvisorActionRequest, 'action'> & {
   action: unknown;
   signal?: AbortSignal;
 };
 
-/**
- * Live provider tasks of a worktree that no process card lists: Agent
- * activity's native task rows, which come from the live task set (turn-state
- * phases 20 and 41d). Their Stop works only in a Claude chat (D10). A chat
- * whose transcript isn't loaded may still be Claude, so only a known other
- * harness refuses; main refuses a Codex stop itself.
- */
 function uncardedLiveTasks(
   projectId: string,
   worktreeId: string,
@@ -1569,7 +1643,6 @@ function uncardedLiveTasks(
     .flatMap((entry) => {
       const tab = tabs.find((candidate) => candidate.id === entry.chatId);
       const harness = tab?.executionHarness ?? getLockedHarness(tab);
-      // Only its own computer can stop a paired task's work.
       const canStop =
         !isPairedComputerId(projectId) &&
         (harness === undefined || harness === 'claude');
@@ -1710,10 +1783,6 @@ function enforceExpectedRevision(
   };
 }
 
-/**
- * Navigation/open/close actions don't read prior UI state, so demanding a
- * matching revision adds friction without preventing any class of bug.
- */
 function isRevisionAgnosticAction(action: AppAdvisorAction): boolean {
   return (
     APP_ADVISOR_REVISION_AGNOSTIC_ACTION_TYPES as readonly string[]
@@ -1742,11 +1811,6 @@ type ActionValidationResult =
   | { ok: true; action: AppAdvisorAction }
   | { ok: false; message: string };
 
-/**
- * The audiences an agent can share to. `private` is only a storage value (a
- * public share, the owner's Personal lane), and the list endpoints hide
- * private-only rows, so an agent share never targets it.
- */
 function isSelectableShareScope(
   value: unknown,
 ): value is 'team' | 'organization' {
@@ -1778,9 +1842,6 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
     action: action as unknown as AppAdvisorAction,
   });
 
-  // Plan discussion happens in the worktree's ordinary chats. A legacy
-  // plan-explore chat scope is never selected as a worktree or sent to: its
-  // turns would run in a session no surface shows.
   if (
     type.startsWith('worktree-chat.') &&
     action.projectId === PLAN_EXPLORE_CHAT_PROJECT_ID
@@ -1847,6 +1908,13 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
       if (!isKnownString(action.page, NAVIGATION_PAGES)) {
         return invalid('page');
       }
+      if (
+        action.decisionId !== undefined &&
+        (action.page !== 'decisions' ||
+          !BotDecisionIdSchema.safeParse(action.decisionId).success)
+      ) {
+        return invalid('decisionId');
+      }
       return action.tab === undefined ||
         (action.page === 'automations' &&
           (action.tab === 'scheduled' ||
@@ -1908,7 +1976,6 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
     case 'memory.list_snapshots':
     case 'memory.restore_snapshot':
       if (action.scope === undefined) return missing('scope');
-      // The snapshot id format is checked in main by the restore IPC.
       if (
         type === 'memory.restore_snapshot' &&
         !readString(action, 'snapshotId')
@@ -2025,8 +2092,6 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
       return valid();
     case 'settings.set_local_memory_model':
     case 'settings.set_handoff_model':
-      // Model availability and thinking support are checked by each setting's
-      // existing runtime validation when the action runs.
       if (typeof action.model !== 'string' || action.model.length === 0)
         return invalid('model');
       return action.thinkingLevel === undefined ||
@@ -2135,57 +2200,9 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
     case 'skills.open_shared_viewer':
     case 'skills.read_shared':
       return requireStrings(action, ['skillId']) ?? valid();
-    case 'skills.list':
-      return action.query === undefined || typeof action.query === 'string'
-        ? action.customOnly === undefined ||
-          typeof action.customOnly === 'boolean'
-          ? action.limit === undefined ||
-            (typeof action.limit === 'number' &&
-              Number.isInteger(action.limit) &&
-              action.limit >= 1 &&
-              action.limit <= SKILL_LIST_MAX_LIMIT)
-            ? valid()
-            : invalid('limit')
-          : invalid('customOnly')
-        : invalid('query');
-    case 'skills.read':
-      return requireStrings(action, ['sourceId', 'skillName']) ?? valid();
-    case 'skills.read_file':
-      return (
-        requireStrings(action, ['sourceId', 'skillName', 'filePath']) ?? valid()
-      );
-    case 'skills.create_custom':
-      return (
-        requireStrings(action, ['name', 'description', 'body']) ??
-        validateOptionalStringRecord(action, 'extraMetadata') ??
-        validateOptionalSkillActionFiles(action) ??
-        valid()
-      );
-    case 'skills.update_custom':
-      return (
-        requireStrings(action, ['originalName']) ??
-        optionalStrings(action, ['name', 'description', 'body']) ??
-        validateOptionalStringRecord(action, 'extraMetadata') ??
-        validateOptionalSkillActionFiles(action) ??
-        validateOptionalStringArray(action, 'removeFiles') ??
-        (action.name !== undefined ||
-        action.description !== undefined ||
-        action.body !== undefined ||
-        action.extraMetadata !== undefined ||
-        action.files !== undefined ||
-        action.removeFiles !== undefined
-          ? valid()
-          : missing(
-              'name, description, body, extraMetadata, files, or removeFiles',
-            ))
-      );
-    case 'skills.delete_custom':
-      return requireStrings(action, ['name']) ?? valid();
     case 'skills.list_shared':
       return valid();
     case 'sharing.open_dialog':
-      // The window receives main's presentation: an agent's artifact target
-      // arrives resolved (CAN-8018), and an unresolved one is refused.
       return sharingOpenDialogPresentationSchema.safeParse(action).success
         ? valid()
         : invalid('target');
@@ -2320,7 +2337,6 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
     case 'workspace.add_repo':
       return (
         requireNonBlankStrings(action, ['workspaceId', 'repoPath']) ??
-        // Main checks the path against the host's own rules.
         (typeof action.repoPath === 'string' &&
         looksLikeAbsoluteLocalPath(action.repoPath)
           ? valid()
@@ -2359,11 +2375,18 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
         action.url.trim().length > 2048
       )
         return invalid('url');
-      const parsed = extractCreateFromReferences(action.url.trim());
+      const parsed = extractCreateFromReferences(
+        action.url.trim(),
+        otherIssueTrackerShapes(),
+      );
       return parsed.complete &&
         parsed.references.length === 1 &&
         (action.prompt === undefined || typeof action.prompt === 'string')
-        ? valid()
+        ? action.startFrom === undefined ||
+          (Array.isArray(action.startFrom) &&
+            action.startFrom.every((label) => typeof label === 'string'))
+          ? valid()
+          : invalid('startFrom')
         : invalid('url');
     }
     case 'worktree.create_from':
@@ -2372,10 +2395,17 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
         optionalNonEmptyStrings(action, ['baseBranch']) ??
         (action.source === 'branch' ||
         action.source === 'pr' ||
+        action.source === 'issue' ||
         action.source === 'linear'
-          ? action.select === undefined || typeof action.select === 'boolean'
-            ? valid()
-            : invalid('select')
+          ? action.provider !== undefined &&
+            (action.source !== 'issue' ||
+              typeof action.provider !== 'string' ||
+              issueTrackerProvider(action.provider) === null ||
+              !isIssueTrackerOffered(action.provider))
+            ? invalid('provider')
+            : action.select === undefined || typeof action.select === 'boolean'
+              ? valid()
+              : invalid('select')
           : invalid('source'))
       );
     case 'worktree.set_notification_level':
@@ -3098,7 +3128,6 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
           : invalid('includeClaudeMd'))
       );
     case 'archived.list':
-      // Main's schema checks the paging and filter bounds.
       return (
         requireStrings(action, ['workspaceId']) ??
         optionalStrings(action, ['cursor']) ??
@@ -3134,7 +3163,6 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
     case 'archived.restore':
       return requireStrings(action, ['workspaceId', 'containerId']) ?? valid();
     case 'archived.set_locked':
-      // Main's schema checks the batch selectors.
       return (
         requireStrings(action, ['workspaceId']) ??
         optionalStrings(action, ['containerId']) ??
@@ -3253,9 +3281,7 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
         validateOptionalWorktreeScope(action) ??
         optionalStrings(action, ['teamId', 'organizationId']) ??
         (isSelectableShareScope(action.shareScope)
-          ? // `deleteLocal` still validates so older payloads are accepted;
-            // its value is ignored because sharing keeps the local pipeline.
-            (validateOptionalBoolean(action, 'deleteLocal') ?? valid())
+          ? (validateOptionalBoolean(action, 'deleteLocal') ?? valid())
           : invalid('shareScope'))
       );
     case 'pipeline.update_shared':
@@ -3312,7 +3338,6 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
       return (
         requireStrings(action, ['executionId']) ??
         optionalStrings(action, ['jobId', 'projectId', 'worktreeId']) ??
-        // An owner hint names both halves or neither.
         ((action.projectId === undefined) !== (action.worktreeId === undefined)
           ? invalid(action.projectId === undefined ? 'projectId' : 'worktreeId')
           : valid())
@@ -3450,6 +3475,7 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
     case 'browser.screenshot':
     case 'browser.input_snapshot':
     case 'browser.inspect':
+    case 'browser.read_elements':
     case 'browser.get_console':
     case 'browser.get_network':
     case 'browser.list_transfers':
@@ -3462,8 +3488,6 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
     case 'browser.start_recording':
     case 'browser.stop_recording':
     case 'browser.open_external': {
-      // The sign-in refusal answers before any schema rule, so an agent
-      // learns why rather than being sent to fetch a runtime generation.
       const projectId = readString(action, 'projectId');
       const worktreeId = readString(action, 'worktreeId');
       if (
@@ -3525,17 +3549,12 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
       if (!isKnownString(action.kind, PANEL_KIND_SET)) return invalid('kind');
       switch (action.kind) {
         case 'pipeline-execution':
-          // A run panel is bound to one execution and is opened from that
-          // run; it is never offered as an addable tab (see the
-          // `PanelAddTabAction` type, which excludes the kind).
           return {
             ok: false,
             message:
               'Action panel.add_tab cannot add a pipeline-execution panel. Use pipeline.open_run to show a run.',
           };
         case 'subagent-chat':
-          // A subagent chat is opened from its subagent, never as an
-          // unbound tab or through an App Advisor panel action.
           return {
             ok: false,
             message:
@@ -3566,18 +3585,18 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
           )
             ? valid()
             : invalid('variant');
+        case 'bot-work':
+          return Object.keys(action).every(
+            (key) => key === 'type' || key === 'kind',
+          )
+            ? valid()
+            : invalid('instance binding');
         case 'plan':
         case 'plan-diagram':
-          // Plan panels bind a tracked plan and open through the plan
-          // opener (reveal-or-create), never as a raw tab add.
           return requireStrings(action, ['planId']) ?? valid();
         case 'session-breakdown':
-          // Bound to one chat; opened through the cost opener
-          // (reveal-or-create), like plan panels.
           return requireStrings(action, ['chatId']) ?? valid();
         case 'mod-pane':
-          // Bound to one pane of one chat; opened through the Mod pane
-          // opener (reveal-or-create).
           return requireStrings(action, ['chatId', 'paneId']) ?? valid();
         default:
           return action.chatTabId === undefined &&
@@ -3645,14 +3664,6 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
       return action.arrangement === 'even' ? valid() : invalid('arrangement');
     case 'panel.save_default_layout':
       return valid();
-    // ------------------------------------------------------------------
-    // Automations actions: shape-validate the request envelope so the
-    // dispatcher's switch lands in the matching `automation.*` case below.
-    // We intentionally keep the validation light — the main-process
-    // automations service is the single source of truth for schedule /
-    // action shape, and the renderer ferries the payload verbatim through
-    // `window.api.automations.*`.
-    // ------------------------------------------------------------------
     case 'automation.list':
       return (
         validateOptionalTargetBotId(action) ??
@@ -3836,23 +3847,6 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
       : invalid(field);
   }
 
-  function validateOptionalSkillActionFiles(
-    record: Record<string, unknown>,
-  ): ActionValidationResult | null {
-    const files = record.files;
-    if (files === undefined) return null;
-    return Array.isArray(files) &&
-      files.every(
-        (file) =>
-          isRecord(file) &&
-          typeof file.path === 'string' &&
-          file.path.length > 0 &&
-          typeof file.content === 'string',
-      )
-      ? null
-      : invalid('files');
-  }
-
   function validateOptionalStringArray(
     record: Record<string, unknown>,
     field: string,
@@ -3917,15 +3911,6 @@ function validateAppAdvisorAction(action: unknown): ActionValidationResult {
     return record[field].every(
       (entry) => typeof entry === 'string' && PLUGIN_PROVIDERS.has(entry),
     )
-      ? null
-      : invalid(field);
-  }
-
-  function validateOptionalStringRecord(
-    record: Record<string, unknown>,
-    field: string,
-  ): ActionValidationResult | null {
-    return record[field] === undefined || isStringRecord(record[field])
       ? null
       : invalid(field);
   }
@@ -4163,10 +4148,6 @@ function readString(
     : null;
 }
 
-/**
- * A POSIX path, a Windows rooted/drive path, or a UNC path. Rejects relative paths
- * and URLs; main re-checks the path against the executing host's rules.
- */
 function looksLikeAbsoluteLocalPath(value: string): boolean {
   return (
     value.startsWith('/') ||
@@ -4196,16 +4177,6 @@ function worktreeKey(projectId: string, worktreeId: string): string {
   return `${projectId}/${worktreeId}`;
 }
 
-/**
- * Consistent refusal message for dispatcher actions blocked because their
- * target worktree is currently split-locked (a Split PR workflow owns it end
- * to end, from resource termination through plan review and execution). Main
- * process chokepoints (`assertNotSplitLocked`) are the authority and still
- * refuse regardless of this check; this early, renderer-side gate exists so
- * the assistant gets a friendly, typed refusal instead of a raw IPC error
- * surfaced after side effects like worktree selection or tab creation have
- * already run.
- */
 function splitLockRefusalError(): AppAdvisorActionError {
   return {
     code: 'surface_unavailable',
@@ -4215,13 +4186,6 @@ function splitLockRefusalError(): AppAdvisorActionError {
   };
 }
 
-/**
- * Returns a typed refusal when `projectId`/`worktreeId` is currently
- * split-locked (mirrored from main via `splitLockedWorktrees`), or
- * `undefined` when the action may proceed. Callers place this before any
- * worktree-mutating side effect (chat sends, git actions, pipeline/terminal/
- * browser launches targeting the worktree, and the Split PR launcher itself).
- */
 function refuseIfSplitLocked(
   projectId: string,
   worktreeId: string,
@@ -4600,8 +4564,6 @@ async function buildWorktreeGitActionsContext(
     );
   }
 
-  // Merge open PR(s) via the GitHub API. Mirrors the PR status bar's merge
-  // button: at least one open mergeable PR and a locally clean worktree.
   const mergeableOpenPrRepos = openPrRepos.filter(
     (repo) => repo.status != null && isPrReadyToMerge(repo.status),
   );
@@ -4842,8 +4804,6 @@ function activeBrowserIdForWorktree(
 ): string | null {
   const bucket = readBrowserBucket(projectId, worktreeId);
   if (!bucket) return null;
-  // The omitted-ID target is the EXPLICITLY active browser (the last one the
-  // user focused); fall back to the first session in stable order.
   if (
     bucket.activeBrowserId !== null &&
     bucket.browsers[bucket.activeBrowserId] !== undefined
@@ -4898,7 +4858,6 @@ function browserListResult(
   worktreeId: string,
 ): AppAdvisorJson {
   const bucket = readBrowserBucket(projectId, worktreeId);
-  // Flat: sessions in stable `browserOrder` (no inner grouping remains).
   const browserIds = bucket?.browserOrder ?? [];
   const browsers = browserIds
     .map((browserId) => bucket?.browsers[browserId])
@@ -4944,11 +4903,6 @@ function browserActionResult(
   } as unknown as AppAdvisorJson;
 }
 
-/**
- * A snapshot or inspect whose target did not resolve comes back from IPC
- * as a rejection whose text encodes the read failure (E3); it fails like
- * an action refusal, as on the MCP route. Other errors still throw.
- */
 function browserReadFailure(failure: unknown): {
   ok: false;
   error: AppAdvisorActionError;
@@ -4958,10 +4912,6 @@ function browserReadFailure(failure: unknown): {
   return { ok: false, error: browserReadTargetFailure(decoded) };
 }
 
-/**
- * The write is decided by the approval session of the chat that made the
- * call. Without that chat main has no one to ask, and denies it.
- */
 async function runSaveDownload(
   action: Extract<AppAdvisorAction, { type: 'browser.save_download' }>,
   originChat?: AppAdvisorActionRequest['originChat'],
@@ -4988,7 +4938,6 @@ async function runSaveDownload(
   };
 }
 
-/** Saves the page as a PDF task file; no approval, like a screenshot. */
 async function runSavePdf(
   action: Extract<AppAdvisorAction, { type: 'browser.save_pdf' }>,
 ): Promise<{
@@ -5024,7 +4973,6 @@ async function runBrowserAction(
   originChatTabId?: string,
   requestId?: string,
   signal?: AbortSignal,
-  /** The App Advisor chat that asks, for an action that needs approval. */
   originChat?: AppAdvisorActionRequest['originChat'],
 ): Promise<{
   ok: boolean;
@@ -5069,8 +5017,6 @@ async function runBrowserAction(
       }
       case 'browser.open': {
         if (action.handoff === true) {
-          // Main owns the handoff lifecycle (CAN-4663); a renderer-local open
-          // could not be released by the user's reply.
           return {
             ok: false,
             error: {
@@ -5107,13 +5053,6 @@ async function runBrowserAction(
           requestedUrl !== 'about:blank' &&
           normalizedRequestedUrl === null
         ) {
-          // A local file the in-app gate refused (a network share, a bare
-          // `file:///`) must never fall through to `openExternal`: that path is
-          // http/https-only, so it would reject with an unhandled rejection
-          // rather than a clean action error. Anything else `openExternal`
-          // cannot take (`~/site`, `\\?\C:\…`, `javascript:`) gets the same
-          // clean refusal. Mirrors the main-process `browserOpen` ordering,
-          // so both dispatchers answer one action with one error code.
           if (
             isFileBrowserUrl(requestedUrl) ||
             !isSafeExternalBrowserUrl(requestedUrl)
@@ -5127,7 +5066,6 @@ async function runBrowserAction(
             };
           }
           await window.api.browser.openExternal({ url: requestedUrl });
-          // Say why it left the app instead of quietly opening elsewhere.
           raiseLocalOnlyConflictToast(requestedUrl);
           const browser = browserId
             ? (readBrowserBucket(target.projectId, target.worktreeId)?.browsers[
@@ -5142,14 +5080,8 @@ async function runBrowserAction(
             } as unknown as AppAdvisorJson,
           };
         }
-        // Hand main the canonical URL so a typed path (`/Users/me/site/x.html`)
-        // dedupes against an already-open session the same way main does.
         const openUrl = normalizedRequestedUrl ?? action.url;
         if (!browserId) {
-          // Mirrors the main-process `browserCreate` chokepoint
-          // (`assertNotSplitLocked(..., 'opening a browser')`) — only opening
-          // a NEW browser session against the worktree is guarded; reusing an
-          // already-open `browserId` below is not a new mutation.
           const browserOpenLockError = refuseIfSplitLocked(
             target.projectId,
             target.worktreeId,
@@ -5157,8 +5089,6 @@ async function runBrowserAction(
           if (browserOpenLockError) {
             return { ok: false, error: browserOpenLockError };
           }
-          // The tab is revealed while its session is created; the result
-          // waits for the live session.
           const opened = useBrowserStore
             .getState()
             .openBrowser(
@@ -5169,7 +5099,6 @@ async function runBrowserAction(
           if (opened === null) {
             return { ok: false, error: inAppBrowserUnavailableError() };
           }
-          // A rejected placement is a declined one: discard below.
           const activated = await requestBrowserPanel(
             target.projectId,
             target.worktreeId,
@@ -5220,7 +5149,6 @@ async function runBrowserAction(
           });
           useBrowserStore.getState().applySnapshot(snapshot);
         }
-        // Reveal (select-or-create) the EXACT bound panel for this session.
         const activated = await requestBrowserPanel(
           target.projectId,
           target.worktreeId,
@@ -5680,11 +5608,6 @@ async function runBrowserAction(
         };
       }
       case 'browser.open_external': {
-        // The system browser stays http/https-only, so a `file:` target is
-        // refused here rather than handed to `browser.openExternal` (which
-        // rejects) — the in-app browser can now be sitting on a local file,
-        // so this is reachable with no `url` at all. Mirrors the main-process
-        // `browserOpenExternalAction` guard, message included.
         if (
           action.url &&
           (isFileBrowserUrl(action.url) ||
@@ -5755,11 +5678,6 @@ async function runBrowserAction(
   } finally {
     document.removeEventListener('pointerdown', handlePointerDown, true);
     document.removeEventListener('keydown', handleKeyDown, true);
-    // Browser-page fill/click implementations may focus an element inside the
-    // native WebContentsView, and panel creation can focus its new grid group.
-    // If no user pointer/Tab intent moved focus while the action was in flight,
-    // hand keyboard routing back to exactly the renderer element they were
-    // already using.
     if (
       focusedElement !== null &&
       focusedElement.isConnected &&
@@ -5799,7 +5717,6 @@ async function importTrackedPlanResult(
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
 }> {
-  // Stays on the channel: only main can answer trackedPlanFilePath, a host path.
   const response = await window.api.activity.plans.import({
     projectId: action.projectId,
     worktreeId: action.worktreeId,
@@ -5849,12 +5766,6 @@ function trackedPlanPanelOpenError(
   }
 }
 
-/**
- * `tracked-plan.open_explore` (a compatibility name): bring the plan's
- * owning worktree on screen and open or reveal its Plan panel through the
- * shared tracked-plan opener. The plan is resolved first so an unknown plan
- * never navigates.
- */
 async function openTrackedPlanPanelResult(
   action: Extract<AppAdvisorAction, { type: 'tracked-plan.open_explore' }>,
 ): Promise<{
@@ -5903,9 +5814,6 @@ async function openTrackedPlanPanelResult(
   };
 }
 
-/**
- * Resolves the open workflow's assistant for the same owner throughout the action.
- */
 const PIPELINE_ASSISTANT_HIDDEN: AppAdvisorActionError = {
   code: 'surface_unavailable',
   message:
@@ -6006,7 +5914,6 @@ async function revealNamedWorkflowAssistant(
       mountedWorkflowAssistantBinding(current)?.scopeId === scopeId
     )
       return scopeId;
-    // A file fallback identifies the chat, but cannot reconstruct its editor.
     if (
       workflowLocator?.kind === 'draft' &&
       /^file-[0-9a-f]{16}$/.test(workflowLocator.draftKey)
@@ -6112,7 +6019,6 @@ async function ensurePipelineAssistantTabsLoaded(
       return { error: PIPELINE_ASSISTANT_HIDDEN };
     target = pipelineAssistantTarget(scopeId);
   } catch (error: unknown) {
-    // Another owner was selected while it resolved, or none is selected.
     if (signal?.aborted) return { error: PIPELINE_ASSISTANT_CANCELLED };
     const ownerChanged = toAppError(error)?.kind === 'external';
     return {
@@ -6210,7 +6116,6 @@ async function sendPipelineAssistantMessage(
       .sendMessage(text, undefined, target, undefined, {
         throwOnDispatchFailure: true,
         initiationSource: 'app_advisor',
-        // CAN-10162 C1c: the Bots main put on the call, passed as they came.
         ...routedSendBotModeFields(botModeOrigins),
         composerAttachmentsReserved: true,
         onDispatchRejected: (refusal) => {
@@ -6234,8 +6139,6 @@ async function sendPipelineAssistantMessage(
   return refused;
 }
 
-// An unanswered creation may still reach main. Keep its ID until the
-// canonical state can confirm it, even if a caller brings a new tool-use ID.
 type PipelineAssistantCreation = {
   chatId: string;
   getSubmittedCommand: () => ChatCommandRequest | undefined;
@@ -6300,17 +6203,15 @@ async function createPipelineAssistantChatTabResult(
   const pending = pipelineAssistantCreations.get(key);
   if (pending) {
     if (!pending.confirmed) {
-      // This attempt has submitted no write of its own.
       const command = pending.getSubmittedCommand();
       if (!command)
         return { ok: false, error: PIPELINE_ASSISTANT_CREATION_BUSY };
-      // An unanswered write can be reconciled with the original command ID.
-      const outcome = await chatBackendFor(target)
-        .chat.command(command)
-        .catch((error: unknown) => {
-          reportClientAppError(error);
-          return undefined;
-        });
+      const outcome = await trackChatCommand(
+        chatBackendFor(target).chat.command(command),
+      ).catch((error: unknown) => {
+        reportClientAppError(error);
+        return undefined;
+      });
       if (!outcome)
         return { ok: false, error: PIPELINE_ASSISTANT_CREATION_BUSY };
       if (
@@ -6335,7 +6236,6 @@ async function createPipelineAssistantChatTabResult(
             : { ...refused, retryable: true },
       };
     if (!pending.confirmed) return { ok: false, error: creationFailed };
-    // Redelivery of the same attempt confirms only the existing tab.
     if (id === pending.chatId) {
       return {
         ok: false,
@@ -6348,8 +6248,6 @@ async function createPipelineAssistantChatTabResult(
         result: { chatId: pending.chatId },
       };
     }
-    // Another request may have recovered the same command and started a
-    // new creation while this request was waiting.
     if (pipelineAssistantCreations.has(key))
       return { ok: false, error: PIPELINE_ASSISTANT_CREATION_BUSY };
   }
@@ -6525,7 +6423,6 @@ async function sendPipelineAssistantChatMessageResult(
       error: {
         code: 'execution_failed',
         retryable: false,
-        // A lost reply might follow a successful write.
         message: "Couldn't confirm delivery. Check the chat before resending.",
       },
     };
@@ -6541,179 +6438,6 @@ async function sendPipelineAssistantChatMessageResult(
 
 function skillKey(sourceId: string, skillName: string): string {
   return `${sourceId}/${skillName}`;
-}
-
-function skillSummary(
-  skill: InstalledSkillInfo,
-): Record<string, AppAdvisorJson> {
-  return {
-    key: skillKey(skill.sourceId, skill.name),
-    name: skill.name,
-    sourceId: skill.sourceId,
-    description: skill.description,
-    source: skill.source,
-    installedAt: skill.installedAt,
-    updatedAt: skill.updatedAt,
-    updateAvailable: skill.updateAvailable,
-    builtIn: skill.builtIn === true,
-    custom: skill.custom === true,
-    shareableSource: (skill.shareableSource ?? null) as AppAdvisorJson,
-  };
-}
-
-function skillMatches(
-  skill: InstalledSkillInfo,
-  query: string | undefined,
-): boolean {
-  const normalized = query?.trim().toLowerCase();
-  if (!normalized) return true;
-  return [
-    skill.name,
-    skill.sourceId,
-    skill.description,
-    skill.source,
-    skill.custom ? 'custom' : '',
-    skill.builtIn ? 'built-in builtin' : '',
-  ]
-    .join(' ')
-    .toLowerCase()
-    .includes(normalized);
-}
-
-async function listSkillsResult(
-  action: Extract<AppAdvisorAction, { type: 'skills.list' }>,
-): Promise<{
-  ok: boolean;
-  result?: AppAdvisorJson;
-  error?: AppAdvisorActionError;
-}> {
-  const result = await window.skills.loadSkills();
-  if (!result.success || !result.data) {
-    return {
-      ok: false,
-      error: {
-        code: 'execution_failed',
-        message: result.error ?? 'Failed to load skills.',
-      },
-    };
-  }
-
-  const query = action.query?.trim() ?? '';
-  const limit = clampLimit(
-    action.limit,
-    SKILL_LIST_DEFAULT_LIMIT,
-    SKILL_LIST_MAX_LIMIT,
-  );
-  const filtered = result.data
-    .filter((skill) => (action.customOnly === true ? skill.custom : true))
-    .filter((skill) => skillMatches(skill, query))
-    .sort((a, b) => a.name.localeCompare(b.name));
-
-  return {
-    ok: true,
-    result: {
-      query,
-      customOnly: action.customOnly === true,
-      totalMatches: filtered.length,
-      returned: Math.min(filtered.length, limit),
-      skills: filtered.slice(0, limit).map(skillSummary) as AppAdvisorJson,
-    },
-  };
-}
-
-async function readSkillResult(
-  action: Extract<AppAdvisorAction, { type: 'skills.read' }>,
-): Promise<{
-  ok: boolean;
-  result?: AppAdvisorJson;
-  error?: AppAdvisorActionError;
-}> {
-  const result = await window.skills.readContent(
-    action.sourceId,
-    action.skillName,
-  );
-  if (!result.success || !result.data) {
-    return {
-      ok: false,
-      error: {
-        code: 'not_found',
-        message:
-          result.error ??
-          `Skill ${skillKey(action.sourceId, action.skillName)} was not found.`,
-      },
-    };
-  }
-  return {
-    ok: true,
-    result: {
-      sourceId: action.sourceId,
-      skillName: action.skillName,
-      content: result.data as unknown as AppAdvisorJson,
-    },
-  };
-}
-
-async function readSkillFileResult(
-  action: Extract<AppAdvisorAction, { type: 'skills.read_file' }>,
-): Promise<{
-  ok: boolean;
-  result?: AppAdvisorJson;
-  error?: AppAdvisorActionError;
-}> {
-  const filesResult = await window.skills.listFiles(
-    action.sourceId,
-    action.skillName,
-  );
-  if (!filesResult.success || !filesResult.data) {
-    return {
-      ok: false,
-      error: {
-        code: 'not_found',
-        message:
-          filesResult.error ??
-          `Skill ${skillKey(action.sourceId, action.skillName)} was not found.`,
-      },
-    };
-  }
-  if (!filesResult.data.files.includes(action.filePath)) {
-    return {
-      ok: false,
-      error: {
-        code: 'invalid_target',
-        message: `File ${action.filePath} is not exposed by ${skillKey(action.sourceId, action.skillName)}.`,
-      },
-    };
-  }
-
-  const result = await window.skills.readFile(
-    action.sourceId,
-    action.skillName,
-    action.filePath,
-  );
-  if (!result.success || !result.data) {
-    return {
-      ok: false,
-      error: {
-        code: 'not_found',
-        message:
-          result.error ??
-          `File ${action.filePath} was not found in ${skillKey(action.sourceId, action.skillName)}.`,
-      },
-    };
-  }
-  return {
-    ok: true,
-    result: {
-      sourceId: action.sourceId,
-      skillName: action.skillName,
-      filePath: action.filePath,
-      file: {
-        content: result.data.content,
-        truncated: result.data.truncated,
-        binary: result.data.binary,
-      },
-    },
-  };
 }
 
 async function openSkillViewerResult(
@@ -6776,172 +6500,6 @@ async function openSkillViewerResult(
   };
 }
 
-function customSkillExtras(
-  content: SkillContentResponse,
-): Record<string, string> {
-  const extras: Record<string, string> = {};
-  for (const [key, value] of Object.entries(content.frontmatter)) {
-    if (key === 'name' || key === 'description') continue;
-    if (typeof value === 'string') {
-      extras[key] = value;
-    } else if (typeof value === 'number' || typeof value === 'boolean') {
-      extras[key] = String(value);
-    }
-  }
-  return extras;
-}
-
-async function saveCustomSkillResult(
-  payload: SaveCustomSkillRequest,
-  operation: 'skills.create_custom' | 'skills.update_custom',
-): Promise<{
-  ok: boolean;
-  result?: AppAdvisorJson;
-  error?: AppAdvisorActionError;
-}> {
-  const result = await window.skills.saveCustomSkill(payload);
-  if (!result.success || !result.data) {
-    return {
-      ok: false,
-      error: {
-        code: 'execution_failed',
-        message: result.error ?? 'Failed to save custom skill.',
-      },
-    };
-  }
-  window.dispatchEvent(new Event(SKILLS_CHANGED_EVENT));
-  return attachAgentArtifacts(
-    {
-      ok: true,
-      result: sanitizeAppAdvisorJsonValue(result.data) ?? null,
-    },
-    [
-      buildSkillArtifactReceipt({
-        operation,
-        source: 'installed',
-        sourceId: 'custom:app',
-        installedName: result.data.name,
-        name: result.data.name,
-        description: payload.description,
-        canUpdate: true,
-        ...(payload.originalName && payload.originalName !== result.data.name
-          ? {
-              aliases: [
-                createAgentArtifactDedupeKey(
-                  'skill',
-                  'installed',
-                  'custom:app',
-                  payload.originalName,
-                ),
-              ],
-            }
-          : {}),
-        navigationTarget: {
-          kind: 'installed_skill',
-          sourceId: 'custom:app',
-          skillName: result.data.name,
-        },
-      }),
-    ],
-  );
-}
-
-async function updateCustomSkillResult(
-  action: Extract<AppAdvisorAction, { type: 'skills.update_custom' }>,
-): Promise<{
-  ok: boolean;
-  result?: AppAdvisorJson;
-  error?: AppAdvisorActionError;
-}> {
-  const existing = await window.skills.readContent(
-    'custom:app',
-    action.originalName,
-  );
-  if (!existing.success || !existing.data) {
-    return {
-      ok: false,
-      error: {
-        code: 'not_found',
-        message:
-          existing.error ?? `Custom skill "${action.originalName}" not found.`,
-      },
-    };
-  }
-
-  const currentName =
-    typeof existing.data.frontmatter.name === 'string'
-      ? existing.data.frontmatter.name
-      : action.originalName;
-  const currentDescription =
-    typeof existing.data.frontmatter.description === 'string'
-      ? existing.data.frontmatter.description
-      : '';
-
-  let files: SkillEditableFile[] | undefined;
-  if (action.files !== undefined || action.removeFiles !== undefined) {
-    const listed = await window.skills.listFiles(
-      'custom:app',
-      action.originalName,
-    );
-    if (!listed.success || !listed.data) {
-      return {
-        ok: false,
-        error: {
-          code: 'not_found',
-          message:
-            listed.error ?? `Custom skill "${action.originalName}" not found.`,
-        },
-      };
-    }
-    const merged = mergeCustomSkillActionFiles({
-      existingFiles: listed.data.files,
-      truncated: listed.data.truncated,
-      ...(action.files ? { files: action.files } : {}),
-      ...(action.removeFiles ? { removeFiles: action.removeFiles } : {}),
-    });
-    if ('error' in merged) {
-      return {
-        ok: false,
-        error: { code: 'validation_failed', message: merged.error },
-      };
-    }
-    files = merged.files;
-  }
-
-  return saveCustomSkillResult(
-    {
-      originalName: action.originalName,
-      name: action.name ?? currentName,
-      description: action.description ?? currentDescription,
-      body: action.body ?? existing.data.body,
-      extraMetadata: action.extraMetadata ?? customSkillExtras(existing.data),
-      ...(files ? { files } : {}),
-    },
-    action.type,
-  );
-}
-
-async function deleteCustomSkillResult(
-  action: Extract<AppAdvisorAction, { type: 'skills.delete_custom' }>,
-): Promise<{
-  ok: boolean;
-  result?: AppAdvisorJson;
-  error?: AppAdvisorActionError;
-}> {
-  const result = await window.skills.removeSkill('custom:app', action.name);
-  if (!result.success) {
-    return {
-      ok: false,
-      error: {
-        code: 'execution_failed',
-        message: result.error ?? 'Failed to delete custom skill.',
-      },
-    };
-  }
-  window.dispatchEvent(new Event(SKILLS_CHANGED_EVENT));
-  return { ok: true, result: { name: action.name } };
-}
-
 function openMarketplacesTab(): void {
   useNavigationStore.getState().openPluginsNavigation({
     kind: 'marketplace-source',
@@ -6949,19 +6507,10 @@ function openMarketplacesTab(): void {
   });
 }
 
-/**
- * Curated MCP browse now lives on the Plugins **discovery** surface: the page
- * listens for `MCP_OPEN_BROWSE_EVENT` itself and focuses its search in apps
- * mode (API-2153, design section 5). Deliberately does NOT fire
- * `PLUGINS_OPEN_TAB_EVENT` first — that would route Customize to a tab
- * destination instead of the search this action is about to focus. The
- * destination is stored until the lazily-loaded Plugins page consumes it.
- */
 function openMcpBrowse(): void {
   useNavigationStore.getState().openPluginsNavigation({ kind: 'browse-apps' });
 }
 
-/** Retained Advisor action names resolve to canonical Customize destinations. */
 function openPluginsManagement(section: PluginsManagementSectionId): void {
   useNavigationStore.getState().openPluginsNavigation({
     kind: 'marketplace-browse',
@@ -6969,11 +6518,6 @@ function openPluginsManagement(section: PluginsManagementSectionId): void {
   });
 }
 
-/**
- * Open a local agent's editor over its Marketplace detail, or a shared
- * agent's detail (CAN-4266). The request survives the page mounting after
- * navigation and opens once the agent inventory resolves it.
- */
 function openAgentEditorResult(
   action: Extract<AppAdvisorAction, { type: 'agents.open_editor' }>,
 ): {
@@ -6991,16 +6535,11 @@ function openAgentEditorResult(
   return { ok: true, result: { agentId: action.agentId } };
 }
 
-/**
- * Why the Marketplace Agents tab cannot open, or `null` when it can
- * (CAN-4266): the Marketplace must be available.
- */
 function agentsMarketplaceUnavailable(): AppAdvisorActionError | null {
   const availability = getPageAvailability('plugins');
   return availability.available ? null : pageUnavailableError(availability);
 }
 
-/** Open one unified Plugins entry detail through the durable page intent. */
 function openPluginsEntryDetail(
   entryId: string,
   intent?: 'view' | 'connect',
@@ -7061,19 +6600,13 @@ function worktreeTabsResultForTarget(
 async function runWorktreeChatActionResult(
   action: Extract<AppAdvisorAction, { type: 'worktree-chat.run_chat_action' }>,
   botModeOrigins?: RoutedBotModeOrigins,
-  /**
-   * CAN-10546: false for a background turn: fork and branch run on their
-   * explicit target without selecting or activating; hand-off, which works
-   * on the chat on screen, is refused before any effect.
-   */
   mayMovePerson = true,
+  relayed: ReturnType<typeof relayedActionOf> = {},
 ): Promise<{
   ok: boolean;
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
 }> {
-  // CAN-10546: without all three ids the target is the chat on the person's
-  // screen, which a background turn never reads.
   if (!mayMovePerson && action.action === 'hand_off')
     return { ok: false, error: backgroundTurnNeedsPersonError() };
   if (
@@ -7105,7 +6638,6 @@ async function runWorktreeChatActionResult(
   }
 
   if (action.action === 'hand_off') {
-    // CAN-10162 C1c: a Bot's hand-off carries the Bots main put on the call.
     await useChatStore
       .getState()
       .handleStaleSessionHandOff(
@@ -7125,7 +6657,6 @@ async function runWorktreeChatActionResult(
   }
 
   if (action.action === 'fork' && isWebCoreScope(target.projectId)) {
-    // A cloud fork is a new task, keyed by its claim (CAN-7007).
     if (
       ipcCanopyClient.capabilitiesFor?.(target.projectId).chatTaskFork !== true
     )
@@ -7184,7 +6715,6 @@ async function runWorktreeChatActionResult(
     );
     const worktreeChat = useChatStore.getState().worktreeChats[key];
     const activeTabId = worktreeChat?.activeTabId ?? null;
-    // CAN-10546: a background fork isn't the active tab, so name it.
     const forkedChatId = mayMovePerson
       ? undefined
       : worktreeChat?.tabs.find((tab) => !tabIdsBefore.has(tab.id))?.id;
@@ -7202,16 +6732,17 @@ async function runWorktreeChatActionResult(
     };
   }
 
-  // Today's branch reads the worktree just selected above; a background
-  // turn's names its target and leaves the new worktree unselected.
   const branchNeedsPerson = backgroundTurnNeedsPersonSink();
   const branchResult = mayMovePerson
-    ? await useChatStore.getState().branchTab(target.chatId)
+    ? await useChatStore.getState().branchTab(target.chatId, undefined, relayed)
     : await useChatStore.getState().branchTab(
         target.chatId,
         { projectId: target.projectId, worktreeId: target.worktreeId },
-        // CAN-10712: no dirty-source or repair dialog either.
-        { background: true, onNeedsPerson: branchNeedsPerson.onNeedsPerson },
+        {
+          background: true,
+          onNeedsPerson: branchNeedsPerson.onNeedsPerson,
+          ...relayed,
+        },
       );
   const branchNeedsPersonReason = branchNeedsPerson.reason();
   if (branchResult.status !== 'created' && branchNeedsPersonReason)
@@ -7314,9 +6845,6 @@ async function resolveStandaloneChatTarget(
   chatId: string,
 ): Promise<StandaloneChatHistoryTarget | { error: AppAdvisorActionError }> {
   await window.api.standaloneChat.init(projectId);
-  // Cowork chats live inside Work Entries (the entry id occupies the
-  // worktreeId slot). Resolve which entry's tab file owns this chat; the
-  // legacy `home` worktree id remains only as a pre-migration fallback.
   const resolution = await window.api.workEntries.resolveChat({
     projectId,
     chatId,
@@ -7536,8 +7064,6 @@ async function loadPipelinesForScope(action: {
     ...(storedResult.success && storedResult.data ? storedResult.data : []),
     ...(projectResult.success && projectResult.data ? projectResult.data : []),
     ...sharedResult.infos,
-    // Disabled pipelines stay hidden from run-oriented listings, but management
-    // flows can opt in so App Advisor can re-enable them.
   ].filter(
     (info) =>
       action.includeDisabled === true || !disabledPipelineIds.has(info.id),
@@ -7556,8 +7082,6 @@ async function loadPipelinesForScope(action: {
           }),
       })),
   );
-  // A listed summary grants no access. The detail reader reauthorizes each
-  // workflow, and a context or account change invalidates the entire batch.
   const sharedDetails = hydrated.filter((row) => row.source === 'shared');
   const sharedCurrent =
     sharedDetails.length === 0 || (await sharedResult.isCurrent?.()) === true;
@@ -7956,8 +7480,6 @@ async function sharePipelineResult(
     };
   }
 
-  // Sharing always keeps the local pipeline; `deleteLocal` is ignored and the
-  // compatibility fields always report no deletion. Use `pipeline.delete`.
   const response = {
     ok: true as const,
     result: {
@@ -8602,16 +8124,11 @@ async function chainPipelineFromExecution(
     : { ok: true, result: result as unknown as AppAdvisorJson };
 }
 
-// ---------------------------------------------------------------------------
-// Shared resource helpers for the dispatcher.
-// ---------------------------------------------------------------------------
-
 function sharedResourceFailure(
   err: unknown,
   options: {
     deleteConflictMessage?: string;
     unsupportedResource?: 'skills' | 'collections' | 'agents' | 'automations';
-    /** Resource noun for structured share failures, e.g. `plan`. */
     noun?: string;
   } = {},
 ): { ok: false; error: AppAdvisorActionError } {
@@ -8621,7 +8138,6 @@ function sharedResourceFailure(
       ? { noun: SHARED_RESOURCE_NOUN[options.unsupportedResource] }
       : {}),
   });
-  // Repeating an uncertain or landed publication could duplicate it.
   const commitState = classifyShareFailure(err)?.commitState;
   const retryable =
     commitState === undefined || commitState === 'not-committed';
@@ -8642,18 +8158,7 @@ async function importSharedSkillIntoLocal(detail: SharedSkillDetail): Promise<{
   skillId: string;
   skillName: string;
   reused: boolean;
-  /**
-   * Present when the skill imported but its packaged supporting files did not.
-   * Declared here so it survives into the action result the assistant reads —
-   * the value was always returned at runtime, and narrowing it away made a
-   * partial import indistinguishable from a complete one.
-   */
   packageInstallError?: string;
-  /**
-   * What the package installed, including `keptLocalFiles` — files not written
-   * because the recipient's own version was kept. Declared so the assistant
-   * can tell the user, exactly like `packageInstallError`.
-   */
   packageInstall?: InstallSkillCapabilityPackageResult;
 }> {
   return importSharedSkill(detail);
@@ -8685,14 +8190,6 @@ function resolveActionShareOrganization<
     action: { ...action, organizationId: context.organizationId },
   };
 }
-
-// ---------------------------------------------------------------------------
-// Shared-skill action handlers (Phase F3 step 1).
-//
-// Each handler proxies through `window.skills.*` and resolves errors via
-// {@link resolveSharedResourceErrorMessage} so the dispatch surface returns
-// the same canonical copy as the UI surfaces.
-// ---------------------------------------------------------------------------
 
 async function listSharedSkillsResult(
   action: Extract<AppAdvisorAction, { type: 'skills.list_shared' }>,
@@ -8793,20 +8290,11 @@ const BOTS_OFF_SHARE_REFUSAL: AppAdvisorActionError = {
   message: "Bots aren't available on this computer, so a Bot cannot be shared.",
 };
 
-/**
- * Opens a Bot's Share dialog for an agent (CAN-9548). Only the person's own
- * active custom Bots open, and only while Bots are on; the default Bot
- * is never shared. Opening shares nothing: the person picks who can see it
- * and confirms in the dialog. Refusals never repeat the requested id.
- */
 async function openBotShareDialogResult(botId: string): Promise<{
   ok: boolean;
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
 }> {
-  // No wait for Labs: a request that arrives before this window has its
-  // first Labs snapshot is refused for a retry, so a dialog never opens
-  // after the agent was already told the call timed out.
   ensureLabsExperimentsSubscription();
   if (!useLabsExperimentsStore.getState().hydrated)
     return {
@@ -8827,8 +8315,6 @@ async function openBotShareDialogResult(botId: string): Promise<{
           "The default Bot can't be shared. Name one of the person's own custom Bots.",
       },
     };
-  // A fresh registry read: the Bot must be one of the person's own custom
-  // Bots and still active, never a Bot named by a share link.
   const snapshot = (await ipcCanopyClient.bots?.list()) ?? {
     status: 'unavailable',
   };
@@ -8871,12 +8357,6 @@ async function openBotShareDialogResult(botId: string): Promise<{
   };
 }
 
-/**
- * Asks the mounted share host for the common skill or plugin dialog. Unlike
- * `skills.share_custom`, nothing is published here: the user picks the
- * audience and confirms in the dialog, after any sign-in prompt. A successful
- * result therefore only means the request was accepted.
- */
 async function openShareDialogResult(
   action: Extract<AppAdvisorAction, { type: 'sharing.open_dialog' }>,
 ): Promise<{
@@ -8884,7 +8364,6 @@ async function openShareDialogResult(
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
 }> {
-  // The Bot dialog has its own host (CAN-9548), not the common share host.
   if (action.target.kind === 'bot')
     return openBotShareDialogResult(action.target.botId);
   if (!canServeShare(useShareRequestStore.getState(), action.target)) {
@@ -8897,10 +8376,6 @@ async function openShareDialogResult(
       },
     };
   }
-  // The artifact target (CAN-8018): main resolved the agent's visual or
-  // file with the calling chat's scope and presents the window a locator.
-  // An unresolved agent target never opens anything. The dialog only opens;
-  // nothing is published until the user confirms in it.
   if (action.target.kind === 'artifact') {
     const resolved = sharingArtifactResolvedTargetSchema.safeParse(
       action.target,
@@ -8990,8 +8465,6 @@ async function openShareDialogResult(
       };
     }
   }
-  // Agent requests always open in the main window, including for a chat that
-  // is popped out, so no originating document is passed.
   const requestId = requestShare(target, { source: 'agent' });
   if (requestId === null) {
     return {
@@ -9116,14 +8589,6 @@ async function deleteSharedSkillResult(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Local + shared Collection action handlers.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Local + shared Agent action handlers.
-// ---------------------------------------------------------------------------
-
 async function listSharedAgentsResult(
   action: Extract<AppAdvisorAction, { type: 'agents.list_shared' }>,
 ): Promise<{
@@ -9150,18 +8615,6 @@ async function listSharedAgentsResult(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Automations helpers (App Advisor → window.api.automations bridge)
-// ---------------------------------------------------------------------------
-
-/**
- * Coerce an {@link AutomationMutationResponse} into the dispatcher's
- * `{ ok, result?, error? }` shape. Backend errors are normalized to
- * `code: 'execution_failed'` so the App Advisor always sees a single failure
- * envelope regardless of which automations IPC failed. The success branch
- * forwards `activity` / `run` payloads so the assistant can quote the new
- * row id back to the user.
- */
 async function resolveAutomationMutation(
   response: AutomationMutationResponse,
   operation?: 'automation.create' | 'automation.update' | 'automation.disable',
@@ -9193,11 +8646,7 @@ async function resolveAutomationMutation(
         return attachAgentArtifacts(success, [
           appAdvisorAutomationReceipt(operation, response.activity, running),
         ]);
-      } catch {
-        // A legacy/sparse IPC test payload may omit receipt fields. The
-        // successful mutation remains authoritative and must not be recast as
-        // a failure because optional presentation metadata was incomplete.
-      }
+      } catch {}
     }
     return success;
   }
@@ -9222,7 +8671,6 @@ function automationExecutionFailure(error: unknown): {
   };
 }
 
-/** Reject agent-only automation policy violations at the renderer boundary. */
 function rejectAdvisorAutomationPolicy(message: string): {
   ok: boolean;
   result?: AppAdvisorJson;
@@ -9267,15 +8715,7 @@ function formatBlockedMergePrRepos(
     .join(', ');
 }
 
-// Re-export the shared types as referenced symbols so TS keeps them around
-// in the bundle (these helpers consume the types via the union resolution
-// above; explicit re-imports keep tree-shaking happy if the union ever
-// drops a variant).
 export type { ScheduledActivity, ScheduledActivityRun };
-
-// ---------------------------------------------------------------------------
-// Panel-grid action helpers
-// ---------------------------------------------------------------------------
 
 interface PanelActionFailure {
   ok: false;
@@ -9287,11 +8727,6 @@ interface PanelLayoutTarget {
   layout: WorktreePanelLayout;
 }
 
-/**
- * `panel.add_tab` for the selected worktree's Chat visuals panel: show the
- * visuals of the chat whose tab is `chatTabId`, through the same opener a
- * visual's Expand uses.
- */
 async function addChatVisualsPanelTab(
   chatTabId: string,
   worktreeKey: string,
@@ -9330,11 +8765,6 @@ async function addChatVisualsPanelTab(
   }
 }
 
-/**
- * `panel.add_tab` for a tracked plan of the selected worktree: open (or
- * reveal where it already is) the plan's document or diagram panel in
- * `groupId` through the plan opener, never as a raw tab add.
- */
 async function addPlanPanelTab(
   action: { kind: 'plan' | 'plan-diagram'; planId: string },
   worktreeKey: string,
@@ -9377,7 +8807,6 @@ async function addPlanPanelTab(
   }
 }
 
-/** Open or reveal the selected worktree's Subagents singleton. */
 async function addSubagentsPanelTab(
   worktreeKey: string,
   groupId: string | undefined,
@@ -9418,11 +8847,35 @@ async function addSubagentsPanelTab(
   }
 }
 
-/**
- * Opens the selected scope's Cost panel, or one chat's Session breakdown, in
- * `groupId`; an open one is revealed where it is instead of being added
- * again (both kinds are unique per layout family).
- */
+async function requestBotWorkPanel(
+  originProjectId: string | undefined,
+): Promise<{
+  ok: boolean;
+  result?: AppAdvisorJson;
+  error?: AppAdvisorActionError;
+}> {
+  const botId =
+    originProjectId === undefined ? null : botIdForProjectId(originProjectId);
+  if (botId === null || !isDesktopBotWorkEnabled())
+    return {
+      ok: false,
+      error: {
+        code: 'surface_unavailable',
+        message:
+          botId === null
+            ? 'Work opens only from a Bot’s own chat.'
+            : 'Bot work is not turned on.',
+      },
+    };
+  await window.api.botWork.openPanel({
+    botId,
+    itemId: null,
+    entryPoint: 'agent_action',
+    inPlace: false,
+  });
+  return { ok: true, result: { botId, requested: true } };
+}
+
 async function addCostPanelTab(
   action:
     | { readonly kind: 'cost' }
@@ -9483,11 +8936,6 @@ async function addCostPanelTab(
   }
 }
 
-/**
- * Opens, or reveals, one pane a Claude Mod has open in a chat of the
- * selected worktree. A pane the chat's session does not list fails, so an
- * agent never opens a tab that only says the pane is closed.
- */
 async function addModPanePanelTab(
   action: { readonly chatId: string; readonly paneId: string },
   worktreeKey: string,
@@ -9542,12 +8990,6 @@ async function addModPanePanelTab(
   }
 }
 
-/**
- * Panel actions operate on the currently selected worktree's panel grid.
- * Resolution mirrors the terminal/file actions: the chatStore selection is
- * the source of truth, and the layout must already be built (the grid host
- * builds it when the main page shows the worktree).
- */
 function resolvePanelLayoutTarget(): PanelLayoutTarget | PanelActionFailure {
   const selected = useChatStore.getState().selectedWorktree;
   if (!selected) {
@@ -9585,11 +9027,6 @@ function isPanelActionFailure(
   return 'ok' in value;
 }
 
-/**
- * Resolves the group a panel action targets: an explicit `groupId` when
- * provided, otherwise the layout's active group. Returns `null` when the
- * resolved group does not exist in the layout.
- */
 function resolvePanelGroupId(
   layout: WorktreePanelLayout,
   explicitGroupId: string | undefined,
@@ -9612,11 +9049,6 @@ function panelGroupNotFound(groupId: string | undefined): PanelActionFailure {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Action routing
-// ---------------------------------------------------------------------------
-
-/** Why a catalog project Add cannot start, in the member's words. */
 function orgProjectUnaddableReason(state: OrgProjectPlaceholderState): string {
   switch (state) {
     case 'offline':
@@ -9628,10 +9060,6 @@ function orgProjectUnaddableReason(state: OrgProjectPlaceholderState): string {
   }
 }
 
-/**
- * Resolves true once `ready` holds for the store's state, false at the
- * deadline or when the request is cancelled.
- */
 function waitForStoreState<T>(
   store: {
     getState(): T;
@@ -9659,7 +9087,6 @@ function waitForStoreState<T>(
   });
 }
 
-/** The turn stopped while setup ran: it may still finish on its own. */
 function stoppedWaitingForSetup(project: OrgProjectSummary): {
   ok: false;
   error: AppAdvisorActionError;
@@ -9673,11 +9100,6 @@ function stoppedWaitingForSetup(project: OrgProjectSummary): {
   };
 }
 
-/**
- * What a finished setup means for the Advisor: added only once a workspace
- * is bound to the project here. A setup that ends without one added nothing,
- * and the result says so rather than reporting success (CAN-3592).
- */
 async function orgProjectSetupOutcomeReply(
   finished: OrgProjectSetupProgress,
   project: OrgProjectSummary,
@@ -9707,9 +9129,6 @@ async function orgProjectSetupOutcomeReply(
         item.owner?.type === 'organization' &&
         item.owner.projectId === project.id,
     );
-  // The workspace reaches the projects store a moment after setup reports.
-  // A failure can also be main's "already a workspace" for a project that
-  // is bound here, so the binding decides, not the setup's own state.
   const boundSoon = await waitForStoreState(
     useProjectsStore,
     bound,
@@ -9751,24 +9170,13 @@ async function orgProjectSetupOutcomeReply(
   };
 }
 
-/**
- * How long the Advisor's add waits for setup to finish before reporting it
- * under way, within the action's overall deadline.
- */
 const ORG_PROJECT_SETUP_OUTCOME_WAIT_MS = 8_000;
 const orgProjectSetupOutcomeWaitMs = ORG_PROJECT_SETUP_OUTCOME_WAIT_MS;
 
-/**
- * The catalog's Add for App Advisor (CAN-3592): the sidebar lists only
- * projects on this computer, so listing alone adds nothing the member can
- * see. Sets the project up through the same routine as the dialog's Add and
- * reports where it stands, so the Advisor never calls a listing an add.
- */
 async function addOrgProjectFromAdvisor(
   context: Extract<WorkspaceContext, { kind: 'organization' }>,
   project: OrgProjectSummary,
   signal?: AbortSignal,
-  /** CAN-10546: false for a background turn, which opens no setup dialog. */
   mayMovePerson = true,
 ): Promise<{
   ok: boolean;
@@ -9816,12 +9224,7 @@ async function addOrgProjectFromAdvisor(
       message: `Adding ${project.name} was cancelled; nothing was added.`,
     },
   };
-  // Every wait in the add fits one 20 second deadline, well inside main's 30
-  // second tool budget; the calls between them are not bounded by it.
   const actionDeadline = Date.now() + 20_000;
-  // A context switch answers the organization's links a moment later. Until
-  // then a linked project looks unadded, and Add could clone it twice. The
-  // links and project-load waits share the first 10 seconds.
   const deadline = Date.now() + 10_000;
   const linksAnswered = await waitForStoreState(
     useLinkedPersonalWorkspacesStore,
@@ -9832,8 +9235,6 @@ async function addOrgProjectFromAdvisor(
   if (signal?.aborted) return cancelled;
   if (!linksAnswered) return { ok: false, error: stillLoading };
   await ensureProjectsHydrated();
-  // An in-flight load finishes before the bound projects are read; main's
-  // own "already a workspace" check backs this up if it runs out of time.
   await waitForStoreState(
     useProjectsStore,
     (projects): boolean => !projects.isLoading,
@@ -9849,8 +9250,6 @@ async function addOrgProjectFromAdvisor(
       ),
     ...useLinkedPersonalWorkspacesStore.getState().projectIds,
   ]);
-  // Only a workspace bound or linked here counts. A READY instance alone can
-  // be left over from a removed workspace, which setup releases and redoes.
   if (local.has(project.id)) return reply('on_this_computer', alreadyHere);
   const state = deriveOrgProjectPlaceholderState({
     project,
@@ -9872,9 +9271,6 @@ async function addOrgProjectFromAdvisor(
       ? ''
       : (preferences.orgProjectDefaultDestinationRoot ?? '');
   if (signal?.aborted) return cancelled;
-  // Setup reports its end through progress events; listen before it starts
-  // so a quick finish is not missed. Main runs one setup per project and a
-  // second start joins the running one, so the project's end is this setup's.
   const setupEnd: {
     finished: OrgProjectSetupProgress | null;
     onFinished: () => void;
@@ -9998,7 +9394,6 @@ function orgProjectSetupStartResult(progress: OrgProjectSetupProgress): {
   };
 }
 
-/** Creates a chat tab in a worktree and returns its id. */
 function createWorktreeChatTab(scope: {
   projectId: string;
   worktreeId: string;
@@ -10015,30 +9410,65 @@ function createWorktreeChatTab(scope: {
   return createdTab && createdTab.kind !== 'file' ? chatId : undefined;
 }
 
-/** Sends a new chat tab's first message; rejects when it was not delivered. */
 async function sendFirstChatMessage(
   target: { projectId: string; worktreeId: string; chatId: string },
   message: string,
+  options: { awaitTerminalLaunch?: true } = {},
 ): Promise<void> {
   const tab = useChatStore
     .getState()
-    .worktreeChats[
-      worktreeKey(target.projectId, target.worktreeId)
-    ]?.tabs.find((candidate) => candidate.id === target.chatId);
+    .worktreeChats[worktreeKey(target.projectId, target.worktreeId)]?.tabs.find(
+      (candidate) => candidate.id === target.chatId,
+    );
   if ((tab?.interfaceMode ?? 'canopy') === 'claude-code') {
-    await useChatStore
+    const launched = await useChatStore
       .getState()
       .ensureClaudeTerminal(target.chatId, target, undefined, message);
+    if (launched?.lastLaunchConsumedInitialPrompt !== true)
+      throw new Error(
+        "This chat's terminal opened without the prompt. Send it again.",
+      );
     return;
   }
   await useChatStore
     .getState()
     .sendMessage(message, undefined, target, undefined, {
       throwOnDispatchFailure: true,
+      ...options,
     });
 }
 
-const linkWorktreeChatPorts: LinkWorktreeChatPorts = {
+async function firstPromptWait(
+  target: { projectId: string; worktreeId: string; chatId: string },
+  prompt: string,
+  deadline: number,
+  signal?: AbortSignal,
+): Promise<{ reason?: string } | undefined> {
+  const inWindowQueue = (): { reason?: string } | undefined =>
+    useChatStore
+      .getState()
+      .worktreeChats[
+        worktreeKey(target.projectId, target.worktreeId)
+      ]?.tabs.find((tab) => tab.id === target.chatId)
+      ?.queuedMessages.find(
+        (message) =>
+          message.text === prompt && message.hostQueueEntryId === undefined,
+      );
+  await waitForStoreState(
+    useChatStore,
+    (): boolean => {
+      const waiting = inWindowQueue();
+      return waiting === undefined || waiting.reason !== undefined;
+    },
+    deadline,
+    signal,
+  );
+  const waiting = inWindowQueue();
+  if (waiting === undefined) return undefined;
+  return waiting.reason === undefined ? {} : { reason: waiting.reason };
+}
+
+const linkWorktreeChatPorts: Omit<LinkWorktreeChatPorts, 'waiting'> = {
   lockError: (scope) => refuseIfSplitLocked(scope.projectId, scope.worktreeId),
   select: (scope) =>
     useChatStore.getState().selectWorktree(scope.projectId, scope.worktreeId),
@@ -10064,26 +9494,10 @@ const linkWorktreeChatPorts: LinkWorktreeChatPorts = {
   },
 };
 
-/**
- * Whether a project this request creates opens (CAN-8701), and whether a
- * worktree it creates is selected when the action does not say (CAN-9531).
- * A project or worktree an agent creates (the Orchestrator or any Bot) only
- * joins its list: the person stays on the page, worktree and chat they were
- * on, the composer keeps its project and the reply reports the new item. A
- * request the window makes itself still opens it, as the Add project dialog
- * does. `source` is set by the trusted caller (the runtime bridge sets
- * 'assistant'), never by the action payload.
- */
 function createdProjectOpens(request: AppAdvisorActionRequest): boolean {
   return request.source === 'ui';
 }
 
-/**
- * CAN-10546: a write that can only run on the person's screen (a native
- * folder picker, a hand-off of the chat they are looking at), asked for by a
- * turn they didn't start. Nothing ran; the text never echoes the input.
- */
-/** CAN-10546: a background turn's chat action never targets the chat on screen. */
 const BACKGROUND_TURN_NAMES_CHAT: AppAdvisorActionError = {
   code: 'invalid_target',
   message:
@@ -10091,12 +9505,6 @@ const BACKGROUND_TURN_NAMES_CHAT: AppAdvisorActionError = {
   retryable: false,
 };
 
-/**
- * CAN-10391: where a worktree create's refusal goes. An agent's create
- * (`source` is set by the trusted caller, never the payload) returns its
- * refusal to that agent only, so the person sees no error card for a failure
- * the agent reads and acts on. The window's own create keeps the card.
- */
 function worktreeCreateFailure(request: AppAdvisorActionRequest): {
   options: Pick<CreateWorktreeOptions, 'failureToCaller'>;
   read: () => InlineFailure | null;
@@ -10117,10 +9525,6 @@ function worktreeCreateFailure(request: AppAdvisorActionRequest): {
   };
 }
 
-/**
- * CAN-10087: names the relay a create runs for, so main records a calling
- * Bot from its own relay record. Main ignores a reference it did not relay.
- */
 function relayedActionOf(request: AppAdvisorActionRequest): {
   relayedAction?: { requestId: string; originChatId: string };
 } {
@@ -10134,12 +9538,6 @@ function relayedActionOf(request: AppAdvisorActionRequest): {
     : {};
 }
 
-/**
- * Creates the member's own private Cowork project in the selected
- * organization (CAN-3453) through the same store method the Add project
- * dialog uses, then opens it when `open` (see `createdProjectOpens`). Never
- * switches the workspace context.
- */
 async function createOrgCoworkProjectFromAdvisor(
   name: string,
   open: boolean,
@@ -10148,8 +9546,6 @@ async function createOrgCoworkProjectFromAdvisor(
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
 }> {
-  // Dispatch re-checks the capability: a local-only build has no
-  // organization projects.
   if (!organizationProjectsAvailable()) {
     return {
       ok: false,
@@ -10254,15 +9650,6 @@ async function createOrgCoworkProjectFromAdvisor(
   return receipt;
 }
 
-/**
- * Creates the member's own private Code project in the selected organization
- * (CAN-3534) through the same store method and folder check the Add project
- * dialog uses, then opens it. With a folder, that git repository is used in
- * place: linked when the organization already has its project, created
- * otherwise. Without one, a new empty repository is started. Opens it only
- * when `open` (see `createdProjectOpens`). Never switches the workspace
- * context.
- */
 async function createOrgCodeProjectFromAdvisor(
   name: string,
   folderPath: string | undefined,
@@ -10272,8 +9659,6 @@ async function createOrgCodeProjectFromAdvisor(
   result?: AppAdvisorJson;
   error?: AppAdvisorActionError;
 }> {
-  // Discovery is gated by the catalog entry; dispatch re-checks, as the
-  // Cowork create does.
   if (!organizationProjectsAvailable()) {
     return {
       ok: false,
@@ -10299,8 +9684,6 @@ async function createOrgCodeProjectFromAdvisor(
     state.organizations.find(
       (organization): boolean => organization.id === organizationId,
     )?.name || 'your organization';
-  // Fails closed, like the dialog: an older server, or a main process that
-  // cannot answer, offers no Code create.
   const eligibility = await window.api.orgProjects
     .getMemberCodeEligibility(organizationId)
     .catch((): 'ineligible' => 'ineligible');
@@ -10325,12 +9708,10 @@ async function createOrgCodeProjectFromAdvisor(
   if (path !== undefined) {
     const inspection = await window.api.orgProjects
       .inspectFolder({ organizationId, path })
-      .catch(
-        (): OrgMemberFolderInspection => ({
-          kind: 'refused',
-          reason: 'unreadable',
-        }),
-      );
+      .catch((): OrgMemberFolderInspection => ({
+        kind: 'refused',
+        reason: 'unreadable',
+      }));
     if (inspection.kind === 'refused')
       return failed(
         orgCreateFolderRefusalText(inspection.reason, organizationName),
@@ -10344,7 +9725,6 @@ async function createOrgCodeProjectFromAdvisor(
         'That folder is a multi-repo project. Add it from the Add project dialog.',
       );
     if (inspection.target !== 'new') {
-      // The organization's project keeps its own name.
       projectName = inspection.target.projectName;
       linked = true;
     }
@@ -10376,9 +9756,6 @@ async function createOrgCodeProjectFromAdvisor(
           return failed(
             `Couldn't set up ${projectName} on this computer. Try again.`,
           );
-        // No retry action: `org_project.setup_start` clones, and this
-        // project's files are already on this computer. The dialog's catalog
-        // offers the right setup for it.
         return {
           ok: true,
           result: {
@@ -10435,14 +9812,6 @@ async function ensureMultiRepoProjectsHydrated(): Promise<void> {
     await projects.loadProjects({ silent: true, requireSuccess: true });
 }
 
-/**
- * Creates an empty multi-repo project in the selected Personal or
- * organization context (CAN-3573) through the Add project dialog's store
- * methods, then opens its settings on Repositories when `open` (see
- * `createdProjectOpens`). The context is captured before project hydration
- * and eligibility, then rechecked before mutation; it never switches context,
- * falls back to Personal, or retries.
- */
 async function createMultiRepoProjectFromAdvisor(
   name: string,
   open: boolean,
@@ -10459,8 +9828,6 @@ async function createMultiRepoProjectFromAdvisor(
   if (!useWorkspaceContextStore.getState().hydrated)
     await useWorkspaceContextStore.getState().hydrate();
   const captured = useWorkspaceContextStore.getState();
-  // Personal is only the render default until main answers; never create
-  // there on an unloaded context.
   if (!captured.hydrated)
     return unavailable("The selected context isn't loaded yet. Try again.");
   const context = captured.state.context;
@@ -10540,7 +9907,6 @@ async function createMultiRepoProjectFromAdvisor(
     return created({ workspaceId }, workspaceId, '');
   }
 
-  // Dispatch re-checks the capability, as the other organization creates do.
   if (!organizationProjectsAvailable())
     return unavailable('Organization projects are not available.');
   const organizationId = context.organizationId;
@@ -10548,7 +9914,6 @@ async function createMultiRepoProjectFromAdvisor(
     captured.state.organizations.find(
       (organization): boolean => organization.id === organizationId,
     )?.name || 'your organization';
-  // Fails closed, like the dialog.
   const eligibility = await window.api.orgProjects
     .getMemberCodeEligibility(organizationId)
     .catch((): 'ineligible' => 'ineligible');
@@ -10595,8 +9960,6 @@ async function createMultiRepoProjectFromAdvisor(
         `Projects in ${organizationName} aren't available right now.`,
       );
     case 'setup-failed':
-      // Partial success: the local project exists. Recovery is the dialog's
-      // Try again, not another create or `org_project.setup_start`.
       return {
         ok: true,
         result: {
@@ -10613,10 +9976,6 @@ async function createMultiRepoProjectFromAdvisor(
   }
 }
 
-/**
- * The multi-repo project a repository action targets. Its own ownership
- * decides organization checks, not the selected context.
- */
 async function getMultiRepoWorkspaceOrError(
   workspaceId: string,
 ): Promise<MultiRepoSidebarItem | { error: AppAdvisorActionError }> {
@@ -10642,12 +10001,6 @@ function findMultiRepoWorkspace(
   return workspace?.type === 'multi-repo' ? workspace : undefined;
 }
 
-/**
- * Adds a local checkout through the project settings path (CAN-3573), which
- * keeps main's Git validation, organization repository checks, server
- * synchronization, and rollback. The exact-path duplicate check matches
- * settings; it is not an atomic guard against aliases or concurrent adds.
- */
 async function addRepoToMultiRepoProjectFromAdvisor(
   workspaceId: string,
   repoPath: string,
@@ -10701,11 +10054,6 @@ async function addRepoToMultiRepoProjectFromAdvisor(
   };
 }
 
-/**
- * Removes a repository from the project configuration through the project
- * settings path (CAN-3573); worktree checkouts stay on disk. The project root
- * is not a configured repository and is never removed here.
- */
 async function removeRepoFromMultiRepoProjectFromAdvisor(
   workspaceId: string,
   repoId: string,
@@ -10796,7 +10144,6 @@ type RemoteControlAction = Extract<
   { type: 'remote_control.open_computer' }
 >;
 
-/** What App Advisor may see: no pairing codes or connection errors. */
 interface RemoteControlActionResult {
   ok: boolean;
   result?: AppAdvisorJson;
@@ -10873,15 +10220,12 @@ async function routeAction(
         });
         return { ok: true };
       }
-      // The retired Overview and Kanban pages open Home and the Code page.
       const page =
         requestedPage === 'overview'
           ? 'home'
           : requestedPage === 'kanban'
             ? 'main'
             : action.page;
-      // Refuse before any navigation or tab side effect. Discovery results
-      // can be stale, so this check is the authoritative one.
       const availability = getPageAvailability(page);
       if (!availability.available) {
         return { ok: false, error: pageUnavailableError(availability) };
@@ -10900,8 +10244,9 @@ async function routeAction(
           },
         };
       }
-      // A legacy Automations tab opens the Workflows tab (or, for the retired
-      // Shared tab, the Marketplace filter) it became (CAN-3980).
+      if (page === 'decisions' && action.decisionId !== undefined) {
+        requestDecisionFocus({ decisionId: action.decisionId });
+      }
       if (page === 'automations' && action.tab) {
         openLegacyAutomationsTab(action.tab);
       } else {
@@ -10911,23 +10256,13 @@ async function routeAction(
     }
     case 'navigation.go_back':
     case 'navigation.go_forward': {
-      // CAN-9059: Back on a docked Bot page that history holds no step for
-      // closes it, and reports success only when main says this request
-      // closed it. CAN-9261: it steps history only when main says the page
-      // was already hidden. History steps on and off a recorded one.
       const dockClose =
         action.type === 'navigation.go_back' && backClosesDockedPage()
           ? closeDockedPageForBack()
           : null;
       if (dockClose !== null) {
         const outcome = await dockClose;
-        // No history write marks the envelope stale for a dock close, so
-        // re-read it before the response captures it.
         useCurrentUiStateStore.getState().recomputeEnvelope();
-        // CAN-9261: only main's `already_hidden` lets this Back step history
-        // below; the store applied main's reply (not docked) before
-        // `dockClose` settled. Any other refusal (a floating panel still
-        // painting, a separate window) keeps the cursor.
         if (outcome === 'refused') {
           return {
             ok: false,
@@ -10987,6 +10322,20 @@ async function routeAction(
     case 'navigation.open_settings':
       if (action.section === 'claude' && !isClaudeSettingsAvailable()) {
         return { ok: false, error: claudeSettingsUnavailableError() };
+      }
+      if (
+        action.section === 'jira' &&
+        !useFeatureFlagsStore
+          .getState()
+          .isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopIssueTrackerJira.key)
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: 'surface_unavailable',
+            message: 'Jira settings are not available.',
+          },
+        };
       }
       useNavigationStore.getState().openSettings(action.section);
       return { ok: true };
@@ -11090,8 +10439,6 @@ async function routeAction(
         };
       }
       try {
-        // The same main-owned switch the sidebar picker and Cmd+K use, so a
-        // stale revision or a lost membership is refused the same way.
         const state = await useWorkspaceContextStore
           .getState()
           .setContext(action.context);
@@ -11126,7 +10473,6 @@ async function routeAction(
           },
         };
       }
-      // Opens the confirmation only; the user saves or cancels in the sheet.
       useNavigationStore
         .getState()
         .openPrivacyOptIn({ feature: action.feature, organizationId });
@@ -11143,9 +10489,6 @@ async function routeAction(
     case 'remote_control.set_allow_incoming':
     case 'opencode.connection':
     case 'ollama.install':
-      // CAN-6008: the App Advisor runtime runs credential and remote-access
-      // actions in main, only while this window's lease is bound; these
-      // never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -11201,8 +10544,6 @@ async function routeAction(
     case 'settings.set_managed_delegation_mode':
     case 'settings.set_profile_role':
     case 'settings.set_skill_suggestions_enabled':
-      // CAN-6004: the App Advisor runtime runs settings actions in main
-      // through core.config.*; these never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -11232,9 +10573,6 @@ async function routeAction(
     case 'memory.list_snapshots':
     case 'memory.rebuild':
     case 'memory.restore_snapshot':
-      // CAN-6005: the App Advisor runtime runs these in main through the
-      // core.memory maintenance operations, a rebuild, restore or import only
-      // after a person confirms; they never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -11277,8 +10615,6 @@ async function routeAction(
     case 'cloud_chats.open':
       return openCloudChatForAdvisor(action.chatId);
     case 'navigation.open_editor_setup': {
-      // Without a project the review asks the member to choose one rather
-      // than picking one from collection order.
       if (action.workspaceId === undefined) {
         openRepoRulesModal({ source: 'app-advisor' });
         return { ok: true };
@@ -11342,8 +10678,6 @@ async function routeAction(
     case 'file-tree.copy':
     case 'file-tree.move':
     case 'file-tree.delete':
-      // CAN-6006: the App Advisor runtime creates, copies, moves and deletes
-      // file tree entries in main; these never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -11390,33 +10724,8 @@ async function routeAction(
     case 'skill_suggestions.open':
       useSkillSuggestionStore.getState().setModalOpen(true);
       return { ok: true };
-    case 'skills.list':
-      return listSkillsResult(action);
     case 'skills.open_viewer':
       return openSkillViewerResult(action);
-    case 'skills.read':
-      return readSkillResult(action);
-    case 'skills.read_file':
-      return readSkillFileResult(action);
-    case 'skills.create_custom':
-      return saveCustomSkillResult(
-        {
-          name: action.name,
-          description: action.description,
-          body: action.body,
-          ...(action.extraMetadata
-            ? { extraMetadata: action.extraMetadata }
-            : {}),
-          ...(action.files
-            ? { files: customSkillCreateFiles(action.files) }
-            : {}),
-        },
-        action.type,
-      );
-    case 'skills.update_custom':
-      return updateCustomSkillResult(action);
-    case 'skills.delete_custom':
-      return deleteCustomSkillResult(action);
     case 'skills.list_shared':
       return listSharedSkillsResult(action);
     case 'skills.read_shared':
@@ -11446,8 +10755,6 @@ async function routeAction(
     case 'collections.import_shared':
     case 'collections.update_shared':
     case 'collections.delete_shared':
-      // CAN-6003 part B: the App Advisor runtime runs collection sharing in
-      // main; these never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -11475,8 +10782,6 @@ async function routeAction(
     case 'mcp.account_disconnect':
     case 'mcp.account_promote':
     case 'mcp.account_edit': {
-      // Dispatch re-checks the capability: MCP account connections are
-      // hosted, so a local-only build has none.
       if (!allowsCloudAccount(ipcCanopyClient.capabilities)) {
         return {
           ok: false,
@@ -11549,8 +10854,6 @@ async function routeAction(
       };
     }
     case 'workspace.add_org_project': {
-      // Dispatch re-checks the capability: a local-only build has no
-      // organization projects.
       if (!organizationProjectsAvailable()) {
         return {
           ok: false,
@@ -11579,9 +10882,6 @@ async function routeAction(
           snapshot.context === `org:${context.organizationId}` &&
           candidate.id === action.projectId &&
           candidate.organizationId === context.organizationId &&
-          // An archived project, or one this member cannot use, is excluded
-          // from the catalog: adding it would write a preference that can
-          // never make it listed and report success for nothing.
           candidate.state === 'ACTIVE' &&
           candidate.capabilities.use,
       );
@@ -11603,9 +10903,6 @@ async function routeAction(
     }
     case 'org_project.setup_start':
     case 'org_project.setup_cancel': {
-      // Organization projects only exist inside an organization context, and
-      // the catalog is main-owned, so every case reads the context first and
-      // then goes through the preload API rather than the renderer store.
       const contextState = useWorkspaceContextStore.getState();
       const context = contextState.state.context;
       if (!contextState.hydrated || context.kind !== 'organization') {
@@ -11619,8 +10916,6 @@ async function routeAction(
         };
       }
       if (action.type === 'org_project.setup_start') {
-        // A Cowork project has no repository to clone: main sets it up in an
-        // app-managed folder, so there is no destination to ask for.
         const catalog = await window.api.orgProjects.refresh({
           context,
           force: true,
@@ -11639,8 +10934,6 @@ async function routeAction(
         const preferences = await window.api.loadPreferences();
         let destinationRoot = preferences.orgProjectDefaultDestinationRoot;
         if (!destinationRoot) {
-          // CAN-10546: the folder picker is the person's; a background turn
-          // stops here, before any write.
           if (!requestMayMovePerson(request))
             return { ok: false, error: backgroundTurnNeedsPersonError() };
           const choice = await window.api.browseForCloneDirectory();
@@ -11666,7 +10959,6 @@ async function routeAction(
     }
     case 'org_project.open_move_to_organization': {
       await ensureProjectsHydrated();
-      // Opens the dialog only; the move stays the user's click.
       if (!openMoveToOrganizationModal(action.workspaceId)) {
         return {
           ok: false,
@@ -11711,6 +11003,7 @@ async function routeAction(
         .selectWorktree(action.projectId, action.worktreeId);
       return { ok: true };
     case 'worktree.create_from_link': {
+      const actionDeadline = Date.now() + 20_000;
       await ensureProjectsHydrated();
       const scope = homeLinkScopeKey();
       const activePage = useNavigationStore.getState().activePage;
@@ -11725,25 +11018,30 @@ async function routeAction(
         activePage === 'home'
           ? home.workspaceSelectionExplicit
           : activePage === 'main' && selectedProjectId !== null;
-      const resolution = await resolveHomeLink(
-        selectHomeLink(action.url, [], null),
+      const startFrom = action.startFrom ?? [];
+      const selection = selectHomeLink(action.url, [], null);
+      const { resolution, used, unused } = await resolveAnsweredHomeLink(
+        selection,
         {
           ...currentHomeLinkResolveContext(selectedProjectId, explicitProject),
           selectionYieldsToRepositoryMatch: true,
-          chosenAttachmentKey: null,
         },
-        createHomeLinkResolveDeps(),
+        startFrom,
       );
       if (
         resolution.status === 'blocked' &&
-        homeLinkBlockAsksUser(resolution.actions)
+        homeLinkBlockAsksUser(selection, resolution.actions)
       )
         return {
           ok: false,
           error: {
             code: 'surface_unavailable',
-            message: `${resolution.message} Nothing was created. Ask the user which project to use. Don’t retry through another create action, such as worktree.create_from.`,
-            retryable: false,
+            message: homeLinkQuestion(
+              resolution.message,
+              resolution.actions,
+              used,
+            ),
+            retryable: resolution.actions.some(({ kind }) => kind === 'retry'),
           },
         };
       if (resolution.status !== 'ready')
@@ -11754,8 +11052,20 @@ async function routeAction(
             message:
               resolution.status === 'blocked'
                 ? resolution.message
-                : 'Choose a supported GitHub or Linear link.',
-            retryable: true,
+                : isJiraOffered()
+                  ? 'Choose a supported GitHub, Linear or Jira link.'
+                  : 'Choose a supported GitHub or Linear link.',
+            retryable:
+              resolution.status !== 'blocked' || resolution.actions.length > 0,
+          },
+        };
+      if (unused.length > 0)
+        return {
+          ok: false,
+          error: {
+            code: 'surface_unavailable',
+            message: `This link doesn’t offer ${unused.join(', ')}. Nothing was created. Run worktree.create_from_link again without startFrom, then ask the user to choose from what it offers.`,
+            retryable: false,
           },
         };
       if (signal?.aborted || homeLinkScopeKey() !== scope)
@@ -11777,7 +11087,14 @@ async function routeAction(
           ok: false,
           error: {
             code: 'execution_failed',
-            message: destination.message,
+            message:
+              destination.needsChoice && !destination.retryable
+                ? homeLinkQuestion(
+                    destination.message,
+                    destination.actions ?? [],
+                    used,
+                  )
+                : destination.message,
             retryable: destination.retryable,
           },
         };
@@ -11795,7 +11112,7 @@ async function routeAction(
         .getState()
         .projects.find((project) => project.id === destination.workspaceId);
       const linkCreateOptions =
-        destination.branchTarget.kind === 'linear-issue' &&
+        destination.branchTarget.kind === 'issue' &&
         destinationWorkspace &&
         workspaceRepoPathForCreateFrom(destinationWorkspace)
           ? { suggestedBranch: destination.branchTarget.branchName }
@@ -11811,7 +11128,6 @@ async function routeAction(
           suppressStartPage: true,
           select: false,
           background: !createdProjectOpens(request),
-          // CAN-10712: a background turn's create opens no repair dialog.
           ...(requestMayMovePerson(request)
             ? {}
             : { onNeedsPerson: linkNeedsPerson.onNeedsPerson }),
@@ -11843,7 +11159,7 @@ async function routeAction(
             ? {
                 initialMessage: homeLinkPromptWithIssueContext(
                   action.prompt,
-                  resolution.plan.linearIssue,
+                  destination.issueContext ?? resolution.plan.issueContext,
                 ),
               }
             : {}),
@@ -11852,7 +11168,16 @@ async function routeAction(
             signal?.aborted !== true && homeLinkScopeKey() === scope,
           ...(created.botHold ? { hold: true as const } : {}),
         },
-        linkWorktreeChatPorts,
+        {
+          ...linkWorktreeChatPorts,
+          waiting: (chat, prompt) =>
+            firstPromptWait(
+              chat,
+              prompt,
+              Math.min(actionDeadline, Date.now() + 5_000),
+              signal,
+            ),
+        },
       );
     }
     case 'worktree.create_from': {
@@ -11867,6 +11192,7 @@ async function routeAction(
           action.source,
           action.reference,
           workspace,
+          action.provider,
         );
       } catch (error) {
         return {
@@ -11887,11 +11213,9 @@ async function routeAction(
         .getState()
         .createWorktree(action.workspaceId, {
           suppressStartPage: true,
-          // CAN-10546: a background turn's `select: true` is ignored.
           background:
             !requestMayMovePerson(request) ||
             !(action.select ?? createdProjectOpens(request)),
-          // CAN-10712: and it opens no repair dialog.
           ...(requestMayMovePerson(request)
             ? {}
             : { onNeedsPerson: createNeedsPerson.onNeedsPerson }),
@@ -11934,8 +11258,6 @@ async function routeAction(
       };
     }
     case 'worktree.set_notification_level': {
-      // Only a real local space: refreshing registers the scope on the
-      // server, so an unknown id would otherwise save against an orphan.
       await ensureProjectsHydrated();
       const workspace = getWorkspaceOrError(action.projectId);
       if ('error' in workspace) return { ok: false, error: workspace.error };
@@ -11962,7 +11284,6 @@ async function routeAction(
       };
       const store = useSpaceNotificationStore.getState();
       await store.refresh(scope);
-      // All activity clears the override, as the row menu does.
       const choice = action.level === 'all' ? null : action.level;
       const before = useSpaceNotificationStore.getState();
       const menu = spaceNotificationMenuStateFor(before, scope);
@@ -12136,9 +11457,6 @@ async function routeAction(
           .getState()
           .migrateWorktreeTabsToAdhocWorkspace(response);
       }
-      // CAN-10546: a background turn's move keeps the person's selection; a
-      // selected source the move removed already follows to the destination
-      // through the tab migration above.
       if (action.select !== false && requestMayMovePerson(request)) {
         useChatStore
           .getState()
@@ -12235,28 +11553,22 @@ async function routeAction(
             action.selections ?? {},
             action.rootAction,
           );
-        // Mirror SplitWorkspaceModal's post-split navigation: first split
-        // worktree, else the first archive's workspace, else Home. A
-        // background turn's split navigates nowhere (CAN-10546).
-        const target = response.navigationTarget;
-        if (!requestMayMovePerson(request)) {
-          // The split's own deselect of the removed worktree stands.
-        } else if (target.kind === 'worktree') {
+        const target = requestMayMovePerson(request)
+          ? response.navigationTarget
+          : null;
+        if (target?.kind === 'worktree') {
           useNavigationStore.getState().navigate('main');
           useChatStore
             .getState()
             .selectWorktree(target.workspaceId, target.worktreeId);
-        } else if (target.kind === 'workspace') {
+        } else if (target?.kind === 'workspace') {
           useNavigationStore.getState().navigate('main');
-        } else {
+        } else if (target !== null) {
           useNavigationStore.getState().navigate('home');
         }
         return {
           ok: true,
           result: {
-            // Planned dispositions from the fast phase — checkout moves,
-            // removals, and source teardown continue in the background and
-            // surface through the split-complete toast flow.
             results: response.results.map((entry) => ({
               repoId: entry.repoId,
               repoName: entry.repoName,
@@ -12302,8 +11614,6 @@ async function routeAction(
           },
         };
       }
-      // CAN-6933: this worktree's own hooks, read now. Without them the
-      // pause set would miss the hooks only this worktree declares.
       const hooksRead = await useProjectsStore
         .getState()
         .ensureWorktreeEffective(action.projectId, [action.worktreeId]);
@@ -12474,18 +11784,13 @@ async function routeAction(
         return { ok: false, error: gitActionLockError };
       }
 
-      // CAN-10546: the git action needs no selection; a background turn's
-      // keeps the person's.
       if (requestMayMovePerson(request))
         useChatStore
           .getState()
           .selectWorktree(action.projectId, action.worktreeId);
       const github = useGitHubStore.getState();
-      // Analytics attribution only; UI requests keep main's manual default.
       const source: GitShippingSource | undefined =
         request.source === 'assistant' ? 'chat' : undefined;
-      // CAN-10712: a background turn's git action opens no commit message
-      // review or GitHub sign-in offer, and a chat it starts stays behind.
       const needsPerson = backgroundTurnNeedsPersonSink();
       const background = requestMayMovePerson(request)
         ? {}
@@ -12538,15 +11843,12 @@ async function routeAction(
           const blocked = response.verifiedRepos.filter(
             (repo) => repo.blockedReason !== undefined,
           );
-          // `mergedRepos` holds both outcomes: merged now, or added to the
-          // base branch's merge queue.
           const mergedNow = response.mergedRepos.filter(
             (repo) => repo.status === 'merged',
           );
           const enqueued = response.mergedRepos.filter(
             (repo) => repo.status === 'enqueued',
           );
-          // An opened merge queue chat is a completed handoff, never a merge.
           const queueChats = response.mergeQueueChats ?? [];
           const completedCount =
             response.mergedRepos.length + queueChats.length;
@@ -12651,8 +11953,6 @@ async function routeAction(
                         )
                         .join(', ')}.`
                     : 'No open, mergeable pull request was found for this worktree.',
-                // A PR already in the merge queue lands on its own; retrying
-                // cannot change the outcome.
                 retryable: !(
                   blocked.length > 0 &&
                   blocked.every(
@@ -12676,7 +11976,6 @@ async function routeAction(
                 prUrl: chat.prUrl,
                 chatId: chat.chatId,
               })),
-              // Spell out the handoff so the agent never reports it as merged.
               ...(queueChats.length > 0
                 ? {
                     message: [
@@ -12855,12 +12154,6 @@ async function routeAction(
           },
         };
       }
-      // Pre-gate on an existing lock BEFORE opening the pre-flight modal: a
-      // second dispatch against an already-locked worktree (e.g. the split is
-      // already mid-execute) must not pop the pre-flight dialog onto a
-      // worktree it cannot actually start against — that modal's own Start
-      // button would immediately double-acquire and toast. Refuse here with
-      // the same friendly reason every other guarded action uses instead.
       const splitPrLockError = refuseIfSplitLocked(
         action.projectId,
         action.worktreeId,
@@ -12868,9 +12161,6 @@ async function routeAction(
       if (splitPrLockError) {
         return { ok: false, error: splitPrLockError };
       }
-      // Same lazily-loaded gating preferences the PR activity panel and the
-      // worktree-row menu use. Outside a component there is no useEffect to
-      // trigger the shared one-time load, so ensure it here before gating.
       if (!useSplitPrPreferencesStore.getState().hasLoaded) {
         await useSplitPrPreferencesStore.getState().load();
       }
@@ -12930,15 +12220,6 @@ async function routeAction(
           },
         };
       }
-      // Select the worktree so the PR activity panel is visible, then route
-      // through the SAME pre-flight gate the four UI launch surfaces use rather
-      // than starting the workflow directly. The advisor cannot invoke the
-      // lockdown-aware `startSplitWorkflow` itself: the panel's Approve now
-      // calls `approveSplitWorkflow`, whose handler rejects unless the worktree
-      // is locked — and only the pre-flight modal's Start acquires that lock.
-      // Opening the pre-flight modal keeps the human in the loop (they still
-      // review resource-termination warnings and click Start) and matches the
-      // planned A8 behavior, pulled forward here.
       useChatStore
         .getState()
         .selectWorktree(action.projectId, action.worktreeId);
@@ -12983,7 +12264,6 @@ async function routeAction(
           },
         };
       }
-      // Reveal the owning workspace before routing the compatibility action to its panel.
       useChatStore
         .getState()
         .selectWorktree(action.projectId, action.worktreeId);
@@ -13003,9 +12283,6 @@ async function routeAction(
       };
     }
     case 'runs.open_comments': {
-      // Comments only exist for a chat that has actually been shared as a run
-      // (CAN-397). The panel itself is server-authoritative — it fetches over
-      // `runs:comments:*` — so all this action does is route the UI to it.
       const target = await resolveWorktreeTabsTarget(action);
       if ('error' in target) return { ok: false, error: target.error };
       const tab = target.worktreeChat.tabs.find(
@@ -13162,9 +12439,6 @@ async function routeAction(
         compatibilitySymlinks: joined.compatibilitySymlinks,
         removedTemporaryWorkspaceId: joined.removedTemporaryWorkspaceId,
       });
-      // CAN-10546: a background turn's move keeps the person's selection; a
-      // selected source the move removed already follows to the destination
-      // through the tab migration above.
       if (action.select !== false && requestMayMovePerson(request)) {
         useChatStore
           .getState()
@@ -13249,18 +12523,18 @@ async function routeAction(
         };
       }
       const issue = matchingIssues[0];
-      // Launch from the target just audited: an empty id audited the
-      // reference checkout, and launch records are keyed by audit target.
       const fixNeedsPerson = backgroundTurnNeedsPersonSink();
       const launched = await launchWorkspaceReadinessFix(
         action.workspaceId,
         issue,
         action.worktreeId ? action.worktreeId : undefined,
-        // CAN-10546: a background turn's fix chat starts where it is.
-        // CAN-10712: and its create opens no repair dialog.
         requestMayMovePerson(request)
-          ? undefined
-          : { background: true, onNeedsPerson: fixNeedsPerson.onNeedsPerson },
+          ? relayedActionOf(request)
+          : {
+              background: true,
+              onNeedsPerson: fixNeedsPerson.onNeedsPerson,
+              ...relayedActionOf(request),
+            },
       );
       const fixNeedsPersonReason = fixNeedsPerson.reason();
       if (!launched.ok && fixNeedsPersonReason)
@@ -13645,8 +12919,6 @@ async function routeAction(
         };
         let target = await resolveChatHistoryTarget(chatTarget);
         if ('error' in target && target.error.code === 'not_found') {
-          // A new worktree may still be loading; loadTabsForTarget returns early
-          // for that concurrent load, so await canonical hydration and retry once.
           await useChatStore
             .getState()
             .hydrateChatScopeRevisioned(action.projectId, action.worktreeId);
@@ -13675,7 +12947,9 @@ async function routeAction(
       }
       const initialMessage = action.initialMessage;
       if (initialMessage?.trim())
-        await sendFirstChatMessage({ ...scope, chatId }, initialMessage);
+        await sendFirstChatMessage({ ...scope, chatId }, initialMessage, {
+          awaitTerminalLaunch: true,
+        });
       return { ok: true, result: { chatId } };
     }
     case 'worktree-chat.list_background_processes': {
@@ -13696,8 +12970,6 @@ async function routeAction(
               status: process.status,
               canStop: process.canStop && !isPairedComputerId(action.projectId),
             })),
-            // Provider descriptions can carry prompt text, so these rows
-            // have none.
             ...uncardedLiveTasks(
               action.projectId,
               action.worktreeId,
@@ -13780,8 +13052,6 @@ async function routeAction(
     case 'worktree-chat.dismiss_state_notice': {
       const key = worktreeKey(action.projectId, action.worktreeId);
       const chatStore = useChatStore.getState();
-      // The same chat filter as the notice: a failure scoped to a chat other
-      // than the one on screen was never shown here, so it isn't dismissed.
       const activeChatId =
         chatStore.worktreeChats[key]?.activeTabId ?? undefined;
       const stateNotice = chatStore.chatStateNotices?.[key];
@@ -13879,9 +13149,6 @@ async function routeAction(
       };
     }
     case 'worktree-chat.send_message': {
-      // Agent sends run in main with sender context. Only StartBranchedAgent's
-      // own "Continue" sends from here, into its new worktree, where main
-      // holds the send until the worktree's setup finishes.
       if (request.hostSend !== 'start_branched_agent')
         return {
           ok: false,
@@ -13897,8 +13164,6 @@ async function routeAction(
       if (sendMessageLockError) {
         return { ok: false, error: sendMessageLockError };
       }
-      // loadTabsForTarget returns early for a concurrent new-worktree load;
-      // await canonical hydration before looking up the new chat.
       await useChatStore
         .getState()
         .hydrateChatScopeRevisioned(action.projectId, action.worktreeId);
@@ -13920,7 +13185,7 @@ async function routeAction(
           chatId: action.chatId,
         },
         undefined,
-        { throwOnDispatchFailure: true },
+        { throwOnDispatchFailure: true, awaitTerminalLaunch: true },
       );
       return { ok: true };
     }
@@ -13938,6 +13203,7 @@ async function routeAction(
         action,
         request.botModeOrigins,
         requestMayMovePerson(request),
+        relayedActionOf(request),
       );
     case 'worktree-chat.set_plan_mode': {
       const target = await resolveChatHistoryTarget(action);
@@ -13967,9 +13233,6 @@ async function routeAction(
       if ('error' in target) {
         return { ok: false, error: target.error };
       }
-      // App Advisor must respect the same idle-gating the UI enforces. If
-      // either runtime is busy, refuse the switch with a structured error so
-      // the assistant can prompt the user to wait.
       const tab = target.tab;
       if (!isClaudeBackedChatTab(tab)) {
         return {
@@ -14116,9 +13379,9 @@ async function routeAction(
       }
       const updatedTab = useChatStore
         .getState()
-        .worktreeChats[
-          `${target.projectId}/${target.worktreeId}`
-        ]?.tabs.find((tab) => tab.id === target.chatId);
+        .worktreeChats[`${target.projectId}/${target.worktreeId}`]?.tabs.find(
+          (tab) => tab.id === target.chatId,
+        );
       return {
         ok: true,
         result: {
@@ -14231,9 +13494,6 @@ async function routeAction(
       if ('error' in project) {
         return { ok: false, error: project.error };
       }
-      // Work Entries Phase 3: switching a project auto-selects the most
-      // recent Work Entry (created when none exist); report that entry's
-      // active chat tab. Dedicated entry-level actions land in Phase 3.
       await useStandaloneChatStore
         .getState()
         .switchChatProject(action.projectId);
@@ -14267,8 +13527,6 @@ async function routeAction(
       if (typeof resolved !== 'string') {
         return { ok: false, error: resolved.error };
       }
-      // Work Entries Phase 3: live chats are resolved to their owning Work
-      // Entry; the legacy flat chat list no longer exists.
       const resolution = await window.api.workEntries.resolveChat({
         projectId: resolved,
         chatId: action.chatId,
@@ -14305,11 +13563,8 @@ async function routeAction(
           },
         };
       }
-      // Main may have just committed an entry absent from the renderer's list.
-      // Refresh before selecting it; never synthesize an entry or fallback tab.
       const destination = currentCoworkDestinationRequestId();
       await useStandaloneChatStore.getState().refreshWorkEntries(resolved);
-      // A selection the user made during the refresh wins over this reveal.
       const selected =
         currentCoworkDestinationRequestId() === destination &&
         (await useStandaloneChatStore.getState().selectChat(action.chatId));
@@ -14331,7 +13586,6 @@ async function routeAction(
       return {
         ok: true,
         result: {
-          // Main reuses this projection for the legacy send response without sending here.
           settings: chatSettingsResult(target),
           projectId: resolved,
           workEntryId: resolution.entryId,
@@ -14352,9 +13606,6 @@ async function routeAction(
       if ('error' in project) {
         return { ok: false, error: project.error };
       }
-      // Work Entries Phase 3: creating a workspace-level chat creates a new
-      // multi-chat Work Entry; the entry's initial empty tab IS the new
-      // chat. Dedicated entry-level actions land in Phase 3.
       await useStandaloneChatStore
         .getState()
         .switchChatProject(action.projectId);
@@ -14370,15 +13621,12 @@ async function routeAction(
         chatStore.createTabWithId(chatId);
       }
       useNavigationStore.getState().navigate('chat');
-      // The fresh tab lives only in renderer memory until the debounced
-      // persistence flush, so `resolveStandaloneChatTarget`'s disk-backed
-      // entry resolution cannot find it yet — build the target directly.
       const createdTab = entryId
         ? useChatStore
             .getState()
-            .worktreeChats[
-              `${action.projectId}/${entryId}`
-            ]?.tabs.find((tab) => tab.id === chatId)
+            .worktreeChats[`${action.projectId}/${entryId}`]?.tabs.find(
+              (tab) => tab.id === chatId,
+            )
         : undefined;
       if (entryId === null || createdTab === undefined) {
         return {
@@ -14461,10 +13709,6 @@ async function routeAction(
       }
       const archivedError = archivedStandaloneMutationError(target);
       if (archivedError) return { ok: false, error: archivedError };
-      // Await the canonical IPC like `worktree-chat.set_model` does: main can
-      // refuse (a Cursor model while the managed runtime is disconnected, a
-      // policy-blocked model), and App Advisor must hear that refusal rather
-      // than a success for a change that never landed.
       const accepted = await useChatStore
         .getState()
         .setModelAndWait(action.model, {
@@ -14704,8 +13948,6 @@ async function routeAction(
             pipelineId: action.pipelineId,
             cwd,
             filePath: pipeline.filePath,
-            // Its checkout, so its assistant has the project workflow's own
-            // chats, as the Library's link does (phase 01g2).
             worktree: {
               projectId: action.projectId,
               worktreeId: action.worktreeId,
@@ -14731,8 +13973,7 @@ async function routeAction(
     case 'pipeline.create':
       return createLocalPipelineResult(action);
     case 'pipeline.save':
-      // CAN-8148: answers with what the open editor's save did.
-      return requestOpenPipelineSave();
+      return requestOpenPipelineSave(request.requestId);
     case 'pipeline.update':
       return updateLocalPipelineResult(action);
     case 'pipeline.delete': {
@@ -14799,9 +14040,6 @@ async function routeAction(
     case 'pipeline.get':
       return getPipelineDetailsResult(action);
     case 'pipeline.open_run': {
-      // Success only once the run is shown: its panel revealed in its own
-      // worktree or Cowork task, or the compatibility view for a run with no
-      // workspace. Every other outcome is a structured error.
       const result = await openPipelineExecutionPanel({
         executionId: action.executionId,
         ...(action.projectId && action.worktreeId
@@ -14816,8 +14054,6 @@ async function routeAction(
       });
       return pipelineOpenRunResponse(result);
     }
-    // The window's own Debug buttons dispatch this with source 'ui'; App
-    // Advisor's debug runs in main (CAN-6001).
     case 'pipeline.debug_run': {
       const context = await buildPipelineFailureDebugContext(
         action.executionId,
@@ -14988,7 +14224,6 @@ async function routeAction(
         : { ok: true, result: executionDetails(result.data) };
     }
     case 'pipeline.execution_retry': {
-      // A cloud run has no retry yet, as on cloud chats.
       const cloud = await cloudExecutionAnswer(
         action.executionId,
         async (access) => {
@@ -15038,10 +14273,7 @@ async function routeAction(
         absolutePath: action.path,
         filename: action.path.split(/[\\/]/).pop() ?? action.path,
       };
-      if (
-        activeTab?.kind === 'file' &&
-        (activeTab.filePath === undefined || activeTab.filePath === '')
-      ) {
+      if (activeTab && isEmptyFileTab(activeTab)) {
         const assigned = chat.assignFileTab(activeTab.id, file, target);
         if (assigned === activeTab.id) {
           useFileTabUiStore.getState().setFileTreeVisible(activeTab.id, false);
@@ -15180,8 +14412,6 @@ async function routeAction(
       if (terminalOpenLockError) {
         return { ok: false, error: terminalOpenLockError };
       }
-      // A task on another computer opens no terminal until its panel does
-      // (CAN-7779), as the open-terminal command.
       if (pairedTaskBlocksCommand('open-terminal', action.projectId)) {
         return {
           ok: false,
@@ -15373,7 +14603,6 @@ async function routeAction(
       }
       const maximizedGroupId = target.layout.maximizedGroupId;
       if (maximizedGroupId === null) {
-        // Nothing is maximized — restoring is an idempotent no-op.
         return { ok: true };
       }
       if (action.groupId !== undefined && action.groupId !== maximizedGroupId) {
@@ -15394,8 +14623,6 @@ async function routeAction(
       return runLedgerOpenAction(action);
     case 'ledger.search':
     case 'ledger.add_entry':
-      // CAN-6007: the App Advisor runtime searches and adds Feed entries in
-      // main, as the advisor chat; these never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -15418,12 +14645,14 @@ async function routeAction(
           },
         };
       }
+      if (action.kind === 'bot-work') {
+        return requestBotWorkPanel(request.originChat?.projectId);
+      }
       const target = resolvePanelLayoutTarget();
       if (isPanelActionFailure(target)) {
         return target;
       }
       if (action.kind === 'chat-visuals') {
-        // It opens beside its chat, as from a visual, wherever that is.
         return addChatVisualsPanelTab(action.chatTabId, target.worktreeKey);
       }
       const requestedGroupId = resolvePanelGroupId(
@@ -15479,9 +14708,6 @@ async function routeAction(
           : { ok: true, result: { panelId } };
       }
       if (action.kind === 'browser') {
-        // Repeatable Browser panels use the same path as the add menu: the
-        // bound panel is placed at once and its session is created in the
-        // background (the pane shows an inline Retry if that fails).
         const separator = target.worktreeKey.indexOf('/');
         const projectId = target.worktreeKey.slice(0, separator);
         const worktreeId = target.worktreeKey.slice(separator + 1);
@@ -15642,10 +14868,6 @@ async function routeAction(
       return { ok: true, result: { saved: true } };
     }
     case 'app_advisor.open': {
-      // User-visible open: creates the BrowserWindow if missing, then
-      // shows/focuses/raises it. Idempotent in main — calling on an
-      // already-visible window focuses + raises rather than toggling off.
-      // It opens the Orchestrator, whichever Bot the window shows (BOTS-09).
       const state = await window.api.appAdvisor.openWindow({
         botId: APP_ADVISOR_BOT_ID,
         focus: true,
@@ -15655,9 +14877,6 @@ async function routeAction(
       return { ok: true };
     }
     case 'app_advisor.close': {
-      // Hide-only: pending questions, sessions, and transcripts survive in
-      // the App Advisor renderer's in-memory state because the
-      // BrowserWindow stays alive.
       const state = await window.api.appAdvisor.closeWindow();
       useAppAdvisorStore.getState().syncWindowState(state);
       return { ok: true };
@@ -15670,8 +14889,6 @@ async function routeAction(
     case 'watcher.list':
     case 'watcher.get':
     case 'watcher.delete':
-      // CAN-6007: the App Advisor runtime reads and deletes watchers in main;
-      // these never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -15679,25 +14896,8 @@ async function routeAction(
           message: 'Watcher actions run in the main process.',
         },
       };
-    // ----------------------------------------------------------------------
-    // Automations actions — bridge each App Advisor action verb onto the
-    // matching `window.api.automations.*` IPC method. The transport plan
-    // owns the validation of the union variants; the dispatcher just maps
-    // request shapes and routes results back through the standard
-    // `execution_failed` error envelope so the App Advisor surfaces the
-    // backend's human-readable message without further translation.
-    //
-    // `automation.list` returns the persisted snapshot directly. The
-    // mutating verbs translate failures into `execution_failed` and forward
-    // success/payload data so the App Advisor can echo the new activity /
-    // run id to the user.
-    // ----------------------------------------------------------------------
     case 'automation.list': {
       try {
-        // Only the selected context's automations (CAN-3448), scoped in main
-        // by the same owner authority that authorizes runs, so this window
-        // and the App Advisor window agree. Unchanged while org projects are
-        // off. `automation.get` stays unscoped.
         const snapshot = filterAutomationTargets(
           await window.api.automations.list({
             scope: 'selected-context',
@@ -15709,9 +14909,6 @@ async function routeAction(
           action.includeRuns === false
             ? { activities: snapshot.activities }
             : snapshot;
-        // Cast through `unknown` so the strongly-typed transport contract
-        // can flow into the generic `AppAdvisorJson` envelope. The shape is
-        // declared in the shared types package and remains JSON-serializable.
         return {
           ok: true,
           result: result as unknown as AppAdvisorJson,
@@ -15757,9 +14954,6 @@ async function routeAction(
     }
     case 'automation.create':
     case 'automation.update':
-      // CAN-4551 7c: agents' automation writes run in main, which marks them
-      // agent-authored and converts them. No caller reaches this dispatcher
-      // with one, and the person's save it would call would drop the marker.
       return {
         ok: false,
         error: {
@@ -15852,8 +15046,6 @@ async function routeAction(
     case 'projects.send_message':
     case 'projects.steer_queued_message':
     case 'projects.schedule_message':
-      // The App Advisor runtime answers project discovery and reads in main;
-      // these never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -15875,8 +15067,11 @@ async function routeAction(
     case 'bots.monitor.list':
     case 'bots.monitor.start':
     case 'bots.monitor.stop':
-      // Bot discovery and history reads are resolved by the main-process bot
-      // service; they never reach the renderer dispatcher.
+    case 'bots.decision.list':
+    case 'bots.decision.open':
+    case 'bots.decision.update':
+    case 'bots.decision.withdraw':
+    case 'bots.decision.replace':
       return {
         ok: false,
         error: {
@@ -15888,8 +15083,6 @@ async function routeAction(
     case 'delegation.transcript':
     case 'delegation.roots':
     case 'delegation.worktree_summary':
-      // The App Advisor runtime answers these delegation reads in main; they
-      // never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -15916,7 +15109,6 @@ async function routeAction(
       };
     case 'tracked-plan.import':
     case 'tracked-plan.open_explore':
-      // A paired task's plans are read-only here, from that computer.
       if (isPairedComputerId(action.projectId))
         return { ok: false, error: PAIRED_TRACKED_PLAN_REFUSAL };
       return action.type === 'tracked-plan.import'
@@ -15930,8 +15122,6 @@ async function routeAction(
     case 'pipeline-assistant-chat.set_plugin_selections':
     case 'worktree-chat.set_fast_mode':
     case 'worktree-chat.set_speed':
-      // CAN-5999: the App Advisor runtime changes speed and plugin
-      // selections in main; these never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -15947,8 +15137,6 @@ async function routeAction(
     case 'plan.unshare':
     case 'runs.share':
     case 'runs.unshare':
-      // CAN-6003: the App Advisor runtime shares in main; these never reach
-      // the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -15968,12 +15156,16 @@ async function routeAction(
     case 'plugins.list_marketplaces':
     case 'plugins.refresh_marketplace':
     case 'plugins.remove_marketplace':
+    case 'skills.list':
+    case 'skills.read':
+    case 'skills.read_file':
+    case 'skills.create_custom':
+    case 'skills.update_custom':
+    case 'skills.delete_custom':
     case 'skills.list_marketplace':
     case 'skill_suggestions.list':
     case 'preferences.get_global_plugin_selections':
     case 'preferences.set_global_plugin_selections':
-      // CAN-6002: the App Advisor runtime runs catalog actions in main;
-      // these never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -15986,9 +15178,6 @@ async function routeAction(
     case 'pipeline.execution_start_over':
     case 'pipeline.execution_send_plan_to_chat':
     case 'pipeline.execution_send_report_to_chat':
-      // CAN-6001: the App Advisor runtime reads, reruns, sends and debugs
-      // pipeline executions in main; these never reach the renderer
-      // dispatcher.
       return {
         ok: false,
         error: {
@@ -15999,8 +15188,6 @@ async function routeAction(
     case 'delegation.stop':
     case 'delegation.stop_all':
     case 'delegation.read_changes':
-      // CAN-6000: the App Advisor runtime stops delegates and reads their
-      // changes in main; these never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -16031,8 +15218,6 @@ async function routeAction(
     case 'standalone-chat.get_note':
     case 'standalone-chat.list_attachments':
     case 'standalone-chat.get_attachment':
-      // CAN-5999: the App Advisor runtime runs these chat reads in main;
-      // they never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -16061,8 +15246,6 @@ async function routeAction(
     case 'tracked-plan.get':
     case 'tracked-plan.list_comment_threads':
     case 'tracked-plan.get_comment_thread':
-      // CAN-5998: the App Advisor runtime runs these in main from main's
-      // own owners; they never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -16078,8 +15261,6 @@ async function routeAction(
     case 'worktree.start_ci_check_fix':
     case 'worktree.start_merge_conflict_resolution':
     case 'worktree.start_pr_comment_triage':
-      // CAN-5997 and CAN-6024: the App Advisor runtime runs these in main
-      // with the requested worktree; they never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -16090,8 +15271,6 @@ async function routeAction(
       };
     case 'worktree.list_scripts':
     case 'worktree.run_script':
-      // The App Advisor runtime dispatches script actions in main against the
-      // requested worktree; they never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -16101,9 +15280,6 @@ async function routeAction(
         },
       };
     case 'workspace.find_repository_owner':
-      // The App Advisor runtime answers this read-only lookup in main through
-      // the Add project dialog's own owner lookup; it never reaches the
-      // renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -16156,6 +15332,14 @@ async function routeAction(
       return runSaveDownload(action, request.originChat);
     case 'browser.save_pdf':
       return runSavePdf(action);
+    case 'browser.read_elements':
+      return {
+        ok: false,
+        error: {
+          code: 'unsupported_action',
+          message: 'Page reads run in the main process.',
+        },
+      };
     case 'archived.open_overview':
     case 'archived.open_empty_trash':
     case 'archived.open':
@@ -16164,9 +15348,6 @@ async function routeAction(
     case 'archived.read_chat':
     case 'archived.restore':
     case 'archived.set_locked':
-      // CAN-6007: the App Advisor runtime lists, reads, restores and locks
-      // archives in main through core.archive.*; these never reach the
-      // renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -16184,8 +15365,6 @@ async function routeAction(
     case 'automation.list_shared':
     case 'automation.read_shared':
     case 'automation.unshare':
-      // CAN-6003 part B: the App Advisor runtime runs automation sharing in
-      // main; these never reach the renderer dispatcher.
       return {
         ok: false,
         error: {
@@ -16222,19 +15401,10 @@ async function routeAction(
         .openAutomationSharedPipelineReview({ activityId: action.id });
       return { ok: true, result: { activityId: action.id } };
     default:
-      // Exhaustiveness — see `assertNever` in `./types`.
       return assertNever(action);
   }
 }
 
-/**
- * Archived-container actions (Archive & Retention). Reads go through the
- * typed `window.api.archivedContainers` transport; open/restore reuse the
- * exact store/navigation flows of direct UI interaction
- * (`openArchivedContainerSurface` / `navigateToRestoredContainerDestination`),
- * and `archived.read_chat` applies the same bounded-transcript rules as the
- * live chat-history reads (default 20 messages, max 100).
- */
 async function runArchivedAction(
   action: Extract<
     AppAdvisorAction,
@@ -16253,7 +15423,6 @@ async function runArchivedAction(
   try {
     switch (action.type) {
       case 'archived.open_overview': {
-        // Default Bot only: the archive overview opens in its singleton window.
         if (action.workspaceId === APP_ADVISOR_PROJECT_ID) {
           await window.api.appAdvisor.openWindow({
             focus: true,
@@ -16271,7 +15440,6 @@ async function runArchivedAction(
         };
       }
       case 'archived.open_empty_trash': {
-        // Default Bot only: its confirmation state is reported by its window.
         if (action.workspaceId === APP_ADVISOR_PROJECT_ID) {
           const containers = await window.api.archivedContainers.list({
             projectId: action.workspaceId,
@@ -16390,9 +15558,9 @@ async function runArchivedAction(
           .loadForWorkspace(action.workspaceId);
         const container = useArchivedContainersStore
           .getState()
-          .byWorkspace[
-            action.workspaceId
-          ]?.find((entry) => entry.id === action.containerId);
+          .byWorkspace[action.workspaceId]?.find(
+            (entry) => entry.id === action.containerId,
+          );
         if (container === undefined) {
           return {
             ok: false,

@@ -6,8 +6,6 @@ import {
 
 import type { PrMergeRoute } from '@canopy/ui-app/pull-requests';
 
-// The Merge button's presentation (route glyph and idle help) is shared with
-// the web header (REG-3025); only the route resolution reads desktop state.
 export {
   describeMergeButton,
   type MergeButtonPresentation,

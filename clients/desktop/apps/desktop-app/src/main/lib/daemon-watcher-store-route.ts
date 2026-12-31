@@ -1,15 +1,28 @@
 import { randomUUID } from 'node:crypto';
-import { CanopyClientError } from '@canopy/core-client';
+import {
+  CANOPY_CONNECTION_DEFAULTS,
+  CanopyClientError,
+} from '@canopy/core-client';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   CanopyOperationError,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
 import {
+  withWatcherRowChanges,
+  type WatcherStoreRows,
+} from '@canopy/core-runtime/node/initiated-work/watcher-row-changes';
+import { deepFreeze } from '@canopy/core-runtime/node/initiated-work/watcher-store-codec';
+import {
   CORE_INITIATED_WORK_WATCHER_GRANTS,
+  WATCHER_STORE_COMMIT_OPERATION,
+  WATCHER_STORE_COMMIT_ROW_CHANGES_REVISION,
   WATCHER_STORE_GRANT,
+  WATCHER_STORE_READ_KNOWN_REVISION,
+  WATCHER_STORE_READ_OPERATION,
   type WatcherAgentOwnerOutcome,
   type WatcherCreateParams,
+  type WatcherBotTurn,
   type WatcherCreateRequest,
   type WatcherDeleteParams,
   type WatcherDeliveryAcknowledgeParams,
@@ -99,10 +112,6 @@ function awaitWithSignal<T>(
   });
 }
 
-/**
- * No connection was obtained, so nothing reached the daemon: a commit that
- * fails this way certainly did not land.
- */
 export class WatcherStoreNotSent extends CanopyOperationError {}
 
 function isAbortError(error: unknown, signal?: AbortSignal): boolean {
@@ -339,10 +348,6 @@ async function ensureAdmissionStream(
   await sendStore(() => awaitWithSignal(state.ready, signal), signal);
 }
 
-/**
- * Registers a request-scoped live admission verifier invoked by the daemon
- * before every Bot-fenced atomic rename attempt.
- */
 export function registerWatcherAdmissionVerifier(
   verify: WatcherAdmissionVerifier,
 ): { readonly token: string; readonly dispose: () => void } {
@@ -356,54 +361,197 @@ export function registerWatcherAdmissionVerifier(
   };
 }
 
+type HeldWatcherStore = Pick<WatcherStoreReadResult, 'legacy' | 'canonical'>;
+
+interface SharedRead {
+  readonly result: Promise<WatcherStoreReadResult>;
+  readonly abort: AbortController;
+  callers: number;
+}
+
+let held: HeldWatcherStore = {};
+const heldFrom = { legacy: 0, canonical: 0 };
+let requestsSent = 0;
+const unsentReads = new Map<WatcherStoreReadScope, SharedRead>();
+const lastReads = new Map<WatcherStoreReadScope, Promise<unknown>>();
+
+function hold(files: HeldWatcherStore, request: number): void {
+  deepFreeze(files);
+  const { legacy, canonical } = files;
+  if (legacy && request > heldFrom.legacy) {
+    held = { ...held, legacy };
+    heldFrom.legacy = request;
+  }
+  if (canonical && request > heldFrom.canonical) {
+    held = { ...held, canonical };
+    heldFrom.canonical = request;
+  }
+}
+
+function servesRevision(
+  client: ElectronDaemonClient,
+  operation: string,
+  revision: number,
+): boolean {
+  return (client.manifest.schemaRevisions?.get(operation) ?? 1) >= revision;
+}
+
 export async function readWatcherStore(
   scope: WatcherStoreReadScope = 'both',
   signal?: AbortSignal,
 ): Promise<WatcherStoreReadResult> {
-  const client = await connectStore(signal);
-  return sendStore(
+  if (signal?.aborted) throw abortReasonError(signal);
+  const read = unsentReads.get(scope) ?? startSharedRead(scope);
+  read.callers += 1;
+  try {
+    return await awaitWithSignal(read.result, signal);
+  } finally {
+    read.callers -= 1;
+    if (read.callers === 0) {
+      if (unsentReads.get(scope) === read) unsentReads.delete(scope);
+      read.abort.abort();
+    }
+  }
+}
+
+async function waitForEarlierRead(
+  earlier: Promise<unknown> | undefined,
+  signal: AbortSignal,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, CANOPY_CONNECTION_DEFAULTS.deliveryTimeoutMs);
+  });
+  try {
+    await awaitWithSignal(Promise.race([earlier, limit]), signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function startSharedRead(scope: WatcherStoreReadScope): SharedRead {
+  const abort = new AbortController();
+  const { signal } = abort;
+  const earlier = lastReads.get(scope);
+  const result = (async (): Promise<WatcherStoreReadResult> => {
+    await waitForEarlierRead(earlier, signal);
+    const client = await connectStore(signal);
+    signal.throwIfAborted();
+    unsentReads.delete(scope);
+    return sendRead(client, scope, signal);
+  })();
+  const read: SharedRead = { result, abort, callers: 0 };
+  unsentReads.set(scope, read);
+  lastReads.set(
+    scope,
+    result.then(
+      () => undefined,
+      () => {
+        if (unsentReads.get(scope) === read) unsentReads.delete(scope);
+      },
+    ),
+  );
+  return read;
+}
+
+async function sendRead(
+  client: ElectronDaemonClient,
+  scope: WatcherStoreReadScope,
+  signal: AbortSignal,
+): Promise<WatcherStoreReadResult> {
+  const sent = held;
+  const request = ++requestsSent;
+  const known = {
+    ...(scope !== 'canonical' &&
+      sent.legacy?.revision && { legacy: sent.legacy.revision }),
+    ...(scope !== 'legacy' &&
+      sent.canonical?.revision && { canonical: sent.canonical.revision }),
+  };
+  const servesKnown = servesRevision(
+    client,
+    WATCHER_STORE_READ_OPERATION,
+    WATCHER_STORE_READ_KNOWN_REVISION,
+  );
+  const { unchanged = [], ...changed } = await sendStore(
     () =>
       client.query(
         'core.initiatedWork.watcher.store.read',
-        { scope },
+        {
+          scope,
+          ...(servesKnown && Object.keys(known).length > 0 ? { known } : {}),
+        },
+        { signal },
+      ),
+    signal,
+  );
+  const result: HeldWatcherStore = {
+    ...changed,
+    ...(unchanged.includes('legacy') && { legacy: sent.legacy }),
+    ...(unchanged.includes('canonical') && { canonical: sent.canonical }),
+  };
+  hold(result, request);
+  return result;
+}
+
+async function sendCommit(
+  client: ElectronDaemonClient,
+  params: WatcherStoreCommitParams,
+  stored: WatcherStoreRows | undefined,
+  signal?: AbortSignal,
+): Promise<WatcherStoreCommitResult> {
+  const sent =
+    stored &&
+    servesRevision(
+      client,
+      WATCHER_STORE_COMMIT_OPERATION,
+      WATCHER_STORE_COMMIT_ROW_CHANGES_REVISION,
+    )
+      ? withWatcherRowChanges(params, stored)
+      : params;
+  const request = ++requestsSent;
+  const result = await sendStore(
+    () =>
+      client.instruction(
+        'core.initiatedWork.watcher.store.commit',
+        sent,
         signal ? { signal } : undefined,
       ),
     signal,
   );
+  const { legacyRevision, legacyRaw, canonicalRevision } = result;
+  const savedRows = params.promotedCanonicalRows
+    ? undefined
+    : params.canonicalRows;
+  hold(
+    {
+      ...(params.legacy &&
+        legacyRevision !== null && {
+          legacy: { revision: legacyRevision, raw: legacyRaw },
+        }),
+      ...(savedRows &&
+        canonicalRevision !== null && {
+          canonical: { revision: canonicalRevision, rows: savedRows },
+        }),
+    },
+    request,
+  );
+  return result;
 }
 
-/**
- * Commits paired or legacy watcher store updates through `core-daemon`, the
- * sole writer of `app-advisor-watchers.json` and
- * `app-advisor-watchers-canonical.json`. `beforeSend` runs OUTSIDE transport
- * error translation so local admission refusals (`WatcherRowPublishRefused`,
- * `DiscoveryError`) propagate untouched.
- */
 export async function commitWatcherStore(
   params: WatcherStoreCommitParams,
   beforeSend?: () => void,
   signal?: AbortSignal,
+  stored?: WatcherStoreRows,
 ): Promise<WatcherStoreCommitResult> {
   const client = await connectStore(signal);
   if (params.admissionToken !== undefined) {
     await ensureAdmissionStream(client, signal);
   }
   beforeSend?.();
-  return sendStore(
-    () =>
-      client.instruction(
-        'core.initiatedWork.watcher.store.commit',
-        params,
-        signal ? { signal } : undefined,
-      ),
-    signal,
-  );
+  return sendCommit(client, params, stored, signal);
 }
 
-/**
- * Commits a canonical-only update (e.g. delivery authority receipt release)
- * through `core-daemon` without reading or touching `app-advisor-watchers.json`.
- */
 export async function commitCanonicalWatcherStore(
   params: Pick<
     WatcherStoreCommitParams,
@@ -414,21 +562,14 @@ export async function commitCanonicalWatcherStore(
   >,
   beforeSend?: () => void,
   signal?: AbortSignal,
+  stored?: WatcherStoreRows,
 ): Promise<WatcherStoreCommitResult> {
   const client = await connectStore(signal);
   if (params.admissionToken !== undefined) {
     await ensureAdmissionStream(client, signal);
   }
   beforeSend?.();
-  return sendStore(
-    () =>
-      client.instruction(
-        'core.initiatedWork.watcher.store.commit',
-        params,
-        signal ? { signal } : undefined,
-      ),
-    signal,
-  );
+  return sendCommit(client, params, stored, signal);
 }
 
 export type WatcherSchedulerTickPass = (
@@ -438,7 +579,11 @@ export type WatcherSchedulerTickPass = (
 
 export interface WatcherControlOwnerHandler {
   listWatchers(
-    req: { readonly recipient: WatcherRecipient; readonly searchJson: string },
+    req: {
+      readonly recipient: WatcherRecipient;
+      readonly searchJson: string;
+      readonly botTurn?: true;
+    },
     sig: AbortSignal,
   ): Promise<WatcherAgentOwnerOutcome>;
   createWatchers(
@@ -454,6 +599,7 @@ export interface WatcherControlOwnerHandler {
         | Extract<WatcherCreateRequest, { kind: 'command' | 'wakeup' }>;
       readonly createdBy?: string;
       readonly chatTurn: boolean;
+      readonly botTurn?: WatcherBotTurn;
     },
     sig: AbortSignal,
   ): Promise<WatcherAgentOwnerOutcome>;
@@ -774,7 +920,6 @@ function syncWatchersOwnerScope(): void {
   open();
 }
 
-/** Serves `owner.watcher.scheduler.tick` (`core:watchers`); main holds no timer. */
 export function serveWatcherSchedulerTicks(
   pass: WatcherSchedulerTickPass | null,
 ): void {
@@ -782,7 +927,6 @@ export function serveWatcherSchedulerTicks(
   syncWatchersOwnerScope();
 }
 
-/** Serves `owner.watcher.agent.*`, `firingHold.*`, and `delivery.acknowledge` (`core:watchers`). */
 export function serveWatcherControlRequests(
   handler: WatcherControlOwnerHandler | null,
 ): void {

@@ -16,7 +16,7 @@ import { hasCloudAccountCredential } from './record';
 
 const MCP_CONNECTIONS_PATH = '/api/v1/mcp-connections';
 const MCP_CONNECTIONS_CAPABILITY = 'mcp-connections-v1';
-const DEFAULT_CACHE_TTL_MS = 60_000;
+const CACHE_TTL_MS = 60_000;
 const ROUTE_ID_RE = /^[a-zA-Z0-9_-]+$/;
 const VALID_STATUSES = new Set([
   'PENDING',
@@ -25,10 +25,6 @@ const VALID_STATUSES = new Set([
   'DISCONNECTED',
 ]);
 
-/**
- * Narrow projection of one account MCP connection row: identifiers and flags
- * only — never tokens, credentials, or upstream URLs.
- */
 export interface CloudAccountMcpConnectionRow {
   readonly id: string;
   readonly serverKey: string;
@@ -41,23 +37,14 @@ export interface CloudAccountMcpConnectionRow {
 }
 
 export interface CloudAccountMcpConnectionReader {
-  /**
-   * Look up the matching live account MCP connection for `target`, returning
-   * only the identifiers and flags needed for tools-cache fingerprinting.
-   * Returns `undefined` when signed out, offline, or unsupported.
-   */
   readonly find: FindMcpAccountConnection;
-  /** Drop any cached connection rows (called on shutdown). */
   readonly clear: () => void;
 }
 
 export interface CloudAccountMcpConnectionReaderOptions {
   readonly authority: Pick<CloudAccountAuthority, 'read'>;
   readonly request: CloudJsonRequest;
-  /** False for local-only builds with no Cloud endpoint: makes no request. */
   readonly enabled: boolean;
-  readonly cacheTtlMs?: number;
-  readonly now?: () => number;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -118,12 +105,6 @@ function parseConnectionRow(
   };
 }
 
-/**
- * Match one account MCP connection using the exact same precedence as Electron:
- * an explicit `accountConnectionId` is authoritative; otherwise a `curatedKey`
- * resolves among `CURATED` rows via `resolveAccountMcpRef` /
- * `accountMcpDefaultConnection`.
- */
 export function matchCloudAccountMcpConnection<
   T extends Pick<
     CloudAccountMcpConnectionRow,
@@ -161,8 +142,6 @@ function hasMcpConnectionsCapability(
 ): boolean {
   const capabilities = entry['capabilities'];
   if (!Array.isArray(capabilities)) {
-    // Entries provisioned without a capabilities list fall through to the
-    // endpoint, which responds non-2xx if unsupported.
     return true;
   }
   return capabilities.includes(MCP_CONNECTIONS_CAPABILITY);
@@ -190,17 +169,9 @@ function awaitWithSignal<T>(
   });
 }
 
-/**
- * Daemon-side read-only account MCP connection reader backed by the daemon's
- * vaulted Cloud account authority and existing `CloudJsonRequest` transport.
- * Keeps the bearer credential strictly inside `cloud-account` and returns only
- * connection identifiers and flags.
- */
 export function createCloudAccountMcpConnectionReader(
   options: CloudAccountMcpConnectionReaderOptions,
 ): CloudAccountMcpConnectionReader {
-  const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
-  const now = options.now ?? Date.now;
   let cache:
     | {
         readonly ownerKey: string;
@@ -241,7 +212,7 @@ export function createCloudAccountMcpConnectionReader(
     }
     const credentialDigest = cloudAccountCredentialDigest(read.record.apiKey);
     const ownerKey = `${String(read.credentialGeneration)}:${read.record.accountId ?? ''}:${credentialDigest}`;
-    if (cache && cache.ownerKey === ownerKey && cache.expiresAt > now()) {
+    if (cache && cache.ownerKey === ownerKey && cache.expiresAt > Date.now()) {
       return cache.rows;
     }
     if (pending?.ownerKey === ownerKey) {
@@ -277,7 +248,6 @@ export function createCloudAccountMcpConnectionReader(
         if (!parsed) return undefined;
         rows.push(parsed);
       }
-      // Verify the account/credential did not change while the request was in flight.
       const latest = await options.authority.read();
       if (
         latest.kind !== 'ok' ||
@@ -292,7 +262,7 @@ export function createCloudAccountMcpConnectionReader(
       cache = {
         ownerKey,
         rows,
-        expiresAt: now() + cacheTtlMs,
+        expiresAt: Date.now() + CACHE_TTL_MS,
       };
       return rows;
     })();

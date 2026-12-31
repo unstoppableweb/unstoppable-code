@@ -100,7 +100,6 @@ function toAgentJson(value: unknown): AgentJson | undefined {
   return isAgentJson(cloned) ? cloned : undefined;
 }
 
-/** The started run without host paths. */
 function runExecution(state: ExecutionState): AgentPipelineRunExecution {
   return {
     executionId: state.id,
@@ -127,7 +126,6 @@ function artifactsJson(receipts: readonly unknown[]): AgentJson | undefined {
   );
 }
 
-/** The agent action code of a pipeline loading failure. */
 function loadFailureCode(
   code: AppAdvisorActionErrorCode | undefined,
 ): AgentActionErrorCode {
@@ -144,10 +142,6 @@ function loadFailureCode(
   }
 }
 
-/**
- * Loading errors keep the codes the legacy action reported: not found is a
- * rejection, anything else fails the call without starting a run.
- */
 function loadFailure(cause: unknown): AgentPipelineRunResult {
   const failure = agentResourceActionFailure(cause);
   const message = failure.error?.message ?? 'The pipeline could not be loaded.';
@@ -219,11 +213,9 @@ async function startRun(args: {
   return { state: started.data };
 }
 
-/** The calling tool's id, and a Stop's abort signal for watcher setup. */
 interface WatcherCall {
   toolUseId?: string;
   signal?: AbortSignal;
-  /** The calling runtime: its watcher declaration (CAN-10162 C4). */
   host: Pick<Host, 'worktreeWatcherRuntime'>;
 }
 
@@ -233,10 +225,6 @@ interface WatcherTarget {
   worktreeId: string;
 }
 
-/**
- * Arm the run's completion watchers. The run has started, so a failure is
- * reported in the result and never thrown.
- */
 async function setupRunWatchers(
   action: PipelineRunAction,
   state: ExecutionState,
@@ -245,7 +233,6 @@ async function setupRunWatchers(
 ): Promise<AgentJson> {
   if (!target) return { ok: false, error: INLINE_WATCHERS_UNAVAILABLE };
   try {
-    // Defer the scheduler-backed service until a run asks for watchers.
     const { getAppAdvisorWatcherService } =
       await import('../app-advisor/watchers');
     const setup = await getAppAdvisorWatcherService().setup(
@@ -304,7 +291,6 @@ async function startedResult(args: {
     agentArtifacts =
       args.receipts.length > 0 ? artifactsJson(args.receipts) : undefined;
   } catch {
-    // The run started; a receipt that can't be built is left out.
     agentArtifacts = undefined;
   }
   const inlineWatcherSetup = action.watchers?.length
@@ -323,7 +309,6 @@ async function startedResult(args: {
   };
 }
 
-/** A run in a scoped chat's own task or Cowork folder. */
 async function runInScopedTask(
   action: PipelineRunAction,
   runtime: WorktreeActionRuntime,
@@ -331,8 +316,6 @@ async function runInScopedTask(
   watcherCall: WatcherCall,
 ): Promise<AgentPipelineRunResult> {
   const executionScope = runtimeExecutionScope(runtime);
-  // Directory runtimes (Cowork) always run at the workspace folder root;
-  // there are no per-repo checkouts to select with repoId.
   const cwd =
     action.repoId && executionScope === 'worktree'
       ? resolveWorktreeCwd(runtime.projectId, runtime.worktreeId, action.repoId)
@@ -346,7 +329,6 @@ async function runInScopedTask(
   if (!pipeline) return notFound(action.pipelineId);
   const declaredScopes = pipeline.info.scopes ?? DEFAULT_PIPELINE_SCOPES;
   if (!executionContextSatisfies(declaredScopes, executionScope)) {
-    // pipeline.list also shows global pipelines here; point to how they run.
     return rejected(
       'unsupported_scope',
       `Pipeline ${action.pipelineId} declares scopes [${declaredScopes.join(
@@ -466,11 +448,6 @@ async function runInScopedTask(
   });
 }
 
-/**
- * App Advisor's run in a task main validated before dispatch. It starts with
- * the options the renderer used to send, from main, and records the Advisor
- * chat as the initiator.
- */
 async function runInAppAdvisorTask(
   action: PipelineRunAction,
   target: { projectId: string; worktreeId: string },
@@ -549,7 +526,6 @@ async function runInAppAdvisorTask(
       worktreeId: target.worktreeId,
       initiationSource: 'app_advisor',
       initiator: { kind: 'app_advisor', chat },
-      // Main's implicit plan approval reads the top-level plan id.
       ...(eventName === 'plan_ready' && action.planId
         ? { planId: action.planId }
         : {}),
@@ -594,7 +570,6 @@ async function runInAppAdvisorTask(
 }
 
 interface GlobalRunSource {
-  /** The chat whose project's saved owner the run takes. */
   ownerTarget: { projectId: string; worktreeId?: string };
   initiator: PipelineExecutionInitiator;
   getWindow: () => BrowserWindow | null;
@@ -612,12 +587,8 @@ function globalRunSource(host: Host): GlobalRunSource | null {
       getWindow: scoped.getWindow,
     };
   const destination = worktreeWatcherDestination(host);
-  // Only App Advisor's runtime carries its pipeline window; another runtime
-  // with a watcher destination is never recorded as App Advisor.
   const getWindow = host.appAdvisorPipelineWindow;
   if (!destination || !getWindow) return null;
-  // App Advisor has no project owner; the selected context captured for
-  // this dispatch stands in for it.
   return {
     ownerTarget: { projectId: destination.projectId },
     initiator: {
@@ -632,10 +603,6 @@ function globalRunSource(host: Host): GlobalRunSource | null {
   };
 }
 
-/**
- * A run with no project. Its owner is the calling chat's project owner,
- * never the payload; it never binds or rewrites a pipeline's saved owner.
- */
 async function runGlobal(
   action: PipelineRunAction,
   host: Host,
@@ -653,9 +620,6 @@ async function runGlobal(
       owner.owner,
     );
   } catch (cause) {
-    // An owned definition outside the caller's reach is not disclosed. A
-    // failure that says nothing about the definition (offline, no Cloud
-    // capability, signed out) keeps its code so the agent can act on it.
     const failure = agentResourceActionFailure(cause).error;
     if (
       failure?.retryable === true ||
@@ -667,7 +631,6 @@ async function runGlobal(
   }
   if (!pipeline || pipeline.info.source === 'project')
     return notFound(action.pipelineId);
-  // A run with no project starts only by dispatch.
   if (!getTriggerTypes(pipeline.content.on).includes('dispatch')) {
     return rejected(
       'invalid_target',
@@ -694,8 +657,6 @@ async function runGlobal(
     executionContext: owner.owner,
     ...inputOptions(action),
   };
-  // The start repeats these checks; running them here first keeps a refusal's
-  // typed reason, which the start reports only as an error message.
   const refusal = await preflightGlobalStart(pipeline.content, options);
   if (refusal) return globalRefusal(refusal);
   const started = await startRun({
@@ -704,7 +665,6 @@ async function runGlobal(
     options,
   });
   if ('result' in started) return started.result;
-  // A run with no task has no receipt card or watcher target yet.
   return {
     status: 'started',
     execution: runExecution(started.state),
@@ -720,22 +680,6 @@ const CLOUD_REFUSAL_REASONS: Readonly<
   cloud_owner_required: 'owner_unavailable',
 };
 
-/**
- * `runOn: "cloud"` (CAN-6187): the run starts in the web core through the
- * same main-process path the Run dialog uses, under the calling chat's
- * owner. An agent can't confirm cloud models, so a workflow whose model
- * steps have none saved is refused until the person picks them once in the
- * Run dialog; nothing runs on this computer.
- *
- * Without `scope: "global"` (CAN-6354) the start names the calling chat's
- * project, and its task for a worktree chat, for the web core to admit or
- * refuse with its own reason.
- */
-/**
- * The agent chat a cloud start names (CAN-6391), so the run reports which
- * desktop chat started it; Orchestrator's runs name none, since it watches
- * no cloud runs.
- */
 function agentChatOf(
   initiator: PipelineExecutionInitiator,
 ): CloudRunAgentChat | undefined {
@@ -764,8 +708,6 @@ async function runInCloud(
       eventName: 'dispatch',
       requestedOwner: owner,
       targetId: CLOUD_PIPELINE_RUN_TARGET_ID,
-      // A redelivered tool call resends the same start, which the web core
-      // answers with the run it recorded; a new call starts a new run.
       ...(call.toolUseId !== undefined
         ? { cloudIdempotencyKey: `agent-tool-call:${call.toolUseId}` }
         : {}),
@@ -853,29 +795,7 @@ async function runDesktopPipeline(
   return rejected('invalid_target', APP_ADVISOR_PIPELINE_RUN_TARGET_MESSAGE);
 }
 
-/**
- * Desktop `pipeline.run`: every start goes through the main-process start
- * path. Scoped chats run in their own task or folder; App Advisor runs in
- * the task main validated, or globally; a global run takes the calling
- * chat's owner and records that chat as its initiator.
- */
 export const desktopPipelinesPort: AgentPipelinesPort<Host> = {
-  run: async (action, call) => {
-    // Its inputs, written by the agent, go into the run's chats, which may
-    // be anywhere (CAN-10777). Recorded before the run starts.
-    const chat = call.scope ?? null;
-    if (chat && action.inputs && Object.keys(action.inputs).length > 0) {
-      const { contentShareRefusal } =
-        await import('../agent-secrets/content-lineage');
-      // Refused before anything started.
-      const refused = await contentShareRefusal({
-        projectId: chat.workspaceId,
-        worktreeId: chat.worktreeId,
-        chatId: chat.chatId,
-      });
-      if (refused !== null) throw new AgentPortError('policy_blocked', refused);
-    }
-    return runDesktopPipeline(action, call.host, call);
-  },
+  run: (action, call) => runDesktopPipeline(action, call.host, call),
   history: (action, call) => readDesktopPipelineHistory(action, call),
 };

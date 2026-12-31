@@ -35,10 +35,8 @@ interface InflightDiscovery {
   completeEmpty: () => void;
 }
 
-// Keep removal-aborted runs until settlement, even if the provider already exits.
 const inflight = new Map<string, InflightDiscovery>();
 
-/** Each chat's last discovery and where it went, for the session's additions. */
 const lastChatDiscovery = new Map<
   string,
   {
@@ -48,10 +46,6 @@ const lastChatDiscovery = new Map<
   }
 >();
 
-/**
- * The chat's latest discovery this process ran, which can be newer than the
- * tab's persisted copy. Read only; it never starts a discovery.
- */
 export function readLatestChatDiscovery(
   projectId: string,
   worktreeId: string,
@@ -74,7 +68,6 @@ subscribeWorkspaceTargetRemoval((projectId, worktreeId) => {
       continue;
     run.removalAborted = true;
     run.controller.abort();
-    // Do not hold the removing lifecycle's storage admission while waiting for it.
     detachedWorkCallback(async () => {
       await whenWorkspaceTargetRemovalSettled(projectId, worktreeId);
       if (inflight.get(key) !== run) return;
@@ -116,12 +109,6 @@ function daemonDiscoveryProvider(
   return 'claude';
 }
 
-/**
- * Ollama discovery: main prepares the managed server under the port it
- * reserves (`core.ollama.server.prepare`), as a chat launch does; the daemon
- * then only confirms that server's API under the request and never starts
- * one itself (CAN-7679).
- */
 async function prepareDiscoveryProvider(
   providerType: AgentProviderType,
 ): Promise<void> {
@@ -132,7 +119,6 @@ async function prepareDiscoveryProvider(
   });
 }
 
-/** Removal belongs to main: a retiring code worktree is never sent. */
 function isRetiringTarget(projectId: string, worktreeId: string): boolean {
   return (
     !isBotProjectId(projectId) &&
@@ -141,63 +127,27 @@ function isRetiringTarget(projectId: string, worktreeId: string): boolean {
 }
 
 export interface RunProviderDiscoveryOptions {
-  cwd: string;
   providerType: AgentProviderType;
   projectId: string;
   worktreeId: string;
   chatId: string;
-  selectedRepoId?: string;
   pluginSelections?: ChatTabPluginSelections;
-  /**
-   * Applies the global default-plugin overlay during resolution so discovery
-   * surfaces the commands/servers a session would actually get.
-   */
-  applyGlobalDefaults?: boolean;
-  draftPluginSelections?: boolean;
-  strictEmptyMcpConfig?: boolean;
-  safeProjectDiscovery?: boolean;
-  signal: AbortSignal;
-  /** Real-row callers own membership admission; reserved scopes only probe cwd. */
-  canDiscover?: () => Promise<boolean>;
 }
 
-/**
- * Provider discovery via core-daemon (`core.workspace.worktreeEnvironment.discover`,
- * CAN-9912). Electron main spawns no provider process and runs no in-process
- * SDK or Codex discovery.
- */
 export async function runProviderDiscovery(
   options: RunProviderDiscoveryOptions,
 ): Promise<WorktreeDiscovery | null> {
-  if (
-    options.signal.aborted ||
-    isRetiringTarget(options.projectId, options.worktreeId) ||
-    (options.canDiscover && !(await options.canDiscover()))
-  ) {
-    return null;
-  }
+  if (isRetiringTarget(options.projectId, options.worktreeId)) return null;
   await prepareDiscoveryProvider(options.providerType);
-  const result = await discoverWorktreeEnvironmentInDaemon(
-    {
-      workspaceId: options.projectId,
-      worktreeId: options.worktreeId,
-      chatId: options.chatId,
-      providerType: daemonDiscoveryProvider(options.providerType),
-      ...(options.selectedRepoId !== undefined && {
-        selectedRepoId: options.selectedRepoId,
-      }),
-      ...(options.pluginSelections !== undefined && {
-        pluginSelections: options.pluginSelections,
-      }),
-    },
-    options.signal,
-  );
-  if (
-    options.signal.aborted ||
-    (options.canDiscover && !(await options.canDiscover()))
-  ) {
-    return null;
-  }
+  const result = await discoverWorktreeEnvironmentInDaemon({
+    workspaceId: options.projectId,
+    worktreeId: options.worktreeId,
+    chatId: options.chatId,
+    providerType: daemonDiscoveryProvider(options.providerType),
+    ...(options.pluginSelections !== undefined && {
+      pluginSelections: options.pluginSelections,
+    }),
+  });
   return result.discovery;
 }
 
@@ -211,12 +161,10 @@ async function runDiscovery(
   selectedRepoId?: string,
   requesterWindow?: SendableBrowserWindow | null,
 ): Promise<void> {
-  // When chatId is provided, key by chat tab to avoid clobbering other tabs.
   const key = chatId
     ? `${projectId}/${worktreeId}/${chatId}`
     : `${projectId}/${worktreeId}`;
 
-  // Cancel any existing in-flight discovery for this key.
   inflight.get(key)?.controller.abort();
   const ac = new AbortController();
   const run: InflightDiscovery = {
@@ -246,7 +194,6 @@ async function runDiscovery(
     if (!ac.signal.aborted) run.completeEmpty();
   };
 
-  // Signal loading to the renderer.
   emit(
     getWindow,
     { projectId, worktreeId, chatId, discovery: null },
@@ -260,8 +207,6 @@ async function runDiscovery(
     }
     await prepareDiscoveryProvider(providerType);
     if (ac.signal.aborted) return;
-    // The signal is aborted by this target's removal (above), which cancels
-    // the daemon request and its provider.
     const { discovery } = await discoverWorktreeEnvironmentInDaemon(
       {
         workspaceId: projectId,
@@ -280,10 +225,6 @@ async function runDiscovery(
       return;
     }
 
-    // Only a worktree-level discovery (no chat, no child repo) is saved, in
-    // the worktree's discovery sidecar through the worktree list writer, by
-    // the row's normalized identity; a failed record fails the run. A Mod
-    // forecast is current state; the saved record never keeps it.
     if (
       !chatId &&
       (selectedRepoId === undefined ||
@@ -322,31 +263,10 @@ export function triggerDiscovery(
   projectId: string,
   worktreeId: string,
   getWindow: () => SendableBrowserWindow | null,
-  pluginSelections?: ChatTabPluginSelections,
-  chatId?: string,
-  providerType?: AgentProviderType,
-  selectedRepoId?: string,
 ): void {
-  trackDetachedWork(() =>
-    runDiscovery(
-      projectId,
-      worktreeId,
-      getWindow,
-      pluginSelections,
-      chatId,
-      providerType,
-      selectedRepoId,
-    ),
-  );
+  trackDetachedWork(() => runDiscovery(projectId, worktreeId, getWindow));
 }
 
-/**
- * Adds the commands a live Claude session reports that the chat's discovery
- * lacks. A Mod registers its commands as the session starts, which the
- * discovery session, sent no prompt, never does. `describe` is asked only
- * when a name is missing. Nothing changes for a chat with no discovery yet,
- * or one discovered for another provider.
- */
 export async function addSessionSlashCommands(
   chat: { projectId: string; worktreeId: string; chatId: string },
   names: readonly string[],
@@ -364,7 +284,6 @@ export async function addSessionSlashCommands(
   );
   if (names.every((name) => listed.has(name))) return;
   const described = await describe();
-  // A newer discovery may have landed meanwhile; add to that one.
   const latest = lastChatDiscovery.get(key);
   if (latest === undefined) return;
   const present = new Set(
@@ -411,7 +330,6 @@ export function registerWorktreeDiscoveryHandlers(
         validateId(request.chatId, 'chatId');
       }
       const requesterWindow = BrowserWindow.fromWebContents(event.sender);
-      // Fire and forget — results arrive via worktreeDiscoveryEvent.
       trackDetachedWork(() =>
         runDiscovery(
           request.projectId,

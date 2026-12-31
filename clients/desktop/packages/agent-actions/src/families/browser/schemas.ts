@@ -7,6 +7,7 @@ import {
   BROWSER_TYPE_TEXT_LIMITS,
   browserTypeTextLimit,
 } from './typing-budget';
+import { BROWSER_PAGE_READ_LIMITS } from '@canopy/protocol/browser';
 import { z } from 'zod/v4';
 
 const nonEmptyBrowserStringSchema = z
@@ -65,7 +66,6 @@ const browserClickPositionSchema = z
   })
   .strict();
 
-/** Browser action schemas are intentionally audience-specific for phase-02 compatibility. */
 export const browserConsoleLevelSchema = z.enum([
   'log',
   'info',
@@ -100,10 +100,8 @@ const browserSaveDownloadShape = {
   ...browserActionCommonFields(120_000),
 };
 
-/** Saves the page as a PDF task file, the way Print → Save as PDF would. */
 const browserSavePdfShape = {
   browserId: z.string().optional(),
-  /** The name of the file, before `.pdf`; the page title when absent. */
   fileName: z.string().min(1).max(120).regex(/\S/).optional(),
   landscape: z.boolean().optional(),
   printBackground: z.boolean().optional(),
@@ -127,8 +125,35 @@ export const mcpBrowserProfileSelectionSchema = z.discriminatedUnion('kind', [
     })
     .strict(),
 ]);
+export const mcpBrowserProfileSwitchSelectionSchema = z.discriminatedUnion(
+  'kind',
+  [
+    ...mcpBrowserProfileSelectionSchema.options,
+    z.object({ kind: z.literal('bot') }).strict(),
+  ],
+);
+export const mcpBrowserOpenProfileSelectionSchema = z.discriminatedUnion(
+  'kind',
+  [
+    z.object({ kind: z.literal('task') }).strict(),
+    z
+      .object({
+        kind: z.literal('named'),
+        profileId: nonEmptyBrowserStringSchema.max(256).optional(),
+        displayName: nonEmptyBrowserStringSchema.max(256).optional(),
+      })
+      .strict()
+      .refine(
+        (value) =>
+          (value.profileId === undefined) !== (value.displayName === undefined),
+        { message: 'Give exactly one of profileId or displayName.' },
+      ),
+  ],
+);
 export const advisorBrowserProfileSelectionSchema =
   mcpBrowserProfileSelectionSchema;
+export const advisorBrowserOpenProfileSelectionSchema =
+  mcpBrowserOpenProfileSelectionSchema;
 export const browserRuntimeTargetShape = {
   expectedRuntimeGeneration: z.number().int().positive().optional(),
 };
@@ -190,7 +215,6 @@ const browserHoverAction = defineBrowserAction(
   'browser.hover',
   {
     ...pointerTargetFields,
-    // Negative values move the pointer off the page.
     x: z.number().finite().optional(),
     y: z.number().finite().optional(),
     ...browserActionCommonFields(60_000),
@@ -282,13 +306,11 @@ const browserSelectOptionAction = defineBrowserAction(
     strict: true,
   },
 );
-/** A file an agent may upload: a workspace path, a finished task download, or a chat attachment. */
 const browserUploadSourceSchema = z.union([
   z.strictObject({ path: z.string().min(1).max(4096).regex(/\S/) }),
   z.strictObject({ downloadId: z.string().min(1).regex(/\S/) }),
   z.strictObject({ attachmentId: z.string().min(1).max(255).regex(/\S/) }),
 ]);
-/** A file chooser an agent's action opened, from `effects.fileChooser`. */
 const browserChooserIdSchema = z.string().min(1).regex(/\S/);
 const browserUploadFilesAction = defineBrowserAction(
   'browser.upload_files',
@@ -300,7 +322,6 @@ const browserUploadFilesAction = defineBrowserAction(
   },
   { target: 'ref-locator-or-chooser', timeoutMsMax: 120_000, strict: true },
 );
-/** Waits for the user like an approval, so it has no timeout. */
 const browserRequestFilesAction = defineBrowserAction(
   'browser.request_files',
   {
@@ -338,6 +359,63 @@ const browserTypeAction = defineBrowserAction(
   },
 );
 
+const browserAttributeNamesSchema = z
+  .array(
+    z
+      .string()
+      .min(1)
+      .max(64)
+      .regex(
+        /^[A-Za-z_:][A-Za-z0-9_:.-]*$/,
+        'Attribute names are HTML attribute names, such as href or aria-label.',
+      ),
+  )
+  .min(1)
+  .max(BROWSER_PAGE_READ_LIMITS.maxAttributes);
+const browserReadLocatorSchema = z.string().min(1).regex(/\S/);
+const browserReadElementsAction = defineBrowserAction(
+  'browser.read_elements',
+  {
+    locator: browserReadLocatorSchema,
+    frame: browserFrameSchema.optional(),
+    attributes: browserAttributeNamesSchema
+      .describe('Attributes to read from each match, such as href.')
+      .optional(),
+    fields: z
+      .record(
+        z
+          .string()
+          .regex(
+            /^[A-Za-z][A-Za-z0-9_-]{0,39}$/,
+            'Field names start with a letter and use letters, digits, - or _ (up to 40).',
+          ),
+        z.union([
+          browserReadLocatorSchema,
+          z.strictObject({
+            locator: browserReadLocatorSchema,
+            attributes: browserAttributeNamesSchema.optional(),
+          }),
+        ]),
+      )
+      .refine((fields) => {
+        const count = Object.keys(fields).length;
+        return count > 0 && count <= BROWSER_PAGE_READ_LIMITS.maxFields;
+      }, `fields must name 1 to ${BROWSER_PAGE_READ_LIMITS.maxFields} fields.`)
+      .describe(
+        'Named parts of each match: a locator matched inside it, or { locator, attributes }.',
+      )
+      .optional(),
+    offset: z.number().int().min(0).optional(),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(BROWSER_PAGE_READ_LIMITS.maxItems)
+      .optional(),
+  },
+  { strict: true },
+);
+
 const browserJsonSchemaActionDefinitions = [
   browserHoverAction,
   browserScrollAction,
@@ -348,9 +426,9 @@ const browserJsonSchemaActionDefinitions = [
   browserUploadFilesAction,
   browserRequestFilesAction,
   browserDropFilesAction,
+  browserReadElementsAction,
 ] as const;
 
-/** MCP members in installed union order. Each object retains its original field order. */
 export const mcpBrowserActionSchemas = [
   z.object({
     type: z.literal('browser.profile.preview_clear'),
@@ -389,7 +467,7 @@ export const mcpBrowserActionSchemas = [
     operationId: nonEmptyBrowserStringSchema,
     browserId: nonEmptyBrowserStringSchema,
     expectedRuntimeGeneration: z.number().int().positive(),
-    selection: mcpBrowserProfileSelectionSchema,
+    selection: mcpBrowserProfileSwitchSelectionSchema,
     mode: z.enum(['replace', 'new-tab']),
   }),
   z.object({ type: z.literal('browser.list') }),
@@ -397,7 +475,7 @@ export const mcpBrowserActionSchemas = [
     type: z.literal('browser.open'),
     handoff: z.boolean().optional(),
     ...browserRuntimeTargetShape,
-    selection: mcpBrowserProfileSelectionSchema.optional(),
+    selection: mcpBrowserOpenProfileSelectionSchema.optional(),
     url: z
       .string()
       .optional()
@@ -576,13 +654,9 @@ export const mcpBrowserActionSchemas = [
     ...browserRuntimeTargetShape,
     ...browserSavePdfShape,
   }),
+  browserReadElementsAction.mcp,
 ] as const;
 
-/**
- * The App Advisor scope fields every Advisor browser member carries right
- * after `type`. The host supplies the project and worktree ID validators,
- * which are its own policy.
- */
 export interface AdvisorBrowserScopeShape {
   readonly expectedRuntimeGeneration: z.ZodOptional<z.ZodNumber>;
   readonly projectId: z.ZodOptional<z.ZodString>;
@@ -592,12 +666,6 @@ export interface AdvisorBrowserScopeShape {
 type McpBrowserMemberShape<TIndex extends number> =
   (typeof mcpBrowserActionSchemas)[TIndex]['shape'];
 
-/**
- * An Advisor member's shape: the MCP member's fields with the Advisor scope in
- * place of MCP's optional runtime generation. `TOverride` holds the fields
- * whose Advisor type differs from MCP's (the profile selection, and
- * browser.profile.switch's required generation); they replace, not intersect.
- */
 type AdvisorBrowserMember<
   TIndex extends number,
   TOverride extends z.ZodRawShape = Record<never, never>,
@@ -630,7 +698,9 @@ export type AdvisorBrowserActionSchemas = readonly [
   AdvisorBrowserMember<7>,
   AdvisorBrowserMember<
     8,
-    { selection: z.ZodOptional<typeof advisorBrowserProfileSelectionSchema> }
+    {
+      selection: z.ZodOptional<typeof advisorBrowserOpenProfileSelectionSchema>;
+    }
   >,
   AdvisorBrowserMember<9>,
   AdvisorBrowserMember<10>,
@@ -665,9 +735,9 @@ export type AdvisorBrowserActionSchemas = readonly [
   ReturnType<typeof browserRequestFilesAction.advisor>,
   ReturnType<typeof browserDropFilesAction.advisor>,
   AdvisorBrowserMember<41>,
+  ReturnType<typeof browserReadElementsAction.advisor>,
 ];
 
-/** Advisor members in installed union order, with its host-owned scope validators. */
 export function createAdvisorBrowserActionSchemas(
   scopeShape: AdvisorBrowserScopeShape,
 ): AdvisorBrowserActionSchemas {
@@ -727,7 +797,7 @@ export function createAdvisorBrowserActionSchemas(
       type: z.literal('browser.open'),
       handoff: z.boolean().optional(),
       ...scopeShape,
-      selection: advisorBrowserProfileSelectionSchema.optional(),
+      selection: advisorBrowserOpenProfileSelectionSchema.optional(),
       browserId: z.string().optional(),
       url: z
         .string()
@@ -907,6 +977,7 @@ export function createAdvisorBrowserActionSchemas(
       ...scopeShape,
       ...browserSavePdfShape,
     }),
+    browserReadElementsAction.advisor(scopeShape),
   ] as const;
 }
 
@@ -944,6 +1015,7 @@ export const ADVISOR_EXISTING_TAB_BROWSER_ACTIONS = new Set<string>([
   'browser.request_files',
   'browser.drop_files',
   'browser.save_pdf',
+  'browser.read_elements',
 ]);
 
 export interface BrowserActionTarget {
@@ -1006,7 +1078,6 @@ export type BrowserActionRuleEntry = readonly [
   rules: BrowserActionRules,
 ];
 
-/** Ordered legacy rule registrations. New actions append [definition type, definition.rules]. */
 export const MCP_BROWSER_ACTION_RULES: readonly BrowserActionRuleEntry[] = [
   [
     'browser.click',
@@ -1044,6 +1115,7 @@ export const MCP_BROWSER_ACTION_RULES: readonly BrowserActionRuleEntry[] = [
   browserUploadFilesAction.ruleEntry,
   browserRequestFilesAction.ruleEntry,
   browserDropFilesAction.ruleEntry,
+  browserReadElementsAction.ruleEntry,
 ];
 
 function browserActionRulesFor(
@@ -1153,7 +1225,6 @@ function addBrowserActionRuleIssues(
       });
     }
   }
-  // A delay outside every band is reported by its own bound.
   const typeTextLimit = browserTypeTextLimit(action.delayMs);
   if (
     rules?.typingBudget &&
@@ -1275,13 +1346,6 @@ function addBrowserActionRuleIssues(
       });
     }
   }
-}
-
-export function addAdvisorBrowserRuntimeIssues(
-  action: AdvisorBrowserAction,
-  context: z.RefinementCtx,
-): void {
-  addAdvisorBrowserGenerationIssue(action, context);
 }
 
 function addAdvisorBrowserGenerationIssue(
@@ -1409,12 +1473,6 @@ function isBrowserJsonObject(
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Declares every name a rule requires in the properties beside it, as an
- * empty schema, at every level of the rule, so schema checks that reject
- * undeclared required properties accept it. An empty schema accepts any
- * value, so validation is unchanged.
- */
 function declareConditionRequirements(
   rule: BrowserJsonValue,
 ): BrowserJsonValue {
@@ -1540,11 +1598,6 @@ function appendBrowserTargetRules(
   }
 }
 
-/**
- * Emit dialogResponse first; then non-target required rules in registration order;
- * then target modes in fixed order, grouping actions with identical required fields.
- * Optional ref/locator has no JSON target condition (phase-02 compatibility).
- */
 export function mcpBrowserDispatchJsonSchemaRules(
   extra: readonly BrowserActionRuleEntry[] = [],
 ): BrowserJsonValue[] {
@@ -1626,7 +1679,6 @@ export function mcpBrowserDispatchJsonSchemaRules(
   return result.map(declareConditionRequirements);
 }
 
-/** JSON Schema frame conditions shared by the advertised dispatch surfaces. */
 export function browserFrameJsonSchemaRules(
   entries: readonly BrowserActionRuleEntry[] = MCP_BROWSER_ACTION_RULES,
 ): BrowserJsonValue[] {
@@ -1704,7 +1756,6 @@ export function browserFrameJsonSchemaRules(
   return result.map(declareConditionRequirements);
 }
 
-/** New kinds advertise the same strict shape and rule table on both routes. */
 export function browserPointerViewportJsonSchemaRules(
   audience: 'mcp' | 'advisor' = 'mcp',
 ): BrowserJsonValue[] {
@@ -1725,11 +1776,9 @@ export function browserPointerViewportJsonSchemaRules(
         audience === 'advisor' ? definition.advisor(scope) : definition.mcp,
         { target: 'draft-7', io: 'input' },
       );
-      // Zod's JSON Schema is JSON data; parsing narrows it without a type assertion.
       const shape = jsonSchemaRecord(schema);
       const properties = browserJsonSchema.parse(shape.properties);
       if (audience === 'mcp') {
-        // The trusted-scope preprocessor deliberately removes these two keys.
         properties.projectId = {};
         properties.worktreeId = {};
       }
@@ -1777,18 +1826,16 @@ export function browserPointerViewportJsonSchemaRules(
       if (definition.rules.typingBudget) {
         allOf.push({
           anyOf: [
-            ...BROWSER_TYPE_TEXT_LIMITS.map(
-              (band): BrowserJsonValue => ({
-                required: ['delayMs'],
-                properties: {
-                  delayMs: {
-                    minimum: band.minDelayMs,
-                    maximum: band.maxDelayMs,
-                  },
-                  text: { maxLength: band.maxLength },
+            ...BROWSER_TYPE_TEXT_LIMITS.map((band): BrowserJsonValue => ({
+              required: ['delayMs'],
+              properties: {
+                delayMs: {
+                  minimum: band.minDelayMs,
+                  maximum: band.maxDelayMs,
                 },
-              }),
-            ),
+                text: { maxLength: band.maxLength },
+              },
+            })),
             {
               not: { required: ['delayMs'] },
               properties: { text: { maxLength: browserTypeTextLimit() } },
@@ -1879,11 +1926,6 @@ function excludesObject(fields: string[]): { not: BrowserJsonValue } {
 const browserJsonSchema: z.ZodType<{ [key: string]: BrowserJsonValue }> =
   z.record(z.string(), z.json());
 
-/**
- * For new actions only: legacy members retain their audience schemas above.
- * Append `definition.ruleEntry` to both validators' extra list to register its
- * cross-field rules without editing either validator.
- */
 export function defineBrowserAction<
   TType extends string,
   TFields extends Record<string, z.ZodType>,
@@ -1932,7 +1974,6 @@ export function defineBrowserAction<
   };
 }
 
-/** Additional DispatchAction fields, derived from the same action shapes. */
 export function browserPointerViewportJsonSchemaProperties(): {
   [key: string]: BrowserJsonValue;
 } {
@@ -1959,12 +2000,10 @@ export function browserPointerViewportJsonSchemaProperties(): {
 }
 
 function jsonSchemaRecord(value: unknown): { [key: string]: BrowserJsonValue } {
-  // Zod includes its standard-schema adapter as functions; JSON transport omits it.
   const serialized: unknown = JSON.parse(JSON.stringify(value));
   return browserJsonSchema.parse(serialized);
 }
 
-/** Transfer filters apply only to their action, not other actions' status/kind fields. */
 export function browserTransferJsonSchemaRules(): BrowserJsonValue[] {
   const rules: BrowserJsonValue[] = [
     {
@@ -2043,7 +2082,6 @@ export const browserUploadWaitJsonSchema: {
   additionalProperties: false,
 };
 
-/** The download and upload conditions are exclusive, like locator/text/URL/load state. */
 export function browserWaitForJsonSchemaRules(
   waitTypes: string[] = ['browser.wait_for'],
 ): BrowserJsonValue[] {

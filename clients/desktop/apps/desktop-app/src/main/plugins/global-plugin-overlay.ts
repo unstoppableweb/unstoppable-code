@@ -4,12 +4,20 @@ import type {
   PreferencesData,
 } from '@canopy/desktop-shared/types';
 import { hasAnySelections } from '@canopy/desktop-shared/types';
+import { isCuratedPluginMarketplaceId } from '@canopy/protocol/plugins';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import {
+  accountMcpConnectionForRef,
+  chatInheritsProjectDefaults,
   chatSurfaceUsesGlobalPluginDefaults,
+  accountMcpPinnedServerKey,
+  legacyAccountMcpConnectionId,
   effectiveChatPluginSelections,
+  effectiveGlobalPluginSelections,
+  effectivePluginSelections,
   normalizePluginSelectionTombstones,
   splitChosenChatPluginSelections,
+  VISUALIZE_DEFAULT,
 } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import {
   DEFAULT_PREFERENCES,
@@ -17,10 +25,14 @@ import {
 } from '../lib/preferences-store';
 import { readProjectPluginDefaults } from '../lib/workspace-persistence';
 import {
+  loadAccountMcpRefConnections,
   normalizeAccountMcpSelections,
   normalizeAccountMcpTombstones,
 } from '../mcp/account-catalog';
+import { isChatTabFieldUnread } from '../canopy-runtime/daemon-chat-tab-fields';
 import { readPersistedChatPluginInheritance } from '../lib/chat-tabs-reader';
+import { readChatAuthorizationFacts } from '../services/chat-authorization-facts';
+import type { AuthorizationFactsReadOptions } from '../canopy-runtime/daemon-chat-authorization-facts-route';
 import { pluginDefaultsWorkspaceId } from './plugin-defaults-revision';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import {
@@ -28,51 +40,36 @@ import {
   type ProjectPluginDefaults,
 } from './project-plugin-defaults-cache';
 import type { ConnectorScope } from '@canopy/desktop-shared/lib/connector-scope';
+import type { PickLayers } from './gone-picks';
 import {
   resolveCachedConnectorScope,
   resolveConnectorScope,
 } from './connector-scope';
 import { withOnlyAllowedOrganizationRefs } from '@canopy/desktop-shared/lib/organization-capabilities';
 import { organizationLayerForWorkspace } from '../organization-capabilities/service';
+import {
+  chatVisualsPromptEligible,
+  IMPLICIT_VISUALIZE_ONLY,
+  type ChatVisualsEligibility,
+} from '../lib/chat-visuals-feature-flag';
+import { isCoworkWorkspace } from '../lib/workspace-registry';
+
+type SessionHarness = 'claude' | 'codex' | 'cursor' | 'opencode';
 
 export interface ChatPluginOverlayTarget {
   projectId: string;
   worktreeId: string;
   chatId: string;
-  /**
-   * An automation's turn: it inherits none of the accounts an "All projects"
-   * fill put in the project (CAN-10104). A session passes its own options,
-   * which carry it.
-   */
+  providerType?: string;
+  assistantMode?: ChatVisualsEligibility['assistantMode'];
   accountResolution?: 'unattended';
 }
 
-/**
- * Overlay opt-in for {@link resolveEffectiveChatPluginSelections}. `true`
- * reads the chat's persisted tombstones and layering stamp from its tab file;
- * an object supplies either of them instead (a not-yet-persisted update), and
- * whatever it leaves out is still read. `{ draft: true }` resolves a draft for
- * a chat that doesn't exist yet, seeded from its project's defaults (the Home
- * composer): it inherits like a new chat, and every default missing from the
- * draft is turned off, as it is for the chat created from that draft.
- * `false` / `undefined` skips the inherited layers entirely (helper surfaces,
- * pipeline steps, and every surface excluded by
- * `chatSurfaceUsesGlobalPluginDefaults`).
- */
 export type ChatPluginOverlayOptions =
   | boolean
   | {
-      /** Overrides the persisted chat tombstones (in-flight update). */
       chatTombstones?: PluginSelectionTombstones;
-      /** Overrides the persisted stamp; see `chatInheritsProjectDefaults`. */
       inheritsProjectDefaults?: boolean;
-      /**
-       * Read and expose the chat's tombstones even when no default layer
-       * applies. A harness that layers its own inherited plugins on top of
-       * the selection (Cursor's Claude Code plugins) needs what the chat
-       * turned off regardless of the defaults; every other caller keeps the
-       * cheaper path that skips the read.
-       */
       includeChatTombstones?: boolean;
       draft?: never;
     }
@@ -81,59 +78,150 @@ export type ChatPluginOverlayOptions =
 
 export interface EffectiveChatPluginContext {
   selections: ChatTabPluginSelections;
-  /**
-   * Preferences already read while computing the overlay. Callers pass this
-   * into `resolvePlugins` so chat-facing resolution does not immediately
-   * reread the same file.
-   */
   preferences?: PreferencesData;
-  /**
-   * The chat's normalized tombstones, when the overlay was applied. A harness
-   * that layers its own inherited plugins (Cursor's Claude Code plugins)
-   * honors them without rereading the tab file.
-   */
   chatTombstones?: PluginSelectionTombstones;
-  /**
-   * The chat's connector scope (CAN-6231), read when the global layer holds
-   * connectors, the only layer the organization rules act on.
-   */
   connectorScope?: ConnectorScope;
+  defaultsUnread?: true;
+  untouchedAppPlugins?: ReadonlySet<string>;
+  layers?: PickLayers;
 }
 
-/**
- * Computes a chat's effective plugin selections under the inherited
- * default-plugin layers:
- * `local ∪ ((project defaults ∪ (global − project tombstones)) − chat
- * tombstones)`. The project layer is the `defaultPluginSelections` of the
- * chat's workspace (legacy cowork ids mapped), served from memory and
- * invalidated by every write of that workspace's config, so a defaults
- * change reaches existing chats on their next turn without rereading
- * `workspace.json` on every one. A chat written before that layer existed
- * inherits no project layer until it is normalized
- * (`chatInheritsProjectDefaults`). This is the single place the overlay's IO
- * happens — callers gate on `hasAnySelections(result)` and pass the result
- * straight into `resolvePlugins`, so preferences and the chat's tab metadata
- * are each read at most once per resolution.
- *
- * Reads are best-effort: a missing or corrupt file simply contributes no
- * layer or suppression at that level. When the overlay is not requested no
- * extra IO happens at all.
- */
+type PluginRef = ChatTabPluginSelections['pluginRefs'][number];
+
+export const pluginRefKey = (ref: PluginRef): string =>
+  JSON.stringify([ref.marketplaceId, ref.pluginName.toLowerCase()]);
+
+function untouchedAppPlugins(
+  preferences: PreferencesData,
+  chosen: readonly (ChatTabPluginSelections | undefined)[],
+): ReadonlySet<string> {
+  const added = new Set(
+    (preferences.initializedCuratedPluginDefaults ?? []).map((name) =>
+      name.toLowerCase(),
+    ),
+  );
+  const on = (preferences.globalPluginSelections?.pluginRefs ?? []).filter(
+    (ref) => isCuratedPluginMarketplaceId(ref.marketplaceId),
+  );
+  const names = new Set(on.map((ref) => ref.pluginName.toLowerCase()));
+  if (names.size !== added.size || [...names].some((name) => !added.has(name)))
+    return new Set();
+  const elsewhere = new Set(
+    chosen.flatMap((layer) => (layer?.pluginRefs ?? []).map(pluginRefKey)),
+  );
+  return new Set(on.map(pluginRefKey).filter((key) => !elsewhere.has(key)));
+}
+
 export async function resolveEffectiveChatPluginContext(
   localSelections: ChatTabPluginSelections | undefined,
   target: ChatPluginOverlayTarget,
   overlay: ChatPluginOverlayOptions,
+  sessionHarness?: SessionHarness,
+): Promise<EffectiveChatPluginContext> {
+  const pins = (localSelections?.mcpServerRefs ?? []).filter(
+    (ref) =>
+      ref.owner === undefined &&
+      (target.accountResolution === 'unattended'
+        ? legacyAccountMcpConnectionId(ref.serverId) !== undefined
+        : accountMcpPinnedServerKey(ref.serverId) !== undefined),
+  );
+  if (pins.length === 0)
+    return resolveChatPluginLayers(
+      localSelections,
+      target,
+      overlay,
+      sessionHarness,
+    );
+  const connections = await loadAccountMcpRefConnections();
+  const pinnedConfigs = new Set(
+    pins.map((ref) => {
+      const connection = accountMcpConnectionForRef(ref, connections ?? []);
+      if (
+        !connection ||
+        connection.enabled === false ||
+        connection.status !== 'CONNECTED'
+      )
+        throw new Error(
+          'Account MCP connection is unavailable. Connect again.',
+        );
+      return JSON.stringify([connection.serverKey, connection.configId]);
+    }),
+  );
+  const context = await resolveChatPluginLayers(
+    localSelections,
+    target,
+    overlay,
+    sessionHarness,
+  );
+  return {
+    ...context,
+    selections: {
+      ...context.selections,
+      mcpServerRefs: [
+        ...(context.selections.mcpServerRefs ?? []).filter(
+          (ref) =>
+            !pins.some(
+              (pin) =>
+                pin.serverId === ref.serverId && pin.configId === ref.configId,
+            ) &&
+            (ref.owner !== undefined ||
+              !pinnedConfigs.has(JSON.stringify([ref.serverId, ref.configId]))),
+        ),
+        ...pins,
+      ],
+    },
+  };
+}
+
+async function resolveChatPluginLayers(
+  localSelections: ChatTabPluginSelections | undefined,
+  target: ChatPluginOverlayTarget,
+  overlay: ChatPluginOverlayOptions,
+  sessionHarness?: SessionHarness,
 ): Promise<EffectiveChatPluginContext> {
   const local = await normalizeAccountMcpSelections(
     normalizePluginSelections(localSelections),
   );
-  if (!overlay) return { selections: local };
-  // Preferences are best-effort for the overlay, matching the workspace and
-  // chat tombstone reads below. A transient/corrupt preference read must not
-  // prevent an otherwise-local chat from starting.
-  const preferences = await readPreferencesFile().catch(
-    () => DEFAULT_PREFERENCES,
-  );
+  const visualDefault =
+    sessionHarness &&
+    chatVisualsPromptEligible(
+      target.providerType ?? sessionHarness,
+      isCoworkWorkspace(target.projectId) ? 'cowork' : 'worktree',
+      target.assistantMode,
+    )
+      ? VISUALIZE_DEFAULT
+      : undefined;
+  function withVisualDefault(
+    selections: ChatTabPluginSelections,
+    tombstones: (PluginSelectionTombstones | undefined)[] = [],
+  ): ChatTabPluginSelections & { [IMPLICIT_VISUALIZE_ONLY]?: true } {
+    if (!visualDefault) return selections;
+    const merged = effectivePluginSelections(
+      selections,
+      visualDefault,
+      tombstones,
+    );
+    return !hasAnySelections(selections) && merged.pluginRefs.length > 0
+      ? { ...merged, [IMPLICIT_VISUALIZE_ONLY]: true }
+      : merged;
+  }
+  const ownVisual = (
+    ...chosen: (ChatTabPluginSelections | undefined)[]
+  ): string[] => {
+    const picked = new Set(
+      chosen.flatMap((layer) => (layer?.pluginRefs ?? []).map(pluginRefKey)),
+    );
+    return (visualDefault?.pluginRefs ?? [])
+      .map(pluginRefKey)
+      .filter((key) => !picked.has(key));
+  };
+  if (!overlay)
+    return {
+      selections: withVisualDefault(local),
+      ...(visualDefault && { untouchedAppPlugins: new Set(ownVisual(local)) }),
+    };
+  const savedPreferences = await readPreferencesFile().catch(() => undefined);
+  const preferences = savedPreferences ?? DEFAULT_PREFERENCES;
   const global = await normalizeAccountMcpSelections(
     normalizePluginSelections(preferences.globalPluginSelections),
   );
@@ -146,9 +234,6 @@ export async function resolveEffectiveChatPluginContext(
         inheritedProjectPluginDefaults(projectLayer, target.accountResolution),
     ),
   );
-  // The organization's shared set for this workspace (CAN-6237), and the
-  // organization refs a chat here may use (CAN-6240); none outside one.
-  // One read of the workspace's owner serves both organization rules.
   const workspaceScope = chatSurfaceUsesGlobalPluginDefaults(target.projectId)
     ? await resolveCachedConnectorScope(target)
     : undefined;
@@ -156,7 +241,17 @@ export async function resolveEffectiveChatPluginContext(
     pluginDefaultsWorkspaceId(target),
     workspaceScope,
   ).catch(() => undefined);
+  const unreadLayers =
+    savedPreferences === undefined ||
+    projectLayer === undefined ||
+    projectLayer.unread === true ||
+    (organization === undefined &&
+      workspaceScope !== undefined &&
+      workspaceScope.kind !== 'personal')
+      ? { defaultsUnread: true as const }
+      : {};
   if (
+    !visualDefault &&
     !hasAnySelections(global) &&
     !hasAnySelections(projectDefaults) &&
     organization === undefined
@@ -165,13 +260,12 @@ export async function resolveEffectiveChatPluginContext(
       local,
       undefined,
     ).selections;
-    // No layer to subtract from, so the tombstones are not needed here, except
-    // by a harness that subtracts them from its own inherited plugins.
     const wantsTombstones =
       typeof overlay === 'object' &&
       overlay.draft !== true &&
       overlay.includeChatTombstones === true;
-    if (!wantsTombstones) return { selections: allowedLocal, preferences };
+    if (!wantsTombstones)
+      return { selections: allowedLocal, preferences, ...unreadLayers };
     let supplied = overlay.chatTombstones;
     if (supplied === undefined) {
       try {
@@ -182,8 +276,8 @@ export async function resolveEffectiveChatPluginContext(
             target.chatId,
           )
         ).tombstones;
-      } catch {
-        // Unreadable chat state suppresses nothing, as a chat without any.
+      } catch (error) {
+        if (isChatTabFieldUnread(error)) throw error;
       }
     }
     const tombstones = await normalizeAccountMcpTombstones(
@@ -192,6 +286,7 @@ export async function resolveEffectiveChatPluginContext(
     return {
       selections: allowedLocal,
       preferences,
+      ...unreadLayers,
       ...(tombstones ? { chatTombstones: tombstones } : {}),
     };
   }
@@ -209,6 +304,7 @@ export async function resolveEffectiveChatPluginContext(
         : overlay;
   let chatTombstones = supplied.chatTombstones;
   let inheritsProjectDefaults = supplied.inheritsProjectDefaults;
+  let defaultsUnread = false;
   if (
     chatTombstones === undefined ||
     (inheritsProjectDefaults === undefined &&
@@ -222,8 +318,17 @@ export async function resolveEffectiveChatPluginContext(
       );
       chatTombstones ??= persisted.tombstones;
       inheritsProjectDefaults ??= persisted.inheritsProjectDefaults;
-    } catch {
-      // Unreadable chat state suppresses nothing, as a chat without any.
+    } catch (error) {
+      if (isChatTabFieldUnread(error)) {
+        if (
+          typeof overlay === 'object' &&
+          overlay.draft !== true &&
+          overlay.includeChatTombstones
+        )
+          throw error;
+        defaultsUnread = true;
+        inheritsProjectDefaults = false;
+      }
     }
   }
   const normalizedChatTombstones = await normalizeAccountMcpTombstones(
@@ -233,27 +338,46 @@ export async function resolveEffectiveChatPluginContext(
     (global.mcpServerRefs?.length ?? 0) > 0
       ? (workspaceScope ?? (await resolveConnectorScope(target)))
       : undefined;
+  const projectTombstones = await normalizeAccountMcpTombstones(
+    projectLayer?.disabledGlobalPluginSelections,
+  );
+  const selections = effectiveChatPluginSelections({
+    local,
+    projectDefaults:
+      inheritsProjectDefaults === false ? undefined : projectDefaults,
+    global: defaultsUnread ? undefined : global,
+    projectTombstones,
+    chatTombstones: normalizedChatTombstones,
+    ...(connectorScope ? { connectorScope } : {}),
+    ...(organization && inheritsProjectDefaults !== false
+      ? { organization: organization.layer }
+      : {}),
+    ...(organization ? { allowedOrganizationItems: organization.allowed } : {}),
+  });
   return {
-    selections: effectiveChatPluginSelections({
-      local,
-      projectDefaults:
-        inheritsProjectDefaults === false ? undefined : projectDefaults,
-      global,
-      projectTombstones: await normalizeAccountMcpTombstones(
-        projectLayer?.disabledGlobalPluginSelections,
-      ),
-      chatTombstones: normalizedChatTombstones,
-      ...(connectorScope ? { connectorScope } : {}),
-      // Inherited like the project defaults; a chat that opted out of them
-      // gets an organization item only by its own pick.
-      ...(organization && inheritsProjectDefaults !== false
-        ? { organization: organization.layer }
-        : {}),
-      ...(organization
-        ? { allowedOrganizationItems: organization.allowed }
-        : {}),
-    }),
+    selections: defaultsUnread
+      ? selections
+      : withVisualDefault(selections, [
+          projectTombstones,
+          normalizedChatTombstones,
+        ]),
     preferences,
+    layers: {
+      ...(inheritsProjectDefaults !== false && {
+        project: projectDefaults,
+        ...(organization && { organization: organization.layer }),
+      }),
+      ...(!defaultsUnread && { global }),
+    },
+    ...(defaultsUnread ? { defaultsUnread: true as const } : unreadLayers),
+    untouchedAppPlugins: new Set([
+      ...untouchedAppPlugins(preferences, [
+        local,
+        projectDefaults,
+        organization?.layer,
+      ]),
+      ...ownVisual(local, projectDefaults, global, organization?.layer),
+    ]),
     ...(normalizedChatTombstones
       ? { chatTombstones: normalizedChatTombstones }
       : {}),
@@ -261,16 +385,49 @@ export async function resolveEffectiveChatPluginContext(
   };
 }
 
-/**
- * What an unattended send into an existing chat must authorize: `local` plus
- * the project defaults the chat inherits live, less the ones it turned off,
- * resolved like its session resolves them. The global layer is left out, as
- * on every other automation path. When the chat's own state can't be read,
- * nothing is taken as turned off, so every project default is authorized.
- */
+export interface AgentPluginPicks {
+  readonly selections: ChatTabPluginSelections;
+  readonly dropped: ChatTabPluginSelections;
+  withoutTurnedOff(picks: ChatTabPluginSelections): ChatTabPluginSelections;
+}
+
+export async function resolveAgentPluginPicks(
+  agent: ChatTabPluginSelections,
+  target: ChatPluginOverlayTarget,
+  turnedOff: PluginSelectionTombstones | undefined,
+): Promise<AgentPluginPicks> {
+  const picks = await normalizeAccountMcpSelections(
+    normalizePluginSelections(agent),
+  );
+  const workspaceId = pluginDefaultsWorkspaceId(target);
+  const [organization, projectLayer, chatTombstones] = await Promise.all([
+    resolveConnectorScope(target).then((scope) =>
+      organizationLayerForWorkspace(workspaceId, scope),
+    ),
+    readProjectPluginDefaults(workspaceId),
+    normalizeAccountMcpTombstones(
+      normalizePluginSelectionTombstones(turnedOff),
+    ),
+  ]);
+  const projectTombstones = await normalizeAccountMcpTombstones(
+    projectLayer.disabledGlobalPluginSelections,
+  );
+  const withoutTurnedOff: AgentPluginPicks['withoutTurnedOff'] = (chosen) =>
+    effectiveGlobalPluginSelections(chosen, [
+      projectTombstones,
+      chatTombstones,
+    ]);
+  const { selections, dropped } = withOnlyAllowedOrganizationRefs(
+    picks,
+    organization?.allowed,
+  );
+  return { selections, dropped, withoutTurnedOff };
+}
+
 export async function resolveBackgroundChatPluginSelections(
   local: ChatTabPluginSelections | undefined,
   target: ChatPluginOverlayTarget,
+  options?: AuthorizationFactsReadOptions,
 ): Promise<ChatTabPluginSelections | undefined> {
   if (!chatSurfaceUsesGlobalPluginDefaults(target.projectId)) return local;
   let projectLayer: ProjectPluginDefaults | undefined;
@@ -285,8 +442,6 @@ export async function resolveBackgroundChatPluginSelections(
     projectLayer &&
       inheritedProjectPluginDefaults(projectLayer, target.accountResolution),
   );
-  // The organization's shared set and what organization refs a run here may
-  // use (CAN-6237, CAN-6240), as a chat's turn resolves them.
   const organization = await organizationLayerForWorkspace(
     pluginDefaultsWorkspaceId(target),
     await resolveCachedConnectorScope(target),
@@ -295,27 +450,24 @@ export async function resolveBackgroundChatPluginSelections(
     return local
       ? withOnlyAllowedOrganizationRefs(local, undefined).selections
       : local;
-  const inheritance = await readPersistedChatPluginInheritance(
+  const chat = await readChatAuthorizationFacts(
     target.projectId,
     target.worktreeId,
     target.chatId,
+    options,
   ).catch(() => undefined);
-  const inherits = inheritance?.inheritsProjectDefaults !== false;
+  const inherits = chatInheritsProjectDefaults(chat);
   return effectiveChatPluginSelections({
     local,
     projectDefaults: inherits ? projectDefaults : undefined,
-    chatTombstones: normalizePluginSelectionTombstones(inheritance?.tombstones),
+    chatTombstones: normalizePluginSelectionTombstones(
+      chat?.disabledGlobalPluginSelections,
+    ),
     ...(organization && inherits ? { organization: organization.layer } : {}),
     ...(organization ? { allowedOrganizationItems: organization.allowed } : {}),
   });
 }
 
-/**
- * The defaults an automation's chat inherits from the project `projectId` (a
- * legacy Chat project id maps to its workspace): none of the accounts an "All
- * projects" fill put there (CAN-10104). Its checks read them here, as its
- * session does; undefined when there are none.
- */
 export async function readAutomationProjectDefaults(
   projectId: string,
 ): Promise<ChatTabPluginSelections | undefined> {
@@ -326,10 +478,6 @@ export async function readAutomationProjectDefaults(
   return defaults && hasAnySelections(defaults) ? defaults : undefined;
 }
 
-/**
- * Selection-only convenience wrapper for callers that do not continue into
- * `resolvePlugins` (primarily focused overlay tests).
- */
 export async function resolveEffectiveChatPluginSelections(
   localSelections: ChatTabPluginSelections | undefined,
   target: ChatPluginOverlayTarget,

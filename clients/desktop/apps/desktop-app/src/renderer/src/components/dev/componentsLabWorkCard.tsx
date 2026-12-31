@@ -41,7 +41,6 @@ const LONG_ROWS: readonly WorkCardRow[] = [
   },
 ];
 
-/** The inline work card (CAN-8874) in every status and layout it can show. */
 export function WorkCardSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

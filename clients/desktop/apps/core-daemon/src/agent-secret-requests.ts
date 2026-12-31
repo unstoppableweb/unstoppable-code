@@ -9,19 +9,16 @@ import {
 } from '@canopy/core-runtime';
 import {
   AGENT_SECRET_HOST_GRANT,
+  CORE_AGENT_SECRET_GUARD_SCHEDULES_REVISION,
   CORE_AGENT_SECRET_INSTRUCTION_DEFINITIONS as definitions,
   type CanopySchemaOutput,
 } from '@canopy/protocol/canopy-core';
+import type { DaemonSecretGuard } from './agent-secret-guard';
 
-// The same 59-minute limit as the person-only AskUserQuestion wait.
 const ASK_USER_TIMEOUT_MS = 59 * 60_000;
 const RESERVATION_MS = 60_000;
-// Waits are capped separately so lost launch closes can never starve them.
 const MAX_WAITS = 1024;
-// One launch per scope is kept; this bounds scopes per lease.
 const MAX_LAUNCHES = 1024;
-// A launch whose close was lost leaves after a day; the desktop attaches a
-// fresh one when a restart finds its handle gone.
 const LAUNCH_TTL_MS = 24 * 60 * 60_000;
 
 type Handlers = CanopyDispatcherInstructionHandlerMap<typeof definitions>;
@@ -43,7 +40,6 @@ type Owner = {
 type Delivery = {
   ticket: string;
   timer: NodeJS.Timeout;
-  /** Set once `take` cleared native storage; `commit` needs it. */
   taken: boolean;
   outcome: Outcome;
   expires: number;
@@ -58,7 +54,6 @@ type Entry = {
 );
 
 function refuse(): never {
-  // Indistinguishable missing, wrong-owner, expired and consumed handles.
   throw new CanopyOperationError({
     kind: 'permission_denied',
     message: 'Secret request refused.',
@@ -106,8 +101,11 @@ function matches(
   );
 }
 
-/** One instance per daemon. All changes to a wait are synchronous. Nothing is replayable. */
-export function createAgentSecretBroker(now: () => number = Date.now): {
+export function createAgentSecretBroker(
+  now: () => number = Date.now,
+  guard?: Pick<DaemonSecretGuard, 'sync' | 'leaseEnded'>,
+  noneSaved: () => Promise<boolean> = () => Promise.resolve(false),
+): {
   module: RuntimeModule;
   handlers: Handlers;
   leaseEnded: (id: string) => void;
@@ -140,8 +138,6 @@ export function createAgentSecretBroker(now: () => number = Date.now): {
     ).unref();
     return { handle };
   }
-  // An untaken reservation can be retried until the original wait ends.
-  // Once taken, native storage may hold the answer. Never reopen that wait.
   function expireDelivery(handle: string, entry: Entry): void {
     if (entry.kind !== 'wait' || !entry.delivery) return;
     if (entry.delivery.taken) {
@@ -191,11 +187,8 @@ export function createAgentSecretBroker(now: () => number = Date.now): {
       }),
     'core.agent.secretRequest.submit': (params, context) => {
       const entry = lookup(params, context);
-      // A resubmit replaces an answer the desktop never took (its reply was
-      // lost), voiding the earlier ticket; a taken answer is final.
       if (entry.kind !== 'wait' || entry.delivery?.taken) refuse();
       const { fields } = entry.request;
-      // Names only: the values stay in the desktop process (CAN-9909).
       const { entered, useHeld, held } = params;
       const requested = new Set(fields.map((field) => field.name));
       if (
@@ -246,9 +239,6 @@ export function createAgentSecretBroker(now: () => number = Date.now): {
     },
     'core.agent.secretRequest.decline': (params, context) => {
       const entry = lookup(params, context);
-      // A staged answer the desktop never took (its reply or `take` was
-      // lost) may still be declined, so the wait always has an end. Once
-      // taken, native storage may hold the values: only commit or close.
       if (entry.kind !== 'wait' || entry.delivery?.taken) refuse();
       drop(params.handle);
       return {
@@ -266,8 +256,6 @@ export function createAgentSecretBroker(now: () => number = Date.now): {
     },
     'core.agent.managedSecrets.attach': ({ scope }, context) => {
       const session = owner(context);
-      // A replacement process supersedes its predecessor even if the native
-      // dispose notification was lost.
       for (const [handle, entry] of entries) {
         if (
           entry.kind === 'launch' &&
@@ -282,6 +270,14 @@ export function createAgentSecretBroker(now: () => number = Date.now): {
       drop(params.handle);
       return { restart: true };
     },
+    'core.agent.secretGuard.sync': async (params, context) => {
+      owner(context);
+      if (!guard) refuse();
+      const readable =
+        params.readable || (await noneSaved().catch(() => false));
+      guard.sync({ ...params, readable }, owner(context).lease);
+      return {};
+    },
   };
   return {
     handlers,
@@ -289,9 +285,14 @@ export function createAgentSecretBroker(now: () => number = Date.now): {
       name: 'core.agent.secretRequest',
       plane: 'core',
       definitions: { queries: {}, instructions: definitions, streams: {} },
+      schemaRevisions: {
+        'core.agent.secretGuard.sync':
+          CORE_AGENT_SECRET_GUARD_SCHEDULES_REVISION,
+      },
       handlers: { queries: {}, instructions: handlers, streams: {} },
     }),
     leaseEnded: (id): void => {
+      guard?.leaseEnded(id);
       for (const [handle, entry] of entries)
         if (entry.owner.lease === id) drop(handle);
     },

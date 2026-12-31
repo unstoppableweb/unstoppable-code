@@ -115,7 +115,6 @@ async function checkPayload(
     refuse(`missing or replaced retained payload ${receipt.operationId}`);
 }
 
-/** Called only by the relocation worker after acquiring cold-exclusive root ownership. */
 export async function normalizeInternalRootArchiveRecovery(
   root: string,
 ): Promise<void> {
@@ -128,7 +127,6 @@ export async function normalizeInternalRootArchiveRecovery(
     await store.normalizeWorkspace(workspaceId);
 }
 
-/** Freeze retained payloads and effect-free cancelled intents under cold-exclusive ownership. */
 export async function freezeInternalRootArchiveRecovery(
   root: string,
 ): Promise<string | undefined> {
@@ -157,7 +155,6 @@ export async function freezeInternalRootArchiveRecovery(
           if (!isDeepStrictEqual(receipt, parsed))
             refuse('receipt changed during qualification');
           await checkPayload(root, receipt);
-          // Tombstones are historical evidence and confer no repository deletion rights.
           if (receipt.retention !== 'deleted')
             for (const repo of receipt.repositories.filter(
               (repo) =>
@@ -245,7 +242,6 @@ export function internalRootArchiveRecoveryRepositories(
     });
 }
 
-/** Historical holds stay exact; cancelled intents follow the projected live source journals. */
 export async function relocateInternalRootArchiveRecovery(
   transition: RelocationTransition,
   workingRoot: string,
@@ -276,7 +272,6 @@ export async function relocateInternalRootArchiveRecovery(
     const sourceStore = new ArchiveRecoveryStore(source);
     for (const { raw } of evidence.receipts) {
       const original = parseReceipt(raw);
-      // Source remains the immutable restore image, including retired journal preimages.
       if (
         (await readFile(
           join(sourceStore.directory(original), 'receipt.json'),

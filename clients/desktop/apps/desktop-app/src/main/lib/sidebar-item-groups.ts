@@ -3,7 +3,6 @@ import { getSidebarItemGroupsFilePath } from './paths';
 import { writeFileAtomically } from './atomic-file';
 import { logMainProcessWarn } from './main-process-logging';
 
-// Electron main stays the sidecar's writer; the store lives in core-runtime.
 configureSidebarGroupSidecarStore({
   sidecarPath: (workspaceId) => getSidebarItemGroupsFilePath(workspaceId),
   writeFileAtomically: (path, text, options) =>

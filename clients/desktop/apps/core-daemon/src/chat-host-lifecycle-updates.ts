@@ -1,35 +1,22 @@
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import { hasChatPersistentEffort } from '@canopy/core-runtime/node/chat/state/lib/chat-set-model-reducer';
 import { withTurnEnd } from '@canopy/core-runtime/node/chat/state/lib/chat-turn-ends';
 import { isFileDiffContextShape } from '@canopy/core-runtime/review';
-import type { CanopyInstructionParams } from '@canopy/protocol/canopy-core';
+import {
+  CORE_CHAT_INITIAL_TITLE_CLOSED,
+  CORE_CHAT_INSTRUCTIONS_CLOSED,
+  CORE_CHAT_MAX_PENDING_SYSTEM_INSTRUCTIONS,
+  type CanopyInstructionParams,
+} from '@canopy/protocol/canopy-core';
 import { codexSpeedFastMode, isCodexSpeed } from '@canopy/protocol/codex-speed';
 import { isThinkingLevel } from '@canopy/protocol/thinking';
-import { normalizeChatTabPluginSelections } from '@canopy/core-runtime/node/preferences/domain';
-import { getProviderForModel } from './chat-repository-port';
-
-/**
- * The `core.chat.update` actions CAN-9199 S28 adds to the daemon chat host
- * (`chat-host-lifecycle.ts`), as pure chat state commits that match the
- * desktop core's `ChatStateService`:
- *
- * - `chat.patch_tab_settings` for the metadata, plan, thinking and speed
- *   fields whose whole effect is the chat state commit
- *   (`DAEMON_CHAT_PATCH_SERVED_FIELDS`). Every other field, a file ref and
- *   the plan/plugin expectations refuse `details.reason: 'unserved'` and
- *   name the fields: their effects (auto-archive turn ownership, plan
- *   proposals and plan files, plugin auth routes, provider sessions, credit
- *   routing, file roots) live in Electron main. The desktop guards that
- *   answer `rejected` for `approvalMode`, `role` and `autoArchiveTurnId`
- *   answer the same here.
- * - `chat.set_approval_mode`, the desktop's `setApprovalMode` commit.
- * - `chat.reject_plan_implementation_delivery`, the desktop's
- *   `recordTerminalPlanImplementation(..., 'failed', { pendingOnly })`.
- *
- * CAN-9199 B2-B: a live session's view of a changed setting (plan mode,
- * thinking, speed, plugins, approval mode) reaches it through the lifecycle
- * module's `DaemonChatLiveSessions` port; a plugin selection change, whose
- * effect is the live session's tools, refuses without that port.
- */
+import { normalizePluginSelectionTombstones } from '@canopy/core-runtime/node/workspace/plugin-selection-tombstones';
+import { desktopSharedPluginSelectionsNormalizer } from './canopy-json-source';
+import { readHeldSettings } from './chat-host-lifecycle-settings';
+import {
+  getProviderForModel,
+  isChatTabPluginSelections,
+} from './chat-repository-port';
 
 type UpdateParams = CanopyInstructionParams<'core.chat.update'>;
 type UpdateAction = UpdateParams['action'];
@@ -41,6 +28,10 @@ export type RejectPlanDeliveryAction = Extract<
   UpdateAction,
   { type: 'chat.reject_plan_implementation_delivery' }
 >;
+export type CommitInitialTitleAction = Extract<
+  UpdateAction,
+  { type: 'chat.commit_initial_title' }
+>;
 type ChatState = Awaited<ReturnType<ChatStateV2Repository['getState']>>;
 type PersistedTab = ChatState['tabsFile']['tabs'][number];
 type ChatMutation = Parameters<ChatStateV2Repository['transact']>[1][number];
@@ -49,28 +40,46 @@ type MetadataPatch = Extract<
   { type: 'tab.metadata_patched' }
 >['patch'];
 
-/**
- * The settings fields the daemon commits. Each is a plain tab field the
- * desktop's `patchTabSettings` writes as sent, with no effect outside the
- * commit for a local caller.
- */
 export const DAEMON_CHAT_PATCH_SERVED_FIELDS = [
+  'agentArtifactCarryByTurn',
+  'aiCreditsRouting',
   'attentionDismissedAt',
+  'autoArchive',
+  'billingExplicitlyChosen',
   'codexFastModeEnabled',
   'customTitle',
   'deferredToolsAllowed',
   'description',
+  'disabledGlobalPluginSelections',
   'fileDiffContext',
   'fileViewMode',
+  'globalInstructionsSnapshot',
+  'hasOutstandingProposal',
   'interfaceMode',
+  'latestRevisionNumber',
+  'model',
   'modelConfig',
+  'modelExplicitlyChosen',
+  'modelSelectionMode',
+  'pendingPlanExit',
+  'pendingPlanExitRequestId',
+  'pendingRevertAttachmentPath',
+  'pendingSystemInstructions',
   'pinned',
   'planMode',
   'pluginSelections',
   'proposalMode',
+  'providerType',
+  'scheduledSendDraft',
+  'sdkSessionId',
   'selectedRepoId',
+  'sharedRun',
+  'subscriptionBillingOverride',
   'thinkingLevel',
   'title',
+  'trackedPlanId',
+  'trackedPlanReviewStatus',
+  'trackedPlanSource',
   'unread',
 ] as const;
 
@@ -78,7 +87,6 @@ const SERVED_FIELDS: ReadonlySet<string> = new Set(
   DAEMON_CHAT_PATCH_SERVED_FIELDS,
 );
 
-/** The desktop's rejected reasons for main-owned metadata, verbatim. */
 export const REASON_APPROVAL_MODE_PATCH =
   'Approval mode changes only through chat.set_approval_mode.';
 export const REASON_ROLE_PATCH =
@@ -93,22 +101,33 @@ export const DAEMON_CHAT_PATCH_GUARD_REASONS = [
 
 type FileDiffContext = NonNullable<MetadataPatch['fileDiffContext']>;
 
-/** The desktop's file diff context check (`isFileDiffContext`). */
 function isFileDiffContext(value: unknown): value is FileDiffContext {
   return isFileDiffContextShape(value);
 }
 
-/** Bound on a free-text field, as the desktop's command validation. */
+export const REASON_PLUGIN_SESSION_CHANGED =
+  'Chat changed while tools were being updated';
+
+function comparesSession(patch: PatchTabSettingsAction['patch']): boolean {
+  return (
+    patch.pluginSelections !== undefined &&
+    typeof patch.sdkSessionId === 'string'
+  );
+}
+
+export function pluginSessionChanged(
+  tab: Pick<PersistedTab, 'sdkSessionId'>,
+  { patch }: PatchTabSettingsAction,
+): boolean {
+  return comparesSession(patch) && tab.sdkSessionId !== patch.sdkSessionId;
+}
+
 const MAX_TEXT_LENGTH = 512 * 1024;
 
 function hasOwn(value: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(value, key);
 }
 
-/**
- * The desktop's guards on main-owned metadata, in its order. A trusted
- * caller can reach them past the wire schema; the answer is `rejected`.
- */
 export function mainOwnedPatchReason(
   action: PatchTabSettingsAction,
 ): string | undefined {
@@ -120,7 +139,6 @@ export function mainOwnedPatchReason(
   return undefined;
 }
 
-/** The patch's fields and expectations whose effects live in Electron main. */
 export function unservedPatchFields(action: PatchTabSettingsAction): string[] {
   const guarded = new Set(['approvalMode', 'role', 'autoArchiveTurnId']);
   return [
@@ -128,26 +146,27 @@ export function unservedPatchFields(action: PatchTabSettingsAction): string[] {
       .filter((key) => !SERVED_FIELDS.has(key) && !guarded.has(key))
       .sort()
       .map((key) => `action.patch.${key}`),
-    ...(
-      [
-        'fileRef',
-        'expectedPendingPlanExitRequestId',
-        'expectedTrackedPlanRevision',
-        'expectedPluginSelections',
-      ] as const
-    )
-      .filter((field) => action[field] !== undefined)
-      .map((field) => `action.${field}`),
   ];
 }
 
-/** Returns the reason a served patch is invalid, or undefined. */
 export function invalidPatchReason(
   action: PatchTabSettingsAction,
 ): string | undefined {
   const { patch } = action;
-  // As the desktop's command validation: a title is a non-empty bounded
-  // string, a description may be empty.
+  if (
+    action.appendedSystemInstruction !== undefined &&
+    (Object.keys(patch).length > 0 || action.fileRef !== undefined)
+  )
+    return 'action.appendedSystemInstruction must be the only change.';
+  if (action.expectedPluginSelections !== undefined) {
+    if (!isChatTabPluginSelections(action.expectedPluginSelections))
+      return 'command.expectedPluginSelections is malformed.';
+    if (
+      patch.pluginSelections !== undefined &&
+      !isChatTabPluginSelections(patch.pluginSelections)
+    )
+      return 'command.patch.pluginSelections is malformed.';
+  }
   if (
     patch.title !== undefined &&
     (patch.title.length === 0 || patch.title.length > MAX_TEXT_LENGTH)
@@ -163,14 +182,26 @@ export function invalidPatchReason(
     !isFileDiffContext(patch.fileDiffContext)
   )
     return 'action.patch.fileDiffContext is invalid.';
+  const choosesPersistent = hasChatPersistentEffort(patch);
   if (
+    !choosesPersistent &&
     patch.thinkingLevel !== undefined &&
     !isThinkingLevel(patch.thinkingLevel)
   )
     return 'action.patch.thinkingLevel is unsupported.';
+  if (
+    patch.disabledGlobalPluginSelections !== undefined &&
+    patch.disabledGlobalPluginSelections !== null &&
+    (typeof patch.disabledGlobalPluginSelections !== 'object' ||
+      Array.isArray(patch.disabledGlobalPluginSelections))
+  )
+    return 'action.patch.disabledGlobalPluginSelections is invalid.';
+  const held = readHeldSettings(patch);
+  if (held.invalid !== undefined) return held.invalid;
   const config = patch.modelConfig;
   if (config) {
     if (
+      !choosesPersistent &&
       config.thinkingLevel !== undefined &&
       config.thinkingLevel !== null &&
       !isThinkingLevel(config.thinkingLevel)
@@ -188,23 +219,55 @@ export function invalidPatchReason(
   return undefined;
 }
 
-/**
- * The served patch as the desktop commits it for a local caller: the fields
- * as sent, and a set custom title (or a cleared one over a set title)
- * closes the automatic title.
- */
+const REASON_INSTRUCTIONS_FULL =
+  'This chat already has as many waiting instructions as it can hold.';
+
+export function appendInstructionMutations(
+  tab: PersistedTab,
+  instruction: NonNullable<PatchTabSettingsAction['appendedSystemInstruction']>,
+): ChatMutation[] | string {
+  if (tab.readOnly === true || tab.kind === 'file')
+    return CORE_CHAT_INSTRUCTIONS_CLOSED;
+  const waiting = tab.pendingSystemInstructions ?? [];
+  if (waiting.some(({ id }) => id === instruction.id)) return [];
+  if (waiting.length >= CORE_CHAT_MAX_PENDING_SYSTEM_INSTRUCTIONS)
+    return REASON_INSTRUCTIONS_FULL;
+  return [
+    {
+      type: 'tab.metadata_patched',
+      tabId: tab.id,
+      patch: { pendingSystemInstructions: [...waiting, instruction] },
+    },
+  ];
+}
+
 export function patchMutation(
   tab: PersistedTab,
   action: PatchTabSettingsAction,
+  remote: Pick<
+    PersistedTab,
+    'pluginSelections' | 'pendingSystemInstructions'
+  > = {},
+  fileRefPath?: string,
 ): ChatMutation {
   const { patch } = action;
+  const title =
+    patch.title ??
+    (tab.kind === 'file' && fileRefPath !== undefined
+      ? action.fileRef?.relativePath.split('/').pop()
+      : undefined);
   const closesTitle =
     Boolean(patch.customTitle?.trim()) ||
     (patch.customTitle === null && Boolean(tab.customTitle?.trim()));
   const fileDiffContext = patch.fileDiffContext;
-  // Each served field, copied by name: a field outside the served set never
-  // reaches the commit, whatever the caller sent.
+  const choosesEffort =
+    patch.modelConfig?.thinkingLevel !== undefined &&
+    patch.modelConfig.thinkingLevel !== null &&
+    tab.defaultStampModel !== undefined &&
+    !tab.modelExplicitlyChosen;
+  const held = readHeldSettings(patch);
   const metadata: MetadataPatch = {
+    ...(held.invalid === undefined && held.fields),
     ...(patch.attentionDismissedAt !== undefined && {
       attentionDismissedAt: patch.attentionDismissedAt,
     }),
@@ -222,6 +285,7 @@ export function patchMutation(
     }),
     ...(fileDiffContext !== undefined &&
       isFileDiffContext(fileDiffContext) && { fileDiffContext }),
+    ...(fileRefPath !== undefined && { filePath: fileRefPath }),
     ...(patch.fileViewMode !== undefined && {
       fileViewMode: patch.fileViewMode,
     }),
@@ -231,12 +295,21 @@ export function patchMutation(
     ...(patch.modelConfig !== undefined && {
       modelConfig: servedModelConfig(patch.modelConfig),
     }),
+    ...(patch.modelSelectionMode !== undefined && {
+      modelSelectionMode: patch.modelSelectionMode,
+    }),
     ...(patch.pinned !== undefined && { pinned: patch.pinned }),
     ...(patch.planMode !== undefined && { planMode: patch.planMode }),
     ...(patch.pluginSelections !== undefined && {
-      pluginSelections: normalizeChatTabPluginSelections(
-        patch.pluginSelections,
-      ),
+      pluginSelections:
+        remote.pluginSelections ??
+        desktopSharedPluginSelectionsNormalizer(patch.pluginSelections),
+    }),
+    ...(patch.disabledGlobalPluginSelections !== undefined && {
+      disabledGlobalPluginSelections:
+        normalizePluginSelectionTombstones(
+          patch.disabledGlobalPluginSelections,
+        ) ?? null,
     }),
     ...(patch.proposalMode !== undefined && {
       proposalMode: patch.proposalMode,
@@ -248,14 +321,17 @@ export function patchMutation(
       isThinkingLevel(patch.thinkingLevel) && {
         thinkingLevel: patch.thinkingLevel,
       }),
-    ...(patch.title !== undefined && { title: patch.title }),
+    ...(choosesEffort && { thinkingLevelExplicit: true }),
+    ...(title !== undefined && { title }),
     ...(patch.unread !== undefined && { unread: patch.unread }),
     ...(closesTitle && { automaticTitleState: 'closed' }),
+    ...(remote.pendingSystemInstructions !== undefined && {
+      pendingSystemInstructions: remote.pendingSystemInstructions,
+    }),
   };
   return { type: 'tab.metadata_patched', tabId: action.tabId, patch: metadata };
 }
 
-/** A validated model config with its thinking level narrowed. */
 function servedModelConfig(
   config: NonNullable<PatchTabSettingsAction['patch']['modelConfig']>,
 ): NonNullable<MetadataPatch['modelConfig']> {
@@ -273,12 +349,68 @@ function isTerminalBackedInterfaceMode(
   return mode === 'claude-code' || mode === 'auto';
 }
 
-/**
- * The desktop's `recordTerminalPlanImplementation` for a failed delivery
- * with `pendingOnly`: it settles only the exact managed-terminal attempt
- * that is still starting, and never ends a newer turn. `matched` reports
- * whether the attempt was found.
- */
+export const REASON_INITIAL_TITLE_CLOSED = CORE_CHAT_INITIAL_TITLE_CLOSED;
+
+function hasPlaceholderTitle(title: string | null | undefined): boolean {
+  const normalized = (title ?? '').trim().toLowerCase();
+  return normalized === '' || normalized === 'new chat';
+}
+
+export function initialTitleOpen(
+  tab: Pick<
+    PersistedTab,
+    | 'customTitle'
+    | 'description'
+    | 'title'
+    | 'automaticTitleState'
+    | 'kind'
+    | 'readOnly'
+  >,
+): boolean {
+  return (
+    tab.kind !== 'file' &&
+    tab.readOnly !== true &&
+    tab.automaticTitleState !== 'closed' &&
+    !tab.customTitle?.trim() &&
+    !tab.description?.trim() &&
+    (tab.automaticTitleState === 'pending' || hasPlaceholderTitle(tab.title))
+  );
+}
+
+export function initialTitleMutations(
+  current: ChatState,
+  action: CommitInitialTitleAction,
+): ChatMutation[] | 'not_found' | 'closed' {
+  const description = action.description.trim();
+  const live = current.tabsFile.tabs.find(({ id }) => id === action.tabId);
+  const archived = live
+    ? undefined
+    : current.archivesFile.archived.find(
+        (entry) => entry.tab.id === action.tabId,
+      );
+  const tab = live ?? archived?.tab;
+  if (!tab) return 'not_found';
+  if (!description || !initialTitleOpen(tab)) return 'closed';
+  if (live)
+    return [
+      {
+        type: 'tab.metadata_patched',
+        tabId: action.tabId,
+        patch: { description, automaticTitleState: 'closed' },
+      },
+    ];
+  if (!archived) return 'not_found';
+  return [
+    {
+      type: 'archive.upserted',
+      entry: {
+        ...archived,
+        tab: { ...archived.tab, description, automaticTitleState: 'closed' },
+      },
+    },
+  ];
+}
+
 export function rejectPlanDeliveryMutations(
   current: ChatState,
   action: RejectPlanDeliveryAction,
@@ -319,8 +451,6 @@ export function rejectPlanDeliveryMutations(
           ),
         },
       },
-      // `pendingOnly` admits only the starting attempt as the active turn,
-      // so the end never reaches a newer turn.
       {
         type: 'runtime.patched',
         chatId: tab.id,

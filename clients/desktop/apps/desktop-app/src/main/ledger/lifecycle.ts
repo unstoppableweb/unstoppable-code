@@ -7,10 +7,7 @@ import type {
   LedgerStartupPassOutcome,
   LedgerWorkspaceCapture,
 } from '@canopy/core-runtime/node/ledger/lifecycle';
-import type {
-  LedgerContainer,
-  LedgerLifecycleNotice,
-} from '@canopy/protocol/canopy-core';
+import type { LedgerLifecycleNotice } from '@canopy/protocol/canopy-core';
 import { statLedgerDatabaseOnDaemon } from './daemon-ledger-route';
 import {
   captureLedgerWorkspaceOnDaemon,
@@ -28,18 +25,7 @@ export type {
   LedgerWorkspaceCapture,
 };
 
-/*
- * The Agent Ledger lifecycle's participants, as main's services call them
- * (CAN-9905 LG-3b, Ruling 16:18 UK Dec 14). The lifecycle runs on core-daemon
- * over the store it alone writes; each participant here sends its notice
- * there and keeps the contract it had in process: it returns at once, never
- * throws, and the daemon's startup pass settles whatever a notice missed.
- * Notices leave in the order they were given.
- */
-
-/** How long a host waits on the intent write when it refuses without it. */
 export const LEDGER_INTENT_REFUSING_WAIT_MS = 5_000;
-/** The daemon's own bound on a host read, plus one round trip. */
 const DAEMON_WAIT_MS = 2_000;
 const DEFAULT_INTENT_WAIT_MS = 500;
 
@@ -112,13 +98,6 @@ export function notifyLedgerContainerPurged(
   notify({ kind: 'purged', incarnation: incarnation(purged) });
 }
 
-export function notifyLedgerContainerRemovedExternally(
-  container: LedgerContainer,
-  containerCreatedAt: string | null,
-): void {
-  notify({ kind: 'removedExternally', container, containerCreatedAt });
-}
-
 export function notifyLedgerWorkspaceDeleted(
   capture: LedgerWorkspaceCapture | null,
 ): void {
@@ -135,7 +114,6 @@ async function recordIntent(
   to: LedgerContainerIncarnation,
   waitMs: number | undefined,
 ): Promise<LedgerIntentRecording> {
-  // Earlier notices first: an intent never overtakes the notice before it.
   await notices;
   return within(
     recordLedgerIntentOnDaemon(
@@ -149,7 +127,6 @@ async function recordIntent(
   );
 }
 
-/** See the daemon's lifecycle: `recorded` or `not_needed` is safe to rely on. */
 export function recordLedgerRestoreIntent(
   archived: LedgerContainerIncarnation,
   restored: LedgerContainerIncarnation,
@@ -166,7 +143,6 @@ export function recordLedgerMoveIntent(
   return recordIntent('move', from, to, options.waitMs);
 }
 
-/** A workspace's incarnations before its deletion; null when none or unknown. */
 export function captureLedgerWorkspaceIncarnations(
   workspaceId: string,
   archivedManifests: readonly ArchivedContainerManifest[],
@@ -174,7 +150,6 @@ export function captureLedgerWorkspaceIncarnations(
   return within(
     captureLedgerWorkspaceOnDaemon({
       workspaceId,
-      // Only the fields the Ledger reads cross.
       archivedManifests: archivedManifests.map((manifest) => ({
         kind: manifest.kind,
         id: manifest.id,
@@ -204,7 +179,6 @@ export function captureLedgerWorkspaceIncarnations(
   );
 }
 
-/** False only once the daemon has seen no Ledger database; true when unsure. */
 export function ledgerDatabaseMayExist(): Promise<boolean> {
   return within(
     statLedgerDatabaseOnDaemon().then((stat) => stat.isFile()),
@@ -213,14 +187,12 @@ export function ledgerDatabaseMayExist(): Promise<boolean> {
   );
 }
 
-/** The daemon's startup pass. Never rejects. */
 export function reconcileLedgerScopesAtStartup(): Promise<LedgerStartupPassOutcome> {
   return reconcileLedgerOnDaemon().catch(
     (): LedgerStartupPassOutcome => 'incomplete',
   );
 }
 
-/** Settles once every notice given so far has reached the daemon. */
 export function whenLedgerLifecycleIdle(): Promise<void> {
   return notices;
 }

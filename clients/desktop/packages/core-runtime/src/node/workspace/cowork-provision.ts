@@ -175,12 +175,6 @@ export interface W5CoworkProvisionDeps {
   >;
 }
 
-/**
- * Single-writer W5 default Cowork workspace provisioning in core-daemon.
- * Commits the index entry and manifest through W5CommitLogHost; returns
- * `{ item, scaffold, notify }` so Electron main runs any post-commit managed
- * home scaffold and sidebar refresh.
- */
 export async function provisionCoworkWorkspaceInW5(
   deps: W5CoworkProvisionDeps,
   params: CoreCoworkProvisionParams,
@@ -282,7 +276,6 @@ export async function provisionCoworkWorkspaceInW5(
           };
         }
 
-        // Absent manifest:
         if (existingEntry && !params.owner) {
           return {
             item: toJsonObject({
@@ -294,7 +287,6 @@ export async function provisionCoworkWorkspaceInW5(
         }
         const ordered = orderManifestKeys(initialManifest);
         if (!params.owner) {
-          // Unbound default: publish index first, then write manifest.
           deferredManifestDoc = ordered;
           return {
             item: projectItemFromManifest(defaultEntry, ordered),
@@ -487,7 +479,6 @@ export function createDaemonOrgDefaultCoworkService(
     const localWorkspaceId = orgDefaultCoworkWorkspaceId(params.organizationId);
     validateId(localWorkspaceId, 'workspaceId');
 
-    // 1. Ensure hosted default Chats project definition.
     const defaultChatsRes = await deps.requests.request({
       audience: {
         operation: 'core.workspace.cowork.orgDefault.ensure',
@@ -519,7 +510,6 @@ export function createDaemonOrgDefaultCoworkService(
       });
     }
 
-    // 2. Check existing local ownership before claiming.
     const manifestRead = await deps.manifests.read(localWorkspaceId);
     let persistedOwner: CoreCoworkOrganizationOwner | null = null;
     if (manifestRead.authority === 'unreadable') {
@@ -548,7 +538,6 @@ export function createDaemonOrgDefaultCoworkService(
       }
     }
 
-    // 3. Claim workspace instance on Cloud.
     const claimRes = await deps.requests.request({
       audience: {
         operation: 'core.workspace.cowork.orgDefault.ensure',
@@ -606,7 +595,6 @@ export function createDaemonOrgDefaultCoworkService(
       bindingGeneration: fencingGeneration,
     };
 
-    // 4. Stage local W5 manifest if owner binding changed.
     let scaffold = false;
     if (!sameOwnerBinding(persistedOwner ?? undefined, owner)) {
       const staged = await provisionCoworkWorkspaceInW5(deps, {
@@ -619,7 +607,6 @@ export function createDaemonOrgDefaultCoworkService(
       scaffold = scaffold || staged.scaffold;
     }
 
-    // 5. Mark instance ready on Cloud.
     const completeRes = await deps.requests.request({
       audience: {
         operation: 'core.workspace.cowork.orgDefault.ensure',
@@ -645,7 +632,6 @@ export function createDaemonOrgDefaultCoworkService(
       throw cloudErrorFromResponse(completeRes);
     }
 
-    // 6. Publish local W5 index entry.
     const published = await provisionCoworkWorkspaceInW5(deps, {
       workspaceId: localWorkspaceId,
       owner,

@@ -18,14 +18,6 @@ import {
 
 const MIGRATION_KEY = 'shared_container_leftovers_removed';
 
-/**
- * Every app-managed path the retired whole-workspace sharing feature
- * (CAN-10121) wrote: recipient replicas and their index, acceptance and run
- * consent, the encrypted run environments, capability install journals,
- * publish staging, and the recipient viewer's app workspace (its projected
- * chats and run copies). None is inside a user checkout. The viewer's ID
- * stays reserved, so no user workspace can be under it.
- */
 function leftoverPaths(): string[] {
   return [
     getSharedContainersRootDir(),
@@ -37,7 +29,6 @@ function leftoverPaths(): string[] {
   ];
 }
 
-/** Sealed replicas are read-only; links are removed, never followed. */
 async function makeWritable(path: string): Promise<void> {
   const info = await lstat(path).catch(() => null);
   if (!info || info.isSymbolicLink()) return;
@@ -52,8 +43,6 @@ async function makeWritable(path: string): Promise<void> {
 }
 
 async function removeLeftover(path: string): Promise<void> {
-  // Making the tree writable only helps rm: an entry gone mid-walk or one
-  // that can't be changed must not stop rm, which fails on what is left.
   await makeWritable(path).catch(() => undefined);
   await rm(path, {
     recursive: true,
@@ -81,11 +70,6 @@ async function removeSharedContainerViewerWorkspace(
     await removeLeftover(viewerDir);
     return;
   }
-  // Delegate daemon-owned panel-layout.json removal under per-scope
-  // dataCleanup holds so Electron main never unlinks panel-layout.json
-  // directly (CAN-9905). Leaving a layout behind on daemon failure causes
-  // `rmdir(viewerDir)` to throw ENOTEMPTY so the migration stays unmarked and
-  // retries cleanly.
   const layoutHolds = await acquireWorkspacePanelLayoutCleanupHolds(
     SHARED_CONTAINER_VIEWER_PROJECT_ID,
     { workspaceDirectory: viewerDir },
@@ -117,12 +101,6 @@ async function removeSharedContainerViewerWorkspace(
   }
 }
 
-/**
- * Removes what the retired sharing feature left on this computer, once.
- * Each removal is idempotent and independent: a path that fails is retried
- * on the next launch without holding back the others, and the ledger mark is
- * written only after every path is gone.
- */
 export async function removeSharedContainerLeftovers(): Promise<void> {
   if (await hasMigrationRun(MIGRATION_KEY)) return;
   const viewerWorkspaceDir = getAppManagedChatWorkspaceDir(

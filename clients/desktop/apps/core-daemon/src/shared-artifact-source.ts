@@ -61,17 +61,8 @@ import {
   type ResolvedSourceTarget,
 } from './shared-artifact-source-site';
 
-/**
- * `worker.sharedArtifact.source.*` on `core-daemon` (CAN-9907): resolves,
- * prepares, and reads `<title>` from workspace files and site folders inside
- * the daemon's bundled worker. Pure read-only: writes no storage and makes
- * no network calls.
- */
-
-/** Matches `@canopy/desktop-shared/types` `SHARED_CONTAINER_VIEWER_PROJECT_ID`. */
 const SHARED_CONTAINER_VIEWER_PROJECT_ID = 'shared-container-viewer';
 
-/** How much of an HTML page is scanned for `<title>`. */
 const PAGE_TITLE_SCAN_BYTES = 64 * 1024;
 
 const IMAGE_EXTENSION_TYPES: Readonly<Record<string, string>> = {
@@ -146,11 +137,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-/**
- * Resolves a legacy `standalone-chat` worktreeId to its migrated Cowork
- * workspace id via `<canonicalDataRoot>/cowork-migration-map.json`, matching
- * Electron main's `resolveCoworkWorkspaceId`.
- */
 async function resolveLegacyStandaloneCoworkId(
   canonicalDataRoot: string,
   legacyId: string,
@@ -170,13 +156,10 @@ async function resolveLegacyStandaloneCoworkId(
     ) {
       return parsed.idMap[legacyId];
     }
-  } catch {
-    // Missing or unreadable map falls back to the given id.
-  }
+  } catch {}
   return legacyId;
 }
 
-/** Resolves all file-browser roots for a scope (workspace or Bot). */
 async function resolveScopeRoots(
   scope: CanopyWorkspaceScope,
   workspaceId: string,
@@ -228,10 +211,6 @@ async function resolveScopeRoots(
   }));
 }
 
-/**
- * Resolves a locator to its canonical root, normalized relative path, and
- * joined absolute path, matching `resolveRemoteControlFileTarget`.
- */
 async function resolveSourceTarget(
   scope: CanopyWorkspaceScope,
   source: WorkerSharedArtifactSource,
@@ -249,7 +228,6 @@ async function resolveSourceTarget(
   } catch {
     throw sharedArtifactInvalidArgumentError();
   }
-  // Another person's shared folder is not this person's to publish (CAN-8398).
   if (workspaceId === SHARED_CONTAINER_VIEWER_PROJECT_ID)
     throw sharedArtifactUnsupportedError();
 
@@ -345,9 +323,7 @@ async function authorizedRootsForScope(
   for (const root of scopeRoots) {
     try {
       paths.push(await realpath(root.absolutePath));
-    } catch {
-      // Missing optional roots grant nothing.
-    }
+    } catch {}
   }
   return { paths };
 }
@@ -589,9 +565,6 @@ async function handlePageTitle(
   };
 }
 
-/**
- * Bundled worker module serving `worker.sharedArtifact.source.{resolve,prepare,pageTitle}`.
- */
 export function createDaemonSharedArtifactSourceModule(
   options: DaemonSharedArtifactSourceOptions,
 ): RuntimeModule {

@@ -3,7 +3,10 @@ import {
   type AutoArchiveBranchPin,
 } from './auto-archive-branches';
 import { automationRunHoldsActivity } from '@canopy/desktop-shared/lib/automation-run-phase';
-import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktree-saved-references';
+import {
+  isSavedReferenceOfWorktreeRow,
+  savedReferencesOfWorktreeRow,
+} from '@canopy/desktop-shared/lib/worktree-saved-references';
 import { lstat } from 'node:fs/promises';
 import { getWorkspaceWorktreeDir } from './paths';
 import { isErrnoException } from './type-guards';
@@ -17,6 +20,8 @@ import {
 import { readIpcOperationFailure } from '@canopy/desktop-shared/ipc/operation-failure';
 import { W5CommitRefusedError } from '@canopy/desktop-shared/node/w5-commit-log/errors';
 import { logMainProcessWarn } from './main-process-logging';
+import { createChatScopeRoute } from '../canopy-runtime/daemon-chat-scope-route';
+import { readDaemonChatActiveSessions } from '../canopy-runtime/daemon-chat-sessions-route';
 import type { WorktreeRecoveryDescription } from '@canopy/protocol/remote-control/shell/worktree-recovery';
 import {
   describeWorktreeDiscard,
@@ -29,6 +34,8 @@ import {
   destructiveArchiveOutcomeSchema,
   findCompletedDestructiveArchive,
   filterBlockingDestructiveRecoveries,
+  HELD_REMOVAL_MESSAGE,
+  isRemovalHeldByDaemon,
   readDestructiveRecovery,
   readWorkspaceDestructiveRecoveries,
 } from './w5-destructive-recovery';
@@ -42,6 +49,7 @@ import {
   retireReplacedAutoDeleteAttention,
 } from './auto-delete-attention';
 import { withArchivedWorkspaceOperationLock } from './archived-containers';
+import { readChatScopeCommittedAt } from './chat-scope-commit-time';
 import { readWorkspaceWorktreesDetailed } from './workspace-persistence';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
@@ -55,16 +63,12 @@ import {
   APP_ADVISOR_WORKTREE_ID,
   type AppAdvisorWatcherSummary,
   type AutoArchiveNotification,
-  type AutomationAction,
+  type AutomationsListResponse,
   type ScheduledActivity,
   type SidebarItem,
   type WorktreeData,
 } from '@canopy/desktop-shared/types';
 import { resolveAutoArchiveDays } from '@canopy/desktop-shared/lib/archive-retention';
-import {
-  pipelineAutomationTaskId,
-  pipelineAutomationWorkspaceId,
-} from '@canopy/desktop-shared/lib/automation-pipeline-target';
 import {
   listBackgroundWorkTargets,
   subscribeBackgroundWork,
@@ -82,6 +86,19 @@ import {
   subscribeChatSessionActivity,
 } from '@canopy/core-runtime/node/agent/session';
 import { getAppAdvisorWatcherService } from '../app-advisor/watchers';
+import { registerDaemonChatCommitStep } from '../canopy-runtime/daemon-chat-commits';
+import {
+  chatCommitHold,
+  DaemonChatWorkUnavailableError,
+  hasDaemonChatWork,
+} from '../canopy-runtime/daemon-chat-work';
+import {
+  isRepeatedFenceRefusal,
+  pinChatCommits,
+  RemovalFenceUnavailableError,
+  runAsUnattendedRemoval,
+  runWithChatCommitPin,
+} from '../canopy-runtime/unattended-removal';
 import {
   projectOwnedChatAutomation,
   withOwnedChatProjectionPass,
@@ -93,6 +110,7 @@ import {
   subscribeToActiveCountChange,
 } from '../pipelines/pipeline-execution-registry';
 import { getWorktreeRuntimeStatuses } from '../services/worktree-runtime-status-service';
+import { isChatStateConstructionAdmitted } from '../services/chat-state-construction-gate';
 import {
   assertNotSplitDestinationWorktreeClaimed,
   assertNotSplitLocked,
@@ -114,9 +132,11 @@ import {
   archiveSingleRepoWorktree,
   findWorktreeArchiveSourceRefusal,
 } from './worktree-service';
-import { workflowScheduleDestination } from '@canopy/desktop-shared/lib/workflow-schedule-destination';
+import { hasWaitingTransientRetry } from './transient-error-retry-service';
+import { scheduleTargets } from '@canopy/core-runtime/node/automation/workflow-schedule-facts';
 import { readAllSidebarItems } from './sidebar-items';
 import { resolveCoworkWorkspaceId } from './cowork-migration-map';
+import { hasWaitingHookChat } from './hook-chat-waiting';
 import {
   listActiveHookRunTargets,
   subscribeActiveHookRunsChanged,
@@ -125,7 +145,10 @@ import {
   listTrackedShellScripts,
   subscribeTrackedScriptsChanged,
 } from './script-runner';
-import { touchWorkspaceTarget } from './workspace-activity';
+import {
+  touchWorkspaceTarget,
+  touchWorkspaceTargetAfterCommit,
+} from './workspace-activity';
 import {
   WorkspaceTargetAutoArchiveExcludedError,
   withWorkspaceTargetAutoArchiveLease,
@@ -152,7 +175,6 @@ export interface AutoArchiveCandidate {
   inactivityDays: number;
   deleteBranch?: boolean;
   worktree?: WorktreeData;
-  /** A failed cleanup can outlive canonical row removal; finish admission is mandatory. */
   recoveryOnly?: true;
 }
 
@@ -194,31 +216,28 @@ export interface AutoArchiveDependencies {
   readAppAdvisorSettings: () => ReturnType<
     typeof readAppAdvisorWorkspaceSettings
   >;
-  /**
-   * A custom Bot's own chat retention (BOTS-26), which Bot settings saves in
-   * its `settings.json`; it decides for that Bot's workspace. Null when the
-   * settings can't be read, so nothing of that Bot is auto-archived.
-   */
   readCustomBotRetention?: (botId: BotId) => Promise<{
     archiveRetentionDays: number | null;
     autoArchiveDays: number | null;
   } | null>;
   listWatchers: () => Promise<AppAdvisorWatcherSummary[]>;
-  listAutomations: () => ReturnType<
-    ReturnType<typeof getAutomationsService>['list']
+  listAutomations: () => Promise<
+    AutomationsListResponse & {
+      unavailable?: ScheduledActivity[];
+      interrupted?: boolean;
+    }
   >;
   archive: (
     candidate: AutoArchiveCandidate,
   ) => Promise<void | WorkspaceTargetRemovalOutcome>;
   isRuntimeBusy: (candidate: AutoArchiveCandidate) => Promise<boolean>;
+  readChatActivityAt?: (
+    candidate: AutoArchiveCandidate,
+  ) => Promise<number | null>;
   touch: (workspaceId: string, targetId: string, now: number) => Promise<void>;
   onResult: (result: AutoArchiveResult) => void;
 }
 
-/**
- * The retention that decides for a workspace: a custom Bot's own settings for
- * its workspace (BOTS-26), the workspace's fields otherwise.
- */
 async function workspaceRetention(
   item: {
     id: string;
@@ -248,7 +267,6 @@ function targetKey(workspaceId: string, targetId: string): string {
   return `${workspaceId}\0${targetId}`;
 }
 
-/** Allowlisted failure category for main.log; never logs raw messages or paths. */
 function appAdvisorReadFailureCategory(error: unknown): string {
   try {
     const failure = readIpcOperationFailure(error);
@@ -257,9 +275,7 @@ function appAdvisorReadFailureCategory(error: unknown): string {
       const errno = AppErrorErrnoSchema.safeParse(error.code);
       if (errno.success) return errno.data;
     }
-  } catch {
-    // Untrusted rejections may have throwing accessors.
-  }
+  } catch {}
   return 'unknown';
 }
 
@@ -348,9 +364,6 @@ export async function collectAutoArchiveCandidates(
     }
   }
 
-  // The Orchestrator settings are read from core-daemon (CAN-9910). A failed
-  // or timed-out read skips only the Orchestrator's chats this sweep; it
-  // never aborts Auto Delete for the other workspaces collected above.
   try {
     const appAdvisorSettings = await deps.readAppAdvisorSettings();
     const appAdvisorDays = resolveAutoArchiveDays(
@@ -382,8 +395,6 @@ export async function collectAutoArchiveCandidates(
       { reason: appAdvisorReadFailureCategory(error) },
     );
   }
-  // A committed cleanup can fail after its row has already left the list.
-  // The incident names the incarnation, but only current finish admission can run it.
   for (const attention of (await deps.readAttention?.(
     items.map((item) => item.id),
   )) ?? []) {
@@ -466,37 +477,18 @@ export async function resolveCurrentAutoArchivePolicy(
   return deleteBranch === undefined ? {} : { deleteBranch };
 }
 
-function addAutomationTarget(
-  keys: Set<string>,
-  action: AutomationAction,
-): void {
-  if (action.type === 'worktree_session_prompt') {
-    keys.add(targetKey(action.workspaceId, action.worktreeId));
-  } else if (action.type === 'worktree_prompt' && action.existingWorktreeId) {
-    keys.add(targetKey(action.workspaceId, action.existingWorktreeId));
-  } else if (action.type === 'worktree_prompt' && action.baseWorktreeId) {
-    keys.add(targetKey(action.workspaceId, action.baseWorktreeId));
-  } else if (action.type === 'worktree_pipeline') {
-    const workspaceId = pipelineAutomationWorkspaceId(action);
-    const worktreeId =
-      pipelineAutomationTaskId(action) ?? action.baseWorktreeId;
-    if (workspaceId && worktreeId) keys.add(targetKey(workspaceId, worktreeId));
-  } else if (action.type === 'standalone_prompt' && action.workEntryId) {
-    keys.add(
-      targetKey(
-        resolveCoworkWorkspaceId(action.chatProjectId),
-        action.workEntryId,
-      ),
-    );
-  } else if (action.type === 'app_advisor_prompt' && action.workEntryId) {
-    keys.add(targetKey(APP_ADVISOR_PROJECT_ID, action.workEntryId));
-  } else if (
-    action.type === 'pipeline_execution_resume' &&
-    action.projectId &&
-    action.worktreeId
-  ) {
-    keys.add(targetKey(action.projectId, action.worktreeId));
-  }
+export const ANY_PROJECT = '';
+
+function scheduleNamesCandidate(
+  keys: ReadonlySet<string>,
+  { workspaceId, targetId, worktree }: AutoArchiveCandidate,
+): boolean {
+  const names = worktree ? savedReferencesOfWorktreeRow(worktree) : [targetId];
+  return names.some(
+    (name) =>
+      keys.has(targetKey(workspaceId, name)) ||
+      keys.has(targetKey(ANY_PROJECT, name)),
+  );
 }
 
 export function collectScheduledAutomationTargetKeys(
@@ -517,35 +509,19 @@ function scheduledAutomationTargetKeys(
   const keys = new Set<string>();
   for (const activity of activities) {
     if (!activity.enabled && !runningActivityIds.has(activity.id)) continue;
-    // A converted chat automation stores a global pipeline whose inputs name
-    // its destination; read it as the chat action it stands for (CAN-5479).
     const projected = project(activity, activities);
-    // CAN-5782: every workflow schedule, owner or not, keeps the task its
-    // run values name.
-    const destination = workflowScheduleDestination(projected);
-    if (destination?.kind === 'chat_action')
-      addAutomationTarget(keys, destination.action);
-    else if (destination?.kind === 'inputs') {
-      // An Orchestrator schedule's task is a Work Entry of the Orchestrator.
-      const projectId =
-        destination.projectId ??
-        (destination.orchestrator ? APP_ADVISOR_PROJECT_ID : undefined);
-      if (projectId && destination.taskId)
-        keys.add(targetKey(projectId, destination.taskId));
-      // And what its action reserves itself, such as a new worktree's base.
-      addAutomationTarget(
-        keys,
-        projected.ownedPipeline?.storedAction ?? projected.action,
-      );
-    } else addAutomationTarget(keys, projected.action);
+    const { targets } = scheduleTargets(
+      projected.ownedPipeline?.storedAction ?? projected.action,
+      resolveCoworkWorkspaceId,
+    );
+    for (const { projectId = ANY_PROJECT, worktreeId } of targets)
+      keys.add(targetKey(projectId, worktreeId));
   }
   return keys;
 }
 
-/** How long a chat watcher holds its target after it was set or last changed. */
 export const CHAT_WATCHER_HOLD_MS = 10 * 60_000;
 
-/** Live chat sessions: a turn, queued input or a background task. */
 function liveSessions(): ReturnType<typeof getAllActiveSessionInfos> {
   return getAllActiveSessionInfos().filter(
     (session) =>
@@ -555,13 +531,6 @@ function liveSessions(): ReturnType<typeof getAllActiveSessionInfos> {
   );
 }
 
-/**
- * The targets active watchers hold. With `chats`, a chat-completion watcher
- * holds its target only while the target chat has live work, or within
- * CHAT_WATCHER_HOLD_MS of being set or changed (an Orchestrator arms it, then
- * sends): an idle chat completes nothing until new work starts there, and new
- * work keeps the target busy on its own. Its destination is always held.
- */
 export function collectWatcherTargetKeys(
   watchers: AppAdvisorWatcherSummary[],
   chatOwners: ReadonlyMap<string, string>,
@@ -604,7 +573,71 @@ export function collectWatcherTargetKeys(
   return keys;
 }
 
-/** Live runtime work that keeps a due target from Auto Delete. */
+export const DAEMON_SESSIONS_BUSY_DEADLINE_MS = 5_000;
+
+function mainKeepsChats(scope: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}): boolean {
+  try {
+    return !createChatScopeRoute().isDaemon(scope);
+  } catch {
+    return false;
+  }
+}
+
+export async function daemonSessionsBusy(
+  candidate: Pick<AutoArchiveCandidate, 'workspaceId' | 'targetId'>,
+  deadlineMs: number = DAEMON_SESSIONS_BUSY_DEADLINE_MS,
+): Promise<boolean> {
+  const scope = {
+    projectId: candidate.workspaceId,
+    worktreeId: candidate.targetId,
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new Error('The background service answered too late.')),
+      deadlineMs,
+    );
+    timer.unref?.();
+  });
+  try {
+    const daemon = await Promise.race([
+      readDaemonChatActiveSessions(scope),
+      late,
+    ]);
+    return (
+      daemon !== null &&
+      (daemon.activeChatIds.length > 0 ||
+        (daemon.sessions ?? []).some(
+          (session) =>
+            session.turnActive || (session.activeBackgroundTaskCount ?? 0) > 0,
+        ))
+    );
+  } catch (error) {
+    const unavailable = new DaemonChatWorkUnavailableError(error);
+    if (unavailable.lasting && mainKeepsChats(scope)) return false;
+    throw unavailable;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function readChatActivityAt(
+  candidate: AutoArchiveCandidate,
+): Promise<number | null> {
+  if (candidate.recoveryOnly) return Promise.resolve(null);
+  return readChatScopeCommittedAt({
+    projectId: candidate.workspaceId,
+    worktreeId: candidate.targetId,
+  });
+}
+
+function inactiveUntil(candidate: AutoArchiveCandidate, now: number): number {
+  return now - candidate.inactivityDays * DAY_MS;
+}
+
 async function runtimeBusyReasons(
   candidate: AutoArchiveCandidate,
 ): Promise<WorkspaceTargetBusyReason[]> {
@@ -618,6 +651,8 @@ async function runtimeBusyReasons(
       session.worktreeId === candidate.targetId,
   );
   if (activeSessions.length) return activeSessions.map(() => 'agent');
+  if (hasWaitingTransientRetry(candidate.workspaceId, candidate.targetId))
+    return ['agent'];
   const worktree =
     candidate.worktree ??
     ({
@@ -635,14 +670,25 @@ async function runtimeBusyReasons(
     targetKey(candidate.workspaceId, candidate.targetId),
   );
   const reasons: WorkspaceTargetBusyReason[] = [];
-  if (status?.isStreaming) reasons.push('agent');
-  // Settled paused workflows are excluded above; any remaining running or
-  // paused pipelineStatus is an active handle still in flight or settling.
+  if (status?.isStreaming && isChatStateConstructionAdmitted())
+    reasons.push('agent');
   if (status?.pipelineStatus) reasons.push('workflow');
   if (status?.terminalStatus) reasons.push('terminal');
   if (status?.scriptStatus) reasons.push('script');
   if (status?.hookStatus) reasons.push('hook');
   if (status?.isRunningRun) reasons.push('background work');
+  if (reasons.length === 0 && !candidate.recoveryOnly) {
+    const scope = {
+      projectId: candidate.workspaceId,
+      worktreeId: candidate.targetId,
+    };
+    if (
+      (await hasDaemonChatWork(scope)) ||
+      (await daemonSessionsBusy(candidate))
+    )
+      reasons.push('agent');
+    else if (await hasWaitingHookChat(scope)) reasons.push('hook');
+  }
   return reasons;
 }
 
@@ -707,7 +753,6 @@ async function checkoutPresence(
   }
 }
 
-/** Called under the executor's archive owner; never calls the deletion lifecycle. */
 async function inspectAutoDeleteTransition(
   candidate: AutoArchiveCandidate,
   intent: 'archive' | 'delete',
@@ -767,11 +812,20 @@ async function inspectAutoDeleteTransition(
         );
       if (current.createdAt !== candidate.createdAt) return result(null, true);
     }
-    // The journal directory is global. Retire only the generation observed before
-    // scanning it: another workspace's unreadable entry can produce newer review.
     const records = await readWorkspaceDestructiveRecoveries(
       candidate.workspaceId,
     );
+    if (
+      records.some(
+        (record) =>
+          (record.worktreeId === candidate.targetId ||
+            (current !== undefined &&
+              record.worktreeId !== undefined &&
+              isSavedReferenceOfWorktreeRow(current, record.worktreeId))) &&
+          isRemovalHeldByDaemon(record),
+      )
+    )
+      throw new WorkspaceTargetAutoArchiveExcludedError(HELD_REMOVAL_MESSAGE);
     completedBefore = records
       .filter((record) => {
         const outcome = destructiveArchiveOutcomeSchema.safeParse(
@@ -824,7 +878,6 @@ async function inspectAutoDeleteTransition(
       const failedOperation = destructiveFailureRecord(
         teardownFailure?.error,
       )?.operationId;
-      // Recovery can commit under a new operation ID while a failed call unwinds.
       if (
         completed &&
         (!failedOperation ||
@@ -888,13 +941,9 @@ async function inspectAutoDeleteTransition(
           ),
         );
     }
-    // Fresh executor evidence supersedes the standing explanation even when its
-    // journal was withdrawn; otherwise its completion baseline stays stale.
     if (blocking.length === 0 && teardownFailure)
       return result(recoveryFromRefusal(request, teardownFailure.error));
     if (current && blocking.length === 0) {
-      // Older inspections could persist transient read failures as incidents.
-      // Never retire a withdrawn lifecycle's operation or stopping point here.
       const unsupported = standing.filter(
         (row) =>
           row.operationIds.length === 0 &&
@@ -927,7 +976,6 @@ async function inspectAutoDeleteTransition(
       { recovery: request },
     );
     const recovery = description.recovery ?? recoveryFromRefusal(request);
-    // Completed history is not the evidence of a newer withdrawn failure.
     const withdrawn =
       blocking.length === 0 ? standing[0]?.attention : undefined;
     return result(
@@ -940,6 +988,7 @@ async function inspectAutoDeleteTransition(
         : recovery,
     );
   } catch (error) {
+    if (error instanceof WorkspaceTargetAutoArchiveExcludedError) throw error;
     if (
       (error instanceof W5CommitRefusedError &&
         error.reason === 'recovery-required') ||
@@ -950,7 +999,6 @@ async function inspectAutoDeleteTransition(
   }
 }
 
-/** Admission comes from current evidence; attention never grants a retry. */
 export async function inspectAutoDeleteRecovery(
   candidate: AutoArchiveCandidate,
   intent: 'archive' | 'delete',
@@ -960,7 +1008,6 @@ export async function inspectAutoDeleteRecovery(
   );
 }
 
-/** Re-observe under the executor owner, not from a captured refusal or sidebar. */
 export async function recordCurrentAutoDeleteAttention(
   candidate: AutoArchiveCandidate,
   intent: 'archive' | 'delete',
@@ -992,7 +1039,6 @@ export async function recordCurrentAutoDeleteAttention(
   });
 }
 
-/** Sweep lifecycle phase, independent of Auto Delete policy and UI projections. */
 async function reconcileAutoDeleteIncidents(
   workspaceIds: readonly string[],
 ): Promise<void> {
@@ -1042,22 +1088,28 @@ export async function removeWorkspaceTarget(
   archiveTrigger: 'auto-delete' | 'agent',
   revalidateAutoArchivePolicy?: () => Promise<CurrentAutoArchivePolicy>,
 ): Promise<WorkspaceTargetRemovalOutcome> {
-  // Only an inactivity removal depends on the last-touched watermark. Deletion
-  // start drains pending activity touches, so pinning it on an agent-armed
-  // removal aborts the first attempt after nearly every turn.
+  const chatCommits = await pinChatCommits({
+    projectId: candidate.workspaceId,
+    worktreeId: candidate.targetId,
+    recoveryOnly: candidate.recoveryOnly,
+  });
   const touchedPin = revalidateAutoArchivePolicy
     ? { expectedLastTouchedAt: candidate.lastTouchedAt }
     : {};
+  const unattended = <T>(removal: () => Promise<T>): Promise<T> =>
+    runWithChatCommitPin(chatCommits, () => runAsUnattendedRemoval(removal));
   if (candidate.surface === 'cowork' || candidate.surface === 'app-advisor') {
-    const result = await archiveWorkEntry({
-      workspaceId: candidate.workspaceId,
-      entryId: candidate.targetId,
-      requireArchivedContainer: true,
-      expectedCreatedAt: candidate.createdAt,
-      lockAfterArchive: policy.mode === 'archive',
-      ...touchedPin,
-      revalidateAutoArchivePolicy,
-    });
+    const result = await unattended(() =>
+      archiveWorkEntry({
+        workspaceId: candidate.workspaceId,
+        entryId: candidate.targetId,
+        requireArchivedContainer: true,
+        expectedCreatedAt: candidate.createdAt,
+        lockAfterArchive: policy.mode === 'archive',
+        ...touchedPin,
+        revalidateAutoArchivePolicy,
+      }),
+    );
     return { status: 'success', warnings: result.warnings };
   }
   assertNotSplitLocked(
@@ -1080,8 +1132,6 @@ export async function removeWorkspaceTarget(
     intent: policy.mode,
     expectedCreatedAt: candidate.createdAt,
   };
-  // Never acquire the deletion/chat lifecycle while holding the archive owner.
-  // Execution re-enters its own admission after this short observation phase.
   const transition = await withArchivedWorkspaceOperationLock(
     candidate.workspaceId,
     () => inspectAutoDeleteTransition(candidate, policy.mode),
@@ -1112,46 +1162,45 @@ export async function removeWorkspaceTarget(
     result = await withTypedArchiveRefusal(
       { ...recoveryRequest, typedRefusal: true, archiveTrigger },
       () =>
-        archive({
-          archiveTrigger,
-          sourceAdmission: 'required',
-          workspaceId: candidate.workspaceId,
-          worktreeId: candidate.targetId,
-          expectedCreatedAt: candidate.createdAt,
-          ...touchedPin,
-          expectedAutoArchiveBranches,
-          resumeRecordedBranchDeletion: recoveringQuarantine,
-          forceConfirmedBranches:
-            policy.branch.kind === 'confirmed'
-              ? policy.branch.forceBranches
-              : undefined,
-          deleteBranch:
-            policy.branch.kind === 'keep' ? false : candidate.deleteBranch,
-          revalidateAutoArchivePolicy,
-          runAutoArchiveTeardown: async (executionId) => {
-            // Through core-runtime's teardown port (CAN-4098 L6b-1); with
-            // `force`, a failed script becomes a warning and the admitted
-            // removal continues without repeating it.
-            const { electronTeardownPort } =
-              await import('./auto-archive-teardown');
-            const teardown = await electronTeardownPort.runTeardown({
-              workspaceId: candidate.workspaceId,
-              worktreeId: candidate.targetId,
-              multiRepo: candidate.surface === 'multi-repo',
-              operation: 'Auto Delete',
-              tolerateFailure: policy.teardown === 'force',
-              executionId,
-            });
-            warnings.push(...teardown.warnings);
-          },
-          requireArchivedContainer: true,
-          lockAfterArchive: policy.mode === 'archive',
-          observabilityMode: 'live-service',
-          liveServices: {
-            cleanupLiveState: cleanupLiveWorktreeState,
-            purgeObservabilityData: purgeLiveWorktreeObservabilityData,
-          },
-        }),
+        unattended(() =>
+          archive({
+            archiveTrigger,
+            sourceAdmission: 'required',
+            workspaceId: candidate.workspaceId,
+            worktreeId: candidate.targetId,
+            expectedCreatedAt: candidate.createdAt,
+            ...touchedPin,
+            expectedAutoArchiveBranches,
+            resumeRecordedBranchDeletion: recoveringQuarantine,
+            forceConfirmedBranches:
+              policy.branch.kind === 'confirmed'
+                ? policy.branch.forceBranches
+                : undefined,
+            deleteBranch:
+              policy.branch.kind === 'keep' ? false : candidate.deleteBranch,
+            revalidateAutoArchivePolicy,
+            runAutoArchiveTeardown: async (executionId) => {
+              const { electronTeardownPort } =
+                await import('./auto-archive-teardown');
+              const teardown = await electronTeardownPort.runTeardown({
+                workspaceId: candidate.workspaceId,
+                worktreeId: candidate.targetId,
+                multiRepo: candidate.surface === 'multi-repo',
+                operation: 'Auto Delete',
+                tolerateFailure: policy.teardown === 'force',
+                executionId,
+              });
+              warnings.push(...teardown.warnings);
+            },
+            requireArchivedContainer: true,
+            lockAfterArchive: policy.mode === 'archive',
+            observabilityMode: 'live-service',
+            liveServices: {
+              cleanupLiveState: cleanupLiveWorktreeState,
+              purgeObservabilityData: purgeLiveWorktreeObservabilityData,
+            },
+          }),
+        ),
     );
   } catch (error) {
     const record = destructiveFailureRecord(error);
@@ -1169,8 +1218,6 @@ export async function removeWorkspaceTarget(
     const { AutoArchiveTeardownFailedError } =
       await import('./auto-archive-teardown');
     if (!(error instanceof AutoArchiveTeardownFailedError)) throw error;
-    // The script may have withdrawn its journal. Its attached failure record
-    // still explains the stopping point and belongs to the same incident.
     return recordCurrentAutoDeleteAttention(candidate, policy.mode, {
       error,
       completedBefore: transition.completedBefore,
@@ -1203,6 +1250,33 @@ export function emitAutoArchiveNotification(
   autoArchiveResultListener?.(notification);
 }
 
+async function revalidateInactivity(
+  candidate: AutoArchiveCandidate,
+): Promise<CurrentAutoArchivePolicy> {
+  const evaluatedAt = Date.now();
+  const policy = await resolveCurrentAutoArchivePolicy(
+    candidate,
+    evaluatedAt,
+    defaultDependencies,
+  );
+  let committedAt: number | null;
+  try {
+    committedAt = await readChatActivityAt(candidate);
+  } catch (error) {
+    logMainProcessWarn(
+      'Auto Delete stopped: the last chat activity could not be read',
+      error,
+    );
+    throw new WorkspaceTargetAutoArchiveExcludedError();
+  }
+  if (
+    committedAt !== null &&
+    committedAt > inactiveUntil(candidate, evaluatedAt)
+  )
+    throw new WorkspaceTargetAutoArchiveExcludedError();
+  return policy;
+}
+
 const defaultDependencies: AutoArchiveDependencies = {
   listSidebarItems: async () => {
     const { items } = await readAllSidebarItems();
@@ -1232,7 +1306,7 @@ const defaultDependencies: AutoArchiveDependencies = {
   },
   listWatchers: () =>
     getAppAdvisorWatcherService().list(undefined, 'autoArchive'),
-  listAutomations: () => getAutomationsService().list(),
+  listAutomations: () => getAutomationsService().listForRemoval(),
   archive: (candidate) =>
     removeWorkspaceTarget(
       candidate,
@@ -1242,18 +1316,13 @@ const defaultDependencies: AutoArchiveDependencies = {
         branch: { kind: 'preference' },
       },
       'auto-delete',
-      () =>
-        resolveCurrentAutoArchivePolicy(
-          candidate,
-          Date.now(),
-          defaultDependencies,
-        ),
+      () => revalidateInactivity(candidate),
     ),
   isRuntimeBusy: isAutoArchiveRuntimeBusy,
+  readChatActivityAt,
   touch: (workspaceId, targetId, now) =>
     touchWorkspaceTarget(workspaceId, targetId, now),
   onResult: (result) => {
-    // Attention is replayable state, not a renderer-session event or raw toast.
     if (result.status === 'attention') return;
     autoArchiveResultListener?.({
       trigger: 'inactivity',
@@ -1282,13 +1351,19 @@ const defaultDependencies: AutoArchiveDependencies = {
 export type WorkspaceTargetBusyReason =
   | 'watcher'
   | 'scheduled workflow'
+  | 'unavailable scheduled workflow'
+  | 'scheduled workflow check'
   | 'split operation'
   | 'background work'
+  | 'answer from the background service'
   | 'agent'
   | 'workflow'
   | 'terminal'
   | 'script'
-  | 'hook';
+  | 'hook'
+  | 'recent chat change'
+  | 'unreadable chat'
+  | 'unreadable chat history';
 
 export async function workspaceTargetBusyReasons(
   candidate: AutoArchiveCandidate,
@@ -1300,10 +1375,6 @@ export async function workspaceTargetBusyReasons(
     | 'listWorkEntryChatSummaries'
   > = defaultDependencies,
   knownChatOwners?: ReadonlyMap<string, string>,
-  /**
-   * False for an explicit arm (CAN-10089): a chat watcher on an idle chat
-   * doesn't hold it; see collectWatcherTargetKeys. Inactivity keeps them.
-   */
   idleChatWatchersHold = true,
 ): Promise<WorkspaceTargetBusyReason[]> {
   const chatOwners = new Map(knownChatOwners);
@@ -1347,8 +1418,9 @@ export async function workspaceTargetBusyReasons(
   )
     reasons.push('watcher');
   if (
-    collectScheduledAutomationTargetKeys(automations.activities, running).has(
-      key,
+    scheduleNamesCandidate(
+      collectScheduledAutomationTargetKeys(automations.activities, running),
+      candidate,
     )
   )
     reasons.push('scheduled workflow');
@@ -1357,12 +1429,45 @@ export async function workspaceTargetBusyReasons(
     isSplitDestinationWorktreeClaimed(candidate.workspaceId, candidate.targetId)
   )
     reasons.push('split operation');
-  // Preserve the inactivity gate's short circuit (including its error behavior).
   if (!reasons.length) {
-    if (deps.isRuntimeBusy === isAutoArchiveRuntimeBusy)
-      reasons.push(...(await runtimeBusyReasons(candidate)));
-    else if (await deps.isRuntimeBusy(candidate))
-      reasons.push('background work');
+    try {
+      if (deps.isRuntimeBusy === isAutoArchiveRuntimeBusy)
+        reasons.push(...(await runtimeBusyReasons(candidate)));
+      else if (await deps.isRuntimeBusy(candidate))
+        reasons.push('background work');
+    } catch (error) {
+      if (
+        idleChatWatchersHold ||
+        !(error instanceof DaemonChatWorkUnavailableError)
+      )
+        throw error;
+      reasons.push(
+        error.lasting
+          ? 'unreadable chat'
+          : 'answer from the background service',
+      );
+    }
+  }
+  if (!reasons.length && automations.interrupted)
+    reasons.push('scheduled workflow check');
+  if (
+    !reasons.length &&
+    automations.unavailable?.length &&
+    scheduleNamesCandidate(
+      collectScheduledAutomationTargetKeys(
+        [...automations.activities, ...automations.unavailable],
+        running,
+      ),
+      candidate,
+    )
+  )
+    reasons.push('unavailable scheduled workflow');
+  if (!reasons.length && !idleChatWatchersHold && !candidate.recoveryOnly) {
+    const hold = await chatCommitHold({
+      projectId: candidate.workspaceId,
+      worktreeId: candidate.targetId,
+    });
+    if (hold) reasons.push(hold);
   }
   return reasons;
 }
@@ -1381,15 +1486,12 @@ export async function applyAutoArchive(
     const activityAt = candidate.lastTouchedAt ?? candidate.createdAt;
     return (
       isValidTimestamp(activityAt) &&
-      Date.parse(activityAt) <= now - candidate.inactivityDays * DAY_MS
+      Date.parse(activityAt) <= inactiveUntil(candidate, now)
     );
   });
   if (due.length === 0) return [];
 
-  // Work Entry summaries map chat ids to their owning entry. Candidate
-  // collection intentionally stays small; hydrate this map from registry rows.
   const chatOwners = new Map<string, string>();
-  // Captured at the failure: later candidates' awaits must not restamp it.
   const ownerErrors = new Map<
     string,
     { error: unknown; appError: AppError | undefined }
@@ -1421,9 +1523,9 @@ export async function applyAutoArchive(
   }
   const results: AutoArchiveResult[] = [];
   for (const candidate of due) {
-    const refreshBusyTarget = async (): Promise<void> => {
+    const refreshBusyTarget = async (activityAt = now): Promise<void> => {
       try {
-        await deps.touch(candidate.workspaceId, candidate.targetId, now);
+        await deps.touch(candidate.workspaceId, candidate.targetId, activityAt);
       } catch (error) {
         // eslint-disable-next-line no-console
         console.warn('Failed to refresh busy Auto Delete target.', {
@@ -1437,21 +1539,40 @@ export async function applyAutoArchive(
       candidate.surface === 'cowork' || candidate.surface === 'app-advisor'
         ? ownerErrors.get(candidate.workspaceId)
         : undefined;
+    let chatActivityAt: number | null;
+    try {
+      chatActivityAt = (await deps.readChatActivityAt?.(candidate)) ?? null;
+    } catch (error) {
+      logMainProcessWarn(
+        'Skipped an Auto Delete target this sweep: its last chat activity could not be read',
+        error,
+      );
+      continue;
+    }
+    if (
+      chatActivityAt !== null &&
+      chatActivityAt > inactiveUntil(candidate, now)
+    ) {
+      await refreshBusyTarget(chatActivityAt);
+      continue;
+    }
     try {
       if (ownerFailure) throw ownerFailure.error;
-      let busy = false;
+      let busy: WorkspaceTargetBusyReason[] = [];
       const outcome = await withWorkspaceTargetAutoArchiveLease(
         candidate.workspaceId,
         candidate.targetId,
         async () => {
-          busy =
-            (await workspaceTargetBusyReasons(candidate, deps, chatOwners))
-              .length > 0;
-          if (!busy) return deps.archive(candidate);
+          busy = await workspaceTargetBusyReasons(candidate, deps, chatOwners);
+          if (!busy.length) return deps.archive(candidate);
         },
       );
-      if (busy) {
-        await refreshBusyTarget();
+      if (busy.length) {
+        if (
+          !busy.includes('unavailable scheduled workflow') &&
+          !busy.includes('scheduled workflow check')
+        )
+          await refreshBusyTarget();
         continue;
       }
       if (outcome?.status === 'obsolete') continue;
@@ -1468,6 +1589,18 @@ export async function applyAutoArchive(
       results.push(result);
       deps.onResult(result);
     } catch (error) {
+      if (error instanceof DaemonChatWorkUnavailableError) {
+        logMainProcessWarn(
+          'Skipped an Auto Delete target this sweep: its running chats could not be read',
+          error.failure,
+        );
+        continue;
+      }
+      if (
+        error instanceof RemovalFenceUnavailableError ||
+        isRepeatedFenceRefusal(error)
+      )
+        continue;
       if (
         error instanceof WorkspaceTargetAutoArchiveExcludedError ||
         error instanceof LiveDelegationsError
@@ -1630,6 +1763,15 @@ export function startAutoArchiveScheduler(): AutoArchiveSchedulerController {
     subscribeActiveHookRunsChanged(touchActiveTargets),
     subscribeDelegationActivity(touchActiveTargets),
     subscribeBackgroundWork(touchActiveTargets),
+    registerDaemonChatCommitStep({
+      name: 'workspace activity',
+      onCommit: ({ workspaceId, worktreeId, event }) =>
+        touchWorkspaceTargetAfterCommit(
+          workspaceId,
+          worktreeId,
+          event.occurredAt,
+        ),
+    }),
   ];
   touchActiveTargets();
   const stopSweeps = startDrainableAutoArchiveSweeps({

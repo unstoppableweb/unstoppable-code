@@ -13,6 +13,7 @@ import { getCoworkManagedSubdir } from '@canopy/desktop-shared/node/lib/cowork-m
 import type { CoreWorkspaceItemAdmittedScope } from '@canopy/core-runtime/node/workspace/workspace-items';
 import {
   createWorkspaceTextItemProviders,
+  workspaceTextItemRevision,
   type CoreWorkspaceTextItemDocument,
   type CoreWorkspaceTextItemEntry,
   type CoreWorkspaceTextItemKind,
@@ -39,43 +40,19 @@ import {
   workEntryHomeDir,
 } from './core-workspace-items-adapter';
 
-/*
- * The desktop host behind the `note` and `prompt` item kinds for Cowork and
- * Bot scopes (CAN-4735), whose store module stays their reader and writer;
- * this host maps its results onto host-free entries. A code workspace's notes
- * and prompts are the daemon's (CAN-9912): `withDaemonWorkspaceItems` sends
- * every request for them there, and this host refuses any that still reaches
- * it, so Electron main never writes them.
- */
-
-/** The `workspace-items:save-*` request fields the canonical params cannot carry. */
 export interface LegacyTextItemSave {
-  /** The store the request is for; a save of any other is not this request. */
   readonly kind: CoreWorkspaceTextItemKind;
   readonly workspaceId: string;
-  /** The requested ID, even one the store does not have. */
   readonly itemId: string | undefined;
-  /** As sent, including an empty or missing title. */
   readonly title: string;
-  /** As sent, including missing content. */
   readonly content: string;
-  /**
-   * The canonical title or content differs from what was sent (an empty
-   * title's fallback name, or a clamp to the params' bounds), so the store
-   * must never write the canonical values in this request's place.
-   */
   readonly standsIn: boolean;
 }
 
-/**
- * One IPC or Portal projection call. The projection fills `legacySave`; the
- * host records the unchanged store result each projection returns.
- */
 export interface TextItemsCall {
   legacySave?: LegacyTextItemSave;
   listed?: WorkspaceNoteItem[];
   read?: WorkspaceNoteReadResponse;
-  /** The store's error for an item it could not find. */
   readError?: Error;
   saved?: WorkspaceNoteItem;
 }
@@ -97,23 +74,15 @@ function isWorkEntry(scope: CoreWorkspaceItemAdmittedScope): boolean {
   return scope.scopeClass === 'workEntry';
 }
 
-/** The storage ownership row of each kind's code-workspace store. */
 const CODE_STORE = {
   note: 'workspace_notes',
   prompt: 'workspace_prompts',
 } as const satisfies Record<CoreWorkspaceTextItemKind, string>;
 
-/**
- * Storage ownership admission for a workspace's notes or prompts (CAN-4735),
- * before a write reads the store. Cowork items live in the Cowork folder, a
- * different store; a Bot's live in its home, admitted by neither yet. A code
- * workspace's store is the daemon's (CAN-9912), so its rows refuse main.
- */
 export function admitTextItemWrite(
   workspaceId: string,
   kind: CoreWorkspaceTextItemKind,
 ): void {
-  // The same classification the handlers and the daemon route use.
   const scopeClass = desktopWorkspaceItemScopeHost.classify({
     workspaceId,
     worktreeId: null,
@@ -127,7 +96,6 @@ export function admitTextItemWrite(
   else if (!isBotProjectId(workspaceId)) assertCoworkItemWriteAllowed();
 }
 
-/** A code workspace's notes and prompts are served by the daemon, never here. */
 function servedByDaemon(kind: CoreWorkspaceTextItemKind): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
@@ -137,7 +105,6 @@ function servedByDaemon(kind: CoreWorkspaceTextItemKind): CanopyOperationError {
   });
 }
 
-/** A Cowork or Bot scope's notes or prompts folder; a legacy chat-project ID resolves to its Cowork workspace. */
 function textItemStoreDir(
   scope: CoreWorkspaceItemAdmittedScope,
   kind: CoreWorkspaceTextItemKind,
@@ -149,7 +116,6 @@ function textItemStoreDir(
   );
 }
 
-/** A Cowork note or prompt meta in the shape the channels return. */
 function coworkItem(
   meta: { id: string; title: string; createdAt: string; updatedAt: string },
   dir: string,
@@ -201,7 +167,6 @@ async function legacyRead(
   return { meta: coworkItem(meta, dir), content };
 }
 
-/** Changes with any write to or replacement of the file; null when unknown. */
 async function fileVersion(path: string): Promise<string | null> {
   try {
     const info = await stat(path, { bigint: true });
@@ -211,11 +176,6 @@ async function fileVersion(path: string): Promise<string | null> {
   }
 }
 
-/**
- * Whether the store holds a file named exactly `<name>.md`. A case-folding
- * or normalizing filesystem also opens the file through another spelling,
- * which would give one item a second ID and leave cleanup keyed by it.
- */
 async function isStoredName(dir: string, name: string): Promise<boolean> {
   try {
     return (await readdir(dir)).includes(`${name}.md`);
@@ -227,14 +187,15 @@ async function isStoredName(dir: string, name: string): Promise<boolean> {
 
 const READ_ATTEMPTS = 3;
 
-/** The stored bytes and file times of one listed or read item. */
 async function storedFile(
+  kind: CoreWorkspaceTextItemKind,
   item: WorkspaceNoteItem,
 ): Promise<CoreWorkspaceTextItemEntry> {
   const [raw, info] = await Promise.all([
     readFile(item.absolutePath),
     stat(item.absolutePath),
   ]);
+  item.revision = workspaceTextItemRevision(kind, item.title, raw);
   return {
     name: item.id,
     title: item.title,
@@ -242,17 +203,15 @@ async function storedFile(
     updatedAt: item.updatedAt,
     fileCreatedAt: info.birthtime.toISOString(),
     fileUpdatedAt: info.mtime.toISOString(),
-    origin: item.origin ?? {},
+    origin: {},
     raw,
   };
 }
 
-/** What the store writers receive: the legacy request, or the canonical write. */
 interface TextItemWrite {
   readonly itemId: string | undefined;
   readonly title: string;
   readonly content: string;
-  readonly originWorktreeId: string | null;
 }
 
 async function saveCoworkItem(
@@ -268,11 +227,6 @@ async function saveCoworkItem(
   return coworkItem(meta, textItemStoreDir(scope, kind));
 }
 
-/**
- * The call's legacy request when this write is the one it projects: same
- * store, and an update of the requested ID or a create. It applies once, so
- * no other write in the call can pick it up.
- */
 function claimLegacySave(
   call: TextItemsCall | undefined,
   scope: CoreWorkspaceItemAdmittedScope,
@@ -300,9 +254,8 @@ export const desktopWorkspaceTextItemsHost: CoreWorkspaceTextItemsHost = {
     const call = textItemCalls.current();
     if (call) call.listed = listed;
     const entries = await Promise.all(
-      listed.map((item) => storedFile(item).catch(() => null)),
+      listed.map((item) => storedFile(kind, item).catch(() => null)),
     );
-    // A file that cannot be read now is left out, as a code list skips one.
     return entries.filter(
       (entry): entry is CoreWorkspaceTextItemEntry => entry !== null,
     );
@@ -310,8 +263,6 @@ export const desktopWorkspaceTextItemsHost: CoreWorkspaceTextItemsHost = {
   async read(scope, kind, name): Promise<CoreWorkspaceTextItemDocument | null> {
     const call = textItemCalls.current();
     const dir = textItemStoreDir(scope, kind);
-    // A custom Bot's items sit in its own home (CAN-7410): its entry guard
-    // runs before the revision stat below reads anything there.
     if (isWorkEntry(scope)) await guardBotEntry(scope.workspaceId, [dir]);
     const file = join(dir, `${name}.md`);
     const guarded = isPathInside(dir, file);
@@ -329,16 +280,13 @@ export const desktopWorkspaceTextItemsHost: CoreWorkspaceTextItemsHost = {
       let document: CoreWorkspaceTextItemDocument;
       try {
         document = {
-          ...(await storedFile(response.meta)),
+          ...(await storedFile(kind, response.meta)),
           content: response.content,
         };
       } catch (error) {
         if (isMissing(error)) return null;
         throw error;
       }
-      // The revision bytes must be the version the content came from, or an
-      // update at that revision could overwrite an edit the caller never saw.
-      // Checked after the store read, so the channels still get its result.
       if (before !== null && before === (await fileVersion(file)))
         return (await isStoredName(dir, name)) ? document : null;
       if (attempt === READ_ATTEMPTS)
@@ -361,13 +309,11 @@ export const desktopWorkspaceTextItemsHost: CoreWorkspaceTextItemsHost = {
           itemId: legacy.itemId,
           title: legacy.title,
           content: legacy.content,
-          originWorktreeId: input.originWorktreeId,
         }
       : {
           itemId: input.name ?? undefined,
           title: input.title,
           content: input.content,
-          originWorktreeId: input.originWorktreeId,
         };
     const saved = await saveCoworkItem(scope, kind, request);
     if (call && legacy) call.saved = saved;
@@ -380,17 +326,12 @@ export const desktopWorkspaceTextItemsHost: CoreWorkspaceTextItemsHost = {
     const dir = textItemStoreDir(scope, kind);
     const target = join(dir, `${name}.md`);
     if (!isPathInside(dir, target)) throw new Error(`Invalid ${kind} id`);
-    // A custom Bot's delete runs its entry guard on the item first
-    // (CAN-7448); its items sit in its own home (CAN-7410).
     await guardBotEntry(scope.workspaceId, [dir, target]);
     await rm(target, { force: true });
     await forgetItemDate(dir, name);
   },
 };
 
-/** The note and prompt providers over the desktop stores. */
-export function createDesktopWorkspaceTextItemProviders(
-  host: CoreWorkspaceTextItemsHost = desktopWorkspaceTextItemsHost,
-): CoreWorkspaceTextItemProviders {
-  return createWorkspaceTextItemProviders(host);
+export function createDesktopWorkspaceTextItemProviders(): CoreWorkspaceTextItemProviders {
+  return createWorkspaceTextItemProviders(desktopWorkspaceTextItemsHost);
 }

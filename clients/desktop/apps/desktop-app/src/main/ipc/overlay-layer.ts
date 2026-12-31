@@ -14,10 +14,6 @@ const INVALID_SENDER =
   'Overlay layer IPC requires a live renderer that hosts Browser views.';
 
 export interface OverlayLayerHandlerAccessors {
-  /**
-   * Whether `contents` is a trusted renderer that may drive its own layers:
-   * the main renderer, or the Orchestrator page in its full window.
-   */
   isOverlayLayerOpener: (contents: WebContents) => boolean;
   overlayLayerHost: {
     setBounds(opener: WebContents, request: OverlayLayerSetBoundsRequest): void;

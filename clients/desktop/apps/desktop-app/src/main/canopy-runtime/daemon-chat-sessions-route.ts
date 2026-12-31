@@ -1,15 +1,10 @@
-import { randomUUID } from 'node:crypto';
 import { CanopyClientError, runAgentHostWrite } from '@canopy/core-client';
-import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import {
   CanopyOperationError,
   type CanopyHandlerContext,
   type PlatformOperatingSystem,
 } from '@canopy/core-runtime';
-import {
-  selectAgentHostRoute,
-  type AgentHostRoute,
-} from '@canopy/desktop-shared/node/agent-host-route/selector';
+import { selectAgentHostRoute } from '@canopy/desktop-shared/node/agent-host-route/selector';
 import {
   TRANSIENT_RETRY_STATE_EVENT_TYPE,
   type ChatActiveSessions,
@@ -18,67 +13,78 @@ import {
   type ChatUpdatePluginsResponse,
   type TransientRetryStateSnapshotEntry,
 } from '@canopy/desktop-shared/types';
-import type {
-  CoreChatActiveSession,
-  CoreChatTransientRetryEntry,
-  CanopyInstructionHandlerMap,
-  CanopyQueryHandlerMap,
+import {
+  CORE_CHAT_SCOPE_GRANTS,
+  CORE_CHAT_TRANSIENT_RETRY_CANCEL_RESUME_REVISION,
+  type CoreChatActiveSession,
+  type CoreChatTransientRetryEntry,
+  type CanopyInstructionHandlerMap,
+  type CanopyInstructionResult,
+  type CanopyQueryHandlerMap,
 } from '@canopy/protocol/canopy-core';
 import {
   assertDaemonChatReader,
   assertDaemonChatWriter,
   daemonChatRouteSession,
   daemonOnly,
-  type DaemonChatSessionOpener,
 } from './daemon-chat-session';
 import { isAgentProviderType } from './agent-provider-type';
-import type { ElectronDaemonClient } from './electron-daemon-host';
+import { mainHostedRetries } from './main-hosted-retries';
+import { logMainProcessWarn } from '../lib/main-process-logging';
+import { routeChatTabsAdhocMigrate } from './daemon-chat-adhoc-migrate-route';
+import {
+  appendInstructionOnDaemon,
+  type AppendedChatInstruction,
+} from './daemon-chat-instruction-append';
+import { savePluginsOnDaemon } from './daemon-chat-plugin-save';
+import { routeChatWorktreeFork } from './worktree-fork-owner';
+import {
+  pairedTaskOpen,
+  PairedChatRefusedError,
+} from '../remote-control/host/paired-chat-access';
+import {
+  type Target,
+  type ChatSessionsRouteOptions,
+  type DaemonChatCallLimit,
+  hostPlatform,
+  wire,
+  type Client,
+  type SessionQuery,
+  type SessionInstruction,
+  hydratedRetries,
+  type StoppedDaemonChatTurn,
+} from './sessions-route-support';
 
-/**
- * CAN-9199 B2-B: desktop routes for the daemon chat host's live session
- * reads and controls. Under `in_process` (the compiled production rows
- * today) every channel answers in process as before. Under `daemon` each
- * goes to `core-daemon` over Electron main's proven-peer session with no
- * in-process fallback: an unreachable daemon throws typed, a lost reply after
- * dispatch throws `CanopyOutcomeUnknownError`, and a daemon refusal
- * (`execution_uncomposed` until CAN-9909 8-C composes live sessions) stays
- * typed. The channels keep their arguments (Ruling 16:28 R1: no
- * remote-control change, `REMOTE_PROTOCOL_VERSION` stays 32).
- */
+export { takeHydratedRetry } from './sessions-route-support';
+export type {
+  ChatSessionsRouteOptions,
+  DaemonChatCallLimit,
+  StoppedDaemonChatTurn,
+} from './sessions-route-support';
 
 export const DAEMON_CHAT_SESSIONS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = Object.freeze({ darwin: true, linux: true, win32: true });
 
-export interface ChatSessionsRouteOptions {
-  readonly route?: () => AgentHostRoute;
-  readonly platform?: () => PlatformOperatingSystem | null;
-  /** The daemon session; tests inject one. */
-  readonly session?: () => Promise<
-    Pick<ElectronDaemonClient, 'instruction' | 'query'>
-  >;
-  readonly openSession?: DaemonChatSessionOpener;
-}
-
-type Target = { projectId: string; worktreeId: string; chatId: string };
-
-/**
- * CAN-9199 CQ-2a: reads go on the shared read-only chat session, writes on
- * this route's own session; no read rides a write grant.
- */
 const daemonSession = (
   options: ChatSessionsRouteOptions,
   read: boolean,
 ): ReturnType<typeof daemonChatRouteSession> =>
   daemonChatRouteSession(options, 'electron-main:chat-sessions', read);
 
-function hostPlatform(): PlatformOperatingSystem | null {
-  try {
-    return hostPlatformOperatingSystem();
-  } catch {
-    return null;
-  }
-}
+const RETRY_OPERATIONS: ReadonlySet<string> = new Set([
+  'core.chat.transientRetry.snapshot.get',
+  'core.chat.transientRetry.cancel',
+]);
+
+const retrySession = (
+  options: ChatSessionsRouteOptions,
+): ReturnType<typeof daemonChatRouteSession> =>
+  daemonChatRouteSession(options, 'electron-main:chat-retries', false, [
+    'core.chat.read',
+    'core.chat.write',
+    CORE_CHAT_SCOPE_GRANTS.host,
+  ]);
 
 function routed(options: ChatSessionsRouteOptions): boolean {
   const platform = (options.platform ?? hostPlatform)();
@@ -89,55 +95,40 @@ function routed(options: ChatSessionsRouteOptions): boolean {
   );
 }
 
-const wire = ({
-  projectId,
-  worktreeId,
-  chatId,
-}: Target): {
-  scope: { workspaceId: string; worktreeId: string };
-  chatId: string;
-} => ({
-  scope: { workspaceId: projectId, worktreeId },
-  chatId,
-});
-
-/** The session's calls, by operation name (each name is checked below). */
-type Client = Record<
-  'query' | 'instruction',
-  (operation: string, params: unknown, ...rest: unknown[]) => Promise<unknown>
->;
-type SessionQuery =
-  | 'core.chat.sessions.active.list'
-  | 'core.chat.session.contextUsage.get'
-  | 'core.chat.transientRetry.snapshot.get';
-type SessionInstruction =
-  | 'core.chat.session.destroy'
-  | 'core.chat.transientRetry.cancel'
-  | 'core.chat.update';
-
-/**
- * One operation on the daemon under the daemon route, else null. A write's
- * lost reply after dispatch is an unknown outcome; a client error becomes
- * the typed operation error.
- */
 async function viaDaemon<T>(
   operation: SessionQuery | SessionInstruction,
   options: ChatSessionsRouteOptions,
   params: unknown,
-  signal?: AbortSignal,
+  limit?: Pick<DaemonChatCallLimit, 'signal'> & Partial<DaemonChatCallLimit>,
+  paramsAt?: (revision: number) => unknown,
+  forApp = true,
 ): Promise<T | null> {
   if (!routed(options)) return null;
-  const extra = signal ? [{ signal }] : [];
+  const extra = limit
+    ? [
+        {
+          signal: limit.signal,
+          ...(limit.deadlineAt !== undefined && {
+            metadata: { deadlineAt: limit.deadlineAt },
+          }),
+        },
+      ]
+    : [];
   const read = operation.endsWith('.get') || operation.endsWith('.list');
   try {
-    const client = (await daemonSession(options, read)) as Client;
-    if (read) return (await client.query(operation, params, ...extra)) as T;
+    const client = (await (forApp && RETRY_OPERATIONS.has(operation)
+      ? retrySession(options)
+      : daemonSession(options, read))) as Client;
+    const sent = paramsAt
+      ? paramsAt(client.manifest?.schemaRevisions?.get(operation) ?? 1)
+      : params;
+    if (read) return (await client.query(operation, sent, ...extra)) as T;
     return (await runAgentHostWrite({
       operation,
       daemon: (attempt) => {
         attempt.markReached();
         attempt.markDispatched();
-        return client.instruction(operation, params, ...extra);
+        return client.instruction(operation, sent, ...extra);
       },
     })) as T;
   } catch (error) {
@@ -147,7 +138,6 @@ async function viaDaemon<T>(
   }
 }
 
-/** `chat:active-sessions` under the daemon route; null in process. */
 export async function readDaemonChatActiveSessions(
   scope: { projectId: string; worktreeId: string },
   options: ChatSessionsRouteOptions = {},
@@ -176,7 +166,6 @@ export async function readDaemonChatActiveSessions(
   );
 }
 
-/** `chat:get-context-usage` under the daemon route; null in process. */
 export async function readDaemonChatSessionContextUsage(
   target: Target,
   options: ChatSessionsRouteOptions = {},
@@ -188,26 +177,6 @@ export async function readDaemonChatSessionContextUsage(
   );
 }
 
-// A renderer can hydrate without the legacy push ever seeing an active
-// patch. Each chat keeps the newest live entry any snapshot read gave it
-// until the relay takes it on that chat's next patch or tab removal.
-const hydratedRetries = new Map<
-  string,
-  TransientRetryStateSnapshotEntry['data']
->();
-export function takeHydratedRetry(
-  key: string,
-): TransientRetryStateSnapshotEntry['data'] | undefined {
-  const data = hydratedRetries.get(key);
-  hydratedRetries.delete(key);
-  return data;
-}
-
-/**
- * `chat:transient-retry-get-snapshot` under the daemon route; null in
- * process. Daemon-hosted turns' retries live in the daemon's scheduler
- * (CAN-9908), so the renderer hydrates its retry banners from there.
- */
 export async function readDaemonChatTransientRetrySnapshot(
   options: ChatSessionsRouteOptions = {},
 ): Promise<TransientRetryStateSnapshotEntry[] | null> {
@@ -217,10 +186,8 @@ export async function readDaemonChatTransientRetrySnapshot(
     {},
   );
   if (!found) return null;
-  // Every window reads the same daemon snapshot. A chat's entry is replaced
-  // by a newer live state and otherwise kept, so one window's read never
-  // drops the shown banner another window still has to clear.
-  return found.entries.flatMap(({ projectId, worktreeId, chatId, state }) => {
+  const onDaemon = found.entries.flatMap((entry) => {
+    const { projectId, worktreeId, chatId, state } = entry;
     const { provider } = state;
     if (!isAgentProviderType(provider)) return [];
     const data: TransientRetryStateSnapshotEntry['data'] = {
@@ -235,45 +202,85 @@ export async function readDaemonChatTransientRetrySnapshot(
       );
     return [{ projectId, worktreeId, chatId, data }];
   });
+  return [...onDaemon, ...(mainHostedRetries()?.snapshot() ?? [])];
 }
 
-/**
- * `chat:transient-retry-cancel` under the daemon route: the daemon ends the
- * chat's retry (`banner-dismiss`). Null in process.
- */
+async function besideRetryInMain<T>(
+  ended: boolean,
+  onDaemon: () => Promise<T>,
+  answer: (reply?: T) => T,
+): Promise<T> {
+  if (!ended) return onDaemon();
+  try {
+    return answer(await onDaemon());
+  } catch (error) {
+    logMainProcessWarn('[chat-retry] The daemon retry cancel failed', error);
+    return answer();
+  }
+}
+
 export async function cancelDaemonChatTransientRetry(
   target: Target,
   options: ChatSessionsRouteOptions = {},
+  limit?: DaemonChatCallLimit,
 ): Promise<{ cancelled: boolean } | null> {
-  return viaDaemon<{ cancelled: boolean }>(
-    'core.chat.transientRetry.cancel',
-    options,
-    wire(target),
+  const ended =
+    routed(options) &&
+    mainHostedRetries()?.end(target, 'banner-dismiss') === true;
+  return besideRetryInMain<{ cancelled: boolean } | null>(
+    ended,
+    () =>
+      viaDaemon(
+        'core.chat.transientRetry.cancel',
+        options,
+        wire(target),
+        limit,
+      ),
+    () => ({ cancelled: true }),
   );
 }
 
-/**
- * Stop only a daemon-launched retry. The ordinary banner cancel never
- * includes this arm, even if its IPC argument has extra properties.
- */
 export async function stopDaemonChatRetry(
   target: Target & { readonly expectedUserMessageId?: string },
   options: ChatSessionsRouteOptions = {},
-): Promise<boolean> {
+  limit?: DaemonChatCallLimit,
+): Promise<StoppedDaemonChatTurn> {
   const { expectedUserMessageId } = target;
-  const reply = await viaDaemon<{ cancelled: boolean }>(
-    'core.chat.transientRetry.cancel',
-    options,
-    {
-      ...wire(target),
-      stop:
-        expectedUserMessageId === undefined ? {} : { expectedUserMessageId },
-    },
+  const ended =
+    routed(options) &&
+    mainHostedRetries()?.end(target, 'stop', expectedUserMessageId) === true;
+  return besideRetryInMain<StoppedDaemonChatTurn>(
+    ended,
+    () => stopRetryOnDaemon(target, options, limit),
+    (reply) => reply || true,
   );
-  return reply?.cancelled === true;
 }
 
-/** Returns false when session destruction is routed in process. */
+async function stopRetryOnDaemon(
+  target: Target & { readonly expectedUserMessageId?: string },
+  options: ChatSessionsRouteOptions,
+  limit: DaemonChatCallLimit | undefined,
+): Promise<StoppedDaemonChatTurn> {
+  const { expectedUserMessageId } = target;
+  const params = {
+    ...wire(target),
+    stop: expectedUserMessageId === undefined ? {} : { expectedUserMessageId },
+  };
+  const reply = await viaDaemon<{
+    cancelled: boolean;
+    resumableTurn?: { userMessageId: string };
+  }>('core.chat.transientRetry.cancel', options, params, limit, (advertised) =>
+    advertised >= CORE_CHAT_TRANSIENT_RETRY_CANCEL_RESUME_REVISION
+      ? {
+          ...params,
+          revision: CORE_CHAT_TRANSIENT_RETRY_CANCEL_RESUME_REVISION,
+        }
+      : params,
+  );
+  if (reply?.cancelled !== true) return false;
+  return reply.resumableTurn ? { resumableTurn: reply.resumableTurn } : true;
+}
+
 export async function destroyDaemonChatSession(
   target: Target,
   options: ChatSessionsRouteOptions = {},
@@ -284,83 +291,105 @@ export async function destroyDaemonChatSession(
   );
 }
 
-/**
- * `chat:update-plugins` under the daemon route; null in process. The daemon
- * applies a plugin change only through its live session port, so the
- * request's Codex thread and default-tombstone work stays with Electron
- * main's body and is refused typed here.
- */
 export async function updateDaemonChatPlugins(
   request: ChatUpdatePluginsRequest,
   options: ChatSessionsRouteOptions = {},
 ): Promise<ChatUpdatePluginsResponse | null> {
+  if ((options.remote || options.canCommitSettings) && !pairedTaskOpen(request))
+    throw new PairedChatRefusedError();
   if (!routed(options)) return null;
-  const { projectId, worktreeId, chatId, pluginSelections, ...rest } = request;
-  const { deferredToolsAllowed, ...unsupported } = rest;
-  if (Object.keys(unsupported).length > 0)
-    throw new CanopyOperationError({
-      kind: 'capability_unavailable',
-      message: 'Daemon chats do not serve these fields.',
-      details: { reason: 'unserved', unsupported: Object.keys(unsupported) },
-      retry: { kind: 'never' },
-    });
-  const patch = {
-    pluginSelections,
-    ...(deferredToolsAllowed !== undefined && { deferredToolsAllowed }),
-  };
-  const commandId = `plugins-${randomUUID()}`;
-  const result = await viaDaemon<{ outcome: string; reason?: string }>(
-    'core.chat.update',
-    options,
-    {
-      projectId,
-      worktreeId,
-      commandId,
-      action: { type: 'chat.patch_tab_settings', tabId: chatId, patch },
-      _meta: { idempotencyKey: commandId },
+  return savePluginsOnDaemon(request, options, (params) =>
+    viaDaemon('core.chat.update', options, params),
+  );
+}
+
+export async function appendDaemonChatInstruction(
+  target: Target,
+  instruction: AppendedChatInstruction,
+  options: ChatSessionsRouteOptions = {},
+): Promise<void> {
+  const { canCommitSettings } = options;
+  if (canCommitSettings && !pairedTaskOpen(target))
+    throw new PairedChatRefusedError();
+  await appendInstructionOnDaemon(
+    target,
+    instruction,
+    canCommitSettings,
+    async (params) => {
+      const reply = await viaDaemon<
+        CanopyInstructionResult<'core.chat.update'>
+      >('core.chat.update', options, params);
+      if (!reply) throw daemonOnly('core.chat.update');
+      return reply;
     },
   );
-  if (
-    result &&
-    result.outcome !== 'applied' &&
-    result.outcome !== 'already_applied'
-  )
-    throw new Error(result.reason ?? 'The chat plugins were not saved.');
-  return patch;
 }
 
 type Queries = CanopyQueryHandlerMap<CanopyHandlerContext>;
 type Instructions = CanopyInstructionHandlerMap<CanopyHandlerContext>;
 
-/**
- * The desktop owners of the B2-B operations: each forwards to the daemon
- * under the daemon route; in process its channel answers from Electron
- * main, so the operation itself is not served.
- */
+interface RetryCancelParams {
+  readonly scope: { readonly workspaceId: string; readonly worktreeId: string };
+  readonly chatId: string;
+  readonly stop?: { readonly expectedUserMessageId?: string };
+}
+
 export function routeChatSessionOperations(
   options: ChatSessionsRouteOptions = {},
 ): {
   queries: Pick<Queries, SessionQuery>;
   instructions: Pick<
     Instructions,
-    Exclude<SessionInstruction, 'core.chat.update'>
+    | Exclude<SessionInstruction, 'core.chat.update'>
+    | 'core.chat.tabs.adhocMigrate'
+    | 'core.chat.tabs.forkWorktree'
   >;
 } {
+  const tabsRouteOptions = {
+    ...(options.route ? { route: options.route } : {}),
+    ...(options.platform ? { platform: options.platform } : {}),
+    ...(options.session ? { session: options.session } : {}),
+  };
   const forward =
     (operation: SessionQuery | SessionInstruction) =>
     async (params: unknown, context: CanopyHandlerContext): Promise<never> => {
       if (!routed(options)) throw daemonOnly(operation);
-      // CAN-9199 CQ-2a: this computer's callers only, before any daemon call.
+      let forApp = true;
       if (operation.endsWith('.get') || operation.endsWith('.list'))
-        assertDaemonChatReader(context.caller, operation);
+        forApp = assertDaemonChatReader(context.caller, operation);
       else assertDaemonChatWriter(context.caller, operation);
       return (await viaDaemon(
         operation,
         options,
         params,
-        context.signal,
+        { signal: context.signal },
+        undefined,
+        forApp,
       )) as never;
     };
+  const cancelRetry = async (
+    params: unknown,
+    context: CanopyHandlerContext,
+  ): Promise<never> => {
+    if (!routed(options)) throw daemonOnly('core.chat.transientRetry.cancel');
+    assertDaemonChatWriter(context.caller, 'core.chat.transientRetry.cancel');
+    const { scope, chatId, stop } = params as RetryCancelParams;
+    const ended =
+      mainHostedRetries()?.end(
+        {
+          projectId: scope.workspaceId,
+          worktreeId: scope.worktreeId,
+          chatId,
+        },
+        stop ? 'stop' : 'banner-dismiss',
+        stop?.expectedUserMessageId,
+      ) === true;
+    return (await besideRetryInMain<object>(
+      ended,
+      () => forward('core.chat.transientRetry.cancel')(params, context),
+      (reply) => ({ ...reply, cancelled: true }),
+    )) as never;
+  };
   return {
     queries: {
       'core.chat.sessions.active.list': forward(
@@ -375,9 +404,10 @@ export function routeChatSessionOperations(
     },
     instructions: {
       'core.chat.session.destroy': forward('core.chat.session.destroy'),
-      'core.chat.transientRetry.cancel': forward(
-        'core.chat.transientRetry.cancel',
-      ),
+      'core.chat.transientRetry.cancel': cancelRetry,
+      'core.chat.tabs.adhocMigrate':
+        routeChatTabsAdhocMigrate(tabsRouteOptions),
+      'core.chat.tabs.forkWorktree': routeChatWorktreeFork(tabsRouteOptions),
     },
   };
 }

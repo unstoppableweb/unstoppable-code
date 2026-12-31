@@ -13,10 +13,6 @@ import { SqliteResolutionProjection } from './resolution-projection';
 import { resolveWorkflowActionEdges } from './workflow-action-resolver';
 import type { ResolutionProjectionCounters } from './resolution-projection';
 
-/**
- * Recompute every binding in the same order as the full-reset oracle, while
- * keeping proposals in worker-local TEMP tables until all passes succeed.
- */
 export function runFullResolutionDiff(
   db: CodeGraphDatabase,
   store: CodeGraphStore,
@@ -86,8 +82,6 @@ export function runFullResolutionDiff(
     );
     return counters;
   } finally {
-    // Any resolver/apply/cleanup error propagates through the engine's outer
-    // build transaction, so facts, bindings, FTS, summary and markers roll back.
     projection.close();
   }
 }

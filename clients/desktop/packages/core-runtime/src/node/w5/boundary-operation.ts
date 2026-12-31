@@ -1,5 +1,3 @@
-// Explicit commit-log modules only: the commit-log index loads node:sqlite,
-// which only the worker opens.
 import type { W5CommitRequest, W5Resource } from './commit-log/commit-log';
 import {
   W5RevisionConflictError,
@@ -19,18 +17,11 @@ export interface W5BoundaryOptions {
 
 export interface W5BoundaryOperationInput extends W5BoundaryOptions {
   operation: string;
-  /** Trusted host-composed caller identity, distinct from the writer principal. */
   caller: string;
   parameters: unknown;
-  /**
-   * A keyed wire call's addressing (RR5): runs for a new key only, after the
-   * receipt lookup and before the reservation, so its refusal reserves nothing.
-   */
   admit?: () => Promise<void>;
   isPreEffectRefusal: (error: unknown) => boolean;
-  /** Foreground lifecycles recheck before returning, including receipt-only decisions. */
   recheckAtOutcome?: boolean;
-  /** Holds what the boundary writes: a keyed attempt from its reservation, otherwise all of it. */
   hold?: W5AttemptHold;
 }
 
@@ -46,12 +37,10 @@ export type W5BoundaryOperationRunner = <T>(
 
 export interface W5BoundaryOperationBindings {
   runKeyed: W5KeyedOperationRunner;
-  /** The host's commit; the runner only stages receipt-only decisions through it. */
   withCommit: (
     options: W5CommitOptions,
     work: () => Promise<void>,
   ) => Promise<void>;
-  /** Host-owned typed refusals, safe before the attempt's first effect. */
   isHostRefusal: (error: unknown) => boolean;
 }
 
@@ -72,7 +61,6 @@ export function w5ExpectedRevision(
   return revision === undefined ? undefined : [{ resource, revision }];
 }
 
-/** Read-only preflight before uncertain effects; the canonical decision checks again. */
 export function createW5ExpectedRevisionCheck(
   readRevisions: W5RevisionReader,
 ): W5ExpectedRevisionCheck {
@@ -92,7 +80,6 @@ export function createW5ExpectedRevisionCheck(
   };
 }
 
-/** Keep the reservation through publication hooks and the boundary's final result. */
 export function createW5BoundaryOperationRunner(
   bindings: W5BoundaryOperationBindings,
 ): W5BoundaryOperationRunner {
@@ -142,7 +129,6 @@ export function createW5BoundaryOperationRunner(
       },
       decode,
       async (binding, attempt) => {
-        // Canonical writes do not consume the reservation before post-commit effects.
         const options: W5CommitOptions = {
           operation: binding.operation,
           beforeDecision: binding.beforeDecision,

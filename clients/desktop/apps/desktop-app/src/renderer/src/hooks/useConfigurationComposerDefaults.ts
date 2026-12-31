@@ -33,7 +33,6 @@ import {
   subscribeRendererModelFacts,
 } from '@/stores/modelPolicyRuntime';
 
-/** Destination defaults for a configuration draft, without subscribing to Home's draft. */
 export function useConfigurationComposerDefaults(
   context: ConfigurationComposerContext,
   model: ChatModel | undefined,
@@ -58,9 +57,6 @@ export function useConfigurationComposerDefaults(
   useEffect(() => {
     if (context.kind !== 'advisor') return;
     let active = true;
-    // The runtime view: a draft seeded before the model defaults load starts
-    // on the model new chats use, not a saved one this computer replaces
-    // (CAN-8111).
     const refreshPreferences = (): void => {
       void window.api
         .loadPreferences()
@@ -136,9 +132,6 @@ export function useConfigurationComposerDefaults(
           ? advisorPreferences?.appAdvisorThinkingLevel
           : undefined),
     );
-    // Each record resolves on its own (exact speed, then its legacy boolean)
-    // before the next one, so a draft's explicit Regular beats an inherited
-    // or default Ultra fast.
     const speed = resolveHomeSpeed(resolvedModel.model, {
       speed:
         readCodexSpeedRecord(modelConfig) ??
@@ -160,7 +153,6 @@ export function useConfigurationComposerDefaults(
           ? advisorPreferences?.appAdvisorPluginSelections
           : selections,
     };
-    // Resolver reads the subscribed model and runtime facts directly.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     workspaceId,

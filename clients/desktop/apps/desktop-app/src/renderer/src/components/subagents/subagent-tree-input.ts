@@ -10,7 +10,6 @@ function compareText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-/** Maps the managed-tree IPC projection onto the pure transcript tree input. */
 export function managedSubagentInputFromTreeEntry(
   entry: ManagedDelegationTreeEntry,
 ): ManagedSubagentInput {
@@ -31,7 +30,6 @@ export function managedSubagentInputFromTreeEntry(
   };
 }
 
-/** Combines the canonical IPC tree with loaded transcript-only native detail. */
 export function buildDesktopSubagentTreeInput(input: {
   readonly root: { readonly id: string; readonly title: string };
   readonly managedEntries: readonly ManagedDelegationTreeEntry[] | null;
@@ -84,6 +82,8 @@ function snapshotFingerprint(input: ManagedSubagentInput): readonly unknown[] {
     snapshot.reportedRoute?.runtimeModelLabel ?? '',
     snapshot.requestedModelId ?? '',
     snapshot.error?.message ?? '',
+    snapshot.control?.operationId ?? '',
+    snapshot.control?.status ?? '',
     input.createdAt ?? 0,
     input.startedAt ?? 0,
     input.settledAt ?? 0,
@@ -99,7 +99,6 @@ function stableRows<T>(
   );
 }
 
-/** Fingerprints only values that affect the tree/inspector, not transcript text. */
 export function subagentTreeInputFingerprint(input: SubagentTreeInput): string {
   const managed = stableRows(
     input.managed,

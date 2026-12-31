@@ -7,18 +7,6 @@ import type {
 } from '@canopy/core-runtime/node/w5/commit-log/worker-contract';
 import { loadConfinedRead } from './supervision/owned-child';
 
-/*
- * Windows W5 capture reads (CAN-5202) through the owned-child addon's
- * `readConfinedFile`: the root handle must name the resolved root, and each
- * component opens relative to its parent's handle, refusing every reparse
- * point (packages/core-platform/native/owned-child/src/confined_read_win.c).
- * Bytes come only from a file handle with exactly one link on the root's
- * volume whose identity is unchanged across the read, so a hard link to a
- * file outside the root is `unsafe-path`. Anything unexpected from the addon
- * reads as `io`; an addon that does not load leaves the capture refused,
- * never a pathname-only fallback.
- */
-
 type NativeRead = (
   root: string,
   components: readonly string[],
@@ -30,25 +18,14 @@ const IO: W5ConfinedFileRead = Object.freeze({
   reason: 'io',
 });
 
-/** The NT path limit, in UTF-16 units, as the addon bounds a request. */
 const CONFINED_PATH_MAX_CHARS = 32_767;
-/** The longest device prefix the addon adds: `\\?\UNC\` less `\\`. */
 const CONFINED_PREFIX_CHARS = 6;
 const CONFINED_NAME_MAX_CHARS = 255;
 // eslint-disable-next-line no-control-regex -- control characters are refused
 const CONFINED_NAME_FORBIDDEN = /[\u0000-\u001f\\/:*?"<>|]/;
-// The base before any extension, less trailing spaces; ASCII case only, as the
-// addon folds it.
 const CONFINED_RESERVED_NAME =
   /^(?:CON|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$) *(?:\.|$)/i;
 
-/**
- * One component the addon accepts (confined_read_win.c `cr_valid_name`): any
- * Win32 name, Unicode included, of 1-255 UTF-16 units, without a control
- * character, `\`, `/`, `:` (streams), wildcard syntax, a trailing dot or
- * space (so never `.` or `..`) or a reserved device name such as `CON` or
- * `nul.txt`.
- */
 export function isConfinedComponent(name: unknown): name is string {
   return (
     typeof name === 'string' &&
@@ -61,11 +38,6 @@ export function isConfinedComponent(name: unknown): name is string {
   );
 }
 
-/**
- * Whether every component is one the addon accepts and the whole `\\?\` path
- * stays within the NT limit, as the addon checks; there is no component-count
- * limit beyond that. The root itself is the addon's to check.
- */
 export function isConfinedRequest(
   root: unknown,
   components: readonly unknown[],
@@ -85,10 +57,6 @@ const field = (value: unknown, key: string): unknown =>
     ? Reflect.get(value, key)
     : undefined;
 
-/**
- * The addon's read result as a typed one; anything unexpected, or bytes past
- * `maxBytes`, reads as `io`. Shared with `windows-confined-fs.ts`.
- */
 export function parseW5ConfinedRead(
   value: unknown,
   maxBytes: number,
@@ -119,10 +87,6 @@ export function parseW5ConfinedRead(
   }
 }
 
-/**
- * A reader over the addon's call; its errors and malformed results read as
- * `io`, as does a request the addon would refuse, without calling it.
- */
 export function createW5ConfinedFileReader(
   read: NativeRead,
 ): W5ConfinedFileReader {
@@ -153,12 +117,6 @@ function load(
   }
 }
 
-/**
- * The trusted host's Windows reader from the owned-child addon at
- * `nativePath`, loaded once on first use. Null off Windows, without a fully
- * qualified path, or when the addon does not load or lacks the call; a
- * failed load is not retried until the worker restarts.
- */
 export function windowsW5ConfinedFileReader(
   os: PlatformOperatingSystem | null,
   nativePath: string | undefined,

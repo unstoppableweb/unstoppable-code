@@ -35,39 +35,26 @@ export interface CoreExecutionHandlers {
   streams: ExecutionStreamHandlers;
 }
 
-/**
- * What a host adds to its own accounting before clients read it, such as
- * work another execution host on the machine reports.
- */
 export interface ExecutionStatusView<TMetadata extends { type: string }> {
   project(
     snapshot: ExecutionAccountingSnapshot<TMetadata>,
   ): ExecutionAccountingSnapshot<TMetadata>;
-  /** Notes each change to what `project` adds between samples. */
   subscribe(onChange: () => void): () => void;
 }
 
 export interface CoreExecutionHandlerOptions<
   TMetadata extends { type: string },
 > {
-  /**
-   * Sees the host snapshot each `core.execution.status.get` projects, before
-   * the view, so an in-process host can keep its own metadata for a
-   * compatibility payload.
-   */
   readonly observeRead?: (
     snapshot: ExecutionAccountingSnapshot<TMetadata>,
   ) => void;
   readonly view?: ExecutionStatusView<TMetadata>;
 }
 
-/** Host strings such as process command lines can exceed the wire bounds. */
 function bounded(value: string, limit: number): string {
   return value.length > limit ? value.slice(0, limit) : value;
 }
 
-// FNV-1a, twice with different offsets: a stable suffix that keeps two long
-// IDs sharing a prefix apart without a platform hash.
 function fingerprint(value: string): string {
   let first = 0x811c9dc5;
   let second = 0x01000193;
@@ -79,14 +66,12 @@ function fingerprint(value: string): string {
   return `${first.toString(16).padStart(8, '0')}${second.toString(16).padStart(8, '0')}`;
 }
 
-/** Composite host IDs can exceed the wire bound; parent links map the same way. */
 function boundedId(value: string): string {
   if (value.length <= CORE_EXECUTION_LIMITS.id) return value;
   const suffix = `~${fingerprint(value)}`;
   return `${value.slice(0, CORE_EXECUTION_LIMITS.id - suffix.length)}${suffix}`;
 }
 
-/** Host metrics are finite and non-negative on the wire. */
 function metric(value: number): number {
   return Number.isFinite(value) && value > 0 ? value : 0;
 }
@@ -148,11 +133,6 @@ function familyStatusOf(
   };
 }
 
-/**
- * The portable execution status: the sample's process tree, flattened with
- * parent links, and family counts. Host metadata stays with the host; only
- * its kind crosses the wire.
- */
 export function coreExecutionStatus<TMetadata extends { type: string }>(
   snapshot: ExecutionAccountingSnapshot<TMetadata>,
   families: Readonly<Record<ExecutionFamily, ExecutionFamilyStatus>>,
@@ -192,15 +172,6 @@ export function coreExecutionStatus<TMetadata extends { type: string }>(
   };
 }
 
-/**
- * `core.execution.*` over one host's execution accounting. Every client of
- * that host reads the same accounting, through the host's view when it has
- * one: a read returns the last sample with live family counts, sampling
- * again first when processes were registered or unregistered since, and the
- * events stream sends the current status on open and then each sample,
- * whoever asked for it, and each change the view notes. Closing a stream
- * only unsubscribes; it never releases work.
- */
 export function createCoreExecutionHandlers<TMetadata extends { type: string }>(
   accounting: ExecutionAccounting<TMetadata>,
   options: CoreExecutionHandlerOptions<TMetadata> = {},
@@ -255,13 +226,10 @@ export function createCoreExecutionHandlers<TMetadata extends { type: string }>(
               ? accounting.isMemoryGuardBlocked()
               : snapshot.memoryGuardBlocked,
           );
-          // The sink refuses items once the stream has ended, including when
-          // a slow client overflows its buffer.
           if (sink.emit({ status }) === null) unsubscribe();
         };
         unsubscribeSamples = accounting.subscribe(send);
         if (options.view)
-          // A view change has no new sample; the guard may read the view too.
           unsubscribeView = options.view.subscribe((): void =>
             send(accounting.getSnapshot(), true),
           );

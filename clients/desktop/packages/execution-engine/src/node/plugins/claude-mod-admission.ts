@@ -11,6 +11,7 @@ import {
   statSync,
 } from 'node:fs';
 import type { BigIntStats, Dirent } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 import type { SettingSource } from '@anthropic-ai/claude-agent-sdk';
@@ -26,48 +27,26 @@ import {
 export interface ClaudeModPluginInput {
   pluginId: string;
   installPath: string | null;
-  /**
-   * An ambient id Claude won't load: a higher settings layer turns it off,
-   * or it has no install. It is still turned off, with no skipped record.
-   */
   notLoaded?: true;
-  /**
-   * An ambient id enabled in settings whose install record can't be read:
-   * Claude's `installed_plugins.json` is unreadable or does not parse.
-   */
   installListUnreadable?: true;
-  /**
-   * A Mod Claude wrote in a session: the `<name>@inline` ids Claude loads it
-   * under, turned off in place of `pluginId` (Canopy's `<name>@claude-session`).
-   */
   inlineIds?: readonly string[];
+  entryHooks?: unknown;
 }
 
 export type ClaudeModAuthority = 'ok' | 'absent' | 'unreadable';
 
 export interface ClaudeModAdmissionInput {
   enabled: boolean;
-  /** The Claude config folder the ambient plugins were read from. */
   claudeConfigDir?: string;
   authority: ClaudeModAuthority;
   admissions: readonly ClaudeModAdmission[];
   modsDisabled: boolean;
   selectedPlugins: readonly ClaudeModPluginInput[];
   ambientPlugins: readonly ClaudeModPluginInput[];
-  /**
-   * `<name>@inline` ids of Mods Claude wrote in earlier sessions, which load
-   * when a session resumes. Listed while every Mod is off, to turn them off.
-   */
   sessionModIds?: readonly string[];
-  /** Mods Claude wrote in the session this launch resumes, each admitted like any Mod. */
   sessionMods?: readonly ClaudeModPluginInput[];
 }
 
-/**
- * Flag-tier settings a launch merges last. While admission is on, `env` empties
- * CLAUDE_CODE_PLUGIN_DIRS: Claude applies flag-tier env over both the inherited
- * value and user-settings env, so no plugin dir loads outside admission.
- */
 export interface ClaudeModAdmissionSettings {
   enabledPlugins?: Record<string, false>;
   env?: { CLAUDE_CODE_PLUGIN_DIRS: '' };
@@ -103,7 +82,6 @@ export interface ClaudeModLaunchPlugin {
 export interface ClaudeModAdmissionLaunch {
   version: 1;
   cwd: string;
-  /** The absolute Claude config folder the ambient plugins were read from. */
   claudeConfigDir?: string;
   settingSources: readonly SettingSource[];
   settings?: ClaudeModAdmissionSettings;
@@ -123,8 +101,14 @@ const DEFAULT_MAX_PLUGIN_FILES = 20_000;
 const DEFAULT_MAX_PLUGIN_ENTRIES = 40_000;
 const DEFAULT_MAX_PLUGIN_BYTES = 128 * 1024 * 1024;
 const DIGEST_VERSION = Buffer.from('canopy-claude-plugin-content-v1', 'utf8');
-// Claude Code 2.1.310 reads a plugin dir with none of these top-level names as
-// a collection, and loads each child plugin in it.
+const DIGEST_WITH_ENTRY_VERSION = Buffer.from(
+  'canopy-claude-plugin-content-and-entry-v1',
+  'utf8',
+);
+const PROJECT_SERVERS_VERSION = Buffer.from(
+  'canopy-claude-project-servers-v1',
+  'utf8',
+);
 const CLAUDE_PLUGIN_COMPONENT_DIRS = [
   'commands',
   'skills',
@@ -167,36 +151,7 @@ function compareBytewise(left: string, right: string): number {
   return Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'));
 }
 
-/**
- * The config folder a Claude child uses: a set CLAUDE_CONFIG_DIR taken
- * literally (empty and whitespace included) against its cwd, else `.claude`
- * under the child's own HOME, as Claude Code 2.1.310 resolves it.
- */
-/**
- * The home a Claude child resolves its default config folder from, read from
- * the child's own environment (CAN-9909): HOME, else USERPROFILE on Windows.
- * Windows names match in any case, and of several spellings the child gets
- * the one Node's spawn keeps: the first in sorted key order, whatever its
- * value. Admission and the final launch check use this one resolver, so they
- * never inspect a profile other than the child's.
- */
-export function claudeChildHome(
-  env: Readonly<Record<string, string | undefined>>,
-  windows: boolean,
-): string | undefined {
-  const read = (name: string): string | undefined => {
-    if (!windows) return env[name]?.trim() ? env[name] : undefined;
-    // Node sorts the keys with the default sort and drops every later
-    // spelling of a name (child_process normalizeSpawnArguments on win32).
-    const passed = Object.keys(env)
-      .filter((key) => key.toUpperCase() === name)
-      // UTF-16 code unit order, as the default sort compares strings.
-      .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))[0];
-    const value = passed === undefined ? undefined : env[passed];
-    return value?.trim() ? value : undefined;
-  };
-  return read('HOME') ?? (windows ? read('USERPROFILE') : undefined);
-}
+export { claudeChildHome } from '@canopy/core-platform/claude-place';
 
 export function effectiveClaudeConfigDir(
   value: string | undefined,
@@ -211,24 +166,15 @@ export function effectiveClaudeConfigDir(
   ).normalize('NFC');
 }
 
-/**
- * Parse a JSON file as Claude does: invalid UTF-8 bytes decode to U+FFFD
- * (Claude Code 2.1.310 still applies such a settings file), and one leading
- * BOM is stripped.
- */
 export function parseClaudeJsonFile(bytes: Buffer): unknown {
   return JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
 }
 
-/** The nearest folder at or above cwd that holds `.git`, as Claude scopes it. */
 export function findClaudeProjectGitRoot(cwd: string): string | undefined {
-  // Claude runs from the physical cwd, so walk up from it, not a symlink.
   let current = path.resolve(cwd);
   try {
     current = realpathSync(current);
-  } catch {
-    // An unresolvable cwd keeps its lexical form.
-  }
+  } catch {}
   while (true) {
     try {
       lstatSync(path.join(current, '.git'));
@@ -241,10 +187,6 @@ export function findClaudeProjectGitRoot(cwd: string): string | undefined {
   }
 }
 
-/**
- * True when two paths name the same file or folder after resolving symlinks,
- * through the nearest existing ancestor when the path itself does not exist.
- */
 export function isSameClaudePath(left: string, right: string): boolean {
   const canonical = (value: string): string => {
     let existing = path.resolve(value);
@@ -380,7 +322,6 @@ function collectPluginTree(
         return false;
       }
       if (stat.isSymbolicLink()) return false;
-      // `.git` is hashed too: Claude can load Mod code from under it.
       if (stat.isDirectory()) {
         entries.push({ relativePath, absolutePath, kind: 'directory', stat });
         if (
@@ -459,7 +400,6 @@ function validLimits(limits: ClaudePluginDigestLimits): {
     : null;
 }
 
-/** Hash a bounded, stable snapshot of every regular file and directory in a plugin. */
 export function computeClaudePluginContentDigest(
   pluginPath: string,
   limits: ClaudePluginDigestLimits = {},
@@ -555,11 +495,7 @@ function pathPresence(target: string): 'there' | 'absent' | 'unsure' {
   }
 }
 
-/**
- * The child plugins Claude loads when it reads `root` as a plugin dir: none
- * when a top-level marker makes it one plugin, `null` when that is unclear.
- */
-function claudeCollectionChildren(root: string): string[] | null {
+export function claudeCollectionChildren(root: string): string[] | null {
   let entries: Dirent[];
   try {
     entries = readdirSync(root, { withFileTypes: true });
@@ -575,7 +511,6 @@ function claudeCollectionChildren(root: string): string[] | null {
       path.join(root, '.claude-plugin', 'marketplace.json'),
     );
     if (pluginJson === 'unsure' || marketplaceJson === 'unsure') return null;
-    // A marketplace root with no plugin.json of its own is not one plugin.
     if (pluginJson === 'absent' && marketplaceJson === 'there') {
       candidates = entries.filter((entry) => entry.name !== '.claude-plugin');
     }
@@ -586,7 +521,6 @@ function claudeCollectionChildren(root: string): string[] | null {
   if (markers.some((name) => !CLAUDE_PLUGIN_COMPONENT_DIRS.includes(name))) {
     return [];
   }
-  // A component folder marks one plugin unless it is a plugin itself.
   const markerPresence = markers.map((name) =>
     pathPresence(path.join(root, name, '.claude-plugin', 'plugin.json')),
   );
@@ -605,11 +539,6 @@ function claudeCollectionChildren(root: string): string[] | null {
   return children;
 }
 
-/**
- * Inspect a plugin dir as Claude loads it: the root and, when Claude reads it
- * as a collection, each child plugin. Installed plugins always load as one
- * plugin, so for them the children only add disables.
- */
 export function inspectClaudePluginHooks(
   pluginPath: string,
 ): ClaudePluginHooksInspection {
@@ -631,7 +560,6 @@ export function inspectClaudePluginHooks(
   return { ...inspection, hooksFiles, hasMods };
 }
 
-/** Strictly inspect the default and manifest-named hooks files Claude Code reads. */
 function inspectPluginRoot(root: string): ClaudePluginHooksInspection {
   const manifest = readPluginManifest(root);
   if (manifest === false) return { success: false };
@@ -678,7 +606,149 @@ function inspectPluginRoot(root: string): ClaudePluginHooksInspection {
   return { success: true, pluginRoot: root, manifest, hooksFiles, hasMods };
 }
 
-/** A plugin Claude would load under a name admission cannot read. */
+function modulesIn(hooks: Readonly<Record<string, unknown>>): boolean {
+  const named = [
+    hooks.modules,
+    ...(isRecord(hooks.hooks) ? [hooks.hooks.modules] : []),
+  ];
+  return named.some(
+    (modules) =>
+      modules !== undefined &&
+      !(Array.isArray(modules) && modules.length === 0),
+  );
+}
+
+type EntryHooksInspection =
+  | { success: true; hasMods: boolean }
+  | { success: false };
+
+function inspectEntryHooks(
+  root: string,
+  hooks: unknown,
+  ownHooksFiles: readonly string[],
+): EntryHooksInspection {
+  if (hooks === undefined || hooks === null) {
+    return { success: true, hasMods: false };
+  }
+  let hasMods = false;
+  for (const each of Array.isArray(hooks) ? hooks : [hooks]) {
+    if (isRecord(each)) {
+      hasMods ||= modulesIn(each);
+      continue;
+    }
+    if (typeof each !== 'string') return { success: false };
+    const file = path.resolve(root, each);
+    if (ownHooksFiles.includes(file)) continue;
+    const read = readRegularFile(root, file);
+    if (read.status === 'missing') continue;
+    if (read.status !== 'ok') return { success: false };
+    try {
+      const parsed = parseClaudeJsonFile(read.bytes);
+      if (!isRecord(parsed)) return { success: false };
+      hasMods ||= modulesIn(parsed);
+    } catch {
+      return { success: false };
+    }
+  }
+  return { success: true, hasMods };
+}
+
+export function inspectClaudePluginWithEntry(
+  pluginPath: string,
+  entryHooks: unknown,
+): EntryHooksInspection & { entryHasMods?: boolean } {
+  const inspection = inspectClaudePluginHooks(pluginPath);
+  if (!inspection.success) return { success: false };
+  const entry = inspectEntryHooks(
+    inspection.pluginRoot,
+    entryHooks,
+    inspection.hooksFiles,
+  );
+  if (!entry.success) return entry;
+  return {
+    success: true,
+    hasMods: inspection.hasMods || entry.hasMods,
+    entryHasMods: entry.hasMods,
+  };
+}
+
+export function claudePluginAdmissionDigest(
+  pluginPath: string,
+  entryHooks: unknown,
+): string | null {
+  const inspection = inspectClaudePluginWithEntry(pluginPath, entryHooks);
+  const digest = computeClaudePluginContentDigest(pluginPath);
+  if (!inspection.success || !digest || !inspection.entryHasMods) return digest;
+  const hash = createHash('sha256');
+  updateLengthPrefixed(hash, DIGEST_WITH_ENTRY_VERSION);
+  updateLengthPrefixed(hash, Buffer.from(digest, 'utf8'));
+  updateLengthPrefixed(hash, Buffer.from(JSON.stringify(entryHooks), 'utf8'));
+  return `sha256:${hash.digest('hex')}`;
+}
+
+export function claudeProjectServersDigest(plugin: {
+  readonly pluginId: string;
+  readonly installPath: string;
+  readonly entry: unknown;
+  readonly folder: string;
+}): string | null {
+  const content = computeClaudePluginContentDigest(plugin.installPath);
+  if (!content) return null;
+  const hash = createHash('sha256');
+  updateLengthPrefixed(hash, PROJECT_SERVERS_VERSION);
+  for (const part of [
+    plugin.pluginId,
+    plugin.folder,
+    content,
+    JSON.stringify(plugin.entry ?? null),
+  ]) {
+    updateLengthPrefixed(hash, Buffer.from(part, 'utf8'));
+  }
+  return `sha256:${hash.digest('hex')}`;
+}
+
+export async function readClaudeMarketplaceEntryHooks(
+  configDir: string,
+  pluginId: string,
+): Promise<unknown> {
+  const at = pluginId.lastIndexOf('@');
+  const [pluginName, marketplace] = [
+    pluginId.slice(0, at),
+    pluginId.slice(at + 1),
+  ];
+  try {
+    const known = parseClaudeJsonFile(
+      await readFile(
+        path.join(configDir, 'plugins', 'known_marketplaces.json'),
+      ),
+    );
+    const record =
+      isRecord(known) &&
+      Object.prototype.hasOwnProperty.call(known, marketplace)
+        ? known[marketplace]
+        : undefined;
+    if (!isRecord(record) || typeof record.installLocation !== 'string') {
+      return undefined;
+    }
+    const location = path.resolve(record.installLocation);
+    const manifest = parseClaudeJsonFile(
+      await readFile(
+        (await stat(location)).isFile()
+          ? location
+          : path.join(location, '.claude-plugin', 'marketplace.json'),
+      ),
+    );
+    if (!isRecord(manifest) || !Array.isArray(manifest.plugins)) {
+      return undefined;
+    }
+    return manifest.plugins
+      .filter(isRecord)
+      .find(({ name }) => name === pluginName)?.hooks;
+  } catch {
+    return undefined;
+  }
+}
+
 export class ClaudeModUncheckablePluginError extends Error {
   override name = 'ClaudeModUncheckablePluginError';
 }
@@ -691,18 +761,11 @@ function autoLoadedPlugin(
   let installPath: string | null = null;
   try {
     installPath = realpathSync(dir);
-  } catch {
-    // The evaluator fails closed on a copy it cannot read.
-  }
+  } catch {}
   const name = (installPath && claudeManifestName(installPath)) ?? fallbackName;
   return { pluginId: `${name}@${marketplace}`, installPath };
 }
 
-/**
- * The name Claude gives a plugin from its plugin.json: Claude follows a
- * symlinked manifest, decodes it as UTF-8 and strips one leading BOM, so a
- * manifest inspection refuses can still name the plugin Claude loads.
- */
 function claudeManifestName(root: string): string | undefined {
   const manifestPath = path.join(root, '.claude-plugin', 'plugin.json');
   let size: number | undefined;
@@ -712,8 +775,6 @@ function claudeManifestName(root: string): string | undefined {
   } catch {
     return undefined;
   }
-  // Claude reads any size, so a skipped read could disable the wrong id:
-  // refuse the launch instead.
   if (size !== undefined && size > MAX_MANIFEST_BYTES) {
     throw new ClaudeModUncheckablePluginError(
       `Claude can't start: the plugin manifest ${manifestPath} is too large to check for Mods. Remove that plugin or shrink its plugin.json.`,
@@ -746,12 +807,6 @@ function listPluginFolders(dir: string): string[] {
   }
 }
 
-/**
- * Mods Claude wrote in sessions, `<config>/dev-mods/<session>/<mod>/`, or only
- * `sessionId`'s. Each is named as its manifest (else its folder) names it, as
- * `<name>@claude-session`, with every `<name>@inline` id Claude may load it
- * under when that session starts again; an extra id only adds a disable.
- */
 export function listClaudeSessionMods(
   claudeConfigDir: string,
   sessionId?: string,
@@ -767,8 +822,6 @@ export function listClaudeSessionMods(
   };
   const root = path.join(claudeConfigDir, 'dev-mods');
   if (sessionId === undefined) {
-    // A session this can't read can't start (its own launch is refused), and
-    // its Mods load nowhere else, so it never blocks the other sessions.
     return subfolders(root).flatMap((session) => {
       try {
         return listClaudeSessionMods(claudeConfigDir, session);
@@ -781,7 +834,6 @@ export function listClaudeSessionMods(
   const mods: (ClaudeModPluginInput & { inlineIds: readonly string[] })[] = [];
   for (const folder of subfolders(path.join(root, sessionId))) {
     const dir = path.join(root, sessionId, folder);
-    // Named as Claude names it; an unreadable size refuses the launch.
     const names = [claudeManifestName(dir), folder].filter(
       (name): name is string => !!name && /^[^@\s/\\]+$/.test(name),
     );
@@ -794,9 +846,7 @@ export function listClaudeSessionMods(
     let installPath: string | null = null;
     try {
       installPath = realpathSync(dir);
-    } catch {
-      // The evaluator fails closed on a Mod it cannot read.
-    }
+    } catch {}
     mods.push({
       pluginId: `${name}@claude-session`,
       installPath,
@@ -806,7 +856,6 @@ export function listClaudeSessionMods(
   return mods;
 }
 
-/** Every session-written Mod's `<name>@inline` ids, turned off while Mods are off. */
 export function listClaudeSessionModIds(claudeConfigDir: string): string[] {
   return Array.from(
     new Set(
@@ -815,13 +864,6 @@ export function listClaudeSessionModIds(claudeConfigDir: string): string[] {
   ).sort();
 }
 
-/**
- * Plugins Claude Code 2.1.310 loads with no install record: folders with a
- * `.claude-plugin` entry in the user and project skills folders
- * (`<name>@skills-dir`) and copies synced from a claude.ai account
- * (`<name>@synced`). This reads a superset of Claude's scan; an extra folder
- * only adds a disable.
- */
 export function listClaudeAutoLoadedPlugins(options: {
   claudeConfigDir: string;
   projectPaths: readonly string[];
@@ -882,7 +924,6 @@ function skippedMod(
   return { pluginId: plugin.pluginId, source, contentDigest, reason };
 }
 
-/** Merge flag-tier plugin disables into launch settings, keeping every other key. */
 export function mergeClaudeModAdmissionSettings<
   T extends Record<string, unknown>,
 >(base: T, admission: ClaudeModAdmissionSettings | undefined): T {
@@ -910,12 +951,22 @@ export function mergeClaudeModAdmissionSettings<
   };
 }
 
-/** One synchronous policy function shared by desktop and pipeline resolvers. */
 export function evaluateClaudeModAdmission(
   input: ClaudeModAdmissionInput,
 ): ClaudeModAdmissionDecision {
   if (!input.enabled) {
-    return { stripSelectedPlugins: [], skippedMods: [] };
+    const keptOff = input.ambientPlugins.filter(({ notLoaded }) => notLoaded);
+    return {
+      stripSelectedPlugins: [],
+      skippedMods: [],
+      ...(keptOff.length > 0 && {
+        settings: {
+          enabledPlugins: Object.fromEntries(
+            keptOff.map(({ pluginId }): [string, false] => [pluginId, false]),
+          ),
+        },
+      }),
+    };
   }
 
   const enabledPlugins: Record<string, false> = {};
@@ -940,7 +991,6 @@ export function evaluateClaudeModAdmission(
     source: 'selected' | 'ambient',
   ): void => {
     if (!isSafePluginIdentity(plugin.pluginId)) {
-      // An id the skipped records cannot name is still kept from loading.
       if (source === 'selected') stripSelectedPlugins.push(plugin);
       else {
         for (const id of plugin.inlineIds ?? [plugin.pluginId]) {
@@ -955,7 +1005,6 @@ export function evaluateClaudeModAdmission(
     ): void => {
       if (source === 'selected') stripSelectedPlugins.push(plugin);
       else if (plugin.inlineIds) {
-        // Shared with a selected plugin of the same name, which goes off too.
         for (const inlineId of plugin.inlineIds)
           enabledPlugins[inlineId] = false;
       } else if (!plugin.pluginId.endsWith('@inline')) {
@@ -965,7 +1014,6 @@ export function evaluateClaudeModAdmission(
     };
 
     if (plugin.installPath === null) {
-      // Claude won't load it, so it is turned off without a skipped record.
       if (plugin.notLoaded && source === 'ambient') {
         enabledPlugins[plugin.pluginId] = false;
         return;
@@ -978,7 +1026,10 @@ export function evaluateClaudeModAdmission(
       );
       return;
     }
-    const inspection = inspectClaudePluginHooks(plugin.installPath);
+    const inspection = inspectClaudePluginWithEntry(
+      plugin.installPath,
+      plugin.entryHooks,
+    );
     if (!inspection.success) {
       failClosed('inspection-failed', null);
       return;
@@ -1002,7 +1053,10 @@ export function evaluateClaudeModAdmission(
       failClosed('not-admitted', null);
       return;
     }
-    const currentDigest = computeClaudePluginContentDigest(plugin.installPath);
+    const currentDigest = claudePluginAdmissionDigest(
+      plugin.installPath,
+      plugin.entryHooks,
+    );
     if (!currentDigest) {
       failClosed('inspection-failed', null);
       return;
@@ -1015,7 +1069,6 @@ export function evaluateClaudeModAdmission(
   for (const plugin of input.selectedPlugins) checkPlugin(plugin, 'selected');
   for (const plugin of input.ambientPlugins) checkPlugin(plugin, 'ambient');
   for (const plugin of input.sessionMods ?? []) checkPlugin(plugin, 'ambient');
-  // A session Mod keeps its own question while Mods are on (decision 65).
   if (input.modsDisabled || input.authority === 'unreadable') {
     for (const pluginId of input.sessionModIds ?? []) {
       enabledPlugins[pluginId] = false;
@@ -1027,6 +1080,31 @@ export function evaluateClaudeModAdmission(
     ...(Object.keys(enabledPlugins).length > 0 ? { enabledPlugins } : {}),
   };
   return { settings, stripSelectedPlugins, skippedMods };
+}
+
+export function withEntryHooksDecided<
+  T extends Omit<ClaudeModAdmissionInput, 'selectedPlugins'>,
+>(context: T): T {
+  const isOff = (plugin: ClaudeModPluginInput): boolean =>
+    evaluateClaudeModAdmission({
+      enabled: context.enabled,
+      authority: context.authority,
+      admissions: context.admissions,
+      modsDisabled: context.modsDisabled,
+      selectedPlugins: [],
+      ambientPlugins: [plugin],
+    }).settings?.enabledPlugins?.[plugin.pluginId] === false;
+  return {
+    ...context,
+    ambientPlugins: context.ambientPlugins.map(
+      ({ entryHooks, ...plugin }): ClaudeModPluginInput =>
+        entryHooks !== undefined &&
+        isOff({ ...plugin, entryHooks }) &&
+        !isOff(plugin)
+          ? { ...plugin, installPath: null }
+          : plugin,
+    ),
+  };
 }
 
 function isSettingSource(value: unknown): value is SettingSource {
@@ -1060,11 +1138,6 @@ function isAdmissionSettings(
   );
 }
 
-/**
- * Read a pipeline step's launch envelope. `undefined` when absent; throws when
- * malformed, invalid or written for another cwd or setting sources, so a step
- * never launches with a decision made for a different context.
- */
 export function readClaudeModAdmissionEnvelope(
   raw: string | undefined,
   expected: { cwd: string; settingSources: readonly SettingSource[] },
@@ -1084,7 +1157,6 @@ export function readClaudeModAdmissionEnvelope(
   return parsed;
 }
 
-/** Parse and validate a launch envelope without checking its context. */
 export function parseClaudeModAdmissionEnvelope(
   raw: string | undefined,
 ): ClaudeModAdmissionLaunch | undefined {
@@ -1101,7 +1173,6 @@ export function parseClaudeModAdmissionEnvelope(
   return parsed;
 }
 
-/** True when `target` is a folder strictly inside `root`, after symlinks. */
 export function isClaudeLaunchCwdInside(root: string, target: string): boolean {
   const canonical = (value: string): string => {
     const resolved = path.resolve(value);
@@ -1114,10 +1185,6 @@ export function isClaudeLaunchCwdInside(root: string, target: string): boolean {
   return isPathInside(canonical(root), canonical(target));
 }
 
-/**
- * Keep only the requested plugins the decision allows. A decision never adds
- * plugins a caller did not ask for.
- */
 export function filterToClaudeModLaunchPlugins<T extends { path: string }>(
   requested: readonly T[],
   launch: ClaudeModAdmissionLaunch,
@@ -1128,7 +1195,6 @@ export function filterToClaudeModLaunchPlugins<T extends { path: string }>(
   );
 }
 
-/** Validate the host-local launch DTO before a caller uses or transports it. */
 export function isClaudeModAdmissionLaunch(
   value: unknown,
 ): value is ClaudeModAdmissionLaunch {

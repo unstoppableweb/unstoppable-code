@@ -1,34 +1,21 @@
 import { turnFilePath } from './file-path';
 
-/**
- * Untrusted transcript evidence, not a worker locator or filesystem grant.
- * Hosts resolve, check existence and authorize each path before file actions.
- */
 export interface TurnFileRecord {
   path: string;
   state: 'creating' | 'ready' | 'failed';
-  /** Omission preserves legacy saved-file behavior, including overwrites. */
   change?: 'updated';
-  /** Successful Write/add evidence; presentation receipts never set this. */
   saved?: true;
-  /** Successful deletion evidence retained until host canonical reconciliation. */
   removed?: true;
-  /** Successful move sources; lexical aliases may need host root resolution. */
   movedFrom?: string[];
-  /** Ordered evidence; the host reconciles this instead of lexical summaries. */
   evidence?: TurnFileEvidence[];
-  /** Explicit workspace selected by an App Advisor ShowFiles call. */
   target?: { projectId: string; worktreeId: string };
 }
 
-/** A stable tool contribution; result updates replace it without reordering. */
 export interface TurnFileEvidence extends Omit<TurnFileRecord, 'evidence'> {
   key: string;
-  /** Explicit path alias supplied by a successful presentation receipt. */
   requestedPath?: string;
 }
 
-/** Legacy records remain usable when ordered evidence is unavailable. */
 export function expandTurnFileRecords(
   files: readonly TurnFileRecord[],
 ): TurnFileRecord[] {
@@ -104,7 +91,6 @@ export function expandTurnFileRecords(
   });
 }
 
-/** Validate cached/imported evidence without granting access to its path. */
 export function isTurnFileRecord(value: unknown): value is TurnFileRecord {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     return false;
@@ -197,12 +183,10 @@ export function isTurnFileRecord(value: unknown): value is TurnFileRecord {
   return true;
 }
 
-/** A tool target is a literal path, while file-link host ports accept hrefs. */
 export function turnFileHref(path: string): string {
   return path.split('/').map(encodeURIComponent).join('/');
 }
 
-/** Merge evidence only after the host resolves the same scoped file identity. */
 export function mergeTurnFileRecords(
   previous: TurnFileRecord | undefined,
   next: TurnFileRecord,
@@ -249,7 +233,6 @@ export function mergeTurnFileRecords(
   };
 }
 
-/** Lexical root projection only; host existence and authorization remain separate. */
 export function locateTurnFilePath(
   path: string,
   roots: readonly { id: string; absolutePath: string }[],
@@ -301,7 +284,6 @@ export function locateTurnFilePath(
   return answer;
 }
 
-/** Apply moves/deletes only after the host resolves scoped canonical identities. */
 export function reconcileTurnFileRecords<
   T extends {
     identity: string;

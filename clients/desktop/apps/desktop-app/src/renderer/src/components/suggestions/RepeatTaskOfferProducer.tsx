@@ -9,14 +9,6 @@ import { answerRepeatTaskOffer } from '@/lib/repeat-task-automation/offer';
 import { useRepeatTaskOfferStore } from '@/lib/repeat-task-automation/offerStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
-/**
- * Desktop producer for the repeated-task automation offer (CAN-4009,
- * CAN-4343). Offers the current account's pending offer to the shared
- * suggestion corner. A refused offer is dropped unanswered: its task stays
- * unresolved and is offered again on its next repeat, the natural retry.
- * Not now resolves this task; Don't show again also retires the category,
- * and the committed dismissal clears recorded history.
- */
 export function RepeatTaskOfferProducer(): null {
   const offer = useRepeatTaskOfferStore((state) => state.offer);
   const accountEpoch = useWorkspaceContextStore((state) => state.accountEpoch);

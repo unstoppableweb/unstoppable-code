@@ -26,10 +26,6 @@ import {
   type SettingsFailure,
 } from '../errors';
 
-/**
- * One state, so a removed list can never also be loading or listed. A read
- * that failed is `unknown`, never `hidden`: the web may hold a list.
- */
 export type PersonalCatalogState =
   | { readonly kind: 'loading' }
   | { readonly kind: 'unknown' }
@@ -62,41 +58,22 @@ async function readProjects(
   }
 }
 
-/** "3 projects", for the row's state line. */
 export function personalCatalogCountLabel(count: number): string {
   return count === 1 ? '1 project' : `${count} projects`;
 }
 
-/** The Personal project list a desktop shares with the web, and its removal. */
 export interface PersonalCatalog {
-  /** The organization-projects feature is on for this viewer. */
   readonly enabled: boolean;
   readonly state: PersonalCatalogState;
-  /**
-   * Projects the web held when the list was last read, or `null` while that
-   * is not known: the read is out, or it failed. A count of 0 is a list read
-   * as empty, and still only what that read found.
-   */
   readonly shownCount: number | null;
-  /** Reads the list again, after a read that failed. */
   readonly reload: () => void;
-  /** That read is out. */
   readonly reloading: boolean;
-  /** Removes the list from the web; `false` when it failed. */
   readonly removeFromWeb: () => Promise<boolean>;
   readonly removing: boolean;
   readonly removeError: SettingsFailure | null;
   readonly clearRemoveError: () => void;
 }
 
-/**
- * Reads the Personal project list the web holds and removes it on request
- * (`account.profile.projects.remove`). The list is private: it feeds the
- * project picker in Remote Control, not the public profile page.
- *
- * `readList: false` is for a row that only removes the list and shows no
- * count: nothing is read, and the count stays unknown.
- */
 export function usePersonalCatalog({
   readList = true,
 }: { readonly readList?: boolean } = {}): PersonalCatalog {
@@ -105,12 +82,9 @@ export function usePersonalCatalog({
   const [state, setState] = useState<PersonalCatalogState>({ kind: 'loading' });
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState<SettingsFailure | null>(null);
-  // Bumped by `reload` so the list is read again.
   const [attempt, setAttempt] = useState(0);
   const [reloading, setReloading] = useState(false);
   const mountedRef = useRef(true);
-  // Counts the removals: a read that started before one may still hold the
-  // list, and must not put it back.
   const removalsRef = useRef(0);
 
   useEffect(() => {
@@ -122,8 +96,6 @@ export function usePersonalCatalog({
 
   useEffect(() => {
     if (!enabled || !readList) return undefined;
-    // The settings client takes no abort signal; a superseded read is
-    // ignored instead, exactly as an aborted fetch was.
     let cancelled = false;
     const removals = removalsRef.current;
     void readProjects(client).then((projects) => {
@@ -164,7 +136,6 @@ export function usePersonalCatalog({
     setRemoving(false);
     if (failure === null) {
       setState({ kind: 'removed' });
-      // A read still out was dropped with the removal.
       setReloading(false);
       return true;
     }
@@ -192,15 +163,6 @@ export function usePersonalCatalog({
   };
 }
 
-/**
- * The Personal projects row where this device cannot share its list (the
- * web): the switch is on while the web holds a list, and turning it off
- * removes the list after asking. Turning it back on happens in the desktop
- * app, which shares the list again. Nothing renders while there is no list
- * to remove. A list that could not be read is not that: the row then says
- * so, with Try again and no switch, since either position would claim a
- * list nobody read.
- */
 export function PersonalCatalogCard({
   catalog,
 }: {

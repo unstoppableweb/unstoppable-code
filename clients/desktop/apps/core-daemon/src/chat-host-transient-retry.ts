@@ -1,8 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import type { CanopyHandlerContext, RuntimeModule } from '@canopy/core-runtime';
+import { CANOPY_SCOPED_PRINCIPAL_PREFIX } from '@canopy/core-runtime/node';
 import type { ChatQueueService } from '@canopy/core-runtime/node/chat/queue/chat-queue-service';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
-import { createChatTransientRetryScheduler } from '@canopy/core-runtime/node/chat/transient-retry/scheduler';
+import {
+  ChatRetryHeldError,
+  createChatTransientRetryScheduler,
+} from '@canopy/core-runtime/node/chat/transient-retry/scheduler';
+import { keepsNoProviderSession } from '@canopy/core-runtime/node/agent/worker-turn-surface';
+import {
+  namedWorkflowFiles,
+  runWorkflowScopeHostWork,
+  workflowScopeKind,
+} from './chat-host-workflow-scopes';
 import type {
   ChatRetryAccountRouting,
   ChatRetryClockPort,
@@ -19,47 +29,49 @@ import {
   USAGE_LIMIT_RESUME_CONTINUE_PROMPT,
   type UsageLimitResumePrompt,
 } from '@canopy/core-runtime/node/chat/transient-retry/policy';
-import { CoreChatTurnLaunchIntentSchema } from '@canopy/protocol/canopy-core';
+import {
+  CoreChatTurnLaunchIntentSchema,
+  type CoreChatCliNewestTryResult,
+  type CoreChatTurnLaunchRefusal,
+  type PairedSender,
+  type VoiceBridgeIdentity,
+} from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { isSlackAmbientMessageId } from '@canopy/protocol/remote-control/channels';
+import {
+  daemonClaudeAccountNow,
+  daemonClaudeKeptSessions,
+} from './agent-claude-kept-sessions';
+import {
+  hostAttachmentsOf,
+  isHostAttachmentRefusal,
+} from './chat-host-attachments';
+import { underOwnWorktreeId } from './chat-host-queue';
 import type { DaemonChatInternalSend } from './chat-host-messaging';
-import { ChatTurnLaunchAttemptsView } from './chat-host-ports';
+import {
+  ChatTurnLaunchAttemptsView,
+  newestChatTurnRun,
+} from './chat-host-ports';
+import { fencedChatsOf } from './chat-recovery-fences';
 import {
   isDaemonWorkflowChatScope,
   type DaemonChatTransientRetries,
 } from './chat-host-sessions';
+import { holdsClaudeSession } from './chat-turn-dispatch-match';
 import {
+  latestMessageTurnId,
   latestUserMessageId,
+  launchRefusalOf,
+  retrySettingsHold,
   type DaemonChatRetryProof,
   type RetrySettings,
   type DaemonChatTurnAttempts,
   type DaemonChatTurnLaunchResult,
   type DaemonChatTurnRun,
 } from './chat-turn-launch';
-
-/**
- * CAN-9908: the transient-error retries of daemon-hosted turns, owned by the
- * daemon (CAN-7735 scheduler, CAN-6995 S6c). Electron main's scheduler never
- * sees a daemon turn again: the daemon's session-event hub hands each retry
- * signal of its own turns to `ingest`, in process, and the scheduler runs
- * here with daemon ports:
- *
- * - failure policy: the worker's closed projection of each turn event
- *   (`errorClass`/`verdict`, never provider text). The worker already ran
- *   the shared classifier on the raw frames, terminal first, and the billing
- *   route never changes its decision, so its verdict on the attempt's last
- *   signal decides, as main's rebuilt events did;
- * - chat reads: the chat repository (latest visible input, resume prompt);
- * - host facts: the daemon queue (turn running or rows queued);
- * - send: the messaging module's internal send commits the retry's message
- *   with an attempt storing the previous launched attempt's own intent, and
- *   `launchRetry` starts it, vouched for by the exact failed run;
- * - state: committed to the chat's runtime (`runtime.transientRetry`), so
- *   `core.chat.events` and `core.chat.snapshot.get` carry it to every client.
- *
- * Retries stay in memory (CAN-6995 Q4): a daemon restart drops them and its
- * start clears any stored runtime state they left (`clearStale`).
- */
+import { storedAgent } from './chat-turn-provider';
+import { chatTurnStarter, retryKeepsNoRecord } from './chat-turn-starter';
+import { sentByScopedCaller } from './scoped-caller-families';
 
 type Provider = Parameters<ChatTransientRetryScheduler['noteTurnEvent']>[1];
 type ScopeKey = { readonly projectId: string; readonly worktreeId: string };
@@ -67,7 +79,6 @@ type ChatTab = Awaited<
   ReturnType<ChatStateV2Repository['getState']>
 >['tabsFile']['tabs'][number];
 
-/** One turn event as this scheduler reads it: the closed retry signal only. */
 interface RetrySignal {
   readonly canopy_turn_user_message_id: string;
   readonly errorClass: TransientRetrySessionEvent['errorClass'];
@@ -87,13 +98,14 @@ export interface DaemonChatTransientRetryHostOptions {
     | 'stop'
   >;
   readonly sendInternal: DaemonChatInternalSend;
-  /** The person's `autoRetryTransientErrorsChats` preference. */
   readonly autoRetry: () => Promise<boolean>;
-  /**
-   * Runs one retry send inside the scope's deletion fence admission; refuses
-   * (throws) a fenced scope, so a deleting scope never gets a new message.
-   */
+  readonly devicePaired?: (
+    bridge: VoiceBridgeIdentity,
+    projectId: string,
+  ) => Promise<boolean>;
+  readonly hasLiveWork?: (target: ChatRetryTarget) => boolean;
   readonly admit?: <T>(scope: ScopeKey, run: () => Promise<T>) => Promise<T>;
+  readonly delegateSent?: (target: ChatRetryTarget, id: string) => boolean;
   readonly clock?: ChatRetryClockPort;
   readonly newUserMessageId?: () => string;
   readonly policy?: {
@@ -101,14 +113,104 @@ export interface DaemonChatTransientRetryHostOptions {
     readonly maxAttempts: number;
   };
   readonly onError?: (error: unknown, context: string) => void;
-  /**
-   * A signal the retries ignore that is worth seeing, such as one with no
-   * launch record. Absent, it goes to the daemon's stderr log as one JSON line.
-   */
   readonly warn?: (message: string, details: Record<string, string>) => void;
 }
 
-/** The daemon's stderr log line for a retry warning. */
+const NOT_RETRIED = {
+  files:
+    "Canopy couldn't retry this message automatically because one of its files is no longer available. Check its files, then send it again.",
+  session:
+    "Canopy couldn't retry automatically because the agent had already started and its session wasn't saved. Send a message to continue.",
+  account:
+    "Canopy didn't retry automatically because the Claude account changed. Send a message to continue.",
+  device:
+    "Canopy didn't retry automatically because it couldn't confirm that the device this message came from is still paired and has access to this project. Send a message to continue.",
+  settings:
+    "Canopy didn't retry automatically because this chat's settings changed. Send a message to continue.",
+  terminal:
+    "Canopy didn't retry automatically because this chat is set to run in a terminal. Send a message to continue.",
+  folder:
+    "Canopy couldn't retry automatically because it couldn't open this chat's folder. Check that it still exists, then send a message to continue.",
+  policy:
+    "Canopy didn't retry automatically because your organization doesn't allow this model. Choose another model, then send a message to continue.",
+  secrets:
+    "Canopy didn't retry automatically because secrets are saved. Send a message to continue.",
+  signIn:
+    "Canopy couldn't retry automatically because it couldn't confirm this chat's sign-in. Check that the agent is signed in, then send a message to continue.",
+  start:
+    "Canopy couldn't start the automatic retry. Send a message to continue.",
+  unknown:
+    "Canopy can't tell whether its automatic retry reached the agent, so it won't send it again. Check the chat before you send a message.",
+} as const;
+type NotRetried = keyof typeof NOT_RETRIED;
+
+const REFUSED_LAUNCH: Partial<Record<CoreChatTurnLaunchRefusal, NotRetried>> = {
+  cwd_unbound: 'folder',
+  model_policy_blocked: 'policy',
+  native_auth: 'signIn',
+  secrets_present: 'secrets',
+};
+
+class ChatRetryNotSentError extends Error {
+  public constructor(
+    public readonly why: NotRetried,
+    public readonly refusal?: unknown,
+  ) {
+    super(`The automatic retry was not sent: ${why}.`);
+    this.name = 'ChatRetryNotSentError';
+  }
+}
+
+class ChatRetryNotStartedError extends Error {
+  public constructor(public readonly reason?: CoreChatTurnLaunchRefusal) {
+    super('The automatic retry did not start.');
+    this.name = 'ChatRetryNotStartedError';
+  }
+}
+
+async function noteNotRetried(
+  repository: ChatStateV2Repository,
+  { projectId, worktreeId, chatId }: ChatRetryTarget,
+  messageId: string,
+  why: NotRetried,
+  timestamp: number,
+  retryMessageId?: string,
+): Promise<void> {
+  const id = `${messageId}:not-retried`;
+  await repository.transactWith(
+    { projectId, worktreeId },
+    ({ tabsFile, runtimeByChatId }) => {
+      const tab = tabsFile.tabs.find((each) => each.id === chatId);
+      if (
+        !tab ||
+        tab.kind === 'file' ||
+        tab.messages.some((message) => message.id === id)
+      )
+        return [];
+      const latest = latestMessageTurnId(tab.messages);
+      if (
+        !latest ||
+        (latest !== messageId && latest !== retryMessageId) ||
+        (runtimeByChatId[chatId]?.queuedMessageIds.length ?? 0) > 0
+      )
+        return [];
+      return [
+        {
+          type: 'message.upserted' as const,
+          chatId,
+          message: {
+            id,
+            role: 'system' as const,
+            timestamp,
+            blocks: [{ type: 'text' as const, text: NOT_RETRIED[why] }],
+          },
+        },
+      ];
+    },
+    { source: 'automation', chatIds: [chatId] },
+  );
+}
+
 const writeRetryWarning = (
   message: string,
   details: Record<string, string>,
@@ -120,16 +222,9 @@ const writeRetryWarning = (
 
 export interface DaemonChatTransientRetryHost extends DaemonChatTransientRetries {
   cancel(target: ChatRetryTarget & { readonly reason: string }): boolean;
-  /** One admitted retry signal of a daemon-hosted turn (the hub's observer). */
   ingest(event: TransientRetrySessionEvent): void;
-  /**
-   * Holds the chat's retry send while a person's send is admitted; the
-   * retry's last step waits for every hold (main's paired-send hold).
-   */
   holdForUserSend(target: ChatRetryTarget): () => void;
-  /** A person's accepted send to the chat ends its retry (`manual-send`). */
   noteUserSend(target: ChatRetryTarget): void;
-  /** An exact Stop invalidates only this input and, when known, this run. */
   stop(target: ChatRetryTarget, messageId: string, turnRunId?: string): void;
   stopForwarded(
     run: DaemonChatTurnRun,
@@ -137,34 +232,31 @@ export interface DaemonChatTransientRetryHost extends DaemonChatTransientRetries
     result: Promise<unknown>,
   ): void;
   owns(target: ChatRetryTarget, messageId: string): boolean;
-  /** CAN-10760: the scopes whose chat's retry `owns` this input now. */
+  newestTry(
+    target: ChatRetryTarget,
+    messageId: string,
+  ): CoreChatCliNewestTryResult;
+  dispatches(target: ChatRetryTarget, messageId: string): boolean;
+  stopDispatched: NonNullable<DaemonChatTransientRetries['stopDispatched']>;
   scopesOf(chatId: string, messageId: string): readonly ScopeKey[];
-  /**
-   * CAN-10760: the retry of this input whose launch a `stop` of the input
-   * found under way, by its own message. It may pass its last check before
-   * that `stop`, so the caller stops its attempt too. A retry that already
-   * ran is a turn of its own and is never named here.
-   */
   stoppedLaunchOf(
     target: ChatRetryTarget,
     messageId: string,
   ): string | undefined;
-  /** Ends every matching chat's retry (archive, delete, scope teardown). */
   cancelMatching(
     matches: (target: ChatRetryTarget) => boolean,
     reason: string,
   ): void;
-  /** Whether the chat's retry sent `userMessageId` and awaits its outcome. */
   awaitsOutcomeOf(target: ChatRetryTarget, userMessageId: string): boolean;
-  /**
-   * Drops each retry state stored in the scope's chat runtimes that no live
-   * retry backs, such as one an earlier daemon run left (CAN-7735).
-   */
   clearStale(repository: ChatStateV2Repository, scope: ScopeKey): Promise<void>;
-  /** Settles queued ingestion (tests and stop). */
   idle(): Promise<void>;
   dispose(): void;
 }
+
+const readFollowUp = ({ messages }: ChatTab): boolean =>
+  latestUserMessageId(messages) !== latestMessageTurnId(messages);
+
+const MAX_KNOWN_TRIES = 2_048;
 
 const keyOf = ({ projectId, worktreeId, chatId }: ChatRetryTarget): string =>
   JSON.stringify([projectId, worktreeId, chatId]);
@@ -184,26 +276,45 @@ const isSignal = (value: unknown): value is RetrySignal =>
   typeof Reflect.get(value, 'canopy_turn_user_message_id') === 'string' &&
   typeof Reflect.get(value, 'errorClass') === 'string';
 
-/** The attempt's terminal signal, the one the worker classified last. */
 const lastSignal = (events: readonly unknown[]): RetrySignal | undefined => {
   const signals = events.filter(isSignal);
   return signals[signals.length - 1];
 };
 
-/** A provider outage the worker judged retryable. */
 const isTransientSignal = (signal: RetrySignal | undefined): boolean =>
   signal?.errorClass === 'provider_temporarily_unavailable' &&
   signal.verdict === 'retryable';
 
-/**
- * A failure no classification covers: an unknown error, or an outage the
- * worker did not judge retryable (a bare error). Authentication and usage
- * limits have their own attention sources.
- */
 const isUnclassifiedSignal = (signal: RetrySignal | undefined): boolean =>
   signal?.errorClass === 'unknown' ||
   (signal?.errorClass === 'provider_temporarily_unavailable' &&
     signal.verdict !== 'retryable');
+
+function keepsStarter(
+  tab: ChatTab,
+  messageId: string,
+  delegateSent: (id: string) => boolean,
+): boolean {
+  const failed = tab.messages.find(({ id }) => id === messageId);
+  if (!failed) return false;
+  const again = {
+    id: `again-${messageId}`,
+    role: 'user' as const,
+    timestamp: failed.timestamp,
+    blocks: failed.blocks,
+    userMessageSource: 'human' as const,
+    ...(failed.botModeOrigins !== undefined && {
+      botModeOrigins: failed.botModeOrigins,
+    }),
+    ...(retryKeepsNoRecord(failed) && {
+      botModeOriginsUnrecorded: true as const,
+    }),
+  };
+  return (
+    chatTurnStarter(tab, messageId, delegateSent) ===
+    chatTurnStarter({ ...tab, messages: [...tab.messages, again] }, again.id)
+  );
+}
 
 function outcomeOf(
   event: unknown,
@@ -223,39 +334,45 @@ function outcomeOf(
   }
 }
 
-/** Whether a retry may run for the chat at all: no Bot, no workflow scope. */
+const inItsScope = <T>(target: ChatRetryTarget, run: () => T): T =>
+  runWorkflowScopeHostWork([target], run);
+
 export function isDaemonRetryEligible(target: ChatRetryTarget): boolean {
   return (
-    !isBotProjectId(target.projectId) && !isDaemonWorkflowChatScope(target)
+    !isBotProjectId(target.projectId) &&
+    (!isDaemonWorkflowChatScope(target) ||
+      workflowScopeKind(target) === 'assistant')
   );
 }
 
-/** Composes the daemon's chat retry scheduler over its host ports. */
 export function createDaemonChatTransientRetries(
   options: DaemonChatTransientRetryHostOptions,
 ): DaemonChatTransientRetryHost {
   const onError = options.onError ?? ((): void => undefined);
   const warn = options.warn ?? writeRetryWarning;
+  const hasLiveWork =
+    options.hasLiveWork ??
+    ((target): boolean => daemonClaudeKeptSessions().hasLiveWork(target));
   const routing = new Map<string, ChatRetryAccountRouting>();
-  type Origin = Omit<DaemonChatRetryProof, 'isLive'>;
+  type Origin = Omit<
+    DaemonChatRetryProof,
+    'isLive' | 'stoppedByPerson' | 'continuesSession'
+  > & {
+    readonly sessionId?: string;
+    readonly pairedSender?: PairedSender;
+  };
   const origins = new Map<string, Origin>();
-  // A banner can disappear while its provider is still running. Keep the
-  // launch (including an outstanding consume) until the worker releases it.
+  const stoppedOrigins = new WeakSet<Origin>();
   const dispatched = new Map<
     string,
     {
       messageId: string;
       launch: Promise<DaemonChatTurnLaunchResult>;
-      /** The failed input this retries, while its launch is under way. */
       readonly retries: Origin;
       launching: boolean;
-      /** A Stop of that input arrived during the launch. */
       stopped: boolean;
     }
   >();
-  // Each signal captures the generation for its chat and run synchronously.
-  // Removing the token invalidates even a read already in flight. Keeping
-  // separate runs lets an exact Stop leave a newer signal untouched.
   type Generation = {
     settings?: RetrySettings;
     target: ChatRetryTarget;
@@ -263,12 +380,32 @@ export function createDaemonChatTransientRetries(
     turnRunId: string;
   };
   const pending = new Map<string, Set<Generation>>();
-  // A queued session event can still arrive until the worker result.
   const stoppedInputs = new Map<string, string>();
   const ingestion = new Map<string, Promise<void>>();
   const runtimeCommits = new Map<string, Promise<void>>();
+  const knownTries = new Map<
+    string,
+    { readonly next?: string; readonly judged?: true }
+  >();
   const pairedSends = new Map<string, Set<Promise<void>>>();
   let disposed = false;
+
+  const tryKeyOf = (target: ChatRetryTarget, messageId: string): string =>
+    JSON.stringify([keyOf(target), messageId]);
+  const noteTry = (
+    target: ChatRetryTarget,
+    messageId: string,
+    learned: { readonly next: string } | { readonly judged: true },
+  ): void => {
+    const key = tryKeyOf(target, messageId);
+    const known = knownTries.get(key);
+    knownTries.delete(key);
+    knownTries.set(key, { ...known, ...learned });
+    for (const oldest of knownTries.keys()) {
+      if (knownTries.size <= MAX_KNOWN_TRIES) break;
+      knownTries.delete(oldest);
+    }
+  };
 
   const readTab = async (
     target: ChatRetryTarget,
@@ -289,7 +426,27 @@ export function createDaemonChatTransientRetries(
     return tab && tab.kind !== 'file' ? { repository, tab } : undefined;
   };
 
-  /** Records the retry state in the chat runtime, in order per chat. */
+  const answeredLate = async (
+    target: ChatRetryTarget,
+    {
+      tab,
+      repository,
+    }: { readonly tab: ChatTab; readonly repository: ChatStateV2Repository },
+  ): Promise<boolean> => {
+    const failed = origins.get(keyOf(target));
+    if (!failed || !readFollowUp(tab)) return false;
+    const { records } = new ChatTurnLaunchAttemptsView(
+      await repository.getTurnLaunchAttempts(target),
+      0,
+    ).toLedger();
+    const newest = newestChatTurnRun(records, target.chatId);
+    return (
+      newest?.wake !== undefined &&
+      newest.outcome === 'completed' &&
+      newest.attemptRef !== failed.attemptRef
+    );
+  };
+
   const commitRuntime = (
     target: ChatRetryTarget,
     state: ChatRetryState,
@@ -342,17 +499,22 @@ export function createDaemonChatTransientRetries(
     });
   };
 
-  const busy = (target: ChatRetryTarget): boolean => {
+  const busy = (caller: ChatRetryTarget): boolean => {
+    const target = underOwnWorktreeId(caller);
     const queue = options.getQueue();
     if (!queue) return true;
-    // A running turn, or rows queued for the chat (the snapshots list
-    // only chats with queued rows).
     return (
       queue.isTurnActive(target) ||
       queue
         .getWorktreeSnapshots(target.projectId, target.worktreeId)
         .some((snapshot) => snapshot.chatId === target.chatId)
     );
+  };
+
+  const userSendsEnd = async (target: ChatRetryTarget): Promise<void> => {
+    const key = keyOf(target);
+    for (let holds = pairedSends.get(key); holds; holds = pairedSends.get(key))
+      await Promise.all(holds);
   };
 
   const send = async (
@@ -363,44 +525,97 @@ export function createDaemonChatTransientRetries(
   ): Promise<void> => {
     if (!isDaemonRetryEligible(target))
       throw new Error('An automatic retry is never sent to this chat.');
-    // buildDaemonTurnRunParams starts a fresh session with no reconstruction
-    // seed. After progress neither a bare continuation nor a replay is safe.
-    if (!prompt.resendsUserMessage)
-      throw new Error('This automatic retry requires session continuation.');
-    // The daemon's send takes text only; a prompt with files or attachments
-    // cannot be resent faithfully, so the retry ends instead.
-    if (
-      prompt.fileReferences?.length ||
-      prompt.attachmentPaths?.length ||
-      prompt.attachmentPromptContexts?.length
-    )
-      throw new Error('This automatic retry cannot resend its attachments.');
     const key = keyOf(target);
     const origin = origins.get(key);
     if (!origin) throw new Error('The retry has no failed turn.');
+    if (hasLiveWork(target)) throw new ChatRetryHeldError();
+    const { sessionId, pairedSender, ...failed } = origin;
+    const account = origin.settings?.account;
+    const sameAccount = (): boolean =>
+      account === undefined || account === daemonClaudeAccountNow();
+    if (!sameAccount()) throw new ChatRetryNotSentError('account');
+    const continues =
+      !prompt.resendsUserMessage &&
+      !keepsNoProviderSession({
+        workspaceId: target.projectId,
+        worktreeId: target.worktreeId,
+      });
+    if (continues) {
+      const tab = (await readTab(target))?.tab;
+      if (!tab || !sessionId || !holdsClaudeSession(tab, sessionId))
+        throw new ChatRetryNotSentError('session');
+    }
+    let unpaired = false;
+    const senderAllowed =
+      pairedSender &&
+      (async (): Promise<boolean> => {
+        const { controllerDeviceId, bridgeId, ownerInstance } = pairedSender;
+        const paired = await options
+          .devicePaired?.(
+            { controllerDeviceId, bridgeId, ownerInstance },
+            target.projectId,
+          )
+          .catch(() => false);
+        unpaired = paired !== true;
+        return !unpaired;
+      });
+    if (senderAllowed && !(await senderAllowed()))
+      throw new ChatRetryNotSentError('device');
+    const files = prompt.resendsUserMessage
+      ? hostAttachmentsOf(prompt)
+      : undefined;
     const proof: DaemonChatRetryProof = {
-      ...origin,
+      ...failed,
+      ...(continues && sessionId && { continuesSession: sessionId }),
       isLive: () =>
         !disposed &&
         shouldContinue() &&
+        sameAccount() &&
         origins.get(key) === origin &&
         !pairedSends.has(key) &&
         !busy(target),
+      stoppedByPerson: () => stoppedOrigins.has(origin),
+      ...(senderAllowed && { senderAllowed }),
+    };
+    const whyNotSent = async (
+      error: unknown,
+    ): Promise<NotRetried | undefined> => {
+      const read = await readTab(target);
+      if (!read) return undefined;
+      const { repository, tab } = read;
+      const attempt = new ChatTurnLaunchAttemptsView(
+        await repository.getTurnLaunchAttempts(target),
+        0,
+      ).forMessage(target.chatId, userMessageId);
+      switch (attempt?.state) {
+        case 'accepted':
+        case 'ended':
+        case 'parked':
+          return undefined;
+        case 'claimed':
+        case 'accept_failed':
+          return 'unknown';
+        default:
+      }
+      if (attempt?.reason === 'delivery_unconfirmed') return 'unknown';
+      if (attempt && tab.staleSessionDetected) return undefined;
+      if (unpaired) return 'device';
+      if (!sameAccount()) return 'account';
+      if (!retrySettingsHold(tab, failed)) return 'settings';
+      if (continues && sessionId && !holdsClaudeSession(tab, sessionId))
+        return 'session';
+      const refusal =
+        error instanceof ChatRetryNotStartedError
+          ? error.reason
+          : launchRefusalOf(error);
+      return (refusal && REFUSED_LAUNCH[refusal]) ?? 'start';
     };
     const commandId = `transient-retry-${userMessageId}`;
     const admit =
       options.admit ??
       (<T>(_scope: ScopeKey, run: () => Promise<T>): Promise<T> => run());
-    // A person's send admitted meanwhile goes first (main's paired-send
-    // hold); it ends this retry if it is accepted.
-    for (
-      let holds = pairedSends.get(keyOf(target));
-      holds;
-      holds = pairedSends.get(keyOf(target))
-    )
-      await Promise.all(holds);
+    await userSendsEnd(target);
     await admit(target, async () => {
-      // A person's send or Stop may land during the reads above.
       if (!shouldContinue()) return;
       const sent = await options.sendInternal({
         scope: target,
@@ -408,12 +623,19 @@ export function createDaemonChatTransientRetries(
         messageId: userMessageId,
         commandId,
         text: prompt.text,
+        ...(files && {
+          hostAttachments:
+            workflowScopeKind(target) === 'assistant'
+              ? namedWorkflowFiles(files)
+              : files,
+        }),
         retry: proof,
       });
       if (sent.outcome !== 'applied' && sent.outcome !== 'already_applied')
         throw new Error(
           `The automatic retry was not accepted: ${sent.reason ?? sent.outcome}`,
         );
+      noteTry(target, failed.messageId, { next: userMessageId });
       if (sent.turnDispatch === 'failed' || !sent.launchReceipt)
         throw new Error('The automatic retry was not dispatched.');
       const attempt = {
@@ -437,8 +659,6 @@ export function createDaemonChatTransientRetries(
         launch: options.attempts.launchRetry(attempt, {
           ...proof,
           onRunEnd: release,
-          // No desktop owner awaits this run. settleRun serializes behind
-          // acceptance, even for a result delivered inside consume.
           onRunResult: (run, outcome) => {
             void options.attempts
               .settleRun(run, outcome)
@@ -452,20 +672,47 @@ export function createDaemonChatTransientRetries(
         launched = await binding.launch;
       } catch (error) {
         release();
-        // Preflight (including the transaction's last liveness check) may
-        // refuse after the send committed. A spent claim is never retired.
         await options.attempts.retireRetry(attempt, receipt);
         throw error;
       } finally {
         binding.launching = false;
       }
-      // An unknown outcome leaves the claim spent. Never wait for a
-      // terminal signal that only an accepted run can authenticate.
       if (launched.disposition !== 'accepted') {
         release();
-        throw new Error('The automatic retry did not start.');
+        throw new ChatRetryNotStartedError(
+          'reason' in launched ? launched.reason : undefined,
+        );
       }
+    }).catch(async (error: unknown) => {
+      if (isHostAttachmentRefusal(error) || !shouldContinue()) throw error;
+      const why = await whyNotSent(error).catch((cause: unknown) => {
+        onError(cause, 'chat-retry:note');
+        return undefined;
+      });
+      throw why ? new ChatRetryNotSentError(why, error) : error;
     });
+  };
+
+  const tellNotRetried = async (
+    target: ChatRetryTarget,
+    why: NotRetried,
+    isWanted: () => boolean,
+    retryMessageId?: string,
+  ): Promise<void> => {
+    const key = keyOf(target);
+    const failed = origins.get(key);
+    if (!failed) return;
+    await userSendsEnd(target);
+    const repository = options.getRepository();
+    if (!repository || !isWanted() || origins.get(key) !== failed) return;
+    await noteNotRetried(
+      repository,
+      target,
+      failed.messageId,
+      why,
+      options.clock?.now() ?? Date.now(),
+      retryMessageId,
+    ).catch((cause: unknown) => onError(cause, 'chat-retry:note'));
   };
 
   const scheduler = createChatTransientRetryScheduler<UsageLimitResumePrompt>(
@@ -478,37 +725,72 @@ export function createDaemonChatTransientRetries(
       },
       chatReads: {
         latestInput: async (target) => {
-          const read = await readTab(target);
+          const read = await inItsScope(target, async () => {
+            const found = await readTab(target);
+            return found && !(await answeredLate(target, found))
+              ? found
+              : undefined;
+          });
           if (!read) return null;
           const { tab } = read;
+          const visible =
+            !isLatestUserMessageHidden(tab.messages) &&
+            !isSlackAmbientMessageId(latestUserMessageId(tab.messages) ?? '');
+          const terminalBacked =
+            tab.interfaceMode === 'claude-code' || tab.interfaceMode === 'auto';
+          if (
+            visible &&
+            terminalBacked &&
+            (tab.providerType ?? 'claude') === 'claude'
+          )
+            await inItsScope(target, () =>
+              tellNotRetried(target, 'terminal', () =>
+                scheduler.hasActive(target),
+              ),
+            );
           return {
-            // An ambient Slack message (CAN-9801) is never replayed.
-            visible:
-              !isLatestUserMessageHidden(tab.messages) &&
-              !isSlackAmbientMessageId(latestUserMessageId(tab.messages) ?? ''),
+            visible,
             provider: (fallback: Provider): Provider =>
               tab.providerType ?? fallback,
-            // Terminal-backed chats never retry; the daemon reads the stored
-            // mode as is (no feature flag here), which only retries less.
-            terminalBacked:
-              tab.interfaceMode === 'claude-code' ||
-              tab.interfaceMode === 'auto',
+            terminalBacked,
+            mustContinue: readFollowUp(tab),
             resumePrompt: (): UsageLimitResumePrompt =>
               computeUsageLimitResumePrompt(tab.messages),
           };
         },
       },
       send: {
-        // A failed retry send ends the retry; the host logs why (no text).
         send: (target, prompt, userMessageId, shouldContinue) =>
-          send(target, prompt, userMessageId, shouldContinue).catch(
-            (error: unknown) => {
-              onError(error, 'chat-retry:send');
-              throw error;
-            },
+          inItsScope(target, () =>
+            send(target, prompt, userMessageId, shouldContinue).catch(
+              async (error: unknown) => {
+                if (error instanceof ChatRetryHeldError) throw error;
+                const notSent = error instanceof ChatRetryNotSentError;
+                onError(
+                  (notSent ? error.refusal : undefined) ?? error,
+                  'chat-retry:send',
+                );
+                const why = isHostAttachmentRefusal(error)
+                  ? 'files'
+                  : notSent
+                    ? error.why
+                    : undefined;
+                if (why)
+                  await tellNotRetried(
+                    target,
+                    why,
+                    shouldContinue,
+                    userMessageId,
+                  );
+                throw error;
+              },
+            ),
           ),
       },
-      state: { emit: commitRuntime },
+      state: {
+        emit: (target, state) =>
+          inItsScope(target, () => commitRuntime(target, state)),
+      },
       failurePolicy: {
         outcome: outcomeOf,
         turnUserMessageId: (event) =>
@@ -517,7 +799,6 @@ export function createDaemonChatTransientRetries(
           isSignal(event) && event.errorClass === 'activity',
         isTransient: (_target, _provider, events) =>
           isTransientSignal(lastSignal(events)),
-        // Attention travels as its own worker event; only the decision here.
         attention: (_target, _provider, events) =>
           isUnclassifiedSignal(lastSignal(events))
             ? { kind: 'non_retryable_failure' }
@@ -581,6 +862,7 @@ export function createDaemonChatTransientRetries(
       return removed;
     const existed =
       removed || scheduler.hasActive(target) || origin !== undefined;
+    if (origin && reason === 'stop') stoppedOrigins.add(origin);
     scheduler.cancel(target, reason);
     origins.delete(key);
     routing.delete(key);
@@ -598,14 +880,12 @@ export function createDaemonChatTransientRetries(
     const read = await readTab(target);
     if (!read || disposed) return;
     const { tab, repository } = read;
-    if (latestUserMessageId(tab.messages) !== event.turnId) return;
+    if (latestMessageTurnId(tab.messages) !== event.turnId) return;
     const view = new ChatTurnLaunchAttemptsView(
       await repository.getTurnLaunchAttempts(target),
       0,
     );
     const attempt = view.forMessage(target.chatId, event.turnId);
-    // A daemon turn always has a launch record; a signal without one is
-    // dropped, so say so rather than end the retry silently.
     if (!attempt) {
       warn('[chat-retry] retry signal dropped: no launch record', {
         chatId: target.chatId,
@@ -616,26 +896,25 @@ export function createDaemonChatTransientRetries(
     if (attempt.claim?.turnRunId !== event.scope.turnRunId || attempt.agentSend)
       return;
     if (attempt.state === 'claimed' && !waited) {
-      // The worker can finish inside consume. Join this attempt's serialized
-      // handoff, then reread the tab and newest generation even if the
-      // transaction finished between the first read and joining its tail.
       await options.attempts.awaitHandoff(attempt.attemptRef);
       return ingestOne(target, event, token, true);
     }
     if (attempt.state !== 'accepted' && attempt.state !== 'ended') return;
+    if (attempt.scoped || sentByScopedCaller(tab.messages, event.turnId))
+      return;
     if (disposed || !pending.get(key)?.has(token)) return;
     routing.set(
       keyOf(target),
       tab.aiCreditsRouting?.active === true ? 'ai_credits' : 'native',
     );
+    const assistant = workflowScopeKind(target) === 'assistant';
+    const provider =
+      assistant && storedAgent(tab) === 'codex' ? 'codex' : 'claude';
     const signal: RetrySignal = {
       canopy_turn_user_message_id: event.turnId,
       errorClass: event.errorClass,
       verdict: event.verdict,
     };
-    // The session hub reports a terminal failure. The worker can release
-    // the foreground while the launch ledger still says accepted. Record
-    // the exact failed end before arming, never promote a bare claim.
     if (isTransientSignal(signal)) {
       if (attempt.state === 'ended' && attempt.outcome !== 'failed') return;
       const intent = CoreChatTurnLaunchIntentSchema.safeParse(attempt.intent);
@@ -664,17 +943,40 @@ export function createDaemonChatTransientRetries(
         !scheduler.awaitsOutcomeOf(target, event.turnId)
       )
         scheduler.cancel(target, 'superseded');
-      if (!origins.has(key) || scheduler.awaitsOutcomeOf(target, event.turnId))
+      if (
+        !keepsStarter(
+          tab,
+          event.turnId,
+          (id) => options.delegateSent?.(target, id) === true,
+        )
+      ) {
+        scheduler.cancel(target, 'starter');
+        return;
+      }
+      const retried = scheduler.awaitsOutcomeOf(target, event.turnId)
+        ? origins.get(key)
+        : undefined;
+      const sessionId =
+        attempt.providerSession?.provider === 'claude'
+          ? attempt.providerSession.id
+          : retried?.sessionId;
+      const pairedSender = attempt.pairedSender ?? retried?.pairedSender;
+      if (!origins.has(key) || retried)
         origins.set(key, {
           messageId: event.turnId,
           turnRunId: token.turnRunId,
           attemptRef: attempt.attemptRef,
           admissionGeneration: attempt.admissionGeneration,
           intent: intent.data,
+          ...(provider === 'codex' && { provider }),
+          ...(assistant &&
+            tab.providerType === 'ollama' && { ollama: true as const }),
           ...(token.settings && { settings: token.settings }),
+          ...(sessionId && { sessionId }),
+          ...(pairedSender && { pairedSender }),
         });
     }
-    scheduler.noteTurnEvent(target, 'claude', signal);
+    scheduler.noteTurnEvent(target, provider, signal);
     if (
       !scheduler.hasActive(target) &&
       !scheduler.snapshot().some((entry) => keyOf(entry) === key)
@@ -722,10 +1024,7 @@ export function createDaemonChatTransientRetries(
         chatId: event.scope.chatId,
       };
       if (!isDaemonRetryEligible(target)) return;
-      // In arrival order per chat: each signal waits for the one before.
       const key = keyOf(target);
-      // Capture before the first await. Delivery precedes worker release,
-      // but ingestion may finish after the result has released the binding.
       const settings = options.attempts.retrySettings?.(event.scope.turnRunId);
       const token = {
         ...(settings && { settings }),
@@ -737,11 +1036,13 @@ export function createDaemonChatTransientRetries(
       signals.add(token);
       pending.set(key, signals);
       const next = (ingestion.get(key) ?? Promise.resolve())
-        .then(() => ingestOne(target, event, token))
+        .then(() => inItsScope(target, () => ingestOne(target, event, token)))
         .catch((error: unknown) => onError(error, 'chat-retry:ingest'));
       ingestion.set(key, next);
       void next.then(() => {
         signals.delete(token);
+        if (event.errorClass !== 'activity')
+          noteTry(target, event.turnId, { judged: true });
         if (ingestion.get(key) === next) {
           ingestion.delete(key);
           pending.delete(key);
@@ -749,7 +1050,35 @@ export function createDaemonChatTransientRetries(
       });
     },
     snapshot: () => scheduler.snapshot(),
+    newestTry: (target, messageId) => {
+      const key = keyOf(target);
+      const laterTries: string[] = [];
+      let newest = messageId;
+      for (;;) {
+        const next = knownTries.get(tryKeyOf(target, newest))?.next;
+        if (next === undefined) break;
+        laterTries.push(next);
+        newest = next;
+      }
+      const isBeingJudged = Array.from(pending.get(key) ?? []).some(
+        (token) => token.messageId === newest,
+      );
+      const hasRetry =
+        origins.get(key)?.messageId === newest && scheduler.hasActive(target);
+      const isScheduled = scheduler
+        .snapshot()
+        .some((entry) => keyOf(entry) === key);
+      if (hasRetry && isScheduled) return { laterTries, retry: 'pending' };
+      const isJudged =
+        knownTries.get(tryKeyOf(target, newest))?.judged === true;
+      return {
+        laterTries,
+        retry: hasRetry || isBeingJudged || !isJudged ? 'undecided' : 'none',
+      };
+    },
     cancel: ({ reason, ...target }) => cancel(target, reason),
+    dispatches: (target, messageId) =>
+      dispatched.get(keyOf(target))?.messageId === messageId,
     stopDispatched: async (target, expected, context) => {
       const key = keyOf(target);
       const binding = dispatched.get(key);
@@ -760,8 +1089,6 @@ export function createDaemonChatTransientRetries(
         return false;
       const { messageId } = binding;
       cancel(target, 'stop', messageId);
-      // A refused preflight never started a provider. The send path owns
-      // retiring the unclaimed input and reporting the refusal.
       const launched = await binding.launch.catch(() => undefined);
       if (
         launched?.disposition !== 'accepted' ||
@@ -807,7 +1134,6 @@ export function createDaemonChatTransientRetries(
       const key = keyOf(target);
       const holds = pairedSends.get(key) ?? new Set<Promise<void>>();
       let release: () => void = (): void => undefined;
-      // The executor runs at once, so release resolves this hold.
       const hold = new Promise<void>((resolve) => {
         release = resolve;
       });
@@ -840,13 +1166,13 @@ export function createDaemonChatTransientRetries(
         return;
       await repository.transactWith(
         scope,
-        (current) =>
-          current.tabsFile.tabs.flatMap((tab) => {
+        (current) => {
+          const fenced = fencedChatsOf(repository, scope);
+          return current.tabsFile.tabs.flatMap((tab) => {
             const runtime = current.runtimeByChatId[tab.id];
-            if (runtime?.transientRetry === undefined) return [];
+            if (runtime?.transientRetry === undefined || fenced.has(tab.id))
+              return [];
             const target = { ...scope, chatId: tab.id };
-            // A live retry (pending, scheduled, sent or exhausted) or a
-            // commit of its own state still in flight keeps it.
             if (
               scheduler.hasActive(target) ||
               runtimeCommits.has(keyOf(target)) ||
@@ -864,7 +1190,8 @@ export function createDaemonChatTransientRetries(
                 runtime: rest,
               },
             ];
-          }),
+          });
+        },
         { source: 'automation' },
       );
     },
@@ -880,6 +1207,7 @@ export function createDaemonChatTransientRetries(
       stoppedInputs.clear();
       origins.clear();
       dispatched.clear();
+      knownTries.clear();
     },
   };
 }
@@ -899,7 +1227,6 @@ const wireScope = (value: unknown): WireScope | undefined => {
     : undefined;
 };
 
-/** Replaces one instruction handler of `module`, keeping its definitions. */
 function wrapInstruction(
   module: RuntimeModule,
   name: string,
@@ -927,12 +1254,6 @@ function wrapInstruction(
   };
 }
 
-/**
- * CAN-9908: a person's `core.chat.message.send` holds the chat's retry
- * while it is admitted (the retry's last step waits for it), and an
- * accepted one ends the retry (`manual-send`), as main's chat send did. An
- * agent's send is not a person's and leaves it.
- */
 export function withDaemonRetryUserSends(
   module: RuntimeModule,
   retries: Pick<
@@ -954,15 +1275,18 @@ export function withDaemonRetryUserSends(
         worktreeId: scope.worktreeId,
         chatId,
       };
-      const release = retries.holdForUserSend(target);
+      const scoped = context.caller.principalId.startsWith(
+        CANOPY_SCOPED_PRINCIPAL_PREFIX,
+      );
+      const release = scoped ? undefined : retries.holdForUserSend(target);
       try {
         const result = await send(params, context);
         const outcome = readRecord(result)?.outcome;
-        if (outcome === 'applied' || outcome === 'already_applied')
+        if (outcome === 'applied' || (outcome === 'already_applied' && !scoped))
           retries.noteUserSend(target);
         return result;
       } finally {
-        release();
+        release?.();
       }
     },
   );

@@ -42,30 +42,16 @@ export interface DelegationMessageControlOptions {
     readonly projectId: string;
     readonly worktreeId: string;
   }) => string;
-  /**
-   * Validates scope admission and symlink-free ancestors before any storage
-   * read or receipt directory creation (refuses custom Bots and symlinked
-   * app-managed / workspace ancestors).
-   */
   readonly validateScope: (scope: {
     readonly projectId: string;
     readonly worktreeId: string;
   }) => Promise<boolean>;
   readonly isScopeClosing: (directory: string) => boolean;
-  /** The closing fence by worktree scope, checked before any await. */
   readonly isScopeKeyClosing?: (scope: {
     readonly projectId: string;
     readonly worktreeId: string;
   }) => boolean;
-  /**
-   * An error to refuse a found delegation's message with before any receipt
-   * is stored, when nothing can reach its live runner (no desktop owner).
-   */
   readonly refuseWithoutBroker?: () => Error | undefined;
-  /**
-   * A typed refusal returned before creating a pending receipt when neither
-   * the daemon nor the connected desktop host can deliver live messages.
-   */
   readonly refuseUndeliverable?: () =>
     | StoredManagedDelegationMessageResult
     | undefined;
@@ -98,7 +84,6 @@ function pendingManagedMessageResult(): StoredManagedDelegationMessageResult {
   );
 }
 
-/** Canonical SHA-256 request hash matching Electron main's receipt codec. */
 function delegationMessageRequestHash(request: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -174,13 +159,6 @@ async function completeReceipt(
   }
 }
 
-/**
- * Authoritative durable message controller for `core.managedDelegation.message`
- * (CAN-9909). Persists versioned idempotency receipts in `user-messages/`,
- * enforces conflict detection on reused `operationId`, resolves persisted
- * records when no live broker is active, and dispatches live delivery through
- * the daemon runtime or proven owner channel.
- */
 function delegationScopeKey(scope: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -190,14 +168,8 @@ function delegationScopeKey(scope: {
 
 export class DelegationMessageController {
   private readonly locks = new Map<string, Promise<void>>();
-  /** Sends per worktree scope, registered before their first await. */
   private readonly inFlight = new Map<string, Set<Promise<unknown>>>();
 
-  /**
-   * Awaits every send registered for the scope. Called after
-   * `isScopeClosing(directory)` fences new sends, so no receipt read, live
-   * delivery or receipt write outlives the scope's teardown.
-   */
   async drain(scope: {
     readonly projectId: string;
     readonly worktreeId: string;
@@ -242,8 +214,6 @@ export class DelegationMessageController {
       );
     }
 
-    // A send arriving while its scope closes is refused before any await, so
-    // it cannot cross the closure (the directory check below still applies).
     if (this.options.isScopeKeyClosing?.(params) === true) {
       return userMessageError(
         'parent_unavailable',
@@ -251,8 +221,6 @@ export class DelegationMessageController {
       );
     }
 
-    // Track the send from here, before its first await: scope.close drains
-    // every send registered for the scope, including one still validating.
     const scopeKey = delegationScopeKey(params);
     let pending = this.inFlight.get(scopeKey);
     if (!pending) {
@@ -277,8 +245,6 @@ export class DelegationMessageController {
     messageText: string,
     signal: AbortSignal,
   ): Promise<StoredManagedDelegationMessageResult> {
-    // Admission and ancestor symlink verification must run before any
-    // directory resolution or receipt storage read/write.
     let scopeAllowed = false;
     try {
       scopeAllowed = await this.options.validateScope({
@@ -349,10 +315,6 @@ export class DelegationMessageController {
         return completeReceipt(receiptStorage, existing, pending);
       }
 
-      // Neither host can deliver live messages (e.g. delegation_records is
-      // daemon-owned before daemon live delegation exists): refuse every fresh
-      // send after receipt replay and scope validation, before any receipt
-      // write or host request.
       const undeliverable = this.options.refuseUndeliverable?.();
       if (undeliverable) return undeliverable;
 
@@ -373,15 +335,12 @@ export class DelegationMessageController {
             readMetadataOfValidatedRecord(retained)?.current.store === 'stream';
         }
       } catch {
-        // Fail closed on corrupt or unreadable delegation records; never fall
-        // back to the legacy receipt codec or dispatch live delivery.
         return userMessageError(
           'failed',
           'The delegation record is unavailable.',
         );
       }
 
-      // Retryable, and no receipt is stored: the caller delivers it elsewhere.
       const refusal = found ? this.options.refuseWithoutBroker?.() : undefined;
       if (refusal) throw refusal;
 

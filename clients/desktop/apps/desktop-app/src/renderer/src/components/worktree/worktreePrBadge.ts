@@ -10,7 +10,6 @@ import {
 } from '@canopy/desktop-shared/types/github';
 import type { WorktreeRowPrStatus } from '@canopy/ui-shared/components';
 
-/** Merge queue badge fields for one PR; empty when it is not queued. */
 export function mergeQueueBadgeFields(
   status: Pick<PrStatusData, 'state' | 'mergeQueue'>,
 ): Pick<
@@ -27,13 +26,6 @@ export function mergeQueueBadgeFields(
   };
 }
 
-/**
- * The row's PR badge from desktop's live GitHub status. Shared by the legacy
- * `WorktreeItem` and the shared rail's desktop row overrides, so both rails
- * render the same badge, tooltip (including the PR body), and approval state.
- * `isMultiRepo` is the workspace's type: a multi-repo row summarizes its PRs
- * ("2 PRs") even when only one is open.
- */
 export function deriveDesktopPrBadgeStatus(
   prStatus: WorktreePrStatus | null | undefined,
   isMultiRepo: boolean,
@@ -56,15 +48,11 @@ export function deriveDesktopPrBadgeStatus(
   const checkStatuses: CheckStatus[] = openRepos.map(
     (repo) => repo.status.checkStatus,
   );
-  // Treat 'pending' (running) the same as 'none' — only 'passing' and
-  // 'failing' matter for the badge dot.
   const effectiveStatus: CheckStatus = checkStatuses.includes('failing')
     ? 'failing'
     : checkStatuses.includes('passing')
       ? 'passing'
       : 'none';
-  // Real aggregated CI status for the tooltip (keeps `pending`/`running`),
-  // distinct from `effectiveStatus`, which collapses pending for the dot.
   const tooltipCiStatus = aggregateCheckStatus(checkStatuses);
   const totalUnresolved = openRepos.reduce(
     (sum, repo) => sum + (repo.status.unresolvedReviewThreadCount ?? 0),
@@ -89,8 +77,6 @@ export function deriveDesktopPrBadgeStatus(
       ciStatus: tooltipCiStatus,
       unresolvedCommentCount: totalUnresolved,
       hasConflicts: anyConflicts,
-      // The row reads "in merge queue" only when every open PR is queued.
-      // Position and phase are per-PR, so the summary never carries them.
       ...(openRepos.every((repo) => isPrInMergeQueue(repo.status))
         ? { inMergeQueue: true }
         : {}),

@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type {
   VaultEntryMetadata,
-  VaultFamilyWriter,
+  VaultFamilyRecoveryWriter,
   VaultPutOutcome,
   VaultRepository,
   VaultSecretPin,
@@ -44,18 +44,6 @@ import {
   type McpOAuthTokenSeedEntry,
 } from './token-document';
 
-/*
- * CAN-10812 (CAN-10239 slice 2, S2-1): the `mcp-oauth-tokens` vault family.
- * Inert: only tests compose it, over an active copy of the reserved row; S2-3
- * composes the token authority over its document port in the daemon. Every
- * write puts the whole document through the family's one writer, bound to
- * its custody record (CAS on the record and the entry revision). The port's
- * write is the authority's own save (`by: 'set'`, the owned-put sentinel);
- * the seed's merge writes `by: 'seed'`, bound to the legacy generation it
- * imported. No error, result or log carries a token.
- */
-
-/** The document doesn't fit the row's `maxBytes`; nothing was written. */
 export class McpOAuthTokenDocumentTooLargeError extends Error {
   constructor() {
     super('The MCP sign-in document is too large to store.');
@@ -64,38 +52,25 @@ export class McpOAuthTokenDocumentTooLargeError extends Error {
 }
 
 export interface McpOAuthTokenVaultFamilyOptions {
-  /** Default: the compiled row. Tests pass an active copy. */
   readonly row?: DaemonVaultFamilyRow;
   readonly identity: GitHubCredentialIdentity;
   readonly repository: () => Promise<VaultRepository>;
   readonly probeKeyIfDue: () => Promise<void>;
-  /** Issued once by the vault: shared with the family authority here. */
-  readonly writer: () => Promise<VaultFamilyWriter>;
+  readonly writer: () => Promise<VaultFamilyRecoveryWriter>;
   readonly journal: () => Promise<VaultFamilyJournal>;
-  /** The legacy token file's generation ({@link createMcpOAuthTokenLegacyGeneration}). */
   readonly legacyGeneration: (
     source: GitHubCredentialIdentity,
   ) => Promise<string | null>;
-  /** A seeded record's revision. Default: 16 random bytes, base64url. */
   readonly mintRevision?: () => string;
 }
 
 export interface McpOAuthTokenVaultFamily extends IntegrationCredentialFamily {
-  /** The token authority's document (`McpOAuthTokenAuthority`'s `document`). */
   readonly document: McpOAuthTokenDocumentPort;
   readonly mergeSeed: (
     input: GitHubCredentialWrite,
   ) => Promise<VaultFamilyMergeSeedResult>;
 }
 
-/**
- * The files Electron main's token store reads, in its order
- * (`oauth-token-store.ts` `readStoredFile`): its secure folder's file, then,
- * only when that is missing, the data root's. Main never reads the internal
- * shared file it names: `migrateSecureStorageFile` ignores another build's
- * ciphertext (V-4), and the folder is null in every build. The first that
- * exists fences a seed.
- */
 export function mcpOAuthTokenLegacyPaths(options: {
   readonly dataRoot: string;
   readonly environment: Readonly<Record<string, string | undefined>>;
@@ -107,7 +82,6 @@ export function mcpOAuthTokenLegacyPaths(options: {
   });
 }
 
-/** The seed's fence: the SHA-256 of the first of main's token files that exists. */
 export function createMcpOAuthTokenLegacyGeneration(options: {
   readonly identity: GitHubCredentialIdentity;
   readonly paths: readonly string[];
@@ -144,7 +118,6 @@ function samePin(a: VaultSecretPin, b: VaultSecretPin): boolean {
   );
 }
 
-/** The port's opaque, non-secret revision: the entry's pin. */
 function documentRevision(pin: VaultSecretPin): string {
   return `${pin.ref.entryId}@${String(pin.revision)}`;
 }
@@ -153,24 +126,19 @@ function unavailable(): never {
   throw new McpOAuthTokenStoreUnavailableError();
 }
 
-/** The custody record to CAS on and the one entry it pins, if any. */
 interface FamilyState {
   readonly stored: string | null;
   readonly entry: VaultEntryMetadata | undefined;
+  readonly pending?: { readonly intent: string; readonly empty: boolean };
 }
 
 type PutResult =
   | { readonly kind: 'committed'; readonly revision: string }
-  /** Not accepted: the record or entry moved since the read. */
   | { readonly kind: 'conflict' }
-  /** `admit` answered false; nothing was written. */
   | { readonly kind: 'refused' }
-  /** The legacy file moved before the put; nothing was written. */
   | { readonly kind: 'stale' }
   | { readonly kind: 'tooLarge' }
-  /** Not accepted: the vault is locked or refused it. */
   | { readonly kind: 'unavailable' }
-  /** The put may have committed. */
   | { readonly kind: 'unknown' };
 
 const CONFLICT = Object.freeze({ kind: 'conflict' } as const);
@@ -205,13 +173,10 @@ export function createMcpOAuthTokenVaultFamily(
     journal,
     legacyGeneration: options.legacyGeneration,
   });
-  // Inert while reserved: S2-3 activates the row with its composition.
   const served = (): boolean =>
     row.state === 'active' &&
     Boolean(identity.brandId.trim() && identity.build.trim());
 
-  // One read or put at a time: a put in flight holds its entry closed, so a
-  // read or write beside it would see an outage instead of the new revision.
   let tail: Promise<unknown> = Promise.resolve();
   function exclusive<T>(run: () => Promise<T>): Promise<T> {
     const next = tail.then(run);
@@ -219,12 +184,6 @@ export function createMcpOAuthTokenVaultFamily(
     return next;
   }
 
-  /**
-   * The record first, then the entries, as every journaled write reads them:
-   * a write between the two moves the record, and the bound put's CAS
-   * refuses. An entry its record doesn't pin, or can't be verified against,
-   * is never read or replaced.
-   */
   async function familyState(): Promise<FamilyState> {
     const custody = await journal();
     const repository = await options.repository();
@@ -233,11 +192,9 @@ export function createMcpOAuthTokenVaultFamily(
       const entries = (await repository.list()).filter(
         (candidate) => candidate.family === row.family,
       );
-      // Never pick a winner from a damaged family singleton.
       if (entries.length > 1) return unavailable();
       const [entry] = entries;
       if (!entry) {
-        // A locked vault is an outage, never a signed-out family.
         if (repository.status().protection.state === 'available')
           return { stored, entry: undefined };
         if (!probed) await options.probeKeyIfDue();
@@ -254,9 +211,20 @@ export function createMcpOAuthTokenVaultFamily(
         continue;
       }
       const { record } = read;
+      if (record === null || record.custody !== 'owned') return unavailable();
+      if (entry.state === 'unconfirmed') {
+        const pending = await recoverable(entry, record.intent);
+        const { pin } = record.fence;
+        const successor =
+          pending !== null &&
+          pin.ref.vaultId === entry.ref.vaultId &&
+          pin.ref.entryId === entry.ref.entryId &&
+          (pin.revision === entry.revision + 1 ||
+            (pending.empty && pin.revision === entry.revision));
+        if (!successor) return unavailable();
+        return { stored, entry, pending };
+      }
       if (
-        record === null ||
-        record.custody !== 'owned' ||
         !samePin(record.fence.pin, pinOf(entry)) ||
         entry.state !== 'available'
       )
@@ -266,39 +234,83 @@ export function createMcpOAuthTokenVaultFamily(
     return unavailable();
   }
 
+  async function recoverable(
+    entry: VaultEntryMetadata,
+    intent: string,
+  ): Promise<{ readonly intent: string; readonly empty: boolean } | null> {
+    const read = await (await writer()).readLastCommitted(entry.ref);
+    switch (read.kind) {
+      case 'available':
+        read.material.fill(0);
+        return read.pendingIntent === intent && samePin(read.pin, pinOf(entry))
+          ? { intent, empty: false }
+          : null;
+      case 'empty':
+        return read.pendingIntent === intent && entry.revision === 0
+          ? { intent, empty: true }
+          : null;
+      default:
+        return null;
+    }
+  }
+
+  async function lastCommitted(
+    state: FamilyState & { readonly entry: VaultEntryMetadata },
+  ): Promise<Uint8Array | 'moved' | null> {
+    const read = await (await writer()).readLastCommitted(state.entry.ref);
+    if (read.kind !== 'available') return read.kind === 'open' ? 'moved' : null;
+    if (
+      read.pendingIntent === state.pending?.intent &&
+      samePin(read.pin, pinOf(state.entry))
+    )
+      return read.material;
+    read.material.fill(0);
+    return 'moved';
+  }
+
   async function readDocument(): Promise<{
     readonly read: McpOAuthTokenDocumentRead;
     readonly state: FamilyState;
   }> {
     if (!served()) return unavailable();
-    // A write landing between the list and the get moves the pin: read again.
     for (let attempt = 0; attempt < WRITE_CONFLICT_RETRIES; attempt += 1) {
       const state = await familyState();
-      if (!state.entry)
+      const { entry } = state;
+      if (!entry || state.pending?.empty)
         return { read: { document: null, revision: null }, state };
-      const repository = await options.repository();
-      const got = await repository.get(state.entry.ref);
-      if (got.kind !== 'available') {
-        if (got.kind === 'not_found') continue;
-        return unavailable();
+      let material: Uint8Array;
+      if (state.pending) {
+        const last = await lastCommitted({ ...state, entry });
+        if (last === 'moved') continue;
+        if (last === null) return unavailable();
+        material = last;
+      } else {
+        const got = await (await options.repository()).get(entry.ref);
+        if (got.kind !== 'available') {
+          if (got.kind === 'not_found') continue;
+          return unavailable();
+        }
+        if (!samePin(got.pin, pinOf(entry))) {
+          got.material.fill(0);
+          continue;
+        }
+        material = got.material;
       }
       try {
-        if (!samePin(got.pin, pinOf(state.entry))) continue;
         let document: McpOAuthTokenDocument;
         try {
           document = parseMcpOAuthTokenDocument(
-            JSON.parse(Buffer.from(got.material).toString('utf8')),
+            JSON.parse(Buffer.from(material).toString('utf8')),
           );
         } catch {
-          // A document this build can't read is never replaced by a write.
           return unavailable();
         }
         return {
-          read: { document, revision: documentRevision(got.pin) },
+          read: { document, revision: documentRevision(pinOf(entry)) },
           state,
         };
       } finally {
-        got.material.fill(0);
+        material.fill(0);
       }
     }
     return unavailable();
@@ -310,7 +322,6 @@ export function createMcpOAuthTokenVaultFamily(
     binding: {
       readonly by: VaultFamilyCustodyWriter;
       readonly legacyGeneration: string;
-      /** False when the legacy file moved: checked after every other wait. */
       readonly current?: () => Promise<boolean>;
     },
     admit?: () => boolean,
@@ -325,20 +336,20 @@ export function createMcpOAuthTokenVaultFamily(
       } catch {
         return { kind: 'unavailable' };
       }
-      const current = state.entry ? documentRevision(pinOf(state.entry)) : null;
+      const current =
+        state.entry && !state.pending?.empty
+          ? documentRevision(pinOf(state.entry))
+          : null;
       if (current !== expectedRevision) return CONFLICT;
       const repository = await options.repository();
       if (repository.status().protection.state !== 'available')
         await options.probeKeyIfDue();
       const puts = await writer();
       const custody = await journal();
-      // A clear main saved during the waits above must not be overwritten.
       if (binding.current && !(await binding.current()))
         return { kind: 'stale' };
       const idempotencyKey = randomUUID();
       const { entry } = state;
-      // The admission instant: nothing awaits between it and the put, whose
-      // acceptance is synchronous (the custody binding calls it in place).
       if (admit && !admit()) return { kind: 'refused' };
       let result: VaultPutOutcome;
       try {
@@ -368,7 +379,6 @@ export function createMcpOAuthTokenVaultFamily(
             }),
         );
       } catch {
-        // A throw once the bound put started may follow its commit.
         return { kind: 'unknown' };
       }
       switch (result.kind) {
@@ -378,8 +388,6 @@ export function createMcpOAuthTokenVaultFamily(
         case 'not_found':
           return CONFLICT;
         case 'refused':
-          // The custody CAS refuses before acceptance when another write
-          // moved the record; any other refusal is the vault's.
           if (
             result.reason === 'closure_unrecorded' &&
             custody.readStored() !== state.stored
@@ -418,7 +426,6 @@ export function createMcpOAuthTokenVaultFamily(
         case 'tooLarge':
           throw new McpOAuthTokenDocumentTooLargeError();
         default:
-          // An outage throws: the authority reports unavailable, never signed out.
           return unavailable();
       }
     },
@@ -471,7 +478,6 @@ export function createMcpOAuthTokenVaultFamily(
         } catch {
           return { kind: 'blocked', reason: 'unavailable' };
         }
-        // The file changed since the module checked it: a newer seed follows.
         if (!fresh) return { kind: 'staleGeneration' };
         const merged = mergeMcpOAuthTokenSeed(current.document, seed, mint);
         const adopted = new Set(merged.adopted);
@@ -495,8 +501,6 @@ export function createMcpOAuthTokenVaultFamily(
             }),
           );
         } catch {
-          // Thrown before the bound put: its writer or journal wasn't
-          // issued, or the legacy file couldn't be read.
           return { kind: 'blocked', reason: 'unavailable' };
         }
         switch (put.kind) {

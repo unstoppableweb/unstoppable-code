@@ -13,8 +13,9 @@ type SplitPrProjection = Pick<
 export interface SplitPrProgressProjection {
   readonly status: RemoteControlWorktreeSplitPrStatus;
   readonly message: string;
-  readonly locked: boolean;
 }
+
+export const SPLIT_PR_FAILED_STATUS_MESSAGE = 'Split PR failed';
 
 const runtimeByWorktree = new Map<string, SplitPrProjection>();
 
@@ -30,7 +31,8 @@ export function setSplitPrRuntimeProjection(
 ): void {
   runtimeByWorktree.set(key(workspaceId, worktreeId), {
     splitPrStatus: status,
-    splitPrStatusMessage: message,
+    splitPrStatusMessage:
+      status === 'failed' ? SPLIT_PR_FAILED_STATUS_MESSAGE : message,
   });
   requestDesktopSessionSnapshotInvalidation('split-pr.set');
 }
@@ -58,24 +60,22 @@ export function projectSplitPrProgress(
     return {
       status: 'completed',
       message: 'All child PRs created',
-      locked: false,
     };
   }
-  if (event.phase === 'error' || event.phase === 'cancelled') {
+  if (event.phase === 'error') {
     return {
       status: 'failed',
-      message:
-        event.error ??
-        event.message ??
-        (event.phase === 'cancelled'
-          ? 'Split cancelled'
-          : 'Preparing the split'),
-      locked: false,
+      message: SPLIT_PR_FAILED_STATUS_MESSAGE,
+    };
+  }
+  if (event.phase === 'cancelled') {
+    return {
+      status: 'failed',
+      message: event.message ?? 'Split cancelled',
     };
   }
   return {
     status: 'running',
-    message: event.error ?? event.message ?? 'Preparing the split',
-    locked: true,
+    message: event.message ?? 'Preparing the split',
   };
 }

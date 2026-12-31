@@ -93,7 +93,6 @@ export class SourceReader {
           this.diagnose(name, 'truncated', SOURCE_LIMIT_MESSAGE);
           return null;
         }
-        // One spare byte detects a file that grew after stat.
         const buffer = Buffer.alloc(info.size + 1);
         let length = 0;
         while (length < buffer.length) {
@@ -162,7 +161,6 @@ export class SourceReader {
           );
           return [];
         }
-        // Never follow directory links: prevents workspace cycles and duplicate discovery.
         entries.push({
           name: entry.name,
           directory: entry.isDirectory(),

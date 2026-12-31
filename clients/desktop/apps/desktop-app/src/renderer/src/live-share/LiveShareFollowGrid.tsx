@@ -55,15 +55,6 @@ import {
 import { onLiveShareFrames } from './live-share-viewer-store';
 import { useLiveShareView } from './live-share-view-context';
 
-/*
- * A viewer's share on the real panel grid (CAN-10565, docs/live-share.md):
- * the owner's layout, as its layout stream sends it, on the shared grid,
- * read-only. Chats, saved files, the file explorer and the browser render
- * from live share's reads. The viewer follows the owner by default; any
- * change they make to the layout stops following, and "Follow <owner>"
- * brings the owner's current layout back.
- */
-
 const LAYOUT_SUBSCRIPTION = 'layout';
 
 const FrameSchema = z.object({
@@ -81,11 +72,9 @@ function browserTitle(
 ): string {
   const { target } = tab;
   if (target.kind === 'file') return baseName(target.relativePath);
-  // Core sent a URL it parsed; the tab names its host.
   return URL.canParse(target.url) ? new URL(target.url).host : 'Browser';
 }
 
-/** The grid while the owner shows nothing shared: their first chat. */
 function fallbackLayout(chatId: string): LiveShareLayout {
   return {
     revision: 1,
@@ -105,7 +94,6 @@ function fallbackLayout(chatId: string): LiveShareLayout {
 export function LiveShareFollowGrid({
   serves,
 }: {
-  /** What the owner's computer serves this view. */
   readonly serves: readonly string[];
 }): JSX.Element {
   const view = useLiveShareView();
@@ -122,7 +110,6 @@ export function LiveShareFollowGrid({
   const [nothingShown, setNothingShown] = useState(false);
   const servesTunnel = serves.includes(LIVE_SHARE_HELLO_FEATURES.tunnel);
 
-  // The view follows from the start, and its layout goes when it closes.
   useEffect(() => {
     setLiveShareFollowing(grantId, true);
     return (): void => {
@@ -131,7 +118,6 @@ export function LiveShareFollowGrid({
     };
   }, [grantId]);
 
-  // The owner's layout stream, opened again after each reconnect.
   useEffect(() => {
     if (status !== 'connected') return undefined;
     restartLiveShareRevisions(grantId);
@@ -170,8 +156,6 @@ export function LiveShareFollowGrid({
     };
   }, []);
 
-  // Following: each layout replaces the viewer's. With nothing shared to
-  // show, the owner's first chat shows instead of an empty grid.
   const firstChat = chats[0]?.chatId ?? null;
   useEffect(() => {
     if (!following) return;
@@ -188,8 +172,6 @@ export function LiveShareFollowGrid({
     setNothingShown(false);
   }, [firstChat, following, grantId, key, latest, size]);
 
-  // A change the viewer made to the layout stops following; a resize, or a
-  // focus moving between groups, doesn't (see `layoutSignature`).
   useEffect(
     () =>
       usePanelLayoutStore.subscribe((state, previous) => {
@@ -209,7 +191,6 @@ export function LiveShareFollowGrid({
     const current = useLiveShareFollowStore.getState().latest[grantId];
     if (current) applyLiveShareLayout(grantId, current, size());
   }, [grantId, size]);
-  // The viewer's bar holds the Follow control; it asks here.
   useEffect(
     () => registerLiveShareFollowHandler(grantId, follow),
     [follow, grantId],
@@ -241,7 +222,6 @@ export function LiveShareFollowGrid({
         case 'chat':
           return <ChatIcon size="sm" aria-hidden="true" />;
         case 'file':
-          // The owner's file tabs show the file type's icon (CAN-10739).
           return (
             <FileTypeIcon
               filename={baseName(shown.relativePath)}
@@ -309,7 +289,6 @@ export function LiveShareFollowGrid({
       renderTabTooltip: (tab): ReactNode => title(tab),
       renderTabTrailing: (): ReactNode => null,
       canDragTab: (): boolean => true,
-      // The layout is applied before the grid mounts; nothing to load.
       ensureLayout: (): Promise<void> => Promise.resolve(),
       activateBoundBrowserPanel: (): void => undefined,
       onBrowserViewBoundsInvalidated: (): void => undefined,

@@ -46,9 +46,6 @@ function sameAccount(
   );
 }
 
-/** Reads the existing login without a prompt, login, logout, or credential copies.
- * The CLI's status call owns token refresh. The captured access token then pins
- * all four reads to one account; only the normalized snapshot leaves this module. */
 export async function readCursorAccountUsage(
   signal: AbortSignal,
 ): Promise<ProviderUsageSummary | null> {

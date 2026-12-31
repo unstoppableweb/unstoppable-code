@@ -63,16 +63,12 @@ let runtime: SyncRuntime = {
 
 let stopDaemonShareEvents: (() => void) | null = null;
 
-// Live `plan.detail` SSE subscriptions, keyed by `remoteId` and reference-counted
-// by the tuples (planKeys) that need them. Each inbound signal triggers
-// `refreshSharedPlanFromServer` (routed to `core-daemon`, which checks its own
-// `unsharing` guard so a late signal never resurrects an unshared plan).
 interface RealtimeBucket {
   subscription: PlanRealtimeSubscription;
-  refs: Map<string /* planKey */, SyncRef>;
+  refs: Map<string, SyncRef>;
 }
-const realtimeByRemote = new Map<string /* remoteId */, RealtimeBucket>();
-const remoteByTuple = new Map<string /* planKey */, string /* remoteId */>();
+const realtimeByRemote = new Map<string, RealtimeBucket>();
+const remoteByTuple = new Map<string, string>();
 
 function planKey(ref: SyncRef): string {
   return `${ref.projectId}/${ref.worktreeId}/${ref.planId}`;
@@ -155,11 +151,6 @@ function stripStatusPrefix(message: string): string {
   return message.replace(/^HTTP \d{3}: /, '');
 }
 
-/**
- * Translate a `core-daemon` plan share/unshare error back into the structured
- * error classes `toShareOperationResult` classifies, preserving `writeSent`
- * so `commitState` (`unknown` vs `not-committed`) stays exact across the wire.
- */
 function rethrowDaemonShareError(error: unknown): never {
   if (!(error instanceof CanopyOperationError)) throw error;
   const details = isRecord(error.payload.details)
@@ -270,9 +261,7 @@ function rethrowDaemonShareError(error: unknown): never {
   throw error;
 }
 
-/** Per plans file and plan: the Cloud pull waiting to start, if any. */
 const waitingPulls = new Map<string, Promise<TrackedPlanData | null>>();
-/** Per plans file and plan: the Cloud pull running, settled either way. */
 const runningPulls = new Map<string, Promise<void>>();
 const ignore = (): void => undefined;
 
@@ -303,7 +292,6 @@ function pullLatestComments(ref: SyncRef): Promise<TrackedPlanData | null> {
         ref.projectId,
         ref.worktreeId,
         ref.planId,
-        undefined,
         pulledAs,
       ),
     );
@@ -326,10 +314,6 @@ export async function refreshSharedPlanFromServer(ref: {
   return plan && withCurrentWorktreeId(plan);
 }
 
-/**
- * Share a tracked plan through `core.plan.share` on `core-daemon` (CAN-9910).
- * No in-process Cloud write or fallback runs in Electron main.
- */
 export async function shareTrackedPlan(
   request: ShareTrackedPlanRequest,
 ): Promise<TrackedPlanData | null> {
@@ -357,11 +341,6 @@ export async function shareTrackedPlan(
   }
 }
 
-/**
- * Stop sharing a tracked plan through `core.plan.unshare` on `core-daemon`
- * (CAN-5904, CAN-9910). The daemon drains in-flight sync work, deletes the
- * Cloud share, and clears the local `share` atomically.
- */
 export async function unshareTrackedPlan(
   request: UnshareTrackedPlanRequest,
 ): Promise<TrackedPlanData | null> {
@@ -381,10 +360,6 @@ export async function unshareTrackedPlan(
   }
 }
 
-/**
- * Queue a shared plan for debounced sync on `core-daemon` (`core.plan.share.sync`).
- * Best-effort and safe to call from any write path or startup sweep.
- */
 export function queueSharedPlanSync(
   plan: TrackedPlanData,
   reason: 'plan' | 'diagram',
@@ -432,10 +407,6 @@ export function queueSharedPlanSyncForInventory(
       }
     }
   }
-}
-
-export async function queueSharedPlanSyncForAllTrackedPlans(): Promise<void> {
-  queueSharedPlanSyncForInventory(await readStartupTrackedPlanInventory());
 }
 
 function removeTupleFromRealtimeBucket(remoteId: string, key: string): void {
@@ -501,12 +472,6 @@ export function startPlanRealtimeSubscriptionsForInventory(
       }
     }
   }
-}
-
-export async function startAllPlanRealtimeSubscriptions(): Promise<void> {
-  startPlanRealtimeSubscriptionsForInventory(
-    await readStartupTrackedPlanInventory(),
-  );
 }
 
 export async function initializeSharedPlanStartup(): Promise<void> {

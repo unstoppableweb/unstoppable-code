@@ -22,7 +22,6 @@ export type PipelineNativeAnswerBlocker =
   | 'dynamic-selection'
   | 'route-dependent';
 
-/** Readiness for model answers only, not whole-run survival eligibility. */
 export type PipelineNativeOwnerPreparation =
   | {
       readonly kind: 'app-dependent';
@@ -69,11 +68,6 @@ function refused(): PipelineOwnerSettlement {
   };
 }
 
-/**
- * Answers only exact, positively admitted native selections. Credential access
- * and refresh remain the vendor runtime's job; this never creates a proxy or a
- * paid fallback. Launch environment values remain on the host-local boundary.
- */
 export function prepareNativePipelineOwnerRun(
   identity: PipelineOwnerRunIdentity,
   evidence: unknown,
@@ -128,8 +122,6 @@ export function prepareNativePipelineOwnerRun(
     const known =
       selections.get(value.harness) ??
       new Map<string | null, (typeof proof.routes)[number]>();
-    // A selection with two possible answers is not closed, even if both
-    // possibilities name native providers.
     const previous = known.get(value.selection);
     if (
       previous !== undefined &&
@@ -191,7 +183,6 @@ export function prepareNativePipelineOwnerRun(
           request.childExecutionId !== null
         )
           return refused();
-        // Cleanup and refusal diagnostics need no current routing permission.
         if (
           action.action !== 'owner.model.release' &&
           action.action !== 'owner.model.policyRefusal' &&
@@ -238,8 +229,6 @@ export function prepareNativePipelineOwnerRun(
             });
           }
           case 'owner.model.release':
-            // Native routes own no broker resources. A foreign release is
-            // refused rather than touching another run's registry.
             if (!action.routeSessionId.startsWith(sessionPrefix))
               return refused();
             sessions.delete(action.routeSessionId);
@@ -260,9 +249,7 @@ export function prepareNativePipelineOwnerRun(
                 identity: admittedIdentity,
                 modelId: action.modelId,
               });
-            } catch {
-              // Diagnostics never grant permission or replace a refusal.
-            }
+            } catch {}
             return settled({ kind: 'model.policyRefusal' });
         }
       };

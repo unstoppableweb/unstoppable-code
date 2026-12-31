@@ -1,5 +1,3 @@
-import { flattenMcpServerRows } from '@canopy/desktop-shared/lib/mcp-server-rows';
-import { withAccountMcpInventory } from './account-catalog';
 import {
   findAccountMcpConnection,
   type AccountMcpConnectionTarget,
@@ -14,18 +12,14 @@ import type {
   McpServerHealthCheckResult,
   McpServerIndexEntry,
   McpServerStatusEntry,
-  McpServersIndexFile,
 } from '@canopy/execution-engine/types/mcp-servers';
-import { getMcpOAuthAuthStatusForDefinition } from './oauth-token-store';
+import { readMcpOAuthAuthStatusForDefinition } from './oauth-facts-cache';
 import {
   deviceIndexOnce,
-  MCP_SERVER_VIEW_READ_CONCURRENCY,
   readMcpServerIndexFromDaemon,
   readMcpServerViewFromDaemon,
   type McpDeviceIndex,
 } from '../lib/daemon-mcp-server-route';
-import { mapWithConcurrency } from '../lib/concurrency';
-import { logMainProcessWarn } from '../lib/main-process-logging';
 import { readPreferencesFile } from '../lib/preferences-store';
 
 const endpointHealth = new Map<string, McpServerHealthCheckResult>();
@@ -39,9 +33,6 @@ export function getMcpServerHealthGeneration(serverId: string): number {
 function daemonHealthFenceMs(
   entry: Pick<McpServerStatusEntry, 'lastCheckedAt' | 'probeStartedAt'>,
 ): number {
-  // Use the probe's admission time when available: a probe admitted before an
-  // OAuth token change can still complete with a newer lastCheckedAt timestamp,
-  // which would bypass the invalidation fence if we used only completion time.
   const probeStartedAtMs =
     entry.probeStartedAt !== undefined ? Date.parse(entry.probeStartedAt) : NaN;
   if (Number.isFinite(probeStartedAtMs)) {
@@ -52,11 +43,6 @@ function daemonHealthFenceMs(
     : NaN;
 }
 
-/**
- * Decides whether Electron may hydrate a daemon-reported health check into
- * `endpointHealth`. Never restores `auth_required` (OAuth state is owned by
- * Electron) or any daemon health recorded at or before an OAuth invalidation.
- */
 export function shouldHydrateDaemonMcpServerHealth(
   entry: Pick<
     McpServerStatusEntry,
@@ -83,13 +69,6 @@ export function shouldHydrateDaemonMcpServerHealth(
   return true;
 }
 
-/**
- * Returns true when a daemon-computed status entry cannot be returned
- * verbatim in a local-only build because Electron owns local OAuth status,
- * newer/conflicting Electron-owned probe health (e.g. provider-managed HTTP
- * configs with retained OAuth credentials or fallback probes), or an OAuth
- * invalidation that supersedes the daemon's cached health admission time.
- */
 export function daemonMcpServerStatusNeedsLocalResolution(
   entry: McpServerStatusEntry,
 ): boolean {
@@ -165,22 +144,15 @@ export function clearMcpServerAuthHealthCache(serverIds: string[]): void {
   });
 }
 
-export function clearMcpServerHealthCache(): void {
+export function clearAllMcpServerAuthHealthCache(): void {
+  for (const id of new Set([
+    ...endpointHealth.keys(),
+    ...endpointHealthGenerations.keys(),
+  ]))
+    endpointHealthGenerations.set(id, getMcpServerHealthGeneration(id) + 1);
   endpointHealth.clear();
-  endpointHealthGenerations.clear();
-  endpointHealthInvalidatedAt.clear();
 }
 
-export function getMcpServerHealth(
-  serverId: string,
-): McpServerHealthCheckResult | undefined {
-  return endpointHealth.get(serverId);
-}
-
-/**
- * One server's view for status: null for a missing or malformed file, as
- * the file read did. A refused read throws; the caller owns that policy.
- */
 async function readServer(
   id: string,
   signal?: AbortSignal,
@@ -217,8 +189,6 @@ export async function accountMcpAuthState(
 ): Promise<{ authStatus: McpServerAuthStatus; accountConnectionId?: string }> {
   try {
     const connection = await findAccountMcpConnection(target);
-    // A route shared with the connection itself (REG-3033) is keyed by the
-    // connection's server key and config, so a device row checks both.
     if (
       connection?.status === 'REAUTH_REQUIRED' ||
       (connection &&
@@ -276,10 +246,7 @@ async function authStatusForConfig(
   if (!config) return { authStatus: 'not_configured' };
   if (config.authToken) return { authStatus: 'connected' };
 
-  // Standard OAuth-discovery servers do not need an explicit `oauth` block in
-  // their persisted definition. A successful login still leaves an
-  // authoritative, upstream-bound token record that must drive status.
-  const auth = await getMcpOAuthAuthStatusForDefinition(
+  const auth = await readMcpOAuthAuthStatusForDefinition(
     server.definition,
     config,
   );
@@ -353,7 +320,6 @@ async function buildStatus(
   );
 
   let connectionStatus: McpServerStatusEntry['connectionStatus'];
-  // The handler discriminator keeps account recovery separate from local OAuth.
   if (handler === 'account') {
     connectionStatus =
       enabledAuth.length === 0
@@ -376,8 +342,6 @@ async function buildStatus(
   ) {
     connectionStatus = 'auth_required';
   } else if (handler === 'provider') {
-    // Provider-managed auth is deliberately reachability-only. Canopy has no
-    // local token/config verdict to layer over a successful direct probe.
     connectionStatus = 'connected';
   } else if (enabledAuth.length === 0) {
     connectionStatus = 'unknown';
@@ -419,90 +383,6 @@ async function buildStatus(
   };
 }
 
-/** The device index for the status list: empty on any failed read, logged. */
-async function readIndexForStatusList(): Promise<McpServersIndexFile> {
-  try {
-    return (await readMcpServerIndexFromDaemon()).index;
-  } catch (error) {
-    logMainProcessWarn('MCP server status read the index as empty', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return { version: 1, servers: [] };
-  }
-}
-
-/** The status list never throws: a failed read shows the server as missing. */
-async function readServerForStatusList(
-  id: string,
-): Promise<McpServerDataView | null> {
-  try {
-    return await readServer(id);
-  } catch (error) {
-    logMainProcessWarn('MCP server status read a server as not found', {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return null;
-  }
-}
-
-/**
- * Derive one status entry per indexed server without network probing.
- * Never throws (CAN-10371): an index it can't read lists no device servers.
- */
-export async function listMcpServerStatuses(
-  options: {
-    /** The device index when the caller already read it. */
-    readonly index?: McpServersIndexFile;
-    /** Only this server's rows, for a caller showing one server. */
-    readonly serverId?: string;
-  } = {},
-): Promise<McpServerStatusEntry[]> {
-  const [index, preferences] = await Promise.all([
-    options.index ?? readIndexForStatusList(),
-    readPreferencesFile(),
-  ]);
-  const defaultHandler =
-    preferences.mcpHttpAuthDefaultHandler ?? DEFAULT_MCP_HTTP_AUTH_HANDLER;
-  const catalog = await withAccountMcpInventory(index);
-  const serverId = options.serverId;
-  const rows = flattenMcpServerRows(catalog.servers).filter(
-    (entry) => serverId === undefined || entry.id === serverId,
-  );
-  // Positional, so the list keeps the index's order.
-  return mapWithConcurrency(
-    rows,
-    MCP_SERVER_VIEW_READ_CONCURRENCY,
-    async (entry): Promise<McpServerStatusEntry> => {
-      if (entry.accountConnection) {
-        const state = await accountMcpAuthState({
-          serverId: entry.id,
-          configId: entry.accountConnection.configId,
-          accountConnectionId: entry.accountConnection.id,
-        });
-        return {
-          serverId: entry.id,
-          transport: 'http',
-          handler: 'account',
-          handlerSource: 'server',
-          connectionStatus:
-            state.authStatus === 'connected' ? 'connected' : 'auth_required',
-          reachability: 'unknown',
-          configs: [
-            {
-              configId: entry.accountConnection.configId,
-              authStatus: state.authStatus,
-            },
-          ],
-        };
-      }
-      const server = await readServerForStatusList(entry.id);
-      return server
-        ? buildStatus(entry, server, defaultHandler)
-        : missingServerStatus(entry);
-    },
-  );
-}
-
 function normalizeServerName(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '');
 }
@@ -525,23 +405,11 @@ function matchesCatalogId(
     candidate.curatedKey === catalogId || candidate.id === catalogId;
 }
 
-/** Options for the single-server status lookups (CAN-10589). */
 export interface McpServerStatusLookupOptions {
-  /** The invocation's device index, so a batch of lookups reads it once. */
   readonly index?: McpDeviceIndex;
-  /**
-   * Ends the lookup's daemon reads early: once it aborts they refuse as the
-   * outage. Give `index` the same signal.
-   */
   readonly signal?: AbortSignal;
 }
 
-/**
- * One device server's status read through the daemon (CAN-10589). A seam
- * refusal throws. As develop's file reads did, an `unusable` index reads as
- * no servers and a missing or unreadable server as a missing-server status;
- * a `presentation` index lists its salvaged rows.
- */
 async function lookupMcpServerStatus(
   matches: (entry: McpServerIndexEntry) => boolean,
   options: McpServerStatusLookupOptions,
@@ -552,8 +420,6 @@ async function lookupMcpServerStatus(
     readPreferencesFile(),
   ]);
   if (read.state === 'unusable') return null;
-  // A row the daemon leaves out of the index (for example, its definition
-  // file is gone) reads as not installed, as in the status list.
   const entry = read.index.servers.find(matches);
   if (!entry) return null;
   const server = await readServer(entry.id, signal);
@@ -565,14 +431,6 @@ async function lookupMcpServerStatus(
   );
 }
 
-/**
- * Resolve an MCP server a shared skill names in its instructions to local
- * state. A skill writes the server as it appears in tool names
- * (`mcp__Linear_App__...`), not as a curated catalog id, so this matches the
- * server's id, name, or catalog key ignoring case and separators. A heuristic
- * by design: the result only ever informs a readiness warning. Reads through
- * the daemon; a seam refusal throws (CAN-10589).
- */
 export async function getMcpServerStatusByName(
   name: string,
   options: McpServerStatusLookupOptions = {},
@@ -581,10 +439,6 @@ export async function getMcpServerStatusByName(
   return matches ? lookupMcpServerStatus(matches, options) : null;
 }
 
-/**
- * Resolve a package's portable curated catalog id to local MCP state. Reads
- * through the daemon; a seam refusal throws (CAN-10589).
- */
 export async function getMcpServerStatusByCatalogId(
   catalogId: string,
   options: McpServerStatusLookupOptions = {},
@@ -592,16 +446,11 @@ export async function getMcpServerStatusByCatalogId(
   return lookupMcpServerStatus(matchesCatalogId(catalogId), options);
 }
 
-/** The status lookups for one batch of requirements (CAN-10595). */
 export interface McpServerStatusLookups {
   byCatalogId(catalogId: string): Promise<McpServerStatusEntry | null>;
   byName(name: string): Promise<McpServerStatusEntry | null>;
 }
 
-/**
- * Lookups sharing one device index, read on first use, so a batch reads it
- * once and a refusal refuses the whole batch.
- */
 export function mcpServerStatusLookups(
   signal?: AbortSignal,
 ): McpServerStatusLookups {

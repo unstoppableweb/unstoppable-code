@@ -34,16 +34,8 @@ import { Bar, Collapse, type Act } from '../../../../../vendor/stageshow/kit';
 import { LabStage, LabWindow, NameWithin } from './componentsLabStage';
 import { pointAt, pointAway, press } from './componentsLabStageEvents';
 
-/*
- * Stageshow stages for the unified feedback, reference and layout pieces.
- * Same frame and rules as componentsLabStagesControls.tsx: the real shared
- * component inside a Canopy window, one story, played once.
- */
-
 const noop = (): void => undefined;
 const writeNothing = (): Promise<boolean> => Promise.resolve(true);
-
-// --- Reference chips: hover on the ones that open something ----------------
 
 type MentionScene = { idle: boolean };
 
@@ -104,8 +96,6 @@ export function ReferenceChipsStage(): JSX.Element {
   );
 }
 
-// --- Notice: arrives over the composer, its action under the hand ----------
-
 type NoticeScene = { open: boolean };
 
 async function noticeScript(a: Act<NoticeScene>): Promise<void> {
@@ -136,8 +126,6 @@ export function NoticeStage(): JSX.Element {
               <Bar w={240} h={7} tone={3} />
               <Bar w={180} h={7} tone={3} />
             </div>
-            {/* The kit's Collapse opens the room and brings the notice up out
-                of the composer whole, never sliced by the opening edge. */}
             <Collapse open={s.open} reveal="drop" from="below">
               <div>
                 <Notice
@@ -146,10 +134,6 @@ export function NoticeStage(): JSX.Element {
                   role="none"
                   title="Codex usage limit reached"
                   actions={
-                    // The phone design leaves the action to the wide one:
-                    // under 384px the notice wraps its actions onto their own
-                    // row, which the rehearsal gate reads as a spilled slot
-                    // (see REHEARSAL.md).
                     layout === 'wide' ? (
                       <NoticeButton
                         data-target="notice-switch"
@@ -175,8 +159,6 @@ export function NoticeStage(): JSX.Element {
     </LabStage>
   );
 }
-
-// --- Toasts: an outcome arrives in the corner, a second stacks on it ------
 
 interface StageToast extends ToastStackItem {
   readonly title: string;
@@ -265,8 +247,6 @@ export function ToastStage(): JSX.Element {
     </LabStage>
   );
 }
-
-// --- Failures: the panel failed, Try again brings the list -----------------
 
 type FailureScene = { retrying: boolean; loaded: boolean };
 
@@ -357,8 +337,6 @@ export function FailureStage(): JSX.Element {
   );
 }
 
-// --- Loading: the skeleton in the list's own geometry resolves row by row --
-
 const LOADING_ROWS = [
   'Fix flaky checkout test',
   'Sidebar collapse at 200%',
@@ -408,8 +386,6 @@ export function LoadingStage(): JSX.Element {
                   className="flex h-8 items-center gap-2 px-2"
                   data-on={s.loaded > index ? undefined : true}
                 >
-                  {/* Only the value pulses: the row's icon is chrome and
-                      stays put, so the list keeps its shape while loading. */}
                   <span className="flex fg-tertiary">
                     <ChatIcon />
                   </span>
@@ -432,8 +408,6 @@ export function LoadingStage(): JSX.Element {
     </LabStage>
   );
 }
-
-// --- Fact lists: the commit copies in place --------------------------------
 
 type FactsScene = { idle: boolean };
 
@@ -490,8 +464,6 @@ export function FactsStage(): JSX.Element {
   );
 }
 
-// --- Dialogs: a confirm before archiving -----------------------------------
-
 type DialogScene = { dialog: 'closed' | 'open' | 'closing'; archived: boolean };
 
 async function dialogScript(a: Act<DialogScene>): Promise<void> {
@@ -515,12 +487,6 @@ async function dialogScript(a: Act<DialogScene>): Promise<void> {
   await a.wait(2000);
 }
 
-/**
- * The layer a stage's dialog draws in: a transformed box over the whole
- * stage is the containing block for the dialog's fixed overlay, so the real
- * `DialogModal` opens inside the frame. It fades out before the dialog
- * unmounts, so closing never pops.
- */
 function DialogLayer({
   state,
 }: {
@@ -539,7 +505,6 @@ function DialogLayer({
           title="Archive chat?"
           onClose={noop}
           portalContainer={layer}
-          // A specimen drawn inline on the lab page, not a modal over it.
           trapFocus={false}
           closeOnEscape={false}
           footer={
@@ -618,8 +583,6 @@ export function DialogStage(): JSX.Element {
     </LabStage>
   );
 }
-
-// --- Tooltip and CopyButton ------------------------------------------------
 
 type TipScene = { idle: boolean };
 

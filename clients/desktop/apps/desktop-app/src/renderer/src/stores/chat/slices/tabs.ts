@@ -22,7 +22,9 @@ import {
   type ApprovalMode,
   type ApprovalRequestEvent,
   type ChatActiveSessions,
+  type ChatAdhocMigratedCopy,
   type ChatCommand,
+  type ChatCommandResult,
   type ChatModel,
   type ChatQueueUpdatedEvent,
   getExecutionHarnessForModel,
@@ -30,6 +32,7 @@ import {
   isPipelineEditorTurnTarget,
   isTerminalBackedInterfaceMode,
   resolveProviderModelConfig,
+  type RelayedActionReference,
   type WorktreeSelection,
 } from '@canopy/desktop-shared/types';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
@@ -47,7 +50,13 @@ import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { trackPairedRead } from '../paired-computer/account-generation';
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { isCloudTaskDeleted } from '../web-core/task-deletions';
-import { flushPendingChatDraftWrites } from '@/lib/chatDraftStorage';
+import { hasPrivateChatWork } from '../local-refusal';
+import {
+  flushPendingChatDraftWrites,
+  shownChatDraftValue,
+} from '@/lib/chatDraftStorage';
+import { moveCombinedChatDrafts } from '@/lib/combinedChatDrafts';
+import { removePromptStash } from '@/lib/promptStashStorage';
 import { isCoworkChatTarget } from '@/lib/cowork';
 import { useNavigationStore } from '../../navigationStore';
 import { useStartupResumeStore } from '../../startupResumeStore';
@@ -76,8 +85,10 @@ import {
   removeWorktreeRuntimeState,
   revisionedSetupPendingKeys,
   speculativeHydrationKeys,
+  emptyBadgeReads,
   scheduleIdleChatUnload,
   shouldKeepWorktreeChatHydrated,
+  waitForHydrationSetup,
   waitForWorktreeHydration,
   pendingEagerChatCreation,
 } from '../hydration';
@@ -99,8 +110,13 @@ import {
   applyResolvedApprovalModeForNewTab,
   approvalDefaultCacheKey,
   pendingProvisionalApprovalMode,
+  confirmFirstChatMode,
+  isNarrowerApprovalMode,
+  recordPendingFirstChatPick,
+  refreshCreationMode,
 } from '../approval-defaults';
 import {
+  beginFilePick,
   billingSeedFields,
   buildClosedTabsState,
   chatTabHasConversationContent,
@@ -114,6 +130,7 @@ import {
   getOnlyQueuedHookPlaceholderQueueId,
   isPristineChatTab,
   isTabAiCreditsRouted,
+  recordAcceptedFilePick,
   resolveTabProviderType,
   resetPersistentForModelChange,
   selectMessagesForForkOrBranch,
@@ -173,6 +190,7 @@ import {
 import {
   beginWorktreeEntry,
   cancelWorktreeEntry,
+  forgetClosedLayoutChoice,
   getWorktreeEntry,
   isCurrentWorktreeEntry,
   hasPendingAttentionLanding,
@@ -197,8 +215,18 @@ import {
   scheduleEmptyTabPluginSelectionSanitization,
   shouldRequestVisibleTabDiscovery,
 } from '../discovery';
-import { appendNewTab, applyFallbackWorktreeChatState } from '../tab-lifecycle';
 import {
+  appendNewTab,
+  applyFallbackWorktreeChatState,
+  closeOwedNewChat,
+  keepStarterWithText,
+  restoreUnsavedChats,
+} from '../tab-lifecycle';
+import { hasUnsavedChatCopy } from '@/lib/unsavedChats';
+import { newChatClosesSettled } from '../closing-new-chats';
+import { deferStarterChat } from '../starter-chat-holds';
+import {
+  inFlightTabCreation,
   pendingTabCreation,
   pendingTabCreationDetails,
   registerPendingTabCreation,
@@ -264,6 +292,7 @@ import {
 import { useFileListStore } from '../../fileListStore';
 import type { StateCreator } from 'zustand';
 import type {
+  ChatCommandDispatchOptions,
   BranchTabResult,
   ChatState,
   ChatTabDropTarget,
@@ -276,6 +305,7 @@ import {
   beginOptimisticTabClose,
   confirmOptimisticActiveTabSelection,
   confirmOptimisticTabClose,
+  isCanonicalActiveTab,
   isChatScopeCommandBlocked,
   isScopeRevisionedLive,
   revisionedChatStateSupported,
@@ -295,9 +325,11 @@ import {
   localChatBackend,
   type ChatBackendScope,
 } from '../backend';
+import { withCommandFailedNotice } from '../chat-state-notices';
 import { chatScopeKey } from '../revisioned-sync';
 import { activeChatSelection } from '../active-chat-selection';
 import {
+  chatCloseRecovery,
   CHAT_CLOSE_FAILED_TITLE,
   CHAT_FILE_TAB_FAILED_TITLE,
   CHAT_FORK_FAILED_TITLE,
@@ -306,8 +338,6 @@ import {
   CHAT_TAB_ORDER_FAILED_TITLE,
 } from '../revisioned-copy';
 
-// Tab-strip and sidebar changes report worktree-wide, so the failure shows in
-// the chat the user is looking at, not under a tab they haven't opened.
 const CLOSE_FAILURE_NOTICE = {
   title: CHAT_CLOSE_FAILED_TITLE,
   scope: 'worktree',
@@ -321,14 +351,11 @@ const TAB_ORDER_FAILURE_NOTICE = {
   scope: 'worktree',
 } as const;
 
-/**
- * A refused archive keeps its tab open, and the chat says it wasn't closed,
- * as a refused close command does, not only the console (CAN-6511).
- */
 function chatArchiveRefusedNotice(
   state: Pick<ChatState, 'chatStateNotices'>,
   projectId: string,
   worktreeId: string,
+  error: unknown,
 ): Pick<ChatState, 'chatStateNotices'> {
   return {
     chatStateNotices: {
@@ -336,18 +363,12 @@ function chatArchiveRefusedNotice(
       [chatScopeKey(projectId, worktreeId)]: {
         kind: 'command_failed',
         title: CHAT_CLOSE_FAILED_TITLE,
-        message: CHAT_STATE_COMMAND_FAILED_NOTICE,
+        message: chatCloseRecovery(error) ?? CHAT_STATE_COMMAND_FAILED_NOTICE,
       },
     },
   };
 }
 
-/**
- * Display-side enrichment after a revisioned canonical snapshot installed a
- * scope's projection: rebuild the activity sidebar model, rescan the active
- * tab for detected plans, and kick tab discovery. These derive transient
- * display data only — no persistence, no runtime inference.
- */
 async function runRevisionedPostHydration(
   get: () => ChatState,
   projectId: string,
@@ -357,11 +378,6 @@ async function runRevisionedPostHydration(
   let installed = get().worktreeChats[key];
   if (!installed) return;
 
-  // A canonical empty scope is valid persisted state, but it is not a usable
-  // composer target. Materialize the renderer's starter tab through the same
-  // revisioned command stream before any picker/send interaction can target
-  // it. Otherwise the locally-created fallback is rejected as `not_found` and
-  // the ensuing canonical refresh silently resets the user's first choice.
   if (
     installed.tabs.length === 0 ||
     installed.tabs.some((tab) => tab.pendingInitialCreation)
@@ -454,6 +470,14 @@ async function createPersistedReplacementTab(
   };
 }
 
+function unsentWork(state: ChatState, tab: ChatTab): string {
+  return JSON.stringify([
+    shownChatDraftValue(tab.id, state.tabDrafts[tab.id]),
+    tab.pendingAttachments?.map((file) => file.absolutePath) ?? [],
+    state.pendingEditorSelections[tab.id]?.map(({ id }) => id) ?? [],
+  ]);
+}
+
 function pinnedFirst(tabs: readonly ChatTab[]): ChatTab[] {
   return [
     ...tabs.filter((tab) => tab.pinned === true),
@@ -474,7 +498,6 @@ function workflowTabRestoredAfterClose(
   ) {
     return false;
   }
-  // A newer pending Close can hide the restored tab from the projection.
   const restoredRevision = workflowRestoreRevisionDuringClose(
     closeToken,
     tabId,
@@ -537,7 +560,6 @@ function orderAfterTabMove(
   dropTarget: ChatTabDropTarget | null,
 ): ChatTab[] | undefined {
   if (dropTarget?.tabId === fromTabId) return;
-  // Archive restore can append a pinned tab after unpinned tabs.
   const next = pinnedFirst(tabs);
   const fromIndex = next.findIndex((tab) => tab.id === fromTabId);
   if (fromIndex === -1) return;
@@ -552,7 +574,6 @@ function orderAfterTabMove(
     insertIndex = anchorIndex + (dropTarget.side === 'after' ? 1 : 0);
   }
 
-  // Clamp the insertion to the dragged tab's pinned or unpinned section.
   const pinnedCount = next.filter((tab) => tab.pinned === true).length;
   insertIndex = moved.pinned
     ? Math.min(insertIndex, pinnedCount)
@@ -597,11 +618,6 @@ async function dispatchWorkflowTabChange(
 
 const workflowTabReorders = new Map<string, Promise<boolean | void>>();
 
-/**
- * Remembers the last non-diff view mode of file tabs whose close succeeded.
- * Covers tabs that were initialized or restored without a toggle; `sequence`
- * is stamped when the close began so it never overwrites a newer choice.
- */
 function rememberClosedFileTabViewModes(
   projectId: string,
   worktreeId: string,
@@ -618,27 +634,159 @@ function rememberClosedFileTabViewModes(
   }
 }
 
-/**
- * Commits a new file tab that the caller has already made the optimistic
- * active tab under `activationToken`. Creation is a newer selection too, so
- * older activation commits still crossing from main (such as the click on the
- * tab whose embedded tree opened this file) must not pull focus away before
- * the creation commits. The selection is released if the creation does not
- * commit.
- */
+type SetChatState = Parameters<StateCreator<ChatState>>[0];
+
+function tabNow(
+  state: Pick<ChatState, 'worktreeChats'>,
+  key: string,
+  tabId: string,
+): ChatTab | undefined {
+  return state.worktreeChats[key]?.tabs.find(({ id }) => id === tabId);
+}
+
+function hasUnsavedTextOf(tabId: string, absolutePath: string): boolean {
+  if (!desktopFileSessionController.isDirty(tabId)) return false;
+  const relativePath =
+    desktopFileSessionController.getSession(tabId)?.request.relativePath;
+  return (
+    relativePath !== undefined &&
+    `/${absolutePath.replace(/\\/g, '/')}`.endsWith(
+      `/${relativePath.replace(/\\/g, '/')}`,
+    )
+  );
+}
+
+function undoFileTab(
+  set: SetChatState,
+  key: string,
+  tabId: string,
+  undo: (current: ChatTab) => ChatTab | null | 'accepted',
+  returnTo?: string,
+): void {
+  let removed = false;
+  set((state) => {
+    const currentWc = state.worktreeChats[key];
+    const current = tabNow(state, key, tabId);
+    if (!currentWc || !current) return state;
+    const result = undo(current);
+    let next: ChatTab | null;
+    if (result === 'accepted') {
+      next = { ...current };
+      delete next.pendingFilePick;
+    } else next = result;
+    if (next === current) return state;
+    removed = next === null;
+    const tabs = relabelFileTabs(
+      currentWc.tabs.flatMap((tab) => {
+        if (tab !== current) return [tab];
+        return next ? [next] : [];
+      }),
+    );
+    if (result === 'accepted') {
+      const published = tabs.find((tab) => tab.id === tabId);
+      if (published) recordAcceptedFilePick(current, published);
+    }
+    const activeTabId =
+      next || currentWc.activeTabId !== tabId
+        ? currentWc.activeTabId
+        : ((tabs.find(({ id }) => id === returnTo) ?? tabs[0])?.id ?? '');
+    return {
+      worktreeChats: {
+        ...state.worktreeChats,
+        [key]: { ...currentWc, tabs, activeTabId },
+      },
+    };
+  });
+  if (!removed) return;
+  desktopFileSessionController.releaseTab(tabId);
+  clearEditorScrollPosition(tabId);
+  clearFileViewerScrollPosition(tabId);
+}
+
+function keepFileTab(set: SetChatState, key: string, tabId: string): void {
+  set((state) => {
+    const currentWc = state.worktreeChats[key];
+    if (tabNow(state, key, tabId)?.unstoredFile === undefined || !currentWc)
+      return state;
+    const tabs = currentWc.tabs.map((tab) =>
+      tab.id === tabId ? { ...tab, unstoredFile: 'kept' as const } : tab,
+    );
+    return {
+      worktreeChats: { ...state.worktreeChats, [key]: { ...currentWc, tabs } },
+    };
+  });
+}
+
+function commitNewFileTab(
+  get: () => ChatState,
+  set: SetChatState,
+  scope: { projectId: string; worktreeId: string },
+  command: Extract<ChatCommand, { type: 'chat.create_file_tab' }>,
+  returnTo: string | undefined,
+  activationToken?: number,
+): Promise<ChatCommandDisposition> {
+  const key = worktreeKey(scope);
+  let sent = false;
+  let reason: string | undefined;
+  const answer = {
+    onSubmit: (): void => {
+      sent = true;
+    },
+    onResult: (result: ChatCommandResult): void => {
+      reason = result.outcome === 'rejected' ? result.reason : undefined;
+    },
+  };
+  const creation =
+    activationToken === undefined
+      ? get().dispatchChatCommand(scope, command, {
+          failureNotice: FILE_TAB_FAILURE_NOTICE,
+          ...answer,
+        })
+      : dispatchFileTabCreation(get, scope, command, activationToken, answer);
+  void creation.then((disposition) => {
+    if (disposition === 'accepted') return;
+    if (
+      desktopFileSessionController.isDirty(command.tabId) ||
+      (disposition === 'transport_failed' && !sent)
+    )
+      keepFileTab(set, key, command.tabId);
+    else
+      undoFileTab(
+        set,
+        key,
+        command.tabId,
+        (current) => (current.unstoredFile === undefined ? current : null),
+        returnTo,
+      );
+    if (disposition !== 'rejected' || reason === undefined) return;
+    const message = reason;
+    set((state) =>
+      withCommandFailedNotice(state.chatStateNotices, key, {
+        kind: 'command_failed',
+        title: FILE_TAB_FAILURE_NOTICE.title,
+        message,
+      }),
+    );
+  });
+  return creation;
+}
+
 function dispatchFileTabCreation(
   get: () => ChatState,
   scope: { projectId: string; worktreeId: string },
   command: Extract<ChatCommand, { type: 'chat.create_file_tab' }>,
   activationToken: number,
+  answer: Pick<ChatCommandDispatchOptions, 'onResult' | 'onSubmit'>,
 ): Promise<ChatCommandDisposition> {
   const { projectId, worktreeId } = scope;
-  const release = (): void =>
+  const release = (): void => {
+    if (desktopFileSessionController.isDirty(command.tabId)) return;
     rollbackOptimisticActiveTabSelection(
       projectId,
       worktreeId,
       activationToken,
     );
+  };
   const creation = get().dispatchChatCommand(
     { projectId, worktreeId },
     command,
@@ -652,6 +800,7 @@ function dispatchFileTabCreation(
         ),
       rollback: release,
       failureNotice: FILE_TAB_FAILURE_NOTICE,
+      ...answer,
     },
   );
   void creation.then((disposition) => {
@@ -686,13 +835,9 @@ function replacementTabCommand(
   };
 }
 
-/** One scope's live approval requests from the authority that owns it. */
 const loadActiveApprovalRequests = async (
   scope: ChatBackendScope,
 ): Promise<ApprovalRequestEvent[] | undefined> => {
-  // Paired-computer approvals reconcile atomically inside the paired backend's
-  // fenced snapshot sync (on connect, reconnect, and getState), so hydration
-  // must not replay an earlier pre-hydration snapshot over live cancellations.
   if (isPairedComputerId(scope.projectId)) return undefined;
   const lists = await Promise.all(
     [chatBackendFor(scope)].map(
@@ -721,18 +866,10 @@ function recoverRevisionedPendingApprovals(
     chatState,
   ).pendingApprovals;
   return {
-    // The approval event listener is installed by the app before hydration.
-    // Recover the main-owned snapshot so requests surviving a reload return,
-    // then retain any newer listener event received while it was in flight.
     pendingApprovals: { ...live, ...state.pendingApprovals },
   };
 }
 
-/**
- * The activation-only part of selecting a tab: the active id plus the
- * last-editable-chat and last-provider metadata. Read and attention state are
- * left alone, so an automatic landing never acknowledges anything itself.
- */
 function activateTabInChatState(
   wc: WorktreeChatState,
   tabId: string,
@@ -759,11 +896,6 @@ function activateTabInChatState(
   };
 }
 
-/**
- * Submits a tab activation to main for a revisioned scope, behind the
- * optimistic-selection token, so a late result or rollback never overwrites a
- * newer selection.
- */
 function dispatchRevisionedTabActivation(
   get: () => ChatState,
   sel: WorktreeSelection,
@@ -789,8 +921,6 @@ function dispatchRevisionedTabActivation(
             activationToken,
           ),
         onResult: (result): void => {
-          // A Restore snapshot can keep a newer selection after replacing
-          // the command tracker. Its activation reply still settles it.
           if (
             result.outcome !== 'applied' &&
             result.outcome !== 'already_applied'
@@ -816,7 +946,6 @@ function dispatchRevisionedTabActivation(
     });
 }
 
-/** Where an implicit entry should land in `wc`; see {@link AttentionLanding}. */
 function attentionLandingTarget(
   state: ChatState,
   projectId: string,
@@ -836,10 +965,6 @@ function attentionLandingTarget(
   });
 }
 
-/**
- * Whether the pending landing belongs to `key` and still applies: the user
- * is on that worktree and has not chosen a tab since entering it.
- */
 function takesPendingAttentionLanding(
   state: ChatState,
   key: string,
@@ -853,11 +978,6 @@ function takesPendingAttentionLanding(
   );
 }
 
-/**
- * Applies a pending landing once a loader has the scope's tabs and pending
- * attention: activation only, then the existing visible acknowledgement,
- * which now targets the landed tab.
- */
 function applyPendingAttentionLanding(
   get: () => ChatState,
   set: (update: (state: ChatState) => Partial<ChatState>) => void,
@@ -905,8 +1025,29 @@ function applyPendingAttentionLanding(
   get().acknowledgeSelectedWorktreeAttention();
 }
 
-/** A loader's one-time setup after a revisioned install: display enrichment,
- * then the main-owned approvals that survived a reload. */
+function needsWorktreeSetup(get: () => ChatState, key: string): boolean {
+  const chat = get().worktreeChats[key];
+  return (
+    revisionedSetupPendingKeys.has(key) &&
+    chat !== undefined &&
+    (speculativeHydrationKeys.has(key) || chat.tabs.length === 0)
+  );
+}
+
+function joinWorktreeLoad(
+  get: () => ChatState,
+  target: WorktreeSelection,
+  timeoutMs?: number,
+): Promise<void> {
+  const key = worktreeKey(target);
+  return waitForWorktreeHydration(key, timeoutMs, () => {
+    if (hydratedKeys.has(key) && needsWorktreeSetup(get, key)) {
+      return get().loadTabsForTarget(target.projectId, target.worktreeId);
+    }
+    return undefined;
+  });
+}
+
 async function finishRevisionedHydration(
   get: () => ChatState,
   set: (update: (state: ChatState) => Partial<ChatState>) => void,
@@ -919,8 +1060,8 @@ async function finishRevisionedHydration(
 ): Promise<void> {
   const key = worktreeKey({ projectId, worktreeId });
   revisionedSetupPendingKeys.delete(key);
-  // A real load: a prefetched scope gets its starter chat now.
   speculativeHydrationKeys.delete(key);
+  emptyBadgeReads.delete(key);
   await runRevisionedPostHydration(get, projectId, worktreeId);
   const activeApprovalRequests = await approvals;
   set((state) =>
@@ -943,31 +1084,6 @@ function resolveTabExecutionHarness(
   );
 }
 
-/**
- * Bound an await that runs while the continue confirm dialog is busy.
- *
- * `ConfirmDialog` disables Cancel, Escape and backdrop dismissal while busy, and
- * neither the summary helper nor the marketplace bridge exposes an abort signal,
- * so an unbounded await is a dialog the user cannot escape without killing the
- * window. A timeout converts that hang into an ordinary failure the dialog can
- * render, and the store creates no tab on failure so there is nothing to roll
- * back.
- *
- * The orphaned work is ABANDONED, not cancelled — an important distinction. Its
- * result is discarded, so it cannot corrupt state, and the plugin-index step
- * additionally retires its request so a retry is not handed the same dead
- * promise. But the summary helper keeps running: it holds no abort signal, so a
- * timeout followed by a retry can leave more than one model job in flight, each
- * still consuming resources and billable usage until it finishes on its own.
- * Cancelling for real needs an abort seam threaded through
- * `generateHandoffSummary` -> `runWithTransientAgentRetry` ->
- * `getClaudeWorkerSessionService().runWorker()` and the `claudeQuery` path,
- * none of which have one; that is a main-process change to a shared service and
- * is tracked separately. Do not describe this as harmless.
- *
- * EVERY await reachable while the dialog is uncancellable must go through this
- * — bounding only the slowest one still leaves the others able to hang.
- */
 async function withContinueStepTimeout<T>(
   promise: Promise<T>,
   timeoutMessage: string,
@@ -1060,8 +1176,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
   },
 
   selectWorktree: (projectId, worktreeId, options): void => {
-    // A paired computer's task (CAN-8042) is never the selection, whichever
-    // caller names it: it opens as the paired chat, or not at all.
     if (isPairedComputerId(projectId) || isPairedComputerId(worktreeId)) {
       get().openPairedChat(projectId, worktreeId);
       return;
@@ -1081,17 +1195,8 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const key = `${projectId}/${worktreeId}`;
     markWorktreeDiffStatsActivity(projectId, worktreeId);
 
-    // Navigating into any workspace/worktree/chat retires the startup Resume
-    // offer — every such navigation (sidebar clicks, cowork chat
-    // activation via switchChatProject, Home sends, notification deep links)
-    // funnels through this action. Other-page navigation (Settings,
-    // Pipelines, …) intentionally never clears it.
     useStartupResumeStore.getState().clearOffer();
 
-    // Request a scroll-into-view only when the selection actually changes,
-    // so re-selecting the current worktree (or chat-store internals re-
-    // calling this) doesn't disturb manual scroll position. The pending-
-    // scroll consumer uses `nearest`, so already-visible cards are no-ops.
     const previous = get().selectedWorktree;
     if (get().pairedChatSelection !== null) set({ pairedChatSelection: null });
     const isNewSelection =
@@ -1104,11 +1209,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         .requestScrollToWorktree(projectId, worktreeId);
     }
 
-    // Track the most recent non-cowork selection so StandaloneChatPage can
-    // restore it on unmount even when its mount-time capture happens after
-    // selectedWorktree has already been overwritten (e.g. the failed-pipeline
-    // Debug button creates a standalone chat — and thus calls selectWorktree
-    // with a cowork chat target — before navigating to the chat page).
     const nextBefore: WorktreeSelection | null = isCoworkChatTarget(projectId)
       ? previous && !isCoworkChatTarget(previous.projectId)
         ? previous
@@ -1165,10 +1265,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         useNavigationStore.getState().activePage === 'main' &&
         !isCoworkChatTarget(projectId);
 
-      // Clear unread and stamp attentionDismissedAt on the active tab when
-      // the chat page is visible — viewing the chat counts as acknowledging
-      // any overview unread signal (including lingering plan reviews and
-      // stale-session banners that survive across restarts via persistence).
       const activeTab = wc.tabs.find((t) => t.id === wc.activeTabId);
       const activeTabVisible =
         activeTab !== undefined && !state.hiddenChatTabIds.has(activeTab.id);
@@ -1194,10 +1290,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         : wc.tabs;
       const updated = needsTabClear ? { ...wc, tabs } : wc;
 
-      // Recompute worktree-level unread when selecting a visible worktree.
-      // The key may have been added by handlePlanExitRequest or
-      // loadAllWorktreeTabs (via pendingPlanExit) without any tab having
-      // unread === true, so the old early-return skipped this cleanup.
       const stillNeedsAttention = tabsStillNeedAttention(updated.tabs);
       const nextUnread =
         canMarkRead && !stillNeedsAttention && state.unreadWorktreeKeys.has(key)
@@ -1227,9 +1319,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       };
     });
 
-    // Landing only activates; it never dismisses attention. Read and
-    // attention patches for the landed tab come from the visible
-    // acknowledgement below, as for any restored tab.
     if (
       landedTabId !== null &&
       isScopeRevisionedLive(get(), projectId, worktreeId)
@@ -1265,24 +1354,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     recordWorktreeChatTouch(key);
     scheduleIdleChatUnload();
 
-    // Warm the resolved approval-mode default cache for this project so
-    // chats that predate this feature (whose tabs have no explicit
-    // `approvalMode`) don't show the unresolved fallback until the user happens
-    // to open a brand-new tab. Only fetch when nothing is cached yet, and
-    // never overwrite a previously resolved value with a failure.
     const approvalCacheKey = approvalDefaultCacheKey(projectId, worktreeId);
     if (!(approvalCacheKey in get().approvalDefaultsCache)) {
       void get().fetchApprovalDefault(projectId, worktreeId);
     }
 
-    // A reservation returned by creation is known new. Resolve the real defaults
-    // alongside hydration and expose its editable starter without waiting for
-    // the history snapshot. Existing worktrees never take this path.
-    // With model defaults loaded and an approval default cached, expose the
-    // starter at once with that cached mode, marked provisional (CAN-6957):
-    // `applyResolvedApprovalModeForNewTab` still runs the fresh lookup, and
-    // canonical creation and sends wait for it, so the cached value is
-    // display-only. A cold cache keeps the wait below.
     if (options?.newlyCreated) {
       const cachedApprovalMode = get().approvalDefaultsCache[approvalCacheKey];
       const starter =
@@ -1306,13 +1382,9 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
                 { eager: true, approvalMode },
               ),
             );
-      void starter.catch(() => {
-        // The normal hydration path owns recovery and its retry surface.
-      });
+      void starter.catch(() => {});
     }
 
-    // New-worktree Home sends hydrate with setup-aware options immediately
-    // after selection; avoid racing that targeted load with the generic one.
     if (options?.deferTabLoad !== true) {
       void get().loadTabs();
     }
@@ -1332,13 +1404,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         skipIfFresh: false,
       });
     }
-    // Persist last selected worktree so it can be restored on restart. Also
-    // write the unified lastActiveContext MRU used for startup routing.
-    // Bot selections are EXCLUDED: the Bot renderer selects them through
-    // this same path, and writing them into the main-window MRU would corrupt
-    // startup routing because there are no Bot sidebar workspaces. Web core
-    // selections are excluded too: startup restores before the cloud connects, and main
-    // never holds a web core id (CAN-6175 D1).
     if (
       !isBotProjectId(projectId) &&
       !isWebCoreScope(projectId) &&
@@ -1371,8 +1436,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     )
       return;
     flushPendingChatDraftWrites();
-    // Leaving the local task tells main no task of this computer is in
-    // front; nothing of the paired task reaches it.
     if (get().selectedWorktree !== null) get().deselectWorktree();
     const current = get().pairedChatSelection;
     if (current?.projectId !== projectId || current.worktreeId !== worktreeId) {
@@ -1380,10 +1443,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     }
     recordWorktreeChatTouch(`${projectId}/${worktreeId}`);
     scheduleIdleChatUnload();
-    // Reopened with its chats already loaded and on screen, the active chat
-    // is seen now; no page or panel change will acknowledge it.
-    // The whole load is tracked, so a read retried after an account notice
-    // waits for it to finish, then starts afresh.
     const key = `${projectId}/${worktreeId}`;
     const load = get().loadTabs();
     trackPairedRead(key, load);
@@ -1392,9 +1451,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       if (open?.projectId !== projectId || open.worktreeId !== worktreeId)
         return;
       get().acknowledgeSelectedWorktreeAttention();
-      // The load this open joined may have started before an account
-      // notice: its read then installs nothing and clears the scope's sync
-      // status. Read once more while the task is still open and may open.
       if (
         get().worktreeChats[key] === undefined &&
         get().chatStateSync[key] === undefined &&
@@ -1410,19 +1466,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
 
     const key = worktreeKey(sel);
     const entryIntent = getWorktreeEntry(key);
+    restoreUnsavedChats(sel);
 
-    // A background canonical hydration may have installed an intentionally
-    // empty scope before the user selected it. The normal hydrated-key fast
-    // path must still materialize a durable starter tab for that foreground
-    // composer; otherwise its first settings command targets only a local
-    // fallback and is rejected as `not_found`.
     if (loadingKeys.has(key)) {
-      // A caller awaiting this load may immediately create/send a chat. Join
-      // the complete load, including starter creation, even when a large
-      // migration takes longer than the best-effort background wait budget.
-      await waitForWorktreeHydration(key, Number.POSITIVE_INFINITY);
-      // A background load installed the scope, so an entry that arrived
-      // while it ran lands here.
+      await joinWorktreeLoad(get, sel, Number.POSITIVE_INFINITY);
       applyPendingAttentionLanding(
         get,
         set,
@@ -1455,10 +1502,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
               entryIntent,
             );
           } else {
-            // `ensureWorktreeHasChatTab` is idempotent for an already-canonical
-            // tab. Calling it also covers a local starter that another startup
-            // surface inserted after the empty snapshot landed; the setup above
-            // already ensures it.
             if (!isPairedComputerId(sel.projectId)) {
               await get().ensureWorktreeHasChatTab(sel, {
                 preserveActiveTab: true,
@@ -1475,9 +1518,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
 
     try {
       const activeApprovalRequestsPromise = loadActiveApprovalRequests(sel);
-      // Prefer the main-owned revisioned snapshot/delta stream. Only when the
-      // main process does not expose the revisioned chat service does the
-      // legacy load-merge-save hydration below run.
       if (revisionedChatStateSupported()) {
         const revisioned = await get().hydrateChatScopeRevisioned(
           sel.projectId,
@@ -1500,8 +1540,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
               entryIntent,
             );
           }
-          // 'failed' keeps the load-error treatment visible; never fall back
-          // to a blank starter chat for a scope main owns.
           return;
         }
       }
@@ -1550,12 +1588,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       const defaultProviderType = defaultModel
         ? (getProviderForModel(defaultModel) ?? configuredDefaultProviderType)
         : configuredDefaultProviderType;
-      // Sanitize default plugin selections with the cached support index only:
-      // hydration must never await the marketplace-backed index load, which
-      // goes through provider marketplaces and can stall for a long time when
-      // a provider backend (e.g. the Codex app-server) is unhealthy. A fresh
-      // default tab is re-sanitized below via
-      // scheduleEmptyTabPluginSelectionSanitization once the index loads.
       const defaultPluginSelections = sanitizePluginSelectionsWithCachedSupport(
         rawDefaultPluginSelections,
         defaultProviderType,
@@ -1578,11 +1610,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         newChatPluginDefaultsStamp(sel.projectId),
       );
 
-      // Restore streaming status for tabs with active main-process sessions.
-      // When the tab is not in `activeChatIds` but a matching session still
-      // shows recent nonterminal activity, preserve `streaming` for a short
-      // grace window so a just-crashed tab is not stamped Completed before
-      // the main-process session settles.
       const hydratedPendingQuestions = hydratePendingQuestionsFromFile(
         file,
         sel.projectId,
@@ -1658,8 +1685,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           ...state.pendingApprovals,
           ...hydratedPendingApprovals,
         };
-        // Land before the visible tab is derived, so the landed tab is the
-        // one treated as seen, never the stale persisted one.
         if (takesPendingAttentionLanding(state, key, entryIntent)) {
           settledEntry = true;
           const landing: AttentionLanding =
@@ -1711,8 +1736,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             ? new Set(Array.from(state.unreadWorktreeKeys).concat(key))
             : state.unreadWorktreeKeys;
 
-        // Hydrated live state supersedes any startup-seeded persisted badge
-        // summary for this worktree.
         let nextPersistedBadges = state.persistedWorktreeBadges;
         if (nextPersistedBadges[key] !== undefined) {
           nextPersistedBadges = { ...nextPersistedBadges };
@@ -1752,8 +1775,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           mergedChatState.chatState.tabs,
         );
 
-      // When no persisted tabs existed we just created a fresh default tab —
-      // trigger command discovery so slash-commands are available immediately.
       if (
         file.tabs.length === 0 &&
         mergedChatState.chatState.tabs.length === 1
@@ -1795,10 +1816,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         }
       }
 
-      // Re-verify after a delay to catch race conditions where a result event
-      // arrived before worktreeChats was populated, and to re-evaluate any
-      // tabs kept streaming by the post-crash grace window so they eventually
-      // settle if the session never becomes active again.
       if (
         preservedAnyOnRestore ||
         mergedChatState.chatState.tabs.some((t) => t.status === 'streaming')
@@ -1806,9 +1823,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         scheduleStreamingVerification();
       }
     } catch (error) {
-      // Never leave a selected worktree without a visible chat tab: fall back
-      // to an in-memory default tab and keep the key un-hydrated so the next
-      // selection retries against persistence.
       reportClientAppError(error, { source: 'chat_tabs.hydrate_selected' });
       await applyFallbackWorktreeChatState(sel.projectId, sel.worktreeId);
       // eslint-disable-next-line no-console
@@ -1825,12 +1839,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
   loadTabsForTarget: async (projectId, worktreeId, defaults): Promise<void> => {
     const sel = { projectId, worktreeId };
     const key = worktreeKey(sel);
+    restoreUnsavedChats(sel);
 
     if (loadingKeys.has(key)) {
-      // A caller awaiting this load may immediately create/send a chat. Join
-      // the complete load, including starter creation, even when a large
-      // migration takes longer than the best-effort background wait budget.
-      await waitForWorktreeHydration(key, Number.POSITIVE_INFINITY);
+      await joinWorktreeLoad(get, sel, Number.POSITIVE_INFINITY);
       return;
     }
     if (hydratedKeys.has(key)) {
@@ -1865,7 +1877,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       const activeApprovalRequestsPromise = loadActiveApprovalRequests({
         projectId,
       });
-      // Prefer the main-owned revisioned snapshot/delta stream (see loadTabs).
       if (revisionedChatStateSupported()) {
         const revisioned = await get().hydrateChatScopeRevisioned(
           projectId,
@@ -1902,10 +1913,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
                 projectId,
                 worktreeId,
               }),
-          // Race-free recovery of the host-owned message queue: fetch it as part
-          // of hydration (no extra round-trip latency) so queued rows are built
-          // into the hydrated tab atomically, rather than an async push/pull that
-          // races streaming restoration after a renderer reload.
           chatBackendFor({ projectId }).chat.getChatQueueSnapshot
             ? chatBackendFor({ projectId }).chat.getChatQueueSnapshot({
                 projectId,
@@ -1932,8 +1939,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             ? resolvedDefaults.providerType
             : undefined))
         : resolvedDefaults.providerType;
-      // Cached-support sanitize only — see loadTabs: hydration must not await
-      // the marketplace-backed support index.
       const defaultPluginSelections = sanitizePluginSelectionsWithCachedSupport(
         rawDefaultPluginSelections,
         defaultProviderType,
@@ -1957,12 +1962,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         true,
         newChatPluginDefaultsStamp(projectId),
       );
-      // The pipeline-editor assistant is canopy-only. Heal any persisted tab
-      // that still carries a terminal-backed interface mode for this in-memory
-      // view so it never launches a Claude Code terminal.
-      // The bundled pipeline-writing skill is also required for every
-      // pipeline-editor chat tab, including old persisted tabs and new tabs
-      // created from user-editable defaults.
       if (isPipelineEditorChatTarget(projectId, worktreeId)) {
         chatState.tabs = chatState.tabs.map((tab) => {
           const healed = {
@@ -2066,8 +2065,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             ? new Set(Array.from(state.unreadWorktreeKeys).concat(key))
             : state.unreadWorktreeKeys;
 
-        // Hydrated live state supersedes any startup-seeded persisted badge
-        // summary for this worktree.
         let nextPersistedBadges = state.persistedWorktreeBadges;
         if (nextPersistedBadges[key] !== undefined) {
           nextPersistedBadges = { ...nextPersistedBadges };
@@ -2106,9 +2103,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           mergedChatState.chatState.tabs,
         );
 
-      // Rescan the active tab's last turn on load so any plan-detection rules
-      // introduced after the turn completed are applied without re-sending.
-      // Dedup inside scanDetectedPlans makes this safe to call repeatedly.
       const loadedActiveTab = mergedChatState.chatState.tabs.find(
         (tab) => tab.id === mergedChatState.chatState.activeTabId,
       );
@@ -2180,56 +2174,52 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
 
     const key = worktreeKey(sel);
     const deadline = Date.now() + timeoutMs;
-
-    while (!hydratedKeys.has(key)) {
-      await get().loadTabs();
-      if (hydratedKeys.has(key)) {
-        return true;
-      }
-      if (!loadingKeys.has(key) || Date.now() >= deadline) {
-        return false;
-      }
-      await delay(50);
+    if (
+      hydratedKeys.has(key) &&
+      (loadingKeys.has(key) || needsWorktreeSetup(get, key))
+    ) {
+      await joinWorktreeLoad(get, sel, timeoutMs);
+      return (
+        Date.now() < deadline && hydratedKeys.has(key) && !loadingKeys.has(key)
+      );
     }
 
-    return true;
+    while (!hydratedKeys.has(key)) {
+      if (Date.now() >= deadline) return false;
+      await waitForHydrationSetup(get().loadTabs(), deadline);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      if (hydratedKeys.has(key)) break;
+      if (!loadingKeys.has(key)) return false;
+      await delay(Math.min(50, remaining));
+    }
+
+    return Date.now() < deadline && !loadingKeys.has(key);
   },
 
-  loadAllWorktreeTabs: async (worktrees): Promise<void> => {
-    const requestedKeys = worktrees.map(
-      (wt) => `${wt.projectId}/${wt.worktreeId}`,
-    );
+  loadAllWorktreeTabs: async (worktrees, options): Promise<void> => {
+    const forBadges = options?.forBadges === true;
+    const waitForRequested = async (): Promise<void> => {
+      await Promise.all(
+        worktrees.map((wt) =>
+          forBadges
+            ? waitForWorktreeHydration(worktreeKey(wt))
+            : joinWorktreeLoad(get, wt),
+        ),
+      );
+    };
     const toLoad = worktrees.filter((wt) => {
       const key = `${wt.projectId}/${wt.worktreeId}`;
       return !hydratedKeys.has(key) && !loadingKeys.has(key);
     });
     if (toLoad.length === 0) {
-      // Every requested worktree is already hydrated or being hydrated by a
-      // concurrent call (e.g. the WorktreeManager eager-hydration effect that
-      // fires the instant a freshly created worktree appears). Await any
-      // in-flight hydration on a best-effort basis so callers usually see
-      // populated worktree state after awaiting this. The wait can time out, but
-      // it still prevents the Create Task → Chat/Plan flow from immediately
-      // reading empty tab state when the eager effect won the race.
-      await Promise.all(
-        requestedKeys.map((key) => waitForWorktreeHydration(key)),
-      );
-      return;
+      return waitForRequested();
     }
 
-    // Track the keys this call actually marked as loading so we only clear
-    // those in the `finally` block. We intentionally do NOT pre-mark every
-    // queued worktree: with CHAT_HYDRATION_CONCURRENCY capping parallelism,
-    // pre-marking would cause the foreground `loadTabs()` (which short-circuits
-    // on `loadingKeys.has(key)`) to no-op for queued worktrees that haven't
-    // actually started hydrating yet, leaving the chat panel empty until the
-    // background queue reaches them.
-    const markedKeys: string[] = [];
+    const markedKeys = new Set<string>();
 
     try {
       const modelDefaults = await get().ensureModelDefaultsLoaded();
-      // Read approvals lazily per authority (and per paired device) so a slow
-      // or unresponsive peer never stalls hydration of unrelated worktrees.
       const approvalRequestsByAuthority = new Map<
         string,
         Promise<ApprovalRequestEvent[] | undefined>
@@ -2259,25 +2249,26 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           CHAT_HYDRATION_CONCURRENCY,
           async (wt) => {
             const key = `${wt.projectId}/${wt.worktreeId}`;
-            // Skip if another code path (foreground `loadTabs()`, a prior hydration
-            // pass, etc.) has already loaded or started loading this worktree.
             if (hydratedKeys.has(key) || loadingKeys.has(key)) {
               return null;
             }
             loadingKeys.add(key);
-            markedKeys.push(key);
-            // Prefer the main-owned revisioned snapshot/delta stream, exactly
-            // like the foreground `loadTabs()` path. Eager badge hydration
-            // must not strand a scope on the legacy projection — a scope
-            // hydrated here first would otherwise never join the canonical
-            // stream, so renderer commands for it would be silently skipped.
+            markedKeys.add(key);
             if (revisionedChatStateSupported()) {
               const revisioned = await get().hydrateChatScopeRevisioned(
                 wt.projectId,
                 wt.worktreeId,
+                { speculative: forBadges },
               );
               if (revisioned !== 'unavailable') {
-                if (revisioned === 'installed') {
+                if (
+                  forBadges &&
+                  revisioned === 'installed' &&
+                  speculativeHydrationKeys.has(key) &&
+                  get().worktreeChats[key]?.tabs.length === 0
+                ) {
+                  emptyBadgeReads.set(key, false);
+                } else if (revisioned === 'installed') {
                   await finishRevisionedHydration(
                     get,
                     set,
@@ -2286,6 +2277,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
                     getApprovalRequestsFor(wt),
                   );
                 }
+                markedKeys.delete(key);
                 loadingKeys.delete(key);
                 return null;
               }
@@ -2336,8 +2328,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
                 ? (getProviderForModel(wtDefaultModel) ??
                   wtConfiguredDefaultProviderType)
                 : wtConfiguredDefaultProviderType;
-              // Cached-support sanitize only — see loadTabs: hydration must
-              // not await the marketplace-backed support index.
               const wtDefaultPluginSelections =
                 sanitizePluginSelectionsWithCachedSupport(
                   wtRawDefaultPluginSelections,
@@ -2415,10 +2405,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
                 preservedAnyOnRestore: restored.preservedAnyOnRestore,
               };
             } catch (error) {
-              // Per-worktree resilience: one failing hydration must not abort
-              // the whole batch or strand this worktree's chat panel with no
-              // visible tab. Fall back to an in-memory default tab and keep
-              // the key un-hydrated so a later selection retries.
               reportClientAppError(error, {
                 source: 'chat_tabs.hydrate_batch',
               });
@@ -2496,11 +2482,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           nextChats[key] = chatStateWithQuestionAttention;
           Object.assign(nextPendingQuestions, pendingQuestions);
           Object.assign(nextPendingApprovals, pendingApprovals);
-          // Derive unread from persisted pendingPlanExit or any tab with unread.
-          // Skip the selected worktree — the user is already viewing it and can
-          // see the plan approval bar, so adding a badge is unnecessary.
-          // Use the effective state (which may have been kept from a concurrent
-          // selectWorktree/handleChatEvent) rather than stale persistence data.
           const effective = nextChats[key];
           const activeTab = effective.tabs.find(
             (t) => t.id === effective.activeTabId,
@@ -2521,8 +2502,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           }
         }
 
-        // Hydrated live state supersedes any startup-seeded persisted badge
-        // summary for these worktrees.
         let nextPersistedBadges = state.persistedWorktreeBadges;
         for (const { key } of mergedResults) {
           if (nextPersistedBadges[key] !== undefined) {
@@ -2550,15 +2529,8 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           .getState()
           .reconstructFromMessages(projectId, worktreeId, chatState.tabs);
 
-        // Eagerly load the worktree's archived-chats list so the archive icon
-        // renders on startup. Best-effort and non-blocking — `loadArchivedChats`
-        // swallows transport errors.
         void get().loadArchivedChats(projectId, worktreeId);
 
-        // Fresh default tab created for a worktree with no persisted tabs —
-        // trigger command discovery so slash-commands are available immediately.
-        // Only fire if this chatState was actually written to the store (the
-        // set() loop above skips worktrees that were already loaded).
         if (wasEmpty && chatState.tabs.length === 1) {
           const initialTab = chatState.tabs[0];
           const currentWc = get().worktreeChats[key];
@@ -2586,10 +2558,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         }
       }
 
-      // Re-verify after a delay to catch race conditions where a result event
-      // arrived before worktreeChats was populated, and to re-evaluate any
-      // tabs kept streaming by the post-crash grace window so they eventually
-      // settle if the session never becomes active again.
       const hasAnyStreaming = results.some(({ chatState }) =>
         chatState.tabs.some((t) => t.status === 'streaming'),
       );
@@ -2605,13 +2573,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       }
       scheduleIdleChatUnload();
     }
-    // Some requested worktrees may have been owned by a concurrent in-flight
-    // call rather than this one; give those hydrations a best-effort chance to
-    // finish before callers read their tabs. Keys this call just hydrated return
-    // from waitForWorktreeHydration immediately.
-    await Promise.all(
-      requestedKeys.map((key) => waitForWorktreeHydration(key)),
-    );
+    await waitForRequested();
   },
 
   unloadIdleWorktreeChats: async (now = Date.now()): Promise<void> => {
@@ -2650,6 +2612,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           continue;
         }
 
+        if (hasPrivateChatWork(candidate.projectId, candidate.worktreeId)) {
+          recordWorktreeChatTouch(candidate.key, now);
+          continue;
+        }
         delete nextChats[candidate.key];
         hydratedKeys.delete(candidate.key);
         hydrationLastTouchedAt.delete(candidate.key);
@@ -2660,8 +2626,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       return changed ? { worktreeChats: nextChats } : state;
     });
 
-    // Unloaded scopes stop tracking the revisioned canonical stream; a later
-    // selection re-hydrates them from a fresh snapshot.
     for (const candidate of unloadedCandidates) {
       get().releaseChatScopeRevisioned(
         candidate.projectId,
@@ -2675,8 +2639,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
   createTab: (target): void => {
     const sel = target ?? get().selectedWorktree;
     if (!sel) return;
-    // A paired task's chats are created on its computer, only from an
-    // explicit New chat (createChatFromPress, CAN-8567), never drafted here.
     if (isPairedComputerId(sel.projectId)) return;
     appendNewTab(sel, set, get);
   },
@@ -2684,22 +2646,14 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
   createTabWithId: (id: string): void => {
     const sel = get().selectedWorktree;
     if (!sel) return;
-    appendNewTab(sel, set, get, id);
+    appendNewTab({ ...sel, newChatPress: true }, set, get, id);
   },
 
   ensureWorktreeHasChatTab: async (target, options): Promise<void> => {
-    // A cloud task deleted on another device keeps the chat it had and is
-    // never given a starter, which the web core would refuse (CAN-6614).
     if (isCloudTaskDeleted(target)) return;
-    // Paired-computer scopes never materialize a local starter tab: tab
-    // creation is deferred to CAN-7907 and rejected by the paired backend.
     if (isPairedComputerId(target.projectId)) {
       return;
     }
-    // Branch-from registers its destination before the eager hydration effect
-    // can observe the new worktree. An empty canonical snapshot during that
-    // handoff is transitional: creating a starter here would briefly expose a
-    // second "New Chat" and then remove it when the fork commit arrives.
     if (isWorktreeTabForkPending(target.projectId, target.worktreeId)) {
       return;
     }
@@ -2708,12 +2662,20 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const needsStarterTab = !stateBeforeEnsure.worktreeChats[key]?.tabs.some(
       (tab) => tab.kind !== 'file',
     );
-    // A starter tab's model defaults are resolved before it is constructed.
-    // Resolve its approval default at the same boundary so the composer never
-    // renders a fallback mode and then changes underneath the user. The one
-    // exception is a supplied cached mode marked provisional: it is shown at
-    // once and confirmed by `applyResolvedApprovalModeForNewTab` before
-    // canonical creation, so it can change once if the cache was stale.
+    if (
+      needsStarterTab &&
+      options?.eager !== true &&
+      stateBeforeEnsure.worktreeChats[key] !== undefined &&
+      deferStarterChat(target)
+    )
+      return;
+    const closes = needsStarterTab ? newChatClosesSettled(key) : undefined;
+    if (closes) {
+      await closes;
+      await waitForChatScopeLive(target.projectId, target.worktreeId);
+      const tabs = get().worktreeChats[key]?.tabs;
+      if (!tabs || tabs.some((tab) => tab.kind !== 'file')) return;
+    }
     const starterApprovalModeProvisional =
       needsStarterTab &&
       options?.approvalMode !== undefined &&
@@ -2726,9 +2688,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           { forceFresh: true },
         )))
       : undefined;
-    // The user (or a concurrent ensure) may have created a chat while the
-    // default lookup was in flight. That newer action owns activation and
-    // canonical creation; do not expose or dispatch a second starter for it.
     if (
       needsStarterTab &&
       get().worktreeChats[key]?.tabs.some((tab) => tab.kind !== 'file')
@@ -2848,6 +2807,8 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     });
 
     const createdTab = createdTabRef.current;
+    if (createdTab?.pendingInitialCreation)
+      keepStarterWithText(target, createdTab.id);
     if (createdTab) {
       scheduleEmptyTabPluginSelectionSanitization({
         projectId: target.projectId,
@@ -2880,15 +2841,18 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         await pendingCreation;
         return;
       }
+      if (
+        options?.preserveActiveTab &&
+        !ensuredTab.pendingInitialCreation &&
+        get().chatStateSync[key]?.phase === 'live' &&
+        isCanonicalActiveTab(key, ensuredTab.id)
+      ) {
+        return;
+      }
     }
 
     let creationRevision: number | undefined;
     let existingChatId: string | undefined;
-    // The starter exists only because this renderer saw the scope without a
-    // chat. Another writer (an automation, a Portal send, or another window)
-    // may commit a chat first, so main creates the starter only while the
-    // scope still has none and otherwise reports the chat that won. Drop the
-    // local starter then and select that chat instead of an empty "New Chat".
     const isStarter = (tab: ChatTab): boolean =>
       tab.kind !== 'file' &&
       tab.messages.length === 0 &&
@@ -2920,10 +2884,14 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     };
     const creation = (async (): Promise<ChatCommandDisposition> => {
       const createdTabApprovalMode = await createdTabApprovalModePromise;
-      // A creation re-driven for a starter this call did not create may find
-      // its provisional mode's lookup still running (CAN-6957). Commit only
-      // the fresh mode or the user's pick, never the cached display value.
       await pendingProvisionalApprovalMode(target, ensuredTab.id);
+      const earlierCloses = newChatClosesSettled(key);
+      await earlierCloses;
+      const provisional =
+        !isWebCoreScope(target.projectId) &&
+        (createdTab !== null || ensuredTab.pendingInitialCreation === true);
+      if (provisional && (!createdTab || earlierCloses))
+        await refreshCreationMode(target, ensuredTab.id, set, get);
       const latestTab = get().worktreeChats[key]?.tabs.find(
         (tab) => tab.id === ensuredTab.id,
       );
@@ -2935,10 +2903,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         type: 'chat.create_tab',
         tabId: latestTab.id,
         title: latestTab.title,
-        ...(isStarter(latestTab) ? { starter: true } : {}),
+        ...(isStarter(latestTab) && !hasUnsavedChatCopy(latestTab.id)
+          ? { starter: true }
+          : {}),
         ...(providerType ? { providerType } : {}),
         ...(latestTab.model ? { model: latestTab.model } : {}),
-        // Keep the renderer's untouched-default marker across canonical creation.
         ...(latestTab.defaultStampModel &&
         (isBotProjectId(target.projectId) ||
           (usesStampedChatDefault(latestTab) &&
@@ -2964,11 +2933,9 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         ...(latestTab.selectedRepoId
           ? { selectedRepoId: latestTab.selectedRepoId }
           : {}),
-        ...(createdTab?.id === latestTab.id && createdTabApprovalMode
-          ? { approvalMode: createdTabApprovalMode }
-          : latestTab.approvalMode
-            ? { approvalMode: latestTab.approvalMode }
-            : {}),
+        ...((latestTab.approvalMode ?? createdTabApprovalMode)
+          ? { approvalMode: latestTab.approvalMode ?? createdTabApprovalMode }
+          : {}),
         ...(latestTab.aiCreditsRouting
           ? { aiCreditsRouting: latestTab.aiCreditsRouting }
           : {}),
@@ -2980,57 +2947,111 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           : {}),
       } as const;
       let notFound = false;
-      const dispatchCreation = (): Promise<ChatCommandDisposition> =>
-        get().dispatchChatCommand(target, command, {
-          onResult: (result): void => {
-            notFound = result.outcome === 'not_found';
-            creationRevision = result.revision;
-            existingChatId =
-              result.entityId !== undefined && result.entityId !== latestTab.id
-                ? result.entityId
-                : undefined;
+      let alreadySaved = false;
+      const dispatchCreation = (
+        mode?: ApprovalMode,
+      ): Promise<ChatCommandDisposition> =>
+        get().dispatchChatCommand(
+          target,
+          mode ? { ...command, approvalMode: mode } : command,
+          {
+            onResult: (result): void => {
+              notFound = result.outcome === 'not_found';
+              alreadySaved =
+                result.outcome === 'already_applied' &&
+                result.entityId === latestTab.id;
+              creationRevision = result.revision;
+              existingChatId =
+                result.entityId !== undefined &&
+                result.entityId !== latestTab.id
+                  ? result.entityId
+                  : undefined;
+            },
           },
-        });
+        );
       let disposition = await dispatchCreation();
-      // What the web core no longer holds is never asked for again.
       if (
         (disposition === 'transport_failed' ||
           (disposition === 'conflict' && !notFound)) &&
         (await waitForChatScopeLive(target.projectId, target.worktreeId))
       ) {
-        disposition = await dispatchCreation();
+        await newChatClosesSettled(key);
+        if (provisional)
+          await refreshCreationMode(target, ensuredTab.id, set, get);
+        const retryTab = get().worktreeChats[key]?.tabs.find(
+          (tab) => tab.id === ensuredTab.id,
+        );
+        if (!retryTab || retryTab.kind === 'file')
+          return 'transport_failed' as const;
+        disposition = await dispatchCreation(
+          provisional ? retryTab.approvalMode : undefined,
+        );
       }
       if (disposition === 'accepted' && existingChatId !== undefined) {
+        const listed = get().worktreeChats[key]?.tabs.some(
+          (tab) => tab.id === existingChatId,
+        );
         discardStarter(existingChatId);
+        if (!listed)
+          refreshChatScopeRevisioned(target.projectId, target.worktreeId);
         return 'rejected' as const;
       }
-      if (disposition === 'accepted') {
+      const patchStarter = (fields: Partial<ChatTab>): void =>
         set((state) => {
           const scope = state.worktreeChats[key];
-          if (
-            !scope?.tabs.some(
-              (tab) => tab.id === ensuredTab.id && tab.pendingInitialCreation,
-            )
-          )
-            return state;
+          if (!scope) return state;
+          const tabs = scope.tabs.map((tab): ChatTab =>
+            tab.id === ensuredTab.id ? { ...tab, ...fields } : tab,
+          );
           return {
             worktreeChats: {
               ...state.worktreeChats,
-              [key]: {
-                ...scope,
-                tabs: scope.tabs.map((tab) =>
-                  tab.id === ensuredTab.id
-                    ? { ...tab, pendingInitialCreation: undefined }
-                    : tab,
-                ),
-              },
+              [key]: { ...scope, tabs },
             },
           };
         });
+      const shown = get().worktreeChats[key]?.tabs.find(
+        (tab) => tab.id === ensuredTab.id,
+      )?.approvalMode;
+      if (
+        disposition === 'transport_failed' &&
+        provisional &&
+        shown &&
+        command.approvalMode &&
+        isNarrowerApprovalMode(shown, command.approvalMode)
+      )
+        patchStarter({ pendingInitialCreation: true });
+      if (
+        disposition === 'accepted' &&
+        alreadySaved &&
+        provisional &&
+        shown &&
+        shown !== 'full-access'
+      ) {
+        recordPendingFirstChatPick(target, ensuredTab.id, 'ask', get());
+        patchStarter({ approvalMode: 'ask' });
+        try {
+          await chatBackendFor(target).approvals.setMode({
+            ...target,
+            chatId: ensuredTab.id,
+            mode: 'ask',
+          });
+        } catch (error: unknown) {
+          reportClientAppError(error, {
+            source: 'chat_tabs.restrict_saved_starter',
+          });
+          patchStarter({ pendingInitialCreation: true });
+          return 'transport_failed' as const;
+        }
+        confirmFirstChatMode(key, ensuredTab.id, 'ask');
+      }
+      if (disposition === 'accepted') {
+        patchStarter({ pendingInitialCreation: undefined });
         get().dismissChatStateNotice(
           target.projectId,
           target.worktreeId,
           ensuredTab.id,
+          'command_succeeded',
         );
         const preservedActiveTabId = preservedActiveTabIdRef.current;
         if (preservedActiveTabId) {
@@ -3084,12 +3105,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const sourceProviderType = resolveTabProviderType(source);
     const sourceExecutionHarness = resolveTabExecutionHarness(source);
 
-    // Truncate to the requested fork point so a click on the previous turn's
-    // button while the next turn is mid-stream or was cancelled discards the
-    // in-progress / cancelled tail. The fork point is identified by the
-    // turn's user message id; turn timers are inserted before assistant
-    // content in raw `source.messages`, so slicing on the timer id would drop
-    // the assistant output for that turn.
     const selection = selectMessagesForForkOrBranch(source, options);
     if (!selection) return;
     const { messagesToClone, truncated, activeSnapshot } = selection;
@@ -3130,18 +3145,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
 
     const forkedTitle = createForkTabTitle(source);
 
-    // Context preservation: only safe for Claude. Active terminal forks carry
-    // the source SDK session id just long enough for Claude Code resume to load
-    // the full provider context; the next init event backfills the forked tab
-    // with a fresh on-disk session id, so both tabs diverge after that first
-    // resumed turn. Codex threads append in-place on resume, so sharing a
-    // thread id across tabs would collide.
-    //
-    // Every ordinary Claude fork is a snapshot. Even when the whole visible
-    // history is copied, the source can advance before the fork's first send,
-    // so carry its session only with the last kept chain entry as an anchor.
-    // Legacy transcripts without one start fresh, and fresh provenance
-    // propagates through later forks.
     const sourceSdkSessionId =
       options?.sourceSdkSessionId ?? source.sdkSessionId;
     const forkRequiresResumePoint =
@@ -3167,6 +3170,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       status: 'idle',
       error: null,
       createdAt: new Date().toISOString(),
+      datedHere: true,
       newChatStartedWatcherPending: true,
       queuedMessages: [],
       forkedFrom: {
@@ -3206,24 +3210,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         ? { pluginSelections: clonedPluginSelections }
         : {}),
       ...inheritedPluginDefaultsCarry(source),
-      // Undelivered one-shot context carries on a FULL-history fork, as it
-      // already does in `branchTab`. These instructions are pending precisely
-      // because no turn has consumed them, so such a fork inherits the same
-      // obligation the source still has.
-      //
-      // Load-bearing for a continued chat forked before its first turn: the
-      // handoff summary lives ONLY here until that turn sends, and the tab
-      // deliberately carries no target-provider `sdkSessionId`. Dropping it
-      // would leave the fork showing a full transcript to a model that received
-      // neither the summary nor any session history — worse than the disclosure
-      // gap, because the context itself is gone rather than just its label.
-      //
-      // NOT on a truncated (historical) fork, matching `branchTab`'s
-      // `truncated ? undefined : ...` and the sibling `pendingPlanExit` rule.
-      // These instructions describe the transcript as it stood at the SOURCE's
-      // tip: a continued chat's handoff summarizes the whole conversation, so
-      // carrying it into a fork taken at an earlier turn would feed the new
-      // agent a summary of the very turns the fork exists to discard.
       ...(sourceExecutionHarness !== 'opencode' &&
       !truncated &&
       source.pendingSystemInstructions?.length
@@ -3244,9 +3230,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         ? { selectedRepoId: source.selectedRepoId }
         : {}),
       ...(source.pinned === true ? { pinned: true } : {}),
-      // Carry the tool-approval mode and any chat-lifetime ("session" scope)
-      // approval rules onto the forked tab as an independent seed — cloned so
-      // later mutations on either tab's rule list don't share references.
       ...(source.approvalMode ? { approvalMode: source.approvalMode } : {}),
       ...(source.sessionApprovalRules?.length
         ? { sessionApprovalRules: structuredClone(source.sessionApprovalRules) }
@@ -3265,7 +3248,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       const updated: WorktreeChatState = {
         ...currentWc,
         tabs: nextTabs,
-        // CAN-10546: a background fork leaves what the person had active.
         ...(options?.activate === false
           ? {}
           : {
@@ -3281,9 +3263,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       };
     });
 
-    // Durable fork identity is main-owned: commit the fork through the
-    // canonical command port (main clones its canonical source at the same
-    // anchor), so the forked transcript survives reload and restart.
     const canonicalForkPromise = isScopeRevisionedLive(
       get(),
       sel.projectId,
@@ -3304,7 +3283,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             ...(options?.syncWarning
               ? { syncWarning: options.syncWarning }
               : {}),
-            // CAN-10546: main's commit activates the fork unless told not to.
             ...(options?.activate === false ? { activate: false } : {}),
           },
           {
@@ -3323,14 +3301,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       });
     }
 
-    // Codex context preservation: thread/fork the source thread on the
-    // app-server so the model resumes a brand-new thread that already
-    // contains the prior conversation. Runs in the background; on success
-    // the forked tab's sdkSessionId is patched with the new thread id. On
-    // failure, the host restores the copied history before the next send.
-    // Skip when we truncated the tail — thread/fork would clone the
-    // source's current (post-fork-point) state, not the truncated state
-    // we just persisted on the forked tab.
     const sourceThreadId = options?.sourceSdkSessionId ?? source.sdkSessionId;
     if (sourceExecutionHarness === 'codex' && sourceThreadId && !truncated) {
       const forkedTabId = forked.id;
@@ -3357,8 +3327,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             ...(clonedPluginSelections
               ? { pluginSelections: clonedPluginSelections }
               : {}),
-            // The exact speed wins over the legacy boolean alias in main, so
-            // an Ultra fast (or Ultra fast default) source forks at Ultra fast.
             modelConfig: codexSpeedFields(tabRequestedCodexSpeed(source)),
             codexFastModeEnabled: source.codexFastModeEnabled,
           });
@@ -3428,6 +3396,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
                 target.projectId,
                 target.worktreeId,
                 forkedTabId,
+                'command_succeeded',
               );
             }
             if (disposition !== 'accepted') {
@@ -3468,33 +3437,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
 
     const key = worktreeKey(sel);
 
-    // Load the plugin-provider-support index BEFORE any state is snapshotted.
-    // The cached-index sanitizer is a documented no-op while the index is null,
-    // and the only other loader is the empty-tab path, which cannot run for a
-    // continued tab (it early-returns on a non-empty transcript). A session that
-    // restored existing chats and never opened an empty tab would otherwise
-    // carry a source-only plugin straight onto the target harness. Awaiting
-    // here rather than after the snapshot keeps every read below on one
-    // consistent post-await view of the store.
-    //
-    // Bounded like the summary call: the dialog is already uncancellable by the
-    // time this runs, so a hung marketplace bridge would trap the user here —
-    // before summary generation even begins.
-    //
-    // Only pay for this when the source actually carries plugin refs. There is
-    // nothing to sanitize otherwise, and making a plugin-free chat wait on (or
-    // fail from) the marketplace bridge would be a dependency it does not have.
-    // This pre-read only decides WHETHER to load; every read the result depends
-    // on is taken fresh after the await, and a chat that gains plugin refs
-    // during the load still lands on the fail-closed guard below.
-    //
-    // `pluginRefs` and not the other selection kinds, deliberately:
-    // `sanitizePluginSelectionsForProvider` only ever filters `pluginRefs`, so
-    // `collectionIds`, `skillRefs` and `mcpServerRefs` would gain nothing from
-    // the index. Collection-borne plugins are unsanitized on EVERY path in the
-    // app (the empty-tab path calls the same helper), so this is not a
-    // continue-specific hole; widening the gate here would buy a slower, more
-    // failure-prone continue and no extra safety.
     const preSource = get().worktreeChats[key]?.tabs.find(
       (t) => t.id === sourceTabId,
     );
@@ -3505,10 +3447,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
 
     let pluginSupportIndex: PluginProviderSupportIndex | null = null;
     if (needsPluginSupport) {
-      // Captured BEFORE the await so the timeout below retires the load this
-      // call is actually waiting on. Invalidating unconditionally would let a
-      // staggered concurrent continue retire a newer retry that was already
-      // succeeding.
       const loadGeneration = getPluginProviderSupportLoadGeneration();
       try {
         pluginSupportIndex = await withContinueStepTimeout(
@@ -3517,10 +3455,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           PLUGIN_SUPPORT_INDEX_TIMEOUT_MS,
         );
       } catch (error: unknown) {
-        // The loader memoizes its in-flight promise and clears it only when
-        // that promise settles. Giving up on our own timeout without evicting
-        // it would hand every later attempt the SAME hung promise, making the
-        // "try again" this message promises impossible until a renderer reload.
         invalidatePluginProviderSupportIndexLoad(loadGeneration);
         return {
           status: 'failed',
@@ -3529,18 +3463,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             toAppError(resolveClientAppError(error))?.recordedBy !== undefined,
         };
       }
-      // A refresh failure resolves to null even when a slightly-stale index is
-      // still in memory (the TTL is seconds). Prefer that over refusing: it is
-      // real compatibility data, and the alternative is blocking the user on a
-      // transient hiccup.
-      //
-      // BOUNDED, though. "Slightly stale" is the whole justification, and the
-      // cache has no expiry of its own — it holds whatever the last successful
-      // load produced, which on a long-lived window can be hours old and
-      // describe plugins that have since been uninstalled or renamed. Past
-      // this bound the honest answer is that compatibility is unknown, so fall
-      // through to the refusal rather than deciding from a snapshot nobody
-      // would defend.
       pluginSupportIndex =
         pluginSupportIndex ?? getFreshEnoughPluginProviderSupportIndex();
     }
@@ -3570,15 +3492,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       };
     }
 
-    // Unanswered ask-user cards live outside the tab (the tab reads `'idle'`
-    // while the provider waits on the user), so the predicate cannot see them
-    // without being told. Recomputed after the await too, since a question can
-    // arrive while the summary generates.
-    //
-    // Uses the shared `hasPendingQuestionForChat` rather than an inline scan:
-    // its correctness rests on the documented invariant that answered records
-    // are RETAINED with `answeredAt` rather than deleted, so a hand-rolled copy
-    // would silently drift the day that changes.
     const sourceHasUnansweredQuestion = (): boolean =>
       hasPendingQuestionForChat(
         get().pendingQuestions,
@@ -3587,8 +3500,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         sourceTabId,
       );
 
-    // A custom Bot's Primary continues as its handoff while Bots is on; main
-    // makes the new chat the Primary. Read fresh at each check.
     const botPrimaryScope = (): BotPrimaryHandoffScope => ({
       worktreeId: sel.worktreeId,
       botsEnabled: isLabsExperimentEnabled(
@@ -3597,8 +3508,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       ),
     });
 
-    // One predicate gates the row-enable decision, the confirm dialog and this
-    // action, so they can never disagree.
     const eligibility = canContinueOnOtherHarness(
       {
         ...source,
@@ -3611,10 +3520,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     if (!eligibility.ok) {
       return { status: 'refused', message: eligibility.reason };
     }
-    // `canContinueOnOtherHarness` only passes once the source resolves to a
-    // locked provider, which is the same derivation as `resolveTabProviderType`.
-    // Narrow it here so the handoff prompt below cannot fall back to a default
-    // that would mislabel a Codex source as Claude.
     if (!sourceProviderType) {
       return { status: 'refused', message: 'The source chat has no provider.' };
     }
@@ -3625,11 +3530,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     }
     const { messagesToClone } = selection;
 
-    // Generate the handoff summary BEFORE creating anything. Claude
-    // `thinking.signature` and Codex `reasoning.encrypted_content` are
-    // provider-bound and can never cross, so the summary is the entire context
-    // transfer: if it fails we must create no tab at all, rather than render a
-    // full transcript above a model that has never seen any of it.
     const conversationText = buildHandoffSummaryInput(messagesToClone);
     if (!conversationText.trim()) {
       return {
@@ -3638,10 +3538,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       };
     }
 
-    // Fingerprint the transcript BEFORE the await. Eligibility alone cannot see
-    // a turn that starts and finishes inside the await window, because that
-    // leaves the tab idle again and the recheck below passes — we would then
-    // clone this stale snapshot and silently drop the completed turn.
     const sourceMessageCount = source.messages.length;
     const sourceLastMessageId =
       source.messages.length > 0
@@ -3672,9 +3568,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       }
       summary = response.summary.trim();
     } catch (error: unknown) {
-      // Strip the `Error invoking remote method '<channel>':` wrapper Electron
-      // adds, so a policy refusal reads as itself in the confirm dialog. The
-      // local timeout Error above passes through unchanged.
       return {
         status: 'failed',
         message: extractIpcErrorMessage(error),
@@ -3690,8 +3583,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       };
     }
 
-    // Re-read after the await: the source may have advanced or closed while the
-    // summary generated, which would make the summary a lie.
     const currentWc = get().worktreeChats[key];
     const currentSource = currentWc?.tabs.find((t) => t.id === sourceTabId);
     if (!currentSource || currentSource.kind === 'file') {
@@ -3716,16 +3607,9 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       currentSource.messages.length > 0
         ? currentSource.messages[currentSource.messages.length - 1].id
         : undefined;
-    // Structural check: catches appended/removed turns, including ones the text
-    // projection below ignores (tool-only messages carry no handoff text).
     const structureChanged =
       currentSource.messages.length !== sourceMessageCount ||
       currentLastMessageId !== sourceLastMessageId;
-    // Content check: message content can be REPLACED in place under the same id
-    // (`mergePersistedPromptMessages`), which leaves count and last id
-    // untouched. Rebuilding the summary input is the invariant that actually
-    // matters — if it no longer matches what was summarized, the summary is a
-    // lie regardless of how the transcript got there.
     const currentSelection = selectMessagesForForkOrBranch(currentSource);
     const contentChanged =
       currentSelection === null ||
@@ -3739,22 +3623,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       };
     }
 
-    // Clone from `currentSource` / `currentSelection`, not the pre-await
-    // snapshot: the guards above proved the transcripts are equivalent, so this
-    // changes no messages, but it keeps the non-message carries
-    // (pluginSelections / agentUsage / turnDiffs) on the same post-await view
-    // that was actually validated.
     const clonedTranscript = cloneChatTabTranscript(
       currentSource,
       currentSelection.messagesToClone,
     );
-    // Settle any still-open turn timer, INCLUDING a paused one. `cloneChatTabTranscript`
-    // leaves paused timers alone (only the fork path passes `closePaused`), which is
-    // right for a fork because the forked chat can resume the session that paused it.
-    // A continued chat never can: it runs on the other harness with a new session, so
-    // a carried paused timer would tick as unfinished forever. Not
-    // `settleForkSnapshotMessages` — that also stamps open tool blocks with
-    // "Interrupted by fork", and nothing here was interrupted by a fork.
     const clonedMessages = closeOpenTurnTimers(clonedTranscript.messages, {
       closePaused: true,
     });
@@ -3769,30 +3641,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       turnDiffs: clonedTurnDiffs,
     } = clonedTranscript;
 
-    // Plugin selections are provider-scoped, and unlike every other new-tab path
-    // this one crosses a provider boundary. `scheduleEmptyTabPluginSelectionSanitization`
-    // cannot cover it — it early-returns on a non-empty transcript, and the
-    // continued tab always has one — so sanitize eagerly here. Without this a
-    // Claude-only plugin survives onto a Codex tab and is then handed to
-    // discovery under `providerType: 'codex'`.
-    //
-    // FAIL CLOSED when the index is unavailable. The loader collapses a bridge
-    // error, an unsuccessful result and a missing bridge all into `null`, and
-    // the sanitizer treats `null` as "keep everything" — which would carry a
-    // source-only plugin across the boundary exactly as before, just triggered
-    // by a transient failure instead of a cold cache. Refusing with a retryable
-    // message is honest; silently dropping the user's plugins is not, and
-    // silently keeping incompatible ones is the bug this guards.
-    //
-    // "Unavailable" here means more than a null index. `sanitizePluginSelectionsForProvider`
-    // keeps a ref whose key is absent from the index (`!support` returns true),
-    // which is the right default for the in-place paths — an unknown plugin is
-    // usually one the catalog has not finished describing — but it is the wrong
-    // one for a boundary crossing, where "not described" and "described as
-    // incompatible" are indistinguishable and only one of them is safe. A
-    // plugin that was uninstalled or renamed since the cached snapshot is
-    // exactly the ref that goes missing, so accepting the miss would let it
-    // cross unchecked. Refuse instead, on the same retryable message.
     const carriedPluginRefs = clonedPluginSelections?.pluginRefs ?? [];
     const pluginSupportUnverified =
       pluginSupportIndex === null ||
@@ -3816,12 +3664,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       pluginSupportIndex,
     );
 
-    // Ordinary effort carries over. A model-specific Persistent choice stays
-    // on the source and the continuation takes the destination's default.
     const state = get();
-    // Codex speed follows the target provider's default record, read
-    // speed-first (an Ultra fast default projects `fastMode: false`), never
-    // the source's speed: the continued chat is a new chat on that harness.
     const targetDefaultSpeed =
       readCodexSpeedRecord(
         state.modelDefaults?.modelConfigDefaultsByProvider?.[
@@ -3850,30 +3693,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         state.modelDefaults?.modelConfigDefaultsByProvider,
       );
 
-    // Billing framework is SEEDED like any other fresh chat, not carried from
-    // the source. Without either bit the tab falls through to the global
-    // `aiCreditsRoutingMode` safety net instead of the choice the user
-    // actually made, so a deliberate "use my subscription" pick could quietly
-    // become AI Credits spend on the other harness.
-    //
-    // Seeded rather than copied because `aiCreditsRouting` is scoped to the
-    // model that was routed: cloning the source chat's routing state onto a
-    // different provider's model would assert a routing decision that was
-    // never made for it. `resolveBillingSeed` is the user's last explicit
-    // toggle, which is exactly what a new chat on the target harness would
-    // start from.
     const seededBilling = billingSeedFields(
       billingFramework ??
         resolveBillingSeed(state.modelDefaults, sel.projectId),
     );
-    // Tab-level `usage` is a running total for the chat's own session, and the
-    // continued chat starts a new one on a different provider — so the
-    // counters deliberately do NOT carry. The METER must, though: a tab with
-    // no `usage` renders a dead 0% ring whose popover never opens until the
-    // first turn lands on the new provider (CAN-2799). Seed zeroed counters
-    // sized to the target model's context window, resolved against the same
-    // billing state the tab starts with so the window matches what
-    // `normalizePersistedUsage` would restore after a reload.
     const seededUsage = createSeededTabUsage(
       targetModel,
       isTabAiCreditsRouted({ model: targetModel, ...seededBilling }),
@@ -3890,6 +3713,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       status: 'idle',
       error: null,
       createdAt: new Date().toISOString(),
+      datedHere: true,
       newChatStartedWatcherPending: true,
       queuedMessages: [],
       forkedFrom: {
@@ -3899,9 +3723,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         ...(anchorMessageId ? { atMessageId: anchorMessageId } : {}),
         continuedFromProvider: sourceProviderType,
       },
-      // Plan mode is supported on both continuable harnesses, and a pending
-      // plan approval is already refused by `canContinueOnOtherHarness`, so the
-      // plain flag carries. `pendingPlanExit` deliberately does not.
       planMode: currentSource.planMode,
       proposalMode: currentSource.proposalMode,
       thinkingLevel: nextModelConfig.thinkingLevel,
@@ -3909,29 +3730,9 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       fastModeExplicit: false,
       model: targetModel,
       providerType: targetProviderType,
-      // Main clones the SOURCE tab under this metadata, so a harness the user
-      // chose there would otherwise ride along onto the other provider and
-      // fail the next turn's routing check. The continued chat runs on the
-      // harness it was continued onto.
       ...(targetProviderType === 'claude' || targetProviderType === 'codex'
         ? { executionHarness: targetProviderType }
         : {}),
-      // Delivered as a system prefix on the user's next real turn rather than
-      // an auto-sent message, so continuing costs no wasted turn.
-      // Carried instructions FIRST, handoff last. `pendingSystemInstructions` is
-      // not provider-session state: the host's plan import stages
-      // provider-neutral plan context here ("the user imported the plan at X,
-      // reference it"), and it never appears in the transcript, so it is
-      // invisible to the summarizer. Replacing the array would silently drop
-      // context the user explicitly attached. Read off `currentSource` so an
-      // instruction queued during the summary await carries too.
-      // NOTE the sanitized text: `formatPendingSystemInstructionBlock` DROPS any
-      // instruction containing the reserved closing delimiter, and the send path
-      // then clears the pending list — so an unsanitized summary that happened to
-      // contain it would silently deliver no handoff at all, while the continued
-      // chat still shows the "summary only" divider promising one. The summary is
-      // model output over conversation text, so a chat that merely discusses
-      // prompt formatting can produce it.
       pendingSystemInstructions: [
         ...(currentSource.pendingSystemInstructions ?? []),
         {
@@ -3945,18 +3746,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       ...(targetPluginSelections
         ? { pluginSelections: targetPluginSelections }
         : {}),
-      // Tombstones for inherited (project and global) default plugins the
-      // user explicitly turned off. Carried for the same reason
-      // `deferredToolsAllowed` is: inherited defaults overlay
-      // `pluginSelections`, so dropping these silently re-enables plugins the
-      // user rejected.
       ...inheritedPluginDefaultsCarry(currentSource),
-      // `agentUsage` and `turnDiffs` are keyed to the turns being cloned, so
-      // they carry with the transcript that renders them — dropping them would
-      // blank out per-turn usage and diffs on messages that are still visible.
-      // Tab-level `usage` deliberately does NOT carry (see `seededUsage`): the
-      // continued chat starts fresh counters on the new provider, but keeps a
-      // live meter sized to the target model.
       ...(seededUsage ? { usage: seededUsage } : {}),
       ...(clonedAgentUsage ? { agentUsage: clonedAgentUsage } : {}),
       ...(clonedTurnDiffs ? { turnDiffs: clonedTurnDiffs } : {}),
@@ -3966,17 +3756,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       ...(currentSource.selectedRepoId
         ? { selectedRepoId: currentSource.selectedRepoId }
         : {}),
-      // Deferred-tools permission carries when the source made an explicit
-      // choice, and otherwise falls back to the same default any new chat in
-      // this worktree would get. Omitting it entirely is not neutral: every
-      // consumer reads `undefined` as `!== false`, i.e. ENABLED, so a user who
-      // turned deferred tools off would find them quietly back on after
-      // continuing.
-      //
-      // Carried rather than purely seeded (unlike billing below) because this
-      // is a conversation-level permission with no provider scoping: "do not
-      // let this chat pull in extra tools" means the same thing on either
-      // harness, so the choice should follow the conversation.
       deferredToolsAllowed:
         currentSource.deferredToolsAllowed ??
         resolveDeferredToolsAllowedDefault(
@@ -3984,14 +3763,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           sel.worktreeId,
           state.deferredToolsDefaults,
         ),
-      // Billing framework is seeded, not carried — see `seededBilling` above.
       ...seededBilling,
     };
 
     const continuationMetadata = toPersistedTab(continued);
     continuationMetadata.messages = [];
-    // The caller reports the refused or failed continuation itself, with the
-    // host's reason, such as a summary that expired (CAN-9101).
     let refusalReason: string | undefined;
     const canonicalCreation = await get().dispatchChatCommand(
       sel,
@@ -4011,9 +3787,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       },
     );
     if (canonicalCreation !== 'accepted') {
-      // The dispatch drops the error behind its answer: a transport failure is
-      // an IPC rejection main already recorded, and a conflict or rejection is
-      // a refusal.
       const message =
         refusalReason ?? 'The continued transcript could not be saved.';
       return canonicalCreation === 'transport_failed'
@@ -4025,23 +3798,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       const latestWc = latest.worktreeChats[key];
       if (!latestWc) return latest;
       const nextTabs = placeContinuedTab(latestWc.tabs, sourceTabId, continued);
-      // Only pull focus if the user is still ON the chat they continued.
-      //
-      // The summary can legitimately take a couple of minutes, and the composer
-      // deliberately lets an in-flight run finish after a chat switch rather
-      // than cancelling it. Focusing unconditionally means a continue started
-      // minutes ago can yank the user out of whatever they moved on to, which
-      // is worse than the tab simply being there when they look for it. This is
-      // reachable wherever the surface stays interactive during the wait (a
-      // popped-out composer being the clear case).
       const sourceStillActive = latestWc.activeTabId === sourceTabId;
       const updated: WorktreeChatState = {
         ...latestWc,
         tabs: nextTabs,
-        // `lastActiveChatProvider` moves with focus, not with creation. It
-        // means "the active (or most recently active) chat's provider", and the
-        // Usage panel falls back to it while a file tab is active — so setting
-        // it for a chat the user never opened would report the wrong provider.
         ...(sourceStillActive
           ? {
               activeTabId: continued.id,
@@ -4055,8 +3815,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       };
     });
 
-    // Discovery must run against the TARGET provider: the source tab's
-    // discovery is provider-specific and is deliberately not carried over.
     requestTabDiscovery({
       projectId: sel.projectId,
       worktreeId: sel.worktreeId,
@@ -4079,6 +3837,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       onCommitted?: () => void;
       background?: true;
       onNeedsPerson?: OnBackgroundTurnNeedsPerson;
+      relayedAction?: RelayedActionReference;
     },
   ): Promise<BranchTabResult> => {
     const sel = target ?? get().selectedWorktree;
@@ -4130,10 +3889,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       };
     }
 
-    // Approval changes are persisted before the renderer publishes their
-    // finalized state. Wait for an in-flight change (including its rollback)
-    // and then re-read the source tab so the branch cannot inherit a stale
-    // mode that no longer matches the source chat.
     const pendingApprovalTransition = pendingApprovalModeTransitions(
       sel.projectId,
       sel.worktreeId,
@@ -4142,9 +3897,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     if (pendingApprovalTransition) {
       try {
         await pendingApprovalTransition;
-      } catch {
-        // A rejected transition leaves the previous mode authoritative.
-      }
+      } catch {}
     }
     source = get().worktreeChats[key]?.tabs.find((t) => t.id === sourceTabId);
     if (!source || source.kind === 'file' || source.messages.length === 0) {
@@ -4158,7 +3911,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const preparation = await prepareBranchFromWorktree(
       sel.projectId,
       sel.worktreeId,
-      // CAN-10712: the dirty-source choice is the person's.
       options?.onNeedsPerson ? { uncommittedChanges: 'needs-person' } : {},
     );
     if (preparation.status === 'cancelled') {
@@ -4190,9 +3942,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     }
     const { messagesToClone, truncated } = selection;
 
-    // Snapshot source data before creating the worktree — createWorktree
-    // auto-selects the new worktree, after which `selectedWorktree` no longer
-    // points at the source.
     const sourceProjectId = sel.projectId;
     const sourceWorktreeId = sel.worktreeId;
     const sourceProviderType = resolveTabProviderType(source);
@@ -4220,10 +3969,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       ? structuredClone(source.pendingSystemInstructions)
       : undefined;
     const clonedTranscript = cloneChatTabTranscript(source, messagesToClone);
-    // Choose the fork-point anchor from the exact transcript that survives
-    // canonical persistence. A first branch can still contain renderer-only
-    // empty/local-command artifacts; anchoring to one of those makes the
-    // divider disappear as soon as the canonical projection sanitizes it.
     const clonedMessages = sanitizePersistedChatMessages(
       clonedTranscript.messages,
     );
@@ -4254,8 +3999,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const sourceHasOutstandingProposal = truncated
       ? undefined
       : source.hasOutstandingProposal;
-    // Branched tabs land in a fresh worktree, so they shouldn't carry the
-    // "Fork:" prefix that disambiguates sibling tabs in the source worktree.
     const branchedTitle = createBranchTabTitle(source);
 
     if (options?.cancelled?.()) {
@@ -4283,10 +4026,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         ...(options?.onNeedsPerson
           ? { onNeedsPerson: options.onNeedsPerson }
           : {}),
+        ...(options?.relayedAction
+          ? { relayedAction: options.relayedAction }
+          : {}),
         suppressStartPage: true,
-        // Worktree registration publishes the destination row before this
-        // promise resolves. Mark that scope as a branch handoff immediately so
-        // eager chat hydration cannot materialize a blank starter in the gap.
         onRegistered: (worktree) => {
           beginPendingBranchHandoff(worktree.uuid);
         },
@@ -4303,8 +4046,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     }
 
     const newWorktreeId = created.id;
-    // Keep tests and alternate store adapters safe if they return a created
-    // worktree without invoking the normal registration milestone.
     beginPendingBranchHandoff(newWorktreeId);
     const newKey = worktreeKey({
       projectId: sourceProjectId,
@@ -4326,10 +4067,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       throw error;
     });
 
-    // Same context-preservation rule as forkTab: only Claude can resume a
-    // shared SDK session safely; Codex needs an explicit thread/fork below.
-    // A branch is likewise a snapshot and resumes only at the kept range's
-    // last chain entry. Missing anchors start fresh with durable disclosure.
     const branchResumePoint =
       sourceExecutionHarness === 'claude' && sourceSdkSessionId !== undefined
         ? resolveClaudeForkResumePoint(
@@ -4357,6 +4094,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       status: 'idle',
       error: null,
       createdAt: new Date().toISOString(),
+      datedHere: true,
       newChatStartedWatcherPending: true,
       queuedMessages: [],
       forkedFrom: {
@@ -4405,9 +4143,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       ...(clonedArtifactCarry
         ? { agentArtifactCarryByTurn: clonedArtifactCarry }
         : {}),
-      // Carry plan-approval state for full-transcript branches only. If the
-      // transcript was truncated, the pending proposal may belong to a dropped
-      // tail turn, so the new worktree starts without stale approval UI.
       ...(clonedPendingPlanExit
         ? { pendingPlanExit: clonedPendingPlanExit }
         : {}),
@@ -4422,9 +4157,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         ? { hasOutstandingProposal: sourceHasOutstandingProposal }
         : {}),
       ...(sourceSelectedRepoId ? { selectedRepoId: sourceSelectedRepoId } : {}),
-      // Show the source mode optimistically. Main restores the trusted source's
-      // effective mode after sanitizing the renderer-supplied branch seed.
-      // Session approval rules intentionally do not cross this branch boundary.
       ...(sourceApprovalMode ? { approvalMode: sourceApprovalMode } : {}),
       pendingSystemInstructions: withWorktreeRelocationInstruction(
         truncated || sourceExecutionHarness === 'opencode'
@@ -4438,8 +4170,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
 
     if (sourceExecutionHarness === 'opencode')
       prepareOpenCodeVisibleFork(branched);
-    // Replace the new worktree's chat state before selecting it so the
-    // composer never renders the fresh-worktree default tab/model first.
     set((state) => {
       const updated: WorktreeChatState = {
         tabs: [branched],
@@ -4451,12 +4181,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     });
     hydratedKeys.add(newKey);
 
-    // The new scope has no canonical tab yet, and the renderer holds only the
-    // latest transcript page. Persist metadata alongside a main-owned, streamed
-    // copy of the canonical source history so older pages and the referenced
-    // tool-output artifact closure cannot be silently dropped. Keep the handoff
-    // pending through this command because first-time scope activation can
-    // publish an empty canonical snapshot while the write is in flight.
     const branchSeed = toPersistedTab(branched);
     branchSeed.messages = [];
     delete branchSeed.approvalMode;
@@ -4486,9 +4210,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         canonicalBranchPersisted = committedApprovalMode !== undefined;
       }
     } catch {
-      // The IPC response can be lost after main durably commits the copy. Read
-      // the destination authority before rolling back so an ambiguous transport
-      // failure cannot delete a branch that was actually created.
       try {
         const canonical = await chatBackendFor({
           projectId: sourceProjectId,
@@ -4501,9 +4222,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         );
         committedApprovalMode = committedTab?.approvalMode;
         canonicalBranchPersisted = committedApprovalMode !== undefined;
-      } catch {
-        // The canonical copy remains unconfirmed, so roll back below.
-      }
+      } catch {}
     }
     if (!canonicalBranchPersisted) {
       try {
@@ -4644,9 +4363,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
               },
             };
           });
-          // Canonical tab creation above can succeed before the destination's
-          // revision stream is registered locally. Persist the async backfill
-          // through the command port even when that scope is not live yet.
           if (shouldPersistForkedThreadId) {
             forkedThreadIdToRollback = forkedThreadId;
             let disposition = await get().dispatchChatCommand(target, {
@@ -4676,9 +4392,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
                       tab.id === branchedTabId &&
                       tab.sdkSessionId === forkedThreadId,
                   );
-                } catch {
-                  // The write remains ambiguous, so preserve the optimistic ID.
-                }
+                } catch {}
               }
               if (canonicalPersistenceConfirmed) {
                 disposition = 'accepted';
@@ -4697,6 +4411,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
                 target.projectId,
                 target.worktreeId,
                 branchedTabId,
+                'command_succeeded',
               );
             }
             if (disposition !== 'accepted') {
@@ -4762,8 +4477,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         candidate.id === wc.activeTabId && candidate.kind !== 'file',
     );
     if (existing) {
-      // An explicit open must show current content. Start the check before
-      // activation so the viewer's inactive-to-active read coalesces with it.
       desktopFileSessionController.refreshTab(existing.id);
       if (options?.activate !== false) {
         announceFilePanelOpen({
@@ -4775,15 +4488,18 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       }
       return existing.id;
     }
-    // Nothing is selected to preserve, so a background open behaves normally.
     const preservedTabId =
       options?.activate === false && wc?.activeTabId ? wc.activeTabId : null;
-    // Resolved once so local state and the canonical command start identical.
     const viewMode = resolveNewFileTabViewMode(
       { projectId: sel.projectId, worktreeId: sel.worktreeId, absolutePath },
       initialViewMode,
     );
 
+    const revisionedLive = isScopeRevisionedLive(
+      get(),
+      sel.projectId,
+      sel.worktreeId,
+    );
     const tab: ChatTab = {
       id: nextTabId(),
       title: filename,
@@ -4791,6 +4507,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       filePath: absolutePath,
       description: absolutePath,
       ...(viewMode ? { fileViewMode: viewMode } : {}),
+      ...(revisionedLive ? { unstoredFile: 'pending' as const } : {}),
       messages: [],
       status: 'idle',
       error: null,
@@ -4814,11 +4531,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         previousChatTabId: previousChat?.id ?? null,
       });
     }
-    const revisionedLive = isScopeRevisionedLive(
-      get(),
-      sel.projectId,
-      sel.worktreeId,
-    );
     const activationToken =
       revisionedLive && preservedTabId === null
         ? beginOptimisticActiveTabSelection(
@@ -4838,8 +4550,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         worktreeChats: { ...state.worktreeChats, [key]: updated },
       };
     });
-    // Durable tab identity is main-owned: commit the new file tab so a later
-    // activation, reload, or restart sees it canonically.
     if (revisionedLive) {
       const command: Extract<ChatCommand, { type: 'chat.create_file_tab' }> = {
         type: 'chat.create_file_tab',
@@ -4849,22 +4559,21 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         ...(viewMode ? { viewMode } : {}),
         ...(options?.activate === false ? { activate: false } : {}),
       };
-      const creation =
+      const creation = commitNewFileTab(
+        get,
+        set,
+        { projectId: sel.projectId, worktreeId: sel.worktreeId },
+        command,
+        wc?.activeTabId,
         options?.activate === false
-          ? get().dispatchChatCommand(sel, command, {
-              failureNotice: FILE_TAB_FAILURE_NOTICE,
-            })
-          : dispatchFileTabCreation(
-              get,
-              sel,
-              command,
-              activationToken ??
-                beginOptimisticActiveTabSelection(
-                  sel.projectId,
-                  sel.worktreeId,
-                  tab.id,
-                ),
-            );
+          ? undefined
+          : (activationToken ??
+              beginOptimisticActiveTabSelection(
+                sel.projectId,
+                sel.worktreeId,
+                tab.id,
+              )),
+      );
       registerPendingTabCreation(
         sel.projectId,
         sel.worktreeId,
@@ -4880,12 +4589,16 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     if (!sel) return null;
 
     const key = worktreeKey(sel);
+    const returnTo = get().worktreeChats[key]?.activeTabId;
     const tab: ChatTab = {
       id: nextTabId(),
       title: 'Open file',
       kind: 'file',
       filePath: '',
       description: '',
+      ...(isScopeRevisionedLive(get(), sel.projectId, sel.worktreeId)
+        ? { unstoredFile: 'pending' as const }
+        : {}),
       messages: [],
       status: 'idle',
       error: null,
@@ -4921,15 +4634,17 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       };
     });
     if (activationToken !== undefined) {
-      const creation = dispatchFileTabCreation(
+      const creation = commitNewFileTab(
         get,
-        sel,
+        set,
+        { projectId: sel.projectId, worktreeId: sel.worktreeId },
         {
           type: 'chat.create_file_tab',
           tabId: tab.id,
           filePath: '',
           title: tab.title,
         },
+        returnTo,
         activationToken,
       );
       registerPendingTabCreation(
@@ -4951,8 +4666,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const tab = wc?.tabs.find((t) => t.id === tabId && t.kind === 'file');
     if (!tab) return null;
 
-    // Global "already open" rule: activate the existing tab for this file
-    // instead of showing the same file twice.
     const existing = wc?.tabs.find(
       (t) => t.kind === 'file' && t.id !== tabId && t.filePath === absolutePath,
     );
@@ -4962,12 +4675,20 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       return existing.id;
     }
 
-    // The newly assigned file never inherits the tab's previous view mode.
     const viewMode = resolveNewFileTabViewMode({
       projectId: sel.projectId,
       worktreeId: sel.worktreeId,
       absolutePath,
     });
+    const pick = isScopeRevisionedLive(get(), sel.projectId, sel.worktreeId)
+      ? beginFilePick(tab, {
+          title: filename,
+          filePath: absolutePath,
+          description: absolutePath,
+          fileViewMode: viewMode ?? undefined,
+          fileDiffContext: tab.fileDiffContext,
+        })
+      : undefined;
     set((state) => {
       const currentWc = state.worktreeChats[key];
       if (!currentWc) return state;
@@ -4979,6 +4700,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           ...candidate,
           title: filename,
           filePath: absolutePath,
+          pendingFilePick: pick?.id,
           description: absolutePath,
         };
         if (viewMode) assigned.fileViewMode = viewMode;
@@ -4994,20 +4716,43 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         worktreeChats: { ...state.worktreeChats, [key]: updated },
       };
     });
-    if (isScopeRevisionedLive(get(), sel.projectId, sel.worktreeId)) {
-      void get().dispatchChatCommand(
-        { projectId: sel.projectId, worktreeId: sel.worktreeId },
-        {
-          type: 'chat.patch_tab_settings',
-          tabId,
-          patch: {
-            filePath: absolutePath,
-            title: filename,
-            fileViewMode: viewMode ?? null,
+    if (pick !== undefined) {
+      let sent = false;
+      void get()
+        .dispatchChatCommand(
+          { projectId: sel.projectId, worktreeId: sel.worktreeId },
+          {
+            type: 'chat.patch_tab_settings',
+            tabId,
+            patch: {
+              filePath: absolutePath,
+              title: filename,
+              fileViewMode: viewMode ?? null,
+            },
           },
-        },
-        { failureNotice: FILE_TAB_FAILURE_NOTICE },
-      );
+          {
+            failureNotice: FILE_TAB_FAILURE_NOTICE,
+            onSubmit: (): void => {
+              sent = true;
+            },
+          },
+        )
+        .then((disposition) => {
+          const rollback = pick.settle(disposition, sent);
+          undoFileTab(set, key, tabId, (current) => {
+            if (current.pendingFilePick !== pick.id) return current;
+            if (disposition === 'accepted') return 'accepted';
+            const next = { ...current };
+            delete next.pendingFilePick;
+            if (
+              !rollback ||
+              hasUnsavedTextOf(tabId, absolutePath) ||
+              current.filePath !== absolutePath
+            )
+              return next;
+            return { ...next, ...rollback };
+          });
+        });
     }
     return tabId;
   },
@@ -5017,9 +4762,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     { absolutePath, filename, fileDiffContext },
     target,
   ): Promise<boolean> => {
-    // Commit-only, as for view modes: an optimistic path that a refresh
-    // reverted would rebind the tab's viewer to the old file.
-    if (!isScopeRevisionedLive(get(), target.projectId, target.worktreeId)) {
+    if (
+      !isScopeRevisionedLive(get(), target.projectId, target.worktreeId) ||
+      tabNow(get(), worktreeKey(target), tabId)?.unstoredFile === 'kept'
+    ) {
       return false;
     }
     const command = {
@@ -5038,8 +4784,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     ) {
       disposition = await get().dispatchChatCommand(target, command);
     }
-    // The cloud adapter keeps file-tab changes off its event stream; a
-    // re-read snapshot shows them.
     if (disposition === 'accepted' && isWebCoreScope(target.projectId))
       get().refreshChatScopeRevisioned(target.projectId, target.worktreeId);
     return disposition === 'accepted';
@@ -5048,14 +4792,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
   setFileTabViewMode: (tabId, mode, target, diffContext): void => {
     const sel = target ?? get().selectedWorktree;
     if (!sel) return;
-    // Stamped at the click so a slower close of this tab cannot overwrite it.
     const sequence = nextFileViewModeSequence();
     const tab = get().worktreeChats[worktreeKey(sel)]?.tabs.find(
       (candidate) => candidate.id === tabId && candidate.kind === 'file',
     );
     if (!tab) return;
-    // The committed delta (including a subsequent close or reassignment) may
-    // arrive before this command's reply. Keep the choice's original identity.
     const identity = {
       projectId: sel.projectId,
       worktreeId: sel.worktreeId,
@@ -5072,10 +4813,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       rememberFileViewModeChoice(identity, mode, { sequence, tabId });
     };
 
-    // Canonical scopes publish the accepted mode atomically with its comparison.
-    // Showing an optimistic mode here lets an earlier command's delta overwrite
-    // a later click (preview → diff → raw) before that later command commits.
-    if (isScopeRevisionedLive(get(), sel.projectId, sel.worktreeId)) {
+    if (
+      tab.unstoredFile !== 'kept' &&
+      isScopeRevisionedLive(get(), sel.projectId, sel.worktreeId)
+    ) {
       void (async (): Promise<void> => {
         const command = {
           type: 'chat.patch_tab_settings' as const,
@@ -5099,7 +4840,12 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         }
         if (disposition === 'accepted') {
           rememberAppliedMode();
-          get().dismissChatStateNotice(sel.projectId, sel.worktreeId, tabId);
+          get().dismissChatStateNotice(
+            sel.projectId,
+            sel.worktreeId,
+            tabId,
+            'command_succeeded',
+          );
         }
       })();
       return;
@@ -5139,10 +4885,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
   },
 
   closeTab: (tabId, options): void => {
-    // Resolve the close target: either an explicit (projectId, worktreeId)
-    // pair (used by async save-then-close paths so a worktree switch in
-    // flight doesn't redirect the close) or the currently selected
-    // worktree.
     let projectId: string;
     let worktreeId: string;
     if (options?.projectId && options?.worktreeId) {
@@ -5156,14 +4898,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     }
     const key = `${projectId}/${worktreeId}`;
 
-    // Find the tab inside the resolved worktree's tabs (NOT the selected
-    // worktree's). This matters for the async save-then-close path that
-    // keeps closing the originating tab even after the user switched
-    // worktrees.
     const targetWc = get().worktreeChats[key];
     if (!targetWc) return;
     const tab = targetWc.tabs.find((t) => t.id === tabId);
     if (!tab) return;
+    if (closeOwedNewChat({ projectId, worktreeId, chatId: tabId })) return;
     const eagerCreation = pendingEagerChatCreation({
       projectId,
       worktreeId,
@@ -5181,32 +4920,20 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     };
     const closeSequence = nextFileViewModeSequence();
 
-    // Dirty-file-tab guard. If the tab is a file tab with unsaved edits
-    // and the caller did not pass `force: true`, route to either an auto
-    // save-then-close (Auto Save on) or the unsaved-changes modal.
     if (tab.kind === 'file' && options?.force !== true) {
       if (desktopFileSessionController.isDirty(tabId)) {
         const fileKey = desktopFileSessionController.getFileKey(tabId);
         const closeTarget = { projectId, worktreeId, tabId };
         if (useFileTabUiStore.getState().autoSaveEnabled) {
           void desktopFileSessionController.saveTab(tabId).then((saved) => {
-            if (!saved) return; // editor surfaces the shared error
-            // Re-check dirty: edits made while the snapshot was being written
-            // must NOT be discarded. saveFile() recomputes dirty against the
-            // latest buffer vs. the snapshot it wrote, so a still-dirty session
-            // means newer edits exist. Leave the tab open; the autosave debounce
-            // will schedule the next save, and the user can close again.
+            if (!saved) return;
             if (desktopFileSessionController.isDirty(tabId)) return;
-            // The tab must still be registered to the SAME canonical key before
-            // forcing the close (guards against a replacement file identity).
             if (
               fileKey &&
               !desktopFileSessionController.matches(tabId, fileKey)
             ) {
               return;
             }
-            // Identity check: ensure the tab is still in its original worktree
-            // before forcing the close.
             const wc = chatStoreApi().getState().worktreeChats[key];
             if (!wc || !wc.tabs.some((t) => t.id === tabId)) return;
             chatStoreApi().getState().closeTab(closeTarget.tabId, {
@@ -5225,9 +4952,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             filePath: tab.filePath ?? '',
           });
         }
-        // Dirty with no registered session key means there is no shared buffer
-        // to save (pathological race) — fall through to the normal close below
-        // instead of binding the modal to an empty identity.
         if (useFileTabUiStore.getState().autoSaveEnabled || fileKey) {
           return;
         }
@@ -5236,15 +4960,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
 
     const queuedHookQueueId = getOnlyQueuedHookPlaceholderQueueId(tab);
 
-    // Never drop a live/active chat from the persisted tabs file on close.
-    // Mirror `closeTabs`: a streaming / queued / pending-plan-exit chat is left
-    // open until the user explicitly stops it, so the close can neither race
-    // the active-chat path nor archive a half-written transcript. A queued hook
-    // placeholder with only the hook prompt is the one exception: closing it
-    // cancels the main-process queue entry, then removes the transient tab.
-    // A chat whose managed delegates or provider background agents and
-    // workflows are still running also stays open (even with its own turn
-    // finished); that refusal says why.
     const closeBlocker = getChatTabCloseBlocker(tab, projectId, worktreeId);
     if (closeBlocker !== null) {
       notifyCloseBlocked([closeBlocker]);
@@ -5299,6 +5014,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         currentTab.filePath === tab.filePath
           ? currentTab
           : tab;
+      forgetClosedLayoutChoice(key, [tabId]);
       rememberClosedFileTabViewModes(
         projectId,
         worktreeId,
@@ -5371,7 +5087,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           };
           createdFallbackTabRef.current = updated.tabs[0] ?? null;
         } else {
-          // Pick new active tab if the closed one was active
           const newActiveId =
             wc.activeTabId === tabId
               ? activeTabCloseSuccessor(
@@ -5381,9 +5096,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
                   wc.lastActiveEditableChatId,
                 ).id
               : wc.activeTabId;
-          // Clear unread and stamp attentionDismissedAt on the newly-active
-          // tab (mirrors switchTab behaviour) so overview dismissal persists
-          // across restarts.
           const dismissedAt = Date.now();
           const tabs = remaining.map((t) =>
             t.id === newActiveId && t.kind !== 'file'
@@ -5409,6 +5121,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         };
       });
       get().clearTabDraft(tabId);
+      if (!shouldArchive) removePromptStash(tabId);
       get().clearPendingEditorSelections(tabId);
       clearChatScrollPosition(tabId);
       useIngestionLagStore.getState().clearForChat({
@@ -5416,13 +5129,9 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         worktreeId,
         chatId: tabId,
       });
-      // A closed chat can't send again to clear its app-level Ollama failure.
       useOllamaConnectionBannerStore
         .getState()
         .clearChat({ projectId, worktreeId, chatId: tabId });
-      // Release the shared file session for the closed tab (no-op for chat
-      // tabs). Releasing the last tab reference drops `files[key]` so a reopen
-      // reads disk; scroll positions are UI-local and cleared here.
       if (tab.kind === 'file') {
         desktopFileSessionController.releaseTab(tabId);
         clearEditorScrollPosition(tabId);
@@ -5438,6 +5147,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         });
       }
     };
+
+    if (tab.unstoredFile === 'kept') {
+      finalizeClose();
+      return;
+    }
 
     if (
       isScopeRevisionedLive(get(), projectId, worktreeId) &&
@@ -5542,11 +5256,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     }
 
     if (shouldArchive) {
-      // Make the archive authoritative: snapshot the tab, hand it to the
-      // backend, and only remove it from the live tabs file once the archive
-      // write is confirmed. On failure we never call `finalizeClose`, so a
-      // rejected archive can never silently delete the transcript (the tab
-      // simply stays open).
       const chatApi = chatBackendFor({ projectId }).chat;
       if (typeof chatApi?.archiveTab !== 'function') {
         return;
@@ -5566,7 +5275,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           // eslint-disable-next-line no-console
           console.error('Failed to archive chat tab on close', error);
           set((state) =>
-            chatArchiveRefusedNotice(state, projectId, worktreeId),
+            chatArchiveRefusedNotice(state, projectId, worktreeId, error),
           );
         });
       return;
@@ -5586,16 +5295,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         })
         .catch(() => {
           clearClosePending();
-          // Leave the placeholder intact so the user can retry closing it.
         });
       return;
     }
 
     finalizeClose();
-    // Durable removal is main-owned. File tabs and blank starters discard as
-    // empty; a contentful chat only reaches this path in the synthetic
-    // sentinel scopes that never archive, where close hard-deletes (`discard`
-    // — the service rejects that mode everywhere else).
     if (isScopeRevisionedLive(get(), projectId, worktreeId)) {
       const mode =
         tab.kind === 'file' || !chatTabHasConversationContent(tab)
@@ -5613,21 +5317,25 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const sel = target ?? get().selectedWorktree;
     if (!sel) return;
     const key = worktreeKey(sel);
+    const targetIdSet = new Set(targetIds);
+    let closedNewChat = false;
+    for (const { id } of get().worktreeChats[key]?.tabs ?? [])
+      if (targetIdSet.has(id) && closeOwedNewChat({ ...sel, chatId: id }, true))
+        closedNewChat = true;
+    const newChatCloses = newChatClosesSettled(key);
     const wc = get().worktreeChats[key];
     if (!wc) return;
-
-    const targetIdSet = new Set(targetIds);
 
     const skippedBlockers: ChatCloseBlocker[] = [];
     const idsToClose = wc.tabs
       .filter((t) => {
         if (!targetIdSet.has(t.id)) return false;
         if (t.kind === 'file') {
-          // Batch close skips shared-dirty file tabs entirely.
-          return !desktopFileSessionController.isDirty(t.id);
+          if (desktopFileSessionController.isDirty(t.id)) return false;
+          if (t.unstoredFile !== 'kept') return true;
+          get().closeTab(t.id, sel);
+          return false;
         }
-        // Same guard as `closeTab`: busy chats (active turn, live delegates
-        // or provider background work) are left open.
         const blocker = getChatTabCloseBlocker(
           t,
           sel.projectId,
@@ -5638,9 +5346,19 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       })
       .map((t) => t.id);
 
-    // One notice for the whole gesture.
     notifyCloseBlocked(skippedBlockers);
+    const hasNoChat = (): boolean =>
+      get().worktreeChats[key]?.tabs.every((tab) => tab.kind === 'file') ===
+      true;
+    const ensureChatLeft = (): void => {
+      if (closedNewChat && hasNoChat())
+        void get().ensureWorktreeHasChatTab(sel, { preserveActiveTab: true });
+    };
+    if (idsToClose.length < Math.max(wc.tabs.length, 1)) ensureChatLeft();
     if (idsToClose.length === 0) return;
+    const unsentAtClick = new Map(
+      wc.tabs.map((tab) => [tab.id, unsentWork(get(), tab)]),
+    );
 
     const idsToCloseSet = new Set(idsToClose);
     const createdFallbackTabRef: { current: ChatTab | null } = {
@@ -5653,9 +5371,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const chatTabIdsToClose = wc.tabs
       .filter((t) => idsToCloseSet.has(t.id) && t.kind !== 'file')
       .map((t) => t.id);
-    // Archive (rather than hard-delete) chat tabs that have sent ≥1 message.
-    // Streaming / queued / pending-plan-exit tabs were already filtered out of
-    // `idsToClose` above, so every snapshot here is of an idle chat.
     const archiveTargets = wc.tabs
       .filter(
         (t) =>
@@ -5674,10 +5389,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const nonArchiveIdsToClose = idsToClose.filter(
       (id) => !archiveTargetIds.has(id),
     );
-    // Durable removal is main-owned. File tabs and blank starters discard as
-    // empty; contentful non-archive closes only occur in the synthetic
-    // sentinel scopes that never archive (`discard`). Queued hook
-    // placeholders never reach canonical state.
     const discardModeById = new Map<string, 'discard_empty' | 'discard'>(
       wc.tabs
         .filter(
@@ -5693,6 +5404,23 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             : 'discard',
         ]),
     );
+    const hookClose = Symbol();
+    const markHookClosing = (
+      tabIds: readonly string[],
+      closing: boolean,
+    ): void => {
+      set((state) => {
+        const pending = new Map(state.closingChatTabs[key]);
+        for (const id of tabIds) {
+          if (closing) pending.set(id, hookClose);
+          else if (pending.get(id) === hookClose) pending.delete(id);
+        }
+        const closingChatTabs = { ...state.closingChatTabs };
+        if (pending.size > 0) closingChatTabs[key] = pending;
+        else delete closingChatTabs[key];
+        return { closingChatTabs };
+      });
+    };
     const closeQueuedHookPlaceholders = async (
       closeIds: string[],
     ): Promise<string[]> => {
@@ -5712,6 +5440,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         return closeIds;
       }
 
+      markHookClosing(
+        queuedHookTargets.map(({ tabId }) => tabId),
+        true,
+      );
       const nextCloseIds = new Set(closeIds);
       for (const target of queuedHookTargets) {
         try {
@@ -5725,6 +5457,8 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         } catch {
           nextCloseIds.delete(target.tabId);
         }
+        if (!nextCloseIds.has(target.tabId))
+          markHookClosing([target.tabId], false);
       }
 
       return closeIds.filter((id) => nextCloseIds.has(id));
@@ -5735,8 +5469,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       summaries: ArchivedChatSummary[] | null,
       resolvedReplacementTab?: ChatTab,
       useCommittedProjection = false,
+      leaveEmpty = false,
     ): void => {
       const closeIdSet = new Set(closeIds);
+      markHookClosing(closeIds, false);
+      forgetClosedLayoutChoice(key, closeIds);
       const currentTabs = get().worktreeChats[key]?.tabs ?? [];
       rememberClosedFileTabViewModes(
         sel.projectId,
@@ -5773,14 +5510,14 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             closeIdSet,
           ),
         };
-        // A newer Close can temporarily hide the last tab. Only the
-        // committed projection can decide whether it needs a replacement.
         if (useCommittedProjection) return pending;
 
         const remaining = current.tabs.filter((t) => !closeIdSet.has(t.id));
 
         let updated: WorktreeChatState | null = null;
-        if (remaining.length === 0) {
+        if (remaining.length === 0 && leaveEmpty) {
+          updated = { ...current, tabs: [], activeTabId: '' };
+        } else if (remaining.length === 0) {
           if (!hydratedKeys.has(key)) {
             const nextChats = { ...state.worktreeChats };
             delete nextChats[key];
@@ -5864,6 +5601,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
 
       for (const id of closeIds) {
         get().clearTabDraft(id);
+        if (!archiveTargetIds.has(id)) removePromptStash(id);
         get().clearPendingEditorSelections(id);
         clearChatScrollPosition(id);
         useIngestionLagStore.getState().clearForChat({
@@ -5906,20 +5644,41 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     if (isScopeRevisionedLive(get(), sel.projectId, sel.worktreeId)) {
       let closeToken: number | undefined;
       void closeQueuedHookPlaceholders(idsToClose)
-        .then(async (closeIds) => {
-          if (closeIds.length === 0) return;
-          const replacementTabId =
-            closeIds.length === wc.tabs.length && hydratedKeys.has(key)
-              ? nextTabId()
+        .then(async (cancelledIds) => {
+          if (cancelledIds.length === 0) return;
+          const creations = await Promise.all(
+            cancelledIds.flatMap(
+              (id) =>
+                inFlightTabCreation(sel.projectId, sel.worktreeId, id) ?? [],
+            ),
+          );
+          if (creations.some((outcome) => outcome !== 'accepted')) return;
+          const preparedReplacementTab =
+            cancelledIds.length === wc.tabs.length && hydratedKeys.has(key)
+              ? await createPersistedReplacementTab(
+                  get(),
+                  sel.projectId,
+                  sel.worktreeId,
+                  nextTabId(),
+                )
               : undefined;
-          const resolvedReplacementTab = replacementTabId
-            ? await createPersistedReplacementTab(
-                get(),
-                sel.projectId,
-                sel.worktreeId,
-                replacementTabId,
-              )
-            : undefined;
+          const closeIds = cancelledIds.filter((id) => {
+            const tab = get().worktreeChats[key]?.tabs.find(
+              (entry) => entry.id === id,
+            );
+            if (!tab) return true;
+            if (tab.kind === 'file')
+              return !desktopFileSessionController.isDirty(id);
+            return (
+              getChatTabCloseBlocker(tab, sel.projectId, sel.worktreeId) ===
+                null && unsentWork(get(), tab) === unsentAtClick.get(id)
+            );
+          });
+          if (closeIds.length === 0) return ensureChatLeft();
+          const resolvedReplacementTab =
+            closeIds.length === wc.tabs.length
+              ? preparedReplacementTab
+              : undefined;
           const targets: Array<{
             tabId: string;
             mode: 'archive' | 'discard_empty' | 'discard';
@@ -5961,9 +5720,9 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             {
               type: 'chat.close_tabs',
               targets,
-              ...(replacementTabId ? { replacementTabId } : {}),
               ...(resolvedReplacementTab
                 ? {
+                    replacementTabId: resolvedReplacementTab.id,
                     replacementTab: replacementTabCommand(
                       resolvedReplacementTab,
                     ),
@@ -5996,6 +5755,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
               sel.worktreeId,
               activeCloseToken,
             );
+            ensureChatLeft();
           }
           if (disposition === 'accepted') {
             const current = get();
@@ -6019,8 +5779,19 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
                 null,
                 resolvedReplacementTab,
                 useCommittedProjection,
+                closedNewChat,
               );
             }
+            if ((closedNewChat || preparedReplacementTab) && hasNoChat())
+              void (async (): Promise<void> => {
+                await newChatCloses;
+                refreshChatScopeRevisioned(sel.projectId, sel.worktreeId);
+                await waitForChatScopeLive(sel.projectId, sel.worktreeId);
+                if (hasNoChat())
+                  await get().ensureWorktreeHasChatTab(sel, {
+                    preserveActiveTab: true,
+                  });
+              })();
             if (
               useCommittedProjection &&
               isChatScopeCommandBlocked(get(), sel.projectId, sel.worktreeId)
@@ -6048,7 +5819,8 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           reportRendererConsoleError('Failed to prepare bulk chat tab close', {
             error,
           });
-        });
+        })
+        .finally(() => markHookClosing(idsToClose, false));
       return;
     }
 
@@ -6099,7 +5871,12 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           // eslint-disable-next-line no-console
           console.error('Failed to archive chat tab on bulk close', error);
           set((state) =>
-            chatArchiveRefusedNotice(state, sel.projectId, sel.worktreeId),
+            chatArchiveRefusedNotice(
+              state,
+              sel.projectId,
+              sel.worktreeId,
+              error,
+            ),
           );
           const closeIds = await closeQueuedHookPlaceholders([
             ...nonArchiveIdsToClose,
@@ -6125,15 +5902,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const key = worktreeKey(sel);
     const currentChatState = get().worktreeChats[key];
     const targetTab = currentChatState?.tabs.find((t) => t.id === tabId);
-    // An explicit tab choice wins over a landing still waiting on the load.
     recordExplicitEntryTab(key, tabId);
 
     set((state) => {
       const wc = state.worktreeChats[key];
       if (!wc) return state;
-      // Switching to a tab counts as viewing it — stamp attentionDismissedAt
-      // so lingering plan reviews and stale-session banners survive a
-      // restart as dismissed rather than resurfacing on the overview.
       const dismissedAt = Date.now();
       const tabs = wc.tabs.map((t) =>
         t.id === tabId
@@ -6156,19 +5929,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       };
     });
 
-    // A queued hook placeholder is renderer-owned until its start event, so
-    // main does not know the tab yet: selecting it stays local. Sending the
-    // activation to main would be rejected and the refresh that follows
-    // would hide the placeholder the user just opened. Once the chat starts,
-    // `handleHookTabStarted` carries the selection over to main.
     if (
       targetTab?.queuedHookPlaceholder !== true &&
+      targetTab?.unstoredFile !== 'kept' &&
       isScopeRevisionedLive(get(), sel.projectId, sel.worktreeId)
     ) {
-      // The optimistic state above keeps navigation immediate, while the
-      // durable active/read/attention fields remain main-owned. Submit all
-      // three immediately: they are independent idempotent patches, and the
-      // main repository serializes their arrival for the scope.
       void Promise.all([
         dispatchRevisionedTabActivation(get, sel, tabId),
         ...(isPairedComputerId(sel.projectId)
@@ -6186,9 +5951,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       ]);
     }
 
-    // Selecting a paired computer's chat reads it there too (CAN-7866), once
-    // the panels followed the switch: their sweep runs in a microtask queued
-    // with this commit.
     if (isPairedComputerId(sel.projectId))
       queueMicrotask(() =>
         get().acknowledgeShownPairedChat({
@@ -6231,11 +5993,9 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const key = worktreeKey(sel);
     const revisioned = isScopeRevisionedLive(state, projectId, worktreeId);
     if (revisioned && isPipelineEditorTurnTarget(projectId, worktreeId)) {
-      // Keep only the gesture until earlier writes have been projected.
       const predecessor = workflowTabReorders.get(key) ?? Promise.resolve();
       const pending = predecessor
         .then(async (previous) => {
-          // A queued gesture must not use the order before an earlier commit.
           if (previous === false) return false;
           if (!(await waitForWorkflowReorderCreations(get, sel))) return;
           const current = get();
@@ -6320,9 +6080,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
             return copy;
           })();
 
-      // Boundary between pinned and unpinned tabs in the remaining list.
-      // Pinning lands at the end of the pinned section; unpinning lands at
-      // the start of the unpinned section. Both resolve to the same index.
       const insertIndex = next.filter((tab) => tab.pinned === true).length;
       next.splice(insertIndex, 0, updatedTab);
 
@@ -6431,16 +6188,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         ...(scopeRevision !== null && scopeRevision !== undefined
           ? { expectedRevision: scopeRevision }
           : {}),
-        // Undo only our own optimistic value, so a newer canonical name that
-        // arrived meanwhile is never overwritten.
         rollback: (): void => applyCustomTitle(optimistic, previous),
         failureNotice: { title: CHAT_RENAME_FAILED_TITLE, scope: 'worktree' },
       },
     );
     if (disposition !== 'accepted') {
-      // Dispatch can refuse before registering the optimistic overlay. Also
-      // reconcile ambiguous failures: main may have committed before IPC lost
-      // the reply. Only a canonical refresh can resolve that outcome.
       applyCustomTitle(optimistic, previous);
       refreshChatScopeRevisioned(sel.projectId, sel.worktreeId);
     }
@@ -6460,10 +6212,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
   },
 
   flushWorktreeTabs: async (projectId, worktreeId): Promise<void> => {
-    // Main owns canonical durability. Ask the repository to journal-flush and
-    // checkpoint the scope so flows that consume the durable snapshot next
-    // (workspace combine, container capture) read a current file.
-    // An authority with no local journal has nothing to flush.
     await chatBackendFor({ projectId })
       .chat.flushScope({ projectId, worktreeId })
       .catch(ignoreUnavailable);
@@ -6502,11 +6250,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     );
 
     try {
-      // Main owns the whole durable fork: it clones the canonical source scope
-      // (settling a still-streaming transcript), forks Codex threads, carries
-      // Claude session continuity, and commits the destination through the chat
-      // state service. The renderer forks only its live panel layout (see
-      // `forkOpenWorktreeState`) and refreshes its local projection.
       const { tabBindings } = await chatBackendFor({
         projectId,
       })
@@ -6515,7 +6258,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
           sourceWorktreeId,
           destinationWorktreeId,
         })
-        // An authority that serves no fork forks no tabs.
         .catch((error: unknown) => {
           if (isCapabilityUnavailable(error)) return { tabBindings: {} };
           throw error;
@@ -6525,14 +6267,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       );
       if (bindings.size === 0) return bindings;
 
-      // Hydrate the destination now so selection never renders the generated
-      // empty tab between creation and handoff.
       await get().loadAllWorktreeTabs([
         { projectId, worktreeId: destinationWorktreeId },
       ]);
 
-      // `recheckAfterWorktreeSetup` is renderer presentation state: forked file
-      // tabs re-verify their rewritten path once worktree setup completes.
       const forkedFileTabIds = new Set(
         Array.from(bindings.values())
           .filter((binding) => binding.destinationFilePath !== undefined)
@@ -6580,16 +6318,11 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
     const sourceKey = `${response.sourceWorkspaceId}/${response.sourceWorktreeId}`;
     const destKey = `${response.destinationWorkspaceId}/${response.destinationWorktreeId}`;
 
-    // Snapshot the local source projection for presentation cleanup (drafts,
-    // pending editor selections) before the scope is dropped below.
     const sourceChatState = get().worktreeChats[sourceKey];
 
-    // Main owns the whole durable migration: cloning with
-    // `adhocMigrationSource` identity (idempotent across combine retries),
-    // repo remaps, file-path rewrites, Codex thread forks, and the merge into
-    // any existing destination tabs without clobbering them.
+    let copies: ChatAdhocMigratedCopy[] | undefined;
     try {
-      await localChatBackend().chat.adhocMigrateTabs({
+      ({ copies } = await localChatBackend().chat.adhocMigrateTabs({
         sourceWorkspaceId: response.sourceWorkspaceId,
         sourceWorktreeId: response.sourceWorktreeId,
         destinationWorkspaceId: response.destinationWorkspaceId,
@@ -6599,7 +6332,7 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
         ...(response.sourceRootRepoIdRewrite
           ? { sourceRootRepoIdRewrite: response.sourceRootRepoIdRewrite }
           : {}),
-      });
+      }));
     } catch (error: unknown) {
       // eslint-disable-next-line no-console
       console.warn(
@@ -6609,10 +6342,8 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       throw error;
     }
 
+    moveCombinedChatDrafts(copies ?? [], response.filePathRewrites, destKey);
     set((state) => {
-      // Clear cached source state and any unread / hydration tracking. The
-      // destination projection is not staged here — it is main-owned and
-      // rehydrates from the canonical snapshot below.
       const nextChats = { ...state.worktreeChats };
       delete nextChats[sourceKey];
 
@@ -6687,20 +6418,12 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
       };
     });
 
-    // Source key bookkeeping: drop hydration and revisioned tracking so the
-    // worktree (which the backend may have removed when
-    // `removedSourceWorktree === true`) is never re-hydrated as live.
     get().releaseChatScopeRevisioned(
       response.sourceWorkspaceId,
       response.sourceWorktreeId,
     );
-    loadingKeys.delete(sourceKey);
-    hydratedKeys.delete(sourceKey);
-    hydrationLastTouchedAt.delete(sourceKey);
+    clearWorktreeHydrationState(sourceKey);
 
-    // If the destination is currently selected, reload its canonical tabs so
-    // the chat panel reflects the migration immediately; an already-tracked
-    // destination scope also converges through the revisioned delta stream.
     const selected = get().selectedWorktree;
     if (
       selected?.projectId === response.destinationWorkspaceId &&
@@ -6728,10 +6451,6 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
 
     cancelDelayedUnreadChatNotificationsForWorktree(projectId, worktreeId);
 
-    // Stop tracking the revisioned scope as idle unload does, before its tabs
-    // are dropped (release reads them). A still-live scope would make the
-    // next hydration of the same key — a restore that keeps the worktree's
-    // UUID — report 'installed' without querying, leaving it with no chats.
     get().releaseChatScopeRevisioned(projectId, worktreeId);
     set((state) => removeWorktreeRuntimeState(state, projectId, worktreeId));
 
@@ -6749,15 +6468,10 @@ export const createTabsSlice: StateCreator<ChatState, [], [], ChatTabsSlice> = (
   ): Promise<void> => {
     const key = `${workspaceId}/${entryId}`;
 
-    // The selection/panel bridges may have kicked off a tab load for this key
-    // that is still in flight. Wait so the insert is never clobbered by the
-    // hydration result.
     await waitForWorktreeHydration(key);
 
     set((state) => {
       const wc = state.worktreeChats[key];
-      // Canonical hydration may already have delivered this tab (main
-      // installs it durably before the caller mirrors it); just activate.
       if (wc?.tabs.some((candidate) => candidate.id === tab.id)) {
         return makeActive && wc.activeTabId !== tab.id
           ? {

@@ -61,21 +61,8 @@ import {
   type WorktreeGalleryState,
 } from './worktreeStateGalleryData';
 
-/**
- * Dev-only reference page rendering the shared sidebar `WorktreeRow` in every
- * status the row can express, via direct props — including states that have no
- * runtime seeding seam (split-PR phases, setup phases, discovery). Reachable
- * from the sidebar More menu in dev and E2E builds only; the page itself stays
- * mounted-on-demand in all builds so navigation can never dead-end.
- */
-
 const noop = (): void => {};
 
-/**
- * The desktop sidebar's row commands, inert. Fed through the sidebar's own
- * `deriveWorktreeMenuItems`, so each row shows the same More menu and hover
- * buttons (Archive on a done row, Show on a hidden one) the real row does.
- */
 const DEMO_MENU_CALLBACKS: WorktreeMenuCallbacks = {
   onTogglePinnedRequested: noop,
   onSetLabelRequested: noop,
@@ -87,7 +74,6 @@ const DEMO_MENU_CALLBACKS: WorktreeMenuCallbacks = {
   onRemovalRequested: noop,
 };
 
-/** Fixed demo age, so the focused rows show their trailing age as live. */
 const DEMO_LAST_ACTIVITY_AT = Date.now() - 3 * 60 * 60 * 1000;
 
 function demoRowActions(
@@ -149,9 +135,6 @@ function GalleryStateRow({
   selected,
   onSelect,
 }: GalleryStateRowProps): JSX.Element {
-  // Mirrors WorktreeItem's unread wiring: hover/focus on the blue dot anchors
-  // the real ChatPreviewPopover (here fed with sample rows instead of live
-  // chat tails).
   const [unreadAnchorRect, setUnreadAnchorRect] = useState<DOMRect | null>(
     null,
   );
@@ -183,13 +166,9 @@ function GalleryStateRow({
         heading={`Unread ${CHAT_UNIT_LABEL_PLURAL}`}
       />
     ) : undefined;
-  // Early access (the focused status model): "Rename", as the sidebar reads.
   const actions = demoRowActions(state, statusModel === 'focused');
   return (
     <Fragment>
-      {/* `sidebar-instant-interactions` zeroes descendant transitions, exactly
-          like the real sidebar's <aside> wrapper — hover reveal is 0ms. The
-          frame, menu, and hover buttons are the sidebar's own. */}
       <div
         data-testid={`gallery-row-${state.id}`}
         className="sidebar-instant-interactions min-w-0"
@@ -256,9 +235,7 @@ function persistPriority(entries: string[]): void {
       LEADING_PRIORITY_STORAGE_KEY,
       JSON.stringify(entries),
     );
-  } catch {
-    // Dev-only convenience persistence; losing it is harmless.
-  }
+  } catch {}
 }
 
 interface SortablePriorityRowProps {
@@ -266,7 +243,6 @@ interface SortablePriorityRowProps {
   children: ReactNode;
 }
 
-/** Same sortable-row shape CustomizeSidebarModal uses. */
 function SortablePriorityRow({
   id,
   children,
@@ -313,12 +289,6 @@ function buildPriorityProposalText(entries: string[]): string {
   return lines.join('\n');
 }
 
-/**
- * Drag-to-reorder proposal list for the leading-icon priority chain. This is
- * a design scratchpad: it persists to localStorage and can be copied as text,
- * but does NOT rewire `WorktreeRow` — the row's real chain stays in code
- * until a chosen order is implemented.
- */
 function LeadingPriorityCard(): JSX.Element {
   const [entries, setEntries] = useState<string[]>(readStoredPriority);
   const [copied, setCopied] = useState(false);
@@ -355,9 +325,7 @@ function LeadingPriorityCard(): JSX.Element {
         setCopied(true);
         window.setTimeout(() => setCopied(false), 1500);
       })
-      .catch(() => {
-        // Clipboard denied — nothing to do in a dev tool.
-      });
+      .catch(() => {});
   }, [entries]);
 
   const dividerIndex = entries.indexOf(NOT_PROMOTED_DIVIDER_ID);
@@ -466,12 +434,9 @@ function LeadingPriorityCard(): JSX.Element {
 }
 
 export function WorktreeStateGalleryPage(): JSX.Element {
-  // Rows follow the same early-access switch as the real sidebar, so the page
-  // shows the status model the user would see.
   const statusModel = useLabsExperimentEnabled('sidebar')
     ? 'focused'
     : 'classic';
-  // Clicking a row selects it, as in the sidebar.
   const [selectedId, setSelectedId] = useState<string | null>(null);
   return (
     <section

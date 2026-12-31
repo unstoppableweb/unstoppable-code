@@ -12,7 +12,6 @@ export interface SelectionCheckboxProps {
   readonly testId?: string;
 }
 
-/** The shared `Checkbox`, mixed while some rows are selected. */
 export function SelectionCheckbox({
   state,
   label,

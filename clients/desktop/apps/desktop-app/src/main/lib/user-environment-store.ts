@@ -59,11 +59,6 @@ let writeQueue: Promise<void> = Promise.resolve();
 let pendingUncertainGenerationBaseline: string | null | undefined;
 const reconciledCommitListeners = new Set<() => Promise<void> | void>();
 
-/**
- * Subscribe to post-uncertain-save reconciliation so active runtimes
- * (injection cache, delegations, Ollama sessions) refresh immediately on an
- * uncertain outcome or whenever a late-finishing daemon install is observed.
- */
 export function onEnvironmentConfigReconciledCommit(
   listener: () => Promise<void> | void,
 ): () => void {
@@ -77,18 +72,10 @@ async function notifyActiveRuntimeRefresh(): Promise<void> {
   for (const listener of Array.from(reconciledCommitListeners)) {
     try {
       await listener();
-    } catch {
-      // Best-effort runtime refresh must never break environment reads or errors.
-    }
+    } catch {}
   }
 }
 
-/**
- * Called by both async (`readCurrentEnvironmentConfigFile`) and sync
- * (`user-environment-runtime.ts`) readers of `<secure>/environments.json` so a
- * late-finishing daemon install after an uncertain reply reseeds the vault
- * mirror and refreshes active runtimes strictly once without replaying writes.
- */
 export function noteObservedEnvironmentConfigGeneration(
   generation: string,
 ): void {
@@ -102,7 +89,6 @@ export function noteObservedEnvironmentConfigGeneration(
   }
 }
 
-/** The submitted config breaks a rule the user can fix; not a defect. */
 export class EnvironmentConfigValidationError extends Error {
   constructor(message: string) {
     super(message);
@@ -399,8 +385,6 @@ async function readEnvironmentConfigDataWithGeneration(
           fromLegacyEnvironmentConfig: false,
         };
       } catch {
-        // Another concurrent reader or save may have already migrated
-        // `<secure>/environments.json` and caused our CAS to conflict.
         const raced = await readCurrentEnvironmentConfigFile(now);
         if (raced.status === 'current') {
           return {
@@ -418,9 +402,6 @@ async function readEnvironmentConfigDataWithGeneration(
     };
   }
 
-  // Another concurrent reader may have migrated and removed
-  // `<data>/environments.json` between our initial read and checking legacy.
-  // Re-read the canonical file before falling through to v1 or defaults.
   const migratedAfterLegacy = await readCurrentEnvironmentConfigFile(now);
   if (migratedAfterLegacy.status === 'current') {
     return {
@@ -461,7 +442,6 @@ async function readEnvironmentConfigDataWithGeneration(
   };
 }
 
-/** Plaintext for main's own consumers; never reply with it over IPC. */
 export async function readEnvironmentConfig(): Promise<{
   data: EnvironmentConfigData;
   encryptionAvailable: boolean;
@@ -472,17 +452,11 @@ export async function readEnvironmentConfig(): Promise<{
   };
 }
 
-/** The reply form: values marked secret are stored-secret values. */
 export async function readEnvironmentConfigView(): Promise<LoadEnvironmentConfigSuccessResponse> {
   const { data, encryptionAvailable } = await readEnvironmentConfig();
   return { data: projectEnvironmentConfig(data), encryptionAvailable };
 }
 
-/**
- * Saves a config whose kept stored secrets resolve against the config on
- * disk, inside the write queue, routes the write through core-daemon, and
- * replies with the saved view.
- */
 export async function writeEnvironmentConfig(
   next: EnvironmentConfigView,
 ): Promise<SaveEnvironmentConfigSuccessResponse> {
@@ -560,38 +534,18 @@ async function persistEnvironmentConfigUnlocked(
   try {
     saved = await saveEnvironmentConfigInDaemon(params);
   } catch (error) {
-    // If the save outcome is uncertain (lost reply, timeout, lease expiry/move
-    // after install, or post-install directory flush failure), inspect the
-    // canonical file without replaying the write. If disk already moved to a
-    // new generation, reseed the daemon's vault mirror and refresh active
-    // runtimes immediately; otherwise arm late reconciliation so an in-flight
-    // async replacement that finishes shortly afterward is still reconciled.
     if (isUncertainSaveError(error)) {
-      // Arm late-install detection synchronously BEFORE any await so both the
-      // immediate reconciliation read and any concurrent reader observe and
-      // consume the same pending baseline strictly once (reseeding the vault
-      // mirror and triggering runtime refresh). Never await runtime refresh
-      // (which may call a stalled daemon RPC such as Ollama) while holding
-      // `writeQueue`; listeners still invalidate the sync injection cache
-      // synchronously before their first await.
       pendingUncertainGenerationBaseline = options.expectedGeneration;
       await readCurrentEnvironmentConfigFile(new Date().toISOString()).catch(
         () => null,
       );
       if (pendingUncertainGenerationBaseline !== undefined) {
-        // Disk has not yet advanced past the baseline: refresh active runtimes
-        // immediately (without blocking `writeQueue`) while keeping late
-        // reconciliation armed for subsequent async and sync reads.
         void notifyActiveRuntimeRefresh();
       }
     }
     throw error;
   }
   pendingUncertainGenerationBaseline = undefined;
-  // Core-daemon is the sole writer of `<secure>/environments.json` (saves and
-  // both legacy migrations). Refresh the daemon's `user-environment-secrets`
-  // vault mirror immediately so daemon-composed launches observe the new
-  // generation without waiting for the next attach.
   void daemonCredentialRoute.seedFamily('user-environment-secrets');
 
   return {

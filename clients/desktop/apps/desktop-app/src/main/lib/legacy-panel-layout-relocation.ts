@@ -4,20 +4,12 @@ import { CanopyOperationError } from '@canopy/core-runtime';
 import { migratePanelLayout } from '@canopy/protocol/panels';
 import { isErrnoException } from './type-guards';
 
-/**
- * Legacy tree migrations in Electron main (app-managed workspace moves, Code
- * Review namespace reconciliation) never move, copy, publish or remove a
- * worktree's `panel-layout.json`: core-daemon is its sole writer and deleter
- * (CAN-9905). A layout found in a legacy tree is left where it is and copied
- * into its destination scope through `core.panelLayout.worktree.save`.
- */
 export const PANEL_LAYOUT_FILE_NAME = 'panel-layout.json';
 
 export function isPanelLayoutFileName(name: string): boolean {
   return name.toLowerCase() === PANEL_LAYOUT_FILE_NAME;
 }
 
-/** A `worktree-data/<key>/panel-layout.json` path, relative to a workspace root. */
 export function isWorktreePanelLayoutPath(relativePath: string): boolean {
   const parts = relativePath.split(/[\\/]/);
   return (
@@ -27,11 +19,6 @@ export function isWorktreePanelLayoutPath(relativePath: string): boolean {
   );
 }
 
-/**
- * Whether `path` (a directory, or a file) holds a `panel-layout.json` within
- * `depth` levels. Links are not followed. An unreadable directory answers
- * true, so a caller that must not move layouts keeps it in place.
- */
 export async function treeHoldsPanelLayout(
   path: string,
   depth = 3,
@@ -71,13 +58,6 @@ function isUnboundBrowserPanel(panel: unknown): boolean {
   );
 }
 
-/**
- * A copy without legacy unbound Browser placeholders, which the validator
- * rejects. Binding them needs the renderer's browser state, which main does
- * not read; the renderer rebinds every preserved browser session with no
- * panel into the restored grid, so dropping the placeholder keeps the rest
- * of the user's grid instead of stranding the whole file.
- */
 function withoutUnboundBrowserPlaceholders(node: unknown): unknown {
   if (Array.isArray(node)) return node.map(withoutUnboundBrowserPlaceholders);
   if (!isRecord(node)) return node;
@@ -103,19 +83,10 @@ function withoutUnboundBrowserPlaceholders(node: unknown): unknown {
 }
 
 export type LegacyPanelLayoutRelocation =
-  /** The daemon saved it into the destination scope. */
   | 'migrated'
-  /** The destination already has a layout, so it wins. */
   | 'destination-present'
-  /** The legacy file is not a regular readable layout the daemon accepts. */
   | 'unusable';
 
-/**
- * Copies one legacy `panel-layout.json` into `(projectId, worktreeId)`
- * through core-daemon when that scope has no layout yet. Never writes, moves
- * or removes the legacy file. Rejects when the daemon could not answer, so
- * the caller keeps its migration pending and retries on a later launch.
- */
 export async function relocateLegacyPanelLayoutThroughDaemon(
   legacyFilePath: string,
   projectId: string,

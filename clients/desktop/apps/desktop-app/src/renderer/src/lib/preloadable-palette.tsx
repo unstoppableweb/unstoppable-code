@@ -66,7 +66,6 @@ export function preloadablePalette<Props extends { onClose: () => void }>(
 
   function start(number: 0 | 1): PaletteAttempt<Props> {
     const importer = number === 0 ? importPalette : retryImport;
-    // Publish the attempt before the importer can settle, even if it throws.
     const promise = Promise.resolve()
       .then(importer)
       .then(
@@ -77,7 +76,6 @@ export function preloadablePalette<Props extends { onClose: () => void }>(
         (error: unknown) => {
           load = { phase: 'failed', attempt };
           const failure = new PaletteImportError(error);
-          // Idle failures settle quietly. A mounted palette throws to its boundary.
           return {
             default: function FailedPalette(): never {
               throw failure;
@@ -88,7 +86,6 @@ export function preloadablePalette<Props extends { onClose: () => void }>(
     const attempt: PaletteAttempt<Props> = {
       number,
       promise,
-      // React can replay this initializer. Its attempt never changes.
       component: lazy(() => promise),
     };
     load = { phase: number === 0 ? 'loading' : 'retrying', attempt };
@@ -147,7 +144,6 @@ export function preloadablePalette<Props extends { onClose: () => void }>(
   }
 
   async function preload(): Promise<void> {
-    // An unreadable speculative chunk would trip the origin-wide fail-safe.
     if (isRendererSchemeUrl(window.location.href)) return;
     if (load.phase === 'idle') {
       await start(0).promise;

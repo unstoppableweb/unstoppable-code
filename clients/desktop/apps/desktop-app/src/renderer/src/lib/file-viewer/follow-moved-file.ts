@@ -2,8 +2,10 @@ import { fileViewerKey } from '@canopy/app-state';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type { RemoteControlFileReadPayload } from '@canopy/protocol/remote-control/shell';
 import { waitForChatScopeLive } from '@/stores/chat/slices/revisioned';
+import { isAcceptedFilePick, saveMovedFilePick } from '@/stores/chat/tab-utils';
 import type { ChatTab } from '@/stores/chat/types';
 import { worktreeKey } from '@/stores/chat/utils';
+import { relabelFileTabs } from '@/stores/chat/persisted-tabs';
 import { useChatStore } from '@/stores/chatStore';
 import { useFileTabUiStore } from '@/stores/fileTabUiStore';
 import { desktopFileSessionController as controller } from './desktop-file-session-controller';
@@ -20,11 +22,9 @@ interface MovedFile {
   toRelativePath: string;
 }
 
-// As file-reference-paths parses roots: a leading / is always POSIX.
 const isWindowsPath = (path: string): boolean =>
   /^[a-z]:[\\/]/i.test(path) || path.startsWith('\\\\');
 
-/** `path` after `from` (a file or folder) moved to `to`, or null. */
 function movedPath(path: string, from: string, to: string): string | null {
   const fold = (value: string): string =>
     isWindowsPath(from) ? value.replace(/\\/g, '/').toLowerCase() : value;
@@ -35,7 +35,6 @@ function movedPath(path: string, from: string, to: string): string | null {
 
 const nameOf = (path: string): string => path.split(/[\\/]/).pop() ?? path;
 
-/** The open file tabs at or under the moved path. */
 function tabsUnder(moved: MovedFile): Array<ChatTab & { filePath: string }> {
   const tabs =
     useChatStore.getState().worktreeChats[worktreeKey(moved)]?.tabs ?? [];
@@ -48,11 +47,6 @@ function tabsUnder(moved: MovedFile): Array<ChatTab & { filePath: string }> {
   );
 }
 
-/**
- * Only clean tabs follow a move (CAN-6540), so no unsaved draft ever has to
- * move. With Auto Save on, unsaved changes are saved where they are first;
- * otherwise, or when a save fails, the move is refused.
- */
 async function saveOrRefuse(moved: MovedFile): Promise<void> {
   const { source, toRoot, toRelativePath } = moved;
   const parent = (path: string): string =>
@@ -73,7 +67,6 @@ async function saveOrRefuse(moved: MovedFile): Promise<void> {
       throw refusal(tab.filePath);
     if (!(await controller.saveTab(tab.id)) || controller.isDirty(tab.id)) {
       const session = controller.getSession(tab.id);
-      // The write can succeed while an edit typed during it leaves it dirty.
       if (session && session.status !== 'error' && !session.saveConflict)
         throw refusal(tab.filePath);
       throw new Error(
@@ -81,12 +74,19 @@ async function saveOrRefuse(moved: MovedFile): Promise<void> {
       );
     }
   }
-  // A tab checked above can be edited while a later save is awaited.
   const edited = tabsUnder(moved).find((tab) => controller.isDirty(tab.id));
   if (edited) throw refusal(edited.filePath);
 }
 
-/** Where each followed tab was, until its viewer switches to the new path. */
+function storedTab(
+  target: { projectId: string; worktreeId: string },
+  tabId: string,
+): ChatTab | undefined {
+  return useChatStore
+    .getState()
+    .worktreeChats[worktreeKey(target)]?.tabs.find(({ id }) => id === tabId);
+}
+
 const followed = new Map<
   string,
   {
@@ -96,15 +96,57 @@ const followed = new Map<
   }
 >();
 
-/**
- * A file tab's viewer switches files here. The controller keeps a tab with
- * unsaved changes on its session, so a followed tab edited after its retarget
- * doesn't switch: main is pointed back at the session's path instead.
- * Answers whether the viewer registered `request`.
- */
+function pointTabAtMovedPath(
+  target: { projectId: string; worktreeId: string },
+  tabId: string,
+  before: ChatTab | undefined,
+  movedFrom: string,
+  absolutePath: string,
+  fileDiffContext?: ChatTab['fileDiffContext'],
+): void {
+  const scope = worktreeKey(target);
+  useChatStore.setState((state) => {
+    const chats = state.worktreeChats[scope];
+    const tab = chats?.tabs.find((candidate) => candidate.id === tabId);
+    if (
+      !chats ||
+      !tab ||
+      tab.kind !== 'file' ||
+      (tab.filePath !== absolutePath &&
+        (tab.filePath !== movedFrom ||
+          (tab !== before && !isAcceptedFilePick(before, tab))))
+    )
+      return {};
+    return {
+      worktreeChats: {
+        ...state.worktreeChats,
+        [scope]: {
+          ...chats,
+          tabs: relabelFileTabs(
+            chats.tabs.map((candidate) => {
+              if (candidate.id !== tabId) return candidate;
+              const moved = {
+                ...candidate,
+                filePath: absolutePath,
+                description: absolutePath,
+                ...(fileDiffContext === undefined ? {} : { fileDiffContext }),
+              };
+              if (candidate.filePath !== absolutePath)
+                delete moved.pendingFilePick;
+              else saveMovedFilePick(moved);
+              return moved;
+            }),
+          ),
+        },
+      },
+    };
+  });
+}
+
 export function registerFileTab(
   tabId: string,
   request: RemoteControlFileReadPayload,
+  shownPath: string,
 ): boolean {
   const previous = controller.getFileKey(tabId);
   const key = controller.registerTab(tabId, request);
@@ -113,7 +155,8 @@ export function registerFileTab(
     return true;
   }
   const back = followed.get(tabId);
-  if (back)
+  if (back) {
+    const before = storedTab(back.target, tabId);
     void useChatStore
       .getState()
       .retargetFileTab(
@@ -127,14 +170,22 @@ export function registerFileTab(
         },
         back.target,
       )
+      .then((accepted) => {
+        if (accepted)
+          pointTabAtMovedPath(
+            back.target,
+            tabId,
+            before,
+            shownPath,
+            back.absolutePath,
+            back.fileDiffContext,
+          );
+      })
       .catch(reportClientAppError);
+  }
   return false;
 }
 
-/**
- * Resolves once main's commit shows the tab on `path` (or the tab is gone),
- * so the next queued move starts from the path its viewer registers.
- */
 function tabCommitted(
   scope: string,
   tabId: string,
@@ -154,8 +205,6 @@ function tabCommitted(
       unsubscribe();
       resolve();
     };
-    // shortcut: a commit later than this lets the next move start early;
-    // raise it if main's commits ever lag replies that long.
     const timer = setTimeout(finish, 15_000);
     unsubscribe = useChatStore.subscribe(() => {
       if (settled()) finish();
@@ -163,7 +212,6 @@ function tabCommitted(
   });
 }
 
-/** Points the clean tabs at the moved file; their viewers reopen it there. */
 async function follow(moved: MovedFile): Promise<void> {
   const { projectId, worktreeId, source, toRoot, toRelativePath } = moved;
   const target = { projectId, worktreeId };
@@ -175,7 +223,6 @@ async function follow(moved: MovedFile): Promise<void> {
     toRelativePath.split('/').join(separator);
   await Promise.all(
     tabsUnder(moved).map(async (tab) => {
-      // Edited during the disk move: it stays on its path, as before.
       if (controller.isDirty(tab.id)) return;
       const absolutePath = movedPath(
         tab.filePath,
@@ -185,7 +232,6 @@ async function follow(moved: MovedFile): Promise<void> {
       if (absolutePath === null) return;
       const diff = tab.fileDiffContext;
       const diffPath =
-        // A turn diff compares Git trees pinned to the old path.
         diff &&
         diff.source !== 'turn' &&
         (diff.repoId ?? source.root.repoId) === source.root.repoId
@@ -197,6 +243,8 @@ async function follow(moved: MovedFile): Promise<void> {
           absolutePath: tab.filePath,
           fileDiffContext: diff,
         });
+      const before = storedTab(target, tab.id);
+      const movedFrom = tab.filePath;
       const accepted = await useChatStore.getState().retargetFileTab(
         tab.id,
         {
@@ -216,17 +264,31 @@ async function follow(moved: MovedFile): Promise<void> {
         },
         target,
       );
-      if (accepted)
+      if (accepted) {
+        pointTabAtMovedPath(
+          target,
+          tab.id,
+          before,
+          movedFrom,
+          absolutePath,
+          diff && diffPath !== null
+            ? {
+                ...diff,
+                path: diffPath,
+                ...(toRoot.repoId === source.root.repoId
+                  ? {}
+                  : { repoId: toRoot.repoId }),
+              }
+            : undefined,
+        );
         await tabCommitted(worktreeKey(target), tab.id, absolutePath);
+      }
     }),
   );
 }
 
-// Files-tree moves run one at a time, each after the last one's tabs have
-// followed, so a quick rename onward starts from the paths main committed.
 let queue: Promise<unknown> = Promise.resolve();
 
-/** Runs a Files-tree rename or move; its clean open file tabs follow it. */
 export function moveWithFileTabs<T>(
   moved: MovedFile,
   mutate: () => Promise<T>,
@@ -235,7 +297,6 @@ export function moveWithFileTabs<T>(
     await saveOrRefuse(moved);
     return mutate();
   });
-  // A refused or failed move reaches the caller; either way the next runs.
   queue = moving.then(
     () => follow(moved).catch(reportClientAppError),
     () => undefined,

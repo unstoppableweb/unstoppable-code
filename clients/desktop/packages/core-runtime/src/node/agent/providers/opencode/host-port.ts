@@ -1,7 +1,3 @@
-/*
- * What the OpenCode provider runtime asks of the host process
- * (CAN-9909, Lane 3 PR 6).
- */
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import type {
   ChatTabPluginSelections,
@@ -59,6 +55,7 @@ export interface OpenCodeExecutionRuntimeHandle {
   spawnProcess: ProviderHostType<'providerProcessSpawner'>;
   processOwner: OpenCodeProcessOwner;
   env: NodeJS.ProcessEnv;
+  projectVariableNames?: readonly string[];
   providerConfig: Record<string, unknown>;
   generation: number;
   signal: AbortSignal;
@@ -120,6 +117,7 @@ export interface OpenCodeHostPort {
     readonly deferredToolsReloadCoordinator: ProviderDeferredToolsReloadCoordinator;
   };
   readonly mcp: {
+    sessionRouteToken?(): string;
     getMcpHttpProxyService(): ProviderMcpHttpProxyService;
     getStdioMcpBroker(): Promise<ProviderStdioMcpBroker>;
     readonly validateOpenCodeMcpSchema: ProviderHostType<'openCodeMcpSchemaValidator'>;
@@ -201,7 +199,7 @@ export interface OpenCodeHostPort {
     buildLocalMemoryPromptNudge(
       enabled: boolean,
       privateMemory?: boolean,
-    ): string | undefined;
+    ): string | undefined | Promise<string | undefined>;
     chatVisualsPromptEligible(
       harness: 'claude' | 'codex' | 'cursor' | 'opencode' | 'antigravity',
       surface: 'worktree' | 'cowork',

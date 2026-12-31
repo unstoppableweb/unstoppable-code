@@ -9,7 +9,6 @@ const id = z.string().min(1).max(512);
 const count = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const positive = count.min(1);
 
-/** A broker dispatch names a pending generation. Its task, route and approval stay with the daemon. */
 export const WorkerAgentDelegationRefSchema = z
   .strictObject({
     runtimeGeneration: positive,
@@ -39,17 +38,14 @@ export type WorkerAgentDelegationRef = z.output<
 const runIdentity = {
   subagentRunId: id,
   delegationId: id,
-  /** Generations start at 1 when the broker spawns a delegate. */
   runGeneration: positive,
   harnessId: z.string().min(1).max(64),
 };
 const materialization = {
-  /** A `worker.catalog.materialize` result (CAN-4123) for the child's overlay; null or absent until a launch carries one. */
   materializationId: id.nullable().optional(),
 };
 const dispatch = {
   delegationRef: WorkerAgentDelegationRefSchema.optional(),
-  /** Stop only the matching live dispatch. Never an instruction to start. */
   cancel: z.literal(true).optional(),
 };
 
@@ -70,10 +66,6 @@ export function subagentRunParamsSchema(
       ...runIdentity,
       scope: scopeSchema,
       ...materialization,
-      /**
-       * The portable launch inside the serving daemon. An owner sends a
-       * delegation reference instead and cannot supply its own approval.
-       */
       launch: launchSchema.optional(),
       ...dispatch,
     })
@@ -98,7 +90,6 @@ export function subagentRunParamsSchema(
     );
 }
 
-/** The runner the daemon's subagent harness serves; every other runner keeps its existing path. */
 export const DAEMON_SUBAGENT_RUNNER = {
   harnessId: 'codex',
   providerType: 'codex',
@@ -107,7 +98,6 @@ export const DAEMON_SUBAGENT_RUNNER = {
   adapterVersion: '1',
 } as const;
 
-/** What the daemon reads to admit a broker generation (CAN-9909). */
 export interface DaemonSubagentCandidate {
   readonly resumeSessionId?: string;
   readonly parent: {
@@ -136,14 +126,6 @@ export interface DaemonSubagentCandidate {
   };
 }
 
-/**
- * Whether the daemon serves this child (CAN-9909): a fresh, native,
- * read-only Codex child at depth 0 in the parent's shared worktree, on the
- * parent turn's own model, with no overlay, capability, credential, write
- * path or nesting. Electron main routes by this before it starts anything,
- * and the daemon refuses anything else. Never a retry rule: a child the
- * daemon refuses is not re-run elsewhere.
- */
 export function daemonServesSubagent(
   candidate: DaemonSubagentCandidate,
   parentModelId: string | null,
@@ -174,18 +156,12 @@ export function daemonServesSubagent(
   );
 }
 
-/** Bounds of what a daemon child returns to its parent; past them it is marked truncated. */
 export const WORKER_AGENT_SUBAGENT_OUTPUT_LIMITS = {
   items: 64,
   itemChars: 4_096,
   finalTextChars: 32_768,
 } as const;
 
-/**
- * What a daemon-served child answered (CAN-9909): its text and reasoning in
- * order, and its final answer. Never tool input or output, paths or
- * provider errors.
- */
 export const WorkerAgentSubagentOutputSchema = z.strictObject({
   finalText: z.string().max(WORKER_AGENT_SUBAGENT_OUTPUT_LIMITS.finalTextChars),
   items: z

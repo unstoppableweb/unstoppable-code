@@ -38,12 +38,6 @@ function identityKey(identity: ArchivedStepLogIdentity): string {
   ].join('\0');
 }
 
-/**
- * Reads one archived step log through the container-scoped archive transport.
- * Only a busy refusal is retried. Once read, an archived log is immutable and
- * never follows live output. Live runs use `useStepLogInterest` instead; an
- * archived detail must never reach `window.pipelines.readStepLog`.
- */
 export function useArchivedStepLog(
   source: ArchivedPipelineSource | undefined,
   identity: ArchivedStepLogIdentity | null,
@@ -104,8 +98,6 @@ export function useArchivedStepLog(
       } catch (error) {
         if (cancelled) return;
         const refusal = resolveIpcOperationFailure(error);
-        // Remote Control v32 carries only status and retry advice. Preserve
-        // the specific operation code whenever the local host supplied one.
         const busy =
           refusal?.code === 'core.archive.execution.busy' ||
           (refusal?.code === undefined &&
@@ -169,7 +161,6 @@ export function archivedStepLogMessage(
 export function archivedStepLogFooter(
   view: ArchivedStepLogView,
 ): string | undefined {
-  // The byte count describes the original prefix, including CRLF separators.
   return view.truncatedBytes === undefined
     ? undefined
     : `Log truncated - showing the first ${Math.ceil(view.truncatedBytes / 1024)} KB`;

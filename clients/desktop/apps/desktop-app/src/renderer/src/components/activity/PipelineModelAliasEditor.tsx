@@ -6,16 +6,6 @@ import { parseAgentRouteModelId } from '@canopy/protocol/agents';
 import { AgentAliasModelFields } from '@canopy/ui-shared/components';
 import { resolvePipelineModelAliasLenient } from '@canopy/pipeline-interop';
 import { MODEL_PRESET_LABEL } from '@canopy/ui-shared/lib/model-preset-labels';
-// ---------------------------------------------------------------------------
-// Per-alias editor used by `PipelineModelAliasesSection`.
-//
-// Renders a single `PipelineModelAlias` as a collapsible card that lets the
-// user customize the model choice for a run (inline model or a local Agent),
-// reset to the pipeline defaults, or clear a custom value. Reset/clear always
-// write a `{ mode: 'reset' }` marker — never a key deletion — so a stored
-// per-pipeline preference can be forced back to the pipeline default (see the
-// reset tombstone contract).
-// ---------------------------------------------------------------------------
 
 import { useMemo, useState, useSyncExternalStore, type JSX } from 'react';
 import type {
@@ -93,7 +83,6 @@ export function PipelineModelAliasEditor({
     ? effective.preference.mode
     : null;
 
-  // The field the validation message is about, so it shows under that field.
   const errorField: 'mode' | 'base' | 'plugin' | 'agent' | null =
     validationError === undefined
       ? null
@@ -202,8 +191,6 @@ export function PipelineModelAliasEditor({
   }
 
   function handleResetOrClear(): void {
-    // Both reset-to-defaults and clear-custom-value write a reset tombstone so
-    // a stored per-pipeline preference cannot silently reapply.
     onChange({ mode: 'reset' });
   }
 

@@ -20,14 +20,10 @@ import {
 } from '@canopy/ui-shared/components';
 
 interface PrMergeMultiRepoModalProps {
-  /** Freshly verified per-repo PR state for every repo with an open PR. */
   repos: MergePrVerifiedRepo[];
-  /** True while GitHub is refreshing the per-repo merge state. */
   isChecking: boolean;
-  /** True when the fresh GitHub check could not be completed. */
   checkFailed: boolean;
   isSubmitting: boolean;
-  /** Confirm with the repo ids the user chose to merge. */
   onConfirm: (repoIds: string[]) => void;
   onRetry: () => void;
   onClose: () => void;
@@ -42,12 +38,6 @@ function blockedReasonLabel(
   return 'Not mergeable';
 }
 
-/**
- * Per-repo merge picker shown when a multi-repo worktree has more than one open
- * PR. Each mergeable repo can be toggled; non-mergeable repos are shown but not
- * selectable. Unresolved-comment counts are surfaced inline so the confirm acts
- * as the unresolved-comment acknowledgement for the selected repos.
- */
 export const PrMergeMultiRepoModal = memo(function PrMergeMultiRepoModal({
   repos,
   isChecking,
@@ -87,8 +77,6 @@ export const PrMergeMultiRepoModal = memo(function PrMergeMultiRepoModal({
     });
   }, []);
 
-  // Per the merge queue setting, a merge queue PR either opens a chat or is
-  // added to the queue directly.
   const mergeQueueNote = useMemo((): string | null => {
     const queueRepos = repos.filter((repo) => repo.usesMergeQueue === true);
     const chatCount = queueRepos.filter(
@@ -185,7 +173,7 @@ export const PrMergeMultiRepoModal = memo(function PrMergeMultiRepoModal({
                         data-testid={`pr-merge-multi-repo-checkbox-${repo.repoName}`}
                       />
                       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                        <span className="truncate font-semibold">
+                        <span className="truncate font-medium">
                           {repo.repoName}
                         </span>
                         <span className="self-start">

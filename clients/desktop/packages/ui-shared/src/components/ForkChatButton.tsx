@@ -9,11 +9,6 @@ export interface ForkChatButtonProps extends Pick<
   'aria-controls' | 'aria-describedby' | 'aria-expanded'
 > {
   readonly ariaLabel: string;
-  /**
-   * The web chat header's request for the 44px touch floor on a coarse
-   * pointer. Both looks render the shared `Button`, whose coarse-pointer hit
-   * area already reaches it, so nothing more is drawn.
-   */
   readonly coarsePointerTarget?: boolean;
   readonly dataTestId?: string;
   readonly disabled?: boolean;
@@ -49,8 +44,6 @@ export function ForkChatButton({
         onClick={onClick}
         {...ariaAttributes}
       >
-        {/* Split, turned a quarter right, reads as one line forking into
-              two (ChatGPT's "Fork from here"). */}
         <span className="inline-flex rotate-90" aria-hidden="true">
           <ForkSplitIcon size="sm" />
         </span>

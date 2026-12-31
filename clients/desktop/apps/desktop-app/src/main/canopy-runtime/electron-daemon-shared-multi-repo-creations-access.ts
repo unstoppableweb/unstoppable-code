@@ -20,15 +20,6 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
 import { getDaemonOwnerSession } from './electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
-/**
- * Electron main's daemon access client for
- * `core.workspace.sharedMultiRepo.getCreation` and
- * `core.workspace.sharedMultiRepo.listCreations` (CAN-9912).
- *
- * Routed to `core-daemon` on macOS, Linux, and Windows (`win32: true`) from
- * `apps/desktop-app/src/main/ipc/org-shared-multi-repo.ts`, failing closed
- * without in-process fallback when the daemon or operation is unavailable.
- */
 export const DAEMON_SHARED_MULTI_REPO_CREATIONS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {

@@ -1,13 +1,3 @@
-/**
- * Per-worktree pipeline documents for the cloud inventory sync (CAN-2830).
- *
- * Project pipelines are discovered from each worktree checkout, so one
- * `pipelines` document exists per `(project, worktree)` and is keyed with
- * {@link buildWorktreeInventoryScopeKey}. The payload is exactly what the
- * live `portal.pipeline.list` command returns for that worktree: the same
- * reader and the same byte-budget fit, so the web renders one shape whether
- * it came from the store or from Remote Control.
- */
 import {
   buildWorktreeInventoryScopeKey,
   type DesktopInventoryPayloadMap,
@@ -45,31 +35,14 @@ export interface WorktreePipelineInventoryDocument {
 export interface WorktreePipelineInventoryRead {
   documents: WorktreePipelineInventoryDocument[];
   nonPersonalWorkspaceIds: string[];
-  /**
-   * True only when every workspace loaded and every worktree's discovery
-   * succeeded. The sync service turns a scope's absence into a cloud
-   * removal, so an incomplete read must never be mistaken for authoritative
-   * absence: documents that did read still push, removals wait.
-   */
   complete: boolean;
 }
 
-/**
- * Every worktree's pipeline list, with strict discovery so a read error is
- * reported (`complete: false`) rather than synced as an empty list, and a
- * discovery bound is reported as a truncated payload.
- */
 export function listWorktreePipelineInventoryDocuments(): Promise<WorktreePipelineInventoryRead> {
   return runWithW5Caller('background:inventory-sync', readInventoryDocuments);
 }
 
 async function readInventoryDocuments(): Promise<WorktreePipelineInventoryRead> {
-  // One snapshot: the items and the authority of the very reads they came
-  // from (the workspace index and every workspace.json / worktrees.json).
-  // The sidebar reads an unreadable or partly malformed file as whatever it
-  // could recover so the app keeps working; here absence becomes cloud
-  // removals, so only reads that were authoritative (present and fully
-  // valid, or absent) can prove that a worktree is gone.
   const {
     file: { items, warnings },
     authority,
@@ -81,9 +54,6 @@ async function readInventoryDocuments(): Promise<WorktreePipelineInventoryRead> 
     (!warnings || warnings.length === 0);
   const documents: WorktreePipelineInventoryDocument[] = [];
   const nonPersonalWorkspaceIds: string[] = [];
-  // The stored list and stored definitions are the same for every worktree,
-  // so this pass reads them once. It lives only for this read: it holds the
-  // parsed definitions and would otherwise serve stale ones.
   const pipelineListPass = createStrictPipelineListPass();
   for (const item of items) {
     if (!('worktrees' in item)) continue;
@@ -106,8 +76,6 @@ async function readInventoryDocuments(): Promise<WorktreePipelineInventoryRead> 
     }
     for (const worktree of item.worktrees) {
       try {
-        // The sidebar was read once above; the target is derived from that
-        // item rather than resolved again per worktree.
         const { pipelines, truncated } = await listPipelinesStrict(
           pipelineListTargetFor(item, worktree.uuid),
           pipelineListPass,
@@ -117,9 +85,6 @@ async function readInventoryDocuments(): Promise<WorktreePipelineInventoryRead> 
             item.id,
             worktreePublishedIdOfRow(worktree),
           ),
-          // A discovery bound that skipped files is reported exactly like
-          // the byte-budget cut, and sized with it: the store must never
-          // present a partial list as complete.
           payload: fitPipelineListResult(
             pipelines.map((pipeline) => ({
               ...pipeline,

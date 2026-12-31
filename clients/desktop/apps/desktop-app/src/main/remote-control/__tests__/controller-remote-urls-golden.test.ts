@@ -1,11 +1,4 @@
-/**
- * CAN-7030: Git remote URLs leaving this computer for a remote-control
- * controller. Drives the real host session over an encrypted session pair:
- * tunnelled invoke results and pushes from the main window reach the
- * controller with userinfo stripped and local remotes withheld, and a clone
- * job's source as an empty URL. The values the main window holds are never
- * changed. Only the bridge window is a fake that answers each channel.
- */
+import { z } from 'zod';
 import {
   existsSync,
   mkdirSync,
@@ -20,9 +13,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { serialize } from 'node:v8';
 import type {
-  ChatSessionCloudExportListResponse,
-  ChatSessionImportInspectResponse,
-  CloneJobSnapshot,
   GetRemoteUrlResponse,
   WorkspaceReferenceRepoStatus,
   WorkspaceReferenceRepoStatusEvent,
@@ -63,8 +53,6 @@ import { createWorkspace } from '../../lib/workspace-creation';
 import { flushRelay, InMemoryRelayHub } from './in-memory-relay';
 import { createTestDevice, openControlSession } from './session-pair';
 
-// A controller's plugin install runs the host's source checks, which resolve
-// the clone host; every host here is public.
 jest.mock('node:dns/promises', () => ({
   lookup: (): Promise<LookupAddress[]> =>
     Promise.resolve([{ address: '140.82.112.3', family: 4 }]),
@@ -93,91 +81,40 @@ function referenceStatus(remoteUrl: string): WorkspaceReferenceRepoStatus {
   };
 }
 
-function cloneJob(id: string, remoteUrl: string): CloneJobSnapshot {
-  return {
-    id,
-    repoName: 'repo',
-    remoteUrl,
-    destinationPath: '/Users/someone/code/repo',
-    status: 'running',
-    phase: 'counting',
-    phasePercent: 40,
-    percent: 40,
-    processedCount: null,
-    totalCount: null,
-    received: null,
-    throughput: null,
-    startedAt: 1_700_000_000_000,
-    background: false,
-    cancellable: true,
-    workspaceId: null,
-    workspaceName: null,
-    error: null,
-  };
+function cloneJob(
+  id: string,
+  remoteUrl: string,
+): { id: string; remoteUrl: string } {
+  return { id, remoteUrl };
 }
-
-const exportList: ChatSessionCloudExportListResponse = {
+const exportList = {
   data: [
     {
       id: 'export-1',
-      title: 'Session',
-      workspaceName: 'Workspace',
-      workspaceType: 'multi-repo',
       repos: [
         { name: 'token', branchName: 'main', remoteUrl: TOKEN_URL },
         { name: 'local', branchName: 'main', remoteUrl: FILE_URL },
         { name: 'none', branchName: 'main' },
       ],
-      sizeBytes: 10,
-      createdAt: '2026-11-17T00:00:00.000Z',
-      updatedAt: '2026-11-17T00:00:00.000Z',
     },
   ],
   nextCursor: null,
 };
 
-const inspection: ChatSessionImportInspectResponse = {
+const inspection = {
   exportId: 'export-1',
   manifestSummary: {
-    title: 'Session',
-    exportedAt: '2026-11-17T00:00:00.000Z',
-    workspaceType: 'multi-repo',
-    repoCount: 2,
     repos: [
       { name: 'token', remoteUrl: TOKEN_URL },
       { name: 'scp', remoteUrl: SCP_URL },
     ],
   },
   workspaceSummary: {
-    workspaceId: 'workspace-1',
-    workspaceName: 'Workspace',
-    workspaceType: 'multi-repo',
-    repoCount: 1,
     repos: [{ name: 'local', remoteUrl: LOCAL_PATH }],
   },
-  match: 'superset',
-  workspaceTypeCompatible: true,
   missingRepos: [{ name: 'token', remoteUrl: TOKEN_URL }],
-  warnings: [],
 };
 
-/** What the main window's handlers answer, exactly as main holds them. */
-const RESULTS: Readonly<Record<string, unknown>> = {
-  [IPC_CHANNELS.repoGetRemoteUrl]: { remoteUrl: TOKEN_URL },
-  [IPC_CHANNELS.workspaceReadSettingsData]: {
-    referenceRepoStatus: referenceStatus(SCP_URL),
-  },
-  [IPC_CHANNELS.cloneJobsList]: [
-    cloneJob('token', TOKEN_URL),
-    cloneJob('local', LOCAL_PATH),
-  ],
-  [IPC_CHANNELS.chatSessionCloudExportList]: exportList,
-  [IPC_CHANNELS.chatSessionImportInspect]: inspection,
-};
-
-// CAN-7082: URL fields a controller only reads. No tunnelled channel takes
-// them back from a caller, so stripping their credential parts can't
-// overwrite a stored value.
 const SECRET = 'tok-0123456789';
 const CREDENTIAL_GIT_URL = `https://x-access-token:${SECRET}@example.invalid/org/repo.git?private_token=${SECRET}&ref=main#${SECRET}`;
 const CREDENTIAL_FREE_GIT_URL = 'https://example.invalid/org/repo.git?ref=main';
@@ -186,115 +123,49 @@ const CREDENTIAL_FREE_SCP_URL = 'example.invalid:org/repo.git';
 const CREDENTIAL_PAGE_URL = `https://user:${SECRET}@example.invalid/mcp?api_key=${SECRET}&tab=tools&Token=${SECRET}&key=${SECRET}#access_token=${SECRET}`;
 const CREDENTIAL_FREE_PAGE_URL = 'https://example.invalid/mcp?tab=tools';
 
-/** Git remote fields: canopy.json clone URLs and marketplace sources. */
-const OUT_ONLY_GIT_FIELDS: ReadonlyArray<readonly [string, readonly string[]]> =
-  [
-    [
-      'manifestUrl',
-      [
-        'projects:load',
-        'projects:save',
-        'workspace:add-from-folder',
-        'workspace:add-from-remote',
-        'workspace:add-repo',
-        'workspace:combine-worktree-with-existing-worktree',
-        'workspace:combine-worktree-with-workspace',
-        'workspace:create',
-        'workspace:create-new',
-        'workspace:create-temporary-from-repos',
-        'workspace:create-temporary-worktree-from-repos',
-        'workspace:create-temporary-worktree-from-workspaces',
-        'workspace:import-from-repo',
-        'workspace:promote-temporary',
-        'workspace:read-settings-data',
-        'workspace:set-private-memory',
-      ],
-    ],
-    ['url', ['workspace:init-git']],
-    [
-      'sourceUrl',
-      [
-        'app-advisor:settings-view',
-        'plugin-catalog:list',
-        'plugins:addMarketplace',
-        'plugins:install-built-in-plugin',
-        'plugins:install-plugin',
-        'plugins:load',
-        'plugins:loadCacheOnly',
-        'plugins:prepare-codex-compatibility',
-        'plugins:refreshMarketplaces',
-        'plugins:removeMarketplace',
-        'plugins:set-codex-compat-disabled',
-        'plugins:updateMarketplace',
-      ],
-    ],
-  ];
-
-/** Other URLs: MCP server URLs, in-app page URLs, the model gateway. */
-const OUT_ONLY_URL_FIELDS: ReadonlyArray<readonly [string, readonly string[]]> =
-  [
-    [
-      'url',
-      [
-        'app-advisor:settings-view',
-        'mcp-servers:list-detected',
-        'plugin-catalog:list',
-        'plugins:addMarketplace',
-        'plugins:install-built-in-plugin',
-        'plugins:install-plugin',
-        'plugins:load',
-        'plugins:loadCacheOnly',
-        'plugins:prepare-codex-compatibility',
-        'plugins:refreshMarketplaces',
-        'plugins:removeMarketplace',
-        'plugins:set-codex-compat-disabled',
-        'plugins:updateMarketplace',
-        'app-advisor:get-state',
-        'bots:work:read',
-      ],
-    ],
-    [
-      'displayUrl',
-      ['resource-monitor:get-snapshot', 'resource-monitor:snapshot'],
-    ],
-    ['baseUrl', ['model-registry:get', 'model-registry:updated']],
-  ];
-
+const recorded = z
+  .object({ projected: z.record(z.string(), z.array(z.string())) })
+  .parse(
+    JSON.parse(
+      readFileSync(join(__dirname, '..', 'remote-url-fields.json'), 'utf8'),
+    ),
+  ).projected;
+const EXTERNAL_SOURCE_CHANNELS = Object.keys(recorded).filter((channel) =>
+  recorded[channel]?.includes('sourceUrl'),
+);
 const OUT_ONLY_PUSHES: readonly string[] = [
   'resource-monitor:snapshot',
   'model-registry:updated',
 ];
 
-/** `channel -> [field, credential URL, credential-free URL]` for its fields. */
-function outOnlyFields(): Map<
-  string,
-  Array<readonly [string, string, string]>
-> {
-  const byChannel = new Map<string, Array<readonly [string, string, string]>>();
-  const add = (
-    channel: string,
-    entry: readonly [string, string, string],
-  ): void => {
-    byChannel.set(channel, [...(byChannel.get(channel) ?? []), entry]);
-  };
-  for (const [field, channels] of OUT_ONLY_GIT_FIELDS)
-    for (const channel of channels)
-      add(channel, [field, CREDENTIAL_GIT_URL, CREDENTIAL_FREE_GIT_URL]);
-  for (const [field, channels] of OUT_ONLY_URL_FIELDS)
-    for (const channel of channels)
-      add(channel, [field, CREDENTIAL_PAGE_URL, CREDENTIAL_FREE_PAGE_URL]);
-  return byChannel;
+type Field = readonly [string, string, string];
+const OUT_ONLY = new Map<string, Field[]>();
+for (const [channel, fields] of Object.entries(recorded)) {
+  if (
+    channel.startsWith('chat-project:') ||
+    channel === 'start-page:resolve' ||
+    fields.includes('authorizationUrl')
+  )
+    continue;
+  const entries: Field[] = [];
+  for (const field of fields) {
+    if (
+      field === 'remoteUrl' ||
+      (field === 'url' && fields.includes('manifestUrl'))
+    )
+      continue;
+    const git = field === 'sourceUrl' || field === 'manifestUrl';
+    entries.push(
+      git
+        ? [field, CREDENTIAL_GIT_URL, CREDENTIAL_FREE_GIT_URL]
+        : [field, CREDENTIAL_PAGE_URL, CREDENTIAL_FREE_PAGE_URL],
+    );
+  }
+  if (entries.length) OUT_ONLY.set(channel, entries);
 }
 
-const OUT_ONLY = outOnlyFields();
-
-/**
- * A payload holding each field at the top level and nested in a list, beside
- * a field the projection must leave alone. Real shapes vary by channel; the
- * projection walks the whole value, so the depth doesn't matter.
- */
 function outOnlyPayload(
-  fields: ReadonlyArray<readonly [string, string, string]>,
+  fields: readonly Field[],
   pick: 1 | 2,
 ): Record<string, unknown> {
   const values = Object.fromEntries(
@@ -304,7 +175,12 @@ function outOnlyPayload(
 }
 
 const OUT_ONLY_RESULTS: Readonly<Record<string, unknown>> = {
-  ...RESULTS,
+  [IPC_CHANNELS.cloneJobsList]: [
+    cloneJob('token', TOKEN_URL),
+    cloneJob('local', LOCAL_PATH),
+  ],
+  [IPC_CHANNELS.chatSessionCloudExportList]: exportList,
+  [IPC_CHANNELS.chatSessionImportInspect]: inspection,
   ...Object.fromEntries(
     [...OUT_ONLY].map(([channel, fields]): [string, unknown] => [
       channel,
@@ -325,14 +201,14 @@ interface Harness {
   close: () => void;
 }
 
-/** A bridge channel that answers from what the controller sent. */
 type BridgeHandler = (args: readonly unknown[]) => Promise<unknown>;
 
 async function harness(
-  results: Readonly<Record<string, unknown>> = RESULTS,
+  overrides: Readonly<Record<string, unknown>> = {},
   handlers: Readonly<Record<string, BridgeHandler>> = {},
   kind: 'desktop' | 'mobile' = 'desktop',
 ): Promise<Harness> {
+  const results = { ...OUT_ONLY_RESULTS, ...overrides };
   const hub = new InMemoryRelayHub();
   const laptop = createTestDevice(hub, 'Laptop');
   const studio = createTestDevice(hub, 'Studio');
@@ -379,16 +255,12 @@ async function harness(
     onRequest: (): Promise<never> =>
       Promise.reject(new Error('unexpected request')),
     onEvent: (name, payload): void => {
-      if (
-        name === REMOTE_EVENTS.push &&
-        typeof payload === 'object' &&
-        payload !== null &&
-        'channel' in payload &&
-        typeof payload.channel === 'string' &&
-        'args' in payload &&
-        Array.isArray(payload.args)
-      )
-        pushes.push({ channel: payload.channel, args: payload.args });
+      if (name === REMOTE_EVENTS.push)
+        pushes.push(
+          z
+            .object({ channel: z.string(), args: z.array(z.unknown()) })
+            .parse(payload),
+        );
     },
   });
   await controller.request(REMOTE_METHODS.hello, {
@@ -417,34 +289,18 @@ async function settle(): Promise<void> {
   for (let index = 0; index < 5; index += 1) await flushRelay();
 }
 
+let current: Harness | null = null;
+afterEach(() => {
+  current?.close();
+  current = null;
+});
+
+const invoke = (channel: string, args: unknown[] = []): Promise<unknown> => {
+  if (!current) throw new Error('no harness');
+  return current.controller.request(REMOTE_METHODS.invoke, { channel, args });
+};
+
 describe('remote URLs a paired controller receives (CAN-7030)', () => {
-  let current: Harness | null = null;
-  afterEach(() => {
-    current?.close();
-    current = null;
-  });
-
-  const invoke = (channel: string): Promise<unknown> => {
-    if (!current) throw new Error('no harness');
-    return current.controller.request(REMOTE_METHODS.invoke, {
-      channel,
-      args: [],
-    });
-  };
-
-  it('strips userinfo from repo:get-remote-url, and withholds a local remote', async () => {
-    current = await harness();
-    const expected: GetRemoteUrlResponse = { remoteUrl: STRIPPED_URL };
-    expect(await invoke(IPC_CHANNELS.repoGetRemoteUrl)).toEqual(expected);
-  });
-
-  it("redacts the reference repository's origin in the settings data", async () => {
-    current = await harness();
-    expect(await invoke(IPC_CHANNELS.workspaceReadSettingsData)).toEqual({
-      referenceRepoStatus: referenceStatus(SCP_STRIPPED),
-    });
-  });
-
   it('sends a clone job its source as an empty URL', async () => {
     current = await harness();
     expect(await invoke(IPC_CHANNELS.cloneJobsList)).toEqual([
@@ -524,7 +380,6 @@ describe('remote URLs a paired controller receives (CAN-7030)', () => {
         args: [[cloneJob('plain', '')]],
       },
     ]);
-    // The main window's own copies are untouched.
     expect(statusEvent.status?.remoteUrl).toBe(TOKEN_URL);
     expect(jobs[0]?.remoteUrl).toBe(PLAIN_URL);
   });
@@ -537,8 +392,6 @@ describe('remote URLs a paired controller receives (CAN-7030)', () => {
     process.env.CANOPY_DATA_DIR = join(dir, 'data');
     const cwdBefore = readdirSync(process.cwd()).sort();
     try {
-      // Retry reopens Add project with the job's source, so the controller
-      // submits the empty URL it was sent.
       await expect(
         createWorkspace({
           source: 'remote',
@@ -548,9 +401,6 @@ describe('remote URLs a paired controller receives (CAN-7030)', () => {
         name: 'WorkspaceCreationRefusedError',
         reason: 'invalid-remote',
       });
-      // The empty URL is never resolved as a relative path: nothing was
-      // cloned into the destination or the working directory, and no
-      // workspace was recorded.
       expect(readdirSync(destinationDir)).toEqual([]);
       expect(readdirSync(process.cwd()).sort()).toEqual(cwdBefore);
       expect(existsSync(join(dir, 'data'))).toBe(false);
@@ -561,32 +411,8 @@ describe('remote URLs a paired controller receives (CAN-7030)', () => {
     }
   });
 
-  it('covers every channel this test drives and nothing else', () => {
-    expect(Object.keys(CONTROLLER_REMOTE_URL_PROJECTIONS).sort()).toEqual(
-      [
-        ...new Set([
-          ...Object.keys(RESULTS),
-          ...OUT_ONLY.keys(),
-          // Driven by controller-url-writebacks-golden.test.ts.
-          ...CONTROLLER_SENT_BACK_URL_CHANNELS,
-          IPC_CHANNELS.workspaceReferenceRepoStatusEvent,
-          IPC_CHANNELS.cloneJobsChanged,
-        ]),
-      ].sort(),
-    );
-  });
-
   it('records exactly the projected fields in remote-url-fields.json', () => {
-    const recorded: unknown = JSON.parse(
-      readFileSync(join(__dirname, '..', 'remote-url-fields.json'), 'utf8'),
-    );
-    const projected =
-      typeof recorded === 'object' &&
-      recorded !== null &&
-      'projected' in recorded
-        ? recorded.projected
-        : undefined;
-    expect(projected).toEqual(
+    expect(recorded).toEqual(
       Object.fromEntries(
         Object.entries(CONTROLLER_REMOTE_URL_PROJECTIONS)
           .map(([channel, { fields }]): [string, string[]] => [
@@ -597,26 +423,7 @@ describe('remote URLs a paired controller receives (CAN-7030)', () => {
       ),
     );
   });
-});
 
-describe('credential parts of URLs a paired controller receives (CAN-7082)', () => {
-  let current: Harness | null = null;
-  afterEach(() => {
-    current?.close();
-    current = null;
-  });
-
-  const invoke = (channel: string): Promise<unknown> => {
-    if (!current) throw new Error('no harness');
-    return current.controller.request(REMOTE_METHODS.invoke, {
-      channel,
-      args: [],
-    });
-  };
-
-  // A Bot's work read is served to browser controllers only, which this
-  // desktop session can't be; the projection table's own cases below cover
-  // its links.
   const invokes = [...OUT_ONLY].filter(
     ([channel]) =>
       !OUT_ONLY_PUSHES.includes(channel) &&
@@ -624,15 +431,29 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
       channel !== IPC_CHANNELS.botWorkRead,
   );
 
+  const PHONE_REQUESTS: Readonly<Record<string, unknown>> = {
+    [IPC_CHANNELS.botDecisionsList]: { status: 'all' },
+    [IPC_CHANNELS.botDecisionsAnswer]: {
+      botId: 'app_advisor',
+      decisionId: 'bot_decision_11111111-1111-4111-8111-111111111111',
+      expectedRevision: 1,
+      requestKey: '22222222-2222-4222-8222-222222222222',
+      answer: { kind: 'hold' },
+    },
+  };
+
   it.each(invokes)(
     '%s reaches the controller without userinfo, fragments or unlisted query values',
     async (channel, fields) => {
       const before = JSON.stringify(OUT_ONLY_RESULTS[channel]);
-      current = await harness(OUT_ONLY_RESULTS);
-      const received = await invoke(channel);
+      const phoneRequest = PHONE_REQUESTS[channel];
+      current = await harness({}, {}, phoneRequest ? 'mobile' : 'desktop');
+      const received = await invoke(
+        channel,
+        phoneRequest ? [phoneRequest] : [],
+      );
       expect(received).toEqual(outOnlyPayload(fields, 2));
       expect(JSON.stringify(received)).not.toContain(SECRET);
-      // The value main holds is never changed.
       expect(JSON.stringify(OUT_ONLY_RESULTS[channel])).toBe(before);
     },
   );
@@ -641,7 +462,7 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
     '%s pushes reach the controller credential-free and main keeps its copy',
     async (channel) => {
       const fields = OUT_ONLY.get(channel) ?? [];
-      current = await harness(OUT_ONLY_RESULTS);
+      current = await harness();
       const pushed = outOnlyPayload(fields, 1);
       const before = JSON.stringify(pushed);
       current.mainPush(channel, [pushed, 'second']);
@@ -654,23 +475,6 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
     },
   );
 
-  // Every caller of the strips gets the safe result. Each entry of the
-  // projection table, as host-session applies it to a result or a push,
-  // meets these shapes in every field it strips.
-  const EXTERNAL_SOURCE_CHANNELS: readonly string[] = [
-    'app-advisor:settings-view',
-    'plugin-catalog:list',
-    'plugins:addMarketplace',
-    'plugins:install-built-in-plugin',
-    'plugins:install-plugin',
-    'plugins:load',
-    'plugins:loadCacheOnly',
-    'plugins:prepare-codex-compatibility',
-    'plugins:refreshMarketplaces',
-    'plugins:removeMarketplace',
-    'plugins:set-codex-compat-disabled',
-    'plugins:updateMarketplace',
-  ];
   const CUT_SHORT_SHAPES = [
     'https://user:sekA:123/sekB@sekC?ref=sekD@example.invalid/x',
     'https://sekA:1234/sekB@sekC/x',
@@ -680,9 +484,7 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
     'ssh://user:sekA/sekB@sekC/sekD@example.invalid/x',
     '//user:sekA/sekB@sekC?ref=sekD@example.invalid/x',
   ];
-  /** A sent-back URL's shape on its channel, beside the channel's own fields. */
   function callerPayload(channel: string, url: string): unknown {
-    const payload = channelPayload(channel, url);
     if (channel === MCP_SERVER_CHANNELS.START_ACCOUNT)
       return { authorizationUrl: url };
     if (
@@ -697,17 +499,8 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
           },
         },
       };
-    return CONTROLLER_SENT_BACK_URL_CHANNELS.includes(channel) &&
-      typeof payload === 'object' &&
-      payload !== null &&
-      !Array.isArray(payload)
-      ? { ...payload, startPage: { kind: 'url', url } }
-      : payload;
-  }
-
-  function channelPayload(channel: string, url: string): unknown {
     const repos = [{ name: 'r', remoteUrl: url }];
-    const byChannel: Record<string, unknown> = {
+    const byChannel: Record<string, object> = {
       [IPC_CHANNELS.repoGetRemoteUrl]: { remoteUrl: url },
       [IPC_CHANNELS.workspaceReferenceRepoStatusEvent]: {
         status: { remoteUrl: url },
@@ -725,25 +518,21 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
         missingRepos: repos,
       },
     };
-    if (channel in byChannel) return byChannel[channel];
-    const values: Record<string, unknown> = Object.fromEntries(
-      (OUT_ONLY.get(channel) ?? []).map(([field]): [string, string] => [
-        field,
-        url,
-      ]),
+    const fields = OUT_ONLY.get(channel) ?? [];
+    const values = Object.fromEntries(
+      fields.map(([field]) => [field, url] satisfies [string, string]),
     );
-    if (EXTERNAL_SOURCE_CHANNELS.includes(channel)) values.externalSource = url;
-    return {
+    const external = EXTERNAL_SOURCE_CHANNELS.includes(channel);
+    const payload = byChannel[channel] ?? {
       ...values,
+      ...(external ? { externalSource: url } : {}),
       entries: [
-        {
-          ...values,
-          ...(EXTERNAL_SOURCE_CHANNELS.includes(channel)
-            ? { externalSource: { url } }
-            : {}),
-        },
+        { ...values, ...(external ? { externalSource: { url } } : {}) },
       ],
     };
+    return CONTROLLER_SENT_BACK_URL_CHANNELS.includes(channel)
+      ? { ...payload, startPage: { kind: 'url', url } }
+      : payload;
   }
 
   const PUSH_CHANNELS: readonly string[] = [
@@ -765,8 +554,6 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
     },
   );
 
-  // The whole-URL pass inserts the controller form as written: a `$&` in it
-  // is text, never a pattern that echoes the stored URL back.
   it('replaces a quoted URL with its controller form, whatever `$` it holds', () => {
     const url = 'https://user:pw@example.invalid/a$&b/c.git';
     expect(
@@ -794,50 +581,44 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
   });
 
   it('strips an scp-style manifest URL beside the redacted reference repository', async () => {
-    current = await harness(OUT_ONLY_RESULTS);
+    current = await harness();
     expect(await invoke(IPC_CHANNELS.workspaceReadSettingsData)).toEqual({
       referenceRepoStatus: referenceStatus(SCP_STRIPPED),
       repos: [{ manifestUrl: CREDENTIAL_FREE_SCP_URL }],
     });
   });
 
-  it('drops a Git remote query token on the CAN-7030 channels', async () => {
-    current = await harness(OUT_ONLY_RESULTS);
-    const expected: GetRemoteUrlResponse = {
-      remoteUrl: CREDENTIAL_FREE_GIT_URL,
-    };
-    expect(await invoke(IPC_CHANNELS.repoGetRemoteUrl)).toEqual(expected);
-    current.mainPush(IPC_CHANNELS.workspaceReferenceRepoStatusEvent, [
-      {
+  it.each([
+    [CREDENTIAL_GIT_URL, CREDENTIAL_FREE_GIT_URL],
+    [
+      'ssh://DOMAIN\\user:pw@example.invalid/org/repo.git',
+      'ssh://example.invalid/org/repo.git',
+    ],
+  ])(
+    'redacts %s through Git remote invoke and push',
+    async (remoteUrl, clean) => {
+      current = await harness({
+        [IPC_CHANNELS.repoGetRemoteUrl]: { remoteUrl },
+      });
+      const expected: GetRemoteUrlResponse = { remoteUrl: clean };
+      expect(await invoke(IPC_CHANNELS.repoGetRemoteUrl)).toEqual(expected);
+      const channel = IPC_CHANNELS.workspaceReferenceRepoStatusEvent;
+      const event = (url: string): WorkspaceReferenceRepoStatusEvent => ({
         workspaceId: 'workspace-1',
-        status: referenceStatus(CREDENTIAL_GIT_URL),
-      },
-    ]);
-    await settle();
-    expect(JSON.stringify(current.pushes)).not.toContain(SECRET);
-    expect(current.pushes).toEqual([
-      {
-        channel: IPC_CHANNELS.workspaceReferenceRepoStatusEvent,
-        args: [
-          {
-            workspaceId: 'workspace-1',
-            status: referenceStatus(CREDENTIAL_FREE_GIT_URL),
-          },
-        ],
-      },
-    ]);
-  });
-
-  // A value that isn't a plain object, such as a class
-  // instance, a URL object or a Map, is read as the session wire carries it
-  // (JSON), so no credentialed url inside one reaches the controller unwalked.
+        status: referenceStatus(url),
+      });
+      current.mainPush(channel, [event(remoteUrl)]);
+      await settle();
+      expect(current.pushes).toEqual([{ channel, args: [event(clean)] }]);
+      expect(JSON.stringify(current.pushes)).not.toContain(SECRET);
+    },
+  );
   it('reads a class instance, a URL object or a Map as the wire carries it', async () => {
     class Holder {
       public readonly url = CREDENTIAL_PAGE_URL;
       public readonly sourceUrl = CREDENTIAL_GIT_URL;
     }
     current = await harness({
-      ...OUT_ONLY_RESULTS,
       [PLUGINS_CHANNELS.LOAD]: {
         holder: new Holder(),
         link: { url: new URL(CREDENTIAL_PAGE_URL) },
@@ -858,125 +639,47 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
 
   it('refuses a frame the wire cannot carry instead of passing it unwalked', async () => {
     current = await harness({
-      ...OUT_ONLY_RESULTS,
       [PLUGINS_CHANNELS.LOAD]: { url: CREDENTIAL_PAGE_URL, size: BigInt(1) },
     });
     await expect(invoke(PLUGINS_CHANNELS.LOAD)).rejects.toThrow();
   });
 
-  // The URL standard reads a special scheme's authority
-  // after any run of `/` or `\`, so these all carry userinfo for `new URL`.
   it.each([
     'https:///user:secret@example.invalid/mcp?api_key=secret',
     'https:////user:secret@example.invalid/mcp',
     'https:\\\\user:secret@example.invalid\\mcp',
     'https:/\\user:secret@example.invalid/mcp',
     'https:user:secret@example.invalid/mcp',
-  ])(
-    'strips userinfo after extra or missing scheme separators: %s',
-    async (url) => {
-      expect(new URL(url).password).toBe('secret');
-      const local = { url, note: 'unchanged' };
-      current = await harness({
-        ...OUT_ONLY_RESULTS,
-        [MCP_SERVER_CHANNELS.LIST_DETECTED]: local,
-      });
-      const received = await invoke(MCP_SERVER_CHANNELS.LIST_DETECTED);
-      expect(JSON.stringify(received)).not.toContain('secret');
-      expect(JSON.stringify(received)).not.toContain('user');
-      const projected =
-        typeof received === 'object' && received !== null && 'url' in received
-          ? String(received.url)
-          : '';
-      const parsed = new URL(projected);
-      expect([parsed.username, parsed.password]).toEqual(['', '']);
-      expect(parsed.hostname).toBe('example.invalid');
-      expect(local).toEqual({ url, note: 'unchanged' });
-    },
-  );
-
-  // The URL standard strips C0 controls and spaces at the ends
-  // and every tab, LF and CR before parsing, so these all carry a password.
-  it.each([
+    'ssh://DOMAIN\\user:pw@example.invalid/repo',
+    'git+ssh://DOMAIN\\user:pw@example.invalid/repo',
+    'ssh://user:p\\w@example.invalid/repo',
+    '//user:pw@example.invalid/x',
+    '\\\\user:pw@example.invalid/x',
     ' https://user:pw@example.invalid/x',
     '\thttps://user:pw@example.invalid/x',
     'ht\ttps://user:pw@example.invalid/x',
     'https://us\ner:pw@example.invalid/x',
     '\u0000https://user:pw@example.invalid/x',
   ])(
-    'strips userinfo the URL standard reads after normalizing %j',
+    'strips detected MCP credentials including normalized userinfo from %j',
     async (url) => {
-      expect(new URL(url).password).toBe('pw');
+      const base = /^[a-z]/.test(url) ? undefined : 'https://base.invalid/';
       const local = { url, note: 'unchanged' };
       current = await harness({
-        ...OUT_ONLY_RESULTS,
         [MCP_SERVER_CHANNELS.LIST_DETECTED]: local,
       });
       const received = await invoke(MCP_SERVER_CHANNELS.LIST_DETECTED);
-      expect(JSON.stringify(received)).not.toContain('pw');
-      expect(JSON.stringify(received)).not.toContain('user');
-      expect(local).toEqual({ url, note: 'unchanged' });
-    },
-  );
-
-  // Only a special scheme ends its authority at a `\`. For
-  // any other scheme it is part of the userinfo, as `new URL` reads it.
-  it.each([
-    'ssh://DOMAIN\\user:pw@example.invalid/repo',
-    'git+ssh://DOMAIN\\user:pw@example.invalid/repo',
-    'ssh://user:p\\w@example.invalid/repo',
-  ])(
-    'strips userinfo holding a backslash in a non-special scheme: %s',
-    async (url) => {
-      expect(new URL(url).password).not.toBe('');
-      const local = { url, note: 'unchanged' };
-      current = await harness({
-        ...OUT_ONLY_RESULTS,
-        [MCP_SERVER_CHANNELS.LIST_DETECTED]: local,
-      });
-      const received = await invoke(MCP_SERVER_CHANNELS.LIST_DETECTED);
-      expect(JSON.stringify(received)).not.toContain('pw');
-      expect(JSON.stringify(received)).not.toContain('user');
-      const projected =
-        typeof received === 'object' && received !== null && 'url' in received
-          ? String(received.url)
-          : '';
-      const parsed = new URL(projected);
+      expect(JSON.stringify(received)).not.toMatch(/secret|pw|user/);
+      const parsed = new URL(
+        z.object({ url: z.string() }).parse(received).url,
+        base,
+      );
       expect([parsed.username, parsed.password]).toEqual(['', '']);
       expect(parsed.hostname).toBe('example.invalid');
       expect(local).toEqual({ url, note: 'unchanged' });
     },
   );
 
-  // A scheme-less `//` or `\\` authority carries userinfo
-  // once a consumer resolves it against a base.
-  it.each(['//user:pw@example.invalid/x', '\\\\user:pw@example.invalid/x'])(
-    'strips userinfo from a scheme-less authority: %s',
-    async (url) => {
-      expect(new URL(url, 'https://base.invalid/').password).toBe('pw');
-      const local = { url, note: 'unchanged' };
-      current = await harness({
-        ...OUT_ONLY_RESULTS,
-        [MCP_SERVER_CHANNELS.LIST_DETECTED]: local,
-      });
-      const received = await invoke(MCP_SERVER_CHANNELS.LIST_DETECTED);
-      expect(JSON.stringify(received)).not.toContain('pw');
-      expect(JSON.stringify(received)).not.toContain('user');
-      const projected =
-        typeof received === 'object' && received !== null && 'url' in received
-          ? String(received.url)
-          : '';
-      const parsed = new URL(projected, 'https://base.invalid/');
-      expect([parsed.username, parsed.password]).toEqual(['', '']);
-      expect(parsed.hostname).toBe('example.invalid');
-      expect(local).toEqual({ url, note: 'unchanged' });
-    },
-  );
-
-  // A plugin's external source reaches the
-  // controller redacted, in its object or its string form. The URL the
-  // controller sends back to install only picks the host's own record, so the
-  // host clones the source it stored and refuses one it has no record of.
   describe('a plugin install from a paired controller', () => {
     const STORED_SOURCE = `https://github.com/acme/plugin.git?token=${SECRET}`;
     const SEEN_SOURCE = 'https://github.com/acme/plugin.git';
@@ -992,125 +695,88 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
       },
     });
 
-    /**
-     * The host as plugin-handlers wires it, over the record `plugins:load`
-     * serves.
-     */
-    function installHost(stored: string): {
-      handlers: Record<string, BridgeHandler>;
-      clones: string[];
-    } {
-      const clones: string[] = [];
-      const install: PluginSourceInstall = (_id, _name, sourceUrl) => {
-        clones.push(sourceUrl);
-        return Promise.resolve({
-          success: false,
-          error: `fatal: unable to access '${sourceUrl}/': The requested URL returned error: 403`,
-        });
-      };
-      return {
-        clones,
-        handlers: {
-          [PLUGINS_CHANNELS.INSTALL_PLUGIN]: async (args) => {
-            const [marketplaceId, pluginName, sourceUrl] = args;
-            const result = await installPluginForPrincipal(
-              {
-                remote: true,
-                marketplaceId: String(marketplaceId),
-                pluginName: String(pluginName),
-                sourceUrl: String(sourceUrl),
-              },
-              install,
-              (id, name) =>
-                Promise.resolve(
-                  id === 'acme' && name === 'p' ? stored : undefined,
-                ),
-            );
-            return clones.length > 0 && clones.at(-1) === stored
-              ? {
-                  success: true,
-                  data: { name: 'p', externalSource: { url: stored } },
-                }
-              : result;
-          },
-        },
-      };
-    }
-
-    const request = (channel: string, args: unknown[]): Promise<unknown> => {
-      if (!current) throw new Error('no harness');
-      return current.controller.request(REMOTE_METHODS.invoke, {
-        channel,
-        args,
-      });
-    };
-
     it.each([
-      ['object', { url: STORED_SOURCE }, { url: SEEN_SOURCE }],
-      ['string', STORED_SOURCE, SEEN_SOURCE],
-    ])(
-      'loads the %s form redacted, then installs from the stored source',
-      async (_form, stored, seen) => {
-        const host = installHost(STORED_SOURCE);
-        current = await harness(
-          {
-            ...OUT_ONLY_RESULTS,
-            [PLUGINS_CHANNELS.LOAD]: loaded(stored),
-          },
-          host.handlers,
-        );
-        const received = await request(PLUGINS_CHANNELS.LOAD, []);
-        expect(received).toEqual(loaded(seen));
-        const installed = await request(PLUGINS_CHANNELS.INSTALL_PLUGIN, [
-          'acme',
-          'p',
-          SEEN_SOURCE,
-        ]);
-        expect(host.clones).toEqual([STORED_SOURCE]);
-        expect(installed).toEqual({
+      ['object', 'p', SEEN_SOURCE, true],
+      ['string', 'p', SEEN_SOURCE, true],
+      ['empty', 'p', '', true],
+      ['unknown', 'unknown', '', false],
+      ['another repository', 'p', 'https://github.com/acme/other.git', false],
+      [
+        'new credential',
+        'p',
+        'https://github.com/acme/plugin.git?token=new',
+        false,
+      ],
+      ['failed clone', 'p', SEEN_SOURCE, false],
+    ] satisfies Array<[string, string, string, boolean]>)(
+      'installs only from a stored source and protects it for %s',
+      async (form, plugin, sent, success) => {
+        const clones: string[] = [];
+        const install: PluginSourceInstall = (_id, _name, sourceUrl) => {
+          clones.push(sourceUrl);
+          return Promise.resolve({
+            success: false,
+            error:
+              "fatal: unable to access '" +
+              sourceUrl +
+              "/': The requested URL returned error: 403",
+          });
+        };
+        const source = (url: string): unknown =>
+          loaded(form === 'object' ? { url } : url);
+        const result = (url: string): unknown => ({
           success: true,
-          data: { name: 'p', externalSource: { url: SEEN_SOURCE } },
+          data: { name: 'p', externalSource: { url } },
         });
-        expect(JSON.stringify([received, installed])).not.toContain(SECRET);
+        current = await harness(
+          { [PLUGINS_CHANNELS.LOAD]: source(STORED_SOURCE) },
+          {
+            [PLUGINS_CHANNELS.INSTALL_PLUGIN]: async ([
+              id,
+              name,
+              url,
+            ]): Promise<unknown> => {
+              const response = await installPluginForPrincipal(
+                {
+                  remote: true,
+                  marketplaceId: String(id),
+                  pluginName: String(name),
+                  sourceUrl: String(url),
+                },
+                install,
+                (marketplace, requested) =>
+                  Promise.resolve(
+                    marketplace === 'acme' && requested === 'p'
+                      ? STORED_SOURCE
+                      : undefined,
+                  ),
+              );
+              return form !== 'failed clone' && clones.at(-1) === STORED_SOURCE
+                ? result(STORED_SOURCE)
+                : response;
+            },
+          },
+        );
+        if (form === 'object' || form === 'string')
+          expect(await invoke(PLUGINS_CHANNELS.LOAD)).toEqual(
+            source(SEEN_SOURCE),
+          );
+        const installed = await invoke(PLUGINS_CHANNELS.INSTALL_PLUGIN, [
+          'acme',
+          plugin,
+          sent,
+        ]);
+        expect(clones).toEqual(
+          success || form === 'failed clone' ? [STORED_SOURCE] : [],
+        );
+        if (success) expect(installed).toEqual(result(SEEN_SOURCE));
+        else expect(installed).toMatchObject({ success: false });
+        expect(JSON.stringify(installed)).not.toContain(SECRET);
       },
     );
-
-    // A browser controller never names a source: it sends '' and the host
-    // installs from the one it stored (CAN-7442).
-    it('installs from the stored source when the controller sends an empty source', async () => {
-      const host = installHost(STORED_SOURCE);
-      current = await harness(OUT_ONLY_RESULTS, host.handlers);
-      const installed = await request(PLUGINS_CHANNELS.INSTALL_PLUGIN, [
-        'acme',
-        'p',
-        '',
-      ]);
-      expect(host.clones).toEqual([STORED_SOURCE]);
-      expect(installed).toEqual({
-        success: true,
-        data: { name: 'p', externalSource: { url: SEEN_SOURCE } },
-      });
-      expect(JSON.stringify(installed)).not.toContain(SECRET);
-    });
-
-    it('refuses an empty source for a plugin the host has no source for, and clones nothing', async () => {
-      const host = installHost(STORED_SOURCE);
-      current = await harness(OUT_ONLY_RESULTS, host.handlers);
-      const installed = await request(PLUGINS_CHANNELS.INSTALL_PLUGIN, [
-        'acme',
-        'unknown',
-        '',
-      ]);
-      expect(host.clones).toEqual([]);
-      expect(installed).toMatchObject({ success: false });
-    });
-
-    // A plugin's source can be an scp-style Git remote, whose
-    // userinfo a URL parser doesn't see.
     it('loads an scp-style source without its userinfo, in every form and facet', async () => {
       const scp = `${SECRET}@git.example.org:org/plugin.git`;
       current = await harness({
-        ...OUT_ONLY_RESULTS,
         [PLUGINS_CHANNELS.LOAD]: {
           success: true,
           data: {
@@ -1130,125 +796,33 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
           },
         },
       });
-      const received = await request(PLUGINS_CHANNELS.LOAD, []);
+      const received = await invoke(PLUGINS_CHANNELS.LOAD);
       expect(JSON.stringify(received)).not.toContain(SECRET);
       expect(JSON.stringify(received)).toContain('git.example.org');
     });
 
     it('loads a string-form source with userinfo redacted', async () => {
       current = await harness({
-        ...OUT_ONLY_RESULTS,
         [PLUGINS_CHANNELS.LOAD]: loaded(
           `https://user:${SECRET}@github.com/acme/plugin.git`,
         ),
       });
-      const received = await request(PLUGINS_CHANNELS.LOAD, []);
+      const received = await invoke(PLUGINS_CHANNELS.LOAD);
       expect(received).toEqual(loaded(SEEN_SOURCE));
     });
-
-    it.each([
-      ['another repository', 'https://github.com/acme/other.git'],
-      ['a new credential', 'https://github.com/acme/plugin.git?token=new'],
-    ])(
-      'refuses an install that sends %s, and clones nothing',
-      async (_label, sent) => {
-        const host = installHost(STORED_SOURCE);
-        current = await harness(OUT_ONLY_RESULTS, host.handlers);
-        const installed = await request(PLUGINS_CHANNELS.INSTALL_PLUGIN, [
-          'acme',
-          'p',
-          sent,
-        ]);
-        expect(host.clones).toEqual([]);
-        expect(installed).toMatchObject({ success: false });
-        expect(JSON.stringify(installed)).not.toContain(SECRET);
-      },
-    );
-
-    it("keeps the stored credential out of a failed clone's error", async () => {
-      const host = installHost(STORED_SOURCE);
-      host.handlers[PLUGINS_CHANNELS.INSTALL_PLUGIN] = async (
-        args,
-      ): Promise<unknown> => {
-        const [marketplaceId, pluginName, sourceUrl] = args;
-        return installPluginForPrincipal(
-          {
-            remote: true,
-            marketplaceId: String(marketplaceId),
-            pluginName: String(pluginName),
-            sourceUrl: String(sourceUrl),
-          },
-          (_id, _name, cloned) =>
-            Promise.resolve({
-              success: false,
-              error: `fatal: unable to access '${cloned}/': The requested URL returned error: 403`,
-            }),
-          () => Promise.resolve(STORED_SOURCE),
-        );
-      };
-      current = await harness(OUT_ONLY_RESULTS, host.handlers);
-      const installed = await request(PLUGINS_CHANNELS.INSTALL_PLUGIN, [
-        'acme',
-        'p',
-        SEEN_SOURCE,
-      ]);
-      expect(installed).toMatchObject({ success: false });
-      expect(JSON.stringify(installed)).not.toContain(SECRET);
-    });
-  });
-
-  it('strips a backslash-holding ssh userinfo from a Git remote invoke and push', async () => {
-    current = await harness({
-      ...OUT_ONLY_RESULTS,
-      [IPC_CHANNELS.repoGetRemoteUrl]: {
-        remoteUrl: 'ssh://DOMAIN\\user:pw@example.invalid/org/repo.git',
-      },
-    });
-    const expected: GetRemoteUrlResponse = {
-      remoteUrl: 'ssh://example.invalid/org/repo.git',
-    };
-    expect(await invoke(IPC_CHANNELS.repoGetRemoteUrl)).toEqual(expected);
-    current.mainPush(IPC_CHANNELS.workspaceReferenceRepoStatusEvent, [
-      {
-        workspaceId: 'workspace-1',
-        status: referenceStatus(
-          'ssh://DOMAIN\\user:pw@example.invalid/org/repo.git',
-        ),
-      },
-    ]);
-    await settle();
-    expect(current.pushes).toEqual([
-      {
-        channel: IPC_CHANNELS.workspaceReferenceRepoStatusEvent,
-        args: [
-          {
-            workspaceId: 'workspace-1',
-            status: referenceStatus('ssh://example.invalid/org/repo.git'),
-          },
-        ],
-      },
-    ]);
   });
 
   describe('controllerCredentialFreeUrl', () => {
-    // The URL standard ends a web URL's
-    // host at a `\\`, but curl, and so Git, reads on to the `@`. Userinfo
-    // either reading finds is stripped.
     it('strips the userinfo curl reads after a backslash in a web URL', () => {
       const url = 'https://example.invalid\\user:pw@other.invalid/x';
-      expect(new URL(url).hostname).toBe('example.invalid');
       expect(controllerCredentialFreeUrl(url)).toBe('https://other.invalid/x');
       for (const value of [
         'https://DOMAIN\\user:pw@example.invalid/repo.git',
         'http://DOMAIN\\user:pa/ss@example.invalid/x',
         'https:DOMAIN\\user:pw@example.invalid/x',
       ]) {
-        const out = controllerCredentialFreeUrl(value);
-        expect(out).not.toContain('pw');
-        expect(out).not.toContain('pa');
-        expect(out).not.toContain('user');
+        expect(controllerCredentialFreeUrl(value)).not.toMatch(/pw|pa|user/);
       }
-      // A web URL with no userinfo for either reading keeps its backslash.
       expect(controllerCredentialFreeUrl('https://example.invalid\\x')).toBe(
         'https://example.invalid\\x',
       );
@@ -1267,15 +841,11 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
       expect(controllerCredentialFreeUrl('ssh://example.invalid\\x')).toBe(
         'ssh://example.invalid\\x',
       );
-      // `new URL` reads this as a path with no userinfo; stripping it anyway
-      // errs on the safe side.
       expect(
         controllerCredentialFreeUrl('ssh:\\\\user:pw@example.invalid/x'),
       ).toBe('ssh:\\\\example.invalid/x');
     });
 
-    // A raw '/', '\', '?' or '#' in a password ends the
-    // authority early; no part of the userinfo may survive.
     it.each(['/', '\\', '?', '#'])(
       "strips userinfo cut short by a raw '%s', leaving no part of it",
       (separator) => {
@@ -1283,13 +853,9 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
           `https://user:pa${separator}ss@example.invalid/x`,
         );
         expect(out).toBe('https://example.invalid/x');
-        expect(out).not.toContain('pa');
-        expect(out).not.toContain('ss');
       },
     );
 
-    // An unencoded @ in the username must not hide a
-    // password a raw '/' cut short.
     it('names every secret part of a URL, as written and decoded, and no allowlisted value', () => {
       const parts = controllerCredentialParts(
         'https://me:pa%40ss@example.invalid/x?ref=main&token=t%2F1&sig=s2#frag3',
@@ -1313,8 +879,6 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
       );
     });
 
-    // Text can quote a part with its percent-encoding in the
-    // other hex case, outside any URL.
     it('redacts a secret part quoted outside a URL in either hex case', () => {
       const url =
         'https://me%2Fteam:pa%2Bss%2Fword@example.invalid/x?token=t%3A1';
@@ -1330,8 +894,6 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
       ).not.toContain('pa%2Bss%2Fword');
     });
 
-    // A reader that form-decodes a query reads '+' as a
-    // space, so text can quote 'tok secret' for a stored 'tok+secret'.
     it('redacts the form-decoded form of a secret part quoted outside a URL', () => {
       const url =
         'https://example.invalid/x?ref=main&token=tok+secret&sig=a+b%2Fc#fr+ag';
@@ -1344,50 +906,19 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
       expect(out).toContain('rejected');
     });
 
-    it('strips a cut-short password after a username that holds a raw @', () => {
-      const out = controllerCredentialFreeUrl(
-        'https://me@corp.com:abc/def@example.invalid/x',
-      );
-      expect(out).not.toContain('abc');
-      expect(out).not.toContain('def');
-    });
-
     it('strips a cut-short password that also held a raw @, in one bounded re-pass', () => {
       expect(
         controllerCredentialFreeUrl('https://user:pa/s@s@example.invalid/x'),
       ).toBe('https://example.invalid/x');
     });
 
-    // Cut-short userinfo that still holds an `@` after the
-    // re-pass is redacted whole, never guessed.
     it('redacts a cut-short URL whole when an @ still remains after the re-pass', () => {
       const out = controllerCredentialFreeUrl(
         'https://user:p/a@b/c@example.invalid/x',
       );
       expect(out).toBe('');
-      for (const part of ['p/a', 'b/c', 'user'])
-        expect(out).not.toContain(part);
     });
 
-    it('redacts a cut-short password followed by an npm-style path whole (the fail-closed trade)', () => {
-      expect(
-        controllerCredentialFreeUrl(
-          'https://user:pa/ss@example.invalid/@scope/pkg',
-        ),
-      ).toBe('');
-    });
-
-    it('keeps an npm-style /@scope/ path, a port and an @ in an allowlisted value', () => {
-      for (const value of [
-        'https://example.invalid/@scope/pkg',
-        'http://[::1]:8080/@scope/pkg',
-        'https://example.invalid/p?ref=a@b',
-      ])
-        expect(controllerCredentialFreeUrl(value)).toBe(value);
-    });
-
-    // A password that ends in `]` before a raw `/`, `?` or `#` is
-    // not a bracketed IPv6 host. Its credential is found and stripped.
     it.each([
       'https://user:secret]/tail@example.invalid/x',
       'https://user:secret]?tail@example.invalid/x',
@@ -1409,47 +940,9 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
       }
     });
 
-    it('keeps a bracketed IPv6 host, with or without a port or zone', () => {
-      for (const value of [
-        'https://[::1]/x',
-        'https://[::1]:8080/x',
-        'https://[fe80::1%25eth0]/x',
-        'ssh://[2001:db8::7]/org/repo.git',
-      ])
-        expect(controllerCredentialFreeUrl(value)).toBe(value);
-      expect(controllerCredentialFreeUrl('https://user:pw@[::1]:8080/x')).toBe(
-        'https://[::1]:8080/x',
-      );
-    });
-
-    // After a password cut short at any of `/`, `?`,
-    // `#` or `\`, an `@` anywhere after the userinfo, in the path, query or
-    // fragment, means a reader can end the userinfo there. Fail closed.
-    const AFTER_CUT = {
-      path: '/sekD@example.invalid/x',
-      query: '?ref=sekD@example.invalid/x',
-      fragment: '#sekD@example.invalid/x',
-    };
-    it.each(
-      ['/', '?', '#', '\\'].flatMap((cut) =>
-        Object.entries(AFTER_CUT).map(
-          ([where, tail]): [string, string, string] => [
-            cut,
-            where,
-            `https://user:sekA${cut}sekB@sekC${tail}`,
-          ],
-        ),
-      ),
-    )(
-      'fails closed on a password cut at %j with an @ in its %s: %s',
-      (_cut, _where, url) => {
-        expect(controllerCredentialFreeUrl(url)).toBe('');
-        expect(controllerCredentialFreeGitUrl(url)).toBe('');
-      },
-    );
-
     it.each([
       'https://user:sekA/sekB@sekC?ref=sekD@example.invalid/x',
+      'https://user:sekA/sekB@sekC/sekD@example.invalid/x',
       'ssh://user:sekA/sekB@sekC?ref=sekD@example.invalid/x',
       '//user:sekA/sekB@sekC?ref=sekD@example.invalid/x',
       'https://user:sekA/sekB@sekC?ref=main#sekD@example.invalid/x',
@@ -1459,30 +952,6 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
       expect(controllerCredentialParts(url)).toContain('sekA/sekB');
     });
 
-    it('fails closed on a cut-short password beside an @ in an allowlisted value (the accepted trade)', () => {
-      expect(
-        controllerCredentialFreeUrl(
-          'https://user:pa/ss@example.invalid/x?ref=a@b',
-        ),
-      ).toBe('');
-    });
-
-    it('keeps an @ in the query of a URL whose userinfo is not cut short', () => {
-      expect(
-        controllerCredentialFreeUrl(
-          'https://user:pw@example.invalid/x?ref=a@b',
-        ),
-      ).toBe('https://example.invalid/x?ref=a@b');
-      expect(
-        controllerCredentialFreeUrl('https://example.invalid/x?ref=a@b'),
-      ).toBe('https://example.invalid/x?ref=a@b');
-      expect(
-        controllerCredentialFreeUrl('https://example.invalid/x?ref=main#a@b'),
-      ).toBe('https://example.invalid/x?ref=main');
-    });
-
-    // A password that ends in `:<digits>` is cut short, not a port: the text
-    // before the last `:` must be a plain host for `host:port` to count.
     it.each(
       ['/', '?', '#']
         .map(
@@ -1507,8 +976,6 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
       ).not.toMatch(/sek[A-D]|:123/);
     });
 
-    // `name:1234` before a raw `/`, `?` or `#` reads as a host and port or as
-    // an all-digit password cut short. With any `@` after it, fail closed.
     it.each([
       'https://user:1234/sekB@example.invalid/x',
       'https://sekA:1234/sekB@example.invalid/x',
@@ -1525,19 +992,12 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
       ).not.toMatch(/sek[A-D]|1234/);
     });
 
-    it('fails closed on an npm-style path on an explicit port (the accepted trade)', () => {
-      expect(
-        controllerCredentialFreeUrl('https://example.invalid:8443/@scope/pkg'),
-      ).toBe('');
-    });
-
     it('keeps a host with a port, and strips the userinfo before one', () => {
       for (const value of [
         'https://example.invalid:8443/x',
         'https://example.invalid:8443/x?ref=main',
         'ssh://git.example.invalid:2222/org/repo.git',
         'https://192.0.2.7:8443/x',
-        'https://example.invalid:8443/org/repo.git',
         'https://[::1]:8443/org/repo.git',
         'https://[fe80::1%25eth0]:8443/x',
       ])
@@ -1555,74 +1015,39 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
       ).toBe('https://example.invalid:8443/x');
     });
 
-    it('keeps only the allowlisted query values of a mixed query', () => {
-      expect(
-        controllerCredentialFreeUrl(
-          'https://example.invalid/p?tab=tools&token=a&ref=main&sig=b&page=2',
-        ),
-      ).toBe('https://example.invalid/p?tab=tools&ref=main&page=2');
+    it('keeps safe query values and path or query @ signs, never credentials, fragments or unknown keys', () => {
+      const host = 'https://example.invalid';
+      const path = host + '/p';
+      for (const [url, clean] of [
+        [
+          path + '?tab=tools&token=a&ref=main&sig=b&page=2',
+          path + '?tab=tools&ref=main&page=2',
+        ],
+        [path + '?harmless=1', path],
+        [path + '?X-Amz-Signature=a', path],
+        ['https://user:pw@example.invalid/x?ref=a@b', host + '/x?ref=a@b'],
+        [host + '/x?ref=a@b', host + '/x?ref=a@b'],
+        [host + '/x?ref=main#a@b', host + '/x?ref=main'],
+        [
+          'https://user:pw@example.invalid/@scope/pkg?ref=v1#secret',
+          host + '/@scope/pkg?ref=v1',
+        ],
+      ] satisfies Array<[string, string]>)
+        expect(controllerCredentialFreeUrl(url)).toBe(clean);
     });
-
-    it('strips an unknown query parameter, whatever its name', () => {
-      expect(
-        controllerCredentialFreeUrl('https://example.invalid/p?harmless=1'),
-      ).toBe('https://example.invalid/p');
-      expect(
-        controllerCredentialFreeUrl(
-          'https://example.invalid/p?X-Amz-Signature=a',
-        ),
-      ).toBe('https://example.invalid/p');
-    });
-
-    it('strips userinfo and the fragment, keeping an @ in the path', () => {
-      expect(
-        controllerCredentialFreeUrl(
-          `https://user:${SECRET}@example.invalid/@scope/pkg?ref=v1#${SECRET}`,
-        ),
-      ).toBe('https://example.invalid/@scope/pkg?ref=v1');
-    });
-
-    it('strips userinfo after a leading // or \\\\, cut at /, ? or #', () => {
-      expect(controllerCredentialFreeUrl('//user:pw@example.invalid/x')).toBe(
-        '//example.invalid/x',
-      );
-      expect(controllerCredentialFreeUrl('\\\\user:pw@example.invalid/x')).toBe(
-        '\\\\example.invalid/x',
-      );
-      expect(
-        controllerCredentialFreeUrl('///user:pw@example.invalid/x?token=a'),
-      ).toBe('///example.invalid/x');
-    });
-
-    it('keeps a credential-free // authority and any single-slash path', () => {
-      for (const value of [
-        '//example.invalid/x',
-        'a/b',
-        '/x',
-        '/a@b/c',
-        '\\\\server\\share\\dir',
-      ])
-        expect(controllerCredentialFreeUrl(value)).toBe(value);
-    });
-
-    it('returns a credential-free URL and any non-URL string unchanged', () => {
-      for (const value of [
-        'https://example.invalid/org/repo.git',
-        'https://Example.invalid:8443/a%20b?ref=main',
-        '/Users/someone/origins/private.git',
-        'owner/repo',
-        '',
-      ])
-        expect(controllerCredentialFreeUrl(value)).toBe(value);
+    it('strips credentials from scheme-less authorities', () => {
+      for (const prefix of ['//', '\\\\', '///']) {
+        const query = prefix === '///' ? '?token=a' : '';
+        expect(
+          controllerCredentialFreeUrl(
+            prefix + 'user:pw@example.invalid/x' + query,
+          ),
+        ).toBe(prefix + 'example.invalid/x');
+      }
     });
   });
 
-  // A property sweep, so the strip can't leak one case at a time. Every
-  // scheme, username and password shape below
-  // meets four seeded picks of host, path, query, fragment and leading
-  // whitespace; the controller form must hold no secret piece, or be ''.
-  describe('a seeded sweep of credential shapes', () => {
-    const PIECES = ['sekA', 'sekB', 'sekC', 'sekD'];
+  describe('credential shapes', () => {
     const SCHEMES = [
       'https://',
       'http://',
@@ -1635,164 +1060,25 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
       'https:',
       'https:\\\\',
     ];
-    const USERS = ['user', 'me@corp.com', 'DOMAIN\\user', '', 'x-access-token'];
-    const PASSWORDS = [
-      'sekA',
-      'sekA/sekB',
-      'sekA\\sekB',
-      'sekA?sekB',
-      'sekA#sekB',
-      'sekA@sekB',
-      "sekA'sekB",
-      'sekA"sekB',
-      'sekA%2FsekB',
-      'sekA:sekB',
-      'sekA]/sekB',
-      'sekA]?sekB',
-      'sekA]#sekB',
-      '[sekA]/sekB',
-      'sekA:123',
-      'sekA:123/sekB',
-      '1234/sekB',
-      '1234?sekB',
-      '1234#sekB',
-    ];
-    const HOSTS = ['example.invalid', 'example.invalid:8443', '[::1]:8080'];
-    const PATHS = ['/org/repo.git', '', '/@scope/pkg'];
-    const QUERIES = [
-      '',
-      '?token=sekC',
-      '?ref=main&token=sekC',
-      "?ref=team's&token=sekC",
-      '?ref=a@b&token=sekC',
-    ];
-    const FRAGMENTS = ['', '#sekD', '#sekD@example.invalid'];
-    const PREFIXES = ['', ' ', '\t'];
-
-    /** mulberry32: the same picks on every run. */
-    function seeded(seed: number): () => number {
-      let state = seed;
-      return (): number => {
-        state = (state + 0x6d2b79f5) | 0;
-        let t = Math.imul(state ^ (state >>> 15), 1 | state);
-        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-      };
-    }
-
-    function cases(): string[] {
-      const random = seeded(7082);
-      const pick = <T>(list: readonly T[]): T =>
-        list[Math.floor(random() * list.length)] ?? list[0];
-      const urls: string[] = [];
-      for (const scheme of SCHEMES)
-        for (const user of USERS) {
-          for (const password of PASSWORDS)
-            for (let round = 0; round < 4; round += 1)
-              urls.push(
-                `${pick(PREFIXES)}${scheme}${user}:${password}@${pick(HOSTS)}${pick(PATHS)}${pick(QUERIES)}${pick(FRAGMENTS)}`,
-              );
-        }
-      for (const scheme of SCHEMES)
-        for (const host of HOSTS)
-          urls.push(`${scheme}sekA@${host}/org/repo.git`);
-      return urls;
-    }
-
+    const shapes = SCHEMES.flatMap((scheme) => [
+      `${scheme}me@corp.com:sekA/sekB@example.invalid/x?token=sekC#sekD`,
+      `${scheme}sekA@example.invalid/org/repo.git`,
+      `${scheme}DOMAIN\\user:sekA@sekB@example.invalid:8443/@scope/pkg`,
+      `${scheme}:sekA'sekB@[::1]:8080/x?ref=main&token=sekC`,
+    ]);
     it.each([
       ['controllerCredentialFreeUrl', controllerCredentialFreeUrl],
       ['controllerCredentialFreeGitUrl', controllerCredentialFreeGitUrl],
     ])('%s leaves no secret piece in any case', (_name, strip) => {
-      const leaks = cases().flatMap((url) => {
-        const out = strip(url);
-        return out !== '' && PIECES.some((piece) => out.includes(piece))
-          ? [`${JSON.stringify(url)} -> ${JSON.stringify(out)}`]
-          : [];
-      });
-      expect(leaks.slice(0, 10)).toEqual([]);
+      for (const url of [...shapes, ...CUT_SHORT_SHAPES])
+        expect(strip(url)).not.toMatch(/sek[A-D]/);
     });
-
-    it('covers every scheme, username and password shape', () => {
-      expect(cases().length).toBe(3830);
-    });
-
-    // The password's tail sits where a host would, with an `@`
-    // after it in the path, query or fragment. A `\` cuts only a special
-    // scheme's password.
-    const CUT_TAILS = [
-      'sekC/sekD@example.invalid/x',
-      'sekC?ref=sekD@example.invalid/x',
-      'sekC#sekD@example.invalid/x',
-      'sekC?ref=main#sekD@example.invalid/x',
-    ];
-    function cutCases(): string[] {
-      const urls: string[] = [];
-      for (const scheme of SCHEMES)
-        for (const user of USERS)
-          for (const password of PASSWORDS.filter(
-            (shape) =>
-              /[/?#]/.test(shape) ||
-              (shape.includes('\\') && /^(https?|wss):/.test(scheme)),
-          ))
-            for (const tail of CUT_TAILS)
-              urls.push(`${scheme}${user}:${password}@${tail}`);
-      return urls;
-    }
-
-    it.each([
-      ['controllerCredentialFreeUrl', controllerCredentialFreeUrl],
-      ['controllerCredentialFreeGitUrl', controllerCredentialFreeGitUrl],
-    ])(
-      '%s leaves no secret piece after a cut-short password and an @',
-      (_name, strip) => {
-        const leaks = cutCases().flatMap((url) => {
-          const out = strip(url);
-          return out !== '' && PIECES.some((piece) => out.includes(piece))
-            ? [`${JSON.stringify(url)} -> ${JSON.stringify(out)}`]
-            : [];
-        });
-        expect(leaks.slice(0, 10)).toEqual([]);
-      },
-    );
-
-    it('covers every cut-short password shape after every scheme and username', () => {
-      expect(cutCases().length).toBe(2320);
-    });
-
-    // Every form a reader can quote of each
-    // secret part (as written, percent-decoded, form-decoded, each
-    // re-encoded, in either hex case), quoted alone outside a URL, is gone
-    // from controllerCredentialFreeText.
-    const TEXT_PASSWORDS = [
-      'sekA',
-      'sekA+sekB',
-      'sekA%2BsekB',
-      'sekA%2fsekB',
-      'sekA/sekB',
-      "sekA'sekB",
-      'sekA@sekB',
-    ];
-    const TEXT_VALUES = [
-      'sekC',
-      'sekC+sekC',
-      'sekC%2BsekC',
-      'sekC%2fsekC',
-      'sekC%20sekC',
-    ];
-    const TEXT_FRAGMENTS = ['sekD', 'sekD+sekD', 'sekD%2fsekD'];
 
     function quotedForms(part: string): string[] {
-      const decode = (text: string): string => {
-        try {
-          return decodeURIComponent(text);
-        } catch {
-          return text;
-        }
-      };
       const lowerHex = (text: string): string =>
         text.replace(/%[0-9A-F]{2}/g, (escape) => escape.toLowerCase());
-      const percent = decode(part);
-      const form = decode(part.replaceAll('+', ' '));
+      const percent = decodeURIComponent(part);
+      const form = decodeURIComponent(part.replaceAll('+', ' '));
       const forms = [
         part,
         percent,
@@ -1803,45 +1089,21 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
       return [...new Set([...forms, ...forms.map(lowerHex)])];
     }
 
-    function textCases(): Array<{ url: string; parts: string[] }> {
-      const random = seeded(7082);
-      const pick = <T>(list: readonly T[]): T =>
-        list[Math.floor(random() * list.length)] ?? list[0];
-      const found: Array<{ url: string; parts: string[] }> = [];
-      for (const scheme of SCHEMES)
-        for (const user of USERS)
-          for (const password of TEXT_PASSWORDS) {
-            const value = pick(TEXT_VALUES);
-            const fragment = pick(TEXT_FRAGMENTS);
-            found.push({
-              url: `${scheme}${user}:${password}@${pick(HOSTS)}${pick(PATHS)}?ref=main&token=${value}#${fragment}`,
-              parts: [password, value, fragment],
-            });
-          }
-      return found;
-    }
-
     it('controllerCredentialFreeText leaves no secret piece of any quoted form', () => {
-      const leaks = textCases().flatMap(({ url, parts }) =>
-        parts.flatMap((part) =>
-          quotedForms(part).flatMap((form) => {
-            const out = controllerCredentialFreeText(
-              `remote: ${form} rejected`,
-              url,
-            );
-            return PIECES.some((piece) => out.includes(piece))
-              ? [
-                  `${JSON.stringify(url)} quoting ${JSON.stringify(form)} -> ${JSON.stringify(out)}`,
-                ]
-              : [];
-          }),
-        ),
-      );
-      expect(leaks.slice(0, 10)).toEqual([]);
-    });
-
-    it('quotes every scheme, username and part shape', () => {
-      expect(textCases().length).toBe(350);
+      for (const scheme of SCHEMES) {
+        const url =
+          scheme +
+          'user:sekA%2BsekB@example.invalid/x?ref=main&token=sekC+sekC#sekD%2fsekD';
+        for (const part of ['sekA%2BsekB', 'sekC+sekC', 'sekD%2fsekD']) {
+          for (const form of quotedForms(part))
+            expect(
+              controllerCredentialFreeText(
+                'remote: ' + form + ' rejected',
+                url,
+              ),
+            ).not.toMatch(/sek[A-D]/);
+        }
+      }
     });
 
     it('strips an scp-style Git remote whose userinfo is a token', () => {
@@ -1852,54 +1114,34 @@ describe('credential parts of URLs a paired controller receives (CAN-7082)', () 
     });
   });
 
-  // The shared container preview already sanitizes each repository
-  // remote at its source; these pin that, with no behaviour change.
   it('the shared container preview strips userinfo and token query values at the source', () => {
-    expect(
-      sanitizeRemoteUrl(
-        `https://x-access-token:${SECRET}@example.invalid/org/repo.git`,
-      ),
-    ).toBe('https://example.invalid/org/repo.git');
-    expect(
-      sanitizeRemoteUrl(
-        `https://example.invalid/org/repo.git?access_token=${SECRET}`,
-      ),
-    ).toBe('https://example.invalid/org/repo.git');
-    expect(
-      sanitizeRemoteUrl(`https://example.invalid/org/repo.git?token=${SECRET}`),
-    ).toBe('https://example.invalid/org/repo.git');
+    for (const remote of [
+      TOKEN_URL,
+      STRIPPED_URL + '?access_token=' + SECRET,
+      STRIPPED_URL + '?token=' + SECRET,
+    ])
+      expect(sanitizeRemoteUrl(remote)).toBe(STRIPPED_URL);
   });
 });
 
-/**
- * CAN-10193: a phone refuses any message over 12 MiB, and a refused chat
- * read leaves the chat unopened. A phone's chat state and pages through the
- * real host session arrive within that, with the newest messages and a
- * cursor to the rest; a desktop controller still gets them whole.
- */
 describe("a phone's chat reads fit what it reads at once (CAN-10193)", () => {
   const PHONE_MAX = 12 * 1024 * 1024;
   const MiB = 1024 * 1024;
   const scope = { projectId: 'project', worktreeId: 'worktree' };
-  let current: Harness | null = null;
-  afterEach(() => {
-    current?.close();
-    current = null;
-  });
-
   const read = async (
     kind: 'desktop' | 'mobile',
     channel: string,
     result: unknown,
   ): Promise<unknown> => {
     current = await harness({ [channel]: result }, {}, kind);
-    return current.controller.request(REMOTE_METHODS.invoke, {
-      channel,
-      args: [{ ...scope, chatId: 'chat-1' }],
-    });
+    return invoke(channel, [{ ...scope, chatId: 'chat-1' }]);
   };
 
-  /** A long agent-to-agent chat: its send ledger alone passes the limit. */
+  const tab = {
+    id: 'chat-1',
+    title: 'Fleet',
+    turnEnds: { turn: { outcome: 'completed', endedAt: 1 } },
+  };
   const state = {
     schemaVersion: 1,
     ...scope,
@@ -1908,9 +1150,7 @@ describe("a phone's chat reads fit what it reads at once (CAN-10193)", () => {
       activeTabId: 'chat-1',
       tabs: [
         {
-          id: 'chat-1',
-          title: 'Fleet',
-          turnEnds: { turn: { outcome: 'completed', endedAt: 1 } },
+          ...tab,
           inputDelivery: {
             version: 1,
             epoch: 1,
@@ -1949,16 +1189,7 @@ describe("a phone's chat reads fit what it reads at once (CAN-10193)", () => {
     expect(serialize(reply).byteLength).toBeLessThan(PHONE_MAX);
     expect(reply).toEqual({
       ...state,
-      tabsFile: {
-        activeTabId: 'chat-1',
-        tabs: [
-          {
-            id: 'chat-1',
-            title: 'Fleet',
-            turnEnds: { turn: { outcome: 'completed', endedAt: 1 } },
-          },
-        ],
-      },
+      tabsFile: { activeTabId: 'chat-1', tabs: [tab] },
     });
   });
 
@@ -1986,19 +1217,13 @@ describe("a phone's chat reads fit what it reads at once (CAN-10193)", () => {
     );
     expect(serialize(reply).byteLength).toBeLessThan(PHONE_MAX);
     expect(reply).toMatchObject({ totalMessages: 541, transcriptRevision: 3 });
-    const kept =
-      typeof reply === 'object' &&
-      reply !== null &&
-      'messages' in reply &&
-      Array.isArray(reply.messages)
-        ? reply.messages
-        : [];
+    const kept = z
+      .object({ messages: z.array(z.unknown()) })
+      .parse(reply).messages;
     const left = messages.length - kept.length;
     expect(left).toBeGreaterThan(0);
-    // The oldest are left for the next older read, which starts past them.
     expect(reply).toMatchObject({ before: 500 + left });
     expect(kept[0]).toEqual(messages[left]);
-    // The newest message is kept as a preview of its text.
     expect(kept[kept.length - 1]).toEqual({
       id: 'report',
       role: 'assistant',

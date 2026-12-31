@@ -12,16 +12,7 @@ import {
   suggestedSecretName,
 } from '../PastedSecretNotice';
 
-/*
- * The composer's paste guard (agent secret requests U6): text that looks
- * like a secret, by the same vocabulary `redactSecrets` masks, is held
- * apart and shown masked; "Send as secret" turns it into a name the
- * message mentions, never the value.
- */
-
 const CANARY = 'sk_live_canary51Hq8RkLmZx2TfV';
-// Built at run time: a literal AWS key shape would trip the public-export
-// credential check.
 const FAKE_AWS_KEY = ['AKIA', 'ABCDEFGHIJKLMNOP'].join('');
 
 let harness: DomHarness;
@@ -53,7 +44,6 @@ describe('findSecretSpans', () => {
     expect(
       findSecretSpans('Authorization: Bearer canaryTokenValue123'),
     ).toHaveLength(1);
-    // Ordinary text, emails and paths are not secrets here.
     expect(
       findSecretSpans('Run pnpm test in /home/someone for a@b.co please'),
     ).toEqual([]);
@@ -102,6 +92,64 @@ describe('pasted secret helpers', () => {
         findSecretSpans('api_key: canary-value-1234'),
       ),
     ).toBe('API_KEY');
+  });
+
+  it('keeps just the value of a quoted line with spaces or a comment', () => {
+    const rows: [string, string][] = [
+      [`KEY="${CANARY}" # prod`, CANARY],
+      [`export KEY = 'a ${CANARY} b' # prod`, `a ${CANARY} b`],
+      [`KEY = "${CANARY}"`, CANARY],
+      [`KEY="a#${CANARY}"`, `a#${CANARY}`],
+      [`KEY="a#${CANARY}" # prod`, `a#${CANARY}`],
+      [`KEY="${CANARY}" # the "prod" one`, CANARY],
+      [`KEY="${CANARY}" # old: ${FAKE_AWS_KEY}`, CANARY],
+      [`KEY = "owner's ${CANARY}" # prod`, `owner's ${CANARY}`],
+      [`KEY = '{"api_key":"${CANARY}"}'`, `{"api_key":"${CANARY}"}`],
+      [`KEY='{"api_key":"${CANARY}"}' # prod`, `{"api_key":"${CANARY}"}`],
+      [`KEY = "Cookie: sid=${CANARY}"`, `Cookie: sid=${CANARY}`],
+      [`KEY="Cookie: sid=${CANARY}" # prod`, `Cookie: sid=${CANARY}`],
+    ];
+    for (const [text, value] of rows) {
+      expect(splitPastedSecret(text, 'NAME')).toEqual({
+        value,
+        message: '[secret:NAME]',
+      });
+      expect(suggestedSecretName(text, findSecretSpans(text))).toBe('KEY');
+    }
+    for (const text of [
+      `A="${CANARY}" B="y"`,
+      `A="${CANARY}" B="y" # prod`,
+      `A="${CANARY}" B="${FAKE_AWS_KEY}"`,
+      `A="${CANARY}" # one\nB="y"`,
+      `KEY="${CANARY}"#prod`,
+      String.raw`KEY = "p\"${CANARY}"`,
+      String.raw`KEY="p\"${CANARY}" # prod`,
+      String.raw`KEY = "${CANARY}\n"`,
+      `export\nKEY = "${CANARY}"`,
+      `HOST="localhost" # token: ${CANARY}`,
+      `HOST="it's" # token: ${CANARY}`,
+      `A = "x" # it's "${CANARY}"`,
+      `${FAKE_AWS_KEY} = "prod account"`,
+      `${FAKE_AWS_KEY}="prod account" # note`,
+    ])
+      expect(splitPastedSecret(text, 'NAME').value).toBe(text);
+  });
+
+  it('never suggests a secret or part of a name', () => {
+    for (const text of [
+      `${FAKE_AWS_KEY}="prod account"`,
+      `${FAKE_AWS_KEY} = "prod account"`,
+      `${FAKE_AWS_KEY} = "${CANARY}" # note`,
+      `STRIPE_LIVE_KEY:${' '.repeat(990)}${CANARY}`,
+      `A1_KEY:${' '.repeat(994)}${CANARY}`,
+    ])
+      expect(suggestedSecretName(text, findSecretSpans(text))).toBe('');
+  });
+
+  it('suggests a long name after a long text', () => {
+    const name = 'A'.repeat(64);
+    const text = `${'word '.repeat(2000)}${name}: ${CANARY}`;
+    expect(suggestedSecretName(text, findSecretSpans(text))).toBe(name);
   });
 });
 

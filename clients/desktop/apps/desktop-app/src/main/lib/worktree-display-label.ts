@@ -13,15 +13,8 @@ import { readWorkspaceWorktrees } from './workspace-persistence';
 import { isCoworkWorkspace } from './workspace-registry';
 import { recordGeneratedWorktreeLabel } from './worktree-repair';
 
-// Generated sidebar labels ride on the worktree summary run: it already reads
-// the conversation and the changes after turns settle, so it proposes the
-// label too. The label is validated here and written as a system record that
-// a manual label always wins over. Git branch names are never touched.
-
 export interface WorktreeDisplayLabelContext {
-  /** Present when the worktree may take a generated label. */
   request?: { provisionalLabel?: string };
-  /** Branch and linked pull request lines for the summary prompt. */
   worktreeContext?: string;
 }
 
@@ -41,12 +34,10 @@ function describeWorktree(worktree: WorktreeData): string {
   return lines.join('\n');
 }
 
-/** Reads what the summary prompt needs to propose a display label. */
 export async function readWorktreeDisplayLabelContext(
   projectId: string,
   worktreeId: string,
 ): Promise<WorktreeDisplayLabelContext> {
-  // Bot and Cowork projects have no code-worktree rows to label.
   if (isBotProjectId(projectId) || isCoworkWorkspace(projectId)) {
     return {};
   }
@@ -73,16 +64,10 @@ export interface GeneratedDisplayLabelInput {
   projectId: string;
   worktreeId: string;
   candidate: GeneratedWorktreeLabelCandidate | null;
-  /** The conversation, changes and worktree context the label must reflect. */
   evidence: string;
   observabilityTaskKey?: string;
 }
 
-/**
- * Validates a proposed label and records it when it names the work. A
- * rejected candidate leaves the row as it is, so the next summary run tries
- * again with more of the conversation.
- */
 export async function applyGeneratedDisplayLabel(
   input: GeneratedDisplayLabelInput,
 ): Promise<void> {

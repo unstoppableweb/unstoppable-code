@@ -18,6 +18,7 @@
     "./runtime": "./src/runtime.ts",
     "./session-policy": "./src/session-policy.ts",
     "./setup-withdrawal": "./src/setup-withdrawal.ts",
+    "./shortened-text": "./src/shortened-text.ts",
     "./text-redaction": "./src/text-redaction.ts",
     "./tool-authorization": "./src/tool-authorization.ts",
     "./tool-correlation": "./src/tool-correlation.ts",
@@ -28,7 +29,8 @@
     "./turn-driver": "./src/turn-driver.ts",
     "./local-host": "./src/local-host.ts",
     "./local-driver": "./src/local-driver.ts",
-    "./local-channel": "./src/local-channel.ts"
+    "./local-channel": "./src/local-channel.ts",
+    "./wire-bounds": "./src/wire-bounds.ts"
   },
   "dependencies": {
     "@canopy/agent-transcript": "workspace:*",

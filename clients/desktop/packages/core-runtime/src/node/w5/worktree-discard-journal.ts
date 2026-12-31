@@ -1,16 +1,55 @@
 import type { WorktreeDiscardTargetKind } from '@canopy/protocol/remote-control/shell';
 import type { DestructiveRecoveryRecord } from '@canopy/protocol/remote-control/shell/lifecycle-journal';
+import { isValidId } from '../identifiers';
+import {
+  worktreeCheckoutNameOfRow,
+  worktreeSavedReferencesOfRow,
+  worktreeStorageKeyOfRow,
+  type CapturedWorktreeKeys,
+  type WorktreeKeyRow,
+} from './worktree-storage-keys';
 
-/*
- * What a worktree discard (CAN-5334) records in its journal and reads back on
- * a retry (CAN-4098 L6b-1): its step phases, its source set and its Git
- * cleanup outcomes. Pure; both the describe and the discard read them.
- */
+export function anotherRowUsesCheckout(
+  captured: Pick<CapturedWorktreeKeys, 'worktreeId' | 'checkoutName'>,
+  rows: readonly Pick<WorktreeKeyRow, 'uuid' | 'displayName'>[],
+): boolean {
+  return rows.some(
+    (row) =>
+      row.uuid !== captured.worktreeId &&
+      worktreeCheckoutNameOfRow(row) === captured.checkoutName,
+  );
+}
 
-/**
- * One repository's Git metadata cleanup. `refs-unlisted`: Git's entries are
- * gone, but the unreadable descriptor could not name its refs.
- */
+export function discardKeyRefusal(
+  captured: CapturedWorktreeKeys,
+  rows: readonly WorktreeKeyRow[],
+): 'unverifiable-target' | 'evidence-mismatch' | null {
+  if (!isValidId(captured.checkoutName) || !isValidId(captured.storageKey))
+    return 'unverifiable-target';
+  if (anotherRowUsesCheckout(captured, rows)) return 'evidence-mismatch';
+  for (const row of rows) {
+    if (row.uuid === captured.worktreeId) continue;
+    const references = worktreeSavedReferencesOfRow(row);
+    if (
+      references.includes(captured.worktreeId) ||
+      references.includes(captured.storageKey)
+    )
+      return 'evidence-mismatch';
+  }
+  return null;
+}
+
+export function savedKeysDifferFromRow(
+  saved: DestructiveRecoveryRecord['capturedKeys'],
+  row: WorktreeKeyRow | null | undefined,
+): boolean {
+  if (!saved || !row) return false;
+  return (
+    saved.checkoutName !== worktreeCheckoutNameOfRow(row) ||
+    saved.storageKey !== worktreeStorageKeyOfRow(row)
+  );
+}
+
 export type GitCleanupOutcome =
   | 'cleaned'
   | 'refs-unlisted'
@@ -24,10 +63,19 @@ export const GIT_CLEANUP_OUTCOMES: readonly GitCleanupOutcome[] = [
   'failed',
 ];
 
+export const QUARANTINE_CONTENTS_REFUSED = 'verified-quarantine-contents';
+
+export function refusedQuarantineContents(
+  record: DestructiveRecoveryRecord,
+): boolean {
+  return record.steps.some(
+    (step) =>
+      step.state === 'pending' && step.code === QUARANTINE_CONTENTS_REFUSED,
+  );
+}
+
 export const TARGET_PHASE_PREFIX = 'discard:target:';
-/** One per repository, recorded inside `discard:git-cleanup` (phase strings only). */
 export const GIT_RESULT_PHASE_PREFIX = 'discard:git-result:';
-/** The repository ids an attempt with the row used, as a JSON array; the last wins. */
 export const SOURCE_SET_PHASE_PREFIX = 'discard:source-set:';
 
 export function sourceSetPhaseOf(
@@ -66,12 +114,6 @@ function recordedSourceSet(
   }
 }
 
-/**
- * The sources a resume without its row reports. A journal from before the
- * source set was recorded falls back to the repositories its Git cleanup
- * recorded, which the row removal always follows: never the configuration,
- * which a placeholder row reads as every repository (review r5 finding 1).
- */
 export function missingRowSourceScope(
   record: DestructiveRecoveryRecord,
 ): ReadonlySet<string> {
@@ -86,10 +128,6 @@ export const REMOVAL_ORDER: readonly WorktreeDiscardTargetKind[] = [
   'files-only-recovery',
 ];
 
-/**
- * What an interrupted discard already removed: each target an earlier
- * attempt started on that is now gone, so the plan no longer lists it.
- */
 export function removedByEarlierAttempts(
   resume: DestructiveRecoveryRecord,
   remaining: readonly { kind: WorktreeDiscardTargetKind }[],
@@ -102,7 +140,6 @@ export function removedByEarlierAttempts(
   );
 }
 
-/** The finished Git cleanup's outcomes by repository; a rerun's later entry wins. */
 export function recordedGitCleanup(
   resume: DestructiveRecoveryRecord,
 ): Map<string, GitCleanupOutcome> {
@@ -124,10 +161,6 @@ export function recordedGitCleanup(
   return byRepo;
 }
 
-/**
- * A finished cleanup's results for a retry, in source order. As the
- * description counts it, a source it did not record did not finish.
- */
 export function resumedGitCleanup(
   resume: DestructiveRecoveryRecord,
   sources: readonly { repoId: string }[],

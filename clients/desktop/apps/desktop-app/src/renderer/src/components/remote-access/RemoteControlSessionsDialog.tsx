@@ -14,16 +14,6 @@ import {
   useRemoteControlStatusUi,
 } from './remote-control-status';
 
-/**
- * Who is controlling this computer, and Disconnect for each. The account
- * menu's Remote Control item opens it instead of the Remote Control dialog
- * while a session is live; a Disconnect that failed from the connect toast
- * opens it with the error. It closes itself when the last session ends, so
- * the next press of Remote Control opens the Remote Control dialog again.
- *
- * Primary actions only: the close button, Escape and the scrim dismiss it.
- * Renders nothing in a window that shows another computer.
- */
 export function RemoteControlSessionsDialog(): JSX.Element | null {
   const live = useLiveRemoteControllers();
   const open = useRemoteControlStatusUi((s) => s.open);
@@ -47,8 +37,6 @@ function SessionsDialog({
   const setFailure = useRemoteControlStatusUi((s) => s.setFailure);
   const [busyDeviceId, setBusyDeviceId] = useState<string | null>(null);
   const busy = busyDeviceId !== null;
-  // Hosted agents work here with limits, which their rows state; only the
-  // other devices can see and change everything.
   const fullControl = controllers.filter(
     (controller) => controller.kind !== 'hosted',
   ).length;
@@ -68,8 +56,6 @@ function SessionsDialog({
       closeOnBackdrop={!busy}
       closeButtonDisabled={busy}
       dataTestId="remote-control-sessions-dialog"
-      // Named like the menu item that opens it; the rows name the devices,
-      // so the title does not repeat them.
       title={REMOTE_CONTROL_LABEL}
       subtitle={
         fullControl === 0
@@ -79,7 +65,6 @@ function SessionsDialog({
             : `${fullControl} devices can see and change everything here.`
       }
     >
-      {/* No default margin: the body's gap spaces it. */}
       <DesktopErrorBanner
         errorSource="remote-control-sessions"
         className=""

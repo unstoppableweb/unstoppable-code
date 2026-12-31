@@ -8,14 +8,6 @@ import { useGitHubCliStatus } from './useGitHubCliStatus';
 
 const NO_STORE_SUBSCRIPTION = (): (() => void) => () => undefined;
 
-/**
- * The GitHub CLI login the star prompt stars as, or null. Checks the CLI
- * only once the prompt is available, so a composer mount never spawns `gh`
- * before the fifth prompt. A remote-control window gets null: its CLI status
- * is the controlled computer's, while the star runs on this one. Its store is
- * already null there, so this is defense in depth against naming the wrong
- * account.
- */
 export function useGitHubStarPromptLogin(
   store: GitHubStarPromptStore | null,
 ): string | null {

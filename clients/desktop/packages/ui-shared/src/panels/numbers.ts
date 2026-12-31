@@ -8,16 +8,10 @@
  *  primitives (sash / splitview / gridview), adapted to Canopy lint rules.
  *--------------------------------------------------------------------------------------------*/
 
-/**
- * Clamps `value` between `min` and `max`, inclusive.
- */
 export function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
-/**
- * Positive euclidean modulo. `rot(-1, 3)` is `2`.
- */
 export function rot(index: number, modulo: number): number {
   return ((index % modulo) + modulo) % modulo;
 }

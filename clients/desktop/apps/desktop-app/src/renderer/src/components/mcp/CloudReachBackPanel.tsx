@@ -35,11 +35,6 @@ function settle(result: CloudReachBackResult): void {
   if (!result.ok) throw new Error(RESULT_MESSAGES[result.reason]);
 }
 
-/**
- * Whether cloud chats can use this desktop MCP server (CAN-6176 PR 7c), one
- * section per config. Only while the window has `cloudReachBack` and cloud
- * chats are on; main refuses every change otherwise.
- */
 export function CloudReachBackPanel({
   serverId,
   serverName,
@@ -53,16 +48,12 @@ export function CloudReachBackPanel({
 }): JSX.Element | null {
   const { cloudReachBack } = useCapabilities();
   const enabled = useCanopyDesktopCloudChatsEnabled();
-  // What's shown, and any opt-in, belongs to the account signed in now.
   const accountId = useCanopyCloudAccountState().account?.account?.id ?? null;
   const [servers, setServers] = useState<readonly CloudReachBackServerView[]>(
     [],
   );
   const [calls, setCalls] = useState<readonly CloudReachBackActivityView[]>([]);
   const shown = cloudReachBack === true && enabled && accountId !== null;
-  // Each read, and each account change, takes a new generation; a read
-  // answers only if it is still the latest, so a late answer for an account
-  // signed out since never fills the panel or seeds its dialog.
   const generation = useRef(0);
 
   const reload = useCallback(async (): Promise<void> => {
@@ -84,8 +75,6 @@ export function CloudReachBackPanel({
     void reload().catch((caught: unknown) => reportClientAppError(caught));
   }, [reload, shown, accountId]);
 
-  // One loader per config, kept across renders so an open dialog keeps its
-  // choices.
   const loaders = useMemo(
     () =>
       new Map(
@@ -112,7 +101,6 @@ export function CloudReachBackPanel({
           configs.length > 1 ? `${serverName} (${config.name})` : serverName;
         return (
           <CloudReachBackSection
-            // Another account closes an open dialog rather than reusing it.
             key={`${accountId}:${config.id}`}
             serverName={name}
             state={

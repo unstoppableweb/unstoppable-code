@@ -48,14 +48,6 @@ import { createW5CoreWorkspaceProjectionReads } from './core-workspace-w5-reads'
 import type { WorkspaceCheckoutReads } from './workspace-checkout-reads';
 import type { WorkspaceConfigNormalizer } from './workspace-config-normalizer';
 
-/*
- * The daemon's `core.workspace.*` / `core.worktree.*` list and get
- * (CAN-8350): the shared projection (CAN-7239) over one view of the daemon's
- * W5 read model per query, with desktop's checks, request shapes, provenance,
- * paging and errors. Results are path-free by construction; a capture failure
- * fails the query with its own error, as desktop's adapter rethrows it.
- */
-
 export type CoreWorkspaceReadHandlers = Pick<
   CanopyQueryHandlerMap<CanopyHandlerContext>,
   | 'core.workspace.list'
@@ -75,17 +67,13 @@ type Pinned =
   | PinnedList<'core.worktree.list', CoreWorktree>;
 
 export interface CoreWorkspaceReadsOptions extends W5DaemonReadModelOptions {
-  /** The daemon's own authority; a scope naming another is refused. */
   readonly authorityId: string;
-  /** The manifest normalizer Electron main reads with (CAN-8809). */
   readonly normalizer: WorkspaceConfigNormalizer;
-  /** The checkout reads a listing and the source overlay need (CAN-8809). */
   readonly checkout?: WorkspaceCheckoutReads;
 }
 
 export interface CoreWorkspaceReads {
   readonly handlers: CoreWorkspaceReadHandlers;
-  /** Teardown: drops every listing and stops the read model. */
   stop(): void;
 }
 
@@ -94,7 +82,6 @@ const DISCOVER_WORKSPACES: W5CaptureRequest = {
   discoverWorkspaces: true,
 };
 
-/** The index and one workspace's `files`, as desktop requests them. */
 function workspaceCapture(
   workspaceId: string,
   files: readonly ('manifest' | 'worktrees')[],
@@ -128,7 +115,6 @@ export function createCoreWorkspaceReads(
       checkout: options.checkout,
     });
 
-  /** One projected item, read and published from one view. */
   const item = <Item extends object>(
     request: W5CaptureRequest,
     context: CanopyHandlerContext,
@@ -144,7 +130,6 @@ export function createCoreWorkspaceReads(
       );
     });
 
-  /** A listing's first page, pinning the rest when it spans pages. */
   const firstPage = <Item extends object>(
     binding: CoreReadSnapshotBinding,
     request: W5CaptureRequest,

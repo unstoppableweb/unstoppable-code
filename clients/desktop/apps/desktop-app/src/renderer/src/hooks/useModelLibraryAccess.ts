@@ -5,11 +5,11 @@ import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/const
 import { useStableAiCreditsScope } from '@/lib/aiCreditsScope';
 import {
   ensureModelLibraryAccessSubscribed,
+  refreshChangedWorkModelLibraryAccess,
   refreshWorkModelLibraryAccess,
   useModelLibraryAccessStore,
 } from '@/lib/modelLibraryAccess';
 
-/** Access for this work owner; a personal purchase never unlocks organization work. */
 export function useWorkModelLibraryAccess(
   scope?: AiCreditsScopeRequest,
   enabled = true,
@@ -31,11 +31,7 @@ export function useWorkModelLibraryAccess(
         window.dispatchEvent(new Event(CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT));
         return;
       }
-      // A read admitted before the signal may still carry the previous answer.
-      // Wait for it before requesting the authoritative post-signal result.
-      void refreshWorkModelLibraryAccess(stableScope).then((): void => {
-        if (active) refresh();
-      });
+      refreshChangedWorkModelLibraryAccess(stableScope);
     };
     const restart = (): void => {
       stopWatch?.();

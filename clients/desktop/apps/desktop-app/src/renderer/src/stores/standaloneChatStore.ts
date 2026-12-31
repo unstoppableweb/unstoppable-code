@@ -1,6 +1,8 @@
+import type { ConfirmedRepositories } from '@canopy/protocol/remote-control/shell/project-deletion-discard';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { deliverChatDraftText } from '@/lib/chatDraftInbox';
+import { returnRefusedText } from '@/lib/chatDraftInbox';
+import { wasSavedThenRefused } from '@/lib/saved-refusal';
 import {
   BOT_PRIMARY_SCOPE_ID,
   isBotProjectId,
@@ -52,6 +54,12 @@ import {
   buildAttachmentPromptContexts,
 } from './chat/attachments';
 import { hydratePersistedChatTab } from '@/lib/chatTabPersistence';
+import { newComposerMessageId } from './chat/ids';
+import { getChatToastAttribution } from './chat/notifications';
+import { useGitHubStore } from './githubStore';
+import { followsLocalSend } from './chat/local-refusal';
+import { ownsLocalSend } from './chat/local-send-owner';
+import { useWorkspaceContextStore } from './workspaceContextStore';
 import {
   useChatStore,
   WORKTREE_CHAT_OPEN_ARCHIVE_TRANSCRIPT_EVENT,
@@ -73,7 +81,10 @@ import type { ProjectsLoadResult } from '@canopy/desktop-shared/workspace-read-r
 import { isWebCoreScope } from '@/lib/chat-authority';
 import { webCoreCoworkProject } from '@/lib/cowork-directory';
 import { notifyWorktreeRemoved } from '@/lib/worktree-removal-listeners';
-import { readInstalledOrchestratorPrimaryChatId } from '@/lib/bots/orchestrator-primary';
+import {
+  readInstalledOrchestratorPrimaryChatId,
+  readListedPrimaryChatId,
+} from '@/lib/bots/orchestrator-primary';
 import { resolveChatOwner } from '@/lib/bots/bot-chat-owner';
 import {
   beginBotScopeLanding,
@@ -81,11 +92,10 @@ import {
 } from '@/lib/bots/bot-chat-seen';
 import { webCoreUnavailable } from './chat/web-core/web-core-chat-backend';
 import { pendingTabCreation } from './chat/pending-tab-creation';
+import { holdStarterChats } from './chat/starter-chat-holds';
+import { recordLayoutChoice } from './chat/attention-landing-intent';
+import { removePromptStashesForProject } from '@/lib/promptStashStorage';
 
-/**
- * A web core project's tasks as work entries, from the cloud cowork store; a
- * web core id never reaches main's registry (CAN-6175 D1).
- */
 function webCoreWorkEntries(projectId: string): {
   entries: CoworkWorkEntryMeta[];
 } {
@@ -94,19 +104,10 @@ function webCoreWorkEntries(projectId: string): {
   return { entries: [...project.entries] };
 }
 
-/**
- * Refuses a work-entry or project change the web core doesn't serve through
- * this store, before any request. Cloud tasks are renamed, archived and
- * reordered from their own sidebar rows.
- */
 function refuseWebCoreProject(projectId: string, member: string): void {
   if (isWebCoreScope(projectId)) throw webCoreUnavailable(member);
 }
 
-/**
- * Whether a selection may be written to main's startup preferences. A web
- * core project is never restored at startup, before the cloud connects.
- */
 function persistsCoworkSelection(
   scopedWorkspaceId: string | null,
   projectId: string,
@@ -114,31 +115,18 @@ function persistsCoworkSelection(
   return scopedWorkspaceId === null && !isWebCoreScope(projectId);
 }
 
-/** Sentinel value indicating summary is still being generated. */
 export const SUMMARY_LOADING = '__loading__';
 
 function workEntryKey(workspaceId: string, entryId: string): string {
   return `${workspaceId}/${entryId}`;
 }
 
-/**
- * The catch-all Cowork workspace for the current scoping context: the
- * organization's own Chats workspace in org scope, Personal's otherwise.
- * Uses the sidebar's flag and hydration gate, so it answers Personal until
- * organization scoping is enabled and the context is known.
- */
 export function currentDefaultCoworkWorkspaceId(): string {
   return defaultCoworkWorkspaceIdForContext(getSidebarScopingContext());
 }
 
-/**
- * A project-less chat was started in an organization whose Chats workspace
- * is not on this device yet. The chat is refused rather than filed under
- * Personal, which would run it with the wrong resources and policy.
- */
 export class OrgDefaultChatsUnavailableError extends Error {
   readonly workspaceId: string;
-  // `declare`: only some programs' libs (via type-fest) give Error a `cause`.
   declare readonly cause?: unknown;
 
   constructor(workspaceId: string, options?: { cause?: unknown }) {
@@ -149,13 +137,6 @@ export class OrgDefaultChatsUnavailableError extends Error {
   }
 }
 
-/**
- * Main has not registered this Cowork project, so its Work Entries cannot be
- * read (CAN-8420): a context's Chats default not provisioned yet, or missing
- * while its read is refused on a degraded startup handoff (the
- * background-service notice covers that, CAN-7061 and CAN-7316), or a row
- * only a projection-only projects load has read.
- */
 export class CoworkProjectNotListedError extends Error {
   readonly workspaceId: string;
 
@@ -173,10 +154,6 @@ export function isListedChatProject(
   return chatProjects.some((project) => project.id === projectId);
 }
 
-/**
- * Whether main is known not to have registered `projectId` as a Cowork
- * workspace, so a Work Entry read would be refused (CAN-8420).
- */
 function isKnownUnregisteredCoworkProject(
   state: Pick<StandaloneChatState, 'chatProjects' | 'chatProjectsLoaded'>,
   projectId: string,
@@ -184,12 +161,8 @@ function isKnownUnregisteredCoworkProject(
   if (isListedChatProject(state.chatProjects, projectId)) return false;
   const projects = useProjectsStore.getState();
   const row = projects.projects.find((project) => project.id === projectId);
-  // A Cowork row only a projection-only (`stale`) load has read. A non-Cowork
-  // id is a caller defect: it is requested, so main reports it unclassified.
   if (row !== undefined)
     return row.type === 'cowork' && !wasLoadedAuthoritatively(projectId);
-  // Listed nowhere: only a context's Chats default is known to be missing.
-  // Any other id may be one main just created, so it is read as before.
   return (
     state.chatProjectsLoaded &&
     projects.hasHydratedProjects &&
@@ -228,19 +201,8 @@ export async function requireOrgDefaultChatsEligibility(
   return organizationId;
 }
 
-/**
- * An organization's Chats default is not listed (CAN-8420): refuse,
- * classified, before any Work Entry request. It may still be provisioning, so
- * its not-ready notice shows; when main's provisioning publishes it, the
- * projects reload it sends shows it in Home, and the page opens it on Try
- * again or its next initialize. Nothing here waits, so a refusal never acts
- * after a context switch. Personal's default is never refused here
- * (CAN-8687): initialize opens it unlisted.
- */
 function refuseUnlistedContextDefault(contextDefaultId: string): Error {
   const unavailable = new OrgDefaultChatsUnavailableError(contextDefaultId);
-  // As in createWorkEntryInProject: the organization's Chats is the active
-  // destination, so its notice and Try again show instead of Personal's.
   useStandaloneChatStore.setState({
     orgDefaultChatsError: {
       projectId: contextDefaultId,
@@ -250,7 +212,6 @@ function refuseUnlistedContextDefault(contextDefaultId: string): Error {
   return classifyError(unavailable, 'external.service_unavailable');
 }
 
-/** A project that opens has no stale not-ready notice (CAN-8420). */
 function clearedOrgDefaultChatsError(
   state: Pick<StandaloneChatState, 'orgDefaultChatsError'>,
   projectId: string,
@@ -260,7 +221,6 @@ function clearedOrgDefaultChatsError(
     : {};
 }
 
-/** Apply an optional start-page patch; null removes the stored value. */
 function withStartPagePatch(
   project: ChatProjectData,
   startPage: UpdateChatProjectRequest['startPage'],
@@ -277,7 +237,6 @@ function sortChatProjects(projects: ChatProjectData[]): ChatProjectData[] {
     const aDefault = isDefaultCoworkWorkspaceId(a.id);
     const bDefault = isDefaultCoworkWorkspaceId(b.id);
     if (aDefault !== bDefault) return aDefault ? -1 : 1;
-    // Personal's catch-all ahead of any organization's.
     if (aDefault && bDefault) {
       if (a.id === DEFAULT_COWORK_WORKSPACE_ID) return -1;
       if (b.id === DEFAULT_COWORK_WORKSPACE_ID) return 1;
@@ -290,8 +249,6 @@ function syncCoworkWorkEntryCount(
   workspaceId: string,
   entries: readonly { readonly pinned?: boolean }[],
 ): void {
-  // Scoped/popout test harnesses replace the projects store with a minimal
-  // facade because those surfaces do not own the main sidebar.
   if (typeof useProjectsStore.setState !== 'function') return;
   const workEntryCount = entries.length;
   const pinnedWorkEntryCount = entries.reduce(
@@ -375,11 +332,6 @@ function workEntryMetaEqual(
   );
 }
 
-/**
- * Structural equality for the derived work-entry meta list so event-driven
- * refreshes only write state (and re-render subscribers) when something
- * actually changed. Mirrors the old `standaloneChatMetaListEqual` discipline.
- */
 function workEntryMetaListEqual(
   left: CoworkWorkEntryMeta[],
   right: CoworkWorkEntryMeta[],
@@ -416,6 +368,14 @@ interface PreferredWorkEntry {
   attentionLanding?: boolean;
 }
 
+interface HomeSubmission {
+  onOwnerChanged: () => void;
+  onSending: () => void;
+  userMessageId: string;
+  submittedAt: number;
+  onDispatchUncertain: () => void;
+}
+
 interface StandaloneChatRecovery {
   userMessageId: string;
   onCreated: (target: {
@@ -427,90 +387,27 @@ interface StandaloneChatRecovery {
 }
 
 interface StandaloneChatState {
-  /** Work Entries of the active cowork workspace in persisted sidebar order. */
   workEntries: CoworkWorkEntryMeta[];
   chatProjects: ChatProjectData[];
-  /** The Work Entry whose panel grid is currently rendered, when selected. */
   activeWorkEntryId: string | null;
-  /**
-   * The Work Entry the page has moved to while its tabs load for the first
-   * time: the page shows it loading, never another entry's grid (CAN-6754).
-   */
   loadingWorkEntryId: string | null;
   activeChatProjectId: string;
-  /**
-   * Non-null when this store instance is pinned to a single workspace (the
-   * App Advisor popout renderer scopes to `APP_ADVISOR_PROJECT_ID`). While
-   * scoped:
-   * - `chatProject.list` is never called (the single workspace config is
-   *   synthesized);
-   * - `projectsStore.loadProjects` is never triggered from this store;
-   * - `lastActiveContext` MRU preferences are NEVER written — scoped mode
-   *   must not corrupt main-window startup routing;
-   * - `switchChatProject` is forbidden (dev-guarded).
-   */
   scopedWorkspaceId: string | null;
   initialized: boolean;
   chatProjectsLoaded: boolean;
-  /**
-   * Legacy archived-chat overlay: the chat-history chat currently shown
-   * above the panel grid, or null when the overlay is closed.
-   */
   archiveOverlayChatId: string | null;
-  /** null = no archived chat selected, SUMMARY_LOADING = generating, string = ready */
   activeSummary: string | null;
   activeArchiveData: ActiveArchiveData | null;
-  /**
-   * Whether the Cowork cold-start empty state has been dismissed this session.
-   * Lives in the store (not component-local state) so it survives
-   * `StandaloneChatPage` unmount/remount when the user switches tabs before
-   * sending any message. See `StandaloneChatPage` cold-start gate.
-   */
   coldStartDismissed: boolean;
-  /** First-use organization Chats provisioning failure shown in the chat page. */
   orgDefaultChatsError: { projectId: string; message: string } | null;
 
-  /* ── Sidebar multi-project fields ── */
-  /**
-   * Per-project Work Entry lists for the unified sidebar's cowork rows.
-   * Populated lazily via {@link StandaloneChatState.loadSidebarProjectEntries}
-   * from the same `workEntries.list` IPC the active-project path uses. The
-   * active project is derived from the live
-   * {@link StandaloneChatState.workEntries} array while active; when switching
-   * projects, the outgoing active project's list is snapshotted here for
-   * inactive sidebar rendering.
-   */
   sidebarEntriesByProject: Record<string, CoworkWorkEntryMeta[]>;
-  /**
-   * Lazily loaded per-project LEGACY archived chats (`chat-history/` +
-   * pre-entry archives, served by `standaloneChat.list` which now returns
-   * only archived metas). Backs the sidebar's read-only "Archived" subgroup.
-   */
   legacyArchivedByProject: Record<string, StandaloneChatMeta[]>;
-  /**
-   * Cold-start initialization. Single-flight: concurrent callers share one
-   * run. `preferred` names the entry an explicit sidebar click is heading to.
-   */
   initialize: (preferred?: PreferredWorkEntry) => Promise<void>;
-  /**
-   * Scoped initialization for single-workspace renderers (the App Advisor
-   * popout). Pins `activeChatProjectId` to `workspaceId`, synthesizes the
-   * workspace configuration (no `chatProject.list`), lists Work Entries
-   * (lazily creating/reusing the first empty entry), and selects the most
-   * recent entry through the standard chatStore worktree selection.
-   * `openPrimary` lands a custom Bot on its Primary scope, also when that
-   * Bot is already shown on a Task (BOTS-09: its sidebar row, Bots list
-   * Open and ⌘K open the Primary scope), on the chat tab that scope last
-   * showed, or its Primary chat when that tab is gone (CAN-10887). The
-   * default Bot lands on its Primary, and honors `openPrimary`, only while
-   * Bots is on and main has written that chat (BOTS-20); otherwise it
-   * opens as before.
-   */
   initializeScoped: (
     workspaceId: string,
     options?: { readonly openPrimary?: boolean },
   ) => Promise<void>;
-  /** Refresh scoped App Advisor defaults after a preference broadcast. */
   applyScopedPreferences: (preferences: PreferencesData) => void;
   loadChatProjects: () => Promise<void>;
   applyWorkEntriesSnapshot: (
@@ -531,96 +428,48 @@ interface StandaloneChatState {
     name: string,
     submissionId?: string,
   ) => Promise<ChatProjectData>;
-  /**
-   * Seeds a new cowork project from a curated Blueprint (CAN-2964). Curated
-   * seeds are deliberately NOT installs: they carry no lineage claim, so the
-   * same Blueprint can be used as many times as the user likes.
-   *
-   * Returns the whole create response, not just the project: a curated seed
-   * now applies the Blueprint's plugin and custom-skill refs, so the refs this
-   * device could not resolve come back with it and the caller reports them.
-   */
   createChatProjectFromBlueprint: (
     blueprint: DesktopBlueprintCatalogEntry,
     name: string,
   ) => Promise<CreateChatProjectFromTemplateResponse>;
-  /** Installs a member-visible Team or Organization template after main re-verifies its pin. */
   createChatProjectFromSharedTemplate: (
     template: WorkspaceTemplateShareSummary,
     name: string,
   ) => Promise<CreateChatProjectFromTemplateResponse>;
-  /**
-   * Creates (or, with `organizationProjectId`, resumes) a member-owned
-   * organization Cowork project (CAN-3453). Main binds and publishes the
-   * workspace; on success the project list is reloaded. Callers handle
-   * navigation and never switch the organization context.
-   */
   createOrgCoworkProject: (
     request: CreateOrgCoworkProjectRequest,
   ) => Promise<CreateOrgCoworkProjectResult>;
   updateChatProject: (req: UpdateChatProjectRequest) => Promise<void>;
-  deleteChatProject: (projectId: string) => Promise<void>;
-  /**
-   * Selects a Work Entry: syncs chatStore worktree selection + tabs, closes
-   * the archive overlay, and persists the cowork MRU context. Idempotent and
-   * cheap when the entry is already selected. Returns false when a newer
-   * destination supersedes the selection before it commits.
-   */
+  deleteChatProject: (
+    projectId: string,
+    confirmedRepositories?: ConfirmedRepositories,
+  ) => Promise<void>;
   selectWorkEntry: (
     entryId: string,
     destinationRequestId?: number,
     options?: { attentionLanding?: boolean },
   ) => Promise<boolean>;
-  /**
-   * Creates a new Work Entry in the active workspace (the main-process create
-   * reuses an existing EMPTY entry instead of piling up duplicates) and
-   * selects it. This is the sidebar "+" semantics: a new multi-chat work area.
-   */
   createWorkEntry: (options?: SidebarItemGroupCreationOptions) => Promise<void>;
-  /** Rename override for an entry (null clears). Defaults to the active workspace. */
   renameWorkEntry: (
     entryId: string,
     title: string | null,
     projectId?: string,
   ) => Promise<void>;
-  /**
-   * User-driven completion flag for an entry, mirroring the code-worktree done
-   * state. Cowork has no PR-merge signal, so this is the only "finished" marker
-   * an entry carries. Defaults to the active workspace.
-   */
   setWorkEntryStatus: (
     entryId: string,
     status: 'active' | 'done',
     projectId?: string,
   ) => Promise<void>;
-  /**
-   * Pins or unpins an entry within its workspace's sidebar section (CAN-1074).
-   * Pinned entries float above the recency-ordered tail. Defaults to the
-   * active workspace.
-   */
   setWorkEntryPinned: (
     entryId: string,
     pinned: boolean,
     projectId?: string,
   ) => Promise<void>;
-  /** Persists manual sidebar order for every active entry in a workspace. */
   reorderWorkEntries: (
     projectId: string,
     activeEntryId: string,
     overEntryId: string,
   ) => Promise<void>;
-  /**
-   * Deletes a Work Entry (sessions + per-entry data + registry row are all
-   * destroyed main-side) and cleans up renderer state. When the active entry
-   * is deleted, the next most-recent entry is selected (one is created when
-   * none remain). Defaults to the active workspace.
-   */
-  /**
-   * Remove a Work Entry into the workspace's retained containers. Deletion
-   * retention is always on: by default the entry becomes a "Deleted" item
-   * the sweep removes after the retention window; `lockAfterArchive` keeps
-   * it as an "Archived" item until the user deletes it.
-   */
   deleteWorkEntry: (
     entryId: string,
     projectId?: string,
@@ -630,104 +479,44 @@ interface StandaloneChatState {
     projectId: string,
     entryId: string,
   ) => Promise<void>;
-  /** Leave a work entry that is being removed if it is the active one. */
   leaveRemovedWorkEntry: (projectId: string, entryId: string) => Promise<void>;
-  /**
-   * New chat tab within the ACTIVE Work Entry. Reuses the entry's empty
-   * active tab instead of creating a duplicate. CoworkTopBar's New-chat
-   * button routes here. A Bot's Primary scope holds only its Primary, so
-   * there the new chat is a new Task (CAN-8682).
-   */
   startNewChat: () => Promise<void>;
   dismissColdStart: () => void;
   createStandaloneChatWithMessage: (params: {
-    /** Retain a partially created chat so the caller can recover the exact target. */
     recovery?: StandaloneChatRecovery;
     chatProjectId?: string;
-    /** Blank text creates an empty work entry without starting a turn. */
     message: string;
-    /**
-     * Caller-minted chat tab id, reused across retries of one launch so a
-     * recovering caller can find the chat it already created. Defaults to a
-     * fresh id.
-     */
     chatId?: string;
-    /** Durable initial turn identity for recoverable Try it sends. */
+    localAccountEpoch?: number;
+    homeSubmission?: HomeSubmission;
     initialMessageId?: string;
-    /**
-     * Fires once the entry is allocated and before `message` is sent, so a caller can
-     * persist where the chat lives before the turn is in flight.
-     */
     onChatCreated?: (location: {
       projectId: string;
       worktreeId: string;
       chatId: string;
     }) => void;
-    /**
-     * Optional draft config applied to the newly created chat tab before the
-     * message is sent. Used by the Home surface's send orchestrator
-     * (`dispatchHomeSend`) to carry over the composer draft's model,
-     * thinking level, plugin selections, and staged attachments. Applied
-     * before `sendMessage`. Blank text retains attachments in the tab's
-     * pending draft instead of starting a turn.
-     */
     config?: {
       model?: ChatModel;
       planMode?: boolean;
-      /** See {@link CreateTabTarget.modelExplicitlyChosen}. */
       modelExplicitlyChosen?: boolean;
       modelSelectionMode?: 'auto';
       thinkingLevel?: ThinkingLevel;
-      /**
-       * Exact Codex speed for the created chat, applied through the chat
-       * store's `setSpeed`. Takes precedence over the legacy `fastMode`.
-       */
       speed?: CodexSpeed;
-      /** @deprecated Use `speed`. Legacy boolean: true → Fast, false → Regular. */
       fastMode?: boolean;
       attachments?: AttachmentMeta[];
       scheduledSendDraft?: { runAt: string };
       pluginSelections?: ChatTabPluginSelections;
-      /**
-       * Inherited defaults (the cowork project's and global) the created chat
-       * turns off, applied before the first turn. See
-       * `homeDraftChatPluginSelections`.
-       */
       disabledGlobalPluginSelections?: PluginSelectionTombstones;
-      /**
-       * `file-reference` pills serialized alongside `message` (Task F3). The
-       * cowork root is always the real target cwd (never a repo-shadow
-       * checkout), so these are forwarded to `sendMessage` verbatim — no
-       * rewrite needed.
-       */
       fileReferences?: FileReference[];
       attachmentPaths?: string[];
       attachmentPromptContexts?: ChatAttachmentPromptContext[];
-      /**
-       * Tool-approval mode override for the created chat tab (Home
-       * composer carry-forward). `undefined` leaves the tab unset so the
-       * normal resolution chain applies (tabMode -> hookMode ->
-       * workspaceDefault -> canopyJsonDefault -> surface default ->
-       * `PRODUCT_DEFAULT_APPROVAL_MODE`).
-       */
       approvalMode?: ApprovalMode;
     };
   }) => Promise<string>;
-  /**
-   * Creates a chat tab in the supplied or newly created Work Entry,
-   * preserving a caller-assigned chat id, then sends `message`.
-   * Used by App Advisor quick prompts, where the main process pre-assigns
-   * the chat id before the popout renderer exists.
-   * Returns the chat id actually used.
-   */
   createWorkEntryChatWithMessage: (params: {
-    /** Pre-assigned chat id to preserve (e.g. from a quick-prompt command). */
     chatId?: string;
-    /** Existing Work Entry pre-created for this command. */
     entryId?: string;
-    /** Remove the pre-created entry if dispatch fails. */
     removeEntryOnFailure?: boolean;
-    /** Replace a starter empty tab only when the Work Entry was just created. */
     replaceActiveEmpty?: boolean;
     message: string;
     title?: string;
@@ -745,6 +534,8 @@ interface StandaloneChatState {
       attachmentPromptContexts?: ChatAttachmentPromptContext[];
     };
     sendOptions?: {
+      localAccountEpoch?: number;
+      asDraft?: boolean;
       initiationSource?: ChatSendMessageRequest['initiationSource'];
       automationName?: string;
       userMessageId?: string;
@@ -752,72 +543,31 @@ interface StandaloneChatState {
       packageOverlay?: ChatSendMessageRequest['packageOverlay'];
     };
   }) => Promise<string>;
-  /**
-   * LEGACY COMPAT: select a chat by chatId. Resolves which Work Entry owns
-   * the chat via `workEntries.resolveChat`, selects that entry, and switches
-   * to the tab. When the chat only exists in an entry's unified archive, the
-   * entry is selected without opening the archive UI. No-op when the chat
-   * cannot be resolved. Callers: AuditTrailPage, WorkersPage, ForkedFromLink,
-   * and the App Advisor dispatcher (until Work Entries Phase 3).
-   */
-  /** Returns false when a newer destination wins or the chat is unavailable. */
   selectChat: (chatId: string) => Promise<boolean>;
   selectArchivedChat: (chatId: string) => Promise<void>;
   selectArchive: (chatId: string) => Promise<void>;
-  /** Closes the legacy archived-chat overlay, revealing the panel grid. */
   closeArchiveOverlay: () => void;
-  /** Resume a LEGACY archived chat into a fresh Work Entry. */
   resumeArchivedChat: (chatId: string) => Promise<void>;
 
-  /* ── Sidebar multi-project actions ── */
-  /** Loads (or refreshes) a project's entry list into `sidebarEntriesByProject`. */
   loadSidebarProjectEntries: (projectId: string) => Promise<void>;
-  /** Loads a project's legacy archived chats into `legacyArchivedByProject`. */
   loadLegacyArchivedChats: (projectId: string) => Promise<void>;
-  /** Clears the active Work Entry without touching the chat store selection (CAN-2954 context switch). */
   clearActiveWorkEntry: () => void;
-  /** Invalidates every in-flight Work Entry navigation (open, project switch, select) so a pending request cannot install its destination after a context switch (CAN-2954). */
   cancelPendingWorkEntryNavigation: () => void;
-  /**
-   * Opens a Work Entry from the sidebar. Ensures the standalone chat state is
-   * initialized and the target project is active before selecting the entry.
-   * Callers handle navigation.
-   */
   openWorkEntryFromSidebar: (
     projectId: string,
     entryId: string,
   ) => Promise<void>;
-  /**
-   * Opens a LEGACY archived chat from the sidebar in the archive overlay.
-   * Callers handle navigation.
-   */
   openArchivedChatFromSidebar: (
     projectId: string,
     chatId: string,
   ) => Promise<void>;
-  /**
-   * Creates a Work Entry in the given project from the sidebar, switching to
-   * it first if it isn't the active project. The main-side create reuses an
-   * existing empty entry, so repeated clicks never pile up duplicates.
-   * Callers handle navigation.
-   */
   createWorkEntryInProject: (
     projectId: string,
     options?: SidebarItemGroupCreationOptions,
   ) => Promise<void>;
-  /**
-   * Activates a just-created Cowork workspace, expands its sidebar row, and
-   * ensures an active Work Entry is visible immediately.
-   */
   activateCreatedCoworkWorkspace: (projectId: string) => Promise<boolean>;
 }
 
-/**
- * Returns the Work Entry list a sidebar project row should render. The active
- * project derives from the live `workEntries` array; other projects read the
- * lazily loaded `sidebarEntriesByProject` map. Non-reactive read helper for
- * use inside store methods and memoized selectors.
- */
 export function getSidebarProjectEntries(
   state: Pick<
     StandaloneChatState,
@@ -831,14 +581,6 @@ export function getSidebarProjectEntries(
   return state.sidebarEntriesByProject[projectId] ?? [];
 }
 
-/**
- * Whether the shown Work Entry still loads its tabs for the first time. A
- * page shows it loading instead of its grid (CAN-6754): a grid that mounts
- * first hydrates the default layout, and the entry's tabs then land in it as
- * a change the layout records as the person's own. That marks an untouched
- * new entry customized, so main never reuses it for the next New chat
- * (CAN-8689).
- */
 export function selectActiveWorkEntryLoading(
   state: Pick<StandaloneChatState, 'activeWorkEntryId' | 'loadingWorkEntryId'>,
 ): boolean {
@@ -849,14 +591,29 @@ export function selectActiveWorkEntryLoading(
 }
 
 let switchChatProjectRequestId = 0;
-/**
- * The entry each scoped workspace last showed, so the Bot renderer returns
- * to it when a Bot is opened again (BOTS-09).
- */
 const scopedActiveEntryByWorkspace = new Map<string, string>();
 let coworkDestinationRequestId = 0;
 
-/** Shows the tab a Bot's loaded Primary scope opens on (CAN-10887). */
+const PROMPT_IN_PRIMARY =
+  "Your prompt wasn't sent. It's waiting in the Primary chat's message box.";
+const PROMPT_UNTIL_PRIMARY_LOADS =
+  "Your prompt wasn't sent. It'll be in the Primary chat's message box when that chat loads.";
+
+function tellPromptWaits(
+  target: { projectId: string; worktreeId: string; chatId: string },
+  inPrimary: boolean,
+): void {
+  const { meta, onClick } = getChatToastAttribution(target);
+  useGitHubStore
+    .getState()
+    .addToast(
+      inPrimary ? PROMPT_IN_PRIMARY : PROMPT_UNTIL_PRIMARY_LOADS,
+      'info',
+      inPrimary ? onClick : undefined,
+      meta,
+    );
+}
+
 function showPrimaryScopeTab(workspaceId: string): void {
   const homeChats =
     useChatStore.getState().worktreeChats[
@@ -871,20 +628,39 @@ function showPrimaryScopeTab(workspaceId: string): void {
     });
 }
 
-/** Increments on every cowork destination request, so a caller can detect a newer selection. */
+async function withoutStarterChats<Result>(
+  projectId: string,
+  openChat: () => Promise<Result>,
+): Promise<Result> {
+  const release = holdStarterChats(projectId);
+  try {
+    return await openChat();
+  } finally {
+    for (const scope of release()) {
+      const chats = useChatStore.getState();
+      const tabs =
+        chats.worktreeChats[workEntryKey(scope.projectId, scope.worktreeId)]
+          ?.tabs;
+      if (tabs && !tabs.some((tab) => tab.kind !== 'file'))
+        void chats
+          .ensureWorktreeHasChatTab(scope, { preserveActiveTab: true })
+          .catch(reportClientAppError);
+    }
+  }
+}
+
 export function currentCoworkDestinationRequestId(): number {
   return coworkDestinationRequestId;
 }
 let coworkTransientSelectionRequestId: number | null = null;
-/** The entry the switch holding the transient selection moves to. */
 let coworkTransientSelectionEntryId: string | null = null;
 
-/** In-flight cold-start run shared by concurrent `initialize()` callers. */
 let initializeInFlight: Promise<void> | null = null;
-/** Latest explicit sidebar target supplied by any caller joining that run. */
 let initializePreferredWorkEntry: PreferredWorkEntry | undefined;
-/** Changes whenever a joining caller supplies a different explicit target. */
 let initializePreferredWorkEntryVersion = 0;
+let openedFirstEntry:
+  | { readonly projectId: string; readonly entry: CoworkWorkEntryMeta }
+  | undefined;
 interface WorkEntryRefreshCoordinator {
   requestedGeneration: number;
   completedGeneration: number;
@@ -897,12 +673,10 @@ interface WorkEntryRefreshCoordinator {
   drain: Promise<void>;
 }
 
-/** Event bursts share one sequential coordinator per workspace. */
 const workEntryRefreshCoordinators = new Map<
   string,
   WorkEntryRefreshCoordinator
 >();
-/** A placement reconciliation supersedes ordinary reads already in flight. */
 const workEntrySnapshotRevisions = new Map<string, number>();
 export function getWorkEntrySnapshotRevision(projectId: string): number {
   return workEntrySnapshotRevisions.get(projectId) ?? 0;
@@ -930,10 +704,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       const defaultBot = workspaceId === APP_ADVISOR_PROJECT_ID;
       const customBot = !defaultBot && isBotProjectId(workspaceId);
       if (get().initialized && get().scopedWorkspaceId === workspaceId) {
-        // The Bot is already shown: opening it again returns from a Task to
-        // its Primary scope, on the tab that scope last showed (CAN-10248,
-        // CAN-10887). The Orchestrator has one only while Bots is on
-        // (BOTS-20).
         if (
           options.openPrimary === true &&
           (customBot ||
@@ -941,9 +711,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
               (await readInstalledOrchestratorPrimaryChatId()) !== null)) &&
           get().scopedWorkspaceId === workspaceId
         ) {
-          // While the page moves onto the scope, the tab it opens on is the
-          // chat on screen, also before its tabs load, so no other chat there
-          // is read (CAN-10248, CAN-10887).
           const endLanding = beginBotScopeLanding(workspaceId);
           try {
             if (get().activeWorkEntryId !== BOT_PRIMARY_SCOPE_ID)
@@ -960,11 +727,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         return;
       }
 
-      // 1. Pin the scope + active workspace before any await so every other
-      // action observes scoped mode from the first microtask. The Bot
-      // renderer re-scopes in place to switch Bots (BOTS-09): it remembers
-      // the entry the previous Bot showed and drops that Bot's entry list,
-      // so nothing renders one Bot's entry under another Bot's project.
       const previous = get();
       if (
         previous.scopedWorkspaceId !== null &&
@@ -993,15 +755,11 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       const chatStore = useChatStore.getState();
       await chatStore.ensureModelDefaultsLoaded();
 
-      // 2./3. Skip `chatProject.list`: synthesize the single workspace
-      // configuration from the App Advisor settings file plus the global
-      // appAdvisor* preferences.
       let synthesized: ChatProjectData = {
         id: workspaceId,
         name: ORCHESTRATOR_LABEL,
         createdAt: new Date(0).toISOString(),
       };
-      // Default Bot only: this scoped page loads the Orchestrator's settings.
       if (workspaceId === APP_ADVISOR_PROJECT_ID) {
         const [settings, prefs] = await Promise.all([
           window.api.appAdvisor.settingsLoad().catch(() => null),
@@ -1026,13 +784,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       if (get().scopedWorkspaceId !== workspaceId) return;
       set({ chatProjects: [synthesized], chatProjectsLoaded: true });
 
-      // 4. List Work Entries, lazily creating/reusing the first empty entry.
-      // A Bot with a Primary opens on its Primary chat, in its Bot-level
-      // Primary scope, which is never a Work Entry (D15); it creates no entry
-      // here and its Work Entries stay listed as its Tasks. A custom Bot
-      // always has one. The Orchestrator has one only while Bots is on and
-      // main has written it (BOTS-20); otherwise it opens as before.
-      // Never rejects: a failed read answers null.
       const orchestratorPrimaryRead = defaultBot
         ? readInstalledOrchestratorPrimaryChatId()
         : Promise.resolve(null);
@@ -1064,8 +815,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         entryId = created.entry.id;
       }
 
-      // 5. Select the entry through the standard chat-store path and sync
-      // its active empty tab to the synthesized defaults.
       chatStore.setWorktreeDefaultPlugins(
         workspaceId,
         entryId,
@@ -1073,9 +822,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       );
       chatStore.selectWorktree(workspaceId, entryId);
       await chatStore.loadTabs();
-      // The Primary scope also holds chat tabs added beside the Primary
-      // (owner decision 2026-12-03); the page opens on the one it last
-      // showed, kept with its tabs (CAN-10887).
       if (entryId === BOT_PRIMARY_SCOPE_ID) showPrimaryScopeTab(workspaceId);
       await chatStore.syncActiveEmptyTabToDefaults();
       if (get().scopedWorkspaceId !== workspaceId) return;
@@ -1092,12 +838,10 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
     },
 
     applyScopedPreferences: (preferences): void => {
-      // Default Bot only: these preference changes target the Orchestrator page.
       if (get().scopedWorkspaceId !== APP_ADVISOR_PROJECT_ID) return;
       const defaultPluginSelections = preferences.appAdvisorPluginSelections;
       set((state) => ({
         chatProjects: state.chatProjects.map((project) =>
-          // Default Bot only: update the Orchestrator's synthesized project.
           project.id === APP_ADVISOR_PROJECT_ID
             ? {
                 ...project,
@@ -1120,7 +864,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
     initialize: async (preferred): Promise<void> => {
       if (get().initialized) return;
       if (get().scopedWorkspaceId !== null) {
-        // Scoped renderers initialize exclusively through initializeScoped.
         return;
       }
       if (
@@ -1131,15 +874,11 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         initializePreferredWorkEntry = preferred;
         initializePreferredWorkEntryVersion += 1;
       }
-      // Single-flight: the page mount effect and a sidebar entry click can
-      // both land here before `initialized` flips (it is only set at the
-      // end). A duplicated run would apply the default most-recent
-      // selection twice and clobber the explicit entry selection that
-      // completed between them.
       if (initializeInFlight) {
         return initializeInFlight;
       }
 
+      openedFirstEntry = undefined;
       const run = (async (): Promise<void> => {
         await get().loadChatProjects();
         const chatStore = useChatStore.getState();
@@ -1163,15 +902,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           const hasNewerPreferredWorkEntry = (): boolean =>
             preferredWorkEntryVersion !== initializePreferredWorkEntryVersion;
 
-          // Main refuses Work Entry reads for an id no read registered, so
-          // open only a listed project (CAN-8420). An organization's Chats
-          // left active by its refusal before a context switch is not this
-          // context's to open.
           const contextDefaultId = currentDefaultCoworkWorkspaceId();
-          // Personal's default opens even unlisted, as before CAN-8420: during
-          // an outage main may still hold it from an earlier read, and a Home
-          // send must reach it (CAN-7258, CAN-8687). When main has not
-          // registered it, its classified refusal answers instead.
           const opensUnlisted = (projectId: string): boolean =>
             projectId === DEFAULT_COWORK_WORKSPACE_ID &&
             contextDefaultId === DEFAULT_COWORK_WORKSPACE_ID;
@@ -1184,8 +915,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
               get().orgDefaultChatsError?.projectId === activeProjectId &&
               activeProjectId !== contextDefaultId)
           ) {
-            // As loadChatProjects falls back, so no other context's project
-            // or notice stays active.
             set({ activeChatProjectId: contextDefaultId });
             if (!opens(contextDefaultId))
               throw refuseUnlistedContextDefault(contextDefaultId);
@@ -1212,6 +941,10 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
               projectId: activeProjectId,
             });
             if (hasNewerPreferredWorkEntry()) continue;
+            openedFirstEntry = {
+              projectId: activeProjectId,
+              entry: created.entry,
+            };
             entries = [created.entry];
             entryId = created.entry.id;
           }
@@ -1222,9 +955,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             set({ activeChatProjectId: activeProjectId });
           }
 
-          // Default plugins are keyed per (workspace, worktree) and the entry
-          // occupies the worktree slot, so they must be (re-)set for the entry
-          // being selected before its tabs hydrate.
           chatStore.setWorktreeDefaultPlugins(
             activeProjectId,
             entryId,
@@ -1265,19 +995,11 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
 
     loadChatProjects: async (): Promise<void> => {
       if (get().scopedWorkspaceId !== null) {
-        // Scoped mode synthesizes its single workspace configuration and
-        // must never call the sentinel-guarded chatProject API.
         return;
       }
       const response = await window.api.chatProject.list();
       const chatProjects = sortChatProjects(response.projects);
       const currentActiveId = get().activeChatProjectId;
-      // Fall back to the context's catch-all only when it is listed: main
-      // refuses Work Entry reads for an id no read registered (CAN-8420).
-      // With neither listed (a degraded startup handoff on a fresh root, or
-      // an organization's Chats still provisioning) the id stays; initialize
-      // then opens Personal's default anyway (CAN-8687) or refuses an
-      // organization's until a list delivers it.
       const contextDefaultId = currentDefaultCoworkWorkspaceId();
       const activeChatProjectId =
         !isListedChatProject(chatProjects, currentActiveId) &&
@@ -1479,9 +1201,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       options?: { attentionLanding?: boolean; canReveal?: () => boolean },
     ): Promise<boolean> => {
       if (get().scopedWorkspaceId !== null) {
-        // Scoped renderers own exactly one workspace; switching would tear
-        // down the pinned scope. Fail loudly in development so accidental
-        // call paths are caught by tests, and refuse quietly in production.
         if (process.env.NODE_ENV !== 'production') {
           throw new Error(
             `switchChatProject('${projectId}') is forbidden while scoped to '${get().scopedWorkspaceId}'`,
@@ -1489,21 +1208,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         }
         return false;
       }
-      // Capture the outgoing workspace *before* the self-heal listing below.
-      // `loadChatProjects` rewrites `activeChatProjectId` to
-      // `DEFAULT_COWORK_WORKSPACE_ID` when the current active workspace is
-      // absent from the fresh list, but it leaves `workEntries` untouched.
-      // Capturing after the listing would therefore pair the default
-      // workspace's id with the *old* workspace's entries and stash them under
-      // `sidebarEntriesByProject[DEFAULT_COWORK_WORKSPACE_ID]`, which
-      // `getSidebarEntriesForProject` then renders on the wrong sidebar row.
-      //
-      // Accepted trade-off: `previousActiveEntries` is now read across an
-      // await, so a `refreshWorkEntries` that lands during the listing is
-      // discarded in favor of this snapshot. That is cosmetic and self-healing
-      // (`loadSidebarProjectEntries` repairs the collapsed row), whereas
-      // re-reading after the listing reintroduces the wrong-row bug above. Do
-      // not "fix" it by moving the read back down.
       const previousActiveProjectId = get().activeChatProjectId;
       const previousActiveEntries = get().workEntries;
       const revealDestinationId = coworkDestinationRequestId;
@@ -1512,41 +1216,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         canReveal === undefined ||
         (coworkDestinationRequestId === revealDestinationId && canReveal());
 
-      // Main can create a Cowork workspace without the renderer's knowledge,
-      // unlike `createChatProject`, which appends to `chatProjects`
-      // optimistically. A stale list is not proof a
-      // workspace is absent, so list once before refusing.
-      //
-      // Placement is load-bearing: this must stay above the request-id bump
-      // below (there is no `stillOwnsSwitch()` check before the first `set`, so
-      // an await after the bump would let a competing switch win the id while
-      // this call still clobbers state) and above the already-active fast path
-      // (which would otherwise return `true` for a workspace missing from a
-      // stale list, leaving `CoworkTopBar`'s `chatProjects.find(...)` null).
-      //
-      // Because it awaits *before* the bump, it owns its own supersession
-      // check. Without one, a switch that starts and finishes while this
-      // listing is in flight is silently undone: this call would go on to bump
-      // the request id higher and overwrite `activeChatProjectId` back to its
-      // own target, while the newer switch's `stillOwnsSwitch()` merely returns
-      // `false` and never repairs the clobber. `false` is the established
-      // "superseded, abort" return every caller already handles, and unlike a
-      // throw it does not fire the caller's failure toast.
-      //
-      // It dedupes against a *completed* competing switch, not a concurrent
-      // in-flight one: two switches that both start here before either bumps
-      // the id each issue their own listing. That costs a duplicate round trip
-      // with equivalent server data, not correctness, so it is left alone.
-      //
-      // Scope: only the *new-workspace* fork destination manufactures a
-      // workspace the renderer never listed. Forking into an *existing*
-      // workspace was never defective, and this block does not subsume the
-      // entry-refresh guard in `openWorkEntryFromSidebar` — that one covers an
-      // already-active workspace whose new entry no project switch reloaded.
-      // Do not "simplify" it away on the strength of this listing.
-      //
-      // A web core project is never in that list: the cloud cowork store
-      // holds it, and an offline cloud means it is absent.
       const webCoreProject = isWebCoreScope(projectId)
         ? webCoreCoworkProject(projectId)
         : undefined;
@@ -1567,9 +1236,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         canReveal === undefined
           ? null
           : useChatStore.getState().selectedWorktree;
-      // `loadChatProjects` keeps an active id it cannot replace with a listed
-      // default, so being active is not proof of being listed (CAN-8420): an
-      // unlisted id falls through to the not-found refusal below.
       if (
         get().activeChatProjectId === projectId &&
         (webCoreProject !== undefined ||
@@ -1593,9 +1259,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       const project =
         webCoreProject ?? get().chatProjects.find((p) => p.id === projectId);
       if (!project) {
-        // The list above is fresh, so this is a genuinely absent workspace
-        // rather than a stale renderer. Throwing keeps it distinct from the
-        // `false` returns below, which callers read as "superseded, abort".
         throw new Error('Chat project not found');
       }
       const defaultPluginSelections =
@@ -1636,26 +1299,22 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         webCoreProject === undefined
           ? await window.api.workEntries.list({ projectId })
           : webCoreWorkEntries(projectId);
-      // Guard against a competing switch that started while the IPCs above
-      // were in flight — the newer switch owns the state.
       if (!stillOwnsSwitch()) {
         return false;
       }
       let entries = listResponse.entries;
       let entryId =
         entries.find((entry) => entry.id === preferredEntryId)?.id ??
-        // A cloud task opened as it is created can precede its listing.
         (webCoreProject === undefined ? undefined : preferredEntryId) ??
         entries[0]?.id ??
         null;
       if (entryId === null) {
-        // A cloud task is created from its project's sidebar row, never as a
-        // side effect of opening the project.
         refuseWebCoreProject(projectId, 'Opening an empty project');
         const created = await window.api.workEntries.create({ projectId });
         if (!stillOwnsSwitch()) {
           return false;
         }
+        openedFirstEntry = { projectId, entry: created.entry };
         entries = [created.entry];
         entryId = created.entry.id;
       }
@@ -1691,12 +1350,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         initialized: true,
         ...clearedOrgDefaultChatsError(state, projectId),
       }));
-      // Persist the unified MRU context so startup routing can restore this
-      // cowork workspace + entry. `chatStore.selectWorktree` above already
-      // writes the same context when it can navigate to the sidebar entry,
-      // but that call can no-op for a workspace that isn't in the sidebar
-      // list yet (e.g. immediately after creation), so write it explicitly
-      // here.
       if (persistsCoworkSelection(get().scopedWorkspaceId, projectId)) {
         void window.api.savePreferences({
           lastActiveContext: {
@@ -1718,7 +1371,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         ...(submissionId !== undefined ? { submissionId } : {}),
       });
       set((state) => ({
-        // A resend can confirm a project a refresh already listed.
         chatProjects: sortChatProjects([
           ...state.chatProjects.filter(
             (project) => project.id !== response.project.id,
@@ -1801,12 +1453,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         if (defaultPluginSelections === undefined) {
           await useProjectsStore.getState().loadProjects({ silent: true });
         } else {
-          // The daemon decides the stored selections (CAN-10263); show those,
-          // or the request when they can't be reread. `req.projectId` is a
-          // listed workspace id (`previousProject`), never a legacy one.
           try {
-            // Use the answer that settled this load, not the store: a later
-            // stale reload can replace the row before this resumes.
             const settled: { by?: ProjectsLoadResult } = {};
             await useProjectsStore.getState().loadProjects({
               silent: true,
@@ -1819,7 +1466,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             const decided = settledBy?.items.find(
               (project) => project.id === req.projectId,
             );
-            // A stale load or a load warning leaves the pre-save row.
             if (
               settledBy !== undefined &&
               settledBy.stale !== true &&
@@ -1831,7 +1477,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             )
               defaultPluginSelections = decided.defaultPluginSelections;
           } catch (error) {
-            // The save itself landed; only its read-back failed.
             reportClientAppError(error);
           }
         }
@@ -1890,8 +1535,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
 
       if (req.defaultPluginSelections === undefined) return;
 
-      // Cowork chats inherit the project defaults set above live; only
-      // their discovery has to catch up.
       if (chatSurfaceUsesGlobalPluginDefaults(req.projectId)) {
         chatStore.queueWorktreeTabDiscoveryRefresh(
           req.projectId,
@@ -1926,14 +1569,13 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       }
     },
 
-    deleteChatProject: async (projectId: string): Promise<void> => {
+    deleteChatProject: async (
+      projectId: string,
+      confirmedRepositories?: ConfirmedRepositories,
+    ): Promise<void> => {
       refuseWebCoreProject(projectId, 'Deleting a project here');
       const chatStore = useChatStore.getState();
 
-      // Best-effort per-entry cleanup across every entry known to the
-      // renderer (live list when active, sidebar snapshot otherwise). The
-      // main-side delete removes workspaces/{id}/ (including all entry
-      // data) regardless.
       const entries = getSidebarProjectEntries(get(), projectId);
       for (const entry of entries) {
         await chatStore.flushWorktreeTabs(projectId, entry.id);
@@ -1942,7 +1584,9 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       await window.api.chatProject.delete({
         projectId,
         chatDisposition: 'delete',
+        ...(confirmedRepositories && { confirmedRepositories }),
       });
+      removePromptStashesForProject(projectId);
       if (get().scopedWorkspaceId === null) {
         await useProjectsStore.getState().loadProjects({ silent: true });
       }
@@ -1950,10 +1594,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       for (const entry of entries) {
         notifyWorktreeRemoved(workEntryKey(projectId, entry.id));
         chatStore.cleanupWorktree(projectId, entry.id);
-        // Drop the in-memory panel-grid layout for the deleted entry so a
-        // future workspace reusing the key never resurrects a stale grid
-        // (the persisted panel-layout.json is removed with workspaces/{id}/
-        // by the main-side delete).
         usePanelLayoutStore
           .getState()
           .disposeLayout(workEntryKey(projectId, entry.id));
@@ -2003,17 +1643,11 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           ? null
           : { projectId: workspaceId, worktreeId: previousActiveEntryId };
 
-      // Only a destination that isn't another entry switch (a cancelled
-      // navigation, an archive overlay) gets here with the transient id still
-      // this one's: a newer switch takes the id, and the page and selection
-      // with it, so a late load never moves them back.
       const restoreSupersededSelection = (): void => {
         if (coworkTransientSelectionRequestId !== destinationRequestId) {
           return;
         }
         coworkTransientSelectionRequestId = null;
-        // The page moved to this entry when the switch began; it goes back
-        // with the selection, unless something else has moved it since.
         if (
           get().activeChatProjectId === workspaceId &&
           get().activeWorkEntryId === entryId
@@ -2052,15 +1686,11 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         get().activeWorkEntryId === entryId &&
         selected?.projectId === workspaceId &&
         selected.worktreeId === entryId &&
-        // While a switch to this entry still loads its tabs, this request
-        // takes it over, so that switch's late supersede check never undoes
-        // the page this click asked for.
         !(
           coworkTransientSelectionRequestId !== null &&
           coworkTransientSelectionEntryId === entryId
         )
       ) {
-        // Already selected — just make sure the overlay is closed.
         if (get().archiveOverlayChatId !== null) {
           set({
             archiveOverlayChatId: null,
@@ -2085,12 +1715,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           ? { attentionLanding: true }
           : {}),
       });
-      // The page moves with the selection, before the entry's tabs load: the
-      // grid of the entry open before, and its composer bound to that entry,
-      // never stay mounted while this one loads, which for a cloud task's
-      // first read takes seconds. An entry whose tabs aren't loaded yet shows
-      // loading until this switch lands; one already loaded shows its own
-      // grid at once (CAN-6754).
       const tabsLoaded =
         useChatStore.getState().worktreeChats[`${workspaceId}/${entryId}`] !==
         undefined;
@@ -2104,7 +1728,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       try {
         await chatStore.loadTabs();
       } catch (error) {
-        // A load that throws leaves the page on this entry, never loading.
         if (
           coworkTransientSelectionRequestId === destinationRequestId &&
           get().loadingWorkEntryId === entryId
@@ -2146,10 +1769,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       if (coworkTransientSelectionRequestId === destinationRequestId) {
         coworkTransientSelectionRequestId = null;
       }
-      // `selectWorktree` above persists the same MRU context, but can no-op
-      // for workspaces missing from the sidebar list (see switchChatProject),
-      // so persist explicitly. NEVER in scoped mode: the App Advisor popout
-      // must not overwrite the main window's MRU startup target.
       if (persistsCoworkSelection(get().scopedWorkspaceId, workspaceId)) {
         void window.api.savePreferences({
           lastActiveContext: {
@@ -2165,20 +1784,8 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
     createWorkEntry: async (options = {}): Promise<void> => {
       const workspaceId = get().activeChatProjectId;
       refuseWebCoreProject(workspaceId, 'Creating a task here');
-      // Own a destination generation for the whole create, on the counter
-      // every other Cowork destination uses, and snapshot the chat selection
-      // too: Code worktree clicks go through chatStore and never touch that
-      // counter. If the user chose anything else while the IPC was in flight,
-      // that choice wins and this create stops short of selecting — it only
-      // ever drops a stale result, never overwrites a newer one.
       const destinationRequestId = ++coworkDestinationRequestId;
       const selectionAtRequest = useChatStore.getState().selectedWorktree;
-      // Only a move to a different project counts as a newer choice on the
-      // chat selection: that is a Code worktree click. navigate('chat')
-      // remounting StandaloneChatPage puts this workspace's retained entry
-      // back into the selection, and that is setup, not the user choosing.
-      // Cowork entry clicks and project switches are caught by the counter
-      // and the project check below.
       const movedToAnotherProject = (): boolean => {
         const selection = useChatStore.getState().selectedWorktree;
         const unchanged =
@@ -2328,9 +1935,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       refuseWebCoreProject(resolvedProjectId, 'Deleting a task here');
       const chatStore = useChatStore.getState();
 
-      // Announce the removal to the "Archived and deleted" surfaces right
-      // away: capturing the retained container can take a while, and the
-      // entry leaves the sidebar long before main commits it.
       const archivedContainersStore = useArchivedContainersStore.getState();
       archivedContainersStore.registerPendingContainer({
         workspaceId: resolvedProjectId,
@@ -2422,8 +2026,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         workEntries: state.workEntries.filter((entry) => entry.id !== entryId),
       }));
       await get().refreshWorkEntries(resolvedProjectId);
-      // Treat the successful completion event as authoritative if a cached
-      // refresh briefly returns the pre-delete entry list.
       set((state) => ({
         workEntries: state.workEntries.filter((entry) => entry.id !== entryId),
       }));
@@ -2441,7 +2043,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       const selected = chatStore.selectedWorktree;
       if (selected?.projectId === projectId && selected.worktreeId === entryId)
         chatStore.deselectWorktree();
-      // The entry may still be listed while its removal runs.
       const next = get().workEntries.find((entry) => entry.id !== entryId);
       if (next) {
         await get().selectWorkEntry(next.id);
@@ -2451,9 +2052,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           get().scopedWorkspaceId === APP_ADVISOR_PROJECT_ID &&
           (await readInstalledOrchestratorPrimaryChatId()) !== null)
       ) {
-        // A Bot with a Primary chat returns to it, which is never a Work
-        // Entry (D15), instead of getting a new empty entry (BOTS-09). The
-        // Orchestrator has one only while Bots is on (BOTS-20).
         if (get().activeChatProjectId !== projectId) return;
         await get().selectWorkEntry(BOT_PRIMARY_SCOPE_ID);
       } else {
@@ -2463,30 +2061,26 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
 
     startNewChat: async (): Promise<void> => {
       const activeProjectId = get().activeChatProjectId;
+      const pressedEntryId = get().activeWorkEntryId;
       const chatStore = useChatStore.getState();
 
       await chatStore.ensureModelDefaultsLoaded();
 
       const entryId = get().activeWorkEntryId;
-      // A Bot's Primary scope takes new chat tabs beside its Primary (owner
-      // decision 2026-12-03; main admits them, `assertBotChatScope`), so +
-      // and Cmd/Ctrl+T add a tab there rather than a new Task. The Primary
-      // itself is never reused as the "empty" new chat.
       const inBotPrimaryScope =
         entryId === BOT_PRIMARY_SCOPE_ID && isBotProjectId(activeProjectId);
       if (entryId === null) {
-        // No entry selected yet — creating one yields a fresh empty tab,
-        // which IS the new chat.
         await get().createWorkEntry();
         return;
       }
 
       chatStore.selectWorktree(activeProjectId, entryId);
 
-      const wc =
-        useChatStore.getState().worktreeChats[
-          workEntryKey(activeProjectId, entryId)
-        ];
+      const key = workEntryKey(activeProjectId, entryId);
+      const recordPress = (id: string): void => {
+        if (entryId === pressedEntryId) recordLayoutChoice(key, id);
+      };
+      const wc = useChatStore.getState().worktreeChats[key];
       const activeTab = wc?.tabs.find((tab) => tab.id === wc.activeTabId);
       if (
         activeTab &&
@@ -2494,7 +2088,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         activeTab.messages.length === 0 &&
         !(inBotPrimaryScope && activeTab.role === 'primary')
       ) {
-        // Reuse the entry's empty active tab instead of piling up blanks.
+        recordPress(activeTab.id);
         await chatStore.syncActiveEmptyTabToDefaults();
         set({
           archiveOverlayChatId: null,
@@ -2506,6 +2100,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
 
       const id = crypto.randomUUID();
       chatStore.createTabWithId(id);
+      recordPress(id);
       set({
         archiveOverlayChatId: null,
         activeSummary: null,
@@ -2524,6 +2119,8 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       message,
       chatId: requestedChatId,
       initialMessageId,
+      localAccountEpoch,
+      homeSubmission,
       onChatCreated,
       config,
     }: {
@@ -2531,6 +2128,8 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       message: string;
       chatId?: string;
       initialMessageId?: string;
+      localAccountEpoch?: number;
+      homeSubmission?: HomeSubmission;
       onChatCreated?: (location: {
         projectId: string;
         worktreeId: string;
@@ -2555,88 +2154,115 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       };
       recovery?: StandaloneChatRecovery;
     }): Promise<string> => {
+      const checkOwner = (): void => {
+        if (!ownsLocalSend(localAccountEpoch))
+          throw new Error('Chat owner changed');
+      };
+      checkOwner();
       const resolvedChatProjectId =
         chatProjectId ?? currentDefaultCoworkWorkspaceId();
-      await get().initialize();
+      const { createResponse, previousEntryId, chatStore, chatId } =
+        await withoutStarterChats(resolvedChatProjectId, async () => {
+          const openedBefore = initializeInFlight
+            ? undefined
+            : openedFirstEntry;
+          await get().initialize();
+          checkOwner();
 
-      // Fail closed: a project-less chat in an organization scope belongs to
-      // that organization's Chats workspace and never falls back to Personal.
-      if (isOrgDefaultCoworkWorkspaceId(resolvedChatProjectId)) {
-        const organizationId = await requireOrgDefaultChatsEligibility(
-          resolvedChatProjectId,
-        );
-        if (
-          !get().chatProjects.some(
-            (project) => project.id === resolvedChatProjectId,
-          )
-        ) {
-          if (
-            organizationId &&
-            typeof window.api.chatProject.ensureOrgDefaultCoworkWorkspace ===
-              'function'
-          ) {
-            try {
-              await window.api.chatProject.ensureOrgDefaultCoworkWorkspace(
-                organizationId,
-              );
-            } catch (error) {
-              throw new OrgDefaultChatsUnavailableError(resolvedChatProjectId, {
-                cause: error,
-              });
+          if (isOrgDefaultCoworkWorkspaceId(resolvedChatProjectId)) {
+            const organizationId = await requireOrgDefaultChatsEligibility(
+              resolvedChatProjectId,
+            );
+            checkOwner();
+            if (
+              !get().chatProjects.some(
+                (project) => project.id === resolvedChatProjectId,
+              )
+            ) {
+              if (
+                organizationId &&
+                typeof window.api.chatProject
+                  .ensureOrgDefaultCoworkWorkspace === 'function'
+              ) {
+                try {
+                  await window.api.chatProject.ensureOrgDefaultCoworkWorkspace(
+                    organizationId,
+                  );
+                } catch (error) {
+                  throw new OrgDefaultChatsUnavailableError(
+                    resolvedChatProjectId,
+                    {
+                      cause: error,
+                    },
+                  );
+                }
+              }
+              checkOwner();
+              await get().loadChatProjects();
+              checkOwner();
+            }
+            if (
+              !get().chatProjects.some(
+                (project) => project.id === resolvedChatProjectId,
+              )
+            ) {
+              throw new OrgDefaultChatsUnavailableError(resolvedChatProjectId);
             }
           }
-          await get().loadChatProjects();
-        }
-        if (
-          !get().chatProjects.some(
-            (project) => project.id === resolvedChatProjectId,
-          )
-        ) {
-          throw new OrgDefaultChatsUnavailableError(resolvedChatProjectId);
-        }
-      }
 
-      if (get().activeChatProjectId !== resolvedChatProjectId) {
-        const switched = await get().switchChatProject(resolvedChatProjectId);
-        if (!switched) {
-          throw new Error('Cowork project switch was superseded');
-        }
-      }
+          if (get().activeChatProjectId !== resolvedChatProjectId) {
+            const switched = await get().switchChatProject(
+              resolvedChatProjectId,
+            );
+            checkOwner();
+            if (!switched) {
+              throw new Error('Cowork project switch was superseded');
+            }
+          }
 
-      const previousEntryId = get().activeWorkEntryId;
+          const previousEntryId = get().activeWorkEntryId;
 
-      // A Home send to cowork opens a fresh work area (reusing an existing
-      // empty entry is fine — the main-side create dedupes empties).
-      const createResponse = await window.api.workEntries.create({
-        projectId: resolvedChatProjectId,
-      });
+          const opened =
+            openedFirstEntry !== openedBefore &&
+            openedFirstEntry?.projectId === resolvedChatProjectId &&
+            openedFirstEntry.entry.id === previousEntryId
+              ? openedFirstEntry.entry
+              : undefined;
+          if (opened) openedFirstEntry = undefined;
+          const createResponse = opened
+            ? { entry: opened, reusedExistingEmpty: true }
+            : await window.api.workEntries.create({
+                projectId: resolvedChatProjectId,
+              });
+          checkOwner();
+          const entryId = createResponse.entry.id;
+          markStartPageSuppressed(`${resolvedChatProjectId}/${entryId}`);
+          await get().refreshWorkEntries(resolvedChatProjectId);
+          checkOwner();
+          await get().selectWorkEntry(entryId);
+          checkOwner();
+
+          const chatStore = useChatStore.getState();
+          const chatId = requestedChatId ?? crypto.randomUUID();
+          onChatCreated?.({
+            projectId: resolvedChatProjectId,
+            worktreeId: entryId,
+            chatId,
+          });
+          chatStore.createTab({
+            projectId: resolvedChatProjectId,
+            worktreeId: entryId,
+            id: chatId,
+            replaceActiveEmpty: true,
+            model: config?.model,
+            planMode: config?.planMode,
+            modelExplicitlyChosen: config?.modelExplicitlyChosen === true,
+            thinkingLevel: config?.thinkingLevel,
+            pluginSelections: config?.pluginSelections,
+          });
+          return { createResponse, previousEntryId, chatStore, chatId };
+        });
       const entryId = createResponse.entry.id;
-      markStartPageSuppressed(`${resolvedChatProjectId}/${entryId}`);
-      await get().refreshWorkEntries(resolvedChatProjectId);
-      await get().selectWorkEntry(entryId);
-
-      const chatStore = useChatStore.getState();
-      const chatId = requestedChatId ?? crypto.randomUUID();
-      // Journal the entry before canonical tab creation can reach main.
-      onChatCreated?.({
-        projectId: resolvedChatProjectId,
-        worktreeId: entryId,
-        chatId,
-      });
-      chatStore.createTab({
-        projectId: resolvedChatProjectId,
-        worktreeId: entryId,
-        id: chatId,
-        // Entry reuse and tab replacement are separate decisions: a reused
-        // empty entry still holds its starter tab. The chat store replaces it
-        // only when pristine, so a saved draft or staged context stays.
-        replaceActiveEmpty: true,
-        model: config?.model,
-        planMode: config?.planMode,
-        modelExplicitlyChosen: config?.modelExplicitlyChosen === true,
-        thinkingLevel: config?.thinkingLevel,
-        pluginSelections: config?.pluginSelections,
-      });
 
       const target = {
         projectId: resolvedChatProjectId,
@@ -2644,29 +2270,31 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         chatId,
       };
 
-      const firstUserMessageId = initialMessageId ?? crypto.randomUUID();
+      const firstUserMessageId =
+        homeSubmission?.userMessageId ??
+        initialMessageId ??
+        crypto.randomUUID();
       recovery?.onCreated(target);
       try {
-        // Join canonical creation before settings target the optimistic tab id.
         await chatStore.ensureWorktreeHasChatTab({
           projectId: resolvedChatProjectId,
           worktreeId: entryId,
         });
+        checkOwner();
         if (config?.modelSelectionMode === 'auto') {
           await useChatStore.getState().setModelSelectionMode('auto', target);
+          checkOwner();
         }
-        // An exact staged speed wins; a legacy boolean still routes through
-        // the boolean adapter (true → Fast, false → Regular).
         if (config?.speed !== undefined) {
           await useChatStore.getState().setSpeed(config.speed, target);
         } else if (config?.fastMode !== undefined) {
           await useChatStore.getState().setFastMode(config.fastMode, target);
         }
 
+        checkOwner();
         if (config?.approvalMode) {
-          // Explicit-only pinning, mirroring the worktree routes: an untouched
-          // draft leaves the tab unset so the normal resolution chain applies.
           await chatStore.setTabApprovalMode(target, config.approvalMode);
+          checkOwner();
         }
 
         const disabledDefaults = config?.disabledGlobalPluginSelections;
@@ -2678,8 +2306,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           });
         }
 
-        // Home already imported these files into this cowork project's shared
-        // attachment directory. Re-importing would duplicate and rename them.
+        checkOwner();
         const attachments =
           config?.attachments ??
           attachmentMetasFromPaths(
@@ -2687,14 +2314,41 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             config?.attachmentPromptContexts,
           ) ??
           [];
-        if (message.trim().length > 0) {
+        if (
+          message.trim().length > 0 ||
+          (homeSubmission && attachments.length > 0)
+        ) {
           let initialTurnAccepted = false;
+          let staysInChat = false;
+          let refused = false;
+          let departed = false;
+          homeSubmission?.onSending();
           await useChatStore
             .getState()
             .sendMessage(message, config?.fileReferences, target, undefined, {
-              // Home must hear an authoritative refusal after its preflight;
-              // otherwise it consumes the draft as if this send succeeded.
               throwOnDispatchFailure: true,
+              localAccountEpoch,
+              ...(homeSubmission
+                ? {
+                    submittedAt: homeSubmission.submittedAt,
+                    onPreDispatchRejected: (): void => {
+                      refused = true;
+                    },
+                    onOwnerChanged: (): void => {
+                      departed = true;
+                      homeSubmission.onOwnerChanged();
+                    },
+                    onDispatchUncertain: (): void => {
+                      staysInChat = true;
+                      homeSubmission.onDispatchUncertain();
+                    },
+                    onDispatchRejected: (refusal): void => {
+                      if (!wasSavedThenRefused(refusal)) return;
+                      staysInChat = true;
+                      homeSubmission.onDispatchUncertain();
+                    },
+                  }
+                : {}),
               userMessageId: recovery?.userMessageId ?? firstUserMessageId,
               ...(initialMessageId || recovery
                 ? {
@@ -2712,7 +2366,14 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
                   : undefined,
               attachmentPromptContexts:
                 buildAttachmentPromptContexts(attachments),
+            })
+            .catch((error: unknown) => {
+              if (!staysInChat) throw error;
             });
+          if (departed) return chatId;
+          if (refused && !staysInChat && ownsLocalSend(localAccountEpoch))
+            throw new Error('The initial message was refused before dispatch.');
+          checkOwner();
           if (recovery && !initialTurnAccepted)
             throw new Error('The repair message was not accepted.');
           if (initialMessageId && !initialTurnAccepted)
@@ -2729,7 +2390,8 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             .flushWorktreeTabs(resolvedChatProjectId, entryId);
         }
       } catch (error: unknown) {
-        if (initialMessageId || recovery) throw error;
+        if (!ownsLocalSend(localAccountEpoch) || initialMessageId || recovery)
+          throw error;
         const missingFolder = resolveCoworkFolderMissing(
           error,
           resolvedChatProjectId,
@@ -2745,9 +2407,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
                 ? { entryCreatedAt: createResponse.entry.createdAt }
                 : {}),
             });
-            // The canonical removal delta updates the tab projection. Refresh
-            // entry membership without invoking deletion (which archives every
-            // sibling and can create a replacement empty entry).
             await get().refreshWorkEntries(resolvedChatProjectId);
           } catch (cleanupError) {
             const failure = Object.assign(
@@ -2765,9 +2424,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
           }
           throw error;
         }
-        // Roll back the created chat tab (and the entry, when it was freshly
-        // created for this send) so a failed send does not leave a stale
-        // empty work area behind.
         useChatStore.getState().closeTab(chatId, {
           projectId: resolvedChatProjectId,
           worktreeId: entryId,
@@ -2776,11 +2432,10 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         if (!createResponse.reusedExistingEmpty) {
           try {
             await get().deleteWorkEntry(entryId, resolvedChatProjectId);
-          } catch {
-            // Best-effort rollback; the empty entry is reusable either way.
-          }
+          } catch {}
         }
         if (
+          ownsLocalSend(localAccountEpoch) &&
           previousEntryId !== null &&
           get().activeChatProjectId === resolvedChatProjectId &&
           get().workEntries.some((entry) => entry.id === previousEntryId)
@@ -2790,10 +2445,11 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         throw error;
       }
 
-      // An explicitly created empty entry should open its chat even on a
-      // first-use workspace, where no message activity dismisses the CTA.
+      checkOwner();
       get().dismissColdStart();
-      await get().refreshWorkEntries(resolvedChatProjectId);
+      await get()
+        .refreshWorkEntries(resolvedChatProjectId)
+        .catch(reportClientAppError);
       return chatId;
     },
 
@@ -2807,10 +2463,15 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       config,
       sendOptions,
     }): Promise<string> => {
+      const localAccountEpoch = sendOptions?.localAccountEpoch;
+      const resolvedChatId = chatId ?? crypto.randomUUID();
+      let departed = false;
+      const ownsPrompt = (): boolean =>
+        !departed && ownsLocalSend(localAccountEpoch);
+      const followsPrompt = (): boolean => followsLocalSend(localAccountEpoch);
+      if (!followsPrompt()) return resolvedChatId;
       const projectId = get().activeChatProjectId;
       const previousEntryId = get().activeWorkEntryId;
-      // CAN-9023: with Bots on, main opens a quick prompt as a new tab beside
-      // the Orchestrator's Primary, which is never a Work Entry.
       const primaryScope =
         precreatedEntryId === BOT_PRIMARY_SCOPE_ID && isBotProjectId(projectId);
 
@@ -2825,40 +2486,116 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         const createResponse = await window.api.workEntries.create({
           projectId,
         });
+        if (!followsPrompt()) return resolvedChatId;
         entryId = createResponse.entry.id;
         shouldRemoveEntryOnFailure = !createResponse.reusedExistingEmpty;
-        // Reuse governs entry ownership, not the starter tab; the chat store
-        // keeps that tab when it holds a draft or staged context.
         replaceActiveEmpty = true;
       }
+      const userMessageId = sendOptions?.userMessageId || undefined;
+      const survivingTab = (): ChatTab | undefined => {
+        const tabs =
+          useChatStore.getState().worktreeChats[
+            workEntryKey(projectId, entryId)
+          ]?.tabs ?? [];
+        return (
+          tabs.find((tab) => tab.role === 'primary') ??
+          tabs.find((tab) => tab.id !== resolvedChatId && tab.kind !== 'file')
+        );
+      };
+      const keepAsDraft = (tabId: string): string => {
+        returnRefusedText(
+          tabId,
+          message,
+          useWorkspaceContextStore.getState().accountEpoch,
+          config?.fileReferences,
+          config?.attachmentPaths,
+          newComposerMessageId(),
+        );
+        return tabId;
+      };
+      const returnToPrimary = (
+        chatId = survivingTab()?.id,
+      ): string | undefined =>
+        chatId !== undefined &&
+        returnRefusedText(
+          chatId,
+          message,
+          localAccountEpoch,
+          config?.fileReferences,
+          config?.attachmentPaths,
+          userMessageId,
+        )
+          ? chatId
+          : undefined;
+      const keepInPrimary = (chatId: string): string | undefined =>
+        sendOptions?.asDraft === true || !ownsPrompt()
+          ? keepAsDraft(chatId)
+          : localAccountEpoch === undefined
+            ? undefined
+            : returnToPrimary(chatId);
+      const keepUntilPrimaryLoads = (): void => {
+        const stop = useChatStore.subscribe(() => {
+          const loaded = survivingTab();
+          if (followsPrompt() && !loaded) return;
+          stop();
+          if (loaded && followsPrompt()) keepInPrimary(loaded.id);
+        });
+      };
       if (primaryScope) {
-        if (!(await get().selectWorkEntry(entryId)))
-          throw new Error("The Orchestrator's Primary chat isn't available.");
+        const selected = await get()
+          .selectWorkEntry(entryId)
+          .catch((error: unknown) => {
+            reportClientAppError(error);
+            return false;
+          });
+        if (!followsPrompt()) return resolvedChatId;
+        if (!selected || !survivingTab()) {
+          const waiting =
+            survivingTab()?.id ?? (await readListedPrimaryChatId(projectId));
+          if (!followsPrompt()) return resolvedChatId;
+          const keptIn = waiting === null ? undefined : keepInPrimary(waiting);
+          if (keptIn !== undefined) {
+            tellPromptWaits(
+              { projectId, worktreeId: entryId, chatId: keptIn },
+              true,
+            );
+            return keptIn;
+          }
+          if (waiting !== null || localAccountEpoch === undefined)
+            throw new Error("This Bot's Primary chat isn't available.");
+          keepUntilPrimaryLoads();
+          tellPromptWaits(
+            { projectId, worktreeId: entryId, chatId: resolvedChatId },
+            false,
+          );
+          return resolvedChatId;
+        }
       } else {
         markStartPageSuppressed(`${projectId}/${entryId}`);
         await get().refreshWorkEntries(projectId);
+        if (!followsPrompt()) return resolvedChatId;
         if (!get().workEntries.some((entry) => entry.id === entryId)) {
           throw new Error(`Unknown pre-created work entry ${entryId}`);
         }
         await get().selectWorkEntry(entryId);
       }
 
+      if (!followsPrompt()) return resolvedChatId;
+      const asDraft = sendOptions?.asDraft === true || !ownsPrompt();
       const chatStore = useChatStore.getState();
-      const resolvedChatId = chatId ?? crypto.randomUUID();
+      const primaryTab = asDraft && primaryScope ? survivingTab() : undefined;
+      if (primaryTab) {
+        chatStore.switchTab(primaryTab.id, { projectId, worktreeId: entryId });
+        return keepAsDraft(primaryTab.id);
+      }
       chatStore.createTab({
         projectId,
         worktreeId: entryId,
-        // Preserve the caller-assigned chat id (quick-prompt commands assign
-        // it main-side before this renderer ever sees the prompt).
         id: resolvedChatId,
         ...(title !== undefined ? { title } : {}),
-        // Self-created entries take over a pristine starter tab; targeted
-        // entries follow the caller's request.
         replaceActiveEmpty,
         model: config?.model,
         planMode: config?.planMode,
-        // A quick-prompt config only carries a model when the command named
-        // one, so its presence really is a deliberate choice here.
         modelExplicitlyChosen: config?.model !== undefined,
         thinkingLevel: config?.thinkingLevel,
         modelConfig: config?.modelConfig,
@@ -2874,16 +2611,8 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         worktreeId: entryId,
         chatId: resolvedChatId,
       };
-      // The prompt shows in its chat at once, as Home's first send does: the
-      // new tab never paints as an empty chat (a Bot's intro card) while its
-      // commit and dispatch are in flight, and its turn keeps one starting
-      // presentation until it runs. The send adopts it by message id, and
-      // still settles the chat on its defaults first. A refusal before
-      // dispatch that returns withdraws it and leaves the prompt's text in
-      // that chat's composer, unsent; a queue takes it over; a failure,
-      // a host refusal included (`throwOnDispatchFailure`, not Home's
-      // `onDispatchRejected`), closes the tab, and the echo with it.
-      const userMessageId = sendOptions?.userMessageId || undefined;
+      if (asDraft) return keepAsDraft(resolvedChatId);
+      if (!ownsPrompt()) return resolvedChatId;
       const submittedAt = Date.now();
       const presented =
         userMessageId !== undefined &&
@@ -2898,9 +2627,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             ? { attachmentPaths: config.attachmentPaths }
             : {}),
         });
-      // Without it, the send works as before: the chat shows the prompt once
-      // its send presents it. A prompt of file references alone never shows
-      // early.
       if (
         userMessageId !== undefined &&
         !presented &&
@@ -2909,14 +2635,32 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         reportClientAppError(
           new Error("A quick prompt couldn't show in its new chat at once."),
         );
-      // A refusal that returns, rather than throws, keeps the chat.
       let refused = false;
-      const onPreDispatchRejected = (): void => {
+      let restored = false;
+      let staysInChat = false;
+      const onPreDispatchRejected = (): boolean => {
+        if (refused || staysInChat || !ownsPrompt()) return restored;
         refused = true;
-        if (presented && userMessageId !== undefined)
+        if (localAccountEpoch === undefined) {
+          if (presented && userMessageId !== undefined)
+            useChatStore
+              .getState()
+              .withdrawProvisionalFirstSend(target, userMessageId);
+          return false;
+        }
+        restored = returnRefusedText(
+          resolvedChatId,
+          message,
+          localAccountEpoch,
+          config?.fileReferences,
+          config?.attachmentPaths,
+          userMessageId,
+        );
+        if (restored && presented && userMessageId !== undefined)
           useChatStore
             .getState()
             .withdrawProvisionalFirstSend(target, userMessageId);
+        return restored;
       };
       const presentation =
         presented && userMessageId !== undefined
@@ -2936,17 +2680,38 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             };
 
       try {
-        // A send into the Primary scope names a tab main already holds there
-        // (`assertBotChatScope`), so it waits for this tab's commit, which
-        // the same scope check admits as it does + and Cmd/Ctrl+T.
-        if (
-          primaryScope &&
-          (await pendingTabCreation(projectId, entryId, resolvedChatId)) !==
-            'accepted'
-        )
-          throw new Error(
-            "The Orchestrator's Primary chat can't take a new tab now.",
-          );
+        if (primaryScope) {
+          const creation = await pendingTabCreation(
+            projectId,
+            entryId,
+            resolvedChatId,
+          )?.catch((error: unknown) => {
+            reportClientAppError(error);
+            return 'rejected';
+          });
+          if (!ownsPrompt()) return resolvedChatId;
+          if (creation !== 'accepted') {
+            if (localAccountEpoch !== undefined) {
+              const returnedTo = returnToPrimary();
+              if (returnedTo !== undefined) {
+                const state = useChatStore.getState();
+                if (presented && userMessageId)
+                  state.withdrawProvisionalFirstSend(target, userMessageId);
+                state.switchTab(returnedTo, {
+                  projectId,
+                  worktreeId: entryId,
+                });
+                return returnedTo;
+              }
+              onPreDispatchRejected();
+              return resolvedChatId;
+            }
+            throw new Error(
+              "This Bot's Primary chat can't take a new tab now.",
+            );
+          }
+        }
+        if (!ownsPrompt()) return resolvedChatId;
         await useChatStore
           .getState()
           .sendMessage(message, config?.fileReferences, target, undefined, {
@@ -2958,6 +2723,21 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
             ...(sendOptions?.automationName
               ? { automationName: sendOptions.automationName }
               : {}),
+            localAccountEpoch,
+            ...(localAccountEpoch !== undefined
+              ? { personalPrompt: true as const }
+              : {}),
+            onOwnerChanged: () => {
+              departed = true;
+            },
+            onDispatchUncertain: () => {
+              staysInChat = true;
+            },
+            onDispatchRejected: (reason) => {
+              if (wasSavedThenRefused(reason)) staysInChat = true;
+              else if (reason && localAccountEpoch !== undefined)
+                onPreDispatchRejected();
+            },
             ...presentation,
             ...(sendOptions?.planMode !== undefined
               ? { planMode: sendOptions.planMode }
@@ -2967,21 +2747,16 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
               : {}),
             throwOnDispatchFailure: true,
           });
-        // The prompt's text waits in its chat's composer rather than being
-        // lost; its file references and attachments aren't restored.
-        if (
-          refused &&
-          message.trim() !== '' &&
-          !deliverChatDraftText(resolvedChatId, message)
-        )
-          reportClientAppError(
-            new Error(
-              "A refused quick prompt couldn't go back to its composer.",
-            ),
-          );
+        if (staysInChat || !ownsPrompt()) return resolvedChatId;
+        if (refused && localAccountEpoch === undefined && message.trim() !== '')
+          returnRefusedText(resolvedChatId, message, localAccountEpoch);
       } catch (error: unknown) {
-        // Roll back the created chat tab (and the entry, when it was freshly
-        // created for this send) so a failed send leaves no stale work area.
+        if (
+          staysInChat ||
+          !ownsPrompt() ||
+          (refused && localAccountEpoch !== undefined)
+        )
+          return resolvedChatId;
         useChatStore.getState().closeTab(resolvedChatId, {
           projectId,
           worktreeId: entryId,
@@ -2990,11 +2765,10 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         if (shouldRemoveEntryOnFailure) {
           try {
             await get().deleteWorkEntry(entryId, projectId);
-          } catch {
-            // Best-effort rollback; the empty entry is reusable either way.
-          }
+          } catch {}
         }
         if (
+          ownsPrompt() &&
           previousEntryId !== null &&
           get().activeChatProjectId === projectId &&
           get().workEntries.some((entry) => entry.id === previousEntryId)
@@ -3004,16 +2778,14 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         throw error;
       }
 
-      await get().refreshWorkEntries(projectId);
+      await get().refreshWorkEntries(projectId).catch(reportClientAppError);
       return resolvedChatId;
     },
 
     selectChat: async (chatId: string): Promise<boolean> => {
       const activeProjectId = get().activeChatProjectId;
-      // main resolves only its own chats; a cloud chat opens from its task row.
       if (isWebCoreScope(activeProjectId)) return false;
       const destinationRequestId = ++coworkDestinationRequestId;
-      // A custom Bot's Primary chats resolve to its Primary scope (CAN-8614).
       const resolved = await resolveChatOwner(activeProjectId, chatId);
       if (
         coworkDestinationRequestId !== destinationRequestId ||
@@ -3022,10 +2794,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         return false;
       }
       if (resolved.entryId !== null) {
-        // In a Bot's Primary scope, the chat being opened is the one on
-        // screen from the start, never the tab the scope last showed, which
-        // stays unread (CAN-10248). Nothing moves before the selection
-        // lands, so a selection that doesn't leaves the scope as it was.
         const endLanding =
           resolved.entryId === BOT_PRIMARY_SCOPE_ID &&
           isBotProjectId(activeProjectId)
@@ -3076,8 +2844,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         return true;
       }
 
-      // Pre-entry archives are not part of the Work Entry registry. Fall back
-      // to the legacy workspace-level archive overlay for those chats.
       await get().selectArchivedChat(chatId);
       return (
         get().archiveOverlayChatId === chatId &&
@@ -3134,10 +2900,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       const projectId = get().activeChatProjectId;
       refuseWebCoreProject(projectId, 'Resuming an archived chat');
 
-      // Resume into a NEW work entry (reuse-empty is fine) so the recovered
-      // conversation gets its own work area. Create it first: main installs
-      // the resumed tab into that entry's canonical scope durably; the
-      // renderer only mirrors the response for immediate display.
       const created = await window.api.workEntries.create({ projectId });
       const entryId = created.entry.id;
       const response = await window.api.standaloneChat.resumeArchive({
@@ -3161,17 +2923,11 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       });
     },
 
-    /* ── Sidebar multi-project implementations ── */
-
     loadSidebarProjectEntries: async (projectId: string): Promise<void> => {
-      // The active project's list is derived from `workEntries`; never shadow
-      // it with a stale sidebar copy.
       if (projectId === get().activeChatProjectId) {
         return;
       }
-      // Cloud projects list their tasks in their own sidebar rows.
       if (isWebCoreScope(projectId)) return;
-      // Main refuses an id no read registered (CAN-8420), so do not ask.
       if (
         !isBotProjectId(projectId) &&
         isKnownUnregisteredCoworkProject(get(), projectId)
@@ -3190,9 +2946,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         );
         return;
       }
-      // Guard against a project switch that happened while the IPC was in
-      // flight: if this project became active, drop the result and let the
-      // derived path own it.
       if (get().activeChatProjectId === projectId) {
         syncCoworkWorkEntryCount(projectId, response.entries);
         return;
@@ -3201,9 +2954,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
     },
 
     loadLegacyArchivedChats: async (projectId: string): Promise<void> => {
-      // `standaloneChat.list` serves ONLY legacy archived chats now (the
-      // live-chat mirror is gone); filter defensively anyway. A cloud project
-      // has no legacy archive.
       const response = isWebCoreScope(projectId)
         ? { chats: [] }
         : await window.api.standaloneChat.list(projectId);
@@ -3237,12 +2987,7 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
     ): Promise<void> => {
       const navigationRequestId = ++coworkDestinationRequestId;
       if (!get().initialized) {
-        // Name the target so a cold init (racing the page mount's own
-        // initialize call) selects this entry directly instead of the most
-        // recent one.
         await get().initialize({ projectId, entryId, attentionLanding: true });
-        // Cold initialization commits its own target before the request-id guards.
-        // Release that target if cancellation or newer navigation superseded this open.
         if (coworkDestinationRequestId !== navigationRequestId) {
           if (
             get().activeChatProjectId === projectId &&
@@ -3267,11 +3012,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         if (!switched) return;
       }
       const switchRequestId = switchChatProjectRequestId;
-      // Archive restore creates the destination entry in the main process
-      // before routing here. When the restored workspace is already active,
-      // no project switch reloads its entries, so refresh a missing target
-      // before selecting it. Otherwise the chat can open while the sidebar
-      // still renders the stale empty list until a later filesystem event.
       if (!get().workEntries.some((entry) => entry.id === entryId)) {
         await get().refreshWorkEntries(
           projectId,
@@ -3316,8 +3056,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         organizationId !== null &&
         !get().chatProjects.some((project) => project.id === projectId);
       if (missingOrgDefault && organizationId) {
-        // Commit the deterministic destination before waiting so navigation
-        // never renders Personal while the organization binding is pending.
         set({
           activeChatProjectId: projectId,
           activeWorkEntryId: null,
@@ -3333,8 +3071,6 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
         try {
           await requireOrgDefaultChatsEligibility(projectId);
           if (!missingOrgDefault) {
-            // A published org default completed its cloud binding previously.
-            // Eligibility is local and remains available offline.
             set({ orgDefaultChatsError: null });
           }
         } catch (error) {
@@ -3397,15 +3133,9 @@ export const useStandaloneChatStore = create<StandaloneChatState>(
       }
 
       if (get().activeChatProjectId !== projectId) {
-        // `switchChatProject` re-lists `chatProjects` itself when the target is
-        // missing, so no "refresh first" guard belongs here.
         const switched = await get().switchChatProject(projectId);
         if (!switched) return false;
       }
-      // switchChatProject already persists lastActiveContext when it runs,
-      // but it's skipped above when this workspace was already active, so
-      // write it unconditionally to guarantee the newly created workspace
-      // becomes the MRU startup target.
       const activeEntryId = get().activeWorkEntryId;
       if (get().scopedWorkspaceId === null) {
         void window.api.savePreferences({

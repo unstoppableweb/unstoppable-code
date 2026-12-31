@@ -36,7 +36,6 @@ export type LearningState = z.output<typeof LearningStateSchema>;
 
 const STATE_FILE = 'chat-learning-state.json';
 
-/** Storage and cross-process locking port injected from `@canopy/memory-store`. */
 export interface LearningStateStoragePort {
   withMemoryWriteLock<T>(dir: string, write: () => Promise<T>): Promise<T>;
   assertMemoryPathContained(root: string, filePath: string): Promise<void>;
@@ -55,8 +54,6 @@ export async function readLearningJson(
 ): Promise<unknown> {
   const file = join(dir, name);
   await storage.assertMemoryPathContained(dir, file);
-  // Corrupt state must not reset throttles or spending: only a missing file
-  // reads as no state.
   const text = await storage.readMemoryText(file, dir);
   if (text === null) return undefined;
   const value: unknown = JSON.parse(text);

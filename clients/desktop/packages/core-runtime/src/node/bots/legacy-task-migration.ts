@@ -1,30 +1,3 @@
-/**
- * CAN-9553, CAN-9618, CAN-9556, and CAN-9910 (Slice B3a): moves a legacy
- * Orchestrator task into a new Bot in the core daemon, the process that owns
- * the migration journal and Bot registry effects: admit the task, create the
- * Bot as the person, make sure its Primary exists, then archive the task.
- * Nothing is sent: `done` names the Bot and its Primary chat, where the dialog
- * leaves the handoff as a draft for the person to send (CAN-9556 decision 1).
- *
- * Crash-recovery and admission invariants preserved verbatim from CAN-9553/9556/9618:
- * - Rule 1: decide at the effect under the task's queue, and twice inside the
- *   archive's own write fence (`admit` before teardown and before capture).
- * - Rule 2: one destination per task; the journal is removed only on a definite
- *   create refusal, a retired Bot, `source_removed`, or `delivered`.
- * - Rule A (custody): `done` keeps the journal at `archiving` until `delivered`.
- * - Rule A (progress): unknown outcomes answer `pending` and resume on retry.
- * - Rule W/G: create makes only the Bot, journals `botId`, then saves instructions
- *   as its own step; a journaled Bot is never created again.
- * - Rule V: nothing reaches disk that `readJournalAt` would refuse.
- * - Rule D: only a strict registry read of `absent` means the task is gone.
- * - Rule U: a task gone while `archiving` is `done` only with a locked archived
- *   container stamped at or after the `archiving` write; else `source_removed`.
- * - Rule J: every exit keeps the journal resumable or deletes it with a named
- *   reason under Rule 2; a registry read missing the Bot is `unknown` (`pending`).
- * - Rule M: `start` asserts no journal and carries fields; `resume` names only
- *   the journal's `create.idempotencyKey`.
- * - Rule K: `isBotTaskId` runs before any journal read/write or Bot create.
- */
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -60,6 +33,7 @@ import { isErrnoException } from '../type-guards';
 import { toCoreBotOperationError } from './bot-home';
 import type { CoreBotsModuleResult } from './module';
 import {
+  isBotProvisionable,
   readBotRegistryLoadState,
   writeBotFileAtomically,
   type BotCreateInput,
@@ -67,20 +41,14 @@ import {
   type BotRegistryStore,
 } from './registry-store';
 
-/** Reserved legacy global worktree slot of the Orchestrator (App Advisor). */
 const APP_ADVISOR_WORKTREE_ID = 'global';
 
-/**
- * A Bot project's work entry is a Bot task unless it is a reserved non-task
- * slot: the Orchestrator's legacy global slot or the Cowork home (CAN-9553 Rule K).
- */
 function isBotTaskId(entryId: string): boolean {
   return (
     entryId !== APP_ADVISOR_WORKTREE_ID && entryId !== COWORK_HOME_WORKTREE_ID
   );
 }
 
-/** What the daemon serves for Slice B3a (CAN-9910). */
 export const CORE_BOTS_B3A_QUERY_DEFINITIONS =
   BOT_LEGACY_MIGRATION_QUERY_DEFINITIONS;
 
@@ -109,27 +77,16 @@ export type LegacyTaskMigrationBotCreateResponse =
       readonly reason: LegacyTaskMigrationBotCreateFailureReason;
     };
 
-/** What Rule J's registry read knows about the migrated Bot. */
 export type MigratedBotState = 'active' | 'archiving' | 'retired' | 'unknown';
 
-/**
- * `done`'s one registry read: the migrated Bot's lifecycle and its Primary
- * chat from the same record, so the gate and the draft it names cannot see
- * two different registry states.
- */
 export interface MigratedBotRead {
   state: MigratedBotState;
-  /** Null when that record names no Primary, or there is no record. */
   primaryChatId: string | null;
 }
 
 export type LegacyTaskMigrationStep = BotLegacyMigrationStep;
 export type LegacyTaskMigrationResult = BotLegacyMigrationRunResult;
 
-/**
- * Rule M: `start` with the fields, or `resume` by the journal's key. Rule A:
- * `delivered` names the Bot whose `done` handoff the inbox now holds.
- */
 export type LegacyTaskMigrationRequest =
   | {
       taskId: string;
@@ -140,7 +97,6 @@ export type LegacyTaskMigrationRequest =
   | { taskId: string; mode: 'resume'; key: string }
   | { taskId: string; mode: 'delivered'; botId: BotId };
 
-/** A task's journal as a caller sees it; `key` is what `resume` names. */
 export type LegacyTaskMigrationJournalState =
   | { state: 'none' }
   | { state: 'unreadable' }
@@ -149,7 +105,6 @@ export type LegacyTaskMigrationJournalState =
       key: string;
       handoffText: string;
       bot: Omit<LegacyTaskMigrationBotCreateFields, 'idempotencyKey'>;
-      /** Rule 2: the Bot this task migrates into, once created. */
       botId?: BotId;
     };
 
@@ -158,7 +113,6 @@ export interface LegacyTaskMigrationArchivedManifest {
   readonly lockedAt?: string;
 }
 
-/** Raised when the desktop owner host channel is unavailable for a cross-lane read/effect. */
 export class LegacyTaskMigrationHostUnavailableError extends Error {
   public constructor(
     message = 'Desktop owner is unavailable for legacy task migration.',
@@ -168,7 +122,6 @@ export class LegacyTaskMigrationHostUnavailableError extends Error {
   }
 }
 
-/** Raised when the remote archive host's in-lock admission refused with a typed reason. */
 class LegacyTaskMigrationArchiveRefusalError extends Error {
   public readonly refusal: 'experiment_off' | 'task_busy' | 'bot_inactive';
 
@@ -179,78 +132,42 @@ class LegacyTaskMigrationArchiveRefusalError extends Error {
   }
 }
 
-/** Core records and effects, injected so the rules are tested as they run. */
 export interface LegacyTaskMigrationDependencies {
   journalDir: () => string;
   syncDirectory?: (directoryPath: string) => Promise<void>;
   isBotsEnabled: () => boolean;
-  /**
-   * Optional async stat-cached gate refresh invoked before and after awaited
-   * admission work and before later migration effects so mid-call Bots
-   * disablement honors Rule 1 in the daemon process.
-   */
   refreshBotsEnabled?: () => Promise<boolean>;
-  /** Strict: rejects when the Orchestrator's registry cannot be read. */
   readTaskRowState: (
     taskId: string,
   ) => Promise<'present' | 'absent' | 'missing-registry'>;
-  /** Throws while close-blocking work is live in the task. */
   assertTaskRemovable: (taskId: string) => void | Promise<void>;
-  /** Rule W: creates the Bot only; its instructions are a step of their own. */
   createBot: (
     request: Omit<LegacyTaskMigrationBotCreateFields, 'instructions'>,
   ) => Promise<LegacyTaskMigrationBotCreateResponse>;
-  /**
-   * The task's archived container (`lockedAt` set by `lockAfterArchive`);
-   * null when there is none, rejects when unreadable.
-   */
   readArchivedTask: (
     taskId: string,
   ) => Promise<LegacyTaskMigrationArchivedManifest | null>;
-  /** Saves a created Bot's instructions as the person; false on failure. */
   saveInstructions: (
     botId: BotId,
     instructions: string | undefined,
   ) => Promise<boolean>;
   ensurePrimary: (botId: BotId) => Promise<void>;
-  /** Loads the Bot registry for the synchronous reads below. */
   loadRegistry: () => Promise<void>;
   readPrimaryChatId: (botId: BotId) => string | null;
-  /**
-   * `done`'s one read: Rule J's lifecycle (as `readBotState`) and the Primary
-   * chat, both from one record of one strict registry read. `done` decides
-   * and names its draft from it without another registry read.
-   */
   readBot: (botId: BotId) => Promise<MigratedBotRead>;
-  /** Known, not deleted, not archiving or archived. */
   isBotActive: (botId: BotId) => boolean;
-  /**
-   * Rule J's strict read, made before each step that provisions or archives
-   * for the Bot (only `active` lets it run; `done` reads `readBot`) and when
-   * `isBotActive` is false.
-   */
   readBotState: (botId: BotId) => Promise<MigratedBotState>;
   archiveWorkEntry: (
     options: {
       workspaceId: string;
       entryId: string;
       lockAfterArchive: boolean;
-      /**
-       * Runs under the archive's drains and lock, before its teardown and again
-       * inside its write fence just before its capture; a throw aborts it with
-       * the task kept.
-       */
       admit: () => void | Promise<void>;
     },
     botId?: BotId,
   ) => Promise<unknown>;
 }
 
-/**
- * Rule U/J: a create refusal proves no Bot exists under the key only when the
- * registry decides it after the receipt lookup, or when no attempt under the
- * key could pass it.
- */
 function isDefiniteCreateRefusal(
   reason: LegacyTaskMigrationBotCreateFailureReason,
 ): boolean {
@@ -267,7 +184,6 @@ type Journal = BotLegacyMigrationJournal;
 const journalPath = (dir: string, taskId: string): string =>
   join(dir, `${encodeURIComponent(taskId)}.json`);
 
-/** Null when absent; 'unreadable' authorizes nothing and is kept. */
 async function readJournalAt(
   dir: string,
   taskId: string,
@@ -286,17 +202,10 @@ async function readJournalAt(
   }
 }
 
-/**
- * A task's migration journal as core reads it (CAN-9556), so the dialog
- * resumes it by key, into its Bot, instead of its own checks and a new Bot.
- * Reads only. `unreadable` is reported as such: the next call refuses it
- * (`journal_unreadable`), so the dialog writes no summary for it.
- */
 export async function readLegacyTaskMigrationJournal(
   taskId: string,
   dir: string,
 ): Promise<LegacyTaskMigrationJournalState> {
-  // Rule K: before any journal read.
   if (!isBotTaskId(taskId)) return { state: 'none' };
   const journal = await readJournalAt(dir, taskId);
   if (journal === null) return { state: 'none' };
@@ -319,11 +228,6 @@ export async function readLegacyTaskMigrationJournal(
   };
 }
 
-/**
- * Every task core holds a readable migration journal for (CAN-9556 Rule P),
- * so a window can offer to finish one after its task row is gone. Reads only,
- * through the same per-task read the dialog makes, and takes no lock.
- */
 export async function listLegacyTaskMigrationJournals(
   dir: string,
 ): Promise<BotLegacyMigrationListing[]> {
@@ -362,7 +266,6 @@ export function createLegacyTaskMigration(
   const path = (taskId: string): string =>
     journalPath(deps.journalDir(), taskId);
 
-  /** Rule D: an unreadable registry is never an absence. */
   const taskRow = async (
     taskId: string,
   ): Promise<'present' | 'absent' | 'missing-registry' | 'unreadable'> => {
@@ -373,7 +276,6 @@ export function createLegacyTaskMigration(
     }
   };
 
-  /** Calls for one task run one at a time. */
   function serialize<T>(taskId: string, task: () => Promise<T>): Promise<T> {
     const next = (queues.get(taskId) ?? Promise.resolve()).then(task, task);
     queues.set(taskId, next);
@@ -389,7 +291,6 @@ export function createLegacyTaskMigration(
   ): Promise<Journal | null | 'unreadable'> =>
     readJournalAt(deps.journalDir(), taskId);
 
-  /** Rule V: refuses, before any write, what `readJournal` would refuse. */
   async function write(journal: Journal): Promise<Journal> {
     const next = JournalSchema.parse({
       ...journal,
@@ -404,14 +305,12 @@ export function createLegacyTaskMigration(
     return next;
   }
 
-  /** Rule 1: refresh the effective Labs gate at effect/admission boundaries. */
   async function botsEnabled(): Promise<boolean> {
     return deps.refreshBotsEnabled
       ? await deps.refreshBotsEnabled()
       : deps.isBotsEnabled();
   }
 
-  /** Admission check, run immediately before an effect. */
   async function admit(taskId: string): Promise<string | null> {
     if (!(await botsEnabled())) return 'experiment_off';
     try {
@@ -426,12 +325,6 @@ export function createLegacyTaskMigration(
     return null;
   }
 
-  /**
-   * Rule J's allow-list: a step that provisions or archives for the migrated
-   * Bot runs only after this call's strict read (`readBotState`) found it
-   * `active`, and then this returns null (`done` applies the same answers to
-   * its own one read, `readBot`).
-   */
   async function requireActive(
     taskId: string,
     botId: BotId,
@@ -440,7 +333,6 @@ export function createLegacyTaskMigration(
     return await answerFor(taskId, await deps.readBotState(botId), step);
   }
 
-  /** `requireActive`'s answer for a state the caller already read. */
   async function answerFor(
     taskId: string,
     state: MigratedBotState,
@@ -452,11 +344,6 @@ export function createLegacyTaskMigration(
     return { status: 'failed', step, reason: 'bot_inactive' };
   }
 
-  /**
-   * The one `done` exit. One strict registry read (`readBot`) gives both the
-   * gate's state and the draft's chat. The journal stays (Rule A): only
-   * `delivered` removes it.
-   */
   async function done(
     journal: Journal,
     botId: BotId,
@@ -475,12 +362,6 @@ export function createLegacyTaskMigration(
     };
   }
 
-  /**
-   * Rule U: a task gone while `archiving` is done only if this migration's
-   * archive committed its locked container, stamped after the `archiving`
-   * write. Unreadable answers `pending`. No such container clears the journal
-   * with `source_removed`.
-   */
   async function archived(
     journal: Journal,
     botId: BotId,
@@ -512,7 +393,6 @@ export function createLegacyTaskMigration(
       step,
       reason,
     });
-    /** Rule 2: only on proof of no Bot, a retired Bot or a task gone. */
     const terminal = async (
       reason: string,
     ): Promise<LegacyTaskMigrationResult> => {
@@ -522,13 +402,10 @@ export function createLegacyTaskMigration(
     const inactive = async (botId: BotId): Promise<LegacyTaskMigrationResult> =>
       (await requireActive(taskId, botId, step)) ?? fail('bot_inactive');
     try {
-      // Rule K: before anything is read or written.
       if (!isBotTaskId(taskId)) return fail('not_a_task');
       let journal = await readJournal(taskId);
       if (journal === 'unreadable') return fail('journal_unreadable');
       if (request.mode === 'delivered') {
-        // Rule A: a journal already gone was delivered before (a lost ack).
-        // Only the finished migration into this Bot, its row gone, clears.
         if (journal === null) return { status: 'delivered' };
         if (journal.botId !== request.botId || journal.phase !== 'archiving')
           return fail('journal_changed');
@@ -538,12 +415,9 @@ export function createLegacyTaskMigration(
         await rm(path(taskId), { force: true });
         return { status: 'delivered' };
       }
-      // Rule M: the caller's view must still be core's, checked under this
-      // task's queue. A mismatch has no effect.
       const unwritten = journal === null;
       if (journal === null) {
         if (request.mode === 'resume') return fail('journal_changed');
-        // Rule V: a first request the journal could not reload writes nothing.
         const first = JournalSchema.safeParse({
           version: 1,
           taskId,
@@ -572,7 +446,6 @@ export function createLegacyTaskMigration(
         const { instructions, ...fields } = journal.create;
         let made = journal.botId;
         if (made === undefined) {
-          // Rule W: create makes only the Bot, journaled before the next effect.
           const created = await deps.createBot(fields);
           if (!created.ok) {
             if (!isDefiniteCreateRefusal(created.reason))
@@ -582,8 +455,6 @@ export function createLegacyTaskMigration(
           made = created.bot.botId;
           journal = await write({ ...journal, botId: made });
         }
-        // Rule W/G: the instruction save is its own step on every path; a
-        // journaled Bot is never created again.
         if (!(await deps.saveInstructions(made, instructions))) {
           await deps.loadRegistry();
           return deps.isBotActive(made)
@@ -669,7 +540,6 @@ export function createLegacyTaskMigration(
       }
       return await done(journal, botId, chatId, step);
     } catch {
-      // Unknown outcome: the journal holds what is known; call again.
       return { status: 'pending', step };
     }
   }
@@ -694,7 +564,6 @@ async function readMigratedBot(
   return record ?? 'unknown';
 }
 
-/** Rule J's lifecycle of one record (`readMigratedBot`). */
 function migratedBotState(record: BotRecord | 'unknown'): MigratedBotState {
   if (record === 'unknown') return 'unknown';
   if (record.deletedAt !== null) return 'retired';
@@ -702,7 +571,6 @@ function migratedBotState(record: BotRecord | 'unknown'): MigratedBotState {
   return record.archive.state === 'archived' ? 'retired' : 'archiving';
 }
 
-/** Rule J's read (`readBotState`) over a Bot registry store. */
 export async function readMigratedBotState(
   registry: MigrationRegistry,
   botId: BotId,
@@ -710,10 +578,6 @@ export async function readMigratedBotState(
   return migratedBotState(await readMigratedBot(registry, botId));
 }
 
-/**
- * `done`'s read (`readBot`) over a Bot registry store: the lifecycle and the
- * Primary from one record of one read.
- */
 export async function readMigratedBotRead(
   registry: MigrationRegistry,
   botId: BotId,
@@ -724,10 +588,6 @@ export async function readMigratedBotRead(
     primaryChatId: record === 'unknown' ? null : record.primaryChatId,
   };
 }
-
-// ---------------------------------------------------------------------------
-// Core-runtime module composition for `core-daemon` (Slice B3a, CAN-9910)
-// ---------------------------------------------------------------------------
 
 const REGISTRY_REASONS: readonly LegacyTaskMigrationBotCreateFailureReason[] = [
   'name_conflict',
@@ -759,7 +619,6 @@ function failureReason(
   );
 }
 
-/** Cross-lane desktop-owner ports needed while work entries and chats live in main. */
 export interface CoreBotsLegacyMigrationHost {
   readTaskRowState(
     taskId: string,
@@ -810,13 +669,6 @@ const UNAVAILABLE_HOST: CoreBotsLegacyMigrationHost = {
     Promise.reject(new LegacyTaskMigrationHostUnavailableError()),
 };
 
-/**
- * Core-runtime module for `core.bots.legacyMigration.{run,get,list}` (CAN-9910
- * Slice B3a). Owns `<dataRoot>/legacy-task-migrations/*.json` and runs Bot
- * creation, instruction persistence, and strict registry reads directly against
- * the daemon's shared `botsCore` store while delegating work-entry/primary host
- * operations through `host`.
- */
 export function createCoreBotsLegacyMigrationModule(
   options: CoreBotsLegacyMigrationModuleOptions,
 ): RuntimeModule {
@@ -854,13 +706,7 @@ export function createCoreBotsLegacyMigrationModule(
       };
       const record = await options.botsCore.store.create(input, receipt);
       try {
-        const tombstoned = options.botsCore.store
-          .snapshot()
-          .some(
-            (stored) =>
-              stored.botId === record.botId && stored.deletedAt !== null,
-          );
-        if (!tombstoned) {
+        if (isBotProvisionable(options.botsCore.store, record.botId)) {
           await options.botsCore.home.scaffoldNewCustomBotHome(record.botId);
           if (options.provisionPrimary) {
             await options.provisionPrimary(
@@ -879,8 +725,6 @@ export function createCoreBotsLegacyMigrationModule(
       return {
         ok: true,
         bot: await options.botsCore.visibility.projectVisible(record),
-        // Rule W: instruction saving runs as its own state-machine step via
-        // `saveInstructions`; retained here only to satisfy BotCreateResponse.
         instructionsSaved: true,
       };
     } catch (error) {
@@ -943,10 +787,6 @@ export function createCoreBotsLegacyMigrationModule(
       return record?.deletedAt === null && record.archive === undefined;
     },
     readBotState: (botId) => readMigratedBotState(migrationRegistry, botId),
-    // Cross-process: `owner.bots.legacyMigration.archiveWorkEntry` runs
-    // `lockAfterArchive: true` and the Rule 1/B'/H `admit` checks directly
-    // inside Electron main's archive write fence, so the local `workspaceId`,
-    // `lockAfterArchive`, and `admit` fields are owned by the remote host.
     archiveWorkEntry: async ({ entryId }, botId) => {
       if (botId === undefined) {
         throw new Error('archive_failed');

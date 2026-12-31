@@ -59,24 +59,6 @@ import {
 } from './replica-files';
 import { memorySyncPrivateDir } from './replica-layout';
 
-/*
- * The replica writer (design §16.5): applies a snapshot or a page of changes
- * to a replica under its scope lock, files first and `sync-state.json` last.
- * A crash between them replays the page, so every step is idempotent: a note
- * already on disk is left alone, a document already holding the incoming
- * bytes is not rewritten, and a revision at or below the base is skipped.
- *
- * A document edited here and not yet committed is never lost: a pulled
- * change that meets it is merged three ways against `.sync/base/` (design
- * §13.2). A clean merge or a kept local edit stays live and is committed at
- * the head; overlapping changes leave theirs live and keep ours under
- * `.sync/conflicts/`. Files a snapshot does not list are moved to
- * `.sync/displaced/`, never deleted, and only when their content is
- * preserved elsewhere (see `preservedElsewhere`): what only this device has
- * stays where it is.
- */
-
-/** The replica's state does not continue from what was pulled: take a snapshot. */
 export class MemoryReplicaGapError extends Error {
   constructor(readonly reason: 'revision_gap' | 'cursor_mismatch' | 'state') {
     super(`The memory replica needs a snapshot (${reason})`);
@@ -85,15 +67,8 @@ export class MemoryReplicaGapError extends Error {
 }
 
 export interface MemoryReplicaWriteOptions {
-  /** This device, whose own withheld notes stay as local-only. */
   deviceId: string;
-  /** This device's name, which the notes carrying its side of a conflict name. */
   deviceLabel: string;
-  /**
-   * Organizations the account policy keeps off the cloud (design §10.4):
-   * this device's user-scope notes saved under them are withheld, so a
-   * snapshot keeps them as local-only.
-   */
   blockedOriginOrganizationIds: ReadonlySet<string>;
   now: () => Date;
 }
@@ -106,17 +81,11 @@ export interface MemoryReplicaSnapshot {
 }
 
 export interface MemoryReplicaApplyResult {
-  /** Documents written or deleted. */
   documentsChanged: number;
   notesWritten: number;
   notesRemoved: number;
   conflicts: number;
-  /** How each pulled change that met a local edit was resolved. */
   merges: Record<MemoryDocumentMerge['kind'], number>;
-  /**
-   * For each note from another device written now, how long after the cloud
-   * received it (design §20 `sync.delay`).
-   */
   delaysMs: number[];
 }
 
@@ -124,17 +93,8 @@ interface LocalNote {
   fileKey: string;
   path: string;
   archived: boolean;
-  /**
-   * Saved on this device: its front matter names this device or none, or it
-   * is an import staged here rather than pulled.
-   */
   own: boolean;
-  /**
-   * An import its ledger has not stamped consolidated: it claims its staged
-   * path even while its file is gone (an archive cut short after the move).
-   */
   pendingImport: boolean;
-  /** The organization an inbox note was saved under (design §10.4). */
   originOrganizationId: string | null;
 }
 
@@ -142,11 +102,9 @@ interface OutboxNotes {
   readable: boolean;
   held: Set<string>;
   retired: Set<string>;
-  /** Notes a delete or edit made here has not settled yet (`localDeletes`). */
   unsettled: Set<string>;
 }
 
-/** A replica file a pull or a snapshot would move aside, remove or replace. */
 type ReplicaFile =
   | { kind: 'document'; path: string; live: MemoryFileContent | null }
   | { kind: 'note'; noteId: string; local: LocalNote };
@@ -155,34 +113,20 @@ type SnapshotKept = NonNullable<MemorySyncStateFile['snapshotKept']>;
 
 const IMPORT_SYNC_SOURCE_PREFIX = 'sync:';
 
-/** Where a conflict's copy of a local edit is, relative to the replica. */
 const CONFLICTS_PREFIX = '.sync/conflicts/';
 
-/** Names tried for a pulled note before giving up. */
 const MAX_PULLED_NOTE_NAMES = 100;
 
-/** Names tried for a displaced or conflict file before giving up. */
 const MAX_FREE_NAMES = 100;
 
-/**
- * Times a live document another editor keeps saving is read and decided
- * again before its save is left as it is, as a local edit. Every retry in
- * the writer is bounded by this: out of attempts the live file is left
- * exactly as it is, under the spelling it was found under, and the pass goes
- * on. The document still differs from the base, so the next commit reports
- * it (`document_not_text` when its bytes are not text at all) rather than
- * the writer spinning under the scope lock.
- */
 const MAX_LIVE_WRITE_ATTEMPTS = 5;
 
-/** The spelling a pulled put was decided on, as read, and whether it stays. */
 interface MergedSpelling {
   spelling: string;
   live: MemoryFileContent | null;
   kept: boolean;
 }
 
-/** A live note holds its file key; a pending import even while its file is gone. */
 function claimsFileKey(local: LocalNote): boolean {
   return !local.archived || local.pendingImport;
 }
@@ -233,10 +177,6 @@ async function markdownNames(
   }
 }
 
-/**
- * Removes a replica file; with `unchanged`, only while it still holds right
- * before the removal (see {@link replaceMemoryFileIfUnchanged}).
- */
 export async function removeMemoryFile(
   scopeDir: string,
   path: string,
@@ -254,11 +194,6 @@ export async function removeMemoryFile(
   return true;
 }
 
-/**
- * Whether `path` still holds the file `expected` was read from, null for no
- * file. Compared by its bytes: the text of a file that is not UTF-8 is a
- * lossy decode, which no two reads can tell apart (see `readMemoryFile`).
- */
 function holds(
   scopeDir: string,
   path: string,
@@ -268,7 +203,6 @@ function holds(
     sameMemoryFileContent(await readMemoryFile(path, scopeDir), expected);
 }
 
-/** Whether a conflict copy at `path` holds exactly `live`. */
 async function copyHolds(
   scopeDir: string,
   path: string,
@@ -277,11 +211,6 @@ async function copyHolds(
   return (await readMemoryFile(path, scopeDir))?.bytes.equals(live) === true;
 }
 
-/**
- * The other spellings of a topic's file under `root`: topic identity is
- * case-folded, so `topics/Travel.md` and `topics/travel.md` are one
- * document. On a case-insensitive file system both name one file.
- */
 async function otherSpellings(root: string, path: string): Promise<string[]> {
   if (path === MEMORY_INDEX_PATH) return [];
   const identity = memoryDocumentIdentity(path);
@@ -305,14 +234,6 @@ async function isSameFile(left: string, right: string): Promise<boolean> {
   }
 }
 
-/**
- * Gives `source` the spelling `target` (see {@link moveWithoutReplacing}).
- * On a case-insensitive file system both name one file, which a rename
- * respells. Otherwise the move never replaces a file: one another editor
- * saved under `target` meanwhile makes it reject with EEXIST, and a save
- * over `source` after it was linked, or bytes other than `expectedBytes`
- * there, with ECHANGED; either changes nothing, so the caller decides again.
- */
 export async function respellMemoryFile(
   scopeDir: string,
   source: string,
@@ -359,13 +280,6 @@ async function indexInboxNotes(
   }
 }
 
-/**
- * Imports by note ID. Only a pending import claims its staged path: a
- * retired one is left out, and a consolidated one lives in `.consolidated/`,
- * so a later import staged under the same name is never taken for either.
- * A pending import whose file is gone still claims its path, so no later
- * import is written there for it to take.
- */
 async function indexImports(
   scopeDir: string,
   notes: Map<string, LocalNote>,
@@ -389,7 +303,6 @@ async function indexImports(
   }
 }
 
-/** Every note in the replica by ID: inbox notes, archived ones and imports. */
 async function indexLocalNotes(
   scopeDir: string,
   deviceId: string,
@@ -408,7 +321,6 @@ function timestampSlug(at: Date): string {
   return at.toISOString().replace(/[-:.]/g, '');
 }
 
-/** Moves a file to a free name in `directory`, keeping its own name first. */
 async function moveToFreeName(
   scopeDir: string,
   source: string,
@@ -438,13 +350,7 @@ class ReplicaApply {
   private snapshotTaken = false;
   private editRecorded = false;
   private displacedDir: string | null = null;
-  /** What this replica last applied per document, as the changes go. */
   private readonly base: MemorySyncStateFile['baseDocuments'];
-  /**
-   * Applying this replica's own manual edit: the live documents already
-   * hold what was committed, or a newer edit made since, so only the base
-   * moves.
-   */
   keepLiveDocuments = false;
   readonly result = emptyResult();
 
@@ -461,7 +367,6 @@ class ReplicaApply {
     return this.notes;
   }
 
-  /** Before the first document write: a `sync` snapshot and a new revision. */
   private async beforeDocumentWrite(): Promise<void> {
     if (!this.snapshotTaken) {
       this.snapshotTaken = true;
@@ -483,20 +388,6 @@ class ReplicaApply {
     }
   }
 
-  /**
-   * Records a conflict (design §13.2): theirs stays live, so every device
-   * injects the same memory, and ours is kept under `.sync/conflicts/`,
-   * named after the spelling it was found under, for the conflict view. The
-   * copy is flushed to disk, then the conflict is recorded in
-   * `sync-state.json`, flushed too, before the document is replaced or
-   * removed, since the copy is then the edit's only place and the record the
-   * only way to find it. A deleted ours is kept as an empty file. A replayed
-   * pull keeps neither twice: an edit a recorded copy holds is kept already,
-   * and a copy cut short before its record is recorded rather than written
-   * again. A conflict file is never replaced. `reason` tells the conflict
-   * view why the two were not merged. The copy holds the live bytes as they
-   * were, so a file memory sync cannot carry is kept as the editor saved it.
-   */
   private async recordConflict(
     path: string,
     ours: MemoryFileContent | null,
@@ -544,7 +435,6 @@ class ReplicaApply {
     return false;
   }
 
-  /** A copy of `live` under `stem` that no conflict records, by its name. */
   private async unrecordedCopyOf(
     stem: string,
     live: Buffer,
@@ -572,7 +462,6 @@ class ReplicaApply {
     return null;
   }
 
-  /** Writes `live` under `name` in `.sync/conflicts/`, numbered when taken. */
   private async writeConflictCopy(name: string, live: Buffer): Promise<string> {
     const folder = memorySyncPrivateDir(this.scopeDir, 'conflicts');
     for (let attempt = 1; attempt <= MAX_FREE_NAMES; attempt += 1) {
@@ -594,10 +483,6 @@ class ReplicaApply {
     throw new Error(`No free name for the conflict copy ${name}`);
   }
 
-  /**
-   * The base key of the document `path` names: its own spelling when this
-   * replica applied one, else another spelling of it, else `path`.
-   */
   private basePathFor(path: string): string {
     if (this.base[path] !== undefined) return path;
     const identity = memoryDocumentIdentity(path);
@@ -608,14 +493,12 @@ class ReplicaApply {
     );
   }
 
-  /** What this replica last applied under `path`, else another spelling. */
   private baseOf(
     path: string,
   ): MemorySyncStateFile['baseDocuments'][string] | undefined {
     return this.base[this.basePathFor(path)];
   }
 
-  /** The document as this replica last applied it; null when it had none. */
   private async baseContent(path: string): Promise<string | null> {
     const key = this.basePathFor(path);
     if (this.base[key] === undefined) return null;
@@ -625,11 +508,6 @@ class ReplicaApply {
     );
   }
 
-  /**
-   * Whether this device's own user-scope note is one its organization now
-   * keeps off the cloud (design §10.4): the cloud withholds it, and this
-   * device keeps it as local-only.
-   */
   private isWithheldHere(local: LocalNote): boolean {
     return (
       local.own &&
@@ -644,24 +522,6 @@ class ReplicaApply {
     );
   }
 
-  /**
-   * Whether a replica file's content is preserved elsewhere, so a pull or a
-   * snapshot may replace it, remove it or move it aside without losing what
-   * only this device has (design §8.4). Every such decision asks this, but
-   * for a note the cloud removes by its ID (see {@link removeNote}).
-   *
-   * A document is when it holds the bytes this replica last applied, which
-   * `.sync/base/` and the cloud keep; other bytes are a local edit, merged
-   * with a pulled change, kept under `.sync/conflicts/` first or left in
-   * place. Line endings another editor changed are no edit, as committing
-   * normalizes them. One deleted here is a local edit when this replica
-   * applied it, and has nothing to lose otherwise. Bytes that are not UTF-8
-   * text are never what was applied, since every applied document came from
-   * the cloud as text, so such a file is always a local edit. A note is
-   * unless only this device has it: kept local-only, one the outbox may
-   * still hold, an import staged here (imports are not pushed yet), or this
-   * device's own note its organization withholds.
-   */
   private async preservedElsewhere(file: ReplicaFile): Promise<boolean> {
     if (file.kind === 'document') {
       const base = this.baseOf(file.path);
@@ -682,7 +542,6 @@ class ReplicaApply {
     );
   }
 
-  /** Whether the live document holds a local edit a change would lose. */
   private async isLocalEdit(
     path: string,
     live: MemoryFileContent | null,
@@ -690,12 +549,6 @@ class ReplicaApply {
     return !(await this.preservedElsewhere({ kind: 'document', path, live }));
   }
 
-  /**
-   * What the live document becomes when a pulled change meets a local edit
-   * (design §13.2): theirs, ours kept (it is committed again at the head),
-   * the merged text, or theirs with ours kept as a conflict. `spelling` is
-   * the one the live document was read under.
-   */
   private async mergeLocalEdit(
     path: string,
     live: MemoryFileContent | null,
@@ -723,12 +576,6 @@ class ReplicaApply {
     }
   }
 
-  /**
-   * Replaces or removes the live document `path` while it still holds
-   * `expected`, the bytes the change was decided on: false, with nothing
-   * written, once another editor saved it meanwhile (the scope lock keeps
-   * only the app's writers out), so the caller decides again.
-   */
   private async writeLive(
     path: string,
     expected: MemoryFileContent | null,
@@ -750,13 +597,6 @@ class ReplicaApply {
     return written;
   }
 
-  /**
-   * Moves a kept live document to the spelling a change pulled, where
-   * letter case tells files apart, so the replica and its base name it the
-   * same way. False, with nothing moved, when another editor saved under
-   * `to` meanwhile, or over `from` since `live` was read: that save is read
-   * and merged, never replaced or removed.
-   */
   private async respellLive(
     from: string,
     to: string,
@@ -780,7 +620,6 @@ class ReplicaApply {
     return true;
   }
 
-  /** Forgets what was applied under every spelling of `path`. */
   private forgetBase(path: string): void {
     const identity = memoryDocumentIdentity(path);
     for (const documents of [this.state.baseDocuments, this.base]) {
@@ -790,11 +629,6 @@ class ReplicaApply {
     }
   }
 
-  /**
-   * The live document `path` names and the spelling it was read under: its
-   * own, else, where letter case tells files apart, the spelling this
-   * replica last applied.
-   */
   private async readLive(
     path: string,
   ): Promise<{ spelling: string; live: MemoryFileContent | null }> {
@@ -807,16 +641,6 @@ class ReplicaApply {
     };
   }
 
-  /**
-   * Leaves `path` the only spelling of its document in the replica and in
-   * `.sync/base/`, after its bytes are written there: the file of a
-   * case-insensitive file system takes its spelling, and a separate file
-   * under another spelling goes, its local edit kept as a conflict first.
-   * The spelling a change was merged from is not judged again, and stays
-   * when the merge kept it. Applying this replica's own manual edit removes
-   * only spellings that hold no edit. A crash part way leaves the new bytes
-   * in place and the rest to the replayed page.
-   */
   private async settleSpellings(
     path: string,
     content: string,
@@ -845,12 +669,6 @@ class ReplicaApply {
     }
   }
 
-  /**
-   * Removes the separate file of another spelling of `path`, its local edit
-   * kept as a conflict first unless the merge took it in as it still is. A
-   * save another editor makes meanwhile is judged again, never removed
-   * unseen; one that keeps coming stays.
-   */
   private async removeSpelling(
     path: string,
     other: string,
@@ -887,11 +705,6 @@ class ReplicaApply {
     }
   }
 
-  /**
-   * A put replaces the document of its identity: what a local edit merges
-   * to is written under the pulled spelling, which then becomes the only
-   * one.
-   */
   async putDocument(
     path: string,
     content: string,
@@ -913,14 +726,6 @@ class ReplicaApply {
     this.base[path] = applied;
   }
 
-  /**
-   * Makes the live document of `path` hold `content`, or what its local
-   * edit merges to with it, and returns the spelling that was decided on. A
-   * save another editor makes meanwhile is read and merged again, never
-   * replaced; one that keeps coming, within {@link MAX_LIVE_WRITE_ATTEMPTS}
-   * tries, is left as a local edit under the spelling it was read from, and
-   * so is a file whose bytes are not text (see {@link decideLive}).
-   */
   private async putLive(
     path: string,
     content: string,
@@ -941,7 +746,6 @@ class ReplicaApply {
         if (live === null || spelling === path) {
           return { spelling, live, kept: true };
         }
-        // A save under the pulled spelling meanwhile is read and merged.
         if (await this.respellLive(spelling, path, live)) {
           return { spelling: path, live, kept: true };
         }
@@ -957,17 +761,9 @@ class ReplicaApply {
       }
       read = await this.readLive(path);
     }
-    // Out of attempts: the save that keeps coming stays where it is, under
-    // the spelling it was read from, and the next commit reports it.
     return { ...read, kept: true };
   }
 
-  /**
-   * What a pulled change makes of the live document read under `spelling`.
-   * Bytes that are not UTF-8 text are kept as they are: nothing can merge
-   * them, and the lossy decode a merge would read is not the file, so
-   * replacing it would lose bytes only this device has.
-   */
   private async decideLive(
     path: string,
     spelling: string,
@@ -982,11 +778,6 @@ class ReplicaApply {
     return this.mergeLocalEdit(path, live, theirs, revision, spelling);
   }
 
-  /**
-   * Removes one spelling of a document a pulled revision deleted, its local
-   * edit merged first; a save another editor makes meanwhile is merged
-   * again, and one that keeps coming stays.
-   */
   private async deleteLive(
     path: string,
     spelling: string,
@@ -1024,13 +815,6 @@ class ReplicaApply {
     this.forgetBase(path);
   }
 
-  /**
-   * Writes a pending note that is not on disk yet, unless this device has
-   * already queued its tombstone or a replacement of it. A note that
-   * replaces the one holding its file key takes the key in place, the old
-   * note removed as `note_removed` would remove it; otherwise it goes under
-   * a free name, so a pulled note never replaces a file.
-   */
   async writePendingNote(note: MemoryNoteRecord): Promise<void> {
     const notes = await this.noteIndex();
     if (
@@ -1066,10 +850,6 @@ class ReplicaApply {
         break;
       } catch (error) {
         if (!isNodeError(error, 'EEXIST')) throw error;
-        // A cut-short pull may already have written these exact bytes before
-        // recording its import ledger entry; rewrite in place only while those
-        // bytes still match, otherwise reselect a free name so a concurrent
-        // save at `candidatePath` is never overwritten.
         const matched = await replaceMemoryFileIfUnchanged(
           this.scopeDir,
           candidatePath,
@@ -1102,12 +882,6 @@ class ReplicaApply {
     this.result.notesWritten += 1;
   }
 
-  /**
-   * The note's own file key when no file or note claims it, else
-   * `<stem>-<last 10 of its ULID>.md`, then numbered. A file no note claims
-   * that already holds `content` is this note's, written by a pull cut short
-   * before its import ledger write, and is written again in place.
-   */
   private async freeFileKey(
     note: MemoryNoteRecord,
     notes: ReadonlyMap<string, LocalNote>,
@@ -1160,14 +934,6 @@ class ReplicaApply {
     if (index !== -1) this.state.localOnlyNoteIds.splice(index, 1);
   }
 
-  /**
-   * Removes the live copy of a note the cloud removed by its ID, or one a
-   * pulled note supersedes in its file. A note kept local-only stays unless
-   * purged, since only this device has what it holds; this device's own
-   * withheld note becomes one. A removed note loses its local-only mark,
-   * also when a replay finds its file already gone, and a removed import's
-   * ledger entry is retired after its file goes.
-   */
   async removeNote(
     noteId: string,
     reason: 'tombstoned' | 'superseded' | 'withheld' | 'purged',
@@ -1206,16 +972,6 @@ class ReplicaApply {
     );
   }
 
-  /**
-   * Moves consumed notes into `.consolidated/`, as local consolidation does,
-   * then stamps consumed imports in the ledger. The stamp also covers an
-   * import a replayed page finds already moved, so an archive cut short
-   * between the move and the stamp completes. This replica's own commit
-   * leaves a note it consumed alone while a delete or edit made here since
-   * is not settled, or while the last snapshot kept it for the outbox: the
-   * file is the change's to settle, and an edit's replacement is written
-   * over it rather than lost with it.
-   */
   async archiveNotes(
     noteIds: readonly string[],
     ownCommit = false,
@@ -1279,15 +1035,12 @@ class ReplicaApply {
   ): Promise<void> {
     const { revision } = change;
     const pending = this.state.pendingCommit;
-    // A commit this replica sent and saw land: its run is resolved (§12.1).
     const own = pending?.commitId === revision.commitId;
     if (own) this.state.pendingCommit = null;
     if (revision.revision <= this.state.baseRevision) return;
     if (revision.parentRevision !== this.state.baseRevision) {
       throw new MemoryReplicaGapError('revision_gap');
     }
-    // Its own manual edit, whose answer was lost, applies as an answered
-    // one does: the live documents hold it, or a newer edit made since.
     const keepLive = this.keepLiveDocuments;
     this.keepLiveDocuments ||= own && pending?.kind === 'manual_edit';
     try {
@@ -1317,17 +1070,6 @@ class ReplicaApply {
     }
   }
 
-  /**
-   * Moves documents and notes a snapshot does not hold out of the way, when
-   * their content is preserved elsewhere (see {@link preservedElsewhere}).
-   * A document made here stays, and a local edit of one the cloud dropped is
-   * kept under `.sync/conflicts/` first. A note only this device has stays,
-   * and its own note an organization withholds becomes local-only. An inbox
-   * file without a note ID, which the cloud cannot hold, stays too. A note
-   * that stays only because the outbox holds it is recorded in
-   * `snapshotKept`, so it is settled once the outbox lets it go (see
-   * {@link settleSnapshotKept}).
-   */
   async displaceUnlisted(
     snapshot: Pick<
       MemoryReplicaSnapshot,
@@ -1372,8 +1114,6 @@ class ReplicaApply {
     const pending = new Set(snapshot.pendingNotes.map((note) => note.noteId));
     const notes = await this.noteIndex();
     const displaced: Array<[string, LocalNote]> = [];
-    // A pending import whose file is gone and that the cloud no longer holds
-    // pending is retired too, so it stops claiming its path.
     const vanished: Array<[string, LocalNote]> = [];
     const keptForOutbox: string[] = [];
     for (const [noteId, local] of notes) {
@@ -1387,8 +1127,6 @@ class ReplicaApply {
       }
     }
     this.recordSnapshotKept(snapshot.cursor, keptForOutbox);
-    // Retired first: a crash before a move leaves a staged file that no
-    // entry claims, which the next snapshot moves aside.
     await this.retireImports(
       [...displaced, ...vanished].flatMap(([noteId, local]) =>
         isImportFileKey(local.fileKey) ? [noteId] : [],
@@ -1400,8 +1138,6 @@ class ReplicaApply {
       notes.delete(noteId);
       this.result.notesRemoved += 1;
     }
-    // A staged file no live entry claims was retired here or left by a
-    // crash before its ledger write; the cloud or its source still has it.
     const claimed = new Set(
       Object.values((await readImportState(this.scopeDir)).sources).flatMap(
         (entry) => (isLiveImportEntry(entry) ? [entry.stagedAs] : []),
@@ -1416,7 +1152,6 @@ class ReplicaApply {
     }
   }
 
-  /** Moves a replica file into this apply's `.sync/displaced/` folder. */
   private async displace(relative: string): Promise<void> {
     this.displacedDir ??= join(
       memorySyncPrivateDir(this.scopeDir, 'displaced'),
@@ -1429,7 +1164,6 @@ class ReplicaApply {
     );
   }
 
-  /** A live inbox note a snapshot keeps for the outbox's sake alone. */
   private async keptOnlyForOutbox(
     noteId: string,
     local: LocalNote,
@@ -1445,7 +1179,6 @@ class ReplicaApply {
     return outbox.readable && outbox.held.has(noteId);
   }
 
-  /** The state's kept notes when they are current at the replica's cursor. */
   private currentSnapshotKept(): SnapshotKept | undefined {
     const kept = this.state.snapshotKept;
     return kept !== undefined && kept.cursor === this.state.cursor
@@ -1453,10 +1186,6 @@ class ReplicaApply {
       : undefined;
   }
 
-  /**
-   * Records the notes a snapshot at `cursor` kept for the outbox alone,
-   * keeping what a push already answered for those it kept before.
-   */
   private recordSnapshotKept(cursor: string, noteIds: string[]): void {
     const before = new Map(
       (this.currentSnapshotKept()?.notes ?? []).map((entry) => [
@@ -1473,7 +1202,6 @@ class ReplicaApply {
           };
   }
 
-  /** Drops kept notes a page names: the feed speaks for them from now. */
   forgetSnapshotKept(noteIds: readonly string[]): void {
     const kept = this.currentSnapshotKept();
     if (kept === undefined) {
@@ -1487,18 +1215,6 @@ class ReplicaApply {
     };
   }
 
-  /**
-   * After a page that ends at `nextCursor`: settles the notes the last
-   * snapshot kept for the outbox alone once the outbox no longer holds
-   * them. One a push answered as new, refused or kept on this device has
-   * left the list already. One answered as replayed may have been stored
-   * before the snapshot, which found it no longer pending; once the feed
-   * reaches the push without naming it, it goes as the snapshot would have
-   * moved it aside, while its file still holds the body the push carried.
-   * Other bytes of the note stay as a local-only note. The file moves
-   * before `sync-state.json` drops its entry, so a replayed page finds it
-   * gone and settles nothing twice.
-   */
   async settleSnapshotKept(nextCursor: string): Promise<void> {
     const kept = this.currentSnapshotKept();
     if (kept === undefined) {
@@ -1554,11 +1270,6 @@ class ReplicaApply {
     this.result.notesRemoved += 1;
   }
 
-  /**
-   * Whether the outbox may hold a note: queued to be sent, or deleted here
-   * meanwhile. While the outbox cannot be read, any note of this device's
-   * may be in it.
-   */
   private async outboxHolds(
     noteId: string,
     local: LocalNote,
@@ -1567,7 +1278,6 @@ class ReplicaApply {
     return outbox.held.has(noteId) || (!outbox.readable && local.own);
   }
 
-  /** What the outbox holds and retires (tombstones or supersedes). */
   private async outboxNoteIds(): Promise<OutboxNotes> {
     if (this.outboxNotes === null) {
       const outbox = await readMemorySyncOutbox(
@@ -1606,11 +1316,6 @@ async function readBoundState(scopeDir: string): Promise<MemorySyncStateFile> {
   return state;
 }
 
-/**
- * Queues the notes that carry the conflicts an apply recorded to the next
- * consolidation (see {@link queueConflictNotes}), in the apply's lock. A
- * failure, such as an unreadable outbox, leaves them to the next pass.
- */
 async function queueConflictNotesAfterApply(
   scopeDir: string,
   state: MemorySyncStateFile,
@@ -1626,11 +1331,6 @@ async function queueConflictNotesAfterApply(
   ).catch(() => 0);
 }
 
-/**
- * Makes the replica hold exactly the snapshot: its documents at the pinned
- * revision and the notes pending at its cursor. Then records the cursor, so
- * pulling continues from there.
- */
 export function applyMemoryReplicaSnapshot(
   scopeDir: string,
   snapshot: MemoryReplicaSnapshot,
@@ -1663,12 +1363,6 @@ export function applyMemoryReplicaSnapshot(
   });
 }
 
-/**
- * Applies one page of changes, pulled from the cursor the replica holds,
- * then records the page's next cursor. Rejects with
- * {@link MemoryReplicaGapError} when the page or a revision does not
- * continue from the replica's state.
- */
 export function applyMemoryReplicaChanges(
   scopeDir: string,
   page: {
@@ -1713,12 +1407,6 @@ export function applyMemoryReplicaChanges(
   });
 }
 
-/**
- * Applies a revision this replica committed itself, through the same steps
- * as a pulled one, so the later feed entry for it is a no-op. For a manual
- * edit the live documents are left as they are: they hold what was
- * committed, or a newer edit that the next commit sends.
- */
 export function applyMemoryReplicaCommit(
   scopeDir: string,
   commit: {
@@ -1746,29 +1434,11 @@ export function applyMemoryReplicaCommit(
   });
 }
 
-/**
- * A note a leased consolidation may consume, by the file key it is read
- * from: its ID and, for an import, the hash of the body the cloud holds
- * (an inbox note carries its ID in its own content).
- */
 export interface MemoryConsumableNote {
   noteId: string;
   contentHash: string | null;
 }
 
-/**
- * The notes a leased consolidation may consume: those the cloud holds as
- * pending. A note still queued for sync, kept on this device only, deleted
- * or edited here and not settled yet, one the last snapshot kept for the
- * outbox (the cloud may have consolidated it before that snapshot), or an
- * import this device staged and never sent is left for a later run (the
- * cloud refuses to consume a note it does not hold). While the outbox cannot be read, any note of this
- * device's may still be queued, as a snapshot assumes too. Only a pending
- * import claims its staged path, as in {@link indexImports}. A note whose
- * organization keeps it off the cloud is left out too: the cloud still
- * lists one the sweep has not withheld yet, and cloud consolidation leaves
- * it out by the same rule.
- */
 export async function listConsumableNotes(
   scopeDir: string,
   origins: MemoryOriginPolicy,

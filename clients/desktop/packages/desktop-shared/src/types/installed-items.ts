@@ -7,7 +7,6 @@ import type {
 } from '@canopy/protocol/installed-items';
 import { REMOTE_IPC_CHANNELS } from '@canopy/protocol/remote-control/channels';
 
-/** Remote Control reaches these through the portable adapter (CAN-7442). */
 export const INSTALLED_ITEM_CHANNELS = {
   LIST_STATUS: REMOTE_IPC_CHANNELS.installedItemsListStatus,
   SET_STATUS: REMOTE_IPC_CHANNELS.installedItemsSetStatus,

@@ -80,15 +80,6 @@ import {
   type CoreReadSnapshotStore,
 } from '@canopy/core-runtime/node/workspace/core-workspace-read-snapshots';
 
-/*
- * Electron main's `core.workspace.*` / `core.worktree.*` list and get. The
- * scope checks, typed fields, repository sources, worktree rows, provenance
- * filters and paging are the shared projection's (CAN-7732); this adapter
- * keeps the desktop reads, source overlay, RR1 tombstones, legacy captures
- * and host-only failures, and lands each capture before any row projects.
- */
-
-/** Authority of a persisted read: only `ok` proves the content is complete. */
 export type CoreWorkspaceReadAuthority = WorkspaceIndexAuthority;
 
 export interface CoreWorkspaceReadServices {
@@ -97,21 +88,14 @@ export interface CoreWorkspaceReadServices {
   readWorkspaceConfig: typeof readWorkspaceConfig;
   readWorkspaceWorktrees: typeof readWorkspaceWorktrees;
   readEffectiveWorkspaceConfig: typeof readEffectiveWorkspaceConfig;
-  /**
-   * The same reads together with their authority. When present the
-   * projections use them, so a capture can pair content with the authority
-   * of the read that produced it.
-   */
   readAllSidebarItemsSnapshot?(): Promise<{
     file: SidebarItemsFile;
     authority: CoreWorkspaceReadAuthority;
     indexAuthority?: CoreWorkspaceReadAuthority;
     indexedWorkspaceIds?: readonly string[];
     workspaceReads?: ReadonlyMap<string, SidebarWorkspaceReads>;
-    /** One per `file.items` entry, at the same position. */
     storedFields?: readonly SidebarWorkspaceStoredFields[];
   }>;
-  /** {@link readWorkspaceIndexEntry} with the entry's stored fields. */
   readWorkspaceIndexEntryDetailed?(workspaceId: string): Promise<{
     entry: WorkspaceIndexEntry;
     storedFields: StoredWorkspaceIndexFields;
@@ -127,10 +111,6 @@ export interface CoreWorkspaceReadServices {
     authority: CoreWorkspaceReadAuthority;
     recentlyRemovedWorktreeIds?: readonly string[];
   }>;
-  /**
-   * Serves every W5 read `work` makes from one capture of `request` and
-   * refuses its writes. Without it the readers above read as they are.
-   */
   readView?<T>(
     request: W5CaptureRequest,
     work: (view: W5ReadViewOutcome) => Promise<T>,
@@ -139,16 +119,9 @@ export interface CoreWorkspaceReadServices {
 
 export interface CoreWorkspaceReadDetail {
   authority: CoreWorkspaceReadAuthority;
-  /**
-   * For the sidebar snapshot: the authority of the project index read alone.
-   * `authority` also folds in every project's manifests, so one unreadable
-   * project lowers it without the index itself being unreliable.
-   */
   indexAuthority?: CoreWorkspaceReadAuthority;
-  /** Incomplete worktree membership from the same unscoped sidebar snapshot. */
   worktreePreserveWorkspaceIds?: readonly string[];
   ownerMalformed?: boolean;
-  /** Per-file and per-resource evidence, kept apart from `authority`. */
   provenance?: CoreWorkspaceReadProvenance;
 }
 
@@ -166,15 +139,9 @@ export interface CoreWorkspaceProjectionCapture {
     detail?: CoreWorkspaceReadDetail,
   ): void;
   captureWorktree(result: WorktreeData, detail?: CoreWorkspaceReadDetail): void;
-  /**
-   * Called after a list's legacy capture when its rows span more than one
-   * page, before canonical projection or pinning. A legacy read that never
-   * pages throws here to end the request without a snapshot (CAN-7181).
-   */
   listingSpansPages?(): void;
 }
 
-/** Direct adapter calls (tests) have no dispatcher context. */
 type CoreWorkspaceReadContext =
   | Pick<CanopyHandlerContext, 'caller'>
   | undefined;
@@ -187,7 +154,6 @@ type WorkspaceReadHandlers = Pick<
   | 'core.worktree.get'
 >;
 
-/** The legacy capture a listing published, republished with each later page. */
 type PinnedLegacyCapture =
   | {
       readonly kind: 'sidebar';
@@ -214,7 +180,6 @@ export type CoreWorkspacePinnedList =
 export type CoreWorkspaceReadSnapshots =
   CoreReadSnapshotStore<CoreWorkspacePinnedList>;
 
-/** Runtime-owned list snapshots; the owner calls `close()` at teardown. */
 export function createCoreWorkspaceReadSnapshots(
   limits?: CoreReadSnapshotLimits,
   now?: () => number,
@@ -229,7 +194,6 @@ async function checkWorktreeWorkspaceId(
   if (!(await readIndexEntry(services, workspaceId))) throw worktreeNotFound();
 }
 
-/** The `core.worktree.get` projection of one row, before its revision. */
 export function projectWorktree(
   workspaceId: string,
   worktree: WorktreeData,
@@ -251,7 +215,6 @@ interface SidebarRead {
   detail?: CoreWorkspaceReadDetail;
   indexedWorkspaceIds?: readonly string[];
   workspaceReads?: ReadonlyMap<string, SidebarWorkspaceReads>;
-  /** One per `file.items` entry, at the same position. */
   storedFields?: readonly SidebarWorkspaceStoredFields[];
 }
 
@@ -293,11 +256,6 @@ async function readSidebar(
   };
 }
 
-/**
- * The discovery read as the shared projection takes it. Plain reads report
- * no authority, so their manifests project as read; a reporting read proves
- * only the manifests it read `ok`. Load warnings mark workspaces unprojected.
- */
 function sharedSidebarRead(
   sidebar: SidebarRead,
 ): CoreWorkspaceSidebarRead<WorktreeData> {
@@ -308,7 +266,6 @@ function sharedSidebarRead(
     unprojected: (sidebar.file.warnings?.length ?? 0) > 0,
     workspaces: sidebar.file.items.map((item, position) => {
       const reads = sidebar.workspaceReads?.get(item.id);
-      // Paired by position, not id: duplicate-id rows keep their own fields.
       const stored = sidebar.storedFields?.[position];
       const manifestProven = reported ? reads?.manifest === 'ok' : true;
       return {
@@ -332,6 +289,7 @@ function sharedSidebarRead(
                   alwaysShow: item.alwaysShow,
                   startPage:
                     item.type === 'cowork' ? undefined : item.startPage,
+                  issueTracker: item.issueTracker,
                 },
                 stored: stored?.manifest,
               },
@@ -347,8 +305,6 @@ function sharedSidebarRead(
               worktrees: {
                 rows: item.worktrees,
                 authority: reads?.worktrees,
-                // Any reported tombstone list marks it, even an empty one;
-                // a scoped list read needs at least one id.
                 recentlyRemoved:
                   reads?.recentlyRemovedWorktreeIds !== undefined,
               },
@@ -423,7 +379,6 @@ const DISCOVER_WORKSPACES: W5CaptureRequest = {
   discoverWorkspaces: true,
 };
 
-/** The index and one workspace's `files`. */
 function workspaceCapture(
   workspaceId: string,
   files: readonly ('manifest' | 'worktrees')[],
@@ -468,10 +423,6 @@ function withSelectionProvenance(
   return withProvenance(detail, view, selection.filters, selection.resources);
 }
 
-/**
- * One workspace's `core.workspace.get` row, before its revision. Its
- * repository sources come from the source overlay, outside W5.
- */
 async function projectIndexedWorkspace(
   services: Pick<CoreWorkspaceReadServices, 'readEffectiveWorkspaceConfig'>,
   indexRead: NonNullable<Awaited<ReturnType<typeof readIndexEntry>>>,
@@ -493,7 +444,6 @@ async function projectIndexedWorkspace(
   );
 }
 
-// Client reads never persist removal cleanup (RR1); list writes do.
 export function defaultCoreWorkspaceReadServices(): CoreWorkspaceReadServices {
   return {
     readAllSidebarItems: () =>
@@ -526,23 +476,14 @@ const UNVERIFIED_EVIDENCE: W5RevisionEligibility = {
 
 export interface WorktreeRevisionEvidence {
   readonly eligibility: W5RevisionEligibility;
-  /**
-   * The captured list's fingerprint when its provenance is canonical, which
-   * a decision's preimage must match; absent otherwise.
-   */
   readonly listFingerprint?: string | null;
 }
 
-/**
- * The revision eligibility a scoped `core.worktree.get` classifies for one
- * row, from the same capture and list read, or null when the list has no
- * such row. Read-only: a guarded command's DP-1 precondition (W7b-1b).
- */
 export function readWorktreeRevisionEvidence(
   workspaceId: string,
   worktreeId: string,
-  services: CoreWorkspaceReadServices = defaultCoreWorkspaceReadServices(),
 ): Promise<WorktreeRevisionEvidence | null> {
+  const services = defaultCoreWorkspaceReadServices();
   return withReadView(
     services,
     workspaceCapture(workspaceId, ['worktrees']),
@@ -577,11 +518,6 @@ export function createCoreWorkspaceAdapter(
   capture?: CoreWorkspaceProjectionCapture,
   snapshots: CoreWorkspaceReadSnapshots = createCoreWorkspaceReadSnapshots(),
 ): WorkspaceReadHandlers {
-  /**
-   * Projects a listing's first page and pins a listing that spans pages.
-   * Such a listing first lets the capture end the read, before projecting
-   * its `total` rows.
-   */
   const firstPage = <Item>(
     binding: CoreReadSnapshotBinding,
     total: number,
@@ -610,7 +546,6 @@ export function createCoreWorkspaceAdapter(
         context?.caller,
       );
       if (params.cursor !== undefined) {
-        // Refused before anything is published, so no legacy fallback applies.
         const page = snapshots.resume(params.cursor, binding);
         if (page.pinned.operation !== 'core.workspace.list')
           throw differentListing();
@@ -651,7 +586,6 @@ export function createCoreWorkspaceAdapter(
         services,
         workspaceCapture(workspaceId, ['manifest']),
         async (view) => {
-          // The index lookup stays first: it keeps unknown ids off the config path.
           const indexRead = await readIndexEntry(services, workspaceId);
           if (!indexRead) throw workspaceNotFound();
           const manifest = await readConfig(services, workspaceId);
@@ -676,7 +610,6 @@ export function createCoreWorkspaceAdapter(
             indexRead,
             manifest,
           );
-          // Under the requested id, the resource its provenance names.
           return publishCoreWorkspaceItem(
             { item, resource: { kind: 'workspace', workspaceId } },
             publishableRevisions(readDetail?.provenance),
@@ -697,7 +630,6 @@ export function createCoreWorkspaceAdapter(
         context?.caller,
       );
       if (params.cursor !== undefined) {
-        // Refused before anything is published, so no legacy fallback applies.
         const page = snapshots.resume(params.cursor, binding);
         if (page.pinned.operation !== 'core.worktree.list')
           throw differentListing();

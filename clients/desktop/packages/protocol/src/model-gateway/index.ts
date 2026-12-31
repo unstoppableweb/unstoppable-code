@@ -31,7 +31,6 @@ export const gatewayBaseUrlSchema = z
     }
     return normalized;
   });
-/** A preset a saved gateway names because its URL can't identify it. */
 export const gatewayKindSchema = z.enum(AI_GATEWAY_KINDS);
 export const gatewayModelSchema = z.strictObject({
   id: z.string().min(1).max(MODEL_GATEWAY_MAX_ID_LENGTH),
@@ -69,29 +68,18 @@ export const personalAiGatewayConfigSchema = z.strictObject({
   enabled: z.boolean(),
   onlyThisGateway: z.boolean(),
   promptCachePassthrough: z.boolean(),
-  /** Compare this revision when replacing the model list. */
   revision: z.string().max(128),
 });
 export type PersonalAiGatewayConfig = z.output<
   typeof personalAiGatewayConfigSchema
 >;
-/**
- * Whether cloud chats use the Personal gateway. Responses carry it beside
- * `gateway`, never inside it: shipped desktops parse `gateway` strictly. An
- * older server omits it, which means on.
- */
 export const personalAiGatewayUseInCloudChatsSchema = z
   .boolean()
   .optional()
   .transform((value) => value ?? true);
-/**
- * The Personal gateway's saved kind. Carried beside `gateway`, never inside
- * it, for the same reason as `useInCloudChats`; absent means none.
- */
 export const personalAiGatewayKindSchema = gatewayKindSchema
   .nullable()
   .optional()
-  // A kind this client doesn't know reads as none rather than failing the read.
   .catch(null)
   .transform((value) => value ?? null);
 export const personalAiGatewayUpdateSchema = z.strictObject({
@@ -99,62 +87,40 @@ export const personalAiGatewayUpdateSchema = z.strictObject({
   expectedRevision: z.string().max(128),
   displayName: gatewayDisplayNameSchema.optional(),
   baseUrl: gatewayBaseUrlSchema.nullable().optional(),
-  /**
-   * The preset a custom URL belongs to. Omitted keeps the stored kind unless
-   * `baseUrl` changes, which clears it.
-   */
   kind: gatewayKindSchema.nullable().optional(),
   models: gatewayModelsSchema.optional(),
   enabled: z.boolean().optional(),
   onlyThisGateway: z.boolean().optional(),
   promptCachePassthrough: z.boolean().optional(),
-  /** Whether cloud chats use this gateway. Only-mode keeps it on. */
   useInCloudChats: z.boolean().optional(),
 });
 export type PersonalAiGatewayUpdate = z.output<
   typeof personalAiGatewayUpdateSchema
 >;
-/**
- * One of an owner's AI gateways (CAN-10011). `gatewayId` is stable for the
- * gateway's life; it is not the upstream model ID models call `gatewayId`.
- * Loose, so a newer server can add fields.
- */
 export const aiGatewayEntrySchema = z.looseObject({
   gatewayId: z.uuid(),
   displayName: gatewayDisplayNameSchema,
   baseUrl: gatewayBaseUrlSchema,
   kind: personalAiGatewayKindSchema,
   models: gatewayModelsSchema,
-  /** Switched on. An organization's gateway also needs Offer to members. */
   enabled: z.boolean(),
-  /** The first gateway: what older clients and cloud chats see. */
   isDefault: z.boolean(),
-  /** Compare this revision when updating or removing this gateway. */
   revision: z.string().max(128),
 });
 export type AiGatewayEntry = z.output<typeof aiGatewayEntrySchema>;
 
-/**
- * An owner's gateways, the default first, with the owner-level switches they
- * share. `revision` covers the list: adding, removing or reordering a
- * gateway, making one the default, and the owner-level switches.
- */
 export const aiGatewayListSchema = z.looseObject({
   organizationId: z.uuid(),
   gateways: z.array(aiGatewayEntrySchema).max(MODEL_GATEWAY_MAX_GATEWAYS),
   revision: z.string().max(128),
   onlyThisGateway: z.boolean(),
   promptCachePassthrough: z.boolean(),
-  /** Personal only: whether cloud chats use the default gateway. */
   useInCloudChats: z.boolean().optional(),
-  /** Organization only: Offer to members. */
   offeredToMembers: z.boolean().optional(),
-  /** Whether this person may add a gateway beside an existing one yet. */
   canAddGateway: z.boolean(),
 });
 export type AiGatewayList = z.output<typeof aiGatewayListSchema>;
 
-/** Fields a new gateway takes; owner-level switches stay on the owner. */
 export const aiGatewayCreateFields = {
   displayName: gatewayDisplayNameSchema.optional(),
   baseUrl: gatewayBaseUrlSchema,
@@ -162,45 +128,29 @@ export const aiGatewayCreateFields = {
   models: gatewayModelsSchema,
   enabled: z.boolean().optional(),
 };
-/** Fields an update may change on one gateway. */
 export const aiGatewayPatchFields = {
   displayName: gatewayDisplayNameSchema.optional(),
   baseUrl: gatewayBaseUrlSchema.optional(),
-  /** Omitted keeps the stored kind unless `baseUrl` changes, which clears it. */
   kind: gatewayKindSchema.nullable().optional(),
   models: gatewayModelsSchema.optional(),
   enabled: z.boolean().optional(),
 };
-/** The Personal gateway list operations' scope precondition. */
 export const personalAiGatewayScopeField = {
   expectedOrganizationId: z.uuid(),
 };
 export const aiGatewayIdField = { gatewayId: z.uuid() };
-/** The list revision a create or make-default was decided against. */
 export const aiGatewayListRevisionField = {
   expectedListRevision: z.string().max(128),
 };
-/** The gateway revision an update or remove was decided against. */
 export const aiGatewayRevisionField = {
   expectedRevision: z.string().max(128),
 };
 
 export const aiGatewayConnectSchema = z.strictObject({
   baseUrl: z.string().max(MODEL_GATEWAY_MAX_BASE_URL_LENGTH),
-  /** The preset chosen in setup; a custom Bob URL needs it to be probed. */
   kind: gatewayKindSchema.optional(),
   apiKey: z.string().trim().min(1).max(16384).optional(),
-  /**
-   * The gateway in the owner's list the key belongs to (CAN-10012). Omitted
-   * means the default gateway. A host that keeps keys on the device stores
-   * the key in this gateway's own slot, so two gateways at one URL keep
-   * separate keys. Sent only to a server that announces gateway lists.
-   */
   gatewayId: z.uuid().optional(),
-  /**
-   * `false` probes and lists models without keeping the key, for a gateway
-   * the list doesn't hold yet; the key is kept once it is created.
-   */
   saveKey: z.boolean().optional(),
 });
 export const gatewayScopeSchema = z.discriminatedUnion('kind', [
@@ -217,7 +167,6 @@ export {
   gatewayHostname,
 } from './discovery';
 
-/** Backend route contracts are available before the frontend mounts these pages. */
 export const aiGatewaySettingsRouteSchema = z.union([
   z.strictObject({
     scope: z.literal('account'),

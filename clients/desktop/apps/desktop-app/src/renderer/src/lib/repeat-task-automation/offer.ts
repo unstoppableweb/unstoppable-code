@@ -39,9 +39,6 @@ export async function loadRepeatTaskAccountKey(): Promise<string | null> {
   }
 }
 
-// Offers run one at a time in send order: each reads and writes history and
-// the shown offer across awaits, so overlapping runs could record tasks out
-// of order or both pass the one-offer check.
 let offerQueue: Promise<void> = Promise.resolve();
 
 export function maybeOfferRepeatTaskAutomation(
@@ -65,14 +62,12 @@ async function offerRepeatTaskAutomation(
     const workspaceId = snapshot.workspaceId;
     if (!isEligibleHomeTask(snapshot) || workspaceId === null) return;
 
-    // Off means no prompt is compared or recorded at all.
     const loadSuggestionsEnabled =
       deps?.loadSuggestionsEnabled ?? loadRepeatTaskSuggestionsEnabled;
     const stopCount = repeatTaskSuggestionsStopCount();
     const enabled = await loadSuggestionsEnabled();
     if (enabled === false) stopRepeatTaskSuggestions(deps?.storage);
     if (enabled !== true) return;
-    // The account epoch is unchanged and suggestions were not turned off.
     const stillCurrent = (): boolean =>
       useWorkspaceContextStore.getState().accountEpoch ===
         snapshot.accountEpoch && repeatTaskSuggestionsStopCount() === stopCount;
@@ -92,8 +87,6 @@ async function offerRepeatTaskAutomation(
       submittedAt,
       deps?.storage,
     );
-    // A repeat while its offer is still on screen adds nothing; an offer from
-    // an earlier account epoch is hidden, so it doesn't count.
     const shown = useRepeatTaskOfferStore.getState().offer;
     if (
       offer === null ||
@@ -106,8 +99,6 @@ async function offerRepeatTaskAutomation(
     if (await isCoveredByExistingAutomation(workspaceId, tokens)) return;
     if (!stillCurrent()) return;
 
-    // A newer repeat replaces another task's unanswered offer, which stays
-    // unresolved and is offered again on its next repeat.
     useRepeatTaskOfferStore.setState({
       offer: {
         entryId: offer.entryId,
@@ -122,11 +113,6 @@ async function offerRepeatTaskAutomation(
 
 export type RepeatTaskOfferAnswer = 'create' | 'dismiss';
 
-/**
- * Either answer resolves the task so it is not offered again; Create also
- * opens the prefilled draft. After an account switch the answer only hides
- * the offer.
- */
 export function answerRepeatTaskOffer(
   answer: RepeatTaskOfferAnswer,
   deps?: Partial<Pick<RepeatTaskOfferDeps, 'now' | 'storage'>>,

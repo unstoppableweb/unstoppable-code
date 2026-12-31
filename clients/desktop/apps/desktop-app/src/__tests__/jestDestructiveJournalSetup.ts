@@ -6,13 +6,6 @@ import type * as PathNs from 'node:path';
 import type * as FlushModule from '@canopy/core-platform/directory-flush';
 import type * as RenameModule from '@canopy/core-platform/rename-with-retry';
 
-// The destructive lifecycle journal's store is the core daemon's (CAN-9912
-// D3-3a / inspect). Main's tests have no daemon, so the owner calls are
-// answered in process by the daemon's own store over the test's data root,
-// every request and reply checked against the wire schemas. The daemon suite
-// (apps/core-daemon/src/__tests__/w5-destructive-journal-suite.ts) covers the
-// owner grants and the lease; a suite takes the daemon away with
-// jest.spyOn(destructiveJournalTransport, 'read' | 'write').
 jest.mock('../main/canopy-runtime/daemon-destructive-journal-client', () => {
   const actual = jest.requireActual<typeof JournalClient>(
     '../main/canopy-runtime/daemon-destructive-journal-client',
@@ -30,7 +23,6 @@ jest.mock('../main/canopy-runtime/daemon-destructive-journal-client', () => {
   const storeForCurrentRoot = (): ReturnType<
     typeof createDestructiveJournalStore
   > => {
-    // Resolved per call, so a suite's own path mock still decides the root.
     const { getW5DestructiveLifecycleDir } =
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       require('../main/lib/paths') as typeof PathsModule;
@@ -42,15 +34,15 @@ jest.mock('../main/canopy-runtime/daemon-destructive-journal-client', () => {
         dataRoot,
         flushDirectory: (path) =>
           jest
-            .requireActual<
-              typeof FlushModule
-            >('@canopy/core-platform/directory-flush')
+            .requireActual<typeof FlushModule>(
+              '@canopy/core-platform/directory-flush',
+            )
             .flushDirectory(path),
         rename: (source, target) =>
           jest
-            .requireActual<
-              typeof RenameModule
-            >('@canopy/core-platform/rename-with-retry')
+            .requireActual<typeof RenameModule>(
+              '@canopy/core-platform/rename-with-retry',
+            )
             .renameWithRetry(source, target),
       });
       stores.set(dataRoot, store);
@@ -74,5 +66,8 @@ jest.mock('../main/canopy-runtime/daemon-destructive-journal-client', () => {
       ),
     );
   };
+  actual.destructiveJournalTransport.heldRemovals = (): Promise<
+    readonly string[]
+  > => Promise.resolve([]);
   return actual;
 });

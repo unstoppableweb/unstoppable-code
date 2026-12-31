@@ -11,11 +11,6 @@ import {
 } from './conductor-json';
 import { createStatIdentityFileCache } from './stat-identity-file-cache';
 
-/**
- * CAN-6933: parsed project config files (canopy.json candidates and
- * conductor.json), keyed by the identity of the file they came from; see
- * `createStatIdentityFileCache` for the identity and invalidation rules.
- */
 const canopyJsonFiles = createStatIdentityFileCache<CanopyJsonFile>({
   parse: parseCanopyJson,
   onStat: () => recordMetadataRead('config.stat.project-config'),
@@ -28,11 +23,6 @@ const conductorJsonFiles =
     onRead: () => recordMetadataRead('config.read.conductor'),
   });
 
-/**
- * The first existing canopy.json candidate for `repoPath`, parsed, as
- * `readCanopyJson` reads it. Candidates are checked in order on every call,
- * so a newly added higher-priority file wins at once.
- */
 export async function readCachedCanopyJson(
   repoPath: string,
 ): Promise<CanopyJsonFile | null> {
@@ -43,15 +33,9 @@ export async function readCachedCanopyJson(
   return null;
 }
 
-/** conductor.json for `repoPath`, parsed, as `readConductorJson` reads it. */
 export async function readCachedConductorJson(
   repoPath: string,
 ): Promise<ConductorJsonScripts | null> {
   const read = await conductorJsonFiles.read(getConductorJsonPath(repoPath));
   return read.state === 'present' ? read.value : null;
-}
-
-export function __resetProjectConfigFileCacheForTests(): void {
-  canopyJsonFiles.clear();
-  conductorJsonFiles.clear();
 }

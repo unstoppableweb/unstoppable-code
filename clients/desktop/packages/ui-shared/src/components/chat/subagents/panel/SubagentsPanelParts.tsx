@@ -46,17 +46,12 @@ import { SubagentIcon } from '../../../../icons/SubagentIcon';
 import { SubagentWorkflowMark } from '../common/SubagentWorkflow';
 import { subagentAncestors } from '@canopy/agent-transcript';
 
-/** Root picker menu body shared by worktree, Work Entry and App Advisor hosts. */
 export interface SubagentsRootPickerMenuProps {
-  /** Open root chats, already ordered live-first and by recent activity. */
   readonly roots: readonly SubagentsRootPickerItem[];
-  /** Current selection, if the host has one. */
   readonly selectedRootId: string | null;
-  /** Selects a root chat and closes its owning menu. */
   readonly onSelectRoot: (rootId: string) => void;
 }
 
-/** Browser-safe display facts for one root-chat choice. */
 export interface SubagentsRootPickerItem {
   readonly id: string;
   readonly title: string;
@@ -95,7 +90,6 @@ function RootPickerOption({
         tone={root.live > 0 ? 'accent' : 'tertiary'}
       >
         {root.live > 0 ? (
-          // A chat tab's working spinner.
           <ThinkingSpinner sizePx={12} tone="accent" />
         ) : (
           <ChatIcon size={14} />
@@ -112,7 +106,6 @@ function RootPickerOption({
   );
 }
 
-/** Finished roots, divided from Active roots only when there are any. */
 function FinishedSection({
   divided,
   children,
@@ -127,7 +120,6 @@ function FinishedSection({
   );
 }
 
-/** Content for the root-chat picker popover. */
 export function SubagentsRootPickerMenu({
   roots,
   selectedRootId,
@@ -171,17 +163,11 @@ export function SubagentsRootPickerMenu({
   );
 }
 
-/** Level-setting menu options. All controls remain display-only. */
 export interface SubagentsLevelsMenuProps {
-  /** Currently persisted setting for this root chat. */
   readonly value: SubagentLevelsSetting;
-  /** Auto's current canvas-width-derived level count. */
   readonly autoLevels: number;
-  /** Maximum numbered level available to this panel. */
   readonly maxDepth: number;
-  /** Actual deepest node in the selected tree, used by All's description. */
   readonly treeDepth: number;
-  /** Updates this root chat's setting and closes the menu. */
   readonly onChange: (value: SubagentLevelsSetting) => void;
 }
 
@@ -222,7 +208,6 @@ function LevelOption({
   );
 }
 
-/** Content for the Levels picker menu. */
 export function SubagentsLevelsMenu({
   value,
   autoLevels,
@@ -260,19 +245,13 @@ export function SubagentsLevelsMenu({
   );
 }
 
-/** Focus bar actions for a focused tree window. */
 export interface SubagentsFocusBarProps {
-  /** Source tree used to find the nearest visible parent. */
   readonly tree: SubagentTree;
-  /** Currently focused task. */
   readonly focusedNode: SubagentNode;
-  /** Moves focus to the closest ancestor that remains in the projection. */
   readonly onFocusUp: () => void;
-  /** Leaves focus and returns to the full tree. */
   readonly onShowAll: () => void;
 }
 
-/** Compact breadcrumb-like context and controls for the focused tree. */
 export function SubagentsFocusBar({
   tree,
   focusedNode,
@@ -287,7 +266,6 @@ export function SubagentsFocusBar({
       data-testid="subagents-focus-bar"
       className="flex shrink-0 items-center gap-2 border-b bg-secondary px-2 py-1.5"
     >
-      {/* Its label and tooltip name the parent, so both are masked (CAN-9507). */}
       <span className={`${REPLAY_MASK_CLASS} contents`}>
         <HeaderActionButton
           iconOnly
@@ -325,7 +303,6 @@ export function SubagentsFocusBar({
   );
 }
 
-/** Named empty-state variants presented in the panel's content area. */
 export type SubagentsEmptyStateKind =
   | 'no-roots'
   | 'root-empty'
@@ -333,7 +310,6 @@ export type SubagentsEmptyStateKind =
   | 'filter-attention'
   | 'unavailable';
 
-/** Pure empty-state body using the product's shared subagent copy. */
 export function SubagentsEmptyState({
   kind,
 }: {

@@ -9,13 +9,10 @@ import type { LifecycleRole } from '@canopy/execution-engine/node/harness-contra
 
 export const CLAUDE_LIFECYCLE = {
   messageTypes: {
-    // The input envelope opens a turn and the result is the authoritative close signal.
     user: 'turn start',
     result: 'turn end',
-    // These message kinds carry session lifecycle or authentication state.
     auth_status: 'session state',
     conversation_reset: 'session state',
-    // Remaining top-level kinds carry content, progress, or events refined below by subtype.
     assistant: 'informational',
     system: 'informational',
     stream_event: 'informational',
@@ -26,22 +23,17 @@ export const CLAUDE_LIFECYCLE = {
   } satisfies Record<SDKMessage['type'], LifecycleRole>,
 
   systemSubtypes: {
-    // Init metadata opens each turn in a long-lived CLI process.
     init: 'turn start',
-    // These report session phase, configuration, compaction, or worker lifecycle.
     session_state_changed: 'session state',
     status: 'session state',
     commands_changed: 'session state',
     compact_boundary: 'session state',
     worker_shutting_down: 'session state',
-    // This is the authoritative change to the set of background tasks.
     background_tasks_changed: 'background set',
-    // Task lifecycle events refer to an independently running child task.
     task_started: 'child',
     task_updated: 'child',
     task_progress: 'child',
     task_notification: 'child',
-    // Other system subtypes report content, progress, diagnostics, or auxiliary events.
     api_retry: 'informational',
     control_request_progress: 'informational',
     model_refusal_fallback: 'informational',
@@ -58,7 +50,6 @@ export const CLAUDE_LIFECYCLE = {
     elicitation_complete: 'informational',
     permission_denied: 'informational',
     mirror_error: 'informational',
-    // Emitted after a disk-full exit; the process is already gone.
     session_writes_lost: 'informational',
     informational: 'informational',
   } satisfies Record<
@@ -67,7 +58,6 @@ export const CLAUDE_LIFECYCLE = {
   >,
 
   resultSubtypes: {
-    // Every result subtype ends this SDK turn, whether successful or early-stopped.
     success: 'turn end',
     error_during_execution: 'turn end',
     error_max_turns: 'turn end',
@@ -76,7 +66,6 @@ export const CLAUDE_LIFECYCLE = {
   } satisfies Record<SDKResultMessage['subtype'], LifecycleRole>,
 
   terminalReasons: {
-    // Each terminal reason describes why the query loop ended.
     blocking_limit: 'turn end',
     conversation_ended: 'turn end',
     five_hour_line_reached: 'turn end',
@@ -101,30 +90,24 @@ export const CLAUDE_LIFECYCLE = {
   } satisfies Record<TerminalReason, LifecycleRole>,
 
   sessionStates: {
-    // These are the SDK's explicit session lifecycle states.
     idle: 'session state',
     running: 'session state',
     requires_action: 'session state',
   } satisfies Record<SDKSessionStateChangedMessage['state'], LifecycleRole>,
 
   originKinds: {
-    // Human, channel, and peer envelopes supply the next turn's input.
     human: 'turn start',
     channel: 'turn start',
     peer: 'turn start',
-    // Task notifications and observer messages carry child-task provenance.
     'task-notification': 'child',
     observer: 'child',
-    // Continuations open another turn; observer activity describes a child observer.
     'auto-continuation': 'turn start',
     'observer-activity': 'child',
-    // Coordinator messages are auxiliary; unknown provenance is deliberately not a lifecycle signal.
     coordinator: 'informational',
     unclassified: 'ignored',
   } satisfies Record<SDKMessageOrigin['kind'], LifecycleRole>,
 
   taskNotificationSubkinds: {
-    // Each subkind refines the source of a task-notification child event.
     'scheduled-trigger': 'child',
     'peer-send-message': 'child',
     'projects-relay': 'child',

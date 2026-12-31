@@ -42,12 +42,6 @@ interface OpenDropdownProps {
   card?: boolean;
   projectId: string;
   worktreeId: string;
-  /**
-   * The container width below which the label folds to the icon. The
-   * default measures a `@container/prbar` ancestor (the Cowork bar); the
-   * worktree top bar's trailing cluster sits outside one, so it measures the
-   * whole bar (`topbar-640`, where Launch folds too).
-   */
   labelBreakpoint?: MorphLabelBreakpoint;
 }
 
@@ -73,7 +67,6 @@ export function OpenDropdown({
   const menuId = useId();
   const openSettings = useNavigationStore((s) => s.openSettings);
 
-  // Load apps and preferences on mount
   useEffect(() => {
     void window.api
       .detectApps()
@@ -92,7 +85,6 @@ export function OpenDropdown({
     });
   }, []);
 
-  // Refresh preferences each time dropdown opens
   const refreshPreferences = useCallback((): void => {
     void window.api.loadPreferences().then((prefs) => {
       setDisabledApps(prefs.disabledOpenApps);
@@ -123,8 +115,6 @@ export function OpenDropdown({
   }, [openSettings]);
 
   const visibleApps = apps.filter((a) => !disabledApps.includes(a.id));
-  // The split button's icon segment: the last-used app, falling back to the
-  // first visible app so the control keeps its shape before any use.
   const splitApp = selectPreferredOpenApp(apps, {
     lastOpenApp: lastAppId,
     disabledOpenApps: disabledApps,
@@ -168,8 +158,6 @@ export function OpenDropdown({
       ) : (
         <div className="electron-no-drag relative flex items-center">
           {splitApp && selectedIcon ? (
-            // Icon-only in a narrow bar, so the app name has to live in a
-            // tooltip.
             <SplitButton
               ref={triggerRef}
               variant="secondary"
@@ -223,8 +211,6 @@ export function OpenDropdown({
         data-canopy-browser-native-overlay="true"
         className="w-34 max-w-[calc(100vw-16px)]"
       >
-        {/* The action-menu rows: small text, tertiary glyphs. App icons are
-            product marks and keep their own colors. */}
         <ActionMenuRowStyle>
           {!loaded ? (
             <MenuLabel>{pt(uiText.applications.detecting)}</MenuLabel>

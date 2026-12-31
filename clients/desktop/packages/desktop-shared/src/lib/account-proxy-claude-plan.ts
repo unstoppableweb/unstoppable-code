@@ -1,8 +1,3 @@
-/**
- * Resolve only plan facts the account's own OAuth profile reports. The usage
- * percentage cannot distinguish subscriptions, and the Max tier is ambiguous
- * without the profile's rate-limit descriptor.
- */
 export function resolveClaudePlanType(
   subscriptionType: string | null,
   rateLimitTier: string | null,
@@ -24,7 +19,6 @@ export function resolveClaudePlanType(
   }
 }
 
-/** Claude Code maps these OAuth organization kinds to subscription types. */
 export function claudePlanTypeFromOAuthProfile(
   organizationType: string | null,
   rateLimitTier: string | null,

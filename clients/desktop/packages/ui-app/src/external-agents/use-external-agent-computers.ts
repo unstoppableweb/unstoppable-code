@@ -7,35 +7,18 @@ import type {
 } from '@canopy/protocol/external-agents';
 import type { ExternalAgentComputersClient } from '@canopy/app-core';
 
-/** How often a list that needs watching refreshes while the page is visible. */
 const POLL_MS = 10_000;
-/**
- * How long polling continues after the last mount, focus, return to visible
- * or explicit load. Each list call that misses the server's presence cache
- * opens a relay connection, so a tab left open must not poll forever.
- */
 const POLL_WINDOW_MS = 300_000;
-/** Focus and `visibilitychange` fire together; one refresh serves both. */
 const MIN_REFRESH_GAP_MS = 2_000;
-/** A background request older than this is treated as abandoned. */
 const IN_FLIGHT_STALE_MS = 30_000;
 
 export interface ExternalAgentComputersState {
-  /** Null until the first successful load. */
   readonly computers: readonly ExternalAgentComputer[] | null;
-  /** The last explicit load failed and nothing has succeeded since. */
   readonly problem: boolean;
-  /** An explicit load: it supersedes any request in flight. */
   readonly load: () => Promise<void>;
-  /** Suspends background refreshes while the person acts on a row. */
   readonly setPaused: (paused: boolean) => void;
 }
 
-/**
- * True when the list could still change in a way the person is waiting for:
- * nothing connected yet, a computer to connect, or one that is offline or
- * pending removal.
- */
 export function computersNeedWatching(
   state: Pick<ExternalAgentComputersState, 'computers'>,
 ): boolean {
@@ -52,10 +35,6 @@ function hasDeviceAccess(connection: ExternalAgentConnectionSummary): boolean {
   return desktops === 'all' || (typeof desktops === 'number' && desktops > 0);
 }
 
-/**
- * The Agents notice: an active Tasks agent with device access, and no computer
- * it can work on yet.
- */
 export function shouldShowConnectComputerNotice(
   connections: readonly ExternalAgentConnectionSummary[],
   state: Pick<ExternalAgentComputersState, 'computers'> | undefined,
@@ -78,11 +57,6 @@ interface ListSnapshot {
 
 const EMPTY: ListSnapshot = { computers: null, problem: false };
 
-/**
- * The External agents Computers list. It loads once, then refreshes itself on
- * focus, on return to visible, and on a bounded poll while the list needs
- * watching. Background refreshes never raise the error notice.
- */
 export function useExternalAgentComputers(
   client: ExternalAgentComputersClient | undefined,
 ): ExternalAgentComputersState {
@@ -94,7 +68,6 @@ export function useExternalAgentComputers(
   const lastAppliedAtRef = useRef(0);
   const pausedRef = useRef(false);
   const pollUntilRef = useRef(0);
-  // The effect's scheduler, so an explicit load can restart the poll.
   const scheduleRef = useRef<() => void>(() => undefined);
 
   const apply = useCallback((next: ListSnapshot): void => {
@@ -132,7 +105,6 @@ export function useExternalAgentComputers(
   }, []);
 
   useEffect(() => {
-    // A new client starts from an empty list.
     snapshotRef.current = EMPTY;
     setSnapshot(EMPTY);
     if (client === undefined) return undefined;
@@ -176,8 +148,6 @@ export function useExternalAgentComputers(
     const background = (): void => {
       if (disposed || inFlight()) return;
       if (pausedRef.current) {
-        // Keep the poll alive, so it resumes once the person stops acting
-        // on a row, even if no explicit load follows.
         schedule();
         return;
       }
@@ -207,7 +177,6 @@ export function useExternalAgentComputers(
       disposed = true;
       mountedRef.current = false;
       scheduleRef.current = (): void => undefined;
-      // Any response still in flight belongs to this run; drop it.
       generationRef.current += 1;
       inFlightSinceRef.current = null;
       clearTimer();

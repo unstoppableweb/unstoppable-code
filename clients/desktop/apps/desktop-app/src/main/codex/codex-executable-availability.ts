@@ -62,14 +62,12 @@ async function probeExecutable(searchPath: string): Promise<Probe> {
     if (platform !== 'win32') await access(command, constants.X_OK);
     return { ...selection, installed: true };
   } catch (error) {
-    if (
-      !(
-        typeof error === 'object' &&
-        error !== null &&
-        'code' in error &&
-        error.code === 'ENOENT'
-      )
-    ) {
+    if (!(
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      error.code === 'ENOENT'
+    )) {
       throw error;
     }
     return { ...selection, installed: false };
@@ -120,7 +118,6 @@ async function requireExecutable(lookup = executableLookup()): Promise<Probe> {
   return result;
 }
 
-/** Bypasses the cached absence and any in-flight probe, never spawns, and leaves the cache as is. */
 export async function probeCodexExecutableInstalled(): Promise<boolean> {
   return (await probeExecutable(executableLookup().searchPath)).installed;
 }

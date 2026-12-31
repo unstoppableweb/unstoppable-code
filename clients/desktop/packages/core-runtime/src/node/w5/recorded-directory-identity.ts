@@ -3,14 +3,6 @@ import type { PlatformOperatingSystem } from '../../platform/platform-services';
 const directoryIdentity =
   /^(\d+):(\d+):(-?\d+(?:\.\d+)?)(?::([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}))?$/i;
 
-/**
- * A volume's device number can change across reboots and remounts on macOS
- * (APFS renumbering) and Linux (btrfs gives each subvolume an anonymous
- * device at mount). There a device-only difference matches when the inode,
- * birth time and any incarnation marker match. Linux also needs a real birth
- * time: without one the inode alone would vouch for the directory. Windows
- * volume serial numbers stay exact.
- */
 function toleratesDeviceDrift(
   operatingSystem: PlatformOperatingSystem | null,
   birthtimeMs: string,
@@ -21,7 +13,6 @@ function toleratesDeviceDrift(
   );
 }
 
-/** Persisted evidence only. Current-attempt observations and worker bindings stay exact. */
 export function matchesRecordedDirectoryIdentity(
   recorded: string | null | undefined,
   live: string | null | undefined,
@@ -51,7 +42,6 @@ export function directoryStatIdentity(identity: {
   return `${identity.dev}:${identity.ino}:${identity.birthtimeMs}`;
 }
 
-/** Repository paths can contain colons; only the last three fields are stat evidence. */
 export function matchesRecordedRepositoryIdentity(
   recorded: string,
   live: string,

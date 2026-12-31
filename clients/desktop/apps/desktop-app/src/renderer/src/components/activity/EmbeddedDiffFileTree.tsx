@@ -81,19 +81,20 @@ export function EmbeddedDiffFileTree({
     turnDiff,
   });
   const filtered = useMemo(() => {
-    const filter = (source: 'uncommitted' | 'committed'): ChangedFileInfo[] =>
-      (files?.[source] ?? EMPTY).filter(
+    const rowKey = (row: Pick<ChangedFileRow, 'repoId' | 'filePath'>): string =>
+      JSON.stringify({ repoId: row.repoId, filePath: row.filePath });
+    const filter = (source: 'uncommitted' | 'committed'): ChangedFileInfo[] => {
+      const keys = new Set(model.changedFiles?.[source].map(rowKey));
+      return (files?.[source] ?? EMPTY).filter(
         (file) =>
           (revealFilteredFile &&
             selected?.path === file.path &&
             selected.repoId === file.repoId) ||
           (file.path.toLowerCase().includes(query.toLowerCase()) &&
-            model.changedFiles?.[source].some(
-              (row) =>
-                row.filePath === toRemoteControlFile(file).filePath &&
-                row.repoId === file.repoId,
-            )),
+            keys.size > 0 &&
+            keys.has(rowKey(toRemoteControlFile(file)))),
       );
+    };
     return {
       uncommitted: filter('uncommitted'),
       committed: filter('committed'),

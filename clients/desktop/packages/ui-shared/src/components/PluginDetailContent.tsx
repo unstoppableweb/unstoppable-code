@@ -76,31 +76,12 @@ import type {
 } from '@canopy/protocol/plugins';
 import { TextLink } from '../primitives/TextLink';
 
-// ---------------------------------------------------------------------------
-// Shared presentational core of the plugin detail surface (PR 5 of
-// docs/planning/2026-08-27-portal-plugins-section/design.md).
-//
-// Extracted from the desktop `PluginDetailView`: header metadata, provider
-// facet tabs, README section, and the component tables. Class names, testids,
-// and copy match the previous desktop inline implementation exactly so
-// desktop tests/selectors and visual diffs are unchanged.
-//
-// Everything environment-specific is injected:
-// - `onReadComponent` performs the actual content read (desktop: IPC against
-//   the active facet's install root; web: `portal.plugins.read_component_content`).
-// - `metadataFooter` / `installActions` are render slots for host-owned
-//   mutation UI (desktop install panels + codex-compat switch); the web
-//   detail page leaves them empty in the read-only phase A.
-// ---------------------------------------------------------------------------
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Provider facet kind vocabulary shared with the desktop cache shapes. */
 export type PluginDetailFacetKind = 'claude' | 'codex' | 'codexCompatibility';
 
-/** One renderable facet slot: its kind plus the facet payload. */
 export interface PluginMcpNavigationTarget {
   readonly serverName: string;
   readonly provider?: 'claude' | 'codex';
@@ -112,7 +93,6 @@ export interface PluginDetailFacetSlot {
   facet: PluginProviderFacet;
 }
 
-/** Which kind of component content a read request targets. */
 export type PluginDetailComponentType =
   | 'readme'
   | 'skill'
@@ -120,39 +100,20 @@ export type PluginDetailComponentType =
   | 'command'
   | 'app';
 
-/**
- * Content returned by `onReadComponent`. `truncated` is set by transports
- * that cap payload sizes (the portal commands); the desktop IPC never sets it.
- */
 export interface PluginDetailComponentContent {
   frontmatter: Record<string, unknown>;
   body: string;
   truncated?: boolean;
 }
 
-/**
- * Injected content reader. `activeFacet` is the facet the user is currently
- * viewing (undefined when the plugin has none), so hosts that resolve reads
- * against per-facet roots (desktop) can derive the exact paths per call.
- *
- * Contract: resolve with the content, resolve `null` for a generic failure
- * (the section shows its stock error copy), or throw an `Error` whose message
- * is shown verbatim.
- */
 export type PluginDetailReadComponent = (
   componentType: PluginDetailComponentType,
   componentFile: string,
   activeFacet: PluginDetailFacetSlot | undefined,
 ) => Promise<PluginDetailComponentContent | null>;
 
-/**
- * Structural plugin shape the detail content renders. `PluginInfo` (desktop
- * cache row) is assignable as-is; the web detail page assembles one from the
- * portal `get_plugin_detail` result (no facets, merged top-level fields).
- */
 export interface PluginDetailContentPlugin {
   name: string;
-  /** Human-readable label; `name` remains the stable provider/install key. */
   displayName?: string;
   description?: string;
   version?: string;
@@ -168,101 +129,41 @@ export interface PluginDetailContentPlugin {
     codexCompatibility?: PluginProviderFacet;
   };
   codexCompatDisabled?: boolean;
-  /** Local cache directory, when installed (desktop rows only). */
   cachePath?: string;
-  /** Marketplace-relative source path (desktop rows only). */
   sourcePath?: string;
 }
 
 export interface PluginDetailContentProps {
   plugin: PluginDetailContentPlugin;
-  /**
-   * Back to where the host opened the detail. Omit where that would only
-   * repeat the breadcrumb's parent; Back then shows only to close an open
-   * component view.
-   */
   onBack?: () => void;
   onReadComponent: PluginDetailReadComponent;
-  /**
-   * Preloaded README body (web: `get_plugin_detail` ships it). When absent
-   * the README section lazy-loads on expand via `onReadComponent`.
-   */
   readme?: { body: string; truncated?: boolean };
   markdownOptions?: MarkdownProps['options'];
-  /**
-   * Host-owned block rendered inside the metadata section, after the
-   * homepage link (desktop: compat error + codex-compat mode switch).
-   */
   metadataFooter?: ReactNode;
-  /** Host `DetailFact` rows, listed after Website. */
   metadataFacts?: ReactNode;
-  /** Host-owned notice right under the metadata, such as an available update. */
   updateNotice?: ReactNode;
-  /** Host-owned Status row, under the metadata and any update notice. */
   statusContent?: ReactNode;
-  /** Where the plugin runs, one row per harness, after the Status row. */
   harnessRows?: readonly PluginWorksWithRow[];
-  /**
-   * Harnesses whose MCP server comes from another copy of this plugin (New
-   * Customize), one line each in the MCP servers table.
-   */
   mcpServerVia?: readonly PluginMcpServerVia[];
-  /**
-   * Host-owned block rendered between the metadata section and the README
-   * (desktop: built-in install panel, external source box, install prompt,
-   * installing spinner). Empty on the read-only web page.
-   */
   installActions?: ReactNode;
-  /** Host-owned "Shared by you" section, after the install area. */
   sharedContent?: ReactNode;
-  /** Host-owned control rendered before the Mods table, when supported. */
   modsControl?: ReactNode;
-  /** Hide the component tables (desktop: while uninstalled/installing). */
   hideComponents?: boolean;
-  /** Optional related-item sections appended after the components tables. */
   relatedContent?: ReactNode;
-  /** Optional host-owned actions placed in the detail header. */
   headerActions?: ReactNode;
-  /** Host-resolved marketplace identity mark; falls back to the shared avatar. */
   headerIcon?: ReactNode;
   titleAs?: 'h1' | 'h2';
-  /** Authoritative listing author; null explicitly omits unavailable metadata. */
   authorDisplay?: string | null;
-  /**
-   * New Customize: the tile's line 2 under the title, so the page and the
-   * tile it opened from name the same publisher.
-   */
   publisher?: ReactNode;
-  /**
-   * New Customize: host fact rows in the shared order. Website comes from
-   * the plugin; `metadataFacts` and `updateNotice` are not shown.
-   */
   facts?: Omit<CapabilityDetailFacts, 'status' | 'website'>;
-  /**
-   * New Customize: an Add or harness install failure, said under Works with
-   * (the harnesses it is about) instead of in a page banner.
-   */
   worksWithNotice?: ReactNode;
-  /**
-   * Installed MCP rows hidden behind this plugin (CAN-3653). Customize lists
-   * them only here, so each bundled server with a row opens that row's own
-   * settings through `onOpenEntryId`.
-   */
   bundledServerRows?: readonly UnifiedEntryBundledServerRow[];
   onOpenEntryId?: (entryId: string) => void;
   mcpTarget?: PluginMcpNavigationTarget;
-  /**
-   * A bundled MCP server's Status cell (health and Test connection). Absent,
-   * or `undefined` for a server, reads "Not configured yet".
-   */
   renderMcpServerStatus?: (
     server: PluginMcpServerInfo,
   ) => ReactNode | undefined;
 }
-
-// ---------------------------------------------------------------------------
-// Component content view (lazy per-component read)
-// ---------------------------------------------------------------------------
 
 function TruncatedNotice(): JSX.Element {
   return (
@@ -290,19 +191,12 @@ export function ComponentContentView({
 }: {
   markdownOptions?: MarkdownProps['options'];
   catalogPreview?: boolean;
-  /** The name is the publisher's: private in session replay. */
   privateTitle?: boolean;
   titleAs?: 'h1' | 'h2';
   name: string;
   componentType: PluginDetailComponentType;
   componentFile: string;
   activeFacet: PluginDetailFacetSlot | undefined;
-  /**
-   * Stable token for the resolved content roots (facet kind + paths). The
-   * fetch keys on this VALUE rather than on `activeFacet`'s object identity
-   * so a parent re-render with an equivalent facet does not refetch —
-   * matching the previous desktop path-based effect dependencies.
-   */
   readKey: string;
   onReadComponent: PluginDetailReadComponent;
 }): JSX.Element {
@@ -316,7 +210,6 @@ export function ComponentContentView({
   const [retryKey, setRetryKey] = useState(0);
   const titleRef = useRef<HTMLHeadingElement>(null);
 
-  // The opener unmounts, so focus moves to what it opened.
   useEffect(() => {
     titleRef.current?.focus();
   }, []);
@@ -343,7 +236,6 @@ export function ComponentContentView({
         }
       } catch (err) {
         if (cancelled) return;
-        // Fixed copy on screen; the raw message is only in Copy details.
         setError('Failed to load component content.');
         setErrorDetails(errorMessage(err));
       } finally {
@@ -354,14 +246,8 @@ export function ComponentContentView({
     return (): void => {
       cancelled = true;
     };
-    // `activeFacet` is deliberately keyed by value via `readKey` (see prop
-    // doc); the latest facet object is still read at call time.
   }, [componentType, componentFile, readKey, onReadComponent, retryKey]);
 
-  // The component file is file content, so session replay keeps a
-  // placeholder for it. MarkdownFrontmatterContent renders a fragment, so an
-  // unstyled block-level wrapper carries the block; the name heading and the
-  // Back chrome stay recorded.
   return (
     <Stack gap="group" className="min-w-0">
       <Title
@@ -384,7 +270,6 @@ export function ComponentContentView({
           content={content}
           emptyText="This component has no content."
           onRetry={() => {
-            // The banner and its button unmount while the content reloads.
             titleRef.current?.focus();
             setRetryKey((key) => key + 1);
           }}
@@ -394,10 +279,6 @@ export function ComponentContentView({
     </Stack>
   );
 }
-
-// ---------------------------------------------------------------------------
-// README section
-// ---------------------------------------------------------------------------
 
 function ReadmeSection({
   markdownOptions,
@@ -410,10 +291,8 @@ function ReadmeSection({
   markdownOptions?: MarkdownProps['options'];
   activeFacet: PluginDetailFacetSlot | undefined;
   onReadComponent: PluginDetailReadComponent;
-  /** Already-fetched README body; skips the lazy read entirely. */
   preloaded?: { body: string; truncated?: boolean };
   defaultExpanded?: boolean;
-  /** The body alone, for a tab panel that already names it. */
   bare?: boolean;
 }): JSX.Element {
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -450,8 +329,6 @@ function ReadmeSection({
     if (defaultExpanded && !preloaded) {
       void loadContent();
     }
-    // The section is remounted (keyed) when the facet or plugin roots change,
-    // so this runs once per content identity.
   }, []);
 
   const handleToggle = async (): Promise<void> => {
@@ -465,10 +342,8 @@ function ReadmeSection({
   };
 
   const body = (
-    // Takes focus when a retry unmounts the error banner.
     <div ref={bodyRef} tabIndex={-1} role="group" aria-label="README">
       {loading && (
-        // A spinner, not a measured skeleton: the README's shape is unknown until it loads.
         <DelayedLoadingPlaceholder slowNote="Still loading README…">
           <CenteredLoadingSpinner spacing="section" />
         </DelayedLoadingPlaceholder>
@@ -479,7 +354,6 @@ function ReadmeSection({
         error={error}
         {...(errorDetails ? { details: errorDetails } : {})}
         onRetry={() => {
-          // The banner and its button unmount while the README reloads.
           bodyRef.current?.focus();
           void loadContent();
         }}
@@ -518,11 +392,6 @@ function ReadmeSection({
   );
 }
 
-/**
- * A README image as its alt text, never its source. A not-added plugin's
- * README comes from its publisher, so opening the preview must not request
- * images from hosts the publisher controls (a tracking pixel).
- */
 function ReadmeImageAltText({
   alt,
 }: ComponentPropsWithoutRef<'img'>): JSX.Element | null {
@@ -535,10 +404,6 @@ const PREVIEW_ONLY_MARKDOWN_OPTIONS: MarkdownProps['options'] = {
   overrides: { img: ReadmeImageAltText },
 };
 
-/**
- * A README already read (a not-added plugin's preview). Its images show as
- * their alt text and are never loaded.
- */
 export function PluginPreloadedReadme({
   body,
   truncated,
@@ -562,11 +427,6 @@ export function PluginPreloadedReadme({
 
 type PluginDetailTab = 'contents' | 'readme';
 
-/**
- * New Customize: Contents and README as two tabs, for a plugin that has both.
- * The README mounts the first time its tab opens (a lazy read starts there)
- * and stays mounted, so switching back and forth doesn't read it again.
- */
 export function PluginDetailTabs({
   contents,
   renderReadme,
@@ -629,13 +489,8 @@ export function PluginDetailTabs({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Facet toggle helpers
-// ---------------------------------------------------------------------------
-
 type FacetTab = 'claude' | 'codex';
 
-/** Finds a server's row within one version: names can differ per version. */
 function mcpRowKey(
   kind: PluginDetailFacetSlot['kind'],
   serverName: string,
@@ -676,26 +531,16 @@ function slotForTab(
   );
 }
 
-/** One row of a component table: the item and every harness that gets it. */
 interface ListedComponent<T> {
-  /** Unique among one kind's rows; stable while the member stays. */
   readonly key: string;
   readonly item: T;
   readonly harnesses: string[];
-  /** The version a row opens: Claude's when both have it. */
   readonly slot?: PluginDetailFacetSlot;
-  /** Every version that lists it, so navigation can name one. */
   readonly slotKinds: readonly PluginDetailFacetSlot['kind'][];
 }
 
-/** The kinds a Cursor or OpenCode session loads; the rest never load there. */
 type CursorLoadedKind = 'skills' | 'commands' | 'mcpServers';
 
-/**
- * Cursor and OpenCode read the first version, Claude's, else native Codex's,
- * and load only some kinds from it: commands from a Claude version alone, as
- * `cursorLoadsPluginMemberKind` says for the sessions themselves.
- */
 function slotHarnesses(
   slot: PluginDetailFacetSlot,
   index: number,
@@ -711,10 +556,6 @@ function slotHarnesses(
   return [own, ...(loaded ? ['cursor', 'opencode'] : [])].filter(isSupported);
 }
 
-/**
- * What an MCP server runs, so versions that define it differently stay apart.
- * `mcpEndpointKey` is coarser on purpose: every command server shares one key.
- */
 function mcpDefinitionKey(server: PluginMcpServerInfo): string {
   return JSON.stringify(
     server.type === 'http'
@@ -727,7 +568,6 @@ function lspDefinitionKey(server: PluginLspServerInfo): string {
   return JSON.stringify([server.name, server.command, server.args ?? []]);
 }
 
-/** One list across the plugin's versions, so no switch is needed to compare. */
 function mergeFacetComponents<T>(
   slots: readonly PluginDetailFacetSlot[],
   fallback: PluginDetails | undefined,
@@ -735,10 +575,6 @@ function mergeFacetComponents<T>(
   keyOf: (item: T) => string,
   isSupported: (harness: string) => boolean,
   cursorKind: CursorLoadedKind | undefined,
-  /**
-   * New Customize: each member's file, so members are told apart by file
-   * rather than by name (`byFileMergeKeys`).
-   */
   fileOf?: (item: T) => string,
 ): ListedComponent<T>[] {
   if (!slots.some((slot) => slot.facet.details)) {
@@ -792,14 +628,6 @@ function mergeFacetComponents<T>(
   return [...merged.values()];
 }
 
-/**
- * New Customize: each version's members keyed so that a key is one row.
- * A file listed twice in one version (a manifest naming `commands/` and
- * `commands/build.md`) is one member. Versions share a row by name only when
- * no version lists that name twice; otherwise only the same file under the
- * same name is shared, and each other file is its own row. Each key is a
- * tagged tuple, so no name can spell another member's key.
- */
 function byFileMergeKeys<T>(
   versions: readonly (readonly T[])[],
   nameOf: (item: T) => string,
@@ -838,7 +666,6 @@ function byFileMergeKeys<T>(
   );
 }
 
-/** Keep publisher instructions available without letting them overwhelm the list. */
 function ComponentDescription({
   name,
   description,
@@ -865,10 +692,6 @@ function ComponentDescription({
     </Disclosure>
   );
 }
-
-// ---------------------------------------------------------------------------
-// Main export
-// ---------------------------------------------------------------------------
 
 interface ComponentRef {
   name: string;
@@ -910,13 +733,9 @@ export function PluginDetailContent({
   const [viewingComponent, setViewingComponent] = useState<ComponentRef | null>(
     null,
   );
-  // The row that opened the component view, so Back can focus it again: a
-  // table's opener value, or New Customize's Contents row key, kept here
-  // because the list's opener ids are places that can move meanwhile.
   const openerKey = useRef<{
     readonly kind: 'opener' | 'row';
     readonly key: string;
-    /** The plugin a Contents row belongs to; another's same key is not it. */
     readonly owner?: string;
   } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -944,21 +763,14 @@ export function PluginDetailContent({
   const [readmeTabOwner, setReadmeTabOwner] = useState<string | null>(null);
   const detailTab = readmeTabOwner === tabOwner ? 'readme' : 'contents';
 
-  // Close an open component when the plugin identity changes (e.g. the user
-  // re-opens a different plugin).
   useEffect(() => {
     setViewingComponent(null);
     setReadmeTabOwner(null);
   }, [plugin.marketplaceId, plugin.name]);
 
-  // The header and README read the facet matching the plugin's top-level merged
-  // view (Claude when both are available). The tables list every version.
   const activeSlot = slots[0];
   const isCompat = activeSlot?.kind === 'codexCompatibility';
 
-  // The compat-disable control applies only to plugins that would otherwise
-  // run under Codex via compatibility mode (Claude facet, no native Codex
-  // facet).
   const compatCapable = plugin.providerSupport.codex === 'compat';
   const codexCompatDisabled = plugin.codexCompatDisabled === true;
   const commandHint = commandColumnHint(plugin.name, {
@@ -966,24 +778,13 @@ export function PluginDetailContent({
     codex: plugin.providerSupport.codex !== 'none' && !codexCompatDisabled,
   });
 
-  // ---------------------------------------------------------------------
-  // Pick fields from the active facet, falling back to the top-level plugin
-  // ---------------------------------------------------------------------
   const facetForDisplay = activeSlot?.facet;
-  // Prefer the first non-empty display name: top-level, then active facet.
-  // The top-level label stays constant across providers. Only when both labels
-  // are blank or absent do we humanize the facet name, then the plugin name.
-  // Other metadata below remains facet-first.
   const displayName = pluginDisplayName({
     name: facetForDisplay?.name ?? plugin.name,
     displayName: plugin.displayName?.trim() || facetForDisplay?.displayName,
   });
   const displayVersion = facetForDisplay?.version ?? plugin.version;
   const displayCategory = facetForDisplay?.category ?? plugin.category;
-  // Product over publisher: an official listing OpenAI maintains for another
-  // vendor is credited to that vendor, matching the mark beside it. Normalize
-  // whichever author is shown, not just the top-level fallback: the feed puts
-  // `author: 'OpenAI'` on the Codex facet too, and the facet is read first.
   const displayAuthor =
     authorDisplay !== undefined
       ? authorDisplay
@@ -999,10 +800,7 @@ export function PluginDetailContent({
   const mcpRows = useRef(new Map<string, HTMLElement>());
   const consumedMcpTarget = useRef<string | null>(null);
   const [mcpTargetError, setMcpTargetError] = useState(false);
-  // New Customize: status text stays plain; only its icon is colored.
   const neutralStatusText = useItemStateMarks();
-  // New Customize draws the header and facts through the shared layout, and
-  // orders the sections Works with, Contents, Settings, Docs, Related.
   const layout = neutralStatusText;
   useEffect(() => {
     if (!mcpTarget) {
@@ -1011,7 +809,6 @@ export function PluginDetailContent({
     }
     const request = `${plugin.marketplaceId}/${plugin.name}/${mcpTarget.requestId}`;
     if (consumedMcpTarget.current === request) return;
-    // Reveal the row before focusing it; hidden tab panels cannot take focus.
     if (layout && detailTab !== 'contents') {
       setReadmeTabOwner(null);
       return;
@@ -1066,7 +863,6 @@ export function PluginDetailContent({
     read: (details: PluginDetails) => readonly T[] | undefined,
     keyOf: (item: T) => string,
     cursorKind?: CursorLoadedKind,
-    /** New Customize's Contents tells files that share a name apart. */
     fileOf?: (item: T) => string,
   ): ListedComponent<T>[] =>
     mergeFacetComponents(
@@ -1104,8 +900,6 @@ export function PluginDetailContent({
     undefined,
     fileOfMember,
   );
-  // A root app config is found, not read, so its apps get one generic row.
-  // Only Codex runs them.
   const listedRootApp = listComponents(
     (d) => (d.rootApp ? [ROOT_APP_CONTENTS_ROW] : []),
     (row) => row.description,
@@ -1115,7 +909,6 @@ export function PluginDetailContent({
   }));
   const listedHooks = listComponents(
     (d) => d.hooks,
-    // New Customize's Contents lists hooks that differ only in `async` apart.
     (h) =>
       JSON.stringify([
         h.event,
@@ -1153,8 +946,6 @@ export function PluginDetailContent({
     !hideComponents &&
     !!displayDetails &&
     (hasNonMcpComponents || (!hasComponents && !displayDetails.hasReadme));
-  // New Customize: a harness whose MCP server another copy brings, unless
-  // this copy lists a server for that harness itself.
   const companionMcpVia = mcpServerVia?.filter(
     (entry) =>
       !listedMcpServers.some((server) =>
@@ -1165,9 +956,6 @@ export function PluginDetailContent({
     !hideComponents &&
     (listedMcpServers.length > 0 || (companionMcpVia?.length ?? 0) > 0);
 
-  // Stable token for the roots content reads resolve against (facet kind +
-  // facet/plugin paths). Keys the README section remount and the component
-  // view's refetch, mirroring the previous desktop path-based dependencies.
   const contentRootsKey = [
     activeSlot?.kind ?? 'top',
     facetForDisplay?.cachePath ?? '',
@@ -1177,8 +965,6 @@ export function PluginDetailContent({
     plugin.sourcePath ?? '',
   ].join('|');
 
-  // New Customize's Contents rows. Names, endpoints and command lines come
-  // from the plugin's files, so each name is private in session replay.
   const contentsRows: PluginContentsRow[] = [
     ...listedSkills.map(({ key: member, item: s, harnesses, slot }) => {
       const key = `skill:${member}`;
@@ -1247,7 +1033,6 @@ export function PluginDetailContent({
       description: [
         h.matcher,
         h.hookType,
-        // Only New Customize lists the async twin as its own row.
         layout && h.async === true ? 'async' : '',
       ]
         .filter(Boolean)
@@ -1284,9 +1069,6 @@ export function PluginDetailContent({
   useEffect(() => {
     currentContentsRows.current = { owner: tabOwner, rows: contentsRows };
   });
-  // Back from a component: focus the row that opened it, if it is still
-  // there. New Customize finds the row by its key among the current rows of
-  // the same plugin; another plugin's page focuses its Contents tab or list.
   useEffect(() => {
     const opened = openerKey.current;
     if (viewingComponent !== null || opened === null) return;
@@ -1353,7 +1135,6 @@ export function PluginDetailContent({
         {chrome}
         <ComponentContentView
           markdownOptions={markdownOptions}
-          // New Customize: a member's name is private in session replay.
           privateTitle={layout}
           titleAs={titleAs}
           name={viewingComponent.name}
@@ -1404,7 +1185,6 @@ export function PluginDetailContent({
   const tabbed = contentsVisible && !!displayDetails?.hasReadme;
   const contentsInner = (
     <>
-      {/* A target that is gone is said above the table. */}
       {mcpTargetNotice}
       {listedMods.length > 0 && (
         <>
@@ -1441,7 +1221,6 @@ export function PluginDetailContent({
     <div ref={rootRef} className="flex min-w-0 flex-col gap-6">
       {(!layout || showBack) && chrome}
 
-      {/* Plugin metadata */}
       {layout ? (
         <CapabilityDetailLayout
           dataTestId="plugin-detail"
@@ -1543,9 +1322,6 @@ export function PluginDetailContent({
                 </p>
               )}
             </Stack>
-            {/* Links sit apart from the metadata line, where "Website" read as
-            part of the author ("by Microsoft Website"). Status and links
-            share one group 4px apart; either alone sits 16px below. */}
             {(statusContent || displayHomepage || metadataFacts) && (
               <Stack gap="tight">
                 {statusContent && <div>{statusContent}</div>}
@@ -1594,11 +1370,8 @@ export function PluginDetailContent({
         </section>
       )}
 
-      {/* Host slots render bare, so an empty slot leaves no wrapper. */}
       {!layout && updateNotice}
       {!layout && harnessRows && <PluginWorksWith rows={harnessRows} />}
-      {/* New Customize: an Add failure sits in the Works with section, with
-          or without the table. */}
       {layout &&
         ((harnessRows?.length ?? 0) > 0 || worksWithNotice ? (
           <ComponentSection title="Works with">
@@ -1609,7 +1382,6 @@ export function PluginDetailContent({
           </ComponentSection>
         ) : null)}
 
-      {/* Host-owned install/action area (desktop install panels; empty on web) */}
       {installActions && (
         <div className="flex flex-col gap-6 empty:hidden">{installActions}</div>
       )}
@@ -1618,7 +1390,6 @@ export function PluginDetailContent({
       {!layout && sharedContent}
       {!layout && readmeBlock}
 
-      {/* Components */}
       {!layout && showComponentsSection && displayDetails && (
         <div className="flex flex-col gap-6">
           {hasNonMcpComponents ? (
@@ -1887,18 +1658,14 @@ export function PluginDetailContent({
 interface NameDescriptionItem {
   readonly key: string;
   readonly name: string;
-  /** Its name when people can run it by typing; absent when they can't. */
   readonly command?: string;
   readonly description?: string;
-  /** Harnesses that get this item; empty when the host has no version data. */
   readonly harnesses?: readonly string[];
-  /** Opens the component's file; without it the name is plain text. */
   readonly onOpen?: () => void;
 }
 
 const HARNESS_COLUMN_WIDTH = '7rem';
 
-/** A Harness column, left out when the rows have no version data to show. */
 function harnessColumn<Row extends { harnesses?: readonly string[] }>(
   rows: readonly Row[],
 ): DataTableColumn<Row>[] {
@@ -1916,11 +1683,6 @@ function harnessColumn<Row extends { harnesses?: readonly string[] }>(
     : [];
 }
 
-/**
- * Every row shares the plugin's prefix, so the hint carries it once. Only
- * Claude and Codex have a typed prefix, `/` and `$`, and only a harness that
- * can run this plugin is named (`pluginMemberInvocation`).
- */
 function commandColumnHint(
   prefix: string | undefined,
   harnesses: { claude: boolean; codex: boolean },
@@ -1932,7 +1694,6 @@ function commandColumnHint(
   return `Run it in chat as ${[claude, codex].filter(Boolean).join(' or ')}`;
 }
 
-/** A plugin's skills, agents, commands or apps: name and description, A to Z. */
 function NameDescriptionTable({
   caption,
   commandHint,
@@ -1993,29 +1754,18 @@ function NameDescriptionTable({
   );
 }
 
-/** One row of New Customize's grouped Contents list. */
 export interface PluginContentsRow extends NameDescriptionItem {
-  /** The kind it is, which groups the rows: Skill, Agent, Command… */
   readonly type: string;
-  /** A command line: session replay keeps a placeholder for it. */
   readonly replayBlock?: boolean;
-  /** Names copied from installed files are private in session replay. */
   readonly replayBlockName?: boolean;
-  /** An MCP server's URL or command line, shown as installed rows show it. */
   readonly endpoint?: PluginContentsEndpoint;
-  /**
-   * The file a host can open for this row, before the plugin is added; the
-   * host that reads it makes the row's `onOpen`.
-   */
   readonly component?: {
     readonly componentType: PluginDetailComponentType;
     readonly file: string;
-    /** The version whose files list it, which the host reads it from. */
     readonly facet?: PluginDetailFacetSlot;
   };
 }
 
-/** An MCP server's endpoint: its URL, or its command and args. */
 export interface PluginContentsEndpoint {
   readonly type: 'http' | 'command';
   readonly url?: string;
@@ -2023,11 +1773,6 @@ export interface PluginContentsEndpoint {
   readonly args?: readonly string[];
 }
 
-/**
- * An MCP server's URL or command line, in mono, wrapping anywhere. Both are
- * private in session replay: a hosted server's URL path can carry a per-user
- * credential, and replay redacts only query values.
- */
 function McpEndpointText({
   server,
 }: {
@@ -2038,7 +1783,6 @@ function McpEndpointText({
     <span
       className={`${REPLAY_BLOCK_CLASS} block min-w-0 break-all font-mono text-xs`}
     >
-      {/* The Portal drops a URL it can't parse. */}
       {(server.type === 'http'
         ? server.url
         : `${server.command ?? ''}${args ? ` ${args}` : ''}`) || '—'}
@@ -2060,7 +1804,6 @@ const CONTENTS_TYPE_ORDER = [
 const contentsOrder = (type: string): number =>
   CONTENTS_TYPE_ORDER.indexOf(type);
 
-/** The Contents list's rows in display order: by kind, then by name. */
 function sortContentsRows(
   rows: readonly PluginContentsRow[],
 ): PluginContentsRow[] {
@@ -2073,12 +1816,6 @@ function sortContentsRows(
     );
 }
 
-/**
- * Each row's `data-component-opener` value, by row key: its place in the
- * list. A key carries publisher names and paths, which must not reach the
- * DOM. A place moves when the rows change, so a host remembers the key it
- * opened and finds its opener again with `focusPluginContentsOpener`.
- */
 function pluginContentsOpenerIds(
   rows: readonly PluginContentsRow[],
 ): ReadonlyMap<string, string> {
@@ -2087,11 +1824,6 @@ function pluginContentsOpenerIds(
   );
 }
 
-/**
- * Back from a Contents row's file: focus that row's opener, found by its key
- * among the rows as they are now (a refresh may have moved it). When the row
- * or its opener is gone, focus goes to the Contents tab, else the list.
- */
 export function focusPluginContentsOpener(
   root: HTMLElement | null,
   rows: readonly PluginContentsRow[],
@@ -2116,7 +1848,6 @@ export function focusPluginContentsOpener(
   )?.focus();
 }
 
-/** The plugin's MCP servers, as rows of the Contents list. */
 interface PluginContentsMcp {
   readonly servers: readonly ListedComponent<PluginMcpServerInfo>[];
   readonly via: readonly PluginMcpServerVia[];
@@ -2128,10 +1859,6 @@ interface PluginContentsMcp {
   readonly rowRefs: RefObject<Map<string, HTMLElement>>;
 }
 
-/**
- * New Customize's Contents list groups each kind in a fixed order, then by
- * name. MCP server rows keep their endpoint, health and connection action.
- */
 export function PluginContentsTable({
   rows,
   mcp,
@@ -2189,7 +1916,6 @@ export function PluginContentsTable({
           <>
             {row.endpoint && <McpEndpointText server={row.endpoint} />}
             {row.description && (
-              /* Read from the plugin's own files: replay keeps a placeholder. */
               <div className={REPLAY_BLOCK_CLASS}>
                 <ComponentDescription
                   name={row.name}
@@ -2216,7 +1942,6 @@ export function PluginContentsTable({
         data-testid="plugin-detail-contents"
         className="min-w-0 overflow-hidden rounded-xl border border-line-base bg-base bg-clip-padding"
       >
-        {/* Focusable for Back when the row that opened a file is gone. */}
         <ul
           aria-label="Contents"
           tabIndex={-1}
@@ -2239,9 +1964,6 @@ export function PluginContentsTable({
                   key={`mcp:${mcpDefinitionKey(s)}`}
                   type="MCP server"
                   focusable
-                  // Navigation finds the row through `rowRefs`, never by
-                  // name: a server's name is the plugin config's, and no
-                  // attribute here is private in session replay.
                   rowRef={(node): void => {
                     for (const key of [
                       s.name,
@@ -2252,7 +1974,6 @@ export function PluginContentsTable({
                     }
                   }}
                   name={
-                    // The server's name comes from the plugin's config.
                     <span className="font-medium">
                       {settings && open ? (
                         <span data-testid="plugin-detail-mcp-server-settings">
@@ -2287,7 +2008,6 @@ export function PluginContentsTable({
                 />
               );
             })}
-          {/* A harness served by another copy's server: one line naming it. */}
           {via.map((entry) => (
             <ContentsListRow
               key={`mcp-via-${entry.harness}`}
@@ -2321,7 +2041,6 @@ export function PluginContentsTable({
   );
 }
 
-/** The kind of a Contents item, marked as the Customize tiles mark it. */
 function ContentsTypeLabel({ type }: { type: string }): JSX.Element {
   switch (type) {
     case 'Skill':
@@ -2349,13 +2068,6 @@ function ContentsTypeLabel({ type }: { type: string }): JSX.Element {
   }
 }
 
-/**
- * One item of New Customize's Contents list. The name, kind and harnesses lead
- * the first line; what it is (a description, a URL or a command) takes the
- * full width of the second; its status and action sit at the row's end.
- * Every part wraps rather than clips, so a long command or a long error stays
- * readable.
- */
 function ContentsListRow({
   type,
   name,
@@ -2401,10 +2113,6 @@ function ContentsListRow({
   );
 }
 
-/**
- * The plugin's MCP servers, always visible: name and endpoint, and the host's
- * health and Test connection per row (CAN-4842).
- */
 function McpServersSection({
   servers,
   bundledServerRows,
@@ -2414,7 +2122,6 @@ function McpServersSection({
   via = [],
   notice,
 }: {
-  /** Section feedback under the heading, such as a target that is gone. */
   notice?: ReactNode;
   servers: readonly ListedComponent<PluginMcpServerInfo>[];
   via?: readonly PluginMcpServerVia[];
@@ -2440,8 +2147,6 @@ function McpServersSection({
           <DataTableHeaderCell width="22%" align="right">
             Status
           </DataTableHeaderCell>
-          {/* The status cell spans this column: its controls (Test
-              connection) sit at the row's end under an Actions header. */}
           <DataTableHeaderCell width="0" labelHidden>
             Actions
           </DataTableHeaderCell>
@@ -2501,7 +2206,6 @@ function McpServersSection({
                     <span
                       className={`${s.type === 'http' ? '' : REPLAY_BLOCK_CLASS} min-w-0 break-all font-mono text-xs`}
                     >
-                      {/* The Portal drops a URL it can't parse. */}
                       {(s.type === 'http'
                         ? s.url
                         : `${s.command ?? ''}${s.args?.length ? ` ${s.args.join(' ')}` : ''}`) ||
@@ -2523,7 +2227,6 @@ function McpServersSection({
                 </DataTableRow>
               );
             })}
-          {/* A harness served by another copy's server: one line naming it. */}
           {via.map((entry) => (
             <DataTableRow
               key={`via-${entry.harness}`}

@@ -16,8 +16,5 @@ export function configureLinuxDesktopIdentity(
 ): void {
   if (hostOperatingSystem() !== 'linux') return;
   app.setName(getRuntimeAppName(brand.displayName));
-  // Electron 42's desktopName setter is internal. Its Linux host reads this
-  // value for WM_CLASS/Wayland app_id and libnotify's desktop-entry hint,
-  // which resolves the installed entry's Name and Icon. Match the builder.
   process.env.CHROME_DESKTOP = linuxDesktopEntryId(brand);
 }

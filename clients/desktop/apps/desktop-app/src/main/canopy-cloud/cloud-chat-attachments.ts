@@ -25,7 +25,7 @@ import {
   isCanopyOutcomeUnknown,
 } from '@canopy/core-client/outcome';
 import { CanopyTransportError } from '@canopy/core-transport';
-import { isUnknownKeyedWriteOutcome } from '@canopy/app-state/core-cowork';
+import { isUnknownKeyedWriteOutcome } from '@canopy/app-state/core-cowork/keyed-write-outcome';
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import type {
   CloudChatAttachmentUploadResult,
@@ -38,20 +38,9 @@ import {
   type WebCoreBindingOptions,
 } from './web-core-connection';
 
-/**
- * Cloud chat attachment upload from Electron main (CAN-5972, CAN-5988).
- *
- * The renderer hands over the bytes it read from a file the user picked or
- * dropped; main never opens a path the renderer names, and the renderer never
- * sees a credential. Main sends the bytes as `core.chat.attachment.upload` on
- * its own web core connection, authenticated as every other web core request.
- */
-
 const CLOUD_CHAT_KEY_PREFIX = 'web-core:';
 const UPLOAD_TIMEOUT_MS = 120_000;
-/** As the renderer relay renews its leases. */
 const LEASE_RENEWAL_MS = 30_000;
-/** The web's per-user upload slots (MAX_CONCURRENT_UPLOADS_PER_USER). */
 const MAX_ACTIVE_UPLOADS = 3;
 
 const fileSchema = z.strictObject({
@@ -66,18 +55,15 @@ const targetSchema = z.strictObject({
   worktreeId: z.string().min(1).max(512),
 });
 
-/** Sends one upload and answers its result, or throws its protocol error. */
 export type CloudChatAttachmentSender = (
   params: CoreChatAttachmentUploadParams,
 ) => Promise<unknown>;
 
 export interface CloudChatAttachmentUploadOptions {
-  /** `canopyDesktopCloudChats`, evaluated in main. */
   readonly isEnabled: () => boolean;
   readonly send: CloudChatAttachmentSender;
 }
 
-/** The chat id of a cloud chat key, or null for a local or malformed key. */
 export function cloudChatIdOfKey(chatKey: unknown): string | null {
   if (typeof chatKey !== 'string' || !chatKey.startsWith(CLOUD_CHAT_KEY_PREFIX))
     return null;
@@ -90,7 +76,6 @@ export function cloudChatIdOfKey(chatKey: unknown): string | null {
   }
 }
 
-/** Whether a cloud chat target's workspace and task ids pass the shared validator. */
 export function validIds(target: {
   readonly workspaceId: string;
   readonly worktreeId: string;
@@ -104,12 +89,6 @@ export function validIds(target: {
   }
 }
 
-/**
- * Runs `run` on a client of a web core connection of its own: opened with
- * main's web core binding, closed once `run` settles. The connection holds a
- * client lease for its life, so slow work outlives the web core's unleased
- * connection TTL.
- */
 export async function withLeasedWebCoreClient<
   Q extends CanopyQueryDefinitionMap,
   I extends CanopyInstructionDefinitionMap,
@@ -122,13 +101,10 @@ export async function withLeasedWebCoreClient<
     readonly label: string;
     readonly definitions: { readonly queries: Q; readonly instructions: I };
     readonly signal: AbortSignal;
-    /** Opens the connection; `connectWebCore` unless the caller needs another. */
     readonly connect?: typeof connectWebCore;
   },
   run: (client: CanopyClient<Q, I, Record<never, never>>) => Promise<T>,
 ): Promise<T> {
-  // The client owns the connection: closing it, or a failed handshake,
-  // closes the connection too.
   const client = await createCanopyClient<Q, I>({
     connection: await (options.connect ?? connectWebCore)(
       binding,
@@ -141,7 +117,6 @@ export async function withLeasedWebCoreClient<
   });
   const lease = createCanopyClientLease({
     client,
-    // One piece of work per connection: a dropped connection fails it.
     attach: () =>
       Promise.reject(
         new CanopyClientError({
@@ -167,7 +142,6 @@ export async function withLeasedWebCoreClient<
   }
 }
 
-/** Sends each upload on a connection of its own (`withLeasedWebCoreClient`). */
 export function createWebCoreAttachmentSender(
   binding: WebCoreBindingOptions,
   clientVersion: string,
@@ -199,14 +173,6 @@ export function createWebCoreAttachmentSender(
     );
 }
 
-/**
- * A sent keyed write whose answer never came: lost and never retried, or one
- * the client asks to retry under the same key, as its own deadline after
- * dispatch does, or an internal failure with no code, such as an answer the
- * client couldn't read (CAN-7470). It may have been stored. Any other error
- * the web core answered, a running rebuild's refusal before any post
- * included, is a refusal (CAN-7196).
- */
 export function isUnconfirmedKeyedWrite(error: unknown): boolean {
   return (
     isCanopyOutcomeUnknown(error) ||
@@ -215,13 +181,6 @@ export function isUnconfirmedKeyedWrite(error: unknown): boolean {
   );
 }
 
-/**
- * A workspace file upload whose answer came back but main can't use, such as
- * a write that didn't advance or an artifact outside the workspace, may have
- * landed: it reads unknown and is never resent (CAN-7196). The log names only
- * the reason, never the answer. An answer the client itself finds malformed
- * arrives as its `internal` error instead, and isn't logged here.
- */
 export function logUnreadableUploadAnswer(upload: 'workspace-file'): void {
   logMainProcessWarn('[cloud-uploads] Upload outcome unknown', {
     upload,
@@ -229,7 +188,6 @@ export function logUnreadableUploadAnswer(upload: 'workspace-file'): void {
   });
 }
 
-/** The renderer-facing reason for a refused or failed upload. */
 function failureReason(
   error: unknown,
 ): Exclude<CloudChatAttachmentUploadResult, { ok: true }>['reason'] {
@@ -251,11 +209,6 @@ function failureReason(
   return 'rejected';
 }
 
-/**
- * Refusals the web core answers in words meant for the person. An error the
- * client or transport raised itself, such as `internal`, can carry developer
- * text, so it never reaches the composer.
- */
 const EXPLAINED_REFUSALS: ReadonlySet<string> = new Set([
   'invalid_argument',
   'permission_denied',
@@ -266,7 +219,6 @@ const EXPLAINED_REFUSALS: ReadonlySet<string> = new Set([
   'resource_exhausted',
 ]);
 
-/** The web core's message for a refusal it answered, or null. */
 function refusalMessage(error: unknown): string | null {
   if (!(error instanceof CanopyClientError)) return null;
   if (!EXPLAINED_REFUSALS.has(error.payload.kind)) return null;
@@ -274,11 +226,6 @@ function refusalMessage(error: unknown): string | null {
   return message === '' ? null : message;
 }
 
-/**
- * One upload per call. Main accepts at most as many uploads as one message can
- * carry and sends at most three at a time, the web's per-user slots, so the
- * rest wait instead of failing; the web core caps the size of each.
- */
 export function createCloudChatAttachmentUpload(
   options: CloudChatAttachmentUploadOptions,
 ): (
@@ -327,7 +274,6 @@ export function createCloudChatAttachmentUpload(
     } catch (error) {
       const reason = failureReason(error);
       const message = refusalMessage(error);
-      // A refusal the web core explained keeps its words (CAN-6369).
       return reason === 'rejected' && message !== null
         ? { ok: false, reason, message }
         : { ok: false, reason };

@@ -7,7 +7,6 @@ import {
   type ReadAloudEvent,
 } from '@canopy/desktop-shared/voice-call/read-aloud';
 
-/** `window.api.voice.voiceModel`: `core.voice.model.*` (CAN-8467). */
 export function createVoiceModelApi(
   ipcRenderer: PreloadIpcRenderer,
 ): VoiceApi['voiceModel'] {
@@ -20,12 +19,6 @@ export function createVoiceModelApi(
   };
 }
 
-/**
- * `window.api.voice.readAloud` (CAN-8467). A preload cannot pass a
- * MessagePort through contextBridge, so a session's audio port goes to
- * this window's page as a window message, which only the page's player
- * reads; state events go to the listeners.
- */
 export function createReadAloudApi(
   ipcRenderer: PreloadIpcRenderer,
 ): VoiceApi['readAloud'] {
@@ -54,8 +47,6 @@ export function createReadAloudApi(
         if (!isReadAloudEvent(message)) return;
         if (message.type === 'port') {
           const [port] = event.ports;
-          // To this same window only; a file:// page has an opaque origin,
-          // so the target is `*` and the page checks the message's source.
           if (port)
             window.postMessage(
               { type: READ_ALOUD_PORT_MESSAGE, sessionId: message.sessionId },

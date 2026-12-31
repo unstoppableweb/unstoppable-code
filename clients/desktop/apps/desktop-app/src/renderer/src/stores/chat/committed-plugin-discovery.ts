@@ -21,13 +21,6 @@ function samePluginSelections(
   );
 }
 
-/**
- * Re-runs slash-command discovery for each chat tab whose plugin selections a
- * committed event changed, whoever committed it: main, the Portal or this
- * window (CAN-5999). The window's own change arrives already applied, so it
- * compares equal and is not discovered twice. Call it with the tabs as they
- * were before the event was applied; it requests once per changed tab.
- */
 export function requestDiscoveryForCommittedPluginChanges(
   event: Pick<ChatStateChangedEvent, 'projectId' | 'worktreeId' | 'changes'>,
   tabsBefore: ReadonlyArray<{

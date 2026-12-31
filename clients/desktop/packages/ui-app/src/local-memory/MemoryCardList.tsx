@@ -13,7 +13,6 @@ import { ActivityCardRowMenu } from '../code/activity/ActivityCardRowMenu';
 import { groupByDay, memoryRowId, type MemoryEntry } from './memory-model';
 import { rowMenuItems } from './memory-panel-parts';
 
-/** Who a memory is saved for, as the card's short state. */
 function memoryCardState(
   entry: MemoryEntry,
   scope: LocalMemoryScope['scope'],
@@ -24,11 +23,6 @@ function memoryCardState(
   return 'Project';
 }
 
-/**
- * The Memory section inside the Activity card: the panel's memories by day,
- * one row each. A row opens the memory; its Edit, Copy and Delete stay on a
- * right-click menu.
- */
 export function MemoryCardList({
   entries,
   now,

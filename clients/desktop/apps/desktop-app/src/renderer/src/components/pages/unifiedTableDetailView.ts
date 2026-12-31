@@ -30,7 +30,6 @@ export interface UnifiedTableDetailView extends UnifiedTableDetailActions {
   viewingPlugin: PluginInfo | null;
   viewingPluginMarketplace: MarketplaceInfo | null;
   viewingMcpServerId: string | null;
-  /** The configuration the opened MCP row names, for account servers. */
   viewingMcpConfigId: string | null;
   openRowDetails: (row: UnifiedTableRow) => void;
   closeDetails: () => void;
@@ -59,8 +58,6 @@ function openUnifiedTableRowDetails(
     const plugin = pluginInfoFromRow(row);
     if (plugin) actions.setViewingPlugin(plugin);
   } else if (row.kind === 'mcp') {
-    // Account rows for one key share the server id, so the configuration
-    // decides which connection opens.
     const slash = row.key.indexOf('/');
     actions.setViewingMcpConfigId(row.key.slice(slash + 1) || null);
     actions.setViewingMcpServerId(row.key.slice(0, slash));

@@ -8,59 +8,188 @@ import type {
   CanopyObligationRegistry,
 } from '@canopy/core-runtime/node';
 import {
+  createRemoteControlComputerName,
+  createRemoteControlComputerNameStore,
   createRemoteControlHostKey,
   createRemoteControlHostModule,
   createRemoteControlHostState,
   createRemoteControlHostStore,
   remoteControlDesktopKeyPresent,
   remoteControlHostListSupported,
+  remoteDeviceProjects,
+  type RemoteControlComputerName,
+  type RemoteControlHostKey,
   type RemoteControlHostKeyOptions,
+  type RemoteControlHostState,
+  type RemoteControlHostStore,
+  type RemoteControlRelayStatus,
 } from '@canopy/core-runtime/node/remote-control-host';
+import type {
+  RemoteControlRelayChecks,
+  RemoteControlRelayHost,
+  RelayCloudAccountSource,
+} from '@canopy/core-runtime/node/remote-control-host/relay-session';
+import type { DaemonEgressPolicy } from './egress-policy';
+import { brandEnvPrefixesFor } from './hook-runs';
+import {
+  REMOTE_DEVICE_INSTRUCTIONS,
+  REMOTE_DEVICE_READS,
+  REMOTE_DEVICE_STREAMS,
+  createDaemonRemoteDevices,
+  type DaemonRemoteDevices,
+} from './remote-device-admission';
+import type { RemoteDeviceFileReadSource } from './remote-device-file-read';
 
-/**
- * Whether a lease is still current. The registry's holder() counts a lease
- * past its expiry as ended on the registry's own clock, even before its
- * eviction timer fires. Until the control plane serves, nothing is bound and
- * no lease is current.
- */
 export function remoteControlHostLeaseCurrent(leases: {
   readonly current?: Pick<CanopyLeaseRegistry, 'holder'>;
 }): (leaseId: string) => boolean {
   return (leaseId) => (leases.current?.holder(leaseId) ?? null) !== null;
 }
 
-/**
- * The daemon's Remote Control setup for a computer without the desktop app
- * (CAN-10761): the `remote_control_host` namespace under this data root and
- * the host key in this daemon's vault (`remote-control-host-key`). Only the
- * CLI reaches it (`core.remoteControl.host.setup`). No relay or session code
- * runs in the daemon: the #10322 (c) guard keeps it relay-free. A pending
- * pairing holds one of `obligations`, bound once the control plane serves.
- * `enable` refuses where the desktop app keeps its own key in this data root.
- */
-export function createDaemonRemoteControlHostModule(
+export { remoteDeviceProjects };
+
+export interface DaemonRemoteControlHost {
+  readonly module: RuntimeModule;
+  readonly remoteDevices: DaemonRemoteDevices;
+  readonly state: RemoteControlHostState;
+  readonly relay: RemoteControlRelayHost | null;
+}
+
+export function composeRemoteControlHost(options: {
+  readonly store: RemoteControlHostStore;
+  readonly key: RemoteControlHostKey;
+  readonly computerName: RemoteControlComputerName;
+  readonly obligations: {
+    readonly current?: Pick<CanopyObligationRegistry, 'hold'>;
+  };
+  readonly desktopKeyPresent: () => Promise<boolean>;
+  readonly listSupported: boolean;
+  readonly leaseCurrent: (leaseId: string) => boolean;
+  readonly fileRead: RemoteDeviceFileReadSource;
+  readonly relayStatus?: () => RemoteControlRelayStatus;
+}): Omit<DaemonRemoteControlHost, 'relay'> {
+  const { store, key, obligations, fileRead, ...module } = options;
+  const state = createRemoteControlHostState({ store, key, obligations });
+  return {
+    module: createRemoteControlHostModule({ state, ...module }),
+    remoteDevices: createDaemonRemoteDevices({ state, fileRead }),
+    state,
+  };
+}
+
+export function remoteControlRelayEnabled(daemon: {
+  readonly brandId: string;
+  readonly lifetime?: string;
+  readonly environment: Readonly<Record<string, string | undefined>>;
+}): boolean {
+  const [prefix] = brandEnvPrefixesFor(daemon.brandId);
+  return (
+    daemon.lifetime === 'service' &&
+    daemon.environment[`${prefix}_REMOTE_CONTROL_RELAY`] === 'on'
+  );
+}
+
+const logRelayWarning =
+  (message: string) =>
+  (outcome: string): void => {
+    process.stderr.write(
+      `${JSON.stringify({ level: 'warn', message: `[remote-control] ${message}`, outcome })}\n`,
+    );
+  };
+
+const logRelayProblem = logRelayWarning('The relay connection has a problem');
+const logRevocationFailed = logRelayWarning(
+  "Couldn't revoke an unpaired device's relay access",
+);
+
+export async function createDaemonRemoteControlHost(
   options: {
     readonly dataRoot: string;
     readonly secureFiles: PlatformSecureFileServices;
     readonly os: PlatformServices['os'];
-    /** The control plane's lease registry, bound once it serves. */
     readonly leases: {
       readonly current?: Pick<CanopyLeaseRegistry, 'holder'>;
     };
     readonly obligations: {
       readonly current?: Pick<CanopyObligationRegistry, 'hold'>;
     };
+    readonly fileRead: RemoteDeviceFileReadSource;
+    readonly egress: DaemonEgressPolicy;
+    readonly appVersion: string;
+    readonly relayEnabled: boolean;
+    readonly relayChecks?: RemoteControlRelayChecks;
+    readonly cloudAccount?: RelayCloudAccountSource;
   } & RemoteControlHostKeyOptions,
-): RuntimeModule {
-  const { dataRoot, secureFiles, os, leases, obligations, ...key } = options;
-  return createRemoteControlHostModule({
-    state: createRemoteControlHostState({
-      store: createRemoteControlHostStore({ dataRoot, secureFiles, os }),
-      key: createRemoteControlHostKey(key),
-      obligations,
-    }),
-    desktopKeyPresent: () => remoteControlDesktopKeyPresent(dataRoot),
+): Promise<DaemonRemoteControlHost> {
+  const {
+    dataRoot,
+    secureFiles,
+    os,
+    leases,
+    obligations,
+    fileRead,
+    egress,
+    appVersion,
+    relayEnabled,
+    relayChecks,
+    cloudAccount,
+    ...key
+  } = options;
+  const relayAccount =
+    relayEnabled && egress.profile === 'default' ? cloudAccount : undefined;
+  if (relayEnabled && !relayAccount) logRelayProblem("It can't use Cloud.");
+  const desktopKeyPresent = (): Promise<boolean> =>
+    remoteControlDesktopKeyPresent(dataRoot);
+  let relay: RemoteControlRelayHost | null = null;
+  const files = { dataRoot, secureFiles, os };
+  const computerName = createRemoteControlComputerName(
+    createRemoteControlComputerNameStore(files),
+  );
+  const host = composeRemoteControlHost({
+    store: createRemoteControlHostStore(files),
+    computerName,
+    key: createRemoteControlHostKey(key),
+    obligations,
+    desktopKeyPresent,
     listSupported: remoteControlHostListSupported(secureFiles),
     leaseCurrent: remoteControlHostLeaseCurrent(leases),
+    fileRead,
+    ...(relayAccount && {
+      relayStatus: (): RemoteControlRelayStatus =>
+        relay?.status() ?? 'unavailable',
+    }),
   });
+  if (relayAccount) {
+    await computerName.read();
+    const session =
+      await import('@canopy/core-runtime/node/remote-control-host/relay-session');
+    relay = session.createRemoteControlRelayHost({
+      state: host.state,
+      remoteDevices: host.remoteDevices,
+      served: REMOTE_DEVICE_READS,
+      instructions: REMOTE_DEVICE_INSTRUCTIONS,
+      streams: REMOTE_DEVICE_STREAMS,
+      connector: session.webSocketRelayConnector,
+      accountBinding: session.createRelayCloudAccount({
+        ...relayAccount,
+        onRevocationFailed: logRevocationFailed,
+      }),
+      onRevocationFailed: logRevocationFailed,
+      desktopHostPresent: desktopKeyPresent,
+      ...(relayChecks && { checks: relayChecks }),
+      onRelayProblem: logRelayProblem,
+      hostInfo: {
+        get name(): string {
+          return computerName.shown();
+        },
+        platform: os,
+        appVersion,
+      },
+      onHostInfoChanged: computerName.onChange,
+      projects: (workspaceIds) =>
+        session.readFilesOnlyProjects(dataRoot, workspaceIds),
+      obligations,
+    });
+  }
+  return { ...host, relay };
 }

@@ -6,7 +6,6 @@ import type { EditorSetupAction } from '@canopy/agent-actions/families/editor-se
 import type { AgentActionResponse } from '@canopy/agent-actions';
 import type { AppAdvisorToolRuntime } from '../app-advisor/runtime';
 
-/** App Advisor's presentation port. No scan or consent is delegated to an agent. */
 export function dispatchDesktopEditorSetupReview(
   action: EditorSetupAction,
   runtime: AppAdvisorToolRuntime,

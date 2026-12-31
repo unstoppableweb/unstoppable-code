@@ -8,15 +8,6 @@ import {
 } from '@canopy/core-platform';
 import { renameWithRetry } from '../lib/atomic-file';
 
-/**
- * Writes `text` to `target` atomically, readable by its owner only. The
- * temporary file is created empty and made private (0600 on POSIX, an
- * owner-only DACL verified on Windows) before any byte of `text` reaches
- * it; a file that can't be made private is removed and nothing is written.
- * Resolves false when the file couldn't be made private. A `signal` that
- * aborts before the file is installed leaves nothing written and throws its
- * reason.
- */
 export async function writePrivateFileAtomically(
   target: string,
   text: string,
@@ -44,7 +35,6 @@ export async function writePrivateFileAtomically(
     await handle.sync();
     await handle.close();
     signal?.throwIfAborted();
-    // A stop during a retry's backoff installs nothing either.
     await renameWithRetry(temp, target, {
       beforeRetry: () => signal?.throwIfAborted(),
     });

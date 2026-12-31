@@ -1,3 +1,4 @@
+import { MERGED_REASON_HOLD_MIN_AGE_MS } from '@canopy/desktop-shared/lib/pr-merge-queue';
 import type { GitHubPullRequestSnapshot } from '@canopy/desktop-shared/types/github-watchers';
 import type {
   PrMergeQueueCursor,
@@ -15,15 +16,14 @@ import {
   type GitHubResourceAdapter,
 } from './github-resource-observer';
 
-/** Pull request lifecycle changes are slow; one read per PR every ~45s. */
 export const GITHUB_PULL_REQUEST_POLL_DELAY_MS = 45_000;
 
 export interface GitHubPullRequestWatcherSubscription {
   watcherId: string;
+  delivering?: boolean;
   repository: string;
   number: number;
   last: GitHubPullRequestSnapshot;
-  /** Merge queue timeline already interpreted; absent before the first read. */
   queueCursor?: PrMergeQueueCursor;
 }
 
@@ -41,9 +41,9 @@ export type GitHubPullRequestObservationItem =
       subscriberIds: readonly string[];
       repository: string;
       number: number;
+      observedAt: string;
     }
   | {
-      /** The broker holds this pull request's reads until `retryAt`. */
       kind: 'rate_limited';
       subscriberIds: readonly string[];
       repository: string;
@@ -61,7 +61,6 @@ interface ObservedPullRequest extends GitHubObservedResource<GitHubPullRequestWa
   queueHistoryFrom?: number;
 }
 
-/** Shared by every local subscriber of the same pull request. */
 export function githubPullRequestResourceKey(target: {
   repository: string;
   number: number;
@@ -69,11 +68,6 @@ export function githubPullRequestResourceKey(target: {
   return `pr:${target.repository}#${target.number}`;
 }
 
-/**
- * Timeline index a read must reach to continue from `cursor`: the cursor's
- * last interpreted event, which the interpreter matches by id. Undefined
- * without a valid cursor.
- */
 function queueHistoryAnchor(
   cursor: PrMergeQueueCursor | undefined,
 ): number | undefined {
@@ -84,10 +78,6 @@ function queueHistoryAnchor(
   return Math.max(count - 1, 0);
 }
 
-/**
- * Earliest timeline index any subscriber still needs, so one shared read
- * serves the subscriber furthest behind; undefined when none has a cursor.
- */
 export function githubPullRequestQueueHistoryFrom(
   subscriptions: readonly GitHubPullRequestWatcherSubscription[],
 ): number | undefined {
@@ -101,29 +91,27 @@ export function githubPullRequestQueueHistoryFrom(
   return floor;
 }
 
-/**
- * Subscribers a read covers. One that joined mid-read with an older cursor
- * waits for the next read, which starts from its cursor.
- */
 function coveredSubscriberIds(
   subscribers: ReadonlyMap<string, GitHubPullRequestWatcherSubscription>,
   historyFrom: number | undefined,
+  snapshot: GitHubPullRequestSnapshot,
+  queueHistory: PrMergeQueueHistory,
 ): string[] {
   return Array.from(subscribers)
-    .filter(([, { queueCursor }]) => {
+    .filter(([, { queueCursor, delivering }]) => {
       const anchor = queueHistoryAnchor(queueCursor);
       return (
         anchor === undefined ||
-        (historyFrom !== undefined && anchor >= historyFrom)
+        (historyFrom !== undefined && anchor >= historyFrom) ||
+        (delivering === true &&
+          (snapshot.state !== 'open' ||
+            (queueHistory.status === 'complete' &&
+              anchor >= queueHistory.firstIndex)))
       );
     })
     .map(([watcherId]) => watcherId);
 }
 
-/**
- * Oldest cached read the shared read may reuse: never older than the newest
- * snapshot a subscriber already holds, so a cached read cannot rewind one.
- */
 export function githubPullRequestReadMaxAgeMs(
   subscribers: readonly GitHubPullRequestWatcherSubscription[],
   now: number,
@@ -181,6 +169,8 @@ const pullRequestAdapter: GitHubResourceAdapter<
     const subscriberIds = coveredSubscriberIds(
       resource.subscribers,
       historyFrom,
+      snapshot,
+      queueHistory,
     );
     if (subscriberIds.length === 0) return [];
     return [
@@ -194,12 +184,30 @@ const pullRequestAdapter: GitHubResourceAdapter<
       },
     ];
   },
+  settles: (observation) =>
+    observation.kind === 'snapshot' &&
+    (observation.snapshot.state === 'merged'
+      ? observation.snapshot.mergedAt !== null
+      : observation.snapshot.state === 'closed' &&
+        observation.snapshot.closedAt !== null),
+  dueByTime: (observation) => {
+    if (observation.kind !== 'snapshot') return 0;
+    const readAt = Date.parse(observation.snapshot.observedAt);
+    const { queueHistory } = observation;
+    if (queueHistory.status !== 'complete' || queueHistory.firstIndex > 0)
+      return readAt;
+    return queueHistory.events.filter(
+      ({ createdAt }) =>
+        readAt - Date.parse(createdAt) >= MERGED_REASON_HOLD_MIN_AGE_MS,
+    ).length;
+  },
   sourceFailure: (resource) => [
     {
       kind: 'source_failure',
       subscriberIds: Array.from(resource.subscribers.keys()),
       repository: resource.repository,
       number: resource.number,
+      observedAt: new Date().toISOString(),
     },
   ],
   rateLimited: (resource, retryAt, subscriberIds) => [

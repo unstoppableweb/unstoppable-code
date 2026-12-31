@@ -81,7 +81,6 @@ interface ShellOption {
   isDefault: boolean;
 }
 
-/** The preset's mark in the list: its image for this mode, its character, or the terminal glyph. */
 function presetIconMark(
   preset: TerminalPreset,
   colorMode: TerminalPresetColorMode,
@@ -103,10 +102,6 @@ function presetIconMark(
   return <TerminalBorderedIcon size="md" />;
 }
 
-/**
- * A file picker behind a settings button: the button opens the hidden input,
- * which keeps its own accessible name for the picked file.
- */
 function PresetImageButton({
   inputLabel,
   onChange,
@@ -139,7 +134,6 @@ function PresetImageButton({
   );
 }
 
-/** One mode's image, a sub-row of the preset's "Image or SVG" row. */
 function PresetImageModeRow({
   colorMode,
   configuredDataUrl,
@@ -192,7 +186,6 @@ export function TerminalTab(): JSX.Element {
   const [loaded, setLoaded] = useState(false);
   const [revision, setRevision] = useState<number | null>(null);
   const [loadError, setLoadError] = useState(false);
-  // A failure shows in the section whose change failed.
   const [error, setError] = useState<{
     readonly section: 'shells' | 'presets';
     readonly failure: InlineFailure;
@@ -210,7 +203,6 @@ export function TerminalTab(): JSX.Element {
         setPresets(preferences.terminalPresets);
         setRevision(preferences.revision);
         setLoaded(true);
-        // The latest read wins: a failure kept from an earlier showing ends.
         setLoadError(false);
       })
       .catch((caught: unknown) => {
@@ -415,7 +407,6 @@ export function TerminalTab(): JSX.Element {
         <DesktopErrorBanner
           errorSource="terminal-settings-load-error"
           className=""
-          // The Terminal settings golden reads this exact sentence.
           error={loadError ? "Couldn't load Terminal settings." : null}
           testId="terminal-settings-load-error"
         />
@@ -443,7 +434,6 @@ export function TerminalTab(): JSX.Element {
                   <>
                     {option.isDefault ? (
                       <Tooltip label={TERMINAL_DEFAULT_SHELL_TOOLTIP}>
-                        {/* Focusable so the keyboard reaches the tooltip. */}
                         <TerminalDefaultShellNote
                           testId="terminal-shell-default-badge"
                           focusable
@@ -479,10 +469,6 @@ export function TerminalTab(): JSX.Element {
           />
         ) : null}
         <SettingsGroup>
-          {/* The add row leads the list here, though `SettingsAddRow` is
-              documented as a list's last row: Daniil's call (2026-11-30), so
-              New preset and New environment open their sections. With no
-              presets the list is this row alone. */}
           <SettingsAddRow
             label="New preset"
             data-testid="terminal-preset-add"
@@ -571,8 +557,6 @@ export function TerminalTab(): JSX.Element {
                 </>
               }
             >
-              {/* The preset's fields as plain rows on the dialog. The draft
-                  reaches the list only on Save preset. */}
               <SettingsGroup surface="plain">
                 <SettingsRow
                   label="Name"
@@ -722,8 +706,6 @@ export function TerminalTab(): JSX.Element {
           <EnvironmentsRows settings={environments} />
         </SettingsGroup>
       </SettingsSection>
-      {/* One environment opens in a dialog over the tab; while it is open,
-          its footer saves and the tab's save bar stands down. */}
       {environments.openEnvironment ? null : (
         <EnvironmentsSaveBar settings={environments} whenNeeded />
       )}

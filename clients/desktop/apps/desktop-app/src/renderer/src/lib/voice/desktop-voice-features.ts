@@ -40,7 +40,6 @@ import {
 
 const IDLE: ReadAloudTurnState = { phase: 'idle' };
 
-/** What a failed read aloud says beside its button. */
 export function readAloudFailureMessage(
   reason: ReadAloudFailure,
   detail: string | undefined,
@@ -57,19 +56,11 @@ export function readAloudFailureMessage(
   }
 }
 
-/** The audio of one session, played on this computer's speakers. */
 interface Player {
   readonly sessionId: string;
   close(): void;
 }
 
-/**
- * The paid cloud voice's funding from an owner-less AI Credits read: funded
- * when the personal wallet or the probed pool can pay; unfunded only when
- * the read is conclusive and the person belongs to no organization (an
- * owner-less read doesn't see every pool, so a member is `unknown` and never
- * sees a wrong notice).
- */
 export function cloudSpeechFunding(
   availability: NativeAiCreditsAvailability,
 ): CloudSpeechFunding {
@@ -79,13 +70,9 @@ export function cloudSpeechFunding(
   return availability.inOrg ? 'unknown' : 'unfunded';
 }
 
-/** The paid cloud voice for the Voice tab. */
 export interface DesktopCloudSpeechDeps {
-  /** Availability through the core renderer relay. */
   readonly api: Pick<CloudSpeechClient, 'status'>;
-  /** An owner-less AI Credits read; called only while a paid voice is chosen. */
   loadCredits(): Promise<NativeAiCreditsAvailability>;
-  /** The renderer's account and credits change signals. */
   subscribe(listener: () => void): () => void;
 }
 
@@ -101,16 +88,12 @@ export function createDesktopCloudSpeech(
 
 export interface DesktopVoiceFeaturesDeps {
   readonly api: Pick<VoiceApi, 'readAloud' | 'voiceModel' | 'speechModel'>;
-  /** The paid cloud voice; absent offers the free voice only. */
   readonly cloudSpeech?: DesktopCloudSpeechDeps;
-  /** Voice mode's calls (`voice-call:local`). */
   readonly voiceCall: VoiceCallApi;
-  /** This computer's microphones; injected in tests. */
   listMicrophones?(): Promise<readonly MediaDeviceInfo[]>;
   loadPreferences(): Promise<PreferencesData>;
   savePreferences(patch: Partial<PreferencesData>): Promise<unknown>;
   newSessionId(): string;
-  /** A player for `sessionId`'s audio port; injected in tests. */
   createPlayer?(
     sessionId: string,
     lastId: string,
@@ -118,12 +101,6 @@ export interface DesktopVoiceFeaturesDeps {
   ): Player;
 }
 
-/**
- * Waits for `sessionId`'s audio port (the preload posts it as a window
- * message), then plays what arrives on it. Every phrase that finishes is
- * acknowledged back, which paces synthesis; when `lastId` finishes,
- * `onPlayed` runs once.
- */
 function createSpeakerPlayer(
   sessionId: string,
   lastId: string,
@@ -132,7 +109,6 @@ function createSpeakerPlayer(
   let engine: VoiceAudioEngine | null = null;
   let closed = false;
   const onMessage = (event: MessageEvent<unknown>): void => {
-    // Only this window's own preload posts the port.
     if (event.source !== window || closed) return;
     const data = event.data;
     if (
@@ -170,13 +146,6 @@ function createSpeakerPlayer(
   };
 }
 
-/**
- * Desktop's `client.voiceFeatures` (CAN-8467). Read aloud keeps one session
- * in this window: the reply's Markdown becomes spoken utterances here, main
- * gets the voices ready and starts the engine, and the audio plays through
- * this window's speakers. Main stops a session when another window starts
- * one, and this window hears `stopped`.
- */
 export function createDesktopVoiceFeatures(
   deps: DesktopVoiceFeaturesDeps,
 ): VoiceFeaturesClient {
@@ -192,7 +161,6 @@ export function createDesktopVoiceFeatures(
   const voiceMode: VoiceFeaturesClient['voiceMode'] = {
     ...baseVoiceMode,
     start: (composer) => {
-      // Voice mode takes over the speakers from any reply being read.
       stop();
       baseVoiceMode.start(composer);
     },
@@ -279,17 +247,13 @@ export function createDesktopVoiceFeatures(
     text: string | readonly string[],
     chat: ReadAloudOptions['chat'],
   ): void => {
-    // A reply reads as one text; several messages share the session's
-    // utterance limit fairly, each parsed and cut on its own.
     const sentences = joinShortUtterances(
       typeof text === 'string'
         ? toSpokenUtterances(text)
         : toSpokenUtterancesOfParts(text),
     );
-    // Nothing to speak (a lone `---`) leaves the playing audio alone.
     if (sentences.length === 0) return;
     stop();
-    // Read aloud and voice mode share the speakers: one or the other.
     voiceMode.stop();
     ensureEvents();
     const id = deps.newSessionId();
@@ -317,8 +281,6 @@ export function createDesktopVoiceFeatures(
   };
 
   return {
-    // Voice features are always on; the contract keeps the switch so web
-    // and older hosts can still report them off.
     enabled: () => true,
     subscribeEnabled: () => () => undefined,
     readAloud: {
@@ -364,13 +326,10 @@ export function createDesktopVoiceFeatures(
         )
         .map((device, index) => ({
           id: device.deviceId,
-          // Labels stay empty until the app has used the microphone once.
           label: device.label || `Microphone ${index + 1}`,
         }));
     },
     agentModels(saved) {
-      // The Small tasks model row's models (Settings, Models), which the
-      // voice agent follows by default.
       const groups = modelGroups({ includeOllama: true });
       return Promise.resolve({
         groups: groups.map((group) => ({
@@ -425,7 +384,6 @@ export function createDesktopVoiceFeatures(
           ...(patch.cloudVoice !== undefined
             ? { voiceCloudVoice: patch.cloudVoice }
             : {}),
-          // Null clears a choice back to its default.
           ...(patch.agentModel !== undefined
             ? { voiceAgentModel: patch.agentModel ?? undefined }
             : {}),
@@ -441,11 +399,6 @@ export function createDesktopVoiceFeatures(
   };
 }
 
-/**
- * Desktop's `client.voiceMode` (CAN-8620): the voice features' session,
- * offered when this computer can run voice mode (`available`). Each composer
- * still decides which of its chats offer it.
- */
 export function createDesktopVoiceModeClient(
   features: VoiceFeaturesClient,
   available: boolean,

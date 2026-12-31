@@ -9,10 +9,6 @@ import type {
   WorkflowWebhookRunState,
 } from '@canopy/protocol/workflow-webhooks';
 
-// Settings → Connections → Webhooks, and the workflow Library's Trigger tab:
-// the copy the approved interactive UX reference (personal-webhook-ux.html,
-// December 5, 2026) settled for message and workflow webhooks.
-
 export const WEBHOOKS_SECTION_TITLE = 'Webhooks';
 
 export const MESSAGE_WEBHOOKS_TITLE = 'Message webhooks';
@@ -21,7 +17,6 @@ export const MESSAGE_WEBHOOKS_TEXT =
 export const WORKFLOW_WEBHOOKS_TITLE = 'Workflow webhooks';
 export const WORKFLOW_WEBHOOKS_TEXT =
   'Run a workflow with your inputs and get results';
-/** The Trigger tab's row, where the workflow is already chosen. */
 export const WORKFLOW_WEBHOOKS_TRIGGER_TEXT =
   'Run this workflow with your inputs and get results';
 export const WEBHOOK_ADD_LABEL = 'Add';
@@ -95,6 +90,9 @@ export const CONSENT_HELP =
   'Requests use the selected inputs and destination. Any workflow approval prompts are still answered in the app.';
 export const REVIEW_AGAIN_NOTE =
   "If this workflow changes, you'll review it again before new requests can run.";
+export const BROWSER_USE_TITLE =
+  'This workflow uses a browser logged in as you';
+export const BROWSER_USE_SITES_FALLBACK = 'the sites it lists';
 export const ENABLE_LABEL = 'Enable binding';
 export const ENABLING_LABEL = 'Enabling…';
 export const CONTINUE_LABEL = 'Continue';
@@ -128,7 +126,7 @@ export const REVIEW_AND_ENABLE_LABEL = 'Review and enable';
 export const REVIEW_CHANGES_LABEL = 'Review workflow changes';
 export const FINISH_SETUP_LABEL = 'Finish setup';
 export const DISABLE_FOOTNOTE =
-  'Disabling prevents pending work from starting. A run already in progress continues.';
+  "Disabling prevents pending work from starting. A run already in progress continues, but can't start another browser step.";
 export const RECENT_RUNS_TITLE = 'Recent requests';
 export const OPEN_RUN_LABEL = 'Open run';
 
@@ -146,13 +144,13 @@ export const APPROVE_REVISION_LABEL = 'Approve new revision';
 export const CHANGES_PENDING_FACT =
   'Requests for the previous revision fail with a revision-change reason.';
 export const CHANGES_RUNNING_FACT =
-  'Continues using the revision it started with.';
+  "Continues using the revision it started with, but can't start another browser step.";
 
 export const DISABLE_TITLE = 'Disable this binding?';
 export const DISABLE_TEXT =
   'New requests will be refused and pending requests will not start.';
 export const DISABLE_DETAIL =
-  'A workflow already running continues. You can manage it in Runs.';
+  "A workflow already running continues, but can't start another browser step. To stop it now, cancel it in Runs.";
 
 export function bindingStateLabel(state: WorkflowWebhookBindingState): string {
   switch (state) {
@@ -337,7 +335,6 @@ export function runStateLabel(state: WorkflowWebhookRunState): string {
   }
 }
 
-/** The shown-once dialog's example: the token and binding ID stay literal. */
 export function workflowWebhookCurlExample(
   runsUrl: string,
   inputs: Readonly<Record<string, unknown>>,

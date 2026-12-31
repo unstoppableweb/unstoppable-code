@@ -1,4 +1,3 @@
-/** Build-time payload checks only; these receipts are not load-time authorization. */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -94,7 +93,6 @@ export function clearSecretProtection(directory) {
     rmSync(join(directory, name), { force: true });
 }
 
-/** A failure leaves no old or partially staged member for packaging to accept. */
 export function stageSecretProtection({ source, destination, target }) {
   clearSecretProtection(destination);
   try {
@@ -145,7 +143,6 @@ export function assertStagedSecretProtection(
     throw new Error(`Native vault payload hash mismatch: ${addon}`);
 }
 
-/** Check every universal slice; default codesign display only checks the host slice. */
 export function assertSignedSecretProtection({
   daemonPath,
   target,

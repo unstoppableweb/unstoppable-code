@@ -72,97 +72,45 @@ import {
 } from './workspace-persistence';
 import { withSelectionRefOwner } from '@canopy/protocol/plugins';
 
-/**
- * The caller of a plugins update. The two settings dialogs record workspace
- * CRUD telemetry; the sweeps that follow a server move or a marketplace
- * removal do not.
- */
 export type WorkspacePluginsSource =
-  /** `workspace:save-default-plugins`. */
   | 'workspace_settings'
-  /** `project:save-default-plugins`. */
   | 'project_settings'
-  /** `recommended-plugins:apply`. */
   | 'recommended_plugins'
-  /** `workspace:add-mcp-account`: Needs you's Use here (CAN-8460). */
   | 'recommended_connectors'
-  /** `mcp-servers:rewrite-refs`. */
   | 'mcp_server_move'
-  /** An account list read filling projects for "All projects" (CAN-7661). */
   | 'mcp_scope_accounts'
-  /** `plugins:removeMarketplace` and `portal.marketplace.remove`. */
   | 'marketplace_removal'
-  /**
-   * A fork's capability package install merging its skills into the fork
-   * destination's defaults, and that install's compensation (CAN-4655).
-   */
   | 'shared_container_fork';
 
-/** One recommendation the caller installed and matched in the catalog. */
 export type RecommendedPluginSelection =
   | { kind: 'skill'; sourceId: string; skillName: string }
   | { kind: 'plugin'; marketplaceId: string; pluginName: string };
 
-/**
- * The typed changes of `core.workspace.plugins.update` (CAN-3799 D7): each
- * owns `defaultPluginSelections`, `disabledGlobalPluginSelections` or
- * `recommendedPluginOptOutKeys` and is applied to the manifest read inside
- * the workspace's write queue, never to an earlier read.
- */
 export type WorkspacePluginsChange =
   | { kind: 'pruneInstalledItem'; ref: InstalledItemRef }
-  /** Replace this workspace's default plugin selections. */
   | { kind: 'setDefaults'; defaultPluginSelections: ChatTabPluginSelections }
-  /**
-   * Add recommended selections to the current defaults and edit the
-   * recommendation opt-outs: `optOutKeys` are added, then `clearOptOutKeys`
-   * removed.
-   */
   | {
       kind: 'selectRecommended';
       selections: readonly RecommendedPluginSelection[];
       optOutKeys: readonly string[];
       clearOptOutKeys: readonly string[];
     }
-  /** Point default and turned-off MCP server refs at a moved server. */
   | {
       kind: 'replaceMcpServerRefs';
       from: readonly McpServerRefMatcher[];
       to: McpServerRef;
     }
-  /** Drop every plugin ref of a removed marketplace. */
   | { kind: 'pruneMarketplace'; marketplaceId: string }
-  /**
-   * Remove exactly these selections from the current defaults, keeping every
-   * other one: undoes what a `selectRecommended` added (CAN-4655).
-   */
-  | {
-      kind: 'removeSelections';
-      selections: readonly RecommendedPluginSelection[];
-    }
-  /**
-   * Add one of the person's own accounts of a connector and drop their other
-   * accounts of it (CAN-6229), never an organization's connection. With
-   * `onlyIfNoneSelected`, defaults that already pick one of their accounts of
-   * the server are left as they are (CAN-8460): the check reads the manifest
-   * inside the write queue, so every attempt and stale-file retry rechecks.
-   */
   | {
       kind: 'addMcpAccount';
       ref: { readonly serverId: string; readonly configId: string };
       replaceConfigIds: readonly string[];
       onlyIfNoneSelected: boolean;
-      /**
-       * The organization project the caller read the recommendation for; a
-       * workspace bound to another owner since is skipped. Without a
-       * project, no desktop workspace matches: each is bound to one.
-       */
       expectedOwner?: {
         readonly organizationId: string;
         readonly projectId?: string;
       };
     }
-  /** Give the project its scope's "All projects" accounts (CAN-7661). */
   | {
       kind: 'applyMcpScopeAccounts';
       apply: (
@@ -171,7 +119,6 @@ export type WorkspacePluginsChange =
       ) => Promise<boolean>;
     };
 
-/** The user changes, which take an optional revision and key. */
 export type WorkspacePluginsUserChange = Extract<
   WorkspacePluginsChange,
   { kind: 'setDefaults' | 'selectRecommended' | 'addMcpAccount' }
@@ -184,11 +131,6 @@ export interface WorkspacePluginsUpdateRequest {
   validateCurrent?: () => Promise<void>;
 }
 
-/**
- * A user change with an optional expected workspace revision
- * (`workspace:{id}`) and key. The server move and marketplace prune take
- * neither, as before.
- */
 export interface WorkspacePluginsUserChangeRequest
   extends
     Omit<WorkspacePluginsUpdateRequest, 'change' | 'validateCurrent'>,
@@ -196,13 +138,6 @@ export interface WorkspacePluginsUserChangeRequest
   change: WorkspacePluginsUserChange;
 }
 
-/**
- * One workspace's prune in a marketplace removal fan-out. With the fan-out's
- * request ID, its key is derived from that ID and the workspace (A25(b)), so
- * a retried fan-out replays each workspace's saved result. Inactive: no
- * production caller supplies the ID. Its reconciles are bounded (D1), but
- * enabling it is a separate change.
- */
 export interface WorkspacePluginsPruneRequest extends Omit<
   WorkspacePluginsUpdateRequest,
   'change' | 'source' | 'validateCurrent'
@@ -214,19 +149,9 @@ export interface WorkspacePluginsPruneRequest extends Omit<
 
 export interface WorkspacePluginsUpdateOutcome {
   workspaceId: string;
-  /** False when the change left the manifest as it was. */
   written: boolean;
-  /**
-   * The default selections after the change. Absent after a marketplace
-   * prune, which edits the raw manifest.
-   */
   defaultPluginSelections?: ChatTabPluginSelections;
-  /** The recommendation opt-outs after the change, sorted; absent likewise. */
   recommendedPluginOptOutKeys?: string[];
-  /**
-   * An `addMcpAccount` with `onlyIfNoneSelected` found one of the person's
-   * accounts of the server already selected and wrote nothing.
-   */
   skipped?: 'alreadySelected' | 'ownerChanged' | 'unresolvedSelection';
 }
 
@@ -240,10 +165,6 @@ const outcomeSchema = z.object({
     .optional(),
 });
 
-/**
- * A keyed change saves, and its replay returns, the default selections in
- * their persisted shape, so a replay never depends on the caller's payload.
- */
 function decodeOutcome(outcome: unknown): WorkspacePluginsUpdateOutcome {
   const { defaultPluginSelections, ...decoded } = outcomeSchema.parse(outcome);
   return {
@@ -263,7 +184,6 @@ export type WorkspacePluginsRefusal =
   | 'not-found'
   | 'configuration-unavailable';
 
-/** The plugins update was refused before anything was written. */
 export class WorkspacePluginsRefusedError extends Error {
   constructor(
     readonly reason: WorkspacePluginsRefusal,
@@ -297,10 +217,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Default selections in their full shape, with legacy `bundleIds` folded into
- * `collectionIds`. Recommended plugin inspection reads them the same way.
- */
 export function normalizeDefaultPluginSelections(
   selections: ChatTabPluginSelections | undefined,
 ): ChatTabPluginSelections {
@@ -430,38 +346,6 @@ function selectRecommended(
   config.recommendedPluginOptOutKeys = keys.length > 0 ? keys : undefined;
 }
 
-/** Reports whether any of the named selections was a default. */
-function removeSelections(
-  config: WorkspaceConfigFile,
-  change: Extract<WorkspacePluginsChange, { kind: 'removeSelections' }>,
-): boolean {
-  if (!config.defaultPluginSelections) return false;
-  const selections = normalizeDefaultPluginSelections(
-    config.defaultPluginSelections,
-  );
-  const skills = new Set<string>();
-  const plugins = new Set<string>();
-  for (const selection of change.selections) {
-    if (selection.kind === 'skill')
-      skills.add(`${selection.sourceId}\0${selection.skillName}`);
-    else plugins.add(`${selection.marketplaceId}\0${selection.pluginName}`);
-  }
-  const skillRefs = selections.skillRefs.filter(
-    (ref) => !skills.has(`${ref.sourceId}\0${ref.skillName}`),
-  );
-  const pluginRefs = selections.pluginRefs.filter(
-    (ref) => !plugins.has(`${ref.marketplaceId}\0${ref.pluginName}`),
-  );
-  if (
-    skillRefs.length === selections.skillRefs.length &&
-    pluginRefs.length === selections.pluginRefs.length
-  )
-    return false;
-  config.defaultPluginSelections = { ...selections, skillRefs, pluginRefs };
-  return true;
-}
-
-/** Reports whether any default or turned-off ref named the moved server. */
 function replaceMcpServerRefs(
   config: WorkspaceConfigFile,
   change: Extract<WorkspacePluginsChange, { kind: 'replaceMcpServerRefs' }>,
@@ -478,10 +362,6 @@ function replaceMcpServerRefs(
   return defaults !== null || tombstones !== null;
 }
 
-/**
- * Applies a config-level change to `config` in place and reports whether it
- * changed anything that must be written.
- */
 function applyChange(
   config: WorkspaceConfigFile,
   change: Exclude<
@@ -500,8 +380,6 @@ function applyChange(
       return true;
     case 'replaceMcpServerRefs':
       return replaceMcpServerRefs(config, change);
-    case 'removeSelections':
-      return removeSelections(config, change);
     case 'addMcpAccount': {
       const next = mcpAccountAddSelections(config, change);
       if (next !== null) config.defaultPluginSelections = next;
@@ -510,11 +388,6 @@ function applyChange(
   }
 }
 
-/**
- * Whether the workspace is no longer the organization project an
- * `addMcpAccount` was read for: main then writes nothing for it, chats
- * included, and the daemon answers `ownerChanged`.
- */
 export function mcpAccountAddOwnerChanged(
   config: WorkspaceConfigFile,
   change: Extract<WorkspacePluginsChange, { kind: 'addMcpAccount' }>,
@@ -529,12 +402,6 @@ export function mcpAccountAddOwnerChanged(
   );
 }
 
-/**
- * Why an `addMcpAccount` leaves the manifest as it is: the workspace is no
- * longer the organization project it was read for, or (with
- * `onlyIfNoneSelected`) it already picks one of the person's accounts of the
- * server. Null when it applies.
- */
 function skipsAddMcpAccount(
   config: WorkspaceConfigFile,
   change: Exclude<WorkspacePluginsChange, { kind: 'pruneMarketplace' }>,
@@ -549,21 +416,11 @@ function skipsAddMcpAccount(
     )
   )
     return 'alreadySelected';
-  // A legacy `account:<connectionId>` ref the read couldn't resolve may be
-  // one of their accounts of this server: never add a second beside it, and
-  // say so rather than call it a selection of this one.
   return hasLegacyAccountMcpRefs(config.defaultPluginSelections)
     ? 'unresolvedSelection'
     : null;
 }
 
-/**
- * A recommended connector's add on a project whose stored legacy account refs
- * main resolves (CAN-9911): decided on main's resolved read, as main's own add
- * did. A skip or no-op answers here and writes nothing; an add saves the
- * resolved defaults with the account added, in one daemon decision bound to
- * this read. `daemon`: no such ref, the daemon decides as it reads.
- */
 export type LegacyMcpAccountAdd =
   | { readonly kind: 'daemon' | 'unchanged' }
   | {
@@ -572,9 +429,7 @@ export type LegacyMcpAccountAdd =
     }
   | {
       readonly kind: 'save';
-      /** The defaults main's read resolves the stored ones to. */
       readonly resolved: ChatTabPluginSelections;
-      /** Those defaults with the account added, saved in one decision. */
       readonly next: ChatTabPluginSelections;
     };
 
@@ -592,18 +447,11 @@ export async function prepareLegacyMcpAccountAdd(
     : { kind: 'save', resolved: view.resolved, next };
 }
 
-/**
- * The default selections an `addMcpAccount` would leave, or null when it
- * writes nothing. Main normalizes the project's chats against it before the
- * daemon decides the add (CAN-9911).
- */
 export function mcpAccountAddSelections(
   config: WorkspaceConfigFile,
   change: Extract<WorkspacePluginsChange, { kind: 'addMcpAccount' }>,
 ): ChatTabPluginSelections | null {
   if (skipsAddMcpAccount(config, change) !== null) return null;
-  // The stored selections, not a rebuilt copy: every other field they hold
-  // (unresolved capabilities included) is kept as it is.
   const current =
     config.defaultPluginSelections ??
     normalizeDefaultPluginSelections(undefined);
@@ -636,7 +484,6 @@ function validateChange(change: WorkspacePluginsChange): void {
     }
     case 'selectRecommended':
     case 'replaceMcpServerRefs':
-    case 'removeSelections':
     case 'applyMcpScopeAccounts':
       return;
     case 'addMcpAccount': {
@@ -661,8 +508,6 @@ function validateChange(change: WorkspacePluginsChange): void {
       ];
       if (
         !ids.every((id) => typeof id === 'string' && id.trim().length > 0) ||
-        // Saved selections trim ids and drop a server id that is a path
-        // segment, so neither would match what is stored.
         !refIds.every((id) => id === id.trim()) ||
         serverId === '.' ||
         serverId === '..' ||
@@ -681,14 +526,6 @@ function validateChange(change: WorkspacePluginsChange): void {
   }
 }
 
-/**
- * The marketplace prune edits the raw manifest: a removed marketplace's refs
- * are dropped wherever they are saved in it, including fields this version
- * does not know, so it keeps the CAN-3800 raw-document write. Like every
- * other change it runs inside the workspace's write queue and refuses a
- * missing or unreadable manifest. Inside a keyed decision the cache refresh
- * follows the commit.
- */
 async function pruneMarketplace(
   workspaceId: string,
   marketplaceId: string,
@@ -728,10 +565,6 @@ async function pruneMarketplace(
   );
 }
 
-/**
- * The guarded manifest read-modify-write of a config-level change. A user
- * change runs it inside its commit scope; the server move runs it alone.
- */
 async function updatePluginsConfig(
   workspaceId: string,
   change: Exclude<WorkspacePluginsChange, { kind: 'pruneMarketplace' }>,
@@ -763,8 +596,6 @@ async function updatePluginsConfig(
       },
       {
         shouldWrite: (result): boolean => result.written,
-        // A change landed after this read refuses the commit as stale; the
-        // decision-only retry applies the change again to the new manifest.
         commitAgainstRead: true,
       },
     );
@@ -782,7 +613,6 @@ const isPluginsRefusal = (error: unknown): boolean =>
 const runPluginsDecision =
   createW5SingleDecisionOperation<WorkspacePluginsSource>(isPluginsRefusal);
 
-/** The runner for one call: a wire call's receipts name its principal. */
 function pluginsRunner(
   wire: W5WireDecisionCall<never> | undefined,
 ): typeof runPluginsDecision {
@@ -794,10 +624,6 @@ function pluginsRunner(
     : runPluginsDecision;
 }
 
-/**
- * The fingerprinted parameters of a keyed user change: the fields it applies,
- * with the default selections in their persisted shape.
- */
 function userChangeParameters(change: WorkspacePluginsUserChange): unknown {
   if (change.kind === 'addMcpAccount') {
     return {
@@ -843,60 +669,26 @@ function userChangeParameters(change: WorkspacePluginsUserChange): unknown {
   };
 }
 
-/**
- * A replay's rule for a removed manifest: the default selections its
- * decision left, and the session revision when its refresh became owed.
- */
 interface ReplayRule {
   defaultPluginSelections: ChatTabPluginSelections | undefined;
   revision: number;
 }
 
-/** A replay's reconcile; see {@link reconcilePluginDefaults}. */
 interface ReplayedReconcile {
-  /** Null when its own attempt owes no refresh. */
   owed: ReplayRule | null;
 }
 
-/**
- * What an inline reconcile owes: a plain read, or a replay's. Past its bound
- * the background owes it instead, until a read of the manifest decides it.
- */
 interface ReconcileHandOff {
-  /** A replay keeps its removed-manifest rule; absent, a plain reconcile. */
   replayed?: ReplayedReconcile;
-  /** A keyed attempt's owed refresh, settled once a read decides it. */
   owedRefresh?: { receipt: string; entry: OwedRefreshEntry };
 }
 
-/**
- * Who reads: an inline caller with what it owes, or a background run with
- * the unkeyed failure it settles.
- */
 type ReconcileReader =
   | { kind: 'inline'; handOff: ReconcileHandOff }
   | { kind: 'background'; settling: Settles };
 
-/**
- * `decided`: a read of the manifest, present or removed, decided it.
- * `undecided`: an unreadable or failed read decided nothing. `exhausted`: a
- * bounded reconcile ran out before any read decided.
- */
 type PluginDefaultsReconcileOutcome = 'decided' | 'undecided' | 'exhausted';
 
-/**
- * Reconciles the cached project plugin layer with the manifest when the
- * manifest writer's post-commit refresh may have been dropped: the session
- * revision advances only if the layer differs from what was served, so a
- * replay repeats nothing. It never fails the caller: the cached entry is
- * dropped either way, except by a replay read that finds the manifest
- * removed. Its decision found the manifest, so a deletion removed it since
- * and refreshes for the removal; the replay drops and advances only for a
- * refresh its attempt may have dropped (`owed`) with no advance since.
- *
- * The read also decides every hand-off that joined before it loaded (see
- * {@link composeRead}), whether the reader is inline or a background run.
- */
 async function reconcilePluginDefaults(
   workspaceId: string,
   reader: ReconcileReader,
@@ -913,7 +705,6 @@ async function reconcilePluginDefaults(
         getWorkspaceManifestRepository().serialize(workspaceId, work),
       committing: () =>
         w5CommitsSettling(w5RecordReadPaths.manifest(workspaceId)),
-      // The read `readProjectPluginDefaults` serves.
       load: async () => {
         const read = composeRead(workspaceId, reader);
         loadedAt = read.loadedAt;
@@ -953,15 +744,6 @@ async function reconcilePluginDefaults(
 
 const inlineReconcileBound = INLINE_PROJECT_PLUGIN_DEFAULTS_RECONCILE_BOUND;
 
-/**
- * The reconcile of a caller that waits for it (CAN-4409 D1): a keyed failure
- * with its key still reserved, a replay, a Cowork settings decision or a W5e
- * commit event, each holding a response or later events. It waits within
- * {@link INLINE_PROJECT_PLUGIN_DEFAULTS_RECONCILE_BOUND}, then hands what it
- * owes to the background and marks the layer unsettled, so chat reads serve
- * the manifest and request a reconcile until a read decides. Resolves to
- * whether a read decided it inline.
- */
 async function reconcilePluginDefaultsInline(
   workspaceId: string,
   handOff: ReconcileHandOff,
@@ -976,14 +758,6 @@ async function reconcilePluginDefaultsInline(
   return outcome === 'decided';
 }
 
-/**
- * The same reconcile for another keyed manifest decision that may change the
- * plugin layer (`core.workspace.cowork.update`'s preset-derived defaults): a
- * failed attempt (`replayed: false`) or a replay. Its outcome carries no
- * selections, so a replay that finds the manifest removed leaves the
- * removal to its remover. Resolves to whether a read decided it within the
- * inline bound; past it, the background decides.
- */
 export function reconcileManifestPluginDefaults(
   workspaceId: string,
   replayed: boolean,
@@ -994,17 +768,6 @@ export function reconcileManifestPluginDefaults(
   );
 }
 
-/**
- * A daemon save or uncertain reply, before it answers: chat reads use the
- * manifest until a reconcile settles the layer. The commit event's reconcile
- * normally settles it (CAN-10387); with no event after the mark (a replay,
- * or an event that came first), the first chat read runs the owed one.
- *
- * `layerMayHaveChanged` advances the defaults revision now, so its consumers
- * (Home discovery's cache, provider session signatures) miss before the save
- * answers, as the inline reconcile this replaced made them. It may advance for
- * a save that changed nothing; that costs one session recreation.
- */
 export function markDaemonPluginDefaultsUnsettled(
   workspaceId: string,
   layerMayHaveChanged: boolean,
@@ -1017,7 +780,6 @@ export function markDaemonPluginDefaultsUnsettled(
   joinOwedReconcile(workspaceId, {});
 }
 
-/** The settings save retains its main-owned telemetry on either route. */
 export async function recordWorkspacePluginDefaultsSave(
   workspaceId: string,
 ): Promise<void> {
@@ -1029,30 +791,17 @@ export async function recordWorkspacePluginDefaultsSave(
   });
 }
 
-/**
- * A failed removal may already have applied. Bypass the cached layer until an
- * authoritative manifest read reconciles it, including an absent manifest.
- * Unreadable storage leaves the hand-off owed for later reads to retry.
- */
 export function reconcileWorkspaceRemovalPluginDefaults(
   workspaceId: string,
 ): void {
   reconcileHandOffInBackground(workspaceId, {});
 }
 
-/**
- * Receipts of keyed attempts of this process that failed after staging and
- * whose reconcile decided nothing, so the refresh of a decision that landed
- * may still be owed, with the project revision at the failure. The cached
- * layer and revision it protects are process-local too. Each entry is its
- * own object, so a late settle never clears a newer failure's entry.
- */
 interface OwedRefreshEntry {
   since: number;
 }
 const refreshPossiblyOwed = new Map<string, OwedRefreshEntry>();
 
-/** Clears `entry` unless a newer failure of the key replaced it. */
 function settleOwedRefresh(
   receipt: string,
   entry: OwedRefreshEntry | undefined,
@@ -1061,24 +810,17 @@ function settleOwedRefresh(
     refreshPossiblyOwed.delete(receipt);
 }
 
-/**
- * One keyed or revision-checked change: one decision over the manifest, its
- * optional workspace revision and its optional receipt, staged by `stage`.
- */
 async function runKeyedPluginsChange(input: {
   workspaceId: string;
   source: WorkspacePluginsSource;
   idempotencyKey: string | undefined;
   expectedRevision: number | undefined;
-  /** The fingerprinted parameters, without the key or revision. */
   parameters: () => unknown;
   stage: () => Promise<WorkspacePluginsUpdateOutcome>;
-  /** The registered operation's wire call (W7b-1c). */
   wire?: W5WireDecisionCall<WorkspacePluginsUpdateOutcome>;
 }): Promise<WorkspacePluginsUpdateOutcome> {
   const { workspaceId, expectedRevision, idempotencyKey, wire } = input;
   const resource: W5Resource = { kind: 'workspace', workspaceId };
-  // A wire call's receipt is its principal's, apart from the host's.
   const receipt =
     idempotencyKey === undefined
       ? undefined
@@ -1097,12 +839,10 @@ async function runKeyedPluginsChange(input: {
       parameters: input.parameters,
       storage: [WORKSPACE_MANIFEST_STORAGE],
     },
-    // A missing or unreadable manifest is refused in the write queue.
     () => Promise.resolve(),
     wireW5Decode(decodeOutcome, wire),
     async (_admitted, options, save) => {
       executed = true;
-      // A key that runs again never landed a decision before.
       if (receipt !== undefined) refreshPossiblyOwed.delete(receipt);
       let staged = false;
       async function stageWorkspacePlugins(): Promise<WorkspacePluginsUpdateOutcome> {
@@ -1126,16 +866,11 @@ async function runKeyedPluginsChange(input: {
           stageWorkspacePlugins,
         );
       } catch (error) {
-        // A failure after staging other than a refused decision may follow a
-        // landed write whose post-commit refresh was dropped with the scope.
         if (
           staged &&
           !(error instanceof W5RevisionConflictError) &&
           !(error instanceof W5FileWriteRefusedError)
         ) {
-          // Reads recover the commit log first, so a read that decided
-          // followed any landing of this decision. Owed until one decides;
-          // the key stays reserved meanwhile, so no replay reads the entry.
           const owed: OwedRefreshEntry = {
             since: getProjectPluginDefaultsRevision(workspaceId),
           };
@@ -1154,8 +889,6 @@ async function runKeyedPluginsChange(input: {
     },
   );
   if (executed || receipt === undefined) return outcome;
-  // A replay runs no writer, and its decision may have landed without the
-  // refresh (a lost response), possibly after a read cached the old layer.
   const owed = refreshPossiblyOwed.get(receipt);
   if (
     await reconcilePluginDefaultsInline(workspaceId, {
@@ -1175,16 +908,11 @@ async function runKeyedPluginsChange(input: {
   return outcome;
 }
 
-/**
- * A default selections or recommendation change. Chat normalization runs in
- * the manifest writer before the decision.
- */
 async function updateUserChange(
   request: WorkspacePluginsUserChangeRequest,
   wire: W5WireDecisionCall<WorkspacePluginsUpdateOutcome> | undefined,
 ): Promise<WorkspacePluginsUpdateOutcome> {
   const { workspaceId, change, expectedRevision, idempotencyKey } = request;
-  // Nothing to decide with the write: the plain manifest write, as before.
   if (idempotencyKey === undefined && expectedRevision === undefined)
     return updatePluginsConfig(workspaceId, change);
   return runKeyedPluginsChange({
@@ -1198,48 +926,23 @@ async function updateUserChange(
   });
 }
 
-/**
- * Workspaces with an unkeyed change of this process that failed after it may
- * have written (a lost response), each with the sequence of its latest such
- * failure. No receipt replays an unkeyed change, and its decision may apply
- * after the failure's own reconcile or while that reconcile cannot read the
- * manifest. Until the next change of the workspace that succeeds reconciles
- * again, chat reads skip the cached layer and request a reconcile when they
- * find a layer other than the one served. Process-local, like the cached
- * layer and revision.
- */
 const unkeyedOutcomeUnknown = new Map<string, number>();
 let unkeyedFailures = 0;
 
-/**
- * A failure sequence the reconcile settles once it decides, if it is still
- * the workspace's latest; null settles none.
- */
 type Settles = number | null;
 
 function laterSettles(a: Settles, b: Settles): Settles {
   return a === null ? b : b === null ? a : Math.max(a, b);
 }
 
-/**
- * Each workspace's background reconcile, with what a rerun requested while
- * it runs settles. Requests while it runs coalesce into one rerun after it.
- */
 const backgroundReconciles = new Map<string, { rerun?: Settles }>();
 
-/** A keyed hand-off's owed refresh and its replay's rule, until a read decides it. */
 interface OwedReconcileRow {
   entry: OwedRefreshEntry;
   joined: number;
   rule?: ReplayRule;
 }
 
-/**
- * What hand-offs of one workspace still owe, until a read decides them: the
- * latest plain and replay joins, and each receipt's latest keyed join. One
- * record per workspace, with no key: whatever joined before a deciding read
- * loaded is decided by it (see {@link composeRead}).
- */
 interface OwedReconciles {
   plain?: number;
   replay?: number;
@@ -1248,22 +951,8 @@ interface OwedReconciles {
 
 const owedReconciles = new Map<string, OwedReconciles>();
 
-/** Hand-offs of this process so far: each join's sequence. */
 let reconcileJoins = 0;
 
-/**
- * The read a reconcile makes, chosen as it loads: a plain read if its reader
- * owes one, or a plain hand-off or (in a background run) an unkeyed failure
- * is owed; otherwise a replay's, with its own rule and each owed receipt's.
- *
- * One read covers every hand-off that joined before it loaded. At one
- * revision a plain read advances whenever any replay rule would: a removed
- * manifest reads as the empty layer, which advances for any non-empty or
- * mixed layer served, a superset of each rule's condition. Its first advance
- * disarms every rule owed at the earlier revision. So nothing keys the
- * record: reordered selections, an omitted or empty field, or a revision
- * passed since cannot split it.
- */
 function composeRead(
   workspaceId: string,
   reader: ReconcileReader,
@@ -1279,18 +968,12 @@ function composeRead(
   const replayRules: ReplayRule[] = [];
   const own = reader.kind === 'inline' && reader.handOff.replayed?.owed;
   if (own) replayRules.push(own);
-  // A settled or replaced entry owes nothing, nor does its rule.
   for (const [receipt, row] of owed?.rows ?? [])
     if (row.rule && refreshPossiblyOwed.get(receipt) === row.entry)
       replayRules.push(row.rule);
   return { loadedAt, replayRules };
 }
 
-/**
- * After a read that decided: settles the hand-offs that joined before it
- * loaded and, in a background run, the unkeyed failure it settles if still
- * the latest. With neither left, the layer settles.
- */
 function settleDecided(
   workspaceId: string,
   reader: ReconcileReader,
@@ -1326,10 +1009,6 @@ function settleDecided(
     projectPluginLayerSettled(w5RecordReadPaths.manifest(workspaceId));
 }
 
-/**
- * Chat reads skip the cached layer and request a background reconcile; one
- * that reads the manifest also retries the hand-offs still owed.
- */
 function markLayerUnsettled(workspaceId: string): void {
   projectPluginLayerUnsettled(
     w5RecordReadPaths.manifest(workspaceId),
@@ -1338,11 +1017,6 @@ function markLayerUnsettled(workspaceId: string): void {
   );
 }
 
-/**
- * Hand-offs a read left owed (an unreadable manifest, a failed read or run)
- * get no run of their own. A read that finds the manifest readable starts
- * one, so neither they nor the unsettled mark outlive the fault.
- */
 function retryHandOffs(workspaceId: string): void {
   if (owedReconciles.has(workspaceId)) reconcileInBackground(workspaceId, null);
 }
@@ -1355,11 +1029,6 @@ function reconcileHandOffInBackground(
   reconcileInBackground(workspaceId, null);
 }
 
-/**
- * Records what a hand-off owes and marks the layer unsettled. A readable chat
- * read of the unsettled layer then requests the owed reconcile; a mark with
- * nothing owed would never clear.
- */
 function joinOwedReconcile(
   workspaceId: string,
   handOff: ReconcileHandOff,
@@ -1372,7 +1041,6 @@ function joinOwedReconcile(
   owedReconciles.set(workspaceId, owed);
   if (handOff.replayed) owed.replay = joined;
   else owed.plain = joined;
-  // Settling any entry but the receipt's current one changes nothing.
   for (const [receipt, row] of owed.rows)
     if (refreshPossiblyOwed.get(receipt) !== row.entry)
       owed.rows.delete(receipt);
@@ -1389,11 +1057,6 @@ function joinOwedReconcile(
   markLayerUnsettled(workspaceId);
 }
 
-/**
- * One background run: one read when anything is owed (a request made after
- * everything settled owes none), chosen as it loads, so a run owed only
- * replays makes no plain read, which would advance for a removal.
- */
 async function reconcileOwed(
   workspaceId: string,
   settling: Settles,
@@ -1407,11 +1070,6 @@ async function reconcileOwed(
   await reconcilePluginDefaults(workspaceId, { kind: 'background', settling });
 }
 
-/**
- * Starts the reconcile off the caller's path: it waits for other commits of
- * the manifest to finish their post-commit work, which has no time limit and
- * may be the caller's own. Each run also reconciles the pending hand-offs.
- */
 function reconcileInBackground(workspaceId: string, settles: Settles): void {
   const running = backgroundReconciles.get(workspaceId);
   if (running) {
@@ -1434,7 +1092,6 @@ function reconcileInBackground(workspaceId: string, settles: Settles): void {
           next = state.rerun;
         }
       } catch (error) {
-        // The mark stays set, so a later request reconciles again.
         logMainProcessWarn(
           '[workspace-plugins] background plugin defaults reconcile failed',
           { workspaceId, error },
@@ -1446,7 +1103,6 @@ function reconcileInBackground(workspaceId: string, settles: Settles): void {
   )();
 }
 
-/** Refusals that prove the change wrote nothing. */
 function refusedBeforeWriting(error: unknown): boolean {
   return (
     error instanceof WorkspacePluginsRefusedError ||
@@ -1455,12 +1111,6 @@ function refusedBeforeWriting(error: unknown): boolean {
   );
 }
 
-/**
- * Runs one change, reconciling the cached plugin layer in the background
- * after an unkeyed failure that may have written (CAN-4417) and after the
- * next change that follows it. Inside another commit scope its owner settles
- * the outcome.
- */
 async function withUnkeyedOutcomeReconcile(
   workspaceId: string,
   unkeyed: boolean,
@@ -1468,14 +1118,11 @@ async function withUnkeyedOutcomeReconcile(
 ): Promise<WorkspacePluginsUpdateOutcome> {
   if (currentW5CommitScope()) return run();
   const owed = unkeyedOutcomeUnknown.get(workspaceId);
-  // A hand-off whose background read could not decide (an unreadable
-  // manifest) is retried by the next change, like an unkeyed failure.
   const handedOff = owedReconciles.has(workspaceId);
   let outcome: WorkspacePluginsUpdateOutcome;
   try {
     outcome = await run();
   } catch (error) {
-    // Its post-commit refresh may have run before the decision applied.
     if (unkeyed && !refusedBeforeWriting(error)) {
       unkeyedFailures += 1;
       unkeyedOutcomeUnknown.set(workspaceId, unkeyedFailures);
@@ -1484,18 +1131,11 @@ async function withUnkeyedOutcomeReconcile(
     }
     throw error;
   }
-  // Its manifest read recovered the commit log first, after the earlier
-  // decision applied or was lost.
   if (owed !== undefined || handedOff)
     reconcileInBackground(workspaceId, owed ?? null);
   return outcome;
 }
 
-/**
- * The keyed marketplace prune of one workspace: its key is derived from the
- * fan-out request ID and the workspace (A25(b)); there is no expected
- * revision.
- */
 async function updatePruneMarketplace(
   workspaceId: string,
   marketplaceId: string,
@@ -1514,40 +1154,6 @@ async function updatePruneMarketplace(
   });
 }
 
-/**
- * The typed in-process `core.workspace.plugins.update` boundary (CAN-3817):
- * every change of one workspace's default plugin selections, turned-off
- * global selections and recommendation opt-outs, from the settings dialogs
- * (`workspace:save-default-plugins`, `project:save-default-plugins`),
- * recommended plugin selection (`recommended-plugins:apply`), the MCP server
- * move (`mcp-servers:rewrite-refs`), marketplace removal, and a fork's
- * capability install adding its skills (`selectRecommended`) and its
- * compensation removing them again (`removeSelections`).
- *
- * The change is applied to the manifest read inside the workspace's write
- * queue, so a repository, ownership or other settings change committed in the
- * meantime is never erased, and every other field, known or not, is kept. A
- * missing manifest is refused rather than created, and an unreadable one is
- * left as it is. A change of the default selections still runs the one-time
- * chat normalization first and refreshes the cached project plugin layer
- * after the commit (the manifest writer does both).
- *
- * `setDefaults` and `selectRecommended` check an optional workspace revision
- * and key in the same commit (CAN-4409); without either they keep the plain
- * manifest write. Normalization precedes that decision, so a refusal after
- * it releases the key and the retry normalizes again, which leaves already
- * normalized chats alone; a normalization failure leaves a keyed attempt
- * recovery-required. A marketplace prune given its fan-out's request ID is
- * keyed per workspace (CAN-4717); the server move, unkeyed prune and selection
- * removal stay on their own paths. An unkeyed change that fails after it may
- * have written reconciles the cached plugin layer in the background, as does
- * the next change of that workspace that succeeds (CAN-4417); the writes are
- * unchanged. A keyed failure or replay reconciles inline within a bound,
- * then hands the rest to the background (CAN-4409 D1). The renderer's
- * settings and recommendation channels project the registered operation for
- * their user changes, and `wire` is its wire call (W7b-1c); every other
- * caller omits it.
- */
 export async function updateWorkspacePlugins(
   request: WorkspacePluginsUserChangeRequest,
   wire?: W5WireDecisionCall<WorkspacePluginsUpdateOutcome>,
@@ -1569,15 +1175,12 @@ export async function updateWorkspacePlugins(
 
   let run: () => Promise<WorkspacePluginsUpdateOutcome>;
   let unkeyed = true;
-  // Only the prune reads a fan-out request ID; it and the server move never
-  // read a key or revision.
   if (change.kind === 'pruneMarketplace') {
     const { fanOutRequestId } = request;
     if (fanOutRequestId === undefined) {
       run = (): Promise<WorkspacePluginsUpdateOutcome> =>
         pruneMarketplace(workspaceId, change.marketplaceId);
     } else {
-      // Only marketplace removal keys a prune, which fixes its receipt caller.
       if (
         typeof fanOutRequestId !== 'string' ||
         fanOutRequestId.length === 0 ||
@@ -1598,7 +1201,6 @@ export async function updateWorkspacePlugins(
   } else if (
     change.kind === 'replaceMcpServerRefs' ||
     change.kind === 'pruneInstalledItem' ||
-    change.kind === 'removeSelections' ||
     change.kind === 'applyMcpScopeAccounts'
   ) {
     run = (): Promise<WorkspacePluginsUpdateOutcome> =>
@@ -1607,8 +1209,6 @@ export async function updateWorkspacePlugins(
     unkeyed =
       request.idempotencyKey === undefined &&
       request.expectedRevision === undefined;
-    // Keyed or not, a refused decision wrote nothing, so it marks no
-    // unsettled state and normalizes again on the next attempt.
     run = (): Promise<WorkspacePluginsUpdateOutcome> =>
       runW5DecisionOnlyUnit('core.workspace.plugins.update', () =>
         updateUserChange({ ...request, change }, wire),
@@ -1617,8 +1217,6 @@ export async function updateWorkspacePlugins(
   const outcome = await withUnkeyedOutcomeReconcile(workspaceId, unkeyed, run);
 
   if (SETTINGS_SOURCES.has(source)) {
-    // Loaded on use: the marketplace prune runs this module inside the
-    // plugin service, which need not load the telemetry graph.
     await recordWorkspacePluginDefaultsSave(workspaceId);
   }
   return outcome;

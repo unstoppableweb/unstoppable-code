@@ -27,7 +27,6 @@ import {
   getTelemetryToolCategoryLabel,
 } from '@canopy/protocol/telemetry';
 
-/** Query-only spend projection: never persisted or emitted as a chat turn. */
 export interface DelegationStatisticsEvent extends Omit<
   UsageMetricEventBase,
   'type'

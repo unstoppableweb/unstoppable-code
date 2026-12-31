@@ -34,8 +34,6 @@ import {
 
 const noop = (): void => undefined;
 
-// -------------------------------------------------------------- Usage
-
 const METER_VALUES: readonly number[] = [0, 0.4, 12, 45, 69, 70, 89, 90, 100];
 
 export function UsageMeterSection(): JSX.Element {
@@ -201,8 +199,6 @@ export function UsageLimitSection(): JSX.Element {
   );
 }
 
-// ------------------------------------------------------ Wake + workflow
-
 const WAKE_REASONS: readonly WakeParkedReason[] = [
   'consecutive_limit',
   'daily_limit',
@@ -330,7 +326,6 @@ const QUEUED_WATCHER = {
 } as const;
 const QUEUED_WATCHER_TEXT = 'Watcher fired.\nPR #8482 “Batch sidebar resizing”';
 
-/** A fired watcher's message waiting behind the running turn. */
 function QueuedWatcherSection(): JSX.Element {
   return (
     <SpecimenPanel title="QueuedWatcherRow">
@@ -451,8 +446,6 @@ export function WorkflowSection(): JSX.Element {
   );
 }
 
-// ---------------------------------------------- Uninstall + update marker
-
 type UninstallCase = 'ok' | 'message' | 'reject' | 'verb';
 
 export function UninstallSection(): JSX.Element {
@@ -500,8 +493,6 @@ export function UninstallSection(): JSX.Element {
     </SpecimenPanel>
   );
 }
-
-// -------------------------------------------------------------- Tooltips
 
 export function TooltipHandoffSection(): JSX.Element {
   const row = (

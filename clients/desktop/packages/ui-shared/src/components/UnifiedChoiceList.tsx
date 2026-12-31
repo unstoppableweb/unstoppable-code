@@ -33,36 +33,22 @@ import { DelayedLoadingPlaceholder } from './DelayedLoadingPlaceholder';
 import type { UnifiedTableKind, UnifiedTableRow } from './UnifiedTable';
 
 export interface UnifiedChoiceListProps {
-  /** The same rows `UnifiedTable` takes; the list reads fewer of their fields. */
   rows: UnifiedTableRow[];
   selectedKeys: Set<string>;
   onToggle: (key: string) => void;
   loading?: boolean;
-  /** Mark the search as the initial focus target inside a picker dialog. */
   autoFocusSearch?: boolean;
-  /** Host renderer for desktop's resolved MCP logos. */
   renderMcpLogo?: (row: UnifiedTableRow) => ReactNode;
-  /**
-   * Mark only the rows with the session-replay block class, so a recorder
-   * keeps a same-size placeholder while the controls stay recorded.
-   */
   blockRowsFromReplay?: boolean;
-  /** What selecting means here; words only, never selection behavior. */
   selectionCopy?: SelectionTableCopy;
 }
 
 type SelectionFilter = 'all' | 'selected';
 
-/** One row: a name over one line of detail, plus the hairline above it. */
 const ROW_HEIGHT_PX = 55;
-/** Seven rows; the box keeps this height while a search narrows the list. */
 const LIST_HEIGHT_PX = 384;
 const ROW_SELECTOR = 'input[type="checkbox"]';
 const LIST_LABEL = 'Plugins, skills and MCP servers';
-/**
- * One 20px column for the kind glyph, a host's logo or the fallback monogram,
- * so every row's name starts on the same edge.
- */
 const LEADING_CLASS =
   'flex w-5 shrink-0 items-center justify-center fg-secondary';
 
@@ -73,7 +59,6 @@ const KIND_LABELS: Readonly<Record<UnifiedTableKind, string>> = {
   mcp: 'MCP server',
 };
 
-/** The Kind filter lists kinds in this order, and only the ones present. */
 const KIND_ORDER: readonly UnifiedTableKind[] = [
   'plugin',
   'skill',
@@ -81,14 +66,12 @@ const KIND_ORDER: readonly UnifiedTableKind[] = [
   'collection',
 ];
 
-/** A row's kind glyph; an MCP server's logo comes from the host. */
 const KIND_GLYPHS: Readonly<Partial<Record<UnifiedTableKind, JSX.Element>>> = {
   skill: <SkillIcon size="sm" />,
   plugin: <PluginsIcon size="sm" />,
   collection: <BundleIcon size="sm" />,
 };
 
-/** Plain rows the loading skeleton measures. */
 const SAMPLE_ROWS: ReadonlyArray<{
   readonly name: string;
   readonly detail: string;
@@ -125,7 +108,6 @@ function kindGlyph(
   );
 }
 
-/** Whether the row can be ticked or cleared, as `UnifiedTable` decides it. */
 function rowDisabled(row: UnifiedTableRow, selected: boolean): boolean {
   const toggleMode = row.toggleMode ?? 'normal';
   return (
@@ -135,11 +117,6 @@ function rowDisabled(row: UnifiedTableRow, selected: boolean): boolean {
   );
 }
 
-/**
- * The row's second line. A row that cannot be ticked, or that the provider
- * cannot run, says why there, since a tooltip alone would hide the reason;
- * every row has one line, so rows keep one height.
- */
 function rowDetail(row: UnifiedTableRow, disabled: boolean): string {
   if (row.toggleReason && (disabled || row.toggleMode === 'unsupported'))
     return row.toggleReason;
@@ -183,18 +160,6 @@ function UnifiedChoiceListSkeleton(): JSX.Element {
   );
 }
 
-/**
- * The short form of `UnifiedTable`, for picking plugins, skills, MCP servers
- * and collections in a dialog: a search, a selected filter, a kind filter and
- * a tick list of a name over one line. It leaves out the table's source and
- * date columns, the source filter, each plugin's capability list and View;
- * the full table on the Plugins page has those. The search still matches a
- * row's source and a plugin's capabilities.
- *
- * The list is always windowed, so a catalog of several hundred rows opens as
- * fast as a short one, and its box keeps one height while a search narrows
- * it, so the dialog around it does not resize.
- */
 export function UnifiedChoiceList({
   rows,
   selectedKeys,
@@ -211,8 +176,6 @@ export function UnifiedChoiceList({
   const [selectionFilter, setSelectionFilter] =
     useState<SelectionFilter>('all');
   const [kindFilter, setKindFilter] = useState<UnifiedTableKind | 'all'>('all');
-  // The last focused row, by key: an index would point at another row once a
-  // search or filter changes the list.
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -230,7 +193,6 @@ export function UnifiedChoiceList({
       })),
     ];
   }, [rows]);
-  // A reload that no longer lists a kind can't strand its filter.
   const shownKind = kindOptions.some((option) => option.value === kindFilter)
     ? kindFilter
     : 'all';
@@ -262,8 +224,6 @@ export function UnifiedChoiceList({
     entries.sort((left, right) => left.row.name.localeCompare(right.row.name));
     return entries;
   }, [rows]);
-  // Only the Selected filter reads the selection, so ticking a row under
-  // All does not rebuild the list.
   const filterKeys = selectionFilter === 'selected' ? selectedKeys : null;
   const filteredRows = useMemo(() => {
     const result: UnifiedTableRow[] = [];
@@ -290,14 +250,10 @@ export function UnifiedChoiceList({
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [query, selectionFilter, shownKind]);
 
-  // A search or filter change can drop the pending row for good, so it never
-  // steals focus later.
   useLayoutEffect(() => {
     pendingFocusRef.current = null;
   }, [filteredRows]);
 
-  // Focus follows a key press once its row has rendered: `scrollToIndex` runs
-  // first, so focus never lands on a row the virtualizer dropped.
   useLayoutEffect(() => {
     const pending = pendingFocusRef.current;
     if (pending === null) return;
@@ -315,7 +271,6 @@ export function UnifiedChoiceList({
     setActiveKey(target.key);
     pendingFocusRef.current = at;
     virtualizer.scrollToIndex(at);
-    // An already rendered row takes focus now; another when it renders.
     const row = scrollRef.current?.querySelector<HTMLElement>(
       `[data-index="${String(at)}"] ${ROW_SELECTOR}`,
     );
@@ -354,7 +309,6 @@ export function UnifiedChoiceList({
     setSearch('');
     setSelectionFilter('all');
     setKindFilter('all');
-    // The button leaves with the empty state; keep focus off the body.
     searchRef.current?.focus();
   };
 
@@ -363,8 +317,6 @@ export function UnifiedChoiceList({
       ? -1
       : filteredRows.findIndex((row) => row.key === activeKey);
   const preferredStop = activeAt === -1 ? 0 : activeAt;
-  // The virtualizer drops far-off rows; keep the tab stop on a rendered row
-  // so Tab still reaches the list after a scroll.
   const renderedRows = virtualizer.getVirtualItems();
   const tabStop = renderedRows.some((row) => row.index === preferredStop)
     ? preferredStop
@@ -422,7 +374,6 @@ export function UnifiedChoiceList({
           placeholder="Search…"
           aria-label="Search plugins, skills and MCP servers"
           data-dialog-initial-focus={autoFocusSearch ? 'true' : undefined}
-          // Escape keeps closing the dialog that hosts the list.
           clearOnEscape={false}
           onKeyDown={onSearchKeyDown}
           className="min-w-35 flex-1"
@@ -440,9 +391,6 @@ export function UnifiedChoiceList({
       <p role="status" className="sr-only">
         {status}
       </p>
-      {/* One height while it loads and whatever the filters leave, so the
-          dialog does not resize under the pointer; it gives way only in a
-          short window. */}
       <div className="flex min-h-40 shrink basis-96 flex-col">
         {showLoading ? (
           <UnifiedChoiceListSkeleton />

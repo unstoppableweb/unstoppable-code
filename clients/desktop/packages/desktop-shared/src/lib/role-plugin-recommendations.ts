@@ -32,15 +32,6 @@ function availableRecommendations(
   return recommendations;
 }
 
-/**
- * Resolve the saved roles against the active catalog, then remove installed
- * plugins from the result. If no saved-role pick exists in the catalog, use
- * the same default-role fallback as Getting Started.
- *
- * Installed names are filtered only after the role set is chosen. Installing
- * every relevant pick therefore empties Suggested instead of replacing the
- * completed role recommendations with unrelated fallback picks.
- */
 export function resolveRolePluginRecommendations(
   selectedRoles: readonly ProfileRoleId[] | null | undefined,
   availablePluginNames: Iterable<string>,

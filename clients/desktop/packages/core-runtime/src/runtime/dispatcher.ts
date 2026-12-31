@@ -43,6 +43,13 @@ import {
   canopyUnavailableError,
 } from './errors';
 import { refuseUnboundedArrays } from './array-bounds';
+import {
+  canopyScopedRefusal,
+  markCanopyScopedCall,
+  readCanopyScopedAccess,
+  type CanopyScopedAdmission,
+  type CanopyScopedItem,
+} from './scoped-access';
 import type {
   CanopyDispatcher,
   CanopyHandlerContext,
@@ -61,11 +68,10 @@ import type {
 } from './types';
 
 export const CANOPY_DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
-/** Shutdown aborts live calls this long before its deadline (CAN-9910). */
 const MAX_SHUTDOWN_ABORT_GRACE_MS = 250;
 const MAX_BUFFERED_STREAM_ITEMS = 1_024;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
-type AbortSource = 'caller' | 'deadline' | 'shutdown';
+type AbortSource = 'caller' | 'deadline' | 'shutdown' | 'revoked';
 type Definition =
   | CanopyQueryDefinition
   | CanopyInstructionDefinition
@@ -78,17 +84,10 @@ interface ActiveCall {
 interface PreparedCall {
   params: unknown;
   context: CanopyHandlerContext;
+  readonly scoped: CanopyScopedAdmission | undefined;
   deadlineAt: number | undefined;
   readonly abortSource: AbortSource | undefined;
-  /** A keyed handler called markDispatched before any abort (CAN-9199 S28). */
   readonly dispatched: boolean;
-  /**
-   * Ends the call. A call whose handler is still `running` (after an abort,
-   * or a stream ended during its setup) stays active until the handler
-   * stops, so a shutdown waits for it. With `releaseAtDeadline`, a deadline
-   * abort, already answered, frees the slot at once instead; the handler is
-   * still reported if it has not stopped by shutdown.
-   */
   finish(running?: Promise<unknown>, releaseAtDeadline?: boolean): void;
   abort(source: AbortSource): void;
 }
@@ -126,10 +125,6 @@ function validateRuntimeMaps(
     if (!Object.prototype.hasOwnProperty.call(definitions, name))
       throw new Error(`Canopy handler has no definition: ${name}`);
 }
-/**
- * The request's host execution, validated and frozen; refused on an operation
- * that does not accept it. Messages never carry a value (CAN-5496).
- */
 function hostExecutionFor(
   name: string,
   execution: unknown,
@@ -166,7 +161,6 @@ const HOST_EXECUTION_MEMBER_RULES: ReadonlyMap<
   { readonly operations: readonly string[]; readonly refusal: string }
 > = new Map(Object.entries(CANOPY_HOST_EXECUTION_MEMBER_OPERATIONS));
 
-/** The table row for an `_execution` member; undefined for any member it lacks (CAN-5771). */
 function hostExecutionMemberRule(
   member: string,
 ):
@@ -182,16 +176,9 @@ function retryForDefinition(
   if (definition?.idempotency === 'none') return { kind: 'never' };
   return { kind: 'same_request' };
 }
-/**
- * The answer to a keyed instruction abandoned after its handler sent it on
- * (CAN-9199 S28): it may still commit, so it is neither cancelled nor timed
- * out. Same wire shape as the client's outcome-unknown error.
- */
 function outcomeUnknownError(
   definition: Definition | undefined,
 ): CanopyOperationError {
-  // Some operations also answer a definitive refusal with unavailable/never.
-  // Distinguish the two only for contracts that declare the runtime code.
   const declared =
     definition &&
     canopyErrorSchemaDeclaresCode(
@@ -219,9 +206,6 @@ interface PreAdmissionProof {
   readonly payload: CanopyErrorPayload;
 }
 
-// A subclass keeps its identity too (a host's own refusal class, such as
-// the desktop Files route's outage refusal, is recognized by `instanceof`);
-// only an accessor `payload`, own or inherited, is rebuilt from the snapshot.
 const isPlainOperationError = (error: CanopyOperationError): boolean => {
   const descriptor = Object.getOwnPropertyDescriptor(error, 'payload');
   return (
@@ -231,10 +215,6 @@ const isPlainOperationError = (error: CanopyOperationError): boolean => {
   );
 };
 
-/**
- * A detached, deeply frozen copy of a validated payload: nothing that still
- * holds the original (a wrapper, a getter, the thrown error) can change it.
- */
 function frozenPayloadSnapshot(
   payload: CanopyErrorPayload,
 ): CanopyErrorPayload {
@@ -245,18 +225,10 @@ function frozenPayloadSnapshot(
     }
     return value;
   };
-  // A JSON round trip (the payload is validated JSON) shares nothing with the
-  // original, `details` included, and builds plain objects of this realm.
   const copy: unknown = JSON.parse(JSON.stringify(payload));
   return freeze(CanopyErrorPayloadSchema.parse(copy));
 }
 
-/**
- * Pins an operation error whose `payload` is a plain own data property to
- * one validated payload snapshot, keeping its identity and class; any other
- * error is rebuilt from the snapshot. Later reads,
- * by the translation or the transport, see exactly what was validated.
- */
 function pinOperationError(
   error: CanopyOperationError,
   snapshot: CanopyErrorPayload,
@@ -294,7 +266,6 @@ function readPreAdmissionToken(
   return candidate instanceof PreAdmissionToken ? candidate : undefined;
 }
 
-/** Attaches an opaque single-use per-invocation pre-admission token to `callOptions`. */
 export function attachDispatcherPreAdmissionToken<T extends object>(
   callOptions: T,
 ): readonly [T, CanopyPreAdmissionToken] {
@@ -305,17 +276,12 @@ export function attachDispatcherPreAdmissionToken<T extends object>(
   return [tagged, token];
 }
 
-/** Invalidates a pre-admission token once its invocation finishes. */
 export function releaseDispatcherPreAdmissionToken(
   token: CanopyPreAdmissionToken,
 ): void {
   activePreAdmissionTokens.delete(token);
 }
 
-/**
- * Consumes a single-use pre-admission proof bound to `token` and `method`,
- * returning the immutable payload snapshot recorded by `prepareCall`.
- */
 export function consumeDispatcherNotAdmittedError(
   error: unknown,
   token: CanopyPreAdmissionToken,
@@ -344,16 +310,11 @@ function abortError(
   source: AbortSource,
   definition: Definition,
 ): CanopyOperationError {
+  if (source === 'revoked') return canopyScopedRefusal();
   return source === 'deadline'
     ? canopyDeadlineExceededError(undefined, retryForDeadlineOp(definition))
     : canopyCancelledError();
 }
-/**
- * The error a handler failure is answered with: a keyed instruction's
- * transport-class retry becomes `same_idempotency_key`, and an error outside
- * the definition's schema becomes an internal error. Shared with the worker
- * executor receipts, which record the same answer the dispatcher sends.
- */
 export function translateCanopyHandlerError(
   definition: Definition,
   error: unknown,
@@ -390,7 +351,6 @@ export function translateCanopyHandlerError(
         { ...snapshot, kind: 'unavailable', retry: { kind: 'never' } },
         error.runtimeCause,
       );
-    // `base` is pinned to `snapshot`; any other candidate is freshly built.
     return definition.error.safeParse(
       normalized === base ? snapshot : normalized.payload,
     ).success
@@ -493,14 +453,12 @@ export function createCanopyDispatcher(
   let streamSequence = 0;
   const daemonEpoch = crypto.randomUUID();
   const activeCalls = new Set<ActiveCall>();
-  // Deadline-aborted calls whose handlers are still running: they hold no
-  // slot and no drain, but shutdown still reports them (CAN-9910).
   const releasedCalls = new Set<ActiveCall>();
+  const waitingOpens = new Set<() => void>();
   let shutdownPromise: Promise<void> | undefined;
   let resolveShutdown: (() => void) | undefined;
   const shutdownTimers: Array<ReturnType<typeof setTimeout>> = [];
   let shutdownDeadline: number | undefined;
-  // Handlers still running when shutdown ends are reported, never passed as drained.
   const resolveShutdownNow = (): void => {
     if (!resolveShutdown) return;
     for (const timer of shutdownTimers) clearTimeout(timer);
@@ -511,10 +469,7 @@ export function createCanopyDispatcher(
     if (operations.length > 0)
       try {
         options.onShutdownAbandoned?.(operations);
-      } catch {
-        // A failing report must not hold shutdown open.
-      }
-    // Reported once; a closed dispatcher keeps no record of them.
+      } catch {}
     releasedCalls.clear();
     resolveShutdown();
     resolveShutdown = undefined;
@@ -524,7 +479,6 @@ export function createCanopyDispatcher(
   };
   const abandonShutdown = (): void => {
     if (!resolveShutdown) return;
-    // Reached early by a late settlement too, so no live call misses its abort.
     for (const call of Array.from(activeCalls)) call.abort('shutdown');
     resolveShutdownNow();
   };
@@ -564,6 +518,8 @@ export function createCanopyDispatcher(
       throw error;
     }
     if (token !== undefined) activePreAdmissionTokens.delete(token);
+    const access = readCanopyScopedAccess(callOptions);
+    access?.assertReachable(name);
     if (!definition) throw canopyCapabilityUnavailableError();
     const metadataSchema =
       definition.kind === 'instruction'
@@ -589,18 +545,29 @@ export function createCanopyDispatcher(
     const parsedParams = safeParseCanopySchema(definition.params, params);
     if (!parsedParams.success)
       throw canopyInvalidArgumentError('Invalid operation parameters.');
-    // A core serves only its own ids, which are never qualified (CAN-7757).
     if (operationAddressesPairedComputer(parsedParams.data))
       throw canopyInvalidArgumentError('The parameters name another computer.');
     const parsedCaller = CanopyCallerDescriptorSchema.safeParse(
-      callOptions?.caller,
+      access ? access.caller : callOptions?.caller,
     );
     if (!parsedCaller.success) throw canopyUnauthenticatedError();
     const caller = parsedCaller.data;
     const grants = new Set(caller.grants);
-    if (definition.requiredGrants.some((grant) => !grants.has(grant)))
+    if (
+      !access &&
+      definition.requiredGrants.some((grant) => !grants.has(grant))
+    )
       throw canopyPermissionDeniedError();
     const sentMetadata: Readonly<Record<string, unknown>> = metadata.data;
+    if (
+      access &&
+      (execution !== undefined ||
+        CANOPY_HOST_RESERVED_METADATA.some(
+          (key) => sentMetadata[key] !== undefined,
+        ))
+    )
+      throw canopyScopedRefusal();
+    const scoped = access?.admit(name, parsedParams.data);
     for (const key of CANOPY_HOST_RESERVED_METADATA) {
       const grant = CANOPY_HOST_RESERVED_METADATA_GRANTS[key];
       if (
@@ -641,6 +608,8 @@ export function createCanopyDispatcher(
       once: true,
     });
     if (callOptions.signal?.aborted) activeCall.abort('caller');
+    const onRevoked = (): void => activeCall.abort('revoked');
+    scoped?.signal.addEventListener('abort', onRevoked, { once: true });
     if (deadlineAt !== undefined) {
       const scheduleDeadline = (): void => {
         const remaining = deadlineAt - Date.now();
@@ -673,9 +642,11 @@ export function createCanopyDispatcher(
         ? {}
         : { lease: Object.freeze({ leaseId: callOptions.lease.leaseId }) }),
     };
+    if (scoped) markCanopyScopedCall(context, scoped.call);
     return {
       params: parsedParams.data,
       context,
+      scoped,
       deadlineAt,
       get abortSource(): AbortSource | undefined {
         return abortSource;
@@ -686,13 +657,8 @@ export function createCanopyDispatcher(
       finish(running?: Promise<unknown>, releaseAtDeadline = false): void {
         if (deadlineTimer) clearTimeout(deadlineTimer);
         callOptions.signal?.removeEventListener('abort', onCallerAbort);
-        // Only a deadline is final here: a caller abort may be an upstream
-        // shutdown (a core cancelling its bundled worker's call), whose
-        // handlers keep the shutdown budget to stop.
+        scoped?.signal.removeEventListener('abort', onRevoked);
         if (running && releaseAtDeadline && abortSource === 'deadline') {
-          // The caller has its answer and the handler its abort: the call
-          // holds no slot, so a handler ignoring its abort cannot hold a
-          // shutdown drain. Shutdown still reports it while it runs.
           activeCalls.delete(activeCall);
           releasedCalls.add(activeCall);
           const release = (): void => {
@@ -703,8 +669,6 @@ export function createCanopyDispatcher(
           return;
         }
         const settle = (): void => {
-          // A call settling after the deadline, before its timer ran, is
-          // still reported as abandoned.
           if (
             shutdownDeadline !== undefined &&
             performance.now() >= shutdownDeadline
@@ -713,9 +677,6 @@ export function createCanopyDispatcher(
           activeCalls.delete(activeCall);
           finishShutdownIfDrained();
         };
-        // CAN-9910: the caller may have its answer while the handler (or a
-        // stream's setup) is still running, so the call stays active until
-        // it stops.
         if (running) void running.then(settle, settle);
         else settle();
       },
@@ -739,23 +700,20 @@ export function createCanopyDispatcher(
     });
     let call: PreparedCall | undefined;
     let running: Promise<unknown> | undefined;
-    // A handler already settled (a drained abort) is neither waited for nor
-    // reported.
     let handlerSettled = false;
     try {
       call = prepareCall(name, definition, params, callOptions, rejectAbort);
       const preparedCall = call;
       if (!handler) throw canopyCapabilityUnavailableError();
-      running = Promise.resolve().then(() =>
-        handler(preparedCall.params, preparedCall.context),
-      );
+      running = Promise.resolve().then(() => {
+        preparedCall.scoped?.call.assertLive();
+        return handler(preparedCall.params, preparedCall.context);
+      });
       const markSettled = (): void => {
         handlerSettled = true;
       };
       void running.then(markSettled, markSettled);
       const raw = await Promise.race([running, abortPromise]);
-      // The reply can land after the deadline but before its timer runs; a
-      // dispatched instruction may have committed, so that is unknown too.
       if (call.deadlineAt !== undefined && call.deadlineAt <= Date.now())
         throw call.dispatched
           ? outcomeUnknownError(definition)
@@ -767,11 +725,8 @@ export function createCanopyDispatcher(
         throw canopyCapabilityUnavailableError();
       const result = safeParseCanopySchema(definition.result, raw);
       if (!result.success) throw canopyInvalidHandlerResultError();
-      return result.data;
+      return call.scoped ? call.scoped.result(result.data) : result.data;
     } catch (error) {
-      // CAN-9912: an opted-in query or instruction answers its abort only
-      // once the handler has settled, so nothing it started outlives the
-      // caller's answer.
       if (running && drainOnAbort.has(name))
         await running.then(
           () => undefined,
@@ -783,8 +738,6 @@ export function createCanopyDispatcher(
         dispatcherNotAdmitted.has(error)
       )
         throw error;
-      // One validated, frozen snapshot of the handler's payload drives both
-      // the spoof check and the translation; the payload is read once.
       const rawParsed =
         error instanceof CanopyOperationError
           ? CanopyErrorPayloadSchema.safeParse(error.payload)
@@ -804,8 +757,6 @@ export function createCanopyDispatcher(
         : safeError instanceof CanopyOperationError
           ? safeError
           : canopyCapabilityUnavailableError();
-      // Once dispatched, a cancel or deadline the handler reports itself is
-      // no more definite than one the dispatcher observes.
       const p = translated.payload;
       const tracked = tracksOutcomeUnknown(definition);
       const spoofed = rawSpoofed || isSpoofedNotAdmittedPayload(p);
@@ -864,6 +815,18 @@ export function createCanopyDispatcher(
       ? definitions.streams[name]
       : undefined;
     const queue: CanopyStreamFrame<unknown, unknown>[] = [];
+    let liveness:
+      | WeakMap<CanopyStreamFrame<unknown, unknown>, () => boolean>
+      | undefined;
+    const withdrawn = (frame: CanopyStreamFrame<unknown, unknown>): boolean => {
+      const live = liveness?.get(frame);
+      if (!live) return false;
+      try {
+        return !live();
+      } catch {
+        return true;
+      }
+    };
     let wake: (() => void) | undefined;
     let terminal = false;
     let cleanup: (() => void) | void;
@@ -881,16 +844,15 @@ export function createCanopyDispatcher(
       cleanupDone = true;
       try {
         cleanup?.();
-      } catch {
-        // Cleanup runs after the terminal frame; a failure must not interrupt draining.
-      }
+      } catch {}
     };
-    // Tracked before the handler runs, so a stream cancelled even during its
-    // setup stays active until the setup settles (CAN-9910); shutdown still
-    // stops waiting at its deadline. Late cleanup runs on resolution.
     let settleSetup: () => void = () => undefined;
     const setupSettled = new Promise<void>((resolve) => {
       settleSetup = resolve;
+    });
+    let answerOpen: () => void = () => undefined;
+    const openAnswered = new Promise<void>((resolve) => {
+      answerOpen = resolve;
     });
     const finish = (): void => {
       if (finished || !callHolder.value) return;
@@ -906,22 +868,24 @@ export function createCanopyDispatcher(
       for (const listener of Array.from(listeners)) {
         try {
           listener({ ...frame, cursor: { ...frame.cursor } });
-        } catch {
-          // A failing push consumer must not interrupt the producer or other listeners.
-        }
+        } catch {}
       }
     };
     if (callOptions.onFrame) {
       consumption = 'push';
       listeners.add(callOptions.onFrame);
     }
+    const revoked = (): boolean =>
+      callHolder.value?.scoped?.call.live === false;
+    const withheld = (frame: CanopyStreamFrame<unknown, unknown>): boolean =>
+      frame.kind === 'item' && revoked();
     const drain = (): void => {
       if (draining) return;
       draining = true;
       try {
         while (listeners.size > 0 && queue.length > 0) {
           const frame = queue.shift();
-          if (frame) deliver(frame);
+          if (frame && !withheld(frame) && !withdrawn(frame)) deliver(frame);
         }
       } finally {
         draining = false;
@@ -942,6 +906,8 @@ export function createCanopyDispatcher(
     ): void => {
       if (terminal) return;
       terminal = true;
+      answerOpen();
+      if (revoked()) queue.length = 0;
       const cursor = { ...lastCursor };
       const frame = {
         kind: 'end' as const,
@@ -967,15 +933,14 @@ export function createCanopyDispatcher(
       finish();
       runCleanup();
     };
-    const call = prepareCall(name, definition, params, callOptions, (error) =>
+    const call = prepareCall(name, definition, params, callOptions, (error) => {
       end(
-        error.payload.kind === 'deadline_exceeded' ? 'error' : 'cancelled',
+        error.payload.kind === 'cancelled' ? 'cancelled' : 'error',
         error.payload,
-      ),
-    );
+      );
+    });
     callHolder.value = call;
     if (terminal) finish();
-    // Parsed before the handler runs so handler mutation of params cannot change it.
     const resumeCursor =
       typeof call.params === 'object' &&
       call.params !== null &&
@@ -983,26 +948,40 @@ export function createCanopyDispatcher(
         ? CanopyStreamCursorSchema.safeParse(call.params.cursor)
         : null;
     const acceptedCursor = resumeCursor?.success ? resumeCursor.data : null;
-    // An idle resumed stream ends at the caller's acknowledged position.
     if (acceptedCursor) lastCursor = { ...acceptedCursor };
     const emitWith = (
       item: unknown,
       assignCursor: () => CanopyStreamCursor | null,
       onCursorAssigned?: (cursor: CanopyStreamCursor) => void,
+      live?: () => boolean,
     ): CanopyStreamCursor | null => {
       if (terminal || call.context.signal.aborted) return null;
       const parsed = definition
         ? safeParseCanopySchema(definition.item, item)
         : undefined;
+      let seen: CanopyScopedItem = { kind: 'item', item: parsed?.data };
+      if (parsed?.success && call.scoped)
+        try {
+          seen = call.scoped.item(parsed.data);
+        } catch {
+          end('error', canopyScopedRefusal().payload);
+          return null;
+        }
       const cursor = parsed?.success ? assignCursor() : null;
       if (!parsed?.success || !cursor) {
         end('error', canopyInvalidHandlerResultError().payload);
         return null;
       }
-      // lastCursor stays private; consumers get copies so they cannot change ordering.
       lastCursor = cursor;
       onCursorAssigned?.({ ...cursor });
-      append({ kind: 'item', cursor: { ...cursor }, item: parsed.data });
+      if (seen.kind === 'skip') return { ...cursor };
+      const frame: CanopyStreamFrame<unknown, unknown> = {
+        kind: 'item',
+        cursor: { ...cursor },
+        item: seen.item,
+      };
+      if (live) (liveness ??= new WeakMap()).set(frame, live);
+      append(frame);
       if (queue.length > MAX_BUFFERED_STREAM_ITEMS)
         end('error', canopyStreamBufferExhaustedError().payload);
       return { ...cursor };
@@ -1011,7 +990,6 @@ export function createCanopyDispatcher(
       outcome: 'completed' | 'cancelled' | 'error',
       error?: CanopyErrorPayload,
     ): void => {
-      // Mirrors translateCanopyHandlerError: handler errors must match the operation's declared error schema.
       const declared =
         !error || !definition || definition.error.safeParse(error).success;
       end(
@@ -1027,6 +1005,7 @@ export function createCanopyDispatcher(
       emit(
         item: unknown,
         onCursorAssigned?: (cursor: CanopyStreamCursor) => void,
+        live?: () => boolean,
       ): CanopyStreamCursor | null {
         return emitWith(
           item,
@@ -1036,6 +1015,7 @@ export function createCanopyDispatcher(
             return nextCursor();
           },
           onCursorAssigned,
+          live,
         );
       },
       emitAt(
@@ -1043,10 +1023,8 @@ export function createCanopyDispatcher(
         item: unknown,
       ): CanopyStreamCursor | null {
         return emitWith(item, () => {
-          // The parsed copy detaches the accepted cursor from caller mutation.
           const parsed = CanopyStreamCursorSchema.safeParse(cursor);
           if (!parsed.success || cursorSource === 'allocated') return null;
-          // On resume, lastCursor starts as a private copy of the accepted cursor.
           if (
             (cursorSource === 'supplied' || acceptedCursor !== null) &&
             (parsed.data.daemonEpoch !== lastCursor.daemonEpoch ||
@@ -1104,7 +1082,12 @@ export function createCanopyDispatcher(
       settleSetup();
       onHandlerError(error);
     }
-    await Promise.resolve();
+    if (definition?.opensAfterSetup && state !== 'closed') {
+      waitingOpens.add(answerOpen);
+      void setupSettled.then(answerOpen);
+      await openAnswered;
+      waitingOpens.delete(answerOpen);
+    } else await Promise.resolve();
     return {
       requestId: call.context.requestId,
       openResult: { subscriptionId: call.context.requestId, acceptedCursor },
@@ -1122,7 +1105,7 @@ export function createCanopyDispatcher(
               });
             while (queue.length) {
               const frame = queue.shift();
-              if (!frame) continue;
+              if (!frame || withheld(frame) || withdrawn(frame)) continue;
               yield frame;
               if (frame.kind === 'end') return;
             }
@@ -1147,14 +1130,12 @@ export function createCanopyDispatcher(
   const shutdown = (): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
     state = 'closed';
+    for (const answerOpen of Array.from(waitingOpens)) answerOpen();
     shutdownPromise = new Promise<void>((resolve) => {
       resolveShutdown = resolve;
     });
     if (activeCalls.size === 0) finishShutdownIfDrained();
     else {
-      // One budget (CAN-9910), both timers armed now so a late abort never
-      // earns more time: abort live calls shortly before the deadline so
-      // cooperative handlers can stop, then stop waiting at the deadline.
       shutdownDeadline = performance.now() + shutdownTimeoutMs;
       shutdownTimers.push(
         setTimeout(() => {

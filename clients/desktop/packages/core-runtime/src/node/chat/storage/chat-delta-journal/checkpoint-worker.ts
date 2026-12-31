@@ -1,43 +1,23 @@
-/**
- * Off-thread worker for delta-journal checkpoint serialization, hashing, and
- * atomic staging writes (CAN-9870 / T5).
- *
- * Runs as a dependency-free inline `node:worker_threads` script so it works
- * identically across Electron main, the packaged core daemon (SEA), desktop
- * CLI, and Jest without requiring extra bundler sidecar entries.
- *
- * One worker session is scoped to a single checkpoint's staging phase (writing
- * any newly rolled-over archived segments plus the three staged index files)
- * and terminated cleanly in `finally`, so worker V8 heap is returned to the OS
- * immediately after large migrations and no idle thread or handle ever leaks.
- *
- * Large arrays/maps are streamed to the worker in bounded chunks with
- * `setImmediate` yields between chunks so neither `JSON.stringify` nor
- * `postMessage` structured cloning blocks the main event loop.
- */
 import { randomUUID } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { isRecord } from '../../../type-guards';
+import { mkdir, open, rename, rm } from '../confined-fs';
 import {
   estimateJsonBytes,
+  liveIndexSegmentFilePath,
   liveIndexSegmentsDirectory,
   type LiveIndexSegmentDescriptor,
   type PlannedArchivedSegment,
 } from './live-index-segments';
 
-/** Target structured-clone payload per `postMessage` chunk (48 KiB). */
 const STREAM_CHUNK_TARGET_BYTES = 48 * 1024;
-/** Upper bound on a single worker job before failing closed. */
 const WORKER_JOB_TIMEOUT_MS = 120_000;
 
 const CHECKPOINT_WORKER_SOURCE = `
 'use strict';
 const { parentPort } = require('node:worker_threads');
-const fs = require('node:fs');
 const crypto = require('node:crypto');
-const path = require('node:path');
 
 if (!parentPort) {
   throw new Error('Checkpoint worker requires a parentPort');
@@ -52,48 +32,20 @@ function defineProperty(target, key, value) {
   });
 }
 
-function writeBufferAtomic(tempPath, finalPath, buffer) {
-  let fd;
-  let renamed = false;
-  try {
-    fd = fs.openSync(
-      tempPath,
-      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
-      0o600,
-    );
-    let offset = 0;
-    while (offset < buffer.byteLength) {
-      const written = fs.writeSync(
-        fd,
-        buffer,
-        offset,
-        buffer.byteLength - offset,
-      );
-      if (written === 0) {
-        throw new Error('Unable to make progress writing checkpoint file');
-      }
-      offset += written;
-    }
-    fs.fsyncSync(fd);
-    fs.closeSync(fd);
-    fd = undefined;
-    fs.renameSync(tempPath, finalPath);
-    renamed = true;
-  } finally {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch {}
-    }
-    if (!renamed) {
-      try { fs.rmSync(tempPath, { force: true }); } catch {}
-    }
-  }
+function encodeJson(value) {
+  const text = JSON.stringify(value);
+  const bytes = Buffer.allocUnsafeSlow(Buffer.byteLength(text, 'utf8'));
+  bytes.write(text, 'utf8');
+  return bytes;
 }
 
 const segmentJobs = new Map();
 const indexJobs = new Map();
 
 function replyOk(jobId, payload) {
-  parentPort.postMessage({ type: 'result', jobId, ok: true, ...payload });
+  parentPort.postMessage({ type: 'result', jobId, ok: true, ...payload }, [
+    payload.bytes.buffer,
+  ]);
 }
 
 function replyError(jobId, error) {
@@ -111,9 +63,7 @@ parentPort.on('message', (msg) => {
     switch (msg.type) {
       case 'segment-begin': {
         segmentJobs.set(jobId, {
-          segmentsDir: msg.segmentsDir,
           sequence: msg.sequence,
-          tempNonce: msg.tempNonce,
           tabs: [],
           runtimeByChatId: {},
           runtimeIds: [],
@@ -157,11 +107,8 @@ parentPort.on('message', (msg) => {
           tabs: job.tabs,
           runtimeByChatId: job.runtimeByChatId,
         };
-        const bytes = Buffer.from(JSON.stringify(payload), 'utf8');
+        const bytes = encodeJson(payload);
         const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
-        const finalPath = path.join(job.segmentsDir, id + '.json');
-        const tempPath = finalPath + '.' + job.tempNonce + '.tmp';
-        writeBufferAtomic(tempPath, finalPath, bytes);
         const tabIds = [];
         for (let i = 0; i < job.tabs.length; i += 1) {
           tabIds.push(job.tabs[i].id);
@@ -170,27 +117,18 @@ parentPort.on('message', (msg) => {
           id,
           sha256,
           tabCount: job.tabs.length,
-          byteLength: bytes.byteLength,
           tabIds,
           runtimeIds: job.runtimeIds,
-          finalPath,
+          bytes,
         });
         break;
       }
       case 'index-write-small': {
-        const bytes = Buffer.from(JSON.stringify(msg.value), 'utf8');
-        const tempPath = msg.stagedPath + '.' + msg.tempNonce + '.tmp';
-        writeBufferAtomic(tempPath, msg.stagedPath, bytes);
-        replyOk(jobId, {
-          bytesWritten: bytes.byteLength,
-          path: msg.stagedPath,
-        });
+        replyOk(jobId, { bytes: encodeJson(msg.value) });
         break;
       }
       case 'index-begin': {
         indexJobs.set(jobId, {
-          stagedPath: msg.stagedPath,
-          tempNonce: msg.tempNonce,
           keyOrder: msg.keyOrder,
           scalarFields: msg.scalarFields,
           hasTabs: Boolean(msg.hasTabs),
@@ -244,13 +182,7 @@ parentPort.on('message', (msg) => {
             defineProperty(obj, key, job.scalarFields[key]);
           }
         }
-        const bytes = Buffer.from(JSON.stringify(obj), 'utf8');
-        const tempPath = job.stagedPath + '.' + job.tempNonce + '.tmp';
-        writeBufferAtomic(tempPath, job.stagedPath, bytes);
-        replyOk(jobId, {
-          bytesWritten: bytes.byteLength,
-          path: job.stagedPath,
-        });
+        replyOk(jobId, { bytes: encodeJson(obj) });
         break;
       }
       case 'abort': {
@@ -268,6 +200,29 @@ parentPort.on('message', (msg) => {
   }
 });
 `;
+
+async function writeBytesAtomic(
+  finalPath: string,
+  view: ArrayBufferView,
+): Promise<number> {
+  const bytes = Buffer.from(view.buffer, view.byteOffset, view.byteLength);
+  const temporary = `${finalPath}.${randomUUID()}.tmp`;
+  let renamed = false;
+  try {
+    const handle = await open(temporary, 'wx', 0o600);
+    try {
+      await handle.writeFile(bytes);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temporary, finalPath);
+    renamed = true;
+  } finally {
+    if (!renamed) await rm(temporary, { force: true });
+  }
+  return bytes.byteLength;
+}
 
 interface PendingWorkerJob {
   readonly resolve: (payload: Record<string, unknown>) => void;
@@ -304,10 +259,6 @@ export interface OffThreadStagedIndexResult {
   path: string;
 }
 
-/**
- * Per-checkpoint off-thread worker session. Call `close()` in a `finally`
- * block once all segments and staged index files for the checkpoint are done.
- */
 export class CheckpointWorkerSession {
   private readonly worker: Worker;
   private nextJobId = 1;
@@ -321,9 +272,6 @@ export class CheckpointWorkerSession {
       execArgv: [],
       name: 'chat-delta-journal-checkpoint',
     });
-    // Deliberately ref'd: the checkpoint awaits this worker, so an unref'd
-    // handle would let a headless host exit mid-checkpoint. `close()` always
-    // terminates it.
     this.worker.on('message', (message: unknown): void => {
       if (!isRecord(message) || message.type !== 'result') return;
       if (typeof message.jobId !== 'number') return;
@@ -385,8 +333,6 @@ export class CheckpointWorkerSession {
       resolveJob = resolve;
       rejectJob = reject;
     });
-    // A worker can reject while the producer yields between transfer chunks.
-    // Observe it immediately; the caller still receives the original rejection.
     result.catch(() => undefined);
     const timer = setTimeout(() => {
       if (this.pending.has(jobId)) {
@@ -406,19 +352,11 @@ export class CheckpointWorkerSession {
       clearTimeout(entry.timer);
       try {
         this.worker.postMessage({ type: 'abort', jobId });
-      } catch {
-        // Worker already gone.
-      }
+      } catch {}
     };
     return { jobId, result, abort };
   }
 
-  /**
-   * Stream a planned archived live-index segment to the worker in bounded
-   * chunks so neither serialization nor `postMessage` stalls the main event
-   * loop. The worker hashes, writes atomically to `.tmp`, calls `fsync`, and
-   * renames into `live-index-segments/<id>.json`.
-   */
   public async writeArchivedSegment(
     scopeDirectory: string,
     segment: PlannedArchivedSegment,
@@ -430,9 +368,7 @@ export class CheckpointWorkerSession {
       this.worker.postMessage({
         type: 'segment-begin',
         jobId,
-        segmentsDir,
         sequence: segment.sequence,
-        tempNonce: randomUUID(),
       });
       const runtimeById = new Map(segment.runtimeEntries);
       const sentRuntime = new Set<string>();
@@ -495,23 +431,24 @@ export class CheckpointWorkerSession {
         typeof response.id !== 'string' ||
         typeof response.sha256 !== 'string' ||
         typeof response.tabCount !== 'number' ||
-        typeof response.byteLength !== 'number' ||
+        !ArrayBuffer.isView(response.bytes) ||
         !isStringArray(response.tabIds) ||
-        !isStringArray(response.runtimeIds) ||
-        typeof response.finalPath !== 'string'
+        !isStringArray(response.runtimeIds)
       ) {
         throw new Error('Malformed archived segment response from worker');
       }
+      const finalPath = liveIndexSegmentFilePath(scopeDirectory, response.id);
+      const byteLength = await writeBytesAtomic(finalPath, response.bytes);
       return {
         descriptor: {
           id: response.id,
           sha256: response.sha256,
           tabCount: response.tabCount,
-          byteLength: response.byteLength,
+          byteLength,
           tabIds: response.tabIds,
           runtimeIds: response.runtimeIds,
         },
-        finalPath: response.finalPath,
+        finalPath,
       };
     } catch (error) {
       abort();
@@ -519,11 +456,6 @@ export class CheckpointWorkerSession {
     }
   }
 
-  /**
-   * Serialize and atomically write + `fsync` a staged checkpoint index file
-   * (`live-index.json.checkpoint`, `archive-index.json.checkpoint`, or
-   * `recovery-index.json.checkpoint`) in the worker thread.
-   */
   public async writeStagedIndex(
     stagedPath: string,
     value: unknown,
@@ -535,8 +467,6 @@ export class CheckpointWorkerSession {
         this.worker.postMessage({
           type: 'index-write-small',
           jobId,
-          stagedPath,
-          tempNonce: randomUUID(),
           value,
         });
       } else {
@@ -556,8 +486,6 @@ export class CheckpointWorkerSession {
           this.worker.postMessage({
             type: 'index-write-small',
             jobId,
-            stagedPath,
-            tempNonce: randomUUID(),
             value,
           });
         } else {
@@ -583,8 +511,6 @@ export class CheckpointWorkerSession {
           this.worker.postMessage({
             type: 'index-begin',
             jobId,
-            stagedPath,
-            tempNonce: randomUUID(),
             keyOrder,
             scalarFields,
             hasTabs: tabs !== undefined,
@@ -698,15 +624,12 @@ export class CheckpointWorkerSession {
       }
 
       const response = await result;
-      if (
-        typeof response.bytesWritten !== 'number' ||
-        typeof response.path !== 'string'
-      ) {
+      if (!ArrayBuffer.isView(response.bytes)) {
         throw new Error('Malformed staged index response from worker');
       }
       return {
-        bytesWritten: response.bytesWritten,
-        path: response.path,
+        bytesWritten: await writeBytesAtomic(stagedPath, response.bytes),
+        path: stagedPath,
       };
     } catch (error) {
       abort();

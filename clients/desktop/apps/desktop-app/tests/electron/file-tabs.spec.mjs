@@ -1,8 +1,3 @@
-// CAN-3224: real filesystem names must retain their identity through the
-// user's file-opening routes and durable tabs. No fs/platform mocks, no
-// checked-in case-pair fixture, and no live provider or network dependencies.
-// Run after the coordinated E2E build:
-// pnpm run test:electron:built file-tabs.spec.mjs --reporter=line
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
@@ -27,6 +22,7 @@ import {
 import { startExternalOpenCapture } from './fixtures/external-open-capture.mjs';
 import { closeCanopy, launchCanopy } from './launchCanopy.mjs';
 import { chatPanelLocator } from './panelHarness.mjs';
+import { seededWorktreeIdentity } from './seededWorktreeIdentity.mjs';
 import { seedWorktreeChat } from './seeders/index.mjs';
 
 const PROJECT_ID = 'demo-ts-pnpm-vite';
@@ -35,7 +31,6 @@ const CHAT_ID = 'filename-identity-chat';
 const FIXTURE_DIRECTORY = 'identity-fixtures';
 const SCOPE = { projectId: PROJECT_ID, worktreeId: WORKTREE_ID };
 
-/** Probe the very directory that will contain A.ts/a.ts, not the host label. */
 function isCaseSensitive(directory) {
   const upper = path.join(directory, 'Sensitivity.probe');
   const lower = path.join(directory, 'sensitivity.probe');
@@ -65,7 +60,6 @@ function seedIdentityFiles(names, casePair) {
     mkdirSync(directory, { recursive: true });
     if (casePair) {
       const sensitive = isCaseSensitive(directory);
-      // The curated Ubuntu lane must exercise this, never silently skip it.
       if (process.platform === 'linux') expect(sensitive).toBe(true);
       test.skip(
         !sensitive,
@@ -82,8 +76,6 @@ function seedIdentityFiles(names, casePair) {
       });
       return { name, relativePath, absolutePath, marker };
     });
-    // Git sees real files; intent-to-add exposes additions to the actual diff
-    // reader without making fixture commits or replacing any backend methods.
     execFileSync(
       'git',
       [
@@ -101,12 +93,7 @@ function seedIdentityFiles(names, casePair) {
     }
     const markdown = files
       .flatMap((file, index) => [
-        // Agent prose supports absolute workspace paths. Keep the initial
-        // slash and encode segments; do not broaden the renderer's URL-scheme
-        // policy to make file: links actionable in this filename golden.
         `[absolute-${index}](${file.absolutePath.split(path.sep).map(encodeURIComponent).join('/')})`,
-        // Encode EACH segment: %5C denotes a literal POSIX backslash, not a
-        // separator. The slash-neighbor fixture below detects accidental aliases.
         `[relative-${index}](./${file.relativePath.split('/').map(encodeURIComponent).join('/')})`,
       ])
       .join('\n\n');
@@ -161,7 +148,6 @@ async function selectWorktree(electronApp) {
   return window;
 }
 
-/** Escape for the selector only; never normalize, fold or rewrite the path. */
 async function exactPathRow(window, testId, relativePath, parent = window) {
   const escaped = await window.evaluate(
     (value) => CSS.escape(value),
@@ -190,10 +176,6 @@ async function openTree(window) {
   const toggle = window
     .getByTestId('file-tab-tree-toggle')
     .filter({ visible: true });
-  // The empty picker defaults to an OPEN tree. Before its panel has mounted,
-  // isVisible() returns false immediately; clicking the eventually-mounted
-  // toggle then closes that default tree. Wait for the controlling button and
-  // read its rendered state, rather than treating "not mounted" as "closed".
   await expect(toggle).toBeVisible();
   if ((await toggle.getAttribute('aria-pressed')) === 'false') {
     await toggle.click();
@@ -222,8 +204,6 @@ async function expectDurableIdentities(window, files) {
     })
     .toEqual(expected);
   const tabs = await canonicalFileTabs(window);
-  // Distinct case neighbors must retain distinct durable tab ids, not merely
-  // two labels referring to the same persisted identity.
   expect(
     new Set(tabs.filter((tab) => tab.filePath).map((tab) => tab.id)).size,
   ).toBe(files.length);
@@ -262,8 +242,6 @@ async function exerciseFileRoutes(window, files) {
       await expectFileContent(window, file, files);
 
       const currentTree = await openTree(window);
-      // Remove the filter and collapse the tree, so jump-to-file must really
-      // expand/reveal the current exact file rather than reuse a visible row.
       if (
         await currentTree.getByTestId('files-tree-search-close').isVisible()
       ) {
@@ -278,9 +256,6 @@ async function exerciseFileRoutes(window, files) {
       const jumpToFile = currentTree.getByTestId('files-tree-jump-to-file');
       await jumpToFile.click();
       await expect(revealed).toBeVisible();
-      // Embedded trees put Collapse all in a portalled overflow menu, not
-      // inline inside the tree. Reveal first also guarantees an expanded
-      // ancestor, so this action is enabled rather than already collapsed.
       await currentTree
         .getByRole('button', { name: 'File tree actions', exact: true })
         .click();
@@ -291,9 +266,6 @@ async function exerciseFileRoutes(window, files) {
       await jumpToFile.click();
       await expect(revealed).toBeVisible();
       await expect(revealed).toHaveAttribute('data-current-file', 'true');
-      // Embedded trees deliberately clear ordinary selection after opening
-      // a file (noteFileOpened). Use the real modifier-selection gesture to
-      // select this exact row without triggering that open/reset path.
       await expect(revealed).toHaveAttribute('aria-selected', 'false');
       await revealed.click({ modifiers: ['ControlOrMeta'] });
       await expect(revealed).toHaveAttribute('aria-selected', 'true');
@@ -305,9 +277,6 @@ async function exerciseFileRoutes(window, files) {
         'data-path',
         file.relativePath,
       );
-      // FileViewer keeps its raw body (and raw header) hidden while diff
-      // renders a separate alternate header outside data-testid=file-viewer.
-      // Select the visible control itself in BOTH modes, not the raw body.
       const diffToggle = window
         .getByTestId('file-viewer-view-diff')
         .filter({ visible: true });
@@ -340,9 +309,6 @@ async function exerciseFileRoutes(window, files) {
         await expect(link).toBeVisible();
         await link.click();
         await expectFileContent(window, file, files);
-        // Desktop ChatMarkdownLink exposes disabled=opening, not the shared
-        // TranscriptFileLinks state attribute. Return to the source chat so
-        // even an already-open target must complete without a resolver error.
         await window.getByTestId(`panel-tab-panel-chat-${CHAT_ID}`).click();
         await expect(link).toBeEnabled();
         await expect(
@@ -379,8 +345,6 @@ async function runIdentityFlow(names, casePair) {
     await closeCanopy(electronApp, userDataDir, { keepUserData: true });
     electronApp = undefined;
 
-    // A new process, not only a store read or renderer reload: history and
-    // all opened tabs must survive the durable serialization boundary.
     ({ electronApp } = await launchCanopy({ userDataDir }));
     window = await selectWorktree(electronApp);
     await expectDurableIdentities(window, files);
@@ -406,10 +370,6 @@ const SIDE_DOCS = [
   { relativePath: 'docs/doc-two.md', marker: 'side_view_doc_two_marker' },
 ];
 
-/**
- * Two chats, each linking one committed doc. The docs are committed on the
- * base branch too, so they are not changes that would open the Activity rail.
- */
 function seedWorktreeDocs() {
   const userDataDir = mkdtempSync(
     path.join(os.tmpdir(), 'canopy-file-side-view-'),
@@ -500,7 +460,6 @@ function serializedLeaves(node) {
   return node.children.flatMap((child) => serializedLeaves(child));
 }
 
-/** Each group's tabs, active tab and fold, from the live layout store. */
 async function liveGroups(window) {
   const layout = await window.evaluate(() =>
     window.__canopyPanelTestApi.getSerializedLayout(),
@@ -525,7 +484,6 @@ async function selectChat(window, chatTabId) {
     .toBe(`panel-chat-${chatTabId}`);
 }
 
-/** Opens a chat's linked doc and returns its file panel id. */
 async function openLinkedDoc(window, chatTabId, doc) {
   const link = chatPanelLocator(window, chatTabId).getByTestId(
     'chat-local-file-link',
@@ -550,12 +508,6 @@ async function openLinkedDoc(window, chatTabId, doc) {
 const EXTERNAL_CHAT_ID = 'external-deliverables-chat';
 const OBSIDIAN_LINK = 'obsidian://open?vault=Work&file=Q4%20plan';
 
-/**
- * A chat whose reply links a file inside its folder and deliverables outside
- * it (CAN-10318): a note with spaces in its folder and name, a missing file
- * and a script, plus app links. The outside files live in their own
- * temporary folder, never under the worktree or the app's data.
- */
 function seedExternalDeliverables() {
   const userDataDir = mkdtempSync(
     path.join(os.tmpdir(), 'canopy-external-link-'),
@@ -585,15 +537,12 @@ function seedExternalDeliverables() {
       encoding: 'utf8',
       mode: 0o755,
     });
-    // A note-shaped name that is really the script: the real file decides.
-    // Windows needs extra rights for symlinks, so it runs without this one.
     const scriptAlias =
       process.platform === 'win32'
         ? null
         : path.join(outsideRoot, 'Totally a note.md');
     if (scriptAlias !== null) symlinkSync(script, scriptAlias);
     const chart = path.join(outsideRoot, 'chart.png');
-    // A 1x1 transparent PNG, so a load that shouldn't happen would succeed.
     writeFileSync(
       chart,
       Buffer.from(
@@ -615,8 +564,6 @@ function seedExternalDeliverables() {
         : [`[outside-script-alias](${encoded(scriptAlias)})`]),
       `[obsidian-note](${OBSIDIAN_LINK})`,
       '[unsupported-action](obsidian://adv-uri?commandid=editor%3Adelete)',
-      // An image the reply names by file: URL never loads on its own, even
-      // a real one.
       `![outside-image](${pathToFileURL(chart).href})`,
     ].join('\n\n');
     seedWorktreeChat({
@@ -649,9 +596,130 @@ function seedExternalDeliverables() {
   }
 }
 
+const OLD_WORDS = 'Which order is first?';
+const NEW_WORDS = 'Which order is the last one?';
+
+async function sentToChat(electronApp) {
+  await electronApp.evaluate(({ ipcMain }) => {
+    const channel = 'chat:send-message';
+    globalThis.__sentFileComments = [];
+    ipcMain.removeHandler(channel);
+    ipcMain.handle(channel, (_event, request) => {
+      globalThis.__sentFileComments.push(request.text);
+    });
+  });
+  return () =>
+    electronApp.evaluate(
+      (_electron, words) =>
+        globalThis.__sentFileComments.map((text) =>
+          words.filter((each) => text.includes(each)),
+        ),
+      [OLD_WORDS, NEW_WORDS],
+    );
+}
+
+async function saveUnsentComment(window, file) {
+  await window.evaluate(
+    async ({ request, body }) => {
+      const { fileAnnotations } = window.api;
+      const document = await fileAnnotations.get(request);
+      const createdAt = '2026-12-26T09:00:00.000Z';
+      await fileAnnotations.save({
+        projectId: request.projectId,
+        worktreeId: request.worktreeId,
+        document: {
+          ...document,
+          commentThreads: [
+            {
+              id: 'unsent-thread',
+              status: 'open',
+              createdAt,
+              anchor: {
+                source: 'code',
+                side: 'new',
+                quote: '',
+                unanchored: true,
+              },
+              anchorState: 'matched',
+              comments: [
+                {
+                  id: 'unsent-comment',
+                  author: 'user',
+                  body,
+                  createdAt,
+                  staged: true,
+                },
+              ],
+            },
+          ],
+        },
+        baseCommentThreadIds: document.commentThreads.map(({ id }) => id),
+        expectedRevision: document.revision,
+      });
+    },
+    { request: file, body: OLD_WORDS },
+  );
+}
+
 test.describe('file tabs', () => {
-  // Each case drives several opening routes and a complete process relaunch.
   test.setTimeout(180_000);
+
+  test('a submit of file comments sends nothing while an edit is open, and then the new text', async () => {
+    const { userDataDir, demoSeed, files } = seedIdentityFiles(
+      ['orders.ts'],
+      false,
+    );
+    let electronApp;
+    try {
+      ({ electronApp } = await launchCanopy({ userDataDir }));
+      const window = await selectWorktree(electronApp);
+      await window.getByTestId(`panel-tab-panel-chat-${CHAT_ID}`).click();
+      await window
+        .getByTestId('chat-local-file-link')
+        .and(window.getByRole('button', { name: 'absolute-0', exact: true }))
+        .click();
+      await expectFileContent(window, files[0], files);
+      const file = {
+        projectId: PROJECT_ID,
+        worktreeId: seededWorktreeIdentity(userDataDir, PROJECT_ID, WORKTREE_ID)
+          .id,
+        filePath: files[0].absolutePath,
+      };
+      await saveUnsentComment(window, file);
+      const sentWords = await sentToChat(electronApp);
+      const savedWords = () =>
+        window.evaluate(
+          async (request) =>
+            (await window.api.fileAnnotations.get(request)).commentThreads[0]
+              ?.comments[0]?.body,
+          file,
+        );
+      const card = window.getByTestId('file-comment-thread-unsent-thread');
+      const editBox = card.getByRole('textbox', { name: 'Comment' });
+      const submit = window.getByTestId('file-comments-submit');
+      const reason = window.getByText('Save or cancel your edit first.');
+      await expect(card).toContainText(OLD_WORDS);
+      await card.getByTestId('review-comment-edit-draft').click();
+      await editBox.fill(NEW_WORDS);
+
+      await submit.click({ force: true });
+      await expect
+        .poll(async () => (await sentWords()).length + (await reason.count()))
+        .toBeGreaterThan(0);
+      expect(await sentWords()).toEqual([]);
+      await expect(editBox).toHaveValue(NEW_WORDS);
+
+      await card.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect.poll(savedWords).toBe(NEW_WORDS);
+      await expect(reason).toHaveCount(0);
+      await submit.click();
+      await expect.poll(sentWords).toEqual([[NEW_WORDS]]);
+    } finally {
+      if (electronApp) await closeCanopy(electronApp, userDataDir);
+      else rmSync(userDataDir, { recursive: true, force: true });
+      cleanupDemoWorkspaces(demoSeed);
+    }
+  });
 
   test('a worktree keeps its selected file and manual collapse across chat switches and restores legacy tabs', async () => {
     const { userDataDir, demoSeed, layoutPath } = seedWorktreeDocs();
@@ -670,7 +738,6 @@ test.describe('file tabs', () => {
           .locator('[data-testid^="panel-tab-panel-file-"]')
           .filter({ visible: true });
 
-      // A opens doc 1 in a separate group.
       await selectChat(window, CHAT_A);
       const docOne = await openLinkedDoc(window, CHAT_A, SIDE_DOCS[0]);
       const groupId = (await liveGroups(window)).find((group) =>
@@ -759,7 +826,6 @@ test.describe('file tabs', () => {
         chat
           .getByTestId('chat-local-file-link')
           .and(window.getByRole('button', { name, exact: true }));
-      // A link and what it says beside it, once it has said something.
       const linkGroup = (name) =>
         chat.getByTestId('file-link-group').filter({
           has: window.getByRole('button', { name, exact: true }),
@@ -773,18 +839,13 @@ test.describe('file tabs', () => {
         });
       await expect(fileLink('inside')).toBeVisible();
 
-      // Rendering agent output loads no file: image and launches nothing.
       await expect(chat.locator('img[src^="file:" i]')).toHaveCount(0);
       await expect(
         window.locator('link[rel="preload"][href^="file:" i]'),
       ).toHaveCount(0);
-      // Every launch below goes through main's chat-link:open-in-default-app
-      // handler, which the E2E build points at the external-open capture
-      // instead of the OS.
       await window.waitForTimeout(500);
       expect(capture.opened).toEqual([]);
 
-      // Inside the chat's folder: the in-app viewer, as before.
       await fileLink('inside').click();
       await expectFileContent(window, seeded.inside, [seeded.inside]);
       await window
@@ -792,9 +853,6 @@ test.describe('file tabs', () => {
         .click();
       expect(capture.opened).toEqual([]);
 
-      // Outside it, spelled encoded, with spaces in brackets, or as a file
-      // URL: the link says where the file is, and only the person's second
-      // click hands that exact file to its default app.
       for (const name of [
         'outside-encoded',
         'outside-spaced',
@@ -812,8 +870,6 @@ test.describe('file tabs', () => {
         capture.opened.length = 0;
       }
 
-      // A file that isn't there, and a script, say so and offer nothing to
-      // open; neither reaches the OS.
       for (const [name, failure] of [
         ['outside-missing', 'missing'],
         ['outside-script', 'not-allowed'],
@@ -830,8 +886,6 @@ test.describe('file tabs', () => {
       }
       expect(capture.opened).toEqual([]);
 
-      // A supported app link opens its app on a click, or says no app on
-      // this computer opens it; an unsupported action stays plain text.
       const handler = await electronApp.evaluate(
         ({ app }, url) => app.getApplicationNameForProtocol(url),
         OBSIDIAN_LINK,
@@ -871,8 +925,6 @@ test.describe('file tabs', () => {
   });
 
   test('preserves POSIX filename identity across tree, reveal, diff, links, search and restart', async () => {
-    // Windows cannot create these POSIX names. Do not reinterpret them as
-    // Windows paths or mock the platform; Linux/macOS create the real entries.
     test.skip(
       process.platform === 'win32',
       'Literal backslash/colon names require a POSIX filesystem',
@@ -880,8 +932,6 @@ test.describe('file tabs', () => {
     await runIdentityFlow(
       [
         "space's name.ts",
-        // Stable under NFC/NFD so HFSX's mandatory decomposition does not
-        // change the spelling; Linux still exercises real Unicode names.
         '資料-雪.ts',
         'literal\\name.ts',
         'literal/name.ts',

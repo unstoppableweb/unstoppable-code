@@ -22,31 +22,14 @@ import {
 
 export type WorkspaceContextStatus = 'idle' | 'loading' | 'ready' | 'error';
 
-/**
- * The shared workspace-context store (CAN-2944). The host owns the context
- * (desktop main, or the web tab); this store mirrors it, forwards switches,
- * and folds in `workspace-context.changed` so every window converges on the
- * host's revision. Selecting a context is a navigation fact only: it grants
- * nothing, and the catalog store re-queries per context.
- */
 export interface WorkspaceContextStoreState {
   readonly status: WorkspaceContextStatus;
-  /** Bumped on account changes; replies from earlier accounts are discarded. */
   readonly accountEpoch: number;
-  /** Bumped on applied events, including membership-only updates. */
   readonly appliedGeneration: number;
-  /** The host's last-known state, or `null` before the first load. */
   readonly state: WorkspaceContextState | null;
   readonly error: string | null;
-  /** Query the host and replace the mirrored state. */
   readonly load: () => Promise<void>;
-  /**
-   * Ask the host to switch. Resolves once the host confirmed; rejects (and
-   * leaves the mirror untouched) when the host refused, e.g. a stale revision
-   * from another window, in which case callers reload.
-   */
   readonly setContext: (context: WorkspaceContext) => Promise<void>;
-  /** Fold in host state; account changes may reset the revision to zero. */
   readonly applyState: (
     state: WorkspaceContextState,
     reason?: DomainEventMap['workspace-context.changed']['reason'],
@@ -167,14 +150,12 @@ export const useWorkspaceContextStore = createClientStore(
   createWorkspaceContextStore,
 );
 
-/** The active context; Personal until the host has answered. */
 export function selectCurrentWorkspaceContext(
   state: WorkspaceContextStoreState,
 ): WorkspaceContext {
   return state.state?.context ?? PERSONAL_WORKSPACE_CONTEXT;
 }
 
-/** Organizations the user may switch into (empty until loaded). */
 export function selectSwitchableOrganizations(
   state: WorkspaceContextStoreState,
 ): readonly WorkspaceContextOrganization[] {

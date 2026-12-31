@@ -7,21 +7,6 @@ import {
   type WorkerPipelineOwnerResult,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * CAN-9908: core-daemon's model-change hooks over its owner channel
- * (`worker.pipeline.hostRequests`, scope `core:chat-model-change`).
- *
- * Live provider sessions, Remote Control pairing guards, model-harness
- * assignments, and queued hook-chat updates live in Electron main while
- * `core-daemon` owns canonical chat state commits. Each `chat.set_model`
- * commit on `core-daemon` therefore:
- * - refuses before any I/O while no subscribed owner serves both hooks;
- * - calls `owner.chat.modelChange.prepare` before committing to check
- *   pairing/publication guards, live turn state, and harness assignment rules;
- * - calls `owner.chat.modelChange.apply` after an `applied` commit only,
- *   never on `already_applied` replays or rejections.
- */
-
 const CHAT_MODEL_CHANGE_OWNER_SCOPE = 'core:chat-model-change';
 
 export const CHAT_MODEL_CHANGE_OWNER_ACTIONS = [
@@ -84,6 +69,14 @@ function hooksUnavailable(message: string): CanopyOperationError {
   });
 }
 
+const REQUIRED_REVISION: Record<ChatModelChangeOwnerAction, number> = {
+  'owner.chat.modelChange.prepare': 1,
+  'owner.chat.modelChange.apply':
+    WORKER_PIPELINE_OWNER_SERVED_REVISIONS['owner.chat.modelChange.apply'],
+};
+
+const PREPARE_ASKS_PAIRED_REVISION = 2;
+
 function canRaise(
   owner: ChatModelChangeOwner | undefined,
   action: ChatModelChangeOwnerAction,
@@ -91,10 +84,7 @@ function canRaise(
   return (
     owner !== undefined &&
     owner.ownerSubscribed() &&
-    owner.broker.servesOwner(
-      action,
-      WORKER_PIPELINE_OWNER_SERVED_REVISIONS[action],
-    )
+    owner.broker.servesOwner(action, REQUIRED_REVISION[action])
   );
 }
 
@@ -149,10 +139,22 @@ export function createDaemonChatModelChangeHooks(
           'Changing a chat model requires an active desktop owner serving chat model-change hooks.',
         );
       }
+      const { ask: _caller, ...plain } = request;
+      void _caller;
+      const asksPaired =
+        plain.publishGuardId !== undefined &&
+        owner.broker.servesOwner(
+          'owner.chat.modelChange.prepare',
+          PREPARE_ASKS_PAIRED_REVISION,
+        );
       try {
         const result = await raise(
           owner,
-          { action: 'owner.chat.modelChange.prepare', ...request },
+          {
+            action: 'owner.chat.modelChange.prepare',
+            ...plain,
+            ...(asksPaired && { ask: 'paired' as const }),
+          },
           prepareDeadlineMs,
         );
         if (result.kind !== 'chat.modelChange.prepare') {

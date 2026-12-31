@@ -1,8 +1,6 @@
 import type { ComponentPropsWithRef, JSX } from 'react';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 
-// Photos and screenshots carry the inset hairline outline the avatar photo
-// uses; an inset ring or shadow would paint under the image.
 const PHOTO_EDGE_CLASS =
   'outline-solid outline-[length:var(--border-hairline)] -outline-offset-[length:var(--border-hairline)] outline-line-base';
 
@@ -23,7 +21,6 @@ type ImageThumbnailProps = Omit<ComponentPropsWithRef<'img'>, 'className'> & {
   readonly replay?: 'block';
 };
 
-/** Raster thumbnails and app icons keep their sizing and clipping by role. */
 export function ImageThumbnail({
   variant,
   hidden,

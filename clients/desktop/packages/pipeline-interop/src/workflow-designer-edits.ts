@@ -1,15 +1,3 @@
-/**
- * The workflow designer's structural edits (CAN-4224 phase 02): insert,
- * remove and move a step within a job, and set a step's ID. Each edit is pure
- * and either returns the edited pipeline, or refuses it with the input
- * unchanged.
- *
- * The reference-integrity check keeps every step reference resolving to the
- * same step. Within a job, steps read each other through `steps.<id>`, and the
- * job's outputs publish those reads to other jobs. An edit that would change
- * which step a read resolves to, or whether it resolves at all, is refused.
- * The designer never rewrites an expression to make an edit fit.
- */
 import { normalizeNeeds, type Job, type Pipeline, type Step } from './document';
 import { assignStepIds } from './normalize-pipeline';
 import {
@@ -41,7 +29,6 @@ import {
 } from './workflow-designer';
 import type { WorkflowPathLabelProblem } from './workflow-designer-split';
 
-/** Something that reads a step, named for a refusal message. */
 export type WorkflowDesignerReader =
   | {
       readonly kind: 'step';
@@ -50,81 +37,36 @@ export type WorkflowDesignerReader =
       readonly id?: string;
     }
   | { readonly kind: 'output'; readonly key: string }
-  /** A pipeline dependency scoped to steps by their IDs. */
   | { readonly kind: 'dependency'; readonly id: string }
-  /** A split's path, whose job reads what the router's job publishes. */
   | { readonly kind: 'path'; readonly label: string };
 
 export type WorkflowDesignerRefusal =
-  /** The job is shown read-only, or the position doesn't exist. */
   | { readonly kind: 'not-editable' }
-  /** A step ID that the executor would reject. */
   | { readonly kind: 'invalid-id' }
-  /** Another step in the job already has the ID. */
   | { readonly kind: 'duplicate-id' }
-  /** The edit would change what `reader` reads. */
   | { readonly kind: 'reads'; readonly reader: WorkflowDesignerReader }
-  /**
-   * The edit would change which steps run before a step `reader` reads, or
-   * their order, so a failure or the environment they write could change
-   * what it gets.
-   */
   | { readonly kind: 'order'; readonly reader: WorkflowDesignerReader }
-  /**
-   * The edit would change which steps run before `reader`, a step whose
-   * condition checks whether earlier steps failed.
-   */
   | { readonly kind: 'outcomes'; readonly reader: WorkflowDesignerReader }
-  /** A path label the router or the guard can't carry. */
   | { readonly kind: 'path-label'; readonly problem: WorkflowPathLabelProblem }
-  /** A split keeps at least two paths; Remove split removes them all. */
   | { readonly kind: 'too-few-paths' }
-  /** The edit would make the workflow larger than the designer shows. */
   | { readonly kind: 'too-large' }
-  /** A new condition reads a step that runs at or after the step. */
   | { readonly kind: 'reads-later'; readonly id: string }
-  /** A new condition reads a step the job doesn't have. */
   | { readonly kind: 'reads-missing'; readonly id: string }
-  /** A new condition reads a job the step's job doesn't wait for. */
   | { readonly kind: 'reads-other-job'; readonly jobId: string }
-  /** A new condition reads steps or jobs by a computed name. */
   | { readonly kind: 'computed-read' }
-  /** A new entry filter names an entry the workflow doesn't start from. */
   | { readonly kind: 'entry-off'; readonly entry: WorkflowManualEntry }
-  /**
-   * Widening the step's entries would run it from `entry`, which doesn't
-   * supply the event data the step reads from `reads`.
-   */
   | {
       readonly kind: 'entry-data';
       readonly entry: WorkflowManualEntry;
       readonly reads: WorkflowManualEntry;
     }
-  /**
-   * Another workflow can start this one, and a child run carries its
-   * parent's event, so an entry filter can't tell the two apart.
-   */
   | { readonly kind: 'entry-from-workflow' }
-  /** The new condition isn't one the executor can parse. */
   | { readonly kind: 'unparsed' }
-  /**
-   * The condition, before or after, or its job's, reads the run context in
-   * a way Settings doesn't write, so it isn't checked here: it's edited in
-   * YAML.
-   */
   | { readonly kind: 'context' }
-  /**
-   * Another workflow can start this one, and its runs may not carry the
-   * event data from `reads` the step reads.
-   */
   | {
       readonly kind: 'entry-data-workflow';
       readonly reads: WorkflowManualEntry;
     }
-  /**
-   * The new entry filter shares no entry with the step's job's own filter,
-   * so the step would never run.
-   */
   | {
       readonly kind: 'entry-job';
       readonly jobId: string;
@@ -136,7 +78,6 @@ export type WorkflowDesignerEditResult =
   | {
       readonly ok: true;
       readonly pipeline: Pipeline;
-      /** Where the edited step now is, when one remains. */
       readonly stepIndex?: number;
     }
   | { readonly ok: false; readonly refusal: WorkflowDesignerRefusal };
@@ -145,21 +86,12 @@ const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const NUMBER_AT = /\d+(?:\.\d+)?/y;
 const IDENTIFIER_AT = /[A-Za-z_][A-Za-z0-9_]*/y;
 
-// ---------------------------------------------------------------------------
-// What a job's expressions read of `steps`
-// ---------------------------------------------------------------------------
-
 type Token =
   | { readonly type: 'identifier'; readonly value: string }
   | { readonly type: 'string'; readonly value: string }
   | { readonly type: 'other'; readonly value: string }
   | { readonly type: 'dot' | 'open-bracket' | 'close-bracket' };
 
-/**
- * `expression` as the executor's tokenizer reads it, or null where that
- * tokenizer would throw (an unterminated string, a character it doesn't
- * know). Only the token kinds a `steps` read needs are kept apart.
- */
 function tokenize(expression: string): Token[] | null {
   const tokens: Token[] = [];
   let index = 0;
@@ -226,11 +158,6 @@ function tokenize(expression: string): Token[] | null {
   return tokens;
 }
 
-/**
- * What some text reads of `steps`: named steps, or any step (computed). A
- * status function (`success()`, `failure()`, `cancelled()`) reads whether
- * any step before the reader failed.
- */
 interface StepReads {
   readonly ids: Set<string>;
   computed: boolean;
@@ -243,12 +170,9 @@ const STATUS_FUNCTIONS: ReadonlySet<string> = new Set([
   'cancelled',
 ]);
 
-/** Adds what one expression reads of `steps` to `reads`. */
 function addExpressionReads(expression: string, reads: StepReads): void {
   const tokens = tokenize(expression);
   if (tokens === null) {
-    // The executor can't read it either, but it may still be read some other
-    // way at run time; count it as reading any step.
     if (/(?<![A-Za-z0-9_])steps(?![A-Za-z0-9_])/.test(expression))
       reads.computed = true;
     if (
@@ -261,7 +185,6 @@ function addExpressionReads(expression: string, reads: StepReads): void {
   }
   tokens.forEach((token, index) => {
     if (token.type !== 'identifier') return;
-    // After a dot it is a property name, not a context or function.
     if (tokens[index - 1]?.type === 'dot') return;
     if (STATUS_FUNCTIONS.has(token.value)) {
       reads.outcomes = true;
@@ -282,16 +205,10 @@ function addExpressionReads(expression: string, reads: StepReads): void {
       reads.ids.add(name.value);
       return;
     }
-    // `steps[name]`, `toJSON(steps)` and the like: any step.
     reads.computed = true;
   });
 }
 
-/**
- * Adds what a templated value reads: the text inside each `${{ }}`, found
- * as the executor finds it (on one line, so a multiline one in literal text
- * such as a heredoc stays text) in one pass.
- */
 const MAX_TEMPLATE_SCAN_NODES = 10_000;
 
 function addTemplateReads(value: unknown, reads: StepReads): void {
@@ -326,7 +243,6 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** What a step reads: its `if` as a whole expression, and every template. */
 function stepReads(step: Step): StepReads {
   const reads: StepReads = { ids: new Set(), computed: false, outcomes: false };
   const literal = literalWithKeys(step);
@@ -351,11 +267,6 @@ function outputReads(value: unknown): StepReads {
   return reads;
 }
 
-// ---------------------------------------------------------------------------
-// The check
-// ---------------------------------------------------------------------------
-
-/** A step's ID as the executor assigns it, generated ones included. */
 function assignedIds(job: Job, jobId: string): readonly string[] | null {
   try {
     return assignStepIds(job.steps, jobId).map((step) => step.id);
@@ -364,26 +275,13 @@ function assignedIds(job: Job, jobId: string): readonly string[] | null {
   }
 }
 
-/**
- * Where a step of the edited job came from: for each position after the
- * edit, the position it held before, or -1 for a new step. Steps are tracked
- * by position, not by object, because YAML aliases can put one step object
- * at several positions.
- */
 type Origins = readonly number[];
 
-/**
- * What a reader at `reader` sees of the step at `at`: its position before
- * (-1 for a new step), and whether it has run. The executor enters every
- * step of the job as pending before the first one runs, so a reader sees
- * the steps at and after it too, as pending.
- */
 function seen(at: number, reader: number, origins: Origins | null): string {
   const origin = origins === null ? at : (origins[at] ?? -1);
   return `${String(origin)}${at < reader ? '' : ' pending'}`;
 }
 
-/** What `id` names for a reader at `reader`, or `missing`. */
 function resolve(
   id: string,
   reader: number,
@@ -394,7 +292,6 @@ function resolve(
   return at < 0 ? 'missing' : seen(at, reader, origins);
 }
 
-/** Every step a whole-context read sees, in run order. */
 function visible(
   reader: number,
   ids: readonly string[],
@@ -413,22 +310,18 @@ function readerOf(step: Step, stepIndex: number): WorkflowDesignerReader {
   };
 }
 
-/** The step IDs a pipeline's dependency manifest scopes entries to. */
 export function dependencyStepIds(
   pipeline: Pipeline,
 ): readonly { readonly dependency: string; readonly stepId: string }[] {
   const found: { dependency: string; stepId: string }[] = [];
-  // A draft can hold a manifest that isn't a list; it names no steps.
   const entries: unknown = pipeline.dependencies;
   if (!Array.isArray(entries)) return found;
   for (const entry of entries) {
-    // A draft can hold entries that aren't mappings; they scope no steps.
     if (!isRecord(entry)) continue;
     const steps: unknown = entry.steps;
     if (!Array.isArray(steps)) continue;
     const dependency: unknown = entry.id;
     for (const raw of steps) {
-      // Normalization trims these IDs before it resolves them.
       const stepId = typeof raw === 'string' ? raw.trim() : '';
       if (stepId !== '')
         found.push({
@@ -440,10 +333,6 @@ export function dependencyStepIds(
   return found;
 }
 
-/**
- * The first reader whose reads the edit changes, or null when every read
- * resolves to the same step, seen at the same point in the run.
- */
 function changedReader(
   pipeline: Pipeline,
   jobId: string,
@@ -462,17 +351,14 @@ function changedReader(
   }[] = [];
   before.steps.forEach((step, index) => {
     const afterIndex = origins.indexOf(index);
-    // A removed step reads nothing any more.
     if (afterIndex < 0) return;
     readers.push({
       reads: stepReads(after.steps[afterIndex] ?? step),
       before: index,
       after: afterIndex,
-      // Named where it is now: the edit is refused, so nothing moves.
       reader: readerOf(step, index),
     });
   });
-  // Job outputs read once every step has run.
   for (const [key, value] of Object.entries(before.outputs ?? {}))
     readers.push({
       reads: outputReads(value),
@@ -480,30 +366,24 @@ function changedReader(
       after: Number.POSITIVE_INFINITY,
       reader: { kind: 'output', key },
     });
-  // The steps something reads, by position before, with who reads them.
   const readSteps = new Map<number, WorkflowDesignerReader>();
-  // The steps whose conditions read earlier steps' outcomes.
   const observers = new Map<number, WorkflowDesignerReader>();
   for (const { reads, before: b, after: a, reader } of readers) {
     for (const id of reads.ids) {
       if (resolve(id, b, beforeIds, null) !== resolve(id, a, afterIds, origins))
         return { kind: 'reads', reader };
-      // Only a step that has run can have a value that depends on order.
       const producer = beforeIds.indexOf(id);
       if (producer >= 0 && producer < b && !readSteps.has(producer))
         readSteps.set(producer, reader);
     }
-    // A whole-context read sees which steps ran, and in what order.
     if (reads.computed) {
       if (visible(b, beforeIds, null) !== visible(a, afterIds, origins))
         return { kind: 'reads', reader };
       for (let at = 0; at < Math.min(b, beforeIds.length); at += 1)
         if (!readSteps.has(at)) readSteps.set(at, reader);
     }
-    // A status function sees whether any step before the reader failed.
     if (reads.outcomes && Number.isFinite(b)) observers.set(b, reader);
   }
-  // A dependency scoped to steps names them by ID across the workflow.
   for (const { dependency, stepId } of dependencyStepIds(pipeline)) {
     const was = beforeIds.flatMap((id, at) => (id === stepId ? [at] : []));
     const now = afterIds.flatMap((id, at) =>
@@ -512,19 +392,11 @@ function changedReader(
     if (was.join(',') !== now.join(','))
       return { kind: 'reads', reader: { kind: 'dependency', id: dependency } };
   }
-  // A step skips once an earlier one fails, so a read step must keep the
-  // steps that run before it, in their order: otherwise a failure or a
-  // changed environment could leave it unrun where it ran, or run where it
-  // didn't. New and removed steps are the edit
-  // itself: a step the user adds or removes may fail or not, and refusing
-  // every insert before a read step would block most inserts.
   const kept = new Set(origins.filter((origin) => origin >= 0));
   const keepsPredecessors = (step: number): boolean => {
     const at = origins.indexOf(step);
     if (at < 0) return true;
     const was = positions(step).filter((origin) => kept.has(origin));
-    // In run order: each step can write the dynamic environment that later
-    // conditions read, and which steps write it can't be told statically.
     const now = origins.slice(0, at).filter((origin) => origin >= 0);
     return was.join(',') === now.join(',');
   };
@@ -535,7 +407,6 @@ function changedReader(
   return null;
 }
 
-/** Whether the designer shows `jobId` as cards it may edit. */
 export function isEditableJob(pipeline: Pipeline, jobId: string): boolean {
   if (!Object.prototype.hasOwnProperty.call(pipeline.jobs, jobId)) return false;
   const keys = workflowStackEditableKeys(projectWorkflowStack(pipeline));
@@ -544,10 +415,6 @@ export function isEditableJob(pipeline: Pipeline, jobId: string): boolean {
   return false;
 }
 
-/**
- * Applies `steps` to `jobId` if every read still resolves the same way.
- * `origins` gives each new position's old position (-1 for a new step).
- */
 function withSteps(
   pipeline: Pipeline,
   jobId: string,
@@ -575,19 +442,10 @@ function stepsOf(pipeline: Pipeline, jobId: string): Step[] | null {
   return job && Array.isArray(job.steps) ? [...job.steps] : null;
 }
 
-/** Positions 0 to `count - 1`, to splice alongside a job's steps. */
 function positions(count: number): number[] {
   return Array.from({ length: count }, (_, index) => index);
 }
 
-// ---------------------------------------------------------------------------
-// The edits
-// ---------------------------------------------------------------------------
-
-/**
- * An ID for a new step in `jobId`, from `base`: not taken by any step and not
- * read anywhere in the job, so adding it changes no read.
- */
 export function newWorkflowStepId(
   pipeline: Pipeline,
   jobId: string,
@@ -609,7 +467,6 @@ export function newWorkflowStepId(
   }
 }
 
-/** Inserts `step` into `jobId` at `index` (0 to the job's step count). */
 export function insertWorkflowStep(
   pipeline: Pipeline,
   jobId: string,
@@ -630,7 +487,6 @@ export function insertWorkflowStep(
   return withSteps(pipeline, jobId, steps, origins, index);
 }
 
-/** Removes the step at `index` from `jobId`. */
 export function removeWorkflowStep(
   pipeline: Pipeline,
   jobId: string,
@@ -645,7 +501,6 @@ export function removeWorkflowStep(
   return withSteps(pipeline, jobId, steps, origins);
 }
 
-/** Moves the step at `from` to `to` within `jobId`. */
 export function moveWorkflowStep(
   pipeline: Pipeline,
   jobId: string,
@@ -672,11 +527,6 @@ export function moveWorkflowStep(
   return withSteps(pipeline, jobId, steps, origins, to);
 }
 
-/**
- * Sets, or with `undefined` clears, the ID of the step at `index`. Refused
- * when anything reads the step by its current ID, or would start reading it
- * by the new one: the designer doesn't rewrite those reads.
- */
 export function setWorkflowStepId(
   pipeline: Pipeline,
   jobId: string,
@@ -701,11 +551,6 @@ export function setWorkflowStepId(
   return withSteps(pipeline, jobId, steps, positions(steps.length), index);
 }
 
-// ---------------------------------------------------------------------------
-// A step's condition (CAN-7836 phase 02)
-// ---------------------------------------------------------------------------
-
-/** The text inside a condition, without a whole-value `${{ }}`. */
 function conditionBody(condition: string): string {
   const trimmed = condition.trim();
   return trimmed.startsWith('${{') &&
@@ -803,13 +648,6 @@ function tokenEqual(a: Token | undefined, b: Token | undefined): boolean {
   return true;
 }
 
-/**
- * Linear-time scan of computed references to `root` (`steps` or `needs`)
- * in `expression`, excluding static `.id` and `['id']` lookups. Bracket spans
- * are recorded by token index so nested selectors never allocate quadratic
- * strings. Returns `'unparsed'` when `expression` mentions `root` but cannot
- * be tokenized, exceeds the token scan bound, or has an unclosed bracket.
- */
 function scanComputedRefs(
   expression: string,
   root: 'steps' | 'needs',
@@ -852,8 +690,6 @@ function scanComputedRefs(
       tokens[index + 3]?.type === 'close-bracket'
     )
       continue;
-    // Unwrap redundant parentheses around `steps`/`needs` so `(steps).foo` or
-    // `(steps)['foo']` keep distinct targets rather than colliding as `whole`.
     let start = index;
     let end = index;
     for (;;) {
@@ -951,7 +787,6 @@ function addsComputedRef(
   return false;
 }
 
-/** Named jobs that a condition reads statically from `needs`. */
 function needsReads(expression: string): ReadonlySet<string> {
   const jobs = new Set<string>();
   const tokens = tokenize(expression);
@@ -983,15 +818,6 @@ function sameEntries(
   return a.length === b.length && a.every((entry) => b.includes(entry));
 }
 
-/**
- * Sets, or with `undefined` clears, the condition of the step at `index`.
- * Applied only when every reference it adds resolves at the step (a step
- * that runs before it in its job, a job it waits for), when its entry
- * filter names entries the workflow starts from and never widens the step to
- * an entry whose event data it can't read, and when every other read in the
- * job still resolves the same way. Otherwise refused with `pipeline`
- * unchanged.
- */
 export function setWorkflowStepCondition(
   pipeline: Pipeline,
   jobId: string,
@@ -1015,7 +841,6 @@ export function setWorkflowStepCondition(
   if (condition !== undefined && !parsesAsCondition(after))
     return { ok: false, refusal: { kind: 'unparsed' } };
 
-  // References the new condition adds must resolve where the step runs.
   const oldReads: StepReads = {
     ids: new Set(),
     computed: false,
@@ -1054,10 +879,6 @@ export function setWorkflowStepCondition(
   if (condition === undefined) delete edited.if;
   else edited.if = condition;
 
-  // The entries it runs from. Settings checks only the forms it writes: an
-  // entry filter and a rest that reads nothing of the run context. A
-  // condition that reads the run context any other way, before or after,
-  // isn't decided here; it's refused, and edited in YAML (CAN-7836).
   const roots = expressionRoots;
   if (
     isSettingsConditionLocked(was, roots) ||
@@ -1068,8 +889,6 @@ export function setWorkflowStepCondition(
   const newShape = conditionShape(condition, roots);
   const oldEntries = oldShape.kind === 'filter' ? oldShape.entries : null;
   const newEntries = newShape.kind === 'filter' ? newShape.entries : null;
-  // Any gating condition besides an entry filter may keep a step from running,
-  // so removing or changing it must not assume prior reach on missing data.
   const oldGuard = conditionGuard(was, roots);
   const newGuard = conditionGuard(condition, roots);
   const guardChanged = oldGuard !== null && oldGuard !== newGuard;
@@ -1085,19 +904,13 @@ export function setWorkflowStepCondition(
   ) {
     const on = trigger.entries;
     if (newEntries !== null) {
-      // An entry it already ran from stays, even one turned off since...
       for (const entry of newEntries)
         if (!on.includes(entry) && !oldEntries?.includes(entry))
           return { ok: false, refusal: { kind: 'entry-off', entry } };
-      // ...but at least one must still be on, or the step never runs.
       const off = newEntries.find((entry) => !on.includes(entry));
       if (off !== undefined && !newEntries.some((entry) => on.includes(entry)))
         return { ok: false, refusal: { kind: 'entry-off', entry: off } };
     }
-    // A step runs only where its job does too. A job condition that reads
-    // the run context some other way can't be checked against.
-    // `needs` is followed too: a job with no `if:` runs only where every job
-    // it needs succeeded (CAN-7836).
     const jobShape = conditionShape(job.if, roots);
     const reach = workflowJobReach(pipeline, roots);
     if (jobShape.kind === 'context' || reach.unknown.has(jobId))
@@ -1126,9 +939,6 @@ export function setWorkflowStepCondition(
         },
       };
     }
-    // Every entry the step can now run from, where it couldn't before, must
-    // supply the event data its templates read. Data it reads some other
-    // way may need any entry's, so it can't run from a new one.
     const data = templateContextUse(edited, roots, job.env);
     const wasFrom = guardChanged
       ? []
@@ -1142,9 +952,6 @@ export function setWorkflowStepCondition(
       addedEntries.length > 0 &&
       (data.unknown || data.eventName || data.data.size > 0)
     ) {
-      // A run carries only its own entry's event data. Where the step already
-      // runs unconditionally from an entry without some data, it already meets
-      // that data missing, and another such entry changes nothing it reads.
       const prevBlocks = (entry: WorkflowManualEntry): boolean => {
         for (let prevIndex = 0; prevIndex < index; prevIndex += 1)
           if (stepCanStopOnEntry(steps[prevIndex], entry, roots)) return true;
@@ -1178,8 +985,6 @@ export function setWorkflowStepCondition(
           };
       }
     }
-    // A run another workflow started carries whatever its parent had, so a
-    // step that reads event data can't lose a filter or guard there.
     const [reads] = data.data;
     if (
       trigger.fromWorkflow &&

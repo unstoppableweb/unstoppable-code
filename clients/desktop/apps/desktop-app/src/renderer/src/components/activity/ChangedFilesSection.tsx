@@ -81,7 +81,6 @@ export function toRemoteControlFile(
           ? `${file.repoName}/${file.previousPath}`
           : file.previousPath
         : undefined,
-    // A binary file has no line counts; the shared row says "Binary" instead.
     ...(file.binary === true
       ? { binary: true }
       : { insertions: file.insertions, deletions: file.deletions }),
@@ -197,7 +196,6 @@ function changedFileActionTarget(
 interface ChangedFilesSectionProps {
   uncommitted: ChangedFileInfo[];
   committed: ChangedFileInfo[];
-  /** Stable reveal-budget scope for the shared Changed files list. */
   workspaceLocalId?: string;
   worktreeLocalId?: string;
   onFileClick?: (file: ChangedFileInfo, source: FileDiffSource) => void;
@@ -211,7 +209,6 @@ function getChangedFilesHeaderChrome(filter: ChangedFileLabelFilter): {
 } {
   const total = filter.totalCount;
   return {
-    // The shared header, so desktop and web word it identically (REG-3024).
     subtitle: changedFilesHeaderSubtitle({
       totalCount: total,
       visibleCount: filter.visibleCount,
@@ -222,13 +219,10 @@ function getChangedFilesHeaderChrome(filter: ChangedFileLabelFilter): {
 
 interface ChangedFilesFilterChrome {
   filter: ChangedFileLabelFilter;
-  /** Filter dropdown for the section header (undefined when no files). */
   filterAction: ReactNode;
-  /** Muted "N more files…" row that reopens the filter menu. */
   moreFilesRow: ReactNode;
 }
 
-/** The files the label filter hides, as the list's last line. */
 function FilteredFilesRow({
   hiddenCount,
   onOpen,
@@ -245,8 +239,6 @@ function FilteredFilesRow({
       </ActivityCardShowMore>
     );
   }
-  // The shared Changed Files list's "Show N more files" control: a small
-  // ghost button at the list's start edge.
   return (
     <div className="flex flex-col items-start">
       <Button
@@ -261,7 +253,6 @@ function FilteredFilesRow({
   );
 }
 
-/** Shared filter chrome for both changed-files section variants. */
 function useChangedFilesFilterChrome(
   uncommitted: readonly ChangedFileInfo[],
   committed: readonly ChangedFileInfo[],
@@ -329,9 +320,6 @@ export function ChangedFilesSection({
   );
 
   return (
-    // In body-only chrome the shared section wrapper carries this testid (via
-    // the adapter's dataTestId override) so header-subtitle assertions land
-    // inside it; emitting it here too would duplicate the id.
     <div
       data-testid={chrome === 'body-only' ? undefined : 'changed-files-section'}
     >
@@ -393,18 +381,9 @@ export function ChangedFilesSection({
   );
 }
 
-/**
- * Desktop-only extension for chrome owned by the native section container.
- * These fields are stripped before the neutral model reaches ActivityPanel.
- */
 export interface DesktopChangedFilesSectionModel extends ChangedFilesSectionHostModel {
   readonly headerAction?: ReactNode;
-  /**
-   * Filter-aware header counter. The model's `changedFiles` lists are already
-   * label-filtered, so the header cannot re-derive the true total from them.
-   */
   readonly headerSubtitle?: string;
-  /** Unfiltered file count driving the collapsed icon color. */
   readonly totalFileCount?: number;
 }
 
@@ -431,17 +410,9 @@ export function ChangedFilesHostSection({
     (total === 0
       ? 'No local changes'
       : `${total} file${total === 1 ? '' : 's'}`);
-  // In body-only chrome the shared section wrapper carries the container
-  // testid (via the adapter's dataTestId override); emitting it here too
-  // would duplicate the id.
   const sectionTestId =
     chrome === 'body-only' ? undefined : 'changed-files-section';
   return (
-    // In a standalone (frameless) activity-card panel the section root must be a
-    // filling flex column so PanelSection's `h-full` frameless body resolves to
-    // a bounded height and its `overflow-y-auto` actually scrolls a long list
-    // (matching SummarySection/PlansSection). Without this the list overflows
-    // the panel with no scroll.
     <div
       data-testid={sectionTestId}
       className={
@@ -478,7 +449,6 @@ export function useChangedFilesSectionHostModel({
   diffTree?: boolean;
   turnDiff?: TurnDiffData;
 }): DesktopChangedFilesSectionModel {
-  // A read-only scope reads the diff; nothing reverts.
   const readOnly = useWorkspaceIsReadOnly();
   const chrome = useActivitySectionChrome();
   const worktreeKey = `${projectId}/${worktreeId}`;
@@ -500,8 +470,6 @@ export function useChangedFilesSectionHostModel({
     [turnDiff, liveChangedFiles],
   );
   const [revertError, setRevertError] = useState<string | null>(null);
-  // Main already recorded that revert IPC failure, so the dialog does not
-  // record it again. Reset with `revertError`.
   const [revertErrorRecorded, setRevertErrorRecorded] = useState(false);
   const [actionTarget, setActionTarget] =
     useState<ChangedFileActionTarget | null>(null);
@@ -700,7 +668,6 @@ export function useChangedFilesSectionHostModel({
     if (unavailable) files.notices = [{ kind: 'unavailable' }];
     return files;
   }, [filter.visibleCommitted, filter.visibleUncommitted, scope, unavailable]);
-  // Always keep a way to undo a filter, even if it hides the only file.
   const availableFilter =
     card &&
     filter.hiddenCount === 0 &&
@@ -715,10 +682,6 @@ export function useChangedFilesSectionHostModel({
     worktreeLocalId: scope.worktreeLocalId,
     canRevert: !readOnly,
     emptyState: null,
-    // In a standalone (frameless) activity-card panel the PanelSection body
-    // owns the scroll and fills the panel height; keeping the inner 280px cap
-    // there would trap long file lists in a nested scroller. In card/body-only
-    // chrome the inner cap keeps one section from dominating the stacked panel.
     scrollable: chrome !== 'frameless',
     onFileClick: handleFileClick,
     ...(readOnly ? {} : { onFileContextMenu: handleFileContextMenu }),

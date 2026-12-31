@@ -43,18 +43,6 @@ import { REPLAY_MASK_CLASS } from '../lib/replay-privacy';
 import { TabBar } from '../primitives/TabBar';
 import { Tooltip } from '../primitives/Tooltip';
 
-/**
- * The More page: one place for a project's put-away worktrees. Hidden ones
- * are still live; archived and deleted ones are kept copies (deleted ones
- * until their restore window ends). Pure display: each host builds the items
- * from its own data and wires every action, so desktop and web render the
- * same page.
- */
-
-/**
- * `earlier`: live rows the sidebar's list cap leaves off (a chat project's
- * older chats), listed here so the project keeps one More row.
- */
 export type MoreWorktreeState = 'earlier' | 'hidden' | 'archived' | 'deleted';
 
 export type MoreWorktreeMenuIcon =
@@ -74,7 +62,6 @@ export interface MoreWorktreeMenuAction {
   readonly icon: MoreWorktreeMenuIcon;
   readonly tone?: 'destructive';
   readonly disabled?: boolean;
-  /** Draws a divider above this action. */
   readonly separated?: boolean;
   readonly onSelect: () => void;
   readonly testId?: string;
@@ -84,7 +71,6 @@ export interface MoreWorktreePrimaryAction {
   readonly label: string;
   readonly onClick: () => void;
   readonly disabled?: boolean;
-  /** Why the action is unavailable, shown in a tooltip. */
   readonly unavailableReason?: string;
   readonly testId?: string;
 }
@@ -96,26 +82,12 @@ export interface MoreWorktreeItem {
   readonly branch?: string;
   readonly insertions?: number;
   readonly deletions?: number;
-  /**
-   * What the item cost, already formatted by a host that records cost (this
-   * page imports no cost code). Absent shows nothing.
-   */
   readonly costLabel?: string;
-  /**
-   * How much disk the item uses, already formatted by a host that measures
-   * it (such as `At least 12 MB`, or `…` while measuring). Absent shows
-   * nothing.
-   */
   readonly sizeLabel?: string;
-  /** Short date the item reached its state, such as `Nov 10`. */
   readonly date: string;
-  /** Deleted items: how long they can still be restored, such as `26 days to restore`. */
   readonly restoreNote?: string;
-  /** Extra line for the item, such as why nothing was saved. */
   readonly note?: string;
-  /** An agent is still working in it: the branch line shimmers. */
   readonly running?: boolean;
-  /** A change is in flight, such as `Archiving…`: no actions until it lands. */
   readonly progressLabel?: string;
   readonly primaryAction?: MoreWorktreePrimaryAction;
   readonly menuActions?: readonly MoreWorktreeMenuAction[];
@@ -125,25 +97,14 @@ export interface MoreWorktreeItem {
 export type MoreWorktreesTab = 'all' | MoreWorktreeState;
 
 export interface MoreWorktreesPageProps {
-  /** The project's name: the title reads `More canopy worktrees`. */
   readonly projectName: string;
-  /** What the project's rows are called, plural. Defaults to worktrees. */
   readonly unitLabelPlural?: string;
-  /** Null while the items load. */
   readonly items: readonly MoreWorktreeItem[] | null;
-  /** Page actions beside the title, such as Empty trash. */
   readonly actions?: ReactNode;
-  /** Notices above the list, such as a failed load. */
   readonly notices?: ReactNode;
-  /** Shown when the project has nothing put away. */
   readonly emptyMessage?: string;
   readonly initialTab?: MoreWorktreesTab;
   readonly testIdPrefix?: string;
-  /**
-   * A host's top bar (desktop's shared 40px strip). It sits inside the
-   * page's one scroller and scrolls away with the header, so the strip never
-   * crops the page and the page keeps a single scrollbar.
-   */
   readonly topBar?: ReactNode;
 }
 
@@ -164,10 +125,6 @@ const STATE_ICON = {
   deleted: TrashIcon,
 } as const;
 
-/**
- * Container-query root for a card. Narrow cards move the date and restore
- * countdown under the title, so the title keeps room beside the actions.
- */
 const CARD_CONTAINER_CLASS_NAME = '@container/more-card';
 
 const MENU_ICON = {
@@ -209,9 +166,6 @@ export function MoreWorktreesPage({
     for (const item of items ?? []) next[item.state] += 1;
     return next;
   }, [items]);
-  // The Earlier tab shows only while it has rows. Once the last one leaves
-  // (pinned, archived, deleted), the page falls back to All instead of
-  // staying filtered to a tab that is no longer offered.
   const tab: MoreWorktreesTab =
     chosenTab === 'earlier' && counts.earlier === 0 ? 'all' : chosenTab;
   const total = items?.length ?? 0;
@@ -220,8 +174,6 @@ export function MoreWorktreesPage({
   );
   return (
     <Surface variant="panel" extent="parent" className="flex min-h-0 flex-col">
-      {/* The scrollbar floats over the page and takes no width, so the
-          centered column never moves when the page starts to scroll. */}
       <OverlayScrollArea
         className="min-h-0 flex-1"
         viewportProps={{ 'data-testid': `${testIdPrefix}-page` }}
@@ -230,8 +182,6 @@ export function MoreWorktreesPage({
         <PageColumn width="content" as="main">
           <PageHeader
             title={
-              // The Chats section is a project named for its rows: `More
-              // chats`, not `More Chats chats`.
               projectName.toLowerCase() === unitLabelPlural.toLowerCase() ? (
                 <>More {unitLabelPlural.toLowerCase()}</>
               ) : (
@@ -254,7 +204,6 @@ export function MoreWorktreesPage({
                 onChange={setTab}
                 items={[
                   { id: 'all', label: 'All', count: total },
-                  // Only chat projects have earlier rows; the tab shows then.
                   ...(counts.earlier > 0
                     ? [
                         {
@@ -320,8 +269,6 @@ export function MoreWorktreesPage({
                   (item) => item.state === state,
                 );
                 if (sectionItems.length === 0) return null;
-                // A section with no card menu keeps no room for one, so its
-                // actions sit at the cards' edge instead of beside a gap.
                 const reserveMenu = sectionItems.some(
                   (item) => (item.menuActions?.length ?? 0) > 0,
                 );
@@ -365,7 +312,6 @@ function MoreWorktreeCard({
   testIdPrefix,
 }: {
   readonly item: MoreWorktreeItem;
-  /** Another card in the list has a menu: keep its room on this one too. */
   readonly reserveMenu?: boolean;
   readonly testIdPrefix: string;
 }): JSX.Element {
@@ -375,12 +321,8 @@ function MoreWorktreeCard({
   const hasChanges = insertions > 0 || deletions > 0;
   const busy = item.progressLabel !== undefined;
   const cardRef = useRef<HTMLElement>(null);
-  // Whether focus was last inside the card, menu portal included (React
-  // focus events bubble through portals).
   const focusInsideRef = useRef(false);
   useEffect(() => {
-    // The actions unmount while busy; focus inside them would fall to the
-    // page, so keep it on the card.
     const active = document.activeElement;
     if (
       busy &&
@@ -402,7 +344,6 @@ function MoreWorktreeCard({
         focusInsideRef.current = true;
       }}
       onBlur={(event): void => {
-        // Any blur that leaves the card clears it, a blur to nothing too.
         const next = event.relatedTarget;
         if (!(next instanceof Node && event.currentTarget.contains(next))) {
           focusInsideRef.current = false;
@@ -426,7 +367,6 @@ function MoreWorktreeCard({
         </span>
         <Stack gap="tight" className="min-w-0 flex-1">
           <span className="flex min-w-0 items-center text-s fg-primary">
-            {/* User-authored names stay out of session replay. */}
             <span
               className={`truncate ${REPLAY_MASK_CLASS}`}
               title={item.title}
@@ -480,7 +420,6 @@ function MoreWorktreeCard({
               )}
             </span>
           )}
-          {/* Narrow cards: the date and restore countdown sit under the title. */}
           <span className="flex min-w-0 items-center gap-1.5 text-xs tabular-nums fg-tertiary @min-[30rem]/more-card:hidden">
             <span className="shrink-0">{item.date}</span>
             {item.restoreNote !== undefined && (
@@ -495,7 +434,6 @@ function MoreWorktreeCard({
             <span>{item.date}</span>
             {item.restoreNote !== undefined && <span>{item.restoreNote}</span>}
           </span>
-          {/* Always mounted, so the label is announced when it appears. */}
           <span
             role="status"
             className={
@@ -532,7 +470,6 @@ function MoreWorktreeActions({
   const menuActions = item.menuActions ?? [];
   return (
     <div className="flex items-center justify-end gap-2">
-      {/* One width for Unhide and Restore, so every card's actions line up. */}
       <span className="flex w-18 shrink-0">
         {item.primaryAction !== undefined && (
           <PrimaryAction
@@ -545,8 +482,6 @@ function MoreWorktreeActions({
       </span>
       {menuActions.length > 0 ? (
         <>
-          {/* The label names a user-authored title: keep it out of session
-              replay. */}
           <span className={`flex ${REPLAY_MASK_CLASS}`}>
             <Button
               ref={triggerRef}
@@ -603,8 +538,6 @@ function MoreWorktreeActions({
           </Menu>
         </>
       ) : reserveMenu ? (
-        // No menu on this card, but its neighbours have one: the button's
-        // room, empty, keeps every card's primary action in one column.
         <span className="size-7 shrink-0" aria-hidden="true" />
       ) : null}
     </div>
@@ -619,8 +552,6 @@ function PrimaryAction({
   readonly testId: string;
 }): JSX.Element {
   const unavailable = action.unavailableReason !== undefined;
-  // An unavailable action stays focusable (`aria-disabled`), so a keyboard
-  // reaches the tooltip that says why.
   const button = (
     <Button
       variant="secondary"
@@ -638,7 +569,6 @@ function PrimaryAction({
   return <Tooltip label={action.unavailableReason}>{button}</Tooltip>;
 }
 
-/** Plain cards of the real shape, so the bars sit where the cards will. */
 const SAMPLE_ITEMS: readonly MoreWorktreeItem[] = [
   {
     id: 'sample-1',

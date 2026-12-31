@@ -5,6 +5,7 @@ import {
   pendingWorkspaceCreationIds,
 } from './w5-workspace-creation-commit';
 import { afterW5Commit } from './w5-commit-scope';
+import { readCoworkMigrationMap } from './cowork-migration-map';
 import {
   CHAT_UNIT_LABEL_PLURAL,
   validateWorkspaceTemplateStarterPrompts,
@@ -44,7 +45,6 @@ import {
 } from './daemon-cowork-chat-project-route';
 import type { CoreCoworkTemplateInstallApplyParams } from '@canopy/protocol/canopy-core';
 import { markDaemonPluginDefaultsUnsettled } from './workspace-plugin-defaults';
-import { isDesktopW5TestStoreInstalled } from './w5-commit-log-file-store';
 import {
   MAX_ARCHIVE_RETENTION_DAYS,
   resolveAutoArchiveDays,
@@ -64,7 +64,6 @@ import {
   applyCoworkIndexDecision,
   applyCoworkManifestDecision,
   applyCoworkMetadataDecision,
-  applyCoworkProvisionDecision,
   applyCoworkPublishDecision,
   applyCoworkStageDecision,
 } from './cowork-record-decision-port';
@@ -103,14 +102,9 @@ function inIndex<T>(
   change: (
     snapshot: WorkspaceIndexSnapshot,
   ) => Promise<WorkspaceIndexChange<T>>,
-  manifestRefusal?: { reason: CoworkWorkspaceRecordRefusal; message: string },
 ): Promise<T> {
-  return indexWork(
-    () => getWorkspaceIndexRepository().update(change),
-    manifestRefusal,
-  );
+  return indexWork(() => getWorkspaceIndexRepository().update(change));
 }
-/** Runs an index update admitted, in the workspace mutation queue, with its refusals typed. */
 async function indexWork<T>(
   work: () => Promise<T>,
   manifestRefusal?: { reason: CoworkWorkspaceRecordRefusal; message: string },
@@ -159,15 +153,9 @@ export type CoworkMetadataChange =
       color?: string;
       cowork?: CoworkWorkspaceSettings;
       defaultPluginSelections?: ChatTabPluginSelections;
-    }
-  | { kind: 'install'; externalId: string; contentHash: string }
-  | { kind: 'blueprint'; externalId: string };
+    };
 export interface CoworkMetadataRecord {
-  source:
-    | 'chat_project_update'
-    | 'bundle_import'
-    | 'template_install'
-    | 'blueprint_create';
+  source: 'chat_project_update' | 'bundle_import';
   workspaceId: string;
   change: CoworkMetadataChange;
 }
@@ -178,11 +166,6 @@ export type CoworkTemplateShareChange =
       kind: 'share';
       metadata: { externalId: string; pinnedContentHash: string } | null;
     };
-/**
- * `internal.workspace.templateShare.record` (A26(a)): the local share
- * identity the host records around its share network effects. Revoke and get
- * only clear it; get's clear observes a remote share that is gone.
- */
 export type CoworkTemplateShareRecord = { workspaceId: string } & (
   | { source: 'template_share_publish'; change: CoworkTemplateShareChange }
   | {
@@ -236,10 +219,6 @@ function admitSettings(req: UpdateChatProjectRequest): void {
   }
 }
 
-/**
- * The fields of a standalone `core.workspace.cowork.update` (A28′(a)): only
- * Cowork settings, with plugin defaults derived from the selected preset.
- */
 export type CoworkSettingsPatch = Pick<
   UpdateChatProjectRequest,
   | 'description'
@@ -251,7 +230,6 @@ export type CoworkSettingsPatch = Pick<
   | 'starterPrompts'
   | 'startPage'
 >;
-// Owned by other operations: presentation, Always show, explicit plugin defaults.
 const NON_SETTINGS_FIELDS = [
   'name',
   'color',
@@ -259,10 +237,6 @@ const NON_SETTINGS_FIELDS = [
   'defaultPluginSelections',
 ] as const satisfies ReadonlyArray<keyof UpdateChatProjectRequest>;
 
-/**
- * Admits a settings-only change before any receipt lookup or reservation and
- * returns its settings, without fields an untyped payload may carry.
- */
 export function admitCoworkSettingsChange(
   req: UpdateChatProjectRequest,
 ): CoworkSettingsPatch {
@@ -285,21 +259,15 @@ export function admitCoworkSettingsChange(
   };
 }
 
-/**
- * Admits a whole `chat-project:update` save before any of its owner parts
- * writes, so a refusal still leaves every part unwritten (W7b-1c).
- */
 export function admitCoworkSaveRequest(req: UpdateChatProjectRequest): void {
   admitId(req.projectId);
   admitSettings(req);
 }
 
-/** The Auto Delete baseline: every Work Entry's recency, stamped before staging. */
 async function stampAutoDeleteBaseline(workspaceId: string): Promise<void> {
   try {
     await touchAllWorkspaceTargets(workspaceId);
   } catch (error) {
-    // No decision follows a failed stamp, so a keyed retry is safe.
     refuse(
       'activity-unavailable',
       error instanceof Error ? error.message : String(error),
@@ -307,56 +275,30 @@ async function stampAutoDeleteBaseline(workspaceId: string): Promise<void> {
   }
 }
 
-/** The decision of a non-settings change, with only the fields it reads. */
-function coworkMetadataDecision(
+function coworkImportDecision(
   workspaceId: string,
-  change: Exclude<CoworkMetadataChange, { kind: 'settings' }>,
+  change: Extract<CoworkMetadataChange, { kind: 'import' }>,
 ): CoworkMetadataDecision {
-  switch (change.kind) {
-    case 'import': {
-      // The bundle import passes its whole manifest, whose name renames the entry.
-      const presentation: { name?: string; color?: string } = change;
-      return {
-        kind: 'cowork.metadata.import',
-        workspaceId,
-        ...(presentation.name !== undefined ? { name: presentation.name } : {}),
-        ...(presentation.color !== undefined
-          ? { color: presentation.color }
-          : {}),
-        ...(change.cowork !== undefined ? { cowork: change.cowork } : {}),
-        ...(change.defaultPluginSelections !== undefined
-          ? { defaultPluginSelections: change.defaultPluginSelections }
-          : {}),
-      };
-    }
-    case 'install':
-      return {
-        kind: 'cowork.metadata.install',
-        workspaceId,
-        externalId: change.externalId,
-        contentHash: change.contentHash,
-      };
-    case 'blueprint':
-      return {
-        kind: 'cowork.metadata.blueprint',
-        workspaceId,
-        externalId: change.externalId,
-      };
-  }
+  const presentation: { name?: string; color?: string } = change;
+  return {
+    kind: 'cowork.metadata.import',
+    workspaceId,
+    ...(presentation.name !== undefined ? { name: presentation.name } : {}),
+    ...(presentation.color !== undefined ? { color: presentation.color } : {}),
+    ...(change.cowork !== undefined ? { cowork: change.cowork } : {}),
+    ...(change.defaultPluginSelections !== undefined
+      ? { defaultPluginSelections: change.defaultPluginSelections }
+      : {}),
+  };
 }
 
-/**
- * Applies only this call's Cowork fields to the manifest read in its queue.
- * Import, install and blueprint changes go through the record decision port
- * (W6a2); settings stay on their own path.
- */
 export async function recordCoworkWorkspaceMetadata(
   record: CoworkMetadataRecord,
 ): Promise<void> {
   admitId(record.workspaceId);
   const change = record.change;
-  if (change.kind !== 'settings') {
-    const decision = coworkMetadataDecision(record.workspaceId, change);
+  if (change.kind === 'import') {
+    const decision = coworkImportDecision(record.workspaceId, change);
     await indexWork(() => applyCoworkMetadataDecision(decision));
     await afterCommit();
     return;
@@ -375,7 +317,6 @@ export async function recordCoworkWorkspaceMetadata(
       async (config, read): Promise<void> => {
         if (read.authority === 'absent' || config.type !== 'cowork')
           refuse('not-found', 'Chat project not found');
-        // Keep unknown nested Cowork fields as well as the fields normalized by this version.
         const settings = await preserveCoworkFields(record.workspaceId, config);
         const next: CoworkWorkspaceSettings = { ...settings };
         if (req.description !== undefined) next.description = req.description;
@@ -440,10 +381,6 @@ export async function recordCoworkWorkspaceMetadata(
   await afterCommit();
 }
 
-/**
- * Applies only the `sharedTemplate*` fields to the manifest through
- * core-daemon's single-writer W5 commit log (`core.workspace.cowork.templateShare.record`).
- */
 export async function recordCoworkTemplateShare(
   record: CoworkTemplateShareRecord,
 ): Promise<void> {
@@ -460,12 +397,6 @@ export async function recordCoworkTemplateShare(
   });
 }
 
-/**
- * CAN-9908: a template or Blueprint install's seed, or a template install's
- * completion, as one commit of core-daemon's single-writer W5 commit log
- * (`core.workspace.cowork.templateInstall.apply`); a seed's instructions are
- * written by the daemon too. Returns the committed sidebar item.
- */
 export async function applyCoworkTemplateInstall(
   params: CoreCoworkTemplateInstallApplyParams,
 ): Promise<CoworkSidebarItem> {
@@ -480,8 +411,6 @@ export async function applyCoworkTemplateInstall(
       await afterCommit();
       return item;
     } finally {
-      // The daemon wrote, or may have written, defaultPluginSelections: chat
-      // reads use the manifest until a reconcile settles the layer.
       markDaemonPluginDefaultsUnsettled(params.workspaceId, true);
     }
   });
@@ -492,13 +421,7 @@ export interface CoworkCreationRecord {
   name: string;
   createdAt: string;
   externalPath?: string;
-  installedFromTemplateExternalId?: string;
-  owner?: WorkspaceOwnerBinding;
 }
-/**
- * Select under the index queue, reserve durably, then publish both canonical
- * files, through the record decision port (W6a2).
- */
 export async function recordNewCoworkWorkspace(
   request: CoworkCreationRecord,
   signal?: AbortSignal,
@@ -508,6 +431,7 @@ export async function recordNewCoworkWorkspace(
     if (signal?.aborted) throw new Error('App is closing');
     const name = request.name.trim();
     if (!name) refuse('invalid-request', 'Project name is required');
+    const { idMap } = await readCoworkMigrationMap();
     const pendingIds = await pendingWorkspaceCreationIds();
     if (signal?.aborted) throw new Error('App is closing');
     const item = await indexWork(() =>
@@ -519,14 +443,7 @@ export async function recordNewCoworkWorkspace(
           ...(request.externalPath === undefined
             ? {}
             : { externalPath: request.externalPath }),
-          ...(request.installedFromTemplateExternalId === undefined
-            ? {}
-            : {
-                installedFromTemplateExternalId:
-                  request.installedFromTemplateExternalId,
-              }),
-          ...(request.owner ? { owner: request.owner } : {}),
-          pendingIds,
+          pendingIds: [...pendingIds, ...Object.keys(idMap)],
         },
         admitId,
       ),
@@ -575,10 +492,6 @@ export interface CoworkStageRecord {
   source: 'org_cowork_stage';
   item: CoworkSidebarItem;
 }
-/**
- * Stores or refreshes only the staged workspace's owner and initial manifest,
- * through the record decision port (W6a2).
- */
 export async function recordStagedCoworkWorkspace(
   record: CoworkStageRecord,
 ): Promise<boolean> {
@@ -603,10 +516,6 @@ export interface CoworkPublishRecord {
   owner: WorkspaceOwnerBinding;
   precheck?: () => Promise<void>;
 }
-/**
- * Publishes a staged manifest, keeping other index entries and manifest
- * fields, through the record decision port (W6a2).
- */
 export async function publishCoworkWorkspaceRecord(
   record: CoworkPublishRecord,
 ): Promise<CoworkSidebarItem> {
@@ -636,10 +545,6 @@ export interface CoworkDiscardRecord {
   workspaceId: string;
   projectId: string;
 }
-/**
- * Keeps published or rebound workspaces; removes only this unpublished
- * metadata directory, through the record decision port (W6a2).
- */
 export async function discardCoworkWorkspaceRecord(
   record: CoworkDiscardRecord,
 ): Promise<void> {
@@ -656,15 +561,7 @@ export async function discardCoworkWorkspaceRecord(
 export interface CoworkProvisionRecord {
   source: 'default_cowork_provision';
   workspaceId: string;
-  owner?: WorkspaceOwnerBinding;
-  publishToIndex?: boolean;
 }
-/**
- * Decides default provisioning from current index and manifest state via
- * core-daemon's `core.workspace.cowork.provision`. An explicit Jest W5 test
- * store (`__setDesktopW5FileStoreForTests`) stays on its injected store;
- * production never falls back to direct writes.
- */
 export async function provisionCoworkWorkspaceRecord(
   record: CoworkProvisionRecord,
 ): Promise<{ item: CoworkSidebarItem; notify: boolean }> {
@@ -672,34 +569,9 @@ export async function provisionCoworkWorkspaceRecord(
     async (): Promise<{ item: CoworkSidebarItem; notify: boolean }> => {
       admitId(record.workspaceId);
       refuseCoworkProvisionWhileW5Degraded();
-      if (isDesktopW5TestStoreInstalled()) {
-        const outcome = await indexWork(
-          () =>
-            applyCoworkProvisionDecision({
-              kind: 'cowork.provision',
-              workspaceId: record.workspaceId,
-              ...(record.owner ? { owner: record.owner } : {}),
-              publishToIndex: record.publishToIndex !== false,
-              name: DEFAULT_COWORK_WORKSPACE_NAME,
-              createdAt: DEFAULT_CREATED_AT,
-            }),
-          {
-            reason: 'configuration-unavailable',
-            message: `The ${DEFAULT_COWORK_WORKSPACE_NAME} project configuration is unavailable`,
-          },
-        );
-        if (outcome.deferredManifest)
-          await applyCoworkManifestDecision(record.workspaceId, {
-            kind: 'cowork.provision.manifest',
-            item: outcome.deferredManifest,
-          });
-        if (outcome.notify) await afterCommit();
-        return outcome;
-      }
       const outcome = await provisionCoworkWorkspaceInDaemon({
         workspaceId: record.workspaceId,
-        ...(record.owner ? { owner: record.owner } : {}),
-        publishToIndex: record.publishToIndex !== false,
+        publishToIndex: true,
         name: DEFAULT_COWORK_WORKSPACE_NAME,
         createdAt: DEFAULT_CREATED_AT,
       });
@@ -724,10 +596,6 @@ export interface CoworkMigrationRecord {
   color?: string;
   cowork?: CoworkWorkspaceSettings;
 }
-/**
- * Allocates or reuses the migration identity under the index queue, through
- * the record decision port (W5c2); Cowork has no worktree list.
- */
 export async function recordMigratedCoworkWorkspace(
   record: CoworkMigrationRecord,
 ): Promise<string> {

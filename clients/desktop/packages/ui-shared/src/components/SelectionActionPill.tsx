@@ -17,17 +17,14 @@ import type { PopoverAnchorRect } from '../primitives/Popover';
 import { Tooltip } from '../primitives/Tooltip';
 
 const COPIED_DURATION_MS = 1500;
-/** Clear of the selection, and of the window's edges. */
 const SELECTION_GAP = 6;
 
 interface SelectionPillActionBase {
   readonly key: string;
-  /** Hover help; also the accessible name of Copy. */
   readonly tooltip: string;
   readonly testId: string;
 }
 
-/** A plain action: an icon, a label and a handler. */
 export interface SelectionPillButtonAction extends SelectionPillActionBase {
   readonly label: string;
   readonly icon: ReactNode;
@@ -35,7 +32,6 @@ export interface SelectionPillButtonAction extends SelectionPillActionBase {
   readonly onSelect: () => void;
 }
 
-/** Copy: shows Copied for a moment once `onCopy` reports it worked. */
 export interface SelectionPillCopyAction extends SelectionPillActionBase {
   readonly onCopy: () => boolean | Promise<boolean>;
 }
@@ -45,29 +41,16 @@ export type SelectionPillAction =
   | SelectionPillCopyAction;
 
 export type SelectionActionPillPlacement =
-  /**
-   * Floats above the selection's box, right-aligned to it, and flips below
-   * when there is more room below. If neither side fits, the pill may
-   * overlap the selection to keep every action visible. For selections in
-   * an editor whose layers would otherwise cover the pill.
-   */
   | {
       readonly kind: 'window';
       readonly rect: PopoverAnchorRect;
       readonly ownerDocument: Document;
     }
-  /**
-   * At these offsets inside the positioned pane that renders it, so it stays
-   * under the pane's dialogs and hides with the pane: a terminal keeps its
-   * pill alive while its tab is in the background.
-   */
   | { readonly kind: 'pane'; readonly top: number; readonly left: number };
 
 export interface SelectionActionPillProps {
   readonly placement: SelectionActionPillPlacement;
-  /** In order. Presses keep the text selected. */
   readonly actions: readonly SelectionPillAction[];
-  /** `menu` also gives each action the `menuitem` role. */
   readonly role?: 'menu';
   readonly 'aria-label'?: string;
   readonly 'data-testid'?: string;
@@ -79,7 +62,6 @@ function isCopyAction(
   return 'onCopy' in action;
 }
 
-/** A press on the pill must not clear the selection it acts on. */
 function keepSelection(event: MouseEvent<HTMLButtonElement>): void {
   event.preventDefault();
   event.stopPropagation();
@@ -166,12 +148,6 @@ function ButtonAction({
 
 function ignoreOpenChange(): void {}
 
-/**
- * The compact row of actions on a text selection, as the file editor and
- * the terminal both draw it. The editor keeps focus, so it reads no keys; the
- * owner decides when it goes by not rendering it. The returned ref is the
- * pill itself, for the owner's outside-press check.
- */
 export const SelectionActionPill = forwardRef<
   HTMLDivElement,
   SelectionActionPillProps

@@ -7,7 +7,6 @@ import {
   buildStorageRefusalDiagnostic,
 } from '@canopy/core-runtime/node/build-storage-startup';
 
-// Refuse before import-time services can turn maintenance into a crash dialog.
 try {
   getCanopyDataDir();
 } catch (error) {

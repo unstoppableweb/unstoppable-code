@@ -2,7 +2,6 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type {
   ChatProjectData,
-  ChatTabPluginSelections,
   StandaloneProjectFile,
   StandaloneProjectPreset,
 } from '@canopy/desktop-shared/types';
@@ -30,16 +29,6 @@ function sanitizePresets(
   if (!Array.isArray(value)) return undefined;
   const presets = value.filter(isPreset);
   return presets.length > 0 ? presets : [];
-}
-
-function resolveMirroredSelections(
-  project: Pick<StandaloneProjectFile, 'defaultPresetId' | 'presets'>,
-  fallback?: ChatTabPluginSelections,
-): ChatTabPluginSelections | undefined {
-  const selectedPreset = project.presets?.find(
-    (preset) => preset.id === project.defaultPresetId,
-  );
-  return selectedPreset?.pluginSelections ?? fallback;
 }
 
 export function buildDefaultStandaloneProjectFile(
@@ -102,73 +91,6 @@ export async function readStandaloneProjectFile(
   }
 }
 
-function mergeStandaloneProjectState(
-  indexProject: ChatProjectData,
-  projectFile: StandaloneProjectFile | null,
-): ChatProjectData {
-  const merged = projectFile ?? buildDefaultStandaloneProjectFile(indexProject);
-  return {
-    id: indexProject.id,
-    name:
-      indexProject.id === DEFAULT_CHAT_PROJECT_ID
-        ? DEFAULT_CHAT_PROJECT_NAME
-        : merged.name || indexProject.name,
-    createdAt: merged.createdAt || indexProject.createdAt,
-    ...(resolveMirroredSelections(merged, indexProject.defaultPluginSelections)
-      ? {
-          defaultPluginSelections: resolveMirroredSelections(
-            merged,
-            indexProject.defaultPluginSelections,
-          ),
-        }
-      : {}),
-    ...(merged.color ? { color: merged.color } : {}),
-    ...(merged.description ? { description: merged.description } : {}),
-    ...(merged.defaultModel ? { defaultModel: merged.defaultModel } : {}),
-    ...(merged.defaultPresetId
-      ? { defaultPresetId: merged.defaultPresetId }
-      : {}),
-    ...(merged.presets ? { presets: merged.presets } : {}),
-    ...(merged.settings?.archiveRetentionDays !== undefined
-      ? { archiveRetentionDays: merged.settings.archiveRetentionDays }
-      : {}),
-  };
-}
-
-export function toStandaloneProjectFile(
-  project: ChatProjectData,
-  existing?: StandaloneProjectFile | null,
-): StandaloneProjectFile {
-  const base = existing ?? buildDefaultStandaloneProjectFile(project);
-  return {
-    ...base,
-    version: 1,
-    id: project.id,
-    name:
-      project.id === DEFAULT_CHAT_PROJECT_ID
-        ? DEFAULT_CHAT_PROJECT_NAME
-        : project.name.trim() || base.name,
-    createdAt: project.createdAt || base.createdAt,
-    ...(project.color !== undefined ? { color: project.color } : {}),
-    ...(project.description !== undefined
-      ? { description: project.description }
-      : {}),
-    ...(project.defaultModel !== undefined
-      ? { defaultModel: project.defaultModel }
-      : {}),
-    ...(project.defaultPresetId !== undefined
-      ? { defaultPresetId: project.defaultPresetId }
-      : {}),
-    ...(project.presets !== undefined ? { presets: project.presets } : {}),
-    settings: {
-      ...(base.settings ?? {}),
-      ...(project.archiveRetentionDays !== undefined
-        ? { archiveRetentionDays: project.archiveRetentionDays }
-        : {}),
-    },
-  };
-}
-
 export async function saveStandaloneProjectFile(
   projectId: string,
   project: StandaloneProjectFile,
@@ -176,16 +98,4 @@ export async function saveStandaloneProjectFile(
   const filePath = getChatProjectProjectFilePath(projectId);
   await mkdir(dirname(filePath), { recursive: true });
   await writeFile(filePath, JSON.stringify(project, null, 2), 'utf8');
-}
-
-export async function loadStandaloneProject(
-  indexProject: ChatProjectData,
-): Promise<{
-  projectFile: StandaloneProjectFile;
-  mergedProject: ChatProjectData;
-}> {
-  const existing = await readStandaloneProjectFile(indexProject.id);
-  const mergedProject = mergeStandaloneProjectState(indexProject, existing);
-  const projectFile = toStandaloneProjectFile(mergedProject, existing);
-  return { projectFile, mergedProject };
 }

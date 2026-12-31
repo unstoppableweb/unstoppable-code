@@ -32,7 +32,11 @@ import {
 import { dispatchAppAction } from '@/lib/app-actions/dispatcher';
 import { useHomeInterruptedSessionsBannerStore } from '@/stores/homeInterruptedSessionsBannerStore';
 import { useProjectsStore } from '@/stores/projectsStore';
-import { useChatStore, useWorktreeChatRenderState } from '@/stores/chatStore';
+import {
+  useActiveChatTabRenderState,
+  useChatStore,
+  useWorktreeChatRenderState,
+} from '@/stores/chatStore';
 import { useChatSidebarStore } from '@/stores/chatSidebarStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
@@ -51,36 +55,18 @@ import type { ChatState } from '@/stores/chat/state';
 
 export interface HomeContinueSectionProps {
   onVisibilityChange?: (visible: boolean) => void;
-  /** Page-variant Home only polls the interrupted-session registry. */
   interruptedActive: boolean;
-  /**
-   * Only the page-variant instance reports the `home.interruptedSessionsBanner`
-   * App Advisor slice. The slice is a single key-addressed entry, so an
-   * embedded HomeSurface (the always-mounted MainPage keeps one alive) would
-   * otherwise overwrite it with `visible: false` or clear it on unmount while
-   * the row is still on screen.
-   */
   isPageVariant?: boolean;
 }
 
 interface ResumeDetails {
   workspaceName: string;
-  /** Cowork descriptor, or the worktree's branch display name. */
   targetName: string;
-  /** The worktree's explicit label. */
   worktreeLabel?: string;
-  /** Branch display name, omitted for generated default branches. */
   branchName?: string;
-  /** Active chat tab's strip label, when it has already hydrated. */
   activeChatTitle?: string;
 }
 
-/**
- * Performs the navigation the old startup auto-restore used to do. Worktree
- * targets select immediately and await their tabs; cowork targets tolerate
- * failure (e.g. the workspace was deleted mid-session) and still land on the chat page, where
- * StandaloneChatPage initializes a default cowork workspace on mount.
- */
 function resumeTarget(offer: StartupResumeTarget): void {
   trackResume(async (): Promise<void> => {
     if (offer.kind === 'worktree') {
@@ -101,24 +87,11 @@ function resumeTarget(offer: StartupResumeTarget): void {
       await useStandaloneChatStore
         .getState()
         .switchChatProject(offer.workspaceId, offer.workEntryId);
-    } catch {
-      // StandaloneChatPage initializes a default cowork workspace on failure.
-    }
+    } catch {}
     useNavigationStore.getState().navigate('chat');
   });
 }
 
-/**
- * Opens a Continue attention row through the Overview sequence: enter the
- * workspace's navigation context, dismiss page-like viewers, select the exact
- * tab, go to the main page, select the worktree, and reveal the chat panel.
- * The target is revalidated when the open runs (context switches can be
- * asynchronous): a chat that no longer exists opens nothing rather than an
- * unrelated tab, and a worktree that disappeared is skipped. Opening never
- * resolves pending attention; selecting the worktree applies the chat store's
- * existing read semantics. The open stays pending (see resume-lifecycle.ts)
- * until the context switch and selection finish.
- */
 function openAttentionTarget(item: ContinueAttentionItem): void {
   const { target } = item;
   trackResume(() =>
@@ -146,8 +119,6 @@ function openAttentionTarget(item: ContinueAttentionItem): void {
         return;
       }
       dismissPageLikeViewers();
-      // Worktree selection acknowledges its active tab. Select the requested
-      // chat first so an unseen restored tab keeps its unread state.
       if (target.kind === 'chat') {
         chatStore.switchTab(target.chatId, {
           projectId: target.workspaceId,
@@ -180,7 +151,6 @@ type WorktreeNameOf = (worktree: {
 
 type WorktreeWorkspace = Exclude<SidebarItem, { type: 'cowork' }>;
 
-/** The workspace and worktree a chat entry belongs to, when both still exist. */
 function interruptedChatWorktree(
   entry: Extract<InterruptedSessionEntry, { kind: 'chat' }>,
   projects: readonly SidebarItem[],
@@ -205,12 +175,6 @@ function interruptedChatWorktree(
   return worktree ? { project, worktree } : null;
 }
 
-/**
- * Names the single interrupted entry on the Continue row, or null to keep the
- * count copy for several entries. Only a worktree chat that still exists
- * merges with Last viewed; Open
- * is offered only for chats with a destination the opener can resolve.
- */
 function interruptedSessionPresentation(
   summary: InterruptedSessionsSummary,
   projects: readonly SidebarItem[],
@@ -230,8 +194,6 @@ function interruptedSessionPresentation(
   }
   const location = interruptedChatWorktree(entry, projects);
   const destination = usageLimitedChatDestination(entry.target);
-  // Current cowork entries use their workspace id and a Work Entry id. The
-  // existing opener normalizes that triple; it is never a worktree merge.
   const coworkWorkspaceId =
     destination.kind === 'cowork-chat'
       ? destination.workspaceId
@@ -276,12 +238,6 @@ function interruptedSessionTitle(entry: InterruptedSessionEntry): string {
     : entry.title.trim() || 'Untitled workflow';
 }
 
-/**
- * The title of the one interrupted chat in a worktree, or undefined when
- * none or several match, so Last viewed never picks among them arbitrarily.
- * A blank title is undefined rather than a display fallback, so it never
- * hides a usable active-tab title.
- */
 function soleInterruptedChatTitle(
   summary: InterruptedSessionsSummary,
   workspaceId: string,
@@ -301,11 +257,6 @@ function soleInterruptedChatTitle(
 
 const NO_ATTENTION: readonly ContinueAttentionItem[] = [];
 
-/**
- * Continue attention rows, derived inside the chat store selector so streamed
- * tokens (which change no attention field) keep the previous reference and
- * re-render nothing; genuine attention transitions publish a new array.
- */
 function useDesktopContinueAttention(
   isInContext: (workspaceId: string) => boolean,
 ): readonly ContinueAttentionItem[] {
@@ -365,7 +316,6 @@ function InterruptedSessionsUiStateReporter({
   return null;
 }
 
-/** Page Home's App Advisor view of the Continue attention rows, by kind. */
 function ContinueAttentionUiStateReporter({
   attention,
   lastViewedVisible,
@@ -384,11 +334,6 @@ function ContinueAttentionUiStateReporter({
   return null;
 }
 
-/**
- * Desktop host for the shared {@link ContinueSection} below the Home
- * composer: the interrupted-sessions row, attention rows (CAN-4958), and the
- * startup Last viewed destination.
- */
 export function HomeContinueSection({
   onVisibilityChange,
   interruptedActive,
@@ -417,16 +362,20 @@ export function HomeContinueSection({
     offer?.kind === 'worktree'
       ? `${offer.projectId}/${offer.worktreeId}`
       : null;
-  const chatState = useWorktreeChatRenderState(
+  const chatsLoaded = useWorktreeChatRenderState(
     offerWorktreeKey,
-    (worktreeChat) => worktreeChat,
+    (worktreeChat) => worktreeChat !== undefined,
+  );
+  const activeChatTitle = useActiveChatTabRenderState(
+    offerWorktreeKey,
+    ({ tab }) => (tab ? chatTabLabel(tab) : undefined),
   );
   useEffect(() => {
     if (
       !isPageVariant ||
       !interruptedActive ||
       offer?.kind !== 'worktree' ||
-      chatState !== undefined ||
+      chatsLoaded ||
       !isInContext(offer.projectId)
     )
       return;
@@ -441,8 +390,6 @@ export function HomeContinueSection({
       )
     )
       return;
-    // Startup may load only badges for an idle scope. Prefetch its canonical
-    // tabs for Last viewed's title, without selecting, creating or archiving.
     void useChatStore
       .getState()
       .hydrateChatScopeRevisioned(offer.projectId, offer.worktreeId, {
@@ -453,12 +400,10 @@ export function HomeContinueSection({
     isPageVariant,
     interruptedActive,
     offer,
-    chatState,
+    chatsLoaded,
     projects,
     isInContext,
   ]);
-  // Only what the stores already know: a running chat, else unread activity.
-  // Unread is not proof a turn finished, so no completion or reply count.
   const offerActivity = useChatSidebarStore((s): string | null => {
     if (offerWorktreeKey === null) return null;
     if (s.badgeKeys.streaming.split(',').includes(offerWorktreeKey)) {
@@ -469,7 +414,6 @@ export function HomeContinueSection({
 
   const worktreeName = useCallback<WorktreeNameOf>(
     (worktree) => {
-      // branchMappingsVersion invalidates the display-name cache.
       void branchMappingsVersion;
       const branchName = getWorktreeBranchDisplayName({
         rawBranch: worktree.branchName,
@@ -515,10 +459,6 @@ export function HomeContinueSection({
     if (!worktree) {
       return null;
     }
-    const activeTab = chatState?.tabs.find(
-      (tab) => tab.id === chatState.activeTabId,
-    );
-    // branchMappingsVersion invalidates the display-name cache.
     void branchMappingsVersion;
     const branchName = getWorktreeBranchDisplayName({
       rawBranch: worktree.branchName,
@@ -536,19 +476,17 @@ export function HomeContinueSection({
       )
         ? undefined
         : branchName,
-      // Name the chat as its tab strip does: rename, then generated name.
-      ...(activeTab ? { activeChatTitle: chatTabLabel(activeTab) } : {}),
+      ...(activeChatTitle === undefined ? {} : { activeChatTitle }),
     };
   }, [
     offer,
     projects,
-    chatState,
+    activeChatTitle,
     getBranchDisplayName,
     branchMappingsVersion,
     isInContext,
   ]);
 
-  // An interrupted chat in the destination names it; otherwise the active tab.
   const lastViewedChatTitle =
     offer?.kind === 'worktree'
       ? (soleInterruptedChatTitle(summary, offer.projectId, offer.worktreeId) ??
@@ -563,7 +501,6 @@ export function HomeContinueSection({
         workspaceName: resumeDetails.workspaceName,
       };
     }
-    // Label, then the associated chat title, then the branch display name.
     const names = resolveLastViewedNames({
       worktreeLabel: resumeDetails.worktreeLabel,
       chatTitle: lastViewedChatTitle,
@@ -593,7 +530,6 @@ export function HomeContinueSection({
     [interruptedVisible, summary, projects, worktreeName],
   );
 
-  // Shared with the section so App Advisor sees the rows on screen.
   const attentionPaging = useContinueAttentionPaging();
   const model = buildContinueSectionModel({
     attention,

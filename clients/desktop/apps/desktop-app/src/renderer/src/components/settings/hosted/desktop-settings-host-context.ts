@@ -33,14 +33,6 @@ import {
 } from './hosted-settings-location';
 import type { PersistedSettingsNavModel } from './hosted-settings-model';
 
-/**
- * State the desktop settings host shares with the Settings overlay's hosted
- * rail and content: the signed-in account, the configured web origin, the
- * content scroller and the preload bridge. `DesktopHostedSettingsProvider`
- * supplies it.
- */
-
-/** The signed-in cloud account, as hosted settings sees it. */
 export type HostedSettingsAccount =
   | { readonly status: 'loading' }
   | { readonly status: 'signed_out' }
@@ -49,7 +41,6 @@ export type HostedSettingsAccount =
 const LOADING_ACCOUNT: HostedSettingsAccount = { status: 'loading' };
 const SIGNED_OUT_ACCOUNT: HostedSettingsAccount = { status: 'signed_out' };
 
-/** Mirrors the settings client's own account rule: a guest is signed out. */
 export function hostedSettingsAccountFrom(
   account: CanopyCloudAccountPublicState | null,
 ): HostedSettingsAccount {
@@ -59,23 +50,14 @@ export function hostedSettingsAccountFrom(
   return accountId ? { status: 'signed_in', accountId } : SIGNED_OUT_ACCOUNT;
 }
 
-/**
- * Where the host's pages render: the Settings overlay, or the main window's
- * `hosted-page` page (Timeline, Statistics and Digests).
- */
 export type DesktopSettingsHostSurface = 'settings' | 'page';
 
 export interface DesktopSettingsHostContextValue {
   readonly surface: DesktopSettingsHostSurface;
   readonly account: HostedSettingsAccount;
-  /** The configured web origin, `''` until main has answered. */
   readonly webOrigin: string;
   readonly scrollElementRef: RefObject<HTMLElement | null>;
   readonly settingsApi: AccountOrganizationSettingsApi | null;
-  /**
-   * The signed-in account's persisted rail entry, read when the Settings
-   * session starts, or `null`. Drawn only until a bootstrap is known.
-   */
   readonly persistedNavModel: PersistedSettingsNavModel | null;
 }
 
@@ -91,29 +73,20 @@ export function useDesktopSettingsHostContext(): DesktopSettingsHostContextValue
   return value;
 }
 
-/** The signed-in account hosted settings is scoped to. */
 export function useHostedSettingsAccount(): HostedSettingsAccount {
   return useDesktopSettingsHostContext().account;
 }
 
-/** The signed-in account's persisted rail entry, or `null`. */
 export function useHostedSettingsPersistedNavModel(): PersistedSettingsNavModel | null {
   return useDesktopSettingsHostContext().persistedNavModel;
 }
 
-/** The configured web origin (`''` until known). */
-export function useHostedSettingsWebOrigin(): string {
-  return useDesktopSettingsHostContext().webOrigin;
-}
-
-/** Facts supplied by the host, never inferred from the Electron document. */
 export interface HostedSettingsLinkContext {
   readonly account: HostedSettingsAccount;
   readonly webOrigin: string;
   readonly location: HostedSettingsLocation | null;
 }
 
-/** Reject raw input before URL parsing can normalize unsafe characters. */
 function safeHostedSettingsHref(href: string): boolean {
   return (
     href.length > 0 &&
@@ -129,8 +102,6 @@ function currentHostedSettingsPath(
   location: HostedSettingsLocation | null,
 ): string {
   if (location === null) return '/';
-  // Keep the raw query, including repeated tab values used by payment
-  // classification. Add only route defaults that the location omits.
   const existing = new URLSearchParams(location.search);
   const defaults = new URLSearchParams();
   hostedSettingsSearchParams({ ...location, search: '' }).forEach(
@@ -144,11 +115,6 @@ function currentHostedSettingsPath(
   return `${hostedSettingsPathname(location.route)}${query ? `?${query}` : ''}${location.hash ? `#${location.hash}` : ''}`;
 }
 
-/**
- * One activation owns one failure notice, shown on the page it started from
- * (see `hosted-settings-host-failure`); no destination or server text is
- * shown.
- */
 export async function openHostedSettingsExternalUrl(
   href: string,
   { account, webOrigin, location }: HostedSettingsLinkContext,
@@ -205,7 +171,6 @@ export async function openHostedSettingsExternalUrl(
     )
       action = 'open your browser';
   } catch (error: unknown) {
-    // A rejected invoke may follow a launch. Never retry or downgrade it.
     const appError = toAppError(resolveClientAppError(error));
     if (appError)
       raiseHostedSettingsFailure(
@@ -221,7 +186,6 @@ export async function openHostedSettingsExternalUrl(
   return false;
 }
 
-/** Internal settings routing remains available without the external bridge. */
 export function followHostedSettingsHref(
   href: string,
   context: HostedSettingsLinkContext,
@@ -239,8 +203,6 @@ export function followHostedSettingsHref(
     : null;
   const url =
     base !== null && URL.canParse(href, base) ? new URL(href, base) : null;
-  // A destination that doesn't parse, or carries credentials, goes through
-  // the guarded external open, which refuses it and says so.
   if (
     url === null ||
     url.username ||
@@ -267,7 +229,6 @@ export function followHostedSettingsHref(
   }
 }
 
-/** Bubbling boundary also covers raw shared anchors and React portals. */
 export function activateHostedSettingsAnchor(
   event: MouseEvent<HTMLElement>,
   context: HostedSettingsLinkContext,

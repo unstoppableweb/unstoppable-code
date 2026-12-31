@@ -3,7 +3,6 @@ import { PassThrough, Writable } from 'node:stream';
 import type {
   PlatformExecutionOutcome,
   PlatformExecutionProcess,
-  PlatformExecutionProcessServices,
 } from '@canopy/core-runtime';
 import {
   createNodeIpcExecutionHostChannel,
@@ -12,84 +11,55 @@ import {
   ExecutionHostFrameReader,
   type NodeIpcProcessLike,
 } from '../execution-host/channel';
+import { createInProcessExecutionHostChannelPair } from '../execution-host/in-process-channel';
 import { runExecutionProbe } from '../execution-host/owned-process-host';
-import type { ConnectedExecutionHostChannel } from '../execution-host/channel';
-import type { InProcessExecutionHostLauncher } from '../execution-host/in-process-channel';
 
-function reader(maxFrameBytes = 1024): {
-  push: (text: string | Buffer) => void;
-  frames: unknown[];
-  other: string[];
-  oversize: number;
-} {
-  const frames: unknown[] = [];
-  const other: string[] = [];
-  const state = { oversize: 0 };
-  const instance = new ExecutionHostFrameReader(
-    (message) => frames.push(message),
-    (bytes) => other.push(bytes.toString('utf8')),
-    () => {
-      state.oversize += 1;
-    },
-    maxFrameBytes,
-  );
-  return {
-    push: (text) =>
-      instance.push(typeof text === 'string' ? Buffer.from(text) : text),
-    frames,
-    other,
-    get oversize(): number {
-      return state.oversize;
-    },
+const settle = (): Promise<void> =>
+  new Promise((resolve) => setImmediate(resolve));
+
+describe('messages mixed with ordinary output', () => {
+  const reading = (): {
+    push: (data: string | Buffer) => void;
+    seen: unknown[];
+  } => {
+    const seen: unknown[] = [];
+    const reader = new ExecutionHostFrameReader(
+      (message) => seen.push(message),
+      (bytes) => seen.push(bytes.toString('utf8')),
+      () => seen.push('too large'),
+      64,
+    );
+    return { push: (data) => reader.push(Buffer.from(data)), seen };
   };
-}
+  const pieces = (frame: Buffer): Buffer[] =>
+    Array.from({ length: Math.ceil(frame.byteLength / 16) }, (_, index) =>
+      frame.subarray(index * 16, index * 16 + 16),
+    );
+  const next = encodeExecutionHostFrame({ type: 'next' });
 
-describe('execution host frame reader', () => {
-  it('decodes a frame split across chunks', () => {
-    const subject = reader();
-    const frame = encodeExecutionHostFrame({ type: 'result', value: 1 });
-    subject.push(frame.subarray(0, 5));
-    subject.push(frame.subarray(5, 20));
-    subject.push(frame.subarray(20));
-    expect(subject.frames).toEqual([{ type: 'result', value: 1 }]);
-    expect(subject.other).toEqual([]);
-  });
-
-  it('passes unterminated output on as it arrives instead of buffering it', () => {
-    const subject = reader(64);
+  it('are told apart, even when they arrive in pieces', () => {
+    const { push, seen } = reading();
     const chunk = 'x'.repeat(100);
-    for (let index = 0; index < 50; index += 1) subject.push(chunk);
-    // Far past the frame bound, but output that is not a frame is never held.
-    expect(subject.other.join('')).toBe(chunk.repeat(50));
-    subject.push('\n');
-    subject.push(encodeExecutionHostFrame({ type: 'after' }));
-    expect(subject.frames).toEqual([{ type: 'after' }]);
-    expect(subject.oversize).toBe(0);
+    push(chunk);
+    push(chunk);
+    expect(seen).toEqual([chunk, chunk]);
+    push('\n');
+    pieces(next).forEach(push);
+    expect(seen).toEqual([chunk, chunk, '\n', { type: 'next' }]);
   });
 
-  it('drops an oversized frame that arrives complete in one chunk', () => {
-    const subject = reader(64);
-    subject.push(encodeExecutionHostFrame({ payload: 'z'.repeat(200) }));
-    expect(subject.oversize).toBe(1);
-    expect(subject.frames).toEqual([]);
-    expect(subject.other).toEqual([]);
-    subject.push(encodeExecutionHostFrame({ type: 'next' }));
-    expect(subject.frames).toEqual([{ type: 'next' }]);
-  });
-
-  it('drops a frame past its bound, reports it once, and decodes the next', () => {
-    const subject = reader(64);
-    const oversized = encodeExecutionHostFrame({ payload: 'y'.repeat(200) });
-    for (let start = 0; start < oversized.byteLength; start += 16)
-      subject.push(oversized.subarray(start, start + 16));
-    expect(subject.oversize).toBe(1);
-    expect(subject.frames).toEqual([]);
-    subject.push(encodeExecutionHostFrame({ type: 'next' }));
-    expect(subject.frames).toEqual([{ type: 'next' }]);
-  });
+  it.each(['whole', 'in pieces'])(
+    'are dropped when too large and sent %s, without losing the next one',
+    (how) => {
+      const { push, seen } = reading();
+      const large = encodeExecutionHostFrame({ payload: 'z'.repeat(200) });
+      (how === 'whole' ? [large] : pieces(large)).forEach(push);
+      push(next);
+      expect(seen).toEqual(['too large', { type: 'next' }]);
+    },
+  );
 });
 
-/** A pipe that accepts one write at a time until `release` is called. */
 class SlowPipe extends Writable {
   readonly written: Buffer[] = [];
   private pending: (() => void)[] = [];
@@ -107,373 +77,271 @@ class SlowPipe extends Writable {
     this.pending.push(callback);
   }
 
-  release(): void {
+  async release(): Promise<void> {
     for (const callback of this.pending.splice(0)) callback();
+    await settle();
   }
 }
 
-describe('stdio execution host channel', () => {
-  it('holds frames while the pipe is full and exits only after the last one', async () => {
+describe('a host talking over standard output', () => {
+  it('asks the sender to pause, and exits only after its last message is written', async () => {
     const output = new SlowPipe();
-    const exits: number[] = [];
+    const events: unknown[] = [];
+    const frame = encodeExecutionHostFrame({ index: 1 });
     const channel = createStdioExecutionHostChannel(
       new PassThrough(),
       output,
-      (code) => exits.push(code),
-    );
-    channel.postMessage({ index: 1 });
-    channel.postMessage({ index: 2 });
-    channel.postMessage({ index: 3 });
-    channel.exit(0);
-    // The full pipe took the first frame; the rest wait for it to drain.
-    expect(output.written).toHaveLength(1);
-    expect(exits).toEqual([]);
-
-    for (let turn = 0; turn < 10 && exits.length === 0; turn += 1) {
-      output.release();
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-    const frames = output.written.filter((chunk) => chunk.byteLength > 0);
-    expect(frames).toEqual(
-      [1, 2, 3].map((index) => encodeExecutionHostFrame({ index })),
-    );
-    expect(exits).toEqual([0]);
-  });
-
-  it('reports congestion past its high-water mark until held frames drain', async () => {
-    const output = new SlowPipe();
-    const frame = encodeExecutionHostFrame({ payload: 'x'.repeat(100) });
-    const channel = createStdioExecutionHostChannel(
-      new PassThrough(),
-      output,
-      () => undefined,
+      (code) => events.push(code),
       frame.byteLength * 2,
     );
-    channel.postMessage({ payload: 'x'.repeat(100) });
-    expect(channel.congested()).toBe(false);
-    channel.postMessage({ payload: 'x'.repeat(100) });
-    channel.postMessage({ payload: 'x'.repeat(100) });
-    expect(channel.congested()).toBe(true);
-    const drained = jest.fn();
-    channel.onceDrained(drained);
-    expect(drained).not.toHaveBeenCalled();
-
-    for (
-      let turn = 0;
-      turn < 10 && drained.mock.calls.length === 0;
-      turn += 1
-    ) {
-      output.release();
-      await new Promise((resolve) => setImmediate(resolve));
-    }
-    expect(drained).toHaveBeenCalledTimes(1);
-    expect(channel.congested()).toBe(false);
-  });
-
-  it('reports drained only once the pipe itself drains', async () => {
-    const output = new SlowPipe();
-    const channel = createStdioExecutionHostChannel(
-      new PassThrough(),
-      output,
-      () => undefined,
-      1,
-    );
-    // The pipe refuses the only frame: nothing is queued, yet nothing drained.
     channel.postMessage({ index: 1 });
-    const drained = jest.fn();
-    channel.onceDrained(drained);
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(drained).not.toHaveBeenCalled();
-
-    output.release();
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(drained).toHaveBeenCalledTimes(1);
+    expect(channel.congested()).toBe(false);
+    channel.postMessage({ index: 2 });
+    channel.postMessage({ index: 3 });
+    expect(channel.congested()).toBe(true);
+    channel.onceDrained(() => events.push('drained'));
+    channel.exit(3);
+    channel.postMessage({ index: 4 });
+    await output.release();
+    await output.release();
+    expect(events).toEqual([]);
+    expect(channel.congested()).toBe(false);
+    for (let turn = 0; turn < 5; turn++) await output.release();
+    expect(events).toEqual(['drained', 3]);
+    expect(output.written.filter((chunk) => chunk.byteLength > 0)).toEqual(
+      [1, 2, 3].map((index) => encodeExecutionHostFrame({ index })),
+    );
   });
 
-  it('exits when the launcher stops reading', () => {
+  it.each<[string, (input: PassThrough, output: PassThrough) => unknown]>([
+    [
+      'stops reading',
+      (_, out): boolean => out.emit('error', new Error('EPIPE')),
+    ],
+    ['goes away', (input): PassThrough => input.end()],
+    [
+      'sends garbage',
+      (input): boolean => input.write('\u001ecanopy-host:AAAA\n'),
+    ],
+  ])('exits when the app %s', async (_name, lose) => {
+    const input = new PassThrough();
     const output = new PassThrough();
     const exits: number[] = [];
-    createStdioExecutionHostChannel(new PassThrough(), output, (code) =>
-      exits.push(code),
-    );
-    output.emit('error', new Error('EPIPE'));
+    createStdioExecutionHostChannel(input, output, (code) => exits.push(code));
+    lose(input, output);
+    await settle();
     expect(exits).toEqual([0]);
   });
 });
 
-describe('execution probes', () => {
-  it('reports a timeout only after the probe tree has stopped', async () => {
-    let releaseStop: () => void = () => undefined;
-    const stop = new Promise<void>((resolve) => {
-      releaseStop = resolve;
-    });
-    const read = new EventEmitter();
-    const child: PlatformExecutionProcess = {
-      pid: 4242,
-      stdin: null,
-      stderr: null,
-      stdout: {
-        // Never produces output: only the stop ends the stream.
-        read: () =>
-          new Promise((resolve) => read.once('stop', () => resolve(null))),
-        acknowledge: () => undefined,
-        discard: () => undefined,
-      },
-      outcome: new Promise<PlatformExecutionOutcome>((resolve) =>
-        read.once('stop', () =>
-          resolve({
-            kind: 'cancelled',
-            code: null,
-            signal: 'SIGKILL',
-            output: 'discarded',
-          }),
-        ),
-      ),
-      terminate: () => {
-        read.emit('stop');
-        return stop;
-      },
-    };
-    const services: PlatformExecutionProcessServices = {
-      start: () => Promise.resolve(child),
-      shutdown: () => Promise.resolve(),
-    };
-    let settled = false;
-    const result = runExecutionProbe(services, '/', {
-      executable: '/bin/sh',
-      args: [],
-      environment: {},
-      timeoutMs: 5,
-      maxOutputBytes: 10,
-    }).finally(() => {
-      settled = true;
-    });
-
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(settled).toBe(false);
-    releaseStop();
-    await expect(result).resolves.toEqual({ ok: false, reason: 'timeout' });
-  });
+it('a probe reports a timeout only after its processes have stopped', async () => {
+  const stopped = new EventEmitter();
+  const cancelled: PlatformExecutionOutcome = {
+    kind: 'cancelled',
+    code: null,
+    signal: 'SIGKILL',
+    output: 'discarded',
+  };
+  const whenStopped = <T>(value: T): Promise<T> =>
+    new Promise((resolve) => stopped.once('stop', () => resolve(value)));
+  let release = (): void => undefined;
+  const child: PlatformExecutionProcess = {
+    pid: 4242,
+    stdin: null,
+    stderr: null,
+    stdout: {
+      read: () => whenStopped(null),
+      acknowledge: () => undefined,
+      discard: () => undefined,
+    },
+    outcome: whenStopped(cancelled),
+    terminate: () => {
+      stopped.emit('stop');
+      return new Promise((resolve) => {
+        release = resolve;
+      });
+    },
+  };
+  const settled = jest.fn();
+  const result = runExecutionProbe(
+    { start: () => Promise.resolve(child), shutdown: () => Promise.resolve() },
+    '/',
+    {
+      ...{ executable: '/bin/sh', args: [], environment: {} },
+      ...{ timeoutMs: 5, maxOutputBytes: 10 },
+    },
+  ).finally(settled);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(settled).not.toHaveBeenCalled();
+  release();
+  await expect(result).resolves.toEqual({ ok: false, reason: 'timeout' });
 });
-
-type SendCallback = (error: Error | null) => void;
 
 class FakeIpc extends EventEmitter implements NodeIpcProcessLike {
   readonly sent: unknown[] = [];
-  readonly callbacks: SendCallback[] = [];
-  belowHighWater = true;
-  throwOnSend = false;
+  readonly callbacks: ((error: Error | null) => void)[] = [];
+  roomLeft = true;
+  closed = false;
 
-  send(message: unknown, callback?: SendCallback): boolean {
-    if (this.throwOnSend) throw new Error('channel closed');
+  send(message: unknown, callback?: (error: Error | null) => void): boolean {
+    if (this.closed) throw new Error('channel closed');
     this.sent.push(message);
     if (callback) this.callbacks.push(callback);
-    return this.belowHighWater;
+    return this.roomLeft;
   }
 }
 
-function setup(): {
-  ipc: FakeIpc;
-  exits: number[];
-  channel: ReturnType<typeof createNodeIpcExecutionHostChannel>;
-} {
-  const ipc = new FakeIpc();
-  const exits: number[] = [];
-  const channel = createNodeIpcExecutionHostChannel(ipc, (code) =>
-    exits.push(code),
-  );
-  return { ipc, exits, channel };
-}
+describe('a host talking over Node messaging', () => {
+  const setup = (): {
+    ipc: FakeIpc;
+    exits: number[];
+    channel: ReturnType<typeof createNodeIpcExecutionHostChannel>;
+  } => {
+    const ipc = new FakeIpc();
+    const exits: number[] = [];
+    const channel = createNodeIpcExecutionHostChannel(ipc, (code) =>
+      exits.push(code),
+    );
+    return { ipc, exits, channel };
+  };
+  afterEach(() => jest.useRealTimers());
 
-describe('createNodeIpcExecutionHostChannel', () => {
-  afterEach(() => {
-    jest.useRealTimers();
-  });
-
-  it('wraps incoming messages in { data }', () => {
-    const { ipc, channel } = setup();
+  it('receives messages, asks for a pause, and exits after its last send', () => {
+    const { ipc, exits, channel } = setup();
     const seen: unknown[] = [];
     channel.on('message', (event) => seen.push(event));
     ipc.emit('message', { hello: 'world' });
     expect(seen).toEqual([{ data: { hello: 'world' } }]);
-  });
-
-  it('exits immediately when nothing is pending', () => {
-    const { channel, exits } = setup();
+    const drained = jest.fn();
+    channel.onceDrained(drained);
+    expect(drained).toHaveBeenCalledTimes(1);
+    ipc.roomLeft = false;
+    channel.postMessage('a');
+    channel.postMessage('b');
+    expect(channel.congested()).toBe(true);
+    channel.onceDrained(drained);
     channel.exit(3);
+    ipc.callbacks[0]?.(null);
+    expect(drained).toHaveBeenCalledTimes(1);
+    expect(exits).toEqual([]);
+    ipc.callbacks[1]?.(null);
+    expect(channel.congested()).toBe(false);
+    expect(drained).toHaveBeenCalledTimes(2);
     expect(exits).toEqual([3]);
   });
 
-  it('holds exit until every pending send callback completes', () => {
-    const { ipc, channel, exits } = setup();
-    channel.postMessage('a');
-    channel.postMessage('b');
-    channel.exit(0);
-    expect(exits).toEqual([]);
-    ipc.callbacks[0]?.(null);
-    expect(exits).toEqual([]);
-    ipc.callbacks[1]?.(null);
-    expect(exits).toEqual([0]);
-  });
-
-  it('forces the exit after the flush timeout when a send never completes', () => {
-    jest.useFakeTimers();
-    const { channel, exits } = setup();
-    channel.postMessage('stuck');
-    channel.exit(1);
-    expect(exits).toEqual([]);
-    jest.advanceTimersByTime(5000);
-    expect(exits).toEqual([1]);
-  });
-
-  it('drops sends after a failed send and still exits with the requested code', () => {
-    const { ipc, channel, exits } = setup();
-    channel.postMessage('a');
-    ipc.callbacks[0]?.(new Error('EPIPE'));
-    channel.postMessage('b');
-    expect(ipc.sent).toEqual(['a']);
-    channel.exit(2);
-    expect(exits).toEqual([2]);
-  });
-
-  it('treats a synchronous send throw as a failed send', () => {
-    const { ipc, channel, exits } = setup();
-    ipc.throwOnSend = true;
-    channel.postMessage('a');
-    channel.exit(4);
-    expect(exits).toEqual([4]);
-  });
-
-  it('calls onDisconnect instead of exiting when the parent disconnects', () => {
-    const { ipc, channel, exits } = setup();
-    const onDisconnect = jest.fn();
-    channel.onDisconnect(onDisconnect);
-    ipc.emit('disconnect');
-    expect(onDisconnect).toHaveBeenCalledTimes(1);
-    expect(exits).toEqual([]);
-  });
-
-  it('exits non-zero when the parent disconnects with no handler and no exit requested', () => {
-    const { ipc, exits } = setup();
-    ipc.emit('disconnect');
-    expect(exits).toEqual([1]);
-  });
-
-  it('keeps the requested code when the parent disconnects after exit()', () => {
-    const { ipc, channel, exits } = setup();
-    channel.postMessage('a');
-    channel.exit(0);
-    ipc.emit('disconnect');
-    expect(exits).toEqual([0]);
-  });
-
-  it('reports congestion from send backpressure and clears it on drain', () => {
-    const { ipc, channel } = setup();
-    ipc.belowHighWater = false;
-    channel.postMessage('a');
-    expect(channel.congested()).toBe(true);
-    const drained = jest.fn();
-    channel.onceDrained(drained);
-    expect(drained).not.toHaveBeenCalled();
-    ipc.callbacks[0]?.(null);
-    expect(channel.congested()).toBe(false);
-    expect(drained).toHaveBeenCalledTimes(1);
-  });
-
-  it('runs onceDrained immediately when not congested', () => {
-    const { channel } = setup();
-    const drained = jest.fn();
-    channel.onceDrained(drained);
-    expect(drained).toHaveBeenCalledTimes(1);
+  type Setup = ReturnType<typeof setup>;
+  it.each<[string, number[], (it: Setup) => void]>([
+    [
+      'at once when nothing is waiting',
+      [2],
+      ({ channel }): void => channel.exit(2),
+    ],
+    [
+      'after a send fails, sending nothing more',
+      [2],
+      ({ ipc, channel }): void => {
+        channel.postMessage('a');
+        ipc.callbacks[0]?.(new Error('EPIPE'));
+        channel.postMessage('b');
+        expect(ipc.sent).toEqual(['a']);
+        channel.exit(2);
+      },
+    ],
+    [
+      'when messaging is already closed',
+      [2],
+      ({ ipc, channel }): void => {
+        ipc.closed = true;
+        channel.postMessage('a');
+        channel.exit(2);
+      },
+    ],
+    [
+      'within five seconds when a send never finishes',
+      [2],
+      ({ exits, channel }): void => {
+        jest.useFakeTimers();
+        channel.postMessage('stuck');
+        channel.exit(2);
+        expect(exits).toEqual([]);
+        jest.advanceTimersByTime(5_000);
+      },
+    ],
+    [
+      'with an error when the app disappears',
+      [1],
+      ({ ipc }): boolean => ipc.emit('disconnect'),
+    ],
+    [
+      'with the chosen code when the app disappears while exiting',
+      [2],
+      ({ ipc, channel }): void => {
+        channel.postMessage('a');
+        channel.exit(2);
+        ipc.emit('disconnect');
+      },
+    ],
+    [
+      'only by choice when it handles the app disappearing',
+      [],
+      ({ ipc, channel }): void => {
+        const lost = jest.fn();
+        channel.onDisconnect(lost);
+        ipc.emit('disconnect');
+        expect(lost).toHaveBeenCalledTimes(1);
+      },
+    ],
+  ])('exits %s', (_name, expected, act) => {
+    const it = setup();
+    act(it);
+    expect(it.exits).toEqual(expected);
   });
 });
 
-/*
- * CAN-9909 8a-H: the core daemon serves its agent host in process, over a
- * channel pair shaped like the stdio channel. Each side gets the other's
- * messages in order, as copies, and the launcher sees `exit` only after
- * every message the host posted before it.
- */
-describe('in-process execution host channel (CAN-9909 8a-H)', () => {
-  const pair = async (): Promise<{
-    host: ConnectedExecutionHostChannel;
-    launcher: InProcessExecutionHostLauncher;
-  }> => {
-    const { createInProcessExecutionHostChannelPair } =
-      await import('../execution-host/in-process-channel');
-    return createInProcessExecutionHostChannelPair();
-  };
-  const settle = (): Promise<void> =>
-    new Promise((resolve) => setImmediate(resolve));
-
-  it('delivers posts in order as {data} and clones payloads', async () => {
-    const { host, launcher } = await pair();
+describe('a host inside the daemon process', () => {
+  it('exchanges messages in order, unaffected by later edits', async () => {
+    const { host, launcher } = createInProcessExecutionHostChannelPair();
     const atHost: unknown[] = [];
     const atLauncher: unknown[] = [];
-    host.on('message', (event) => atHost.push(event));
+    host.on('message', ({ data }) => atHost.push(data));
     launcher.onMessage((message) => atLauncher.push(message));
-    const sent = { kind: 'serve', nested: { value: 1 } };
+    const sent = { nested: { value: 1 } };
+    const reply = { nested: { value: 2 } };
     launcher.postMessage(sent);
-    launcher.postMessage({ kind: 'second' });
-    const reply = { kind: 'serving', nested: { value: 2 } };
+    launcher.postMessage('second');
     host.postMessage(reply);
-    host.postMessage({ kind: 'after' });
-    // Delivery is never synchronous, as over a pipe.
-    expect(atHost).toEqual([]);
-    expect(atLauncher).toEqual([]);
+    host.postMessage('after');
+    host.onceDrained(() => atLauncher.push('drained'));
     sent.nested.value = 99;
     reply.nested.value = 99;
     await settle();
-    expect(atHost).toEqual([
-      { data: { kind: 'serve', nested: { value: 1 } } },
-      { data: { kind: 'second' } },
-    ]);
-    expect(atLauncher).toEqual([
-      { kind: 'serving', nested: { value: 2 } },
-      { kind: 'after' },
-    ]);
-    expect(host.congested()).toBe(false);
-    const drained = jest.fn();
-    host.onceDrained(drained);
-    await settle();
-    expect(drained).toHaveBeenCalledTimes(1);
+    expect(atHost).toEqual([{ nested: { value: 1 } }, 'second']);
+    expect(atLauncher).toEqual([{ nested: { value: 2 } }, 'after', 'drained']);
   });
 
-  it('host exit drains queued posts, then emits launcher exit with the code', async () => {
-    const { host, launcher } = await pair();
+  it('delivers its last messages before it exits, and nothing after', async () => {
+    const { host, launcher } = createInProcessExecutionHostChannelPair();
     const seen: unknown[] = [];
     launcher.onMessage((message) => seen.push(message));
     launcher.onExit((code) => seen.push(`exit ${code}`));
-    host.postMessage({ kind: 'reaped' });
+    host.postMessage('reaped');
     host.exit(3);
     host.exit(4);
+    host.postMessage('late');
     await settle();
-    expect(seen).toEqual([{ kind: 'reaped' }, 'exit 3']);
+    expect(seen).toEqual(['reaped', 'exit 3']);
+    expect(() => launcher.postMessage('late')).toThrow('no longer be reached');
   });
 
-  it('launcher kill fires host onDisconnect once', async () => {
-    const { host, launcher } = await pair();
+  it('is told once when it is disconnected', async () => {
+    const { host, launcher } = createInProcessExecutionHostChannelPair();
     const lost = jest.fn();
     host.onDisconnect(lost);
     launcher.disconnect();
     launcher.disconnect();
     await settle();
     expect(lost).toHaveBeenCalledTimes(1);
-    // The host can no longer be reached.
-    expect(() => launcher.postMessage({ kind: 'serve' })).toThrow();
-  });
-
-  it('posts after exit are dropped', async () => {
-    const { host, launcher } = await pair();
-    const atHost: unknown[] = [];
-    const atLauncher: unknown[] = [];
-    host.on('message', (event) => atHost.push(event));
-    launcher.onMessage((message) => atLauncher.push(message));
-    host.exit(0);
-    host.postMessage({ kind: 'late' });
-    await settle();
-    expect(atLauncher).toEqual([]);
-    expect(() => launcher.postMessage({ kind: 'late' })).toThrow();
-    expect(atHost).toEqual([]);
+    expect(() => launcher.postMessage('late')).toThrow('no longer be reached');
   });
 });

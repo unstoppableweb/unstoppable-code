@@ -42,7 +42,6 @@ import {
   teamStepLabel,
 } from './personal-organization-upgrade-copy';
 
-/** Who the invite goes into: an existing team, or Personal turned into one. */
 export type InviteToOrganizationTarget =
   | {
       readonly kind: 'team';
@@ -55,38 +54,21 @@ export type InviteToOrganizationTarget =
     };
 
 export interface InviteToOrganizationDialogProps {
-  /** Offer another setup from the Settings/sidebar checklist. */
   readonly readRestartPersonalOrganizationId?: (
     signal: AbortSignal,
   ) => Promise<string | null>;
   readonly contextOrganizationId?: string;
   readonly target: InviteToOrganizationTarget;
-  /** The host's transport for these operations. */
   readonly port: PersonalOrganizationUpgradePort;
-  /** Binds the run and its recovery record to the signed-in account. */
   readonly accountKey: string;
   readonly recovery?: PersonalOrganizationUpgradeRecovery;
-  /**
-   * Personal only. `true` for Invite a teammate (the email leads), `false`
-   * for Create a team (the email is optional).
-   */
   readonly inviteRequired?: boolean;
-  /**
-   * Runs once after a committed promotion so the host reloads its account and
-   * selects the team. A failure here never reads as a failed promotion.
-   */
   readonly onPromoted?: (
     outcome: PersonalOrganizationPromotionOutcome,
   ) => void | Promise<void>;
-  /**
-   * Opens the team's settings (desktop through an authenticated web handoff,
-   * web by navigating). When absent the dialog offers Done once something
-   * landed instead.
-   */
   readonly onManage?: (organizationId: string) => void;
   readonly onClose: () => void;
   readonly ownerDocument?: Document;
-  /** Store timing, for tests. */
   readonly pollIntervalMs?: number;
 }
 
@@ -111,8 +93,6 @@ function useUpgradeStore(
       },
       accountKey: props.accountKey,
       personalOrganizationId,
-      // An existing team only sends invitations, each idempotent per address,
-      // so it keeps no recovery record.
       ...(props.target.kind === 'team'
         ? { existingOrganizationId: props.target.organizationId }
         : {
@@ -135,8 +115,6 @@ function useUpgradeStore(
     });
     return (): void => {
       lifetime.current.active = false;
-      // React replays mount effects in development. Suspend mutations
-      // immediately, then dispose only if this was a real unmount.
       queueMicrotask(() => {
         if (!lifetime.current.active) store.getState().dispose();
       });
@@ -153,7 +131,6 @@ function projectNames(
 
 type ProjectOutcomeEntry = PersonalProjectOperation['projects'][number];
 
-/** A clean move needs no row; anything else is listed under the projects row. */
 function needsProjectRow(project: ProjectOutcomeEntry): boolean {
   return (
     (project.outcome !== 'moved' && project.outcome !== 'pending') ||
@@ -231,7 +208,6 @@ function ProjectActions({
   );
 }
 
-/** Before the durable operation exists: still moving, or the move never started. */
 function projectsStartStep(
   state: PersonalOrganizationUpgradeState,
   team: string,
@@ -285,7 +261,6 @@ function ProjectFailureDetail({
   );
 }
 
-/** The projects row: one line for all of them, with detail only on trouble. */
 function projectsStep(
   state: PersonalOrganizationUpgradeState,
   team: string,
@@ -295,7 +270,6 @@ function projectsStep(
   if (state.promotion === null || operation === null)
     return projectsStartStep(state, team, count);
   const names = projectNames(state.projects.items);
-  // Clean moves get no row of their own; automation reads them from here.
   const base = {
     key: 'projects',
     testId: `${P}-projects-step`,
@@ -349,7 +323,6 @@ function projectsStep(
   };
 }
 
-/** The first invite, sent as part of creating the team. */
 function inviteStep(
   state: PersonalOrganizationUpgradeState,
   email: string,
@@ -434,7 +407,6 @@ function additionalInviteStep(
   };
 }
 
-/** One checklist row per person invited from this dialog, in order. */
 function additionalInviteSteps(
   state: PersonalOrganizationUpgradeState,
 ): ProgressChecklistStep[] {
@@ -443,7 +415,6 @@ function additionalInviteSteps(
   );
 }
 
-/** The email field and Invite button that add one more invite row each. */
 function InviteMoreField({
   state,
   label,
@@ -453,7 +424,6 @@ function InviteMoreField({
   readonly state: PersonalOrganizationUpgradeState;
   readonly label: string;
   readonly disabled?: boolean;
-  /** Inviting is the dialog's task, not a step after it: its one primary. */
   readonly primary?: boolean;
 }): JSX.Element {
   const [draft, setDraft] = useState('');
@@ -489,11 +459,6 @@ function InviteMoreField({
   );
 }
 
-/**
- * After Create team: one checklist row per step (the team, the projects that
- * come along, and each invitation), each spinning until it lands. Trouble on
- * a row keeps its targeted retry and never undoes the team.
- */
 function UpgradeChecklist({
   state,
   team,
@@ -540,7 +505,6 @@ function UpgradeChecklist({
     steps.push(projectsStep(state, team, projectCount));
   if (canInvite && email !== '') steps.push(inviteStep(state, email));
   steps.push(...additionalInviteSteps(state));
-  // Retired checklists show only row summaries. Row details own the retry controls.
   const visibleSteps = state.retired
     ? steps.map((step) => ({ ...step, detail: null, substeps: [] }))
     : steps;
@@ -555,13 +519,6 @@ function UpgradeChecklist({
   );
 }
 
-/**
- * Invite someone into a team, or, from Personal, create the team first (CAN-3706).
- * Promotion, bringing projects, and the invite run in that order and land
- * independently: project or invite trouble is reported with a targeted retry
- * and never undoes the team. Only promotion and sending lock the dialog;
- * projects still moving can be closed and checked again later.
- */
 export function InviteToOrganizationDialog(
   props: InviteToOrganizationDialogProps,
 ): JSX.Element {
@@ -633,7 +590,6 @@ function InviteToOrganizationRun(
     setRestarting(true);
     setRestartUnavailable(false);
     store.getState().acknowledge();
-    // The fresh account read belongs to the generation after retirement.
     const reply = store.getState().captureChecklistReply();
     const deadline = setTimeout(() => {
       request.abort();
@@ -694,9 +650,7 @@ function InviteToOrganizationRun(
     const id = promotion.promotion.operationId;
     if (promotedRef.current === id) return;
     promotedRef.current = id;
-    void Promise.resolve(onPromoted(promotion)).catch(() => {
-      // Host refresh is best-effort; the promotion itself is committed.
-    });
+    void Promise.resolve(onPromoted(promotion)).catch(() => {});
   }, [onPromoted, promotion]);
 
   const close = (): void => {
@@ -764,21 +718,14 @@ function InviteToOrganizationRun(
   );
 }
 
-/** What every frame of this dialog shares: closing, locking and the slow-wait note. */
 interface FrameContext {
   readonly ownerDocument: Document | undefined;
   readonly onDismiss: () => void;
   readonly notes: JSX.Element | undefined;
-  /** Promotion or a first invite is in flight. */
   readonly criticalSubmission: boolean;
-  /** Critical work still within its bounded wait; close stays disabled. */
   readonly locked: boolean;
 }
 
-/**
- * An existing team: only invitations, as the same checklist the Create a team
- * flow ends with. Each send adds a row that spins until it lands.
- */
 function TeamInviteFrame({
   frame,
   state,
@@ -827,8 +774,6 @@ function TeamInviteFrame({
           />
         </Stack>
       }
-      // Leaving for settings is a way out, not the task: a secondary, so
-      // Invite stays the one primary.
       {...(onManage !== undefined
         ? {
             secondaryAction: {
@@ -846,7 +791,6 @@ function TeamInviteFrame({
   );
 }
 
-/** Whether the Personal form has everything it needs to create the team. */
 function canCreateTeam(
   state: PersonalOrganizationUpgradeState,
   port: PersonalOrganizationUpgradePort,
@@ -998,9 +942,7 @@ function PersonalChecklistFrame({
             void state
               .refreshPromotion()
               .then(() => reply.apply(() => onPromoted?.(promotion)))
-              .catch(() => {
-                // The host refresh is best-effort.
-              });
+              .catch(() => {});
           }}
         />
       }

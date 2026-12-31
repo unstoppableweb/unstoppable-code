@@ -11,7 +11,6 @@ export type {
   PluginsDiscoverySectionId,
 } from '@canopy/ui-shared/components';
 
-/** Desktop adapter that preserves remote-logo and active-brand rendering. */
 export function PluginsDiscoveryList(
   props: PluginsDiscoveryListProps,
 ): JSX.Element {

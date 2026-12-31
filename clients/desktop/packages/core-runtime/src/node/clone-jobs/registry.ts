@@ -28,13 +28,11 @@ import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyHandlerContext } from '../../runtime/types';
 import { isValidId } from '../identifiers';
 
-/** Grants issued exclusively to the launching desktop's proven peer. */
 export const CORE_CLONE_JOB_CALLER_GRANTS = [
   CORE_CLONE_JOB_GRANTS.read,
   CORE_CLONE_JOB_GRANTS.write,
 ] as const;
 
-/** All `core.cloneJob.*` operations bound to the caller's client lease. */
 export const CORE_CLONE_JOB_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_CLONE_JOB_QUERY_DEFINITIONS),
   ...Object.keys(CORE_CLONE_JOB_INSTRUCTION_DEFINITIONS),
@@ -71,14 +69,9 @@ export interface DaemonCloneJobRegistryOptions {
   readonly removeDirectory?: (path: string) => Promise<void>;
   readonly now?: () => number;
   readonly progressThrottleMs?: number;
-  /**
-   * Maximum time `cancel()` waits for a host-tracked (`core.cloneJob.report`)
-   * job to settle before marking the unresponsive job failed and resolving.
-   */
   readonly hostCancelTimeoutMs?: number;
 }
 
-/** Identifies the peer connection/lease that created a host-tracked clone job. */
 export interface HostCloneJobOwner {
   readonly clientInstanceId: string;
   readonly leaseId?: string;
@@ -122,7 +115,7 @@ function estimateClonePercent(
   return start + ((end - start) * (phasePercent ?? 0)) / 100;
 }
 
-function redactRemoteUrlCredentialsInText(text: string): string {
+export function redactRemoteUrlCredentialsInText(text: string): string {
   return text.replace(/\b([a-z][a-z\d+.-]*:\/\/)[^\s/?#'"<>]+@/gi, '$1');
 }
 
@@ -196,12 +189,6 @@ function assertDesktopPeer(
 
 export type DaemonCloneJobsListener = (jobs: CoreCloneJobSnapshot[]) => void;
 
-/**
- * Portable daemon-side in-memory registry of interactive Add-project clones
- * (CAN-9912). Owns snapshot state, redaction, throttling, cancel coordination,
- * and `core.cloneJob.events` fan-out for both daemon-executed and host-tracked
- * clone jobs.
- */
 export class DaemonCloneJobRegistry {
   private readonly jobs = new Map<string, CloneJobEntry>();
   private readonly listeners = new Set<DaemonCloneJobsListener>();
@@ -368,9 +355,7 @@ export class DaemonCloneJobRegistry {
         }
         try {
           await entry.releaseRemovedDestination?.();
-        } catch {
-          // Reservation stays held for launch recovery.
-        }
+        } catch {}
       }
       if (cancelled && snapshot.phase !== 'finishing') {
         this.jobs.delete(input.id);
@@ -392,11 +377,6 @@ export class DaemonCloneJobRegistry {
     }
   }
 
-  /**
-   * Apply a host-tracked clone lifecycle event (`core.cloneJob.report`),
-   * keeping the daemon registry as the single source of truth while the
-   * checkout executes on the launching desktop host.
-   */
   report(
     params: CoreCloneJobReportParams,
     owner?: HostCloneJobOwner,
@@ -527,8 +507,6 @@ export class DaemonCloneJobRegistry {
             cancelRequested: entry.cancelRequested === true,
           };
         }
-        // `finishing` is authoritative even if a cancel raced it: the host
-        // already crossed the point of no return into workspace publication.
         const wasCancelling =
           snapshot.status === 'cancelling' || entry.cancelRequested === true;
         snapshot.status = 'running';
@@ -659,10 +637,6 @@ export class DaemonCloneJobRegistry {
     }
   }
 
-  /**
-   * Marks active host-tracked jobs owned by a disconnected peer as failed
-   * (dismissable) and settles any waiting cancel calls.
-   */
   ownerDisconnected(clientInstanceId: string): number {
     let failed = 0;
     for (const entry of this.jobs.values()) {
@@ -677,10 +651,6 @@ export class DaemonCloneJobRegistry {
     return failed;
   }
 
-  /**
-   * Marks active host-tracked jobs bound to an ended client lease as failed
-   * (dismissable) and settles any waiting cancel calls.
-   */
   ownerLeaseEnded(leaseId: string): number {
     let failed = 0;
     for (const entry of this.jobs.values()) {
@@ -695,11 +665,6 @@ export class DaemonCloneJobRegistry {
     return failed;
   }
 
-  /**
-   * When the same `clientInstanceId` reconnects under a new unary lease,
-   * any active host-tracked jobs bound to its prior lease are orphaned:
-   * mark them failed (dismissable) and settle waiting cancels.
-   */
   ownerReconnected(owner: HostCloneJobOwner): number {
     if (!owner.leaseId) return 0;
     let failed = 0;
@@ -725,7 +690,6 @@ export class DaemonCloneJobRegistry {
     return true;
   }
 
-  /** The bundled Git worker joins an existing host-tracked job, never creates one. */
   checkout(
     jobId: string,
   ): Pick<DaemonCloneJobContext, 'signal' | 'progress'> | undefined {
@@ -852,9 +816,7 @@ export class DaemonCloneJobRegistry {
     for (const listener of Array.from(this.listeners)) {
       try {
         listener(snapshot);
-      } catch {
-        // One subscriber failing never breaks other listeners.
-      }
+      } catch {}
     }
   }
 }
@@ -871,11 +833,6 @@ function ownerFromContext(context: CanopyHandlerContext): HostCloneJobOwner {
   };
 }
 
-/**
- * RuntimeModule serving
- * `core.cloneJob.{list,background,cancel,dismiss,report,events}` on
- * core-daemon (CAN-9912).
- */
 export function createCoreCloneJobModule(
   options: CoreCloneJobModuleOptions = {},
 ): RuntimeModule {

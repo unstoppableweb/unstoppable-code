@@ -14,42 +14,18 @@ import {
 import { utf8ByteLength } from '../utf8-length';
 import { WORKER_CODE_GRAPH_GRANTS } from './code-graph';
 
-/*
- * The worker's code-graph reads (CAN-4150): queries over one worktree's graph,
- * or the summary of one repository's workspace base graph (CAN-5621), the
- * worktree graph's status, snapshot export and import, and custom-language
- * validation.
- * Parameters name a worktree and repository, never a host path; the worker
- * resolves the database, roots and resources itself. Every query answer
- * reports the graph's presence and source build state beside the read, so a
- * missing or rebuilding graph is explicit rather than an empty result.
- */
-
 const id = z.string().min(1).max(512);
 
-/**
- * Graph answers and snapshots are JSON of any size: a ready summary can reach
- * 2 MB and a snapshot carries the whole repository graph, so they are not held
- * to the bounded error-details JSON schema.
- */
 export const WorkerCodeGraphJsonValueSchema = z
   .unknown()
   .refine((value) => isGraphJsonValue(value), 'Expected JSON-safe data');
 
-/**
- * The most UTF-8 JSON bytes a snapshot import may carry: twice the largest
- * snapshot that can cross today, agentic-core's 124.5 MiB (CAN-9223). A
- * larger repository's snapshot is past V8's longest string and cannot be
- * serialized at all.
- */
 export const WORKER_CODE_GRAPH_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
 
-/** Where a snapshot schema keeps its byte cap, for the rows that pin it. */
 export const CODE_GRAPH_SNAPSHOT_MAX_BYTES_MARKER = Symbol.for(
   'canopy.codeGraphSnapshotMaxBytes',
 );
 
-/** A snapshot of at most `maxBytes` as UTF-8 JSON, checked as graph answers are. */
 export function codeGraphSnapshotJsonWithin(maxBytes: number): z.ZodUnknown {
   const schema = z
     .unknown()
@@ -63,19 +39,16 @@ export function codeGraphSnapshotJsonWithin(maxBytes: number): z.ZodUnknown {
   return schema;
 }
 
-/** JSON-safe data, of at most `maxBytes` as UTF-8 JSON, checked without recursion. */
 function isGraphJsonValue(
   value: unknown,
   maxBytes = Number.POSITIVE_INFINITY,
 ): boolean {
   let serialized: string | undefined;
   try {
-    // Throws on a cycle, which the walk below would never leave.
     serialized = JSON.stringify(value);
   } catch {
     return false;
   }
-  // UTF-8 never takes fewer bytes than UTF-16 code units.
   if (
     serialized !== undefined &&
     (serialized.length > maxBytes ||
@@ -116,10 +89,6 @@ export const WorkerCodeGraphScopeSchema = z.strictObject({
 
 export type WorkerCodeGraphScope = z.output<typeof WorkerCodeGraphScopeSchema>;
 
-/**
- * A workspace's published base graphs, one per repository (CAN-5621). Only a
- * query reads them, and only for the workspace summary.
- */
 export const WorkerCodeGraphWorkspaceBaseScopeSchema = z.strictObject({
   kind: z.literal('workspace_base'),
   workspaceId: id,
@@ -129,7 +98,6 @@ export type WorkerCodeGraphWorkspaceBaseScope = z.output<
   typeof WorkerCodeGraphWorkspaceBaseScopeSchema
 >;
 
-/** One graph query; a `calls` read answers each in order. */
 export const WorkerCodeGraphReadCallSchema = z.union([
   z.strictObject({
     method: z.literal('relationship-path'),
@@ -211,7 +179,6 @@ export const WorkerCodeGraphReadSchema = z.discriminatedUnion('kind', [
 
 export type WorkerCodeGraphRead = z.output<typeof WorkerCodeGraphReadSchema>;
 
-/** The caller-facing query families, kept apart in telemetry and diagnostics. */
 export const WORKER_CODE_GRAPH_QUERY_KINDS = [
   'context',
   'query',
@@ -265,15 +232,9 @@ export type WorkerCodeGraphStatusGetResult = z.output<
   typeof WorkerCodeGraphStatusGetResultSchema
 >;
 
-/**
- * The `core.runtime.initialize` client capability that asks for read
- * reports. A client that does not announce it gets read results and refusals
- * without them, as before CAN-5691.
- */
 export const WORKER_CODE_GRAPH_READ_REPORT_CAPABILITY =
   'worker.codeGraph.readReport';
 
-/** Every kind a read host read is counted under, query kinds included. */
 export const WORKER_CODE_GRAPH_READ_KINDS = [
   ...WORKER_CODE_GRAPH_QUERY_KINDS,
   'base-validation',
@@ -281,7 +242,6 @@ export const WORKER_CODE_GRAPH_READ_KINDS = [
   'snapshot-import',
 ] as const;
 
-/** A read the read host could not answer, as its telemetry names it. */
 export const WORKER_CODE_GRAPH_READ_FAILURES = [
   'queue-timeout',
   'execution-timeout',
@@ -294,13 +254,6 @@ export const WORKER_CODE_GRAPH_READ_FAILURES = [
 
 const milliseconds = z.number().min(0).max(86_400_000);
 
-/**
- * One read-host read, as the worker measured it (CAN-5691): what its query
- * telemetry and local read diagnostic record. The requesting interface
- * records it with its own consent and bundled telemetry configuration, so
- * each read is recorded once, by the client that asked for it. It names no
- * path, query or worker message.
- */
 export const WorkerCodeGraphReportedReadSchema = z.strictObject({
   kind: z.enum(WORKER_CODE_GRAPH_READ_KINDS),
   outcome: z.enum(['success', 'error', 'timeout', 'canceled']),
@@ -313,7 +266,6 @@ export type WorkerCodeGraphReportedRead = z.output<
   typeof WorkerCodeGraphReportedReadSchema
 >;
 
-/** Every read-host read one request ran, in the order they settled. */
 export const WorkerCodeGraphReadReportSchema = z.strictObject({
   reads: z.array(WorkerCodeGraphReportedReadSchema).max(64),
 });
@@ -322,22 +274,13 @@ export type WorkerCodeGraphReadReport = z.output<
   typeof WorkerCodeGraphReadReportSchema
 >;
 
-/** A read refusal's details: how its reads went, for a reporting client. */
 export const WorkerCodeGraphReadFailureDetailsSchema = z.strictObject({
   read: WorkerCodeGraphReadReportSchema,
 });
 
 export const WorkerCodeGraphQueryResultSchema = z.strictObject({
-  /**
-   * Whether the worktree's graph database, or any compatible published
-   * workspace base, existed when the read began.
-   */
   presence: z.enum(['present', 'absent']),
   ...graphState,
-  /**
-   * The read's answer, matching its `kind`; a missing graph reads as
-   * `missing`. A workspace base summary answers each repository's summary.
-   */
   result: z.strictObject({
     kind: z.enum([
       'calls',
@@ -349,10 +292,6 @@ export const WorkerCodeGraphQueryResultSchema = z.strictObject({
     ]),
     value: WorkerCodeGraphJsonValueSchema,
   }),
-  /**
-   * The reads this answer took, for a client that announced
-   * {@link WORKER_CODE_GRAPH_READ_REPORT_CAPABILITY}.
-   */
   read: WorkerCodeGraphReadReportSchema.optional(),
 });
 
@@ -360,11 +299,6 @@ export type WorkerCodeGraphQueryResult = z.output<
   typeof WorkerCodeGraphQueryResultSchema
 >;
 
-/**
- * The read host's closed refusals: admission (`busy`, `queueTimeout`), the
- * execution watchdog, a host that exited or answered badly, cancellation, and
- * a database the host could not read.
- */
 export const WORKER_CODE_GRAPH_READ_FAILURE_CODES = [
   'worker.codeGraph.read.busy',
   'worker.codeGraph.read.queueTimeout',
@@ -393,12 +327,10 @@ export const WorkerCodeGraphQueryErrorSchema = CanopyErrorPayloadSchema.extend({
 
 export const WorkerCodeGraphSnapshotExportParamsSchema = z.strictObject({
   scope: WorkerCodeGraphScopeSchema,
-  /** Required when the worktree has more than one repository. */
   repoId: id.optional(),
 });
 
 export const WorkerCodeGraphSnapshotExportResultSchema = z.strictObject({
-  /** The deterministic snapshot envelope the CLI writes to a file. */
   snapshot: WorkerCodeGraphJsonValueSchema,
 });
 
@@ -419,31 +351,22 @@ export const WorkerCodeGraphSnapshotImportResultSchema = z.strictObject({
   warnings: z.array(z.string().max(4_096)).max(1_000),
 });
 
-// Imports are keyed: a repeat with the same caller, key and parameters returns
-// the first outcome instead of importing twice; other parameters are refused.
 export const WorkerCodeGraphSnapshotImportErrorSchema =
   CanopyErrorPayloadSchema.extend({
     code: z
       .enum([
         ...WORKER_CODE_GRAPH_READ_FAILURE_CODES,
         ...WORKER_CODE_GRAPH_REQUEST_ERROR_CODES,
-        // A key reused with other parameters (CAN-4149's keyed replay).
         'worker.codeGraph.idempotencyKeyReused',
       ])
       .optional(),
     retry: CanopyKeyedRetryDirectiveSchema,
   });
 
-/**
- * How far language validation goes: `static` checks the config and its
- * entries without loading anything; `load` also loads each grammar and
- * compiles its tags queries, as a build would (CAN-6010).
- */
 export const WORKER_CODE_GRAPH_LANGUAGE_CHECKS = ['static', 'load'] as const;
 
 export const WorkerCodeGraphLanguagesValidateParamsSchema = z.strictObject({
   scope: WorkerCodeGraphScopeSchema,
-  /** Defaults to `static`. */
   check: z.enum(WORKER_CODE_GRAPH_LANGUAGE_CHECKS).optional(),
 });
 
@@ -458,10 +381,6 @@ export const WorkerCodeGraphLanguagesValidateResultSchema = z.strictObject({
       z.strictObject({
         id: z.string().min(1).max(512),
         extensions: z.array(z.string().min(1).max(256)).max(256),
-        /**
-         * Only a `load` check reports these: the entry's index in the
-         * config, and its loaded grammar's ABI version.
-         */
         index: z.number().int().nonnegative().optional(),
         abiVersion: z.number().int().nonnegative().optional(),
       }),

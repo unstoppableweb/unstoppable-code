@@ -99,8 +99,6 @@ async function answerRecoveryRequest(
   };
 }
 
-// The daemon can request exactly the reviewed transition once, only while
-// this desktop is awaiting its response. A reconnect cannot replay an effect.
 export async function withPendingRecoveryReview<T>(
   request: RecoveryRequest,
   deadlineMs: number,

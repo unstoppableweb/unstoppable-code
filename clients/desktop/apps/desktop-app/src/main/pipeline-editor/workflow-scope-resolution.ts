@@ -1,9 +1,3 @@
-// The renderer's call to resolve the open workflow's or draft's assistant
-// chat scope (workflow assistant history plan, phase 01g1). The scope is the
-// one pinned to the owner selected when the call starts, created on first
-// use; a call that spans an owner switch is refused rather than answered
-// with a scope the window may no longer show.
-
 import {
   PIPELINE_EDITOR_PROJECT_ID,
   type ResolveWorkflowChatScopeResult,
@@ -37,7 +31,6 @@ import {
   whenPipelineDefinitionRecovered,
 } from '../pipelines/pipeline-install-intents';
 
-/** A resolution that spanned an owner switch, or ran with none selected. */
 export class WorkflowChatScopeOwnerChangedError extends Error {
   override readonly name = 'WorkflowChatScopeOwnerChangedError';
   constructor() {
@@ -48,7 +41,6 @@ export class WorkflowChatScopeOwnerChangedError extends Error {
 
 const MAX_NAME_LENGTH = 512;
 
-/** A catalog or project workflow name: checked by shape, never `validateId`. */
 function isWorkflowName(value: unknown): value is string {
   return (
     typeof value === 'string' &&
@@ -64,12 +56,9 @@ function isRelativeWorkflowPath(value: unknown): value is string {
     !isWorkflowName(value) ||
     value.includes('\\') ||
     posix.isAbsolute(value) ||
-    // A drive-qualified path (`C:/…`) is absolute on Windows.
     win32.isAbsolute(value)
   )
     return false;
-  // One spelling per path: no empty, `.` or `..` segments, so equivalent
-  // paths never key separate scopes.
   return value
     .split('/')
     .every((part) => part !== '' && part !== '.' && part !== '..');
@@ -77,7 +66,6 @@ function isRelativeWorkflowPath(value: unknown): value is string {
 
 const MAX_ID_LENGTH = 128;
 
-/** A malformed locator is the renderer's input error, not a failure. */
 function invalidLocator(label: string): Error {
   return classifyError(new Error(`Invalid ${label}`), 'input.not_accepted');
 }
@@ -93,11 +81,9 @@ function opaqueId(value: unknown, label: string): string {
   return value;
 }
 
-/** The user pipeline store's own id contract (`definitions-store.ts`). */
 const USER_PIPELINE_ID = /^[A-Za-z0-9_-]+$/;
 
 function userPipelineId(value: unknown): string {
-  // The store sets no length limit, so neither does this.
   if (typeof value !== 'string' || !USER_PIPELINE_ID.test(value))
     throw invalidLocator('pipelineId');
   return value;
@@ -109,7 +95,6 @@ function sharedRemoteId(value: unknown): string {
   return value;
 }
 
-/** The locator a renderer sent, or a thrown error naming what is wrong. */
 export function parseWorkflowChatLocator(value: unknown): WorkflowChatLocator {
   if (!isRecord(value)) throw invalidLocator('workflow chat locator');
   switch (value.kind) {
@@ -139,35 +124,20 @@ export function parseWorkflowChatLocator(value: unknown): WorkflowChatLocator {
   }
 }
 
-/**
- * What the local pipeline metadata says of a user pipeline's owner:
- * `missing` when no local user pipeline has the id, `unreadable` when its
- * owner cannot be read, else its stored owner (`serializeWorkspaceContext`
- * form), `undefined` for a legacy pipeline with none yet.
- */
 export type UserPipelineOwnership =
   | 'missing'
   | 'unreadable'
   | { readonly owner: string | undefined };
 
-/** Reads and binds user pipeline owners synchronously, once loaded. */
 export interface UserPipelineOwners {
   read(pipelineId: string): UserPipelineOwnership;
-  /**
-   * Binds a legacy pipeline with no owner to `owner`, as its first use does
-   * elsewhere (`getUserPipelineOwner`). True when the pipeline is now
-   * `owner`'s, false when another owner holds it or it can't be read.
-   */
   bindUnowned(pipelineId: string, owner: string): boolean;
-  /** Whether the stored owners read so far have reached disk. */
   confirmDurable(): boolean;
 }
 
-/** Loads the pipeline stores, so every later read and bind is synchronous. */
 export type UserPipelineOwnersLoader = () => Promise<UserPipelineOwners>;
 
 async function loadStoredUserPipelineOwners(): Promise<UserPipelineOwners> {
-  // Deferred: the pipeline stores are not needed until a user pipeline opens.
   const [{ isLocalUserPipeline }, metadata] = await Promise.all([
     import('../pipelines/pipeline-owner-policy'),
     import('../pipelines/pipeline-local-metadata-store'),
@@ -204,12 +174,6 @@ async function loadStoredUserPipelineOwners(): Promise<UserPipelineOwners> {
   };
 }
 
-/**
- * Scopes a call minted and has not finished checking, with whether they were
- * kept. Another call that resolves one waits, and gets nothing if it was
- * withdrawn. A withdrawn scope stays listed until its retirement is written,
- * and for the life of the process if that fails.
- */
 const provisionalScopes = new Map<string, Promise<boolean>>();
 
 export async function locateWorkflowAssistantChat(
@@ -218,8 +182,8 @@ export async function locateWorkflowAssistantChat(
   stillSelected: () => void,
   registry: WorkflowChatRegistry = getWorkflowChatRegistry(),
 ): Promise<{ scopeId: string; locator: WorkflowChatLocator } | null> {
-  const { getChatStateService } =
-    await import('../services/chat-state-service');
+  const { readSessionChatScope } =
+    await import('../services/session-chat-scope-reads');
   const scopes = await registry.listActiveWorkflowScopes(owner);
   let match: { scopeId: string; locator: WorkflowChatLocator } | null = null;
   for (const scope of scopes) {
@@ -229,11 +193,14 @@ export async function locateWorkflowAssistantChat(
       PIPELINE_EDITOR_PROJECT_ID,
       scope.scopeId,
     );
-    const { tabs } = await getChatStateService().getCompatibilityTabs(
-      { projectId: PIPELINE_EDITOR_PROJECT_ID, worktreeId: scope.scopeId },
+    const { tabsFile } = await readSessionChatScope(
+      PIPELINE_EDITOR_PROJECT_ID,
+      scope.scopeId,
       { chatIds: [] },
+      { askOnce: true },
     );
-    if (!tabs.some((tab) => tab.id === chatId && tab.kind !== 'file')) continue;
+    if (!tabsFile.tabs.some((tab) => tab.id === chatId && tab.kind !== 'file'))
+      continue;
     if (match) return null;
     match = { scopeId: scope.scopeId, locator: scope.locator };
   }
@@ -246,15 +213,6 @@ export async function locateWorkflowAssistantChat(
   return match;
 }
 
-/**
- * The scope of the workflow or draft a renderer request names, for the owner
- * selected when the request starts (read synchronously, so a switch still
- * queued can't stand in for it). A person's own workflow has one scope
- * whoever opens it, so it is resolved only for the owner it is stored with,
- * and a legacy one with no owner yet is bound to the owner that opens it. A
- * new scope is minted only while the starting owner is still selected, stays
- * provisional until its checks pass, and is retired again when they fail.
- */
 export async function resolveWorkflowChatScopeForRenderer(
   value: unknown,
   registry: WorkflowChatRegistry = getWorkflowChatRegistry(),
@@ -264,8 +222,6 @@ export async function resolveWorkflowChatScopeForRenderer(
   const rawLocator = isRecord(value) ? value.locator : undefined;
   const archiveRequested =
     isRecord(rawLocator) && rawLocator.kind === 'legacy_archive';
-  // Every locator is validated before the owner or the registry is read, so
-  // a malformed one is an input error rather than an owner change.
   const chatId =
     isRecord(rawLocator) && rawLocator.kind === 'chat'
       ? opaqueId(rawLocator.chatId, 'chatId')
@@ -281,12 +237,8 @@ export async function resolveWorkflowChatScopeForRenderer(
   const revision = selectedWorkflowSelectionRevisionNow();
   if (!owner) throw new WorkflowChatScopeOwnerChangedError();
   const ownerKey = serializeWorkspaceContext(owner);
-  // A request made for another owner than the one selected now (its window
-  // had not yet seen a switch, or it waited before sending) is refused
-  // before anything is read or bound (phase 01g2).
   if (expectedOwner !== undefined && expectedOwner !== ownerKey)
     throw new WorkflowChatScopeOwnerChangedError();
-  // The same owner by the same selection: a switch away and back fails too.
   const stillSelected = (): void => {
     const now = selectedWorkflowOwnerNow();
     if (
@@ -385,9 +337,6 @@ export async function resolveWorkflowChatScopeForRenderer(
     unownedPipeline = stored.owner === undefined;
   }
 
-  // The pipeline is this owner's, so a user scope pinned to another owner is
-  // a stale one from before the pipeline was bound: it is replaced in the
-  // same write that finds it.
   const options = {
     admit: stillSelected,
     replaceOtherOwner: locator.kind === 'user',
@@ -421,7 +370,6 @@ export async function resolveWorkflowChatScopeForRenderer(
       });
     const first = await resolveUnderGuard();
     if (first !== null) return first;
-    // Install finalization can need the same definition guard.
     const recovery = await whenPipelineDefinitionRecovered(
       userLocator.pipelineId,
     );
@@ -451,16 +399,12 @@ export async function resolveWorkflowChatScopeForRenderer(
   } else {
     const pending = provisionalScopes.get(scope.scopeId);
     if (pending && !(await pending)) {
-      // Withdrawn, and still active when this call found it: its retirement
-      // is pending or failed, so try it again before refusing.
       if (provisionalScopes.get(scope.scopeId) === pending) {
         try {
           await registry.retireWorkflowChatScope(scope.scopeId);
           if (provisionalScopes.get(scope.scopeId) === pending)
             provisionalScopes.delete(scope.scopeId);
-        } catch {
-          // Still withdrawn: the next call that finds it tries again.
-        }
+        } catch {}
       }
       throw new WorkflowChatScopeOwnerChangedError();
     }
@@ -472,19 +416,14 @@ export async function resolveWorkflowChatScopeForRenderer(
       PIPELINE_EDITOR_PROJECT_ID,
       scope.scopeId,
     );
-    // No await from this check to the binding write.
     stillSelected();
     if (userPipelines && locator.kind === 'user') {
       const now = userPipelines.read(locator.pipelineId);
-      // Deleted, unreadable or bound to another owner meanwhile: the
-      // pipeline is not this owner's to open.
       if (
         typeof now !== 'object' ||
         (now.owner !== undefined && now.owner !== ownerKey) ||
         (unownedPipeline &&
           !userPipelines.bindUnowned(locator.pipelineId, ownerKey)) ||
-        // The owner the scope relies on must be on disk, including one an
-        // earlier call bound whose flush was not confirmed.
         !userPipelines.confirmDurable()
       ) {
         bindRefused = true;
@@ -492,17 +431,12 @@ export async function resolveWorkflowChatScopeForRenderer(
       }
     }
   } catch (error) {
-    // A scope minted for an owner no longer shown is withdrawn, so the item
-    // resolves afresh for whichever owner opens it next. Calls that find it
-    // meanwhile are refused until its retirement is written.
     if (scope.created) {
       settle(false);
       try {
         await registry.retireWorkflowChatScope(scope.scopeId);
         provisionalScopes.delete(scope.scopeId);
-      } catch {
-        // Kept listed as withdrawn: it is never handed out by this process.
-      }
+      } catch {}
     }
     if (error instanceof WorkflowChatScopeAccessError && !bindRefused)
       throw new WorkflowChatScopeOwnerChangedError();

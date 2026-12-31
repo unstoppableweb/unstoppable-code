@@ -1,11 +1,6 @@
 import type { SessionViewModel } from '@canopy/app-core';
 import type { CoreCoworkSidebarRows } from '@canopy/app-state/core-cowork';
 
-/**
- * The sidebar snapshot with the cloud projects after the local ones. Cloud
- * order is its own (the web core's listing order), so the cloud rows keep it
- * as one block below every local project.
- */
 type SidebarRows = Pick<SessionViewModel, 'workspaces' | 'worktrees'>;
 
 export function appendCloudSidebarRows(

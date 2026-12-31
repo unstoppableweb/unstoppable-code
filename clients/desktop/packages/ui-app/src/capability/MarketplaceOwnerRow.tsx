@@ -64,7 +64,6 @@ function MarketplaceOwnerDialog({
   const trigger = useRef<HTMLButtonElement | null>(null);
   return (
     <>
-      {/* Sharing management is available from every workflow tab. */}
       <Button
         ref={trigger}
         variant="secondary"
@@ -156,9 +155,7 @@ function OwnerRow({
         setRemoving(false);
         try {
           onUnshared('revoke');
-        } catch {
-          /* A confirmed removal remains successful. */
-        }
+        } catch {}
       }
     } catch {
       if (active.current)

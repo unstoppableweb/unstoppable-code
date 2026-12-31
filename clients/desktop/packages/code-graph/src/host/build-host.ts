@@ -48,28 +48,11 @@ import type {
   CodeGraphWorkerEagerSeedResponse,
 } from './build-protocol';
 
-/** Host facts the build host cannot read for itself. */
 export interface CodeGraphBuildHostFacts {
-  /**
-   * Whether open files block replacing a database file, as on Windows; seed
-   * installs then copy instead of renaming over a live target.
-   */
   readonly openFilesBlockReplacement: boolean;
-  /**
-   * Whether flushing a file or directory needs a handle opened for writing,
-   * as on Windows (`FlushFileBuffers` refuses a read-only handle).
-   */
   readonly flushRequiresWriteHandle?: boolean;
-  /** Where to write a CPU profile of each build; none without it. */
   readonly cpuProfileDirectory?: string;
-  /** The Git executable for the end-of-build worktree fingerprint. */
   readonly gitExecutable: string;
-  /**
-   * A script that serves parse workers when loaded on a worker thread (see
-   * `serveCodeGraphParseWorkerIfWorkerThread`), normally the host entry
-   * itself. Large builds then extract files in parallel; without it every
-   * file is extracted on the host thread.
-   */
   readonly parseWorkerScript?: string;
 }
 
@@ -128,9 +111,7 @@ async function startCodeGraphWorkerCpuProfiler(
   } catch {
     try {
       session.disconnect();
-    } catch {
-      // Diagnostic profiling must never alter worker completion semantics.
-    }
+    } catch {}
     return undefined;
   }
 
@@ -150,11 +131,6 @@ async function startCodeGraphWorkerCpuProfiler(
   };
 }
 
-/**
- * Adds base finalization to the returned timings. The finalized database is
- * sealed (checkpointed and integrity-checked), so this phase is reported but
- * never written into it.
- */
 function withFinalizeTiming(
   result: CodeGraphBuildResult,
   finalizeMs: number,
@@ -169,11 +145,6 @@ function withFinalizeTiming(
   };
 }
 
-/**
- * Seeds a worktree that has no completed graph. A single-repository worktree
- * with its one base clones it, keeping the base's metadata; anything else,
- * or a clone that cannot be used, fuses (row copy into a fresh database).
- */
 async function seedWorktreeDatabase(
   request: CodeGraphWorkerBuildRequest,
   preparation: NonNullable<CodeGraphWorkerBuildRequest['preparation']>,
@@ -213,21 +184,12 @@ async function seedWorktreeDatabase(
 }
 
 export interface CodeGraphBuildExecutionOptions {
-  /**
-   * Set only by the worker transport, which posts the published response
-   * and then the derived completion. In-process callers (tests) leave it
-   * unset and get today's single response with derived analysis inline.
-   */
   allowDeferredDerived?: boolean;
-  /** See {@link CodeGraphBuildHostFacts.openFilesBlockReplacement}. */
   openFilesBlockReplacement?: boolean;
-  /** See {@link CodeGraphBuildHostFacts.flushRequiresWriteHandle}. */
   flushRequiresWriteHandle?: boolean;
-  /** See {@link CodeGraphBuildHostFacts.parseWorkerScript}. */
   parseWorkers?: CodeGraphParseWorkerOptions;
 }
 
-/** A failure's closed class and errno; the message stays in process. */
 function failureDetail(error: unknown): {
   failureClass: CodeGraphFailureClass;
   errno?: string;
@@ -239,13 +201,6 @@ function failureDetail(error: unknown): {
   };
 }
 
-/**
- * Repairs the worktree's summary projection through an Engine-owned writer.
- * This is intentionally a normal `CodeGraphEngine.open` lifecycle, not a
- * second `openCodeGraphDatabase` handle. Opening a standalone engine can run
- * the usual migrations and initialize the parser runtime; this operation is
- * therefore writer-safe, not a claim that opening it is grammar-free.
- */
 export async function executeCodeGraphSummaryRepair(
   request: CodeGraphWorkerSummaryRepairRequest,
 ): Promise<CodeGraphWorkerSummaryRepairResponse> {
@@ -262,36 +217,19 @@ export async function executeCodeGraphSummaryRepair(
   } catch {
     return {
       ok: false,
-      // Do not send paths or SQLite diagnostics over the host
-      // boundary. The caller classifies this as a failed repair attempt.
       message: 'The code-graph summary repair could not be completed.',
     };
   } finally {
     try {
       engine?.close();
-    } catch {
-      // The utility process exits after answering; preserve the repair result.
-    }
+    } catch {}
   }
 }
 
-/**
- * The build worker's one job: open a {@link CodeGraphEngine} against the
- * fully-resolved paths in `request`, run one `buildOrUpdate`, and hand back a
- * typed response. Every path is supplied by the caller (main), so this derives
- * nothing from `cwd` or `process.env`. The whole body is wrapped so any
- * failure becomes `{ ok: false }` rather than a thrown error, and the engine
- * is always closed — a live `DatabaseSync` handle would otherwise keep file
- * descriptors open.
- *
- * Exported (not just served on a host channel) so it can be exercised
- * directly, in-process, against a real engine without launching a host.
- */
 export async function executeCodeGraphBuild(
   request: CodeGraphWorkerBuildRequest,
   execution?: CodeGraphBuildExecutionOptions,
 ): Promise<CodeGraphWorkerBuildResponse> {
-  // A finalized base must carry its derived analysis, so it never defers.
   const deferDerived =
     execution?.allowDeferredDerived === true &&
     request.deferDerived === true &&
@@ -339,8 +277,6 @@ export async function executeCodeGraphBuild(
         ? {}
         : { parseWorkers: execution.parseWorkers }),
     });
-    // The prelude main measured (queue wait, fingerprint, seed copy) and
-    // this worker's fusion are persisted with the build's own phase timings.
     const result = await engine.buildOrUpdate({
       ...request.options,
       deferDerived,
@@ -368,8 +304,6 @@ export async function executeCodeGraphBuild(
         );
       }
     }
-    // Finalization reopens the database for its checkpoint and full-page
-    // integrity scan, so the build connection must be closed first.
     const builtEngine = engine;
     engine = undefined;
     builtEngine.close();
@@ -402,9 +336,7 @@ export async function executeCodeGraphBuild(
     if (engine !== undefined) {
       try {
         engine.close();
-      } catch {
-        // Best-effort close; the worker process exits immediately after.
-      }
+      } catch {}
     }
     if (request.preparation !== undefined) {
       await rm(request.preparation.seedStagingDir, {
@@ -415,12 +347,6 @@ export async function executeCodeGraphBuild(
   }
 }
 
-/**
- * Runs the derived analysis a published worktree build left pending, in the
- * worker that published it (see `deferred-derived.ts`). It opens its own
- * connection and never fails the published build: any error is reported in
- * the completion and the graph keeps reporting stale derived data.
- */
 export async function executeDeferredCodeGraphDerived(input: {
   dbPath: string;
 }): Promise<CodeGraphWorkerDerivedCompletion> {
@@ -448,13 +374,10 @@ export async function executeDeferredCodeGraphDerived(input: {
   } finally {
     try {
       db?.close();
-    } catch {
-      // The worker exits right after; the completion already says what happened.
-    }
+    } catch {}
   }
 }
 
-/** Executes only the eager snapshot install; it never parses source files. */
 export async function executeCodeGraphEagerSeed(
   request: CodeGraphWorkerEagerSeedRequest,
   facts: Pick<
@@ -564,8 +487,6 @@ export async function executeCodeGraphEagerSeed(
       },
       codeGraphSeedSchema,
     );
-    // An unflushed seed installed nothing. Answer a failure, not `existing`,
-    // so the caller still tries its fallback.
     for (const outcome of result.outcomes) {
       if (
         outcome.status === 'cold-fallback' &&
@@ -649,10 +570,6 @@ function isWorkerEagerSeedRequest(
   );
 }
 
-/**
- * The worktree graph a request writes, which its host holds the writer lease
- * for. Base finalization writes a private staging database and takes none.
- */
 function worktreeGraphWrittenBy(payload: unknown): string | undefined {
   if (isWorkerEagerSeedRequest(payload)) return payload.targetDbPath;
   if (isWorkerSummaryRepairRequest(payload)) return payload.dbPath;
@@ -661,11 +578,6 @@ function worktreeGraphWrittenBy(payload: unknown): string | undefined {
   return undefined;
 }
 
-/**
- * Fingerprints the worktree again after its build published and stores the
- * fingerprint when it still equals the one observed before the build. The
- * caller holds the graph's writer lease.
- */
 export async function persistEndOfBuildFingerprint(input: {
   dbPath: string;
   repositories: CodeGraphWorkerBuildRequest['repositories'];
@@ -687,7 +599,6 @@ export async function persistEndOfBuildFingerprint(input: {
   if (end !== input.start) return { outcome: 'unstable', endFingerprintMs };
   let db: CodeGraphDatabase | undefined;
   try {
-    // Opening a missing path would create an empty database.
     if (!existsSync(input.dbPath))
       return { outcome: 'error', endFingerprintMs };
     db = openCodeGraphDatabase(input.dbPath);
@@ -696,12 +607,8 @@ export async function persistEndOfBuildFingerprint(input: {
       setMetadataValue(writer, 'worktree_fingerprint', end),
     );
     try {
-      // As at the engine's close: a kept reader would otherwise leave this
-      // write in the WAL after the build host exits.
       writer.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    } catch {
-      // SQLite checkpoints later; the fingerprint is already committed.
-    }
+    } catch {}
     return {
       outcome: 'persisted',
       endFingerprintMs,
@@ -716,9 +623,7 @@ export async function persistEndOfBuildFingerprint(input: {
   } finally {
     try {
       db?.close();
-    } catch {
-      // The outcome is already decided.
-    }
+    } catch {}
   }
 }
 
@@ -735,8 +640,6 @@ async function respondOnce(
     const writtenGraph = worktreeGraphWrittenBy(payload);
     if (writtenGraph !== undefined) {
       try {
-        // Another process (the CLI) may be writing this graph; wait for it.
-        // The launcher's timeout and cancel still end a host that waits.
         lease = await acquireCodeGraphWriterLease(writtenGraph);
       } catch (error) {
         channel.postMessage({
@@ -772,7 +675,6 @@ async function respondOnce(
           gitExecutable: facts.gitExecutable,
         });
       }
-      // The caller is answered as soon as the graph is published.
       channel.postMessage(response);
       if (response.ok && response.derivedPending === true) {
         channel.postMessage(
@@ -788,18 +690,10 @@ async function respondOnce(
   } finally {
     lease?.release();
     await cpuProfiler?.stop().catch(() => undefined);
-    // One response per launch (plus the derived completion after a
-    // `derivedPending` response), then exit; the runner treats this exit as
-    // the normal completion path.
     channel.exit(0);
   }
 }
 
-/**
- * Serves one build host request on `channel`: a build, an eager seed or a
- * summary repair. A host entry calls it once, after installing the bundled
- * resources its process resolves.
- */
 export function serveCodeGraphBuildHost(
   channel: CodeGraphHostChannel,
   facts: CodeGraphBuildHostFacts,

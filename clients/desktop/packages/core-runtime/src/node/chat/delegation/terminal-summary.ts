@@ -9,7 +9,6 @@ import type {
   StoredDelegateOutput,
 } from './broker';
 
-/** Enumerable on purpose: object spreads must not erase the storage guard. */
 export const TERMINAL_DELEGATION_SUMMARY_TAG =
   '__canopyTerminalDelegationSummary' as const;
 
@@ -26,13 +25,11 @@ export interface TerminalDelegationHistoricalStopReason {
   readonly stopReason: DelegationStopReason;
 }
 
-/** Metadata needed by synchronous broker projections after body eviction. */
 export interface TerminalDelegationSummaryIndex {
   readonly historyCount: number;
   readonly firstHistoricalTimestamp: number;
   readonly firstHistoricalOrigin?: StoredDelegationV3['registration']['origin'];
   readonly resultMetadata: readonly TerminalDelegationResultMetadata[];
-  /** Only frozen legacy results may bypass the canonical stream resolver. */
   readonly legacyResultGenerations: readonly number[];
   readonly historicalStopReasons: readonly TerminalDelegationHistoricalStopReason[];
   readonly stateSequence: number;
@@ -49,11 +46,6 @@ type SummaryV3 = Omit<StoredDelegationV3, 'legacyPrefix'> & {
   readonly legacyPrefix?: SummaryLegacyPrefix;
 };
 
-/**
- * An in-memory, tagged view of a terminal StoredDelegation. It intentionally
- * remains structurally assignable to StoredDelegation so metadata-only broker
- * projections do not need a parallel record API.
- */
 export type TerminalDelegationSummary = (SummaryLegacy | SummaryV3) & {
   readonly [TERMINAL_DELEGATION_SUMMARY_TAG]: true;
   readonly summaryIndex: TerminalDelegationSummaryIndex;
@@ -207,7 +199,6 @@ function summaryIndexFor(
   };
 }
 
-/** Narrow positive discriminator used by both broker and storage boundaries. */
 export function isTerminalDelegationSummary(
   value: unknown,
 ): value is TerminalDelegationSummary {
@@ -218,7 +209,6 @@ export function isTerminalDelegationSummary(
   );
 }
 
-/** Remove all retained historical and current transcript/result bodies. */
 export function summarizeTerminalDelegation(
   record: StoredDelegation,
 ): TerminalDelegationSummary {
@@ -257,7 +247,6 @@ export function summarizeTerminalDelegation(
   return summary;
 }
 
-/** True only when a loaded durable record belongs to this exact summary. */
 export function matchesTerminalDelegationSummary(
   summary: TerminalDelegationSummary,
   record: StoredDelegation,

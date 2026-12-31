@@ -1,11 +1,3 @@
-/**
- * Claude Code `Workflow` launches read from a root chat's loaded messages.
- *
- * A launch is the `Workflow` tool call plus its launch receipt (the
- * tool_result). The receipt names the run id, the provider task id and the
- * run's transcript directory. Transcript directories are host paths: they
- * stay in this desktop-only projection and never enter the subagent tree.
- */
 import {
   workflowLaunches,
   type WorkflowLaunch,
@@ -19,17 +11,12 @@ export {
   type WorkflowLaunch,
 } from '@canopy/ui-shared/components/chat';
 
-/** The root chat a paired computer's run is read by, on that computer. */
 export interface PairedWorkflowRunChat {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
 }
 
-/**
- * Where a launched run is read from: a dir here, or a paired root chat's ids,
- * whose receipt names no dir (CAN-9433). Never put in the tree.
- */
 export type WorkflowRunLocation = {
   readonly runId: string;
   readonly toolUseId: string;
@@ -60,11 +47,6 @@ const pairedLocationCache = new WeakMap<
 const EMPTY_LAUNCHES: readonly WorkflowLaunch[] = [];
 const EMPTY_LOCATIONS: readonly WorkflowRunLocation[] = [];
 
-/**
- * Every `Workflow` tool call in launch order, with its receipt when present.
- * Cached per messages array, so repeated calls on an unchanged transcript are
- * cheap and return the same array.
- */
 export function collectWorkflowLaunches(
   messages: readonly ChatMessage[],
 ): readonly WorkflowLaunch[] {
@@ -102,10 +84,6 @@ export function collectWorkflowLaunches(
   return launches;
 }
 
-/**
- * Launches whose receipt named both a run id and a transcript directory, in
- * launch order. The first launch wins when a run id repeats.
- */
 export function collectWorkflowRunLocations(
   messages: readonly ChatMessage[],
 ): readonly WorkflowRunLocation[] {
@@ -132,7 +110,6 @@ export function collectWorkflowRunLocations(
   return result;
 }
 
-/** A paired root chat's launches with a run id, as collectWorkflowRunLocations. */
 export function collectPairedWorkflowRunLocations(
   messages: readonly ChatMessage[],
   chat: PairedWorkflowRunChat,
@@ -159,7 +136,6 @@ export function collectPairedWorkflowRunLocations(
   return result;
 }
 
-/** One launched run's location in a root chat, here or by `pairedChat`. */
 export function findWorkflowRunLocation(
   messages: readonly ChatMessage[],
   runId: string,
@@ -172,7 +148,6 @@ export function findWorkflowRunLocation(
   ).find((location) => location.runId === runId);
 }
 
-/** Whether a root chat has launched at least one Claude Code workflow. */
 export function hasWorkflowLaunches(messages: readonly ChatMessage[]): boolean {
   return collectWorkflowLaunches(messages).length > 0;
 }

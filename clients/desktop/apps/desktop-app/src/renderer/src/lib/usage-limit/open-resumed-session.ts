@@ -1,9 +1,3 @@
-/**
- * Destinations for resume-queue entries (CAN-4894). Confirming one chat, a
- * queue row, Done, and the sidebar chip all open the session a queue entry
- * resumes through the automation-run opener, so destination validation and
- * cowork normalization stay in one place. Nothing here changes the queue.
- */
 import {
   COWORK_HOME_WORKTREE_ID,
   STANDALONE_CHAT_PROJECT_ID,
@@ -28,11 +22,6 @@ import { useResumeQueueStore } from '@/stores/resumeQueueStore';
 export const RESUME_DESTINATION_ERROR =
   'Couldn’t open this session. Try again from the queue.';
 
-/**
- * The chat an interrupted-session target names. App Advisor and standalone
- * chats map to their own destinations; a standalone chat's cowork workspace
- * occupies the worktree slot. Navigation only: a resumed turn is the caller's.
- */
 export function usageLimitedChatDestination(
   target: UsageLimitedChatTarget,
   userMessageId?: string,
@@ -64,11 +53,6 @@ export function usageLimitedChatDestination(
   };
 }
 
-/**
- * Opens an interrupted chat without resuming it: a worktree or cowork chat in
- * its workspace's navigation context, and App Advisor chats directly. The
- * opener revalidates the chat, so a stale destination opens nothing.
- */
 export function openInterruptedChatWithoutResuming(
   target: UsageLimitedChatTarget,
 ): void {
@@ -85,7 +69,6 @@ export function openInterruptedChatWithoutResuming(
         }
       })
       .catch((error: unknown) => {
-        // A failed open stays quiet, as on Home; record it for diagnosis.
         reportClientAppError(error);
       });
   if (destination.kind === 'worktree-chat') {
@@ -101,10 +84,6 @@ export function openInterruptedChatWithoutResuming(
   trackResume(open);
 }
 
-/**
- * Map an entry to its session. Focus only a resumed chat, using an accepted
- * message identity supplied by the chat read, never the queue's random id.
- */
 export function resumeQueueEntryDestination(
   entry: ResumeQueueEntry,
   userMessageId?: string,
@@ -121,14 +100,12 @@ export function resumeQueueEntryDestination(
   }
 }
 
-/** Label for the control that opens an entry's destination. */
 export function resumeQueueEntryDestinationLabel(
   entry: ResumeQueueEntry,
 ): string {
   return automationRunDestinationLabel(resumeQueueEntryDestination(entry));
 }
 
-/** Open an entry's destination; a rejected navigation is an unsuccessful result. */
 export async function openResumeQueueEntry(
   entry: ResumeQueueEntry,
 ): Promise<OpenAutomationRunDestinationResult> {
@@ -150,10 +127,6 @@ export async function openResumeQueueEntry(
       }
       const file = await window.api.chat.loadTabs({ projectId, worktreeId });
       const tab = file.tabs.find((candidate) => candidate.id === chatId);
-      // Ordinary resumes use a deterministic message id; provider sign-in
-      // recovery can use the queue id. Reveal the latest accepted turn in
-      // either case, including results completed while this chat was offscreen.
-      // Legacy tabs without a receipt retain their latest user turn in messages.
       userMessageId =
         tab?.lastAcceptedUserMessageId ??
         tab?.messages
@@ -194,13 +167,6 @@ function sameTarget(
 const isPending = (entry: ResumeQueueEntry): boolean =>
   entry.status === 'waiting' || entry.status === 'resuming';
 
-/**
- * The entry a single confirmed chat may open directly, or null when the queue
- * dialog should open instead: more than one target, a pipeline, a paused or
- * erroring queue, a failed entry, another pending entry, or a missing or
- * ambiguous match. A matching `resumed` entry stays eligible, because a fast
- * provider can finish before enqueue returns.
- */
 export function directResumeEntry(
   snapshot: ResumeQueueSnapshot,
   targets: readonly UsageLimitedSessionTarget[],
@@ -222,7 +188,6 @@ export function directResumeEntry(
   return match;
 }
 
-/** The chat Done opens: the queue's only resumed entry, when it is a chat. */
 export function soleResumedChatEntry(
   snapshot: ResumeQueueSnapshot,
 ): ResumeQueueEntry | null {

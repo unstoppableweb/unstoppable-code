@@ -10,6 +10,7 @@ import {
 } from '@canopy/core-runtime';
 import {
   CORE_CLAUDE_TERMINAL_GRANT,
+  CORE_CLAUDE_TERMINAL_INTERRUPT_SETTLES_REVISION,
   type CORE_CLAUDE_TERMINAL_INSTRUCTION_DEFINITIONS,
   type CoreClaudeTerminalCleanupDecision,
   type CoreClaudeTerminalCleanupReason,
@@ -23,6 +24,7 @@ import {
   getElectronDaemonFilesContext,
 } from './electron-daemon-access';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
+import { saveClaudeTerminalState } from '../terminal/daemon-claude-terminal-chat-record';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
 export const DAEMON_CLAUDE_TERMINAL_PLATFORMS: Readonly<
@@ -53,8 +55,6 @@ async function session(): Promise<ElectronDaemonClient> {
   return client;
 }
 
-// A read must not pass a PTY notification that is still acquiring its lease.
-// Queue per chat so an unrelated chat can still receive hooks.
 const tails = new Map<string, Promise<void>>();
 function ordered<T>(
   scope: CoreClaudeTerminalScope,
@@ -87,8 +87,6 @@ interface Observation extends CoreClaudeTerminalScope {
   event: CoreClaudeTerminalEvent;
 }
 
-// A lost response must not strand every subsequent hook behind a sequence
-// gap. Repeating the same observation is safe even if it already committed.
 const pending = new Map<string, Observation[]>();
 
 function scopeKey(scope: CoreClaudeTerminalScope): string {
@@ -121,7 +119,6 @@ async function flush(
         error.payload.kind === 'failed_precondition'
       ) {
         pending.delete(key);
-        // Releasing an already removed or replaced session is complete.
         if (
           error.payload.code === 'core.agent.claudeTerminal.stale' &&
           (params.event.kind === 'exit' || params.event.kind === 'cleanup')
@@ -163,11 +160,6 @@ type SyncParams = CanopyDispatcherInstructionParamsInput<
   'core.agent.claudeTerminal.syncTranscript'
 >;
 
-/**
- * Sample the hosted turn after the queue and session acquisition. A null
- * result cancels the request. An ended turn can still import its final
- * transcript, but sends no recovery state. Admission is never replayed.
- */
 export function admitClaudeTerminalTranscriptSync(
   scope: CoreClaudeTerminalScope,
   sessionKey: string,
@@ -175,8 +167,6 @@ export function admitClaudeTerminalTranscriptSync(
   hosted?: () => SyncParams['recovery'] | null,
 ): Promise<CoreClaudeTerminalState | false> {
   return ordered(scope, async () => {
-    // A queued observation the daemon refuses is dropped from the replay
-    // queue; the admission below resyncs the sequence it left behind.
     await flush(scope).catch((error: unknown) => {
       if (!isStale(error)) throw error;
     });
@@ -204,12 +194,6 @@ export function admitClaudeTerminalTranscriptSync(
   });
 }
 
-/**
- * The desktop peer's side of a cleanup or interrupt: main hosts the PTY, so
- * it reports the generation it runs when the admission is sent (after every
- * earlier observation of this chat), then performs only what the daemon
- * admitted.
- */
 export interface ClaudeTerminalPeerSession {
   readonly sessionKey: string;
   readonly startedAt?: number;
@@ -223,9 +207,6 @@ export function admitClaudeTerminalCleanup(
 ): Promise<CoreClaudeTerminalCleanupDecision> {
   return ordered(scope, async () => {
     try {
-      // A refused observation is already discarded and an undelivered one
-      // stays queued in case this session lives on. Either way the
-      // admission below still judges the hosted generation.
       await flush(scope).catch(() => undefined);
       const signal = AbortSignal.timeout(30_000);
       const client = await untilCallAborted(session(), signal);
@@ -240,9 +221,6 @@ export function admitClaudeTerminalCleanup(
       );
       return result.decision;
     } catch (error) {
-      // A daemon that did not answer cannot keep a PTY alive: teardown of
-      // the session this peer hosts fails toward release. A refusal the
-      // daemon did answer (another live generation) stands.
       const live = hosted();
       if (live && !answeredRefusal(error)) return 'release';
       throw error;
@@ -262,28 +240,75 @@ function answeredRefusal(error: unknown): boolean {
 
 export function admitClaudeTerminalInterrupt(
   scope: CoreClaudeTerminalScope,
-  hosted: () => ClaudeTerminalPeerSession | undefined,
+  hosted: () =>
+    | (ClaudeTerminalPeerSession & {
+        readonly planImplementationUserMessageId?: string;
+      })
+    | undefined,
 ): Promise<CoreClaudeTerminalInterruptDecision> {
   return ordered(scope, async () => {
-    // As for cleanup, the admission judges the turn whatever the queue held.
     await flush(scope).catch(() => undefined);
-    const live = hosted();
-    // Nothing to stop: the turn ended while earlier observations drained.
-    if (!live?.running || live.startedAt === undefined) return 'dropped';
+    if (!hosted()?.running) return 'dropped';
     const signal = AbortSignal.timeout(30_000);
     const client = await untilCallAborted(session(), signal);
+    const live = hosted();
+    if (!live?.running || live.startedAt === undefined) return 'dropped';
+    if (
+      (client.manifest.schemaRevisions?.get(
+        'core.agent.claudeTerminal.interrupt',
+      ) ?? 0) < CORE_CLAUDE_TERMINAL_INTERRUPT_SETTLES_REVISION
+    )
+      throw new CanopyOperationError({
+        kind: 'capability_unavailable',
+        message:
+          "Update the app's background service to stop a Claude Code terminal's turn.",
+        retry: { kind: 'never' },
+      });
+    const { planImplementationUserMessageId } = live;
     const result = await client.instruction(
       'core.agent.claudeTerminal.interrupt',
       {
         ...address(scope),
         sessionKey: live.sessionKey,
         startedAt: live.startedAt,
+        ...(planImplementationUserMessageId !== undefined && {
+          planImplementationUserMessageId,
+        }),
       },
       { signal },
     );
     return result.decision;
   });
 }
+
+const INTERRUPT_FIRST_RETRY_MS = 1_000;
+const INTERRUPT_LAST_RETRY_MS = 30_000;
+
+export async function admitObservedClaudeTerminalInterrupt(
+  ...ask: Parameters<typeof admitClaudeTerminalInterrupt>
+): Promise<CoreClaudeTerminalInterruptDecision> {
+  for (let delay = INTERRUPT_FIRST_RETRY_MS; ; delay *= 2) {
+    try {
+      return await admitClaudeTerminalInterrupt(...ask);
+    } catch (error) {
+      if (
+        answeredRefusal(error) ||
+        (error instanceof CanopyOperationError &&
+          error.payload.kind === 'capability_unavailable')
+      )
+        throw error;
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, Math.min(delay, INTERRUPT_LAST_RETRY_MS)).unref();
+    });
+  }
+}
+
+const SAVED_EVENTS: ReadonlySet<CoreClaudeTerminalEvent['kind']> = new Set([
+  'hook',
+  'sync',
+  'firstOutput',
+]);
 
 export function transitionClaudeTerminal(
   scope: CoreClaudeTerminalScope,
@@ -294,7 +319,6 @@ export function transitionClaudeTerminal(
   const params = { ...address(scope), sessionKey, sequence, event };
   return ordered(scope, async () => {
     const key = scopeKey(scope);
-    // Teardown supersedes undelivered observations of this exact session.
     if (event.kind === 'open') await flush(scope);
     const queue = pending.get(key) ?? [];
     const terminal =
@@ -309,10 +333,10 @@ export function transitionClaudeTerminal(
       const state = await flush(scope);
       if (!state && event.kind !== 'exit' && event.kind !== 'cleanup')
         throw canopyUnavailableError();
+      if (state && SAVED_EVENTS.has(event.kind))
+        saveClaudeTerminalState(address(scope), state);
       return state;
     } catch (error) {
-      // A lost open reply may have left a starting record. Compensate
-      // with a generation-fenced release before any later query or launch.
       if (event.kind === 'open') {
         pending.set(key, [{ ...params, sequence: 2, event: { kind: 'exit' } }]);
         await flush(scope).catch(() => undefined);

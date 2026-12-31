@@ -1,10 +1,3 @@
-/*
- * A multi-repository worktree create's admission reads on the daemon
- * (CAN-10304 C1b): phase A's Git checks (daemon-multi-repo-create.ts) bound
- * to the recorded hosts, each run in the repository its probe names, as the
- * call's caller. None is an effect; every refusal is typed, so a keyed
- * attempt frees its key.
- */
 import { randomUUID } from 'node:crypto';
 import type { CanopyHandlerContext } from '../../../runtime/types';
 import { isValidId } from '../../identifiers';
@@ -20,15 +13,8 @@ import type {
   MultiRepoProbe,
 } from '../../worktree/daemon-multi-repo-create';
 
-/** The longest id the daemon's scope reader serves. */
 const MAX_SERVED_ID_LENGTH = 512;
 
-/**
- * Whether the daemon's scope reader serves every configured member id. It
- * refuses a project with any id it can't serve, selected or not, so the
- * create's owner fence would fail untyped for it; admission refuses such a
- * project first (CAN-10484's rule for repair, applied to create).
- */
 export function servesEveryMemberId(
   configured: readonly { readonly id: string }[],
 ): boolean {
@@ -47,11 +33,9 @@ export interface DaemonMultiRepoPhaseADeps {
     | 'existingBranchFacts'
     | 'resolveBase'
   >;
-  /** D9: a base the daemon doesn't resolve (a commit ID, a `refs/` name, a tag). */
   refuseBaseUnserved(): never;
 }
 
-/** Every probe settles before the answer, so no Git process outlives a refusal. */
 async function settleAll<T>(work: readonly Promise<T>[]): Promise<T[]> {
   const values: T[] = [];
   for (const result of await Promise.allSettled(work)) {
@@ -65,8 +49,6 @@ export function daemonMultiRepoPhaseAGit(
   deps: DaemonMultiRepoPhaseADeps,
 ): MultiRepoPhaseAGit {
   const { workspaceId, context, git } = deps;
-  // Admission names no worktree yet: the probe's repository comes from the
-  // project's records, by its member id.
   const scopeOf = (probe: MultiRepoProbe): WorktreeCreateTarget => ({
     workspaceId,
     worktreeId: randomUUID(),
@@ -76,10 +58,6 @@ export function daemonMultiRepoPhaseAGit(
     git.isBranchNameAvailable(scopeOf(probe), branch, context);
   return {
     assertCreatable: async (probes, branch) => {
-      // Validity first, as the single-repo admission and the desktop's
-      // ensureBranchCanBeCreated: a malformed name is invalid, never taken.
-      // Once, in the first probe's repository: `git check-ref-format
-      // --branch` doesn't depend on the repository it runs in.
       const [first] = probes;
       if (
         first !== undefined &&
@@ -104,9 +82,11 @@ export function daemonMultiRepoPhaseAGit(
           git.existingBranchFacts(scopeOf(probe), branch, context),
         ),
       );
+      const names = new Map(probes.map((probe) => [probe.repoId, probe.name]));
       return assertExistingBranchUsable(
         new Map(probes.map((probe, index) => [probe.repoId, facts[index]])),
         branch,
+        (repoId) => names.get(repoId) ?? repoId,
       );
     },
     resolveBase: async (probe, baseBranch): Promise<WorktreeCreateBase> => {

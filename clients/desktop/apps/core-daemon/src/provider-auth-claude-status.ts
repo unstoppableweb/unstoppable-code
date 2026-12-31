@@ -1,17 +1,17 @@
-import { Buffer } from 'node:buffer';
+import { claudeChildHome } from '@canopy/core-platform/claude-place';
 import { execFile } from 'node:child_process';
 import { readFile, stat } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
-import { join, win32 } from 'node:path';
+import { join } from 'node:path';
 import type { UserEnvironmentPort } from '@canopy/core-platform/user-environment';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import {
   buildClaudeAuthStatusFromPayload,
   claudeCodeCredentialsKeychainService,
-  claudeCodeWindowsCredentialTargetName,
   hasUserSuppliedClaudeCredentialInEnv,
   isMissingClaudeExecutableError,
   parseClaudeOauthPlanMetadataJson,
+  readClaudeCredentialManagerLogin,
   readConfirmedClaudeLogoutStdout,
   resolveClaudePlanType,
   type ClaudeOauthPlanMetadata,
@@ -25,16 +25,6 @@ import {
 } from './claude-worker-launch-env';
 
 declare const __CANOPY_E2E__: boolean | undefined;
-
-// ---------------------------------------------------------------------------
-// Daemon-side Claude CLI native auth probe (CAN-9909).
-//
-// Runs the bundled `claude auth status --json` binary in a clean environment
-// (login-shell/registry PATH, never Canopy Environments), enriches Max/Team
-// sub-plan tiers from non-secret OAuth plan metadata without returning any
-// token, and computes `userSuppliedCredential` from the daemon's own
-// `user-environment-secrets` vault injector.
-// ---------------------------------------------------------------------------
 
 const AUTH_PROBE_TIMEOUT_MS = 20_000;
 const AUTH_PROBE_RETRY_BACKOFF_MS = 250;
@@ -51,7 +41,6 @@ interface DaemonClaudeExecOptions {
   readonly env: NodeJS.ProcessEnv;
   readonly windowsHide: boolean;
   readonly cwd?: string;
-  /** Ends the process at once when it fires. */
   readonly signal?: AbortSignal;
 }
 
@@ -61,10 +50,25 @@ export type DaemonClaudeExecFile = (
   options: DaemonClaudeExecOptions,
 ) => Promise<DaemonClaudeExecResult>;
 
-/** The status port, whose run a caller with a time limit can also end. */
 export interface DaemonClaudeAuthStatusPort extends CoreProviderAuthClaudeStatusPort {
-  /** `signal` covers the whole run, a second try included. */
   probe(run?: {
+    readonly signal?: AbortSignal;
+  }): Promise<CoreProviderAuthStatus>;
+}
+
+export interface DaemonClaudeSignIn {
+  readonly status: CoreProviderAuthStatus;
+  readonly organization: string | null;
+}
+
+export interface DaemonClaudeSignInPort {
+  probeSignIn(run?: {
+    readonly signal?: AbortSignal;
+  }): Promise<DaemonClaudeSignIn>;
+}
+
+export interface DaemonClaudeLoginProbePort {
+  probeLogin(run?: {
     readonly signal?: AbortSignal;
   }): Promise<CoreProviderAuthStatus>;
 }
@@ -84,7 +88,6 @@ export interface DaemonClaudeAuthStatusOptions {
   ) => Promise<string>;
   readonly execFile?: DaemonClaudeExecFile;
   readonly readFileUtf8?: (filePath: string) => Promise<string>;
-  /** Tests only: how long one `claude auth status` may take. */
   readonly probeTimeoutMs?: number;
   readonly retryBackoffMs?: number;
   readonly sleep?: (ms: number) => Promise<void>;
@@ -94,12 +97,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Runs one CLI process and leaves none behind: SIGKILL ends it at its time
- * limit, when its caller gives up, and when the daemon exits. A stuck CLI can
- * ignore SIGTERM, which is all that `execFile`'s own `signal` option sends.
- */
-function defaultExecFile(
+function claudeOrganizationOf(payload: Record<string, unknown>): string | null {
+  for (const key of ['orgId', 'orgName']) {
+    const value = payload[key];
+    if (typeof value === 'string' && value.trim() !== '')
+      return `${key}:${value.trim()}`;
+  }
+  return null;
+}
+
+export function execClaudeTool(
   file: string,
   args: readonly string[],
   options: DaemonClaudeExecOptions,
@@ -138,7 +145,7 @@ function defaultExecFile(
   });
 }
 
-function missingExecutableError(message: string): Error {
+export function missingExecutableError(message: string): Error {
   const error: Error & { code?: string } = new Error(message);
   error.code = 'ENOENT';
   return error;
@@ -157,8 +164,6 @@ async function resolveCleanProbeEnvironment(
     'os' | 'userEnvironment' | 'baseEnvironment'
   >,
 ): Promise<NodeJS.ProcessEnv> {
-  // The probe needs the user's native profile, never the daemon's secrets
-  // or the managed agent routing environment.
   const source = options.baseEnvironment ?? process.env;
   const base: NodeJS.ProcessEnv = {};
   for (const key of [
@@ -209,13 +214,11 @@ async function resolveCleanProbeEnvironment(
   return base;
 }
 
-function currentOsUsername(
-  os: PlatformOperatingSystem,
+export function currentOsUsername(
   env: Readonly<Record<string, string | undefined>>,
 ): string | null {
-  const environmentUsername = os === 'win32' ? env.USERNAME : env.USER;
-  if (environmentUsername?.trim()) {
-    return environmentUsername.trim();
+  if (env.USER?.trim()) {
+    return env.USER.trim();
   }
   try {
     const username = userInfo().username.trim();
@@ -227,77 +230,48 @@ function currentOsUsername(
 
 function getClaudeCredentialsFilePath(
   env: Readonly<Record<string, string | undefined>>,
+  os: PlatformOperatingSystem,
 ): string {
   const configuredDirectory = env.CLAUDE_CONFIG_DIR?.trim();
   const credentialsDirectory =
-    configuredDirectory || join(homedir(), '.claude');
+    configuredDirectory ||
+    join(claudeChildHome(env, os === 'win32') ?? homedir(), '.claude');
   return join(credentialsDirectory, '.credentials.json');
 }
 
-function decodeWindowsCredentialBlob(base64: string): string[] {
-  const blob = Buffer.from(base64.trim(), 'base64');
-  if (blob.length === 0) return [];
-  const stripTrailingNuls = (value: string): string =>
-    value.replace(/\0+$/g, '');
-  return [
-    stripTrailingNuls(blob.toString('utf8')),
-    stripTrailingNuls(blob.toString('utf16le')),
-  ];
+export async function readWindowsClaudeLogin(
+  exec: DaemonClaudeExecFile,
+  env: NodeJS.ProcessEnv,
+  home: string,
+): Promise<string | null> {
+  return readClaudeCredentialManagerLogin({
+    home,
+    env,
+    run: async (file, args) => {
+      const { stdout } = await exec(file, args, {
+        timeout: CREDENTIAL_STORE_TIMEOUT_MS,
+        env,
+        windowsHide: true,
+      });
+      return stdout;
+    },
+  });
 }
 
-function buildWindowsCredentialReadCommand(targetName: string): string {
-  const targetNameBase64 = Buffer.from(targetName, 'utf8').toString('base64');
-  return `
-$ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
+export const MAC_SECURITY_COMMAND = '/usr/bin/security';
 
-public static class CanopyCredentialReader {
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-  public struct CREDENTIAL {
-    public UInt32 Flags;
-    public UInt32 Type;
-    public string TargetName;
-    public string Comment;
-    public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
-    public UInt32 CredentialBlobSize;
-    public IntPtr CredentialBlob;
-    public UInt32 Persist;
-    public UInt32 AttributeCount;
-    public IntPtr Attributes;
-    public string TargetAlias;
-    public string UserName;
-  }
-
-  [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-  public static extern bool CredRead(string target, UInt32 type, UInt32 reservedFlag, out IntPtr credentialPtr);
-
-  [DllImport("advapi32.dll", SetLastError = true)]
-  public static extern void CredFree(IntPtr buffer);
-}
-'@
-$targetName = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${targetNameBase64}'))
-$credentialPtr = [IntPtr]::Zero
-if (-not [CanopyCredentialReader]::CredRead($targetName, 1, 0, [ref]$credentialPtr)) {
-  $errorCode = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-  if ($errorCode -eq 1168) {
-    exit 0
-  }
-  throw "CredRead failed with Windows error $errorCode"
-}
-try {
-  $credential = [Runtime.InteropServices.Marshal]::PtrToStructure($credentialPtr, [type][CanopyCredentialReader+CREDENTIAL])
-  if ($credential.CredentialBlobSize -eq 0) {
-    exit 0
-  }
-  $bytes = New-Object byte[] $credential.CredentialBlobSize
-  [Runtime.InteropServices.Marshal]::Copy($credential.CredentialBlob, $bytes, 0, $credential.CredentialBlobSize)
-  [Convert]::ToBase64String($bytes)
-} finally {
-  [CanopyCredentialReader]::CredFree($credentialPtr)
-}
-`;
+export async function readMacKeychainSecret(
+  exec: DaemonClaudeExecFile,
+  env: NodeJS.ProcessEnv,
+  account: string,
+  service: string,
+): Promise<string> {
+  const { stdout } = await exec(
+    MAC_SECURITY_COMMAND,
+    ['find-generic-password', '-a', account, '-s', service, '-w'],
+    { timeout: CREDENTIAL_STORE_TIMEOUT_MS, env, windowsHide: false },
+  );
+  return stdout;
 }
 
 async function readClaudeOauthPlanMetadata(options: {
@@ -309,7 +283,7 @@ async function readClaudeOauthPlanMetadata(options: {
   const { os, env, exec, readFileUtf8 } = options;
   const readFromFile = async (): Promise<ClaudeOauthPlanMetadata | null> => {
     try {
-      const raw = await readFileUtf8(getClaudeCredentialsFilePath(env));
+      const raw = await readFileUtf8(getClaudeCredentialsFilePath(env, os));
       return parseClaudeOauthPlanMetadataJson(raw);
     } catch {
       return null;
@@ -321,63 +295,33 @@ async function readClaudeOauthPlanMetadata(options: {
   }
 
   if (os === 'win32') {
-    const fromFile = await readFromFile();
-    if (fromFile !== null) return fromFile;
-    const username = currentOsUsername(os, env);
-    if (!username) return null;
-    const root = env.SystemRoot;
-    if (!root || !/^[A-Za-z]:\\/.test(root)) return null;
-    const command = buildWindowsCredentialReadCommand(
-      claudeCodeWindowsCredentialTargetName(username),
-    );
-    const encodedCommand = Buffer.from(command, 'utf16le').toString('base64');
     try {
-      const { stdout } = await exec(
-        win32.join(root, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
-        ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedCommand],
-        {
-          timeout: CREDENTIAL_STORE_TIMEOUT_MS,
-          env,
-          windowsHide: true,
-        },
+      const saved = await readWindowsClaudeLogin(
+        exec,
+        env,
+        claudeChildHome(env, true) ?? homedir(),
       );
-      const encodedCredential = stdout.trim();
-      if (!encodedCredential) return null;
-      for (const candidate of decodeWindowsCredentialBlob(encodedCredential)) {
-        const metadata = parseClaudeOauthPlanMetadataJson(candidate);
-        if (metadata !== null) return metadata;
-      }
-      return null;
+      return saved === null
+        ? await readFromFile()
+        : parseClaudeOauthPlanMetadataJson(saved);
     } catch {
       return null;
     }
   }
 
   if (os === 'darwin') {
-    const username = currentOsUsername(os, env);
+    const username = currentOsUsername(env);
     if (username) {
       try {
-        const { stdout } = await exec(
-          '/usr/bin/security',
-          [
-            'find-generic-password',
-            '-a',
-            username,
-            '-s',
-            claudeCodeCredentialsKeychainService(env),
-            '-w',
-          ],
-          {
-            timeout: CREDENTIAL_STORE_TIMEOUT_MS,
-            env,
-            windowsHide: false,
-          },
+        const secret = await readMacKeychainSecret(
+          exec,
+          env,
+          username,
+          claudeCodeCredentialsKeychainService(env),
         );
-        const metadata = parseClaudeOauthPlanMetadataJson(stdout);
+        const metadata = parseClaudeOauthPlanMetadataJson(secret);
         if (metadata !== null) return metadata;
-      } catch {
-        // Fall through to `.credentials.json` when Keychain has no entry.
-      }
+      } catch {}
     }
     return readFromFile();
   }
@@ -460,8 +404,10 @@ export async function readMockAuthInE2e(
 
 export function createDaemonClaudeAuthStatusPort(
   options: DaemonClaudeAuthStatusOptions,
-): DaemonClaudeAuthStatusPort {
-  const exec = options.execFile ?? defaultExecFile;
+): DaemonClaudeAuthStatusPort &
+  DaemonClaudeSignInPort &
+  DaemonClaudeLoginProbePort {
+  const exec = options.execFile ?? execClaudeTool;
   const probeTimeoutMs = options.probeTimeoutMs ?? AUTH_PROBE_TIMEOUT_MS;
   const readFileUtf8 =
     options.readFileUtf8 ??
@@ -496,80 +442,87 @@ export function createDaemonClaudeAuthStatusPort(
     }
   };
 
-  return {
-    async probe({ signal } = {}): Promise<CoreProviderAuthStatus> {
-      if (typeof __CANOPY_E2E__ !== 'undefined' && __CANOPY_E2E__) {
-        return buildClaudeAuthStatusFromPayload(
-          await readMockAuthInE2e('claude/auth'),
-        );
-      }
-      const probeEnv = await resolveCleanProbeEnvironment(options);
-      const executable = await resolveBinary(probeEnv);
-      // The person's own folder, wherever the daemon was started: a project's
-      // `.claude` settings must not take part, nor a folder others may write.
-      const home =
-        (options.os === 'win32'
-          ? probeEnv.USERPROFILE
-          : probeEnv.HOME
-        )?.trim() || homedir();
-      // A missing home would make spawn report the executable as missing.
-      const hasHome = await stat(home).then(
-        (entry) => entry.isDirectory(),
-        (error: unknown) => {
-          if (isRecord(error) && error.code === 'ENOENT') return false;
-          throw error;
-        },
-      );
-      const runOnce = async (): Promise<DaemonClaudeExecResult> => {
-        signal?.throwIfAborted();
-        return exec(executable, ['auth', 'status', '--json'], {
-          timeout: probeTimeoutMs,
-          env: probeEnv,
-          windowsHide: options.os === 'win32',
-          ...(hasHome && { cwd: home }),
-          ...(signal && { signal }),
-        });
+  const readSignIn = async (
+    signal: AbortSignal | undefined,
+    withPlanTier: boolean,
+  ): Promise<DaemonClaudeSignIn> => {
+    if (typeof __CANOPY_E2E__ !== 'undefined' && __CANOPY_E2E__) {
+      const mocked = await readMockAuthInE2e('claude/auth');
+      return {
+        status: buildClaudeAuthStatusFromPayload(mocked),
+        organization: claudeOrganizationOf(mocked),
       };
+    }
+    const probeEnv = await resolveCleanProbeEnvironment(options);
+    const executable = await resolveBinary(probeEnv);
+    const home =
+      (options.os === 'win32' ? probeEnv.USERPROFILE : probeEnv.HOME)?.trim() ||
+      homedir();
+    const hasHome = await stat(home).then(
+      (entry) => entry.isDirectory(),
+      (error: unknown) => {
+        if (isRecord(error) && error.code === 'ENOENT') return false;
+        throw error;
+      },
+    );
+    const runOnce = async (): Promise<DaemonClaudeExecResult> => {
+      signal?.throwIfAborted();
+      return exec(executable, ['auth', 'status', '--json'], {
+        timeout: probeTimeoutMs,
+        env: probeEnv,
+        windowsHide: options.os === 'win32',
+        ...(hasHome && { cwd: home }),
+        ...(signal && { signal }),
+      });
+    };
 
-      let stdout: string;
-      try {
-        ({ stdout } = await runOnce());
-      } catch (error: unknown) {
-        const confirmedLogout = readConfirmedClaudeLogoutStdout(error);
-        if (confirmedLogout !== null) {
-          stdout = confirmedLogout;
-        } else if (signal?.aborted || isMissingClaudeExecutableError(error)) {
-          throw error;
-        } else {
-          await sleep(retryBackoffMs);
-          try {
-            ({ stdout } = await runOnce());
-          } catch (retryError: unknown) {
-            const retryLogout = readConfirmedClaudeLogoutStdout(retryError);
-            if (retryLogout !== null) {
-              stdout = retryLogout;
-            } else {
-              throw retryError;
-            }
+    let stdout: string;
+    try {
+      ({ stdout } = await runOnce());
+    } catch (error: unknown) {
+      const confirmedLogout = readConfirmedClaudeLogoutStdout(error);
+      if (confirmedLogout !== null) {
+        stdout = confirmedLogout;
+      } else if (signal?.aborted || isMissingClaudeExecutableError(error)) {
+        throw error;
+      } else {
+        await sleep(retryBackoffMs);
+        try {
+          ({ stdout } = await runOnce());
+        } catch (retryError: unknown) {
+          const retryLogout = readConfirmedClaudeLogoutStdout(retryError);
+          if (retryLogout !== null) {
+            stdout = retryLogout;
+          } else {
+            throw retryError;
           }
         }
       }
+    }
 
-      const payload: unknown = JSON.parse(stdout);
-      if (!isRecord(payload)) {
-        throw new Error('Invalid Claude auth status response.');
-      }
+    const payload: unknown = JSON.parse(stdout);
+    if (!isRecord(payload)) {
+      throw new Error('Invalid Claude auth status response.');
+    }
 
-      return enrichClaudePlanTypeWithTier(
-        buildClaudeAuthStatusFromPayload(payload),
-        {
-          os: options.os,
-          env: probeEnv,
-          exec,
-          readFileUtf8,
-        },
-      );
-    },
+    const status = buildClaudeAuthStatusFromPayload(payload);
+    return {
+      status: withPlanTier
+        ? await enrichClaudePlanTypeWithTier(status, {
+            os: options.os,
+            env: probeEnv,
+            exec,
+            readFileUtf8,
+          })
+        : status,
+      organization: claudeOrganizationOf(payload),
+    };
+  };
+
+  return {
+    probeSignIn: (run) => readSignIn(run?.signal, true),
+    probe: async (run) => (await readSignIn(run?.signal, true)).status,
+    probeLogin: async (run) => (await readSignIn(run?.signal, false)).status,
 
     async hasUserSuppliedCredential(signal?: AbortSignal): Promise<boolean> {
       try {
@@ -586,7 +539,6 @@ export function createDaemonClaudeAuthStatusPort(
           ...injected,
         });
       } catch {
-        // Fail-closed: matches desktop `hasUserSuppliedProviderCredential`.
         return false;
       }
     },

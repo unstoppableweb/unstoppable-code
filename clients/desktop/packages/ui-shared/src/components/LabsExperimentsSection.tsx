@@ -4,6 +4,7 @@ import { EARLY_ACCESS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
 import {
   Activity,
   BarChart4BarsIcon,
+  CardStackIcon,
   ExperimentIcon,
   HistoryIcon,
   SidebarIcon,
@@ -13,28 +14,19 @@ import { ErrorBanner } from '../primitives/StatusBlocks';
 import { ToggleSwitch } from '../primitives/ToggleSwitch';
 import { SettingsMarkLabel } from './settings/SettingsMarkLabel';
 
-/**
- * The Labs experiments that have a mark of their own. The registry lives in
- * `@canopy/protocol` and desktop-shared, which main and the web server also
- * read, so the marks stay here, in the UI. Add the id here with its mark when
- * the registry gains an experiment; until then it shows the Labs mark.
- */
 type LabsExperimentMarkId =
   | typeof EARLY_ACCESS_EXPERIMENT_ID
   | 'sidebar'
   | 'activity-card'
+  | 'prompt-stash'
   | 'statistics-page'
   | 'audit-trail-page';
 
-/**
- * Each experiment's mark. An experiment that brings back a page takes that
- * page's sidebar icon (`sidebar-nav-items.tsx`), so the feature reads the
- * same in Labs as in the sidebar.
- */
 const LABS_EXPERIMENT_MARKS: Readonly<Record<LabsExperimentMarkId, AppIcon>> = {
   [EARLY_ACCESS_EXPERIMENT_ID]: ExperimentIcon,
   sidebar: SidebarIcon,
   'activity-card': Activity,
+  'prompt-stash': CardStackIcon,
   'statistics-page': BarChart4BarsIcon,
   'audit-trail-page': HistoryIcon,
 };
@@ -43,10 +35,6 @@ function isLabsExperimentMarkId(id: string): id is LabsExperimentMarkId {
   return Object.prototype.hasOwnProperty.call(LABS_EXPERIMENT_MARKS, id);
 }
 
-/**
- * A Labs experiment's mark for the settings mark column: its own, or the
- * Labs mark for an experiment without one.
- */
 export function LabsExperimentMark({
   experimentId,
 }: {
@@ -58,29 +46,16 @@ export function LabsExperimentMark({
   return <Mark size="md" className="shrink-0" />;
 }
 
-/** One listed experiment, as its host resolved it for display. */
 export interface LabsExperimentRowView {
   readonly id: string;
   readonly name: string;
   readonly description: string;
-  /** The switch position: effective state, or a pending save's request. */
   readonly checked: boolean;
-  /** True while the state is loading or a save for this row is pending. */
   readonly disabled: boolean;
-  /** Why the switch is unavailable, shown under the description. */
   readonly disabledReason?: string;
-  /**
-   * Which section lists the row. `pages` lists experiments that bring back a
-   * page hidden by default. Absent means `early-access`.
-   */
   readonly group?: 'early-access' | 'pages';
 }
 
-/**
- * The host's settings layout kit. The section is pure presentation, so each
- * host supplies the section, the box, and the row it uses for every other
- * setting.
- */
 export interface LabsExperimentsSectionLayout {
   readonly Section: ComponentType<{
     readonly title?: ReactNode;
@@ -100,19 +75,11 @@ export interface LabsExperimentsSectionLayout {
 }
 
 export interface LabsExperimentsSectionProps {
-  /** Listed experiments; Early access first, then registry order. */
   readonly rows: readonly LabsExperimentRowView[];
-  /** The save error to show above the rows, if any. */
   readonly error?: string | null;
-  /** The save error's raw reason: copied by `Copy details`, never shown. */
   readonly errorDetails?: string;
   readonly onToggle: (experimentId: string, enabled: boolean) => void;
   readonly layout: LabsExperimentsSectionLayout;
-  /**
-   * The host's own experiment rows, drawn in its layout kit after the listed
-   * experiments in the Experiments box: experiments that are not plain
-   * on/off choices of the account, such as a device preference.
-   */
   readonly trailingRows?: ReactNode;
 }
 
@@ -128,13 +95,6 @@ function toggleTestIdFor(id: string): string {
     : `labs-experiment-toggle-${id}`;
 }
 
-/**
- * Settings → Labs: one switch per listed Labs experiment, in two
- * sections. "Try new features early" holds Early access and the experiments
- * it gates; "Experiments" holds the page experiments and then the host's own
- * rows. A section renders only when it has rows, and the save error shows
- * above the first one.
- */
 export function LabsExperimentsSection({
   rows,
   error,
@@ -215,8 +175,6 @@ function LabsExperimentRows({
         return (
           <Row
             key={row.id}
-            // The mark in the settings mark column, the description beside
-            // it as the subtitle; the switch is described by its ids.
             label={
               <SettingsMarkLabel
                 mark={<LabsExperimentMark experimentId={row.id} />}

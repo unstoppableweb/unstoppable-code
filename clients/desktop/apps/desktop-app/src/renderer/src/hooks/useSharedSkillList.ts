@@ -18,7 +18,6 @@ export interface SharedCloudSkillListState {
   loadingMore: boolean;
   nextCursor: string | null;
   error: string | null;
-  /** Set to `true` after the first page response settles (success or error). */
   loaded: boolean;
 }
 
@@ -55,20 +54,6 @@ function getCloudAccountIdentity(
   ].join(':');
 }
 
-/**
- * Cursor-paginated loader for shared custom skills from the configured Canopy
- * Cloud backend.
- *
- * Mirrors {@link useSharedPipelineList}:
- *   - the desktop app is bound to a single Cloud backend, so no per-server
- *     tabs;
- *   - skipped entirely when the account does not advertise the
- *     `skills-crud-v1` capability;
- *   - page size 25;
- *   - filters (`q`, `createdBy`) are global and trigger a fresh first-page
- *     fetch when the list has already loaded once;
- *   - stale-response guard via a single request sequence number.
- */
 export function useSharedSkillList(
   initialFilters?: SharedSkillListFilters,
 ): UseSharedSkillListReturn {
@@ -147,7 +132,6 @@ export function useSharedSkillList(
       mode: 'refresh' | 'more',
     ): Promise<void> => {
       if (!hasSkillsCapability(cloudAccount)) {
-        // No skills capability; nothing to load.
         setLoading(false);
         setLoadingMore(false);
         setLoaded(true);

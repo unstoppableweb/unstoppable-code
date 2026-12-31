@@ -12,20 +12,21 @@ import { useMemo, useState, type JSX } from 'react';
 import {
   ComposerMenu,
   type ComposerMenuItem,
-  type ComposerMenuLinear,
+  type ComposerMenuIssueTracker,
   type ComposerMenuPlugin,
   type ComposerMenuProps,
 } from '@canopy/ui-app';
 import { PluginsIcon } from '@canopy/ui-shared/icons/AppIcons';
-import { useLinearAvailability } from '@/hooks/useLinearStatus';
-import { LINEAR_SETTINGS_LOCATION } from '@/lib/navigation/settings-destinations';
+import { useIssueTrackerAvailability } from '@/hooks/useIssueTrackerAvailability';
+import type { IssueTrackerProviderDescriptor } from '@canopy/protocol/issue-trackers';
+import { issueTrackerSettingsLocation } from '@/lib/issueTrackers';
 
 export type ComposerPlusMenuItem = ComposerMenuItem;
 
 export interface ComposerPlusMenuProps extends Omit<
   ComposerMenuProps<ComposerCommand>,
   | 'controller'
-  | 'linear'
+  | 'issueTracker'
   | 'plugins'
   | 'onPluginsNeededChange'
   | 'onSelectPlugin'
@@ -33,13 +34,9 @@ export interface ComposerPlusMenuProps extends Omit<
   | 'commandKey'
 > {
   controller?: ComposerMenuController;
+  issueProjectId?: string | null;
   providerScope?: PluginSelectorProviderScope;
   pluginSelections?: ChatTabPluginSelections;
-  /**
-   * A whole-plugin row was picked. `enabled` reports whether the plugin was
-   * already selected for this chat so the host can skip re-enabling it; the
-   * host inserts the `@` mention pill (`label`) either way.
-   */
   onSelectPlugin?: (
     ref: ChatTabPluginSelections['pluginRefs'][number],
     meta: { label: string; enabled: boolean },
@@ -49,76 +46,89 @@ export interface ComposerPlusMenuProps extends Omit<
 const isSkillCommand = (command: ComposerCommand): boolean =>
   command.inventoryEntry?.kind.includes('skill') ?? false;
 
-/** An inventory row is its entry; the catalog rebuilds the row objects. */
 const commandKey = (command: ComposerCommand): string =>
   `${command.name}\u0000${command.inventoryEntry?.id ?? ''}`;
 
-/**
- * The desktop host of the shared composer menu (`@canopy/ui-app`
- * `ComposerMenu`), used by the Home composer, `ChatInput` and the
- * configuration composers. It supplies what only the desktop knows: the
- * Linear connection, the installed plugin catalog (filtered to what this
- * chat's model can load), and plugin logos behind the safe image resolver.
- *
- * Owns Linear availability internally — loads the token and validates it via
- * `useLinearStatus`, exactly like the old `HomeLinearAttach` did at mount —
- * so consumers don't need to duplicate that token-load dance just to decide
- * whether to render a Linear option. The row's PRESENCE follows the stored
- * token rather than a validated status, and its enabled state follows
- * validation: connecting Linear is an account-level integration that lives in
- * Settings → Account (CAN-2709), so the menu never offers a connect
- * affordance — but it must not make an existing connection disappear either.
- */
-/** Skip Linear token reads entirely for configuration composers without attachments. */
-export function ComposerPlusMenu(props: ComposerPlusMenuProps): JSX.Element {
-  return props.onPickLinear ? (
-    <ComposerPlusMenuWithLinear {...props} />
+export function ComposerPlusMenu({
+  issueProjectId = null,
+  ...props
+}: ComposerPlusMenuProps): JSX.Element {
+  return props.onPickIssue ? (
+    <ComposerPlusMenuWithIssueTracker
+      {...props}
+      issueProjectId={issueProjectId}
+    />
   ) : (
-    <ComposerPlusMenuContent {...props} linear={null} />
+    <ComposerPlusMenuContent {...props} issueTracker={null} />
   );
 }
 
-function ComposerPlusMenuWithLinear(props: ComposerPlusMenuProps): JSX.Element {
-  const linearAvailability = useLinearAvailability();
-  const available = linearAvailability.available;
-  // Only read once a token is stored, and a non-empty stored token implies
-  // the load finished — so `tokenLoaded` cannot discriminate here.
-  const statusPending = linearAvailability.status === null;
-  // The App Advisor window renders this same composer but has no Account tab
-  // in its own settings modal (Defaults / Instructions / Advanced only), so
-  // "Settings → Account" is not a reachable instruction there. The removed
-  // `Connect Linear` row used to carry this same surface check.
+function unavailableIssueTrackerDescription(
+  { id, label, credentialNoun = 'API key' }: IssueTrackerProviderDescriptor,
+  statusPending: boolean,
+): string {
+  if (statusPending) return `Checking your ${label} connection`;
+  const location = issueTrackerSettingsLocation(id);
   const settingsReachableHere =
     typeof document === 'undefined' ||
     document.body.dataset.rendererSurface !== 'app-advisor';
-  // "Exists" means a stored token (`tokenPresent`), not a validated one.
-  const linear: ComposerMenuLinear | null =
-    linearAvailability.tokenPresent || available
-      ? {
-          available,
-          description: available
-            ? 'Attach an issue'
-            : statusPending
-              ? 'Checking your Linear connection'
-              : settingsReachableHere
-                ? `Check your Linear API key. Update it in ${LINEAR_SETTINGS_LOCATION}.`
-                : `Check your Linear API key. Update it in ${LINEAR_SETTINGS_LOCATION} in the main window.`,
-        }
-      : null;
-  return <ComposerPlusMenuContent {...props} linear={linear} />;
+  return settingsReachableHere
+    ? `Check your ${label} ${credentialNoun}. Update it in ${location}.`
+    : `Check your ${label} ${credentialNoun}. Update it in ${location} in the main window.`;
+}
+
+function ComposerPlusMenuWithIssueTracker({
+  issueProjectId,
+  ...props
+}: Omit<ComposerPlusMenuProps, 'issueProjectId'> & {
+  issueProjectId: string | null;
+}): JSX.Element {
+  const availability = useIssueTrackerAvailability(issueProjectId);
+  const { needsConnection } = availability;
+  if (needsConnection !== null)
+    return (
+      <ComposerPlusMenuContent
+        {...props}
+        issueTracker={{
+          available: true,
+          providers: [needsConnection],
+          description: `Connect ${needsConnection.label} to attach its issues`,
+        }}
+      />
+    );
+  const listed = availability.providers.filter(
+    (entry) => entry.tokenPresent || entry.available,
+  );
+  const connected = listed.filter((entry) => entry.available);
+  const [firstListed] = listed;
+  const issueTracker: ComposerMenuIssueTracker | null =
+    firstListed === undefined
+      ? null
+      : {
+          available: connected.length > 0,
+          providers: (connected.length > 0 ? connected : listed).map(
+            (entry) => entry.provider,
+          ),
+          description:
+            connected.length > 0
+              ? 'Attach an issue'
+              : unavailableIssueTrackerDescription(
+                  firstListed.provider,
+                  firstListed.statusPending,
+                ),
+        };
+  return <ComposerPlusMenuContent {...props} issueTracker={issueTracker} />;
 }
 
 function ComposerPlusMenuContent({
   providerScope = 'mixed',
   pluginSelections,
   onSelectPlugin,
-  linear,
+  issueTracker,
   ...props
-}: ComposerPlusMenuProps & {
-  linear: ComposerMenuLinear | null;
+}: Omit<ComposerPlusMenuProps, 'issueProjectId'> & {
+  issueTracker: ComposerMenuIssueTracker | null;
 }): JSX.Element {
-  // The catalog is only needed once the Add menu is open; the composer is
-  // mounted on every chat and Home surface, so keep the load off startup.
   const [pluginsNeeded, setPluginsNeeded] = useState(false);
   const { cache: pluginCatalog } = useMarketplaceList({
     enabled: pluginsNeeded,
@@ -130,12 +140,6 @@ function ComposerPlusMenuContent({
             marketplace.plugins
               .filter(
                 (plugin) =>
-                  // The composer menu is a quick picker for what THIS chat
-                  // can use right now: plugins that still need installing and
-                  // plugins the selected model cannot load are omitted
-                  // outright rather than listed disabled (the full Plugins
-                  // picker keeps every row with its reason and install
-                  // affordance).
                   !pluginNeedsInstall(plugin) &&
                   getUnsupportedReason(
                     plugin.providerSupport,
@@ -163,7 +167,7 @@ function ComposerPlusMenuContent({
   return (
     <ComposerMenu
       {...props}
-      linear={linear}
+      issueTracker={issueTracker}
       isSkillCommand={isSkillCommand}
       commandKey={commandKey}
       plugins={plugins}
@@ -173,7 +177,6 @@ function ComposerPlusMenuContent({
   );
 }
 
-/** Keep remote images behind the existing safe image resolver. */
 function ComposerPluginLogo({ logoUrl }: { logoUrl?: string }): JSX.Element {
   const src = useSafeRemoteImageUrl(logoUrl);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);

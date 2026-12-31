@@ -2,16 +2,11 @@ import { constants as fsConstants } from 'node:fs';
 import { access, realpath, stat } from 'node:fs/promises';
 import { posix, win32 } from 'node:path';
 
-/** Documented Antigravity CLI executable names on POSIX hosts, in preference order. */
 export const ANTIGRAVITY_EXECUTABLE_NAMES_POSIX = [
   'agy',
   'antigravity',
 ] as const;
 
-/**
- * Documented Antigravity CLI executable names on Windows, in preference order.
- * Names the executable itself so a same-named script shim on PATH is never selected.
- */
 export const ANTIGRAVITY_EXECUTABLE_NAMES_WIN32 = [
   'agy.exe',
   'antigravity.exe',
@@ -25,7 +20,6 @@ export function antigravityExecutableNames(
     : ANTIGRAVITY_EXECUTABLE_NAMES_POSIX;
 }
 
-/** Variables a launch's supplied environment may never set. */
 const HOST_OWNED_VARIABLES = [
   'HOME',
   'USERPROFILE',
@@ -35,11 +29,6 @@ const HOST_OWNED_VARIABLES = [
   'ANTIGRAVITY_EXECUTABLE',
 ] as const;
 
-/**
- * On Windows a supplied environment also may not move the runtime's account
- * storage, or choose the shell and system directory that run the approval
- * hook.
- */
 const WINDOWS_HOST_OWNED_VARIABLES = [
   'APPDATA',
   'LOCALAPPDATA',
@@ -56,8 +45,6 @@ const REMOVED_VARIABLES = [
   'GOOGLE_CLOUD_PROJECT',
   'GOOGLE_CLOUD_LOCATION',
   'GOOGLE_GENAI_USE_VERTEXAI',
-  // Neither the launching host nor workflow inputs may inject startup code
-  // into the native process or its approval/deny hook.
   'NODE_OPTIONS',
   'NODE_PATH',
   'BASH_ENV',
@@ -68,11 +55,6 @@ const REMOVED_VARIABLES = [
   'GLIBC_TUNABLES',
 ] as const;
 
-/**
- * Windows names match in any letter case, so the values the host sets itself
- * are removed in every spelling first. The remainder load code into the
- * PowerShell that runs the approval/deny hook.
- */
 const WINDOWS_REMOVED_VARIABLES = [
   'ELECTRON_RUN_AS_NODE',
   'AGY_CLI_DISABLE_AUTO_UPDATE',
@@ -80,7 +62,6 @@ const WINDOWS_REMOVED_VARIABLES = [
 ] as const;
 
 const REMOVED_PREFIXES = /^(LD_|DYLD_|BASH_FUNC_)/;
-/** Adds the .NET runtime's profiler and configuration variables. */
 const WINDOWS_REMOVED_PREFIXES =
   /^(LD_|DYLD_|BASH_FUNC_|COR_|CORECLR_|COMPLUS_)/;
 
@@ -88,17 +69,9 @@ export interface BuildAntigravityEnvironmentOptions {
   readonly baseEnv?: Readonly<Record<string, string | undefined>>;
   readonly environment?: Readonly<Record<string, string>>;
   readonly platform: string;
-  /** Additional variable names to strip before forcing host launch controls. */
   readonly extraRemovedVariables?: readonly string[];
 }
 
-/**
- * Shared qualified environment builder for Antigravity CLI launches and model
- * catalog discovery. Strips host-owned overrides, dangerous loader/auth
- * variables (including Windows case variants), deduplicates Windows
- * case-colliding keys, and always forces `ELECTRON_RUN_AS_NODE=1` and
- * `AGY_CLI_DISABLE_AUTO_UPDATE=true`.
- */
 export function buildAntigravityEnvironment(
   options: BuildAntigravityEnvironmentOptions,
 ): Record<string, string> {
@@ -149,13 +122,10 @@ export function buildAntigravityEnvironment(
       let targetKey = rawKey;
       if (normalized === 'ANTIGRAVITY_EXECUTABLE') {
         targetKey = 'ANTIGRAVITY_EXECUTABLE';
-        // Preserve the first seen canonical spelling if already set.
         if (seenWindowsKeys.has(normalized)) continue;
       } else {
         const existingKey = seenWindowsKeys.get(normalized);
         if (existingKey !== undefined && existingKey !== targetKey) {
-          // Prefer uppercase PATH if both Path and PATH exist; otherwise the
-          // later entry supersedes the earlier spelling.
           if (normalized === 'PATH' && existingKey === 'PATH') {
             continue;
           }
@@ -169,19 +139,11 @@ export function buildAntigravityEnvironment(
     }
   }
 
-  // Vendor CLI mode, not Canopy's Electron; unaffected by Canopy's fuse.
   env.ELECTRON_RUN_AS_NODE = '1';
-  // The pinned runtime must not replace itself outside Canopy's qualification.
-  // Neither the host nor workflow inputs may re-enable Google's self-update.
   env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
   return env;
 }
 
-/**
- * Merges narrowly scoped trusted discovery inputs (`PATH` and
- * `ANTIGRAVITY_EXECUTABLE`) from the launching desktop peer onto the daemon's
- * own environment without accepting any other variables.
- */
 export function mergeTrustedAntigravityDiscoveryEnv(
   baseEnv: Readonly<Record<string, string | undefined>>,
   executionEnv: Readonly<Record<string, string>> | undefined,
@@ -248,13 +210,6 @@ async function isRegularExecutableFile(
   }
 }
 
-/**
- * Shared binary lookup matching `resolveInstalledBinaryPath`:
- * - When `override` is set, resolves ONLY that absolute executable (via
- *   `realpath` + regular-file + executable check) and never falls back to PATH.
- * - Otherwise searches `PATH` (in `names` preference order, then PATH entry
- *   order) for a regular executable file.
- */
 export async function findAntigravityBinaryOnPath(
   names: readonly string[],
   env: Readonly<Record<string, string | undefined>>,
@@ -296,15 +251,9 @@ export interface ResolveAntigravityExecutablePolicyOptions {
   readonly version: string;
   readonly platformSupported: boolean;
   readonly signal?: AbortSignal;
-  /**
-   * Resolves the managed copy first. Returns the verified executable path, an
-   * `Error` if a present managed copy failed integrity/type checks, or
-   * `undefined` if no managed copy is installed.
-   */
   readonly resolveManaged: (
     signal: AbortSignal | undefined,
   ) => Promise<string | Error | undefined>;
-  /** Sanitized environment used to read `ANTIGRAVITY_EXECUTABLE` and `PATH`. */
   readonly searchEnv: () => Readonly<Record<string, string | undefined>>;
   readonly findBinary?: (
     names: readonly string[],
@@ -314,12 +263,6 @@ export interface ResolveAntigravityExecutablePolicyOptions {
   ) => Promise<string | undefined>;
 }
 
-/**
- * Shared Antigravity executable resolution policy:
- * 1. Verified managed copy first.
- * 2. `ANTIGRAVITY_EXECUTABLE` override (never falls back to PATH if set and invalid).
- * 3. PATH lookup for `agy` / `antigravity` (`agy.exe` / `antigravity.exe` on Windows).
- */
 export async function resolveAntigravityExecutablePolicy(
   options: ResolveAntigravityExecutablePolicyOptions,
 ): Promise<string> {

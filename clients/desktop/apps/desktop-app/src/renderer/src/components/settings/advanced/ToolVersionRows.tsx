@@ -14,7 +14,6 @@ import {
 } from '@canopy/ui-shared/icons/AppIcons';
 import { SettingsRow } from '../SettingsLayout';
 
-/** A sample version the loading skeleton measures in a version's place. */
 const SAMPLE_VERSION = '1.2.30';
 
 interface ToolVersionRowProps {
@@ -38,7 +37,6 @@ function ToolVersionRow({
         loaded ? (
           <SettingsRowsValue mono>{version ?? 'Unknown'}</SettingsRowsValue>
         ) : (
-          // The version on its way: a sample of its real text, measured.
           <Skeleton
             loading
             label={`Loading ${label} version`}
@@ -52,10 +50,6 @@ function ToolVersionRow({
   );
 }
 
-/**
- * Settings › Advanced › Diagnostics › Versions: the versions of the tools
- * the app runs agents and Git through, for bug reports.
- */
 export function ToolVersionRows(): JSX.Element {
   const [versions, setVersions] = useState<DependencyVersions | null>(null);
   const [loaded, setLoaded] = useState(false);

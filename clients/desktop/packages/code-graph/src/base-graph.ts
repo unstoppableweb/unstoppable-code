@@ -78,8 +78,6 @@ export interface CodeGraphSeedSource {
   destinationRootPath: string;
   generationId?: string;
   gitHead?: string | null;
-  /** Source generation timestamp, used when an eager seed is promoted to a
-   * readable completed graph before the normal worktree refresh runs. */
   completedBuildAt?: number;
 }
 
@@ -89,7 +87,6 @@ export interface ValidatedCodeGraphBase {
   recovered: boolean;
 }
 
-/** Why a repository built cold instead of from a seed: a closed set. */
 export type CodeGraphColdFallbackReason =
   | 'no-seed-source'
   | 'no-canonical-source'
@@ -105,7 +102,6 @@ export type CodeGraphColdFallbackReason =
 export interface CodeGraphColdFallback {
   repoId: string;
   reason: CodeGraphColdFallbackReason;
-  /** Present when an I/O or database failure caused the fallback. */
   failureClass?: CodeGraphFailureClass;
 }
 
@@ -127,7 +123,6 @@ export interface SeedCodeGraphResult {
 
 export interface CloneCodeGraphResult {
   installed: boolean;
-  /** Another connection was writing the worktree graph, so it was kept. */
   busy?: true;
   durationMs: number;
 }
@@ -215,168 +210,12 @@ export function openReadonlyDatabase(dbPath: string): CodeGraphDatabase {
   });
 }
 
-export interface ReadonlyCodeGraphRepositorySummary {
-  repoId: string;
-  gitHead: string | null;
-  fileCount: number;
-  symbolCount: number;
-  edgeCount: number;
-  unresolvedEdgeCount: number;
-  filesWithErrors: number;
-  communityCount: number;
-  flowCount: number;
-}
-
-export interface ReadonlyCodeGraphSummary {
-  repositories: ReadonlyCodeGraphRepositorySummary[];
-  lastBuildAt: number | null;
-  completed: boolean;
-  schemaVersion: number | null;
-  extractorVersion: number | null;
-  canonicalRepoRoot: string | null;
-  customLanguagesFingerprint: string | null;
-}
-
-function numericCount(value: unknown): number {
-  const row = requireRow(value);
-  const count = row.n;
-  if (typeof count === 'bigint') {
-    return Number(count);
-  }
-  return typeof count === 'number' && Number.isFinite(count) ? count : 0;
-}
-
-/** Reads counts/metadata from an existing graph without running migrations. */
-export function readReadonlyCodeGraphSummary(
-  dbPath: string,
-): ReadonlyCodeGraphSummary | null {
-  let db: CodeGraphDatabase | undefined;
-  try {
-    db = openReadonlyDatabase(dbPath);
-    if (!quickCheck(db)) {
-      return null;
-    }
-    const database = db;
-    const completedAt =
-      getMetadataValue(db, 'completed_build_at') ??
-      getMetadataValue(db, 'last_build_at');
-    const derivedTableNames = new Set(
-      database
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('communities', 'flows')",
-        )
-        .all()
-        .map((value) => requireString(requireRow(value), 'name')),
-    );
-    const hasCommunities = derivedTableNames.has('communities');
-    const hasFlows = derivedTableNames.has('flows');
-    const repositories = database
-      .prepare(
-        'SELECT id, repo_id, git_head FROM repositories ORDER BY repo_id',
-      )
-      .all()
-      .map((value): ReadonlyCodeGraphRepositorySummary => {
-        const row = requireRow(value);
-        const repositoryId = requireString(row, 'id');
-        const gitHead = row.git_head;
-        return {
-          repoId: requireString(row, 'repo_id'),
-          gitHead: typeof gitHead === 'string' ? gitHead : null,
-          fileCount: numericCount(
-            database
-              .prepare(
-                'SELECT COUNT(*) AS n FROM files WHERE repository_id = ?',
-              )
-              .get(repositoryId),
-          ),
-          symbolCount: numericCount(
-            database
-              .prepare(
-                'SELECT COUNT(*) AS n FROM symbols WHERE repository_id = ?',
-              )
-              .get(repositoryId),
-          ),
-          edgeCount: numericCount(
-            database
-              .prepare(
-                'SELECT COUNT(*) AS n FROM edges WHERE repository_id = ?',
-              )
-              .get(repositoryId),
-          ),
-          unresolvedEdgeCount: numericCount(
-            database
-              .prepare(
-                'SELECT COUNT(*) AS n FROM edges WHERE repository_id = ? AND target_symbol_id IS NULL',
-              )
-              .get(repositoryId),
-          ),
-          filesWithErrors: numericCount(
-            database
-              .prepare(
-                'SELECT COUNT(*) AS n FROM files WHERE repository_id = ? AND has_errors != 0',
-              )
-              .get(repositoryId),
-          ),
-          communityCount: hasCommunities
-            ? numericCount(
-                database
-                  .prepare(
-                    'SELECT COUNT(*) AS n FROM communities WHERE repository_id = ?',
-                  )
-                  .get(repositoryId),
-              )
-            : 0,
-          flowCount: hasFlows
-            ? numericCount(
-                database
-                  .prepare(
-                    'SELECT COUNT(*) AS n FROM flows WHERE repository_id = ?',
-                  )
-                  .get(repositoryId),
-              )
-            : 0,
-        };
-      });
-    const numberMetadata = (key: string): number | null => {
-      const raw = getMetadataValue(database, key);
-      if (raw === null) return null;
-      const parsed = Number(raw);
-      return Number.isFinite(parsed) ? parsed : null;
-    };
-    const parsedLastBuildAt = completedAt === null ? null : Number(completedAt);
-    return {
-      repositories,
-      lastBuildAt: Number.isFinite(parsedLastBuildAt)
-        ? parsedLastBuildAt
-        : null,
-      completed: completedAt !== null,
-      schemaVersion: numberMetadata('schema_version'),
-      extractorVersion: numberMetadata('extractor_version'),
-      canonicalRepoRoot: getMetadataValue(database, 'base_canonical_repo_root'),
-      customLanguagesFingerprint: getMetadataValue(
-        database,
-        'custom_languages_fingerprint',
-      ),
-    };
-  } catch {
-    return null;
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      // Read-only summary failures are represented by null.
-    }
-  }
-}
-
-/** Reads the validated portable summary without fact scans or legacy validation. */
 export function readCodeGraphSummaryProjection(
   dbPath: string,
 ): ReadCodeGraphSummaryProjectionResult {
   return readCodeGraphSummaryProjectionDatabase(dbPath);
 }
 
-/** Explicit CLI-only readonly count exception, never an interactive host fallback. */
 export function readReadonlyCodeGraphSummaryProjectionAssembly(
   dbPath: string,
   options: { worktreeRootPath?: string } = {},
@@ -455,9 +294,7 @@ function validateBaseDatabase(
   } finally {
     try {
       db?.close();
-    } catch {
-      // Validation failure is represented by null; close is best-effort.
-    }
+    } catch {}
   }
 }
 
@@ -468,13 +305,6 @@ async function recoveredManifest(
     CodeGraphBaseIdentity,
     'repoId' | 'canonicalRepoRoot' | 'customLanguagesFingerprint'
   >,
-  /**
-   * Mirrors `readPublishedCodeGraphBase`'s option. Recovery runs on the
-   * Electron main thread for every candidate generation, so a caller that
-   * already declined the page rescan must be able to decline it here too —
-   * otherwise the degraded path reintroduces exactly the full-file
-   * `quick_check` the fast path avoids.
-   */
   validationMode: 'full' | 'metadata-only' = 'full',
 ): Promise<ValidatedCodeGraphBase | null> {
   const graphRelativePath = `generations/${generationId}/graph.db`;
@@ -504,7 +334,6 @@ async function recoveredManifest(
   };
 }
 
-/** Reads a `current.json` manifest that matches the requested identity. */
 async function readCurrentBaseManifest(
   variantDir: string,
   identity: Pick<
@@ -529,25 +358,12 @@ async function readCurrentBaseManifest(
   }
 }
 
-/** Reads the current immutable generation, recovering from valid generations. */
 export async function readPublishedCodeGraphBase(input: {
   variantDir: string;
   identity: Pick<
     CodeGraphBaseIdentity,
     'repoId' | 'canonicalRepoRoot' | 'customLanguagesFingerprint'
   >;
-  /**
-   * Published generations are immutable and were integrity-checked before
-   * their pointer was installed. Latency-sensitive consumers that hold the
-   * variant lease may validate just the manifest and identifying database
-   * rows instead of rescanning every page with SQLite quick_check.
-   *
-   * `manifest-only` never opens SQLite: it trusts the atomically installed
-   * manifest and only requires the referenced database file to exist. It
-   * does not scan older generations, because recovery must open candidate
-   * databases. Electron main uses this mode; the utility process that
-   * consumes the database validates it before use.
-   */
   validation?: 'full' | 'metadata-only' | 'manifest-only';
 }): Promise<ValidatedCodeGraphBase | null> {
   const manifest = await readCurrentBaseManifest(
@@ -587,7 +403,6 @@ export async function readPublishedCodeGraphBase(input: {
       return { manifest, dbPath, recovered: false };
     }
   }
-  // A missing, corrupt, or unknown current pointer falls through to recovery.
 
   const generationsDir = path.join(input.variantDir, 'generations');
   const entries = await readdir(generationsDir, { withFileTypes: true }).catch(
@@ -621,176 +436,6 @@ export async function readPublishedCodeGraphBase(input: {
   return null;
 }
 
-/** Finds the newest valid immutable generation for one canonical repository. */
-export async function readLatestPublishedCodeGraphBaseForRepository(input: {
-  shadowDir: string;
-  repoId: string;
-  canonicalRepoRoot: string;
-}): Promise<ValidatedCodeGraphBase | null> {
-  const variantsRoot = path.join(input.shadowDir, 'code-graph');
-  const variants = await readdir(variantsRoot, { withFileTypes: true }).catch(
-    () => [],
-  );
-  const candidates: Array<ValidatedCodeGraphBase & { modified: number }> = [];
-  for (const variant of variants) {
-    if (!variant.isDirectory()) continue;
-    const variantDir = path.join(variantsRoot, variant.name);
-    const generationsDir = path.join(variantDir, 'generations');
-    const generations = await readdir(generationsDir, {
-      withFileTypes: true,
-    }).catch(() => []);
-    for (const generation of generations) {
-      if (!generation.isDirectory()) continue;
-      const dbPath = path.join(generationsDir, generation.name, 'graph.db');
-      const summary = readReadonlyCodeGraphSummary(dbPath);
-      const repository = summary?.repositories[0];
-      if (
-        summary === null ||
-        !summary.completed ||
-        summary.repositories.length !== 1 ||
-        repository?.repoId !== input.repoId ||
-        summary.canonicalRepoRoot !== input.canonicalRepoRoot ||
-        summary.schemaVersion !== CODE_GRAPH_SCHEMA_VERSION ||
-        summary.extractorVersion !== CODE_GRAPH_EXTRACTOR_VERSION ||
-        summary.customLanguagesFingerprint === null
-      ) {
-        continue;
-      }
-      const dbStat = await stat(dbPath).catch(() => null);
-      const publishedAt = (dbStat?.mtime ?? new Date(0)).toISOString();
-      candidates.push({
-        manifest: {
-          manifestVersion: 1,
-          repoId: input.repoId,
-          canonicalRepoRoot: input.canonicalRepoRoot,
-          gitHead: repository.gitHead,
-          schemaVersion: CODE_GRAPH_SCHEMA_VERSION,
-          extractorVersion: CODE_GRAPH_EXTRACTOR_VERSION,
-          customLanguagesFingerprint: summary.customLanguagesFingerprint,
-          generationId: generation.name,
-          graphRelativePath: `generations/${generation.name}/graph.db`,
-          publishedAt,
-        },
-        dbPath,
-        recovered: true,
-        modified: dbStat?.mtimeMs ?? 0,
-      });
-    }
-  }
-  candidates.sort(
-    (left, right) =>
-      right.modified - left.modified ||
-      right.manifest.generationId.localeCompare(left.manifest.generationId),
-  );
-  const latest = candidates[0];
-  if (latest === undefined) return null;
-  return {
-    manifest: latest.manifest,
-    dbPath: latest.dbPath,
-    recovered: latest.recovered,
-  };
-}
-
-/**
- * Returns whether the shadow contains any published generation for the exact
- * repository identity, even when that generation is too old or corrupt to be
- * opened by {@link readLatestPublishedCodeGraphBaseForRepository}.
- *
- * Callers use this to distinguish a broken matching graph from an unrelated
- * repository variant that happens to share the same shadow directory.
- */
-export async function hasPublishedCodeGraphBaseForRepository(input: {
-  shadowDir: string;
-  repoId: string;
-  canonicalRepoRoot: string;
-  customLanguagesFingerprint?: string;
-  /**
-   * Reads one generation's summary when neither a manifest nor the
-   * deterministic variant name identifies the repository. Defaults to the
-   * synchronous in-process reader; Electron main injects a utility-process
-   * reader because the summary scans the whole database.
-   */
-  readSummary?: (dbPath: string) => Promise<ReadonlyCodeGraphSummary | null>;
-}): Promise<boolean> {
-  const readSummary =
-    input.readSummary ??
-    ((dbPath: string): Promise<ReadonlyCodeGraphSummary | null> =>
-      Promise.resolve(readReadonlyCodeGraphSummary(dbPath)));
-  const variantsRoot = path.join(input.shadowDir, 'code-graph');
-  const variants = await readdir(variantsRoot, { withFileTypes: true }).catch(
-    () => [],
-  );
-  for (const variant of variants) {
-    if (!variant.isDirectory()) continue;
-    const variantDir = path.join(variantsRoot, variant.name);
-    const currentRaw = await readFile(
-      path.join(variantDir, 'current.json'),
-      'utf8',
-    ).catch(() => null);
-    let currentManifest: PublishedCodeGraphBase | null = null;
-    if (currentRaw !== null) {
-      try {
-        currentManifest = parsePublishedBase(JSON.parse(currentRaw));
-      } catch {
-        currentManifest = null;
-      }
-    }
-    const matchesDeterministicVariant =
-      input.customLanguagesFingerprint !== undefined &&
-      variant.name ===
-        codeGraphBaseVariantHash({
-          repoId: input.repoId,
-          customLanguagesFingerprint: input.customLanguagesFingerprint,
-        });
-    if (
-      currentManifest?.repoId === input.repoId &&
-      currentManifest.canonicalRepoRoot === input.canonicalRepoRoot &&
-      (input.customLanguagesFingerprint === undefined ||
-        currentManifest.customLanguagesFingerprint ===
-          input.customLanguagesFingerprint)
-    ) {
-      return true;
-    }
-    if (matchesDeterministicVariant && currentRaw !== null) {
-      return true;
-    }
-    const generationsDir = path.join(variantDir, 'generations');
-    const generations = await readdir(generationsDir, {
-      withFileTypes: true,
-    }).catch(() => []);
-    if (
-      matchesDeterministicVariant &&
-      generations.some((generation) => generation.isDirectory())
-    ) {
-      return true;
-    }
-    for (const generation of generations) {
-      if (!generation.isDirectory()) continue;
-      const summary = await readSummary(
-        path.join(generationsDir, generation.name, 'graph.db'),
-      );
-      if (
-        summary?.repositories.some(
-          (repository) => repository.repoId === input.repoId,
-        ) === true &&
-        summary.canonicalRepoRoot === input.canonicalRepoRoot &&
-        (input.customLanguagesFingerprint === undefined ||
-          summary.customLanguagesFingerprint ===
-            input.customLanguagesFingerprint)
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-/**
- * Flushes a file or directory. Every open, sync or close error rejects with a
- * typed `flush` failure; a flush is never a silent no-op. `writeHandle` is the
- * host fact that flushing needs a handle opened for writing (Windows
- * `FlushFileBuffers` refuses a read-only one).
- */
 async function fsyncPath(
   targetPath: string,
   writeHandle: boolean,
@@ -814,12 +459,6 @@ async function fsyncPath(
   }
 }
 
-/**
- * Keeps the current generation plus the newest earlier one as a recovery
- * fallback. Every installed generation passed
- * {@link finalizeCodeGraphBaseStaging} before its rename, so retention is a
- * filesystem-only decision and never reopens a database.
- */
 async function pruneGenerations(
   variantDir: string,
   currentGenerationId: string,
@@ -867,28 +506,14 @@ interface CodeGraphBasePublicationInput {
   >;
   gitHead: string | null;
   generationId?: string;
-  /** Host fact: flushing needs a write handle, as on Windows. */
   flushRequiresWriteHandle?: boolean;
-  /**
-   * CAN-9912 commit fence: runs synchronously right before the generation
-   * enters `generations/` and right before `current.json` switches. When it
-   * throws nothing is published and the attempt stays private.
-   */
   beforeSwitch?: () => void;
 }
 
-/**
- * Prepares a closed staging database for publication: records the canonical
- * root, truncates the WAL, syncs the file, and runs the full SQLite integrity
- * check. This opens SQLite and scans every page of a database that can exceed
- * a gigabyte, so the desktop app runs it in the code-graph build worker and
- * never on the Electron main thread.
- */
 export async function finalizeCodeGraphBaseStaging(input: {
   dbPath: string;
   identity: CodeGraphBasePublicationInput['identity'];
   gitHead: string | null;
-  /** Host fact: flushing needs a write handle, as on Windows. */
   flushRequiresWriteHandle?: boolean;
 }): Promise<void> {
   const writer = new DatabaseSync(input.dbPath, {
@@ -915,25 +540,6 @@ export async function finalizeCodeGraphBaseStaging(input: {
   }
 }
 
-/** Finalizes and installs a staging database in one in-process step. */
-export async function publishCodeGraphBase(
-  input: CodeGraphBasePublicationInput,
-): Promise<ValidatedCodeGraphBase> {
-  await finalizeCodeGraphBaseStaging({
-    dbPath: path.join(input.stagingDir, 'graph.db'),
-    identity: input.identity,
-    gitHead: input.gitHead,
-    flushRequiresWriteHandle: input.flushRequiresWriteHandle,
-  });
-  return installCodeGraphBaseGeneration(input);
-}
-
-/**
- * Installs staging that {@link finalizeCodeGraphBaseStaging} accepted as the
- * variant's current immutable generation. Only filesystem work happens here
- * (rename, manifest switch, directory syncs, and retention), so Electron main
- * may call it without opening SQLite.
- */
 export async function installCodeGraphBaseGeneration(
   input: CodeGraphBasePublicationInput,
 ): Promise<ValidatedCodeGraphBase> {
@@ -972,9 +578,6 @@ export async function installCodeGraphBaseGeneration(
     await fsyncPath(temporaryManifestPath, writeHandle);
     input.beforeSwitch?.();
   } catch (error) {
-    // Nothing was switched: `current.json` still names the prior generation.
-    // Recovery scans `generations/`, so move this unreferenced one back out
-    // (a rename needs no read access) before a removal that may itself fail.
     await rm(temporaryManifestPath, { force: true }).catch(() => undefined);
     const removable = await rename(generationDir, input.stagingDir).then(
       () => input.stagingDir,
@@ -989,7 +592,6 @@ export async function installCodeGraphBaseGeneration(
   try {
     await fsyncPath(input.variantDir, writeHandle);
   } catch (error) {
-    // The switch already happened; it is published but not known durable.
     throw codeGraphIoError('durability-unverified', error);
   }
   await pruneGenerations(input.variantDir, generationId);
@@ -1000,14 +602,12 @@ export async function installCodeGraphBaseGeneration(
   };
 }
 
-/** Removes abandoned private builds without touching immutable generations. */
 export async function cleanupCodeGraphBaseStaging(
   variantDir: string,
 ): Promise<void> {
   await rm(path.join(variantDir, 'staging'), { recursive: true, force: true });
 }
 
-/** Creates private staging, optionally cloning a published generation. */
 export async function prepareCodeGraphBaseStaging(input: {
   variantDir: string;
   buildId?: string;
@@ -1018,20 +618,11 @@ export async function prepareCodeGraphBaseStaging(input: {
   const dbPath = path.join(stagingDir, 'graph.db');
   await mkdir(stagingDir, { recursive: true });
   if (input.sourceDbPath !== undefined) {
-    // Generations reach 1–1.6 GB. Clone on copy-on-write filesystems; the
-    // flag falls back to a regular copy elsewhere.
     await copyFile(input.sourceDbPath, dbPath, fsConstants.COPYFILE_FICLONE);
   }
   return { buildId, stagingDir, dbPath };
 }
 
-/**
- * Whether a published generation's database still carries the identity its
- * manifest claims: schema and extractor versions, completion marker, canonical
- * root, and a sole repository row at `gitHead`. It skips the full-page scan
- * {@link finalizeCodeGraphBaseStaging} ran before installation. This opens
- * SQLite, so the desktop app runs it in the code-graph read worker.
- */
 export function isPublishedCodeGraphBaseDatabaseValid(
   dbPath: string,
   expected: CodeGraphBaseIdentity & { gitHead: string | null },
@@ -1059,10 +650,6 @@ function unreadableCompletion(error: unknown): CodeGraphCompletion {
   };
 }
 
-/**
- * The completion a stat of `dbPath` decides: `not-completed` when the path is
- * missing, `unreadable` for any other stat error, null when it can be stat'ed.
- */
 async function statCompletion(
   dbPath: string,
 ): Promise<CodeGraphCompletion | null> {
@@ -1076,12 +663,6 @@ async function statCompletion(
   }
 }
 
-/**
- * Whether a graph completed: `not-completed` when the file is absent or has no
- * completion marker, `unreadable` (with its class) when it exists but cannot
- * be read. SQLite reports a missing and an unreadable file alike, so the file
- * is stat'ed to tell them apart.
- */
 export async function readCodeGraphCompletion(
   dbPath: string,
 ): Promise<CodeGraphCompletion> {
@@ -1095,22 +676,14 @@ export async function readCodeGraphCompletion(
       ? { state: 'completed' }
       : { state: 'not-completed' };
   } catch (error) {
-    // Removed after the stat: absent, not unreadable.
     return (await statCompletion(dbPath)) ?? unreadableCompletion(error);
   } finally {
     try {
       db?.close();
-    } catch {
-      // The completion state is already decided.
-    }
+    } catch {}
   }
 }
 
-/**
- * Failures of the machine, not of the graph (permissions, I/O, space): a
- * graph that fails this way is kept, never replaced, and the failure
- * propagates. A corrupt, foreign or busy graph stays replaceable, as before.
- */
 function isEnvironmentalFailure(failureClass: CodeGraphFailureClass): boolean {
   return (
     failureClass === 'permission-denied' ||
@@ -1119,11 +692,6 @@ function isEnvironmentalFailure(failureClass: CodeGraphFailureClass): boolean {
   );
 }
 
-/**
- * Whether a seed target already holds a completed graph. A target that exists
- * but cannot be read for an environmental reason is kept: this rejects with
- * its typed `unreadable-graph` failure instead of seeding over it.
- */
 export async function hasCompletedSeedTarget(dbPath: string): Promise<boolean> {
   const completion = await readCodeGraphCompletion(dbPath);
   if (
@@ -1163,7 +731,6 @@ function hasCompletionMarker(db: CodeGraphDatabase): boolean {
       getMetadataValue(db, 'last_build_at') !== null
     );
   } catch (error) {
-    // A corrupt or foreign database is replaced; an unreadable one is kept.
     if (!isEnvironmentalFailure(codeGraphFailureClass(error))) return false;
     throw codeGraphIoError('unreadable-graph', error);
   }
@@ -1172,25 +739,14 @@ function hasCompletionMarker(db: CodeGraphDatabase): boolean {
 function releaseInstallGuard(guard: DatabaseSync): void {
   try {
     guard.exec('ROLLBACK');
-  } catch {
-    // Nothing was written under the guard.
-  }
+  } catch {}
   try {
     guard.close();
-  } catch {
-    // The guard only held a lock.
-  }
+  } catch {}
 }
 
 const GRAPH_FILE_SUFFIXES = ['', '-wal', '-shm'] as const;
 
-/**
- * Replacement without the guard, where open files block it (Windows): the
- * graph and its sidecars are renamed aside before the new graph is renamed
- * in, and renamed back if any step fails, so a sharing violation leaves the
- * prior graph where it was.
- * Returns false for a sharing violation.
- */
 function replaceGraphFilesKeepingTarget(
   temporaryDbPath: string,
   targetDbPath: string,
@@ -1211,9 +767,7 @@ function replaceGraphFilesKeepingTarget(
     for (const suffix of moved.reverse()) {
       try {
         renameSync(`${asidePath}${suffix}`, `${targetDbPath}${suffix}`);
-      } catch {
-        // The aside copy stays for recovery; the install still reports failure.
-      }
+      } catch {}
     }
     if (isSharingViolation(error)) return false;
     throw error;
@@ -1224,17 +778,6 @@ function replaceGraphFilesKeepingTarget(
   return true;
 }
 
-/**
- * Renames a complete private database over a worktree graph. The target is
- * held with an immediate transaction first, with no earlier existence check,
- * so a graph another connection has just created is held too. A connection
- * writing it (a build, possibly in another process) keeps it, and completion
- * is re-checked under that lock. Where open files block replacement (Windows),
- * the lock is released just before the replacement. SQLite opens its
- * files without delete sharing, so a connection that opens the target in that
- * gap makes renaming it aside fail, and the target is kept as busy; a build
- * holds its connection open for its whole run, so none can finish unseen.
- */
 async function installWorktreeGraphDatabase(
   temporaryDbPath: string,
   targetDbPath: string,
@@ -1251,8 +794,6 @@ async function installWorktreeGraphDatabase(
   } catch (error) {
     if (guard !== undefined) releaseInstallGuard(guard);
     guard = undefined;
-    // A writer keeps the target. A corrupt or foreign target is replaced, as
-    // before; one that cannot be opened for another reason is kept.
     if (isSqliteBusy(error)) return 'busy';
     if (isEnvironmentalFailure(codeGraphFailureClass(error)))
       throw codeGraphIoError('unreadable-graph', error);
@@ -1281,7 +822,6 @@ async function installWorktreeGraphDatabase(
   try {
     await fsyncPath(path.dirname(targetDbPath), facts.flushRequiresWriteHandle);
   } catch (error) {
-    // The graph is already in place; it is installed but not known durable.
     throw codeGraphIoError('durability-unverified', error);
   }
   return 'installed';
@@ -1334,10 +874,6 @@ function validateSeedSource(
     : null;
 }
 
-/**
- * What a source base computed for its repository beyond its rows, carried
- * into the fused graph so the worktree refresh can reuse it.
- */
 interface ImportedSeedMarkers {
   derivedAt: string | null;
   completedBuildAt: number | null;
@@ -1356,12 +892,6 @@ function attachedMetadataValue(
   return row === undefined ? null : requireString(requireRow(row), 'value');
 }
 
-/**
- * Carries a repository's recorded resolution inputs from the graph it was
- * built in (`recordedRootPath`) to a copy at `rootPath`, when every input
- * the resolver could probe there was recorded; otherwise the marker is
- * dropped and the next build resolves the repository again.
- */
 function carryResolutionInputs(
   db: CodeGraphDatabase,
   repoId: string,
@@ -1429,9 +959,6 @@ function importSeedSource(
           `SELECT f.id, f.relative_path FROM files f JOIN repositories r ON r.id = f.repository_id WHERE r.repo_id = ?`,
         )
         .all(source.repoId);
-      // The recorded mtimes describe the base's checkout, not this one, so
-      // they are cleared: the refresh reads and hashes every file rather than
-      // trusting a size and mtime that merely match.
       const updatePath = db.prepare(
         "UPDATE files SET absolute_path = ?, mtime_ns = '' WHERE id = ?",
       );
@@ -1445,10 +972,6 @@ function importSeedSource(
           requireString(row, 'id'),
         );
       }
-      // The base resolved, indexed and analysed this repository on its own;
-      // resolution, full-text rows and derived analysis are per repository,
-      // so they hold in the fused graph too. Carrying the markers lets an
-      // unchanged worktree reuse that work instead of redoing it graph-wide.
       const recordedRoot = db
         .prepare(
           `SELECT root_path FROM ${alias}.repositories WHERE repo_id = ?`,
@@ -1469,9 +992,6 @@ function importSeedSource(
         'completed_build_at',
       );
       const lastBuildRaw = attachedMetadataValue(db, alias, 'last_build_at');
-      // Legacy last-only completion is supported only before snapshot imports
-      // and absent a pending derived/build publication. An explicit caller
-      // timestamp is not evidence that an incomplete attached source completed.
       const legacyCompletionSupported =
         completedRaw === null &&
         attachedMetadataValue(db, alias, 'imported_from_snapshot') === null &&
@@ -1517,11 +1037,6 @@ function importSeedSource(
   }
 }
 
-/**
- * Records the markers carried from every seeded source. Derived analysis is
- * fresh for the fused graph only when every requested repository was seeded
- * from a base whose analysis was fresh; diagnostics are per repository.
- */
 function recordFusedSeedMarkers(
   db: CodeGraphDatabase,
   requestedSources: number,
@@ -1541,8 +1056,6 @@ function recordFusedSeedMarkers(
     marker.diagnostics === null ? [] : [marker.diagnostics],
   );
   if (repositories.length > 0) {
-    // The worktree refresh rewrites freshness and the recording time; until
-    // then the fused graph claims only stat-level freshness.
     setMetadataValue(
       db,
       'graph_diagnostics',
@@ -1559,21 +1072,11 @@ export interface SeedCodeGraphInput {
   targetDbPath: string;
   sources: readonly CodeGraphSeedSource[];
   customLanguagesFingerprint: string;
-  /** Marks a fully seeded snapshot as immediately readable. The normal build
-   * path leaves this false and writes its own completion marker after refresh. */
   markCompletedFromSources?: boolean;
-  /** Host fact: the filesystem refuses to rename or delete an open file, as
-   * on Windows. Replacing the worktree graph then releases its write lock
-   * first and keeps the prior graph if another connection opens it. */
   openFilesBlockReplacement?: boolean;
-  /** Host fact: flushing needs a write handle, as on Windows. */
   flushRequiresWriteHandle?: boolean;
 }
 
-/**
- * Fuses compatible per-repo bases into a private database and atomically
- * installs it only when no completed worktree graph already exists.
- */
 export async function seedCodeGraphDatabase(
   input: SeedCodeGraphInput,
   schema: typeof codeGraphSeedSchema,
@@ -1661,8 +1164,6 @@ export async function seedCodeGraphDatabase(
         input.customLanguagesFingerprint,
       );
       recordFusedSeedMarkers(seedDb, input.sources.length, importedMarkers);
-      // Source FTS rowids can collide. Rebuild once in the private staging
-      // writer before the same transaction publishes its measured summary.
       schema.rebuildSymbolFts(seedDb);
       setMetadataValue(
         seedDb,
@@ -1677,8 +1178,6 @@ export async function seedCodeGraphDatabase(
             })),
         ),
       );
-      // Retained source evidence is authoritative. completedBuildAt supplied by
-      // a caller may describe a generation, but cannot promote an incomplete DB.
       const completionTimes = seededSources.map(
         (_source, index) => importedMarkers[index]?.sourceCompletionAt ?? null,
       );
@@ -1704,14 +1203,10 @@ export async function seedCodeGraphDatabase(
             String(completedBuildAt),
           );
         } else {
-          // Preserve legacy last-only completion without inventing a missing
-          // completed_build_at marker for any source generation.
           deleteMetadataValue(seedDb, 'completed_build_at');
         }
         publishCodeGraphSummaryProjection(seedDb);
       } else {
-        // A partial seed has no source-completion claim. Do not invent one or
-        // retain a projection that could make the aggregate look complete.
         deleteMetadataValue(seedDb, 'last_build_at');
         deleteMetadataValue(seedDb, 'completed_build_at');
         clearCodeGraphSummaryProjection(seedDb);
@@ -1727,8 +1222,6 @@ export async function seedCodeGraphDatabase(
     try {
       await fsyncPath(temporaryDbPath, facts.flushRequiresWriteHandle);
     } catch (error) {
-      // An unflushed seed is never installed; every repository builds cold,
-      // and one that already fell back keeps its own reason.
       return {
         installed: false,
         outcomes: outcomes.map((outcome) =>
@@ -1762,37 +1255,18 @@ export async function seedCodeGraphDatabase(
   } finally {
     try {
       db?.close();
-    } catch {
-      // Preserve the original fusion failure.
-    }
+    } catch {}
     await rm(temporaryDbPath, { force: true }).catch(() => undefined);
     await rm(`${temporaryDbPath}-wal`, { force: true }).catch(() => undefined);
     await rm(`${temporaryDbPath}-shm`, { force: true }).catch(() => undefined);
   }
 }
 
-/**
- * Seeds a single-repository worktree from its one published base by cloning
- * the base database (copy-on-write where the filesystem supports it) instead
- * of fusing it row by row. The clone keeps everything the base computed:
- * resolution inputs (when transferable to the new root), full-text rows,
- * derived analysis and diagnostics, so an unchanged checkout's refresh skips
- * graph-wide work. Completion markers are cleared, as after fusion, so the
- * worktree's own refresh completes the graph and records its first graph.
- *
- * The source is validated exactly as fusion validates it. Returns null when
- * it is invalid or the clone fails; the caller then fuses, which reports the
- * same cold fallback for an invalid source.
- */
 export async function seedCodeGraphDatabaseByClone(input: {
   targetDbPath: string;
   source: CodeGraphSeedSource;
   customLanguagesFingerprint: string;
-  /** Host fact: the filesystem refuses to rename or delete an open file, as
-   * on Windows. Replacing the worktree graph then releases its write lock
-   * first and keeps the prior graph if another connection opens it. */
   openFilesBlockReplacement?: boolean;
-  /** Host fact: flushing needs a write handle, as on Windows. */
   flushRequiresWriteHandle?: boolean;
 }): Promise<SeedCodeGraphResult | null> {
   const startedAt = Date.now();
@@ -1852,18 +1326,12 @@ export async function seedCodeGraphDatabaseByClone(input: {
     };
   } catch (error) {
     if (error instanceof CodeGraphIoError && error.kind === 'flush') {
-      // The clone was not flushed, so it was not installed.
       return {
         installed: false,
         outcomes: [seedFlushFailedOutcome(input.source.repoId, error)],
         durationMs: Date.now() - startedAt,
       };
     }
-    // A kept unreadable graph or an unverified install fails the build, and
-    // so does an environmental failure (permissions, I/O, space) while the
-    // source is still in place. A missing, corrupt or foreign source, or the
-    // clone's own identity checks, fall back to fusion. SQLite reports a
-    // vanished source as a generic open failure, so the source is stat'ed.
     if (error instanceof CodeGraphIoError) throw error;
     if (
       isMissingPathError(error) ||
@@ -1875,62 +1343,21 @@ export async function seedCodeGraphDatabaseByClone(input: {
   }
 }
 
-/**
- * Takes a transactionally consistent SQLite snapshot of a completed worktree
- * graph, rewrites its repository/file roots for a new checkout, and installs
- * it atomically. This is the cheapest seed path when a worktree is explicitly
- * created from another worktree: no graph rows are serialized or reparsed.
- */
 export async function cloneCompletedCodeGraphDatabase(input: {
   sourceDbPath: string;
   targetDbPath: string;
   repositories: readonly { repoId: string; rootPath: string }[];
-  /** Immutable published bases can use a plain file copy. Live worktree
-   * databases must retain the default SQLite backup for WAL consistency. */
   copyMode?: 'sqlite-backup' | 'immutable-file-copy';
-  /**
-   * Valid only for a published base whose identity was just checked by
-   * `readPublishedCodeGraphBase` while its variant lock remains held.
-   *
-   * Note this asserts *identity*, not page-level integrity: main-process
-   * callers pass `validation: 'metadata-only'`, so no `quick_check` has
-   * necessarily run. That is deliberate — published generations are
-   * immutable and are integrity-checked plus fsynced before their pointer is
-   * installed, so rescanning every page on a latency-sensitive path buys
-   * nothing.
-   */
   sourceAlreadyValidated?: boolean;
-  /**
-   * SQLite backup already supplies a transactionally consistent copy of a
-   * live worktree database. A completed source can use metadata-only
-   * validation on this latency-sensitive path and leave full integrity scans
-   * to publication/build boundaries.
-   */
   sourceValidation?: 'full' | 'metadata-only';
-  /**
-   * A copy of an immutable published generation can reuse the integrity proof
-   * from publication. The clone transaction still validates schema,
-   * completion metadata, and repository identity after rebinding paths.
-   */
   targetValidation?: 'full' | 'metadata-only';
-  /**
-   * `keep` (the default) installs a readable completed graph. `clear` removes
-   * the completion markers (`completed_build_at`, `last_build_at`) so the
-   * worktree's own refresh completes it, like a fused seed: that refresh is
-   * then the worktree's first graph. Every other marker is kept.
-   */
   completion?: 'keep' | 'clear';
-  /** Recorded as `seed_provenance`, as fusion does, when provided. */
   seedProvenance?: readonly {
     repoId: string;
     generationId?: string;
     gitHead?: string | null;
   }[];
-  /** Host fact: the filesystem refuses to rename or delete an open file, as
-   * on Windows. Replacing the worktree graph then releases its write lock
-   * first and keeps the prior graph if another connection opens it. */
   openFilesBlockReplacement?: boolean;
-  /** Host fact: flushing needs a write handle, as on Windows. */
   flushRequiresWriteHandle?: boolean;
 }): Promise<CloneCodeGraphResult> {
   const startedAt = Date.now();
@@ -1975,9 +1402,6 @@ export async function cloneCompletedCodeGraphDatabase(input: {
     if (input.copyMode === 'immutable-file-copy') {
       sourceDb.close();
       sourceDb = undefined;
-      // APFS and other clone-capable filesystems make this copy-on-write and
-      // near-constant-time. COPYFILE_FICLONE falls back to a regular copy when
-      // cloning is unavailable, preserving cross-platform behavior.
       await copyFile(
         input.sourceDbPath,
         temporaryDbPath,
@@ -2010,8 +1434,6 @@ export async function cloneCompletedCodeGraphDatabase(input: {
       const updateRepository = clonedDb?.prepare(
         'UPDATE repositories SET root_path = ? WHERE repo_id = ?',
       );
-      // As after fusion, the copied mtimes describe another checkout: clear
-      // them so the next refresh reads and hashes every file.
       const updateFiles = clonedDb?.prepare(
         `UPDATE files
          SET absolute_path = canopy_join_clone_path(?, relative_path),
@@ -2025,9 +1447,6 @@ export async function cloneCompletedCodeGraphDatabase(input: {
       }
       for (const repository of input.repositories) {
         const previousRoot = recordedRoot.get(repository.repoId);
-        // Recorded resolution inputs move with the repository only when the
-        // new root's every possible probe was recorded (see
-        // `resolutionInputsTransferable`).
         carryResolutionInputs(
           clonedDb,
           repository.repoId,
@@ -2040,7 +1459,6 @@ export async function cloneCompletedCodeGraphDatabase(input: {
         updateRepository.run(repository.rootPath, repository.repoId);
         updateFiles.run(repository.rootPath, repository.repoId);
       }
-      // Time to first graph belongs to the source's worktree, not this one.
       clearCopiedTimeToFirstGraph(clonedDb);
       if (input.completion === 'clear') {
         clonedDb
@@ -2057,13 +1475,8 @@ export async function cloneCompletedCodeGraphDatabase(input: {
         );
       }
       if (input.completion === 'clear') {
-        // The next worktree build owns the first completion. Keep the
-        // publication counter but discard the source's measured projection.
         clearCodeGraphSummaryProjection(clonedDb);
       } else {
-        // Root rebinding changes no graph facts or derived membership. Reuse
-        // only a projection that still validates in the destination identity,
-        // and publish a strictly newer destination revision.
         const priorProjection =
           readCodeGraphSummaryProjectionFromDatabase(clonedDb);
         if (priorProjection.state === 'ready') {
@@ -2074,8 +1487,6 @@ export async function cloneCompletedCodeGraphDatabase(input: {
           priorProjection.state === 'pending' &&
           priorProjection.reason === 'projection-mismatch'
         ) {
-          // A retained clone with a changed identity cannot reuse the copied
-          // payload; remeasure it and advance the destination revision.
           publishCodeGraphSummaryProjection(clonedDb);
         } else {
           clearCodeGraphSummaryProjection(clonedDb);
@@ -2129,14 +1540,10 @@ export async function cloneCompletedCodeGraphDatabase(input: {
   } finally {
     try {
       sourceDb?.close();
-    } catch {
-      // Preserve the original clone failure.
-    }
+    } catch {}
     try {
       clonedDb?.close();
-    } catch {
-      // Preserve the original clone failure.
-    }
+    } catch {}
     await rm(temporaryDbPath, { force: true }).catch(() => undefined);
     await rm(`${temporaryDbPath}-wal`, { force: true }).catch(() => undefined);
     await rm(`${temporaryDbPath}-shm`, { force: true }).catch(() => undefined);

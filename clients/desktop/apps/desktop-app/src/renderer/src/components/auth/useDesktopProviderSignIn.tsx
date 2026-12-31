@@ -17,34 +17,17 @@ import {
 import { AuthLoginModal } from '@/components/settings/AuthLoginModal';
 import { useObservabilityStore } from '@/stores/observabilityStore';
 
-/** A provider that signs in through its command-line tool. */
 export type DesktopSignInProvider = 'claude' | 'codex';
 
-/** Sign-in to Claude or Codex through its command-line tool. */
 export interface DesktopProviderSignIn {
-  /** The provider's sign-in status; `null` while it is read. */
   readonly status: AgentProviderAuthStatus | null;
-  /** The status as a provider-choice connection. */
   readonly connection: ProviderConnection;
-  /** The plan, and the Codex workspace, once signed in. */
   readonly detail: ReactNode;
-  /**
-   * Bumped by every sign-in, so what carried over from the provider's own
-   * setup is read again for the account that just connected.
-   */
   readonly refreshKey: number;
-  /** Opens the terminal sign-in. */
   readonly openSignIn: () => void;
-  /** The sign-in modal while it is open; render it anywhere. */
   readonly signInModal: ReactNode;
 }
 
-/**
- * Reads Claude's or Codex's sign-in status and runs its terminal sign-in.
- * Closing the sign-in reads the status and the provider's usage again. Hosts
- * draw the row: Settings › Account through `ProviderAuthPanel`, first run
- * through the shared provider chooser.
- */
 export function useDesktopProviderSignIn(
   provider: DesktopSignInProvider,
 ): DesktopProviderSignIn {
@@ -55,10 +38,8 @@ export function useDesktopProviderSignIn(
     (s) => s.refreshProviderUsageDetails,
   );
 
-  // Both reads run so the hook order never depends on the provider.
   const claudeStatus = useClaudeAuthStatus(claudeRefreshKey, {
     forceRefreshOnMount: provider === 'claude',
-    // The row shows the account, so it keeps the last one while it re-checks.
     keepLastKnownOnMount: true,
   });
   const codexStatus = useCodexAuthStatus(codexRefreshKey);
@@ -76,7 +57,6 @@ export function useDesktopProviderSignIn(
       invalidateCodexAuthStatusCache();
       setCodexRefreshKey((k) => k + 1);
     }
-    // The refresh refuses typed while the background service is unreachable.
     void refreshProviderUsageDetails(provider).catch((error: unknown): void => {
       reportClientAppError(error);
     });
@@ -101,5 +81,4 @@ function providerConnection(
   return status.authenticated ? { kind: 'ready' } : { kind: 'not-connected' };
 }
 
-/** The signed-in line is the shared rows' own (`@canopy/ui-app/harness-setup`). */
 export { signedInProviderLine };

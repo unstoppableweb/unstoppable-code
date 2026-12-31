@@ -54,11 +54,6 @@ function containsAsciiIdentityControl(value: string): boolean {
   return false;
 }
 
-/**
- * The graph's last build time, exactly as `readStatus` reports it, from
- * metadata alone: detect-changed and change-impact need only this value, not
- * the status read's full-table counts.
- */
 export function readLastBuildAt(db: CodeGraphDatabase): number | null {
   const lastBuildRaw = getMetadataValue(db, 'last_build_at');
   return lastBuildRaw === null ? null : Number(lastBuildRaw);
@@ -75,7 +70,6 @@ function safeMarker(value: unknown): number | null {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
-/** Metadata plus a bounded sole-repository HEADER; not an integrity check. */
 export function readCodeGraphBaseIdentity(
   dbPath: string,
   identity: CodeGraphBaseIdentity,
@@ -207,15 +201,11 @@ export function readCodeGraphBaseIdentity(
       if (transaction) {
         try {
           db.exec('ROLLBACK');
-        } catch {
-          /* Already closed/failed. */
-        }
+        } catch {}
       }
       try {
         db.close();
-      } catch {
-        /* Result never exposes close details. */
-      }
+      } catch {}
     }
   }
 }
@@ -272,13 +262,8 @@ function executeCall(
   }
 }
 
-/** How long an import waits for a build or another writer before it is refused as busy. */
 const SNAPSHOT_IMPORT_LEASE_WAIT_MS = 5_000;
 
-/**
- * Replaces one repository's graph under the cross-process writer lease, so it
- * never runs beside a build or another writer of the same database.
- */
 async function importCodeGraphSnapshot(
   dbPath: string,
   repoId: string,
@@ -306,11 +291,6 @@ async function importCodeGraphSnapshot(
   );
 }
 
-/**
- * Loads each custom grammar and compiles its tags queries, as a build would.
- * The grammars stay loaded until this worker exits, which it does after
- * answering.
- */
 async function validateLanguagesWithGrammars(
   worktreeRoot: string,
   resourcesDir: string,
@@ -357,7 +337,6 @@ interface ReadConnection {
 
 interface ReadConnectionLease {
   connection: ReadConnection;
-  /** Ends the request; a failed request never leaves its connection cached. */
   release: (failed: boolean) => void;
 }
 
@@ -379,7 +358,6 @@ function sameFile(left: FileIdentity, right: FileIdentity): boolean {
   return left.dev === right.dev && left.ino === right.ino;
 }
 
-/** The same completion rule as `readCodeGraphCompletion`, on an open handle. */
 function hasCompletedBuild(db: CodeGraphDatabase): boolean {
   try {
     return (
@@ -391,10 +369,6 @@ function hasCompletedBuild(db: CodeGraphDatabase): boolean {
   }
 }
 
-/**
- * SQLite's schema cookie, which every schema change in any connection bumps.
- * Null if it cannot be read, which never matches a kept connection.
- */
 function schemaCookie(db: CodeGraphDatabase): number | null {
   try {
     const row = db.prepare('PRAGMA schema_version').get();
@@ -411,10 +385,7 @@ function schemaCookie(db: CodeGraphDatabase): number | null {
 function closeQuietly(db: CodeGraphDatabase): void {
   try {
     db.close();
-  } catch {
-    // `DatabaseSync.close()` throws only for a connection that is already
-    // closed, so a failure leaves no handle open.
-  }
+  } catch {}
 }
 
 function openReadConnection(dbPath: string): ReadConnection {
@@ -426,37 +397,11 @@ function openReadConnection(dbPath: string): ReadConnection {
   };
 }
 
-/**
- * The one read-only connection a long-lived read worker keeps between
- * requests. Its first statement in a process costs 10-40 ms (WAL shared-memory
- * setup); a kept connection answers in microseconds.
- *
- * A kept connection must never answer for a different file. Before every
- * request the worker stats `dbPath` and reuses the connection only if the path
- * still names the same file (device and inode); a replaced, deleted or
- * recreated database is closed and reopened, and a missing one fails exactly
- * as a fresh open does. The file cannot be swapped under an open handle
- * without the path changing identity: its inode stays allocated while open.
- * Data changes made inside the same file (builds) are SQLite's to show: every
- * read transaction sees the latest commit. A schema change inside the same file
- * (an in-place migration such as phase 18's v3 to v4) also changes the schema
- * cookie, and the worker then reopens rather than reuse a connection: the read
- * path keeps per-connection facts about the schema (`hasFragmentFts`), so only
- * a connection opened under the current schema answers exactly as a fresh
- * reader does.
- *
- * A connection is kept only for a graph with a completed build, the graphs a
- * seed install never replaces (it replaces only incomplete ones), so a kept
- * handle never blocks that replacement on Windows. Worktree removal kills and
- * awaits the worker before it removes the file. Opens stay read-only and
- * never migrate.
- */
 export class CodeGraphReadConnectionCache {
   private cached:
     | (ReadConnection & {
         dbPath: string;
         identity: FileIdentity;
-        /** The schema cookie when the connection opened. */
         schema: number;
       })
     | null = null;
@@ -476,11 +421,7 @@ export class CodeGraphReadConnectionCache {
       this.close();
     }
     const connection = openReadConnection(dbPath);
-    // Read before any query, so a schema change after this point always
-    // shows up as a different cookie on the next request.
     const schema = schemaCookie(connection.db);
-    // Identical before and after the open, so the handle is on that file,
-    // not on one renamed into place while it opened.
     const after = fileIdentity(dbPath);
     if (
       before !== null &&
@@ -506,11 +447,6 @@ export class CodeGraphReadConnectionCache {
   }
 }
 
-/**
- * Answers one request. With `connections` (the serving loop) a read reuses the
- * worker's kept connection when it is still valid; without it (one-shot
- * callers and tests) the read opens and closes its own, as before pooling.
- */
 export async function executeCodeGraphRead(
   request: CodeGraphWorkerReadRequest,
   connections?: CodeGraphReadConnectionCache,
@@ -606,7 +542,6 @@ export async function executeCodeGraphRead(
     release = lease.release;
     const { db, store, queries } = lease.connection;
     if (request.task.kind === 'fingerprint-metadata') {
-      // The scheduler asks for this on every staleness check: metadata only.
       return {
         ok: true,
         result: {
@@ -617,8 +552,6 @@ export async function executeCodeGraphRead(
     }
     if (request.task.kind === 'snapshot-export') {
       const { repoId } = request.task;
-      // A graph built under other repository ids, such as an older CLI's
-      // root id, has nothing to export for this one.
       if (!store.listRepositories().some((row) => row.repoId === repoId))
         return { ok: true, result: { kind: 'snapshot-export', value: null } };
       const { envelope } = await buildCodeGraphSnapshot({
@@ -711,7 +644,6 @@ function isWorkerRequest(value: unknown): value is CodeGraphWorkerReadRequest {
   );
 }
 
-/** The slice of a host channel the serving loop uses. */
 export interface CodeGraphReadWorkerPort {
   on(event: 'message', listener: (event: unknown) => void): unknown;
   postMessage(message: unknown): void;
@@ -732,18 +664,10 @@ async function respond(
   try {
     port.postMessage(response);
   } catch {
-    // The runner waits for this answer; exiting lets it see the failure now
-    // instead of at its watchdog.
     process.exit(1);
   }
 }
 
-/**
- * Serves read requests until the runner kills this process (idle timeout,
- * eviction, cancellation, watchdog or app shutdown). Requests run strictly one
- * at a time in arrival order, on the worker's kept connection when it is still
- * valid (`CodeGraphReadConnectionCache`).
- */
 export function serveCodeGraphReads(port: CodeGraphReadWorkerPort): void {
   const connections = new CodeGraphReadConnectionCache();
   let previous: Promise<void> = Promise.resolve();
@@ -752,8 +676,6 @@ export function serveCodeGraphReads(port: CodeGraphReadWorkerPort): void {
     previous = previous
       .then(() => respond(port, payload, connections))
       .catch(() => {
-        // Unreachable in practice (`executeCodeGraphRead` answers every
-        // failure), but a request must never go unanswered by a live worker.
         process.exit(1);
       });
   });

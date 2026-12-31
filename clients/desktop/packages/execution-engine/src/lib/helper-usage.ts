@@ -19,7 +19,6 @@ function sumOptional(
   return (left ?? 0) + (right ?? 0);
 }
 
-/** Add provider usage from separate helper attempts without inventing zeroes. */
 export function mergeHelperUsage(
   left: HelperUsage,
   right: HelperUsage,
@@ -60,10 +59,6 @@ function readOptionalNumber(
   return typeof value === 'number' ? value : undefined;
 }
 
-/**
- * Read the standard `usage` payload carried by helper results and errors.
- * Returns undefined for unrelated retry results such as plain strings.
- */
 export function readHelperUsage(value: unknown): HelperUsage | undefined {
   if (!isRecord(value) || !isRecord(value.usage)) {
     return undefined;
@@ -87,7 +82,6 @@ export function readHelperUsage(value: unknown): HelperUsage | undefined {
     : undefined;
 }
 
-/** Replace a standard helper result/error usage payload with a merged total. */
 export function writeHelperUsage(value: unknown, usage: HelperUsage): void {
   if (!isRecord(value) || !isRecord(value.usage)) {
     return;

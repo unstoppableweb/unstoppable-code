@@ -1,15 +1,4 @@
-/**
- * Pure helpers extracted from {@link
- * import('./projectsStore').useProjectsStore}'s `runRefreshDiffStatsOnce`.
- * Each helper has a single, narrow responsibility and is tested in
- * `projectsStore.test.ts` so the store body can stay focused on
- * stale-generation guards, queueing, and IPC orchestration.
- *
- * These helpers are intentionally side-effect free apart from the explicit
- * "side-effect" entry points (`invalidateChangedFileLists`,
- * `registerPrPolling`) which take their effect callbacks as arguments so the
- * helper can be tested without touching the file-list / GitHub stores.
- */
+import { sameJsonValue } from '@canopy/app-state';
 import type {
   DiffStats,
   DiffStatsBatchResponseItem,
@@ -30,6 +19,42 @@ export interface RefreshableWorktreeRef {
   worktreeId: string;
 }
 
+export interface DiffStatsRequest {
+  owns: (worktreeKey: string) => boolean;
+  isLatest: () => boolean;
+  finish: () => void;
+}
+
+export interface DiffStatsRequests {
+  begin: (worktreeKeys: Iterable<string>) => DiffStatsRequest;
+  dropAll: () => void;
+}
+
+export function createDiffStatsRequests(): DiffStatsRequests {
+  const latestByWorktree = new Map<string, number>();
+  let sequence = 0;
+  return {
+    begin: (worktreeKeys): DiffStatsRequest => {
+      sequence += 1;
+      const own = sequence;
+      const keys = Array.from(worktreeKeys);
+      for (const key of keys) latestByWorktree.set(key, own);
+      const owns = (key: string): boolean => latestByWorktree.get(key) === own;
+      return {
+        owns,
+        isLatest: () => sequence === own,
+        finish: (): void => {
+          for (const key of keys) if (owns(key)) latestByWorktree.delete(key);
+        },
+      };
+    },
+    dropAll: (): void => {
+      sequence += 1;
+      latestByWorktree.clear();
+    },
+  };
+}
+
 export function getSidebarStatsRequestMode(
   worktreeKey: string,
   foregroundKey: string | null,
@@ -47,12 +72,6 @@ export function shouldPollSidebarStats(params: {
   return params.visibilityState === 'visible' && params.hasFocus;
 }
 
-/**
- * Splits the projects' worktrees into the subset eligible for a fresh stats
- * pull and the keys of those still in the `git-pending` setup phase. Keeps the
- * helper deterministic so tests can pass plain projects without rebuilding the
- * full sidebar shape.
- */
 export function collectRefreshableWorktrees(projects: SidebarItem[]): {
   refreshableWorktrees: RefreshableWorktreeRef[];
   pendingWorktreeKeys: Set<string>;
@@ -100,7 +119,6 @@ export interface DiffStatsState {
   baseBranchExistsInRemote: Record<string, boolean>;
 }
 
-/** Empty next-state used when there are no worktrees to refresh. */
 export function emptyDiffStatsState(): DiffStatsState {
   return {
     diffStats: {},
@@ -128,7 +146,6 @@ function retainMapKeys<T>(
   );
 }
 
-/** Removes cached stats for worktrees that no longer exist. */
 export function pruneDiffStatsState(
   state: DiffStatsState,
   validKeys: ReadonlySet<string>,
@@ -341,19 +358,10 @@ export function stabilizeDiffStatsState(
 export interface BuildDiffStatsResult extends DiffStatsState {
   branchUpdates: Map<string, string>;
   healthUpdates: Map<string, WorktreeHealthIssue | null>;
-  /** Lightweight rows update only their badge and preserve prior metadata. */
   diffOnlyKeys: Set<string>;
-  /** Keys flagged as broken by the backend. Aggregate diff maps skip these
-   * to avoid showing stale stats; the per-repo `repoBranches` map still
-   * populates so the branch info modal can surface healthy child repos. */
   brokenKeys: Set<string>;
 }
 
-/**
- * Builds the next aggregate diff-stats state and the metadata-update maps
- * from a backend batch response. Pending worktrees seed `healthUpdates` so a
- * later in-flight setup completes cleanly and clears any stale health issue.
- */
 export function buildDiffStatsState(
   response: DiffStatsBatchResponseItem[],
   pendingWorktreeKeys: Set<string>,
@@ -439,20 +447,16 @@ function healthIssuesEqual(
   if (!a && !b) return true;
   if (!a || !b) return false;
   return (
-    a.checkedAt === b.checkedAt &&
     a.code === b.code &&
     a.message === b.message &&
     a.gitError === b.gitError &&
-    a.worktreePath === b.worktreePath
+    a.worktreePath === b.worktreePath &&
+    a.failureReason === b.failureReason &&
+    a.sourceRepoId === b.sourceRepoId &&
+    sameJsonValue(a.repoIssues ?? [], b.repoIssues ?? [])
   );
 }
 
-/**
- * Detects whether `branchUpdates` or `healthUpdates` carry any change vs the
- * current `projects` snapshot. The store uses both flags to decide whether to
- * fan out a `setProjects` write — `hasBranchChange` additionally triggers
- * persistence (backend owns persistence for health changes).
- */
 export function detectProjectMetadataChanges(
   projects: SidebarItem[],
   branchUpdates: Map<string, string>,
@@ -486,12 +490,6 @@ export function detectProjectMetadataChanges(
   return { hasBranchChange, hasHealthChange };
 }
 
-/**
- * Returns a new projects array with `branchName` and `healthIssue` updated to
- * match the supplied maps. Always returns a new top-level array; only updates
- * the worktree objects whose values actually change so React reference checks
- * stay stable for unaffected rows.
- */
 export function applyProjectMetadataChanges(
   projects: SidebarItem[],
   branchUpdates: Map<string, string>,
@@ -502,38 +500,33 @@ export function applyProjectMetadataChanges(
       return project;
     }
 
-    return {
-      ...project,
-      worktrees: project.worktrees.map((wt) => {
-        const key = createDiffStatsKey(project.id, wt.uuid);
-        const newBranch = branchUpdates.get(key);
-        let next = wt;
-        if (newBranch && newBranch !== wt.branchName) {
-          next = { ...next, branchName: newBranch };
-        }
-        if (healthUpdates.has(key)) {
-          const nextIssue = healthUpdates.get(key);
-          if (nextIssue) {
-            if (!healthIssuesEqual(wt.healthIssue, nextIssue)) {
-              next = { ...next, healthIssue: nextIssue };
-            }
-          } else if (wt.healthIssue) {
-            const { healthIssue: _removed, ...rest } = next;
-            void _removed;
-            next = rest;
+    const worktrees = project.worktrees.map((wt) => {
+      const key = createDiffStatsKey(project.id, wt.uuid);
+      const newBranch = branchUpdates.get(key);
+      let next = wt;
+      if (newBranch && newBranch !== wt.branchName) {
+        next = { ...next, branchName: newBranch };
+      }
+      if (healthUpdates.has(key)) {
+        const nextIssue = healthUpdates.get(key);
+        if (nextIssue) {
+          if (!healthIssuesEqual(wt.healthIssue, nextIssue)) {
+            next = { ...next, healthIssue: nextIssue };
           }
+        } else if (wt.healthIssue) {
+          const { healthIssue: _removed, ...rest } = next;
+          void _removed;
+          next = rest;
         }
-        return next;
-      }),
-    };
+      }
+      return next;
+    });
+    return worktrees.some((wt, index) => wt !== project.worktrees[index])
+      ? { ...project, worktrees }
+      : project;
   });
 }
 
-/**
- * Invokes `invalidate` for every key whose diff stats appeared, disappeared,
- * or changed values across the refresh. Pulled out so the file-list-store
- * coupling is testable without spinning up the full store.
- */
 export function invalidateChangedFileLists(
   previousDiffStats: Record<string, DiffStats>,
   nextDiffStats: Record<string, DiffStats>,
@@ -553,8 +546,6 @@ export function invalidateChangedFileLists(
     }
   }
 
-  // Invalidate when diff keys disappear (e.g. files deleted or worktree
-  // newly marked broken and filtered out).
   for (const key of Object.keys(previousDiffStats)) {
     if (!nextDiffStats[key]) {
       const [projectId, worktreeId] = key.split('/');
@@ -614,11 +605,6 @@ function hasRemoteBackedRepoCleanTransition(
   });
 }
 
-/**
- * Returns worktrees whose remote-backed diff comparison just collapsed from
- * changed to clean. That is a strong signal that an open PR may have just been
- * merged, so callers should promote the PR-status refresh for those worktrees.
- */
 export function collectRemoteCleanDiffStatTransitions(
   previousDiffStats: Record<string, DiffStats>,
   nextDiffStats: Record<string, DiffStats>,
@@ -682,12 +668,6 @@ export function collectRemoteCleanDiffStatTransitions(
   return transitions;
 }
 
-/**
- * Registers any newly-seen worktrees for background PR polling. The caller
- * owns the `registered` set so the same set persists across calls (used to
- * prevent re-registration). `requestRefresh` is the call to make exactly once
- * per first-seen key.
- */
 export function registerPrPolling(
   nextCommitsAhead: Record<string, boolean>,
   registered: Set<string>,
@@ -703,24 +683,10 @@ export function registerPrPolling(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Adaptive per-worktree polling (foreground priority + background backoff)
-// ---------------------------------------------------------------------------
-
-/** Cadence for the foreground worktree while the app is active. */
 export const DIFF_STATS_BASE_POLL_INTERVAL_MS = 30_000;
-/** Background rows trade status freshness for a substantially lower Git tax. */
 export const DIFF_STATS_BACKGROUND_POLL_INTERVAL_MS = 10 * 60_000;
-/** Activity remains recent for this long after the last observed signal. */
 export const DIFF_STATS_RECENT_ACTIVITY_WINDOW_MS = 15 * 60_000;
-/** Very slow cadence for worktrees with no recent user/runtime/Git activity. */
 export const DIFF_STATS_MAX_POLL_INTERVAL_MS = 60 * 60_000;
-/**
- * Maximum background worktrees refreshed per scheduler tick. Bounds the burst
- * of git work one tick can queue in the main process; overdue worktrees not
- * picked this tick stay due and are drained on subsequent ticks (oldest due
- * first).
- */
 export const DIFF_STATS_BACKGROUND_BATCH_LIMIT = 4;
 
 export interface WorktreeDiffStatsPollState {
@@ -729,12 +695,6 @@ export interface WorktreeDiffStatsPollState {
   lastChangeSignature: string | null;
 }
 
-/**
- * Stable digest of the fields whose change should reset a worktree's polling
- * backoff. Anything the sidebar/branch surfaces render is included; transient
- * fields (health `checkedAt`) are not, so a re-check without a state change
- * still backs off.
- */
 export function buildDiffStatsChangeSignature(
   item: DiffStatsBatchResponseItem,
 ): string {
@@ -775,16 +735,9 @@ export function buildDiffStatsChangeSignature(
 
 export interface ScheduledDiffStatsBatchPlan {
   batch: RefreshableWorktreeRef[];
-  /** Poll-state keys for worktrees that no longer exist. */
   prunedKeys: string[];
 }
 
-/**
- * Picks this tick's refresh batch: the foreground worktree always refreshes,
- * due recently-active worktrees come next in most-recently-active order, and
- * inactive worktrees use the remaining slots oldest-due first. Worktrees
- * without poll state count as immediately due for their initial observation.
- */
 export function planScheduledDiffStatsBatch(params: {
   worktrees: RefreshableWorktreeRef[];
   pollStates: ReadonlyMap<string, WorktreeDiffStatsPollState>;
@@ -850,11 +803,6 @@ export function planScheduledDiffStatsBatch(params: {
   };
 }
 
-/**
- * Next poll state after a refresh: the foreground uses the fast cadence;
- * explicitly-triggered, recently-active, and changed background worktrees use
- * the throttled background cadence. Inactive worktrees use the slowest loop.
- */
 export function computeNextDiffStatsPollState(params: {
   previous: WorktreeDiffStatsPollState | undefined;
   signature: string;

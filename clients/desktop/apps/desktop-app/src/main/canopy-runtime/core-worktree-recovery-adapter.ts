@@ -12,14 +12,14 @@ import {
 import { validateId } from '../lib/validation';
 import { assertWritableScope } from '../lib/read-only-scope';
 
-// A cold-status read cannot revoke a confirmed action.
 async function refreshRecoveryJournals(): Promise<void> {
-  await (await import('./desktop-w5-recovery'))
+  await (
+    await import('./desktop-w5-recovery')
+  )
     .getDesktopW5RecoveryController()
     .refreshJournals();
 }
 
-/** Core archive policy over the existing Electron-owned journal and worker evidence readers. */
 export function createCoreWorktreeRecoveryAdapter(): DesktopDomainAdapter {
   return {
     instructions: {
@@ -86,8 +86,6 @@ export function createCoreWorktreeRecoveryAdapter(): DesktopDomainAdapter {
           });
         if (!result.entries.length) return result;
 
-        // Only main can qualify actions against live deletion leases,
-        // archive cleanup and discard while those lifecycles are still here.
         const { describeWorktreeDiscard } =
           await import('../lib/worktree-discard');
         const local = await listWorktreeRecovery(
@@ -111,10 +109,6 @@ export function createCoreWorktreeRecoveryAdapter(): DesktopDomainAdapter {
                 : undefined);
             if (!params.operationId && id && running.has(id)) return [];
 
-            // A second read may already see a new revision. Use the complete
-            // live diagnosis and its own actions together, never graft an
-            // offer onto stale evidence. Without a review, keep the evidence
-            // visible but grant no action.
             const reviewed =
               entry.diagnosis && offers.get(entry.diagnosis.operationId);
             if (reviewed) return [reviewed];

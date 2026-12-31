@@ -23,18 +23,6 @@ import { NestedMenuFlyout } from '../primitives/NestedMenuFlyout';
 import { PickerTrigger, PickerTriggerChevron } from '../primitives/PickerParts';
 import { SearchField, type SearchFieldProps } from '../primitives/SearchField';
 
-/**
- * A page search row: one row 16px under the page header (or its tabs) and
- * 16px above the list. The 32px search fills the row and holds only its
- * glyph, the result count and Clear; the page's filters and its sort follow
- * as quiet 28px dropdowns sized to their label, in one
- * {@link PageSearchControls} group. On a narrow page the group wraps under
- * the field rather than squeezing it below 160px. Up to
- * {@link PAGE_SEARCH_INLINE_FILTER_LIMIT} filters sit inline; more go behind
- * one Filter dropdown (`PageSearchFilters`). Tabs stay in the header.
- *
- * `className` is placement only (the row's margins).
- */
 export function PageSearchRow({
   children,
   className = '',
@@ -55,12 +43,6 @@ export function PageSearchRow({
   );
 }
 
-/**
- * The row's dropdowns as one group after the search: no gap between them,
- * 8px from the field, pulled out by the quiet trigger's 8px end inset so
- * the last chevron's ink meets the content edge and its hover pill hangs
- * past it, as a ghost button's does.
- */
 export function PageSearchControls({
   children,
 }: {
@@ -78,11 +60,6 @@ export function PageSearchControls({
 
 export type PageSearchFieldProps = Omit<SearchFieldProps, 'size' | 'actions'>;
 
-/**
- * The search of a `PageSearchRow`: the shared 32px `SearchField` on the
- * subtle fill inside a hairline, growing to fill the row. Filters and the sort never nest in
- * it; they follow it in the row.
- */
 export const PageSearchField = forwardRef<
   HTMLInputElement,
   PageSearchFieldProps
@@ -103,26 +80,14 @@ export interface PageDropdownTriggerProps extends Omit<
   ButtonHTMLAttributes<HTMLButtonElement>,
   'children'
 > {
-  /** What the dropdown keeps now: `Any status`, `Sort: Name`, `Filter · 2`. */
   readonly label: ReactNode;
   readonly open: boolean;
-  /** A filter is on: the label takes the primary ink. */
   readonly active?: boolean;
-  /**
-   * `page` is the quiet 28px trigger of a page search row; `default` is the
-   * 32px capsule of a toolbar (the Schedule calendar's).
-   */
   readonly size?: 'default' | 'page';
-  /** A leading glyph, so the trigger names the filter before it is set. */
   readonly icon?: ReactNode;
-  /** Selected, the trigger takes the accent tint (Customize's filter pills). */
   readonly pill?: boolean;
 }
 
-/**
- * A quiet dropdown trigger: its label and chevron, no fill until hovered.
- * Filters, the sort and the Filter menu of a page search row share it.
- */
 export const PageDropdownTrigger = forwardRef<
   HTMLButtonElement,
   PageDropdownTriggerProps
@@ -163,13 +128,11 @@ PageDropdownTrigger.displayName = 'PageDropdownTrigger';
 export interface FilterOption<T extends string> {
   readonly value: T;
   readonly label: string;
-  /** Rows carrying this value in the unfiltered set; omitted when unknown. */
   readonly count?: number;
   readonly icon?: ReactNode;
 }
 
 interface FilterRowsProps<T extends string> {
-  /** The row that clears the filter: `Any trigger`. Omit for a lone toggle. */
   readonly anyLabel?: string;
   readonly options: readonly FilterOption<T>[];
   readonly selected: readonly T[];
@@ -180,24 +143,17 @@ interface FilterRowsProps<T extends string> {
   readonly replayPrivacy?: FilterReplayPrivacy;
 }
 
-/**
- * Host-owned replay markers for option labels that name user content: the
- * block class for personal data, the mask class for user-authored titles
- * such as project names.
- */
 interface FilterReplayPrivacy {
   readonly blockClassName?: string;
   readonly maskClassName?: string;
 }
 
-/** The markers as one class list, empty when the host supplies none. */
 function replayPrivacyClassName(privacy?: FilterReplayPrivacy): string {
   return [privacy?.blockClassName, privacy?.maskClassName]
     .filter((name): name is string => Boolean(name))
     .join(' ');
 }
 
-/** The "any" row, then one checkable row per value with its count. */
 function FilterRows<T extends string>({
   anyLabel,
   options,
@@ -255,39 +211,21 @@ function FilterRows<T extends string>({
 }
 
 export interface FilterDropdownProps<T extends string> {
-  /** The menu's heading and the trigger's accessible name: `Trigger`. */
   readonly title: string;
-  /** The trigger's text for the current selection: `Any trigger`. */
   readonly label: string;
-  /** The row that clears the filter: `Any trigger`. Omit for a lone toggle. */
   readonly anyLabel?: string;
   readonly options: readonly FilterOption<T>[];
   readonly selected: readonly T[];
   readonly onToggle: (value: T) => void;
   readonly onClear: () => void;
-  /** Keep the menu open so several values can be picked. */
   readonly multiple?: boolean;
   readonly testId: string;
-  /** `page` in a page search row; `default` in a toolbar. */
   readonly size?: 'default' | 'page';
-  /** A leading glyph on the trigger. */
   readonly icon?: ReactNode;
-  /** The trigger takes the accent tint while a value is picked. */
   readonly pill?: boolean;
-  /**
-   * Keeps the picked value and each option's label out of session replay,
-   * for values such as people's names or project titles; the accessible name
-   * then carries only the title. With a marker set, an option's test id
-   * carries its position instead of its value, since replay records the
-   * attribute as is.
-   */
   readonly replayPrivacy?: FilterReplayPrivacy;
 }
 
-/**
- * One filter as a quiet dropdown of counted values. The trigger names what
- * the filter keeps; picking the "any" row clears it.
- */
 export function FilterDropdown<T extends string>({
   title,
   label,
@@ -360,16 +298,11 @@ export interface PageToggleFilterProps {
   readonly icon?: ReactNode;
   readonly pressed: boolean;
   readonly onPressedChange: (pressed: boolean) => void;
-  /** A small counter after the label, such as new shares. */
   readonly count?: number;
   readonly testId: string;
   readonly countTestId?: string;
 }
 
-/**
- * One on/off filter as a quiet pill in a page search row: icon and label,
- * the accent tint while it is on, pressed again to clear it.
- */
 export function PageToggleFilter({
   label,
   icon,
@@ -409,7 +342,6 @@ export function PageToggleFilter({
   );
 }
 
-/** `Filter`, or `Filter · 2` while two filters are on. */
 export function filterMenuLabel(activeCount: number): string {
   return activeCount > 0 ? `Filter · ${String(activeCount)}` : 'Filter';
 }
@@ -418,14 +350,9 @@ export interface FilterMenuTriggerProps extends Omit<
   PageDropdownTriggerProps,
   'label' | 'active' | 'size'
 > {
-  /** Filters that are on. */
   readonly activeCount: number;
 }
 
-/**
- * The quiet `Filter` dropdown after a page's search, for a page with more
- * filters than fit inline. It counts the filters that are on.
- */
 export const FilterMenuTrigger = forwardRef<
   HTMLButtonElement,
   FilterMenuTriggerProps
@@ -448,39 +375,24 @@ export const FilterMenuTrigger = forwardRef<
 
 FilterMenuTrigger.displayName = 'FilterMenuTrigger';
 
-/** One filter in a {@link FilterMenuButton}'s menu: a row and its submenu. */
 export interface FilterMenuGroup {
   readonly key: string;
-  /** The row's name: `Status`. */
   readonly title: string;
-  /** The row's leading 14px glyph, as in the sidebar's submenu rows. */
   readonly icon: ReactNode;
   readonly active: boolean;
-  /** Keep the submenu open so several values can be picked. */
   readonly multiple: boolean;
-  /** The row's test id; its submenu is `{testId}-menu`. */
   readonly testId: string;
-  /** The submenu's rows. */
   readonly rows: ReactNode;
 }
 
 export interface FilterMenuButtonProps {
-  /** One row per filter, each opening its own submenu. */
   readonly groups: readonly FilterMenuGroup[];
   readonly onClearAll: () => void;
   readonly testId: string;
-  /** The trigger's accessible name: `Filter entries`. Defaults to `Filter`. */
   readonly name?: string;
-  /** Menu rows after the filters, such as a link to manage what one lists. */
   readonly footer?: ReactNode;
 }
 
-/**
- * The Filter dropdown: one row per filter (its glyph, its name and a
- * chevron, like the sidebar's submenu rows), each opening that filter's
- * values as a submenu (one open at a time); a row whose filter is on keeps
- * the selected surface. Clear filters ends the menu while any is on.
- */
 export function FilterMenuButton({
   groups,
   onClearAll,
@@ -546,8 +458,6 @@ export function FilterMenuButton({
                 onClick={(): void => {
                   onClearAll();
                   setOpen(false);
-                  // The menu stays open on select, so it never hands focus
-                  // back itself; the row this closes was focused.
                   anchorRef.current?.focus();
                 }}
               >
@@ -569,7 +479,6 @@ export interface SortDropdownProps<T extends string> {
   readonly testId: string;
 }
 
-/** The sort, last in a page search row: `Sort: Recently run`. */
 export function SortDropdown<T extends string>({
   value,
   options,
@@ -623,13 +532,8 @@ export function SortDropdown<T extends string>({
   );
 }
 
-/** Filters that still sit inline after the search; more go behind Filter. */
 export const PAGE_SEARCH_INLINE_FILTER_LIMIT = 3;
 
-/**
- * One filter of a page search row, drawn either as its own dropdown or as a
- * row of the Filter menu. Build it with {@link pageFilter}.
- */
 export interface PageFilter {
   readonly key: string;
   readonly active: boolean;
@@ -642,16 +546,10 @@ export interface PageFilterSpec<T extends string> extends Omit<
   'label' | 'size'
 > {
   readonly key: string;
-  /**
-   * The dropdown's text for the current selection. Defaults to the any
-   * row, the one value picked, or `{title}: {n}`.
-   */
   readonly label?: string;
-  /** The filter's glyph on its Filter menu row. Defaults to the filter glyph. */
   readonly groupIcon?: ReactNode;
 }
 
-/** One filter, ready to sit inline or in the Filter menu. */
 export function pageFilter<T extends string>({
   key,
   label,
@@ -705,17 +603,10 @@ export function pageFilter<T extends string>({
 
 export interface PageSearchFiltersProps {
   readonly filters: readonly PageFilter[];
-  /** Clears every filter at once, from the Filter menu. */
   readonly onClearAll: () => void;
-  /** The Filter dropdown's test id, when the filters go behind it. */
   readonly testId: string;
 }
 
-/**
- * A page's filters after its search: inline dropdowns for up to
- * {@link PAGE_SEARCH_INLINE_FILTER_LIMIT}, otherwise one Filter dropdown
- * holding them all.
- */
 export function PageSearchFilters({
   filters,
   onClearAll,

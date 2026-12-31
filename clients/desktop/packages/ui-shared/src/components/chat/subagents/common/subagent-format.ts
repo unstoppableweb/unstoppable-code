@@ -3,7 +3,6 @@ import {
   type SubagentNode,
 } from '@canopy/agent-transcript';
 
-/** Compact duration: `42s`, `7m`, `2h 5m`. Negative or invalid input is empty. */
 export function formatSubagentDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return '';
   const totalSeconds = Math.floor(ms / 1000);
@@ -15,10 +14,6 @@ export function formatSubagentDuration(ms: number): string {
   return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
 }
 
-/**
- * Wall time of the current or last run: live runs count up to `now`, settled
- * runs to when they settled. Empty when the tree carries no start time.
- */
 export function formatSubagentElapsed(
   node: Pick<SubagentNode, 'status' | 'startedAt' | 'createdAt' | 'settledAt'>,
   now: number,

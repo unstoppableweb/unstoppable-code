@@ -9,16 +9,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, TextDecoder } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
-import {
-  copyFile,
-  mkdir,
-  open,
-  opendir,
-  rename,
-  rm,
-  stat,
-  type FileHandle,
-} from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import type { Dir } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type {
@@ -71,6 +62,17 @@ import {
   storedArtifactRefsOf,
   type StoredArtifactFamily,
 } from './chat-artifact-references';
+import {
+  copyBetween,
+  isSystemError,
+  removeEach,
+} from './chat-transcript-files';
+import {
+  confinedFsFor,
+  errorCodeOf,
+  rethrowConfinementError,
+  type ConfinedFs,
+} from './confined-fs';
 import { fsyncDirectory } from './directory-sync';
 import { isErrnoException } from '../../type-guards';
 import {
@@ -87,24 +89,20 @@ import {
 } from './chat-sealed-artifact-file';
 import { isPersistedChatBlock } from './persisted-chat-message-validation';
 
-/**
- * Stage the text of a UTF-8 file, then a held high surrogate, as the exact
- * code units of a new spool, and remove the file. The file holds the clean
- * prefix of a body, so decoding it is lossless.
- */
 async function spoolUtf8Prefix(
+  files: ConfinedFs,
   directory: string,
   encodedPath: string,
   held: string,
   signal: AbortSignal | undefined,
 ): Promise<FieldSpool> {
-  const spool = await FieldSpool.create(directory);
+  const spool = await FieldSpool.create(directory, files);
   try {
-    const reader = await open(encodedPath, 'r');
+    const reader = await files.open(encodedPath, 'r');
     try {
       const decoder = new StringDecoder('utf8');
       const raw = Buffer.allocUnsafe(256 * 1024);
-      for (let position = 0; ; ) {
+      for (let position = 0; ;) {
         signal?.throwIfAborted();
         const { bytesRead } = await reader.read(raw, 0, raw.length, position);
         if (bytesRead === 0) break;
@@ -117,7 +115,7 @@ async function spoolUtf8Prefix(
     } finally {
       await reader.close();
     }
-    await rm(encodedPath, { force: true });
+    await files.rm(encodedPath, { force: true });
     if (held.length > 0) await spool.append(held, signal);
     return spool;
   } catch (error) {
@@ -126,32 +124,11 @@ async function spoolUtf8Prefix(
   }
 }
 
-/**
- * How {@link ChatTranscriptArtifacts.externalize} treats body fields; callers
- * pass it per call from the manifest their scope transaction captured.
- * - `legacy` (default): format 2/3, offloads only tool output, byte-identical
- *   to before.
- * - `format4`: also offloads text, thinking, tool input and delegated answers
- *   of a final row; an open row keeps those fields inline and whole. With
- *   `dryRun`, references are derived from content and nothing is published:
- *   the form a format 4 write would store.
- * - `format4-verify`: replay, checkpoint materialization and readers. Never
- *   publishes and verifies every reference. An over-threshold field without
- *   one is an integrity error: any field of a final row, and tool output of
- *   an open row (whose generalized fields stay inline and whole). With
- *   `committed`, the row is one the log already holds: a format 3 writer may
- *   have committed a generalized field inline and whole before promotion,
- *   and it is kept.
- */
 export type TranscriptFieldPolicy =
   | { kind: 'legacy' }
   | { kind: 'format4'; final: boolean; dryRun?: boolean }
   | { kind: 'format4-verify'; final: boolean; committed?: boolean };
 
-/**
- * Whether a normalized tool result needs a Portal logical read for full output.
- * The length check uses the result before artifact preparation shortens it.
- */
 export function toolResultNeedsRead(
   block: Extract<PersistedChatBlock, { type: 'tool_result' }>,
 ): boolean {
@@ -174,10 +151,8 @@ interface VisualContentReference {
   sha256: string;
 }
 
-/** Visual promotion state for one externalized message. */
 interface ToolResultVisuals {
   messageId: string;
-  /** Present only for real writes; verification and dry runs never promote. */
   context: ExternalizeVisualContext | undefined;
   promoted: PromotedVisual[];
 }
@@ -196,7 +171,6 @@ function extractProvenanceCheckedArtifacts(
   return extractCanonicalAgentArtifacts(output);
 }
 
-/** Canonical agent artifact receipts for a tool result, as develop stores them. */
 function withCanonicalAgentArtifacts(
   block: ToolResultBlock,
   resolvedToolName?: string,
@@ -258,10 +232,8 @@ function preview(output: string): string {
   return head + PREVIEW_MARKER + utf8Suffix(output, tailBudget);
 }
 
-/** UTF-8 bytes of each edge kept by the first preview reduction tier. */
 const REDUCED_PREVIEW_EDGE_BYTES = 1024;
 
-/** First reduction tier: a short head and tail of a reference-backed preview. */
 function reducedPreview(value: string): string {
   if (
     Buffer.byteLength(value, 'utf8') <=
@@ -275,16 +247,10 @@ function reducedPreview(value: string): string {
   );
 }
 
-/** Bytes a string value occupies in the row's serialized JSON. */
 function jsonStringBytes(value: string): number {
   return Buffer.byteLength(JSON.stringify(value), 'utf8');
 }
 
-/**
- * Measure a transcript row without stringifying its complete block list.
- * Metadata is serialized with an empty list (preserving property order), then
- * each block and its comma separator is measured independently.
- */
 export function transcriptRowByteLength(message: PersistedChatMessage): number {
   const metadata = JSON.stringify({ ...message, blocks: [] });
   if (metadata === undefined)
@@ -380,7 +346,6 @@ function bodyFieldValue(
   }
 }
 
-/** Replace one body field's string in place, keeping property order. */
 function withBodyField(
   block: PersistedChatBlock,
   field: TranscriptBodyField,
@@ -399,13 +364,6 @@ function withBodyField(
   return block;
 }
 
-/**
- * Shrink reference-backed previews, in block and field order, until the
- * serialized row fits the row guard: first to a short head and tail, then to
- * the empty string. Every key and reference stays; a string without a
- * reference is never shortened. A row still too large is returned as is for
- * the row guard to reject.
- */
 interface BackedPreviewReduction {
   firstTier: PersistedChatMessage;
   fullyReduced: PersistedChatMessage;
@@ -485,7 +443,7 @@ function* encodedOutputChunks(
   buffer: Buffer,
 ): Generator<Buffer> {
   const nodeEncoding = encoding === 'utf-8' ? 'utf8' : 'utf16le';
-  for (let start = 0; start < output.length; ) {
+  for (let start = 0; start < output.length;) {
     let end = Math.min(output.length, start + 16_384);
     if (end < output.length && /[\uD800-\uDBFF]/.test(output.charAt(end - 1)))
       end -= 1;
@@ -495,21 +453,16 @@ function* encodedOutputChunks(
       buffer.length,
       nodeEncoding,
     );
-    // The caller must consume each view before advancing: the next chunk
-    // overwrites this same backing buffer.
     yield buffer.subarray(0, written);
     start = end;
   }
 }
 
-/** The reference `put` publishes `output` under, computed without writing. */
 async function contentReference(output: string): Promise<{
   ref: PersistedToolOutputReference;
   encoding: 'utf-8' | 'utf-16le';
   encodingBuffer: Buffer;
 }> {
-  // JSON permits unpaired UTF-16 code units. Never silently turn them into
-  // U+FFFD while extracting an otherwise lossless transcript string.
   const encoding =
     /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
       output,
@@ -564,7 +517,85 @@ function artifactIntegrityError(family: StoredArtifactFamily): Error {
   );
 }
 
-/** Reads into `buffer` at `offset`, from `position`; resolves to bytes read. */
+const ARTIFACT_VALIDATION_ATTEMPTS = 4;
+
+class ArtifactChangedDuringValidationError extends Error {
+  public override readonly name = 'ArtifactChangedDuringValidationError';
+}
+
+function artifactChangedError(
+  family: StoredArtifactFamily,
+): ArtifactChangedDuringValidationError {
+  return new ArtifactChangedDuringValidationError(
+    family === 'visual'
+      ? 'Visual artifact changed during validation'
+      : 'Tool output artifact changed during validation',
+  );
+}
+
+async function withPublishedArtifact<T>(
+  files: ConfinedFs,
+  path: string,
+  flags: 'r' | 'r+',
+  use: (handle: FileHandle) => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    signal?.throwIfAborted();
+    const handle = await files.open(path, flags);
+    try {
+      return await use(handle);
+    } catch (error) {
+      if (
+        !(error instanceof ArtifactChangedDuringValidationError) ||
+        attempt >= ARTIFACT_VALIDATION_ATTEMPTS
+      )
+        throw error;
+    } finally {
+      await handle.close();
+    }
+  }
+}
+
+async function openVerifiedArtifact(
+  files: ConfinedFs,
+  path: string,
+  verify: (handle: FileHandle) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<FileHandle> {
+  for (let attempt = 1; ; attempt += 1) {
+    signal?.throwIfAborted();
+    const handle = await files.open(path, 'r');
+    let verified = false;
+    try {
+      await verify(handle);
+      verified = true;
+      return handle;
+    } catch (error) {
+      if (
+        !(error instanceof ArtifactChangedDuringValidationError) ||
+        attempt >= ARTIFACT_VALIDATION_ATTEMPTS
+      )
+        throw error;
+    } finally {
+      if (!verified) await handle.close();
+    }
+  }
+}
+
+async function publishedArtifactIfPresent<T>(
+  files: ConfinedFs,
+  path: string,
+  use: (handle: FileHandle) => Promise<T>,
+): Promise<T | undefined> {
+  try {
+    return await withPublishedArtifact(files, path, 'r+', use);
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
 type ArtifactByteReader = (
   buffer: Buffer,
   offset: number,
@@ -624,26 +655,17 @@ function stagedVisualMatches(
   );
 }
 
-/**
- * Artifact files one operation created rather than found in place. Because
- * artifacts are content addressed and every earlier transaction published
- * its own artifacts before its journal record, a file this operation created
- * is referenced by no committed row, active sidecar, or pending payload until
- * the operation's own record publishes. Discarding is therefore exact and
- * needs no reachability scan.
- */
 export class CreatedArtifacts {
-  private readonly paths = new Set<string>();
+  private readonly paths = new Map<string, ConfinedFs>();
   private readonly deferredFenceRestores = new Map<
     ChatChildDeleteFence,
     Set<string>
   >();
 
-  public add(path: string): void {
-    this.paths.add(path);
+  public add(path: string, files: ConfinedFs): void {
+    this.paths.set(path, files);
   }
 
-  /** Defer reopening a destination delete fence until the parent publishes. */
   public deferFenceRestore(fence: ChatChildDeleteFence, chatId: string): void {
     let chatIds = this.deferredFenceRestores.get(fence);
     if (!chatIds) {
@@ -653,7 +675,6 @@ export class CreatedArtifacts {
     chatIds.add(chatId);
   }
 
-  /** Reopen retired destination fences once the parent publishes. Idempotent. */
   public applyPublishedFenceRestores(
     excludedChatIds?: ReadonlySet<string>,
   ): void {
@@ -668,12 +689,11 @@ export class CreatedArtifacts {
     return this.paths.size;
   }
 
-  /** Remove every tracked file and sync each affected directory. */
   public async discard(): Promise<void> {
     this.deferredFenceRestores.clear();
     const directories = new Set<string>();
-    for (const path of Array.from(this.paths)) {
-      await rm(path, { force: true });
+    for (const [path, files] of Array.from(this.paths)) {
+      await files.rm(path, { force: true });
       directories.add(dirname(path));
     }
     this.paths.clear();
@@ -682,9 +702,9 @@ export class CreatedArtifacts {
   }
 }
 
-async function exists(path: string): Promise<boolean> {
+async function exists(files: ConfinedFs, path: string): Promise<boolean> {
   try {
-    await stat(path);
+    await files.stat(path);
     return true;
   } catch (error) {
     if (isErrnoException(error) && error.code === 'ENOENT') return false;
@@ -701,11 +721,6 @@ export interface ChatTranscriptArtifactOptions {
   pageTargetBytes?: number;
   manifestTargetBytes?: number;
   rowTargetBytes?: number;
-  /**
-   * The scope's sealing. Omitted, it is derived from the transcripts root; a
-   * store over a copy of a scope's files elsewhere, such as a scratch
-   * directory, must pass it.
-   */
   sealing?: ChatScopeSealing;
 }
 
@@ -751,24 +766,20 @@ function transcriptBlockArtifactError(): Error {
   return new Error('Invalid transcript block artifact');
 }
 
-/** File paths are derived exclusively from validated identities. */
 export class ChatTranscriptArtifacts {
   private readonly verified = new Map<string, string>();
   private readonly pageTargetBytes: number;
   private readonly manifestTargetBytes: number;
   private readonly rowTargetBytes: number;
-  /**
-   * Whether this scope's artifacts are sealed (phase 01d4): each file is the
-   * chunked envelopes of `chat-sealed-artifact-file`, never plaintext.
-   * References, digests and content addresses stay over the plaintext.
-   */
   public readonly sealing: ChatScopeSealing;
+  private readonly files: ConfinedFs;
 
   public constructor(
     private readonly transcriptsRoot: string,
     private readonly readOnly = false,
     options: ChatTranscriptArtifactOptions = {},
   ) {
+    this.files = confinedFsFor(transcriptsRoot);
     this.pageTargetBytes =
       options.pageTargetBytes ?? DEFAULT_BLOCK_ARTIFACT_TARGET_BYTES;
     this.manifestTargetBytes =
@@ -800,7 +811,6 @@ export class ChatTranscriptArtifacts {
     return join(this.transcriptsRoot, location.directory, chatId);
   }
 
-  /** A stored artifact's chunk codec; `undefined` for a scope that is not sealed. */
   private chunkCodec(
     chatId: string,
     family: StoredArtifactFamily,
@@ -809,17 +819,12 @@ export class ChatTranscriptArtifacts {
     return chatArtifactChunkCodec(this.sealing, chatId, family, ref);
   }
 
-  /** The bytes a stored artifact of `byteLength` plaintext bytes occupies. */
   private storedLength(byteLength: number): number {
     return this.sealing.sealed
       ? sealedChatArtifactStoredLength(byteLength)
       : byteLength;
   }
 
-  /**
-   * A verified file's key in the verification cache. A sealed artifact
-   * authenticates its chat, so its key names the chat as well.
-   */
   private verifiedKey(
     chatId: string,
     family: StoredArtifactFamily,
@@ -829,10 +834,6 @@ export class ChatTranscriptArtifacts {
     return this.sealing.sealed ? `${chatId}:${key}` : key;
   }
 
-  /**
-   * Positional reads of an open artifact's plaintext: its bytes for a
-   * plaintext scope, the chunks a read touches, opened, for a sealed one.
-   */
   private byteReader(
     handle: FileHandle,
     chatId: string,
@@ -846,7 +847,6 @@ export class ChatTranscriptArtifacts {
     const reader = new SealedArtifactReader(handle, codec, ref.byteLength, () =>
       artifactIntegrityError(family),
     );
-    // An empty read, at the end of the artifact, still authenticates a chunk.
     return async (buffer, offset, length, position) => {
       if (length > 0) return reader.read(buffer, offset, length, position);
       await reader.authenticateLast();
@@ -854,7 +854,6 @@ export class ChatTranscriptArtifacts {
     };
   }
 
-  /** An open artifact's plaintext in order, for hashing or copying. */
   private async *plaintextChunks(
     handle: FileHandle,
     chatId: string,
@@ -879,20 +878,18 @@ export class ChatTranscriptArtifacts {
     }
   }
 
-  /** The caller owns and closes this bounded maintenance iterator. */
   public async openCandidateDirectory(
     chatId: string,
     family: StoredArtifactFamily = 'tool-output',
   ): Promise<Dir | undefined> {
     try {
-      return await opendir(this.directory(chatId, family));
+      return await this.files.opendir(this.directory(chatId, family));
     } catch (error) {
       if (isErrnoException(error) && error.code === 'ENOENT') return undefined;
       throw error;
     }
   }
 
-  /** Only a complete canonical reachability pass may authorize these names. */
   public async reclaimCandidates(
     chatId: string,
     artifactIds: readonly string[],
@@ -908,7 +905,9 @@ export class ChatTranscriptArtifacts {
             ? 'Invalid visual artifact identity'
             : 'Invalid tool output artifact identity',
         );
-      await rm(join(directory, `${artifactId}${extension}`), { force: true });
+      await this.files.rm(join(directory, `${artifactId}${extension}`), {
+        force: true,
+      });
       this.verified.delete(
         this.verifiedKey(chatId, family, artifactId.slice('sha256-v1-'.length)),
       );
@@ -958,36 +957,31 @@ export class ChatTranscriptArtifacts {
     return this.visualContentPath(chatId, ref);
   }
 
-  /** Sync an existing, verified file and its directory before reusing it. */
   private async syncIfVerified(
     chatId: string,
     ref: PersistedToolOutputReference,
   ): Promise<boolean> {
-    let handle: FileHandle;
-    try {
-      // Windows requires write access to sync a file handle.
-      handle = await open(this.path(chatId, ref), 'r+');
-    } catch (error) {
-      if (isErrnoException(error) && error.code === 'ENOENT') return false;
-      throw error;
-    }
-    try {
-      try {
-        await this.verifyHandle(handle, chatId, ref);
-      } catch (error) {
-        if (isArtifactIntegrityError(error)) return false;
-        throw error;
-      }
-      await handle.sync();
-      recordChatStorageFileSync(this.path(chatId, ref));
-    } finally {
-      await handle.close();
-    }
+    const path = this.path(chatId, ref);
+    const synced = await publishedArtifactIfPresent(
+      this.files,
+      path,
+      async (handle) => {
+        try {
+          await this.verifyHandle(handle, chatId, ref);
+        } catch (error) {
+          if (isArtifactIntegrityError(error)) return false;
+          throw error;
+        }
+        await handle.sync();
+        recordChatStorageFileSync(path);
+        return true;
+      },
+    );
+    if (!synced) return false;
     await fsyncDirectory(this.directory(chatId));
     return true;
   }
 
-  /** Content-addressed publication with durable reuse of verified bytes. */
   public async put(
     chatId: string,
     output: string,
@@ -996,13 +990,13 @@ export class ChatTranscriptArtifacts {
     if (this.readOnly) throw new Error('Tool output store is read-only');
     const directory = this.directory(chatId);
     const { ref, encoding, encodingBuffer } = await contentReference(output);
-    await mkdir(directory, { recursive: true });
+    await this.files.mkdir(directory, { recursive: true });
     await fsyncDirectory(join(this.transcriptsRoot, 'tool-output'));
     await fsyncDirectory(this.transcriptsRoot);
     if (await this.syncIfVerified(chatId, ref)) return ref;
 
     const temporary = join(directory, `.${randomUUID()}.tmp`);
-    const handle = await open(temporary, 'wx', 0o600);
+    const handle = await this.files.open(temporary, 'wx', 0o600);
     try {
       const writeChunks = encodedOutputChunks(output, encoding, encodingBuffer);
       const codec = this.chunkCodec(chatId, 'tool-output', ref);
@@ -1018,15 +1012,19 @@ export class ChatTranscriptArtifacts {
       recordChatStorageFileSync(temporary);
     } catch (error) {
       await handle.close();
-      await rm(temporary, { force: true });
+      await this.files.rm(temporary, { force: true });
       throw error;
     }
     await handle.close();
-    await this.publishTemporary(chatId, temporary, ref, created);
+    try {
+      await this.publishTemporary(chatId, temporary, ref, created);
+    } catch (error) {
+      await this.files.rm(temporary, { force: true });
+      throw error;
+    }
     return ref;
   }
 
-  /** Atomically move a synced temporary file into its artifact path. */
   private async publishTemporary(
     chatId: string,
     temporary: string,
@@ -1034,43 +1032,39 @@ export class ChatTranscriptArtifacts {
     created?: CreatedArtifacts,
   ): Promise<void> {
     const path = this.path(chatId, ref);
-    const existed = await exists(path);
-    await rename(temporary, path);
+    const existed = await exists(this.files, path);
+    await this.files.rename(temporary, path);
     recordChatStorageAtomicReplacement(path);
     recordChatStorageArtifactPublished();
     await fsyncDirectory(this.directory(chatId));
-    if (!existed) created?.add(path);
+    if (!existed) created?.add(path, this.files);
   }
 
-  /** Sync an existing, verified visual before reusing its content address. */
   private async syncVisualIfVerified(
     chatId: string,
     ref: VisualContentReference,
   ): Promise<boolean> {
-    let handle: FileHandle;
-    try {
-      handle = await open(this.visualContentPath(chatId, ref), 'r+');
-    } catch (error) {
-      if (isErrnoException(error) && error.code === 'ENOENT') return false;
-      throw error;
-    }
-    try {
-      try {
-        await this.verifyVisualHandle(handle, chatId, ref);
-      } catch (error) {
-        if (isArtifactIntegrityError(error)) return false;
-        throw error;
-      }
-      await handle.sync();
-      recordChatStorageFileSync(this.visualContentPath(chatId, ref));
-    } finally {
-      await handle.close();
-    }
+    const path = this.visualContentPath(chatId, ref);
+    const synced = await publishedArtifactIfPresent(
+      this.files,
+      path,
+      async (handle) => {
+        try {
+          await this.verifyVisualHandle(handle, chatId, ref);
+        } catch (error) {
+          if (isArtifactIntegrityError(error)) return false;
+          throw error;
+        }
+        await handle.sync();
+        recordChatStorageFileSync(path);
+        return true;
+      },
+    );
+    if (!synced) return false;
     await fsyncDirectory(this.directory(chatId, 'visual'));
     return true;
   }
 
-  /** Publishes well-formed UTF-8 HTML under its byte-only content address. */
   public async putVisual(
     chatId: string,
     html: string,
@@ -1090,13 +1084,13 @@ export class ChatTranscriptArtifacts {
     };
     const directory = this.directory(chatId, 'visual');
     const path = this.visualContentPath(chatId, ref);
-    await mkdir(directory, { recursive: true });
+    await this.files.mkdir(directory, { recursive: true });
     await fsyncDirectory(join(this.transcriptsRoot, 'visuals'));
     await fsyncDirectory(this.transcriptsRoot);
     if (await this.syncVisualIfVerified(chatId, ref)) return ref;
 
     const temporary = join(directory, `.${randomUUID()}.tmp`);
-    const handle = await open(temporary, 'wx', 0o600);
+    const handle = await this.files.open(temporary, 'wx', 0o600);
     try {
       const codec = this.chunkCodec(chatId, 'visual', ref);
       let stored = ref.byteLength;
@@ -1110,16 +1104,22 @@ export class ChatTranscriptArtifacts {
       recordChatStorageFileSync(temporary);
     } catch (error) {
       await handle.close();
-      await rm(temporary, { force: true });
+      await this.files.rm(temporary, { force: true });
       throw error;
     }
     await handle.close();
-    const existed = await exists(path);
-    await rename(temporary, path);
+    let existed: boolean;
+    try {
+      existed = await exists(this.files, path);
+      await this.files.rename(temporary, path);
+    } catch (error) {
+      await this.files.rm(temporary, { force: true });
+      throw error;
+    }
     recordChatStorageAtomicReplacement(path);
     recordChatStorageArtifactPublished();
     await fsyncDirectory(directory);
-    if (!existed) created?.add(path);
+    if (!existed) created?.add(path, this.files);
     return ref;
   }
 
@@ -1129,12 +1129,13 @@ export class ChatTranscriptArtifacts {
     signal?: AbortSignal,
   ): Promise<void> {
     signal?.throwIfAborted();
-    const handle = await open(this.path(chatId, ref), 'r');
-    try {
-      await this.verifyHandle(handle, chatId, ref, signal);
-    } finally {
-      await handle.close();
-    }
+    await withPublishedArtifact(
+      this.files,
+      this.path(chatId, ref),
+      'r',
+      (handle) => this.verifyHandle(handle, chatId, ref, signal),
+      signal,
+    );
   }
 
   public async verifyVisual(
@@ -1143,15 +1144,15 @@ export class ChatTranscriptArtifacts {
     signal?: AbortSignal,
   ): Promise<void> {
     signal?.throwIfAborted();
-    const handle = await open(this.visualPath(chatId, ref), 'r');
-    try {
-      await this.verifyVisualHandle(handle, chatId, ref, signal);
-    } finally {
-      await handle.close();
-    }
+    await withPublishedArtifact(
+      this.files,
+      this.visualPath(chatId, ref),
+      'r',
+      (handle) => this.verifyVisualHandle(handle, chatId, ref, signal),
+      signal,
+    );
   }
 
-  /** Verify any stored artifact against its reference. */
   public async verifyArtifact(
     chatId: string,
     ref: PersistedArtifactReference,
@@ -1165,7 +1166,6 @@ export class ChatTranscriptArtifacts {
     }
   }
 
-  /** Copy any stored artifact to another chat, as `copyToChat` does. */
   public async copyArtifactToChat(
     sourceChatId: string,
     targetChatId: string,
@@ -1193,9 +1193,6 @@ export class ChatTranscriptArtifacts {
     }
   }
 
-  /** Copy while the caller holds the source scope lease. The destination is
-   * independent of future source deletion; reference bytes remain identical.
-   */
   public async copyToChat(
     sourceChatId: string,
     targetChatId: string,
@@ -1212,8 +1209,7 @@ export class ChatTranscriptArtifacts {
     )
       return;
     const directory = destination.directory(targetChatId);
-    await mkdir(directory, { recursive: true });
-    // Persist newly created directory entries before publishing their artifacts.
+    await destination.files.mkdir(directory, { recursive: true });
     await fsyncDirectory(join(destination.transcriptsRoot, 'tool-output'));
     await fsyncDirectory(destination.transcriptsRoot);
     if (await destination.syncIfVerified(targetChatId, ref)) return;
@@ -1223,15 +1219,16 @@ export class ChatTranscriptArtifacts {
       if (this.sealing.sealed)
         await this.resealForChat(
           this.path(sourceChatId, ref),
+          destination.files,
           temporary,
           sourceChatId,
           targetChatId,
           'tool-output',
           ref,
         );
-      else await copyFile(this.path(sourceChatId, ref), temporary);
-      // Verification reads the copy; Windows fsync also requires write access.
-      const handle = await open(temporary, 'r+');
+      else
+        await this.copyTo(this.path(sourceChatId, ref), destination, temporary);
+      const handle = await destination.files.open(temporary, 'r+');
       try {
         await this.verifyHandle(handle, targetChatId, ref);
         await handle.sync();
@@ -1245,15 +1242,15 @@ export class ChatTranscriptArtifacts {
         await handle.close();
       }
       const path = destination.path(targetChatId, ref);
-      const existed = await exists(path);
-      await rename(temporary, path);
+      const existed = await exists(destination.files, path);
+      await destination.files.rename(temporary, path);
       renamed = true;
       recordChatStorageAtomicReplacement(path);
       recordChatStorageArtifactPublished();
       await fsyncDirectory(directory);
-      if (!existed) created?.add(path);
+      if (!existed) created?.add(path, destination.files);
     } finally {
-      if (!renamed) await rm(temporary, { force: true });
+      if (!renamed) await destination.files.rm(temporary, { force: true });
     }
   }
 
@@ -1273,7 +1270,7 @@ export class ChatTranscriptArtifacts {
     )
       return;
     const directory = destination.directory(targetChatId, 'visual');
-    await mkdir(directory, { recursive: true });
+    await destination.files.mkdir(directory, { recursive: true });
     await fsyncDirectory(join(destination.transcriptsRoot, 'visuals'));
     await fsyncDirectory(destination.transcriptsRoot);
     if (await destination.syncVisualIfVerified(targetChatId, ref)) return;
@@ -1283,14 +1280,20 @@ export class ChatTranscriptArtifacts {
       if (this.sealing.sealed)
         await this.resealForChat(
           this.visualPath(sourceChatId, ref),
+          destination.files,
           temporary,
           sourceChatId,
           targetChatId,
           'visual',
           ref,
         );
-      else await copyFile(this.visualPath(sourceChatId, ref), temporary);
-      const handle = await open(temporary, 'r+');
+      else
+        await this.copyTo(
+          this.visualPath(sourceChatId, ref),
+          destination,
+          temporary,
+        );
+      const handle = await destination.files.open(temporary, 'r+');
       try {
         await destination.verifyVisualHandle(handle, targetChatId, ref);
         await handle.sync();
@@ -1304,22 +1307,18 @@ export class ChatTranscriptArtifacts {
         await handle.close();
       }
       const path = destination.visualPath(targetChatId, ref);
-      const existed = await exists(path);
-      await rename(temporary, path);
+      const existed = await exists(destination.files, path);
+      await destination.files.rename(temporary, path);
       renamed = true;
       recordChatStorageAtomicReplacement(path);
       recordChatStorageArtifactPublished();
       await fsyncDirectory(directory);
-      if (!existed) created?.add(path);
+      if (!existed) created?.add(path, destination.files);
     } finally {
-      if (!renamed) await rm(temporary, { force: true });
+      if (!renamed) await destination.files.rm(temporary, { force: true });
     }
   }
 
-  /**
-   * A sealed artifact authenticates its scope id, so a copy stays within one
-   * sealed scope and never crosses between sealed and plaintext storage.
-   */
   private assertCopyWithinScope(destination: ChatTranscriptArtifacts): void {
     if (
       (this.sealing.sealed || destination.sealing.sealed) &&
@@ -1331,13 +1330,19 @@ export class ChatTranscriptArtifacts {
       );
   }
 
-  /**
-   * Writes a new file at `temporary` holding a sealed artifact of this scope
-   * resealed for `targetChatId`: each chunk is opened under the source chat
-   * and sealed under the target's, one chunk at a time.
-   */
+  private async copyTo(
+    source: string,
+    destination: ChatTranscriptArtifacts,
+    target: string,
+  ): Promise<void> {
+    if (this.transcriptsRoot === destination.transcriptsRoot)
+      await this.files.copyFile(source, target);
+    else await copyBetween(this.files, source, destination.files, target);
+  }
+
   private async resealForChat(
     sourcePath: string,
+    targetFiles: ConfinedFs,
     temporary: string,
     sourceChatId: string,
     targetChatId: string,
@@ -1348,9 +1353,9 @@ export class ChatTranscriptArtifacts {
     const targetCodec = this.chunkCodec(targetChatId, family, ref);
     if (!sourceCodec || !targetCodec)
       throw new Error('Only a sealed artifact is resealed');
-    const source = await open(sourcePath, 'r');
+    const source = await this.files.open(sourcePath, 'r');
     try {
-      const target = await open(temporary, 'wx', 0o600);
+      const target = await targetFiles.open(temporary, 'wx', 0o600);
       try {
         const writer = new SealedArtifactWriter(target, targetCodec);
         for await (const chunk of new SealedArtifactReader(
@@ -1369,10 +1374,6 @@ export class ChatTranscriptArtifacts {
     }
   }
 
-  /**
-   * Checks the stored length, then the plaintext's length and digest. A sealed
-   * artifact's plaintext is its opened chunks, every one authenticated.
-   */
   private async verifyHandle(
     handle: FileHandle,
     chatId: string,
@@ -1407,7 +1408,7 @@ export class ChatTranscriptArtifacts {
       after.mtimeMs !== info.mtimeMs ||
       after.ctimeMs !== info.ctimeMs
     )
-      throw new Error('Tool output artifact changed during validation');
+      throw artifactChangedError('tool-output');
     this.verified.set(cacheKey, signature);
     if (this.verified.size > 128) {
       const oldest = this.verified.keys().next().value;
@@ -1448,7 +1449,7 @@ export class ChatTranscriptArtifacts {
       after.mtimeMs !== info.mtimeMs ||
       after.ctimeMs !== info.ctimeMs
     )
-      throw new Error('Visual artifact changed during validation');
+      throw artifactChangedError('visual');
     this.verified.set(cacheKey, signature);
     if (this.verified.size > 128) {
       const oldest = this.verified.keys().next().value;
@@ -1456,13 +1457,6 @@ export class ChatTranscriptArtifacts {
     }
   }
 
-  /**
-   * The check before a range read. A plaintext artifact is verified whole,
-   * its length and digest. A sealed one needs only its stored length: each
-   * chunk the read opens authenticates its artifact id, length and index, and
-   * only this scope's writer, which hashed the plaintext before sealing it,
-   * holds the key. So a page opens the chunks it touches, never every chunk.
-   */
   private async verifyForRange(
     handle: FileHandle,
     family: StoredArtifactFamily,
@@ -1477,11 +1471,6 @@ export class ChatTranscriptArtifacts {
       throw artifactIntegrityError(family);
   }
 
-  /**
-   * Read an exact raw-byte range of a visual: after verifying the complete
-   * visual in a plaintext scope, or authenticating each chunk it reads in a
-   * sealed one.
-   */
   public async readVisualRange(
     chatId: string,
     ref: PersistedVisualReference,
@@ -1506,15 +1495,20 @@ export class ChatTranscriptArtifacts {
     ) {
       throw new Error('Invalid visual range');
     }
-    const handle = await open(this.visualPath(chatId, ref), 'r');
+    const handle = await openVerifiedArtifact(
+      this.files,
+      this.visualPath(chatId, ref),
+      (opened) =>
+        this.verifyForRange(
+          opened,
+          'visual',
+          ref,
+          () => this.verifyVisualHandle(opened, chatId, ref, signal),
+          signal,
+        ),
+      signal,
+    );
     try {
-      await this.verifyForRange(
-        handle,
-        'visual',
-        ref,
-        () => this.verifyVisualHandle(handle, chatId, ref, signal),
-        signal,
-      );
       const read = this.byteReader(handle, chatId, 'visual', ref);
       const length = Math.min(limit, ref.byteLength - offset);
       const bytes = Buffer.alloc(length);
@@ -1562,15 +1556,20 @@ export class ChatTranscriptArtifacts {
     ) {
       throw new Error('Invalid tool output range');
     }
-    const handle = await open(this.path(chatId, ref), 'r');
+    const handle = await openVerifiedArtifact(
+      this.files,
+      this.path(chatId, ref),
+      (opened) =>
+        this.verifyForRange(
+          opened,
+          'tool-output',
+          ref,
+          () => this.verifyHandle(opened, chatId, ref, signal),
+          signal,
+        ),
+      signal,
+    );
     try {
-      await this.verifyForRange(
-        handle,
-        'tool-output',
-        ref,
-        () => this.verifyHandle(handle, chatId, ref, signal),
-        signal,
-      );
       const read = this.byteReader(handle, chatId, 'tool-output', ref);
       const buffer = Buffer.alloc(Math.min(limit + 4, ref.byteLength - offset));
       if (buffer.length === 0) await read(buffer, 0, 0, offset);
@@ -1602,7 +1601,6 @@ export class ChatTranscriptArtifacts {
       } else {
         if (offset % 2 !== 0 || ref.byteLength % 2 !== 0)
           throw new Error('Tool output offset splits a UTF-16 code unit');
-        // A start on the low half of a well-formed pair splits that character.
         if (offset >= 2 && bytesRead >= 2) {
           const unit = buffer.readUInt16LE(0);
           if (unit >= 0xdc00 && unit <= 0xdfff) {
@@ -1615,7 +1613,6 @@ export class ChatTranscriptArtifacts {
           }
         }
         end -= end % 2;
-        // Keep well-formed surrogate pairs together between range responses.
         if (
           end >= 2 &&
           end + 2 <= bytesRead &&
@@ -1698,18 +1695,20 @@ export class ChatTranscriptArtifacts {
             : {}),
         };
         return { chatId, visualId, reference };
-      } catch {
+      } catch (error) {
+        rethrowConfinementError(error);
+        if (isSystemError(error)) throw error;
         continue;
       }
     }
     return undefined;
   }
 
-  /** Bounded lazy upgrade for old rows whose canonical result is already externalized. */
   public async hydrateAgentArtifacts(
     chatId: string,
     message: PersistedChatMessage,
     priorRecognizedToolUseIds?: ReadonlySet<string>,
+    onUnreadable?: () => void,
   ): Promise<PersistedChatMessage> {
     const hasCandidate = message.blocks.some(
       (block) =>
@@ -1766,21 +1765,16 @@ export class ChatTranscriptArtifacts {
           blocks.push({ ...block, agentArtifacts: receipts });
           changed = true;
         } else blocks.push(block);
-      } catch {
+      } catch (error) {
+        rethrowConfinementError(error);
+        if (isSystemError(error) && errorCodeOf(error) !== 'ENOENT')
+          onUnreadable?.();
         blocks.push(block);
       }
     }
     return changed ? { ...message, blocks } : message;
   }
 
-  /**
-   * Publish a body from chunks; the reference, bytes and digest equal
-   * {@link put} of the joined chunks for every partition, including a
-   * surrogate pair split between chunks and empty chunks. Exact UTF-16LE code
-   * units are staged in a same-directory temporary file, then encoded once,
-   * as UTF-8 unless the body holds an unpaired surrogate. On abort or any
-   * failure the staged files are removed and nothing is published.
-   */
   public async putStream(
     chatId: string,
     chunks: Iterable<string> | AsyncIterable<string>,
@@ -1791,7 +1785,7 @@ export class ChatTranscriptArtifacts {
     const { signal } = options;
     signal?.throwIfAborted();
     const directory = this.directory(chatId);
-    await mkdir(directory, { recursive: true });
+    await this.files.mkdir(directory, { recursive: true });
     await fsyncDirectory(join(this.transcriptsRoot, 'tool-output'));
     await fsyncDirectory(this.transcriptsRoot);
     if (this.sealing.sealed)
@@ -1813,11 +1807,7 @@ export class ChatTranscriptArtifacts {
         byteLength += bytes.length;
         bytesSinceYield += bytes.length;
       };
-      // A body without an unpaired surrogate is stored as UTF-8, so it is
-      // encoded and hashed as it arrives. One that turns out to hold one is
-      // stored as its exact UTF-16LE code units: the clean prefix written so
-      // far decodes losslessly into a spool, which takes the rest.
-      const encodedFile = await open(encodedPath, 'wx', 0o600);
+      const encodedFile = await this.files.open(encodedPath, 'wx', 0o600);
       encodedHandle = encodedFile;
       const encoder = new Utf8FieldEncoder();
       for await (const chunk of chunks) {
@@ -1833,6 +1823,7 @@ export class ChatTranscriptArtifacts {
           await encodedFile.close();
           encodedHandle = undefined;
           spool = await spoolUtf8Prefix(
+            this.files,
             directory,
             encodedPath,
             encoder.held,
@@ -1845,6 +1836,7 @@ export class ChatTranscriptArtifacts {
         await encodedFile.close();
         encodedHandle = undefined;
         spool = await spoolUtf8Prefix(
+          this.files,
           directory,
           encodedPath,
           encoder.held,
@@ -1856,7 +1848,6 @@ export class ChatTranscriptArtifacts {
         encoding = await spool.finish(signal);
         if (encoding !== 'utf-16le')
           throw new Error('Staged transcript field lost its surrogate');
-        // The staged code units already are the artifact's exact bytes.
         hash = createHash('sha256');
         byteLength = 0;
         for await (const bytes of spool.rawChunks(signal)) await consume(bytes);
@@ -1884,25 +1875,18 @@ export class ChatTranscriptArtifacts {
       await this.publishTemporary(chatId, temporary, ref, created);
       return ref;
     } finally {
-      // A published temporary has already moved, so removal is a no-op.
       try {
         await encodedHandle?.close();
       } finally {
-        await rm(encodedPath, { force: true });
-        await spool?.discard();
+        try {
+          await this.files.rm(encodedPath, { force: true });
+        } finally {
+          await spool?.discard();
+        }
       }
     }
   }
 
-  /**
-   * {@link putStream} for a sealed scope, where no plaintext reaches the disk.
-   * The body's exact UTF-16LE code units are staged as sealed chunks while
-   * both candidate encodings are hashed, since the content address is known
-   * only at the end. Each staged chunk is then opened, encoded as the
-   * artifact stores it (UTF-8 unless the body holds an unpaired surrogate)
-   * and sealed under the artifact's own identity. The reference equals
-   * {@link put} of the joined chunks, as for any other scope.
-   */
   private async putStreamSealed(
     chatId: string,
     directory: string,
@@ -1922,7 +1906,7 @@ export class ChatTranscriptArtifacts {
       throw new Error('Only a sealed scope stages sealed bodies');
     let staged: FileHandle | undefined;
     try {
-      const stagedFile = await open(stagedPath, 'wx+', 0o600);
+      const stagedFile = await this.files.open(stagedPath, 'wx+', 0o600);
       staged = stagedFile;
       const stagedWriter = new SealedArtifactWriter(
         stagedFile,
@@ -1942,7 +1926,6 @@ export class ChatTranscriptArtifacts {
           start < chunk.length;
           start += SPOOL_MAX_STRING_CODE_UNITS
         ) {
-          // UTF-16LE keeps every code unit, a lone surrogate included.
           const written = units.write(
             chunk.slice(start, start + SPOOL_MAX_STRING_CODE_UNITS),
             0,
@@ -1975,7 +1958,7 @@ export class ChatTranscriptArtifacts {
       if (await this.syncIfVerified(chatId, ref)) return ref;
       const codec = this.chunkCodec(chatId, 'tool-output', ref);
       if (!codec) throw new Error('Only a sealed scope stages sealed bodies');
-      const handle = await open(temporary, 'wx', 0o600);
+      const handle = await this.files.open(temporary, 'wx', 0o600);
       try {
         const writer = new SealedArtifactWriter(handle, codec, signal);
         const check = createHash('sha256');
@@ -1994,7 +1977,6 @@ export class ChatTranscriptArtifacts {
             await emit(plaintext);
             continue;
           }
-          // Chunks hold whole code units; a pair split between two is joined.
           let text = carry + plaintext.toString('utf16le');
           carry = '';
           const last = text.charCodeAt(text.length - 1);
@@ -2018,22 +2000,14 @@ export class ChatTranscriptArtifacts {
       await this.publishTemporary(chatId, temporary, ref, created);
       return ref;
     } finally {
-      // A published temporary has already moved, so removal is a no-op.
       try {
         await staged?.close();
       } finally {
-        await rm(stagedPath, { force: true });
-        await rm(temporary, { force: true });
+        await removeEach(this.files, [stagedPath, temporary]);
       }
     }
   }
 
-  /**
-   * Prepare a row for durable storage under `policy` (see
-   * {@link TranscriptFieldPolicy}). Existing references are always verified,
-   * and their previews must fit the inline budget; a field that already has a
-   * reference is never published again.
-   */
   public async externalize(
     chatId: string,
     message: PersistedChatMessage,
@@ -2051,7 +2025,6 @@ export class ChatTranscriptArtifacts {
     return result.message;
   }
 
-  /** Externalize a message and expose newly promoted visuals for publication. */
   public async externalizeWithVisuals(
     chatId: string,
     message: PersistedChatMessage,
@@ -2063,8 +2036,6 @@ export class ChatTranscriptArtifacts {
     promotedVisuals: PromotedVisual[];
   }> {
     const promotedVisuals: PromotedVisual[] = [];
-    // Promotion writes the visual and reserves its owner, so only real writes
-    // may promote; verification and dry runs never do.
     const writes =
       policy.kind === 'legacy' ||
       (policy.kind === 'format4' && policy.dryRun !== true);
@@ -2113,7 +2084,6 @@ export class ChatTranscriptArtifacts {
         blocksSinceYield = 0;
       }
       if (block.type === 'tool_result') {
-        // Open and final tool output are stored alike, so a dry run verifies.
         blocks.push(
           await this.prepareToolResult(
             chatId,
@@ -2192,11 +2162,6 @@ export class ChatTranscriptArtifacts {
     await this.externalize(chatId, expanded, undefined, verifyPolicy);
   }
 
-  /**
-   * Read and verify the exact bytes that are decoded and parsed. Keeping the
-   * read on one open handle prevents a path replacement between verification
-   * and parsing from substituting unverified bytes.
-   */
   private async readBlockArtifact(
     chatId: string,
     reference: PersistedToolOutputReference,
@@ -2209,73 +2174,70 @@ export class ChatTranscriptArtifacts {
       throw transcriptBlockArtifactError();
     signal?.throwIfAborted();
     const path = this.path(chatId, reference);
-    const handle = await open(path, 'r');
-    try {
-      const before = await handle.stat();
-      if (before.size !== this.storedLength(reference.byteLength))
-        throw new Error('Tool output artifact failed integrity validation');
-      const codec = this.chunkCodec(chatId, 'tool-output', reference);
-      // A sealed artifact is opened one chunk at a time into one buffer.
-      const bytes = codec
-        ? await new SealedArtifactReader(
-            handle,
-            codec,
-            reference.byteLength,
-            () => artifactIntegrityError('tool-output'),
-          ).readAll(signal)
-        : await handle.readFile();
-      if (bytes.byteLength !== reference.byteLength)
-        throw new Error('Tool output artifact failed integrity validation');
-      const hash = createHash('sha256');
-      let bytesSinceYield = 0;
-      for (
-        let offset = 0;
-        offset < bytes.byteLength;
-        offset += SPOOL_YIELD_BYTES
-      ) {
-        signal?.throwIfAborted();
-        const chunk = bytes.subarray(
-          offset,
-          Math.min(bytes.byteLength, offset + SPOOL_YIELD_BYTES),
-        );
-        hash.update(chunk);
-        bytesSinceYield += chunk.byteLength;
-        if (bytesSinceYield >= SPOOL_YIELD_BYTES) {
-          await yieldToEventLoop();
-          bytesSinceYield = 0;
+    return withPublishedArtifact(
+      this.files,
+      path,
+      'r',
+      async (handle): Promise<unknown> => {
+        const before = await handle.stat();
+        if (before.size !== this.storedLength(reference.byteLength))
+          throw new Error('Tool output artifact failed integrity validation');
+        const codec = this.chunkCodec(chatId, 'tool-output', reference);
+        const bytes = codec
+          ? await new SealedArtifactReader(
+              handle,
+              codec,
+              reference.byteLength,
+              () => artifactIntegrityError('tool-output'),
+            ).readAll(signal)
+          : await handle.readFile();
+        if (bytes.byteLength !== reference.byteLength)
+          throw new Error('Tool output artifact failed integrity validation');
+        const hash = createHash('sha256');
+        let bytesSinceYield = 0;
+        for (
+          let offset = 0;
+          offset < bytes.byteLength;
+          offset += SPOOL_YIELD_BYTES
+        ) {
+          signal?.throwIfAborted();
+          const chunk = bytes.subarray(
+            offset,
+            Math.min(bytes.byteLength, offset + SPOOL_YIELD_BYTES),
+          );
+          hash.update(chunk);
+          bytesSinceYield += chunk.byteLength;
+          if (bytesSinceYield >= SPOOL_YIELD_BYTES) {
+            await yieldToEventLoop();
+            bytesSinceYield = 0;
+          }
         }
-      }
-      signal?.throwIfAborted();
-      if (hash.digest('hex') !== reference.sha256)
-        throw new Error('Tool output artifact failed integrity validation');
-      const after = await handle.stat();
-      if (
-        after.size !== before.size ||
-        after.mtimeMs !== before.mtimeMs ||
-        after.ctimeMs !== before.ctimeMs
-      )
-        throw new Error('Tool output artifact changed during validation');
-      let text: string;
-      try {
-        text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      } catch {
-        throw transcriptBlockArtifactError();
-      }
-      try {
-        return JSON.parse(text);
-      } catch {
-        throw transcriptBlockArtifactError();
-      }
-    } finally {
-      await handle.close();
-    }
+        signal?.throwIfAborted();
+        if (hash.digest('hex') !== reference.sha256)
+          throw new Error('Tool output artifact failed integrity validation');
+        const after = await handle.stat();
+        if (
+          after.size !== before.size ||
+          after.mtimeMs !== before.mtimeMs ||
+          after.ctimeMs !== before.ctimeMs
+        )
+          throw artifactChangedError('tool-output');
+        let text: string;
+        try {
+          text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        } catch {
+          throw transcriptBlockArtifactError();
+        }
+        try {
+          return JSON.parse(text);
+        } catch {
+          throw transcriptBlockArtifactError();
+        }
+      },
+      signal,
+    );
   }
 
-  /**
-   * Walk only pages intersecting an ordinal interval. Manifests still verify
-   * the complete child layout, but nested manifests and pages outside the
-   * requested interval remain unopened.
-   */
   private async *walkBlockPageRange(
     chatId: string,
     blocksRef: NonNullable<PersistedChatMessage['blocksRef']>,
@@ -2684,8 +2646,6 @@ export class ChatTranscriptArtifacts {
       if (nodes.length < 2)
         throw new Error('Transcript block manifest target is too small');
 
-      // The oversized tentative root is not part of the graph. It is safe to
-      // remove from the plan because references are content-derived only.
       planned.pop();
       const parents: BlockManifestNode[] = [];
       let group: BlockManifestNode[] = [];
@@ -2782,12 +2742,6 @@ export class ChatTranscriptArtifacts {
     return paged;
   }
 
-  /**
-   * Every artifact `message` depends on: its body references and, for a
-   * paged row, its block manifests, pages and the body references of the
-   * paged blocks. Manifests and pages are read and verified; body references
-   * are only yielded, possibly more than once.
-   */
   public async *referenceClosure(
     chatId: string,
     message: PersistedChatMessage,
@@ -2812,7 +2766,6 @@ export class ChatTranscriptArtifacts {
     }
   }
 
-  /** Read a bounded ordinal interval without materializing the rest of a row. */
   public async readBlocks(
     chatId: string,
     message: PersistedChatMessage,
@@ -2874,10 +2827,6 @@ export class ChatTranscriptArtifacts {
     return blocks;
   }
 
-  /**
-   * Lazily read a row's blocks in order. Consumers that stop early leave all
-   * later manifests and pages unopened.
-   */
   public async *iterateBlocks(
     chatId: string,
     message: PersistedChatMessage,
@@ -2916,11 +2865,6 @@ export class ChatTranscriptArtifacts {
       throw transcriptBlockArtifactError();
   }
 
-  /**
-   * The logical row: a paged row's blocks read back from its pages, in
-   * order, without `blocksRef`. Bodies stay references. A row without
-   * `blocksRef` is returned unchanged.
-   */
   public async expandBlocks(
     chatId: string,
     message: PersistedChatMessage,
@@ -2944,11 +2888,6 @@ export class ChatTranscriptArtifacts {
     return expanded;
   }
 
-  /**
-   * Whether committed row `stored` is the format 4 final form of `open`, the
-   * open form of the same row: its finalization offloaded fields the open
-   * form keeps inline. Publishes nothing.
-   */
   public async isFinalFormOf(
     chatId: string,
     open: PersistedChatMessage,
@@ -2967,10 +2906,6 @@ export class ChatTranscriptArtifacts {
     return sameTranscriptRowWithoutWholeRowStringify(final, stored);
   }
 
-  /**
-   * One generalized body field of a format 4 row: a replacement preview and
-   * its newly published reference, or `undefined` to keep the field as is.
-   */
   private async prepareBodyField(
     chatId: string,
     value: string,
@@ -2987,7 +2922,6 @@ export class ChatTranscriptArtifacts {
         );
       return undefined;
     }
-    // An open row keeps generalized fields inline and whole.
     if (!policy.final || bytes <= TOOL_OUTPUT_INLINE_BYTES) return undefined;
     if (policy.kind === 'format4-verify') {
       if (policy.committed) return undefined;
@@ -3003,7 +2937,6 @@ export class ChatTranscriptArtifacts {
     };
   }
 
-  /** Format 4 tool output: legacy offload, or verification only. */
   private async prepareToolResult(
     chatId: string,
     block: Extract<PersistedChatBlock, { type: 'tool_result' }>,
@@ -3021,7 +2954,6 @@ export class ChatTranscriptArtifacts {
       !block.outputTruncated &&
       overBudget
     ) {
-      // Canonicalize as a real write would, so a dry run matches the stored row.
       return {
         ...withCanonicalAgentArtifacts(block, resolvedToolName),
         output: preview(block.output),
@@ -3053,7 +2985,6 @@ export class ChatTranscriptArtifacts {
     return prepared;
   }
 
-  /** Format 2/3 behaviour: only tool output is offloaded. */
   private async externalizeToolOutput<
     Row extends Pick<PersistedChatMessage, 'blocks'>,
   >(

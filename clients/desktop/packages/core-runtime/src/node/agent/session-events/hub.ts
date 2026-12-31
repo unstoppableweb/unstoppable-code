@@ -34,17 +34,13 @@ export interface SessionEventTurn {
   release(): void;
 }
 
-// Four dispatcher windows fit a full 256-frame queue. A new open supplies
-// credit for exactly one window. Keep it until the writer confirms receipt,
-// even if the owner's connection closes after emit but before consumption.
 const WINDOW = 64;
-const MAX_TURNS = 32;
+const MAX_TURNS = 512;
 export type TransientRetrySessionEvent = Extract<
   WorkerAgentSessionEvent,
   { kind: 'transientRetry' }
 >;
 export interface AgentSessionEventHubOptions {
-  /** Every admitted retry signal, in arrival order (CAN-9908). */
   readonly onTransientRetry?: (event: TransientRetrySessionEvent) => void;
 }
 export class AgentSessionEventHub {
@@ -62,9 +58,6 @@ export class AgentSessionEventHub {
 
   admit(scope: SessionEventScope, turnId: string): SessionEventTurn {
     const id = scope.turnRunId;
-    // Validate the largest mandatory projection before starting the provider.
-    // In particular a long or heavily escaped composite id must never silently
-    // remove a retry or quota event from an otherwise admitted turn.
     const fits = SessionEventPostSchema.safeParse({
       kind: 'session.event',
       turnRunId: id,
@@ -82,17 +75,7 @@ export class AgentSessionEventHub {
       throw canopyCapabilityUnavailableError(
         'Session event admission is invalid.',
       );
-    if (this.turns.size >= MAX_TURNS && !this.sent) {
-      // Only a completed turn with no mandatory items can make room.
-      for (const [oldId, old] of this.turns) {
-        if (old.active || old.held !== old.optional) continue;
-        for (let i = this.queue.length - 1; i >= 0; i--)
-          if (this.queue[i].turn === old) this.queue.splice(i, 1);
-        old.coalesced.clear();
-        this.turns.delete(oldId);
-        break;
-      }
-    }
+    if (this.turns.size >= MAX_TURNS) this.dropOldestEndedTurn();
     if (this.turns.size >= MAX_TURNS)
       throw canopyCapabilityUnavailableError(
         'Session event capacity is unavailable.',
@@ -116,8 +99,6 @@ export class AgentSessionEventHub {
         !matchesTurn(scope, turnId, parsed.data.event)
       )
         return false;
-      // Only malformed or misaddressed posts are protocol refusals.
-      // Consume valid duplicates and quota overflow without a host reply.
       const incoming = parsed.data.event;
       const event =
         incoming.kind === 'diagnostic' && !incoming.scope
@@ -150,7 +131,6 @@ export class AgentSessionEventHub {
               return true;
             }
           }
-          // Six optional slots leave all eighteen mandatory slots reserved.
           if (turn.optional >= 6) return true;
           turn.optional++;
         }
@@ -163,14 +143,10 @@ export class AgentSessionEventHub {
       this.queue.push(entry);
       turn.held++;
       this.flush();
-      // CAN-9908: the daemon's own retry scheduler reads each admitted
-      // retry signal in process, whether or not an owner is connected.
       if (event.kind === 'transientRetry' && this.options.onTransientRetry)
         try {
           this.options.onTransientRetry(event);
-        } catch {
-          // An observer never refuses or drops the owner's delivery.
-        }
+        } catch {}
       return true;
     };
     return {
@@ -178,7 +154,8 @@ export class AgentSessionEventHub {
       release: () => {
         if (!turn.active) return;
         turn.active = false;
-        if (!turn.held) this.turns.delete(id);
+        this.turns.delete(id);
+        if (turn.held) this.turns.set(id, turn);
       },
     };
   }
@@ -191,7 +168,6 @@ export class AgentSessionEventHub {
             const { turn, coalesceKey } = entry;
             if (coalesceKey !== undefined) {
               turn.optional--;
-              // A newer item with this key may be waiting behind the sent window.
               if (turn.coalesced.get(coalesceKey) === entry)
                 turn.coalesced.delete(coalesceKey);
             }
@@ -211,6 +187,24 @@ export class AgentSessionEventHub {
         });
       },
     };
+  }
+
+  private dropOldestEndedTurn(): void {
+    const sent = this.sent?.count ?? 0;
+    const kept = new Set<Turn>();
+    for (const [index, { event, turn }] of this.queue.entries())
+      if (index < sent || event.kind === 'usageLimited') kept.add(turn);
+    const ended = Array.from(this.turns).filter(
+      ([, turn]) => !turn.active && !kept.has(turn),
+    );
+    const oldest =
+      ended.find(([, turn]) => !turn.coalesced.has('attention')) ?? ended[0];
+    if (!oldest) return;
+    const [id, turn] = oldest;
+    for (let i = this.queue.length - 1; i >= sent; i--)
+      if (this.queue[i].turn === turn) this.queue.splice(i, 1);
+    turn.coalesced.clear();
+    this.turns.delete(id);
   }
 
   private flush(): void {

@@ -5,15 +5,12 @@ import { isWellFormedText } from './canonical-encoding';
 import { withVaultSubkey, type VaultSubkeys } from './vault-keys';
 
 export const MIGRATION_IMPORT_PREFIX = 'copilot-migration:';
-/** Copilot's journal keeps its original row, MAC domain and import keys. */
 export const COPILOT_MIGRATION_SLOT = 'copilot-account';
-/** Import keys for every other slot name the slot, so no two slots share one. */
 export function migrationImportPrefix(slot: string): string {
   return slot === COPILOT_MIGRATION_SLOT
     ? MIGRATION_IMPORT_PREFIX
     : `migration:${slot}:`;
 }
-/** Where a build sits in release order: its version, then its build number. */
 export interface MigrationBuildOrder {
   readonly version: string;
   readonly number: number;
@@ -21,7 +18,6 @@ export interface MigrationBuildOrder {
 export interface MigrationIdentity {
   readonly brand: string;
   readonly build: string;
-  /** Every slot but Copilot's, whose journal bytes never change (CAN-9055 Q9). */
   readonly buildOrder?: MigrationBuildOrder;
   readonly sourceFlavor: string;
   readonly sourceMode: string;
@@ -177,7 +173,6 @@ function attempt(
   if (row.destination !== null) {
     const dest = object(row.destination, ['entryId', 'importRevision']);
     const entryId = text(dest.entryId);
-    // Reuse the vault's exact reference bounds, not a migration-specific approximation.
     if (
       !VaultSecretPinSchema.safeParse({
         ref: { vaultId, entryId },
@@ -242,8 +237,6 @@ function attempt(
     (parsed.disposition !== 'prepared' &&
       parsed.disposition !== 'cancelled' &&
       destination === null) ||
-    // Copilot imports only create; a copy slot's later generation replaces at
-    // N+1, which storage checks against the import intent's own outcome.
     (parsed.state !== 'not_started' &&
       (slot === COPILOT_MIGRATION_SLOT
         ? destination?.importRevision !== 0
@@ -321,7 +314,6 @@ export function migrationJournal(
   return parsed;
 }
 function mac(keys: VaultSubkeys, payload: string, slot: string): Buffer {
-  // Binding the slot stops one slot's row authenticating as another's.
   const domain =
     slot === COPILOT_MIGRATION_SLOT
       ? 'canopy/vault/copilot-migration/v1\0'

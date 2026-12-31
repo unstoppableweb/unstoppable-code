@@ -21,24 +21,12 @@ import {
   BOTS_COPY,
 } from './bots-copy';
 
-/**
- * CAN-9525: whether the Bot being archived is shared. A shared Bot, or one
- * whose share state couldn't be read, offers "stop sharing too", ticked by
- * default, and the host stops the share before it archives (CAN-9988: main,
- * in the same request). Archive waits while the state is read.
- */
 export interface BotArchiveStopSharing {
   readonly botId: string;
-  /** The share state is still being read: Archive waits. */
   readonly reading: boolean;
-  /** Offer "stop sharing too": `shared`, or `unknown` when the read failed. */
   readonly offer: 'shared' | 'unknown' | null;
   readonly checked: boolean;
   readonly onCheckedChange: (next: boolean) => void;
-  /**
-   * The share couldn't be read or confirmed gone, so nothing was stopped:
-   * Archive anyway archives and leaves the share as it is (CAN-9988).
-   */
   readonly forgetOffered?: boolean;
 }
 
@@ -62,7 +50,6 @@ function stepDetail(step: BotArchiveStep): string | undefined {
   }
 }
 
-/** The five steps in order; all pending until the first progress read. */
 export function botArchiveChecklist(
   steps: readonly BotArchiveStep[] | null,
 ): ProgressChecklistStep[] {
@@ -80,13 +67,6 @@ export function botArchiveChecklist(
   });
 }
 
-/**
- * Archive a Bot (BOTS-56): a confirmation, then the steps as main stops the
- * Bot's activity, in order. The dialog cannot be dismissed while it runs.
- * On failure it stays open with main's sentence (what could not be stopped
- * and that the Bot was not archived) and the steps as last read; the
- * action can be retried or the dialog closed. On success it closes.
- */
 export function BotArchiveDialog({
   archive,
   stopSharing,
@@ -96,8 +76,6 @@ export function BotArchiveDialog({
 }): JSX.Element | null {
   const { view } = archive;
   if (view === null) return null;
-  // The stop-sharing choice shows at the confirm and again after a failed
-  // archive: its retry stops the share first too, unless unticked.
   const sharing =
     stopSharing !== undefined &&
     stopSharing.botId === view.bot.botId &&
@@ -105,9 +83,6 @@ export function BotArchiveDialog({
       ? stopSharing
       : undefined;
   const running = view.phase === 'running';
-  // The steps show while the archive runs, and after a failure that read
-  // them: a refusal before any step ran (a share that couldn't be stopped,
-  // CAN-9988) has none to show.
   const showSteps =
     view.phase === 'running' ||
     (view.phase === 'failed' && view.steps !== null);
@@ -137,7 +112,6 @@ export function BotArchiveDialog({
       dataTestId="bot-archive-dialog"
       confirmTestId="bot-archive-confirm"
       cancelTestId="bot-archive-cancel"
-      // Main logs the failed archive; the sentence is the person's answer.
       errorMessage={failure}
       errorRecordingDisabled
     >

@@ -4,24 +4,10 @@
  *  for license information.
  *
  *  Ported to Canopy from VS Code OSS src/vs/base/browser/ui/grid/grid.ts
- *  (commit c4632cac, 2026-06-30), adapted to Canopy lint rules:
- *  - `const enum Direction` -> `enum Direction`; the `Sizing` namespace
- *    becomes a const object merged with the `Sizing` union type.
- *  - No `any` and no non-null assertions: the `getGridLocation` DOM walk
- *    uses explicit parent checks that throw, `getViews()` re-resolves views
- *    through the internal view map instead of an `as GridBranchNode<T>` cast,
- *    and descriptor sanitization mutates through a structural alias instead
- *    of `as any`.
- *  - `getViewLocation` is public (upstream keeps it private), so higher
- *    layers can resolve a view's current {@link GridLocation} without ever
- *    walking the DOM themselves.
- *  - The `getGridLocation` ancestor walk is three `parentElement` hops
- *    instead of upstream's four, because the Canopy SplitView port has no
- *    scrollable wrapper element between `.canopy-split-view` and
- *    `.split-view-container`.
- *  - `GridLeafNodeDescriptor.data` is typed `T` instead of `any`, and
- *    `createSerializedNode` emits `size: 0` where upstream emits
- *    `size: undefined` through a non-null assertion.
+ *  (commit c4632cac, 2026-06-30). Changed for Canopy: no `const enum`, `any`,
+ *  `namespace` or non-null assertions; `getViewLocation` is public; and
+ *  `getGridLocation` walks three parents, not four, because the Canopy
+ *  SplitView has no scrollable wrapper element.
  *--------------------------------------------------------------------------------------------*/
 
 import { Disposable } from '../../lib/disposable';
@@ -70,20 +56,9 @@ function oppositeDirection(direction: Direction): Direction {
   }
 }
 
-/**
- * The interface to implement for views within a {@link Grid}.
- */
 export interface IView extends IGridViewView {
-  /**
-   * The preferred width for when the user double clicks a sash
-   * adjacent to this view.
-   */
   readonly preferredWidth?: number;
 
-  /**
-   * The preferred height for when the user double clicks a sash
-   * adjacent to this view.
-   */
   readonly preferredHeight?: number;
 }
 
@@ -98,7 +73,6 @@ export interface GridBranchNode<T extends IView> {
   readonly collapsedElement?: HTMLElement;
   readonly collapsedAtEnd?: boolean;
   readonly expandedSize?: number;
-  /** Child proportions before collapse temporarily redistributes their space. */
   readonly expandedSizes?: readonly number[];
   readonly children: GridNode<T>[];
   readonly box: Box;
@@ -273,12 +247,6 @@ function indexInParent(element: HTMLElement): number {
   return index;
 }
 
-/**
- * Find the grid location of a specific DOM element by traversing the parent
- * chain and finding each child index on the way.
- *
- * This will break as soon as DOM structures of the Splitview or Gridview change.
- */
 function getGridLocation(element: HTMLElement): GridLocation {
   const parentElement = parentOf(element);
 
@@ -287,10 +255,6 @@ function getGridLocation(element: HTMLElement): GridLocation {
   }
 
   const index = indexInParent(parentElement);
-  // Deviation from upstream: three hops instead of four, because the Canopy
-  // SplitView port has no scrollable wrapper element. The chain is
-  // .split-view-view -> .split-view-container -> .canopy-split-view ->
-  // .canopy-grid-branch-node.
   const ancestor = parentOf(parentOf(parentOf(parentElement)));
   return [...getGridLocation(ancestor), index];
 }
@@ -305,11 +269,6 @@ export type Sizing =
   | AutoSizing
   | InvisibleSizing;
 
-/**
- * Constructors for the {@link Sizing} strategies. Upstream this is a
- * `namespace` merged with the `Sizing` type; Canopy lint forbids namespaces,
- * so it is a const object merged with the type instead.
- */
 export const Sizing: {
   readonly Distribute: DistributeSizing;
   readonly Split: SplitSizing;
@@ -327,21 +286,10 @@ export const Sizing: {
 export type IGridStyles = IGridViewStyles;
 export type IGridOptions = IGridViewOptions;
 
-/**
- * The {@link Grid} exposes a Grid widget in a friendlier API than the underlying
- * {@link GridView} widget. Namely, all mutation operations are addressed by the
- * model elements, rather than indexes.
- *
- * It supports the same features as the {@link GridView}.
- */
 export class Grid<T extends IView = IView> extends Disposable {
   protected gridview: GridView;
   private views = new Map<T, HTMLElement>();
 
-  /**
-   * The orientation of the grid. Matches the orientation of the root
-   * {@link SplitView} in the grid's {@link GridLocation} model.
-   */
   get orientation(): Orientation {
     return this.gridview.orientation;
   }
@@ -349,66 +297,36 @@ export class Grid<T extends IView = IView> extends Disposable {
     this.gridview.orientation = orientation;
   }
 
-  /**
-   * The width of the grid.
-   */
   get width(): number {
     return this.gridview.width;
   }
 
-  /**
-   * The height of the grid.
-   */
   get height(): number {
     return this.gridview.height;
   }
 
-  /**
-   * The minimum width of the grid.
-   */
   get minimumWidth(): number {
     return this.gridview.minimumWidth;
   }
 
-  /**
-   * The minimum height of the grid.
-   */
   get minimumHeight(): number {
     return this.gridview.minimumHeight;
   }
 
-  /**
-   * The maximum width of the grid.
-   */
   get maximumWidth(): number {
     return this.gridview.maximumWidth;
   }
 
-  /**
-   * The maximum height of the grid.
-   */
   get maximumHeight(): number {
     return this.gridview.maximumHeight;
   }
 
-  /**
-   * Fires whenever a view within the grid changes its size constraints.
-   */
   readonly onDidChange: Event<{ width: number; height: number } | undefined>;
 
-  /** Fires when the user completes a sash drag anywhere in the grid. */
   readonly onDidSashChange: Event<GridLocation>;
 
-  /**
-   * Fires whenever the user scrolls a {@link SplitView} within
-   * the grid.
-   */
   readonly onDidScroll: Event<void>;
 
-  /**
-   * A collection of sashes perpendicular to each edge of the grid.
-   * Corner sashes will be created for each intersection.
-   */
   get boundarySashes(): IBoundarySashes {
     return this.gridview.boundarySashes;
   }
@@ -416,16 +334,10 @@ export class Grid<T extends IView = IView> extends Disposable {
     this.gridview.boundarySashes = boundarySashes;
   }
 
-  /**
-   * Enable/disable edge snapping across all grid views.
-   */
   set edgeSnapping(edgeSnapping: boolean) {
     this.gridview.edgeSnapping = edgeSnapping;
   }
 
-  /**
-   * The DOM element for this view.
-   */
   get element(): HTMLElement {
     return this.gridview.element;
   }
@@ -434,12 +346,6 @@ export class Grid<T extends IView = IView> extends Disposable {
 
   readonly onDidChangeViewMaximized: Event<boolean>;
 
-  /**
-   * Create a new {@link Grid}. A grid must *always* have a view
-   * inside.
-   *
-   * @param view An initial view for this Grid.
-   */
   constructor(view: T | GridView, options: IGridOptions = {}) {
     super();
 
@@ -469,17 +375,6 @@ export class Grid<T extends IView = IView> extends Disposable {
     this.gridview.style(styles);
   }
 
-  /**
-   * Layout the {@link Grid}.
-   *
-   * Optionally provide a `top` and `left` positions, those will propagate
-   * as an origin for positions passed to {@link IView.layout}.
-   *
-   * @param width The width of the {@link Grid}.
-   * @param height The height of the {@link Grid}.
-   * @param top Optional, the top location of the {@link Grid}.
-   * @param left Optional, the left location of the {@link Grid}.
-   */
   layout(
     width: number,
     height: number,
@@ -490,51 +385,6 @@ export class Grid<T extends IView = IView> extends Disposable {
     this.didLayout = true;
   }
 
-  /**
-   * Add a {@link IView view} to this {@link Grid}, based on another reference view.
-   *
-   * Take this grid as an example:
-   *
-   * ```
-   *  +-----+---------------+
-   *  |  A  |      B        |
-   *  +-----+---------+-----+
-   *  |        C      |     |
-   *  +---------------+  D  |
-   *  |        E      |     |
-   *  +---------------+-----+
-   * ```
-   *
-   * Calling `addView(X, Sizing.Distribute, C, Direction.Right)` will make the following
-   * changes:
-   *
-   * ```
-   *  +-----+---------------+
-   *  |  A  |      B        |
-   *  +-----+-+-------+-----+
-   *  |   C   |   X   |     |
-   *  +-------+-------+  D  |
-   *  |        E      |     |
-   *  +---------------+-----+
-   * ```
-   *
-   * Or `addView(X, Sizing.Distribute, D, Direction.Down)`:
-   *
-   * ```
-   *  +-----+---------------+
-   *  |  A  |      B        |
-   *  +-----+---------+-----+
-   *  |        C      |  D  |
-   *  +---------------+-----+
-   *  |        E      |  X  |
-   *  +---------------+-----+
-   * ```
-   *
-   * @param newView The view to add.
-   * @param size Either a fixed size, or a dynamic {@link Sizing} strategy.
-   * @param referenceView Another view to place this new view next to.
-   * @param direction The direction the new view should be placed next to the reference view.
-   */
   addView(
     newView: T,
     size: number | Sizing,
@@ -608,12 +458,6 @@ export class Grid<T extends IView = IView> extends Disposable {
     this.gridview.addView(newView, size, location);
   }
 
-  /**
-   * Remove a {@link IView view} from this {@link Grid}.
-   *
-   * @param view The {@link IView view} to remove.
-   * @param sizing Whether to distribute other {@link IView view}'s sizes.
-   */
   removeView(view: T, sizing?: Sizing): void {
     if (this.views.size === 1) {
       throw new Error("Can't remove last view");
@@ -637,16 +481,6 @@ export class Grid<T extends IView = IView> extends Disposable {
     this.views.delete(view);
   }
 
-  /**
-   * Move a {@link IView view} to another location in the grid.
-   *
-   * @remarks See {@link Grid.addView}.
-   *
-   * @param view The {@link IView view} to move.
-   * @param sizing Either a fixed size, or a dynamic {@link Sizing} strategy.
-   * @param referenceView Another view to place the view next to.
-   * @param direction The direction the view should be placed next to the reference view.
-   */
   moveView(
     view: T,
     sizing: number | Sizing,
@@ -672,15 +506,6 @@ export class Grid<T extends IView = IView> extends Disposable {
     }
   }
 
-  /**
-   * Move a {@link IView view} to another location in the grid.
-   *
-   * @remarks Internal method, do not use without knowing what you're doing.
-   * @remarks See {@link GridView.moveView}.
-   *
-   * @param view The {@link IView view} to move.
-   * @param location The {@link GridLocation location} to insert the view on.
-   */
   moveViewTo(view: T, location: GridLocation): void {
     const sourceLocation = this.getViewLocation(view);
     const [sourceParentLocation, from] = tail(sourceLocation);
@@ -707,24 +532,12 @@ export class Grid<T extends IView = IView> extends Disposable {
     }
   }
 
-  /**
-   * Swap two {@link IView views} within the {@link Grid}.
-   *
-   * @param from One {@link IView view}.
-   * @param to Another {@link IView view}.
-   */
   swapViews(from: T, to: T): void {
     const fromLocation = this.getViewLocation(from);
     const toLocation = this.getViewLocation(to);
     return this.gridview.swapViews(fromLocation, toLocation);
   }
 
-  /**
-   * Resize a {@link IView view}.
-   *
-   * @param view The {@link IView view} to resize.
-   * @param size The width, height, or both dimensions the view should use.
-   */
   resizeView(
     view: T,
     size: Partial<IViewSize>,
@@ -734,39 +547,20 @@ export class Grid<T extends IView = IView> extends Disposable {
     return this.gridview.resizeView(location, size, updateExpandedSizes);
   }
 
-  /**
-   * Returns whether all other {@link IView views} are at their minimum size.
-   *
-   * @param view The reference {@link IView view}.
-   */
   isViewExpanded(view: T): boolean {
     const location = this.getViewLocation(view);
     return this.gridview.isViewExpanded(location);
   }
 
-  /**
-   * Returns whether the {@link IView view} is maximized.
-   *
-   * @param view The reference {@link IView view}.
-   */
   isViewMaximized(view: T): boolean {
     const location = this.getViewLocation(view);
     return this.gridview.isViewMaximized(location);
   }
 
-  /**
-   * Returns whether the grid has a maximized view.
-   */
   hasMaximizedView(): boolean {
     return this.gridview.hasMaximizedView();
   }
 
-  /**
-   * Get the size of a {@link IView view}.
-   *
-   * @param view The {@link IView view}. Provide `undefined` to get the size
-   * of the grid itself.
-   */
   getViewSize(view?: T): IViewSize {
     if (!view) {
       return this.gridview.getViewSize();
@@ -776,22 +570,11 @@ export class Grid<T extends IView = IView> extends Disposable {
     return this.gridview.getViewSize(location);
   }
 
-  /**
-   * Get the cached visible size of a {@link IView view}. This was the size
-   * of the view at the moment it last became hidden.
-   *
-   * @param view The {@link IView view}.
-   */
   getViewCachedVisibleSize(view: T): number | undefined {
     const location = this.getViewLocation(view);
     return this.gridview.getViewCachedVisibleSize(location);
   }
 
-  /**
-   * Maximizes the specified view and hides all other views.
-   * @param view The view to maximize.
-   * @param excludeViews Optional array of views to exclude from being hidden.
-   */
   maximizeView(view: T, excludeViews: readonly T[] = []): void {
     if (this.views.size < 2) {
       throw new Error('At least two views are required to maximize a view');
@@ -804,46 +587,25 @@ export class Grid<T extends IView = IView> extends Disposable {
     this.gridview.exitMaximizedView();
   }
 
-  /**
-   * Expand the size of a {@link IView view} by collapsing all other views
-   * to their minimum sizes.
-   *
-   * @param view The {@link IView view}.
-   */
   expandView(view: T): void {
     const location = this.getViewLocation(view);
     this.gridview.expandView(location);
   }
 
-  /**
-   * Distribute the size among all {@link IView views} within the entire
-   * grid or within a single {@link SplitView}.
-   */
   distributeViewSizes(): void {
     this.gridview.distributeViewSizes();
   }
 
-  /**
-   * Returns whether a {@link IView view} is visible.
-   *
-   * @param view The {@link IView view}.
-   */
   isViewVisible(view: T): boolean {
     const location = this.getViewLocation(view);
     return this.gridview.isViewVisible(location);
   }
 
-  /**
-   * Set the visibility state of a {@link IView view}.
-   *
-   * @param view The {@link IView view}.
-   */
   setViewVisible(view: T, visible: boolean): void {
     const location = this.getViewLocation(view);
     this.gridview.setViewVisible(location, visible);
   }
 
-  /** Whether the view is hidden beneath a compact ancestor. */
   isViewInCollapsedBranch(view: T): boolean {
     return this.gridview.isViewInCollapsedBranch(this.getViewLocation(view));
   }
@@ -860,21 +622,10 @@ export class Grid<T extends IView = IView> extends Disposable {
     this.gridview.setCollapsedViews(collapsed, barSize, captureExpandedSizes);
   }
 
-  /**
-   * Returns a descriptor for the entire grid.
-   */
   getViews(): GridBranchNode<T> {
     return this.toTypedBranchNode(this.gridview.getView());
   }
 
-  /**
-   * Utility method to return the collection all views which intersect
-   * a view's edge.
-   *
-   * @param view The {@link IView view}.
-   * @param direction Which direction edge to be considered.
-   * @param wrap Whether the grid wraps around (from right to left, from bottom to top).
-   */
   getNeighborViews(view: T, direction: Direction, wrap: boolean = false): T[] {
     if (!this.didLayout) {
       throw new Error("Can't call getNeighborViews before first layout");
@@ -916,14 +667,6 @@ export class Grid<T extends IView = IView> extends Disposable {
     ).map((n) => n.view);
   }
 
-  /**
-   * Resolve the current {@link GridLocation} of a {@link IView view}.
-   *
-   * Deviation from upstream: this is public (upstream keeps it private) so
-   * higher layers can address views by stable identity without walking the
-   * grid's DOM themselves. Note that any grid mutation can invalidate a
-   * previously returned location; always re-resolve after mutating.
-   */
   getViewLocation(view: T): GridLocation {
     const element = this.views.get(view);
 
@@ -934,9 +677,6 @@ export class Grid<T extends IView = IView> extends Disposable {
     return getGridLocation(element);
   }
 
-  /**
-   * Returns whether this grid contains the given {@link IView view}.
-   */
   hasView(view: T): boolean {
     return this.views.has(view);
   }
@@ -1032,13 +772,6 @@ export interface IViewDeserializer<T extends ISerializableView> {
   fromJSON(json: unknown): T;
 }
 
-/**
- * Serialized shape of a leaf node.
- *
- * @remarks This is the engine-level schema and deliberately carries no
- * version field, faithful to upstream. Consumers persisting this shape must
- * wrap it in the versioned envelope defined in `@canopy/protocol`.
- */
 export interface ISerializedLeafNode {
   type: 'leaf';
   data: unknown;
@@ -1058,13 +791,6 @@ export interface ISerializedBranchNode {
 
 export type ISerializedNode = ISerializedLeafNode | ISerializedBranchNode;
 
-/**
- * Serialized shape of a whole {@link SerializableGrid}.
- *
- * @remarks This is the engine-level schema and deliberately carries no
- * version field, faithful to upstream. Consumers persisting this shape must
- * wrap it in the versioned envelope defined in `@canopy/protocol`.
- */
 export interface ISerializedGrid {
   root: ISerializedNode;
   orientation: Orientation;
@@ -1084,9 +810,6 @@ function isLiveSerializableView<T extends ISerializableView>(
   );
 }
 
-/**
- * A {@link Grid} which can serialize itself.
- */
 export class SerializableGrid<T extends ISerializableView> extends Grid<T> {
   private static serializeNode<T extends ISerializableView>(
     node: GridNode<T>,
@@ -1131,13 +854,6 @@ export class SerializableGrid<T extends ISerializableView> extends Grid<T> {
     return { type: 'branch', data: data, size, visible: false };
   }
 
-  /**
-   * Construct a new {@link SerializableGrid} from a JSON object.
-   *
-   * @param json The JSON object.
-   * @param deserializer A deserializer which can revive each view.
-   * @returns A new {@link SerializableGrid} instance.
-   */
   static deserialize<T extends ISerializableView>(
     json: ISerializedGrid,
     deserializer: IViewDeserializer<T>,
@@ -1157,12 +873,6 @@ export class SerializableGrid<T extends ISerializableView> extends Grid<T> {
     return result;
   }
 
-  /**
-   * Construct a new {@link SerializableGrid} from a grid descriptor.
-   *
-   * @param gridDescriptor A grid descriptor in which leaf nodes point to actual views.
-   * @returns A new {@link SerializableGrid} instance.
-   */
   static from<T extends ISerializableView>(
     gridDescriptor: GridDescriptor<T>,
     options: IGridOptions = {},
@@ -1184,15 +894,8 @@ export class SerializableGrid<T extends ISerializableView> extends Grid<T> {
     );
   }
 
-  /**
-   * Useful information in order to proportionally restore view sizes
-   * upon the very first layout call.
-   */
   private initialLayoutContext: boolean = true;
 
-  /**
-   * Serialize this grid into a JSON object.
-   */
   serialize(): ISerializedGrid {
     return {
       root: SerializableGrid.serializeNode(this.getViews(), this.orientation),
@@ -1239,8 +942,6 @@ export function sanitizeGridNodeDescriptor<T>(
   nodeDescriptor: GridNodeDescriptor<T>,
   rootNode: boolean,
 ): void {
-  // Structural alias so single-child groups can be collapsed into leaves
-  // without the upstream `as any` casts.
   const mutableDescriptor: {
     size?: number;
     data?: T;
@@ -1290,9 +991,6 @@ function createSerializedNode<T>(
     return {
       type: 'branch',
       data: nodeDescriptor.groups.map((c) => createSerializedNode(c)),
-      // Deviation from upstream: `?? 0` instead of a non-null assertion; the
-      // root descriptor legitimately has no size (upstream serializes
-      // `undefined` through `size!`).
       size: nodeDescriptor.size ?? 0,
     };
   } else {
@@ -1343,10 +1041,6 @@ function getDimensions(
   }
 }
 
-/**
- * Creates a new JSON object from a {@link GridDescriptor}, which can
- * be deserialized by {@link SerializableGrid.deserialize}.
- */
 export function createSerializedGrid<T>(
   gridDescriptor: GridDescriptor<T>,
 ): ISerializedGrid {

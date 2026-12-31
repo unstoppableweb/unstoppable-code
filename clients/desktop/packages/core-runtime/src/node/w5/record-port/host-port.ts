@@ -62,16 +62,6 @@ import {
 } from './contract';
 import { validateW5RecordCaptureResult } from './capture-result';
 
-/*
- * The host side of the W5 record port (W6g, CAN-5498): a `W5CommitLogHostPort`
- * whose calls go to the daemon authority instead of a local worker. It sends
- * targets only, refusing any other path before sending, and rebuilds the
- * authority's typed refusals as the errors an in-process host throws, with
- * this host's paths. Keyed calls (receipts and reservations, CAN-5506) go to
- * the authority too; reservation diagnostics cross as opaque JSON text this
- * host built and only this host reads (DQ-7 reading (i)).
- */
-
 export type W5RecordConflictKind =
   | 'fingerprint'
   | 'revision'
@@ -79,27 +69,17 @@ export type W5RecordConflictKind =
   | 'recovery-required';
 
 export interface W5RecordHostPortOptions {
-  /** This host's W5 root: targets project onto it, and captures read under it. */
   readonly root: string;
   readonly transport: W5RecordPortTransport;
-  /** Each refused or unapplied decision, by commit-log label. */
   readonly onConflict?: (event: {
     operation: string;
     kind: W5RecordConflictKind;
   }) => void;
-  /**
-   * Each refusal of a record this port cannot serve that fails closed here:
-   * a commit or revision read naming an unnameable workspace, or an
-   * over-limit revision read. By commit-log label, or the capture operation
-   * for a read.
-   */
   readonly onUnserved?: (event: {
     operation: string;
     reason: W5RecordUnservedReason;
   }) => void;
-  /** Bytes each served record read decoded from its captured image. */
   readonly onRecordDecoded?: (bytes: number) => void;
-  /** Typed capture refusals, after wire reconstruction, from every capture consumer. */
   readonly onCaptureRefused?: (error: W5CommitRefusedError) => void;
 }
 
@@ -131,7 +111,6 @@ function detail(payload: CanopyErrorPayload, key: string): unknown {
   return isRecord(payload.details) ? payload.details[key] : undefined;
 }
 
-/** The named details the payload carries, omitting absent ones. */
 function details(
   payload: CanopyErrorPayload,
   keys: readonly string[],
@@ -144,7 +123,6 @@ function details(
   return picked;
 }
 
-/** `value` as its JSON text reads back, or undefined if it has none. */
 function storedJson(value: unknown): unknown {
   try {
     const text = JSON.stringify(value);
@@ -154,12 +132,6 @@ function storedJson(value: unknown): unknown {
   }
 }
 
-/**
- * Diagnostics as the opaque JSON text the authority stores (DQ-7 reading
- * (i)). The owned paths in it stay this host's to read: they can lie outside
- * the W5 root, so no target names them, and the same-host authority parses,
- * stores and returns them without resolving one.
- */
 function diagnosticsText(diagnostics: unknown): string {
   let text: unknown;
   try {
@@ -195,7 +167,6 @@ function isLogCode(value: unknown): value is W5CommitLogErrorCode {
 const UNNAMEABLE_WORKSPACE =
   'The daemon record port cannot name this workspace.';
 
-/** Why capture evidence cannot carry `resource`'s revision, if it cannot. */
 function nameRefusal(resource: W5Resource): string | undefined {
   if (
     resource.kind !== 'workspaces' &&
@@ -210,7 +181,6 @@ function nameRefusal(resource: W5Resource): string | undefined {
   return undefined;
 }
 
-/** The selector whose capture evidence carries `resource`'s revision. */
 function revisionSelector(resource: W5Resource): W5CaptureFile {
   switch (resource.kind) {
     case 'workspaces':
@@ -235,18 +205,15 @@ export function createW5RecordHostPort(
     options.onConflict?.({ operation, kind });
   const unserved = (operation: string, reason: W5RecordUnservedReason): void =>
     options.onUnserved?.({ operation, reason });
-  /** Refuses, before sending, a resource whose revision it could not read back. */
   const assertNameable = (resource: W5Resource, operation: string): void => {
     const refusal = nameRefusal(resource);
     if (refusal === undefined) return;
-    // Capture `unsupported-id` is the workspace-id class only.
     if (refusal === UNNAMEABLE_WORKSPACE) unserved(operation, 'unsupported-id');
     throw canopyCapabilityUnavailableError(refusal);
   };
   const pathOf = (value: unknown, fallback: string): string =>
     isW5CaptureFile(value) ? w5RecordPathFor(root, value) : fallback;
 
-  /** The in-process error for a typed authority refusal; others unchanged. */
   function fromWire(
     error: unknown,
     request?: { operation: string; firstPath: string },
@@ -378,9 +345,7 @@ export function createW5RecordHostPort(
       ) {
         try {
           options.onCaptureRefused?.(refused);
-        } catch {
-          // Observing must preserve the original typed refusal.
-        }
+        } catch {}
       }
       throw refused;
     }
@@ -400,7 +365,6 @@ export function createW5RecordHostPort(
   });
 
   async function commit(request: W5CommitRequest): Promise<W5CommitOutcome> {
-    // A revision this port could not read back is never advanced.
     for (const resource of request.advance)
       assertNameable(resource, request.operation);
     for (const entry of request.expectedRevisions ?? [])
@@ -408,7 +372,6 @@ export function createW5RecordHostPort(
     const files: CoreWorkspaceRecordsCommitParams['files'] = [];
     for (const file of request.files) {
       const target = w5RecordTargetFor(root, file.path);
-      // Refused before sending: only W5 targets cross.
       if (!target)
         throw canopyInvalidArgumentError(
           'This file is not a W5 record under the trusted root.',
@@ -419,7 +382,6 @@ export function createW5RecordHostPort(
         previousFingerprint: file.previousFingerprint,
       });
     }
-    // The JSON the log stores in-process: absent fields drop, as they would.
     const outcome = storedJson(request.outcome ?? null);
     if (!isBoundedCanopyJsonValue(outcome))
       throw canopyInvalidArgumentError(
@@ -466,7 +428,6 @@ export function createW5RecordHostPort(
         return { status: 'replay-expired', commitId: result.commitId };
       case 'recovery-required':
         meter(request.operation, 'recovery-required');
-        // Path-free on the wire: only the counts cross, and this host reads none.
         return {
           status: 'recovery-required',
           commitId: result.commitId,
@@ -476,7 +437,6 @@ export function createW5RecordHostPort(
     }
   }
 
-  /** Runs one keyed call, rebuilding the authority's typed refusals. */
   async function keyed<T>(call: () => Promise<T>): Promise<T> {
     try {
       return await call();
@@ -498,7 +458,6 @@ export function createW5RecordHostPort(
     );
     switch (lookup.status) {
       case 'commit-recovery-required':
-        // The authority's apply diagnostics cross as counts only.
         return {
           status: 'commit-recovery-required',
           commitId: lookup.commitId,
@@ -535,8 +494,6 @@ export function createW5RecordHostPort(
     root,
     async recoveryReport() {
       const report = await keyed(() => transport.recovery());
-      // Reservation records, whose diagnostics this host built, come from
-      // their own read; the store's launch warnings and identity reads use them.
       const live = await reservations();
       return {
         ...(report.abandoned?.length ? { abandoned: report.abandoned } : {}),
@@ -563,8 +520,6 @@ export function createW5RecordHostPort(
           forCommit,
         );
       } catch (error) {
-        // Only here and in a host's one-file read does the class fail closed;
-        // an over-limit query capture reads its files one at a time instead.
         if (isW5CaptureLimitRefusal(error))
           unserved(CAPTURE_OPERATION, 'limit-exceeded');
         throw error;

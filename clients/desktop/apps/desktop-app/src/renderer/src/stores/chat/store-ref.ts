@@ -1,6 +1,3 @@
-// Late-bound handle to the assembled chat store. Helper modules use this
-// instead of importing the store hook so the module graph stays acyclic:
-// chatStore.ts registers the store API right after create().
 import type { StoreApi, UseBoundStore } from 'zustand';
 import type { ChatState } from './state';
 
@@ -19,7 +16,6 @@ export function chatStoreApi(): ChatStoreApi {
   return api;
 }
 
-/** The registered store, or `undefined` before `chatStore.ts` registers it. */
 export function tryChatStoreApi(): ChatStoreApi | undefined {
   return api;
 }

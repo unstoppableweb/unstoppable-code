@@ -1,7 +1,3 @@
-/**
- * Closed diagnostic-only common frame trace over exact retained physical08 or
- * physical10 baseline and candidate production artifacts.
- */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
@@ -649,7 +645,6 @@ async function admitEvidence(primaryBatch, dependencies = {}) {
   for (const stage of ['baseline', 'candidate']) {
     assert.equal(batch.stages[stage].commit, requirements.products[stage]);
     const { root } = batch.stages[stage];
-    // Stages recorded before the pnpm cutover carry package-lock.json.
     const lockfile = await lstat(path.join(root, 'pnpm-lock.yaml')).then(
       () => 'pnpm-lock.yaml',
       (error) => {
@@ -967,10 +962,7 @@ export async function runDiagnosticPair({
       };
       try {
         await persist(attempts);
-      } catch {
-        // The first failure remains primary; the optional observer still gets
-        // the attempted-stage boundary.
-      }
+      } catch {}
       stageError = error;
     }
     if (!stageError) {
@@ -983,10 +975,7 @@ export async function runDiagnosticPair({
     if (attempted)
       try {
         await afterAttempt({ stage, attempts, outcome, error: stageError });
-      } catch {
-        // Boundary observation is diagnostic-only and must never replace the
-        // structural/persistence outcome or prevent the next eligible stage.
-      }
+      } catch {}
     if (stageError) throw stageError;
   }
   return attempts;
@@ -1184,10 +1173,7 @@ export async function executeFrameTraceDiagnostic(
             'before-first-dispatch',
             error,
           );
-        } catch {
-          // The preflight error remains primary; final persistence records any
-          // in-memory observation state that could be retained.
-        }
+        } catch {}
         throw error;
       }
     }
@@ -1221,10 +1207,7 @@ export async function executeFrameTraceDiagnostic(
               `after-${context.stage.stage}`,
               error,
             );
-          } catch {
-            // Optional observation failures are retained when possible and
-            // never replace a completed/failed diagnostic attempt.
-          }
+          } catch {}
         }
       },
     });

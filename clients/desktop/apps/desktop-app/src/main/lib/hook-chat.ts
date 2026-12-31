@@ -1,26 +1,34 @@
 import { assertAgentModelAdmission } from '../agents/agent-default-model';
 import type { BrowserWindow } from 'electron';
 import { z } from 'zod';
+import type { StoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
 import { isThinkingLevel } from '@canopy/protocol/thinking';
 import { isCodexSpeed } from '@canopy/protocol/automations';
 import {
   InitiatedWorkQueuedHookOutcomeSchema,
   type CanopyJsonValue,
 } from '@canopy/protocol/canopy-core';
-import { OperationCancelRefusedError } from '@canopy/core-runtime/node/operations/service';
+import {
+  OperationCancelRefusedError,
+  OperationRecoveryUnavailableError,
+} from '@canopy/core-runtime/node/operations/service';
 import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import type {
   HookQueueHost,
+  HookQueueEntryRef,
   HookQueueSavedEntry,
 } from '@canopy/core-runtime/node/initiated-work';
 import { isModelHarness } from '@canopy/execution-engine/model-harnesses';
+import { stableStringify } from '@canopy/desktop-shared/lib/stable-hash';
 import { isApprovalMode } from '@canopy/desktop-shared/lib/approval-engine';
 import { isChatInterfaceMode } from '@canopy/desktop-shared/node/preferences/field-normalizers';
 import {
   buildShareablePluginDisplay,
+  getModelSource,
+  getProviderForChatModel,
+  getProviderForModel,
   requireProviderForModel,
   IPC_CHANNELS,
-  isTerminalBackedInterfaceMode,
   resolveProviderModelConfig,
   type ResolvedAgentModelConfig,
   isInheritingAgentModel,
@@ -34,7 +42,9 @@ import {
   type ForceQueuedHookChatResponse,
   type FileReference,
   type ChatHookAction,
+  type HookDescriptor,
   type HookChatTabStartedEvent,
+  type QueuedHookApprovalStatus,
   type PersistedChatMessage,
   type PersistedChatTab,
   type PreferencesData,
@@ -50,6 +60,7 @@ import type { ShareablePluginRef } from '@canopy/execution-engine/plugin-refs';
 import { resolvePipelineModelAlias } from '@canopy/execution-engine/pipelines/normalize-pipeline';
 import { readPreferencesFile } from '../lib/preferences-store';
 import {
+  lessPermissiveApprovalMode,
   readApprovalPreferencesForSurface,
   resolveApprovalMode,
   surfaceForChat,
@@ -69,10 +80,14 @@ import { getEffectiveClaudeChatModePreferences } from './claude-tui-chats';
 import { mergePluginSelections } from '../lib/plugin-selection-utils';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import { newChatPluginDefaultsStamp } from '@canopy/desktop-shared/lib/effective-plugin-selections';
+import { assertWritableScope } from './read-only-scope';
 import { sendToWindow } from './window-send';
-import { dispatchWorktreeChatTurn } from './worktree-chat-turn';
-import { runAdmittedDirectDispatch } from '../services/chat-queue-service';
-import { getChatStateService } from '../services/chat-state-service';
+import { createDaemonWorktreeChatWatch } from '../canopy-runtime/daemon-worktree-chat-watch';
+import {
+  isMemoryHoldActive,
+  MEMORY_RELEASE_STAGGER_MS,
+  subscribeMemoryHold,
+} from './memory-hold';
 import {
   hasActiveChatTurnsForWorktree,
   subscribeChatSessionActivity,
@@ -81,30 +96,47 @@ import {
   loadShareablePluginCatalog,
   resolveShareablePluginRefs,
 } from '../plugins/shareable-plugin-resolution';
-import {
-  commitProviderChatEvent,
-  completePersistedChatTabTurn,
-  emitChatDispatchFailure,
-  removePersistedChatTab,
-} from './chat-tab-dispatch-utils';
-import { getClaudeTerminalSessionService } from '../integration/claude-terminal-session-service';
-import { notifyCanonicalChatStarted } from '../services/active-chat-input';
 import { resolveConfiguredPrompt } from './configured-prompt-resolution';
-import { buildSubmittedMessageText } from './chat-submitted-message';
-import { resolveWorktreeCwd } from './resolve-worktree';
 import { resolveFreshPinHarness } from '../models/fresh-pin-harness';
 
+import { boundingApprovalMode } from '../approvals/live-approval-modes';
 import { validateId } from './validation';
 import { getHookChatClaims, getHookQueue } from './hook-initiated-work';
-import { revalidateQueuedHookWork } from './hook-recovery';
+import {
+  hookPromptDigest,
+  readRecoveredChatAction,
+  readWaitingHookActions,
+  revalidateQueuedHookWork,
+  type WaitingHookSource,
+} from './hook-recovery';
+import { hookShutdownSignal } from './hook-shutdown';
 import { logMainProcessInfo, logMainProcessWarn } from './main-process-logging';
+import { registerWaitingHookStop } from './hook-chat-stop';
+import { registerWaitingHookChats } from './hook-chat-waiting';
 import { registerHookChatPlaceholderReplayer } from './hook-chat-placeholders';
+import {
+  RecoveredHookInvalidatedError,
+  admitHookChatOnDaemon,
+  directStartError,
+  endUnansweredStart,
+  hookChatMayHaveStarted,
+  isHookChatOpen,
+  isHookRecordEnded,
+  recoveredHookChatPlans,
+  reportQueuedStartFailure,
+  startHookChatOnDaemon,
+  unsettledStartError,
+  waitingStartError,
+  withDaemonHookChatRecovery,
+  type DaemonHookChatEntry,
+} from './hook-chat-daemon-start';
 import { buildHookChatTitle } from './hook-chat-title';
 import {
   QUEUED_HOOK_CHAT_SCOPE_MISMATCH,
   deriveQueuedHookChatApprovalMode,
   narrowResumedHookChat,
-  queuedHookChatScopeMatches,
+  queuedHookChatTarget,
+  type ResumedHookChatAuthority,
 } from './hook-chat-resume-authority';
 
 export interface HookChatLaunchIdentity {
@@ -149,6 +181,15 @@ const hookChatStartInProgressTargetKeys = new Set<string>();
 const QUEUED_PROMPT_PREVIEW_MAX_LENGTH = 400;
 
 export interface PreparedHookChatLaunch {
+  sourceDigest?: string;
+  uniqueSource?: boolean;
+  definitionSource?: HookDescriptor['definitionSource'];
+  conditionDigest?: string;
+  hookSource?: WaitingHookSource & {
+    readonly settings: string;
+    readonly planned: boolean;
+  };
+  botModeOrigins?: StoredBotModeOrigins;
   identity: HookChatLaunchIdentity;
   ids: HookChatIds;
   projectId: string;
@@ -157,51 +198,33 @@ export interface PreparedHookChatLaunch {
   executionContext?: string;
   fileReferences?: FileReference[];
   triggerName: string;
-  /**
-   * When the hook fired. Shown by the "Chat initiated by … hook" banner on
-   * both the queued placeholder and the started chat, so a queued launch does
-   * not move the banner's time when it finally starts.
-   */
   triggeredAt: number;
   getWindow: () => BrowserWindow | null;
   model: ChatModel;
   providerType: AgentProviderType;
   executionHarness: ModelHarness;
   modelConfig: ResolvedAgentModelConfig;
-  /**
-   * Requested Codex speed kept independently of the resolved config, so a
-   * queued Codex → other provider → Codex model change restores it instead of
-   * the provider default. Never an execution input for non-Codex harnesses.
-   */
   retainedCodexSpeed?: CodexSpeed;
   thinkingLevel: ThinkingLevel;
   planMode: boolean;
   approvalMode?: ApprovalMode;
-  /**
-   * Persisted `defaultChatInterfaceMode` preference snapshot applied to the
-   * hook-chat tab when the resolved model is Claude. `undefined` for Codex
-   * and Ollama models — the managed Claude Code terminal experience is
-   * Claude-specific.
-   */
   interfaceMode?: ChatInterfaceMode;
   pluginSelections?: ChatTabPluginSelections;
   deferredToolsAllowed?: boolean;
   missingPluginDisplays: string[];
   chatId: string;
   userMessageId: string;
-  /**
-   * For multi-repo workspaces: the child repo whose checkout should be the
-   * agent's cwd. Set when the hook fired on `target: 'workspace-repo'`.
-   * Workspace-root and single-repo hooks leave this undefined.
-   */
   selectedRepoId?: string;
-  /**
-   * Mirrors `ChatHookAction.autoArchive`. When `true`, the launched chat tab
-   * carries the auto-archive marker so the renderer archives it once its turn
-   * finishes.
-   */
   autoArchive?: boolean;
 }
+
+type QueuedSetting =
+  | 'Plan'
+  | 'thinking level'
+  | 'speed'
+  | 'chat setup'
+  | 'tools'
+  | 'other settings';
 
 interface QueuedHookChatEntry {
   queueId: string;
@@ -218,31 +241,91 @@ interface QueuedHookChatEntry {
   revision: number;
   pendingWriteCount: number;
   writeChain: Promise<void>;
-  persistFailed: boolean;
+  failedSetting?: QueuedSetting;
+  latestEdit: number;
+  latestSettingEdit?: number;
+  deferredSettingRetry?: QueuedSetting;
+  failedApprovalMode?: ApprovalMode;
+  savedApprovalMode: ApprovalMode | undefined;
+  unconfirmedStartMode?: DaemonHookChatEntry['unconfirmedStartMode'];
+  retryingForForce?: boolean;
+  pendingRestriction?: { mode: ApprovalMode; failed: boolean };
+  approvalHolds?: {
+    count: number;
+    settled: ApprovalMode | undefined;
+    settlement: Promise<QueuedHookApprovalStatus | undefined>;
+    settle: (status: QueuedHookApprovalStatus | undefined) => void;
+  };
+  statusOrder?: number;
   cancelPending: boolean;
   coreCancelPending?: boolean;
   startTransitionFailed?: boolean;
+  policyHold?: boolean;
+  approvalModeChosen?: boolean;
+  replayOf?: DaemonHookChatEntry['replayOf'];
+  recovery?: {
+    operation?: HookQueueEntryRef['operation'];
+    authority: ResumedHookChatAuthority;
+  };
+  problem?: DaemonHookChatEntry['problem'];
+  claimId?: DaemonHookChatEntry['claimId'];
+  unsettled?: DaemonHookChatEntry['unsettled'];
+  waits?: DaemonHookChatEntry['waits'];
+  splitWaiting?: boolean;
+  stoppingHook?: Promise<void>;
+  startRetry?: ReturnType<typeof setTimeout>;
+  waitReason?: string;
+  forceLocked?: true;
 }
 
 const queuedHookChats: QueuedHookChatEntry[] = [];
-const recoveringHookChats = new Map<
-  string,
-  {
-    targetKey: string;
-    chatId: string;
-    operationId: string;
-    recoveryOrder: number;
-    abort: AbortController;
-    cancelled: boolean;
-  }
->();
-let nextRecoveryOrder = 0;
-const startingQueuedHookChats = new Map<string, QueuedHookChatEntry>();
+interface HookChatReservation {
+  projectId: string;
+  worktreeId: string;
+  verified?: boolean;
+  targetKey: string;
+  chatId: string;
+  operationId: string;
+  recoveryOrder: number;
+  abort: AbortController;
+  held?: HookChatTabStartedEvent;
+  entry?: QueuedHookChatEntry;
+  statusOrder?: number;
+  replaces?: QueuedHookChatEntry;
+  authority?: ResumedHookChatAuthority;
+}
 
-export type QueuedHookChatPayload = Omit<PreparedHookChatLaunch, 'getWindow'>;
+const recoveringHookChats = new Map<string, HookChatReservation>();
+let nextRecoveryOrder = 0;
+const takenOverHookChats = new Set<string>();
+const startingQueuedHookChats = new Map<string, QueuedHookChatEntry>();
+const cancelledStarts = new Map<string, QueuedHookChatEntry>();
+
+export type QueuedHookChatPayload = Omit<
+  PreparedHookChatLaunch,
+  | 'getWindow'
+  | 'sourceDigest'
+  | 'uniqueSource'
+  | 'definitionSource'
+  | 'conditionDigest'
+  | 'hookSource'
+  | 'botModeOrigins'
+>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isSavedGatewayProvider(
+  model: ChatModel,
+  providerType: AgentProviderType,
+  executionHarness: unknown,
+): boolean {
+  return (
+    getModelSource(model) === 'ai-gateway' &&
+    isModelHarness(executionHarness) &&
+    getProviderForChatModel(model, executionHarness) === providerType
+  );
 }
 
 export function parseQueuedHookChatPayload(
@@ -284,6 +367,7 @@ export function parseQueuedHookChatPayload(
     )
       return null;
     const model = resolveKnownModel(value.model);
+    const knownProvider = model && getProviderForModel(model);
     const providerType = value.providerType;
     if (
       providerType !== 'claude' &&
@@ -291,12 +375,15 @@ export function parseQueuedHookChatPayload(
       providerType !== 'ollama' &&
       providerType !== 'cursor' &&
       providerType !== 'opencode' &&
-      providerType !== 'copilot'
+      providerType !== 'copilot' &&
+      providerType !== 'antigravity'
     )
       return null;
     if (
       (model !== undefined &&
-        requireProviderForModel(model) !== providerType) ||
+        knownProvider !== undefined &&
+        knownProvider !== providerType &&
+        !isSavedGatewayProvider(model, providerType, value.executionHarness)) ||
       !isModelHarness(value.executionHarness) ||
       !isRecord(value.modelConfig) ||
       !isThinkingLevel(value.modelConfig.thinkingLevel) ||
@@ -460,16 +547,6 @@ function toQueuedHookChatPayload(
   return z.json().parse(serialized);
 }
 
-function isQueuedHookChatCancelled(
-  entry: QueuedHookChatEntry | undefined,
-): boolean {
-  return entry?.cancelled === true;
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function buildQueuedPromptPreview(prompt: string): string {
   const normalizedPrompt = prompt.trim();
   return (
@@ -478,10 +555,6 @@ function buildQueuedPromptPreview(prompt: string): string {
   );
 }
 
-/**
- * The hook chat's own selections. Project defaults are not copied in; the
- * chat inherits them live at each turn.
- */
 async function resolveHookChatPluginSelections(
   providerType: AgentProviderType,
   plugins: ShareablePluginRef[] | undefined,
@@ -683,21 +756,33 @@ function buildQueuedHookChatTab(
     ...(prepared.selectedRepoId
       ? { selectedRepoId: prepared.selectedRepoId }
       : {}),
-    ...(prepared.autoArchive === true ? { autoArchive: true } : {}),
   };
 }
 
-function findQueuedHookChatEntry(args: {
-  projectId: string;
-  worktreeId: string;
-  chatId: string;
-}): QueuedHookChatEntry | undefined {
-  return queuedHookChats.find(
-    (entry) =>
-      entry.cancelled !== true &&
-      entry.prepared.projectId === args.projectId &&
-      entry.prepared.worktreeId === args.worktreeId &&
-      entry.prepared.chatId === args.chatId,
+type QueuedHookChatTarget = Pick<
+  PreparedHookChatLaunch,
+  'projectId' | 'worktreeId' | 'chatId'
+>;
+
+function matchesHookChat(
+  entry: QueuedHookChatEntry,
+  target: QueuedHookChatTarget,
+): boolean {
+  return (
+    entry.prepared.projectId === target.projectId &&
+    entry.prepared.worktreeId === target.worktreeId &&
+    entry.prepared.chatId === target.chatId
+  );
+}
+
+function findQueuedHookChatEntry(
+  target: QueuedHookChatTarget,
+): QueuedHookChatEntry | undefined {
+  const waiting = Array.from(recoveringHookChats.values()).flatMap(
+    ({ entry }) => (entry ? [entry] : []),
+  );
+  return [...queuedHookChats, ...waiting].find(
+    (entry) => !entry.cancelled && matchesHookChat(entry, target),
   );
 }
 
@@ -742,7 +827,6 @@ function resolveWorktreeProviderDefaultThinkingLevel(
   return providerDefault?.thinkingLevel ?? fallback;
 }
 
-/** A non-Codex hook launch still retains the hook's explicit Codex speed. */
 function readRetainedHookCodexSpeed(
   action: Pick<ChatHookAction, 'modelConfig' | 'codexFastMode'>,
 ): { retainedCodexSpeed?: CodexSpeed } {
@@ -750,37 +834,25 @@ function readRetainedHookCodexSpeed(
   return speed === undefined ? {} : { retainedCodexSpeed: speed };
 }
 
-async function rollbackHookChatTab(args: {
-  projectId: string;
-  worktreeId: string;
-  chatId: string;
-}): Promise<void> {
-  await removePersistedChatTab(args);
+function hookChatLimits({
+  approvalMode,
+  planMode,
+  plugins,
+  pluginSelections,
+}: ChatHookAction): string {
+  return stableStringify({ approvalMode, planMode, plugins, pluginSelections });
 }
 
-async function markHookChatDispatchFailed(args: {
-  projectId: string;
-  worktreeId: string;
-  chatId: string;
-  errorMessage: string;
-  getWindow: () => BrowserWindow | null;
-}): Promise<void> {
-  await completePersistedChatTabTurn(args);
-  await emitChatDispatchFailure(args);
-}
-
-async function prepareHookChatLaunch(args: {
-  identity: HookChatLaunchIdentity;
-  projectId: string;
-  worktreeId: string;
-  action: ChatHookAction;
-  prompt: string;
-  interpolateText?: (text: string) => string;
-  triggerName: string;
-  getWindow: () => BrowserWindow | null;
-  selectedRepoId?: string;
-}): Promise<PreparedHookChatLaunch> {
+async function prepareHookChatLaunch(
+  args: LaunchHookChatArgs,
+): Promise<PreparedHookChatLaunch> {
   const triggeredAt = Date.now();
+  const source = args.action.prompt.trim();
+  const uniqueSource =
+    args.actions.filter(
+      (candidate) =>
+        candidate.type === 'chat' && candidate.prompt.trim() === source,
+    ).length === 1;
   const approvalSurface = surfaceForChat(args.projectId);
   const [approvalPreferences, workspaceApprovals, manifestApprovals] =
     await Promise.all([
@@ -789,17 +861,6 @@ async function prepareHookChatLaunch(args: {
       readWorkspaceApprovalsManifest(args.projectId),
     ]);
   const prefs = approvalPreferences.preferences;
-  // Skipped ENTIRELY when the hook names its own model.
-  //
-  // Deferring only the throw was not enough: lane resolution awaits both native
-  // auth probes, the AI Credits lookup, and policy evaluation. On a cold cache
-  // the Claude probe alone can take ~20s and the Codex probe can spin up an
-  // app-server process — all for a default this hook is never going to use. So
-  // the branch happens BEFORE the await, not after it.
-  // Hook actions share the pipeline model alias vocabulary ($default-codex,
-  // $fast, $cheap) so shareable canopy.json hooks roll model upgrades in one
-  // place. Resolve the alias before the known-model lookup; an unknown $-alias
-  // throws its own descriptive error here.
   const rawExplicitModel = args.action.model?.trim();
   const explicitModel = rawExplicitModel
     ? resolvePipelineModelAlias(rawExplicitModel)
@@ -809,14 +870,10 @@ async function prepareHookChatLaunch(args: {
     explicitModel && isInheritingAgentModel(explicitModel)
       ? explicitModel
       : undefined;
-  // A hook's chat sends its prompt with nobody seeing the model first, so a
-  // saved local (Ollama) default that cannot run refuses it; it never takes
-  // the hosted model the default resolves to instead.
   const keepSavedLocalDefault =
     explicitModel && !inheritingAgent
       ? undefined
       : await requireSavedLocalDefaultKept('worktree', prefs);
-  // Automatic hooks use a fallback that supports Canopy write approval.
   const worktreeDefault =
     explicitModel && !inheritingAgent
       ? undefined
@@ -824,16 +881,12 @@ async function prepareHookChatLaunch(args: {
           prefs,
           'worktree',
           {
-            // Parity with the spawn: this launch dispatches a worktree chat turn
-            // for `args.projectId`, so a Canopy Environments credential assigned to
-            // that workspace must be visible to the selection too.
             workspaceId: args.projectId,
           },
           approvalCompatibleDefaultProvider(prefs, 'worktree'),
         );
   const defaultModel = worktreeDefault?.requireModel().model;
   if (worktreeDefault) keepSavedLocalDefault?.(defaultModel);
-  // The hook chat keeps the route an inheriting Agent resolved here.
   const requestedModel = inheritingAgent
     ? defaultModel && formatInheritedAgentRoute(inheritingAgent, defaultModel)
     : explicitModel || defaultModel;
@@ -862,11 +915,6 @@ async function prepareHookChatLaunch(args: {
   const modelConfig = resolveProviderModelConfig(
     executionHarness,
     {
-      // Keyed on the NAMED model's provider, never the surface's preferred
-      // one. Borrowing the preferred provider's level for a differently-
-      // provided model overrides that provider's own configuration; dropping
-      // the fallback altogether loses the level the user deliberately set for
-      // the same provider (a `low` Claude default silently became `high`).
       thinkingLevel:
         args.action.thinking ??
         worktreeDefault?.selection?.thinkingLevel ??
@@ -884,11 +932,6 @@ async function prepareHookChatLaunch(args: {
       args.action.plugins,
       args.action.pluginSelections,
     );
-  // Hook chats running on Claude inherit the user's persisted default chat
-  // interface mode so a hook that fires on a Claude model lands in whichever
-  // surface (Canopy transcript or managed Claude Code terminal) the user has
-  // chosen for new Claude chats. Codex and Ollama hooks ignore this — the
-  // terminal experience is Claude-specific.
   const effectivePrefs = getEffectiveClaudeChatModePreferences(prefs);
   const interfaceMode =
     providerType === 'claude' &&
@@ -916,6 +959,22 @@ async function prepareHookChatLaunch(args: {
   return {
     projectId: args.projectId,
     worktreeId: args.worktreeId,
+    sourceDigest: hookPromptDigest(source),
+    definitionSource: args.definitionSource,
+    conditionDigest: hookPromptDigest(
+      JSON.stringify(args.action['if-command'] ?? null),
+    ),
+    uniqueSource,
+    ...(args.hookSource && {
+      hookSource: {
+        ...args.hookSource,
+        settings: hookChatLimits(args.action),
+        planned: args.action.planMode === true,
+      },
+    }),
+    ...(args.botModeOrigins !== undefined && {
+      botModeOrigins: args.botModeOrigins,
+    }),
     prompt: resolvedPrompt.prompt,
     executionContext: args.action.executionContext ?? 'personal',
     fileReferences: resolvedPrompt.fileReferences,
@@ -949,32 +1008,11 @@ async function prepareHookChatLaunch(args: {
   };
 }
 
-async function startPreparedHookChatWithScopeLease(
+function startedHookChatTab(
   prepared: PreparedHookChatLaunch,
-  options: {
-    activateTab: boolean;
-    queuedEntry?: QueuedHookChatEntry;
-  },
-): Promise<HookChatStartOutcome> {
-  const scope = {
-    projectId: prepared.projectId,
-    worktreeId: prepared.worktreeId,
-  };
-  const state = getChatStateService();
-  const claims = getHookChatClaims();
-  const claimIds = {
-    chatId: prepared.chatId,
-    userMessageId: prepared.userMessageId,
-  };
-  const recordClaim = (write: Promise<void>): Promise<void> =>
-    write.catch((error: unknown) =>
-      logMainProcessWarn(
-        '[hook-chat] Could not record the hook chat start claim.',
-        error,
-      ),
-    );
-  const newChatStartedAt = new Date().toISOString();
-  const tab = buildHookChatTab({
+  newChatStartedAt: string,
+): PersistedChatTab {
+  return buildHookChatTab({
     ids: prepared.ids,
     projectId: prepared.projectId,
     chatId: prepared.chatId,
@@ -1003,222 +1041,104 @@ async function startPreparedHookChatWithScopeLease(
       : {}),
     ...(prepared.autoArchive === true ? { autoArchive: true } : {}),
   });
-
-  if (isQueuedHookChatCancelled(options.queuedEntry)) return 'cancelled';
-  let outcome: HookChatStartOutcome = 'started';
-
-  // Ordinary admission precedes the prompt's first effect (contracts §6).
-  await runAdmittedDirectDispatch(
-    {
-      projectId: prepared.projectId,
-      worktreeId: prepared.worktreeId,
-      chatId: prepared.chatId,
-    },
-    prepared.userMessageId,
-    async (authorization): Promise<boolean> => {
-      const claim = await claims.claim({
-        runOperationId: prepared.identity.operationId,
-        ...claimIds,
-        scope: {
-          workspaceId: prepared.projectId,
-          worktreeId: prepared.worktreeId,
-        },
-      });
-      if (claim.status === 'already_claimed') {
-        outcome = 'already_started';
-        return false;
-      }
-      const claimId = claim.claimOperationId;
-      let created;
-      try {
-        created = await state.createHookChat(scope, tab);
-      } catch (error) {
-        await recordClaim(claims.recordFailed(claimId, errorMessage(error)));
-        throw error;
-      }
-      if (created === 'removed') {
-        await recordClaim(
-          claims.recordNotAccepted(claimId, claimIds, 'removed'),
-        );
-        outcome = 'removed';
-        return false;
-      }
-
-      if (isQueuedHookChatCancelled(options.queuedEntry)) {
-        if (created === 'created')
-          await rollbackHookChatTab({
-            projectId: prepared.projectId,
-            worktreeId: prepared.worktreeId,
-            chatId: prepared.chatId,
-          });
-        await recordClaim(
-          claims.recordNotAccepted(claimId, claimIds, 'cancelled'),
-        );
-        outcome = 'cancelled';
-        return false;
-      }
-      // No await may appear between exposing the canonical chat and marking this flag:
-      // host.cancel uses it as the atomic boundary between "still safe to
-      // cancel the queued launch" and "the normal active-chat lifecycle owns it".
-      if (options.queuedEntry) options.queuedEntry.startExposed = true;
-
-      const startedDelivered = sendToWindow(
-        prepared.getWindow(),
-        IPC_CHANNELS.chatHookTabStarted,
-        {
-          projectId: prepared.projectId,
-          worktreeId: prepared.worktreeId,
-          chatId: prepared.chatId,
-          tab,
-          activateTab: options.activateTab,
-        },
-      );
-      if (!startedDelivered)
-        logMainProcessInfo(
-          `[hook-chat] No window received hook chat ${prepared.chatId}; it runs in the background.`,
-        );
-
-      if (created === 'created')
-        await notifyCanonicalChatStarted(
-          prepared,
-          prepared.userMessageId,
-          newChatStartedAt,
-        ).catch(() => undefined);
-
-      let accepted = false;
-      try {
-        if (
-          prepared.providerType === 'claude' &&
-          isTerminalBackedInterfaceMode(prepared.interfaceMode)
-        ) {
-          await getClaudeTerminalSessionService().launch(
-            {
-              projectId: prepared.projectId,
-              worktreeId: prepared.worktreeId,
-              chatId: prepared.chatId,
-              initialPrompt: buildSubmittedMessageText({
-                text: prepared.prompt,
-                fileReferences: prepared.fileReferences,
-                cwd: resolveWorktreeCwd(
-                  prepared.projectId,
-                  prepared.worktreeId,
-                  prepared.selectedRepoId,
-                ),
-              }),
-              interfaceMode: prepared.interfaceMode,
-              cols: 80,
-              rows: 24,
-              ...(prepared.selectedRepoId
-                ? { selectedRepoId: prepared.selectedRepoId }
-                : {}),
-            },
-            {
-              getWindow: prepared.getWindow,
-              executionContext: prepared.executionContext,
-              // A hook's prompt is main's own: it decides no turn's origin.
-              initialPromptOrigin: 'main',
-            },
-          );
-          await recordClaim(claims.recordAccepted(claimId, claimIds));
-          return false;
-        }
-
-        await dispatchWorktreeChatTurn({
-          onTurnAccepted: () => {
-            accepted = true;
-          },
-          ...(authorization ? { authorization } : {}),
-          projectId: prepared.projectId,
-          worktreeId: prepared.worktreeId,
-          chatId: prepared.chatId,
-          userMessageId: prepared.userMessageId,
-          text: prepared.prompt,
-          ...(prepared.executionContext === undefined
-            ? {}
-            : { executionContext: prepared.executionContext }),
-          fileReferences: prepared.fileReferences,
-          planMode: prepared.planMode,
-          approvalMode: prepared.approvalMode,
-          modelConfig: prepared.modelConfig,
-          thinkingLevel: prepared.thinkingLevel,
-          model: prepared.model,
-          providerType: prepared.providerType,
-          executionHarness: prepared.executionHarness,
-          pluginSelections: prepared.pluginSelections,
-          deferredToolsAllowed: prepared.deferredToolsAllowed,
-          ...(prepared.selectedRepoId
-            ? { selectedRepoId: prepared.selectedRepoId }
-            : {}),
-          initiationSource: 'hook',
-          getWindow: prepared.getWindow,
-          skipBranchNaming: true,
-          onBeforeChatEvent: (event) =>
-            commitProviderChatEvent({
-              projectId: prepared.projectId,
-              worktreeId: prepared.worktreeId,
-              chatId: prepared.chatId,
-              userMessageId: prepared.userMessageId,
-              providerType: prepared.providerType,
-              event,
-            }),
-        });
-        await recordClaim(
-          accepted
-            ? claims.recordAccepted(claimId, claimIds)
-            : claims.recordNotAccepted(claimId, claimIds, 'returned'),
-        );
-      } catch (error) {
-        const message = errorMessage(error);
-        await recordClaim(
-          accepted
-            ? claims.recordAccepted(claimId, claimIds)
-            : claims.recordFailed(claimId, message),
-        );
-        await markHookChatDispatchFailed({
-          projectId: prepared.projectId,
-          worktreeId: prepared.worktreeId,
-          chatId: prepared.chatId,
-          errorMessage: message,
-          getWindow: prepared.getWindow,
-        });
-        throw error;
-      }
-      return true;
-    },
-  );
-  return outcome;
 }
 
-async function startPreparedHookChat(
+const daemonHookChatTab = (
   prepared: PreparedHookChatLaunch,
-  options: {
-    activateTab: boolean;
-    queuedEntry?: QueuedHookChatEntry;
-  },
+): PersistedChatTab => startedHookChatTab(prepared, new Date().toISOString());
+
+function startPreparedHookChat(
+  queuedEntry: QueuedHookChatEntry,
 ): Promise<HookChatStartOutcome> {
-  return getChatStateService().runWithScopeActivity(
-    {
-      projectId: prepared.projectId,
-      worktreeId: prepared.worktreeId,
+  const { prepared } = queuedEntry;
+  return startHookChatOnDaemon(
+    queuedEntry,
+    daemonHookChatTab,
+    async (mode) => {
+      if (
+        !queuedEntry.recovery &&
+        mode === prepared.approvalMode &&
+        !queuedEntry.failedSetting
+      )
+        return;
+      queuedEntry.revision += 1;
+      if (mode !== prepared.approvalMode)
+        queuedEntry.unconfirmedStartMode = mode;
+      await getHookQueue().saveEdit(
+        savedQueuedHookChat(queuedEntry, queuedEntry.revision, mode),
+      );
+      prepared.approvalMode = mode;
+      queuedEntry.savedApprovalMode = mode;
+      queuedEntry.unconfirmedStartMode = undefined;
+      queuedEntry.failedSetting = undefined;
+      if (queuedEntry.recovery) queuedEntry.replayOf = { ...prepared };
     },
-    () => startPreparedHookChatWithScopeLease(prepared, options),
+    queuedEntry.recovery
+      ? (createdInPlan) => recheckRecoveredChat(queuedEntry, createdInPlan)
+      : undefined,
+    checksHookAgain(queuedEntry)
+      ? (createdInPlan) => recheckHookChat(queuedEntry, createdInPlan)
+      : undefined,
   );
 }
 
-function queuedPlaceholderEvent(
+const WAITING_FOR_SESSIONS = 'Waiting for active chat sessions to finish.';
+const START_RETRY_REASON = "Couldn't start yet. Trying again.";
+const MEMORY_WAIT_REASON = 'Starts when memory frees up. Nothing is lost.';
+const MODEL_UNAVAILABLE_REASON =
+  "This prompt's model isn't available now. Trying again. You can cancel it.";
+
+function recoveryWaitReason(error: unknown): string {
+  return error instanceof Error &&
+    error.name === 'OperationRecoveryUnavailableError'
+    ? error.message
+    : START_RETRY_REASON;
+}
+
+function queuedApprovalStatus({
+  prepared,
+  queueId,
+  failedApprovalMode,
+  failedSetting,
+  approvalHolds,
+  statusOrder,
+  waitReason,
+}: QueuedHookChatEntry): QueuedHookApprovalStatus {
+  const retry =
+    failedApprovalMode === 'ask' ? 'Choose Ask again' : 'Choose a mode again';
+  const reason =
+    failedApprovalMode === undefined
+      ? failedSetting
+        ? `Couldn't save ${failedSetting}. Change Plan to try again.`
+        : (waitReason ?? WAITING_FOR_SESSIONS)
+      : failedSetting
+        ? `Couldn't save the approval mode or ${failedSetting}. ${retry} to save pending changes or cancel this chat.`
+        : `Couldn't save the approval mode. ${retry} or cancel this chat.`;
+  return {
+    queueId,
+    statusOrder: statusOrder ?? 0,
+    approvalMode: approvalHolds ? approvalHolds.settled : prepared.approvalMode,
+    reason,
+  };
+}
+
+function waitingPlaceholderEvent(
   prepared: PreparedHookChatLaunch,
-  queueId: string,
+  { queueId, statusOrder, reason, approvalMode }: QueuedHookApprovalStatus,
+  forceLocked?: true,
 ): HookChatTabStartedEvent {
   return {
     projectId: prepared.projectId,
     worktreeId: prepared.worktreeId,
     chatId: prepared.chatId,
-    tab: buildQueuedHookChatTab(prepared),
+    tab: buildQueuedHookChatTab({ ...prepared, approvalMode }),
     activateTab: false,
     queuedMessage: {
+      statusOrder,
       queueId,
       text: buildQueuedPromptPreview(prepared.prompt),
-      reason: 'Waiting for active chat sessions to finish.',
+      reason,
+      ...(forceLocked && { forceLocked }),
       hookInfo: {
         triggerName: prepared.triggerName,
         timestamp: prepared.triggeredAt,
@@ -1227,14 +1147,23 @@ function queuedPlaceholderEvent(
   };
 }
 
+function queuedPlaceholderEvent(
+  entry: QueuedHookChatEntry,
+): HookChatTabStartedEvent {
+  return waitingPlaceholderEvent(
+    entry.prepared,
+    queuedApprovalStatus(entry),
+    entry.forceLocked,
+  );
+}
+
 class HookQueueEntryExistsError extends Error {}
 
-async function queuePreparedHookChat(
+function newQueuedHookChatEntry(
   prepared: PreparedHookChatLaunch,
-): Promise<string> {
-  const queueId = prepared.ids.queueId;
-  const entry: QueuedHookChatEntry = {
-    queueId,
+): QueuedHookChatEntry {
+  return {
+    queueId: prepared.ids.queueId,
     prepared,
     cancelled: false,
     startExposed: false,
@@ -1242,29 +1171,96 @@ async function queuePreparedHookChat(
     pendingModelUpdateCount: 0,
     admission: Promise.resolve(),
     recovering: false,
+    savedApprovalMode: prepared.approvalMode,
     revision: 1,
+    latestEdit: 0,
     pendingWriteCount: 0,
     writeChain: Promise.resolve(),
-    persistFailed: false,
     cancelPending: false,
   };
-  queuedHookChats.push(entry);
-  entry.admission = (async (): Promise<void> => {
-    const admitted = await getHookQueue().enqueue({
-      kind: 'chat',
-      queueId,
-      runOperationId: prepared.identity.operationId,
-      actionIndex: prepared.identity.actionIndex,
-      scope: {
-        workspaceId: prepared.projectId,
-        worktreeId: prepared.worktreeId,
-        chatId: prepared.chatId,
+}
+
+async function admitQueuedHookChat(entry: QueuedHookChatEntry): Promise<void> {
+  const { prepared } = entry;
+  if (!prepared.sourceDigest) throw new Error('Missing hook chat action.');
+  const admitted = await getHookQueue().enqueue({
+    chatBinding: {
+      sourceDigest: prepared.sourceDigest,
+      uniqueSource: prepared.uniqueSource,
+      ...(prepared.definitionSource && {
+        definitionSource: prepared.definitionSource,
+      }),
+      ...(prepared.conditionDigest && {
+        conditionDigest: prepared.conditionDigest,
+      }),
+      promptDigest: hookPromptDigest(prepared.prompt),
+      planMode: prepared.planMode,
+    },
+    kind: 'chat',
+    queueId: entry.queueId,
+    runOperationId: prepared.identity.operationId,
+    actionIndex: prepared.identity.actionIndex,
+    scope: {
+      workspaceId: prepared.projectId,
+      worktreeId: prepared.worktreeId,
+      chatId: prepared.chatId,
+    },
+    payload: toQueuedHookChatPayload(prepared),
+  });
+  if (admitted.status === 'existing') throw new HookQueueEntryExistsError();
+  entry.operationId = admitted.operationId;
+  takenOverHookChats.add(admitted.operationId);
+}
+
+async function startSavedHookChat(
+  prepared: PreparedHookChatLaunch,
+): Promise<HookChatLaunchResult> {
+  const { chatId } = prepared;
+  const entry = newQueuedHookChatEntry(prepared);
+  await admitQueuedHookChat(entry);
+  startingQueuedHookChats.set(entry.queueId, entry);
+  const start = startQueuedHookChat(entry);
+  entry.startCompletion = start;
+  try {
+    return toLaunchResult(await start, chatId);
+  } catch (error) {
+    if (!entry.startTransitionFailed)
+      throw await directStartError(entry, error);
+    return { status: 'queued', chatId, queueId: entry.queueId };
+  } finally {
+    if (!entry.cancelled) startingQueuedHookChats.delete(entry.queueId);
+  }
+}
+
+function reportQueuedHookChatFailure(
+  entry: QueuedHookChatEntry,
+  error: unknown,
+): void {
+  if (!entry.cancelled && !entry.startTransitionFailed)
+    reportQueuedStartFailure(entry, error);
+}
+
+async function queuePreparedHookChat(
+  prepared: PreparedHookChatLaunch,
+): Promise<string> {
+  const queueId = prepared.ids.queueId;
+  const entry = newQueuedHookChatEntry(prepared);
+  const targetKey = getHookChatTargetKey(prepared);
+  if (
+    Array.from(recoveringHookChats.values()).some(
+      (waiting) => !waiting.held && waiting.targetKey === targetKey,
+    )
+  )
+    entry.recovery = {
+      authority: {
+        planMode: prepared.planMode,
+        approvalMode: prepared.approvalMode ?? 'ask',
+        pluginSelections: prepared.pluginSelections,
+        deferredToolsAllowed: prepared.deferredToolsAllowed,
       },
-      payload: toQueuedHookChatPayload(prepared),
-    });
-    if (admitted.status === 'existing') throw new HookQueueEntryExistsError();
-    entry.operationId = admitted.operationId;
-  })();
+    };
+  queuedHookChats.push(entry);
+  entry.admission = admitQueuedHookChat(entry);
   try {
     await entry.admission;
   } catch (error) {
@@ -1280,7 +1276,7 @@ async function queuePreparedHookChat(
   const startedDelivered = sendToWindow(
     prepared.getWindow(),
     IPC_CHANNELS.chatHookTabStarted,
-    queuedPlaceholderEvent(prepared, queueId),
+    queuedPlaceholderEvent(entry),
   );
   if (!startedDelivered)
     logMainProcessInfo(
@@ -1291,13 +1287,45 @@ async function queuePreparedHookChat(
 }
 
 function removeQueuedHookChat(entry: QueuedHookChatEntry): void {
+  clearTimeout(entry.startRetry);
   const index = queuedHookChats.indexOf(entry);
   if (index >= 0) queuedHookChats.splice(index, 1);
+}
+
+function rememberRestriction(
+  entry: QueuedHookChatEntry,
+  mode: ApprovalMode,
+): void {
+  const saved = entry.prepared.approvalMode ?? 'ask';
+  if (lessPermissiveApprovalMode(saved, mode) === saved) return;
+  const pending = entry.pendingRestriction;
+  if (!pending || lessPermissiveApprovalMode(pending.mode, mode) === mode)
+    entry.pendingRestriction = { mode, failed: false };
+}
+
+function withinUnsavedLimits(
+  entry: QueuedHookChatEntry,
+  wanted: ApprovalMode | undefined,
+): ApprovalMode | undefined {
+  return [entry.pendingRestriction?.mode, entry.unconfirmedStartMode].reduce(
+    (mode, limit) =>
+      limit === undefined
+        ? mode
+        : lessPermissiveApprovalMode(mode ?? 'ask', limit),
+    wanted,
+  );
+}
+
+function settingsApprovalMode(
+  entry: QueuedHookChatEntry,
+): ApprovalMode | undefined {
+  return withinUnsavedLimits(entry, entry.prepared.approvalMode);
 }
 
 function savedQueuedHookChat(
   entry: QueuedHookChatEntry,
   revision = entry.revision,
+  approvalMode = settingsApprovalMode(entry),
 ): HookQueueSavedEntry {
   return {
     version: 1,
@@ -1305,24 +1333,211 @@ function savedQueuedHookChat(
     queueId: entry.queueId,
     runOperationId: entry.prepared.identity.operationId,
     actionIndex: entry.prepared.identity.actionIndex,
-    revision,
+    revision: entry.revision,
     savedAt: new Date().toISOString(),
-    payload: toQueuedHookChatPayload(entry.prepared),
+    payload: toQueuedHookChatPayload({ ...entry.prepared, approvalMode }),
   };
 }
 
-function persistQueuedHookChat(entry: QueuedHookChatEntry): void {
+function chainQueuedHookChatWrite<T>(
+  entry: QueuedHookChatEntry,
+  write: () => Promise<T>,
+): Promise<T> {
   entry.pendingWriteCount += 1;
-  entry.revision += 1;
-  const revision = entry.revision;
-  entry.writeChain = entry.writeChain
-    .then(async () => {
-      if (!entry.operationId) await entry.admission.catch(() => undefined);
-      await getHookQueue().saveEdit(savedQueuedHookChat(entry, revision));
-      entry.persistFailed = false;
-    })
+  const result = entry.writeChain.then(write).finally(() => {
+    entry.pendingWriteCount -= 1;
+    scheduleDrain();
+  });
+  entry.writeChain = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
+function updateQueuedSaveStatus(
+  entry: QueuedHookChatEntry,
+  failedApprovalMode: ApprovalMode | undefined,
+  failedSetting: QueuedSetting | undefined,
+): void {
+  const refresh =
+    entry.failedApprovalMode !== failedApprovalMode ||
+    entry.failedSetting !== failedSetting;
+  entry.failedApprovalMode = failedApprovalMode;
+  entry.failedSetting = failedSetting;
+  if (refresh) publishQueuedStatus(entry);
+}
+
+function publishQueuedStatus(entry: QueuedHookChatEntry): void {
+  if (entry.approvalHolds) return;
+  if (entry.cancelled || !entry.operationId) return;
+  if (
+    !queuedHookChats.includes(entry) &&
+    recoveringHookChats.get(entry.queueId)?.entry !== entry
+  )
+    return;
+  entry.statusOrder = (entry.statusOrder ?? 0) + 1;
+  try {
+    sendToWindow(entry.prepared.getWindow(), IPC_CHANNELS.chatHookTabStarted, {
+      ...queuedPlaceholderEvent(entry),
+      queuedHookStatusOnly: true,
+    });
+  } catch (error) {
+    logMainProcessWarn(
+      '[hook-chat] Could not update the queued hook chat status.',
+      error,
+    );
+  }
+}
+
+interface ApprovalSaveOptions {
+  canSave?: () => boolean;
+  onNotSent?: () => void;
+  acceptsWidening?: () => boolean;
+  rollback?: boolean;
+}
+
+function persistQueuedHookChat(
+  entry: QueuedHookChatEntry,
+  change:
+    | { setting: QueuedSetting; deferredRetry?: boolean }
+    | ({ approvalMode: ApprovalMode } & ApprovalSaveOptions),
+): Promise<void> {
+  let approvalMode = 'approvalMode' in change ? change.approvalMode : undefined;
+  const pendingAtRequest = entry.pendingRestriction;
+  const rollback = 'rollback' in change && change.rollback;
+  const canSave = 'canSave' in change ? change.canSave : undefined;
+  entry.pendingWriteCount += 1;
+  const edit = ++entry.latestEdit;
+  const deferred = 'setting' in change && change.deferredRetry;
+  if ('setting' in change) {
+    entry.latestSettingEdit = edit;
+    entry.deferredSettingRetry = undefined;
+  }
+  const retryCurrent = (): boolean =>
+    entry.latestEdit === edit &&
+    !entry.cancelled &&
+    !entry.cancelPending &&
+    !entry.coreCancelPending;
+  let unsent = false;
+  let expiredBeforeSend = false;
+  const attempt = async (): Promise<void> => {
+    if (!entry.operationId) await entry.admission;
+    if (deferred && !retryCurrent()) return;
+    if (canSave && !canSave()) return;
+    const bound = settingsApprovalMode(entry);
+    if (rollback && approvalMode)
+      approvalMode = withinUnsavedLimits(entry, approvalMode);
+    const revision = ++entry.revision;
+    const freeRevision = (): void => {
+      if (entry.revision === revision) entry.revision -= 1;
+    };
+    const saved = await getHookQueue().saveEdit(
+      savedQueuedHookChat(entry, revision, approvalMode ?? bound),
+      {
+        canSave:
+          approvalMode === undefined || rollback
+            ? (): boolean =>
+                (!deferred || retryCurrent()) &&
+                settingsApprovalMode(entry) === bound
+            : canSave,
+        onNotSent: (expired) => {
+          freeRevision();
+          unsent = true;
+          expiredBeforeSend = expired;
+          if ('approvalMode' in change) change.onNotSent?.();
+        },
+        limitToSavedApprovalMode:
+          approvalMode === undefined &&
+          (entry.failedApprovalMode !== undefined ||
+            entry.pendingRestriction !== undefined),
+      },
+    );
+    if (saved === false) {
+      freeRevision();
+      if ('setting' in change) throw new Error('Queued approval mode changed.');
+      return;
+    }
+    entry.deferredSettingRetry = undefined;
+    entry.savedApprovalMode = approvalMode ?? bound;
+    if (approvalMode !== undefined) {
+      entry.prepared.approvalMode = approvalMode;
+      if (
+        'approvalMode' in change &&
+        !rollback &&
+        (change.acceptsWidening?.() ?? true)
+      ) {
+        entry.approvalModeChosen = true;
+        entry.unconfirmedStartMode = undefined;
+      }
+      const pending = entry.pendingRestriction;
+      if (pending) {
+        const coversRestriction =
+          lessPermissiveApprovalMode(pending.mode, approvalMode) ===
+          approvalMode;
+        const acceptedReplacement =
+          pendingAtRequest === pending &&
+          !rollback &&
+          'approvalMode' in change &&
+          (change.acceptsWidening?.() ?? !canSave);
+        if (coversRestriction || acceptedReplacement)
+          entry.pendingRestriction = undefined;
+      }
+    }
+    updateQueuedSaveStatus(
+      entry,
+      approvalMode === undefined ? entry.failedApprovalMode : undefined,
+      undefined,
+    );
+  };
+  const write = entry.writeChain.then(async () => {
+    try {
+      await attempt();
+    } catch (error) {
+      if (!expiredBeforeSend || !('setting' in change) || deferred) throw error;
+      if (entry.approvalHolds && entry.latestSettingEdit === edit) {
+        entry.deferredSettingRetry = change.setting;
+        throw error;
+      }
+      if (!retryCurrent() || entry.approvalHolds) throw error;
+      await attempt();
+    }
+  });
+  entry.writeChain = write
     .catch((error: unknown) => {
-      entry.persistFailed = true;
+      const pending = entry.pendingRestriction;
+      if (
+        pending &&
+        pending === pendingAtRequest &&
+        pending.mode === approvalMode
+      )
+        pending.failed = true;
+      let failedSetting = entry.failedSetting;
+      if ('setting' in change) {
+        failedSetting =
+          failedSetting && failedSetting !== change.setting
+            ? 'other settings'
+            : change.setting;
+      }
+      const confirmed = entry.prepared.approvalMode ?? 'ask';
+      const unsentWidening =
+        unsent &&
+        approvalMode !== undefined &&
+        approvalMode !== confirmed &&
+        lessPermissiveApprovalMode(confirmed, approvalMode) === confirmed;
+      const alreadySaved =
+        approvalMode !== undefined &&
+        approvalMode === entry.prepared.approvalMode &&
+        approvalMode === entry.savedApprovalMode &&
+        entry.failedApprovalMode === undefined &&
+        entry.pendingRestriction === undefined;
+      updateQueuedSaveStatus(
+        entry,
+        unsentWidening || alreadySaved
+          ? entry.failedApprovalMode
+          : (approvalMode ?? entry.failedApprovalMode),
+        failedSetting,
+      );
       logMainProcessWarn(
         '[hook-chat] Could not save a queued hook chat edit.',
         error,
@@ -1332,12 +1547,13 @@ function persistQueuedHookChat(entry: QueuedHookChatEntry): void {
       entry.pendingWriteCount -= 1;
       scheduleDrain();
     });
+  return write;
 }
 
 async function persistNow(entry: QueuedHookChatEntry): Promise<void> {
   try {
     await getHookQueue().saveEdit(savedQueuedHookChat(entry));
-    entry.persistFailed = false;
+    entry.failedSetting = undefined;
   } catch (error) {
     logMainProcessWarn(
       '[hook-chat] Could not save a queued hook chat edit.',
@@ -1349,8 +1565,8 @@ async function persistNow(entry: QueuedHookChatEntry): Promise<void> {
 async function finishQueue(
   entry: QueuedHookChatEntry,
   outcome: unknown,
-): Promise<void> {
-  if (!entry.operationId) return;
+): Promise<boolean> {
+  if (!entry.operationId) return true;
   try {
     if (
       outcome === 'started' ||
@@ -1371,54 +1587,449 @@ async function finishQueue(
         'core.initiatedWork.hookQueue.startFailed',
         'The queued hook chat could not start.',
       );
+    return true;
   } catch (error) {
     logMainProcessWarn(
       '[hook-chat] Could not record how a queued hook chat ended.',
       error,
     );
     if (outcome === 'cancelled') throw error;
+    return false;
   }
+}
+
+function showWaitingPlaceholder(
+  entry: QueuedHookChatEntry,
+  window: BrowserWindow | null,
+): boolean {
+  const show = (): boolean =>
+    sendToWindow(
+      window,
+      IPC_CHANNELS.chatHookTabStarted,
+      queuedPlaceholderEvent(entry),
+    );
+  if (entry.forceLocked || !hookChatMayHaveStarted(entry.queueId))
+    return show();
+  void isHookChatOpen(entry.prepared).then((open) => {
+    if (open === false && !entry.cancelled && queuedHookChats.includes(entry))
+      show();
+  });
+  return true;
+}
+
+function endCancelledClaim(entry: QueuedHookChatEntry): void {
+  const { claimId } = entry;
+  if (claimId === undefined || hookChatMayHaveStarted(entry.queueId)) return;
+  entry.claimId = undefined;
+  const { chatId, userMessageId } = entry.prepared;
+  void Promise.resolve()
+    .then(() =>
+      getHookChatClaims().recordNotAccepted(
+        claimId,
+        { chatId, userMessageId },
+        'cancelled',
+      ),
+    )
+    .catch((error: unknown) =>
+      logMainProcessWarn(
+        '[hook-chat] Could not close the claim of a cancelled hook chat.',
+        error,
+      ),
+    );
+}
+
+const WAITING_START_RETRY_MS = 30_000;
+
+function retryWaitingStart(entry: QueuedHookChatEntry, error?: unknown): void {
+  entry.waitReason = recoveryWaitReason(error);
+  if (entry.recovery) entry.forceLocked = true;
+  entry.statusOrder = (entry.statusOrder ?? 0) + 1;
+  showWaitingPlaceholder(entry, entry.prepared.getWindow());
+  clearTimeout(entry.startRetry);
+  entry.startRetry = setTimeout(() => {
+    entry.startTransitionFailed = false;
+    scheduleDrain();
+  }, WAITING_START_RETRY_MS);
+  entry.startRetry.unref();
+}
+
+async function recoveredChatAuthority(
+  payload: QueuedHookChatPayload,
+  worktreeId: string,
+  action: ChatHookAction,
+  phase: 'resume' | 'start',
+): Promise<ResumedHookChatAuthority> {
+  const references = resolveConfiguredPrompt({
+    projectId: payload.projectId,
+    worktreeId,
+    providerType: payload.providerType,
+    executionHarness: payload.executionHarness,
+    selectedRepoId: payload.selectedRepoId,
+    prompt: action.prompt,
+    promptReferences: action.promptReferences,
+  }).then((resolved) => resolved.referencedPluginSelections);
+  const [approvalMode, hookPlugins, referencedPlugins] = await Promise.all([
+    deriveQueuedHookChatApprovalMode(payload.projectId, action.approvalMode),
+    resolveHookChatPluginSelections(
+      payload.executionHarness,
+      action.plugins,
+      action.pluginSelections,
+    ),
+    phase === 'resume' ? references.catch(() => undefined) : references,
+  ]);
+  return narrowResumedHookChat(payload, {
+    planMode: action.planMode === true,
+    approvalMode,
+    pluginSelections: referencedPlugins
+      ? mergePluginSelections(hookPlugins.selections, referencedPlugins)
+      : hookPlugins.selections,
+    deferredToolsAllowed: undefined,
+  });
+}
+
+function isModelUnavailable(model: string): boolean {
+  const known = resolveKnownModel(model);
+  return known === undefined || getProviderForModel(known) === undefined;
+}
+
+function recoveredAccount(
+  saved: Pick<QueuedHookChatPayload, 'executionContext'>,
+  action: ChatHookAction,
+): string | undefined {
+  const account = action.executionContext ?? 'personal';
+  return (saved.executionContext ?? account) === account ? account : undefined;
+}
+
+async function recheckRecoveredChat(
+  entry: QueuedHookChatEntry,
+  createdInPlan = true,
+): Promise<void> {
+  const { prepared, recovery, operationId } = entry;
+  if (!recovery || !operationId) return;
+  const operation =
+    recovery.operation ?? (await getHookQueue().getOperation(operationId));
+  if (!operation)
+    throw new RecoveredHookInvalidatedError(QUEUED_HOOK_CHAT_SCOPE_MISMATCH);
+  const valid = await readRecoveredChatAction(operation, prepared.prompt);
+  if (entry.cancelled) return;
+  if ('message' in valid)
+    throw new RecoveredHookInvalidatedError(valid.message);
+  const executionContext = recoveredAccount(prepared, valid.action);
+  if (executionContext === undefined)
+    throw new RecoveredHookInvalidatedError(QUEUED_HOOK_CHAT_SCOPE_MISMATCH);
+  recovery.authority.planMode ||= valid.action.planMode === true;
+  const current = await recoveredChatAuthority(
+    prepared,
+    prepared.worktreeId,
+    valid.action,
+    'start',
+  );
+  recovery.authority = narrowResumedHookChat(recovery.authority, current);
+  Object.assign(prepared, recovery.authority, { executionContext });
+  if (isModelUnavailable(prepared.model))
+    throw new OperationRecoveryUnavailableError(MODEL_UNAVAILABLE_REASON);
+  await assertPlanServed(prepared, createdInPlan);
+  hookShutdownSignal.throwIfAborted();
+}
+
+async function assertPlanServed(
+  prepared: PreparedHookChatLaunch,
+  createdInPlan: boolean,
+): Promise<void> {
+  if (
+    prepared.planMode &&
+    !(await recoveredHookChatPlans(prepared, daemonHookChatTab, createdInPlan))
+  )
+    throw new OperationRecoveryUnavailableError(
+      'This chat needs a model and interface that support Plan mode.',
+    );
+}
+
+async function recheckWaitingChat(
+  entry: QueuedHookChatEntry,
+  source: NonNullable<PreparedHookChatLaunch['hookSource']>,
+  createdInPlan: boolean,
+): Promise<void> {
+  const { prepared } = entry;
+  const now = await readWaitingHookActions(
+    prepared.projectId,
+    prepared.worktreeId,
+    source,
+  );
+  if (entry.cancelled) return;
+  if ('message' in now) throw new RecoveredHookInvalidatedError(now.message);
+  const matches = now.actions.filter(
+    (action) =>
+      hookPromptDigest(action.prompt.trim()) === prepared.sourceDigest,
+  );
+  const unchanged = matches.find(
+    (action) => hookChatLimits(action) === source.settings,
+  );
+  if (unchanged) {
+    if (!entry.approvalModeChosen)
+      prepared.approvalMode = lessPermissiveApprovalMode(
+        prepared.approvalMode ?? 'ask',
+        await deriveQueuedHookChatApprovalMode(
+          prepared.projectId,
+          unchanged.approvalMode,
+        ),
+      );
+    return;
+  }
+  const [action] = matches;
+  if (!action || matches.length > 1) {
+    prepared.approvalMode = 'ask';
+    return;
+  }
+  const narrowed = await recoveredChatAuthority(
+    prepared,
+    prepared.worktreeId,
+    action,
+    'start',
+  );
+  if (!source.planned)
+    await assertPlanServed({ ...prepared, ...narrowed }, createdInPlan);
+  Object.assign(prepared, narrowed);
+}
+
+function checksHookAgain({ recovery, prepared }: QueuedHookChatEntry): boolean {
+  return recovery !== undefined || prepared.hookSource !== undefined;
+}
+
+async function recheckHookChat(
+  entry: QueuedHookChatEntry,
+  createdInPlan = true,
+): Promise<void> {
+  const { hookSource } = entry.prepared;
+  if (entry.recovery) await recheckRecoveredChat(entry, createdInPlan);
+  else if (hookSource)
+    await recheckWaitingChat(entry, hookSource, createdInPlan);
 }
 
 async function startQueuedHookChat(
   entry: QueuedHookChatEntry,
+  forced = false,
+  forceRequestId?: string,
 ): Promise<HookChatStartOutcome> {
+  clearTimeout(entry.startRetry);
   if (!entry.operationId) return 'cancelled';
-  if (entry.persistFailed) await persistNow(entry);
+  const retryingSetting = entry.failedSetting;
+  if (retryingSetting) await persistNow(entry);
   entry.startTransitionFailed = false;
+  entry.policyHold = false;
   try {
-    if ((await getHookQueue().markStarting(entry.operationId)) === 'ended')
+    const marked = await getHookQueue().markStarting(
+      entry.operationId,
+      forceRequestId,
+    );
+    if (marked === 'ended') return 'cancelled';
+    if (marked === 'forceExpired') {
+      if (!entry.cancelled && !entry.coreCancelPending) {
+        queuedHookChats.unshift(entry);
+        if (retryingSetting && !entry.failedSetting) publishQueuedStatus(entry);
+      }
       return 'cancelled';
+    }
   } catch (error) {
     if (!entry.cancelled) {
+      if (isHookRecordEnded(error)) {
+        entry.unsettled = true;
+        entry.problem = hookChatMayHaveStarted(entry.queueId)
+          ? 'unknown'
+          : 'not_started';
+        throw error;
+      }
       entry.startTransitionFailed = true;
       queuedHookChats.unshift(entry);
+      retryWaitingStart(entry);
     }
     throw error;
   }
   let outcome: HookChatStartOutcome;
   try {
-    outcome = await startPreparedHookChat(entry.prepared, {
-      activateTab: false,
-      queuedEntry: entry,
-    });
+    if (checksHookAgain(entry)) {
+      entry.waits = true;
+      entry.policyHold = true;
+      await recheckHookChat(entry);
+      if (entry.cancelled) return 'cancelled';
+      if (!forced && isMemoryHoldActive())
+        throw new OperationRecoveryUnavailableError(MEMORY_WAIT_REASON);
+      entry.waits = false;
+      entry.policyHold = false;
+    }
+    outcome = await startPreparedHookChat(entry);
   } catch (error) {
-    if (!entry.coreCancelPending) await finishQueue(entry, error);
+    if (error instanceof RecoveredHookInvalidatedError) {
+      entry.waits = false;
+      if (hookChatMayHaveStarted(entry.queueId)) entry.problem = 'unknown';
+      else if (entry.problem !== 'prompt_not_run')
+        entry.problem = 'not_started';
+    }
+    if (entry.stoppingHook) await entry.stoppingHook.catch(() => undefined);
+    if (entry.cancelled && entry.splitWaiting) return 'cancelled';
+    if (entry.waits && !entry.cancelled) {
+      entry.startTransitionFailed = true;
+      if (entry.policyHold && entry.recoveryOrder !== undefined)
+        insertRecoveredChat(entry, entry.recoveryOrder);
+      else queuedHookChats.unshift(entry);
+      retryWaitingStart(entry, error);
+    } else if (!entry.coreCancelPending && !entry.unsettled) {
+      const ended =
+        error instanceof RecoveredHookInvalidatedError &&
+        entry.claimId !== undefined
+          ? await endUnansweredStart(entry)
+          : await finishQueue(entry, error);
+      if (!ended) entry.unsettled = true;
+    }
     throw error;
   }
+  if (entry.stoppingHook) await entry.stoppingHook.catch(() => undefined);
+  if (entry.cancelled && entry.splitWaiting) return 'cancelled';
   if (!(outcome === 'cancelled' && entry.coreCancelPending))
     await finishQueue(entry, outcome);
+  if (
+    outcome === 'removed' ||
+    (outcome === 'already_started' && entry.forceLocked)
+  )
+    sendToWindow(
+      entry.prepared.getWindow(),
+      IPC_CHANNELS.chatHookQueueRemoved,
+      {
+        projectId: entry.prepared.projectId,
+        worktreeId: entry.prepared.worktreeId,
+        chatId: entry.prepared.chatId,
+        queueId: entry.queueId,
+      },
+    );
   return outcome;
+}
+
+function resumeQueuedHookChat(
+  previous: QueuedHookChatEntry,
+  recovered: QueuedHookChatEntry,
+): QueuedHookChatEntry {
+  const old = previous.prepared;
+  const next = recovered.prepared;
+  const sameChat =
+    old.projectId === next.projectId &&
+    old.worktreeId === next.worktreeId &&
+    old.chatId === next.chatId &&
+    old.userMessageId === next.userMessageId;
+  removeQueuedHookChat(previous);
+  return Object.assign(
+    previous,
+    {
+      startCompletion: undefined,
+      startTransitionFailed: undefined,
+      policyHold: undefined,
+      approvalModeChosen: undefined,
+      problem: undefined,
+      claimId: undefined,
+      unsettled: undefined,
+      waits: undefined,
+      splitWaiting: undefined,
+      startRetry: undefined,
+      waitReason: undefined,
+      forceLocked: undefined,
+    },
+    recovered,
+    {
+      prepared: {
+        ...next,
+        ...(sameChat &&
+          old.botModeOrigins !== undefined && {
+            botModeOrigins: old.botModeOrigins,
+          }),
+        approvalMode: lessPermissiveApprovalMode(
+          recovered.prepared.approvalMode ?? 'ask',
+          previous.prepared.approvalMode ?? 'ask',
+        ),
+      },
+      revision: Math.max(previous.revision, recovered.revision),
+      latestEdit: previous.latestEdit,
+      latestModelUpdateSequence: previous.latestModelUpdateSequence,
+      pendingModelUpdateCount: previous.pendingModelUpdateCount,
+      pendingWriteCount: previous.pendingWriteCount,
+      writeChain: previous.writeChain,
+      cancelPending: previous.cancelPending,
+    },
+  );
+}
+
+function takeReplacedHookChat(
+  reservation: HookChatReservation,
+  ref: HookQueueEntryRef,
+): QueuedHookChatEntry | undefined {
+  reservation.replaces ??= queuedHookChats.find(
+    (entry) =>
+      !entry.cancelled &&
+      entry.queueId === ref.queueId &&
+      entry.operationId === ref.operationId,
+  );
+  if (reservation.replaces) removeQueuedHookChat(reservation.replaces);
+  return reservation.replaces;
+}
+
+function insertRecoveredChat(entry: QueuedHookChatEntry, order: number): void {
+  const index = queuedHookChats.findIndex(
+    (candidate) =>
+      candidate.recoveryOrder === undefined || candidate.recoveryOrder > order,
+  );
+  queuedHookChats.splice(index < 0 ? queuedHookChats.length : index, 0, entry);
+}
+
+let memoryReleaseQueueIds = new Set<string>();
+let memoryReleaseNextStartAtMs = 0;
+let memoryReleaseTimer: ReturnType<typeof setTimeout> | undefined;
+
+function waitForMemoryReleaseSlot(entry: QueuedHookChatEntry): boolean {
+  if (!memoryReleaseQueueIds.has(entry.queueId)) return false;
+  const waitMs = memoryReleaseNextStartAtMs - Date.now();
+  if (waitMs > 0) {
+    memoryReleaseTimer ??= setTimeout(() => {
+      memoryReleaseTimer = undefined;
+      scheduleDrain();
+    }, waitMs);
+    memoryReleaseTimer.unref();
+    return true;
+  }
+  memoryReleaseQueueIds.delete(entry.queueId);
+  memoryReleaseNextStartAtMs = Date.now() + MEMORY_RELEASE_STAGGER_MS;
+  return false;
+}
+
+function pruneMemoryReleaseQueueIds(): void {
+  if (memoryReleaseQueueIds.size === 0) return;
+  const queuedIds = new Set(
+    queuedHookChats
+      .filter((entry) => entry.cancelled !== true)
+      .map((entry) => entry.queueId),
+  );
+  for (const queueId of memoryReleaseQueueIds) {
+    if (!queuedIds.has(queueId)) memoryReleaseQueueIds.delete(queueId);
+  }
 }
 
 function scheduleDrain(): void {
   while (queuedHookChats[0]?.cancelled === true) {
     queuedHookChats.shift();
   }
+  if (isMemoryHoldActive()) return;
+  pruneMemoryReleaseQueueIds();
 
-  const blockedTargetKeys = new Set(
-    Array.from(recoveringHookChats.values(), (entry) => entry.targetKey),
-  );
+  const reservations = new Map<string, number>();
+  for (const {
+    targetKey,
+    recoveryOrder,
+    held,
+  } of recoveringHookChats.values()) {
+    if (!held)
+      reservations.set(
+        targetKey,
+        Math.min(reservations.get(targetKey) ?? Infinity, recoveryOrder),
+      );
+  }
+  const blockedTargetKeys = new Set<string>();
   let nextEntry: QueuedHookChatEntry | undefined;
   let nextEntryIndex = -1;
   for (let index = 0; index < queuedHookChats.length; index += 1) {
@@ -1428,7 +2039,16 @@ function scheduleDrain(): void {
     }
 
     const targetKey = getHookChatTargetKey(entry.prepared);
-    if (blockedTargetKeys.has(targetKey)) {
+    if (
+      entry.policyHold &&
+      (entry.startTransitionFailed || entry.coreCancelPending)
+    )
+      continue;
+    const reserved = reservations.get(targetKey);
+    if (
+      blockedTargetKeys.has(targetKey) ||
+      (reserved !== undefined && reserved < (entry.recoveryOrder ?? Infinity))
+    ) {
       continue;
     }
 
@@ -1440,11 +2060,11 @@ function scheduleDrain(): void {
       entry.coreCancelPending ||
       entry.startTransitionFailed ||
       entry.pendingWriteCount > 0 ||
+      entry.retryingForForce ||
+      entry.pendingRestriction !== undefined ||
+      entry.failedApprovalMode !== undefined ||
       entry.pendingModelUpdateCount > 0 ||
-      hasActiveChatTurnsForWorktree(
-        entry.prepared.projectId,
-        entry.prepared.worktreeId,
-      )
+      worktreeChatsWork(entry.prepared)
     ) {
       blockedTargetKeys.add(targetKey);
       continue;
@@ -1458,6 +2078,7 @@ function scheduleDrain(): void {
   if (!nextEntry || nextEntryIndex < 0) {
     return;
   }
+  if (waitForMemoryReleaseSlot(nextEntry)) return;
 
   queuedHookChats.splice(nextEntryIndex, 1);
 
@@ -1471,13 +2092,13 @@ function scheduleDrain(): void {
     .catch((error: unknown) => {
       // eslint-disable-next-line no-console
       console.error('[hook-chat] Failed to start queued hook chat:', error);
+      reportQueuedHookChatFailure(nextEntry, error);
     })
     .finally(() => {
-      // A cancelled start can fail while removing its persisted tab. Keep the
-      // entry until cancellation confirms cleanup so the close can be retried.
       if (!nextEntry.cancelled) {
         startingQueuedHookChats.delete(nextEntry.queueId);
       }
+      daemonWorktreeChats.changed(nextEntry.prepared);
       hookChatStartInProgressTargetKeys.delete(
         getHookChatTargetKey(nextEntry.prepared),
       );
@@ -1486,22 +2107,110 @@ function scheduleDrain(): void {
 }
 
 subscribeChatSessionActivity(() => {
-  for (const entry of queuedHookChats) entry.startTransitionFailed = false;
+  for (const entry of queuedHookChats)
+    if (!entry.policyHold) entry.startTransitionFailed = false;
   scheduleDrain();
 });
 
+const daemonWorktreeChats = createDaemonWorktreeChatWatch({
+  onIdle: () => scheduleDrain(),
+});
+
+function worktreeChatsWork(target: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}): boolean {
+  return (
+    hasActiveChatTurnsForWorktree(target.projectId, target.worktreeId) ||
+    daemonWorktreeChats.working(target)
+  );
+}
+
+subscribeMemoryHold(() => {
+  memoryReleaseQueueIds = isMemoryHoldActive()
+    ? new Set()
+    : new Set(queuedHookChats.map((entry) => entry.queueId));
+  memoryReleaseNextStartAtMs = 0;
+  if (memoryReleaseTimer !== undefined) {
+    clearTimeout(memoryReleaseTimer);
+    memoryReleaseTimer = undefined;
+  }
+  if (!isMemoryHoldActive()) scheduleDrain();
+});
+
 function replayQueuedHookChatPlaceholders(window: BrowserWindow | null): void {
+  for (const { held, entry } of recoveringHookChats.values()) {
+    if (!held) continue;
+    const shown = entry ? queuedPlaceholderEvent(entry) : held;
+    if (!sendToWindow(window, IPC_CHANNELS.chatHookTabStarted, shown)) return;
+  }
   for (const entry of queuedHookChats) {
     if (entry.cancelled || entry.operationId === undefined) continue;
-    const replayed = sendToWindow(
-      window,
-      IPC_CHANNELS.chatHookTabStarted,
-      queuedPlaceholderEvent(entry.prepared, entry.queueId),
-    );
-    if (!replayed) return;
+    if (!showWaitingPlaceholder(entry, window)) return;
   }
 }
-registerHookChatPlaceholderReplayer(replayQueuedHookChatPlaceholders);
+registerHookChatPlaceholderReplayer(
+  replayQueuedHookChatPlaceholders,
+  hasQueuedHookChat,
+);
+
+registerWaitingHookChats({
+  waiting: () =>
+    [
+      ...Array.from(recoveringHookChats.values()),
+      ...[...queuedHookChats, ...Array.from(startingQueuedHookChats.values())]
+        .filter(({ cancelled }) => !cancelled)
+        .map(({ prepared }) => prepared),
+    ].map(({ projectId, worktreeId }) => ({
+      projectId,
+      worktreeId: worktreeIdForSavedReference(projectId, worktreeId),
+    })),
+  tookOver: (operationId) => takenOverHookChats.has(operationId),
+});
+
+registerWaitingHookStop((target, stopMessage) => {
+  const entry =
+    findQueuedHookChatEntry(target) ??
+    Array.from(startingQueuedHookChats.values()).find(
+      ({ prepared }) =>
+        prepared.projectId === target.projectId &&
+        prepared.worktreeId === target.worktreeId &&
+        prepared.chatId === target.chatId,
+    );
+  if (!entry?.splitWaiting || entry.cancelled || !entry.operationId)
+    return undefined;
+  const { chatId, userMessageId } = entry.prepared;
+  if (entry.stoppingHook)
+    return { messageId: userMessageId, done: entry.stoppingHook };
+  entry.cancelPending = true;
+  const stop = async (): Promise<void> => {
+    if (!(await stopMessage(userMessageId)))
+      throw new Error('The waiting hook could not be stopped.');
+    await finishQueue(entry, 'cancelled');
+    entry.cancelled = true;
+    removeQueuedHookChat(entry);
+    startingQueuedHookChats.delete(entry.queueId);
+    if (entry.claimId)
+      await getHookChatClaims()
+        .recordNotAccepted(
+          entry.claimId,
+          { chatId, userMessageId },
+          'cancelled',
+        )
+        .catch((error: unknown) =>
+          logMainProcessWarn(
+            '[hook-chat] Could not close the stopped claim.',
+            error,
+          ),
+        );
+  };
+  entry.stoppingHook = stop().finally(() => {
+    entry.cancelPending = false;
+    entry.stoppingHook = undefined;
+    scheduleDrain();
+  });
+  return { messageId: userMessageId, done: entry.stoppingHook };
+});
 
 export async function waitForQueuedHookChatAdmission(
   queueId: string,
@@ -1524,8 +2233,76 @@ export async function flushPendingQueuedHookChatWrites(args: {
   await entry.writeChain.catch(() => undefined);
 }
 
+export function serializeQueuedHookChatInterfaceChange<T>(
+  args: { projectId: string; worktreeId: string; chatId: string },
+  change: () => Promise<T>,
+): Promise<T> {
+  const entry = findQueuedHookChatEntry(args);
+  if (!entry) return change();
+  return chainQueuedHookChatWrite(entry, async () => {
+    await entry.admission.catch(() => undefined);
+    return change();
+  });
+}
+
+async function forceOrJoinStart(
+  entry: QueuedHookChatEntry | undefined,
+  force: () => Promise<ForceQueuedHookChatResponse>,
+): Promise<ForceQueuedHookChatResponse> {
+  const result = await force();
+  if (result.forced || !entry) return result;
+  const outcome = await entry.startCompletion?.catch(() => undefined);
+  return {
+    forced:
+      outcome === 'already_started' ||
+      (entry.startExposed && !queuedHookChats.includes(entry)),
+  };
+}
+
+export async function withQueuedHookApprovalRetry(
+  queueId: string,
+  force: () => Promise<ForceQueuedHookChatResponse>,
+): Promise<ForceQueuedHookChatResponse> {
+  const entry =
+    queuedHookChats.find((row) => row.queueId === queueId) ??
+    startingQueuedHookChats.get(queueId);
+  if (!entry?.failedApprovalMode) return forceOrJoinStart(entry, force);
+  if (
+    entry.cancelled ||
+    entry.cancelPending ||
+    entry.coreCancelPending ||
+    entry.recovering ||
+    entry.pendingWriteCount ||
+    entry.retryingForForce
+  )
+    return { forced: false };
+  const { projectId, worktreeId, chatId } = entry.prepared;
+  assertWritableScope(projectId);
+  const mode = boundingApprovalMode(
+    projectId,
+    worktreeId,
+    chatId,
+    lessPermissiveApprovalMode(
+      settingsApprovalMode(entry) ?? 'ask',
+      entry.failedApprovalMode,
+    ),
+  );
+  entry.retryingForForce = true;
+  try {
+    void persistQueuedHookChat(entry, { approvalMode: mode, rollback: true });
+    await entry.writeChain;
+    if (entry.failedApprovalMode || entry.pendingRestriction)
+      return { forced: false };
+    return await forceOrJoinStart(entry, force);
+  } finally {
+    entry.retryingForForce = false;
+    scheduleDrain();
+  }
+}
+
 export async function forceQueuedHookChat(
   queueId: string,
+  forceRequestId?: string,
 ): Promise<ForceQueuedHookChatResponse> {
   const entryIndex = queuedHookChats.findIndex(
     (entry) => entry.queueId === queueId,
@@ -1539,6 +2316,11 @@ export async function forceQueuedHookChat(
     !entry ||
     entry.cancelled === true ||
     !entry.operationId ||
+    entry.pendingWriteCount > 0 ||
+    entry.pendingModelUpdateCount > 0 ||
+    entry.pendingRestriction !== undefined ||
+    entry.failedApprovalMode !== undefined ||
+    entry.forceLocked ||
     entry.recovering ||
     entry.cancelPending ||
     entry.coreCancelPending
@@ -1547,7 +2329,23 @@ export async function forceQueuedHookChat(
   }
 
   const targetKey = getHookChatTargetKey(entry.prepared);
-  if (hookChatStartInProgressTargetKeys.has(targetKey)) {
+  if (
+    hookChatStartInProgressTargetKeys.has(targetKey) ||
+    queuedHookChats
+      .slice(0, entryIndex)
+      .some(
+        (earlier) =>
+          earlier.recovering &&
+          !earlier.cancelled &&
+          getHookChatTargetKey(earlier.prepared) === targetKey,
+      ) ||
+    Array.from(recoveringHookChats.values()).some(
+      (waiting) =>
+        !waiting.held &&
+        waiting.targetKey === targetKey &&
+        waiting.recoveryOrder < (entry.recoveryOrder ?? Infinity),
+    )
+  ) {
     return { forced: false };
   }
 
@@ -1555,14 +2353,20 @@ export async function forceQueuedHookChat(
   hookChatStartInProgressTargetKeys.add(targetKey);
   startingQueuedHookChats.set(entry.queueId, entry);
   try {
-    const start = startQueuedHookChat(entry);
+    const start = startQueuedHookChat(entry, true, forceRequestId);
     entry.startCompletion = start;
     await start;
     return { forced: entry.startExposed };
+  } catch (error) {
+    reportQueuedHookChatFailure(entry, error);
+    if (entry.unsettled && !isHookRecordEnded(error))
+      throw unsettledStartError(error);
+    throw entry.startTransitionFailed ? waitingStartError(error) : error;
   } finally {
     if (!entry.cancelled) {
       startingQueuedHookChats.delete(entry.queueId);
     }
+    daemonWorktreeChats.changed(entry.prepared);
     hookChatStartInProgressTargetKeys.delete(targetKey);
     scheduleDrain();
   }
@@ -1580,22 +2384,110 @@ export function updateQueuedHookChatPlanMode(args: {
   }
 
   entry.prepared.planMode = args.enabled;
-  persistQueuedHookChat(entry);
+  void persistQueuedHookChat(entry, { setting: 'Plan' });
 }
 
-export function updateQueuedHookChatApprovalMode(args: {
-  projectId: string;
-  worktreeId: string;
-  chatId: string;
-  mode: ApprovalMode;
-}): void {
-  const entry = findQueuedHookChatEntry(args);
-  if (!entry) {
-    return;
-  }
+function newApprovalHolds(
+  settled: ApprovalMode | undefined,
+): NonNullable<QueuedHookChatEntry['approvalHolds']> {
+  let settle: (status: QueuedHookApprovalStatus | undefined) => void = () =>
+    undefined;
+  const settlement = new Promise<QueuedHookApprovalStatus | undefined>(
+    (resolve) => {
+      settle = resolve;
+    },
+  );
+  return { count: 0, settled, settlement, settle };
+}
 
-  entry.prepared.approvalMode = args.mode;
-  persistQueuedHookChat(entry);
+export function holdQueuedHookChatForApproval(
+  target: QueuedHookChatTarget & { mode: ApprovalMode },
+  liveMode: ApprovalMode | undefined,
+):
+  | {
+      readonly settlement: Promise<QueuedHookApprovalStatus | undefined>;
+      readonly confirmedMode: ApprovalMode | undefined;
+      readonly chatMayExist: boolean;
+      release(): Promise<void>;
+    }
+  | 'starting'
+  | undefined {
+  const entry = findQueuedHookChatEntry(target);
+  if (!entry) {
+    for (const starting of startingQueuedHookChats.values()) {
+      if (matchesHookChat(starting, target)) return 'starting';
+    }
+    for (const { projectId, chatId } of recoveringHookChats.values()) {
+      if (projectId === target.projectId && chatId === target.chatId)
+        return 'starting';
+    }
+    return undefined;
+  }
+  assertWritableScope(target.projectId);
+  rememberRestriction(
+    entry,
+    liveMode ? lessPermissiveApprovalMode(liveMode, target.mode) : target.mode,
+  );
+  const holds = (entry.approvalHolds ??= newApprovalHolds(
+    entry.prepared.approvalMode,
+  ));
+  holds.count += 1;
+  entry.pendingWriteCount += 1;
+  return {
+    settlement: holds.settlement,
+    chatMayExist: entry.startExposed || hookChatMayHaveStarted(entry.queueId),
+    get confirmedMode(): ApprovalMode | undefined {
+      return entry.prepared.approvalMode;
+    },
+    async release(): Promise<void> {
+      try {
+        const pending = entry.pendingRestriction;
+        if (holds.count === 1 && pending !== undefined && !pending.failed) {
+          await persistQueuedHookChat(entry, {
+            approvalMode: pending.mode,
+            canSave: () =>
+              !entry.cancelled &&
+              holds.count === 1 &&
+              entry.pendingRestriction === pending,
+          });
+        }
+      } finally {
+        holds.count -= 1;
+        if (holds.count === 0) {
+          entry.approvalHolds = undefined;
+          const setting = entry.deferredSettingRetry;
+          if (
+            setting &&
+            !entry.cancelled &&
+            !entry.cancelPending &&
+            !entry.coreCancelPending
+          )
+            void persistQueuedHookChat(entry, { setting, deferredRetry: true });
+          publishQueuedStatus(entry);
+          holds.settle(
+            entry.cancelled ? undefined : queuedApprovalStatus(entry),
+          );
+        }
+        entry.pendingWriteCount -= 1;
+        scheduleDrain();
+      }
+    },
+  };
+}
+
+export async function updateQueuedHookChatApprovalMode(
+  args: {
+    projectId: string;
+    worktreeId: string;
+    chatId: string;
+    mode: ApprovalMode;
+  },
+  options?: ApprovalSaveOptions,
+): Promise<void> {
+  const entry = findQueuedHookChatEntry(args);
+  if (!entry) return;
+  if (!options?.canSave) rememberRestriction(entry, args.mode);
+  await persistQueuedHookChat(entry, { approvalMode: args.mode, ...options });
 }
 
 export function updateQueuedHookChatThinkingLevel(args: {
@@ -1614,14 +2506,9 @@ export function updateQueuedHookChatThinkingLevel(args: {
     ...entry.prepared.modelConfig,
     thinkingLevel: args.level,
   };
-  persistQueuedHookChat(entry);
+  void persistQueuedHookChat(entry, { setting: 'thinking level' });
 }
 
-/**
- * Applies a speed command made on a queued hook chat's placeholder. An exact
- * `speed` is authoritative; otherwise the legacy boolean command replaces the
- * speed (true → Fast, false → Regular, including `false` on Ultra fast).
- */
 export function updateQueuedHookChatCodexFastMode(args: {
   projectId: string;
   worktreeId: string;
@@ -1637,9 +2524,7 @@ export function updateQueuedHookChatCodexFastMode(args: {
   const speed = args.speed ?? codexSpeedFromFastMode(args.enabled);
   entry.prepared.retainedCodexSpeed = speed;
   if (entry.prepared.executionHarness !== 'codex') {
-    // Non-Codex execution never requests a Codex speed; keep only the
-    // retained request for a later switch back to Codex.
-    persistQueuedHookChat(entry);
+    void persistQueuedHookChat(entry, { setting: 'speed' });
     return;
   }
   entry.prepared.modelConfig = {
@@ -1647,7 +2532,7 @@ export function updateQueuedHookChatCodexFastMode(args: {
     speed,
     fastMode: codexSpeedFastMode(speed),
   };
-  persistQueuedHookChat(entry);
+  void persistQueuedHookChat(entry, { setting: 'speed' });
 }
 
 export async function updateQueuedHookChatModel(args: {
@@ -1684,9 +2569,6 @@ export async function updateQueuedHookChatModel(args: {
           queuedEntry.prepared.thinkingLevel,
         )
       : queuedEntry.prepared.thinkingLevel;
-    // The retained request (not a non-Codex resolved `standard`) is the
-    // speed source, so Codex → other provider → Codex keeps the user's
-    // choice and a queued launch never silently changes speed.
     const retainedSpeed = queuedEntry.prepared.retainedCodexSpeed;
     const nextModelConfig = resolveProviderModelConfig(
       nextExecutionHarness,
@@ -1720,7 +2602,7 @@ export async function updateQueuedHookChatModel(args: {
     if (nextExecutionHarness === 'codex') {
       currentEntry.prepared.retainedCodexSpeed = nextModelConfig.speed;
     }
-    persistQueuedHookChat(currentEntry);
+    void persistQueuedHookChat(currentEntry, { setting: 'chat setup' });
   } finally {
     if (queuedEntry.pendingModelUpdateCount > 0) {
       queuedEntry.pendingModelUpdateCount -= 1;
@@ -1745,7 +2627,7 @@ export function updateQueuedHookChatPluginSelections(args: {
   if (typeof args.deferredToolsAllowed === 'boolean') {
     entry.prepared.deferredToolsAllowed = args.deferredToolsAllowed;
   }
-  persistQueuedHookChat(entry);
+  void persistQueuedHookChat(entry, { setting: 'tools' });
 }
 
 type LaunchHookChatArgs = {
@@ -1753,16 +2635,14 @@ type LaunchHookChatArgs = {
   projectId: string;
   worktreeId: string;
   action: ChatHookAction;
+  actions: HookDescriptor['actions'];
+  definitionSource?: HookDescriptor['definitionSource'];
   prompt: string;
   interpolateText?: (text: string) => string;
   triggerName: string;
+  hookSource?: WaitingHookSource;
+  botModeOrigins?: StoredBotModeOrigins;
   getWindow: () => BrowserWindow | null;
-  /**
-   * For multi-repo workspaces: the child repo whose checkout should be the
-   * agent's working directory. Set when the hook fired on a child repo
-   * (`HookDescriptor.target === 'workspace-repo'`); leave undefined for
-   * workspace-root and single-repo hooks.
-   */
   selectedRepoId?: string;
 };
 
@@ -1820,7 +2700,7 @@ async function recordedQueueLaunch(
   return { status: 'removed', chatId: ids.chatId };
 }
 
-async function launchHookChatWithScopeLease(
+async function launchAdmittedHookChat(
   args: LaunchHookChatArgs,
 ): Promise<HookChatLaunchResult> {
   const ids = hookChatIds(args.identity);
@@ -1839,21 +2719,30 @@ async function launchHookChatWithScopeLease(
   if (preparedQueued) return preparedQueued;
   const preparedInFlight = inFlightHookChatLaunch(ids.chatId);
   if (preparedInFlight) return preparedInFlight;
-  if (recorded) return { status: 'already_started', chatId: ids.chatId };
+  if (recorded?.state === 'accepted')
+    return { status: 'already_started', chatId: ids.chatId };
+  if (recorded?.state === 'not_accepted' || recorded?.state === 'expired')
+    return { status: 'removed', chatId: ids.chatId };
+  await admitHookChatOnDaemon(prepared, daemonHookChatTab);
+  if (isMemoryHoldActive())
+    return {
+      status: 'queued',
+      chatId: ids.chatId,
+      queueId: await queuePreparedHookChat(prepared),
+    };
   if (args.action.allowChatConcurrency === true) {
     startingHookChatIds.add(ids.chatId);
     try {
-      return toLaunchResult(
-        await startPreparedHookChat(prepared, { activateTab: false }),
-        ids.chatId,
-      );
+      return await startSavedHookChat(prepared);
     } finally {
       startingHookChatIds.delete(ids.chatId);
+      daemonWorktreeChats.changed(prepared);
     }
   }
+  await daemonWorktreeChats.refresh(prepared);
   if (
     isHookChatStartInProgressForTarget(prepared) ||
-    hasActiveChatTurnsForWorktree(prepared.projectId, prepared.worktreeId) ||
+    worktreeChatsWork(prepared) ||
     hasQueuedHookChatForTarget(prepared)
   )
     return {
@@ -1864,12 +2753,10 @@ async function launchHookChatWithScopeLease(
   hookChatStartInProgressTargetKeys.add(getHookChatTargetKey(prepared));
   startingHookChatIds.add(ids.chatId);
   try {
-    return toLaunchResult(
-      await startPreparedHookChat(prepared, { activateTab: false }),
-      ids.chatId,
-    );
+    return await startSavedHookChat(prepared);
   } finally {
     startingHookChatIds.delete(ids.chatId);
+    daemonWorktreeChats.changed(prepared);
     hookChatStartInProgressTargetKeys.delete(getHookChatTargetKey(prepared));
     scheduleDrain();
   }
@@ -1893,10 +2780,7 @@ export async function launchHookChat(
       ? { status: 'already_started', chatId }
       : result;
   }
-  const launch = getChatStateService().runWithScopeActivity(
-    { projectId: args.projectId, worktreeId: args.worktreeId },
-    () => launchHookChatWithScopeLease(args),
-  );
+  const launch = launchAdmittedHookChat(args);
   pendingHookChatLaunches.set(chatId, launch);
   try {
     return await launch;
@@ -1912,138 +2796,248 @@ export function registerHookChatQueueHost(
 ): void {
   if (hookChatQueueHostRegistered) return;
   hookChatQueueHostRegistered = true;
-  const host: HookQueueHost = {
+  const recoveryTarget = async (
+    ref: HookQueueEntryRef,
+    payload: QueuedHookChatPayload,
+  ): Promise<{ worktreeId: string | undefined; signal: AbortSignal }> => {
+    const reservation = recoveringHookChats.get(ref.queueId);
+    if (!reservation || reservation.operationId !== ref.operationId)
+      throw new OperationRecoveryUnavailableError(
+        'The hook reservation is unavailable.',
+      );
+    const signal = AbortSignal.any([
+      reservation.abort.signal,
+      hookShutdownSignal,
+      ...(ref.recoverySignal ? [ref.recoverySignal] : []),
+    ]);
+    const worktreeId = await queuedHookChatTarget(
+      payload,
+      ref.operation.scope,
+      signal,
+    );
+    signal.throwIfAborted();
+    if (worktreeId) {
+      if (reservation.verified && reservation.worktreeId !== worktreeId)
+        return { worktreeId: undefined, signal };
+      reservation.verified = true;
+      reservation.worktreeId = worktreeId;
+      reservation.targetKey = `${reservation.projectId}/${worktreeId}`;
+    }
+    return { worktreeId, signal };
+  };
+  const host: Omit<HookQueueHost, 'reconcile'> = {
     reserve(ref): void {
       const { workspaceId, worktreeId, chatId } = ref.operation.scope;
       if (!workspaceId || !worktreeId || !chatId)
         throw new Error('The queued hook chat names no worktree or chat.');
+      const target = worktreeIdForSavedReference(workspaceId, worktreeId);
+      takenOverHookChats.add(ref.operationId);
+      const previous = recoveringHookChats.get(ref.queueId);
+      if (previous && previous.operationId !== ref.operationId) return;
+      previous?.abort.abort();
+      const awaiting = queuedHookChats.find(
+        (entry) =>
+          entry.recoveryOrder !== undefined &&
+          entry.queueId === ref.queueId &&
+          entry.operationId === ref.operationId,
+      );
+      if (
+        startingQueuedHookChats.has(ref.queueId) ||
+        awaiting?.coreCancelPending ||
+        awaiting?.startExposed
+      )
+        return;
+      if (awaiting) removeQueuedHookChat(awaiting);
+      const same =
+        previous?.operationId === ref.operationId ? previous : undefined;
       recoveringHookChats.set(ref.queueId, {
-        targetKey: `${workspaceId}/${worktreeId}`,
+        held:
+          same?.held ??
+          (awaiting?.forceLocked
+            ? queuedPlaceholderEvent(awaiting)
+            : undefined),
+        entry: same?.entry,
+        statusOrder: same?.statusOrder ?? awaiting?.statusOrder,
+        replaces: same?.replaces ?? awaiting,
+        authority: same?.authority ?? awaiting?.recovery?.authority,
+        projectId: workspaceId,
+        worktreeId: target,
+        targetKey: `${workspaceId}/${target}`,
         chatId,
         operationId: ref.operationId,
-        recoveryOrder: nextRecoveryOrder++,
+        recoveryOrder:
+          same?.recoveryOrder ?? awaiting?.recoveryOrder ?? nextRecoveryOrder++,
         abort: new AbortController(),
-        cancelled: false,
       });
     },
     release(ref): void {
-      recoveringHookChats.delete(ref.queueId);
+      const reservation = recoveringHookChats.get(ref.queueId);
+      if (reservation?.operationId === ref.operationId) {
+        reservation.abort.abort();
+        recoveringHookChats.delete(ref.queueId);
+      }
       scheduleDrain();
     },
     async resume(ref, saved, released) {
       const reservation = recoveringHookChats.get(ref.queueId);
-      if (!reservation || reservation.cancelled)
-        return {
-          status: 'invalidated',
-          message: 'This queued hook chat was cancelled.',
-        };
+      if (!reservation)
+        throw new OperationRecoveryUnavailableError(
+          'The hook reservation is unavailable.',
+        );
       const payload = parseQueuedHookChatPayload(saved.payload);
-      if (!payload)
+      if (
+        !payload ||
+        payload.identity.operationId !== saved.runOperationId ||
+        payload.identity.actionIndex !== saved.actionIndex ||
+        payload.ids.queueId !== ref.queueId
+      )
         return {
           status: 'invalidated',
           message:
             "This queued hook work's saved details could not be read, so it was not run.",
         };
-      if (!queuedHookChatScopeMatches(payload, ref.operation.scope))
+      const { worktreeId, signal } = await recoveryTarget(ref, payload);
+      if (!worktreeId)
         return {
           status: 'invalidated',
           message: QUEUED_HOOK_CHAT_SCOPE_MISMATCH,
         };
+      const operation = {
+        ...ref.operation,
+        scope: { ...ref.operation.scope, worktreeId },
+      };
+      if (reservation.entry && reservation.entry.revision < saved.revision) {
+        reservation.replaces = reservation.entry;
+        reservation.entry = undefined;
+      }
+      const waiting = reservation.entry;
+      const details: QueuedHookChatPayload = waiting?.prepared ?? payload;
+      const hold = (error: unknown): never => {
+        signal.throwIfAborted();
+        const replaced = takeReplacedHookChat(reservation, ref);
+        if (!reservation.entry && !hookChatMayHaveStarted(ref.queueId)) {
+          const fresh: QueuedHookChatEntry = {
+            ...newQueuedHookChatEntry({ ...payload, worktreeId, getWindow }),
+            operationId: ref.operationId,
+            revision: saved.revision,
+          };
+          reservation.entry = replaced
+            ? resumeQueuedHookChat(replaced, fresh)
+            : fresh;
+          reservation.replaces = undefined;
+        }
+        const { entry } = reservation;
+        reservation.statusOrder =
+          Math.max(reservation.statusOrder ?? -1, entry?.statusOrder ?? -1) + 1;
+        if (entry)
+          Object.assign(entry, {
+            statusOrder: reservation.statusOrder,
+            waitReason: recoveryWaitReason(error),
+            forceLocked: true,
+          } satisfies Partial<QueuedHookChatEntry>);
+        reservation.held = entry
+          ? queuedPlaceholderEvent(entry)
+          : waitingPlaceholderEvent(
+              { ...payload, worktreeId, getWindow },
+              {
+                queueId: ref.queueId,
+                statusOrder: reservation.statusOrder,
+                approvalMode: replaced
+                  ? replaced.prepared.approvalMode
+                  : payload.approvalMode,
+                reason: recoveryWaitReason(error),
+              },
+              true,
+            );
+        sendToWindow(
+          getWindow(),
+          IPC_CHANNELS.chatHookTabStarted,
+          reservation.held,
+        );
+        scheduleDrain();
+        throw error;
+      };
       const valid = await revalidateQueuedHookWork(
-        ref.operation,
+        operation,
         saved.actionIndex,
         'chat',
-        reservation.abort.signal,
-      );
+        signal,
+        payload.prompt,
+      ).catch(hold);
+      signal.throwIfAborted();
       if (valid.status === 'invalidated') return valid;
       if (valid.action.type !== 'chat')
+        return hold(
+          new OperationRecoveryUnavailableError(
+            "Couldn't identify the original chat action.",
+          ),
+        );
+      const executionContext = recoveredAccount(payload, valid.action);
+      if (executionContext === undefined)
         return {
           status: 'invalidated',
-          message:
-            "This hook's action changed, so the queued work was not run.",
+          message: QUEUED_HOOK_CHAT_SCOPE_MISMATCH,
         };
-      const [approvalMode, hookPlugins, referencedPlugins] = await Promise.all([
-        deriveQueuedHookChatApprovalMode(
-          payload.projectId,
-          valid.action.approvalMode,
-        ),
-        resolveHookChatPluginSelections(
-          payload.executionHarness,
-          valid.action.plugins,
-          valid.action.pluginSelections,
-        ),
-        resolveConfiguredPrompt({
-          projectId: payload.projectId,
-          worktreeId: worktreeIdForSavedReference(
-            payload.projectId,
-            payload.worktreeId,
-          ),
-          providerType: payload.providerType,
-          executionHarness: payload.executionHarness,
-          selectedRepoId: payload.selectedRepoId,
-          prompt: valid.action.prompt,
-          promptReferences: valid.action.promptReferences,
-        }).then(
-          (resolved) => resolved.referencedPluginSelections,
-          () => undefined,
-        ),
-      ]);
-      const authority = narrowResumedHookChat(payload, {
-        approvalMode,
-        pluginSelections: referencedPlugins
-          ? mergePluginSelections(hookPlugins.selections, referencedPlugins)
-          : hookPlugins.selections,
-        deferredToolsAllowed: undefined,
-      });
-      if (
-        reservation.cancelled ||
-        reservation.abort.signal.aborted ||
-        !recoveringHookChats.has(ref.queueId)
-      )
-        return {
-          status: 'invalidated',
-          message: 'This queued hook chat was cancelled.',
-        };
-      if (!resolveKnownModel(payload.model))
-        return {
-          status: 'model_unavailable',
-        };
-      const entry: QueuedHookChatEntry = {
-        queueId: ref.queueId,
-        prepared: {
-          ...payload,
-          ...authority,
-          // Saved before the UUID switch, it names the worktree by its old ID.
-          worktreeId: worktreeIdForSavedReference(
-            payload.projectId,
-            payload.worktreeId,
-          ),
-          getWindow,
-        },
+      const current = await recoveredChatAuthority(
+        details,
+        worktreeId,
+        valid.action,
+        'resume',
+      ).catch(hold);
+      signal.throwIfAborted();
+      const authority = narrowResumedHookChat(
+        details,
+        reservation.authority
+          ? narrowResumedHookChat(reservation.authority, current)
+          : current,
+      );
+      if (isModelUnavailable(details.model))
+        return hold(
+          new OperationRecoveryUnavailableError(MODEL_UNAVAILABLE_REASON),
+        );
+      const resumed = {
         operationId: ref.operationId,
+        replayOf: { ...payload, executionContext },
+        recovery: { operation, authority },
         admission: Promise.resolve(),
         recovering: true,
         recoveryOrder: reservation.recoveryOrder,
-        revision: saved.revision,
-        cancelled: false,
-        startExposed: false,
-        latestModelUpdateSequence: 0,
-        pendingModelUpdateCount: 0,
-        pendingWriteCount: 0,
-        writeChain: Promise.resolve(),
-        persistFailed: false,
-        cancelPending: false,
-      };
-      const index = queuedHookChats.findIndex(
-        (candidate) =>
-          candidate.recoveryOrder === undefined ||
-          candidate.recoveryOrder > reservation.recoveryOrder,
-      );
-      queuedHookChats.splice(
-        index < 0 ? queuedHookChats.length : index,
-        0,
-        entry,
-      );
+        waitReason: undefined,
+        forceLocked: undefined,
+        ...(reservation.held &&
+          hookChatMayHaveStarted(ref.queueId) && {
+            forceLocked: true as const,
+            waitReason: 'Waiting to check whether this chat already started.',
+          }),
+      } satisfies Partial<QueuedHookChatEntry>;
+      const replaced = waiting
+        ? undefined
+        : takeReplacedHookChat(reservation, ref);
+      let entry: QueuedHookChatEntry;
+      if (waiting) {
+        Object.assign(waiting.prepared, authority, { executionContext });
+        entry = Object.assign(waiting, resumed);
+      } else {
+        const recovered: QueuedHookChatEntry = {
+          ...newQueuedHookChatEntry({
+            ...payload,
+            ...authority,
+            executionContext,
+            worktreeId,
+            getWindow,
+          }),
+          ...resumed,
+          savedApprovalMode: payload.approvalMode,
+          revision: saved.revision,
+        };
+        entry = replaced
+          ? resumeQueuedHookChat(replaced, recovered)
+          : recovered;
+      }
+      if (waiting || replaced || reservation.statusOrder !== undefined)
+        entry.statusOrder =
+          Math.max(entry.statusOrder ?? 0, reservation.statusOrder ?? 0) + 1;
+      insertRecoveredChat(entry, reservation.recoveryOrder);
       recoveringHookChats.delete(ref.queueId);
       void released.then(() => {
         entry.recovering = false;
@@ -2052,42 +3046,30 @@ export function registerHookChatQueueHost(
       replayQueuedHookChatPlaceholders(getWindow());
       return { status: 'queued' };
     },
-    async reconcile(_ref, saved) {
-      const payload = parseQueuedHookChatPayload(saved.payload);
-      if (!payload) return { status: 'lost' };
-      try {
-        const claim = await getHookChatClaims().lookup({
-          runOperationId: payload.identity.operationId,
-          chatId: payload.chatId,
-          userMessageId: payload.userMessageId,
-          scope: {
-            workspaceId: payload.projectId,
-            worktreeId: payload.worktreeId,
-          },
-        });
-        return claim
-          ? {
-              status: 'started',
-              outcome: {
-                kind: 'chat',
-                chatId: payload.chatId,
-                result: 'started',
-              },
-            }
-          : { status: 'not_started' };
-      } catch {
-        return { status: 'lost' };
-      }
-    },
     cancelled(ref): void {
       const waiting = queuedHookChats.find(
-        (entry) => entry.queueId === ref.queueId,
+        (entry) =>
+          entry.queueId === ref.queueId &&
+          entry.operationId === ref.operationId,
       );
       if (waiting) {
         waiting.cancelled = true;
         removeQueuedHookChat(waiting);
       }
-      recoveringHookChats.delete(ref.queueId);
+      const reservation = recoveringHookChats.get(ref.queueId);
+      if (reservation?.operationId === ref.operationId) {
+        reservation.abort.abort();
+        for (const row of [reservation.entry, reservation.replaces])
+          if (row) row.cancelled = true;
+        recoveringHookChats.delete(ref.queueId);
+      }
+      const started = cancelledStarts.get(ref.queueId);
+      if (started?.operationId === ref.operationId)
+        cancelledStarts.delete(ref.queueId);
+      const ended =
+        waiting ??
+        (started?.operationId === ref.operationId ? started : undefined);
+      if (ended) endCancelledClaim(ended);
       scheduleDrain();
       const { workspaceId, worktreeId, chatId } = ref.operation.scope;
       if (!workspaceId || !worktreeId || !chatId) return;
@@ -2100,15 +3082,17 @@ export function registerHookChatQueueHost(
     },
     async cancel(ref): Promise<void> {
       const reservation = recoveringHookChats.get(ref.queueId);
-      if (reservation) {
-        reservation.cancelled = true;
+      if (reservation?.operationId === ref.operationId) {
         reservation.abort.abort();
+        if (reservation.held) return;
         recoveringHookChats.delete(ref.queueId);
         scheduleDrain();
         return;
       }
       const waiting = queuedHookChats.find(
-        (entry) => entry.queueId === ref.queueId,
+        (entry) =>
+          entry.queueId === ref.queueId &&
+          entry.operationId === ref.operationId,
       );
       if (waiting) {
         waiting.coreCancelPending = true;
@@ -2124,18 +3108,13 @@ export function registerHookChatQueueHost(
         starting.coreCancelPending = true;
         try {
           await starting.startCompletion;
-        } catch {
-          await rollbackHookChatTab({
-            projectId: starting.prepared.projectId,
-            worktreeId: starting.prepared.worktreeId,
-            chatId: starting.prepared.chatId,
-          });
-        }
+        } catch {}
         startingQueuedHookChats.delete(ref.queueId);
+        cancelledStarts.set(ref.queueId, starting);
       }
     },
-    forceStart(ref): Promise<{ forced: boolean }> {
-      return forceQueuedHookChat(ref.queueId);
+    forceStart(ref, requestId): Promise<{ forced: boolean }> {
+      return forceQueuedHookChat(ref.queueId, requestId);
     },
     syncChatEdit(ref, update): boolean {
       if (
@@ -2162,5 +3141,12 @@ export function registerHookChatQueueHost(
       return true;
     },
   };
-  getHookQueue().registerHost('chat', host);
+  getHookQueue().registerHost(
+    'chat',
+    withDaemonHookChatRecovery(host, {
+      getWindow,
+      parse: parseQueuedHookChatPayload,
+      recoveryTarget,
+    }),
+  );
 }

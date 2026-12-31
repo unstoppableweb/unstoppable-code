@@ -10,17 +10,6 @@ import {
   type ClaudeLaunchPlatform,
 } from './types';
 
-/*
- * A daemon Claude worker's CLI args (CAN-9909 B3a-v2): built only from a
- * closed, typed option set; no caller argv passes through. Every value-bearing
- * flag is one `--option=value` token, and every value that starts with `-`
- * (or holds a NUL) is refused, so no value can read as a flag to Commander or
- * to Claude's raw `process.argv` scans (`--bare`, `--safe-mode`, `--settings`).
- * Flags not in this schema (`--bare`, `--safe-mode`, `--add-dir`,
- * `--plugin-dir`, `--args-from-env`, `--dangerously-skip-permissions`, ...)
- * cannot be emitted.
- */
-
 export const CLAUDE_WORKER_EFFORT_LEVELS = [
   'low',
   'medium',
@@ -35,9 +24,7 @@ export const CLAUDE_WORKER_PERMISSION_MODES = [
   'acceptEdits',
 ] as const;
 
-/** A built-in tool name (`--tools`). */
 const TOOL_NAME = /^[A-Za-z][A-Za-z0-9_:-]{0,127}$/;
-/** A permission rule (`Bash(git *)`, `mcp__server__tool`); never a flag. */
 const TOOL_RULE = /^[A-Za-z][^\0\r\n,]{0,511}$/;
 const MAX_TURNS = 10_000;
 
@@ -47,14 +34,11 @@ export interface ClaudeWorkerCliOptions {
   readonly mcpConfigPath: string;
   readonly permission?: ClaudeLaunchPermission;
   readonly maxTurns?: number;
-  /** A UUID: `--resume` when resuming, else `--session-id`. */
   readonly sessionId: string;
   readonly resumeExistingSession: boolean;
   readonly model?: string;
   readonly effort?: string;
-  /** Empty omits the flag. */
   readonly appendSystemPrompt?: string;
-  /** The first user message, after `--`; empty omits it. */
   readonly initialPrompt?: string;
 }
 
@@ -94,7 +78,6 @@ function list(value: unknown, item: RegExp, what: string): readonly string[] {
   return value as readonly string[];
 }
 
-/** Free text (a prompt): no NUL, and never flag-shaped. */
 function prose(value: unknown, what: string): string | undefined {
   if (value === undefined || value === '') return undefined;
   if (
@@ -106,10 +89,6 @@ function prose(value: unknown, what: string): string | undefined {
   return value;
 }
 
-/**
- * The worker's argv. Throws ClaudeWorkerLaunchRefusedError
- * ('invalid_option_value') for any value outside the schema.
- */
 export function buildClaudeWorkerArgs(
   options: ClaudeWorkerCliOptions,
 ): string[] {
@@ -118,7 +97,6 @@ export function buildClaudeWorkerArgs(
     `--settings=${path(options, options.settingsPath, 'settings path')}`,
     `--mcp-config=${path(options, options.mcpConfigPath, 'MCP config path')}`,
     '--strict-mcp-config',
-    // No ambient settings source: a worker refuses them (B3b admits them).
     '--setting-sources=',
     `--managed-settings=${JSON.stringify(claudeManagedSettingsGuard())}`,
   ];
@@ -130,14 +108,12 @@ export function buildClaudeWorkerArgs(
       refuse('permission mode');
     args.push(`--permission-mode=${permission.permissionMode}`);
   }
-  // `--tools=` (empty) disables every built-in tool: a no-tools posture.
   if (permission.tools !== undefined)
     args.push(`--tools=${list(permission.tools, TOOL_NAME, 'tool').join(',')}`);
   if (permission.allowedTools !== undefined) {
     const allowed = list(permission.allowedTools, TOOL_RULE, 'allowed tool');
     if (allowed.length > 0) args.push(`--allowedTools=${allowed.join(',')}`);
   }
-  // Only an absent deny list is empty; an explicit `null` is refused.
   const disallowed =
     permission.disallowedTools === undefined
       ? []

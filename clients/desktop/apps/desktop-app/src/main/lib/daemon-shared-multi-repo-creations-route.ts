@@ -32,10 +32,6 @@ function assertDesktopOrPairedCaller(caller: CanopyCallerDescriptor): void {
   }
 }
 
-/**
- * Desktop route entry point for `org-projects:shared-multi-repo-get-creation`
- * (CAN-9912), wired from `apps/desktop-app/src/main/ipc/org-shared-multi-repo.ts`.
- */
 export async function getDaemonSharedMultiRepoCreation(
   caller: CanopyCallerDescriptor,
   params: { readonly creationKey: string },
@@ -47,10 +43,6 @@ export async function getDaemonSharedMultiRepoCreation(
   return query(params.creationKey);
 }
 
-/**
- * Desktop route entry point for `org-projects:shared-multi-repo-list-creations`
- * (CAN-9912), wired from `apps/desktop-app/src/main/ipc/org-shared-multi-repo.ts`.
- */
 export async function listDaemonSharedMultiRepoCreations(
   caller: CanopyCallerDescriptor,
   params: { readonly limit?: number },

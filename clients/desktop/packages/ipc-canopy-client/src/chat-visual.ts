@@ -1,9 +1,3 @@
-/**
- * `chat.readVisual` over `chat:read-visual` (CAN-7432): one raw byte range of
- * a chat visual. The computer checks the reference's hash, size and archive
- * scope; this side rejects a reply of the wrong shape or one longer than the
- * requested range before the shared reader verifies the bytes.
- */
 import type { QueryMap } from '@canopy/app-core';
 import {
   CoreChatVisualReadResultSchema,

@@ -11,11 +11,9 @@ import type { OpenCodePromptRunnerRequest } from '@canopy/execution-engine/node/
 export interface CliOpenCodeOwner {
   owner: WorkOwner;
   organizationProjectId?: string;
-  /** Includes the persisted binding generation, so a transfer ends the turn. */
   binding: string;
 }
 
-/** Authority read: malformed bindings never become Personal. */
 export async function readCliOpenCodeOwner(
   request: Pick<OpenCodePromptRunnerRequest, 'projectId' | 'executionContext'>,
 ): Promise<CliOpenCodeOwner> {

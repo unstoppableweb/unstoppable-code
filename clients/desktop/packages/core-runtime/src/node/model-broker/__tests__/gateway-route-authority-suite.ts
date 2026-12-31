@@ -35,18 +35,8 @@ import {
   type DaemonGatewayDeviceUseReader,
 } from '../gateway-route-authority';
 
-/*
- * CAN-10600 (G-4a-2): the daemon's gateway route authority over its own
- * gateway index, and the gateway routes' child configuration. The index
- * itself is held to main's by the equivalence fixture in desktop-shared;
- * this pins what the broker's route reads answer from it. Registered as a
- * fixture of the vault conformance golden, which calls it.
- */
-
 const ACCOUNT_ID = 'acct-gateway-index-10600';
-/** Enforces its gateway and a model policy. */
 const ORG_A = '11111111-1111-4111-8111-111111111111';
-/** Enforces a model policy only. */
 const ORG_B = '55555555-5555-4555-8555-555555555555';
 const PERSONAL = '22222222-2222-4222-8222-222222222222';
 const DEVICE = '33333333-3333-4333-8333-333333333333';
@@ -118,13 +108,11 @@ const policyRow = (
 interface AccountOptions {
   readonly accountId?: string;
   readonly personalOrganization?: boolean;
-  /** The account's Personal gateway, when on. */
   readonly personalGateway?: { readonly enforced: boolean };
   readonly settings?: readonly Record<string, unknown>[];
   readonly entry?: Record<string, unknown>;
 }
 
-/** A's LiteLLM default and its Bob gateway, and B's policy, which reviewed only Sonnet. */
 function defaultSettings(
   aPolicies: readonly Record<string, unknown>[] = [policyRow([])],
 ): Record<string, unknown>[] {
@@ -362,7 +350,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
 
     it("routes an organization's own gateway and refuses what main's index no longer routes", async () => {
       expect((await read(world, accountQuery())).kind).toBe('routed');
-      // The other named gateway of the same organization routes too.
       expect(
         (
           await read(
@@ -371,21 +358,18 @@ export function registerGatewayRouteAuthoritySuite(): void {
           )
         ).kind,
       ).toBe('routed');
-      // A gateway the organization no longer lists.
       expect(
         await read(
           world,
           accountQuery({ gatewayId: '99999999-9999-4999-8999-999999999999' }),
         ),
       ).toEqual({ kind: 'refused', reason: 'gateway-unavailable' });
-      // Its URL moved since launch.
       expect(
         await read(
           world,
           accountQuery({ baseUrl: 'https://moved.example.test' }),
         ),
       ).toEqual({ kind: 'refused', reason: 'endpoint-changed' });
-      // Another account signed in, or nobody is.
       expect(
         await read(
           { ...world, cloud: verified(account({ accountId: 'acct-other' })) },
@@ -398,7 +382,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
       expect(
         await read({ ...world, cloud: { kind: 'inactive' } }, accountQuery()),
       ).toEqual({ kind: 'refused', reason: 'account-changed' });
-      // An unreadable account refuses; there is no marker to fall back on.
       expect(
         await read(
           { ...world, cloud: { kind: 'unavailable', reason: 'busy' } },
@@ -408,7 +391,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
     });
 
     it('refuses by the owner rule and the gateway requirement, never routing work to another owner', async () => {
-      // Organization B's work never runs on A's gateway, nor Personal work.
       for (const owner of [
         { kind: 'organization', organizationId: ORG_B } as const,
         PERSONAL_OWNER,
@@ -417,7 +399,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
           kind: 'refused',
           reason: 'gateway-unavailable',
         });
-      // An organization whose gateway policy didn't parse is blocked.
       const unreadable = account({
         settings: [
           {
@@ -434,8 +415,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
       expect(
         await read({ ...world, cloud: verified(unreadable) }, accountQuery()),
       ).toEqual({ kind: 'refused', reason: 'gateway-unavailable' });
-      // Another organization's unreadable gateway blocks A's work too, as
-      // main's requirement blocks every organization's on an unreadable account.
       const otherUnreadable = account({
         settings: [
           ...defaultSettings(),
@@ -460,8 +439,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
     });
 
     it("governs a gateway model by its slug, exempting the gateway's own organization", async () => {
-      // A enforces a policy that reviewed nothing and its gateway: its own
-      // models still run. B's union policy reviewed only Sonnet.
       const union = routed(await read(world, accountQuery()));
       expect(union.modelPolicy(governed('sonnet'), 'admission', SONNET)).toBe(
         'allowed',
@@ -472,14 +449,12 @@ export function registerGatewayRouteAuthoritySuite(): void {
       expect(union.modelPolicy(governed('opus'), 'presentation', OPUS)).toBe(
         'blocked',
       );
-      // Under the owner's scope, only A's policy applies, and it is exempt.
       const owner = routed(
         await read(world, accountQuery({ policyScope: 'owner' })),
       );
       expect(owner.modelPolicy(governed('opus'), 'admission', OPUS)).toBe(
         'allowed',
       );
-      // Without the exemption, A's own policy would block every gateway model.
       expect(
         evaluateCloudModelPolicy({
           read: world.cloud,
@@ -488,7 +463,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
           governedModelId: OPUS,
         }).kind,
       ).toBe('blocked');
-      // B's denial still blocks a slug B reviewed, A's exemption aside.
       const denied = verified(
         account({
           settings: defaultSettings().map((setting) =>
@@ -503,7 +477,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
           await read({ ...world, cloud: denied }, accountQuery()),
         ).modelPolicy(governed('sonnet'), 'admission', SONNET),
       ).toBe('blocked');
-      // A policy snapshot that can't be trusted blocks every model.
       const unknown = verified(
         account({ entry: { modelPolicyEnforcementUnavailable: true } }),
       );
@@ -516,7 +489,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
 
     it("refuses a model the route's gateway doesn't serve", async () => {
       const litellm = routed(await read(world, accountQuery()));
-      // Bob's model, the bare id, Ollama, another organization's id, unknown.
       for (const [id, slug] of [
         [governed('bob-opus'), 'bob/opus'],
         ['sonnet', SONNET],
@@ -550,8 +522,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
     });
 
     it('refuses a governed id the catalog remapped away from the slug launch bound', async () => {
-      // Launch bound `opus@A` to OPUS, which B's union policy blocks; the
-      // gateway now maps `opus` to Sonnet, which B reviewed.
       const remapped = verified(
         account({
           settings: defaultSettings().map((setting) =>
@@ -570,14 +540,12 @@ export function registerGatewayRouteAuthoritySuite(): void {
       const route = routed(
         await read({ ...world, cloud: remapped }, accountQuery()),
       );
-      // The route still forwards OPUS for it: refused, under either mode.
       expect(route.modelPolicy(governed('opus'), 'admission', OPUS)).toBe(
         'blocked',
       );
       expect(route.modelPolicy(governed('opus'), 'presentation', OPUS)).toBe(
         'blocked',
       );
-      // Even where no policy would block the bound slug.
       const owner = routed(
         await read(
           { ...world, cloud: remapped },
@@ -587,7 +555,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
       expect(owner.modelPolicy(governed('opus'), 'admission', OPUS)).toBe(
         'blocked',
       );
-      // A route launched on the new mapping is judged by its slug.
       expect(route.modelPolicy(governed('opus'), 'admission', SONNET)).toBe(
         'allowed',
       );
@@ -608,7 +575,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
       expect(
         await read(personalWorld(false, optOuts(PERSONAL)), personalQuery()),
       ).toEqual({ kind: 'refused', reason: 'opted-out' });
-      // Not composed, or unreadable: an opt-out can't be ruled out.
       expect(await read(personalWorld(false), personalQuery())).toEqual({
         kind: 'refused',
         reason: 'opt-outs-unknown',
@@ -619,8 +585,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
       expect(
         await read(personalWorld(false, failing), personalQuery()),
       ).toEqual({ kind: 'refused', reason: 'opt-outs-unknown' });
-      // "Use only my AI gateway" applies everywhere: an enforced Personal
-      // gateway ignores the opt-out and never reads it.
       let reads = 0;
       const counted: DaemonGatewayDeviceUseReader = {
         read: () => {
@@ -634,13 +598,10 @@ export function registerGatewayRouteAuthoritySuite(): void {
       expect((await read(personalWorld(true), personalQuery())).kind).toBe(
         'routed',
       );
-      // Organization routes never read them.
       expect(
         (await read({ ...personalWorld(false, counted) }, accountQuery())).kind,
       ).toBe('routed');
       expect(reads).toBe(0);
-      // Personal work routes only on the Personal gateway; under the
-      // owner's scope no organization's policy applies to it.
       const personal = routed(
         await read(
           personalWorld(false, optOuts()),
@@ -654,7 +615,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
           SONNET,
         ),
       ).toBe('allowed');
-      // A Personal gateway that may be enforced but didn't parse blocks.
       const unreadable = account({
         entry: {
           personalModelGateway: {
@@ -671,7 +631,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
           personalQuery(),
         ),
       ).toEqual({ kind: 'refused', reason: 'gateway-unavailable' });
-      // What a refresh saves for it: the flag alone, the gateway dropped.
       const flagged = account({
         entry: { personalModelGatewayEnforcementUnavailable: true },
       });
@@ -690,7 +649,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
     it("routes this computer's gateway only while the account names no Personal organization", async () => {
       const signedOut: World = { ...world, cloud: verified(null) };
       const device = routed(await read(signedOut, deviceQuery()));
-      // Signed out, no organization's policy applies.
       expect(
         device.modelPolicy(
           governed('device-sonnet', DEVICE),
@@ -709,9 +667,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
           )
         ).kind,
       ).toBe('routed');
-      // Signed in without a Personal organization, the account's policies
-      // govern the device gateway's slugs under the union scope: A reviewed
-      // nothing, and the device organization isn't exempt from it.
       const noPersonal: World = {
         ...world,
         cloud: verified(account({ personalOrganization: false })),
@@ -728,7 +683,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
           await read(noPersonal, deviceQuery({ policyScope: 'owner' })),
         ).modelPolicy(governed('device-sonnet', DEVICE), 'admission', SONNET),
       ).toBe('allowed');
-      // A saved Personal gateway flag blocks Personal work on it too.
       expect(
         await read(
           {
@@ -743,9 +697,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
           deviceQuery(),
         ),
       ).toEqual({ kind: 'refused', reason: 'gateway-unavailable' });
-      // A signed-in guest belongs to no organization: as signed out, nothing
-      // governs it, though its record never proves a policy. One that still
-      // carries a model policy is judged by it.
       const guest = (settings: readonly Record<string, unknown>[]): World => ({
         ...world,
         cloud: {
@@ -773,19 +724,10 @@ export function registerGatewayRouteAuthoritySuite(): void {
           SONNET,
         ),
       ).toBe('blocked');
-      // A sign-in that names a Personal organization retires it.
       expect(await read(world, deviceQuery())).toEqual({
         kind: 'refused',
         reason: 'gateway-unavailable',
       });
-      // Its URL is matched as stored, never normalized again.
-      expect(
-        await read(
-          signedOut,
-          deviceQuery({ baseUrl: 'https://device.example.test' }),
-        ),
-      ).toEqual({ kind: 'refused', reason: 'endpoint-changed' });
-      // Switched off, unreadable, or another device organization.
       for (const device of [
         deviceRead(deviceConfig({ enabled: false })),
         deviceRead(null),
@@ -804,10 +746,88 @@ export function registerGatewayRouteAuthoritySuite(): void {
           }),
         ),
       ).toEqual({ kind: 'refused', reason: 'gateway-unavailable' });
-      // Organization work never runs on it.
       expect(
         await read(signedOut, deviceQuery({ owner: ORG_A_OWNER })),
       ).toEqual({ kind: 'refused', reason: 'gateway-unavailable' });
+    });
+
+    it('holds a device or account route at every spelling of its endpoint, repeated trailing /v1 segments included, and refuses another endpoint or a URL that resolves to none (CAN-10708)', async () => {
+      const signedOut: World = { ...world, cloud: verified(null) };
+      const host = 'https://device.example.test';
+      const spellings = [
+        host,
+        `${host}/`,
+        `${host}/v1`,
+        `${host}/v1/`,
+        `${host}/v1/v1`,
+        `${host}/v1/v1/v1/`,
+        ` ${host}/v1/v1 `,
+      ];
+      const elsewhere = [
+        'https://moved.example.test',
+        `${host}/v2`,
+        `${host}/v1/moved`,
+        `${host}:8443`,
+        'http://device.example.test/v1',
+        `${host}/v1?key=1`,
+        '',
+      ];
+      for (const stored of [host, DEVICE_URL, `${host}/v1/v1`]) {
+        const stores: World = {
+          ...signedOut,
+          device: deviceRead(deviceConfig({ baseUrl: stored })),
+        };
+        for (const baseUrl of spellings) {
+          const answer = await read(stores, deviceQuery({ baseUrl }));
+          expect([stored, baseUrl, answer.kind]).toEqual([
+            stored,
+            baseUrl,
+            'routed',
+          ]);
+          expect(
+            routed(answer).modelPolicy(
+              governed('device-sonnet', DEVICE),
+              'admission',
+              SONNET,
+            ),
+          ).toBe('allowed');
+        }
+        for (const baseUrl of elsewhere)
+          expect([
+            stored,
+            baseUrl,
+            await read(stores, deviceQuery({ baseUrl })),
+          ]).toEqual([
+            stored,
+            baseUrl,
+            { kind: 'refused', reason: 'endpoint-changed' },
+          ]);
+      }
+      const unresolved: World = {
+        ...signedOut,
+        device: deviceRead(
+          deviceConfig({ baseUrl: 'http://device.example.test' }),
+        ),
+      };
+      for (const baseUrl of ['http://device.example.test', ...spellings])
+        expect(await read(unresolved, deviceQuery({ baseUrl }))).toEqual({
+          kind: 'refused',
+          reason: 'endpoint-changed',
+        });
+      for (const baseUrl of [
+        A_URL,
+        `${A_URL}/v1`,
+        `${A_URL}/v1/v1`,
+        `${A_URL}/v1/v1/v1/`,
+      ])
+        expect((await read(world, accountQuery({ baseUrl }))).kind).toBe(
+          'routed',
+        );
+      for (const baseUrl of [`${A_URL}/v1/moved`, 'http://a.example.test/v1'])
+        expect(await read(world, accountQuery({ baseUrl }))).toEqual({
+          kind: 'refused',
+          reason: 'endpoint-changed',
+        });
     });
 
     it("resolves gateway model ids as main's catalog does, bare ids only while unambiguous", () => {
@@ -849,13 +869,11 @@ export function registerGatewayRouteAuthoritySuite(): void {
       expect(resolveDaemonGatewayModel(index, 'opus')?.model.gatewayId).toBe(
         OPUS,
       );
-      // Listed by two organizations, reserved by another model, or Ollama.
       expect(resolveDaemonGatewayModel(index, 'sonnet')).toBeUndefined();
       expect(
         resolveDaemonGatewayModel(index, 'opus', (id) => id === 'opus'),
       ).toBeUndefined();
       expect(resolveDaemonGatewayModel(index, 'ollama-llama')).toBeUndefined();
-      // The first gateway of an organization keeps an id another repeats.
       const repeated = indexOf(
         account({
           settings: [
@@ -900,17 +918,14 @@ export function registerGatewayRouteAuthoritySuite(): void {
       expect(all.claudeSideModels).toEqual({
         ANTHROPIC_DEFAULT_HAIKU_MODEL: HAIKU,
         ANTHROPIC_DEFAULT_SONNET_MODEL: SONNET,
-        // The newest Opus.
         ANTHROPIC_DEFAULT_OPUS_MODEL: OPUS,
         ANTHROPIC_SMALL_FAST_MODEL: HAIKU,
       });
-      // Every slug the child may send, and nothing else.
       expect(all.requestModels).toEqual({
         [SONNET]: governed('sonnet'),
         [HAIKU]: governed('haiku'),
         [OPUS]: governed('opus'),
       });
-      // A blocked sibling never stands in: the next Opus, else the bound model.
       const blocked = daemonGatewayRouteModels({
         index,
         bound: sonnet,
@@ -926,7 +941,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
         [SONNET]: governed('sonnet'),
         [OPUS_OLD]: governed('opus-old'),
       });
-      // Bob's gateway has no Haiku: it never borrows LiteLLM's.
       const bob = daemonGatewayRouteModels({
         index,
         bound: bound(index, governed('bob-opus')),
@@ -939,7 +953,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
         ANTHROPIC_SMALL_FAST_MODEL: 'bob/opus',
       });
       expect(bob.requestModels).toEqual({ 'bob/opus': governed('bob-opus') });
-      // A Codex route maps no side models.
       expect(
         daemonGatewayRouteModels({
           index,
@@ -976,11 +989,9 @@ export function registerGatewayRouteAuthoritySuite(): void {
           CLAUDE_CODE_INLINE_TOOLS: 'false',
           ANTHROPIC_CUSTOM_HEADERS: `${LOOPBACK_BROKER_SECRET_HEADER}: ${child.routeSecret}`,
           ...claudeSideModels,
-          // A's gateway doesn't pass prompt caching through.
           DISABLE_PROMPT_CACHING: '1',
         },
       });
-      // No subagent pin, and no built-in side models.
       expect(Object.keys(claude.env ?? {})).not.toContain(
         'CLAUDE_CODE_SUBAGENT_MODEL',
       );
@@ -1014,7 +1025,6 @@ export function registerGatewayRouteAuthoritySuite(): void {
         },
       });
       expect(LOOPBACK_BROKER_SECRET_ENV).toBe('CANOPY_MODEL_BROKER_SECRET');
-      // A Personal gateway that passes prompt caching through keeps it on.
       const personal = indexOf(
         account({ personalGateway: { enforced: false } }),
       );

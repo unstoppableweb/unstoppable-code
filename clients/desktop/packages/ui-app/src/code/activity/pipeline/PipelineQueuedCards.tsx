@@ -12,8 +12,6 @@ export interface PipelineHookTriggerSource {
   readonly triggered_at: string;
 }
 
-/** Any trigger source; the badge narrows to hook itself (original
- * isHookTriggerSource semantics) so callers can pass their full union. */
 export interface PipelineTriggerSourceLike {
   readonly kind: string;
 }
@@ -44,7 +42,6 @@ export interface FailedPendingExecutionCardEntry {
   readonly localId: string;
   readonly pipelineName: string;
   readonly error: string;
-  /** False when starting the same run again cannot succeed. */
   readonly retryable?: boolean;
 }
 
@@ -66,7 +63,6 @@ export interface PendingExecutionCardProps {
 export interface FailedPendingExecutionCardProps {
   readonly entry: FailedPendingExecutionCardEntry;
   readonly onDismiss: (localId: string) => void;
-  /** Starts the run again as it was queued (Try again); omitted when the host cannot. */
   readonly onRetry?: (localId: string) => void;
 }
 
@@ -163,7 +159,6 @@ export function PendingExecutionCard({
           <div className="truncate text-s font-medium fg-primary">
             {entry.pipelineName}
           </div>
-          {/* The tooltip is the task prompt the user wrote. */}
           <div
             className={`${REPLAY_BLOCK_CLASS} truncate text-2xs fg-secondary`}
             title={entry.taskText}

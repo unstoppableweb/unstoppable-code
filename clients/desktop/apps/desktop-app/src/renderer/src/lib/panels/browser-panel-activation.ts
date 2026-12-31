@@ -1,35 +1,3 @@
-/**
- * Browser-panel activation bridge — routes `requestBrowserPanel(...)`
- * requests (dev-server `Open`, App Advisor browser actions, `open-requested`
- * push events) into the panel grid. Browser panels are repeatable and each
- * binds exactly one session, so every request targets an EXACT browser id:
- *
- * - an already-bound panel for that id anywhere in the worktree's layout
- *   family is selected and focused for user requests, or left in place for
- *   background agent requests;
- * - new browser tabs use the opener or origin chat for placement only.
- *   Background pages prefer a group without chat tabs.
- *   A `'content-panel'` request (a script's dev-server `Open`) instead lands where a pipeline run
- *   opened from the Activity list does: the most recently used chat group,
- *   never the group of the control that was clicked, and the panel is then
- *   revealed like any content panel;
- * - a worktree whose panel layout is not available yet QUEUES the request
- *   and flushes it as soon as the layout appears;
- * - the activated browser is explicitly made the worktree's active browser,
- *   without moving logical or DOM focus for background agent requests;
- * - a window that cannot host the in-app browser (one that shows another
- *   computer) refuses every request, including queued ones replayed later.
- *
- * The target browser id is marked PENDING for the whole select/insert window
- * so the lifecycle coordinator (`browser-panel-sync.ts`) and migration
- * reconciliation can never treat the not-yet-bound session as an orphan. A
- * failed insertion is reported to the caller. The caller that created a new
- * session can then roll back that session without ever destroying an
- * existing target.
- *
- * Like `chat-panel-sync`, this deliberately lives OUTSIDE the stores and is
- * installed idempotently from `PanelGridSurface`.
- */
 import { subscribeBrowserPanelActivation } from '@/lib/browserPanelActivation';
 import { isInAppBrowserAvailable } from '@/lib/remote-control/in-app-browser-availability';
 import { isBrowserPageCovered } from '@/lib/browserNativeOverlay';
@@ -69,15 +37,8 @@ let installed = false;
 let unsubscribeActivation: (() => void) | null = null;
 let unsubscribeLayouts: (() => void) | null = null;
 
-/**
- * Browser ids whose activation is in flight (registered before their
- * snapshot/panel is published, cleared once the panel is bound or the
- * request is abandoned). Consulted by the lifecycle coordinator so a
- * session mid-activation is never destroyed as an orphan.
- */
 const pendingActivations = new Map<string, number>();
 
-/** Queued requests per worktree key, waiting for the panel layout. */
 const queuedTargets = new Map<string, BrowserPanelActivationTarget[]>();
 type QueuedActivationTimeout = ReturnType<typeof globalThis.setTimeout>;
 const queuedTargetTimeouts = new Map<
@@ -90,7 +51,6 @@ export function isBrowserActivationPending(browserId: string): boolean {
   return (pendingActivations.get(browserId) ?? 0) > 0;
 }
 
-/** A grid gesture that explicitly names a Browser tab. */
 export interface BoundBrowserPanelSelection {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -102,10 +62,6 @@ const boundBrowserSelectionListeners = new Set<
   (selection: BoundBrowserPanelSelection) => void
 >();
 
-/**
- * Subscribe to the person's Browser panel selections (the grid's own tab,
- * expand-to-tab and move intents). Returns an unsubscribe fn.
- */
 export function subscribeBoundBrowserPanelSelection(
   listener: (selection: BoundBrowserPanelSelection) => void,
 ): () => void {
@@ -142,8 +98,6 @@ export function activateBoundBrowserPanel(
   const browserId =
     tab?.kind === 'browser' ? tab.instance?.browserId : undefined;
   if (browserId !== undefined && browserId.length > 0 && tab?.instance) {
-    // A close button on a sibling can focus the group. Only an intent
-    // naming the browser tab itself counts for Live Share.
     void useBrowserStore
       .getState()
       .setActiveBrowser(projectId, worktreeId, browserId);
@@ -155,11 +109,6 @@ export function activateBoundBrowserPanel(
   }
 }
 
-/**
- * Marks a browser id as activation-pending BEFORE its snapshot/panel is
- * published (push-event race guard). Returns a release function; releases
- * are ref-counted so overlapping requests cannot clear each other.
- */
 export function registerPendingBrowserActivation(
   browserId: string,
 ): () => void {
@@ -182,10 +131,6 @@ export function registerPendingBrowserActivation(
   };
 }
 
-/**
- * Background agent work must not make another browser the worktree's active
- * one while a handoff pins the browser the user needs (CAN-4663).
- */
 function selectActiveBrowser(
   projectId: string,
   worktreeId: string,
@@ -205,11 +150,9 @@ function selectActiveBrowser(
     .setActiveBrowser(projectId, worktreeId, browserId);
 }
 
-/** Layouts a mounted panel grid shows, counted by grid. */
 const shownLayouts = new Map<string, number>();
 const shownLayoutListeners = new Set<(layoutKey: string) => void>();
 
-/** A grid can leave the screen without changing its saved tab selection. */
 export function subscribeShownPanelLayouts(
   listener: (layoutKey: string) => void,
 ): () => void {
@@ -219,10 +162,6 @@ export function subscribeShownPanelLayouts(
   };
 }
 
-/**
- * Marks `layoutKey` as shown while a panel grid renders it on screen.
- * Returns the function that unmarks it when the grid is covered or unmounts.
- */
 export function registerShownPanelLayout(layoutKey: string): () => void {
   const previous = shownLayouts.get(layoutKey) ?? 0;
   shownLayouts.set(layoutKey, previous + 1);
@@ -240,14 +179,6 @@ export function registerShownPanelLayout(layoutKey: string): () => void {
   };
 }
 
-/**
- * Whether the panel at `location` is on screen: its group's tab, in a layout
- * a mounted panel grid shows (the worktree, chat page, Orchestrator or shared
- * container the person is looking at), in a group that is neither collapsed
- * nor behind another group's maximize or a dialog. While Settings or another page
- * covers the main shell (Project Settings), no grid is on screen; while the docked Orchestrator
- * covers the main content, only its own grid is; while a live share does, none is.
- */
 function isShownPanel(location: PanelInstanceLocation): boolean {
   if (!shownLayouts.has(location.layoutKey)) return false;
   if (
@@ -256,7 +187,6 @@ function isShownPanel(location: PanelInstanceLocation): boolean {
   ) {
     return false;
   }
-  // An open live share covers every grid, the Orchestrator page's included.
   if (isMainContentCoveredByLiveShare()) return false;
   if (
     isMainContentCoveredByAppAdvisorDock() &&
@@ -278,7 +208,6 @@ function isShownPanel(location: PanelInstanceLocation): boolean {
   );
 }
 
-/** Whether this browser's tab is on screen (see {@link isShownPanel}). */
 export function isBrowserPanelShown(
   projectId: string,
   worktreeId: string,
@@ -291,10 +220,6 @@ export function isBrowserPanelShown(
   return location !== null && isShownPanel(location);
 }
 
-/**
- * The most recently used group with tabs, none of them a chat. An empty
- * group is never used: a page that fails to open would take it with it.
- */
 function pickChatFreeGroupId(layout: WorktreePanelLayout): string | null {
   for (const groupId of new Set([
     ...layout.mruGroupIds,
@@ -319,7 +244,6 @@ function activateTarget(
   }
   const { projectId, worktreeId, browserId, originChatTabId } = target;
   const worktreeKey = makeWorktreePanelKey(projectId, worktreeId);
-  // Open a popup beside its opener when possible.
   const opener =
     target.openerBrowserId === undefined
       ? null
@@ -330,8 +254,6 @@ function activateTarget(
             instance: { browserId: target.openerBrowserId },
           }),
         );
-  // A popup takes focus only from the page on screen. One from a page out of
-  // view opens in the background.
   const shouldFocus =
     target.focus !== false && (opener === null || isShownPanel(opener));
   const preserveSelection =
@@ -351,7 +273,7 @@ function activateTarget(
       : null;
   const store = usePanelLayoutStore.getState();
   if (store.layouts[worktreeKey] === undefined) {
-    return 'unavailable'; // Layout not available yet — caller queues.
+    return 'unavailable';
   }
 
   const instanceKey = getPanelInstanceKey({
@@ -361,8 +283,6 @@ function activateTarget(
   const existing = findPanelByInstanceKey(worktreeKey, instanceKey);
   if (existing !== null) {
     if (shouldFocus) {
-      // Never moved: shown where it is, like an already-open pipeline run,
-      // out from behind another group's maximize.
       revealPanel(existing);
     }
     selectActiveBrowser(projectId, worktreeId, browserId, shouldFocus);
@@ -383,8 +303,6 @@ function activateTarget(
       instance: { browserId },
       ...(shouldFocus ? {} : { activate: false }),
     });
-  // Browser pages can't be hosted in a popped-out chat's window, so they
-  // stay in this one.
   const chatHere =
     origin !== null && !isAuxPanelLayoutKey(origin.layoutKey) ? origin : null;
   const placeIn = (
@@ -394,7 +312,6 @@ function activateTarget(
     const panelId = addTo(layoutKey, groupId);
     return panelId === null ? null : { layoutKey, groupId, panelId };
   };
-  /** Places the tab in a new group right of `anchorGroupId`, keeping focus. */
   const placeInSplitRightOf = (
     layoutKey: string,
     anchorGroupId: string,
@@ -430,19 +347,12 @@ function activateTarget(
   ): PanelInstanceLocation | null => {
     const layout = usePanelLayoutStore.getState().layouts[chat.layoutKey];
     if (layout === undefined) return null;
-    // Reuse the existing non-chat file/browser sibling before splitting.
-    // Work the person isn't looking at never splits here: it tries every
-    // group without chats first (`placeAwayFromChats`).
     const sideGroupId = pickReusableChatSiblingGroupId(layout, chat.groupId);
     const reused =
       sideGroupId === null ? null : placeIn(chat.layoutKey, sideGroupId);
     if (reused !== null || preserveSelection || !shouldFocus) return reused;
     return placeInSplitRightOf(chat.layoutKey, chat.groupId);
   };
-  /**
-   * Background work never lands among the chats themselves:
-   * keep the chat strip available for conversations.
-   */
   const placeAwayFromChats = (): PanelInstanceLocation | null => {
     const layout = usePanelLayoutStore.getState().layouts[worktreeKey];
     if (layout === undefined) return null;
@@ -451,18 +361,12 @@ function activateTarget(
       chatHere?.groupId ?? '',
     );
     if (siblingGroupId !== null) return placeIn(worktreeKey, siblingGroupId);
-    // A page of a known chat opens to the right of that chat, as it always
-    // has in the advanced layout, never in whichever group without chats
-    // was used last: that was the bottom panel beside the terminal (Slack,
-    // 2026-11-30). The split doesn't take focus or end a maximize.
     if (chatHere !== null) {
       const besideChat = placeInSplitRightOf(worktreeKey, chatHere.groupId);
       if (besideChat !== null) return besideChat;
     }
     const chatFreeGroupId = pickChatFreeGroupId(layout);
     if (chatFreeGroupId !== null) return placeIn(worktreeKey, chatFreeGroupId);
-    // A background split doesn't take focus or end a maximize, so it is
-    // still the place for background work when only chat groups exist.
     const anchorGroupId =
       chatHere?.groupId ??
       (opener?.layoutKey === worktreeKey
@@ -483,15 +387,13 @@ function activateTarget(
     return groupId === null ? null : placeIn(worktreeKey, groupId);
   };
 
-  // Keep foreground popups beside their opener and background popups
-  // out of the chat strip.
   const openerGroupHoldsChats =
     opener !== null &&
     (usePanelLayoutStore
       .getState()
-      .layouts[
-        opener.layoutKey
-      ]?.groups[opener.groupId]?.tabs.some((tab) => tab.kind === 'chat') ??
+      .layouts[opener.layoutKey]?.groups[opener.groupId]?.tabs.some(
+        (tab) => tab.kind === 'chat',
+      ) ??
       false);
   let placed =
     opener === null || (!shouldFocus && openerGroupHoldsChats)
@@ -506,12 +408,8 @@ function activateTarget(
 
   if (placed !== null) {
     if (shouldFocus && contentPlacement) {
-      // A new tab can land behind a maximized sibling or in a collapsed
-      // group; surface it the same way a placed pipeline run is.
       revealPanel(placed);
     }
-    // A popup from a page out of view doesn't become the active browser:
-    // commands that name no browser keep acting on the page on screen.
     if (shouldFocus || opener === null) {
       selectActiveBrowser(projectId, worktreeId, browserId, shouldFocus);
     }
@@ -527,9 +425,6 @@ function handleActivation(target: BrowserPanelActivationTarget): void {
     target.complete(result === 'activated');
     return;
   }
-  // Queue until the target worktree's panel layout is available; the layout
-  // subscription below flushes queued requests. Pending stays registered so
-  // the session cannot be reaped mid-queue.
   const worktreeKey = makeWorktreePanelKey(target.projectId, target.worktreeId);
   const queue = queuedTargets.get(worktreeKey) ?? [];
   queue.push(target);
@@ -557,12 +452,6 @@ function handleActivation(target: BrowserPanelActivationTarget): void {
 
 const releaseByTarget = new Map<BrowserPanelActivationTarget, () => void>();
 
-/**
- * Drops activation requests for `browserId` still queued for a layout (its
- * session was destroyed before the layout appeared), so they can never place
- * a tab for a session that no longer exists. Each request completes as not
- * activated.
- */
 export function cancelQueuedBrowserActivation(browserId: string): void {
   for (const [worktreeKey, targets] of Array.from(queuedTargets.entries())) {
     const cancelled = targets.filter(
@@ -616,7 +505,6 @@ function flushQueuedTargets(): void {
   }
 }
 
-/** Install the activation subscription once (idempotent). */
 export function initBrowserPanelActivation(): void {
   if (installed) {
     return;
@@ -634,7 +522,6 @@ export function initBrowserPanelActivation(): void {
   });
 }
 
-/** Test-only: tears down subscriptions and clears all module state. */
 export function resetBrowserPanelActivationForTests(): void {
   unsubscribeActivation?.();
   unsubscribeLayouts?.();

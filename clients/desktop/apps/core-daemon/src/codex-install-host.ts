@@ -31,15 +31,11 @@ const digest = (value: unknown): string =>
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-// Resolve only a unique live row. Never accept a path or provider params
-// across the wire, or trust a listing produced by a different app-server.
 function resolveWrite(
   command: Change,
   listing: unknown,
 ): Record<string, unknown> | undefined {
   if (!record(listing) || !Array.isArray(listing.marketplaces)) return;
-  // A broken checkout does not invalidate registrations in other markets.
-  // Removal (including park) needs just the unique installed provider id.
   if (
     command.kind === 'install' &&
     (!Array.isArray(listing.marketplaceLoadErrors) ||
@@ -100,8 +96,6 @@ function resolveWrite(
   return match;
 }
 
-/** One instance per daemon queue. The answer clock never advances the FIFO.
- * Only completion of the owned child and checkout fence cleanup does. */
 export function createCodexInstallHost(options: {
   readonly queue: PluginMutationQueue;
   readonly dataRoot: string;
@@ -157,8 +151,6 @@ export function createCodexInstallHost(options: {
         await runCheckedCodexPluginWrite(
           {
             launch: options.launcher,
-            // The pre-send abort still fires at 60s. Allow a committed cache
-            // write the full plugin mutation budget before tree teardown.
             timeoutMs: PLUGIN_MUTATION_WAIT_MS,
             sharedMarketplaceGuardArgs: options.sharedMarketplaceGuardArgs,
             clientInfo: { name: 'canopy-core-daemon', version: '1' },

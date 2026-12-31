@@ -8,25 +8,19 @@ import {
 } from '@canopy/protocol/model-gateway/discovery';
 import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 
-/**
- * CAN-10597 (G-1): the daemon's copy of Electron main's gateway key probe
- * (`services/model-gateway-probe.ts`), for `core.integration.modelGatewayCredential.save`.
- * One discovery GET to the user's own gateway, the key in its headers, no
- * redirects, a 10 s timeout and the same size cap. The caller checks the
- * account policy, or the device gateway, before it sends the key, and the
- * local-only egress check before any socket.
- */
+declare const __CANOPY_E2E__: boolean | undefined;
+
+function e2eMockOrigin(): string | undefined {
+  return typeof __CANOPY_E2E__ !== 'undefined' && __CANOPY_E2E__
+    ? process.env.CANOPY_MOCK_LLM_BASE_URL?.trim() || undefined
+    : undefined;
+}
+
 export interface ModelGatewayProbeInput {
   readonly baseUrl: string;
   readonly apiKey: string;
-  /** The preset chosen in setup; a custom Bob URL needs it. */
   readonly kind?: AiGatewayKind;
   readonly signal?: AbortSignal;
-  /**
-   * `baseUrl` is a stored endpoint (CAN-10670): probed as stored, never
-   * normalized again, so its request is the one the URL typed for it sent.
-   */
-  readonly asStored?: boolean;
 }
 
 export type ModelGatewayProbe = (
@@ -34,23 +28,23 @@ export type ModelGatewayProbe = (
 ) => Promise<AiGatewayConnectionResult>;
 
 export function createModelGatewayProbe(options: {
-  /** IBM Bob's client identity for this build. */
   readonly userAgent?: string;
   readonly send?: typeof fetch;
 }): ModelGatewayProbe {
   const send = options.send ?? globalThis.fetch;
   return async (input) => {
-    const normalized = normalizeModelGatewayBaseUrl(input.baseUrl);
-    if (!normalized) return { status: 'invalid_url' };
-    const baseUrl = input.asStored ? input.baseUrl : normalized;
+    const baseUrl = normalizeModelGatewayBaseUrl(input.baseUrl);
+    if (!baseUrl) return { status: 'invalid_url' };
     const apiKey = input.apiKey.trim();
     if (!apiKey) return { status: 'key_required' };
     const signal = input.signal
       ? AbortSignal.any([input.signal, AbortSignal.timeout(10_000)])
       : AbortSignal.timeout(10_000);
     try {
+      const mock = e2eMockOrigin();
       const discovery = gatewayDiscoveryRequest(baseUrl, apiKey, {
         ...(input.kind && { kind: input.kind }),
+        ...(mock && { requestBaseUrl: mock }),
         ...(options.userAgent && { userAgent: options.userAgent }),
       });
       const response = await send(discovery.url, {
@@ -103,7 +97,6 @@ export function createModelGatewayProbe(options: {
         models: parseGatewayModelList(body),
       };
     } catch {
-      // Content-free: never the key, the URL or the gateway's answer.
       return { status: 'unreachable' };
     }
   };

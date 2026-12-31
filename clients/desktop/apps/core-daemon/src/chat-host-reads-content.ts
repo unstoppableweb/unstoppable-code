@@ -1,7 +1,17 @@
 import {
+  createHistoryTranscriptReader,
+  type AdmitHistoryWrite,
+} from './chat-host-history-transcript';
+import {
+  createArchivedContainerTranscriptReader,
+  servesArchivedContainer,
+} from './chat-host-archived-container-transcript';
+import { findDaemonChatVisual } from './chat-host-visual-find';
+import {
   CanopyOperationError,
   canopyInvalidArgumentError,
   defineRuntimeModule,
+  type CanopyHandlerContext,
   type RuntimeModule,
 } from '@canopy/core-runtime';
 import { ChatScopePathEscapeError } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
@@ -9,13 +19,22 @@ import { ChatVisualReadError } from '@canopy/core-runtime/node/chat/state/lib/ch
 import { ChatStateRepositoryLoadError } from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 import { IdentifierValidationError } from '@canopy/core-runtime/node/identifiers';
-import { StorageWriteRefusedError } from '@canopy/core-runtime/storage';
 import {
+  STORAGE_OWNERSHIP,
+  StorageWriteRefusedError,
+  type StorageOwnershipRow,
+} from '@canopy/core-runtime/storage';
+import {
+  CORE_CHAT_VISUAL_FIND_QUERY_DEFINITIONS,
+  CORE_CHAT_ATTACHMENT_CHECK_QUERY_DEFINITIONS,
+  CORE_CHAT_AUTHORIZATION_FACTS_QUERY_DEFINITIONS,
+  CORE_CHAT_COPY_SOURCES_QUERY_DEFINITIONS,
   CORE_QUERY_DEFINITIONS,
   CoreChatContentReadResultSchema,
   CoreChatSendReceiptResultSchema,
   type CanopyQueryResult,
   type CoreChatDirectoryEntry,
+  type CoreChatVisualFindResult,
 } from '@canopy/protocol/canopy-core';
 import {
   isChatScopeWriterLockError,
@@ -23,14 +42,25 @@ import {
 } from './chat-host-ports';
 import {
   admitChatReadScope,
+  assertNoSymlinkChain,
   assertDerivedChatStorageConfined,
   assertTranscriptSourceServed,
+  DerivedChatStorageConfinementTransientError,
   unservedScope,
   unwrapCauseChain,
 } from './chat-host-reads';
+import { chatStorageRefusalIn } from './chat-storage-refusals';
 import { DaemonRepositoryPortRefusalError } from './chat-repository-port';
+import { createDaemonChatAttachmentCheck } from './chat-host-attachment-check';
 import { createDaemonAttachmentPreviewBytes } from './chat-host-attachment-preview';
+import { createDaemonChatAuthorizationFacts } from './chat-host-authorization-facts';
+import { createDaemonChatCopySources } from './chat-host-copy-sources';
+import {
+  createChatTurnRecordTexts,
+  readChatTurnRecords,
+} from './chat-host-turn-records';
 import type { DaemonChatFileRoots } from './chat-host-file-roots';
+import type { DaemonWorkflowAttachmentAccess } from './chat-host-workflow-owner';
 import { DaemonWorkspaceScopeUnservedError } from './chat-workspace-port';
 import {
   DaemonWorkspacePathConfinementError,
@@ -38,26 +68,16 @@ import {
   DaemonWorkspaceWorktreeUnknownError,
 } from './chat-workspace-port-s2';
 
-/**
- * The remaining storage-backed `core.chat.*` queries this module registers on
- * the daemon chat host (CAN-9199 S16).
- *
- * Not served, and not registered, so the manifest never advertises them:
- * - `core.chat.locate` answers only bot and Work Entry (cowork) workspaces,
- *   which the daemon refuses as `*_scope_unserved`;
- * - `core.chat.attachmentPreview.read` needs the desktop's stored-secret
- *   screen, Electron main only; the daemon serves its unscreened bytes to the
- *   proven peer as `core.chat.attachmentPreview.bytes` (CAN-9199), and main
- *   screens them before it answers;
- * - `core.chat.turn.authors.get` is web-core only and absent from the core
- *   registry, as on the desktop.
- */
 export const DAEMON_CHAT_CONTENT_READ_OPERATIONS = [
+  'core.chat.attachment.check',
   'core.chat.attachmentPreview.bytes',
+  'core.chat.authorizationFacts.get',
   'core.chat.content.read',
+  'core.chat.copySources.get',
   'core.chat.directory.list',
   'core.chat.send.receipt',
   'core.chat.toolOutput.read',
+  'core.chat.visual.find',
   'core.chat.visual.read',
 ] as const;
 
@@ -70,10 +90,10 @@ type StoredReceipt = NonNullable<
   Awaited<ReturnType<ChatStateV2Repository['getReceipt']>>
 >;
 
-/** Operations whose error schema has `<operation>.notFound` / `.invalidState` codes. */
 const CODED_OPERATIONS: ReadonlySet<ContentReadOperation> = new Set([
   'core.chat.content.read',
   'core.chat.toolOutput.read',
+  'core.chat.visual.find',
   'core.chat.visual.read',
 ]);
 
@@ -117,11 +137,6 @@ function notFound(
   );
 }
 
-/**
- * Scope, storage and repository failures become fixed-message typed errors
- * with only the codes each operation's error schema allows. A raw storage or
- * filesystem message can carry a host path, so none crosses the wire.
- */
 function translateContentReadError(
   error: unknown,
   operation: ContentReadOperation,
@@ -165,6 +180,16 @@ function translateContentReadError(
         candidate.message === 'W5 record workspace ID is invalid')
     ) {
       throw canopyInvalidArgumentError('Invalid chat scope identifier.');
+    }
+    if (candidate instanceof DerivedChatStorageConfinementTransientError) {
+      throw new CanopyOperationError(
+        {
+          kind: 'unavailable',
+          message: 'Chat storage is temporarily unavailable.',
+          retry: { kind: 'same_request', delayMs: 1_000 },
+        },
+        error,
+      );
     }
     if (candidate instanceof StorageWriteRefusedError) {
       throw new CanopyOperationError(
@@ -214,8 +239,9 @@ function translateContentReadError(
       throw canopyInvalidArgumentError('Invalid chat content range.');
     }
     if (
-      candidate instanceof ChatStateRepositoryLoadError ||
-      isChatTranscriptInvalidStateError(candidate)
+      (candidate instanceof ChatStateRepositoryLoadError ||
+        isChatTranscriptInvalidStateError(candidate)) &&
+      !chatStorageRefusalIn(candidate)
     ) {
       throw new CanopyOperationError(
         {
@@ -241,7 +267,6 @@ function translateContentReadError(
     }
   }
   if (operation === 'core.chat.directory.list') {
-    // The desktop handler's answer for any read failure of a served scope.
     throw new CanopyOperationError(
       {
         kind: 'unavailable',
@@ -262,10 +287,6 @@ function translateContentReadError(
   );
 }
 
-/**
- * A scope's live chats and archived chat ids, exactly as the desktop's
- * `core.chat.directory.list` handler projects its tabs and archives files.
- */
 export function projectDaemonChatDirectory(
   state: Pick<CanonicalChatState, 'tabsFile' | 'archivesFile'>,
 ): CanopyQueryResult<'core.chat.directory.list'> {
@@ -294,11 +315,6 @@ export function projectDaemonChatDirectory(
   };
 }
 
-/**
- * A stored command receipt as `core.chat.send.receipt` answers it for a
- * chat, matching the desktop handler's command-id path: a receipt of another
- * chat, without a message, or for another chat's portal send is a conflict.
- */
 export function projectDaemonSendReceipt(
   receipt: StoredReceipt | undefined,
   chatId: string,
@@ -323,7 +339,16 @@ export function projectDaemonSendReceipt(
   });
 }
 
-/** A visual byte range on the wire, as the desktop handler encodes it. */
+function admitTranscriptSource(
+  params: Parameters<typeof assertTranscriptSourceServed>[0],
+  context: CanopyHandlerContext,
+): void {
+  if (
+    !servesArchivedContainer(params.scope, params.archivedContainerId, context)
+  )
+    assertTranscriptSourceServed(params, context);
+}
+
 export function projectDaemonVisualRead(
   result: Awaited<ReturnType<ChatStateV2Repository['visual']>>,
 ): CanopyQueryResult<'core.chat.visual.read'> {
@@ -337,25 +362,28 @@ export function projectDaemonVisualRead(
 }
 
 export interface DaemonChatContentReadsModuleOptions {
-  /** Supplies the composed chat repository once the chat host starts. */
   readonly getRepository: () => ChatStateV2Repository | undefined;
-  /** Canonical daemon data root for derived storage path confinement. */
   readonly dataRoot: string;
-  /** The scopes' file-root catalog, for attachment previews (CAN-9199). */
+  readonly ownershipRows?: readonly StorageOwnershipRow[];
+  readonly admitScopeWrite?: AdmitHistoryWrite;
   readonly fileRoots?: DaemonChatFileRoots;
+  readonly workflowAttachments?: DaemonWorkflowAttachmentAccess;
 }
 
-/**
- * The daemon chat host's content, receipt and directory reads (CAN-9199 S16).
- * Each read is a plain, read-only repository read of the live chat store,
- * after S11b's derived-storage confinement, so unserved scopes and symlink
- * escapes refuse before any repository I/O. Archive-container and
- * standalone-history selectors refuse, as S12's transcript reads do, rather
- * than reading the live store in their place.
- */
 export function createDaemonChatContentReadsModule(
   options: DaemonChatContentReadsModuleOptions,
 ): RuntimeModule {
+  const openHistoryTranscript = createHistoryTranscriptReader(
+    options.dataRoot,
+    assertNoSymlinkChain,
+    options.ownershipRows ?? STORAGE_OWNERSHIP,
+    options.admitScopeWrite,
+  );
+  const turnRecordTexts = createChatTurnRecordTexts();
+  const openArchivedContainer = createArchivedContainerTranscriptReader({
+    dataRoot: options.dataRoot,
+    ownershipRows: options.ownershipRows ?? STORAGE_OWNERSHIP,
+  });
   const requireRepository = (): ChatStateV2Repository => {
     const repository = options.getRepository();
     if (!repository) {
@@ -374,21 +402,58 @@ export function createDaemonChatContentReadsModule(
     await assertDerivedChatStorageConfined(options.dataRoot, scope);
     return { projectId: scope.workspaceId, worktreeId: scope.worktreeId };
   };
+  const openSource = async (
+    params: Parameters<typeof admitTranscriptSource>[0] & {
+      readonly scope: { readonly chatId: string };
+    },
+    context: CanopyHandlerContext,
+  ): Promise<{
+    repository: Pick<
+      ChatStateV2Repository,
+      'content' | 'toolOutput' | 'visual'
+    >;
+    scope: { projectId: string; worktreeId: string };
+  }> => {
+    const { workspaceId, worktreeId } = params.scope;
+    if (!params.standaloneHistory && params.archivedContainerId === undefined)
+      return {
+        repository: requireRepository(),
+        scope: await confined(params.scope),
+      };
+    return {
+      repository: params.standaloneHistory
+        ? await openHistoryTranscript(params.scope)
+        : await openArchivedContainer(params.scope, context.signal),
+      scope: { projectId: workspaceId, worktreeId },
+    };
+  };
   return defineRuntimeModule({
     name: 'core.daemon.chat-content-reads',
     plane: 'core',
     definitions: {
       queries: {
+        'core.chat.attachment.check':
+          CORE_CHAT_ATTACHMENT_CHECK_QUERY_DEFINITIONS[
+            'core.chat.attachment.check'
+          ],
         'core.chat.attachmentPreview.bytes':
           CORE_QUERY_DEFINITIONS['core.chat.attachmentPreview.bytes'],
+        'core.chat.authorizationFacts.get':
+          CORE_CHAT_AUTHORIZATION_FACTS_QUERY_DEFINITIONS[
+            'core.chat.authorizationFacts.get'
+          ],
         'core.chat.content.read':
           CORE_QUERY_DEFINITIONS['core.chat.content.read'],
+        'core.chat.copySources.get':
+          CORE_CHAT_COPY_SOURCES_QUERY_DEFINITIONS['core.chat.copySources.get'],
         'core.chat.directory.list':
           CORE_QUERY_DEFINITIONS['core.chat.directory.list'],
         'core.chat.send.receipt':
           CORE_QUERY_DEFINITIONS['core.chat.send.receipt'],
         'core.chat.toolOutput.read':
           CORE_QUERY_DEFINITIONS['core.chat.toolOutput.read'],
+        'core.chat.visual.find':
+          CORE_CHAT_VISUAL_FIND_QUERY_DEFINITIONS['core.chat.visual.find'],
         'core.chat.visual.read':
           CORE_QUERY_DEFINITIONS['core.chat.visual.read'],
       },
@@ -397,13 +462,29 @@ export function createDaemonChatContentReadsModule(
     },
     handlers: {
       queries: {
+        'core.chat.attachment.check': createDaemonChatAttachmentCheck({
+          getRepository: options.getRepository,
+          dataRoot: options.dataRoot,
+          ...(options.fileRoots && { fileRoots: options.fileRoots }),
+        }),
         'core.chat.attachmentPreview.bytes': createDaemonAttachmentPreviewBytes(
           {
             getRepository: options.getRepository,
             dataRoot: options.dataRoot,
             ...(options.fileRoots && { fileRoots: options.fileRoots }),
+            ...(options.workflowAttachments && {
+              workflowAttachments: options.workflowAttachments,
+            }),
           },
         ),
+        'core.chat.authorizationFacts.get': createDaemonChatAuthorizationFacts({
+          getRepository: requireRepository,
+          dataRoot: options.dataRoot,
+        }),
+        'core.chat.copySources.get': createDaemonChatCopySources({
+          getRepository: requireRepository,
+          dataRoot: options.dataRoot,
+        }),
         'core.chat.directory.list': async (
           params,
           context,
@@ -412,7 +493,11 @@ export function createDaemonChatContentReadsModule(
           const repository = requireRepository();
           try {
             const scope = await confined(params.scope);
-            const state = await repository.getState(scope, { chatIds: [] });
+            const state = await repository.getState(
+              scope,
+              { chatIds: [] },
+              { initializeIfMissing: false },
+            );
             return projectDaemonChatDirectory(state);
           } catch (error) {
             return translateContentReadError(
@@ -428,8 +513,6 @@ export function createDaemonChatContentReadsModule(
         ): Promise<CanopyQueryResult<'core.chat.send.receipt'>> => {
           admitChatReadScope(params.scope, context.caller);
           if (params.identity !== undefined) {
-            // The Remote Control send probe (identity match and transcript
-            // fallback) stays with its desktop host.
             throw new CanopyOperationError({
               kind: 'capability_unavailable',
               message: 'Remote send receipts are not served by the daemon.',
@@ -443,6 +526,7 @@ export function createDaemonChatContentReadsModule(
             const receipt = await repository.getReceipt(
               scope,
               params.commandId,
+              { initializeIfMissing: false },
             );
             return projectDaemonSendReceipt(receipt, params.scope.chatId);
           } catch (error) {
@@ -458,10 +542,19 @@ export function createDaemonChatContentReadsModule(
           context,
         ): Promise<CanopyQueryResult<'core.chat.content.read'>> => {
           admitChatReadScope(params.scope, context.caller);
-          assertTranscriptSourceServed(params);
-          const repository = requireRepository();
+          admitTranscriptSource(params, context);
           try {
-            const scope = await confined(params.scope);
+            if (params.turnRecords !== undefined)
+              return await readChatTurnRecords(
+                { ...params, turnRecords: params.turnRecords },
+                context.caller,
+                async () => ({
+                  repository: requireRepository(),
+                  scope: await confined(params.scope),
+                }),
+                turnRecordTexts,
+              );
+            const { repository, scope } = await openSource(params, context);
             const result = await repository.content(
               {
                 ...scope,
@@ -495,10 +588,9 @@ export function createDaemonChatContentReadsModule(
           context,
         ): Promise<CanopyQueryResult<'core.chat.toolOutput.read'>> => {
           admitChatReadScope(params.scope, context.caller);
-          assertTranscriptSourceServed(params);
-          const repository = requireRepository();
+          admitTranscriptSource(params, context);
           try {
-            const scope = await confined(params.scope);
+            const { repository, scope } = await openSource(params, context);
             const request = {
               ...scope,
               chatId: params.scope.chatId,
@@ -536,15 +628,32 @@ export function createDaemonChatContentReadsModule(
             );
           }
         },
+        'core.chat.visual.find': async (
+          params,
+          context,
+        ): Promise<CoreChatVisualFindResult> => {
+          admitChatReadScope(params.scope, context.caller);
+          try {
+            return await findDaemonChatVisual(params, context, async () => ({
+              repository: requireRepository(),
+              scope: await confined(params.scope),
+            }));
+          } catch (error) {
+            return translateContentReadError(
+              error,
+              'core.chat.visual.find',
+              params.scope.chatId,
+            );
+          }
+        },
         'core.chat.visual.read': async (
           params,
           context,
         ): Promise<CanopyQueryResult<'core.chat.visual.read'>> => {
           admitChatReadScope(params.scope, context.caller);
-          assertTranscriptSourceServed(params);
-          const repository = requireRepository();
+          admitTranscriptSource(params, context);
           try {
-            const scope = await confined(params.scope);
+            const { repository, scope } = await openSource(params, context);
             const result = await repository.visual(
               scope,
               params.scope.chatId,

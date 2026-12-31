@@ -13,36 +13,16 @@ import {
 import { CanopyErrorPayloadSchema } from '../errors';
 import { inherentOperationErrorSchema } from './shared';
 
-// ---------------------------------------------------------------------------
-// The managed OpenCode connection on the core (CAN-9909, RC-10 / CAN-3745).
-//
-// Core owns the `opencodeEnabled` preference write (through its own
-// preferences document, with client-level write admission), the setup
-// reservation lifecycle (`connect`, `enable`, `cancel`, `disconnect`), status
-// reads, and managed OpenCode model/account discovery (`models.list`).
-// Electron main keeps runtime installation/downloads, revocation, provider
-// sign-in, window setup ownership, Remote Control sign-in guards, live
-// runtime leases, the model registry, and account snapshot publication.
-// Nothing here calls back into main.
-// ---------------------------------------------------------------------------
-
-/** Only Electron main's own session holds this; windows and other peers never do. */
 export const CORE_OPENCODE_GRANT = 'core.opencode.connection' as const;
 
-/** Every refusal code the OpenCode operations use. */
 export const CORE_OPENCODE_ERROR_CODES = [
-  // Another setup (connect or disconnect) is running; nothing changed.
   'core.opencode.setupRunning',
-  // `enable` named no setup that is admitted and current; nothing changed.
   'core.opencode.setupNotCurrent',
-  // The setup was cancelled or ran out of time; nothing was enabled.
   'core.opencode.cancelled',
-  // Any other failure, with the service's own user-facing copy.
   'core.opencode.failed',
 ] as const;
 export type CoreOpenCodeErrorCode = (typeof CORE_OPENCODE_ERROR_CODES)[number];
 
-/** The most time one setup may run, as Settings has always allowed. */
 export const CORE_OPENCODE_SETUP_TIMEOUT_MS = 10 * 60_000;
 
 const OPERATION_ID = z
@@ -52,9 +32,7 @@ const OPERATION_ID = z
   .regex(/^[A-Za-z0-9_.:-]+$/);
 
 export const CoreOpenCodeStatusResultSchema = z.strictObject({
-  /** Whether `opencodeEnabled` is persisted true and no setup is running. */
   enabled: z.boolean(),
-  /** A connect or disconnect is running on the daemon. */
   setupRunning: z.boolean(),
 });
 
@@ -144,7 +122,6 @@ const openCodeError = CanopyErrorPayloadSchema.extend({
 export const CORE_OPENCODE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   'core',
   {
-    // Reads the `opencodeEnabled` preference and setup reservation state.
     'core.opencode.connection.status.get': defineCanopyQuery({
       plane: 'core',
       domain: 'opencode',
@@ -158,8 +135,6 @@ export const CORE_OPENCODE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
       result: CoreOpenCodeStatusResultSchema,
       error: inherentOperationErrorSchema(['core.opencode.failed']),
     }),
-    // Verifies the installed pinned OpenCode runtime and discovers its
-    // connected models and account metadata over a temporary ACP session.
     'core.opencode.connection.models.list': defineCanopyQuery({
       plane: 'core',
       domain: 'opencode',
@@ -182,10 +157,6 @@ export const CORE_OPENCODE_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
 
 export const CORE_OPENCODE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
-    // Admits and reserves a setup and saves `opencodeEnabled: false`. The
-    // setup stays open for `enable` until it is cancelled or its time runs
-    // out. Main revokes its live runtimes, installs and discovers only after
-    // this succeeds.
     'core.opencode.connection.connect': defineCanopyInstruction({
       plane: 'core',
       domain: 'opencode',
@@ -200,7 +171,6 @@ export const CORE_OPENCODE_INSTRUCTION_DEFINITIONS =
       result: z.strictObject({ enabled: z.boolean() }),
       error: openCodeError,
     }),
-    // Ends the admitted setup with this id by saving `opencodeEnabled: true`.
     'core.opencode.connection.enable': defineCanopyInstruction({
       plane: 'core',
       domain: 'opencode',
@@ -215,7 +185,6 @@ export const CORE_OPENCODE_INSTRUCTION_DEFINITIONS =
       result: z.strictObject({ enabled: z.boolean() }),
       error: openCodeError,
     }),
-    // Ends the setup with this id, or any setup, with nothing enabled.
     'core.opencode.connection.cancel': defineCanopyInstruction({
       plane: 'core',
       domain: 'opencode',
@@ -230,7 +199,6 @@ export const CORE_OPENCODE_INSTRUCTION_DEFINITIONS =
       result: z.strictObject({ cancelled: z.boolean() }),
       error: openCodeError,
     }),
-    // Saves `opencodeEnabled: false`.
     'core.opencode.connection.disconnect': defineCanopyInstruction({
       plane: 'core',
       domain: 'opencode',
@@ -246,7 +214,6 @@ export const CORE_OPENCODE_INSTRUCTION_DEFINITIONS =
     }),
   });
 
-/** Every operation the daemon serves for OpenCode. */
 export const CORE_OPENCODE_OPERATIONS: readonly string[] = [
   ...Object.keys(CORE_OPENCODE_QUERY_DEFINITIONS),
   ...Object.keys(CORE_OPENCODE_INSTRUCTION_DEFINITIONS),

@@ -10,18 +10,12 @@ interface Point {
 const move = (point: Point): string =>
   `await page.mouse.move(${point.x}, ${point.y});`;
 
-/** `base`, moved by a distance: `box.x + 12.5`, `y - 30`. */
 function offset(base: string, by: number): string {
   const amount = Math.round(by * 100) / 100;
   if (amount === 0) return base;
   return amount > 0 ? `${base} + ${amount}` : `${base} - ${-amount}`;
 }
 
-/**
- * Finds the element again before the pointer moves. The action scrolled it
- * into view and then measured its point, so the point is replayed from the
- * element's box, wherever the replay's own scroll leaves it.
- */
 function fromElement(locator: string, what: string, lines: string[]): string {
   return [
     '{',
@@ -41,20 +35,13 @@ export function pointerRecording(options: {
   action: 'hover' | 'scroll' | 'drag';
   locator?: string;
   point?: Point;
-  /**
-   * For a hover or drag on an element: the top-left of its box when `point`
-   * was measured, in the same coordinates. With `locator`, the step then
-   * replays from the element instead of from a viewport point.
-   */
   origin?: Point;
-  /** The hover or drag was on an element that nothing replayable locates. */
   unlocated?: boolean;
   destination?: Point;
   steps?: number;
   modifiers?: string[];
   scroll?: AmountScrollResult;
   page?: boolean;
-  /** The normalized words a to-text scroll matched inside the located element. */
   text?: string;
 }): BrowserRecordingStep {
   let playwright = '// This action has no replayable locator or point.';
@@ -88,7 +75,6 @@ export function pointerRecording(options: {
             `const x = ${offset('box.x', point.x - origin.x)}, y = ${offset('box.y', point.y - origin.y)};`,
             'await page.mouse.move(x, y);',
             ...press,
-            // The destination is not scrolled: it keeps its distance from the source.
             `await page.mouse.move(${offset('x', destination.x - point.x)}, ${offset('y', destination.y - point.y)}, ${steps});`,
             ...release,
           ])
@@ -105,10 +91,7 @@ export function pointerRecording(options: {
       playwright =
         options.text === undefined
           ? `await ${options.locator}.scrollIntoViewIfNeeded();`
-          : // The action scrolled to the words. Their element comes into
-            // view first, with the frames around it; it can be far taller
-            // than the viewport, so the words are then centred inside it.
-            [
+          : [
               `await ${options.locator}.scrollIntoViewIfNeeded();`,
               `await ${options.locator}.evaluate((element, text) => {`,
               `  const center = ${CENTER_TEXT_MATCH.replace(/\n/g, '\n  ')};`,

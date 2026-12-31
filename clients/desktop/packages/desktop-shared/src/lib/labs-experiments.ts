@@ -18,6 +18,8 @@ import { SIDEBAR_NAV_ITEM_KEYS } from '@canopy/protocol/sidebar';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol/ui-labels';
 import { NAVIGATION_PAGE_MAP, type NavigationPage } from '../types';
 
+export const PROMPT_STASH_EXPERIMENT_ID = 'prompt-stash';
+
 export interface LabsExperiment {
   id: string;
   name: string;
@@ -25,7 +27,6 @@ export interface LabsExperiment {
   pages: readonly NavigationPage[];
   sidebarKeys: readonly string[];
   flagKey: string;
-  /** When true the experiment is listed and enabled only while Early access is on. */
   requiresEarlyAccess: boolean;
   requiresExperiment?: string;
   requiresExperimentReason?: string;
@@ -58,7 +59,7 @@ export const LABS_EXPERIMENTS: readonly LabsExperiment[] = [
     id: 'sidebar',
     name: 'Sidebar',
     description:
-      'Use compact sidebar rows, focused status indicators, chat titles and activity ages.',
+      'Use compact sidebar rows, focused status indicators and chat titles.',
     pages: [],
     sidebarKeys: [],
     flagKey: CLIENT_FEATURE_FLAGS.canopyDesktopLabsSidebar.key,
@@ -66,20 +67,25 @@ export const LABS_EXPERIMENTS: readonly LabsExperiment[] = [
   },
 
   {
-    // Never listed (CAN-10543): the entry stays so the flag is evaluated and
-    // readers find `enabled`, which `isBotsAvailable` takes from the flag
-    // alone. The Portal follows the same rule (WEB_FOLLOWED_LABS_EXPERIMENTS)
-    // for its Bots section and Bots list (CAN-8318).
     id: BOTS_EXPERIMENT_ID,
     name: 'Bots',
     description: `Create more Bots like the ${ORCHESTRATOR_LABEL}, each with its own instructions and chats, and pin them to projects.`,
-    // The Bots list (BOTS-08). The Bots section is not a nav key.
     pages: ['bots'],
     sidebarKeys: [],
     flagKey: CLIENT_FEATURE_FLAGS.canopyDesktopLabsBots.key,
     requiresEarlyAccess: false,
   },
 
+  {
+    id: PROMPT_STASH_EXPERIMENT_ID,
+    name: 'Prompt stash',
+    description:
+      "Park a chat's draft from the composer's + menu and bring it back later, several per chat.",
+    pages: [],
+    sidebarKeys: [],
+    flagKey: CLIENT_FEATURE_FLAGS.canopyDesktopLabsPromptStash.key,
+    requiresEarlyAccess: false,
+  },
   {
     id: 'statistics-page',
     name: 'Statistics',
@@ -91,7 +97,6 @@ export const LABS_EXPERIMENTS: readonly LabsExperiment[] = [
   },
   {
     id: 'audit-trail-page',
-    // Matches the sidebar row label for `audit`.
     name: 'Audit trail',
     description: 'A log of what agents did.',
     pages: ['audit'],
@@ -131,8 +136,6 @@ export function validateLabsExperiments(
         throw new Error('Invalid fixture availability.');
     } else if (
       !flag ||
-      // Main and preload validate a flag's values as availabilities only
-      // when it is in `LABS_EXPERIMENT_FLAG_KEYS`.
       !isLabsExperimentFlagKey(entry.flagKey) ||
       !isLabsExperimentAvailability(flag.launchDarklyDisabledDefaultValue) ||
       !isLabsExperimentAvailability(flag.launchDarklyEnabledUnavailableValue)
@@ -223,7 +226,6 @@ export const labsExperimentsSnapshotSchema = z
       .array(
         experimentMetadataSchema.extend({
           availability: z.enum(LABS_EXPERIMENT_AVAILABILITIES),
-          // Older snapshots lack provenance; main always emits it now.
           availabilitySource: z
             .enum(LABS_EXPERIMENT_AVAILABILITY_SOURCES)
             .optional(),
@@ -308,30 +310,43 @@ export function hiddenLabsSidebarKeys(
     .flatMap((entry) => [...entry.sidebarKeys]);
 }
 
-/**
- * Every sidebar key an experiment in `entries` owns, once each, in registry
- * order. The sidebar marks these rows with the Labs marker. Enabled state does
- * not matter: a key whose experiment is off is hidden and never renders, and a
- * key whose experiment leaves the registry stops being owned.
- */
+export function withRegisteredLabsOwnership(
+  snapshot: LabsExperimentsSnapshot,
+): LabsExperimentsSnapshot {
+  return {
+    ...snapshot,
+    experiments: snapshot.experiments.map((entry) => {
+      const registered = LABS_EXPERIMENTS.find(({ id }) => id === entry.id);
+      return registered === undefined
+        ? entry
+        : {
+            ...entry,
+            pages: [...registered.pages],
+            sidebarKeys: [...registered.sidebarKeys],
+          };
+    }),
+  };
+}
+
 export function labsOwnedSidebarKeys(
   entries: readonly LabsExperiment[] = LABS_EXPERIMENTS,
 ): string[] {
   return Array.from(
-    new Set(entries.flatMap((entry) => [...entry.sidebarKeys])),
+    new Set(
+      entries
+        .filter((entry) => entry.id !== BOTS_EXPERIMENT_ID)
+        .flatMap((entry) => [...entry.sidebarKeys]),
+    ),
   );
 }
 export function parseLabsExperimentFixtures(value: unknown): LabsExperiment[] {
   const entries = z
     .array(
       experimentMetadataSchema.extend({
-        // Fixtures predate independent experiments, so they stay gated by
-        // Early access unless they opt out.
         requiresEarlyAccess: z.boolean().default(true),
         fixtureAvailability: z.enum(LABS_EXPERIMENT_AVAILABILITIES),
       }),
     )
-    // Registry plus fixtures must fit the snapshot's 100-entry cap.
     .max(100 - LABS_EXPERIMENTS.length)
     .parse(value);
   validateLabsExperiments([...LABS_EXPERIMENTS, ...entries], true);

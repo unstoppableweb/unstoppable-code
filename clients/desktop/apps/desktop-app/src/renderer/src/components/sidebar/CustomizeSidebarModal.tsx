@@ -15,33 +15,23 @@ import { useSidebarStore } from '@/stores/sidebarStore';
 
 export interface CustomizeSidebarModalProps {
   onClose: () => void;
-  /** Whether the Bots section shows; without it, it isn't listed. */
   botsVisible: boolean;
   workersVisible: boolean;
-  /** `canopy-ledger-enabled`: the Feed shows only while it is on. */
   ledgerEnabled?: boolean;
-  /** Shared artifacts shows only while its page is available (CAN-8018). */
   sharedArtifactsVisible?: boolean;
-  /**
-   * Nav keys the sidebar hides: those of Labs experiments that are off, and
-   * the Orchestrator while the Bots section shows it (CAN-8858).
-   */
+  decisionsVisible?: boolean;
   experimentHiddenKeys?: readonly string[];
 }
 
 const NO_HIDDEN_KEYS: readonly string[] = [];
 
-/**
- * Desktop's host for the shared Customize sidebar: the nav layout from
- * preferences (`sidebarNavLayout`) and the section layout from the sidebar
- * sections store (`sidebarSectionLayout`), under desktop's nav visibility.
- */
 export function CustomizeSidebarModal({
   onClose,
   botsVisible,
   workersVisible,
   ledgerEnabled = false,
   sharedArtifactsVisible = false,
+  decisionsVisible = false,
   experimentHiddenKeys = NO_HIDDEN_KEYS,
 }: CustomizeSidebarModalProps): JSX.Element {
   const navLayout = useSidebarStore((s) => s.sidebarNavLayout);
@@ -55,12 +45,14 @@ export function CustomizeSidebarModal({
         workersVisible,
         ledgerEnabled,
         sharedArtifactsVisible,
+        decisionsVisible,
         experimentHiddenKeys,
       }),
     [
       workersVisible,
       ledgerEnabled,
       sharedArtifactsVisible,
+      decisionsVisible,
       experimentHiddenKeys,
     ],
   );
@@ -75,7 +67,6 @@ export function CustomizeSidebarModal({
   const save = useCallback(
     (next: CustomizeSidebarLayout): void => {
       setSidebarNavLayout(next.navLayout);
-      // A failed save rolls back in the rail and is reported by the store.
       void desktopSidebarSectionsStore.setLayout(next.sectionLayout);
     },
     [setSidebarNavLayout],
@@ -86,7 +77,6 @@ export function CustomizeSidebarModal({
       sectionLayout={sectionLayout}
       isNavKeyShown={isNavKeyShown}
       isSectionAvailable={isSectionAvailable}
-      // Desktop's section holds live collaboration (CAN-10741).
       sharedSectionLabel={LIVE_COLLABORATION_SECTION_LABEL}
       onSave={save}
       onClose={onClose}

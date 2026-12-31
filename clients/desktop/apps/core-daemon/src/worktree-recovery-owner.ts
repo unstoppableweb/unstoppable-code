@@ -25,8 +25,6 @@ export function recoveryOwnerUnavailable(): CanopyOperationError {
   });
 }
 
-// A reviewed mutation belongs to the original owner epoch. Never reissue it
-// to a replacement or interpret a lost response as permission to run locally.
 export async function requestRecoveryEffect(
   owner: PipelineOwnerChannel,
   context: CanopyHandlerContext,

@@ -1,16 +1,4 @@
 import { ControlButton } from '@canopy/ui-shared/components';
-// Automations panel: the Automations and Watchers tabs of the Workflows page
-// (CAN-3980), reached via the left-nav `Workflows` entry. Triggered activities are owned by
-// the renderer-side `useAutomationsStore` (which mirrors the persisted main
-// process snapshot); Watchers is a thin presentational reuse of the App
-// Advisor watcher store + the new `WatcherManagementButton`/modal helpers.
-//
-// This module re-exports the reusable form state (`FormState`,
-// `activityToFormState`, `buildTrigger`, `buildAction`) so adjacent
-// automation surfaces keep their imports. The form state lives in
-// `automations/form/automationFormState` and the fields in
-// `automations/form/ActivityFormBody`; the form itself opens in the
-// Workflows edit shell (CAN-4072).
 /* eslint-disable react-refresh/only-export-components */
 
 import { automationRunHoldsActivity } from '@canopy/desktop-shared/lib/automation-run-phase';
@@ -162,11 +150,6 @@ function formatNextRunPreview(date: Date | null): string | null {
   }
 }
 
-/**
- * A reveal accepted from the navigation store (CAN-3651). `token` is unique
- * per accepted request so scroll and focus happen once per request, even when
- * the same activity is revealed twice.
- */
 interface AutomationRevealState {
   activityId: string;
   outcome: AutomationRevealOutcome;
@@ -174,81 +157,52 @@ interface AutomationRevealState {
   status: 'resolving' | 'shown' | 'unavailable';
 }
 
-/** The revealed row as the Triggered tab sees it. */
 interface TriggeredRevealTarget {
   activityId: string;
   outcome: AutomationRevealOutcome;
   token: number;
 }
 
-/**
- * Bounds the refresh used to resolve a reveal: one requested load, plus one
- * more only when a context switch discarded the first before it hydrated.
- */
 const REVEAL_REFRESH_ATTEMPTS = 2;
 
-/**
- * What the page's body works with: the automations it loaded, the scope, and
- * the row handlers and reveal state it owns. The Workflows tabs (CAN-3981)
- * draw their own surfaces from this instead of the page's lists.
- */
 export interface AutomationsPageBodyApi {
-  /** Every automation, in or out of the selected context. */
   readonly activities: readonly ScheduledActivity[];
-  /** Automations in the selected context. */
   readonly scopedActivities: readonly ScheduledActivity[];
   readonly recentRuns: readonly ScheduledActivityRun[];
-  /** The first load has not finished. */
   readonly loading: boolean;
   readonly error: string | null;
-  /** Loads the automations again, such as after a failed load. */
   readonly reload: () => Promise<void>;
   readonly mutationError: string | null;
   readonly scope: AutomationScope;
   readonly describeAction: (action: AutomationAction) => string;
   readonly beginCreate: () => void;
   readonly beginEdit: (activity: ScheduledActivity) => void;
-  /** Opens an automation's run history. */
   readonly beginView: (activity: ScheduledActivity) => void;
-  /**
-   * Runs the automation now and reports how that call went. An automation
-   * whose shared workflow changed opens its review instead, which is not a
-   * failure.
-   */
   readonly runNow: (
     activity: ScheduledActivity,
   ) => Promise<AutomationMutationResponse>;
-  /** Turns the automation on or off and reports how that call went. */
   readonly toggleEnabled: (
     activity: ScheduledActivity,
   ) => Promise<AutomationMutationResponse>;
-  /** Adds a copy of the automation, switched off, and reports how it went. */
+  readonly setEnabled: (
+    activity: ScheduledActivity,
+    enabled: boolean,
+  ) => Promise<AutomationMutationResponse>;
   readonly duplicate: (
     activity: ScheduledActivity,
   ) => Promise<AutomationMutationResponse>;
   readonly share: (activity: ScheduledActivity) => void;
-  /**
-   * Deletes the automation; throws with the refusal. With `workflow`, a
-   * workflow schedule takes its whole workflow page with it (CAN-5782).
-   */
   readonly remove: (
     activity: ScheduledActivity,
     options?: { workflow?: boolean },
   ) => Promise<void>;
-  /** The automation whose Run now is in flight. */
   readonly runningActivityId: string | null;
-  /** A just-installed or just-updated automation to point at (CAN-3651). */
   readonly revealedActivityId: string | null;
   readonly revealNotice: ReactNode;
   readonly endReveal: () => void;
 }
 
 export interface AutomationsPageProps {
-  /**
-   * Draws the page body. Omit for the page's own lists. The form, the run
-   * history, the shared-pipeline review and the Share dialog stay with the
-   * page either way.
-   */
   readonly renderBody?: (api: AutomationsPageBodyApi) => ReactNode;
 }
 
@@ -292,7 +246,6 @@ export function AutomationsPage({
     return unsubscribe;
   }, []);
 
-  // The Runs feed lists watchers, so the page keeps their store current.
   useEffect(() => {
     const store = useAppAdvisorWatchersStore.getState();
     const unsubscribe = store.subscribeBridge();
@@ -310,8 +263,6 @@ export function AutomationsPage({
   useEffect(() => {
     if (!chatProjectsLoaded) {
       void loadChatProjects().catch((error: unknown) => {
-        // Non-fatal: the sidebar's load retries, and the resolver falls back
-        // to no project name until the list arrives (CAN-7316).
         reportClientAppError(error, { source: 'automations-chat-projects' });
       });
     }
@@ -352,7 +303,6 @@ export function AutomationsPage({
     [actionNameResolver],
   );
 
-  // Held by id so the modal always reads the live activity from the store.
   const [reviewingActivityId, setReviewingActivityId] = useState<string | null>(
     null,
   );
@@ -371,9 +321,6 @@ export function AutomationsPage({
   const [reveal, setReveal] = useState<AutomationRevealState | null>(null);
   const revealTokenRef = useRef(0);
 
-  // Lists follow the sidebar's Personal/organization context (CAN-3448).
-  // Deep links, reviews and installed-copy detection keep the full list so an
-  // out-of-context automation still opens.
   const scope = useAutomationScope();
   const scopedActivities = useMemo(
     () => activities.filter(scope.inContext),
@@ -416,19 +363,11 @@ export function AutomationsPage({
       : {}),
   });
 
-  // -------------------------------------------------------------------------
-  // Form helpers
-  // -------------------------------------------------------------------------
-
-  // The form and the run history open in the Workflows edit shell
-  // (CAN-4072), which loads the automation from the store itself.
   const beginCreate = useCallback(() => {
     clearMutationError();
     useNavigationStore.getState().openAutomationDraft();
   }, [clearMutationError]);
 
-  // Working with another row ends a reveal; opening the revealed row's own
-  // details or editor keeps its cue.
   const endRevealUnlessFor = useCallback((activityId: string): void => {
     setReveal((current) =>
       current !== null && current.activityId !== activityId ? null : current,
@@ -459,9 +398,6 @@ export function AutomationsPage({
     [endRevealUnlessFor],
   );
 
-  // An edit link or another surface opening a different automation in the
-  // shell supersedes a reveal, as working with another row does; the
-  // revealed automation's own shell keeps its cue.
   const shellActivityId = useNavigationStore((s) =>
     s.workflowEdit?.kind === 'automation' ? s.workflowEdit.activityId : null,
   );
@@ -487,9 +423,6 @@ export function AutomationsPage({
     }
   }, [pendingAutomationSharedPipelineReview, hydrated, activities]);
 
-  // Consume a reveal request (an install or update finished from a share
-  // link) into page-local state right away, hydrated or not, so it can never
-  // fire on a later visit. It dies with the page.
   const pendingAutomationReveal = useNavigationStore(
     (s) => s.pendingAutomationReveal,
   );
@@ -509,8 +442,6 @@ export function AutomationsPage({
     });
   }, [pendingAutomationReveal]);
 
-  // Resolve by exact id against the full list (not the context-filtered
-  // one), so another copy of the same share never stands in for it.
   const revealedActivity = useMemo(
     () =>
       reveal
@@ -529,10 +460,6 @@ export function AutomationsPage({
     );
   }, [revealFound, revealResolving]);
 
-  // Not in the list yet: request the existing load action and wait for that
-  // request itself to finish. A refresh that ends without the id (or fails)
-  // ends the reveal honestly instead of polling. A newer request, unmount,
-  // or the id arriving through the bridge cancels this attempt.
   const resolvingToken = revealResolving ? reveal.token : null;
   const resolvingActivityId = revealResolving ? reveal.activityId : null;
   useEffect(() => {
@@ -550,7 +477,6 @@ export function AutomationsPage({
         await useAutomationsStore.getState().hydrate({ joinInFlight: true });
         if (cancelled) return;
         const state = useAutomationsStore.getState();
-        // Found: the list effect above marks the reveal shown.
         if (state.activities.some((entry) => entry.id === resolvingActivityId))
           return;
         if (state.hydrated || state.error !== null) break;
@@ -567,8 +493,6 @@ export function AutomationsPage({
     };
   }, [resolvingActivityId, resolvingToken]);
 
-  // Select the revealed row once it is shown, but only when the selected
-  // context lists it; an out-of-context target gets the notice alone.
   const revealShownToken = reveal?.status === 'shown' ? reveal.token : null;
   const revealVisible =
     revealedActivity !== null && scope.inContext(revealedActivity);
@@ -580,7 +504,6 @@ export function AutomationsPage({
     setSelectedActivityId(reveal.activityId);
   }, [reveal, revealShownToken, revealVisible]);
 
-  // The target was deleted after it was shown.
   useEffect(() => {
     if (reveal?.status === 'shown' && hydrated && !revealFound) {
       setReveal(null);
@@ -603,8 +526,6 @@ export function AutomationsPage({
     let runsInLabel: string | null = null;
     if (revealedActivity !== null && !revealVisible) {
       runsInLabel = scope.runsInLabel(revealedActivity);
-      // An off automation has not acquired an execution context yet. Name
-      // its saved target's owner instead, using the existing context label.
       if (runsInLabel === null) {
         const action = revealedActivity.action;
         const targetId =
@@ -655,13 +576,18 @@ export function AutomationsPage({
         }
       : null;
 
-  // -------------------------------------------------------------------------
-  // Activity actions
-  // -------------------------------------------------------------------------
-
   const handleToggleEnabled = useCallback(
     (activity: ScheduledActivity): Promise<AutomationMutationResponse> =>
       updateActivity({ id: activity.id, enabled: !activity.enabled }),
+    [updateActivity],
+  );
+
+  const handleSetEnabled = useCallback(
+    (
+      activity: ScheduledActivity,
+      enabled: boolean,
+    ): Promise<AutomationMutationResponse> =>
+      updateActivity({ id: activity.id, enabled }),
     [updateActivity],
   );
 
@@ -684,7 +610,6 @@ export function AutomationsPage({
     async (
       activity: ScheduledActivity,
     ): Promise<AutomationMutationResponse> => {
-      // A changed shared pipeline must be reviewed before it can run again.
       if (activity.sharedPipelineReview) {
         handleReview(activity);
         return { ok: true };
@@ -711,10 +636,6 @@ export function AutomationsPage({
     [activityDeleting, deleteActivity],
   );
 
-  // -------------------------------------------------------------------------
-  // Render
-  // -------------------------------------------------------------------------
-
   const modals = (
     <>
       {reviewingActivity && (
@@ -729,10 +650,7 @@ export function AutomationsPage({
           activity={shareActivity}
           onClose={(): void => setShareActivity(null)}
           onOpenAccountSettings={openAccountSettings}
-          onShared={(): void => {
-            // The main-process handler persists remote metadata and the
-            // service broadcast refreshes the store; nothing to reload here.
-          }}
+          onShared={(): void => {}}
         />
       )}
     </>
@@ -756,6 +674,7 @@ export function AutomationsPage({
           beginView,
           runNow: handleRunNow,
           toggleEnabled: handleToggleEnabled,
+          setEnabled: handleSetEnabled,
           duplicate: handleDuplicate,
           share: handleShare,
           remove: async (activity, options): Promise<void> => {
@@ -853,20 +772,16 @@ export function AutomationsPage({
 
 interface TriggeredActivitiesTabProps {
   activities: ScheduledActivity[];
-  /** The selected context, when it hides automations from this list. */
   hiddenByContextLabel?: string | null;
   loading: boolean;
   onRunNow: (activity: ScheduledActivity) => Promise<unknown>;
-  /** Opens the shared-pipeline review for an automation that needs one. */
   onReview: (activity: ScheduledActivity) => void;
   onToggleEnabled: (activity: ScheduledActivity) => Promise<unknown>;
   onEdit: (activity: ScheduledActivity) => void;
-  /** Row/entry click: opens the read-only details modal (not the edit form). */
   onView: (activity: ScheduledActivity) => void;
   onShare: (activity: ScheduledActivity) => void;
   onDelete: (activity: ScheduledActivity) => Promise<void>;
   activityDeleting: string | null;
-  /** Disarms the two-step delete without deleting (focus leave / Escape). */
   onDisarmDelete: () => void;
   activityRunning: string | null;
   selectedActivityId: string | null;
@@ -875,11 +790,8 @@ interface TriggeredActivitiesTabProps {
   onBeginCreate: () => void;
   describeAction: (action: AutomationAction) => string;
   describeRunsIn: (activity: ScheduledActivity) => string | null;
-  /** Rendered above the list and the empty state alike. */
   notice?: ReactNode;
-  /** A just-installed or just-updated row to show (CAN-3651). */
   revealTarget?: TriggeredRevealTarget | null;
-  /** An explicit view change ends the reveal. */
   onRevealEnd?: () => void;
 }
 
@@ -907,17 +819,11 @@ function TriggeredActivitiesTab({
   revealTarget = null,
   onRevealEnd,
 }: TriggeredActivitiesTabProps): JSX.Element {
-  // View state for the tab. View mode + calendar sub-view are sticky
-  // (localStorage); anchor date and show-disabled are session-only. These are
-  // purely a presentation concern of this tab, so they live here and need no
-  // new props from AutomationsPage.
   const [viewMode, setViewMode] = useState<AutomationsViewMode>(loadViewMode);
   const [calendarView, setCalendarView] =
     useState<CalendarView>(loadCalendarView);
   const [anchorDate, setAnchorDate] = useState<Date>(() => new Date());
   const [showDisabled, setShowDisabled] = useState<boolean>(false);
-  // List sort is sticky too. One state drives both the active table and the
-  // Previously Triggered table; `null` keeps the order the store returns.
   const [sort, setSort] = useState<TriggeredSortState | null>(
     loadTriggeredSort,
   );
@@ -925,8 +831,6 @@ function TriggeredActivitiesTab({
   const handleSortToggle = useCallback((column: TriggeredSortColumn): void => {
     setSort((current) => cycleTriggeredSort(current, column));
   }, []);
-  // Persisted from an effect so the state updater above stays pure. The
-  // mount-time write only re-saves what was loaded (or drops a corrupt value).
   useEffect(() => {
     saveTriggeredSort(sort);
   }, [sort]);
@@ -939,13 +843,9 @@ function TriggeredActivitiesTab({
     },
     [onRevealEnd],
   );
-  // A visible reveal shows the list without saving over a calendar
-  // preference; the saved mode returns when the reveal ends.
   const effectiveViewMode: AutomationsViewMode =
     revealTarget !== null ? 'list' : viewMode;
 
-  // Scroll to and focus the revealed row once per accepted reveal, after the
-  // share landing has closed and restored focus, and after the row mounts.
   const listRef = useRef<HTMLDivElement>(null);
   const focusedRevealTokenRef = useRef<number | null>(null);
   const revealToken = revealTarget?.token ?? null;
@@ -1091,8 +991,6 @@ function TriggeredActivitiesTab({
             onCalendarViewChange={handleCalendarViewChange}
             onAnchorDateChange={setAnchorDate}
             onToggleShowDisabled={handleToggleShowDisabled}
-            // Calendar event clicks are entry clicks: they open the read-only
-            // details modal, matching the list rows.
             onEdit={onView}
             onSelect={onSelect}
             describeAction={describeAction}
@@ -1105,28 +1003,22 @@ function TriggeredActivitiesTab({
 
 interface TriggeredActivityRowHandlers {
   onRunNow: (activity: ScheduledActivity) => Promise<unknown>;
-  /** Opens the shared-pipeline review for an automation that needs one. */
   onReview: (activity: ScheduledActivity) => void;
   onToggleEnabled: (activity: ScheduledActivity) => Promise<unknown>;
   onEdit: (activity: ScheduledActivity) => void;
-  /** Row click: opens the read-only details modal (not the edit form). */
   onView: (activity: ScheduledActivity) => void;
   onShare: (activity: ScheduledActivity) => void;
   onDelete: (activity: ScheduledActivity) => Promise<void>;
   activityDeleting: string | null;
-  /** Disarms the two-step delete without deleting (focus leave / Escape). */
   onDisarmDelete: () => void;
   activityRunning: string | null;
   selectedActivityId: string | null;
   recentRuns: ScheduledActivityRun[];
   onSelect: (id: string | null) => void;
   describeAction: (action: AutomationAction) => string;
-  /** Shared by the active and Previously Triggered tables; `null` = unsorted. */
   sort: TriggeredSortState | null;
   onSortToggle: (column: TriggeredSortColumn) => void;
-  /** `Runs in {context}` under the name; `null` hides it. */
   describeRunsIn: (activity: ScheduledActivity) => string | null;
-  /** The just-installed or just-updated row, if it is shown. */
   revealTarget: TriggeredRevealTarget | null;
 }
 
@@ -1155,9 +1047,6 @@ function TriggeredActivitiesTable({
   describeRunsIn,
   revealTarget,
 }: TriggeredActivitiesTableProps): JSX.Element {
-  // One `now` for the whole table so every row's next run (and the Next
-  // trigger sort) is measured from the same instant. Not memoized: `now`
-  // changes every render and the list is small.
   const now = new Date();
   const rows: TriggeredActivityRow[] = activities.map((activity) => ({
     activity,
@@ -1261,7 +1150,6 @@ function TriggeredActivitiesTable({
                   ? `${getAutomationTriggerLabel(activity.schedule)} · ${activity.schedule.expression}`
                   : `${getAutomationTriggerLabel(activity.schedule)} · ${new Date(activity.schedule.runAt).toLocaleString()}`}
               </DataTableCell>
-              {/* Prompt actions quote the prompt, so the cell is blocked. */}
               <DataTableCell
                 overflow="wrap"
                 replay="block"
@@ -1321,10 +1209,6 @@ function TriggeredActivitiesTable({
                   >
                     <DocumentPencilIcon size="sm" />
                   </TableActionButton>
-                  {/* Usage-limit resume rows are generated by the "Schedule
-                        Resume" banner and bind to a local pipeline execution,
-                        so they can never be shared — hide the affordance
-                        rather than offer a dead end. */}
                   {activity.action.type !== 'pipeline_execution_resume' && (
                     <TableActionButton
                       label="Share"
@@ -1359,13 +1243,9 @@ function PreviouslyTriggeredSection({
   expandForRevealToken,
   ...handlers
 }: TriggeredActivitiesTableProps & {
-  /** Expands the section once for a reveal whose row it holds. */
   expandForRevealToken: number | null;
 }): JSX.Element {
   const [expanded, setExpanded] = useState(false);
-  // Adjusted during render (not in an effect) so the revealed row is mounted
-  // by the time the parent's scroll-and-focus effect looks for it. The user
-  // can still collapse the section afterwards.
   const [expandedForToken, setExpandedForToken] = useState<number | null>(null);
   if (
     expandForRevealToken !== null &&
@@ -1400,7 +1280,6 @@ function PreviouslyTriggeredSection({
   );
 }
 
-/** The pill's fill beside each dot. */
 const STATUS_PILL_TONES = {
   working: 'info',
   attention: 'warning',
@@ -1434,8 +1313,6 @@ function StatusBadgeDropdown({
   } else if (failed) {
     statusTone = 'danger';
   } else if (activity.enabled) {
-    // A named deviation in docs/design/markers.md: green is the pill's on
-    // state, not a live connection.
     statusTone = 'success';
   } else {
     statusTone = 'filter';
@@ -1470,7 +1347,6 @@ function StatusBadgeDropdown({
         interaction="listbox"
         role="listbox"
         aria-label="Workflow status"
-        // The menu is portaled; keep its clicks off the row underneath.
         onClick={(event): void => event.stopPropagation()}
       >
         <StatusDropdownOption

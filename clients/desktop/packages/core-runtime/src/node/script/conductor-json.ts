@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { CONDUCTOR_JSON_FILE_NAME } from '@canopy/protocol/canopy-json';
 import type { ConductorScripts, ConductorScriptsReader } from './definitions';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -16,7 +17,6 @@ function nonEmptyScript(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-/** `conductor.json` as the desktop maps it: `run` is `launch`, `archive` is `teardown`. */
 function parseConductorJson(raw: string): ConductorScripts | null {
   let parsed: unknown;
   try {
@@ -39,7 +39,7 @@ export function conductorReader(dirPath: string): ConductorScriptsReader {
   return async () => {
     try {
       return parseConductorJson(
-        await readFile(join(dirPath, 'conductor.json'), 'utf8'),
+        await readFile(join(dirPath, CONDUCTOR_JSON_FILE_NAME), 'utf8'),
       );
     } catch (error) {
       if (isMissingFileError(error)) return null;

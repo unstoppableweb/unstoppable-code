@@ -26,12 +26,6 @@ import {
   useFilesNotAttached,
 } from './cloud-task-deletion';
 
-/**
- * The composer of a cloud task deleted on another device (CAN-6614): it says
- * so, keeps the draft and attachments above, and offers Start new chat,
- * which carries them into a new task, and Discard, which asks first when
- * the draft has text. Every chat of the task shows it, for its own draft.
- */
 export function CloudChatDeletedNotice({
   projectId,
   worktreeId,
@@ -41,10 +35,6 @@ export function CloudChatDeletedNotice({
   readonly projectId: string;
   readonly worktreeId: string;
   readonly tabId: string | undefined;
-  /**
-   * Whether the composer showing `tabId` holds text now: typing reaches the
-   * store's drafts only after a pause or a save.
-   */
   readonly composerHasText: boolean;
 }): JSX.Element | null {
   const scope = { projectId, worktreeId };
@@ -66,7 +56,6 @@ export function CloudChatDeletedNotice({
     }),
   );
   const asked = useDeletedTaskDiscardAsked(scope);
-  // Text typed into a task deleted while empty brings its Deleted row.
   useEffect(() => {
     if (deleted && composerHasText)
       showDeletedTaskRowIfUnsent({ projectId, worktreeId });
@@ -85,7 +74,6 @@ export function CloudChatDeletedNotice({
               variant="secondary"
               data-testid="chat-input-chat-deleted-discard"
               onClick={(): void => {
-                // As the composer holds it now, not as last mirrored.
                 if (deletedChatHasDraft(scope, tabId)) setConfirming(true);
                 else discardDeletedCloudTask(scope, tabId);
               }}
@@ -123,7 +111,6 @@ export function CloudChatDeletedNotice({
           cancelTestId="chat-deleted-discard-cancel"
           onConfirm={(): void => {
             setConfirming(false);
-            // The row's Discard drops the whole task; this chat's, its own.
             discardDeletedCloudTask(scope, asked ? undefined : tabId);
           }}
           onCancel={(): void => {
@@ -136,11 +123,6 @@ export function CloudChatDeletedNotice({
   );
 }
 
-/**
- * A new chat names the files it couldn't take: from a deleted chat, a pasted
- * file or one that moved on disk since (CAN-6614); from New task, one whose
- * upload failed (CAN-6763).
- */
 export function CloudChatFilesNotAttachedNotice({
   tabId,
 }: {

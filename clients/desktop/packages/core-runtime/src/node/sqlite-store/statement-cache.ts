@@ -49,15 +49,13 @@ function isRow(value: unknown): value is SqliteStoreRow {
   const cells: unknown[] = Object.values(value);
   for (let i = 0; i < cells.length; i += 1) {
     const cell = cells[i];
-    if (
-      !(
-        cell === null ||
-        typeof cell === 'number' ||
-        typeof cell === 'bigint' ||
-        typeof cell === 'string' ||
-        types.isUint8Array(cell)
-      )
-    ) {
+    if (!(
+      cell === null ||
+      typeof cell === 'number' ||
+      typeof cell === 'bigint' ||
+      typeof cell === 'string' ||
+      types.isUint8Array(cell)
+    )) {
       return false;
     }
   }

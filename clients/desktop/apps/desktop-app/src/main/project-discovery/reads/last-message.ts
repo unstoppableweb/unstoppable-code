@@ -1,3 +1,4 @@
+import { finalReplyMessage } from '@canopy/core-runtime/node/chat/reply-wait';
 import type { PersistedChatMessage } from '@canopy/agent-transcript';
 import type {
   LastMessageResult,
@@ -14,7 +15,6 @@ export type ChatLastMessageResult<TAddress extends ChatReadAddress> = Omit<
   'address'
 > & { address: TAddress };
 
-/** Select the newest visible user message using a bounded scan of raw pages. */
 export async function getLastUserMessage<TContext extends ChatReadContext>(
   reader: TranscriptReader,
   context: TContext,
@@ -51,6 +51,7 @@ export async function getLastUserMessage<TContext extends ChatReadContext>(
         await turnLookup(reader, ordinal + 1)(ordinal),
       );
       await reader.verifyRevision();
+      reader.shown.push(message);
       return toLastMessageResult(context, visible);
     }
 
@@ -66,10 +67,6 @@ export async function getLastUserMessage<TContext extends ChatReadContext>(
   throw scanBudgetExceeded();
 }
 
-/**
- * Select the newest completed canonical turn with a visible final assistant
- * message. Turn-view pages retain those final rows without raw-page scans.
- */
 export async function getLastAgentResponse<TContext extends ChatReadContext>(
   reader: TranscriptReader,
   context: TContext,
@@ -83,9 +80,6 @@ export async function getLastAgentResponse<TContext extends ChatReadContext>(
     });
     const turns = page.turns ?? [];
 
-    // The turn page can include the latest human message as a sticky context
-    // row. It is older than `page.before` and must wait until that window is
-    // actually reached by a later page.
     const windowStart = page.before ?? 0;
     const orderedTurns = [...turns].sort(
       (left, right) => right.start - left.start || right.end - left.end,
@@ -114,34 +108,13 @@ export async function getLastAgentResponse<TContext extends ChatReadContext>(
   throw scanBudgetExceeded();
 }
 
-/** The turn's final visible assistant row, as the turn view selected it. */
 export function finalAssistantMessageInTurn(
   page: ReadPage,
   turn: ReadTurn,
 ): PersistedChatMessage | undefined {
-  // A completed tools-loaded continuation answers the prompt; its projection
-  // keeps the answer, and the latest one comes last in transcript order.
-  const answered = Object.values(turn.continuations ?? {})
-    .filter((continuation) => continuation.complete)
-    .pop();
-  const finalMessageIds = answered?.finalMessageIds.length
-    ? answered.finalMessageIds
-    : turn.finalMessageIds;
-  for (const id of finalMessageIds) {
-    if (!page.messages.some((message) => message.id === id)) throw readFailed();
-  }
-  for (let index = page.messages.length - 1; index >= 0; index -= 1) {
-    const message = page.messages[index];
-    if (!message || !finalMessageIds.includes(message.id)) continue;
-    if (serializeVisibleReadMessage(message, turn.id)?.role === 'assistant')
-      // A Bot's silent reply (BOTS-05) is not a reply: the turn has none, so
-      // it never counts as the last reply or answers a reply wait.
-      return message.silent === true ? undefined : message;
-  }
-  return undefined;
+  return finalReplyMessage(page.messages, turn, readFailed);
 }
 
-/** Shared visible-output policy for latest-response and turn-correlated reads. */
 export function finalVisibleAssistantMessage(
   page: ReadPage,
   turn: ReadTurn,
@@ -170,7 +143,6 @@ export function nextBefore(
   return next;
 }
 
-/** CAN-10128: the turn's stored outcome, from the read target's core facts. */
 function terminalDisposition(
   context: ChatReadContext,
   turnId: string,

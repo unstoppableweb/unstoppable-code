@@ -1,15 +1,3 @@
-/**
- * Process-level Codex feature overrides for every Canopy app-server.
- *
- * These `-c` pairs are applied before caller `configArgs`, so a later `-c`
- * for the same key still wins. Native pipeline admission classifies the
- * resulting session-flag layer against this list and declines anything else.
- *
- * Codex 0.177 made `omit_skill_descriptions` stable and default-on
- * (openai/codex#65812). That lists plugin skills by name and locator only,
- * and sessions stop picking them up from the SKILL.md description
- * (openai/codex#67374). Canopy keeps the description.
- */
 export const CODEX_APP_SERVER_FEATURE_CONFIG_ARGS: readonly string[] = [
   '-c',
   'features.plugin_discovery_prefetch=false',
@@ -19,7 +7,6 @@ export const CODEX_APP_SERVER_FEATURE_CONFIG_ARGS: readonly string[] = [
 
 const FEATURE_ASSIGNMENT = /^features\.([^=]+)=(true|false)$/;
 
-/** The feature map Codex reports for {@link CODEX_APP_SERVER_FEATURE_CONFIG_ARGS}. */
 export function codexAppServerSessionFeatureOverrides(): Readonly<
   Record<string, boolean>
 > {
@@ -50,7 +37,6 @@ export function codexAppServerSessionFeatureOverrides(): Readonly<
   return features;
 }
 
-/** Whether a `config/read` session-flag `features` table is exactly the runtime overrides. */
 export function matchesCodexAppServerSessionFeatures(
   actual: Readonly<Record<string, unknown>>,
 ): boolean {

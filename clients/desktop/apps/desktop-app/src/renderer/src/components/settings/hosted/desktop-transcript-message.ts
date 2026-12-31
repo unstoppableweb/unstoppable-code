@@ -6,14 +6,6 @@ import {
   type RemoteControlChatPart,
 } from '@canopy/protocol/remote-control/shell';
 
-// ---------------------------------------------------------------------------
-// The settings transcript message (memory source transcripts and organization
-// transcript sessions) as the neutral chat message the shared `ChatMessageView`
-// renders. The server projects each message from a `RemoteControlChatMessage`
-// (apps/web/src/lib/org-transcripts/session-read.ts `toTranscriptMessage`), so
-// this only restores the field names and drops anything it can't read.
-// ---------------------------------------------------------------------------
-
 const PART_KINDS: ReadonlySet<string> = new Set<RemoteControlChatPart['kind']>([
   'mcp_activation',
   'text',
@@ -41,13 +33,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The parts the renderer understands; unknown kinds and malformed entries are dropped. */
 function readParts(value: unknown): RemoteControlChatPart[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const parts: RemoteControlChatPart[] = [];
   for (const entry of value) {
     if (!isRecord(entry) || !isPartKind(entry.kind)) continue;
-    // Tool calls pair with their results by occurrence.
     const occurrence = remoteControlToolPartOccurrence(entry);
     parts.push({
       kind: entry.kind,
@@ -66,10 +56,6 @@ function readStatus(status: string): RemoteControlChatMessage['status'] {
   return status === 'failed' || status === 'cancelled' ? status : 'complete';
 }
 
-/**
- * A finished transcript message for `ChatMessageView`. A stored transcript is
- * never streaming, so an unknown or in-progress status renders as complete.
- */
 export function toDesktopTranscriptChatMessage(
   message: ExplorerTranscriptMessage,
 ): RemoteControlChatMessage {

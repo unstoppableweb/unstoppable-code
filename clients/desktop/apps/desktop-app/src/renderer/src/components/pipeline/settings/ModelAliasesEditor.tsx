@@ -38,9 +38,6 @@ function slugify(input: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
-// Net-new alias id generator (mirrors PluginCollectionsEditor's
-// `generateCollectionId`; the plugin-collection helper is module-local there
-// and not exported, so it is duplicated here rather than shared).
 function generateAliasId(name: string, existingIds: string[]): string {
   const base = slugify(name) || 'model-alias';
   let candidate = base;
@@ -78,7 +75,6 @@ function getAgentDefaults(
   return { agent_id: '' };
 }
 
-/** Strip empty optional inline fields so saved YAML stays clean. */
 function normalizeInlineDefaults(
   defaults: PipelineInlineModelAliasDefaults,
 ): PipelineInlineModelAliasDefaults {
@@ -190,7 +186,6 @@ function ModelAliasItem({
 
   return (
     <Surface variant="subtle" corner="12">
-      {/* The remove action sits beside the toggle, not inside it. */}
       <div className="flex items-center">
         <ControlButton
           type="button"

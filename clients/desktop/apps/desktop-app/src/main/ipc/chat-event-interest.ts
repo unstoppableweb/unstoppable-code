@@ -34,7 +34,6 @@ function runInterestKey(run: ChatInterestRunRef): string {
   ]);
 }
 
-/** Return focused runs that were not part of the previous declaration. */
 export function runsEnteringInterest(
   previous: ChatInterestDeclaration | undefined,
   next: ChatInterestDeclaration,
@@ -105,7 +104,6 @@ function liveDetailRunKey(message: ChatEvent): string | undefined {
   ]);
 }
 
-/** Build only when a window or remote session declares a new interest. */
 export function chatInterestKeys(
   declaration: ChatInterestDeclaration,
 ): InterestKeys {
@@ -126,7 +124,6 @@ export function chatInterestKeys(
   return keys;
 }
 
-/** Pure, fail-open decision on one published raw event. */
 export function shouldDropChatEvent(
   interestedChatKeys: InterestKeys | undefined,
   message: unknown,
@@ -159,7 +156,6 @@ export function shouldDropChatEvent(
   );
 }
 
-/** Declaration-identity cache scoped to each receiving page or session. */
 export class ChatEventInterestFilter {
   private readonly cache = new WeakMap<
     object,

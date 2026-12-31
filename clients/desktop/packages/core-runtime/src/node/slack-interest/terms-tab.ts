@@ -1,20 +1,3 @@
-// ---------------------------------------------------------------------------
-// An agent's Slack tab (CAN-9847, CAN-9910): the Slack interest terms the
-// agent contributes to the profile this computer shares (CAN-9803), and the
-// removal of one. Served by core-daemon over `core.slack.interestTerms.list`
-// and `core.slack.interestTerms.remove`.
-//
-// - Only while Slack is enabled (its flag and the person's listening
-//   setting); otherwise `off`. While the flag is on and only listening is
-//   off, `off` says Slack is `offered`, so the tab shows how to connect.
-// - The terms are the latest profile built, without any text on the block
-//   list, so a removal hides its term at once, before the next sync.
-// - A removal names a term the agent lists now, by its text; anything else
-//   is `notFound`, so a caller can only remove, never add, and only what it
-//   was shown. The block list keeps the term's raw text.
-// - An unreadable block list lists nothing and removes nothing.
-// ---------------------------------------------------------------------------
-
 import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
 import {
   normalizeSlackInterestText,
@@ -31,19 +14,13 @@ import {
 } from './interest-terms';
 
 export interface SlackInterestTabDeps {
-  /** Slack is enabled: its flag and the person's listening setting. */
   listening(): Promise<boolean>;
-  /** Slack's flag is on here, whatever the listening setting. */
   offered(): boolean;
-  /** The block list's keys, or null when it can't be read. */
   readBlockList(): Promise<ReadonlySet<string> | null>;
-  /** The latest profile built, building one when there is none yet. */
   terms(): Promise<readonly LocalSlackInterestTerm[]>;
-  /** Puts a term on the block list; rejects when the list refuses it. */
   block(source: SlackInterestSource, text: string): Promise<void>;
 }
 
-/** The agent's source; the default Bot is the Orchestrator. */
 function sourceOf(agent: CoreSlackInterestAgent): SlackInterestSource {
   return agent.kind === 'bot' && agent.botId !== APP_ADVISOR_BOT_ID
     ? { kind: 'bot', botId: agent.botId }
@@ -59,10 +36,6 @@ function belongsTo(
     : term.source.kind === 'orchestrator';
 }
 
-/**
- * The agent's terms the block list leaves in (a removed text, for every
- * agent), each normalized text once: one Remove blocks every row of it.
- */
 async function agentTerms(
   deps: SlackInterestTabDeps,
   source: SlackInterestSource,
@@ -94,13 +67,11 @@ export async function listSlackInterestTabTerms(
     return deps.offered() ? { state: 'off', offered: true } : { state: 'off' };
   return {
     state: 'terms',
-    terms: terms.map(
-      (term): CoreSlackInterestListedTerm => ({
-        text: term.text,
-        kind: term.kind,
-        origin: term.origin,
-      }),
-    ),
+    terms: terms.map((term): CoreSlackInterestListedTerm => ({
+      text: term.text,
+      kind: term.kind,
+      origin: term.origin,
+    })),
   };
 }
 

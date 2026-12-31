@@ -25,6 +25,7 @@ import {
   filterBotWorkItems,
   holdsBotWorkSecret,
   type BotWorkIds,
+  type BotWorkApplyOutcome,
 } from './work';
 import {
   claimBotSuggestion,
@@ -36,37 +37,34 @@ import {
   type BotWorkStore,
 } from './work-store';
 
-/** What a Bot's settings say about check-ins, as the work record reads it. */
 export interface BotWorkCheckInSettings {
   readonly enabled: boolean;
   readonly offerDismissed: boolean;
-  /** When the Bot may check in; null is any time. */
   readonly activeHours: BotActiveHours | null;
 }
 
 export interface CoreBotsWorkModuleOptions {
   readonly dataRoot: string;
-  /** The Bots gate. */
   readonly isEnabled: () => boolean;
-  /** The Bot work switch (`canopy-desktop-bot-work`); on when absent. */
-  readonly rolloutEnabled?: () => boolean;
+  readonly rolloutEnabled: () => boolean;
   readonly refreshEnabled?: () => Promise<boolean>;
-  /** Whether the Bot exists and is not deleted. An archived Bot exists. */
   readonly botExists: (botId: BotId) => Promise<boolean>;
-  /** The Bot's check-in settings; off and not dismissed until it has any. */
   readonly checkInSettings: (botId: BotId) => Promise<BotWorkCheckInSettings>;
-  /** When check-ins could next pick up an item of this Bot, or null. */
   readonly nextDueAt?: (
     botId: BotId,
     record: BotWorkFile,
     settings: BotWorkCheckInSettings,
   ) => Promise<string | null>;
-  /** The Bot's suggestion settings; none allowed until it has any. */
   readonly suggestionSettings?: (
     botId: BotId,
   ) => Promise<BotSuggestionSettings>;
-  /** After a write lands (the panel refreshes, the timer re-arms). */
-  readonly onWritten?: (botId: BotId) => void;
+  readonly onWritten?: (
+    botId: BotId,
+    change: {
+      readonly kind: BotWorkApplyParams['change']['kind'];
+      readonly item: BotWorkApplyResult['item'];
+    },
+  ) => void;
   readonly now?: () => Date;
   readonly log?: (message: string, error?: unknown) => void;
 }
@@ -77,13 +75,8 @@ export interface CoreBotsWorkModuleResult {
   readonly ids: BotWorkIds;
 }
 
-/**
- * The proven desktop owner's grant for `core.bots.work.apply`. The owner
- * sets who made each change; no window or peer caller holds it.
- */
 export const CORE_BOTS_WORK_OWNER_GRANTS = [BOT_GRANTS.workWrite] as const;
 
-/** Keyed retries remembered per process; enough for any retry window. */
 const MAX_RECEIPTS = 512;
 
 const REFUSAL_ERRORS: Readonly<
@@ -115,12 +108,37 @@ function fingerprint(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
-/**
- * Serves `core.bots.work.list` and `core.bots.work.apply` over the per-Bot
- * work files in `<dataRoot>/bot-work/`. The core daemon composes it; Electron
- * main's in-process dispatcher never does, so the daemon is the record's
- * only writer. Access (the Bots gate) is checked before existence.
- */
+function questionProgressId(
+  botId: string,
+  requestKey: string,
+  itemId: string,
+  revision: number,
+  outcome: 'answered' | 'withdrawn',
+): string {
+  return (
+    'upd_' +
+    fingerprint([botId, requestKey, itemId, revision, outcome]).slice(0, 26)
+  );
+}
+
+export function matchesBotWorkAnswer(
+  botId: BotId,
+  item: BotWorkApplyResult['item'],
+  requestKey: string,
+): boolean {
+  return (
+    item.status === 'active' &&
+    item.updates[item.updates.length - 1]?.updateId ===
+      questionProgressId(
+        botId,
+        requestKey,
+        item.itemId,
+        item.revision - 1,
+        'answered',
+      )
+  );
+}
+
 export function createCoreBotsWorkModule(
   options: CoreBotsWorkModuleOptions,
 ): CoreBotsWorkModuleResult {
@@ -137,11 +155,7 @@ export function createCoreBotsWorkModule(
 
   async function admit(botId: BotId): Promise<void> {
     if (options.refreshEnabled) await options.refreshEnabled();
-    if (
-      stopped ||
-      !options.isEnabled() ||
-      (options.rolloutEnabled !== undefined && !options.rolloutEnabled())
-    ) {
+    if (stopped || !options.isEnabled() || !options.rolloutEnabled()) {
       throw new CanopyOperationError({
         kind: 'capability_unavailable',
         code: 'core.bots.unavailable',
@@ -195,6 +209,11 @@ export function createCoreBotsWorkModule(
 
   async function list(params: BotWorkListParams): Promise<BotWorkListResult> {
     await admit(params.botId);
+    if (params.afterRequestKey) {
+      const key = JSON.stringify([params.botId, params.afterRequestKey]);
+      const pending = applyInFlight.get(key);
+      if (pending) await Promise.allSettled([pending.result]);
+    }
     const record = await storage(() => store.read(params.botId));
     const settings = await options.checkInSettings(params.botId);
     const nextDueAt = options.nextDueAt
@@ -221,30 +240,90 @@ export function createCoreBotsWorkModule(
     const key = JSON.stringify([params.botId, params.requestKey]);
     const print = fingerprint([params.actor, params.change]);
     const seen = receipts.get(key);
+    const change = params.change;
     if (seen !== undefined) {
-      if (seen.fingerprint === print) return seen.result;
-      throw new CanopyOperationError({
-        kind: 'invalid_argument',
-        code: 'core.bots.invalidInput',
-        message: 'That request key was already used for another change.',
-        details: { reason: 'invalid_change' },
-        retry: { kind: 'never' },
-      });
+      if (seen.fingerprint !== print) throw keyReused('change');
+      if (change.kind !== 'question') return seen.result;
     }
-    const outcome = await storage(() =>
-      store.update(params.botId, (record, at) => {
+
+    const questionUpdateId =
+      change.kind === 'question'
+        ? questionProgressId(
+            params.botId,
+            params.requestKey,
+            change.itemId,
+            change.expectedRevision,
+            change.outcome,
+          )
+        : undefined;
+    const commit = (): Promise<BotWorkApplyOutcome> =>
+      store.update<BotWorkApplyOutcome>(params.botId, (record, at) => {
+        if (questionUpdateId && change.kind === 'question') {
+          const item = record.items.find(
+            (entry) => entry.itemId === change.itemId,
+          );
+          if (
+            item?.revision === change.expectedRevision + 1 &&
+            item.updates[item.updates.length - 1]?.updateId === questionUpdateId
+          ) {
+            return {
+              record,
+              confirmDurability: !seen,
+              result: {
+                ok: true,
+                record,
+                item,
+                created: false,
+                changed: !seen,
+              },
+            };
+          }
+          if (
+            change.outcome === 'withdrawn' &&
+            (!change.answerRequestKey ||
+              !item ||
+              !matchesBotWorkAnswer(
+                params.botId,
+                item,
+                change.answerRequestKey,
+              ))
+          ) {
+            return {
+              record,
+              result: {
+                ok: false,
+                reason: 'not_allowed',
+                message: 'This answer is no longer current.',
+              },
+            };
+          }
+        }
         const applied = applyBotWorkChange(
           record,
-          { actor: params.actor, change: params.change },
+          { actor: params.actor, change },
           at,
-          ids,
+          questionUpdateId
+            ? { ...ids, update: (): string => questionUpdateId }
+            : ids,
         );
         return {
           record: applied.ok ? applied.record : record,
           result: applied,
         };
-      }),
-    );
+      });
+    const outcome = await storage(async () => {
+      try {
+        return await commit();
+      } catch (error) {
+        if (
+          questionUpdateId &&
+          error instanceof BotWorkStoreError &&
+          error.outcomeUnknown
+        )
+          return commit();
+        throw error;
+      }
+    });
     if (!outcome.ok) {
       const error = REFUSAL_ERRORS[outcome.reason];
       throw new CanopyOperationError({
@@ -255,7 +334,11 @@ export function createCoreBotsWorkModule(
         retry: { kind: 'never' },
       });
     }
-    if (outcome.changed) options.onWritten?.(params.botId);
+    if (outcome.changed)
+      options.onWritten?.(params.botId, {
+        kind: change.kind,
+        item: outcome.item,
+      });
     const settings = await options.checkInSettings(params.botId);
     const result: BotWorkApplyResult = {
       item: outcome.item,
@@ -327,9 +410,6 @@ export function createCoreBotsWorkModule(
     return result;
   }
 
-  // A resend with the same key while the first call is still running (a
-  // provider retrying a tool call) waits for that call instead of applying
-  // twice; once it settles, the receipts above answer.
   const applyInFlight = new Map<
     string,
     {

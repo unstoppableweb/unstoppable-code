@@ -36,18 +36,8 @@ import {
 } from './scheduler';
 import { sendToWebContents } from '../../lib/web-contents-send';
 
-/**
- * Electron composition root for the activation journey (CAN-1967). Every
- * dependency the scheduler and click router need is assembled here so those
- * modules stay Electron-free and unit-testable.
- */
-
 interface ActivationJourneyWiringOptions {
   getMainWindow: () => BrowserWindow | null;
-  /**
-   * Creates the main window when a campaign click arrives with none open.
-   * Delivery is retried once the new renderer reports startup-unlocked.
-   */
   createMainWindow: () => void;
   focusMainWindow: () => void;
 }
@@ -58,12 +48,6 @@ function buildDeps(
   return {
     now: () => Date.now(),
     showNotification: (request, onFailed): void => {
-      // Native notification authorization belongs to the host OS, so an
-      // ad-hoc-signed E2E app can be accepted by Electron and then rejected
-      // asynchronously by macOS. The journey spec opts into this build-gated
-      // seam to exercise scheduling and send-once persistence independently
-      // of the runner's notification permissions. Production builds erase
-      // this branch because __CANOPY_E2E__ is compile-time false.
       if (
         __CANOPY_E2E__ &&
         process.env.CANOPY_E2E_ASSUME_OS_NOTIFICATION_SUCCESS === '1'
@@ -87,7 +71,6 @@ function buildDeps(
             },
       );
     },
-    // Campaigns are served by the hosted app: off in a local-only build.
     isCampaignFlagEnabled: activationJourneyAvailable,
     readNotificationPreferences:
       async (): Promise<ActivationNotificationPreferences> => {
@@ -95,9 +78,6 @@ function buildDeps(
         return {
           enabled: preferences.osNotifications.enabled,
           skipWhenFocused: preferences.osNotifications.skipWhenFocused,
-          // The promotional hierarchy (CAN-3013) replaced the single OS
-          // `activation` category as the opt-in for every campaign send. An
-          // existing opt-out is carried over by the preferences normalizer.
           activationCategoryEnabled: isPromotionalCategoryEnabled(
             preferences.promotionalNotifications,
             'arbitrary',
@@ -124,15 +104,11 @@ function buildDeps(
 }
 
 let unsubscribeRemoteControlState: (() => void) | null = null;
-/** How long journey start waits for the daemon's cached campaign document. */
 const SERVED_CONFIG_WAIT_MS = 3_000;
 
 export async function initializeActivationJourney(
   options: ActivationJourneyWiringOptions,
 ): Promise<void> {
-  // Mobile pairing has no backfill, so a mobile controller connected over
-  // Remote Control is the only observation available. Latching is
-  // idempotent, so seeing it connected again after a reconnect costs nothing.
   unsubscribeRemoteControlState?.();
   unsubscribeRemoteControlState = onRemoteControlStateChanged((state) => {
     if (
@@ -144,12 +120,6 @@ export async function initializeActivationJourney(
     }
   });
 
-  // Served config (core-daemon, CAN-9905), applied before the first
-  // evaluation so a scheduled campaign uses hub timing rather than compiled
-  // timing on this launch: the daemon answers with its cached document and
-  // fetches a newer one in the background, which applies on the next
-  // evaluation. A daemon slower than the bound never delays journey start;
-  // its answer still applies when it comes.
   await Promise.race([
     followServedCampaigns(requestActivationRecompute),
     new Promise<void>((resolve) => setTimeout(resolve, SERVED_CONFIG_WAIT_MS)),
@@ -166,8 +136,6 @@ export async function initializeActivationJourney(
   setCampaignClickSender((payload): boolean => {
     const window = options.getMainWindow();
     if (window === null || window.isDestroyed()) {
-      // A campaign click with no window: create one and leave the payload
-      // buffered. The new renderer's startup-unlocked flush delivers it.
       options.createMainWindow();
       return false;
     }
@@ -193,11 +161,6 @@ export async function shutdownActivationJourney(): Promise<void> {
   unsubscribeRemoteControlState = null;
   stopFollowingServedCampaigns();
   stopActivationJourney();
-  // Order matters: an evaluation in flight may still be between
-  // `showNotification()` and `latchCampaignSent()`, so drain it before the
-  // state chains. Writes are fire-and-forget during normal operation, so a
-  // `sentAt` latch recorded moments before quit would otherwise be lost --
-  // and a lost send latch re-fires that campaign on the next launch.
   await drainActivationEvaluations();
   await drainActivationJourneyWrites();
 }

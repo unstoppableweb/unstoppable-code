@@ -21,7 +21,7 @@ import {
   type CopilotRecipientTurn,
   type CopilotSdkErrorType,
 } from '@canopy/protocol/copilot-recipient';
-import { CopilotRecipientFailure } from './failure';
+import { CopilotRecipientFailure, parseCopilotWire } from './failure';
 import {
   redactCopilotTextParts,
   redactCopilotToolValue,
@@ -29,7 +29,6 @@ import {
 import type { CopilotRecipientIdentity } from './runtime';
 export type { CopilotProcessOwner } from './runtime';
 
-/** Structural P4 view: no core service, writer, refresh grant or host path dependency. */
 export interface CopilotRecipientHead {
   readonly epoch: string;
   readonly account: { readonly host: string; readonly id: string };
@@ -50,9 +49,7 @@ export interface CopilotLocalExecution {
   readonly signal: AbortSignal;
   readonly audience: CopilotRecipientAudience;
   readonly turn: CopilotRecipientTurn | undefined;
-  /** Revalidates synchronously after token acquisition, immediately before a provider RPC. */
   admit(): void;
-  /** Acquires access under lease admission. Never a wire callback. */
   token(): Promise<string>;
   sessionToken(
     host: string,
@@ -60,8 +57,8 @@ export interface CopilotLocalExecution {
   ): Promise<{ kind: 'token'; accessToken: string; expiresIn: number }>;
   callback(request: CopilotCallbackRequest): Promise<CopilotCallbackReply>;
   emit(event: CopilotProjectedEvent): void;
-  /** Records a classified failure before its runtime closes; only the reason is refused. */
   failed?(error: unknown): void;
+  finished?(): void;
 }
 export interface CopilotLocalRuntime {
   readonly identity: CopilotRecipientIdentity;
@@ -73,7 +70,6 @@ export interface CopilotLocalRuntime {
   ): Promise<CopilotRecipientResult>;
   close(): Promise<void>;
 }
-/** Trusted in-process evidence only. Never serialized in a recipient result. */
 export interface CopilotLocalPresentation {
   readonly id: string;
   readonly handle: string;
@@ -89,22 +85,18 @@ export interface CopilotLocalCompletion {
   readonly admittedCompletion: true;
 }
 export interface CopilotLocalHostOptions {
-  /** Checked before any process or recipient creation. */
   capable(): boolean;
-  /** Trusted adapter projects workspace/config paths and host policy, never wire data. */
   start(signal: AbortSignal): Promise<CopilotLocalRuntime>;
-  /** Must synchronously compare account epoch/lineage and publication against current authority. */
   current(binding: CopilotRecipientBinding): boolean;
-  /** P4 present(handle, epoch); only the fixed recipient port below can receive access. */
   present(handle: string, epoch: string): Promise<unknown>;
-  /** Synchronous trusted owner; invoked only after acknowledged, admitted success. */
   completed?(evidence: CopilotLocalCompletion): void;
+  rejected?(reason: CopilotRecipientRefusal, field: string): void;
+  readonly renewAccessMs?: number;
   readonly monotonicNow?: () => number;
   readonly wallNow?: () => number;
 }
 export interface CopilotLocalDelivery {
   readonly signal: AbortSignal;
-  /** Revalidate immediately before the encoded writer accepts its next frame. */
   admit(): void;
 }
 type Completion = Extract<
@@ -116,7 +108,6 @@ type Complete = (
   delivery: CopilotLocalDelivery,
 ) => Promise<void>;
 export interface CopilotLocalChannel {
-  /** Resolves only on peer acceptance; rejection or a hung send closes the handle. */
   send(
     message: CopilotRecipientMessage,
     delivery: CopilotLocalDelivery,
@@ -143,11 +134,13 @@ export interface CopilotLocalHost {
     revoke(): void;
   };
 }
+const OPEN_ENDED_CALLBACKS: ReadonlySet<CopilotCallbackRequest['kind']> =
+  new Set(['approval', 'input', 'tool']);
 interface Pending {
   readonly kind: CopilotCallbackRequest['kind'];
   readonly resolve: (reply: CopilotCallbackReply) => void;
   readonly reject: () => void;
-  readonly timer: ReturnType<typeof setTimeout>;
+  readonly timer: ReturnType<typeof setTimeout> | undefined;
 }
 interface Lease {
   readonly handle: string;
@@ -164,6 +157,7 @@ interface Lease {
   sequence: number;
   outputBytes: number;
   running: boolean;
+  finished: boolean;
   closed: boolean;
   access?: { token: string; expiresAt: number; monotonicExpiresAt: number };
   accessDeadline?: number;
@@ -173,7 +167,6 @@ interface Lease {
     { presentation: CopilotLocalPresentation; monotonicExpiry: number }
   >;
   sessionId?: string;
-  /** The first classified failure; runtime exit can abort the lease before it propagates. */
   failure?: CopilotRecipientFailure;
   presentation?: Promise<string>;
   closePromise?: Promise<void>;
@@ -186,7 +179,6 @@ const refused = (
   errorType
     ? { kind: 'refused', reason, errorType }
     : { kind: 'refused', reason };
-/** Only a classified failure's closed reason crosses; never its message. */
 const refusedFor = (
   error: unknown,
   fallback: CopilotRecipientRefusal,
@@ -212,7 +204,6 @@ function sameAudience(
   );
 }
 function sameHead(a: CopilotRecipientHead, b: CopilotRecipientHead): boolean {
-  // A received successor can have a newer revision while retaining this lineage.
   return (
     a.epoch === b.epoch &&
     a.account.host === b.account.host &&
@@ -222,7 +213,6 @@ function sameHead(a: CopilotRecipientHead, b: CopilotRecipientHead): boolean {
   );
 }
 
-/** No singleton, listeners, process or activation at module load. P6 must explicitly compose it. */
 export function createCopilotLocalRecipientHost(
   options: CopilotLocalHostOptions,
 ): CopilotLocalHost {
@@ -246,6 +236,7 @@ export function createCopilotLocalRecipientHost(
       )
         return 'expired';
       const identityMatches = (): boolean => {
+        if (lease.finished) return true;
         if (lease.runtime.isClosed()) return false;
         const live = lease.runtime.identity;
         return (
@@ -257,7 +248,6 @@ export function createCopilotLocalRecipientHost(
       if (lease.access && wallNow() >= lease.access.expiresAt) return 'expired';
       if (!identityMatches()) return 'identity';
       if (!options.current(structuredClone(lease.binding))) return 'stale';
-      // Trusted ports can revoke or replace a process reentrantly.
       if (closed || lease.closed || lease.abort.signal.aborted) return 'stale';
       if (!identityMatches()) return 'identity';
       if (lease.access && wallNow() >= lease.access.expiresAt) return 'expired';
@@ -286,7 +276,6 @@ export function createCopilotLocalRecipientHost(
     }
     lease.pending.clear();
     lease.events.length = 0;
-    // Never await reaping to close local use and results admission.
     lease.closePromise = Promise.resolve()
       .then(() => lease.runtime.close())
       .catch(() => undefined);
@@ -365,7 +354,6 @@ export function createCopilotLocalRecipientHost(
       sequence: ++lease.sequence,
       ...body,
     };
-    // Buffered events are already charged at emit; only callbacks add bytes here.
     if (body.kind !== 'event') lease.outputBytes += size(message);
     if (
       lease.outputBytes > limits.outputBytes ||
@@ -404,23 +392,24 @@ export function createCopilotLocalRecipientHost(
           throw failure();
         lease.sessionId = request.sessionId;
       }
-      const validated = CopilotCallbackRequestSchema.parse(request);
+      const validated = parseCopilotWire(CopilotCallbackRequestSchema, request);
       const projected = scrub(
         lease,
         validated,
         (value): CopilotCallbackRequest =>
           CopilotCallbackRequestSchema.parse(value),
       );
-      // Do not ask an approver to approve a different, redacted invocation.
       if (JSON.stringify(projected) !== JSON.stringify(validated))
         throw failure();
       const correlationId = randomUUID();
       let pending!: Pending;
       const reply = new Promise<CopilotCallbackReply>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          void stop(lease);
-        }, limits.callbackMs);
-        timer.unref();
+        const timer = OPEN_ENDED_CALLBACKS.has(request.kind)
+          ? undefined
+          : setTimeout(() => {
+              void stop(lease);
+            }, limits.callbackMs);
+        timer?.unref();
         pending = {
           kind: request.kind,
           resolve,
@@ -429,7 +418,6 @@ export function createCopilotLocalRecipientHost(
         };
         lease.pending.set(correlationId, pending);
       });
-      // A synchronous peer reply is allowed; install correlation before sending.
       void reply.catch(() => undefined);
       await send(lease, {
         kind: 'callback',
@@ -441,14 +429,14 @@ export function createCopilotLocalRecipientHost(
       if (result.kind !== request.kind) throw failure();
       if (result.kind === 'notice' && !result.accepted) throw failure();
       return result;
-    } catch {
+    } catch (error) {
+      if (error instanceof CopilotRecipientFailure) lease.failure ??= error;
       void stop(lease);
       throw failure();
     }
   }
   function useAccess(lease: Lease): string {
-    if (!lease.access) throw failure();
-    // Cached access keeps the presentation that originally supplied it.
+    if (!lease.access || lease.finished) throw failure();
     if (options.completed) {
       if (!lease.provenance) throw failure();
       lease.used.set(lease.provenance.id, {
@@ -458,11 +446,6 @@ export function createCopilotLocalRecipientHost(
     }
     return lease.access.token;
   }
-  /**
-   * An admitted lease got no access. Only a grant cause that names it is
-   * classified: a thrown refresh, or a grant that needs sign-in again. Vault,
-   * fence and network causes stay unclassified.
-   */
   function mintFailure(presented: unknown): Error {
     const reason =
       typeof presented === 'object' &&
@@ -486,13 +469,14 @@ export function createCopilotLocalRecipientHost(
   }
   async function token(lease: Lease): Promise<string> {
     requireAdmission(lease);
-    if (lease.access && lease.access.expiresAt > wallNow())
+    if (
+      lease.access &&
+      lease.access.expiresAt - wallNow() > (options.renewAccessMs ?? 0)
+    )
       return useAccess(lease);
     if (lease.presentation) return lease.presentation;
     lease.access = undefined;
     const work = (async (): Promise<string> => {
-      // Admission is checked at mint, here before P4 presentation, in P4 admitted,
-      // and once more at synchronous deliver; no bearer crosses the wire.
       requireAdmission(lease);
       const presented = await bounded(
         lease,
@@ -563,7 +547,7 @@ export function createCopilotLocalRecipientHost(
         expiresAt <= wallNow()
       )
         throw failure();
-      lease.secrets.push(accessToken);
+      if (!lease.secrets.includes(accessToken)) lease.secrets.push(accessToken);
       if (lease.secrets.length > 8) {
         void stop(lease);
         throw failure();
@@ -571,7 +555,6 @@ export function createCopilotLocalRecipientHost(
       const monotonicExpiresAt = now() + expiresAt - wallNow();
       lease.access = { token: accessToken, expiresAt, monotonicExpiresAt };
       armDeadline(lease);
-      // Reentrant closure during a trusted delivery never reopens this lease.
       requireAdmission(lease);
     },
     revoke(): void {
@@ -689,15 +672,16 @@ export function createCopilotLocalRecipientHost(
         sequence: 0,
         outputBytes: 0,
         running: false,
+        finished: false,
         closed: false,
         sendTail: Promise.resolve(),
       };
       leases.set(handle, lease);
       requireAdmission(lease);
-      void runtime.exited.then(
-        () => stop(lease),
-        () => stop(lease),
-      );
+      const exited = (): void => {
+        if (!lease.finished) void stop(lease);
+      };
+      void runtime.exited.then(exited, exited);
       return {
         kind: 'opened',
         handle,
@@ -742,7 +726,6 @@ export function createCopilotLocalRecipientHost(
       return refused(refusal);
     }
     if (command.kind === 'renew') {
-      // Admission above fences the old deadline; unused lifetime never accumulates.
       lease.binding = { ...lease.binding, deadline: now() + limits.lifetimeMs };
       armDeadline(lease);
       try {
@@ -836,7 +819,6 @@ export function createCopilotLocalRecipientHost(
                 accessToken,
                 expiresIn: Math.max(
                   0,
-                  // The SDK preflight needs provider lifetime, not the local lease TTL.
                   Math.floor(
                     Math.min(
                       access.expiresAt - wallNow(),
@@ -851,15 +833,26 @@ export function createCopilotLocalRecipientHost(
               if (error instanceof CopilotRecipientFailure)
                 lease.failure ??= error;
             },
+            finished(): void {
+              lease.finished = true;
+            },
             emit(event) {
               requireAdmission(lease);
-              const parsed = CopilotProjectedEventSchema.parse(event);
+              const parsed = parseCopilotWire(
+                CopilotProjectedEventSchema,
+                event,
+              );
               lease.outputBytes += size(parsed);
               if (
                 lease.events.length >= limits.events ||
                 lease.outputBytes > limits.outputBytes
               )
-                throw failure();
+                throw new CopilotRecipientFailure(
+                  'Copilot response exceeded the local chat limit.',
+                  'limit',
+                  undefined,
+                  'output',
+                );
               lease.events.push(parsed);
             },
           });
@@ -867,11 +860,8 @@ export function createCopilotLocalRecipientHost(
         null,
       );
       requireAdmission(lease);
-      const projected = scrub(
-        lease,
-        result,
-        (value): CopilotRecipientResult =>
-          CopilotRecipientResultSchema.parse(value),
+      const projected = scrub(lease, result, (value): CopilotRecipientResult =>
+        parseCopilotWire(CopilotRecipientResultSchema, value),
       );
       if (projected.kind !== lease.binding.purpose) throw failure();
       if (projected.kind === 'turn') {
@@ -882,17 +872,11 @@ export function createCopilotLocalRecipientHost(
         if (expected !== undefined && projected.sessionId !== expected)
           throw failure();
       }
-      // Hold free text until completion: mask secrets split across event boundaries.
       const events = lease.events.map((event) =>
-        scrub(
-          lease,
-          event,
-          (value): CopilotProjectedEvent =>
-            CopilotProjectedEventSchema.parse(value),
+        scrub(lease, event, (value): CopilotProjectedEvent =>
+          CopilotProjectedEventSchema.parse(value),
         ),
       );
-      // Raw and display inputs are alternative transcript views. Mask both
-      // orders so a display override cannot hide a split-secret boundary.
       for (const display of [false, true]) {
         const slots = events.flatMap((event) => {
           if (event.kind === 'patch')
@@ -955,8 +939,6 @@ export function createCopilotLocalRecipientHost(
       if (size(projected) > limits.frameBytes) throw failure();
       requireAdmission(lease);
       const outcome: Completion = { kind: 'completed', result: projected };
-      // Keep the lease live through the encoded result's acknowledged write,
-      // not just through returning an in-process result to the adapter.
       if (complete) {
         await bounded(lease, complete(outcome, deliveryGuard(lease)));
         requireAdmission(lease);
@@ -986,7 +968,10 @@ export function createCopilotLocalRecipientHost(
       }
       return outcome;
     } catch (error) {
-      return refusedFor(lease.failure ?? error, 'channel');
+      const cause = lease.failure ?? error;
+      if (cause instanceof CopilotRecipientFailure && cause.field !== undefined)
+        options.rejected?.(cause.reason, cause.field);
+      return refusedFor(cause, 'channel');
     } finally {
       void stop(lease);
     }

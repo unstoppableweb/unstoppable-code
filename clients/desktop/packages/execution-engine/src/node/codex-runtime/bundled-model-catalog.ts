@@ -18,7 +18,6 @@ async function loadCodexModelCatalog(
     ['debug', 'models', ...args],
     {
       encoding: 'utf8',
-      // The same environment as the app-server, so the same Codex home.
       env: getEnhancedEnv({
         includeCanopySecrets: false,
         environment: false,
@@ -32,23 +31,12 @@ async function loadCodexModelCatalog(
   return parsed;
 }
 
-/**
- * Read the pinned binary's bundled model catalog under runtime-service
- * lifecycle ownership. Callers receive parsed data and validate the shape they
- * need without gaining access to a raw Codex subprocess.
- */
 export function loadBundledCodexModelCatalog(
   signal: AbortSignal,
 ): Promise<unknown> {
   return loadCodexModelCatalog(['--bundled'], signal);
 }
 
-/**
- * Read the catalog Codex uses for this sign-in: the account's cached remote
- * catalog (refreshed by Codex when stale), else the bundled one. It is the
- * only catalog source with each model's context window bounds; `model/list`
- * omits them.
- */
 export function loadAccountCodexModelCatalog(
   signal: AbortSignal,
 ): Promise<unknown> {

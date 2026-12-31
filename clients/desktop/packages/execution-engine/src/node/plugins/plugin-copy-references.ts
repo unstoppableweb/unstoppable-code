@@ -7,7 +7,6 @@ import {
   readOtherPluginCopyReaderLeases,
 } from './plugin-copy-reader-lease';
 
-/** Deletion authority is fully qualified, lexical and case-preserving. */
 export function pluginCopyPathIdentity(value: string): string | undefined {
   const windows = hostOperatingSystem() === 'win32';
   if (
@@ -25,7 +24,6 @@ export function pluginCopyPathIdentity(value: string): string | undefined {
 }
 
 export function pluginCopyProtectionIdentity(value: string): string {
-  // Case folding can only keep extra copies, never authorize their deletion.
   const os = hostOperatingSystem();
   return os === 'win32' || os === 'darwin' ? value.toLowerCase() : value;
 }
@@ -44,15 +42,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-// At least a 32,767-unit Windows path tripled by percent-encoding.
 const maxReferenceCharacters = 131_072;
 
-/** Charged per string before classification; exhaustion is unmappable evidence. */
 interface ReferenceBudget {
   characters: number;
 }
 
-/** A prefix check only: an over-cap string is never normalized. */
 function isPathShaped(value: string): boolean {
   return (
     /^file:/i.test(value) ||
@@ -62,20 +57,15 @@ function isPathShaped(value: string): boolean {
   );
 }
 
-/** URL decoding adds protection only; null means an unmappable local source. */
 function referenceIdentity(value: string): string | undefined | null {
   if (!/^file:/i.test(value)) return pluginCopyPathIdentity(value);
   const windows = hostOperatingSystem() === 'win32';
   try {
-    // Git keeps raw path bytes that WHATWG trims, removes or treats as syntax.
-    // Surrogates sit above the class, so astral characters stay literal.
     const literal = value.replace(
       // eslint-disable-next-line no-control-regex -- escapes raw control bytes
       windows ? /[\u0000- #?]/g : /[\u0000- #?\\]/g,
       (character) => encodeURIComponent(character),
     );
-    // Decode separators before parsing: WHATWG otherwise collapses
-    // "%2Fchild/.." as one segment, losing part of Git's resolved path.
     const decoded = literal.replace(windows ? /%2f|%5c/gi : /%2f/gi, '/');
     return pluginCopyPathIdentity(fileURLToPath(new URL(decoded))) ?? null;
   } catch {
@@ -83,7 +73,6 @@ function referenceIdentity(value: string): string | undefined | null {
   }
 }
 
-/** Text is retention evidence only: never resolve it or perform I/O from it. */
 function* documentReferences(
   document: unknown,
   currentIndex = false,
@@ -114,7 +103,6 @@ function* documentReferences(
 }
 
 function protectionText(value: string): string {
-  // Decode each byte independently: malformed escapes/UTF-8 cannot hide ASCII names.
   return value
     .replace(/%([0-9a-f]{2})/gi, (_match, hex: string): string =>
       String.fromCharCode(Number.parseInt(hex, 16)),
@@ -129,7 +117,6 @@ function textProtectsCopy(candidate: string, texts: Iterable<string>): boolean {
   return false;
 }
 
-/** One retention interpretation for current evidence and process history. */
 function* classifiedReferences(
   document: unknown,
   budget: ReferenceBudget,
@@ -147,7 +134,6 @@ function* classifiedReferences(
       return;
     }
     yield {
-      // Too long to name a real path: other text, such as a data: URL logo, only protects textually.
       identity: overCap ? undefined : referenceIdentity(value),
       raw: value.toLowerCase(),
       decoded: protectionText(value),
@@ -167,10 +153,9 @@ function isWithinAny(sortedKeys: readonly string[], key: string): boolean {
   return sortedKeys[low]?.startsWith(prefix) === true;
 }
 
-/** Every key `isPluginCopyPathWithin(key, value)` accepts. */
 function ancestorsOrSelf(value: string): string[] {
   const keys = [value];
-  for (let index = value.indexOf('/'); index >= 0; ) {
+  for (let index = value.indexOf('/'); index >= 0;) {
     if (index > 0 && value[index - 1] !== '/') keys.push(value.slice(0, index));
     keys.push(value.slice(0, index + 1));
     index = value.indexOf('/', index + 1);
@@ -180,10 +165,9 @@ function ancestorsOrSelf(value: string): string[] {
 
 const copyToken = /-(?=[0-9a-f]{8})/g;
 
-/** Precomputed once per sweep: protection must not renormalize every reference per candidate. */
-export function pluginCopyReferenceCollector({
-  maxTokenOccurrences = 100_000,
-}: { maxTokenOccurrences?: number } = {}): {
+const MAX_TOKEN_OCCURRENCES = 100_000;
+
+export function pluginCopyReferenceCollector(): {
   readonly uncertain: boolean;
   collect: (document: unknown, currentIndex?: boolean) => void;
   protects: (candidate: string) => boolean;
@@ -191,19 +175,16 @@ export function pluginCopyReferenceCollector({
   const pathKeys = new Set<string>();
   let sortedPathKeys: string[] | undefined;
   const texts = new Set<string>();
-  // "-" plus eight hex digits -> each text and offset where that token starts.
   const tokens = new Map<string, Array<{ text: string; offset: number }>>();
   let tokenOccurrences = 0;
   let uncertain = false;
-  // One sweep's current evidence, read once per refresh.
   const budget: ReferenceBudget = { characters: 64 * 1024 * 1024 };
-  /** False once the record cap is reached: the character budget alone admits millions. */
   const indexText = (text: string): boolean => {
     if (texts.has(text)) return true;
     texts.add(text);
     for (const match of text.matchAll(copyToken)) {
       tokenOccurrences += 1;
-      if (tokenOccurrences > maxTokenOccurrences) return false;
+      if (tokenOccurrences > MAX_TOKEN_OCCURRENCES) return false;
       const token = text.slice(match.index, match.index + 9);
       const occurrences = tokens.get(token) ?? [];
       occurrences.push({ text, offset: match.index });
@@ -258,7 +239,6 @@ export function pluginCopyReferenceCollector({
             pathKeys.add(pluginCopyProtectionIdentity(referencePath));
         }
         if (!indexText(raw) || !indexText(decoded)) {
-          // Partial evidence: release it and leak this cycle's copies.
           uncertain = true;
           pathKeys.clear();
           texts.clear();
@@ -270,18 +250,12 @@ export function pluginCopyReferenceCollector({
   };
 }
 
-// Catalog snapshots can outlive the file that served them. Leak until restart.
 const managedCopyToken = /-[0-9a-f]{8}/i;
 const observed = new Set<string>();
 const observedPaths = new Set<string>();
 let observedCharacters = 0;
 let observedFull = false;
 
-/**
- * A copy basename is `[a-z0-9_-]` ending in a copy token, so it can only match
- * inside such a run, ending at one of its tokens. Persisting just those
- * prefixes keeps every match while leaving the rest of each string in memory.
- */
 function copyNameFragments(texts: Iterable<string>): string[] {
   const fragments = new Set<string>();
   for (const text of texts)
@@ -325,7 +299,6 @@ function recordPluginCopyReferences(
   if (observedFull) return;
   const remember = (key: string): boolean => {
     if (observed.has(key)) return true;
-    // Never evict live evidence to make room for new observations.
     if (
       observed.size >= 10_000 ||
       observedCharacters + key.length > 1_000_000
@@ -355,7 +328,6 @@ function recordPluginCopyReferences(
       if (!remember(key)) return;
       observedPaths.add(key);
     }
-    // Classify tokenless ancestors first; ordinary text must not exhaust history.
     if (!managedCopyToken.test(decoded)) continue;
     if (!remember(raw) || !remember(decoded)) return;
   }
@@ -388,8 +360,6 @@ function historyProtects(
 ): boolean {
   return (
     history.full ||
-    // A daemon UUID ends in twelve hex digits. Older reader leases
-    // retain only through the last eight-hex token (copyNameFragments).
     textProtectsCopy(
       /-([0-9a-f]{12})$/.test(candidate) ? candidate.slice(0, -4) : candidate,
       history.texts,
@@ -406,7 +376,6 @@ export function isObservedPluginCopy(candidate: string): boolean {
   });
 }
 
-/** Another live process or thread names the copy, or its lease cannot be judged. */
 export async function isPluginCopyReadElsewhere(
   candidate: string,
   managedRoot: string,

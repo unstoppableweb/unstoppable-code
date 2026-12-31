@@ -4,7 +4,6 @@ import {
   type ExclusiveMaintenanceOptions,
 } from './exclusive-window';
 
-/** A refused or uncertain item-store window, with its reason and peers. */
 export class ItemStoreMaintenanceRefusedError extends ExclusiveMaintenanceRefusedError {
   constructor(refusal: ExclusiveMaintenanceRefusedError) {
     super(refusal.reason, {
@@ -16,12 +15,6 @@ export class ItemStoreMaintenanceRefusedError extends ExclusiveMaintenanceRefuse
   }
 }
 
-/**
- * CAN-4498: the backup and restore families' `quiesce` (CAN-5340
- * `FamilyOptions.quiesce`) over the exclusive offline window. Each call opens
- * its own window; callable only before this process joins root presence.
- * `op` errors pass through unchanged once a read-only window has released.
- */
 export function createItemStoreQuiesce(
   options: ExclusiveMaintenanceOptions,
 ): <T>(op: () => Promise<T>) => Promise<T> {

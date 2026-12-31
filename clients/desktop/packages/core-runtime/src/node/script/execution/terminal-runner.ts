@@ -18,13 +18,11 @@ import {
   type ScriptShellCommand,
 } from './shell-command';
 
-/** The `worker.terminal` operations a terminal-backed run uses. */
 export type ScriptTerminalPort = Pick<
   WorkerTerminalPort,
   'create' | 'kill' | 'release' | 'lowerPriority' | 'addEventListener'
 >;
 
-/** The host facts a terminal-backed run reads, as the process runner does. */
 export type ScriptTerminalHost = Pick<
   ScriptProcessHost,
   | 'platform'
@@ -36,36 +34,22 @@ export type ScriptTerminalHost = Pick<
   | 'prepareLaunch'
   | 'assertStartAllowed'
 > & {
-  /**
-   * Whether the host's interfaces reveal a run's terminal when it starts:
-   * presentation intent, so the host decides it. Omitted, they do not.
-   */
   revealTerminal?(tracking: ScriptRunTracking): boolean;
 };
 
 export interface RunScriptTerminalOptions {
   script: string;
   cwd: string;
-  /**
-   * Exactly the terminal's environment, with nothing laid under it. Omitted,
-   * the terminal starts with the worktree's environment.
-   */
   env?: NodeJS.ProcessEnv;
   shell?: ScriptCommandShell;
-  /** `login` starts a POSIX shell with `-l` instead of `-li`. */
   shellStartup?: 'interactive' | 'login';
-  /** Null or omitted runs without a timeout. */
   timeoutMs?: number | null;
   onChunk?: (lines: string[]) => void;
   signal?: AbortSignal;
-  /** The worktree owns the terminal; a run without one is refused. */
   tracking?: ScriptRunTracking;
   backgroundPriority?: boolean;
-  /** The terminal's title; defaults to the script's label. */
   title?: string;
-  /** Overrides the host's {@link ScriptTerminalHost.revealTerminal}. */
   focus?: boolean;
-  /** Called synchronously after the terminal is registered for teardown. */
   onProcessStarted?: () => void;
 }
 
@@ -98,16 +82,6 @@ function failedBeforeStart(
   };
 }
 
-/**
- * Run a script in a terminal the worker owns for its worktree (moved from
- * Electron main's interactive runner, CAN-5082), as the CAN-5062 goldens
- * pin: the managed command gets exactly `env` and `cwd`, output is kept to
- * 256 KiB and split into lines for observers, a timeout or stop kills the
- * terminal, and a terminal its user closed is cancelled. The terminal takes
- * its own `terminal` execution lease, so the run registers no script
- * process. A start the host's fences refuse throws; every other failure
- * resolves.
- */
 export async function runScriptTerminal(
   host: ScriptTerminalHost,
   loadTerminals: () => Promise<ScriptTerminalPort>,
@@ -161,7 +135,6 @@ export async function runScriptTerminal(
       exit.resolve = done;
     });
 
-    // PTY chunks can split a multibyte character; decode across them.
     const decoder = new TextDecoder();
     const appendText = (text: string): void => {
       if (Buffer.byteLength(output, 'utf8') < MAX_SCRIPT_OUTPUT_BYTES) {
@@ -271,9 +244,6 @@ export async function runScriptTerminal(
             options.focus ?? host.revealTerminal?.(tracking) ?? false,
         },
         cwd: options.cwd,
-        // An explicit environment is an exact process boundary, not an
-        // overlay on the worktree's: shared-container runs keep Canopy-held
-        // and user-assigned secrets out of the terminal this way.
         ...(options.env ? { environment: options.env } : {}),
       });
       terminalId = session.id;

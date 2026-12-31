@@ -5,13 +5,7 @@ import {
   type CoreDictationHost,
 } from '@canopy/core-runtime/dictation';
 import { daemonSpeechModelsRoute } from '../voice/daemon-speech-models-route';
-
-/*
- * Registers `core.dictation.*` on the desktop dispatcher (CAN-7231, CAN-9909).
- * In production (no injected host), all 4 operations forward fail-closed to
- * core-daemon, which is the single writer of `<dataDir>/dictation/models`.
- * Tests may still supply an injected `CoreDictationHost`.
- */
+import { resolveSpeechDownloadProxies } from '../voice/speech-download-proxies';
 
 type DictationHostResolver = () => Promise<CoreDictationHost>;
 
@@ -31,11 +25,14 @@ export function createCoreDictationAdapter(
           daemonSpeechModelsRoute().dictationInstall(
             params.trigger,
             context.caller,
+            resolveSpeechDownloadProxies,
           ),
         'core.dictation.model.install.cancel': (_params, context) =>
           daemonSpeechModelsRoute().dictationCancel(context.caller),
         'core.dictation.model.remove': (_params, context) =>
           daemonSpeechModelsRoute().dictationRemove(context.caller),
+        'core.dictation.model.retired.remove': (_params, context) =>
+          daemonSpeechModelsRoute().dictationRemoveRetired(context.caller),
       },
     };
   }
@@ -45,7 +42,6 @@ export function createCoreDictationAdapter(
     handlers ??= Promise.all([resolveHost(), resolveOptions()]).then(
       ([host, options]) => createCoreDictationHandlers(host, options),
       (error: unknown) => {
-        // Let the next call try loading the store again.
         handlers = null;
         throw error;
       },
@@ -73,6 +69,11 @@ export function createCoreDictationAdapter(
         ),
       'core.dictation.model.remove': async (params, context) =>
         (await resolve()).instructions['core.dictation.model.remove'](
+          params,
+          context,
+        ),
+      'core.dictation.model.retired.remove': async (params, context) =>
+        (await resolve()).instructions['core.dictation.model.retired.remove'](
           params,
           context,
         ),

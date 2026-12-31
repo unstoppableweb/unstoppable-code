@@ -1,10 +1,5 @@
 import { CanopyOperationError } from '../../runtime/errors';
 
-/**
- * Who holds a workspace's lifecycle turn. Retention is the only daemon holder
- * today (CAN-9912 L6 D3-0); worktree archive and delete, workspace delete and
- * archived container purge take the same turn as each moves to the daemon.
- */
 export type WorkspaceLifecycleHolder =
   | 'retention'
   | 'worktreeArchive'
@@ -12,28 +7,13 @@ export type WorkspaceLifecycleHolder =
   | 'workspaceDelete'
   | 'archivedContainer';
 
-/**
- * The daemon's per-workspace lifecycle serializer (CAN-9912 L6 D3-0, Ruling
- * 9792): the daemon twin of main's `withArchivedWorkspaceOperationLock`.
- * One holder per workspace at a time, in arrival order; another workspace
- * never waits. It is taken before any manifest or list lock, the order main
- * keeps. It lives in the daemon's memory only, so a daemon restart releases
- * every holder; an interrupted destructive step is re-admitted by its
- * journal's recovery, never by a held turn.
- */
 export interface WorkspaceLifecycleSerializer {
-  /**
-   * Runs `work` once it holds `workspaceId`'s turn and releases the turn when
-   * it settles. A caller whose signal aborts while it waits leaves the queue
-   * and is refused; nothing of its work runs.
-   */
   run<T>(
     workspaceId: string,
     holder: WorkspaceLifecycleHolder,
     work: () => Promise<T>,
     signal?: AbortSignal,
   ): Promise<T>;
-  /** Who holds `workspaceId`'s turn now, if anyone. */
   holder(workspaceId: string): WorkspaceLifecycleHolder | undefined;
 }
 

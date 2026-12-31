@@ -272,10 +272,6 @@ export type BackfillCodeGraphSummaryProjectionResult =
 
 export interface BackfillCodeGraphSummaryProjectionOptions {
   worktreeRootPath?: string;
-  /**
-   * Required existing, idle writer connection owned by the trusted host. The backfill opens
-   * and closes its own readonly count connection, but never closes this handle.
-   */
   db: CodeGraphDatabase;
 }
 
@@ -297,7 +293,6 @@ interface ParsedMetadata {
   projectionOversized: boolean;
   diagnostics: CodeGraphDiagnostics | null;
   unsupportedSchema: boolean;
-  /** Migrated, but no build or seed has committed an extractor version. */
   buildIncomplete: boolean;
   invalidIdentity: boolean;
   invalidMarkers: boolean;
@@ -408,7 +403,6 @@ function parseRawNonnegativeInteger(entry: MetadataEntry): number | null {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
-/** Narrow marker parser shared by assembly and attached-source evidence. */
 export function parseCodeGraphImportedTimestamp(raw: string): number | null {
   if (raw.length > 128) return null;
   const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/.exec(
@@ -516,9 +510,6 @@ function parsedMetadata(entries: MetadataEntries): ParsedMetadata {
     fingerprintEntry.oversized ||
     customLanguagesEntry.oversized ||
     (fingerprintEntry.raw !== null && fingerprintEntry.raw.length > 256);
-  // Opening a graph commits its schema version; only a build or seed commits
-  // the extractor version. Its absence is an incomplete build. A value that is
-  // present but malformed or out of range is an unsupported schema.
   const extractorVersionAbsent =
     extractorEntry.raw === null && !extractorEntry.oversized;
   const unsupportedSchema =
@@ -791,8 +782,6 @@ function safeRelativeConfigPath(
     configPath.startsWith('\\\\');
   if (worktreeRootPath === undefined) {
     if (pathLooksAbsolute) {
-      // Existing producers record the canonical config path with a host root.
-      // Strip only that known suffix; do not invent a path for arbitrary input.
       const normalized = configPath.replace(/\\/g, '/');
       return normalized.endsWith(
         `/${CODE_GRAPH_CUSTOM_LANGUAGES_CONFIG_RELATIVE_PATH}`,
@@ -865,12 +854,6 @@ function sanitizeDiagnosticMessage(
   return sanitized.slice(0, 512);
 }
 
-/**
- * Final reader boundary: stored text must already be a fixed point of the
- * portable sanitizer. Identity metadata does not attest diagnostic text, so
- * writer sanitization alone is insufficient. Reject unsafe stored projections;
- * never silently rewrite language IDs/extensions or stored diagnostic entries.
- */
 function isCanonicalPortableText(value: string): boolean {
   return value === sanitizeDiagnosticMessage(value, undefined);
 }
@@ -921,7 +904,6 @@ function portableCustomLanguages(
   if (configRelativePath === null) return null;
   const loaded = boundedReport.data.loaded.map((language) => ({
     index: language.index,
-    // Identity is never rewritten: nonportable identity values reject the report.
     id: language.id,
     extensions: language.extensions,
     abiVersion: language.abiVersion,
@@ -1094,13 +1076,6 @@ function storePreparedProjection(
   setMetadataValue(db, SUMMARY_PROJECTION_KEY, prepared.serialized);
 }
 
-/**
- * Publishes inside the caller-owned writer transaction. Reuse is valid only
- * when the caller certifies facts and derived membership did not change;
- * repository heads and marker metadata are refreshed regardless. Do not call
- * this for immutable `generations/<id>/graph.db` published bases: trusted
- * callers must use a mutable worktree or staging database.
- */
 export function publishCodeGraphSummaryProjection(
   db: CodeGraphDatabase,
   options: {
@@ -1124,7 +1099,6 @@ export function publishCodeGraphSummaryProjection(
   return prepared.projection;
 }
 
-/** Removes the projection and its repo/head identity, but never resets its revision counter. */
 export function clearCodeGraphSummaryProjection(db: CodeGraphDatabase): void {
   deleteMetadataValue(db, SUMMARY_PROJECTION_KEY);
   deleteMetadataValue(db, SUMMARY_PROJECTION_IDENTITY_KEY);
@@ -1224,10 +1198,6 @@ function readProjectionFromOpenDatabase(
   };
 }
 
-/**
- * Reads only the whitelisted projection metadata from a caller-owned, already
- * consistent database view. It never reads repositories or fact tables.
- */
 export function readCodeGraphSummaryProjectionFromDatabase(
   db: CodeGraphDatabase,
 ): ReadCodeGraphSummaryProjectionResult {
@@ -1279,18 +1249,12 @@ function classifyDatabaseError(
   return 'io';
 }
 
-/**
- * Standalone metadata-only readonly reader. Missing is returned only for an
- * absent database file; every opened handle and read transaction is closed.
- */
 export function readCodeGraphSummaryProjectionDatabase(
   dbPath: string,
 ): ReadCodeGraphSummaryProjectionResult {
   let db: CodeGraphDatabase | undefined;
   let transactionStarted = false;
   try {
-    // node:sqlite can report a missing file as ERR_SQLITE_ERROR, not ENOENT.
-    // A stat distinguishes only genuinely missing files from permission/I/O errors.
     statSync(dbPath);
     db = new DatabaseSync(dbPath, {
       readOnly: true,
@@ -1306,18 +1270,14 @@ export function readCodeGraphSummaryProjectionDatabase(
     if (transactionStarted) {
       try {
         db?.exec('ROLLBACK;');
-      } catch {
-        // Preserve the original readonly failure classification.
-      }
+      } catch {}
     }
     if (codeFromError(error) === 'ENOENT') return { state: 'missing' };
     return { state: 'error', classification: classifyDatabaseError(error) };
   } finally {
     try {
       db?.close();
-    } catch {
-      // Closing a readonly handle does not alter the classification.
-    }
+    } catch {}
   }
 }
 
@@ -1396,13 +1356,6 @@ function backfillErrorResult(
   return { state: 'error', classification };
 }
 
-/**
- * CLI-only readonly exception: performs one grouped committed fact-count read
- * and can return an ephemeral measured legacy assembly. It never persists a
- * revision (the effective revision is zero when no counter exists), runs
- * migrations, quick_check, grammar loading, or writes. Unlike the interactive
- * reader it may read fact/repository tables within this short transaction.
- */
 export function readCodeGraphSummaryProjectionAssemblyDatabase(
   dbPath: string,
   options: { worktreeRootPath?: string } = {},
@@ -1410,8 +1363,6 @@ export function readCodeGraphSummaryProjectionAssemblyDatabase(
   let db: CodeGraphDatabase | undefined;
   let transactionStarted = false;
   try {
-    // node:sqlite can report a missing file as ERR_SQLITE_ERROR, not ENOENT.
-    // A stat distinguishes only genuinely missing files from permission/I/O errors.
     statSync(dbPath);
     db = new DatabaseSync(dbPath, {
       readOnly: true,
@@ -1427,8 +1378,6 @@ export function readCodeGraphSummaryProjectionAssemblyDatabase(
       return { state: 'error', classification: 'unsupported-schema' };
     }
     if (metadata.buildIncomplete) {
-      // A projection records its extractor version, so there is nothing to
-      // assemble yet and no reason to count facts.
       db.exec('COMMIT;');
       transactionStarted = false;
       return projectionPending('build-incomplete', metadata);
@@ -1467,34 +1416,21 @@ export function readCodeGraphSummaryProjectionAssemblyDatabase(
     if (transactionStarted) {
       try {
         db?.exec('ROLLBACK;');
-      } catch {
-        // Preserve the original readonly failure classification.
-      }
+      } catch {}
     }
     if (codeFromError(error) === 'ENOENT') return { state: 'missing' };
     return { state: 'error', classification: classifyDatabaseError(error) };
   } finally {
     try {
       db?.close();
-    } catch {
-      // Closing a readonly handle does not alter the classification.
-    }
+    } catch {}
   }
 }
 
-/**
- * Reads committed counts, ends that read transaction, then uses a short
- * guarded writer transaction to publish. The required existing writer handle is
- * caller-owned and must be idle; it is never opened or closed here. CAS compares every raw
- * graph_metadata token and the repository/head set. The operation does not
- * scan source files or advance build freshness markers.
- */
 export function backfillCodeGraphSummaryProjection(
   dbPath: string,
   options: BackfillCodeGraphSummaryProjectionOptions,
 ): BackfillCodeGraphSummaryProjectionResult {
-  // Refuse before any readonly count view or nested CAS: uncommitted caller
-  // facts must never be paired with a projection measured from the old commit.
   if (hasActiveCodeGraphWriteTransaction(options.db)) {
     return { state: 'error', classification: 'busy' };
   }
@@ -1528,8 +1464,6 @@ export function backfillCodeGraphSummaryProjection(
     readTransactionStarted = true;
     const entries = readWhitelistedMetadata(reader);
     const metadata = parsedMetadata(entries);
-    // An incomplete build has no extractor version to record; the next build
-    // or seed publishes its projection.
     if (metadata.unsupportedSchema || metadata.buildIncomplete)
       throw new ProjectionProblem('unsupported-schema');
     if (metadata.invalidMarkers) throw new ProjectionProblem('corrupt');
@@ -1561,23 +1495,17 @@ export function backfillCodeGraphSummaryProjection(
     if (readTransactionStarted) {
       try {
         reader?.exec('ROLLBACK;');
-      } catch {
-        // Keep the original failure.
-      }
+      } catch {}
     }
     return backfillErrorResult(error);
   } finally {
     try {
       reader?.close();
-    } catch {
-      // Reader closure is best-effort after its transaction has ended.
-    }
+    } catch {}
   }
 
   try {
     const activeWriter = options.db;
-    // Require the supplied trusted writer to actually address the measured DB.
-    // No writable connection is opened by the summary-maintenance helper.
     const writerTargets = activeWriter.prepare('PRAGMA database_list').all();
     const mainTarget = writerTargets.find(
       (value) => isRecord(value) && value.name === 'main',
@@ -1620,6 +1548,5 @@ export function backfillCodeGraphSummaryProjection(
   }
 }
 
-/** Explicit CLI-only readonly count exception; never used by interactive hosts. */
 export const readReadonlyCodeGraphSummaryProjectionAssembly =
   readCodeGraphSummaryProjectionAssemblyDatabase;

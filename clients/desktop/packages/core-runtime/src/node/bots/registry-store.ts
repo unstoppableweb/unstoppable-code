@@ -43,7 +43,7 @@ import {
 } from '@canopy/protocol/canopy-core/core/bots/record';
 import type { BotGlyph } from '@canopy/protocol/bot-glyph';
 import {
-  pinsInOwnScope,
+  pinsThatCount,
   pinsToSave,
   readBotPinScopeEvidence,
   type BotPinScopeSource,
@@ -71,10 +71,6 @@ export interface BotFileLockOptions {
   readonly timeoutMs?: number;
   readonly staleMs?: number;
   readonly maxAgeMs?: number;
-  /**
-   * CAN-9808: false never creates the folder. A missing folder rejects with
-   * `ENOENT` instead, so a write that races a purge can't bring it back.
-   */
   readonly createDirectory?: boolean;
 }
 
@@ -89,6 +85,17 @@ function lockErrorCode(error: unknown): string | undefined {
     return undefined;
   }
   return typeof error.code === 'string' ? error.code : undefined;
+}
+
+class BotFileFormatError extends Error {}
+
+export function loggedCode(error: unknown): string {
+  if (error instanceof BotFileFormatError) return error.message;
+  const code = lockErrorCode(error);
+  if (code !== undefined && /^[A-Z][A-Z0-9_]{1,39}$/.test(code)) return code;
+  return error instanceof Error && /^[A-Za-z]{1,40}$/.test(error.name)
+    ? error.name
+    : 'unknown';
 }
 
 function lockSleep(ms: number): Promise<void> {
@@ -199,9 +206,7 @@ async function tryReclaimStaleLock(
         if (Date.now() - reclaimInfo.mtimeMs >= RECLAIM_LOCK_STALE_MS) {
           await unlink(reclaimPath).catch(() => undefined);
         }
-      } catch {
-        // Reclaim lock already disappeared.
-      }
+      } catch {}
     }
     return false;
   }
@@ -237,10 +242,6 @@ async function tryReclaimStaleLock(
   }
 }
 
-/**
- * Coordinates cross-process writers on Bot files (`bots.json`, `settings.json`,
- * instruction files) using an atomic exclusive lockfile (`<dir>/.<name>.lock`).
- */
 export async function withBotRegistryFileLock<T>(
   filePath: string,
   operation: () => Promise<T>,
@@ -327,9 +328,7 @@ export async function withBotRegistryFileLock<T>(
       ) {
         await unlink(lockPath).catch(() => undefined);
       }
-    } catch {
-      // Lock file already removed or unreadable; nothing left to release.
-    }
+    } catch {}
   }
 }
 
@@ -343,22 +342,24 @@ export interface BotAtomicWriteOptions {
     | undefined;
 }
 
-/**
- * The default folder flush for durable Bot writes. Windows `FlushFileBuffers`
- * refuses a read-only handle: EPERM after the rename landed, so a durable
- * write reported an unknown outcome (CAN-10870). `os` is the host's operating
- * system (`PlatformServices.os`, passed by the daemon composition);
- * core-runtime reads no `process.platform` for it. Windows opens the folder
- * `'r+'`, as `@canopy/core-platform/directory-flush` does; an absent host
- * value opens it read-only.
- */
+function openBotDirectory(
+  directoryPath: string,
+  os: PlatformOperatingSystem | null,
+): ReturnType<typeof open> {
+  if (os !== null) return open(directoryPath, os === 'win32' ? 'r+' : 'r');
+  return open(directoryPath, 'r+').catch((error: unknown) => {
+    if (lockErrorCode(error) === 'EISDIR') return open(directoryPath, 'r');
+    throw error;
+  });
+}
+
 export async function syncBotDirectory(
   directoryPath: string,
   os: PlatformOperatingSystem | null = null,
 ): Promise<void> {
   let handle: Awaited<ReturnType<typeof open>>;
   try {
-    handle = await open(directoryPath, os === 'win32' ? 'r+' : 'r');
+    handle = await openBotDirectory(directoryPath, os);
   } catch (error) {
     const code = lockErrorCode(error);
     if (code === 'EISDIR' || code === 'EPERM' || code === 'EINVAL') return;
@@ -379,13 +380,6 @@ function isTransientRenameError(error: unknown): boolean {
   return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
 }
 
-/**
- * Retries a Bot file rename (atomic replacement or corrupt-file quarantine)
- * briefly (CAN-9910): on Windows a scanner, or another process reading a bot
- * file the daemon replaces or quarantines, holds it open for a moment and the
- * rename fails with EPERM/EACCES/EBUSY. Waits 50 ms more on each of five
- * retries, as W5's durable writes do.
- */
 export async function renameBotFileWith(
   performRename: (oldPath: string, newPath: string) => Promise<void>,
   source: string,
@@ -457,7 +451,6 @@ export async function writeBotFileAtomically(
   }
 }
 
-/** Creates lowercase public Bot IDs from the shared monotonic ULID source. */
 export function createBotIdGenerator(now: () => Date): () => BotId {
   const nextUlid = createMemoryUlidFactory({ now: () => now().getTime() });
   return (): BotId => {
@@ -466,14 +459,6 @@ export function createBotIdGenerator(now: () => Date): () => BotId {
   };
 }
 
-/**
- * The newest registry file this build reads. A file holding an image glyph
- * is written as version 2 (CAN-9943), so a build that predates image glyphs
- * reads it as newer (read-only) instead of quarantining it; any other file
- * stays version 1. Widening what a stored glyph may be needs another bump.
- * A file holding a Bot's `ownerScope` is version 3 (CAN-10681) for the same
- * reason.
- */
 const REGISTRY_VERSION = 3;
 const REGISTRY_IMAGE_GLYPH_VERSION = 2;
 const REGISTRY_IMAGE_FREE_VERSION = 1;
@@ -490,12 +475,24 @@ type BotRegistryMutation =
   | 'delete.revert'
   | 'delete.purge';
 
-/** BOTS-56: a Bot's archive lifecycle; `active` is a record with no `archive`. */
 export type BotArchiveLifecycle = 'active' | BotArchiveState['state'];
 
-/** The lifecycle of `record` (see {@link BotArchiveLifecycle}). */
 export function botArchiveLifecycle(record: BotRecord): BotArchiveLifecycle {
   return record.archive?.state ?? 'active';
+}
+
+export function isBotProvisionable(
+  store: Pick<BotRegistryStore, 'snapshot'>,
+  botId: BotId,
+): boolean {
+  return !store
+    .snapshot()
+    .some(
+      (stored) =>
+        stored.botId === botId &&
+        (stored.deletedAt !== null ||
+          botArchiveLifecycle(stored) === 'archived'),
+    );
 }
 
 const ARCHIVE_TRANSITIONS: ReadonlySet<string> = new Set([
@@ -505,16 +502,11 @@ const ARCHIVE_TRANSITIONS: ReadonlySet<string> = new Set([
   'archived>active',
 ]);
 
-/** Primary revision of a custom Bot's first Primary chat; 0 means none yet. */
 export const FIRST_PRIMARY_REVISION = 1;
 
 export interface BotRegistryReceipt {
   scope: string;
   fingerprint: string;
-  /**
-   * Optional earlier receipt scopes recognized for replay compatibility across
-   * transport migrations (new receipts always persist under `scope`).
-   */
   readonly legacyScopes?: readonly string[];
 }
 
@@ -542,11 +534,6 @@ export type BotRegistryFailure =
   | 'archive_in_progress';
 
 export class BotRegistryError extends Error {
-  /**
-   * True when a write may have been installed before it failed (the durable
-   * writer renamed the file, then could not confirm the directory flush), so a
-   * keyed retry can still find its receipt.
-   */
   readonly outcomeUnknown: boolean;
 
   constructor(
@@ -576,17 +563,11 @@ export interface BotUpdatePatch {
   showInSidebar?: boolean;
   pinnedToTop?: boolean;
   ownerScope?: BotOwnerScope;
-  /** CAN-10684: stored pins a move removes; only with `ownerScope`. */
   unpin?: readonly string[];
 }
 
 export interface BotRegistryStore {
   load(): Promise<void>;
-  /**
-   * A load for reads that never changes the disk: no temporary-file cleanup
-   * and no quarantine. A corrupt or unreadable file exposes the default Bot
-   * only, in memory, and leaves the recovery to the next writer load.
-   */
   loadForRead(): Promise<void>;
   snapshot(): readonly BotRecord[];
   create(
@@ -610,70 +591,21 @@ export interface BotRegistryStore {
     expectedRevision: number,
     receipt?: BotRegistryReceipt,
   ): Promise<BotRecord>;
-  /**
-   * CAN-10626: the Bot a create saved under this receipt scope, while the
-   * receipt is kept (the same bounds a keyed replay uses); null otherwise.
-   */
   createdUnder(scope: string): Promise<BotId | null>;
-  /**
-   * Name a Bot's Primary at the expected revision. Replaying the last
-   * assignment returns the current record without a commit so the chat
-   * owner can finish an interrupted tab write.
-   */
   setPrimary(
     botId: string,
     expectedPrimaryRevision: number,
     primaryChatId: string,
     assertCanCommit?: () => void,
   ): Promise<BotRecord>;
-  /**
-   * Main-internal (BOTS-56, no protocol operation of its own): move a custom
-   * Bot from `from` to `to` in its archive lifecycle, through the archive
-   * service only. Allowed: active->archiving, archiving->archived,
-   * archiving->active and archived->active. Refused with
-   * `archive_in_progress` unless the stored lifecycle is `from`, so two
-   * writers can never both win; the record revision is not an input, so an
-   * identity edit during an archive does not fail it.
-   */
   setArchiveState(
     botId: string,
     from: BotArchiveLifecycle,
     to: BotArchiveLifecycle,
   ): Promise<BotRecord>;
-  /**
-   * Main-internal (BOTS-27, D6, no protocol operation): bring a deleted
-   * custom Bot back, through the Bot deletion owner only. Clears the
-   * tombstone and the archive lifecycle (the Bot is active again) and its
-   * pins; name, glyph, description and Primary are kept. A name another Bot
-   * took meanwhile gets a " (restored)" suffix. A live Bot is returned as is;
-   * a Bot with no record is `unknown_bot`.
-   */
   restoreDeleted(botId: string): Promise<BotRecord>;
-  /**
-   * Main-internal (BOTS-27, D6): undo a `restoreDeleted` whose entry restore
-   * then failed. `tombstone` is the deleted record as it was before the
-   * restore. Writes it back (its `deletedAt`, archive state, name and pins,
-   * at a later revision) only while the stored record is still exactly the
-   * restored one (live, at `tombstone.revision + 1`); a Bot edited, deleted
-   * or restored again meanwhile is left as it is. Returns the stored record.
-   */
   revertRestoreDeleted(tombstone: BotRecord): Promise<BotRecord>;
-  /**
-   * Main-internal (BOTS-27, D6): remove a deleted custom Bot's record once
-   * the archive purge removed everything else of it. Refused with
-   * `unknown_bot` unless the stored record is a tombstone whose `deletedAt`
-   * equals `expectedDeletedAt`, so a restore that won't race keeps its
-   * Bot. Resolves without a write when the record is already gone.
-   */
   purgeDeleted(botId: string, expectedDeletedAt: string): Promise<void>;
-  /**
-   * Called after each durable commit (create, update, pins.set, delete,
-   * setPrimary, setArchiveState, restoreDeleted, purgeDeleted) with every
-   * stored record, deleted ones included; never before the write is
-   * durable, and not for a keyed replay that writes nothing. A listener
-   * error is logged and never changes the commit's outcome. Returns an
-   * unsubscribe function.
-   */
   onCommitted(listener: BotRegistryCommitListener): () => void;
 }
 
@@ -700,27 +632,12 @@ export interface BotRegistryStoreDependencies {
   now: () => Date;
   isEnabled: () => boolean;
   projectExists: (projectId: string) => Promise<boolean>;
-  log: (message: string, error: unknown) => void;
+  log: (message: string, code: string) => void;
   fileSystem?: BotRegistryFileSystem;
   writeAtomically?: (filePath: string, contents: string) => Promise<void>;
-  /**
-   * Coordinate cross-process writers with an exclusive `.bots.json.lock` file.
-   * Defaults to `true` when using the real disk (`fileSystem` and
-   * `writeAtomically` omitted), and `false` for custom/mocked filesystems.
-   */
   useFileLock?: boolean;
-  /** ID of a new Primary chat tab; defaults to a random UUID, as for every tab. */
   newChatId?: () => string;
-  /**
-   * CAN-10694: pinned projects' owners. With it, create and setPins store
-   * only the pins in the Bot's scope; without it every pin is stored.
-   */
   pinScope?: BotPinScopeSource;
-  /**
-   * The host's folder flush for durable writes (CAN-9910). Default
-   * `syncBotDirectory` with no host OS, whose read-only handle Windows
-   * refuses to flush.
-   */
   syncDirectory?: (directoryPath: string) => Promise<void>;
 }
 
@@ -738,7 +655,6 @@ interface ParsedUpdatePatch {
   fields: Record<string, unknown>;
   hasName: boolean;
   name: string | undefined;
-  /** CAN-10684: stored pins a move removes. */
   unpin?: string[];
 }
 
@@ -805,7 +721,7 @@ function asError(error: unknown): Error {
 }
 
 function safeParseFailure(message: string): Error {
-  return new Error(message);
+  return new BotFileFormatError(message);
 }
 
 function hasOnlyKeys(
@@ -837,7 +753,6 @@ function hasImageGlyph(record: BotRecord): boolean {
   return record.glyph.kind === 'image';
 }
 
-/** The oldest file version that can hold every one of `bots`. */
 function registryFileVersion(bots: readonly BotRecord[]): number {
   if (bots.some((bot) => bot.ownerScope !== undefined)) return REGISTRY_VERSION;
   return bots.some(hasImageGlyph)
@@ -857,7 +772,6 @@ function parseGlyph(value: unknown): BotGlyph {
   return result.data;
 }
 
-/** The string ids of a request, for reading their owners before it is parsed. */
 function requestedProjectIds(value: unknown): string[] {
   return Array.isArray(value)
     ? value.filter((id): id is string => typeof id === 'string')
@@ -879,11 +793,6 @@ function parseStringList(value: unknown): string[] {
   return result;
 }
 
-/**
- * CAN-10684: `pins` without `unpin`, every other pin in place with its
- * `pinnedAt` (hidden pins to deleted projects included). Each unpin must be
- * a stored pin: an update only drops pins.
- */
 function withoutPins(
   pins: readonly BotPin[],
   unpin: readonly string[],
@@ -981,7 +890,6 @@ function parseUpdatePatch(value: unknown): ParsedUpdatePatch {
   if (hasOwn(value, 'ownerScope')) {
     fields.ownerScope = parseOwnerScope(value.ownerScope);
   }
-  // CAN-10684: a move's unpins ride with its scope, never alone.
   let unpin: string[] | undefined;
   if (hasOwn(value, 'unpin')) {
     if (!hasOwn(value, 'ownerScope'))
@@ -992,7 +900,6 @@ function parseUpdatePatch(value: unknown): ParsedUpdatePatch {
   return { fields, hasName, name, ...(unpin === undefined ? {} : { unpin }) };
 }
 
-/** A tab ID: never empty and never the host-resolved alias itself. */
 function parsePrimaryChatId(value: unknown): string {
   if (
     typeof value !== 'string' ||
@@ -1025,7 +932,6 @@ export function createDefaultBotRecord(): BotRecord {
   });
 }
 
-/** Whether `record` names a Primary chat: an ID at a revision of at least 1. */
 export function botHasPrimary<
   R extends Pick<BotRecord, 'primaryChatId' | 'primaryRevision'>,
 >(record: R): record is R & { primaryChatId: string } {
@@ -1047,8 +953,6 @@ function normalizeDefaultBot(record: BotRecord): BotRecord {
   const result = BotRecordSchema.safeParse({
     ...record,
     kind: 'default',
-    // CAN-10062: the person's name for it, else Orchestrator. A custom name
-    // is never rewritten here, so a later write can't erase it.
     name: orchestratorDisplayName(record.name),
     createdAt: DEFAULT_TIMESTAMP,
     ...defaultBotPrimary(record),
@@ -1071,22 +975,12 @@ function withDefaultBot(records: readonly BotRecord[]): BotRecord[] {
   ];
 }
 
-/**
- * A stored Bot with an image glyph this build can't verify reads with the
- * default mark (CAN-9943), so the Bot and the rest of the registry load;
- * any other invalid glyph is left for the record schema to refuse.
- */
 function withReadableGlyph(candidate: unknown): unknown {
   if (!isRecord(candidate) || !hasOwn(candidate, 'glyph')) return candidate;
   const glyph = readStoredBotGlyph(candidate.glyph);
   return glyph === null ? candidate : { ...candidate, glyph };
 }
 
-/**
- * The canonical `bots.json` decoder: every supported version (1, and 2 once
- * an image avatar is stored) decodes, a newer one is `newer`, anything else
- * is `corrupt`. Pure, so read-only admission can share it (CAN-9910 M-Bot).
- */
 export function parseRegistryFile(value: unknown): RegistryFileParseResult {
   if (!isRecord(value)) {
     return {
@@ -1198,7 +1092,6 @@ function restoredBotName(
   records: readonly BotRecord[],
   restored: BotRecord,
 ): string {
-  // Its own tombstoned name gives it no claim: others may have taken it.
   const others = records.filter((record) => record.botId !== restored.botId);
   const taken = (name: string): boolean =>
     botNameTaken(name, restored.botId, others);
@@ -1304,10 +1197,8 @@ export function createBotRegistryStore(
 
   function log(message: string, error: unknown): void {
     try {
-      dependencies.log(message, error);
-    } catch {
-      // Logging must not change whether a registry mutation is safe.
-    }
+      dependencies.log(message, loggedCode(error));
+    } catch {}
   }
 
   function serialize<T>(operation: () => Promise<T>): Promise<T> {
@@ -1329,9 +1220,6 @@ export function createBotRegistryStore(
   function exposeDefaultOnly(): void {
     records = [createDefaultBotRecord()];
     receipts = [];
-    // Custom records are hidden now, so ownership readers must not keep
-    // trusting an earlier successful load. Callers that know better (absent,
-    // unsupported) overwrite this right after.
     loadState = { status: 'unreadable' };
   }
 
@@ -1436,7 +1324,7 @@ export function createBotRegistryStore(
       lastLoadedUnderLock = options.locked === true && lastFileStamp !== null;
       log(
         'Bot registry uses a newer unsupported version',
-        new Error('Unsupported registry version'),
+        new BotFileFormatError('Unsupported registry version'),
       );
       return;
     }
@@ -1510,7 +1398,7 @@ export function createBotRegistryStore(
         lastFileStamp = stampStable ? beforeStamp : null;
         log(
           'Bot registry uses a newer unsupported version',
-          new Error('Unsupported registry version'),
+          new BotFileFormatError('Unsupported registry version'),
         );
         return;
       }
@@ -1627,12 +1515,6 @@ export function createBotRegistryStore(
     }
   }
 
-  /**
-   * The stored pins a pins write leaves out but must keep: those to gone
-   * projects, which reads hide, so a caller can't keep them. One that can't
-   * be checked could be one of those or one the caller unpinned, so the
-   * write is refused.
-   */
   async function omittedPinsToKeep(
     pins: readonly BotPin[],
     requested: ReadonlySet<string>,
@@ -1673,8 +1555,6 @@ export function createBotRegistryStore(
     }
   }
 
-  // CAN-10062: no live Bot may answer to another's name, the Orchestrator's
-  // "Orchestrator" included (botNameTaken).
   function assertNameAvailable(name: string, exceptBotId?: string): void {
     if (botNameTaken(name, exceptBotId, records))
       throw new BotRegistryError('name_conflict');
@@ -1827,7 +1707,6 @@ export function createBotRegistryStore(
       input: BotCreateInput,
       receipt?: BotRegistryReceipt,
     ): Promise<BotRecord> => {
-      // CAN-10694: owners are read before the lock is taken.
       const evidence = await readBotPinScopeEvidence(
         dependencies.pinScope,
         requestedProjectIds(input.pins),
@@ -1911,13 +1790,11 @@ export function createBotRegistryStore(
       mutate(
         'update',
         receipt,
-        // CAN-10062: the default Bot's name is the person's to change too.
         (): void => undefined,
         async (): Promise<BotRecord> => {
           const parsedPatch = parseUpdatePatch(patch);
           const record = requireBot(botId);
           assertRevision(record, expectedRevision);
-          // CAN-10681: the default Bot belongs to every scope.
           if (record.kind === 'default' && 'ownerScope' in parsedPatch.fields)
             throw new BotRegistryError('invalid_input');
           if (parsedPatch.hasName && parsedPatch.name !== undefined) {
@@ -1961,9 +1838,6 @@ export function createBotRegistryStore(
       projectIds: readonly string[],
       receipt?: BotRegistryReceipt,
     ): Promise<BotRecord> => {
-      // CAN-10694: owners are read before the lock is taken. A kept pin to
-      // a gone project isn't among them: its owner is unknown, so it stays.
-      // The default Bot keeps every pin, so it needs none.
       const evidence = await readBotPinScopeEvidence(
         botId === APP_ADVISOR_BOT_ID ? undefined : dependencies.pinScope,
         requestedProjectIds(projectIds),
@@ -1980,8 +1854,6 @@ export function createBotRegistryStore(
           for (const pin of record.pins) {
             previousPinnedAt.set(pin.projectId, pin.pinnedAt);
           }
-          // A stored pin the caller sends back stays, whether or not its
-          // project can be checked now (CAN-9970). Only a new pin must exist.
           await requirePinsExist(
             parsedProjectIds.filter((id) => !previousPinnedAt.has(id)),
           );
@@ -1991,7 +1863,6 @@ export function createBotRegistryStore(
             new Set(parsedProjectIds),
           );
           const updatedAt = updatedTimestamp(record, timestamp);
-          // The scope the Bot has with the pins written, never the old ones.
           const pins = pinsToSave(
             record,
             [
@@ -2286,13 +2157,8 @@ export function createBotRegistryStore(
   return store;
 }
 
-/** What is known now about a pin's project. */
 type PinProjectState = 'present' | 'gone' | 'unchecked';
 
-/**
- * The one place a project lookup becomes a pin's state: a lookup that fails
- * means `unchecked`, never `gone` (CAN-9970).
- */
 async function pinProjectState(
   projectExists: (projectId: string) => Promise<boolean>,
   projectId: string,
@@ -2311,24 +2177,14 @@ export interface BotVisibilityDependencies {
   isEnabled: () => boolean;
   projectExists: (projectId: string) => Promise<boolean>;
   log?: (message: string) => void;
-  /** CAN-10694: pinned projects' owners, for `pinsInScope`; absent: every pin counts. */
   pinScope?: BotPinScopeSource;
 }
 
-/**
- * Bots as callers see them. Their pins leave out gone projects only: a
- * caller edits the list it read and saves it whole, so a pin that can't be
- * checked stays in it. `pinnedProjectIds`, a scope hint, has only the
- * projects confirmed now, in the Bot's scope. Behaviour reads pins through
- * `pinsInScope` (CAN-10694): a pin outside the Bot's scope is listed here
- * until the next pin write drops it, but wakes, names and reaches nothing.
- */
 export interface BotVisibility {
   readVisibleBots(): Promise<BotRecord[]>;
   readVisibleBot(botId: string): Promise<BotRecord>;
   projectVisible(record: BotRecord): Promise<BotRecord>;
   pinnedProjectIds(botId: string): Promise<string[]>;
-  /** The record's pins that count: those in its scope (CAN-10680 rule C). */
   pinsInScope(record: BotRecord): Promise<BotPin[]>;
   memoryBotIds(): Promise<BotId[]>;
 }
@@ -2341,9 +2197,7 @@ export function createBotVisibility(
     warning.logged = true;
     try {
       dependencies.log?.('[bots] A pinned project could not be checked.');
-    } catch {
-      // A logging failure must not block visibility checks.
-    }
+    } catch {}
   }
 
   async function withVisiblePins(
@@ -2393,14 +2247,42 @@ export function createBotVisibility(
     return withVisiblePins(record, { logged: false });
   }
 
+  const reportedUnreadOwners = new Set<string>();
+
+  async function reportUnreadOwner(projectId: string): Promise<void> {
+    if (reportedUnreadOwners.has(projectId)) return;
+    reportedUnreadOwners.add(projectId);
+    const state = await pinProjectState(
+      dependencies.projectExists,
+      projectId,
+      () => undefined,
+    );
+    if (state !== 'present') {
+      reportedUnreadOwners.delete(projectId);
+      return;
+    }
+    try {
+      dependencies.log?.(
+        `[bots] The owner of pinned project ${projectId} can't be read, so Bots with a stored scope don't use the project. The pin is kept and counts again once the project's workspace.json can be read.`,
+      );
+    } catch {}
+  }
+
   async function pinsInScope(record: BotRecord): Promise<BotPin[]> {
-    // The default Bot belongs to every scope: no owner reads.
     if (record.kind === 'default') return [...record.pins];
     const evidence = await readBotPinScopeEvidence(
       dependencies.pinScope,
       record.pins.map((pin) => pin.projectId),
     );
-    return pinsInOwnScope(record, record.pins, evidence);
+    for (const [projectId, owner] of evidence.owners)
+      if (owner !== null) reportedUnreadOwners.delete(projectId);
+    const { counted, ownerUnread } = pinsThatCount(
+      record,
+      record.pins,
+      evidence,
+    );
+    for (const pin of ownerUnread) await reportUnreadOwner(pin.projectId);
+    return counted;
   }
 
   async function pinnedProjectIds(botId: string): Promise<string[]> {
@@ -2466,11 +2348,6 @@ function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-/**
- * True when the caller is one of Electron main's / core-daemon's trusted local
- * desktop principals (shared between `core-daemon` and desktop in-process
- * fallback so idempotency receipts stay byte-identical across routes).
- */
 export function isTrustedLocalDesktopBotCaller(
   context: Pick<BotReceiptContext, 'caller'>,
 ): boolean {
@@ -2481,10 +2358,8 @@ export function isTrustedLocalDesktopBotCaller(
   );
 }
 
-/** The principal every trusted local desktop caller's receipts are kept under. */
 export const LOCAL_DESKTOP_RECEIPT_PRINCIPAL = 'local-desktop-user';
 
-/** A keyed write's receipt scope: one per principal and idempotency key. */
 export function botRegistryReceiptScope(
   principal: string,
   key: string,
@@ -2492,10 +2367,6 @@ export function botRegistryReceiptScope(
   return sha256(`${principal}\0${key}`);
 }
 
-/**
- * Canonical idempotency receipt for a keyed Bot registry write, shared between
- * `@canopy/core-runtime/node/bots/module` and desktop's `core-bots-adapter`.
- */
 export function buildBotRegistryReceipt(
   context: BotReceiptContext,
   params: { readonly _meta: unknown },
@@ -2526,21 +2397,12 @@ export function buildBotRegistryReceipt(
   };
 }
 
-/**
- * What a Bot chat's provider session started with, kept across app restarts
- * (BOTS-25 phase 02c, R7-D02): only for a session that started with the
- * memory tools, and only once its provider session ID is known. One
- * JSON file beside the Bot registry, written atomically by this store alone,
- * serialized in process. It holds no memory, prompt or message.
- */
 const SESSIONS_VERSION = 1;
-/** Older records go first; a deleted chat's record ages out here. */
 const MAX_BOT_CHAT_MEMORY_SESSIONS = 200;
 
 export interface StoredBotChatMemorySession {
   chatId: string;
   projectId: string;
-  /** The provider session (Claude session or Codex thread) it belongs to. */
   providerSessionId: string;
   memoryOn: boolean;
   executionHarness: 'claude' | 'codex';
@@ -2597,17 +2459,14 @@ function parseSessionsFile(
 }
 
 export interface BotChatMemorySessionStore {
-  /** The chat's stored record; undefined when none or unreadable. */
   read(chatId: string): Promise<StoredBotChatMemorySession | undefined>;
-  /** Stores the record, replacing the chat's earlier one. */
   put(session: StoredBotChatMemorySession): Promise<void>;
-  /** Removes the chat's record when it has one. */
   remove(chatId: string): Promise<void>;
 }
 
 export interface BotChatMemorySessionStoreDependencies {
   filePath: () => string;
-  log: (message: string, error: unknown) => void;
+  log: (message: string, code: string) => void;
   writeAtomically?: (filePath: string, contents: string) => Promise<void>;
 }
 
@@ -2628,10 +2487,8 @@ export function createBotChatMemorySessionStore(
 
   function log(message: string, error: unknown): void {
     try {
-      dependencies.log(message, error);
-    } catch {
-      // Logging must not change what is stored.
-    }
+      dependencies.log(message, loggedCode(error));
+    } catch {}
   }
 
   async function load(): Promise<StoredBotChatMemorySession[]> {
@@ -2667,7 +2524,7 @@ export function createBotChatMemorySessionStore(
     if (parsed === null) {
       log(
         'Bot chat memory sessions are invalid; starting empty',
-        new Error('Invalid Bot chat memory sessions file'),
+        new BotFileFormatError('Invalid Bot chat memory sessions file'),
       );
     }
     sessions = parsed ?? [];
@@ -2728,7 +2585,6 @@ export function createBotChatMemorySessionStore(
   };
 }
 
-/** Installs the whole file atomically and durably, with the given mode. */
 export type PendingImportStoreWriter = (
   filePath: string,
   data: string,
@@ -2736,18 +2592,11 @@ export type PendingImportStoreWriter = (
 ) => Promise<void>;
 
 export interface FilePendingImportStoreDependencies {
-  /** `bot-imports-pending.json`, resolved on every read and write. */
   readonly filePath: () => string;
   readonly writeAtomically: PendingImportStoreWriter;
   readonly now?: () => number;
 }
 
-/**
- * A record this version can't read is dropped: the next Add starts over.
- * Rule W′: a record from before the content baseline (it carries only the
- * per-process `instructionsRevision`) resumes with no baseline, so the next
- * Add reads one now and writes the shared instructions; it never skips them.
- */
 function readPendingImport(value: unknown): PendingImport | null {
   if (!isRecord(value)) return null;
   const {
@@ -2786,12 +2635,6 @@ function readPendingImport(value: unknown): PendingImport | null {
   };
 }
 
-/**
- * CAN-9652 Rule R: receipts are kept seven days, at most the newest 256, the
- * same bounds as the Bot registry's own create receipts. A lost reply is
- * replayed by its caller within seconds or minutes; a week of Adds is far
- * fewer than 256.
- */
 const IMPORT_RECEIPT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_IMPORT_RECEIPTS = 256;
 
@@ -2801,7 +2644,6 @@ interface StoredImportReceipt extends ImportReceipt {
 
 interface PendingImportFile {
   readonly imports: Record<string, PendingImport>;
-  /** By request key; a Map, so no key reaches an object prototype. */
   readonly receipts: Map<string, StoredImportReceipt>;
 }
 
@@ -2820,7 +2662,6 @@ function readImportReceipt(value: unknown): StoredImportReceipt | null {
   return { botId, accountDigest, shareKey, finishedAt };
 }
 
-/** Rule R: drops receipts past their age, then all but the newest 256. */
 function liveImportReceipts(
   receipts: ReadonlyMap<string, StoredImportReceipt>,
   now: number,
@@ -2838,11 +2679,6 @@ function liveImportReceipts(
   );
 }
 
-/**
- * The file store behind shared Bot imports (`bot-imports-pending.json`):
- * owner-only, one writer per store, each change reading, editing and
- * installing the whole file in turn.
- */
 export function createFilePendingImportStore({
   filePath,
   writeAtomically,
@@ -2855,8 +2691,6 @@ export function createFilePendingImportStore({
     } catch (error) {
       if (lockErrorCode(error) === 'ENOENT')
         return { imports: {}, receipts: new Map() };
-      // An unreadable file must not block every later Add. The file is
-      // written atomically, so only outside damage makes it unparsable.
       if (error instanceof SyntaxError)
         return { imports: {}, receipts: new Map() };
       throw error;
@@ -2894,7 +2728,6 @@ export function createFilePendingImportStore({
           null,
           2,
         )}\n`,
-        // Owner-only, as storage-ownership.yaml declares for this store.
         { mode: 0o600 },
       );
     };

@@ -1,22 +1,3 @@
-/**
- * Cloud workflow schedules on the desktop (CAN-6183, cloud pipelines CP-71,
- * decisions P3 and P7).
- *
- * A workflow schedule whose `executionLocation` is `cloud` is stored
- * server-side through `core.pipeline.schedule.*` on the web core. The desktop
- * keeps a stub: the record with `executionLocation: 'cloud'`, the server id
- * in `cloudSchedule`, and `enabled: false`, so neither this scheduler nor a
- * desktop that predates the field ever fires it. The server record is
- * authoritative: its values are shown in place of the stub's, and moving the
- * schedule back deletes it server-side before the stub turns into a local
- * record again, so one slot never fires in both places.
- *
- * This module holds the pure parts: which records fire here, what a move
- * sends, how a deleted server record becomes a local record again, and the
- * remote's contract; `cloud-schedule-remote.ts` is the web core client.
- * `AutomationsService` runs the moves inside its mutation
- * queue. The Run in control that calls them is CP-47; firing is CP-46.
- */
 import { createHash } from 'node:crypto';
 import type {
   CanopyErrorPayload,
@@ -40,6 +21,11 @@ import type {
   ScheduledActivity,
 } from '@canopy/desktop-shared/types';
 import type { PipelineShareInstallPin } from '@canopy/protocol/pipelines';
+import {
+  CLOUD_SCHEDULE_STUB_MESSAGE,
+  CLOUD_SCHEDULE_UNKNOWN_LOCATION_MESSAGE,
+  isCloudScheduleStub as isSharedCloudScheduleStub,
+} from '@canopy/core-runtime/node/automation/manage-policy';
 import { isRecord } from '../lib/type-guards';
 import {
   withLocalDestination,
@@ -49,17 +35,12 @@ import {
 
 type PipelineAction = Extract<AutomationAction, { type: 'worktree_pipeline' }>;
 
-/**
- * The server records of this desktop's cloud stubs, as main last read them,
- * by schedule id. `AutomationsService` writes it; projections read it.
- */
 const cloudRecords = new Map<string, PipelineSchedule>();
 
 export function cloudScheduleRecordCache(): Map<string, PipelineSchedule> {
   return cloudRecords;
 }
 
-/** The server record of a cloud stub, as main last read it. */
 export function cachedCloudRecord(
   activity: ScheduledActivity,
 ): PipelineSchedule | undefined {
@@ -69,29 +50,16 @@ export function cachedCloudRecord(
     : undefined;
 }
 
-/** Whether this desktop fires `activity`: absent or `local` only. */
-export function firesLocally(
-  activity: Pick<ScheduledActivity, 'executionLocation'>,
-): boolean {
-  return (
-    activity.executionLocation === undefined ||
-    activity.executionLocation === 'local'
-  );
-}
+export { firesLocally } from '@canopy/core-runtime/node/automation/occurrences';
 
-/** Whether `activity` is a cloud stub this desktop can act on. */
 export function isCloudScheduleStub(
   activity: Pick<ScheduledActivity, 'executionLocation' | 'cloudSchedule'>,
 ): activity is ScheduledActivity & {
   cloudSchedule: AutomationCloudScheduleStub;
 } {
-  return (
-    activity.executionLocation === 'cloud' &&
-    activity.cloudSchedule !== undefined
-  );
+  return isSharedCloudScheduleStub(activity);
 }
 
-/** A stored stub's shape; a malformed one is dropped from its record. */
 export function isPersistedCloudScheduleStub(
   value: unknown,
 ): value is AutomationCloudScheduleStub {
@@ -116,7 +84,6 @@ function isOptionalId(value: unknown): boolean {
   return value === undefined || (typeof value === 'string' && value.length > 0);
 }
 
-/** A stored stub's local destination: the action fields it came from. */
 function isLocalDestination(value: unknown): boolean {
   if (!isRecord(value)) return false;
   const { target } = value;
@@ -135,11 +102,6 @@ function isLocalDestination(value: unknown): boolean {
   );
 }
 
-/**
- * Normalizes a stored record's location fields in place: a non-string
- * location is kept as an unknown one (never fired), a malformed stub is
- * dropped, and the renderer projection is never read back.
- */
 export function normalizePersistedLocation(
   value: Record<string, unknown>,
 ): void {
@@ -157,10 +119,10 @@ export function normalizePersistedLocation(
 }
 
 export const CLOUD_SCHEDULE_MESSAGES = {
-  stub: 'This schedule runs in the cloud. Change it where it runs.',
+  stub: CLOUD_SCHEDULE_STUB_MESSAGE,
   notStub: "This schedule doesn't run in the cloud.",
   alreadyCloud: 'This schedule already runs in the cloud.',
-  unknownLocation: "This schedule runs somewhere this version can't manage.",
+  unknownLocation: CLOUD_SCHEDULE_UNKNOWN_LOCATION_MESSAGE,
   notPipeline: 'Only workflow schedules can run in the cloud.',
   noDestination:
     'Choose where this schedule runs before moving it to the cloud.',
@@ -181,7 +143,6 @@ export const CLOUD_SCHEDULE_MESSAGES = {
   pending:
     "Couldn't confirm the move with the cloud. The schedule is paused here until you move it again.",
   unreachable: "Couldn't reach the cloud. Nothing changed; try again.",
-  // CAN-6917 (the Run in control).
   guardUnavailable:
     "The cloud can't take schedules from this computer yet. Keep it on this computer for now.",
   sharedChanged:
@@ -200,13 +161,11 @@ export const CLOUD_SCHEDULE_MESSAGES = {
     'This schedule is still moving to the cloud. Move it again to finish.',
 } as const;
 
-/** The web core's typed refusal, or null for a transport failure. */
 export class CloudScheduleRemoteError extends Error {
   constructor(readonly payload: CanopyErrorPayload | null) {
     super(payload?.message ?? 'The cloud could not be reached.');
   }
 
-  /** Whether the call certainly changed nothing on the server. */
   get definite(): boolean {
     const kind = this.payload?.kind;
     return (
@@ -223,18 +182,14 @@ export class CloudScheduleRemoteError extends Error {
   }
 }
 
-/** What main needs from the web core's schedule store. */
 export interface CloudScheduleRemote {
-  /** The signed-in cloud account, or null when signed out. */
   accountId(): Promise<string | null>;
   create(
     params: Omit<PipelineScheduleCreateParams, '_meta'>,
   ): Promise<PipelineSchedule>;
-  /** Null when the schedule is gone. */
   get(scheduleId: string): Promise<PipelineSchedule | null>;
   findBySourceRecord(sourceRecordId: string): Promise<PipelineSchedule | null>;
   list(): Promise<PipelineSchedule[]>;
-  /** Whether all expected revisions agree at one observation point. */
   verifyWorkflowRevisions(
     sourcePipelineId: string,
     expected: ReadonlyMap<string, number>,
@@ -242,29 +197,17 @@ export interface CloudScheduleRemote {
   update(
     params: Omit<PipelineScheduleUpdateParams, '_meta'>,
   ): Promise<PipelineSchedule>;
-  /**
-   * The schedule as it was deleted, or null when it was already gone. The
-   * same `idempotencyKey` replays the first answer.
-   */
   delete(
     scheduleId: string,
     idempotencyKey: string,
   ): Promise<PipelineSchedule | null>;
-  /**
-   * Whether the web core keeps a moved schedule's last fired slot (schema
-   * revision 2 of create and delete, CAN-6917). Without it a move to the
-   * cloud could fire one slot twice, so it is refused.
-   */
   singleFireGuard(): Promise<boolean>;
-  /** The signed-in person's cloud projects and their ready tasks. */
   places(): Promise<CloudSchedulePlace[]>;
-  /** `core.pipeline.cloudModels.preflight` for a schedule's runs. */
   preflight(params: {
     readonly definitionId: string;
     readonly owner: string;
     readonly scheduleId: string;
   }): Promise<CloudModelPreflightResult>;
-  /** `core.pipeline.cloudModels.save` of confirmed replacements. */
   saveModels(params: {
     readonly definitionId: string;
     readonly owner: string;
@@ -275,14 +218,8 @@ export interface CloudScheduleRemote {
   }): Promise<CloudModelPreflightResult>;
 }
 
-/** What a move reads on this computer (CAN-6917); main wires the real one. */
 export interface CloudScheduleHost {
-  /** The project and task here a schedule's destination names; null when gone. */
   localPlace(action: PipelineAction): Promise<LocalSchedulePlace | null>;
-  /**
-   * The reviewed version of a shared workflow, read now: rejects with
-   * `SharedPipelinePinMismatchError` when it changed since the review.
-   */
   pinnedSharedDocument(
     remoteId: string,
     pin: PipelineShareInstallPin,
@@ -294,7 +231,6 @@ export const UNAVAILABLE_CLOUD_SCHEDULE_HOST: CloudScheduleHost = {
   pinnedSharedDocument: () => Promise.reject(unavailable()),
 };
 
-/** Until main wires the web core, every call is refused as unavailable. */
 export const UNAVAILABLE_CLOUD_SCHEDULE_REMOTE: CloudScheduleRemote = {
   accountId: () => Promise.resolve(null),
   create: () => Promise.reject(unavailable()),
@@ -318,7 +254,6 @@ function unavailable(): CloudScheduleRemoteError {
   });
 }
 
-/** The workflow a move pins (P7), or a refusal. */
 export function cloudScheduleWorkflow(
   action: PipelineAction,
   readUserPipeline: (pipelineId: string) => string | null,
@@ -353,7 +288,6 @@ export function cloudScheduleWorkflow(
       return { refusal: CLOUD_SCHEDULE_MESSAGES.bundled };
     case 'user':
     case undefined: {
-      // A workflow that exists on this desktop only travels as a snapshot.
       const document = readUserPipeline(action.pipelineId);
       if (document === null)
         return { refusal: CLOUD_SCHEDULE_MESSAGES.workflowMissing };
@@ -369,7 +303,6 @@ export function cloudScheduleWorkflow(
   }
 }
 
-/** Where a pipeline action's runs go, or null for a legacy record with no target. */
 export function cloudScheduleDestination(
   action: PipelineAction,
 ): PipelineScheduleDestination | null {
@@ -408,7 +341,6 @@ export function cloudScheduleDestination(
   }
 }
 
-/** The desktop's `local` trigger read in `timeZone`. */
 export function cloudScheduleTrigger(
   trigger: AutomationTrigger,
   timeZone: string,
@@ -422,16 +354,10 @@ export function cloudScheduleTrigger(
       };
 }
 
-/** The time zone this desktop reads `local` triggers in. */
 export function hostTimeZone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone;
 }
 
-/**
- * The local record a deleted server record turns back into: the stub with
- * the server's values and no cloud fields. Times read in the server's zone
- * come back as this desktop's local time.
- */
 export function localRecordFromCloud(
   stub: ScheduledActivity,
   record: PipelineSchedule | null,
@@ -470,8 +396,6 @@ export function localRecordFromCloud(
               { ...action, inputs: { ...record.inputs } },
               record.workflow,
             );
-            // A re-pointed destination names a cloud place, which this
-            // computer can't run in: the destination it had here comes back.
             return local === undefined
               ? withDestination(withValues, record.destination)
               : withValues;
@@ -483,11 +407,6 @@ export function localRecordFromCloud(
   return next;
 }
 
-/**
- * The action running the server's workflow: a definition changed in the
- * cloud is named again; a snapshot is this desktop's own pipeline, which it
- * uploaded, so the action keeps it.
- */
 function withWorkflow(
   action: PipelineAction,
   workflow: PipelineSchedule['workflow'],
@@ -564,11 +483,6 @@ function withDestination(
   }
 }
 
-/**
- * The stub as the renderer shows it: the server record's values in place of
- * the stub's, and the record itself in `cloudRecord`. A stub main has not
- * read the record of yet shows as stored.
- */
 export function projectCloudScheduleStub(
   activity: ScheduledActivity,
   record: PipelineSchedule | undefined,

@@ -15,11 +15,6 @@ import { renameWithRetry } from '@canopy/execution-engine/node/lib/rename-with-r
 const queues = new Map<string, Promise<unknown>>();
 const MAX_METADATA_BYTES = 16 * 1024 * 1024;
 
-/**
- * A path with its existing part resolved on disk, links included. A link
- * whose target is missing is refused: it would place a later directory
- * wherever the link points.
- */
 export async function resolveOnDisk(path: string): Promise<string> {
   try {
     return await realpath(path);
@@ -35,7 +30,6 @@ export async function resolveOnDisk(path: string): Promise<string> {
         'recovery_required',
         'Browser storage is a link to a missing directory.',
       );
-    // Created since realpath looked: resolve it as it is now.
     if (entry) return realpath(path);
     return join(await resolveOnDisk(parent), basename(path));
   }
@@ -57,7 +51,6 @@ function unreadableMetadata(): BrowserProfileError {
   );
 }
 
-/** A metadata file's text, or `undefined` when it does not exist. */
 export async function readProfileText(
   path: string,
 ): Promise<string | undefined> {
@@ -84,12 +77,6 @@ export async function readProfileJson(path: string): Promise<unknown> {
 const TEMPORARY_SUFFIX =
   /^\.\d+\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
 
-/**
- * Whether `name` is an unrenamed temporary for `target`: writeProfileJson's
- * `<target>.<pid>.<uuid>.tmp`, which earlier repository versions also left,
- * or the repository's durable writer's `.<target>.<pid>.<uuid>.tmp`
- * (writeFileAtomically). Keep both in step with their writers.
- */
 export function isProfileJsonTemporary(name: string, target: string): boolean {
   const prefix = [target, `.${target}`].find((candidate) =>
     name.startsWith(candidate),
@@ -104,7 +91,6 @@ export async function writeProfileJson(
   value: unknown,
 ): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  // Termination before the rename leaves this file; keep isProfileJsonTemporary in step.
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
   const handle = await open(temporary, 'wx', 0o600);
   try {
@@ -167,8 +153,6 @@ async function acquireLease(root: string): Promise<() => Promise<void>> {
         'storage_unavailable',
         'Browser profile metadata is in use by another process. Retry when it finishes.',
       );
-    // Every stale removal holds this exclusive guard. Never recursively reap
-    // this guard: a crash during reclamation requires explicit recovery.
     const reclaimPath = join(root, 'reclaim.lock');
     let reclaim;
     try {
@@ -207,7 +191,6 @@ async function acquireLease(root: string): Promise<() => Promise<void>> {
   };
 }
 
-/** Shared by Electron and CLI; no TTL can steal ownership from a live PID. */
 export function withProfileWriter<T>(
   root: string,
   action: () => Promise<T>,

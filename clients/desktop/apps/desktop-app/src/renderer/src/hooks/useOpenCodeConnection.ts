@@ -13,24 +13,15 @@ import {
 import { emitPreferencesUpdated } from '@/lib/preferences-events';
 
 export interface OpenCodeConnection {
-  /** `undefined` until the first status read answers. */
   readonly status: OpenCodeConnectionStatus | undefined;
-  /** A setup or a disconnect is running. */
   readonly busy: boolean;
   readonly error: InlineFailure | null;
   readonly setError: (error: InlineFailure | null) => void;
   readonly act: (kind: 'connect' | 'disconnect') => Promise<void>;
-  /** Stop the setup that is running. */
   readonly cancel: () => void;
-  /** Reads the status again, after the first read failed. */
   readonly recheck: () => void;
 }
 
-/**
- * OpenCode's connection: its status, kept current by main's progress events,
- * and the actions that change it. Settings' row and first run's agents step
- * both draw it.
- */
 export function useOpenCodeConnection(): OpenCodeConnection {
   const [status, setStatus] = useState<OpenCodeConnectionStatus>();
   const [busy, setBusy] = useState(false);

@@ -43,20 +43,6 @@ import { useNavigationStore } from '@/stores/navigationStore';
 import { useSidebarPageHandoffStore } from '@/stores/sidebarPageHandoffStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 
-/*
- * The owner's side of following (CAN-10565, docs/live-share.md): while
- * someone views a shared entry, its main window layout goes to main, which
- * hands it to core for the entry's viewers. Only tabs live share may serve
- * are sent (chats, files, the file explorer and the browser), as the owner's
- * window holds them. Core decides which of those a viewer may see.
- * Hidden and collapsed groups are omitted (CAN-10739). The entry's context
- * row (its pull request, CI and lines changed) goes with the layout.
- *
- * Nothing runs while nobody views a share: the store subscriptions return at
- * once. A change is sent 150 ms after the last one, or 250 ms after the
- * first of a burst, and only when it differs from what was sent.
- */
-
 const PUBLISH_DEBOUNCE_MS = 150;
 const PUBLISH_MAX_WAIT_MS = 250;
 
@@ -73,7 +59,6 @@ function isFileViewMode(value: unknown): value is LiveShareFileViewMode {
   return typeof value === 'string' && FILE_VIEW_MODES.has(value);
 }
 
-/** The owner's file tab, as its chat store keeps it. */
 function fileTab(
   key: string,
   fileTabId: string,
@@ -127,7 +112,6 @@ function ownerTab(
       return url ? { panelId, kind: 'browser', url: url.slice(0, 4096) } : null;
     }
     default:
-      // Terminals, mods, runs, plans and the rest aren't shared (v1).
       return null;
   }
 }
@@ -138,15 +122,11 @@ interface SelectedPage {
   readonly destination: string;
 }
 
-// Local sharing grants a whole port. Public pages may navigate within the
-// selected origin. A file page grants only the selected file.
 function pageDestination(url: string | undefined): string | undefined {
   if (!url) return undefined;
   const target = classifyLiveShareBrowserUrl(url);
   if (!target) return undefined;
   if (target.kind === 'dev-server') return `port:${target.port}`;
-  // The classifier's sanitized URL may have a redacted hostname. Only
-  // compare the original origin locally, never send this key to viewers.
   if (target.kind === 'external') return URL.parse(url)?.origin;
   return `file:${target.path}`;
 }
@@ -158,8 +138,6 @@ function ownerNode(
   dirty: ReadonlySet<string>,
   selectedPages: ReadonlyMap<BrowserBinding, SelectedPage>,
 ): LiveShareOwnerLayoutNode {
-  // The protocol budget covers the whole tree. Reserve room for visible
-  // selections before filling the remaining slots in display order.
   const selected: LiveShareOwnerLayoutTab[] = [];
   const background: LiveShareOwnerLayoutTab[] = [];
   function project(current: ISerializedPanelNode): LiveShareOwnerLayoutNode {
@@ -175,7 +153,6 @@ function ownerNode(
         const tab = ownerTab(entry, key, panel, dirty);
         if (!tab) continue;
         const active = tab.panelId === current.activePanelId;
-        // Viewers load a published URL automatically, even in a background tab.
         if (
           tab.kind === 'browser' &&
           (!active ||
@@ -219,23 +196,15 @@ function ownerNode(
   return limit(root);
 }
 
-/** The sidebar's key for an entry in the GitHub and projects stores. */
 function rowKey(entry: EntryRef): string {
   return `${entry.projectId}/${entry.entryId}`;
 }
 
-/**
- * The entry's context row as its sidebar row shows it (CAN-10739): the PR
- * badge from the live GitHub store, else the row's last-known status, and
- * its lines changed. Only the row's facts go: no PR title, body or link.
- */
 export function ownerLiveShareContext(entry: EntryRef): LiveShareEntryContext {
   const key = rowKey(entry);
   const github = useGitHubStore.getState();
   const projects = useProjectsStore.getState();
   const project = projects.projects.find((item) => item.id === entry.projectId);
-  // A `null` the store wrote from a stale copy isn't a confirmed "no PR";
-  // the row falls back to its last-known status then, and so does this.
   const live =
     github.prStatuses[key] === null && !github.livePrStatusWorktreeKeys.has(key)
       ? undefined
@@ -281,7 +250,6 @@ export function ownerLiveShareContext(entry: EntryRef): LiveShareEntryContext {
         ? null
         : { insertions: diff.insertions, deletions: diff.deletions },
   });
-  // A fact outside the row's own forms doesn't cross; the rest still does.
   return context.success
     ? context.data
     : {
@@ -293,7 +261,6 @@ export function ownerLiveShareContext(entry: EntryRef): LiveShareEntryContext {
       };
 }
 
-/** The entry's main window layout as the owner shows it, or null. */
 export function ownerLiveShareLayout(
   entry: EntryRef,
   selectedPages: ReadonlyMap<BrowserBinding, SelectedPage> = new Map(),
@@ -303,8 +270,6 @@ export function ownerLiveShareLayout(
   const file = store.serializeLayout(key);
   if (file === null) return null;
   const dirty = new Set(desktopFileSessionController.dirtyTabIds());
-  // A Cowork Work Entry has no branch, pull request or lines changed: its
-  // layouts carry no context row (CAN-10742).
   const cowork =
     useProjectsStore
       .getState()
@@ -318,7 +283,6 @@ export function ownerLiveShareLayout(
   };
 }
 
-/** What of a chat store entry the layout reads: its file tabs. */
 function fileTabsKey(
   tabs:
     | readonly {
@@ -339,8 +303,6 @@ function fileTabsKey(
   return key;
 }
 
-// A disconnected viewer may resume from core's cached layout. Clear it
-// before leaving an entry unwatched, even if its grid has been disposed.
 const withdrawnLayout: LiveShareOwnerLayout = {
   root: {
     type: 'leaf',
@@ -359,14 +321,8 @@ interface Pending {
   firstAt: number;
 }
 
-/**
- * Publishes the layouts of shared entries someone views, from now until
- * the returned stop. One instance per window.
- */
 export function startOwnerLayoutPublisher(): () => void {
   const selectedPages = new Map<BrowserBinding, SelectedPage>();
-  // Invalidate immediately, even if a switch away and an agent reveal are
-  // coalesced into a single debounced publication.
   const forgetChangedPages = (): void => {
     for (const [binding, { key, destination }] of selectedPages) {
       const layout = usePanelLayoutStore.getState().layouts[key];
@@ -388,19 +344,15 @@ export function startOwnerLayoutPublisher(): () => void {
       }
     }
   };
-  /** Entries someone views now, by layout key. */
   let wanted = new Map<string, EntryRef>();
-  /** What was last sent, by layout key. */
   const sent = new Map<string, string>();
   const pending = new Map<string, Pending>();
   let stopped = false;
   let wantedRead = 0;
 
-  /** Entries with a send in flight; a later change waits for it. */
   const sending = new Set<string>();
   const withdrawing = new Map<string, EntryRef>();
   const retries = new Map<string, number>();
-  /** Entries that changed while their send was in flight. */
   const again = new Set<string>();
 
   const publish = (key: string): void => {
@@ -408,8 +360,6 @@ export function startOwnerLayoutPublisher(): () => void {
     pending.delete(key);
     const entry = wanted.get(key) ?? withdrawing.get(key);
     if (stopped || !entry) return;
-    // One send per entry at a time, so main and core take them in order;
-    // the newest layout goes once the one in flight is answered.
     if (sending.has(key)) {
       again.add(key);
       return;
@@ -446,8 +396,6 @@ export function startOwnerLayoutPublisher(): () => void {
           publish(key);
           return;
         }
-        // A failed withdrawal may be the last event for an idle entry.
-        // Retry transient failures, then wait for the next presence change.
         if (!accepted && withdrawal) {
           const attempt = retries.get(key) ?? 0;
           if (attempt >= 3) return;
@@ -499,20 +447,15 @@ export function startOwnerLayoutPublisher(): () => void {
           }
         const added = [...next.keys()].filter((key) => !wanted.has(key));
         wanted = next;
-        // A reconnect must wait for revocation, even across a failed send.
         for (const key of withdrawing.keys()) {
           retries.delete(key);
           publish(key);
         }
-        // Presence changed: a viewer may have reconnected to a core that
-        // restarted and kept no layout. Send each one again; core drops a
-        // layout that didn't change.
         for (const key of next.keys())
           if (!added.includes(key)) {
             sent.delete(key);
             schedule(key);
           }
-        // Send the current layout immediately on a new connection.
         for (const key of added) if (!withdrawing.has(key)) publish(key);
       })
       .catch((error: unknown) => {
@@ -520,8 +463,6 @@ export function startOwnerLayoutPublisher(): () => void {
       });
   };
 
-  // The selected page may be covered or its worktree switched away from
-  // without a layout edit. Republish so main can revoke the port.
   document.addEventListener('visibilitychange', scheduleAll);
   window.addEventListener(BROWSER_NATIVE_VIEW_COVER_CHANGED_EVENT, scheduleAll);
   const unsubscribers = [
@@ -566,12 +507,7 @@ export function startOwnerLayoutPublisher(): () => void {
       for (const key of wanted.keys())
         if (state.layouts[key] !== previous.layouts[key]) schedule(key);
     }),
-    // A file tab's view mode or path, a page's address, or unsaved edits.
-    // Streaming chat changes the store many times a second; only the file
-    // tabs and page addresses the layout reads schedule a publish.
     useChatStore.subscribe((state, previous) => {
-      // Settings may temporarily unregister a grid without leaving the
-      // worktree. Only an actual worktree switch discards the selection.
       const prior = previous.selectedWorktree;
       if (
         prior &&
@@ -612,7 +548,6 @@ export function startOwnerLayoutPublisher(): () => void {
     desktopFileSessionController.subscribe(() => {
       if (wanted.size > 0) scheduleAll();
     }),
-    // The context row: a PR's state or checks, or the lines changed.
     useGitHubStore.subscribe((state, previous) => {
       if (wanted.size === 0 || state.prStatuses === previous.prStatuses) return;
       for (const [key, entry] of wanted)

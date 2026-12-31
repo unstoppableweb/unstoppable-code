@@ -6,12 +6,6 @@ import { DialogModal } from '@/components/shared/DialogModal';
 import { Surface } from '@canopy/ui-shared/components';
 
 interface LocalOnlyMergeConfirmationModalProps {
-  /**
-   * The set of local-only repos that are eligible to merge. Each is rendered
-   * as `<repoName>: <branch> -> <baseBranch>` in the modal body. The plan
-   * requires both `branch` and `baseBranch` to be populated by the caller
-   * (the worktree-level synthetic info or per-repo `RepoBranchInfo`).
-   */
   candidates: RepoBranchInfo[];
   isSubmitting: boolean;
   onConfirm: () => void;
@@ -47,7 +41,7 @@ export const LocalOnlyMergeConfirmationModal = memo(
             <ul className="flex flex-col gap-1 font-mono text-xs">
               {candidates.map((repo) => (
                 <li key={repo.repoId} className="truncate fg-primary/80">
-                  <span className="font-semibold">{repo.repoName}</span>:{' '}
+                  <span className="font-medium">{repo.repoName}</span>:{' '}
                   <span>{repo.branch}</span>
                   <span className="px-1 fg-secondary">{'->'}</span>
                   <span>{repo.baseBranch ?? '(default)'}</span>

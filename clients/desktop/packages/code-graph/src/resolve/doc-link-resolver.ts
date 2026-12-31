@@ -12,9 +12,6 @@ interface ResolvedDocTarget {
   resolvedPath: string;
 }
 
-// Tries a single candidate absolute path: it must stay inside the repository
-// root and match an existing file symbol's qualified name (the canonical
-// relative path) to count as a bind.
 function tryCandidate(
   store: ResolutionProjectionStore,
   repoId: string,
@@ -24,16 +21,12 @@ function tryCandidate(
   fragment = '',
 ): ResolvedDocTarget | null {
   const relative = path.relative(rootPath, candidateAbsolute);
-  // The standard "is this relative path outside the root" idiom: a bare
-  // `startsWith('..')` also (mis)matches an in-repo path that merely starts
-  // with two literal dots (e.g. a file named `..weird.md`), rejecting a
-  // legitimate candidate.
   if (
     relative === '..' ||
     relative.startsWith(`..${path.sep}`) ||
     path.isAbsolute(relative)
   ) {
-    return null; // resolved outside this repository root
+    return null;
   }
   const resolvedPath = canonicalRelativePath(relative);
   const symbol = store.getSymbolByQualifiedName(
@@ -47,20 +40,6 @@ function tryCandidate(
   return symbol === null ? null : { symbolId: symbol.id, resolvedPath };
 }
 
-// Markdown links are written three ways in the wild — relative to the
-// DOCUMENTING file's own directory ("./other.md"), relative to the repository
-// root ("docs/other.md"), and GitHub-style repo-root-ABSOLUTE ("/docs/x.md")
-// — so each unresolved target is tried dir-relative first, then
-// repo-root-relative, unless the target is root-absolute (leading `/`).
-//
-// A leading slash makes `path.resolve(rootPath, targetRef)` treat the target
-// as FILESYSTEM-absolute (ignoring `rootPath` entirely), so it must be
-// stripped and joined onto `rootPath` explicitly rather than falling through
-// to the normal relative-candidate flow below. A root-absolute target is
-// unambiguous by construction, so there is no dir-relative candidate worth
-// also trying.
-//
-// Percent-encoded targets are not decoded before matching.
 function resolveTarget(
   store: ResolutionProjectionStore,
   repoId: string,
@@ -103,10 +82,6 @@ function resolveTarget(
   );
 }
 
-// Post-processing pass for `DOCUMENTS` edges emitted by the markdown
-// extractor. There are no directory symbols in the graph, so a link that
-// resolves to a directory (rather than a tracked file) never binds — that is
-// the correct, honest outcome, not a bug.
 export function resolveDocLinkEdges(input: {
   store: ResolutionProjectionStore;
   capture?: ResolutionDependencyCapture;
@@ -137,8 +112,6 @@ export function resolveDocLinkEdges(input: {
       if (edge.targetSymbolId !== null) {
         input.store.getFileById(edge.sourceFileId);
         input.store.listSymbolsForFile(edge.sourceFileId);
-        // Parser-owned binding has no resolver lookup to recapture. Its source
-        // facts and every changed destination ID still seed affected closure.
         continue;
       }
       if (edge.targetRef === null) {
@@ -157,7 +130,7 @@ export function resolveDocLinkEdges(input: {
         input.capture,
       );
       if (bound === null) {
-        continue; // target file not in graph (or a directory) — stay honest, leave unresolved
+        continue;
       }
       input.store.updateEdgeResolution(edge.id, {
         targetSymbolId: bound.symbolId,

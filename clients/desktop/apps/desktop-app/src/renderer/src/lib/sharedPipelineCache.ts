@@ -1,21 +1,3 @@
-// ---------------------------------------------------------------------------
-// Local cache for shared (Canopy Cloud) pipelines.
-//
-// Shared pipelines are fetched from the Cloud backend by every surface that
-// shows them (the Pipelines list page, the dispatch/plan/task trigger pickers,
-// etc.). Each `useSharedPipelineList` instance otherwise starts from an empty
-// list and streams rows in, which flashes an empty/loading state every time a
-// surface mounts.
-//
-// This module is a process-wide, localStorage-backed cache so those surfaces
-// render the last-known rows immediately (stale-while-revalidate): the
-// in-memory map shares results between concurrently mounted hooks within a
-// session, and the localStorage mirror survives reloads/restarts.
-//
-// Only the default (unfiltered) list per trigger type is cached — search-text
-// (`q`) and `createdBy` filtered fetches are intentionally not cached so the
-// store cannot balloon with one entry per keystroke.
-// ---------------------------------------------------------------------------
 import type { PipelineInfo } from '@canopy/execution-engine/types/pipeline';
 import type { SharedListFilters } from '@/hooks/useSharedPipelineList';
 
@@ -98,17 +80,9 @@ function persist(): void {
       entries: Object.fromEntries(state.entries),
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(file));
-  } catch {
-    // Best-effort cache: ignore quota/serialization failures. The in-memory
-    // map still provides within-session sharing.
-  }
+  } catch {}
 }
 
-/**
- * Cache key for a shared-pipeline list, or `null` when the list should not be
- * cached. Only the default list per trigger type is cached; search-text and
- * `createdBy`-filtered fetches return `null`.
- */
 export function sharedPipelineCacheKey(
   accountIdentity: string | null,
   filters: SharedListFilters,
@@ -123,7 +97,6 @@ export function readSharedPipelineCache(
 ): SharedPipelineCacheEntry | null {
   const entry = state.entries.get(key);
   if (!entry) return null;
-  // Hand back a copy so callers can mutate their own state freely.
   return { rows: [...entry.rows], nextCursor: entry.nextCursor };
 }
 
@@ -138,10 +111,6 @@ export function writeSharedPipelineCache(
   persist();
 }
 
-/**
- * Drop a deleted shared pipeline from every cached list so a remount can't
- * resurrect it.
- */
 export function removeRowFromSharedPipelineCache(remoteId: string): void {
   let changed = false;
   state.entries.forEach((entry, key) => {
@@ -156,19 +125,6 @@ export function removeRowFromSharedPipelineCache(remoteId: string): void {
   if (changed) persist();
 }
 
-export function readLastSharedAccountIdentity(): string | null {
-  return state.lastAccountIdentity;
-}
-
-/**
- * Record the most recent live Cloud account identity so the next mount can
- * reconstruct its seed key before the async account load resolves.
- *
- * Entries are namespaced by account identity, so stale entries from a previous
- * account are simply never read by a different account's key — there is no
- * need to clear them here (and clearing on a transient offline blip would
- * needlessly cold-start the cache).
- */
 export function writeLastSharedAccountIdentity(identity: string): void {
   if (state.lastAccountIdentity === identity) return;
   state.lastAccountIdentity = identity;

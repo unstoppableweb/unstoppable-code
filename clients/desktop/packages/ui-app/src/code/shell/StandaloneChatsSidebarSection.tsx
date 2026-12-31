@@ -58,7 +58,6 @@ import {
   RAIL_SECTION_HEADER_PADDING_RIGHT,
   revealOccludedChats,
   SidebarList,
-  SidebarNoneFoundRow,
   SidebarRowFrame,
   type SidebarSortMode,
   type StandaloneWorkEntryRow,
@@ -103,70 +102,26 @@ export interface StandaloneChatsSidebarWorkspace {
   readonly localId?: string;
   readonly name: string;
   readonly order?: number;
-  /**
-   * Optional because older browser projections predate the required protocol
-   * discriminator.
-   */
   readonly type?: 'single-repo' | 'multi-repo' | 'cowork';
-  /** Placement axis — only a flat workspace can own unparented chats. */
   readonly layout?: RemoteControlWorkspaceLayout;
-  /** Execution owner, used to resolve older snapshots without a sort mode. */
   readonly backend?: RemoteControlRowBackend;
-  /** Explicit ordering mode for the workspace's Work Entry rows. */
   readonly itemSortMode?: SidebarSortMode;
   readonly itemGroups?: readonly SidebarItemGroup[];
-  /** The automatic default cloud workspace; see the protocol's `chatsHome`. */
   readonly chatsHome?: true;
 }
 
-/**
- * One flat chat as the sidebar reads it. The Work Entry fields
- * ({@link RemoteControlStandaloneWorkEntryFields}) let the Chats section group chats
- * into the Work Entries desktop lists; all are optional, so a projection from
- * an older desktop still renders each chat as its own entry.
- */
 export interface StandaloneChatsSidebarChat extends RemoteControlStandaloneWorkEntryFields {
   readonly localId: string;
-  /**
-   * The owning cowork workspace. Places the chat in its workspace's section,
-   * and keys its Work Entry in the Chats section's grouping.
-   */
   readonly projectLocalId?: string;
   readonly title: string;
-  /**
-   * The owning Work Entry's title, which desktop's Chats row shows: the
-   * rename, else the primary chat's generated description, else its title
-   * (`New Chat` while empty). Preferred over {@link title} so the same chat
-   * reads the same on both platforms (CAN-3108).
-   */
   readonly workEntryTitle?: string;
-  /**
-   * Projected model display string. Deliberately NOT rendered on the cowork
-   * sidebar row: the desktop work-entry row shows a title plus an agent-response
-   * preview, never the model (CAN-2515). Kept on the type because the projection
-   * supplies it and other cowork surfaces (the composer chip) read it.
-   */
   readonly modelLabel?: string;
   readonly providerType?: AgentExecutionHarness;
   readonly archived?: boolean;
-  /**
-   * The chat has a turn in flight. Drives the Chats section's working
-   * spinner; the folder rows do not show it yet.
-   */
   readonly hasActiveChat?: boolean;
-  /**
-   * The chat's background tasks (D11). Drives the Chats section's background
-   * spinner while no turn runs (turn-state phase 41b).
-   */
   readonly backgroundTasks?: number;
-  /**
-   * The chat has output the user has not viewed. Drives the Chats section's
-   * unread dot; the folder rows do not show it yet.
-   */
   readonly hasUnread?: boolean;
-  /** ISO-8601 time of the chat's latest message: its row's recency. */
   readonly lastMessageAt?: string;
-  /** ISO-8601 chat creation time: the recency floor for a chat without one. */
   readonly createdAt?: string;
 }
 
@@ -178,58 +133,27 @@ export interface StandaloneChatsSidebarSnapshot {
 export interface StandaloneChatsSidebarSectionTestIds {
   readonly root?: string;
   readonly folderToggle?: string;
-  /** The `'section'` header's toggle; falls back to {@link folderToggle}. */
   readonly sectionToggle?: string;
   readonly sectionSettings?: string;
   readonly sectionMenu?: string;
   readonly sectionMenuContent?: string;
   readonly sectionShowAll?: string;
   readonly sectionCreateChat?: string;
-  /** The `None found` row an empty section lists; its label adds `-label`. */
-  readonly sectionEmpty?: string;
-  /** The rows container; hosts whose automation measures it map an id. */
   readonly sectionContent?: string;
   readonly chatRow?: (chatLocalId: string) => string;
-  /**
-   * Base id of a Chats-section Work Entry row; the row suffixes its parts
-   * (`-thinking`, `-unread`, `-done`). Defaults to
-   * `remote-control-chats-work-entry-${entryId}`.
-   */
   readonly workEntryRow?: (entryId: string) => string;
 }
 
-/** What host-rendered Chats rows are asked to draw. */
 export interface StandaloneChatsSidebarRowsState {
-  /**
-   * The section is collapsed: draw only the selected chat's row, as a
-   * collapsed project keeps only its selected row.
-   */
   readonly collapsed: boolean;
-  /**
-   * The bulk selection for Work Entry rows (CAN-3975); absent where the host
-   * wired no Work Entry removal, so its rows select nothing.
-   */
   readonly workEntryMultiSelect?: WorkEntryMultiSelectBinding;
-  /**
-   * The line an empty section lists, when the section names one
-   * ({@link StandaloneChatsSidebarSectionProps.emptyLabel}). Absent, the host
-   * keeps its own empty rule.
-   */
-  readonly emptyLabel?: string;
 }
 
-/**
- * Per-space notification choices for Work Entry rows (CAN-3615). A Work
- * Entry occupies the worktree slot of its Cowork workspace, so the host
- * answers with the same lookups it uses for worktree rows.
- */
 export interface WorkEntryNotificationHandlers {
-  /** `undefined` when the host cannot identify the entry's space. */
   readonly getState: (
     workspaceLocalId: string,
     workEntryId: string,
   ) => SpaceNotificationMenuState | undefined;
-  /** The entry's menu opened: the host refreshes the saved choice. */
   readonly onOpen: (workspaceLocalId: string, workEntryId: string) => void;
   readonly onSelect: (
     workspaceLocalId: string,
@@ -238,10 +162,6 @@ export interface WorkEntryNotificationHandlers {
   ) => void;
 }
 
-/**
- * A muted Work Entry hides its unread dot, on its row and in its group's
- * rollup (CAN-4378). The chats keep their unread state.
- */
 function isWorkEntrySpaceMuted(
   notifications: WorkEntryNotificationHandlers | undefined,
   row: {
@@ -263,203 +183,53 @@ export interface StandaloneChatsSidebarSectionProps {
     workspaceLocalId: string,
     error: unknown,
   ) => void;
-  /**
-   * Hoist pinned Work Entries across every flat Cowork workspace in `snapshot`
-   * to the top of the Chats section, outside folders and item groups and
-   * exempt from {@link maxEntries}.
-   */
   readonly hoistPinnedChats?: boolean;
-  /**
-   * Exclude pinned Work Entries from a Cowork folder row while the Chats
-   * section above hoists them.
-   */
   readonly excludePinnedChats?: boolean;
   readonly pinnedChatOrder?: readonly string[];
   readonly onReorderPinnedChats?: (order: readonly string[]) => void;
-  /**
-   * The bulk selection for Work Entry rows (CAN-3975). The section reports
-   * the rows it renders and forwards this to host rows through `renderRows`.
-   */
   readonly workEntryMultiSelect?: WorkEntryMultiSelectBinding;
   readonly onCreateInGroup?: (groupId: string) => void;
   readonly onGroupError?: (error: unknown) => void;
   readonly snapshot: StandaloneChatsSidebarSnapshot;
-  /**
-   * Archives the chat's whole Work Entry (CAN-5461). The chat arrives with
-   * its owning project resolved. Settle the promise only once the row's
-   * removal is confirmed or has failed; the host reports the failure.
-   */
   readonly onArchiveChat?: (
     chat: StandaloneChatsSidebarChat & { readonly projectLocalId: string },
   ) => void | Promise<void>;
   readonly archiveErrorFor?: (
     chat: StandaloneChatsSidebarChat & { readonly projectLocalId: string },
   ) => string | undefined;
-  /**
-   * Whether this chat may offer Archive, by its owning project. Omitted with
-   * {@link onArchiveChat}, every active chat with an owner offers it.
-   */
   readonly canArchiveChat?: (
     chat: StandaloneChatsSidebarChat & { readonly projectLocalId: string },
   ) => boolean;
-  /** Adds a notification-only menu to Work Entry rows when supplied. */
   readonly workEntryNotifications?: WorkEntryNotificationHandlers;
-  /**
-   * "Collaborate live…" for a Work Entry row's workspace (CAN-10742): opens
-   * the host's live collaboration dialog for the entry. Answers undefined
-   * where the host can't share live (not this computer, sharing off).
-   */
   readonly collaborateLiveFor?: (
     workspaceLocalId: string,
   ) => ((workEntryId: string) => void) | undefined;
   readonly selectedStandaloneChatId: string | null;
   readonly onSelectChat: (localId: string) => void;
-  /**
-   * Shows each Chats-section row's last-activity age (`5m`, `3h`, `2d`) on
-   * the right of an idle row. Desktop turns it on under early access.
-   */
-  readonly showActivityAge?: boolean;
-  /** Where Chats-section rows show their status (`WorkEntryRow`). */
   readonly rowStatusPlacement?: 'trailing' | 'leading';
-  /**
-   * Activates this section's workspace from the header (badge/name), the
-   * same affordance code workspace headers expose. Without it a chatless
-   * cowork workspace section renders but cannot be selected (CAN-1986).
-   */
   readonly onSelectWorkspace?: () => void;
-  /**
-   * Folder presentation only: the name toggles collapse instead of selecting
-   * the workspace (desktop's cowork row toggled on its name and opened chats
-   * from its entries).
-   */
   readonly nameTogglesCollapse?: boolean;
   readonly touchTargets?: boolean;
-  /**
-   * Host-owned collapse state for the folder. Omitted ⇒ the section keeps a
-   * local toggle (today's behavior); supplied, the section renders that state
-   * and reports toggles through {@link onCollapsedChange} so the host can
-   * persist them — desktop in its sidebar index, web in local storage.
-   */
   readonly collapsed?: boolean;
   readonly onCollapsedChange?: (collapsed: boolean) => void;
-  /**
-   * How the section is headed.
-   *
-   * - `'folder'` (default) — a cowork folder row (`WorkspaceSectionHeader`),
-   *   for a cowork workspace listed among the projects.
-   * - `'section'` — desktop's Chats section header: a text-only row in the
-   *   section vocabulary, for the catch-all workspace the shared sidebar hoists
-   *   above Projects (web chat parity, slice 6). An app-assigned name renders
-   *   as the `Chats` label, exactly as the desktop header does.
-   */
   readonly headerPresentation?: 'folder' | 'section';
   readonly testIds?: StandaloneChatsSidebarSectionTestIds;
   readonly workspace?: StandaloneChatsSidebarWorkspace;
-  /**
-   * Trailing cluster on the section header, mirroring desktop's. Rendered
-   * here rather than injected as a slot so both hosts get the same chrome and
-   * can only differ in which handlers they supply — a slot would let the two
-   * platforms draw different controls again, which is the drift this section
-   * is being converged to remove.
-   *
-   * Each control appears only when its handler does, so a host that cannot
-   * perform the action shows nothing rather than a dead button.
-   */
   readonly onOpenSettings?: () => void;
   readonly onCreateChat?: () => void;
-  /**
-   * Entries for the header's overflow menu.
-   *
-   * The CONTROL is shared — its placement in the cluster, its reveal-on-hover
-   * behaviour, its `aria-haspopup` wiring and the menu shell it opens — so the
-   * two platforms cannot draw a different affordance. Only the entries are
-   * host-supplied, because the actions genuinely differ: desktop offers
-   * template sharing, session import and a sort mode the portal has no
-   * equivalent for.
-   *
-   * Omit it and no overflow control renders, rather than an empty menu.
-   */
   readonly renderHeaderMenuItems?: () => ReactNode;
   readonly selectionActions?: ReactNode;
   readonly archivedNav?: ReactNode;
   readonly onEnterSelection?: () => void;
-  /** Keep header action geometry while first-use provisioning is pending. */
   readonly headerActionsDisabled?: boolean;
-  /**
-   * Replaces the section's own chat rows with the host's, leaving the header
-   * and the occludable block that wraps them shared.
-   *
-   * Desktop supplies it because its Chats bucket reads Work Entries from its
-   * own stores, while the portal's rows are grouped here from the flat chats
-   * its wire carries. Both draw the shared `WorkEntryRow` once desktop moves
-   * to it (CAN-3053 slice 2c); what they must never draw differently is the
-   * header, the sticky block, or the marks, which is where drift shows.
-   *
-   * Deliberately narrower than a whole-section slot: the wrapper keeps
-   * `data-sidebar-chats-mask` and the scroll mask, so the rail's sticky
-   * machinery measures the host's rows exactly as it measures the shared ones.
-   *
-   * While the section is collapsed it is asked for its collapsed form, and
-   * only when {@link hasSelectedRow} says it holds the selection.
-   */
   readonly renderRows?: (state: StandaloneChatsSidebarRowsState) => ReactNode;
-  /**
-   * Whether {@link renderRows}' rows hold the selected chat. The section's own
-   * rows answer this from `selectedStandaloneChatId`; a host's rows read their
-   * own stores, so the host says. Collapsed, the rows block stays only then.
-   */
   readonly hasSelectedRow?: boolean;
-  /**
-   * Whether {@link renderRows}' rows are empty. The section counts its own
-   * rows; a host's rows read their own stores, so the host says. An empty
-   * section keeps its "+" on screen, since it is then the only way in.
-   */
   readonly rowsEmpty?: boolean;
-  /** Fires as the Chats header sticks over its own rows (and un-sticks). */
   readonly onStuckChange?: (stuck: boolean) => void;
-  /**
-   * Whether a host rail owns this header's pinning.
-   *
-   * The header is sticky either way — it is a section header over a scrolling
-   * list on both platforms. What differs is who positions it:
-   *
-   * - `true`: the rail's sync seats its real `top` beneath the pinned controls
-   *   above it and publishes the stuck mark it reads, and it carries the
-   *   rail's `z-40` so it outranks everything scrolling past.
-   * - `false`: pinned to the top of the host's own scroll box, with the
-   *   Projects header seated directly beneath it so the two STACK rather than
-   *   trade one seat. It sits above Projects in depth because it is the outer
-   *   header; the original bug was not the ordering but that both claimed
-   *   `top: 0`, so whichever won covered the other outright.
-   */
   readonly stickyHeader?: boolean;
-  /**
-   * How many chats the section lists before the rest go behind "Show all".
-   *
-   * Chats sits ABOVE the project list, so an uncapped list pushes every
-   * project below the fold — which is why desktop caps it. Omit for no cap.
-   */
   readonly maxEntries?: number;
-  /**
-   * Lists one `None found` row while the section presentation has no chats,
-   * the row an empty Projects list shows (CAN-3550). A host that supplies
-   * `renderRows` owns the emptiness rule and draws the row itself.
-   */
-  readonly listsNoneFoundWhenEmpty?: boolean;
-  /**
-   * The line the empty row reads when {@link listsNoneFoundWhenEmpty} lists
-   * it. Unset keeps `None found`. Has no effect on whether the row lists.
-   */
-  readonly emptyLabel?: string;
 }
 
-/**
- * The chats a flat workspace's section lists: its own, plus — only for the
- * PRIMARY flat workspace (first by `compareWorkspaces`) — the unparented
- * legacy chats. Exported so the surface that decides whether to render the
- * section at all (the hoisted Chats section hides when empty) applies the
- * same ownership rule as the section itself, rather than a looser copy.
- */
 export function standaloneChatsForWorkspace(
   snapshot: StandaloneChatsSidebarSnapshot,
   workspace: StandaloneChatsSidebarWorkspace | undefined,
@@ -478,10 +248,6 @@ export function standaloneChatsForWorkspace(
   });
 }
 
-/**
- * Excludes every flat chat belonging to a pinned Work Entry so a Cowork folder
- * does not duplicate rows hoisted into the top Chats section.
- */
 export function excludePinnedStandaloneChats<
   T extends StandaloneChatsSidebarChat,
 >(chats: readonly T[]): T[] {
@@ -511,12 +277,6 @@ export interface HoistedPinnedStandaloneRow {
   readonly originFolderName: string | undefined;
 }
 
-/**
- * Collects every pinned Work Entry across all flat Cowork workspaces in
- * `snapshot`, ordered by `pinnedChatOrder` (`'manual'`) or recency
- * (`'last-updated'`). Named Cowork folders attach `originFolderName`; the
- * catch-all Chats workspace leaves it `undefined`.
- */
 export function collectHoistedPinnedStandaloneRows(
   snapshot: StandaloneChatsSidebarSnapshot,
   chatsWorkspace: StandaloneChatsSidebarWorkspace | undefined,
@@ -584,7 +344,6 @@ export function collectHoistedPinnedStandaloneRows(
   });
 }
 
-/** True when any flat workspace in `snapshot` owns an unarchived pinned chat. */
 export function hasHoistedPinnedStandaloneChats(
   snapshot: StandaloneChatsSidebarSnapshot,
 ): boolean {
@@ -604,18 +363,10 @@ export function hasHoistedPinnedStandaloneChats(
   );
 }
 
-/** A Chats row's label: its Work Entry title when projected, as desktop's. */
 function standaloneChatRowLabel(chat: StandaloneChatsSidebarChat): string {
   return chat.workEntryTitle?.trim() ? chat.workEntryTitle : chat.title;
 }
 
-/**
- * The Chats section's Work Entry rows, ordered as desktop orders them.
- *
- * Older desktop snapshots retain manual order; cloud rows retain recency.
- * Chats without an owning project belong to the section's workspace, which
- * is the only one that lists unparented chats.
- */
 function chatsSectionWorkEntryRows(
   chats: readonly StandaloneChatsSidebarChat[],
   workspace: StandaloneChatsSidebarWorkspace | undefined,
@@ -633,19 +384,11 @@ function chatsSectionWorkEntryRows(
       mode:
         workspace?.itemSortMode ??
         (workspace?.backend === 'cloud' ? 'last-updated' : 'manual'),
-      // Desktop's Chats section lists an empty entry only while it is open.
       ...(hideEmpty ? { hideEmptyWorkEntries: { openChatId } } : {}),
     },
   );
 }
 
-/**
- * The flat workspace that owns unparented standalone chats: the first by
- * `compareWorkspaces`. Only a FLAT workspace can own them — that ownership is
- * about where the chats render, not what the workspace is. A cloud workspace
- * classifies as `cowork` but keeps its chats under itself in `worktrees`, so
- * it is excluded from this election (REG-2819).
- */
 function primaryFlatWorkspace(
   snapshot: StandaloneChatsSidebarSnapshot,
 ): StandaloneChatsSidebarWorkspace | undefined {
@@ -668,13 +411,6 @@ function primaryFlatWorkspace(
     )[0];
 }
 
-/**
- * Standalone/Cowork chat section shared by sidebar hosts.
- *
- * The Chats section (`headerPresentation="section"`) groups the portal's flat
- * chats into the Work Entries desktop lists and draws each with the shared
- * `WorkEntryRow` (CAN-3053). A cowork folder still lists its chats flat.
- */
 export function StandaloneChatsSidebarSection({
   snapshot,
   selectedStandaloneChatId,
@@ -682,7 +418,6 @@ export function StandaloneChatsSidebarSection({
   onSelectWorkspace,
   nameTogglesCollapse = false,
   touchTargets = false,
-  showActivityAge = false,
   rowStatusPlacement = 'trailing',
   testIds,
   workspace,
@@ -699,8 +434,6 @@ export function StandaloneChatsSidebarSection({
   onStuckChange,
   stickyHeader = false,
   maxEntries,
-  listsNoneFoundWhenEmpty = false,
-  emptyLabel,
   collapsed,
   onCollapsedChange,
   headerPresentation = 'folder',
@@ -757,12 +490,6 @@ export function StandaloneChatsSidebarSection({
     },
     [],
   );
-  // Mirrors the mark the rail's scroll sync publishes on this header. The sync
-  // owns the measurement — this only reflects it, so the label assistive
-  // technology announces and the chevron the eye reads come from one source
-  // rather than a second implementation of the same geometry. A host without
-  // that sync (the portal) never sets the mark, and the header stays an
-  // ordinary disclosure.
   const [stuck, setStuck] = useState(false);
   const onStuckChangeRef = useRef(onStuckChange);
   onStuckChangeRef.current = onStuckChange;
@@ -771,18 +498,12 @@ export function StandaloneChatsSidebarSection({
   }, [stuck]);
   const [menuOpen, setMenuOpen] = useState(false);
   const headerRest = useSidebarHeaderRest(!expanded, menuOpen);
-  // A host whose sidebar unmounts keeps this across the remount
-  // (`SidebarListMemoryContext`), so the list comes back as long as it was.
   const listMemory = useContext(SidebarListMemoryContext);
   const showAllMemoryKey = `chats:${workspace?.localId ?? ''}`;
   const [showAllChats, setShowAllChats] = useState(
     () => listMemory?.get(showAllMemoryKey) === 1,
   );
   const stuckObserverRef = useRef<MutationObserver | null>(null);
-  // A callback ref, not an effect: this section can mount before the header
-  // exists and the header can be replaced without the section unmounting, and
-  // because the click path measures live the only symptom of a detached
-  // observer would be assistive technology hearing a stale disclosure promise.
   const attachHeader = useCallback((header: HTMLDivElement | null): void => {
     stuckObserverRef.current?.disconnect();
     stuckObserverRef.current = null;
@@ -1018,9 +739,6 @@ export function StandaloneChatsSidebarSection({
     allWorkEntryRowById,
     selectedStandaloneChatId,
   ]);
-  // A per-workspace section renders its header even with zero chats so a
-  // fresh cowork workspace stays visible in the sidebar (CAN-1986); only the
-  // flat legacy section (no owning workspace) collapses to nothing when empty.
   if (rawActiveChats.length === 0 && workspace === undefined && !renderRows) {
     return null;
   }
@@ -1028,10 +746,6 @@ export function StandaloneChatsSidebarSection({
   const folderName =
     workspace?.name ?? primaryCoworkWorkspace?.name ?? 'Default';
 
-  // The catch-all is an ordinary cowork project and may be renamed, so the
-  // header is named by the workspace unless that name is still the default.
-  // The automatic default cloud workspace's default is its provisioned name;
-  // that name alone never qualifies another workspace (CAN-3898).
   const defaultName =
     workspace?.chatsHome === true
       ? folderName.trim() === CLOUD_FIRST_WORKSPACE_NAME
@@ -1052,8 +766,6 @@ export function StandaloneChatsSidebarSection({
     isChatsSection || groupPresentation
       ? hoistedPinnedRows.length + workEntryRows.length
       : activeChats.length;
-  // Capped unless the reader asked for the rest. Hoisted pinned rows sit
-  // outside the cap so pinning never hides unpinned chats earlier.
   const capped = maxEntries !== undefined && !showAllChats;
   const cappedChats = capped ? activeChats.slice(0, maxEntries) : activeChats;
   const cappedWorkEntryRows = capped
@@ -1086,10 +798,7 @@ export function StandaloneChatsSidebarSection({
         0,
       )
     : flatHiddenChatCount;
-  // The bulk selection's list for this section's Work Entry rows.
   const selectionListId = workspace?.localId;
-  // Archive for one chat, bound to its owner; undefined where it is not
-  // offered. Unparented chats belong to this section's workspace.
   const archiveBindingFor = (
     chat: StandaloneChatsSidebarChat,
   ): ChatArchiveBinding | undefined => {
@@ -1193,7 +902,6 @@ export function StandaloneChatsSidebarSection({
       onSelectChat={onSelectChat}
       touchTargets={touchTargets}
       testIds={testIds}
-      showActivityAge={showActivityAge}
       statusPlacement={rowStatusPlacement}
       archive={archiveBindingFor(hoisted.row.targetChat)}
       archiveError={archiveErrorFor?.(hoisted.row.targetChat)}
@@ -1216,16 +924,12 @@ export function StandaloneChatsSidebarSection({
         onSelectChat={onSelectChat}
         touchTargets={touchTargets}
         testIds={testIds}
-        showActivityAge={showActivityAge}
         statusPlacement={rowStatusPlacement}
         archive={archiveBindingFor(row.targetChat)}
         archiveError={archiveErrorFor?.(row.targetChat)}
       />
     ) : null;
   };
-  // A collapsed Chats section keeps exactly its selected row, wherever the
-  // cap or hoisting put it, as a collapsed project keeps its selected row;
-  // with nothing selected it hides every row.
   const collapsedSelectedHoisted =
     isChatsSection && !expanded && !renderRows
       ? hoistedPinnedRows.find((entry) =>
@@ -1255,19 +959,8 @@ export function StandaloneChatsSidebarSection({
       ? hasSelectedRow
       : collapsedSelectedHoisted !== undefined ||
         collapsedSelectedRow !== undefined);
-  // Nothing to list: the "+" is then the only way into the section.
   const sectionEmpty = renderRows ? rowsEmpty : listedCount === 0;
-  const listsNoneFound =
-    expanded &&
-    isChatsSection &&
-    !renderRows &&
-    listsNoneFoundWhenEmpty &&
-    listedCount === 0 &&
-    blocks.length === 0;
 
-  // The Work Entry rows this section renders, in order, for the bulk
-  // selection: rows hidden by the cap or inside a collapsed group are not
-  // rendered, so ranges and select-all never reach them.
   const renderedUnpinnedRows = groupPresentation
     ? expanded
       ? cappedBlocks.visible.flatMap((block) =>
@@ -1345,6 +1038,7 @@ export function StandaloneChatsSidebarSection({
           label={sectionLabel}
           touchTargets={touchTargets}
           labelSetsHeight={stickyHeader}
+          empty={sectionEmpty}
           expanded={expanded}
           returnToRows={stuck}
           chevronTestId="sidebar-chats-chevron"
@@ -1451,34 +1145,18 @@ export function StandaloneChatsSidebarSection({
       {(expanded || showsCollapsedSelection) && (
         <SidebarList
           rowGap="hairline"
-          leadingHairline={isChatsSection}
+          leadingHairline={isChatsSection && !sectionEmpty}
           className={isChatsSection ? 'sidebar-chats-scroll-mask' : ''}
-          role={
-            renderRows || listsNoneFound || archivedNav
-              ? 'presentation'
-              : undefined
-          }
+          role={renderRows || archivedNav ? 'presentation' : undefined}
           data-testid={testIds?.sectionContent}
           {...(isChatsSection
             ? { 'data-sidebar-chats-mask': '' }
             : { 'data-sidebar-folder-content': 'cowork' })}
         >
-          {listsNoneFound && (
-            <SidebarNoneFoundRow
-              data-testid={testIds?.sectionEmpty}
-              labelTestId={
-                testIds?.sectionEmpty === undefined
-                  ? undefined
-                  : `${testIds.sectionEmpty}-label`
-              }
-              label={emptyLabel}
-            />
-          )}
           {renderRows ? (
             renderRows({
               collapsed: !expanded,
               workEntryMultiSelect,
-              ...(emptyLabel === undefined ? {} : { emptyLabel }),
             })
           ) : (
             <>
@@ -1608,7 +1286,6 @@ export function StandaloneChatsSidebarSection({
                     testIds={testIds}
                     notifications={workEntryNotifications}
                     collaborateLiveFor={collaborateLiveFor}
-                    showActivityAge={showActivityAge}
                     statusPlacement={rowStatusPlacement}
                     archive={archiveBindingFor(row.targetChat)}
                     archiveError={archiveErrorFor?.(row.targetChat)}
@@ -1727,7 +1404,6 @@ export function StandaloneChatsSidebarSection({
   );
 }
 
-/** Archive as one row offers it: the shared controller, keyed and bound. */
 interface ChatArchiveBinding {
   readonly key: string;
   readonly chat: StandaloneChatsSidebarChat & {
@@ -1748,24 +1424,15 @@ interface ChatsSectionWorkEntryRowProps {
   readonly touchTargets: boolean;
   readonly testIds: StandaloneChatsSidebarSectionTestIds | undefined;
   readonly menu?: readonly WorktreeMenuItem[];
-  /** The bulk selection; absent where the host wired no Work Entry removal. */
   readonly multiSelect?: WorkEntryMultiSelectBinding;
-  /** The list the section reports this row under: its workspace. */
   readonly selectionListId?: string;
   readonly notifications: WorkEntryNotificationHandlers | undefined;
-  /** "Collaborate live…" by the row's workspace (CAN-10742). */
   readonly collaborateLiveFor?: StandaloneChatsSidebarSectionProps['collaborateLiveFor'];
-  readonly showActivityAge: boolean;
   readonly statusPlacement: 'trailing' | 'leading';
-  /** Archive for this entry; absent where the host cannot run it. */
   readonly archive?: ChatArchiveBinding;
   readonly archiveError?: string;
 }
 
-/**
- * The Work Entry menu's notification choices. Mounted only while the menu is
- * open, so the refresh runs on open and closed rows hold nothing.
- */
 function WorkEntryNotificationMenuItems({
   menu,
   workspaceLocalId,
@@ -1777,9 +1444,6 @@ function WorkEntryNotificationMenuItems({
   readonly workEntryId: string;
   readonly notifications: WorkEntryNotificationHandlers;
 }): JSX.Element | null {
-  // Hosts rebuild their handlers whenever their store changes, and the
-  // refresh changes the store, so the refresh keys off the row alone and
-  // reaches the latest handler through a ref.
   const onOpenRef = useRef(notifications.onOpen);
   onOpenRef.current = notifications.onOpen;
   useEffect(() => {
@@ -1798,16 +1462,6 @@ function WorkEntryNotificationMenuItems({
   );
 }
 
-/**
- * One Chats-section row: a Work Entry drawn by the shared `WorkEntryRow`, so
- * the portal shows desktop's title, done check, working spinner and unread
- * dot (CAN-3053).
- *
- * The row offers no hover actions. The portal has no command to rename,
- * pin, mark done or delete a Work Entry, and a control it cannot run is left
- * out rather than drawn dead. Its menu carries the viewer's own notification
- * choices and, where the host can run it, Archive (CAN-5461).
- */
 function ChatsSectionWorkEntryRow({
   row,
   originFolderName,
@@ -1820,7 +1474,6 @@ function ChatsSectionWorkEntryRow({
   selectionListId,
   notifications,
   collaborateLiveFor,
-  showActivityAge,
   statusPlacement,
   archive,
   archiveError,
@@ -1831,8 +1484,6 @@ function ChatsSectionWorkEntryRow({
       ? undefined
       : row.chats.find((chat) => chat.localId === selectedStandaloneChatId);
   const selected = selectedChat !== undefined;
-  // The chat on screen is being read, so it does not count as unread even
-  // before the desktop's projection catches up. A muted entry shows no dot.
   const hasUnread =
     !isWorkEntrySpaceMuted(notifications, row) &&
     row.unreadChats.some((chat) => chat.localId !== selectedStandaloneChatId);
@@ -1842,7 +1493,6 @@ function ChatsSectionWorkEntryRow({
     workspaceLocalId,
     row.workEntryId,
   );
-  // An unavailable state (a first read that failed) draws no choices.
   const notificationsUnavailable =
     notificationState !== undefined &&
     spaceNotificationMenuUnavailable(notificationState);
@@ -1868,8 +1518,6 @@ function ChatsSectionWorkEntryRow({
           bulkArchive: `${rowTestId}-bulk-archive`,
           bulkDelete: `${rowTestId}-bulk-delete`,
         });
-  // A row in a selection of 2 or more shows the selection's menu alone,
-  // with the group moves the list built for it.
   const replaces = selectionMenu?.replacesMenu === true;
   const autoDelete = useSidebarAutoDelete({
     workspaceId: workspaceLocalId,
@@ -1888,8 +1536,6 @@ function ChatsSectionWorkEntryRow({
           onSelect: autoDelete.onAutoDeleteDisarm,
         }
       : undefined;
-  // Live collaboration (CAN-10742): after the row's organizing items (its
-  // group moves), before the notification rows that render after this list.
   const collaborateLive =
     row.hasWorkEntry && workspaceLocalId
       ? collaborateLiveFor?.(workspaceLocalId)
@@ -1920,15 +1566,12 @@ function ChatsSectionWorkEntryRow({
           ...inserted,
           ...menu.slice(insertionIndex),
         ];
-  // The menu mounts the notification rows whenever the entry has a state,
-  // available or not: mounting them is what retries the read on open.
   const mountsNotifications =
     !replaces && notifications !== undefined && notificationState !== undefined;
   const showsNotifications = mountsNotifications && !notificationsUnavailable;
   const selectionSource = replaces
     ? withSelectionGroupItems(selectionMenu?.items ?? [], menu)
     : (selectionMenu?.items ?? []);
-  // Select leads its own group, unless nothing precedes it.
   const selectionItems = selectionSource.map((item, index) =>
     index === 0 && rowMenu.length === 0 && !showsNotifications
       ? { ...item, separatorBefore: false }
@@ -1936,8 +1579,6 @@ function ChatsSectionWorkEntryRow({
   );
   const archiving = archive?.controller.isPending(archive.key) === true;
   const removing = multiSelect?.isRemoving(selectionKey) === true || archiving;
-  // Archive ends the menu in its own group, as on every Work Entry menu.
-  // A selection of 2 or more acts on the selection instead.
   const showsArchive = !replaces && archive !== undefined;
   const offersSelectItem =
     !replaces && selectable && multiSelect?.onSelectItem !== undefined;
@@ -1946,8 +1587,6 @@ function ChatsSectionWorkEntryRow({
     offersSelectItem ||
     selectionItems.length > 0 ||
     showsArchive;
-  // With nothing else to list, the failed read is the menu's one line, so
-  // the menu never opens empty and opening it still retries.
   const unavailableStatus: SpaceNotificationMenuStatus | undefined =
     mountsNotifications &&
     notificationsUnavailable &&
@@ -2023,11 +1662,6 @@ function ChatsSectionWorkEntryRow({
         pinnedToTop={row.pinned}
         disableSelectedPin
         touchTarget={touchTargets}
-        lastActivityAt={
-          showActivityAge
-            ? (row.targetChat.lastMessageAt ?? row.targetChat.createdAt)
-            : undefined
-        }
         onOpen={(): void => {
           if (removing) return;
           onSelectChat((selectedChat ?? row.targetChat).localId);

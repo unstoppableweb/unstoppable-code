@@ -1,6 +1,7 @@
 import { posix, win32 } from 'node:path';
 import {
   buildClaudeHookCallbackScript,
+  buildClaudeMcpHeadersHelperScript,
   buildPosixNodeStub,
   buildRtkHookWrapperScript,
   buildWindowsNodeStub,
@@ -22,30 +23,11 @@ import type {
   StagedClaudeLaunchFile,
 } from './types';
 
-/*
- * The one staging of a Claude terminal or worker launch (CAN-9909 B3a):
- * settings JSON with every Canopy hook, the MCP config, the hook and RTK
- * scripts with their launcher stubs and the Darwin caffeinate shim. Pure:
- * every host value is an input, nothing is read or written, and the files
- * come back staged for the host's own writer (Electron main for an
- * interactive terminal, core-daemon's claude_worker_runtime writer for a
- * worker). An interactive terminal's CLI args and env are assembled here
- * unchanged ({@link assembleInteractiveClaudeTerminalLaunch}); a daemon
- * worker's come from the typed schema (argv.ts) and the env allowlist
- * (env.ts) instead.
- */
-
 export const CLAUDE_APPROVAL_HOOK_TIMEOUT_SECONDS = 600;
 
-// Matches no command. Any non-empty policy tier keeps Claude's built-in plugin
-// guard ahead of a user-installed Mod's tool.check, so a Mod cannot approve a
-// call Canopy denied. The same rule as desktop-shared's
-// claude-managed-settings.ts (SDK launches), which stays there so the daemon's
-// Claude harness closure does not grow; the B3a golden pins them equal.
 export const CLAUDE_NEVER_MATCHING_DENY_RULE =
   'Bash(canopy-never-matches-7f3a)';
 
-/** A fresh managed-settings guard for one Claude launch. */
 export function claudeManagedSettingsGuard(): {
   permissions: { deny: string[] };
 } {
@@ -58,7 +40,6 @@ const CAFFEINATE_SHIM = '#!/bin/sh\nexit 0\n';
 export interface ClaudeLaunchStagingInput {
   readonly platform: ClaudeLaunchPlatform;
   readonly brand: ClaudeLaunchBrand;
-  /** What the staged files name; the command's binaries come after the write. */
   readonly binaries: ClaudeLaunchStagingBinaries;
   readonly endpoint: ClaudeLaunchEndpoint;
   readonly tokenTransport: ClaudeHookTokenTransport;
@@ -66,48 +47,30 @@ export interface ClaudeLaunchStagingInput {
   readonly worktreeId: string;
   readonly chatId: string;
   readonly cwd: string;
-  /** The folder the host writes the staged files into. */
   readonly runtimeDir: string;
   readonly sessionKey: string;
-  /** The bearer token of the MCP and hook endpoints. */
   readonly authToken: string;
-  /**
-   * The token stays out of every staged file and the returned env (CAN-9905):
-   * the MCP entry reads it from the token env var, which the host that starts
-   * the CLI adds to its environment. `authToken` is then unused.
-   */
   readonly authTokenByReference?: true;
   readonly sdkSessionId: string;
-  /** `full-access` drops the native `ask: ['*']` fallback. */
   readonly approvalMode?: string;
-  /** Only `ultracode` reaches the settings; the effort is a CLI flag. */
   readonly thinking: ClaudeLaunchThinking;
   readonly preventClaudeNativeCaffeinate?: boolean;
-  /** The launch's own MCP entry name; the brand's tools namespace by default. */
   readonly canopyMcpServerName: string;
-  /** Extra MCP servers, already resolved; a clash with the launch's entry is renamed. */
   readonly mcpServers?: Readonly<Record<string, unknown>>;
-  /** Install the approval callback only when the caller owns a session. */
+  readonly mcpHeadersHelper?: {
+    readonly url: string;
+    readonly refs: ReadonlyMap<string, string>;
+  };
   readonly approvalHookEnabled?: boolean;
-  /** Turns harness-native auto-memory off (the local memory preference). */
   readonly suppressNativeAutoMemory: boolean;
-  /**
-   * A daemon worker's plugin port answer, merged by
-   * {@link mergeWorkerPluginLaunch}; unset for a host that resolved its
-   * plugins into `mcpServers` and `extendSettings` itself.
-   */
   readonly plugins?: ClaudeWorkerPluginResolution;
-  /** A last pass over the settings JSON (Electron main's Mod admission merge). */
   readonly extendSettings?: (
     settings: Record<string, unknown>,
   ) => Record<string, unknown>;
-  /** `runtime.json`'s `createdAt`. */
   readonly now: () => number;
-  /** Reports a renamed MCP entry. */
   readonly warn: (message: string) => void;
 }
 
-/** An interactive terminal's launch: the token in the terminal env. */
 export interface InteractiveClaudeTerminalLaunchInput extends Omit<
   ClaudeLaunchStagingInput,
   'tokenTransport' | 'plugins'
@@ -118,7 +81,6 @@ export interface InteractiveClaudeTerminalLaunchInput extends Omit<
   readonly permission?: ClaudeLaunchPermission;
   readonly settingSources: readonly ClaudeLaunchSettingSource[];
   readonly maxTurns?: number;
-  /** The model the CLI runs, after the host's policy pin; unset omits `--model`. */
   readonly model?: string;
   readonly systemPromptAppend?: string;
   readonly initialPrompt?: string;
@@ -130,7 +92,6 @@ export interface ClaudeLaunchStaging {
   readonly pathPrepend: string[];
   readonly settingsPath: string;
   readonly mcpConfigPath: string;
-  /** In write order, relative to `runtimeDir` with `/`. */
   readonly files: readonly StagedClaudeLaunchFile[];
 }
 
@@ -141,11 +102,6 @@ export interface ClaudeLaunchCommand {
 
 export interface ClaudeLaunchAssembly extends ClaudeLaunchStaging {
   readonly args: string[];
-  /**
-   * The executable and env, resolved after the host wrote the files: a
-   * development host may find the Claude binary only once its PATH refresh
-   * lands, as Electron main always did.
-   */
   command(binaries: ClaudeLaunchRuntimeBinaries): ClaudeLaunchCommand;
 }
 
@@ -160,7 +116,6 @@ function quoteCommandPath(
   return platform === 'win32' ? `"${filePath}"` : quotePosixShellArg(filePath);
 }
 
-/** Joins a staged file's `/` path onto the runtime folder, the host's way. */
 export function claudeLaunchRuntimePath(
   input: {
     readonly platform: ClaudeLaunchPlatform;
@@ -200,10 +155,6 @@ function stageHookScriptPair(
   return claudeLaunchRuntimePath(input, stub);
 }
 
-/**
- * The folder of the no-op `caffeinate` shim a launch stages, put first on
- * PATH: Darwin only, unless the preference turns it off.
- */
 export function claudeCaffeinateBinDir(input: {
   readonly platform: ClaudeLaunchPlatform;
   readonly runtimeDir: string;
@@ -217,7 +168,6 @@ export function claudeCaffeinateBinDir(input: {
   return claudeLaunchRuntimePath(input, 'bin');
 }
 
-/** Claude's own `caffeinate` is a no-op on Darwin when the preference asks. */
 function stageNoopCaffeinateShim(
   files: StagedClaudeLaunchFile[],
   input: ClaudeLaunchStagingInput,
@@ -250,15 +200,11 @@ function buildSettings(
   const callback = (event: string): string =>
     `${quoteCommandPath(input.platform, callbackStub)} ${event}`;
   return {
-    // Suppresses harness-native auto-memory only while the opt-in local
-    // memory preference is enabled (CAN-1969).
     ...(input.suppressNativeAutoMemory ? { autoMemoryEnabled: false } : {}),
     permissions: {
-      // This flag-tier rule outranks repository permission allowlists. It is a
-      // fail-closed fallback if repository settings disable the Canopy hook.
       ...(input.approvalMode !== 'full-access' ? { ask: ['*'] } : {}),
-      skipDangerousModePermissionPrompt: true,
     },
+    skipDangerousModePermissionPrompt: true,
     hooks: {
       SessionStart: hookEntry(callback('SessionStart'), 5),
       UserPromptSubmit: hookEntry(callback('UserPromptSubmit'), 5),
@@ -297,8 +243,36 @@ function buildSettings(
   };
 }
 
+export const CLAUDE_MCP_HEADERS_HELPER_PLACEHOLDER_AUTHORIZATION =
+  'Bearer mcp-headers-helper-unavailable';
+const MCP_HEADERS_HELPER_REF = /^[A-Za-z0-9_-]+$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function withHeadersHelper(server: unknown, command: string): unknown {
+  if (!isRecord(server)) return server;
+  const { headers, ...rest } = server;
+  const authorization = isRecord(headers)
+    ? Object.keys(headers).find(
+        (name) => name.toLowerCase() === 'authorization',
+      )
+    : undefined;
+  return {
+    ...rest,
+    ...(authorization !== undefined && {
+      headers: {
+        [authorization]: CLAUDE_MCP_HEADERS_HELPER_PLACEHOLDER_AUTHORIZATION,
+      },
+    }),
+    headersHelper: command,
+  };
+}
+
 function buildMcpServers(
   input: ClaudeLaunchStagingInput,
+  headersHelperStub: string | undefined,
 ): Record<string, unknown> {
   const reserved = input.canopyMcpServerName;
   const mcpServers: Record<string, unknown> = {
@@ -319,9 +293,41 @@ function buildMcpServers(
       input.warn(
         `Resolved MCP server "${name}" conflicts with the reserved terminal ${input.brand.displayName} entry; renamed to "${targetName}".`,
       );
-    mcpServers[targetName] = server;
+    const ref = input.mcpHeadersHelper?.refs.get(name);
+    mcpServers[targetName] =
+      ref !== undefined && headersHelperStub !== undefined
+        ? withHeadersHelper(
+            server,
+            `${quoteCommandPath(input.platform, headersHelperStub)} ${ref}`,
+          )
+        : server;
   }
   return mcpServers;
+}
+
+function stageMcpHeadersHelper(
+  files: StagedClaudeLaunchFile[],
+  input: ClaudeLaunchStagingInput,
+): string | undefined {
+  const helper = input.mcpHeadersHelper;
+  if (helper === undefined || helper.refs.size === 0) return undefined;
+  if (input.tokenTransport !== 'env')
+    throw new TypeError(
+      'The MCP headers helper needs the token in the launch env.',
+    );
+  if (!URL.canParse(helper.url))
+    throw new TypeError('The MCP headers endpoint is not a URL.');
+  for (const ref of helper.refs.values())
+    if (!MCP_HEADERS_HELPER_REF.test(ref))
+      throw new TypeError('An MCP headers route reference is malformed.');
+  return stageHookScriptPair(files, input, {
+    baseName: `${input.brand.internalName}-mcp-headers`,
+    jsSource: buildClaudeMcpHeadersHelperScript({
+      headersUrl: helper.url,
+      tokenEnvVar: input.brand.integrationTokenEnvVar,
+    }),
+    roles: ['mcp-headers-helper-script', 'mcp-headers-helper-stub'],
+  });
 }
 
 type ResolvedPermission = ClaudeLaunchPermission & {
@@ -336,9 +342,6 @@ export function resolveClaudeLaunchPermission(input: {
     return { allowDangerouslySkipPermissions: false, ...input.permission };
   if (input.planMode)
     return { permissionMode: 'plan', allowDangerouslySkipPermissions: false };
-  // Tool decisions are returned by the Canopy PreToolUse hook. Keep Claude's
-  // native bypass/accept modes disabled so they cannot skip the application
-  // policy session.
   return { allowDangerouslySkipPermissions: false };
 }
 
@@ -362,8 +365,6 @@ function buildInteractiveArgs(
     args.push('--allow-dangerously-skip-permissions');
   if (permission.permissionMode)
     args.push('--permission-mode', permission.permissionMode);
-  // Pass even when empty: `--tools ""` disables all built-in tools, which is
-  // how a read-only/no-tools posture is enforced.
   if (permission.tools !== undefined)
     args.push('--tools', permission.tools.join(','));
   if (permission.allowedTools && permission.allowedTools.length > 0)
@@ -402,7 +403,6 @@ function buildInteractiveEnv(
   binaries: ClaudeLaunchRuntimeBinaries,
 ): Record<string, string> {
   const { brand } = input;
-  // The trusted Node path is the launch's own; an override never replaces it.
   const withheld = new Set(
     brand.envCandidates('ELECTRON_NODE_PATH').map((name) => name.toUpperCase()),
   );
@@ -429,10 +429,6 @@ function buildInteractiveEnv(
   });
 }
 
-/**
- * Env names a launch's MCP servers never receive: every branded spelling of
- * the hook token's and of the launch's own keys.
- */
 export function claudeLaunchWithheldEnvNames(
   brand: ClaudeLaunchBrand,
 ): string[] {
@@ -454,10 +450,6 @@ export function claudeLaunchWithheldEnvNames(
   ];
 }
 
-/**
- * Stages a launch's files. A malformed endpoint throws before anything is
- * staged.
- */
 export function stageClaudeLaunch(
   input: ClaudeLaunchStagingInput,
 ): ClaudeLaunchStaging {
@@ -489,14 +481,15 @@ export function stageClaudeLaunch(
     jsSource: buildRtkHookWrapperScript({
       rtkBinaryPathEnvVar: brand.envName('RTK_BINARY_PATH'),
       rtkEnabledEnvVar: brand.envName('PREF_RTK_ENABLED'),
-      windowsHide: input.platform === 'win32',
+      platform: input.platform,
+      cwd: input.cwd,
       requireAbsoluteBinary: input.tokenTransport === 'mcp-config-file',
     }),
     roles: ['rtk-hook-script', 'rtk-hook-stub'],
   });
+  const headersHelperStub = stageMcpHeadersHelper(files, input);
   const pathPrepend = stageNoopCaffeinateShim(files, input);
 
-  // Only the thinking flags Claude takes; nothing else reaches the settings.
   const baseSettings = {
     ...buildSettings(input, callbackStub, rtkStub),
     ...(input.thinking.ultracode !== undefined && {
@@ -504,7 +497,10 @@ export function stageClaudeLaunch(
     }),
   };
   const merged = mergeWorkerPluginLaunch(
-    { settings: baseSettings, mcpServers: buildMcpServers(input) },
+    {
+      settings: baseSettings,
+      mcpServers: buildMcpServers(input, headersHelperStub),
+    },
     input.plugins,
     {
       reservedServerNames: [
@@ -576,15 +572,9 @@ export function stageClaudeLaunch(
   };
 }
 
-/**
- * An interactive Claude terminal's launch (Electron main): the staged files,
- * the CLI args and env as Electron main always built them, the hook token in
- * the terminal env.
- */
 export function assembleInteractiveClaudeTerminalLaunch(
   input: InteractiveClaudeTerminalLaunchInput,
 ): ClaudeLaunchAssembly {
-  // A malformed endpoint fails before anything is staged.
   const baseUrl = new URL(input.endpoint.mcpUrl).origin;
   const staging = stageClaudeLaunch(input);
   return {

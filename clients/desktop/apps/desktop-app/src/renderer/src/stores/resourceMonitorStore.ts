@@ -2,23 +2,57 @@ import { create } from 'zustand';
 import type { ResourceMonitorSnapshot } from '@canopy/desktop-shared/types';
 import { extractIpcErrorMessage } from '@/lib/errors';
 
+export const RESOURCE_HISTORY_MS = 120_000;
+
+interface ResourceSample {
+  time: number;
+  cpuPercent: number;
+  memoryRssBytes: number;
+}
+
 interface ResourceMonitorState {
-  /** True after the first snapshot has been applied (success or error). */
+  history: readonly ResourceSample[];
   initialized: boolean;
-  /** True until the first snapshot is applied. */
   loading: boolean;
-  /** Most recent snapshot value, or null if none has ever been received. */
   snapshot: ResourceMonitorSnapshot | null;
-  /** Most recent renderer-side error message, or null. */
   error: string | null;
-  /**
-   * Idempotently subscribes to live resource-monitor snapshots and pulls the
-   * latest cached snapshot. Safe to call from multiple components — repeated
-   * invocations return the in-flight initialization promise.
-   */
   initialize: () => Promise<void>;
-  /** Releases the live snapshot subscription and resets cached state. */
   dispose: () => void;
+}
+
+function nextHistory(
+  history: readonly ResourceSample[],
+  snapshot: ResourceMonitorSnapshot,
+): ResourceSample[] {
+  const time = Date.parse(snapshot.sampledAt);
+  if (!Number.isFinite(time) || snapshot.error) return [];
+
+  const { cpuPercent, memoryRssBytes } = snapshot;
+  const sample = { time, cpuPercent, memoryRssBytes };
+  const latest = history[history.length - 1];
+  if (!latest || time < latest.time) return [sample];
+
+  const cutoff = time - RESOURCE_HISTORY_MS;
+  let first = 0;
+  while (first + 1 < history.length && history[first + 1].time <= cutoff) {
+    first += 1;
+  }
+  const end = latest.time === time ? history.length - 1 : history.length;
+  const retained = history.slice(first, end);
+  retained.push(sample);
+  return retained;
+}
+
+function applySnapshot(
+  snapshot: ResourceMonitorSnapshot,
+): (state: ResourceMonitorState) => Partial<ResourceMonitorState> {
+  return (state) => ({
+    initialized: true,
+    loading: false,
+    snapshot,
+    history: nextHistory(state.history, snapshot),
+    error: snapshot.error ?? null,
+  });
 }
 
 let initializePromise: Promise<void> | null = null;
@@ -39,6 +73,7 @@ export const useResourceMonitorStore = create<ResourceMonitorState>(
     initialized: false,
     loading: true,
     snapshot: null,
+    history: [],
     error: null,
     initialize: async (): Promise<void> => {
       if (get().initialized) {
@@ -56,40 +91,26 @@ export const useResourceMonitorStore = create<ResourceMonitorState>(
               if (version !== lifecycleVersion) {
                 return;
               }
-              set(() => ({
-                initialized: true,
-                loading: false,
-                snapshot,
-                error: snapshot.error ?? null,
-              }));
+              set(applySnapshot(snapshot));
             },
           );
         }
 
         try {
           const snapshot = await window.api.getResourceMonitorSnapshot();
-          if (version !== lifecycleVersion) {
+          if (version !== lifecycleVersion || get().initialized) {
             return;
           }
-          set(() => ({
-            initialized: true,
-            loading: false,
-            snapshot,
-            error: snapshot.error ?? null,
-          }));
+          set(applySnapshot(snapshot));
         } catch (error: unknown) {
-          if (version !== lifecycleVersion) {
+          if (version !== lifecycleVersion || get().initialized) {
             return;
           }
-          // Keep any previously delivered snapshot so the popover does not
-          // blank on a transient one-shot fetch failure. Mark as initialized
-          // so consumers can render either the live data or the error tone.
-          set((prev) => ({
+          set({
             initialized: true,
             loading: false,
-            snapshot: prev.snapshot,
             error: extractIpcErrorMessage(error),
-          }));
+          });
         }
       })();
       initializePromise = currentPromise;
@@ -108,6 +129,7 @@ export const useResourceMonitorStore = create<ResourceMonitorState>(
         initialized: false,
         loading: true,
         snapshot: null,
+        history: [],
         error: null,
       }));
     },

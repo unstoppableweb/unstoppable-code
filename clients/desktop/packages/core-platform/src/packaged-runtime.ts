@@ -2,8 +2,6 @@ import { constants } from 'node:fs';
 import { access, lstat, open, realpath, stat } from 'node:fs/promises';
 import { posix, win32, type PlatformPath } from 'node:path';
 
-/* Shared Electron-free packaged binary and private Node runtime resolution (CAN-9909 B4 S-a). */
-
 export const BUNDLED_RUNTIME_TARGETS = [
   'darwin-arm64',
   'darwin-x64',
@@ -73,10 +71,6 @@ function pathApiFor(platform: NodeJS.Platform, sample: string): PlatformPath {
 const seg = (v: string, p: NodeJS.Platform): string =>
   p === 'win32' ? v.toLowerCase() : v;
 
-/**
- * Shared bundled `bin/` directory resolver used by both Electron/execution-engine
- * (`getBundledBinDir`) and `core-daemon` (`resolvePackagedRuntimeLayout`).
- */
 export function resolveBundledBinDirectory(
   options: PackagedBinDirectoryOptions,
 ): string {
@@ -93,8 +87,6 @@ export function resolveBundledBinDirectory(
     return paths.join(options.resourcesPath, 'bin');
   }
   const execDir = paths.dirname(options.execPath);
-  // A Linux standalone CLI/daemon keeps its tools beside the executable; only
-  // the in-app CLI under `resources/cli` uses `resources/bin`.
   if (
     target.startsWith('linux-') &&
     (paths.basename(execDir) !== 'cli' ||
@@ -147,7 +139,6 @@ async function canonicalPath(
       return candidate;
     }
   }
-  // Skip OS realpath only when a virtual-FS `pathExists` seam is injected.
   if (location.pathExists) return candidate;
   try {
     return await realpath(candidate);
@@ -164,7 +155,6 @@ async function defaultDirectoryExists(candidate: string): Promise<boolean> {
   }
 }
 
-/** Classifies packaged SEA vs dev checkout layout and derives `bin/` and `node-runtime/` paths. */
 export async function resolvePackagedRuntimeLayout(
   location: PackagedRuntimeLocation,
 ): Promise<PackagedRuntimeLayout | null> {
@@ -278,7 +268,6 @@ async function defaultExecutableExists(
   }
 }
 
-/** Locates an existing bundled binary in the packaged bundle or dev checkout; returns `null` when absent. */
 export async function locatePackagedBinary(
   name: BundledBinaryName,
   location: PackagedRuntimeLocation,
@@ -375,11 +364,6 @@ async function readBoundedRegularFile(
   }
 }
 
-/**
- * Verifies a staged private Node runtime (`node-runtime.json`, regular binary,
- * arch header, optional TSX). Rejects symlinked or oversized (>256 KiB)
- * receipts on both desktop and daemon so staging integrity matches across hosts.
- */
 export async function verifyBundledNodeRuntime(
   directory: string,
   options: {

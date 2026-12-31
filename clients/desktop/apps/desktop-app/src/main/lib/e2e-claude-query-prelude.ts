@@ -24,10 +24,6 @@ type MutablePreludeState = E2eClaudeQueryPreludeState;
 
 const states = new Map<string, MutablePreludeState>();
 
-// This deliberately models the raw zero-turn result observed from resumed
-// sessions. Its task-notification origin predates the SDK's published
-// SDKMessage union, so keep it unknown at the E2E seam instead of forcing it
-// through that contract.
 const RAW_TASK_NOTIFICATION_PRELUDE: Record<string, unknown> = {
   type: 'result',
   is_error: false,
@@ -63,7 +59,6 @@ function stateFor(scope: E2eClaudeQueryPreludeScope): MutablePreludeState {
   return state;
 }
 
-/** Arm one exact chat scope for the next Claude SDK query only. */
 export function armE2eClaudeQueryPrelude(
   scope: E2eClaudeQueryPreludeScope,
 ): E2eClaudeQueryPreludeState {
@@ -93,12 +88,6 @@ function consumeArm(
   return state;
 }
 
-/**
- * E2E-only SDK seam used by the Electron regression. The prompt iterator is
- * held until the raw task-notification prelude has passed through the normal
- * Claude `_runQuery` event loop. All Query methods remain bound to the real
- * SDK query, and iterator teardown always releases the prompt gate.
- */
 export function createE2eClaudeQueryWithPrelude<
   TQuery extends AsyncGenerator<SDKMessage, void>,
 >(input: {

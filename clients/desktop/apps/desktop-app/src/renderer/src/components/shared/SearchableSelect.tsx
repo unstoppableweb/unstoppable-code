@@ -1,7 +1,3 @@
-// Anchored, searchable single-select used by the Automations form surfaces.
-// Extracted from `pages/AutomationsPage.tsx` so
-// `components/automations/AutomationChatTargetPicker.tsx` can reuse the exact
-// same control without importing the page (which would be a module cycle).
 import { useRef, useState, type JSX, type ReactNode } from 'react';
 import {
   FieldPickerChevron,
@@ -31,7 +27,6 @@ export interface SearchableSelectOption {
   label: string;
   subtitle?: string;
   badge?: ReactNode;
-  /** The label is a user-authored title, masked in session replay. */
   maskInReplay?: boolean;
 }
 
@@ -41,14 +36,12 @@ export interface SearchableSelectProps {
   onChange: (id: string) => void;
   placeholder: string;
   emptyOption?: { id: ''; label: string; subtitle?: string };
-  /** Selected value shown in the trigger when it is no longer in `options`. */
   selectedFallback?: SearchableSelectOption;
   emptyListMessage?: string;
   searchPlaceholder?: string;
   disabled?: boolean;
   disabledHint?: string;
   testId?: string;
-  /** Id of the trigger, for a `FormField` label. */
   id?: string;
   ownerDocument?: Document;
 }
@@ -75,7 +68,6 @@ export function SearchableSelect({
     ? (options.find((option) => option.id === value) ??
       (selectedFallback?.id === value ? selectedFallback : undefined))
     : undefined;
-  // The empty option leads the list and drops out once the user searches.
   const items: readonly SearchableSelectOption[] = emptyOption
     ? [emptyOption, ...options]
     : options;

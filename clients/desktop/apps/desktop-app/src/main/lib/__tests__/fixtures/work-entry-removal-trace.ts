@@ -1,23 +1,3 @@
-/**
- * CAN-9998: a trace recorder for a Work Entry removal (the automatic
- * archive, `archiveWorkEntry`, and the manual delete, `deleteWorkEntry`).
- *
- * It spies on the modules the Electron removal files import, so the same
- * spies hold once their bodies run in core-runtime behind a host port, and
- * records each effect in order. The chat scope route is pinned per trace
- * (`in_process` or a scripted `daemon`); the capture, the archive commit
- * and the registry row removal are the real ones. The persisted-data
- * cleanup is a stand-in: the real one reaches the daemon's code graph, the
- * search worker and the browser store, and its own goldens pin it. The
- * stand-in records every option and keeps the on-disk effects `disk()`
- * reads (the live chats unless already wiped, and the entry's data).
- *
- * Install it after the test's workspace and rows exist, and dispose it in
- * the test's `finally`. Its spies are restored by the caller's
- * `jest.restoreAllMocks()`. The caller mocks
- * `services/desktop-structure-signal` with a factory, as the CAN-4476
- * equivalence golden does.
- */
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { CanopyOperationError } from '@canopy/core-runtime';
@@ -25,8 +5,8 @@ import * as SessionManager from '@canopy/core-runtime/node/agent/session';
 import { createChatStateServiceFixture } from '../../../__tests__/helpers/chat-state-service-fixture';
 import * as AgentSecrets from '../../../agent-secrets/lifecycle';
 import * as Watchers from '../../../app-advisor/watchers';
-import * as IoRunner from '../../../archive/archive-io-runner';
-import { executeArchiveIoRequest } from '../../../archive/archive-io-engine';
+import * as IoRunner from '../../../archive/desktop-archive-io-runner';
+import { executeArchiveIoRequest } from '../../../archive/desktop-archive-io-engine';
 import * as QueueDeletion from '../../../canopy-runtime/daemon-chat-scope-queue-deletion';
 import * as ScopeRoutes from '../../../canopy-runtime/daemon-chat-scope-route';
 import * as CostLifecycle from '../../../cost-index/lifecycle';
@@ -48,36 +28,26 @@ import * as McpDefaults from '../../inherited-plugin-defaults-normalization';
 import { getArchivedContainerDir, getWorktreeDataDir } from '../../paths';
 import * as WorktreeDataCleanup from '../../worktree-data-cleanup';
 import * as DataPurgeQueue from '../../worktree-data-purge-queue';
+import { legacyW5StorageControls } from './w5-legacy-storage';
 
 const FENCE_EXPIRY = '2026-11-20T11:00:00.000Z';
 
 export type RemovalRoute = 'in_process' | 'daemon';
 
-/** The failures a trace can inject; each names where it fires. */
 export interface RemovalFaults {
-  /** `assertWorktreeCanBeRemoved` throws on this call (1-based). */
   activeWorkOnCall?: number;
-  /** Listing the entry's live sessions throws. */
   sessionList?: Error;
-  /** Each session's teardown cause mark throws. */
   causeMark?: Error;
-  /** `destroyWorktreeSessions` rejects. */
   sessionDestroy?: Error;
-  /** `resolveContainerRetentionDays` rejects. */
   retention?: Error;
-  /** Inside the real capture, after its watcher cancel. */
   capture?: Error;
-  /** `cleanupPersistedWorktreeData` rejects once. */
   cleanupOnce?: Error;
-  /** The warnings `cleanupPersistedWorktreeData` returns. */
   cleanupWarnings?: readonly string[];
-  /** The watcher cancellation commit after row removal rejects. */
   watcherCommit?: Error;
-  /** The scripted daemon refuses the capture. */
   daemonCapture?: 'refused';
-  /** The scripted daemon's wipe: throws, or answers `rejected`. */
+  daemonAbort?: Error;
+  watcherRelease?: Error;
   daemonWipe?: 'fails' | 'rejected';
-  /** The scripted daemon's service fence complete throws. */
   daemonServiceComplete?: Error;
 }
 
@@ -87,22 +57,17 @@ export interface RemovalOutcome {
 }
 
 export interface RemovalDisk {
-  /** The registry's row ids, or `missing`. */
   rows: readonly string[] | 'missing';
-  /** `archived-containers/<id>/container.json`. */
   archive:
     | 'none'
     | { locked: boolean; chatCount: number; archivedChatCount: number };
-  /** The entry's data directory. */
   entryData: boolean;
-  /** The entry's live chat storage. */
   liveChats: boolean;
 }
 
 export interface RemovalTrace {
   readonly effects: string[];
   readonly faults: RemovalFaults;
-  /** Records a caller's own effect, such as its admission or revalidation. */
   readonly record: (effect: string) => void;
   outcome(run: () => Promise<unknown>): Promise<RemovalOutcome>;
   disk(): Promise<RemovalDisk>;
@@ -115,12 +80,6 @@ function describeError(error: unknown): { class: string; message: string } {
     : { class: typeof error, message: String(error) };
 }
 
-/**
- * Records a removal of `entryId` from `workspace`. `sessions` are the entry's
- * live chat sessions; `chats` creates live chat storage for the entry first.
- * Under `in_process` main's queue is admitted unless `mainQueue` is false;
- * under `daemon` main holds no queue and no ChatStateService.
- */
 export async function traceWorkEntryRemoval(options: {
   route: RemovalRoute;
   workspace: { id: string; root: string };
@@ -134,16 +93,23 @@ export async function traceWorkEntryRemoval(options: {
   const scope = { projectId: workspace.id, worktreeId: entryId };
   const effects: string[] = [];
   const faults: RemovalFaults = { ...options.faults };
-  // Off while the stand-in cleanup runs: its effects are not the removal's.
   let recording = true;
   const record = (effect: string): void => {
     if (recording) effects.push(effect);
   };
 
-  // Chats are created before the route is pinned, on the fixture's own
-  // in-process route, as the S27b rows do. Canonical paths keep a custom
-  // Bot's chats inside its folder, where its storage guard wants them.
-  const chats = createChatStateServiceFixture({ canonicalPaths: true });
+  const daemonRoute = route === 'daemon';
+  if (!daemonRoute)
+    legacyW5StorageControls().setAgentHostInProcessForTest(true);
+  const chats = createChatStateServiceFixture({
+    canonicalPaths: true,
+    ...(daemonRoute && {
+      daemonStorage: true as const,
+      scopeRoute: ScopeRoutes.createChatScopeRoute({
+        route: () => 'in_process',
+      }),
+    }),
+  });
   if (options.chats !== false) await chats.createChat(scope);
   await mkdir(getWorktreeDataDir(workspace.id, entryId), { recursive: true });
   await writeFile(
@@ -151,7 +117,6 @@ export async function traceWorkEntryRemoval(options: {
     'data',
   );
 
-  // Sessions and active work.
   const sessions = options.sessions ?? ['chat-1'];
   jest.spyOn(SessionManager, 'getActiveSessionInfos').mockImplementation(() => {
     if (faults.sessionList) throw faults.sessionList;
@@ -185,8 +150,6 @@ export async function traceWorkEntryRemoval(options: {
         );
     });
 
-  // The chat queue half: the real one, its commit and rollback recorded.
-  const daemonRoute = route === 'daemon';
   jest
     .spyOn(ChatQueue, 'isMainChatQueueAdmitted')
     .mockReturnValue(!daemonRoute && options.mainQueue !== false);
@@ -210,7 +173,6 @@ export async function traceWorkEntryRemoval(options: {
       };
     });
 
-  // The pinned chat scope route.
   let fences = 0;
   let captures = 0;
   const pinned = ScopeRoutes.createChatScopeRoute({
@@ -263,6 +225,7 @@ export async function traceWorkEntryRemoval(options: {
       }
       if (name === 'core.chat.scope.deletion.abort') {
         record('daemon.abort');
+        if (faults.daemonAbort) throw faults.daemonAbort;
         return {} as never;
       }
       if ('wipe' in params) {
@@ -324,7 +287,6 @@ export async function traceWorkEntryRemoval(options: {
     return Promise.resolve();
   });
 
-  // The layout-mode hold, the data hold and the telemetry drain.
   const modes = LayoutModes.panelLayoutModePersistenceStore;
   const suspend = modes.suspendForCleanup.bind(modes);
   jest
@@ -361,7 +323,6 @@ export async function traceWorkEntryRemoval(options: {
       return Promise.resolve();
     });
 
-  // Retention and the real capture.
   jest
     .spyOn(ArchiveRetention, 'resolveContainerRetentionDays')
     .mockImplementation(() => {
@@ -397,9 +358,6 @@ export async function traceWorkEntryRemoval(options: {
     }),
   );
 
-  // The stand-in cleanup records every option it is passed and keeps the two
-  // effects `disk()` reads: the chat state task (skipped once the archive
-  // wiped the chats) and the entry's data directory.
   jest
     .spyOn(WorktreeDataCleanup, 'cleanupPersistedWorktreeData')
     .mockImplementation(async (projectId, worktreeId, cleanup) => {
@@ -439,7 +397,6 @@ export async function traceWorkEntryRemoval(options: {
       return removeRow(projectId, id);
     });
 
-  // Past the commit point.
   jest
     .spyOn(LedgerLifecycle, 'notifyLedgerContainerArchived')
     .mockImplementation((_incarnation, { retained }) => {
@@ -461,11 +418,11 @@ export async function traceWorkEntryRemoval(options: {
     },
     releaseLocalScopeFence: () => {
       record('watcher.release');
-      return Promise.resolve();
+      return faults.watcherRelease
+        ? Promise.reject(faults.watcherRelease)
+        : Promise.resolve();
     },
   } as unknown as ReturnType<typeof Watchers.getAppAdvisorWatcherService>);
-  // The caller mocks the signal with a factory, and a namespace import of a
-  // factory mock is a per-file copy: spy on the module its importers share.
   jest
     .spyOn(
       jest.requireMock<typeof StructureSignal>(
@@ -540,6 +497,13 @@ export async function traceWorkEntryRemoval(options: {
       const liveChats = !(await chats.repository.scopeStorageMissing(scope));
       return { rows, archive, entryData, liveChats };
     },
-    dispose: () => chats.dispose(),
+    dispose: async (): Promise<void> => {
+      try {
+        await chats.dispose();
+      } finally {
+        if (!daemonRoute)
+          legacyW5StorageControls().setAgentHostInProcessForTest(false);
+      }
+    },
   };
 }

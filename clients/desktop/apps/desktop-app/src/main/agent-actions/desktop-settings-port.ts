@@ -14,12 +14,6 @@ import {
   type SendableBrowserWindow,
 } from '../lib/window-send';
 
-/**
- * What the port knows about the signed-in account. `organizationIds` is null
- * when the cached account carries no membership list, so organization routes
- * fail closed instead of trusting an absent list. It includes the personal
- * organization, which `/account` lists apart from the teams.
- */
 export type DesktopSettingsAccount =
   | { status: 'signed_in'; organizationIds: readonly string[] | null }
   | { status: 'signed_out' }
@@ -27,29 +21,16 @@ export type DesktopSettingsAccount =
 
 export interface DesktopSettingsPortDeps {
   readAccount(): Promise<DesktopSettingsAccount>;
-  /** The main window of the calling chat, or null when it has none. */
   getWindow(
     call: AgentActionCall<CanopyInjectedToolRuntime>,
   ): SendableBrowserWindow | null;
-  /**
-   * Account pages that work signed out. AI gateway does while its flag is
-   * on: signed out, it sets up this device's own gateway.
-   */
   opensSignedOut?(route: SettingsRoute): boolean;
 }
 
-/**
- * The account and memberships the main process already holds: the cached
- * cloud account (no network call). Unreadable secure storage is
- * `unavailable`; no account, a guest account, or an account without an id is
- * `signed_out`.
- */
 export async function readDesktopSettingsAccount(): Promise<DesktopSettingsAccount> {
   const read = await readCanopyCloudAccountWithStatus();
   if (read.status !== 'ok') return { status: 'unavailable' };
   const entry = read.entry;
-  // A partially written or legacy record can lack an id; treat it as signed
-  // out, as the workspace context service does.
   const rawId: unknown = entry?.account?.id;
   const accountId = typeof rawId === 'string' ? rawId.trim() : '';
   if (entry === null || isGuestAccount(entry) || accountId === '')
@@ -64,12 +45,6 @@ export async function readDesktopSettingsAccount(): Promise<DesktopSettingsAccou
   return { status: 'signed_in', organizationIds };
 }
 
-/**
- * `settings.open` on desktop: verify the account and, for an organization
- * route, that the organization is one of the account's current memberships,
- * then ask the calling chat's main window to open the route. Nothing opens
- * when membership cannot be determined or when the window is gone.
- */
 export function createDesktopSettingsPort(
   deps: DesktopSettingsPortDeps,
 ): AgentSettingsPort<CanopyInjectedToolRuntime> {

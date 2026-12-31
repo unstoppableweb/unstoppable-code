@@ -1,16 +1,3 @@
-/**
- * Shared release-path containment, Windows name-equivalence, per-output
- * ownership, and pure-JS link/reparse-point refusal helpers for Windows ARM64
- * CLI/daemon/archive builds and the pinned Node runtime cache.
- *
- * Named build-script limit: component-by-component `lstatSync` checks refuse
- * pre-existing symlinks, Windows directory junctions, non-regular entries, and
- * unowned paths before each read, write, rename, or prune, and do not protect
- * against concurrent filesystem changes by an actor who already has write
- * access to the checkout (no privilege is gained because that actor can modify
- * the build script itself). This limit is separate from the existing cached
- * Node check-to-use limit, and neither limit is expanded here.
- */
 import { createHash } from 'node:crypto';
 import {
   closeSync,
@@ -68,8 +55,6 @@ const OLLAMA_OWNED_NAMES = new Set([
   '.ollama-files.json',
 ]);
 
-// `code-graph` ownership covers every staged runtime package, Copilot SDK
-// included (CAN-10638).
 const CODE_GRAPH_MODULE_KEYS = Object.freeze(
   STAGED_RUNTIME_MODULES.map((name) => `node_modules/${name.toLowerCase()}`),
 );
@@ -115,11 +100,6 @@ export function sha256Bytes(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-/**
- * Canonical Windows name-equivalence key for collision and ownership checks:
- * normalized slash separators, stripped trailing dots/spaces per segment, and
- * ASCII case-folding.
- */
 export function windowsNameEquivalenceKey(relativeName) {
   if (typeof relativeName !== 'string') return '';
   return relativeName
@@ -129,11 +109,6 @@ export function windowsNameEquivalenceKey(relativeName) {
     .join('/');
 }
 
-/**
- * Validates a caller-supplied relative path beneath a trusted output root.
- * Rejects absolute paths, drive/ADS colons, NUL bytes, traversal segments,
- * trailing dots/spaces, and Windows reserved device names.
- */
 export function validateRelativeReleasePath(
   relativeName,
   label = 'release path',
@@ -344,12 +319,6 @@ function assertNotLinkOrNonDir(stat, path, label, manualClearDir = null) {
   }
 }
 
-/**
- * Resolves `(trustedRoot, role, relativeName)` without accepting pre-joined
- * paths, checking `trustedRoot` and every existing ancestor/leaf with
- * `lstatSync` to refuse symlinks, Windows directory junctions, and unexpected
- * entry types.
- */
 export function resolveOwnedReleasePath(
   trustedRoot,
   role,
@@ -619,11 +588,6 @@ export function readOwnedReleaseFile(
   };
 }
 
-/**
- * Walks an owned subtree, refusing every symlink, Windows directory junction,
- * or non-regular entry, and optionally capturing exact bytes + SHA-256 in a
- * single validated pass.
- */
 export function walkOwnedReleaseTree(
   trustedRoot,
   role,
@@ -704,11 +668,6 @@ export function walkOwnedReleaseTree(
   return { root: rootEntry, directories, files };
 }
 
-/**
- * Publishes already-validated bytes to a sibling temporary file inside the
- * verified destination directory, re-checks the temporary file's SHA-256
- * against `expectedSha256`, and atomically renames it into place.
- */
 export function publishOwnedBytes(
   trustedRoot,
   role,
@@ -730,7 +689,6 @@ export function publishOwnedBytes(
     );
   }
   const parsed = validateRelativeReleasePath(relativeName, label);
-  // Validate ownership and any existing ancestor/leaf before creating parent directories.
   resolveOwnedReleasePath(trustedRoot, role, parsed.normalized, {
     ...options,
     mustExist: false,
@@ -805,9 +763,7 @@ export function publishOwnedBytes(
     if (createdTemp) {
       try {
         rmSync(tmpPath, { force: true });
-      } catch {
-        // Never mask the primary publish failure with temporary cleanup errors.
-      }
+      } catch {}
     }
     throw releasePathError(
       error instanceof Error ? error.message : String(error),
@@ -816,11 +772,6 @@ export function publishOwnedBytes(
   }
 }
 
-/**
- * Removes an owned file or directory subtree after verifying that neither the
- * ancestors, the leaf, nor any descendant inside an owned directory is a
- * symlink or Windows directory junction.
- */
 export function removeOwnedReleasePath(
   trustedRoot,
   role,

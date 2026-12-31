@@ -24,17 +24,9 @@ interface CommandTriggerMatch {
 export interface UseSlashCommandsOptions<
   TCommand extends SlashCommandOption = SlashCommandOption,
 > {
-  /** Slash-command menu options to filter against the current trigger query. */
   commands: TCommand[];
-  /** True while the host is loading/discovering commands. */
   isDiscovering?: boolean;
-  /** Trigger characters; defaults to `['/']`. */
   triggerCharacters?: readonly SlashCommandTriggerCharacter[];
-  /**
-   * When false the hook never detects a trigger, so a host that owns the
-   * slash flow itself (desktop's composer menu) gets no second state machine
-   * over the same text and no key handling. Defaults to true.
-   */
   enabled?: boolean;
 }
 
@@ -42,29 +34,19 @@ export interface UseSlashCommandsResult<
   TCommand extends SlashCommandOption = SlashCommandOption,
 > {
   isOpen: boolean;
-  /** Stable identity for the current trigger text and range. */
   triggerKey: string | null;
-  /** Visible command rows; capped for typed searches until Show all. */
   filteredCommands: TCommand[];
-  /** Ranked rows hidden by the cap; Show all renders only when positive. */
   hiddenCount: number;
-  /** Every ranked row, for the `Show all N` label. */
   totalCount: number;
-  /** Expands the capped list and selects the first previously hidden row. */
   showAll: () => void;
-  /** True when keyboard selection is on Show all rather than a command. */
   isShowAllSelected: boolean;
-  /** The selected command row, or null when Show all is selected. */
   selectedCommand: TCommand | null;
   namespace: string | null;
   backToCommands: () => void;
   selectedIndex: number;
-  /** Shares pointer selection with keyboard handling, including Show all. */
   setSelectedIndex: (index: number) => void;
   isDiscovering: boolean;
-  /** Handle keyboard events — returns true if the event was consumed. */
   onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => boolean;
-  /** Replaces the trigger range with the selected command's insertion text. */
   selectCommand: (cmd: TCommand) => void;
   close: () => void;
 }
@@ -114,9 +96,6 @@ export function getSlashCommandInsertText(
   cmd: SlashCommandOption,
   trigger: SlashCommandTriggerCharacter = '/',
 ): string {
-  // TODO(REG-2877): the fallback is Claude-shaped, but server-emitted rows
-  // always set `insertText`. Kept here when the portal composer's duplicate
-  // was folded onto this one, so the ticket keeps an anchor at the code.
   return cmd.insertText ?? `${trigger}${cmd.name} `;
 }
 
@@ -224,8 +203,6 @@ export function useSlashCommands<
   const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(
     null,
   );
-  // Expansion belongs to one trigger text and range, so any query change,
-  // retarget or close collapses the list again.
   const [expandedTriggerKey, setExpandedTriggerKey] = useState<string | null>(
     null,
   );
@@ -244,8 +221,6 @@ export function useSlashCommands<
 
   const isOpen = triggerKey !== null && dismissedTriggerKey !== triggerKey;
 
-  // Only an explicit `plugin:` prefix scopes the menu; a bare plugin name is
-  // an ordinary search ranked across the whole catalog.
   const namespace = useMemo(() => {
     const query = (triggerQuery ?? '').toLowerCase();
     return (
@@ -301,7 +276,6 @@ export function useSlashCommands<
     setSelectedIndex(Math.max(0, firstHidden));
   }, [triggerKey, hiddenCount, filteredCommands, ranked]);
 
-  // Show all is one extra navigable position after the command rows.
   const optionCount = filteredCommands.length + (hiddenCount > 0 ? 1 : 0);
   const clampedIndex = Math.min(selectedIndex, Math.max(0, optionCount - 1));
   const isShowAllSelected =
@@ -338,8 +312,6 @@ export function useSlashCommands<
         }
         case 'Enter':
         case 'Tab': {
-          // Enter expands Show all; Tab never activates it, but is consumed
-          // so the open menu stays put.
           e.preventDefault();
           if (e.key === 'Enter' && isShowAllSelected) showAll();
           return true;

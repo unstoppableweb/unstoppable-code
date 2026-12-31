@@ -19,11 +19,6 @@ import {
 } from '../subagent-copy';
 import { subagentStatusInk } from './SubagentStatusGlyph';
 
-// Shared display pieces for Claude Code workflow runs and phases: the
-// workflow glyph, agent counts under a run or phase, and the status texts
-// the tree cards, list rows, inspector and chat details all use.
-
-/** Agents under a workflow run or phase, by outcome. */
 export interface SubagentWorkflowCounts {
   readonly total: number;
   readonly done: number;
@@ -31,10 +26,6 @@ export interface SubagentWorkflowCounts {
   readonly live: number;
 }
 
-/**
- * Counts the agents below a run or phase node at any depth. Group nodes
- * (phases) are not agents and are never counted.
- */
 export function subagentWorkflowCounts(
   tree: SubagentTree,
   group: SubagentNode,
@@ -58,7 +49,6 @@ export function subagentWorkflowCounts(
   return { total, done, failed, live };
 }
 
-/** A run's phase nodes, in order. */
 export function subagentWorkflowPhases(
   tree: SubagentTree,
   run: SubagentNode,
@@ -69,11 +59,6 @@ export function subagentWorkflowPhases(
   });
 }
 
-/**
- * The phase a live run is working on: its first running phase, else its
- * first queued phase, else its last phase. Undefined for a run without
- * phases.
- */
 export function subagentWorkflowCurrentPhase(
   tree: SubagentTree,
   run: SubagentNode,
@@ -86,7 +71,6 @@ export function subagentWorkflowCurrentPhase(
   );
 }
 
-/** The workflow run a node belongs to: itself, or its nearest run ancestor. */
 export function subagentWorkflowRunOf(
   tree: SubagentTree,
   node: SubagentNode,
@@ -106,10 +90,6 @@ function phaseCountOf(run: SubagentNode, tree: SubagentTree): number {
   return run.workflow?.phaseCount ?? subagentWorkflowPhases(tree, run).length;
 }
 
-/**
- * A run's status line: `Running · 6 of 7 done`, `Done · 2 of 9 failed`, or
- * `Done · 9 agents`.
- */
 export function subagentWorkflowRunStatusLine(
   tree: SubagentTree,
   run: SubagentNode,
@@ -123,10 +103,6 @@ export function subagentWorkflowRunStatusLine(
   return `${word} · ${subagentWorkflowAgentCountLabel(counts.total)}`;
 }
 
-/**
- * A run card's third line: `Phase 3 of 3 · Consistency` while it runs,
- * `4 phases` once it ends. A run without phases names its agent count.
- */
 export function subagentWorkflowRunPhaseLine(
   tree: SubagentTree,
   run: SubagentNode,
@@ -151,7 +127,6 @@ export function subagentWorkflowRunPhaseLine(
   };
 }
 
-/** A run row's note: `6 of 7 done · phase 3 of 3`, or `9 agents · 4 phases`. */
 export function subagentWorkflowRunProgressNote(
   tree: SubagentTree,
   run: SubagentNode,
@@ -169,7 +144,6 @@ export function subagentWorkflowRunProgressNote(
   );
 }
 
-/** A phase's count: `2 of 2 done`, or `1 of 4 failed` when it lost agents. */
 export function subagentWorkflowPhaseCountLine(
   tree: SubagentTree,
   phase: SubagentNode,
@@ -180,7 +154,6 @@ export function subagentWorkflowPhaseCountLine(
     : subagentWorkflowDoneOfLabel(counts.done, counts.total);
 }
 
-/** The workflow glyph the chat's Workflow card uses, in its special ink. */
 export function SubagentWorkflowMark({
   size = 14,
 }: {
@@ -198,12 +171,6 @@ export function SubagentWorkflowMark({
   );
 }
 
-/**
- * A run's status in its status ink. A finished run that lost agents keeps
- * its status word but names the failures in the failed ink, so a run with
- * failures never reads as a clean success. `short` drops the progress
- * detail: `Running`, `Done`, `Done · 2 failed`.
- */
 export function SubagentWorkflowRunStatusText({
   tree,
   run,
@@ -238,7 +205,6 @@ export function SubagentWorkflowRunStatusText({
   );
 }
 
-/** A phase's count in its status ink, or the failed ink when it lost agents. */
 export function SubagentWorkflowPhaseCountText({
   tree,
   phase,
@@ -246,7 +212,6 @@ export function SubagentWorkflowPhaseCountText({
 }: {
   readonly tree: SubagentTree;
   readonly phase: SubagentNode;
-  /** Draws a clean count in tertiary ink, for captions beside a title. */
   readonly quiet?: boolean;
 }): JSX.Element {
   const failed = subagentWorkflowCounts(tree, phase).failed > 0;

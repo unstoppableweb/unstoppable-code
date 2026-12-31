@@ -9,7 +9,6 @@ import type { DiffStats } from '@canopy/desktop-shared/types';
 import { useCurrentUiStateReporter } from '@/hooks/useCurrentUiStateReporter';
 import { type WorktreeDeleteLabels } from '@canopy/ui-app';
 
-/** The row identity a removal confirmation was opened for. */
 export interface WorktreeArchiveConfirmationTarget {
   workspaceId: string;
   workspaceName: string;
@@ -26,19 +25,12 @@ export interface WorktreeRemovalConfirmDialogProps {
   hasLineChanges: boolean;
   stats?: DiffStats;
   archiveInProgress: boolean;
-  /** Removal cannot run (active session, split lock, identity drift). */
   blocked: boolean;
-  /** Suffix for the automation ids on a pinned row copy. */
   testIdSuffix?: string;
   onCancel: () => void;
   onConfirm: (deleteBranch: boolean) => void;
 }
 
-/**
- * Desktop's worktree removal confirmation: the shared dialog plus the App
- * Advisor UI-state report for the row being removed. Both the shared rail
- * host and the legacy worktree row render it.
- */
 export function WorktreeRemovalConfirmDialog({
   target,
   labels,
@@ -81,7 +73,7 @@ export function WorktreeRemovalConfirmDialog({
             : {}
           : undefined
       }
-      retentionSummary={labels.retentionSummary}
+      retentionSummary={labels.dialogSummary}
       retentionDetail={
         hasLocalWork ? labels.localWorkRetentionDetail : labels.retentionDetail
       }

@@ -24,9 +24,7 @@ import {
 } from './diagnostics';
 import {
   clearDeferredDerived,
-  completeDeferredCodeGraphDerived,
   recordDeferredDerived,
-  type CodeGraphDeferredDerivedResult,
 } from './deferred-derived';
 import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
@@ -112,7 +110,6 @@ import { resolveWorkflowActionEdges } from './resolve/workflow-action-resolver';
 import { resolveCallEdges } from './resolve/call-resolver';
 import { linkTests } from './resolve/test-linker';
 import { runFullResolutionDiff } from './resolve/full-resolution-diff';
-import type { ResolutionProjectionCounters } from './resolve/resolution-projection';
 import { CodeGraphQueryService } from './query/queries';
 import { CodeGraphBuildTimer } from './build-timings';
 import { isMissingPathError, isResourceExhaustionError } from './io-failure';
@@ -132,10 +129,6 @@ async function gitHeadFor(rootPath: string): Promise<string | null> {
   }
 }
 
-// Facts for a file too large to parse. Built without reading the file so we
-// never load an oversized (or >512MB, ERR_STRING_TOO_LONG) file into a string.
-// contentHash is null (unread), only the file symbol is stored, and there are
-// no edges.
 function buildOversizedFileFacts(input: {
   repoId: string;
   relativePath: string;
@@ -193,39 +186,26 @@ type FileExtractionTarget =
   | { kind: 'grammar'; grammar: CodeGraphEffectiveGrammar }
   | { kind: 'non-code'; extractorId: string };
 
-/** What a file the plan selected needs, decided before any read. */
 type PlannedFileWork =
-  /** No grammar or extractor claims the path. */
   | { kind: 'skip' }
-  /** Recorded without reading; see `buildOversizedFileFacts`. */
   | { kind: 'oversized'; extractorId: string }
   | { kind: 'extract'; target: FileExtractionTarget };
 
-/** A planned file once read and hashed, before the writer applies it. */
 type PreparedFileWork =
   | { kind: 'read-failed'; error: unknown }
   | { kind: 'unchanged' }
   | {
       kind: 'extract';
       job: FileExtractionJob;
-      /** Already running on a worker; in process, extraction waits for the writer. */
       extraction: Promise<FileExtractionResult> | undefined;
     };
 
-/** SQLite page cache for the build writer, in KiB (256 MiB). */
 const CODE_GRAPH_WRITER_CACHE_KIB = 262_144;
 
-/** Fewest files to extract before a build starts parse worker threads. */
 const PARSE_WORKER_MIN_FILES = 256;
-/** Files read ahead of the writer, at least, and per parse worker. */
 const PREPARE_WINDOW_MIN_FILES = 32;
 const PREPARE_WINDOW_PER_WORKER = 8;
 
-/**
- * Whether a batch replaces enough of a repository that rebuilding the symbol
- * search indexes once is cheaper than maintaining them file by file: a cold
- * build, or a reparse of at least half the repository's files.
- */
 function deferSymbolFtsForBatch(
   filesToParse: number,
   existingFiles: number,
@@ -233,16 +213,11 @@ function deferSymbolFtsForBatch(
   return filesToParse >= 64 && filesToParse * 2 >= existingFiles;
 }
 
-// Per-file result of the grammar/non-code processing helpers below: how the
-// caller's running `buildOrUpdate` counters should change. Files that cannot
-// be read after the scan return all-zero counters but explicitly mark content
-// verification incomplete so persisted freshness never overstates the build.
 interface FileProcessOutcome {
   parsed: number;
   skipped: number;
   unchanged: number;
   failures: number;
-  /** 1 when the file exists but could not be read; its prior facts stay. */
   unreadable: number;
   factsChanged: boolean;
   contentReadFailed: boolean;
@@ -263,11 +238,6 @@ const UNREADABLE_FILE_OUTCOME: FileProcessOutcome = {
   unreadable: 1,
 };
 
-/**
- * A file read after the scan failed. Only a missing path means it vanished
- * (the next build's scan removes it); any other error keeps its prior facts
- * and counts it unreadable. Resource exhaustion fails the build instead.
- */
 function failedReadOutcome(error: unknown): FileProcessOutcome {
   if (isResourceExhaustionError(error)) throw error;
   return isMissingPathError(error)
@@ -275,15 +245,10 @@ function failedReadOutcome(error: unknown): FileProcessOutcome {
     : UNREADABLE_FILE_OUTCOME;
 }
 
-/** Internal qualification mode; never persisted or exposed by a protocol. */
 export interface CodeGraphResolutionBuildOptions extends CodeGraphBuildOptions {
   resolutionMode?: 'full-reset' | 'full-diff';
 }
 
-/**
- * Strictly increasing per database, so successive builds (including
- * no-change builds within one millisecond) always get distinct stamps.
- */
 function nextLastBuildAt(previous: string | null): number {
   const prior = previous === null ? Number.NaN : Number(previous);
   const now = Date.now();
@@ -297,17 +262,11 @@ export class CodeGraphEngine {
     private readonly store: CodeGraphStore,
     private readonly runtime: CodeGraphParserRuntime,
     private readonly repositories: readonly CodeGraphRepositoryInput[],
-    // False when `runtime` was injected by the caller (see `open`'s
-    // `parserRuntime` option): `close()` must then NOT dispose it — ownership,
-    // and the responsibility to eventually dispose, stays with the injector.
     private readonly ownsRuntime: boolean,
     private readonly customLanguagesRootPath: string | undefined,
     private repositorySetChanged: boolean,
-    // Monotonic clock for build phase timings, and the WAL file they sample.
     private readonly now: () => number,
     private readonly walPath: string,
-    // Where large builds may extract files on worker threads; undefined
-    // keeps every extraction on this thread.
     private readonly parseWorkers:
       | { options: CodeGraphParseWorkerOptions; resourcesDir: string }
       | undefined,
@@ -316,58 +275,25 @@ export class CodeGraphEngine {
   }
 
   private readonly inProcessExtractor: CodeGraphFileExtractor;
-  /** The running build's worker pool, once a batch started one. */
   private activeExtractor: CodeGraphFileExtractor | undefined;
-  /** Files this build found changed by content, for starting the pool. */
   private filesNeedingExtraction = 0;
-  /**
-   * Identifies the running build attempt. A read that completes after its
-   * attempt ended (failed or finished) must neither start nor use a pool.
-   */
   private extractionAttempt: object | undefined;
 
-  /** The running build's timer, for per-file hash timing. */
   private activeTimer: CodeGraphBuildTimer | undefined;
-  private activeDeferredAnalyses = 0;
-  private lastResolutionProjectionCounters: ResolutionProjectionCounters | null =
-    null;
   private closed = false;
 
   public static async open(options: {
     dbPath: string;
     repositories: readonly CodeGraphRepositoryInput[];
     resourcesDir?: string;
-    // Root of the worktree checkout this graph covers. When provided, every
-    // build reads `<worktreeRootPath>/.canopy/code-graph/languages.json`
-    // (custom language config, Phase 6 Task 8); when the file does not exist
-    // that read is a single failed syscall — the zero-cost no-op path.
     worktreeRootPath?: string;
-    /** Root containing custom-language config/assets. Defaults to the scanned
-     * worktree root; base builds may point this at an immutable snapshot. */
     customLanguagesRootPath?: string;
-    // Optional caller-owned parser runtime to reuse instead of creating a
-    // fresh one. web-tree-sitter `Language` instances (loaded grammar wasm)
-    // have no `.delete()`, so a caller that opens many short-lived engines
-    // (e.g. impact/before-graph.ts, once per change-impact call) can inject a
-    // single shared runtime to avoid re-loading — and leaking — grammar wasm
-    // per engine. When injected, `close()` leaves it intact; the injector owns
-    // its lifetime. When omitted, this method creates its own runtime and
-    // disposes it on `close()`.
     parserRuntime?: CodeGraphParserRuntime;
-    /** Monotonic clock for build phase timings; tests inject one. */
     now?: () => number;
-    /**
-     * Lets large builds extract files on worker threads that load this
-     * script (see `serveCodeGraphParseWorkerIfWorkerThread`). Without it,
-     * every file is extracted on the calling thread.
-     */
     parseWorkers?: CodeGraphParseWorkerOptions;
   }): Promise<CodeGraphEngine> {
     const db = openCodeGraphDatabase(options.dbPath);
     try {
-      // Builds write large indexes in random key order (ids are hashes); a
-      // page cache sized for that working set avoids re-reading pages for
-      // most writes. It only bounds memory SQLite may use for this writer.
       db.exec(`PRAGMA cache_size = -${CODE_GRAPH_WRITER_CACHE_KIB};`);
       runCodeGraphMigrations(db);
       let engine: CodeGraphEngine | undefined = undefined;
@@ -412,9 +338,7 @@ export class CodeGraphEngine {
     } catch (error) {
       try {
         db.close();
-      } catch {
-        // Preserve the initialization failure; callers cannot use this engine.
-      }
+      } catch {}
       throw error;
     }
   }
@@ -423,26 +347,10 @@ export class CodeGraphEngine {
     return new CodeGraphQueryService(this.db);
   }
 
-  /** Test-only diagnostics, never persisted or exposed remotely. */
-  public getLastResolutionProjectionCounters(): ResolutionProjectionCounters | null {
-    return this.lastResolutionProjectionCounters;
-  }
-
-  // Every symbol in a repo's ENTIRE built graph (see
-  // `CodeGraphStore.listSymbols`'s comment) — a passthrough purely so
-  // external callers never need direct access to the private `store` field.
-  // Used by the before-graph builder (`impact/before-graph.ts`) to snapshot
-  // an ephemeral base-ref graph's full symbol set keyed by qualifiedName.
   public listSymbols(repoId: string): CodeGraphSymbolSummary[] {
     return this.store.listSymbols(repoId);
   }
 
-  /**
-   * Counts one file that missed the hash fast path and returns the extractor
-   * for it. Worker threads start once per build, only after enough files
-   * actually need extraction to pay their startup; custom grammars stay in
-   * process, where the runtime holds the grammar bytes this build validated.
-   */
   private extractorForNextJob(
     allowParseWorkers: boolean,
   ): CodeGraphFileExtractor {
@@ -461,11 +369,6 @@ export class CodeGraphEngine {
     return this.activeExtractor ?? this.inProcessExtractor;
   }
 
-  /**
-   * Applies one planned file's outcome to the store. Files are applied in
-   * plan order, so the single writer sees exactly the sequence a serial build
-   * produces, whatever thread extracted them.
-   */
   private async applyPlannedFile(input: {
     repoId: string;
     entry: ScannedSourceFile;
@@ -477,8 +380,6 @@ export class CodeGraphEngine {
   }): Promise<FileProcessOutcome> {
     const { repoId, entry, planned, prior, forceFullReparse } = input;
     if (planned.kind === 'oversized') {
-      // Never read an oversized (or >512MB, which throws ERR_STRING_TOO_LONG)
-      // file into a string just to discard it or misclassify the throw.
       if (
         !forceFullReparse &&
         prior?.parseStatus === 'skipped_too_large' &&
@@ -547,8 +448,6 @@ export class CodeGraphEngine {
     }
     const result = await (prepared.extraction ??
       (this.activeExtractor ?? this.inProcessExtractor).extract(prepared.job));
-    // Storage errors must reach the owned build transaction, not become
-    // extraction failures followed by a file-symbol-only replacement.
     this.store.replaceFileFacts(result.facts);
     return {
       parsed: 1,
@@ -561,12 +460,6 @@ export class CodeGraphEngine {
     };
   }
 
-  /**
-   * Starts reading and hashing one planned file. A worker pool also starts
-   * extracting it when its content changed; in process, extraction waits for
-   * the writer so it never competes with it. Nothing here writes to the
-   * store.
-   */
   private prepareFileWork(input: {
     repoId: string;
     entry: ScannedSourceFile;
@@ -579,7 +472,6 @@ export class CodeGraphEngine {
     const attempt = this.extractionAttempt;
     return fs.readFile(entry.absolutePath, 'utf8').then(
       (source): PreparedFileWork => {
-        // Nobody awaits a read whose attempt already ended.
         if (attempt === undefined || attempt !== this.extractionAttempt)
           return { kind: 'unchanged' };
         const contentHash = computeContentHash(source);
@@ -605,7 +497,6 @@ export class CodeGraphEngine {
         const extractor = this.extractorForNextJob(input.allowParseWorkers);
         const extraction =
           extractor.parallelism > 1 ? extractor.extract(job) : undefined;
-        // An aborted build may never await later prepared files.
         void extraction?.catch(() => undefined);
         return { kind: 'extract', job, extraction };
       },
@@ -613,11 +504,6 @@ export class CodeGraphEngine {
     );
   }
 
-  // Reads + validates the worktree's custom language config for ONE build
-  // (Phase 6 Task 8). No worktree root, or no config file, is the documented
-  // zero-cost no-op (a single failed readFile syscall in the latter case).
-  // A malformed config never fails the build — it degrades to a report whose
-  // one config-level diagnostic (index -1) surfaces in build warnings/status.
   private async resolveCustomLanguagesForBuild(): Promise<{
     report: CodeGraphCustomLanguagesReport | null;
     customGrammars: readonly CodeGraphGrammarDefinition[];
@@ -678,7 +564,6 @@ export class CodeGraphEngine {
           forcedFull.size > this.repositories.length
         )
           throw error;
-        // All publication rolled back. Retry only in a NEW owned transaction.
       }
     }
   }
@@ -687,10 +572,8 @@ export class CodeGraphEngine {
     options: CodeGraphInternalBuildOptions | undefined,
     forcedFullRepositoryIds: readonly string[],
   ): Promise<CodeGraphBuildResult> {
-    this.lastResolutionProjectionCounters = null;
     this.filesNeedingExtraction = 0;
     this.extractionAttempt = {};
-    // Phase timings observe the build; they never change what it does.
     const timer = new CodeGraphBuildTimer({
       db: this.db,
       now: this.now,
@@ -723,7 +606,6 @@ export class CodeGraphEngine {
           );
           const diagnostics = candidate?.getResult();
           if (diagnostics !== undefined && diagnostics !== null) {
-            this.lastResolutionProjectionCounters = diagnostics.projection;
             setMetadataValue(
               this.db,
               'resolution_candidate_diagnostics',
@@ -736,16 +618,12 @@ export class CodeGraphEngine {
           commitStartedAt = timer.now();
           return built;
         } catch (error) {
-          // End the attempt before the rollback, so reads still in flight
-          // can no longer start a pool.
           this.extractionAttempt = undefined;
           throw error;
         } finally {
           candidate?.close();
         }
       });
-      // Measured before the parse pool shuts down, so commit time is only
-      // the commit.
       commitMs =
         commitStartedAt === undefined ? 0 : timer.now() - commitStartedAt;
     } finally {
@@ -766,15 +644,10 @@ export class CodeGraphEngine {
     candidate?: ResolutionCandidateBuildSession,
   ): Promise<CodeGraphBuildResult> {
     const startedAt = Date.now();
-    // Read the portable projection before timer/metadata writes can alter the
-    // view. The outer build transaction keeps this read consistent with the
-    // facts later published below.
     const priorSummaryProjection = readCodeGraphSummaryProjectionFromDatabase(
       this.db,
     );
     const prepareStartedAt = timer.now();
-    // Read before this build writes anything: whether this database has ever
-    // completed a graph, for time to first graph.
     timer.begin(
       getMetadataValue(this.db, 'completed_build_at') === null &&
         getMetadataValue(this.db, 'last_build_at') === null,
@@ -811,10 +684,6 @@ export class CodeGraphEngine {
       }
     }
 
-    // Custom language config: read + validated once per build; the effective
-    // grammar list (built-ins + validated customs) and the scanner's custom
-    // extension set both derive from it. Persisted to graph metadata so
-    // `getStatus` reports the LAST build's outcome even from a fresh engine.
     const customLanguages = await this.resolveCustomLanguagesForBuild();
     const extractorChanged =
       getMetadataValue(this.db, 'extractor_version') !==
@@ -822,9 +691,6 @@ export class CodeGraphEngine {
     const customLanguagesChanged =
       getMetadataValue(this.db, 'custom_languages_fingerprint') !==
       customLanguages.fingerprint;
-    // The extractor or grammar configuration moves forward with this build, so
-    // every prior fact is stale: an unreadable file cannot keep its rows (its
-    // unchanged size/mtime would later hide that it was never reparsed).
     const configurationChanged = extractorChanged || customLanguagesChanged;
     const forceFullReparse =
       configurationChanged || options?.forceReparse === true;
@@ -868,10 +734,6 @@ export class CodeGraphEngine {
         excludedFiles: 0,
         examples: [],
       };
-      // Listed files that exist but could not be stat'ed: they keep their
-      // facts (they are not removed) and count as unreadable, unless the
-      // extractor configuration changed (then they are removed and re-added
-      // once readable).
       const unreadablePaths = new Set<string>();
       const scanned = await enumerateSourceFiles(repository.rootPath, {
         customExtensions,
@@ -946,12 +808,6 @@ export class CodeGraphEngine {
               : { kind: 'non-code', extractorId },
         };
       });
-      // Files whose facts this repository's batch actually replaced or
-      // removed. Once they are most of the repository (a cold build, a forced
-      // or extractor-version reparse), the symbol search indexes are rebuilt
-      // once at the end instead of maintained per file. Counting only real
-      // replacements keeps stat-only changes (a branch switch and back) on
-      // the per-file path.
       let factsReplaced = 0;
       const deferSymbolFtsOnceLarge = (pendingRemovals: number): void => {
         if (
@@ -967,12 +823,9 @@ export class CodeGraphEngine {
       ): boolean =>
         forceFullReparse ||
         (options?.verifyContent === true && prior?.parseStatus === 'failed');
-      // Reads, hashes and extraction run ahead of the writer in a bounded
-      // window; outcomes are applied strictly in plan order below.
       const prepared = new Map<number, Promise<PreparedFileWork>>();
       let nextToPrepare = 0;
       for (const [index, entry] of plan.toParse.entries()) {
-        // The window widens once a worker pool has started.
         const window = Math.max(
           PREPARE_WINDOW_MIN_FILES,
           (this.activeExtractor?.parallelism ?? 1) * PREPARE_WINDOW_PER_WORKER,
@@ -1025,8 +878,6 @@ export class CodeGraphEngine {
         filesUnchanged += outcome.unchanged;
         parseFailures += outcome.failures;
         filesUnreadable += outcome.unreadable;
-        // A read failure keeps prior facts, except under a changed extractor
-        // configuration, where they are stale (see `configurationChanged`).
         if (outcome.unreadable > 0 && configurationChanged)
           toRemove.push(entry.relativePath);
         factsChanged ||= outcome.factsChanged;
@@ -1038,8 +889,6 @@ export class CodeGraphEngine {
         if (outcome.contentReadFailed)
           candidate?.markGlobal(repository.repoId, 'content-read-failed');
         contentVerificationIncomplete ||= outcome.contentReadFailed;
-        // File processing excluding the time it waited for its read and hash
-        // and its separately measured FTS work.
         timer.add(
           'parse',
           timer.now() -
@@ -1073,9 +922,6 @@ export class CodeGraphEngine {
     const derivedNeedsRefresh =
       computeDerived &&
       (factsChanged || getMetadataValue(this.db, 'derived_at') === null);
-    // Deferral moves derived analysis and its diagnostics out of this
-    // transaction (see deferred-derived.ts); only a build that would run
-    // them defers.
     const deferDerived = derivedNeedsRefresh && options?.deferDerived === true;
     const derived: CodeGraphDerivedRepoStats[] = [];
     if (candidate !== undefined && candidate.needsResolution(factsChanged))
@@ -1090,19 +936,13 @@ export class CodeGraphEngine {
       candidate === undefined &&
       options?.resolutionMode === 'full-diff'
     ) {
-      this.lastResolutionProjectionCounters = runFullResolutionDiff(
-        this.db,
-        this.store,
-        this.repositories,
-        timer,
-      );
+      runFullResolutionDiff(this.db, this.store, this.repositories, timer);
     }
     if (
       factsChanged &&
       candidate === undefined &&
       options?.resolutionMode !== 'full-diff'
     ) {
-      // Shared post-processing: identical for full builds and incremental updates.
       timer.measure('resetMs', () => {
         this.store.resetResolutions();
         this.store.nullDanglingEdgeTargets();
@@ -1122,12 +962,6 @@ export class CodeGraphEngine {
           `resolution_inputs:${repository.repoId}`,
           JSON.stringify(resolver.getInputFingerprints()),
         );
-        // Doc-link resolution runs after import-edge resolution (so any future
-        // shared-target-resolution refactor stays consistent with the
-        // "code first, then docs" order) and before call resolution — call
-        // binding only ever looks at CALLS/REFERENCES edges, so the relative
-        // order between doc-link and call resolution is not actually
-        // load-bearing, but is fixed here for a single documented pass order.
         timer.measure('configExtendsMs', () =>
           resolveConfigExtendsEdges({
             store: this.store,
@@ -1142,20 +976,9 @@ export class CodeGraphEngine {
             rootPath: repository.rootPath,
           }),
         );
-        // IPC resolution runs after doc-link and before call resolution, same
-        // "fixed for one documented pass order" reasoning as above: it only
-        // touches IPC_HANDLES/IPC_INVOKES edges, which no other resolver in
-        // this pipeline reads or writes, so the ordering relative to its
-        // neighbors is not load-bearing either.
         timer.measure('ipcMs', () =>
           resolveIpcEdges({ store: this.store, repoId: repository.repoId }),
         );
-        // Workflow-action resolution runs after IPC resolution and before call
-        // resolution, same "fixed for one documented pass order" reasoning as
-        // its neighbors above: it only touches USES_PIPELINE_ACTION edges
-        // (workflow_job source, action.yml/action.yaml file-symbol target)
-        // that no other resolver in this pipeline reads or writes, so its
-        // position relative to its neighbors is not load-bearing either.
         timer.measure('workflowActionsMs', () =>
           resolveWorkflowActionEdges({
             store: this.store,
@@ -1180,8 +1003,6 @@ export class CodeGraphEngine {
         'testsMs',
       );
     }
-    // Store fact writers maintain trusted file projections. Repair legacy or
-    // cold mappings once even when no source facts changed.
     const mappingRepairNeeded = !isSymbolFtsMappingTrusted(this.db);
     if (mappingRepairNeeded) {
       timer.measure('fts', () => rebuildSymbolFts(this.db));
@@ -1197,20 +1018,6 @@ export class CodeGraphEngine {
     );
     setMetadataValue(this.db, 'last_build_at', String(lastBuildAt));
 
-    // Derived analysis (communities + flows) runs after every resolver pass
-    // and the FTS rebuild above, on the fresh post-resolution graph. Gated on
-    // `computeDerived` (default TRUE for every real build) so the one caller
-    // that opts out -- impact/before-graph.ts's ephemeral scoped rebuild --
-    // never pays this cost. `computeDerivedForRepo` itself yields once
-    // between its two O(graph) analysis stages (see analysis/derived.ts's
-    // module comment); by the time each iteration's `await` resolves, the
-    // event loop has already had a turn, so this loop does not need its own
-    // additional per-repo yield on top of that.
-    // Changed facts invalidate any previously recorded derived freshness even
-    // when this caller opted out of derived work or every analysis fails. A
-    // later normal build can then repair the derived tables on an otherwise
-    // zero-mutation pass. Snapshot import uses the same missing-marker
-    // contract after clearing its derived rows.
     if (factsChanged) {
       deleteMetadataValue(this.db, 'derived_at');
     }
@@ -1228,9 +1035,6 @@ export class CodeGraphEngine {
         ? priorSummaryProjection.projection
         : undefined;
     if (deferDerived) {
-      // Publish now: the graph is complete and searchable; communities,
-      // flows and diagnostics follow in `completeDeferredDerived`. Until
-      // then the earlier analysis is reported as stale.
       const diagnosticsStartedAt = timer.now();
       recordDeferredDerived({
         db: this.db,
@@ -1275,12 +1079,6 @@ export class CodeGraphEngine {
             }),
           );
         } catch (error) {
-          // Defensive total-guarantee: `computeDerivedForRepo` catches its
-          // own analysis failures, but its error-REPORTING path reads
-          // `getDerivedStats` from the store -- if THAT read throws too (a
-          // genuinely broken db handle), the rejection lands here instead
-          // of failing the whole build. Counts are hardcoded to 0 because
-          // the one honest source for them is exactly what just threw.
           derived.push({
             repoId: repository.repoId,
             computed: false,
@@ -1294,9 +1092,6 @@ export class CodeGraphEngine {
           });
         }
       }
-      // Only stamp `derived_at` when at least one repository's derived
-      // analysis actually completed -- an all-failed build (every repo's
-      // analysis stage threw) must not claim derived data is fresh.
       if (derived.some((entry) => entry.computed)) {
         setMetadataValue(this.db, 'derived_at', String(Date.now()));
       }
@@ -1361,33 +1156,10 @@ export class CodeGraphEngine {
     });
   }
 
-  /**
-   * Runs the derived analysis a `deferDerived` build left pending, exactly
-   * as that build would have run it inline; a no-op when nothing is pending.
-   */
-  public async completeDeferredDerived(): Promise<CodeGraphDeferredDerivedResult> {
-    // Track every outstanding call without changing existing concurrency policy.
-    this.activeDeferredAnalyses += 1;
-    try {
-      return await completeDeferredCodeGraphDerived({
-        db: this.db,
-        store: this.store,
-        now: this.now,
-        ...(this.customLanguagesRootPath === undefined
-          ? {}
-          : { worktreeRootPath: this.customLanguagesRootPath }),
-      });
-    } finally {
-      this.activeDeferredAnalyses -= 1;
-    }
-  }
-
-  /** Synchronously repair metadata through this engine's existing idle writer. */
   public repairSummaryProjection(): BackfillCodeGraphSummaryProjectionResult {
     if (this.closed) return { state: 'error', classification: 'io' };
     if (
       this.activeTimer !== undefined ||
-      this.activeDeferredAnalyses > 0 ||
       hasActiveCodeGraphWriteTransaction(this.db)
     ) {
       return { state: 'error', classification: 'busy' };
@@ -1404,9 +1176,6 @@ export class CodeGraphEngine {
     const lastBuildRaw = getMetadataValue(this.db, 'last_build_at');
     const derivedAtRaw = getMetadataValue(this.db, 'derived_at');
     const derivedStats = this.store.getDerivedStats();
-    // '' is the persisted "last build saw no config" marker (see
-    // buildOrUpdate); parseCustomLanguagesReport degrades corrupt/legacy
-    // metadata to null rather than throwing out of a status read.
     const customLanguagesRaw = getMetadataValue(this.db, 'custom_languages');
     const customLanguages =
       customLanguagesRaw === null || customLanguagesRaw === ''
@@ -1436,23 +1205,12 @@ export class CodeGraphEngine {
 
   public close(): void {
     this.closed = true;
-    // Only dispose a runtime this engine created; an injected (caller-owned)
-    // runtime is left intact for the injector to keep reusing.
     if (this.ownsRuntime) {
       this.runtime.dispose();
     }
-    // A desktop read worker may keep a read-only connection open between
-    // requests, and any open connection stops this close from checkpointing
-    // and deleting the WAL. Empty it explicitly so a build's WAL, up to its
-    // whole transaction, never outlives the build. Without other connections
-    // the close below still removes the file. A reader mid-transaction can
-    // make this a partial checkpoint (it waits up to busy_timeout); that
-    // leaves the WAL as it was before this step, never wrong data.
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    } catch {
-      // Closing must not fail on a checkpoint; SQLite retries it later.
-    }
+    } catch {}
     this.db.close();
   }
 }

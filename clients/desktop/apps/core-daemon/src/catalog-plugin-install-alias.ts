@@ -13,18 +13,8 @@ import {
   CORE_CATALOG_SOURCE_INSTRUCTION_DEFINITIONS,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * CAN-9911 I3: the catalog install alias, `core.catalog.plugin.install`, on
- * the daemon. Its host is the T08 install service instance I1/I2 attach
- * (plugin-install-host.ts), so the alias, installExternal and installBuiltIn
- * share one queue, one D3 lock and one plugins-cache writer. Main keeps the
- * Portal presentation and the companion links. Until the host attaches, the
- * alias refuses hostUnattached before its operation ledger records anything.
- */
-
 const OP = 'core.catalog.plugin.install' as const;
 
-/** Attached late, with the install host; empty while unattached. */
 export type DaemonCatalogInstallHost = Partial<
   Pick<CoreCatalogHost, 'findPlugin' | 'installPlugin'>
 >;
@@ -34,7 +24,6 @@ const notHere = (): Promise<never> =>
 
 export function createDaemonCatalogPluginInstallAlias(options: {
   readonly host: DaemonCatalogInstallHost;
-  /** The daemon's operation ledger; main's owner session claims core.catalog. */
   readonly operations: OperationServicePort;
 }): RuntimeModule {
   const { host } = options;
@@ -69,7 +58,6 @@ export function createDaemonCatalogPluginInstallAlias(options: {
       queries: {},
       instructions: {
         [OP]: async (params, context) => {
-          // Only main's proven peer, which keeps the Portal effects.
           if (
             !context.caller.grants.includes(
               CORE_CATALOG_PLUGIN_WRITE_GRANTS.local,

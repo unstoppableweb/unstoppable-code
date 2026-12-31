@@ -10,20 +10,9 @@ import {
   writeInlineAttachment,
   type ProjectedTranscript,
 } from './chat-projection';
-import type { OpenCodeMessageRow } from './opencode-store';
-
-/**
- * Projects an OpenCode session's `session_message` rows into Canopy's
- * persisted chat shape, with the same blocks the Codex projection writes:
- * user text, assistant text, reasoning as a collapsed thinking block, and
- * tool calls with their results. A completed context compaction becomes a
- * system note carrying its summary. User files that are inline data URLs are
- * written through the Claude attachment extractor; anything else is named in
- * a note rather than fetched.
- */
+import type { OpenCodeMessageRow } from '@canopy/core-runtime/node/external-projects/opencode-store';
 
 export interface OpenCodeProjectionOptions {
-  /** The destination chat's attachments directory. */
   attachmentsDir: string;
 }
 
@@ -108,7 +97,6 @@ function toolContentText(content: unknown): string {
     .join('\n');
 }
 
-/** The messages one `content[]` item renders as; an incomplete item renders as none. */
 function contentMessages(
   item: unknown,
   id: (index: number) => string,
@@ -157,7 +145,6 @@ function contentMessages(
       }),
     ];
   }
-  // Still streaming or running when the store was copied: the call, no result.
   return [use];
 }
 

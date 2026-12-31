@@ -1,9 +1,3 @@
-/**
- * Loaded with `node --import` into the CAN-7176 child chat writer, before its
- * TypeScript loader. The child runs outside Electron, so `electron` resolves
- * to the Jest mock. The real electron package is refused before it loads:
- * requiring it from plain Node unpacks the Electron binary into node_modules.
- */
 import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
 

@@ -71,49 +71,30 @@ export type BackgroundProcessKind = 'agent' | 'bash' | 'task' | 'workflow';
 
 export interface BackgroundProcess {
   id: string;
-  /**
-   * Stopped because a read of its paired computer's live tasks no longer
-   * listed it, not by a transcript result: a later read can run it again
-   * (CAN-8927).
-   */
   stoppedByRead?: true;
-  /** Created by such a read, with no transcript row: the paired cap may drop it. */
   createdByRead?: true;
-  /**
-   * A read created it and its transcript has since started it: the cap on
-   * rows a read created leaves it (CAN-9401).
-   */
   transcriptStarted?: true;
   chatId: string;
   toolUseId: string;
   taskId?: string;
-  /** Output-poller key when the launch receipt and provider task ids differ. */
   outputTaskId?: string;
   toolName: string;
   kind: BackgroundProcessKind;
   description: string;
-  /** Safe, bounded label that may be projected to App Advisor. */
   advisorDescription?: string;
   command?: string;
   prompt?: string;
   status: BackgroundProcessStatus;
   startedAt: number;
   updatedAt: number;
-  /**
-   * When the process last became completed, failed or stopped. Unlike
-   * `updatedAt`, output the poller drains after the end never moves it.
-   */
   endedAt?: number;
   summary?: string;
   lastDescription?: string;
   outputFile?: string;
   outputLines: string[];
   canStop: boolean;
-  /** Workflow run id (`wf_...`) parsed from the Workflow tool receipt. */
   runId?: string;
-  /** Absolute `<session>/subagents/workflows/<runId>` dir from the receipt. */
   transcriptDir?: string;
-  /** Absolute workflow script path from the receipt. */
   scriptFile?: string;
 }
 
@@ -130,7 +111,6 @@ export interface WorkflowAgentProgress {
   agentId: string;
   agentType: string;
   model?: string;
-  /** Free-form SDK state, e.g. 'queued' | 'running' | 'done' | 'error'. */
   state: string;
   lastToolName?: string;
   lastToolSummary?: string;
@@ -139,11 +119,8 @@ export interface WorkflowAgentProgress {
   tokens?: number;
   toolCalls?: number;
   durationMs?: number;
-  /** Epoch ms the agent started, when known. */
   startedAt?: number;
-  /** Epoch ms the agent settled (done or failed), when known. */
   settledAt?: number;
-  /** Provider error text for a failed agent. */
   error?: string;
 }
 
@@ -160,12 +137,7 @@ export interface WorkflowRunState {
   phases: WorkflowPhaseInfo[];
   agents: WorkflowAgentProgress[];
   result?: string;
-  /** Epoch ms the run started, when known. */
   startedAt?: number;
-  /**
-   * Live reads only: the latest modification time of the run's journal and
-   * agent transcripts, so a host can tell a quiet run from an abandoned one.
-   */
   lastActivityAt?: number;
 }
 
@@ -174,10 +146,6 @@ export interface ActivityReadWorkflowRunRequest {
   runId: string;
 }
 
-/**
- * A chat's workflow run by ids only (CAN-8572): the host finds its transcript
- * dir in that chat's own launch receipt, so no path crosses the session.
- */
 export interface ActivityReadChatWorkflowRunRequest {
   projectId: string;
   worktreeId: string;
@@ -185,10 +153,6 @@ export interface ActivityReadChatWorkflowRunRequest {
   runId: string;
 }
 
-/**
- * A chat's workflow agent's transcript by ids only (CAN-9219): the run's dir
- * comes from that chat's own launch receipt, as for its run.
- */
 export interface ActivityReadChatWorkflowAgentTranscriptRequest extends ActivityReadChatWorkflowRunRequest {
   agentId: string;
 }
@@ -200,17 +164,8 @@ export interface ActivityReadWorkflowAgentTranscriptRequest {
 
 export interface ActivityReadWorkflowAgentTranscriptResponse {
   lines: string[];
-  /** True when earlier transcript lines were left out of `lines`. */
   truncated?: boolean;
-  /**
-   * Set, with no lines, when another computer's redacted transcript ends in
-   * a record longer than a paired window takes (CAN-9791).
-   */
   tooLarge?: true;
-  /**
-   * The agent's first task message, read from the start of its transcript and
-   * capped at 64 KiB, so it is available even when `lines` is a tail.
-   */
   initialPrompt?: string;
 }
 
@@ -274,13 +229,6 @@ export interface ActivityLiveBgTasksRequest {
   worktreeId: string;
 }
 
-/**
- * Main-process view of one chat's live background tasks. `sessionActive` is
- * whether a provider session currently exists for the chat; `liveTasks` is
- * the SDK `background_tasks_changed` level set (REPLACE semantics) merged with
- * the `task_started`/`task_notification` edge stream for that session's
- * current CLI process. Absent chats have no live session.
- */
 export interface ActivityLiveBgTask {
   taskId: string;
   toolUseId?: string;
@@ -297,9 +245,7 @@ export interface ActivityLiveBgTask {
     toolUses?: number;
     durationMs?: number;
   };
-  /** False when Canopy cannot stop the task through its provider (Codex). */
   stoppable?: false;
-  /** A workflow's `wf_` run id, from its launch receipt (CAN-9441). */
   runId?: string;
 }
 
@@ -312,12 +258,6 @@ export interface ActivityLiveBgTasksResponse {
   chats: Record<string, ActivityLiveBgTasksChatState>;
 }
 
-/**
- * Pushed by main whenever one chat's live task set changes. Absolute state:
- * it replaces whatever the renderer knew for the chat, so replaying it is
- * safe. `sessionActive: false` (with no tasks) means the chat has no live
- * provider session.
- */
 export interface ActivityLiveBgTasksChangedEvent extends ActivityLiveBgTasksChatState {
   projectId: string;
   worktreeId: string;
@@ -333,20 +273,12 @@ export interface ActivityReadFullOutputResponse {
   truncated: boolean;
 }
 
-/**
- * A task's output by its ids alone, from the file the host's provider
- * recorded (CAN-8752): the tail, or the complete lines after `fromOffset`.
- */
 export interface ActivityReadTaskOutputRequest {
   projectId: string;
   worktreeId: string;
   chatId: string;
   taskId: string;
   fromOffset?: number;
-  /**
-   * The `generation` `fromOffset` came with. Another file under the task
-   * reads from its start, with `reset` (CAN-9783).
-   */
   generation?: string;
 }
 
@@ -355,15 +287,9 @@ export type ActivityReadTaskOutputResponse =
       status: 'ok';
       lines: string[];
       nextOffset: number;
-      /** The file is shorter than `fromOffset`; `lines` is its tail. */
       reset: boolean;
-      /** Output was left out before the tail, or waits past `nextOffset`. */
       truncated: boolean;
-      /** The task ended and this reply reaches the end of its output. */
       done: boolean;
-      /**
-       * The output file read, opaque; absent from older hosts (CAN-9783).
-       */
       generation?: string;
     }
   | { status: 'not_found' };
@@ -404,13 +330,11 @@ export type TrackedPlansUpdatedEvent =
       projectId: string;
       worktreeId: string;
       plan: TrackedPlanData;
-      /** Absent on legacy senders and treated as an upsert. */
       change?: 'upsert';
     }
   | {
       projectId: string;
       worktreeId: string;
-      /** Removal stays addressable when the deleted plan cannot be read. */
       planId: string;
       plan?: TrackedPlanData;
       change: 'remove';
@@ -456,7 +380,6 @@ export interface ActivityPanelApi {
   readFullOutput(
     request: ActivityReadFullOutputRequest,
   ): Promise<ActivityReadFullOutputResponse>;
-  /** A task's output by its ids, from the host's own record (CAN-8752). */
   readTaskOutput(
     request: ActivityReadTaskOutputRequest,
   ): Promise<ActivityReadTaskOutputResponse>;
@@ -478,7 +401,6 @@ export interface ActivityPanelApi {
   getTurnFileDiff(request: TurnFileDiffRequest): Promise<TurnFileDiffResponse>;
   plans: {
     list(request: TrackedPlanListRequest): Promise<TrackedPlanData[]>;
-    /** `list`, with the stored records it left out (CAN-6666). */
     listWithSkipped(
       request: TrackedPlanListRequest,
     ): Promise<TrackedPlanListWithSkippedResult>;
@@ -495,7 +417,6 @@ export interface ActivityPanelApi {
     share(
       request: ShareTrackedPlanRequest,
     ): Promise<ShareOperationResult<TrackedPlanData | null>>;
-    /** Stop sharing a plan (CAN-5904); the answered plan has no `share`. */
     unshare(
       request: UnshareTrackedPlanRequest,
     ): Promise<ShareOperationResult<TrackedPlanData | null>>;

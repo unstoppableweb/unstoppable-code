@@ -1,5 +1,3 @@
-// Worktree chat hydration lifecycle: load/replay tracking, idle unload,
-// and hydration-preserving merges. Owns the hydration tracking registries.
 import { activeChatSelection } from './active-chat-selection';
 import type {
   ChatEvent,
@@ -15,6 +13,10 @@ import { relabelFileTabs } from './persisted-tabs';
 import { resolveTabProviderType } from './tab-utils';
 import { blockedPersistenceKeys } from './persistence';
 import { chatStoreApi } from './store-ref';
+import {
+  owedTabCreationState,
+  pendingTabCreation,
+} from './pending-tab-creation';
 import { chatBackendFor } from './backend';
 import { isCloudTaskDeleted } from './web-core/task-deletions';
 import { registerPairedTeardown } from '@/lib/paired-teardown';
@@ -176,20 +178,15 @@ export function shouldPreserveCurrentChatTabDuringHydration(
   return false;
 }
 
-// Tracks in-flight loadTabs calls to prevent duplicate concurrent loads
 export const loadingKeys = new Set<string>();
 
 export const hydratedKeys = new Set<string>();
 
-/** Revisioned scopes installed without a loader's one-time setup (display
- * enrichment and approval recovery), as by a prefetch or refresh. The next
- * load of the scope runs it. */
 export const revisionedSetupPendingKeys = new Set<string>();
 
-/** Scopes hydrated for a prefetch: an empty scope's starter chat and the
- * snapshot's auto-archives wait for a load, so a hover never writes stored
- * state. */
 export const speculativeHydrationKeys = new Set<string>();
+
+export const emptyBadgeReads = new Map<string, boolean>();
 
 export const CHAT_HYDRATION_CONCURRENCY = 4;
 
@@ -240,23 +237,37 @@ export function discardPendingHookPlaceholder(
 export async function waitForWorktreeHydration(
   key: string,
   timeoutMs = 10_000,
+  onIdle?: () => Promise<void> | undefined,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  // Revisioned hydration records the key as soon as its snapshot installs,
-  // before post-hydration work (including canonical starter-tab creation)
-  // completes. The loading key is the actual ownership/lifecycle boundary;
-  // waiting only until `hydratedKeys` contains the scope lets first-click
-  // commands race that unfinished canonicalization.
   while (loadingKeys.has(key)) {
-    if (Date.now() >= deadline) {
-      return;
-    }
-    await delay(25);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    await delay(Math.min(25, remaining));
+  }
+  if (!onIdle || Date.now() >= deadline) return;
+  const setup = onIdle();
+  if (setup) await waitForHydrationSetup(setup, deadline);
+}
+
+export async function waitForHydrationSetup(
+  setup: Promise<void>,
+  deadline: number,
+): Promise<void> {
+  if (!Number.isFinite(deadline)) return setup;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      setup,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-/** An eager composer is usable before its canonical tab exists. Capture its
- * identity and hold host mutations until that same tab has been created. */
 export function pendingEagerChatCreation(target: {
   projectId: string;
   worktreeId: string;
@@ -275,12 +286,24 @@ export function pendingEagerChatCreation(target: {
       );
       if (!current || state.chatStateSync[key]?.phase !== 'live') return false;
 
-      if (current.pendingInitialCreation) {
-        // A rejected or transport-failed hydration attempt deliberately keeps
-        // this marker so canonical refreshes preserve the provisional tab.
-        // Re-drive creation from the next action instead of leaving that action
-        // permanently blocked. `ensureWorktreeHasChatTab` registers this retry,
-        // so concurrent sends and settings changes coalesce on one command.
+      if (
+        current.pendingInitialCreation &&
+        owedTabCreationState(
+          target.projectId,
+          target.worktreeId,
+          target.chatId,
+        ) !== undefined
+      ) {
+        await pendingTabCreation(
+          target.projectId,
+          target.worktreeId,
+          target.chatId,
+        );
+        state = chatStoreApi().getState();
+        current = state.worktreeChats[key]?.tabs.find(
+          (entry) => entry.id === target.chatId,
+        );
+      } else if (current.pendingInitialCreation) {
         await state.ensureWorktreeHasChatTab(target);
         state = chatStoreApi().getState();
         current = state.worktreeChats[key]?.tabs.find(
@@ -366,13 +389,12 @@ export function clearWorktreeHydrationState(key: string): void {
   hydratedKeys.delete(key);
   revisionedSetupPendingKeys.delete(key);
   speculativeHydrationKeys.delete(key);
+  emptyBadgeReads.delete(key);
   hydrationLastTouchedAt.delete(key);
   pendingHydrationEvents.delete(key);
   replayingHydrationKeys.delete(key);
 }
 
-// A torn-down paired computer's pushes held for its load, and its load
-// marks, go with its chats (CAN-8307).
 registerPairedTeardown('chat hydration', (drops) => {
   const keys = new Set([
     ...loadingKeys,
@@ -413,14 +435,6 @@ export function pendingRecordsIncludeWorktree(
   return false;
 }
 
-/**
- * Whether the worktree named by `key` has any ACTIONABLE (unanswered) pending
- * question. Answered records are retained/hydrated for projection but must not
- * pin a worktree in memory — a worktree whose only remaining questions are
- * answered can still idle-unload. Distinct from the generic
- * {@link pendingRecordsIncludeWorktree} (used for `pendingPlanExits`), which
- * ignores `answeredAt`.
- */
 export function actionablePendingQuestionsIncludeWorktree(
   pendingQuestions: Record<string, PendingQuestion>,
   key: string,
@@ -456,8 +470,6 @@ export function shouldKeepWorktreeChatHydrated(
   key: string,
   chatState: WorktreeChatState,
 ): boolean {
-  // A cloud task deleted elsewhere can't be read again: its kept chat stays
-  // until the person starts a new chat with it or discards it (CAN-6614).
   const scope = parseWorktreeChatKey(key);
   if (scope !== null && isCloudTaskDeleted(scope)) return true;
   const shown = activeChatSelection(state);
@@ -608,9 +620,6 @@ export function saveIdleWorktreeChatCandidate(
     return false;
   }
 
-  // The canonical state already lives in main, so unloading the read-only
-  // projection never writes a renderer snapshot back — the scope is simply
-  // released and rehydrates from the canonical snapshot on the next visit.
   return true;
 }
 

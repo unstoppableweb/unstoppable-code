@@ -12,16 +12,8 @@ import {
 import type { UnifiedPluginEntry } from '@canopy/ui-shared/lib/unified-plugin-entry';
 import { useSetUpHarnesses } from './useSetUpHarnesses';
 
-/** Offers dismissed with Not now in this window, until the app restarts. */
 const dismissedOfferKeys = new Set<string>();
 
-/**
- * New Customize (CAN-6817): offers to add existing installs to harnesses set
- * up after they were added, and adds them after one confirmation through
- * the same calls one Add makes, in catch-up mode so every result already
- * recorded is kept. `undefined` state: nothing to offer, it was dismissed,
- * or the host cannot add.
- */
 export function useHarnessCatchUp(options: {
   readonly enabled: boolean;
   readonly entries: readonly UnifiedPluginEntry[];
@@ -44,9 +36,6 @@ export function useHarnessCatchUp(options: {
         : undefined,
     [canAdd, enabled, entries, setUp],
   );
-  // Not now hides this offer until the app restarts, across visits to
-  // Customize (the page unmounts in between); a different set of harnesses
-  // is a new offer.
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(
     () => new Set(dismissedOfferKeys),
   );
@@ -93,17 +82,11 @@ export function useHarnessCatchUp(options: {
   return { state: { kind: 'offer', offer }, add, dismiss };
 }
 
-/**
- * Adds each target's missing harnesses, one item at a time, and reads what
- * each harness did from the record it answers with. One item that fails
- * does not stop the rest; it is reported with why.
- */
 async function addToHarnesses(
   targets: readonly HarnessCatchUpTarget[],
   cannotAdd: readonly HarnessCatchUpNote[],
 ): Promise<{ added: number; notAdded: HarnessCatchUpNote[] }> {
   let added = 0;
-  // What compatibility rules out is listed with the rest, with why.
   const notAdded: HarnessCatchUpNote[] = [...cannotAdd];
   for (const target of targets) {
     try {

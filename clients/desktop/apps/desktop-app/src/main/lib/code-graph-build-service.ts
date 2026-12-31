@@ -32,11 +32,6 @@ import { readWorkspaceIndexEntry } from './sidebar-items';
 import { readWorkspaceConfig } from './workspace-persistence';
 import { resolveWorktreeCodeGraphRepositories } from './worktree-repo-entries';
 
-// Worktree graph generation lives in `@canopy/code-graph/host`. This module
-// composes it for Electron main: desktop paths and availability, seeds from
-// the published base graphs, the desktop schedulers, and local build
-// diagnostics.
-
 export { worktreeQueuePriority } from '@canopy/code-graph/host/worktree-build-service';
 
 function canonicalSourceByRepoId(
@@ -90,8 +85,6 @@ const service = createCodeGraphWorktreeBuildService({
       operation,
     ),
   scheduleFollowup: (projectId, worktreeId) => {
-    // Keep this dynamic to break the scheduler -> build-service circular
-    // dependency while still coalescing an edit-during-build follow-up.
     void import('./code-graph-scheduler')
       .then(({ scheduleCodeGraphFollowupBuild }) =>
         scheduleCodeGraphFollowupBuild({ projectId, worktreeId }),
@@ -103,7 +96,6 @@ const service = createCodeGraphWorktreeBuildService({
     clear: (key) => clearCodeGraphFirstRequest(key),
     at: (key) => codeGraphFirstRequestedAt(key),
   },
-  // The same report the daemon returns with its answer (CAN-5627).
   observe: ({ projectId, worktreeId, trigger }) =>
     createCodeGraphGenerationReporter(trigger, (report) =>
       recordCodeGraphGenerationReport({ projectId, worktreeId, report }),
@@ -115,13 +107,9 @@ export function runWorktreeCodeGraphBuild(input: {
   worktreeId: string;
   reason: CodeGraphBuildReason | 'tool-request' | 'manual';
   options?: CodeGraphBuildOptions;
-  /** Fingerprint already observed by the automatic scheduler immediately before this build. */
   observedFingerprint?: string;
-  /** How long the scheduler's fingerprint read took, when it supplied one. */
   observedFingerprintMs?: number;
-  /** Cancels the generation while it prepares, before its build queues. */
   signal?: AbortSignal;
-  /** Called once the generation's build is in the queue. */
   onQueued?: () => void;
 }): Promise<CodeGraphWorkerBuildResponse> {
   return service.run(input);

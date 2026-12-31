@@ -1,6 +1,5 @@
 import type { DelegationChildRow } from '@canopy/agent-transcript';
 
-/** Disposable sequence-to-byte lookup; committed rows may be finalized out of order. */
 export interface ChildStreamSequenceEntry {
   id: string;
   delegationSequence: number;

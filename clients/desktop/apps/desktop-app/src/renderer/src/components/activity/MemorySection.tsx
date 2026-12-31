@@ -37,7 +37,6 @@ export function MemorySection({
   onEmptyChange?: (empty: boolean) => void;
 }): JSX.Element {
   const chrome = useActivitySectionChrome();
-  // The card lists a few rows and grows with Show more; it scrolls as a whole.
   const inCard = useInActivityCard();
   const client = useDesktopLocalMemoryClient();
   const [syncView, setSyncView] = useState<MemorySyncPanelUiState | null>(null);
@@ -49,16 +48,10 @@ export function MemorySection({
     state.projects.find((candidate) => candidate.id === projectId),
   );
   const projectName = project?.name ?? 'This project';
-  // Private memory keeps this project's chats away from memories saved for
-  // every project, so its panel lists only the project's own.
   const privateMemory = project?.privateMemory === true;
-  // A Bot's page lists the Bot's own memory once main lists it (Bots on in
-  // Labs, core.memory.scopes.list), or keeps it when that list cannot be
-  // read; other pages read no Bot list at all.
   const scopeBots = useMemoryScopeBotsState(
     botIdForProjectId(projectId) === null ? null : client,
   );
-  // By name, so a registry read that changes nothing keeps the same list.
   const botName = memorySectionBotName(scopeBots, projectId);
   const scopes = useMemo<MemoryPanelScope[]>(
     () =>
@@ -84,7 +77,6 @@ export function MemorySection({
         }
       >
         <MemoryPanel
-          // A different project or Bot is a different list: start it fresh.
           key={memorySectionKey(scopes)}
           client={client}
           notify={notifyLocalMemory}

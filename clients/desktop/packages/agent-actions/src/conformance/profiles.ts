@@ -2,7 +2,6 @@ import { TRANSCRIPT_READ_ACTION_TYPES } from '../families/transcript-read/action
 import type { AgentActionHostCapabilities } from '../surface/capabilities';
 import { REFERENCE_HOST_CAPABILITIES } from './reference-host';
 
-/** The capability profiles the package runs the reference host under. */
 export const REFERENCE_HOST_PROFILES: Readonly<
   Record<string, AgentActionHostCapabilities>
 > = {

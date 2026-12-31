@@ -21,6 +21,7 @@ import {
   type TerminalSpawnRequest,
   type TerminalWindowConnectRequest,
   type TerminalWindowConnectResponse,
+  type TerminalWindowInputSettledRequest,
   type TerminalWindowReconnectRequest,
   type TerminalWindowRouteRequest,
   type TerminalWindowRouteResponse,
@@ -35,6 +36,7 @@ import {
   type ClaudeTerminalSyncTranscriptRequest,
   type ClaudeTerminalSyncTranscriptResponse,
 } from '@canopy/desktop-shared/types';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { recordBotTerminalInput } from '../bots/memory-session';
 import { isOwnAppWindowMainFrame } from '../bots/local-person-sender';
@@ -54,6 +56,7 @@ import {
   restoreTerminalForRenderer,
   resizeTerminal,
   spawnTerminalForRenderer,
+  TerminalServiceError,
   writeTerminal,
 } from '../services/terminal-service';
 import type {
@@ -82,6 +85,7 @@ import { assertNotSplitLocked } from '../services/split-lock-service';
 import { terminalPersistenceStore } from '../terminal/persistence';
 import { registerIpcHandler } from './register';
 import {
+  chatDriver,
   isTerminalReplyOnly,
   noteChatDriver,
 } from '../remote-control/host/chat-drivers';
@@ -98,7 +102,6 @@ import { resolveWorktreeCwd } from '../lib/resolve-worktree';
 import { isCoworkWorkspace } from '../lib/workspace-registry';
 import { buildStandaloneChatLinkTarget } from '../lib/standalone-link-target';
 
-/** A terminal that is not live, replayed from its record's history. */
 async function replayFromRecord(
   terminalId: string,
 ): Promise<TerminalAttachResponse> {
@@ -112,13 +115,11 @@ async function replayFromRecord(
         indexed.session.worktreeId,
         'attaching to a terminal',
       );
-    // An exited terminal main still holds replays from memory, not its seed.
     const history =
       workerTerminal.get(terminalId) === null
         ? terminalPersistenceStore.getPersistedTerminalHistory(terminalId)
         : null;
     const response = workerTerminal.replay(terminalId);
-    // Says whether the window holds the history: CAN-8024's repaint contract.
     return history === null ? response : { ...response, history };
   } finally {
     release();
@@ -167,19 +168,9 @@ function normalizeTerminalWindowAccessors(
 }
 
 let removeTerminalOutputDelivery: (() => void) | undefined;
-/** Set once a window is first admitted; until then main relays everything. */
 let admittedWindows: Pick<TerminalWindowAdmission, 'reads'> | undefined;
-/** Each admitted renderer, as the delivery filter's target names it. */
 const windowSendTargets = new WeakMap<object, IpcSendTarget>();
 
-/**
- * A daemon terminal's replay for a window (CAN-8072). One that reads it on
- * its own connection gets what main holds, nothing once main reads none of
- * its bytes, and streams the daemon's own replay from that `seq`. Any other
- * local window asks main to relay it, so main reads its bytes from then on.
- * A window taking it over on its own connection asks with `takeover` and
- * asks again without it if it can't (CAN-7051).
- */
 async function replayDaemonTerminal(
   daemon: RemoteTerminals,
   sender: IpcMainInvokeEvent['sender'] | undefined,
@@ -202,13 +193,6 @@ const isOutputPayload = (value: unknown): value is TerminalOutputEvent =>
   typeof Reflect.get(value, 'seq') === 'number' &&
   Reflect.get(value, 'data') instanceof Uint8Array;
 
-/**
- * CAN-8070: a window that reads a terminal on its own connection gets no
- * bytes from main, only their `seq` for its attention and update watchers.
- * Observers still see the output, so Remote Control's copy is unchanged.
- * CAN-8071: that `seq` comes from the daemon's events stream when it serves
- * one, so main reads none of these bytes for it.
- */
 function omitOutputReadDirectly(
   target: object,
   args: readonly unknown[],
@@ -218,7 +202,6 @@ function omitOutputReadDirectly(
   const sendTarget = windowSendTargets.get(target);
   if (!sendTarget || !admittedWindows.reads(target, event.terminalId))
     return false;
-  // Progress means bytes arrived (the Linux update terminal reads it so).
   if (
     event.data.length === 0 ||
     workerTerminal.daemonTerminals?.reportsProgress(event.terminalId) === true
@@ -238,10 +221,6 @@ export function registerTerminalHandlers(
   windowAccessors: WindowAccessors | (() => BrowserWindow | null),
 ): void {
   const accessors = normalizeTerminalWindowAccessors(windowAccessors);
-  // Input from this computer's own app window (the main window or the
-  // Orchestrator window), never the Remote Control bridge, another window or
-  // a call main cannot place: only such input is the person's for a Bot
-  // chat's memory (CAN-7385).
   const fromLocalPersonWindow = (
     event: IpcMainInvokeEvent | undefined,
   ): boolean =>
@@ -261,7 +240,6 @@ export function registerTerminalHandlers(
     }
     sendToWindow(accessors.getMainWindow(), channel, payload);
   };
-  // Renderer delivery only: PTY output is sent per frame, a lone echo at once.
   removeTerminalOutputDelivery?.();
   const output = new TerminalOutputDelivery({
     deliver: (event): void => {
@@ -275,7 +253,6 @@ export function registerTerminalHandlers(
       };
     },
   });
-  // Any other message or invoke reply to a window first sends held output.
   const removeBarrier = addRendererDeliveryBarrier((_target, channel): void => {
     if (channel !== IPC_CHANNELS.terminalOutput) output.flushAll();
   });
@@ -294,13 +271,9 @@ export function registerTerminalHandlers(
       return;
     }
     if (event.type === 'outputProgress') {
-      // Events-stream progress (CAN-8071) goes to every window that shows
-      // the terminal: main may read none of its bytes (CAN-8072). Windows
-      // order it by `seq`, so a copy beside relayed output is harmless.
       route(IPC_CHANNELS.terminalOutputProgress, event.payload);
       return;
     }
-    // Main's own status hints; windows learn status from its other events.
     if (event.type === 'firstOutput' || event.type === 'interruptHint') return;
     output.flushAll();
     const channel = TERMINAL_EVENT_CHANNELS[event.type];
@@ -322,9 +295,6 @@ export function registerTerminalHandlers(
     }
     sendToMainAndAppAdvisor(accessors, channel, payload);
   });
-  // Terminal-mode turns bypass the Canopy-native send path, so the session
-  // service requests description generation after a transcript sync imports
-  // the chat's first user message.
   getClaudeTerminalSessionService().setChatSummaryScheduler((request): void => {
     if (
       isBotProjectId(request.projectId) ||
@@ -341,17 +311,14 @@ export function registerTerminalHandlers(
     const isLegacyStandaloneSentinel =
       request.projectId === STANDALONE_CHAT_PROJECT_ID;
     const isCoworkChat = isCoworkWorkspace(request.projectId);
-    // Conceptual chat-project id for cowork history/meta persistence. The
-    // legacy sentinel keying carried it in `worktreeId`; real cowork
-    // workspace ids arrive directly in `projectId` (with `worktreeId` fixed
-    // to the cowork home worktree slot).
     const standaloneChatProjectId = isLegacyStandaloneSentinel
       ? request.worktreeId
       : request.projectId;
-    // Lazy import: `worktree-chat-turn` transitively loads the Claude SDK,
-    // which must stay out of this module's static graph.
-    void import('../lib/worktree-chat-turn')
-      .then(({ scheduleChatSummary }) => {
+    void Promise.all([
+      import('../lib/worktree-chat-turn'),
+      import('../canopy-runtime/daemon-chat-initial-title'),
+    ])
+      .then(([{ scheduleChatSummary }, { daemonInitialChatTitles }]) => {
         scheduleChatSummary({
           projectId: request.projectId,
           worktreeId: request.worktreeId,
@@ -359,6 +326,13 @@ export function registerTerminalHandlers(
           cwd,
           getWindow: () => accessors.getMainWindow(),
           workOwner: request.workOwner,
+          ...(request.daemonStored
+            ? {
+                titleStore: daemonInitialChatTitles({
+                  handedOffMessageId: request.handedOffMessageId,
+                }),
+              }
+            : {}),
           ...(isCoworkChat
             ? {
                 standaloneChatProjectId,
@@ -373,10 +347,6 @@ export function registerTerminalHandlers(
       .catch(() => undefined);
   });
 
-  // CAN-5088: only this app's own windows may place a terminal in the
-  // daemon; the remote-control bridge and Portal keep the in-process engine.
-  // CAN-8078: a window matches by its renderer, so the early access
-  // Orchestrator view qualifies wherever it is hosted and its shell does not.
   const routeContext = (
     event: Pick<IpcMainInvokeEvent, 'sender'> | null | undefined,
   ): DaemonTerminalRouteContext => ({
@@ -392,9 +362,6 @@ export function registerTerminalHandlers(
       ),
   });
 
-  // CAN-8068: the renderer of the main window or of the Orchestrator, keyed
-  // on its web contents so the early access view qualifies wherever it is
-  // hosted. Never the remote-control bridge, a child frame or a stale page.
   const terminalWindowSurface = (
     event:
       | Pick<IpcMainInvokeEvent, 'sender' | 'senderFrame'>
@@ -447,14 +414,22 @@ export function registerTerminalHandlers(
   );
 
   registerIpcHandler<
-    [TerminalWindowRouteRequest],
-    Promise<TerminalWindowRouteResponse | null>
+    [TerminalWindowRouteRequest | TerminalWindowInputSettledRequest],
+    Promise<TerminalWindowRouteResponse | boolean | null>
   >(
     IPC_CHANNELS.terminalWindowRoute,
-    async (event, request): Promise<TerminalWindowRouteResponse | null> => {
+    async (
+      event,
+      request,
+    ): Promise<TerminalWindowRouteResponse | boolean | null> => {
       validateId(request.terminalId, 'terminalId');
       const surface = terminalWindowSurface(event);
       if (!event || surface === null) return null;
+      if ('inputSettled' in request)
+        return (
+          workerTerminal.daemonTerminals?.inputSettled(request.terminalId) ===
+          true
+        );
       const { terminalWindowAdmission } =
         getDaemonDomainRoute<TerminalDaemonRoute>(DAEMON_DOMAIN_IDS.terminal) ??
         (await import('../terminal/daemon-terminal-route'));
@@ -463,7 +438,6 @@ export function registerTerminalHandlers(
         surface,
         request.terminalId,
       );
-      // A landed grant reads it directly: main may stop reading its bytes.
       terminalOutputDemand.changed(request.terminalId);
       return granted;
     },
@@ -475,7 +449,6 @@ export function registerTerminalHandlers(
       validateId(request.terminalId, 'terminalId');
       const surface = terminalWindowSurface(event);
       if (!event || surface === null) return;
-      // The same seam lookup as route, so a release and a route ask stay in order.
       const { terminalWindowAdmission } =
         getDaemonDomainRoute<TerminalDaemonRoute>(DAEMON_DOMAIN_IDS.terminal) ??
         (await import('../terminal/daemon-terminal-route'));
@@ -529,13 +502,11 @@ export function registerTerminalHandlers(
             request.terminalId,
             request.takeover === true,
           );
-        // A shell restored during an outage gains its recovered history.
         return terminalPersistenceStore.replayHeldTerminal(
           request.terminalId,
           () => workerTerminal.replay(request.terminalId),
         );
       }
-      // Not live: its history is read from the record (CAN-7051).
       return replayFromRecord(request.terminalId);
     },
   );
@@ -588,9 +559,25 @@ export function registerTerminalHandlers(
         | TerminalWriteDisposition
         | Promise<TerminalWriteDisposition> => {
         let disposition: TerminalWriteDisposition;
-        // Who typed a Bot chat's terminal input decides the Bot memory of the
-        // prompt it becomes; recorded before the input reaches the CLI.
+        let settle: (taken: boolean) => void = () => undefined;
+        const taken =
+          request.settled === true && request.idempotencyKey === undefined
+            ? new Promise<boolean>((resolve) => {
+                settle = resolve;
+              })
+            : null;
         const session = workerTerminal.get(request.terminalId);
+        if (
+          session?.kind === 'claude-code' &&
+          session.chatId !== undefined &&
+          !terminalService.getChatForTerminal(request.terminalId)
+        )
+          return refuse(
+            new TerminalServiceError(
+              'not_found',
+              `Terminal not found: ${request.terminalId}`,
+            ),
+          );
         if (
           session?.chatId !== undefined &&
           isBotProjectId(session.projectId) &&
@@ -603,30 +590,25 @@ export function registerTerminalHandlers(
           });
         }
         try {
-          disposition = writeTerminal(request);
+          disposition = writeTerminal(request, undefined, settle);
         } catch (error: unknown) {
           return refuse(error);
         }
-        // Who wrote a chat's terminal input decides whether the prompt it
-        // becomes is another computer's (CAN-8335); only a write the
-        // terminal newly took counts. A call main can't place counts as
-        // another computer's. A daemon terminal's write is sent without an
-        // acknowledgement, so one it later rejects still counts: the next
-        // prompt reads remote, which refuses host-only actions for that turn
-        // at most and never lets another computer's turn read local
-        // (CAN-8491).
         if (
           disposition === 'written' &&
           session?.chatId !== undefined &&
           !isTerminalReplyOnly(request.data)
         ) {
           recordTerminalInput(
-            session.chatId,
+            {
+              projectId: session.projectId,
+              worktreeId: session.worktreeId,
+              chatId: session.chatId,
+            },
             event === undefined || isRemoteBridgeSender(event.sender),
+            request.data,
           );
         }
-        // Typing into a chat's terminal drives that chat from this window; the
-        // emulator answering a program's query does not.
         const chatId = workerTerminal.get(request.terminalId)?.chatId;
         if (chatId !== undefined && !isTerminalReplyOnly(request.data)) {
           noteChatDriver(
@@ -634,7 +616,14 @@ export function registerTerminalHandlers(
             event ? resolveRemoteBridgeSender(event.sender) : null,
           );
         }
-        return disposition;
+        if (!taken) return disposition;
+        return taken.then((ok) => {
+          if (ok) return disposition;
+          throw classifyError(
+            new Error('The terminal may not have taken this input.'),
+            'external.service_unavailable',
+          );
+        });
       };
       const authorization = terminalService.authorizeAgentInputTerminalWrite(
         request.terminalId,
@@ -705,18 +694,12 @@ export function registerTerminalHandlers(
     [ClaudeTerminalLaunchRequest],
     Promise<ClaudeTerminalLaunchResponse | ClaudeTerminalLaunchRejectedResponse>
   >(IPC_CHANNELS.claudeTerminalLaunch, async (event, request) => {
-    // A renderer snapshot may contain legitimate attribution from the
-    // canonical transcript. The session service resolves the main-owned tab
-    // first and checks this snapshot only if it must use it as a new seed.
     const requestFields = { ...request };
     delete requestFields.tabSnapshot;
     assertUntrustedChatInput(requestFields);
     validateId(request.projectId, 'projectId');
     validateId(request.worktreeId, 'worktreeId');
     validateId(request.chatId, 'chatId');
-    // A terminal chat's tools run where the user launched it from. Opening a
-    // chat whose terminal is already live only shows it, so the computer
-    // that last gave it input stays its driver.
     const launchedFrom = event ? resolveRemoteBridgeSender(event.sender) : null;
     const reusesLiveTerminal = isLiveClaudeTerminal(
       getClaudeTerminalSessionService().getState(
@@ -725,6 +708,7 @@ export function registerTerminalHandlers(
         request.chatId,
       ),
     );
+    const earlierDriver = chatDriver(request.chatId);
     if (!reusesLiveTerminal) noteChatDriver(request.chatId, launchedFrom);
     if (
       request.initialPrompt !== undefined &&
@@ -756,12 +740,6 @@ export function registerTerminalHandlers(
         'Claude Code App Advisor terminal mode requires App Advisor sentinel ids.',
       );
     }
-    // App Advisor mode is keyed off the sentinel ids, not just an explicit
-    // `assistantMode` flag: the auto-mode send path launches via
-    // `ensureClaudeTerminal` without setting `assistantMode`, yet the route
-    // still becomes app-advisor (the sentinel ids force it). The runtime must
-    // be created on the same condition or `GetCurrentUiState` and the other
-    // advisor tools fail with "App Advisor runtime unavailable".
     const isAppAdvisorLaunch =
       request.assistantMode === 'app-advisor' ||
       isBotProjectId(request.projectId);
@@ -783,10 +761,6 @@ export function registerTerminalHandlers(
         getWindow: isAppAdvisorLaunch
           ? accessors.getAppAdvisorWindow
           : accessors.getMainWindow,
-        fromRemoteBridge: launchedFrom !== null,
-        // The terminal session records who wrote the initial prompt just
-        // before it starts the terminal (CAN-8491). A call main can't place
-        // counts as another computer's.
         initialPromptOrigin:
           event === undefined || isRemoteBridgeSender(event.sender)
             ? 'remote'
@@ -808,6 +782,11 @@ export function registerTerminalHandlers(
       return response;
     } catch (error) {
       if (error instanceof ClaudeTerminalLaunchError) {
+        if (
+          (error.code === 'terminal_limit' || error.code === 'cannot_start') &&
+          chatDriver(request.chatId) === launchedFrom
+        )
+          noteChatDriver(request.chatId, earlierDriver);
         return {
           ok: false,
           error: {
@@ -839,15 +818,11 @@ export function registerTerminalHandlers(
     validateId(request.chatId, 'chatId');
     const state = await readClaudeTerminalState(request);
     if (state && state.turnState !== 'error') return state;
-    // The host's launch diagnostic can include local paths. Attach it only
-    // to the failed generation the daemon returned, outside the protocol.
     const host = getClaudeTerminalSessionService().getState(
       request.projectId,
       request.worktreeId,
       request.chatId,
     );
-    // A daemon restart can outlive its volatile record while a locally
-    // placed PTY is still attached. Never report that chat as free.
     if (!state) {
       if (isLiveClaudeTerminal(host)) throw canopyUnavailableError();
       return undefined;

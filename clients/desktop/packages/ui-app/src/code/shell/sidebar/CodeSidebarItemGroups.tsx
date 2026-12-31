@@ -10,6 +10,7 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type JSX,
@@ -82,12 +83,6 @@ import {
   type SidebarListRowGap,
 } from './SidebarList';
 
-/**
- * Desktop supplies existing owner commands; shared rendering holds no
- * authority. An owner that takes membership changes only (a paired
- * computer's groups, CAN-8093) leaves out `create` and `update`: its lists
- * offer no New group, Edit group or editor, and collapse in this window only.
- */
 export interface CodeSidebarItemGroupCommands {
   create?: (itemId: string) => Promise<GroupData>;
   update?: (
@@ -111,10 +106,6 @@ interface Zone {
     | { kind: 'child'; id: string; rootId: string; half: 'before' | 'after' };
 }
 
-/**
- * A zone's id, built once from its target without serializing it. The
- * `zone:` prefix keeps zones apart from the draggable sources' ids.
- */
 function zoneId(target: Zone['target']): string {
   switch (target.kind) {
     case 'row':
@@ -143,22 +134,12 @@ function sameDrop(
   );
 }
 
-/** This list's drag frame: the zone under the drag, and the group it lands in. */
 const DragFrameContext = createContext<SidebarDragFrameStore | null>(null);
 
-/** How many frames a keyboard move waits for its slot's row to register. */
 const KEYBOARD_ZONE_FRAMES = 3;
 
-/** A multi-row drag previews this many rows, then counts the rest. */
 const CARRIED_PREVIEW_LIMIT = 3;
 
-/** `inside` fills its whole group beneath the row zones; the group highlight marks it. */
-/**
- * A zone stays registered for the whole list's life; the list's collision
- * function decides which zones a drag may land on. `active` only lets it
- * take the pointer during a drag. Its line is the only thing that re-renders
- * as a drag moves over it.
- */
 function DropZone({
   zone,
   position,
@@ -207,16 +188,13 @@ function DraggableItem({
   editorReturnFocusRef?: RefObject<HTMLElement | null>;
   source: Source;
   disabled: boolean;
-  /** This row is the active move, pointer or keyboard. */
   moving: boolean;
-  /** A selected row the active move carries along (CAN-3975). */
   carried?: boolean;
   children: ReactNode;
   onKeyboard: (source: Source, event: KeyboardEvent<HTMLDivElement>) => void;
 }): JSX.Element {
   const drag = useDraggable({ id: `${source.kind}:${source.id}`, disabled });
   const clickGuard = usePostDragClickGuard(drag.isDragging);
-  // Stable, so a render does not detach and reattach the row's node.
   const { setNodeRef } = drag;
   const attachRow = useCallback(
     (element: HTMLDivElement | null): void => {
@@ -235,20 +213,21 @@ function DraggableItem({
     },
     [setNodeRef, editorAnchorRef, editorReturnFocusRef],
   );
+  const { attributes, listeners, isDragging } = drag;
+  const sortableState = useMemo(
+    () => ({
+      attributes: {
+        ...attributes,
+        'aria-roledescription': 'sortable',
+        'aria-pressed': isDragging || moving ? true : undefined,
+      },
+      listeners,
+      isDragging,
+    }),
+    [attributes, listeners, isDragging, moving],
+  );
   return (
-    <WorktreeSortableStateContext.Provider
-      value={{
-        attributes: {
-          ...drag.attributes,
-          'aria-roledescription': 'sortable',
-          // A keyboard move is ours, not dnd-kit's, so its handle reports the
-          // pressed state the sortable rail's keyboard sensor did.
-          'aria-pressed': drag.isDragging || moving ? true : undefined,
-        },
-        listeners: drag.listeners,
-        isDragging: drag.isDragging,
-      }}
-    >
+    <WorktreeSortableStateContext.Provider value={sortableState}>
       <div
         ref={attachRow}
         tabIndex={-1}
@@ -315,11 +294,6 @@ interface GroupBlockProps {
   onCreate: (groupId: string) => void;
   canCreate: boolean;
   onReadOnlyToggle?: (groupId: string) => void;
-  /**
-   * A group kept past the cap only for its selected row: its toggle goes
-   * here (the host's More page) instead of expanding a group the cap would
-   * keep collapsed.
-   */
   onRetainedToggle?: (groupId: string) => void;
   onKeyboard: (source: Source, event: KeyboardEvent<HTMLDivElement>) => void;
   activatorProps?: ComponentProps<typeof SidebarItemGroup>['activatorProps'];
@@ -377,7 +351,6 @@ function GroupBlock({
   );
 }
 
-/** What a whole-group drag carries: its header, then its rows unless collapsed. */
 function GroupDragPreview({
   block,
   unitLabel,
@@ -400,7 +373,6 @@ function GroupDragPreview({
       <SidebarGroupStrip color={sidebarItemGroupColor(group.color)} preview />
       <SidebarItemGroupHeader
         readOnly
-        // A hidden label still shows as a count rather than vanishing.
         group={
           group.labelHidden && ids.length
             ? { ...group, collapsed: true }
@@ -426,7 +398,6 @@ function DraggableGroupBlock(props: GroupBlockProps): JSX.Element {
     id: `group:${block.id}`,
     disabled: block.group === undefined || mode !== 'manual',
   });
-  // A dropped group's header must not take the drop's click as a toggle.
   const clickGuard = usePostDragClickGuard(drag.isDragging);
   const group = block.group;
   return (
@@ -466,7 +437,6 @@ function DraggableGroupBlock(props: GroupBlockProps): JSX.Element {
   );
 }
 
-/** A group's surface, which alone re-renders when a drop would land in it. */
 function GroupDropHighlight({
   block,
   children,
@@ -497,7 +467,6 @@ function GroupDropHighlight({
   );
 }
 
-/** Opens a list's group editor from outside it, such as a pinned row copy. */
 export interface CodeSidebarItemGroupEditorHandle {
   current:
     | ((
@@ -508,7 +477,6 @@ export interface CodeSidebarItemGroupEditorHandle {
     | null;
 }
 
-/** What a row's group menu reads; `onEdit` opens the list's one editor. */
 export interface CodeSidebarItemGroupMenuInput {
   readonly blocks: readonly SidebarItemGroupBlock[];
   readonly groups: readonly GroupData[];
@@ -522,10 +490,6 @@ export interface CodeSidebarItemGroupMenuInput {
   readonly onEdit: (groupId: string, itemId: string) => void;
 }
 
-/**
- * A row's group entries. Exported so a pinned copy of the selected row offers
- * the same entries as its flow row, built from the same render's blocks.
- */
 export function codeSidebarItemGroupRowMenu(
   {
     blocks,
@@ -542,9 +506,7 @@ export function codeSidebarItemGroupRowMenu(
   block: SidebarItemGroupBlock,
   id: string,
 ): WorktreeMenuItem[] {
-  // Absent for an owner that takes membership changes only.
   const { create, update } = commands;
-  // Row menus list groups where the nav shows them; unrendered groups go last.
   const navIndex = (id: string): number => {
     const index = blocks.findIndex((block) => block.group?.id === id);
     return index < 0 ? blocks.length : index;
@@ -553,17 +515,12 @@ export function codeSidebarItemGroupRowMenu(
     (left, right) => navIndex(left.id) - navIndex(right.id),
   );
   if (isItemSelected?.(id) === true && (selectionCount ?? 0) >= 2) {
-    // Every selected row in this list, movable or not.
     const selectedUnits = blocks.flatMap((block) =>
       block.units
         .filter((unit) => isItemSelected(unit.rootId))
         .map((unit) => ({ unit, block })),
     );
-    // Groups belong to one project: a selection reaching past this list
-    // has no group every row can join, so it offers none.
     if (selectedUnits.length !== selectionCount) return [];
-    // Pinned rows keep their pinned slots and take membership-only edits; an
-    // unpinned row its host holds back from drag stays put.
     const movable = selectedUnits.filter(
       ({ unit }) =>
         unit.hidden !== true &&
@@ -576,8 +533,6 @@ export function codeSidebarItemGroupRowMenu(
         .filter(({ unit }) => unit.pinned === true)
         .map(({ unit }) => unit.rootId),
     );
-    // Rows already in the target stay where they are; pinned rows keep their
-    // pinned slots while unpinned rows join the group block in manual mode.
     const moveAll = (groupId: string | null): void => {
       const moving = movable
         .filter(
@@ -728,46 +683,24 @@ export function CodeSidebarItemGroups({
   localCollapse,
   labelFor,
 }: {
-  /**
-   * A row's name, which a screen reader hears while it is moved; without it
-   * the list speaks of the row by its unit label.
-   */
   labelFor?: (id: string) => string | undefined;
-  /**
-   * Holds this window's collapse of groups the list can't write (no
-   * `commands.update`) for a host that reads it as well, such as to know
-   * which rows show. Without it the list keeps that collapse itself.
-   */
   localCollapse?: {
     readonly value: SidebarItemGroupLocalCollapse;
     readonly onChange: (next: SidebarItemGroupLocalCollapse) => void;
   };
-  /**
-   * Where a group kept past the cap for its selected row sends its toggle,
-   * such as the host's More page. Without it the toggle expands as usual.
-   */
   onRetainedGroupToggle?: (groupId: string) => void;
-  /** Collapsed workspace projections retain menus and selection without drag registrations. */
   onEditorChange?: (groupId: string | null) => void;
   dragEnabled?: boolean;
-  /** Space between blocks (groups and runs of ungrouped rows). */
   rowGap?: SidebarListRowGap;
-  /**
-   * Space between the rows inside one block. Any gap here also spaces a
-   * stack's child rows 1px apart; they are otherwise flush.
-   */
   itemGap?: SidebarListRowGap;
   unitLabel?: SidebarItemGroupUnitLabel;
   blocks: readonly SidebarItemGroupBlock[];
-  /** Complete workspace blocks including hoisted pinned rows for bulk menus. */
   menuBlocks?: readonly SidebarItemGroupBlock[];
   selectedItemId?: string;
   groups: readonly GroupData[];
   mode: SidebarSortMode;
   commands?: CodeSidebarItemGroupCommands;
-  /** Receives this list's editor opener while it is mounted. */
   editorHandle?: CodeSidebarItemGroupEditorHandle;
-  /** A windowed list passes each top-level row's place in the whole list. */
   renderRow: (
     id: string,
     menu: WorktreeMenuItem[],
@@ -775,53 +708,21 @@ export function CodeSidebarItemGroups({
     position?: SidebarRowListPosition,
   ) => ReactNode;
   renderPreview: (id: string) => ReactNode;
-  /**
-   * Rows whose blocks a long list keeps rendered wherever it is scrolled
-   * (CAN-8077): a row waiting to be revealed, which then scrolls itself into
-   * view. The selected row's block, the block whose group editor is open and
-   * every block during a drag stay rendered as well.
-   */
   keepRenderedItemIds?: readonly string[];
-  /**
-   * Render the blocks through a windowed list, which above 30 rows renders
-   * only those near the viewport (CAN-8077). Only a host whose rows keep
-   * nothing a request needs while they are off screen opts in: Cowork rows,
-   * for one, listen for their own invite requests. Fixed for the list's
-   * lifetime.
-   */
   windowRows?: boolean;
-  /**
-   * Whether nothing is under way in the host's section, so a windowed list
-   * may leave out the blocks far from the viewport. The host decides with
-   * `sidebarSectionAtRest` (CAN-8136).
-   */
   atRest?: boolean;
   onCreate: (groupId: string) => void;
-  /**
-   * Offer the create affordances on each group (header `+`, menu and editor
-   * "New … in group"). Default `true`; a host whose target cannot create
-   * withholds them.
-   */
   canCreate?: boolean;
   onReorderChild?: (activeId: string, overId: string) => void;
   onError: (error: unknown) => void;
   canDragRow: (id: string) => boolean;
-  /**
-   * The row is in the rail's bulk selection (CAN-3975). Dragging a selected
-   * row carries every selected row that can move with it.
-   */
   isItemSelected?: (id: string) => boolean;
-  /**
-   * How many rows the rail's whole selection holds, across every list. A
-   * selected row's menu moves the selection only when all of it is here.
-   */
   selectionCount?: number;
   renderStatus: (block: SidebarItemGroupBlock) => ReactNode;
 }): JSX.Element {
   const [ownCollapse, setOwnCollapse] = useState<SidebarItemGroupLocalCollapse>(
     new Map(),
   );
-  // Only a list that can't write its groups' collapse keeps one here.
   const validCollapse: SidebarItemGroupLocalCollapse =
     commands?.update === undefined
       ? currentSidebarItemGroupLocalCollapse(
@@ -847,29 +748,20 @@ export function CodeSidebarItemGroups({
   };
   const dragEnabled = requestedDragEnabled && commands !== undefined;
   const GroupContainer = dragEnabled ? DraggableGroupBlock : GroupBlock;
-  // A stack's child rows keep 1px between them whenever the rows are spaced;
-  // the nesting rail's segments reach up across that gap to stay one line.
   const stackGap = itemGap !== 'none';
   const rootRef = useRef<HTMLDivElement | null>(null);
   const focusRef = useRef<HTMLElement | null>(null);
   const editorReturnFocusRef = useRef<HTMLElement | null>(null);
   const [editorId, setEditorId] = useState<string | null>(null);
   const [editorItemId, setEditorItemId] = useState<string | null>(null);
-  // The row an editor opened from stays rendered while it is open. Let go
-  // a commit after it closes, once focus has gone back: a row focus went
-  // back to stays rendered as the focused row.
   useEffect(() => {
     if (editorId === null && editorItemId !== null) setEditorItemId(null);
   }, [editorId, editorItemId]);
-  // Every group whose header editor is open stays rendered, each until its
-  // own editor closes, which a pending save holds open: scrolling never
-  // unmounts an editor with its draft, though another group's opens.
   const [editingGroupIds, setEditingGroupIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const onEditorChangeRef = useRef(onEditorChange);
   onEditorChangeRef.current = onEditorChange;
-  // One stable callback per block, so an editor's mount effect runs once.
   const editorChangeCallbacks = useRef(
     new Map<string, (groupId: string | null) => void>(),
   );
@@ -895,21 +787,13 @@ export function CodeSidebarItemGroups({
   if (selectedItemId !== undefined) keptItemIds.add(selectedItemId);
   if (editorItemId !== null) keptItemIds.add(editorItemId);
   const [source, setSource] = useState<Source | null>(null);
-  // Where the drag is, frame by frame, outside React state: only the drop
-  // line under it and the group it lands in re-render, never the whole list.
   const [frames] = useState(createSidebarDragFrameStore);
-  // Where a keyboard move would land now; its slot's row stays rendered, and
-  // its indicator is found once that row has registered its drop zones.
   const [keyboardDrop, setKeyboardDrop] = useState<SidebarItemGroupDrop | null>(
     null,
   );
-  // A drag keeps the window rather than rendering every row (CAN-8077): the
-  // moving row stays rendered, rows scrolled into view register their zones
-  // as they mount, and a keyboard move keeps its slot's row.
   if (source !== null && source.kind !== 'group') keptItemIds.add(source.id);
   const keyboardAnchorId = keyboardDrop?.before ?? keyboardDrop?.after;
   if (keyboardAnchorId !== undefined) keptItemIds.add(keyboardAnchorId);
-  // A group lands only beside whole blocks, never among another group's rows.
   const groupDrag = source?.kind === 'group';
   const rowDrop = source !== null && !groupDrag;
   if (!commands && (editorId !== null || source !== null)) {
@@ -923,7 +807,6 @@ export function CodeSidebarItemGroups({
   }, [source, frames]);
   const childTarget = useRef<string | null>(null);
   const keyboardState = useRef<SidebarItemGroupKeyboardDragState | null>(null);
-  // The keyboard move is the list's own (stepSidebarItemGroupKeyboardDrag).
   const sensors = useSidebarDragSensors(false);
   const zones = new Map<string, Zone>();
   const sources = new Map<string, Source>();
@@ -933,14 +816,11 @@ export function CodeSidebarItemGroups({
     zones.set(id, zone);
     return zone;
   };
-  // Each unit by its root, so a drop or a preview finds it without a scan.
   const unitByRoot = new Map(
     blocks.flatMap((block) =>
       block.units.map((unit) => [unit.rootId, unit] as const),
     ),
   );
-  // The selection's movable roots, in rail order: a drag of any of them
-  // carries the rest. Pinned rows keep their own order and never join groups.
   const selectedRoots =
     isItemSelected === undefined
       ? []
@@ -966,8 +846,6 @@ export function CodeSidebarItemGroups({
       commands?.moveItem(itemId, drop);
       return;
     }
-    // Owners apply a project's moves in order, so each row can anchor on the
-    // one placed before it.
     for (const move of sidebarItemGroupMultiMoves(blocks, carried, drop))
       commands?.moveItem(move.itemId, move.drop);
   };
@@ -976,12 +854,6 @@ export function CodeSidebarItemGroups({
     carriedCount > 0
       ? `${carriedCount} ${unitLabel.plural}`
       : unitLabel.singular;
-  /**
-   * The one drop rule for a group-list zone, which the collision function,
-   * the group highlight and the drop all read: `null` where the source may
-   * not land. Outside manual order a row dropped on its own group goes
-   * nowhere, but the rest of its selection still joins that group.
-   */
   const dropFor = (
     active: Exclude<Source, { kind: 'child' }>,
     target: SidebarItemGroupDropTarget,
@@ -1119,10 +991,6 @@ export function CodeSidebarItemGroups({
       else commands?.moveGroup(active.id, next.drop);
     }
   };
-  // After the commit that rendered the slot's row, and again for a few
-  // frames while a group that just mounted renders its rows through its own
-  // list: the slot's zones are known only then. A row's edge draws the line,
-  // so it wins over a block edge, and either over a group's inside.
   useLayoutEffect(() => {
     if (keyboardDrop === null || source === null || source.kind === 'child')
       return undefined;
@@ -1157,15 +1025,12 @@ export function CodeSidebarItemGroups({
       view?.cancelAnimationFrame(frame);
     };
   });
-  // The pinned copy that opened the editor, if any: its flow row is inert
-  // while covered, so focus returns to the copy's menu button instead.
   const editorPinSurface = useRef<'pin-top' | 'pin-bottom' | null>(null);
   const edit = (id: string, itemId: string): void => {
     editorPinSurface.current = null;
     setEditorItemId(itemId);
     setEditorId(id);
   };
-  // `edit` only calls state setters, so one registration per handle holds.
   useLayoutEffect(() => {
     if (!editorHandle) return undefined;
     editorHandle.current = (id, itemId, pinSurface): void => {
@@ -1177,7 +1042,6 @@ export function CodeSidebarItemGroups({
       editorHandle.current = null;
     };
   }, [editorHandle]);
-  // After every commit, so it wins over the flow row's ref callback.
   useLayoutEffect(() => {
     const surface = editorPinSurface.current;
     if (editorId === null || surface === null) return;
@@ -1323,10 +1187,6 @@ export function CodeSidebarItemGroups({
       </div>
     );
   };
-  /**
-   * Block edges. A row drag gets thin edges just outside a group; a group drag
-   * splits every block in half so its upper half drops before it, lower after.
-   */
   const edgeZones = (block: SidebarItemGroupBlock): ReactNode =>
     (['before', 'after'] as const).map((edge) => {
       const target: SidebarItemGroupDropTarget = {
@@ -1359,12 +1219,6 @@ export function CodeSidebarItemGroups({
         </span>
       );
     });
-  // A windowed list renders its blocks through one path at any length, so
-  // nothing remounts as it grows past 30 rows; above that it renders only
-  // the blocks near the viewport (CAN-8077). Each row gets its place among
-  // every top-level row, wherever its block is. An expanded group renders
-  // every one of its rows.
-  // Worked out once a render: the windowed list asks for each rendered unit.
   const visibleByBlock = new Map(
     blocks.map((block) => [block.id, new Set(block.visibleItemIds)] as const),
   );
@@ -1378,10 +1232,6 @@ export function CodeSidebarItemGroups({
     rootIds.forEach((id, index) => {
       rowPositions.set(id, { setSize: rootIds.length, posInSet: index + 1 });
     });
-  // The units a block shows: any with a visible row.
-  // A group collapsing from its stuck header scrolls the header back to
-  // where it was clicked, in a layout effect of the commit that collapses
-  // it: the block stays rendered for that commit, wherever its head now is.
   const expandedLastCommit = useRef<ReadonlySet<string>>(new Set());
   const justCollapsed = new Set(
     blocks
@@ -1413,8 +1263,6 @@ export function CodeSidebarItemGroups({
   const shownUnits = (
     block: SidebarItemGroupBlock,
   ): SidebarItemGroupBlock['units'] => shownByBlock.get(block.id) ?? [];
-  // One block: a group with its rows, or a run of ungrouped rows. A windowed
-  // list passes the rows it renders as `content`.
   const renderBlock = (
     block: SidebarItemGroupBlock,
     content?: ReactNode,
@@ -1457,7 +1305,6 @@ export function CodeSidebarItemGroups({
       groupId: block.id,
       third: 'inside',
     });
-    // Every drop that lands in a group highlights the whole group in its color.
     return (
       <GroupDropHighlight key={block.id} block={block}>
         <GroupContainer
@@ -1477,19 +1324,12 @@ export function CodeSidebarItemGroups({
           {children}
         </GroupContainer>
         {dragEnabled && (
-          // The header and any space between rows add to the group's end;
-          // only the thin edges outside it place a row beside the group.
           <DropZone zone={inside} position="inside" active={rowDrop} />
         )}
         {edgeZones(block)}
       </GroupDropHighlight>
     );
   };
-  /**
-   * Whether a zone takes a drop from this source; the one gate on every zone,
-   * which stay registered between drags. A group lands only beside whole
-   * blocks, a row only where its own move is allowed.
-   */
   const accepts = (active: Source | undefined, zone: Zone): boolean => {
     if (active === undefined) return false;
     const target = zone.target;
@@ -1518,7 +1358,6 @@ export function CodeSidebarItemGroups({
   };
   const rowName = (id: string): string =>
     labelFor?.(id) ?? `the ${unitLabel.singular}`;
-  // What a screen reader hears for a dragged source or a zone: names only.
   const spoken = (id: string): string | undefined => {
     const active = sources.get(id);
     if (active)
@@ -1548,8 +1387,6 @@ export function CodeSidebarItemGroups({
         screenReaderInstructions: SIDEBAR_DRAG_SCREEN_READER_INSTRUCTIONS,
       }}
       onDragStart={({ active }): void => {
-        // A keyboard move is ours, not dnd-kit's, so a pointer drag can start
-        // during one: it takes over, and the keyboard move's slot goes.
         keyboardState.current = null;
         setKeyboardDrop(null);
         frames.reset();
@@ -1600,8 +1437,6 @@ export function CodeSidebarItemGroups({
                       justCollapsed.has(block.id),
                   )
                   .map((block) => block.id),
-                // A kept row's unit, or its block when the row is hidden in a
-                // collapsed group (a keyboard move's slot beside it).
                 ...blocks.flatMap((block) => {
                   const shown = shownUnits(block);
                   return block.units

@@ -12,20 +12,6 @@ import type { ResolveHelperInvocationOptions } from '../ollama/helper-invocation
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import { runInHelperWorker } from '@canopy/desktop-shared/node/lib/helper-worker-context';
 
-/*
- * Electron main's in-process answers to the structured helper ports
- * (CAN-9909). Routing reaches the credential and billing lookups (AI
- * Credits, account proxy, organization and Personal gateways) that stay in
- * main; only the SDK model, harness, Codex provider block and loopback proxy
- * env go back to the in-process host. The daemon owner channel never passes
- * a proxy, gateway or AI Credits route on (electron-daemon-owner.ts, QR-4),
- * so a portable helper request on one of those routes runs here instead
- * (daemon-helper-request-route.ts), unless the daemon has credential custody
- * and advertises its brokered run (`worker.agent.helper.run`).
- * The modules load at call time: they import back
- * into the runtime that composes these ports.
- */
-
 type ObservedTasks = typeof ObservedTasksModule;
 
 export interface DesktopStructuredHelperPorts {
@@ -35,11 +21,6 @@ export interface DesktopStructuredHelperPorts {
   runner: StructuredHelperRunner;
 }
 
-/**
- * The invocation options a helper route request resolves with. A portable
- * helper request classifies its route with the same options
- * (daemon-helper-request-route.ts), so both lookups agree.
- */
 export function helperRouteInvocationOptions(
   request: HelperRouteRequest,
   signal: AbortSignal,
@@ -60,6 +41,9 @@ export function helperRouteInvocationOptions(
       : {}),
     ...(request.workOwner !== undefined
       ? { workOwner: request.workOwner }
+      : {}),
+    ...(request.accountProxyParentSessionId !== undefined
+      ? { accountProxyParentSessionId: request.accountProxyParentSessionId }
       : {}),
     signal,
   };
@@ -104,6 +88,9 @@ export function createDesktopStructuredHelperPorts(): DesktopStructuredHelperPor
 
   const policy: HelperPolicyPreflight = {
     async isBlocked(request): Promise<boolean> {
+      const { assertBotOrganizationKnown } =
+        await import('../agents/bot-owner-admission');
+      await assertBotOrganizationKnown(request.workspaceId, request.workOwner);
       const { isLocalMemoryModelBlockedByPolicy } =
         await import('../memory/local/model-policy');
       return request.workOwner !== undefined
@@ -116,8 +103,6 @@ export function createDesktopStructuredHelperPorts(): DesktopStructuredHelperPor
     },
   };
 
-  // Loaded once, up front, so routing is marked synchronously as it was
-  // before; a helper routed before the load finishes is marked when it does.
   let observedTasks: ObservedTasks | undefined;
   const observedTasksLoad = import('../lib/helper-observed-task').then(
     (module) => {
@@ -125,7 +110,6 @@ export function createDesktopStructuredHelperPorts(): DesktopStructuredHelperPor
       return module;
     },
   );
-  // Handled where it is used; this keeps an unused failed load quiet.
   observedTasksLoad.catch(() => undefined);
   const audit: HelperAudit = {
     routed(taskKey, route): void {
@@ -148,9 +132,6 @@ export function createDesktopStructuredHelperPorts(): DesktopStructuredHelperPor
     },
   };
 
-  // The Codex provider block is typed as a plain record on the port (its
-  // type lives in execution-engine, below core-runtime); the only producer
-  // is this file's route adapter, which copies it from `CodexConfig`.
   const runner: StructuredHelperRunner = {
     run: ({ helperRunId, request, route, abortController }) =>
       runInHelperWorker({ helperRunId, kind: request.kind }, async () => {

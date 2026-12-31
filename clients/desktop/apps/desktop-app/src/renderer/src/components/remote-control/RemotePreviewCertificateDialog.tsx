@@ -6,8 +6,6 @@ import { BrowserServerOrigin } from '@/components/browser/BrowserServerOrigin';
 import { Button } from '@/components/shared/Button';
 import { addToast } from '@/stores/toastStore';
 
-// Shown after the dialog closes, so they name no computer: session replay
-// records notices, and a computer's name is often its owner's.
 const LIMIT_MESSAGE =
   'This preview has trusted too many certificates since the app started. Restart the app to trust another.';
 const UNAVAILABLE_MESSAGE =
@@ -15,18 +13,9 @@ const UNAVAILABLE_MESSAGE =
 
 interface RemotePreviewCertificateDialogProps {
   request: BrowserCertificateRequest;
-  /** The paired computer's name. */
   computerName: string;
 }
 
-/**
- * A paired computer's local server presented a certificate this computer
- * doesn't trust (CAN-8745). The person may trust it until the preview
- * closes; the prompting tab then reloads and the preview's other tabs
- * close. Main shows one at a time and takes the answer only from this
- * window. Its origin, the computer's name and the certificate's details
- * are masked in session replay, like the rest of the preview.
- */
 export function RemotePreviewCertificateDialog({
   request,
   computerName,

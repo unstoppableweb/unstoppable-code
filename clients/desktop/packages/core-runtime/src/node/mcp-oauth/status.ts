@@ -5,11 +5,6 @@ import {
   type McpOAuthTokenRecord,
 } from './token-document';
 
-/**
- * A secure-storage failure, structurally the same as execution-engine's
- * `SecureStorageFailure` (core-runtime may not import it). Safe to send; never
- * carries secret material.
- */
 export interface McpOAuthSecureStorageFailure {
   readonly version: 1;
   readonly code:
@@ -24,38 +19,25 @@ export interface McpOAuthSecureStorageFailure {
   readonly retryable: boolean;
 }
 
-/** One config a status read asks about. Device and declared subjects look the same. */
 export interface McpOAuthStatusSubject {
   readonly serverId: string;
   readonly configId: string;
   readonly binding: McpOAuthStatusBinding;
 }
 
-/** Non-secret facts about one config's stored sign-in (r2 §4, r3 correction 2). */
 export interface McpOAuthStatusFacts {
   readonly hasStoredToken: boolean;
-  /** The stored upstream URL equals the subject's binding. False without a token. */
   readonly bindingMatches: boolean;
-  /** A non-empty refresh token is stored. */
   readonly hasRefreshToken: boolean;
-  /** A client ID and a token URL are known, from the record or the binding. */
   readonly refreshConfigured: boolean;
   readonly expiresAt?: string;
   readonly lastError?: string;
-  /** Revision of `lastError`: the record's `updatedAt`, as main reports it. */
   readonly authErrorRevision?: string;
-  /** The tools-cache fingerprint input; `missing` without a record. */
   readonly revision: string;
   readonly secureStorageFailure?: McpOAuthSecureStorageFailure;
-  /**
-   * The record could not be judged, for a reason other than secure storage:
-   * main reports it as an `error` status with this text (an unparseable
-   * definition URL reads as main's caught error does).
-   */
   readonly readError?: string;
 }
 
-/** The status port's outage. Callers map it to unavailable (503), never to signed out. */
 export class McpOAuthStatusUnavailableError extends Error {
   constructor() {
     super('MCP sign-in status is temporarily unavailable. Try again shortly.');
@@ -63,15 +45,12 @@ export class McpOAuthStatusUnavailableError extends Error {
   }
 }
 
-/** One subject-based facts query for device and declared (plugin) servers. Never writes. */
 export interface McpOAuthStatusPort {
-  /** One result per item, in order. Throws McpOAuthStatusUnavailableError on an outage. */
   statusFor(
     items: readonly McpOAuthStatusSubject[],
   ): Promise<readonly McpOAuthStatusFacts[]>;
 }
 
-/** The status a settings or preflight view gets, the same shape as main's `McpOAuthAuthStatusResult`. */
 export interface McpOAuthAuthStatusResult {
   expiresAt?: string;
   secureStorageFailure?: McpOAuthSecureStorageFailure;
@@ -82,7 +61,6 @@ export interface McpOAuthAuthStatusResult {
   canRefresh?: boolean;
 }
 
-/** What a stored record shows the status read. Holds no secret. */
 export interface McpOAuthRecordProjection {
   readonly upstreamUrl?: string;
   readonly hasRefreshToken: boolean;
@@ -113,7 +91,6 @@ export function projectMcpOAuthRecord(
   };
 }
 
-/** The facts for one subject over a record projection; undefined means no record. */
 export function mcpOAuthStatusFacts(
   projection: McpOAuthRecordProjection | undefined,
   binding: McpOAuthStatusBinding,
@@ -163,12 +140,6 @@ function failedStatus(
   return null;
 }
 
-/**
- * The preflight view, equal to main's `getMcpOAuthAuthStatus`
- * (oauth-token-store.ts). Deliberately fail-open (CAN-1814): it ignores the
- * upstream binding, reports `canRefresh` from the refresh token alone and
- * treats an unparseable `expiresAt` as fresh.
- */
 export function mcpOAuthAuthStatusForPreflight(
   facts: McpOAuthStatusFacts,
   now: number = Date.now(),
@@ -194,13 +165,6 @@ export function mcpOAuthAuthStatusForPreflight(
   return { status: 'connected', hasStoredToken: true };
 }
 
-/**
- * The settings view, equal to main's `getMcpOAuthAuthStatusForDefinition`
- * except that it never writes: main also clears a token stored for another
- * upstream, which is resolution's job (`clearInvalidStoredToken`).
- * `canRefresh` needs a refresh token, a client ID and a token URL; an
- * unparseable `expiresAt` reads expired.
- */
 export function mcpOAuthAuthStatusForDefinition(
   facts: McpOAuthStatusFacts,
   now: number = Date.now(),
@@ -231,32 +195,4 @@ export function mcpOAuthAuthStatusForDefinition(
     ...(canRefresh ? { canRefresh: true } : {}),
     ...(facts.expiresAt ? { expiresAt: facts.expiresAt } : {}),
   };
-}
-
-/** Settled with Nick (r3 §N): a usable or recoverable sign-in. */
-export function isMcpOAuthStatusValid(
-  result: Pick<McpOAuthAuthStatusResult, 'status' | 'canRefresh'>,
-): boolean {
-  return (
-    result.status === 'connected' ||
-    (result.status === 'expired' && result.canRefresh === true)
-  );
-}
-
-/**
- * Settled with Nick (r3 §N): only a terminal state asks for sign-in. A
- * secure-storage outage is not one; `not_configured`, `unsupported` and
- * `unknown` are neither valid nor this.
- */
-export function mcpOAuthStatusNeedsSignIn(
-  result: Pick<
-    McpOAuthAuthStatusResult,
-    'status' | 'canRefresh' | 'secureStorageFailure'
-  >,
-): boolean {
-  return (
-    result.status === 'not_connected' ||
-    (result.status === 'expired' && result.canRefresh !== true) ||
-    (result.status === 'error' && result.secureStorageFailure === undefined)
-  );
 }

@@ -30,7 +30,6 @@ export interface MainTranscriptPerformanceAccumulator {
 }
 
 declare global {
-  // Installed by the desktop performance harness in Electron main only.
   var __CANOPY_MAIN_TRANSCRIPT_PERF__:
     | MainTranscriptPerformanceAccumulator
     | undefined;

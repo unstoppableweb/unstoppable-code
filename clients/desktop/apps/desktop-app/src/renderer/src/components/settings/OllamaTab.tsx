@@ -52,24 +52,13 @@ import {
   SettingsTextField,
 } from './SettingsLayout';
 
-/** Exact official Ollama download URL opened through the safe external browser. */
 const OLLAMA_DOWNLOAD_URL = 'https://ollama.com/download';
-/** Official manual installation instructions for Linux. */
 const OLLAMA_LINUX_DOWNLOAD_URL = 'https://ollama.com/download/linux';
-/** The install failure's own sentence; the reason stays behind Copy details. */
 const INSTALL_FAILED_MESSAGE = "Couldn't install Ollama.";
-/** Official Ollama model list, opened through the safe external browser. */
 const OLLAMA_MODEL_LIST_URL = 'https://ollama.com/search';
-/** Loopback host used for every localhost-only Ollama connection. */
 const OLLAMA_LOOPBACK_HOST = '127.0.0.1';
-/** Inline validation message shown when the port input is out of range. */
 const INVALID_PORT_MESSAGE = 'Port must be a whole number between 1 and 65535.';
 
-/**
- * Parse a port input string, returning the numeric port when it is a whole
- * number in the inclusive `1..65535` range, or `null` otherwise. Mirrors the
- * backend validation so the inline error and the server agree.
- */
 function parsePort(value: string): number | null {
   const trimmed = value.trim();
   if (!/^\d+$/.test(trimmed)) {
@@ -84,7 +73,6 @@ function parsePort(value: string): number | null {
 
 type OllamaServerStatus = OllamaState['status'];
 
-/** The server's state as the card's top line says it. */
 function statusLabel(status: OllamaServerStatus): string {
   switch (status) {
     case 'stopped':
@@ -129,12 +117,10 @@ interface PullState {
 interface OllamaModelRowProps {
   model: OllamaModelEntry;
   deleting: boolean;
-  /** Disable the delete action when model management is gated on connectivity. */
   disabled?: boolean;
   onDelete: (modelName: string) => void;
 }
 
-/** A labelled block of raw model metadata inside the details disclosure. */
 function ModelMetadataBlock({
   title,
   children,
@@ -150,7 +136,6 @@ function ModelMetadataBlock({
   );
 }
 
-/** A metadata text block: a code-sample well inside the model's group. */
 function ModelMetadataPre({
   children,
   expanded = false,
@@ -174,11 +159,6 @@ function ModelMetadataPre({
   );
 }
 
-/**
- * One installed model in the Ollama card's list: its name over its id, the
- * remove button, the unsupported-capability notice when it applies, and
- * every other fact behind a details disclosure.
- */
 function OllamaModelRow({
   model,
   deleting,
@@ -322,11 +302,6 @@ function OllamaModelRow({
   );
 }
 
-/**
- * Settings, Providers, the Ollama card: the server's state and the action
- * that fits it on top, then the mode, the port and the installed models,
- * each a row of its own. Setup rows show only while setup needs them.
- */
 export function OllamaProviderCard(): JSX.Element {
   const [ollamaState, setOllamaState] = useState<OllamaState | null>(null);
   const [portInput, setPortInput] = useState('');
@@ -341,14 +316,10 @@ export function OllamaProviderCard(): JSX.Element {
   } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [deletingModel, setDeletingModel] = useState<string | null>(null);
-  // Setup / installation UX state.
   const [installProgress, setInstallProgress] =
     useState<OllamaInstallProgress | null>(null);
   const [installing, setInstalling] = useState(false);
-  // A failure of the install call itself (the main process reports its own
-  // install failures through progress).
   const [installError, setInstallError] = useState<InlineFailure | null>(null);
-  // Which one-shot setup action is currently running (for per-button spinners).
   const [busyAction, setBusyAction] = useState<
     'mode' | 'save' | 'browse' | 'redetect' | null
   >(null);
@@ -379,17 +350,11 @@ export function OllamaProviderCard(): JSX.Element {
   const unsubStatusRef = useRef<(() => void) | null>(null);
   const unsubPullRef = useRef<(() => void) | null>(null);
   const unsubInstallRef = useRef<(() => void) | null>(null);
-  // What this card started and still waits on. A Settings page kept hidden
-  // hears no broadcast, so only these are known to still run when it shows.
   const ownInstall = useRef(false);
   const ownPulls = useRef(new Set<string>());
-  // The notice of a load that failed, so a later load can end just it.
   const loadFailure = useRef<InlineFailure | null>(null);
 
-  // Load initial state
   useEffect(() => {
-    // The end of an install or a pull another surface started may have gone
-    // unheard while this card's page was hidden.
     if (!ownInstall.current) {
       setInstalling(false);
       setInstallProgress((shown) =>
@@ -441,13 +406,11 @@ export function OllamaProviderCard(): JSX.Element {
         setPortInput(String(DEFAULT_OLLAMA_SERVER_PORT));
       });
 
-    // Subscribe to status updates
     unsubStatusRef.current = window.api.onOllamaStatus((state: OllamaState) => {
       setOllamaState(state);
       setTestResult(null);
     });
 
-    // Subscribe to pull progress
     unsubPullRef.current = window.api.onOllamaPullProgress(
       (progress: OllamaPullProgress) => {
         setPullStates((prev) => ({
@@ -462,7 +425,6 @@ export function OllamaProviderCard(): JSX.Element {
           },
         }));
 
-        // If done, refresh models
         if (progress.done && !progress.error) {
           void window.api
             .refreshOllamaModels()
@@ -480,7 +442,6 @@ export function OllamaProviderCard(): JSX.Element {
       },
     );
 
-    // Subscribe to transient install progress
     unsubInstallRef.current = window.api.onOllamaInstallProgress(
       (progress: OllamaInstallProgress) => {
         setInstallProgress(progress);
@@ -497,8 +458,6 @@ export function OllamaProviderCard(): JSX.Element {
     };
   }, []);
 
-  // Switch operating mode. Persists immediately with the already-saved port so
-  // an unsaved port edit is never committed as a side effect of toggling mode.
   const handleModeChange = useCallback(
     async (nextMode: OllamaConnectionMode): Promise<void> => {
       if (!ollamaState || nextMode === ollamaState.mode) {
@@ -525,7 +484,6 @@ export function OllamaProviderCard(): JSX.Element {
     [ollamaState],
   );
 
-  // Persist the current mode and the port input value.
   const handleSave = useCallback(async (): Promise<void> => {
     setError(null);
     setDeleteWarning(null);
@@ -552,7 +510,6 @@ export function OllamaProviderCard(): JSX.Element {
     }
   }, [portInput, ollamaState?.mode]);
 
-  // Read-only probe of the current port input value. Never persists.
   const handleTestConnection = useCallback(async (): Promise<void> => {
     setError(null);
     const port = parsePort(portInput);
@@ -578,7 +535,6 @@ export function OllamaProviderCard(): JSX.Element {
   }, [portInput]);
 
   const handleInstall = useCallback(async (): Promise<void> => {
-    // Linux installation is intentionally manual; never invoke the installer.
     if (ollamaState?.installation.platform === 'linux') {
       return;
     }
@@ -602,7 +558,6 @@ export function OllamaProviderCard(): JSX.Element {
         setInstallProgress(null);
         return;
       }
-      // The install failure banner below shows it.
       setInstallError(inlineFailure(appError, INSTALL_FAILED_MESSAGE));
       setInstallProgress({ phase: 'failure', message: INSTALL_FAILED_MESSAGE });
     } finally {
@@ -691,8 +646,6 @@ export function OllamaProviderCard(): JSX.Element {
     ownPulls.current.add(modelName);
     try {
       await window.api.pullOllamaModel({ model: modelName });
-      // The call answers once the pull has ended. Its last broadcast says so
-      // too, but a Settings page kept hidden does not hear it.
       setPullStates((prev) => {
         const pull: PullState | undefined = prev[modelName];
         return pull === undefined || pull.done
@@ -701,7 +654,6 @@ export function OllamaProviderCard(): JSX.Element {
       });
     } catch (err) {
       const appError = toAppError(resolveClientAppError(err));
-      // The model's own row shows the failure; a cancelled pull just ends.
       const reason = appError
         ? (inlineFailure(appError, `Couldn't pull ${modelName}.`).details ??
           appError.copy.title)
@@ -769,8 +721,6 @@ export function OllamaProviderCard(): JSX.Element {
   const mode = ollamaState.mode;
   const installation = ollamaState.installation;
   const isLinux = installation.platform === 'linux';
-  // Effective port used in copy/commands: the current input when valid, else
-  // the last-saved port.
   const effectivePort = parsePort(portInput) ?? ollamaState.port;
   const hasUnsavedPort = effectivePort !== ollamaState.port;
   const configuredTestResult =
@@ -783,8 +733,6 @@ export function OllamaProviderCard(): JSX.Element {
       : (ollamaState.serverVersion ??
         (mode === 'managed' ? (installation.version ?? undefined) : undefined));
 
-  // A reachable server: the managed child is up, an external server answered,
-  // or the most recent connection test succeeded.
   const serverReachable =
     !hasUnsavedPort &&
     (configuredTestResult
@@ -795,15 +743,11 @@ export function OllamaProviderCard(): JSX.Element {
     typeof observedServerVersion === 'string' &&
     !isOllamaServerVersionCompatible(observedServerVersion);
 
-  // Managed setup is complete once a validated executable is ready; manual
-  // setup is "complete" once the external server is reachable.
   const setupComplete =
     (mode === 'managed' ? installation.ready : serverReachable) &&
     !incompatibleServerVersion;
   const modelActionsDisabled = !setupComplete;
 
-  // Managed installation sub-view. Failure is only shown while the installation
-  // is not otherwise ready so a stale failure can never mask a later recovery.
   const managedView:
     | 'installing'
     | 'failure'
@@ -888,9 +832,6 @@ export function OllamaProviderCard(): JSX.Element {
     </>
   );
 
-  // The card's top line: the server's state in words, and the one action
-  // that fits it. The app has no start action: managed mode starts Ollama
-  // when a local model is needed, and a manual server is yours to run.
   let stateLine: string;
   if (mode === 'managed' && managedView === 'installing') {
     stateLine = 'Installing Ollama…';
@@ -936,12 +877,10 @@ export function OllamaProviderCard(): JSX.Element {
         Download Ollama
       </Button>
     );
-  } else if (
-    !(
-      mode === 'managed' &&
-      (managedView === 'installing' || managedView === 'failure')
-    )
-  ) {
+  } else if (!(
+    mode === 'managed' &&
+    (managedView === 'installing' || managedView === 'failure')
+  )) {
     headerAction = (
       <Button
         size="compact"
@@ -957,7 +896,6 @@ export function OllamaProviderCard(): JSX.Element {
     );
   }
 
-  // The port saves when the field loses focus, as every Settings field does.
   const savePortInput = (): void => {
     const port = parsePort(portInput);
     if (port === null) {
@@ -977,7 +915,6 @@ export function OllamaProviderCard(): JSX.Element {
         {...(pageError?.details === undefined
           ? {}
           : { details: pageError.details })}
-        // The server's own status text can quote paths and output.
         blockMessageFromReplay={error === null}
         testId="ollama-page-error"
       />
@@ -1062,8 +999,6 @@ export function OllamaProviderCard(): JSX.Element {
       )}
 
       <SettingsGroup surface="plain">
-        {/* The dialog is named Ollama, so the row names what its state is
-            about and says it in words. */}
         <SettingsRow
           dataTestId="ollama-provider-row"
           label="Server"
@@ -1144,7 +1079,6 @@ export function OllamaProviderCard(): JSX.Element {
           }
         />
 
-        {/* Managed mode: where the Ollama app comes from. */}
         {mode === 'managed' && managedView === 'not-found' && (
           <SettingsRow
             label="Existing installation"
@@ -1181,7 +1115,6 @@ export function OllamaProviderCard(): JSX.Element {
           />
         )}
 
-        {/* Manual mode: how to start the server yourself. */}
         {mode === 'manual' && (
           <SettingsRow
             label="Start the server"

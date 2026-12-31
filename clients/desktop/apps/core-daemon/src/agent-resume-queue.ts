@@ -22,14 +22,6 @@ import {
   type CoreAgentResumeQueueSnapshot,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * The resume queue on core-daemon (CAN-9909, CAN-4708, CAN-9908), its single
- * writer on macOS, Linux and Windows. Electron main reads, enqueues, loads and
- * saves `<data>/resume-queue.json` through
- * `core.agent.usageLimit.resumeQueue.{load,save,get,enqueue}` as the launching
- * desktop's proven peer; it never reads or writes the file itself.
- */
-
 function hostPlatform(): StorageHostPlatform {
   try {
     return hostPlatformOperatingSystem();
@@ -49,10 +41,6 @@ function refuseUnlessDesktopPeer(
     });
 }
 
-/**
- * Bound legacy stored error strings to the wire schema; refuse over-limit
- * suppression lists as unreadable rather than silently dropping stopped items.
- */
 function wireSnapshot(
   snapshot: StoredResumeQueueSnapshot,
 ): CoreAgentResumeQueueSnapshot {
@@ -86,7 +74,6 @@ function wireSnapshot(
   };
 }
 
-/** Typed and redacted: no chat IDs, titles or paths in the error. */
 function failure(error: unknown, failed: string): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   if (error instanceof ResumeQueueFullError) {
@@ -136,11 +123,8 @@ async function guarded<T>(failed: string, run: () => Promise<T>): Promise<T> {
 }
 
 export interface DaemonResumeQueueOptions {
-  /** Tests only: the compiled storage rows otherwise. */
   readonly rows?: readonly StorageOwnershipRow[];
-  /** Decides a row scoped by platform; this host's unless given. */
   readonly platform?: StorageHostPlatform;
-  /** Tests only: wall clock for newly enqueued entries. */
   readonly now?: () => number;
 }
 

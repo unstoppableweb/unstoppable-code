@@ -5,11 +5,6 @@ import {
   turnOutcomeEntries,
 } from './turn-outcome-label';
 
-/**
- * "· 1 blocked · 2 failed · 1 interrupted": how a run of steps went, the one
- * rendering behind a step group's line and a finished turn's header. In a
- * narrow row, wrap between counts to keep each number with its label.
- */
 export function TurnOutcomeWords({
   outcomes,
   recoveredFailed,
@@ -17,11 +12,8 @@ export function TurnOutcomeWords({
   entryTestIdPrefix,
 }: {
   outcomes: TurnOutcomeCounts;
-  /** How many of the errors a later call of the same kind recovered. */
   recoveredFailed?: number;
-  /** Start with a `·`, for words that follow other words. */
   leadingSeparator?: boolean;
-  /** Tags each count `<prefix>-blocked`, `-failed` or `-interrupted`. */
   entryTestIdPrefix?: string;
 }): JSX.Element {
   return (

@@ -1,5 +1,3 @@
-// Sanitizes stored usage metric events: anything that is not a well-formed
-// event of a known type is dropped rather than repaired.
 import {
   isUsageInitiationSource,
   type AgentAuditStatus,

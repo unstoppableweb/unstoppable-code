@@ -15,7 +15,6 @@ export function normalizeAjvDataPath(dataPath: string | undefined): string {
     .replace(/\[(\d+)\]/g, '/$1');
 }
 
-/** Decodes one JSON Pointer segment (`~1` is `/`, `~0` is `~`). */
 function decodePointerSegment(segment: string): string {
   return segment.replace(/~1/g, '/').replace(/~0/g, '~');
 }
@@ -24,18 +23,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Own-property lookup: inherited `Object.prototype` names are never declared. */
 function ownValue(record: Record<string, unknown>, key: string): unknown {
   return Object.prototype.hasOwnProperty.call(record, key)
     ? record[key]
     : undefined;
 }
 
-/**
- * Resolves a local `$ref` (`#`, `#/definitions/x`, `#/$defs/x`, any `#/...`
- * JSON Pointer into the root schema). Remote references are not followed; a
- * node that cannot be resolved simply contributes no declarations.
- */
 function resolveLocalRef(root: Record<string, unknown>, ref: string): unknown {
   if (ref === '#') return root;
   if (!ref.startsWith('#/')) return undefined;
@@ -47,11 +40,6 @@ function resolveLocalRef(root: Record<string, unknown>, ref: string): unknown {
   return node;
 }
 
-/**
- * Every schema node that governs the current position: the node itself, what
- * its `$ref` points at, and each `allOf`/`anyOf`/`oneOf` branch — recursively,
- * with a visited set so a self-referential schema terminates.
- */
 function expandSchemaNodes(
   root: Record<string, unknown>,
   nodes: readonly unknown[],
@@ -78,28 +66,6 @@ function expandSchemaNodes(
   return out;
 }
 
-/**
- * Describes WHERE validation failed without echoing anything the data chose.
- *
- * `instancePath` names the failing property, and for `additionalProperties`,
- * `patternProperties` or `propertyNames` that name comes from the agent's
- * response — not from the pipeline. This message becomes the outbound
- * structured-output retry prompt and the persisted failure, so a configured
- * value used as a property name would travel back to the vendor. JSON Pointer
- * escaping makes that worse rather than better: it rewrites `/` as `~1`, and a
- * later exact-value pass cannot recognise a value it has transformed.
- *
- * So the pointer is walked against the SCHEMA and the DATA together:
- *
- * - a segment is kept as a name only when it is an OWN key of a `properties`
- *   object in some schema node governing that position — through `$ref` and
- *   `allOf`/`anyOf`/`oneOf` — so a name the pipeline author wrote stays useful
- *   and `constructor`/`toString`/`__proto__` are never mistaken for one;
- * - a segment is kept as a position only when the DATA at that point really is
- *   an array. JSON object keys can be any string, digits included, so a numeric
- *   segment alone proves nothing;
- * - anything else becomes `<property>`.
- */
 function describeInstanceLocation(
   schema: Record<string, unknown>,
   payload: unknown,
@@ -180,13 +146,6 @@ function formatAjvErrors(
     .join('; ');
 }
 
-/**
- * Validate an arbitrary value against a caller-authored JSON schema. Shared
- * by Claude worker structured results (`claude-worker-session-service.ts`) and
- * Cursor pipeline structured output (`cursor-prompt-runner.ts`) so both
- * enforce the requested schema the same way instead of trusting a bare
- * `JSON.parse`.
- */
 export function validateAgainstSchema(
   schema: Record<string, unknown>,
   payload: unknown,

@@ -32,30 +32,17 @@ import type { PreferencesData } from '@canopy/protocol/preferences';
 import { USAGE_DATA_KEYS } from '@canopy/protocol/usage-data';
 import { createDaemonPreferenceModelFacts } from './preference-model-facts';
 
-/** What a proven desktop peer gets for the read-only config module (CAN-3166). */
 export const DAEMON_CONFIG_READ_CALLER_GRANTS = [CONFIG_GRANTS.read] as const;
 
 export interface DaemonConfigReadOptions {
-  /** The canonical data root holding `preferences.json` and `app-workspaces/`. */
   readonly dataRoot: string;
-  /** The host platform for preferences normalization facts. */
   readonly platform: string;
   readonly syncDirectory: (path: string) => Promise<'flushed' | 'unsupported'>;
   readonly log: PreferencesLog;
-  /**
-   * The active preferences document when the daemon owns writes; when present,
-   * `preferenceDocument.module` already registers `core.config.document.get`
-   * and `core.config.legacyClientLocal.get`, so this module registers only
-   * `core.config.get` over the same document.
-   */
   readonly existingPreferences?: DaemonPreferences;
+  readonly githubUsername?: () => Promise<string | null>;
 }
 
-/**
- * `core.config.get` (whose error schema declares it) carries the runtime's
- * not-admitted code, so a window's read can refuse instead of reading in
- * Electron main (CAN-9913 L7 C1). The document reads stay code-free.
- */
 function configReadsStopped(notAdmitted = false): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
@@ -73,12 +60,6 @@ export interface DaemonConfigReadService {
   }>;
 }
 
-/**
- * Strictly read-only `core.config.*` query handlers on the core daemon
- * (CAN-3166). While `preferences` remains `transitionOwner: legacy`, every
- * read uses `readMayRecover: () => false` and never writes to disk; write
- * instructions stay unregistered until CAN-8422 transfers writer authority.
- */
 export function createDaemonConfigReadService(
   options: DaemonConfigReadOptions,
 ): DaemonConfigReadService {
@@ -88,9 +69,6 @@ export function createDaemonConfigReadService(
   if (options.existingPreferences) {
     preferences = options.existingPreferences;
   } else {
-    // Mutually exclusive with `preferences.ts` (`existingPreferences` is set
-    // whenever the daemon-owned preferences module is composed), so this
-    // process-global normalization environment is installed at most once.
     installPreferencesNormalizationEnvironment(
       createDaemonPreferenceModelFacts({ platform: options.platform }),
     );
@@ -136,14 +114,6 @@ export function createDaemonConfigReadService(
         },
         preferencesLoadFailed: () =>
           Promise.resolve(
-            // Called only after `readPreferences()` sets `lastServed`.
-            // In read-only legacy mode (`ownsDocumentQueries`), nothing calls
-            // `acknowledgeLoadError()` on this repository; Electron main checks
-            // its own load-error / recovery latch before routing and stays in
-            // process when set. Here we only fail on a live `pending` read.
-            // Once CAN-8422 passes `existingPreferences`, the daemon owns the
-            // load-error lifecycle and checks both `peekLoadError()` and
-            // `isRecoveryLatched()`.
             ownsDocumentQueries
               ? lastServed?.outcome === 'pending'
               : lastServed?.outcome === 'pending' ||
@@ -152,6 +122,9 @@ export function createDaemonConfigReadService(
           ),
         readAppAdvisorSettings: () =>
           readAppAdvisorConfigValue(options.dataRoot),
+        ...(options.githubUsername && {
+          githubUsername: options.githubUsername,
+        }),
       },
       params,
     );
@@ -190,8 +163,6 @@ export function createDaemonConfigReadService(
 
   const documentHandlers = createCoreConfigDocumentHandlers({
     preferences,
-    // Strictly read-only while `transitionOwner` is `legacy`: no writes are
-    // registered here, so this commit-event epoch never emits commits.
     events: createConfigCommitEvents({ epoch: 'read-only' }),
   });
 

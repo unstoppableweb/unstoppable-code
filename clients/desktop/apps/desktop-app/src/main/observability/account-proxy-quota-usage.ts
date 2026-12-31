@@ -16,7 +16,6 @@ export interface AccountProxyQuotaUsagePorts {
     signal: AbortSignal,
   ) => Promise<AccountProxyUsageReadResult>;
   changed: () => void;
-  now?: () => number;
 }
 
 export interface AccountProxyQuotaUsageRefreshOptions {
@@ -45,15 +44,10 @@ const INTERACTIVE_FRESHNESS_MS = 30_000;
 const BACKGROUND_FRESHNESS_MS = 180_000;
 const MAX_CONCURRENT_READS = 2;
 
-/**
- * Canonical per-account proxy quota snapshots for ObservabilityService.
- * Inventory reconciliation is synchronous and never performs provider I/O.
- */
 export class AccountProxyQuotaUsage {
   private readonly inventory: AccountProxyQuotaUsagePorts['inventory'];
   private readonly read: AccountProxyQuotaUsagePorts['read'];
   private readonly changed: AccountProxyQuotaUsagePorts['changed'];
-  private readonly now: () => number;
   private readonly accounts = new Map<string, AccountState>();
   private readonly snapshots = new Map<string, AccountProxyUsageSnapshot>();
   private readonly appliedGateResults = new WeakSet<object>();
@@ -65,10 +59,8 @@ export class AccountProxyQuotaUsage {
     this.inventory = ports.inventory;
     this.read = ports.read;
     this.changed = ports.changed;
-    this.now = ports.now ?? Date.now;
   }
 
-  /** Reconcile the current inventory and seed only eligible passive snapshots. */
   public reconcile(): void {
     if (this.disposed) return;
 
@@ -104,9 +96,7 @@ export class AccountProxyQuotaUsage {
           key,
           identity: entry.identity,
           provider: entry.provider,
-          fetchGate: new ClaudeUsageFetchGate<AccountProxyUsageReadResult>({
-            now: (): number => this.now(),
-          }),
+          fetchGate: new ClaudeUsageFetchGate<AccountProxyUsageReadResult>(),
           controller: new AbortController(),
           entry,
         };
@@ -152,7 +142,6 @@ export class AccountProxyQuotaUsage {
     );
   }
 
-  /** Abort reads and release the canonical cache when the owner is disposed. */
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -213,7 +202,7 @@ export class AccountProxyQuotaUsage {
     }
     this.appliedGateResults.add(result);
 
-    const completedAt = Math.max(this.now(), result.startedAt);
+    const completedAt = Math.max(Date.now(), result.startedAt);
     if (result.value.status === 'success') {
       const previous = this.snapshots.get(account.key);
       const planType = result.value.planType ?? previous?.planType;
@@ -334,8 +323,6 @@ export class AccountProxyQuotaUsage {
 
     const passiveAt = timestamp(passive.lastUpdatedAt);
     const currentAt = timestamp(current.lastUpdatedAt);
-    // A successful live read always records its actual completion timestamp;
-    // never let later passive headers replace its richer provider snapshot.
     const hasLiveSuccess =
       current.source === 'live' && current.lastUpdatedAt !== undefined;
     if (hasLiveSuccess) return false;

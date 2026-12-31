@@ -4,14 +4,6 @@ import { isAbsolute, join, posix, resolve, sep, win32 } from 'node:path';
 import { MAX_SHARED_ARTIFACT_TITLE_LENGTH } from '@canopy/protocol/shared-artifacts';
 import { WORKFLOW_ASSISTANT_CHAT_ROOT_NAME } from '@canopy/protocol/chat-targets';
 
-/**
- * Pure HTML, image, title, path-normalization and confined-read primitives for
- * `worker.sharedArtifact.source.*` in `core-daemon` (CAN-9907). Matches
- * Electron main's `prepare.ts`, `prepare-site.ts`, `page-title.ts`,
- * `prepare-visual-html.ts`, `authorized-file-open.ts`, and
- * `strip-http-equiv-meta.ts` without importing Electron or UI packages.
- */
-
 export const SHARED_ARTIFACT_STRIPPED_HTTP_EQUIV: ReadonlySet<string> = new Set(
   [
     'refresh',
@@ -47,11 +39,6 @@ export function isWindowsNetworkOrDevicePath(pathValue: string): boolean {
   );
 }
 
-/**
- * Workflow assistant storage under `canonicalDataRoot` is never readable by
- * shared-artifact source preparation (CAN-8244). Core-daemon holds no live
- * navigation selection, so all workflow-assistant storage paths fail closed.
- */
 async function assertNotWorkflowAssistantStorage(
   canonicalPath: string,
   canonicalDataRoot: string,
@@ -75,10 +62,6 @@ async function assertNotWorkflowAssistantStorage(
   }
 }
 
-/**
- * Nonblocking, identity-checked regular-file open confined to `roots`;
- * mirrors Electron main's `openAuthorizedRegularFile`.
- */
 export async function openConfinedRegularFile(
   absolutePath: string,
   roots: ConfinedFileRoots,
@@ -131,7 +114,6 @@ export async function openConfinedRegularFile(
   }
 }
 
-/** Reads at most `limit` bytes from the handle, regardless of its earlier stat. */
 export async function readHandleUpTo(
   fileHandle: FileHandle,
   limit: number,
@@ -148,7 +130,6 @@ export async function readHandleUpTo(
   return Buffer.concat(chunks, size);
 }
 
-/** Reads at most `maxBytes` of a confined regular file; refuses oversized files. */
 export async function readConfinedRegularFile(
   absolutePath: string,
   roots: ConfinedFileRoots,
@@ -174,10 +155,6 @@ export async function readConfinedRegularFile(
   }
 }
 
-/**
- * A file-tree path relative to its root, with `/` separators. Matches
- * `apps/desktop-app/src/main/services/file-tree-relative-path.ts`.
- */
 export function normalizeSourceRelativePath(value: string): string | null {
   if (win32.isAbsolute(value) || /^[a-zA-Z]:/.test(value)) {
     return null;
@@ -200,7 +177,6 @@ export function normalizeSourceRelativePath(value: string): string | null {
   return segments.join('/');
 }
 
-/** True when `value` holds no control characters or lone surrogates. */
 export function isVisualText(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
     const code = value.charCodeAt(index);
@@ -222,7 +198,6 @@ export function isVisualText(value: string): boolean {
 const SVG_ROOT =
   /^\s*(?:<\?xml[^>]*>\s*)?(?:(?:<!--[^]*?-->|<!DOCTYPE\s+svg\b[^>[]*(?:\[[^\]]*\])?\s*>)\s*)*<svg(?:\s|>)/i;
 
-/** The sniffed image media type of `bytes`, or undefined. */
 export function imageMime(bytes: Buffer): string | undefined {
   if (
     bytes.length >= 8 &&
@@ -294,10 +269,6 @@ export type InlineVisualImagesResult =
       readonly reason: InlineVisualImagesFailureReason;
     };
 
-/**
- * Inlines workspace images as data URLs within `options.roots`, matching
- * `prepare-visual-html.ts#inlineVisualImages`.
- */
 export async function inlineConfinedVisualImages(
   html: string,
   cwd: string,
@@ -394,14 +365,11 @@ export async function inlineConfinedVisualImages(
   };
 }
 
-/** A title within the protocol's bound, or undefined when nothing is left. */
 export function sharedArtifactDefaultTitle(name: string): string | undefined {
   const bounded = name.trim().slice(0, MAX_SHARED_ARTIFACT_TITLE_LENGTH);
   const trimmed = bounded.replace(/[\uD800-\uDBFF]$/u, '').trim();
   return trimmed.length > 0 ? trimmed : undefined;
 }
-
-// ----------------------------------------------------------------- page title
 
 const SKIPPED_TITLE_ELEMENTS: ReadonlySet<string> = new Set([
   'script',
@@ -471,10 +439,6 @@ function closingTagIndex(source: string, name: string, from: number): number {
   return index;
 }
 
-/**
- * The document's `<title>` text with character references decoded, whitespace
- * collapsed and trimmed. Mirrors `shared-artifacts/page-title.ts`.
- */
 export function htmlDocumentTitle(html: string): string | undefined {
   const source = html.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
   let position = 0;
@@ -517,8 +481,6 @@ export function htmlDocumentTitle(html: string): string | undefined {
   }
   return undefined;
 }
-
-// -------------------------------------------------- http-equiv meta stripping
 
 const META_TAG_OPEN_LENGTH = '<meta'.length;
 
@@ -1058,10 +1020,6 @@ function neutralizeFrom(
   }
 }
 
-/**
- * Strips `<meta http-equiv>` tags matching `httpEquivValues` with linear work
- * bounds; exact parity with `@canopy/ui-shared/lib/strip-http-equiv-meta`.
- */
 export function stripHttpEquivMetaTags(
   content: string,
   httpEquivValues: ReadonlySet<string> = SHARED_ARTIFACT_STRIPPED_HTTP_EQUIV,

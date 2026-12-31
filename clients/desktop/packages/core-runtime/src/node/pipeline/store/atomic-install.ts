@@ -18,7 +18,6 @@ import {
   type StorageWriterPrincipal,
 } from '../../../storage';
 
-/** The row, principal and module a durable install claims for admission. */
 export interface DurableInstallClaim {
   readonly namespace:
     | 'pipeline_definitions'
@@ -29,7 +28,6 @@ export interface DurableInstallClaim {
   readonly writer: StorageWriterPrincipal;
   readonly module: string;
   readonly ownership?: readonly StorageOwnershipRow[];
-  /** The writing host's own OS, which decides the platform-scoped rows. */
   readonly platform?: StorageHostPlatform;
 }
 
@@ -45,7 +43,6 @@ function errorCode(error: unknown): string {
     : '';
 }
 
-/** Retries transient sharing violations; never deletes the destination. */
 export function renameWithRetry(source: string, target: string): void {
   for (let attempt = 0; ; attempt += 1) {
     try {
@@ -63,16 +60,6 @@ export function renameWithRetry(source: string, target: string): void {
   }
 }
 
-/**
- * The daemon's durable install for the definitions store (CAN-5092), with
- * execution-engine's synchronous atomic writer's install semantics: the
- * claim is admitted before anything is written, a complete sibling file is
- * synced and renamed over the target, then its folder is flushed through
- * the host's platform flush. A failed flush after the rename rejects with a
- * storage outcome-unknown error; any earlier failure removes the sibling and
- * leaves the target as it was. It does not register W5 root presence, which
- * must be settled before the daemon path is switched on.
- */
 export function createDurableAtomicInstall(
   flushDirectorySync: (directory: string) => void,
 ): (
@@ -105,9 +92,7 @@ export function createDurableAtomicInstall(
         if (mode !== undefined) {
           try {
             fchmodSync(fd, mode);
-          } catch {
-            // The creation mode already applies.
-          }
+          } catch {}
         }
         fsyncSync(fd);
       } finally {
@@ -119,9 +104,7 @@ export function createDurableAtomicInstall(
       if (!installed) {
         try {
           unlinkSync(tempPath);
-        } catch {
-          // The sibling may never have been created.
-        }
+        } catch {}
       }
     }
     try {

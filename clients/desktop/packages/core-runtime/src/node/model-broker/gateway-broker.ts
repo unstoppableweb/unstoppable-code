@@ -33,57 +33,27 @@ import {
   type ModelGatewayRouteLeaseResult,
 } from './model-gateway-authorization';
 
-/**
- * CAN-10600 (G-4a): daemon routes to an organization's, the account's
- * Personal, or this computer's model gateway, beside the Cloud broker and on
- * a proxy of its own. Each upstream attempt leases the gateway's key from the
- * daemon's custody and re-checks the route; a mid-route key rotation of the
- * same gateway is followed, as main follows it. A route opens only at the
- * key generation its launch admitted, and never falls back to AI Credits or a
- * native provider: an unavailable gateway refuses.
- *
- * Whether the gateway still routes the owner's work (the daemon's gateway
- * index, the owner's gateway requirement, this computer's opt-outs) and the
- * governed check of each `<id>@<orgId>` model come from the injected
- * {@link DaemonGatewayRouteAuthority}.
- */
-
 export type DaemonGatewayRouteGateway =
   | {
       readonly kind: 'account';
-      /** The signed-in account the route's key belongs to. */
       readonly accountId: string;
       readonly organizationId: string;
       readonly gatewayId?: string;
     }
-  /** This computer's gateway, used while the account names no Personal organization. */
   | { readonly kind: 'device'; readonly organizationId: string };
 
 export interface DaemonGatewayRouteBinding {
-  /**
-   * What the route serves (a pipeline execution, a chat turn); released with
-   * it. Never a capability.
-   */
   readonly holderId: string;
-  /** `personal` or `org:<uuid>`, as the holder's authority recorded it. */
   readonly owner: string;
   readonly harness: 'claude' | 'codex';
   readonly gateway: DaemonGatewayRouteGateway;
-  /**
-   * The routed https endpoint the key was admitted for, as its record stores
-   * it. A device gateway's is matched as stored, never normalized again.
-   */
   readonly baseUrl: string;
-  /** The key generation (its `updatedAt`) admitted at launch. */
   readonly credentialVersion: string;
-  /** The admitted model as `<id>@<orgId>`. */
   readonly governedModelId: string;
-  /** Body `model` → `<id>@<orgId>`: the admitted model and its siblings. */
   readonly requestModels: Readonly<Record<string, string>>;
   readonly policyScope: 'owner' | 'union';
   readonly promptCachePassthrough: boolean;
   readonly gatewayKind?: AiGatewayKind;
-  /** Checkpoint a running step before revocation can surface as a provider error. */
   readonly checkpointBeforeRevoke?: (
     blocker: DaemonModelRouteBlocker,
   ) => Promise<void>;
@@ -99,7 +69,6 @@ export type DaemonGatewayRouteUnavailable =
 
 export type DaemonGatewayRouteRefusal =
   | DaemonGatewayRouteUnavailable
-  /** The broker shut down, or the holder was released while the route opened. */
   | 'closed'
   | 'identity-changed'
   | 'egress-blocked';
@@ -111,15 +80,9 @@ export interface DaemonGatewayRouteQuery {
   readonly policyScope: 'owner' | 'union';
 }
 
-/** One current snapshot of whether a gateway route may carry the owner's work. */
 export type DaemonGatewayRouteRead =
   | {
       readonly kind: 'routed';
-      /**
-       * The governed check of one `<id>@<orgId>` model, from the same
-       * snapshot. `upstreamModel` is the slug the route forwards for it, bound
-       * at launch: blocked unless the gateway still maps the id to that slug.
-       */
       modelPolicy(
         governedModelId: string,
         mode: 'admission' | 'presentation',
@@ -139,7 +102,6 @@ export type DaemonGatewayRouteOpen =
   | {
       readonly kind: 'opened';
       readonly routeId: string;
-      /** Child-only configuration; the route capability must never enter argv. */
       readonly child: {
         readonly baseUrl: string;
         readonly authToken: string;
@@ -152,41 +114,28 @@ export interface DaemonGatewayModelBroker {
   openGatewayRoute(
     binding: DaemonGatewayRouteBinding,
   ): Promise<DaemonGatewayRouteOpen>;
-  /** Releases one route, only if it belongs to this holder and owner. */
   release(input: {
     readonly holderId: string;
     readonly owner: string;
     readonly routeId: string;
   }): boolean;
-  /** The holder settled or was cancelled: releases each of its routes. */
   releaseHolder(holderId: string): number;
-  /** Route count per holder, for diagnostics and tests; no secrets. */
   routeCount(holderId?: string): number;
   shutdown(): Promise<void>;
 }
 
-/**
- * One route, from its open to its end. Only `end` withdraws it; an ended
- * route has left the broker's set and never reopens.
- */
 interface Route {
   readonly binding: DaemonGatewayRouteBinding;
-  /** The binding's owner, serialized. */
   readonly owner: string;
   readonly upstream: AbortController;
-  /** Settles once `end` ran. */
   readonly ended: Promise<void>;
   state: 'opening' | 'open' | 'revoking' | 'ended';
-  /** Its open answered `opened`: only then can a step run on it. */
   delivered?: true;
   authorization?: ModelGatewayRouteAuthorization;
-  /** Set once the proxy registered the route; `end` unregisters and clears it. */
   proxyRouteId?: string;
-  /** What an open that this ended answers. */
   endReason?: DaemonGatewayRouteRefusal;
 }
 
-/** A slug the route forwards upstream, and the `<id>@<orgId>` launch bound it to. */
 interface BoundRequestModel {
   readonly upstreamModel: string;
   readonly governedModelId: string;
@@ -194,50 +143,36 @@ interface BoundRequestModel {
 
 interface RouteCheckRequest {
   readonly mode: 'admission' | 'presentation';
-  /** In order: the bound model's refusal is route-wide, a sibling's local. */
   readonly models: readonly BoundRequestModel[];
-  /** Lease the route's key at the attempt's fence. */
   readonly lease?: boolean;
-  /** Check egress after the lease, as the attempt's last await. */
   readonly egress?: boolean;
 }
 
 type RouteCheck =
   | {
       readonly kind: 'approved';
-      /** Unapplied; null unless the request leased. */
       readonly lease: ModelGatewayAuthorizationLease | null;
     }
   | { readonly kind: 'refused'; readonly reason: DaemonGatewayRouteRefusal }
-  /** The sibling is blocked: refused locally, the route kept. */
   | { readonly kind: 'model-refused' }
-  /** Every attempt read across a change. */
   | { readonly kind: 'unsettled' };
 
-/** The route's key at a fence; unapplied. */
 type RouteLease =
   | { readonly kind: 'leased'; readonly lease: ModelGatewayAuthorizationLease }
   | { readonly kind: 'refused'; readonly reason: DaemonGatewayRouteRefusal };
 
 const UNAVAILABLE = 'gateway-unavailable';
-/** One fresh read follows a change during the first. */
 const CHECK_ATTEMPTS = 2;
 
 const refusedOpen = (
   reason: DaemonGatewayRouteRefusal,
 ): DaemonGatewayRouteOpen => ({ kind: 'refused', reason });
 
-/** What an open answers once something else ended its route. */
 const endedOpen = (route: Route): DaemonGatewayRouteOpen =>
   refusedOpen(route.endReason ?? 'closed');
 
 const ENDED = Symbol('ended');
 
-/**
- * `work`'s answer, or ENDED as soon as the route ends first: no wait outlasts
- * a release, a revocation or a shutdown. What `work` answers after that goes
- * to `late`, to undo.
- */
 function untilEnded<T>(
   route: Route,
   work: Promise<T>,
@@ -265,14 +200,12 @@ function untilEnded<T>(
         signal.removeEventListener('abort', onEnd);
         if (answered) return;
         answered = true;
-        // Resolved with `work` itself, so its rejection reaches the caller.
         resolve(work);
       },
     );
   });
 }
 
-/** Every slug the binding forwards for its admitted model. */
 const admittedRequestModels = (
   binding: DaemonGatewayRouteBinding,
 ): BoundRequestModel[] =>
@@ -283,7 +216,6 @@ const admittedRequestModels = (
       governedModelId,
     }));
 
-/** A refusal that withdraws a running route pauses it on this blocker. */
 const blockerFor = (
   reason: DaemonGatewayRouteRefusal,
 ): DaemonModelRouteBlocker => (reason === 'policy' ? 'policy' : 'gateway');
@@ -298,7 +230,6 @@ const leaseRefusal = (
       : UNAVAILABLE;
 
 export function createDaemonGatewayModelBroker(options: {
-  /** This broker's own proxy; its shutdown closes it. */
   readonly proxy: CodexGatewayProxyService;
   readonly custody: Pick<
     ModelGatewayCustody,
@@ -308,18 +239,10 @@ export function createDaemonGatewayModelBroker(options: {
     CloudAccountAuthority,
     'onAccountChanged' | 'onCustodyInvalidated'
   >;
-  /** This computer's gateway opt-outs changed. */
   readonly onDeviceUseChange?: (listener: () => void) => () => void;
   readonly routes: DaemonGatewayRouteAuthority;
-  /** The local-only egress check: at open, in preflight and after each attempt's lease. */
   readonly blockedByEgress: (baseUrl: string) => boolean | Promise<boolean>;
-  /** The client identity an IBM Bob gateway admits. */
   readonly bobUserAgent: string;
-  /**
-   * E2E builds only (CAN-10602): the deterministic local provider the
-   * upstream is sent to instead of the routed endpoint, as main's
-   * `getMockLlmOrigin`. Every check still runs on the routed endpoint.
-   */
   readonly requestOrigin?: string;
 }): DaemonGatewayModelBroker {
   const routes = new Set<Route>();
@@ -332,7 +255,6 @@ export function createDaemonGatewayModelBroker(options: {
   });
   let closed = false;
 
-  /** The only destructive path. Idempotent: false once the route ended. */
   function end(
     route: Route,
     reason: DaemonGatewayRouteRefusal = 'closed',
@@ -350,20 +272,16 @@ export function createDaemonGatewayModelBroker(options: {
     return true;
   }
 
-  /** Settles once the route ended: a release or shutdown may end it first. */
   function revoke(
     route: Route,
     blocker: DaemonModelRouteBlocker = 'gateway',
   ): Promise<void> {
     if (route.state === 'revoking') return route.ended;
     const checkpoint = route.binding.checkpointBeforeRevoke;
-    // A route its holder hasn't received runs no step: nothing to checkpoint.
     if (route.state !== 'open' || !route.delivered || !checkpoint) {
       end(route, UNAVAILABLE);
       return route.ended;
     }
-    // Fence new attempts now; abort a running stream only once the step
-    // recorded its pause. A failed checkpoint still withdraws the route.
     route.state = 'revoking';
     void Promise.resolve()
       .then(() => checkpoint(blocker))
@@ -374,8 +292,6 @@ export function createDaemonGatewayModelBroker(options: {
     return route.ended;
   }
 
-  // A Cloud custody clear or reset withdraws the account's gateway keys too,
-  // from routes still opening as well.
   const unsubscribe = options.cloudAccount?.onCustodyInvalidated?.(() => {
     for (const route of [...routes])
       if (route.binding.gateway.kind === 'account') void revoke(route);
@@ -406,8 +322,6 @@ export function createDaemonGatewayModelBroker(options: {
   ): Promise<DaemonGatewayRouteOpen> {
     const { binding } = route;
     const admittedModels = admittedRequestModels(binding);
-    // Every await below answers at once if something else ends the route,
-    // and an open whose route ended answers with that end.
     const blocked = await untilEnded(route, egressBlocked(baseUrl));
     if (blocked === ENDED || route.state !== 'opening') return endedOpen(route);
     if (blocked) return refusedOpen('egress-blocked');
@@ -436,7 +350,6 @@ export function createDaemonGatewayModelBroker(options: {
       return endedOpen(route);
     }
     route.authorization = authorization;
-    // Checked as the gateway the route is pinned to, as its key is read.
     const query: DaemonGatewayRouteQuery = {
       owner,
       gateway:
@@ -447,16 +360,7 @@ export function createDaemonGatewayModelBroker(options: {
       policyScope: binding.policyScope,
     };
 
-    /**
-     * The endpoint custody saved the launch's key for, from the first
-     * admission's current lease: the upstream is built on it, and a key saved
-     * for another never goes.
-     */
     let endpoint: string | undefined;
-    /**
-     * The route's key at `at`: a version it may still present, from the
-     * gateway and endpoint the route is pinned to. Unapplied.
-     */
     const leaseAt = async (at: ModelGatewayRouteFence): Promise<RouteLease> => {
       const leased = await untilEnded(
         route,
@@ -497,8 +401,6 @@ export function createDaemonGatewayModelBroker(options: {
       if (!request.lease) return { kind: 'approved', lease: null };
       const leased = await leaseAt(at);
       if (leased.kind === 'refused') return leased;
-      // The attempt's last await before the proxy's send: preflight ran
-      // before the body was read.
       const blocked = request.egress
         ? await untilEnded(route, egressBlocked(baseUrl))
         : false;
@@ -509,20 +411,12 @@ export function createDaemonGatewayModelBroker(options: {
         reason: blocked === ENDED ? 'closed' : 'egress-blocked',
       };
     };
-    /**
-     * `read` at one fence. An answer read across anything that retired
-     * leases (an opt-out or opt-in, an account or custody change, a key save)
-     * is discarded and read again. `settle` acts on the answer in the step
-     * that finds its fence current, or on null once none did, so nothing acts
-     * on a superseded one.
-     */
     const settleAt = async <A, T>(
       read: (at: ModelGatewayRouteFence) => Promise<A>,
       discard: (answer: A) => void,
       settle: (answer: A | null) => T | Promise<T>,
     ): Promise<T> => {
       for (let attempt = 0; attempt < CHECK_ATTEMPTS; attempt++) {
-        // An ended route's fence is never current: nothing to read again.
         if (route.state === 'ended') break;
         const at = authorization.fence();
         const answer = await read(at);
@@ -531,10 +425,6 @@ export function createDaemonGatewayModelBroker(options: {
       }
       return settle(null);
     };
-    /**
-     * The one admission check: the route's routing and models, then its key
-     * and egress, all at one fence.
-     */
     const check = <T>(
       request: RouteCheckRequest,
       settle: (answer: RouteCheck) => T | Promise<T>,
@@ -546,12 +436,6 @@ export function createDaemonGatewayModelBroker(options: {
         },
         (answer) => settle(answer ?? { kind: 'unsettled' }),
       );
-    /**
-     * At open: the route and the key generation the launch admitted, and
-     * with `egress`, the gateway host too. A refusal ends the route and is
-     * answered; an admission answers the endpoint its key was saved for,
-     * having opened the route if `opens`.
-     */
     const admit = (
       egress: boolean,
       opens: boolean,
@@ -594,7 +478,6 @@ export function createDaemonGatewayModelBroker(options: {
       'ibm-bob';
     const routeSecret = randomBytes(32).toString('hex');
     const requestModels = new Map(Object.entries(binding.requestModels));
-    /** A route revoked meanwhile: settles once it ended. */
     const withdrawn = (): Promise<void> =>
       route.state === 'revoking' ? route.ended : Promise.resolve();
 
@@ -605,7 +488,6 @@ export function createDaemonGatewayModelBroker(options: {
           await withdrawn();
           return false;
         }
-        // Egress reads a file; checked once, before the route.
         const blocked = await untilEnded(route, egressBlocked(baseUrl));
         if (blocked === ENDED) return false;
         if (blocked) {
@@ -619,7 +501,6 @@ export function createDaemonGatewayModelBroker(options: {
               await withdrawn();
               return false;
             }
-            // Reads that never settled are the attempt's to decide.
             if (answer.kind !== 'refused') return true;
             await revoke(route, blockerFor(answer.reason));
             return false;
@@ -629,11 +510,7 @@ export function createDaemonGatewayModelBroker(options: {
       admitModel: async (model): Promise<boolean> => {
         const governed = requestModels.get(model);
         if (governed === undefined) return false;
-        // The bound model's refusals are route-wide: preflight and the
-        // attempt checkpoint them, so only the sibling is checked here.
         if (governed === binding.governedModelId) return true;
-        // A route-wide refusal, or reads that never settled, are the
-        // attempt's to decide.
         return check(
           {
             mode: 'presentation',
@@ -652,7 +529,6 @@ export function createDaemonGatewayModelBroker(options: {
         return check(
           {
             mode: 'presentation',
-            // The admitted model's slugs include this one when it is that model.
             models:
               governed === binding.governedModelId
                 ? admittedModels
@@ -682,9 +558,7 @@ export function createDaemonGatewayModelBroker(options: {
       current: (): boolean => route.state === 'open',
       settled: (): Promise<void> =>
         route.state === 'open' ? revoke(route) : withdrawn(),
-      // A gateway's 403 is its own answer: relayed, nothing paused or marked.
       onPolicyRefusal: (): Promise<void> => Promise.resolve(),
-      // Its release still ends a 401 or 403 relay, as it does a stream.
       withdrawalCutsRefusals: true,
       onCredentialRejected: async (_status, credentialVersion) => {
         if (
@@ -692,15 +566,11 @@ export function createDaemonGatewayModelBroker(options: {
           credentialVersion === undefined
         )
           return;
-        // Fences the version at once; a mark custody fails to record (or
-        // throws on) still withdraws the route below.
         const marked = await untilEnded(
           route,
           authorization.reject(credentialVersion).catch(() => undefined),
         );
         if (marked === ENDED) return;
-        // Kept only for a key an attempt could lease: a key saved since the
-        // rejected one, which never leases again here, on the pinned endpoint.
         const releaseLeased = (read: RouteLease): void => {
           if (read.kind === 'leased') read.lease.release();
         };
@@ -721,8 +591,6 @@ export function createDaemonGatewayModelBroker(options: {
         options.proxy.registerRoute({
           daemon,
           sessionId: `daemon-gateway:${binding.holderId}`,
-          // On the endpoint the key was saved for, as main builds it: a stored
-          // device URL may itself end in `/v1`.
           upstreamUrl: claude
             ? (options.requestOrigin ?? admitted.endpoint)
             : `${options.requestOrigin ?? admitted.endpoint}/v1`,
@@ -736,10 +604,7 @@ export function createDaemonGatewayModelBroker(options: {
               }
             : {}),
           stripCacheControl: !binding.promptCachePassthrough,
-          // A gateway key never reaches the child, even echoed in a reply.
           scrubPresentedKey: true,
-          // As main: a gateway gets the child's attribution labels; an
-          // adapted one gets none of its headers at all.
           forwardCanopyHeaders: !bob,
           extraHeaders: {},
           ...(bob
@@ -755,22 +620,16 @@ export function createDaemonGatewayModelBroker(options: {
         (late) => options.proxy.unregisterRoute(late.routeId),
       );
     } catch {
-      // A proxy that can't listen is an unavailable gateway, refused like
-      // any other; an end that came first keeps its own reason.
       if (route.state === 'opening') end(route, UNAVAILABLE);
       return endedOpen(route);
     }
     if (registered === ENDED) return endedOpen(route);
     const lease = registered;
     if (route.state !== 'opening') {
-      // Ended before `end` could see this registration.
       options.proxy.unregisterRoute(lease.routeId);
       return endedOpen(route);
     }
     route.proxyRouteId = lease.routeId;
-    // Anything that moved during the registration, egress included, refuses
-    // the route it would open; ending it withdraws the registration. The
-    // route opens in the step that finds its admission's fence current.
     const late = await admit(true, true);
     if ('kind' in late) return late;
     return {
@@ -792,10 +651,7 @@ export function createDaemonGatewayModelBroker(options: {
       if (
         !owner ||
         normalized === null ||
-        // No slug to govern the admitted model by: nothing may check it.
         admittedRequestModels(binding).length === 0 ||
-        // Main's owner check: organization work runs only on that
-        // organization's gateway. Personal work is the route authority's.
         (owner.kind === 'organization' &&
           normalizeUuid(owner.organizationId) !==
             normalizeUuid(binding.gateway.organizationId))
@@ -813,19 +669,10 @@ export function createDaemonGatewayModelBroker(options: {
         }),
         state: 'opening',
       };
-      // Held from the start, so a release or custody clear reaches it.
       routes.add(route);
       try {
-        // A device URL was normalized once, when written, and names its
-        // stored endpoint as is (CAN-10670); an account's is normalized as
-        // main reads it.
-        const opened = await openRoute(
-          route,
-          owner,
-          binding.gateway.kind === 'device' ? binding.baseUrl : normalized,
-        );
+        const opened = await openRoute(route, owner, normalized);
         if (opened.kind !== 'opened') return opened;
-        // Ended while the open returned: a release, a revocation, a shutdown.
         if (route.state !== 'open') return endedOpen(route);
         route.delivered = true;
         return opened;

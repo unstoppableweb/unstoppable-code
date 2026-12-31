@@ -2,7 +2,6 @@ import type { JSX } from 'react';
 import { AppIconBase } from './AppIconBase';
 import { DEFAULT_ICON_SIZE, ICON_SIZE_PX } from './icon-size';
 
-// Central IconPlayCircle, round outlined, radius 3, stroke 2.
 export function LaunchIcon(): JSX.Element {
   return (
     <AppIconBase size={ICON_SIZE_PX[DEFAULT_ICON_SIZE]} fill="none">

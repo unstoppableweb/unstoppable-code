@@ -21,7 +21,6 @@ import {
 export const TELEMETRY_ORG_PINS_RESET_MIGRATION_KEY =
   'telemetry_org_pins_reset';
 
-/** Remove values the legacy account-wide applier pinned into preferences. */
 export async function migrateOrgPinnedTelemetrySharing(
   account: CanopyCloudAccountPublicState | null,
 ): Promise<boolean> {
@@ -59,9 +58,6 @@ export async function migrateOrgPinnedTelemetrySharing(
       { count: resetScopes.length, scopes: resetScopes },
     );
   }
-  // Refresh before marking even when a previous attempt already committed the
-  // reset. That makes both refresh and marker failures retryable without
-  // leaving the process-lifetime service on a stale legacy value.
   await getTelemetrySyncPort().refreshScopeFromPreferences();
   await markMigrationRun(TELEMETRY_ORG_PINS_RESET_MIGRATION_KEY);
   return resetScopes.length > 0;

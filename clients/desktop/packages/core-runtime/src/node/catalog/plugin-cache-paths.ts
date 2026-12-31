@@ -8,16 +8,6 @@ import {
   type WorkerCatalogCacheRoot,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * CAN-9911 T03: the host-location projection of the plugin catalog documents
- * for `worker.catalog.cache.*`. A trusted host replaces each absolute value
- * of a path-named field with a reference to one of the admitted roots plus a
- * confined relative path, and resolves references back against its own
- * spelling of those roots. Electron main encodes before it publishes; the
- * daemon resolves the references against roots it resolves itself. The
- * reply carries no documents.
- */
-
 export type PluginCacheRootPaths = Readonly<
   Partial<Record<WorkerCatalogCacheRoot, string>>
 >;
@@ -26,10 +16,6 @@ export type PluginCacheRootDigests = Partial<
   Record<WorkerCatalogCacheRoot, string>
 >;
 
-/**
- * A path-named value outside every admitted root: the document is not
- * published. `field` names the value for logs; the message never does.
- */
 export class PluginCachePathOutsideRootsError extends Error {
   public constructor(public readonly field: string) {
     super(
@@ -39,7 +25,6 @@ export class PluginCachePathOutsideRootsError extends Error {
   }
 }
 
-/** A reference names a root this host did not resolve, or escapes it. */
 export class PluginCachePathReferenceError extends Error {
   public constructor(message: string) {
     super(message);
@@ -49,14 +34,9 @@ export class PluginCachePathReferenceError extends Error {
 
 export interface PluginCacheProjectionOptions {
   readonly roots: PluginCacheRootPaths;
-  /** Defaults to the running host's path flavor. */
   readonly pathApi?: path.PlatformPath;
 }
 
-/**
- * Where `value` really is: the real location of its longest existing
- * prefix, with the rest of the path after it. Null when no prefix resolves.
- */
 function realLocation(
   value: string,
   realpath: (value: string) => string,
@@ -84,11 +64,6 @@ function isPathKey(key: string | null): boolean {
   return key !== null && WORKER_CATALOG_CACHE_PATH_KEY_PATTERN.test(key);
 }
 
-/**
- * The host path a local `file:` source names, read as text: Git treats `#`,
- * `?` and `%` in such a source as literal path characters, so it is never
- * URL-decoded. Only `file:///…` and `file://localhost/…` qualify.
- */
 function fileSourcePath(
   value: string,
   pathApi: path.PlatformPath,
@@ -105,21 +80,14 @@ function fileSourcePath(
   };
 }
 
-/** A root as it is spelled inside a `file:` source. */
 function rootSourceText(root: string, pathApi: path.PlatformPath): string {
   return pathApi === path.win32 ? `/${root.replace(/\\/g, '/')}` : root;
 }
 
-/** The `file:` source text for a resolved host path, the inverse of {@link fileSourcePath}. */
 function fileSourceText(resolved: string, pathApi: path.PlatformPath): string {
   return `file://${rootSourceText(resolved, pathApi)}`;
 }
 
-/**
- * Git may percent-decode a local `file:` source: the path with its valid
- * escapes decoded must stay in the same root too. A literal `%` that starts
- * no escape stays as it is. Plain paths are never decoded.
- */
 function decodedInside(
   base: string,
   hostPath: string,
@@ -132,19 +100,12 @@ function decodedInside(
   );
 }
 
-/** A `file:` source path with its valid escapes decoded, as Git may read it. */
 function gitDecoded(hostPath: string): string {
   return hostPath.replace(/%[0-9A-Fa-f]{2}/g, (escape) =>
     String.fromCharCode(Number.parseInt(escape.slice(1), 16)),
   );
 }
 
-/**
- * Every host path a path-named value can name, read the way
- * {@link projectPluginCacheHostPaths} reads it: a plain absolute path
- * literally, a local `file:` source both literally and as Git may decode it.
- * Empty when the value names no host path.
- */
 export function pluginCacheHostPathsNamed(
   value: string,
   pathApi: path.PlatformPath = path,
@@ -159,10 +120,6 @@ export function pluginCacheHostPathsNamed(
   return url ? [hostPath, gitDecoded(hostPath)] : [hostPath];
 }
 
-/**
- * The literal text after `root` in `text`, when `text` spells the root as
- * this host does and continues with a separator; otherwise null.
- */
 function literalTail(
   text: string,
   root: string,
@@ -186,18 +143,12 @@ function isAbsoluteAnywhere(value: string): boolean {
   );
 }
 
-/** This host's file system, only for its own path flavor. */
 function hostRealpath(
   pathApi: path.PlatformPath,
 ): ((value: string) => string) | null {
   return pathApi === path ? realpathSync.native : null;
 }
 
-/**
- * Canonical comparison spelling of a root: where it really is, so a caller
- * and the daemon that spell one folder differently (`/var` and
- * `/private/var`) attest the same root. win32 compares case-insensitively.
- */
 function rootSpelling(root: string, pathApi: path.PlatformPath): string {
   const resolved = pathApi.resolve(root);
   const realpath = hostRealpath(pathApi);
@@ -206,7 +157,6 @@ function rootSpelling(root: string, pathApi: path.PlatformPath): string {
   return pathApi === path.win32 ? located.toLowerCase() : located;
 }
 
-/** The digest a caller attests for one of its own roots. */
 export function pluginCacheRootDigest(
   root: string,
   pathApi: path.PlatformPath = path,
@@ -232,12 +182,6 @@ function relativeInside(
   return relative.split(pathApi.sep).join('/');
 }
 
-/**
- * Replace each absolute path-named value with `{ $hostPath: { root, path } }`
- * against the most specific admitted root that contains it. Returns the
- * projected document and the digests of the roots it used. Throws
- * {@link PluginCachePathOutsideRootsError} for a value under no root.
- */
 export function projectPluginCacheHostPaths(
   document: unknown,
   options: PluginCacheProjectionOptions,
@@ -246,10 +190,6 @@ export function projectPluginCacheHostPaths(
   const realpath = hostRealpath(pathApi);
   const real = (value: string): string | null =>
     realpath === null ? null : realLocation(value, realpath, pathApi);
-  // A root is matched as this host spells it and where it really is: a
-  // provider may report a path under either (on macOS `/var` and `/tmp` are
-  // symlinks into `/private`). Both name the same folder, so neither widens
-  // what the background service may write.
   const roots = WORKER_CATALOG_CACHE_ROOTS.flatMap((root) => {
     const configured = options.roots[root];
     if (configured === undefined || configured === '') return [];
@@ -267,8 +207,6 @@ export function projectPluginCacheHostPaths(
   const visit = (node: unknown, key: string | null, at: string): unknown => {
     if (typeof node === 'string') {
       if (!isPathKey(key)) return node;
-      // A local `file:` source names a host path too; it keeps its exact
-      // spelling, which the plugin service compares as source identity.
       const url = /^file:/i.test(node);
       const source = url ? fileSourcePath(node, pathApi) : null;
       if (url && source === null)
@@ -290,9 +228,6 @@ export function projectPluginCacheHostPaths(
           )
             continue;
           used[root] = digest;
-          // The literal text after the root, as this host spells it or where
-          // it really is (`located`), so the host restores the same spelling:
-          // install status matches a facet to its listing by exact path.
           const tail =
             source === null
               ? literalTail(text, spelling, pathApi)
@@ -320,9 +255,6 @@ export function projectPluginCacheHostPaths(
       };
       const projected = reference(candidate, node);
       if (projected !== null) return projected;
-      // A plain path spelled through a symlink outside every root is matched,
-      // and restored, where it really is. A `file:` source keeps the
-      // spelling it was given.
       const located = source === null ? real(candidate) : null;
       const relocated =
         located !== null && located !== candidate
@@ -375,7 +307,6 @@ function readReference(value: Record<string, unknown>): {
     : null;
 }
 
-/** Resolve every `$hostPath` reference against this host's own roots. */
 export function resolvePluginCacheHostPaths(
   document: unknown,
   options: PluginCacheProjectionOptions,
@@ -416,15 +347,11 @@ export function resolvePluginCacheHostPaths(
       if (relativeInside(base, resolved, pathApi) === null)
         throw new PluginCachePathReferenceError(`${at} escapes its folder.`);
       const { spelling } = reference;
-      // A `located` spelling follows where this root really is: the same
-      // folder, so it reaches nothing the root doesn't.
       const realpath = hostRealpath(pathApi);
       const spelled =
         spelling?.located === true && realpath !== null
           ? (realLocation(base, realpath, pathApi) ?? base)
           : base;
-      // A literal spelling must name this same confined path, and a `file:`
-      // source must stay confined however Git reads it.
       const literal =
         spelling === null ? resolved : `${spelled}${spelling.tail}`;
       if (
@@ -450,11 +377,6 @@ export function resolvePluginCacheHostPaths(
   return visit(document, 'document');
 }
 
-/**
- * The user's home folder, the one root a host derives from its own
- * environment. `homedir()` reads HOME, or USERPROFILE on Windows; the
- * daemon's child environment carries both, so both sides agree.
- */
 export function environmentPluginCacheRoots(): PluginCacheRootPaths {
   return { home: homedir() };
 }

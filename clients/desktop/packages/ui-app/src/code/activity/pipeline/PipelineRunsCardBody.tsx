@@ -32,7 +32,6 @@ const FINISHED_JOB_STATUSES = new Set([
   'skipped',
 ]);
 
-/** `3/7`: the run's finished jobs over all of them, or null before it loads. */
 function jobProgress(
   state: PipelineRunExecutionState | undefined,
 ): string | null {
@@ -62,11 +61,6 @@ function DismissAction({
   );
 }
 
-/**
- * The Activity card's form of Workflow runs: one row per run, its state on
- * the left, a quiet fact (`3/7`, `Needs input`) and Stop, Resume or Try
- * again on the right. A row opens the run; sub-workflows open from it.
- */
 export function PipelineRunsCardBody({
   actionFeedback,
   queuedExecutions = [],
@@ -107,8 +101,6 @@ export function PipelineRunsCardBody({
         ? 'paused'
         : runStatusGlyphState(summary.status);
     const mutationPending = mutatingPendingIds?.has(summary.id) === true;
-    // The card offers Stop only while a run runs: a queued or paused run
-    // stops from its detail, so its row stays quiet.
     const canStop = onCancel !== undefined && summary.status === 'running';
     const canResume =
       onResume !== undefined &&

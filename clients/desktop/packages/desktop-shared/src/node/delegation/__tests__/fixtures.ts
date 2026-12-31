@@ -37,7 +37,6 @@ export function routeFixture(
   };
 }
 
-/** A target with manual event delivery; no vendor or provider is consulted. */
 export class FakeRunner implements AgentRunnerAdapter {
   readonly harnessId = 'third-harness';
   readonly adapterVersion = '1';
@@ -93,7 +92,6 @@ export class FakeRunner implements AgentRunnerAdapter {
   }
 }
 
-/** Independent third parent. Receipts here certify only fixture dispatch. */
 export class FakeParent implements DelegationToolSurfaceAdapter<
   string,
   readonly string[],

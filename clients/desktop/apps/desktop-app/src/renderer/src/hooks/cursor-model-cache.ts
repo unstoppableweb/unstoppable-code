@@ -12,12 +12,10 @@ import { subscribePreferencesUpdated } from '@/lib/preferences-events';
 interface CursorModelSnapshot {
   models: CursorModelEntry[];
   message: string | undefined;
-  /** Discovery found the login expired; the picker asks to reconnect. */
   signInRequired: boolean;
   generation: number;
 }
 
-/** Matches main's `CURSOR_LOGIN_EXPIRED_MESSAGE` for chats. */
 const CURSOR_LOGIN_EXPIRED_MESSAGE =
   'Cursor login expired. Reconnect Cursor in Settings.';
 
@@ -33,16 +31,10 @@ export const EMPTY_CURSOR_MODELS: CursorModelSnapshot = {
   generation: 0,
 };
 
-/** One last-good catalog per renderer/connection, retained between picker mounts. */
 class CursorModelCache {
   private snapshot = EMPTY_CURSOR_MODELS;
   private readonly listeners = new Set<() => void>();
   private pending: object | undefined;
-  /**
-   * Main's last catalog listed at least one entry, Cursor Default included.
-   * Tracked from main's entries, not the normalized rows: a catalog of only
-   * Cursor Default normalizes to the same rows as an empty one.
-   */
   private listed = false;
   private watching = false;
   private blocked = false;
@@ -59,14 +51,7 @@ class CursorModelCache {
 
   hydrate = (entries: CursorModelEntry[]): void => {
     if (this.blocked && entries.length > 0) return;
-    // Main revokes the catalog when the login expires; that broadcast must
-    // not clear the reconnect prompt the failed discovery published.
     if (this.snapshot.signInRequired && entries.length === 0) return;
-    // Main revokes the catalog when any chat finds the login expired. A new
-    // generation makes an open picker discover again, which reports the
-    // expired login, instead of quietly keeping Cursor Auto. Only a catalog
-    // that listed entries or a failed load counts: a discovery that found
-    // nothing broadcasts an empty catalog too, and must not rediscover.
     const revoked =
       entries.length === 0 &&
       !this.pending &&
@@ -125,8 +110,6 @@ class CursorModelCache {
     this.listeners.add(listener);
     if (!this.watching) {
       this.watching = true;
-      // Keep these bounded, renderer-lifetime listeners while no picker is mounted:
-      // a disconnect in Settings must invalidate the next picker's snapshot too.
       const offProgress = this.connection.onProgress((status) => {
         ++this.preferencesRevision;
         this.connecting =
@@ -151,9 +134,7 @@ class CursorModelCache {
             if (revision === this.preferencesRevision)
               this.preferencesChanged(Boolean(preferences.cursorEnabled));
           })
-          .catch(() => {
-            // Availability owns preference-read errors. Preserve the last good catalog.
-          });
+          .catch(() => {});
       });
       window.addEventListener(
         'pagehide',
@@ -176,16 +157,12 @@ class CursorModelCache {
     if (this.pending || this.blocked) return;
     const operation = {};
     this.pending = operation;
-    // Only a first load says so: a refresh behind listed models stays quiet,
-    // since those models can already be picked.
     const listed = this.snapshot.models.some(
       (entry) => entry.id !== 'cursor-default',
     );
     if (!listed) {
       this.publish({ ...this.snapshot, message: 'Loading Cursor models…' });
     }
-    // Main bounds discovery to 45 seconds and drains it on connection changes.
-    // Closing a picker only unsubscribes its view; completion still warms the cache.
     void this.connection
       .listModels()
       .then((entries) => {
@@ -206,8 +183,6 @@ class CursorModelCache {
       })
       .catch((error: unknown) => {
         if (this.pending !== operation) return;
-        // An expired login revokes the listed models, as main already has;
-        // any other failure keeps the last good catalog and the retry hint.
         if (
           toAppError(resolveClientAppError(error))?.code ===
           'external.sign_in_required'
@@ -232,8 +207,6 @@ class CursorModelCache {
   };
 }
 
-// No disk snapshot: the connection contract does not identify the signed-in
-// account. A renderer reload hydrates main's last successful discovery.
 const caches = new WeakMap<CursorConnectionApi, CursorModelCache>();
 export function getCursorModelCache(
   api: CanopyApi,
@@ -248,7 +221,6 @@ export function getCursorModelCache(
   return cache;
 }
 
-/** Bootstrap and host broadcasts share the same catalog as mounted pickers. */
 export function hydrateCursorModelCache(
   api: CanopyApi,
   models: CursorModelEntry[],

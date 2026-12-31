@@ -1,17 +1,8 @@
-/**
- * Blanks `//# sourceMappingURL=` directive comments in shipped JavaScript.
- * The Linux package policy refuses source-map comments outside the app ASAR's
- * dependencies, so loose Linux payloads (the daemon's node-pty, CAN-4966)
- * ship without them. Comments become spaces of the same length, so line and
- * column positions stay stable.
- */
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 
-/** `source` with every source-map directive comment replaced by spaces. */
 export function blankSourceMapDirectives(source, fileName = 'file.js') {
-  // Loaded on use: most importers of the node-pty staging never strip.
   const ts = require('typescript');
   const parsed = ts.createSourceFile(
     fileName,
@@ -31,8 +22,6 @@ export function blankSourceMapDirectives(source, fileName = 'file.js') {
         directives.set(range.pos, range.end);
     }
   };
-  // Token boundaries keep strings, regular expressions and template text out
-  // of trivia scanning; getChildren includes punctuation and EOF.
   const nodes = [parsed];
   while (nodes.length > 0) {
     const node = nodes.pop();

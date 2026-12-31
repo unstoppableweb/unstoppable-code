@@ -15,20 +15,8 @@ import {
   writeMemoryFileAtomically,
 } from '@canopy/memory-store/memory-files';
 
-/**
- * A user-scope memory profile distilled from the titles of the user's own
- * Claude and Codex chats and the names of the projects they held (CAN-3079).
- * A scan of that history (docs/external-project-import.md) feeds the titles
- * here; the summarizer may only keep facts the numbered entries it cites
- * actually support, and the result replaces one topic file and one line in
- * the user's MEMORY.md on every refresh. See the "Memory profile" section of
- * docs/external-project-import.md.
- */
-
 const STATE_FILENAME = 'chat-history-profile-state.json';
 const PROFILE_TITLE = 'User profile from Claude and Codex chat titles';
-// Part of the input hash: a prompt or rule change re-runs the summarizer for
-// titles it has already seen.
 const PROFILE_RULES_VERSION = 2;
 
 const MAX_CHAT_TITLES = 400;
@@ -42,8 +30,6 @@ const MAX_INDEX_LINE_CHARS = 600;
 const INDEX_LINE_TASKS = 3;
 const INDEX_LINE_TOOLS = 6;
 
-// Titles that name no work: provider defaults and the import fallbacks the
-// chat projection uses when a session has no title of its own.
 const PLACEHOLDER_TITLE =
   /^(?:new (?:chat|conversation|session|thread|task)|untitled(?: (?:chat|conversation|session|thread))?|imported chat|imported from (?:claude|codex|t3 code|opencode)|(?:claude|codex|t3 code|opencode) chat(?: from .*| [0-9a-f-]{4,}| ses_[0-9a-z]+)?)$/i;
 
@@ -60,25 +46,12 @@ export type ChatHistoryProfileCategory =
   (typeof CHAT_HISTORY_PROFILE_CATEGORIES)[number];
 
 interface CategoryRule {
-  /** Distinct supporting chats a fact needs. */
   minChats: number;
   limit: number;
-  /**
-   * The value itself must be written in a cited entry, and only the cited
-   * entries that write it count as support: never inferred.
-   */
   quoted: boolean;
-  /** Only chat titles can write it; a project (folder) name does not count. */
   titlesOnly: boolean;
 }
 
-// Names, companies, and tools are proper nouns a title writes out, so they
-// must be quoted. Titles and folders often name other people and
-// organizations ("Reply to Sarah", "Prep for Google interview",
-// `sarah-wedding-site`), so a name or company must be written in two chat
-// titles. Occupations, tasks, and other context are described in the
-// model's own words, so they cannot be quoted; they need two supporting
-// chats instead of one.
 const CATEGORY_RULES: Record<ChatHistoryProfileCategory, CategoryRule> = {
   name: { minChats: 2, limit: 1, quoted: true, titlesOnly: true },
   occupation: { minChats: 2, limit: 1, quoted: false, titlesOnly: false },
@@ -102,7 +75,6 @@ const SECTION_HEADINGS: ReadonlyArray<[ChatHistoryProfileCategory, string]> = [
 
 export interface ChatHistoryChatInput {
   title: string;
-  /** Display name of the project the chat belongs to, when it has one. */
   project?: string;
   lastActivityAt: string | null;
 }
@@ -118,19 +90,15 @@ export interface ChatHistoryProfileInput {
 }
 
 export interface ChatHistoryProfileEntry {
-  /** `P<n>` for a project, `T<n>` for a chat title. */
   id: string;
   kind: 'project' | 'chat';
   text: string;
-  /** Chats a project holds, or how many chats carry this title. */
   count: number;
-  /** Projects the chats with this title belong to (chat entries only). */
   projects: string[];
 }
 
 export interface PreparedChatHistoryProfile {
   entries: ChatHistoryProfileEntry[];
-  /** Chats behind the listed titles, repeats included. */
   chatCount: number;
   projectCount: number;
   inputHash: string;
@@ -139,13 +107,11 @@ export interface PreparedChatHistoryProfile {
 export interface ChatHistoryProfileFact {
   category: ChatHistoryProfileCategory;
   text: string;
-  /** Distinct chats the cited entries stand for. */
   chatCount: number;
 }
 
 export interface ChatHistoryProfileGeneration {
   output: unknown;
-  /** One-shot: records the observed helper task's outcome. */
   finalize: (status: 'success' | 'failure', error?: string) => void;
 }
 
@@ -158,8 +124,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-// Built with the constructor: the main-process compile target predates the
-// `u` flag on regex literals, which Node itself supports.
 const CONTROL_CHARACTERS = new RegExp('\\p{Cc}+', 'gu');
 const NOT_LETTER_OR_DIGIT = new RegExp('[^\\p{L}\\p{N}]+', 'gu');
 
@@ -198,8 +162,6 @@ function groupTitles(chats: ChatHistoryChatInput[]): TitleGroup[] {
     (left, right) =>
       activityMs(right.lastActivityAt) - activityMs(left.lastActivityAt),
   );
-  // Grouped before redaction so only the kept titles pay for it: a heavy
-  // history holds thousands of chats and only the newest 400 titles are sent.
   const raw = new Map<string, TitleGroup>();
   for (const chat of newestFirst) {
     const text = singleLine(chat.title);
@@ -217,8 +179,6 @@ function groupTitles(chats: ChatHistoryChatInput[]): TitleGroup[] {
     }
     raw.set(key, next);
   }
-  // Redaction can fold two titles into one (two email addresses both become
-  // a placeholder), so group again on the redacted text.
   const redacted = new Map<string, TitleGroup>();
   for (const group of Array.from(raw.values())) {
     const text = redactMemoryContent(group.text);
@@ -233,7 +193,6 @@ function groupTitles(chats: ChatHistoryChatInput[]): TitleGroup[] {
   const kept: TitleGroup[] = [];
   let bytes = 0;
   for (const group of Array.from(redacted.values())) {
-    // Charged with the project names that share its prompt line.
     bytes += Buffer.byteLength(
       `${group.text} ${group.projects.join(', ')}`,
       'utf8',
@@ -266,8 +225,6 @@ function hashPreparedInput(
   projects: TitleGroup[],
   titles: TitleGroup[],
 ): string {
-  // Order-free and case-free: the same titles hash the same way however the
-  // scan happened to list them.
   const canonical = (groups: TitleGroup[]): string[] =>
     groups
       .map((group) =>
@@ -289,12 +246,6 @@ function hashPreparedInput(
     .digest('hex');
 }
 
-/**
- * Numbers the entries the summarizer may cite: projects by chat count, then
- * de-duplicated chat titles newest first. Titles are redacted before they
- * reach the model; placeholder titles are dropped. Null when no chat has a
- * usable title.
- */
 export function prepareChatHistoryProfileInput(
   input: ChatHistoryProfileInput,
 ): PreparedChatHistoryProfile | null {
@@ -302,24 +253,20 @@ export function prepareChatHistoryProfileInput(
   if (titles.length === 0) return null;
   const projects = groupProjects(input.projects);
   const entries: ChatHistoryProfileEntry[] = [
-    ...projects.map(
-      (group, index): ChatHistoryProfileEntry => ({
-        id: `P${index + 1}`,
-        kind: 'project',
-        text: group.text,
-        count: group.count,
-        projects: [],
-      }),
-    ),
-    ...titles.map(
-      (group, index): ChatHistoryProfileEntry => ({
-        id: `T${index + 1}`,
-        kind: 'chat',
-        text: group.text,
-        count: group.count,
-        projects: group.projects,
-      }),
-    ),
+    ...projects.map((group, index): ChatHistoryProfileEntry => ({
+      id: `P${index + 1}`,
+      kind: 'project',
+      text: group.text,
+      count: group.count,
+      projects: [],
+    })),
+    ...titles.map((group, index): ChatHistoryProfileEntry => ({
+      id: `T${index + 1}`,
+      kind: 'chat',
+      text: group.text,
+      count: group.count,
+      projects: group.projects,
+    })),
   ];
   return {
     entries,
@@ -358,11 +305,6 @@ export const CHAT_HISTORY_PROFILE_SCHEMA: Record<string, unknown> = {
   required: ['facts'],
 };
 
-/**
- * Terminal workers check the reply against this looser shape, so one bad
- * fact is dropped by {@link validateChatHistoryProfile} instead of failing
- * the whole run.
- */
 export const CHAT_HISTORY_PROFILE_RESULT_VALIDATION_SCHEMA: Record<
   string,
   unknown
@@ -453,7 +395,6 @@ function supportingChats(cited: ChatHistoryProfileEntry[]): number {
     if (entry.kind === 'project') {
       total += Math.max(1, entry.count);
     } else if (
-      // Already counted inside a cited project.
       !entry.projects.some((project) =>
         citedProjects.has(project.toLowerCase()),
       )
@@ -470,7 +411,6 @@ interface CandidateFact {
   cited: ChatHistoryProfileEntry[];
 }
 
-/** One model fact with its text cleaned and its evidence resolved. */
 function parseFact(
   raw: unknown,
   entriesById: ReadonlyMap<string, ChatHistoryProfileEntry>,
@@ -497,7 +437,6 @@ function parseFact(
     : null;
 }
 
-/** Supporting chats for a fact its cited entries back, or null. */
 function supportedChatCount(fact: CandidateFact): number | null {
   const rule = CATEGORY_RULES[fact.category];
   let supporting = fact.cited;
@@ -516,14 +455,6 @@ function supportedChatCount(fact: CandidateFact): number | null {
   return chatCount >= rule.minChats ? chatCount : null;
 }
 
-/**
- * Keeps only facts the cited entries support: every fact must cite entries
- * that exist; a name, company, or tool must be written in a cited entry, and
- * only the entries that write it count (for a name or company, only chat
- * titles, and at least two of them); an occupation, frequent task, or other
- * context needs two supporting chats. Null when the output does not have the
- * expected shape; an empty list when nothing survives.
- */
 export function validateChatHistoryProfile(
   output: unknown,
   prepared: PreparedChatHistoryProfile,
@@ -595,10 +526,6 @@ function sentence(text: string): string {
   return text.replace(/[.;:,\s]+$/, '');
 }
 
-/**
- * The MEMORY.md line that points at the profile and carries its key facts,
- * so they reach every chat even when the topic file is never opened.
- */
 export function renderChatHistoryProfileIndexLine(
   facts: ChatHistoryProfileFact[],
 ): string {
@@ -620,12 +547,6 @@ export function renderChatHistoryProfileIndexLine(
   );
 }
 
-/**
- * Records a refresh under the scope's write lock: the profile topic and its
- * index line when there is a profile to save (as a memory edit, so a
- * consolidation run that read the store earlier cancels instead of
- * overwriting it), then the state that says which titles it came from.
- */
 export async function saveChatHistoryProfile(
   scopeDir: string,
   refresh: {
@@ -641,11 +562,6 @@ export async function saveChatHistoryProfile(
         join(scopeDir, CHAT_HISTORY_PROFILE_FILE_KEY),
         refresh.profile.topic,
       );
-      // Never clipped here: the line goes first, so every chat receives it
-      // when reading clips the index, and cutting the tail would delete
-      // index lines (a restored or hand-edited index can be over the limits)
-      // without a snapshot. Consolidation compacts an over-limit index after
-      // snapshotting it.
       const indexPath = join(scopeDir, 'MEMORY.md');
       let indexUpdated = false;
       for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -683,7 +599,6 @@ export async function saveChatHistoryProfile(
 
 export interface ChatHistoryProfileState {
   version: 1;
-  /** Hash of the titles last summarized, whether or not they yielded facts. */
   inputHash: string;
   refreshedAt: string;
   result: 'updated' | 'no-facts';
@@ -710,8 +625,6 @@ export async function readChatHistoryProfileState(
         result: parsed.result,
       };
     }
-  } catch {
-    // Missing or corrupt: the next scan summarizes again.
-  }
+  } catch {}
   return null;
 }

@@ -1,3 +1,4 @@
+import { includeStandaloneChatHistory } from './feedback-history';
 import { isWorkflowAuditTranscript } from '../observability/workflow-transcripts';
 import {
   type AddFileOptions,
@@ -10,17 +11,11 @@ import {
   safeLstat,
 } from './feedback-archive';
 export { MAX_FILE_BYTES } from './feedback-archive';
-import {
-  withheldIfCredential,
-  withholdWorktreesDiscovery,
-} from './feedback-scrub';
+import { parseJson, withheldIfCredential } from './feedback-scrub';
+import { isClaimableWorktreeId } from '../lib/animals';
 import { FeedbackReportErrorSchema } from '@canopy/protocol/feedback-report';
-import {
-  createReadStream,
-  type Dirent,
-  type ReadStream,
-  type Stats,
-} from 'node:fs';
+import { isWorktreeUuid } from '@canopy/protocol/uuid';
+import { createReadStream, type Dirent, type ReadStream } from 'node:fs';
 import {
   lstat,
   mkdir,
@@ -91,21 +86,11 @@ import {
   getAgentObservabilitySnapshotPath,
   getAgentObservabilityTranscriptFilePath,
   getBundlesIndexFilePath,
-  // Legacy `standalone-chat/{project}` path helpers. Kept only for bundling
-  // the legacy `projects.json`/`project.json` files — those have no
-  // new-layout equivalent (settings now live on the workspace's
-  // `CoworkSidebarItem`); post-migration these simply add nothing to the
-  // bundle. Live chat data (tabs/history) is bundled from the migrated
-  // workspace layout below.
   getChatProjectProjectFilePath,
   getChatProjectsFilePath,
   getDataDir,
   getMcpServersIndexFilePath,
   getPipelinePluginPreferencesFilePath,
-  getWorkspaceChatHistoryConversationFilePath,
-  getWorkspaceChatHistoryMetaFilePath,
-  getWorkspaceChatHistoryRootDir,
-  getWorkspaceChatHistorySummaryFilePath,
   getWorkspaceChatTabsFilePath,
   getWorktreeSummaryFilePath,
   getWorkspaceScriptRunDir,
@@ -113,6 +98,7 @@ import {
   w5RecordReadPaths,
 } from '../lib/paths';
 import { trackedPlansFileUnder } from '@canopy/core-runtime/node/plans';
+import { worktreeRowUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { worktreeSavedReferences } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
 import { listWorkEntryIds } from '../lib/cowork-work-entries';
@@ -128,6 +114,10 @@ import {
 } from '../lib/daemon-mcp-server-route';
 import type { MainLogFlushResult } from '../lib/async-main-log-sink';
 import { listCrashDumpFiles } from '../observability/crash-dump-sweep';
+import {
+  flushActiveMemoryLog,
+  MEMORY_LOG_FILE_NAME,
+} from '../memory-log/memory-log';
 
 const MAX_OUTPUT_FILENAME_ATTEMPTS = 100;
 const FEEDBACK_VERSION = 1;
@@ -136,26 +126,9 @@ const CRASH_DUMPS_ZIP_DIR = 'system-logs/crash-dumps';
 const CRASH_DUMP_FEEDBACK_MAX_COUNT = 5;
 const CRASH_DUMP_FEEDBACK_MAX_FILE_BYTES = 16 * 1024 * 1024;
 const CRASH_DUMP_FEEDBACK_MAX_TOTAL_BYTES = 48 * 1024 * 1024;
-// Filter reasons for a readable dump the node rule keeps. A bundle also
-// requires the executable to sit inside the app root (`locationVerdict`), so
-// only this app's own processes ship; the filter keeps dumps it cannot read,
-// qualify or place, and a bundle leaves the machine, so those stay out of it.
-// `short_name` is left out: the filter cannot compare a Windows 8.3 path with
-// the app root and reports every such path as in place, so `includeCrashDumps`
-// also rejects any executable at an 8.3 path.
 const CRASH_DUMP_BUNDLE_KEEP_REASONS: ReadonlySet<
   CrashDumpClassification['reason']
 > = new Set(['not_node', 'app_bundle', 'inside_app_root']);
-/**
- * Which audit event types contribute a transcript sidecar to a worktree-scoped
- * feedback bundle, and which to a chat-scoped one.
- *
- * These are exhaustive `Record`s rather than `Set` literals on purpose: a new
- * `AgentAuditEventType` is a compile error here, forcing an explicit
- * include/exclude decision. As `Set`s they were silently incomplete — a new
- * event type seeded a transcript that no bundle ever collected, which is how
- * `chat_handoff_summary` transcripts were initially dropped.
- */
 const TRANSCRIPT_WORKTREE_EVENT_INCLUSION: Record<
   AgentAuditEventType,
   boolean
@@ -229,7 +202,6 @@ const TRANSCRIPT_CHAT_EVENTS: ReadonlySet<AgentAuditEventType> =
 interface FeedbackCrashDumpsSummary {
   included: number;
   sidecarPath: string;
-  /** Minidumps capture process memory, which can hold tokens or file contents. */
   mayContainMemoryContents: true;
 }
 
@@ -301,22 +273,15 @@ interface PipelineExecutionSummarySnapshot {
   trigger_source?: unknown;
 }
 
-/**
- * Where the produced diagnostics zip should be written.
- * - `downloads`: the user's Downloads directory (the offline export path).
- * - `temp`: the OS temp directory, used by the feedback-submit flow which reads
- *   the bytes for upload and then deletes the file.
- */
 export type FeedbackBundleDestination = 'downloads' | 'temp';
 
 export interface PrepareFeedbackBundleOptions {
-  /** Snapshots keep editable answers outside their immutable archive. */
   allowEmptyDescription?: boolean;
   bounded?: boolean;
   destination?: FeedbackBundleDestination;
-  /** Defaults to true; oversized retries omit dumps. */
   includeCrashDumps?: boolean;
-  /** Only a failed oversized attempt may narrow scope or omit chat files. */
+  crashDumpsTooLarge?: boolean;
+  crashReport?: { readonly dumpNames: readonly string[] };
   oversizedRetryContext?: FeedbackContextSnapshot;
 }
 
@@ -346,12 +311,15 @@ export async function prepareFeedbackBundle(
   let reservedOutput: ReservedFeedbackOutput | null = null;
 
   try {
-    const collected = await collectFeedbackFiles(
-      builder,
-      normalized,
-      options?.includeCrashDumps ?? true,
-      options?.oversizedRetryContext,
-    );
+    const collected = options?.crashReport
+      ? await collectCrashReportFiles(builder, options.crashReport.dumpNames)
+      : await collectFeedbackFiles(
+          builder,
+          normalized,
+          options?.includeCrashDumps === true,
+          options?.crashDumpsTooLarge === true,
+          options?.oversizedRetryContext,
+        );
     const harnessSnapshot = getModelHarnessAssignmentSnapshot();
     builder.addManifest({
       ...(reportError ? { error: reportError } : {}),
@@ -421,16 +389,12 @@ export async function prepareFeedbackBundle(
   }
 }
 
-// Host-specific paths outside workspace roots have no portable identity or
-// daemon port yet (Phase 6). Keep this effect on the existing preparation
-// boundary; the inventory records this capability exception separately.
 const activeTemporaryOutputs = new Set<string>();
 const STALE_FEEDBACK_AGE_MS = 60 * 60 * 1000;
 const feedbackFilenamePattern = new RegExp(
   `^${BRAND.internalName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-feedback-\\d{8}T\\d{9}Z(?:-[1-9]\\d?)?\\.zip$`,
 );
 
-/** The chat detail collectors, for goldens that read what a bundle includes. */
 export const feedbackChatDetailsForTests = {
   includeWorktreeChatDetails,
   includeStandaloneChatDetails,
@@ -456,8 +420,6 @@ export async function cleanupStaleTemporaryFeedbackBundles(): Promise<void> {
       const path = join(directory, name);
       try {
         const metadata = await lstat(path);
-        // Recheck ownership after metadata I/O. Ownership lasts through upload,
-        // not merely until ZIP writing finishes. This is process-local only.
         if (
           metadata.isFile() &&
           metadata.mtimeMs < cutoff &&
@@ -466,13 +428,9 @@ export async function cleanupStaleTemporaryFeedbackBundles(): Promise<void> {
           // eslint-disable-next-line admitted-writers/no-unadmitted-write -- removes a stale temporary feedback zip; remove when the bundle stops naming preferences.
           await rm(path, { force: true });
         }
-      } catch {
-        // Stale cleanup must never affect report creation.
-      }
+      } catch {}
     }
-  } catch {
-    // Missing/unreadable temporary directories are best-effort too.
-  }
+  } catch {}
 }
 
 async function reserveFeedbackOutput(
@@ -522,9 +480,7 @@ async function closeReservedOutput(
 async function closeFileHandle(fileHandle: FileHandle): Promise<void> {
   try {
     await fileHandle.close();
-  } catch {
-    // The handle may already be closed after a stream failure.
-  }
+  } catch {}
 }
 
 function normalizeScope(
@@ -570,6 +526,7 @@ async function collectFeedbackFiles(
   builder: FeedbackBundleBuilder,
   request: NormalizedFeedbackRequest,
   includeDumps: boolean,
+  dumpsTooLarge: boolean,
   oversizedRetryContext?: FeedbackContextSnapshot,
 ): Promise<CollectedFeedbackFiles> {
   await includeCoreDiagnostics(builder);
@@ -598,7 +555,7 @@ async function collectFeedbackFiles(
   const crashDumps = includeDumps
     ? await includeCrashDumps(builder)
     : undefined;
-  if (!includeDumps) builder.recordSkipped(CRASH_DUMPS_ZIP_DIR, 'too-large');
+  if (dumpsTooLarge) builder.recordSkipped(CRASH_DUMPS_ZIP_DIR, 'too-large');
   if (request.area === 'pipelines') {
     await includePipelineDiagnostics(builder);
   }
@@ -644,32 +601,10 @@ function memoryHealthFilename(scope: LocalMemoryScopeRequest): string {
   }
 }
 
-/**
- * The day-bucketed observability logs share this budget. A week of heavy use
- * alone passes the bounded archive's expanded limit, which failed every
- * diagnostics preview (CAN-9083), so the newest days fill it.
- */
 const OBSERVABILITY_LOG_BUDGET_BYTES = 48 * 1024 * 1024;
 
-/** A day's log file; rewrite temporaries such as `.jsonl.tmp` are not days. */
 const OBSERVABILITY_DAY_FILE = /^\d{4}-\d{2}-\d{2}\.jsonl$/;
 
-/**
- * The observability log files past the budget. The budget is charged for
- * exactly the files the archive would admit: the same `addDirectoryIfSafe`
- * calls run on an unbounded probe builder, so its symlink, root, policy,
- * per-file size and unreadable-folder rules apply here too. Days
- * (`YYYY-MM-DD.jsonl`) count whole, newest first; once a day does not fit, it
- * and every older day are left out, so the bundle carries an unbroken run of
- * complete recent days. Other files, such as a rewrite's temporary copy, count
- * only after every day fit, so they never push out a day.
- *
- * The budget is approximate under concurrent writes: the observability service
- * keeps appending to the newest day between this probe and the builder's
- * admission. The builder reserves and reads each file at its own admission-time
- * size, so later appends are never copied, and the few seconds of growth in
- * between fit in the gap to the expanded limit.
- */
 async function observabilityLogsOverBudget(
   logDirs: readonly string[],
   options: AddFileOptions,
@@ -716,8 +651,6 @@ async function includeCoreDiagnostics(
     sourceRoot: dataDir,
     scrub: 'jsonl-records',
   };
-  // Only a size-limited collection needs the budget; an unbounded one (a
-  // direct download, the legacy first attempt) keeps every day.
   const overBudgetZipPaths = builder.bounded
     ? await observabilityLogsOverBudget(logDirs, logOptions)
     : undefined;
@@ -749,7 +682,6 @@ type FeedbackMainLogFence =
   | { status: 'timed_out' }
   | { status: 'failed' };
 
-/** Finite admission fence only: feedback must never close the running logger. */
 async function awaitFeedbackMainLogFence(): Promise<FeedbackMainLogFence> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<FeedbackMainLogFence>((resolve) => {
@@ -765,7 +697,6 @@ async function awaitFeedbackMainLogFence(): Promise<FeedbackMainLogFence> {
     );
     return await Promise.race([fence, timeout]);
   } catch {
-    // Do not expose arbitrary logger errors or silently qualify an incomplete tail.
     return { status: 'failed' };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
@@ -782,12 +713,9 @@ async function includeAppLogs(builder: FeedbackBundleBuilder): Promise<void> {
   }
 
   const uiLogDirName = `${BRAND.internalName}-ui`;
-  // Startup registers the actual logger directory, including E2E isolation.
   const appUiLog = join(app.getPath('logs'), 'main.log');
   const zipPath = posix.join('system-logs', uiLogDirName, 'main.log');
   const fence = await awaitFeedbackMainLogFence();
-  // Archived alongside the log and listed in feedback.json includedFiles.
-  // Settled means pre-call attempts finished, not lossless/fsync/atomic capture.
   builder.addGeneratedJson(
     posix.join('system-logs', uiLogDirName, 'main-log-flush.json'),
     {
@@ -798,21 +726,15 @@ async function includeAppLogs(builder: FeedbackBundleBuilder): Promise<void> {
       ...fence,
     },
   );
-  // Keep useful existing bytes even if the finite fence did not settle.
-  // The sidecar records that the pending tail was not qualified.
   await builder.addFileIfSafe(appUiLog, zipPath, {
     sourceRoot: dirname(appUiLog),
     scrub: 'log-entries',
-    // Windows logs carry the profile path, and with it the account name, in
-    // drive, UNC and escaped forms (CAN-6895). macOS and Linux copies are
-    // unchanged.
     ...(platform === 'win32'
       ? { scrubOptions: { redactPathUserNames: windowsAccountNames() } }
       : {}),
   });
+  await includeMemoryLogs(builder);
   if (platform === 'win32') return;
-  // Background-service start records (CAN-10181): closed launch facts and a
-  // stderr tail already sanitized when written, one JSON record per line.
   for (const name of ['background-service.log', 'background-service.log.1']) {
     const path = join(app.getPath('logs'), name);
     await builder.addFileIfSafe(
@@ -823,7 +745,39 @@ async function includeAppLogs(builder: FeedbackBundleBuilder): Promise<void> {
   }
 }
 
-/** The account names a Windows profile path can hold. */
+async function includeMemoryLogs(
+  builder: FeedbackBundleBuilder,
+): Promise<void> {
+  await flushActiveMemoryLog().catch(() => undefined);
+  for (const name of [MEMORY_LOG_FILE_NAME, `${MEMORY_LOG_FILE_NAME}.1`]) {
+    const path = join(app.getPath('logs'), name);
+    await builder.addFileIfSafe(
+      path,
+      posix.join('system-logs', `${BRAND.internalName}-ui`, name),
+      { sourceRoot: dirname(path), scrub: 'jsonl-records' },
+    );
+  }
+}
+
+export class CrashReportIncompleteError extends Error {
+  constructor() {
+    super('Not every crash dump fits in one crash report.');
+    this.name = 'CrashReportIncompleteError';
+  }
+}
+
+async function collectCrashReportFiles(
+  builder: FeedbackBundleBuilder,
+  dumpNames: readonly string[],
+): Promise<CollectedFeedbackFiles> {
+  await includeMemoryLogs(builder);
+  const requested = new Set(dumpNames);
+  const crashDumps = await includeCrashDumps(builder, requested);
+  if (crashDumps?.included !== requested.size)
+    throw new CrashReportIncompleteError();
+  return { crashDumps };
+}
+
 function windowsAccountNames(): string[] {
   const names = new Set<string>();
   const profileName = win32Path.basename(getFeedbackHomeDir());
@@ -831,13 +785,10 @@ function windowsAccountNames(): string[] {
   try {
     const { username } = userInfo();
     if (username !== '') names.add(username);
-  } catch {
-    // The profile folder name still covers the usual path.
-  }
+  } catch {}
   return [...names];
 }
 
-/** The log and diagnostics collectors, for goldens that read what a bundle copies. */
 export const feedbackLogsForTests = {
   includeAppLogs,
   includeCoreDiagnostics,
@@ -891,31 +842,20 @@ async function includeMacDiagnosticReports(
   );
 }
 
-interface CrashDumpCandidate {
-  filePath: string;
-  name: string;
-  stats: Stats;
+export interface OwnCrashDump {
+  readonly filePath: string;
+  readonly name: string;
+  readonly sizeBytes: number;
+  readonly modifiedAt: Date;
 }
 
-/**
- * Includes the newest local crash dumps on every platform. Crash dumps have no
- * gate of their own, like the app log and the macOS DiagnosticReports beside
- * them: the whole bundle is built only when the user explicitly exports
- * diagnostics, or submits feedback with diagnostics included. Minidumps can
- * hold process memory, so the sidecar and the manifest both say so. Only
- * readable dumps whose executable is inside the app root are included, even
- * before the startup sweep has run. Foreign, unreadable or otherwise unplaced
- * dumps stay out, unlike the sweep, which keeps them. Where the foreign-dump
- * filter does not apply, no dumps are included.
- */
-async function includeCrashDumps(
-  builder: FeedbackBundleBuilder,
-): Promise<FeedbackCrashDumpsSummary | undefined> {
+const ownCrashDumpVerdicts = new Map<string, { stamp: string; own: boolean }>();
+
+export async function listOwnCrashDumps(): Promise<OwnCrashDump[]> {
   const hostOs = hostOperatingSystem();
-  if (!hostOs) return undefined;
+  if (!hostOs) return [];
   const crashDumps = app.getPath('crashDumps');
   const classifications: CrashDumpClassification[] = [];
-  // The executable path the filter read from each dump.
   const executablePaths = new Map<string, string>();
   const classify = createForeignCrashDumpFilter({
     getCrashDumpsDir: () => crashDumps,
@@ -933,53 +873,100 @@ async function includeCrashDumps(
     },
   });
   const listing = await listCrashDumpFiles(crashDumps);
-  const candidates: CrashDumpCandidate[] = [];
+  const candidates: OwnCrashDump[] = [];
   for (const filePath of listing.filePaths) {
     const result = await safeLstat(filePath);
     if (result.status !== 'ok' || !result.stats.isFile()) continue;
     candidates.push({
       filePath,
       name: relative(crashDumps, filePath).split(sep).join(posix.sep),
-      stats: result.stats,
+      sizeBytes: result.stats.size,
+      modifiedAt: result.stats.mtime,
     });
   }
   candidates.sort(
     (left, right) =>
-      right.stats.mtimeMs - left.stats.mtimeMs ||
+      right.modifiedAt.getTime() - left.modifiedAt.getTime() ||
       left.name.localeCompare(right.name),
   );
+  const own: OwnCrashDump[] = [];
+  const listed = new Set<string>();
+  for (const candidate of candidates) {
+    listed.add(candidate.filePath);
+    const stamp = `${candidate.sizeBytes}:${candidate.modifiedAt.getTime()}`;
+    const cached = ownCrashDumpVerdicts.get(candidate.filePath);
+    let isOwn: boolean;
+    if (cached?.stamp === stamp) {
+      isOwn = cached.own;
+    } else {
+      classifications.length = 0;
+      await classify(candidate.filePath);
+      const classification = classifications.pop();
+      isOwn =
+        classification !== undefined &&
+        classification.locationVerdict === 'process' &&
+        CRASH_DUMP_BUNDLE_KEEP_REASONS.has(classification.reason) &&
+        !(
+          hostOs === 'win32' &&
+          hasWin32ShortNameComponent(
+            executablePaths.get(candidate.filePath) ?? '',
+          )
+        );
+      ownCrashDumpVerdicts.set(candidate.filePath, { stamp, own: isOwn });
+    }
+    if (isOwn) own.push(candidate);
+  }
+  for (const filePath of ownCrashDumpVerdicts.keys()) {
+    if (!listed.has(filePath)) ownCrashDumpVerdicts.delete(filePath);
+  }
+  return own;
+}
 
-  const included: { name: string; size_bytes: number; modified_at: string }[] =
-    [];
+interface CrashDumpBundlePlan {
+  readonly selected: readonly OwnCrashDump[];
+  readonly skipped: readonly {
+    name: string;
+    reason: 'too-large' | 'total-limit';
+  }[];
+}
+
+export function planCrashDumpBundle(
+  dumps: readonly OwnCrashDump[],
+): CrashDumpBundlePlan {
+  const selected: OwnCrashDump[] = [];
   const skipped: { name: string; reason: 'too-large' | 'total-limit' }[] = [];
   let totalBytes = 0;
-  for (const candidate of candidates) {
-    if (included.length >= CRASH_DUMP_FEEDBACK_MAX_COUNT) break;
-    // The filter calls `onClassified` exactly once per call, including when
-    // classification throws; a missing entry still fails closed below.
-    classifications.length = 0;
-    await classify(candidate.filePath);
-    const classification = classifications.pop();
-    if (
-      classification === undefined ||
-      classification.locationVerdict !== 'process' ||
-      !CRASH_DUMP_BUNDLE_KEEP_REASONS.has(classification.reason) ||
-      (hostOs === 'win32' &&
-        hasWin32ShortNameComponent(
-          executablePaths.get(candidate.filePath) ?? '',
-        ))
-    ) {
+  for (const dump of dumps) {
+    if (selected.length >= CRASH_DUMP_FEEDBACK_MAX_COUNT) break;
+    if (dump.sizeBytes > CRASH_DUMP_FEEDBACK_MAX_FILE_BYTES) {
+      skipped.push({ name: dump.name, reason: 'too-large' });
       continue;
     }
-    const size = candidate.stats.size;
-    if (size > CRASH_DUMP_FEEDBACK_MAX_FILE_BYTES) {
-      skipped.push({ name: candidate.name, reason: 'too-large' });
+    if (totalBytes + dump.sizeBytes > CRASH_DUMP_FEEDBACK_MAX_TOTAL_BYTES) {
+      skipped.push({ name: dump.name, reason: 'total-limit' });
       continue;
     }
-    if (totalBytes + size > CRASH_DUMP_FEEDBACK_MAX_TOTAL_BYTES) {
-      skipped.push({ name: candidate.name, reason: 'total-limit' });
-      continue;
-    }
+    selected.push(dump);
+    totalBytes += dump.sizeBytes;
+  }
+  return { selected, skipped };
+}
+
+async function includeCrashDumps(
+  builder: FeedbackBundleBuilder,
+  only?: ReadonlySet<string>,
+): Promise<FeedbackCrashDumpsSummary | undefined> {
+  const crashDumps = app.getPath('crashDumps');
+  const candidates = (await listOwnCrashDumps()).filter(
+    (dump) => only === undefined || only.has(dump.name),
+  );
+
+  const { selected, skipped } = planCrashDumpBundle(candidates);
+  const included: { name: string; size_bytes: number; modified_at: string }[] =
+    [];
+  let totalBytes = 0;
+  for (const candidate of selected) {
+    const size = candidate.sizeBytes;
     const zipPath = posix.join(CRASH_DUMPS_ZIP_DIR, candidate.name);
     await builder.addFileIfSafe(candidate.filePath, zipPath, {
       sourceRoot: crashDumps,
@@ -988,7 +975,7 @@ async function includeCrashDumps(
     included.push({
       name: candidate.name,
       size_bytes: size,
-      modified_at: candidate.stats.mtime.toISOString(),
+      modified_at: candidate.modifiedAt.toISOString(),
     });
     totalBytes += size;
   }
@@ -1022,26 +1009,6 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/**
- * macOS names a crash report after the PROCESS name, as
- * `<process>-<YYYY-MM-DD>-<HHMMSS>...ips`. Two process families matter, and
- * they are named from the packaged desktop product name:
- *
- * - Main process: `Contents/MacOS/<displayName>[ (Flavor)]`.
- * - Helper processes use
- *   `<displayName>[ (Flavor)] Helper (<Type>)` — e.g.
- *   `Unstoppable Code (Internal) Helper (Renderer)`.
- *
- * Two ways to get this wrong, both of which have been hit:
- *
- * 1. Matching unanchored sweeps other vendors in. These files are uploaded in
- *    a user feedback bundle, so over-matching is a privacy leak.
- * 2. Omitting the flavor segment drops every helper report from internal and
- *    RC builds — the dogfood channels.
- *
- * So: the date separator is always required and the optional ` (Flavor)`
- * segment is allowed on the stable package name.
- */
 function buildDiagnosticReportPattern(displayName: string): RegExp {
   const flavor = '(?: \\([^)]*\\))?';
   if (displayName.length === 0) {
@@ -1083,10 +1050,6 @@ export function isCanopyDiagnosticReport(
   if (!matchesProcessName || reportContents === undefined) {
     return matchesProcessName;
   }
-  // Filenames are only a candidate filter: generic product names can collide
-  // with another Electron app's helper family. The first JSON line in a macOS
-  // .ips report carries bundleID, which provides the ownership boundary before
-  // the file is added to an uploaded feedback archive.
   return hasActiveBrandBundleId(reportContents);
 }
 
@@ -1105,8 +1068,6 @@ async function includePipelineDiagnostics(
     });
     return;
   }
-  // Only a size-limited collection needs the budget; an unbounded one (a
-  // direct download, the legacy first attempts) keeps every execution.
   if (builder.bounded) {
     await includeBudgetedPipelineExecutions(builder, executionsDir, entries);
     return;
@@ -1143,26 +1104,9 @@ async function includePipelineDiagnostics(
   );
 }
 
-/**
- * Saved pipeline executions, each a state file and an output folder, share
- * these budgets. Every saved run of a busy install reaches gigabytes and a
- * hundred thousand files, past the bounded archive's expanded and entry
- * limits, which failed every diagnostics preview from the Pipelines page, so
- * the newest executions fill it.
- */
 const PIPELINE_EXECUTIONS_BUDGET_BYTES = 16 * 1024 * 1024;
 const PIPELINE_EXECUTIONS_BUDGET_FILES = 1000;
 
-/**
- * Whole executions, newest first by start time, inside the pipeline budgets.
- * A state file is charged at its sanitized size, and an output folder for
- * exactly the files the archive would admit: the same `addDirectoryIfSafe`
- * call runs on an unbounded probe builder, as for the observability logs. Once
- * an execution does not fit, it and every older one are left out and listed
- * as too large, so the bundle carries an unbroken run of complete recent
- * executions. State files that do not parse as an execution and folders
- * without a state file come after every dated execution, by name.
- */
 async function includeBudgetedPipelineExecutions(
   builder: FeedbackBundleBuilder,
   executionsDir: string,
@@ -1200,7 +1144,6 @@ async function includeBudgetedPipelineExecutions(
     const hasState = stateFiles.has(name);
     const hasFolder = folders.has(name);
     if (!full) {
-      // null: unreadable, recorded as such when its execution fits.
       const state = hasState
         ? await readSanitizedPipelineExecutionState(statePath)
         : undefined;
@@ -1211,8 +1154,6 @@ async function includeBudgetedPipelineExecutions(
       let bytes = stateBytes;
       let files = stateBytes > 0 ? 1 : 0;
       if (hasFolder) {
-        // The folder itself takes an archive entry even when it admits no
-        // file, so an empty folder still counts toward the file budget.
         files += 1;
         const probe = new FeedbackBundleBuilder();
         await probe.addDirectoryIfSafe(
@@ -1297,7 +1238,6 @@ async function includeWorktreePipelineDiagnostics(
   );
 }
 
-/** The owner IDs saved records may hold for the selected worktrees. */
 function savedWorktreeReferenceSet(
   selection: FeedbackWorkspaceSelection,
 ): Set<string> {
@@ -1367,10 +1307,6 @@ async function readPipelineExecutionSnapshots(): Promise<
     });
 }
 
-/**
- * An execution's start time for newest-first ordering; an unparseable one
- * sorts last, so it never takes the bounded budget ahead of dated runs.
- */
 function startedAtTime(snapshot: PipelineExecutionSnapshot): number {
   const time = new Date(snapshot.startedAt).getTime();
   return Number.isNaN(time) ? Number.NEGATIVE_INFINITY : time;
@@ -1544,16 +1480,6 @@ function reportOutputsHasReport(
   );
 }
 
-/**
- * The device MCP index as the daemon lists it (CAN-10371), a subset of the
- * raw file this used to copy. Never fails the bundle: a refused or failed
- * read writes a marker in its place. The daemon reads the file without the
- * archive's source checks, so its servers are attached only when the index
- * sits in the data root with no symlink on the way, before and after the
- * read (an index absent at either check may attach an empty list). An index
- * file over the per-file cap is skipped as `too-large` without asking the
- * daemon, as the copied file was.
- */
 async function includeMcpServerIndex(
   builder: FeedbackBundleBuilder,
   dataDir: string,
@@ -1565,10 +1491,6 @@ async function includeMcpServerIndex(
     builder.recordSkipped(zipPath, 'too-large');
     return;
   }
-  // Added outside the read's catch: a size-limit error must reach the
-  // bounded build's retry, and a second add on the reserved path is a no-op.
-  // A reply over the per-file cap is skipped as `too-large` too, so no
-  // bounded attempt keeps it.
   builder.addGeneratedJson(zipPath, entry, { maxBytes: MAX_FILE_BYTES });
 }
 
@@ -1637,11 +1559,13 @@ async function includeWorkspaceDiagnostics(
         dataRelativeZipPath(w5RecordReadPaths.manifest(selection.workspaceId)),
         { sourceRoot: dataDir },
       );
-      await addWorkspaceWorktreesDiagnostics(
-        builder,
+      const project = (text: string): string =>
+        projectWorktreeList(text, selection, includeChatDetails);
+      const scrubOptions = { project };
+      await builder.addFileIfSafe(
         w5RecordReadPaths.worktrees(selection.workspaceId),
         dataRelativeZipPath(w5RecordReadPaths.worktrees(selection.workspaceId)),
-        includeChatDetails,
+        { sourceRoot: dataDir, scrub: 'worktrees-discovery', scrubOptions },
       );
       await Promise.all(
         selection.worktreeIds.map(async (worktreeId) => {
@@ -1660,10 +1584,8 @@ async function includeWorkspaceDiagnostics(
   );
 }
 
-/** Output lines kept per hook run in a feedback bundle. */
 const FEEDBACK_HOOK_RUN_MAX_LINES = 1_000;
 
-/** The bundle path of a worktree's hook runs; never a path on disk. */
 function feedbackHookRunsZipPath(
   workspaceId: string,
   worktreeId: string,
@@ -1671,14 +1593,6 @@ function feedbackHookRunsZipPath(
   return `hook-runs/${workspaceId}/${worktreeId}.json`;
 }
 
-/**
- * A worktree's hook runs as core-daemon reads them (CAN-9909): the daemon is
- * the only reader and writer of the run logs, so main never copies the
- * folder. A run's output is withheld whole when any of it holds a credential,
- * as the copied output file was (CAN-7623); actions are listed by type only,
- * so no command, prompt or PR snapshot text leaves. Never fails the bundle: a
- * refused or failed read writes a marker in its place.
- */
 async function includeHookRuns(
   builder: FeedbackBundleBuilder,
   workspaceId: string,
@@ -1686,7 +1600,6 @@ async function includeHookRuns(
 ): Promise<void> {
   let entry: Record<string, unknown>;
   try {
-    // Loaded on use: the hook route's graph stays out of the bundle's own.
     const { readHookRunHistoryInDaemon } =
       await import('../canopy-runtime/daemon-hooks-route');
     const runs = await readHookRunHistoryInDaemon({
@@ -1728,8 +1641,6 @@ async function includeHookRuns(
   } catch {
     entry = { unavailable: true, reason: 'background_service_unavailable' };
   }
-  // Added outside the read's catch, as the MCP index: a size-limit error must
-  // reach the bounded build's retry.
   builder.addGeneratedJson(
     feedbackHookRunsZipPath(workspaceId, worktreeId),
     entry,
@@ -1739,82 +1650,36 @@ async function includeHookRuns(
   );
 }
 
-async function addWorkspaceWorktreesDiagnostics(
-  builder: FeedbackBundleBuilder,
-  sourcePath: string,
-  zipPath: string,
+const STATE_FIELD = /^(uuid|createdAt|lastTouchedAt|status|setupPhase|hidden)$/;
+const NAME_FIELD = /^(id|storageKey|displayName)$/;
+const isState = ([key, value]: [string, unknown]): boolean =>
+  STATE_FIELD.test(key)
+    ? typeof value !== 'object'
+    : NAME_FIELD.test(key) &&
+      typeof value === 'string' &&
+      isClaimableWorktreeId(value);
+
+function projectWorktreeList(
+  text: string,
+  { workspaceId, worktreeIds }: FeedbackWorkspaceSelection,
   includeChatDetails: boolean,
-): Promise<void> {
-  if (includeChatDetails) {
-    await builder.addFileIfSafe(sourcePath, zipPath, {
-      sourceRoot: getDataDir(),
-      allowChatContent: true,
-      scrub: 'worktrees-discovery',
-    });
-    return;
-  }
-
-  const normalizedZipPath = normalizeZipPath(zipPath);
-  if (
-    normalizedZipPath === null ||
-    !isPathWithinRoot(sourcePath, getDataDir())
-  ) {
-    builder.recordSkipped(zipPath, 'out-of-root');
-    return;
-  }
-  const fileStatResult = await safeLstat(sourcePath);
-  if (fileStatResult.status !== 'ok') {
-    builder.recordSkipped(normalizedZipPath, fileStatResult.status);
-    return;
-  }
-  if (fileStatResult.stats.isSymbolicLink()) {
-    builder.recordSkipped(normalizedZipPath, 'symlink');
-    return;
-  }
-  if (!fileStatResult.stats.isFile()) {
-    return;
-  }
-  if (fileStatResult.stats.size > MAX_FILE_BYTES) {
-    builder.recordSkipped(normalizedZipPath, 'too-large');
-    return;
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(await readFile(sourcePath, 'utf8'));
-  } catch {
-    builder.recordSkipped(normalizedZipPath, 'inaccessible');
-    return;
-  }
-  const sanitized = sanitizeWorktreesChatBadgeContent(parsed);
-  if (sanitized === null) {
-    builder.recordSkipped(normalizedZipPath, 'inaccessible');
-    return;
-  }
-  // Rows written before discovery left worktrees.json can still hold MCP
-  // connect errors and command text (CAN-7623).
-  const withheld = withholdWorktreesDiscovery(sanitized);
-  if (withheld > 0)
-    builder.recordWithheld(normalizedZipPath, {
-      mode: 'json-fields',
-      units: withheld,
-      reasons: ['credential'],
-    });
-  builder.addGeneratedJson(normalizedZipPath, sanitized);
-}
-
-function sanitizeWorktreesChatBadgeContent(value: unknown): unknown {
-  if (!isRecord(value) || !Array.isArray(value.worktrees)) {
-    return null;
-  }
-  const worktrees: unknown[] = value.worktrees;
-  return {
+): string {
+  const value: unknown = parseJson(text);
+  if (!isRecord(value) || !Array.isArray(value.worktrees))
+    return '{"withheld":"could not be read"}\n';
+  const rows = value.worktrees.filter(isRecord);
+  const chosen = worktreeIds.map((id) => {
+    const same = rows.filter((row) => worktreeRowUuid(workspaceId, row) === id);
+    const old = rows.filter((row) => [row.id, row.storageKey].includes(id));
+    const [found, ...others] = isWorktreeUuid(id) ? same : old;
+    return others.length === 0 ? found : undefined;
+  });
+  const list = {
     version: readNumberField(value, 'version') ?? 1,
-    worktrees: worktrees.flatMap((worktree) => {
-      if (!isRecord(worktree)) {
-        return [];
-      }
-      if (!('chatBadges' in worktree)) {
+    worktrees: rows.flatMap((worktree) => {
+      if (!chosen.includes(worktree))
+        return [Object.fromEntries(Object.entries(worktree).filter(isState))];
+      if (includeChatDetails || !('chatBadges' in worktree)) {
         return [worktree];
       }
       const chatBadges = readRecordField(worktree, 'chatBadges');
@@ -1839,6 +1704,7 @@ function sanitizeWorktreesChatBadgeContent(value: unknown): unknown {
       ];
     }),
   };
+  return `${JSON.stringify(list, null, 2)}\n`;
 }
 
 function sanitizeChatBadgeRefs(value: unknown): unknown[] {
@@ -1851,7 +1717,6 @@ function sanitizeChatBadgeRefs(value: unknown): unknown[] {
     const chatId = readStringField(ref, 'chatId');
     if (chatId === undefined) return [];
     const providerType = readStringField(ref, 'providerType');
-    // A read-state marker, not conversation content.
     const markedUnread = readBooleanField(ref, 'markedUnread');
     return [
       {
@@ -1887,11 +1752,6 @@ async function includeChatProjectMetadata(
   );
 }
 
-/**
- * Preserve raw canonical evidence, including interrupted transactions. A
- * sealed workflow assistant scope is left out unread: a bundle carries
- * neither its plaintext nor its ciphertext.
- */
 async function includeCanonicalChatDetails(
   builder: FeedbackBundleBuilder,
   root: string,
@@ -1922,11 +1782,6 @@ async function includeCanonicalChatDetails(
   );
 }
 
-/**
- * A scope with an authority manifest never reads its legacy tabs file again,
- * so a copy left beside it is stale and stays out of the bundle. No build
- * writes one for a sealed workflow assistant scope, which never reads one.
- */
 async function addLegacyChatTabsIfCurrent(
   builder: FeedbackBundleBuilder,
   root: string,
@@ -1976,7 +1831,6 @@ async function includeWorktreeChatDetails(
             dirname(dirname(tabsFilePath)),
             basename(tabsFilePath, '.json'),
           );
-          // The manifest is keyed by the storage key the tabs file is named by.
           await addLegacyChatTabsIfCurrent(
             builder,
             dirname(dirname(tabsFilePath)),
@@ -2031,7 +1885,6 @@ async function addSanitizedPipelineExecutionState(
   builder.addGeneratedJson(zipPath, state);
 }
 
-/** The sanitized execution state, or null when it is unreadable. */
 async function readSanitizedPipelineExecutionState(
   sourcePath: string,
 ): Promise<Record<string, unknown> | null> {
@@ -2343,7 +2196,6 @@ async function includeStandaloneChatDetails(
             registeredWorkEntryIds,
           )
         : undefined;
-      // One tab file per work entry, plus the legacy pre-entry home.json.
       const tabWorktreeIds = new Set([
         ...registeredWorkEntryIds,
         COWORK_HOME_WORKTREE_ID,
@@ -2353,7 +2205,6 @@ async function includeStandaloneChatDetails(
           workspaceId,
           worktreeId,
         );
-        // Pre-entry chats remain in home storage, even with a captured entry.
         if (
           reportingEntry !== undefined &&
           worktreeId !== reportingEntry &&
@@ -2390,12 +2241,6 @@ async function includeStandaloneChatDetails(
     if (!TRANSCRIPT_CHAT_EVENTS.has(entry.eventType)) {
       return false;
     }
-    // Pre-migration transcripts are wire-shaped as
-    // (projectId=sentinel, worktreeId=conceptual chat-project id). New
-    // cowork turns are wire-shaped as
-    // (projectId=cowork workspace id, worktreeId=workEntryId — 'home' before
-    // Work Entries), so the conceptual id to match against
-    // `selectedProjectIds` lives in `projectId` instead.
     if (
       entry.projectId === STANDALONE_CHAT_PROJECT_ID &&
       entry.worktreeId !== undefined &&
@@ -2438,77 +2283,6 @@ function isFeedbackScopeId(value: string | undefined): value is string {
   }
 }
 
-async function includeStandaloneChatHistory(
-  builder: FeedbackBundleBuilder,
-  chatProjectId: string,
-): Promise<void> {
-  const dataDir = getDataDir();
-  const workspaceId = resolveCoworkWorkspaceId(chatProjectId);
-  const historyDir = getWorkspaceChatHistoryRootDir(workspaceId);
-  let entries: Dirent<string>[];
-  try {
-    entries = await readdir(historyDir, { withFileTypes: true });
-  } catch {
-    await builder.addDirectoryIfSafe(
-      historyDir,
-      dataRelativeZipPath(historyDir),
-      {
-        sourceRoot: dataDir,
-      },
-    );
-    return;
-  }
-
-  await Promise.all(
-    entries.map(async (entry) => {
-      if (!entry.isDirectory()) {
-        return;
-      }
-      try {
-        validateId(entry.name, 'chatId');
-      } catch {
-        builder.recordSkipped(
-          posix.join(dataRelativeZipPath(historyDir), entry.name),
-          'inaccessible',
-        );
-        return;
-      }
-      const metaFilePath = getWorkspaceChatHistoryMetaFilePath(
-        workspaceId,
-        entry.name,
-      );
-      await builder.addFileIfSafe(
-        metaFilePath,
-        dataRelativeZipPath(metaFilePath),
-        { sourceRoot: dataDir },
-      );
-      const summaryFilePath = getWorkspaceChatHistorySummaryFilePath(
-        workspaceId,
-        entry.name,
-      );
-      await builder.addFileIfSafe(
-        summaryFilePath,
-        dataRelativeZipPath(summaryFilePath),
-        { sourceRoot: dataDir },
-      );
-      const conversationFilePath = getWorkspaceChatHistoryConversationFilePath(
-        workspaceId,
-        entry.name,
-      );
-      await includeCanonicalChatDetails(
-        builder,
-        dirname(conversationFilePath),
-        entry.name,
-      );
-      await builder.addFileIfSafe(
-        conversationFilePath,
-        dataRelativeZipPath(conversationFilePath),
-        { sourceRoot: dataDir, allowChatContent: true, omitForSize: true },
-      );
-    }),
-  );
-}
-
 async function includeMatchingTranscripts(
   builder: FeedbackBundleBuilder,
   matches: (entry: AgentAuditEntry) => boolean,
@@ -2535,8 +2309,6 @@ async function includeMatchingTranscripts(
     } catch {
       continue;
     }
-    // Observe open/read failures before constructing readline. Closing the
-    // interface unblocks iteration even when a source fails during addFile.
     const sourceDone = finished(source).catch(() => undefined);
     const lines = createInterface({ input: source, crlfDelay: Infinity });
     source.on('error', () => lines.close());
@@ -2578,8 +2350,6 @@ async function includeMatchingTranscripts(
           if (builder.hasReachedCollectionLimit()) return;
         } catch (error) {
           if (!(error instanceof FeedbackArchiveSizeLimitError)) continue;
-          // As in base, a transcript past the byte budget is skipped while
-          // smaller later ones may fit. Entry limits still reach the retry.
           if (error.limit !== 'contents' || zipPath === undefined) throw error;
           overContents.add(zipPath);
           builder.recordSkipped(zipPath, 'too-large');
@@ -2587,7 +2357,6 @@ async function includeMatchingTranscripts(
       }
     } catch (error) {
       if (error instanceof FeedbackArchiveSizeLimitError) throw error;
-      // Unreadable audit logs do not prevent collecting other diagnostics.
     } finally {
       lines.close();
       source.destroy();

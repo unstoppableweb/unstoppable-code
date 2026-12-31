@@ -15,11 +15,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { W5CommitOptions } from './w5-commit-log-file-store';
 import { commitW5BoundaryStep } from './w5-composition-operation';
 import { isW5CaptureWorkspaceId } from '@canopy/core-runtime/node/w5/commit-log/worker-contract';
-import type { W5ReservationInput } from '@canopy/core-runtime/node/w5/commit-log-file-store';
 
 export interface WorkspaceCreationReservationOptions {
   releaseBeforeEffects?: boolean;
-  expectedWorkspaceRecords?: W5ReservationInput['expectedWorkspaceRecords'];
 }
 
 interface CreationCommitContext {
@@ -33,7 +31,6 @@ interface CreationCommitContext {
 }
 const context = new AsyncLocalStorage<CreationCommitContext>();
 
-/** Provisioning names its first potential filesystem/Git effect before starting it. */
 export function markWorkspaceCreationEffectsStarted(): void {
   const scope = context.getStore();
   if (scope?.active) {
@@ -42,7 +39,6 @@ export function markWorkspaceCreationEffectsStarted(): void {
   }
 }
 
-/** Persist each step before Git and acknowledge completion only after it returns. */
 export async function recordWorkspaceCreationRepository(
   repository: WorkspaceCreationRepository,
 ): Promise<void> {
@@ -86,7 +82,6 @@ export async function recordWorkspaceCreationRepository(
   scope.diagnostics = diagnostics;
 }
 
-/** Pass options through provisioning without extending any existing lock. */
 export async function withWorkspaceCreationCommit<T>(
   options: W5CommitOptions,
   work: () => Promise<T>,
@@ -106,11 +101,6 @@ export async function withWorkspaceCreationCommit<T>(
   }
 }
 
-/**
- * Bot project IDs (`app-advisor`, `bot--<ulid>`) are derived from Bot IDs and
- * never belong to a saved project. Allocation never hands one out
- * (`allocateSafeWorkspaceId`); this refuses a caller-supplied one.
- */
 function refuseBotProjectId(workspaceId: string): void {
   if (isBotProjectId(workspaceId))
     throw new IdentifierValidationError(
@@ -118,7 +108,6 @@ function refuseBotProjectId(workspaceId: string): void {
     );
 }
 
-/** Enter inside the existing workspace mutation queue, which covers application. */
 export async function commitWorkspaceCreation<T>(
   work: () => Promise<T>,
   workspaceIds: readonly string[] = [],
@@ -129,21 +118,15 @@ export async function commitWorkspaceCreation<T>(
   if (!scope?.active) return work();
   const locks: W5RepositoryLock[] = [
     { kind: 'index', path: w5RecordReadPaths.index() },
-    ...workspaceIds.map(
-      (id): W5RepositoryLock => ({
-        kind: 'manifest',
-        path: w5RecordReadPaths.manifest(id),
-      }),
-    ),
-    ...workspaceIds.map(
-      (id): W5RepositoryLock => ({
-        kind: 'list',
-        path: w5RecordReadPaths.worktrees(id),
-      }),
-    ),
+    ...workspaceIds.map((id): W5RepositoryLock => ({
+      kind: 'manifest',
+      path: w5RecordReadPaths.manifest(id),
+    })),
+    ...workspaceIds.map((id): W5RepositoryLock => ({
+      kind: 'list',
+      path: w5RecordReadPaths.worktrees(id),
+    })),
   ];
-  // Publication precedes activation/reconciliation and the final response.
-  // Keep the keyed reservation open; the boundary records its outcome last.
   const scopeBeforeDecision = scope.options.beforeDecision;
   const publication: W5CommitOptions = {
     operation: scope.options.operation,
@@ -162,7 +145,6 @@ export async function commitWorkspaceCreation<T>(
   return result;
 }
 
-/** Pending identities are never reused, even if interruption preceded mkdir. */
 export async function pendingWorkspaceCreationIds(): Promise<string[]> {
   const reservations = (await getW5IdentityStore()?.readReservations()) ?? [];
   return reservations.flatMap((entry) => {
@@ -173,23 +155,12 @@ export async function pendingWorkspaceCreationIds(): Promise<string[]> {
   });
 }
 
-/** One identity across short queued preparation and provisioning outside the queue. */
 export interface WorkspaceCreationReservation {
   prepare<T>(work: () => Promise<T>): Promise<T>;
   run<T>(work: () => Promise<T>): Promise<T>;
-  /**
-   * Drop this identity after its failed creation's owned effects were proven
-   * removed, like a pre-effect refusal. Refuses while creation still runs,
-   * and once the identity is published or awaiting recovery.
-   */
   releaseRemoved(this: void): Promise<void>;
 }
 
-/** Reserve through the existing log before the first owned effect, keyed or not.
- * The canonical publication consumes this identity in its file decision. The
- * caller's optional keyed reservation still owns its final post-hook receipt.
- * An uncertain failure keeps files and this record for launch recovery.
- */
 export async function reserveWorkspaceCreation(
   workspaceId: string,
   ownedPaths: string[],
@@ -213,10 +184,8 @@ export async function reserveWorkspaceCreation(
     phase: 'before-canonical-commit',
   };
   await store.reserve({
-    // Filesystem-impossible historical IDs still cannot be claimed as targets.
     ...(isW5CaptureWorkspaceId(workspaceId) && {
       workspaceIdentity: workspaceId,
-      expectedWorkspaceRecords: options?.expectedWorkspaceRecords,
     }),
     reservationId,
     operation: parent?.active
@@ -246,15 +215,11 @@ export async function reserveWorkspaceCreation(
     } catch (error) {
       failed = true;
       if (options?.releaseBeforeEffects && !scope.effectsStarted) {
-        // No destination was acquired and no Git command started. Releasing the
-        // identity must succeed before the keyed boundary may release its key.
         let released = false;
         try {
           await store.releaseReservation(reservationId);
           released = true;
-        } catch {
-          // An uncertain release retains the key for launch recovery.
-        }
+        } catch {}
         if (released) scope.preEffectFailure?.(error);
       }
       throw error;
@@ -273,22 +238,15 @@ export async function reserveWorkspaceCreation(
   };
 }
 
-/** Existing local creates keep their full provisioning scope unchanged. */
 export async function withLocalWorkspaceCreation<T>(
   workspaceId: string,
   ownedPaths: string[],
   work: () => Promise<T>,
-  options?: WorkspaceCreationReservationOptions,
 ): Promise<T> {
-  const reservation = await reserveWorkspaceCreation(
-    workspaceId,
-    ownedPaths,
-    options,
-  );
+  const reservation = await reserveWorkspaceCreation(workspaceId, ownedPaths);
   return reservation.run(work);
 }
 
-/** A replacement create must not claim a pending operation's planned paths. */
 export async function pendingWorkspaceCreationPaths(): Promise<string[]> {
   const reservations = (await getW5IdentityStore()?.readReservations()) ?? [];
   return reservations.flatMap((entry) => {
@@ -299,7 +257,6 @@ export async function pendingWorkspaceCreationPaths(): Promise<string[]> {
   });
 }
 
-/** A dangling symlink or unreadable entry cannot prove an identity free. */
 export async function workspaceCreationPathOccupied(
   path: string,
 ): Promise<boolean> {

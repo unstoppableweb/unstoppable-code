@@ -10,16 +10,8 @@ import type {
   MigrationSessionOutcome,
 } from './migration-sessions';
 
-/*
- * Private, versioned migration frames (doc 07: a "separate, versioned,
- * one-time protocol"). VA-6b wraps these in core.vaultMigration.exchange on
- * the private launcher channel only. Frames carry no evidence or identity:
- * those come only from the admitted channel.
- */
-
 export const MIGRATION_PROTOCOL_ID = 'canopy.vault.migration';
 export const MIGRATION_PROTOCOL_VERSION = 1;
-/** Largest plaintext one import frame carries. */
 export const MIGRATION_MAX_VALUE_BYTES = 1_048_576;
 
 const SESSION_ID = /^[0-9a-f]{32}$/;
@@ -50,7 +42,6 @@ interface SessionFields {
   readonly purpose: string;
 }
 
-/** Launcher to core. */
 export type MigrationLauncherFrame =
   | { readonly type: 'hello' }
   | (SessionFields & { readonly type: 'import'; readonly value: Uint8Array })
@@ -78,7 +69,6 @@ export type MigrationResultFrame =
       readonly reason: string;
     };
 
-/** Core to launcher. */
 export type MigrationCoreFrame =
   | { readonly type: 'welcome' }
   | (MigrationSessionOffer & { readonly type: 'offer' })
@@ -125,10 +115,6 @@ function encodeValue(value: Uint8Array): string {
   );
 }
 
-/**
- * Canonical, unpadded base64url only, so one value has one encoding.
- * Decodes into an unpooled buffer: zeroing the result erases the only copy.
- */
 function decodeValue(text: unknown): Uint8Array {
   if (
     typeof text !== 'string' ||
@@ -193,7 +179,6 @@ function sessionFields(
   };
 }
 
-/** Checks the header and the exact key set; returns the frame type. */
 function envelope(
   value: unknown,
   keysByType: ReadonlyMap<string, readonly string[]>,
@@ -348,7 +333,6 @@ function bodyWire(
   }
 }
 
-/** Builds the JSON body field by field, so nothing else reaches the wire. */
 export function encodeMigrationFrame(
   frame: MigrationLauncherFrame | MigrationCoreFrame,
 ): MigrationWireFrame {
@@ -374,7 +358,6 @@ export function migrationOfferFrame(
   };
 }
 
-/** Reasons that are not wire tokens (free-form revoke text) go out as `unspecified`. */
 function wireReason(reason: string): string {
   return REASON.test(reason) ? reason : 'unspecified';
 }
@@ -392,8 +375,6 @@ export function migrationResultFrame(
     };
   if (outcome.value.kind === 'exists')
     return { type: 'result', sessionId, outcome: 'exists' };
-  // The registry already settles these as uncertain; this guards other
-  // outcome sources. Without a usable receipt the launcher keeps its copy.
   if (!MIGRATION_RECEIPT_PATTERN.test(outcome.value.receipt))
     return {
       type: 'result',

@@ -9,7 +9,6 @@ import type { UseRunScriptActionResult } from './use-run-script-action';
 
 const TOOLTIP_COMMAND_MAX = 80;
 
-/** First command line, shortened for a one-line tooltip. */
 export function scriptActionCommandPreview(command: string): string {
   const firstLine = command.split(/\r?\n/, 1)[0] ?? '';
   const multiline = /[\r\n]/.test(command.replace(/[\r\n]+$/, ''));
@@ -20,7 +19,6 @@ export function scriptActionCommandPreview(command: string): string {
   return multiline && !preview.endsWith('…') ? `${preview} …` : preview;
 }
 
-/** Where an action runs, in the user's terms. */
 export function scriptActionTargetLabel(
   action: Pick<ScriptAction, 'target' | 'repoName' | 'packagePath'>,
   selectedRepoName?: string | null,
@@ -37,15 +35,9 @@ export function scriptActionTargetLabel(
 export interface BuildScriptActionPinsOptions {
   readonly platform: ShortcutPlatform;
   readonly selectedRepoName?: string | null;
-  /** Called with the pin's action; the caller reports failures. */
   readonly onRun: (action: ScriptAction) => void;
 }
 
-/**
- * Top-bar pins for the runnable pinned actions, in snapshot order. Returns
- * none when the runner is not enabled, so an inactive, read-only or
- * terminal-free host never renders an executable pin.
- */
 export function buildScriptActionPins(
   actions: readonly ScriptAction[] | null | undefined,
   runner: Pick<UseRunScriptActionResult, 'enabled' | 'isRunning' | 'isPending'>,

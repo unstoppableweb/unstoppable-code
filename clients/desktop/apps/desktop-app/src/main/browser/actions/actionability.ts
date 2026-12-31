@@ -1,5 +1,3 @@
-/** Side-effect-free target checks. Scrolling is permitted for clicks; focus is not. */
-
 export type BrowserCdpSend = (
   method: string,
   params: Record<string, unknown>,
@@ -12,32 +10,19 @@ export interface ActionabilityOptions {
   objectId: string;
   backendNodeId: number;
   action: 'click' | 'press' | 'fill' | 'focus' | 'hover' | 'drag';
-  /** Exact point in this CDP session, never recentered. */
   exactPoint?: { x: number; y: number };
   scrollIntoView?: boolean;
-  /** Offset from the element's border-box top-left for an exact click point. */
   position?: { x: number; y: number };
   timeoutMs?: number;
   signal?: AbortSignal;
   canUseDirectFallback?: boolean;
-  /**
-   * How the element's document maps to its session's coordinates: a point
-   * `p` in the document is `origin + scale * p` in the session. Absent for
-   * a session's top document (the identity). Read fresh for every point,
-   * since scrolling moves a frame; undefined when it cannot be read.
-   */
   frameMapping?: () => Promise<DocumentMapping | undefined>;
-  /**
-   * The hit test in the documents above the element's own (D9), at the
-   * chosen point in session coordinates.
-   */
   outerHitTest?: (point: {
     x: number;
     y: number;
   }) => Promise<{ receivesEvents: boolean; cover?: string }>;
 }
 
-/** A document's viewport in its session's coordinates. */
 export interface DocumentMapping {
   originX: number;
   originY: number;
@@ -62,7 +47,6 @@ function toSession(
   };
 }
 
-/** A session-coordinate quad in the element's document coordinates. */
 function quadToDocument(mapping: DocumentMapping, quad: number[]): number[] {
   return quad.map((value, index) =>
     index % 2 === 0
@@ -131,14 +115,10 @@ const SAMPLE_FUNCTION = `function(action) {
     style.visibility !== 'hidden' && style.visibility !== 'collapse';
   const x = Math.max(0, Math.min(viewport.width - 1, rect.left + rect.width / 2));
   const y = Math.max(0, Math.min(viewport.height - 1, rect.top + rect.height / 2));
-  // The element's own root (a shadow root, closed ones too, or the
-  // document) hit-tests in its scope: the document's stops at the host.
   const scope = typeof el.getRootNode === 'function' ? el.getRootNode() : null;
   const hit = visible
     ? (scope && typeof scope.elementFromPoint === 'function' ? scope : doc).elementFromPoint(x, y)
     : null;
-  // A click on a control's label activates the control, so the label
-  // counts as the control. A pointer over the label is not over the control.
   const labels = action === 'click' && el.labels ? Array.from(el.labels) : [];
   for (let parent = el.parentElement, depth = 0; action === 'click' && parent && depth < 3; parent = parent.parentElement, depth++) {
     if (parent.tagName === 'LABEL') labels.push(parent);
@@ -271,11 +251,6 @@ function finiteNumbers(value: unknown): value is number[] {
   );
 }
 
-/**
- * The click point in the element's document coordinates. CDP geometry is in
- * session coordinates, so it is mapped back first; the viewport it is
- * clamped to is the document's own.
- */
 async function clickPoint(
   options: ActionabilityOptions,
   sample: Sample,
@@ -301,9 +276,7 @@ async function clickPoint(
         .sort((a, b) => b.area - a.area);
       if (candidates[0]) return candidates[0].point;
     }
-  } catch {
-    /* Try the box model. */
-  }
+  } catch {}
   try {
     const response = record(
       await options.send(
@@ -318,13 +291,10 @@ async function clickPoint(
       sample.viewport,
     );
     if (candidate) return candidate.point;
-  } catch {
-    /* Fall back to the client rectangle. */
-  }
+  } catch {}
   return point(sample);
 }
 
-/** The requested offset from the border box's top-left, in document coordinates. */
 async function positionedClickPoint(
   options: ActionabilityOptions,
   position: { x: number; y: number },
@@ -362,11 +332,6 @@ function pointIsInViewport(
   );
 }
 
-/**
- * A click on a control's label activates the control, so for a click the
- * label counts as the control. A pointer over the label is not over the
- * control, so hover and drag use the rule without labels.
- */
 const hitFunction = (throughLabels: boolean): string => `function(x, y) {
   const scope = typeof this.getRootNode === 'function' ? this.getRootNode() : null;
   const hit = (scope && typeof scope.elementFromPoint === 'function' ? scope : this.ownerDocument).elementFromPoint(x, y);
@@ -391,7 +356,6 @@ async function hitAtPoint(
   chosen: { x: number; y: number },
   forceExact = false,
 ): Promise<{ receivesEvents: boolean; cover?: string }> {
-  // SAMPLE_FUNCTION hits the clamped full-rect center, not its clipped center.
   const original =
     sample.rect && sample.viewport
       ? {
@@ -483,7 +447,6 @@ export async function checkActionability(
     }
     if (!current.attached)
       return { status: 'not_executed', code: 'target_stale' };
-    // Real input can open a modal OS menu, so position never overrides this.
     if (options.action === 'click' && current.nativePicker)
       return {
         status: 'fallback',
@@ -548,9 +511,7 @@ export async function checkActionability(
           await pause(50, options.signal);
           last = undefined;
           continue;
-        } catch {
-          /* A direct click may still work. */
-        }
+        } catch {}
       }
       if (
         (options.action === 'click' ||
@@ -589,7 +550,6 @@ export async function checkActionability(
             candidate,
             options.position !== undefined || options.exactPoint !== undefined,
           );
-          // A document above the element's own can cover it too (D9).
           if (hit.receivesEvents && options.outerHitTest)
             hit = await options
               .outerHitTest(sessionPoint)

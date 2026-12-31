@@ -39,7 +39,6 @@ interface CardState {
   readonly problem: string | null;
 }
 
-// Copy mirrors the desktop TrackingLineCheckInCard and formatBotActiveHours.
 const cards: readonly CardState[] = [
   { label: 'Offered', hoursLabel: HOURS, busy: false, problem: null },
   { label: 'Any time', hoursLabel: 'Any time.', busy: false, problem: null },

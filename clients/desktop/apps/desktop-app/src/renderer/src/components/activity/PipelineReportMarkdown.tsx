@@ -13,10 +13,6 @@ const REPORT_COMPONENTS: MarkdownOverrides = {
 };
 const REPORT_MARKDOWN_OPTIONS = markdownOptions(REPORT_COMPONENTS);
 
-/**
- * Renders pipeline report markdown with GFM support and the shared prose
- * styling used across the report modal and the inline Summary report view.
- */
 export function PipelineReportMarkdown({
   content,
 }: {

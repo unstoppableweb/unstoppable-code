@@ -116,8 +116,6 @@ describe('managed runtime install checks the archive digest before extracting (C
   });
 
   it('refuses an archive whose digest does not match before reading any entry', async () => {
-    // Stored gzip keeps the two archives the same length, so only the digest
-    // tells them apart.
     const pinned = await packRuntime(EXECUTABLE, { level: 0 });
     const swapped = await packRuntime('#!/bin/sh\necho swapped\n', {
       level: 0,

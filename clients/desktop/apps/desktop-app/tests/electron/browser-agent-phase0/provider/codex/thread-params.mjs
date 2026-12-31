@@ -1,16 +1,11 @@
-// Thread-start parameters for the probe: the coding positive control (like a
-// coding delegate, no browser overrides) and the browser launch (05 §8 overrides
-// plus the structured-helper report-only preset). Pure builders.
 import { deriveBrowserToolSchemas } from '../shared/tool-schemas.mjs';
 
 export const PROBE_MODEL = 'gpt-6-sol';
 export const PROBE_PROVIDER = 'probe';
 export const BROWSER_PERMISSION_PROFILE = 'bap0_browser';
-/** Versioned placeholder base prompt; not production prompt copy. */
 export const BROWSER_PROBE_PROMPT =
   'bap0-browser-probe-prompt/v1: You are a scripted browser probe. Use the provided tools only.';
 
-/** Thread-scoped loopback provider (production never sets this; the synthetic user config also does). */
 export function probeProviderConfig(baseUrl) {
   return {
     name: 'Loopback probe',
@@ -20,7 +15,6 @@ export function probeProviderConfig(baseUrl) {
   };
 }
 
-/** Features turned off for browser threads (05 §8 list + report-only preset + precedent). */
 export const BROWSER_FEATURES_OFF = Object.freeze([
   'plugins',
   'skill_search',
@@ -49,7 +43,6 @@ export const BROWSER_FEATURES_OFF = Object.freeze([
   'request_permissions_tool',
 ]);
 
-/** @param {{ baseUrl: string, ambientMcpServerNames: readonly string[] }} input */
 export function browserThreadConfig({ baseUrl, ambientMcpServerNames }) {
   return {
     project_doc_max_bytes: 0,
@@ -65,7 +58,6 @@ export function browserThreadConfig({ baseUrl, ambientMcpServerNames }) {
       ...Object.fromEntries(BROWSER_FEATURES_OFF.map((name) => [name, false])),
       skip_host_skill_discovery: true,
     },
-    // Empty MCP tables do not suppress canonical named servers; disable by name.
     mcp_servers: Object.fromEntries(
       ambientMcpServerNames.map((name) => [name, { enabled: false }]),
     ),
@@ -79,7 +71,6 @@ export function browserThreadConfig({ baseUrl, ambientMcpServerNames }) {
   };
 }
 
-/** Coding positive control config: loopback provider + code mode off only. */
 export function codingThreadConfig({ baseUrl }) {
   return {
     model_providers: { [PROBE_PROVIDER]: probeProviderConfig(baseUrl) },
@@ -87,7 +78,6 @@ export function codingThreadConfig({ baseUrl }) {
   };
 }
 
-/** Dynamic tool specs from the derived browser schemas. */
 export function browserDynamicTools() {
   return deriveBrowserToolSchemas().map(
     ({ name, description, inputSchema }) => ({
@@ -99,7 +89,6 @@ export function browserDynamicTools() {
   );
 }
 
-/** @param {{ epochDir: string, baseUrl: string, ambientMcpServerNames: readonly string[], withRuntimeWorkspaceRoots?: boolean }} input */
 export function browserThreadParams({
   epochDir,
   baseUrl,
@@ -125,7 +114,6 @@ export function browserThreadParams({
   };
 }
 
-/** @param {{ project: string, baseUrl: string }} input */
 export function codingThreadParams({ project, baseUrl }) {
   return {
     model: PROBE_MODEL,

@@ -15,17 +15,6 @@ import { isAppErrorCode, type AppErrorCode } from '@canopy/protocol/app-errors';
 import type { PluginProvider } from '@canopy/protocol/plugins';
 import type { CustomizeTabModel } from './customizeSections';
 
-/**
- * Customize discovery analytics (CAN-6806): searches, duplicate integration
- * rows, which copy of a duplicated integration the user picks, and plugin
- * installs. Shared by desktop and the Portal; each host installs its own sink
- * with {@link setCustomizeTelemetrySink} (desktop PostHog operations, web
- * Datadog RUM).
- *
- * Payloads are fixed enums, counts and positions only. Never the query text,
- * item names, publishers, marketplace ids or anything about the person.
- */
-
 export const CUSTOMIZE_SEARCH_EVENT = 'customize:search_submit';
 export const CUSTOMIZE_DUPLICATE_RESULTS_EVENT =
   'customize:duplicate_results_view';
@@ -33,7 +22,6 @@ export const CUSTOMIZE_INTEGRATION_CLICK_EVENT = 'customize:integration_click';
 export const CUSTOMIZE_INSTALL_START_EVENT = 'customize:install_start';
 export const CUSTOMIZE_INSTALL_END_EVENT = 'customize:install_end';
 
-/** Where one copy of an integration comes from. */
 export type CustomizeCopySource =
   | 'claude_marketplace'
   | 'codex_marketplace'
@@ -45,12 +33,10 @@ export type CustomizeCopySource =
   | 'shared'
   | 'other';
 
-/** The harnesses one copy runs on. */
 export type CustomizeCopyHarness = 'claude' | 'codex' | 'both' | 'none';
 
 export type CustomizeClickAction = 'open' | 'add' | 'connect';
 
-/** Filter names only; values that could carry free text are never sent. */
 export type CustomizeFilterName =
   | 'installed_status'
   | 'category'
@@ -58,7 +44,6 @@ export type CustomizeFilterName =
   | 'pipeline_scope'
   | 'pipeline_trigger';
 
-/** `unknown`: the install succeeded overall but the host reported no result for this harness. */
 export type CustomizeHarnessResult =
   | 'installed'
   | 'failed'
@@ -67,10 +52,6 @@ export type CustomizeHarnessResult =
 
 export type CustomizeInstallKind = 'providers' | 'external';
 
-/**
- * `unknown`: no harness failed, but at least one harness result is unknown
- * (a multi-harness install whose host reports only overall success).
- */
 export type CustomizeInstallOutcome =
   | 'success'
   | 'partial'
@@ -82,7 +63,6 @@ export interface CustomizeSearchProperties {
   readonly query_length: number;
   readonly result_count: number;
   readonly installed_status_filter: InstalledStatusFilterValue | 'none';
-  /** Sorted, comma-joined {@link CustomizeFilterName}s; empty when none. */
   readonly active_filters: string;
   readonly active_filter_count: number;
 }
@@ -90,11 +70,8 @@ export interface CustomizeSearchProperties {
 export interface CustomizeDuplicateResultsProperties {
   readonly customize_tab: MarketplaceCatalogTabId;
   readonly is_search_active: boolean;
-  /** Distinct rows on screen. */
   readonly result_count: number;
-  /** Integrations listed more than once. */
   readonly duplicate_integration_count: number;
-  /** Rows belonging to those integrations. */
   readonly duplicate_row_count: number;
   readonly max_copy_count: number;
 }
@@ -105,12 +82,9 @@ export interface CustomizeIntegrationClickProperties {
   readonly is_search_active: boolean;
   readonly copy_source: CustomizeCopySource;
   readonly copy_harness: CustomizeCopyHarness;
-  /** Rows of this integration on screen; 1 when it is not duplicated. */
   readonly copy_count: number;
   readonly has_copies: boolean;
-  /** Zero-based position of the picked row among the rows on screen. */
   readonly result_position: number;
-  /** Zero-based position of the picked row among its integration's rows. */
   readonly copy_position: number;
   readonly result_count: number;
 }
@@ -118,16 +92,10 @@ export interface CustomizeIntegrationClickProperties {
 export interface CustomizeInstallStartProperties {
   readonly install_kind: CustomizeInstallKind;
   readonly plugin_source: CustomizeCopySource;
-  /** `claude`, `codex`, `claude,codex`, or `external`. */
   readonly target_harnesses: string;
   readonly target_harness_count: number;
 }
 
-/**
- * Why an install failed: the catalog code of the error main recorded for it,
- * or `unknown` when none was (a refusal before the install ran, or a failure
- * main did not record). Never the message.
- */
 export type CustomizeInstallFailureCode = AppErrorCode | 'unknown';
 
 export interface CustomizeInstallEndProperties extends CustomizeInstallStartProperties {
@@ -135,7 +103,6 @@ export interface CustomizeInstallEndProperties extends CustomizeInstallStartProp
   readonly claude_result: CustomizeHarnessResult;
   readonly codex_result: CustomizeHarnessResult;
   readonly duration_ms: number;
-  /** Set only on an install that threw. */
   readonly failure_code?: CustomizeInstallFailureCode;
 }
 
@@ -165,34 +132,20 @@ export type CustomizeTelemetrySink = (event: CustomizeTelemetryEvent) => void;
 
 let sink: CustomizeTelemetrySink | null = null;
 
-/** Installs the host transport; `null` uninstalls it. */
 export function setCustomizeTelemetrySink(
   next: CustomizeTelemetrySink | null,
 ): void {
   sink = next;
 }
 
-/** Never throws: telemetry must not break the interaction it observes. */
 export function reportCustomizeTelemetry(event: CustomizeTelemetryEvent): void {
   const current = sink;
   if (current === null) return;
   try {
     current(event);
-  } catch {
-    // Observation only.
-  }
+  } catch {}
 }
 
-// ---------------------------------------------------------------------------
-// Integration identity
-// ---------------------------------------------------------------------------
-
-/**
- * The one place that decides whether two rows are the same integration: the
- * projection's `integrationKey` (CAN-6808), grouped by publisher brand and
- * MCP host. A row without one is its own integration. Only plugin and MCP
- * rows (servers, connectors) are integrations.
- */
 export function customizeIntegrationKey(
   entry: UnifiedPluginEntry,
 ): string | undefined {
@@ -260,14 +213,6 @@ export function customizeCopyHarness(
   return 'none';
 }
 
-// ---------------------------------------------------------------------------
-// Shown rows and duplicate counts
-// ---------------------------------------------------------------------------
-
-/**
- * Rows the tab draws, in display order, each entry once. Installed and
- * browse-group previews count only the rows they show.
- */
 export function customizeShownRows(
   model: Pick<CustomizeTabModel, 'sections'>,
   options: { readonly browseGroupsCollapse: boolean },
@@ -302,7 +247,6 @@ export function customizeShownRows(
 }
 
 export interface CustomizeDuplicateSummary {
-  /** Integration key to the ids of its rows, in display order. */
   readonly copiesByKey: ReadonlyMap<string, readonly string[]>;
   readonly duplicateIntegrationCount: number;
   readonly duplicateRowCount: number;
@@ -337,10 +281,6 @@ export function summarizeCustomizeDuplicates(
   };
 }
 
-// ---------------------------------------------------------------------------
-// Event builders
-// ---------------------------------------------------------------------------
-
 export interface CustomizeFilterState {
   readonly installedStatusFilter?: InstalledStatusFilterValue;
   readonly pipelineCategory?: string | null;
@@ -363,7 +303,6 @@ function activeFilterNames(
   return names.sort();
 }
 
-/** A stable in-memory key for one filter state; never sent. */
 export function customizeFilterStateKey(filters: CustomizeFilterState): string {
   return JSON.stringify([
     filters.installedStatusFilter ?? null,
@@ -412,11 +351,6 @@ export function buildCustomizeDuplicateResultsEvent(input: {
   };
 }
 
-/**
- * One event per integration pick, duplicated or not, so the duplicate-click
- * rate has its denominator. `undefined` for non-integrations and rows that
- * are not on screen.
- */
 export function buildCustomizeIntegrationClickEvent(input: {
   readonly tab: MarketplaceCatalogTabId;
   readonly searchActive: boolean;
@@ -448,7 +382,6 @@ export function buildCustomizeIntegrationClickEvent(input: {
   };
 }
 
-/** The plugin facts install events read; no name or marketplace id is sent. */
 export interface CustomizeInstallPlugin {
   readonly marketplaceId: string;
   readonly builtIn?: boolean;
@@ -498,12 +431,6 @@ function installStartProperties(
   };
 }
 
-/**
- * `outcomes` holds the per-harness results the host reported. A thrown or
- * rejected install passes `failed: true`: every targeted harness failed.
- * Without a harness's outcome, a successful single-harness install implies it
- * installed; with several targets it is `unknown`, never assumed installed.
- */
 export function buildCustomizeInstallEndEvent(input: {
   readonly plugin: CustomizeInstallPlugin;
   readonly request: CustomizeInstallRequest;
@@ -560,11 +487,6 @@ function installFailureCode(error: unknown): CustomizeInstallFailureCode {
   return code !== undefined && isAppErrorCode(code) ? code : 'unknown';
 }
 
-// ---------------------------------------------------------------------------
-// Hooks
-// ---------------------------------------------------------------------------
-
-/** How long results must hold still before a search counts as run. */
 export const CUSTOMIZE_RESULTS_SETTLE_MS = 1000;
 const MAX_REPORTED_STATES = 200;
 
@@ -578,17 +500,12 @@ export interface CustomizeResultsTelemetryInput {
 }
 
 export interface CustomizeResultsTelemetry {
-  /** Wraps a row handler so a pick reports which copy was chosen. */
   readonly trackPick: (
     entry: UnifiedPluginEntry,
     action: CustomizeClickAction,
   ) => void;
 }
 
-/**
- * Reports a search once its results settle, and a duplicate-results view once
- * per tab/query/filter state per mount. Picks read the rows on screen now.
- */
 export function useCustomizeResultsTelemetry(
   input: CustomizeResultsTelemetryInput,
 ): CustomizeResultsTelemetry {
@@ -652,19 +569,13 @@ export function useCustomizeResultsTelemetry(
           action,
         });
         if (event) reportCustomizeTelemetry(event);
-      } catch {
-        // Observation only.
-      }
+      } catch {}
     },
     [],
   );
   return { trackPick };
 }
 
-/**
- * Wraps a host install so it reports start and end. The wrapped call's
- * result and errors pass through unchanged.
- */
 export async function trackCustomizeInstall<T>(
   plugin: CustomizeInstallPlugin,
   request: CustomizeInstallRequest,

@@ -3,18 +3,9 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { roundMetric } from './statistics.mjs';
 
-/**
- * CAN-6932: the power-user fixture at `retainedWorktrees` worktrees (about
- * 86% of them in one project, as on the reporting machine), with chats and
- * fired watchers. Rows are padded to about 3 KB, each project holds one
- * stopped archive, and each worktree checkout has a project config file, so
- * recovery checks and script and hook resolution do real work.
- */
 const RETAINED_COWORK_ENTRIES = 4;
 
 export function retainedWorktreesIdleConfig(config) {
-  // The power-user shape holds at most 175 chat containers: one Advisor
-  // container, one per worktree, and the visible Cowork entries.
   if (config.retainedWorktrees + 1 + RETAINED_COWORK_ENTRIES > 175)
     throw new Error(
       `retained-worktrees-idle supports at most ${174 - RETAINED_COWORK_ENTRIES} worktrees`,
@@ -34,18 +25,9 @@ export function retainedWorktreesIdleConfig(config) {
   };
 }
 
-/** Armed after every seeded transcript message, so no catch-up fires them. */
 const ACTIVE_WATCHER_CREATED_AT = '2026-07-02T12:00:00.000Z';
 const ACTIVE_WATCHER_ID_PREFIX = 'perf-active-chat-watcher-';
 
-/**
- * The access evidence a current watcher records when it is armed: the
- * project's owner and incarnation, as `makeAuthorizedIdentity` in
- * `project-discovery/owner-policy.ts` builds them. Fixture projects carry no
- * owner binding, so they resolve to Personal. Without it, startup
- * reconciliation treats each row's authority as changed and rewrites the
- * store once per row to stamp a denial watermark.
- */
 function retainedSetupAuthority({ id, type, name }) {
   const owner = { kind: 'personal' };
   return {
@@ -60,16 +42,6 @@ function retainedSetupAuthority({ id, type, name }) {
   };
 }
 
-/**
- * CAN-7129: `count` active chat-completion watchers on retained worktree
- * chats, so every `watchers.list()` runs their access checks. Alternate rows
- * use the legacy `worktree_chat_completion` spelling in the legacy store and
- * the current `project_task_chat_completion` spelling in the canonical
- * sidecar. Targets go round-robin across projects; each watcher reports to
- * another worktree's chat in its project. The selected worktree, whose chat
- * streams during the chat phase, and each list's recovery-journal row are
- * never targets or destinations, so no seeded watcher fires.
- */
 export function seedRetainedActiveChatWatchers(
   userDataDir,
   count,
@@ -101,7 +73,6 @@ export function seedRetainedActiveChatWatchers(
       const chatId = JSON.parse(readFileSync(chatsPath, 'utf8')).tabs?.[0]?.id;
       return chatId ? [{ projectId: id, taskId: row.id, chatId }] : [];
     });
-    // A destination needs a second chat in the same project.
     return chats.length >= 2 ? [chats] : [];
   });
   const targets = [];
@@ -184,11 +155,6 @@ export function seedRetainedActiveChatWatchers(
   };
 }
 
-/**
- * How the app lists the seeded watchers after the measured phases. Each one
- * must still be active and carry no availability, so its access check reached
- * the worktree read in every phase; otherwise the workload measured nothing.
- */
 export function retainedActiveChatWatchersAfterRun(summaries, seeded) {
   const rows = summaries.filter(({ id }) =>
     id.startsWith(ACTIVE_WATCHER_ID_PREFIX),
@@ -216,29 +182,14 @@ export function retainedActiveChatWatchersAfterRun(summaries, seeded) {
   return afterRun;
 }
 
-/**
- * Stored bytes a settled row is padded to: rows on the reporting machine
- * measure about 3 KB (321 KB / 107 rows). The run records the size at the
- * start of the idle window in `retained.rowsMeasured`.
- */
 export const RETAINED_ROW_BYTES = 3_000;
 
-/**
- * Main's count of worktree list writes (CAN-5532 counters), one per
- * `worktrees.json` commit whichever store commits it.
- */
 export const WORKTREE_LIST_WRITE = 'replace.worktrees';
 
-/**
- * `read()`'s value as `{ value }`, or `{ missed: true }` once `deadline` on
- * `now`'s clock passes first. A missed read is abandoned, never awaited; a
- * rejection before the deadline is thrown.
- */
 async function readBy(read, deadline, now) {
   const pending = Promise.resolve()
     .then(read)
     .then((value) => ({ value }));
-  // An abandoned read that rejects later is not an unhandled rejection.
   pending.catch(() => {});
   for (;;) {
     const left = deadline - now();
@@ -251,19 +202,9 @@ async function readBy(read, deadline, now) {
       }),
     ]).finally(() => clearTimeout(timer));
     if (settled) return settled;
-    // The timer fired; it can fire just short of the deadline on `now`'s clock.
   }
 }
 
-/**
- * Waits until main's worktree list write count has stayed unchanged for
- * `quietMs`, reading it every `intervalMs`, until `timeoutMs` after
- * `startedAt` (by default, now). Startup work a launch drains once (CAN-8628)
- * then stays out of the idle window. `listWrites` is the count the quiet
- * period held at. A build without work counters reads `null` and is not
- * waited on. Every read is bounded by the deadline: one main has not answered
- * by then times out with `readPending`.
- */
 export async function waitForQuietListWrites({
   readCount,
   sleep,
@@ -291,8 +232,6 @@ export async function waitForQuietListWrites({
   let unchangedSince = now();
   for (;;) {
     const at = now();
-    // Checked first, so a read that returned past the deadline never
-    // counts as quiet.
     if (at >= deadline)
       return result({ measured: true, timedOut: true, listWrites: count });
     if (at - unchangedSince >= quietMs)
@@ -316,25 +255,8 @@ export async function waitForQuietListWrites({
   }
 }
 
-/**
- * How long a baseline read outside the list-quiet deadline may take: after a
- * timeout, or on a build without work counters. Main answers one in
- * milliseconds; one it has not answered by then is abandoned, so the sample
- * fails instead of hanging.
- */
 export const FALLBACK_BASELINE_READ_MS = 10_000;
 
-/**
- * Reads the idle window's baseline once `listQuiet`, a quiet wait's result,
- * holds. A list write that landed after the wait's last read resumes the wait
- * with `wait`, against the same deadline, so it is never taken for startup
- * work and subtracted out of the idle window. While the list is quiet, the
- * baseline read is bounded by the deadline too: one that starts or settles
- * past it times out with `baselineLate`. After a timeout, the baseline is
- * still read, so the window measures the writes that never went quiet, but
- * within `fallbackReadMs`. A read main has not answered in time leaves no
- * `baseline` (`readPending`), as does a wait whose own read went unanswered.
- */
 export async function quietIdleBaseline({
   listQuiet: waited,
   wait,
@@ -380,7 +302,6 @@ export async function quietIdleBaseline({
   }
 }
 
-/** A row's bytes as a worktree list stores it: indented, inside the array. */
 function storedRowBytes(row) {
   const empty = JSON.stringify({ version: 1, worktrees: [] }, null, 2);
   return (
@@ -390,12 +311,6 @@ function storedRowBytes(row) {
   );
 }
 
-/**
- * `row` grown to at least `bytes` as stored, with paused hook keys that name no
- * configured hook. Only an explicit pause or resume rewrites them, so the
- * padding survives launch; seen pipeline execution IDs that match no run are
- * pruned as soon as the renderer reconciles them.
- */
 export function padRetainedWorktreeRow(row, bytes = RETAINED_ROW_BYTES) {
   const keys = [...(row.pausedHookKeys ?? [])];
   const padded = { ...row, pausedHookKeys: keys };
@@ -430,18 +345,12 @@ export function scaled(deltas, divisor) {
 
 const countedWork = (key) => !key.endsWith('.us') && !key.endsWith('.bytes');
 
-/** The keys that answer "what did one stale signal or focus cost". */
 const RETAINED_EVENT_IPC = [
   'invoke.desktop:session-snapshot',
   'invoke.worktree:recovery-list',
   'invoke.preferences:load',
 ];
 
-/**
- * The mean record-port capture round trip, in milliseconds (CAN-6944): from
- * sending `core.workspaceRecords.capture` to its answer, timed by the port's
- * own `port.capture.us` counter. Null when the window sent no capture.
- */
 function captureRoundTripMs(start, end) {
   const timed = counterDeltas(
     start,
@@ -466,27 +375,17 @@ function sumOf(values, keep) {
   );
 }
 
-/**
- * One window's main CPU (percent of one core) and per-second work. With
- * `events`, also the work per event: per stale signal, per focus, or per
- * applied chat provider event. `events.source` names the counter source the
- * event key is read from, `ipc` unless given.
- */
 export function retainedIdleRates(start, end, events) {
   const seconds = (end.at - start.at) / 1000;
   const cpuMicros =
     end.cpu.user - start.cpu.user + (end.cpu.system - start.cpu.system);
   const w5 = counterDeltas(start.w5, end.w5, countedWork);
   const ipc = counterDeltas(start.ipc, end.ipc, countedWork);
-  // A build without the metadata source reports it unavailable, never zero.
   const hasMetadata = Boolean(start.metadata && end.metadata);
   const metadata = counterDeltas(start.metadata, end.metadata, countedWork);
-  // CAN-6970: the broad stale signal by the source that asked, broadcasts
-  // and snapshot builds. Unavailable, never zero, on a build without it.
   const hasStale = Boolean(start.stale && end.stale);
   const stale = counterDeltas(start.stale, end.stale, countedWork);
   const provider = counterDeltas(start.provider, end.provider, countedWork);
-  // CAN-6944: W5 captures and store reads by the IPC channel that asked.
   const hasW5Caller = Boolean(start.w5Caller && end.w5Caller);
   const w5Caller = counterDeltas(start.w5Caller, end.w5Caller, countedWork);
   const w5PerSecond = scaled(w5, seconds);
@@ -496,8 +395,6 @@ export function retainedIdleRates(start, end, events) {
       (cpuMicros / 1000 / (seconds * 1000)) * 100,
     ),
     metadataReadsPerSecond: sumOf(w5PerSecond, isMetadataRead),
-    // A daemon-backed capture counts in both; the in-process store only in
-    // the first.
     metadataCapturesPerSecond: Math.max(
       w5PerSecond['readView.captured'] ?? 0,
       w5PerSecond['port.capture'] ?? 0,
@@ -550,11 +447,6 @@ export function retainedIdleRates(start, end, events) {
   };
 }
 
-/**
- * Per-event work for a phase whose events the harness counts itself (window
- * focus), from the phase's per-second rates: the same keys `retainedIdleRates`
- * reports for an IPC-counted event, each `null` when its source is unavailable.
- */
 export function retainedPerEventFromRates(rates, count) {
   const events = Math.max(count, 1);
   const total = (perSecond) => perSecond * rates.seconds;
@@ -585,12 +477,6 @@ export function retainedPerEventFromRates(rates, count) {
 
 const isStaleRequest = (key) => key.startsWith('request.');
 
-/**
- * The broad stale signal's work (CAN-6970) under `prefix`: snapshot builds,
- * broadcasts and requests from every source, then each source on its own.
- * `snapshot.build` is reported once, as `snapshotBuilds`. A build without
- * the stale source adds nothing, so its counts read as missing.
- */
 function addStaleWork(add, prefix, snapshotBuilds, stale) {
   add(`${prefix}snapshotBuilds`, snapshotBuilds);
   if (!stale) return;
@@ -600,7 +486,6 @@ function addStaleWork(add, prefix, snapshotBuilds, stale) {
     if (key !== 'snapshot.build') add(`${prefix}stale.${key}`, value);
 }
 
-/** CAN-7148: the matched stress gate judges only the completed idle window. */
 export async function measureRetainedPhases(
   { profile, idle, stale, focus, chat, settle },
   env = process.env,
@@ -617,14 +502,6 @@ export async function measureRetainedPhases(
   return phases;
 }
 
-/**
- * CAN-6969: the counts the work-counter ratchet reads for this scenario, as
- * its `retained` work source. Idle values are totals over the idle window;
- * stale, focus and chat values are per event, so they hold whatever the
- * phase's length. Null when the stale or focus phase saw no events, so a
- * broken run is `missing` rather than a clean zero. A chat phase that didn't
- * run, such as on a build without work counters, adds no chat counts.
- */
 export function retainedEventWork({ idle, stale, focus, chat }) {
   if (!stale?.events?.perEvent || !focus?.events?.perEvent) return null;
   const work = {};
@@ -638,9 +515,6 @@ export function retainedEventWork({ idle, stale, focus, chat }) {
   add('idle.metadataReads', total(idle.metadataReadsPerSecond));
   add('idle.metadataCaptures', total(idle.metadataCapturesPerSecond));
   add('idle.configReads', total(idle.configReadsPerSecond));
-  // CAN-8628: the fixture is settled and the window opens once list writes
-  // are quiet, so any idle list write is steady idle work. Null metadata
-  // rates mean a build without work counters, which counted nothing.
   if (idle.w5PerSecond && idle.metadataPerSecond)
     add('idle.listCommits', total(idle.w5PerSecond[WORKTREE_LIST_WRITE] ?? 0));
   addStaleWork(
@@ -672,7 +546,6 @@ export function retainedEventWork({ idle, stale, focus, chat }) {
       perEvent.stale,
     );
   }
-  // CAN-6934's reopen trigger: archive recovery list reads per focus.
   const focusMetadata = focus.events.perEvent.metadata;
   if (focusMetadata)
     add(

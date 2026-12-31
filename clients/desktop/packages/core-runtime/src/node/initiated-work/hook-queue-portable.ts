@@ -7,12 +7,6 @@ import {
 } from '@canopy/protocol/canopy-core';
 import type { HookQueueKind } from './hook-queue-store';
 
-/*
- * Queued hook details without absolute paths (CAN-9909 H2 Part A): a file
- * reference or a workflow's folder is kept relative to the worktree `base`,
- * and only a location below `base` is accepted either way.
- */
-
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -23,7 +17,6 @@ function defined(value: Record<string, unknown>): Record<string, unknown> {
   );
 }
 
-/** `absolute` as a `/`-separated path below `base`, or null. */
 function below(base: string, absolute: unknown): string | null {
   if (typeof absolute !== 'string' || !isAbsolute(absolute)) return null;
   const path = relative(base, absolute);
@@ -46,7 +39,6 @@ function inside(base: string, path: string): string | null {
   return below(base, absolute) === null ? null : absolute;
 }
 
-/** Desktop details (absolute paths) as wire details, or null if any is outside `base`. */
 export function toPortableHookQueuePayload(
   kind: HookQueueKind,
   saved: unknown,
@@ -112,7 +104,6 @@ export function toPortableHookQueuePayload(
   return parsed.success ? { kind, chat: parsed.data } : null;
 }
 
-/** Wire details as desktop details below `base`, or null if any escapes it. */
 export function fromPortableHookQueuePayload(
   payload: CoreHookQueuePayload,
   base: string,
@@ -152,7 +143,6 @@ export function fromPortableHookQueuePayload(
   ) as CanopyJsonValue;
 }
 
-/** Saved details: portable ones as they are, legacy ones checked against `base()`. */
 export async function savedHookQueuePayload(
   kind: HookQueueKind,
   saved: unknown,
@@ -166,6 +156,6 @@ export async function savedHookQueuePayload(
     const parsed = CoreHookQueuePipelinePayloadSchema.safeParse(saved);
     return parsed.success ? { kind, pipeline: parsed.data } : null;
   }
-  const root = await base().catch(() => null);
+  const root = await base();
   return root ? toPortableHookQueuePayload(kind, saved, root) : null;
 }

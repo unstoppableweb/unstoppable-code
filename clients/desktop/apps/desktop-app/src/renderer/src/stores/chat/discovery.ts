@@ -1,5 +1,3 @@
-// Chat tab discovery requests (commands/skills) and the coalesced
-// worktree discovery refresh queue.
 import {
   type AgentProviderType,
   type ChatTabPluginSelections,
@@ -30,8 +28,6 @@ export function requestTabDiscovery(options: {
   providerType?: AgentProviderType;
   selectedRepoId?: string;
 }): void {
-  // Discovery reads the local runtime's environment. A web core chat's
-  // skills come from its catalog instead (CAN-6175 R5).
   if (
     isWebCoreScope(options.projectId) ||
     isPairedComputerId(options.projectId)
@@ -83,7 +79,6 @@ export function enqueueWorktreeTabDiscoveryRefresh(
     return;
   }
 
-  // Collapse duplicate setup-phase refresh requests that land in the same tick.
   queuedWorktreeDiscoveryRefreshTimer = setTimeout((): void => {
     queuedWorktreeDiscoveryRefreshTimer = null;
     const queuedKeys = Array.from(queuedWorktreeDiscoveryRefreshes);
@@ -119,16 +114,6 @@ export function requestDiscoveryForChatTab(options: {
   });
 }
 
-/**
- * Resolve the plugin selections to hand to worktree discovery for a chat tab.
- *
- * When the tab's selected model is a custom Agent model, its auto-enabled
- * plugin selections are merged IN ADDITION to the tab's own (or the workspace
- * default) selections — Agent plugins are additive, exactly as the model
- * pickers communicate. This mirrors the main-process session-resolution merge
- * so Agent-provided plugins are discoverable before the first message is sent.
- * When no Agent is selected the behavior is unchanged.
- */
 export function resolveDiscoveryPluginSelections(options: {
   tab: ChatTab;
   pluginSelections?: ChatTabPluginSelections;
@@ -243,13 +228,8 @@ export function scheduleEmptyTabPluginSelectionSanitization(options: {
   });
 }
 
-/** When a Mod's admission last changed; 0 until one changes in this window. */
 let claudeModAdmissionChangedAtMs = 0;
 
-/**
- * Discovery decides Mod admission like a launch does, so a Claude tab's
- * commands from before an admission change are stale.
- */
 export function noteClaudeModAdmissionChange(nowMs = Date.now()): void {
   claudeModAdmissionChangedAtMs = nowMs;
 }
@@ -291,10 +271,6 @@ export function shouldRequestVisibleTabDiscovery(options: {
   tabDiscoveryLoading: ReadonlySet<string>;
   nowMs?: number;
 }): boolean {
-  // File tabs do not participate in command discovery; bail out immediately so
-  // every call site gates on `kind` automatically. Pair this with explicit
-  // early-returns in code paths that don't go through this helper (e.g.
-  // `syncActiveEmptyTabToDefaults`).
   if (options.tab?.kind === 'file') {
     return false;
   }

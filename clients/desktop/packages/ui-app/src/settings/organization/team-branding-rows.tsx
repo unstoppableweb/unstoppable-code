@@ -8,14 +8,8 @@ import {
 } from '@canopy/ui-shared/components';
 import { SETTINGS_CARD_ROW_CLASS } from '@canopy/ui-shared/components/settings/SettingsCard';
 
-/**
- * General's Organization card rows, drawn by the loaded card and its route
- * skeleton alike. Light so the route skeleton can import them.
- */
-
 export const BRANDING_CARD_TITLE = 'Organization';
 
-/** The logo row: the logo, its change and remove buttons, and a file input. */
 export function BrandingLogoRow({
   logo,
   hasLogo,
@@ -29,7 +23,6 @@ export function BrandingLogoRow({
   readonly busy: boolean;
   readonly onEdit: () => void;
   readonly onRemove: () => void;
-  /** The hidden file input the edit button opens. */
   readonly children?: ReactNode;
 }): JSX.Element {
   return (
@@ -68,7 +61,6 @@ export function BrandingLogoRow({
   );
 }
 
-/** The name row; it saves on blur and on Enter. */
 export function BrandingNameRow({
   id,
   value,

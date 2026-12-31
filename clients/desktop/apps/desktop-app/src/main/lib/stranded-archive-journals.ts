@@ -11,6 +11,7 @@ import {
 } from '@canopy/desktop-shared/node/w5-destructive-journal';
 import {
   lifecycleJournalSlotName,
+  noteDaemonHeldRemovals,
   withSharedLifecycleJournalAccess,
 } from './w5-destructive-recovery';
 import { getW5DestructiveLifecycleDir } from './paths';
@@ -19,19 +20,15 @@ import { recordMetadataWork } from '@canopy/desktop-shared/node/work-counters';
 export interface ArchiveJournalOperation {
   record: DestructiveRecoveryRecord;
   names: readonly string[];
-  /** All validated copies: relevance must not depend on the representative. */
   records: readonly DestructiveRecoveryRecord[];
   consistent: boolean;
-  /** Opaque review binding, not a filesystem target or execution permission. */
   revision: string;
   copies: number;
   sources: { name: string; contents: string; digest: string }[];
-  /** Exact bytes for Set aside; sources retains the existing receipt text contract. */
   rawSources: { name: string; bytes: Buffer }[];
   slot: 'same-operation' | 'other-operation' | 'absent';
 }
 
-/** Raw persisted evidence. Never use the launch report, which projects active as stranded. */
 export function readArchiveJournalOperations(workspaceId: string): Promise<{
   operations: ArchiveJournalOperation[];
   readable: boolean;
@@ -44,7 +41,6 @@ export function readArchiveJournalOperations(workspaceId: string): Promise<{
       const directoryUnreadable = inspection.issues.some(
         (issue) => issue.path === 'w5/destructive-lifecycles',
       );
-      // Match live recovery/quarantine: atomic-write siblings are not journal entries.
       if (
         directoryUnreadable ||
         inspection.issues.some((issue) =>
@@ -93,14 +89,12 @@ export function readArchiveJournalOperations(workspaceId: string): Promise<{
             consistent = false;
           if (index === 0) firstValue = value;
           else if (!isDeepStrictEqual(firstValue, value)) consistent = false;
-          // A copy may occupy only its own hashed slot or its own UUID history file.
           if (
             entry.name !== slotName &&
             entry.name !== `${record.operationId}.json`
           )
             consistent = false;
           if (!isDeepStrictEqual(entry.record, record)) consistent = false;
-          // Raw UTF-8 has the same digest as before; invalid encodings no longer alias.
           hash.update(entry.name).update('\0').update(bytes).update('\0');
         }
         operations.push({
@@ -119,9 +113,9 @@ export function readArchiveJournalOperations(workspaceId: string): Promise<{
               : 'other-operation',
         });
       }
+      await noteDaemonHeldRemovals(operations.map(({ record }) => record));
       return { operations, readable: true, directoryUnreadable: false };
     } catch {
-      // Atomic replacement/removal can race the second read, even under shared access.
       const inspection = await inspectDestructiveJournals(
         getCanopyDataDir(),
       ).catch(() => undefined);

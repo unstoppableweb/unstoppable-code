@@ -4,25 +4,12 @@ import {
   type DeferredResourceSummary,
   type DeferredToolsReloadAdditions,
 } from '@canopy/desktop-shared/types';
-import { delegationAgentCapabilityError } from './agent-capability-error';
+import { delegationCapabilityErrorOrCause } from './agent-capability-error';
 
-/**
- * In-run capability reload for managed delegates (capabilities 03, "Reload
- * semantics"). A child's Load Deferred Tools call records one pending reload;
- * the runner stops the provider turn once the Load result is delivered, the
- * host commits the grant and re-prepares the run, and the runner resumes the
- * same provider session inside the same run generation with a hidden
- * continuation. The broker run stays `running` throughout, so a reload never
- * publishes a result, fires a watcher, or consumes a generation slot.
- */
-
-/** At most this many reloads per run generation; the next Load is refused. */
 export const DELEGATION_CAPABILITY_RELOADS_PER_RUN = 3;
 
 export interface DelegationCapabilityReloadRequest {
-  /** The provider-visible id of the Load call, when the transport has one. */
   readonly toolCallId: string;
-  /** Catalog IDs (`deferred:v1:…`) the Load call enables. */
   readonly refs: readonly string[];
   readonly additions: DeferredToolsReloadAdditions;
   readonly enabledResources: readonly DeferredResourceSummary[];
@@ -42,35 +29,18 @@ export type DelegationCapabilityReloadAdmission =
 
 export interface PendingDelegationCapabilityReload extends DelegationCapabilityReloadRequest {
   readonly reloadId: string;
-  /** 1-based position among the reloads accepted in this run generation. */
   readonly ordinal: number;
 }
 
-/**
- * Host side of a reload. Phase B wires this to the broker's grant extension
- * and to route re-preparation.
- */
 export interface DelegationCapabilityReloadHost<P> {
-  /**
-   * Commit the loaded IDs to the delegation's grant (one durable write), then
-   * re-prepare the run with the new capability overlay. Implementations
-   * revoke the previous run's MCP routes before registering new ones.
-   * Throwing leaves the grant as it was and triggers `restore`.
-   */
   apply(
     reload: PendingDelegationCapabilityReload,
     signal: AbortSignal,
   ): Promise<P>;
-  /** Re-prepare with the overlay that was in force before `apply` failed. */
   restore(
     reload: PendingDelegationCapabilityReload,
     signal: AbortSignal,
   ): Promise<P>;
-  /**
-   * Safe, path-free reasons for requested items that a successful `apply`
-   * of this reload could not enable (a partial load). Read once, right after
-   * `apply` resolves; empty or omitted when every item was enabled.
-   */
   skipped?(reload: PendingDelegationCapabilityReload): readonly string[];
 }
 
@@ -79,9 +49,7 @@ export type DelegationCapabilityReloadResult<P> =
       readonly status: 'loaded';
       readonly reload: PendingDelegationCapabilityReload;
       readonly prepared: P;
-      /** Hidden continuation the runner sends to resume the provider turn. */
       readonly continuation: string;
-      /** Reasons for requested items this partial load did not enable. */
       readonly skipped?: readonly string[];
     }
   | {
@@ -89,11 +57,9 @@ export type DelegationCapabilityReloadResult<P> =
       readonly reload: PendingDelegationCapabilityReload;
       readonly prepared: P;
       readonly continuation: string;
-      /** Safe, path-free reason; also embedded in `continuation`. */
       readonly message: string;
     };
 
-/** A reload failure whose message is safe to show the child. */
 export class DelegationCapabilityReloadFailure extends Error {
   constructor(readonly publicMessage: string) {
     super(publicMessage);
@@ -108,12 +74,11 @@ function publicReloadMessage(error: unknown): string {
   if (error instanceof DelegationCapabilityReloadFailure)
     return error.publicMessage;
   return (
-    delegationAgentCapabilityError(error)?.publicMessage ??
+    delegationCapabilityErrorOrCause(error)?.publicMessage ??
     GENERIC_RELOAD_FAILURE
   );
 }
 
-/** Hidden continuation after a failed re-preparation; the run is not failed. */
 export function delegationCapabilityReloadFailedContinuation(
   message: string,
 ): string {
@@ -126,10 +91,6 @@ const PARTIAL_RELOAD_PREFIX =
 const RELOAD_WITHOUT_SUFFIX =
   ' Continue the interrupted request without them.</system_instruction>';
 
-/**
- * Hidden continuation after a partial load: the enabled items are available,
- * and the child learns which ones are not so it does not try to use them.
- */
 export function delegationCapabilityReloadPartialContinuation(
   reasons: readonly string[],
 ): string {
@@ -141,24 +102,6 @@ export function delegationCapabilityReloadPartialContinuation(
   return `${PARTIAL_RELOAD_PREFIX}${detail}${RELOAD_WITHOUT_SUFFIX}`;
 }
 
-/** Whether `text` is a hidden reload continuation: loaded, partial or failed. */
-export function isDelegationCapabilityReloadContinuation(
-  text: string,
-): boolean {
-  return (
-    text === DEFERRED_TOOLS_RELOAD_CONTINUATION_TEMPLATE ||
-    ((text.startsWith(
-      '<system_instruction>The requested items could not be enabled: ',
-    ) ||
-      text.startsWith(PARTIAL_RELOAD_PREFIX)) &&
-      text.endsWith(RELOAD_WITHOUT_SUFFIX))
-  );
-}
-
-/**
- * One controller per run generation. It holds at most one pending reload,
- * enforces the per-run limit, and hands the delivered reload to the runner.
- */
 export class DelegationCapabilityReloadController {
   private current: PendingDelegationCapabilityReload | undefined;
   private deliveredReload = false;
@@ -169,22 +112,18 @@ export class DelegationCapabilityReloadController {
     private readonly limit: number = DELEGATION_CAPABILITY_RELOADS_PER_RUN,
   ) {}
 
-  /** Reloads accepted in this run generation. */
   get count(): number {
     return this.accepted;
   }
 
-  /** The reload recorded by a Load call and not yet performed. */
   get pending(): PendingDelegationCapabilityReload | undefined {
     return this.current;
   }
 
-  /** Whether the provider has received the pending Load result. */
   get delivered(): boolean {
     return this.current !== undefined && this.deliveredReload;
   }
 
-  /** Called by the child's Load Deferred Tools call. */
   request(
     request: DelegationCapabilityReloadRequest,
   ): DelegationCapabilityReloadAdmission {
@@ -215,11 +154,6 @@ export class DelegationCapabilityReloadController {
     return { accepted: true, reloadId: reload.reloadId };
   }
 
-  /**
-   * The runner observed the provider receive the Load result. A transport
-   * that knows the Load call id passes it; a mismatch is ignored. Returns the
-   * reload the runner must now perform.
-   */
   markDelivered(
     toolCallId?: string,
   ): PendingDelegationCapabilityReload | undefined {
@@ -231,11 +165,6 @@ export class DelegationCapabilityReloadController {
     return reload;
   }
 
-  /**
-   * Commit and re-prepare through the host. A failed `apply` restores the
-   * previous preparation and returns a continuation that tells the child the
-   * load failed and why. Cancellation propagates; a failed `restore` throws.
-   */
   async perform<P>(
     host: DelegationCapabilityReloadHost<P>,
     signal: AbortSignal,
@@ -277,12 +206,10 @@ export class DelegationCapabilityReloadController {
     }
   }
 
-  /** Drop a reload whose Load result never reached the provider. */
   discardUndelivered(): void {
     if (this.current && !this.deliveredReload) this.current = undefined;
   }
 
-  /** Stop, Interrupt, or shutdown: drop the pending reload, refuse new ones. */
   cancel(): void {
     this.closed = true;
     this.current = undefined;

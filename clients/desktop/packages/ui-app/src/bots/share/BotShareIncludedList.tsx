@@ -19,36 +19,23 @@ import {
 
 export interface BotShareExclusionRow {
   readonly kind: 'plugin' | 'routine';
-  /** For a routine: its schedule's id, which keys its row. */
   readonly id?: string;
   readonly label: string;
   readonly reason: keyof typeof BOT_SHARE_COPY.exclusionReason;
-  /** Shown instead of the reason when it says more. */
   readonly detail?: string;
 }
 
 export interface BotShareIncludedListProps {
-  /** The copy Share would send: main's latest preview, as main hashed it. */
   readonly document: SharedBotDocument;
   readonly excluded: readonly BotShareExclusionRow[];
 }
 
-/**
- * A routine row by its schedule's id, since two routines may share a name
- * and reason; a plugin notice by what it says.
- */
 function exclusionRowKey(row: BotShareExclusionRow): string {
   return row.kind === 'routine' && row.id !== undefined
     ? `routine-${row.id}-${row.reason}`
     : `${row.kind}-${row.label}-${row.reason}-${row.detail ?? ''}`;
 }
 
-/**
- * What a shared Bot carries besides its instructions (CAN-9525): its plugins,
- * each by name and source (CAN-9924), its workflow routines, with what each
- * runs and when (CAN-9550), then what stays behind and why. Everything that
- * can be shared is (CAN-10029): there is nothing to tick.
- */
 export function BotShareIncludedList({
   document,
   excluded,
@@ -117,13 +104,9 @@ export function BotShareIncludedList({
                 data-kind={row.kind}
                 data-reason={row.reason}
               >
-                {/* Local skill, plugin, server and routine names: masked in
-                    session replay; the reason stays readable. */}
                 <span className={`truncate ${REPLAY_MASK_CLASS}`}>
                   {row.label}
                 </span>
-                {/* The install gate's detail can quote the routine: never
-                    recorded. */}
                 {row.detail === undefined ? (
                   <span className="text-xs">
                     {BOT_SHARE_COPY.exclusionReason[row.reason]}

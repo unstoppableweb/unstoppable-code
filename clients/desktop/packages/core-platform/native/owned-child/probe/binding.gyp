@@ -1,7 +1,6 @@
 {
   'targets': [
     {
-      # Test-only (supervision-owned-child.windows.test.ts); never staged.
       'target_name': 'owned_child_probe',
       'sources': ['owned_child_probe.c'],
       'defines': ['NAPI_VERSION=8'],

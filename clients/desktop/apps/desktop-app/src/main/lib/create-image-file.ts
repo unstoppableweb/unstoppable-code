@@ -40,7 +40,6 @@ function hasCode(error: unknown, code: string): boolean {
   );
 }
 
-/** Validate before path resolution, allocation of decoded bytes, or file effects. */
 export function decodeImageSave(request: SaveFileContentRequest): Buffer {
   if (
     request.createOnly !== true ||
@@ -100,7 +99,6 @@ export function decodeImageSave(request: SaveFileContentRequest): Buffer {
   return bytes;
 }
 
-/** Existing file:save-content compatibility effect; never used by text editing. */
 export async function createImageFile(
   request: SaveFileContentRequest,
   bytes: Buffer,
@@ -192,16 +190,11 @@ export async function createImageFile(
   } catch (error) {
     try {
       await handle.close();
-    } catch {
-      /* Preserve the original failure. */
-    }
+    } catch {}
     try {
-      // A competing replacement belongs to its writer, even after our failure.
       if (created && sameFile(created, await lstat(destination)))
         await unlink(destination);
-    } catch {
-      /* Cleanup is best effort; never hide an unknown write outcome. */
-    }
+    } catch {}
     if (error instanceof FileSaveValidationError) throw error;
     throw new FileSaveOperationalError(
       'Could not finish saving the image file.',

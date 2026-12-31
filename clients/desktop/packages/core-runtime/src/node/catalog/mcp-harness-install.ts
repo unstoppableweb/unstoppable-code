@@ -19,18 +19,8 @@ import {
   type HarnessInstallUpdateOptions,
 } from './harness-install-record-store';
 
-// ---------------------------------------------------------------------------
-// One Add for every harness, the record side (CAN-6815; on the core since
-// CAN-3166 S14). The one writer of `mcp-servers/harness-installs.json`: it
-// commits what an Add, Try again or sync staged, and keeps the removal marks
-// each of them checks before it writes. Staging and the setup checks are the
-// caller's; they need the harness session adapters and sign-in state, which
-// stay in Electron main. Nothing here reads a server file or a credential.
-// ---------------------------------------------------------------------------
-
 export { McpHarnessInstallsNewerError };
 
-/** The record writer refused: the server was removed while this ran. */
 export class McpHarnessInstallRemovedError extends Error {
   constructor() {
     super('This server was removed.');
@@ -41,10 +31,6 @@ export class McpHarnessInstallRemovedError extends Error {
 export type McpHarnessInstallStore =
   HarnessInstallRecordStore<McpServerHarnessInstalls>;
 
-/**
- * The record file. Writes rewrite only the named server's record and keep
- * every other entry as found, including ones this version cannot read.
- */
 export function createMcpHarnessInstallRecordStore(
   path: () => string,
   disk: HarnessInstallStoreDisk,
@@ -63,13 +49,6 @@ export interface McpHarnessInstallRecordPort {
   readonly now: () => string;
 }
 
-// Removals this store has seen, per server: a generation that moves on
-// every removal, and when the latest one happened. An Add, Try again or sync
-// that started before one never writes its record after it (CAN-6817). The
-// caller stages before it sends, so a commit checks both: the generation it
-// read when it arrived, and whether a removal landed at or after the time the
-// caller says it started. Scoped per store instance so separate roots never
-// share removal marks.
 const removalsByStore = new WeakMap<
   McpHarnessInstallStore,
   Map<string, { generation: number; atMs: number }>
@@ -106,12 +85,6 @@ function removedSince(
   return !Number.isFinite(startedMs) || mark.atMs >= startedMs;
 }
 
-/**
- * Removing a server removes its record (CAN-6817): commits still running
- * discard their results, and a removal the disk refuses is retried; until it
- * lands every read in this process leaves the record out. Resolves whether it
- * is off the disk.
- */
 export async function forgetMcpHarnessInstallRecord(
   store: McpHarnessInstallStore,
   serverId: string,
@@ -141,22 +114,11 @@ function keepMcpChangedSince(
     : { ...record, harnesses };
 }
 
-/** What a harness whose setup check never answered records. */
 const MCP_HARNESS_PENDING_REASON = "Its setup check didn't finish in time.";
 
-/**
- * Commits one Add the caller staged: drops harnesses a catch-up's record
- * already lists, writes nothing when none is left, and merges the rest into
- * the latest record in one store step, so a concurrent Try again or sync
- * keeps its own harnesses. A removal since the Add started discards it.
- */
 const SENSITIVE_WIRE_REASON_PATTERN =
   /https?:\/\/|(?:^|[\s"'(=])(?:[A-Za-z]:[\\/]|\/[A-Za-z0-9._-]+(?:\/[^\s"']+)+)/;
 
-/**
- * Projects a persisted or staged harness failure reason into a wire-safe string
- * free of configured commands, URLs, and host paths (including legacy v1 records).
- */
 function sanitizeMcpHarnessInstallReason(reason: string): string {
   if (reason.includes('command "') && reason.includes('was not found')) {
     return 'Cursor could not find the configured command on this machine.';
@@ -167,7 +129,6 @@ function sanitizeMcpHarnessInstallReason(reason: string): string {
   return reason;
 }
 
-/** Projects every harness failure reason in one record into a wire-safe string. */
 export function sanitizeMcpHarnessInstallRecord(
   record: McpServerHarnessInstalls,
 ): McpServerHarnessInstalls {
@@ -192,12 +153,6 @@ export function sanitizeMcpHarnessInstallRecord(
   return changed ? { ...record, harnesses } : record;
 }
 
-/**
- * Commits one Add the caller staged: drops harnesses a catch-up's record
- * already lists, writes nothing when none is left, and merges the rest into
- * the latest record in one serialized store step, so a concurrent Try again,
- * sync, or drain always orders cleanly around the entire commit lifecycle.
- */
 export async function commitMcpHarnessInstall(
   port: McpHarnessInstallRecordPort,
   request: Omit<CatalogMcpHarnessInstallParams, '_meta'>,
@@ -234,8 +189,6 @@ export async function commitMcpHarnessInstall(
       const targets = MCP_INSTALL_HARNESSES.filter(
         (harness) => request.targets.includes(harness) && absent(harness),
       );
-      // A harness whose setup check never answered is recorded as failed, not
-      // dropped, so its row offers Try again once it is ready.
       const pending = MCP_INSTALL_HARNESSES.filter(
         (harness) =>
           request.pending.includes(harness) &&
@@ -262,9 +215,6 @@ export async function commitMcpHarnessInstall(
           updatedAt: port.now(),
         };
       const now = port.now();
-      // A new Add keeps only what changed after it started; catching up a
-      // newly set-up harness only adds harnesses the latest record has no
-      // state for, and never rewrites a recorded one.
       const kept = catchUp
         ? sameConfig
         : keepMcpChangedSince(sameConfig, request.startedAt);
@@ -289,7 +239,6 @@ export async function commitMcpHarnessInstall(
   return resultRecord;
 }
 
-/** Commits one Try again: only the retried harness changes, merged into the latest record. */
 export async function commitMcpHarnessRetry(
   port: McpHarnessInstallRecordPort,
   request: Omit<CatalogMcpHarnessRetryParams, '_meta'>,
@@ -337,11 +286,6 @@ export async function commitMcpHarnessRetry(
   return record;
 }
 
-/**
- * Commits a sync after a save (CAN-6817): each recorded harness takes its
- * fresh state, except one changed while the sync ran. A server or
- * configuration that is gone keeps its record as it is.
- */
 export function commitMcpHarnessResync(
   port: McpHarnessInstallRecordPort,
   request: Omit<CatalogMcpHarnessResyncParams, '_meta'>,

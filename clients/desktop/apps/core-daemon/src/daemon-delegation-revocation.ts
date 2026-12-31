@@ -1,105 +1,132 @@
-/**
- * CAN-9909 B5a (#15223 I2): the daemon stops its live delegated children
- * when the authority they were admitted under goes away, as Electron main's
- * `revokeManagedDelegations` does. A child admitted under one Codex sign-in
- * must not outlive a sign-out or an account change, and none may outlive
- * Subagents turned off (or an unreadable preferences file) or a change to
- * the delegation model policy.
- *
- * The daemon's provider auth state has no change subscription and the
- * preferences can change under it, so the watcher compares the same facts
- * the child admission checks (`daemonCodexAuthGeneration`,
- * `readDaemonDelegationPolicy`) on a short timer. On a change it revokes the
- * Codex harness on every live broker actor (the daemon runs Codex children
- * only), which fences new launches on the old generation and stops the
- * running ones through the child's own stop. A failed revocation leaves the
- * old facts in place, so the next tick tries again.
- */
 import { createHash } from 'node:crypto';
 import type { ProviderAuthStateMachine } from '@canopy/core-runtime/node/agent/provider-auth';
 import type { DelegationActorHost } from '@canopy/core-runtime/node/agent/delegation-actor/actor-host';
+import type { DaemonChildHarness } from './delegated-child-policy';
 import {
-  daemonCodexAuthGeneration,
+  daemonDelegationPolicyStamp,
+  daemonProviderAuthGeneration,
   readDaemonDelegationPolicy,
 } from './delegation-child-runs';
 
-/** How often the watcher compares the facts, unless a caller checks sooner. */
 export const DAEMON_DELEGATION_REVOCATION_INTERVAL_MS = 1_000;
 
-/** The harness every daemon-run child is on. */
-const DAEMON_CHILD_HARNESS = 'codex';
+const DAEMON_CHILD_HARNESSES: readonly DaemonChildHarness[] = ['codex'];
 
-interface Facts {
-  /** The confirmed Codex sign-in generation; undefined when signed out. */
-  readonly auth: string | undefined;
-  /** Subagents are off, or the preferences cannot be read. */
+interface PolicyFacts {
   readonly off: boolean;
-  /** The delegation model policy, as a digest. */
   readonly models: string;
 }
 
+interface Facts extends PolicyFacts {
+  readonly auth: string | undefined;
+  readonly revision: number;
+}
+
+const firstSignIn = (before: Facts, now: Facts): boolean =>
+  before.auth === undefined &&
+  now.auth !== undefined &&
+  now.revision === before.revision + 1;
+
 export interface DaemonDelegationRevocation {
-  /** Compares the facts now; true when it revoked. */
   check(): Promise<boolean>;
   start(): void;
   stop(): void;
 }
 
 export function createDaemonDelegationRevocation(options: {
-  readonly brokers: Pick<DelegationActorHost, 'revokeHarness'>;
+  readonly brokers: Pick<
+    DelegationActorHost,
+    'revokeHarness' | 'gateActors' | 'hasActors'
+  >;
   readonly dataRoot: string;
   readonly providerAuth: Pick<
     ProviderAuthStateMachine,
     'snapshot' | 'signInSequence'
   >;
   readonly intervalMs?: number;
+  readonly harnesses?: readonly DaemonChildHarness[];
   readonly onError?: (error: unknown) => void;
 }): DaemonDelegationRevocation {
-  let seen: Facts | undefined;
+  const harnesses = options.harnesses ?? DAEMON_CHILD_HARNESSES;
+  const seen = new Map<DaemonChildHarness, Facts>();
   let tail: Promise<boolean> = Promise.resolve(false);
   let timer: ReturnType<typeof setInterval> | undefined;
-  /** A timer tick's check still runs; the next tick skips. */
+  let baseline: Promise<unknown> = Promise.resolve();
+  let releaseGate: (() => void) | undefined;
+  let known:
+    | { readonly stamp: string; readonly facts: PolicyFacts }
+    | undefined;
   let ticking = false;
   let stopped = false;
 
-  const read = async (): Promise<Facts> => {
+  const readPolicyFacts = async (): Promise<PolicyFacts> => {
+    const stamp = await daemonDelegationPolicyStamp(options.dataRoot);
+    if (stamp !== undefined && known?.stamp === stamp) return known.facts;
     const policy = await readDaemonDelegationPolicy(options.dataRoot).catch(
       () => undefined,
     );
-    return {
-      auth: daemonCodexAuthGeneration(options.providerAuth),
+    const facts = {
       off: !policy || policy.mode === 'off',
       models: createHash('sha256')
         .update(JSON.stringify(policy?.modelPolicy ?? null))
         .digest('hex'),
     };
+    known = stamp !== undefined && policy ? { stamp, facts } : undefined;
+    return facts;
   };
 
-  const compare = async (): Promise<boolean> => {
-    const now = await read();
-    const before = seen;
+  const read = async (harness: DaemonChildHarness): Promise<Facts> => {
+    const policyFacts = await readPolicyFacts();
+    const snapshot = options.providerAuth.snapshot();
+    return {
+      auth: daemonProviderAuthGeneration(
+        {
+          snapshot: () => snapshot,
+          signInSequence: (provider) =>
+            options.providerAuth.signInSequence(provider),
+        },
+        harness,
+      ),
+      revision: snapshot.revision,
+      ...policyFacts,
+    };
+  };
+
+  const compareOne = async (harness: DaemonChildHarness): Promise<boolean> => {
+    const now = await read(harness);
+    const before = seen.get(harness);
     if (!before) {
-      seen = now;
+      seen.set(harness, now);
       return false;
     }
     const revoke =
-      now.auth !== before.auth ||
+      (now.auth !== before.auth && !firstSignIn(before, now)) ||
       (now.off && !before.off) ||
       now.models !== before.models;
     if (!revoke) {
-      seen = now;
+      const signedOut = before.auth === undefined && now.auth === undefined;
+      seen.set(
+        harness,
+        signedOut ? { ...now, revision: before.revision } : now,
+      );
       return false;
     }
-    // A stopped watcher revokes nothing: its brokers may be closed.
     if (stopped) return false;
     try {
-      await options.brokers.revokeHarness(DAEMON_CHILD_HARNESS);
-      seen = now;
+      await options.brokers.revokeHarness(harness);
+      seen.set(harness, now);
       return true;
     } catch (error) {
       options.onError?.(error);
       return false;
     }
+  };
+
+  const compare = async (): Promise<boolean> => {
+    let revoked = false;
+    for (const harness of harnesses)
+      revoked = (await compareOne(harness)) || revoked;
+    return revoked;
   };
 
   const check = (): Promise<boolean> => {
@@ -108,30 +135,55 @@ export function createDaemonDelegationRevocation(options: {
     return next;
   };
 
-  return {
-    check,
-    start() {
-      if (timer || stopped) return;
-      const tick = (): void => {
-        // A hung revocation never piles up one check per interval.
-        if (ticking) return;
-        ticking = true;
-        void check()
-          .catch(() => undefined)
-          .finally(() => {
-            ticking = false;
-          });
-      };
-      tick();
+  const rebase = (): Promise<unknown> => {
+    const adopt = async (): Promise<boolean> => {
+      seen.clear();
+      for (const harness of harnesses) seen.set(harness, await read(harness));
+      return false;
+    };
+    tail = tail.then(adopt, adopt).catch(() => false);
+    return tail;
+  };
+
+  const tick = (): void => {
+    if (ticking) return;
+    if (!options.brokers.hasActors()) {
+      clearInterval(timer);
+      timer = undefined;
+      return;
+    }
+    ticking = true;
+    void check()
+      .catch(() => undefined)
+      .finally(() => {
+        ticking = false;
+      });
+  };
+
+  const watchActors = (): Promise<unknown> => {
+    if (stopped) return Promise.resolve();
+    if (!timer) {
       timer = setInterval(
         tick,
         options.intervalMs ?? DAEMON_DELEGATION_REVOCATION_INTERVAL_MS,
       );
       timer.unref?.();
+      baseline = rebase();
+    }
+    return baseline;
+  };
+
+  return {
+    check,
+    start() {
+      if (releaseGate || stopped) return;
+      releaseGate = options.brokers.gateActors(watchActors);
+      if (options.brokers.hasActors()) void watchActors();
     },
-    /** Final: ends the timer, and a check in flight revokes nothing. */
     stop() {
       stopped = true;
+      releaseGate?.();
+      releaseGate = undefined;
       if (timer) clearInterval(timer);
       timer = undefined;
     },

@@ -9,7 +9,6 @@ import { reportStartupGuardRecoveredLazily } from '../canopy-runtime/daemon-star
 import { createW5MaintenanceHost } from '@canopy/core-runtime/node/w5/cold-host-composition';
 import type { W5MaintenanceContext } from './w5-maintenance';
 
-/** Cold composition shared by recovery launches; never joins the host cohort. */
 export function createW5RecoveryMaintenanceContext(
   dataRoot: string,
   options: {
@@ -17,7 +16,6 @@ export function createW5RecoveryMaintenanceContext(
     readonly admission?: () => Promise<void>;
     readonly windowsProcessPath?: string;
     readonly confinementAddon?: string;
-    /** Not general Windows maintenance admission; reopen-only migration. */
     readonly offlineMigration?: () => Promise<void>;
   } = {},
 ): W5MaintenanceContext {

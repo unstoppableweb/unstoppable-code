@@ -1,21 +1,9 @@
-// Fake data for the hosted settings mock surface (./hosted-settings.mjs).
-//
-// Every DTO here is shaped after the wire contracts in
-// `packages/protocol/src/settings/` (bootstrap, page data, operation results)
-// and is checked against those zod schemas by `hosted-settings.test.mjs`.
-// This file is plain ESM loaded outside the TS build graph, so it restates
-// the shapes instead of importing them; the schema test catches drift.
-//
-// Only placeholder identities are used (example.com / example.test
-// addresses, fake ids). Nothing here is a real credential.
-
 import { CLOUD_ACCOUNT } from './cloud.mjs';
 
 export const HOSTED_SETTINGS_TIME = '2026-10-01T12:00:00.000Z';
 const EARLIER = '2026-09-01T12:00:00.000Z';
 const LATER = '2026-10-31T12:00:00.000Z';
 
-/** The account `/api/v1/<ns>/account` reports unless a scenario renames it. */
 export const HOSTED_SETTINGS_VIEWER = Object.freeze({
   id: CLOUD_ACCOUNT.id,
   name: CLOUD_ACCOUNT.name,
@@ -55,7 +43,6 @@ export const HOSTED_SETTINGS_FACT_ID = 'fact-e2e-1';
 export const HOSTED_SETTINGS_FEED_ITEM_ID = 'feed-e2e-1';
 export const HOSTED_SETTINGS_PASSWORD = 'correct-horse-e2e';
 
-/** Mirrors `LAPSED_LIVE_TABS` in `packages/protocol/src/settings/navigation.ts`. */
 const LAPSED_LIVE_TABS = new Set(['members', 'settings', 'groups', 'projects']);
 const ROLE_RANK = { MEMBER: 0, ADMIN: 1, OWNER: 2 };
 
@@ -153,11 +140,6 @@ function fact(id, text) {
   };
 }
 
-/**
- * The seeded organizations, in server order: a Personal organization, a team
- * the viewer owns, a team where the viewer is a MEMBER, and a lapsed team
- * the viewer administers.
- */
 export function defaultHostedSettingsOrganizations(
   viewer = HOSTED_SETTINGS_VIEWER,
 ) {
@@ -224,10 +206,6 @@ export function defaultHostedSettingsOrganizations(
   ];
 }
 
-/* -------------------------------------------------------------------------- */
-/* Organization projections                                                    */
-/* -------------------------------------------------------------------------- */
-
 export function viewerRoleClears(org, minRole) {
   return ROLE_RANK[org.viewerRole] >= ROLE_RANK[minRole];
 }
@@ -271,7 +249,6 @@ export function organizationDetail(org) {
     usageStatsMinRole: org.config.usageStatsMinRole,
     canViewUsageStats: viewerRoleClears(org, org.config.usageStatsMinRole),
     logoUrl: null,
-    // A seeded organization may override its GitHub connection.
     githubConnection: org.githubConnection ?? {
       connected: false,
       accountLogin: null,
@@ -282,7 +259,6 @@ export function organizationDetail(org) {
   };
 }
 
-/** `SettingsOrganizationBootstrap`, mirroring `loadOrganizationSettingsNavModel`. */
 export function organizationBootstrap(org) {
   const canViewUsageStats = viewerRoleClears(org, org.config.usageStatsMinRole);
   const visibleTabs = ['feed'];
@@ -331,14 +307,10 @@ export function bootstrapPayload(state, organizationId) {
       aiGatewayEnabled: state.aiGatewayEnabled,
       billingEnabled: true,
       digestsEnabled: true,
-      // `hostedSettings.integrationsEnabled: false` models a server with the
-      // Cloud Git (Integrations) page off.
-      // CAN-7606: Integrations also lists Slack where it is offered.
       integrationsEnabled:
         state.integrationsEnabled !== false ||
         Boolean(state.slack) ||
         Boolean(state.webhook),
-      // GitHub for cloud work has its own page, Git, behind the same flag.
       gitEnabled: state.integrationsEnabled !== false,
       delegationEnabled: state.delegationEnabled === true,
       providerApiKeys: state.providerKeysEnabled === true,
@@ -364,11 +336,6 @@ export function bootstrapPayload(state, organizationId) {
   };
 }
 
-/**
- * The organizations the viewer's lists show. Production's
- * `listOrganizationsForUser` leaves the personal organization out; the
- * settings bootstrap still carries it as a membership.
- */
 export function visibleOrganizations(state) {
   return state.orgOrder
     .map((id) => state.organizations[id])
@@ -393,7 +360,6 @@ export function teamPageData(state, org) {
   };
 }
 
-/** `GET /api/account/model-catalog`: the catalog model policy names. */
 export function modelCatalog() {
   return [
     {
@@ -431,7 +397,6 @@ const SUBSCRIPTION_PLANS = [
   },
 ];
 
-/** `.../subscription-pricing`, applying the org's saved overrides. */
 export function subscriptionPricing(org) {
   const overrides = org.subscriptionPricingOverrides ?? {};
   return {
@@ -448,18 +413,12 @@ export function subscriptionPricing(org) {
   };
 }
 
-/** Fixed daily costs, so the usage charts render the same bars every run. */
 const USAGE_DAILY_COST_USD = Object.freeze([
   4.2, 6.8, 3.1, 7.5, 5.4, 8.9, 2.6, 6.1, 7.9, 4.7,
 ]);
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/**
- * `.../usage`: ten days of usage from the start of the requested range, with
- * headline cards and per-provider cost and token buckets. That fills the
- * statistics charts the way the `bars` loading skeleton anticipates.
- */
 export function teamUsage({
   scope,
   teamId = null,
@@ -539,10 +498,6 @@ export function teamUsage({
     mostExpensiveRuns: [],
   };
 }
-
-/* -------------------------------------------------------------------------- */
-/* Account fixtures                                                            */
-/* -------------------------------------------------------------------------- */
 
 export function defaultPublicProfile() {
   return {
@@ -645,10 +600,6 @@ export function digestRequestCredits() {
     fundingLabel: null,
   };
 }
-
-/* -------------------------------------------------------------------------- */
-/* Billing (non-payment reads only)                                            */
-/* -------------------------------------------------------------------------- */
 
 export function billingSummary({ organization = false, lapsed = false } = {}) {
   return {
@@ -761,10 +712,6 @@ export function invoiceDetail({ organizationName = null, email = null } = {}) {
   };
 }
 
-/* -------------------------------------------------------------------------- */
-/* Memory explorer                                                             */
-/* -------------------------------------------------------------------------- */
-
 export function factDetail(entry) {
   return {
     ...clone(entry),
@@ -828,11 +775,6 @@ function memoryOps() {
   };
 }
 
-/* -------------------------------------------------------------------------- */
-/* Feed                                                                        */
-/* -------------------------------------------------------------------------- */
-
-/** A `pr_opened` `FeedItem`; overrides merge over the defaults. */
 export function feedItem(overrides = {}) {
   const id = overrides.id ?? HOSTED_SETTINGS_FEED_ITEM_ID;
   return {
@@ -858,10 +800,6 @@ export function feedItem(overrides = {}) {
   };
 }
 
-/**
- * `count` feed items an hour apart, oldest first (the order the feed appends
- * them), so the Timeline tab is long enough to scroll.
- */
 export function timelineFeedItems(count) {
   const newestMs = Date.parse(HOSTED_SETTINGS_TIME);
   return Array.from({ length: count }, (_, index) =>
@@ -877,7 +815,6 @@ export function timelineFeedItems(count) {
   );
 }
 
-/** One SSE frame: `id: <seq>\nevent: feed.item\ndata: <RealtimeFeedEnvelope>\n\n`. */
 export function formatFeedFrame(event) {
   const envelope = {
     type: 'feed.item',
@@ -888,10 +825,6 @@ export function formatFeedFrame(event) {
   };
   return `id: ${event.sequence}\nevent: feed.item\ndata: ${JSON.stringify(envelope)}\n\n`;
 }
-
-/* -------------------------------------------------------------------------- */
-/* Page data                                                                   */
-/* -------------------------------------------------------------------------- */
 
 const ACCOUNT_PAGES = new Set([
   'account',
@@ -919,11 +852,6 @@ function isRouteId(value) {
   );
 }
 
-/**
- * The page-data kind for a route, mirroring `settingsPageDataKindForRoute`.
- * Returns `null` for a route the real `settingsRouteSchema` would reject at
- * the level this mock checks (scope, page, ids).
- */
 export function pageDataKindForRoute(route) {
   if (route === null || typeof route !== 'object' || Array.isArray(route)) {
     return null;
@@ -976,58 +904,6 @@ export function pageDataKindForRoute(route) {
   }
 }
 
-/** Every page-data kind, for tests that cover the whole union. */
-export const HOSTED_SETTINGS_PAGE_DATA_ROUTES = Object.freeze([
-  { scope: 'account', page: 'account' },
-  { scope: 'account', page: 'profile' },
-  { scope: 'account', page: 'digests' },
-  { scope: 'account', page: 'digests', digestId: HOSTED_SETTINGS_DIGEST_ID },
-  { scope: 'account', page: 'notifications' },
-  { scope: 'account', page: 'integrations' },
-  { scope: 'account', page: 'git' },
-  { scope: 'account', page: 'plugins' },
-  { scope: 'account', page: 'mcp' },
-  { scope: 'account', page: 'delegation' },
-  { scope: 'account', page: 'cloud-chats' },
-  { scope: 'account', page: 'security' },
-  { scope: 'account', page: 'billing' },
-  { scope: 'account', page: 'billing', invoiceId: HOSTED_SETTINGS_INVOICE_ID },
-  { scope: 'account', page: 'labs' },
-  { scope: 'account', page: 'appearance' },
-  { scope: 'organizations' },
-  ...[
-    { page: 'feed' },
-    { page: 'feed', itemId: HOSTED_SETTINGS_FEED_ITEM_ID },
-    { page: 'statistics' },
-    { page: 'digests' },
-    { page: 'digests', digestId: HOSTED_SETTINGS_DIGEST_ID },
-    { page: 'members' },
-    { page: 'members', userId: HOSTED_SETTINGS_TEAMMATES.avery.id },
-    {
-      page: 'members',
-      userId: HOSTED_SETTINGS_TEAMMATES.avery.id,
-      digestId: HOSTED_SETTINGS_DIGEST_ID,
-    },
-    { page: 'groups' },
-    { page: 'projects' },
-    { page: 'memory' },
-    { page: 'memory', memoryView: 'graph' },
-    { page: 'memory', memoryView: 'ops' },
-    { page: 'memory', factId: HOSTED_SETTINGS_FACT_ID },
-    { page: 'settings' },
-    {
-      page: 'settings',
-      subtab: 'billing',
-      invoiceId: HOSTED_SETTINGS_INVOICE_ID,
-    },
-  ].map((route) => ({
-    scope: 'organization',
-    organizationId: HOSTED_SETTINGS_ORG_IDS.owner,
-    ...route,
-  })),
-]);
-
-/** `{ status, body }` failure, or `{ data }` for a page-data kind. */
 function notFound() {
   return { status: 404, body: { error: 'Not found' } };
 }
@@ -1088,24 +964,16 @@ function accountPageData(state, kind, route) {
       };
     case 'account.notifications':
       return { data: {} };
-    // Desktop opens Labs in its own section; the kind still loads like web's.
     case 'account.labs':
       return { data: {} };
-    // Desktop opens these in its own sections; the kinds still load like web's.
     case 'account.plugins':
     case 'account.mcp':
       return { data: {} };
-    // Desktop keeps Chat detail under Display; the kind still loads like web's.
     case 'account.appearance':
       return { data: {} };
-    // The page loads its limits through account.settings.delegation.read;
-    // like the web page, it is not found while delegation is off.
     case 'account.delegation':
       if (state.delegationEnabled !== true) return null;
       return { data: {} };
-    // Cloud chats: the API keys section shows with `providerKeysEnabled`
-    // (no key saved at first), Delegation with `delegationEnabled`; with
-    // neither, the page is not found.
     case 'account.cloud-chats':
       if (
         state.delegationEnabled !== true &&
@@ -1132,13 +1000,9 @@ function accountPageData(state, kind, route) {
         },
       };
     case 'account.git':
-      // The web page guard 404s while the server's Cloud Git flag is off.
       if (state.integrationsEnabled === false) return null;
       return { data: { userId: state.viewer.id } };
     case 'account.integrations':
-      // The web page guard 404s while the server's Integrations flag is off.
-      // CAN-7606: GitHub is on unless the flag is off; Slack follows the
-      // scenario's `slack` slice.
       if (
         state.integrationsEnabled === false &&
         !state.slack &&
@@ -1153,8 +1017,6 @@ function accountPageData(state, kind, route) {
           githubCloud: state.integrationsEnabled !== false,
           gitPage: true,
           slack: Boolean(state.slack),
-          // CAN-9005, CAN-9006 and CAN-9007: Telegram, the webhook and Discord
-          // are offered only with the scenario's slice.
           ...(state.telegram || state.webhook || state.discord
             ? {
                 messagingChannels: [
@@ -1201,7 +1063,6 @@ function accountPageData(state, kind, route) {
   }
 }
 
-/** Memory pages carry the team header, as `loadMemoryPageData` serves it. */
 function memoryPage(state, org, build) {
   if (!canEditOrganization(org.viewerRole)) return forbidden();
   const team = teamPageData(state, org);
@@ -1363,10 +1224,6 @@ function organizationPageData(state, kind, route, feedItems) {
   }
 }
 
-/**
- * Page data for a route: `{ status: 200, body: { kind, data } }`, or the
- * failure the web loader would produce.
- */
 export function pageDataResponse(state, route, feedItems = []) {
   const kind = pageDataKindForRoute(route);
   if (kind === null) {

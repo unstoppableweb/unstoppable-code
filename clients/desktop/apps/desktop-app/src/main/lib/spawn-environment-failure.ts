@@ -4,7 +4,6 @@ import type {
 } from '../pipelines/config-paths';
 import { getSecureStorageFailure } from './secure-storage-policy';
 
-/** Stored spawn environment data that decrypted or parsed into the wrong shape. */
 export class SpawnEnvironmentDataError extends Error {
   constructor(message: string) {
     super(message);
@@ -12,10 +11,6 @@ export class SpawnEnvironmentDataError extends Error {
   }
 }
 
-/**
- * A stored spawn environment part could not be read. Carries only the
- * allowlisted code: no value, message, path or `cause` from the failure.
- */
 export class SpawnEnvironmentReadError extends Error {
   readonly source: SpawnEnvironmentSource;
   readonly code: SpawnEnvironmentFailureCode;
@@ -31,11 +26,6 @@ export class SpawnEnvironmentReadError extends Error {
   }
 }
 
-/**
- * Map a spawn environment read failure to an allowlisted code. Reads only
- * validated secure-storage metadata and error types, never messages or errno
- * strings, which can echo decrypted data or paths.
- */
 export function classifySpawnEnvironmentFailure(
   error: unknown,
 ): SpawnEnvironmentFailureCode {

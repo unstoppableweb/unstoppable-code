@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type {
   AutomationMutationResponse,
   InstallSharedAutomationRequest,
@@ -7,6 +8,7 @@ import type {
 import { logMainProcessWarn } from '../lib/main-process-logging';
 import {
   AUTOMATION_PIPELINE_LOCAL_CHANGES_MESSAGE,
+  automationConfigurationRevision,
   buildApplyUpdateRequest,
   buildInstallAutomationRequest,
   sharedUpdateRollbackAction,
@@ -42,8 +44,15 @@ import type {
 } from '@canopy/protocol/pipelines';
 import { assertCanopyCloudCapability } from '../canopy-cloud/client';
 import { deleteUserPipeline } from '../canopy-runtime/pipeline-definition-dispatch';
-import { saveEditorPipeline } from '../pipelines/pipeline-handlers';
-import { readUserPipelineMetadata } from '../pipelines/pipeline-local-metadata-store';
+import { markDefinitionOwnerInFlight } from '../pipelines/daemon-definition-pending-owners';
+import {
+  discardStagedAutomationWorkflow,
+  saveEditorPipeline,
+} from '../pipelines/pipeline-handlers';
+import {
+  markUserPipelineInstalledCopy,
+  readUserPipelineMetadata,
+} from '../pipelines/pipeline-local-metadata-store';
 import {
   installAutomationCapabilityPackage,
   removeAutomationCapabilityPackageInstall,
@@ -55,10 +64,15 @@ import { getDataDir } from '../lib/paths';
 import { findCapabilityPackageInstallByOwner } from '../pipelines/pipeline-package-install-store';
 import {
   clearScheduleDisabledByFailedRollback,
+  earlierRollbackHold,
   holdScheduleFailClosed,
+  keepScheduleUndoHold,
   noteScheduleDisabledByFailedRollback,
-  onlyRunSettled,
+  removeScheduleUndoHold,
+  saveScheduleUndoHolds,
+  type EarlierRollbackHold,
 } from './schedule-fail-closed-hold';
+import { onlyRunSettled } from '@canopy/core-runtime/node/automation/rollback-holds';
 import {
   pipelineSchedules,
   scheduledUserPipelineId,
@@ -90,12 +104,12 @@ import {
 
 const AUTOMATION_CATALOG_CAPABILITY = 'automation-catalog-v1';
 
-/** Who installs: the person at this computer or a Remote Control caller. */
 export type SharedAutomationInstaller = FormSaveCaller & {
+  readonly composerOwner?: number;
+  readonly expectedUpdatedAt?: string;
   readonly provenance: WorkflowProvenanceAuthor;
 };
 
-/** A failed install's message, and what its rollback could not restore. */
 export class SharedAutomationInstallError extends Error {
   constructor(
     message: string,
@@ -105,9 +119,18 @@ export class SharedAutomationInstallError extends Error {
   }
 }
 
-/** The bundled workflow the install saved, and what puts it back. */
 type SavedBundledPipeline =
-  | { kind: 'created'; id: string; revision: number | undefined }
+  | {
+      kind: 'created';
+      id: string;
+      revision: number | undefined;
+    }
+  | {
+      kind: 'staged';
+      id: string;
+      revision: number | undefined;
+      predecessor: { id: string; revision: number | undefined };
+    }
   | {
       kind: 'overwritten';
       id: string;
@@ -117,23 +140,14 @@ type SavedBundledPipeline =
     };
 
 interface InstallProgress {
+  readonly earlierHold: EarlierRollbackHold | undefined;
   pipeline?: SavedBundledPipeline;
-  /**
-   * The automation's install ledger write as last sent: the row it replaced
-   * under the ledger lock (`previous`, read at write time, compare-and-swap)
-   * and the row it sent (`wrote`, null: a removal). Absent: nothing was
-   * sent. Rollback swaps `previous` back only while the ledger still holds
-   * `wrote`, so it never overwrites a pin a concurrent update wrote, and
-   * restores the schedule and workflow only once that is confirmed
-   * (CAN-9910).
-   */
   packageInstall?: {
     readonly schedule: ScheduledActivity;
     readonly write: AutomationPackageInstallWrite;
   };
 }
 
-/** The installed copy as the install dialog shows it (CAN-6065). */
 async function installedCopy(
   service: AutomationsService,
   id: string,
@@ -148,7 +162,21 @@ async function installedCopy(
     : listed;
 }
 
-/** The stored revision of a local workflow, to leave a newer save alone. */
+export const SHARED_UPDATE_COPY_CHANGED =
+  'This automation changed. Reopen it before applying the update.';
+
+export async function sharedUpdateCopyChanged(
+  id: string,
+  reviewedConfiguration: string,
+  service: AutomationsService = getAutomationsService(),
+): Promise<boolean> {
+  const copy = await installedCopy(service, id);
+  return (
+    copy === undefined ||
+    automationConfigurationRevision(copy) !== reviewedConfiguration
+  );
+}
+
 function currentRevision(id: string): number | undefined {
   const loaded = getStoredPipelineBySource('user', id);
   return loaded.success ? loaded.data?.info.revision : undefined;
@@ -158,11 +186,6 @@ function errorText(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
-/**
- * The workflow an installed copy recorded, or undefined only when it is truly
- * gone. One still listed but unreadable, or a list that cannot say, refuses,
- * so the update never saves a second workflow beside the person's own.
- */
 function recordedPipeline(id: string): PipelineData | undefined {
   if (getStoredPipelineIndexEntry(id, 'user') === null) {
     if (readStoredPipelinePresence(id) === 'unreadable')
@@ -179,16 +202,12 @@ function recordedPipeline(id: string): PipelineData | undefined {
   return loaded.data;
 }
 
-/**
- * Saves an inline bundled workflow as a local `user` pipeline. An update
- * rewrites the one the copy recorded, only while its bytes are the ones the
- * last install wrote, at the revision they were read at.
- */
 async function saveBundledPipeline(
   request: InstallSharedAutomationRequest,
   existing: ScheduledActivity | undefined,
   installer: SharedAutomationInstaller,
   progress: InstallProgress,
+  otherSchedulesRun: (pipelineId: string) => Promise<boolean>,
 ): Promise<string | undefined> {
   const { action } = request.share.automation;
   if (
@@ -208,13 +227,18 @@ async function saveBundledPipeline(
   const recordedId = existing?.installedFrom?.bundledPipelineLocalId;
   const previous =
     recordedId === undefined ? undefined : recordedPipeline(recordedId);
+  const installedId =
+    recordedId === undefined || !previous ? randomUUID() : recordedId;
+  markDefinitionOwnerInFlight(installedId);
+  if (!(await markUserPipelineInstalledCopy(installedId)))
+    throw new SharedAutomationInstallError(
+      "The app couldn't record that the bundled workflow was installed, so nothing was saved. Try again.",
+    );
   if (recordedId !== undefined && previous) {
     const currentHash = hashPipelinePackageYaml(
       previous.rawContent ?? serializePipelineDocument(previous.content),
     );
     const recordedHash = existing?.installedFrom?.bundledPipelineContentHash;
-    // An older record without the hash is overwritten only when its bytes
-    // already equal the incoming ones, so a recipient's edit is never lost.
     if (
       recordedHash !== undefined
         ? currentHash !== recordedHash
@@ -223,9 +247,14 @@ async function saveBundledPipeline(
       throw new SharedAutomationInstallError(
         AUTOMATION_PIPELINE_LOCAL_CHANGES_MESSAGE,
       );
+    if (currentHash === pipelineRef.pipelineContentHash) return recordedId;
   }
+  const overwrites =
+    previous !== undefined &&
+    recordedId !== undefined &&
+    (await otherSchedulesRun(recordedId));
   let previousLog: WorkflowProvenanceLog | undefined;
-  if (previous && recordedId !== undefined) {
+  if (overwrites) {
     const metadata = await readUserPipelineMetadata(recordedId);
     if (!metadata)
       throw new SharedAutomationInstallError(
@@ -235,14 +264,16 @@ async function saveBundledPipeline(
   }
   const saved = await saveEditorPipeline(
     {
-      ...(previous && recordedId !== undefined
+      ...(overwrites
         ? {
             id: recordedId,
             ...(previous.info.revision === undefined
               ? {}
               : { expectedRevision: previous.info.revision }),
           }
-        : {}),
+        : previous && recordedId !== undefined
+          ? { stateFromPipelineId: recordedId }
+          : {}),
       name: pipelineRef.name ?? content.name,
       description: content.description ?? '',
       icon: content.icon ?? '',
@@ -251,25 +282,33 @@ async function saveBundledPipeline(
     },
     'person',
     installer.provenance,
+    undefined,
+    undefined,
+    previous ? undefined : installedId,
   );
   if (!saved.success || !saved.data)
     throw new SharedAutomationInstallError(
       saved.error ?? 'The bundled workflow could not be saved.',
     );
-  progress.pipeline =
-    previous && recordedId !== undefined
+  progress.pipeline = overwrites
+    ? {
+        kind: 'overwritten',
+        id: saved.data.id,
+        revision: saved.data.revision,
+        previous,
+        previousLog,
+      }
+    : previous && recordedId !== undefined
       ? {
-          kind: 'overwritten',
+          kind: 'staged',
           id: saved.data.id,
           revision: saved.data.revision,
-          previous,
-          previousLog,
+          predecessor: { id: recordedId, revision: previous.info.revision },
         }
       : { kind: 'created', id: saved.data.id, revision: saved.data.revision };
   return saved.data.id;
 }
 
-/** The hook that records each package write the install sends. */
 function notePackageInstall(
   progress: InstallProgress,
   saved: ScheduledActivity,
@@ -331,11 +370,6 @@ async function installCapabilities(
   }
 }
 
-/**
- * The origin fields the install copies from the share into `installedFrom`,
- * checked as `automations:update` and `automations:create` check them, so a
- * malformed origin is refused before anything is written or fetched.
- */
 function shareOriginError(
   request: InstallSharedAutomationRequest,
   existing: ScheduledActivity | undefined,
@@ -355,22 +389,18 @@ function shareOriginError(
   });
 }
 
-/** CAN-10044 rule A5: where an install reads plugin pins and installs them. */
 export interface AutomationPluginPinDeps {
   fetchShared(id: string): Promise<PinnedShareRead>;
   fetchPublic(id: string, contentHash: string): Promise<PinnedShareRead>;
   prepareRefs(refs: readonly PinnedShareablePluginRef[]): Promise<void>;
-  /** CAN-10044 rule B4a: which required workflow defaults may be installed. */
   refsNeedingPinnedInstall(
     refs: readonly ShareablePluginRef[],
   ): Promise<ShareablePluginRef[]>;
 }
 
-/** A share as main's pin-reading refetch reads it. */
 interface PinnedShareRead {
   readonly contentHash: string;
   readonly automation: unknown;
-  /** CAN-10044 rule B4b: a workflow's pins, beside its document (4e web). */
   readonly pipelinePluginPins?: unknown;
 }
 
@@ -395,8 +425,6 @@ const productionPinDeps: AutomationPluginPinDeps = {
   async refsNeedingPinnedInstall(refs) {
     const { loadShareablePluginCatalog, refsNeedingPinnedInstall } =
       await import('../plugins/shareable-plugin-resolution');
-    // A catalog that can't be read adds nothing: the install goes on as
-    // before (rule B4a's failure model).
     return loadShareablePluginCatalog().then(
       (catalog) => refsNeedingPinnedInstall(refs, catalog),
       () => [],
@@ -408,17 +436,11 @@ const SHARE_CHANGED =
   'The shared workflow changed. Refresh and review it before installing.';
 const WORKFLOW_UNREADABLE = 'The shared workflow could not be read.';
 
-/** A workflow plugin default as a portable ref, and whether it's required. */
 export interface WorkflowPluginDefault {
   readonly ref: ShareablePluginRef;
   readonly required: boolean;
 }
 
-/**
- * CAN-10044 rules B3, B4b and C0, in one place: the GitHub `plugin` and
- * `claude_plugin` defaults of a workflow's YAML, from every collection.
- * `null` when the text doesn't hash to `expectedHash` or doesn't parse.
- */
 export function workflowPluginDefaultsFromYaml(
   rawPipeline: string,
   expectedHash: string,
@@ -431,8 +453,6 @@ export function workflowPluginDefaultsFromYaml(
     return null;
   }
   const defaults: WorkflowPluginDefault[] = [];
-  // The parser doesn't check `plugin_collections`: an entry of another shape
-  // is skipped, as a run would find nothing to match for it.
   const collections: unknown = pipeline.plugin_collections;
   const collectionList: unknown[] = Array.isArray(collections)
     ? collections
@@ -478,13 +498,6 @@ export function workflowPluginDefaultsFromYaml(
   return defaults;
 }
 
-/**
- * CAN-10044 rules B3 and C1: the defaults of a workflow share's own YAML. An
- * inline workflow carries its YAML; a packaged one's is `packagedYaml`, the
- * text the caller read for the package's `action` pipeline. Either must hash
- * to the document's `pipelineContentHash` (`null` otherwise); none for any
- * other share.
- */
 function workflowShareDefaults(
   document: SharedAutomationDocument,
   packagedYaml?: string,
@@ -505,14 +518,6 @@ function workflowShareDefaults(
   return [];
 }
 
-/**
- * CAN-10044 rules B3 and C1: the pins a workflow share publishes beside its
- * document: each GitHub default of its own YAML (inline, or the packaged
- * `action` pipeline's `packagedYaml`) at the commit `pinRefs` (this
- * computer's catalog) agrees on. None when the YAML can't be read or doesn't
- * match the document, nothing agrees, or the list isn't valid; a renderer
- * never supplies a pin.
- */
 export async function workflowPluginPins(
   document: SharedAutomationDocument,
   pinRefs: (
@@ -531,7 +536,6 @@ export async function workflowPluginPins(
   return pins.ok && pins.value.length > 0 ? pins.value : undefined;
 }
 
-/** The required defaults rule B4a lets an install download (none: []). */
 async function requiredDefaultsToInstall(
   defaults: readonly WorkflowPluginDefault[],
   deps: AutomationPluginPinDeps,
@@ -542,13 +546,6 @@ async function requiredDefaultsToInstall(
   return required.length === 0 ? [] : deps.refsNeedingPinnedInstall(required);
 }
 
-/**
- * CAN-10044 rules B4b and C3, in one place: refetches the reviewed share as
- * a reader of pins, refuses it unless it is still the reviewed one (its
- * content hash, and `isReviewed` for its document), and installs only the
- * pins of the `needed` defaults' keys. An older web's answer (no pins) or an
- * invalid list installs nothing.
- */
 async function installBoundWorkflowPins(
   share: {
     readonly source: 'shared' | 'public';
@@ -579,13 +576,6 @@ async function installBoundWorkflowPins(
   if (refs.length > 0) await deps.prepareRefs(refs);
 }
 
-/**
- * CAN-10044 rule B4b: installs the pinned commit of each required GitHub
- * default of the reviewed inline workflow that rule B4a lets this install
- * download, or refuses the install, before anything is written. Pins come
- * only from main's refetch of the reviewed share, and only for those
- * defaults' keys; a default the share doesn't pin is left as today.
- */
 async function installWorkflowPluginPins(
   request: InstallSharedAutomationRequest,
   reviewed: SharedAutomationDocument,
@@ -619,29 +609,17 @@ async function installWorkflowPluginPins(
   );
 }
 
-/** What Stage A knows when it installs a packaged workflow's pins. */
 export interface PackagedWorkflowPinInput {
   readonly remoteId: string;
   readonly source: 'shared' | 'public' | 'curated';
-  /** The reviewed share's content hash; absent from an older caller. */
   readonly shareContentHash?: string;
-  /** The verified package's digest. */
   readonly packageDigest: string;
-  /** The package's `action` pipeline, read and hash-checked from it. */
   readonly action?: {
     readonly rawPipeline: string;
     readonly pipelineContentHash: string;
   };
 }
 
-/**
- * CAN-10044 rule C3: Stage A's pin step for a packaged workflow share. The
- * defaults come from the package's own `action` YAML; the refetched share
- * must still be the reviewed one (content hash), name that pipeline as its
- * packaged action and carry this package. Curated shares, an older caller
- * without the share's content hash, and a package without an `action`
- * pipeline do nothing, as before.
- */
 export async function installPackagedWorkflowPluginPins(
   input: PackagedWorkflowPinInput,
   deps: AutomationPluginPinDeps = productionPinDeps,
@@ -667,7 +645,6 @@ export async function installPackagedWorkflowPluginPins(
     (current) =>
       current.action.type === 'worktree_pipeline' &&
       current.action.pipeline.source === 'packaged' &&
-      // The validator already requires this key; kept as the rule's text.
       current.action.pipeline.key === SHARED_AUTOMATION_ACTION_PIPELINE_KEY &&
       current.action.pipeline.pipelineContentHash ===
         action.pipelineContentHash &&
@@ -680,13 +657,6 @@ function pluginKeys(refs: readonly PinnedShareablePluginRef[]): string {
   return JSON.stringify(refs.map(getShareablePluginRefKey).sort());
 }
 
-/**
- * CAN-10044 rule A5: installs each plugin the share pins at its commit, or
- * refuses the install, before anything else is written. Pins come only from
- * main's own pin-reading refetch, bound to the reviewed share by its content
- * hash and its plugin list; never from the renderer's document. Unpinned
- * plugins are left to the run, as before; curated shares carry no pins.
- */
 export async function installAutomationPluginPins(
   request: InstallSharedAutomationRequest,
   deps: AutomationPluginPinDeps = productionPinDeps,
@@ -728,12 +698,10 @@ export async function installAutomationPluginPins(
   if (refs.length > 0) await deps.prepareRefs(refs);
 }
 
-/** CAN-10131: why a fresh copy was saved but left off. */
 export type InstallLeftOff = NonNullable<
   Extract<InstallSharedAutomationResponse, { ok: true }>['leftOff']
 >;
 
-/** CAN-10131 rule R2: a closed allow-list for the names the dialog shows. */
 const DISPLAY_PLUGIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$/;
 const DISPLAY_MARKETPLACE = /^[a-z0-9._-]{1,100}\/[a-z0-9._-]{1,100}$/;
 const NAMED_MISSING_PLUGINS = 3;
@@ -746,17 +714,6 @@ async function productionMissingHere(
   return requiredPluginsMissingHere(refs, await loadStrictPluginCatalog());
 }
 
-/**
- * CAN-10131 rule R1, in one place: when turning a fresh copy on was refused,
- * whether the install keeps it saved and off instead of rolling back. Only
- * the generic missing-dependency refusal qualifies, and only for a workflow
- * share (its YAML read by `workflowShareDefaults`, the one reader: inline,
- * or a packaged one's `packagedYaml`, which must hash to the document's pin)
- * with a required GitHub plugin default this computer's catalog has no copy
- * of. Every other refusal, a catalog that can't be read, and every other
- * share answer null: the install rolls back as before. Nothing here turns
- * anything on or installs anything.
- */
 export async function enableRefusalLeftOff(
   share: InstallSharedAutomationRequest['share'],
   refusal: string,
@@ -796,12 +753,6 @@ export async function enableRefusalLeftOff(
   };
 }
 
-/**
- * CAN-10131 rule R1: the text of the local pipeline Stage A saved for a
- * packaged workflow's `action` key, for `enableRefusalLeftOff` to read its
- * defaults. Unchecked here: the reader keeps it only when it hashes to the
- * reviewed document's pin. Undefined when there is none or it can't be read.
- */
 function packagedActionYaml(
   bindings: InstallSharedAutomationBindings,
 ): string | undefined {
@@ -823,8 +774,6 @@ async function runInstall(
   service: AutomationsService,
   progress: InstallProgress,
 ): Promise<InstallSharedAutomationResponse> {
-  // Main records the bundled workflow it saved; one the caller names is
-  // ignored.
   const bindings: InstallSharedAutomationBindings = { ...request.bindings };
   delete bindings.bundledPipelineLocalId;
   await installAutomationPluginPins(request);
@@ -833,11 +782,12 @@ async function runInstall(
     existing,
     installer,
     progress,
+    async (pipelineId) =>
+      pipelineSchedules(await service.allActivities(), pipelineId).some(
+        (activity) => activity.id !== existing?.id,
+      ),
   );
   if (bundledId !== undefined) bindings.bundledPipelineLocalId = bundledId;
-  // `installedFrom.remoteId` holds a public-share id or a curated catalog
-  // key outside a team share, each its own namespace, so `sourceKind` lets
-  // each surface recognize its own install.
   const origin =
     request.source === 'shared' ? undefined : { sourceKind: request.source };
   let response: AutomationMutationResponse;
@@ -850,13 +800,19 @@ async function runInstall(
       origin,
     );
     if (!built.ok) throw new SharedAutomationInstallError(built.error);
-    // The service checks a create's origin itself; an update's is checked
-    // here, as `automations:update` checks it.
     const installedFromError = validateAutomationInstalledFrom(
       built.request.installedFrom,
     );
     if (installedFromError)
       throw new SharedAutomationInstallError(installedFromError);
+    const staged = progress.pipeline;
+    if (
+      staged?.kind === 'staged' &&
+      currentRevision(staged.predecessor.id) !== staged.predecessor.revision
+    )
+      throw new SharedAutomationInstallError(
+        AUTOMATION_PIPELINE_LOCAL_CHANGES_MESSAGE,
+      );
     response = await updateAutomationFromForm(
       built.request,
       service,
@@ -880,8 +836,6 @@ async function runInstall(
   await installCapabilities(request, existing, response.activity, progress);
   const localAutomationId = response.activity?.id;
   let leftOff: InstallLeftOff | null = null;
-  // A fresh copy goes on only once everything it needs is in place, so a
-  // schedule never fires against a half-installed automation.
   if (!existing && localAutomationId && request.leaveDisabled !== true) {
     const enabled = await updateAutomationFromForm(
       { id: localAutomationId, enabled: true },
@@ -890,8 +844,6 @@ async function runInstall(
     );
     if (!enabled.ok) {
       const refusal = enabled.error.trim();
-      // CAN-10131 rule R1: a required plugin missing here keeps the copy,
-      // saved and off, instead of undoing the install.
       leftOff = await enableRefusalLeftOff(
         request.share,
         refusal,
@@ -900,7 +852,7 @@ async function runInstall(
       );
       if (leftOff === null)
         throw new SharedAutomationInstallError(refusal, true);
-    }
+    } else response = enabled;
   }
   const automationId = localAutomationId ?? existing?.id;
   if (automationId === undefined)
@@ -909,19 +861,13 @@ async function runInstall(
     ok: true,
     automationId,
     outcome: existing ? 'updated' : 'installed',
+    ...(response.activity ? { activity: response.activity } : {}),
     ...(leftOff !== null ? { leftOff } : {}),
   };
 }
 
 type RollbackFailure = { part: 'workflow' | 'schedule'; message: string };
 
-/**
- * Puts the automation's package pin back first: swaps the row this install
- * replaced back in while the ledger still holds the row it sent. Answers
- * null once the ledger is confirmed to hold the previous row again (also
- * when the write never landed), else why not. A refused swap (`restored:
- * false`) is not confirmed: the ledger holds a row someone else wrote.
- */
 async function putPackagePinBack(
   progress: InstallProgress,
 ): Promise<string | null> {
@@ -938,8 +884,6 @@ async function putPackagePinBack(
       (await restorePackageInstallInDaemon(owner, wrote, previous))
     )
       return null;
-    // Not the row this install sent: fine only if the write never landed
-    // and the ledger still holds the previous row (checked under the lock).
     if (await restorePackageInstallInDaemon(owner, previous, previous))
       return null;
     return 'the automation was given another package install since this update wrote it.';
@@ -950,24 +894,16 @@ async function putPackagePinBack(
 
 const sharedUpdates = new KeyedAsyncLock();
 
-/** Retry waits for saving a held schedule off; the last one repeats. */
 const HELD_OFF_RETRY_MS = [1_000, 5_000, 15_000, 60_000] as const;
 
-/**
- * Holds the failed revision (and any sibling schedules on its workflows)
- * until it is saved off, removed or superseded by a revision with a matching
- * install. Only the failed revision and its enabled siblings may be disabled.
- */
 async function turnHeldScheduleOff(
   saved: ScheduledActivity,
   pipelineIds: ReadonlySet<string>,
-  release: () => void,
+  release: () => Promise<void>,
   service: AutomationsService,
   installer: SharedAutomationInstaller,
 ): Promise<RollbackFailure> {
   const { id } = saved;
-  // The revision this rollback saved off. A retry after a sibling's save
-  // failed sees it, not an edit by someone else, and goes on to the siblings.
   let ownDisabled: ScheduledActivity | undefined;
   const isRevision = (
     revision: ScheduledActivity,
@@ -989,8 +925,6 @@ async function turnHeldScheduleOff(
       !current.enabled &&
       isRevision(ownDisabled, current);
     if (!alreadyOff && !isRevision(saved, current)) {
-      // Never disable another revision. Retain the hold until its pin agrees
-      // with the replacement schedule, including removal of the package.
       const pin = await findCapabilityPackageInstallByOwner(getDataDir(), {
         kind: 'automation',
         localAutomationId: id,
@@ -1009,9 +943,6 @@ async function turnHeldScheduleOff(
     if (alreadyOff) {
       disabledSnapshot = current;
     } else {
-      // Record the hold durably first: a restart before the save off lands
-      // still refuses this revision's runs. A failed write does not hold the
-      // save off back; the final record below must still land.
       await noteScheduleDisabledByFailedRollback(current, pipelineIds, {
         pending: true,
       }).catch((error: unknown) => {
@@ -1020,8 +951,6 @@ async function turnHeldScheduleOff(
           error,
         );
       });
-      // This disable retains the update. A fresh, revision-guarded edit
-      // preserves its provenance instead of restoring the pre-install log.
       const disable = newScheduleInstall(installer.provenance);
       trackInstallSchedule(disable, current, false);
       const off = await runInScheduleInstall(disable, () =>
@@ -1031,11 +960,7 @@ async function turnHeldScheduleOff(
       disabledSnapshot = off.activity ?? { ...current, enabled: false };
       ownDisabled = disabledSnapshot;
     }
-    // Record the saved-off revision durably before the siblings, so a restart
-    // or a sibling that cannot be saved off yet still refuses manual runs.
     await noteScheduleDisabledByFailedRollback(disabledSnapshot, pipelineIds);
-    // Also disable enabled sibling schedules sharing the same workflow so
-    // releasing the in-memory hold cannot let a sibling run the unconfirmed pin.
     const siblings = new Map<string, ScheduledActivity>();
     for (const pid of pipelineIds) {
       for (const sibling of pipelineSchedules(activities, pid)) {
@@ -1062,7 +987,7 @@ async function turnHeldScheduleOff(
     error: errorText(error, 'Unknown rollback error.'),
   }));
   if (first.ok) {
-    release();
+    await release();
     return {
       part: 'schedule',
       message: first.superseded
@@ -1070,8 +995,6 @@ async function turnHeldScheduleOff(
         : 'The schedule was turned off: its package install could not be put back.',
     };
   }
-  // The save goes through the background service; until it lands, the hold
-  // keeps the schedule from running here.
   outsideScheduleInstall(() => {
     const retry = (attempt: number): void => {
       const wait =
@@ -1081,7 +1004,7 @@ async function turnHeldScheduleOff(
           .run(id, saveOff)
           .catch(() => ({ ok: false as const }))
           .then((saved) => {
-            if (saved.ok) release();
+            if (saved.ok) void release();
             else retry(attempt + 1);
           });
       }, wait);
@@ -1095,18 +1018,55 @@ async function turnHeldScheduleOff(
   };
 }
 
-/**
- * Puts back what a failed install wrote, history included, and leaves
- * anything saved by someone else since as it is. Answers what could not be
- * put back.
- *
- * The package pin goes back first, with the schedules held off meanwhile.
- * When it can't be confirmed, nothing else is undone: the workflow and the
- * schedule stay as the install wrote them, so the schedule never points at
- * reverted or deleted workflow content, and the schedule is turned off
- * (fail closed). The hold does not depend on the background service: it is
- * kept here, honored before any run, until the schedule is saved off.
- */
+async function saveUndoHolds(
+  schedules: readonly ScheduledActivity[],
+  existing: ScheduledActivity | undefined,
+  pipelineIds: ReadonlySet<string>,
+  service: AutomationsService,
+): Promise<void> {
+  try {
+    const saved = await service.allActivities().catch(() => []);
+    await saveScheduleUndoHolds(
+      schedules.map((schedule) => ({
+        current: saved.find(({ id }) => id === schedule.id) ?? schedule,
+        ...(existing?.id === schedule.id && { undone: existing }),
+      })),
+      pipelineIds,
+    );
+  } catch (error) {
+    logMainProcessWarn(
+      '[automations] Could not save the hold of an update that is being undone',
+      error,
+    );
+  }
+}
+
+async function keepUndoHolds(
+  schedules: readonly ScheduledActivity[],
+  service: AutomationsService,
+): Promise<void> {
+  const saved = await service.allActivities().catch(() => undefined);
+  for (const { id } of schedules) {
+    const current = saved?.find((schedule) => schedule.id === id);
+    if (current || !saved) keepScheduleUndoHold(id, current);
+  }
+}
+
+async function putEarlierHoldBack(
+  earlier: EarlierRollbackHold,
+  existing: ScheduledActivity,
+  service: AutomationsService,
+  transaction: ScheduleInstallTransaction,
+): Promise<void> {
+  const current = (await service.allActivities()).find(
+    ({ id }) => id === existing.id,
+  );
+  if (!current || !isInstallScheduleCurrent(transaction, current)) return;
+  await noteScheduleDisabledByFailedRollback(current, earlier.pipelineIds, {
+    pending: earlier.pending,
+  });
+}
+
 async function rollBack(
   request: InstallSharedAutomationRequest,
   existing: ScheduledActivity | undefined,
@@ -1128,15 +1088,24 @@ async function rollBack(
     const userPipelineId = scheduledUserPipelineId(schedule);
     if (userPipelineId) pipelineIds.add(userPipelineId);
   }
-  const holds = Array.from(revisions.values(), (schedule) => ({
-    schedule,
-    release: holdScheduleFailClosed(schedule.id, pipelineIds),
-  }));
+  const holds = Array.from(revisions.values(), (schedule) => {
+    const releaseHere = holdScheduleFailClosed(schedule.id, pipelineIds);
+    return {
+      schedule,
+      release: async (): Promise<void> => {
+        await removeScheduleUndoHold(schedule.id);
+        releaseHere();
+      },
+    };
+  });
+  const heldSchedules = holds.map(({ schedule }) => schedule);
   let keepHolds = false;
+  let undone = false;
   try {
+    await saveUndoHolds(heldSchedules, existing, pipelineIds, service);
     const pin = await putPackagePinBack(progress);
-    if (pin === null)
-      return await undoInstallWrites(
+    if (pin === null) {
+      const failures = await undoInstallWrites(
         request,
         existing,
         installer,
@@ -1144,6 +1113,21 @@ async function rollBack(
         transaction,
         progress,
       );
+      undone = failures.length === 0;
+      if (undone && existing && progress.earlierHold)
+        await putEarlierHoldBack(
+          progress.earlierHold,
+          existing,
+          service,
+          transaction,
+        ).catch((error: unknown) => {
+          logMainProcessWarn(
+            '[automations] Could not put back the hold of an earlier update',
+            error,
+          );
+        });
+      return failures;
+    }
     keepHolds = true;
     const failures: RollbackFailure[] = [
       {
@@ -1163,11 +1147,13 @@ async function rollBack(
       );
     return failures;
   } finally {
-    if (!keepHolds) for (const { release } of holds) release();
+    if (!keepHolds) {
+      if (!undone) await keepUndoHolds(heldSchedules, service);
+      for (const { release } of holds) await release();
+    }
   }
 }
 
-/** Undoes the workflow and schedule writes, once the pin is back. */
 async function undoInstallWrites(
   request: InstallSharedAutomationRequest,
   existing: ScheduledActivity | undefined,
@@ -1178,7 +1164,6 @@ async function undoInstallWrites(
 ): Promise<RollbackFailure[]> {
   const failures: RollbackFailure[] = [];
   const pipeline = progress.pipeline;
-  // A workflow saved by someone else since the install wrote it is theirs.
   let keepCreatedPipeline = false;
   if (pipeline?.kind === 'created') {
     const removed = await deleteUserPipeline(
@@ -1233,7 +1218,6 @@ async function undoInstallWrites(
   }
   for (const before of installWrittenSchedules(transaction)) {
     if (!existing || before.id !== existing.id) {
-      // A schedule renamed in passing with the workflow it runs.
       const renamed = await updateAutomationFromForm(
         { id: before.id, name: before.name },
         service,
@@ -1254,14 +1238,10 @@ async function undoInstallWrites(
           schedule: existing.schedule,
           action: sharedUpdateRollbackAction(existing),
           enabled: existing.enabled,
-          // An approved gate replaced the local one, or a dropped shared gate
-          // cleared it, so restore it; an empty string clears a gate the copy
-          // never had.
           ...(existing.ifCommand !== undefined ||
           request.bindings.approvedRunCondition !== undefined
             ? { ifCommand: existing.ifCommand ?? '' }
             : {}),
-          // The update replaced the declaration, so restore it too.
           ...(existing.targetRequirement !== undefined ||
           request.share.automation.targetRequirement !== undefined
             ? { targetRequirement: existing.targetRequirement ?? null }
@@ -1275,8 +1255,6 @@ async function undoInstallWrites(
         if (restored.error !== SCHEDULE_CHANGED_DURING_INSTALL)
           throw new Error(restored.error);
       } else if (existing.enabled && restored.activity?.enabled === false) {
-        // Main lands a binding-changing shared update off, this restore
-        // included; it goes back on through the ordinary validated path.
         const reenabled = await updateAutomationFromForm(
           { id: existing.id, enabled: true },
           service,
@@ -1295,24 +1273,29 @@ async function undoInstallWrites(
       });
     }
   }
+  if (pipeline?.kind === 'staged') {
+    const discarded = await discardStagedAutomationWorkflow(
+      pipeline.id,
+      pipeline.revision,
+      service,
+    ).catch((error: unknown) => ({
+      success: false as const,
+      error: errorText(error, 'Unknown rollback error.'),
+    }));
+    if (!discarded.success)
+      failures.push({
+        part: 'workflow',
+        message: discarded.error ?? 'The staged workflow could not be removed.',
+      });
+  }
   return failures;
 }
 
-/**
- * CAN-8147: installs a shared automation, or applies its update to an
- * installed copy, as one step owned by main. History records one event for
- * each workflow or schedule it creates or changes, by `installer`. A failure
- * puts back the bundled workflow, the schedule and their history as they
- * were, without the install's writes or their undo in that history, except
- * where someone else has saved since: their save and its history stay.
- */
 export async function installSharedAutomation(
   request: InstallSharedAutomationRequest,
   installer: SharedAutomationInstaller,
   service: AutomationsService = getAutomationsService(),
 ): Promise<InstallSharedAutomationResponse> {
-  // Read the installed copy only after the previous update has finished
-  // its download, pin change and any rollback for this automation.
   const install = (): Promise<InstallSharedAutomationResponse> =>
     installSharedCopy(request, installer, service);
   return request.existingAutomationId === undefined
@@ -1335,13 +1318,28 @@ async function installSharedCopy(
       return { ok: false, error: 'Activity not found.' };
     const originError = shareOriginError(request, existing);
     if (originError !== null) return { ok: false, error: originError };
+    if (
+      existing &&
+      request.reviewedConfiguration !== undefined &&
+      automationConfigurationRevision(existing) !==
+        request.reviewedConfiguration
+    )
+      return { ok: false, error: SHARED_UPDATE_COPY_CHANGED };
     if (existing) trackInstallSchedule(transaction, existing, false);
-    const progress: InstallProgress = {};
+    const progress: InstallProgress = {
+      earlierHold: existing && (await earlierRollbackHold(existing)),
+    };
     try {
-      return await runInstall(request, existing, installer, service, progress);
+      const installed = await runInstall(
+        request,
+        existing,
+        installer,
+        service,
+        progress,
+      );
+      if (existing) await clearScheduleDisabledByFailedRollback(existing.id);
+      return installed;
     } catch (error) {
-      // The schedule may have saved: rolling back would leave it naming a
-      // removed workflow. The caller reloads before editing again.
       if (error instanceof UnconfirmedAutomationCommit) throw error;
       const failures = await rollBack(
         request,

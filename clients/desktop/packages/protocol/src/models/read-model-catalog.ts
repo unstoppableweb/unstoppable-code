@@ -1,15 +1,3 @@
-// ---------------------------------------------------------------------------
-// The ONE validator for the projected `ModelCatalog` wire shape
-// (CAN-1218 / CAN-2540 §3), shared by every reader of a desktop's projected
-// catalog (CAN-8352).
-//
-// The web's server-side cache projection (`lib/portal/state-projection`) and
-// its client-side delta reducer (`components/remote-control/remote-control-types`)
-// used to carry two hand-rolled copies of this row validation, which had
-// already drifted on the legacy-kind default. Both now call this pure module.
-// It must stay free of host imports so browser and renderer code can use it.
-// ---------------------------------------------------------------------------
-
 import type {
   ModelCatalog,
   ModelCatalogOption,
@@ -59,8 +47,6 @@ function readProvider(
   payload: Record<string, unknown>,
 ): ModelCatalogProvider | undefined {
   const value = readString(payload, 'provider');
-  // `cursor` rows are the managed Cursor models the paired desktop has
-  // discovered; the picker gates them on `providerAvailability.cursor`.
   return value === 'claude' ||
     value === 'codex' ||
     value === 'ollama' ||
@@ -112,11 +98,6 @@ function readKind(
 
 const THINKING_LEVEL_VALUES = new Set<string>(THINKING_UI_LEVELS);
 
-/**
- * Read the legacy per-model UI thinking efforts. An absent or fully-invalid
- * list reads as `undefined` so the composer falls back to its provider cycle
- * rather than showing an empty picker.
- */
 function readLegacyThinkingLevels(
   payload: Record<string, unknown>,
 ): ModelCatalogThinkingLevel[] | undefined {
@@ -129,7 +110,6 @@ function readLegacyThinkingLevels(
   return levels.length > 0 ? levels : undefined;
 }
 
-/** Unknown or malformed choices are never offered by a newer browser. */
 function readHarnessChoices(value: unknown): ModelCatalogHarnessChoice[] {
   if (!Array.isArray(value) || value.length > 5) return [];
   const choices: ModelCatalogHarnessChoice[] = [];
@@ -170,7 +150,6 @@ function readHarnessChoices(value: unknown): ModelCatalogHarnessChoice[] {
         return [];
       choice.funding = row.funding;
     }
-    // Managed OpenCode choices must carry explicit, bounded runtime capabilities.
     if (
       harness === 'opencode' &&
       (provider !== 'opencode' ||
@@ -186,25 +165,6 @@ function readHarnessChoices(value: unknown): ModelCatalogHarnessChoice[] {
   return choices;
 }
 
-/**
- * Read the projected model catalog (CAN-1218) off `payload.availableModels`:
- * a flat list of the models + custom Agents the connected desktop can offer.
- *
- * Rows missing required fields are skipped so a partially-formed delta never
- * crashes the picker, with two deliberate lenient/strict edges:
- *
- * - A row without a `kind` predates the explicit discriminator; those rows
- *   were provider models, so they read as `kind: 'model'` rather than being
- *   dropped.
- * - A custom Agent row must carry `available` explicitly. A partially-formed
- *   delta (or a desktop/web version skew) that omits it fails SAFE — the
- *   malformed agent row is dropped rather than shown selectable, which would
- *   defeat the stale-Agent gating.
- * - `supportedThinkingLevels` keeps the canonical tri-state (design §9 A2):
- *   an absent field stays absent (legacy fallback), a declared field is kept
- *   verbatim, and a malformed declared value fails SAFE to the explicit empty
- *   "thinking unsupported" set.
- */
 export function readModelCatalogPayload(
   payload: Record<string, unknown>,
 ): ModelCatalog | undefined {
@@ -216,9 +176,6 @@ export function readModelCatalogPayload(
     const id = readString(optionPayload, 'id');
     const label = readString(optionPayload, 'label');
     const provider = readProvider(optionPayload);
-    // ABSENT kind is a legacy provider-model row and defaults; a PRESENT but
-    // unrecognized kind is a row shape this client does not understand and is
-    // dropped rather than mis-rendered as a selectable plain model.
     const kind =
       'kind' in optionPayload ? readKind(optionPayload) : ('model' as const);
     const available = readBoolean(optionPayload, 'available');

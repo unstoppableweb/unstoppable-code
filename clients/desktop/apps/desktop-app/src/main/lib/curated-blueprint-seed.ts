@@ -14,7 +14,6 @@ export interface CuratedBlueprintSeed {
   unresolvedRefs: string[];
 }
 
-/** Verify a curated Blueprint identity and resolve its local capability seed. */
 export async function resolveCuratedBlueprintSeed(source: {
   externalId: string;
   contentHash: string;

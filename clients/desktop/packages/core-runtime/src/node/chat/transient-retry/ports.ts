@@ -1,22 +1,13 @@
 import type { AgentProviderType } from '@canopy/agent-transcript';
 
-/**
- * The chat transient-retry scheduler's boundary (CAN-7735, CAN-6995 S4r): the
- * host ports a core-plane scheduler reads and writes through. Nothing here
- * imports a host. Electron main supplies the ports today; the daemon's chat
- * host supplies them at S6. Retry entries stay in memory (CAN-6995 Q4).
- */
-
 export interface ChatRetryTarget {
   readonly projectId: string;
   readonly worktreeId: string;
   readonly chatId: string;
 }
 
-/** Who pays for the chat's turns. `unknown` is never evidence of `native`. */
 export type ChatRetryAccountRouting = 'ai_credits' | 'native' | 'unknown';
 
-/** A terminal outcome a turn event reports; `null` for a nonterminal event. */
 export type ChatRetryTurnOutcome =
   | 'success'
   | 'failure'
@@ -28,14 +19,8 @@ export interface ChatRetryNonRetryableFailure {
   readonly detail?: string;
 }
 
-/**
- * What the host's failure policy decides about one attempt's events. The
- * policy reads the chat's account routing itself, through the same host
- * facts the session owns.
- */
 export interface ChatRetryFailurePolicyPort {
   outcome(event: unknown): ChatRetryTurnOutcome | null;
-  /** The user message a turn event belongs to, when it names one. */
   turnUserMessageId(event: unknown): string | null;
   isAgentActivity(event: unknown): boolean;
   isTransient(
@@ -50,15 +35,9 @@ export interface ChatRetryFailurePolicyPort {
   ): ChatRetryNonRetryableFailure | null;
 }
 
-/**
- * Facts the live session owns today. S2 moves live-session control to the
- * worker and implements this same port there.
- */
 export interface ChatRetryHostFactsPort {
-  /** The chat is one automatic retry may run for at all. */
   isRetryEligible(target: ChatRetryTarget): boolean;
   accountRouting(target: ChatRetryTarget): ChatRetryAccountRouting;
-  /** A turn is running or messages are queued for the chat. */
   isBusy(target: ChatRetryTarget): boolean;
 }
 
@@ -66,13 +45,11 @@ export interface ChatRetryPreferencesPort {
   autoRetryTransientErrors(): Promise<boolean>;
 }
 
-/** The chat's latest input as canonical chat state holds it. */
 export interface ChatRetryLatestInput<Prompt> {
   readonly visible: boolean;
-  /** The provider the input dispatches to, or `fallback` when it names none. */
   provider(fallback: AgentProviderType): AgentProviderType;
-  /** The provider runs in a terminal-backed interface, which never retries. */
   readonly terminalBacked: boolean;
+  readonly mustContinue?: boolean;
   resumePrompt(): Prompt;
 }
 
@@ -82,11 +59,6 @@ export interface ChatRetryChatReadsPort<Prompt> {
   ): Promise<ChatRetryLatestInput<Prompt> | null>;
 }
 
-/**
- * Re-enters the chat's canonical send. `userMessageId` keys the durable send
- * receipt, so a send whose reply is lost replays instead of running twice.
- * `shouldContinue` turns false once the attempt is superseded.
- */
 export interface ChatRetrySendPort<Prompt> {
   send(
     target: ChatRetryTarget,
@@ -109,7 +81,6 @@ export interface ChatRetryStatePort {
   emit(target: ChatRetryTarget, state: ChatRetryState): void;
 }
 
-/** Cancels a timer that `setTimer` armed. */
 export type ChatRetryTimerCancel = () => void;
 
 export interface ChatRetryClockPort {
@@ -129,10 +100,8 @@ export interface ChatRetrySchedulerPorts<Prompt> {
 }
 
 export interface ChatRetrySchedulerPolicy<Prompt> {
-  /** Delay before attempt n is `delaysMs[n - 1]`. */
   readonly delaysMs: readonly number[];
   readonly maxAttempts: number;
-  /** Sent once an attempt shows agent activity, instead of the original input. */
   readonly continuePrompt: Prompt;
 }
 
@@ -147,7 +116,6 @@ export interface ChatRetrySnapshotEntry extends ChatRetryTarget {
 }
 
 export interface ChatTransientRetryScheduler {
-  /** Every event of a chat's turn, in order; answers attention for a failure no retry covers. */
   noteTurnEvent(
     target: ChatRetryTarget,
     provider: AgentProviderType,
@@ -155,12 +123,9 @@ export interface ChatTransientRetryScheduler {
   ): ChatRetryNonRetryableFailure | null;
   snapshot(): ChatRetrySnapshotEntry[];
   hasActive(target: ChatRetryTarget): boolean;
-  /** Whether `userMessageId` is the input the chat's retry sent and awaits. */
+  hasWaiting(matches: (target: ChatRetryTarget) => boolean): boolean;
   awaitsOutcomeOf(target: ChatRetryTarget, userMessageId: string): boolean;
-  /**
-   * Ends the chat's retry. Answers whether `userMessageId` named the retry's
-   * own dispatched input, so the caller knows a stop ended that attempt.
-   */
+  cancelForTurn(target: ChatRetryTarget, userMessageId: string): boolean;
   cancel(
     target: ChatRetryTarget & { readonly userMessageId?: string },
     reason: string,

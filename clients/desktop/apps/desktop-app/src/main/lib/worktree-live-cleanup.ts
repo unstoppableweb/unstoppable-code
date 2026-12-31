@@ -28,11 +28,6 @@ type LiveStateOwner =
   | 'claude-terminal'
   | 'worker-terminal';
 
-/**
- * A live-state owner failed without a code of its own. Its code names the
- * owner, so the journal and telemetry say which one; the original error is
- * the cause and stays local.
- */
 export class LiveStateTeardownError extends Error {
   readonly code: `live-state:${LiveStateOwner}`;
   constructor(
@@ -51,22 +46,6 @@ function attributed(owner: LiveStateOwner, error: unknown): unknown {
     : error;
 }
 
-/**
- * Stops everything in this process that can write into a worktree, in a fixed
- * order: first the work that produces output (pipelines, then shell scripts),
- * then `destroyWorktreeSessions`, which destroys agent providers and drains
- * their final events and transcript entries, then Claude terminal settlement
- * before releasing terminals. Pipeline or script work cannot emit after the
- * session event drain, and nothing is closed under a live producer.
- *
- * Every step runs even when an earlier one fails, so one stuck owner does not
- * leave the others running. The first failure, starting with writer capture,
- * is rethrown once all steps settle, and no caller proceeds to removal.
- *
- * On Linux the writers present before cancellation are captured first and
- * verified gone afterwards, which also catches a provider child that outlived
- * its parent and left the process subtree.
- */
 export async function cleanupLiveWorktreeState(
   projectId: string,
   worktreeId: string,
@@ -103,10 +82,7 @@ export async function cleanupLiveWorktreeState(
         onSessionsDestroyed?.();
       },
     ],
-    // After the sessions: no turn is left to start another check.
     ['run-checks', () => drainRunChecks(projectId, worktreeId)],
-    // Terminal release fires an exit event that drops Claude runtime records.
-    // Drain their transcript/watcher settlement while those records still exist.
     [
       'claude-terminal',
       () =>
@@ -147,7 +123,6 @@ export async function cleanupLiveWorktreeState(
   }
 }
 
-/** The raw errors stay in this computer's log; the journal keeps only codes. */
 function reportLiveStateFailures(
   projectId: string,
   worktreeId: string,
@@ -172,10 +147,6 @@ export async function purgeLiveWorktreeObservabilityData(
   projectId: string,
   worktreeId: string,
 ): Promise<void> {
-  // Drain pending telemetry for this worktree before its audit/transcript
-  // sidecars are purged (CAN-402, CAN-9905), then drop it from the queue and
-  // sync-map. Retry once on transient failure; if still unreachable, log and
-  // rely on core-daemon's missing-owner fail-closed guard.
   const telemetry = getTelemetrySyncService();
   try {
     await telemetry.drainWorktreeForDeletion(projectId, worktreeId);
@@ -204,13 +175,6 @@ export async function purgeLiveWorktreeObservabilityData(
   await getObservabilityService().purgeWorktreeData(projectId, worktreeId);
 }
 
-/**
- * Core-runtime's live-resource port (CAN-4098 L6a) over today's fences and
- * drains, as `WorktreeArchiveLiveServices` passes them to an archive; core's
- * worktree discard and finalize use it. The fence holder and
- * `onSessionsDestroyed` follow the caller's async context, so they stay in
- * this process.
- */
 export const electronLiveResourcePort: W5LiveResourcePort = {
   holdFences: runAsLocalFenceHolder,
   fenceWorktree: ({ workspaceId, worktreeId }) =>

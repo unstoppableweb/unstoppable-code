@@ -7,7 +7,7 @@ import {
   getEnhancedEnv,
   resolveBundledBinary,
 } from '@canopy/execution-engine/pipelines/config-paths';
-import type { McpServer } from '@agentclientprotocol/sdk';
+import type { McpServer } from '@agentclientprotocol/sdk/unstable';
 import { CANOPY_INJECTED_TOOL_REGISTRY } from '@canopy/execution-engine/lib/canopy-injected-tools';
 import { APP_ADVISOR_TOOL_REGISTRY } from '@canopy/desktop-shared/lib/app-advisor-tools';
 import { cursorCanopyMcpServerNames } from '@canopy/desktop-shared/lib/cursor-mcp-tool-call';
@@ -27,10 +27,8 @@ function strings(value: unknown): { name: string; value: string }[] {
   );
 }
 
-/** Host launch descriptions retain CWD until the broker replaces stdio entries. */
 export type OpenCodeMcpLaunch = McpServer & { cwd?: string };
 
-/** Host-only base for OpenCode-owned MCP children; selected overrides stay with the broker. */
 export function getOpenCodeMcpBaseEnv(): Record<string, string> {
   return Object.fromEntries(
     Object.entries(
@@ -48,11 +46,6 @@ export function buildOpenCodeMcpServers(input: {
   authToken?: string;
   definitions: Record<string, unknown>;
   cwd: string;
-  /**
-   * Host facts from Electron main (CAN-9911 T14): the login-shell executable
-   * search path and the bundled binary directory. When absent, this process's
-   * enhanced environment and bundle lookup are used, as a session launch does.
-   */
   hostPath?: string;
   bundledBinDir?: string;
 }): OpenCodeMcpLaunch[] {
@@ -114,14 +107,10 @@ export function buildOpenCodeMcpServers(input: {
       )
         throw new Error(`Invalid MCP arguments for ${name}.`);
       const configuredEnv = strings(raw.env);
-      // Resolve launches in the host before handing configuration to ACP. The
-      // provider may have a deliberately restricted environment of its own.
       const hostPath =
         input.hostPath !== undefined
           ? input.hostPath
           : getOpenCodeMcpBaseEnv().PATH;
-      // ACP receives this configuration inside the provider. Forward only the
-      // executable search path and the selected server's explicit credentials.
       const launchEnv: Record<string, string | undefined> = {
         PATH: hostPath,
       };
@@ -169,7 +158,6 @@ export function buildOpenCodeMcpServers(input: {
   return servers;
 }
 
-/** Remove host-only launch metadata before serializing an ACP session. */
 export function openCodeMcpServersForAcp(
   servers: readonly OpenCodeMcpLaunch[],
 ): McpServer[] {
@@ -180,7 +168,6 @@ export function openCodeMcpServersForAcp(
   });
 }
 
-/** The pinned runtime keeps letters, digits, underscores and hyphens in MCP names. */
 export function resolveOpenCodeMcpCall(
   name: string,
   servers: readonly McpServer[],

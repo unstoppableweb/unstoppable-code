@@ -11,11 +11,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Whether the PowerShell signature report describes a valid Authenticode
- * signature from Ollama. The report is one JSON line whose `subject` holds one
- * certificate attribute per line; Windows separates those lines with CRLF.
- */
 export function isOllamaWindowsSignature(report: string): boolean {
   const lines = report
     .split(/\r?\n/)
@@ -43,7 +38,9 @@ export function isOllamaWindowsSignature(report: string): boolean {
 
 export async function installWindowsOllamaPackage(
   installerPath: string,
-  onVerified?: () => void,
+  signal: AbortSignal,
+  onVerified: () => Promise<void>,
+  onStarted: (pid: number) => void,
 ): Promise<void> {
   const signature = await execFileBounded(
     'powershell.exe',
@@ -60,14 +57,14 @@ export async function installWindowsOllamaPackage(
         '[pscustomobject]@{ status = [string]$sig.Status; subject = $subject } | ConvertTo-Json -Compress',
       ].join('; '),
     ],
-    { timeoutMs: 60_000 },
+    { timeoutMs: 60_000, signal },
   );
   if (!isOllamaWindowsSignature(signature.stdout)) {
     throw new Error(
       'The Ollama installer does not have a valid Authenticode signature from Ollama Inc.',
     );
   }
-  onVerified?.();
+  await onVerified();
 
   await execFileBounded(
     installerPath,
@@ -75,6 +72,9 @@ export async function installWindowsOllamaPackage(
     {
       timeoutMs: WINDOWS_INSTALL_TIMEOUT_MS,
       windowsHide: true,
+      signal,
+      wholeTree: true,
+      onStarted,
     },
   );
 }

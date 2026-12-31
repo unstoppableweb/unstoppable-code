@@ -33,11 +33,11 @@ import {
   type InvocableInventoryStore,
 } from './invocable-inventory-store';
 
-/** Bursts of list calls share one inherited Cursor re-check. */
 const INHERITED_RECHECK_INTERVAL_MS = 1_000;
 
 export interface InvocableInventoryDisabledPolicy {
   isDisabled(ref: InstalledItemRef): boolean;
+  readonly claudePluginSettingsUnreadable?: boolean;
 }
 
 export class InvocableInventoryRefusalError extends Error {
@@ -75,10 +75,6 @@ export interface CoreInvocableInventoryHost {
   readonly resolveSelection: (
     params: CatalogInvocableInventoryResolveParams,
   ) => Promise<CatalogInvocableInventoryResolveResult>;
-  /**
-   * One chat's composer menu (`chatList`, CAN-9911) over this inventory's own
-   * `load`; absent, the operation is declined.
-   */
   readonly listForChat?: (
     params: CatalogInvocableInventoryChatListParams,
     load: (
@@ -117,8 +113,6 @@ function asOperationError(
       { cause: error },
     );
   }
-  // Never echo raw filesystem or host exception messages onto the wire, as they
-  // can contain absolute local host paths; retain full details in daemon logs.
   logWarn?.('Invocable inventory operation failed', error);
   return new CanopyOperationError(
     {
@@ -168,8 +162,6 @@ export function createCoreInvocableInventoryHandlers(
       initialLoadPromise = host.store
         .read()
         .then((loaded) => {
-          // Only seed in-memory state if a concurrent refresh has not already
-          // populated a newer cache record.
           if (cachedInventory === undefined) {
             cachedInventory = loaded;
             if (!loaded) {
@@ -236,9 +228,7 @@ export function createCoreInvocableInventoryHandlers(
         }
         if (rebuildFollowUpQueued && !closing) {
           rebuildFollowUpQueued = false;
-          void startBackgroundRebuild('queued-followup').catch(() => {
-            // Logged in startBackgroundRebuild.
-          });
+          void startBackgroundRebuild('queued-followup').catch(() => {});
         }
       });
 
@@ -392,10 +382,7 @@ export function createCoreInvocableInventoryHandlers(
               );
             }
             if (!rebuildPromise && !closing) {
-              void startBackgroundRebuild('initial-load').catch(() => {
-                // Logged in startBackgroundRebuild; caller observes rebuilding: true
-                // and follows up via background catch-up.
-              });
+              void startBackgroundRebuild('initial-load').catch(() => {});
             }
             return await buildResponse(params.providerType, null, !closing, {
               includeDisabled: params.includeDisabled,
@@ -404,9 +391,7 @@ export function createCoreInvocableInventoryHandlers(
           }
 
           if (allowBackgroundRebuild && cacheMarkedStale && !rebuildPromise) {
-            void startBackgroundRebuild('stale-read').catch(() => {
-              // Logged in startBackgroundRebuild; caller still receives cached entries.
-            });
+            void startBackgroundRebuild('stale-read').catch(() => {});
             return await buildResponse(params.providerType, cache, true, {
               includeDisabled: params.includeDisabled,
               extraDisabledPluginRefs: params.extraDisabledPluginRefs,
@@ -583,10 +568,4 @@ export function createCoreInvocableInventoryRuntime(
     }),
     drain: handlers.drain,
   };
-}
-
-export function createCoreInvocableInventoryModule(
-  host: CoreInvocableInventoryHost,
-): RuntimeModule {
-  return createCoreInvocableInventoryRuntime(host).module;
 }

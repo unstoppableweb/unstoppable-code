@@ -8,25 +8,18 @@ import {
 import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 
 interface BotSilentRunFoldProps {
-  /** How many background turns in a row the Bot handled without a reply. */
   readonly count: number;
   readonly open: boolean;
   readonly onToggle: () => void;
-  /** The folded turns' container id while they show. */
   readonly bodyId?: string;
 }
 
-/** "2 background updates handled quietly" (07-primary-chat.md › Silent turns). */
 export function botSilentRunLabel(count: number): string {
   return count === 1
     ? '1 background update handled quietly'
     : `${count} background updates handled quietly`;
 }
 
-/**
- * The one quiet line a run of a Bot's silent background turns folds into
- * (BOTS-09). Opening it shows those turns' inputs and steps as usual.
- */
 export const BotSilentRunFold = memo(function BotSilentRunFold({
   count,
   open,

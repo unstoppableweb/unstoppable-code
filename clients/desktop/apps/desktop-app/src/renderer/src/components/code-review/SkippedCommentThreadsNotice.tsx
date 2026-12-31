@@ -1,12 +1,6 @@
 import type { JSX } from 'react';
 import { Notice } from '@canopy/ui-shared/components';
 
-/**
- * Review comment threads stored for this worktree that couldn't be read, so
- * the diff doesn't show them (CAN-6667). They stay on disk as they were.
- * Generated annotations the review left out, because they couldn't be read
- * or name a path outside the repository, are counted the same way (CAN-4167).
- */
 export function SkippedCommentThreadsNotice({
   count,
   annotationCount,

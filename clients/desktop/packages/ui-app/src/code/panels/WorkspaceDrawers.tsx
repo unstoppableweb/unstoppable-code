@@ -1,13 +1,22 @@
 import { useLayoutEffect } from 'react';
-import { syncPanelDrawerVisibility } from './panel-layout-store';
-/** Only the groups with a dedicated toggle can give up their collapsed bar. */
+import {
+  syncPanelDrawerVisibility,
+  type WorktreePanelLayout,
+} from './panel-layout-store';
+
 export function useWorkspaceDrawers(
   key: string,
-  revision: number | undefined,
+  layout: WorktreePanelLayout | undefined,
+  anchor: string,
   side?: string,
   terminal?: string,
   activity?: string,
 ): void {
+  const host = layout?.groups[anchor];
+  const revision =
+    host && !host.collapsed && !layout?.maximizedGroupId
+      ? layout?.revision
+      : undefined;
   useLayoutEffect(() => {
     if (revision !== undefined)
       syncPanelDrawerVisibility(key, [side, terminal, activity]);

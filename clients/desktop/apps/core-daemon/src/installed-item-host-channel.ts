@@ -7,6 +7,7 @@ import {
 import type {
   CORE_CATALOG_INSTALLED_ITEM_UNINSTALL_INSTRUCTIONS,
   CORE_CATALOG_INSTALLED_ITEM_UNINSTALL_STREAMS,
+  CanopyAgentCustodyMode,
   InstalledItemHostCallback,
   InstalledItemHostFailure,
   InstalledItemHostRequest,
@@ -16,30 +17,19 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import { classifyError } from '@canopy/protocol/app-errors/classification';
 
-/*
- * CAN-9911 L5: the daemon side of the installed-item host channel. The
- * daemon raises one typed request per effect (or read) only Electron main
- * holds, on `core.catalog.installedItems.hostRequests`, one owner
- * subscription at a time (a new one replaces the old and receives every
- * pending request again). Main settles each with
- * `core.catalog.installedItems.hostRequest.respond`.
- *
- * A request that runs main's effect under a lease main holds may declare ONE
- * callback (`recordRecovery` or `reconcile`). Main calls it back with
- * `core.catalog.installedItems.hostRequest.callback` while it holds the
- * lease; the daemon then runs only its own closure for that request, at most
- * once. A replay, an undeclared kind and an unknown or settled request id
- * each refuse, and nothing runs.
- */
+export const INSTALLED_ITEM_HOST_UNAVAILABLE =
+  'InstalledItemHostUnavailableError';
 
-/** How long a request waits for an owner to attach. */
+const NO_DESKTOP: InstalledItemHostFailure = {
+  name: INSTALLED_ITEM_HOST_UNAVAILABLE,
+  message: 'No desktop answers the installed-item host.',
+};
+
 export const INSTALLED_ITEM_HOST_OWNER_WAIT_MS = 10_000;
-/** How long one effect may take in main (provider CLIs, Codex, a removal). */
 export const INSTALLED_ITEM_HOST_ANSWER_MS = 30 * 60_000;
 
 type Sink = (request: InstalledItemHostRequest) => void;
 
-/** A host request main answered with a failure, as the uninstall reads it. */
 export class InstalledItemHostRequestError extends Error {
   readonly code?: string;
   readonly serverUnlinked?: true;
@@ -53,21 +43,12 @@ export class InstalledItemHostRequestError extends Error {
     if (failure.serverUnlinked) this.serverUnlinked = true;
     if (failure.changedNothing) this.changedNothing = true;
     if (failure.outage !== undefined) {
-      // As main's own route raised it: the outage's text is shown as it is.
       this.payload = { kind: 'unavailable', message: failure.outage };
       classifyError(this, 'external.service_unavailable');
     }
   }
 }
 
-function hostUnavailable(message: string): InstalledItemHostRequestError {
-  return new InstalledItemHostRequestError({
-    name: 'InstalledItemHostUnavailableError',
-    message,
-  });
-}
-
-/** The closure a request's declared callback runs. */
 export type InstalledItemHostCallbackRun =
   | {
       readonly kind: 'recordRecovery';
@@ -84,11 +65,11 @@ interface Pending {
   readonly request: InstalledItemHostRequest;
   readonly settle: (response: InstalledItemHostResponse) => void;
   callback?: InstalledItemHostCallbackRun;
-  callbackUsed: boolean;
+  callbackRun?: Promise<void>;
 }
 
 export interface InstalledItemHostChannel {
-  /** Main's answer to one request; rejects when it fails or never comes. */
+  readonly agentCustody: CanopyAgentCustodyMode;
   request(
     initiator: InstalledItemUninstallInitiator,
     body: InstalledItemHostRequestBody,
@@ -119,8 +100,13 @@ function callbackRefused(message: string): CanopyOperationError {
 }
 
 export function createInstalledItemHostChannel(
-  options: { readonly ownerWaitMs?: number; readonly answerMs?: number } = {},
+  options: {
+    readonly agentCustody?: CanopyAgentCustodyMode;
+    readonly ownerWaitMs?: number;
+    readonly answerMs?: number;
+  } = {},
 ): InstalledItemHostChannel {
+  const daemonCustody = options.agentCustody === 'daemon';
   const ownerWaitMs = options.ownerWaitMs ?? INSTALLED_ITEM_HOST_OWNER_WAIT_MS;
   const answerMs = options.answerMs ?? INSTALLED_ITEM_HOST_ANSWER_MS;
   const pending = new Map<string, Pending>();
@@ -149,9 +135,13 @@ export function createInstalledItemHostChannel(
     callback?: InstalledItemHostCallbackRun,
   ): Promise<unknown> {
     if (closed)
-      throw hostUnavailable("The app's background service is closing.");
-    if (!(await waitForOwner()) || closed)
-      throw hostUnavailable('No desktop answers the installed-item host.');
+      throw new InstalledItemHostRequestError({
+        name: INSTALLED_ITEM_HOST_UNAVAILABLE,
+        message: "The app's background service is closing.",
+      });
+    const available = daemonCustody ? sink !== null : await waitForOwner();
+    if (!available || closed)
+      throw new InstalledItemHostRequestError(NO_DESKTOP);
     const raised: InstalledItemHostRequest = {
       requestId: randomUUID(),
       initiator,
@@ -176,7 +166,6 @@ export function createInstalledItemHostChannel(
           resolve(answer);
         },
         ...(callback !== undefined && { callback }),
-        callbackUsed: false,
       });
       sink?.(raised);
     });
@@ -184,17 +173,17 @@ export function createInstalledItemHostChannel(
     return JSON.parse(response.valueJson) as unknown;
   }
 
-  function settleAll(): void {
+  function settleAll(failure: InstalledItemHostFailure): void {
     for (const [requestId, entry] of Array.from(pending)) {
       pending.delete(requestId);
-      entry.settle({
-        ok: false,
-        failure: { message: "The app's background service is closing." },
-      });
+      const refuse = (): void => entry.settle({ ok: false, failure });
+      if (entry.callbackRun) void entry.callbackRun.then(refuse, refuse);
+      else refuse();
     }
   }
 
   return {
+    agentCustody: options.agentCustody ?? 'desktop',
     request,
     handlers: {
       instructions: {
@@ -214,23 +203,24 @@ export function createInstalledItemHostChannel(
           callback,
         }) => {
           const entry = pending.get(requestId);
-          // Fail closed: an unknown or settled request, a kind it never
-          // declared and a second call all refuse before anything runs.
           if (entry === undefined)
             throw callbackRefused('No pending host request has this id.');
           const declared = entry.callback;
-          // Compared as strings: a build may declare kinds the wire lacks.
           const declaredKind: string | undefined = declared?.kind;
           if (declared === undefined || declaredKind !== callback.kind)
             throw callbackRefused(
               'This host request did not declare that callback.',
             );
-          if (entry.callbackUsed)
+          if (entry.callbackRun)
             throw callbackRefused('This callback already ran.');
-          entry.callbackUsed = true;
-          if (declared.kind === 'reconcile') await declared.run();
-          else if (callback.kind === 'recordRecovery')
-            await declared.run(callback.source);
+          entry.callbackRun = Promise.resolve().then(
+            async (): Promise<void> => {
+              if (declared.kind === 'reconcile') await declared.run();
+              else if (callback.kind === 'recordRecovery')
+                await declared.run(callback.source);
+            },
+          );
+          await entry.callbackRun;
           return { outcome: 'ran' as const };
         },
       },
@@ -249,6 +239,7 @@ export function createInstalledItemHostChannel(
             if (sink !== mine) return;
             sink = null;
             endCurrent = null;
+            if (daemonCustody) settleAll(NO_DESKTOP);
           };
           const previousEnd = endCurrent;
           sink = mine;
@@ -266,7 +257,7 @@ export function createInstalledItemHostChannel(
     },
     close(): void {
       closed = true;
-      settleAll();
+      settleAll({ message: "The app's background service is closing." });
       const end = endCurrent;
       sink = null;
       endCurrent = null;

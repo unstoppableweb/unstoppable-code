@@ -74,36 +74,20 @@ import {
   ADD_CORRECTION_TITLE_PENDING_REASON,
 } from './ledger-write-copy';
 
-/*
- * What the Ledger panel and the Feed share for the rows of one of this
- * device's scopes: the scope's state the rows read, the actions they take
- * through the scope's view store, the controls each row offers, the open
- * entry, and the correction draft under the entry it corrects. Rows render
- * from list data; only the open entry is read.
- *
- * Everything here keeps its identity while nothing it shows changes, so the
- * thread list skips rows that did not change. Correction text is subscribed
- * to only by the box that edits it.
- */
-
 const KEEP_DRAFT: LedgerViewSelectOptions = { keepDraft: true };
 
-/** What a scope's rows read from its view: neither its list nor draft text. */
 export interface LedgerScopeRowsState {
   readonly scope: LedgerViewScope;
   readonly selectedEntryId: string | null;
   readonly detail: LedgerViewDetailState;
   readonly change: LedgerViewEntryChangeState;
   readonly owners: LedgerViewOwnersState;
-  /** Corrected entry IDs in correction creation order. */
   readonly correctionIds: readonly string[];
-  /** A close waiting for the person's choice. */
   readonly closeIntent: LedgerViewState['closeIntent'];
 }
 
 const NO_CORRECTION_IDS: readonly string[] = [];
 
-/** Why a global (workflow) entry's file can't open: it can have none. */
 const GLOBAL_FILES_UNAVAILABLE =
   "Global Feed entries can't reference files. Add file references to a task's Feed.";
 
@@ -153,10 +137,6 @@ function rowsStateOf(
 
 const NO_ROWS_STATES: readonly LedgerScopeRowsState[] = [];
 
-/**
- * The rows state of each store, in order. The array and each state keep
- * their identity while none of what rows read changes. Pass a stable array.
- */
 export function useLedgerScopeRowsStates(
   stores: readonly LedgerViewStore[],
 ): readonly LedgerScopeRowsState[] {
@@ -209,10 +189,6 @@ const RESTING_OWNERS: LedgerViewOwnersState = {
   problem: null,
 };
 
-/**
- * The rows state of a scope nothing watches: nothing open or saving, no
- * corrections and no owners read yet. Cache it per scope to keep identity.
- */
 export function ledgerRestingRowsState(
   scope: LedgerViewScope,
 ): LedgerScopeRowsState {
@@ -227,30 +203,24 @@ export function ledgerRestingRowsState(
   };
 }
 
-/** The rows state of one store. */
 export function useLedgerScopeRowsState(
   store: LedgerViewStore,
 ): LedgerScopeRowsState {
   const stores = useMemo(() => [store], [store]);
   const [state] = useLedgerScopeRowsStates(stores);
-  // One store in, one state out.
   if (state === undefined) {
     return rowsStateOf(store.getState(), undefined);
   }
   return state;
 }
 
-/** Why opening an entry's source or file failed, shown on that entry. */
 export interface LedgerOpenError {
   readonly entryId: string;
   readonly message: string;
 }
 
-/** What one entry's row does, through its scope's view store. */
 export interface LedgerScopeActions {
-  /** Opens the entry, keeping a draft on screen. */
   readonly open: (entryId: string) => void;
-  /** Closes the open entry of the scope, keeping a draft on screen. */
   readonly close: () => void;
   readonly changeStatus: (entryId: string, status: LedgerStatus) => void;
   readonly assignOwner: (
@@ -258,7 +228,6 @@ export interface LedgerScopeActions {
     owner: LedgerOwnerCandidate | null,
   ) => void;
   readonly loadOwners: () => void;
-  /** Starts or continues a correction of the entry without opening it. */
   readonly startCorrection: (entry: LedgerEntrySearchItem) => void;
   readonly openSource: (entry: LedgerEntrySearchItem) => void;
   readonly openFile: (
@@ -272,23 +241,12 @@ export interface LedgerScopeActions {
 }
 
 export interface LedgerScopeActionsOptions {
-  /**
-   * The scope's view store, looked up whenever an action runs: a host may
-   * let go of a scope's store while nothing holds it.
-   */
   readonly view: () => LedgerViewStore;
   readonly client: LedgerClient;
   readonly navigator: LedgerNavigator;
-  /**
-   * Makes the entry the one the surrounding view shows open, before its
-   * scope selects it: the Feed's own selection. The panel needs none.
-   */
   readonly onFocus?: (entryId: string) => void;
-  /** Shows why opening a source or file failed (null clears it). */
   readonly onOpenError: (error: LedgerOpenError | null) => void;
-  /** The Feed needs to watch this scope after it starts a correction. */
   readonly onStartCorrection?: () => void;
-  /** An owner picker of this scope opened and reads the owners. */
   readonly onLoadOwners?: () => void;
 }
 
@@ -300,7 +258,6 @@ function readProblemOf(
     : { kind: 'error', reason: result.reason, message: result.message };
 }
 
-/** The entry's read: the scope's detail when it is that entry, else a read. */
 async function readEntry(
   client: LedgerClient,
   state: LedgerViewState,
@@ -321,7 +278,6 @@ async function readEntry(
   }
 }
 
-/** The actions of one scope's rows. Build once per scope and keep it. */
 export function createLedgerScopeActions({
   view,
   client,
@@ -335,7 +291,6 @@ export function createLedgerScopeActions({
     onFocus?.(entryId);
     void view().getState().select(entryId, KEEP_DRAFT);
   };
-  /** A failed open shows on its entry, which opens to show it. */
   const failOpen = (entryId: string, message: string): void => {
     const { selectedEntryId } = view().getState();
     if (selectedEntryId !== entryId) open(entryId);
@@ -377,7 +332,6 @@ export function createLedgerScopeActions({
         const { source } = result.value;
         const target = source?.target ?? null;
         if (target === null) {
-          // Nothing to open: say why, as the entry's details do.
           failOpen(
             entry.entryId,
             ledgerSourceDescription(result.value.entry.entry.origin, source),
@@ -392,7 +346,6 @@ export function createLedgerScopeActions({
     openFile: (entry, file): void => {
       onOpenError(null);
       const { scope } = view().getState();
-      // Only a task has files; a global (workflow) entry never references one.
       if (!isLedgerTaskViewScope(scope)) {
         failOpen(entry.entryId, GLOBAL_FILES_UNAVAILABLE);
         return;
@@ -422,10 +375,6 @@ type SlotsBuilder = (
   build: () => LedgerEntrySlots,
 ) => LedgerEntrySlots;
 
-/**
- * A per-entry cache of slots: the same slots while their inputs are the
- * same, so unchanged rows skip rendering.
- */
 export function useLedgerSlotsCache(): SlotsBuilder {
   const cache = useRef(
     new Map<
@@ -450,13 +399,11 @@ export function useLedgerSlotsCache(): SlotsBuilder {
 
 export interface LedgerWritableSlotsInput {
   readonly entry: LedgerEntrySearchItem;
-  /** The owner's name, as the row shows it. */
   readonly ownerName: string;
   readonly rows: LedgerScopeRowsState;
   readonly actions: LedgerScopeActions;
 }
 
-/** The inputs a writable entry's slots depend on, for the slots cache. */
 export function ledgerWritableSlotsDeps({
   entry,
   ownerName,
@@ -468,11 +415,6 @@ export function ledgerWritableSlotsDeps({
   return [entry, ownerName, rows.owners, saving, actions];
 }
 
-/**
- * What an entry of this device offers: while it is open, its status and
- * owner change in place; its source opens; a correction starts unless its
- * title is still being written.
- */
 export function ledgerWritableEntrySlots({
   entry,
   ownerName,
@@ -524,7 +466,6 @@ export function ledgerWritableEntrySlots({
   };
 }
 
-/** How the last status or owner change went, with what can follow. */
 function LedgerChangeNotice({
   notice,
   onRetry,
@@ -554,7 +495,6 @@ function LedgerChangeNotice({
   );
 }
 
-/** A failed read of the open entry, and Try again when it can help. */
 export function LedgerEntryReadProblem({
   problem,
   onRetry,
@@ -581,7 +521,6 @@ export function LedgerEntryReadProblem({
 
 const SAMPLE_ACTIVITY_NOW = new Date('2026-01-01T12:30:00.000Z');
 
-/** Plain activity lines the read's skeleton measures. */
 const SAMPLE_ACTIVITY: readonly LedgerActivityItem[] = [
   {
     key: 'ledger-activity-skeleton-1',
@@ -595,10 +534,6 @@ const SAMPLE_ACTIVITY: readonly LedgerActivityItem[] = [
   },
 ];
 
-/**
- * The open entry's read while it loads: the activity lines it brings, drawn
- * from plain samples inside the measured `Skeleton`.
- */
 export function LedgerEntryReadLoading(): JSX.Element {
   return (
     <DelayedLoadingPlaceholder slowNote="Still loading entry…">
@@ -617,7 +552,6 @@ export function LedgerEntryReadLoading(): JSX.Element {
   );
 }
 
-/** Why a closed entry can't change, where its controls would be. */
 export function LedgerClosedExplanation({
   status,
 }: {
@@ -630,13 +564,6 @@ export function LedgerClosedExplanation({
   );
 }
 
-/**
- * The scope's open entry: its selected entry with its read, how the read
- * and the last change went, and why a closed entry can't change. Memoize
- * the result on its inputs. With `onChooseClose`, a close waiting on this
- * entry shows its choice where the change's notice goes; a surface that
- * shows the choice elsewhere leaves it out.
- */
 export function ledgerScopeOpenEntry(
   rows: Pick<LedgerScopeRowsState, 'selectedEntryId' | 'detail' | 'change'> & {
     readonly closeIntent?: LedgerScopeRowsState['closeIntent'];
@@ -708,7 +635,6 @@ export function ledgerScopeOpenEntry(
   };
 }
 
-/** The open entry's read as a list item, for showing it when it isn't loaded. */
 export function ledgerReadItem(
   view: LedgerViewEntry | null,
 ): LedgerEntrySearchItem | null {
@@ -728,18 +654,11 @@ export function ledgerReadItem(
   };
 }
 
-/** The loaded entries with the open one placed, if it isn't loaded. */
 export interface LedgerPlacedEntries {
   readonly entries: readonly LedgerEntrySearchItem[];
-  /** The open entry above the list: not loaded, and not a reply. */
   readonly pinnedEntry: LedgerEntrySearchItem | null;
 }
 
-/**
- * Places an open entry that isn't loaded, such as one App Advisor opened or
- * one just saved: a correction of a loaded entry joins its thread as a
- * reply, anything else is pinned above the list. Memoize on its inputs.
- */
 export function placeLedgerOpenEntry(
   entries: readonly LedgerEntrySearchItem[],
   openItem: LedgerEntrySearchItem | null,
@@ -760,7 +679,6 @@ export function placeLedgerOpenEntry(
   return { entries, pinnedEntry: openItem };
 }
 
-/** Each entry's thread root, as the thread list groups them. */
 export function ledgerThreadRootIds(
   entries: readonly LedgerEntrySearchItem[],
 ): ReadonlyMap<string, string> {
@@ -833,13 +751,6 @@ function sameCorrectionGroups(
   });
 }
 
-/**
- * Places each correction draft beneath its loaded thread, or returns it for
- * the composer area when its corrected entry is not currently listed. A
- * thread keeps the same React node while its ordered set of drafts and the
- * node's props stay the same. `onSaved` hears of each correction saved from
- * a box, with the entry it became; pass a stable function.
- */
 export function useLedgerCorrectionPlacements(
   drafts: readonly LedgerCorrectionDraftLocation[],
   roots: ReadonlyMap<string, string>,
@@ -937,18 +848,11 @@ export interface LedgerScopeCorrectionDraftProps {
   readonly store: LedgerViewStore;
   readonly entryId: string;
   readonly density: LedgerDensity;
-  /** The person writing, for the box's avatar. */
   readonly personName: string;
   readonly files?: LedgerFilePicker;
-  /** Hears of the saved correction, with the entry it became. */
   readonly onSaved?: (entryId: string) => void;
 }
 
-/**
- * The scope's correction draft under the entry it corrects: a box for its
- * content, or the full form after `More options`. It reads the draft
- * itself, so typing renders only this.
- */
 export function LedgerScopeCorrectionDraft({
   store,
   entryId,
@@ -998,10 +902,8 @@ export function LedgerScopeCorrectionDraft({
   );
 }
 
-/** How often relative times ("5m ago") move on. */
 const NOW_TICK_MS = 60_000;
 
-/** The current time for relative times, moving on once a minute. */
 export function useLedgerNow(): Date {
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
@@ -1011,7 +913,6 @@ export function useLedgerNow(): Date {
   return now;
 }
 
-/** The name a scope is known by in maps. */
 export function ledgerScopeKey(scope: LedgerViewScope): string {
   return ledgerViewScopeKey(scope);
 }

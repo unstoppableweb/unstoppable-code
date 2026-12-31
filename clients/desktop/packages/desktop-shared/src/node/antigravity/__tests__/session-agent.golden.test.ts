@@ -1,10 +1,3 @@
-// Golden (CAP-02): every Antigravity launch selects the Canopy agent from the
-// private profile. Antigravity 1.5.1 feeds repository skills, rules and
-// workflows to its default agent with no off switch; this agent inherits none
-// of them and offers only the gated native tools. The runtime silently falls
-// back to its default agent on any frontmatter key or value outside the
-// qualified schema, and the handshake does not name the active agent, so the
-// file Canopy writes is pinned here.
 import {
   chmod,
   mkdtemp,
@@ -33,7 +26,6 @@ function splitAgentFile(contents: string): {
   const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(contents);
   if (!match) throw new Error('The agent file has no frontmatter fences.');
   const lines = match[1].split('\n');
-  // Seven pinned keys, one per line: a repeated key cannot hide in toEqual.
   if (lines.length !== 7)
     throw new Error(`Expected 7 frontmatter lines, found ${lines.length}.`);
   const frontmatter: Record<string, string> = {};
@@ -94,7 +86,6 @@ describe('Antigravity sessions run as the Canopy agent', () => {
     expect(body).toContain('plan mode');
     expect(body).toContain('approval');
     expect(body).toContain('workspace');
-    // No brand or vendor self-description: the text is the app's own.
     expect(body).not.toContain('Canopy');
     expect(body).not.toContain('Antigravity');
   });

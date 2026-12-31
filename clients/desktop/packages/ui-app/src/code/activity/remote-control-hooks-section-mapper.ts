@@ -44,8 +44,6 @@ function orderDescriptors(
       descriptor.target === 'workspace-root' ||
       descriptor.target === 'workspace-repo',
   );
-  // Desktop worktrees are either project or workspace scoped. Preserve input
-  // order for a mixed/future payload rather than inventing a cross-mode order.
   if (hasProjectTarget && hasWorkspaceTarget) return [...descriptors];
 
   const repoOrder = new Map<string, number>();
@@ -78,10 +76,6 @@ function orderDescriptors(
     .map(({ descriptor }) => descriptor);
 }
 
-// Intentionally mirrors titleCaseIdentifier in
-// packages/desktop-shared/src/lib/scoped-config-utils.ts. Once CAN-1698
-// merges into this pre-merge stack, use
-// @canopy/ui-shared/lib/title-case-identifier instead.
 function titleCaseIdentifier(value: string): string {
   return value
     .split(/[^A-Za-z0-9]+/)
@@ -90,8 +84,6 @@ function titleCaseIdentifier(value: string): string {
     .join(' ');
 }
 
-// Matches getHookTriggerDisplayName in packages/desktop-shared/src/hooks.ts;
-// both read the shared catalog.
 export function triggerDisplayName(triggerName: string): string {
   return isHookTriggerName(triggerName)
     ? HOOK_TRIGGER_DISPLAY_LABELS[triggerName]
@@ -155,8 +147,6 @@ function toHook(
     ...(descriptor.repoName !== undefined
       ? { repoName: descriptor.repoName }
       : {}),
-    // Portal hook projections do not carry action metadata, so action icons
-    // are intentionally absent.
     actions: [],
   };
 }
@@ -219,8 +209,6 @@ export function remoteControlHooksToSectionModel(
   );
   latestRuns.forEach((run, hookKey): void => {
     if (!descriptorKeys.has(hookKey)) {
-      // Preserve the current portal's orphan-run row. It can be stopped while
-      // active, but cannot be rerun because no descriptor payload exists.
       entries.push(toEntry(run, false, true));
     }
   });
@@ -231,8 +219,6 @@ export function remoteControlHooksToSectionModel(
       label: run.name,
       status: toRunStatus(run.status),
       outputLines: outputLines(run.outputTail),
-      // The projection has no exit code. Failed runs therefore use the body's
-      // generic "Failed" copy rather than an exit-code suffix.
       exitCode: null,
       timedOut: false,
       durationMs: durationMs(run),

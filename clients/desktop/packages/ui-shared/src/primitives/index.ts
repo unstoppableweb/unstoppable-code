@@ -1,15 +1,8 @@
-// Design-system primitives: the shared controls, overlays, feedback, markers
-// and layout parts every surface composes. Feature and domain components stay
-// in ../components; `@canopy/ui-shared` and `@canopy/ui-shared/components`
-// keep re-exporting these for existing callers.
-
-// Actions
 export * from './Button';
 export * from './SplitButton';
 export * from './CopyButton';
 export * from './TextLink';
 
-// Forms
 export * from './Field';
 export * from './Fieldset';
 export * from './FormField';
@@ -24,7 +17,6 @@ export * from './Choice';
 export * from './ChoiceList';
 export * from './SettingsSelect';
 
-// Overlays
 export * from './Tooltip';
 export * from './HoverCard';
 export * from './Popover';
@@ -39,7 +31,6 @@ export * from './Sheet';
 export * from './ActionMenuItems';
 export * from './NestedMenuFlyout';
 
-// Feedback
 export * from './Notice';
 export * from './composer-notice-order';
 export * from './composer-notice-slot';
@@ -53,7 +44,6 @@ export * from './BusyLabel';
 export * from './StatusBlocks';
 export * from './ToastNotice';
 
-// Markers and type
 export * from './Badge';
 export * from './Chip';
 export * from './Kbd';
@@ -62,7 +52,6 @@ export * from './Heading';
 export * from './DisplayAvatar';
 export * from './InlineMention';
 
-// Layout
 export * from './Surface';
 export * from './Stack';
 export * from './ListRow';

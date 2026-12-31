@@ -18,42 +18,27 @@ import {
   type ChatLearningTargetScope,
 } from './learn';
 
-/** Grants the daemon owner holds for `core.memory.chats.learn` (CAN-9910 M2c). */
 export const CORE_MEMORY_CHATS_LEARN_OWNER_GRANTS = [
   MEMORY_GRANTS.learn,
 ] as const;
 
-/** Operations registered by the chat transcript learning module. */
 export const CORE_MEMORY_CHATS_LEARN_OPERATIONS = [
   'core.memory.chats.learn',
 ] as const;
 
 export interface CoreMemoryChatsLearnModuleOptions {
-  /** Only callers accepted by this owner predicate may invoke `core.memory.chats.learn`. */
   readonly isOwnerCaller: (context: CanopyHandlerContext) => boolean;
-  /** Checks whether `localMemoryEnabled` is currently on before running. */
   readonly isLocalMemoryEnabled: () => Promise<boolean>;
-  /**
-   * Checks that a workspace target is known before learning project memory.
-   * Absent, workspace targets are refused `capability_unavailable`.
-   */
   readonly workspaceKnown?: (
     workspaceId: string,
     context: CanopyHandlerContext,
   ) => Promise<boolean>;
-  /** Defense-in-depth containment check for workspace scope directories. */
   readonly assertWorkspaceContained?: (workspaceId: string) => void;
-  /** Core learning coordinator ports (storage, locks, policy, host callbacks). */
   readonly ports: ChatLearningPorts;
-  /** Predicate identifying scope read-only errors from `@canopy/memory-store`. */
   readonly isReadOnlyError?: (error: unknown) => boolean;
-  /** Predicate identifying scope lock errors from `@canopy/memory-store`. */
   readonly isLockError?: (error: unknown) => boolean;
-  /** Predicate identifying path containment errors from `@canopy/memory-store`. */
   readonly isPathNotContainedError?: (error: unknown) => boolean;
-  /** Receives the coordinator so the daemon scheduler can learn first (O6). */
   readonly onCoordinator?: (coordinator: ChatLearningCoordinator) => void;
-  /** Called during stop phase 3 (e.g. flushing pending usage). */
   readonly onStop?: () => Promise<void> | void;
 }
 
@@ -91,10 +76,6 @@ function workspaceNotFound(workspaceId: string): CanopyOperationError {
   });
 }
 
-/**
- * Runtime module serving `core.memory.chats.learn` on `core-daemon` for the
- * launching desktop's proven owner (`owning-core`, CAN-9910 M2c).
- */
 export function createCoreMemoryChatsLearnModule(
   options: CoreMemoryChatsLearnModuleOptions,
 ): RuntimeModule {

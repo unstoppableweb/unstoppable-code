@@ -55,7 +55,6 @@ export function SkillDetailOverlay({
       title={skill.name}
       titleId="skill-detail-overlay-title"
       onBack={onBack}
-      // The SKILL.md text is blocked below the title.
       blockContentFromReplay
     >
       <MarkdownFrontmatterContent
@@ -83,8 +82,6 @@ export function PluginDetailOverlay({
     setDisplayPlugin(plugin);
   }, [plugin]);
 
-  // The detail view draws its own header (title, Back, actions), so the
-  // dialog draws none and is named by that title.
   return (
     <DialogModal
       header="content"
@@ -95,8 +92,6 @@ export function PluginDetailOverlay({
       trapFocus
       dataTestId="plugin-detail-overlay"
     >
-      {/* The shared plugin detail content blocks the README and component
-          file text itself. */}
       <div className="px-5 py-5">
         <PluginDetailView
           plugin={displayPlugin}

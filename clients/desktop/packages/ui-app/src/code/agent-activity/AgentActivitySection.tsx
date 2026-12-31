@@ -18,26 +18,14 @@ import { AgentIcon } from '@canopy/ui-shared/icons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
 export interface AgentActivitySectionProps {
-  /**
-   * Create/update artifacts (`CapabilityTile`s). The section draws them as
-   * rows under its header.
-   */
   readonly artifactItems?: readonly ReactNode[];
-  /** Pipeline run cards, full width below the rows. */
   readonly pipelineRunItems?: readonly ReactNode[];
-  /** Watched GitHub workflow run rows, listed after the artifact rows. */
   readonly githubRunItems?: readonly ReactNode[];
   readonly defaultExpanded?: boolean;
 }
 
 const EMPTY_ITEMS: readonly ReactNode[] = [];
 
-/**
- * A turn's agent activity: its capability tiles and the runs placed in it.
- * Background agents, tasks and live runs are the composer's background
- * drawer's. Hosts supply the cards; this owns the header, collapse, count
- * and the replay-blocked item list.
- */
 export const AgentActivitySection = memo(function AgentActivitySection({
   artifactItems = EMPTY_ITEMS,
   pipelineRunItems = EMPTY_ITEMS,
@@ -54,9 +42,6 @@ export const AgentActivitySection = memo(function AgentActivitySection({
   const itemCount =
     artifactItems.length + pipelineRunItems.length + githubRunItems.length;
   if (itemCount === 0) return null;
-  // The section reads as part of the turn (AA1): its header is a step row,
-  // its items are rows under the header's words, and nothing draws a card.
-  // A streaming turn lists it in place, as a finished turn does.
   return (
     <AgentActivityPanel data-testid="agent-activity">
       <StepRow
@@ -70,15 +55,11 @@ export const AgentActivitySection = memo(function AgentActivitySection({
         ariaLabel={`${expanded ? 'Collapse' : 'Expand'} agent activity`}
       />
       {expanded ? (
-        // The items are conversation content (artifacts, runs): blocked from
-        // session replay. The header stays recorded.
         <div
           className={`${REPLAY_BLOCK_CLASS} flex flex-col gap-2`}
           data-testid="agent-activity-items"
         >
           {artifactItems.length + githubRunItems.length > 0 ? (
-            // One list under the header's words: each row's icon on its text
-            // line, the watched GitHub runs after what the turn made.
             <div
               className="flex flex-col pl-5.5"
               data-testid="agent-activity-row-items"

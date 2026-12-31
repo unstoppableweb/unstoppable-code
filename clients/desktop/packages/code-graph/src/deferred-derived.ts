@@ -17,19 +17,6 @@ import {
 } from './store/database';
 import type { CodeGraphStore } from './store/graph-store';
 
-/**
- * Deferred derived analysis (communities, flows) and diagnostics.
- *
- * A build with `deferDerived` publishes its facts, resolutions and full-text
- * index in its own transaction and records this pending request instead of
- * running derived analysis. {@link completeDeferredCodeGraphDerived} later
- * runs exactly the computation the build would have run inline, on the
- * published graph, then stamps `derived_at` and records diagnostics.
- *
- * One request is kept per graph: a later deferring build overwrites it with
- * its own scans, so any number of refreshes published before the analysis
- * runs are analysed once, on the latest graph.
- */
 export const CODE_GRAPH_DERIVED_PENDING_KEY = 'derived_pending';
 
 const scanSchema = z.object({
@@ -59,7 +46,6 @@ function readPending(db: CodeGraphDatabase): DerivedPending | null {
   }
 }
 
-/** Records the pending request inside the publishing build's transaction. */
 export function recordDeferredDerived(input: {
   db: CodeGraphDatabase;
   repoIds: readonly string[];
@@ -81,13 +67,11 @@ export function recordDeferredDerived(input: {
   );
 }
 
-/** An inline derived pass answers any pending request. */
 export function clearDeferredDerived(db: CodeGraphDatabase): void {
   deleteMetadataValue(db, CODE_GRAPH_DERIVED_PENDING_KEY);
 }
 
 export interface CodeGraphDeferredDerivedResult {
-  /** False when nothing was pending: the analysis is already current. */
   ran: boolean;
   derived: CodeGraphDerivedRepoStats[];
   derivedMs: number;
@@ -105,21 +89,6 @@ const NOTHING_PENDING: CodeGraphDeferredDerivedResult = {
   diagnosticsMs: 0,
 };
 
-/**
- * Runs a pending derived analysis on the published graph.
- *
- * The per-repository analysis is the inline build's (`computeDerivedForRepo`,
- * with the same defensive catch), so the stored communities, flows and
- * memberships are identical. Each repository's rows are replaced in their
- * own short transaction; the reads before them hold no write lock, so a
- * reader is never blocked for the length of the analysis. Until the final transaction stamps `derived_at`,
- * the graph reports its derived data as stale.
- *
- * The caller must be the graph's only writer of facts (the desktop runs this
- * in the build worker that published the graph, and a later build for the
- * same graph first stops that worker). As a guard, a build published in the
- * meantime leaves its own request pending instead of being marked current.
- */
 export async function completeDeferredCodeGraphDerived(input: {
   db: CodeGraphDatabase;
   store: CodeGraphStore;
@@ -146,7 +115,6 @@ export async function completeDeferredCodeGraphDerived(input: {
     try {
       derived.push(await computeDerivedForRepo({ store, repoId }));
     } catch (error) {
-      // Same total guarantee as the inline build (see engine.ts).
       derived.push({
         repoId,
         computed: false,
@@ -184,8 +152,6 @@ export async function completeDeferredCodeGraphDerived(input: {
         projectionRevision ||
       getMetadataValue(db, CODE_GRAPH_DERIVED_PENDING_KEY) !== pendingRaw
     ) {
-      // A newer build was published meanwhile: its own request stays
-      // pending and its derived data stays reported as stale.
       return;
     }
     if (derived.some((entry) => entry.computed)) {
@@ -203,8 +169,6 @@ export async function completeDeferredCodeGraphDerived(input: {
       `${CODE_GRAPH_BUILD_TIMING_KEY_PREFIX}diagnostics_ms`,
       String(roundMs(diagnosticsMs)),
     );
-    // Publication is inside the same guarded transaction: a superseded
-    // derived computation can never replace the newer build's projection.
     publishCodeGraphSummaryProjection(
       db,
       input.worktreeRootPath === undefined

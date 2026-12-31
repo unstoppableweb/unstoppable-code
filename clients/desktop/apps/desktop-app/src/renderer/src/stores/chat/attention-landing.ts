@@ -3,32 +3,9 @@ import { hasPendingApprovalForChat } from './pending-approvals';
 import { hasPendingQuestionForChat } from './pending-questions';
 import type { ChatTab, PendingPlanExit, PendingQuestion } from './types';
 
-/**
- * Attention landing (CAN-4957): which tab an implicit worktree entry opens
- * on, so a returning user lands on the chat that needs them rather than the
- * tab they last read.
- *
- * Tiers, highest first, over the worktree's visible chat tabs:
- *
- * 1. An unanswered question.
- * 2. A pending tool approval.
- * 3. A plan waiting for review.
- * 4. An unread chat.
- * 5. Otherwise the persisted active tab (and its existing fallbacks).
- *
- * Within a needs-input tier the active tab stays when it is in that tier;
- * otherwise the first tab in strip order wins. Within the unread tier an
- * unread active tab stays; otherwise the newest unread tab wins. The active
- * tab never outranks a higher tier on another tab.
- *
- * Hidden tabs and file tabs are never targets, and only records for this
- * scope and for tabs that still exist count. Dismissal alone does not resolve
- * a question: only an answer does.
- */
 export interface AttentionLandingInput {
   readonly projectId: string;
   readonly worktreeId: string;
-  /** The worktree's tabs in strip order. */
   readonly tabs: readonly ChatTab[];
   readonly activeTabId: string | undefined;
   readonly hiddenChatTabIds: ReadonlySet<string>;
@@ -37,11 +14,6 @@ export interface AttentionLandingInput {
   readonly pendingPlanExits: Record<string, PendingPlanExit>;
 }
 
-/**
- * An implicit entry's landing: the tab to switch to, or `null` to keep the
- * current selection, and whether any tab needs attention (so `tabId: null`
- * with `attended: true` means the active tab already is the target).
- */
 export interface AttentionLanding {
   readonly tabId: string | null;
   readonly attended: boolean;
@@ -123,11 +95,6 @@ function keepOrReplace(
   return tab === undefined || tab.id === activeTabId ? null : tab.id;
 }
 
-/**
- * The most recently active unread tab: by its latest valid message time, then
- * its last live event, then its creation time. A missing or invalid time
- * sorts oldest, and a later strip position breaks ties.
- */
 function newestUnread(tabs: readonly ChatTab[]): ChatTab | undefined {
   let newest: ChatTab | undefined;
   let newestTime = Number.NEGATIVE_INFINITY;
@@ -142,8 +109,6 @@ function newestUnread(tabs: readonly ChatTab[]): ChatTab | undefined {
 }
 
 function tabActivityTime(tab: ChatTab): number {
-  // Messages are not guaranteed to be in time order (imports, restored
-  // history), so take the latest valid one rather than the last element.
   let latestMessage = Number.NEGATIVE_INFINITY;
   for (const message of tab.messages) {
     if (validTime(message.timestamp)) {

@@ -1,5 +1,4 @@
 import { z } from 'zod';
-// Type-only: Node loads this module directly in the Electron mock server.
 import type { ClientFeatureFlagKey } from '../feature-flags/index';
 
 export const LABS_EXPERIMENT_AVAILABILITIES = [
@@ -28,8 +27,6 @@ export const LABS_EXPERIMENT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const LABS_EXPERIMENT_CHOICE_LIMIT = 100;
 export const LABS_EXPERIMENTS_VERSION_HEADER = 'x-labs-experiments-version';
 export const STACKED_NOTIFICATIONS_EXPERIMENT_ID = 'stacked-notifications';
-/** Historic extraction IDs retain reserved storage slots, including graduated
- * features. Older clients still read/write these inert preferences. */
 export const EXTRACTED_EARLY_ACCESS_EXPERIMENT_IDS: readonly string[] = [
   STACKED_NOTIFICATIONS_EXPERIMENT_ID,
   'sidebar',
@@ -60,7 +57,6 @@ export const EXTRACTED_EARLY_ACCESS_EXPERIMENT_IDS: readonly string[] = [
   'plugin-error-notices',
 ];
 
-/** Freeze the legacy preference once; explicit extracted choices always win. */
 export function migrateExtractedLabsChoices(
   choices: Readonly<Record<string, boolean>>,
 ): Record<string, boolean> {
@@ -97,7 +93,6 @@ export const labsExperimentChoiceResultSchema = z.strictObject({
   experimentId: labsExperimentIdSchema,
   enabled: z.boolean(),
   updatedAt: z.iso.datetime(),
-  /** Version-2 PUTs return the complete choice map at the same commit. */
   choices: labsExperimentChoicesSchema.optional(),
 });
 export const localLabsChoicesFileSchema = z.looseObject({
@@ -133,12 +128,6 @@ export function parseLabsExperimentAvailability(
 ): LabsExperimentAvailability {
   return isLabsExperimentAvailability(value) ? value : fallback;
 }
-/**
- * Whether Bots are available (CAN-10543): the only switch is the
- * `canopy-desktop-labs-bots` flag. `offered` and `on` both mean available;
- * `hidden` means off. There is no Labs row and no per-user choice: a stored
- * `bots` choice, on or off, is never read.
- */
 export function isBotsAvailable(
   availability: LabsExperimentAvailability,
 ): boolean {
@@ -152,8 +141,6 @@ export function resolveLabsExperiment(input: {
   requiresEarlyAccess: boolean;
   prerequisiteEnabled?: boolean;
 }): { listed: boolean; enabled: boolean } {
-  // Bots keep a registry entry so the flag is evaluated and readers find
-  // `enabled`, but Labs never lists them.
   if (input.experimentId === BOTS_EXPERIMENT_ID)
     return { listed: false, enabled: isBotsAvailable(input.availability) };
   if (
@@ -171,53 +158,33 @@ export function resolveLabsExperiment(input: {
   };
 }
 
-/** A Labs experiment both apps list, with its Labs row text. */
 export interface SharedLabsExperiment {
   readonly id: string;
   readonly name: string;
   readonly description: string;
-  /** The experiment's `CLIENT_FEATURE_FLAGS` key. */
   readonly flagKey: ClientFeatureFlagKey;
 }
 
-/**
- * Bots (BOTS-08). No longer a Labs toggle (CAN-10543): `isBotsAvailable`
- * decides from the flag alone, on desktop and for the web Portal's Bots
- * section and Bots list (CAN-8318); the paired computer still applies its
- * own. The row text stays for the registry entry, which Labs never lists.
- */
 export const BOTS_EXPERIMENT: SharedLabsExperiment = {
   id: BOTS_EXPERIMENT_ID,
   name: 'Bots',
   description:
     'Create more Bots, each with its own instructions and chats, and pin them to projects.',
-  // `CLIENT_FEATURE_FLAGS.canopyDesktopLabsBots.key`.
   flagKey: 'canopy-desktop-labs-bots',
 };
 
-/**
- * Experiments web reads but does not list under account Labs. They never make
- * web's Labs navigation visible. Bots, the only one, follows the flag alone
- * (`isBotsAvailable`).
- */
 export const WEB_FOLLOWED_LABS_EXPERIMENTS: readonly SharedLabsExperiment[] = [
   BOTS_EXPERIMENT,
 ];
 
-/**
- * The experiments web lists under account Labs: the ones that change
- * something on web. Desktop lists its whole registry, which includes these.
- */
 export const WEB_LABS_EXPERIMENTS: readonly SharedLabsExperiment[] = [];
 
-/** One experiment account Labs lists, as the server resolved it. */
 export const accountLabsExperimentSchema = z.strictObject({
   id: labsExperimentIdSchema,
   name: z.string().min(1).max(200),
   description: z.string().min(1).max(2000),
   enabled: z.boolean(),
 });
-/** `GET` and `PUT /api/account/labs`: the listed experiments, in order. */
 export const accountLabsResponseSchema = z.strictObject({
   experiments: z.array(accountLabsExperimentSchema).max(100),
 });

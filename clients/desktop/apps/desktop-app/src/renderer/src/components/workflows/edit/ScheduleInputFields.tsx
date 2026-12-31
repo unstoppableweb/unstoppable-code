@@ -28,14 +28,8 @@ import {
   customBotOfInput,
 } from '../../automations/form/automationFormState';
 
-/** A workflow input a step takes as its Bot, as `workflowBotInputs` reads it. */
 export type ScheduleBotInput = WorkflowBotInput;
 
-/**
- * An input that shows a picker in place of a text box: a project, or a task
- * of the place its steps post to (`placeDefault` is that place input's
- * declared default, which a run takes while the schedule leaves it blank).
- */
 export type SchedulePickerInput =
   | {
       readonly picker: 'project';
@@ -47,7 +41,6 @@ export type SchedulePickerInput =
       readonly placeDefault: string;
     };
 
-/** The plain name a picker's conventional input (`project_id`, `task_id`) shows. */
 const PICKER_LABELS: Readonly<Record<string, string>> = {
   project_id: PIPELINE_PROJECT_INPUT_LABEL,
   task_id: PIPELINE_TASK_INPUT_LABEL,
@@ -65,12 +58,10 @@ function ScheduleValueField({
 }: {
   readonly name: string;
   readonly value: string;
-  /** Every input's value, for the place a task input's tasks belong to. */
   readonly values: ReadonlyMap<string, string>;
   readonly required: boolean;
   readonly disabled: boolean;
   readonly picker: SchedulePickerInput | undefined;
-  /** Whether a task picker lists its Bot's Primary chat first (CAN-10659). */
   readonly offersPrimaryChat: boolean;
   readonly onChange: (value: string) => void;
 }): JSX.Element {
@@ -150,13 +141,6 @@ function ScheduleValueField({
   );
 }
 
-/**
- * Why a schedule's Bot can't change here, or undefined when it can. A
- * schedule that posts to an existing work entry keeps it in that entry's Bot.
- * A grouped schedule stays on the default Bot, since a custom Bot's tasks
- * can't join a sidebar group; one already on a custom Bot (a Raw YAML edit)
- * stays pickable so the default Bot can be picked back, and Save refuses it.
- */
 function botLock(
   bot: ScheduleBotInput,
   customBotId: string | undefined,
@@ -175,12 +159,6 @@ function botLock(
   return undefined;
 }
 
-/**
- * The inputs a workflow schedule runs with (CAN-5782). A saved Bot schedule's
- * owned workflow takes its Bot as an input (CAN-7401): that input shows as
- * the Bot picker, or its notice, never as the raw id. A project or task input
- * shows its picker where the host can list the choices.
- */
 export function ScheduleInputFields({
   keys,
   values,

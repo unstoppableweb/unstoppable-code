@@ -41,22 +41,6 @@ import {
 import { createCostIndexScheduler, type CostIndexScheduler } from './scheduler';
 import { CostIndexStore } from './store';
 
-/*
- * CAN-9905 (Ruling 15:13, option C): the cost index on core-daemon, its only
- * writer, on macOS, Linux and Windows. The store, its classifier, the
- * checkpoint, live entries and the cost kept for archived containers all live
- * under `<dataRoot>/cost-index/`; nothing in Electron main writes there and
- * main has no in-process fallback. Main calls these operations:
- * - the reads (`core.cost.{scope,chat,pipelineRun}.get`, the same operations
- *   the read-only daemon reads served) and `core.cost.index.refresh`;
- * - the archive lifecycle: archive, resume, restore and retire, each of which
- *   schedules its own refresh (Ruling 15:13 b: no notify operation);
- * - `core.cost.retained.get` for the archive list and disk-usage line,
- *   `core.cost.auditDay.seal` for audit retention, and the watched scopes and
- *   `core.cost.updates` stream for the panels.
- */
-
-/** The grants Electron main's cost connection holds. */
 export const CORE_COST_INDEX_CALLER_GRANTS = [
   COST_GRANTS.read,
   COST_GRANTS.index,
@@ -113,7 +97,6 @@ const FAILURES: Record<
   },
 };
 
-/** A content-free refusal; messages never name a path or an ID. */
 export function costFailure(
   reason: FailureReason,
   retry: 'never' | 'same_request' | 'same_idempotency_key' = 'never',
@@ -174,13 +157,10 @@ export interface DaemonCostIndex {
   readonly module: RuntimeModule;
   readonly store: CostIndexStore;
   readonly host: DaemonCostIndexHost;
-  /** Imports legacy folders once, then starts the scheduler and collector. */
   start(): Promise<void>;
-  /** Stops every timer; the files stay as they are. */
   dispose(): void;
 }
 
-/** The watcher namespace of one caller, so it only adds and drops its own. */
 function watcherPrefix(clientInstanceId: string | undefined): string {
   return `${clientInstanceId ?? 'anonymous'}\u0000`;
 }
@@ -199,7 +179,6 @@ export function createDaemonCostIndex(
 
   const warn = (message: string, error?: unknown): void => {
     options.log?.warn(message, {
-      // The error's name only: messages can carry host paths.
       kind: error instanceof Error ? error.name : typeof error,
     });
   };
@@ -226,8 +205,6 @@ export function createDaemonCostIndex(
       try {
         await importLegacyCost(host, options.dataRoot, now);
       } catch (error) {
-        // No marker is written, so the next start imports again. What was
-        // not copied is rebuilt from the audit where it is still kept.
         warn('Legacy cost import failed; the next start retries', error);
       }
       if (disposed) return;
@@ -252,7 +229,6 @@ export function createDaemonCostIndex(
     return started;
   };
 
-  /** Every operation waits for the import, so it never reads a half-copied root. */
   const ready = async (): Promise<void> => {
     await start();
   };
@@ -370,8 +346,6 @@ export function createDaemonCostIndex(
           const captured = await host.withRetainedLock(
             retained,
             async (): Promise<boolean> => {
-              // Main may refuse an archive after cost capture, then reuse
-              // the container ID. Only a committed incarnation owns its copy.
               const manifest = await host.readManifest(
                 params.projectId,
                 params.containerId,
@@ -414,8 +388,6 @@ export function createDaemonCostIndex(
             params.containerId,
           );
           if (!(await present(source))) {
-            // Archived before the move and not imported yet: read the legacy
-            // copy in place; it is never written.
             source = join(
               await host.containerDir(params.projectId, params.containerId),
               'cost',
@@ -463,8 +435,6 @@ export function createDaemonCostIndex(
       },
       streams: {
         'core.cost.updates': (_params, context, sink) => {
-          // Electron main follows this stream from its start: the index
-          // starts with it, never in a daemon no main attached to.
           void start();
           const prefix = watcherPrefix(context.caller.clientInstanceId);
           const unsubscribe = onCostUpdated((event): void => {
@@ -475,7 +445,6 @@ export function createDaemonCostIndex(
           });
           return Promise.resolve((): void => {
             unsubscribe();
-            // A closed stream is a gone view host: its watches go with it.
             dropCostScopeWatches(prefix);
           });
         },

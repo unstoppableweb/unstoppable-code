@@ -43,45 +43,16 @@ import {
   type HookSourceLayerRead,
 } from './hook-sources';
 
-/*
- * CAN-9076 / CAN-9910: the daemon's read-only host for
- * `core.initiatedWork.source.get` and `core.initiatedWork.source.list`.
- * It reads the layers Electron main reads for the same target (apps/desktop-app
- * main canopy-runtime/core-initiated-work-source-adapter.ts and
- * lib/hook-resolver.ts): the W5 workspace manifest, normalized as main
- * normalizes it, and the canopy.json of the checkout, the project root
- * baseline and the repository entry. It never writes: when a list caller asks
- * with `bindOrganizationHooks: true` and an organization-owned workspace has
- * unbound source hooks, the host refuses with
- * `core.initiatedWork.source.bindingPending` so the desktop W5 owner can bind
- * once and re-read from the daemon.
- */
-
-/** The grants a daemon client needs for the hook source read. */
 export const CORE_INITIATED_WORK_SOURCE_CALLER_GRANTS = [
   CORE_INITIATED_WORK_SOURCE_GRANTS.read,
 ] as const;
 
 export interface DaemonHookSourceHostOptions {
-  /** The canonical data root the daemon serves. */
   dataRoot: string;
   canopyJson: CanopyJsonSourcePort;
-  /** The manifest normalizer Electron main reads the workspace config with. */
   normalizer: WorkspaceConfigNormalizer;
-  /** Normalizes resolved repo source hooks when checking organization bindings. */
   normalizeHookInputMap?: WorkspaceConfigNormalizerPort['normalizeHookInputMap'];
-  /**
-   * The reference checkout of a configured source path: the work tree of its
-   * Git common directory. Without it, or when it fails, the configured path.
-   */
   repoRoot?: ReferenceRepoRoot;
-  /**
-   * Wait for both canopy.json reads of a workspace repository so an unsafe
-   * candidate refuses as `unsafeConfig` over a malformed sibling. Only for a
-   * host whose `canopyJson` never blocks (the source read's bounded reader):
-   * legacy callers (hook config, hook runs) keep failing on the first error
-   * without waiting for the other read.
-   */
   settleManifestReads?: boolean;
 }
 
@@ -94,7 +65,6 @@ function organizationHookBindingPending(): CanopyOperationError {
   });
 }
 
-/** A canopy.json the daemon could not read or validate, with its message. */
 export class DaemonHookSourceConfigurationError extends Error {
   constructor(message: string) {
     super(message);
@@ -102,7 +72,6 @@ export class DaemonHookSourceConfigurationError extends Error {
   }
 }
 
-/** The workspace has no repository with this id, as main words it. */
 export class DaemonHookSourceRepoNotFoundError extends Error {
   constructor(workspaceId: string, repoId: string) {
     super(`Repo ${repoId} not found in project ${workspaceId}`);
@@ -110,12 +79,6 @@ export class DaemonHookSourceRepoNotFoundError extends Error {
   }
 }
 
-/**
- * A daemon refusal as it may cross the wire: typed refusals keep their kind,
- * code, message and retry but never `details`, and an untyped failure answers
- * with a fixed `internal` message instead of the runtime's diagnostic frames
- * and absolute daemon paths. The original stays the runtime cause.
- */
 export function redactHookSourceWireError(
   error: unknown,
 ): CanopyOperationError {
@@ -152,7 +115,6 @@ export function createDaemonHookSourceHost(
     ).config;
   }
 
-  /** A checkout under the root the workspace's manifest records. */
   function worktreeDir(
     config: WorkspaceConfigFile,
     workspaceId: string,
@@ -167,7 +129,6 @@ export function createDaemonHookSourceHost(
     );
   }
 
-  /** The first existing candidate; an invalid one refuses with its message. */
   async function readCanopyJson(
     dirPath: string,
   ): Promise<CanopyJsonScriptsView | null> {
@@ -276,9 +237,6 @@ export function createDaemonHookSourceHost(
     );
   }
 
-  // The daemon stays read-only: when `bindOrganizationHooks` is requested for
-  // an organization-owned workspace whose source hooks need binding, refuse
-  // with `bindingPending` so the desktop W5 owner binds once and re-reads.
   function read(
     layers: HookSourceLayerInputs<HookAction>,
     config: WorkspaceConfigFile,
@@ -341,7 +299,6 @@ export function createDaemonHookSourceHost(
   };
 }
 
-/** `core.initiatedWork.source.get` and `.list` over the daemon's read-only host. */
 export function createCoreInitiatedWorkSourceReadModule(
   host: CoreHookSourceHost<HookAction>,
 ): RuntimeModule {

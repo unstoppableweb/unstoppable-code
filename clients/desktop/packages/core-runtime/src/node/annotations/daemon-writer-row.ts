@@ -11,18 +11,10 @@ import {
   type WorkspaceFileRead,
 } from '../workspace/read-formats';
 
-/*
- * Whether the daemon is file_annotations' writer on a host (CAN-4735). Outside
- * the annotation host, so presence and interface code can ask without
- * importing it.
- */
-
-/** Where the daemon writes annotations once the rows name it. */
 export const DAEMON_ANNOTATION_WRITE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
 
-/** Whether `ownership` makes the daemon file_annotations' writer on `os`. */
 export function isDaemonAnnotationsWriter(
   ownership: readonly StorageOwnershipRow[],
   os: PlatformOperatingSystem,
@@ -33,13 +25,6 @@ export function isDaemonAnnotationsWriter(
   );
 }
 
-/**
- * Whether the daemon serves a scope's annotations at all: a saved project's
- * own scope, listed in the workspace index. A Bot's, the app's own and an
- * unlisted scope stay with Electron main for reads and writes alike, and the
- * owner flip leaves their state files at version 1, so each file keeps one
- * writer.
- */
 export function isDaemonAnnotationScope(
   projectId: string,
   indexed: boolean,
@@ -47,13 +32,6 @@ export function isDaemonAnnotationScope(
   return indexed && !isReservedProjectId(projectId);
 }
 
-/**
- * Where the daemon's scope reader places a project in the workspace index
- * (`readFilesystemWorkspaceIndexEntry`), so main and the daemon never
- * disagree: `served`; `unlisted`; or `refused`, when a row it can't read may
- * be the project's (one with its id or with none) or the project is listed
- * twice.
- */
 type IndexedProject = 'served' | 'unlisted' | 'refused';
 
 function isMissingEntry(error: unknown): boolean {
@@ -65,16 +43,6 @@ function isMissingEntry(error: unknown): boolean {
   );
 }
 
-/**
- * Places each project in `<dataRoot>/workspaces/index.json` as the daemon's
- * scope reader does. Both `workspaces` and `index.json` are checked with
- * `lstat` before opening (covering Windows where `O_NOFOLLOW` is absent),
- * opened without following a final link on POSIX, and verified by `dev`/`ino`
- * on the open handle so nothing swaps them between the check and the read. A
- * missing index lists none. A link, anything but a regular file or an
- * unreadable index is `undefined`: the owner flip stops, and Electron main
- * sends a write to the daemon.
- */
 export async function readIndexedProjects(
   dataRoot: string,
 ): Promise<((projectId: string) => IndexedProject) | undefined> {

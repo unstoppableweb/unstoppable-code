@@ -17,16 +17,10 @@ import { sendToWebContents } from '../lib/web-contents-send';
 import { validateId } from '../lib/validation';
 import { registerIpcHandler } from './register';
 
-/**
- * The organization layer a chat of `projectId`/`worktreeId` inherits, as its
- * turn resolves it (CAN-6237): the same read, cache and account binding, so
- * the composer and the pickers show what the turn loads.
- */
 export async function readOrganizationLayerView(
   projectId: string,
   worktreeId: string,
 ): Promise<OrganizationLayerView | null> {
-  // App-managed surfaces take no workspace layers.
   if (!chatSurfaceUsesGlobalPluginDefaults(projectId)) return null;
   const target = { projectId, worktreeId };
   const layer = await organizationLayerForWorkspace(

@@ -126,9 +126,7 @@ function createEntryId(now: number): string {
     if (typeof crypto !== 'undefined' && crypto.randomUUID) {
       return crypto.randomUUID();
     }
-  } catch {
-    // Use a local fallback when the platform UUID provider is unavailable.
-  }
+  } catch {}
 
   return `repeat-task-${now.toString(36)}-${Math.random().toString(36).slice(2)}`;
 }

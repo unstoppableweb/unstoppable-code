@@ -1,8 +1,3 @@
-// Golden: every Antigravity launch prefers the managed copy whose sha256
-// matches the pinned manifest, then ANTIGRAVITY_EXECUTABLE, then a PATH
-// `agy`/`antigravity`. A tampered managed copy is skipped, never launched.
-// Signature and version checks run downstream in verifyAntigravityExecutable
-// (runtime-integrity.test.ts), so these cases stop at resolution.
 import { createHash } from 'node:crypto';
 import {
   mkdirSync,
@@ -32,9 +27,6 @@ jest.mock('@canopy/desktop-shared/node/acp', () => ({
 
 let mockArtifact: AntigravityRuntimeArtifact | undefined;
 
-// The test controls the pinned executableSha256, and whether the host has a
-// pin at all, through one fixture: the support check and the managed lookup
-// must agree, as they do in production.
 jest.mock('../runtime-artifacts', () => {
   const actual = jest.requireActual<typeof RuntimeArtifacts>(
     '../runtime-artifacts',
@@ -50,7 +42,6 @@ jest.mock('../runtime-artifacts', () => {
   };
 });
 
-/** Every full read and hash of an executable, so a case can count them. */
 let digestChecks: string[] = [];
 
 jest.mock('../../managed-runtime/verification', () => {
@@ -68,14 +59,12 @@ jest.mock('../../managed-runtime/verification', () => {
   };
 });
 
-// Each case names the host operating system.
 let mockOperatingSystem = 'darwin';
 jest.mock('@canopy/core-platform', () => ({
   ...jest.requireActual<typeof CorePlatform>('@canopy/core-platform'),
   hostPlatformOperatingSystem: (): string => mockOperatingSystem,
 }));
 
-// The login-shell PATH would find a developer's own agy; each case owns PATH.
 jest.mock('@canopy/desktop-shared/pipelines/config-paths', () => ({
   ...jest.requireActual<typeof ConfigPaths>(
     '@canopy/desktop-shared/pipelines/config-paths',
@@ -224,9 +213,6 @@ describe('Antigravity executable resolution', () => {
   posixIt(
     'hashes a Linux managed copy once across resolution and launch checks',
     async () => {
-      // Resolution and the pre-spawn check verify the same pinned digest on
-      // Linux, so they share one verdict per file identity. Every turn opens
-      // a runtime; only a changed file is read and hashed again.
       mockOperatingSystem = 'linux';
       const managed = managedCopy();
       for (const turn of [1, 2]) {

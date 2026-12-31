@@ -3,7 +3,6 @@ import { Notice, NoticeButton } from '@canopy/ui-shared/components';
 import { SkillIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { CapabilityGate } from './CapabilityGate';
 
-/** Copy for repeat-task skill suggestions; the Notice gallery quotes it. */
 export const SKILL_SUGGESTION_COPY = {
   title: (count: number): string =>
     `You've asked for this ${count} ${count === 1 ? 'time' : 'times'}`,
@@ -30,19 +29,10 @@ export interface SkillSuggestionBannerProps {
   readonly chainSkills?: readonly string[];
   readonly onCreate: () => void;
   readonly onDismiss: () => void;
-  /**
-   * Don't show again: retires skill suggestions as a category (CAN-4343).
-   * Omitted where the host keeps no suggestion preferences.
-   */
   readonly onDismissForever?: () => void;
-  /** Disables the actions while a resolution is in flight. */
   readonly busy?: boolean;
 }
 
-/**
- * The composer banner offering to turn a repeated request into a skill
- * (CAN-385). The host decides when it shows; this only renders it.
- */
 export function SkillSuggestionBanner({
   count,
   kind,

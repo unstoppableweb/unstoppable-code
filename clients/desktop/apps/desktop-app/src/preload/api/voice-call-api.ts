@@ -11,10 +11,6 @@ import {
 } from '@canopy/desktop-shared/voice-call/media-channels';
 import type { VoiceLocalRequest } from '@canopy/desktop-shared/voice-call/local-call';
 
-/**
- * The `window.postMessage` type that hands the speech workers' two ports to
- * the page; a preload cannot pass MessagePorts through contextBridge.
- */
 export const VOICE_CALL_PORTS_MESSAGE = 'canopy-voice-call-ports';
 
 const CALL_ID = /^[A-Za-z0-9_-]{16,64}$/u;
@@ -29,18 +25,12 @@ export function createVoiceCallApi(
   const request = (body: VoiceLocalRequest): Promise<unknown> =>
     ipcRenderer.invoke(IPC_CHANNELS.voiceCallLocal, body);
 
-  // The ports arrive with a media message; forward them to this window's
-  // page, which is the only listener for this message type. Only while
-  // the page listens for media commands, so a window (or a build) without
-  // voice mode never forwards anything.
   const forwardPorts = (event: IpcRendererEvent, message: unknown): void => {
     if (
       isRecord(message) &&
       message.type === 'ports' &&
       event.ports.length === 2
     )
-      // To this same window only; a file:// page has an opaque origin, so
-      // the target is `*` and the page checks the message's source.
       window.postMessage({ type: VOICE_CALL_PORTS_MESSAGE }, '*', [
         ...event.ports,
       ]);

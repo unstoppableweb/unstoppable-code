@@ -18,12 +18,6 @@ import {
 } from '@/lib/relatedCapabilities';
 import type { PipelineCapabilityRefsEntry } from '@canopy/execution-engine/types/pipeline';
 
-/**
- * Fetch the per-pipeline capability summaries, including project-local
- * pipelines when a worktree cwd is known. Fail-soft: any IPC failure
- * (including a missing preload bridge in tests) resolves to an empty list so
- * the sections fall back to their empty states.
- */
 function usePipelineCapabilityRefs(cwd?: string): {
   entries: PipelineCapabilityRefsEntry[];
   loading: boolean;
@@ -32,8 +26,6 @@ function usePipelineCapabilityRefs(cwd?: string): {
   const [loading, setLoading] = useState(true);
   useEffect(() => {
     let cancelled = false;
-    // Reset on cwd change so a worktree switch can't leave stale project
-    // pipelines (or a stale filePath paired with the new cwd) on screen.
     setEntries([]);
     setLoading(true);
     void (async (): Promise<void> => {
@@ -45,7 +37,6 @@ function usePipelineCapabilityRefs(cwd?: string): {
           setEntries(result.data.pipelines);
         }
       } catch {
-        // Sections fall back to their empty states.
       } finally {
         if (!cancelled) {
           setLoading(false);
@@ -61,27 +52,14 @@ function usePipelineCapabilityRefs(cwd?: string): {
 
 interface CapabilityRelatedSectionsProps {
   subject: CapabilitySubject;
-  /** Unified Plugins-page entry id for the current subject. */
   subjectEntryId?: string;
-  /** Called before navigating to another page so the host can close itself. */
   onBeforeNavigate?: () => void;
-  /** Open another capability entry in the host's detail stack. */
   onOpenEntry?: (entryId: string) => void;
-  /** Host-owned pipeline navigation that can preserve its full detail stack. */
   onOpenPipeline?: (link: PipelineEditDeepLink) => void;
-  /** Remove standalone spacing when the host already owns section rhythm. */
   flush?: boolean;
   presentation?: 'cards' | 'list';
 }
 
-/**
- * "Related pipelines" and "Related skills and plugins" sections for a skill
- * or plugin detail surface (CAN-2382). Related pipelines come from declared
- * `plugin_collections` refs resolved against the installed catalog; related
- * capabilities come from catalog metadata (containment, source, category,
- * marketplace). Self-fetching so hosts only supply the subject and
- * navigation callbacks.
- */
 export function CapabilityRelatedSections({
   subject,
   subjectEntryId,
@@ -92,8 +70,6 @@ export function CapabilityRelatedSections({
   presentation = 'cards',
 }: CapabilityRelatedSectionsProps): JSX.Element {
   const cwd = useActiveWorktreeCwd();
-  // New Customize lists related skills and plugins in the page's shared
-  // Related section; this keeps the workflows that use the item.
   const discoveryEnabled = useCustomizeDiscoveryEnabled();
   const { entries, loading: refsLoading } = usePipelineCapabilityRefs(cwd);
   const { marketplaces, loading: marketplacesLoading } =
@@ -104,8 +80,6 @@ export function CapabilityRelatedSections({
     (s) => s.openPluginsNavigation,
   );
 
-  // Hosts pass `subject` as an inline literal; key the memos on its value so
-  // unrelated host re-renders don't recompute the matching passes.
   const subjectValueKey =
     subject.kind === 'skill'
       ? `skill:${subject.sourceId}:${subject.skillName}`
@@ -143,8 +117,6 @@ export function CapabilityRelatedSections({
     [stableSubject, skills, marketplaces],
   );
 
-  // A compact list states a reason every row shares once, under the title,
-  // instead of repeating it on each row.
   const sharedReason = (
     reasons: readonly (string | undefined)[],
   ): string | undefined =>
@@ -211,7 +183,6 @@ export function CapabilityRelatedSections({
           testId="related-capabilities-section"
           items={relatedCapabilities.map((item) => ({
             key: item.key,
-            // The list's display name, so a related row reads like its row.
             title: marketplaceTitleCase(item.title),
             subtitle: item.subtitle,
             badge: item.kind === 'skill' ? 'Skill' : 'Plugin',
@@ -223,8 +194,6 @@ export function CapabilityRelatedSections({
                 return;
               }
               onBeforeNavigate?.();
-              // Hosts without a detail stack still get a Back path: the
-              // source entry seeds the Plugins-page stack.
               openPluginsNavigation({
                 kind: 'entry-detail',
                 entryId: item.entryId,

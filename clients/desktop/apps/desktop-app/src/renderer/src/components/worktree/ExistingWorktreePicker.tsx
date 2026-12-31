@@ -31,11 +31,6 @@ interface ExistingWorktreePickerProps {
   onSearchQueryChange: (value: string) => void;
 }
 
-/**
- * `busyReason` covers main-process-detectable states; the both-dirty overlap
- * conflict is derived here so the same payload also feeds the warning area
- * for one-side-dirty overlaps.
- */
 export function getCandidateDisabledReason(
   candidate: ExistingWorktreeJoinCandidate,
 ): string | null {
@@ -59,8 +54,6 @@ export function getCandidateDisabledReason(
       .map((overlap) => overlap.repoName)
       .join(', ')}. Commit or discard changes on one side first.`;
   }
-  // No-op join: the target brings in no new repos and loses every overlap
-  // (its checkouts are all clean and left behind), so nothing would merge.
   if (
     !candidate.addsNewRepo &&
     candidate.repoOverlaps.length > 0 &&
@@ -71,12 +64,6 @@ export function getCandidateDisabledReason(
   return null;
 }
 
-/**
- * Per-repo warnings for a joinable candidate: which side's changes will be
- * kept when exactly one side is dirty, or which clean branch is left behind
- * when both sides are clean but on different branches. Both-dirty overlaps
- * are covered by `getCandidateDisabledReason` and emit no warning here.
- */
 export function getCandidateWarnings(
   candidate: ExistingWorktreeJoinCandidate,
 ): string[] {
@@ -102,12 +89,6 @@ export function getCandidateWarnings(
   return warnings;
 }
 
-/**
- * Condensed joinable-worktree picker: candidates grouped under non-selectable
- * workspace headers, exactly one selectable at a time. Selection and search
- * are fully controlled by the parent modal. Busy/conflicted rows are disabled
- * with a tooltip explaining why.
- */
 export function ExistingWorktreePicker({
   groups,
   selected,
@@ -116,15 +97,9 @@ export function ExistingWorktreePicker({
   onSearchQueryChange,
 }: ExistingWorktreePickerProps): JSX.Element {
   const getDisplayName = useBranchDisplayStore((s) => s.getDisplayName);
-  // Subscribe to version so we re-render when mappings change
-  // (getDisplayName is a stable function ref on its own)
   const mappingsVersion = useBranchDisplayStore((s) => s.mappingsVersion);
-  // Diff stats for candidate worktrees are already computed and cached by the
-  // sidebar (these worktrees render there too), keyed by `${projectId}/${id}`.
-  // Reuse that cache instead of recomputing per-candidate git stats backend-side.
   const diffStats = useProjectsStore((s) => s.diffStats);
   const projects = useProjectsStore((s) => s.projects);
-  // Per-workspace expand/collapse state; all groups start expanded.
   const [collapsedWorkspaceIds, setCollapsedWorkspaceIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
@@ -145,7 +120,6 @@ export function ExistingWorktreePicker({
     if (!normalized) return groups;
     const result: ExistingWorktreeJoinWorkspaceGroup[] = [];
     for (const group of groups) {
-      // A workspace-name match keeps the whole group.
       if (group.workspaceName.toLowerCase().includes(normalized)) {
         result.push(group);
         continue;
@@ -240,8 +214,6 @@ export function ExistingWorktreePicker({
                               candidate.worktreeId,
                             )
                           ];
-                        // Match the main worktree list: hide the badge entirely when
-                        // there are no line changes instead of showing "+0 -0".
                         const hasLineChanges =
                           candidateStats !== undefined &&
                           candidateStats.insertions + candidateStats.deletions >

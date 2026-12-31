@@ -82,7 +82,6 @@ interface CloneJobRowProps {
 function CloneJobRow({ job, now }: CloneJobRowProps): JSX.Element {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<InlineFailure | null>(null);
-  // The row action that failed, so Try again repeats it.
   const [failedAction, setFailedAction] = useState<
     (() => Promise<void>) | null
   >(null);
@@ -217,11 +216,6 @@ function CloneJobRow({ job, now }: CloneJobRowProps): JSX.Element {
   );
 }
 
-/**
- * Progress dialog for Add project clones handed to the sidebar. Always
- * mounted in the main window: it also mirrors main's clone jobs into the
- * store and announces background outcomes while the dialog is closed.
- */
 export function CloneProgressModal(): JSX.Element | null {
   const jobs = useCloneJobsStore((state) => state.jobs);
   const isOpen = useCloneJobsStore((state) => state.isOpen);
@@ -263,7 +257,6 @@ export function CloneProgressModal(): JSX.Element | null {
         );
       })
       .catch((error: unknown): void => {
-        // The subscription above still delivers every later change.
         reportClientAppError(error);
       });
     return (): void => {

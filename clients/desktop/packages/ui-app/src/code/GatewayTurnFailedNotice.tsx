@@ -13,7 +13,6 @@ import {
   REPLAY_MASK_CLASS,
 } from '@canopy/ui-shared/lib/replay-privacy';
 
-/** The failure facts the notice states; the host keeps the event's identity. */
 export type GatewayTurnFailedNoticeFailure = Omit<
   GatewayTurnFailure,
   'turnUserMessageId' | 'gatewayOrganizationId'
@@ -21,14 +20,11 @@ export type GatewayTurnFailedNoticeFailure = Omit<
 
 export interface GatewayTurnFailedNoticeRetry {
   readonly onRetry: () => void;
-  /** The retry is being sent: every other action waits. */
   readonly inFlight: boolean;
-  /** Why Try again can't run now, shown as its tooltip. */
   readonly unavailableReason?: string;
 }
 
 export interface GatewayTurnFailedNoticeResume {
-  /** From `resumeAtLabel`, the usage-limit notice's own words. */
   readonly label: string;
   readonly onResume: () => void;
   readonly inFlight?: boolean;
@@ -39,17 +35,10 @@ export interface GatewayTurnFailedNoticeProps {
   readonly failure: GatewayTurnFailedNoticeFailure;
   readonly onDismiss: () => void;
   readonly retry?: GatewayTurnFailedNoticeRetry;
-  /** Opens the host's provider choice; omitted where none is wired. */
   readonly onChooseProvider?: () => void;
-  /** Only while an earlier usage limit is active and resume is allowed. */
   readonly resume?: GatewayTurnFailedNoticeResume;
 }
 
-/**
- * What the notice may claim about delivery, from the evidence table in the
- * CAN-9268 plan. Only a confirmed local refusal with no dispatch says nothing
- * was sent; anything uncertain makes no delivery claim at all.
- */
 function gatewayTurnFailedCopy(
   failure: GatewayTurnFailedNoticeFailure,
   name: ReactNode,
@@ -75,13 +64,6 @@ function gatewayTurnFailedCopy(
   }
 }
 
-/**
- * A gateway-routed turn failed (CAN-9268): names the gateway, says only what
- * the delivery evidence supports, and offers the ways forward. The provider's
- * own error text stays behind Details, collapsed, and out of session replay.
- * Host state (which turn, retry eligibility, the provider dialog) stays with
- * the host; this renders what it is handed.
- */
 export function GatewayTurnFailedNotice({
   failure,
   onDismiss,
@@ -89,7 +71,6 @@ export function GatewayTurnFailedNotice({
   onChooseProvider,
   resume,
 }: GatewayTurnFailedNoticeProps): JSX.Element {
-  // A gateway's name is user-written: replay keeps its shape, not its words.
   const name = <span className={REPLAY_MASK_CLASS}>{failure.gatewayName}</span>;
   const copy = gatewayTurnFailedCopy(failure, name);
   const retrying = retry?.inFlight === true;

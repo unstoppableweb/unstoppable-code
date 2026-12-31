@@ -5,23 +5,14 @@ import type {
 import type { PreparedNativeArtifact } from './authorization';
 import { isCanonicalWindowsSid } from '../local-authority';
 
-/**
- * Trusted compiled identity only (V-3/V-6); never protocol or environment
- * inputs. The one runtime input is the install-time selection file in the
- * secure root (CAN-10781): an explicit Linux opt-in, never a fallback.
- */
 export interface SecretProtectionOptions {
   readonly os: string;
-  /** Compatibility input only; a pathname never authorizes a load. */
   readonly nativePath?: string;
   readonly preparedNative?: PreparedNativeArtifact;
   readonly brandId: string;
-  /** Optional host application identity validation for the Windows candidate. */
   readonly applicationId?: string;
-  /** Required on Windows; independently observed by the host and checked against TokenUser. */
   readonly windowsPrincipalSid?: string;
   readonly build: BrandReleaseFlavor | 'dev';
-  /** Derived from canonical data root, brand and principal by local-authority. */
   readonly authorityId: string | undefined;
 }
 

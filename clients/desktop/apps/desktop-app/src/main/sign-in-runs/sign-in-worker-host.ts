@@ -16,13 +16,8 @@ export interface SignInLaunchOutcome {
   status: 'succeeded' | 'failed' | 'cancelled';
   exitCode: number | null;
   signal: string | null;
-  /**
-   * `required` when the account still needs the daemon's check (Codex,
-   * CAN-9909 codex-login flip): the provider step ended, whatever its status.
-   */
   verification?: 'none' | 'required';
 }
-// Only a terminal launch gets this port. Terminal bytes stay behind apply.
 export type SignInTerminalControl = (
   request: { length: number } | { cols: number; rows: number },
   stillOwned: () => boolean,
@@ -97,9 +92,6 @@ export const desktopSignInWorker: SignInExecutionWorker = {
     const effects = providerCredentialEffects(params.provider, os);
     if (signal.aborted)
       return result(params, effects, { status: 'cancelled', ...notLaunched });
-    // CAN-9909 codex-login and auth-terminal flip: core-daemon owns every
-    // provider's sign-in attempt and redeems this launch over its sign-in
-    // host channel; it fails closed with no in-process fallback.
     const route = await import('./daemon-sign-in-route');
     return route.runSignInOnDaemon(params, signal, staged);
   },

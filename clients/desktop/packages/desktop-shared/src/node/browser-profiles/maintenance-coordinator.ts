@@ -25,7 +25,6 @@ export interface BrowserMaintenanceAdapter {
     preview: BrowserClearPreview,
   ): Promise<{ retired: boolean; cleanupPending: boolean }>;
   profile(profileId: string): Promise<BrowserProfileRecord>;
-  /** Includes original task incarnation and independent allowClear. */
   authorize(
     profile: BrowserProfileRecord,
     actor: BrowserDataActor,
@@ -37,14 +36,11 @@ export interface BrowserMaintenanceAdapter {
   ): Promise<
     Pick<BrowserClearPreview, 'dataClasses' | 'cookieDomains' | 'contexts'>
   >;
-  /** Synchronous admission fence also consulted by existing-tab commands. */
   fence(profileId: string): void;
   unfence(profileId: string): void;
   drainCreations(profileId: string): Promise<void>;
   quiesce(preview: BrowserClearPreview): Promise<void>;
-  /** Trusted documents inspect every selected context before irreversible work. */
   verifySupported(preview: BrowserClearPreview): Promise<void>;
-  /** Rechecks actor/revision/generation under repository writer, invoking before releasing it. */
   invoke(
     preview: BrowserClearPreview,
     actor: BrowserDataActor,
@@ -53,14 +49,12 @@ export interface BrowserMaintenanceAdapter {
   ): Promise<{
     completion: Promise<{ storageGeneration: number; cleanupPending: boolean }>;
   }>;
-  /** Irreversible replay is authorized by the durable intent, never a newly focused task. */
   recover(
     preview: BrowserClearPreview,
     operationId: string,
   ): Promise<{ storageGeneration: number; cleanupPending: boolean }>;
   verifyCleared(preview: BrowserClearPreview): Promise<void>;
   rebind(preview: BrowserClearPreview, generation: number): Promise<void>;
-  /** Cleanup of control targets/network exemption happens before release. */
   release(preview: BrowserClearPreview): Promise<void>;
   resume(preview: BrowserClearPreview): Promise<void>;
 }
@@ -138,7 +132,6 @@ function hasErrnoCode(value: unknown): value is { code: string } {
   return isProfileRecord(value) && typeof value.code === 'string';
 }
 
-/** Main owns the injected adapter; this coordinator is never exposed as a caller-supplied capability. */
 export class BrowserMaintenanceCoordinator {
   private readonly queue: {
     jobId: string;
@@ -217,7 +210,6 @@ export class BrowserMaintenanceCoordinator {
         'recovery_required',
         'The browser preview contains invalid scope metadata. Original data was preserved.',
       );
-    // Semantic validation is repeated by adapter.scope/authorize before work.
     if (
       scopeFingerprint(
         {
@@ -380,7 +372,6 @@ export class BrowserMaintenanceCoordinator {
         'Browser data maintenance is shutting down.',
       );
     const previewPath = this.path(token);
-    // Durable job intent, rather than an expired preview file, authenticates replay.
     const prior = await this.jobs.getForExecution(operationId);
     if (prior) {
       this.validateRecord(prior.intent);
@@ -496,7 +487,6 @@ export class BrowserMaintenanceCoordinator {
         await this.validateCurrent(record, record.actor);
         await this.jobs.update(jobId, ['queued'], { status: 'running' });
       }
-      // Treat a partial quiescence failure as needing source reload too.
       quiesced = true;
       await this.adapter.quiesce(p);
       if (
@@ -522,9 +512,6 @@ export class BrowserMaintenanceCoordinator {
           record.actor,
           jobId,
           async () => {
-            // Adapter calls this after final authorization, inside the repository writer,
-            // immediately before native invocation/reset commit. An earlier permission
-            // denial must never become an authorization to replay after restart.
             await this.jobs.update(jobId, ['running'], {
               status: 'irreversible',
               cancellable: false,
@@ -537,7 +524,7 @@ export class BrowserMaintenanceCoordinator {
       const retirement = await this.adapter.retirement?.(p);
       if (retirement?.retired) {
         result.cleanupPending = retirement.cleanupPending;
-        quiesced = false; // Retired owners never reload. release still tears down the control.
+        quiesced = false;
       } else {
         if (p.operation.kind === 'site') await this.adapter.verifyCleared(p);
         await this.adapter.rebind(p, result.storageGeneration);
@@ -567,14 +554,12 @@ export class BrowserMaintenanceCoordinator {
               ? error.message
               : 'Browser data maintenance failed. Try again before using this profile.',
         });
-      if (irreversible) throw error; // Preserve admission fence until exact-generation recovery succeeds.
+      if (irreversible) throw error;
     } finally {
       if (!irreversible || complete) {
         if (quiesced && !complete) await this.releaseInterrupted(p, jobId);
         this.adapter.unfence(p.profileId);
         try {
-          // Browser admission is open for restoration, but another maintenance
-          // job must not capture a partially restored set of native views.
           if (quiesced) await this.adapter.resume(p);
         } finally {
           this.fenced.delete(p.profileId);
@@ -628,7 +613,7 @@ export class BrowserMaintenanceCoordinator {
       status: 'irreversible',
       retryable: false,
     });
-    this.fenced.delete(job.profileId); // Adapter admission remains paused throughout retry.
+    this.fenced.delete(job.profileId);
     this.enqueue(jobId, record.intent, true);
     return job;
   }
@@ -638,10 +623,8 @@ export class BrowserMaintenanceCoordinator {
       this.validateRecord(record.intent);
       if (record.irreversible) {
         this.adapter.fence(record.job.profileId);
-        // Admission is blocked before asynchronous replay starts.
         this.enqueue(record.job.jobId, record.intent, true);
       } else if (record.job.status === 'running') {
-        // No destructive invocation was authorized. Source pages may reload on demand.
         await this.jobs.update(record.job.jobId, ['running'], {
           status: 'interrupted',
           cancellable: false,
@@ -655,8 +638,6 @@ export class BrowserMaintenanceCoordinator {
   }
   async shutdown(): Promise<void> {
     this.stopping = true;
-    // Committed work must finish or retain its durable recovery fence. Pre-commit work
-    // observes stopping at its next boundary and never invokes a native clear.
     for (const entry of this.queue.splice(0))
       if (!entry.recovering)
         await this.jobs.cancel(entry.jobId, { kind: 'user' });

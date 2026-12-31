@@ -11,18 +11,14 @@ import {
 
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
-/** Host facts and effects for a revision 2 worktree add, in one repository. */
 export interface GitWorktreeModeAddPort extends GitWorktreeStartCommitPort {
   fetch(): Promise<void>;
   localBranchExists(branch: string): Promise<boolean>;
   remoteBranchExists(branch: string): Promise<boolean>;
   availableBranchName(branch: string): Promise<string>;
-  /** A full ref's commit, or undefined when Git has no such ref. */
   refTip(ref: string): Promise<string | undefined>;
-  /** The new checkout's symbolic HEAD, or null when it is detached. */
   readTargetHeadRef(): Promise<string | null>;
   readTrackingConfig(): Promise<string>;
-  /** Whether Git lists the target as a worktree and its `.git` exists. */
   targetExists(): Promise<boolean>;
   add(
     branch: string,
@@ -33,7 +29,6 @@ export interface GitWorktreeModeAddPort extends GitWorktreeStartCommitPort {
   removeTarget(): Promise<void>;
 }
 
-/** The branch a `-b` add made and the commit it made it at (CAN-10710). */
 interface MadeBranch {
   readonly name: string;
   readonly commit: string | undefined;
@@ -76,22 +71,14 @@ async function addFromStartPoint(
     },
     { branch: name, expectedTip, create: add },
   );
-  // The checkout verified the branch at the pinned commit.
   return { name, commit: expectedTip };
 }
 
-/**
- * Worktree create's revision 2 add modes, as the desktop's
- * `createWorktreeFromStartPoint` and `createWorktreeForExistingBranch` run
- * them, over a host port (CAN-9221).
- */
 export async function addGitWorktreeWithMode(
   port: GitWorktreeModeAddPort,
   branch: string,
   mode: WorkerGitWorktreeAddMode,
 ): Promise<WorkerGitWorktreeAdded> {
-  // Every `-b` add makes its branch (Git refuses one that exists); checking
-  // out an existing local branch does not (CAN-10536).
   if (mode.kind === 'startPoint') {
     const made = await addFromStartPoint(port, branch, mode.startPoint, {
       ...(mode.trackingRef !== undefined && {
@@ -107,7 +94,6 @@ export async function addGitWorktreeWithMode(
     const commit = await port.refTip(ref);
     if (commit === undefined || !OBJECT_ID.test(commit))
       throw new Error(`Branch "${branch}" was not found`);
-    // A local branch of the same name is a different identity; never attach it.
     if (await port.localBranchExists(branch))
       throw new Error(`Branch "${branch}" exists locally`);
     const made = await addFromStartPoint(port, branch, `${commit}^{commit}`, {

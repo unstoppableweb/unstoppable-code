@@ -4,29 +4,53 @@ import { randomUUID } from 'node:crypto';
 import type { LookupAddress } from 'node:dns';
 import { lookup } from 'node:dns/promises';
 import * as fs from 'node:fs/promises';
-import { request as httpRequest } from 'node:http';
+import { request as httpRequest, type Agent } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { BlockList, isIP, type LookupFunction } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import {
+  flattenMcpServerRows,
   mcpHttpAuthTargetKey,
+  mergeAccountMcpInventory,
+  NO_MCP_SERVER_VAULT_SLOTS,
   type McpHttpAuthHandler,
   type McpHttpAuthTarget,
   type McpServerConfigData,
   type McpServerData,
   type McpServerDefinitionData,
   type McpServerIndexEntry,
+  type McpServerVaultSlots,
 } from '@canopy/protocol/mcp-servers';
 import type {
   CatalogDetectedMcpServerInfo,
   CatalogMcpServerDetectedListResult,
   CatalogMcpServerDetectedSelections,
   CatalogMcpServerHealthCheckResult,
-  CatalogMcpServerStatusEntry,
+  CatalogMcpServerHealthReport,
+  CatalogMcpServerStatusListEntry,
   CatalogMcpServerTestConnectionResult,
   CatalogMcpServerToolsCacheEntry,
+  CanopyJsonValue,
+  McpAccountReauthReport,
 } from '@canopy/protocol/canopy-core';
 import type { PlatformOperatingSystem } from '../../platform/platform-services';
+import { directAgentFor } from '../direct-agent';
+import type {
+  McpOAuthAttachOptions,
+  McpOAuthDaemonEvent,
+  McpOAuthDeviceVerifyOutcome,
+} from '../mcp-oauth/daemon-custody';
+import {
+  McpOAuthAttachUnavailableError,
+  McpOAuthRefreshUnavailable,
+} from '../mcp-oauth/errors';
+import {
+  mcpOAuthAuthStatusForDefinition,
+  type McpOAuthStatusFacts,
+  type McpOAuthStatusSubject,
+} from '../mcp-oauth/status';
+import { mcpOAuthStatusBindingForDefinition } from '../mcp-oauth/subject';
+import { truncateMcpOAuthText } from '../mcp-oauth/text';
 import {
   computeMcpToolsSourceFingerprint,
   withoutLegacyMcpToolsCacheEntries,
@@ -41,10 +65,12 @@ import {
   type McpAccountProbeCustody,
   type McpAccountProbePort,
   type McpAccountProbeSend,
+  type McpAccountStatusRead,
 } from './mcp-account-probe';
 import {
   getMcpHttpAuthDefault,
   McpConfigNotFoundError,
+  McpServerSecretsUnavailableError,
   type McpProcessFileLock,
   type McpServerDiskRepository,
 } from './mcp-server-repository';
@@ -52,6 +78,7 @@ import {
   areMcpServerArgsSafe,
   isMcpServerCommandSafe,
   mcpServerCommandRefusalMessage,
+  mcpServerConfigHasAuthToken,
   SAFE_MCP_SERVER_ID_RE,
   sanitizeMcpServerEnvVars,
 } from './mcp-server-security';
@@ -268,6 +295,7 @@ interface PinnedRequestOptions {
   signal: AbortSignal;
   lookup: LookupFunction;
   autoSelectFamily: boolean;
+  agent: Agent;
 }
 
 function requestPinnedHttpResponse(
@@ -303,6 +331,7 @@ function requestPinnedHttpResponse(
       signal,
       lookup: pinnedLookup,
       autoSelectFamily: true,
+      agent: directAgentFor(url),
     };
     const req = (url.protocol === 'https:' ? httpsRequest : httpRequest)(
       url,
@@ -412,8 +441,6 @@ async function fetchWithSafeRedirects(
   safeTarget?: SafeHttpTarget,
   send?: McpAccountProbeSend,
 ): Promise<{ response: Response; endpoint: URL; target: SafeHttpTarget }> {
-  // CAN-10372: an account route is the host's own Cloud MCP proxy, reached
-  // by its credentialed transport, which refuses redirects.
   if (send) {
     let endpoint: URL;
     try {
@@ -559,9 +586,7 @@ function extractMatchingSseJsonRpc(
         }
       }
     }
-  } catch {
-    // Ignore non-JSON SSE events.
-  }
+  } catch {}
   return null;
 }
 
@@ -600,7 +625,6 @@ async function readSseJsonRpcResponse(
       let nextCursor: number;
       if (cr !== -1 && (lf === -1 || cr < lf)) {
         if (cr === buffer.length - 1 && !final) {
-          // Wait for the next chunk to tell CR apart from CRLF.
           break;
         }
         lineEnd = cr;
@@ -861,9 +885,7 @@ function parseMcpMessages(buffer: Buffer): {
       if (isRecord(parsed)) {
         messages.push({ message: parsed, bytes: end + 1 });
       }
-    } catch {
-      // Skip non-JSON-RPC log lines on stdout.
-    }
+    } catch {}
   }
   return { messages, remaining };
 }
@@ -943,13 +965,6 @@ function resolveHttpAuthHandlerForSelection(
   return { handler: defaultHandler, source: 'default' };
 }
 
-/**
- * CAN-9905 (CAN-5920 q-27): the host's resolved user environment for stdio
- * probes. Core-daemon's own PATH is system-only, so it looks the command up
- * on the user's PATH and builds the server env from an allowlist instead of
- * spreading its process env. Absent (Electron main), probes keep using the
- * process env.
- */
 export interface McpProbeUserEnvironment {
   findCommand(
     command: string,
@@ -959,53 +974,78 @@ export interface McpProbeUserEnvironment {
   ): Promise<Record<string, string>>;
 }
 
+export interface McpServerProbeOAuthPort {
+  attachReadsStore(
+    definition: McpServerDefinitionData,
+    config: McpServerConfigData,
+  ): boolean;
+  revisionOf(serverId: string, configId: string): Promise<string>;
+  statusFor(
+    items: readonly McpOAuthStatusSubject[],
+  ): Promise<readonly McpOAuthStatusFacts[]>;
+  attach(
+    definition: McpServerDefinitionData,
+    config: McpServerConfigData,
+    options?: McpOAuthAttachOptions,
+  ): Promise<McpServerDefinitionData>;
+}
+
+interface StoredSignInStatus {
+  readonly authStatus: CatalogMcpServerStatusListEntry['configs'][number]['authStatus'];
+  readonly canRefresh?: boolean;
+  readonly expiresAt?: string;
+  readonly authErrorRevision?: string;
+  readonly lastError?: string;
+  readonly secureStorageFailure?: CanopyJsonValue;
+}
+
+interface ProbeAttach extends McpOAuthAttachOptions {
+  readonly keepRefreshUnavailable?: boolean;
+}
+
 export interface McpServerProbeServiceOptions {
   readonly platform?: PlatformOperatingSystem;
   readonly withProcessFileLock?: McpProcessFileLock;
   readonly findAccountConnection?: FindMcpAccountConnection;
   readonly userEnvironment?: McpProbeUserEnvironment;
-  /**
-   * The host's Cloud MCP proxy access (CAN-10372). Without it, an
-   * account-handler server is refused, never probed at its raw upstream.
-   */
   readonly accountMcpProbe?: McpAccountProbePort;
+  readonly oauth?: McpServerProbeOAuthPort;
 }
 
-/** A server file as a probe read it, with the routing it resolves to. */
+function withTokenPresence(
+  config: McpServerConfigData,
+  vaultSlots: McpServerVaultSlots,
+): McpServerConfigData {
+  return !config.authToken && mcpServerConfigHasAuthToken(config, vaultSlots)
+    ? { ...config, authToken: 'set' }
+    : config;
+}
+
 interface RoutedServer {
   readonly server: McpServerData;
+  readonly vaultSlots: McpServerVaultSlots;
   readonly indexEntry?: Pick<
     McpServerIndexEntry,
     'scope' | 'authHandler' | 'accountConnectionId'
   >;
-  /** HTTP servers only. */
   readonly handler?: McpHttpAuthHandler;
 }
 
 interface ResolvedProbeDefinition {
-  /** The definition and config as the file holds them: what fingerprints hash. */
   baseDefinition: McpServerDefinitionData;
   baseConfig?: McpServerConfigData;
+  baseVaultSlots?: McpServerVaultSlots;
   definition: McpServerDefinitionData;
   envVars: Record<string, string>;
   config?: McpServerConfigData;
   send?: McpAccountProbeSend;
-  /**
-   * The account and credential generation an account route was resolved
-   * under: its health's owner, and the custody its result must still match.
-   */
   probedCustody?: McpAccountProbeCustody;
-  /** The account connection an account route probes. */
   accountConnectionId?: string;
-  /** That connection's settings revision, as the route read them. */
   accountConnectionRevision?: string;
+  handler?: McpHttpAuthHandler;
 }
 
 export class McpServerProbeService {
-  /**
-   * `accountId` tags an account-handler probe's result (CAN-10372); see
-   * {@link accountEntryVisible}.
-   */
   private readonly endpointHealth = new Map<
     string,
     {
@@ -1014,12 +1054,15 @@ export class McpServerProbeService {
     }
   >();
   private readonly endpointHealthGenerations = new Map<string, number>();
+  private readonly healthClearedAt = new Map<string, number>();
+  private allHealthClearedAt = -Infinity;
   private toolsCacheQueue: Promise<void> = Promise.resolve();
   private readonly platform: PlatformOperatingSystem;
   private readonly withProcessFileLock: McpProcessFileLock | undefined;
   private readonly findAccountConnection: FindMcpAccountConnection | undefined;
   private readonly userEnvironment: McpProbeUserEnvironment | undefined;
   private readonly accountMcpProbe: McpAccountProbePort | undefined;
+  private readonly oauth: McpServerProbeOAuthPort | undefined;
 
   constructor(
     private readonly repository: McpServerDiskRepository,
@@ -1030,6 +1073,71 @@ export class McpServerProbeService {
     this.findAccountConnection = options?.findAccountConnection;
     this.userEnvironment = options?.userEnvironment;
     this.accountMcpProbe = options?.accountMcpProbe;
+    this.oauth = options?.oauth;
+  }
+
+  healthStatus(serverId: string): string | undefined {
+    const recorded = this.endpointHealth.get(serverId);
+    return recorded && recorded.accountId === undefined
+      ? recorded.result.status
+      : undefined;
+  }
+
+  private async attachOAuth(
+    definition: McpServerDefinitionData,
+    config: McpServerConfigData,
+    attach: ProbeAttach | undefined,
+  ): Promise<McpServerDefinitionData> {
+    if (!this.oauth) return definition;
+    try {
+      return await this.oauth.attach(definition, config, attach);
+    } catch (error) {
+      if (
+        error instanceof McpOAuthRefreshUnavailable &&
+        !attach?.keepRefreshUnavailable
+      )
+        throw new McpOAuthAttachUnavailableError();
+      throw error;
+    }
+  }
+
+  private async toolsCacheRevision(
+    serverId: string,
+    definition: McpServerDefinitionData,
+    config: McpServerConfigData,
+    vaultSlots: McpServerVaultSlots,
+    handler: McpHttpAuthHandler,
+    observed?: string,
+  ): Promise<string> {
+    if (
+      !this.oauth ||
+      handler !== 'canopy' ||
+      !this.oauth.attachReadsStore(
+        definition,
+        withTokenPresence(config, vaultSlots),
+      )
+    )
+      return 'missing';
+    if (observed !== undefined) return observed;
+    try {
+      return await this.oauth.revisionOf(serverId, config.id);
+    } catch {
+      throw new McpOAuthAttachUnavailableError();
+    }
+  }
+
+  private async attachedCredentialCurrent(
+    serverId: string,
+    configId: string | undefined,
+    observed: string | undefined,
+  ): Promise<boolean> {
+    if (!this.oauth || observed === undefined || configId === undefined)
+      return true;
+    try {
+      return (await this.oauth.revisionOf(serverId, configId)) === observed;
+    } catch {
+      return false;
+    }
   }
 
   getHealthGeneration(serverId: string): number {
@@ -1054,15 +1162,6 @@ export class McpServerProbeService {
     return true;
   }
 
-  /**
-   * CAN-10372's visibility rule for probe health this service recorded from
-   * the account proxy. Health tagged with the account it was probed for is
-   * visible only to a caller bound to that account while the host still
-   * holds custody for it; to anyone else it is absent. Untagged health is
-   * visible as before. A probe result is recorded only while the credential
-   * its route was resolved under still holds custody. The tools cache is not
-   * covered: main alone writes an account server's entry.
-   */
   private async accountEntryVisible(
     entryAccountId: string | undefined,
     boundAccountId: string | undefined,
@@ -1073,7 +1172,6 @@ export class McpServerProbeService {
     return (await this.accountMcpProbe.custody())?.accountId === entryAccountId;
   }
 
-  /** The recorded health a status list bound to `boundAccountId` sees. */
   private async visibleHealth(
     serverId: string,
     boundAccountId: string | undefined,
@@ -1085,17 +1183,6 @@ export class McpServerProbeService {
       : undefined;
   }
 
-  /**
-   * Records a probe's health unless the credential its account route was
-   * resolved under was replaced while it ran, even by a new sign-in of the
-   * same account; the health generation still fences it. Returns the reply
-   * marker that tells main to drop it too: main can't see a same-account
-   * credential replacement itself. An account probe whose caller was
-   * cancelled records nothing either: its abort reads as a timeout and could
-   * land after a newer probe's health, and the caller got no reply. Other
-   * probes keep recording as before CAN-10372; the probe's own deadline is
-   * always recorded.
-   */
   private async recordProbeHealth(
     result: CatalogMcpServerHealthCheckResult,
     expectedGeneration: number,
@@ -1113,11 +1200,6 @@ export class McpServerProbeService {
     return {};
   }
 
-  /**
-   * Whether the host still holds the account and credential generation an
-   * account route was resolved under: the proxy checks its lease only before
-   * dispatch, so a reply that arrives later may be another custody's.
-   */
   private async accountCustodyStillHeld(
     probedCustody: McpAccountProbeCustody,
   ): Promise<boolean> {
@@ -1128,8 +1210,93 @@ export class McpServerProbeService {
     );
   }
 
+  noteSignInChange(event: McpOAuthDaemonEvent): void {
+    if (event.kind === 'resync') {
+      for (const serverId of new Set([
+        ...this.endpointHealth.keys(),
+        ...this.endpointHealthGenerations.keys(),
+      ]))
+        this.clearHealthForServer(serverId);
+      this.allHealthClearedAt = Date.now();
+      return;
+    }
+    if (
+      event.reason === 'refreshed' ||
+      event.reason === 'errored' ||
+      event.reason === 'invalidated'
+    ) {
+      this.endpointHealth.delete(event.serverId);
+      return;
+    }
+    this.clearHealthForServer(event.serverId);
+  }
+
+  async recordReportedHealth(
+    report: CatalogMcpServerHealthReport,
+    expectedAccountId?: string,
+  ): Promise<boolean> {
+    const { serverId, configId, status, startedAt } = report;
+    const generation = this.getHealthGeneration(serverId);
+    const startedAtMs = Date.parse(startedAt);
+    const isLatest = (): boolean => {
+      const recorded = this.endpointHealth.get(serverId)?.result;
+      const recordedAt =
+        typeof recorded?.['probeStartedAt'] === 'string'
+          ? recorded['probeStartedAt']
+          : recorded?.checkedAt;
+      return (
+        startedAtMs > this.allHealthClearedAt &&
+        startedAtMs > (this.healthClearedAt.get(serverId) ?? -Infinity) &&
+        (recordedAt === undefined || startedAtMs > Date.parse(recordedAt))
+      );
+    };
+    let handler: McpHttpAuthHandler;
+    try {
+      const { server } = await this.repository.readServerRaw(serverId);
+      if (
+        !server.configs.some((entry) => entry.id === configId && entry.enabled)
+      )
+        return false;
+      handler = getMcpHttpAuthDefault(
+        server.definition,
+        await this.repository.readAccountRoutingEntry(serverId),
+        await this.repository.readDefaultHttpAuthHandler(),
+      );
+    } catch {
+      return false;
+    }
+    const accountId =
+      handler === 'account'
+        ? (await this.accountMcpProbe?.custody())?.accountId
+        : undefined;
+    if (
+      (handler === 'account' &&
+        (accountId === undefined || accountId !== expectedAccountId)) ||
+      !isLatest()
+    )
+      return false;
+    return this.recordHealth(
+      {
+        serverId,
+        configId,
+        status,
+        message:
+          status === 'healthy'
+            ? 'Server is responding'
+            : status === 'needs_auth'
+              ? 'Sign-in is required'
+              : 'Tool discovery failed',
+        checkedAt: new Date().toISOString(),
+        probeStartedAt: startedAt,
+      },
+      generation,
+      accountId,
+    );
+  }
+
   clearHealthForServer(serverId: string): void {
     this.endpointHealth.delete(serverId);
+    this.healthClearedAt.set(serverId, Date.now());
     this.endpointHealthGenerations.set(
       serverId,
       this.getHealthGeneration(serverId) + 1,
@@ -1139,7 +1306,11 @@ export class McpServerProbeService {
   private async resolveDefinitionForTest(
     serverId: string,
     configId?: string,
-    account?: { readonly expectedAccountId?: string; signal?: AbortSignal },
+    account?: {
+      readonly expectedAccountId?: string;
+      signal?: AbortSignal;
+      readonly attach?: ProbeAttach;
+    },
   ): Promise<ResolvedProbeDefinition> {
     const selectConfig = (
       configs: readonly McpServerConfigData[],
@@ -1147,11 +1318,11 @@ export class McpServerProbeService {
       configId
         ? configs.find((candidate) => candidate.id === configId)
         : (configs.find((candidate) => candidate.enabled) ?? configs[0]);
-    // CAN-10372: an account-handler server is probed only through its Cloud
-    // MCP proxy route, as main's temporary route did; never its raw upstream.
-    const readRouted = async (): Promise<RoutedServer> => {
-      const { server } = await this.repository.readServerRaw(serverId);
-      if (server.definition.type !== 'http') return { server };
+    const routeOf = async (
+      server: McpServerData,
+      vaultSlots: McpServerVaultSlots,
+    ): Promise<RoutedServer> => {
+      if (server.definition.type !== 'http') return { server, vaultSlots };
       const indexEntry = await this.repository.readAccountRoutingEntry(
         server.definition.id,
       );
@@ -1161,14 +1332,19 @@ export class McpServerProbeService {
         await this.repository.readDefaultHttpAuthHandler(),
       );
       return indexEntry === undefined
-        ? { server, handler }
-        : { server, indexEntry, handler };
+        ? { server, vaultSlots, handler }
+        : { server, vaultSlots, indexEntry, handler };
     };
-    // CAN-10372: the proxy route sends no stored value, so it never waits on
-    // the vault. Config headers and OAuth never reach the proxy (main's
-    // parity).
+    const readRouted = async (): Promise<RoutedServer> => {
+      const {
+        file: { server },
+        vaultSlots,
+      } = await this.repository.readServerRawMarked(serverId);
+      return routeOf(server, vaultSlots);
+    };
     const probeThroughAccount = async ({
       server,
+      vaultSlots,
       indexEntry,
     }: RoutedServer): Promise<ResolvedProbeDefinition> => {
       const baseDefinition = server.definition;
@@ -1206,6 +1382,7 @@ export class McpServerProbeService {
       return {
         baseDefinition,
         baseConfig: config,
+        baseVaultSlots: vaultSlots,
         definition: {
           ...baseDefinition,
           url: route.url,
@@ -1216,7 +1393,6 @@ export class McpServerProbeService {
         config,
         send: route.send,
         probedCustody: {
-          // A ready route was resolved for this account; empty never matches.
           accountId: account?.expectedAccountId?.trim() ?? '',
           credentialGeneration: route.credentialGeneration,
         },
@@ -1225,26 +1401,19 @@ export class McpServerProbeService {
       };
     };
     const first = await readRouted();
-    // A bound caller asked for an account probe: main routed it as one, so
-    // a handler this file resolves otherwise (main acting on a preference
-    // not stored here yet) refuses before any stored credential is merged
-    // or the raw upstream contacted. A retry routes it afresh.
     if (account?.expectedAccountId !== undefined && first.handler !== 'account')
       throw new McpAccountProbeRefusedError(MCP_ACCOUNT_PROBE_REROUTED_MESSAGE);
     if (first.handler === 'account') return probeThroughAccount(first);
-    // Requests are built from the vault's values (CAN-10581 M-1c-1).
-    const merge = await this.repository.readRawSecretsMerger(account?.signal);
-    // The read may have waited behind a save: build from the file and its
-    // routing as they are now, never the structure that save replaced.
-    const routed = await readRouted();
-    // A caller gone by then starts no probe.
+    const paired = await this.repository.readServerRawWithSecrets(
+      serverId,
+      account?.signal,
+    );
+    const routed = await routeOf(paired.file.server, paired.vaultSlots);
     account?.signal?.throwIfAborted();
-    // Rerouted while the read waited; only an unbound caller gets here.
     if (routed.handler === 'account') return probeThroughAccount(routed);
-    // Fingerprints hash the file as read (CAN-10581 M-1c-1).
     const baseDefinition = routed.server.definition;
     const baseConfig = selectConfig(routed.server.configs);
-    const { definition, configs } = merge(serverId, routed.server);
+    const { definition, configs } = paired.merged();
     const config = selectConfig(configs);
     if (!config) {
       if (configId) {
@@ -1252,19 +1421,30 @@ export class McpServerProbeService {
       }
       return { baseDefinition, definition, envVars: {} };
     }
+    const configured = mergeConfigIntoDefinition(definition, config);
     return {
       baseDefinition,
-      ...(baseConfig ? { baseConfig } : {}),
-      definition: mergeConfigIntoDefinition(definition, config),
+      ...(baseConfig ? { baseConfig, baseVaultSlots: routed.vaultSlots } : {}),
+      definition:
+        routed.handler === 'canopy'
+          ? await this.attachOAuth(configured, config, {
+              ...account?.attach,
+              ...(account?.signal ? { signal: account.signal } : {}),
+            })
+          : configured,
       envVars: config.envVars,
       config,
+      ...(routed.handler !== undefined ? { handler: routed.handler } : {}),
     };
   }
 
   private async computeToolsSourceFingerprint(
     definition: McpServerDefinitionData,
     config: McpServerConfigData,
-    oauthRevision = 'missing',
+    vaultSlots: McpServerVaultSlots,
+    oauthRevision:
+      | string
+      | { readonly observed?: string | undefined } = 'missing',
     signal?: AbortSignal,
   ): Promise<string> {
     const [indexEntry, defaultHandler] = await Promise.all([
@@ -1276,6 +1456,17 @@ export class McpServerProbeService {
       indexEntry,
       defaultHandler,
     );
+    const revision =
+      typeof oauthRevision === 'string'
+        ? oauthRevision
+        : await this.toolsCacheRevision(
+            definition.id,
+            definition,
+            config,
+            vaultSlots,
+            handler,
+            oauthRevision.observed,
+          );
     const connection =
       handler === 'account' &&
       this.findAccountConnection &&
@@ -1297,7 +1488,7 @@ export class McpServerProbeService {
     return computeMcpToolsSourceFingerprint({
       definition,
       config,
-      oauthRevision,
+      oauthRevision: revision,
       handler,
       accountConnectionId: indexEntry?.accountConnectionId,
       connection,
@@ -1317,9 +1508,11 @@ export class McpServerProbeService {
     serverId: string,
     configId: string,
     entry: CatalogMcpServerToolsCacheEntry,
+    isCurrent?: () => Promise<boolean>,
   ): Promise<void> {
     const filePath = this.repository.toolsCachePath();
     const runLocked = async (): Promise<void> => {
+      if (isCurrent && !(await isCurrent())) return;
       const read = await this.readToolsCache();
       const cache: ToolsCacheFile = {
         version: 1,
@@ -1369,7 +1562,8 @@ export class McpServerProbeService {
     if (configId && !SAFE_MCP_SERVER_ID_RE.test(configId)) {
       throw new Error(`Invalid MCP server config id: ${configId}`);
     }
-    const file = await this.repository.readServerRaw(serverId);
+    const { file, vaultSlots } =
+      await this.repository.readServerRawMarked(serverId);
     const config = configId
       ? file.server.configs.find((entry) => entry.id === configId)
       : (file.server.configs.find((entry) => entry.enabled) ??
@@ -1381,7 +1575,8 @@ export class McpServerProbeService {
     const expectedFingerprint = await this.computeToolsSourceFingerprint(
       file.server.definition,
       config,
-      oauthRevision ?? 'missing',
+      vaultSlots,
+      this.oauth ? {} : (oauthRevision ?? 'missing'),
       signal,
     );
     const cache = await this.readToolsCache();
@@ -1606,9 +1801,8 @@ export class McpServerProbeService {
     }
     const startTime = Date.now();
     const probeStartedAt = new Date(startTime).toISOString();
-    // Before any await: a server deleted and recreated under this ID while
-    // the route resolves bumps it, so this result is never its health.
     const healthGeneration = this.getHealthGeneration(serverId);
+    let observedRevision: string | undefined;
     const {
       definition: def,
       config,
@@ -1617,6 +1811,11 @@ export class McpServerProbeService {
     } = await this.resolveDefinitionForTest(serverId, configId, {
       ...(expectedAccountId !== undefined ? { expectedAccountId } : {}),
       ...(signal ? { signal } : {}),
+      attach: {
+        observe: (revision) => {
+          observedRevision = revision;
+        },
+      },
     });
     const result =
       def.type === 'http'
@@ -1633,6 +1832,14 @@ export class McpServerProbeService {
       ...result,
       probeStartedAt,
     };
+    if (
+      !(await this.attachedCredentialCurrent(
+        serverId,
+        config?.id ?? configId,
+        observedRevision,
+      ))
+    )
+      return resultWithStart;
     const stale = await this.recordProbeHealth(
       resultWithStart,
       healthGeneration,
@@ -1784,7 +1991,6 @@ export class McpServerProbeService {
                   );
               await resp.body?.cancel().catch(() => undefined);
             } catch {
-              // Session close is best-effort.
             } finally {
               closeDeadline.clear();
             }
@@ -1893,11 +2099,6 @@ export class McpServerProbeService {
     }
   }
 
-  /**
-   * One account connection's live tools through the Cloud MCP proxy, bound
-   * to `expectedAccountId` (CAN-10372). Nothing is cached: main's account
-   * rows never were.
-   */
   async discoverAccountTools(
     connectionId: string,
     expectedAccountId: string,
@@ -1920,8 +2121,6 @@ export class McpServerProbeService {
       accountId: expectedAccountId.trim(),
       credentialGeneration: route.credentialGeneration,
     };
-    // Either outcome under a replaced custody is the previous account's
-    // connection: the caller gets D1's refusal, never its tools or error.
     const refuseIfCustodyMoved = async (): Promise<void> => {
       if (!(await this.accountCustodyStillHeld(probedCustody)))
         throw new McpAccountProbeRefusedError(
@@ -1947,7 +2146,6 @@ export class McpServerProbeService {
         route.send,
       );
     } catch (error) {
-      // A cancelled caller keeps its cancellation.
       if (!signal?.aborted) await refuseIfCustodyMoved();
       throw error;
     }
@@ -2356,12 +2554,13 @@ export class McpServerProbeService {
     }
     const startTime = Date.now();
     const probeStartedAt = new Date(startTime).toISOString();
-    // Before any await, as in checkHealth.
     const healthGeneration = this.getHealthGeneration(serverId);
+    let observedRevision: string | undefined;
     const {
       definition: def,
       baseDefinition,
       baseConfig,
+      baseVaultSlots = NO_MCP_SERVER_VAULT_SLOTS,
       config,
       envVars,
       send,
@@ -2371,6 +2570,11 @@ export class McpServerProbeService {
     } = await this.resolveDefinitionForTest(serverId, configId, {
       ...(expectedAccountId !== undefined ? { expectedAccountId } : {}),
       ...(signal ? { signal } : {}),
+      attach: {
+        observe: (revision) => {
+          observedRevision = revision;
+        },
+      },
     });
     const result =
       def.type === 'http'
@@ -2389,38 +2593,47 @@ export class McpServerProbeService {
             startTime,
             envVars,
           );
-    const stale = await this.recordProbeHealth(
-      healthFromConnectionTest(result, probeStartedAt),
-      healthGeneration,
-      probedCustody,
-      signal,
-    );
-    // An account route's tools are returned, never cached here: main alone
-    // writes that entry, under its own fingerprint (CAN-10372).
+    const credentialCurrent = (): Promise<boolean> =>
+      this.attachedCredentialCurrent(
+        serverId,
+        config?.id ?? configId,
+        observedRevision,
+      );
+    const published = await credentialCurrent();
+    const stale = published
+      ? await this.recordProbeHealth(
+          healthFromConnectionTest(result, probeStartedAt),
+          healthGeneration,
+          probedCustody,
+          signal,
+        )
+      : {};
     if (
+      published &&
       result.success &&
       baseConfig &&
       result.tools &&
       probedCustody === undefined
     ) {
       try {
-        await this.writeToolsCacheEntry(serverId, baseConfig.id, {
-          tools: result.tools,
-          discoveredAt: new Date().toISOString(),
-          sourceFingerprint: await this.computeToolsSourceFingerprint(
-            baseDefinition,
-            baseConfig,
-            'missing',
-            signal,
-          ),
-        });
-      } catch {
-        // Opportunistic cache write must not fail a valid connection probe.
-      }
+        await this.writeToolsCacheEntry(
+          serverId,
+          baseConfig.id,
+          {
+            tools: result.tools,
+            discoveredAt: new Date().toISOString(),
+            sourceFingerprint: await this.computeToolsSourceFingerprint(
+              baseDefinition,
+              baseConfig,
+              baseVaultSlots,
+              { observed: observedRevision },
+              signal,
+            ),
+          },
+          credentialCurrent,
+        );
+      } catch {}
     }
-    // Names the connection probed and the settings revision it was read
-    // at, so main files the tools only under the same connection read
-    // (CAN-10372).
     return {
       ...result,
       ...(accountConnectionId !== undefined ? { accountConnectionId } : {}),
@@ -2434,10 +2647,16 @@ export class McpServerProbeService {
   private async buildStatusForDeviceServer(
     entry: McpServerIndexEntry,
     server: McpServerData,
+    vaultSlots: McpServerVaultSlots,
     globalHandler: McpHttpAuthHandler,
-    expectedAccountId: string | undefined,
-    signal: AbortSignal | undefined,
-  ): Promise<CatalogMcpServerStatusEntry> {
+    bound:
+      | {
+          readonly expectedAccountId: string;
+          readonly account: McpAccountStatusRead;
+        }
+      | undefined,
+  ): Promise<CatalogMcpServerStatusListEntry> {
+    const expectedAccountId = bound?.expectedAccountId;
     const reachabilityOf = (
       health: CatalogMcpServerHealthCheckResult | undefined,
     ): 'reachable' | 'unreachable' | 'unknown' =>
@@ -2483,46 +2702,42 @@ export class McpServerProbeService {
     const handlerSource = server.definition.httpAuthHandler
       ? 'server'
       : 'default';
-    const accountMcpProbe = this.accountMcpProbe;
-    const configs: CatalogMcpServerStatusEntry['configs'] = await Promise.all(
-      server.configs.map(async (config) => {
-        if (!config.enabled || handler === 'provider') {
-          return { configId: config.id, authStatus: 'not_configured' };
-        }
-        if (handler === 'account') {
-          // CAN-10372: the account connection's own state, as main lists it.
+    const signIn = await this.signInStatuses(server, vaultSlots, handler);
+    const configs: CatalogMcpServerStatusListEntry['configs'] =
+      await Promise.all(
+        server.configs.map(async (config) => {
+          if (!config.enabled || handler === 'provider') {
+            return { configId: config.id, authStatus: 'not_configured' };
+          }
+          if (handler === 'account') {
+            return {
+              configId: config.id,
+              authStatus:
+                (await bound?.account.authStatus({
+                  serverId: entry.id,
+                  configId: config.id,
+                  ...(server.definition.curated?.key !== undefined
+                    ? { curatedKey: server.definition.curated.key }
+                    : {}),
+                  ...(entry.accountConnectionId !== undefined
+                    ? { accountConnectionId: entry.accountConnectionId }
+                    : {}),
+                })) ?? 'not_connected',
+            };
+          }
+          if (mcpServerConfigHasAuthToken(config, vaultSlots)) {
+            return { configId: config.id, authStatus: 'connected' };
+          }
+          const stored = signIn?.get(config.id);
+          if (stored) return { configId: config.id, ...stored };
           return {
             configId: config.id,
-            authStatus:
-              accountMcpProbe && expectedAccountId !== undefined
-                ? await accountMcpProbe.status(
-                    {
-                      ...(server.definition.curated?.key !== undefined
-                        ? { curatedKey: server.definition.curated.key }
-                        : {}),
-                      ...(entry.accountConnectionId !== undefined
-                        ? { accountConnectionId: entry.accountConnectionId }
-                        : {}),
-                      configId: config.id,
-                    },
-                    { expectedAccountId, ...(signal ? { signal } : {}) },
-                  )
-                : 'not_connected',
+            authStatus: server.definition.oauth
+              ? 'not_connected'
+              : 'not_configured',
           };
-        }
-        if (config.authToken) {
-          return { configId: config.id, authStatus: 'connected' };
-        }
-        return {
-          configId: config.id,
-          authStatus: server.definition.oauth
-            ? 'not_connected'
-            : 'not_configured',
-        };
-      }),
-    );
-    // Read after the configs' account reads: custody that changed during
-    // them hides the previous account's health (CAN-10372).
+        }),
+      );
     const health = await this.visibleHealth(entry.id, expectedAccountId);
     const reachability = reachabilityOf(health);
     const enabledIds = new Set(
@@ -2530,10 +2745,13 @@ export class McpServerProbeService {
     );
     const enabledAuth = configs.filter((c) => enabledIds.has(c.configId));
 
-    let connectionStatus: CatalogMcpServerStatusEntry['connectionStatus'];
+    const refreshable = (c: (typeof enabledAuth)[number]): boolean =>
+      c.authStatus === 'expired' && c.canRefresh === true;
+    let connectionStatus: CatalogMcpServerStatusListEntry['connectionStatus'];
     if (handler === 'account') {
       connectionStatus =
-        enabledAuth.length === 0
+        enabledAuth.length === 0 ||
+        enabledAuth.some((c) => c.authStatus === 'unknown')
           ? 'unknown'
           : enabledAuth.every((c) => c.authStatus === 'connected')
             ? 'connected'
@@ -2542,11 +2760,27 @@ export class McpServerProbeService {
       connectionStatus = 'unreachable';
     } else if (reachability === 'unknown') {
       connectionStatus = 'unknown';
-    } else if (handler !== 'provider' && health?.status === 'needs_auth') {
+    } else if (
+      handler !== 'provider' &&
+      health?.status === 'needs_auth' &&
+      !enabledAuth.some(refreshable)
+    ) {
       connectionStatus = 'auth_required';
     } else if (handler === 'provider') {
       connectionStatus = 'connected';
     } else if (enabledAuth.length === 0) {
+      connectionStatus = 'unknown';
+    } else if (
+      enabledAuth.some(
+        (c) =>
+          c.authStatus === 'unknown' || c['secureStorageFailure'] !== undefined,
+      )
+    ) {
+      connectionStatus = 'unknown';
+    } else if (
+      enabledAuth.some(refreshable) &&
+      enabledAuth.every((c) => c.authStatus === 'connected' || refreshable(c))
+    ) {
       connectionStatus = 'unknown';
     } else if (
       enabledAuth.every((c) => c.authStatus === 'connected') ||
@@ -2581,38 +2815,353 @@ export class McpServerProbeService {
     };
   }
 
-  /**
-   * With `expectedAccountId`, each account config's connection state is read
-   * with the host's Cloud credential, bound to that account, and account
-   * probes' health is shown under {@link accountEntryVisible} (CAN-10372);
-   * without it those configs list `not_connected`, nothing is sent, and
-   * that health is absent. Custody that changes while the rows are read
-   * lists them as unbound. Once `signal` aborts, no account read starts and
-   * none is awaited.
-   */
-  async listStatuses(
-    options: {
-      readonly expectedAccountId?: string;
-      readonly signal?: AbortSignal;
-    } = {},
-  ): Promise<CatalogMcpServerStatusEntry[]> {
-    const { expectedAccountId, signal } = options;
-    const accountMcpProbe =
-      expectedAccountId !== undefined ? this.accountMcpProbe : undefined;
-    const custodyAtStart = await accountMcpProbe?.custody();
+  private async signInStatuses(
+    server: McpServerData,
+    vaultSlots: McpServerVaultSlots,
+    handler: McpHttpAuthHandler,
+  ): Promise<ReadonlyMap<string, StoredSignInStatus> | null> {
+    if (!this.oauth || handler !== 'canopy') return null;
+    const configs = server.configs.filter(
+      (config) =>
+        config.enabled && !mcpServerConfigHasAuthToken(config, vaultSlots),
+    );
+    if (configs.length === 0) return null;
+    const binding = mcpOAuthStatusBindingForDefinition(server.definition);
+    let facts: readonly McpOAuthStatusFacts[] | null;
+    try {
+      facts = await this.oauth.statusFor(
+        configs.map((config) => ({
+          serverId: server.definition.id,
+          configId: config.id,
+          binding,
+        })),
+      );
+    } catch {
+      facts = null;
+    }
+    const statuses = new Map<string, StoredSignInStatus>();
+    configs.forEach((config, index) => {
+      const fact = facts?.[index];
+      if (!fact) {
+        if (server.definition.oauth)
+          statuses.set(config.id, { authStatus: 'unknown' });
+        return;
+      }
+      if (!server.definition.oauth && !fact.hasStoredToken) return;
+      const status = mcpOAuthAuthStatusForDefinition(fact);
+      statuses.set(config.id, {
+        authStatus: status.status,
+        ...(status.canRefresh !== undefined
+          ? { canRefresh: status.canRefresh }
+          : {}),
+        ...(status.expiresAt !== undefined
+          ? { expiresAt: status.expiresAt }
+          : {}),
+        ...(status.authErrorRevision !== undefined
+          ? { authErrorRevision: status.authErrorRevision }
+          : {}),
+        ...(status.lastError !== undefined
+          ? { lastError: truncateMcpOAuthText(status.lastError) }
+          : {}),
+        ...(status.secureStorageFailure !== undefined
+          ? {
+              secureStorageFailure: {
+                version: status.secureStorageFailure.version,
+                code: status.secureStorageFailure.code,
+                operation: status.secureStorageFailure.operation,
+                state: status.secureStorageFailure.state,
+                backend: status.secureStorageFailure.backend,
+                retryable: status.secureStorageFailure.retryable,
+              },
+            }
+          : {}),
+      });
+    });
+    return statuses;
+  }
+
+  async verifyConnection(
+    serverId: string,
+    configId: string,
+    signal: AbortSignal,
+    isCurrent?: () => Promise<boolean>,
+  ): Promise<McpOAuthDeviceVerifyOutcome> {
+    const oauth = this.oauth;
+    if (
+      !oauth ||
+      !SAFE_MCP_SERVER_ID_RE.test(serverId) ||
+      !SAFE_MCP_SERVER_ID_RE.test(configId)
+    )
+      return { status: 'failed' };
+    const healthGeneration = this.getHealthGeneration(serverId);
+    const storedFile = async (): Promise<string | null> => {
+      const { server } = await this.repository.readServerRaw(serverId);
+      const selected = server.configs.find((entry) => entry.id === configId);
+      if (
+        selected?.enabled !== true ||
+        getMcpHttpAuthDefault(
+          server.definition,
+          await this.repository.readAccountRoutingEntry(serverId),
+          await this.repository.readDefaultHttpAuthHandler(),
+        ) !== 'canopy'
+      )
+        return null;
+      return JSON.stringify([server.definition, selected]);
+    };
+    let reachable = true;
+    const stillCurrent = async (
+      probedFile: string,
+      credential: string,
+    ): Promise<boolean> => {
+      try {
+        return (
+          !signal.aborted &&
+          healthGeneration === this.getHealthGeneration(serverId) &&
+          (await storedFile()) === probedFile &&
+          (reachable
+            ? await oauth.revisionOf(serverId, configId)
+            : 'missing') === credential &&
+          (isCurrent ? await isCurrent() : true) &&
+          !signal.aborted &&
+          healthGeneration === this.getHealthGeneration(serverId)
+        );
+      } catch {
+        return false;
+      }
+    };
+    const initial = await this.repository
+      .readServerRawMarked(serverId)
+      .then(async ({ file: { server }, vaultSlots }) => {
+        const selected = server.configs.find((entry) => entry.id === configId);
+        return {
+          handler: getMcpHttpAuthDefault(
+            server.definition,
+            await this.repository.readAccountRoutingEntry(serverId),
+            await this.repository.readDefaultHttpAuthHandler(),
+          ),
+          definition: server.definition,
+          config: selected,
+          vaultSlots,
+          file: JSON.stringify([server.definition, selected]),
+        };
+      })
+      .catch((): null => null);
+    if (initial?.handler !== 'canopy') return { status: 'failed' };
+    reachable =
+      initial.config !== undefined &&
+      oauth.attachReadsStore(
+        initial.definition,
+        withTokenPresence(initial.config, initial.vaultSlots),
+      );
+    const before = initial.config
+      ? await this.toolsCacheRevision(
+          serverId,
+          initial.definition,
+          initial.config,
+          initial.vaultSlots,
+          initial.handler,
+        )
+      : 'missing';
+    let observedRevision: string | undefined;
+    let rejectedOAuthTokenRevision: string | undefined;
+    let expiresAtMs: number | undefined;
+    let resolved: ResolvedProbeDefinition;
+    try {
+      resolved = await this.resolveDefinitionForTest(serverId, configId, {
+        signal,
+        attach: {
+          observe: (revision, hasBearer, expiresAt) => {
+            observedRevision = revision;
+            rejectedOAuthTokenRevision = hasBearer ? revision : undefined;
+            if (hasBearer && expiresAt !== undefined) {
+              const expiration = Date.parse(expiresAt);
+              if (Number.isFinite(expiration)) expiresAtMs = expiration;
+            }
+          },
+          preserveMismatchedBinding: true,
+          keepRefreshUnavailable: true,
+        },
+      });
+    } catch (error) {
+      if (
+        error instanceof McpOAuthAttachUnavailableError ||
+        error instanceof McpServerSecretsUnavailableError
+      )
+        throw error;
+      if (
+        error instanceof McpOAuthRefreshUnavailable &&
+        (await stillCurrent(initial.file, error.revision))
+      )
+        return {
+          status: 'needs_auth',
+          rejectedOAuthTokenRevision: error.revision,
+        };
+      return { status: 'failed' };
+    }
+    const {
+      definition,
+      baseDefinition,
+      baseConfig,
+      baseVaultSlots = NO_MCP_SERVER_VAULT_SLOTS,
+    } = resolved;
+    if (
+      resolved.handler !== 'canopy' ||
+      resolved.send !== undefined ||
+      definition.type !== 'http' ||
+      !baseConfig
+    )
+      return { status: 'failed' };
+    let result: McpOAuthDeviceVerifyOutcome;
+    try {
+      result = {
+        status: 'ready',
+        tools: await this.discoverHttpTools(definition, signal),
+        usedAuthorization: Object.entries(definition.headers ?? {}).some(
+          ([name, value]) =>
+            /^(?:authorization|(?:x-)?api-key)$/i.test(name) &&
+            value.trim() !== '',
+        ),
+        ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+      };
+    } catch (error) {
+      result =
+        error instanceof McpProbeDiscoveryError &&
+        (error.statusCode === 401 || error.statusCode === 403)
+          ? {
+              status: 'needs_auth',
+              ...(rejectedOAuthTokenRevision !== undefined
+                ? { rejectedOAuthTokenRevision }
+                : {}),
+            }
+          : { status: 'failed' };
+    }
+    const canPublish = (): boolean =>
+      !signal.aborted &&
+      healthGeneration === this.getHealthGeneration(serverId) &&
+      (result.status !== 'ready' ||
+        expiresAtMs === undefined ||
+        Date.now() < expiresAtMs);
+    const credential = observedRevision ?? before;
+    const probedFile = JSON.stringify([baseDefinition, baseConfig]);
+    const current = async (): Promise<boolean> =>
+      (await stillCurrent(probedFile, credential)) && canPublish();
+    if (!(await current())) return { status: 'failed' };
+    const checkedAt = new Date().toISOString();
+    if (result.status === 'ready') {
+      try {
+        await this.writeToolsCacheEntry(
+          serverId,
+          baseConfig.id,
+          {
+            tools: [...result.tools],
+            discoveredAt: checkedAt,
+            sourceFingerprint: await this.computeToolsSourceFingerprint(
+              baseDefinition,
+              baseConfig,
+              baseVaultSlots,
+              { observed: credential },
+              signal,
+            ),
+          },
+          current,
+        );
+      } catch {}
+      if (!(await current())) return { status: 'failed' };
+    }
+    if (!canPublish()) return { status: 'failed' };
+    this.recordHealth(
+      {
+        serverId,
+        configId,
+        checkedAt,
+        message:
+          result.status === 'ready'
+            ? 'Server is responding'
+            : result.status === 'needs_auth'
+              ? 'Sign-in is required'
+              : 'Tool discovery failed',
+        status:
+          result.status === 'ready'
+            ? 'healthy'
+            : result.status === 'needs_auth'
+              ? 'needs_auth'
+              : 'unhealthy',
+      },
+      healthGeneration,
+    );
+    return result.status === 'failed' ? result : { ...result, checkedAt };
+  }
+
+  listStatuses(): Promise<CatalogMcpServerStatusListEntry[]> {
+    return this.buildStatuses();
+  }
+
+  async listStatusesForAccount(options: {
+    readonly expectedAccountId: string;
+    readonly freshAccounts?: boolean;
+    readonly reauth?: McpAccountReauthReport;
+    readonly signal?: AbortSignal;
+  }): Promise<CatalogMcpServerStatusListEntry[] | 'account_changed'> {
+    const { expectedAccountId, freshAccounts, reauth, signal } = options;
+    const account = await this.accountMcpProbe?.readStatus({
+      expectedAccountId,
+      ...(freshAccounts ? { fresh: true } : {}),
+      ...(reauth ? { reauth } : {}),
+      ...(signal ? { signal } : {}),
+    });
+    if (!account) return this.buildStatuses();
+    if (account === 'account_changed') return account;
+    const statuses = await this.buildStatuses({ expectedAccountId, account });
+    return (await account.isCurrent()) ? statuses : 'account_changed';
+  }
+
+  private async buildStatuses(bound?: {
+    readonly expectedAccountId: string;
+    readonly account: McpAccountStatusRead;
+  }): Promise<CatalogMcpServerStatusListEntry[]> {
+    const expectedAccountId = bound?.expectedAccountId;
     const [index, defaultHandler] = await Promise.all([
       this.repository.readIndexRaw(),
       this.repository.readDefaultHttpAuthHandler(),
     ]);
-    const statuses: CatalogMcpServerStatusEntry[] = [];
-    for (const entry of index.servers) {
+    const statuses: CatalogMcpServerStatusListEntry[] = [];
+    const rows = bound?.account.connections.length
+      ? flattenMcpServerRows(
+          mergeAccountMcpInventory(index.servers, [
+            ...bound.account.connections,
+          ]),
+        )
+      : index.servers;
+    for (const entry of rows) {
+      if (bound && entry.accountConnection) {
+        const { id, configId } = entry.accountConnection;
+        const authStatus = await bound.account.authStatus({
+          serverId: entry.id,
+          configId,
+          accountConnectionId: id,
+        });
+        statuses.push({
+          serverId: entry.id,
+          transport: 'http',
+          handler: 'account',
+          handlerSource: 'server',
+          connectionStatus:
+            authStatus === 'connected' ? 'connected' : 'auth_required',
+          reachability: 'unknown',
+          configs: [{ configId, authStatus }],
+        });
+        continue;
+      }
       let server: McpServerData | null = null;
+      let vaultSlots: McpServerVaultSlots | undefined;
       try {
-        server = (await this.repository.readServerRaw(entry.id)).server;
+        const read = await this.repository.readServerRawMarked(entry.id);
+        server = read.file.server;
+        vaultSlots = read.vaultSlots;
       } catch {
         server = null;
       }
-      if (!server) {
+      if (!server || vaultSlots === undefined) {
         const health = await this.visibleHealth(entry.id, expectedAccountId);
         statuses.push({
           serverId: entry.id,
@@ -2644,22 +3193,11 @@ export class McpServerProbeService {
         await this.buildStatusForDeviceServer(
           entry,
           server,
+          vaultSlots,
           defaultHandler,
-          expectedAccountId,
-          signal,
+          bound,
         ),
       );
-    }
-    if (accountMcpProbe) {
-      // Earlier rows' account state and probe health may be the previous
-      // custody's: list as an unbound caller (CAN-10372). Local reads only.
-      const custodyAtEnd = await accountMcpProbe.custody();
-      if (
-        custodyAtEnd?.accountId !== custodyAtStart?.accountId ||
-        custodyAtEnd?.credentialGeneration !==
-          custodyAtStart?.credentialGeneration
-      )
-        return this.listStatuses();
     }
     return statuses;
   }
@@ -2704,9 +3242,7 @@ export class McpServerProbeService {
       if (isRecord(parsed) && isRecord(parsed.collection)) {
         return { mcpServers: parseRefs(parsed.collection.mcpServers) };
       }
-    } catch {
-      // Fall through to legacy bundle check only if collections index is absent.
-    }
+    } catch {}
     const collectionsIndexExists = await fs
       .access(join(collectionsDir, 'index.json'))
       .then(
@@ -2778,23 +3314,19 @@ export class McpServerProbeService {
       }
     }
 
-    // With the vault's values (CAN-10581 M-1c-1), its document read once and
-    // first: the read may wait behind a save, so every file is read after it.
-    const withSecrets =
-      standaloneRefs.size > 0
-        ? await this.repository.readRawSecretsMerger(signal)
-        : (_id: string, server: McpServerData): McpServerData => server;
+    if (standaloneRefs.size > 0)
+      await this.repository.readRawSecretsMerger(signal);
     const servers: CatalogDetectedMcpServerInfo[] = [];
     for (const ref of standaloneRefs.values()) {
       signal?.throwIfAborted();
-      let file;
+      let read;
       try {
-        file = await this.repository.readServerRaw(ref.serverId);
+        read = await this.repository.readServerRawMarked(ref.serverId);
       } catch {
         warnings.push(`MCP server "${ref.serverId}" could not be loaded.`);
         continue;
       }
-      const server = withSecrets(ref.serverId, file.server);
+      const { server } = read.file;
       const config = server.configs.find((entry) => entry.id === ref.configId);
       if (!config) {
         warnings.push(`MCP server "${ref.serverId}" could not be loaded.`);
@@ -2872,7 +3404,7 @@ export class McpServerProbeService {
           authStatusLabel: 'Agent provider',
           canConnect: false,
         });
-      } else if (config.authToken) {
+      } else if (mcpServerConfigHasAuthToken(config, read.vaultSlots)) {
         servers.push({
           ...withHandler,
           authStatus: 'connected',

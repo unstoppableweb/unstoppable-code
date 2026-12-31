@@ -9,24 +9,14 @@ import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 export type ProgressStepStatus = 'completed' | 'active' | 'pending' | 'error';
 
 export interface ProgressChecklistStep {
-  /** Stable React key for the row. */
   key: string;
   label: string;
   status: ProgressStepStatus;
-  /** Hover text for the label: a detail the reader rarely needs inline. */
   title?: string;
-  /**
-   * The label names a person (an email address), so session replay blocks
-   * it. Detail content owns its own replay classes.
-   */
   privateLabel?: boolean;
-  /** Content rendered under the label, indented to line up with it. */
   detail?: ReactNode;
-  /** A nested checklist owned by this step, rendered under its detail. */
   substeps?: ProgressChecklistStep[];
-  /** `data-testid` for the step's list item. */
   testId?: string;
-  /** Extra `data-*` attributes for the step's list item, for automation. */
   dataAttributes?: Readonly<Record<`data-${string}`, string>>;
 }
 
@@ -39,16 +29,9 @@ export interface ProgressChecklistBadge {
 
 export interface ProgressChecklistProps {
   steps: ProgressChecklistStep[];
-  /** Optional error text rendered below the rows in a scrollable container. */
   error?: string;
-  /** Optional status pill rendered above the rows. */
   badge?: ProgressChecklistBadge;
-  /** Extra classes applied to the root container. */
   className?: string;
-  /**
-   * `'compact'` (default) suits cards and tooltips; `'comfortable'` uses body
-   * text and roomier rows for a checklist that is a dialog's main content.
-   */
   size?: 'compact' | 'comfortable';
 }
 
@@ -94,7 +77,6 @@ function ChecklistSteps({
           data-testid={step.testId}
           data-step-status={step.status}
         >
-          {/* Comfortable rows can wrap, so the icon sits on the first line. */}
           <div
             className={`flex gap-2 ${comfortable ? 'items-start text-s' : 'items-center text-xs'}`}
           >
@@ -124,8 +106,6 @@ function ChecklistSteps({
             </span>
           </div>
           {(step.detail || (step.substeps && step.substeps.length > 0)) && (
-            // Indented past the icon column so nested content lines up with
-            // the label it belongs to.
             <div className="flex flex-col gap-1 pl-4">
               <div className="min-w-0 empty:hidden">{step.detail}</div>
               {step.substeps && step.substeps.length > 0 && (
@@ -139,14 +119,6 @@ function ChecklistSteps({
   );
 }
 
-/**
- * Pure, display-only progress checklist. Each step renders an icon
- * (checkmark / spinner / hollow dot / cross) plus a status-colored label, and
- * may carry detail content and its own nested checklist of substeps.
- * Shared by the Pull Request activity-panel card, the status-bar git action
- * progress tooltip, and the project share dialog so they cannot visually
- * drift.
- */
 export function ProgressChecklist({
   steps,
   error,
@@ -163,9 +135,6 @@ export function ProgressChecklist({
       )}
       <Stack gap="tight">
         <ChecklistSteps steps={steps} size={size} />
-        {/* The error is raw command or provider output (paths, remotes), and
-            this checklist also renders in tooltips portaled to the body, out
-            of every surface block, so it carries its own replay block. */}
         {error && (
           <div className={`${REPLAY_BLOCK_CLASS} max-h-32 overflow-auto`}>
             <p

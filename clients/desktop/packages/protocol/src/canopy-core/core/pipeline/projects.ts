@@ -12,16 +12,6 @@ import {
   CanopyQueryRetryDirectiveSchema,
 } from '../../errors';
 
-/*
- * Project workflows (CAN-9910 S1): discovery over a checkout's pipelines
- * folders and the author-side share-link catalog
- * `<data>/pipelines/.project-share-links.json` it reconciles. Served by
- * core-daemon, the catalog's only writer, to the launching desktop's proven
- * peer under the narrow `core.pipeline.project.*` grants. Every path is an
- * absolute host path Electron main already admitted to the caller's
- * workspace context.
- */
-
 export const PIPELINE_PROJECT_GRANTS = {
   read: 'core.pipeline.project.read',
   write: 'core.pipeline.project.write',
@@ -54,7 +44,6 @@ export const PipelineProjectShareRemoteSchema = z.strictObject({
   ownerName: z.string().max(512).optional(),
 });
 
-/** Bounds for an unattended scan; see `DiscoverProjectPipelinesLimits`. */
 export const PipelineProjectDiscoveryLimitsSchema = z.strictObject({
   maxEntries: z.number().int().min(0).max(1_000_000),
   maxFiles: z.number().int().min(0).max(100_000),
@@ -70,7 +59,6 @@ export const PipelineProjectDiscoveryLimitsSchema = z.strictObject({
     .max(256 * 1024 * 1024),
 });
 
-/** A discovered project workflow row (`PipelineInfo`, source `project`). */
 export const PipelineProjectRowSchema = z.looseObject({
   id: z.string().min(1),
   filename: z.string(),
@@ -82,9 +70,7 @@ export const PipelineProjectRowSchema = z.looseObject({
 
 export const PipelineProjectDiscoverParamsSchema = z.strictObject({
   cwd: AbsoluteHostPathSchema,
-  /** Absent: the unbounded discovery, which also prunes this root's stale links. */
   limits: PipelineProjectDiscoveryLimitsSchema.optional(),
-  /** With `limits`: return each listed workflow's bounded, parsed document. */
   withDocuments: z.boolean().optional(),
 });
 
@@ -145,7 +131,6 @@ export const PipelineProjectShareLinkListResultSchema = z.strictObject({
   ),
 });
 
-/** These operations carry no error codes; clients branch on `kind`. */
 const PipelineProjectErrorSchema = CanopyErrorPayloadSchema.omit({
   code: true,
 }).extend({ retry: CanopyQueryRetryDirectiveSchema });
@@ -178,11 +163,6 @@ export const PIPELINE_PROJECT_QUERY_DEFINITIONS = defineCanopyQueryRegistry(
   },
 );
 
-/**
- * Discovery is an instruction: it reconciles the link catalog (rename follow,
- * identity refresh and, unbounded, stale prune). Every one of these writes
- * converges, so a repeat is harmless and none takes an idempotency key.
- */
 export const PIPELINE_PROJECT_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.pipeline.project.discover': defineCanopyInstruction({

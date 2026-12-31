@@ -24,11 +24,6 @@ import {
 } from '../supervision/owned-child';
 import { LIBUV_REQUIRED_KEYS } from '../supervision/shared';
 
-// Real execution children on the host OS, under plain Node (no Electron).
-// darwin and linux need nothing native. win32 needs the owned-child addon:
-// the suite builds it when missing, and CANOPY_OWNED_CHILD_ACCEPTANCE=1 (the
-// PlatformServices job) requires the prebuilt CANOPY_OWNED_CHILD_ADDON.
-
 const os = ((): Runtime.PlatformOperatingSystem => {
   const platform: string = process.platform;
   if (platform === 'darwin' || platform === 'linux' || platform === 'win32')
@@ -42,14 +37,11 @@ const MODULE = path.resolve(__dirname, '../supervision/execution-process.ts');
 const BUILD = path.join(ROOT, 'scripts', 'build-owned-child.mjs');
 const run = promisify(execFile);
 
-// One script, several behaviors. PID files are renamed into place whole.
 const FIXTURE = `
 const [, , mode, ...rest] = process.argv;
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const hold = () => setInterval(() => undefined, 1 << 30);
-// Node's Windows children die with their parent's libuv job; detached ones
-// outlive the root yet stay in the owned job. POSIX detached would leave the group.
 const outlive = process.platform === 'win32';
 const stubborn = () => {
   const child = spawn(process.execPath, [__filename, 'stubborn'], { stdio: 'ignore', detached: outlive });
@@ -58,8 +50,6 @@ const stubborn = () => {
 };
 switch (mode) {
   case 'eager': {
-    // The first thing the root does: a descendant as early as it can be,
-    // which on win32 also leaves the root's own libuv job.
     const child = spawn(process.execPath, [__filename, 'stubborn'], { stdio: 'ignore', detached: outlive });
     fs.writeFileSync(rest[0] + '.tmp', String(child.pid));
     fs.renameSync(rest[0] + '.tmp', rest[0]);
@@ -105,7 +95,6 @@ switch (mode) {
     hold();
     break;
   case 'inheritor': {
-    // Output is already queued, and the pipe paused, when the root exits.
     process.stdout.write('x');
     const child = spawn(process.execPath, [__filename, 'writer', rest[0]], { stdio: ['ignore', 'inherit', 'ignore'], detached: outlive });
     fs.writeFileSync(rest[0] + '.tmp', String(child.pid));
@@ -124,7 +113,6 @@ switch (mode) {
       fs.writeFileSync(rest[0] + '.done', '');
       hold();
     };
-    // Starts once the root has exited and Node has flushed its pipes.
     setTimeout(pump, 600);
     break;
   }
@@ -143,7 +131,6 @@ let fixture = '';
 let nativePath: string | undefined;
 let services: Runtime.PlatformExecutionProcessServices;
 const started = new Set<Runtime.PlatformExecutionProcess>();
-/** Grandchild PIDs, stopped directly if a case fails before cleanup. */
 const strays = new Set<number>();
 
 const delay = (ms: number): Promise<void> =>
@@ -181,9 +168,7 @@ function pidFrom(file: string): Promise<number> {
           strays.add(pid);
           return pid;
         }
-      } catch {
-        /* not written yet */
-      }
+      } catch {}
       return undefined;
     },
     `pid in ${path.basename(file)}`,
@@ -216,11 +201,6 @@ async function start(
   return child;
 }
 
-/**
- * The 'crash' fixture. On POSIX it runs with RLIMIT_CORE 0 (`exec` keeps the
- * PID and the SIGSEGV): a core dump of a whole Node process can hold the
- * dying child unreaped for seconds on a loaded host.
- */
 function crash(): Promise<Runtime.PlatformExecutionProcess> {
   if (windows) return start('crash');
   return start('crash', [], {
@@ -235,7 +215,6 @@ function crash(): Promise<Runtime.PlatformExecutionProcess> {
   });
 }
 
-/** Reads to the end, acknowledging each chunk. */
 async function collect(
   output: Runtime.PlatformExecutionOutput | null,
 ): Promise<Buffer> {
@@ -261,14 +240,12 @@ async function rejection(work: () => Promise<unknown>): Promise<unknown> {
 const typed = (code: string): unknown =>
   expect.objectContaining({ name: 'ExecutionProcessError', code });
 
-/** The addon on win32: prebuilt (required in acceptance) or built here. */
 async function windowsAddon(): Promise<string> {
   const value = process.env.CANOPY_OWNED_CHILD_ADDON;
   const prebuilt = value ? path.resolve(ROOT, value) : undefined;
   if (prebuilt && existsSync(prebuilt)) return prebuilt;
   if (acceptance)
     throw new Error('Owned-child acceptance requires CANOPY_OWNED_CHILD_ADDON');
-  // Loaded addons stay mapped on Windows, so they live outside `dir`.
   const out = path.join(
     ROOT,
     '.cache',
@@ -307,9 +284,7 @@ afterEach(async () => {
   for (const pid of Array.from(strays)) {
     try {
       if (present(pid)) process.kill(pid, 'SIGKILL');
-    } catch {
-      /* already gone */
-    }
+    } catch {}
   }
   strays.clear();
 });
@@ -405,8 +380,6 @@ describe('execution processes', () => {
     if (!record(parsed)) throw new Error('no environment printed');
     const seen = parsed;
     const requested = environment();
-    // macOS CoreFoundation sets this inside every process it loads in, and
-    // Windows children get libuv's required keys empty, as Node gives them.
     const upper = new Set(Object.keys(requested).map((k) => k.toUpperCase()));
     const padded = windows
       ? LIBUV_REQUIRED_KEYS.filter((key) => !upper.has(key))
@@ -445,7 +418,6 @@ describe('execution processes', () => {
       held += chunk.byteLength;
     }
     expect(held).toBe(window);
-    // Without credit the next read waits, however much the child has written.
     let extra = false;
     const pending = child.stdout.read().then((chunk) => {
       extra = true;
@@ -474,7 +446,6 @@ describe('execution processes', () => {
     await child.terminate();
     const outcome = await child.outcome;
     expect(outcome).toMatchObject({ kind: 'cancelled', output: 'discarded' });
-    // A stopped tree reports the signal on every host; Windows reports SIGKILL.
     expect(outcome.signal).not.toBeNull();
     if (windows)
       expect(outcome).toMatchObject({ code: null, signal: 'SIGKILL' });
@@ -485,7 +456,6 @@ describe('execution processes', () => {
     const child = await start('flood', [String(32 * 1024)], {
       outputWindowBytes: 1,
     });
-    // Node drains the pipe into the bounded queue, so the root can finish.
     await until(() => (present(child.pid) ? undefined : true), 'root exit');
     let settled = false;
     void child.outcome.then(() => (settled = true));
@@ -506,14 +476,12 @@ describe('execution processes', () => {
     const writer = await pidFrom(file);
     let settled = false;
     void child.outcome.then(() => (settled = true));
-    // The root's own exit is reported while the writer still holds its pipe.
     await expect(child.exited).resolves.toEqual({
       kind: 'exited',
       code: 0,
       signal: null,
     });
     await until(() => (present(child.pid) ? undefined : true), 'root exit');
-    // Without credit the writer blocks long before its 8 MiB are queued.
     await delay(1_500);
     expect(existsSync(`${file}.done`)).toBe(false);
     expect(present(writer)).toBe(true);

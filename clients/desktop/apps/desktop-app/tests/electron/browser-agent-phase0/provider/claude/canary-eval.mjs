@@ -1,6 +1,3 @@
-// Per-phase canary evaluation with explicit handling of empty phases and
-// fixtures that were not live in the positive control. `evaluate` is injected
-// (shared/capture.mjs evaluateCanary in run.mjs) so this module stays pure.
 import { classifyRecordsByPhase, recordsInPhase } from './anthropic-bytes.mjs';
 
 export const STATUS_RANK = Object.freeze({
@@ -10,7 +7,6 @@ export const STATUS_RANK = Object.freeze({
   pass: 1,
 });
 
-/** Worst-of aggregate over statuses (fail > blocked > unobserved > pass). */
 export function worstStatus(statuses) {
   let worst = null;
   for (const status of statuses)
@@ -22,12 +18,6 @@ export function worstStatus(statuses) {
   return worst ?? 'unobserved';
 }
 
-/**
- * Evaluate one canary token in one phase of one snapshot.
- *
- * - no record in the phase: `unobserved` (an empty search proves nothing)
- * - absent and the fixture was not live in the control: `blocked`
- */
 export function evaluatePhase({
   snapshot,
   phases,
@@ -71,11 +61,6 @@ export function evaluatePhase({
   };
 }
 
-/**
- * Evaluate every canary over every phase of one snapshot.
- *
- * @returns {{ phases: Map<number,string>, results: Record<string, Record<string, object>> }}
- */
 export function evaluateAllCanaries({
   snapshot,
   catalog,
@@ -107,7 +92,6 @@ export function evaluateAllCanaries({
   return { phases, results };
 }
 
-/** Merge per-variant results into one (canary, phase) status with evidence per variant. */
 export function aggregateVariants(variantResults, canaryId, phase) {
   const entries = Object.entries(variantResults)
     .map(([variant, results]) => [variant, results?.[canaryId]?.[phase]])
@@ -115,8 +99,6 @@ export function aggregateVariants(variantResults, canaryId, phase) {
   const nonEmpty = entries.filter(
     ([, result]) => result.status !== 'unobserved',
   );
-  // A variant with no records in a phase says nothing about it; only variants
-  // that sent something in the phase decide the aggregate.
   const status =
     nonEmpty.length > 0
       ? worstStatus(nonEmpty.map(([, result]) => result.status))

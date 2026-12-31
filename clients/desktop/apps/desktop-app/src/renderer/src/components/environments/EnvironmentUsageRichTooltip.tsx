@@ -12,11 +12,6 @@ interface EnvironmentUsageRichTooltipProps {
   dataTestId?: string;
 }
 
-/**
- * Portaled rich tooltip used by the per-kind usage indicators on the
- * Settings → Environments list rows. Renders a heading and a bullet list of matching
- * usages. Thin wrapper over {@link HoverCard}.
- */
 export function EnvironmentUsageRichTooltip({
   title,
   items,
@@ -30,7 +25,7 @@ export function EnvironmentUsageRichTooltip({
       surfacePadding="card"
       content={
         <Stack gap="tight">
-          <span className="block text-3xs font-semibold fg-secondary">
+          <span className="block text-3xs font-medium fg-secondary">
             {title}
           </span>
           <ul className="flex flex-col gap-0.5">

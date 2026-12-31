@@ -87,7 +87,6 @@ async function indexedSentinel(): Promise<boolean> {
         isRecord(row) &&
         typeof row.id === 'string' &&
         row.id.length > 0 &&
-        // W5 cannot establish absence from a partially readable index.
         (row.type === 'single-repo' ||
           row.type === 'multi-repo' ||
           row.type === 'cowork') &&
@@ -118,9 +117,6 @@ async function snapshot(
     for (const name of (await readdir(join(root, prefix))).sort())
       await snapshot(root, posix.join(prefix, name), image, publication);
   } else if (info.isFile()) {
-    // A worktree's panel-layout.json is core-daemon's alone (CAN-9905): no
-    // image carries it, so main never freezes, publishes or compares it. A
-    // predecessor's layout reaches the destination through the daemon.
     if (isWorktreePanelLayoutPath(prefix)) return image;
     if (publication && isPublicationTemporary(prefix, publication.targets)) {
       publication.temporaries.add(prefix);
@@ -142,7 +138,6 @@ async function snapshot(
 }
 
 function isPublicationTemporary(path: string, targets: Image): boolean {
-  // Atomic siblings are non-authoritative only for a frozen publication target.
   const match =
     /^(.*\/)?\.([^/]+)\.[1-9]\d*\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/.exec(
       path,
@@ -224,13 +219,12 @@ const CHAT_FAMILIES = [
 
 const REGISTRY = 'chats/registry.json';
 
-/** The chat scope whose authority family holds `path`, if any. */
 function scopeOfPath(path: string): string | undefined {
   if (path === REGISTRY) return undefined;
-  return (SCOPE_FILE.exec(path) ??
-    /^(?:chat-storage-v2|worktree-data|attachments)\/([^/]+)\//.exec(
-      path,
-    ))?.[1];
+  return (
+    SCOPE_FILE.exec(path) ??
+    /^(?:chat-storage-v2|worktree-data|attachments)\/([^/]+)\//.exec(path)
+  )?.[1];
 }
 
 function authorities(image: Image): Map<string, Image> {
@@ -249,7 +243,6 @@ async function mergeImages(images: Image[]): Promise<Image> {
   const merged: Image = new Map();
   const scopes = new Map<string, Image>();
   for (const image of images) {
-    // Shared scope ownership does not establish equality of its chat authority.
     for (const [scope, files] of authorities(image)) {
       const prior = scopes.get(scope);
       if (prior && !sameImage(prior, files))
@@ -273,7 +266,6 @@ async function mergeImages(images: Image[]): Promise<Image> {
       } else throw new Error(`Conflicting Code Review namespace file: ${path}`);
     }
   }
-  // Refuse file/directory collisions before any publication.
   for (const path of merged.keys()) {
     let parent = posix.dirname(path);
     while (parent !== '.') {
@@ -285,7 +277,6 @@ async function mergeImages(images: Image[]): Promise<Image> {
   return merged;
 }
 
-/** With `overwrite` false an existing file is kept and fails with EEXIST. */
 async function publishImage(
   destination: string,
   image: Image,
@@ -321,23 +312,16 @@ function writeRegistryOrChatFile(
 async function indexedChatImage(root: string): Promise<Image> {
   await inspect(root);
   const image: Image = new Map();
-  // Indexed roots may contain real checkouts; inspect chat authority only.
   for (const family of CHAT_FAMILIES)
     if (await inspect(join(root, family))) await snapshot(root, family, image);
   return image;
 }
 
-/** A whole chat scope, or one path outside every scope, the sources add. */
 interface Contribution {
   scope?: string;
-  /** The planned files: a scope's whole authority family. */
   files: Image;
 }
 
-/**
- * What the transaction adds over the frozen preimage. A merged scope is either
- * identical in the preimage or absent from it, so a contributed scope is new.
- */
 function contributions(merged: Image, before: Image): Contribution[] {
   const scopes = authorities(merged);
   const units = new Map<string, Contribution>();
@@ -361,25 +345,14 @@ function contributions(merged: Image, before: Image): Contribution[] {
 const unitName = (unit: Contribution): string =>
   unit.scope ?? Array.from(unit.files.keys()).join(', ');
 
-/**
- * A checkpointed store missing any one of these fails to load, writing nothing.
- * A journaled store mid-checkpoint reads staged copies in their place.
- */
 const INDEX_GATES = [
   'archive-index.json',
   'live-index.json',
   'metadata-journal.jsonl',
   'recovery-index.json',
 ];
-/** A journaled store without its selected journal fails before any write. */
 const JOURNAL_GATES = ['delta-journal-v2.log', 'delta-journal.log'];
 
-/**
- * Keeps a partial scope unloadable, so no cold load promotes or checkpoints it
- * before replay completes it. The manifest lands first: without one a cold
- * load treats the store as V1 and replaces it with a fresh scope. The gates
- * land last, the journal after the indexes.
- */
 function publicationOrder(unit: Contribution): string[] {
   const scope = unit.scope ?? '';
   const store = (gates: string[], path: string): boolean =>
@@ -397,12 +370,6 @@ function publicationOrder(unit: Contribution): string[] {
   );
 }
 
-/**
- * Rule 2 of forward-only recovery: adds a unit's absent files only while its
- * live files are a subset of the plan, never replacing or removing one.
- * Resolves false when the destination already diverged ("touched"); throws on
- * a fault, after which a later launch resumes the unit.
- */
 async function installUnit(
   destination: string,
   unit: Contribution,
@@ -420,7 +387,6 @@ async function installUnit(
       if (kind !== 'absent') await snapshot(destination, path, found);
     }
   } catch (error) {
-    // A link, an unreadable manifest or a vanishing file is live divergence.
     if (isErrnoException(error)) throw error;
     return false;
   }
@@ -443,7 +409,6 @@ function hasOwn(value: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(value, key);
 }
 
-/** Planned registry fields and rows the live registry lacks. */
 function missingRegistryKeys(
   live: ReturnType<typeof registry>,
   planned: ReturnType<typeof registry>,
@@ -458,11 +423,6 @@ function missingRegistryKeys(
   };
 }
 
-/**
- * Under the registry mutation hold. An absent or untouched registry takes the
- * union; a later lifecycle change keeps every live row and gains only the
- * missing ones. Resolves false for a registry no reader accepts.
- */
 async function installRegistry(
   destination: string,
   planned: CapturedFile,
@@ -486,7 +446,6 @@ async function installRegistry(
   const missing = missingRegistryKeys(live, registry(await contents(planned)));
   if (missing.fields.length === 0 && missing.targets.length === 0) return true;
   const define = (target: object, [key, value]: [string, unknown]): void => {
-    // An own `__proto__` row must stay data, never a prototype change.
     Object.defineProperty(target, key, {
       value,
       enumerable: true,
@@ -506,7 +465,6 @@ async function installRegistry(
   return true;
 }
 
-/** Contributed units whose live bytes no longer match the plan. */
 async function divergedUnits(
   destination: string,
   units: Contribution[],
@@ -533,18 +491,12 @@ async function divergedUnits(
         registry(await contents(planned)),
       );
       complete = missing.fields.length === 0 && missing.targets.length === 0;
-    } catch {
-      // Absent or unreadable: not the planned registry.
-    }
+    } catch {}
     if (!complete) diverged.push(REGISTRY);
   }
   return diverged;
 }
 
-/**
- * Forward completion of a pending transaction. Each unit is attempted even
- * after another faults or diverges, so untouched scopes still land.
- */
 async function publishForward(
   destination: string,
   units: Contribution[],
@@ -575,18 +527,13 @@ async function publishForward(
   return { touched: await divergedUnits(destination, units, planned) };
 }
 
-/**
- * Atomic siblings of planned targets that an earlier process left. Lists only
- * the planned targets' directories, refusing a linked one, so unrelated live
- * content never stops replay. This process's own siblings are live writes.
- */
 async function publicationTemporaries(
   root: string,
   targets: Image,
 ): Promise<string[]> {
   const directories = new Set<string>();
   for (const path of targets.keys())
-    for (let parent = path; parent !== '.'; ) {
+    for (let parent = path; parent !== '.';) {
       parent = posix.dirname(parent);
       directories.add(parent);
     }
@@ -606,7 +553,6 @@ async function publicationTemporaries(
   return found;
 }
 
-/** Runs inside the selected root; never selects roots or writes W5 images. */
 export async function reconcileCodeReviewNamespaces(): Promise<void> {
   for (const namespace of [
     'code_review_registry',
@@ -668,13 +614,11 @@ export async function reconcileCodeReviewNamespaces(): Promise<void> {
     (!(await inspect(custody)) ||
       !(await readdir(custody)).some((name) => name.startsWith('preparing-')))
   ) {
-    // With nothing to reconcile, qualification is structural, not a chat scan.
     const current = await inspect(destination);
     if (current && !current.isDirectory())
       throw new Error(`Unsupported Code Review candidate: ${destination}`);
     return;
   }
-  // A replay's frozen preimage may hold debris; a fresh image must not.
   if (!recovering) await purgeAdoptionStaging(app);
   const images = recovering
     ? await settleAll(frozen.map((name) => snapshot(join(pending, name))))
@@ -693,7 +637,6 @@ export async function reconcileCodeReviewNamespaces(): Promise<void> {
   images[1] = legacyImage;
   const merged = await mergeImages(images);
   if (recovering) {
-    // Retained debris must not redirect replay writes through linked directories.
     const unexpected = await snapshot(
       join(pending, 'publication-temporaries'),
       '',
@@ -715,17 +658,12 @@ export async function reconcileCodeReviewNamespaces(): Promise<void> {
         `Code Review reconciliation retains another authority: ${namespace}`,
       );
   }
-  if (indexed) return; // Never relocate or republish an indexed real workspace.
-  // Nothing to add: the sources are absent or empty. Images never carry
-  // layouts, so a predecessor holding only layouts still has them copied
-  // through core-daemon (CAN-9905).
+  if (indexed) return;
   if (!recovering && originalSources.every((image) => image.size === 0)) {
     for (const source of sources)
       if (await inspect(source)) await relocatePredecessorLayouts(source);
     return;
   }
-  // Freeze preimages before publishing anything into the live namespace. A
-  // directory rename publishes the intent; abandoned preparation is evidence.
   if (!recovering) {
     const preparation = join(custody, `preparing-${randomUUID()}`);
     for (const [i, image] of [images[0], ...originalSources].entries())
@@ -741,8 +679,6 @@ export async function reconcileCodeReviewNamespaces(): Promise<void> {
     if (!sameImage(current, originalSources[i]))
       throw new Error('Code Review source changed during reconciliation.');
   }
-  // Forward-only: progress comes from custody and the sources, never from the
-  // live destination, which Code Review keeps writing under q-34.
   const units = contributions(merged, images[0]);
   const planned = merged.get(REGISTRY);
   const registryPlan =
@@ -755,8 +691,6 @@ export async function reconcileCodeReviewNamespaces(): Promise<void> {
     )
   ).some(Boolean);
   if (retired) {
-    // Retirement follows verified publication; later writes are live authority,
-    // so this comparison only warns, even when it cannot read them.
     const changed = await divergedUnits(app, units, registryPlan).then(
       (diverged) => diverged.length,
       () => 'unreadable',
@@ -767,7 +701,6 @@ export async function reconcileCodeReviewNamespaces(): Promise<void> {
         { units: changed },
       );
   } else {
-    // Publication writes only contributed files and the registry.
     const written: Image = new Map(units.flatMap((unit) => [...unit.files]));
     if (registryPlan) written.set(REGISTRY, registryPlan);
     if (recovering)
@@ -786,11 +719,8 @@ export async function reconcileCodeReviewNamespaces(): Promise<void> {
       registryPlan,
       images[0].get(REGISTRY),
     );
-    // `pending` stays, so a later launch resumes the faulted units.
     if (fault !== undefined) throw fault;
     if (touched.length > 0) {
-      // Touched units keep their live bytes and their sources; the abandoned
-      // custody keeps every frozen byte. A fresh run reports the conflict.
       await rename(pending, join(custody, `abandoned-${randomUUID()}`));
       if (recovering) return reconcileCodeReviewNamespaces();
       throw new Error(
@@ -798,12 +728,8 @@ export async function reconcileCodeReviewNamespaces(): Promise<void> {
       );
     }
   }
-  // Before retirement, while the predecessors are still live: core-daemon
-  // copies each predecessor layout into its scope (the destination's own
-  // wins). One it can't take leaves `pending`, so a later launch retries it.
   for (const source of sources)
     if (await inspect(source)) await relocatePredecessorLayouts(source);
-  // Retain predecessor bytes only after complete, verified publication.
   for (const [i, source] of sources.entries()) {
     if (!(await inspect(source))) continue;
     if (!sameImage(await snapshot(source), originalSources[i]))
@@ -813,11 +739,6 @@ export async function reconcileCodeReviewNamespaces(): Promise<void> {
   await rename(pending, join(custody, `completed-${randomUUID()}`));
 }
 
-/**
- * Copies every `worktree-data/<scope>/panel-layout.json` of a predecessor
- * root into the Code Review scope through core-daemon. The predecessor file
- * is never written, moved or removed here.
- */
 async function relocatePredecessorLayouts(root: string): Promise<void> {
   const worktreeData = join(root, 'worktree-data');
   if ((await entryKind(worktreeData)) !== 'directory') return;
@@ -836,7 +757,6 @@ async function relocatePredecessorLayouts(root: string): Promise<void> {
 
 const CODE_REVIEW_CHATS_MIGRATION_KEY = 'code_review_chats_app_workspace';
 
-/** The scope of a whole per-scope file or directory, if `path` is one. */
 function scopeUnit(path: string): string | undefined {
   if (path === 'chats/registry.json') return undefined;
   const [family, name, ...rest] = path.split('/');
@@ -858,7 +778,6 @@ async function entryKind(
   }
 }
 
-/** Registries and manifests the live readers would reject stay where they are. */
 async function readable(path: string, relative: string): Promise<boolean> {
   try {
     const data = await readFile(path);
@@ -876,27 +795,15 @@ async function readable(path: string, relative: string): Promise<boolean> {
 const ADOPTION_STAGING =
   /^\.code-review-adoption-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-/**
- * Removes crash debris from `moveAbsent`. A staged copy is always redundant,
- * because its source goes only after the copy lands. Best effort: leftover
- * debris is only a leak.
- */
 async function purgeAdoptionStaging(app: string): Promise<void> {
   try {
     if ((await entryKind(app)) !== 'directory') return;
     for (const name of await readdir(app))
       if (ADOPTION_STAGING.test(name))
         await rm(join(app, name), { recursive: true, force: true });
-  } catch {
-    // The next launch retries the purge.
-  }
+  } catch {}
 }
 
-/**
- * Base's EXDEV-safe move without overwrite. A cross-device copy is staged at
- * the destination root, never inside a family that readers enumerate, and
- * published only while `to` is still absent; the source goes only after that.
- */
 async function moveAbsent(
   from: string,
   to: string,
@@ -909,8 +816,6 @@ async function moveAbsent(
   } catch (error) {
     if (!isErrnoException(error) || error.code !== 'EXDEV') throw error;
   }
-  // A cross-device move copies and then removes: never for a tree holding a
-  // daemon-owned layout (CAN-9905). It stays in the source for a later launch.
   if (await treeHoldsPanelLayout(from))
     throw new Error('Code Review adoption keeps a panel layout in place.');
   const staging = join(destination, `.code-review-adoption-${randomUUID()}`);
@@ -934,11 +839,9 @@ async function moveAbsent(
 
 interface Adoption {
   adopted: number;
-  /** Entries a fault or a split scope left in the source; a later launch retries them. */
   failed: number;
 }
 
-/** Each scope's per-scope entries, as target paths under the destination. */
 type ScopeUnits = Map<string, Set<string>>;
 
 async function listScopeUnits(
@@ -961,11 +864,6 @@ async function listScopeUnits(
   return units;
 }
 
-/**
- * Per predecessor, each scope the fallback started moving and the entries it
- * planned to move. The plan tells a scope this fallback split apart from one
- * a cold load created at the same id.
- */
 async function readAdoptionJournal(path: string): Promise<ScopeUnits> {
   const plans: ScopeUnits = new Map();
   if ((await entryKind(path)) === 'absent') return plans;
@@ -1014,10 +912,6 @@ async function writeAdoptionJournal(
   });
 }
 
-/**
- * A planned entry has left the source, so this fallback split the scope.
- * Derived from the journal and the source, never from the destination.
- */
 function isSplit(
   scope: string,
   plans: ScopeUnits,
@@ -1029,15 +923,6 @@ function isSplit(
   );
 }
 
-/**
- * Base's missing-entry move, narrowed to whole scopes the destination lacks.
- * Never overwrites; divergent, unreadable and linked entries stay in the source.
- * A faulting entry is counted and skipped so it cannot strand its siblings.
- * A scope's plan is journaled before its first entry moves. A later launch
- * finishes a split scope only while every destination entry of it is planned;
- * it counts each leftover it cannot move, so the caller's marker waits for it.
- * A V2 store never moves ahead of its manifest.
- */
 async function adoptMissing(
   source: string,
   destination: string,
@@ -1046,11 +931,9 @@ async function adoptMissing(
 ): Promise<Adoption> {
   const result: Adoption = { adopted: 0, failed: 0 };
   if ((await entryKind(source)) !== 'directory') {
-    // Nothing is left to finish.
     await writeAdoptionJournal(journalPath, new Map()).catch(() => undefined);
     return result;
   }
-  // Throws when unreadable: without the plans no split scope can be told apart.
   const plans = await readAdoptionJournal(journalPath);
   if (
     !['absent', 'directory'].includes(
@@ -1062,7 +945,6 @@ async function adoptMissing(
   }
   const sourceUnits = await listScopeUnits(source, prefix);
   const destinationUnits = await listScopeUnits(destination, '');
-  // A cold load can create the rest of a split scope; then it stays put.
   const finishing = new Set(
     Array.from(plans.keys()).filter(
       (scope) =>
@@ -1107,7 +989,6 @@ async function adoptMissing(
     const scope = scopeUnit(target);
     if (entry.isSymbolicLink() || existing === 'other') return;
     if (entry.isDirectory() && scope === undefined && existing !== 'file') {
-      // Family roots hold scopes; other directories move whole when absent.
       if (existing === 'directory' || CHAT_FAMILIES.includes(target))
         return visit(posix.join(relative, entry.name));
     } else if (
@@ -1123,15 +1004,12 @@ async function adoptMissing(
       target === posix.join('chat-storage-v2', scope)
     ) {
       const manifest = `chat-storage-manifests/${scope}.json`;
-      // Without its manifest a cold load treats the store as V1 and removes it.
       if (
         faulted.has(manifest) ||
         (await entryKind(join(source, manifest))) !== 'absent'
       )
         throw new Error('Code Review V2 store waits for its manifest.');
     }
-    // The fallback never relocates a daemon-owned layout, even by rename
-    // (CAN-9905); qualification copies it through core-daemon instead.
     if (
       target.startsWith('worktree-data/') &&
       (await treeHoldsPanelLayout(from))
@@ -1145,14 +1023,12 @@ async function adoptMissing(
     const entries = await readdir(join(source, relative), {
       withFileTypes: true,
     });
-    // Sorted, so a scope's manifest moves before its V2 store.
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries)
       await move(relative, entry).catch(() => {
         result.failed += 1;
         faulted.add(posix.join(prefix, relative, entry.name));
       });
-    // Empty directories are not chat authority; base removed them too.
     await rmdir(join(source, relative)).catch(() => undefined);
   };
   await visit('');
@@ -1162,16 +1038,13 @@ async function adoptMissing(
     const left = remaining.get(scope);
     if (!left || !isSplit(scope, plans, remaining)) continue;
     split.set(scope, plan);
-    // Even a leftover that can never move, e.g. one a user write displaced.
     for (const target of left) if (!faulted.has(target)) result.failed += 1;
   }
-  // A stale journal is safe: finishing needs a planned entry gone from the source.
   await writeAdoptionJournal(journalPath, split).catch(() => undefined);
   return result;
 }
 
 export interface PredecessorAdoption extends Adoption {
-  /** `workspaces/code-review-chat` still needs base's `app_workspaces` move. */
   workspaceTreePending: boolean;
 }
 
@@ -1188,13 +1061,6 @@ async function adoptAll(
   }
 }
 
-/**
- * q-34 fallback after a failed startup qualification: moves predecessor chats
- * where base's one-shot app-managed migrations would have, with no preimage
- * custody and no merge. Skipped while custody is pending, so replay keeps its frozen
- * sources. As in base, a move with failed entries leaves its marker unset so
- * the next launch retries it. Revisit when CAN-4710 owns whole-root migration.
- */
 export async function adoptUnqualifiedCodeReviewPredecessors(): Promise<PredecessorAdoption> {
   for (const namespace of [
     'code_review_registry',
@@ -1205,18 +1071,13 @@ export async function adoptUnqualifiedCodeReviewPredecessors(): Promise<Predeces
   const result = { adopted: 0, failed: 0, workspaceTreePending: false };
   const custody = join(getDataDir(), '.code-review-namespace-custody');
   const treePending = !(await hasMigrationRun(APP_WORKSPACES_MIGRATION_KEY));
-  // Replay owns its frozen sources; a later launch retries once it settles.
   if ((await entryKind(join(custody, 'pending'))) !== 'absent')
     return { ...result, workspaceTreePending: treePending };
-  // Qualification can fail before its own purge, e.g. on a linked `workspaces/`.
   await purgeAdoptionStaging(
     getAppManagedChatWorkspaceDir(CODE_REVIEW_CHAT_PROJECT_ID),
   );
-  // Base skipped the tree move for an indexed id, too.
   if (await indexedSentinel()) return result;
   const destination = dirname(getCodeReviewChatsDir());
-  // Unlike base, never mixes review history into an indexed real workspace;
-  // routing that disagrees with the index has no safe destination either.
   if (
     destination !== getAppManagedChatWorkspaceDir(CODE_REVIEW_CHAT_PROJECT_ID)
   )

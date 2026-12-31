@@ -17,15 +17,9 @@ export { PULL_REQUEST_ACTION_TYPES, pullRequestActionSchema } from './actions';
 export interface AgentPullRequestCreateResult {
   number: number;
   url: string;
-  /** False when an open pull request for the branch was adopted. */
   created: boolean;
 }
 
-/**
- * The backend `pull_request.create` runs on: commit, push and open (or adopt)
- * the calling chat's pull request as the chat's owner. Failures are
- * `AgentPortError`s with agent-facing messages.
- */
 export interface AgentPullRequestPort<H> {
   create(
     idempotencyKey: string,
@@ -33,11 +27,6 @@ export interface AgentPullRequestPort<H> {
   ): Promise<AgentPullRequestCreateResult>;
 }
 
-/**
- * `pull_request.create`: the chat header's Create PR, for the agent. Opening
- * an already open pull request adopts it, so a retry is safe without a
- * receipt; the key only lets the host's git steps replay one tool call.
- */
 export function createPullRequestActionFamily<H>(options: {
   port: AgentPullRequestPort<H>;
 }): AgentActionFamily<H> {

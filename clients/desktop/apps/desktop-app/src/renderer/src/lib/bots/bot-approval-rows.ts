@@ -1,17 +1,3 @@
-/**
- * Bot modes S7b (CAN-10159): a window's "Waiting for you" rows for each open
- * Bot chat. One controller per chat reads the rows from main, applies every
- * reply through `mergeBotApprovalViews` (U3) and sends the person's answers;
- * the rows draw on their tool call or in the chat's end strip.
- *
- * - The store decides the state (U5): no clock here says a row expired. A
- *   timer reads the rows again one second after the earliest deadline.
- * - Rows are read again when main says the chat's rows changed (U2), when a
- *   Bot or a preference changes, when the workspace context or account
- *   changes, and on window focus (U6).
- * - One answer per row at a time (U8): a synchronous set, so a second click
- *   before React re-renders sends nothing.
- */
 import { useEffect, useRef } from 'react';
 import { create } from 'zustand';
 import {
@@ -30,19 +16,13 @@ import {
 } from '@canopy/ui-app/bots';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 
-/** One chat's rows in this window. */
 export interface BotApprovalChatRows {
   readonly views: BotApprovalViews;
-  /** The newest list failed: the last rows stay, their answers wait (U3). */
   readonly listFailed: boolean;
   readonly local: Readonly<Record<string, BotApprovalLineLocal>>;
-  /** Rows answered in this window; the end strip keeps them until the chat closes. */
   readonly answeredHere: ReadonlySet<string>;
-  /** The first loaded tool call each approval id sits on (U10). */
   readonly anchors: ReadonlyMap<string, string>;
-  /** S10: the newest applied list's streak outcomes; `null` before one. */
   readonly nudge: BotModeNudgeOutcomes | null;
-  /** S10 R8: this chat's streak card switched the Bot to Autopilot. */
   readonly nudgeSwitched: boolean;
 }
 
@@ -69,10 +49,8 @@ interface Controller {
   users: number;
   seq: number;
   readonly sending: Set<string>;
-  /** Rows whose lost reply is being checked: the list seq that decides it. */
   readonly checking: Map<string, number>;
   timer: ReturnType<typeof setTimeout> | null;
-  /** Failed lists in a row; sets the retry delay (U5: a deadline read that fails is tried again). */
   failures: number;
 }
 
@@ -126,8 +104,6 @@ function armDeadline(chatId: string, controller: Controller): void {
     if (Number.isFinite(at) && at < earliest) earliest = at;
   }
   if (!Number.isFinite(earliest)) return;
-  // The store expires a row at its deadline (`<=`); the margin keeps a read
-  // that lands just before it from arming the same timer again at once.
   const delay = Math.min(
     MAX_TIMER_MS,
     Math.max(earliest - Date.now(), 0) + DEADLINE_MARGIN_MS,
@@ -138,7 +114,6 @@ function armDeadline(chatId: string, controller: Controller): void {
   }, delay);
 }
 
-/** Applies a successful list reply, then settles lost-reply checks it decides. */
 function applyList(
   chatId: string,
   controller: Controller,
@@ -172,7 +147,6 @@ function applyList(
   armDeadline(chatId, controller);
 }
 
-/** Reads the chat's rows again; a reply older than the newest applied is dropped. */
 export function relistBotApprovals(chatId: string): void {
   const controller = controllers.get(chatId);
   if (controller === undefined) return;
@@ -185,8 +159,6 @@ export function relistBotApprovals(chatId: string): void {
         ? { ...current, listFailed: true }
         : current,
     );
-    // A failed read would otherwise leave rows stale (or "Checking…") until
-    // focus or another write: read again with a bounded backoff.
     if (controller.timer !== null) clearTimeout(controller.timer);
     const delay = Math.min(
       LIST_RETRY_MAX_MS,
@@ -244,7 +216,6 @@ function settleAnswer(
     }
   });
   if (reply.kind === 'outcome_unknown') {
-    // Main told every window anyway (U2); this read decides what to say.
     controller.checking.set(approvalId, controller.seq + 1);
     relistBotApprovals(chatId);
   } else if (reply.kind === 'not_found' || reply.kind === 'unavailable') {
@@ -254,14 +225,11 @@ function settleAnswer(
   }
 }
 
-/**
- * Sends the person's answer for one row with the revision they saw. A second
- * answer for the row while one is on its way sends nothing (U8).
- */
 export function answerBotApproval(
   chatId: string,
   approvalId: string,
   choice: BotApprovalLineChoice,
+  uploadFolder?: string | null,
 ): void {
   const controller = controllers.get(chatId);
   const rows = useBotApprovalRowsStore.getState().chats[chatId];
@@ -292,6 +260,9 @@ export function answerBotApproval(
       expectedRevision: view.revision,
       decision: choice === 'decline' ? 'declined' : 'approved',
       ...(choice === 'always-allow' ? { alwaysAllow: true } : {}),
+      ...(choice === 'always-allow' && uploadFolder !== undefined
+        ? { uploadFolder }
+        : {}),
     })
     .catch((error: unknown): BotApprovalsAnswerResponse => {
       reportClientAppError(error);
@@ -306,14 +277,12 @@ export function answerBotApproval(
     });
 }
 
-/** S10 R8: the chat's streak card saved Autopilot; its line shows until the chat closes. */
 export function markBotModeNudgeSwitched(chatId: string): void {
   update(chatId, (current) =>
     current.nudgeSwitched ? current : { ...current, nudgeSwitched: true },
   );
 }
 
-/** Records the tool calls the chat's rows sit on (U10). */
 export function setBotApprovalAnchors(
   chatId: string,
   anchors: ReadonlyMap<string, string>,
@@ -381,10 +350,6 @@ function startController(chat: BotApprovalChat): () => void {
   };
 }
 
-/**
- * Keeps one chat's rows read while it is shown. `contextKey` names the
- * workspace context and account: a change reads the rows again (U6).
- */
 export function useBotApprovalRowsController(
   chat: BotApprovalChat | null,
   contextKey: string,
@@ -401,7 +366,6 @@ export function useBotApprovalRowsController(
       return undefined;
     return startController({ projectId, worktreeId, chatId });
   }, [projectId, worktreeId, chatId]);
-  // The controller reads on start; read again only when the context changes.
   const readFor = useRef(contextKey);
   useEffect(() => {
     if (readFor.current === contextKey) return;
@@ -410,7 +374,6 @@ export function useBotApprovalRowsController(
   }, [chatId, contextKey]);
 }
 
-/** One chat's rows, or the empty state while none are read. */
 export function useBotApprovalChatRows(
   chatId: string | undefined,
 ): BotApprovalChatRows {
@@ -419,11 +382,6 @@ export function useBotApprovalChatRows(
   );
 }
 
-/**
- * The row a tool call draws in its place (U10): the chat's row for
- * `approvalId` when this call is the first loaded one for it; null before
- * the rows are read and for any other call.
- */
 export function useBotApprovalAnchoredRow(
   chatId: string | undefined,
   approvalId: string | null,

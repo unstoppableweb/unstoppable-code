@@ -28,17 +28,6 @@ import type {
   W5WorkspaceCommandStorage,
 } from './ports';
 
-/*
- * `core.workspace.sourceRepo.initialize` on the daemon's W5 host (CAN-9912,
- * CAN-3819): two-phase keyed lifecycle (2D, reserve before Git).
- * Admission checks expectedRevision, workspace index uniqueness, and manifest
- * eligibility before reserving the key. Once reserved, the host builds the
- * portable manifest, creates and commits the managed source repository,
- * commits the W5 workspace manifest binding in one named decision, repairs
- * existing root worktrees, and finally records the keyed receipt outcome
- * (omitting the host path `sourceRepoPath` on the wire per A5).
- */
-
 export type WorkspaceSourceRepoInitSource = 'desktop';
 
 export interface WorkspaceSourceRepoInitRequest {
@@ -47,8 +36,6 @@ export interface WorkspaceSourceRepoInitRequest {
   readonly repoName?: string;
   readonly idempotencyKey: string;
   readonly source: WorkspaceSourceRepoInitSource;
-  /** Present only for composition.promote. The new name and source binding
-   * are published together, never as an initialized temporary project. */
   readonly promotionName?: string;
 }
 
@@ -157,11 +144,6 @@ function setOrderedKey(
   return ordered;
 }
 
-/**
- * Applies `workspace.source.initialize` to a raw stored `workspace.json`
- * document while preserving every unrelated key and any repo added while
- * the source repository was being committed.
- */
 export function applyW5SourceInitializationDocument(
   document: Readonly<Record<string, unknown>>,
   prepared: Pick<
@@ -325,7 +307,6 @@ export function createWorkspaceSourceRepoInitCommand(
               ...(repoName !== undefined ? { repoName } : {}),
             });
 
-            // Phase 1: commit the workspace manifest binding in one named W5 decision.
             await host.withCommit(
               {
                 operation: commit.operation,
@@ -412,13 +393,11 @@ export function createWorkspaceSourceRepoInitCommand(
               },
             );
 
-            // Repair any existing root worktrees now that sourceRepoPath is committed.
             await host.repairExistingRootWorktrees(
               workspaceId,
               prepared.sourceRepoPath,
             );
 
-            // Phase 2: save the portable outcome (no host path) in a receipt-only commit.
             const outcome = CoreWorkspaceSourceRepoInitializeResultSchema.parse(
               {
                 workspaceId,

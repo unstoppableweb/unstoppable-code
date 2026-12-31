@@ -1,30 +1,16 @@
-/**
- * Byte-identity golden for the canonical chat-storage write path.
- *
- * A fixed command sequence runs against the real V2 backend on a temporary
- * directory. The test records every JSON file the cooperative writer produced
- * (journal records, pending payloads, index files, sidecars) in write order,
- * every file and directory sync in order, a digest of the scope tree after
- * each step, and the complete final tree. The fixture was recorded from the
- * pre-phase-07 write path, refreshed for CAN-390 conversational-role metadata.
- * Any change to the bytes a commit writes, the
- * order it writes them in, or the syncs it issues fails here.
- *
- * Only non-deterministic identifiers are normalized: random UUIDs (temporary
- * suffixes, transaction and migration ids) become `<uuid>`. `Date` is frozen.
- *
- * Re-record deliberately, and only for an intended format change:
- * `RECORD_CHAT_STORAGE_GOLDEN=1 npm test -- chat-storage-commit-golden`.
- */
 import { createHash } from 'node:crypto';
 import ts from 'typescript';
 import {
+  copyFile,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   readdir,
   rm,
+  stat,
   writeFile,
+  type FileHandle,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, sep } from 'node:path';
@@ -47,9 +33,22 @@ import { ChatStorageTransactions } from '../lib/chat-storage-transactions';
 import * as cooperativeJson from '@canopy/core-runtime/node/chat/storage/cooperative-json';
 import * as directorySync from '../lib/fsync-directory';
 import { ChatStateV2Backend } from '../services/chat-state-v2-backend';
-import { StorageWriteRefusedError } from '@canopy/core-runtime/storage';
+import { registerChatDeltaJournalWindowSuite } from './chat-delta-journal-window-suite';
+import { registerChatStreamedEventsDaemonSuite } from './chat-streamed-events-daemon-suite';
+import { copiedChatFiles } from './helpers/copied-chat-files';
+import {
+  STORAGE_OWNERSHIP,
+  StorageWriteRefusedError,
+} from '@canopy/core-runtime/storage';
+import { CHAT_STORAGE_WRITER_NAMESPACES } from '@canopy/core-runtime/node/agent/hosting';
 import { isErrnoException, isRecord } from '../lib/type-guards';
-import { existsSync } from 'node:fs';
+import {
+  existsSync,
+  fstatSync,
+  renameSync,
+  statSync,
+  type StatOptions,
+} from 'node:fs';
 import {
   ChatStorageDirectorySyncConflictError,
   ChatStorageDirectorySyncUnavailableError,
@@ -94,7 +93,7 @@ import { isCustomBotProject as protocolIsCustomBotProject } from '@canopy/protoc
 import * as resolveWorktree from '../lib/resolve-worktree';
 import * as workspacePersistence from '../lib/workspace-persistence';
 import * as chatStateJournal from '../lib/chat-state-journal';
-import { VisualStagingStoreImpl } from '../lib/visual-staging';
+import { VisualStagingStoreImpl } from '@canopy/core-runtime/node/chat/state/lib/visual-staging';
 import {
   chatVisualStagingPublicationGeneration,
   chatVisualStagingScopesMarkerExists,
@@ -113,8 +112,14 @@ const { getDataDir } = paths;
 
 const FIXTURE = join(__dirname, 'fixtures', 'chat-storage-commit-golden.json');
 const RECORD = process.env.RECORD_CHAT_STORAGE_GOLDEN === '1';
+const AS_DAEMON = { writerPrincipal: 'daemon' } as const;
+const CHAT_WRITER_ROW_IDS = new Set<string>(CHAT_STORAGE_WRITER_NAMESPACES);
+const IN_PROCESS = {
+  ownershipRows: STORAGE_OWNERSHIP.filter(
+    ({ id }) => !CHAT_WRITER_ROW_IDS.has(id),
+  ),
+};
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
-/** Files up to this size are kept verbatim; larger ones by digest. */
 const VERBATIM_BYTES = 4096;
 
 interface GoldenFile {
@@ -128,6 +133,10 @@ interface Golden {
   syncs: string[];
   steps: Array<{ label: string; tree: string }>;
   tree: Record<string, GoldenFile>;
+}
+
+function isFileHandle(value: unknown): value is FileHandle {
+  return isRecord(value) && typeof value.stat === 'function';
 }
 
 function isGolden(value: unknown): value is Golden {
@@ -152,7 +161,6 @@ const message = (
   blocks: [{ type: 'text', text }],
 });
 
-/** Escapes, separators, astral and lone surrogates, and control characters. */
 const TRICKY_TEXT =
   'quote " backslash \\ tab \t newline \n nul \u0000 bell \u0007 ' +
   'line-sep \u2028 para-sep \u2029 emoji 🌲👩‍💻 cjk 漢字 accent é ' +
@@ -245,9 +253,79 @@ describe('chat storage commit golden', () => {
     await rm(sourceRoot, { recursive: true, force: true });
   });
 
+  it('I2 P2-b keeps a main-hosted claim recoverable as the attempt ledger fills', async () => {
+    const store = new ChatStorageV2(root, 'scope');
+    await store.migrate(
+      scopeSource([{ id: 'chat', messages: [] }]),
+      undefined,
+      AS_DAEMON,
+    );
+    const backend = new ChatStateV2Backend(store, AS_DAEMON);
+    await backend.load();
+    const claim = {
+      host: 'electron_main',
+      launchRequestId: 'launch',
+      intentDigest: 'digest',
+      turnRunId: 'held',
+    } as const;
+    const remoteBridge = {
+      controllerDeviceId: 'controller',
+      bridgeId: 12,
+      ownerInstance: '9ed70fe0-b2a0-4b6a-9e90-d5dd7271101a',
+    };
+    await backend.transact(
+      (_state, _revision, tx) => {
+        const ledger = tx.turnLaunchAttempts;
+        if (!ledger) throw new Error('Expected the recovery ledger');
+        const attempt = { chatId: 'chat', eventNamespace: 'chat' };
+        ledger.put({
+          ...attempt,
+          attemptRef: 'held',
+          messageId: 'first',
+          admissionGeneration: 1,
+          state: 'accepted',
+          claim,
+          remoteBridge,
+        });
+        for (let generation = 2; generation <= 65; generation += 1) {
+          ledger.put({
+            ...attempt,
+            attemptRef: 'later-' + generation,
+            messageId: 'message-' + generation,
+            admissionGeneration: generation,
+            state: 'stopped',
+          });
+        }
+        return [];
+      },
+      { source: 'renderer-command', mutationId: 'fill', chatIds: ['chat'] },
+    );
+    const restored = new ChatStateV2Backend(
+      new ChatStorageV2(root, 'scope'),
+      AS_DAEMON,
+    );
+    await restored.load();
+    await restored.transact(
+      (_state, _revision, tx) => {
+        const ledger = tx.turnLaunchAttempts;
+        expect(ledger?.find('held')).toMatchObject({
+          state: 'accepted',
+          claim,
+          remoteBridge,
+        });
+        expect(ledger?.find('later-2')).toBeUndefined();
+        expect(ledger?.find('later-65')).toBeDefined();
+        return [];
+      },
+      {
+        source: 'renderer-command',
+        mutationId: 'read-back',
+        chatIds: ['chat'],
+      },
+    );
+  });
+
   it('restores exact file identities and visible references from a committed transcript', async () => {
-    // Probe the real temporary volume, not the OS default: insensitive volumes
-    // cannot represent both targets. Keep all other names covered there.
     await writeFile(join(sourceRoot, 'A.ts'), 'upper-case target\n', {
       flag: 'wx',
     });
@@ -275,8 +353,6 @@ describe('chat storage commit golden', () => {
         bytes: 'spaces and apostrophe target\n',
       },
       { path: 'literal/name.ts', label: 'name.ts', bytes: 'nested target\n' },
-      // Win32 treats backslash as a separator and colon as a stream delimiter;
-      // neither can represent these literal POSIX filenames.
       ...(process.platform === 'win32'
         ? []
         : [
@@ -309,8 +385,12 @@ describe('chat storage commit golden', () => {
       ],
     };
     const store = new ChatStorageV2(root, 'scope');
-    await store.migrate(scopeSource([{ id: 'chat', messages: [] }]));
-    const backend = new ChatStateV2Backend(store);
+    await store.migrate(
+      scopeSource([{ id: 'chat', messages: [] }]),
+      undefined,
+      AS_DAEMON,
+    );
+    const backend = new ChatStateV2Backend(store, AS_DAEMON);
     await backend.load();
     await backend.transact(
       () => [{ type: 'message.upserted', chatId: 'chat', message: prompt }],
@@ -321,9 +401,10 @@ describe('chat storage commit golden', () => {
       },
     );
 
-    // Neither the backend nor the transcript reader may retain the writer's
-    // in-memory message: a new storage owner must recover the committed row.
-    const restored = new ChatStateV2Backend(new ChatStorageV2(root, 'scope'));
+    const restored = new ChatStateV2Backend(
+      new ChatStorageV2(root, 'scope'),
+      AS_DAEMON,
+    );
     await restored.load();
     const page = await restored.page('chat');
     expect(page.totalMessages).toBe(1);
@@ -351,6 +432,132 @@ describe('chat storage commit golden', () => {
     });
   });
 
+  it('commits a repeated large tool output while an identical copy replaces its artifact', async () => {
+    const output = 'deterministic large tool output\n'.repeat(4_096);
+    const readTurn = (id: string): PersistedChatMessage => ({
+      id,
+      role: 'assistant',
+      timestamp: 1,
+      blocks: [
+        {
+          type: 'tool_use',
+          toolUseId: `${id}-tool`,
+          toolName: 'Read',
+          input: '{"file_path":"large.txt"}',
+        },
+        {
+          type: 'tool_result',
+          toolUseId: `${id}-tool`,
+          toolName: 'Read',
+          output,
+          isError: false,
+        },
+      ],
+    });
+    const commit = (
+      backend: ChatStateV2Backend,
+      id: string,
+    ): ReturnType<ChatStateV2Backend['transact']> =>
+      backend.transact(
+        () => [
+          { type: 'message.upserted', chatId: 'chat', message: readTurn(id) },
+        ],
+        { source: 'renderer-command', mutationId: id, chatIds: ['chat'] },
+      );
+    const store = new ChatStorageV2(root, 'scope');
+    await store.migrate(
+      scopeSource([{ id: 'chat', messages: [] }]),
+      undefined,
+      AS_DAEMON,
+    );
+    const first = new ChatStateV2Backend(store, AS_DAEMON);
+    await first.load();
+    await commit(first, 'first-read');
+
+    const artifacts: string[] = [];
+    for await (const path of files(root))
+      if (
+        path.includes(`${sep}tool-output${sep}`) &&
+        !basename(path).startsWith('.')
+      )
+        artifacts.push(path);
+    expect(artifacts).toHaveLength(1);
+    const [artifact] = artifacts;
+    const copy = join(dirname(artifact), '.identical-copy');
+    await copyFile(artifact, copy);
+    let replaceOnStat: number | undefined = (await stat(artifact)).ino;
+    let replacedBy: number | undefined;
+    let reopened = false;
+    const probe = await open(artifact, 'r');
+    const handlePrototype: unknown = Object.getPrototypeOf(probe);
+    await probe.close();
+    if (!isFileHandle(handlePrototype))
+      throw new Error('Missing file handle prototype');
+    jest.spyOn(handlePrototype, 'stat').mockImplementation(function (
+      this: FileHandle,
+      options?: StatOptions,
+    ) {
+      const info = fstatSync(this.fd, options);
+      const ino = Number(info.ino);
+      if (replaceOnStat !== undefined && ino === replaceOnStat) {
+        replaceOnStat = undefined;
+        renameSync(copy, artifact);
+        replacedBy = statSync(artifact).ino;
+      } else if (replacedBy !== undefined && ino === replacedBy) {
+        reopened = true;
+      }
+      return Promise.resolve(info);
+    });
+
+    const second = new ChatStateV2Backend(
+      new ChatStorageV2(root, 'scope'),
+      AS_DAEMON,
+    );
+    await second.load();
+    await commit(second, 'second-read');
+    expect(replaceOnStat).toBeUndefined();
+    expect(reopened).toBe(true);
+
+    const restored = new ChatStateV2Backend(
+      new ChatStorageV2(root, 'scope'),
+      AS_DAEMON,
+    );
+    await restored.load();
+    const page = await restored.page('chat');
+    expect(page.messages.map((row) => row.id)).toEqual([
+      'first-read',
+      'second-read',
+    ]);
+    await copyFile(artifact, copy);
+    replaceOnStat = (await stat(artifact)).ino;
+    replacedBy = undefined;
+    reopened = false;
+    const reopenedAfterRead: boolean[] = [];
+    for (const row of page.messages) {
+      const result = row.blocks.find((block) => block.type === 'tool_result');
+      if (result?.type !== 'tool_result' || !result.fullOutputRef)
+        throw new Error('Missing stored tool output');
+      let text = '';
+      let offset: number | undefined = 0;
+      while (offset !== undefined) {
+        const part = await restored.toolOutput(
+          'chat',
+          row.id,
+          result.toolUseId,
+          result.fullOutputRef,
+          offset,
+          65_536,
+        );
+        reopenedAfterRead.push(reopened);
+        text += part.text;
+        offset = part.nextOffset;
+      }
+      expect(text).toBe(output);
+    }
+    expect(replaceOnStat).toBeUndefined();
+    expect(reopenedAfterRead[0]).toBe(true);
+  });
+
   it('writes byte-identical files, in the same order, with the same syncs', async () => {
     const store = new ChatStorageV2(root, 'scope');
     const display = (path: string): string => {
@@ -358,8 +565,6 @@ describe('chat storage commit golden', () => {
       return normalize(base.split(sep).join('/'));
     };
 
-    // Payload files are removed once their commit applies, so record every
-    // cooperative write as it lands.
     const writes: Golden['writes'] = [];
     const write = cooperativeJson.writeJsonValuesCooperatively;
     jest
@@ -421,10 +626,12 @@ describe('chat storage commit golden', () => {
         },
         { id: 'sibling', messages: [message('s0', 'sibling', 'user')] },
       ]),
+      undefined,
+      AS_DAEMON,
     );
     await step('migrated');
 
-    const backend = new ChatStateV2Backend(store);
+    const backend = new ChatStateV2Backend(store, AS_DAEMON);
     await backend.load();
     let mutationOrdinal = 0;
     const transact = async (
@@ -439,7 +646,6 @@ describe('chat storage commit golden', () => {
       } = {},
     ): Promise<void> => {
       mutationOrdinal += 1;
-      // Retain the legacy input key order covered by the byte-for-byte golden.
       const commandResult = options.receipt
         ? ({
             commandId: `command-${mutationOrdinal}`,
@@ -584,21 +790,23 @@ describe('chat storage commit golden', () => {
           ],
         },
       ]),
+      undefined,
+      AS_DAEMON,
     );
-    const metadata = await new ChatStateV2Backend(source).state();
-    await backend.importScope(
-      source,
-      { tabsFile: metadata.tabsFile, archivesFile: metadata.archivesFile },
-      { merge: true, mutationId: 'import-1' },
-    );
+    const metadata = await new ChatStateV2Backend(source, AS_DAEMON).state();
+    await backend.importScope(source, copiedChatFiles(metadata), {
+      merge: true,
+      mutationId: 'import-1',
+    });
     await step('merged import');
 
-    // A commit interrupted after its journal record published, then recovered
-    // by a new owner.
-    const interrupted = new ChatStorageTransactions(store, (point) =>
-      point === 'journal'
-        ? Promise.reject(new Error('interrupt'))
-        : Promise.resolve(),
+    const interrupted = new ChatStorageTransactions(
+      store,
+      (point) =>
+        point === 'journal'
+          ? Promise.reject(new Error('interrupt'))
+          : Promise.resolve(),
+      AS_DAEMON,
     );
     const next = await interrupted.load();
     next.live.tabs[0].title = 'Recovered title';
@@ -613,7 +821,10 @@ describe('chat storage commit golden', () => {
       ]),
     ).rejects.toThrow('interrupt');
     await step('journal published, apply interrupted');
-    await new ChatStateV2Backend(new ChatStorageV2(root, 'scope')).load();
+    await new ChatStateV2Backend(
+      new ChatStorageV2(root, 'scope'),
+      AS_DAEMON,
+    ).load();
     await step('recovered');
 
     const actual: Golden = { writes, syncs, steps, tree: await tree() };
@@ -623,7 +834,6 @@ describe('chat storage commit golden', () => {
     }
     const expected: unknown = JSON.parse(await readFile(FIXTURE, 'utf8'));
     if (!isGolden(expected)) throw new Error('Invalid golden fixture');
-    // Compare the parts separately so a failure names what diverged.
     expect(actual.syncs).toEqual(expected.syncs);
     expect(actual.writes).toEqual(expected.writes);
     expect(actual.tree).toEqual(expected.tree);
@@ -637,6 +847,8 @@ describe('CAN-9199 S10: chat writer principal option', () => {
     try {
       await new ChatStorageV2(root, 'scope').migrate(
         scopeSource([{ id: 'chat', messages: [] }]),
+        undefined,
+        IN_PROCESS,
       );
       const write = async (backend: ChatStateV2Backend): Promise<void> => {
         await backend.load();
@@ -656,24 +868,28 @@ describe('CAN-9199 S10: chat writer principal option', () => {
         );
       };
 
-      // No chat ownership row names the daemon yet, so a daemon writer is
-      // refused, typed, and nothing is written.
       await expect(
         write(
           new ChatStateV2Backend(new ChatStorageV2(root, 'scope'), {
+            ...IN_PROCESS,
             writerPrincipal: 'daemon',
           }),
         ),
       ).rejects.toBeInstanceOf(StorageWriteRefusedError);
       const untouched = new ChatStateV2Backend(
         new ChatStorageV2(root, 'scope'),
+        IN_PROCESS,
       );
       await untouched.load();
       expect((await untouched.page('chat')).totalMessages).toBe(0);
 
-      // Without the option the backend writes as Electron main.
-      await write(new ChatStateV2Backend(new ChatStorageV2(root, 'scope')));
-      const written = new ChatStateV2Backend(new ChatStorageV2(root, 'scope'));
+      await write(
+        new ChatStateV2Backend(new ChatStorageV2(root, 'scope'), IN_PROCESS),
+      );
+      const written = new ChatStateV2Backend(
+        new ChatStorageV2(root, 'scope'),
+        IN_PROCESS,
+      );
       await written.load();
       expect((await written.page('chat')).totalMessages).toBe(1);
     } finally {
@@ -728,10 +944,6 @@ describe('CAN-9199 S10: chat writer principal option', () => {
         ],
       });
     try {
-      // Seed an unmigrated v1 legacy file plus a visual-staging marker and
-      // staged file in an unserved cowork workspace; daemon repository must
-      // refuse migration under unflipped rows without creating any v2 dir or
-      // sweeping/deleting any visual-staging files.
       const markerPath = join(root, 'chat-visual-staging-scopes.json');
       const coworkStagingDir = join(
         root,
@@ -763,6 +975,7 @@ describe('CAN-9199 S10: chat writer principal option', () => {
         'utf8',
       );
       const daemonRepo = new ChatStateV2Repository({
+        ...IN_PROCESS,
         writerPrincipal: 'daemon',
       });
       let migrationError: unknown;
@@ -785,10 +998,7 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       expect(existsSync(coworkStagedFile)).toBe(true);
       expect(existsSync(markerPath)).toBe(true);
 
-      // Migrate as Electron main, seed an expired file inside this scope's
-      // visual-staging dir, and verify daemon repository neither sweeps it
-      // during read nor writes on transact under unflipped rows.
-      const desktopRepo = new ChatStateV2Repository();
+      const desktopRepo = new ChatStateV2Repository(IN_PROCESS);
       const loaded = await desktopRepo.getState(scope);
       expect(loaded.tabsFile.tabs.map((tab) => tab.id)).toEqual(['legacy-1']);
       await desktopRepo.drainAll();
@@ -800,6 +1010,7 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       await writeFile(markerPath, JSON.stringify({ version: 1 }), 'utf8');
 
       const daemonWriteRepo = new ChatStateV2Repository({
+        ...IN_PROCESS,
         writerPrincipal: 'daemon',
       });
       await expect(daemonWriteRepo.getState(scope)).rejects.toThrow();
@@ -825,7 +1036,7 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       expect(existsSync(coworkStagedFile)).toBe(true);
       expect(existsSync(markerPath)).toBe(true);
 
-      const verifyRepo = new ChatStateV2Repository();
+      const verifyRepo = new ChatStateV2Repository(IN_PROCESS);
       const after = await verifyRepo.getState(scope);
       expect(after.tabsFile.tabs.map((tab) => tab.id)).toEqual(['legacy-1']);
       await verifyRepo.drainAll();
@@ -893,15 +1104,14 @@ describe('CAN-9199 S10: chat writer principal option', () => {
         ],
       });
     try {
-      // Case 1: already-migrated v2 scope with an unreferenced artifact file.
-      // Daemon repository read under unflipped rows must neither promote nor
-      // reclaim unreferenced artifacts.
       const v2Paths = pathsFor(v2Scope.worktreeId);
       const v2Store = ChatStorageV2.fromLegacyPaths(v2Paths);
       await v2Store.migrate(
         scopeSource([
           { id: 'chat-v2', messages: [message('m1', 'hello v2', 'user')] },
         ]),
+        undefined,
+        IN_PROCESS,
       );
       expect(await v2Store.format()).toBe('v2');
       const v2OrphanArtifact = join(
@@ -915,6 +1125,7 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       await writeFile(v2OrphanArtifact, 'unreferenced-v2', 'utf8');
 
       const daemonV2Repo = new ChatStateV2Repository({
+        ...IN_PROCESS,
         writerPrincipal: 'daemon',
         enableFormat4: true,
       });
@@ -925,10 +1136,6 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       expect(await v2Store.format()).toBe('v2');
       expect(existsSync(v2OrphanArtifact)).toBe(true);
 
-      // Case 2: checkpointed format-4 scope with retained legacy tabs file and
-      // an unreferenced artifact file. Daemon repository read under unflipped
-      // rows must leave both untouched (no completeLegacyCleanup, no artifact
-      // maintenance).
       const f4Paths = pathsFor(f4Scope.worktreeId);
       await mkdir(dirname(f4Paths.tabs), { recursive: true });
       const legacyTabsPayload = JSON.stringify({
@@ -946,6 +1153,7 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       });
       await writeFile(f4Paths.tabs, legacyTabsPayload, 'utf8');
       const desktopF4Repo = new ChatStateV2Repository({
+        ...IN_PROCESS,
         enableFormat4: true,
         format4Promotion: (): boolean => true,
       });
@@ -953,9 +1161,6 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       await desktopF4Repo.drainAll();
       const f4Store = ChatStorageV2.fromLegacyPaths(f4Paths);
       expect(await f4Store.format()).toBe('v4');
-      // Convert the manifest to a checkpointed format-4 manifest (no active
-      // journal field) so load() enters the read-only backend path and reaches
-      // tryPromote / completeLegacyCleanup / requestArtifactMaintenance.
       const f4Manifest = JSON.parse(
         await readFile(f4Store.manifestPath, 'utf8'),
       ) as Record<string, unknown>;
@@ -963,8 +1168,6 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       await writeFile(f4Store.manifestPath, JSON.stringify(f4Manifest), 'utf8');
       expect(await f4Store.format()).toBe('v4');
       expect(await f4Store.journalFile()).toBeUndefined();
-      // Restore the exact legacy file that migration recorded in legacy-sources
-      // so completeLegacyCleanup would delete it when writes are admitted.
       await writeFile(f4Paths.tabs, legacyTabsPayload, 'utf8');
       const f4OrphanArtifact = join(
         f4Store.directory,
@@ -975,9 +1178,6 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       );
       await mkdir(dirname(f4OrphanArtifact), { recursive: true });
       await writeFile(f4OrphanArtifact, 'unreferenced-f4', 'utf8');
-      // Seed an orphan delegation directory and stream-catalog entry so
-      // drainAll / evictScope -> backend.flush -> reclaimStreamOrphans would
-      // prune both if writes were not gated on write admission.
       const delegationsDir = join(
         f4Store.directory,
         'transcripts',
@@ -1017,10 +1217,8 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       });
       await writeFile(streamCatalogPath, catalogWithOrphan, 'utf8');
 
-      // Daemon under unflipped compiled rows: load, evictScope, and drainAll
-      // must stay strictly read-only (no legacy cleanup, no artifact reclaim,
-      // no orphan delegation pruning or stream-catalog rewrite).
       const daemonF4Repo = new ChatStateV2Repository({
+        ...IN_PROCESS,
         writerPrincipal: 'daemon',
         enableFormat4: true,
       });
@@ -1035,8 +1233,6 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       expect(existsSync(orphanDelegationFile)).toBe(true);
       expect(await readFile(streamCatalogPath, 'utf8')).toBe(catalogWithOrphan);
 
-      // Electron main under daemon-flipped rows: likewise refused writes on
-      // load, evictScope, and drainAll while preserving read-only teardown.
       const { STORAGE_OWNERSHIP } =
         await import('@canopy/core-runtime/storage');
       const { AGENT_HOST_NAMESPACES } =
@@ -1070,15 +1266,13 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       expect(existsSync(orphanDelegationFile)).toBe(true);
       expect(await readFile(streamCatalogPath, 'utf8')).toBe(catalogWithOrphan);
 
-      // Control: an admitted electron_main backend flush prunes the orphan
-      // delegation tree and catalog entry, and an admitted repository cleans
-      // up the retained legacy file and reclaims the unreferenced artifact.
-      await new ChatStateV2Backend(f4Store).flush();
+      await new ChatStateV2Backend(f4Store, IN_PROCESS).flush();
       expect(existsSync(orphanDelegationDir)).toBe(false);
       expect(
         JSON.parse(await readFile(streamCatalogPath, 'utf8')),
       ).toMatchObject({ parents: {} });
       const admittedRepo = new ChatStateV2Repository({
+        ...IN_PROCESS,
         enableFormat4: true,
       });
       await admittedRepo.getState(f4Scope);
@@ -1112,7 +1306,6 @@ describe('CAN-9199 S10: chat writer principal option', () => {
         join(root, 'chat-archives', 'scope.json'),
         join(root, 'chat-journals', 'scope.jsonl'),
       ]);
-      // Interrupt right after publishing the v2 manifest (cleanupComplete: false).
       await expect(
         store.migrate(
           scopeSource([
@@ -1122,13 +1315,13 @@ describe('CAN-9199 S10: chat writer principal option', () => {
             point === 'manifest'
               ? Promise.reject(new Error('interrupted after manifest'))
               : Promise.resolve(),
+          IN_PROCESS,
         ),
       ).rejects.toThrow('interrupted after manifest');
       expect(existsSync(legacyTabs)).toBe(true);
 
-      // Under unflipped compiled rows, daemon recovery must be refused and
-      // must leave the legacy file and manifest untouched.
       const daemonUnflipped = new ChatStorageTransactions(store, undefined, {
+        ...IN_PROCESS,
         writerPrincipal: 'daemon',
       });
       await expect(daemonUnflipped.load()).rejects.toBeInstanceOf(
@@ -1140,8 +1333,6 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       ) as { cleanupComplete?: boolean };
       expect(manifestBefore.cleanupComplete).toBe(false);
 
-      // Under flipped daemon rows, electron_main is refused with daemon_owned,
-      // while daemon recovery succeeds and finishes cleanup.
       const daemonFlippedRows = [
         ...STORAGE_OWNERSHIP.filter(
           (row) => !new Set<string>(AGENT_HOST_NAMESPACES).has(row.id),
@@ -1214,9 +1405,6 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       join(root, 'chat-journals', 'scope-resume.jsonl'),
     ]);
     try {
-      // 1. Initial migration while another holder owns the scope writer lock:
-      // must fail WRITER_UNAVAILABLE before calling sourceFactory or writing
-      // any canonical storage or manifest.
       await acquireChatScopeWriterLock(initStore.directory);
       await releaseChatScopeWriterLock(initStore.directory);
       const initLockPath = await chatScopeWriterLockPath(initStore.directory);
@@ -1230,7 +1418,9 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       };
       const initHolder = openForeignLock(initLockPath);
       try {
-        await expect(initStore.migrate(countedSource)).rejects.toMatchObject({
+        await expect(
+          initStore.migrate(countedSource, undefined, AS_DAEMON),
+        ).rejects.toMatchObject({
           name: ChatScopeWriterLockError.name,
           code: 'WRITER_UNAVAILABLE',
         });
@@ -1240,8 +1430,7 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       } finally {
         initHolder.close();
       }
-      // Once the foreign holder releases the lock, initial migration succeeds.
-      await initStore.migrate(countedSource);
+      await initStore.migrate(countedSource, undefined, AS_DAEMON);
       expect(sourceCalls).toBe(1);
       expect(
         (
@@ -1251,10 +1440,6 @@ describe('CAN-9199 S10: chat writer principal option', () => {
         ).cleanupComplete,
       ).toBe(true);
 
-      // 2. Interrupted cleanup (manifest published, cleanupComplete: false):
-      // while another holder owns the scope writer lock, resuming migration
-      // must fail WRITER_UNAVAILABLE without removing legacy files or marking
-      // cleanupComplete.
       const legacyTabs = join(root, 'chats', 'scope-resume.json');
       await mkdir(dirname(legacyTabs), { recursive: true });
       await writeFile(legacyTabs, '{"version":1,"tabs":[]}', 'utf8');
@@ -1267,6 +1452,7 @@ describe('CAN-9199 S10: chat writer principal option', () => {
             point === 'manifest'
               ? Promise.reject(new Error('interrupted after manifest'))
               : Promise.resolve(),
+          AS_DAEMON,
         ),
       ).rejects.toThrow('interrupted after manifest');
       expect(existsSync(legacyTabs)).toBe(true);
@@ -1278,9 +1464,13 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       const resumeHolder = openForeignLock(resumeLockPath);
       try {
         await expect(
-          resumeStore.migrate(() => {
-            throw new Error('must not rebuild source');
-          }),
+          resumeStore.migrate(
+            () => {
+              throw new Error('must not rebuild source');
+            },
+            undefined,
+            AS_DAEMON,
+          ),
         ).rejects.toMatchObject({
           name: ChatScopeWriterLockError.name,
           code: 'WRITER_UNAVAILABLE',
@@ -1297,10 +1487,13 @@ describe('CAN-9199 S10: chat writer principal option', () => {
         resumeHolder.close();
       }
 
-      // Once released, interrupted cleanup completes cleanly.
-      await resumeStore.migrate(() => {
-        throw new Error('must not rebuild source');
-      });
+      await resumeStore.migrate(
+        () => {
+          throw new Error('must not rebuild source');
+        },
+        undefined,
+        AS_DAEMON,
+      );
       expect(existsSync(legacyTabs)).toBe(false);
       expect(
         (
@@ -1346,6 +1539,7 @@ describe('CAN-9199 S10: chat writer principal option', () => {
     };
     const makeRepo = (): InstanceType<typeof ChatStateV2Repository> =>
       new ChatStateV2Repository({
+        ...AS_DAEMON,
         enableFormat4: false,
         resolvePaths: () => ({
           tabs: join(root, 'chats', `${scopeId}.json`),
@@ -1354,12 +1548,12 @@ describe('CAN-9199 S10: chat writer principal option', () => {
         }),
       });
     try {
-      // Seed an already-migrated v2 scope (no selected delta journal) and
-      // release the writer lock so another holder can take it.
       await store.migrate(
         scopeSource([
           { id: 'chat-visual', messages: [message('m1', 'hello', 'user')] },
         ]),
+        undefined,
+        AS_DAEMON,
       );
       await mkdir(visualDir, { recursive: true });
       await writeFile(straySidecar, '{"invalid":true}', 'utf8');
@@ -1370,8 +1564,6 @@ describe('CAN-9199 S10: chat writer principal option', () => {
       const repo = makeRepo();
       try {
         try {
-          // Loading the scope while another process holds the writer lock must
-          // fail with WRITER_UNAVAILABLE and leave visual-staging files intact.
           let caught: unknown;
           try {
             await repo.getState({ projectId: 'p1', worktreeId: 'w1' });
@@ -1389,8 +1581,6 @@ describe('CAN-9199 S10: chat writer principal option', () => {
           holder.close();
         }
 
-        // Once released, the same repository recovers cleanly (WRITER_UNAVAILABLE
-        // is non-sticky) and sweeps the invalid sidecar under the writer lock.
         const snap = await repo.getState({
           projectId: 'p1',
           worktreeId: 'w1',
@@ -1422,30 +1612,54 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
     'documents',
     'document-types',
   ]);
-  // Store modules that never write, so callers may import them without
-  // installing host ports (this list also skips them in the shim-shape check
-  // below, even when a main-side shim still exists, as for
-  // persisted-chat-message-validation). chat-storage-read has no desktop shim
-  // and only exposes read-only ChatStorageV2 helpers (CAN-9231); any other
-  // store module stays behind the host ports.
   const READ_ONLY_MODULES = new Set([
     'chat-storage-read',
-    // pure validator, no storage I/O (CAN-9199 I2b-0)
     'persisted-chat-message-validation',
   ]);
-  // CAN-6995: writers of daemon-owned rows that only core-daemon composes,
-  // through its port installer (chat-host-ports.ts). Electron main must never
-  // reach them, so they have no desktop shim at all: the writer boundary
-  // (check-daemon-writer-boundary.mjs) refuses any interface module that
-  // imports them.
+  const PORT_FREE_MODULES: ReadonlySet<string> = new Set(['confined-fs']);
   const DAEMON_ONLY_MODULES = new Set([
     'bundle-staging',
+    'chats-held-in-project',
     'import-staging',
     'portable-chat-transfer',
     'scope-deletion-records',
   ]);
-  const STORE_SPEC_PATTERN =
-    /@canopy\/core-runtime\/node\/chat\/storage\/([\w-]*)/g;
+  const RETIRED_SHIMS: ReadonlySet<string> = new Set([
+    'adhoc-copy-baseline',
+    'chat-artifact-references',
+    'chat-child-delete-fence',
+    'chat-delta-journal/backend-policy',
+    'chat-delta-journal/checkpoint-anchors',
+    'chat-delta-journal/checkpoint-worker',
+    'chat-delta-journal/child-overlay',
+    'chat-delta-journal/delegation-registry-owner',
+    'chat-delta-journal/delegation-registry-reader',
+    'chat-delta-journal/delegation-registry-store',
+    'chat-delta-journal/group-commit',
+    'chat-delta-journal/index-delta',
+    'chat-delta-journal/journal-summary',
+    'chat-delta-journal/live-index-segments',
+    'chat-delta-journal/materialize',
+    'chat-delta-journal/reader',
+    'chat-delta-journal/replay',
+    'chat-delta-journal/stream-closure-copy',
+    'chat-delta-journal/stream-registry',
+    'chat-delta-journal/stream-registry-read',
+    'chat-delta-journal/transcript-overlay',
+    'chat-delta-journal/writer',
+    'chat-sealed-artifact-file',
+    'chat-storage-backup',
+    'chat-storage-indexes',
+    'chat-transcript-files',
+    'chat-writer-authority',
+    'child-stream-sequence-index',
+    'command-output-spools',
+    'cooperative-json',
+    'portable-chat-capture',
+    'portable-chat-filter',
+    'transcript-performance',
+    'transcript-stream-paths',
+  ]);
   const SKIPPED_DIRECTORIES = new Set([
     'node_modules',
     '__tests__',
@@ -1455,8 +1669,6 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
     '.next',
     'generated',
   ]);
-  // Reading every production source under apps/ and packages/ exceeds Jest's
-  // default 5 s on a loaded CI shard, so this case has its own budget.
   const REPO_SCAN_TIMEOUT_MS = 60_000;
   const SOURCE_READ_CONCURRENCY = 16;
 
@@ -1493,14 +1705,18 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
 
   it('flushes through the desktop fsyncDirectory when a store is reached through its old path', async () => {
     const spy = jest.spyOn(directorySync, 'fsyncDirectory');
-    await new ChatStorageV2(root, 'scope').migrate(oneChat);
+    await new ChatStorageV2(root, 'scope').migrate(
+      oneChat,
+      undefined,
+      AS_DAEMON,
+    );
     expect(existsSync(join(root, 'chat-storage-manifests', 'scope.json'))).toBe(
       true,
     );
     expect(spy).toHaveBeenCalledWith(join(root, 'chat-storage-v2'));
   });
 
-  it('every old-path store module installs the host ports before re-exporting', async () => {
+  it('every remaining old-path store module installs the host ports before re-exporting, and a retired one stays gone', async () => {
     const coreModules = (await sourceFiles(CORE_STORE))
       .map((path) =>
         relative(CORE_STORE, path).split(sep).join('/').replace(/\.ts$/, ''),
@@ -1509,11 +1725,12 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
         (module) =>
           !PORT_MODULES.has(module) &&
           !READ_ONLY_MODULES.has(module) &&
+          !PORT_FREE_MODULES.has(module) &&
           !DAEMON_ONLY_MODULES.has(module),
       )
       .sort();
     expect(coreModules.length).toBeGreaterThan(30);
-    for (const module of DAEMON_ONLY_MODULES) {
+    for (const module of [...DAEMON_ONLY_MODULES, ...PORT_FREE_MODULES]) {
       await expect(
         readFile(join(CORE_STORE, `${module}.ts`), 'utf8'),
       ).resolves.toBeDefined();
@@ -1521,7 +1738,12 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
         readFile(join(DESKTOP_LIB, `${module}.ts`), 'utf8'),
       ).rejects.toMatchObject({ code: 'ENOENT' });
     }
+    for (const module of RETIRED_SHIMS) {
+      expect(coreModules).toContain(module);
+      expect(existsSync(join(DESKTOP_LIB, `${module}.ts`))).toBe(false);
+    }
     for (const module of coreModules) {
+      if (RETIRED_SHIMS.has(module)) continue;
       const shim = join(DESKTOP_LIB, `${module}.ts`);
       const text = await readFile(shim, 'utf8');
       const lines = text.trim().split('\n');
@@ -1533,9 +1755,6 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
   });
 
   const PURE_SHARED_PACKAGE = /^@canopy\/(?:protocol|agent-transcript)(?:\/|$)/;
-  // Direct dependencies permitted for each read-only module (canonical paths).
-  // Any other import (fs, node:fs, db/sqlite, storage/host ports, or sibling
-  // store modules) fails closed.
   const READ_ONLY_ALLOWED_IMPORTS: Readonly<
     Record<string, ReadonlySet<string>>
   > = {
@@ -1547,8 +1766,34 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
     ]),
   };
 
-  function collectModuleSpecifiers(filePath: string, text: string): string[] {
-    const found: string[] = [];
+  interface ModuleLoad {
+    specifier: string;
+    timing: 'erased' | 'evaluated' | 'elidable' | 'lazy' | 'named';
+  }
+
+  function declarationTiming(
+    node: ts.ImportDeclaration | ts.ExportDeclaration,
+  ): ModuleLoad['timing'] {
+    if (ts.isExportDeclaration(node)) {
+      if (node.isTypeOnly) return 'erased';
+      return node.exportClause && ts.isNamedExports(node.exportClause)
+        ? 'elidable'
+        : 'evaluated';
+    }
+    const clause = node.importClause;
+    if (!clause) return 'evaluated';
+    const bindings = clause.namedBindings;
+    const namesOnlyTypes =
+      !clause.name &&
+      bindings !== undefined &&
+      ts.isNamedImports(bindings) &&
+      bindings.elements.length > 0 &&
+      bindings.elements.every(({ isTypeOnly }) => isTypeOnly);
+    return clause.isTypeOnly || namesOnlyTypes ? 'erased' : 'elidable';
+  }
+
+  function collectModuleLoads(filePath: string, text: string): ModuleLoad[] {
+    const found: ModuleLoad[] = [];
     const source = ts.createSourceFile(
       filePath,
       text,
@@ -1565,13 +1810,35 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
         (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
         node.moduleSpecifier &&
         ts.isStringLiteral(node.moduleSpecifier)
-      )
-        found.push(node.moduleSpecifier.text);
-      else if (
+      ) {
+        found.push({
+          specifier: node.moduleSpecifier.text,
+          timing: source.statements.some((statement) => statement === node)
+            ? declarationTiming(node)
+            : 'erased',
+        });
+        return;
+      }
+      if (ts.isImportTypeNode(node) || ts.isLiteralTypeNode(node)) return;
+      if (ts.isModuleDeclaration(node)) {
+        if (node.body) visit(node.body);
+        return;
+      }
+      if (
         ts.isImportEqualsDeclaration(node) &&
         ts.isExternalModuleReference(node.moduleReference)
+      ) {
+        found.push({
+          specifier: literal(node.moduleReference.expression),
+          timing: node.isTypeOnly ? 'erased' : 'elidable',
+        });
+        return;
+      }
+      if (
+        (ts.isStringLiteralLike(node) || ts.isTemplateHead(node)) &&
+        node.text.startsWith(CORE_STORE_SPEC)
       )
-        found.push(literal(node.moduleReference.expression));
+        found.push({ specifier: node.text, timing: 'named' });
       else if (ts.isCallExpression(node)) {
         const callee = node.expression;
         if (
@@ -1583,12 +1850,21 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
             (callee.name.text === 'require' ||
               callee.name.text === 'getBuiltinModule'))
         )
-          found.push(literal(node.arguments[0]));
+          found.push({
+            specifier: literal(node.arguments[0]),
+            timing: 'lazy',
+          });
       }
       ts.forEachChild(node, visit);
     };
     visit(source);
     return found;
+  }
+
+  function collectModuleSpecifiers(filePath: string, text: string): string[] {
+    return collectModuleLoads(filePath, text)
+      .filter(({ timing }) => timing !== 'named')
+      .map(({ specifier }) => specifier);
   }
 
   function canonicalModuleTarget(fromFile: string, specifier: string): string {
@@ -1667,13 +1943,95 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
     ).toHaveLength(11);
   });
 
-  // The hosts' installers: Electron main's installs at module load; the
-  // daemon's installs at startup, before it composes anything that reads the
-  // store, and releases on stop (CAN-9199 S0a).
+  it('a PORT_FREE_MODULES entry loads no host port, directly or through its imports', async () => {
+    const loaded = async (module: string): Promise<string[]> => {
+      const seen = new Set<string>();
+      const visit = async (target: string): Promise<void> => {
+        if (seen.has(target)) return;
+        seen.add(target);
+        const filePath = join(REPO, `${target}.ts`);
+        const text = await readFile(filePath, 'utf8');
+        for (const { specifier, timing } of collectModuleLoads(
+          filePath,
+          text,
+        )) {
+          const next = canonicalModuleTarget(filePath, specifier);
+          if (
+            timing === 'erased' ||
+            /^node:(?:fs|fs\/promises|path)$/.test(next) ||
+            (PURE_SHARED_PACKAGE.test(next) && !next.includes('..'))
+          )
+            continue;
+          expect(next).toMatch(/^packages\/core-runtime\/src\//);
+          await visit(next);
+        }
+      };
+      await visit(`packages/core-runtime/src/node/chat/storage/${module}`);
+      return [...seen].sort();
+    };
+    expect([...PORT_FREE_MODULES]).toEqual(['confined-fs']);
+    await expect(loaded('confined-fs')).resolves.toEqual([
+      'packages/core-runtime/src/node/chat/host/workspace/chat-scope-paths',
+      'packages/core-runtime/src/node/chat/storage/confined-fs',
+      'packages/core-runtime/src/node/identifiers',
+    ]);
+  });
+
+  const ARCHIVE_HELPER_ENTRY =
+    'packages/execution-engine/src/node/archive/daemon-host/entry.ts';
   const HOST_PORT_INSTALLERS: ReadonlySet<string> = new Set([
     'apps/desktop-app/src/main/lib/chat-storage-host-ports.ts',
     'apps/core-daemon/src/chat-host-ports.ts',
+    ARCHIVE_HELPER_ENTRY,
   ]);
+  const STORE_PORT_INSTALLS = [
+    'installChatStorageDirectorySync',
+    'installChatTranscriptProjection',
+    'installChatScopeRootResolver',
+  ];
+
+  function installsStorePortsOnLoad(filePath: string, text: string): boolean {
+    const called = ts
+      .createSourceFile(filePath, text, ts.ScriptTarget.Latest, false)
+      .statements.map((statement) =>
+        ts.isExpressionStatement(statement) &&
+        ts.isCallExpression(statement.expression) &&
+        ts.isIdentifier(statement.expression.expression)
+          ? statement.expression.expression.text
+          : '',
+      );
+    return STORE_PORT_INSTALLS.every((install) => called.includes(install));
+  }
+
+  function findStoreLoadsBeforeInstall(
+    filePath: string,
+    text: string,
+    loadTimeInstallers: ReadonlySet<string>,
+  ): string[] {
+    const storeRoot = canonicalModuleTarget(filePath, CORE_STORE_SPEC);
+    const loads = collectModuleLoads(filePath, text).map((load) => ({
+      ...load,
+      target: canonicalModuleTarget(filePath, load.specifier),
+    }));
+    const installedAt = loads.findIndex(
+      ({ timing, target }) =>
+        timing === 'evaluated' && loadTimeInstallers.has(`${target}.ts`),
+    );
+    return loads
+      .filter(
+        ({ timing, target }, index) =>
+          timing !== 'erased' &&
+          `${target}/`.startsWith(storeRoot) &&
+          !READ_ONLY_MODULES.has(target.slice(storeRoot.length)) &&
+          !PORT_FREE_MODULES.has(target.slice(storeRoot.length)) &&
+          (installedAt === -1 ||
+            (timing !== 'lazy' && timing !== 'named' && index < installedAt)),
+      )
+      .map(
+        ({ specifier }) =>
+          `${relative(REPO, filePath).split(sep).join('/')}: loads ${specifier} before a module that installs the chat storage host ports`,
+      );
+  }
 
   it(
     'no production module reaches the moved store, or the test reset, around the host ports',
@@ -1685,6 +2043,27 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
           if (path.startsWith(CORE_STORE + sep)) continue;
           paths.push(path);
         }
+      const loadTimeInstallers = new Set<string>();
+      for (const installer of HOST_PORT_INSTALLERS) {
+        const path = join(REPO, installer);
+        if (installsStorePortsOnLoad(path, await readFile(path, 'utf8')))
+          loadTimeInstallers.add(installer);
+      }
+      expect([...loadTimeInstallers]).toEqual([
+        'apps/desktop-app/src/main/lib/chat-storage-host-ports.ts',
+        ARCHIVE_HELPER_ENTRY,
+      ]);
+      const helperEntry = await readFile(
+        join(REPO, ARCHIVE_HELPER_ENTRY),
+        'utf8',
+      );
+      const helperStart = helperEntry.indexOf('\nstartArchiveIoWorker(');
+      expect(helperStart).toBeGreaterThan(-1);
+      for (const install of STORE_PORT_INSTALLS) {
+        const installed = helperEntry.indexOf(`\n${install}(`);
+        expect(installed).toBeGreaterThan(-1);
+        expect(installed).toBeLessThan(helperStart);
+      }
       const offenders: string[] = [];
       for (
         let start = 0;
@@ -1693,27 +2072,40 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
       ) {
         const chunk = paths.slice(start, start + SOURCE_READ_CONCURRENCY);
         const reads = await Promise.all(
-          chunk.map(
-            async (path): Promise<{ path: string; text: string }> => ({
-              path,
-              text: await readFile(path, 'utf8'),
-            }),
-          ),
+          chunk.map(async (path): Promise<{ path: string; text: string }> => ({
+            path,
+            text: await readFile(path, 'utf8'),
+          })),
         );
         for (const { path, text } of reads) {
           const rel = relative(REPO, path).split(sep).join('/');
           if (text.includes('directory-sync-testing')) offenders.push(rel);
           if (
-            [...text.matchAll(STORE_SPEC_PATTERN)].some(
-              ([, module]) => !READ_ONLY_MODULES.has(module ?? ''),
-            ) &&
-            !HOST_PORT_INSTALLERS.has(rel) &&
-            !text.includes("chat-storage-host-ports';")
+            text.includes('chat/storage') &&
+            !rel.startsWith('packages/core-runtime/') &&
+            !HOST_PORT_INSTALLERS.has(rel)
           )
-            offenders.push(rel);
+            offenders.push(
+              ...findStoreLoadsBeforeInstall(path, text, loadTimeInstallers),
+            );
         }
       }
       expect(offenders).toEqual([]);
+
+      const install = "import './chat-storage-host-ports';";
+      const store = `import { a } from '${CORE_STORE_SPEC}chat-storage-v2';`;
+      const loadsEarly = (...lines: string[]): boolean =>
+        findStoreLoadsBeforeInstall(
+          join(DESKTOP_LIB, 'probe.ts'),
+          lines.join('\n'),
+          loadTimeInstallers,
+        ).length > 0;
+      expect(loadsEarly(install, store)).toBe(false);
+      expect(loadsEarly(`// ${install}`, store)).toBe(true);
+      expect(loadsEarly(store, install)).toBe(true);
+      const portFree = `import { b } from '${CORE_STORE_SPEC}confined-fs';`;
+      expect(loadsEarly(portFree)).toBe(false);
+      expect(loadsEarly(portFree, store)).toBe(true);
     },
     REPO_SCAN_TIMEOUT_MS,
   );
@@ -1733,7 +2125,6 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
         expect(() => codec.installChatScopeRootResolver(() => b)).toThrow(
           codec.ChatScopeRootResolverConflictError,
         );
-        // A replaced resolver would unseal root a's workflow assistant scopes.
         expect(codec.isSealedChatScope(a, scope)).toBe(true);
         expect(codec.isSealedChatScope(b, scope)).toBe(false);
         const joinedA = codec.installChatScopeRootResolver(resolveA);
@@ -1741,7 +2132,6 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
         releaseA();
         expect(codec.isSealedChatScope(b, scope)).toBe(false);
         joinedA();
-        // Nothing installed: the reserved root name is recognised anywhere.
         expect(codec.isSealedChatScope(b, scope)).toBe(true);
         const releaseB = codec.installChatScopeRootResolver(() => b);
         releaseA();
@@ -1753,16 +2143,11 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
     });
   });
 
-  // Stays last: the old-path flush case above must see the production
-  // install, not the test wrapper this describe re-installs.
   describe('the directory flush port', () => {
     afterEach(() => {
-      // The desktop installs an anonymous wrapper, so restore an equivalent
-      // one for whatever runs after this file's last case.
       resetChatStorageDirectorySyncForTests();
-      installChatStorageDirectorySync(
-        (directoryPath: string): Promise<void> =>
-          directorySync.fsyncDirectory(directoryPath),
+      installChatStorageDirectorySync((directoryPath: string): Promise<void> =>
+        directorySync.fsyncDirectory(directoryPath),
       );
     });
 
@@ -1787,7 +2172,6 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
       ).toThrow(ChatStorageDirectorySyncConflictError);
       await fsyncDirectory(root);
       expect(flushed).toEqual([root]);
-      // Idempotent: one holder is still live, so the flush stays.
       release();
       release();
       await fsyncDirectory(root);
@@ -1803,7 +2187,6 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
           return Promise.resolve();
         },
       );
-      // Handles of the earlier installation never clear a later one.
       release();
       joined();
       await fsyncDirectory(root);
@@ -1818,16 +2201,12 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
         flushed.push(path);
         return Promise.resolve();
       };
-      // Never called, so only the installation identity (not the handle's
-      // own idempotency flag) can stop it.
       const stale = installChatStorageDirectorySync(flush);
       resetChatStorageDirectorySyncForTests();
       const current = installChatStorageDirectorySync(flush);
       stale();
       await fsyncDirectory(root);
       expect(flushed).toEqual([root]);
-      // The current installation still holds exactly one holder: its own
-      // handle, not the stale one, clears it.
       current();
       await expect(fsyncDirectory(root)).rejects.toBeInstanceOf(
         ChatStorageDirectorySyncUnavailableError,
@@ -1837,9 +2216,9 @@ describe('CAN-9199: chat storage host ports (S6b-2 Q1)', () => {
     it('promotes nothing and reports no success when no flush is installed', async () => {
       resetChatStorageDirectorySyncForTests();
       const store = new ChatStorageV2(root, 'scope');
-      await expect(store.migrate(oneChat)).rejects.toBeInstanceOf(
-        ChatStorageDirectorySyncUnavailableError,
-      );
+      await expect(
+        store.migrate(oneChat, undefined, AS_DAEMON),
+      ).rejects.toBeInstanceOf(ChatStorageDirectorySyncUnavailableError);
       expect(existsSync(join(root, 'chat-storage-v2', 'scope'))).toBe(false);
       expect(
         existsSync(join(root, 'chat-storage-manifests', 'scope.json')),
@@ -2270,19 +2649,20 @@ describe('CAN-9199: chat host diagnostics port (warnings and delegation liveness
           await import('@canopy/core-runtime/node/chat/delegation/recovery');
         const scope = { projectId: 'project', worktreeId: 'worktree' };
 
-        // No retained registry: an ordinary cold scope, nothing to warn.
         await expect(
           recovery.hasDelegationRecoveryRecords(scope),
         ).resolves.toBe(false);
         await expect(
           recovery.loadDelegationRecoveryRecords(scope),
         ).resolves.toEqual([]);
+        await expect(
+          stat(join(dataDir, 'delegation', 'runs')),
+        ).rejects.toMatchObject({ code: 'ENOENT' });
         expect(worktreeDataDir.mock.calls).toEqual([
           ['project', 'worktree'],
           ['project', 'worktree'],
         ]);
 
-        // A registry path that is not a directory warns through the port.
         await mkdir(join(dataDir, 'delegation'), { recursive: true });
         await writeFile(join(dataDir, 'delegation', 'runs'), '');
         await expect(
@@ -2347,8 +2727,6 @@ describe('CAN-9199: workspace host port (chat archives)', () => {
     resetWorkspacePortForTests: () => void;
   }
 
-  // The port module is not a package path, so it loads from its file, as the
-  // installed port does through the package index.
   async function portModules(): Promise<{
     port: WorkspacePortModule;
     reset: () => void;
@@ -2499,7 +2877,6 @@ describe('CAN-9199: workspace host port (chat archives)', () => {
     const readDetailed = await port.readWorkspaceWorktreesDetailed('ws-1', {
       persistRemovalCleanup: false,
     });
-    // Zero-copy pass-through of the host's W5 worktree list result (CAN-9199 Q1).
     expect(readDetailed).toBe(detailedResult);
     expect(readDetailed.worktrees).toBe(detailedResult.worktrees);
 
@@ -2669,14 +3046,6 @@ describe('CAN-9199: workspace host port (chat archives)', () => {
   const IMPORT_SPECIFIER = /\b(?:from|import)\s*\(?\s*['"]([^'"\n]+)['"]/g;
   const CORE_RUNTIME_SPEC = '@canopy/core-runtime/';
   const CORE_RUNTIME_SRC = join(REPO_ROOT, 'packages/core-runtime/src');
-  // A consumer moved behind a port joins this map in the commit that makes
-  // its desktop entry (either the file itself or its old-path re-export shim)
-  // import that port's installer first.
-  // Each consumer lists an installer for every port family it reaches (the
-  // scan below checks that), and its entry's leading imports carry them all,
-  // in any order: the installers are independent side-effect modules.
-  // Diagnostics also runs in offline Node tools, so its shim must install
-  // diagnostics without pulling in the Electron workspace host.
   type PortInstaller = 'workspace' | 'repository' | 'diagnostics';
   const INSTALL_FIRST_CONSUMERS: Readonly<
     Record<
@@ -2699,7 +3068,11 @@ describe('CAN-9199: workspace host port (chat archives)', () => {
       },
     'packages/core-runtime/src/node/chat/state/lib/legacy-chat-migration.ts': {
       entry: 'apps/desktop-app/src/main/services/chat-state-v2-repository.ts',
-      installers: ['repository'],
+      installers: ['repository', 'diagnostics'],
+    },
+    'packages/core-runtime/src/node/chat/storage/chat-storage-v2.ts': {
+      entry: 'apps/desktop-app/src/main/services/chat-state-v2-repository.ts',
+      installers: ['diagnostics'],
     },
     'packages/core-runtime/src/node/chat/state/services/chat-transcript-rewrite-diagnostics.ts':
       {
@@ -2756,9 +3129,6 @@ describe('CAN-9199: workspace host port (chat archives)', () => {
 
   let productionImportsOnce: Promise<ModuleImports[]> | undefined;
 
-  // Import targets of every production module, without extension: relative
-  // specifiers, and core-runtime subpaths resolved to their sources as the
-  // tsconfig paths map them.
   function productionImports(): Promise<ModuleImports[]> {
     productionImportsOnce ??= (async (): Promise<ModuleImports[]> => {
       const paths = [
@@ -2832,7 +3202,6 @@ describe('CAN-9199: workspace host port (chat archives)', () => {
   it(
     'no production module reaches a host port around its installer',
     async () => {
-      // Each guarded module maps to its family; only that family reaches it.
       const guarded = new Map([
         [join(HOST_WORKSPACE, 'port'), HOST_WORKSPACE],
         [join(HOST_WORKSPACE, 'chat-archives'), HOST_WORKSPACE],
@@ -2864,7 +3233,6 @@ describe('CAN-9199: workspace host port (chat archives)', () => {
         reached.set(rel, seen);
       }
       expect(offenders).toEqual([]);
-      // Every family a consumer reaches is one its entry installs.
       expect(
         Object.entries(INSTALL_FIRST_CONSUMERS).map(
           ([rel, { installers }]) => ({
@@ -2917,8 +3285,6 @@ describe('CAN-9199: workspace host port (chat archives)', () => {
 });
 
 describe('CAN-9199: workspace port path-resolution paths golden', () => {
-  // Verifies that the installed workspace port resolves paths identically to
-  // the desktop resolve-worktree functions for every scope kind.
   const WKSP_ID = 'ws-456';
   const PROJ_ID = 'proj-123';
   const WT_ID = 'wt-abc';
@@ -2951,11 +3317,9 @@ describe('CAN-9199: workspace port path-resolution paths golden', () => {
         journal: resolveWorktree.resolveChatJournalFilePath(pId, wId),
       };
       const dataDir = getDataDir();
-      // All resolved paths must be under the data directory (CAN-9199).
       expect(direct.tabs.startsWith(dataDir + sep)).toBe(true);
       expect(direct.archives.startsWith(dataDir + sep)).toBe(true);
       expect(direct.journal.startsWith(dataDir + sep)).toBe(true);
-      // The port forwards to the same function.
       expect(workspacePort.resolveChatTabsFilePath(pId, wId)).toBe(direct.tabs);
       expect(workspacePort.resolveChatArchivesFilePath(pId, wId)).toBe(
         direct.archives,
@@ -3023,7 +3387,6 @@ describe('CAN-9199: queue, messaging, remote control and turn-edges host ports',
     },
   ];
 
-  // The port modules are not package paths, so they load from their files.
   async function load(family: PortFamily): Promise<{
     port: PortModule;
     reset: () => void;
@@ -3048,14 +3411,12 @@ describe('CAN-9199: queue, messaging, remote control and turn-edges host ports',
     };
   }
 
-  /** A fake host port whose every member returns its own marker. */
   function fakePort(members: readonly string[]): Record<string, jest.Mock> {
     return Object.fromEntries(
       members.map((member) => [member, jest.fn(() => `result:${member}`)]),
     );
   }
 
-  /** What a forwarder settled with, whether it threw, rejected or returned. */
   async function settle(call: () => unknown): Promise<unknown> {
     try {
       return await call();
@@ -3185,9 +3546,8 @@ describe('CAN-9199 S6: moved repository leaf modules use installed host ports', 
     resetWorkspacePortForTests();
     installWorkspacePort(workspacePort);
     resetChatStorageDirectorySyncForTests();
-    installChatStorageDirectorySync(
-      (directoryPath: string): Promise<void> =>
-        directorySync.fsyncDirectory(directoryPath),
+    installChatStorageDirectorySync((directoryPath: string): Promise<void> =>
+      directorySync.fsyncDirectory(directoryPath),
     );
     await rm(root, { recursive: true, force: true });
   });
@@ -3211,7 +3571,6 @@ describe('CAN-9199 S6: moved repository leaf modules use installed host ports', 
     );
     expect(await chatVisualStagingScopesMarkerExists()).toBe(false);
 
-    // Without WorkspacePort installed, default dataDir lookups fail closed.
     const workspacePortModule = (await import(
       join(
         __dirname,
@@ -3243,7 +3602,6 @@ describe('CAN-9199 S6: moved repository leaf modules use installed host ports', 
       withChatVisualStagingScopesMarker(() => Promise.resolve('nope')),
     ).rejects.toBeInstanceOf(workspacePortModule.WorkspacePortUnavailableError);
 
-    // Without directory-sync installed, marker publication fails closed.
     resetChatVisualStagingScopesMarkerForTests();
     resetChatStorageDirectorySyncForTests();
     await expect(
@@ -3256,7 +3614,6 @@ describe('CAN-9199 S6: moved repository leaf modules use installed host ports', 
     await chatStateJournal.fsyncDirectory(root);
     expect(flushSpy).toHaveBeenCalledWith(root);
 
-    // Aborted temp write leaves no orphan .tmp file behind.
     const targetPath = join(root, 'journal.json');
     await expect(
       chatStateJournal.writeSyncedJsonTemp(
@@ -3267,7 +3624,6 @@ describe('CAN-9199 S6: moved repository leaf modules use installed host ports', 
     ).rejects.toThrow();
     expect(await readdir(root)).toEqual([]);
 
-    // Uninstalled directory-sync fails closed for both chat-state-journal and VisualStagingStoreImpl.
     resetChatStorageDirectorySyncForTests();
     await expect(chatStateJournal.fsyncDirectory(root)).rejects.toBeInstanceOf(
       ChatStorageDirectorySyncUnavailableError,
@@ -3451,3 +3807,6 @@ describe('core-runtime chat backend leaves (CAN-9199 S5a)', () => {
     expect(activity?.scopes[0]?.activity.mutations).toBe(3);
   });
 });
+
+registerChatStreamedEventsDaemonSuite();
+registerChatDeltaJournalWindowSuite();

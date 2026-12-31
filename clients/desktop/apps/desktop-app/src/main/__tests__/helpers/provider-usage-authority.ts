@@ -41,9 +41,9 @@ export async function restartUsageAuthority(
 ): Promise<void> {
   await latch.whenQuotaSettled();
   jest
-    .requireMock<
-      ReturnType<typeof usageLockTransport>
-    >('../../agents/daemon-usage-lock-route')
+    .requireMock<ReturnType<typeof usageLockTransport>>(
+      '../../agents/daemon-usage-lock-route',
+    )
     .restart();
   for (const provider of ['claude', 'codex'] as const)
     await latch.requestUsageLock(provider, {

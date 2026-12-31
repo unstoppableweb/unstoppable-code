@@ -13,13 +13,11 @@ interface DirectoryWatch {
 }
 
 export interface W5ReadCacheCoverage {
-  /** Captured indexes may enroll early; only an accepted index removes watches. */
   reconcile(
     root: string,
     index: W5FileImage | undefined,
     prune?: boolean,
   ): void;
-  /** Frozen into the next serving token; undefined while desired coverage is lost. */
   certify(
     files: readonly W5CaptureFile[],
   ): readonly W5CaptureFile[] | undefined;
@@ -42,13 +40,6 @@ function workspaceIds(image: W5FileImage | undefined): string[] | undefined {
   }
 }
 
-/**
- * Cache-only native notifications, independent of sidebar visibility and its
- * reconciliation/renderer effects. No polling or retry timer: an uncovered
- * request takes today's path. Reads and existing refill/recovery work retry
- * enrollment. A missed OS notification stays stale until a commit or recovery
- * invalidates it (q-61); this is not write admission.
- */
 export function createW5ReadCacheCoverage(
   markDirty: (files: readonly W5CaptureFile[]) => void,
   revoke: (reason: 'loss' | 'membership') => void,
@@ -61,7 +52,6 @@ export function createW5ReadCacheCoverage(
   const desired = new Set<string>();
   const uncovered = new Set<string>();
   const failed = new Set<string>();
-  // The empty key is the root; workspace ids cannot be empty.
   const watches = new Map<string, DirectoryWatch>();
   const rootFiles: readonly W5CaptureFile[] = [{ kind: 'index' }];
   const workspaceFiles = (workspaceId: string): readonly W5CaptureFile[] => [
@@ -105,8 +95,6 @@ export function createW5ReadCacheCoverage(
             markDirty([file]);
             return;
           }
-          // A root change without a child name cannot prove inode continuity.
-          // Retire its dependent watches too: they may still follow the old root.
           if (
             (key === '' || event !== 'change') &&
             (!name || name === basename(directory))
@@ -128,12 +116,9 @@ export function createW5ReadCacheCoverage(
       };
       watcher.on('error', lost);
       watcher.on('close', lost);
-      // Captures requested without this watch cannot become current after it
-      // enrolls, even if they finish after a newer capture settles this mark.
       markDirty(files);
       return true;
     } catch {
-      // One failed enrollment streak is one loss, not a periodic revocation.
       if (!failed.has(key)) {
         failed.add(key);
         revoke('loss');
@@ -174,7 +159,6 @@ export function createW5ReadCacheCoverage(
           }
       }
       let enrolled = enroll('', rootFiles);
-      // Without a root watch a workspace-directory replacement is invisible.
       if (!watches.has('')) return;
       for (const id of uncovered)
         enrolled = enroll(id, workspaceFiles(id)) || enrolled;
@@ -184,8 +168,6 @@ export function createW5ReadCacheCoverage(
       if (disposed || !watches.has('') || uncovered.size) return undefined;
       return files.filter(
         (file) =>
-          // The backup is not part of the index/manifest/list enrollment. Keep
-          // its rare explicit reads on today's path rather than adding a hold.
           file.kind !== 'index-backup' &&
           (!('workspaceId' in file) || watches.has(file.workspaceId)),
       );

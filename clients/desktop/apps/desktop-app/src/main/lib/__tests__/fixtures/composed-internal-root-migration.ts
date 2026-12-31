@@ -51,11 +51,6 @@ import unstoppableCode from '../../../../../../../brands/unstoppable-code/brand.
 import { settleInternalRootW5 } from '../../internal-root-migration-maintenance';
 import { startedWorkers } from '../../../ledger/__tests__/fixtures/tsx-worker-threads';
 
-/**
- * Stat-level rows of a source tree for a diagnostic diff (CAN-10259): paths and
- * metadata, plus a digest of small w5/ files as the inventory fingerprint has.
- * Never file contents. Windows attributes and security are not compared.
- */
 async function describeTree(root: string): Promise<Map<string, string>> {
   const rows = new Map<string, string>();
   async function visit(path: string): Promise<void> {
@@ -127,8 +122,6 @@ export type ComposedMigrationOutcome = {
   }[];
 };
 
-// One transaction fixture, two evidence scopes: native filesystem + fixture cold
-// proof in CI, complete unfiltered host observation only in the manual receipt.
 export function defineComposedMigrationCases({
   wholeHost,
   assertExactHead,
@@ -149,9 +142,7 @@ export function defineComposedMigrationCases({
       let ownedChildPath: string;
       let nativeBuild: string | undefined;
       let settledFingerprint: string | undefined;
-      // Set when settleInternalRootW5 starts, so a refusal inside it is told apart.
       let w5SettleEntered = false;
-      // The migration journal as W5 settlement began, after the migration prepared it.
       let journalAtSettle: unknown;
       const phaseCases = [
         {
@@ -181,9 +172,6 @@ export function defineComposedMigrationCases({
         for (const row of phaseCases) row.phases = phases;
       }
       const unresolvedCases = ['commit', 'reservation'] as const;
-      // Windows 20261107T064328: ~50s per interruption/resume on a loaded desktop.
-      // V7 adds two secure-completion proof groups and one populated-secure
-      // rebuild refusal per brand to the v6 workload. Never abandon a proof.
       const phaseCostMs = 50_000;
       const phaseAllowanceMs = phaseCostMs * 1.25;
       const admissionBudgetMs = 3 * 60_000;
@@ -328,7 +316,6 @@ export function defineComposedMigrationCases({
       beforeEach(async () => {
         assertNoRecoveryWorkers();
         const temporary = await realpath(tmpdir());
-        // W5 binds a Unix socket: runner TMPDIRs can exceed its address budget.
         const endpoint = join(
           temporary,
           'b23-XXXXXX',
@@ -356,9 +343,6 @@ export function defineComposedMigrationCases({
           recoverW5: async (source, qualification) => {
             w5SettleEntered = true;
             journalAtSettle = await worker.readJournal(identity);
-            // CI substitutes admission only, as the legacy offline matrix does;
-            // Windows still requires custody/process helpers and a real W5 writer.
-            // The manual receipt must retain the worker-issued native callback.
             const assertCold = wholeHost
               ? qualification.assertCold
               : qualification.assertHeld;
@@ -402,8 +386,6 @@ export function defineComposedMigrationCases({
         }
       }
       afterEach(async () => {
-        // Jest timeout does not cancel promises. Drain the case before touching its
-        // files; its rejection is reported by the test, not swallowed as success.
         await activeCase?.catch(() => undefined);
         assertNoRecoveryWorkers();
         if (await statIfPresent(identity.coordination)) {
@@ -479,8 +461,6 @@ export function defineComposedMigrationCases({
       ): ReturnType<typeof migrateInternalRoot> {
         return migrateInternalRoot(effects, identity, apply, repairs);
       }
-      // Share the same full-snapshot policy and ancestry verification before
-      // admission AND after it: a concurrent runner may start a writer at any proof.
       function createRefusalVerifier(scenario: string): {
         verify: (
           refusal: Pick<InternalRootMigrationRefused, 'reason' | 'recovery'>,
@@ -544,8 +524,6 @@ export function defineComposedMigrationCases({
             });
             return true;
           }
-          // A separate runner may start product fixtures under this same user.
-          // Accept refusal only with positive ancestry evidence, never by PID absence.
           const match = /^Product executable (\d+) remains;/.exec(
             refusal.recovery,
           );
@@ -616,8 +594,6 @@ export function defineComposedMigrationCases({
                 }
               : null,
           );
-          // A disappeared/exited/post-T row cannot verify the previous refusal.
-          // Restart admission rather than accepting a writer on PID absence.
           if (
             !writer ||
             writer.scope === 'exited' ||
@@ -628,15 +604,11 @@ export function defineComposedMigrationCases({
           }
           expect(writer.scope).toBe('same-user');
           expect(writer.startIdentity).toBeTruthy();
-          // PID reuse alone is not evidence of a product writer. Reapply B2-1's
-          // product policy to the complete second snapshot, without filtering it.
           let productVerified = false;
           let policyDiagnostic = 'ready';
           try {
             await assertInternalRootNativeCold({
               os,
-              // Keep every row: policy reports its first writer, so prioritize the
-              // named candidate without letting another product mask its identity.
               rows: rows.toSorted(
                 (left, right) =>
                   Number(right.pid === writer.pid) -
@@ -683,8 +655,6 @@ export function defineComposedMigrationCases({
         }
         return { verify, attempts, refusals, deadline: admissionDeadline };
       }
-      // Whole-user observation is never filtered to make a desktop session cold.
-      // Refusal is evidence of fail-closed admission, NOT of phase composition.
       async function admitOrAssertColdRefusal(
         scenarioName: string,
       ): Promise<boolean> {
@@ -729,8 +699,6 @@ export function defineComposedMigrationCases({
             await assertUnchanged();
             continue;
           }
-          // Apply must independently prove its refusal. If the host becomes cold,
-          // stop at prepare (before coordination/mutation) and run the real scenario.
           const admitted = new Error('Native admission became ready');
           let verified = false;
           let ready = false;
@@ -828,8 +796,6 @@ export function defineComposedMigrationCases({
               });
               return false;
             }
-            // Retry only a vanished named writer, once, with all proofs rerun.
-            // Budget/inspection/policy failures must not become a passing refusal.
             if (performance.now() >= deadline) break;
           }
         }
@@ -959,7 +925,6 @@ export function defineComposedMigrationCases({
           const unsettledFingerprint = (await worker.inventory(identity))
             .fingerprint;
           const unsettledTree = await describeTree(identity.source);
-          // Prints which rows moved, so a desktop run shows the cause (CAN-10259).
           async function reportSourceDiff(): Promise<string> {
             const fingerprint = (await worker.inventory(identity)).fingerprint;
             if (fingerprint !== unsettledFingerprint) {
@@ -981,10 +946,6 @@ export function defineComposedMigrationCases({
             }
             return fingerprint;
           }
-          // Manual qualification splits barriers between brands; CI covers each
-          // barrier for both. The final pass builds/publishes uninterrupted.
-          // Entry proof cannot cover time spent acquiring coordination: recheck
-          // while held and before each mutation; W5 also checks writer admission.
           let phase: string;
           const interrupted = new Error('interrupted');
           const crash = (): never => {
@@ -1016,8 +977,6 @@ export function defineComposedMigrationCases({
             },
           };
           for (phase of phases) {
-            // This brand stopped after publication, not the complete journal.
-            // Finish qualification before explicitly entering the restore path.
             if (phase === 'restoring-external') {
               const qualified = await assertNativeOutcome(
                 'restore qualification',
@@ -1066,7 +1025,6 @@ export function defineComposedMigrationCases({
                 completedJournal,
               );
               await assertRetained();
-              // Explicit operator recovery: docs/internal-root-migration.md#explicit-rebuild-after-secure-relocation.
               await rename(
                 join(identity.destination, 'secure-storage'),
                 identity.historicalSecure,
@@ -1094,8 +1052,6 @@ export function defineComposedMigrationCases({
             );
             if (settledFingerprint) await assertRetained();
             else if (!reached && w5SettleEntered) {
-              // A cold refusal inside W5 settlement may leave W5's own
-              // resumable state behind; the migration's data stays untouched.
               await reportSourceDiff();
               expect(await worker.readJournal(identity)).toEqual(
                 journalAtSettle,
@@ -1117,7 +1073,6 @@ export function defineComposedMigrationCases({
                   join(identity.source, 'w5/commit-log.sqlite'),
                 ),
               ).not.toBeNull();
-              // The managed checkout's dirty and untracked files survive too.
               expect(
                 await readFile(
                   join(identity.source, 'checkout', 'tracked'),
@@ -1171,7 +1126,6 @@ export function defineComposedMigrationCases({
           expect(journal.publicationIdentity).toBe(
             (await worker.inventory(identity, true)).destinationIdentity,
           );
-          // Legacy root completion is readable, but cannot claim secure completion.
           const journalPath = join(identity.coordination, 'journal.json');
           await writeFile(
             journalPath,
@@ -1243,7 +1197,6 @@ export function defineComposedMigrationCases({
                 'W5 remains unresolved:',
               ),
           );
-          // Refusal can precede journal creation; only recovery-required pins prepared.
           if (recoveryRequired)
             expect((await worker.readJournal(identity))?.phase).toBe(
               'prepared',

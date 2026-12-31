@@ -6,28 +6,11 @@ import {
 import { W5_AGGREGATE_KEYS } from '../lib/w5-work-counters';
 import type { ChatWatcherAvailability } from '@canopy/desktop-shared/lib/chat-watcher-contracts';
 
-/**
- * CAN-7064: aggregate phase timers and counters for the GitHub PR poller's
- * sweeps and immediate checks, the watcher service's `list()` and the chat
- * watcher access reads it fans out to, and a W5 projection that separates
- * logical queries, coalesced captures and decoded bytes. Counted in every
- * build, held in memory only, and never keyed by a user, project, worktree,
- * chat or path. Recording never awaits, so it does not change what the
- * counted code does or in what order.
- *
- * The only output is one main-log line per sweep (`finishGitHubSweepLogLine`):
- * the sweep's own phases, the work recorded while it ran, and everything
- * recorded since the previous line. See `docs/desktop-app-performance.md`
- * ("Poller, watcher and W5 aggregates (CAN-7064)").
- */
-
-/** A sweep starting this soon after the previous one ended is back-to-back. */
 const SWEEP_BACK_TO_BACK_GAP_MS = 5_000;
 
 const OUTCOME_KEY_LIMIT = 64;
 const OUTCOME_OVERFLOW_KEY = 'overflow';
 
-/** Monotonic milliseconds, unaffected by wall-clock changes. */
 export function workAggregatesNow(): number {
   return performance.now();
 }
@@ -38,11 +21,6 @@ interface WorkTimer {
   maxMs: number;
 }
 
-/**
- * Phase-1 preparation steps for one worktree. `resolveTargets` includes its
- * `readAvailable` check; `gitReadAdmission` is the time `withWorktreeGitRead`
- * took to admit the read before its callback ran.
- */
 const GITHUB_PREPARE_STEPS = [
   'resolveTargets',
   'readAvailable',
@@ -57,13 +35,11 @@ type GitHubPrepareStep = (typeof GITHUB_PREPARE_STEPS)[number];
 
 type GitHubPrepareSteps = Record<GitHubPrepareStep, WorkTimer>;
 
-/** Records one preparation step's elapsed milliseconds. */
 export type GitHubPrepareStepRecorder = (
   step: GitHubPrepareStep,
   elapsedMs: number,
 ) => void;
 
-/** Records one GitHub refresh ledger write's elapsed milliseconds. */
 export type GitHubLedgerWriteRecorder = (elapsedMs: number) => void;
 
 interface GitHubSweepCounts {
@@ -72,17 +48,14 @@ interface GitHubSweepCounts {
   lookups: WorkTimer;
   lookupFailures: number;
   lookupsSkippedNoToken: number;
-  /** Branches named across lookups. */
   lookupBranches: number;
   refreshes: WorkTimer;
   refreshFailures: number;
-  /** Entries no longer tracked by phase 3, so not refreshed. */
   refreshesSkipped: number;
   ledgerWrites: WorkTimer;
 }
 
 interface GitHubImmediateTotals {
-  /** `checkWorktree` runs from the immediate queue. */
   checks: WorkTimer;
   steps: GitHubPrepareSteps;
   ledgerWrites: WorkTimer;
@@ -95,32 +68,19 @@ const WATCHER_LIST_CALLERS = [
   'other',
 ] as const;
 
-/** Who called the watcher service's `list()`. */
 export type WatcherListCaller = (typeof WATCHER_LIST_CALLERS)[number];
 
-/** Reads the chat watcher access chain makes, by what they read. */
 type WatcherAccessRead =
-  /** `requireAuthorizedProjectIdentity` (index.json and workspace.json). */
   | 'identity'
-  /**
-   * One task's worktree row (`readProjectWorktree`), counted per request:
-   * inside a worktree read memo (`list()`, the canonical watcher projection)
-   * it is served from a shared list.
-   */
   | 'registry.worktrees'
-  /** A cowork project's work entries. */
   | 'registry.coworkEntries'
-  /** A bot's work entries. */
   | 'registry.botEntries'
-  /** A cowork project's discoverable task ids (legacy rows). */
   | 'registry.taskIds'
-  /** A committed task chat-state snapshot. */
   | 'taskSnapshot';
 
 interface WatcherTotals {
   list: Record<WatcherListCaller, WorkTimer>;
   chatRowAccess: WorkTimer;
-  /** `allowed`, `denied.<availability>` or `threw`. */
   chatRowAccessOutcomes: Record<string, number>;
   inspectResource: number;
   identityReads: number;
@@ -133,31 +93,19 @@ interface WatcherTotals {
   taskSnapshotReads: number;
 }
 
-/**
- * A projection of the `w5` work counters (CAN-5532). Logical work is what
- * callers asked for; coalesced captures are the capture round trips that
- * served it; decoded bytes count every base64 decode of a captured image.
- */
 interface W5WorkTotals {
-  /** The work-counters generation; it changes when the E2E harness resets. */
   generation: number;
   logicalQueries: { readView: number; preparation: number };
-  /** Record reads sent to the daemon record port (`read.backend.capture`). */
   logicalRecordReads: number;
-  /** Capture calls: over the record port, or to an in-process host. */
   coalescedCaptures: { port: number; host: number };
-  /** Decoded size of the present images those captures returned. */
   capturedBytes: { port: number; host: number };
-  /** Decoded bytes: query read views, batched record reads, index probes. */
   decodedBytes: { view: number; record: number; index: number };
 }
 
-/** End minus start; after a counter reset, the counts since the reset. */
 interface W5WorkDelta extends W5WorkTotals {
   generationChanged: boolean;
 }
 
-/** Watcher and W5 work recorded while one sweep ran, by any caller. */
 interface GitHubSweepConcurrentWork {
   watcherListCalls: number;
   chatRowAccess: number;
@@ -168,9 +116,7 @@ interface GitHubSweepConcurrentWork {
   w5: W5WorkDelta;
 }
 
-/** Everything recorded from the previous sweep's end to this one's. */
 interface SincePreviousSweep {
-  /** Where the interval starts: the previous sweep's end, or module load. */
   startedAt: string;
   immediate: GitHubImmediateTotals;
   watchers: WatcherTotals;
@@ -182,14 +128,11 @@ interface GitHubSweepRecord extends GitHubSweepCounts {
   endedAt: string;
   durationMs: number;
   entries: number;
-  /** From the previous sweep's end to this one's start; null for the first. */
   gapSincePreviousMs: number | null;
   backToBack: boolean;
   stoppedForRateLimit: boolean;
   phase1Ms: number;
-  /** The credential snapshot between phases 1 and 2, when one was taken. */
   identityMs: number;
-  /** Null when the sweep ended before the phase began. */
   phase2Ms: number | null;
   phase3Ms: number | null;
   duringSweep: GitHubSweepConcurrentWork;
@@ -281,7 +224,6 @@ function addOutcome(outcomes: Record<string, number>, key: string): void {
   outcomes[key] = 1;
 }
 
-/** Running counts a sweep diffs to find the watcher work during it. */
 interface WatcherCounts {
   listCalls: number;
   chatRowAccess: number;
@@ -366,7 +308,6 @@ function diffW5(start: W5WorkTotals, end: W5WorkTotals): W5WorkDelta {
   };
 }
 
-/** Since the previous sweep line; replaced when a sweep finishes. */
 interface Interval {
   readonly startedAtEpochMs: number;
   readonly w5Start: W5WorkTotals;
@@ -384,27 +325,19 @@ function newInterval(w5Start: W5WorkTotals = snapshotW5()): Interval {
 }
 
 let interval = newInterval();
-/** Never reset: sweeps diff it, so overlapping sweeps stay exact. */
 const runningWatcherCounts = emptyWatcherCounts();
 let previousSweepEndedAtMs: number | null = null;
 
-/** Counting must never change the measured path. */
 function safely(apply: () => void): void {
   try {
     apply();
-  } catch {
-    // Dropped: a lost count is better than a changed call.
-  }
+  } catch {}
 }
 
 function isoAt(epochMs: number): string {
   return new Date(epochMs).toISOString();
 }
 
-/**
- * One GitHub sweep. The poller calls its methods in phase order; `finish`
- * must run once, also when the sweep stops early.
- */
 export class GitHubSweepRun {
   private readonly startedAtEpochMs = Date.now();
   private readonly startedAtMs = workAggregatesNow();
@@ -427,7 +360,6 @@ export class GitHubSweepRun {
         : Math.max(0, this.startedAtEpochMs - previousSweepEndedAtMs);
   }
 
-  /** Passed down to the preparation of each entry. */
   public readonly recordStep: GitHubPrepareStepRecorder = (step, elapsedMs) => {
     safely(() => addTimer(this.counts.steps[step], elapsedMs));
   };
@@ -442,7 +374,6 @@ export class GitHubSweepRun {
     safely(() => addTimer(this.counts.prepareWorktreeMs, elapsedMs));
   }
 
-  /** Phase 1 starts after the sweep's own setup reads. */
   public beginPhase1(): void {
     this.phase1StartedAtMs ??= workAggregatesNow();
   }
@@ -512,10 +443,6 @@ export class GitHubSweepRun {
     };
   }
 
-  /**
-   * Ends the sweep and the interval since the previous sweep line, and
-   * starts the next interval. Later calls return the first record.
-   */
   public finish(): GitHubSweepRecord {
     if (this.finished) return this.finished;
     const endedAtMs = workAggregatesNow();
@@ -564,12 +491,10 @@ export class GitHubSweepRun {
   }
 }
 
-/** Starts one sweep over `entries` tracked worktrees. */
 export function beginGitHubSweep(entries: number): GitHubSweepRun {
   return new GitHubSweepRun(entries);
 }
 
-/** One `checkWorktree` run from the immediate queue. */
 class GitHubImmediateCheck {
   private readonly startedAtMs = workAggregatesNow();
   private done = false;
@@ -596,7 +521,6 @@ export function beginGitHubImmediateCheck(): GitHubImmediateCheck {
   return new GitHubImmediateCheck();
 }
 
-/** `{ n, ms, max }`, rounded to a microsecond. */
 function timerSummary(timer: WorkTimer): {
   n: number;
   ms: number;
@@ -628,11 +552,6 @@ function isEmptyLogValue(value: unknown): boolean {
   );
 }
 
-/**
- * `value` without zero counts, false flags, nulls and the objects left
- * empty by dropping them. Keeps the line short: about one sweep a minute
- * shares main.log's 10 MB rotation with every other log line.
- */
 function withoutEmpty(value: Record<string, unknown>): Record<string, unknown> {
   const kept: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value)) {
@@ -645,12 +564,6 @@ function withoutEmpty(value: Record<string, unknown>): Record<string, unknown> {
   return kept;
 }
 
-/**
- * The per-sweep log payload: counts, milliseconds and bytes only. The
- * sweep's head fields, phases included (null when a phase never began), are
- * always present; everything else is left out when zero, false, null or
- * empty.
- */
 function summarizeGitHubSweep(sweep: GitHubSweepRecord): unknown {
   const during = sweep.duringSweep;
   const since = sweep.sincePreviousSweep;
@@ -737,11 +650,6 @@ function summarizeGitHubSweepWork(
 
 const GITHUB_SWEEP_LOG_MESSAGE = 'GitHub PR sweep finished';
 
-/**
- * Finishes `run` and returns its main-log line, or null if that failed. The
- * summary is inlined as JSON: a context object would make electron-log's
- * file transport spread it over one line per key.
- */
 export function finishGitHubSweepLogLine(run: GitHubSweepRun): string | null {
   try {
     return `${GITHUB_SWEEP_LOG_MESSAGE} ${JSON.stringify(
@@ -752,7 +660,6 @@ export function finishGitHubSweepLogLine(run: GitHubSweepRun): string | null {
   }
 }
 
-/** One watcher service `list()` call and its elapsed milliseconds. */
 export function recordWatcherList(
   caller: WatcherListCaller,
   elapsedMs: number,
@@ -763,7 +670,6 @@ export function recordWatcherList(
   });
 }
 
-/** One chat watcher row access decision. */
 export function recordChatRowAccess(
   elapsedMs: number,
   outcome:
@@ -784,13 +690,11 @@ export function recordChatRowAccess(
   });
 }
 
-/** One `inspectResource` call of the chat watcher access chain. */
 export function recordWatcherInspectResource(): void {
   interval.watchers.inspectResource += 1;
   runningWatcherCounts.inspectResource += 1;
 }
 
-/** One read the chat watcher access chain started. */
 export function recordWatcherAccessRead(read: WatcherAccessRead): void {
   const watchers = interval.watchers;
   switch (read) {

@@ -20,14 +20,6 @@ import {
   CoreWorkspaceContextSelectionSchema,
 } from './context';
 
-/*
- * `core.workspace.foreignActivity.*` (CAN-9912 L6): daemon-owned foreign
- * activity carryover ledger (`<dataRoot>/foreign-activity-ledger.json`) and
- * projection (`foreign-activity:get`, `foreign-activity:changed`).
- *
- * Restricted to the launching desktop's proven, windowless peer.
- */
-
 const id = z.string().min(1).max(512);
 
 export const CORE_WORKSPACE_FOREIGN_ACTIVITY_GRANTS = {

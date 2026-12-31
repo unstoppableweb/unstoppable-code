@@ -12,8 +12,6 @@ export function BaseBranchChangeConfirmationModalHost(): JSX.Element | null {
   const resolveConfirmation = useBaseBranchChangeStore(
     (state) => state.resolveConfirmation,
   );
-  // Only ask while the worktree is on screen; otherwise the change must not
-  // wait on the user, so it applies locally and leaves the PR untouched.
   useEffect(() => {
     if (request && !visible) resolveConfirmation('local-only');
   }, [request, visible, resolveConfirmation]);
@@ -38,9 +36,6 @@ export function BaseBranchChangeConfirmationModalHost(): JSX.Element | null {
       title="Update PR base branch?"
       maxWidth="sm"
       dataTestId="base-branch-change-confirmation"
-      // An agent opens this while the user may be typing in the composer, so
-      // the dialog takes focus to stop keystrokes reaching the chat. The card,
-      // not a button, takes it: a typed space or Enter must not answer it.
       trapFocus
       initialFocus="dialog"
     >

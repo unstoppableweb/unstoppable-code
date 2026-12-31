@@ -25,7 +25,6 @@ interface SessionBreakdownUiStateReporterProps extends SessionBreakdownPanelHost
   readonly store: SessionBreakdownStore;
 }
 
-/** Reports the open breakdown to App Advisor (see `sessionBreakdownUiState`). */
 function SessionBreakdownUiStateReporter({
   store,
   projectId,
@@ -71,11 +70,6 @@ function SessionBreakdownBody({
   );
 }
 
-/**
- * Mounts one chat's shared Session breakdown in its owning panel scope. The
- * view pins its header and tabs and scrolls only the tab panel, so this host
- * gives it a bounded, full-height flex box and never adds a scroll container.
- */
 export function SessionBreakdownPanelHost({
   projectId,
   worktreeId,

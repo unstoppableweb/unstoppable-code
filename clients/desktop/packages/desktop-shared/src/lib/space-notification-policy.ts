@@ -8,24 +8,12 @@ import type {
   SpaceNotificationScope,
 } from '../types';
 
-/** The replica key for one space. Ids are opaque; the separator cannot occur
- * in either. */
 export function spaceNotificationScopeKey(
   scope: SpaceNotificationScope,
 ): string {
   return `${scope.projectId}\u001f${scope.worktreeId}`;
 }
 
-/**
- * Whether a chat or pipeline occurrence in one space may be delivered now.
- * Synchronous and allocation-light: it runs on the toast and native
- * notification paths. A space with no saved state follows the default, so
- * accounts that never chose anything behave exactly as before.
- *
- * `occurredAtMs` is the local time the occurrence happened. It is moved onto
- * the server clock before comparison with transition times, so a choice made
- * on another device orders correctly against local work.
- */
 export function evaluateScopedSpaceNotification(
   snapshot: SpaceNotificationPolicySnapshot,
   scope: SpaceNotificationScope,

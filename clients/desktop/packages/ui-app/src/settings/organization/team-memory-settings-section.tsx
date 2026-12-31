@@ -33,11 +33,9 @@ const MEMORY_SETTINGS_ERROR_SCOPE = 'settings.organization.memory';
 
 interface TeamMemorySettingsSectionProps {
   orgId: string;
-  /** Org display name, named in the quiet-participation tooltip. */
   orgName: string;
   viewerRole: OrganizationRole;
   memoryEnabled: boolean;
-  /** How many members the org has: one loading row each. */
   memberCount?: number;
 }
 
@@ -71,10 +69,8 @@ function MemorySettingsCard({
   const [savingMemberId, setSavingMemberId] = useState<string | null>(null);
   const errorCopy = useSettingsErrorCopy(MEMORY_SETTINGS_ERROR_SCOPE);
   const loadErrorCopy = useSettingsLoadFailure(MEMORY_SETTINGS_ERROR_SCOPE);
-  // A failed load offers Retry; a failed toggle does not.
   const [loadError, setLoadError] = useState<SettingsFailure | null>(null);
   const [error, setError] = useState<SettingsFailure | null>(null);
-  // Bumped by Retry to run the load again.
   const [loadAttempt, setLoadAttempt] = useState(0);
 
   const retryLoad = (): void => {

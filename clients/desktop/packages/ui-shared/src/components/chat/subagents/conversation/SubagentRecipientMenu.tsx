@@ -64,7 +64,6 @@ function recipientUnavailableReason(
   return canSelect ? undefined : SUBAGENT_COMPOSER_READ_ONLY_NOTICE;
 }
 
-/** The option list used by the To picker. */
 export function SubagentRecipientMenu({
   open,
   onOpenChange,

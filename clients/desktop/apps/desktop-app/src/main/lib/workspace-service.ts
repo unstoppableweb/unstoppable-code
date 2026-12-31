@@ -11,12 +11,7 @@ import {
   pendingWorkspaceCreationPaths,
   workspaceCreationPathOccupied,
   markWorkspaceCreationEffectsStarted,
-  type WorkspaceCreationReservationOptions,
 } from './w5-workspace-creation-commit';
-import { getW5IdentityStore } from './w5-commit-log-file-store';
-import { isW5CaptureWorkspaceId } from '@canopy/core-runtime/node/w5/commit-log/worker-contract';
-import { runInW5CapturedView } from './w5-read-view';
-import { fingerprintW5File } from '@canopy/core-runtime/node/w5/commit-log/fingerprint';
 import {
   CompositionRecordRefusedError,
   createTemporaryCompositionRecords,
@@ -24,10 +19,7 @@ import {
   cleanupCompositionDestination,
 } from './workspace-composition-records';
 import { normalizeWorkspaceOwner } from '@canopy/execution-engine/lib/workspace-owner';
-import type {
-  BoundCopyRepository,
-  MultiRepoSetupRepository,
-} from './org-project-setup-journal';
+import type { MultiRepoSetupRepository } from './org-project-setup-journal';
 import { isRetiredTemporaryWorkspace } from '@canopy/desktop-shared/lib/workspace-visibility';
 import type { WorkspaceOwnerBinding } from '@canopy/desktop-shared/types';
 import { mkdir, realpath } from 'node:fs/promises';
@@ -38,7 +30,6 @@ import {
   type MultiRepoSidebarItem,
   type SidebarItem,
   type SingleRepoSidebarItem,
-  type WorkspaceCliRecord,
   type WorkspaceConfigFile,
   type WorkspaceImportFromRepoResponse,
 } from '@canopy/desktop-shared/types';
@@ -96,11 +87,12 @@ import {
 import { normalizeRemoteUrl, remoteUrlsMatch } from './repo-url-matcher';
 import { reserveUniqueDestination } from './unique-destination';
 import {
+  readAttachedRepositories,
   readWorkspaceConfig,
   WorkspaceConfigUnreadableError,
+  type AttachedRepository,
 } from './workspace-persistence';
 import { prepareNewWorkspaceSourceRepo } from './workspace-source-control';
-import { refreshOrganizationOwner } from './workspace-ownership';
 import { recordWorkspaceCrudTelemetry } from './desktop-telemetry';
 import {
   createBoundWorkspaceOnDaemon,
@@ -110,6 +102,7 @@ import { ensureAgentsMdSymlink } from './instruction-files';
 import { createWorkspaceClaudeMd } from './workspace-claude-md';
 import { scaffoldWorkspaceInstructions } from '@canopy/core-runtime/node/workspace/workspace-instructions';
 import { createExternalCoworkWorkspace } from './cowork-workspace-crud';
+import { readCoworkMigrationMap } from './cowork-migration-map';
 import {
   ownsWorkspaceMutation,
   serializeWorkspaceMutation,
@@ -120,13 +113,8 @@ import { settleAll } from '@canopy/desktop-shared/node/lib/detached-work';
 const splitDestinationWorkspaceLocks = new Map<string, Promise<void>>();
 let splitDestinationWorkspaceCreationLock: Promise<void> | undefined;
 
-/** Ends the project clones that have no clone job, which the app's quit would otherwise orphan. */
 const untrackedClonesStop = new AbortController();
 
-/**
- * Stops those clones' `git` at quit, as `shutdownCloneJobs` stops clone jobs.
- * Their checkout and creation record stay for launch recovery.
- */
 export function stopUntrackedWorkspaceClones(): void {
   untrackedClonesStop.abort();
 }
@@ -170,7 +158,6 @@ function getNextSidebarColor(itemCount: number): string {
   return PROJECT_COLORS[itemCount % PROJECT_COLORS.length];
 }
 
-/** The desktop's ports for core create orchestration (CAN-4096 C1, C2). */
 const createPorts: WorkspaceImportPorts<
   DesktopWorkspaceCreateTypes,
   AddWorkspaceFromRemoteProgress
@@ -212,13 +199,16 @@ const createPorts: WorkspaceImportPorts<
       })),
     availableWorkspaceId: (name, taken) =>
       buildAvailableWorkspaceId(name, taken),
-    trackingWorkspaceName: (items, repoPath) =>
-      findTrackedWorkspaceForRepoPath(items, repoPath)?.name,
-    manifestSourceWorkspaceName: (items, repoPath) =>
+    trackingWorkspaceName: async (items, repoPath) =>
+      findTrackedWorkspaceForRepoPath(items, repoPath)?.name ??
+      (await findAttachedRepository(items, repoPath))?.projectName,
+    attachedWorkspaceName: async (items, repoPath) =>
+      (await findAttachedRepository(items, repoPath))?.projectName,
+    manifestSourceWorkspaceName: async (items, repoPath) =>
       items.find(
         (item) =>
           item.type === 'multi-repo' && item.sourceRepoPath === repoPath,
-      )?.name,
+      )?.name ?? (await findAttachedRepository(items, repoPath))?.projectName,
     repositoryRemotes: (items) => resolveExistingRepoBindings(items),
     workspaceRootRemotes: (items) => resolveExistingWorkspaceBindings(items),
   },
@@ -226,12 +216,11 @@ const createPorts: WorkspaceImportPorts<
     commit: (publish, workspaceIds) =>
       commitWorkspaceCreation(publish, workspaceIds),
     markEffectsStarted: () => markWorkspaceCreationEffectsStarted(),
-    reserveLocal: (workspaceId, ownedPaths, work, expectedWorkspaceRecords) =>
+    reserveLocal: (workspaceId, ownedPaths, work) =>
       withLocalWorkspaceCreation(
         workspaceId,
         [getWorkspaceDir(workspaceId), ...ownedPaths],
         work,
-        { expectedWorkspaceRecords },
       ),
     reserve: (workspaceId, ownedPaths, options) =>
       reserveWorkspaceCreation(
@@ -282,8 +271,6 @@ const createPorts: WorkspaceImportPorts<
   },
 };
 
-// Scope the choice to this one publication, including a clone whose
-// manifest expands into several workspaces. Never mutate the shared ports.
 function personalCreationPorts(privateMemory: boolean): typeof createPorts {
   if (!privateMemory) return createPorts;
   return {
@@ -313,17 +300,9 @@ async function readExistingSidebarItems(options?: {
     : items.filter(isVisibleWorkspaceItem);
 }
 
-/**
- * Workspace IDs held for creations that register their workspace only after
- * long work, such as a cloud project setup that clones first (CAN-5192).
- * Every ID this module allocates skips them. A live hold covers an ID from
- * its allocation until its holder records it durably; a registered holder
- * lists the IDs it has recorded, so they stay held across launches.
- */
 const heldWorkspaceIds = new Set<string>();
 const workspaceIdentityHolders = new Set<() => Promise<readonly string[]>>();
 
-/** Adds a durable holder of workspace IDs; the returned function removes it. */
 export function registerWorkspaceIdentityHolder(
   holder: () => Promise<readonly string[]>,
 ): () => void {
@@ -335,16 +314,9 @@ export function registerWorkspaceIdentityHolder(
 
 export interface WorkspaceIdentityHold {
   readonly workspaceId: string;
-  /** Ends the live hold; the ID stays held while a holder still lists it. */
   release(this: void): void;
 }
 
-/**
- * Allocates an ID for a workspace a caller registers later and holds it, in
- * the workspace mutation queue every allocation here serializes through. The
- * caller registers it with that explicit ID, and releases the hold once its
- * own durable record holds the ID or it gives the creation up.
- */
 export function holdAvailableWorkspaceId(
   workspaceName: string,
 ): Promise<WorkspaceIdentityHold> {
@@ -378,6 +350,9 @@ async function buildAvailableWorkspaceId(
     ...existingItems,
     ...(await pendingWorkspaceCreationIds()).map((id) => ({ id })),
     ...(await heldWorkspaceIdentities()).map((id) => ({ id })),
+    ...Object.keys((await readCoworkMigrationMap()).idMap).map((id) => ({
+      id,
+    })),
   ];
   while (true) {
     const candidate = buildWorkspaceId(workspaceName, reservedItems);
@@ -403,7 +378,6 @@ async function ensureUniqueDestination(
   while (
     candidate === resolve(baseDir) ||
     pendingPaths.has(candidate) ||
-    // A dangling symlink still occupies the path; exclusive mkdir would refuse it.
     (await workspaceCreationPathOccupied(candidate))
   ) {
     candidate = join(baseDir, `${preferredName}-${suffix}`);
@@ -517,7 +491,6 @@ async function createAdmittedTemporaryWorkspace(
             workspace,
           }),
       );
-      // Refresh the type registry and known sidebar ids after the index commit.
       await readAllSidebarItems();
       return workspace;
     } catch (error) {
@@ -532,7 +505,6 @@ async function createAdmittedTemporaryWorkspace(
   });
 }
 
-/** Applies the addition core builds through the record decision port (W6a1). */
 async function stageAddedWorkspace(
   persisted: SidebarItem,
   previousItems: SidebarItem[],
@@ -585,12 +557,15 @@ async function resolveExistingWorkspaceBindings(
     if (item.type === 'cowork' || !item.sourceRepoPath) return [];
     return [item.sourceRepoPath];
   });
+  const attached = await readAttachedRepositories(items);
 
   return settleAll(
-    repoPaths.map(async (repoPath) => ({
-      repoPath,
-      remoteUrl: await getRemoteUrl(repoPath),
-    })),
+    [...repoPaths, ...attached.map(({ repoPath }) => repoPath)].map(
+      async (repoPath) => ({
+        repoPath,
+        remoteUrl: await getRemoteUrl(repoPath),
+      }),
+    ),
   );
 }
 
@@ -611,9 +586,12 @@ async function resolveExistingRepoBindings(
       repoPath: repo.repoPath,
     }));
   });
+  const attached = (await readAttachedRepositories(items)).map(
+    ({ name, repoPath }) => ({ repoName: name, repoPath }),
+  );
 
   return settleAll(
-    candidates.map(async (candidate) => ({
+    [...candidates, ...attached].map(async (candidate) => ({
       repoName: candidate.repoName,
       repoPath: candidate.repoPath,
       remoteUrl: await getRemoteUrl(candidate.repoPath),
@@ -643,18 +621,6 @@ export async function listWorkspaceItems(options?: {
   persistRemovalCleanup?: false;
 }): Promise<SidebarItem[]> {
   return readExistingSidebarItems(options);
-}
-
-export async function getWorkspaceItem(
-  workspaceId: string,
-): Promise<SidebarItem> {
-  validateId(workspaceId, 'workspaceId');
-  const items = await readExistingSidebarItems({ includeEmptyTemporary: true });
-  const item = items.find((candidate) => candidate.id === workspaceId);
-  if (!item) {
-    throw new Error(`Project ${workspaceId} not found`);
-  }
-  return item;
 }
 
 async function resolveRealPath(candidatePath: string): Promise<string> {
@@ -688,24 +654,13 @@ function collectWorkspaceRootPaths(items: SidebarItem[]): string[] {
   return rootPaths;
 }
 
-/**
- * Guards importing a non-git folder as an external cowork workspace: rejects
- * folders that live inside the Canopy data directory, folders that
- * themselves contain the Canopy data directory, folders that are already
- * tracked verbatim by an existing workspace/repo, folders nested inside an
- * existing workspace's/repo's root path, and folders that themselves contain
- * an existing workspace's/repo's root path. The last two containment
- * directions matter because an agent operating inside a cowork workspace can
- * read/write anything nested under that workspace's root — so a folder that
- * contains the data dir or another workspace root would leak access to all
- * Canopy data or every git workspace nested under it. Comparisons use
- * resolved real paths so symlinked folders can't bypass the containment
- * checks.
- */
 export async function assertFolderIsImportable(
   resolvedFolderPath: string,
   items: SidebarItem[],
-  options: { readonly allowInsideDataDir?: boolean } = {},
+  options: {
+    readonly allowInsideDataDir?: boolean;
+    readonly ignoreAttachedRepositories?: boolean;
+  } = {},
 ): Promise<void> {
   const resolvedDataDir = await resolveRealPath(getDataDir());
   if (
@@ -729,10 +684,15 @@ export async function assertFolderIsImportable(
     );
   }
 
+  const attached =
+    options.ignoreAttachedRepositories === true
+      ? []
+      : await readAttachedRepositories(items);
   const existingRootPaths = await settleAll(
-    collectWorkspaceRootPaths(items).map((rootPath) =>
-      resolveRealPath(rootPath),
-    ),
+    [
+      ...collectWorkspaceRootPaths(items),
+      ...attached.map(({ repoPath }) => repoPath),
+    ].map((rootPath) => resolveRealPath(rootPath)),
   );
 
   for (const existingRootPath of existingRootPaths) {
@@ -770,11 +730,6 @@ function findTrackedWorkspaceForRepoPath(
   );
 }
 
-/**
- * The projects whose repository folder is `repoPath`, compared by real path on
- * both sides (CAN-8697). A symlink, trailing-slash or `..` form of a tracked
- * folder, or a tracked folder stored through a symlink, is the same folder.
- */
 async function findTrackedWorkspacesForFolder(
   items: readonly SidebarItem[],
   repoPath: string,
@@ -797,7 +752,16 @@ async function findTrackedWorkspacesForFolder(
   return matches.filter((item): item is SidebarItem => item !== undefined);
 }
 
-/** Read-only host check; import must still validate against the live registry. */
+async function findAttachedRepository(
+  items: readonly SidebarItem[],
+  repoPath: string,
+): Promise<AttachedRepository | undefined> {
+  const folder = await resolveRealPath(repoPath);
+  for (const attached of await readAttachedRepositories(items))
+    if ((await resolveRealPath(attached.repoPath)) === folder) return attached;
+  return undefined;
+}
+
 export async function checkAddWorkspaceFromFolder(
   request: CheckAddWorkspaceFromFolderRequest,
 ): Promise<AddWorkspaceFromFolderCheck> {
@@ -875,8 +839,6 @@ async function importAdmittedWorkspaceFromRepoPath(
     createPorts,
     async (items) => {
       await assertRepositoryNotTracked(items, repoPath);
-      // Only once the import is admitted (F7): a rejected import leaves the
-      // user's repository untouched.
       const name = basename(repoPath);
       return createPorts.plan.singleRepoItem({
         id: await buildAvailableWorkspaceId(name, items),
@@ -889,7 +851,6 @@ async function importAdmittedWorkspaceFromRepoPath(
   );
 }
 
-/** The import's recheck in the mutation queue, by real path like the precheck. */
 async function assertRepositoryNotTracked(
   items: readonly SidebarItem[],
   repoPath: string,
@@ -901,25 +862,22 @@ async function assertRepositoryNotTracked(
       `This repository is already tracked as project "${tracking.name}"`,
     );
   }
+  const attached = await findAttachedRepository(items, repoPath);
+  if (attached !== undefined) {
+    refuseWorkspaceCreation(
+      'already-tracked',
+      `This repository is already attached to project "${attached.projectName}"`,
+    );
+  }
 }
 
-/**
- * Clone hooks for the interactive Add project flow. When present the clone
- * reports live progress and can be cancelled; without them the clone runs
- * exactly as it always has (portal and other callers).
- */
 export interface AddWorkspaceFromRemoteProgress {
   signal: AbortSignal;
-  /**
-   * Called with the exclusively reserved checkout directory, and a release
-   * for its creation identity once the caller has removed that directory.
-   */
   onDestination: (
     path: string,
     releaseRemovedDestination: () => Promise<void>,
   ) => void;
   onProgress: (update: GitCloneProgressUpdate) => void;
-  /** Called once the checkout is complete and the project is being added. */
   onCloned: () => void;
 }
 
@@ -945,14 +903,6 @@ function addAdmittedWorkspaceFromRemote(
   );
 }
 
-/**
- * Register an existing on-disk repository as a single-repo project without
- * touching the repository itself. The bulk Claude/Codex import (CAN-2439)
- * promises to leave source folders unchanged, so unlike
- * `importWorkspaceFromRepoPath` this never writes `canopy.json`; the manifest
- * stays optional and is only read when it already exists. An exact path or
- * source-repo duplicate throws, matching the interactive add-folder flow.
- */
 export function registerSingleRepoWorkspaceWithoutManifest(
   ...args: Parameters<typeof registerAdmittedSingleRepoWorkspace>
 ): Promise<SingleRepoSidebarItem> {
@@ -979,8 +929,6 @@ async function registerAdmittedSingleRepoWorkspace(
     );
   }
   return withSplitDestinationWorkspaceCreationLock(async () => {
-    // The caller's scan may be stale: re-verify the folder is still a
-    // repository and still importable against the live registry.
     if (!(await isGitRepo(repoPath))) {
       refuseWorkspaceCreation(
         'not-a-repository',
@@ -1005,19 +953,6 @@ async function registerAdmittedSingleRepoWorkspace(
   });
 }
 
-/**
- * Find-or-create the single-repo workspace tracking an existing on-disk repo.
- * Used by the temporary-workspace split flow, which needs a destination
- * workspace for each kept child repo. Unlike `importWorkspaceFromRepoPath`,
- * an exact single-repo duplicate is returned instead of throwing, and no
- * multi-repo `sourceRepoPath` duplicate check applies (the split destination
- * must be a single-repo workspace regardless).
- */
-/**
- * The explicit workspace id a caller asked for belongs to something else.
- * Nothing was written when this is thrown, which is what lets a caller undo
- * whatever it had staged for that id.
- */
 export class WorkspaceIdentityInUseError extends Error {
   constructor() {
     super('Workspace identity is already in use');
@@ -1045,10 +980,6 @@ export async function findOrCreateSingleRepoWorkspaceForRepo(
     created: boolean;
   }> => {
     return withSplitDestinationWorkspaceCreationLock(async () => {
-      // Re-read, de-duplicate by repository identity, allocate the id, and
-      // persist under one global creation lock. Identity-scoped locking alone
-      // cannot prevent different repositories with the same preferred name
-      // from allocating the same workspace id from the same sidebar snapshot.
       const items = await readExistingSidebarItems({
         includeEmptyTemporary: true,
       });
@@ -1071,19 +1002,11 @@ export async function findOrCreateSingleRepoWorkspaceForRepo(
         (await buildAvailableWorkspaceId(name, items));
       if (items.some((item) => item.id === workspaceId))
         throw new WorkspaceIdentityInUseError();
-      // The projection above only shows workspaces that could be built from
-      // their config. An id whose index entry exists but whose config write
-      // never landed is invisible there, and if its directory is missing too
-      // the id looks free — so the index itself is asked directly. Nothing
-      // written down proves such an entry is this setup's, so it refuses.
       if (
         options?.localWorkspaceId &&
         (await readWorkspaceIndexEntry(workspaceId)) !== null
       )
         throw new WorkspaceIdentityInUseError();
-      // A directory with no sidebar row may only be reused by the bound
-      // setup that owns it, which core-daemon decides
-      // (createBoundSingleRepoWorkspace); here it refuses like any stranger.
       if (
         options?.localWorkspaceId &&
         (await pathExists(getWorkspaceDir(workspaceId)))
@@ -1111,7 +1034,6 @@ export async function findOrCreateSingleRepoWorkspaceForRepo(
     : withSplitDestinationWorkspaceLock(identityKey, admitted);
 }
 
-/** Main's refusal for a daemon bound create's identity refusal. */
 function boundCreateRefusal(error: unknown): unknown {
   if (!isBoundCreateIdentityInUse(error)) return error;
   return error instanceof Error &&
@@ -1123,14 +1045,6 @@ function boundCreateRefusal(error: unknown): unknown {
 const BOUND_BINDING_MISMATCH_MESSAGE =
   'Existing workspace has a different organization binding';
 
-/**
- * Index an organization setup's single-repository checkout bound to its claim
- * instance (CAN-2954). core-daemon decides and commits it
- * (`core.workspace.bound.create`, CAN-9907 L0 D1): a re-claim of the same
- * organization, project and instance under the same id finds the workspace
- * and only moves the fence forward. Main still holds its repository-identity
- * and creation locks around the call, so its split flow never races it.
- */
 export async function createBoundSingleRepoWorkspace(input: {
   repoPath: string;
   preferredName?: string;
@@ -1158,20 +1072,12 @@ export async function createBoundSingleRepoWorkspace(input: {
       }).catch((error: unknown) => {
         throw boundCreateRefusal(error);
       });
-      // Keep the workspace type registry in step with the index.
       await readAllSidebarItems();
       return { workspaceId: created.workspaceId, created: created.created };
     }),
   );
 }
 
-/**
- * Index an organization setup's validated multi-repo clone root bound to its
- * claim instance (CAN-3532). core-daemon decides and commits it
- * (`core.workspace.bound.create`, CAN-9907 L0 D1). The workspace gets its
- * default instructions here afterwards whenever they are missing, as a lazy
- * scaffold would, so a retry after a failed scaffold still writes them.
- */
 export async function createBoundMultiRepoSetupWorkspace(input: {
   path: string;
   localWorkspaceId: string;
@@ -1209,16 +1115,12 @@ export async function createBoundMultiRepoSetupWorkspace(input: {
       throw boundCreateRefusal(error);
     });
     if (created.created) {
-      // As main's create of it recorded it (afterWorkspaceCreationCommit).
       recordWorkspaceCrudTelemetry({
         action: 'create',
         workspaceId: created.workspaceId,
         source: 'org-shared-multi-repo-setup',
       });
     }
-    // The workspace is already committed: a missing CLAUDE.md is scaffolded
-    // on every call, a re-claim included, and a failed scaffold is logged
-    // rather than failing a create that has happened.
     if (!(await pathExists(getWorkspaceClaudeMdPath(created.workspaceId)))) {
       await scaffoldWorkspaceInstructions(
         {
@@ -1238,24 +1140,11 @@ export async function createBoundMultiRepoSetupWorkspace(input: {
         );
       });
     }
-    // Keep the workspace type registry in step with the index.
     await readAllSidebarItems();
     return { workspaceId: created.workspaceId, created: created.created };
   });
 }
 
-/**
- * Hold the repository-identity lock across a complete split transaction.
- * This prevents another split from discovering a just-created destination
- * while its creator is still able to roll that workspace back.
- */
-export async function acquireSplitDestinationWorkspaceLease(
-  repoPath: string,
-): Promise<() => void> {
-  return acquireSplitDestinationWorkspaceLeases([repoPath]);
-}
-
-/** Acquire multiple identity leases in a stable order to avoid lock cycles. */
 export async function acquireSplitDestinationWorkspaceLeases(
   repoPaths: string[],
 ): Promise<() => void> {
@@ -1326,7 +1215,6 @@ async function createAdmittedSingleRepoWorkspace(
           throw new Error('Unexpected workspace type');
         markWorkspaceCreationEffectsStarted();
         await mkdir(getDefaultReposDir(), { recursive: true });
-        // Exclusive creation refuses a path replaced after planning; never adopt it.
         await mkdir(item.repoPath);
         await initializeRepositoryThroughWorker({
           kind: 'seeded',
@@ -1339,7 +1227,6 @@ async function createAdmittedSingleRepoWorkspace(
   );
 }
 
-/** Create a new empty repository folder without adding it to the sidebar. */
 export async function initNewLocalRepoFolder(name: string): Promise<string> {
   const normalizedName = name.trim();
   if (!normalizedName) {
@@ -1348,7 +1235,6 @@ export async function initNewLocalRepoFolder(name: string): Promise<string> {
   const destinationRoot = getDefaultReposDir();
   markWorkspaceCreationEffectsStarted();
   await mkdir(destinationRoot, { recursive: true });
-  // Reserved atomically, so two creates of one name never share a folder.
   const destinationPath = await reserveUniqueDestination(
     destinationRoot,
     slugify(normalizedName) || 'workspace',
@@ -1362,11 +1248,6 @@ export async function initNewLocalRepoFolder(name: string): Promise<string> {
   return destinationPath;
 }
 
-/**
- * Prepare a new multi-repo workspace's instructions and source repo before
- * canonical publication. Workspace serialization covers id allocation (D12);
- * the later W5 scope publishes its manifest, list and index together (D11).
- */
 async function prepareNewMultiRepoWorkspace(
   id: string,
   normalizedName: string,
@@ -1381,7 +1262,6 @@ async function prepareNewMultiRepoWorkspace(
     type: 'multi-repo',
     repos: [],
   };
-  // Unchanged: this local copy has never had an AGENTS.md alias.
   await scaffoldWorkspaceInstructions(
     {
       content: getDefaultWorkspaceClaudeMd(normalizedName),
@@ -1400,10 +1280,6 @@ async function prepareNewMultiRepoWorkspace(
   );
 }
 
-/**
- * Create a multi-repo workspace and index it in one commit (CAN-3806 D11). An
- * uncertain failure retains the identity and files for manual recovery.
- */
 export function createAndPersistNewMultiRepoWorkspace(
   ...args: Parameters<typeof createAndPersistAdmittedMultiRepoWorkspace>
 ): Promise<MultiRepoSidebarItem> {
@@ -1496,245 +1372,6 @@ async function importAdmittedWorkspaceManifest(
   return importManifestWorkspace(createPorts, repoPath);
 }
 
-export function toWorkspaceCliRecord(item: SidebarItem): WorkspaceCliRecord {
-  if (item.type === 'single-repo') {
-    return {
-      id: item.id,
-      name: item.name,
-      type: item.type,
-      color: item.color,
-      order: item.order,
-      collapsed: item.collapsed ?? false,
-      rootPath: item.repoPath,
-      repoPath: item.repoPath,
-      repoCount: 1,
-      worktreeCount: item.worktrees.length,
-      repos: [
-        {
-          id: item.id,
-          name: item.name,
-          repoPath: item.repoPath,
-        },
-      ],
-      worktrees: item.worktrees,
-    };
-  }
-
-  if (item.type === 'cowork') {
-    return {
-      id: item.id,
-      name: item.name,
-      type: item.type,
-      color: item.color,
-      order: item.order,
-      collapsed: item.collapsed ?? false,
-      rootPath: item.externalPath ?? getWorkspaceDir(item.id),
-      repoCount: 0,
-      worktreeCount: 0,
-      repos: [],
-      worktrees: [],
-    };
-  }
-
-  const rootPath = item.sourceRepoPath ?? getWorkspaceDir(item.id);
-  return {
-    id: item.id,
-    name: item.name,
-    type: item.type,
-    color: item.color,
-    order: item.order,
-    collapsed: item.collapsed ?? false,
-    rootPath,
-    ...(item.sourceRepoPath ? { sourceRepoPath: item.sourceRepoPath } : {}),
-    repoCount: item.repos.length,
-    worktreeCount: item.worktrees.length,
-    repos: item.repos.map((repo) => ({
-      id: repo.id,
-      name: repo.name,
-      repoPath: repo.repoPath,
-      source: repo.source ?? 'local',
-      manifestUrl: repo.manifestUrl,
-    })),
-    worktrees: item.worktrees,
-  };
-}
-
-/**
- * The repositories a bound multi-repo publication in main registers: a new
- * organization copy's staged checkouts (CAN-4856). A setup's validated clones
- * are core-daemon's (`createBoundMultiRepoSetupWorkspace`, CAN-9907 L0 D1); a
- * copy stays here while it commits inside the fork's own W5 boundary.
- */
-export interface BoundMultiRepoRepositories {
-  copyRepositories: BoundCopyRepository[];
-}
-
-/** The manifest URL a setup or copy registration records for a repository. */
-function manifestUrlFor(repository: {
-  host: string;
-  owner: string;
-  name: string;
-}): string {
-  return `https://${repository.host}/${repository.owner}/${repository.name}.git`;
-}
-
-/**
- * Trusted setup publication: no import, conversion, source mutation, or clone.
- * A copy's held repository registers from its manifest URL as setup's does; a
- * snapshot (no holder) registers as a local repository with no URL, so an
- * all-snapshot copy has local repositories and no links.
- */
-export async function registerBoundMultiRepoWorkspace(
-  input: {
-    path: string;
-    localWorkspaceId: string;
-    owner: WorkspaceOwnerBinding;
-    name: string;
-  } & BoundMultiRepoRepositories,
-): Promise<MultiRepoSidebarItem> {
-  const owner = normalizeWorkspaceOwner(input.owner);
-  const repos: WorkspaceConfigFile['repos'] = input.copyRepositories.map(
-    (entry) => ({
-      id: entry.relativePath.slice('repos/'.length),
-      name: entry.repository?.name ?? entry.name,
-      repoPath: join(input.path, entry.relativePath),
-      ...(entry.repository
-        ? {
-            source: 'manifest' as const,
-            manifestUrl: manifestUrlFor(entry.repository),
-          }
-        : { source: 'local' as const }),
-    }),
-  );
-  if (!owner || !isAbsolute(input.path) || repos.length < 1)
-    throw new Error('Invalid bound multi-repo setup');
-  validateId(input.localWorkspaceId, 'workspace id');
-  return withStorageAdmission(PROJECT_W5_STORAGE, () =>
-    withSplitDestinationWorkspaceCreationLock(async () => {
-      const items = await readExistingSidebarItems({
-        includeEmptyTemporary: true,
-      });
-      const current = items.find((item) => item.id === input.localWorkspaceId);
-      if (current) {
-        if (
-          current.type !== 'multi-repo' ||
-          current.sourceRepoPath !== input.path ||
-          current.owner?.organizationId !== owner.organizationId ||
-          current.owner.projectId !== owner.projectId ||
-          current.owner.instanceId !== owner.instanceId
-        )
-          throw new WorkspaceIdentityInUseError();
-        const persisted = await refreshOrganizationOwner({
-          workspaceId: current.id,
-          source: 'org_project_reclaim',
-          owner,
-        });
-        return { ...current, owner: persisted };
-      }
-      if (await readWorkspaceIndexEntry(input.localWorkspaceId))
-        throw new WorkspaceIdentityInUseError();
-      let expectedWorkspaceRecords: WorkspaceCreationReservationOptions['expectedWorkspaceRecords'];
-      if (await pathExists(getWorkspaceDir(input.localWorkspaceId))) {
-        const store = getW5IdentityStore();
-        const captured =
-          store && isW5CaptureWorkspaceId(input.localWorkspaceId)
-            ? await store.capture?.({
-                files: [
-                  { kind: 'manifest', workspaceId: input.localWorkspaceId },
-                  { kind: 'worktrees', workspaceId: input.localWorkspaceId },
-                ],
-                discoverWorkspaces: false,
-              })
-            : undefined;
-        if (
-          store &&
-          isW5CaptureWorkspaceId(input.localWorkspaceId) &&
-          !captured
-        )
-          throw new WorkspaceIdentityInUseError();
-        if (captured) {
-          const fingerprint = (
-            kind: 'manifest' | 'worktrees',
-          ): string | null => {
-            const image = captured.capture.files.find(
-              (file) => file.kind === kind,
-            );
-            if (!image || image.state === 'unreadable')
-              throw new WorkspaceIdentityInUseError();
-            return fingerprintW5File(
-              image.state === 'present'
-                ? Buffer.from(image.base64, 'base64').toString('utf8')
-                : null,
-            );
-          };
-          expectedWorkspaceRecords = {
-            manifest: fingerprint('manifest'),
-            worktrees: fingerprint('worktrees'),
-          };
-        }
-        const orphan = captured
-          ? await runInW5CapturedView(captured.capture, captured.root, () =>
-              readWorkspaceConfig(input.localWorkspaceId),
-            )
-          : await readWorkspaceConfig(input.localWorkspaceId);
-        if (
-          !orphan ||
-          orphan.type !== 'multi-repo' ||
-          orphan.sourceRepoPath !== input.path ||
-          orphan.owner?.organizationId !== owner.organizationId ||
-          orphan.owner.projectId !== owner.projectId ||
-          orphan.owner.instanceId !== owner.instanceId ||
-          orphan.owner.bindingGeneration > owner.bindingGeneration
-        )
-          throw new WorkspaceIdentityInUseError();
-      }
-      return commitNewWorkspace(
-        createPorts,
-        (live): Promise<MultiRepoSidebarItem> =>
-          Promise.resolve({
-            ...createPorts.plan.multiRepoItem({
-              id: input.localWorkspaceId,
-              name: input.name,
-              repos,
-              sourceRepoPath: input.path,
-              order: live.length,
-            }),
-            owner,
-          }),
-        {
-          expectedWorkspaceRecords,
-          effects: async () => {
-            await mkdir(getWorkspaceDir(input.localWorkspaceId), {
-              recursive: true,
-            });
-            await scaffoldWorkspaceInstructions(
-              {
-                content: getDefaultWorkspaceClaudeMd(input.name),
-                agentsMdAlias: false,
-              },
-              {
-                writeClaudeMd: (content) =>
-                  createWorkspaceClaudeMd(input.localWorkspaceId, content),
-                ensureAgentsMdAlias: () =>
-                  ensureAgentsMdSymlink(
-                    getWorkspaceDir(input.localWorkspaceId),
-                  ),
-              },
-            );
-          },
-        },
-      );
-    }),
-  );
-}
-
-/**
- * Index a Personal multi-repository cloud project a device set up
- * (CAN-5192): its root at `path` and the repositories it cloned under it,
- * with the ones the user declined recorded as suppressed. Idempotent for a
- * resumed setup: the same id at the same root returns the workspace already
- * indexed.
- */
 export async function registerCloudProjectMultiRepoWorkspace(input: {
   path: string;
   localWorkspaceId: string;

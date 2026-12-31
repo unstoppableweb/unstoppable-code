@@ -35,7 +35,6 @@ To use a server you run, build the desktop app from source with
   provider, not through us.
 - **These features send content to us:**
   - AI credits and hosted models
-  - Auto model selection
   - Organization memory
   - The Remote Control inventory: your skills, plugins, MCP servers,
     Collections, marketplaces, and pipelines
@@ -100,7 +99,6 @@ flowchart TB
 | Sign-in and account           | Web app and API     | Your name, email, and sign-in provider details                                                                                                    | Only if you sign in                  |
 | Chats on your own plan        | Your provider       | Prompts, code, and tool output. Not us.                                                                                                           | Yes                                  |
 | AI credits and hosted models  | AI gateway          | The full model request, with project and worktree names                                                                                           | When you pick a hosted model         |
-| Auto model selection          | Web app and API     | Your prompt and recent messages, trimmed                                                                                                          | When you pick **Auto**               |
 | Organization memory           | Web app and API     | Transcripts you share with your organization                                                                                                      | Set by what you share                |
 | Activity sharing              | Web app and API     | Only the kinds you choose: usage, plans, summaries, transcripts                                                                                   | No                                   |
 | Feed sync                     | Web app and API     | Feed entries from your work                                                                                                                       | Only with summaries shared           |
@@ -119,7 +117,7 @@ flowchart TB
 How to stop each one:
 
 - **Sign-in:** sign out. Features that need an account stop working.
-- **Hosted models and Auto:** pick a model from your own plan, a local model,
+- **Hosted models:** pick a model from your own plan, a local model,
   or [your own AI gateway](docs/ai-gateway.md).
 - **Activity sharing, Feed sync, and organization memory:** set each kind of
   activity to **Off** in **Settings → Privacy**. Organization memory only reads
@@ -310,17 +308,14 @@ server you run. See [Running without our services](#running-without-our-services
 **What it does:** forwards requests for hosted models to model providers
 through Vercel AI Gateway, and charges their usage to AI credits.
 
-**Features that depend on it:** AI credits and hosted models, **Auto** model
-selection, and organization memory.
+**Features that depend on it:** AI credits, hosted models, and
+organization memory.
 
 **Data it handles:**
 
 - The full model request passes through it: prompts, code, and tool output.
   We keep usage records, such as the model, tokens, cost, and project and
   worktree names, but not the prompts.
-- For **Auto**, our server sends your prompt and recent messages through Vercel
-  AI Gateway to a third-party routing model, with zero data retention
-  requested, and keeps only the chosen model and a digest.
 - For organization memory, our server sends transcripts shared with your
   organization through Vercel AI Gateway to process, embed, and rank them.
 - If you connect your own AI gateway while signed in, its URL, name, and model
@@ -328,8 +323,8 @@ selection, and organization memory.
   never store your API key. If you connect from the web, our server uses it
   once to list your models.
 
-**Without it:** you can't use AI credits, hosted models, **Auto**, or
-organization memory.
+**Without it:** you can't use AI credits, hosted models, or organization
+memory.
 
 **Replacing it:** use your own Anthropic- and OpenAI-compatible gateway for
 Claude Code and Codex chats. See the [AI gateway guide](docs/ai-gateway.md). A
@@ -405,19 +400,19 @@ don't check for updates.
 
 ## Third-party processors
 
-| Provider     | Used for                                             | Data                                                            |
-| ------------ | ---------------------------------------------------- | --------------------------------------------------------------- |
-| Stripe       | Billing                                              | Billing details and purchases                                   |
-| Vercel       | AI Gateway and Sandbox                               | Hosted model, Auto, and organization memory requests; sandboxes |
-| Google Cloud | Hosting, storage, analytics warehouse, avatar checks | What our services store. Avatar uploads get a safety check.     |
-| SendGrid     | Email                                                | Your email address and the email's content                      |
-| Firebase     | Push notifications and mobile crash reports          | Push tokens, notification text, and crash reports               |
-| Apple        | iOS push notifications                               | Push tokens and notification text                               |
-| PostHog      | Product analytics and error reports                  | See [telemetry](#telemetry-and-diagnostics)                     |
-| LaunchDarkly | Feature flags                                        | See [telemetry](#telemetry-and-diagnostics)                     |
-| Linear       | Feedback reports                                     | Your report and any diagnostics you include                     |
-| GitHub       | Our GitHub App, cloud chats, and marketplace sources | Pull request details and repositories you connect               |
-| Sign-in      | Google, GitHub, and Apple on iOS                     | Your name, email, and profile from that provider                |
+| Provider     | Used for                                             | Data                                                        |
+| ------------ | ---------------------------------------------------- | ----------------------------------------------------------- |
+| Stripe       | Billing                                              | Billing details and purchases                               |
+| Vercel       | AI Gateway and Sandbox                               | Hosted model and organization memory requests; sandboxes    |
+| Google Cloud | Hosting, storage, analytics warehouse, avatar checks | What our services store. Avatar uploads get a safety check. |
+| SendGrid     | Email                                                | Your email address and the email's content                  |
+| Firebase     | Push notifications and mobile crash reports          | Push tokens, notification text, and crash reports           |
+| Apple        | iOS push notifications                               | Push tokens and notification text                           |
+| PostHog      | Product analytics and error reports                  | See [telemetry](#telemetry-and-diagnostics)                 |
+| LaunchDarkly | Feature flags                                        | See [telemetry](#telemetry-and-diagnostics)                 |
+| Linear       | Feedback reports                                     | Your report and any diagnostics you include                 |
+| GitHub       | Our GitHub App, cloud chats, and marketplace sources | Pull request details and repositories you connect           |
+| Sign-in      | Google, GitHub, and Apple on iOS                     | Your name, email, and profile from that provider            |
 
 Some traffic goes from your computer straight to a provider with your own
 account. It doesn't pass through us, and those providers aren't our
@@ -435,18 +430,18 @@ skill safety check off and shows skills as not checked.
 
 ## Running without our services
 
-| Feature                                 | Fully local | Bring your own | Your own server                                                                                                               | Hosted by us                          |
-| --------------------------------------- | ----------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
-| Chats on your own plan                  | Yes         |                |                                                                                                                               |                                       |
-| Local models                            | Yes         |                |                                                                                                                               |                                       |
-| Worktrees, pipelines, and local memory  | Yes         |                |                                                                                                                               |                                       |
-| Your own AI gateway                     |             | Yes            |                                                                                                                               | Stores settings when you're signed in |
-| AI credits, hosted models, and **Auto** |             |                | No credits. Hosted models need your own gateway. [See Features](server/web/guide/features.md)                                 | Yes                                   |
-| Sign-in, organizations, and policies    |             |                | Yes. Invites need an SMTP server, and other sign-in providers need your own app. [See Features](server/web/guide/features.md) | Yes                                   |
-| Remote Control and Remote access        |             |                | With a desktop app built for it, not the mobile app. [See Features](server/web/guide/features.md)                             | Yes                                   |
-| Cloud chats                             |             |                | No                                                                                                                            | Yes                                   |
-| Sharing and the marketplace             |             |                | Shared artifacts work. [See Features](server/web/guide/features.md)                                                           | Yes                                   |
-| Push notifications                      |             |                | No                                                                                                                            | Yes                                   |
+| Feature                                | Fully local | Bring your own | Your own server                                                                                                               | Hosted by us                          |
+| -------------------------------------- | ----------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| Chats on your own plan                 | Yes         |                |                                                                                                                               |                                       |
+| Local models                           | Yes         |                |                                                                                                                               |                                       |
+| Worktrees, pipelines, and local memory | Yes         |                |                                                                                                                               |                                       |
+| Your own AI gateway                    |             | Yes            |                                                                                                                               | Stores settings when you're signed in |
+| AI credits and hosted models           |             |                | No credits. Hosted models need your own gateway. [See Features](server/web/guide/features.md)                                 | Yes                                   |
+| Sign-in, organizations, and policies   |             |                | Yes. Invites need an SMTP server, and other sign-in providers need your own app. [See Features](server/web/guide/features.md) | Yes                                   |
+| Remote Control and Remote access       |             |                | With a desktop app built for it, not the mobile app. [See Features](server/web/guide/features.md)                             | Yes                                   |
+| Cloud chats                            |             |                | No                                                                                                                            | Yes                                   |
+| Sharing and the marketplace            |             |                | Shared artifacts work. [See Features](server/web/guide/features.md)                                                           | Yes                                   |
+| Push notifications                     |             |                | No                                                                                                                            | Yes                                   |
 
 "Fully local" means it works without our services. Chats on your own plan
 still go to your provider. "Your own server" means the server in `server/`,

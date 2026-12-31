@@ -7,7 +7,6 @@ type TitleBarOptions = Pick<
   'titleBarStyle' | 'trafficLightPosition' | 'titleBarOverlay' | 'frame'
 >;
 
-/** Preserve existing macOS/Windows chrome; let Linux draw native controls. */
 export function getWindowTitleBarOptions(
   customOptions: TitleBarOptions,
   platform: NodeJS.Platform = hostPlatformOperatingSystem(),

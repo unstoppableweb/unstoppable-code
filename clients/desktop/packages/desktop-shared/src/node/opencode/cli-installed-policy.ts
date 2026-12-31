@@ -22,7 +22,6 @@ const policySchema = z.object({
     .default([]),
 });
 
-/** Read current saved policy before resolving even a pinned capability snapshot. */
 export async function assertCliInstalledItemsEnabled(
   request: OpenCodePromptRunnerRequest,
 ): Promise<void> {
@@ -60,7 +59,7 @@ export async function assertCliInstalledItemsEnabled(
   disabled.push(
     ...policy.pendingInstalledItemUninstalls.flatMap((entry) => entry.refs),
   );
-  for (const id of readClaudeDisabledInstalledPlugins(
+  for (const id of await readClaudeDisabledInstalledPlugins(
     process.env.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), '.claude'),
     { strict: true },
   )) {

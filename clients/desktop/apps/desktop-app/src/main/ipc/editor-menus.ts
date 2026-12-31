@@ -1,18 +1,3 @@
-/**
- * Composer menus and the plugin picker catalog over IPC (CAN-5985): the reads
- * Portal's editor and chat executors serve (`portal.editor.list_slash_commands`,
- * `portal.editor.list_invocables`, `portal.editor.resolve_invocable`,
- * `portal.chat.list_plugin_catalog`), for controllers that reach this computer
- * without Portal, such as a browser over direct Remote Control.
- *
- * Each read uses the same service as Portal's adapter. Resolving an invocable
- * writes no chat state: it prepares the row as the desktop composer does and
- * returns, with the insert text, the plugin selections that would enable it
- * and the selections they were computed from. The controller commits them
- * with the revisioned `chat.patch_tab_settings` command, which conflicts when
- * the chat's selections changed in between, exactly as Portal's executor
- * commits them.
- */
 import type { IpcMainInvokeEvent } from 'electron';
 import {
   type ChatTabPluginSelections,
@@ -45,14 +30,9 @@ import {
 } from '@canopy/core-runtime';
 import { failClosedReadFallback } from '../lib/daemon-mcp-curated-route';
 
-/** One invocable resolved for a chat; nothing is written. */
 export interface EditorResolveInvocableResult {
   readonly insertText: string;
   readonly invocationKey: string;
-  /**
-   * Present when the chat does not run the item yet: the chat's own
-   * selections with the item appended, and the selections they extend.
-   */
   readonly enable?: {
     readonly projectId: string;
     readonly worktreeId: string;
@@ -99,13 +79,6 @@ interface ResolvedChat {
   readonly caller: CanopyCallerDescriptor;
 }
 
-/**
- * The chat a request names, resolved to its canonical scope (CAN-9911).
- * Main reads no chat state for it: core-daemon reads the chat from its own
- * chat host where it owns chats and refuses one that is missing or not a
- * chat (`chatNotFound`). The caller still needs the chat read grant main's
- * own read asked of it (`core.chat.snapshot.get`), checked here first.
- */
 async function resolveChat(
   runtime: EditorMenuRuntime,
   event: IpcMainInvokeEvent,
@@ -197,8 +170,6 @@ export function registerEditorMenuHandlers(runtime: EditorMenuRuntime): void {
   >(IPC_CHANNELS.editorListInvocables, async (event, payload) => {
     if (!isRecord(payload)) invalid('Invalid invocable list payload.');
     const providerType = readProvider(payload.providerType);
-    // core-daemon reads the chat and assembles the menu from main's
-    // read-only facts (CAN-9911). Nothing runs in process.
     const chat = await resolveChat(runtime, event, payload.target);
     try {
       return await listChatInvocablesInDaemon({
@@ -207,7 +178,6 @@ export function registerEditorMenuHandlers(runtime: EditorMenuRuntime): void {
           worktreeId: chat.scope.worktreeId,
         },
         chatId: chat.chatId,
-        // As before: the worktree's discovery only for a caller that may read it.
         readWorktreeDiscovery:
           !chat.scope.standalone &&
           chat.caller.grants.includes('core.worktree.read'),
@@ -273,8 +243,6 @@ export function registerEditorMenuHandlers(runtime: EditorMenuRuntime): void {
     async (event, payload) => {
       if (!isRecord(payload)) invalid('Invalid plugin catalog payload.');
       validateId(payload.projectId, 'projectId');
-      // This computer's own windows fail closed on a daemon outage; Remote
-      // Control keeps its path (CAN-9913 PR 7.11v).
       return listPluginCatalogInDaemon(
         payload.projectId,
         failClosedReadFallback(event.sender, async () => {

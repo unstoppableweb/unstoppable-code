@@ -1,11 +1,14 @@
-import { createPublicKey, generateKeyPairSync } from 'node:crypto';
+import { createPublicKey, generateKeyPairSync, randomBytes } from 'node:crypto';
 import {
   CORE_REMOTE_CONTROL_HOST_ERROR_CODES,
   type CoreRemoteControlHostIdentity,
 } from '@canopy/protocol/canopy-core';
 import { REMOTE_CONTROL_LABEL } from '@canopy/protocol/ui-labels';
 import { CanopyOperationError } from '../../runtime/errors';
-import type { DaemonVaultFamilyRow } from '../vault/families';
+import {
+  REMOTE_CONTROL_HOST_SESSION_PURPOSE,
+  type DaemonVaultFamilyRow,
+} from '../vault/families';
 import {
   createVaultFamilyAuthority,
   type GitHubCredentialIdentity,
@@ -15,16 +18,47 @@ import {
 import { remoteControlDeviceIdForPublicKey } from '../vault/remote-control-device-id-record';
 import { VAULT_FAMILY_OWNED_PUT_GENERATION } from '../vault/repository/family-custody';
 
-/**
- * The host key in the daemon vault (CAN-10761): made here, written once per
- * identity to the owned `remote-control-host-key` family, and never read
- * back or returned. Only its public half leaves, as the host's identity.
- */
 export interface RemoteControlHostKey {
-  /** Whether the vault holds a key, read without its material. */
   presence(): Promise<VaultFamilyPresence>;
-  /** Makes a new key, replacing any held one, and returns its public identity. */
   create(): Promise<CoreRemoteControlHostIdentity>;
+  withSessionKey<T>(use: (pkcs8: Uint8Array) => Promise<T>): Promise<T>;
+  checkPair(host: CoreRemoteControlHostIdentity): Promise<'match' | 'mismatch'>;
+}
+
+const ED25519 = { name: 'Ed25519' } as const;
+
+async function checkRemoteControlHostKeyPair(
+  pkcs8: Uint8Array,
+  host: CoreRemoteControlHostIdentity,
+): Promise<'match' | 'mismatch'> {
+  const bytes = new Uint8Array(pkcs8);
+  let privateKey: CryptoKey;
+  try {
+    privateKey = await crypto.subtle.importKey('pkcs8', bytes, ED25519, false, [
+      'sign',
+    ]);
+  } catch {
+    return 'mismatch';
+  } finally {
+    bytes.fill(0);
+    pkcs8.fill(0);
+  }
+  const raw = new Uint8Array(Buffer.from(host.publicKey, 'base64url'));
+  if (remoteControlDeviceIdForPublicKey(Buffer.from(raw)) !== host.deviceId)
+    return 'mismatch';
+  let publicKey: CryptoKey;
+  try {
+    publicKey = await crypto.subtle.importKey('raw', raw, ED25519, false, [
+      'verify',
+    ]);
+  } catch {
+    return 'mismatch';
+  }
+  const challenge = new Uint8Array(randomBytes(32));
+  const signature = await crypto.subtle.sign(ED25519, privateKey, challenge);
+  return (await crypto.subtle.verify(ED25519, publicKey, signature, challenge))
+    ? 'match'
+    : 'mismatch';
 }
 
 export type RemoteControlHostKeyOptions = Pick<
@@ -45,7 +79,6 @@ export function remoteControlHostKeyUnavailable(): CanopyOperationError {
   });
 }
 
-/** A fresh Ed25519 key: its PKCS#8 bytes and its public identity. */
 export function generateRemoteControlHostKey(): {
   readonly pkcs8: Uint8Array;
   readonly identity: CoreRemoteControlHostIdentity;
@@ -77,6 +110,19 @@ export function createRemoteControlHostKey(
     journal: options.journal,
     legacyGeneration: () => Promise.resolve(VAULT_FAMILY_OWNED_PUT_GENERATION),
   });
+  const withSessionKey = async <T>(
+    use: (pkcs8: Uint8Array) => Promise<T>,
+  ): Promise<T> => {
+    const resolved = await authority
+      .resolve(REMOTE_CONTROL_HOST_SESSION_PURPOSE)
+      .catch(() => null);
+    if (resolved?.kind !== 'available') throw remoteControlHostKeyUnavailable();
+    try {
+      return await use(resolved.material);
+    } finally {
+      resolved.material.fill(0);
+    }
+  };
   return {
     presence: () => authority.presence(),
     create: async () => {
@@ -97,5 +143,18 @@ export function createRemoteControlHostKey(
         key.pkcs8.fill(0);
       }
     },
+    withSessionKey,
+    checkPair: (host) =>
+      withSessionKey((pkcs8) =>
+        checkRemoteControlHostKeyPair(pkcs8, host),
+      ).catch((error: unknown) => {
+        if (
+          error instanceof CanopyOperationError &&
+          error.payload.code ===
+            CORE_REMOTE_CONTROL_HOST_ERROR_CODES.keyUnavailable
+        )
+          throw error;
+        throw remoteControlHostKeyUnavailable();
+      }),
   };
 }

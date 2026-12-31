@@ -1,8 +1,3 @@
-/**
- * The New Bot setup's two calls to main around a typed job (CAN-10625):
- * describing it as a template would, and handing the first job to the new
- * Bot's Primary chat.
- */
 import type { PersistedChatTab } from '@canopy/desktop-shared/types';
 import {
   BOT_JOB_SUGGESTION_JOB_MAX,
@@ -16,11 +11,6 @@ import {
 } from '@canopy/protocol/chat-targets';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 
-/**
- * The typed job described by main's helper model, checked again with the
- * template schema (R2). `null` on any failure, timeout, refusal or invalid
- * reply: the setup then uses the plain summary (R6). Never throws.
- */
 export async function suggestDesktopBotJob(
   requestId: string,
   job: string,
@@ -37,7 +27,6 @@ export async function suggestDesktopBotJob(
   }
 }
 
-/** The Bot's Primary chat tab, as the scope's tabs file lists it. */
 async function readPrimaryTab(
   botId: BotId,
   primaryChatId: string,
@@ -49,7 +38,6 @@ async function readPrimaryTab(
   return tabs.tabs.find((tab) => tab.id === primaryChatId);
 }
 
-/** How many of the person's messages the Primary chat holds now. */
 export async function readPrimaryUserMessageCount(
   botId: BotId,
   primaryChatId: string,
@@ -67,13 +55,6 @@ export async function readPrimaryUserMessageCount(
   }
 }
 
-/**
- * R9: whether the Primary chat shows a person's message from this send: its
- * loaded messages hold the id, its transcript's newest row is that id, or it
- * holds more of the person's messages than before the send. The tabs file
- * may list the tab without bodies, so the id alone can't decide. A failed
- * read is "not yet".
- */
 export async function readFirstJobLanded(
   botId: BotId,
   primaryChatId: string,

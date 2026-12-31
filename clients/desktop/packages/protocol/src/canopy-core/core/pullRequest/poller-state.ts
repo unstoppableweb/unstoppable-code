@@ -13,32 +13,11 @@ import {
 } from '../../definitions';
 import { inherentOperationErrorSchema } from '../shared';
 
-/*
- * The pull request poller's per-repository PR snapshot state
- * (`github_pr_state`, CAN-9912): read the current snapshot, delete a
- * repository's state, and settle an interrupted advance. Electron main still
- * writes this store; these operations are declared for the S4 cutover, which
- * routes `github-pr-hook-state.ts` here. Host paths never cross: main keeps
- * projecting the current and previous snapshot paths locally.
- */
-
-/**
- * Only the launching desktop's proven peer holds it. The poller's other
- * operations require the same value.
- */
 export const CORE_PULL_REQUEST_POLLER_STATE_GRANTS = {
   host: 'core.pullRequest.poller.host',
 } as const;
 
 const ID = z.string().min(1).max(512);
-/**
- * One storage directory name: `project-root`, `__workspace_root__` or a
- * workspace repository id. The daemon joins it into a path, so it is one
- * segment: no separator, control or Windows-reserved character, and no
- * trailing dot or space (which also rules out `.` and `..`). Windows device
- * names are left to the serving handler's path containment. The pattern
- * alone carries the rule, so the published JSON Schema enforces it too.
- */
 const REPO_STORAGE_KEY = z
   .string()
   .min(1)
@@ -49,10 +28,6 @@ const text = z.string();
 const nullableText = z.string().nullable();
 const count = z.number().int().nonnegative();
 
-/*
- * The snapshot file as stored. Objects are not strict: the file guard reads
- * loosely and another build may add fields, which strip instead of failing.
- */
 const MergeQueuePhaseSchema = z.enum([
   'queued',
   'awaiting_checks',
@@ -147,7 +122,6 @@ const LabelSchema = z.object({
   description: nullableText,
 });
 
-/** Fields every GitHub comment and review snapshot carries. */
 const GitHubItemFields = {
   id: z.number().int(),
   nodeId: nullableText,
@@ -257,11 +231,6 @@ export const PersistedPrSnapshotFileV1Schema = z.object({
   mergeQueue: MergeQueueSnapshotSchema.optional(),
 });
 
-// The schema's output and the `github_pr_state` mirror must stay mutually
-// assignable with the same keys at every depth, so adding, dropping or
-// retyping any field (optional ones too) fails type checking. `keyof` on a
-// union sees only shared keys, so the one object union (merge-queue history)
-// is also compared branch by branch.
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 type Keys<T> = keyof NonNullable<T>;
 type SameKeys<A, B> =
@@ -309,7 +278,6 @@ export const CorePullRequestPollerPrStateReadParamsSchema = z.strictObject({
   _meta: CanopyQueryRequestMetadataSchema.optional(),
 });
 
-/** `snapshot` is null when the repository has none or its file is unreadable. */
 export const CorePullRequestPollerPrStateReadResultSchema = z.strictObject({
   snapshot: PersistedPrSnapshotFileV1Schema.nullable(),
 });
@@ -319,12 +287,10 @@ export const CorePullRequestPollerPrStateMutateParamsSchema = z.strictObject({
   _meta: CanopyUnkeyedInstructionRequestMetadataSchema.optional(),
 });
 
-/** The state is gone (or was never there); removal is forced. */
 export const CorePullRequestPollerPrStateDeleteResultSchema = z.strictObject({
   deleted: z.literal(true),
 });
 
-/** Any interrupted advance is promoted or discarded. */
 export const CorePullRequestPollerPrStateSettleResultSchema = z.strictObject({
   settled: z.literal(true),
 });

@@ -1,25 +1,3 @@
-/**
- * CAN-10221 (Bot triggers S6a): the cloud's queued trigger events, taken on
- * this computer. The host session serves `bot-triggers:deliver` here, to a
- * `bot-triggers` session only. This is the one place a cloud event becomes
- * Bot runs: each Bot it addresses (`linear-trigger-routing`, read against
- * the Bots and triggers as they are now) goes through S2's entry point,
- * which stores it before anything is sent and dedupes a resend. A webhook
- * call (CAN-10218) addresses the one Bot whose stored `webhookId`
- * its item names (`webhook:<id>`); none does once the URL was regenerated
- * or removed, and the call is refused so the cloud drops it.
- *
- * One answer per event, in order. `refused` keeps it queued in the cloud:
- * `gate_off` while the release switch or Bots is off, `unsupported` when a
- * Bot's state can't be read or the source isn't served here yet. A resend
- * answers `duplicate` for the Bots already stored. Everything else, a
- * Linear event no Bot answers to included, is `accepted`: there is nothing
- * left to send. An event the cloud held over 20 minutes is caught up: per
- * Bot and item only the latest runs. Mostly the computer slept or the app
- * was closed; an event the cloud held back after a refusal (15 minutes) or
- * Linear retried late counts too. Logs carry counts only, never an event's text or a Bot's
- * name.
- */
 import {
   BotTriggerDeliverRequestSchema,
   type BotTriggerDeliverResult,
@@ -38,16 +16,10 @@ import {
   type LinearRoutingBot,
 } from './linear-trigger-routing';
 
-/** Held longer than this in the cloud, an event is caught up. */
 export const BOT_TRIGGER_CATCH_UP_AFTER_MS = 20 * 60_000;
 
 type Answer = BotTriggerDeliverResult['results'][number];
 
-/**
- * The person's Bots, the default Bot included, with their triggers as
- * stored now: active, not deleted. `unreadable` when the registry or a Bot's settings can't be
- * read; the Bots read are still routed.
- */
 async function readBots(): Promise<{
   readonly bots: readonly LinearRoutingBot[];
   readonly unreadable: boolean;
@@ -65,7 +37,6 @@ async function readBots(): Promise<{
   const bots: LinearRoutingBot[] = [];
   const unreadable: string[] = [];
   for (const record of store.snapshot()) {
-    // CAN-10646: the default Bot is one of them too.
     if (record.deletedAt !== null || botArchiveLifecycle(record) !== 'active')
       continue;
     try {
@@ -88,7 +59,6 @@ type Outcome = 'gate_off' | 'unsupported' | 'duplicate' | 'accepted';
 
 const WEBHOOK_ITEM_PREFIX = 'webhook:';
 
-/** A webhook call for the Bot whose stored webhook id it names, or null. */
 function webhookTriggerEvent(
   event: BotTriggerDeliveryEvent,
   bots: readonly LinearRoutingBot[],
@@ -122,7 +92,6 @@ function outcomeOf(result: BotTriggerDeliveryResult): Outcome {
   return result.kind === 'duplicate' ? 'duplicate' : 'accepted';
 }
 
-/** One event's answer from its Bots' outcomes. */
 function answerFor(
   dedupeKey: string,
   outcomes: readonly Outcome[],
@@ -141,7 +110,6 @@ function answerFor(
   };
 }
 
-/** `bot-triggers:deliver`: the request was already held to its schema. */
 export async function serveBotTriggerDeliverCall(
   request: unknown,
 ): Promise<BotTriggerDeliverResult> {
@@ -150,13 +118,11 @@ export async function serveBotTriggerDeliverCall(
     reason: 'gate_off' | 'unsupported',
   ): BotTriggerDeliverResult => ({
     schemaVersion: 1,
-    results: events.map(
-      (event): Answer => ({
-        dedupeKey: event.dedupeKey,
-        outcome: 'refused',
-        reason,
-      }),
-    ),
+    results: events.map((event): Answer => ({
+      dedupeKey: event.dedupeKey,
+      outcome: 'refused',
+      reason,
+    })),
   });
   if (!isBotTriggersEnabled() || !isBotsExperimentEnabled())
     return refuseAll('gate_off');
@@ -190,8 +156,6 @@ export async function serveBotTriggerDeliverCall(
         event: match,
       });
   });
-  // CAN-10221: each Linear event's Bots are noted for its reply before S2
-  // stores them, and settled by what S2 answered. Webhook calls get none.
   const replies = await import('./bot-trigger-reply');
   const targetsOf = (
     matches: readonly {
@@ -220,7 +184,6 @@ export async function serveBotTriggerDeliverCall(
           : [],
     })),
   );
-  // Every match is stored before any Bot's pass starts sending.
   const stored = await delivery.deliverBotTriggerBatch({
     live: live.map((one) => one.event),
     caughtUp: caughtUp.map((one) => one.event),

@@ -22,12 +22,6 @@ import type {
   CodeGraphSymbolRecord,
 } from '../types/code-graph';
 
-/**
- * One file's extraction, after the engine read and hashed it and decided its
- * facts must be replaced. Plain data, so a job can cross a worker boundary.
- * Extraction is a pure function of the job: the same job yields the same
- * facts in any thread, apart from the `updatedAt` stamp.
- */
 interface FileExtractionJobBase {
   repoId: string;
   relativePath: string;
@@ -54,14 +48,9 @@ export type FileExtractionJob =
 
 export interface FileExtractionResult {
   facts: CodeGraphFileFacts;
-  /** Whether the file counts as a parse failure. */
   failed: boolean;
 }
 
-// Facts for a non-code file whose extractor threw. The file was already read
-// and hashed, so `contentHash` is populated and `parseStatus` is 'failed'.
-// Extraction failures never kill the build: the file is still recorded, just
-// without any extracted facts beyond its own file symbol.
 function buildFailedNonCodeFileFacts(
   job: NonCodeFileExtractionJob,
 ): CodeGraphFileFacts {
@@ -106,27 +95,16 @@ function buildFailedNonCodeFileFacts(
   };
 }
 
-// Custom grammars (`origin: 'custom'`) run ONLY the generic tags extraction:
-// definitions and references. The onTree extras below (import, rationale and
-// canopy-pattern extraction) walk TS/JS-shaped node kinds and are skipped for
-// customs, matching the documented "definitions/references only" contract.
 async function extractGrammarFile(
   runtime: CodeGraphParserRuntime,
   job: GrammarFileExtractionJob,
 ): Promise<FileExtractionResult> {
   const grammarDefinition = job.grammar.definition;
   const isCustomGrammar = job.grammar.origin === 'custom';
-  // Custom grammars load by their definition's ABSOLUTE paths (never by id
-  // against the built-in registry); the runtime's custom cache includes the
-  // absolute asset paths and bytes, so this is a cache hit after validation
-  // unless a fingerprint-triggering in-place asset change occurred.
   const grammar = isCustomGrammar
     ? await runtime.getResolvedCustomGrammar(grammarDefinition)
     : await runtime.getGrammar(grammarDefinition.id);
   const isTestFile = isTestFilePath(job.relativePath);
-  // fileId/fileSymbolId are pure hashes of (repoId, relativePath) -- the
-  // same values extractFileFacts computes internally for its own file
-  // record/file symbol -- so they can be precomputed here.
   const fileId = fileRowId(job.repoId, job.relativePath);
   const fileSymbolId = symbolRowId(
     job.repoId,
@@ -134,9 +112,6 @@ async function extractGrammarFile(
   );
   const skipRationale = isRationaleExcludedPath(job.relativePath, isTestFile);
   let capturedImports: ExtractedImport[] = [];
-  // Default empty shapes: exactly right when a pass is skipped or the parse
-  // failed (onTree never runs). They are reassigned inside `onTree`, which
-  // this function's control-flow analysis cannot see.
   let capturedRationale: ExtractRationaleResult = {
     symbols: [],
     edges: [],
@@ -158,10 +133,6 @@ async function extractGrammarFile(
     mtimeNs: job.mtimeNs,
     contentHash: job.contentHash,
     isTestFile,
-    // One parse serves fact, import, rationale and canopy-pattern extraction.
-    // Rationale binding needs both the tree AND the in-progress definitions,
-    // which only exist together inside this callback (the tree is deleted
-    // once withTree's scope closes).
     onTree: (tree, definitions) => {
       if (isCustomGrammar) return;
       capturedImports = extractImportsFromTree(tree);
@@ -176,9 +147,6 @@ async function extractGrammarFile(
           definitions,
         });
       }
-      // Unlike rationale, canopy-pattern extraction has no test-file /
-      // generated-dir skip: a test file that legitimately references an IPC
-      // channel still produces a real invoker edge.
       capturedCanopyPatterns = extractCanopyPatterns({
         tree,
         source: job.source,
@@ -201,8 +169,6 @@ async function extractGrammarFile(
           imports: capturedImports,
         })
       : [];
-  // Both passes can truncate on the same file, so their counts add up on the
-  // file symbol's `extra` (the same object referenced from `facts.symbols`).
   const totalTruncatedFacts =
     capturedRationale.truncatedFacts + capturedCanopyPatterns.truncatedFacts;
   if (totalTruncatedFacts > 0 && fileSymbol !== undefined) {
@@ -253,8 +219,6 @@ async function extractNonCodeFile(
       failed: false,
     };
   } catch {
-    // A throwing extractor downgrades to a file-symbol-only `failed` record
-    // instead of aborting the whole repository scan.
     return { facts: buildFailedNonCodeFileFacts(job), failed: true };
   }
 }

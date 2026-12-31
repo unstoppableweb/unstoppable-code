@@ -5,17 +5,6 @@ export function elapsedMilliseconds(startedAt: number): number {
   return Math.max(0, Math.round((performance.now() - startedAt) * 100) / 100);
 }
 
-export function elapsedSinceTimestamp(
-  timestamp: string,
-  nowMs = Date.now(),
-): number | undefined {
-  const startedAt = Date.parse(timestamp);
-  if (!Number.isFinite(startedAt)) {
-    return undefined;
-  }
-  return Math.max(0, nowMs - startedAt);
-}
-
 export function recordWorktreeStatsTiming(input: {
   workspaceId: string;
   worktreeId: string;
@@ -47,7 +36,5 @@ export function recordWorktreeStatsTiming(input: {
         ? {}
         : { diffStatsElapsedMs: input.diffStatsElapsedMs }),
     });
-  } catch {
-    // Diagnostics must never affect stats collection.
-  }
+  } catch {}
 }

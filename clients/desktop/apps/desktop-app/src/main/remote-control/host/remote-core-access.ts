@@ -19,18 +19,15 @@ import {
   type CoreCallResult,
 } from '../remote-protocol';
 
-// A dispatcher without a search engine has no paused walks to release.
 type RemoteCoreDispatcher = Pick<
   DesktopCanopyDispatcher,
   'query' | 'instruction' | 'openStream'
 > &
   Partial<Pick<DesktopCanopyDispatcher, 'releaseSearchWalks'>>;
 
-/** Who is calling, and when a gated call must stop (CAN-4182). */
 export interface RemoteCoreCallContext {
   kind: DeviceKind;
   deadlineAt?: string;
-  /** Aborted when the session closes for good: nobody can receive the result. */
   signal?: AbortSignal;
 }
 
@@ -38,12 +35,6 @@ export type RemoteCoreSubscription =
   | { ok: true; close: () => void }
   | Extract<CoreCallResult, { ok: false }>;
 
-/**
- * The core operations this computer serves to a paired computer over its
- * session, whatever protocol that computer speaks. Each call runs on the
- * desktop dispatcher as the controller's own `remote-device:<deviceId>`
- * principal, so `core.update` applies its limits for paired computers.
- */
 export interface RemoteCoreAccess {
   readonly operations: Readonly<Record<string, number>>;
   call(
@@ -60,12 +51,7 @@ export interface RemoteCoreAccess {
     params: unknown,
     onFrame: (frame: unknown) => void,
   ): Promise<RemoteCoreSubscription>;
-  /** A session of the controller opened; paired with one `release`. */
   attach?(controllerDeviceId: string): void;
-  /**
-   * A session of the controller closed for good. When it was the
-   * controller's last, what the controller left paused is dropped.
-   */
   release?(controllerDeviceId: string): void;
 }
 
@@ -106,37 +92,24 @@ function invalid(): Extract<CoreCallResult, { ok: false }> {
   return failure('invalid_argument', 'The request was not valid.');
 }
 
-/**
- * This host's direct reader issues no catalog revision (revisions come with
- * the daemon route), so any revision a browser sends is one it can't honor.
- */
 function staleRevision(
   operation: 'roots' | 'directory' | 'search' | 'link',
 ): Extract<CoreCallResult, { ok: false }> {
   return asFailure(filesystemScopeError(operation, 'revisionConflict'));
 }
 
-/** The operations each controller kind is served; every other kind, none. */
 function servedOperations(kind: DeviceKind): Readonly<Record<string, number>> {
   if (kind === 'desktop') return REMOTE_CORE_OPERATIONS;
   if (kind === 'browser') return REMOTE_BROWSER_CORE_OPERATIONS;
   return {};
 }
 
-/** Accepts only a listed operation at the version this computer serves. */
 function served(kind: DeviceKind, operation: string, version: number): boolean {
   return Object.entries(servedOperations(kind)).some(
     ([name, servedVersion]) => name === operation && servedVersion === version,
   );
 }
 
-/**
- * Every grant a paired computer's `remote-device:<id>` principal holds on a
- * forwarded core call. A desktop controller holds the update grants; a
- * browser controller exactly the file tree read grant (CAN-8398 1a). Every
- * other family holds none until it is granted, family by family, and the
- * dispatcher checks them on every call and stream (CAN-4182).
- */
 const REMOTE_DEVICE_GRANTS = [UPDATE_GRANTS.read, UPDATE_GRANTS.write];
 const REMOTE_BROWSER_GRANTS = [WORKER_FILESYSTEM_GRANTS.read];
 
@@ -157,11 +130,8 @@ function remoteCaller(
 
 export function createRemoteCoreAccess(
   resolveDispatcher: () => RemoteCoreDispatcher,
-  // Cleanup runs during quit too, after the runtime may be gone: it must not
-  // throw, and a runtime that is gone holds no walks.
   peekDispatcher: () => RemoteCoreDispatcher | null = resolveDispatcher,
 ): RemoteCoreAccess {
-  // Live sessions per controller: walks are the controller's, not a session's.
   const sessions = new Map<string, number>();
   const run = async (
     action: () => Promise<unknown>,
@@ -240,14 +210,6 @@ export function createRemoteCoreAccess(
             WORKER_FILESYSTEM_QUERY_DEFINITIONS[operation].params.safeParse(
               params,
             );
-          // Names only: no content or symbol search, no preview bytes. Include
-          // and exclude patterns run synchronously in main, so only the
-          // bounded search glob grammar passes (CAN-8946). The search handler
-          // caps searches in flight.
-          // shortcut: no hello field says a host serves patterns; an older
-          // host refuses them as invalid_argument, like a malformed one, and
-          // the browser falls back to a name-only search (CAN-4183). Add a
-          // capability field if a caller ever has to tell the two apart.
           if (
             !parsed.success ||
             parsed.data.mode !== 'name' ||
@@ -261,8 +223,6 @@ export function createRemoteCoreAccess(
           return run(() =>
             dispatcher.query(operation, parsed.data, queryOptions),
           ).then((result) =>
-            // A continuation spends its cursor as it starts, so one that ran
-            // out of time can only start the search again.
             continuation &&
             !result.ok &&
             result.error.kind === 'deadline_exceeded'
@@ -283,8 +243,6 @@ export function createRemoteCoreAccess(
             WORKER_FILESYSTEM_QUERY_DEFINITIONS[operation].params.safeParse(
               params,
             );
-          // Transcript links only: a browser resolves agent link text and
-          // has no markdown document to resolve against.
           if (
             !parsed.success ||
             parsed.data.mode !== 'transcript' ||
@@ -312,7 +270,6 @@ export function createRemoteCoreAccess(
           return run(() =>
             dispatcher.instruction(operation, parsed.data, {
               caller,
-              // The deadline and trace context travel with the key.
               metadata: parsed.data._meta,
             }),
           );
@@ -324,7 +281,6 @@ export function createRemoteCoreAccess(
           return run(() =>
             dispatcher.instruction(operation, parsed.data, {
               caller,
-              // The deadline and trace context travel with the key.
               metadata: parsed.data._meta,
             }),
           );
@@ -336,7 +292,6 @@ export function createRemoteCoreAccess(
           return run(() =>
             dispatcher.instruction(operation, parsed.data, {
               caller,
-              // The deadline and trace context travel with the key.
               metadata: parsed.data._meta,
             }),
           );

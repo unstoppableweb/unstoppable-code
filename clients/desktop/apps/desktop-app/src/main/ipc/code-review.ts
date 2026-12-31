@@ -57,12 +57,6 @@ function validateScope(request: CodeReviewGetRequest): ReviewScope {
   return { projectId: request.projectId, worktreeId: request.worktreeId };
 }
 
-/**
- * The error these channels answered before they dispatched: a failure the
- * dispatcher reports as internal, and code-review persistence's CAN-6848
- * refusal, keep their original error; another typed refusal is answered as
- * it is.
- */
 function legacyError(error: unknown): unknown {
   if (
     error instanceof CanopyOperationError &&
@@ -74,11 +68,6 @@ function legacyError(error: unknown): unknown {
   return error;
 }
 
-/**
- * `mutationFailure` as code-review persistence words its refusal: its code
- * and message come from persistence's own error. The file path isn't part
- * of `mutationFailure`, so none is given.
- */
 function mutationFailure(
   scope: ReviewScope,
   reason: ReviewStateFailure,
@@ -96,10 +85,6 @@ function mutationFailure(
   };
 }
 
-/**
- * The desktop's view of a review `core.review` answered, with the count of
- * annotations its read left out.
- */
 function desktopReview(review: CodeReviewRecord): CodeReviewFile {
   const file = normalizeCodeReviewFile(review);
   const skippedAnnotations = review.annotations?.skippedAnnotations;
@@ -116,10 +101,6 @@ async function projected<Result>(call: () => Promise<Result>): Promise<Result> {
   }
 }
 
-/**
- * Threads as the operation takes them. One the store would not read refuses
- * the save before dispatch, with the message it always had (CAN-6667).
- */
 function savableThreads(threads: readonly unknown[]): ReviewThreadRecord[] {
   return threads.map((thread) => {
     const parsed = ReviewCommentThreadSchema.safeParse(thread);
@@ -129,12 +110,6 @@ function savableThreads(threads: readonly unknown[]): ReviewThreadRecord[] {
   });
 }
 
-/**
- * `sender`, the IPC event's sender, lets a window's read take the daemon
- * route (CAN-8939). A selected read fails closed on a daemon outage
- * (CAN-9913 PR 7.11aa); every caller the route never selects, a Remote
- * Control bridge among them, reads in process.
- */
 export async function getCodeReviewForIpc(
   dispatcher: ReviewDispatcher,
   caller: CanopyCallerDescriptor,
@@ -224,11 +199,9 @@ async function generateCodeReviewForIpc(
 async function setCodeReviewModalOpenForIpc(
   caller: CanopyCallerDescriptor,
   request: CodeReviewModalOpenRequest,
-  sender:
-    | (DaemonReviewRouteSender & {
-        once?: (event: 'destroyed', listener: () => void) => unknown;
-      })
-    | undefined,
+  sender: DaemonReviewRouteSender & {
+    once?: (event: 'destroyed', listener: () => void) => unknown;
+  },
   getWindow: () => BrowserWindow | null,
 ): Promise<void> {
   validateId(request.projectId, 'projectId');
@@ -238,73 +211,61 @@ async function setCodeReviewModalOpenForIpc(
   if (request.consumerId !== undefined)
     validateId(request.consumerId, 'consumerId');
   const key = `${request.projectId}/${request.worktreeId}/${request.consumerId !== undefined ? `id:${request.consumerId}` : 'legacy'}`;
-  let leases: Map<string, () => void> | undefined;
+  let leases = visibilityLeases.get(sender);
+  if (!leases) {
+    leases = new Map();
+    visibilityLeases.set(sender, leases);
+    const ownedLeases = leases;
+    const release = (): void => {
+      for (const close of Array.from(ownedLeases.values())) close();
+      ownedLeases.clear();
+    };
+    if (typeof sender.once === 'function') sender.once('destroyed', release);
+    if (typeof sender.on === 'function')
+      sender.on('render-process-gone', release);
+  }
   let registeredClose: (() => void) | undefined;
   let priorClose: (() => void) | undefined;
-  if (sender) {
-    leases = visibilityLeases.get(sender);
-    if (!leases) {
-      leases = new Map();
-      visibilityLeases.set(sender, leases);
-      const ownedLeases = leases;
-      const release = (): void => {
-        for (const close of Array.from(ownedLeases.values())) close();
-        ownedLeases.clear();
-      };
-      if (typeof sender.once === 'function') sender.once('destroyed', release);
-      if (typeof sender.on === 'function')
-        sender.on('render-process-gone', release);
-    }
-    if (request.open) {
-      const closeRequest: CodeReviewModalOpenRequest = {
-        projectId: request.projectId,
-        worktreeId: request.worktreeId,
-        open: false,
-        ...(request.consumerId !== undefined
-          ? { consumerId: request.consumerId }
-          : {}),
-      };
-      registeredClose = (): void => {
-        void setReviewViewOpenInDaemon(closeRequest, caller, sender, () => {
-          setCodeReviewModalOpen(
-            closeRequest,
-            false,
-            getWindow,
-            closeRequest.consumerId,
-          );
-        }).catch((error: unknown) => {
-          logMainProcessWarn('[review-control] modal close lease failed', {
-            error: error instanceof Error ? error.name : 'unknown',
-          });
+  if (request.open) {
+    const closeRequest: CodeReviewModalOpenRequest = {
+      projectId: request.projectId,
+      worktreeId: request.worktreeId,
+      open: false,
+      ...(request.consumerId !== undefined
+        ? { consumerId: request.consumerId }
+        : {}),
+    };
+    registeredClose = (): void => {
+      void setReviewViewOpenInDaemon(closeRequest, caller, sender, () => {
+        setCodeReviewModalOpen(
+          closeRequest,
+          false,
+          getWindow,
+          closeRequest.consumerId,
+        );
+      }).catch((error: unknown) => {
+        logMainProcessWarn('[review-control] modal close lease failed', {
+          error: error instanceof Error ? error.name : 'unknown',
         });
-      };
-      leases.set(key, registeredClose);
-    } else {
-      priorClose = leases.get(key);
-    }
+      });
+    };
+    leases.set(key, registeredClose);
+  } else {
+    priorClose = leases.get(key);
   }
   try {
-    if (sender) {
-      await setReviewViewOpenInDaemon(request, caller, sender, () => {
-        setCodeReviewModalOpen(
-          request,
-          request.open,
-          getWindow,
-          request.consumerId,
-        );
-      });
-    } else {
+    await setReviewViewOpenInDaemon(request, caller, sender, () => {
       setCodeReviewModalOpen(
         request,
         request.open,
         getWindow,
         request.consumerId,
       );
-    }
-    if (!request.open && leases && priorClose && leases.get(key) === priorClose)
+    });
+    if (!request.open && priorClose && leases.get(key) === priorClose)
       leases.delete(key);
   } catch (error) {
-    if (leases && registeredClose && leases.get(key) === registeredClose)
+    if (registeredClose && leases.get(key) === registeredClose)
       leases.delete(key);
     throw error;
   }
@@ -328,8 +289,6 @@ export function registerCodeReviewHandlers(
       ),
   );
 
-  // Arming runs the review's generation and answers its status; the
-  // scheduler still runs it until CAN-4167 PR 2d.
   registerIpcHandler<[CodeReviewArmRequest], CodeReviewGenerationResult>(
     IPC_CHANNELS.codeReviewArm,
     (event, request) =>

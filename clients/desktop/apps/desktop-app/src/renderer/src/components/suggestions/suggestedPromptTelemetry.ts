@@ -8,10 +8,6 @@ export type SuggestedPromptSurface = 'home' | 'chat' | 'cowork';
 
 const OPERATION_NAME = 'canopy.suggested_prompt';
 
-/**
- * Context is intentionally bounded/low-cardinality: curated catalog keys and
- * stable prompt ids only. Prompt text must never be recorded.
- */
 function emit(
   context: Record<string, string | number | boolean | null | undefined>,
 ): void {
@@ -19,7 +15,6 @@ function emit(
   succeedClientOperation(OPERATION_NAME, { context });
 }
 
-/** Records one impression for a freshly displayed suggestion set. */
 export function trackSuggestedPromptImpression(
   surface: SuggestedPromptSurface,
   prompts: readonly SuggestedPrompt[],
@@ -34,7 +29,6 @@ export function trackSuggestedPromptImpression(
   });
 }
 
-/** Records a chip click. */
 export function trackSuggestedPromptSelection(
   surface: SuggestedPromptSurface,
   prompt: SuggestedPrompt,

@@ -19,15 +19,9 @@ import {
   type WorktreeHealthSources,
 } from './worktree-health';
 
-/**
- * Host port for `worker.git.worktree.health.get`. The host maps the scope to
- * a worktree from trusted records and supplies its read-only sources; paths
- * never leave the host.
- */
 export interface WorkerGitWorktreeHealthHost<
   Worktree,
 > extends WorkerGitServedSelection {
-  /** Throws {@link WorkerGitScopeError} for a scope it refuses. */
   resolveWorktree(
     params: WorkerGitWorktreeHealthGetParams,
     context: CanopyHandlerContext,
@@ -36,10 +30,6 @@ export interface WorkerGitWorktreeHealthHost<
     worktree: Worktree,
     context: CanopyHandlerContext,
   ): WorktreeHealthSources;
-  /**
-   * Sees the host's full issue before the canonical result is returned, for
-   * the host's own compatibility projection. It never changes the result.
-   */
   observe?(worktree: Worktree, issue: WorktreeHealthIssue | null): void;
 }
 
@@ -70,7 +60,6 @@ function scopeError(error: WorkerGitScopeError): CanopyOperationError {
   );
 }
 
-/** The canonical result: ids, codes and the check time only. */
 export function toWorkerGitWorktreeHealthResult(
   issue: WorktreeHealthIssue | null,
 ): WorkerGitWorktreeHealthGetResult {
@@ -86,10 +75,6 @@ export function toWorkerGitWorktreeHealthResult(
   };
 }
 
-/**
- * The sources, each of whose reads starts only while the call is open: the
- * host's file reads take no signal, so an ended call would read on.
- */
 function untilCallEnds(
   sources: WorktreeHealthSources,
   signal: AbortSignal,
@@ -120,7 +105,6 @@ export function createWorkerGitWorktreeHealthHandlers<Worktree>(
       context,
     ): Promise<WorkerGitWorktreeHealthGetResult> => {
       assertWorkerGitServedSelection(params.scope, host);
-      // An ended call resolves no worktree: resolving reads its records.
       if (context.signal.aborted) throw canopyCancelledError();
       let worktree: Worktree;
       try {
@@ -129,8 +113,6 @@ export function createWorkerGitWorktreeHealthHandlers<Worktree>(
         if (error instanceof WorkerGitScopeError) throw scopeError(error);
         throw error;
       }
-      // The sources take the call's signal; an ended call reads no more and
-      // reports no result, even one its reads raced to.
       if (context.signal.aborted) throw canopyCancelledError();
       const issue = await inspectWorktreeHealth(
         untilCallEnds(host.sources(worktree, context), context.signal),

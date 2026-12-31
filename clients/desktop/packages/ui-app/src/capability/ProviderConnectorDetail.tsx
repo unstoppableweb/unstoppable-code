@@ -56,44 +56,20 @@ export interface ProviderConnectorOpenSettingsRequest {
 }
 
 export interface ProviderConnectorDetailProps {
-  /**
-   * `page` is the connector's own detail. `section` is the connector folded
-   * into an integration card's detail (REG-3033): the host owns the header,
-   * and this renders as the "Provider connections" route beside the app's
-   * own MCP server.
-   */
   variant?: 'page' | 'section';
   displayName: string;
-  /** Each provider's read; a host may pass only the display and link facts. */
   results: readonly ProviderConnectorInput[];
   curatedMcpServers: readonly CuratedMcpServerEntry[];
-  /** True while a connector read is in flight. */
   loading: boolean;
   onConnected: () => void;
-  /** Product name shown in the credentials explanation. */
   appName: string;
-  /** Host-owned navigation to the existing connections UI. */
   onManageConnections?: () => void;
-  /** Host-owned navigation to the provider's connector settings. */
   onOpenProviderSettings: (
     request: ProviderConnectorOpenSettingsRequest,
   ) => Promise<void>;
-  /**
-   * Host logo adapter. The browser-safe default renders only a bundled mark;
-   * a host that can resolve remote catalog artwork injects its own, so a
-   * connector without a bundled mark shows the same logo its card does.
-   */
   McpServerLogoComponent?: ComponentType<McpServerLogoProps>;
 }
 
-/**
- * Connect a capability through an agent provider's own account.
- *
- * Canopy holds none of these credentials, which is the point: Gmail and Drive
- * are Google *restricted* scopes and Slack gates distribution on marketplace
- * review, so a first-party integration would mean carrying those approvals.
- * The provider already carries them, so the user links the connector there.
- */
 export function ProviderConnectorDetail({
   variant = 'page',
   displayName,
@@ -111,13 +87,9 @@ export function ProviderConnectorDetail({
     (candidate) => candidate.displayName === displayName,
   );
   const providers = row?.providers ?? [];
-  // A connector the catalog offers through one provider is described as that
-  // provider's alone, never as "Claude or Codex".
   const providerLabels = providers.map(
     (entry) => PROVIDER_LABEL[entry.provider],
   );
-  // Resolved by key where there is one, exactly as the list entry resolves it;
-  // two catalog entries can share a display name.
   const catalogEntry = providerConnectorCatalogEntry(
     row ?? { displayName },
     curatedMcpServers,
@@ -135,8 +107,6 @@ export function ProviderConnectorDetail({
       });
     } finally {
       setBusy(null);
-      // The link completes in a browser, so the read this triggers is usually
-      // still stale; the focus re-read and the Refresh below are what catch it.
       onConnected();
     }
   };
@@ -165,10 +135,6 @@ export function ProviderConnectorDetail({
       </ComponentSection>
     );
 
-  // Trails the list: the user reads what to do, acts on it, and only then
-  // needs a way to re-check. Leading with the control put the button before
-  // the sentence explaining why it exists. Inside a route the section divider
-  // already ends the group, so only the standalone page draws its own.
   const recheck = (
     <ProviderRecheckRow standalone={variant !== 'section'}>
       <span className="text-xs fg-secondary">
@@ -199,9 +165,6 @@ export function ProviderConnectorDetail({
   ) : null;
 
   if (variant === 'section') {
-    // The host detail already shows the mark, name, and vendor; a second
-    // header made the page read as two pages. The section says how this
-    // route differs from the app's own MCP server instead.
     return (
       <PluginConnectionRouteSection
         title={MCP_PROVIDER_ROUTES_TITLE}
@@ -216,18 +179,12 @@ export function ProviderConnectorDetail({
   }
 
   return (
-    // No top padding: the shell's Back row owns the gap above. Keeping `p-4`
-    // here stacked on top of it and pushed this panel 40px down.
     <div
       className="flex flex-col px-4 pb-4"
       data-testid="provider-connector-detail"
     >
       <div className="flex flex-col gap-6">
         <div className="flex flex-col gap-4">
-          {/* A connector stands in for the catalog entry it replaces, so it is
-          identified the same way that entry and every other capability detail
-          is. Without this the panel opened on a bare text title, dropping the
-          mark and vendor the card beside it had already resolved. */}
           <div
             className="flex items-start gap-3"
             data-testid="provider-connector-detail-header"
@@ -342,9 +299,6 @@ function ProviderRow({
       <DataTableCell align="right" overflow="wrap">
         <span className="inline-flex items-center justify-end gap-2">
           {entry.unavailable && !entry.alternateRoute ? (
-            // A provider Canopy could not read cannot honestly be offered as a
-            // route — clicking through would send the user to link something that
-            // still would not appear. The reason is on the tooltip.
             <Tooltip label={entry.unavailable} clamp={false} replayBlock>
               <span
                 data-testid={`${testId.replace('-connect-', '-unavailable-')}`}
@@ -354,9 +308,6 @@ function ProviderRow({
               </span>
             </Tooltip>
           ) : entry.alternateRoute ? (
-            // Already served by another route — a plugin-provided server, say. A
-            // bare Connect here tells a user whose Slack works that they need to
-            // connect Slack: true about the connector, wrong about the capability.
             <span className="flex items-center gap-2">
               <Tooltip
                 label={`Served by ${entry.alternateRoute}`}
@@ -382,8 +333,6 @@ function ProviderRow({
               </Button>
             </span>
           ) : entry.pending ? (
-            // The read has not answered. Rendering a Connect button here would
-            // invite the user to link something that may already be linked.
             <span
               data-testid={`provider-connector-detail-pending-${entry.provider}`}
               className="text-xs fg-secondary"
@@ -413,10 +362,6 @@ function ProviderRow({
           ) : (
             <span className="flex items-center gap-2">
               {entry.staleSince ? (
-                // Codex reports from a cache only Codex writes, and nothing Canopy
-                // can invoke refreshes it. Saying "not connected" would be a claim
-                // Canopy cannot support — and reads as broken to someone who just
-                // linked it.
                 <Tooltip
                   clamp={false}
                   label={`${label} last refreshed its app list on ${new Date(

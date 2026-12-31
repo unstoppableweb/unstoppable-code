@@ -27,8 +27,6 @@ function isElectronAppLike(value: unknown): value is { getVersion(): string } {
 function getDesktopClientInfo(): ClientInfo {
   let version = FALLBACK_CLIENT_VERSION;
   try {
-    // Keep Electron behind the host adapter so the shared runtime remains
-    // importable by the SEA CLI.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const electronModule: unknown = require('electron');
     if (typeof electronModule === 'object' && electronModule !== null) {
@@ -37,9 +35,7 @@ function getDesktopClientInfo(): ClientInfo {
         version = app.getVersion();
       }
     }
-  } catch {
-    // Tests and non-Electron import probes use the fallback version.
-  }
+  } catch {}
 
   return {
     name: BRAND.internalName,
@@ -58,12 +54,8 @@ configureCodexRuntimeHostHooks({
   recordDiagnostic: (event) => {
     getExecutionObservabilityIngest().recordAppDiagnostic(event);
   },
-  // Chat storage group-commits, so one
-  // chat may have several notification admissions pending, so its commits
-  // can share a journal sync.
   ownerAdmissionBudget: () => GROUP_COMMIT_OWNER_ADMISSION_BUDGET,
-  // Helper and pipeline threads in a legacy read-only or workspace-write
-  // sandbox can't read any chat's Full-access agent secrets either.
   sandboxDeniedReadPaths: () => codexSandboxDeniedReadPathsFor(),
   sharedPluginDataDir: getDataDir,
+  recordsAppServerStderr: true,
 });

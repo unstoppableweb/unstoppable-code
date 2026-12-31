@@ -17,7 +17,10 @@ import {
   MAX_MODEL_GATEWAY_DEVICE_OPT_OUTS,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
-import { createLocalModelGatewayQueries } from './local-model-gateway';
+import {
+  createLocalModelGatewayQueries,
+  type LocalModelGatewayCustodyRead,
+} from './local-model-gateway';
 import type { WriteLatch } from './write-latch';
 
 const UUID_PATTERN =
@@ -45,8 +48,6 @@ async function writeFileAtomically(
     } finally {
       await handle.close();
     }
-    // A lease that ended while the temporary file was written, or during a
-    // Windows sharing-violation backoff, must not replace the stored choice.
     beforeRename();
     await renameWithRetry(temporary, filePath, { beforeRetry: beforeRename });
   } catch (error) {
@@ -60,22 +61,14 @@ async function writeFileAtomically(
     } finally {
       await dirHandle.close();
     }
-  } catch {
-    // Directory fsync is best-effort on platforms/filesystems that reject it.
-  }
+  } catch {}
 }
 
 export const MODEL_GATEWAY_DEVICE_USE_FILENAME =
   'model-gateway-device-use.json';
 
-/** Maximum file size admitted when reading `<data>/model-gateway-device-use.json`. */
 const MAX_MODEL_GATEWAY_DEVICE_USE_FILE_BYTES = 128 * 1024;
 
-/**
- * Grants issued only to the launching desktop's proven peer when the daemon
- * serves the device opt-outs and local gateway configuration. Never
- * granted to ordinary same-user peers, renderer windows, or remote clients.
- */
 export const DAEMON_MODEL_GATEWAY_DEVICE_USE_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = [
@@ -213,8 +206,6 @@ async function readStoredOptOuts(filePath: string): Promise<Set<string>> {
         'Device AI gateway choice file exceeds maximum size.',
       );
     }
-    // Read at most one byte past the limit, so a file that grows after the
-    // size check is still refused rather than read whole.
     const buffer = Buffer.alloc(MAX_MODEL_GATEWAY_DEVICE_USE_FILE_BYTES + 1);
     let length = 0;
     while (length < buffer.length) {
@@ -244,7 +235,6 @@ async function readStoredOptOuts(filePath: string): Promise<Set<string>> {
   try {
     parsed = JSON.parse(raw);
   } catch {
-    // Matches CAN-7657: a malformed file defaults to gateway on.
     return new Set();
   }
   return parseDeviceUse(parsed);
@@ -255,7 +245,6 @@ async function writeStoredOptOuts(
   offOrganizationIds: string[],
   beforeRename: () => void,
 ): Promise<void> {
-  // Refuse replacing a symlink or non-regular file.
   await assertNotSymlinkOrNonRegular(filePath);
   const file: DeviceUseFile = {
     version: 1,
@@ -278,26 +267,15 @@ export interface CreateDaemonModelGatewayDeviceUseModuleOptions {
   readonly secureDataRoot?: string;
   readonly latch?: Pick<WriteLatch, 'admit'>;
   readonly isStopped?: () => boolean;
+  readonly custody?: LocalModelGatewayCustodyRead;
 }
 
-/**
- * The device-use module, and the daemon's in-process view of the same
- * opt-outs (CAN-10600): `read` answers what `get` would, and `onChange` fires
- * after each `set` that changed them, once the file is written.
- */
 export interface DaemonModelGatewayDeviceUse {
   readonly module: RuntimeModule;
-  /** Throws, as `get` does, when the file can't be read or the daemon stops. */
   read(): Promise<ReadonlySet<string>>;
   onChange(listener: () => void): () => void;
 }
 
-/**
- * Sole owner of `<data>/model-gateway-device-use.json` inside core-daemon
- * (CAN-9913 / CAN-7657). Serves `core.config.modelGatewayDeviceUse.get` and
- * `core.config.modelGatewayDeviceUse.set` to the launching desktop's proven
- * peer.
- */
 export function createDaemonModelGatewayDeviceUseModule(
   options: CreateDaemonModelGatewayDeviceUseModuleOptions,
 ): RuntimeModule {
@@ -358,6 +336,7 @@ export function createDaemonModelGatewayDeviceUse(
         ...createLocalModelGatewayQueries(
           options.secureDataRoot,
           assertNotStopped,
+          options.custody,
         ),
         'core.config.modelGatewayDeviceUse.get': () => {
           assertNotStopped();
@@ -380,8 +359,6 @@ export function createDaemonModelGatewayDeviceUse(
               retry: { kind: 'never' },
             });
           }
-          // The transport aborts the signal when the caller's lease ends; a
-          // write queued behind another must not start, or commit, after it.
           const deadlineAt: unknown = Reflect.get(
             context.metadata,
             'deadlineAt',
@@ -424,10 +401,7 @@ export function createDaemonModelGatewayDeviceUse(
               try {
                 const result: unknown = listener();
                 if (result instanceof Promise) result.catch(() => undefined);
-              } catch {
-                // A listener's failure, thrown or rejected, never fails the
-                // saved choice.
-              }
+              } catch {}
             }
             return { changed: true, offOrganizationIds };
           });

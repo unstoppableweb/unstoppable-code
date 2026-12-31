@@ -1,23 +1,7 @@
-/**
- * Sealed write-boundary upsert intents (CAN-8244 phase 01h3).
- *
- * Each keyed user-workflow save writes an AES-256-GCM `.cwfenc` envelope under
- * `<dataDir>/pipeline-upsert-intents-v1/<callerKey>.cwfenc` BEFORE
- * `writeStoredPipeline` touches the workflow YAML or `index.json`. On crash or
- * downgrade recovery, the intent proves whether `targetRevision` was committed
- * by this save (via `index.json`'s atomic `commitMarker`), restores
- * `previousBytes` when a partial YAML write never reached `index.json`,
- * preserves Disables across older-build and subsequent new-build preference
- * saves via `enablementChainSinceGeneration`, and publishes recovered receipts
- * exclusively through `CorePipelineDefinitionReplayControls.recordRecoveredReceipt`.
- */
 import { createHash } from 'node:crypto';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import type { CorePipelineDefinitionReplayControls } from '@canopy/core-runtime/node/pipeline';
-import { isDaemonPipelineDefinitionOwner } from '@canopy/core-runtime/node/pipeline';
-import { STORAGE_OWNERSHIP } from '@canopy/core-runtime/storage';
 import {
   isPreferencesEnablementChainUnbroken,
   type ExpectedEnablementGeneration,
@@ -26,8 +10,6 @@ import {
 import {
   inspectStoredPipelineDocument,
   readStoredPipelineDocument,
-  removeUnlistedStoredPipelineDocument,
-  restoreStoredPipelineDocumentBytesIfRevision,
   type StoredPipelineDocumentState,
   type StoredPipelineWriteResult,
 } from '@canopy/execution-engine/pipelines/store';
@@ -51,11 +33,13 @@ import {
 import { isErrnoException, isRecord } from '../lib/type-guards';
 import {
   getWorkflowChatRegistry,
+  type DraftWorkflowState,
   type WorkflowChatRegistry,
 } from '../pipeline-editor/workflow-chat-registry';
 import {
   getWorkflowSealedStorage,
   isWorkflowSealedEnvelope,
+  WorkflowSealedStorageError,
   type WorkflowSealedStorage,
 } from '../pipeline-editor/workflow-sealed-storage';
 import { recordPipelineEnabledIfUnbroken } from './pipeline-enablement-commit';
@@ -68,6 +52,7 @@ import {
 const HEX_64 = /^[0-9a-f]{64}$/;
 const INTENT_FILE_RE = /^([0-9a-f]{64})\.cwfenc$/;
 const INTENT_AAD_PURPOSE = 'pipeline-upsert-intent';
+const INTENT_VERSION = 1;
 
 export interface PipelineUpsertIntent {
   readonly version: 1;
@@ -130,31 +115,23 @@ export type PipelineUpsertRecoveryOutcome =
       readonly intent?: PipelineUpsertIntent;
     };
 
-export interface PipelineUpsertIntentStoreDependencies {
+interface PipelineUpsertIntentStoreDependencies {
   readonly intentsDir: () => string;
   readonly dataDir: () => string;
   readonly storage: () => WorkflowSealedStorage;
   readonly inspectDocument: (id: string) => StoredPipelineDocumentState;
-  /**
-   * `idempotencyKey` keys the write where the daemon holds the definitions
-   * (CAN-7524), so a retried recovery is answered with what the first wrote.
-   */
   readonly restoreDocumentBytes: (
     id: string,
     expectedRevision: number,
     expectedInterruptedSha256: string,
     previousBytes: string,
     idempotencyKey: string,
-  ) =>
-    | StoredPipelineWriteResult<{ readonly restored: boolean }>
-    | Promise<StoredPipelineWriteResult<{ readonly restored: boolean }>>;
+  ) => Promise<StoredPipelineWriteResult<{ readonly restored: boolean }>>;
   readonly removeUnlistedDocument: (
     id: string,
     expectedSha256: string,
     idempotencyKey: string,
-  ) =>
-    | StoredPipelineWriteResult<{ readonly removed: boolean }>
-    | Promise<StoredPipelineWriteResult<{ readonly removed: boolean }>>;
+  ) => Promise<StoredPipelineWriteResult<{ readonly removed: boolean }>>;
   readonly confirmOwner: (
     pipelineId: string,
     owner: string,
@@ -196,11 +173,34 @@ function parseExpectedPreferences(
   };
 }
 
+function isFromNewerVersion(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.version === 'number' &&
+    value.version > INTENT_VERSION
+  );
+}
+
+function permanentOpenFailure(
+  error: unknown,
+): 'authentication_failed' | 'envelope_invalid' | null {
+  return error instanceof WorkflowSealedStorageError &&
+    (error.code === 'authentication_failed' ||
+      error.code === 'envelope_invalid')
+    ? error.code
+    : null;
+}
+
+type SealedIntentRead =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'ok'; readonly intent: PipelineUpsertIntent }
+  | { readonly kind: 'unreadable'; readonly permanentCause?: string };
+
 function parseUpsertIntent(
   value: unknown,
   expectedCallerKey: string,
 ): PipelineUpsertIntent | null {
-  if (!isRecord(value) || value.version !== 1) return null;
+  if (!isRecord(value) || value.version !== INTENT_VERSION) return null;
   if (
     typeof value.callerKey !== 'string' ||
     !HEX_64.test(value.callerKey) ||
@@ -287,38 +287,30 @@ function parseUpsertIntent(
   };
 }
 
+interface UnresolvedIntentFilter {
+  readonly draftKey?: string;
+  readonly callerKey?: string;
+  readonly owner?: string;
+}
+
 export interface PipelineUpsertIntentStore {
   writeIntent(intent: PipelineUpsertIntent): Promise<void>;
   readIntent(callerKey: string): Promise<PipelineUpsertIntent | null>;
   removeIntent(callerKey: string): Promise<void>;
-  listCallerKeys(): Promise<readonly string[]>;
   markEnablementSuperseded(definitionIds: readonly string[]): Promise<number>;
   recoverIntent(
     callerKey: string,
   ): Promise<PipelineUpsertRecoveryOutcome | null>;
-  recoverAllIntents(): Promise<readonly PipelineUpsertRecoveryOutcome[]>;
-  findUnresolvedIntent(filter: {
-    readonly draftKey?: string;
-    readonly callerKey?: string;
-    readonly owner?: string;
-  }): Promise<{
+  findUnresolvedIntent(filter: UnresolvedIntentFilter): Promise<{
     readonly callerKey: string;
     readonly intent: PipelineUpsertIntent | null;
     readonly unreadable?: true;
   } | null>;
 }
 
-// The dispatch imports this module, so its helpers load on first use.
 const dispatch = (): Promise<typeof Dispatch> =>
   import('../canopy-runtime/pipeline-definition-dispatch');
 
-/**
- * Where the daemon holds the definitions (CAN-7524), an interrupted edit's
- * previous bytes go back through it: a keyed upsert at the base revision, sent
- * only while the stored document is still the interrupted one. The revision
- * moves on by one, unlike the store's in-place restore. Any other state
- * restores nothing, as in process; a refusal keeps the intent.
- */
 async function restoreDocumentBytesThroughDaemon(
   id: string,
   expectedRevision: number,
@@ -353,7 +345,6 @@ async function restoreDocumentBytesThroughDaemon(
   return written.ok ? { ok: true, value: { restored: true } } : written;
 }
 
-/** The recovery's keyed write, one per intent and step (CAN-7524). */
 function recoveryWriteKey(
   callerKey: string,
   step: 'restore' | 'unlisted',
@@ -362,69 +353,33 @@ function recoveryWriteKey(
 }
 
 function defaultDependencies(): PipelineUpsertIntentStoreDependencies {
-  const daemonOwned = isDaemonPipelineDefinitionOwner(
-    hostOperatingSystem(),
-    STORAGE_OWNERSHIP,
-  );
   return {
     intentsDir: () => getPipelineUpsertIntentsDir(),
     dataDir: () => getDataDir(),
     storage: () => getWorkflowSealedStorage(),
     inspectDocument: (id) => inspectStoredPipelineDocument(id),
-    restoreDocumentBytes: (
-      id,
-      expectedRevision,
-      interruptedSha,
-      previousBytes,
-      idempotencyKey,
-    ) =>
-      daemonOwned
-        ? restoreDocumentBytesThroughDaemon(
-            id,
-            expectedRevision,
-            interruptedSha,
-            previousBytes,
-            idempotencyKey,
-          )
-        : restoreStoredPipelineDocumentBytesIfRevision(
-            id,
-            expectedRevision,
-            interruptedSha,
-            previousBytes,
-          ),
+    restoreDocumentBytes: restoreDocumentBytesThroughDaemon,
     removeUnlistedDocument: (id, expectedSha, idempotencyKey) =>
-      daemonOwned
-        ? dispatch().then((loaded) =>
-            loaded.removeRecoveredUnlistedDefinition(
-              id,
-              expectedSha,
-              idempotencyKey,
-            ),
-          )
-        : removeUnlistedStoredPipelineDocument(id, expectedSha),
+      dispatch().then((loaded) =>
+        loaded.removeRecoveredUnlistedDefinition(
+          id,
+          expectedSha,
+          idempotencyKey,
+        ),
+      ),
     confirmOwner: (id, owner) =>
       confirmCommittedUserPipelineOwnerDurable(id, owner),
     readPreferencesSnapshot: () => readPreferencesEnablementSnapshot(),
     applyEnabledIfUnbroken: (id, enabled, expected) =>
       recordPipelineEnabledIfUnbroken(id, enabled, expected),
-    // Main keeps no durable receipts where the daemon holds the definitions
-    // (CAN-7524), so a recovered receipt can't be published there: the
-    // intent stays, unresolved, rather than recording one that is lost.
     replays: () =>
-      daemonOwned
-        ? null
-        : (peekDesktopCanopyRuntime()?.pipelineDefinitionReplays ?? null),
+      peekDesktopCanopyRuntime()?.pipelineDefinitionReplays ?? null,
     registry: () => getWorkflowChatRegistry(),
   };
 }
 
-export function createPipelineUpsertIntentStore(
-  overrides: Partial<PipelineUpsertIntentStoreDependencies> = {},
-): PipelineUpsertIntentStore {
-  const deps: PipelineUpsertIntentStoreDependencies = {
-    ...defaultDependencies(),
-    ...overrides,
-  };
+function createPipelineUpsertIntentStore(): PipelineUpsertIntentStore {
+  const deps = defaultDependencies();
   let queue: Promise<void> = Promise.resolve();
   const inFlightRecoveries = new Map<
     string,
@@ -469,11 +424,7 @@ export function createPipelineUpsertIntentStore(
 
   async function readSealedIntent(
     callerKey: string,
-  ): Promise<
-    | { readonly kind: 'absent' }
-    | { readonly kind: 'ok'; readonly intent: PipelineUpsertIntent }
-    | { readonly kind: 'unreadable' }
-  > {
+  ): Promise<SealedIntentRead> {
     if (!HEX_64.test(callerKey)) return { kind: 'unreadable' };
     let bytes: Buffer;
     try {
@@ -484,17 +435,67 @@ export function createPipelineUpsertIntentStore(
       }
       return { kind: 'unreadable' };
     }
-    if (!isWorkflowSealedEnvelope(bytes)) return { kind: 'unreadable' };
+    if (!isWorkflowSealedEnvelope(bytes))
+      return { kind: 'unreadable', permanentCause: 'envelope_invalid' };
+    let plaintext: Buffer;
     try {
-      const plaintext = await deps
+      plaintext = await deps
         .storage()
         .open('metadata', { purpose: INTENT_AAD_PURPOSE, callerKey }, bytes);
-      const parsed: unknown = JSON.parse(plaintext.toString('utf8'));
-      const intent = parseUpsertIntent(parsed, callerKey);
-      return intent ? { kind: 'ok', intent } : { kind: 'unreadable' };
-    } catch {
-      return { kind: 'unreadable' };
+    } catch (error) {
+      const permanentCause = permanentOpenFailure(error);
+      return permanentCause === null
+        ? { kind: 'unreadable' }
+        : { kind: 'unreadable', permanentCause };
     }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(plaintext.toString('utf8'));
+    } catch {
+      return { kind: 'unreadable', permanentCause: 'payload_not_json' };
+    }
+    const intent = parseUpsertIntent(parsed, callerKey);
+    if (intent) return { kind: 'ok', intent };
+    return isFromNewerVersion(parsed)
+      ? { kind: 'unreadable' }
+      : { kind: 'unreadable', permanentCause: 'payload_invalid' };
+  }
+
+  async function mayBelongToUnopenableIntent(
+    callerKey: string,
+    filter: UnresolvedIntentFilter,
+  ): Promise<boolean> {
+    if (filter.callerKey !== undefined) return filter.callerKey === callerKey;
+    const owner =
+      filter.owner === undefined ? null : parseWorkspaceContext(filter.owner);
+    if (filter.draftKey === undefined || !owner) return true;
+    let draft: DraftWorkflowState;
+    try {
+      draft = await deps
+        .registry()
+        .getDraftWorkflowState(filter.draftKey, owner);
+    } catch {
+      return true;
+    }
+    if (draft.kind === 'none') return false;
+    if (draft.stagedCreate.callerKey === callerKey) return true;
+    return (
+      draft.kind === 'promoted' &&
+      Object.values(draft.postPromotionReceipts).some(
+        (receipt) => receipt.callerKey === callerKey,
+      )
+    );
+  }
+
+  const loggedUnopenableIntents = new Set<string>();
+
+  function logUnopenableIntent(callerKey: string, cause: string): void {
+    if (loggedUnopenableIntents.has(callerKey)) return;
+    loggedUnopenableIntents.add(callerKey);
+    logMainProcessWarn(
+      '[pipeline-upsert-intents] Kept a workflow save record that cannot be opened',
+      { callerKey, cause },
+    );
   }
 
   async function removeSealedIntent(callerKey: string): Promise<void> {
@@ -734,8 +735,6 @@ export function createPipelineUpsertIntentStore(
               draftState.kind === 'promoted' &&
               draftState.promotedDefinitionId === intent.definitionId
             ) {
-              // Recovery can find a create whose promotion committed
-              // before its intent was retired.
               if (
                 intent.kind === 'create' &&
                 draftState.stagedCreate.kind === 'upsert' &&
@@ -842,8 +841,6 @@ export function createPipelineUpsertIntentStore(
           intent.definitionId,
         );
         if (currentEnabled !== intent.desiredEnabled) {
-          // Release the intent-store queue before writing preferences so the
-          // preferences beforeSave enablement observer can run without deadlocking.
           return {
             done: false,
             intent,
@@ -934,8 +931,6 @@ export function createPipelineUpsertIntentStore(
     const existing = inFlightRecoveries.get(callerKey);
     if (existing) return existing;
     const run = (async (): Promise<PipelineUpsertRecoveryOutcome | null> => {
-      // The preference queue may be waiting for an enablement observer that
-      // takes the intent queue. Let that observer finish before taking it.
       const prefsSnapshot = await deps.readPreferencesSnapshot();
       const phaseA = await serialize(() =>
         recoverPhaseAUnlocked(callerKey, definitionId, prefsSnapshot),
@@ -1001,31 +996,10 @@ export function createPipelineUpsertIntentStore(
     if (route.kind === 'unreadable') {
       return { kind: 'unresolved', callerKey, reason: 'unreadable_intent' };
     }
-    // Release the intent queue before taking the definition guard. A live
-    // save already holding that guard must be able to settle its own intent
-    // before a queued recovery can claim it or publish a conflict.
     const { definitionId } = route.intent;
     return withPipelineScheduleGuard(definitionId, () =>
       recoverIntentInGuard(callerKey, definitionId),
     );
-  }
-
-  async function recoverAllIntents(): Promise<
-    readonly PipelineUpsertRecoveryOutcome[]
-  > {
-    const keys = await serialize(() => listKeysUnlocked());
-    const outcomes: PipelineUpsertRecoveryOutcome[] = [];
-    for (const key of keys) {
-      const outcome = await recoverIntent(key);
-      if (outcome === null) continue;
-      if (outcome.kind === 'unresolved')
-        logMainProcessWarn(
-          '[pipelines] Workflow save intent kept for the next recovery',
-          { callerKey: outcome.callerKey, reason: outcome.reason },
-        );
-      outcomes.push(outcome);
-    }
-    return outcomes;
   }
 
   return {
@@ -1036,7 +1010,6 @@ export function createPipelineUpsertIntentStore(
         return read.kind === 'ok' ? read.intent : null;
       }),
     removeIntent: (callerKey) => serialize(() => removeSealedIntent(callerKey)),
-    listCallerKeys: () => serialize(() => listKeysUnlocked()),
     markEnablementSuperseded: (definitionIds) =>
       serialize(async () => {
         const targetIds = new Set(definitionIds);
@@ -1061,7 +1034,6 @@ export function createPipelineUpsertIntentStore(
         return marked;
       }),
     recoverIntent,
-    recoverAllIntents,
     findUnresolvedIntent: (filter) =>
       serialize(async () => {
         const keys = await listKeysUnlocked();
@@ -1074,6 +1046,10 @@ export function createPipelineUpsertIntentStore(
           const read = await readSealedIntent(key);
           if (read.kind === 'absent') continue;
           if (read.kind === 'unreadable') {
+            if (read.permanentCause !== undefined) {
+              logUnopenableIntent(key, read.permanentCause);
+              if (!(await mayBelongToUnopenableIntent(key, filter))) continue;
+            }
             unreadableFallback ??= {
               callerKey: key,
               intent: null,
@@ -1113,14 +1089,4 @@ export function getPipelineUpsertIntentStore(): PipelineUpsertIntentStore {
     });
   }
   return defaultStore;
-}
-
-export function resetPipelineUpsertIntentStoreForTests(): void {
-  defaultStore = null;
-}
-
-export function recoverPendingPipelineUpsertIntents(): Promise<
-  readonly PipelineUpsertRecoveryOutcome[]
-> {
-  return getPipelineUpsertIntentStore().recoverAllIntents();
 }

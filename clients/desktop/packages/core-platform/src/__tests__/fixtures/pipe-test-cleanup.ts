@@ -2,7 +2,6 @@ interface PhasedReport {
   readonly phases: readonly { readonly id: number; readonly status: string }[];
 }
 
-/** Kernel shutdown resolves even when a phase fails or times out; only all-completed releases. */
 export async function requireCompletedPhases(
   report: Promise<PhasedReport>,
 ): Promise<void> {
@@ -15,7 +14,6 @@ export async function requireCompletedPhases(
     );
 }
 
-/** One resource identity, including while an earlier observer has timed out. */
 export class FixtureRelease {
   private completion: Promise<void> | undefined;
   private readonly prerequisites = new Set<FixtureRelease>();
@@ -49,7 +47,6 @@ export class FixtureRelease {
   }
 }
 
-/** Fixture lifetime; deadlines bound observation, never cancel or restart work. */
 export class FixtureCleanup {
   private readonly releases: FixtureRelease[] = [];
   private closing = false;
@@ -62,7 +59,6 @@ export class FixtureCleanup {
     this.releases.push(release);
     if (this.closing) {
       release.failed = true;
-      // Let the registering caller attach dependencies in the same turn.
       void Promise.resolve()
         .then(() => release.release())
         .catch(() => undefined);
@@ -80,7 +76,6 @@ export class FixtureCleanup {
     if (this.closing) throw new Error('Fixture already closing');
     const acquired = Promise.withResolvers<T>();
     const release = this.own(async () => {
-      // A rejected acquisition owns nothing; earlier acquisitions still unwind.
       const value = await acquired.promise.then(
         (value) => ({ value }),
         () => undefined,
@@ -105,7 +100,6 @@ export class FixtureCleanup {
     const scope = new FixtureCleanup();
     const release = this.own(async () => {
       scope.closing = true;
-      // Only observers have deadlines; this dependency must keep tracking completion.
       await scope.drain();
       const failures = scope.releases.filter((owned) => owned.failed).length;
       if (failures) release.failed = true;
@@ -138,7 +132,6 @@ export class FixtureCleanup {
       return value;
     } catch (error) {
       this.closing = true;
-      // An inner constructor must reject before its outer barrier can settle.
       if (this.initializing) void this.drain();
       else await this.close();
       throw error;
@@ -165,7 +158,6 @@ export class FixtureCleanup {
       if (!release.completed) release.failed = true;
     const failures = (): number =>
       this.releases.filter((release) => release.failed).length;
-    // Keep serialized evidence disqualified without awaiting late work or another close.
     if (report) this.reportLateRelease = (): void => report(failures());
     const count = failures();
     report?.(count);
@@ -184,14 +176,12 @@ export class FixtureCleanup {
 
 const callbackReleases = new WeakMap<() => Promise<unknown>, FixtureRelease>();
 
-/** Legacy callback adapter; fixture close paths must share owned handles instead. */
 export async function releaseAll(
   actions: (() => Promise<unknown>)[],
   budgetMs = 15_000,
 ): Promise<number> {
   const deadline = Date.now() + budgetMs;
   let failures = 0;
-  // Preserve dependency order while reserving time for every independent release.
   const pending = [...actions].reverse();
   const retry: (() => Promise<unknown>)[] = [];
   let remaining = pending.length;

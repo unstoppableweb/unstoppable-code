@@ -1,6 +1,6 @@
+import { CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY } from '@canopy/protocol/canopy-core';
 import { normalizePersistedChatThinkingLevel } from '@canopy/protocol/thinking';
 import { isFileDiffContext } from '@canopy/desktop-shared/types/code-review';
-// Serialization between runtime ChatTab state and persisted chat-tab shapes.
 import type {
   ChatBillingFramework,
   ChatInterfaceMode,
@@ -72,7 +72,6 @@ import {
 } from '@canopy/desktop-shared/lib/approval-engine';
 import { parseAgentSentInfo } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 
-/** A persisted `importedFrom` is kept only when it names a known import source. */
 function isExternalProjectProvider(
   value: unknown,
 ): value is ExternalProjectProvider {
@@ -88,10 +87,6 @@ export function isFileTabViewMode(value: unknown): value is FileTabViewMode {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Persistence helpers
-// ---------------------------------------------------------------------------
-
 export function toPersistedMessage(msg: ChatMessage): PersistedChatMessage {
   const agentSent =
     msg.role === 'user'
@@ -102,9 +97,7 @@ export function toPersistedMessage(msg: ChatMessage): PersistedChatMessage {
     id: msg.id,
     role: msg.role,
     ...(msg.hidden ? { hidden: true } : {}),
-    // A prompt deleted from a cloud chat's queue reads Cancelled (CAN-6689).
     ...(msg.cancelled ? { cancelled: true } : {}),
-    // A Bot's `[SILENCE]` reply keeps its quiet note after a reload (BOTS-05).
     ...(msg.silent === true
       ? {
           silent: true,
@@ -130,10 +123,6 @@ export function toPersistedMessage(msg: ChatMessage): PersistedChatMessage {
       : {}),
     ...(msg.autoResume ? { autoResume: msg.autoResume } : {}),
     ...(agentSent ? { agentSent } : {}),
-    // Load-bearing both ways: this projection also runs on the way IN from
-    // main (`fromPersistedTab`), so dropping the Claude chain uuid here would
-    // leave a forked tab unable to resolve its point-in-time resume anchor on
-    // the very send that needs it.
     ...(msg.claudeUuid ? { claudeUuid: msg.claudeUuid } : {}),
   };
 }
@@ -158,9 +147,6 @@ export function toPersistedTab(tab: ChatTab): PersistedChatTab {
     tab.agentArtifactCarryByTurn,
     tab.transcript ? undefined : userMessageIds,
   );
-  // An explicit speed is written in canonical form: the exact speed with its
-  // derived boolean, re-derived here so a stale runtime boolean can never
-  // persist `fastMode: true` beside Ultra fast.
   const persistedModelConfig: AgentModelConfig = tab.fastModeExplicit
     ? codexSpeedFields(tabRequestedCodexSpeed(tab))
     : {};
@@ -173,7 +159,6 @@ export function toPersistedTab(tab: ChatTab): PersistedChatTab {
       tab.pendingClaudeTerminalWatcherMessages,
     );
 
-  // A Home first send that has not dispatched yet is presentation only.
   const persistable = persistableProvisionalFirstSendView(tab);
 
   return {
@@ -205,14 +190,8 @@ export function toPersistedTab(tab: ChatTab): PersistedChatTab {
       ? { thinkingLevel: tab.thinkingLevel }
       : {}),
     ...(hasModelConfig ? { modelConfig: persistedModelConfig } : {}),
-    // Main-owned; mirrored so a compatibility snapshot never erases it.
     ...retainedCodexSpeedFields(tab.retainedCodexSpeed),
     ...(tab.model ? { model: tab.model } : {}),
-    // CAN-1929 pristine-gate inputs. These MUST survive a reload: lane-aware
-    // defaults re-stamp any tab that still looks like ours, and both signals
-    // that say "this one is not ours" live only in these fields. Dropping them
-    // here means every restart hands the resolver a clean slate and it reverts
-    // the model (and the billing framework) the user deliberately picked.
     ...(tab.modelExplicitlyChosen ? { modelExplicitlyChosen: true } : {}),
     ...(tab.billingExplicitlyChosen ? { billingExplicitlyChosen: true } : {}),
     ...(tab.thinkingLevelExplicit ? { thinkingLevelExplicit: true } : {}),
@@ -281,7 +260,8 @@ export function toPersistedTab(tab: ChatTab): PersistedChatTab {
     ...(tab.newChatStartedWatcherFiredAt
       ? { newChatStartedWatcherFiredAt: tab.newChatStartedWatcherFiredAt }
       : {}),
-    ...(tab.pendingRevertAttachmentPath
+    ...(tab.pendingRevertAttachmentPath &&
+    tab.returnedRevert?.path !== tab.pendingRevertAttachmentPath
       ? { pendingRevertAttachmentPath: tab.pendingRevertAttachmentPath }
       : {}),
     ...(pendingClaudeTerminalWatcherMessages?.length
@@ -304,8 +284,6 @@ export function toPersistedTab(tab: ChatTab): PersistedChatTab {
             tab.dismissedLlmProviderUsageLimitBannerKey,
         }
       : {}),
-    // Banner-only metadata, persisted so the recovery banner survives a reload
-    // (CAN-2413). Cleared on the next dispatched user message.
     ...(tab.aiCreditsNoBillingSource
       ? { aiCreditsNoBillingSource: tab.aiCreditsNoBillingSource }
       : {}),
@@ -348,9 +326,6 @@ export function toPersistedTab(tab: ChatTab): PersistedChatTab {
       : {}),
     ...(tab.forkedFrom ? { forkedFrom: tab.forkedFrom } : {}),
     ...(tab.sharedRun ? { sharedRun: tab.sharedRun } : {}),
-    // Persist the chosen chat-interface surface and the last-known
-    // Claude Code terminal runtime snapshot so the renderer can rehydrate
-    // both the toggle and idle-gating UX without round-tripping to main.
     ...(tab.interfaceMode ? { interfaceMode: tab.interfaceMode } : {}),
     ...(tab.claudeTerminal ? { claudeTerminal: tab.claudeTerminal } : {}),
   };
@@ -365,17 +340,9 @@ export function toPersistedTabs(
     pendingApprovals?: Record<string, ApprovalRequestEvent>;
   },
 ): ChatTabsFile {
-  // Strip transient hook-chat queued placeholders before serializing so a
-  // projection built while the hook is queued never carries an empty
-  // placeholder tab.
   const persistableTabs = state.tabs.filter(
     (tab) => tab.queuedHookPlaceholder !== true,
   );
-  // If the current `activeTabId` points at a stripped placeholder, fall back
-  // to the last remaining real tab id (or empty string when none survive).
-  // Mirrors the `rollbackHookChatTab` activeTabId fallback in main and keeps
-  // the persisted activeTabId from referencing a tab that no longer exists
-  // on disk.
   const persistedActiveTabId = persistableTabs.some(
     (tab) => tab.id === state.activeTabId,
   )
@@ -428,27 +395,10 @@ export interface PersistedTabsChangedEntry {
 
 export interface PersistedTabsDelta {
   file: ChatTabsFile;
-  /**
-   * Tabs whose persisted payload was rebuilt this call (cache misses), paired
-   * with their runtime tab objects. The caller commits these into its cache
-   * only AFTER a successful save — committing eagerly would mark the tabs
-   * clean even when the save failed, silently dropping the change from every
-   * subsequent incremental save.
-   */
   changedEntries: PersistedTabsChangedEntry[];
-  /** Ids present in `previousTabIds` but absent from the current file. */
   removedTabIds: string[];
 }
 
-/**
- * Delta-aware variant of {@link toPersistedTabs}. Tab objects are updated
- * immutably in the chat store (unchanged tabs keep referential identity across
- * `set()` calls), so a WeakMap keyed by the runtime tab object memoizes each
- * tab's persisted payload: only tabs that actually changed since the last save
- * are re-serialized, and exactly those are reported as `changedEntries` for
- * the incremental IPC save path. Large idle transcripts therefore cost
- * nothing on the streaming-save hot path. The cache is read-only here.
- */
 export function toPersistedTabsWithCache(
   state: WorktreeChatState,
   options: {
@@ -460,8 +410,6 @@ export function toPersistedTabsWithCache(
   cache: WeakMap<ChatTab, PersistedChatTab>,
   previousTabIds: ReadonlySet<string>,
 ): PersistedTabsDelta {
-  // Mirrors toPersistedTabs: strip transient hook-chat queued placeholders and
-  // keep the persisted activeTabId pointing at a surviving tab.
   const persistableTabs = state.tabs.filter(
     (tab) => tab.queuedHookPlaceholder !== true,
   );
@@ -525,20 +473,30 @@ export function toPersistedTabsWithCache(
   };
 }
 
+function shownFilePath(
+  pt: PersistedChatTab,
+  unreadMarker: unknown,
+): string | undefined {
+  if (pt.filePath) return pt.filePath;
+  if (pt.kind !== 'file') return undefined;
+  return pt.filePath === undefined &&
+    Array.isArray(unreadMarker) &&
+    unreadMarker.includes('filePath')
+    ? undefined
+    : '';
+}
+
 export function fromPersistedTab(
   pt: PersistedChatTab,
   defaults?: { modelConfig?: AgentModelConfig; thinkingLevel?: ThinkingLevel },
+  unreadMarker: unknown = Reflect.get(
+    pt,
+    CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY,
+  ),
 ): ChatTab {
+  const filePath = shownFilePath(pt, unreadMarker);
   const validModel = pt.model ? resolveKnownModel(pt.model) : undefined;
-  // Preserve an unresolved persisted id (custom Agent overlays that load after
-  // hydrate, and flag-gated models registered only once LaunchDarkly returns
-  // live flags) instead of dropping it to the provider default. Display falls
-  // back to the raw id and send-time `resolveKnownModel` gating still protects
-  // the agent invocation.
   const hydratedModel = validModel ?? pt.model;
-  // Resolved exactly like `model` above, so the CAN-1929 pristine check
-  // (`tab.model === tab.defaultStampModel`) still compares like for like after
-  // a reload instead of tripping on one side being an unresolved alias.
   const hydratedDefaultStampModel = pt.defaultStampModel
     ? (resolveKnownModel(pt.defaultStampModel) ?? pt.defaultStampModel)
     : undefined;
@@ -595,17 +553,10 @@ export function fromPersistedTab(
         }))
       : undefined;
 
-  // Migrate any legacy persisted thinking level (e.g. 'auto') through the
-  // shared normalizer; fall back to 'high' when the field is missing.
   const persistedModelConfig = normalizeAgentModelConfig(
     pt.modelConfig,
     'chat',
   );
-  // An authoritative record is read speed-first, never merged as a command
-  // patch: the tab's own record (speed, then its boolean, then the legacy
-  // `codexFastModeEnabled` alias) wins over the default record, so a persisted
-  // Ultra fast stays Ultra fast and an explicit legacy `false` still beats an
-  // Ultra fast default. Any speed on the tab's record is an explicit choice.
   const persistedSpeed = readCodexSpeedRecord(
     persistedModelConfig,
     pt.codexFastModeEnabled,
@@ -634,9 +585,6 @@ export function fromPersistedTab(
     undefined,
   );
 
-  // Read-compat: prefer the new key, fall back to the legacy
-  // `claudeUsageLimitBanner` / `dismissedClaudeUsageLimitBannerKey` keys for
-  // tabs persisted before the `LlmProvider*` rename.
   const legacyUsageLimitBanner = readLegacyUsageLimitBannerFields(pt);
   const llmProviderUsageLimitBanner =
     pt.llmProviderUsageLimitBanner ?? legacyUsageLimitBanner.banner;
@@ -655,7 +603,7 @@ export function fromPersistedTab(
     id: pt.id,
     title: pt.title,
     ...(pt.kind === 'file' ? { kind: pt.kind } : {}),
-    ...(pt.filePath ? { filePath: pt.filePath } : {}),
+    ...(filePath === undefined ? {} : { filePath }),
     ...(isFileTabViewMode(pt.fileViewMode)
       ? { fileViewMode: pt.fileViewMode }
       : {}),
@@ -663,8 +611,6 @@ export function fromPersistedTab(
       ? { fileDiffContext: pt.fileDiffContext }
       : {}),
     ...(pt.pinned ? { pinned: true } : {}),
-    // Read-only mirror of a Bot's Primary (main owns it; `toPersistedTab`
-    // never writes it back). The continue gate reads it for the handoff.
     ...(pt.role === 'primary' ? { role: pt.role } : {}),
     ...(pt.customTitle ? { customTitle: pt.customTitle } : {}),
     ...(pt.automaticTitleState === 'pending' ||
@@ -676,6 +622,9 @@ export function fromPersistedTab(
     ...(persistedMemory ? { memoryByMessageId: persistedMemory } : {}),
     ...(artifactCarry ? { agentArtifactCarryByTurn: artifactCarry } : {}),
     ...(pt.inputDelivery ? { inputDelivery: pt.inputDelivery } : {}),
+    ...(pt.terminalPlanDeliveries && {
+      terminalPlanDeliveries: pt.terminalPlanDeliveries,
+    }),
     status: 'idle',
     error: null,
     createdAt: pt.createdAt,
@@ -702,8 +651,6 @@ export function fromPersistedTab(
       ? { modelSelectionMode: 'auto' as const }
       : {}),
     ...(pt.autoRoutedModels ? { autoRoutedModels: pt.autoRoutedModels } : {}),
-    // Main owns this anchor. Retain it on read so completion presentation can
-    // correlate the canonical end without inferring success from idle state.
     ...(pt.lastAcceptedUserMessageId !== undefined
       ? { lastAcceptedUserMessageId: pt.lastAcceptedUserMessageId }
       : {}),
@@ -711,8 +658,6 @@ export function fromPersistedTab(
     ...(pt.unacceptedTurnEnds
       ? { unacceptedTurnEnds: pt.unacceptedTurnEnds }
       : {}),
-    // Main-owned restart evidence drives interrupted outcomes and the resume
-    // offer. The renderer reads it without writing it back.
     ...(pt.interruptedTurns ? { interruptedTurns: pt.interruptedTurns } : {}),
     ...(pt.modelExplicitlyChosen ? { modelExplicitlyChosen: true } : {}),
     ...(pt.billingExplicitlyChosen ? { billingExplicitlyChosen: true } : {}),
@@ -729,8 +674,6 @@ export function fromPersistedTab(
     ...(pt.unread === true && pt.unreadMarkedManually === true
       ? { unreadMarkedManually: true }
       : {}),
-    // Read-only mirror of main's marker (CAN-7866): a paired chat's
-    // acknowledgement names it; `toPersistedTab` never writes it back.
     ...(pt.markerRevision !== undefined
       ? { markerRevision: pt.markerRevision }
       : {}),
@@ -739,7 +682,6 @@ export function fromPersistedTab(
       ? { pendingPlanExitRequestId: pt.pendingPlanExitRequestId }
       : {}),
     ...(pt.trackedPlanId ? { trackedPlanId: pt.trackedPlanId } : {}),
-    // Main-owned implementation link: outcome and end time settle there.
     ...(pt.trackedPlanImplementation
       ? { trackedPlanImplementation: pt.trackedPlanImplementation }
       : {}),
@@ -787,7 +729,6 @@ export function fromPersistedTab(
       ? { scheduledSendDraft: { runAt: pt.scheduledSendDraft.runAt } }
       : {}),
     ...(pt.readOnly ? { readOnly: true } : {}),
-    // Read from disk unchecked; an unknown source would name no provider.
     ...(isExternalProjectProvider(pt.importedFrom)
       ? { importedFrom: pt.importedFrom }
       : {}),
@@ -807,10 +748,6 @@ export function fromPersistedTab(
     ...(typeof pt.aiCreditsRouted === 'boolean' || aiCreditsRouted
       ? { aiCreditsRouted }
       : {}),
-    // Self-heal the mutual-exclusivity contract: if older/buggy persisted
-    // metadata carries both an active routing state and the "Subscription"
-    // override, active routing wins and the override is dropped so the tab is
-    // never rehydrated in a contradictory state.
     ...(pt.subscriptionBillingOverride && !pt.aiCreditsRouting?.active
       ? { subscriptionBillingOverride: pt.subscriptionBillingOverride }
       : {}),
@@ -839,9 +776,6 @@ export function fromPersistedTab(
       ? { attentionDismissedAt: pt.attentionDismissedAt }
       : {}),
     ...(pt.selectedRepoId ? { selectedRepoId: pt.selectedRepoId } : {}),
-    // Chat-interface mode and managed-terminal runtime snapshot. Missing
-    // values default to `'canopy'` (the legacy Canopy-native chat) so older
-    // persisted tabs hydrate without the toggle flipping unexpectedly.
     ...(pt.interfaceMode && isClaudeTerminalEligibleChatTab(pt)
       ? { interfaceMode: pt.interfaceMode }
       : {}),
@@ -876,6 +810,15 @@ export function applyQueuedHookPlaceholderTabSettings(
       ? { selectedRepoId: placeholderTab.selectedRepoId }
       : {}),
   };
+}
+
+export function keepUnsentAttachments(
+  nextTab: ChatTab,
+  shownTab?: ChatTab,
+): ChatTab {
+  return shownTab?.pendingAttachments?.length
+    ? { ...nextTab, pendingAttachments: shownTab.pendingAttachments }
+    : nextTab;
 }
 
 export function splitFilePathSegments(filePath: string): string[] {

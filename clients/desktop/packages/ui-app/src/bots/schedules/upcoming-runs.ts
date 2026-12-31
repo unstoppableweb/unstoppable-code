@@ -1,10 +1,6 @@
 import type { BotScheduleRow } from '@canopy/protocol/bots/bot-schedules';
 import type { BotSchedulesState } from './BotSchedulesPanel';
 
-/**
- * A Bot's schedules with a run still ahead, soonest first (CAN-10633). None
- * while the schedules load or can't be read; the Bot's settings show why.
- */
 export function botUpcomingRuns(
   schedules: BotSchedulesState,
 ): readonly (BotScheduleRow & { readonly nextRunAt: string })[] {

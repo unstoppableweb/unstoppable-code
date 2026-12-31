@@ -25,8 +25,6 @@ import type {
   SharedArtifactsHost,
 } from './shared-artifacts-host';
 
-// Each renderer loads only for its kind, so the share page's first load
-// stays small: the frame, markdown and PDF.js load on demand.
 const HtmlArtifactFrame = lazy(() =>
   import('./HtmlArtifactFrame').then((module) => ({
     default: module.HtmlArtifactFrame,
@@ -50,7 +48,6 @@ const SiteArtifact = lazy(() =>
 );
 
 function decodeText(bytes: Uint8Array): string {
-  // Non-fatal: invalid bytes become replacement characters.
   return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
 }
 
@@ -72,20 +69,12 @@ function Loading(): JSX.Element {
   );
 }
 
-/**
- * Content that flows (markdown, an image, a notice) scrolls inside the
- * viewer's content area; the framed kinds fill it and scroll themselves.
- */
 function Scrolls({ children }: { readonly children: ReactNode }): JSX.Element {
   return (
     <OverlayScrollArea className="min-h-0 flex-1">{children}</OverlayScrollArea>
   );
 }
 
-/**
- * The content area: one renderer per kind, or content failed with retry.
- * The chrome around it stays in every case.
- */
 export function SharedArtifactContent({
   artifact,
   content,
@@ -97,9 +86,7 @@ export function SharedArtifactContent({
   readonly artifact: SharedArtifact;
   readonly content: SharedArtifactContentState;
   readonly host: SharedArtifactsHost;
-  /** A site's parsed bundle (`useSharedArtifactSiteBundle`); null otherwise. */
   readonly site: SharedArtifactSiteBundleParseResult | null;
-  /** The page shown: the host's port, or the viewer's own state. */
   readonly sitePage: SharedArtifactSitePageHost;
   readonly onRetry: () => void;
 }): JSX.Element {
@@ -117,8 +104,6 @@ export function SharedArtifactContent({
     [artifact.kind, bytes, content],
   );
 
-  // A page address on an artifact that isn't a site (CAN-8079). The viewer
-  // has access by now, so this tells nobody new anything.
   if (artifact.kind !== 'site' && sitePage.path !== null)
     return (
       <Scrolls>

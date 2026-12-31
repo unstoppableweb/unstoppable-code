@@ -75,7 +75,6 @@ export function boundScenarioFailureValue(
   return String(value).slice(0, MAX_TEXT_LENGTH);
 }
 
-/** Failure-only evidence. Collection can never change the failing assertion. */
 export async function captureScenarioFailure(
   originalError,
   kind,
@@ -112,16 +111,17 @@ export async function captureScenarioFailure(
           ),
         })}\n`,
       );
-    } catch {
-      // The original scenario assertion remains authoritative.
-    }
+    } catch {}
   } finally {
     clearTimeout(timer);
   }
   throw originalError;
 }
 
-/** The result record for a scenario that threw before it could report one. */
+export function failedRunCounters(error) {
+  return error?.processMemory ? { processMemory: error.processMemory } : {};
+}
+
 export function failedPerformanceScenario(name, durationMs, error) {
   const details = error?.performanceDetails ?? {};
   return {
@@ -138,12 +138,11 @@ export function failedPerformanceScenario(name, durationMs, error) {
     ...(details.windowEvidence
       ? { windowEvidence: details.windowEvidence }
       : {}),
-    // getMainWindow already bounds and redacts this historical event record.
     ...(error?.mainWindowSelection
       ? { mainWindowSelection: error.mainWindowSelection }
       : {}),
     ...(details.monitoring ? { monitoring: details.monitoring } : {}),
-    // `--remote-control`: the connection's evidence so far (CAN-7852).
+    ...(error?.processMemory ? { counters: failedRunCounters(error) } : {}),
     ...(details.remoteControl ? { remoteControl: details.remoteControl } : {}),
     ...(details.gitAttribution
       ? { gitAttribution: details.gitAttribution }

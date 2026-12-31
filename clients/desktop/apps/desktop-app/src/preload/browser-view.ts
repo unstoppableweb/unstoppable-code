@@ -1,11 +1,3 @@
-/**
- * The browser view's preload, in each top document's isolated world. Agent
- * snapshots, inspect, waits and actions run on the host's CDP page model
- * (phase 04); this keeps what the page model asks of the page and what the
- * user drives: the document-start tracker and its witness, the password
- * history and inspect bridges, trusted-input reports, pick mode and
- * recording.
- */
 import { ipcRenderer, webFrame } from 'electron';
 import {
   encodeTrackerWitness,
@@ -26,14 +18,6 @@ import type {
   BrowserRecordingStep,
 } from '@canopy/desktop-shared/types';
 
-/**
- * The main-world password-history tracker of this top document (phase 04b
- * E4), asked for at document start: the first document of a new view
- * included, which the host's CDP-registered scripts miss (the view has no
- * renderer until it first navigates). The key is this document's own. The
- * witness tells the host whether this ran before the document had content
- * and under which key; the tracker itself still refuses to install late.
- */
 function installMainWorldTracker(): TrackerWitness {
   if (document.documentElement !== null) return { early: false };
   const key = trackerKeyFromBytes(crypto.getRandomValues(new Uint8Array(16)));
@@ -61,7 +45,6 @@ const RESULT_CHANNEL = 'canopy-browser-view:result';
 const EVENT_CHANNEL = 'canopy-browser-view:event';
 const TEST_ID_ATTRIBUTES = ['data-testid', 'data-test', 'data-cy'];
 
-/** The commands the host sends: pick mode and recording. */
 interface BrowserPreloadCommand {
   requestId: string;
   type: 'setPickMode' | 'setRecording';
@@ -89,15 +72,6 @@ function rememberRemovedPasswords(node: Node | null): void {
     }
   }
 }
-// Same-task removal/retype, including a microtask before this callback,
-// retains the transient observer's old type=password record in browsers.
-// A later-task retype follows this callback, which remembers the removal.
-// Per record: O(1) attribute work + O(removed nodes + returned inputs),
-// plus native descendant tag lookup cost for removed elements (potentially
-// their subtree size). No JS tree walk or added-node/text scanning; shadow
-// roots are outside this light-DOM holder's scope.
-// Never attached as a password, then inserted as text, is still "never":
-// it has no user-typed password from this observed tree to leak.
 function rememberPasswordTypeChanges(records: MutationRecord[]): void {
   for (const record of records) {
     if (record.type === 'childList') {
@@ -182,7 +156,6 @@ function cssEscape(value: string): string {
   return value.replace(/["\\#.:,[\]>+~*']/g, '\\$&');
 }
 
-/** A single-quoted script literal for `value`, line breaks included. */
 function quote(value: string): string {
   const escaped = value
     .replace(/\\/g, '\\\\')
@@ -367,8 +340,6 @@ export function generateLocatorCandidates(
   const candidates: BrowserLocatorCandidate[] = [];
   if (isInsideSecretSelect(element)) return [];
   if (hasSecretValue(element) || hasSecretDescendant(element)) {
-    // Structural option and group locators reveal indexes in an ordered secret
-    // select. Other secret controls can use their own path.
     if (
       element instanceof HTMLOptionElement ||
       element instanceof HTMLOptGroupElement
@@ -515,14 +486,8 @@ function domPath(element: Element): string[] {
   return parts;
 }
 
-/**
- * Passwords, one-time codes, and payment card fields. Their values never
- * leave the page through snapshots, inspection, or recordings.
- */
 function hasSecretValue(element: Element): boolean {
   if (element instanceof HTMLInputElement) {
-    // Process synchronous reveal toggles before a snapshot or recording event
-    // can serialize the field's newly visible value.
     rememberPasswordTypeChanges(passwordTypeObserver.takeRecords());
     if (element.type === 'password') previouslyPasswordInputs.add(element);
   }
@@ -532,8 +497,6 @@ function hasSecretValue(element: Element): boolean {
     element instanceof HTMLSelectElement;
   if (hostSecretControls.has(element)) return true;
   return classifySecretField({
-    // An SVG or other namespace element can have a tagName such as "input"
-    // without being an HTML input; retain the previous instanceof behavior.
     tagName: isFormControl ? element.tagName : '',
     type: element instanceof HTMLInputElement ? element.type : undefined,
     autocomplete: isFormControl
@@ -598,12 +561,6 @@ function redactSecretSelectSubtree(element: Element): void {
   }
 }
 
-/**
- * Markup for inspection with secret values removed. Frameworks such as React
- * mirror a field's live value into its `value` attribute, so the markup of a
- * secret field, or of a form containing one, would otherwise carry it. The
- * live page is never modified; only a detached copy is rewritten.
- */
 function redactedOuterHtml(element: Element): string {
   if (isInsideSecretSelect(element)) {
     const copy = element.cloneNode(true);
@@ -688,11 +645,6 @@ type PrivateBrowserInspection = Pick<
   'locatorCandidates' | 'preferredLocator' | 'domPath' | 'outerHtml'
 >;
 
-/**
- * Form controls the host's page model classified as secret. The model's
- * capture can see a secret marker the page has since removed, so its
- * decision is kept for the element's lifetime, like password history.
- */
 const hostSecretControls = new WeakSet<Element>();
 
 function rememberHostSecretControls(values: unknown[]): void {
@@ -729,8 +681,6 @@ Reflect.defineProperty(globalThis, INSPECT_RESOLVER_KEY, {
   configurable: true,
   enumerable: false,
   writable: false,
-  // Arguments after the element are the controls the host classified as
-  // secret; with none, inspection is exactly the preload's own.
   value: (
     element: unknown,
     ...hostSecrets: unknown[]
@@ -799,9 +749,6 @@ function sendRecordingStep(
     ),
     timestamp: Date.now(),
   };
-  // The host holds more secret than this recorder knows. For an element the
-  // recorder itself treats as secret, the locator has no text and the value
-  // is withheld, so the host can keep the step as it is.
   const secretElement = hasSecretValue(element) || hasSecretDescendant(element);
   ipcRenderer.send(EVENT_CHANNEL, {
     type: 'recording-step',
@@ -922,7 +869,6 @@ function isCheckableInput(element: Element): element is HTMLInputElement {
   );
 }
 
-/** Interactive content whose click does not activate the label around it. */
 const LABEL_INTERACTIVE_CONTENT =
   'a[href], audio[controls], button, details, embed, iframe, img[usemap], input, label, select, textarea, video[controls]';
 
@@ -932,19 +878,12 @@ function checkableInputForLabel(target: Element): HTMLInputElement | null {
   const control = label.control;
   if (!(control instanceof HTMLInputElement) || !isCheckableInput(control))
     return null;
-  // A link or button inside the label takes the click itself, as the HTML
-  // label activation rules say; the checkbox does not change.
   const interactive = target.closest(LABEL_INTERACTIVE_CONTENT);
   if (interactive && interactive !== label && label.contains(interactive))
     return null;
   return control;
 }
 
-/**
- * Marks a checkbox or radio whose click was recorded, so the forwarded click
- * and the change that follow in the same task are not recorded again. A page
- * that cancels the click sends neither, so the marks end with the task.
- */
 function markRecordedCheckable(
   control: HTMLInputElement,
   fromLabel: boolean,
@@ -957,12 +896,6 @@ function markRecordedCheckable(
   }, 0);
 }
 
-/**
- * Records a click on a checkbox or radio, or on its label, once the click
- * has run: a page handler can cancel it, and the browser then puts the old
- * state back. A changed checkbox and a checked radio record check or
- * uncheck; anything else records the click itself.
- */
 function recordCheckableClick(
   control: HTMLInputElement,
   clicked: Element,
@@ -995,8 +928,6 @@ function onRecordClick(event: MouseEvent): void {
       return;
     }
     if (!target.disabled) {
-      // The browser toggles a checkbox before the click is dispatched, and
-      // puts it back if the click is cancelled.
       recordCheckableClick(
         target,
         target,
@@ -1019,8 +950,6 @@ function onRecordClick(event: MouseEvent): void {
 function onRecordInput(event: Event): void {
   if (!recording) return;
   const target = event.target;
-  // The host records an attached upload by its files' names; the input's
-  // value is only the browser's placeholder path.
   if (target instanceof HTMLInputElement && target.type === 'file') return;
   if (target instanceof HTMLInputElement && isCheckableInput(target)) {
     if (recordingCheckableChanges.has(target)) {

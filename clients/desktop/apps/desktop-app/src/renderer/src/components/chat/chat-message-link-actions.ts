@@ -12,11 +12,12 @@ import {
 import { openAppLinkInWorktreeBrowser } from '@/stores/browserEventSubscription';
 import { isSyntheticChatTarget } from '@/stores/chat/surface';
 import { parseSettingsRoutePath } from '@canopy/protocol/settings';
+import { parseSharedArtifactShareUrl } from '@canopy/protocol/shared-artifacts';
+import { readRemoteControlContext } from '@/stores/remoteControlStore';
 import { resolveHostedSettingsHref } from '@/components/settings/hosted/hosted-settings-location';
 
 async function openResponseWebLink(href: string): Promise<void> {
   const url = new URL(href);
-  // Only possible Settings destinations need the configured cloud origin.
   if (parseSettingsRoutePath(url.pathname, url.search) !== null) {
     const cloudBaseUrl = await window.api
       .getCanopyCloudBaseUrl()
@@ -35,9 +36,50 @@ async function openResponseWebLink(href: string): Promise<void> {
   await window.api.browser.openExternal({ url: href });
 }
 
+function hasSharedArtifactPath(anchor: HTMLAnchorElement): boolean {
+  return parseSharedArtifactShareUrl(anchor.href, anchor.origin) !== null;
+}
+
+const openingSharedArtifacts = new Set<string>();
+
+function openClickedSharedArtifact(
+  event: MouseEvent<HTMLAnchorElement>,
+  plainClick: 'link-preference' | 'default-browser',
+): boolean {
+  if (
+    event.defaultPrevented ||
+    !event.nativeEvent.isTrusted ||
+    event.button !== 0 ||
+    event.shiftKey ||
+    event.altKey ||
+    readRemoteControlContext().mode === 'remote'
+  ) {
+    return false;
+  }
+  if (!hasSharedArtifactPath(event.currentTarget)) return false;
+  event.preventDefault();
+  const url = event.currentTarget.href;
+  if (openingSharedArtifacts.has(url)) return true;
+  openingSharedArtifacts.add(url);
+  const request = { url, signInToSharedArtifact: true };
+  const opened =
+    plainClick === 'default-browser' || event.metaKey || event.ctrlKey
+      ? window.api.browser.openExternal(request)
+      : window.api.browser.openLink(request);
+  void opened
+    .catch(reportClientAppError)
+    .finally(() => openingSharedArtifacts.delete(url));
+  return true;
+}
+
+export function openChatWebLink(event: MouseEvent<HTMLAnchorElement>): void {
+  openClickedSharedArtifact(event, 'link-preference');
+}
+
 export function openOrchestratorResponseLink(
   event: MouseEvent<HTMLAnchorElement>,
 ): void {
+  if (openClickedSharedArtifact(event, 'default-browser')) return;
   if (
     event.defaultPrevented ||
     event.button !== 0 ||
@@ -53,13 +95,6 @@ export function openOrchestratorResponseLink(
   void openResponseWebLink(href).catch(reportClientAppError);
 }
 
-/**
- * The desktop chat message menu's link actions (CAN-2632). "Open in browser"
- * targets the message's own worktree, so it is offered only for a real
- * worktree chat; synthetic targets such as App Advisor have no Browser panel.
- * A window that shows another computer omits the actions its browser
- * channels cannot carry.
- */
 export function useChatMessageLinkActions(
   worktreeTarget: { projectId: string; worktreeId: string } | null,
 ): ChatMessageLinkActions {
@@ -87,18 +122,11 @@ export function useChatMessageLinkActions(
 }
 
 function lookUpSelectionInFocusedWindow(): void {
-  // The menu has already closed, so a failed lookup has nowhere to show;
-  // record it rather than drop it.
   void window.api.lookUpSelection().catch((error: unknown) => {
     reportClientAppError(error);
   });
 }
 
-/**
- * The desktop chat message menu's Look up row: the macOS dictionary for the
- * selection, which main shows in whichever of this renderer's windows has
- * focus. Other platforms have no system lookup, so they get no row.
- */
 export function chatMessageLookUpSelection(): ChatMessageLookUpSelection | null {
   return isMacPlatform() ? lookUpSelectionInFocusedWindow : null;
 }

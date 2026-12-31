@@ -24,10 +24,6 @@ import { isCoworkWorkspace } from './workspace-registry';
 import { isWorkspaceTargetRemovalPending } from './workspace-target-exclusion';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
-/**
- * The list names the worktree as a settled row. Never throws, so a served
- * failure is a refusal the cache read confirms against today's read.
- */
 async function isListedWorktree(
   projectId: string,
   worktreeId: string,
@@ -49,7 +45,6 @@ async function isListedWorktree(
   }
 }
 
-/** Observation membership admission, before health checks probe the folder. */
 export async function isWorktreeObservationTarget(
   projectId: string,
   worktreeId: string,
@@ -66,8 +61,6 @@ export async function isWorktreeObservationTarget(
       !(await readThroughDesktopW5Cache(
         w5WorkspaceFileRequest('worktrees', target.projectId),
         () => isListedWorktree(target.projectId, target.worktreeId),
-        // A served refusal reads again: another origin's new row may not
-        // have reached the cache yet, and today's read would admit it.
         { acceptServed: (listed) => listed },
       ))
     )
@@ -78,7 +71,6 @@ export async function isWorktreeObservationTarget(
   }
 }
 
-/** Re-probe observation targets and folders; never cache absence or retirement. */
 export async function isWorktreeReadAvailable(
   projectId: string,
   worktreeId: string,
@@ -102,12 +94,6 @@ export async function isWorktreeReadAvailable(
   }
 }
 
-/**
- * The worktree whose checkout folder is `checkoutName`. The folder is named
- * after the display name, so it is not an ID: the captured keys of a worktree
- * being created or cleaned up, then the one listed row with that name. A name
- * that matches neither resolves to itself, as a legacy row's folder does.
- */
 async function worktreeIdForCheckoutName(
   projectId: string,
   checkoutName: string,
@@ -117,7 +103,6 @@ async function worktreeIdForCheckoutName(
   return readThroughDesktopW5Cache(
     w5WorkspaceFileRequest('worktrees', projectId),
     () => listedWorktreeIdForCheckoutName(projectId, checkoutName),
-    // No listed match reads again, as a served refusal does above.
     { acceptServed: (worktreeId) => worktreeId !== checkoutName },
   );
 }
@@ -134,13 +119,10 @@ async function listedWorktreeIdForCheckoutName(
     );
     const [row] = rows;
     if (rows.length === 1 && row) return row.uuid;
-  } catch {
-    // The availability check that follows refuses an unreadable list.
-  }
+  } catch {}
   return checkoutName;
 }
 
-/** Path-only background reads retain retirement admission across their awaits. */
 export async function withGitReadPath<T>(
   cwd: string,
   unavailable: T,
@@ -149,7 +131,6 @@ export async function withGitReadPath<T>(
   const parts = relative(getDataDir(), cwd).split(sep);
   if (
     parts[0] === 'workspaces' &&
-    // Either checkout root: admission applies wherever the checkout lives.
     isWorktreeCheckoutRootDir(parts[2]) &&
     parts[1] &&
     parts[3]
@@ -167,7 +148,6 @@ export async function withGitReadPath<T>(
   return read();
 }
 
-/** Carries retirement checks through awaited and detached Git launches. */
 export async function withWorktreeGitRead<T>(
   projectId: string,
   worktreeId: string,

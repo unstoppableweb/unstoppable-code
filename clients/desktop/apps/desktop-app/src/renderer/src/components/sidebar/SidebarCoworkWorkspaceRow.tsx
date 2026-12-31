@@ -1,3 +1,9 @@
+import { setDesktopWorkEntryPinned } from '@/lib/openCoworkWorkEntryFromSidebar';
+import {
+  GROUP_CHANGE_FAILURE_MESSAGE,
+  GROUP_CHANGE_FAILURE_TITLE,
+  sidebarFailureMeta,
+} from '@/lib/sidebar-failure-toast';
 import { Button, ControlButton, MoreRow } from '@canopy/ui-shared/components';
 import { MessagingChannelMark } from '@canopy/ui-app/settings/messaging/MessagingChannelMark';
 import {
@@ -137,7 +143,6 @@ import {
   hoistedPinnedChatKey,
   HoistedPinnedChatsList,
   scheduleStickyCollapseScrollAdjust,
-  SidebarNoneFoundRow,
   CodeSidebarItemGroups,
   WorktreeSortableStateContext,
   workEntryRecencyMs,
@@ -175,11 +180,6 @@ import { useLiveShareOwnerAvailable } from '@/live-share/useLiveShareOwnerAvaila
 const EMPTY_LEGACY_ARCHIVED: StandaloneChatMeta[] = [];
 const NO_MUTED_ENTRIES: ReadonlySet<string> = new Set();
 
-/**
- * Whether a Work Entry's acknowledged notification choice is Mute. A muted
- * entry hides its blue unread dot, on its row and in its group's rollup, while
- * its chats keep their unread state (CAN-4378).
- */
 function isWorkEntrySpaceMuted(
   state: Pick<SpaceNotificationStore, 'snapshot' | 'progress'>,
   workspaceId: string,
@@ -193,7 +193,6 @@ function isWorkEntrySpaceMuted(
   );
 }
 
-/** Collapsed groups retain the live status of every member, including hidden rows. */
 function CoworkGroupStatus({
   workspaceId,
   entries,
@@ -219,8 +218,6 @@ function CoworkGroupStatus({
     (total, entry) => total + (backgroundCounts[entry.id] ?? 0),
     0,
   );
-  // Scalar selector: the muted members' ids, joined, so an unrelated save
-  // does not re-render the group.
   const mutedEntryIds = useSpaceNotificationStore((state) =>
     entries
       .filter((entry) => isWorkEntrySpaceMuted(state, workspaceId, entry.id))
@@ -249,19 +246,12 @@ function CoworkGroupStatus({
         <LoadingSpinner sizePx={14} decorative />
       </span>
     );
-  // Unread outranks background work: a long-running server would hide it.
   if (unread) return <Dot tone="unread" label="Unread work in group" />;
   return backgroundTasks > 0 ? (
     <AgentStateGlyph state="background" backgroundTasks={backgroundTasks} />
   ) : null;
 }
 
-/**
- * Snapshot the unread chats behind a work entry's blue badge into popover
- * preview rows. Read non-reactively on hover: live tab state when the entry's
- * chats are hydrated in the chat store, else the list-derived
- * `entry.unreadChats` refs (which carry title/provider/preview main-side).
- */
 export function buildWorkEntryUnreadRows(
   entryKey: string,
   entry: CoworkWorkEntryMeta,
@@ -304,84 +294,35 @@ interface SidebarWorkEntryRowProps {
   membershipDragEnabled?: boolean;
   originFolderName?: string;
   selectionListId?: string;
-  /** Owning cowork workspace id — keys the entry's chats in the chat store. */
   workspaceId: string;
   entry: CoworkWorkEntryMeta;
   onSelect: (entryId: string) => void;
   onRename: (entryId: string, title: string | null) => void;
-  /**
-   * Remove the entry into the workspace's retained containers: `delete`
-   * keeps it for the retention window, `archive` keeps it until deleted.
-   */
-  /** Settles once the removal finished or failed (failures are swallowed). */
   onDelete: (
     entryId: string,
     options: { mode: WorkEntryRemovalMode },
   ) => Promise<void>;
-  /**
-   * Toggles the entry's user-driven completion flag. Cowork has no PR-merge
-   * signal, so this is the only "finished" marker an entry carries.
-   */
   onSetStatus: (entryId: string, status: 'active' | 'done') => void;
-  /** Pins/unpins the entry to the top of its workspace section (CAN-1074). */
   onSetPinned?: (entryId: string, pinned: boolean) => void;
-  /**
-   * Opens live collaboration's owner dialog for the entry (CAN-10742).
-   * Supplied only while this window may share live.
-   */
   onCollaborateLive?: (entryId: string) => void;
-  /**
-   * Owning workspace's ordering mode. Drives whether an unpinned row may be
-   * dragged; pinned rows stay draggable in either mode.
-   */
   sortMode?: SidebarSortMode;
   deleting: boolean;
-  /**
-   * Effective deletion-retention window (via `resolveArchiveRetentionDays`):
-   * how long a deleted entry is kept before it is removed. Drives the Delete
-   * tooltip and confirmation copy.
-   */
   effectiveRetentionDays: number;
-  /**
-   * Renders this row as a pinned selected-item copy (sticky band / bottom
-   * pin surface). The copy never registers with a sortable context, suffixes
-   * its automation ids, and never carries the selected-item measurement mark.
-   */
   pinnedSurface?: 'pin-top' | 'pin-bottom';
-  /** Disable sticky copies for the grouped top-level Chats surface. */
   disableSelectedPin?: boolean;
-  /**
-   * Where the sticky selected-item pin seats this row's copy. Omitted for a
-   * project row (below the Projects band, under its workspace header); the
-   * header-less Chats row seats under the sticky Chats header instead, since
-   * the Projects band sits below that header (see sticky-selected-item.ts).
-   */
   selectedPinSeat?: SelectedPinSeat;
-  /**
-   * The rail's bulk selection (CAN-3975); absent where the host wired no
-   * Work Entry removal. A pinned copy never takes it.
-   */
   workEntryMultiSelect?: WorkEntryMultiSelectBinding;
 }
 
 interface SidebarWorkEntryUnreadPreviewProps {
   anchorRect: DOMRect;
-  /** Reads the rows once, when the preview opens. */
   readRows: () => ChatPreviewRow[];
 }
 
-/**
- * The unread-chats popover behind a Work Entry's blue dot. It mounts when the
- * dot is hovered or focused and unmounts when the pointer leaves the row, so
- * its rows are a snapshot taken on activation (never a subscription) and the
- * row does not re-render on streaming chat updates.
- */
 function SidebarWorkEntryUnreadPreview({
   anchorRect,
   readRows,
 }: SidebarWorkEntryUnreadPreviewProps): JSX.Element {
-  // Read once on mount: a background list refresh that replaces the entry
-  // must not rewrite the preview under the pointer.
   const [rows] = useState(readRows);
   return (
     <ChatPreviewPopover
@@ -392,12 +333,6 @@ function SidebarWorkEntryUnreadPreview({
   );
 }
 
-/**
- * A Work Entry's menu surface: the shared `Menu` under the ••• button
- * or, for a right-click, at the pointer. A pointer open leaves focus on the
- * trigger, as every desktop row menu does; a keyboard open (Context Menu or
- * Shift+F10) focuses the first item so the arrow keys and Enter operate it.
- */
 function SidebarWorkEntryMenuSurface({
   menu,
   children,
@@ -406,7 +341,6 @@ function SidebarWorkEntryMenuSurface({
   children: ReactNode;
 }): JSX.Element {
   const pointAnchorRef = useRef<HTMLSpanElement>(null);
-  // Early access: quieter rows (small text, tertiary icons).
   const contextMenuPlacement = useContextMenuPlacement();
   const point = menu.anchorPoint;
   return (
@@ -431,12 +365,8 @@ function SidebarWorkEntryMenuSurface({
         returnFocusRef={menu.returnFocusRef}
         placement="bottom-left"
         interaction="menu"
-        // Keyboard opens take focus so arrow keys and Enter operate the menu;
-        // pointer opens leave focus where it was.
         focusOnOpen={menu.openedFromKeyboard}
         motion="none"
-        // Sized to the widest label instead of a fixed w-40, which wrapped
-        // longer actions onto a second line inside the fixed-height rows. w-40 stays as the floor.
         className="sidebar-instant-interactions w-45"
         data-testid={menu.popoverTestId}
       >
@@ -454,11 +384,6 @@ function SidebarWorkEntryMenuSurface({
   );
 }
 
-/**
- * The Work Entry menu rows plus this entry's notification choices
- * (CAN-3615). Mounted only while the menu is open, so the store subscription
- * and the refresh on open cost nothing for closed rows.
- */
 function SidebarWorkEntryMenuItems({
   workspaceId,
   entryId,
@@ -469,7 +394,6 @@ function SidebarWorkEntryMenuItems({
 }): JSX.Element {
   const snapshot = useSpaceNotificationStore((s) => s.snapshot);
   const progress = useSpaceNotificationStore((s) => s.progress);
-  // Signed-out and guest sessions have no saved choices to show or change.
   const enabled = snapshot.accountKey !== null;
   const scope = useMemo(
     () => ({ projectId: workspaceId, worktreeId: entryId }),
@@ -502,13 +426,6 @@ function SidebarWorkEntryMenuItems({
   );
 }
 
-/**
- * One Work Entry row, rendered by the shared `WorkEntryRow` (CAN-3053). This
- * host owns everything the shared row cannot: the store-derived status, the
- * sortable binding, the menu commands and the rename and removal
- * dialogs. The menu surface (`SidebarWorkEntryMenuSurface`) leaves focus on
- * the ••• trigger like every other desktop row menu.
- */
 function SidebarWorkEntryRowContent({
   workspaceId,
   entry,
@@ -535,8 +452,6 @@ function SidebarWorkEntryRowContent({
     targetId: entry.id,
     name: entry.title,
   });
-  // The one answer the workspace row and the Chats section also read, so a
-  // docked Bot page or a More page in front leaves no entry row selected.
   const selected = useSelectedCoworkEntryId(workspaceId) === entry.id;
   const isPinnedCopy = pinnedSurface !== undefined;
   const rowTestId = `sidebar-work-entry-${entry.id}`;
@@ -555,8 +470,6 @@ function SidebarWorkEntryRowContent({
           ),
     [selectionBinding, selectionListId, workspaceId, selectionKey, deleting],
   );
-  // Early access moves the row's status to a leading dot and shows its
-  // last-activity age on the right: the watermark the Last updated sort uses.
   const earlyAccess = useLabsExperimentEnabled('sidebar');
   const deleteTitle = deleteRetentionTooltip(effectiveRetentionDays);
   const [renaming, setRenaming] = useState(false);
@@ -577,10 +490,6 @@ function SidebarWorkEntryRowContent({
   });
 
   const entryKey = `${workspaceId}/${entry.id}`;
-  // Live tab state wins for entries hydrated in the chat store (visited this
-  // session): streaming flips instantly and unread clears the moment the
-  // chat is viewed. Unhydrated entries fall back to the list-derived meta,
-  // refreshed by the main-side write nudge.
   const liveStreaming = useChatSidebarStore((s) => {
     const worktreeChat = s.worktrees[entryKey];
     if (!worktreeChat) return undefined;
@@ -593,12 +502,6 @@ function SidebarWorkEntryRowContent({
     if (!worktreeChat || worktreeChat.tabs.length === 0) return undefined;
     return worktreeChat.tabs.some((tab) => tab.unread === true);
   });
-  // An unanswered interactive agent question (ask-user prompt) is
-  // user-actionable, so it outranks the unread dot with the same orange dot
-  // code worktree rows use. Cowork chats key as `(workspaceId, workEntryId)`,
-  // so the question's worktreeId slot holds the entry id.
-  // An open approval card blocks the chat the same way, so it shows the
-  // same orange dot (and no spinner).
   const hasPendingQuestion = useChatSidebarStore(
     (s) =>
       Object.values(s.pendingQuestions).some(
@@ -608,8 +511,6 @@ function SidebarWorkEntryRowContent({
           q.worktreeId === entry.id,
       ) || s.badgeKeys.toolApproval.split(',').includes(entryKey),
   );
-  // A running turn draws the Working spinner; delegates and provider tasks
-  // alone draw the background one (turn-state D15).
   const isThinking = liveStreaming ?? entry.hasActiveChat ?? false;
   const backgroundTasks =
     useBackgroundTaskCounts(workspaceId, [entry.id])[entry.id] ?? 0;
@@ -681,7 +582,6 @@ function SidebarWorkEntryRowContent({
   const entryPinned = entry.pinned === true;
   const renderMenu = useCallback(
     (menu: WorkEntryRowMenuRenderProps): JSX.Element => {
-      // Built only while open: a closed menu reads no selection state.
       const selectionMenu =
         menu.open && selectionBinding !== undefined
           ? selectionBinding.menuItemsFor(selectionKey, {
@@ -700,8 +600,6 @@ function SidebarWorkEntryRowContent({
           {selectionMenu?.replacesMenu === true ? (
             <ActionMenuRowStyle>
               <WorktreeActionMenuItems
-                // The selection's group moves sit after its Pin row, as the
-                // row's own group items do.
                 items={withSelectionGroupItems(
                   selectionItems,
                   groupMenu && !isPinnedCopy ? groupMenu : [],
@@ -782,9 +680,6 @@ function SidebarWorkEntryRowContent({
       handleDeleteButton,
     ],
   );
-  // The preview reads the latest entry once, when it opens, so the row's
-  // slot does not change identity (and re-render the memoized row) every
-  // time a list refresh hands this host a new entry object.
   const latestEntryRef = useRef(entry);
   useEffect(() => {
     latestEntryRef.current = entry;
@@ -804,13 +699,8 @@ function SidebarWorkEntryRowContent({
     [readUnreadRows],
   );
 
-  // BOTS-21: a Bot-created entry shows its creator. CAN-9004: a messaging
-  // channel's conversations entry shows that channel's mark. The two never
-  // meet: the computer creates conversations entries, never a Bot. Other rows
-  // are unchanged.
   const creatorBotId = entry.createdBy?.botId;
   const messagingChannel = entry.messagingChannel;
-  // CAN-10389: a Bot's task waiting for a free slot draws the hourglass.
   const held = useBotHeldRow(workspaceId, entry.id);
   const creatorSlot = useMemo(() => {
     const creatorMark =
@@ -870,8 +760,6 @@ function SidebarWorkEntryRowContent({
       if (trimmed === entry.title) {
         return;
       }
-      // An emptied title clears the rename override (falls back to the
-      // chat-derived title).
       onRename(entry.id, trimmed.length > 0 ? trimmed : null);
     },
     [entry.id, entry.title, onRename],
@@ -893,7 +781,6 @@ function SidebarWorkEntryRowContent({
         hasPendingQuestion={hasPendingQuestion}
         hasUnread={hasUnread}
         pinnedToTop={entryPinned}
-        lastActivityAt={earlyAccess ? workEntryRecencyMs(entry) : undefined}
         pinnedSurface={pinnedSurface}
         selectedPinSeat={selectedPinSeat}
         disableSelectedPin={disableSelectedPin === true}
@@ -904,8 +791,6 @@ function SidebarWorkEntryRowContent({
         onIntent={deleting ? undefined : handleIntent}
         onDelete={handleDeleteButton}
         deleteDisabledReason={removalDisabledReason}
-        // Early access: hover offers Pin and Archive (as focused worktree
-        // rows do); Delete and the rest stay in the right-click menu.
         hoverActions={earlyAccess ? 'compact' : 'classic'}
         onTogglePin={handleTogglePinButton}
         onArchive={handleArchiveButton}
@@ -943,8 +828,6 @@ function SidebarWorkEntryRowContent({
           pinnedSurface={pinnedSurface}
           busy={removalBusy}
           blockedReason={removalBlockedNow}
-          // The re-check disables the action but keeps Cancel live, so the
-          // user can still back out while it runs.
           confirmDisabled={isRecheckingRemoval}
           onCancel={cancelRemovalConfirmation}
           onConfirm={() => void handleConfirmRemoval()}
@@ -954,78 +837,21 @@ function SidebarWorkEntryRowContent({
   );
 }
 
-// Only the shared group renderer registers entry drags. Sticky copies are inert.
 const SidebarWorkEntryRow = memo(SidebarWorkEntryRowContent);
 
 export interface SidebarCoworkWorkspaceRowProps {
-  /** Cowork workspace to render as a work-entry-list row in the unified sidebar. */
   item: CoworkSidebarItem;
-  /** Adds the expanded-row separation only when another workspace follows. */
   hasFollowingWorkspace?: boolean;
-  /** Omits the redundant group row when this is the only workspace. */
   hideWorkspaceHeader?: boolean;
-  /**
-   * Collapse owned by a section header outside this row, for a row rendered
-   * with `hideWorkspaceHeader` (the Chats section). Collapsed, the row keeps
-   * only its selected entry, as it does under its own collapsed header.
-   */
   sectionCollapsed?: boolean;
-  /**
-   * Disables the drag handle, matching `ProjectSection`'s usage for the
-   * "Hidden Projects" group (those rows are not reorderable there).
-   */
   disableDrag?: boolean;
-  /** Uses the parent workspace DnD state to dim the authoritative header. */
   workspaceDragActive?: boolean;
-  /** Static insertion marker owned by the parent workspace DnD context. */
   workspaceDropIndicatorPosition?: 'before' | 'after' | null;
-  /**
-   * Marks this row as the onboarding sidebar tour's "Chat" stop. The
-   * `sidebar-chat` anchor lived on the retired `SidebarCoworkSection`
-   * header; in the blended list exactly one cowork row (the first visible
-   * one) must carry it so the tour popover and its Electron coverage
-   * (`onboarding-tour-anchors.spec.mjs`) can resolve a unique element.
-   */
   isTourAnchor?: boolean;
-  /**
-   * Caps the entry list, revealing the rest behind a "Show all" toggle. The
-   * Chats section sits above the project list, so it shows only the most
-   * recent few by default (CAN-2363).
-   */
   maxEntries?: number;
-  /**
-   * Renders the row outside the sidebar's workspace list, so it advertises
-   * neither `data-workspace-expanded` nor `data-sidebar-workspace-id`. The
-   * Chats section sits above the Projects list and is not a project, so it
-   * must stay out of the workspace counts, sticky slots, and pin measurement
-   * that key off those marks (CAN-2363).
-   */
   excludeFromWorkspaceList?: boolean;
-  /**
-   * Seats this workspace's selected-row pin somewhere other than the Projects
-   * band. The Chats section passes `'chats'`: its rows have no workspace
-   * header, and the sticky Chats header they belong to sits ABOVE the band,
-   * so the copy seats under that header instead.
-   */
   selectedPinSeat?: SelectedPinSeat;
-  /**
-   * Lists one `None found` row while the workspace has nothing to show, the
-   * row an empty Projects list shows. The Chats section sets it in an
-   * organization, where both sections read the same when empty (CAN-3550).
-   */
-  listsNoneFoundWhenEmpty?: boolean;
-  /** The empty row's line. Unset keeps `None found`. */
-  emptyLabel?: string;
-  /**
-   * Opens the Move to organization dialog for this project. The host passes
-   * it only for a Personal Cowork project that can move, and keeps the
-   * reference stable so the memoized row does not re-render.
-   */
   onMoveToOrganizationRequested?: (workspaceId: string) => void;
-  /**
-   * The rail's bulk selection for this workspace's Work Entry rows
-   * (CAN-3975); absent where the host wired no Work Entry removal.
-   */
   workEntryMultiSelect?: WorkEntryMultiSelectBinding;
   excludePinnedChats?: boolean;
   hoistedPinnedChats?: readonly HoistedDesktopPinnedChat[];
@@ -1033,15 +859,6 @@ export interface SidebarCoworkWorkspaceRowProps {
   pinnedChatsContextKey?: string;
 }
 
-/**
- * Work Entry list row for a single Cowork workspace, rendered inline in the
- * shared rail's Projects list alongside git project rows. Lists the workspace's Work Entries flat in recency order (the list
- * IPC orders by `lastMessageAt ?? createdAt` desc — no date group headers),
- * with a legacy read-only "Archived" subgroup, a new-work-entry button, and
- * settings popovers. Each cowork workspace participates in the same
- * drag-reorder `SortableContext` as git workspaces (mixed-type ordering
- * lives in a single `order` domain in `workspaces/index.json`).
- */
 function SidebarCoworkWorkspaceRowImpl({
   item,
   hasFollowingWorkspace,
@@ -1054,8 +871,6 @@ function SidebarCoworkWorkspaceRowImpl({
   selectedPinSeat,
   maxEntries,
   excludeFromWorkspaceList,
-  listsNoneFoundWhenEmpty = false,
-  emptyLabel,
   onMoveToOrganizationRequested,
   workEntryMultiSelect,
   excludePinnedChats = false,
@@ -1075,16 +890,9 @@ function SidebarCoworkWorkspaceRowImpl({
   const archiveOverlayChatId = useStandaloneChatStore(
     (s) => s.archiveOverlayChatId,
   );
-  // Cowork rows share the same persisted workspace-index `collapsed` field
-  // and save path as code workspaces. Keeping this on the sidebar item means
-  // the state is restored by projectsStore after a renderer reload/restart.
-  // Without its own header the row follows the section that heads it.
   const expanded =
     hideWorkspaceHeader === true ? sectionCollapsed !== true : !item.collapsed;
   const toggleCollapsed = useProjectsStore((s) => s.toggleCollapsed);
-  // A refresh couldn't read this project's settings, so the row shows its
-  // last loaded state (CAN-7883). The warning rides the header instead of a
-  // second row, and Reload retries the list.
   const loadFailed = useProjectsStore((s) =>
     s.projectLoadWarnings.some(
       (warning) =>
@@ -1096,8 +904,6 @@ function SidebarCoworkWorkspaceRowImpl({
   const reloadProjects = (): void => {
     if (reloadingProjects) return;
     setReloadingProjects(true);
-    // Without `requireSuccess` the load resolves after a failure too, which
-    // the store reports; the header only stops waiting.
     void useProjectsStore
       .getState()
       .loadProjects({ silent: true })
@@ -1116,9 +922,6 @@ function SidebarCoworkWorkspaceRowImpl({
     (s) => s.reorderWorkEntries,
   );
   const renameWorkEntry = useStandaloneChatStore((s) => s.renameWorkEntry);
-  const setWorkEntryPinned = useStandaloneChatStore(
-    (s) => s.setWorkEntryPinned,
-  );
   const setWorkEntryStatus = useStandaloneChatStore(
     (s) => s.setWorkEntryStatus,
   );
@@ -1157,14 +960,9 @@ function SidebarCoworkWorkspaceRowImpl({
     publishChatListSettings(item.id, { maxEntries });
   }, [publishChatListSettings, item.id, maxEntries]);
 
-  // Persisted rows may mount already expanded after a renderer reload. Load
-  // inactive-project entries in that case instead of relying on an in-memory
-  // toggle event to trigger the lazy fetch.
   useEffect(() => {
     if (expanded && !isActive && !storedSidebarEntriesLoaded) {
-      void loadSidebarProjectEntries(item.id).catch(() => {
-        // Entry-list loads are best-effort; the active page can retry later.
-      });
+      void loadSidebarProjectEntries(item.id).catch(() => {});
     }
   }, [
     expanded,
@@ -1174,8 +972,6 @@ function SidebarCoworkWorkspaceRowImpl({
     storedSidebarEntriesLoaded,
   ]);
 
-  // Legacy (read-only) archived chats, counted into the "Archived and
-  // deleted" link; loaded lazily once the row expands.
   const storedLegacyArchivedLoaded = useStandaloneChatStore(
     (s) => s.legacyArchivedByProject[item.id] !== undefined,
   );
@@ -1196,19 +992,13 @@ function SidebarCoworkWorkspaceRowImpl({
       archivedChats.length > 0);
   useEffect(() => {
     if (expanded && !storedLegacyArchivedLoaded) {
-      void loadLegacyArchivedChats(item.id).catch(() => {
-        // Legacy archive loads are best-effort; the subgroup stays hidden.
-      });
+      void loadLegacyArchivedChats(item.id).catch(() => {});
     }
   }, [expanded, storedLegacyArchivedLoaded, loadLegacyArchivedChats, item.id]);
 
-  // Retained ("Archived" / "Deleted") work-entry containers, counted into the
-  // same link; loaded lazily once the row expands.
   const archivedEntries = useArchivedContainersStore(
     (s) => s.byWorkspace[item.id] ?? EMPTY_ARCHIVED_CONTAINERS,
   );
-  // Removals still being captured count immediately so the link reacts the
-  // moment the entry leaves the list, not when main finishes cleanup.
   const pendingArchivedEntries = useArchivedContainersStore(
     (s) => s.pendingByWorkspace[item.id] ?? EMPTY_PENDING_ARCHIVED_CONTAINERS,
   );
@@ -1220,7 +1010,6 @@ function SidebarCoworkWorkspaceRowImpl({
   );
   useEffect(() => {
     if (expanded && !archivedContainersLoaded) {
-      // loadForWorkspace is best-effort (errors swallowed in the store).
       void useArchivedContainersStore.getState().loadForWorkspace(item.id);
     }
   }, [expanded, archivedContainersLoaded, item.id]);
@@ -1233,15 +1022,7 @@ function SidebarCoworkWorkspaceRowImpl({
     archivedEntries.length > 0 ||
     pendingArchivedEntries.length > 0 ||
     archivedContainersLoading;
-  // Main's count says whether the workspace has live entries before their
-  // list arrives, so the row never flashes over chats that are still loading.
-  const workEntriesSettled =
-    (item.workEntryCount ?? 0) === 0 || storedWorkEntries.length > 0;
-  const showsNoneFound =
-    listsNoneFoundWhenEmpty && expanded && !listsContent && workEntriesSettled;
 
-  // The archived container currently open in the viewer for THIS workspace
-  // (primitive selector so unrelated viewer changes don't re-render the row).
   const openContainerId = useArchivedContainersStore((s) =>
     s.viewer !== null && s.viewer.workspaceId === item.id
       ? s.viewer.containerId
@@ -1250,18 +1031,12 @@ function SidebarCoworkWorkspaceRowImpl({
   const archivedOverviewOpen = useArchivedContainersStore(
     (s) => s.overview?.workspaceId === item.id,
   );
-  // This project's More page, or an archived chat opened from it, is on
-  // screen. It is keyed by the project it was opened for, which need not be
-  // the active chat project. The page is read only while one is open here, so
-  // a move between pages renders no other project's row.
   const morePageShown = useNavigationStore(
     (s) =>
       (archivedOverviewOpen || openContainerId !== null) &&
       s.activePage === 'chat',
   );
 
-  // Effective deletion-retention window for this workspace's work entries:
-  // drives the Delete tooltip / confirmation copy on entry rows.
   const effectiveRetentionDays = resolveArchiveRetentionDays(
     'cowork',
     item.archiveRetentionDays,
@@ -1321,8 +1096,6 @@ function SidebarCoworkWorkspaceRowImpl({
     },
     [],
   );
-  // A project menu pick: close the menu, hand focus back to the row (as a
-  // Menu pick does), then run the row's action unless it is disabled.
   const runContextMenuAction = useCallback(
     (action: {
       readonly disabled?: boolean;
@@ -1336,8 +1109,6 @@ function SidebarCoworkWorkspaceRowImpl({
     [],
   );
   const workspaceRootRef = useRef<HTMLDivElement | null>(null);
-  // The root as state, so the seat lookup re-runs once the rail has seated
-  // its slot rows (a commit after this row mounts on the shared rail).
   const [workspaceRoot, setWorkspaceRoot] = useState<HTMLDivElement | null>(
     null,
   );
@@ -1359,13 +1130,6 @@ function SidebarCoworkWorkspaceRowImpl({
   const workspaceHeaderDragging = Boolean(workspaceDragActive || isDragging);
   const suppressHeaderClickRef = useRef(false);
 
-  // Arm the guard for the whole drag; it is consumed by the drag gesture's
-  // own synthetic click (see the click-capture handler below) or dropped when
-  // a fresh pointer interaction starts. A next-task expiry timer is not
-  // enough: an Escape-cancelled drag ends while the pointer is still held, so
-  // its synthetic click only arrives at the eventual pointerup — arbitrarily
-  // later than any fixed expiry — and the click-toggling icon slot would
-  // otherwise collapse the row whose drag the user just cancelled.
   useEffect(() => {
     if (workspaceHeaderDragging) {
       suppressHeaderClickRef.current = true;
@@ -1383,20 +1147,10 @@ function SidebarCoworkWorkspaceRowImpl({
   const selectWorkspaceHeaderDragNode = (
     event: PointerEvent<HTMLDivElement>,
   ): void => {
-    // A new pointer interaction begins: drop any guard left armed by a drag
-    // whose synthetic click never reached this header, so this gesture's own
-    // click is not swallowed as though it belonged to that drag.
     suppressHeaderClickRef.current = false;
     if (disableDrag || !isWorkspaceHeaderDragActivator(event.target)) return;
     setNodeRef(event.currentTarget);
   };
-  // Keyboard activations (Enter/Space) synthesize their own click, and a
-  // keyboard drag's terminating key press is preventDefaulted by dnd-kit's
-  // KeyboardSensor — it never produces the click that consumes the guard. Drop
-  // the guard for activation keys so the next keyboard toggle after a keyboard
-  // reorder is not silently swallowed. Escape deliberately does NOT clear it:
-  // an Escape-cancelled pointer drag relies on the guard surviving until the
-  // still-held pointer's release click.
   const handleWorkspaceHeaderKeyDownCapture = (
     event: KeyboardEvent<HTMLDivElement>,
   ): void => {
@@ -1430,19 +1184,11 @@ function SidebarCoworkWorkspaceRowImpl({
     event.stopPropagation();
   };
 
-  // Selected-item pinning: when this cowork workspace owns the active work
-  // entry (chat page) and that entry's row is rendered in flow, portal
-  // pinned copies of the workspace header + entry row into the dedicated pin
-  // hosts. AppSidebar's scroll sync reveals them while the selection would
-  // otherwise scroll out of view (see sticky-selected-item.ts).
   const selectedEntryId = useSelectedCoworkEntryId(item.id);
   const selectedEntry =
     selectedEntryId !== null
       ? visibleWorkEntries.find((entry) => entry.id === selectedEntryId)
       : undefined;
-  // A collapsed cowork workspace keeps exactly its active entry row
-  // rendered, stuck directly under the header — the selection never
-  // disappears behind a collapse, in flow or in the pinned bands.
   const showsCollapsedSelectedEntry =
     !expanded &&
     (activeSelectedHoisted !== undefined || selectedEntry !== undefined);
@@ -1463,12 +1209,6 @@ function SidebarCoworkWorkspaceRowImpl({
     useState<ChatsSelectedPinHosts | null>(null);
   const chatsSeat = selectedPinSeat === 'chats';
   const disableSelectedPin = chatsSeat && itemGroups.length > 0;
-  // The hosts are the rail's own pin seats, found whether or not an entry is
-  // selected: copies portal into them only while one is. Finding them ahead
-  // lets a selection render its copies in its own commit, instead of a second
-  // render of the whole row in the switch's first frame. A selection still
-  // looks again, in case the rail made its seats later; hosts that did not
-  // change keep their state.
   useLayoutEffect(() => {
     const origin = workspaceRootRef.current;
     const nextSelected =
@@ -1569,11 +1309,6 @@ function SidebarCoworkWorkspaceRowImpl({
             ),
         );
       }
-      // Pointer-activated toggles retain DOM focus, which keeps the
-      // focus-within hover reveal (icon→chevron swap, trailing actions) lit
-      // after the pointer leaves the row. Clear only non-focus-visible focus
-      // so keyboard activation keeps its focus location, matching
-      // ProjectHeader's clearPointerFocus behavior on code workspace rows.
       if (!event.currentTarget.matches(':focus-visible')) {
         event.currentTarget.blur();
       }
@@ -1582,11 +1317,6 @@ function SidebarCoworkWorkspaceRowImpl({
     [expanded, toggleCollapsed, item.id],
   );
 
-  // The row's hover highlight spans the whole header, so the disclosure
-  // hitbox matches it: clicks on the row background (padding, gaps, the
-  // strips around the controls) toggle, while buttons keep their own actions
-  // and the trailing hover-action region stays inert so a near-miss on
-  // preferences/new-task cannot collapse the row.
   const handleHeaderBackgroundClick = useCallback(
     (event: MouseEvent<HTMLDivElement>): void => {
       if (event.target instanceof Element) {
@@ -1594,14 +1324,6 @@ function SidebarCoworkWorkspaceRowImpl({
           return;
         }
         const button = event.target.closest('button');
-        // Buttons own their actions — except the icon drag handle: for
-        // keyboard/AT it is a pure reorder control (Enter/Space pick up
-        // dnd-kit's sortable, matching its "Reorder" name), while a plain
-        // POINTER click that never became a drag falls through to this row
-        // toggle so the hover-revealed chevron still responds to clicks.
-        // Keyboard activation synthesizes detail-0 clicks and must not fall
-        // through — a "Reorder" control collapsing the row would contradict
-        // its announced semantics when dragging is disabled.
         if (
           button &&
           (button.dataset.workspaceDragActivator !== 'icon' ||
@@ -1618,10 +1340,6 @@ function SidebarCoworkWorkspaceRowImpl({
             ),
         );
       }
-      // The header itself is click-focusable (tabIndex={-1}) and
-      // :focus-within matches the focused element too, so pointer-acquired
-      // focus would keep the hover reveal lit after the pointer leaves.
-      // Clear it like handleToggleExpanded does; keyboard focus stays.
       const active = event.currentTarget.ownerDocument.activeElement;
       if (
         active instanceof HTMLElement &&
@@ -1637,14 +1355,7 @@ function SidebarCoworkWorkspaceRowImpl({
 
   const handleOpenEntry = useCallback(
     (entryId: string): void => {
-      // Explicit navigation to a live entry dismisses the page-like archived
-      // viewer (programmatic activations must not, so this lives on the click
-      // handler rather than the selectWorktree funnel).
       openCoworkWorkEntryOnClick(item.id, entryId);
-      // Navigating unconditionally is deliberate: the user clicked a row in
-      // the chat sidebar, so the chat page plus the failure toast is the
-      // recovery surface — the sidebar they need to retry from is only
-      // visible on it.
       if (useNavigationStore.getState().activePage !== 'chat') {
         navigate('chat');
       }
@@ -1652,9 +1363,6 @@ function SidebarCoworkWorkspaceRowImpl({
     [item.id, navigate],
   );
 
-  // Live collaboration (CAN-10742): offered on a local Cowork project's
-  // entries while this window may share live, as on worktree rows. Bots
-  // aren't shared live yet.
   const liveShareOwner = useLiveShareOwnerAvailable();
   const collaborateLiveFor = useCallback(
     (workspaceId: string): ((entryId: string) => void) | undefined =>
@@ -1678,38 +1386,23 @@ function SidebarCoworkWorkspaceRowImpl({
 
   const handleRenameEntry = useCallback(
     (entryId: string, title: string | null): void => {
-      void renameWorkEntry(entryId, title, item.id).catch(() => {
-        // Rename failures should not break the sidebar.
-      });
+      void renameWorkEntry(entryId, title, item.id).catch(() => {});
     },
     [renameWorkEntry, item.id],
   );
 
   const handleSetEntryStatus = useCallback(
     (entryId: string, status: 'active' | 'done'): void => {
-      void setWorkEntryStatus(entryId, status, item.id).catch(() => {
-        // Status failures should not break the sidebar.
-      });
+      void setWorkEntryStatus(entryId, status, item.id).catch(() => {});
     },
     [setWorkEntryStatus, item.id],
   );
 
   const setHoistedEntryPinned = useCallback(
     (workspaceId: string, entryId: string, pinned: boolean): void => {
-      void setWorkEntryPinned(entryId, pinned, workspaceId).catch(
-        (error: unknown): void => {
-          useGitHubStore
-            .getState()
-            .addToast(
-              pinned ? 'Failed to pin' : 'Failed to unpin',
-              'error',
-              undefined,
-              { caught: error },
-            );
-        },
-      );
+      void setDesktopWorkEntryPinned(workspaceId, entryId, pinned);
     },
-    [setWorkEntryPinned],
+    [],
   );
 
   const handleSetEntryPinned = useCallback(
@@ -1728,9 +1421,7 @@ function SidebarCoworkWorkspaceRowImpl({
       return deleteWorkEntry(entryId, item.id, {
         lockAfterArchive: options.mode === 'archive',
       })
-        .catch(() => {
-          // Delete failures should not break the sidebar.
-        })
+        .catch(() => {})
         .finally(() => {
           setRemovingEntryIds((current) => {
             const next = new Set(current);
@@ -1797,16 +1488,15 @@ function SidebarCoworkWorkspaceRowImpl({
   );
 
   const reportGroupError = (error: unknown): false => {
-    useGitHubStore
-      .getState()
-      .addToast(
-        error instanceof Error
-          ? error.message
-          : 'Group changes could not be saved. Try again.',
-        'error',
-        undefined,
-        { caught: error },
-      );
+    useGitHubStore.getState().addToast(
+      GROUP_CHANGE_FAILURE_MESSAGE,
+      'error',
+      undefined,
+      sidebarFailureMeta({
+        title: GROUP_CHANGE_FAILURE_TITLE,
+        caught: error,
+      }),
+    );
     return false;
   };
   const groupStore = useSidebarItemGroupsStore.getState();
@@ -2159,12 +1849,9 @@ function SidebarCoworkWorkspaceRowImpl({
       mode={entrySortMode}
       commands={groupCommands}
       unitLabel={unitLabel}
-      // A group kept past the cap for its selected chat opens the More page,
-      // where the rest of its chats are, instead of expanding past the cap.
       onRetainedGroupToggle={handleOpenArchivedOverview}
       rowGap="hairline"
       itemGap="hairline"
-      // A drag of a selected entry carries the whole selection.
       selectionCount={workEntryMultiSelect?.selection.count}
       isItemSelected={
         workEntryMultiSelect?.selection.active === true
@@ -2240,7 +1927,6 @@ function SidebarCoworkWorkspaceRowImpl({
   ): JSX.Element => {
     const isFlow = surface === 'flow';
     const isPinCopy = surface === 'pin-top' || surface === 'pin-bottom';
-    // Non-flow copies (slot or selected-item pin) suffix their automation ids.
     const testIdSuffix = isFlow ? '' : `-${surface}`;
     return (
       <SidebarCoworkHeader
@@ -2261,10 +1947,6 @@ function SidebarCoworkWorkspaceRowImpl({
             ? undefined
             : (event): void => setNodeRef(event.currentTarget)
         }
-        // The post-drag click-suppression guard stays off pin copies: they
-        // never start drags, and the guard can only be cleared by a fresh
-        // pointer-down on a drag surface — an armed guard would otherwise
-        // silently swallow the pinned header's next collapse-toggle click.
         onClickCapture={
           isPinCopy ? undefined : handleWorkspaceHeaderClickCapture
         }
@@ -2278,11 +1960,6 @@ function SidebarCoworkWorkspaceRowImpl({
         }}
         tabIndex={-1}
       >
-        {/* The icon doubles as the disclosure affordance: at rest only the
-            icon is visible (no chevron in the default state), and hovering or
-            focusing the row swaps it for the collapse chevron in place. A
-            plain click on the handle toggles; dragging (≥6px) still reorders,
-            and a post-drag click is suppressed by the header click-capture. */}
         {disableDrag || isPinCopy ? (
           <WorkspaceIconSlot aria-hidden="true">
             <WorkspaceIconDisclosureSwap
@@ -2355,7 +2032,6 @@ function SidebarCoworkWorkspaceRowImpl({
               aria-label={`Reload ${item.name}`}
               data-testid={`sidebar-cowork-project-${item.id}-reload${testIdSuffix}`}
               onClick={(event): void => {
-                // The header's background click toggles the row.
                 event.stopPropagation();
                 reloadProjects();
               }}
@@ -2366,8 +2042,6 @@ function SidebarCoworkWorkspaceRowImpl({
         )}
 
         {item.pinned === true && (
-          // Hidden while the hover actions overlay its pixels, like the
-          // code project header's pin.
           <div className="pr-1.5 empty:hidden">
             <SidebarPinnedBadge
               testId={`sidebar-cowork-project-${item.id}-pinned${testIdSuffix}`}
@@ -2376,11 +2050,6 @@ function SidebarCoworkWorkspaceRowImpl({
           </div>
         )}
 
-        {/* Inert at rest so the whole row still reads as one hover target,
-            then pointer-interactive once revealed so presses that land in
-            the gaps around the controls cannot fall through to the toggle
-            button beneath. `right-0 pr-1` keeps the icons where `right-1`
-            put them while extending the hit area to the row edge. */}
         <div
           data-workspace-header-actions="true"
           className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-0.5 group-hover/sidebar-item:pointer-events-auto group-focus-within/sidebar-item:pointer-events-auto"
@@ -2418,9 +2087,6 @@ function SidebarCoworkWorkspaceRowImpl({
     );
   };
 
-  // The rows on screen, in order, for the bulk selection: rows past the cap
-  // or inside a collapsed group are not rendered, so ranges and select-all
-  // never reach them.
   const renderedHoistedForSelection: readonly HoistedDesktopPinnedChat[] =
     workEntryMultiSelect === undefined
       ? []
@@ -2517,11 +2183,6 @@ function SidebarCoworkWorkspaceRowImpl({
           data-testid="workspace-drop-indicator"
         />
       )}
-      {/* Matches the code-workspace `SidebarSection` header treatment
-          (`sidebar-workspace-sticky-header z-30 bg-sidebar`): each header
-          pins below the sticky controls group while its own list scrolls —
-          cowork rows must not behave differently from git projects in the
-          unified list. */}
       {!hideWorkspaceHeader && (
         <Surface
           variant="rail"
@@ -2532,10 +2193,6 @@ function SidebarCoworkWorkspaceRowImpl({
         </Surface>
       )}
 
-      {/* Collapse exception: the active work entry row stays rendered, stuck
-          directly under the collapsed header. The wrapper carries
-          `data-sidebar-folder-content` so AppSidebar's rail-layout cache
-          still resolves it as this header's rows surface. */}
       {showsCollapsedSelectedEntry && (
         <div
           className="mt-px"
@@ -2580,16 +2237,6 @@ function SidebarCoworkWorkspaceRowImpl({
         </div>
       )}
 
-      {showsNoneFound && (
-        <div className="mt-px">
-          <SidebarNoneFoundRow
-            data-testid={`sidebar-cowork-project-${item.id}-empty`}
-            labelTestId={`sidebar-cowork-project-${item.id}-empty-label`}
-            label={emptyLabel}
-          />
-        </div>
-      )}
-
       {listsContent && (
         <SidebarFadePresence
           open={expanded}
@@ -2629,12 +2276,8 @@ function SidebarCoworkWorkspaceRowImpl({
                 workEntryMultiSelect?.selectMode !== true,
               )}
           </div>
-          {/* One More row: the chats past the cap and the archived and
-              deleted ones, all on the More page. */}
           <MoreRow
             count={
-              // A chat being archived or deleted counts once, as the
-              // removal, even before it leaves the live list.
               earlierChats.filter(
                 (chat) =>
                   !pendingArchivedEntries.some(
@@ -2647,7 +2290,6 @@ function SidebarCoworkWorkspaceRowImpl({
             }
             selected={
               morePageShown ||
-              // The legacy single-chat archive belongs to the active project.
               (isActiveOnChatPage && archiveOverlayChatId !== null)
             }
             onOpen={handleOpenArchivedOverview}
@@ -2707,13 +2349,10 @@ function SidebarCoworkWorkspaceRowImpl({
                 })}
                 onSelect={runContextMenuAction}
               />
-              {/* Unpin each Bot pinned here, while Bots show (CAN-8938). */}
               <DesktopBotsProjectUnpinMenuItems
                 projectId={item.id}
                 onSelect={runContextMenuAction}
               />
-              {/* Sorting is a pick of one mode, not a command: it stays a
-                    labelled group of checked choices below the actions. */}
               <SidebarSortMenuItems
                 mode={entrySortMode}
                 testIdPrefix="workspace-item-sort"

@@ -10,18 +10,6 @@ import type { WorkspaceManifestRepository } from '../w5/workspace-manifest-repos
 import { orderManifestKeys, projectItemFromManifest } from './cowork-provision';
 import type { CanopyJsonValue } from '@canopy/protocol/canopy-core';
 
-/*
- * CAN-9908 (`chat-project:create-from-template`): core-daemon's half of a
- * template or Blueprint install. `core.workspace.create` makes the empty
- * Cowork workspace; this commits what the template seeds into it (or, once
- * its packaged capabilities installed, completes the install) as the W5
- * single writer: the description, starter prompts and start page into the
- * manifest's `cowork` settings, the default plugin selections and the
- * template or Blueprint origin into the manifest, and the color into the
- * index entry, in one index-queued commit that keeps every field it does not
- * name. Electron main writes none of these files.
- */
-
 export interface CoworkTemplateInstallW5Deps {
   readonly index: Pick<StoredWorkspaceIndexRepository, 'update'>;
   readonly manifests: Pick<
@@ -64,10 +52,6 @@ function seededSettings(
   return next;
 }
 
-/**
- * Applies one seed or completion to an indexed Cowork workspace. Returns the
- * committed sidebar item; the caller writes a seed's instructions after.
- */
 export async function applyCoworkTemplateInstallInW5(
   deps: CoworkTemplateInstallW5Deps,
   params: CoreCoworkTemplateInstallApplyParams,
@@ -115,7 +99,6 @@ export async function applyCoworkTemplateInstallInW5(
             next.seededFromBlueprintExternalId = change.origin.externalId;
           }
         } else {
-          // Only the install this project records is completed.
           if (
             read.document.installedFromTemplateExternalId !== change.externalId
           )

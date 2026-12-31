@@ -14,14 +14,6 @@ import {
 } from '@canopy/core-runtime';
 import type { CoreIntegrationDispatcher } from '../../canopy-runtime/core-integration-adapter';
 
-/*
- * The desktop runtime as main composes it, for goldens that drive the Settings
- * credential validate projections (CAN-8608): the real `core.integration`
- * registration and desktop host, installed as main's runtime so callers
- * without an IPC event (App Advisor) reach it too.
- */
-
-/** A renderer's caller; each projection replaces the grants with its own. */
 export const DESKTOP_IPC_CALLER: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
   clientInstanceId: 'electron-web-contents:1',
@@ -30,17 +22,14 @@ export const DESKTOP_IPC_CALLER: CanopyCallerDescriptor = {
   grants: [],
 };
 
-/** One `core.integration.credential.validate` dispatch and how it settled. */
 export interface CredentialValidateRecord {
   readonly credentialKind: CoreIntegrationCredentialValidateParams['credentialKind'];
-  /** Whether the params carried a secret; never the secret itself. */
   readonly secretProvided: boolean;
   readonly grants: readonly string[];
   readonly settled:
     | { readonly result: CoreIntegrationCredentialValidateResult }
     | {
         readonly error: CanopyErrorPayload;
-        /** The host error the legacy channel surfaces, by class and message. */
         readonly runtimeCause: string | null;
       };
 }
@@ -52,10 +41,6 @@ function describeCause(cause: unknown): string | null {
     : typeof cause;
 }
 
-/**
- * Forwards to `inner` and records every validate dispatch's settlement, and
- * each rejection as thrown, stacks and causes included, in `thrown`.
- */
 export function recordCredentialValidations(
   inner: CoreIntegrationDispatcher,
   records: CredentialValidateRecord[],
@@ -109,23 +94,16 @@ export function recordCredentialValidations(
 }
 
 export interface DesktopCredentialRuntime {
-  /** The Settings handlers' runtime: the recording dispatcher and caller. */
   readonly settings: {
     readonly dispatcher: CoreIntegrationDispatcher;
     readonly resolveCaller: () => CanopyCallerDescriptor;
   };
-  /** The unrecorded desktop dispatcher, for direct canonical calls. */
   readonly dispatcher: CoreIntegrationDispatcher;
   readonly validations: CredentialValidateRecord[];
-  /** The validate rejections as thrown, for the redaction scans. */
   readonly rejections: unknown[];
   close(): Promise<void>;
 }
 
-/**
- * Composes the desktop runtime and installs it as main's. Imported on first
- * use, after the caller's module mocks, as main loads it.
- */
 export async function openDesktopCredentialRuntime(): Promise<DesktopCredentialRuntime> {
   const { createDesktopRuntime } =
     await import('../../canopy-runtime/desktop-runtime');

@@ -34,7 +34,6 @@ import {
   type LibraryProjectPlace,
 } from './libraryProjectPlace';
 
-/** What a Library row stands for, so an action reaches the right handler. */
 export type WorkflowLibraryTarget =
   | { readonly kind: 'automation'; readonly activity: ScheduledActivity }
   | { readonly kind: 'pipeline'; readonly pipeline: PipelineInfo }
@@ -44,32 +43,13 @@ export type WorkflowLibraryTarget =
     };
 
 export interface WorkflowLibraryData {
-  /** Every row of the current context, before search, filters and sort. */
   readonly rows: readonly WorkflowLibraryRow[];
   readonly targets: ReadonlyMap<string, WorkflowLibraryTarget>;
-  /** A share list failed, so shared rows may be missing. */
   readonly sharedLoadFailed: boolean;
-  /**
-   * The first load of the local lists, or of where the schedules run, has
-   * not finished. Rows wait for both, so none starts in Other schedules and
-   * then moves into a Bot's group. A failed target read ends the wait.
-   */
   readonly loading: boolean;
-  /**
-   * Every list the row count depends on has settled: the schedules, the
-   * local workflows, and each share list with all its pages (or its error,
-   * or no connected account). Until then the tab bar shows no count.
-   */
   readonly countReady: boolean;
-  /** Lists the shared automations again, such as after a failed load. */
   readonly refreshSharedAutomations: () => Promise<void>;
-  /** Where project pipelines are read from (CAN-965). */
   readonly projectPlace: LibraryProjectPlace;
-  /**
-   * Where each schedule runs, by activity id, with its project named; a
-   * schedule whose target is unknown has no entry. The Schedule lanes group
-   * by it.
-   */
   readonly runsInByActivityId: ReadonlyMap<string, WorkflowLibraryRunsIn>;
 }
 
@@ -80,7 +60,6 @@ function sharerOf(
   return { name: owner.name, isPerson: owner.type === 'user' };
 }
 
-/** The fields of a share list that say whether it has settled. */
 interface ShareListProgress {
   readonly cloudAccount: SharedCloudListState['cloudAccount'];
   readonly cloudLoading: boolean;
@@ -91,10 +70,6 @@ interface ShareListProgress {
   readonly error: string | null;
 }
 
-/**
- * A share list is done once its account has resolved and it is not
- * connected, has failed, or has loaded its last page.
- */
 function shareListSettled(list: ShareListProgress): boolean {
   if (list.cloudLoading) return false;
   if (!isCanopyCloudConnected(list.cloudAccount)) return true;
@@ -109,10 +84,6 @@ function shareListSettled(list: ShareListProgress): boolean {
 
 const NO_WORKFLOW_TARGETS: ReadonlyMap<string, WorkflowTarget> = new Map();
 
-/**
- * Where each automation runs, and whether that is known yet: `loading` until
- * the first reply, `failed` while the latest read failed, else `ok`.
- */
 export interface WorkflowTargetsRead {
   readonly targets: ReadonlyMap<string, WorkflowTarget>;
   readonly status: 'loading' | 'ok' | 'failed';
@@ -123,17 +94,6 @@ const TARGETS_LOADING: WorkflowTargetsRead = {
   status: 'loading',
 };
 
-/**
- * Where each automation runs (CAN-8107), by activity id, as main derives it
- * from the automation's steps. The automations store lists without targets
- * (its change broadcast carries none), so the Library reads them once per
- * list change through the same `automations.list`. The last map stays up
- * while the read for a changed list is in flight; a read that fails leaves
- * that list's rows a dash rather than an earlier list's targets, and a
- * response for a list no longer shown is dropped. Not `enabled`, nothing
- * is read. CAN-10513: with its status, so a Bot's Schedules tab tells "not
- * read yet" and "couldn't read" from "none"; `attempt` reads again.
- */
 export function useWorkflowTargetsRead(
   activities: readonly ScheduledActivity[],
   enabled = true,
@@ -156,7 +116,6 @@ export function useWorkflowTargetsRead(
         setRead({ targets: next, status: 'ok' });
       },
       () => {
-        // This list's targets are unknown: show dashes, not stale labels.
         if (live) setRead({ targets: NO_WORKFLOW_TARGETS, status: 'failed' });
       },
     );
@@ -167,7 +126,6 @@ export function useWorkflowTargetsRead(
   return enabled ? read : TARGETS_LOADING;
 }
 
-/** {@link useWorkflowTargetsRead}'s map alone. */
 export function useWorkflowTargets(
   activities: readonly ScheduledActivity[],
   enabled = true,
@@ -176,11 +134,6 @@ export function useWorkflowTargets(
   return enabled ? targets : NO_WORKFLOW_TARGETS;
 }
 
-/**
- * The desktop Library rows (CAN-3981): the automations and pipelines the page
- * already loads, the shares visible in the current context, and the execution
- * projection for a pipeline's Last run.
- */
 export function useWorkflowLibraryRows(
   pipelines: PipelinesPageListApi,
   automations: AutomationsPageBodyApi,
@@ -200,8 +153,6 @@ export function useWorkflowLibraryRows(
   const lastOpened = useWorkflowLastOpenedStore((state) => state.openedAt);
   const sharedAutomations = useSharedAutomationList();
 
-  // The tab bar counts the Library's rows on every tab, so the share lists
-  // load with the page, not with the Library tab.
   const automationSharesReady =
     isCanopyCloudConnected(sharedAutomations.cloudAccount) &&
     !sharedAutomations.loaded &&
@@ -223,8 +174,6 @@ export function useWorkflowLibraryRows(
     if (pipelineSharesReady) void refreshSharedPipelines();
   }, [pipelineSharesReady, refreshSharedPipelines]);
 
-  // The table counts and filters every share, so the later pages follow the
-  // first. A page that fails stops here and shows as a failed share list.
   const moreAutomationShares =
     sharedAutomations.loaded &&
     !sharedAutomations.loading &&
@@ -275,7 +224,6 @@ export function useWorkflowLibraryRows(
       if (runsIn !== undefined) runsInByActivityId.set(activity.id, runsIn);
     }
     const listedPipelines = [
-      // Curated starters stay in Marketplace.
       ...pipelines.pipelines.filter(
         (pipeline) => pipeline.source !== 'curated',
       ),
@@ -314,8 +262,6 @@ export function useWorkflowLibraryRows(
       ),
       recentRuns,
       pipelines: listedPipelines,
-      // Every context's automations: an owned pipeline folds even when its
-      // automation is listed elsewhere (CAN-4551).
       ownedPipelineIds: new Set(
         allActivities.flatMap((activity) =>
           activity.ownedPipeline ? [activity.ownedPipeline.pipelineId] : [],
@@ -323,17 +269,15 @@ export function useWorkflowLibraryRows(
       ),
       disabledPipelineIds: pipelines.disabledPipelineIds,
       executions,
-      sharedAutomations: shares.map(
-        (share): LibrarySharedAutomation => ({
-          remoteId: share.id,
-          name: share.name,
-          triggerKind: share.triggerKind,
-          actionType: share.actionType,
-          sharer: sharerOf(share.owner),
-          createdById: share.createdBy?.id,
-          updatedAt: share.updatedAt,
-        }),
-      ),
+      sharedAutomations: shares.map((share): LibrarySharedAutomation => ({
+        remoteId: share.id,
+        name: share.name,
+        triggerKind: share.triggerKind,
+        actionType: share.actionType,
+        sharer: sharerOf(share.owner),
+        createdById: share.createdBy?.id,
+        updatedAt: share.updatedAt,
+      })),
       now,
       currentProjectId: pipelines.projectId,
       ...(currentWorktreeName && projectCwd

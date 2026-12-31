@@ -14,25 +14,10 @@ import {
   type VaultSubkeys,
 } from './vault-keys';
 
-/*
- * A family's custody record (CAN-10265 CF-0b, r6 §6 C′, q-15 "a"): one CAS'd
- * record per family in its `slot_migration_v1:<family>` journal row (CAN-8407),
- * committed in the same store transaction as the family's put or delete
- * intent. It holds the custody, its fence, and the put intent that wrote it
- * (the only one whose entry commit it admits) and whether a seed or a set
- * made that put. A delete or clear where there is no record leaves a fixed
- * marker instead ({@link VAULT_FAMILY_CLEARED}). It keeps no use receipt: q-16
- * "b" drops the use check for every family, whose custody-switch leg
- * (CAN-4736 for the PAT) deletes the legacy file, with no backup, once its
- * migration works. A deletion state would be a new codec version, which this
- * build reads as unavailable.
- */
-
 export type VaultFamilyCustody = 'mirror' | 'owned';
 
 export interface VaultFamilyCustodyFence {
   readonly source: { readonly brandId: string; readonly build: string };
-  /** The entry revision the bound put commits. */
   readonly pin: VaultSecretPin;
   readonly legacyGeneration: string;
 }
@@ -41,41 +26,23 @@ export interface VaultFamilyCustodyRecord {
   readonly version: 1;
   readonly vaultId: string;
   readonly family: string;
-  /** One past the record it replaced; the first record is 1. */
   readonly revision: number;
   readonly custody: VaultFamilyCustody;
   readonly fence: VaultFamilyCustodyFence;
-  /**
-   * The idempotency key of the put whose intent wrote this record: only that
-   * intent commits the pin, so a retried older intent at the same revision
-   * never does.
-   */
   readonly intent: string;
-  /**
-   * Which write wrote it: a seed may replace only a seed's own failed
-   * create, never the placeholder a failed set left.
-   */
   readonly by: VaultFamilyCustodyWriter;
 }
 
 export type VaultFamilyCustodyWriter = 'seed' | 'set';
 
-/**
- * What a clear or delete leaves where there was no record (q-6): never a
- * custody record, so it authorizes nothing and reads as no record. It only
- * tells a create-only seed the family was cleared; forging it can block a
- * seed, as deleting the entry already could.
- */
 export const VAULT_FAMILY_CLEARED = 'cleared';
 
 export type VaultFamilyJournalRead =
-  /** `stored` is the raw record, the value every bound write CASes on. */
   | {
       readonly kind: 'read';
       readonly stored: string | null;
       readonly record: VaultFamilyCustodyRecord | null;
     }
-  /** A record exists, but the vault key is not held to verify it. */
   | { readonly kind: 'locked'; readonly stored: string };
 
 export type VaultFamilyJournalBinding =
@@ -87,62 +54,25 @@ export type VaultFamilyJournalBinding =
       readonly legacyGeneration: string;
       readonly by: VaultFamilyCustodyWriter;
     }
-  /**
-   * A delete fences on the CAS itself and keeps the record, or writes the
-   * cleared marker where there was none, so the family never reads unwritten.
-   */
   | { readonly kind: 'delete'; readonly expected: string | null };
 
-/**
- * The `legacyGeneration` an owned family's own save binds (CAN-10610): never
- * hex, so it never equals a legacy file's SHA-256 generation. Stable.
- */
 export const VAULT_FAMILY_OWNED_PUT_GENERATION = 'owned-put';
 
 export interface VaultFamilyJournal {
   readonly family: string;
-  /**
-   * Throws {@link VaultFamilyCustodyError} when the record or its format
-   * marker is missing, unknown or malformed, or the record fails its MAC.
-   */
   read(): VaultFamilyJournalRead;
-  /** {@link read} of a value {@link readStored} returned, so both name one record. */
   decode(stored: string | null): VaultFamilyJournalRead;
-  /**
-   * The raw rows as a CAS value, unverified: a delete's CAS needs no key, and
-   * a malformed marker still yields one, so clear and set can replace it.
-   */
   readStored(): string | null;
-  /**
-   * A clear with nothing left to delete: true only while the rows are still
-   * `expected`, writing {@link VAULT_FAMILY_CLEARED} where they were absent;
-   * false when a write moved them first. Needs no key.
-   */
   markCleared(expected: string | null): boolean;
-  /**
-   * Binds the put or delete `write` makes under `idempotencyKey`: its intent
-   * commits only while the record is still `binding.expected`, and a put's
-   * commits the record naming its pin in the same transaction.
-   */
   bind<T>(
     idempotencyKey: string,
     binding: VaultFamilyJournalBinding,
     write: () => Promise<T>,
   ): Promise<T>;
-  /**
-   * The write path's seam, called synchronously inside put and delete. Every
-   * write of the family must be bound; an unbound one throws, so it is
-   * refused before acceptance.
-   */
   bindIntent(
     this: void,
     draft: VaultIntentDraft,
   ): VaultMigrationUpdate | undefined;
-  /**
-   * The commit seam, run inside each entry commit's transaction: a put of
-   * this family commits only the pin its record names, under the intent that
-   * wrote it. Any other family's commit is admitted.
-   */
   admitsCommit(
     this: void,
     intent: VaultStoredIntent,
@@ -179,7 +109,6 @@ function text(value: unknown, max = 4096): string {
   return value;
 }
 
-/** Validates a record for one vault and family; anything else is invalid. */
 export function vaultFamilyCustodyRecord(
   value: unknown,
   vaultId: string,
@@ -200,7 +129,6 @@ export function vaultFamilyCustodyRecord(
   const pin = VaultSecretPinSchema.safeParse(fence.pin);
   const intent = row.intent;
   if (
-    // The put path's idempotency key bounds.
     !isWellFormedText(intent) ||
     intent.length < 1 ||
     intent.length > 512 ||
@@ -236,7 +164,6 @@ export function vaultFamilyCustodyRecord(
 }
 
 function mac(keys: VaultSubkeys, payload: string, family: string): Buffer {
-  // Its own domain: a custody record never authenticates as a migration journal.
   const domain = `canopy/vault/family-custody/v1\0${family}\0`;
   return withVaultSubkey(keys, 'receipt', (key) =>
     createHmac('sha256', key).update(domain).update(payload, 'utf8').digest(),
@@ -284,7 +211,6 @@ export function decodeVaultFamilyCustody(
   }
 }
 
-/** Trusted composition only: the family's custody journal over the store. */
 export function createVaultFamilyJournal(
   store: VaultStore,
   family: string,
@@ -299,10 +225,6 @@ export function createVaultFamilyJournal(
       ? held
       : null;
   }
-  /**
-   * Reopens a store an uncertain commit faulted first, as the write path's
-   * own recovery would, so set and clear are not refused until a restart.
-   */
   function snapshot(): string | null {
     if (store.state === 'faulted') store.reopen();
     return store.readMigrationSnapshot(family);
@@ -310,7 +232,6 @@ export function createVaultFamilyJournal(
   function decode(stored: string | null): VaultFamilyJournalRead {
     if (stored === null || stored === VAULT_FAMILY_CLEARED)
       return { kind: 'read', stored, record: null };
-    // A malformed or unknown format marker is unavailable, key or not.
     const record = vaultMigrationSnapshotRecord(stored);
     if (record === null) return invalid();
     const held = heldKeys();
@@ -326,8 +247,6 @@ export function createVaultFamilyJournal(
     read: () => decode(snapshot()),
     decode,
     readStored: snapshot,
-    // An unchanged record is only compared: a no-op transaction can still
-    // fail on a busy or faulting store and refuse a clear that changed nothing.
     markCleared: (expected) =>
       expected === null
         ? store.writeMigrationJournal({
@@ -363,8 +282,6 @@ export function createVaultFamilyJournal(
         };
       const held = heldKeys();
       if (held === null) return invalid();
-      // The authority decides whether to replace a record it can't read; the
-      // raw-bytes CAS still fences it, and the count restarts.
       let previous: VaultFamilyCustodyRecord | null = null;
       const record =
         stored === null ? null : vaultMigrationSnapshotRecord(stored);

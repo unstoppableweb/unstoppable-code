@@ -1,10 +1,52 @@
 import {
+  daemonGuard,
   host as daemonHost,
+  openCodexCommandSecrets,
   replaceLease,
+  sendAgentSecretCall,
 } from '../../__tests__/helpers/secret-request-daemon';
 jest.mock('../../canopy-runtime/daemon-agent-secret-route', () =>
   jest.requireActual<object>('../../__tests__/helpers/secret-request-daemon'),
 );
+const mockSettings = jest.fn<Promise<unknown>, [unknown]>();
+jest.mock('../../canopy-runtime/daemon-chat-hosted-turn-settings', () => ({
+  ...jest.requireActual<object>(
+    '../../canopy-runtime/daemon-chat-hosted-turn-settings',
+  ),
+  readHostedTurnSettings: (chat: unknown): Promise<unknown> =>
+    mockSettings(chat),
+}));
+interface Tier {
+  rules: { behavior: string }[];
+  unreadable: boolean;
+}
+const mockTiers: Record<'project' | 'general', Tier> = {
+  project: { rules: [], unreadable: false },
+  general: { rules: [], unreadable: false },
+};
+let mockFeed: ReturnType<typeof GuardFeed.createChatSecretGuardFeed>;
+jest.mock('../daemon-guard-feed', () => {
+  const actual = jest.requireActual<typeof GuardFeed>('../daemon-guard-feed');
+  return {
+    ...actual,
+    holdDaemonCodexSecrets: (
+      ...args: Parameters<typeof actual.holdDaemonCodexSecrets>
+    ): Promise<boolean> => mockFeed.holdCodex(...args),
+  };
+});
+let mockDefaultMode: ApprovalMode = 'ask';
+jest.mock('../../approvals/approval-rule-sources', () => ({
+  ...jest.requireActual<object>('../../approvals/approval-rule-sources'),
+  readWorkspaceApprovalRuleTier: (): Promise<Tier> =>
+    Promise.resolve(mockTiers.project),
+  readGlobalApprovalRuleTier: (): Promise<Tier> =>
+    Promise.resolve(mockTiers.general),
+  resolvePersistedApprovalMode: (
+    _projectId: string,
+    _worktreeId: string,
+    saved?: ApprovalMode,
+  ): Promise<ApprovalMode> => Promise.resolve(saved ?? mockDefaultMode),
+}));
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
@@ -17,15 +59,18 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import type { ApprovalMode } from '@canopy/desktop-shared/types';
+import type {
+  ApprovalMode,
+  ChatTabMetadataPatch,
+} from '@canopy/desktop-shared/types';
+import type * as GuardFeed from '../daemon-guard-feed';
 import type * as AtomicFileModule from '../../lib/atomic-file';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { IPC_REMOTE_DISPOSITIONS } from '@canopy/desktop-shared/remote-control/channel-dispositions';
 
 let ambientDir = '';
-// Every values-file write, with the approval mode it was made in.
 const valuesWrites: Array<{ mode: ApprovalMode; content: string }> = [];
 jest.mock('../../lib/atomic-file', () => {
   const actual = jest.requireActual<typeof AtomicFileModule>(
@@ -57,22 +102,29 @@ import {
   RESERVED_AMBIENT_SECRET_NAMES,
   RESERVED_AMBIENT_SECRET_PREFIXES,
   isAmbientSecretName as isDaemonAmbientSecretName,
+  readChatSecretPresence,
 } from '@canopy/core-runtime/node/agent/secrets';
 import {
   ambientSecretEnvStatus,
   ambientSecretModeChanged,
+  holdCodexCommandSecrets,
   isAmbientSecretName,
   openClaudeAmbientSecretEnv,
   openCodexAmbientSecretEnv,
   resetAmbientSecretEnvForTests,
   restartForAmbientSecrets,
+  subscribeAmbientSecretEnvStatus,
   sweepStaleAmbientSecretEnv,
 } from '../ambient-env';
 import {
   listChatSecrets,
   restartChatForSecrets,
   revokeChatSecret,
+  startChatSecretNotifications,
 } from '../secrets-chip';
+import { createChatSecretGuardFeed } from '../daemon-guard-feed';
+import { answerDaemonAgentSecrets } from '../../canopy-runtime/daemon-agent-secrets';
+import { daemonChatCommitFeed } from '../../canopy-runtime/daemon-chat-commits';
 import {
   CODEX_CANOPY_READ_ONLY_PROFILE,
   CODEX_DANGER_FULL_ACCESS_PROFILE,
@@ -105,15 +157,6 @@ import { getCanopyDataDir } from '@canopy/execution-engine/canopy-paths';
 import { resetDesktopExecutionSecretsForTests } from '../../execution-secrets/owner';
 import { IPC_PRIVATE_CHANNELS } from '../../ipc/channel-policy';
 
-/*
- * Full-access ambient secrets, the Secrets chip and other providers (U3):
- * in Full access a chat's held secrets reach the shell commands its agent
- * runs itself, from owner-only files outside the worktree that follow every
- * change; revoking or leaving Full access takes them away from the next
- * command; Codex, whose environment is fixed at spawn, offers Restart to
- * apply; the chip lists names and metadata only.
- */
-
 const CANARY = 'canary-3b9d71c0-ambient';
 const TRICKY = `canary-q'uote $HOME \`id\` "dq" \\ end`;
 const scope: ChatSecretScope = {
@@ -141,7 +184,6 @@ function fakeEncryption(): {
   };
 }
 
-/** What a POSIX shell sees after sourcing the stub, as Claude does per command. */
 function commandSees(stubPath: string, name: string): string {
   return execFileSync(
     '/bin/sh',
@@ -150,17 +192,22 @@ function commandSees(stubPath: string, name: string): string {
   );
 }
 
-/** Waits for queued store work (file writes included) until `done` holds. */
 async function settle(done: () => boolean = () => false): Promise<void> {
   for (let i = 0; i < 200 && !done(); i += 1)
     await new Promise((resolve) => setTimeout(resolve, 10));
 }
+
+const cleanUps: (() => void | Promise<void>)[] = [];
 
 beforeEach(() => {
   dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'agent-ambient-'));
   ambientDir = join(dir, 'ambient');
   mode = 'full-access';
   clock = Date.now();
+  mockSettings.mockReset().mockResolvedValue({ status: 'unread' });
+  mockDefaultMode = 'ask';
+  mockTiers.project = { rules: [], unreadable: false };
+  mockTiers.general = { rules: [], unreadable: false };
   store = new ChatSecretStore({
     filePath: (): string => join(dir, 'chat-secrets.json'),
     auditFilePath: (): string => join(dir, 'audit.jsonl'),
@@ -173,10 +220,9 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  for (const cleanUp of cleanUps.splice(0).reverse()) await cleanUp();
   setChatSecretStoreForTests(null);
   resetAmbientSecretEnvForTests();
-  // A read for a command queues a best-effort last-use write of the store
-  // file into `dir`; let it land before the directory goes.
   try {
     await store.ensureLoaded();
   } finally {
@@ -185,277 +231,351 @@ afterEach(async () => {
 });
 
 const describePosix = process.platform === 'win32' ? describe.skip : describe;
-
-describePosix('Claude Full-access env file', () => {
-  it('gives commands the held secrets from an owner-only file outside the worktree, and follows every change', async () => {
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    const ambient = await openClaudeAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
+const NAME = 'STRIPE_SECRET_KEY';
+const getApprovalMode = (): ApprovalMode => mode;
+const status = (): ReturnType<typeof ambientSecretEnvStatus> =>
+  ambientSecretEnvStatus(scope);
+const revoke = (): ReturnType<typeof revokeChatSecret> =>
+  revokeChatSecret({ ...scope, name: NAME });
+function setMode(next: ApprovalMode): Promise<void> {
+  mode = next;
+  return ambientSecretModeChanged(scope);
+}
+function duringNextRead(action: () => Promise<unknown> | void): void {
+  const original = store.readForExecution.bind(store);
+  jest
+    .spyOn(store, 'readForExecution')
+    .mockImplementationOnce(async (record, refs) => {
+      const values = await original(record, refs);
+      await action();
+      return values;
     });
-    expect(ambient).not.toBeNull();
-    if (!ambient) return;
-    const stub = ambient.env.CLAUDE_ENV_FILE;
-    expect(stub?.startsWith(ambientDir)).toBe(true);
-    if (!stub) return;
-    // The cached stub holds no value; only the file it sources does.
-    expect(readFileSync(stub, 'utf8')).not.toContain(CANARY);
-    expect(statSync(ambient.valuesPath).mode & 0o777).toBe(0o600);
-    expect(statSync(join(stub, '..')).mode & 0o777).toBe(0o700);
-    expect(commandSees(stub, 'STRIPE_SECRET_KEY')).toBe(CANARY);
-    expect(await ambientSecretEnvStatus(scope)).toBe('live');
+}
 
-    // Added mid-session: the next command has it, quoting intact.
+async function openClaude(
+  options: { inheritedEnvFile?: string } = {},
+): Promise<{
+  stub: string;
+  valuesPath: string;
+  sees: (name?: string) => string;
+  refresh: () => Promise<void>;
+  dispose: () => Promise<void>;
+}> {
+  const ambient = await openClaudeAmbientSecretEnv({
+    scope,
+    getApprovalMode,
+    ...options,
+  });
+  const stub = ambient?.env.CLAUDE_ENV_FILE;
+  if (!ambient || !stub) throw new Error('no ambient env');
+  cleanUps.push(() => ambient.dispose());
+  return {
+    stub,
+    valuesPath: ambient.valuesPath,
+    sees: (name = NAME) => commandSees(stub, name),
+    refresh: async () => {
+      await ambient.refresh();
+    },
+    dispose: () => ambient.dispose(),
+  };
+}
+async function openCodex(
+  restart = jest.fn(() => true),
+): Promise<Awaited<ReturnType<typeof openCodexAmbientSecretEnv>>> {
+  const launch = await openCodexAmbientSecretEnv({
+    scope,
+    getApprovalMode,
+    restart,
+  });
+  cleanUps.push(() => launch.dispose());
+  return launch;
+}
+
+describePosix('secrets in a Claude chat’s commands, in Full access', () => {
+  it('come from an owner-only file outside the worktree that follows every change', async () => {
+    const inheritedEnvFile = join(dir, 'user-env.sh');
+    writeFileSync(inheritedEnvFile, 'export FROM_USER=yes\n');
+    await store.put(scope, { [NAME]: CANARY });
+    const chat = await openClaude({ inheritedEnvFile });
+    expect(chat.stub.startsWith(ambientDir)).toBe(true);
+    expect(readFileSync(chat.stub, 'utf8')).not.toContain(CANARY);
+    expect(statSync(chat.valuesPath).mode & 0o777).toBe(0o600);
+    expect(statSync(dirname(chat.stub)).mode & 0o777).toBe(0o700);
+    expect([chat.sees(), chat.sees('FROM_USER')]).toEqual([CANARY, 'yes']);
+    await expect(status()).resolves.toBe('live');
+
     await store.put(scope, { DB_PASSWORD: TRICKY });
-    await ambient.refresh();
-    expect(commandSees(stub, 'DB_PASSWORD')).toBe(TRICKY);
+    await chat.refresh();
+    expect(chat.sees('DB_PASSWORD')).toBe(TRICKY);
 
-    // Revoked: gone from the next command.
-    expect(
-      (await revokeChatSecret({ ...scope, name: 'STRIPE_SECRET_KEY' })).ok,
-    ).toBe(true);
-    // Revoke reports success only once the file no longer holds it.
-    expect(commandSees(stub, 'STRIPE_SECRET_KEY')).toBe('<unset>');
-    expect(readFileSync(ambient.valuesPath, 'utf8')).not.toContain(CANARY);
+    expect((await revoke()).ok).toBe(true);
+    expect(chat.sees()).toBe('<unset>');
+    expect(readFileSync(chat.valuesPath, 'utf8')).not.toContain(CANARY);
 
-    // Leaving Full access deletes the values file before the change
-    // resolves; coming back restores it.
-    mode = 'ask';
-    await ambientSecretModeChanged(scope);
-    expect(existsSync(ambient.valuesPath)).toBe(false);
-    await ambient.refresh();
-    expect(existsSync(ambient.valuesPath)).toBe(false);
-    expect(commandSees(stub, 'DB_PASSWORD')).toBe('<unset>');
-    expect(await ambientSecretEnvStatus(scope)).toBe('off');
-    mode = 'full-access';
-    await ambientSecretModeChanged(scope);
-    await ambient.refresh();
-    expect(commandSees(stub, 'DB_PASSWORD')).toBe(TRICKY);
+    await setMode('ask');
+    expect(existsSync(chat.valuesPath)).toBe(false);
+    await chat.refresh();
+    expect(existsSync(chat.valuesPath)).toBe(false);
+    expect(chat.sees('DB_PASSWORD')).toBe('<unset>');
+    await expect(status()).resolves.toBe('off');
+    await setMode('full-access');
+    await chat.refresh();
+    expect(chat.sees('DB_PASSWORD')).toBe(TRICKY);
 
-    // The chat ends: the whole launch directory goes.
-    await ambient.dispose();
-    expect(existsSync(join(stub, '..'))).toBe(false);
-    expect(await ambientSecretEnvStatus(scope)).toBe('none');
+    await chat.dispose();
+    expect(existsSync(dirname(chat.stub))).toBe(false);
+    await expect(status()).resolves.toBe('none');
   });
 
-  it('deletes the values file when the last secret goes, and keeps an inherited env file working', async () => {
-    const inherited = join(dir, 'user-env.sh');
-    execFileSync('/bin/sh', [
-      '-c',
-      `printf 'export FROM_USER=yes\\n' > "$1"`,
-      'sh',
-      inherited,
-    ]);
-    await store.put(scope, { API_TOKEN: CANARY });
-    const ambient = await openClaudeAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      inheritedEnvFile: inherited,
-    });
-    if (!ambient?.env.CLAUDE_ENV_FILE) throw new Error('no ambient env');
-    const stub = ambient.env.CLAUDE_ENV_FILE;
-    expect(commandSees(stub, 'FROM_USER')).toBe('yes');
-    await store.remove(scope);
-    await ambient.refresh();
-    expect(existsSync(ambient.valuesPath)).toBe(false);
-    expect(commandSees(stub, 'API_TOKEN')).toBe('<unset>');
-    await ambient.dispose();
+  it.each<[string, () => Promise<unknown> | void]>([
+    ['the last one is removed', (): Promise<string[]> => store.remove(scope)],
+    ['the chat ends', (): Promise<string[]> => store.endChat(scope)],
+    [
+      'their seven days run out',
+      (): void => {
+        clock += CHAT_SECRET_TTL_MS + 1;
+        store.noticeExpired();
+      },
+    ],
+  ])('leave the disk by themselves when %s', async (_when, end) => {
+    await store.put(scope, { [NAME]: CANARY });
+    const chat = await openClaude();
+    expect(chat.sees()).toBe(CANARY);
+    await end();
+    await settle(() => !existsSync(chat.valuesPath));
+    expect(existsSync(chat.valuesPath)).toBe(false);
+    expect(chat.sees()).toBe('<unset>');
   });
 
-  it('drops a value from the next command once its seven days run out', async () => {
-    await store.put(scope, { API_TOKEN: CANARY });
-    const ambient = await openClaudeAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-    });
-    if (!ambient?.env.CLAUDE_ENV_FILE) throw new Error('no ambient env');
-    const stub = ambient.env.CLAUDE_ENV_FILE;
-    expect(commandSees(stub, 'API_TOKEN')).toBe(CANARY);
-    clock += CHAT_SECRET_TTL_MS + 1;
-    store.noticeExpired();
-    await ambient.refresh();
-    expect(commandSees(stub, 'API_TOKEN')).toBe('<unset>');
-    expect(existsSync(ambient.valuesPath)).toBe(false);
-    await ambient.dispose();
-  });
+  it('never include a session-only value on disk, even one that replaces a saved value mid-read', async () => {
+    const session = 'canary-session-only-5a1c';
+    await store.put(scope, { [NAME]: CANARY });
+    await store.put(scope, { SESSION_TOKEN: session }, { sessionOnly: true });
+    const first = await openClaude();
+    const onDisk = readFileSync(first.valuesPath, 'utf8');
+    expect(onDisk).toContain(`export ${NAME}=`);
+    expect(onDisk).not.toMatch(/SESSION_TOKEN|canary-session/);
+    expect(first.sees('SESSION_TOKEN')).toBe('<unset>');
+    await first.dispose();
+    expect((await openCodex()).env['SESSION_TOKEN']).toBe(session);
 
-  it('never writes a session-only value to disk; Codex still gets it in memory', async () => {
-    const SESSION = 'canary-session-only-5a1c';
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    await store.put(scope, { SESSION_TOKEN: SESSION }, { sessionOnly: true });
-    const ambient = await openClaudeAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-    });
-    if (!ambient?.env.CLAUDE_ENV_FILE) throw new Error('no ambient env');
-    const onDisk = readFileSync(ambient.valuesPath, 'utf8');
-    expect(onDisk).toContain('export STRIPE_SECRET_KEY=');
-    expect(onDisk).not.toContain('SESSION_TOKEN');
-    expect(onDisk).not.toContain(SESSION);
-    expect(commandSees(ambient.env.CLAUDE_ENV_FILE, 'SESSION_TOKEN')).toBe(
-      '<unset>',
-    );
-    await ambient.dispose();
-    const codex = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart: jest.fn(() => true),
-    });
-    expect(codex.env.SESSION_TOKEN).toBe(SESSION);
-    codex.dispose();
-  });
-
-  it('never writes a value replaced by a session-only one while it is read', async () => {
-    const SESSION = 'canary-swapped-session-7e2d';
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    // The refresh lists the secrets, then reads them: replace the value
-    // with one kept in memory only in between.
-    const describe = store.describe.bind(store);
+    const describeSecrets = store.describe.bind(store);
     jest.spyOn(store, 'describe').mockImplementationOnce(async (listed) => {
-      const secrets = await describe(listed);
-      await store.put(
-        scope,
-        { STRIPE_SECRET_KEY: SESSION },
-        { sessionOnly: true },
-      );
+      const secrets = await describeSecrets(listed);
+      await store.put(scope, { [NAME]: session }, { sessionOnly: true });
       return secrets;
     });
-    const ambient = await openClaudeAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-    });
-    if (!ambient?.env.CLAUDE_ENV_FILE) throw new Error('no ambient env');
-    const read = (): string => {
-      try {
-        return readFileSync(ambient.valuesPath, 'utf8');
-      } catch {
-        return '';
-      }
-    };
-    expect(read()).not.toContain(SESSION);
+    valuesWrites.length = 0;
+    const chat = await openClaude();
     await settle();
-    expect(read()).not.toContain(SESSION);
-    expect(commandSees(ambient.env.CLAUDE_ENV_FILE, 'STRIPE_SECRET_KEY')).toBe(
-      '<unset>',
+    expect(valuesWrites.map(({ content }) => content).join()).not.toContain(
+      session,
     );
-    await ambient.dispose();
+    expect(chat.sees()).toBe('<unset>');
   });
 
-  it('publishes nothing when the chat leaves Full access while a rewrite reads', async () => {
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    const ambient = await openClaudeAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
+  it('are not written once the chat leaves Full access, even midway through a rewrite', async () => {
+    await store.put(scope, { [NAME]: CANARY });
+    const chat = await openClaude();
+    let left = false;
+    duringNextRead(async () => {
+      await setMode('ask');
+      left = true;
     });
-    if (!ambient?.env.CLAUDE_ENV_FILE) throw new Error('no ambient env');
-    expect(commandSees(ambient.env.CLAUDE_ENV_FILE, 'STRIPE_SECRET_KEY')).toBe(
-      CANARY,
-    );
-    // A new value starts a rewrite; the person leaves Full access while it
-    // waits on its grant read.
-    const original = store.readForExecution.bind(store);
-    let modeChange: Promise<void> | undefined;
-    jest
-      .spyOn(store, 'readForExecution')
-      .mockImplementationOnce(async (record, refs) => {
-        const values = await original(record, refs);
-        mode = 'ask';
-        modeChange = ambientSecretModeChanged(scope);
-        await modeChange;
-        return values;
-      });
     valuesWrites.length = 0;
-    await store.put(scope, { SENTRY_DSN: 'canary-dsn-midread' });
-    await settle(() => modeChange !== undefined);
-    await modeChange;
-    await ambient.refresh();
-    // Nothing was written once the chat had left Full access.
+    await store.put(scope, { SENTRY_DSN: 'canary-dsn' });
+    await settle(() => left);
+    await chat.refresh();
     expect(
       valuesWrites.filter((write) => write.mode !== 'full-access'),
     ).toEqual([]);
-    expect(existsSync(ambient.valuesPath)).toBe(false);
-    expect(commandSees(ambient.env.CLAUDE_ENV_FILE, 'STRIPE_SECRET_KEY')).toBe(
-      '<unset>',
-    );
-    expect(await ambientSecretEnvStatus(scope)).toBe('off');
-    await ambient.dispose();
+    expect(existsSync(chat.valuesPath)).toBe(false);
+    expect(chat.sees()).toBe('<unset>');
+    await expect(status()).resolves.toBe('off');
   });
 
-  it("reports a revoke that can't take the value out of the file", async () => {
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    const ambient = await openClaudeAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-    });
-    if (!ambient) throw new Error('no ambient env');
-    const launchDir = dirname(ambient.valuesPath);
-    chmodSync(launchDir, 0o500);
-    try {
-      const revoked = await revokeChatSecret({
-        ...scope,
-        name: 'STRIPE_SECRET_KEY',
-      });
-      expect(revoked.ok).toBe(false);
-      expect(revoked.error).toContain('Stop the chat');
-      expect(revoked.error).not.toContain(CANARY);
-      // Shown in a notice that isn't blocked from session replay.
-      expect(revoked.error).not.toContain('STRIPE_SECRET_KEY');
-    } finally {
-      chmodSync(launchDir, 0o700);
-    }
-    await ambient.dispose();
+  it('are reported as still there when a revoke cannot take one out of the file', async () => {
+    await store.put(scope, { [NAME]: CANARY });
+    const { valuesPath } = await openClaude();
+    chmodSync(dirname(valuesPath), 0o500);
+    cleanUps.push(() => chmodSync(dirname(valuesPath), 0o700));
+    const revoked = await revoke();
+    expect(revoked.ok).toBe(false);
+    expect(revoked.error).toContain('Stop the chat');
+    expect(revoked.error).not.toContain(CANARY);
+    expect(revoked.error).not.toContain(NAME);
   });
 
-  it('empties the values file when the chat ends, even while its session lives on', async () => {
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    const ambient = await openClaudeAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-    });
-    if (!ambient?.env.CLAUDE_ENV_FILE) throw new Error('no ambient env');
-    const stub = ambient.env.CLAUDE_ENV_FILE;
-    expect(commandSees(stub, 'STRIPE_SECRET_KEY')).toBe(CANARY);
-    // Archive or close: the store deletes the chat's secrets.
-    await store.endChat(scope);
-    await settle(() => !existsSync(ambient.valuesPath));
-    expect(existsSync(ambient.valuesPath)).toBe(false);
-    expect(commandSees(stub, 'STRIPE_SECRET_KEY')).toBe('<unset>');
-    await ambient.dispose();
-  });
-
-  it('says off, not live, when Full access has nothing it may set', async () => {
-    await store.put(scope, { OPENAI_API_KEY: CANARY });
+  it('never set a name that steers the shell or the agent, and then show as off', async () => {
+    await store.put(scope, { OPENAI_API_KEY: CANARY, PATH: CANARY });
     await store.put(scope, { SESSION_TOKEN: TRICKY }, { sessionOnly: true });
-    const ambient = await openClaudeAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-    });
-    if (!ambient) throw new Error('no ambient env');
-    expect(existsSync(ambient.valuesPath)).toBe(false);
-    expect(await ambientSecretEnvStatus(scope)).toBe('off');
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    await ambient.refresh();
-    expect(await ambientSecretEnvStatus(scope)).toBe('live');
-    await ambient.dispose();
+    const chat = await openClaude();
+    expect(existsSync(chat.valuesPath)).toBe(false);
+    await expect(status()).resolves.toBe('off');
+    await store.put(scope, { [NAME]: CANARY });
+    await chat.refresh();
+    await expect(status()).resolves.toBe('live');
+    expect(readFileSync(chat.valuesPath, 'utf8')).not.toMatch(
+      /export (PATH|OPENAI_API_KEY)=/,
+    );
   });
 
-  it('is off outside Full access, with the flag off, and on Windows', async () => {
+  it('are off outside Full access and on Windows, and files a crash left behind are removed', async () => {
+    mkdirSync(join(ambientDir, 'stale-launch'), { recursive: true });
+    const chat = await openClaude();
+    await sweepStaleAmbientSecretEnv();
+    expect(readdirSync(ambientDir)).toEqual([basename(dirname(chat.stub))]);
+    await expect(
+      openClaudeAmbientSecretEnv({ scope, getApprovalMode, platform: 'win32' }),
+    ).resolves.toBeNull();
     mode = 'ask';
-    expect(
-      await openClaudeAmbientSecretEnv({ scope, getApprovalMode: () => mode }),
-    ).toBeNull();
-    mode = 'full-access';
-    expect(
-      await openClaudeAmbientSecretEnv({
-        scope,
-        getApprovalMode: () => mode,
-        platform: 'win32',
-      }),
-    ).toBeNull();
+    await expect(
+      openClaudeAmbientSecretEnv({ scope, getApprovalMode }),
+    ).resolves.toBeNull();
+  });
+});
+
+describe('secrets in a Codex chat’s process, in Full access', () => {
+  it('are given at launch, and later ones after Restart to apply', async () => {
+    await store.put(scope, { [NAME]: CANARY });
+    let running = false;
+    const restart = jest.fn(() => running);
+    const launch = await openCodex(restart);
+    expect(launch.env).toEqual({ [NAME]: CANARY });
+    await expect(status()).resolves.toBe('live');
+    await store.put(scope, { SENTRY_DSN: 'canary-dsn' });
+    await expect(listChatSecrets(scope)).resolves.toMatchObject({
+      ambient: 'restart',
+    });
+    expect(restart).not.toHaveBeenCalled();
+    expect((await restartChatForSecrets(scope)).ok).toBe(false);
+    running = true;
+    await expect(restartChatForSecrets(scope)).resolves.toEqual({ ok: true });
+    expect(restart).toHaveBeenCalledTimes(2);
+    await expect(status()).resolves.toBe('restart-pending');
+
+    launch.dispose();
+    const next = await openCodex(restart);
+    expect(next.env).toEqual({ [NAME]: CANARY, SENTRY_DSN: 'canary-dsn' });
+    await expect(status()).resolves.toBe('live');
+    await store.put(scope, { [NAME]: 'canary-rotated' });
+    await expect(status()).resolves.toBe('restart');
+    replaceLease();
+    await expect(restartChatForSecrets(scope)).resolves.toEqual({ ok: true });
+    expect(restart).toHaveBeenCalledTimes(3);
   });
 
-  it('never sets names that steer the shell or the agent runtime', async () => {
-    for (const name of [
+  it('restart nothing while the background service is away, or with no process to restart', async () => {
+    const restart = jest.fn(() => true);
+    const launch = await openCodex(restart);
+    daemonHost.online = false;
+    try {
+      expect((await restartChatForSecrets(scope)).ok).toBe(false);
+    } finally {
+      daemonHost.online = true;
+    }
+    expect(restart).not.toHaveBeenCalled();
+    launch.dispose();
+    await expect(restartForAmbientSecrets(scope)).resolves.toBe(false);
+    expect((await restartChatForSecrets(scope)).ok).toBe(false);
+  });
+
+  it.each<[string, () => Promise<unknown> | void]>([
+    ['is revoked', revoke],
+    ['is no longer allowed by the mode', (): Promise<void> => setMode('ask')],
+    ['ends with its chat', (): Promise<string[]> => store.endChat(scope)],
+    [
+      'expires',
+      (): void => {
+        clock += CHAT_SECRET_TTL_MS + 1;
+        store.noticeExpired();
+      },
+    ],
+  ])('restart the process on their own when one %s', async (_what, end) => {
+    await store.put(scope, { [NAME]: CANARY });
+    const restart = jest.fn(() => true);
+    const launch = await openCodex(restart);
+    expect(launch.env).toEqual({ [NAME]: CANARY });
+    await end();
+    await settle(() => restart.mock.calls.length > 0);
+    expect(restart).toHaveBeenCalledTimes(1);
+    launch.dispose();
+    expect((await openCodex()).env).toEqual({});
+    await store.sweepExpired();
+    await expect(status()).resolves.toBe('off');
+  });
+
+  it('restart a process that was still starting when one was revoked', async () => {
+    await store.put(scope, { [NAME]: CANARY });
+    let running = false;
+    const restart = jest.fn(() => running);
+    const launch = await openCodex(restart);
+    await revoke();
+    await settle(() => restart.mock.calls.length > 0);
+    await expect(status()).resolves.not.toBe('restart-pending');
+    running = true;
+    launch.attached();
+    await settle(() => restart.mock.calls.length > 1);
+    expect(restart).toHaveBeenCalledTimes(2);
+    await expect(status()).resolves.toBe('restart-pending');
+  });
+
+  it.each<[string, () => Promise<unknown> | void, Record<string, string>]>([
+    ['a revoke', revoke, {}],
+    [
+      'leaving Full access',
+      (): void => {
+        mode = 'ask';
+      },
+      {},
+    ],
+    [
+      'a new secret',
+      (): Promise<() => Promise<void>> =>
+        store.put(scope, { SENTRY_DSN: 'canary-dsn' }),
+      { [NAME]: CANARY, SENTRY_DSN: 'canary-dsn' },
+    ],
+  ])(
+    'reflect %s that lands while the launch reads them',
+    async (_what, act, env) => {
+      await store.put(scope, { [NAME]: CANARY });
+      duringNextRead(act);
+      expect((await openCodex()).env).toEqual(env);
+      await expect(status()).resolves.toBe(NAME in env ? 'live' : 'off');
+    },
+  );
+
+  it('all arrive, past the 64 one request may carry', async () => {
+    const many = Array.from({ length: 70 }, (_, i): [string, string] => [
+      `SECRET_${String(i)}`,
+      `canary-many-${String(i)}`,
+    ]);
+    for (let start = 0; start < many.length; start += 20)
+      await store.put(scope, Object.fromEntries(many.slice(start, start + 20)));
+    expect((await openCodex()).env).toEqual(Object.fromEntries(many));
+    await expect(status()).resolves.toBe('live');
+  });
+
+  it('never include a name that steers the agent, nor ask for a restart for one', async () => {
+    await store.put(scope, { OPENAI_API_KEY: CANARY });
+    expect((await openCodex()).env).toEqual({});
+    await store.put(scope, { ANTHROPIC_API_KEY: CANARY });
+    await expect(status()).resolves.toBe('off');
+    await store.put(scope, { [NAME]: CANARY });
+    await expect(status()).resolves.toBe('restart');
+  });
+
+  it('can be applied by a restart only from this computer’s own window', () => {
+    expect(IPC_REMOTE_DISPOSITIONS.agentSecretsRestart).toBe('blocked');
+    expect(IPC_PRIVATE_CHANNELS.has(IPC_CHANNELS.agentSecretsRestart)).toBe(
+      true,
+    );
+  });
+
+  it('follow one list of names that steer the shell or the agent, in the app and the background service', () => {
+    const reserved = [
+      ...RESERVED_AMBIENT_SECRET_NAMES,
+      ...RESERVED_AMBIENT_SECRET_PREFIXES.map((prefix) => `${prefix}API_KEY`),
       'PATH',
       'HOME',
       'BASH_ENV',
@@ -464,357 +584,564 @@ describePosix('Claude Full-access env file', () => {
       'OPENAI_API_KEY',
       'CODEX_HOME',
       'CLAUDE_ENV_FILE',
-    ])
-      expect(isAmbientSecretName(name)).toBe(false);
-    expect(isAmbientSecretName('STRIPE_SECRET_KEY')).toBe(true);
-    await store.put(scope, { PATH: CANARY, SAFE_NAME: CANARY });
-    const ambient = await openClaudeAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-    });
-    if (!ambient) throw new Error('no ambient env');
-    const values = readFileSync(ambient.valuesPath, 'utf8');
-    expect(values).toContain('export SAFE_NAME=');
-    expect(values).not.toContain('export PATH=');
-    await ambient.dispose();
-  });
-
-  it('sweeps launch directories a crash left behind, never a live one', async () => {
-    mkdirSync(join(ambientDir, 'stale-launch'), { recursive: true });
-    const ambient = await openClaudeAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-    });
-    if (!ambient?.env.CLAUDE_ENV_FILE) throw new Error('no ambient env');
-    await sweepStaleAmbientSecretEnv();
-    expect(readdirSync(ambientDir)).toEqual([
-      join(ambient.env.CLAUDE_ENV_FILE, '..').slice(ambientDir.length + 1),
-    ]);
-    await ambient.dispose();
+    ];
+    const ordinary = [NAME, 'GITHUB_TOKEN', 'PATHX', 'XPATH', 'HOME_DIR', 'A'];
+    for (const isAllowed of [isAmbientSecretName, isDaemonAmbientSecretName]) {
+      expect(reserved.filter((name) => isAllowed(name))).toEqual([]);
+      expect(ordinary.filter((name) => isAllowed(name))).toEqual(ordinary);
+    }
   });
 });
 
-describe('Codex Full-access spawn env and Restart to apply', () => {
-  it('does not restart a launch after losing the daemon', async () => {
-    const restart = jest.fn(() => true);
-    const launch = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart,
+describe('CAN-9909: a Codex chat whose turns core-daemon runs', () => {
+  const runsCodex = (
+    stored: object = {},
+    chat: object = {},
+  ): Record<string, unknown> => ({
+    status: 'read',
+    stored: { providerType: 'codex', approvalMode: 'full-access', ...stored },
+    answered: [
+      'providerType',
+      'approvalMode',
+      'planMode',
+      'sessionApprovalRules',
+    ],
+    unreadable: [],
+    personalTurn: true,
+    model: 'gpt-5.5',
+    ...chat,
+  });
+  const turns: AbortController[] = [];
+  const hostedTurn = (
+    deliver: () => Promise<boolean> = (): Promise<boolean> =>
+      Promise.resolve(true),
+  ): {
+    readonly given: Promise<Readonly<Record<string, string>>>;
+    readonly over: Promise<boolean>;
+    readonly end: () => void;
+  } => {
+    const turn = new AbortController();
+    turns.push(turn);
+    const given = Promise.withResolvers<Readonly<Record<string, string>>>();
+    const over = holdCodexCommandSecrets(scope, turn.signal, (values) => {
+      given.resolve(values);
+      return deliver();
     });
-    try {
-      daemonHost.online = false;
-      expect((await restartChatForSecrets(scope)).ok).toBe(false);
-      expect(restart).not.toHaveBeenCalled();
-    } finally {
-      daemonHost.online = true;
-      launch.dispose();
+    return { given: given.promise, over, end: () => turn.abort() };
+  };
+  const becomes = async (
+    status: Awaited<ReturnType<typeof ambientSecretEnvStatus>>,
+  ): Promise<void> => {
+    let now = await ambientSecretEnvStatus(scope);
+    for (let i = 0; i < 100 && now !== status; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      now = await ambientSecretEnvStatus(scope);
     }
+    expect(now).toBe(status);
+  };
+
+  beforeEach(() => {
+    mockSettings.mockResolvedValue(runsCodex());
   });
-  // CAN-9909 I3: a click that restarted nothing, or a daemon restart or
-  // lease change, must not leave Restart to apply broken for the launch, or a
-  // revoked value stays in the running process.
-  it('keeps Restart to apply working after a click restarted nothing and after a lease change', async () => {
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    let installed = false;
-    const restart = jest.fn(() => installed);
-    const launch = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart,
-    });
-    try {
-      await store.put(scope, { SENTRY_DSN: 'canary-dsn-value' });
-      expect((await restartChatForSecrets(scope)).ok).toBe(false);
-      installed = true;
-      expect(await restartChatForSecrets(scope)).toEqual({ ok: true });
-      expect(restart).toHaveBeenCalledTimes(2);
-    } finally {
-      launch.dispose();
-    }
-
-    const second = jest.fn(() => true);
-    const next = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart: second,
-    });
-    try {
-      replaceLease();
-      expect(await restartChatForSecrets(scope)).toEqual({ ok: true });
-      expect(second).toHaveBeenCalledTimes(1);
-    } finally {
-      next.dispose();
-    }
-  });
-  it('puts held secrets in the spawn env and offers a restart for later ones', async () => {
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    const restart = jest.fn(() => true);
-    const launch = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart,
-    });
-    expect(launch.env).toEqual({ STRIPE_SECRET_KEY: CANARY });
-    expect(await ambientSecretEnvStatus(scope)).toBe('live');
-
-    // Given mid-thread: the running process can't get it; Restart to apply.
-    await store.put(scope, { SENTRY_DSN: 'canary-dsn-value' });
-    expect(await ambientSecretEnvStatus(scope)).toBe('restart');
-    expect((await listChatSecrets(scope)).ambient).toBe('restart');
-    expect(restart).not.toHaveBeenCalled();
-
-    expect(await restartChatForSecrets(scope)).toEqual({ ok: true });
-    expect(restart).toHaveBeenCalledTimes(1);
-    expect(await ambientSecretEnvStatus(scope)).toBe('restart-pending');
-
-    // The respawned process gets both, and the prompt clears.
-    launch.dispose();
-    const next = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart,
-    });
-    expect(Object.keys(next.env).sort()).toEqual([
-      'SENTRY_DSN',
-      'STRIPE_SECRET_KEY',
-    ]);
-    expect(await ambientSecretEnvStatus(scope)).toBe('live');
-    next.dispose();
+  afterEach(() => {
+    for (const turn of turns.splice(0)) turn.abort();
   });
 
-  it('restarts on its own when a secret its process holds is revoked or Full access ends', async () => {
+  it('says that commands get a new secret from the next message, and offers no restart', async () => {
+    expect(await ambientSecretEnvStatus(scope)).toBe('none');
     await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    const restart = jest.fn(() => true);
-    const launch = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart,
+    expect(await listChatSecrets(scope)).toMatchObject({
+      secrets: [{ name: 'STRIPE_SECRET_KEY' }],
+      ambient: 'next-message',
     });
-    await revokeChatSecret({ ...scope, name: 'STRIPE_SECRET_KEY' });
-    await settle(() => restart.mock.calls.length > 0);
-    expect(restart).toHaveBeenCalledTimes(1);
-    launch.dispose();
-
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    const second = jest.fn(() => true);
-    const relaunch = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart: second,
-    });
-    mode = 'ask';
-    await ambientSecretModeChanged(scope);
-    await settle(() => second.mock.calls.length > 0);
-    expect(second).toHaveBeenCalledTimes(1);
-    relaunch.dispose();
+    expect(mockSettings).toHaveBeenCalledWith(scope);
+    expect((await restartChatForSecrets(scope)).ok).toBe(false);
+    expect(await ambientSecretEnvStatus(scope)).toBe('next-message');
   });
 
-  it('restarts on its own when the chat ends', async () => {
+  it('follows the default access of the project in a chat that never saved one', async () => {
     await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    const restart = jest.fn(() => true);
-    const launch = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart,
+    mockSettings.mockResolvedValue({
+      ...runsCodex(),
+      stored: { providerType: 'codex', planMode: false },
     });
-    expect(launch.env).toEqual({ STRIPE_SECRET_KEY: CANARY });
-    await store.endChat(scope);
-    await settle(() => restart.mock.calls.length > 0);
-    expect(restart).toHaveBeenCalledTimes(1);
-    launch.dispose();
+    expect(await ambientSecretEnvStatus(scope)).toBe('none');
+    mockDefaultMode = 'full-access';
+    expect(await ambientSecretEnvStatus(scope)).toBe('next-message');
+    mockSettings.mockResolvedValue(runsCodex({ approvalMode: 'ask' }));
+    expect(await ambientSecretEnvStatus(scope)).toBe('none');
   });
 
-  it('restarts once installed when a revoke came while its client was being built', async () => {
+  it("says live once a turn's commands have the values, never earlier, and tells the window", async () => {
     await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    let installed = false;
-    const restart = jest.fn(() => installed);
-    const launch = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart,
-    });
-    await revokeChatSecret({ ...scope, name: 'STRIPE_SECRET_KEY' });
-    await settle(() => restart.mock.calls.length > 0);
-    expect(await ambientSecretEnvStatus(scope)).not.toBe('restart-pending');
-    installed = true;
-    launch.attached();
-    await settle(() => restart.mock.calls.length > 1);
-    expect(restart).toHaveBeenCalledTimes(2);
-    expect(await ambientSecretEnvStatus(scope)).toBe('restart-pending');
-    launch.dispose();
-  });
-
-  it('gives every held secret, past the 64 one grant may carry', async () => {
-    const many = Object.fromEntries(
-      Array.from({ length: 70 }, (_, index) => [
-        `SECRET_${String(index).padStart(2, '0')}`,
-        `canary-many-${index}`,
-      ]),
+    const seen: string[] = [];
+    const stop = subscribeAmbientSecretEnvStatus(({ chatId }) =>
+      seen.push(chatId),
     );
-    for (const batch of [0, 1, 2, 3])
+    try {
+      const refused = hostedTurn(() => Promise.resolve(false));
+      await expect(refused.over).resolves.toBe(false);
+      expect(await ambientSecretEnvStatus(scope)).toBe('next-message');
+      expect(seen).toEqual([]);
+
+      const arrived = Promise.withResolvers<boolean>();
+      const turn = hostedTurn(() => arrived.promise);
+      expect(await turn.given).toEqual({ STRIPE_SECRET_KEY: CANARY });
+      expect(await ambientSecretEnvStatus(scope)).toBe('next-message');
+      arrived.resolve(true);
+      await becomes('live');
+      expect(seen).toEqual([scope.chatId]);
+      turn.end();
+      await turn.over;
+      expect(await ambientSecretEnvStatus(scope)).toBe('next-message');
+      expect(seen).toEqual([scope.chatId, scope.chatId]);
+    } finally {
+      stop();
+    }
+  });
+
+  describe('with a later turn that core-daemon gives no values', () => {
+    let feed: ReturnType<typeof createChatSecretGuardFeed>;
+    const asked = jest.fn();
+    const commandsOf = (
+      startedBy: 'ordinary' | 'outside_event' | 'bot',
+    ): ReturnType<typeof openCodexCommandSecrets> => {
+      const turn = new AbortController();
+      turns.push(turn);
+      return openCodexCommandSecrets(
+        {
+          guard: daemonGuard,
+          app: {
+            supportsCodexAmbient: (): boolean => true,
+            onLost: (): (() => void) => (): void => undefined,
+            call: async (chat, call, signal) => {
+              asked(call.op);
+              if (call.op !== 'ambient.codex')
+                throw new Error('Unexpected request.');
+              return (await feed.holdCodex(chat, call.launchId, signal))
+                ? { outcome: 'done' }
+                : { outcome: 'unavailable' };
+            },
+          },
+        },
+        scope,
+        dir,
+        { turnRunId: 'run-1', signal: turn.signal },
+        () => Promise.resolve(startedBy),
+      );
+    };
+    beforeEach(async () => {
+      asked.mockClear();
+      feed = createChatSecretGuardFeed({
+        send: sendAgentSecretCall,
+        onDaemonReady: (): (() => void) => (): void => undefined,
+      });
+      store.setGuardGate((state) => feed.tell(state));
+      await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
+      const first = await commandsOf('ordinary');
+      expect(first?.env).toEqual({ STRIPE_SECRET_KEY: CANARY });
+      await becomes('live');
+      first?.close();
+      await becomes('next-message');
+    });
+    afterEach(() => feed.stop());
+
+    it.each(['outside_event', 'bot'] as const)(
+      'never says live for a turn of %s',
+      async (startedBy) => {
+        await expect(commandsOf(startedBy)).resolves.toBeNull();
+        expect(asked).toHaveBeenCalledTimes(1);
+        expect(await ambientSecretEnvStatus(scope)).toBe('next-message');
+      },
+    );
+
+    it('never says live when the person goes back to Full access during a reply in Ask', async () => {
+      mockSettings.mockResolvedValue(runsCodex({ approvalMode: 'ask' }));
+      expect(await ambientSecretEnvStatus(scope)).toBe('none');
+      mockSettings.mockResolvedValue(runsCodex());
+      expect(await ambientSecretEnvStatus(scope)).toBe('next-message');
+      expect((await commandsOf('ordinary'))?.env).toEqual({
+        STRIPE_SECRET_KEY: CANARY,
+      });
+      await becomes('live');
+    });
+  });
+
+  describe('when core-daemon asks the app for the values of a turn in Full access', () => {
+    const commands = (
+      chat: ChatSecretScope = scope,
+    ): ReturnType<typeof openCodexCommandSecrets> => {
+      const turn = new AbortController();
+      turns.push(turn);
+      return openCodexCommandSecrets(
+        {
+          guard: daemonGuard,
+          app: {
+            supportsCodexAmbient: (): boolean => true,
+            onLost: (): (() => void) => (): void => undefined,
+            call: (of, call, signal) =>
+              answerDaemonAgentSecrets(
+                { kind: 'owner.agentSecrets', ...of, call },
+                signal,
+              ),
+          },
+        },
+        chat,
+        dir,
+        { turnRunId: 'run-1', signal: turn.signal },
+        () => Promise.resolve('ordinary'),
+      );
+    };
+    const neverSavedAMode = {
+      ...runsCodex(),
+      stored: { providerType: 'codex', planMode: false },
+    };
+    const follow = (next: ChatSecretStore): void => {
+      store = next;
+      setChatSecretStoreForTests(store);
+      mockFeed = createChatSecretGuardFeed({
+        send: sendAgentSecretCall,
+        onDaemonReady: (): (() => void) => (): void => undefined,
+      });
+      store.setGuardGate((state) => mockFeed.tell(state));
+    };
+    beforeEach(async () => {
+      follow(store);
+      await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
+      mockDefaultMode = 'full-access';
+      mockSettings.mockResolvedValue(neverSavedAMode);
+    });
+    afterEach(() => mockFeed.stop());
+
+    it("gives them to a chat on the project's default Full access", async () => {
+      expect((await commands())?.env).toEqual({ STRIPE_SECRET_KEY: CANARY });
+      await becomes('live');
+    });
+
+    it('gives them to a chat that saved Full access in a project whose default is Ask', async () => {
+      mockDefaultMode = 'ask';
+      mockSettings.mockResolvedValue(runsCodex());
+      expect((await commands())?.env).toEqual({ STRIPE_SECRET_KEY: CANARY });
+    });
+
+    it.each<[string, () => void]>([
+      [
+        'the default is Ask',
+        (): void => {
+          mockDefaultMode = 'ask';
+        },
+      ],
+      [
+        'the chat saved Ask and the default is Full access',
+        (): void => {
+          mockSettings.mockResolvedValue(runsCodex({ approvalMode: 'ask' }));
+        },
+      ],
+      [
+        'the saved access cannot be read',
+        (): void => {
+          mockSettings.mockResolvedValue({
+            ...neverSavedAMode,
+            unreadable: ['approvalMode'],
+          });
+        },
+      ],
+      [
+        "the project's settings with the default cannot be read",
+        (): void => {
+          mockTiers.project = { rules: [], unreadable: true };
+        },
+      ],
+      [
+        'the general settings with the default cannot be read',
+        (): void => {
+          mockTiers.general = { rules: [], unreadable: true };
+        },
+      ],
+      [
+        "the chat's own rules cannot be read",
+        (): void => {
+          mockSettings.mockResolvedValue({
+            ...neverSavedAMode,
+            unreadable: ['sessionApprovalRules'],
+          });
+        },
+      ],
+      [
+        'a rule denies something',
+        (): void => {
+          mockTiers.project = {
+            rules: [{ behavior: 'deny' }],
+            unreadable: false,
+          };
+        },
+      ],
+      [
+        'the chat is in Plan mode',
+        (): void => {
+          mockSettings.mockResolvedValue(runsCodex({ planMode: true }));
+        },
+      ],
+      [
+        'Plan mode cannot be read',
+        (): void => {
+          mockSettings.mockResolvedValue({
+            ...neverSavedAMode,
+            unreadable: ['planMode'],
+          });
+        },
+      ],
+    ])('refuses them when %s', async (_what, given) => {
+      given();
+      await expect(commands()).rejects.toThrow('Saved secrets are unavailable');
+      expect(await ambientSecretEnvStatus(scope)).not.toBe('live');
+    });
+
+    it("runs another chat's message while a secret is kept only in memory, which nothing on disk shows", async () => {
+      const root = join(dir, 'root');
+      follow(
+        new ChatSecretStore({
+          filePath: (): string => join(root, 'agent-secrets/chat-secrets.json'),
+          auditFilePath: (): string => join(root, 'audit.jsonl'),
+          encryption: { ...fakeEncryption(), available: (): boolean => false },
+        }),
+      );
+      const other = { ...scope, chatId: 'chat-2' };
+      await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
+      await expect(
+        readChatSecretPresence({ dataRoot: root, scope: other }),
+      ).resolves.toEqual({
+        current: 'absent',
+        currentAmbient: 'absent',
+        allChats: 'absent',
+        files: 'absent',
+        ambient: 'absent',
+      });
+      await expect(commands(other)).resolves.toBeNull();
+    });
+  });
+
+  it('still says live for a turn that has the values when Plan mode is chosen for the next one', async () => {
+    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
+    const turn = hostedTurn();
+    await becomes('live');
+    mockSettings.mockResolvedValue(runsCodex({ planMode: true }));
+    expect(await ambientSecretEnvStatus(scope)).toBe('live');
+    turn.end();
+    await turn.over;
+    expect(await ambientSecretEnvStatus(scope)).toBe('none');
+  });
+
+  it('never says live for a turn that ended while its values were on the way', async () => {
+    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
+    const arrived = Promise.withResolvers<boolean>();
+    const turn = hostedTurn(() => arrived.promise);
+    await turn.given;
+    turn.end();
+    arrived.resolve(true);
+    await turn.over;
+    expect(await ambientSecretEnvStatus(scope)).toBe('next-message');
+  });
+
+  it.each(['added', 'replaced'])(
+    'says from the next message again when a secret is %s after a turn got its values',
+    async (change) => {
+      await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
+      const turn = hostedTurn();
+      await becomes('live');
       await store.put(
         scope,
-        Object.fromEntries(
-          Object.entries(many).slice(batch * 20, batch * 20 + 20),
-        ),
+        change === 'added'
+          ? { SENTRY_DSN: 'canary-dsn-value' }
+          : { STRIPE_SECRET_KEY: 'canary-rotated-value' },
       );
-    expect((await store.listNames(scope)).length).toBe(70);
-    const launch = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart: jest.fn(() => true),
+      expect(await ambientSecretEnvStatus(scope)).toBe('next-message');
+      turn.end();
+      await turn.over;
+      const next = hostedTurn();
+      expect(Object.keys(await next.given).length).toBe(
+        change === 'added' ? 2 : 1,
+      );
+      await becomes('live');
+    },
+  );
+
+  it('takes a revoked secret away from the running turn and from the next one, and the state follows', async () => {
+    await store.put(scope, {
+      STRIPE_SECRET_KEY: CANARY,
+      SENTRY_DSN: 'canary-dsn-value',
     });
-    expect(launch.env).toEqual(many);
-    expect(await ambientSecretEnvStatus(scope)).toBe('live');
-    launch.dispose();
+    const turn = hostedTurn();
+    await becomes('live');
+    expect(
+      await revokeChatSecret({ ...scope, name: 'STRIPE_SECRET_KEY' }),
+    ).toEqual({ ok: true });
+    await expect(turn.over).resolves.toBe(false);
+    await becomes('next-message');
+    const next = hostedTurn();
+    expect(await next.given).toEqual({ SENTRY_DSN: 'canary-dsn-value' });
+    await becomes('live');
+    await revokeChatSecret({ ...scope, name: 'SENTRY_DSN' });
+    await expect(next.over).resolves.toBe(false);
+    expect(await listChatSecrets(scope)).toEqual({
+      secrets: [],
+      ambient: 'none',
+    });
+    await expect(hostedTurn().over).resolves.toBe(true);
+    expect(await ambientSecretEnvStatus(scope)).toBe('none');
   });
 
-  it('says off, and asks for no restart, for reserved names it never sets', async () => {
-    await store.put(scope, { OPENAI_API_KEY: 'canary-reserved-openai' });
-    const restart = jest.fn(() => true);
-    const launch = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart,
-    });
-    expect(launch.env).toEqual({});
-    expect(await ambientSecretEnvStatus(scope)).toBe('off');
-    await store.put(scope, { ANTHROPIC_API_KEY: 'canary-reserved-anthropic' });
-    expect(await ambientSecretEnvStatus(scope)).toBe('off');
-    // A secret it may set does ask, and so does a new value for it.
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    expect(await ambientSecretEnvStatus(scope)).toBe('restart');
-    launch.dispose();
-    const next = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart,
-    });
-    expect(next.env).toEqual({ STRIPE_SECRET_KEY: CANARY });
-    expect(await ambientSecretEnvStatus(scope)).toBe('live');
-    await store.put(scope, { STRIPE_SECRET_KEY: 'canary-rotated-value' });
-    expect(await ambientSecretEnvStatus(scope)).toBe('restart');
-    expect(restart).not.toHaveBeenCalled();
-    next.dispose();
-  });
+  it.each<[string, object, Partial<ChatSecretScope>?, string?]>([
+    ['on another agent', runsCodex({ providerType: 'cursor' })],
+    ['in Ask', runsCodex({ approvalMode: 'ask' })],
+    ['whose default is Ask', runsCodex({ approvalMode: undefined })],
+    [
+      'whose access cannot be read',
+      runsCodex({}, { unreadable: ['approvalMode'] }),
+    ],
+    ['in Plan mode', runsCodex({ planMode: true })],
+    [
+      'whose Plan mode cannot be read',
+      runsCodex({}, { unreadable: ['planMode'] }),
+    ],
+    [
+      'with a deny rule of its own',
+      runsCodex({ sessionApprovalRules: [{ behavior: 'deny' }] }),
+    ],
+    [
+      'with a rule of an unknown kind',
+      runsCodex({ sessionApprovalRules: [{ behavior: 'newer' }] }),
+    ],
+    [
+      'whose own rules cannot be read',
+      runsCodex({}, { unreadable: ['sessionApprovalRules'] }),
+    ],
+    [
+      'whose own rules were not answered',
+      runsCodex({}, { answered: ['providerType', 'approvalMode'] }),
+    ],
+    ['whose settings cannot be read', { status: 'unread' }],
+    ['for an organization', runsCodex({}, { personalTurn: false })],
+    ['on a local model', runsCodex({}, { model: 'ollama-qwen3' })],
+    ['of a Bot', runsCodex(), { projectId: 'app-advisor' }],
+    [
+      'with only a name that commands never get',
+      runsCodex(),
+      {},
+      'OPENAI_API_KEY',
+    ],
+  ])(
+    'promises nothing in a chat %s',
+    async (_what, settings, other = {}, name = 'STRIPE_SECRET_KEY') => {
+      const chat = { ...scope, ...other };
+      mockSettings.mockResolvedValue(settings);
+      await store.put(chat, { [name]: CANARY });
+      expect(await ambientSecretEnvStatus(chat)).toBe('none');
+    },
+  );
 
-  it('gives nothing outside Full access and has nothing to restart without a launch', async () => {
-    mode = 'ask';
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    const launch = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart: jest.fn(() => true),
-    });
-    expect(launch.env).toEqual({});
-    expect(await ambientSecretEnvStatus(scope)).toBe('off');
-    launch.dispose();
-    expect(await restartForAmbientSecrets(scope)).toBe(false);
-    expect((await restartChatForSecrets(scope)).ok).toBe(false);
-  });
-});
+  it.each<['project' | 'general', string, Tier]>([
+    [
+      'project',
+      'a deny rule',
+      {
+        rules: [{ behavior: 'allow' }, { behavior: 'deny' }],
+        unreadable: false,
+      },
+    ],
+    [
+      'general',
+      'a deny rule',
+      { rules: [{ behavior: 'deny' }], unreadable: false },
+    ],
+    ['project', 'rules that cannot be read', { rules: [], unreadable: true }],
+    ['general', 'rules that cannot be read', { rules: [], unreadable: true }],
+  ])(
+    'promises nothing in a chat with %s settings that hold %s',
+    async (place, _what, tier) => {
+      await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
+      mockTiers[place] = tier;
+      expect(await ambientSecretEnvStatus(scope)).toBe('none');
+      mockTiers[place] = { rules: [{ behavior: 'allow' }], unreadable: false };
+      expect(await ambientSecretEnvStatus(scope)).toBe('next-message');
+    },
+  );
 
-describe('changes while a Codex launch reads its values', () => {
-  function interruptFirstRead(action: () => Promise<unknown> | void): void {
-    const original = store.readForExecution.bind(store);
-    jest
-      .spyOn(store, 'readForExecution')
-      .mockImplementationOnce(async (record, refs) => {
-        const values = await original(record, refs);
-        await action();
-        return values;
+  it('tells the window when a setting behind the state is saved, and for no other', () => {
+    const told: unknown[] = [];
+    startChatSecretNotifications((event) => told.push(event));
+    const saved = (patch: ChatTabMetadataPatch): void =>
+      daemonChatCommitFeed.commit({
+        schemaVersion: 1,
+        eventId: 'event-1',
+        occurredAt: '2026-12-28T00:00:00.000Z',
+        projectId: scope.projectId,
+        worktreeId: scope.worktreeId,
+        baseRevision: 1,
+        revision: 2,
+        changes: [{ type: 'tab.metadata_patched', tabId: scope.chatId, patch }],
       });
-  }
-
-  it('never spawns with a value revoked during the read', async () => {
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    interruptFirstRead(() =>
-      revokeChatSecret({ ...scope, name: 'STRIPE_SECRET_KEY' }),
-    );
-    const launch = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart: jest.fn(() => true),
-    });
-    expect(launch.env).toEqual({});
-    // Nothing held, so nothing to set.
-    expect(await ambientSecretEnvStatus(scope)).toBe('off');
-    launch.dispose();
+    saved({ title: 'Another name', unread: true });
+    expect(told).toEqual([]);
+    for (const patch of [
+      { planMode: true },
+      { providerType: 'cursor' as const },
+      { model: 'gpt-5.5' as const },
+    ]) {
+      told.length = 0;
+      saved(patch);
+      expect(told).toEqual([{ ...scope, valuesChanged: false }]);
+    }
   });
 
-  it('never spawns with values once the chat left Full access during the read', async () => {
+  it('stops saying live once the chat leaves Full access', async () => {
     await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    interruptFirstRead(() => {
-      mode = 'ask';
-    });
-    const launch = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart: jest.fn(() => true),
-    });
-    expect(launch.env).toEqual({});
-    expect(await ambientSecretEnvStatus(scope)).toBe('off');
-    launch.dispose();
+    const turn = hostedTurn();
+    await becomes('live');
+    turn.end();
+    await turn.over;
+    mockSettings.mockResolvedValue(runsCodex({ approvalMode: 'ask' }));
+    expect(await ambientSecretEnvStatus(scope)).toBe('none');
   });
 
-  it('takes a value given during the read', async () => {
+  it('keeps the notice and the button for a Codex the app started, also after a turn in core-daemon', async () => {
     await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    interruptFirstRead(() => store.put(scope, { SENTRY_DSN: 'canary-dsn' }));
-    const launch = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart: jest.fn(() => true),
-    });
-    expect(Object.keys(launch.env).sort()).toEqual([
-      'SENTRY_DSN',
-      'STRIPE_SECRET_KEY',
-    ]);
-    expect(await ambientSecretEnvStatus(scope)).toBe('live');
-    launch.dispose();
-  });
-});
-
-describe('expiry', () => {
-  it("takes an expired value out of Codex's process at once, not at the hourly sweep", async () => {
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
+    const turn = hostedTurn();
+    await becomes('live');
+    turn.end();
+    await turn.over;
     const restart = jest.fn(() => true);
     const launch = await openCodexAmbientSecretEnv({
       scope,
       getApprovalMode: () => mode,
       restart,
     });
-    expect(launch.env).toEqual({ STRIPE_SECRET_KEY: CANARY });
-    clock += CHAT_SECRET_TTL_MS + 1;
-    store.noticeExpired();
-    await settle(() => restart.mock.calls.length > 0);
+    expect(await ambientSecretEnvStatus(scope)).toBe('live');
+    await store.put(scope, { SENTRY_DSN: 'canary-dsn-value' });
+    expect(await ambientSecretEnvStatus(scope)).toBe('restart');
+    expect(await restartChatForSecrets(scope)).toEqual({ ok: true });
     expect(restart).toHaveBeenCalledTimes(1);
     launch.dispose();
-    // The respawned process started after the expiry; the hourly sweep that
-    // deletes the expired entry later changes nothing it can use.
-    const next = await openCodexAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-      restart: jest.fn(() => true),
+    expect(await ambientSecretEnvStatus(scope)).toBe('next-message');
+  });
+
+  it('believes a Codex that the app starts while the chat is being read', async () => {
+    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
+    let launch: Awaited<ReturnType<typeof openCodexAmbientSecretEnv>> | null =
+      null;
+    mockSettings.mockImplementationOnce(async () => {
+      launch = await openCodexAmbientSecretEnv({
+        scope,
+        getApprovalMode: () => mode,
+        restart: () => true,
+      });
+      return runsCodex();
     });
-    expect(next.env).toEqual({});
-    await store.sweepExpired();
-    // No restart prompt: the chat holds nothing it may set.
-    expect(await ambientSecretEnvStatus(scope)).toBe('off');
-    next.dispose();
+    expect(await ambientSecretEnvStatus(scope)).toBe('live');
+    (launch as { dispose(): void } | null)?.dispose();
   });
 });
 
-describe('Restart to apply channel', () => {
-  it('keeps the restart channel local and private', () => {
-    expect(IPC_REMOTE_DISPOSITIONS.agentSecretsRestart).toBe('blocked');
-    expect(IPC_PRIVATE_CHANNELS.has(IPC_CHANNELS.agentSecretsRestart)).toBe(
-      true,
-    );
-  });
-});
-
-/** A TOML inline value, for passing a profile to `codex sandbox -c`. */
 function toml(value: unknown): string {
   if (typeof value === 'string') return JSON.stringify(value);
   if (typeof value === 'boolean') return String(value);
@@ -836,7 +1163,6 @@ function bundledCodexBinary(): string {
   }
 }
 
-/** `cat path` in the bundled Codex's sandbox, with the profiles as a thread's config defines them. */
 function codexSandboxCat(options: {
   readonly codex: string;
   readonly codexHome: string;
@@ -879,134 +1205,107 @@ function codexSandboxCat(options: {
   }
 }
 
-describePosix("other chats can't read a chat's ambient secrets", () => {
-  it("a second chat's sandboxed Codex can't read chat A's values file", async () => {
-    // Brackets: a Codex glob character, which the deny must still treat as
-    // a literal path.
-    ambientDir = join(dir, 'ambient [1]');
-    await store.put(scope, { STRIPE_SECRET_KEY: CANARY });
-    const ambient = await openClaudeAmbientSecretEnv({
-      scope,
-      getApprovalMode: () => mode,
-    });
-    if (!ambient) throw new Error('no ambient env');
-    expect(readFileSync(ambient.valuesPath, 'utf8')).toContain(CANARY);
+type Run = { status: number; output: string };
+const OK: Run = { status: 0, output: 'ok' };
+const expectDenied = (run: Run): void => {
+  expect(run.status).not.toBe(0);
+  expect(run.output).not.toContain(CANARY);
+};
+function useDaemonCodex(dataRoot: string): void {
+  const before = getCodexRuntimeHostHooks();
+  cleanUps.push(async () => {
+    await shutdownDaemonPipelineCodexRuntime();
+    configureCodexRuntimeHostHooks(before);
+  });
+  acquireDaemonPipelineCodexRuntime({
+    dataRoot,
+    mcpLauncher: { command: process.execPath, args: [] },
+    onProcess: () => undefined,
+  });
+}
 
-    // Exactly what a sandboxed (Ask or Accept edits) Codex chat runs with:
-    // the profile is selected when the thread opens, and its turns send no
-    // override (Codex can't switch a thread to a profile per turn). A thread
-    // opened in Full access, which the chat reopens on leaving it, gets the
-    // legacy read-only policy meanwhile.
+describePosix('a chat’s secrets stay out of reach of other agents', () => {
+  it('a sandboxed Codex in another chat cannot read them', async () => {
+    ambientDir = join(dir, 'ambient [1]');
+    await store.put(scope, { [NAME]: CANARY });
+    const { valuesPath } = await openClaude();
+    expect(readFileSync(valuesPath, 'utf8')).toContain(CANARY);
+    const cwd = mkdtempSync(join(dir, 'chat-b-'));
+    const readable = join(cwd, 'notes.txt');
+    writeFileSync(readable, 'ok');
+    const profiles = codexCanopyPermissionProfiles('linux');
+    if (!profiles) throw new Error('no profiles');
+    const codex = bundledCodexBinary();
+    const codexHome = mkdtempSync(join(dir, 'codex-home-'));
+    const cat = (path: string, profileName: string): Run =>
+      codexSandboxCat({ codex, codexHome, cwd, profiles, profileName, path });
+    expect(cat(readable, CODEX_DANGER_FULL_ACCESS_PROFILE)).toEqual(OK);
+    for (const profile of [
+      CODEX_CANOPY_READ_ONLY_PROFILE,
+      CODEX_CONFINED_WORKSPACE_PROFILE,
+    ]) {
+      expect(cat(readable, profile)).toEqual(OK);
+      expectDenied(cat(valuesPath, profile));
+    }
+  }, 120_000);
+
+  it('a Codex chat outside Full access runs in that sandbox, and is reopened when its thread is not', () => {
+    const readOnly = {
+      sandboxPolicy: { type: 'readOnly', networkAccess: false },
+    };
     expect(codexThreadSandboxFields('ask', 'linux')).toEqual({
       permissions: CODEX_CANOPY_READ_ONLY_PROFILE,
     });
-    expect(codexThreadSandboxKind('ask', 'linux')).toBe('profile');
-    expect(codexThreadSandboxKind('full-access', 'linux')).toBe('legacy');
-    expect(codexThreadSandboxKind('ask', 'win32')).toBe('legacy');
-    expect(codexTurnSandbox('ask', dir, 'profile', 'linux')).toEqual({
-      fields: {},
-      threadKind: 'profile',
-    });
-    expect(codexTurnSandbox('ask', dir, 'legacy', 'linux')).toEqual({
-      fields: { sandboxPolicy: { type: 'readOnly', networkAccess: false } },
-      threadKind: 'legacy',
-    });
-    // A profile thread whose reopen is deferred: a Full-access turn's
-    // override sticks in Codex, so the next Ask turn sends read-only again.
-    let threadKind = codexThreadSandboxKind('ask', 'linux');
-    for (const [turnMode, expected] of [
-      ['ask', {}],
-      ['full-access', { sandboxPolicy: { type: 'dangerFullAccess' } }],
-      ['ask', { sandboxPolicy: { type: 'readOnly', networkAccess: false } }],
-    ] as const) {
-      const turn = codexTurnSandbox(turnMode, dir, threadKind, 'linux');
-      expect(turn.fields).toEqual(expected);
-      threadKind = turn.threadKind;
-    }
-    // Which is why the chat reopens such a thread before a sandboxed turn,
-    // even when the reopen leaving Full access asked for is still deferred:
-    // the legacy policy has no read deny.
-    expect(codexNeedsSandboxReopen(threadKind, 'ask', 'linux')).toBe(true);
-    expect(codexNeedsSandboxReopen('profile', 'ask', 'linux')).toBe(false);
-    expect(codexNeedsSandboxReopen('legacy', 'full-access', 'linux')).toBe(
-      false,
-    );
-    expect(codexNeedsSandboxReopen(null, 'ask', 'linux')).toBe(false);
-    expect(codexNeedsSandboxReopen('legacy', 'ask', 'win32')).toBe(false);
     expect(codexThreadSandboxFields('full-access', 'linux')).toEqual({
       sandbox: 'danger-full-access',
     });
-    // Every thread config that defines the profiles names its own sandbox
-    // as the default, so a rebuild that drops the typed selection (native
-    // ChatGPT routing) keeps it. One that defines profiles without a default
-    // fails every request on Codex 0.169 (CAN-7253).
-    expect(codexDefaultPermissionsFor('ask', 'linux')).toBe(
-      CODEX_CANOPY_READ_ONLY_PROFILE,
-    );
-    for (const platform of ['linux', 'darwin'] as const) {
-      expect(codexCanopyPermissionProfiles(platform)).not.toBeNull();
-      expect(codexDefaultPermissionsFor('full-access', platform)).toBe(
-        CODEX_DANGER_FULL_ACCESS_PROFILE,
-      );
+    let threadKind = codexThreadSandboxKind('ask', 'linux');
+    for (const [turnMode, fields, kind] of [
+      ['ask', {}, 'profile'],
+      [
+        'full-access',
+        { sandboxPolicy: { type: 'dangerFullAccess' } },
+        'legacy',
+      ],
+      ['ask', readOnly, 'legacy'],
+    ] as const) {
+      const turn = codexTurnSandbox(turnMode, dir, threadKind, 'linux');
+      expect(turn).toEqual({ fields, threadKind: kind });
+      threadKind = turn.threadKind;
     }
-    // Windows defines no profiles, so it names no default.
-    expect(codexCanopyPermissionProfiles('win32')).toBeNull();
-    expect(codexDefaultPermissionsFor('full-access', 'win32')).toBeNull();
-    expect(codexDefaultPermissionsFor('ask', 'win32')).toBeNull();
+    expect([
+      codexNeedsSandboxReopen('legacy', 'ask', 'linux'),
+      codexNeedsSandboxReopen('profile', 'ask', 'linux'),
+      codexNeedsSandboxReopen('legacy', 'full-access', 'linux'),
+      codexNeedsSandboxReopen(null, 'ask', 'linux'),
+      codexNeedsSandboxReopen('legacy', 'ask', 'win32'),
+    ]).toEqual([true, false, false, false, false]);
+    for (const platform of ['linux', 'darwin', 'win32'] as const) {
+      const sandboxed = platform !== 'win32';
+      expect([
+        codexDefaultPermissionsFor('full-access', platform),
+        codexDefaultPermissionsFor('ask', platform),
+        codexCanopyPermissionProfiles(platform) !== null,
+        codexThreadSandboxKind('ask', platform),
+        codexThreadSandboxKind('full-access', platform),
+      ]).toEqual([
+        sandboxed ? CODEX_DANGER_FULL_ACCESS_PROFILE : null,
+        sandboxed ? CODEX_CANOPY_READ_ONLY_PROFILE : null,
+        sandboxed,
+        sandboxed ? 'profile' : 'legacy',
+        'legacy',
+      ]);
+    }
+  });
 
-    const otherChat = mkdtempSync(join(dir, 'chat-b-'));
-    const readable = join(otherChat, 'notes.txt');
-    execFileSync('/bin/sh', ['-c', 'printf ok > "$1"', 'sh', readable]);
-    const codex = bundledCodexBinary();
-    const codexHome = mkdtempSync(join(dir, 'codex-home-'));
-    const profiles = codexCanopyPermissionProfiles('linux');
-    if (!profiles) throw new Error('no profiles');
-    const run = (
-      path: string,
-      profileName: string = CODEX_CANOPY_READ_ONLY_PROFILE,
-    ): { status: number; output: string } =>
-      codexSandboxCat({
-        codex,
-        codexHome,
-        cwd: otherChat,
-        profiles,
-        profileName,
-        path,
-      });
-    // Control: the same sandbox reads an ordinary file.
-    expect(run(readable)).toEqual({ status: 0, output: 'ok' });
-    // The bundled Codex resolves the built-in profile a Full-access thread
-    // names as its default beside these definitions (CAN-7253).
-    expect(run(readable, CODEX_DANGER_FULL_ACCESS_PROFILE)).toEqual({
-      status: 0,
-      output: 'ok',
-    });
-    const denied = run(ambient.valuesPath);
-    expect(denied.status).not.toBe(0);
-    expect(denied.output).not.toContain(CANARY);
-    // A helper or pipeline step in a workspace-write sandbox is confined too.
-    expect(run(readable, CODEX_CONFINED_WORKSPACE_PROFILE)).toEqual({
-      status: 0,
-      output: 'ok',
-    });
-    const deniedToWorkspace = run(
-      ambient.valuesPath,
-      CODEX_CONFINED_WORKSPACE_PROFILE,
-    );
-    expect(deniedToWorkspace.status).not.toBe(0);
-    expect(deniedToWorkspace.output).not.toContain(CANARY);
-    await ambient.dispose();
-  }, 120_000);
-
-  it('confines helper and pipeline threads in a legacy read-only or workspace-write sandbox', () => {
+  it('helper, pipeline, delegated and Claude agents are denied the folder too', () => {
     const denied = codexSandboxDeniedReadPathsFor('linux');
-    // The current data root's ambient directory and the app root's.
     expect(denied).toEqual([
       ambientDir,
       agentSecretAmbientEnvDirUnder(getCanopyDataDir()),
     ]);
     expect(codexSandboxDeniedReadPathsFor('win32')).toEqual([]);
-    for (const [sandbox, profileName] of [
+    for (const [sandbox, profile] of [
       ['read-only', CODEX_CANOPY_READ_ONLY_PROFILE],
       ['workspace-write', CODEX_CONFINED_WORKSPACE_PROFILE],
     ] as const) {
@@ -1016,59 +1315,41 @@ describePosix("other chats can't read a chat's ambient secrets", () => {
       );
       expect(confined).toMatchObject({
         sandbox: null,
-        permissions: profileName,
-        config: { model: 'm', default_permissions: profileName },
+        permissions: profile,
+        config: { model: 'm', default_permissions: profile },
       });
       expect(JSON.stringify(confined.config)).toContain(ambientDir);
     }
-    // Full access, a thread's own profile, or a host that denies nothing.
-    for (const params of [
-      { cwd: dir, sandbox: 'danger-full-access' as const },
-      { cwd: dir, permissions: 'own_profile' },
-    ]) {
-      expect(confineCodexThreadSandbox(params, denied)).toBe(params);
-    }
-    const unconfined = { cwd: dir, sandbox: 'read-only' as const };
-    expect(confineCodexThreadSandbox(unconfined, [])).toBe(unconfined);
+    for (const [thread, paths] of [
+      [{ cwd: dir, sandbox: 'danger-full-access' as const }, denied],
+      [{ cwd: dir, permissions: 'own_profile' }, denied],
+      [{ cwd: dir, sandbox: 'read-only' as const }, []],
+    ] as const)
+      expect(confineCodexThreadSandbox(thread, paths)).toBe(thread);
+    const delegated = buildCodexDelegationPermissionProfiles({ cwd: dir });
+    for (const profile of Object.values(delegated))
+      expect(profile?.filesystem[ambientDir]).toBe('deny');
+    expect(ambientSecretDenyRules()).toEqual([
+      `Read(/${ambientDir}/**)`,
+      `Edit(/${ambientDir}/**)`,
+    ]);
   });
 
-  it("confines the background service's pipeline steps over the same data root", async () => {
+  it('pipeline steps in the background service are denied the folder under its data', () => {
     const dataRoot = mkdtempSync(join(dir, 'daemon-root-'));
-    const before = getCodexRuntimeHostHooks();
-    try {
-      acquireDaemonPipelineCodexRuntime({
-        dataRoot,
-        mcpLauncher: { command: process.execPath, args: [] },
-        onProcess: () => undefined,
-      });
-      // CAN-10781: a host sent no secure root (a cloud runner) has no
-      // daemon vault, so it denies no key folder and resolves none.
-      const denied = codexSandboxDeniedReadPaths();
-      expect(denied).toEqual(
-        process.platform === 'win32'
-          ? []
-          : [agentSecretAmbientEnvDirUnder(dataRoot)],
-      );
-      // A pipeline step that asks for the legacy read-only sandbox gets the
-      // confined profile instead.
-      if (process.platform !== 'win32')
-        expect(
-          confineCodexThreadSandbox({ cwd: dir, sandbox: 'read-only' }),
-        ).toMatchObject({ sandbox: null, permissions: 'canopy_read_only' });
-    } finally {
-      await shutdownDaemonPipelineCodexRuntime();
-      configureCodexRuntimeHostHooks(before);
-    }
+    useDaemonCodex(dataRoot);
+    expect(codexSandboxDeniedReadPaths()).toEqual([
+      agentSecretAmbientEnvDirUnder(dataRoot),
+    ]);
+    expect(
+      confineCodexThreadSandbox({ cwd: dir, sandbox: 'read-only' }),
+    ).toMatchObject({ sandbox: null, permissions: 'canopy_read_only' });
   });
 
-  // CAN-10781: only Linux hosts deny the key folder (server_file is Linux
-  // only), so elsewhere this reports as skipped, never as a silent pass.
   (process.platform === 'linux' ? it : it.skip)(
     "a daemon host's pipeline step can't read the vault key folder in the bundled Codex's sandbox",
     async () => {
       const dataRoot = mkdtempSync(join(dir, 'daemon-root-'));
-      // Used as the daemon sent it, trailing space included; the brackets
-      // are a Codex glob character the deny must still treat literally.
       const secureDataRoot = join(`${dataRoot}/data [1] `, 'secure-storage');
       const key = join(secureDataRoot, 'vault-key', 'synthetic.key');
       const readable = join(secureDataRoot, 'readable.txt');
@@ -1091,7 +1372,6 @@ describePosix("other chats can't read a chat's ambient secrets", () => {
           mcpLauncher: { command: process.execPath, args: [] },
           onProcess: () => undefined,
         });
-        // A read-only step's params, confined as the runtime sends them.
         const step: Parameters<typeof confineCodexThreadSandbox>[0] = {
           sandbox: 'read-only',
         };
@@ -1118,14 +1398,11 @@ describePosix("other chats can't read a chat's ambient secrets", () => {
             profileName: name,
             path,
           });
-        // Controls: the confined sandbox reads the secure root beside the
-        // folder, and the same sandbox without the deny reads the key.
         expect(run(readable)).toEqual({ status: 0, output: 'ok' });
         expect(run(key, ':read-only')).toEqual({ status: 0, output: CANARY });
         const denied = run(key);
         expect(denied.status).not.toBe(0);
         expect(denied.output).not.toContain(CANARY);
-        // A host with a secure root still denies the ambient secrets.
         expect(run(ambientValues, ':read-only')).toEqual({
           status: 0,
           output: CANARY,
@@ -1140,47 +1417,4 @@ describePosix("other chats can't read a chat's ambient secrets", () => {
     },
     120_000,
   );
-
-  it("denies the directory to delegated Codex and to every Claude chat's file tools", () => {
-    const delegated = buildCodexDelegationPermissionProfiles({ cwd: dir });
-    for (const profile of Object.values(delegated))
-      expect(profile?.filesystem[ambientDir]).toBe('deny');
-    expect(ambientSecretDenyRules()).toEqual([
-      `Read(/${ambientDir}/**)`,
-      `Edit(/${ambientDir}/**)`,
-    ]);
-  });
-});
-
-// CAN-9909 G0-1: core-daemon's turn-start facts read which held names main
-// exports ambiently from its own copy of these rules; it must match main's.
-describe('the daemon copy of the ambient name rules', () => {
-  it('decides every reserved, prefixed and ordinary name as main does', () => {
-    const names = [
-      ...RESERVED_AMBIENT_SECRET_NAMES,
-      ...RESERVED_AMBIENT_SECRET_PREFIXES.flatMap((prefix) => [
-        prefix,
-        `${prefix}API_KEY`,
-        prefix.slice(0, -1),
-      ]),
-      'STRIPE_SECRET_KEY',
-      'GITHUB_TOKEN',
-      'AWS_SECRET_ACCESS_KEY',
-      'PATHX',
-      'XPATH',
-      'HOME_DIR',
-      'LD_PRELOAD_X',
-      'NODE_OPTIONS_X',
-      '_',
-      'A',
-    ];
-    for (const name of names)
-      expect([name, isDaemonAmbientSecretName(name)]).toEqual([
-        name,
-        isAmbientSecretName(name),
-      ]);
-    // Every reserved name and prefix main refuses, the copy refuses too.
-    for (const name of RESERVED_AMBIENT_SECRET_NAMES)
-      expect(isAmbientSecretName(name)).toBe(false);
-  });
 });

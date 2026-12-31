@@ -1,5 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { hostPlatformOperatingSystem } from '@canopy/core-platform';
+import type { PlatformOperatingSystem } from '@canopy/core-runtime';
+import { syncBotDirectory } from '@canopy/core-runtime/node/bots/registry-store';
 import { createDaemonPreferences } from '@canopy/core-runtime/node/preferences/daemon-document';
 import { DESKTOP_PREFERENCES_CODEC } from '@canopy/core-runtime/node/preferences/domain';
 import { DOMAIN_PREFERENCES_RECORD_CODEC } from '@canopy/core-runtime/node/preferences/domain/record-codec';
@@ -10,8 +13,6 @@ import { USAGE_DATA_KEYS } from '@canopy/protocol/usage-data';
 import { orderedSidebarItemGroups } from '@canopy/desktop-shared/lib/sidebar-item-group-actions';
 import { sidebarGroupStackUnits } from '@canopy/desktop-shared/lib/worktree-grouping';
 
-// CAN-9912 named exception (Ruling 17:52 UK Dec 14): main's pure stack units
-// and group nav order. Removal trigger: they move to @canopy/protocol/sidebar.
 type WorktreeRows = Parameters<typeof sidebarGroupStackUnits>[0];
 type Host = NonNullable<
   W5HostedWorktreeSettingsModuleOptions['sidebarGroupHost']
@@ -44,14 +45,10 @@ async function readGroupingEnvelopeReadOnly(
   }
 }
 
-/**
- * `core.worktree.update`'s sidebar group host (revision 3). The write
- * preference reader uses a never-written repository view (`undefined` when the
- * read proves nothing). The list preference reader projects `preferences.json`
- * -> `preferences.last-good.json` -> defaults directly without touching or
- * latching the write repository (CAN-9905).
- */
-export function daemonSidebarGroups(dataRoot: string): Host {
+export function daemonSidebarGroups(
+  dataRoot: string,
+  os: PlatformOperatingSystem = hostPlatformOperatingSystem(),
+): Host {
   const preferences = createDaemonPreferences({
     dataRoot,
     codec: DOMAIN_PREFERENCES_RECORD_CODEC,
@@ -92,5 +89,6 @@ export function daemonSidebarGroups(dataRoot: string): Host {
       );
       return [...groups].sort((a, b) => nav.indexOf(a.id) - nav.indexOf(b.id));
     },
+    syncDirectory: (directoryPath) => syncBotDirectory(directoryPath, os),
   };
 }

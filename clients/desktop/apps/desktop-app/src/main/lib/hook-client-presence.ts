@@ -1,10 +1,6 @@
 import type { InitiatedWorkClientPresence } from '@canopy/core-runtime/node/initiated-work';
 import { app, type BrowserWindow } from 'electron';
 
-/**
- * A desktop client is connected while its window is open. Hook runs that
- * defer without a client (CAN-4145) wait on this.
- */
 export function hookClientPresence(
   getWindow: () => BrowserWindow | null,
 ): InitiatedWorkClientPresence {
@@ -21,8 +17,6 @@ export function hookClientPresence(
           signal.removeEventListener('abort', stop);
           resolve();
         };
-        // The event fires inside the window's constructor, before the
-        // caller stores it; check once that turn has finished.
         const onCreated = (): void => {
           queueMicrotask(() => {
             if (attached()) stop();

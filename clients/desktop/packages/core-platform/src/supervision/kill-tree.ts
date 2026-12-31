@@ -11,7 +11,6 @@ import {
   windowsExecutable,
 } from './shared';
 
-/** POSIX signals only the process group; a bare-PID fallback could orphan descendants. */
 export async function killProcessTree(
   os: PlatformOperatingSystem,
   request: PlatformKillTreeRequest,
@@ -36,8 +35,6 @@ export async function killProcessTree(
   return { kind: 'absent' };
 }
 
-// taskkill /t without /f fails on hidden-console children, so Windows always forces.
-// Exit codes never prove absence; only an independent probe after failure does.
 async function killWindowsTree(
   pid: number,
   ops: SupervisionOperations,

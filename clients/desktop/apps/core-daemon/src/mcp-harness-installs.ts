@@ -27,27 +27,12 @@ import {
 } from '@canopy/protocol/canopy-core';
 
 import { createDaemonMcpHarnessStagingPort } from './mcp-harness-staging-port';
-/*
- * CAN-3166 S14: the daemon is the one writer of
- * `<data>/mcp-servers/harness-installs.json`, the MCP install records of one
- * Add for every harness, and keeps the removal marks every commit checks.
- * Since CAN-9911 T14 it also stages Claude, Codex, Cursor and OpenCode itself
- * (stage + commit, a single-use lease bound to the server file); main stages
- * only Copilot and keeps the account fence between the two steps. Nothing
- * here reads a credential or an environment value. Every write holds the
- * record file's cross-process lock (CAN-9911), so another daemon or CLI host
- * on the same data root cannot
- * interleave with it. It also filters the served catalog's provider connectors
- * and reads Codex's on-disk app directory; Claude's list stays with main,
- * whose spawn environment carries values only main injects.
- */
 
 const DAEMON_MCP_HARNESS_INSTALL_FILE = join(
   'mcp-servers',
   'harness-installs.json',
 );
 
-/** The shared record disk over this host's owner lock and folder flush. */
 const daemonDisk: HarnessInstallStoreDisk = createHarnessInstallNodeDisk({
   ensurePrivateLockDirectory,
   withOwnerLockFile,
@@ -57,11 +42,8 @@ const daemonDisk: HarnessInstallStoreDisk = createHarnessInstallNodeDisk({
 export function createDaemonMcpHarnessInstalls(options: {
   dataRoot: string;
   disk?: HarnessInstallStoreDisk;
-  /** Snapshot of the daemon's environment; defaults to `process.env`. */
   environment?: Readonly<Record<string, string | undefined>>;
-  /** Platform path semantics for Codex home resolution; defaults to `process.platform`. */
   os?: NodeJS.Platform;
-  /** Staging over this data root; defaults to the daemon's own port. */
   stagingPort?: McpHarnessStagingPort;
 }): RuntimeModule {
   const path = join(options.dataRoot, DAEMON_MCP_HARNESS_INSTALL_FILE);

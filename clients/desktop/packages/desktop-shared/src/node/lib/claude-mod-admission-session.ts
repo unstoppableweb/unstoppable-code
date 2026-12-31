@@ -33,7 +33,6 @@ function deduplicateSkippedMods(
   return result;
 }
 
-/** Replace the launch snapshot when a session starts a new Claude process. */
 export function replaceClaudeModAdmissionSessionRecords(
   sessionKey: string,
   skippedMods: readonly SkippedClaudeMod[],
@@ -42,7 +41,6 @@ export function replaceClaudeModAdmissionSessionRecords(
   skippedModsBySession.set(sessionKey, deduplicateSkippedMods(skippedMods));
 }
 
-/** Return an immutable copy of the current launch snapshot for phase 05. */
 export function getClaudeModAdmissionSessionRecords(
   sessionKey: string,
 ): readonly SkippedClaudeMod[] {
@@ -51,11 +49,6 @@ export function getClaudeModAdmissionSessionRecords(
   }));
 }
 
-/**
- * Whether a Mod change should relaunch this session at its next turn: every
- * session for `all`; for `skipped`, one whose launch skipped a Mod or whose
- * launch has not decided admission yet (it may have used the old consent).
- */
 export function shouldReloadForClaudeModChange(
   sessionKey: string,
   scope: 'skipped' | 'all',
@@ -65,7 +58,6 @@ export function shouldReloadForClaudeModChange(
   return records === undefined || records.length > 0;
 }
 
-/** Build the private, path-free skipped-Mod notice for one real process start. */
 export function buildClaudeModsSkippedEvent(
   sessionKey: string,
   timestamp = Date.now(),
@@ -89,7 +81,6 @@ export function buildClaudeModsSkippedEvent(
   };
 }
 
-/** Emit after `spawn` returns; a rejected spawn must not produce a notice. */
 export function spawnWithClaudeModsSkippedEvent<T>(
   sessionKey: string,
   spawn: () => T,
@@ -104,14 +95,11 @@ export function spawnWithClaudeModsSkippedEvent<T>(
   if (event) {
     try {
       emit(event);
-    } catch {
-      // A transcript notice must not invalidate an already-started process.
-    }
+    } catch {}
   }
   return spawned;
 }
 
-/** Clear the process-local launch snapshot when its session is disposed. */
 export function clearClaudeModAdmissionSessionRecords(
   sessionKey: string,
 ): void {

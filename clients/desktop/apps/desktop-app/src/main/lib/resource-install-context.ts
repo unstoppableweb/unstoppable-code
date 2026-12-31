@@ -42,7 +42,6 @@ export async function classifyInstalledResourceBinding(
   return binding ? 'installed' : 'local';
 }
 
-/** Classify a local resource for the context-independent Personal sync view. */
 export async function classifyInstalledResourceOrigin(
   family: Family,
   localId: string,
@@ -74,19 +73,12 @@ export async function classifyInstalledResourceOrigin(
   return decision.allow ? 'personal' : 'excluded';
 }
 
-/**
- * Receipts are provenance, never grants. Reauthorize the original remote id.
- * A trusted caller `context` (an agent's project owner) replaces the selected
- * sidebar context; without it the foreground selection is used.
- */
 export async function assertInstalledResourceContext(
   family: Family,
   localId: string,
   fetch: (id: string) => Promise<Detail>,
   context?: WorkspaceContext,
-  /** Throws to stop before the hosted read (CAN-4170 PR 4d). */
   checkpoint?: () => void,
-  /** Aborts the public read, also before it is sent; `fetch` carries its own. */
   signal?: AbortSignal,
 ): Promise<InstalledResourceBinding> {
   if (!resourceContextEnabled()) return 'local';
@@ -106,8 +98,6 @@ export async function assertInstalledResourceContext(
     });
     return 'local';
   }
-  // A Public share is readable by anyone, so its install is not tied to the
-  // account, if any, that was signed in when it was made.
   const publicCollection =
     binding.receipt.sourceKind === 'public-share' && family === 'collections';
   if (!publicCollection && (!id || binding.accountId !== id)) {
@@ -140,11 +130,6 @@ export async function assertInstalledResourceContext(
   return 'installed';
 }
 
-/**
- * Local collection management reads retain already-installed content after a
- * share is revoked. This authorizes only its original account/context lane;
- * execution, republishing and new imports still require live authorization.
- */
 export async function assertLocalCollectionManagementContext(
   localId: string,
   context?: WorkspaceContext,
@@ -184,12 +169,6 @@ export async function assertLocalCollectionManagementContext(
   return 'installed';
 }
 
-/**
- * CAN-6065: binds `toLocalId` to the install receipt of `fromLocalId`, when
- * a local copy takes over that install, so it keeps the provenance its
- * context checks read. Receipts stay provenance, never grants; nothing to
- * bind is a no-op.
- */
 export async function bindResourceInstallLocalId(
   family: Family,
   fromLocalId: string,
@@ -233,7 +212,6 @@ export async function recordResourceInstall(
   await validateScope();
   const id = await accountId();
   await assertResourceAccountSnapshot(accountSnapshot);
-  // Only a Public share may be recorded with no account signed in.
   if (publication && (id ?? null) !== publication.accountId)
     throw new Error('Resource unavailable (access-removed)');
   if (!id && sourceKind !== 'public-share')

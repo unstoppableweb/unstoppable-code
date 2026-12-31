@@ -67,22 +67,11 @@ import {
 } from './cloud-run-projection';
 
 export interface CloudPipelineRunDetailProps {
-  /** From `useCloudPipelineRunSession`; null while it opens. */
   readonly session: CloudPipelineRunSession | null;
-  /** A job to select first, such as the one a DAG click named. */
   readonly initialJobId?: string;
   readonly layout?: 'overlay' | 'panel';
-  /** Opens another run: the new run a Start over made. */
   readonly onOpenRun?: (executionId: string) => void;
-  /**
-   * Opens the tracked plan the run saved. Omitted while the host has no home
-   * for a cloud run's plan (CP-34); the plan is still named.
-   */
   readonly onOpenPlan?: (planId: string) => void;
-  /**
-   * The run's linked chat, once runs carry one (`run_chat_id`, CAN-3379,
-   * #5803). Hosts render the link here; nothing is drawn until they do.
-   */
   readonly renderRunChat?: (view: WorkerPipelineExecutionView) => ReactNode;
 }
 
@@ -110,14 +99,6 @@ function toPauseResponses(
   }));
 }
 
-/**
- * A cloud run's detail (CAN-6326, plan CP-38): the shared run detail fed by
- * the web core, with the run's full step logs read by position, its reports,
- * who started it and where, why it paused, and every control the desktop's
- * run rows offer, kept live over the run's events push. Host-agnostic: the
- * desktop and the web Workflows page (CP-39) pass a session over their own
- * web core carrier.
- */
 export function CloudPipelineRunDetail({
   session,
   initialJobId,
@@ -181,8 +162,6 @@ function CloudRunDetailBody({
     [detailView],
   );
 
-  // The first log shown: the named job's first step, else the step that
-  // needs attention (paused, then running, then failed), else the first.
   useEffect(() => {
     if (log !== null) return;
     const withStatus = (status: string): (typeof steps)[number] | undefined =>
@@ -201,7 +180,6 @@ function CloudRunDetailBody({
       session.selectStep(selection.job_id, selection.step_id),
     [session],
   );
-  // A refused control is shown from the session's `controlError`.
   const settle = (work: Promise<unknown>): void => {
     void work.catch(() => undefined);
   };
@@ -258,8 +236,6 @@ function CloudRunDetailBody({
       onRerun={(): void =>
         settle(
           session.rerun().then((executionId) => {
-            // A detail closed, or moved to another run, while Start over was
-            // pending stays where the user left it.
             if (!session.isClosed()) onOpenRun?.(executionId);
           }),
         )
@@ -270,7 +246,6 @@ function CloudRunDetailBody({
       rerunning={pending.rerun === true}
       mutationPending={Object.keys(pending).length > 0}
       {...(controlError === null ? {} : { errorMessage: controlError })}
-      // A step's child run opens as a run of its own (CAN-6868).
       {...(onOpenRun !== undefined && { onOpenChild: onOpenRun })}
     >
       <CloudRunFacts
@@ -314,8 +289,6 @@ function CloudRunFacts({
     detail?.initiation.initiator?.kind === 'automation'
       ? detail.initiation.initiator.automationName
       : undefined;
-  // An input request is asked by the pause form below; its reason would
-  // only repeat it.
   const asking = (detail?.pendingPauses.length ?? 0) > 0;
   const reasons = groupPipelineStatusReasons(
     cloudRunStatusReasons(detail).filter(
@@ -397,11 +370,6 @@ function CloudRunFacts({
   );
 }
 
-/**
- * What each agent step was charged (CAN-6881): its model calls, every
- * attempt counted. The run's cost also holds its sandbox compute and calls no
- * step made, so the steps can sum to less than it.
- */
 function CloudRunStepCosts({
   steps,
 }: {
@@ -417,8 +385,6 @@ function CloudRunStepCosts({
       <Heading level={3} variant="label">
         Cost by step
       </Heading>
-      {/* A run with many steps scrolls its costs inside a capped box, so the
-          pause form and the log stay in view in the detail's dialog. */}
       <div
         className="max-h-32 overflow-y-auto"
         tabIndex={0}
@@ -448,7 +414,6 @@ function matrixVariants(
   );
 }
 
-/** Matrix jobs' own controls: retry their variants, or cancel one. */
 function CloudRunMatrixControls({
   view,
   session,
@@ -549,7 +514,6 @@ type ArtifactRead =
     }
   | { readonly state: 'failed'; readonly message: string };
 
-/** The run's saved reports, each read in full when opened. */
 function CloudRunArtifacts({
   view,
   session,
@@ -629,7 +593,6 @@ function CloudRunArtifacts({
         })}
       </div>
       {open !== undefined && (
-        // The report scrolls inside a capped box, so the steps stay in view.
         <div className="max-h-[40vh] overflow-auto">
           <Surface
             variant="outline"

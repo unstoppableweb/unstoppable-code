@@ -1,17 +1,6 @@
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import type { BadgeTone } from '@canopy/ui-shared';
 
-/**
- * Friendly-label and badge-variant helpers for the raw UPPERCASE telemetry
- * enum values carried on {@link import('@canopy/protocol/telemetry').TelemetryExpensiveRun}.
- *
- * The wire contract intentionally passes the Postgres enum strings through
- * unchanged (see `getMostExpensiveRuns`), so the display layer owns the mapping
- * to human-readable text. All helpers are pure and fall back gracefully when an
- * unknown value is encountered.
- */
-
-/** Title-case a snake/UPPER enum string, e.g. `WORKTREE_CHAT` → "Worktree Chat". */
 function titleCaseEnum(value: string): string {
   return value
     .split(/[_\s]+/)
@@ -39,7 +28,6 @@ const EVENT_TYPE_LABELS: Readonly<Record<string, string>> = {
   WORKTREE_PLAN_DIAGRAM: 'Plan diagram',
 };
 
-/** Human-readable label for a telemetry event-type enum value. */
 export function formatEventTypeLabel(eventType: string): string {
   return EVENT_TYPE_LABELS[eventType] ?? titleCaseEnum(eventType);
 }
@@ -52,12 +40,10 @@ const TURN_STATUS_LABELS: Readonly<Record<string, string>> = {
   INTERRUPTED: 'Interrupted',
 };
 
-/** Human-readable label for a telemetry turn-status enum value. */
 export function formatTurnStatusLabel(status: string): string {
   return TURN_STATUS_LABELS[status] ?? titleCaseEnum(status);
 }
 
-/** Map a telemetry turn-status enum value to a `Badge` tone. */
 export function turnStatusBadgeTone(status: string): BadgeTone {
   switch (status) {
     case 'SUCCESS':
@@ -80,7 +66,6 @@ const PROVIDER_LABELS: Readonly<Record<string, string>> = {
   ollama: 'Ollama',
 };
 
-/** Human-readable label for an agent provider id. */
 export function formatProviderLabel(provider: string): string {
   const known = PROVIDER_LABELS[provider.toLowerCase()];
   if (known) {

@@ -5,33 +5,16 @@ import { surfaceClassName } from '../primitives/Surface';
 export interface RunningProcessCardProps {
   dataTestId?: string;
   stopDataTestId?: string;
-  /** Inline content rendered next to the spinner — typically a running
-   * label like "Running script…". */
   statusContent: ReactNode;
-  /** Stop-button caption. */
   stopLabel: ReactNode;
-  /** When true the stop button is disabled. */
   stopDisabled?: boolean;
-  /** Spinner glyph rendered to the left of the status content. The shared
-   * package intentionally does not own a long-loading spinner, so callers
-   * supply their preferred indicator. */
   spinner: ReactNode;
-  /** Optional left-aligned enlarge / expand button rendered before the
-   * spinner. */
   enlargeButton?: ReactNode;
-  /** Optional action rendered before the Stop button. */
   actionSlot?: ReactNode;
-  /** Optional body rendered below the header row — typically streaming
-   * output. */
   body?: ReactNode;
   onStop?: () => void;
 }
 
-/**
- * Sky-tinted live-output chrome shared by Hooks, Scripts, and any future
- * "running command" surface. Pure display: caller supplies the spinner, the
- * body, and the stop dispatch.
- */
 export function RunningProcessCard({
   dataTestId,
   stopDataTestId,
@@ -73,8 +56,6 @@ export function RunningProcessCard({
           )}
         </div>
       </div>
-      {/* The body slot keeps its place, so the gap below the header holds
-          when a run shows no output. */}
       <div>{body}</div>
     </div>
   );

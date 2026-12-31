@@ -1,13 +1,3 @@
-/**
- * One turn's final assistant reply, read by turn ID for an authorized caller:
- * the same binding, owner policy and bot gate as `projects.read_history` and
- * `bots.read_history`, through the core transcript turn view. Host-internal;
- * not an agent action. `fullText` is uncapped for `reply_file`.
- *
- * The turn is located by ID on the turn-view overview pages, newest first,
- * whose summaries always carry their final rows; a later turn never replaces
- * the watched one. (An explicit `turnId` page only pages a turn's interior.)
- */
 import type { PersistedChatMessage } from '@canopy/agent-transcript';
 import type { BotChatAddress } from '@canopy/desktop-shared/lib/bot-discovery';
 import {
@@ -20,6 +10,7 @@ import type { ChatReadContext } from '../chat-target';
 import { DiscoveryError } from '../errors';
 import type { ProjectDiscoveryCaller } from '../index';
 import { resolveReadBinding } from './binding';
+import { endedInDaemon, withFinalRows } from './daemon-turn-end';
 import {
   finalAssistantMessageInTurn,
   nextBefore,
@@ -31,21 +22,17 @@ import {
   type ReadPage,
   type ReadTurn,
 } from './transcript';
-import { noteContentShared } from '../../agent-secrets/content-lineage';
 
 export interface TurnReply {
   messageId: string;
-  /** Capped exactly as read_history serializes it (8,000 characters). */
   text: string;
   truncated: boolean;
-  /** The same message's visible text with no cap. */
   fullText: string;
 }
 
 export type TurnReplyRead =
   | { kind: 'reply'; reply: TurnReply }
   | { kind: 'no_reply' }
-  /** The transcript doesn't hold the turn complete yet; read again. */
   | { kind: 'not_settled' };
 
 function resolveBinding(
@@ -63,7 +50,6 @@ function resolveBinding(
       );
 }
 
-/** The page holding the turn's summary and final rows, or undefined when the transcript has none. */
 async function findTurn(
   reader: TranscriptReader,
   turnId: string,
@@ -74,8 +60,6 @@ async function findTurn(
       ...(before !== undefined ? { before } : {}),
       view: 'turns',
     });
-    // A sticky context row older than the page window is read from its own
-    // page, as `getLastAgentResponse` does.
     const windowStart = page.before ?? 0;
     const turn = page.turns?.find(
       (candidate) => candidate.id === turnId && candidate.start >= windowStart,
@@ -88,29 +72,21 @@ async function findTurn(
   throw scanBudgetExceeded();
 }
 
-/**
- * The turn's final reply in one chat's transcript, for a scope main has
- * already authorized (a Bot's own Events tab, CAN-10221); `readTurnReply`
- * adds the caller's binding checks around it.
- */
 export async function readTurnReplyInScope(
   context: Pick<ChatReadContext, 'scope'>,
   turnId: string,
 ): Promise<TurnReplyRead> {
-  // The reply goes on to a pipeline step, a watcher's chat or a Bot's
-  // channel, so a loss in this chat's scope must reach every chat
-  // (CAN-10777). Recorded before it is read.
-  await noteContentShared({
-    projectId: context.scope.workspaceId,
-    worktreeId: context.scope.worktreeId,
-    chatId: context.scope.chatId,
-  });
   const reader = new TranscriptReader(context);
   const found = await findTurn(reader, turnId);
-  const complete = found?.turn.complete === true;
+  const complete =
+    found !== undefined &&
+    (found.turn.complete || (await endedInDaemon(context, turnId)));
   const message: PersistedChatMessage | undefined =
     found && complete
-      ? finalAssistantMessageInTurn(found.page, found.turn)
+      ? finalAssistantMessageInTurn(
+          await withFinalRows(reader, found),
+          found.turn,
+        )
       : undefined;
   await reader.verifyRevision();
   return replyOf(complete, message, turnId);

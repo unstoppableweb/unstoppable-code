@@ -10,11 +10,6 @@ import {
   type SettingsFailure,
 } from '../../errors';
 
-/*
- * Copy for the Transcripts states the approved screens don't show
- * (docs/organization-transcripts.md). Each needs sign-off before the
- * production flag goes on.
- */
 export const TRANSCRIPTS_STORAGE_UNAVAILABLE_COPY =
   "Stored transcripts aren't available right now. Try again in a few minutes.";
 export const TRANSCRIPTS_ACTIVE_EXPORT_COPY =
@@ -41,19 +36,16 @@ const STORAGE_UNAVAILABLE: KnownSettingsError = {
   copy: TRANSCRIPTS_STORAGE_UNAVAILABLE_COPY,
 };
 
-/** Known failures of the Transcripts reads. */
 export const TRANSCRIPTS_LOAD_ERRORS: readonly KnownSettingsError[] = [
   STORAGE_UNAVAILABLE,
 ];
 
-/** Known refusals of Start export and Delete export. */
 export const TRANSCRIPTS_EXPORT_ERRORS: readonly KnownSettingsError[] = [
   STORAGE_UNAVAILABLE,
   {
     serverCode: ORG_TRANSCRIPT_ERROR_CODES.activeExportExists,
     copy: TRANSCRIPTS_ACTIVE_EXPORT_COPY,
   },
-  // Matches grew past the cap between the estimate and Start export.
   {
     serverCode: ORG_TRANSCRIPT_ERROR_CODES.tooLarge,
     copy: TRANSCRIPTS_EXPORT_TOO_LARGE_COPY,
@@ -78,10 +70,6 @@ export interface TranscriptsErrorCopy {
   actionFailure(error: unknown, action: string): SettingsFailure;
 }
 
-/**
- * Friendly copy for the Transcripts pages. Server text goes only to the
- * host's log; a lost-access failure goes through the host's refresh.
- */
 export function useTranscriptsErrorCopy(): TranscriptsErrorCopy {
   const errorCopy = useSettingsErrorCopy('organization-transcripts');
   const refreshOnAccessLost = useSettingsAccessLostRefresh();
@@ -103,7 +91,6 @@ export function useTranscriptsErrorCopy(): TranscriptsErrorCopy {
   );
 }
 
-/** Copy for a download the host reported as failed, or null when it saved or was cancelled. */
 export function downloadFailureCopy(
   result: SettingsFileDownloadResult,
 ): string | null {

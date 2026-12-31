@@ -6,7 +6,6 @@ import type {
 import { ChatTranscript } from '@canopy/ui-app';
 import { SpecimenCell, SpecimenPanel } from './componentsLabParts';
 
-/** Fixture turns: one prompt and its reply. */
 const PROMPT_ID = 'lab-turn-notices-prompt';
 const REPLY_ID = 'lab-turn-notices-reply';
 const AT = Date.UTC(2026, 10, 10, 18);
@@ -57,11 +56,6 @@ function Transcript({
   );
 }
 
-/**
- * Turn notices (CAN-6176), rendered from fixtures: the same shared transcript
- * as a local chat, which keeps no notes, and as a desktop cloud chat whose
- * turn used a skill's last published copy.
- */
 export function TurnNoticesSpecimen(): JSX.Element {
   return (
     <SpecimenPanel title="ChatTranscript turnNotices (fixture render)">

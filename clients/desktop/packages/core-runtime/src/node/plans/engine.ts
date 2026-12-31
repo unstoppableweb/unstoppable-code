@@ -29,20 +29,6 @@ import type {
   StoredPlanRevision,
 } from '../../plans/stored-plan';
 
-/*
- * The tracked-plan lifecycle of one worktree (CAN-4165): list, get, create,
- * update and delete over the v1 plans file, with the revision, proposal
- * replay and review-state rules desktop has always applied. It is the one
- * implementation: desktop's plan-persistence wraps it, and the core.plan
- * operations will dispatch to it.
- *
- * Records keep every field the engine does not know (comment threads,
- * diagrams, share state) verbatim; a host transform updates those when the
- * content changes. Reads are forgiving, as they have always been, except
- * that a file the system refused to read (EACCES, EIO) fails the read; a
- * write over a file it cannot read is refused rather than replacing it.
- */
-
 export type {
   StoredPlan,
   StoredPlanEditSource,
@@ -59,13 +45,11 @@ export interface CreatePlanInput extends PlanScopeIds {
   source: string;
   content: string;
   title?: string;
-  /** With an id already stored, that plan is returned unchanged. */
   id?: string;
   proposalRequestId?: string;
   reviewStatus?: StoredPlanReviewStatus;
   linkedExecutionId?: string;
   chatId?: string;
-  /** Who started the write, carried to the host's commit hook only. */
   initiationSource?: string;
   sourceFilePath?: string;
   sourceRepoId?: string;
@@ -73,11 +57,8 @@ export interface CreatePlanInput extends PlanScopeIds {
 
 export interface UpdatePlanInput extends PlanScopeIds {
   planId: string;
-  /** With it, a write against another revision is refused. */
   expectedRevision?: number;
-  /** With it, a write against a plan from another source is refused. */
   expectedSource?: string;
-  /** With it, a write against a plan in another review status is refused. */
   expectedReviewStatus?: StoredPlanReviewStatus;
   proposalRequestId?: string;
   content?: string;
@@ -90,7 +71,6 @@ export interface UpdatePlanInput extends PlanScopeIds {
   hidden?: boolean;
   lastEditSource?: StoredPlanEditSource;
   chatId?: string;
-  /** Who started the write, carried to the host's commit hook only. */
   initiationSource?: string;
 }
 
@@ -102,37 +82,14 @@ export type PlanCommit =
   | { kind: 'deleted'; planId: string }
   | { kind: 'cleared' }
   | { kind: 'installed' }
-  /** Only the plan's derived diagrams changed (CAN-4167). */
   | { kind: 'diagram'; plan: StoredPlan; key: PlanDiagramKey }
-  /** One record replaced whole by its host (share state, comments). */
   | { kind: 'replaced'; plan: StoredPlan };
 
 export interface PlanEngineHost {
-  /** A single-use existing stage for a revocable comment refresh. */
   readonly refreshStage?: string;
-  /** The worktree's plans file, from the host's canonical path helper. */
   statePath(this: void, scope: PlanScopeIds): string;
-  /**
-   * The record after its content changed, with derived fields the engine
-   * does not own (diagrams, comment anchors) brought up to date.
-   */
   onContentChange?(this: void, plan: StoredPlan): StoredPlan;
-  /**
-   * Runs under the file's lock once a write is durable, with the stored
-   * plans and what changed. Its failures are logged by the host, never
-   * thrown: the write already happened.
-   */
-  /**
-   * A read skipped `skipped` records it could not read, and listed the rest
-   * (CAN-6666). Writes still refuse the file, so nothing is lost.
-   */
   onSkippedRecords?(this: void, scope: PlanScopeIds, skipped: number): void;
-  /**
-   * Admits a write to the scope's plans file before it is made; throws to
-   * refuse it. `creates` reports whether the write creates the file; call it
-   * only once admitted, so the answer holds until the write settles. The
-   * returned release runs once the write settles.
-   */
   admit?(
     this: void,
     scope: PlanScopeIds,
@@ -150,54 +107,27 @@ export interface PlanEngineHost {
 }
 
 export interface PlanEngine {
-  /** Newest first; an unreadable file reads as empty, as it always has. */
   list(scope: PlanScopeIds): Promise<StoredPlan[]>;
-  /**
-   * `list`, with the number of stored records it skipped because it
-   * couldn't read them (CAN-6666), so a view can tell the person.
-   */
   listWithSkipped(
     scope: PlanScopeIds,
   ): Promise<{ plans: StoredPlan[]; skipped: number }>;
   get(scope: PlanScopeIds, planId: string): Promise<StoredPlan | null>;
   create(input: CreatePlanInput): Promise<StoredPlan>;
   update(input: UpdatePlanInput): Promise<StoredPlan | null>;
-  /** False when the scope did not have the plan. */
   delete(scope: PlanScopeIds, planId: string): Promise<boolean>;
-  /** Removes every plan of the scope. */
   clear(scope: PlanScopeIds): Promise<void>;
-  /**
-   * Replaces the scope's plans with `plans`, bound to the scope's ids and
-   * otherwise kept verbatim. The current file is not read, so one that can't
-   * be read is replaced too. An empty list changes nothing.
-   */
   install(scope: PlanScopeIds, plans: readonly StoredPlan[]): Promise<void>;
-  /**
-   * Stores one generated diagram without touching the plan's content, so no
-   * content hook runs. A diagram from an older revision is stored as
-   * `stale`, and an older data model diagram never replaces a newer one.
-   * Null when the scope does not have the plan; the plan unchanged when the
-   * diagram is refused.
-   */
   writeDiagram(
     scope: PlanScopeIds,
     planId: string,
     key: PlanDiagramKey,
     artifact: PlanDiagramArtifact<unknown>,
   ): Promise<StoredPlan | null>;
-  /** Removes the data model diagram unless the plan moved past `expectedRevision`. */
   removeDataModelDiagram(
     scope: PlanScopeIds,
     planId: string,
     expectedRevision: number,
   ): Promise<StoredPlan | null>;
-  /**
-   * Replaces one stored record with `plan` if the stored one still hashes to
-   * `expectedHash` ({@link storedPlanHash}); a record already equal to `plan`
-   * is answered as it is, so a repeat is not a conflict. Null when the scope
-   * does not have the plan. For the fields a host merges itself (share state,
-   * comment threads); no content hook runs.
-   */
   replace(
     scope: PlanScopeIds,
     planId: string,
@@ -206,7 +136,6 @@ export interface PlanEngine {
   ): Promise<StoredPlan | null>;
 }
 
-/** The hash a record replacement is checked against. */
 export function storedPlanHash(plan: object): string {
   return createHash('sha256').update(JSON.stringify(plan)).digest('hex');
 }
@@ -251,11 +180,6 @@ function isStoredPlanRevision(value: unknown): value is StoredPlanRevision {
   );
 }
 
-/**
- * A plan the engine can carry. Structural only, so a plan from a newer or
- * differently-sourced writer is kept and passed through rather than
- * treated as damage.
- */
 export function isStoredPlan(value: unknown): value is StoredPlan {
   return (
     isRecord(value) &&
@@ -289,11 +213,6 @@ type PlansFileRead =
   | { kind: 'ok'; plans: StoredPlan[]; skipped: number }
   | { kind: 'damaged'; cause: unknown };
 
-/**
- * `strict` (every write) treats one unreadable record as a damaged file, so a
- * write never drops what it could not read. `lenient` (reads) skips such
- * records and counts them, so one bad record doesn't hide the rest.
- */
 function parsePlansFile(
   text: string | null,
   mode: 'strict' | 'lenient',
@@ -442,7 +361,6 @@ export function createPlanEngine(host: PlanEngineHost): PlanEngine {
         'lenient',
       );
     } catch (error) {
-      // A file the system refused to read (EACCES, EIO) is not an empty one.
       if (isUnreadablePathError(error)) throw error;
       return { plans: [], skipped: 0 };
     }
@@ -562,8 +480,6 @@ export function createPlanEngine(host: PlanEngineHost): PlanEngine {
       };
       if (!nextApprovedAt) delete updated.approvedAt;
       if (!nextDismissedAt) delete updated.dismissedAt;
-      // Derived fields the engine does not own change only with the content;
-      // other updates leave them untouched.
       if (contentChanged && host.onContentChange)
         updated = host.onContentChange(updated);
 
@@ -627,7 +543,6 @@ export function createPlanEngine(host: PlanEngineHost): PlanEngine {
           }
         }
 
-        // Idempotent with an explicit id: the stored plan, unchanged.
         if (input.id) {
           const existing = plans.find((plan) => plan.id === input.id);
           if (existing) return { kind: 'plan', plan: existing };
@@ -695,8 +610,6 @@ export function createPlanEngine(host: PlanEngineHost): PlanEngine {
         return { kind: 'plan', plan };
       });
       if (result.kind === 'plan') return result.plan;
-      // The creation lock is released before the revision writer takes it.
-      // The stored association survives a failed update or a reload.
       const updated = await update({
         projectId: input.projectId,
         worktreeId: input.worktreeId,

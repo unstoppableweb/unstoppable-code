@@ -85,7 +85,6 @@ import {
 const PAGE_TITLE = 'Environments';
 const PAGE_TEST_ID = 'settings-tab-environment';
 
-/** The variable editor's last validation problem, kept with its environment. */
 interface EditorValidation {
   readonly environmentId: string;
   readonly message: string;
@@ -93,11 +92,6 @@ interface EditorValidation {
 
 type EnvironmentsSaveStatus = 'idle' | 'saving' | 'saved' | 'error';
 
-/**
- * Everything the environments list, its detail page, its save bar and its
- * dialogs read and change. The config saves as a whole, so one save bar
- * serves the list and the detail and edits survive moving between them.
- */
 export interface EnvironmentsSettings {
   readonly data: EnvironmentConfigView | null;
   readonly status: EnvironmentsStoreStatus;
@@ -114,7 +108,6 @@ export interface EnvironmentsSettings {
   readonly validationMessage: string | null;
   readonly saveStatus: EnvironmentsSaveStatus;
   readonly saveError: string | null;
-  /** The raw save failure, offered through Copy details and never shown. */
   readonly saveErrorDetails: string | null;
   readonly pendingDeleteId: string | null;
   readonly globalDefaultsOpen: boolean;
@@ -141,12 +134,6 @@ export interface EnvironmentsSettings {
   readonly handleOpenWorkspaceSettings: (workspaceId: string) => void;
 }
 
-/**
- * Settings environments (CAN-4269), now on the Terminal tab: the list of
- * environments, whose first entry is the global runtime defaults, and a
- * drill-in detail for one. The state lives here so the Terminal tab can
- * place the list among its rows and swap the whole page for the detail.
- */
 // eslint-disable-next-line react-refresh/only-export-components -- the hook belongs with the rows it places
 export function useEnvironmentsSettings(): EnvironmentsSettings {
   const data = useEnvironmentsStore((s) => s.data);
@@ -178,8 +165,6 @@ export function useEnvironmentsSettings(): EnvironmentsSettings {
     (s) => s.openWorkspaceSettings,
   );
 
-  // The store auto-selects an environment on load, so its selection cannot
-  // tell the list from the detail. The open environment is local instead.
   const [openEnvironmentId, setOpenEnvironmentId] = useState<string | null>(
     null,
   );
@@ -187,7 +172,6 @@ export function useEnvironmentsSettings(): EnvironmentsSettings {
     'idle' | 'saving' | 'saved' | 'error'
   >('idle');
   const [saveError, setSaveError] = useState<string | null>(null);
-  // The raw save failure, offered through Copy details and never shown.
   const [saveErrorDetails, setSaveErrorDetails] = useState<string | null>(null);
   const [editorValidation, setEditorValidation] =
     useState<EditorValidation | null>(null);
@@ -207,8 +191,6 @@ export function useEnvironmentsSettings(): EnvironmentsSettings {
       if (savedTimerRef.current !== null) {
         window.clearTimeout(savedTimerRef.current);
         savedTimerRef.current = null;
-        // A hidden Settings page keeps its state: end "Saved." now, as the
-        // timer would have.
         setSaveStatus((current) => (current === 'saved' ? 'idle' : current));
       }
     },
@@ -245,8 +227,6 @@ export function useEnvironmentsSettings(): EnvironmentsSettings {
     [data],
   );
 
-  // Derived on every render, so a reload, retry, or delete that removes the
-  // open environment falls back to the list.
   const openEnvironment = useMemo<EnvironmentDefinitionView | undefined>(
     () =>
       openEnvironmentId === null
@@ -270,7 +250,6 @@ export function useEnvironmentsSettings(): EnvironmentsSettings {
   const resolvedSources = useMemo(() => {
     if (!data || !resolvedPreview) return new Map<string, string>();
     const map = new Map<string, string>();
-    // Walk from leaf to ancestor so the closest source wins.
     const chain = [
       ...(resolvedPreview.environmentId ? [resolvedPreview.environmentId] : []),
       ...resolvedPreview.inheritedEnvironmentIds,
@@ -289,16 +268,11 @@ export function useEnvironmentsSettings(): EnvironmentsSettings {
     return map;
   }, [data, resolvedPreview]);
 
-  // Compared with the store's saved config, not a mount-time snapshot: edits
-  // outlive this tab, which remounts on every Settings open.
   const dirty = useMemo(() => {
     if (!data || baseline === null) return false;
     return environmentEditorBaseline(data) !== baseline;
   }, [baseline, data]);
 
-  // A validation problem outlives its editor: backing out of the detail
-  // keeps save blocked, and the message names the environment. Reopening
-  // the environment remounts the editor, which reports afresh.
   const validationEnvironment = useMemo(
     () =>
       editorValidation === null
@@ -422,7 +396,6 @@ export function useEnvironmentsSettings(): EnvironmentsSettings {
   const handleValidationChange = useCallback(
     (message: string | null): void => {
       if (openEnvironmentIdForValidation === undefined) return;
-      // An editor that mounts clean only clears its own environment's problem.
       setEditorValidation((current) =>
         message !== null
           ? { environmentId: openEnvironmentIdForValidation, message }
@@ -526,7 +499,6 @@ export function useEnvironmentsSettings(): EnvironmentsSettings {
 
   const handleOpenWorkspaceSettings = useCallback(
     (workspaceId: string): void => {
-      // The project dialog would open behind the Settings overlay.
       useNavigationStore.getState().closeSettings();
       openWorkspaceSettings({ workspaceId, initialTab: 'environment' });
     },
@@ -587,7 +559,6 @@ interface EnvironmentsPartProps {
   readonly settings: EnvironmentsSettings;
 }
 
-/** The secure storage notice for a failed read or write of secret values. */
 export function EnvironmentsStorageNotice({
   settings,
 }: EnvironmentsPartProps): JSX.Element {
@@ -600,10 +571,6 @@ export function EnvironmentsStorageNotice({
   );
 }
 
-/**
- * The save bar. On the detail page it always shows; on the list (`whenNeeded`)
- * only while there is something to save or say.
- */
 export function EnvironmentsSaveBar({
   settings,
   whenNeeded = false,
@@ -694,7 +661,6 @@ export function EnvironmentsSaveBar({
   );
 }
 
-/** The global runtime defaults dialog and the delete confirmation. */
 export function EnvironmentsDialogs({
   settings,
 }: EnvironmentsPartProps): JSX.Element | null {
@@ -760,7 +726,6 @@ export function EnvironmentsDialogs({
   );
 }
 
-/** The runtimes the global defaults name, as one quiet line. */
 function globalDefaultsSummary(
   data: EnvironmentConfigView,
 ): string | undefined {
@@ -772,13 +737,6 @@ function globalDefaultsSummary(
   return unique.length === 0 ? undefined : unique.join(', ');
 }
 
-/**
- * The Environments rows of a settings group: New environment, then the
- * global defaults, then every environment. Each environment opens its
- * detail. The add row leads the list, though `SettingsAddRow` is documented
- * as a list's last row: Daniil's call (2026-11-30), matching New preset.
- * While the list cannot load, a row says so and offers Try again instead.
- */
 export function EnvironmentsRows({
   settings,
 }: EnvironmentsPartProps): JSX.Element {
@@ -837,19 +795,6 @@ export function EnvironmentsRows({
   );
 }
 
-/**
- * One environment, in a dialog over the list that named it: its name and
- * parent, its variables, and where it is used (Daniil, 2026-11-26; it was a
- * page that replaced the list). Parts that have nothing to say are left out:
- * the values after inheritance show only while a parent adds a variable this
- * environment does not set (otherwise they are the list above), and Delete
- * shows only for an environment that can ever be deleted.
- *
- * The config saves as a whole, so the footer's Save changes saves every
- * pending edit; with nothing to save, the footer's one action is Done.
- * Closing keeps unsaved edits pending; the list's own save bar then offers
- * them.
- */
 export function EnvironmentDetailDialog({
   settings,
 }: EnvironmentsPartProps): JSX.Element | null {
@@ -874,7 +819,6 @@ export function EnvironmentDetailDialog({
     Object.keys(settings.resolvedPreview.applied).some(
       (key) => !ownKeys.has(key),
     );
-  // A default environment is never deletable, so it has no Delete to offer.
   const builtIn =
     DEFAULT_ENVIRONMENT_ID_SET.has(openEnvironment.id) ||
     openEnvironment.isDefault;
@@ -882,7 +826,6 @@ export function EnvironmentDetailDialog({
     <DialogModal
       title={openEnvironment.name}
       subtitle="Variables given to what this app runs."
-      // A compact dialog: one column of fields (Daniil, 2026-11-30).
       maxWidth="md"
       onClose={settings.backToList}
       dataTestId={PAGE_TEST_ID}
@@ -904,10 +847,6 @@ export function EnvironmentDetailDialog({
               Saved.
             </span>
           )}
-          {/* One completing action, never two (Daniil, 2026-11-30): Save
-              changes while there are edits (or a save is running), Done
-              once there is nothing left to save. The × and Escape close
-              either way, keeping unsaved edits for the list's save bar. */}
           {settings.dirty || saveStatus === 'saving' ? (
             <Button
               size="compact"
@@ -937,11 +876,6 @@ export function EnvironmentDetailDialog({
         </>
       }
     >
-      {/* Sections split by dividers (Daniil, 2026-11-30): the name and
-          parent, the variables, where it is used, then Delete in its own
-          box. 20px around each divider, more than the space inside a
-          section, so each field's hints and actions read as its own. The
-          dialog still fits a 900px window unscrolled. */}
       <div className="flex flex-col gap-5" data-testid="environments-detail">
         <EnvironmentsStorageNotice settings={settings} />
         {saveStatus === 'error' && !storageNoticeFailure && (
@@ -984,9 +918,6 @@ export function EnvironmentDetailDialog({
           </FormField>
         </div>
         <Divider />
-        {/* The section heads itself: "Variables" and where values are
-            kept on the left, the Key-Value / Bulk switch on the right
-            (Daniil, 2026-11-30). On the dialog itself, never a box. */}
         <div
           className="flex w-full min-w-0 flex-col gap-2"
           data-testid="environments-variables-group"
@@ -1037,10 +968,6 @@ export function EnvironmentDetailDialog({
             />
           </div>
         </FormField>
-        {/* Deleting is its own section at the end, after a divider like the
-            others: a quiet red action with its trash mark, built like Add
-            variable and on the same left edge (Daniil, 2026-11-30). A
-            default environment is never deletable, so it has no section. */}
         {builtIn ? null : (
           <>
             <Divider />
@@ -1068,10 +995,6 @@ export function EnvironmentDetailDialog({
   );
 }
 
-/**
- * The former Environments page, kept for its old mount: Settings now opens
- * the Terminal tab for the `environment` section, where the same list sits.
- */
 export function EnvironmentsTab(): JSX.Element {
   const settings = useEnvironmentsSettings();
   return (
@@ -1080,7 +1003,6 @@ export function EnvironmentsTab(): JSX.Element {
       <SettingsGroup>
         <EnvironmentsRows settings={settings} />
       </SettingsGroup>
-      {/* The open environment's dialog has its own Save changes. */}
       {settings.openEnvironment ? null : (
         <EnvironmentsSaveBar settings={settings} whenNeeded />
       )}
@@ -1097,7 +1019,6 @@ interface EnvironmentListRowProps {
   onOpen: (id: string) => void;
 }
 
-/** One environment in the list. The whole row opens its detail. */
 function EnvironmentListRow({
   environment,
   config,

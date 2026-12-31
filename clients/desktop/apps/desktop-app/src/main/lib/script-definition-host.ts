@@ -38,14 +38,6 @@ import {
   type ScriptHookSettingsSource,
 } from './workspace-script-hook-settings';
 
-/*
- * The desktop host behind `core.script.definition.*` (CAN-4153): it projects
- * a portable target onto host checkouts, reads the sources the core policy
- * ranks, and applies changes only through the W5 settings command
- * (`core.workspace.scripts.update`), which stays the single settings writer.
- * Source-controlled files are never written.
- */
-
 export async function readSingleRepoProject(
   projectId: string,
 ): Promise<SingleRepoSidebarItem> {
@@ -60,7 +52,6 @@ export async function readSingleRepoProject(
   return project;
 }
 
-/** A worktree's checkouts instead of the source checkouts. */
 function worktreePaths(
   target: CoreScriptTarget,
 ): WorkspaceScriptResolutionPaths | undefined {
@@ -123,7 +114,6 @@ function scriptErrorCode(error: unknown): CoreScriptErrorCode | undefined {
   return undefined;
 }
 
-/** A keyed receipt is scoped to the caller's interface. */
 function settingsSource(
   caller: CanopyCallerDescriptor,
 ): ScriptHookSettingsSource {
@@ -154,8 +144,6 @@ export const desktopScriptDefinitionsHost: CoreScriptDefinitionsHost = {
   async readLocal(target) {
     if (target.kind === 'project')
       return (await readSingleRepoProject(target.workspaceId)).scripts;
-    // The settings writer refuses a manifest it can't read, so a read that
-    // plans a change refuses it too instead of reporting no settings.
     const { config, authority } = await readWorkspaceConfigDetailed(
       target.workspaceId,
     );
@@ -176,7 +164,6 @@ export const desktopScriptDefinitionsHost: CoreScriptDefinitionsHost = {
     return repo.scripts;
   },
   async localRevision(target) {
-    // Only legacy test stores keep no revisions.
     const [current] =
       (await getW5IdentityStore()?.readRevisions([
         { kind: 'workspace', workspaceId: target.workspaceId },

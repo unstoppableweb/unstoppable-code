@@ -21,15 +21,9 @@ export interface UseHomeSlashCommandsResult {
     entry: InvocableInventoryEntry,
     insertResolvedText: (text: string) => void,
   ) => Promise<InventorySelectionStatus>;
-  /**
-   * List the inventory cache again, for the composer menu opening: the
-   * backend re-checks the inherited Cursor folders, which no Canopy mutation
-   * marks stale.
-   */
   reloadInventory: () => Promise<void>;
 }
 
-/** Home's store adapter over the shared, context-driven inventory flow. */
 export function useHomeSlashCommands(): UseHomeSlashCommandsResult {
   const {
     workspaceId,
@@ -67,8 +61,6 @@ export function useHomeSlashCommands(): UseHomeSlashCommandsResult {
   );
   const shared = useComposerInventoryCommands({
     providerType,
-    // Cursor has no provider discovery; a cached result from another
-    // provider's draft must not be listed as a Cursor command.
     discoveredCommands:
       providerType === 'cursor' ||
       providerType === 'copilot' ||
@@ -98,8 +90,6 @@ export function useHomeSlashCommands(): UseHomeSlashCommandsResult {
       );
     },
     commit: (selections, text, onInserted) => {
-      // `null`: an inherited row enabled nothing, so the draft keeps its
-      // selections and only the text lands.
       if (selections) setPluginSelections(selections);
       onInserted?.(text);
     },

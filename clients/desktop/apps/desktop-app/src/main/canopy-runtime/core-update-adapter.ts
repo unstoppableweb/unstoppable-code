@@ -5,13 +5,6 @@ import {
 } from '@canopy/core-runtime/update';
 import { remoteUpdatePolicy } from '../remote-control/remote-update-policy';
 
-/*
- * Registers `core.update.*` over the desktop package installer Electron main
- * hosts. The updater loads on the first call, never when the runtime is
- * built, and one handler set serves every client so the event stream counts
- * one sequence.
- */
-
 type UpdateHostResolver = () => Promise<CoreUpdateHost>;
 
 async function loadDesktopUpdateHost(): Promise<CoreUpdateHost> {

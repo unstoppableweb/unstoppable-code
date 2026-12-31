@@ -6,11 +6,6 @@ import type {
   StepResult,
 } from '@canopy/execution-engine/types/pipeline';
 
-/**
- * A job status as the details view shows it. A job held for memory
- * (`waiting_for_capacity`, CAN-6325) shows as queued until the view renders
- * the hold on its own.
- */
 export type JobStatus = Exclude<JobResult['status'], 'waiting_for_capacity'>;
 
 export function presentedJobStatus(
@@ -19,10 +14,6 @@ export function presentedJobStatus(
   return status === 'waiting_for_capacity' ? 'queued' : status;
 }
 
-/**
- * Canonical display order for job statuses in the pipeline details view.
- * Active/in-progress states appear first, then terminal states.
- */
 export const JOB_STATUS_ORDER = [
   'queued',
   'pending',
@@ -35,7 +26,6 @@ export const JOB_STATUS_ORDER = [
   'skipped',
 ] as const satisfies readonly JobStatus[];
 
-// Compile-time guard: errors if any JobStatus is missing from JOB_STATUS_ORDER.
 type AllJobStatusesCovered = [JobStatus] extends [
   (typeof JOB_STATUS_ORDER)[number],
 ]
@@ -49,12 +39,6 @@ export interface JobStatusCount {
   count: number;
 }
 
-/**
- * Returns the set of job statuses present in the execution, with counts,
- * ordered by JOB_STATUS_ORDER. Statuses with zero jobs are omitted.
- *
- * Matrix variants are physical jobs, so their statuses are counted directly.
- */
 export function getPresentJobStatuses(state: ExecutionState): JobStatusCount[] {
   const counts = new Map<JobStatus, number>();
   for (const job of Object.values(state.jobs)) {
@@ -76,22 +60,9 @@ export function getPresentJobStatuses(state: ExecutionState): JobStatusCount[] {
   return result;
 }
 
-/**
- * Health statuses that warrant surfacing the advisor panel prominently. The
- * advisor is promoted (expanded) only when something needs attention, so
- * 'healthy', 'complete', and 'unknown' are intentionally excluded.
- */
 const PROMOTE_ADVISOR_HEALTH: ReadonlySet<PipelineAdvisorHealthStatus> =
   new Set(['watch', 'degraded', 'blocked'] as const);
 
-/**
- * Returns true when the pipeline advisor snapshot has a latest report whose
- * health status indicates the run needs attention ('watch', 'degraded', or
- * 'blocked'). Returns false when the snapshot or its report is absent, or when
- * health is 'healthy', 'complete', or 'unknown'.
- *
- * Used to decide whether to surface the advisor panel prominently.
- */
 export function shouldPromoteAdvisor(
   snapshot: PipelineAdvisorSnapshot | undefined,
 ): boolean {
@@ -116,11 +87,6 @@ function stringifyEventInputValue(value: unknown): string {
   return JSON.stringify(value);
 }
 
-/**
- * Builds the flattened key/value map of event inputs surfaced in the pipeline
- * details view. Combines `state.inputs` with durable plan/task paths exposed by
- * `plan_ready` / `task_ready` event data.
- */
 export function buildEventInputs(
   state: ExecutionState,
 ): Record<string, string> {
@@ -142,10 +108,6 @@ export function buildEventInputs(
   return result;
 }
 
-/**
- * Returns true when the given step result should be expanded by default in
- * the pipeline details view. Only running steps are auto-expanded.
- */
 export function isStepDefaultExpanded(
   stepResult: StepResult | undefined,
 ): boolean {

@@ -3,14 +3,8 @@ import type { PersistedChatTab } from '@canopy/agent-transcript/chat-state/types
 export type TurnEnds = NonNullable<PersistedChatTab['turnEnds']>;
 type TurnEndOutcome = TurnEnds[string]['outcome'];
 
-/** The most turn ends a chat keeps. */
 export const TURN_END_LIMIT = 64;
 
-/**
- * Records how the turn of `userMessageId` ended. Past the limit, the oldest
- * completed ends go first, since acceptance order also reports a completed
- * turn, then the oldest of the rest. The end of `keep` is never dropped.
- */
 export function withTurnEnd(
   ends: TurnEnds | undefined,
   userMessageId: string,
@@ -35,7 +29,6 @@ export function withTurnEnd(
   return next;
 }
 
-/** Drops the recorded end of a turn that runs again. */
 export function withoutTurnEnd(
   ends: TurnEnds | undefined,
   userMessageId: string,
@@ -48,7 +41,6 @@ export function withoutTurnEnd(
   return Object.keys(next).length > 0 ? next : undefined;
 }
 
-/** How the turn of `userMessageId` ended, when its chat recorded it. */
 export function recordedTurnEnd(
   ends: TurnEnds | undefined,
   userMessageId: string,

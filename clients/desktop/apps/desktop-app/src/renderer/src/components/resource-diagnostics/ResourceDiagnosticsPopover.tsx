@@ -1,6 +1,4 @@
-import { Surface } from '@canopy/ui-shared/components';
-import { Heading } from '@canopy/ui-shared/components';
-import { useEffect, useMemo, useState, type JSX } from 'react';
+import { useEffect, useId, useMemo, useState, type JSX } from 'react';
 import type {
   ResourceGroupId,
   ResourceMonitorSnapshot,
@@ -8,6 +6,10 @@ import type {
   SidebarItem,
 } from '@canopy/desktop-shared/types';
 import { CHAT_LABEL } from '@canopy/protocol';
+import {
+  RESOURCE_HISTORY_MS,
+  useResourceMonitorStore,
+} from '@/stores/resourceMonitorStore';
 import { useNavigationStore } from '@/stores/navigationStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useProjectsStore } from '@/stores/projectsStore';
@@ -23,19 +25,39 @@ import {
 import { RailIconButton } from '@canopy/ui-shared';
 import {
   Button,
+  Fact,
+  FactList,
   DataTableBody,
   DataTableCell,
   DataTableFrame,
   DataTableHead,
   DataTableHeaderCell,
   DataTableRow,
+  Divider,
   ErrorBanner,
   EmptyStateRow,
+  Inline,
+  Stack,
+  Surface,
   Tooltip,
   DisclosureChevron,
   DisclosureToggle,
 } from '@canopy/ui-shared/components';
-import { SettingsIcon } from '@canopy/ui-shared/icons/AppIcons';
+import {
+  type AppIcon,
+  ResourceAgentIcon,
+  ResourceAppProcessesIcon,
+  ResourceBackgroundTabIcon,
+  ResourceBrowserIcon,
+  ResourceGpuIcon,
+  ResourceGraphIcon,
+  ResourceMainIcon,
+  ResourceRendererIcon,
+  ResourceServiceIcon,
+  ResourceTerminalIcon,
+  ResourceUtilityIcon,
+  SettingsIcon,
+} from '@canopy/ui-shared/icons/AppIcons';
 
 interface ResourceDiagnosticsPopoverProps {
   snapshot: ResourceMonitorSnapshot | null;
@@ -70,26 +92,10 @@ const GROUP_PRIORITY: Record<ResourceGroupId, number> = {
 
 const ELECTRON_PROCESS_LABEL_PREFIX = 'Electron ';
 
-/**
- * Rows carry no source glyph: most rows share a source, so the glyphs did not
- * tell rows apart. The source leads each name's details instead. A row with
- * children carries its chevron after its name, so every name, and the footer
- * labels, start at the same edge; children indent under their parent.
- */
 const TREE_INDENT_PX = 12;
 
-/**
- * Deeper rows stop indenting: the chevron follows the name inside the
- * clipped Name cell, so unbounded indentation could push it out of reach.
- * Past this depth the name truncates instead, and the chevron stays.
- */
 const TREE_INDENT_MAX_DEPTH = 4;
 
-/**
- * Sources whose processes the app runs for itself (Electron and the commands
- * it spawns, such as git), as opposed to agents, scripts, terminals, and
- * browser tabs it runs on someone's behalf.
- */
 const APP_MANAGED_GROUPS: ReadonlySet<ResourceGroupId> =
   new Set<ResourceGroupId>(['app', 'other']);
 
@@ -181,7 +187,6 @@ function compareRows(
       getProcessDisplayLabel(b.process),
     );
     if (nameDelta !== 0) return sign * nameDelta;
-    // Fallback: Memory desc.
     const memoryDelta = compareNumeric(
       b.process.memoryRssBytes,
       a.process.memoryRssBytes,
@@ -195,7 +200,6 @@ function compareRows(
       ? compareNumeric(a.process.cpuPercent, b.process.cpuPercent)
       : compareNumeric(a.process.memoryRssBytes, b.process.memoryRssBytes);
   if (primary !== 0) return sign * primary;
-  // Fallback: Name/type asc.
   return compareByGroupNameThenId(a, b);
 }
 
@@ -203,6 +207,40 @@ function shouldRenderProcess(process: ResourceProcessSnapshot): boolean {
   return !(
     process.kind === 'codex-app-server-pool' && typeof process.pid !== 'number'
   );
+}
+
+function getProcessIcon(process: ResourceProcessSnapshot): AppIcon {
+  switch (process.kind) {
+    case 'electron-main':
+      return ResourceMainIcon;
+    case 'electron-renderer':
+      return ResourceRendererIcon;
+    case 'electron-gpu':
+      return ResourceGpuIcon;
+    case 'electron-utility':
+      return ResourceUtilityIcon;
+    case 'in-app-browser':
+      return process.metadata?.type === 'browser' &&
+        !process.metadata.browser.visible
+        ? ResourceBackgroundTabIcon
+        : ResourceBrowserIcon;
+    case 'codex-app-server-pool':
+    case 'chat-provider':
+      return ResourceAgentIcon;
+    case 'terminal':
+    case 'script':
+    case 'hook':
+      return ResourceTerminalIcon;
+    case 'pipeline-execution':
+    case 'pipeline-step':
+      return ResourceGraphIcon;
+    case 'other':
+      if (process.id.startsWith('daemon:codeGraph-host:'))
+        return ResourceGraphIcon;
+      return process.groupId === 'app'
+        ? ResourceServiceIcon
+        : ResourceUtilityIcon;
+  }
 }
 
 function getProcessDisplayLabel(process: ResourceProcessSnapshot): string {
@@ -219,12 +257,6 @@ function getProcessDisplayLabel(process: ResourceProcessSnapshot): string {
   return stripped.charAt(0).toUpperCase() + stripped.slice(1);
 }
 
-/**
- * Unregistered processes arrive as flat roots. Nests each under the root that
- * spawned it, so an agent's shells and commands roll up under the agent, and
- * gives a parent its subtree's usage the way registered rows already carry.
- * Electron processes never adopt: what they spawn is its own source.
- */
 function adoptChildProcesses(
   items: ResourceProcessSnapshot[],
 ): ResourceProcessSnapshot[] {
@@ -279,7 +311,6 @@ function getRootProcesses(
     snapshot.groups.flatMap((group) =>
       group.items
         .filter(shouldRenderProcess)
-        // Rows take the group they were reported in, whatever the item says.
         .map((item) =>
           item.groupId === group.id ? item : { ...item, groupId: group.id },
         ),
@@ -301,11 +332,14 @@ function getAppManagedTotals(roots: ResourceProcessSnapshot[]): {
   };
 }
 
+const PREVIEW_COUNT = 5;
+
 function flattenRows(
   roots: ResourceProcessSnapshot[],
   sort: ResourceDiagnosticsSortState,
   context: ResourceDiagnosticsContext,
   expanded: ReadonlySet<string>,
+  showAll: boolean,
 ): FlattenedRow[] {
   const rows: FlattenedRow[] = [];
   const rootRows = roots.map((item) => {
@@ -353,7 +387,9 @@ function flattenRows(
     children.forEach(appendProcess);
   };
 
-  rootRows.sort((a, b) => compareRows(a, b, sort)).forEach(appendProcess);
+  rootRows.sort((a, b) => compareRows(a, b, sort));
+  const visible = showAll ? rootRows : rootRows.slice(0, PREVIEW_COUNT);
+  visible.forEach(appendProcess);
   return rows;
 }
 
@@ -540,10 +576,173 @@ function deriveRowDetails(
   );
 }
 
-/**
- * The Resources panel's contents. `ResourceDiagnosticsControl` hosts it in the
- * shared `Popover`, which owns the surface, placement and dismissal.
- */
+const TREND_COLUMNS = 32;
+const TREND_ROWS = 12;
+const COLUMN_PITCH = 5;
+const ROW_PITCH = 4;
+const TREND_WIDTH = TREND_COLUMNS * COLUMN_PITCH;
+const TREND_HEIGHT = TREND_ROWS * ROW_PITCH;
+
+const TREND_METRICS = {
+  cpu: {
+    minimumRange: 10,
+    highlight: 'var(--fg-accent)',
+    fill: 'var(--bg-accent)',
+  },
+  memory: {
+    minimumRange: 1024 ** 3,
+    highlight: 'var(--chart-positive)',
+    fill: 'var(--chart-categorical-5)',
+  },
+};
+
+function ResourceSummary({
+  snapshot,
+}: {
+  snapshot: ResourceMonitorSnapshot;
+}): JSX.Element {
+  const history = useResourceMonitorStore((state) => state.history);
+  const latest = history[history.length - 1];
+  let cursor = 0;
+  const samples = Array.from({ length: TREND_COLUMNS }, (_, index) => {
+    if (!latest) return undefined;
+    const age =
+      ((TREND_COLUMNS - 1 - index) * RESOURCE_HISTORY_MS) / (TREND_COLUMNS - 1);
+    while (
+      cursor < history.length &&
+      history[cursor].time <= latest.time - age
+    ) {
+      cursor += 1;
+    }
+    return history[cursor - 1];
+  });
+  return (
+    <div
+      className="col-start-1 row-start-1 -mx-4 min-w-0 pb-1.5"
+      data-testid="resource-diagnostics-popover-totals"
+    >
+      <Surface variant="popover-summary" padding="page-inline">
+        <FactList
+          layout="stacked"
+          columns={2}
+          columnGap="10"
+          valueSize="large"
+          size="xs"
+        >
+          <Fact label="CPU" numeric>
+            <Stack gap="group">
+              {formatCpuPercent(snapshot.cpuPercent)}%
+              <ResourceTrend
+                metric="cpu"
+                values={samples.map((point) => point?.cpuPercent)}
+              />
+            </Stack>
+          </Fact>
+          <Fact label="Memory" numeric>
+            <Stack gap="group">
+              {formatMemoryBytes(snapshot.memoryRssBytes)}
+              <ResourceTrend
+                metric="memory"
+                values={samples.map((point) => point?.memoryRssBytes)}
+              />
+            </Stack>
+          </Fact>
+        </FactList>
+      </Surface>
+      <Divider />
+    </div>
+  );
+}
+
+function ResourceTrend({
+  metric,
+  values,
+}: {
+  metric: keyof typeof TREND_METRICS;
+  values: readonly (number | undefined)[];
+}): JSX.Element {
+  const id = useId();
+  const { minimumRange, highlight, fill } = TREND_METRICS[metric];
+  const readings = values.filter((value) => value !== undefined);
+  const low = readings.length ? Math.min(...readings) : 0;
+  const range = Math.max(Math.max(...readings) - low, minimumRange);
+  return (
+    <svg
+      viewBox={`0 0 ${TREND_WIDTH} ${TREND_HEIGHT}`}
+      className="block w-full"
+      aria-hidden="true"
+    >
+      <defs>
+        <linearGradient
+          id={id}
+          gradientUnits="userSpaceOnUse"
+          x1="0"
+          x2="0"
+          y1="0"
+          y2={TREND_HEIGHT}
+        >
+          <stop stopColor={highlight} />
+          <stop offset="0.6" stopColor={fill} />
+          <stop offset="1" stopColor={fill} stopOpacity="0.45" />
+        </linearGradient>
+        <radialGradient id={`${id}-backdrop`} gradientTransform="scale(1 1.6)">
+          <stop offset="0.33" stopColor="var(--line-base)" stopOpacity="0.65" />
+          <stop offset="1" stopColor="var(--line-base)" stopOpacity="0" />
+        </radialGradient>
+        <pattern
+          id={`${id}-cell`}
+          width={COLUMN_PITCH}
+          height={ROW_PITCH}
+          patternUnits="userSpaceOnUse"
+        >
+          <rect x="1" y="1" width="3" height="2" rx="0.25" />
+        </pattern>
+        <mask id={`${id}-grid`} style={{ maskType: 'alpha' }}>
+          <rect
+            width={TREND_WIDTH}
+            height={TREND_HEIGHT}
+            fill={`url(#${id}-cell)`}
+          />
+        </mask>
+      </defs>
+      <g mask={`url(#${id}-grid)`}>
+        <rect
+          width={TREND_WIDTH}
+          height={TREND_HEIGHT}
+          fill={`url(#${id}-backdrop)`}
+        />
+        {values.map((value, index) => {
+          if (value === undefined) return null;
+          const rows =
+            1 + Math.round(((value - low) / range) * (TREND_ROWS - 2));
+          const height = rows * ROW_PITCH;
+          const x = index * COLUMN_PITCH;
+          const y = TREND_HEIGHT - height;
+          return (
+            <g key={x}>
+              <rect
+                x={x}
+                y={y}
+                width={COLUMN_PITCH}
+                height={height}
+                fill={`url(#${id})`}
+                opacity={0.75 + (0.25 * index) / (TREND_COLUMNS - 1)}
+              />
+              <rect
+                x={x}
+                y={y}
+                width={COLUMN_PITCH}
+                height={ROW_PITCH}
+                fill={highlight}
+              />
+            </g>
+          );
+        })}
+      </g>
+    </svg>
+  );
+}
+
 export function ResourceDiagnosticsPopover({
   snapshot,
   error,
@@ -555,10 +754,10 @@ export function ResourceDiagnosticsPopover({
   const selectWorktree = useChatStore((s) => s.selectWorktree);
   const projects = useProjectsStore((s) => s.projects);
   const hasHydratedProjects = useProjectsStore((s) => s.hasHydratedProjects);
+  const [showAll, setShowAll] = useState(false);
   const [sort, setSortLocal] = useState<ResourceDiagnosticsSortState>(
     getResourceDiagnosticsSortState,
   );
-  // Trees start collapsed; row ids are stable across samples.
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -610,68 +809,44 @@ export function ResourceDiagnosticsPopover({
     [snapshot],
   );
   const rows = useMemo(
-    () => flattenRows(roots, sort, diagnosticsContext, expanded),
-    [roots, sort, diagnosticsContext, expanded],
+    () => flattenRows(roots, sort, diagnosticsContext, expanded, showAll),
+    [roots, sort, diagnosticsContext, expanded, showAll],
   );
   const appManagedTotals = useMemo(() => getAppManagedTotals(roots), [roots]);
 
-  // Portaled over titlebar/sidebar drag rects; app-region ignores z-order,
-  // so the controls' container opts out.
-  // One column, so only the list shrinks. The content never outgrows the
-  // popover's room (`--floating-menu-max-height`, less its 24px of inset): the
-  // list gives up height down to its header and two rows, and past that the
-  // parts run on below the popover's foot and the popover scrolls. The title,
-  // banners, totals and Memory report never shrink, so nothing overlaps. The
-  // column's gaps differ by pair (8px under the title and a banner, flush
-  // between the rows), so they are each part's own padding.
   return (
     <div
-      className="electron-no-drag flex max-h-[calc(var(--floating-menu-max-height,100vh)_-_1.5rem)] flex-col"
+      className="electron-no-drag flex max-h-[var(--floating-menu-max-height,100vh)] flex-col px-4 pt-4 pb-1"
       data-testid="resource-diagnostics-popover-content"
     >
-      <div className="flex shrink-0 items-center gap-3 pb-2">
-        <Heading level={3} variant="title" truncate className="min-w-0 flex-1">
-          Resources
-        </Heading>
-        {snapshot && (
-          <span
-            className="flex gap-2 text-xs tabular-nums fg-tertiary"
-            data-testid="resource-diagnostics-popover-totals"
-          >
-            <span>{formatCpuPercent(snapshot.cpuPercent)}% CPU</span>
-            <span>{formatMemoryBytes(snapshot.memoryRssBytes)}</span>
-          </span>
+      <div className="-mt-1 grid shrink-0">
+        {snapshot ? (
+          <ResourceSummary snapshot={snapshot} />
+        ) : (
+          <div className="col-start-1 row-start-1 min-w-0 pr-8 pb-2">
+            {loading ? (
+              <p className="text-xs fg-tertiary">Measuring resources…</p>
+            ) : error ? (
+              <ErrorBanner
+                errorSource="resource-diagnostics-popover"
+                className=""
+                error="Resource metrics unavailable"
+              />
+            ) : (
+              <EmptyStateRow title="No resource samples yet." />
+            )}
+          </div>
         )}
-        <RailIconButton
-          icon={SettingsIcon}
-          aria-label="Open performance settings"
-          tooltipLabel="Performance settings"
-          data-testid="resource-diagnostics-popover-settings"
-          onClick={handleOpenPerformanceSettings}
-          // The glyph, not the button, meets the 12px content inset.
-          inset="tight-end"
-        />
-      </div>
-
-      {loading && (
-        <p className="shrink-0 text-xs fg-tertiary">Measuring resources…</p>
-      )}
-
-      {!loading && !snapshot && error && (
-        <div className="shrink-0">
-          <ErrorBanner
-            errorSource="resource-diagnostics-popover"
-            className=""
-            error="Resource metrics unavailable"
+        <div className="col-start-1 row-start-1 -mr-1 flex aspect-square h-lh min-w-0 items-center justify-center self-start justify-self-end text-xs">
+          <RailIconButton
+            icon={SettingsIcon}
+            aria-label="Open performance settings"
+            tooltipLabel="Performance settings"
+            data-testid="resource-diagnostics-popover-settings"
+            onClick={handleOpenPerformanceSettings}
           />
         </div>
-      )}
-
-      {!loading && !snapshot && !error && (
-        <div className="shrink-0">
-          <EmptyStateRow title="No resource samples yet." />
-        </div>
-      )}
+      </div>
 
       {snapshot && error && (
         <div className="shrink-0 pb-2">
@@ -690,25 +865,16 @@ export function ResourceDiagnosticsPopover({
         </div>
       )}
 
-      {/* The rows and the footer rows share one 36px rhythm with a hairline
-          between them, so they sit flush. A table row draws its hairline
-          inside its 36px; a footer row's section border takes the
-          hairline's space, so the row gives it back. */}
       {snapshot && rows.length > 0 && (
-        <div className="flex min-h-25 flex-col">
+        <div className="flex min-h-23 flex-col">
           <DataTableFrame
             caption="Resource usage"
             layout="fixed"
-            appearance="plain"
-            // Shrinks when the popover is short; otherwise the 28px
-            // header and ten 36px rows, so it stops between rows.
+            appearance="compact"
             fill
-            maxHeight="24.25rem"
+            maxHeight="21.75rem"
           >
             <DataTableHead sticky>
-              {/* CPU fits its widest sort label; Memory is 8px wider
-              than its widest value, so the numbers stand clear of
-              CPU's. The totals row below repeats these widths. */}
               <SortHeader
                 label="Name"
                 column="name"
@@ -748,21 +914,18 @@ export function ResourceDiagnosticsPopover({
         </div>
       )}
 
-      {snapshot && (
+      {snapshot && (showAll || roots.length <= PREVIEW_COUNT) && (
         <Surface
           variant="section"
-          boundary="top"
+          boundary="table-row"
           className="shrink-0"
           data-testid="resource-diagnostics-popover-app-totals"
         >
-          {/* A row like the table's: the label in a name's ink where names
-          start, the totals in the numbers' ink under the CPU (3.5rem
-          column) and Memory (6rem column, less the plain table's 8px
-          end inset) values. */}
-          <div className="flex h-[calc(2.25rem_-_var(--border-hairline))] items-center text-s fg-secondary">
-            <span className="min-w-0 flex-1 truncate fg-primary">
-              App processes
-            </span>
+          <div className="flex h-8 items-center text-xs fg-secondary">
+            <Inline className="min-w-0 flex-1">
+              <ResourceAppProcessesIcon size="sm" className="shrink-0" />
+              <span className="truncate fg-primary">App processes</span>
+            </Inline>
             <span className="w-14 shrink-0 text-right tabular-nums">
               {formatCpuPercent(appManagedTotals.cpuPercent)}%
               <span className="sr-only"> CPU</span>
@@ -774,19 +937,35 @@ export function ResourceDiagnosticsPopover({
           </div>
         </Surface>
       )}
+      {roots.length > PREVIEW_COUNT && (
+        <Surface
+          variant="section"
+          boundary="table-row"
+          className="grid shrink-0"
+        >
+          <DisclosureToggle
+            variant="row"
+            open={showAll}
+            onClick={() => setShowAll(!showAll)}
+          >
+            <span className="flex h-8 items-center gap-2 fg-secondary">
+              <DisclosureChevron
+                direction={showAll ? 'up' : 'down'}
+                size="sm"
+                animated
+              />
+              <span className="group-hover:fg-primary">
+                {showAll ? 'Show fewer' : `Show all ${roots.length} processes`}
+              </span>
+            </span>
+          </DisclosureToggle>
+        </Surface>
+      )}
       <MemoryReportFooter onClose={onClose} />
     </div>
   );
 }
 
-/**
- * Creates a memory report, and opens the newest one's folder, while memory
- * diagnostics are on in Performance settings. The report's confirmation and
- * progress overlay are app-wide, so starting one closes this popover.
- *
- * The row reads the store's last known setting, so after the first read the
- * popover opens with it in place; each open refreshes it.
- */
 function MemoryReportFooter({
   onClose,
 }: {
@@ -813,9 +992,7 @@ function MemoryReportFooter({
         if (!active) return;
         setEnabled(status.enabled);
         setLastReport(status.lastReport);
-      } catch {
-        // Without a status the row keeps its last known state.
-      }
+      } catch {}
     })();
     return (): void => {
       active = false;
@@ -825,13 +1002,10 @@ function MemoryReportFooter({
   if (enabled !== true) return null;
   return (
     <Surface
-      // An action band, not another data row: it meets the popover's edges
-      // through its 12px inset and pads its content by the same 12px, so
-      // the buttons sit as far below its edge as above the popover's.
       variant="popover-footer"
       boundary="top"
-      padding="compact"
-      className="-mx-3 -mb-3 shrink-0"
+      padding="panel-heading"
+      className="-mx-4 -mb-1 shrink-0"
       data-testid="resource-diagnostics-popover-memory-report"
     >
       <div className="flex flex-col gap-2">
@@ -842,7 +1016,7 @@ function MemoryReportFooter({
             error="Couldn't open the folder"
           />
         )}
-        <div className="flex items-center gap-2 text-s fg-secondary">
+        <div className="flex items-center gap-2 text-xs fg-secondary">
           <span className="min-w-0 flex-1 truncate fg-primary">
             Memory report
           </span>
@@ -866,7 +1040,6 @@ function MemoryReportFooter({
               variant="secondary"
               disabled={reportBusy}
               data-testid="resource-diagnostics-popover-create-report"
-              // The row's label names the report, so the action can stay short.
               aria-label="Create memory report"
               onClick={() => {
                 onClose();
@@ -887,7 +1060,6 @@ interface SortHeaderProps {
   column: ResourceDiagnosticsSortColumn;
   sort: ResourceDiagnosticsSortState;
   onClick: (column: ResourceDiagnosticsSortColumn) => void;
-  /** Numbers right-align so their digits line up. */
   align: 'start' | 'end';
   width?: string;
 }
@@ -928,8 +1100,7 @@ function ResourceRow({
 }): JSX.Element {
   const { process, groupLabel, secondaryText, depth, navigationTarget } = row;
   const displayLabel = getProcessDisplayLabel(process);
-  // One line per process: the group, PID, and owner are details, shown on
-  // hover and read out with the name rather than taking a second line.
+  const ProcessIcon = getProcessIcon(process);
   const details = `${groupLabel}${secondaryText ? ` · ${secondaryText}` : ''}`;
   const clickable = navigationTarget !== null;
   const handleClick = (): void => {
@@ -945,12 +1116,13 @@ function ResourceRow({
     >
       <DataTableCell overflow="truncate">
         <div
-          className="flex min-w-0 items-center gap-1"
+          className="flex min-w-0 items-center gap-2"
           style={{
             paddingLeft:
               Math.min(depth, TREE_INDENT_MAX_DEPTH) * TREE_INDENT_PX,
           }}
         >
+          <ProcessIcon size="sm" className="shrink-0" />
           <Tooltip
             label={
               <span className="flex flex-col">
@@ -971,7 +1143,6 @@ function ResourceRow({
               <span className="sr-only">, {details}</span>
             </div>
           </Tooltip>
-          {/* After the name, so rows that expand keep the names' edge. */}
           {row.hasChildren ? (
             <DisclosureToggle
               variant="tree"

@@ -39,42 +39,25 @@ import type {
 } from '../../panels/registry-types';
 import type { PanelTabStyle } from './PanelTabBar';
 
-/**
- * All user-visible copy for the group chrome, injected via props because the
- * shared package cannot import the brand runtime. Apps that need branded or
- * localized copy pass their own labels; {@link DEFAULT_PANEL_CHROME_LABELS}
- * provides neutral English defaults.
- */
 export interface PanelChromeLabels {
-  /** Maximize ("Full screen") menu item label. */
   maximize: string;
-  /** Restore direct-button label, shown only while maximized. */
   restore: string;
-  /** Overflow ("…") menu trigger label. */
   more: string;
-  /** Close-group menu item label (closes every tab in the group). */
   close: string;
-  /** Split submenu section label. */
   split: string;
   splitUp: string;
   splitDown: string;
   splitLeft: string;
   splitRight: string;
-  /** Pop-out menu item label; only used when the item renders. */
   popOut?: string;
-  /** Why `popOut` is unavailable (the layout has a single group). */
   popOutBlocked?: string;
-  /** Direct expand-button label/tooltip, shown while the group is collapsed. */
   expand: string;
-  /** Empty-group placeholder copy (group with zero tabs). */
   emptyGroup?: string;
-  /** Close a single panel, including an empty one. */
   closeGroup?: string;
 }
 
 const DEFAULT_POP_OUT_LABEL = 'New window';
 
-/** Neutral English defaults for {@link PanelChromeLabels}. */
 export const DEFAULT_PANEL_CHROME_LABELS: PanelChromeLabels = {
   maximize: 'Full screen',
   restore: 'Exit full screen',
@@ -94,36 +77,16 @@ export const DEFAULT_PANEL_CHROME_LABELS: PanelChromeLabels = {
 
 export interface PanelChromeProps {
   groupId: string;
-  /** Whether this group is currently maximized (drives `aria-pressed`). */
   isMaximized: boolean;
-  /**
-   * Whether the layout has more than one group. Closing the last root group
-   * and maximizing a lone group are both disabled (the grid engine always
-   * holds at least one view, and maximize requires >= 2 views).
-   */
   hasMultipleGroups: boolean;
-  /** A collapsed drawer does not give the workspace anything to hide. */
   canMaximize?: boolean;
   callbacks: PanelIntentCallbacks;
-  /** @defaultValue {@link DEFAULT_PANEL_CHROME_LABELS} */
   labels?: PanelChromeLabels;
-  /**
-   * Whether the pop-out affordance should render. The button also requires
-   * `callbacks.onPopOutGroup` to be present (optional until Phase 9).
-   */
   canPopOut?: boolean;
-  /** Expanded tab bars expose a direct close button scoped to their tabs. */
   tabCount?: number;
-  /** A saved, collapsed horizontal strip can still be reopened. */
   expand?: { edge: PanelCollapseEdge } | null;
-  /** @deprecated Menus always use the shared owner-document floating layer. */
   floating?: boolean;
-  /** Fixed-layout presentation: direct Full screen/Exit full screen and Hide buttons. */
   minimal?: { hideLabel: string };
-  /**
-   * The group's tab style. Both tab styles use the shared Lucide glyphs.
-   * @defaultValue 'classic'
-   */
   tabStyle?: PanelTabStyle;
 }
 
@@ -150,7 +113,6 @@ function splitDirectionLabel(
   }
 }
 
-/** Pointing AWAY from the collapse edge (expand direction). */
 const EXPAND_ICONS: Record<PanelCollapseEdge, AppIcon> = {
   left: ChevronRightMediumIcon,
   right: ChevronLeftMediumIcon,
@@ -162,7 +124,6 @@ interface ChromeIcons {
   maximize: AppIcon;
   restore: AppIcon;
   close: AppIcon;
-  /** Size of the maximize/restore arrows. */
   arrowSize: number;
 }
 
@@ -173,11 +134,6 @@ const CHROME_ICONS: ChromeIcons = {
   arrowSize: 14,
 };
 
-/**
- * The workspace controls follow a visible group. Hosting them doesn't
- * prevent that group from closing when another panel remains.
- * Display-only; every gesture routes through {@link PanelIntentCallbacks}.
- */
 function PanelChromeComponent({
   groupId,
   isMaximized,
@@ -250,17 +206,15 @@ function PanelChromeComponent({
       : (resolvedLabels.closeGroup ?? 'Close panel');
   const closeGroup = (): void => callbacks.onCloseGroup(groupId);
   const menuItems: ActionMenuItem[] = [
-    ...SPLIT_DIRECTIONS.map(
-      (direction): ActionMenuItem => ({
-        key: `split-${direction}`,
-        label: splitDirectionLabel(resolvedLabels, direction),
-        icon: <PanelSplitDirectionIcon direction={direction} />,
-        testId: `panel-group-split-${groupId}-${direction}`,
-        onSelect: (): void => {
-          callbacks.onSplitGroup(groupId, direction);
-        },
-      }),
-    ),
+    ...SPLIT_DIRECTIONS.map((direction): ActionMenuItem => ({
+      key: `split-${direction}`,
+      label: splitDirectionLabel(resolvedLabels, direction),
+      icon: <PanelSplitDirectionIcon direction={direction} />,
+      testId: `panel-group-split-${groupId}-${direction}`,
+      onSelect: (): void => {
+        callbacks.onSplitGroup(groupId, direction);
+      },
+    })),
     ...(showPopOut
       ? [
           {
@@ -269,9 +223,6 @@ function PanelChromeComponent({
             icon: <PanelNewWindowIcon />,
             separatorBefore: true,
             testId: `panel-group-pop-out-${groupId}`,
-            // Popping out the ONLY group would empty the main grid, which the
-            // layout engine refuses — so the row must read as unavailable
-            // instead of silently doing nothing (same gate as Full screen).
             disabled: !hasMultipleGroups,
             tooltip: hasMultipleGroups
               ? undefined
@@ -328,7 +279,6 @@ function PanelChromeComponent({
             if (item.disabled || !item.onSelect) return;
             item.onSelect();
             setMenuOpen(false);
-            // Hand focus back to the trigger, as a Menu pick does.
             triggerRef.current?.focus({ preventScroll: true });
           }}
         />
@@ -352,9 +302,6 @@ function PanelChromeComponent({
             ref={triggerRef}
             surface="panelChrome"
             data-testid={`panel-group-menu-${groupId}`}
-            // Layout, not generic overflow: this menu is the four split
-            // directions plus window placement, so it takes the canvas-grid
-            // glyph rather than the "…" every other overflow trigger uses.
             icon={PanelLayoutIcon}
             aria-label={menuLabel}
             title={menuLabel}

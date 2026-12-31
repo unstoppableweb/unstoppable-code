@@ -72,22 +72,12 @@ export interface AppAdvisorInstructionSaveRequest {
 }
 
 export interface AppAdvisorInstructionsStoreOptions {
-  /** Canonical daemon data root. */
   readonly dataRoot: string;
-  /** Primary brand project config dir name (e.g. `.canopy`). */
   readonly projectConfigDirName: string;
-  /** Host platform supplied by `PlatformServices.os`; defaults to `'linux'`. */
   readonly platform?: NodeJS.Platform;
-  /** Directory flush callback; defaults to platform `syncDirectory`. */
   readonly syncDirectory?: (directoryPath: string) => Promise<void>;
-  /** Best-effort warning sink for non-fatal directory flush failures. */
   readonly warn?: (message: string, error?: unknown) => void;
-  /** Test seam invoked after re-observation, immediately before the first save write. */
   readonly beforeFirstWrite?: () => Promise<void> | void;
-  /**
-   * Optional test-only seam invoked right after persisting the copy-save
-   * receipt (`instruction-save.json`) and before writing `AGENTS.md`.
-   */
   readonly beforeMirrorWrite?: () => Promise<void> | void;
 }
 
@@ -150,11 +140,6 @@ async function optionalLstat(path: string): Promise<Stats | undefined> {
   }
 }
 
-/**
- * Verifies Canopy-owned container directories beneath `dataRoot` are not
- * symbolic links (never inspects ancestors above `dataRoot`, such as `/var`
- * -> `/private/var` on macOS).
- */
 export async function assertAppAdvisorDirsLinkFree(
   paths: readonly string[],
 ): Promise<void> {
@@ -178,7 +163,6 @@ export async function writeFileAtomicallyDurably(
     readonly tempPrefix: string;
     readonly syncDirectory?: (directoryPath: string) => Promise<void>;
     readonly warn?: (message: string, error?: unknown) => void;
-    /** Runs before each rename attempt, with the staged file's path. */
     readonly beforeRename?: (stagedPath: string) => void | Promise<void>;
   },
 ): Promise<void> {
@@ -241,7 +225,6 @@ function assertManagedInstructionLinks(
   }
 }
 
-/** Windows must inspect link components before any lookup that follows them. */
 async function inspectWindowsInstructionTarget(
   root: string,
   linkTarget: string,
@@ -674,13 +657,6 @@ function managedInstructionBytesDiffer({ entries }: Observation): boolean {
   return agents !== undefined && claude !== undefined && !agents.equals(claude);
 }
 
-/**
- * Single-writer store for Orchestrator (App Advisor) managed instructions
- * (`app_advisor_home/{AGENTS.md,CLAUDE.md}` + `app_advisor_instruction_save`).
- * Lifted faithfully from Electron main's `app-advisor-workspace.ts` and
- * `chat-project-instructions.ts` for byte-identical behavior across macOS,
- * Linux, and Windows.
- */
 export function createAppAdvisorInstructionsStore(
   options: AppAdvisorInstructionsStoreOptions,
 ): AppAdvisorInstructionsStore {
@@ -1027,8 +1003,6 @@ export function createAppAdvisorInstructionsStore(
           'Reload the folder before saving.',
         );
       }
-      // Recheck lease/deadline right before the first recovery mutation. Once
-      // the recovery write begins, it either completes or rolls back cleanly.
       checkNotEnded?.();
       await writeInstructionBytes(file, after, progress);
       outcome = {
@@ -1151,13 +1125,7 @@ export function createAppAdvisorInstructionsStore(
           'Reload the folder before pairing.',
         );
       }
-      if (!primary) {
-        // Default primary was just created; pair it now so we don't leave a
-        // half-created pair. When primary already existed, fence before the
-        // first mutation.
-      } else {
-        checkNotEnded?.();
-      }
+      if (primary) checkNotEnded?.();
       try {
         createdCounterpart = await createInstructionCounterpartExclusive(
           root,
@@ -1264,9 +1232,6 @@ export function createAppAdvisorInstructionsStore(
         offset: 0,
         truncated: false,
       };
-      // Final lease/cancellation/deadline fence immediately before the first
-      // in-place byte write. Once the primary write starts, the pair either
-      // commits atomically (with the v2 copy receipt) or rolls back cleanly.
       await options.beforeFirstWrite?.();
       checkNotEnded?.();
       try {

@@ -79,7 +79,6 @@ function itemMetadata(item: CostAttributedItem): string {
   return metadata.join(' · ');
 }
 
-/** A subagent or delegation row, interactive only when its host can open it. */
 export function AttributedCostRow({
   item,
   parentCost,
@@ -93,9 +92,6 @@ export function AttributedCostRow({
   const labelId = `${idPrefix}-label`;
   const metadataId = `${idPrefix}-metadata`;
   const amountId = `${idPrefix}-amount`;
-  // A subagent's or delegation's name comes from the conversation. Session
-  // replay masks it, and the row is named by its parts so the name is in no
-  // recorded attribute.
   const label = (
     <span id={labelId} className={REPLAY_MASK_CLASS}>
       {item.label}

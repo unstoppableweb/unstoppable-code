@@ -24,16 +24,12 @@ import {
 } from '../lib/daemon-workspace-repo-rules-route';
 import { registerIpcHandler } from './register';
 
-// Keep any synchronous failure inside the same promise as a failed send for
-// the IPC error and presence projections.
 async function send<T>(
   call: (route: DaemonWorkspaceRepoRulesRoute) => Promise<T>,
 ): Promise<T> {
   return call(daemonWorkspaceRepoRulesRoute());
 }
 
-// Parse before authorization to preserve the legacy validation errors. The
-// dispatcher authorizes the workspace and checkout. Only the daemon runs rules.
 export function registerRepoRulesHandlers(
   dispatcher: Pick<DesktopCanopyDispatcher, 'query'>,
   resolveCaller: (event: IpcMainInvokeEvent) => CanopyCallerDescriptor,
@@ -44,8 +40,6 @@ export function registerRepoRulesHandlers(
     worktreeId?: string,
   ): Promise<string> => {
     const caller = resolveCaller(event);
-    // Local opt-in grants ongoing checkout reads. Remote bridge callers cannot
-    // consent on behalf of the local account in this Phase 1 implementation.
     if (!isRepoRulesLocalCaller(caller))
       throw new Error(REPO_RULES_LOCAL_ONLY_MESSAGE);
     const workspace = await dispatcher.query(
@@ -119,8 +113,6 @@ export function registerRepoRulesHandlers(
       );
     },
   );
-  // CAN-9912: the daemon lists the checkouts' rule files; main reads none.
-  // The hint never blocks Settings, so any failure answers absent.
   registerIpcHandler<[unknown], EditorSetupPresence>(
     IPC_CHANNELS.editorSetupPresence,
     async (event, input) => {

@@ -1,14 +1,3 @@
-// October 2 follow-up for the Claude provider probe. Run ONLY through
-// `provider-probe.mjs --follow-up` (the orchestrator dispatches here, writes the
-// manifest and wraps this process in the macOS loopback + securityd/keychain
-// deny sandbox). Native execution is serialized by the root; unit tests import
-// the helper modules, never this entry script.
-//
-// Arms (see followup-arms.mjs): unrestricted memory positive control, flag-only,
-// options-only, production-equivalent, safe mode, targeted controls, scripted
-// 125k context plumbing, and two synthetic-OAuth credential-shape arms.
-// Evidence only: loopback mock model, synthetic HOME/config, no real credential
-// is read, no external network. Real OAuth acceptance is not inferred.
 import {
   createSdkMcpServer,
   query,
@@ -121,9 +110,7 @@ async function killStragglers() {
     });
     try {
       process.kill(proc.pid, 'SIGKILL');
-    } catch {
-      /* exited */
-    }
+    } catch {}
   }
   return survivors.map((proc) => proc.pid);
 }
@@ -509,7 +496,6 @@ async function main() {
     await guarded(arm, () => runArm({ arm, built: built[arm.id] }));
   }
 
-  // ── Analysis ───────────────────────────────────────────────────────────────
   const evaluate = evaluateCanary;
   const liveness = controlLiveness({
     fixtures,
@@ -694,14 +680,10 @@ async function cleanup() {
   }
   try {
     await proxy?.close();
-  } catch {
-    /* best effort */
-  }
+  } catch {}
   try {
     await capture?.close();
-  } catch {
-    /* best effort */
-  }
+  } catch {}
   try {
     for (const name of await readdir(ctx.layout.epochs).catch(() => [])) {
       await rm(path.join(ctx.layout.epochs, name), {
@@ -710,14 +692,11 @@ async function cleanup() {
       });
       result.epochDirsRemoved.push(name);
     }
-  } catch {
-    /* best effort */
-  }
+  } catch {}
   result.trackedProcessCount = trackedPids.size;
   return result;
 }
 
-// Entry point. Exit codes follow shared/constants.mjs EXIT.
 main().then(
   (code) => {
     process.exitCode = code;
@@ -734,9 +713,7 @@ main().then(
         await finalizeReport(EXIT.crash, {
           unreachedReason: 'probe crashed before this step',
         });
-    } catch {
-      /* report best effort */
-    }
+    } catch {}
     process.exit(EXIT.crash);
   },
 );

@@ -1,5 +1,9 @@
 import { agentResourceContextEnabled } from '../agents/resource-lanes';
-import { refreshAgentModelsFromStore } from '../lib/agent-models';
+import {
+  noteWindowsTold,
+  refreshAgentModelsOrRecover,
+  withCurrentAgents,
+} from '../lib/agent-models';
 import {
   BrowserWindow,
   dialog,
@@ -30,6 +34,7 @@ import {
   invalidateRendererRuntimePreferencesCache,
   setOllamaDiscoveryProbe,
 } from '../lib/preferences-store';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { registerIpcHandler } from './register';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import {
@@ -99,15 +104,20 @@ function broadcastModelRegistryUpdated(
       : [getWindow()].filter((window): window is BrowserWindow =>
           Boolean(window),
         );
+  let failure: Error | undefined;
   for (const window of windows) {
-    if (!window.isDestroyed()) {
-      sendToWebContents(
-        window.webContents,
-        IPC_CHANNELS.modelRegistryUpdated,
-        snapshot,
-      );
+    try {
+      if (!window.isDestroyed())
+        sendToWebContents(
+          window.webContents,
+          IPC_CHANNELS.modelRegistryUpdated,
+          snapshot,
+        );
+    } catch (thrown) {
+      failure ??= thrown instanceof Error ? thrown : new Error(String(thrown));
     }
   }
+  if (failure) throw failure;
 }
 
 async function publishRegistryProbe(recheck: boolean): Promise<void> {
@@ -118,7 +128,6 @@ async function publishRegistryProbe(recheck: boolean): Promise<void> {
     publishProviderSetupProjections,
     refreshProviderSetupFacts,
   } = await import('../remote-projection/provider-setup-status');
-  // Only a controller's explicit Check again forces a new setup read.
   if (!recheck || !isProviderSetupWatched()) {
     broadcastSharedModelRegistryUpdated();
     await notifyModelCatalogChanged();
@@ -142,6 +151,7 @@ export function registerModelRegistryHandlers(
   setModelRegistryBroadcastHandler((snapshot: ModelRegistrySnapshot) => {
     if (getWindow) {
       invalidateRendererRuntimePreferencesCache();
+      noteWindowsTold();
       broadcastModelRegistryUpdated(getWindow, snapshot);
     }
   });
@@ -161,39 +171,42 @@ export function registerModelRegistryHandlers(
         antigravityConnectId?: string;
       },
     ) => {
-      if (agentResourceContextEnabled()) await refreshAgentModelsFromStore();
-      // worker.agent.provider.list; the synchronous bootstrap listener above
-      // keeps the direct snapshot (CAN-4121 D13).
+      if (agentResourceContextEnabled()) {
+        const refreshed = await refreshAgentModelsOrRecover(
+          broadcastSharedModelRegistryUpdated,
+        );
+        if (!refreshed.ok) throw refreshed.error;
+      }
       const recheck = request?.recheck === true;
       const connectId = request?.antigravityConnectId;
-      return getModelRegistryThroughWorker(
-        runtime.dispatcher,
-        runtime.resolveCaller(event),
-        request?.probe === true,
-        recheck,
-        () => publishRegistryProbe(recheck),
-        request?.probe === true &&
-          recheck &&
-          typeof connectId === 'string' &&
-          isUuid(connectId)
-          ? (snapshot): void => {
-              if (!event.sender.isDestroyed())
-                sendToWebContents(
-                  event.sender,
-                  IPC_CHANNELS.modelRegistryUpdated,
-                  {
-                    ...snapshot,
-                    antigravityConnectId: connectId,
-                  },
-                );
-            }
-          : undefined,
+      return withCurrentAgents(
+        await getModelRegistryThroughWorker(
+          runtime.dispatcher,
+          runtime.resolveCaller(event),
+          request?.probe === true,
+          recheck,
+          () => publishRegistryProbe(recheck),
+          request?.probe === true &&
+            recheck &&
+            typeof connectId === 'string' &&
+            isUuid(connectId)
+            ? (snapshot): void => {
+                if (!event.sender.isDestroyed())
+                  sendToWebContents(
+                    event.sender,
+                    IPC_CHANNELS.modelRegistryUpdated,
+                    {
+                      ...snapshot,
+                      antigravityConnectId: connectId,
+                    },
+                  );
+              }
+            : undefined,
+        ),
       );
     },
   );
 
-  // The outcome reaches the renderer through the registry broadcast that the
-  // catalog status change triggers; this resolves once the attempt finishes.
   registerIpcHandler(
     IPC_CHANNELS.aiGatewayModelCatalogRetry,
     async (): Promise<void> => {
@@ -202,10 +215,6 @@ export function registerModelRegistryHandlers(
   );
 }
 
-/**
- * The Settings Ollama install, shared with App Advisor (CAN-6008). The daemon
- * installs; a moved executable reaches main as `providerModelsChanged`.
- */
 export function installOllamaForWindow(
   getWindow: () => BrowserWindow | null,
 ): Promise<OllamaState> {
@@ -214,11 +223,6 @@ export function installOllamaForWindow(
   );
 }
 
-/**
- * Ends the Ollama sessions the daemon's `providerModelsChanged` names
- * (CAN-9905): those on the model it is about to delete, or every Ollama
- * session after an install moved the executable.
- */
 function endOllamaSessions(removedModel: string | undefined): void {
   const ended =
     removedModel === undefined
@@ -268,13 +272,16 @@ export function registerOllamaHandlers(
   registerIpcHandler(
     IPC_CHANNELS.ollamaDeleteModel,
     async (
-      _event: IpcMainInvokeEvent,
+      event: IpcMainInvokeEvent,
       req: unknown,
     ): Promise<OllamaDeleteResult> => {
-      // The daemon checks the saved settings and asks main to end the
-      // model's sessions before it deletes it (CAN-9905).
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
       try {
-        const state = await ollamaService.deleteModel(extractModelName(req));
+        const state = await ollamaService.deleteModel(
+          extractModelName(req),
+          assertCanRemove,
+        );
         return { ok: true, state };
       } catch (error) {
         if (!(error instanceof OllamaModelInUseError)) throw error;
@@ -283,8 +290,6 @@ export function registerOllamaHandlers(
     },
   );
 
-  // The daemon saves the change and announces providerModelsChanged, on
-  // which main ends its Ollama sessions (CAN-9909).
   registerIpcHandler(
     IPC_CHANNELS.ollamaSetConfiguration,
     (_event: IpcMainInvokeEvent, update: OllamaConfigurationUpdate) =>
@@ -304,15 +309,10 @@ export function registerOllamaHandlers(
     },
   );
 
-  // A detection that moves the executable reaches main as the daemon's
-  // providerModelsChanged (CAN-9909).
   registerIpcHandler(IPC_CHANNELS.ollamaRedetectInstallation, () =>
     ollamaService.redetectInstallation({ force: true }),
   );
 
-  // Only the picker is native: the daemon resolves, validates and saves the
-  // picked executable, and announces providerModelsChanged when it is now
-  // the installation (CAN-9909).
   registerIpcHandler(IPC_CHANNELS.ollamaBrowseInstallation, async (event) => {
     const win = getWindow();
     const dialogOptions: OpenDialogOptions = {

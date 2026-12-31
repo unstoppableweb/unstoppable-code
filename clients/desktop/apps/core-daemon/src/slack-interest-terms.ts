@@ -1,18 +1,3 @@
-// ---------------------------------------------------------------------------
-// Core daemon composition for `core.slack.interestTerms.*` (CAN-9910):
-// wires the Slack interest profile sync, Slack tab list/remove handlers, and
-// relevance terms snapshot to the daemon's own authorities:
-// - single block list (`createSlackInterestBlockList`)
-// - feature flag evaluator (`core.featureFlag`)
-// - preferences document (`core.config.document`, or read-only config service
-//   in split-worker mode)
-// - W5 workspace/worktree record readers & commit events
-// - Linear token vault family (`LINEAR_TOKEN_FAMILY_ROW`) + egress policy
-// - live Labs Bots gate + Bot registry store
-// - Cloud account custody (`cloudAccount`) + web-core JSON-RPC
-//   (`core.slack.interestProfile.put`)
-// ---------------------------------------------------------------------------
-
 import { statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -413,9 +398,6 @@ export function createDaemonSlackInterestTerms(
           return false;
         }
         if (diskStampAfter !== diskStampBefore) {
-          // preferences.json changed on disk while readTyped() was in flight:
-          // discard the pre-change snapshot and re-read once; fail closed if
-          // it keeps moving or flipped to opted out.
           continue;
         }
         fencedJournalHead = journalHeadBefore;
@@ -454,9 +436,6 @@ export function createDaemonSlackInterestTerms(
 
     const combinedFence: DaemonCatalogCloudFence = {
       credentialGeneration: credentials.fence?.credentialGeneration ?? 0,
-      // Keep the transport fence tied to cloud custody only so consent aborts
-      // still let callWebCoreJsonRpc run its connection teardown DELETE and
-      // never cancel an already-dispatched PUT before it settles on the server.
       signal: credentials.fence ? credentials.fence.signal : stopSignal,
       revalidate: async (): Promise<boolean> => {
         if (
@@ -470,8 +449,6 @@ export function createDaemonSlackInterestTerms(
         if (credentials.fence && !(await credentials.fence.revalidate())) {
           return false;
         }
-        // Re-check consent under the fence immediately before dispatch (and
-        // again after the PUT reply settles).
         if (terms.length > 0 && !(await readConsentUnderFence())) {
           return false;
         }
@@ -491,7 +468,6 @@ export function createDaemonSlackInterestTerms(
       ) {
         return 'unavailable';
       }
-      // Read consent once under the fence before opening the web-core exchange.
       if (terms.length > 0 && !(await readConsentUnderFence())) {
         return 'unavailable';
       }
@@ -506,17 +482,12 @@ export function createDaemonSlackInterestTerms(
         const isPutPost =
           dispatchingPut && !isTeardown && httpMethod === 'POST';
         if (!isTeardown) {
-          // Synchronous zero-await fence check right before dispatch: never
-          // re-read preferences asynchronously after canShare().
           if (init?.signal?.aborted || !isFenceCurrentSync()) {
             withheldBeforeDispatch = true;
             if (!isPutPost) consentAbort.abort();
             return Promise.reject(new WithheldBeforeDispatchError());
           }
         }
-        // Abort pre-PUT handshake requests immediately on opt-out, but once
-        // the PUT POST is on the wire let it settle (bounded by timeout and
-        // stopSignal) so a subsequent empty clear never races ahead of it.
         const activeSignals: AbortSignal[] = [];
         if (init?.signal) activeSignals.push(init.signal);
         if (!isTeardown) {
@@ -836,8 +807,6 @@ export function createDaemonSlackInterestTerms(
             entry.event.name === CORE_CONFIG_COMMITTED_EVENT &&
             touchesSlackConsentPreference(entry.event.payload)
           ) {
-            // Bump consentGeneration synchronously before the commit returns so
-            // any in-flight build or web-core handshake withholds immediately.
             consentChanged(true);
           }
         });

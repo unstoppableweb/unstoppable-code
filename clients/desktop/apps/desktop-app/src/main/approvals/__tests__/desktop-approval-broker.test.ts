@@ -37,6 +37,8 @@ import {
   syncApprovalPolicyToDaemon,
 } from '../pending-approvals';
 import { isApprovalPromptDecision } from '../approval-decision-validation';
+import { registerWindowFilePathSuite } from '../../canopy-runtime/__tests__/window-file-path-suite';
+import { registerApprovalReceiptSaveSuite } from './approval-receipt-save-suite';
 import {
   ApprovalRequestEndedError,
   requestApprovalDecision,
@@ -45,6 +47,8 @@ import {
   advanceApprovalAuthorityRevision,
   getApprovalAuthorityRevision,
 } from '../rule-revisions';
+import { describeDaemonRequestCards } from './daemon-request-cards-suite';
+import { describeDaemonTurnRequests } from './daemon-turn-requests-suite';
 
 const mockAppEvents = new EventEmitter();
 
@@ -78,15 +82,27 @@ jest.mock('../../lib/main-process-logging', (): unknown => ({
   logMainProcessWarn: jest.fn(),
 }));
 
-// The production core-daemon approval module behind main's route, in-process:
-// only the transport is replaced (CAN-9909).
+jest.mock('../../services/chat-state-service', (): unknown => ({
+  getChatStateService: (): object => ({
+    updateCompatibilityTab: (
+      _scope: unknown,
+      _chatId: string,
+      _update: unknown,
+      mutationId: string,
+    ): Promise<unknown> =>
+      mutationId.startsWith('approval-turn-timer')
+        ? Promise.resolve({ updated: false })
+        : Promise.reject(new Error('core-daemon owns the chat')),
+  }),
+}));
+
 jest.mock(
   '../../canopy-runtime/daemon-approval-pending-route',
   (): unknown =>
     jest
-      .requireActual<
-        typeof InMemoryApprovalDaemonModule
-      >('../../__tests__/helpers/in-memory-approval-daemon')
+      .requireActual<typeof InMemoryApprovalDaemonModule>(
+        '../../__tests__/helpers/in-memory-approval-daemon',
+      )
       .sharedApprovalDaemon().route,
 );
 
@@ -173,8 +189,6 @@ function responder(
   };
 }
 
-// Daemon calls, stream frames and main's revise all settle across several
-// promise turns; let every pending one run.
 async function flush(): Promise<void> {
   for (let i = 0; i < 10; i += 1) {
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -229,7 +243,6 @@ describe('desktop approvals through the core-daemon broker', () => {
     await flush();
   });
 
-  // queueMicrotask projects the scoped wait only after registration.
   it('projects broker approval changes into Tasks chat summaries', async () => {
     const statuses: boolean[] = [];
     const unsubscribe = subscribePendingApprovalChanges((identity) => {
@@ -269,15 +282,13 @@ describe('desktop approvals through the core-daemon broker', () => {
     expect(schema.safeParse(openCall?.params).success).toBe(true);
     expect(Object.keys(openCall?.params ?? {}).sort()).toEqual([
       'delivery',
+      'desktopOnly',
       'presentation',
       'requestId',
       'sessionKey',
       'timeoutMs',
     ]);
-    // Main holds no call per waiting request: the settlement comes on the
-    // worktree's shared events subscription.
     expect(openCall?.params).toMatchObject({ delivery: 'events' });
-    // An extra top-level field is refused by the same schema.
     expect(
       schema.safeParse({ ...(openCall?.params ?? {}), signal: {} }).success,
     ).toBe(false);
@@ -302,7 +313,6 @@ describe('desktop approvals through the core-daemon broker', () => {
     const windowB = fakeWindow();
     current = windowB;
     mainWindow = windowB;
-    // The replacement window's renderer hydrates its open cards on load.
     const [recovered] = pendingApprovalRequests(responder(windowB).owners);
     expect(recovered?.requestId).toBe(delivered?.requestId);
     expect(pendingApprovalRequests(responder(windowA).owners)).toEqual([]);
@@ -482,8 +492,6 @@ describe('desktop approvals through the core-daemon broker', () => {
 
     verdict = 'deny';
     advanceApprovalAuthorityRevision();
-    // Clicked before main's revise reached the daemon: the allow waits for
-    // it, then meets a cancelled request.
     const lateAllow = resolveApproval(
       delivered?.requestId ?? '',
       ALLOW,
@@ -514,8 +522,6 @@ describe('desktop approvals through the core-daemon broker', () => {
     });
     await flush();
     const [card] = requestsTo(window);
-    // The rule is saved after main synced the broker, while the route still
-    // waits for its daemon session: its revise has not reached the broker.
     daemon.beforeNextDispatch(() => {
       verdict = 'deny';
       advanceApprovalAuthorityRevision();
@@ -542,8 +548,6 @@ describe('desktop approvals through the core-daemon broker', () => {
     let ruleSaved = false;
     const decision = open(() => window, {
       revalidate: () => {
-        // The first policy check runs inside the sync the Allow waits for;
-        // the deny rule lands right then.
         if (!ruleSaved) {
           ruleSaved = true;
           verdict = 'deny';
@@ -613,8 +617,6 @@ describe('desktop approvals through the core-daemon broker', () => {
     await flush();
     const cards = requestsTo(window);
     expect(new Set(cards.map(({ requestId }) => requestId)).size).toBe(count);
-    // One subscription for the worktree; no call is held per waiting request
-    // (the in-memory connection admits APPROVAL_DAEMON_ACTIVE_REQUESTS).
     expect(
       daemon.calls.filter(({ op }) => op === 'core.approval.pending.events'),
     ).toHaveLength(1);
@@ -690,7 +692,6 @@ describe('desktop approvals through the core-daemon broker', () => {
       decision: always,
     });
     expect(JSON.stringify(daemon.calls)).not.toContain('lwaysAllow');
-    // No tool rule can come with it, and a Deny can't carry it.
     expect(isApprovalPromptDecision(always)).toBe(true);
     for (const forged of [
       { behavior: 'deny', scope: 'once', botAlwaysAllow: true },
@@ -823,7 +824,6 @@ describe('desktop approvals through the core-daemon broker', () => {
     const [mainCard] = requestsTo(main);
     const [advisorCard] = requestsTo(advisor);
 
-    // A paired device that connects while the card is up hydrates it.
     expect(
       pendingApprovalRequests(owners.owners).map(({ requestId }) => requestId),
     ).toEqual([mainCard?.requestId]);
@@ -857,7 +857,6 @@ describe('desktop approvals through the core-daemon broker', () => {
     await flush();
     const [card] = requestsTo(main);
     let paired = true;
-    // A policy change in flight makes the allow wait for main's revise.
     advanceApprovalAuthorityRevision();
     const answer = resolveApproval(
       card?.requestId ?? '',
@@ -886,6 +885,10 @@ describe('desktop approvals through the core-daemon broker', () => {
     if (!window) throw new Error('no window');
     const decision = open(() => window, { localWindowOnly: true });
     await flush();
+    expect(
+      daemon.calls.find(({ op }) => op === 'core.approval.pending.open')
+        ?.params,
+    ).toMatchObject({ desktopOnly: true });
     const [card] = requestsTo(window);
     const respond = (id: string, owners: object[]): Promise<boolean> =>
       resolveApproval(
@@ -922,6 +925,27 @@ describe('desktop approvals through the core-daemon broker', () => {
       decision: DENY,
       by: 'client',
     });
+  });
+
+  it('a deny and stop sent after a deny settled the card answers false', async () => {
+    const window = mainWindow;
+    if (!window) throw new Error('no window');
+    const decision = open(() => window);
+    await flush();
+    const [delivered] = requestsTo(window);
+    const answer = (stopTurn?: true): Promise<boolean> =>
+      resolveApproval(
+        delivered?.requestId ?? '',
+        { ...DENY, ...(stopTurn && { stopTurn }) },
+        responder(window),
+        IDENTITY,
+        delivered?.policyRevision,
+      );
+
+    await expect(answer()).resolves.toBe(true);
+    await decision;
+    await expect(answer(true)).resolves.toBe(false);
+    await expect(answer()).resolves.toBe(true);
   });
 
   it('a remote controller cannot dismiss a non-chat approval', async () => {
@@ -1063,7 +1087,6 @@ describe('desktop approvals through the core-daemon broker', () => {
     await flush();
     const [card] = requestsTo(window);
     const decidedUnder = getApprovalAuthorityRevision();
-    // A narrowing lands before the release reaches the daemon.
     advanceApprovalAuthorityRevision();
     await expect(
       resolveApprovalFromMain(
@@ -1087,7 +1110,6 @@ describe('desktop approvals through the core-daemon broker', () => {
       decision: ALLOW,
       by: 'host',
     });
-    // A host release replaces the card with the auto-resolved notice.
     expect(sent(window, 'approval:cancelled')).toEqual([]);
   });
 
@@ -1129,12 +1151,10 @@ describe('desktop approvals through the core-daemon broker', () => {
     await gate.reached;
     expect(openedId).not.toBe('');
 
-    // Save a deny rule and sync revise to the broker while open is still in flight.
     verdict = 'deny';
     advanceApprovalAuthorityRevision();
     await syncApprovalPolicyToDaemon();
 
-    // Release open after revise already bumped the broker's policyRevision.
     gate.release();
     await expect(decision).resolves.toEqual({ kind: 'policy_denied' });
     expect(requestsTo(window)).toEqual([]);
@@ -1156,7 +1176,6 @@ describe('desktop approvals through the core-daemon broker', () => {
   it('a cancel arriving before an events-mode open leaves no orphaned request in the broker', async () => {
     const window = mainWindow;
     if (!window) throw new Error('no window');
-    // A sibling approval keeps the shared worktree events subscription alive.
     const sibling = open(() => window);
     await flush();
     const [siblingCard] = requestsTo(window);
@@ -1176,11 +1195,9 @@ describe('desktop approvals through the core-daemon broker', () => {
     await gate.reached;
     expect(cancelledId).not.toBe('');
 
-    // Cancel reaches the broker while open is still in flight.
     expect(cancelApproval(cancelledId, 'turn_cancelled')).toBe(true);
     await flush();
 
-    // Release the in-flight open; the broker applies the early cancel tombstone.
     gate.release();
     await expect(decision).rejects.toThrow(
       new ApprovalRequestEndedError('turn_cancelled'),
@@ -1240,6 +1257,40 @@ describe('desktop approvals through the core-daemon broker', () => {
     const wireJson = JSON.stringify(openCall?.params ?? {});
     expect(wireJson).not.toContain('/Users/alice/repo');
 
+    rejectAllApprovalsForSession(SESSION);
+    await expect(decision).rejects.toThrow(ApprovalRequestEndedError);
+  });
+
+  it('CAN-9907: names the file or folder of a secret use on the daemon copy when it is inside the worktree', async () => {
+    const window = mainWindow;
+    if (!window) throw new Error('no window');
+    const decision = requestApprovalDecision({
+      sessionKey: SESSION,
+      event: {
+        ...EVENT,
+        details: {
+          kind: 'agent-secret-use',
+          tool: 'WriteSecretsFile',
+          path: 'config/.env.local',
+          cwd: 'packages/api',
+          secretNames: ['API_KEY'],
+        },
+      },
+      getWindow: () => window,
+      revalidate: () => Promise.resolve('prompt'),
+    });
+    await flush();
+    expect(
+      daemon.calls.find(({ op }) => op === 'core.approval.pending.open')
+        ?.params,
+    ).toMatchObject({
+      presentation: {
+        details: {
+          displayPath: 'config/.env.local',
+          displayFolder: 'packages/api',
+        },
+      },
+    });
     rejectAllApprovalsForSession(SESSION);
     await expect(decision).rejects.toThrow(ApprovalRequestEndedError);
   });
@@ -1333,8 +1384,8 @@ describe('desktop approvals through the core-daemon broker', () => {
 
     it('a deny rule saved meanwhile is checked before the request waits', async () => {
       holdHostChoice();
-      const revalidate = jest.fn(
-        (): Promise<ApprovalRevalidation> => Promise.resolve('deny'),
+      const revalidate = jest.fn((): Promise<ApprovalRevalidation> =>
+        Promise.resolve('deny'),
       );
       const decision = open(() => mainWindow, { revalidate });
       await flush();
@@ -1350,7 +1401,6 @@ describe('desktop approvals through the core-daemon broker', () => {
       const { getInProcessApprovalPendingHost } = jest.requireActual<{
         getInProcessApprovalPendingHost: () => unknown;
       }>('../in-process-approval-host');
-      // Attached only: the request opens on the in-process broker.
       route.selectApprovalPendingHost = (): Promise<unknown> =>
         Promise.resolve(getInProcessApprovalPendingHost());
       const before = open(() => window);
@@ -1359,7 +1409,6 @@ describe('desktop approvals through the core-daemon broker', () => {
       if (!card) throw new Error('no card delivered');
       expect(daemon.calls).toEqual([]);
 
-      // The handover completed: the next request opens on the daemon.
       route.selectApprovalPendingHost = chooseDaemon;
       const after = open(() => window);
       await flush();
@@ -1371,7 +1420,6 @@ describe('desktop approvals through the core-daemon broker', () => {
         requestId: card.requestId,
       });
 
-      // The answer to the first request goes to its own broker, once.
       await expect(
         resolveApproval(
           card.requestId,
@@ -1408,7 +1456,6 @@ describe('pending approval route selection (CAN-9909)', () => {
   const mockGet = jest.fn<Promise<{ client: unknown }>, [unknown, unknown]>();
   let mockLatched = false;
   let mockPlatform = 'darwin';
-  // Whether this process is the launching peer (spawned or took over).
   let mockSpawned = false;
   let route: typeof ApprovalPendingRouteModule;
   let health: typeof ApprovalPendingHealthModule;
@@ -1430,8 +1477,6 @@ describe('pending approval route selection (CAN-9909)', () => {
     await jest.isolateModulesAsync(async () => {
       health = await import('../../canopy-runtime/electron-daemon-health');
       platform = await import('@canopy/core-platform');
-      // This file mocks the route with the in-memory daemon; the selection
-      // tests need the real one.
       route = jest.requireActual<typeof ApprovalPendingRouteModule>(
         '../../canopy-runtime/daemon-approval-pending-route',
       );
@@ -1467,11 +1512,6 @@ describe('pending approval route selection (CAN-9909)', () => {
     for (const name of MOCKED) jest.dontMock(name);
   });
 
-  /**
-   * The approval lanes' sessions as the connection service keeps them: one
-   * per lane until closed. A session reaches the broker only when it attached
-   * while this process was the launching peer, as the daemon grants it.
-   */
   function approvalSessionPool({ broker = true } = {}): {
     readonly sessions: { peer: boolean; close: jest.Mock }[];
     readonly instruction: jest.Mock;
@@ -1542,7 +1582,6 @@ describe('pending approval route selection (CAN-9909)', () => {
     const pool = approvalSessionPool();
     const host = await route.selectApprovalPendingHost();
     expect(host.kind).toBe('in-process');
-    // Not the launching peer: its sessions are kept, not reconnected.
     expect(pool.sessions).toHaveLength(2);
     expect(
       pool.sessions.every(({ close }) => close.mock.calls.length === 0),
@@ -1596,8 +1635,6 @@ describe('pending approval route selection (CAN-9909)', () => {
       const [delivered] = events;
       if (delivered?.kind !== 'deliver') throw new Error('no card delivered');
 
-      // The CAN-6986 takeover completes: the attached sessions carry no peer
-      // proof, so each lane is closed and attached again, once, as the peer.
       mockSpawned = true;
       await expect(route.selectApprovalPendingHost()).resolves.toBe(
         route.DAEMON_APPROVAL_PENDING_HOST,
@@ -1616,8 +1653,6 @@ describe('pending approval route selection (CAN-9909)', () => {
       );
       expect(pool.sessions).toHaveLength(4);
 
-      // The request opened before the handover stays on its broker: it is
-      // answered there once, and never reaches the daemon.
       await expect(
         before.respond({
           requestId: 'handover-request',
@@ -1639,18 +1674,14 @@ describe('pending approval route selection (CAN-9909)', () => {
   });
 
   it('keeps a peer whose daemon offers no broker in process, after one reconnect per lane', async () => {
-    // A daemon of a build without the approval broker; this process is its
-    // launching peer from the start, so the reconnect cannot help.
     mockSpawned = true;
     const pool = approvalSessionPool({ broker: false });
     await expect(route.selectApprovalPendingHost()).resolves.toMatchObject({
       kind: 'in-process',
     });
-    // Each lane: the cached session, closed, then one fresh attach.
     expect(pool.sessions.map(({ close }) => close.mock.calls.length)).toEqual([
       1, 1, 0, 0,
     ]);
-    // Later requests reuse the fresh sessions: no further close or attach.
     await expect(route.selectApprovalPendingHost()).resolves.toMatchObject({
       kind: 'in-process',
     });
@@ -1700,6 +1731,139 @@ describe('pending approval route selection (CAN-9909)', () => {
     expect(options).toEqual({ signal: abort.signal });
   });
 
+  it('the daemon route says who may see a card only to a daemon that reads it', async () => {
+    const params = {
+      requestId: 'route-request',
+      presentation: {
+        projectId: 'p',
+        worktreeId: 'w',
+        chatId: 'c',
+        provider: 'claude',
+        title: 'Run ls',
+        details: { kind: 'tool' as const, toolName: 'Bash' },
+      },
+      sessionKey: 'route-session',
+      timeoutMs: null,
+    };
+    for (const [revision, sent] of [
+      [undefined, {}],
+      [2, { desktopOnly: true }],
+    ] as const) {
+      const instruction = jest.fn<Promise<unknown>, [string, unknown]>(() =>
+        Promise.resolve({ state: 'expired' }),
+      );
+      mockGet.mockResolvedValue({
+        client: {
+          instruction,
+          signal: new AbortController().signal,
+          manifest: {
+            schemaRevisions: new Map(
+              revision === undefined
+                ? []
+                : [['core.approval.pending.open', revision]],
+            ),
+          },
+        },
+      });
+      await route.openApprovalInDaemon({ ...params, desktopOnly: true });
+      expect(instruction.mock.calls[0]?.[1]).toEqual({ ...params, ...sent });
+    }
+  });
+
+  it('CAN-9907: the daemon route sends and asks for the file of a secret use only where the daemon knows it', async () => {
+    const chat = { projectId: 'p', worktreeId: 'w', chatId: 'c' };
+    const older = {
+      kind: 'agent-secret-use' as const,
+      tool: 'WriteSecretsFile' as const,
+      secretNames: ['API_KEY'],
+    };
+    const newer = { ...older, displayPath: '.env.local' };
+    for (const knows of [false, true]) {
+      const sent: unknown[] = [];
+      const answer =
+        (reply: object) =>
+        (_op: string, params: unknown): Promise<unknown> => {
+          sent.push(params);
+          return Promise.resolve(reply);
+        };
+      mockGet.mockResolvedValue({
+        client: {
+          instruction: answer({ state: 'expired' }),
+          query: answer({ pending: [] }),
+          openStream: answer({
+            onFrame: () => (): void => undefined,
+            close: (): void => undefined,
+          }),
+          signal: new AbortController().signal,
+          manifest: {
+            schemaRevisions: new Map([
+              ['core.approval.pending.open', knows ? 3 : 2],
+              ['core.approval.pending.list', knows ? 3 : 2],
+              ...(knows
+                ? ([['core.approval.pending.events', 2]] as const)
+                : []),
+            ]),
+          },
+        },
+      });
+      await route.openApprovalInDaemon({
+        requestId: 'r1',
+        presentation: {
+          ...chat,
+          provider: 'claude',
+          title: 'Write a secrets file?',
+          details: newer,
+        },
+        sessionKey: 's1',
+        timeoutMs: null,
+      });
+      await route.listApprovalsPendingInDaemon(chat);
+      await route.listEveryApprovalPendingInDaemon({ forPairedDevice: false });
+      await route.subscribeApprovalEventsFromDaemon({
+        ...chat,
+        onEvent: () => undefined,
+      });
+      expect(sent[0]).toHaveProperty(
+        'presentation.details',
+        knows ? newer : older,
+      );
+      expect(sent).toHaveLength(4);
+      for (const params of sent.slice(1))
+        if (knows) expect(params).toMatchObject({ secretPlaces: true });
+        else expect(params).not.toHaveProperty('secretPlaces');
+    }
+  });
+
+  it('the daemon route asks for every open request only from a daemon that lists them (CAN-9909)', async () => {
+    const every = { projectId: null, worktreeId: null, chatId: null };
+    for (const [revision, forPairedDevice, listed, sent] of [
+      [undefined, true, null, []],
+      [2, false, [], [every]],
+      [2, true, [], [{ ...every, forPairedDevice: true }]],
+    ] as const) {
+      const query = jest.fn<Promise<unknown>, [string, unknown]>(() =>
+        Promise.resolve({ pending: [] }),
+      );
+      mockGet.mockResolvedValue({
+        client: {
+          query,
+          signal: new AbortController().signal,
+          manifest: {
+            schemaRevisions: new Map(
+              revision === undefined
+                ? []
+                : [['core.approval.pending.list', revision]],
+            ),
+          },
+        },
+      });
+      await expect(
+        route.listEveryApprovalPendingInDaemon({ forPairedDevice }),
+      ).resolves.toEqual(listed);
+      expect(query.mock.calls.map(([, params]) => params)).toEqual(sent);
+    }
+  });
+
   it('the daemon route drops an answer whose responder lapsed while its session was set up', async () => {
     const instruction = jest.fn(() => Promise.resolve({ settled: true }));
     mockGet.mockResolvedValue({
@@ -1718,7 +1882,6 @@ describe('pending approval route selection (CAN-9909)', () => {
       },
       () => eligible,
     );
-    // The pairing ends while the session is being acquired.
     eligible = false;
     await expect(answer).rejects.toBeInstanceOf(
       route.ApprovalResponderIneligibleError,
@@ -1739,6 +1902,7 @@ describe('pending approval route selection (CAN-9909)', () => {
         instruction,
         openStream,
         signal: new AbortController().signal,
+        manifest: { schemaRevisions: new Map() },
       },
     });
     const base = {
@@ -1789,3 +1953,44 @@ describe('pending approval route selection (CAN-9909)', () => {
     ]);
   });
 });
+
+describeDaemonRequestCards({
+  daemon: sharedApprovalDaemon(),
+  fakeWindow,
+  sent,
+  requestsTo,
+  responder,
+  flush,
+  windowCreated: () => {
+    mockAppEvents.emit('browser-window-created');
+  },
+  setClientWindow: (window) => {
+    setDesktopChatWaitPresence(
+      window === null
+        ? null
+        : { getMainWindow: (): FakeWindow | null => window },
+    );
+  },
+  attention: mockAttention,
+});
+
+describeDaemonTurnRequests({
+  daemon: sharedApprovalDaemon(),
+  fakeWindow,
+  requestsTo,
+  responder,
+  flush,
+  setClientWindow: (window) => {
+    setDesktopChatWaitPresence(
+      window && {
+        getMainWindow: (): FakeWindow => window,
+        remoteControllerAttached: (): boolean => false,
+      },
+    );
+  },
+  attention: mockAttention,
+});
+
+registerApprovalReceiptSaveSuite();
+
+registerWindowFilePathSuite();

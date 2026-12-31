@@ -141,10 +141,6 @@ import {
   ArrowUpRightIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
 
-// ---------------------------------------------------------------------------
-// AddSkillsModal
-// ---------------------------------------------------------------------------
-
 type ModalStep =
   | { step: 'source' }
   | { step: 'loading'; source: string }
@@ -176,11 +172,6 @@ async function runAddSkillsModalStep(
   }
 }
 
-/**
- * GitHub skills-install dialog. Exported so the Plugins discovery page's
- * Add menu can open the same dialog the Skills surface uses
- * (API-2153) instead of forking it.
- */
 export function AddSkillsModal({
   isOpen,
   onClose,
@@ -195,7 +186,6 @@ export function AddSkillsModal({
   const [modalStep, setModalStep] = useState<ModalStep>({ step: 'source' });
   const [sourceInput, setSourceInput] = useState('');
   const [error, setError] = useState('');
-  // The install failure text main already recorded; its banner records nothing.
   const [recordedError, setRecordedError] = useState('');
   const [selectedNames, setSelectedNames] = useState<Set<string>>(new Set());
 
@@ -208,7 +198,6 @@ export function AddSkillsModal({
     }
   }, [isOpen]);
 
-  // Fetch available skills when entering loading step
   useEffect(() => {
     if (modalStep.step !== 'loading') return;
     let cancelled = false;
@@ -247,13 +236,11 @@ export function AddSkillsModal({
     };
   }, [modalStep]);
 
-  // Store callbacks in refs to avoid re-triggering the install effect
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const onInstalledRef = useRef(onInstalled);
   onInstalledRef.current = onInstalled;
 
-  // Install skills when entering installing step
   useEffect(() => {
     if (modalStep.step !== 'installing') return;
     let cancelled = false;
@@ -271,7 +258,6 @@ export function AddSkillsModal({
           onCloseRef.current();
         } else {
           const message = result.error || 'Failed to install skills.';
-          // Main recorded it; the banner records nothing but links it to this session.
           linkRecordedAppError(result.appError, 'add-skills-modal');
           setRecordedError(
             result.appError?.recordedBy !== undefined ? message : '',
@@ -344,7 +330,6 @@ export function AddSkillsModal({
       headerBorder={false}
     >
       <Stack gap="group">
-        {/* Error */}
         <ErrorBanner
           errorSource="add-skills-modal"
           errorRecordingDisabled={error !== '' && error === recordedError}
@@ -352,7 +337,6 @@ export function AddSkillsModal({
           className=""
         />
 
-        {/* Source input step */}
         {modalStep.step === 'source' && (
           <>
             <FormField label="GitHub repository" id="add-skills-source-input">
@@ -384,19 +368,16 @@ export function AddSkillsModal({
           </>
         )}
 
-        {/* Loading step */}
         {modalStep.step === 'loading' && (
           <div className="py-8">
             <DelayedLoadingPlaceholder
               slowNote={`Still fetching skills from ${modalStep.source}…`}
             >
-              {/* Repository contents have not arrived; the result shape is unknown. */}
               <CenteredLoadingSpinner />
             </DelayedLoadingPlaceholder>
           </div>
         )}
 
-        {/* Select step */}
         {modalStep.step === 'select' && (
           <>
             {modalStep.response.hasMarketplace && (
@@ -442,7 +423,6 @@ export function AddSkillsModal({
               </span>
             </div>
 
-            {/* A long list scrolls inside the box instead of the dialog. */}
             <div className="flex max-h-64 min-h-0 flex-col">
               <ChoiceList aria-label="Skills">
                 {modalStep.response.skills.map((skill) => {
@@ -497,13 +477,11 @@ export function AddSkillsModal({
           </>
         )}
 
-        {/* Installing step */}
         {modalStep.step === 'installing' && (
           <div className="py-8">
             <DelayedLoadingPlaceholder
               slowNote={`Still installing ${modalStep.skillNames.length} skill${modalStep.skillNames.length !== 1 ? 's' : ''}…`}
             >
-              {/* Completion closes this dialog, so no next content can be measured. */}
               <CenteredLoadingSpinner />
             </DelayedLoadingPlaceholder>
           </div>
@@ -513,14 +491,6 @@ export function AddSkillsModal({
   );
 }
 
-// ---------------------------------------------------------------------------
-// SkillDetailModal
-// ---------------------------------------------------------------------------
-
-/**
- * Installed-skill viewer. Exported so the Plugins discovery detail wrapper can
- * open the same viewer the Skills section uses (API-2153, design section 4).
- */
 export function SkillDetailModal({
   skill,
   onClose,
@@ -546,61 +516,32 @@ export function SkillDetailModal({
   versionError,
   actionsNotice,
 }: {
-  /** New Customize: the tile's logo and publisher for the page header. */
   identity?: {
     logo: ReactNode;
     publisher: ReactNode;
     worksWith?: ReactNode;
   };
-  /** New Customize: the Status row, first under the header. */
   statusContent?: ReactNode;
-  /** New Customize: a failure after an update, on the Version row. */
   versionError?: string;
-  /** New Customize: a ⋯ action's failure, beside the header actions. */
   actionsNotice?: ReactNode;
   skill: { sourceId: string; name: string; filePath?: string } | null;
-  /**
-   * The installed record, for the page header's source and dates
-   * (CAN-4264). The page shows the header without them until it resolves.
-   */
   installedSkill?: InstalledSkillInfo;
-  /**
-   * A receipted shared install's live names, update state and source link
-   * (CAN-5018); without it the header shows the receipt's static facts.
-   */
   shareProvenance?: InstalledShareProvenanceOptions;
   onClose: () => void;
   onEdit?: () => void;
-  /** "Edit with AI" (CAN-1259); omit to hide it. */
   editWithAI?: SkillEditWithAIState;
-  /**
-   * A page-level notice for an action's failure: the header's one notice on
-   * a page, above the content in a dialog.
-   */
   notice?: ReactNode;
-  /**
-   * Same share flow as the list row, or the Marketplace's reason it cannot
-   * be shared; omit when the host offers no Share.
-   */
   shareAction?: MarketplaceShareAction;
-  /** Same delete/remove confirmation as the list row; omit when ineligible. */
   onRemove?: () => void;
   removeKind?: 'delete' | 'remove';
   removePending?: boolean;
-  /** Check for and apply updates (CAN-4264); omit when not updatable. */
   updateAction?: SkillUpdateAction;
-  /** Explains a committed mutation when its subsequent content read fails. */
   loadErrorPrefix?: string;
-  /** Reload the content and file viewer while retaining an in-flight Try it. */
   contentRevision?: number;
-  /** Renders a back chip that restores the previous detail (CAN-2382). */
-  /** The list's display name for the page header title. */
   displayName?: string;
   onNavigateBack?: () => void;
-  /** Optional related-item sections appended below the skill content. */
   relatedContent?: ReactNode;
   noEnterAnimation?: boolean;
-  /** Keep management in a dialog while discovery can host the same viewer inline. */
   presentation?: 'modal' | 'page';
 }): JSX.Element | null {
   const [content, setContent] = useState<SkillContentResponse | null>(null);
@@ -684,22 +625,17 @@ export function SkillDetailModal({
       : { open: false },
   );
 
-  // A dialog shows the skill's actions in its title bar, before close.
   const actionSlots = useDetailActionSlots();
 
   if (!skill) return null;
 
   const isMultiFile = files.length > 1;
   const skillDescription = content?.frontmatter.description;
-  // A shared copy whose source changed offers its reviewed Update as the
-  // primary action, and Try it moves first into ⋯ (CAN-5306).
   const onShareUpdate = shareProvenance?.updateAvailable
     ? shareProvenance.onUpdate
     : undefined;
   const headerTitle = displayName?.trim() || skill.name;
   const detailContent = (
-    // An installed skill is always ready: Try it opens a chat with it
-    // selected. The prompt waits for the content, which holds its example.
     <TryItLaunch
       capability={{
         kind: 'skill',
@@ -726,8 +662,6 @@ export function SkillDetailModal({
           key={contentRevision}
           skill={skill}
           inset={presentation === 'page' ? 'page' : 'dialog'}
-          // New Customize keeps Try it as the primary, as on the Portal; a
-          // shared copy's update sits on the Version row instead.
           {...(identity && onShareUpdate
             ? { shareUpdate: { run: onShareUpdate } }
             : {})}
@@ -759,8 +693,6 @@ export function SkillDetailModal({
           removeKind={removeKind}
           removePending={removePending}
           updateAction={updateAction}
-          // A page shows the skill under its header (CAN-4264); a dialog keeps
-          // its title bar and puts the notice above the content.
           header={
             presentation === 'page'
               ? {
@@ -818,7 +750,6 @@ export function SkillDetailModal({
         data-testid="plugins-entry-detail"
         aria-labelledby="skill-detail-modal-title"
       >
-        {/* The header's visible title is the page heading. */}
         {detailContent}
       </section>
     );
@@ -842,10 +773,6 @@ export function SkillDetailModal({
     </DialogModal>
   );
 }
-
-// ---------------------------------------------------------------------------
-// Skill editor (shared by CreateSkillModal and SharedSkillDetailModal)
-// ---------------------------------------------------------------------------
 
 interface MetadataRow {
   id: string;
@@ -872,10 +799,6 @@ interface EditorFileRow {
   id: string;
   path: string;
   content: string;
-  /**
-   * False for binary/oversized files that cannot be edited here; they are
-   * kept as-is on save (path is sent without content).
-   */
   editable: boolean;
 }
 
@@ -890,11 +813,6 @@ function createEditorFileRow(
   return { id: `editor-file-${nextEditorFileId}`, path, content, editable };
 }
 
-/**
- * Collapses parsed YAML values to JSON-safe shapes (a YAML timestamp's Date
- * becomes its ISO string via toJSON). Returns undefined for values JSON
- * cannot represent at all.
- */
 function toJsonSafeFrontmatterValue(value: unknown): unknown {
   if (value === undefined) return undefined;
   try {
@@ -928,7 +846,6 @@ interface SkillEditorInitialValues {
   files?: Array<{ path: string; content: string; editable?: boolean }>;
 }
 
-/** The fields a skill editor skeleton starts from. */
 type SkillEditorSampleValues = Pick<
   SkillEditorInitialValues,
   'name' | 'description' | 'body'
@@ -955,21 +872,8 @@ interface UseSkillEditorStateResult {
   activeFileId: string | null;
   showFileTree: boolean;
   filesError: string;
-  /**
-   * The field errors shown under their fields: set when the person tries to
-   * save, and each one cleared as soon as its field is edited.
-   */
   shownErrors: SkillEditorShownErrors;
-  /**
-   * The field to focus after a failed save, once the form shows it. `seq`
-   * changes on every request so a repeated press refocuses the same field.
-   */
   focusRequest: SkillEditorFocusRequest | null;
-  /**
-   * Shows every current field error; true when nothing blocks the save. When
-   * something does, it brings the first blocking field into view (leaving a
-   * file tab or Preview, opening Advanced) and asks for it to be focused.
-   */
   revealErrors: () => boolean;
   setName: (next: string) => void;
   setDescription: (next: string) => void;
@@ -999,7 +903,6 @@ interface SkillEditorFocusRequest {
   seq: number;
 }
 
-/** Where each field's first control sits in SkillEditorBody. */
 const SKILL_EDITOR_FIELD_FOCUS_SELECTORS: Record<SkillEditorField, string> = {
   name: '[data-testid="skill-editor-name-field"] input',
   description: '[data-testid="skill-editor-description-input"]',
@@ -1213,9 +1116,6 @@ function useSkillEditorState(
       frontmatter: {
         name: skillName,
         description: trimmedDescription,
-        // The save payload uses preservedMetadata (typed originals for
-        // untouched rows); the preview must render the same values or a
-        // boolean like user-invocable: false previews as the string 'false'.
         ...preservedMetadata,
       },
       body,
@@ -1269,10 +1169,6 @@ function useSkillEditorState(
     setShownErrors(next);
     const first = SKILL_EDITOR_FIELDS.find((field) => next[field]);
     if (!first) return true;
-    // The name, description, content and metadata messages render in the
-    // edit form, which a supporting file tab or Preview replaces, and the
-    // metadata one only while Advanced is open: bring the form back so the
-    // message Save just revealed is on screen.
     if (next.name || next.description || next.body || next.metadata) {
       setActiveFileId(null);
       setShowPreview(false);
@@ -1328,21 +1224,10 @@ function useSkillEditorState(
 
 interface SkillEditorBodyProps {
   state: UseSkillEditorStateResult;
-  /** Auto-focus the name input on first mount (create flow). */
   nameAutoFocus: boolean;
-  /** Header copy shown above the edit/preview toggle. */
   headerHint: JSX.Element | string;
-  /**
-   * Show the multi-file authoring surface (file tabs, tree, add/delete).
-   * Off for the shared-skill editor, which is single-file by contract.
-   */
   enableFiles?: boolean;
-  /** In a flush dialog the fields sit on its 24px inset, not the page's 20px. */
   dialog?: boolean;
-  /**
-   * Escape typed in a text field stays in the field instead of reaching the
-   * host page's Escape (Back), so it cannot discard the edits being typed.
-   */
   textEntryEscapeBoundary?: boolean;
 }
 
@@ -1702,10 +1587,6 @@ function SkillEditorBody({
           </Surface>
         )}
         <div
-          // Blocks the rendered SKILL.md and file previews; the edit form is
-          // recorded with its input values masked. Keyed by mode so the block
-          // class mounts with the preview: the recorder ignores a class added
-          // to an already-recorded element.
           key={state.showPreview ? 'preview' : 'edit'}
           className={
             state.showPreview
@@ -1721,44 +1602,18 @@ function SkillEditorBody({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Custom skill editor: the create dialog and the installed skill's edit page
-// ---------------------------------------------------------------------------
-
 export interface CustomSkillEditorProps {
-  /**
-   * The custom skill to edit, or null to author a new one. The editor loads
-   * the skill (SKILL.md plus supporting files) whenever this changes.
-   */
   editingName: string | null;
-  /**
-   * `modal` is the authoring dialog. `page` is the installed skill's
-   * Marketplace edit page (CAN-3485), laid out like the skill's detail page.
-   */
   presentation: 'modal' | 'page';
-  /** Dialog dismissal (X, backdrop, Escape); the dialog's Cancel too. */
   onClose: () => void;
-  /** The page's Cancel and Back. Returns to the skill's details. */
   onCancel?: () => void;
-  /**
-   * Runs after a successful save with the saved (possibly renamed) name. The
-   * dialog closes itself afterwards; the page leaves navigation to its host.
-   * `isEditorOpen` reports whether this editor is still mounted, since the
-   * user can leave the page while the save runs.
-   */
   onSaved: (
     savedName: string,
     isEditorOpen: () => boolean,
   ) => Promise<void> | void;
-  /**
-   * "Edit with AI" on the edit page (CAN-1259), before Cancel. It waits for
-   * Save or Cancel while the form has unsaved changes, which opening the chat
-   * would discard.
-   */
   editWithAI?: { onSelect: () => void; pending: boolean; error: string };
 }
 
-/** Why the edit page's "Edit with AI" waits (CAN-1259). */
 const EDIT_WITH_AI_UNSAVED_REASON = 'Save or cancel your changes first.';
 
 const SKILL_EDITOR_VIEW_OPTIONS: readonly SegmentedControlOption<
@@ -1772,19 +1627,12 @@ const SKILL_EDITOR_VIEW_OPTIONS: readonly SegmentedControlOption<
   },
 ];
 
-/**
- * The edit page's unsaved-changes guard: the one Workflows editors use, so
- * the sidebar, shortcuts, history and closing the window ask the same way
- * before the page's edits are lost. The dialog only opens while the page is
- * mounted, since the authoring dialog already blocks navigation.
- */
 function SkillEditPageUnsavedGuard({
   editingName,
   name,
   isDirty,
   save,
 }: {
-  /** The saved skill's name; null for a new one, whose name may change. */
   readonly editingName: string | null;
   readonly name: string;
   readonly isDirty: boolean;
@@ -1793,7 +1641,6 @@ function SkillEditPageUnsavedGuard({
   const { prompt } = useWorkflowEditGuard({
     isDirty,
     save,
-    // Stable while the name is typed, so a pending prompt survives it.
     targetKey: editingName === null ? 'skill:new' : `skill:${editingName}`,
   });
   return prompt ? <UnsavedChangesDialog name={name} {...prompt} /> : null;
@@ -1805,7 +1652,6 @@ const SAMPLE_SKILL_EDITOR_VALUES: SkillEditorSampleValues = {
   body: 'Collect the merged pull requests since the last tag.\n\nGroup them by area and write one line for each.',
 };
 
-/** A shared skill's SKILL.md, plain, for the read view's skeleton. */
 const SAMPLE_SHARED_SKILL_CONTENT: {
   frontmatter: Record<string, unknown>;
   body: string;
@@ -1825,12 +1671,6 @@ interface SkillEditorBodySkeletonProps {
   dialog?: boolean;
 }
 
-/**
- * A skill that has not loaded: `SkillEditorBody` itself, rendered from plain
- * sample fields inside the measured `Skeleton`, so the bars sit where the
- * fields will. Wrap it in `DelayedLoadingPlaceholder` so a fast read never
- * flashes it.
- */
 function SkillEditorBodySkeleton({
   label,
   testId,
@@ -1852,11 +1692,6 @@ function SkillEditorBodySkeleton({
   );
 }
 
-/**
- * Custom skill authoring: name, description, advanced metadata, SKILL.md
- * content, supporting files, preview, validation, and save. One
- * implementation backs both the create dialog and the edit page.
- */
 export function CustomSkillEditor({
   editingName,
   presentation,
@@ -1869,10 +1704,9 @@ export function CustomSkillEditor({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  // The save failure text main already recorded; its banners record nothing.
   const [recordedError, setRecordedError] = useState('');
   const [supportingFilesReady, setSupportingFilesReady] = useState(true);
-  /** Fingerprint of the fields as loaded; `null` until they load. */
+  const [unlisted, setUnlisted] = useState('');
   const [loadedSnapshot, setLoadedSnapshot] = useState<string | null>(null);
 
   const isEdit = editingName !== null;
@@ -1886,9 +1720,9 @@ export function CustomSkillEditor({
     };
   }, []);
 
-  // Reset the form whenever the editing target changes.
   useEffect(() => {
     setError('');
+    setUnlisted('');
     if (editingName === null) {
       setSupportingFilesReady(true);
       editorRef.current.reset({
@@ -1930,10 +1764,6 @@ export function CustomSkillEditor({
           }> = [];
           for (const [k, v] of Object.entries(fm)) {
             if (k === 'name' || k === 'description') continue;
-            // js-yaml's default schema can yield non-JSON values (e.g. Date
-            // for YAML timestamps); preservedMetadata is a JSON-safe contract,
-            // so normalize before capturing and derive the display string from
-            // the same normalized value.
             const jsonSafeValue = toJsonSafeFrontmatterValue(v);
             if (jsonSafeValue === undefined) continue;
             const stringValue = frontmatterValueToString(jsonSafeValue);
@@ -1945,9 +1775,6 @@ export function CustomSkillEditor({
             });
           }
 
-          // Load supporting files (everything except SKILL.md) so the
-          // editor round-trips the full skill directory. Binary/oversized
-          // files load as non-editable placeholders that are kept as-is.
           const extraPaths = supportingPaths.paths;
           const fileReads = await Promise.all(
             extraPaths.map((filePath) =>
@@ -1976,7 +1803,6 @@ export function CustomSkillEditor({
             extras,
             files,
           });
-          // Mirrors how `reset` turns these values into editor rows.
           setLoadedSnapshot(
             skillEditorSnapshot({
               name: fmName,
@@ -1990,6 +1816,7 @@ export function CustomSkillEditor({
               })),
             }),
           );
+          setUnlisted(supportingPaths.unlisted);
           setSupportingFilesReady(true);
         } else {
           setError(result.error || 'Failed to load skill.');
@@ -2028,7 +1855,6 @@ export function CustomSkillEditor({
   const save = async (): Promise<UnsavedChangesSaveResult> => {
     if (!canSave) {
       if (!editor.hasContent) editor.revealErrors();
-      // Said in place, since the prompt that asked has closed.
       const message = editor.hasContent
         ? 'This skill is still loading. Try again in a moment.'
         : "This skill can't be saved yet. Check its name, description, instructions and files.";
@@ -2047,7 +1873,7 @@ export function CustomSkillEditor({
         name: editor.skillName,
         description: editor.trimmedDescription,
         body: editor.body,
-        files,
+        ...(unlisted ? {} : { files }),
         ...(Object.keys(editor.preservedMetadata).length > 0
           ? { preservedMetadata: editor.preservedMetadata }
           : {}),
@@ -2062,7 +1888,6 @@ export function CustomSkillEditor({
         return { ok: true };
       }
       const message = result.error || 'Failed to save skill.';
-      // Main recorded it; the banners record nothing but link it to this session.
       linkRecordedAppError(result.appError, 'custom-skill-edit');
       setRecordedError(
         result.appError?.recordedBy !== undefined ? message : '',
@@ -2078,12 +1903,9 @@ export function CustomSkillEditor({
     }
   };
   const handleSave = async (): Promise<void> => {
-    // A field that blocks the save says so under itself, not in a banner.
     if (!editor.revealErrors()) return;
     await save();
   };
-  // Save stays pressable while a field is invalid, so pressing it can say
-  // which field needs attention.
   const saveDisabled = saving || loading || !supportingFilesReady;
 
   const title = isEdit ? `Edit skill: ${editingName}` : 'Create skill';
@@ -2100,6 +1922,9 @@ export function CustomSkillEditor({
         <span className="fg-primary font-medium">{brandText.appName}</span>
       </span>{' '}
       in the skills list.
+      <span className={`${POSTHOG_REPLAY_BLOCK_CLASS} block break-words`}>
+        {unlisted}
+      </span>
     </>
   );
   const fields = loading ? (
@@ -2116,7 +1941,7 @@ export function CustomSkillEditor({
     <SkillEditorBody
       state={editor}
       nameAutoFocus={!isEdit}
-      enableFiles
+      enableFiles={!unlisted}
       textEntryEscapeBoundary={presentation === 'page'}
       dialog={presentation === 'modal'}
       headerHint={headerHint}
@@ -2252,12 +2077,6 @@ interface CreateSkillModalProps {
   onSaved: (savedName: string) => Promise<void>;
 }
 
-/**
- * Custom skill authoring dialog. Exported for the same reason as
- * {@link AddSkillsModal}: the Plugins discovery page's Add menu
- * opens this dialog directly rather than forking it (API-2153). Editing an
- * existing skill opens {@link CustomSkillEditor} as a page instead (CAN-3485).
- */
 export function CreateSkillModal({
   isOpen,
   onClose,
@@ -2274,11 +2093,6 @@ export function CreateSkillModal({
   );
 }
 
-// ---------------------------------------------------------------------------
-// SharedSkillDetailModal
-// ---------------------------------------------------------------------------
-
-/** The ⋯ menu's member-link copy writes and notifies like Shared by you. */
 const SHARED_SKILL_COPY_LINK_PORT: SharedByYouCopyLinkPort = {
   write: copyTextToClipboard,
   notify: postShareToast,
@@ -2306,38 +2120,13 @@ export function SharedSkillDetailModal({
   onSwitchToEdit: () => void;
   presentation?: 'modal' | 'page';
   onNavigateBack?: () => void;
-  /**
-   * Opens the shared install review (CAN-3710), which installs the skill and
-   * lands on it. This page never writes the skill itself.
-   */
   onAdd?: () => void;
-  /** Opens the installed local copy by its custom skill name. */
   onOpenInstalled?: (skillName: string) => void;
-  /**
-   * Marketplace Share, first in the top-right actions; a team share
-   * explains who can share it.
-   */
   shareAction?: MarketplaceShareAction;
-  /**
-   * The owner's Unshare, rendered first among the secondaries once the
-   * detail loads. The host gates it on the loaded detail's own verdict, so
-   * a stale list summary never decides it.
-   */
   renderUnshare?: (detail: SharedSkillDetail) => ReactNode;
-  /**
-   * The owner's Unshare for the loaded detail, or `null` when its own
-   * verdict withholds it. A page lists it last in the header ⋯ menu; a
-   * dialog shows it as a bar button.
-   */
   unshareOptions?: (
     detail: SharedSkillDetail,
   ) => UseMarketplaceUnshareOptions | null;
-  /**
-   * The owner's "Shared by you" section for the loaded detail (CAN-4842),
-   * with a re-read for after a public link is removed. Where it renders the
-   * public-link row it owns removing the link, so the legacy Remove public
-   * link controls step aside.
-   */
   renderSharedByYou?: (
     detail: SharedSkillDetail,
     refresh: () => Promise<void>,
@@ -2350,21 +2139,14 @@ export function SharedSkillDetailModal({
     (store) => store.appliedGeneration,
   );
   const canAdd = onAdd !== undefined && mode === 'view';
-  // The installed copy of this share, when the arrival check finds one. A
-  // receipted copy that differs from the share has an update (CAN-5307).
   const [installed, setInstalled] = useState<{
     skillName: string;
     updateAvailable: boolean;
   } | null>(null);
   const [checkingInstalled, setCheckingInstalled] = useState(canAdd);
-  // Why the installed copy could not be verified. While set, neither Install
-  // nor Update is offered: either could duplicate or overwrite a copy.
   const [installCheckError, setInstallCheckError] = useState('');
-  // Rechecks after any skill install, update, or uninstall, and on retry.
   const [installCheckCount, setInstallCheckCount] = useState(0);
   const [confirmingUninstall, setConfirmingUninstall] = useState(false);
-  // Electron main already recorded the removal's failure: the dialog shows
-  // it, never records it a second time.
   const [uninstallRecorded, setUninstallRecorded] = useState(false);
   const [parsed, setParsed] = useState<{
     frontmatter: Record<string, unknown>;
@@ -2380,9 +2162,6 @@ export function SharedSkillDetailModal({
   editorRef.current = editor;
 
   const isEdit = mode === 'edit' && summary.canUpdate;
-  // Shared by you lists the owner's audiences, so the header leaves them out
-  // (CAN-5224). The row's facts stand in while the detail loads, avoiding a
-  // flash; the loaded detail decides, and a failed load renders no card.
   const audienceFacts = detail ?? (loading ? summary : null);
   const audienceListedBelow =
     renderSharedByYou !== undefined &&
@@ -2394,8 +2173,6 @@ export function SharedSkillDetailModal({
     let cancelled = false;
     setLoading(true);
     setError('');
-    // A share that fails to load must not leave the previous one in place for
-    // the installed check to read.
     setDetail(null);
     void (async (): Promise<void> => {
       try {
@@ -2447,9 +2224,6 @@ export function SharedSkillDetailModal({
     installCheckCount,
   ]);
 
-  // Arrival check, against the loaded share: a skill added earlier opens on
-  // its outcome instead of offering Add again. Keyed on what decides the
-  // answer, so refreshing the public-link state does not repeat it.
   const detailRef = useRef(detail);
   detailRef.current = detail;
   const installCheckKey = detail
@@ -2477,7 +2251,6 @@ export function SharedSkillDetailModal({
       return undefined;
     }
     const loaded = detailRef.current;
-    // A failed source read cannot establish that installing is safe.
     if (loaded === null) {
       setInstalled(null);
       setInstallCheckError('The shared skill could not be checked. Try again.');
@@ -2486,7 +2259,6 @@ export function SharedSkillDetailModal({
     }
     let cancelled = false;
     setCheckingInstalled(true);
-    // Source and receipt ids are reloaded together after events/context changes.
     lookupInstalledSharedSkill(loaded)
       .then((found) => {
         if (cancelled) return;
@@ -2543,16 +2315,11 @@ export function SharedSkillDetailModal({
       const nextDetail = await window.skills.getShared(summary.id);
       setDetail(nextDetail);
       onUpdated(nextDetail);
-    } catch {
-      // Refresh is non-fatal — the mutation already succeeded; the row stays
-      // stale until the modal is reopened.
-    }
+    } catch {}
   };
 
   const handleSharedByYouPublicLinkRemoved = async (): Promise<void> => {
     if (!detail) return;
-    // Removal already succeeded. Keep its access facts even if the re-read
-    // fails, so both Copy link controls describe the remaining audience.
     const nextDetail = { ...detail, publicShare: null };
     setDetail(nextDetail);
     onUpdated(nextDetail);
@@ -2579,7 +2346,6 @@ export function SharedSkillDetailModal({
 
   const handleSave = async (): Promise<void> => {
     if (!isEdit || !detail || saving) return;
-    // A field that blocks the save says so under itself.
     if (!editor.revealErrors()) return;
     setSaving(true);
     setError('');
@@ -2665,8 +2431,6 @@ export function SharedSkillDetailModal({
       onUninstalled={() => setConfirmingUninstall(false)}
     />
   );
-  // A stale copy updates through the same review that installs; this page
-  // never writes the skill itself. Without that review, nothing is offered.
   const updateOrRetryPrimary = showUpdate ? (
     <Button
       variant="primary"
@@ -2696,13 +2460,9 @@ export function SharedSkillDetailModal({
       Edit
     </Button>
   );
-  // A page shows only a Share it can use; a blocked one reads as clutter.
   const visibleShareAction =
     page && shareAction?.status !== 'shareable' ? undefined : shareAction;
 
-  // The standard action bar: [status] [Edit] [Share] [Add or Open skill].
-  // A page keeps Edit, Share and the primary visible and moves the rest into
-  // the header's ⋯ menu (CAN-4261).
   const pageActions: DetailPageActionsProps | undefined = !isEdit
     ? {
         secondary: page ? (
@@ -2885,8 +2645,6 @@ export function SharedSkillDetailModal({
             inset={page ? 'page' : 'dialog'}
             {...(page
               ? {
-                  // The page header shows the name and description; the
-                  // body drops its frontmatter card and repeated title.
                   hostHeader: {
                     title: summary.name,
                     description: summary.description,
@@ -2935,7 +2693,6 @@ export function SharedSkillDetailModal({
           </div>
         )}
       </div>
-      {/* View mode has no footer: a Close would duplicate the X. */}
       {presentation === 'modal' && isEdit && (
         <Surface variant="section" boundary="top">
           <div className="flex items-center justify-end gap-2 px-6 py-3">
@@ -2957,9 +2714,6 @@ export function SharedSkillDetailModal({
   );
 
   if (page) {
-    // The shared detail header (CAN-4261): title, description and meta,
-    // `[⋯] [Edit] [Share] [Primary]`, the rarer actions in ⋯ with the
-    // owner's Unshare last.
     const moreItems: DetailMoreMenuItem[] = [];
     if (!isEdit && showInstalled && onOpenInstalled)
       moreItems.push({
@@ -2978,9 +2732,7 @@ export function SharedSkillDetailModal({
         destructive: true,
         onSelect: () => setConfirmingUninstall(true),
       });
-    // Copy link leads the link actions; it never publishes or changes access.
     if (copyScopedLinkItem) moreItems.push(copyScopedLinkItem);
-    // Provenance reads the freshest facts: the loaded detail, else the row.
     const provenance = sharedSkillDetailHeader(
       detail ?? summary,
       personalOrganizationId,
@@ -3007,7 +2759,6 @@ export function SharedSkillDetailModal({
             {installCheckError}
           </span>
         ) : null,
-        // The installed copy is one click away, not only in the ⋯ menu.
         !isEdit && showInstalled && onOpenInstalled ? (
           <Button
             key="open-installed"
@@ -3068,7 +2819,6 @@ export function SharedSkillDetailModal({
   );
 }
 
-/** Adds the owner's Unshare, last, to a shared skill page's ⋯ menu. */
 function SharedSkillUnshareShell({
   options,
   items,
@@ -3077,7 +2827,6 @@ function SharedSkillUnshareShell({
 }: {
   options: UseMarketplaceUnshareOptions;
   items: readonly DetailMoreMenuItem[];
-  /** Shared by you rows; two read the item "Unshare all" (CAN-4842). */
   audienceCount: number;
   children: (items: readonly DetailMoreMenuItem[]) => JSX.Element;
 }): JSX.Element {

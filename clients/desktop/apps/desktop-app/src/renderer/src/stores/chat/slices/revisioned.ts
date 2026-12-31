@@ -1,3 +1,7 @@
+import { resolveSendIdentity } from '@/stores/workspaceContextStore';
+import { ownsLocalSend } from '../local-send-owner';
+import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { activeChatSelection } from '../active-chat-selection';
 import {
   isPairedAccountUnconfirmed,
@@ -11,18 +15,6 @@ import {
   getWorktreeEntry,
   isCurrentWorktreeEntry,
 } from '../attention-landing-intent';
-// Revisioned chat-state slice (frontend plan).
-//
-// Binds the pure sync engine (`revisioned-sync.ts`), canonical delta
-// application (`canonical-changes.ts`), and the typed command dispatch layer
-// (`revisioned-commands.ts`) to the chat store. When the main process
-// exposes the revisioned chat service (`chat:get-state` / `chat:command` /
-// `chat:state-changed`), scopes hydrated here become read-only projections of
-// main-owned canonical state: committed deltas apply in revision order, gaps
-// trigger a single snapshot refresh with the approved recovery UX, and
-// mutations flow through typed command envelopes with per-command optimistic
-// overlays. When the service is unavailable (older main process), callers
-// fall back to the legacy hydration path.
 import type { StateCreator } from 'zustand';
 import type { Descendant } from 'slate';
 import { readStoredTabDraft, removeChatDraft } from '@/lib/chatDraftStorage';
@@ -32,6 +24,8 @@ import type {
   ChatStateChangedEvent,
   ChatStateScopesDeclaration,
   ChatStateSnapshot,
+  PersistedChatTab,
+  ChatCommandResult,
 } from '@canopy/desktop-shared/types';
 import {
   getProviderForModel,
@@ -39,6 +33,9 @@ import {
 } from '@canopy/desktop-shared/types';
 import { MAX_DECLARED_CHAT_STATE_SCOPES } from '@canopy/desktop-shared/lib/chat-state-cadence';
 import { chatStoreApi } from '../store-ref';
+import { usesDesktopChatService } from '../surface';
+import { isBotProjectId } from '@canopy/protocol/chat-targets';
+import { splitWorktreeKey } from '../utils';
 import { requestTabDiscovery } from '../discovery';
 import { requestDiscoveryForCommittedPluginChanges } from '../committed-plugin-discovery';
 import {
@@ -66,18 +63,23 @@ import {
   CHAT_PLAN_APPROVE_FAILED_TITLE,
   CHAT_PLAN_START_FAILED_TITLE,
   CHAT_READ_STATE_FAILED_TITLE,
-  CHAT_STATE_COMMAND_FAILED_NOTICE,
+  chatCloseRecovery,
+  chatCommandFailureMessage,
   CHAT_STATE_UNCONFIRMED_NOTICE,
   CHAT_STATE_CONFLICT_NOTICE,
 } from '../revisioned-copy';
 import { isUnknownWriteError } from '@canopy/app-state/core-cowork';
+import { CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY } from '@canopy/protocol/canopy-core';
 import {
   applyCanonicalChanges,
+  preserveUnreadSnapshotTabFields,
   applyRuntimeStatusesToTabs,
   preserveRendererOnlyTabFields,
   type CanonicalScopeProjection,
 } from '../canonical-changes';
-import { fromPersistedTabs } from '../persisted-tabs';
+import { desktopFileSessionController } from '@/lib/file-viewer/desktop-file-session-controller';
+import { fromPersistedTabs, relabelFileTabs } from '../persisted-tabs';
+import { withNewerStagedTime, withStagedTime } from '../staged-send-time';
 import {
   attachHostQueueSummariesFromQueueSnapshots,
   attachHostQueueMirror,
@@ -90,6 +92,7 @@ import {
   pendingEagerChatCreation,
   revisionedSetupPendingKeys,
   speculativeHydrationKeys,
+  emptyBadgeReads,
   pruneUnreadWorktreeKey,
   recordWorktreeChatTouch,
   scheduleIdleChatUnload,
@@ -110,9 +113,17 @@ import {
 import { requestChatInterestRedeclare } from '@/lib/chat-interest/redeclare';
 import { sanitizePluginSelectionsWithCachedSupport } from '../plugin-provider-support';
 import type { PendingQuestion } from '../types';
+import { dropNewChatCloses, isNewChatClosing } from '../closing-new-chats';
 import type { ChatRevisionedSlice, ChatState, ChatStateNotice } from '../state';
-import { pendingTabCreation } from '../pending-tab-creation';
+import {
+  forgetListedCreations,
+  inFlightTabCreation,
+  noteOwnSave,
+  owedTabCreationState,
+  pendingTabCreation,
+} from '../pending-tab-creation';
 import { recoverUntrackedPlanProposals } from '../plan-proposal-recovery';
+import { trackChatCommand } from '../in-flight-chat-commands';
 import {
   isTaskBeingCreated,
   taskCreationSettled,
@@ -128,22 +139,22 @@ import {
   parseAuthorityQualifiedId,
 } from '@canopy/protocol/authority-qualified-id';
 import { isWebCoreScope } from '@/lib/chat-authority';
+import {
+  confirmFirstChatMode,
+  restoredFirstChatPick,
+} from '../approval-defaults';
 import { pendingApprovalModeTransitions } from './approvals';
 import { useIngestionLagStore } from '@/stores/ingestionLagStore';
+import { useCodexSpeedStore } from '@/stores/codexSpeedStore';
 import { chatHasLiveDelegates } from '../../delegationActivityStore';
 import { chatProviderBlocksClose } from '../../liveBackgroundTaskStore';
 import { chatBackendFor, chatBackends, localChatBackend } from '../backend';
-
-// ---------------------------------------------------------------------------
-// Module state (engine + tracker singletons, availability detection)
-// ---------------------------------------------------------------------------
 
 type RevisionedAvailability = 'unknown' | 'available' | 'unavailable';
 
 let availability: RevisionedAvailability = 'unknown';
 let controller: RevisionedChatSync | null = null;
 const commandTracker = new OptimisticCommandTracker();
-/** Chat id -> whether the queued unread mark is the user's manual mark. */
 const pendingUnreadByScope = new Map<string, Map<string, boolean>>();
 interface OptimisticActiveTabSelection {
   token: number;
@@ -166,7 +177,6 @@ const optimisticClosedTabsByScope = new Map<
   string,
   Map<string, OptimisticClosedTab>
 >();
-// A refreshed snapshot can replace the projection before the request replies.
 const optimisticTabCloseObservers = new Map<
   number,
   Array<(accepted: boolean) => void>
@@ -191,11 +201,10 @@ export function chatHasCloseBlockingWork(
   );
 }
 
-/**
- * Preserve a newer user tab choice while older committed activation events
- * are still crossing the main/renderer boundary. The overlay is scoped and
- * monotonic so rapid B -> C clicks cannot be rolled back by B settling late.
- */
+export function isCanonicalActiveTab(key: string, tabId: string): boolean {
+  return canonicalActiveTabByScope.get(key) === tabId;
+}
+
 export function beginOptimisticActiveTabSelection(
   projectId: string,
   worktreeId: string,
@@ -231,7 +240,6 @@ export function trackWorkflowRestoreSelection(
   return (committed): void => {
     if (workflowRestoreSelections.get(key)?.get(chatId) !== token) return;
     const retired = retireWorkflowRestoreSelection(key, chatId);
-    // The app can acknowledge Restore before its event reaches this window.
     if (committed && retired !== undefined) {
       finishOptimisticActiveTabSelection(key, retired);
     }
@@ -274,8 +282,6 @@ function settleConfirmedActiveTabSelection(
   key: string,
   token: number,
 ): void {
-  // Workflow Restore can supersede an activation. Paired and cloud
-  // activations are window-local and have no canonical selection to apply.
   if (projectId === PIPELINE_EDITOR_PROJECT_ID) {
     finishOptimisticActiveTabSelection(key, token);
   } else {
@@ -328,7 +334,6 @@ function finishOptimisticActiveTabSelection(
   });
 }
 
-/** Keep tabs hidden after an optimistic panel close until its commit arrives. */
 export function beginOptimisticTabClose(
   projectId: string,
   worktreeId: string,
@@ -370,7 +375,6 @@ export function workflowRestoreRevisionDuringClose(
   return workflowCloseRestores.get(token)?.revisions.get(tabId);
 }
 
-/** Observe an unresolved optimistic removal without starting a new close. */
 export function observeOptimisticTabClose(
   worktreeKey: string,
   tabId: string,
@@ -454,10 +458,6 @@ function retireCloseRequests(
   return next;
 }
 
-/**
- * A chat's plan approval failure goes once a turn runs on it, whatever
- * started it (CAN-8569): the work the notice asked for is under way.
- */
 function withoutApprovalNoticeOnTurn(
   notices: ChatState['chatStateNotices'],
   key: string,
@@ -483,12 +483,10 @@ function enqueuePendingUnread(
 ): void {
   const key = chatScopeKey(projectId, worktreeId);
   const pending = pendingUnreadByScope.get(key) ?? new Map<string, boolean>();
-  // Last write wins: a later automatic mark replaces a queued manual one.
   pending.set(chatId, manual);
   pendingUnreadByScope.set(key, pending);
 }
 
-/** Drops a queued unread mark the user has since replaced with a read. */
 export function dropPendingUnread(
   projectId: string,
   worktreeId: string,
@@ -512,10 +510,6 @@ function flushPendingUnread(projectId: string, worktreeId: string): void {
   });
 }
 
-/**
- * Commit focus-derived unread state once the canonical scope is writable.
- * `manual` records the user's own "Mark as unread".
- */
 export async function persistUnreadWhenScopeLive(
   projectId: string,
   worktreeId: string,
@@ -551,18 +545,10 @@ export async function persistUnreadWhenScopeLive(
   ) {
     enqueuePendingUnread(projectId, worktreeId, chatId, manual);
   } else if (manual && disposition === 'rejected') {
-    // A refused manual mark (an older remote-control host rejects the flag)
-    // must not leave the optimistic unread on screen.
     refreshChatScopeRevisioned(projectId, worktreeId);
   }
 }
 
-/**
- * Synchronous pre-check for hydration call sites: true only when the
- * revisioned chat service might be reachable. Keeps the legacy hydration
- * path free of extra async hops when the preload (or a test double) does not
- * expose `chat.getState` at all.
- */
 export function revisionedChatStateSupported(): boolean {
   return (
     availability !== 'unavailable' &&
@@ -571,13 +557,11 @@ export function revisionedChatStateSupported(): boolean {
 }
 
 function isRevisionedUnavailableError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  if (error.message.includes('No handler registered')) return true;
-  const code: unknown = 'code' in error ? error.code : undefined;
-  return code === 'unavailable';
+  return (
+    error instanceof Error && error.message.includes('No handler registered')
+  );
 }
 
-/** A change the scope's backend refuses before any effect: it isn't served. */
 function isUnavailableCommandError(error: unknown): error is Error {
   return (
     error instanceof Error &&
@@ -586,7 +570,6 @@ function isUnavailableCommandError(error: unknown): error is Error {
   );
 }
 
-/** How long an "isn't available" notice stays: nothing waits on it. */
 const UNAVAILABLE_NOTICE_MS = 8_000;
 
 function showUnavailableNotice(key: string, message: string): void {
@@ -601,6 +584,252 @@ function showUnavailableNotice(key: string, message: string): void {
       return cleared === undefined ? state : { chatStateNotices: rest };
     });
   }, UNAVAILABLE_NOTICE_MS);
+}
+
+export function awaitingFirstDesktopChatList(
+  key: string,
+  status: ChatScopeSyncStatus | undefined,
+): boolean {
+  return (
+    status?.revision == null &&
+    (status !== undefined || initialHydrations.has(key)) &&
+    revisionedChatStateSupported() &&
+    usesDesktopChatService(splitWorktreeKey(key).projectId)
+  );
+}
+
+const refreshesAtRecovery = new Set<string>();
+
+interface RecoveredOrder {
+  readonly shown: string[];
+  readonly savedAt: Map<string, number>;
+  unsure?: true;
+}
+
+const recoveredOrders = new Map<string, RecoveredOrder>();
+const recoveryRuns = new Map<string, symbol>();
+
+function forgetRecoveredOrder(key: string): void {
+  recoveryRuns.delete(key);
+  recoveredOrders.delete(key);
+}
+
+function noteUnsavedChats({
+  projectId,
+  worktreeId,
+}: ChatGetStateRequest): RecoveredOrder | undefined {
+  if (!usesDesktopChatService(projectId) || isBotProjectId(projectId))
+    return undefined;
+  const key = chatScopeKey(projectId, worktreeId);
+  const tabs = chatStoreApi().getState().worktreeChats[key]?.tabs ?? [];
+  const unsaved = tabs.flatMap(({ id, pendingInitialCreation }) =>
+    pendingInitialCreation &&
+    owedTabCreationState(projectId, worktreeId, id) !== undefined
+      ? [id]
+      : [],
+  );
+  const known = recoveredOrders.get(key);
+  if (unsaved.length === 0) return known;
+  const order = known ?? { shown: [], savedAt: new Map<string, number>() };
+  for (const id of unsaved) if (!order.shown.includes(id)) order.shown.push(id);
+  recoveredOrders.set(key, order);
+  return order;
+}
+
+function noteRecoveredSave(
+  scope: ChatGetStateRequest,
+  tabId: string,
+  { outcome, revision }: ChatCommandResult,
+): void {
+  if (outcome !== 'applied' && outcome !== 'already_applied') return;
+  const order = noteUnsavedChats(scope);
+  if (!order?.shown.includes(tabId)) return;
+  order.savedAt.set(tabId, revision);
+  if (outcome === 'already_applied') order.unsure = true;
+  void restoreRecoveredOrder(scope);
+}
+
+async function restoreRecoveredOrder(
+  scope: ChatGetStateRequest,
+): Promise<void> {
+  const { projectId, worktreeId } = scope;
+  const key = chatScopeKey(projectId, worktreeId);
+  if (recoveryRuns.has(key)) return;
+  const order = noteUnsavedChats(scope);
+  if (!order) return;
+  const selected = chatStoreApi().getState().worktreeChats[key]?.activeTabId;
+  const selectionToken = optimisticActiveTabToken;
+  const run = Symbol(key);
+  recoveryRuns.set(key, run);
+  await Promise.resolve();
+  for (;;) {
+    const attempts = order.shown.flatMap(
+      (id) => inFlightTabCreation(projectId, worktreeId, id) ?? [],
+    );
+    await Promise.allSettled(attempts);
+    if (recoveryRuns.get(key) !== run) return;
+    if (attempts.length === 0) break;
+  }
+  const current = (): boolean => recoveryRuns.get(key) === run;
+  const sent = await sendWhenAllSaved(scope, order, current);
+  if (current()) {
+    recoveryRuns.delete(key);
+    if (sent) recoveredOrders.delete(key);
+  }
+  if (!sent) return;
+  const latest = chatStoreApi().getState();
+  if (
+    selected !== undefined &&
+    order.shown.length > 1 &&
+    order.shown.includes(selected) &&
+    latest.worktreeChats[key]?.tabs.some(({ id }) => id === selected) &&
+    selectionToken === optimisticActiveTabToken
+  )
+    latest.switchTab(selected, scope);
+}
+
+async function sendWhenAllSaved(
+  scope: ChatGetStateRequest,
+  order: RecoveredOrder,
+  current: () => boolean,
+): Promise<boolean> {
+  const { projectId, worktreeId } = scope;
+  const key = chatScopeKey(projectId, worktreeId);
+  const state = chatStoreApi().getState();
+  const sync = state.chatStateSync[key];
+  const live = state.worktreeChats[key]?.tabs;
+  if (sync?.phase !== 'live' || sync.revision === null || !live) return false;
+  const ids = new Set<string>();
+  for (const { id, pendingInitialCreation } of live) {
+    if (
+      ids.has(id) ||
+      pendingInitialCreation ||
+      owedTabCreationState(projectId, worktreeId, id) !== undefined ||
+      inFlightTabCreation(projectId, worktreeId, id)
+    )
+      return false;
+    ids.add(id);
+  }
+  return sendRecoveredOrder(scope, order, current);
+}
+
+const RECOVERED_ORDER_ATTEMPTS = 3;
+
+async function sendRecoveredOrder(
+  scope: ChatGetStateRequest,
+  { shown, savedAt, unsure: retried }: RecoveredOrder,
+  current: () => boolean,
+): Promise<boolean> {
+  const { projectId, worktreeId } = scope;
+  const key = chatScopeKey(projectId, worktreeId);
+  const revisionOf = (id: string): number => savedAt.get(id) ?? 0;
+  const open = chatStoreApi().getState().worktreeChats[key]?.tabs ?? [];
+  const wanted = shown.filter((id) => open.some((tab) => tab.id === id));
+  const unsure = retried || wanted.some((id) => !savedAt.has(id));
+  const saved = wanted.slice().sort((a, b) => revisionOf(a) - revisionOf(b));
+  if (
+    wanted.length < 2 ||
+    (!unsure && saved.every((id, index) => id === wanted[index]))
+  )
+    return true;
+  let minimumRevision = Math.max(...wanted.map(revisionOf));
+  for (let attempt = 0; attempt < RECOVERED_ORDER_ATTEMPTS; attempt += 1) {
+    if (
+      !(await waitForChatScopeLive(projectId, worktreeId, {
+        minimumRevision,
+      })) ||
+      !current()
+    )
+      return false;
+    const state = chatStoreApi().getState();
+    const live = state.worktreeChats[key]?.tabs ?? [];
+    const revision = state.chatStateSync[key]?.revision;
+    if (revision == null) return false;
+    const recovered = live.flatMap(({ id }) =>
+      wanted.includes(id) ? [id] : [],
+    );
+    const shows = (order: readonly string[]): boolean =>
+      recovered.length === order.length &&
+      recovered.every((id, index) => id === order[index]);
+    if (!unsure && !shows(saved) && !shows(wanted)) return true;
+    let next = 0;
+    const tabIds = live.map(({ id }) =>
+      wanted.includes(id) ? wanted[next++] : id,
+    );
+    const disposition = await state.dispatchChatCommand(
+      scope,
+      { type: 'chat.reorder_tabs', tabIds },
+      { expectedRevision: revision, recoveryOrder: true },
+    );
+    if (disposition !== 'conflict') return disposition !== 'transport_failed';
+    minimumRevision = revision + 1;
+  }
+  return true;
+}
+
+function retryOwedWrites(projectId: string, worktreeId: string): void {
+  const key = chatScopeKey(projectId, worktreeId);
+  const scope = chatStoreApi().getState().worktreeChats[key];
+  for (const tab of scope?.tabs ?? []) {
+    if (
+      tab.pendingInitialCreation &&
+      owedTabCreationState(projectId, worktreeId, tab.id) === 'owed'
+    )
+      void pendingTabCreation(projectId, worktreeId, tab.id);
+  }
+  void restoreRecoveredOrder({ projectId, worktreeId });
+}
+
+const LIST_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 16_000];
+const listRetries = new Map<string, ReturnType<typeof setTimeout>>();
+
+function retryListUntilRead(key: string, attempt = 0): void {
+  clearTimeout(listRetries.get(key));
+  listRetries.delete(key);
+  const delay = LIST_RETRY_DELAYS_MS[attempt];
+  if (delay === undefined) return;
+  listRetries.set(
+    key,
+    setTimeout(() => {
+      listRetries.delete(key);
+      const state = chatStoreApi().getState();
+      const phase = state.chatStateSync[key]?.phase;
+      if (phase === 'refresh_error') {
+        const { projectId, worktreeId } = splitWorktreeKey(key);
+        state.retryChatStateRefresh(projectId, worktreeId);
+      } else if (phase !== 'refreshing' && !initialHydrations.has(key)) return;
+      retryListUntilRead(key, attempt + 1);
+    }, delay),
+  );
+}
+
+function recoverDesktopChatLists(): void {
+  const state = chatStoreApi().getState();
+  const keys = new Set(Object.keys(state.chatStateSync));
+  initialHydrations.forEach((_, key) => keys.add(key));
+  for (const key of Array.from(keys)) {
+    const { projectId, worktreeId } = splitWorktreeKey(key);
+    if (!usesDesktopChatService(projectId)) continue;
+    const status = state.chatStateSync[key];
+    if (status?.phase !== 'live') retryListUntilRead(key);
+    const firstRead = initialHydrations.get(key);
+    if (firstRead && status?.revision == null) {
+      void firstRead.then((result) => {
+        const current = chatStoreApi().getState();
+        if (
+          result === 'failed' &&
+          current.chatStateSync[key]?.phase === 'refresh_error'
+        )
+          current.retryChatStateRefresh(projectId, worktreeId);
+      });
+    } else if (status?.phase === 'refresh_error') {
+      state.retryChatStateRefresh(projectId, worktreeId);
+    } else if (status?.phase === 'refreshing') {
+      refreshesAtRecovery.add(key);
+    } else if (status?.phase === 'live') {
+      retryOwedWrites(projectId, worktreeId);
+    }
+  }
 }
 
 function getController(): RevisionedChatSync {
@@ -632,31 +861,26 @@ function getController(): RevisionedChatSync {
       onTrackedScopesChanged: (scopes): void => {
         declareChatStateScopes(scopes);
       },
-      // Nothing of a paired computer installs while the signed-in account
-      // is unconfirmed (CAN-8042): first loads, refreshes and reconnects
-      // all install here, and live events wait.
       canInstall: (projectId): boolean =>
         !(isPairedComputerId(projectId) && isPairedAccountUnconfirmed()),
     },
   );
   const created = controller;
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.api?.onWorktreesFileChanged === 'function'
+  ) {
+    window.api.onWorktreesFileChanged((event) => {
+      if ('scope' in event && event.scope === 'all') recoverDesktopChatLists();
+    });
+  }
   subscribePairedAccountConfirmed(() => {
     created.resumeHeld();
   });
-  // Nothing is tracked yet: events for every scope would be ignored.
   declareChatStateScopes([]);
   return controller;
 }
 
-/**
- * Tell main which scopes this window applies `chat:state-changed` for, so it
- * sends no others. The controller is this window's only consumer of that
- * channel; it ignores every other scope (revisioned-sync rule 8). Called
- * synchronously before each snapshot query, so main routes the scope to this
- * window before it reads the snapshot. A rejected declaration leaves main
- * sending every scope. The window's chat interest is declared again on the
- * next frame as well.
- */
 function declareChatStateScopes(scopes: ChatGetStateRequest[]): void {
   requestChatInterestRedeclare();
   for (const backend of chatBackends()) {
@@ -667,15 +891,11 @@ function declareChatStateScopes(scopes: ChatGetStateRequest[]): void {
       owned.length > MAX_DECLARED_CHAT_STATE_SCOPES
         ? { kind: 'all' }
         : { kind: 'scopes', scopes: owned };
-    void Promise.resolve(chat.setStateScopes(declaration)).catch((): void => {
-      // Main fails open (every scope) when it rejects a declaration.
-    });
+    void Promise.resolve(chat.setStateScopes(declaration)).catch(
+      (): void => {},
+    );
   }
 }
-
-// ---------------------------------------------------------------------------
-// Store mutation helpers (called from engine host callbacks)
-// ---------------------------------------------------------------------------
 
 function bumpedDelegationHints(
   state: ChatState,
@@ -696,6 +916,10 @@ function publishScopeStatus(
   status: ChatScopeSyncStatus | null,
 ): void {
   const key = chatScopeKey(projectId, worktreeId);
+  const wasLive =
+    chatStoreApi().getState().chatStateSync[key]?.phase === 'live';
+  if (status === null) forgetRecoveredOrder(key);
+  else if (status.phase !== 'live') recoveryRuns.delete(key);
   chatStoreApi().setState((state) => {
     const next = { ...state.chatStateSync };
     if (status === null) delete next[key];
@@ -711,7 +935,18 @@ function publishScopeStatus(
         : {}),
     };
   });
+  forgetListedCreations(
+    key,
+    status === null ? Infinity : (status.revision ?? -1),
+  );
+  if (status === null) dropNewChatCloses(key);
+  if (status?.phase !== 'refreshing' && refreshesAtRecovery.delete(key)) {
+    if (status?.phase === 'refresh_error')
+      chatStoreApi().getState().retryChatStateRefresh(projectId, worktreeId);
+    else if (status?.phase === 'live') retryOwedWrites(projectId, worktreeId);
+  }
   if (status?.phase === 'live') {
+    if (!wasLive) void restoreRecoveredOrder({ projectId, worktreeId });
     const selection = optimisticActiveTabByScope.get(key);
     if (
       selection?.confirmedRevision !== undefined &&
@@ -734,10 +969,12 @@ function publishScopeStatus(
     }
     flushPendingUnread(projectId, worktreeId);
     const api = chatStoreApi();
+    const tabCount = api.getState().worktreeChats[key]?.tabs.length;
+    if (tabCount && emptyBadgeReads.has(key)) emptyBadgeReads.set(key, true);
     if (
       !isPairedComputerId(projectId) &&
-      api.getState().worktreeChats[key]?.tabs.length === 0 &&
-      !speculativeHydrationKeys.has(key)
+      tabCount === 0 &&
+      (!speculativeHydrationKeys.has(key) || emptyBadgeReads.get(key) === true)
     ) {
       void api.getState().ensureWorktreeHasChatTab({ projectId, worktreeId });
     }
@@ -755,6 +992,16 @@ function scopePendingQuestions(
         pending.projectId === projectId && pending.worktreeId === worktreeId,
     )
     .map(([requestId]) => requestId);
+}
+
+function savesCodexRouteSettings(command: ChatCommand): boolean {
+  return (
+    command.type === 'chat.patch_tab_settings' &&
+    ('aiCreditsRouting' in command.patch ||
+      'subscriptionBillingOverride' in command.patch ||
+      'executionHarness' in command.patch ||
+      'model' in command.patch)
+  );
 }
 
 function commandChatIds(command: ChatCommand): string[] {
@@ -779,10 +1026,6 @@ function commandChatIds(command: ChatCommand): string[] {
   return [];
 }
 
-/**
- * Whether a command would reach the web core for a cloud task, or a chat of
- * one, deleted on another device; only the window's own changes go on.
- */
 function deletedTarget(
   scope: { projectId: string; worktreeId: string },
   command: ChatCommand,
@@ -794,7 +1037,6 @@ function deletedTarget(
   );
 }
 
-/** Keep the legacy request lookup consistent with the canonical tab projection. */
 function reconcilePlanExitRequests(
   current: ChatState,
   projectId: string,
@@ -817,12 +1059,6 @@ function reconcilePlanExitRequests(
   return next;
 }
 
-/**
- * A body-less snapshot keeps a loaded chat's rows and moves its revision on.
- * Rows behind it may lack a commit it covers: one a catch-up that cleared the
- * stale mark during the read missed, or one pushed while a failed read
- * dropped pushes. Such a chat is read again page by page (CAN-8693).
- */
 function rowsBehindBodylessSnapshot(
   previous: ChatTab | undefined,
   incoming: ChatTab,
@@ -840,13 +1076,69 @@ function rowsBehindBodylessSnapshot(
   return rows !== undefined && snapshot !== undefined && rows < snapshot;
 }
 
-/**
- * Install a canonical snapshot as the scope's client projection. On
- * Renderer-only presentation state (composer attachments, local queue rows,
- * live editing state) is preserved per tab whenever a scope already exists.
- * On `refresh`, outstanding optimistic command overlays are also dropped — the
- * snapshot supersedes them.
- */
+function restrictSavedChat(
+  projectId: string,
+  worktreeId: string,
+  tab: ChatTab,
+  repairs: string[],
+): ChatTab {
+  if (
+    tab.kind === 'file' ||
+    !tab.approvalMode ||
+    tab.pendingInitialCreation ||
+    isWebCoreScope(projectId) ||
+    isPairedComputerId(projectId) ||
+    projectId === PIPELINE_EDITOR_PROJECT_ID ||
+    owedTabCreationState(projectId, worktreeId, tab.id) !== undefined ||
+    !restoredFirstChatPick(
+      chatScopeKey(projectId, worktreeId),
+      tab.id,
+      tab.approvalMode,
+    )
+  )
+    return tab;
+  repairs.push(tab.id);
+  return { ...tab, approvalMode: 'ask' };
+}
+
+function repairSavedChats(
+  projectId: string,
+  worktreeId: string,
+  repairs: string[],
+): void {
+  for (const chatId of repairs) {
+    void chatStoreApi()
+      .getState()
+      .setTabApprovalMode({ projectId, worktreeId, chatId }, 'ask', 'restore')
+      .catch((error: unknown) => {
+        reportClientAppError(error, {
+          source: 'chat_tabs.restore_first_chat_approval',
+        });
+      });
+  }
+}
+
+export function mergeRereadTabOverOpenTab(
+  open: ChatTab | undefined,
+  reread: ChatTab,
+  rawTab: PersistedChatTab | undefined,
+): ChatTab {
+  const next = preserveRendererOnlyTabFields(
+    open,
+    preserveUnreadSnapshotTabFields(
+      open,
+      reread,
+      rawTab === undefined
+        ? undefined
+        : Reflect.get(rawTab, CORE_CHAT_EVENT_UNREAD_TAB_FIELDS_KEY),
+      rawTab,
+    ),
+  );
+  return rowsBehindBodylessSnapshot(open, reread)
+    ? { ...next, transcriptStale: true as const }
+    : next;
+}
+
 function installSnapshotIntoStore(
   snapshot: ChatStateSnapshot,
   reason: 'hydrate' | 'refresh',
@@ -885,8 +1177,18 @@ function installSnapshotIntoStore(
     false,
   );
 
-  // Canonical runtime state governs streaming controls; the renderer never
-  // infers durable lifecycle from provider events or session probes here.
+  chatState.tabs = chatState.tabs.filter(
+    (tab) => !isNewChatClosing(key, tab.id),
+  );
+
+  chatState.tabs = chatState.tabs.map((tab) =>
+    withStagedTime(`${key}/${tab.id}`, tab, {
+      revision: snapshot.revision,
+      stored: snapshot.tabsFile.tabs.find(({ id }) => id === tab.id),
+      shown: state.worktreeChats[key]?.tabs.find(({ id }) => id === tab.id),
+    }),
+  );
+
   chatState.tabs = applyRuntimeStatusesToTabs(
     chatState.tabs,
     snapshot.runtimeByChatId,
@@ -938,15 +1240,13 @@ function installSnapshotIntoStore(
     optimisticClosedTabsByScope.delete(key);
   }
   if (previous) {
-    chatState.tabs = chatState.tabs.map((tab) => {
-      const prev = previous.tabs.find((candidate) => candidate.id === tab.id);
-      const next = preserveRendererOnlyTabFields(prev, tab);
-      return rowsBehindBodylessSnapshot(prev, tab)
-        ? { ...next, transcriptStale: true as const }
-        : next;
-    });
-    // Re-derive status from canonical runtime after preserving transient
-    // fields (preserve keeps the previous status by default).
+    chatState.tabs = chatState.tabs.map((tab) =>
+      mergeRereadTabOverOpenTab(
+        previous.tabs.find((candidate) => candidate.id === tab.id),
+        tab,
+        snapshot.tabsFile.tabs.find((candidate) => candidate.id === tab.id),
+      ),
+    );
     chatState.tabs = applyRuntimeStatusesToTabs(
       chatState.tabs,
       snapshot.runtimeByChatId,
@@ -954,29 +1254,52 @@ function installSnapshotIntoStore(
   }
 
   if (previous) {
-    // A chat deleted on another device while its task stays is kept too,
-    // with its unsent work, though the web core lists it no more (CAN-6614).
     const eagerTabs = previous.tabs.filter(
       (tab) =>
         (tab.pendingInitialCreation ||
+          tab.queuedHookPlaceholder ||
+          inFlightTabCreation(projectId, worktreeId, tab.id) !== undefined ||
           isCloudChatDeleted({ projectId, worktreeId }, tab.id)) &&
         !chatState.tabs.some((canonical) => canonical.id === tab.id),
     );
-    if (eagerTabs.length) {
-      chatState.tabs = [...chatState.tabs, ...eagerTabs];
+    chatState.tabs = [...chatState.tabs, ...eagerTabs];
+    if (
+      eagerTabs.some(
+        (tab) => !tab.queuedHookPlaceholder || tab.id === previous.activeTabId,
+      )
+    ) {
       chatState.activeTabId = previous.activeTabId;
       chatState.lastActiveEditableChatId = previous.lastActiveEditableChatId;
     }
   }
 
-  // A chat deleted on its own that this window kept through going offline
-  // comes back with its scope, though the web core lists it no more.
+  const unsavedFiles =
+    previous?.tabs.filter(
+      (tab) =>
+        tab.kind === 'file' &&
+        desktopFileSessionController.isDirty(tab.id) &&
+        !chatState.tabs.some(({ id }) => id === tab.id),
+    ) ?? [];
+  if (previous && unsavedFiles.length > 0) {
+    chatState.tabs = relabelFileTabs([
+      ...chatState.tabs,
+      ...unsavedFiles.map((tab) => ({ ...tab, unstoredFile: 'kept' as const })),
+    ]);
+    if (unsavedFiles.some(({ id }) => id === previous.activeTabId))
+      chatState.activeTabId = previous.activeTabId;
+  }
+
   const keptTabs = keptDeletedChatTabs({ projectId, worktreeId }).filter(
     (tab) => !chatState.tabs.some((canonical) => canonical.id === tab.id),
   );
   if (keptTabs.length > 0) chatState.tabs = [...chatState.tabs, ...keptTabs];
 
-  // A manual choice made while this initial snapshot was in flight wins.
+  const shown = chatState.tabs.find((tab) => tab.kind !== 'file');
+  if (!chatState.tabs.some((tab) => tab.id === chatState.activeTabId)) {
+    chatState.activeTabId = (shown ?? chatState.tabs[0])?.id ?? '';
+    chatState.lastActiveEditableChatId = shown?.id;
+  }
+
   const entry = getWorktreeEntry(key);
   if (
     reason === 'hydrate' &&
@@ -985,8 +1308,6 @@ function installSnapshotIntoStore(
   ) {
     chatState.activeTabId = entry.explicitTabId;
   }
-  // Active tab selection on a paired computer is window-local: a reconnect or
-  // gap refresh preserves this window's selected tab while it still exists.
   if (reason === 'refresh' && previous && isPairedComputerId(projectId)) {
     if (chatState.tabs.some((tab) => tab.id === previous.activeTabId)) {
       chatState.activeTabId = previous.activeTabId;
@@ -1005,7 +1326,6 @@ function installSnapshotIntoStore(
       hostQueueViewsToQueuedMessages(entry.queue),
     ]),
   );
-  // A snapshot leaves out a chat whose queue is empty (CAN-8586).
   for (const tab of chatState.tabs)
     if (!queuedByChatId.has(tab.id)) queuedByChatId.set(tab.id, []);
   chatState.tabs = attachHostQueueMirror(chatState.tabs, queuedByChatId);
@@ -1021,8 +1341,6 @@ function installSnapshotIntoStore(
     chatState,
   );
 
-  // Every tab's stored draft, background tabs included, so a chat shows its
-  // draft however it is reached.
   const storedDrafts = new Map<string, Descendant[]>();
   const unreadableDraftIds: string[] = [];
   const draftsInMemory = api.getState().tabDrafts;
@@ -1033,6 +1351,12 @@ function installSnapshotIntoStore(
     else if (stored.kind === 'unreadable') unreadableDraftIds.push(tab.id);
   }
   for (const tabId of unreadableDraftIds) removeChatDraft(tabId);
+
+  const repairs: string[] = [];
+  if (!snapshot.recoveryError)
+    chatState.tabs = chatState.tabs.map((tab) =>
+      restrictSavedChat(projectId, worktreeId, tab, repairs),
+    );
 
   api.setState((current) => {
     let tabDrafts = current.tabDrafts;
@@ -1113,6 +1437,7 @@ function installSnapshotIntoStore(
           ),
     };
   });
+  repairSavedChats(projectId, worktreeId, repairs);
   recoverUntrackedPlanProposals(projectId, worktreeId);
 }
 
@@ -1164,8 +1489,11 @@ function applyCommittedEventToStore(event: ChatStateChangedEvent): void {
         commitChatIds.add(change.tab.id);
         break;
       case 'tab.removed':
+        commitChatIds.add(change.tabId);
+        break;
       case 'tab.metadata_patched':
         commitChatIds.add(change.tabId);
+        if ('pinned' in change.patch) forgetRecoveredOrder(key);
         break;
       case 'tab.active_changed':
         commitChatIds.add(change.activeTabId);
@@ -1180,6 +1508,8 @@ function applyCommittedEventToStore(event: ChatStateChangedEvent): void {
         commitChatIds.add(change.archive.chatId);
         break;
       case 'tab.order_changed':
+        if (change.tabIds.length > 0) forgetRecoveredOrder(key);
+        break;
       case 'chat.initiated':
         break;
     }
@@ -1195,6 +1525,16 @@ function applyCommittedEventToStore(event: ChatStateChangedEvent): void {
       revisionReceipts: 1,
     });
   });
+  const repairs: string[] = [];
+  const changedModes = new Set<string>();
+  for (const change of event.changes) {
+    if (change.type === 'tab.upserted') changedModes.add(change.tab.id);
+    if (
+      change.type === 'tab.metadata_patched' &&
+      'approvalMode' in change.patch
+    )
+      changedModes.add(change.tabId);
+  }
   api.setState((current) => {
     const chatState = current.worktreeChats[key];
     if (!chatState) return {};
@@ -1215,7 +1555,12 @@ function applyCommittedEventToStore(event: ChatStateChangedEvent): void {
         ...next,
         chatState: {
           ...next.chatState,
-          tabs: preserveHostQueueSummaries(chatState.tabs, next.chatState.tabs),
+          tabs: preserveHostQueueSummaries(
+            chatState.tabs,
+            next.chatState.tabs,
+          ).map((tab) =>
+            withNewerStagedTime(`${key}/${tab.id}`, tab, event.revision),
+          ),
         },
       };
     }
@@ -1250,26 +1595,27 @@ function applyCommittedEventToStore(event: ChatStateChangedEvent): void {
           )
         : [];
     if (optimisticallyClosedTabs?.size) {
-      // The archive can be restored before the old close reply arrives.
       for (const id of removedWorkflowTabIds)
         optimisticallyClosedTabs.delete(id);
       if (optimisticallyClosedTabs.size === 0) {
         optimisticClosedTabsByScope.delete(key);
       }
-      const tabs = next.chatState.tabs.filter(
-        (tab) => !optimisticallyClosedTabs.has(tab.id),
-      );
-      if (tabs.length !== next.chatState.tabs.length) {
-        const activeTabId = tabs.some(
-          (tab) => tab.id === next.chatState.activeTabId,
-        )
-          ? next.chatState.activeTabId
-          : (tabs[0]?.id ?? '');
-        next = {
-          ...next,
-          chatState: { ...next.chatState, tabs, activeTabId },
-        };
-      }
+    }
+    const tabs = next.chatState.tabs.filter(
+      (tab) =>
+        !optimisticallyClosedTabs?.has(tab.id) &&
+        !isNewChatClosing(key, tab.id),
+    );
+    if (tabs.length !== next.chatState.tabs.length) {
+      const activeTabId = tabs.some(
+        (tab) => tab.id === next.chatState.activeTabId,
+      )
+        ? next.chatState.activeTabId
+        : (tabs[0]?.id ?? '');
+      next = {
+        ...next,
+        chatState: { ...next.chatState, tabs, activeTabId },
+      };
     }
     const optimisticSelection = optimisticActiveTabByScope.get(key);
     if (
@@ -1286,6 +1632,19 @@ function applyCommittedEventToStore(event: ChatStateChangedEvent): void {
       };
     }
 
+    if (changedModes.size) {
+      next = {
+        ...next,
+        chatState: {
+          ...next.chatState,
+          tabs: next.chatState.tabs.map((tab) =>
+            changedModes.has(tab.id)
+              ? restrictSavedChat(projectId, worktreeId, tab, repairs)
+              : tab,
+          ),
+        },
+      };
+    }
     const hasUnreadTab = next.chatState.tabs.some((tab) => tab.unread === true);
     const unreadWorktreeKeys = hasUnreadTab
       ? current.unreadWorktreeKeys.has(key)
@@ -1310,9 +1669,6 @@ function applyCommittedEventToStore(event: ChatStateChangedEvent): void {
         key,
         removedWorkflowTabIds,
       ),
-      // Unchanged archives keep the map's identity, so a selector of the
-      // whole map (the Cowork page) does not re-render for every commit. A
-      // scope without an entry still gets one, as before.
       archivedChats:
         current.archivedChats[key] === next.archives
           ? current.archivedChats
@@ -1338,6 +1694,7 @@ function applyCommittedEventToStore(event: ChatStateChangedEvent): void {
       ),
     };
   });
+  repairSavedChats(projectId, worktreeId, repairs);
   finishPublicationStage();
   finishReceiptStage();
   recordTranscriptPerformanceCorrelation(
@@ -1358,10 +1715,6 @@ function applyCommittedEventToStore(event: ChatStateChangedEvent): void {
     requestTabDiscovery,
   );
 }
-
-// ---------------------------------------------------------------------------
-// Slice
-// ---------------------------------------------------------------------------
 
 export const createRevisionedSlice: StateCreator<
   ChatState,
@@ -1408,13 +1761,8 @@ export const createRevisionedSlice: StateCreator<
       return 'installed';
     }
     if (options?.speculative) speculativeHydrationKeys.add(key);
-    // A paired computer's chat read across a notice that may have changed
-    // the signed-in account is never installed (CAN-8042). The whole load,
-    // defaults included, is one tracked attempt, so a retry after such a
-    // notice always reads afresh.
     const paired = isPairedComputerId(projectId);
     const readFence = pairedReadFence();
-    // Unpairing the computer fences its reads too.
     const authority = parseAuthorityQualifiedId(projectId)?.authority;
     const deviceId =
       authority?.kind === 'paired-computer' ? authority.deviceId : undefined;
@@ -1431,17 +1779,10 @@ export const createRevisionedSlice: StateCreator<
       'installed' | 'unavailable' | 'failed'
     > => {
       try {
-        // Defaults for empty-scope tabs come from the shared model-defaults
-        // machinery; load them before the snapshot installs synchronously.
         try {
           await get().ensureModelDefaultsLoaded();
-        } catch {
-          // Defaults are a display nicety; canonical state still installs.
-        }
-        // Fenced while defaults loaded: start no read.
+        } catch {}
         if (fenced()) return 'failed';
-        // Nothing paired installs while the signed-in account is
-        // unconfirmed, even a read that started after the fence moved.
         const result = await sync.hydrate(projectId, worktreeId, {
           stillCurrent: () =>
             !fenced() && !(paired && isPairedAccountUnconfirmed()),
@@ -1456,12 +1797,9 @@ export const createRevisionedSlice: StateCreator<
         hydratedKeys.add(key);
         revisionedSetupPendingKeys.add(key);
         recordWorktreeChatTouch(key);
-        // A scope hydrated outside a load (prefetch, refresh) still ages out.
         scheduleIdleChatUnload();
         return 'installed';
       } catch (error) {
-        // A read that fails after the fence was released with its scope:
-        // it reports nothing and leaves the scope untracked.
         if (fenced()) {
           get().releaseChatScopeRevisioned(projectId, worktreeId);
           get().dropWorktreeQueuedState(projectId, worktreeId);
@@ -1474,8 +1812,6 @@ export const createRevisionedSlice: StateCreator<
           availability = 'unavailable';
           return 'unavailable';
         }
-        // Unrecoverable load error: surface the inline load-error treatment
-        // (never a blank starter chat) and let Retry re-issue the hydration.
         set((state) => ({
           chatStateSync: {
             ...state.chatStateSync,
@@ -1515,8 +1851,6 @@ export const createRevisionedSlice: StateCreator<
       sync.retry(projectId, worktreeId);
       return;
     }
-    // Initial hydration failed; clear the synthetic error status and retry
-    // the full hydration.
     const key = chatScopeKey(projectId, worktreeId);
     set((state) => {
       const chatStateSync = { ...state.chatStateSync };
@@ -1527,7 +1861,6 @@ export const createRevisionedSlice: StateCreator<
     void get()
       .hydrateChatScopeRevisioned(projectId, worktreeId)
       .then((result) => {
-        // An open paired chat (CAN-8042) has no worktree entry to settle.
         const selected = activeChatSelection(get());
         if (
           result === 'installed' &&
@@ -1569,8 +1902,6 @@ export const createRevisionedSlice: StateCreator<
         chatStateSync,
         chatStateNotices,
         runtimeByChatId,
-        // release() publishes null for a tracked scope; untracked releases
-        // still fence old cache entries without double-bumping tracked ones.
         delegationStreamHints:
           (state.delegationStreamHints[key]?.epoch ?? 0) === epochBeforeRelease
             ? bumpedDelegationHints(state, key)
@@ -1579,11 +1910,13 @@ export const createRevisionedSlice: StateCreator<
     });
   },
 
-  dismissChatStateNotice: (projectId, worktreeId, chatId): void => {
+  dismissChatStateNotice: (projectId, worktreeId, chatId, reason): void => {
     const key = chatScopeKey(projectId, worktreeId);
     set((state) => {
       const notice = state.chatStateNotices[key];
       if (notice === undefined) return {};
+      if (reason === 'command_succeeded' && notice.failedCreateId !== undefined)
+        return {};
       if (!chatStateNoticeShowsInChat(notice, chatId)) return {};
       const chatStateNotices = { ...state.chatStateNotices };
       delete chatStateNotices[key];
@@ -1596,10 +1929,11 @@ export const createRevisionedSlice: StateCreator<
     command,
     options,
   ): Promise<ChatCommandDisposition> => {
-    // A cloud task deleted on another device takes no change but this
-    // window's own, such as switching its chats; the composer's notice says
-    // so, never "Change not saved" (CAN-6614).
     if (deletedTarget(scope, command)) return 'rejected';
+    const epoch = options?.localAccountEpoch;
+    const generation =
+      epoch === undefined ? undefined : await resolveSendIdentity(epoch);
+    if (generation === null || !ownsLocalSend(epoch)) return 'rejected';
     if (
       command.type === 'chat.steer_queued_message' ||
       (command.type === 'chat.input_delivery_action' &&
@@ -1612,6 +1946,13 @@ export const createRevisionedSlice: StateCreator<
       );
     }
     const key = chatScopeKey(scope.projectId, scope.worktreeId);
+    const recoveryOrder =
+      command.type === 'chat.reorder_tabs' && options?.recoveryOrder === true;
+    if (
+      (command.type === 'chat.reorder_tabs' && !recoveryOrder) ||
+      (command.type === 'chat.patch_tab_settings' && 'pinned' in command.patch)
+    )
+      forgetRecoveredOrder(key);
     for (const chatId of commandChatIds(command)) {
       const eagerCreation = pendingEagerChatCreation({ ...scope, chatId });
       if (eagerCreation && !(await eagerCreation)) return 'transport_failed';
@@ -1628,10 +1969,6 @@ export const createRevisionedSlice: StateCreator<
       const creationDisposition = await creation;
       if (creationDisposition !== 'accepted') return creationDisposition;
     }
-    // A cloud task this window opened before the web core created it takes
-    // its changes once it exists and its first read from the web core is
-    // live, as its sends do; one whose create failed drops them, and its
-    // creation notice says why (CAN-6098).
     if (isWebCoreScope(scope.projectId) && isTaskBeingCreated(scope)) {
       const created = await taskCreationSettled(scope).then(
         () => true,
@@ -1642,11 +1979,10 @@ export const createRevisionedSlice: StateCreator<
     }
     const sync = get().chatStateSync[key];
     if (sync?.phase === 'refreshing' || sync?.phase === 'refresh_error') {
-      // Send and destructive actions are disabled while the scope refreshes
-      // or shows the load-error treatment; nothing was submitted.
       return 'transport_failed';
     }
 
+    if (!ownsLocalSend(epoch)) return 'rejected';
     const envelope = createChatCommandEnvelope(scope, command, {
       ...(options?.commandId ? { commandId: options.commandId } : {}),
       ...(options?.expectedRevision !== undefined
@@ -1675,10 +2011,11 @@ export const createRevisionedSlice: StateCreator<
         },
       }));
     };
-    // A refused or failed change: named for the user's own change, logged
-    // and silent for a background one (its overlay rolls back or a refresh
-    // follows), and nothing when the caller reports it.
-    const reportFailure = (outcome: string): void => {
+    const reportFailure = (
+      outcome: string,
+      error?: unknown,
+      recovery?: string,
+    ): void => {
       if (options?.callerReportsFailure === true) return;
       const failureNotice = options?.failureNotice;
       if (failureNotice === undefined) {
@@ -1689,6 +2026,12 @@ export const createRevisionedSlice: StateCreator<
         });
         return;
       }
+      const { failedCreateId } = failureNotice;
+      if (
+        failedCreateId !== undefined &&
+        !get().worktreeChats[key]?.tabs.some((tab) => tab.id === failedCreateId)
+      )
+        return;
       const chatIds = commandChatIds(command);
       const chatId =
         failureNotice.scope === 'chat' && chatIds.length === 1
@@ -1696,8 +2039,16 @@ export const createRevisionedSlice: StateCreator<
           : undefined;
       const recorded = withCommandFailedNotice(get().chatStateNotices, key, {
         kind: 'command_failed',
-        message: CHAT_STATE_COMMAND_FAILED_NOTICE,
+        message:
+          recovery ??
+          chatCommandFailureMessage(
+            command.type,
+            command.type === 'chat.steer_queued_message' && error !== undefined
+              ? resolveIpcOperationFailure(error)
+              : undefined,
+          ),
         title: failureNotice.title,
+        ...(failedCreateId !== undefined ? { failedCreateId } : {}),
         ...(chatId !== undefined ? { chatId } : {}),
       });
       if (!('chatStateNotices' in recorded)) {
@@ -1720,25 +2071,42 @@ export const createRevisionedSlice: StateCreator<
         });
       }
       const recovered = options?.onSubmit?.(envelope);
-      const submitted = chat.command(envelope);
-      // Apply the first canonical reply through the normal command tracker.
+      if (!ownsLocalSend(epoch)) return 'rejected';
+      const request =
+        generation === undefined
+          ? envelope
+          : { ...envelope, composerOwner: generation };
+      const submitted = trackChatCommand(chat.command(request));
       const result = await (recovered
         ? Promise.race([submitted, recovered])
         : submitted);
+      if (result.outcome === 'applied') noteOwnSave(key, result.revision);
       try {
+        if (command.type === 'chat.create_tab')
+          noteRecoveredSave(scope, command.tabId, result);
+        if (
+          command.type === 'chat.create_tab' &&
+          result.outcome === 'applied'
+        ) {
+          confirmFirstChatMode(
+            key,
+            command.tabId,
+            command.approvalMode,
+            command.starter,
+          );
+        }
         options?.onResult?.(result);
-      } catch {
-        // The command result is already durable; sequencing observers must
-        // not reinterpret a committed command as a transport failure.
-      }
+      } catch {}
       const settled = tracked ? commandTracker.settleResult(result) : null;
       if (deletedTarget(scope, command)) return 'rejected';
       const disposition =
         options?.acceptNotFound === true && result.outcome === 'not_found'
           ? 'accepted'
           : (settled?.disposition ?? classifyChatCommandResult(result));
+      if (disposition === 'accepted' && savesCodexRouteSettings(command))
+        useCodexSpeedStore.getState().routeSettingsSaved();
+      if (recoveryOrder) return disposition;
       if (disposition === 'conflict') {
-        // Stale destructive command: never auto-retry; refresh the view.
         setNotice('conflict', CHAT_STATE_CONFLICT_NOTICE);
         getController().forceRefresh(scope.projectId, scope.worktreeId);
       } else if (disposition === 'rejected') {
@@ -1747,9 +2115,18 @@ export const createRevisionedSlice: StateCreator<
       return disposition;
     } catch (error) {
       if (tracked) commandTracker.settleTransportFailure(envelope.commandId);
-      // The backend does not serve this change: nothing failed, and trying
-      // again can't help, so it says what isn't available, briefly, or
-      // nothing for a background sync (CAN-6646).
+      if (recoveryOrder) return 'transport_failed';
+      if (
+        command.type === 'chat.close_tab' ||
+        command.type === 'chat.close_tabs' ||
+        command.type === 'chat.archive_tab'
+      ) {
+        const recovery = chatCloseRecovery(error);
+        if (recovery) {
+          reportFailure('rejected', undefined, recovery);
+          return 'rejected';
+        }
+      }
       if (isUnavailableCommandError(error)) {
         if (
           options?.callerReportsFailure !== true &&
@@ -1758,28 +2135,22 @@ export const createRevisionedSlice: StateCreator<
           showUnavailableNotice(key, error.message);
         return 'rejected';
       }
-      // A cloud change whose answer never came may have landed: the view is
-      // read again and says so, never "Try again." (CAN-7196).
       if (isUnknownWriteError(error)) {
         if (options?.callerReportsFailure !== true)
           setNotice('unconfirmed', CHAT_STATE_UNCONFIRMED_NOTICE);
         getController().forceRefresh(scope.projectId, scope.worktreeId);
         return 'transport_failed';
       }
-      reportFailure('transport_failed');
+      reportFailure('transport_failed', error);
       return 'transport_failed';
     }
   },
 });
 
-/**
- * Reconcile an uncertain settings-command outcome using the canonical snapshot.
- */
 export function refreshChatScopeRevisioned(
   projectId: string,
   worktreeId: string,
 ): void {
-  // A deleted cloud task has no snapshot to read; its kept chat stays.
   if (isCloudTaskDeleted({ projectId, worktreeId })) return;
   const sync = getController();
   if (sync.isTracking(projectId, worktreeId)) {
@@ -1800,11 +2171,6 @@ export function isScopeRevisionedLive(
   return sync !== undefined && sync.phase !== 'hydrating';
 }
 
-/**
- * Wait for a scope refresh that is already in progress to return to its live
- * projection. Idempotent metadata commands can use this to retry once instead
- * of being lost in the narrow race between a live pre-check and dispatch.
- */
 export function waitForChatScopeLive(
   projectId: string,
   worktreeId: string,
@@ -1854,7 +2220,6 @@ export function waitForChatScopeLive(
   });
 }
 
-/** True while send/destructive controls must be disabled for the scope. */
 export function isChatScopeCommandBlocked(
   state: Pick<ChatState, 'chatStateSync'>,
   projectId: string,
@@ -1864,7 +2229,6 @@ export function isChatScopeCommandBlocked(
   return phase === 'refreshing' || phase === 'refresh_error';
 }
 
-/** Stable selector factory for one exact run, including empty-snapshot epochs. */
 export function selectDelegationStreamHint(
   scopeKey: string,
   chatId: string,

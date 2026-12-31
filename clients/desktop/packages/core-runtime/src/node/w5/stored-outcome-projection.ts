@@ -1,13 +1,3 @@
-/*
- * Versioned projectors from a keyed W5 operation's stored outcome to its
- * portable result (CAN-5428, W5a3). A first keyed response and every replay
- * project the same stored value, so they are equal (RR4); neither reads
- * current state, and no stored receipt is rewritten. Outcomes saved before
- * W5a3 carry no `version` and read as version 1. Results omit revisions: a
- * stored outcome describes no committed observation a replay could label
- * (RR2). Reorders follow A17(a): an acknowledgement, after which the caller
- * re-reads the collection for its order and revision.
- */
 import type {
   CoreWorkspace,
   CoreWorktree,
@@ -34,19 +24,12 @@ import {
 
 export { W5OutcomeDecodeError } from './outcome-decoding';
 
-/** The stored outcome format these projectors write and read. */
 export const W5_STORED_OUTCOME_VERSION = 1;
 
-/**
- * The value the commit log saves for an outcome, and so what a replay reads:
- * `JSON.stringify(outcome ?? null)`, parsed back. Project a first response
- * from this form, never from the live value.
- */
 export function w5StoredOutcomeForm(outcome: unknown): unknown {
   return JSON.parse(JSON.stringify(outcome ?? null));
 }
 
-/** A missing `version` is 1; any version no projector knows is refused. */
 export function w5StoredOutcomeVersion(stored: unknown): number {
   if (stored === null || typeof stored !== 'object' || Array.isArray(stored))
     return 1;
@@ -57,7 +40,6 @@ export function w5StoredOutcomeVersion(stored: unknown): number {
   return version;
 }
 
-/** Fields of the keyed request; same key and fingerprint, so same context. */
 export interface W5WorktreeOutcomeContext {
   workspaceId: string;
 }
@@ -74,20 +56,17 @@ const REPAIR_CODES = [
 ] as const;
 const HEX_COLOR = /^#[0-9A-Fa-f]{6}$/;
 
-/** `core.workspace.create` / `.import`'s result. */
 export interface W5WorkspaceCreationResult {
   workspace: CoreWorkspace;
   clonedRepoIds: string[];
   scriptActionsOperationId?: string;
 }
 
-/** Its stored message is omitted: a message can name a host path. */
 export interface W5WorktreeRepairIssue {
   code: (typeof REPAIR_CODES)[number];
   blocking: boolean;
 }
 
-/** `core.worktree.create`'s result. */
 export type W5WorktreeCreationResult =
   | { status: 'created'; worktree: CoreWorktree }
   | {
@@ -96,36 +75,22 @@ export type W5WorktreeCreationResult =
       branchName: string;
       repairIssues: W5WorktreeRepairIssue[];
     }
-  /**
-   * Maintenance settled the create without a worktree and kept its files
-   * (CAN-7263). Its key replays a refusal, so this never reaches the wire.
-   */
   | { status: 'create-abandoned'; branchName?: string };
 
-/** `core.worktree.update`'s result. */
 export interface W5WorktreeUpdateResult {
   worktree: CoreWorktree;
   changed: boolean;
 }
 
-/** `core.worktree.branch.rename`'s result; a null row is a missing row. */
 export interface W5WorktreeBranchRenameResult {
   branchName: string;
   worktree: CoreWorktree | null;
 }
 
-/**
- * A17(a): `core.workspace.reorder` and `core.worktree.reorder` acknowledge a
- * committed move; the caller re-reads the collection for order and revision.
- */
 export interface W5ReorderAcknowledgement {
   acknowledged: true;
 }
 
-/**
- * A stored row as the `core.worktree.get` projection reads it, except that a
- * stored row carries no health observation, so its state is never `error`.
- */
 function projectRow(
   context: W5WorktreeOutcomeContext,
   row: Pick<
@@ -139,12 +104,10 @@ function projectRow(
     | 'setupPhase'
   >,
 ): CoreWorktree {
-  // A stored outcome's `id` is the worktree's ID, its UUID.
   const { id, ...fields } = row;
   return projectCoreWorktree(context.workspaceId, { ...fields, uuid: id });
 }
 
-/** The v1 workspace receipt: `{ workspace, clonedRepoIds, scriptActionsOperationId? }`. */
 function projectWorkspaceCreationV1(
   stored: unknown,
 ): W5WorkspaceCreationResult {
@@ -155,7 +118,6 @@ function projectWorkspaceCreationV1(
     workspaceId: text(row.id, 'workspace.id'),
     name: text(row.name, 'workspace.name'),
     kind: type === 'cowork' ? 'cowork' : 'git',
-    // The receipt saves no repositories; a re-read reports their sources.
     repositorySources: [],
     settings: {},
   };
@@ -194,14 +156,12 @@ const CREATE_ABANDONED_FIELDS: ReadonlySet<string> = new Set([
   'branchName',
 ]);
 
-/** The v1 created, needs-repair and create-abandoned worktree receipts. */
 function projectWorktreeCreationV1(
   stored: unknown,
   context: W5WorktreeOutcomeContext,
 ): W5WorktreeCreationResult {
   const input = object(stored, '');
   if (input.status === 'create-abandoned') {
-    // It names no worktree: a record, id or response would be a created one.
     for (const key of Object.keys(input))
       if (!CREATE_ABANDONED_FIELDS.has(key))
         throw new W5OutcomeDecodeError(key);
@@ -271,7 +231,6 @@ function projectWorktreeCreationV1(
   return { status: 'created', worktree: projectRow(context, row) };
 }
 
-/** Throws {@link W5OutcomeDecodeError} for a stored outcome no version accepts. */
 export function projectW5WorkspaceCreationOutcome(
   stored: unknown,
 ): W5WorkspaceCreationResult {
@@ -279,7 +238,6 @@ export function projectW5WorkspaceCreationOutcome(
   return projectWorkspaceCreationV1(stored);
 }
 
-/** Throws {@link W5OutcomeDecodeError} for a stored outcome no version accepts. */
 export function projectW5WorktreeCreationOutcome(
   stored: unknown,
   context: W5WorktreeOutcomeContext,
@@ -288,7 +246,6 @@ export function projectW5WorktreeCreationOutcome(
   return projectWorktreeCreationV1(stored, context);
 }
 
-/** Throws {@link W5OutcomeDecodeError} for a stored outcome no version accepts. */
 export function projectW5WorktreeUpdateOutcome(
   stored: unknown,
   context: W5WorktreeOutcomeContext,
@@ -301,7 +258,6 @@ export function projectW5WorktreeUpdateOutcome(
   };
 }
 
-/** Throws {@link W5OutcomeDecodeError} for a stored outcome no version accepts. */
 export function projectW5WorktreeBranchRenameOutcome(
   stored: unknown,
   context: W5WorktreeOutcomeContext,
@@ -318,11 +274,6 @@ export type W5ReorderOperation =
   | 'core.workspace.reorder'
   | 'core.worktree.reorder';
 
-/**
- * A move's v1 receipt is `null` (saved from `undefined`); a workspace
- * reorder's is `{ workspaceIds }`. Both acknowledge (A17(a)). Throws
- * {@link W5OutcomeDecodeError} for any other stored outcome.
- */
 export function projectW5ReorderOutcome(
   operation: W5ReorderOperation,
   stored: unknown,

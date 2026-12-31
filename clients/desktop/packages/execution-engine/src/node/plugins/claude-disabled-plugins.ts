@@ -1,11 +1,11 @@
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { readClaudePluginFile } from '@canopy/core-runtime/node/claude-settings-file';
 import { isRecord } from '../lib/type-guards';
 import { parseClaudeJsonFile } from './claude-mod-admission';
 
-function readPolicyFile(file: string, strict: boolean): unknown {
+async function readPolicyFile(file: string, strict: boolean): Promise<unknown> {
   try {
-    return parseClaudeJsonFile(readFileSync(file));
+    return parseClaudeJsonFile(await readClaudePluginFile(file));
   } catch (error) {
     if (strict && !(isRecord(error) && error.code === 'ENOENT'))
       throw new Error('Claude plugin policy is unreadable.');
@@ -13,17 +13,16 @@ function readPolicyFile(file: string, strict: boolean): unknown {
   }
 }
 
-/** User-scope disables apply to explicit selections as well as carryover. */
-export function readClaudeDisabledInstalledPlugins(
+export async function readClaudeDisabledInstalledPlugins(
   claudeConfigDir: string,
   options: { strict?: boolean } = {},
-): string[] {
+): Promise<string[]> {
   const strict = options.strict === true;
-  const installedFile = readPolicyFile(
+  const installedFile = await readPolicyFile(
     join(claudeConfigDir, 'plugins', 'installed_plugins.json'),
     strict,
   );
-  const settingsFile = readPolicyFile(
+  const settingsFile = await readPolicyFile(
     join(claudeConfigDir, 'settings.json'),
     strict,
   );

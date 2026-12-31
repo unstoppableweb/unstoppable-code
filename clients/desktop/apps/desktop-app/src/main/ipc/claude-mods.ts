@@ -7,11 +7,12 @@ import {
 } from '@canopy/protocol/claude-mods';
 import { parseClaudeModSurfaceCommandArgs } from '@canopy/protocol/extension-ui';
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-import { claudeRuntime } from '@canopy/core-runtime/node/agent/providers/claude';
 import {
   getClaudeModsInDaemon,
+  sendClaudeModSurfaceCommandInDaemon,
   updateClaudeModsInDaemon,
 } from '../lib/daemon-claude-mods-route';
+import { KeyedAsyncLock } from '../lib/keyed-async-lock';
 import { registerIpcHandler } from './register';
 
 export function registerClaudeModsHandlers(): void {
@@ -35,6 +36,7 @@ export function registerClaudeModsHandlers(): void {
     },
   );
 
+  const surfaceCommands = new KeyedAsyncLock();
   registerIpcHandler(
     IPC_CHANNELS.claudeModSurfaceCommand,
     async (_event, args: unknown): Promise<void> => {
@@ -42,7 +44,16 @@ export function registerClaudeModsHandlers(): void {
       if (parsed === null) {
         throw new Error('Invalid Claude Mod surface command.');
       }
-      await claudeRuntime().runClaudeModSurfaceCommand(parsed);
+
+      const key = JSON.stringify([
+        parsed.projectId,
+        parsed.worktreeId,
+        parsed.chatId,
+      ]);
+      const { reply } = await surfaceCommands.run(key, () =>
+        sendClaudeModSurfaceCommandInDaemon(parsed),
+      );
+      await reply;
     },
   );
 }

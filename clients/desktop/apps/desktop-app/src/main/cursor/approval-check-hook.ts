@@ -14,7 +14,6 @@ export interface CursorCheckHook extends CursorHookTransport {
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
-/** The existing check intentionally retains its one-file authority. */
 export async function createCursorCheckHook(
   approval: ApprovalSessionHandle,
   filePath: string,
@@ -68,7 +67,6 @@ export async function createCursorCheckHook(
       approval.invalidatePending?.();
       approval.dispose();
     },
-    // Its one Write carries only CURSOR_CHECK_CONTENT.
     { maxRequestBytes: 64 * 1024 },
   );
   return {

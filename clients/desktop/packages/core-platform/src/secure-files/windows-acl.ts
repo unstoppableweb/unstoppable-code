@@ -15,17 +15,11 @@ import {
   type PermissionResult,
 } from './shared';
 
-/** Returns the JSON receipt printed by `ACL_SCRIPT` for one path. */
 export type WindowsAclReader = (target: string) => Promise<string>;
 
 const PATH_VARIABLE = 'CANOPY_SECURE_FILE_PATH';
 const MODULES = 'WindowsPowerShell/v1.0/Modules';
 
-// Fixed script: the path is data (environment, passed to .NET), never code.
-// .NET parses the descriptor; numeric ACE types avoid locale-dependent names.
-// Cmdlets are never used: the first module autoload under a fresh module path
-// builds PowerShell's analysis cache, which outlasts the timeout below on
-// windows-2022. JSON is assembled by hand; every value is a SID, int or bool.
 const ACL_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   "$PSModuleAutoLoadingPreference = 'None'",
@@ -41,8 +35,6 @@ const ACL_SCRIPT = [
   `'{"user":' + (q ([System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value)) + ',"owner":' + (q $(if ($null -ne $sd.Owner) { $sd.Owner.Value } else { $null })) + ',"reparse":' + (b (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) + ',"directory":' + (b $directory) + ',"dacl":' + (b ($null -ne $sd.DiscretionaryAcl)) + ',"aces":[' + ($aces -join ',') + ']}'`,
 ].join('\n');
 
-// -NoProfile still permits PowerShell startup caches. Confine those to a
-// disposable child profile without changing the parent's paths or token user.
 export function windowsAclEnvironment(
   env: NodeJS.ProcessEnv,
   systemRoot: string,
@@ -130,7 +122,6 @@ export const readWindowsAcl: WindowsAclReader = async (target) => {
   }
 };
 
-/** Import-time startup admission uses the same bounded, read-only ACL receipt. */
 export function readWindowsAclSync(target: string): string {
   const command = windowsAclInvocation(target);
   const closure = observeWindowsClosure('acl');
@@ -145,8 +136,6 @@ export function readWindowsAclSync(target: string): string {
   }
 }
 
-// LocalSystem and BUILTIN\Administrators can take ownership of any file, so
-// their grants do not widen access. No other trustee is accepted.
 const ADMINISTRATORS_SID = 'S-1-5-32-544';
 const PRIVILEGED_SIDS = new Set(['S-1-5-18', ADMINISTRATORS_SID]);
 const [ACCESS_ALLOWED, ACCESS_DENIED] = [0, 1];
@@ -162,11 +151,6 @@ const onlyOwnerOrPrivileged = (ace: unknown, user: string): boolean =>
     (ace.type === ACCESS_ALLOWED &&
       (ace.sid === user || PRIVILEGED_SIDS.has(ace.sid))));
 
-/**
- * Anything not provably private fails closed. `accept` admits other accounts'
- * allow entries only; every other refusal stands, including a later malformed
- * entry.
- */
 export function evaluateWindowsAcl(
   text: string,
   kind: PermissionRequest['kind'],
@@ -199,10 +183,6 @@ export function evaluateWindowsAcl(
     return fail('insecure', `path is not a ${kind}`, 'wrong_kind');
   }
   if (owner !== user) {
-    // CAN-10357: only the cause differs, naming the one-time repair (an
-    // owner an elevated run on Windows Server left) instead of a shared root.
-    // Only when the owner is the sole fault: a null DACL or another account's
-    // entry keeps `foreign_owner`, so the shared-folder warning still shows.
     if (
       owner === ADMINISTRATORS_SID &&
       dacl === true &&
@@ -255,7 +235,6 @@ export function evaluateWindowsAcl(
       };
 }
 
-/** Read-only: mode bits prove nothing here and insecure ACLs are never repaired. */
 export async function windowsPermissions(
   request: PermissionRequest,
   read: WindowsAclReader,

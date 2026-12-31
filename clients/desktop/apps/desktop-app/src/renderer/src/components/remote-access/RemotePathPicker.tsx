@@ -23,13 +23,10 @@ import { describeError } from './remote-access-copy';
 
 export interface RemotePathPickerProps {
   readonly request: RemotePathPickerRequest;
-  /** Lists a folder on the computer this window shows. */
   readonly listDirectory: RemoteControlApi['listDirectory'];
-  /** Absolute path on that computer, or `null` when cancelled. */
   readonly onResolve: (path: string | null) => void;
 }
 
-/** Folders first, then files, each by name. */
 function sortDirectoryEntries(
   entries: readonly RemoteDirectoryEntry[],
 ): RemoteDirectoryEntry[] {
@@ -39,11 +36,6 @@ function sortDirectoryEntries(
   });
 }
 
-/**
- * Stands in for the native open dialog when a window shows another computer:
- * the dialog would otherwise open on that computer's screen. Browses that
- * computer's disk, starting in its home folder.
- */
 export function RemotePathPicker({
   request,
   listDirectory,
@@ -53,7 +45,6 @@ export function RemotePathPicker({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
-  // Typed paths reach places browsing cannot, like another drive or a share.
   const [pathDraft, setPathDraft] = useState('');
   const latestLoad = useRef(0);
   const listingRef = useRef<RemoteDirectoryListing | null>(null);
@@ -75,7 +66,6 @@ export function RemotePathPicker({
         .catch((cause: unknown) => {
           if (seq !== latestLoad.current) return;
           setError(describeError(cause, "Couldn't open this folder."));
-          // Show the folder still open, which is what Choose returns.
           setPathDraft(listingRef.current?.path ?? '');
         })
         .finally(() => {

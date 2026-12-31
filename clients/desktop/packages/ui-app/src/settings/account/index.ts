@@ -1,5 +1,3 @@
-// Personal (account) settings: the page modules the hosted page registry
-// loads, the shared account chrome, and the panels web route files render.
 export { AccountPage } from './AccountPage';
 export { PublicProfilePage } from './PublicProfilePage';
 export { NotificationsPage } from './NotificationsPage';

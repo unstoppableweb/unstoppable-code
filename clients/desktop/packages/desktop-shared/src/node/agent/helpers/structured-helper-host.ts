@@ -8,7 +8,7 @@ import {
 } from '@canopy/protocol/canopy-core';
 import {
   CONNECTOR_READ_HELPER_KINDS,
-  HELPER_ON_DEVICE_UNAVAILABLE_REASON,
+  HelperOnDeviceUnavailableError,
   HelperConnectorReadRouteError,
   HelperPolicyBlockedError,
   HelperWorkerUnavailableError,
@@ -34,18 +34,6 @@ import {
 } from '../../../lib/helper-run-digest';
 import { assertOnDeviceHelperRoute } from './on-device-route';
 
-/*
- * The structured helper host (CAN-9909): one service a caller runs a
- * structured helper through, and the `worker.agent.helper.run` worker that
- * serves it. The service runs the policy pre-flight, resolves the route,
- * checks an on-device route, records how it was routed, then stages the
- * request and dispatches a `core.helper.run` operation. The worker takes the
- * staged request and runs it on the provider runner. Only usage and a digest
- * of the value reach the operation record. Electron main composes it in
- * process today; the core daemon composes the same host for the helpers it
- * serves.
- */
-
 type Settlement =
   | { ran: true; status: 'fulfilled'; value: StructuredHelperOutcome<unknown> }
   | { ran: true; status: 'rejected'; error: unknown }
@@ -59,19 +47,14 @@ interface StagedStructuredRun {
 }
 
 export interface StructuredHelperHostOptions {
-  /** The core.helper.run family; read at dispatch, so it may be composed later. */
   helperRuns: () => CoreHelperRuns | null;
   routes: HelperRouteHost;
   policy: HelperPolicyPreflight;
   audit: HelperAudit;
   runner: StructuredHelperRunner;
-  /** Owner id for helper work no organization owns. */
   systemOwnerId: string;
-  /** Who a caller's cancel is recorded as. */
   cancelledBy: string;
-  /** Serves helper runs this host did not stage (closure-staged kinds). */
   fallback?: HelperExecutionWorker;
-  /** Logs a helper whose record did not settle; never given prompt text. */
   warn?: (message: string, details: Record<string, unknown>) => void;
 }
 
@@ -103,18 +86,31 @@ function linkAbort(
 function ownerFields<T>(
   request: StructuredHelperRequest<T>,
 ): Pick<StructuredHelperRequest<T>, 'workOwner'> {
-  // `undefined` (including a spread one) keeps the workspace owner; `null`
-  // is an explicit override.
   return request.workOwner !== undefined
     ? { workOwner: request.workOwner }
     : {};
 }
 
-/**
- * A connector read keeps the selected model on the person's own Claude
- * sign-in: no gateway or Personal-gateway swap, and no AI Credits when signed
- * out. Whatever routing the request names is replaced.
- */
+function fitToVoiceRoute<T>(
+  request: StructuredHelperRequest<T>,
+  route: HelperRouteLease,
+): StructuredHelperRequest<T> {
+  const billed = {
+    ...request,
+    ...(route.workOwner && { workOwner: route.workOwner }),
+  };
+  const swapped =
+    route.resolvedModel !== undefined && route.resolvedModel !== request.model;
+  if (!swapped && route.thinkingLevel === undefined) return billed;
+  const thinkingLevel = route.thinkingLevel ?? request.thinkingLevel;
+  const level = thinkingLevel === undefined ? {} : { thinkingLevel };
+  return {
+    ...billed,
+    ...level,
+    modelConfig: { ...(!swapped && request.modelConfig), ...level },
+  };
+}
+
 const CONNECTOR_READ_ROUTING: StructuredHelperRoutingOptions = {
   onDeviceOnly: false,
   preserveModelSelection: true,
@@ -202,12 +198,25 @@ export function createStructuredHelperHost(
     });
   }
 
+  async function refuseBlockedModel<T>(
+    request: StructuredHelperRequest<T>,
+  ): Promise<void> {
+    if (
+      await options.policy.isBlocked({
+        model: request.model,
+        ...(request.workspaceId !== undefined
+          ? { workspaceId: request.workspaceId }
+          : {}),
+        ...ownerFields(request),
+      })
+    )
+      throw new HelperPolicyBlockedError(request.policyRefusalMessage);
+  }
+
   const service: StructuredHelperService = {
     async run<T>(
       given: StructuredHelperRequest<T>,
     ): Promise<StructuredHelperOutcome<T>> {
-      // A connector-read kind runs only as one, never isolated (that launch
-      // has no connector), and no other kind runs as one.
       if (
         CONNECTOR_READ_HELPER_KINDS.has(given.kind) !==
           (given.connectorRead !== undefined) ||
@@ -217,17 +226,7 @@ export function createStructuredHelperHost(
       const request: StructuredHelperRequest<T> = given.connectorRead
         ? { ...given, routing: CONNECTOR_READ_ROUTING }
         : given;
-      if (
-        await options.policy.isBlocked({
-          model: request.model,
-          ...(request.workspaceId !== undefined
-            ? { workspaceId: request.workspaceId }
-            : {}),
-          ...ownerFields(request),
-        })
-      )
-        throw new HelperPolicyBlockedError(request.policyRefusalMessage);
-      // A caller that already gave up prepares nothing.
+      if (!request.voice) await refuseBlockedModel(request);
       if (request.signal?.aborted) throw abortReason(request.signal);
       await request.prepareCwd?.();
       const { onDeviceOnly } = request.routing;
@@ -248,6 +247,7 @@ export function createStructuredHelperHost(
               : {}),
             ...ownerFields(request),
             routing: request.routing,
+            ...(request.voice && { voice: request.voice }),
           },
           abortController.signal,
         );
@@ -265,13 +265,14 @@ export function createStructuredHelperHost(
             aiCreditsRouted: route.aiCreditsRouted,
             accountProxyRouted: route.accountProxyRouted === true,
           });
-        return await dispatch(request, route, abortController);
+        if (!request.voice)
+          return await dispatch(request, route, abortController);
+        const spoken = fitToVoiceRoute(request, route);
+        await refuseBlockedModel(spoken);
+        return await dispatch(spoken, route, abortController);
       } catch (error) {
-        // A cancelled or timed-out helper keeps its own error for the
-        // caller to classify; any other failure before the on-device check
-        // means the route is not an on-device one.
         if (!abortController.signal.aborted && !routeAdmitted)
-          throw new Error(HELPER_ON_DEVICE_UNAVAILABLE_REASON);
+          throw new HelperOnDeviceUnavailableError(error);
         throw error;
       } finally {
         clearTimeout(deadline);
@@ -313,7 +314,6 @@ export function createStructuredHelperHost(
     let settlement: Settlement;
     try {
       await entry.request.guardCwd?.();
-      // Cancelled while the guard ran: the provider never starts.
       if (entry.abortController.signal.aborted)
         throw abortReason(entry.abortController.signal);
       const value = await options.runner.run({
@@ -340,8 +340,6 @@ export function createStructuredHelperHost(
       return {
         ...base,
         status: 'succeeded',
-        // The whole outcome, as the staged launches digest it, so the
-        // record keeps the same digest for these kinds.
         result: digestHelperResult(settlement.value),
       };
     return {
@@ -361,7 +359,6 @@ export function createStructuredHelperHost(
         if (options.fallback) return options.fallback.run(params, signal);
         return Promise.reject(helperLaunchUnavailableError());
       }
-      // A staged request runs at most once.
       staged.delete(params.helperRunId);
       if (signal.aborted)
         return Promise.resolve({

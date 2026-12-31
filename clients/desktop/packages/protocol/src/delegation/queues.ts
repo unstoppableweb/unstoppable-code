@@ -1,7 +1,5 @@
-/** Identifier of the only supported delegation queue in this release. */
 export const DEFAULT_DELEGATION_QUEUE_ID = 'default';
 
-/** Lifecycle phases reported for delegated work. */
 export const AGENT_DELEGATION_PHASES = [
   'queued',
   'starting',
@@ -9,37 +7,19 @@ export const AGENT_DELEGATION_PHASES = [
   'idle',
 ] as const;
 
-/** A managed delegation lifecycle phase. */
 export type AgentDelegationPhase = (typeof AGENT_DELEGATION_PHASES)[number];
 
-/** Admission behavior to apply when delegation capacity is busy. */
 export const DELEGATION_IF_BUSY_VALUES = ['queue', 'reject'] as const;
 
-/** Admission behavior to apply when delegation capacity is busy. */
 export type DelegationIfBusy = (typeof DELEGATION_IF_BUSY_VALUES)[number];
 
-/**
- * Live status for the default queue. Live values are tool responses only,
- * never persisted in transcripts.
- */
 export interface AgentDelegationQueueState {
-  /** Queue identifier; `default` is the only identifier in this release. */
   readonly id: string;
-  /** Human-readable queue name, bounded to 64 characters. */
   readonly name: string;
-  /** This work's 1-based position while queued. */
   readonly position?: number;
-  /**
-   * Live tool-response value: what this work is waiting for. `queue`: its
-   * turn in the delegation queue; `app`: the app-wide limit; `slot`: a free
-   * turn slot on the machine that runs it (cloud chats).
-   */
   readonly waitingFor?: 'queue' | 'app' | 'slot';
-  /** Live tool-response value: number of currently running delegations. */
   readonly running?: number;
-  /** Live tool-response value: number of delegations waiting. */
   readonly waiting?: number;
-  /** Live tool-response value: maximum concurrent delegations. */
   readonly limit?: number;
 }
 
@@ -67,7 +47,6 @@ function isPositiveSafeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
-/** Checks whether a value names one of the supported delegation phases. */
 export function isAgentDelegationPhase(
   value: unknown,
 ): value is AgentDelegationPhase {
@@ -77,7 +56,6 @@ export function isAgentDelegationPhase(
   );
 }
 
-/** Validates a queue state and tolerates unknown future fields. */
 export function isAgentDelegationQueueState(
   value: unknown,
 ): value is AgentDelegationQueueState {

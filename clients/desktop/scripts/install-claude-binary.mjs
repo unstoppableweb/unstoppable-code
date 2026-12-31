@@ -32,8 +32,6 @@ const BUCKET_URL =
 const root = getRepoRootFromScriptsLib();
 const cacheRoot = getBinaryCacheRoot(root);
 
-// The manifest goes through the same retrying downloader as the binary, so a
-// transient network or server failure retries instead of failing the stage.
 async function fetchJson(url) {
   const directory = mkdtempSync(join(tmpdir(), 'claude-manifest-'));
   try {

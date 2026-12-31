@@ -148,9 +148,6 @@ function compactInput(input) {
   };
 }
 
-// Faithful local transcription of browser-shortcuts.ts's pure resolver. This
-// spike deliberately does not import production code so the observed CDP
-// before-input-event records can be compared without coupling the probe.
 function copiedShortcutPredicate(input, platform) {
   if (input.type !== 'keyDown' || input.shift) return null;
   if (platform === 'darwin') {
@@ -346,7 +343,6 @@ async function runInputOperation(view, name, beforeInput) {
         x,
         y,
         xDistance: 0,
-        // Positive yDistance scrolls up; the box starts at the top.
         yDistance: -180,
         speed: 600,
         preventFling: true,
@@ -355,8 +351,6 @@ async function runInputOperation(view, name, beforeInput) {
     await new Promise((resolve) => setTimeout(resolve, 140));
   }
   const after = await readback(view);
-  // A second readback separates input that is delivered late from input that
-  // never arrives.
   await new Promise((resolve) => setTimeout(resolve, 700));
   const afterSettled = await readback(view);
   return {
@@ -460,9 +454,7 @@ async function runInputMatrixCase(ctx, name, viewOptions = {}) {
     if (pane && overlay) {
       try {
         pane.window.contentView.removeChildView(overlay.view);
-      } catch {
-        // Cleanup is best effort.
-      }
+      } catch {}
     }
     for (const [role, view] of [
       ['pane', pane],
@@ -481,9 +473,7 @@ async function runInputMatrixCase(ctx, name, viewOptions = {}) {
       }
       try {
         view.dispose();
-      } catch {
-        // Cleanup is best effort.
-      }
+      } catch {}
     }
   }
   return entry;
@@ -555,15 +545,11 @@ async function runFocusEmulation(ctx) {
         await send(view, 'Emulation.setFocusEmulationEnabled', {
           enabled: false,
         });
-      } catch {
-        // Cleanup is best effort.
-      }
+      } catch {}
       entry.evidence = { host: hostState(view), ...view.evidence() };
       try {
         view.dispose();
-      } catch {
-        // Cleanup is best effort.
-      }
+      } catch {}
     }
   }
   return entry;
@@ -609,8 +595,6 @@ async function runShortcutComparison(ctx) {
     view = await ctx.newView(`${ctx.server.mainOrigin}/can-1570/s1`);
     observer = beforeInputObserver(view);
     const samples = shortcutSamples();
-    // Electron raises before-input-event for rawKeyDown and keyUp only, and
-    // key tables send chords as rawKeyDown, so both down types are sampled.
     for (const [sample, downType] of samples.flatMap((sample) => [
       [sample, 'rawKeyDown'],
       [sample, 'keyDown'],
@@ -687,9 +671,7 @@ async function runShortcutComparison(ctx) {
       entry.evidence = { host: hostState(view), ...view.evidence() };
       try {
         view.dispose();
-      } catch {
-        // Cleanup is best effort.
-      }
+      } catch {}
     }
   }
   return entry;
@@ -798,9 +780,7 @@ async function runZoomCoordinates(ctx) {
       entry.evidence = { host: hostState(view), ...view.evidence() };
       try {
         view.dispose();
-      } catch {
-        // Cleanup is best effort.
-      }
+      } catch {}
     }
   }
   return entry;
@@ -935,9 +915,7 @@ async function runDialogTiming(ctx) {
       entry.evidence = { host: hostState(view), ...view.evidence() };
       try {
         view.dispose();
-      } catch {
-        // Cleanup is best effort.
-      }
+      } catch {}
     }
   }
   return entry;
@@ -1015,9 +993,7 @@ async function runMacEditingCommands(ctx) {
       entry.evidence = { host: hostState(view), ...view.evidence() };
       try {
         view.dispose();
-      } catch {
-        // Cleanup is best effort.
-      }
+      } catch {}
     }
   }
   return entry;
@@ -1034,7 +1010,6 @@ async function runS1(ctx) {
     controlWithoutFocusEmulation: {},
     findings: [],
   };
-  // Control: the same matrix without the focus emulation production enables.
   for (const name of ['visiblePane', 'hiddenPane']) {
     try {
       entry.controlWithoutFocusEmulation[name] = await runInputMatrixCase(
@@ -1196,9 +1171,7 @@ async function runHtml5Drag(ctx) {
       entry.evidence = { host: hostState(view), ...view.evidence() };
       try {
         view.dispose();
-      } catch {
-        // Cleanup is best effort.
-      }
+      } catch {}
     }
   }
   return entry;
@@ -1284,9 +1257,7 @@ async function runSyntheticFileDrop(ctx) {
       entry.evidence = { host: hostState(view), ...view.evidence() };
       try {
         view.dispose();
-      } catch {
-        // Cleanup is best effort.
-      }
+      } catch {}
     }
   }
   return entry;

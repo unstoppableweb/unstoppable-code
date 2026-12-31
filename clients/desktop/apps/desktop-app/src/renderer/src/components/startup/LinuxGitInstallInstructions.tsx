@@ -4,7 +4,6 @@ import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/post
 
 export const GIT_LINUX_INSTALL_URL = 'https://git-scm.com/install/linux';
 
-/** Display-only guidance reused by the machine's startup and Settings recovery. */
 export function LinuxGitInstallInstructions({
   brandName,
   recheckLabel,

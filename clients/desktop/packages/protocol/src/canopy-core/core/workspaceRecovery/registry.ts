@@ -66,7 +66,6 @@ export const CoreW5DiagnosisSchema = z.strictObject({
       ]),
     }),
   ),
-  /** Journal files needing attention, excluding consistent completed history; null if inspection is unavailable. */
   destructiveJournalArtifactCount: z.number().int().nonnegative().nullable(),
   logIssue: z.enum(['unavailable', 'incompatible-schema']).nullable(),
   commits: z.array(
@@ -143,7 +142,6 @@ export type CoreW5MaintenanceRequest = z.infer<
 export type CoreW5MaintenanceReply = z.infer<
   typeof CoreW5MaintenanceReplySchema
 >;
-/** Private pre-serving control only; never installed on the published daemon endpoint. */
 export const CORE_W5_RECOVERY_INSTRUCTIONS = defineCanopyInstructionRegistry(
   'core',
   {

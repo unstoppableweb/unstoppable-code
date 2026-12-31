@@ -13,7 +13,6 @@ import {
   createEventJournal,
   type EventJournal,
 } from '../../kernel/event-journal';
-// Explicit commit-log modules only: the commit-log index loads node:sqlite.
 import {
   isW5CaptureWorkspaceId,
   type W5CaptureFile,
@@ -31,33 +30,15 @@ import {
 } from './commit-log-file-store';
 import { W5CommitLogHostError } from './commit-log-host';
 
-/*
- * The W5 commit event source (W5e, CAN-5497): every commit an attributed or
- * plain view of one host applies becomes exactly one `core.workspace.committed`
- * journal entry, appended in the outcome continuation, so journal order is
- * commit order. An uncertain outcome, a worker's exit, or a replacement worker
- * whose launch recovery may have applied commits, is
- * `core.workspace.invalidated`. Recovery-required and abandoned-conflict
- * decisions invalidate too: their log-wide eligibility changed without an
- * applied file. Pre-decision refusals and replays publish nothing. Observers
- * (the daemon's read model, CAN-8350) see every decision and invalidation
- * first, in the same continuation.
- */
-
-/** A host port, with the worker lifecycle hooks the source watches. */
 export type W5CommitEventHost = W5CommitLogHostPort & {
-  /** The start number of the latest worker whose launch recovery completed. */
   readonly recoveredWorker?: number;
-  /** Called after each worker exits; returns the listener's removal. */
   onWorkerExit?(listener: () => void): () => void;
 };
 
 export interface W5CommitAttribution {
-  /** The caller's client instance id; its own subscriber skips the event. */
   readonly publishedBy?: string;
 }
 
-/** Why the source invalidated: the decision or worker change behind it. */
 export type W5CommitInvalidationCause =
   | 'worker-exit'
   | 'recovered'
@@ -66,7 +47,6 @@ export type W5CommitInvalidationCause =
   | 'recovery-required'
   | 'out-of-order';
 
-/** One decision or invalidation, as a view's continuation saw it. */
 export type W5CommitObservation =
   | {
       readonly kind: 'decision';
@@ -76,24 +56,13 @@ export type W5CommitObservation =
   | { readonly kind: 'invalidated'; readonly cause: W5CommitInvalidationCause };
 
 export interface W5CommitEventSource {
-  /** Serve with `createCoreEventsModule`; its epoch is the runtime's. */
   readonly journal: EventJournal<CoreEventRecord>;
-  /**
-   * A view of the host whose applied commits carry `publishedBy`. Every view
-   * shares the host's final-decision queue (`commitQueueKey`).
-   */
   port(attribution?: W5CommitAttribution): W5CommitLogHostPort;
-  /**
-   * Called synchronously in each call's continuation, before its journal
-   * entry and before the queue task that made it releases (CAN-8350). A
-   * throwing listener is skipped; returns the listener's removal.
-   */
   observe(listener: (observation: W5CommitObservation) => void): () => void;
 }
 
 export interface W5CommitEventSourceOptions {
   readonly host: W5CommitEventHost;
-  /** The runtime's `daemonEpoch`. */
   readonly epoch: string;
   readonly maxEntries?: number;
   readonly now?: () => Date;
@@ -111,7 +80,6 @@ const CHANGE_KINDS = {
   worktree: 'worktree',
 } as const;
 
-/** A file under the W5 root as a path-free capture file; anything else is dropped. */
 export function classifyW5CommitFile(
   root: string,
   path: string,
@@ -132,7 +100,6 @@ export function classifyW5CommitFile(
   return null;
 }
 
-/** Refused, malformed or never sent: no commit can have been made. */
 function isCertainFailure(error: unknown): boolean {
   if (error instanceof W5CommitRefusedError) return true;
   if (error instanceof W5CommitLogError) return true;
@@ -151,8 +118,6 @@ export function createW5CommitEventSource(
     maxEntries: options.maxEntries,
   });
   let lastCommitId = 0;
-  // The latest worker whose launch recovery subscribers were told of. Worker 1
-  // recovers at startup, before any subscriber can attach.
   let observedWorker = Math.max(host.recoveredWorker ?? 0, 1);
 
   const append = (
@@ -167,9 +132,7 @@ export function createW5CommitEventSource(
     for (const observer of Array.from(observers))
       try {
         observer(observation);
-      } catch {
-        // An observer never fails a durable write or its publication.
-      }
+      } catch {}
   };
   const invalidate = (
     cause: W5CommitInvalidationCause,
@@ -185,22 +148,10 @@ export function createW5CommitEventSource(
       }),
     );
   };
-  // A stopped worker, even one that failed before it was ready, may have
-  // applied part of a commit or its launch recovery, and its refused calls
-  // publish nothing; once it has exited, its effects are all on disk.
   host.onWorkerExit?.(() => invalidate('worker-exit'));
-  /**
-   * Runs as every call settles, before anything it answered is published. A
-   * worker is observed only once its launch recovery completed, never on a
-   * call refused while it was still starting. Read in the call's own
-   * continuation: a result settles in its worker's message task, and a newer
-   * worker reports ready only in a later task.
-   */
   const noteWorker = (report?: W5HostRecoveryReport): void => {
     const recovered = host.recoveredWorker;
     if (recovered === undefined || recovered <= observedWorker) return;
-    // A report proves only its own worker's recovery; a skipped worker may
-    // have applied part of a commit before it failed.
     const proof = recovered === observedWorker + 1 ? report : undefined;
     observedWorker = recovered;
     if (proof && proof.applied.length === 0) return;
@@ -217,7 +168,6 @@ export function createW5CommitEventSource(
   ): void => {
     const commit = `w5:${outcome.commitId}`;
     if (outcome.commitId <= lastCommitId) {
-      // Journal order must be commit order; never publish out of it.
       invalidate('out-of-order', [commit]);
       return;
     }
@@ -302,8 +252,6 @@ export function createW5CommitEventSource(
             notify({ kind: 'decision', request, outcome });
             if (outcome.status === 'applied')
               committed(request, outcome, attribution);
-            // Returned conflicts are persisted abandonments (W5CommitOutcome);
-            // pre-decision revision/identity conflicts throw a certain refusal.
             else if (
               outcome.status === 'recovery-required' ||
               outcome.status === 'conflict'
@@ -342,7 +290,6 @@ export function createW5CommitEventSource(
   return {
     journal,
     port(attribution = {}): W5CommitLogHostPort {
-      // One view per attribution, so a store's host lookup stays stable.
       const key = attribution.publishedBy ?? '';
       const existing = views.get(key);
       if (existing) return existing;

@@ -7,6 +7,8 @@ import {
 import {
   CORE_CATALOG_PACKAGE_ANALYSIS_GRANT,
   type CanopyCallerDescriptor,
+  type CatalogPackageAnalysisAnalyzeReferenceParams,
+  type CatalogPackageAnalysisAnalyzeReferenceResult,
   type CatalogPackageAnalysisAnalyzeSubjectParams,
   type CatalogPackageAnalysisAnalyzeSubjectResult,
   type CatalogPackageAnalysisBindCloudCopyParams,
@@ -48,15 +50,6 @@ import {
 import { logMainProcessWarn } from './main-process-logging';
 import { getDataDir, isSameDataRoot } from './paths';
 
-/**
- * Electron main's daemon route for `core.catalog.packageAnalysis.*` (CAN-9911).
- *
- * macOS, Linux, and Windows route every package analysis registry call over
- * Electron main's proven peer. `core-daemon` is the sole owner of live analysis
- * records, expiry, cancellation, staleness verification, manifest selection,
- * and verified blob bytes. An unreachable daemon or data-root mismatch fails
- * closed with `unavailable` (zero in-process fallback or dual registry).
- */
 export const DAEMON_PACKAGE_ANALYSIS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -81,6 +74,8 @@ const OP_READ_BLOB = 'core.catalog.packageAnalysis.readBlob' as const;
 const OP_COMMIT = 'core.catalog.packageAnalysis.commit' as const;
 const OP_ANALYZE_SUBJECT =
   'core.catalog.packageAnalysis.analyzeSubject' as const;
+const OP_ANALYZE_REFERENCE =
+  'core.catalog.packageAnalysis.analyzeReference' as const;
 
 function noteUnavailable(operation: string, reason: string): void {
   logMainProcessWarn('Package analysis daemon operation unavailable', {
@@ -154,7 +149,6 @@ async function runOnDaemon<T>(
         getElectronDaemonHealth().observe({ kind: 'unreachable', reason });
       }
       noteUnavailable(operation, reason);
-      // A request the daemon may already have run is never offered for replay.
       throw daemonUnavailableError(dispatched() ? 'never' : 'same_request');
     }
     if (
@@ -182,22 +176,30 @@ export function registerPackageAnalysisInDaemon(
   );
 }
 
-/**
- * A Collection or shared plugin reference analysis, run and registered by
- * `core-daemon` (CAN-9911). Fails closed like every other registry call:
- * main keeps no analyzer of its own for these subjects.
- */
 export function analyzeSubjectPackageInDaemon(
   params: CatalogPackageAnalysisAnalyzeSubjectParams,
 ): Promise<CatalogPackageAnalysisAnalyzeSubjectResult> {
-  // It saves dismissals: once handed to the transport it may have run, so a
-  // lost reply is reported as not retryable (the operation is idempotency
-  // `none`).
   let dispatched = false;
   return runOnDaemon(
     OP_ANALYZE_SUBJECT,
     (session) =>
       session.instruction(OP_ANALYZE_SUBJECT, params, {
+        markDispatched: () => {
+          dispatched = true;
+        },
+      }),
+    () => dispatched,
+  );
+}
+
+export function analyzeReferencePackageInDaemon(
+  params: CatalogPackageAnalysisAnalyzeReferenceParams,
+): Promise<CatalogPackageAnalysisAnalyzeReferenceResult> {
+  let dispatched = false;
+  return runOnDaemon(
+    OP_ANALYZE_REFERENCE,
+    (session) =>
+      session.instruction(OP_ANALYZE_REFERENCE, params, {
         markDispatched: () => {
           dispatched = true;
         },
@@ -301,8 +303,6 @@ export async function commitPackageAnalysisInDaemon(
       : {}),
     _meta: { expectedCloudAccountId },
   };
-  // Set at transport handoff, after the client's own schema and abort checks:
-  // only a dispatched request can have reached Cloud.
   let dispatched = false;
   try {
     const result = await session.instruction(OP_COMMIT, requestParams, {
@@ -319,7 +319,6 @@ export async function commitPackageAnalysisInDaemon(
         : error;
     const reason = daemonUnreachableReason(wrapped);
     if (reason !== null && !dispatched) {
-      // The connection failed before handoff: nothing was sent.
       if (reason !== 'connection_lost') {
         getElectronDaemonHealth().observe({ kind: 'unreachable', reason });
       }
@@ -327,7 +326,6 @@ export async function commitPackageAnalysisInDaemon(
       throw daemonUnavailableError('same_request');
     }
     if (reason !== null) {
-      // Sent, then the connection dropped: an upload may have started; never replay.
       noteCloudWriteSent();
       if (reason !== 'connection_lost') {
         getElectronDaemonHealth().observe({ kind: 'unreachable', reason });

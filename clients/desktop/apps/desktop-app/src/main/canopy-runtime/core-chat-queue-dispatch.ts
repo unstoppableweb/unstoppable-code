@@ -23,14 +23,9 @@ import { assertNewChatIdsWithinCap } from '../lib/new-id-cap';
 import type { DesktopCanopyDispatcher } from './desktop-runtime';
 import { withChatCommandAdmission } from './core-chat-command-adapter';
 import { withLegacyChatMessageCommand } from './core-chat-message-command-adapter';
-
-/**
- * Dedicated per-operation queue command dispatchers for `chat:queue-edit`,
- * `chat:queue-cancel`, `chat:queue-force`, and `chat:queue-set-edit-lock`
- * (CAN-9908). Each shares scope admission and legacy command capture with
- * `dispatchTrustedChatCommand`, while calling only its own canonical
- * `core.chat.queue.entry.*` instruction.
- */
+import { isRunNowRelease } from './daemon-chat-live-turns-support';
+import { isWindowEdit } from './queue-route-support';
+import { isRemoteQueueAction } from './remote-queue-actor';
 
 export interface DispatchChatQueueCommandOptions {
   readonly port: ChatStateCommandPort;
@@ -151,7 +146,11 @@ async function runAdmittedQueueInstruction(
         options.dispatcher.daemonChatStatePort === options.port;
       if (
         daemonOnly &&
-        (request.origin === 'portal' || options.executionOptions !== undefined)
+        !isRemoteQueueAction(request, options.executionOptions) &&
+        (request.origin === 'portal' ||
+          (options.executionOptions !== undefined &&
+            !isRunNowRelease(request, options.executionOptions) &&
+            !isWindowEdit(request, options.executionOptions)))
       ) {
         throw canopyCapabilityUnavailableError();
       }
@@ -184,7 +183,6 @@ async function runAdmittedQueueInstruction(
   );
 }
 
-/** Dispatches `chat.edit_queued_message` or `chat.set_queued_message_edit_lock` through `core.chat.queue.entry.update`. */
 export function dispatchTrustedChatQueueUpdate(
   request: ChatCommandRequest,
   options: DispatchChatQueueCommandOptions,
@@ -201,7 +199,6 @@ export function dispatchTrustedChatQueueUpdate(
   );
 }
 
-/** Dispatches `chat.cancel_queued_message` through `core.chat.queue.entry.cancel`. */
 export function dispatchTrustedChatQueueCancel(
   request: ChatCommandRequest,
   options: DispatchChatQueueCommandOptions,
@@ -218,7 +215,6 @@ export function dispatchTrustedChatQueueCancel(
   );
 }
 
-/** Dispatches `chat.force_queued_message` through `core.chat.queue.entry.force`. */
 export function dispatchTrustedChatQueueForce(
   request: ChatCommandRequest,
   options: DispatchChatQueueCommandOptions,

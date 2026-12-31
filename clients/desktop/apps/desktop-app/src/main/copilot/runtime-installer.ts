@@ -6,7 +6,6 @@ export class CopilotRuntimeInstaller extends ManagedRuntimeInstaller {
     root: string;
     artifact: CopilotRuntimeArtifact;
     executableName: 'copilot' | 'copilot.exe';
-    fetchArchive?: typeof fetch;
     allowLoopback?: boolean;
   }) {
     super({ ...options, label: 'Copilot' });

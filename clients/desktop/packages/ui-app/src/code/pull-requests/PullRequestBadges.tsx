@@ -33,22 +33,12 @@ import type {
   PullRequestActionsRepo,
 } from './pull-request-actions-plan';
 
-/**
- * Header PR + CI badges (REG-3025, moved from the desktop `PrStatusBar`).
- *
- * Both read as one line of status: STATE lives in the colour of a small
- * leading glyph, and the text stays `fg-primary` so it is legible rather than
- * tinted. The PR badge dropped its pill and the redundant "PR" word — the
- * icon already says what it is — leaving just `#1234`.
- */
-
 interface PrStateBadgeProps {
   readonly state: PullRequestSectionPrState;
   readonly prNumber: number;
   readonly prUrl?: string | null;
 }
 
-/** Per-state glyph + tint. The glyph carries the state, not the label. */
 const PR_STATE_ICON: Record<
   PullRequestSectionPrState,
   { Icon: typeof GitPullRequestIcon; className: string; label: string }
@@ -109,18 +99,9 @@ interface CiStatusBadgeProps {
   readonly status: PullRequestSectionCheckStatus;
 }
 
-/**
- * CI state as a filled dot, the same vocabulary — and the same 6px size — the
- * app's other indicator dots use (the filter-active dots on the Projects
- * header menu / `FileLabelFilterDropdown`), with the label left
- * plain (`CI`, no colon) in `fg-primary`.
- */
 const CI_STATUS_DOT: Record<PullRequestSectionCheckStatus, DotTone> = {
   passing: 'success',
   failing: 'danger',
-  // Grey, but pulsing: colour is reserved for OUTCOMES (green/red), so a
-  // check still running says so through motion instead — the same
-  // status pulse used elsewhere for work in progress.
   pending: 'filter',
   neutral: 'filter',
   none: 'filter',
@@ -129,16 +110,8 @@ const CI_STATUS_DOT: Record<PullRequestSectionCheckStatus, DotTone> = {
 export function CiStatusIndicator({ status }: CiStatusBadgeProps): JSX.Element {
   return (
     <PullRequestHeaderStatus
-      // The dot carries the state and the visible text is just `CI`, so the
-      // badge is announced as one labelled image rather than a bare "CI".
       role="img"
       aria-label={getCheckStatusLabel(status)}
-      // Same hover affordance as the PR badge beside it: both open something
-      // on hover, so both have to look reachable.
-      // Same `px-2.5` shell as the PR badge and every header action button:
-      // one padding value across the whole row beats per-control optical
-      // nudges (an earlier `pr-1.5` here balanced this badge's own ink but
-      // made it the odd one out in the container).
       hover
     >
       <Dot tone={CI_STATUS_DOT[status]} pulse={status === 'pending'} />
@@ -146,12 +119,6 @@ export function CiStatusIndicator({ status }: CiStatusBadgeProps): JSX.Element {
     </PullRequestHeaderStatus>
   );
 }
-
-// ---------------------------------------------------------------------------
-// Hover cards – the per-check CI list and the multi-repo PR list. Both are
-// interactive HoverCards, so the cursor can travel into the card (and
-// scroll a long list) and into the cards nested inside it without it closing.
-// ---------------------------------------------------------------------------
 
 interface CiStatusBadgeWithPopoverProps {
   readonly activityRow?: boolean;
@@ -185,11 +152,6 @@ export function CiStatusBadgeWithPopover({
       <CiStatusIndicator status={status} />
     </span>
   );
-  // The rich check list is the real preview, but it only exists when the
-  // provider actually returned per-check details. Without this fallback the
-  // badge is silent on hover in exactly the states where the dot alone is
-  // least self-explanatory (neutral, not run, a status with no detail
-  // payload).
   if (checkDetails.length === 0) {
     if (activityRow) return badge;
     return <Tooltip label={getCheckStatusLabel(status)}>{badge}</Tooltip>;
@@ -210,7 +172,6 @@ export function CiStatusBadgeWithPopover({
   );
 }
 
-/** The single repository's PR badge, with its rich hover card. */
 export function PullRequestStateBadgeWithTooltip({
   pr,
   dataTestId = 'pr-status-bar-pr-tooltip',
@@ -257,10 +218,6 @@ function RepoPrStatusRow({
   );
 }
 
-/**
- * The multi-repo `N PRs` badge: hovering lists each repository's PR and CI;
- * clicking opens the host's PR details.
- */
 export function MultiRepoPrControl({
   openRepos,
   onOpen,
@@ -271,7 +228,6 @@ export function MultiRepoPrControl({
   return (
     <HoverCard
       interactive
-      // Enter and Space open the PR details; ArrowDown opens the list.
       triggerOpenKeys={['ArrowDown']}
       disabled={openRepos.length === 0}
       placement="below-start"
@@ -281,9 +237,7 @@ export function MultiRepoPrControl({
       dataTestId="pr-status-bar-repo-popover"
       content={
         <div className="flex flex-col gap-1.5">
-          <div className="text-3xs font-semibold fg-secondary">
-            Pull requests
-          </div>
+          <div className="text-3xs font-medium fg-secondary">Pull requests</div>
           {openRepos.map((repo) =>
             repo.pr === null ? null : (
               <RepoPrStatusRow key={repo.repoId} repo={repo} pr={repo.pr} />

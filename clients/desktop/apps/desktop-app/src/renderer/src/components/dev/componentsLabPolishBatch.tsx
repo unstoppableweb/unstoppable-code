@@ -2,11 +2,11 @@ import type { ComponentsLabEntry } from './componentsLabCatalog';
 import {
   ChatEmptyStateSpecimen,
   ChatTranscriptSkeletonSpecimen,
+  PanelTabActionSpecimen,
   PanelTabLabelSkeletonSpecimen,
   SettingsLoadMoreRowSpecimen,
 } from './componentsLabPolishBatchSpecimens';
 
-/** Shared parts added in the 2026-11-30 settings and chat polish batch. */
 export const POLISH_BATCH_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   {
     id: 'chat-empty-state',
@@ -25,6 +25,15 @@ export const POLISH_BATCH_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
     source: 'packages/ui-app/src/code/ChatTranscriptSkeleton.tsx',
     prs: [],
     View: ChatTranscriptSkeletonSpecimen,
+  },
+  {
+    id: 'panel-tab-action',
+    name: 'Panel tab action',
+    group: 'Unified',
+    note: "One icon action inside a panel tab: a Bot's Primary chat tab opens its Work.",
+    source: 'packages/ui-shared/src/components/panels/PanelTabActionButton.tsx',
+    prs: [],
+    View: PanelTabActionSpecimen,
   },
   {
     id: 'panel-tab-label-skeleton',

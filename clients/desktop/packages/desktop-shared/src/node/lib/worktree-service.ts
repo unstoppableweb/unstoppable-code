@@ -16,6 +16,5 @@ export interface CreateWorktreeServiceOptions {
   repairWorkspaceRoot?: boolean;
   restoreClaudeMd?: boolean;
   startPostCreateSetup?: boolean;
-  /** Defaults to true. Restore-style callers can explicitly suppress seeding. */
   seedPanelLayoutMode?: boolean;
 }

@@ -1,9 +1,3 @@
-/**
- * Standalone matched production-bundle startup resource driver (macOS only).
- * Run via the normal host performance guard; see startup-preparation.md.
- * No browser panel, native profile Session, agent turn, or local HTTP server
- * is intentionally created. Every sample starts from identical fresh metadata.
- */
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -240,8 +234,6 @@ const report = {
         Object.entries(effectiveEnv).sort(([a], [b]) => a.localeCompare(b)),
       ),
     ),
-    // Hash values rather than expose inherited credentials. These entries let
-    // reviewers distinguish config drift from irrelevant shell-variable drift.
     effectiveEnvironmentValueHashes: Object.fromEntries(
       Object.entries(effectiveEnv)
         .sort(([a], [b]) => a.localeCompare(b))
@@ -368,8 +360,6 @@ async function runSample(ordinal) {
     } finally {
       sample.milestones.hiddenSetupEndMs = elapsed();
     }
-    // Validate every app metric batch before the shared monitor's normalization,
-    // including new child processes and every sample in the settled window.
     const appMetricSource = createValidatedAppMetricSource(electronApp);
     sample.metricValidation =
       'Every app.getAppMetrics batch: nonempty process list, valid PID, finite nonnegative CPU and working set; reject before normalization';

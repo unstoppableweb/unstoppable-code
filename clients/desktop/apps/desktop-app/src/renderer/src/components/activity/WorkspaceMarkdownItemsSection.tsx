@@ -1,10 +1,4 @@
 import { DocumentProse } from '@canopy/ui-shared/components/Markdown';
-/**
- * Generic markdown-item activity card shared by Notes and Prompts (they are
- * the same UX with different labels, storage kind, and mention semantics).
- * Workspace-global: the list is keyed by `projectId`; `worktreeId` only
- * tags newly created items with their origin worktree.
- */
 import {
   useCallback,
   useEffect,
@@ -15,6 +9,8 @@ import {
   type JSX,
 } from 'react';
 import type { WorkspaceNoteItem } from '@canopy/desktop-shared/types';
+import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
+import { toAppError, type AppError } from '@canopy/protocol/app-errors';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import {
   Stack,
@@ -82,9 +78,7 @@ export interface WorkspaceMarkdownItemsSectionProps {
   kind: 'note' | 'prompt';
   title: string;
   icon: JSX.Element;
-  /** Singular noun for copy ("note" / "prompt"). */
   noun: string;
-  /** Pseudo-repo group label shown on mention pills ("Notes" / "Prompts"). */
   mentionRepoName: string;
   testIdPrefix: string;
 }
@@ -109,7 +103,7 @@ function EditorModal({
   const [title, setTitle] = useState(initialTitle);
   const [content, setContent] = useState(initialContent);
   const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | AppError | null>(null);
   const titleId = useId();
   const contentId = useId();
   const formId = useId();
@@ -123,23 +117,23 @@ function EditorModal({
       setSaving(true);
       setSaveError(null);
       let saved = false;
+      let refusal: AppError | undefined;
       try {
         saved = await onSave({ title: title.trim(), content });
-      } catch {
-        saved = false;
+      } catch (error) {
+        refusal = toAppError(resolveClientAppError(error));
       }
       if (saved) {
         onClose();
         return;
       }
       setSaveError(`Couldn't save the ${noun}. Try again.`);
+      if (refusal?.code === 'input.not_accepted') setSaveError(refusal);
       setSaving(false);
     },
     [title, content, noun, saving, onSave, onClose],
   );
 
-  // A stray click outside or Escape must not throw away a draft; the close
-  // button and Cancel still discard it on purpose.
   return (
     <DialogModal
       onClose={onClose}
@@ -174,7 +168,6 @@ function EditorModal({
               type="text"
               value={title}
               onChange={(e): void => setTitle(e.target.value)}
-              // Edits typed during a save would close unsaved.
               readOnly={saving}
               autoFocus
             />
@@ -212,7 +205,6 @@ interface ViewerModalProps {
   content: string;
   noun: string;
   onClose: () => void;
-  /** Omitted in read-only scopes, which view items but never edit them. */
   onEdit?: () => void;
 }
 
@@ -260,8 +252,7 @@ interface ItemRowProps {
   mentionRepoName: string;
   testIdPrefix: string;
   onView: (item: WorkspaceNoteItem) => void;
-  onDelete: (itemId: string) => Promise<void>;
-  /** Read-only scopes open items but never mention or delete them. */
+  onDelete: (item: WorkspaceNoteItem) => Promise<void>;
   readOnly?: boolean;
 }
 
@@ -275,7 +266,7 @@ function ItemRow({
   readOnly = false,
 }: ItemRowProps): JSX.Element {
   const del = useInlineDelete(
-    useCallback(() => onDelete(item.id), [item.id, onDelete]),
+    useCallback(() => onDelete(item), [item, onDelete]),
   );
 
   const handleMention = useCallback(
@@ -292,7 +283,6 @@ function ItemRow({
     >
       <ListRow
         onClick={(): void => onView(item)}
-        // The trash button unmounts into the confirmation, taking focus with it.
         actionsReveal={!del.confirming}
         actions={
           readOnly ? undefined : del.confirming ? (
@@ -324,15 +314,6 @@ function ItemRow({
   );
 }
 
-/**
- * Mentions an item in the chat composer. Builds the pill's display token
- * exactly like the composer `@` typeahead (`buildFileReferenceDisplayPath`)
- * so both entry points produce identical references: prompts get a
- * `Prompt: {title}` label whose body is inlined at send time (the send-time
- * `expandPromptMentions` matches on this token), while notes keep their
- * absolute path. Passing the raw path here regressed prompts into a raw
- * file-path pill that never expanded.
- */
 function mentionWorkspaceItem(
   item: WorkspaceNoteItem,
   kind: 'note' | 'prompt',
@@ -387,8 +368,6 @@ export function WorkspaceMarkdownItemsSection({
   mentionRepoName,
   testIdPrefix,
 }: WorkspaceMarkdownItemsSectionProps): JSX.Element {
-  // Read-only scopes list and open items but never add, edit, delete or
-  // mention them.
   const readOnly = useWorkspaceIsReadOnly();
   const inCard = useInActivityCard();
   const headerChrome = useWorkspaceMarkdownItemsHeaderChrome({
@@ -462,12 +441,13 @@ export function WorkspaceMarkdownItemsSection({
   );
 
   const handleDelete = useCallback(
-    async (itemId: string): Promise<void> => {
+    async (item: WorkspaceNoteItem): Promise<void> => {
       setOpenFailed(false);
       const state = store.getState();
+      const shown = { projectId, expectedRevision: item.revision };
       await (kind === 'note'
-        ? state.deleteNote(projectId, itemId)
-        : state.deletePrompt(projectId, itemId));
+        ? state.deleteNote({ ...shown, noteId: item.id })
+        : state.deletePrompt({ ...shown, promptId: item.id }));
     },
     [kind, projectId, store],
   );
@@ -480,6 +460,7 @@ export function WorkspaceMarkdownItemsSection({
         const saved = await state.saveNote({
           projectId,
           noteId: editing.item.id,
+          expectedRevision: editing.item.revision,
           title: draft.title,
           content: draft.content,
         });
@@ -488,6 +469,7 @@ export function WorkspaceMarkdownItemsSection({
         const saved = await state.savePrompt({
           projectId,
           promptId: editing.item.id,
+          expectedRevision: editing.item.revision,
           title: draft.title,
           content: draft.content,
         });
@@ -540,7 +522,6 @@ export function WorkspaceMarkdownItemsSection({
         />
       ) : (
         <>
-          {/* The failure shows where the click happened, not in a toast. */}
           <ErrorBanner
             errorSource="workspace-item-open"
             className=""
@@ -553,7 +534,7 @@ export function WorkspaceMarkdownItemsSection({
               <Stack gap="tight">
                 {items.map((item) => (
                   <ItemRow
-                    key={item.id}
+                    key={`${item.id}/${item.revision}`}
                     item={item}
                     kind={kind}
                     mentionRepoName={mentionRepoName}

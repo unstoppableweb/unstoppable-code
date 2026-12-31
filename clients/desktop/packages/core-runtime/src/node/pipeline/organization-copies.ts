@@ -13,23 +13,13 @@ import {
 export { RESOURCE_INSTALL_RECEIPTS_FILE_NAME };
 
 export interface OrganizationCopyGuardOptions {
-  /** The data root's install receipts file. */
   readonly receiptsFile: () => string;
-  /** What a write to an organization's copy answers. */
   readonly refusal: string;
-  /** What a write answers when the receipts can't be read; `refusal` by default. */
   readonly unreadable?: string;
 }
 
-/**
- * No receipts file, before and after the read, means nothing was ever
- * installed: Electron main writes the file on the first install.
- * ruled that this allows the write, as the CLI's in-process client always
- * has (3 Dec 2026). This is the one place that decides it.
- */
 const NO_RECEIPTS_FILE_ALLOWS_WRITES: boolean = true;
 
-/** The file as it stands, to tell a read from a write that raced it. */
 async function fileIdentity(file: string): Promise<string | null> {
   try {
     const stats = await stat(file, { bigint: true });
@@ -46,14 +36,6 @@ async function fileIdentity(file: string): Promise<string | null> {
   }
 }
 
-/**
- * Refuses to change, delete or copy a definition installed from an
- * organization's share (CAN-7526). The desktop re-checks the share and the
- * workspace's policy before such a write; a writer without it can do
- * neither, so it fails closed, also when the receipts can't be read or
- * change while they are read. It reads them again for every write. A write
- * the owner already checked (CAN-7524) is the desktop's, and passes.
- */
 export function refuseOrganizationCopies(
   writer: PipelineDefinitionWritePort,
   options: OrganizationCopyGuardOptions,
@@ -101,8 +83,6 @@ export function refuseOrganizationCopies(
     if (origin.source === 'user')
       await checkDefinition(origin.definitionId, context);
   };
-  // Every optional method the writer has is kept, behind the same check as
-  // its mandatory counterpart (CAN-7524), so none is dropped on the way.
   type Port = PipelineDefinitionWritePort;
   const copiedText = writer.copiedText?.bind(writer);
   const guardedCopiedText: Port['copiedText'] =
@@ -132,11 +112,7 @@ export function refuseOrganizationCopies(
       await checkDefinition(definitionId, context);
       return setRemoteLink(definitionId, remote, context);
     });
-  // A clear names a share, not a definition, so an unchecked one checks
-  // every definition it would unlink, and fails closed when it can't list
-  // them (CAN-7524).
   const clearRemoteLinks = writer.clearRemoteLinks?.bind(writer);
-  // Reading the links writes nothing.
   const remoteLinks = writer.remoteLinks?.bind(writer);
   const remoteLinkedDefinitions = writer.remoteLinkedDefinitions?.bind(writer);
   const guardedClearRemoteLinks: Port['clearRemoteLinks'] =

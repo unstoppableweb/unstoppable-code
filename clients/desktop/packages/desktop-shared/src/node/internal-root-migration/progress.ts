@@ -10,7 +10,6 @@ interface Progress {
 }
 const active = new AsyncLocalStorage<Progress>();
 
-/** Completed work, never a timer tick or an outstanding filesystem request. */
 export function internalRootMigrationProgress(detail: string): void {
   const progress = active.getStore();
   if (!progress) return;
@@ -22,7 +21,6 @@ export function internalRootMigrationAbortSignal(): AbortSignal | undefined {
   return active.getStore()?.abort.signal;
 }
 
-/** Only the offline operator opts in; ordinary startup has no timers or output. */
 export async function runInternalRootMigrationPhase<T>(
   phase: string,
   operation: () => Promise<T>,
@@ -46,7 +44,6 @@ export async function runInternalRootMigrationPhase<T>(
     );
   };
   if (options.announce !== false) process.stderr.write(`Migration: ${phase}\n`);
-  // Keep this referenced: a lost FS completion can leave no other active handles.
   const timer = setInterval(
     () => {
       report();
@@ -58,8 +55,6 @@ export async function runInternalRootMigrationPhase<T>(
         reason: 'migration-stalled',
         recovery: `No progress in phase ${phase} for ${Math.floor(stallMs / 1000)}s. It is safe to re-run the same command; migration will resume from its journal. For a cleanup report, re-run --inventory instead. Keep both roots and all coordination evidence, and keep writers stopped.`,
       };
-      // Do not race an uncancellable FS promise with finally/release: end this
-      // process so outstanding writes cannot continue after exclusion is released.
       writeSync(2, `${JSON.stringify(refusal)}\n`);
       process.exit(1);
     },
@@ -72,7 +67,6 @@ export async function runInternalRootMigrationPhase<T>(
   }
 }
 
-/** Offline composition only: startup uses the unmonitored worker. */
 export function monitorInternalRootMigrationWorker(
   worker: InternalRootMigrationWorker,
   options: { readonly heartbeatMs?: number; readonly stallMs?: number } = {},

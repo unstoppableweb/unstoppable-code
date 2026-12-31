@@ -1,15 +1,9 @@
-// The account-proxy accounts that served one audit entry (CAN-4021). A chat
-// turn adds each proxied response as it arrives; a pipeline step copies its
-// route's whole count when it ends, because each step attempt has a route of
-// its own.
-
 import type { AccountProxyResponse } from '../account-proxy/attribution';
 import type {
   AgentAuditAccountProxyAccount,
   AgentAuditAccountProxyUsage,
 } from '@canopy/execution-engine/types/observability';
 
-/** Bounds an entry; a turn that moved this often keeps its busiest accounts. */
 export const MAX_AUDIT_ACCOUNT_PROXY_ACCOUNTS = 16;
 
 function byRequests(
@@ -19,12 +13,10 @@ function byRequests(
   return right.requests - left.requests;
 }
 
-/** `usage` with one more response from `response`'s account. */
 export function addAccountProxyResponse(
   usage: AgentAuditAccountProxyUsage | undefined,
   response: AccountProxyResponse,
 ): AgentAuditAccountProxyUsage {
-  // The same `auth_index` names another credential on another connection.
   const accounts =
     usage && usage.connectionId === response.connectionId ? usage.accounts : [];
   const existing = accounts.find(
@@ -46,7 +38,6 @@ export function addAccountProxyResponse(
   };
 }
 
-/** A route's count, bounded like a turn's. */
 export function boundAccountProxyUsage(
   usage: AgentAuditAccountProxyUsage,
 ): AgentAuditAccountProxyUsage {
@@ -58,12 +49,6 @@ export function boundAccountProxyUsage(
   };
 }
 
-/**
- * Several routes' counts for one entry, such as a pipeline step that paused
- * and resumed on a new route. Routes of the latest connection add up; an
- * `auth_index` of another connection names another credential, so those
- * routes are left out.
- */
 export function mergeAccountProxyUsages(
   usages: readonly AgentAuditAccountProxyUsage[],
 ): AgentAuditAccountProxyUsage | undefined {

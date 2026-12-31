@@ -1,3 +1,5 @@
+import { buildWorktreeDataEnv } from '../../lib/worktree-data-env';
+import { brandEnvName } from '@canopy/execution-engine/brand/env';
 import type * as CanopyPaths from '@canopy/execution-engine/canopy-paths';
 import type * as NodePath from 'node:path';
 import {
@@ -11,7 +13,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { inspect } from 'node:util';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import log from 'electron-log/main.js';
 import { executionSecretFingerprints } from '@canopy/core-runtime/node/execution-secrets';
 import type {
@@ -40,6 +42,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import { createDefaultEnvironmentConfig } from '@canopy/desktop-shared/lib/user-environment';
 import {
+  setClaudeModAdmissionEnabled,
   getEnhancedEnv,
   registerSecretsEnvInjector,
   registerUserEnvironmentInjector,
@@ -47,6 +50,7 @@ import {
 import {
   createLegacyPatGenerationReader,
   createUserEnvironmentVault,
+  decodeAccountProxyKeys,
   deriveRemoteControlDeviceId,
   legacyPatCiphertextGeneration,
   observeRemoteControlDeviceKeySource,
@@ -65,6 +69,7 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import {
   createDaemonCredentialRoute,
+  MCP_OAUTH_TOKENS_FAMILY_SEED,
   type DaemonCredentialClient,
   type DaemonCredentialSession,
 } from '../daemon-credential-route';
@@ -79,10 +84,25 @@ import {
 } from '../../remote-control/crypto/device-key';
 import type { SecretStoragePolicy } from '../../lib/secure-storage-policy';
 import type * as SecureStoragePolicyModule from '../../lib/secure-storage-policy';
+import type * as AccountProxyCredentialStoreModule from '../../lib/account-proxy-credential-store';
+import { readMcpOAuthTokenSeed } from '../../mcp/oauth-token-seed';
+import {
+  createMcpOAuthTokenLegacyGeneration,
+  mcpOAuthTokenLegacyPaths,
+  mergeMcpOAuthTokenSeed,
+  parseMcpOAuthTokenSeed,
+  type McpOAuthTokenRecord,
+} from '@canopy/core-runtime/node/mcp-oauth';
 import type * as SeedSender from '../../remote-control/windows-device-key-seed-sender';
 import type * as RemoteAccessStoreModule from '../../remote-control/remote-access-store';
 import type { BrandBuildIdentity } from '@canopy/protocol/brand';
-import { CanopyClientError } from '@canopy/core-client';
+import { CanopyClientError, runAgentHostWrite } from '@canopy/core-client';
+import { PIPELINE_EDITOR_PROJECT_ID } from '@canopy/protocol/chat-targets';
+import {
+  daemonChatLifecycleWrites,
+  daemonRoutedLifecycle,
+} from '../daemon-chat-lifecycle-route';
+import type { ElectronDaemonClient } from '../electron-daemon-host';
 import type * as DaemonCredentialRouteModule from '../daemon-credential-route';
 import type * as SpawnSeedServerProofModule from '../spawn-seed-server-proof';
 import type * as WorkflowKeySeedSender from '../../lib/workflow-vault-key-seed-sender';
@@ -118,29 +138,26 @@ jest.mock('../../resource-monitor', () => ({
     registerProcess: (): unknown => ({ unregister: (): void => undefined }),
   }),
 }));
-// CAN-4737: the host platform a lifecycle run's placement reads; unset reads
-// the real host.
-const mockPlatform: { value?: PlatformOperatingSystem } = {};
+const mockPlatform: { value?: PlatformOperatingSystem; unknown?: boolean } = {};
 jest.mock('@canopy/core-platform', () => {
   const actual = jest.requireActual<typeof CorePlatform>(
     '@canopy/core-platform',
   );
   return {
     ...actual,
-    hostPlatformOperatingSystem: (): PlatformOperatingSystem =>
-      mockPlatform.value ?? actual.hostPlatformOperatingSystem(),
+    hostPlatformOperatingSystem: (): PlatformOperatingSystem => {
+      if (mockPlatform.unknown === true)
+        throw new Error('No platform services for this host platform.');
+      return mockPlatform.value ?? actual.hostPlatformOperatingSystem();
+    },
   };
 });
-// CAN-4737: the daemon's side of a routed run, as the real route reports it:
-// the worker's relay hears the run, then the daemon's result comes back.
 const mockDaemonRoute: {
   contexts: unknown[];
   sent: WorkerScriptExecuteParams[];
   reply: 'served' | 'unreachable';
   select: boolean;
 } = { contexts: [], sent: [], reply: 'served', select: true };
-// CAN-9913: the run, definition and clear routes reach main's script session
-// through the real route, over the fake session below.
 function mockRealScriptRoute(): typeof DaemonScriptRoute {
   return jest.requireActual<typeof DaemonScriptRoute>(
     '../../lib/daemon-script-route',
@@ -152,6 +169,14 @@ jest.mock('../../lib/daemon-script-route', () => ({
   ): unknown => mockRealScriptRoute().onDaemonScriptSession(...args),
   daemonScriptSession: (): unknown =>
     mockRealScriptRoute().daemonScriptSession(),
+  daemonScriptDefinitionSession: (): unknown =>
+    mockRealScriptRoute().daemonScriptDefinitionSession(),
+  provenDaemonScriptDefinitionSession: (
+    ...args: Parameters<
+      typeof DaemonScriptRoute.provenDaemonScriptDefinitionSession
+    >
+  ): unknown =>
+    mockRealScriptRoute().provenDaemonScriptDefinitionSession(...args),
   noteDaemonScriptFallback: (error: unknown): boolean =>
     mockRealScriptRoute().noteDaemonScriptFallback(error),
   isDaemonScriptRunLogPlace: (
@@ -169,9 +194,9 @@ jest.mock('../../lib/daemon-script-route', () => ({
     if (mockDaemonRoute.reply === 'unreachable')
       return Promise.reject(
         jest
-          .requireActual<
-            typeof ScriptExecution
-          >('@canopy/core-runtime/node/script/execution')
+          .requireActual<typeof ScriptExecution>(
+            '@canopy/core-runtime/node/script/execution',
+          )
           .scriptPlacementUnreachableError(),
       );
     const relay = args.worker.relay(args.params.executionId);
@@ -201,33 +226,44 @@ jest.mock('../../lib/daemon-script-route', () => ({
     });
   },
 }));
-// CAN-4737: some rows load the real route; while they run, main's daemon
-// session is this fake, which records the cancels the sweep sends and the
-// runs sent, and serves each run's output stream.
+interface MockDaemonPeers {
+  claimed: boolean;
+  readonly open: Map<string, object>;
+  readonly replaced: string[];
+  busy: object[];
+  readonly waited: unknown[];
+}
+function mockUnprovenRefusal(operation: string): Error {
+  return new CanopyClientError({
+    kind: 'capability_unavailable',
+    message: `${operation} is not available on this connection.`,
+    retry: { kind: 'never' },
+  });
+}
+function mockCallerIdOf(caller: unknown): string {
+  return typeof caller === 'object' &&
+    caller !== null &&
+    'clientInstanceId' in caller
+    ? String(caller.clientInstanceId)
+    : '';
+}
 const mockDaemonSession: {
   active: boolean;
   cancels: unknown[];
   answer: (params: unknown) => Promise<unknown>;
-  /** The setup cancels main sent the daemon (CAN-4737), apart from the drains. */
   setupCancels: unknown[];
-  /** Each setup cancel's call options, which carry its deadline. */
   setupCancelOptions: unknown[];
   setupAnswer: (params: unknown) => Promise<unknown>;
-  /** While set, the daemon's filesystem roots put a project run here. */
   place?: string;
   sent: unknown[];
   ends: Map<unknown, () => void>;
   stream: () => Promise<void>;
-  /** Runs as each send session is handed out. */
-  connect: () => void;
-  /** While set, preparing the daemon's host fails, before any session. */
+  connect: (clientInstanceId: string) => void;
   hostFails?: boolean;
-  /** Answers each query the session takes. */
   query: (operation: string, params: unknown) => Promise<unknown>;
-  /** Set on a query, to abort the session that took it. */
   dropOnQuery?: boolean;
-  /** Each non-run instruction's call options, as sent. */
   instructionOptions: unknown[];
+  peers?: MockDaemonPeers;
 } = {
   active: false,
   cancels: [],
@@ -293,12 +329,38 @@ jest.mock('../electron-daemon-access', () => {
     ): unknown =>
       mockDaemonSession.active
         ? {
-            get: (): Promise<unknown> => {
-              mockDaemonSession.connect();
+            idle: (refusal: unknown): Promise<boolean> => {
+              mockDaemonSession.peers?.waited.push(refusal);
+              return Promise.resolve(true);
+            },
+            get: (
+              caller: unknown,
+              _owner: AbortSignal,
+              options?: { readonly replacing?: readonly object[] },
+            ): Promise<unknown> => {
+              const id = mockCallerIdOf(caller);
+              mockDaemonSession.connect(id);
+              const { peers } = mockDaemonSession;
+              const open = peers?.open.get(id);
+              const replacing =
+                open !== undefined && options?.replacing?.includes(open);
+              if (open !== undefined && !replacing)
+                return Promise.resolve(open);
+              if (replacing) {
+                const refusal = peers?.busy.shift();
+                if (refusal instanceof Error) return Promise.reject(refusal);
+                peers?.replaced.push(id);
+              }
               const session = new AbortController();
-              return Promise.resolve({
+              const proven = peers?.claimed ?? true;
+              const handle = {
                 client: {
                   signal: session.signal,
+                  manifest: {
+                    has: (_kind: string, operation: string): boolean =>
+                      proven ||
+                      !operation.startsWith('core.script.definition.'),
+                  },
                   query: (
                     operation: string,
                     params: unknown,
@@ -317,8 +379,6 @@ jest.mock('../electron-daemon-access', () => {
                     options?: unknown,
                   ): Promise<unknown> => {
                     if (operation === 'core.worktree.setup.cancel') {
-                      // As the real client does, check the wire request
-                      // before transport; an invalid one never arrives.
                       const protocol = jest.requireActual<typeof Protocol>(
                         '@canopy/protocol/canopy-core',
                       );
@@ -354,6 +414,11 @@ jest.mock('../electron-daemon-access', () => {
                     if (operation !== 'worker.script.execute') {
                       mockDaemonSession.instructionOptions.push(options);
                       mockDaemonSession.cancels.push(params);
+                      if (
+                        !proven &&
+                        operation.startsWith('core.script.definition.')
+                      )
+                        return Promise.reject(mockUnprovenRefusal(operation));
                       return mockDaemonSession.answer(params);
                     }
                     const executionId = mockExecutionIdOf(params);
@@ -389,7 +454,9 @@ jest.mock('../electron-daemon-access', () => {
                     };
                   },
                 },
-              });
+              };
+              peers?.open.set(id, handle);
+              return Promise.resolve(handle);
             },
           }
         : actual.getElectronDaemonConnections(...args),
@@ -444,6 +511,7 @@ import {
 import { getDesktopExecutionSecrets } from '../../execution-secrets/owner';
 import { markUnreachable } from '../electron-daemon-connection';
 import { getElectronDaemonHealth } from '../electron-daemon-health';
+import * as daemonOwner from '../electron-daemon-owner';
 import { readEnvironmentConfig } from '../../lib/user-environment-store';
 import { readGitHubPatForExecution } from '../../lib/github-pat-env';
 import * as paths from '../../lib/paths';
@@ -496,7 +564,13 @@ function scan(): void {
     }
   }
   for (const canary of canaries)
-    expect(inspect(logs, { depth: null })).not.toContain(canary);
+    expect(
+      inspect(logs, {
+        depth: null,
+        maxArrayLength: null,
+        maxStringLength: null,
+      }),
+    ).not.toContain(canary);
 }
 function parsedEnv(output: string): Record<string, unknown> {
   const line = output.slice(output.indexOf('{'), output.lastIndexOf('}') + 1);
@@ -750,17 +824,12 @@ it('stops a launch while binding discovery is pending', async () => {
   );
 });
 
-// CAN-4737: worktree setup and workspace lifecycle runs execute on the
-// daemon, as main's own lifecycle work; Electron main still redeems their
-// secrets. A quit stops them, as on develop; a setup cancel after a relaunch
-// finds, from the run log, a setup run that outlived Electron (a crash).
 describe('lifecycle script runs on the daemon (CAN-4737)', () => {
   beforeEach(() => {
     mockDaemonRoute.contexts = [];
     mockDaemonRoute.sent = [];
     mockDaemonRoute.reply = 'served';
     mockDaemonRoute.select = true;
-    // Placement decides as macOS; a run kept here executes on the real host.
     mockPlatform.value = 'darwin';
     beforeWorker = (): void => {
       mockPlatform.value = undefined;
@@ -785,6 +854,37 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
     });
   }
 
+  it.each([true, false])(
+    'filters setup overrides with plugin admission %s',
+    (enabled) => {
+      const aggregate = brandEnvName('AGENT_SECRET_VALUES');
+      const route = brandEnvName('PIPELINE_LEDGER_TOOLS');
+      setClaudeModAdmissionEnabled(enabled);
+      try {
+        const env = buildWorktreeDataEnv(
+          'workspace',
+          'worktree',
+          {
+            [aggregate]: 'aggregate-marker',
+            CHROME_CRASHPAD_PIPE_NAME: 'pipe-marker',
+            CLAUDE_CODE_PLUGIN_DIRS: 'plugin-marker',
+            VISIBLE: 'visible',
+          },
+          { secretEnv: { [route]: 'route-marker' } },
+        );
+        expect(env[aggregate]).toBeUndefined();
+        expect(env[route]).toBeUndefined();
+        expect(env.CHROME_CRASHPAD_PIPE_NAME).toBeUndefined();
+        expect(env.CLAUDE_CODE_PLUGIN_DIRS).toBe(
+          enabled ? undefined : 'plugin-marker',
+        );
+        expect(env.VISIBLE).toBe('visible');
+      } finally {
+        setClaudeModAdmissionEnabled(false);
+      }
+    },
+  );
+
   it('sends a worktree setup run to the daemon at background priority, secrets bound', async () => {
     const result = await lifecycleRun('setup', 'automatic-setup');
     expect(mockDaemonRoute.contexts).toEqual([
@@ -800,7 +900,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
       exitCode: 0,
       output: 'from-daemon',
     });
-    // Nothing ran in this process, so this process wrote no run log.
     expect(readdirSync(join(mockRoot, 'logs'))).toEqual([]);
   });
 
@@ -812,7 +911,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
   });
 
   it('keeps a lifecycle run that names a shell in process; an empty shell setting still goes to the daemon', async () => {
-    // The daemon resolves a named shell on its own PATH, not Electron's.
     const run = (
       key: string,
       shell: ScriptDescriptor['shell'],
@@ -835,7 +933,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
     expect(mockDaemonRoute.contexts).toEqual([]);
     expect(mockDaemonRoute.sent).toEqual([]);
     expect(named.response.success).toBe(true);
-    // The in-process run reset placement to the real host; decide as macOS.
     mockPlatform.value = 'darwin';
     await run('empty-shell', {});
     expect(
@@ -844,7 +941,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
   });
 
   it('keeps a Windows or Linux lifecycle run with no shell in process; macOS sends it to the daemon', async () => {
-    // Only macOS's default shell comes from the run's own SHELL.
     for (const platform of ['win32', 'linux'] as const) {
       mockPlatform.value = platform;
       const result = await lifecycleRun(platform, 'automatic-setup');
@@ -864,7 +960,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
   });
 
   it('keeps a macOS lifecycle run in process when its environment has no absolute SHELL', async () => {
-    // Without one, Electron falls back to bash and the daemon to the account's login shell.
     const userShell = (entry: UserEnvironmentEntry): void => {
       config.environments
         .find((environment) => environment.id === 'secrets')
@@ -888,7 +983,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
           process.env.SHELL = 'zsh';
         },
       ],
-      // Electron's SHELL is absolute; the user's value for the run is not.
       [
         'override',
         (): void => {
@@ -896,7 +990,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
           userShell({ key: 'SHELL', value: 'zsh' });
         },
       ],
-      // A secret's value is not known before the run.
       [
         'secret',
         (): void => {
@@ -977,8 +1070,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
     const workspace = begin('workspace', 'workspace-lifecycle');
     const manual = begin('manual', 'manual-run');
     runs.stopAll();
-    // Survival across a quit waits for create on the daemon (C1/C2): the
-    // runtime's shutdown would cancel a routed run anyway.
     expect(setup.signal.aborted).toBe(true);
     expect(workspace.signal.aborted).toBe(true);
     expect(manual.signal.aborted).toBe(true);
@@ -992,7 +1083,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
         process.kill(pid, 0);
         return true;
       } catch {
-        // ESRCH: the script's own child can't refuse the probe with EPERM.
         return false;
       }
     };
@@ -1016,7 +1106,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
       backgroundPriority: true,
       runId: 'in-process-setup',
     });
-    // The stop must reach the script itself, not only its starting shell.
     await settle(() =>
       readdirSync(join(mockRoot, 'fixtures')).includes('in-process-setup.pid'),
     );
@@ -1025,14 +1114,12 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
     stopAllRunningShellScripts();
     const result = await launch;
     expect(mockDaemonRoute.sent).toEqual([]);
-    // Cancelled, as the worker records a run: no exit code and no timeout.
     expect(result.response).toMatchObject({
       success: false,
       exitCode: null,
       timedOut: false,
     });
     await settle(() => !alive(pid));
-    // On Linux, `bash -li` can ignore SIGTERM while it sources the profile, so the stop ends at FORCE_KILL_DELAY_MS (5 s).
   }, 15_000);
 
   it('a setup cancel still drains a daemon setup run', async () => {
@@ -1057,8 +1144,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
   });
 
   it('a setup cancel drains the daemon before it stops a mirrored setup run', async () => {
-    // A plain stop could settle the run's logged row before the sweep reads
-    // it, and the sweep would then skip the key.
     const abortedAtSweep: boolean[] = [];
     const mirror: { signal?: AbortSignal } = {};
     const runs = new DaemonScriptRuns({
@@ -1085,10 +1170,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
     expect(stopped.map((run) => run.tracking?.runId)).toEqual(['setup']);
   });
 
-  // The daemon's run log after a relaunch: the latest row of each key, from
-  // runs an earlier Electron main sent, none of them in this process. Like
-  // the real sweep, the fake drains the keys of the rows `include` admits,
-  // running ones by default.
   interface LoggedRow {
     status?: WorkerScriptExecution['status'];
     lifecycle?: WorkerScriptExecution['script']['lifecycle'];
@@ -1162,7 +1243,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
   });
 
   it('a setup cancel drains a setup key whose logged row is a later, settled manual run', async () => {
-    // The surviving setup run is live in the daemon but hidden behind the row.
     expect(
       await cancelAgainstRunLog([
         ['setup', 'manual-run', { status: 'success', lifecycle: 'setup' }],
@@ -1186,14 +1266,11 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
       { projectId: 'workspace', worktreeId: 'worktree' },
       (tracking) => tracking.invocation === 'automatic-setup',
     );
-    // Aborted, its send is fenced; never started, it is not reported.
     expect(sending.signal.aborted).toBe(true);
     expect(stopped).toEqual([]);
   });
 
   it('a setup cancel drains a setup key whose logged row is a run of this process, through the real sweep', async () => {
-    // The route is mocked above; this row loads it for real, with only main's
-    // daemon session faked, so the sweep's own row filter runs.
     const route = jest.requireActual<typeof DaemonScriptRoute>(
       '../../lib/daemon-script-route',
     );
@@ -1259,7 +1336,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
         ],
       });
     const release: { drain?: () => void } = {};
-    // `setup` refuses at once; `before-setup` is still exiting.
     mockDaemonSession.answer = (params): Promise<unknown> =>
       typeof params === 'object' &&
       params !== null &&
@@ -1295,10 +1371,11 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
     }
   });
 
-  describe('a setup cancel asks the daemon first on macOS, through the real route (CAN-4737)', () => {
+  describe('a setup cancel asks the daemon first on macOS, Linux and Windows, through the real route (CAN-4737)', () => {
+    const platforms = ['darwin', 'linux', 'win32'] as const;
     const target = { workspaceId: 'workspace', worktreeId: 'worktree' };
     const drained = [{ scope: target, scriptKey: 'setup', drain: true }];
-    async function cancelOn(platform: PlatformOperatingSystem): Promise<void> {
+    async function cancelOn(platform?: PlatformOperatingSystem): Promise<void> {
       const route = jest.requireActual<typeof DaemonScriptRoute>(
         '../../lib/daemon-script-route',
       );
@@ -1327,51 +1404,89 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
       }
     }
     afterEach(() => {
+      mockPlatform.unknown = undefined;
+      mockDaemonSession.connect = (): void => undefined;
       mockDaemonSession.setupAnswer = (): Promise<unknown> =>
         Promise.resolve({});
     });
 
-    it('sends the worktree to the daemon before the per-key sweep', async () => {
-      const drainsBefore: number[] = [];
-      mockDaemonSession.setupAnswer = (): Promise<unknown> => {
-        drainsBefore.push(mockDaemonSession.cancels.length);
-        return Promise.resolve({});
-      };
-      const sentAfter = Date.now();
-      await cancelOn('darwin');
-      expect(mockDaemonSession.setupCancels).toEqual([target]);
-      // The daemon gets main's deadline, so it never drains after the fence drops.
-      const [options] = mockDaemonSession.setupCancelOptions;
-      const deadlineAt =
-        typeof options === 'object' &&
-        options !== null &&
-        'metadata' in options &&
-        typeof options.metadata === 'object' &&
-        options.metadata !== null &&
-        'deadlineAt' in options.metadata &&
-        typeof options.metadata.deadlineAt === 'string'
-          ? Date.parse(options.metadata.deadlineAt)
-          : Number.NaN;
-      expect(deadlineAt).toBeGreaterThan(sentAfter);
-      expect(deadlineAt).toBeLessThanOrEqual(Date.now() + 10_000);
-      expect(drainsBefore).toEqual([0]);
-      expect(mockDaemonSession.cancels).toEqual(drained);
-    });
-
-    it('still drains the run by key when the daemon refuses the setup cancel', async () => {
-      mockDaemonSession.setupAnswer = (): Promise<unknown> =>
-        Promise.reject(new Error('refused'));
-      await cancelOn('darwin');
-      expect(mockDaemonSession.setupCancels).toEqual([target]);
-      expect(mockDaemonSession.cancels).toEqual(drained);
-    });
-
-    it.each(['linux', 'win32'] as const)(
-      'sends no setup cancel on %s, where lifecycle runs stay in process, and still drains by key',
+    it.each(platforms)(
+      'sends the worktree to the daemon before the per-key sweep on %s',
       async (platform) => {
+        const drainsBefore: number[] = [];
+        mockDaemonSession.setupAnswer = (): Promise<unknown> => {
+          drainsBefore.push(mockDaemonSession.cancels.length);
+          return Promise.resolve({});
+        };
+        const sentAfter = Date.now();
+        await cancelOn(platform);
+        expect(mockDaemonSession.setupCancels).toEqual([target]);
+        const [options] = mockDaemonSession.setupCancelOptions;
+        const deadlineAt =
+          typeof options === 'object' &&
+          options !== null &&
+          'metadata' in options &&
+          typeof options.metadata === 'object' &&
+          options.metadata !== null &&
+          'deadlineAt' in options.metadata &&
+          typeof options.metadata.deadlineAt === 'string'
+            ? Date.parse(options.metadata.deadlineAt)
+            : Number.NaN;
+        expect(deadlineAt).toBeGreaterThan(sentAfter);
+        expect(deadlineAt).toBeLessThanOrEqual(Date.now() + 10_000);
+        expect(drainsBefore).toEqual([0]);
+        expect(mockDaemonSession.cancels).toEqual(drained);
+      },
+    );
+
+    it.each(platforms)(
+      'still drains the run by key on %s when the daemon refuses the setup cancel',
+      async (platform) => {
+        mockDaemonSession.setupAnswer = (): Promise<unknown> =>
+          Promise.reject(new Error('refused'));
+        await cancelOn(platform);
+        expect(mockDaemonSession.setupCancels).toEqual([target]);
+        expect(mockDaemonSession.cancels).toEqual(drained);
+      },
+    );
+
+    it('sends nothing to the daemon on an unknown platform', async () => {
+      mockPlatform.unknown = true;
+      await cancelOn();
+      expect(mockDaemonSession.setupCancels).toEqual([]);
+      expect(mockDaemonSession.cancels).toEqual([]);
+    });
+
+    it.each(platforms)(
+      'sends no setup cancel on %s while the daemon is latched, and still drains by key',
+      async (platform) => {
+        jest
+          .spyOn(getElectronDaemonHealth(), 'isLatched')
+          .mockReturnValue(true);
         await cancelOn(platform);
         expect(mockDaemonSession.setupCancels).toEqual([]);
         expect(mockDaemonSession.cancels).toEqual(drained);
+      },
+    );
+
+    it.each(platforms)(
+      'finishes without an error on %s when the daemon cannot be reached',
+      async (platform) => {
+        jest
+          .spyOn(getElectronDaemonHealth(), 'noteFallback')
+          .mockImplementation(() => undefined);
+        const asked: string[] = [];
+        mockDaemonSession.connect = (clientInstanceId): void => {
+          asked.push(clientInstanceId);
+          throw markUnreachable(
+            new Error('The daemon connection was lost.'),
+            'connection_lost',
+          );
+        };
+        await expect(cancelOn(platform)).resolves.toBeUndefined();
+        expect(asked).toContain('electron-main:worktree-setup-cancel');
+        expect(mockDaemonSession.setupCancels).toEqual([]);
+        expect(mockDaemonSession.cancels).toEqual([]);
       },
     );
   });
@@ -1382,8 +1497,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
         '../../lib/daemon-script-route',
       );
     let releaseDrain = (): void => undefined;
-    // Bounded below Jest's timeout, so a failed row's wait cannot resume
-    // against a later row's mocks.
     async function until(done: () => boolean): Promise<void> {
       const deadline = Date.now() + 2_000;
       while (!done()) {
@@ -1430,9 +1543,7 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
       });
     }
     beforeEach(() => {
-      // Paths resolve under this test's root, not the host's data directory.
       process.env.CANOPY_DATA_DIR = join(mockRoot, 'data');
-      // The run logs and starts where the daemon's would, so it is sent.
       jest
         .spyOn(paths, 'resolveScriptRunDir')
         .mockImplementation((workspaceId, worktreeId) =>
@@ -1445,7 +1556,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
           ),
         );
       mockDaemonSession.place = join(mockRoot, 'checkout');
-      // A running setup row, whose drain stays pending until released.
       jest.spyOn(desktopScriptWorker, 'list').mockResolvedValue({
         runs: [{ execution: loggedRun('setup', 'automatic-setup'), lines: [] }],
       });
@@ -1475,7 +1585,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
         new Promise((resolve) => {
           gate.open = resolve;
         });
-      // Begun, its output stream opening, but not sent when the cancel starts.
       const status = send('setup', 'automatic-setup');
       await until(() => gate.open !== undefined);
       const cancel = cancelSetup();
@@ -1501,12 +1610,9 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
         streamOpened = true;
         return Promise.resolve();
       };
-      // The first session handed out after the stream opened is the send's.
       mockDaemonSession.connect = (): void => {
         if (streamOpened) caller.abort();
       };
-      // The abort also sends the run's cancel; it settles here, not in a
-      // later row.
       mockDaemonSession.answer = (): Promise<unknown> =>
         Promise.resolve({ stopped: [] });
       expect(
@@ -1522,7 +1628,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
       expect(await send('setup', 'automatic-setup', 'other')).toBe('success');
       releaseDrain();
       await cancel;
-      // Released with the sweep, the fence leaves the next setup run alone.
       expect(await send('setup', 'automatic-setup')).toBe('success');
       expect(mockDaemonSession.sent).toEqual([
         'lint-worktree',
@@ -1540,7 +1645,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
         streamOpened = true;
         return Promise.resolve();
       };
-      // The first session asked for after the stream opened is the send's.
       mockDaemonSession.connect = (): void => {
         if (streamOpened)
           throw markUnreachable(
@@ -1553,7 +1657,6 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
         'setup',
         'automatic-setup',
       );
-      // The 30 s run-log poll that follows a sent run never ran.
       expect(Date.now() - started).toBeLessThan(10_000);
       expect(mockDaemonSession.sent).toEqual([]);
       expect(servedByDaemon).toBe(false);
@@ -1589,16 +1692,11 @@ describe('lifecycle script runs on the daemon (CAN-4737)', () => {
       expect(result.status).toBe('cancelled');
       expect(servedByDaemon).toBe(false);
       expect(mockDaemonSession.sent).toEqual([]);
-      // Not handed to this process's worker, so no run log replaces the last.
       expect(inProcess).not.toHaveBeenCalled();
     });
   });
 });
 
-// CAN-9913 (Ruling 17:00 UK Dec 11, option b): a window's or the renderer
-// relay's script run read, clear or definition read on a selected host fails
-// closed as `unavailable` when the daemon is latched or can't be reached, and
-// nothing runs in process. Other callers keep Electron main's own path.
 describe('window script reads and clears fail closed without the daemon (CAN-9913)', () => {
   const scope = { workspaceId: 'workspace', worktreeId: 'worktree' };
   const windowCaller: CanopyCallerDescriptor = {
@@ -1619,7 +1717,6 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
     clientInstanceId: 'desktop-core',
   };
   type Caller = CanopyCallerDescriptor;
-  /** The route counters each operation of {@link reads} records. */
   const counterOf: Record<string, string> = {
     'worker.script.execution.list': 'scripts.list',
     'worker.script.execution.get': 'scripts.get',
@@ -1631,7 +1728,6 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
   function routeCount(key: string): number {
     return snapshotWorkCounters().route[key] ?? 0;
   }
-  /** A handler may answer synchronously; this always settles as a promise. */
   const settle = (call: () => unknown): Promise<unknown> =>
     Promise.resolve().then(call);
   function context(
@@ -1653,6 +1749,8 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
   let adapter: ReturnType<typeof createWorkerScriptAdapter>;
   let hostCalls: string[];
   let definitions: ReturnType<typeof createCoreScriptDefinitionsAdapter>;
+  let claimOwner: () => Promise<void>;
+  let claims: number;
   const sessionLost = (): void => {
     throw markUnreachable(
       new Error('The daemon connection was lost.'),
@@ -1661,7 +1759,6 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
   };
   beforeEach(() => {
     process.env.CANOPY_DATA_DIR = join(mockRoot, 'data');
-    // The run logs are where the daemon keeps them, so the reads select it.
     jest
       .spyOn(paths, 'resolveScriptRunDir')
       .mockImplementation((workspaceId, worktreeId) =>
@@ -1676,6 +1773,18 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
     jest
       .spyOn(getElectronDaemonHealth(), 'noteFallback')
       .mockImplementation(() => undefined);
+    claims = 0;
+    claimOwner = (): Promise<void> =>
+      Promise.reject(new Error('The daemon refused the claim.'));
+    jest
+      .spyOn(daemonOwner, 'getDaemonOwnerSession')
+      .mockImplementation(async () => {
+        claims += 1;
+        await claimOwner();
+        return {} as unknown as Awaited<
+          ReturnType<typeof daemonOwner.getDaemonOwnerSession>
+        >;
+      });
     inProcessLoads = 0;
     adapter = createWorkerScriptAdapter(() => {
       inProcessLoads += 1;
@@ -1856,8 +1965,6 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
     mockDaemonSession.connect = (): void => undefined;
     mockDaemonSession.cancels = [];
     mockDaemonSession.instructionOptions = [];
-    // The first send's reply is lost: that loss is the answer, with nothing
-    // cleared in process, and the retry sends the same derived key.
     let replies = 0;
     mockDaemonSession.answer = (): Promise<unknown> =>
       replies++ === 0
@@ -2119,8 +2226,6 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
         expectedRevision: 3,
       },
     ]);
-    // Project writes keep the raw caller key (matching core.workspace.scripts.update);
-    // workspace-root and workspace-repo writes keep the principal-bound key.
     await expect(
       definitions.instructions['core.script.definition.upsert'](
         {
@@ -2203,8 +2308,6 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
         settings: { ...stored },
         revision,
       };
-      // Client B concurrently adds `fromB`, edits `untouched`, and deletes
-      // `deletedByB` right after Client A's initial base read.
       if (!clientBMutated) {
         clientBMutated = true;
         stored.fromB = 'echo b';
@@ -2262,6 +2365,275 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
       untouched: 'echo v-from-b',
       fromA: 'echo a',
       fromB: 'echo b',
+    });
+  });
+
+  it('a script save the daemon refuses because the app is not its proven desktop asks for a restart, with nothing saved in process', async () => {
+    mockPlatform.value = 'darwin';
+    const { CanopyClientError } = await import('@canopy/core-client');
+    mockDaemonSession.connect = (): void => undefined;
+    const target = { kind: 'project' as const, workspaceId: 'workspace' };
+    for (const kind of [
+      'capability_unavailable',
+      'permission_denied',
+    ] as const) {
+      mockDaemonSession.query = (): Promise<unknown> =>
+        Promise.resolve({
+          definitions: [],
+          settings: { old: 'echo old' },
+          revision: 0,
+        });
+      mockDaemonSession.answer = (): Promise<unknown> =>
+        Promise.reject(
+          new CanopyClientError({
+            kind,
+            message: 'Not available on this connection.',
+            retry: { kind: 'never' },
+          }),
+        );
+      for (const save of [
+        (): unknown =>
+          saveProjectScripts(runtime, windowCaller, {
+            projectId: 'workspace',
+            scripts: { old: 'echo old', dev: 'echo dev' },
+          }),
+        (): unknown =>
+          definitions.instructions['core.script.definition.delete'](
+            { target, name: 'old' },
+            context(windowCaller, `refused-delete-${kind}`),
+          ),
+      ]) {
+        const error: unknown = await settle(save).then(
+          () => null,
+          (reason: unknown) => reason,
+        );
+        expect(error).toMatchObject({
+          message: expect.stringContaining('Restart the app') as unknown,
+        });
+        const failure = readIpcOperationFailure(error);
+        expect(
+          failure && operationFailurePresentation(failure)?.appErrorCode,
+        ).toBe('external.background_service_unavailable');
+      }
+    }
+    expect(hostCalls).toEqual([]);
+  });
+
+  describe('a script change on a connection opened before the app claimed the daemon', () => {
+    const target = { kind: 'project' as const, workspaceId: 'workspace' };
+    const upsert = (key: string): Promise<unknown> =>
+      settle(() =>
+        definitions.instructions['core.script.definition.upsert'](
+          { target, name: 'dev', value: 'echo dev' },
+          context(windowCaller, key),
+        ),
+      );
+    const remove = (key: string): Promise<unknown> =>
+      settle(() =>
+        definitions.instructions['core.script.definition.delete'](
+          { target, name: 'dev' },
+          context(windowCaller, key),
+        ),
+      );
+    const refusalOf = (change: Promise<unknown>): Promise<unknown> =>
+      change.then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+    const expectRestart = (error: unknown): void => {
+      expect(error).toMatchObject({
+        message: expect.stringContaining('Restart the app') as unknown,
+      });
+    };
+    const sentKeys = (): unknown[] =>
+      mockDaemonSession.instructionOptions.map((options) =>
+        typeof options === 'object' && options !== null && 'metadata' in options
+          ? options.metadata
+          : undefined,
+      );
+    const keys = (...names: string[]): unknown[] =>
+      names.map((idempotencyKey) => ({ idempotencyKey }));
+    const turn = (): Promise<void> =>
+      new Promise((resolve) => setImmediate(resolve));
+    let peers: MockDaemonPeers;
+
+    beforeEach(() => {
+      mockPlatform.value = 'darwin';
+      peers = {
+        claimed: false,
+        open: new Map(),
+        replaced: [],
+        busy: [],
+        waited: [],
+      };
+      mockDaemonSession.peers = peers;
+      mockDaemonSession.connect = (): void => undefined;
+      mockDaemonSession.instructionOptions = [];
+      mockDaemonSession.answer = (): Promise<unknown> =>
+        Promise.resolve({ name: 'dev' });
+      claimOwner = (): Promise<void> => {
+        peers.claimed = true;
+        return Promise.resolve();
+      };
+    });
+    afterEach(() => {
+      mockDaemonSession.peers = undefined;
+    });
+
+    it.each([
+      ['darwin', 'save'],
+      ['darwin', 'delete'],
+      ['linux', 'save'],
+      ['linux', 'delete'],
+      ['win32', 'save'],
+      ['win32', 'delete'],
+    ] as const)(
+      'on %s, claims the daemon and sends a refused %s once more with the same key',
+      async (platform, change) => {
+        mockPlatform.value = platform;
+        await expect(
+          change === 'save' ? upsert('key') : remove('key'),
+        ).resolves.toEqual({ name: 'dev' });
+        expect(sentKeys()).toEqual(keys('key', 'key'));
+        expect(claims).toBe(1);
+        expect(peers.replaced).toHaveLength(1);
+        expect(hostCalls).toEqual([]);
+
+        await expect(remove('later')).resolves.toEqual({ name: 'dev' });
+        expect(sentKeys()).toEqual(keys('key', 'key', 'later'));
+        expect(claims).toBe(1);
+      },
+    );
+
+    it('asks for a restart when the claim fails, with nothing resent or saved in process', async () => {
+      claimOwner = (): Promise<void> =>
+        Promise.reject(new Error('The daemon refused the claim.'));
+      expectRestart(await refusalOf(upsert('save')));
+      expectRestart(await refusalOf(remove('delete')));
+      expect(sentKeys()).toEqual(keys('save', 'delete'));
+      expect(peers.replaced).toEqual([]);
+      expect(hostCalls).toEqual([]);
+    });
+
+    it('asks for a restart when the claim takes too long', async () => {
+      jest.useFakeTimers({
+        doNotFake: ['queueMicrotask', 'nextTick', 'setImmediate'],
+      });
+      try {
+        claimOwner = (): Promise<void> => new Promise(() => undefined);
+        const refused = refusalOf(upsert('key'));
+        for (let turns = 0; claims === 0 && turns < 1_000; turns += 1)
+          await turn();
+        expect(claims).toBe(1);
+        await jest.advanceTimersByTimeAsync(10_000);
+        expectRestart(await refused);
+      } finally {
+        jest.useRealTimers();
+      }
+      expect(sentKeys()).toEqual(keys('key'));
+      expect(hostCalls).toEqual([]);
+    });
+
+    it('asks for a restart after a second refusal, with no third try', async () => {
+      claimOwner = (): Promise<void> => Promise.resolve();
+      expectRestart(await refusalOf(upsert('key')));
+      expect(sentKeys()).toEqual(keys('key', 'key'));
+      expect(claims).toBe(1);
+      expect(hostCalls).toEqual([]);
+    });
+
+    it('never resends after any other failure', async () => {
+      peers.claimed = true;
+      const failures = [
+        new CanopyClientError({
+          kind: 'conflict',
+          code: 'core.script.revisionConflict',
+          message: 'Revision conflict.',
+          retry: { kind: 'after_refresh', resource: 'core.workspace.get' },
+        }),
+        new CanopyClientError({
+          kind: 'permission_denied',
+          code: 'core.script.readOnly',
+          message: 'Read only.',
+          retry: { kind: 'never' },
+        }),
+        new CanopyClientError({
+          kind: 'deadline_exceeded',
+          message: 'The request timed out.',
+          retry: { kind: 'same_idempotency_key' },
+        }),
+        markUnreachable(
+          new CanopyClientError({
+            kind: 'unavailable',
+            message: 'The daemon connection was lost.',
+            retry: { kind: 'same_idempotency_key' },
+          }),
+          'connection_lost',
+        ),
+      ];
+      for (const [index, failure] of failures.entries()) {
+        mockDaemonSession.instructionOptions = [];
+        mockDaemonSession.answer = (): Promise<unknown> =>
+          Promise.reject(failure);
+        expect(await refusalOf(upsert(`key-${index}`))).toMatchObject({
+          message: failure.message,
+        });
+        expect(sentKeys()).toEqual(keys(`key-${index}`));
+      }
+      expect(claims).toBe(0);
+      expect(hostCalls).toEqual([]);
+    });
+
+    it('shares one claim between changes refused at the same time', async () => {
+      let finishClaim = (): void => undefined;
+      claimOwner = (): Promise<void> =>
+        new Promise((resolve) => {
+          finishClaim = (): void => {
+            peers.claimed = true;
+            resolve();
+          };
+        });
+      const changes = [upsert('one'), remove('two')];
+      for (
+        let turns = 0;
+        (claims === 0 || sentKeys().length < 2) && turns < 1_000;
+        turns += 1
+      )
+        await turn();
+      await turn();
+      finishClaim();
+      await expect(Promise.all(changes)).resolves.toEqual([
+        { name: 'dev' },
+        { name: 'dev' },
+      ]);
+      expect(claims).toBe(1);
+      expect(peers.replaced).toHaveLength(1);
+      expect(sentKeys()).toHaveLength(4);
+      expect(sentKeys()).toEqual(
+        expect.arrayContaining(keys('one', 'one', 'two', 'two')),
+      );
+    });
+
+    it('waits for calls on the old connection to finish before replacing it', async () => {
+      const inUse = new CanopyClientError({
+        kind: 'cancelled',
+        message: 'The shared session is in use; retry.',
+        retry: { kind: 'never' },
+      });
+      peers.busy = [inUse];
+      await expect(upsert('key')).resolves.toEqual({ name: 'dev' });
+      expect(peers.waited).toEqual([inUse]);
+      expect(sentKeys()).toEqual(keys('key', 'key'));
+    });
+
+    it('leaves the connection that carries running scripts open', async () => {
+      await mockRealScriptRoute().daemonScriptSession();
+      const running = peers.open.get('electron-main:scripts');
+      expect(running).toBeDefined();
+      await expect(upsert('key')).resolves.toEqual({ name: 'dev' });
+      expect(peers.replaced).toHaveLength(1);
+      expect(peers.replaced).not.toContain('electron-main:scripts');
+      expect(peers.open.get('electron-main:scripts')).toBe(running);
     });
   });
 
@@ -2324,10 +2696,6 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
     expect(scriptRunHistoryCaller(relayCaller)).toBeUndefined();
   });
 
-  // The window's run history IPC reads: script:load-worktree-runs
-  // (IPC_CHANNELS.scriptLoadWorktreeRuns, worker.script.execution.list) and
-  // script:read-run-log (IPC_CHANNELS.scriptReadRunLog,
-  // worker.script.execution.get), and script:source-info.
   it('through the desktop dispatcher, a window history or source-info read during an outage presents as the background service unavailable', async () => {
     mockPlatform.value = 'win32';
     const reader = scriptRunHistoryCaller(windowCaller);
@@ -2566,7 +2934,6 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
     });
 
     try {
-      // Daemon is unreachable (default in this describe block), so history fails closed.
       await expect(
         invokeAs(IPC_CHANNELS.scriptLoadWorktreeRuns, sender, {
           projectId: 'workspace',
@@ -2574,13 +2941,10 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
         }),
       ).rejects.toThrow();
 
-      // Bulk Stop with empty window store must still cancel main-only live runs
-      // in this worktree, while leaving other worktrees untouched.
       await stopWorktreeScripts('workspace', 'worktree');
       expect(stoppedKeys).toContain('main-only');
       expect(otherStoppedKeys).toEqual([]);
 
-      // Untrusted senders and Remote Control bridges cannot invoke bulk stop via empty scriptKey.
       await expect(
         invokeAs(IPC_CHANNELS.scriptStop, untrustedSender, {
           projectId: 'workspace',
@@ -2672,7 +3036,6 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
         useScriptsStore.getState().loadWorktreeRuns('workspace', 'worktree'),
       ).rejects.toThrow();
 
-      // Cached run is preserved and unavailable failure is surfaced.
       expect(
         useScriptsStore.getState().runs['workspace/worktree']?.['cached'],
       ).toBeDefined();
@@ -2688,7 +3051,6 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
         code: 'external.background_service_unavailable',
       });
 
-      // Daemon recovers: re-hydrating loads history and clears the error.
       mockDaemonSession.connect = (): void => undefined;
       mockDaemonSession.query = (): Promise<unknown> =>
         Promise.resolve({
@@ -2724,9 +3086,6 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
         ).historyErrors?.['workspace/worktree'],
       ).toBeUndefined();
 
-      // Now exercise startScriptRunsHydration: timed retries + recovery listener
-      // automatically re-hydrate once the daemon comes back, with no app-error
-      // spam for the outage, and cleanup unsubscribes.
       const { startScriptRunsHydration } =
         await import('../../../renderer/src/components/activity/script-runs-hydration');
       const reportSpy = jest.spyOn(
@@ -2781,7 +3140,6 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
       expect(reportSpy).not.toHaveBeenCalled();
       expect(onRecovered).toBeDefined();
 
-      // Daemon recovers and signals background-service status ok.
       mockDaemonSession.connect = (): void => undefined;
       onRecovered?.();
       await new Promise((resolve) => setTimeout(resolve, 25));
@@ -2809,13 +3167,9 @@ describe('window script reads and clears fail closed without the daemon (CAN-991
   }, 15_000);
 });
 
-// CAN-10295: the daemon's environments copy, seeded from main's file, serves
-// what main serves (the success path; main serves its default on a failure).
 describe('the daemon environments copy matches main (CAN-10295)', () => {
   const fixturePath = (): string =>
     join(mockRoot, 'fixtures', 'environments.json');
-  // The suite's safeStorage is an identity cipher, so `encryptedVariables`
-  // is the base64 of the JSON; one environment is stored encrypted.
   const persist = (data: typeof config): void => {
     writeFileSync(
       fixturePath(),
@@ -2880,7 +3234,6 @@ describe('the daemon environments copy matches main (CAN-10295)', () => {
     });
     return data;
   };
-  /** The daemon's injector over a copy holding exactly what main seeds. */
   const daemonCopy = async (): Promise<UserEnvironmentInjectorPort> => {
     const seed = await readUserEnvironmentSeed();
     if (seed.kind !== 'seed') throw new Error('No seed');
@@ -2889,7 +3242,6 @@ describe('the daemon environments copy matches main (CAN-10295)', () => {
         legacyPatCiphertextGeneration(readFileSync(fixturePath())),
       );
     const refused = { kind: 'blocked', reason: 'denied' } as const;
-    // The copy is bound to the generation the seed was read at.
     const bound = seed.generation;
     const authority: VaultFamilyAuthority = {
       resolve: () =>
@@ -2913,7 +3265,6 @@ describe('the daemon environments copy matches main (CAN-10295)', () => {
     await vault.injector.prime();
     return vault.injector;
   };
-  /** Main's injection, as every spawn takes it, limited to the fixture's keys. */
   const mainInjection = (
     request: Parameters<UserEnvironmentInjectorPort['inject']>[0],
   ): Record<string, unknown> => {
@@ -2991,7 +3342,6 @@ describe('the daemon environments copy matches main (CAN-10295)', () => {
     for (const text of [
       '{"version":2,',
       JSON.stringify({ version: 1 }),
-      // An encrypted entry that doesn't decode to a list.
       JSON.stringify({
         version: 2,
         data: {
@@ -3033,13 +3383,11 @@ describe('the daemon environments copy matches main (CAN-10295)', () => {
       kind: 'refused',
       reason: 'tooLarge',
     });
-    // Counted by reason and size bucket only.
     expect(count('unreadable:under-64k')).toBe(3);
     expect(count('unreadable:unknown')).toBe(1);
     expect(count('tooLarge:over-limit')).toBe(1);
     for (const key of userEnvironmentSeedRefusalCounts().keys())
       expect(key).toMatch(/^(tooLarge|unreadable):[a-z0-9-]+$/);
-    // Plaintext as written: the seed is the whole document, values included.
     config = fixture();
     persist(config);
     const seed = await readUserEnvironmentSeed();
@@ -3051,8 +3399,6 @@ describe('the daemon environments copy matches main (CAN-10295)', () => {
   });
 });
 
-// CAN-5865 q-11 route B (L10b): the route's sealed family entry and the
-// Windows device-key seed source, and (L10c) the builds whose sender is on.
 describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', () => {
   const MIRROR = 'remote-control-device-key.mirror';
   const GENERATION = 'c'.repeat(64);
@@ -3132,7 +3478,6 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
     sealedKeys.length = 0;
   });
   afterEach(() => {
-    // Whatever was read, sealed or not, is zero-filled.
     for (const key of sealedKeys)
       expect(key.every((byte) => byte === 0)).toBe(true);
     for (const { params } of sent)
@@ -3175,7 +3520,6 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
     let current: DaemonCredentialClient = new FakeClient(true);
     const readKeys: Uint8Array[] = [];
     await seeded([sessionOf(() => current)], async () => {
-      // A recovery replaced the lease's client while the key was read.
       current = new FakeClient(false);
       const read = await keyRead();
       if (read.kind === 'seed') readKeys.push(read.key);
@@ -3183,13 +3527,11 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
     });
     expect(sent).toEqual([]);
     expect(sealedKeys).toEqual([]);
-    // The key read for nothing is zero-filled too.
     expect(readKeys.length).toBeGreaterThan(0);
     for (const key of readKeys)
       expect(key.every((byte) => byte === 0)).toBe(true);
   });
 
-  // A reversible stand-in for safeStorage.
   const secretStorage: SecretStoragePolicy = {
     getStatus: () => ({ state: 'secure', backend: 'test' }),
     isWriteAvailable: () => true,
@@ -3214,7 +3556,6 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
           deviceIdRecord: { enabled, path: recordPath },
         });
       expect(await source(true).read()).toEqual({ kind: 'none' });
-      // Whether the record was there when the re-seed was asked for.
       const written = jest.fn((): boolean => existsSync(recordPath));
       const store = new RemoteAccessStore({
         settingsPath: join(directory, 'remote-control.json'),
@@ -3223,8 +3564,6 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
         onIdentityWritten: written,
       });
       const identity = await store.identity();
-      // A new key re-seeds once. Loading a saved one re-seeds only after it
-      // rewrote the record, which can refuse a seed in flight.
       expect(written).toHaveBeenCalledTimes(1);
       await new RemoteAccessStore({
         settingsPath: join(directory, 'remote-control.json'),
@@ -3243,8 +3582,6 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
       expect(written).toHaveBeenCalledTimes(2);
       expect(written).toHaveLastReturnedWith(true);
       const bytes = readFileSync(identityPath);
-      // The file ends in a newline the text reader trims: only the raw bytes
-      // match the daemon's generation.
       expect(bytes.at(-1)).toBe(0x0a);
       const read = await source(true).read();
       expect(read).toEqual({
@@ -3262,8 +3599,6 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
         deviceId: identity.deviceId,
         publicKey: identity.publicKey,
       });
-      // What the daemon's mirror family checks it against: the generation
-      // reader over the same file, and the device ID in the record.
       const daemonIdentity = { brandId: 'canopy', build: 'development' };
       await expect(
         createLegacyPatGenerationReader({
@@ -3277,7 +3612,6 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
       expect(
         read.kind === 'seed' && deriveRemoteControlDeviceId(read.key),
       ).toBe(identity.deviceId);
-      // Without the record, the key stays home.
       rmSync(recordPath);
       expect(await source(false).read()).toEqual({ kind: 'none' });
     } finally {
@@ -3285,10 +3619,8 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
     }
   });
 
-  // L10c: the bundled flavor and the binary's architecture turn the sender
-  // on; only internal x64 passed the signed run on the Windows runner. The
-  // production route proves it: only there does a saved key go out sealed.
   const off = { sender: false, sealed: false, record: false };
+  const senderOnly = { sender: true, sealed: false, record: false };
   it.each<
     [
       BrandBuildIdentity['build'] | 'unreadable',
@@ -3299,11 +3631,11 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
   >([
     ['internal', 'x64', 'win32', { sender: true, sealed: true, record: true }],
     ['internal', 'arm64', 'win32', off],
-    ['rc', 'x64', 'win32', off],
-    ['stable', 'x64', 'win32', off],
+    ['rc', 'x64', 'win32', senderOnly],
+    ['stable', 'x64', 'win32', senderOnly],
+    ['stable', 'arm64', 'win32', off],
     ['dev', 'x64', 'win32', off],
     ['unreadable', 'x64', 'win32', off],
-    // macOS keeps its B3 record and never seeds.
     [
       'internal',
       'x64',
@@ -3317,7 +3649,6 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
       Object.defineProperty(process, 'arch', { value: arch });
       const directory = mkdtempSync(join(tmpdir(), 'device-key-sender-'));
       try {
-        // A saved key, as Remote Control writes it.
         await new RemoteAccessStore({
           settingsPath: join(directory, 'remote-control.json'),
           identityPath: join(directory, 'remote-control-identity.key'),
@@ -3353,7 +3684,6 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
           const { daemonCredentialRoute } = jest.requireActual<
             typeof DaemonCredentialRouteModule
           >('../daemon-credential-route');
-          // Not active through the attach seed, so only the mirror's seed sends.
           const lease = { state: 'pending' };
           daemonCredentialRoute.observe({
             signal: new AbortController().signal,
@@ -3372,7 +3702,6 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
             ),
             record: store.REMOTE_CONTROL_DEVICE_ID_RECORD.enabled,
           }).toEqual(expected);
-          // Every send is the mirror's seal.
           expect(sent).toHaveLength(expected.sealed ? 1 : 0);
         });
       } finally {
@@ -3387,9 +3716,6 @@ describe('the sealed device-key seed reaches only a proven daemon (CAN-5865)', (
   );
 });
 
-// CAN-10549 (WF-1b): the workflow data keys' sealed seed. The route seals
-// only to a proven daemon, logs a conflict by code only, and never blocks;
-// main seeds once after it installs keys, and its reader never creates them.
 describe('the sealed workflow data keys seed (CAN-10549)', () => {
   const WORKFLOW = 'workflow-vault-keys';
   const GENERATION = 'd'.repeat(64);
@@ -3480,7 +3806,11 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
     warnSpy?.mockRestore();
     for (const key of sealedKeys)
       expect(key.every((byte) => byte === 0)).toBe(true);
-    const visible = inspect([sent, warned], { depth: null });
+    const visible = inspect([sent, warned], {
+      depth: null,
+      maxArrayLength: null,
+      maxStringLength: null,
+    });
     for (const form of secretForms) expect(visible).not.toContain(form);
   });
 
@@ -3493,7 +3823,6 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
     await route.seedFamily(WORKFLOW);
     expect(read).not.toHaveBeenCalled();
     expect(sent).toEqual([]);
-    // Attaching seeds it, and so does a seed after main installs keys.
     route.observe(sessionOf(new FakeClient(true)));
     await route.seedFamily(WORKFLOW);
     expect(sent.length).toBeGreaterThan(0);
@@ -3542,7 +3871,6 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
   });
 
   it.each([
-    // [host, this leg's switch, the device key's switch, joins the route]
     ['darwin', false, false, false],
     ['darwin', false, true, false],
     ['darwin', true, false, true],
@@ -3573,7 +3901,6 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
         const { daemonCredentialRoute } = jest.requireActual<
           typeof DaemonCredentialRouteModule
         >('../daemon-credential-route');
-        // The daemon host asks for the server proof on this same condition.
         const { asksSpawnServerProof } = jest.requireActual<
           typeof SpawnSeedServerProofModule
         >('../spawn-seed-server-proof');
@@ -3586,14 +3913,11 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
           lease,
         });
         try {
-          // One send path per row: the attach seed runs out while the lease is
-          // inactive, so only the awaited seedFamily below can send.
           await daemonCredentialRoute.seed();
           lease.state = 'active';
           await daemonCredentialRoute.seedFamily(WORKFLOW);
         } finally {
           attach.abort();
-          // Joins any seed still running, so no send outlives the row.
           await daemonCredentialRoute.seed();
         }
       });
@@ -3614,16 +3938,17 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
     },
   );
 
-  // CAN-10604: the macOS and Linux switch is on only in internal builds, on
-  // every architecture; an unreadable build identity keeps it off.
   it.each<
     [BrandBuildIdentity['build'] | 'unreadable', NodeJS.Architecture, boolean]
   >([
     ['internal', 'arm64', true],
     ['internal', 'x64', true],
-    ['rc', 'arm64', false],
-    ['stable', 'x64', false],
-    ['dev', 'arm64', false],
+    ['rc', 'arm64', true],
+    ['rc', 'x64', true],
+    ['stable', 'arm64', true],
+    ['stable', 'x64', true],
+    ['dev', 'arm64', true],
+    ['dev', 'x64', true],
     ['unreadable', 'x64', false],
   ])(
     'turns the workflow data keys sender on in a %s %s build: %s',
@@ -3651,6 +3976,113 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
     },
   );
 
+  it.each([
+    ['dev', false],
+    ['internal', true],
+    ['rc', true],
+    ['stable', true],
+  ] as const)(
+    'keeps the Copilot vault to release builds: %s build, %s',
+    (build, on) => {
+      try {
+        jest.isolateModules(() => {
+          jest.doMock('@canopy/core-runtime/node/build-identity', () => ({
+            compiledBuildIdentity: (brandId: string): BrandBuildIdentity => ({
+              brandId,
+              build,
+            }),
+          }));
+          const proof = jest.requireActual<typeof SpawnSeedServerProofModule>(
+            '../spawn-seed-server-proof',
+          );
+          for (const os of ['darwin', 'linux']) {
+            expect(proof.asksSpawnServerProof(os)).toBe(true);
+            expect(proof.sealsCopilotGrants(os)).toBe(on);
+          }
+        });
+      } finally {
+        jest.dontMock('@canopy/core-runtime/node/build-identity');
+      }
+    },
+  );
+
+  describe('the first workflow assistant chat', () => {
+    const commandId = 'first-workflow-chat';
+    const createChat = (
+      answer: () => Promise<unknown>,
+      handOver: () => Promise<void>,
+    ): Promise<unknown> => {
+      const created = daemonRoutedLifecycle('core.chat.create', {
+        projectId: PIPELINE_EDITOR_PROJECT_ID,
+        worktreeId: 'wf-01234567-89ab-4def-8123-456789abcdef',
+        commandId,
+        action: { type: 'chat.create_tab', tabId: 'chat-1', title: 'New chat' },
+        _meta: { idempotencyKey: commandId },
+      });
+      if (!created) throw new Error('Expected a daemon-served create');
+      const writes = daemonChatLifecycleWrites(
+        () =>
+          Promise.resolve({
+            signal: new AbortController().signal,
+            instruction: answer,
+          } as unknown as ElectronDaemonClient),
+        handOver,
+      );
+      return runAgentHostWrite({
+        operation: 'core.chat.create',
+        daemon: (attempt) => writes.write(created, attempt),
+      });
+    };
+
+    it('is created only once the daemon holds its keys', async () => {
+      let held = false;
+      reply = async (): Promise<unknown> => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        held = true;
+        return { family: WORKFLOW, outcome: 'committed' };
+      };
+      const route = createDaemonCredentialRoute({
+        familySeeds: [{ family: WORKFLOW, sealed: true, read: keyRead }],
+      });
+      route.observe(sessionOf(new FakeClient(true)));
+      await expect(
+        createChat(
+          () => Promise.resolve({ heldAtCreate: held }),
+          () => route.seedFamily(WORKFLOW),
+        ),
+      ).resolves.toEqual({ heldAtCreate: true });
+    });
+
+    it.each([
+      ['fails', (): Promise<void> => Promise.resolve()],
+      ['never ends', (): Promise<void> => new Promise(() => undefined)],
+    ])(
+      'is refused with the reason when the key hand-over %s',
+      async (_how, handOver) => {
+        const message =
+          "The keys for this workflow assistant's chats are not available yet.";
+        await expect(
+          createChat(
+            () =>
+              Promise.reject(
+                new CanopyClientError({
+                  kind: 'unavailable',
+                  message,
+                  details: { reason: 'secure_storage_unavailable' },
+                  retry: { kind: 'same_idempotency_key', delayMs: 1_000 },
+                }),
+              ),
+            handOver,
+          ),
+        ).rejects.toMatchObject({
+          name: 'CanopyClientError',
+          payload: { kind: 'unavailable', message },
+        });
+      },
+      15_000,
+    );
+  });
+
   it('seeds exactly once after main installs keys, never for keys it loads or another writer installed', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'workflow-keys-seed-'));
     try {
@@ -3669,7 +4101,6 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
           onKeysInstalled: installed,
         });
       const aad = { purpose: 'metadata', scopeId: 'wf-1' };
-      // Two storages race to install: one writes, the other reads its keys.
       const [first, second] = [storageOf(), storageOf()];
       const sealed = await Promise.all([
         first.seal('metadata', aad, 'one'),
@@ -3682,7 +4113,6 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
       await first.seal('metadata', aad, 'again');
       await storageOf().seal('metadata', aad, 'loaded');
       expect(installed).toHaveBeenCalledTimes(1);
-      // A throwing callback never fails main's install.
       rmSync(keysFilePath);
       const throwing = createWorkflowSealedStorage({
         keysFilePath,
@@ -3715,7 +4145,6 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
       });
       expect(await source.read()).toEqual({ kind: 'none' });
       expect(readdirSync(directory)).toEqual([]);
-      // Main's own formatting may differ; the seed is the canonical form.
       writeFileSync(
         keysFilePath,
         encryption.encrypt(JSON.stringify(JSON.parse(keyDocument), null, 2)),
@@ -3727,7 +4156,6 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
         generation: legacyPatCiphertextGeneration(bytes),
         key: Buffer.from(keyDocument),
       });
-      // The daemon's generation reader over the same file agrees.
       const daemonIdentity = { brandId: 'canopy', build: 'development' };
       await expect(
         createLegacyPatGenerationReader({
@@ -3736,7 +4164,6 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
         })(daemonIdentity),
       ).resolves.toBe(read.kind === 'seed' && read.generation);
       if (read.kind === 'seed') read.key.fill(0);
-      // Unreadable or undecodable files stay home; nothing is rewritten.
       for (const unreadable of [
         {
           ...encryption,
@@ -3760,9 +4187,600 @@ describe('the sealed workflow data keys seed (CAN-10549)', () => {
   });
 });
 
+describe('the MCP sign-in family seed: its deadline and secure-storage backoff (CAN-10922)', () => {
+  const FAMILY = 'mcp-oauth-tokens';
+  const GENERATION = 'd'.repeat(64);
+  const sent: { name: string; params: unknown }[] = [];
+  const COMMITTED = (): Promise<unknown> =>
+    Promise.resolve({ family: FAMILY, outcome: 'committed' });
+  let reply: () => Promise<unknown> = COMMITTED;
+
+  class FakeClient implements DaemonCredentialClient {
+    readonly signal = new AbortController().signal;
+    readonly manifest = { has: (): boolean => true };
+    instruction(
+      name: 'core.integration.credential.set',
+      params: CoreIntegrationCredentialSetParams,
+    ): Promise<CoreIntegrationCredentialResult>;
+    instruction(
+      name: 'core.integration.credential.clear',
+      params: CoreIntegrationCredentialClearParams,
+    ): Promise<CoreIntegrationCredentialResult>;
+    instruction(
+      name: 'core.vault.family.seed',
+      params: VaultFamilySeedParams,
+    ): Promise<VaultFamilySeedResult>;
+    instruction(name: string, params: unknown): Promise<unknown> {
+      sent.push({ name, params });
+      return reply();
+    }
+  }
+  const session = (): DaemonCredentialSession => ({
+    signal: new AbortController().signal,
+    client: new FakeClient(),
+    lease: { state: 'active' },
+  });
+  type Read = Awaited<ReturnType<typeof MCP_OAUTH_TOKENS_FAMILY_SEED.read>>;
+  const SEED: Read = { kind: 'seed', material: '{}', generation: GENERATION };
+  const RETRYABLE: Read = { kind: 'refused', reason: 'retryable' };
+  const reads = (...answers: Read[]): jest.Mock<Promise<Read>, []> => {
+    let next = 0;
+    return jest.fn((): Promise<Read> => {
+      const answer = answers[Math.min(next, answers.length - 1)];
+      next += 1;
+      return answer
+        ? Promise.resolve(answer)
+        : Promise.reject(new Error('No answer.'));
+    });
+  };
+  const daemonRefusal =
+    (code: `core.vault.family.${string}`): (() => Promise<unknown>) =>
+    () =>
+      Promise.reject(
+        new CanopyClientError({
+          kind: 'failed_precondition',
+          code,
+          message: 'The vault refused this seed.',
+          retry: { kind: 'never' },
+        }),
+      );
+  const storageUnavailable = daemonRefusal(
+    'core.vault.family.storageUnavailable',
+  );
+  const BACKOFF = { firstMs: 1000, maxMs: 3000, attempts: 3 } as const;
+  const flush = (): Promise<void> => jest.advanceTimersByTimeAsync(0);
+  const advance = (ms: number): Promise<void> =>
+    jest.advanceTimersByTimeAsync(ms);
+  let warned: unknown[][] = [];
+  let warnSpy: jest.SpyInstance | undefined;
+
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask', 'nextTick'] });
+    sent.length = 0;
+    reply = COMMITTED;
+    warned = [];
+    warnSpy = jest
+      .spyOn(log, 'warn')
+      .mockImplementation((...args: unknown[]): void => {
+        warned.push(args);
+      });
+  });
+  afterEach(() => {
+    warnSpy?.mockRestore();
+    jest.useRealTimers();
+  });
+
+  it("sends with the family's own deadline, the others with 2 s", async () => {
+    const timeout = jest.spyOn(AbortSignal, 'timeout');
+    try {
+      expect(MCP_OAUTH_TOKENS_FAMILY_SEED).toMatchObject({
+        family: FAMILY,
+        timeoutMs: 10_000,
+        backoff: { firstMs: 2000, maxMs: 60_000, attempts: 8 },
+      });
+      const route = createDaemonCredentialRoute({
+        familySeeds: [
+          { family: 'user-environment-secrets', read: reads(SEED) },
+          { ...MCP_OAUTH_TOKENS_FAMILY_SEED, read: reads(SEED) },
+        ],
+      });
+      route.observe(session());
+      await flush();
+      const seeded = (family: string): unknown => ({
+        name: 'core.vault.family.seed',
+        params: {
+          family,
+          generation: GENERATION,
+          material: '{}',
+          ifAbsent: true,
+        },
+      });
+      expect(sent).toEqual([
+        seeded('user-environment-secrets'),
+        seeded(FAMILY),
+      ]);
+      expect(timeout.mock.calls).toEqual([[2000], [10_000]]);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it("re-reads main's or the daemon's secure-storage failure on its backoff until it seeds", async () => {
+    const read = reads(RETRYABLE, SEED);
+    const route = createDaemonCredentialRoute({
+      familySeeds: [{ family: FAMILY, read, backoff: BACKOFF }],
+    });
+    reply = storageUnavailable;
+    route.observe(session());
+    await flush();
+    expect(read).toHaveBeenCalledTimes(1);
+    await advance(BACKOFF.firstMs - 1);
+    expect(read).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(sent).toHaveLength(1);
+    reply = COMMITTED;
+    await advance(2 * BACKOFF.firstMs - 1);
+    expect(read).toHaveBeenCalledTimes(2);
+    await advance(1);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(sent).toHaveLength(2);
+    await advance(600_000);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(jest.getTimerCount()).toBe(0);
+    expect(warned).toEqual([]);
+  });
+
+  it('stops after its retries, and an attach or a write starts it over', async () => {
+    const read = reads(RETRYABLE);
+    const route = createDaemonCredentialRoute({
+      familySeeds: [{ family: FAMILY, read, backoff: BACKOFF }],
+    });
+    route.observe(session());
+    await flush();
+    for (const [wait, count] of [
+      [1000, 2],
+      [2000, 3],
+      [3000, 4],
+    ] as const) {
+      await advance(wait - 1);
+      expect(read).toHaveBeenCalledTimes(count - 1);
+      await advance(1);
+      expect(read).toHaveBeenCalledTimes(count);
+    }
+    await advance(600_000);
+    expect(read).toHaveBeenCalledTimes(4);
+    expect(jest.getTimerCount()).toBe(0);
+    route.observe(session());
+    await flush();
+    await advance(6000);
+    expect(read).toHaveBeenCalledTimes(8);
+    route.observe(session());
+    await flush();
+    await advance(500);
+    await route.seedFamily(FAMILY);
+    expect(read).toHaveBeenCalledTimes(10);
+    await advance(999);
+    expect(read).toHaveBeenCalledTimes(10);
+    await advance(1);
+    expect(read).toHaveBeenCalledTimes(11);
+    expect(sent).toEqual([]);
+  });
+
+  it('retries nothing else: another refusal or error, no backoff, or no daemon', async () => {
+    const refused = (
+      reason: 'unreadable' | 'newerVersion' | 'tooLarge',
+    ): Read => ({ kind: 'refused', reason });
+    const cases: {
+      readonly read: jest.Mock<Promise<Read>, []>;
+      readonly backoff?: typeof BACKOFF;
+      readonly reply?: () => Promise<unknown>;
+    }[] = [
+      { read: reads(refused('unreadable')), backoff: BACKOFF },
+      { read: reads(refused('newerVersion')), backoff: BACKOFF },
+      { read: reads(refused('tooLarge')), backoff: BACKOFF },
+      { read: reads({ kind: 'absent' }), backoff: BACKOFF },
+      { read: reads(RETRYABLE) },
+      { read: reads(SEED), reply: storageUnavailable },
+      {
+        read: reads(SEED),
+        backoff: BACKOFF,
+        reply: daemonRefusal('core.vault.family.staleGeneration'),
+      },
+      {
+        read: reads(SEED),
+        backoff: BACKOFF,
+        reply: (): Promise<unknown> =>
+          Promise.reject(new Error('core.vault.family.storageUnavailable')),
+      },
+    ];
+    for (const { read, backoff, reply: answer } of cases) {
+      reply = answer ?? COMMITTED;
+      const route = createDaemonCredentialRoute({
+        familySeeds: [{ family: FAMILY, read, ...(backoff && { backoff }) }],
+      });
+      route.observe(session());
+      await flush();
+      await advance(600_000);
+      expect(read).toHaveBeenCalledTimes(1);
+    }
+    expect(jest.getTimerCount()).toBe(0);
+    expect(sent).toHaveLength(3);
+    expect(warned).toEqual(
+      ['unreadable', 'newerVersion', 'tooLarge'].map((reason) => [
+        '[daemon-credential-route] family seed not read',
+        { family: FAMILY, reason },
+      ]),
+    );
+    const read = reads(RETRYABLE);
+    const route = createDaemonCredentialRoute({
+      familySeeds: [{ family: FAMILY, read, backoff: BACKOFF }],
+    });
+    await route.seedFamily(FAMILY);
+    await advance(600_000);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("reports each unsealed family's attempt once a live session offered its seed, sent or refused, and none without one", async () => {
+    const attempted = jest.fn<undefined, [string]>();
+    const read = reads(RETRYABLE, SEED);
+    const route = createDaemonCredentialRoute({
+      familySeeds: [
+        { family: 'user-environment-secrets', read: reads({ kind: 'absent' }) },
+        { family: FAMILY, read, backoff: BACKOFF },
+      ],
+      onFamilyAttempted: attempted,
+    });
+    await route.seedFamily(FAMILY);
+    expect(attempted).not.toHaveBeenCalled();
+    route.observe(session());
+    await flush();
+    expect(attempted.mock.calls).toEqual([
+      ['user-environment-secrets'],
+      [FAMILY],
+    ]);
+    expect(sent).toEqual([]);
+    await advance(BACKOFF.firstMs);
+    expect(sent).toHaveLength(1);
+    expect(attempted.mock.calls).toEqual([
+      ['user-environment-secrets'],
+      [FAMILY],
+      [FAMILY],
+    ]);
+  });
+});
+
+describe("main's MCP sign-in seed carries every sign-in main holds into the daemon vault (CAN-10922)", () => {
+  const SERVER = '55555555-6666-4777-8888-999999999999';
+  const UPSTREAM = 'https://mcp.example.test/mcp';
+  const STORE_ENV = ['CANOPY_DATA_DIR', 'CANOPY_SECURE_DATA_DIR'];
+  const inherited = new Map<string, string | undefined>();
+  let root = '';
+  let current = '';
+  let dataRootFile = '';
+
+  const record = (
+    configId: string,
+    fields: Partial<McpOAuthTokenRecord> = {},
+  ): McpOAuthTokenRecord => ({
+    serverId: SERVER,
+    configId,
+    accessToken: `access-${configId}`,
+    upstreamUrl: UPSTREAM,
+    tokenType: 'Bearer',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+    ...fields,
+  });
+  const full = record('full', {
+    refreshToken: 'refresh-full',
+    clientId: 'client-full',
+    authorizationUrl: 'https://auth.example.test/authorize',
+    tokenUrl: 'https://auth.example.test/token',
+    tokenUrlRequiresPublicAddress: true,
+    tokenEndpointAuthMethod: 'client_secret_post',
+    resource: UPSTREAM,
+    scope: 'read write',
+    expiresAt: '2026-12-02T00:00:00.000Z',
+    lastError: 'The token expired.',
+  });
+  const plain = record('plain');
+  const keys = [`${SERVER}:full`, `${SERVER}:plain`];
+  const decrypt = (ciphertext: Buffer): string => ciphertext.toString('utf8');
+
+  const writeMainFile = (
+    path: string,
+    records: readonly McpOAuthTokenRecord[],
+  ): Buffer => {
+    const stored = records.map(
+      ({ accessToken, refreshToken, ...fields }): [string, object] => [
+        `${fields.serverId}:${fields.configId}`,
+        {
+          ...fields,
+          encryptedAccessTokenBase64:
+            Buffer.from(accessToken).toString('base64'),
+          ...(refreshToken
+            ? {
+                encryptedRefreshTokenBase64:
+                  Buffer.from(refreshToken).toString('base64'),
+              }
+            : {}),
+        },
+      ],
+    );
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(
+      path,
+      JSON.stringify({ version: 1, records: Object.fromEntries(stored) }),
+    );
+    return readFileSync(path);
+  };
+  const adoptedBy = (
+    read: Awaited<ReturnType<typeof readMcpOAuthTokenSeed>>,
+  ): ReturnType<typeof mergeMcpOAuthTokenSeed> => {
+    if (read.kind !== 'seed') throw new Error(`Expected a seed: ${read.kind}`);
+    return mergeMcpOAuthTokenSeed(
+      null,
+      parseMcpOAuthTokenSeed(JSON.parse(read.material)),
+      () => 'seeded',
+    );
+  };
+  const storageFailure = (retryable: boolean): Error =>
+    Object.assign(new Error('Secure storage decryption failed'), {
+      secureStorageFailure: {
+        version: 1,
+        code: 'SECURE_STORAGE_DECRYPT_FAILED',
+        operation: 'read',
+        state: retryable ? 'locked' : 'secure',
+        backend: 'keychain',
+        retryable,
+      },
+    });
+  const failingOn =
+    (plaintext: string, error: Error): ((ciphertext: Buffer) => string) =>
+    (ciphertext) => {
+      if (ciphertext.toString('utf8') === plaintext) throw error;
+      return ciphertext.toString('utf8');
+    };
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'mcp-sign-in-seed-'));
+    for (const name of STORE_ENV) inherited.set(name, process.env[name]);
+    process.env.CANOPY_DATA_DIR = join(root, 'data');
+    process.env.CANOPY_SECURE_DATA_DIR = join(root, 'secure');
+    const paths = mcpOAuthTokenLegacyPaths({
+      dataRoot: join(root, 'unused'),
+      environment: process.env,
+    });
+    current = paths[0] ?? '';
+    dataRootFile = paths[1] ?? '';
+  });
+  afterEach(() => {
+    for (const [name, value] of inherited) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("seeds every record of main's file field for field, rewrites nothing, and is fenced to the file the daemon hashes", async () => {
+    const generation = createMcpOAuthTokenLegacyGeneration({
+      identity: { brandId: 'canopy', build: 'development' },
+      paths: [current, dataRootFile],
+    });
+    const hashed = (): Promise<string | null> =>
+      generation({ brandId: 'canopy', build: 'development' });
+    await expect(readMcpOAuthTokenSeed({ decrypt })).resolves.toEqual({
+      kind: 'absent',
+    });
+    const bytes = writeMainFile(current, [full, plain]);
+    const read = await readMcpOAuthTokenSeed({ decrypt });
+    expect(readFileSync(current).equals(bytes)).toBe(true);
+    expect(existsSync(dataRootFile)).toBe(false);
+    expect(read).toMatchObject({
+      kind: 'seed',
+      generation: legacyPatCiphertextGeneration(bytes),
+    });
+    await expect(hashed()).resolves.toBe(
+      read.kind === 'seed' ? read.generation : 'none',
+    );
+    const merged = adoptedBy(read);
+    expect([...merged.adopted].sort()).toEqual(keys);
+    for (const each of [full, plain])
+      expect(merged.document.records[`${SERVER}:${each.configId}`]).toEqual({
+        ...each,
+        revision: 'seeded',
+      });
+
+    rmSync(current);
+    const rootBytes = writeMainFile(dataRootFile, [full, plain]);
+    const rooted = await readMcpOAuthTokenSeed({ decrypt });
+    expect(rooted).toMatchObject({
+      generation: legacyPatCiphertextGeneration(rootBytes),
+    });
+    await expect(hashed()).resolves.toBe(
+      legacyPatCiphertextGeneration(rootBytes),
+    );
+    expect([...adoptedBy(rooted).adopted].sort()).toEqual(keys);
+    expect(readFileSync(dataRootFile).equals(rootBytes)).toBe(true);
+  });
+
+  it('leaves out only a record that can never decrypt, and seeds nothing while the keychain is locked or the file is newer or unreadable', async () => {
+    const bytes = writeMainFile(current, [full, plain]);
+    const lostRefresh = await readMcpOAuthTokenSeed({
+      paths: [current],
+      decrypt: failingOn('refresh-full', storageFailure(false)),
+    });
+    expect(adoptedBy(lostRefresh).adopted).toEqual([keys[1]]);
+    for (const error of [storageFailure(true), new Error('helper')])
+      await expect(
+        readMcpOAuthTokenSeed({
+          paths: [current],
+          decrypt: failingOn('access-plain', error),
+        }),
+      ).resolves.toEqual({ kind: 'refused', reason: 'retryable' });
+    writeFileSync(current, JSON.stringify({ version: 2, records: {} }));
+    await expect(readMcpOAuthTokenSeed({ decrypt })).resolves.toEqual({
+      kind: 'refused',
+      reason: 'newerVersion',
+    });
+    rmSync(current);
+    mkdirSync(current);
+    writeMainFile(dataRootFile, [full, plain]);
+    await expect(readMcpOAuthTokenSeed({ decrypt })).resolves.toEqual({
+      kind: 'refused',
+      reason: 'unreadable',
+    });
+    rmSync(current, { recursive: true });
+    writeFileSync(current, bytes);
+    expect([
+      ...adoptedBy(await readMcpOAuthTokenSeed({ decrypt })).adopted,
+    ]).toEqual(keys);
+  });
+});
+
+describe("main's account proxy keys reach the daemon vault with every change to its file (CAN-10760)", () => {
+  const FAMILY = 'account-proxy-keys';
+  const CONNECTION = '66666666-7777-4888-8999-aaaaaaaaaaaa';
+  const STORE_ENV = ['CANOPY_DATA_DIR', 'CANOPY_SECURE_DATA_DIR'];
+
+  it('sends both keys after a save, a rejection and a removal, tied to the bytes on disk, and nothing while secure storage is locked', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'account-proxy-seed-'));
+    const path = join(root, 'secure', 'account-proxy-credentials.json');
+    const inherited = STORE_ENV.map(
+      (name) => [name, process.env[name]] as const,
+    );
+    process.env.CANOPY_DATA_DIR = join(root, 'data');
+    process.env.CANOPY_SECURE_DATA_DIR = join(root, 'secure');
+    let locked = false;
+    const failure = (): Error =>
+      Object.assign(new Error('Secure storage unavailable'), {
+        secureStorageFailure: {
+          version: 1,
+          code: 'SECURE_STORAGE_READ_UNAVAILABLE',
+          operation: 'read',
+          state: 'locked',
+          backend: 'keychain',
+          retryable: true,
+        },
+      });
+    const storage: Pick<
+      SecretStoragePolicy,
+      'assertCanRead' | 'assertCanWrite' | 'encrypt' | 'decrypt'
+    > = {
+      assertCanRead: () => undefined,
+      assertCanWrite: () => undefined,
+      encrypt: (text) => Buffer.from(`sealed:${text}`),
+      decrypt: (ciphertext) => {
+        if (locked) throw failure();
+        return ciphertext.toString('utf8').slice('sealed:'.length);
+      },
+    };
+    const sent: VaultFamilySeedParams[] = [];
+    class FakeClient implements DaemonCredentialClient {
+      readonly signal = new AbortController().signal;
+      readonly manifest = { has: (): boolean => true };
+      instruction(
+        name: 'core.integration.credential.set',
+        params: CoreIntegrationCredentialSetParams,
+      ): Promise<CoreIntegrationCredentialResult>;
+      instruction(
+        name: 'core.integration.credential.clear',
+        params: CoreIntegrationCredentialClearParams,
+      ): Promise<CoreIntegrationCredentialResult>;
+      instruction(
+        name: 'core.vault.family.seed',
+        params: VaultFamilySeedParams,
+      ): Promise<VaultFamilySeedResult>;
+      instruction(
+        _name: string,
+        params:
+          | CoreIntegrationCredentialSetParams
+          | CoreIntegrationCredentialClearParams
+          | VaultFamilySeedParams,
+      ): Promise<unknown> {
+        if ('family' in params && params.family === FAMILY) sent.push(params);
+        return Promise.resolve({ family: FAMILY, outcome: 'committed' });
+      }
+    }
+    const attach = new AbortController();
+    try {
+      await jest.isolateModulesAsync(async () => {
+        jest.doMock('../../lib/secure-storage-policy', () => ({
+          ...jest.requireActual<typeof SecureStoragePolicyModule>(
+            '../../lib/secure-storage-policy',
+          ),
+          getSecretStoragePolicy: (): typeof storage => storage,
+        }));
+        const { daemonCredentialRoute } = jest.requireActual<
+          typeof DaemonCredentialRouteModule
+        >('../daemon-credential-route');
+        const store = jest.requireActual<
+          typeof AccountProxyCredentialStoreModule
+        >('../../lib/account-proxy-credential-store');
+        daemonCredentialRoute.observe({
+          signal: attach.signal,
+          client: new FakeClient(),
+          lease: { state: 'active' },
+        });
+        await daemonCredentialRoute.seed();
+        expect(sent).toEqual([]);
+        const latest = async (
+          count: number,
+        ): Promise<ReturnType<typeof decodeAccountProxyKeys>> => {
+          await daemonCredentialRoute.seedFamily(FAMILY);
+          expect(sent.length).toBeGreaterThanOrEqual(count);
+          const seed = sent.at(-1);
+          if (!seed) throw new Error('Expected a seed.');
+          expect(seed.generation).toBe(
+            legacyPatCiphertextGeneration(readFileSync(path)),
+          );
+          return decodeAccountProxyKeys(Buffer.from(seed.material));
+        };
+        const keys = {
+          managementKey: 'management-secret',
+          clientKey: 'client-secret',
+        };
+
+        await store.saveAccountProxyCredentials(CONNECTION, keys);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(sent).toHaveLength(1);
+        expect(Object.fromEntries(await latest(1))).toEqual({
+          [CONNECTION]: { ...keys, keyRejection: null },
+        });
+
+        const rejection = { code: 'unauthorized', at: 7 } as const;
+        await store.markAccountProxyKeyRejected(
+          CONNECTION,
+          rejection,
+          keys.managementKey,
+        );
+        expect(Object.fromEntries(await latest(2))).toEqual({
+          [CONNECTION]: { ...keys, keyRejection: rejection },
+        });
+
+        locked = true;
+        const before = sent.length;
+        await daemonCredentialRoute.seedFamily(FAMILY);
+        expect(sent).toHaveLength(before);
+        locked = false;
+
+        await store.deleteAccountProxyCredentials(CONNECTION);
+        expect((await latest(3)).size).toBe(0);
+        expect(readFileSync(path, 'utf8')).not.toContain('management-secret');
+      });
+    } finally {
+      attach.abort();
+      jest.dontMock('../../lib/secure-storage-policy');
+      for (const [name, value] of inherited) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('workspace routes with daemon-owned chats', () => {
-  // The split preview starts with legacy files. Let its flush migrate the
-  // fixture through the daemon writer before either preview reads it.
   beforeEach(() => {
     setChatScopeSplitRouteForTests(
       createChatScopeSplitRoute({

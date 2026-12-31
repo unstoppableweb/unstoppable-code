@@ -5,11 +5,6 @@ import {
   type CodexSpeedSelection,
 } from '@canopy/ui-shared';
 
-/**
- * Legacy pipeline hook control. Pipeline inputs keep their boolean meaning
- * (`true` Fast, `false` Regular, unset inherits the run's configuration), so
- * this offers Use default, Fast, and Regular and never Ultra fast.
- */
 function cycleFastMode(current: boolean | undefined): boolean | undefined {
   if (current === undefined) return true;
   if (current === true) return false;

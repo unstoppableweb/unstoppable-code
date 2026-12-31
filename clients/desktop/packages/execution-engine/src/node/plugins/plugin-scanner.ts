@@ -17,7 +17,6 @@ import { parseClaudeJsonFile } from '@canopy/execution-engine/node/plugins/claud
 import { parseFrontmatter } from '@canopy/plugin-interop';
 import { canonicalPathInside } from './plugin-members';
 
-/** Shared facet precedence; readers decide whether malformed content is fatal. */
 export function readPluginManifest<T>(
   provider: 'claude' | 'codex',
   read: (relativePath: string) => T | null,
@@ -53,15 +52,8 @@ export function readPluginJson(
 
 export type PluginManifestKind = 'claude' | 'codex';
 
-/** What one scan knows of the plugin's root, and what it couldn't list. */
 interface ScanNotes {
-  /** The names in the plugin's root folder, read once. */
   readonly rootNames: ReadonlySet<string>;
-  /**
-   * Called when a scan meets a part it can't vouch for: one it couldn't read
-   * or list, or one some harness's sessions skip. The details then carry
-   * `scanGaps`, so no support label says every part loads.
-   */
   readonly gap: () => void;
 }
 
@@ -69,11 +61,6 @@ const NO_NOTES: ScanNotes = { rootNames: new Set(), gap: () => {} };
 
 const ROOT_APP_CONFIG = '.app.json';
 
-/**
- * Parts Claude Code loads from a plugin that `PluginDetails` has no list for,
- * by default location and by manifest key (its plugin manifest reference).
- * In a Codex plugin these are ordinary folders its skills read.
- */
 const UNLISTED_PART_LOCATIONS = [
   'output-styles',
   'workflows',
@@ -171,17 +158,11 @@ function normalizePaths(value: unknown, notes: ScanNotes): string[] {
   return paths;
 }
 
-/** Whether the root holds a default location, or the folder it sits in. */
 function hasDefault(location: string, notes: ScanNotes): boolean {
   const [name = location] = location.split('/');
   return notes.rootNames.has(name);
 }
 
-/**
- * Claude Code loads these parts' default location along with the declared
- * ones; the scan reads only the declared ones, so a default it leaves out is
- * a gap.
- */
 function checkDefaultIsDeclared(
   pluginDir: string,
   declared: readonly unknown[],
@@ -199,10 +180,6 @@ function checkDefaultIsDeclared(
     notes.gap();
 }
 
-/**
- * Member folders or files, resolved inside the plugin: the declared ones, or
- * the default. One that is there or declared but doesn't resolve is a gap.
- */
 function memberRoots(
   pluginDir: string,
   declared: readonly string[],
@@ -221,10 +198,6 @@ function memberRoots(
   });
 }
 
-/**
- * The config records a manifest key declares, which replace the default
- * file's. One that is missing or doesn't parse is a gap.
- */
 function pluginConfigs(
   pluginDir: string,
   declared: unknown,
@@ -257,7 +230,6 @@ function readFrontmatter(content: string): Record<string, unknown> {
   return parseFrontmatter(content) ?? {};
 }
 
-/** The plugin dir with links resolved: member paths are measured from it. */
 function canonicalPluginDir(pluginDir: string): string {
   try {
     return fs.realpathSync(pluginDir);
@@ -278,8 +250,6 @@ function scanSkills(
   if (customPaths.length > 0)
     checkDefaultIsDeclared(pluginDir, customPaths, 'skills', notes);
 
-  // Realpath containment, as the resolver applies: a link anywhere in a
-  // declared path must not let the picker list members a session refuses.
   for (const skillsRoot of memberRoots(
     pluginDir,
     customPaths,
@@ -288,8 +258,6 @@ function scanSkills(
   )) {
     if (!fs.statSync(skillsRoot).isDirectory()) continue;
 
-    // A declared path is one skill folder when it holds SKILL.md itself, as
-    // the compatibility check reads it; otherwise a folder of skill folders.
     const listed = fs.readdirSync(skillsRoot, { withFileTypes: true });
     const direct = listed.some(({ name }) => name === 'SKILL.md');
     const entries = direct
@@ -300,7 +268,6 @@ function scanSkills(
         }));
     for (const { entry, realFolder } of entries) {
       const skillDir = path.join(skillsRoot, entry);
-      // A folder and one of its skills may both be declared.
       if (seen.has(skillDir) || !fs.statSync(skillDir).isDirectory()) continue;
       seen.add(skillDir);
 
@@ -309,13 +276,9 @@ function scanSkills(
       if (content === null && canonicalPathInside(skillDir, skillMd))
         notes.gap();
       if (!content) continue;
-      // Other harnesses' sessions find only real folders inside a skill root
-      // (`discoverPluginSkills`), so they may skip this one.
       if (!realFolder) notes.gap();
 
       const fm = readFrontmatter(content);
-      // Use frontmatter name, or fall back to directory name
-      // A skill at the plugin root takes the plugin's name, not the folder's.
       const name =
         (typeof fm.name === 'string' && fm.name) ||
         entry ||
@@ -352,7 +315,6 @@ function scanMarkdownDir(
     filePath: string;
   }> = [];
   const realPluginDir = canonicalPluginDir(pluginDir);
-  // Custom paths can be individual files or directories
   const customPaths = normalizePaths(manifest?.[manifestKey], notes);
   for (const dirOrFile of memberRoots(
     pluginDir,
@@ -368,14 +330,12 @@ function scanMarkdownDir(
       for (const entry of entries) {
         if (entry.name.endsWith('.md')) {
           mdFiles.push(path.join(dirOrFile, entry.name));
-          // Sessions read only real files here (`collectMarkdownFiles`).
           if (!entry.isFile()) notes.gap();
         }
       }
     } else if (dirOrFile.endsWith('.md')) {
       mdFiles.push(dirOrFile);
     } else if (path.relative(realPluginDir, dirOrFile) !== ROOT_APP_CONFIG) {
-      // `rootApp` records the root app config; nothing lists another file.
       notes.gap();
     }
 
@@ -385,7 +345,6 @@ function scanMarkdownDir(
       if (!content) continue;
 
       const fm = readFrontmatter(content);
-      // Use frontmatter name, or fall back to filename without extension
       const name =
         (typeof fm.name === 'string' && fm.name) ||
         path.basename(mdFile, path.extname(mdFile)) ||
@@ -433,14 +392,11 @@ function flattenHooksConfig(
 ): PluginHookInfo[] {
   const results: PluginHookInfo[] = [];
 
-  // config.hooks is an object keyed by event name, or config itself is
   const hooks = isRecord(config.hooks) ? config.hooks : config;
 
   for (const [event, entries] of Object.entries(hooks)) {
     if (event === 'modules') continue;
     if (!Array.isArray(entries)) {
-      // Without a `hooks` object, the file's other keys (a description) are
-      // not events.
       if (hooks === config.hooks) notes.gap();
       continue;
     }
@@ -473,8 +429,6 @@ function flattenHooksConfig(
   return results;
 }
 
-// Claude Code reads a Mod's `modules` from hooks/hooks.json and also from
-// every hooks file path the manifest names; an inline hooks object adds none.
 function hooksFileReferences(manifest: PluginManifest | null): string[] {
   return [
     'hooks/hooks.json',
@@ -484,7 +438,6 @@ function hooksFileReferences(manifest: PluginManifest | null): string[] {
   ];
 }
 
-/** A hooks file read as Claude reads it, so a leading BOM still lists its Mods. */
 function readClaudeHooksFile(filePath: string): unknown {
   try {
     const bytes = readBytes(filePath);
@@ -494,7 +447,6 @@ function readClaudeHooksFile(filePath: string): unknown {
   }
 }
 
-/** Scans only the plugin's hooks config files for declared Mod modules. */
 export function scanPluginMods(
   pluginDir: string,
   manifest: PluginManifest | null,
@@ -561,10 +513,8 @@ function extractMcpServers(
       continue;
     }
     const d = def;
-    // Harnesses disagree on a server that is turned off.
     if (d.enabled === false) notes.gap();
 
-    // HTTP-type servers use url instead of command
     if (d.type === 'http' && typeof d.url === 'string') {
       if (!d.url.trim()) notes.gap();
       results.push({
@@ -581,7 +531,6 @@ function extractMcpServers(
         args: stringArray(d.args),
       });
     } else {
-      // Another transport (SSE), or none named: not listed.
       notes.gap();
     }
   }
@@ -725,8 +674,6 @@ export function scanPluginDetails(
   details.rootApp =
     memberRoots(pluginDir, [], ROOT_APP_CONFIG, notes).length > 0;
 
-  // A manifest that doesn't parse, or a skill at the plugin's root, which
-  // harnesses disagree on.
   if (
     (!manifest && hasDefault(`.${kind}-plugin`, notes)) ||
     hasDefault('SKILL.md', notes)

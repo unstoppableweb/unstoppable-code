@@ -35,7 +35,6 @@ function fixture(
     authToken: `t-${name}`,
     createdAt: 0,
     hookHandler: () => undefined,
-    // Bound as a session created while the main window's lease serves its tools (CAN-4131, CAN-5822).
     interfaceTools: [
       'ui.get_current_ui_state',
       'ui.pipeline_editor.adopt_saved',
@@ -52,7 +51,6 @@ function fixture(
   };
 }
 
-/** Session routes covering every surface and listing branch (CAN-4125). */
 export function canopyRouteFixtures(): CanopyWorktreeSessionRoute[] {
   const surfaces = Object.keys(
     CANOPY_INJECTED_TOOL_SURFACE_ALLOWLISTS,
@@ -121,14 +119,6 @@ export function canopyRouteFixtures(): CanopyWorktreeSessionRoute[] {
       assistantMode: 'pipeline-editor',
       providerType: 'claude',
     }),
-    fixture('review', {
-      toolSurface: 'native-sdk',
-      providerType: 'claude',
-      isCodeReview: true,
-      respondToReviewComment: () =>
-        Promise.resolve({ ok: true, resolved: false }),
-      getReviewCommentThread: () => Promise.resolve({ ok: true, text: '' }),
-    } as unknown as RouteFields),
     fixture('delegate-exclusive', delegate(true)),
     fixture('delegate-shared', delegate(false)),
     fixture('worker-none', {
@@ -146,24 +136,20 @@ export function canopyRouteFixtures(): CanopyWorktreeSessionRoute[] {
       ledgerTools: ledgerTools(),
       reportStructuredResultSchema: { type: 'object' },
     }),
-    // A `dangerous_all` pipeline agent's worker route, which may post a
-    // review as the GitHub App (CAN-7742).
     fixture('worker-rw-pipeline-agent', {
       toolSurface: 'claude-worker',
       workerMemoryToolExposure: 'read-write',
       ledgerTools: ledgerTools(),
-      pipelineAgentActions: { executionId: 'e' },
+      pipelineAgentActions: { executionId: 'e', reviewSecretValues: () => [] },
     }),
-    // A read-only pipeline agent's worker route: its host never sets the field.
     fixture('worker-ro-pipeline-agent', {
       toolSurface: 'claude-worker',
       workerMemoryToolExposure: 'read-only',
     }),
-    // A `dangerous_all` Claude action subprocess's Ledger route.
     fixture('ledger-subprocess-pipeline-agent', {
       toolSurface: 'claude-worker',
       ledgerTools: ledgerTools(),
-      pipelineAgentActions: { executionId: 'e' },
+      pipelineAgentActions: { executionId: 'e', reviewSecretValues: () => [] },
       authorizeToolCall: () => Promise.resolve(true),
     }),
   ];

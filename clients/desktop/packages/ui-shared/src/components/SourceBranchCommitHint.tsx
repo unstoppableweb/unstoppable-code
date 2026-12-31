@@ -1,7 +1,6 @@
 import type { JSX } from 'react';
 import { SOURCE_NO_COMMITS_HINT } from '../lib/worktree-failure-copy';
 
-/** Advisory source state, shared by ordinary and first-run import rows. */
 export function SourceBranchCommitHint({
   headUnborn,
   testId,

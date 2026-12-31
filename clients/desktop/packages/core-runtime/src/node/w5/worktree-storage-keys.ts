@@ -10,38 +10,6 @@ import {
 } from '../workspace/read-formats';
 import { isW5CaptureWorkspaceId } from './commit-log/capture-contract';
 
-/**
- * Storage and placement keys for a worktree: the path segment of its owned
- * storage (`worktree-data/<key>/`, chat storage, plans, attachments and the
- * other per-worktree files) and of its checkout (`worktrees/<name>/`).
- *
- * Every path builder resolves the worktree segment here, once, at the helper
- * that joins it into a path; helpers built on another helper inherit the
- * result. Each process installs one row source and caches each workspace's
- * parsed list. Each lookup stats the list; writes changing its inode, size,
- * mtime or ctime refresh the cache (atomic renames always do).
- *
- * For a row of the given workspace (design.md § Storage and placement keys):
- * the ID is `uuid`, the storage key is `storageKey ?? uuid`, the checkout name
- * is `displayName`, and `worktreeIdForStorageKey` maps a key found in an
- * owned-storage listing back to the row's ID. An ID or key that names no row,
- * including special scopes such as App Advisor, code review, plan-explore and
- * Cowork entries, home drafts and worker roots, resolves to itself.
- *
- * Cleanup can run after the row is gone, when a lookup would miss. It
- * therefore captures the keys from the row while the row exists, and runs
- * inside `runWithCapturedWorktreeKeys`, which the functions below consult
- * first.
- *
- * Saved references: a record written before phase 06 holds the worktree's ID
- * of that time, its name, which phase 06 keeps as the row's storage key. So a
- * saved owner ID names a worktree when it equals the worktree's ID or its
- * storage key, never its display name: a worktree created later under a freed
- * name has no storage key of that name. Stores compare and project saved IDs
- * through the functions below when they read them, and never rewrite them.
- */
-
-/** A worktree's keys, taken from its row while the row existed. */
 export interface CapturedWorktreeKeys {
   readonly workspaceId: string;
   readonly worktreeId: string;
@@ -52,7 +20,6 @@ export interface CapturedWorktreeKeys {
 const capturedScopes = new AsyncLocalStorage<readonly CapturedWorktreeKeys[]>();
 type WorktreeRow = WorkspaceWorktreeReadRowWithIdentity;
 
-/** Filesystem and path access for the per-process worktree row cache. */
 export interface WorktreeRowSource {
   worktreeListPath(workspaceId: string): string | undefined;
   statSync?: (
@@ -62,7 +29,6 @@ export interface WorktreeRowSource {
   readFileSync?: (path: string, encoding: 'utf8') => string;
 }
 
-/** The stat fields that identify one version of a list file. */
 interface WorktreeRowStat {
   readonly dev: number;
   readonly ino: number;
@@ -80,7 +46,6 @@ interface CachedWorktreeRows {
   readonly byStorageKey: ReadonlyMap<string, WorktreeRow>;
 }
 
-// Installed sources, newest last; the newest is current.
 const installedRowSources: { readonly source: WorktreeRowSource }[] = [];
 let currentRowSource: WorktreeRowSource | undefined;
 const worktreeRowsByWorkspace = new Map<string, CachedWorktreeRows>();
@@ -92,12 +57,6 @@ function selectCurrentRowSource(): void {
   worktreeRowsByWorkspace.clear();
 }
 
-/**
- * Installs this process's row-list source. The newest installed source is
- * current; uninstalling removes only its own installation, so a failed or
- * older start leaves a newer or live one in place. A change of the current
- * source drops every cached workspace.
- */
 export function installWorktreeRowSource(
   source: WorktreeRowSource,
 ): () => void {
@@ -151,7 +110,6 @@ function cachedWorktreeRowsFor(
   workspaceId: string,
 ): CachedWorktreeRows | undefined {
   const source = currentRowSource;
-  // An ID that cannot name a W5 workspace directory never reaches the disk.
   if (!source || !isW5CaptureWorkspaceId(workspaceId)) return undefined;
 
   let path: string | undefined;
@@ -193,8 +151,6 @@ function cachedWorktreeRowsFor(
   try {
     raw = (source.readFileSync ?? readFileSyncFromDisk)(path, 'utf8');
   } catch {
-    // Read errors can be transient (permissions or an atomic replacement in
-    // progress), so never retain either the error or an older snapshot.
     worktreeRowsByWorkspace.delete(workspaceId);
     return undefined;
   }
@@ -203,9 +159,7 @@ function cachedWorktreeRowsFor(
   try {
     const list = readWorktreeList({ state: 'present', raw }, workspaceId);
     if (list.authority === 'ok') rows = list.worktrees;
-  } catch {
-    // Stable parse/validation failures are cached against this fingerprint.
-  }
+  } catch {}
 
   const byId = new Map<string, WorktreeRow>();
   const byStorageKey = new Map<string, WorktreeRow>();
@@ -224,7 +178,6 @@ function cachedWorktreeRowsFor(
   return result;
 }
 
-/** The cached row for this workspace and worktree ID, if the list is readable. */
 export function worktreeRowFor(
   workspaceId: string,
   worktreeId: string,
@@ -264,11 +217,6 @@ function readDecodedWorktreeRows(
   }
 }
 
-/**
- * Every row of the workspace's list, read now and past the cache, for a check
- * that must not miss one: none when no list file exists; undefined when there
- * is no list to consult, it can't be read, or a row of it doesn't decode.
- */
 export function readEveryWorktreeRow(
   workspaceId: string,
 ): readonly WorktreeRow[] | undefined {
@@ -290,12 +238,6 @@ function isIdUnlistedInRows(
   );
 }
 
-/**
- * Subset of `worktreeIds` confirmed absent from a single fresh, fully decoded
- * read of the workspace's `worktrees.json`. Returns empty when the list is
- * missing, unreadable, corrupt, incomplete, or has no installed row source,
- * and excludes any ID containing `/`.
- */
 export function unlistedWorktreeIds(
   workspaceId: string,
   worktreeIds: readonly string[],
@@ -308,11 +250,6 @@ export function unlistedWorktreeIds(
   );
 }
 
-/**
- * Whether the workspace's list exists, was read in full and no row has this
- * ID as its worktree ID or storage key. A missing, unreadable or corrupt list
- * answers false, so a caller keeps what may be a live entry.
- */
 export function isUnlistedWorktreeId(
   workspaceId: string,
   worktreeId: string,
@@ -323,7 +260,6 @@ export function isUnlistedWorktreeId(
   );
 }
 
-/** Captured worktree ID for an owned-storage key, when cleanup is in scope. */
 export function capturedWorktreeIdForStorageKey(
   workspaceId: string,
   storageKey: string,
@@ -336,7 +272,6 @@ export function capturedWorktreeIdForStorageKey(
     )?.worktreeId;
 }
 
-/** Captured worktree ID for a checkout directory name, when it is in scope. */
 export function capturedWorktreeIdForCheckoutName(
   workspaceId: string,
   checkoutName: string,
@@ -349,7 +284,6 @@ export function capturedWorktreeIdForCheckoutName(
     )?.worktreeId;
 }
 
-/** The owned-storage path segment for a worktree. */
 export function worktreeStorageKey(
   workspaceId: string,
   worktreeId: string,
@@ -360,7 +294,6 @@ export function worktreeStorageKey(
   return row ? worktreeStorageKeyOfRow(row) : worktreeId;
 }
 
-/** The checkout directory name for a worktree. */
 export function worktreeCheckoutName(
   workspaceId: string,
   worktreeId: string,
@@ -371,7 +304,6 @@ export function worktreeCheckoutName(
   return row ? worktreeCheckoutNameOfRow(row) : worktreeId;
 }
 
-/** The worktree ID whose owned storage is under `storageKey`. */
 export function worktreeIdForStorageKey(
   workspaceId: string,
   storageKey: string,
@@ -387,7 +319,6 @@ export function worktreeIdForStorageKey(
   return row ? worktreeIdOfRow(row) : storageKey;
 }
 
-/** Every owner ID a saved record may hold for a worktree, its ID first. */
 export function worktreeSavedReferences(
   workspaceId: string,
   worktreeId: string,
@@ -396,7 +327,6 @@ export function worktreeSavedReferences(
   return storageKey === worktreeId ? [worktreeId] : [worktreeId, storageKey];
 }
 
-/** Whether `saved`, an owner ID a record stored, names this worktree. */
 export function isSavedWorktreeReference(
   workspaceId: string,
   worktreeId: string,
@@ -405,10 +335,6 @@ export function isSavedWorktreeReference(
   return worktreeSavedReferences(workspaceId, worktreeId).includes(saved);
 }
 
-/**
- * The worktree ID a saved owner ID names. One that names no worktree
- * resolves to itself.
- */
 export function worktreeIdForSavedReference(
   workspaceId: string,
   saved: string,
@@ -416,36 +342,41 @@ export function worktreeIdForSavedReference(
   return worktreeIdForStorageKey(workspaceId, saved);
 }
 
-/** The identity fields of a row the caller holds. */
 export interface WorktreeKeyRow {
   readonly uuid: string;
   readonly displayName: string;
   readonly storageKey?: string;
 }
 
-/** The ID of a row the caller holds. */
 export function worktreeIdOfRow(row: Pick<WorktreeKeyRow, 'uuid'>): string {
   return row.uuid;
 }
 
-/**
- * The storage key of a row the caller holds: its `storageKey` when it was
- * created before UUID IDs, otherwise its UUID.
- */
 export function worktreeStorageKeyOfRow(
   row: Pick<WorktreeKeyRow, 'uuid' | 'storageKey'>,
 ): string {
   return row.storageKey ?? row.uuid;
 }
 
-/** The checkout name of a row the caller holds: its display name. */
 export function worktreeCheckoutNameOfRow(
   row: Pick<WorktreeKeyRow, 'displayName'>,
 ): string {
   return row.displayName;
 }
 
-/** Every owner ID a saved record may hold for a row the caller holds. */
+export function anotherWorktreeHasCheckout(
+  rows: readonly WorktreeKeyRow[],
+  worktreeId: string,
+): boolean {
+  const own =
+    rows.find((row) => row.uuid === worktreeId) ??
+    rows.find((row) => worktreeSavedReferencesOfRow(row).includes(worktreeId));
+  const folder = own ? worktreeCheckoutNameOfRow(own) : worktreeId;
+  return rows.some(
+    (row) => row !== own && worktreeCheckoutNameOfRow(row) === folder,
+  );
+}
+
 export function worktreeSavedReferencesOfRow(
   row: Pick<WorktreeKeyRow, 'uuid' | 'storageKey'>,
 ): readonly string[] {
@@ -453,7 +384,6 @@ export function worktreeSavedReferencesOfRow(
   return storageKey === row.uuid ? [row.uuid] : [row.uuid, storageKey];
 }
 
-/** Captures a row's keys, to use after the row may be gone. */
 export function captureWorktreeKeys(
   workspaceId: string,
   row: WorktreeKeyRow,
@@ -466,12 +396,6 @@ export function captureWorktreeKeys(
   };
 }
 
-/**
- * The keys of a worktree being created, for the work that runs before its row
- * is listed, where a lookup would otherwise fall back to the ID. A new row has
- * no `storageKey`, so its storage key is its ID; its checkout is named by its
- * display name.
- */
 export function captureNewWorktreeKeys(
   workspaceId: string,
   worktreeId: string,
@@ -485,12 +409,6 @@ export function captureNewWorktreeKeys(
   };
 }
 
-/**
- * Runs `run` with `captured` taking priority over any lookup for its
- * worktree, including in asynchronous work `run` starts. An inner capture
- * wins over an outer one for the same worktree. Without a capture it just
- * runs `run`.
- */
 export function runWithCapturedWorktreeKeys<T>(
   captured: CapturedWorktreeKeys | undefined,
   run: () => T,

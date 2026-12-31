@@ -1,7 +1,6 @@
 import type { ComponentsLabEntry } from './componentsLabCatalog';
 import { BotHoverCardSpecimen } from './componentsLabBotHoverCard';
 
-/** Specimen sheet for the sidebar Bot row's hover card (CAN-10633). */
 export const BOT_HOVER_CARD_LAB_ENTRIES: readonly ComponentsLabEntry[] = [
   {
     id: 'bot-hover-card',

@@ -12,16 +12,6 @@ import {
 import { logMainProcessWarn } from './main-process-logging';
 import { isRecord } from './type-guards';
 
-/*
- * Each worktree's provider discovery (slash commands and MCP servers), kept
- * in its own file in the worktree's data directory instead of in its
- * `worktrees.json` row. Every row change rewrote, hashed and journaled the
- * whole list, and discovery was most of its bytes. Archive and delete remove
- * the worktree's data directory, and the file with it. This is derived data:
- * losing it only means the next discovery repopulates it.
- */
-
-/** The discovery file under a row's storage key, from the trusted path helper. */
 export type WorktreeDiscoveryPath = (
   workspaceId: string,
   storageKey: string,
@@ -44,7 +34,6 @@ function isProvider(value: unknown): value is AgentProviderType {
   return PROVIDERS.some((provider) => provider === value);
 }
 
-/** The shape this module writes; entries are kept whole, as written. */
 function isDiscovery(value: unknown): value is WorktreeDiscovery {
   return (
     isRecord(value) &&
@@ -79,7 +68,6 @@ function parse(raw: string): WorktreeDiscovery | undefined {
 function load(path: string): Promise<WorktreeDiscovery | undefined> {
   let discovery = loaded.get(path);
   if (!discovery) {
-    // Missing or damaged derived data reads as absent; discovery rebuilds it.
     discovery = readFile(path, 'utf8')
       .then(parse)
       .catch((): undefined => undefined);
@@ -98,11 +86,6 @@ function newer(
     : left;
 }
 
-/**
- * `rows` with each one's stored discovery. A row still carrying one in the
- * list (written before this file existed, or by an older build) keeps the
- * newer.
- */
 export async function withCachedWorktreeDiscovery<
   Row extends WorktreeKeyRow & { discovery?: WorktreeDiscovery },
 >(
@@ -125,14 +108,11 @@ function warn(action: string, error: unknown): void {
   });
 }
 
-/** Writes or removes one worktree's file; serialized per file. */
 function storeOne(
   path: string,
   discovery: WorktreeDiscovery | undefined,
 ): Promise<void> {
   const write = (writes.get(path) ?? Promise.resolve()).then(async () => {
-    // Rows read through the overlay carry the stored objects, so an ordinary
-    // list write (a watermark, a badge) settles here without serializing.
     if ((await load(path)) === discovery) return;
     if (discovery) {
       await mkdir(dirname(path), { recursive: true });
@@ -151,12 +131,6 @@ function storeOne(
   return settled;
 }
 
-/**
- * Records the discovery of each row of a list just written, as its rows have
- * it: a row without one has none. A row the list no longer holds is left to
- * archive or delete, which remove its data directory. Derived data never
- * fails the list write: a failed write is logged and keeps the previous file.
- */
 export async function storeWorktreeDiscovery(
   workspaceId: string,
   rows: readonly (WorktreeKeyRow & { discovery?: WorktreeDiscovery })[],
@@ -172,10 +146,6 @@ export async function storeWorktreeDiscovery(
   );
 }
 
-/**
- * Forgets what this process read for a removed list. Its files go with the
- * workspace's data directories, which workspace removal deletes.
- */
 export async function forgetWorktreeDiscovery(
   workspaceId: string,
   rows: readonly WorktreeKeyRow[],

@@ -4,11 +4,6 @@ import type { WorkflowHistoryView } from '@canopy/protocol/pipelines';
 import type { CommittedScheduleProvenance } from '../automations/service';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 
-/**
- * Reads of the workflow provenance log (BOTS-17 phase 02). Read-only: no
- * function here writes the log, and none takes an actor or event from a
- * request. Each list uses a single snapshot of the local metadata.
- */
 import {
   workflowChangedByRow,
   workflowCreatedByRow,
@@ -34,7 +29,6 @@ import {
   type ResolvedProjectOwner,
 } from '../lib/project-owner';
 
-/** A user workflow's log; `undefined` when it has none (no known maker). */
 export async function userWorkflowProvenanceLog(
   pipelineId: string,
 ): Promise<WorkflowProvenanceLog | undefined> {
@@ -43,11 +37,6 @@ export async function userWorkflowProvenanceLog(
   return log && workflowProvenanceLogWithCurrentWorktreeIds(log);
 }
 
-/**
- * Adds `createdBy` to each user workflow row whose maker is known and
- * applies the `createdBy` filter. Other sources keep no local log, so they
- * have no known maker and match no filter value.
- */
 export async function withWorkflowMakers<
   T extends { id: string; source: string },
 >(
@@ -76,15 +65,6 @@ export async function withWorkflowMakers<
   });
 }
 
-/**
- * The window's list (CAN-7409): each user workflow's maker as `madeBy`, for
- * the Library's "Made by" line, and its latest change when an agent or Bot
- * made it as `changedBy`, for the "Changed by" note (D14). The window is the
- * person at this computer, who can open every local chat, so no chat
- * address is left out. A row's own `madeBy` and `changedBy` are always
- * replaced: only this log decides them. The file is read once for the whole
- * list.
- */
 export function withPipelineListMakers(
   rows: readonly PipelineInfo[],
 ): PipelineInfo[] {
@@ -107,18 +87,10 @@ export function withPipelineListMakers(
   });
 }
 
-/** Whether the caller may see a chat's address and title; never throws. */
 export type ProvenanceChatReadDecider = (
   chat: WorkflowProvenanceChat,
 ) => Promise<boolean>;
 
-/**
- * Chat readability for a caller whose saved owner is already resolved: a
- * chat is readable when the same-owner rule the caller's automation reads
- * apply to a project target allows that chat's project. An owner that is
- * unknown reads no chat; a Bot (owner `none`) is not owner-limited.
- * Decisions are cached per project for one read.
- */
 export function provenanceChatReadDecider(
   callerOwner: ResolvedProjectOwner,
 ): ProvenanceChatReadDecider {
@@ -140,10 +112,6 @@ export function provenanceChatReadDecider(
   };
 }
 
-/**
- * {@link provenanceChatReadDecider} for the calling chat's project; its
- * owner is resolved on the first chat it is asked about.
- */
 export function callerProvenanceChatReadDecider(caller: {
   projectId: string;
   worktreeId: string;
@@ -158,11 +126,6 @@ export function callerProvenanceChatReadDecider(caller: {
   };
 }
 
-/**
- * Leaves out each row maker's chat address when the caller may not read
- * that chat. The maker's kind stays, so the row and the `createdBy` filter
- * agree; the filter itself never reads another chat's address.
- */
 export async function withReadableMakerChats<
   T extends { createdBy?: WorkflowCreatedByRow },
 >(rows: readonly T[], canReadChat: ProvenanceChatReadDecider): Promise<T[]> {
@@ -180,23 +143,20 @@ export async function withReadableMakerChats<
   );
 }
 
-/** A Bot as the History names it. */
-export interface WindowHistoryBot {
+interface WindowHistoryBot {
   readonly name: string;
   readonly deleted: boolean;
 }
 
-export interface WindowWorkflowHistoryDeps {
+interface WindowWorkflowHistoryDeps {
   readonly workflowLog: (
     pipelineId: string,
   ) => Promise<WorkflowProvenanceLog | undefined>;
   readonly scheduleProvenance: () => Promise<CommittedScheduleProvenance>;
-  /** Chat titles by chat ID in one worktree. Throws when unreadable. */
   readonly chatTitles: (scope: {
     readonly projectId: string;
     readonly worktreeId: string;
   }) => Promise<ReadonlyMap<string, string>>;
-  /** Every Bot the registry keeps, deleted ones included. */
   readonly bots: () => Promise<ReadonlyMap<string, WindowHistoryBot>>;
 }
 
@@ -251,10 +211,8 @@ const DEFAULT_DEPS: WindowWorkflowHistoryDeps = {
   },
 };
 
-/** The window can read every local chat; the shared core projection shapes its history. */
 export async function readWindowWorkflowHistory(
   pipelineId: string,
-  deps: WindowWorkflowHistoryDeps = DEFAULT_DEPS,
 ): Promise<WorkflowHistoryView> {
-  return assembleWorkflowHistoryView(pipelineId, deps);
+  return assembleWorkflowHistoryView(pipelineId, DEFAULT_DEPS);
 }

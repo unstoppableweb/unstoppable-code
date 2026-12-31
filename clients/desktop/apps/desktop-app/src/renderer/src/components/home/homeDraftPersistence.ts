@@ -23,34 +23,12 @@ import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { getHomeScope } from './homeScope';
 
-/*
- * New task across reloads and quits (CAN-6798). The signed-in account's
- * record, under its own key, holds two things with opposite rules:
- *
- * - The draft: only what was never dispatched. It follows the editor and is
- *   rewritten as it changes.
- * - The outbox: each message that may have reached its chat, written just
- *   before it is dispatched, keyed by its command id, and never edited. Its
- *   send removes it once over: taken, or handed to its chat's composer.
- *
- * At start the draft comes straight back. Each entry an earlier run left is
- * settled on its own: one its chat took goes, one never applied comes back
- * into New task's draft, and one that hasn't arrived and may still is shown
- * in its own project, never sent again without the person's choice. A
- * dispatched message never goes back into the editor by itself.
- *
- * Files held for a cloud draft are kept by name only: their bytes stay with
- * the person, who attaches them again.
- */
-
 const KEY_PREFIX = 'canopy:home-draft:v1:';
 
-/** Each account's record has its own key, so another's never overwrites it. */
 function keyFor(recordOwner: string): string {
   return `${KEY_PREFIX}${recordOwner}`;
 }
 const WRITE_DELAY_MS = 500;
-/** How long an entry that couldn't be checked waits before asking again. */
 const RETRY_DELAY_MS = 30_000;
 
 interface DraftSnapshot {
@@ -60,6 +38,7 @@ interface DraftSnapshot {
   readonly fileReferences: readonly FileReference[];
   readonly attachments: readonly AttachmentMeta[];
   readonly cloudFileNames: readonly string[];
+  readonly scheduledSendDraft?: { readonly runAt: string };
 }
 
 interface HomeDraftRecord {
@@ -67,42 +46,24 @@ interface HomeDraftRecord {
   readonly owner: string;
   readonly draft?: DraftSnapshot;
   readonly outbox?: readonly HomeOutboxEntry[];
-  /** Drafts an earlier run left for another project, kept apart. */
   readonly kept?: readonly HomeKeptDraft[];
 }
 
-/** The cloud message a send dispatches. */
 interface HomeSentDraft {
   readonly workspaceId: string;
   readonly text: string;
   readonly fileReferences: readonly FileReference[];
-  /** The names of the files it carries, whose bytes aren't kept. */
   readonly cloudFileNames: readonly string[];
 }
 
-/** The account records are written for; null until known or unreadable. */
 let owner: string | null = null;
 let writeTimer: ReturnType<typeof setTimeout> | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let installed: (() => void) | null = null;
-/** This run's sends, by message id, until each is over. */
 const live = new Map<string, HomeOutboxEntry>();
-/** Earlier runs' entries being checked now. */
 const checking = new Set<string>();
-/**
- * This run's sends that ended without word, by entry id: each is asked about
- * quietly a few times, and goes once taken. One still unanswered after that
- * waits for the next start.
- */
 const unsettled = new Map<string, number>();
-/**
- * This run's sends that ended without word before the account was known:
- * held until `restoreEarlierRun` writes them, as nothing is written while the
- * account is unknown. A send's entry is never dropped before it is written
- * or settled.
- */
 const awaitingOwner = new Map<string, HomeOutboxEntry>();
-/** This run's sends asked about quietly, by entry id, should one be refused late. */
 const quiet = new Map<string, HomeOutboxEntry>();
 const UNSETTLED_CHECK_DELAYS_MS = [2_000, 10_000, 30_000, 60_000, 120_000];
 
@@ -139,8 +100,6 @@ function fileReferencesOf(value: unknown): FileReference[] | null {
       absolutePath,
       ...(typeof repoName === 'string' ? { repoName } : {}),
       ...(typeof kind === 'string' ? { kind } : {}),
-      // Where the mention sits, so the restore expands that one and not an
-      // earlier copy of its text.
       ...(typeof textStart === 'number' && Number.isInteger(textStart)
         ? { textStart }
         : {}),
@@ -161,7 +120,6 @@ function attachmentsOf(value: unknown): AttachmentMeta[] | null {
       filename,
       absolutePath,
       ...(typeof sizeBytes === 'number' ? { sizeBytes } : {}),
-      // A Linear ticket or browser resource keeps the context it sends with.
       ...(isChatAttachmentPromptKind(promptKind) ? { promptKind } : {}),
     });
   }
@@ -173,6 +131,7 @@ function snapshotOf(value: unknown): DraftSnapshot | undefined {
   const { workspaceId, mode, text, cloudFileNames } = value;
   const fileReferences = fileReferencesOf(value.fileReferences);
   const attachments = attachmentsOf(value.attachments);
+  const scheduled = value.scheduledSendDraft;
   if (
     (workspaceId !== null && typeof workspaceId !== 'string') ||
     (mode !== 'chat' && mode !== 'pipeline') ||
@@ -189,6 +148,10 @@ function snapshotOf(value: unknown): DraftSnapshot | undefined {
     fileReferences,
     attachments,
     cloudFileNames,
+    ...(isRecord(scheduled) &&
+      typeof scheduled.runAt === 'string' && {
+        scheduledSendDraft: { runAt: scheduled.runAt },
+      }),
   };
 }
 
@@ -197,7 +160,6 @@ function entryOf(value: unknown): HomeOutboxEntry | undefined {
   const { id, userMessageId, workspaceId, text } = value;
   const destination = destinationOf(value.destination);
   const fileReferences = fileReferencesOf(value.fileReferences);
-  // The outbox holds cloud messages only.
   if (
     typeof id !== 'string' ||
     typeof userMessageId !== 'string' ||
@@ -256,14 +218,12 @@ function readRecord(recordOwner: string): HomeDraftRecord | null {
   return recordOf(parsed.owner, { draft, outbox, kept });
 }
 
-/** This account's record, or null for another account's or none. */
 function ownRecord(): HomeDraftRecord | null {
   if (owner === null) return null;
   const record = readRecord(owner);
   return record?.owner === owner ? record : null;
 }
 
-/** A record with exactly these parts. */
 function recordOf(
   recordOwner: string,
   parts: {
@@ -307,12 +267,6 @@ function updateRecord(
   writeRecord(change(ownRecord() ?? { version: 1, owner }));
 }
 
-/**
- * Deletes every other account's record, its draft and its outbox. This
- * computer keeps one signed-in account, so an account other than the one
- * signed in has signed out, or was signed out by another sign-in, whether
- * this window saw it go or the app quit first.
- */
 function dropOtherAccounts(signedIn: string): void {
   try {
     for (const key of Object.keys(window.localStorage))
@@ -335,7 +289,6 @@ function hasContent(snapshot: DraftSnapshot): boolean {
 function currentSnapshot(): DraftSnapshot {
   const state = useHomeComposerStore.getState();
   const held = state.cloudFiles.map(({ file }) => file.name);
-  // Files a restore asked for again stay named until attached or dismissed.
   const toAttach = (state.restoreNotice?.fileNames ?? []).filter(
     (name) => !held.includes(name),
   );
@@ -349,11 +302,9 @@ function currentSnapshot(): DraftSnapshot {
   };
 }
 
-/** Writes the draft being typed now, replacing any write still waiting. */
 function flushHomeDraftWrite(): void {
   if (writeTimer !== null) clearTimeout(writeTimer);
   writeTimer = null;
-  // Whatever New task holds is the draft: a sent message left it as it went.
   const snapshot = currentSnapshot();
   const draft = hasContent(snapshot) ? snapshot : undefined;
   updateRecord((record) => recordOf(record.owner, { ...record, draft }));
@@ -385,22 +336,10 @@ function removeEntry(id: string): void {
   );
 }
 
-/**
- * A New task message goes to its chat. In one step it moves into the outbox,
- * under the command id it posts as (a cloud message) or its message id, and
- * `leaveNewTask` takes it out of New task: from then on, whatever New task
- * holds is a new draft, never compared with the message. `replaces` names an
- * earlier entry this one sends again. Until the send is over New task shows
- * it as a read-only sending card.
- */
 export function noteHomeSendDispatched(send: {
   readonly userMessageId: string;
   readonly destination: HomeCloudDestination;
   readonly message: HomeSentDraft;
-  /**
-   * The account epoch the send was pressed under. A send whose account has
-   * changed since writes nothing: the record now belongs to another account.
-   */
   readonly accountEpoch: number;
   readonly commandId?: string;
   readonly replaces?: string;
@@ -425,7 +364,6 @@ export function noteHomeSendDispatched(send: {
   show({ entry, state: 'sending' });
 }
 
-/** The send is over: its chat took the message, or its composer holds it. */
 export function clearHomeSend(userMessageId: string): void {
   const entry = live.get(userMessageId);
   live.delete(userMessageId);
@@ -434,12 +372,6 @@ export function clearHomeSend(userMessageId: string): void {
   useHomeComposerStore.getState().removeOutboxCard(entry.id);
 }
 
-/**
- * The send ended without word that its chat took the message or its
- * composer holds it, as when the web core didn't answer: its entry stays,
- * for the next start to settle by its receipt. A send again's is shown now
- * as one that may still arrive.
- */
 export function keepHomeSendPending(
   userMessageId: string,
   options?: { readonly show?: boolean },
@@ -447,7 +379,6 @@ export function keepHomeSendPending(
   const entry = live.get(userMessageId);
   live.delete(userMessageId);
   if (entry === undefined) return;
-  // Not written yet: it waits for the account, then is asked about.
   if (owner === null) awaitingOwner.set(entry.id, entry);
   if (options?.show === true) {
     show({ entry, state: 'missing' });
@@ -458,11 +389,6 @@ export function keepHomeSendPending(
   if (owner !== null) checkUnsettledLater(entry, 0);
 }
 
-/**
- * A send its chat refused after it ended without word, as a running task's
- * queue can: no longer asked about, it shows now as one that may still
- * arrive, to send again or copy.
- */
 export function showHomeSendPending(id: string): void {
   const entry = quiet.get(id);
   if (entry === undefined) return;
@@ -488,7 +414,6 @@ async function checkUnsettled(
   entry: HomeOutboxEntry,
   attempt: number,
 ): Promise<void> {
-  // Superseded, let go, or another account's window since.
   if (unsettled.get(entry.id) !== attempt) return;
   const epoch = useWorkspaceContextStore.getState().accountEpoch;
   const outcome = await outcomeOf(entry);
@@ -506,19 +431,13 @@ async function checkUnsettled(
   checkUnsettledLater(entry, attempt + 1);
 }
 
-/**
- * A local first message that left New task as it was dispatched and then
- * failed comes back as a draft (CAN-6798): into an empty New task, or else
- * kept as its own card, never merged (rule 2). Local sends keep no outbox
- * entry; this keeps them no worse than when the message stayed in the
- * editor.
- */
 export function returnHomeDraft(draft: {
-  readonly workspaceId: string;
+  readonly workspaceId: string | null;
   readonly mode: HomeComposerMode;
   readonly text: string;
   readonly fileReferences: readonly FileReference[];
   readonly attachments: readonly AttachmentMeta[];
+  readonly scheduledSendDraft?: { readonly runAt: string };
 }): void {
   const piece: DraftSnapshot = { ...draft, cloudFileNames: [] };
   if (!hasContent(piece)) return;
@@ -537,7 +456,6 @@ export function returnHomeDraft(draft: {
   ]);
 }
 
-/** The person let an earlier message go, or sent it again. */
 export function dropHomeOutboxEntry(id: string): void {
   unsettled.delete(id);
   quiet.delete(id);
@@ -546,26 +464,21 @@ export function dropHomeOutboxEntry(id: string): void {
   useHomeComposerStore.getState().removeOutboxCard(id);
 }
 
-/** Whether the cloud lists this task, so it can still take a message. */
 function cloudTaskListed(destination: HomeCloudDestination): boolean {
   const worktreeId = webCoreLocalId(destination.worktreeId);
   if (worktreeId === null) return false;
-  // Listed under the project's key, which is its New task id.
   return (
     cloudCoworkStore
       .getState()
-      .tasksByProject[
-        destination.projectId
-      ]?.some((task) => task.worktreeId === worktreeId && task.deleted !== true && task.creation !== 'failed') ===
-    true
+      .tasksByProject[destination.projectId]?.some(
+        (task) =>
+          task.worktreeId === worktreeId &&
+          task.deleted !== true &&
+          task.creation !== 'failed',
+      ) === true
   );
 }
 
-/**
- * Where an earlier run's cloud message stands. `refused`: the web core
- * answered that it never applied it. `not_taken`: it hasn't arrived and may
- * still. `gone`: its task is gone.
- */
 type EntryOutcome = 'taken' | 'refused' | 'not_taken' | 'gone' | 'unknown';
 
 async function outcomeOf(entry: HomeOutboxEntry): Promise<EntryOutcome> {
@@ -575,7 +488,6 @@ async function outcomeOf(entry: HomeOutboxEntry): Promise<EntryOutcome> {
   return readWebCoreSendReceipt(destination, entry.id);
 }
 
-/** Puts a draft into an empty New task: two drafts are never merged. */
 function bringIntoNewTask(piece: DraftSnapshot): void {
   useHomeComposerStore.getState().restoreDraft({
     workspaceId: piece.workspaceId,
@@ -587,10 +499,12 @@ function bringIntoNewTask(piece: DraftSnapshot): void {
       piece.cloudFileNames.length > 0
         ? { fileNames: piece.cloudFileNames }
         : null,
+    ...(piece.scheduledSendDraft && {
+      scheduledSendDraft: piece.scheduledSendDraft,
+    }),
   });
 }
 
-/** An entry's message as a draft: its files kept by name. */
 function draftOfEntry(entry: HomeOutboxEntry): DraftSnapshot {
   return {
     workspaceId: entry.workspaceId,
@@ -602,16 +516,10 @@ function draftOfEntry(entry: HomeOutboxEntry): DraftSnapshot {
   };
 }
 
-/**
- * Whether a draft for this project belongs in New task in the context the
- * person is in. One for another organization's project stays a kept card:
- * brought in, Home would move it to another project and drop its files.
- */
 function entersNewTaskHere(workspaceId: string | null): boolean {
   return workspaceId === null || !getHomeScope().isOutOfScope(workspaceId);
 }
 
-/** Whether the projects and the person's context are known. */
 function scopeKnown(): boolean {
   return (
     useWorkspaceContextStore.getState().hydrated &&
@@ -619,21 +527,10 @@ function scopeKnown(): boolean {
   );
 }
 
-/**
- * Whether New task can take a draft back by itself now: as the person can,
- * and once the projects and context are known, so one met before then is
- * kept until they are. The person can still move it in themselves.
- */
 function comesBackHere(workspaceId: string | null): boolean {
   return scopeKnown() && canMoveIntoNewTask(workspaceId);
 }
 
-/**
- * Whether a draft for this project can come back into New task now: nothing
- * is sending, New task is empty, and the project is in the person's context.
- * Two drafts are never merged: one that meets another is kept as a card
- * until the person moves it back.
- */
 export function canMoveIntoNewTask(workspaceId: string | null): boolean {
   const state = useHomeComposerStore.getState();
   return (
@@ -648,11 +545,6 @@ function setKept(kept: readonly HomeKeptDraft[]): void {
   useHomeComposerStore.setState({ keptDrafts: kept });
 }
 
-/**
- * Keeps what New task holds as a card before Home clears it for another
- * context (rule 2), so it is never thrown away. Answers whether there was
- * anything to keep.
- */
 export function keepHomeDraftApart(): boolean {
   const piece = currentSnapshot();
   if (!hasContent(piece)) return false;
@@ -660,32 +552,27 @@ export function keepHomeDraftApart(): boolean {
     ...useHomeComposerStore.getState().keptDrafts,
     { id: crypto.randomUUID(), ...piece },
   ]);
-  // Its files to attach again go with it.
   useHomeComposerStore.getState().setRestoreNotice(null);
   return true;
 }
 
-/** Brings a draft kept for another project back into New task. */
 export function moveKeptDraftIntoNewTask(id: string): boolean {
   const kept = useHomeComposerStore.getState().keptDrafts;
   const draft = kept.find((each) => each.id === id);
   if (draft === undefined || !canMoveIntoNewTask(draft.workspaceId))
     return false;
   bringIntoNewTask(draft);
-  // The draft holds it before the kept list lets it go.
   flushHomeDraftWrite();
   setKept(kept.filter((each) => each.id !== id));
   return true;
 }
 
-/** The person let a kept draft go. */
 export function dropKeptDraft(id: string): void {
   setKept(
     useHomeComposerStore.getState().keptDrafts.filter((each) => each.id !== id),
   );
 }
 
-/** Brings a never-applied message back into New task's draft, as an edit. */
 export function moveHomeOutboxEntryIntoNewTask(id: string): boolean {
   const card = useHomeComposerStore
     .getState()
@@ -695,7 +582,6 @@ export function moveHomeOutboxEntryIntoNewTask(id: string): boolean {
   if (card === undefined || !canMoveIntoNewTask(card.entry.workspaceId))
     return false;
   bringIntoNewTask(draftOfEntry(card.entry));
-  // The draft holds it before the outbox lets it go.
   flushHomeDraftWrite();
   removeEntry(id);
   useHomeComposerStore
@@ -704,13 +590,10 @@ export function moveHomeOutboxEntryIntoNewTask(id: string): boolean {
   return true;
 }
 
-/** Whether a card shows in the project New task is on now. */
 export function outboxCardShowsIn(
   card: HomeOutboxCard,
   workspaceId: string | null,
 ): boolean {
-  // A message that may still arrive shows only in its own project; one that
-  // is settled, or waits to come back into New task, shows in any.
   return card.state === 'missing' || card.state === 'checking'
     ? card.entry.workspaceId === workspaceId
     : true;
@@ -728,10 +611,6 @@ function scheduleRetry(): void {
   }, RETRY_DELAY_MS);
 }
 
-/**
- * Settles one entry an earlier run left, on its own, and answers where it
- * stands, or null when it was let go or another account's.
- */
 async function settleEntry(
   entry: HomeOutboxEntry,
 ): Promise<EntryOutcome | null> {
@@ -740,7 +619,6 @@ async function settleEntry(
   const epoch = useWorkspaceContextStore.getState().accountEpoch;
   try {
     const outcome = await outcomeOf(entry);
-    // Another account's window, or the person let it go meanwhile.
     if (
       useWorkspaceContextStore.getState().accountEpoch !== epoch ||
       !(ownRecord()?.outbox ?? []).some((each) => each.id === entry.id)
@@ -772,18 +650,12 @@ async function settleEntry(
   }
 }
 
-/**
- * Asks once more about a message that may still arrive, just before the
- * person sends it again: answers whether it is still missing, so a send
- * again never follows one that arrived or was refused meanwhile.
- */
 export async function stillMissingBeforeSendAgain(
   entry: HomeOutboxEntry,
 ): Promise<'missing' | 'gone' | 'settled' | 'unknown'> {
   const outcome = await settleEntry(entry);
   if (outcome === 'not_taken') return 'missing';
   if (outcome === 'gone') return 'gone';
-  // Still unanswered, it stays as it was, for the person to try again.
   if (outcome === 'unknown' || outcome === null) {
     if (outcome === 'unknown') show({ entry, state: 'missing' });
     return 'unknown';
@@ -791,15 +663,6 @@ export async function stillMissingBeforeSendAgain(
   return 'settled';
 }
 
-/**
- * Stops a message that may still arrive from ever arriving, before it is
- * sent again or discarded (CAN-6856). Answers where it stands: `superseded`
- * when it never will; `settled` when its task took it first, now shown as
- * sent; `gone` when its task is gone; `unfenced` when the cloud, or just its
- * chat, can't stop
- * it, so a resend could deliver it twice; `unknown` when the cloud couldn't
- * say, or the person or the account moved on meanwhile.
- */
 export async function supersedeHomeOutboxEntry(
   entry: HomeOutboxEntry,
 ): Promise<'superseded' | 'settled' | 'gone' | 'unfenced' | 'unknown'> {
@@ -815,13 +678,11 @@ export async function supersedeHomeOutboxEntry(
       return 'settled';
     case 'superseded':
       useHomeComposerStore.setState({ sendAgainMayDuplicate: false });
-      // Stopped, though its task is no longer listed: it goes as a new task.
       return cloudTaskListed(entry.destination) ? 'superseded' : 'gone';
     case 'unfenced':
       useHomeComposerStore.setState({ sendAgainMayDuplicate: true });
       return 'unfenced';
     case 'chatUnfenced':
-      // Only this chat can't stop a send: other chats' cards still can.
       useHomeComposerStore.setState((state) => ({
         sendAgainMayDuplicateChats: state.sendAgainMayDuplicateChats.includes(
           entry.destination.chatId,
@@ -836,11 +697,6 @@ export async function supersedeHomeOutboxEntry(
   }
 }
 
-/**
- * Asks about each message an earlier run left that New task can't place
- * yet: new ones, those that couldn't be checked before and, once the cloud
- * is back, those that may still arrive.
- */
 function checkEarlierSends(options?: { readonly missing?: boolean }): void {
   const cards = useHomeComposerStore.getState().outboxCards;
   const liveIds = new Set([
@@ -859,29 +715,19 @@ function checkEarlierSends(options?: { readonly missing?: boolean }): void {
   }
 }
 
-/**
- * Brings the first kept draft that can come into an empty New task here
- * into it, as the start does for what an earlier run left.
- */
 function bringKeptIntoNewTask(): void {
   const kept = useHomeComposerStore.getState().keptDrafts;
   const index = kept.findIndex((each) => comesBackHere(each.workspaceId));
   const piece = kept[index];
   if (piece === undefined) return;
   bringIntoNewTask(piece);
-  // What came back is in the draft before the kept list lets it go.
   flushHomeDraftWrite();
   setKept(kept.filter((_, each) => each !== index));
 }
 
-/** Brings back the draft an earlier run left, then asks about its sends. */
 function restoreEarlierRun(): void {
   const record = ownRecord();
   const draft = record?.draft;
-  // A draft for another project than the one New task holds a draft for by
-  // now never joins it: it is kept apart, as are any kept before, and any
-  // this run kept before the account was known, which nothing could write
-  // until now (rule 3).
   const saved = record?.kept ?? [];
   const savedIds = new Set(saved.map((each) => each.id));
   const kept: HomeKeptDraft[] = [
@@ -894,12 +740,9 @@ function restoreEarlierRun(): void {
     if (comesBackHere(draft.workspaceId)) bringIntoNewTask(draft);
     else kept.push({ id: crypto.randomUUID(), ...draft });
   }
-  // What came back is in the draft before the kept list takes the rest.
   flushHomeDraftWrite();
   setKept(kept);
   bringKeptIntoNewTask();
-  // This run's sends dispatched before the account was known, still under
-  // way or ended without word.
   for (const entry of live.values()) writeEntry(entry);
   const waited = [...awaitingOwner.values()];
   awaitingOwner.clear();
@@ -926,11 +769,6 @@ async function resolveOwner(): Promise<string | null> {
   }
 }
 
-/**
- * Keeps New task's draft and outbox across reloads and quits from now on,
- * and brings back what an earlier run left. Installed once per window;
- * returns its uninstall.
- */
 export function installHomeDraftPersistence(): () => void {
   if (installed !== null) return installed;
   let active = true;
@@ -951,24 +789,38 @@ export function installHomeDraftPersistence(): () => void {
     )
       scheduleDraftWrite();
   });
+  let accountUnread = false;
+  const adoptSignedOut = (): void => {
+    if (
+      !accountUnread ||
+      owner !== null ||
+      useWorkspaceContextStore.getState().messageOwner !== 'signed-out'
+    )
+      return;
+    owner = 'signed-out';
+    restoreEarlierRun();
+  };
   const begin = (): void => {
-    // A reply for an account the window has since left is dropped: its
-    // draft and sends never reach the next account's New task.
     const epoch = useWorkspaceContextStore.getState().accountEpoch;
+    accountUnread = false;
     void resolveOwner().then((resolved) => {
       if (!active || useWorkspaceContextStore.getState().accountEpoch !== epoch)
         return;
-      // Only a definite answer decides who left; an unreadable one keeps all.
-      if (resolved !== null) dropOtherAccounts(resolved);
+      if (resolved === null) {
+        accountUnread = true;
+        adoptSignedOut();
+        return;
+      }
+      dropOtherAccounts(resolved);
       owner = resolved;
-      if (owner !== null) restoreEarlierRun();
+      restoreEarlierRun();
     });
   };
-  // Another account never sees this one's draft or sends: they wait for the
-  // next account's read, which removes them once that account is the one
-  // signed in.
   const stopAccount = useWorkspaceContextStore.subscribe((state, previous) => {
-    if (state.accountEpoch === previous.accountEpoch) return;
+    if (state.accountEpoch === previous.accountEpoch) {
+      adoptSignedOut();
+      return;
+    }
     if (writeTimer !== null) clearTimeout(writeTimer);
     writeTimer = null;
     owner = null;
@@ -980,8 +832,6 @@ export function installHomeDraftPersistence(): () => void {
     retryTimer = null;
     begin();
   });
-  // A draft kept at the start only because the projects or context weren't
-  // known yet comes into New task once they are.
   let waitingForScope = !scopeKnown();
   const onScope = (): void => {
     if (!waitingForScope || !scopeKnown()) return;
@@ -990,7 +840,6 @@ export function installHomeDraftPersistence(): () => void {
   };
   const stopProjects = useProjectsStore.subscribe(onScope);
   const stopContext = useWorkspaceContextStore.subscribe(onScope);
-  // A cloud answer may only come once the cloud is online.
   const stopCloud = cloudCoworkStore.subscribe((state, previous) => {
     if (state.status === 'online' && previous.status !== 'online')
       checkEarlierSends({ missing: true });

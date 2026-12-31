@@ -67,11 +67,6 @@ const PREVIEW_STATES: readonly { state: PreviewState; label: string }[] = [
   { state: 'imported', label: 'Already added: Open workflow' },
 ];
 
-/**
- * The curated workflow catalog's failure notices and the preview dialog a
- * Browse row opens. The dialog is a real modal: each button opens it in one
- * state, and Escape or the close control returns here.
- */
 export function CuratedWorkflowsSpecimen(): JSX.Element {
   const [open, setOpen] = useState<PreviewState | null>(null);
   return (

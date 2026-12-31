@@ -23,6 +23,8 @@ import {
   filesystemFileReadError,
   readFilesystemFile,
   readFilesystemFileRange,
+  resolveFilesystemFileIdentity,
+  type FilesystemFileIdentity,
   type FilesystemFileRangeRead,
   type FilesystemFileReadIo,
 } from './file-reader';
@@ -56,7 +58,6 @@ async function snapshot(
   dependencies: FilesystemScopeDependencies,
   operation: FilesystemReadOperation,
 ): Promise<{ catalog: FilesystemRootCatalog; catalogRevision: string }> {
-  // Visibility is a view of directory contents, not part of the trusted root mapping.
   const catalog = await readFilesystemScope(
     scope,
     { ...dependencies, rootVisibility: () => Promise.resolve(true) },
@@ -76,14 +77,12 @@ async function snapshot(
       catalogRevision: await createCatalogRevision(catalog, dependencies, key),
     };
   } catch (error) {
-    // A root identity the system refused to read is not an invalid scope.
     throw isUnreadablePathError(error)
       ? filesystemScopeError(operation, 'snapshotUnavailable', error)
       : filesystemScopeError(operation, 'invalidState');
   }
 }
 
-/** Opt-in adapters must refuse unversioned daemon results, without a legacy fallback. */
 export function requireFilesystemCatalogRevision(
   result: { catalogRevision?: unknown },
   operation: FilesystemReadOperation,
@@ -104,7 +103,6 @@ export function requireFilesystemCatalogRevision(
   return result.catalogRevision;
 }
 
-/** R4 supplies local projection; this guard re-resolves authority without relisting a directory. */
 export async function withVerifiedFilesystemCatalog<Result>(
   scope: CanopyWorkspaceScope,
   catalogRevision: string,
@@ -116,8 +114,6 @@ export async function withVerifiedFilesystemCatalog<Result>(
     try {
       return await snapshot(scope, dependencies, operation);
     } catch (error) {
-      // A catalog that can't be read is not a changed one: a refresh would
-      // fail the same way, so the caller must not retry on it.
       if (isFilesystemSnapshotUnavailable(error)) throw error;
       throw filesystemScopeError(operation, 'revisionConflict');
     }
@@ -222,19 +218,10 @@ export async function listFilesystemScopeDirectory(
 }
 
 export interface FilesystemScopeFileReadOptions {
-  /**
-   * The JSON-encoded result budget of the binding that carries the result;
-   * omitted on an unframed in-process host.
-   */
   readonly maxResultBytes?: number;
   readonly io?: FilesystemFileReadIo;
 }
 
-/**
- * `worker.filesystem.file.read` over the trusted scope catalog: the read runs
- * between two catalog resolutions and any root of the scope may contain the
- * resolved file.
- */
 export async function readFilesystemScopeFile(
   params: WorkerFilesystemFileReadParams,
   dependencies: FilesystemScopeDependencies,
@@ -270,11 +257,39 @@ export async function readFilesystemScopeFile(
   return result;
 }
 
-/**
- * One byte range of a file over the trusted scope catalog, read between two
- * catalog resolutions as {@link readFilesystemScopeFile} reads a whole file
- * (CAN-10565). In process only: no `worker.filesystem.*` operation carries it.
- */
+export async function resolveFilesystemScopeFile(
+  params: Pick<
+    WorkerFilesystemFileReadParams,
+    'scope' | 'fileRootId' | 'relativePath' | 'catalogRevision'
+  >,
+  dependencies: FilesystemScopeDependencies,
+  options: { readonly io?: FilesystemFileReadIo } = {},
+): Promise<FilesystemFileIdentity> {
+  const { catalogRevision } = await snapshot(
+    params.scope,
+    dependencies,
+    'file',
+  );
+  if (
+    params.catalogRevision !== undefined &&
+    params.catalogRevision !== catalogRevision
+  )
+    throw filesystemScopeError('file', 'revisionConflict');
+  return withVerifiedFilesystemCatalog(
+    params.scope,
+    catalogRevision,
+    dependencies,
+    'file',
+    (catalog) =>
+      resolveFilesystemFileIdentity({
+        roots: catalog.roots,
+        fileRootId: params.fileRootId,
+        relativePath: params.relativePath,
+        ...(options.io && { io: options.io }),
+      }),
+  );
+}
+
 export async function readFilesystemScopeFileRange(
   params: {
     readonly scope: CanopyWorkspaceScope;
@@ -305,24 +320,14 @@ export async function readFilesystemScopeFileRange(
 }
 
 export interface FilesystemScopeSearchOptions {
-  /** The open walks cursors continue; one per host. */
   readonly engine: FilesystemSearchEngine;
-  /** The request's matcher and Git ignore listing, read per new walk. */
   readonly inputs: () => Promise<FilesystemSearchInputs>;
-  /** The JSON-encoded page budget of the binding that carries the result. */
   readonly maxResultBytes?: number;
   readonly signal?: AbortSignal;
-  /** The caller a new walk belongs to: only it resumes the cursor. */
   readonly owner?: string;
-  /** Paused walks kept per owner; past it, the owner's own oldest goes. */
   readonly maxOwnerWalks?: number;
 }
 
-/**
- * `worker.filesystem.search` over the trusted scope catalog. Every page runs
- * between two catalog resolutions, and a cursor continues only under the
- * revision its walk started under. Walk failures are `invalidState`.
- */
 export async function searchFilesystemScope(
   params: WorkerFilesystemSearchParams,
   dependencies: FilesystemScopeDependencies,
@@ -369,11 +374,6 @@ export async function searchFilesystemScope(
   );
 }
 
-/**
- * `worker.filesystem.link.resolve` over the trusted scope catalog: the
- * resolution runs between two catalog resolutions, against every root of
- * the scope in catalog order.
- */
 export async function resolveFilesystemScopeLink(
   params: WorkerFilesystemLinkResolveParams,
   dependencies: FilesystemScopeDependencies,

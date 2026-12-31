@@ -23,7 +23,6 @@ import {
 import type { ChannelClient } from './channel-client';
 import { anyReply } from './decoders';
 
-/** Thrown when the computer answers with something that is not the shape. */
 class HarnessSetupReplyError extends Error {
   constructor(channel: string) {
     super(`The computer sent an unexpected reply on ${channel}.`);
@@ -31,12 +30,6 @@ class HarnessSetupReplyError extends Error {
   }
 }
 
-/**
- * Thrown before the transport for a value the computer's browser policy
- * would refuse (CAN-6718 review W1). Its message is the fix, so a host's
- * failure port may show it as the sentence (`inputRefused`). Nothing was
- * sent.
- */
 class HarnessSetupInputError extends Error {
   readonly inputRefused = true;
   constructor(message: string) {
@@ -47,19 +40,8 @@ class HarnessSetupInputError extends Error {
 
 const SIGN_IN_LINE_REFUSED = 'Paste the code on one line.';
 
-/**
- * The `harnessSetup` member over the channels in its manifest entry
- * (`REMOTE_MEMBER_CHANNELS.harnessSetup`). Every reply is read with the
- * protocol's reader, so a field the shared rows don't know never reaches
- * them; a reply that is not the shape rejects. Pushes that are not the shape
- * are dropped.
- */
 export function createChannelHarnessSetupClient(
   transportChannels: ChannelClient,
-  /**
-   * Runs one invoke, reporting an older computer's refusal of the channel
-   * as the update-the-desktop message.
-   */
   onOutdatedHost: <T>(
     channel: RemoteIpcChannel,
     invoke: () => Promise<T>,
@@ -97,8 +79,6 @@ export function createChannelHarnessSetupClient(
       const value = reader(payload);
       if (value !== null) listener(value);
     });
-  // `account` answers `null` when signed out, so "not the shape" can't be
-  // told apart from it by the reader alone.
   const readAccount = async <T>(
     channel: RemoteIpcChannel,
     reader: (value: unknown) => T | null,
@@ -130,7 +110,6 @@ export function createChannelHarnessSetupClient(
     },
     cursor: {
       status: () => read(C.cursorConnectionStatus, readHarnessCursorStatus),
-      // The browser shows the sign-in link itself (`signInUrl`).
       connect: () =>
         read(
           C.cursorConnectionConnect,

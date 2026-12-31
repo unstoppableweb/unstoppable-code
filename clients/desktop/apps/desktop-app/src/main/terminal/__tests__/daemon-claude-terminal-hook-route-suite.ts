@@ -9,19 +9,6 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-/*
- * CAN-9905 (boss rulings 10:4x and 10:5x UK Dec 21): Electron main's side of
- * a worktree chat's daemon-owned Claude terminal.
- * - Hook forwarding: a hook the CLI posts to main's loopback listener becomes
- *   exactly one typed `core.terminal.claude.hook`, carrying main's own record
- *   of who wrote a submitted prompt, and main's terminal session service is
- *   not called. A daemon that does not answer leaves a tool call denied.
- * - Token custody, main's half: main vouches for a launch once; the token is
- *   redeemed once, only for the launch, scope and session it names.
- * - Scope split: only ordinary worktree chats under the daemon agent host
- *   route take this path; Bot, App Advisor and app-scope chats keep main's.
- */
-
 const scope = { projectId: 'proj-1', worktreeId: 'wt-1', chatId: 'chat-1' };
 const AUTH = 'route-token-'.padEnd(43, 'x');
 
@@ -38,6 +25,7 @@ function freePort(): Promise<number> {
 function post(
   url: string,
   body: unknown,
+  finishBody?: Promise<void>,
 ): Promise<{ status: number; json: unknown }> {
   return new Promise((resolve, reject) => {
     const text = JSON.stringify(body);
@@ -61,7 +49,10 @@ function post(
         }),
       );
     });
-    req.end(text);
+    if (finishBody) {
+      req.flushHeaders();
+      void finishBody.then(() => req.end(text), reject);
+    } else req.end(text);
   });
 }
 
@@ -69,10 +60,8 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
   describe('CAN-9905 Claude terminal hooks forwarded to core-daemon', () => {
     it("forwards a hook at main's listener as exactly one core.terminal.claude.hook with the prompt origin, never calling main's session service", async () => {
       await jest.isolateModulesAsync(async () => {
-        const handleHookCallback = jest.fn();
         const markHookState = jest.fn();
         const getService = jest.fn(() => ({
-          handleHookCallback,
           markHookState,
         }));
         jest.doMock(
@@ -104,14 +93,15 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
             });
           },
         );
-        const origins: [string, boolean][] = [];
+        const origins: [typeof scope, boolean][] = [];
         const forward = route.createClaudeTerminalHookForwarder(
           scope,
           'session-hk',
           {
+            ownsTerminal: () => true,
             session: () => Promise.resolve({ instruction } as never),
-            takePromptOrigin: (chatId, consume) => {
-              origins.push([chatId, consume]);
+            takePromptOrigin: (chat, consume) => {
+              origins.push([chat, consume]);
               return 'remote';
             },
           },
@@ -130,14 +120,13 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
           });
           const url = service.getClaudeTerminalHookUrl('session-hk');
 
-          // A typed prompt: main's origin record is consumed and carried.
           await expect(
             post(url, {
               hookEventName: 'UserPromptSubmit',
               hookPayload: { prompt: 'hello', session_id: 'sdk-1' },
             }),
           ).resolves.toEqual({ status: 200, json: null });
-          expect(origins).toEqual([['chat-1', true]]);
+          expect(origins).toEqual([[scope, true]]);
           expect(instruction).toHaveBeenCalledTimes(1);
           expect(instruction).toHaveBeenLastCalledWith(
             'core.terminal.claude.hook',
@@ -145,12 +134,15 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
               scope,
               sessionKey: 'session-hk',
               hookEventName: 'UserPromptSubmit',
-              hookPayload: { prompt: 'hello', session_id: 'sdk-1' },
+              hookPayload: {
+                prompt: 'hello',
+                session_id: 'sdk-1',
+                __mainPromptSubmission: expect.any(String) as string,
+              },
               origin: 'remote',
             },
           );
 
-          // A tool call: the daemon's answer reaches the CLI unchanged.
           const payload = {
             tool_name: 'Bash',
             tool_input: { command: 'ls' },
@@ -170,8 +162,6 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
             },
           );
 
-          // The daemon did not answer: the tool call is denied, a prompt
-          // hook gets no answer, and main still decides nothing.
           answering = false;
           await expect(
             post(url, { hookEventName: 'PreToolUse', hookPayload: payload }),
@@ -190,14 +180,283 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
           ).resolves.toEqual({ status: 200, json: null });
           expect(instruction).toHaveBeenCalledTimes(4);
           expect(getService).not.toHaveBeenCalled();
-          expect(handleHookCallback).not.toHaveBeenCalled();
           expect(markHookState).not.toHaveBeenCalled();
         } finally {
           service.unregisterCanopyWorktreeSessionRoute('session-hk');
           await service.shutdown();
         }
       });
-      // The listener's module graph loads cold inside the isolated registry.
+    }, 30_000);
+
+    it("never lets a prompt core-daemon did not hear of read as the previous turn's, and records that its turn runs", async () => {
+      const route = await import('../daemon-claude-terminal-hook-route');
+      const { isTerminalRemotePending } =
+        await import('../../remote-control/host/terminal-input-origin');
+      const typing = await import('../../remote-control/host/terminal-typing');
+      const { terminalPresentationPrompt } =
+        await import('@canopy/desktop-shared/lib/terminal-presentation');
+      const stored = terminalPresentationPrompt('Go', 'lost-input');
+      const away = (): Promise<never> =>
+        Promise.reject(new Error('The daemon went away.'));
+      const silent = (): Promise<never> => new Promise(() => undefined);
+      const cases = [
+        { prompt: 'typed', origin: 'remote', remote: true },
+        { prompt: 'typed', origin: 'remote', remote: true, answer: silent },
+        { prompt: 'typed', origin: 'none', remote: true },
+        { prompt: 'typed', origin: 'local', remote: false },
+        { prompt: stored, origin: 'local', remote: true },
+        { prompt: stored, origin: 'main', remote: false },
+      ] as const;
+      for (const [index, sample] of cases.entries()) {
+        const chat = { ...scope, chatId: `chat-lost-${index}` };
+        const answer = 'answer' in sample ? sample.answer : away;
+        const forward = route.createClaudeTerminalHookForwarder(
+          chat,
+          'session-lost',
+          {
+            ownsTerminal: () => true,
+            session: () => Promise.resolve({ instruction: answer } as never),
+            takePromptOrigin: () => sample.origin,
+          },
+        );
+        const answered = forward({
+          hookEventName: 'UserPromptSubmit',
+          hookPayload: { prompt: sample.prompt },
+        } as never);
+        if (answer !== silent) await answered;
+        if (sample.prompt === stored)
+          expect(typing.wasTerminalInputSubmitted(chat, 'lost-input')).toBe(
+            true,
+          );
+        expect([index, isTerminalRemotePending(chat)]).toEqual([
+          index,
+          sample.remote,
+        ]);
+        expect(typing.terminalTurnUnreported(chat)).toBe(true);
+        const ended = forward({
+          hookEventName: 'Stop',
+          hookPayload: {},
+        } as never);
+        if (answer !== silent) await ended;
+        expect(typing.terminalTurnUnreported(chat)).toBe(false);
+      }
+      const compact = { ...scope, chatId: 'chat-compact' };
+      typing.noteTerminalTyping(compact, '/compact\r');
+      const working = (at: number): boolean => {
+        const now = jest.spyOn(Date, 'now').mockReturnValue(at);
+        try {
+          return typing.terminalMayBeWorking(compact);
+        } finally {
+          now.mockRestore();
+        }
+      };
+      const later = Date.now() + 10_000;
+      expect(working(later)).toBe(true);
+      await route.createClaudeTerminalHookForwarder(
+        compact,
+        'session-compact',
+        {
+          ownsTerminal: () => true,
+          session: () => Promise.resolve({ instruction: away } as never),
+        },
+      )({ hookEventName: 'PostCompact', hookPayload: {} } as never);
+      expect(working(later)).toBe(false);
+    });
+
+    it.each(['exit', 'replacement'])(
+      'ignores a hook body that finishes arriving after %s',
+      async (end) => {
+        const route = await import('../daemon-claude-terminal-hook-route');
+        const origin =
+          await import('../../remote-control/host/terminal-input-origin');
+        const typing =
+          await import('../../remote-control/host/terminal-typing');
+        const chat = { ...scope, chatId: `body-${end}` };
+        let owner: string | undefined = 'first';
+        const instruction = jest.fn().mockResolvedValue({ output: null });
+        const forward = route.createClaudeTerminalHookForwarder(chat, 'first', {
+          ownsTerminal: () => owner === 'first',
+          session: () => Promise.resolve({ instruction }),
+        });
+        const body = Promise.withResolvers<Parameters<typeof forward>[0]>();
+        const pending = body.promise.then(forward);
+        owner = end === 'exit' ? undefined : 'second';
+        origin.forgetTerminalInput(chat);
+        const mark = typing.terminalTypingMark();
+        if (owner) origin.recordTerminalInput(chat, false, 'new draft');
+        const before = origin.nextTerminalPromptOrder();
+        body.resolve({
+          hookEventName: 'UserPromptSubmit',
+          hookPayload: { prompt: 'old' },
+        });
+        await expect(pending).resolves.toBeUndefined();
+        expect(typing.terminalTurnUnreported(chat)).toBe(false);
+        expect(origin.isTerminalRemotePending(chat)).toBe(false);
+        expect(typing.terminalHoldsTyping(chat, mark)).toBe(Boolean(owner));
+        expect(origin.nextTerminalPromptOrder()).toBe(before + 1);
+        await expect(
+          forward({ hookEventName: 'PreToolUse', hookPayload: {} }),
+        ).resolves.toMatchObject({
+          hookSpecificOutput: { permissionDecision: 'deny' },
+        });
+        expect(instruction).not.toHaveBeenCalled();
+        if (owner)
+          expect(origin.takeTerminalPromptOrigin(chat, true)).toBe('local');
+        origin.forgetTerminalInput(chat);
+      },
+    );
+
+    it.each(['exit', 'replacement'])(
+      'ignores a failed prompt forward after terminal %s',
+      async (end) => {
+        const route = await import('../daemon-claude-terminal-hook-route');
+        const origin =
+          await import('../../remote-control/host/terminal-input-origin');
+        const { terminalPresentationPrompt } =
+          await import('@canopy/desktop-shared/lib/terminal-presentation');
+        const chat = { ...scope, chatId: `late-${end}` };
+        let owner: string | undefined = 'first';
+        const sent = Promise.withResolvers<void>();
+        const reply = Promise.withResolvers<never>();
+        const forward = route.createClaudeTerminalHookForwarder(chat, 'first', {
+          ownsTerminal: () => owner === 'first',
+          session: () =>
+            Promise.resolve({
+              instruction: () => {
+                sent.resolve();
+                return reply.promise;
+              },
+            }),
+        });
+        origin.recordTerminalInput(chat, false);
+        const pending = forward({
+          hookEventName: 'UserPromptSubmit',
+          hookPayload: { prompt: terminalPresentationPrompt('Go', 'late') },
+        });
+        await sent.promise;
+        expect(origin.isTerminalRemotePending(chat)).toBe(false);
+        owner = end === 'exit' ? undefined : 'second';
+        origin.forgetTerminalInput(chat);
+        if (owner) origin.recordTerminalInput(chat, false, 'new draft');
+        reply.reject(new Error('The daemon went away.'));
+        await pending;
+        expect(origin.isTerminalRemotePending(chat)).toBe(false);
+        if (owner) {
+          expect(origin.takeTerminalPromptOrigin(chat, true)).toBe('local');
+          origin.forgetTerminalInput(chat);
+        }
+      },
+    );
+
+    it("CAN-10932: stages a Claude launch's read-back MCP headers as a headersHelper and serves them only to its session", async () => {
+      const { McpHttpProxyService } =
+        await import('../../mcp/http-proxy-service');
+      const { CANOPY_HOOKS_CLAUDE_TERMINAL_MCP_HEADERS_PATH } =
+        await import('@canopy/desktop-shared/lib/desktop-integration-transport');
+      const {
+        assembleInteractiveClaudeTerminalLaunch,
+        CLAUDE_MCP_HEADERS_HELPER_PLACEHOLDER_AUTHORIZATION,
+      } =
+        await import('@canopy/core-runtime/node/agent/claude-worker-launch/assemble');
+      const secret = 'device-secret-value';
+      const headers = {
+        Authorization: `Bearer ${secret}`,
+        'X-Env': '${FOO}',
+      };
+      const service = new McpHttpProxyService();
+      await service.ensureStarted(await freePort());
+      try {
+        await service.registerCanopyWorktreeSessionRoute({
+          sessionKey: 'session-mh',
+          ...scope,
+          sdkSessionId: 'sdk-1',
+          authToken: AUTH,
+          createdAt: Date.now(),
+          chatTurn: true,
+          hookHandler: () => Promise.resolve(undefined),
+        });
+        const refs = service.setClaudeMcpHeaders(
+          'session-mh',
+          new Map([['device', headers]]),
+        );
+        const ref = refs.get('device') ?? '';
+        const url = service.getClaudeMcpHeadersUrl('session-mh');
+        expect(new URL(url).pathname).toBe(
+          `${CANOPY_HOOKS_CLAUDE_TERMINAL_MCP_HEADERS_PATH}/session-mh`,
+        );
+
+        const assembly = assembleInteractiveClaudeTerminalLaunch({
+          platform: 'linux',
+          brand: {
+            internalName: 'canopy',
+            displayName: 'Canopy',
+            integrationTokenEnvVar: 'CANOPY_TOKEN',
+            envName: (suffix) => `CANOPY_${suffix}`,
+            envCandidates: (suffix) => [`CANOPY_${suffix}`],
+          },
+          binaries: { ripgrepBinaryPath: '/rg', nodeExecutablePath: '/node' },
+          endpoint: { mcpUrl: url, hookUrl: url },
+          tokenTransport: 'env',
+          ...scope,
+          cwd: '/work',
+          runtimeDir: '/rt',
+          sessionKey: 'session-mh',
+          authToken: AUTH,
+          sdkSessionId: 'sdk-1',
+          resumeExistingSession: false,
+          settingSources: [],
+          thinking: {},
+          canopyMcpServerName: 'canopy',
+          suppressNativeAutoMemory: false,
+          mcpServers: {
+            device: { type: 'http', url: 'https://device.test/mcp', headers },
+          },
+          mcpHeadersHelper: { url, refs },
+          now: () => 1,
+          warn: () => undefined,
+        });
+        for (const file of assembly.files)
+          expect(file.content).not.toContain(secret);
+        const config = assembly.files.find(
+          (file) => file.role === 'mcp-config',
+        );
+        const staged = JSON.parse(config?.content ?? '{}') as {
+          mcpServers?: Record<string, unknown>;
+        };
+        expect(staged.mcpServers?.device).toEqual({
+          type: 'http',
+          url: 'https://device.test/mcp',
+          headers: {
+            Authorization: CLAUDE_MCP_HEADERS_HELPER_PLACEHOLDER_AUTHORIZATION,
+          },
+          headersHelper: `'/rt/canopy-mcp-headers.sh' ${ref}`,
+        });
+
+        const get = (token?: string, method = 'GET'): Promise<unknown> =>
+          new Promise((resolve, reject) => {
+            const req = request(`${url}/${ref}`, {
+              method,
+              headers: token ? { authorization: `Bearer ${token}` } : {},
+            });
+            req.on('error', reject);
+            req.on('response', (response) => {
+              let data = '';
+              response.on('data', (chunk: Buffer) => (data += String(chunk)));
+              response.on('end', () =>
+                resolve([response.statusCode, data && JSON.parse(data)]),
+              );
+            });
+            req.end();
+          });
+        await expect(get(AUTH)).resolves.toEqual([200, { headers }]);
+        await expect(get()).resolves.toEqual([401, '']);
+        await expect(get(AUTH, 'POST')).resolves.toEqual([405, '']);
+        service.unregisterMcpProxyRoutesForSession('session-mh');
+        await expect(get(AUTH)).resolves.toEqual([404, '']);
+      } finally {
+        service.unregisterCanopyWorktreeSessionRoute('session-mh');
+        await service.shutdown();
+      }
     }, 30_000);
 
     it('opens, updates and closes the daemon session of a claude-terminal:launch on its own operations', async () => {
@@ -241,6 +500,84 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
       ]);
     });
 
+    it.each(['body read', 'memory preparation'] as const)(
+      'rejects a replaced HTTP hook route during %s (NX20)',
+      async (when) => {
+        const { McpHttpProxyService } =
+          await import('../../mcp/http-proxy-service');
+        const { createClaudeTerminalHookForwarder } =
+          await import('../daemon-claude-terminal-hook-route');
+        const {
+          recordTerminalInput,
+          takeTerminalPromptOrigin,
+          forgetTerminalInput,
+        } = await import('../../remote-control/host/terminal-input-origin');
+        const service = new McpHttpProxyService();
+        const authenticated = Promise.withResolvers<void>();
+        const preparing = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        const sessionKey = 'reused-hook';
+        const instruction = jest.fn().mockResolvedValue({ output: null });
+        const forward = createClaudeTerminalHookForwarder(scope, sessionKey, {
+          ownsTerminal: () => true,
+          session: () => Promise.resolve({ instruction }),
+          admitBotPrompt: async (): Promise<string> => {
+            preparing.resolve();
+            await resume.promise;
+            return 'Old memory';
+          },
+        });
+        await service.ensureStarted(await freePort());
+        try {
+          const route = {
+            ...scope,
+            sessionKey,
+            sdkSessionId: 'sdk-1',
+            chatTurn: true,
+            createdAt: Date.now(),
+            get authToken(): string {
+              authenticated.resolve();
+              return AUTH;
+            },
+            hookHandler: forward,
+          };
+          await service.registerCanopyWorktreeSessionRoute(route);
+          const reading = when === 'body read';
+          const pending = post(
+            service.getClaudeTerminalHookUrl(sessionKey),
+            {
+              hookEventName: 'UserPromptSubmit',
+              hookPayload: { prompt: 'old' },
+            },
+            reading ? resume.promise : undefined,
+          );
+          await Promise.race([
+            reading ? authenticated.promise : preparing.promise,
+            pending,
+          ]);
+          service.unregisterCanopyWorktreeSessionRoute(sessionKey);
+          const replacement = jest.fn();
+          await service.registerCanopyWorktreeSessionRoute({
+            ...route,
+            hookHandler: replacement,
+          });
+          recordTerminalInput(scope, false);
+          resume.resolve();
+          const response = await pending;
+          expect(takeTerminalPromptOrigin(scope, true)).toBe('local');
+          expect(instruction).not.toHaveBeenCalled();
+          expect(replacement).not.toHaveBeenCalled();
+          if (reading) expect(response.status).toBe(404);
+        } finally {
+          resume.resolve();
+          forgetTerminalInput(scope);
+          service.unregisterCanopyWorktreeSessionRoute(sessionKey);
+          await service.shutdown();
+        }
+      },
+      30_000,
+    );
+
     it('redeems a launch voucher once, only for the launch, scope and session it names', async () => {
       const route = await import('../daemon-claude-terminal-hook-route');
       const { answerDaemonClaudeTerminalRequest } =
@@ -253,7 +590,6 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
         ...scope,
       };
       const signal = new AbortController().signal;
-      // Never vouched: main does not answer with a token.
       await expect(
         answerDaemonClaudeTerminalRequest(request, signal),
       ).resolves.toMatchObject({ status: 'failure' });
@@ -268,7 +604,6 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
           signal,
         ),
       ).resolves.toMatchObject({ status: 'failure' });
-      // A mismatched request spends the voucher too: no second guess.
       route.vouchClaudeTerminalLaunch('launch-1', {
         sessionKey: 'session-1',
         scope,
@@ -283,7 +618,6 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
       await expect(
         answerDaemonClaudeTerminalRequest(request, signal),
       ).resolves.toMatchObject({ status: 'failure' });
-      // Expired before the daemon asked.
       route.vouchClaudeTerminalLaunch(
         'launch-2',
         { sessionKey: 'session-1', scope, token: AUTH },
@@ -296,7 +630,6 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
 
     it("names the policy workspace's approval files as protected when it opens a standalone or code review session", async () => {
       await jest.isolateModulesAsync(async () => {
-        // The forwarding test above replaced the session service.
         jest.dontMock('../../integration/claude-terminal-session-service');
         const opened: {
           scope: unknown;
@@ -350,7 +683,6 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
           for (const [projectId, worktreeId, policyWorkspaceId] of [
             [STANDALONE_CHAT_PROJECT_ID, 'legacy-chat-1', 'policy-ws'],
             [CODE_REVIEW_CHAT_PROJECT_ID, 'review-key-1', 'policy-ws'],
-            // An ordinary worktree chat keeps its own workspace's.
             ['proj-1', 'wt-1', 'proj-1'],
           ] as const) {
             opened.length = 0;
@@ -370,8 +702,6 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
             );
             expect(opened).toHaveLength(1);
             const { scope: sent, approval } = opened[0];
-            // The session keeps the chat's own scope; only its policy files
-            // are the policy workspace's.
             expect(sent).toEqual({ projectId, worktreeId, chatId: 'chat-1' });
             const workspace = join(dataDir, 'workspaces', policyWorkspaceId);
             expect(approval.protectedPaths.fileWrite).toContain(
@@ -390,7 +720,7 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
       });
     }, 30_000);
 
-    it('takes worktree, standalone and code review chats under the daemon route to the daemon and keeps Bot, App Advisor, pipeline editor and app-scope chats on main', async () => {
+    it('takes worktree, standalone, code review, Bot and App Advisor chats under the daemon route to the daemon and never pipeline editor or app-scope chats', async () => {
       const route = await import('../daemon-claude-terminal-hook-route');
       const {
         APP_ADVISOR_PROJECT_ID,
@@ -409,11 +739,11 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
         expect(
           route.usesDaemonClaudeTerminalHooks(scope, 'in_process', platform),
         ).toBe(false);
-        // Gate (d): the indirect policy scopes; core-daemon binds each to its
-        // policy workspace at open (resolveIndirectPolicyBinding).
         for (const projectId of [
           STANDALONE_CHAT_PROJECT_ID,
           CODE_REVIEW_CHAT_PROJECT_ID,
+          APP_ADVISOR_PROJECT_ID,
+          'bot--01hzk3m5n7p9q1r3s5t7v9w1x3',
         ])
           expect(
             route.usesDaemonClaudeTerminalHooks(
@@ -423,8 +753,6 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
             ),
           ).toBe(true);
         for (const projectId of [
-          APP_ADVISOR_PROJECT_ID,
-          'bot--01hzk3m5n7p9q1r3s5t7v9w1x3',
           PIPELINE_EDITOR_PROJECT_ID,
           PLAN_EXPLORE_CHAT_PROJECT_ID,
           'remote-preview',
@@ -442,26 +770,24 @@ export function registerDaemonClaudeTerminalHookRouteGolden(): void {
             'daemon',
             platform,
           ),
-        ).toBe(false);
+        ).toBe(true);
       }
-      // The census reads both claude-terminal:launch rows from these lines:
-      // the daemon spawn for worktree scopes, and main's own spawn for the
-      // Bot and App Advisor scopes (claude-terminal:launch:bot-advisor-scopes).
       const service = readFileSync(
         join(__dirname, '../../integration/claude-terminal-session-service.ts'),
         'utf8',
       );
       expect(service).toContain(
-        '? await spawnDaemonOwnedClaudeTerminal(spawnRequest, placement)',
+        "if (!usesDaemonClaudeTerminalHooks(request, 'daemon'))\n      throw new ClaudeTerminalLaunchError(",
       );
       expect(service).toContain(
-        ': await spawnPlacedManagedTerminal(spawnRequest, placement);',
+        'if (approvalTarget === null) throw chatProjectNotFound();\n      const placement = await daemonTakesClaudeTerminalLaunch(',
       );
-      // An indirect scope reaches the daemon only when main resolves its
-      // policy target as well; otherwise main keeps it.
       expect(service).toContain(
-        'approvalTarget !== null &&\n        usesDaemonClaudeTerminalHooks(request, launchRoute);',
+        'const placedTerminal = await spawnDaemonOwnedClaudeTerminal(\n        spawnRequest,\n        placement,',
       );
+      expect(service.match(/spawn\w*Terminal\(/g)).toEqual([
+        'spawnDaemonOwnedClaudeTerminal(',
+      ]);
     });
   });
 }

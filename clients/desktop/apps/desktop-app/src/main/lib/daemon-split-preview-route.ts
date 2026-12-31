@@ -22,11 +22,6 @@ import { flushSplitChatState } from './split-temporary-workspace-items';
 import { validateId } from './validation';
 import { readWorkspaceConfigDetailed } from './workspace-persistence';
 
-/**
- * Projects the path-free daemon wire response of
- * `core.workspace.splitTemporary.preview` onto the legacy desktop IPC response
- * shape by attaching each child repository's `repoPath` locally (CAN-9912).
- */
 export async function projectDaemonSplitTemporaryPreviewToLegacy(
   workspaceId: string,
   wire: CoreWorkspaceSplitTemporaryPreviewResult,
@@ -89,13 +84,6 @@ export interface DaemonSplitTemporaryPreviewRouteDeps {
   ) => Promise<ReadonlyMap<string, string>>;
 }
 
-/**
- * Desktop route entry point for `workspace:split-temporary-preview` (CAN-9912).
- * Flushes main-owned chat state (`flushSplitChatState` ->
- * `getChatStateService().flushScope`) before querying the daemon so the daemon
- * reads committed V2/V1 chat state and computes a `previewRevision` matching
- * legacy main.
- */
 export async function previewDaemonSplitTemporaryWorkspaceWorktree(
   request: SplitTemporaryWorkspacePreviewRequest,
   deps?: DaemonSplitTemporaryPreviewRouteDeps,
@@ -134,12 +122,6 @@ export interface DaemonSplitTemporaryApprovalRouteDeps {
   ) => Promise<CoreWorkspaceSplitTemporaryConsumeDestructiveApprovalResult>;
 }
 
-/**
- * Desktop route entry point for `workspace:split-temporary-approve-destructive`
- * (CAN-9912). Flushes chat state before invoking `core-daemon` so the daemon
- * recomputes the canonical preview and mints a single-use destructive approval
- * token bound to `previewRevision`.
- */
 export async function approveDaemonSplitTemporaryWorkspaceDestructive(
   request: SplitTemporaryWorkspaceDestructiveApprovalRequest,
   deps?: DaemonSplitTemporaryApprovalRouteDeps,
@@ -168,10 +150,6 @@ export async function approveDaemonSplitTemporaryWorkspaceDestructive(
   };
 }
 
-/**
- * Consumes a daemon-minted destructive approval token against the path-free
- * projection of the locked split plan before split execution begins (CAN-9912).
- */
 export async function consumeDaemonSplitTemporaryWorkspaceDestructiveApproval(
   request: SplitTemporaryWorkspaceRequest,
   preview: SplitTemporaryWorkspacePreviewResponse,
@@ -179,6 +157,7 @@ export async function consumeDaemonSplitTemporaryWorkspaceDestructiveApproval(
     DaemonSplitTemporaryApprovalRouteDeps,
     'consumeDestructiveApproval'
   >,
+  assertCanRemove?: () => void,
 ): Promise<void> {
   const params: CoreWorkspaceSplitTemporaryConsumeDestructiveApprovalParams = {
     workspaceId: request.workspaceId,
@@ -211,6 +190,9 @@ export async function consumeDaemonSplitTemporaryWorkspaceDestructiveApproval(
   if (deps?.consumeDestructiveApproval) {
     await deps.consumeDestructiveApproval(params);
   } else {
-    await consumeDaemonSplitTemporaryDestructiveApprovalOnDaemon(params);
+    await consumeDaemonSplitTemporaryDestructiveApprovalOnDaemon(
+      params,
+      assertCanRemove,
+    );
   }
 }

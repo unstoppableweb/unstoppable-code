@@ -14,29 +14,19 @@ import { CanopyOperationError } from '../../runtime/errors';
 import { LedgerStorageHostError } from './storage-host';
 import type { LedgerStorageErrorReason } from './storage-worker-contract';
 
-/*
- * Maps Ledger failures to the core error envelope: a kind per reason, the
- * `core.ledger.*` code, bounded details, and a retry directive that the
- * operation's error schema accepts. Messages are fixed and content-free;
- * nothing here logs.
- */
-
 export type LedgerQueryOperation = Extract<
   CanopyQueryName,
   `core.ledger.${string}`
 >;
-// The Ledger's commands are keyed instructions on the core dispatcher.
 export type LedgerCommandOperation = Extract<
   CanopyInstructionName,
   `core.ledger.${string}`
 >;
 export type LedgerOperation = LedgerQueryOperation | LedgerCommandOperation;
 
-/** Where a failure happened: a query, or a keyed command. */
 export interface LedgerErrorSite {
   readonly operation: LedgerOperation;
   readonly mode: 'query' | 'command';
-  /** The caller's ledger, once resolved; details never carry another's entry. */
   readonly ledgerId?: string;
 }
 
@@ -85,13 +75,6 @@ const MESSAGE_BY_REASON: {
   INTERNAL: 'The Feed operation failed.',
 };
 
-/**
- * Retry directives valid for the site: queries replay the same request,
- * keyed commands replay the same idempotency key. Anything that may have
- * committed (a storage timeout, a lost worker reply, an unexpected failure)
- * tells a command to retry with the same key, which returns the stored
- * receipt if it did commit.
- */
 function retryFor(
   reason: LedgerStorageErrorReason,
   site: LedgerErrorSite,
@@ -148,13 +131,6 @@ function withoutCurrentEntry(details: LedgerErrorDetails): LedgerErrorDetails {
   };
 }
 
-/**
- * Details as plain JSON of this realm, within the envelope's size bound.
- * Worker replies are structured clones whose objects need not share this
- * module's prototypes, which the envelope rejects, so they are rebuilt. A
- * current entry from another ledger, or one too large for the bound, is
- * dropped.
- */
 export function boundLedgerErrorDetails(
   reason: LedgerErrorReason,
   raw: unknown,
@@ -191,7 +167,6 @@ export interface LedgerErrorOptions {
   readonly message?: string;
 }
 
-/** A Ledger failure the service itself detected. */
 export function ledgerOperationError(
   reason: LedgerErrorReason,
   site: LedgerErrorSite,
@@ -213,10 +188,6 @@ export function ledgerOperationError(
   });
 }
 
-/**
- * The flag is off: the operation is unavailable until a refresh, exactly as
- * it was before the store existed.
- */
 export function ledgerDisabledError(
   site: LedgerErrorSite,
 ): CanopyOperationError {
@@ -252,11 +223,6 @@ function storageError(
   );
 }
 
-/**
- * Converts anything a Ledger operation threw into the core error envelope.
- * Envelope errors pass through; storage errors map by reason; anything else is
- * an internal failure whose outcome, for a command, is unknown.
- */
 export function toLedgerOperationError(
   error: unknown,
   site: LedgerErrorSite,

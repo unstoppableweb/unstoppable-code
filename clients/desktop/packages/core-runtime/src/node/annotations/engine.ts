@@ -32,36 +32,12 @@ import {
   writeAnnotationStateText,
 } from './state-file';
 
-/*
- * The file-annotations engine: reads, merges and writes one worktree's v1
- * state file in host-path space. Every write runs under the state file's lock
- * and advances the written document's revision; a supplied expected revision
- * is a compare-and-swap precondition checked under that lock.
- */
-
 export interface FileAnnotationEngineOptions {
-  /** The scope's state file, resolved by the host's canonical path helper. */
   statePath(this: void, scope: AnnotationScope): string;
-  /** The data root holding that file; a write makes its folders durable up to it. */
   dataRoot(this: void): string;
-  /** The host's operating system (`PlatformServices.os`). */
   platform: PlatformOperatingSystem;
-  /**
-   * The host's folder flush (default: platform-aware `fsync`, opening `'r+'`
-   * on Windows and `'r'` on POSIX). The desktop passes core-platform's
-   * `flushDirectory`.
-   */
   flushDirectory?: AnnotationFolderFlush;
-  /**
-   * Admits a write before the state file is read for it, copied or replaced;
-   * throws to refuse. The desktop host checks storage ownership here (CAN-4735).
-   */
   admitWrite?(this: void, scope: AnnotationScope): void | Promise<void>;
-  /**
-   * The version each write saves, and the newest it writes over (default 1).
-   * The daemon passes 2 once it owns file_annotations (CAN-4735), so a v1
-   * file it writes becomes version 2.
-   */
   stateVersion?: FileAnnotationsStateVersion;
   now?(this: void): Date;
   randomId?(this: void): string;
@@ -120,12 +96,10 @@ export interface FileAnnotationEngine {
   replyToThread(
     input: FileAnnotationReplyInput,
   ): Promise<{ document: StoredFileAnnotationDocument; resolved: boolean }>;
-  /** A thread the agent may read: a plain comment, or one with feedback. */
   readThread(
     scope: AnnotationScope,
     threadId: string,
   ): Promise<StoredFileAnnotationThreadEntry>;
-  /** Every open thread the agent may read, in state order. */
   listOpenThreads(
     scope: AnnotationScope,
   ): Promise<StoredFileAnnotationThreadEntry[]>;
@@ -167,7 +141,6 @@ function damagedStateError(cause: unknown): CanopyOperationError {
   );
 }
 
-/** No copy of a version 1 file could be kept before its upgrade: nothing was written. */
 function unkeptCopyError(cause: unknown): CanopyOperationError {
   return new CanopyOperationError(
     {
@@ -180,7 +153,6 @@ function unkeptCopyError(cause: unknown): CanopyOperationError {
   );
 }
 
-/** The write was installed but not made durable: not acknowledged (CAN-4735). */
 function outcomeUnknownError(cause: unknown): CanopyOperationError {
   return new CanopyOperationError(
     {
@@ -228,11 +200,6 @@ function replaceDocument(
   return { ...state, files };
 }
 
-/**
- * Applies a renderer save over the stored threads. Agent comments the save
- * does not carry are kept (and keep a resolution they caused), and threads
- * that were not in the caller's base are concurrent additions it never saw.
- */
 function mergeThreads(
   stored: readonly StoredAnnotationCommentThread[],
   incoming: readonly StoredAnnotationCommentThread[],
@@ -291,8 +258,6 @@ export function createFileAnnotationEngine(
 
   type Paths = ReturnType<typeof annotationDataRootPaths>;
 
-  // The host's spelling is the lookup key, including for CAS, thread-only
-  // operations and in-process reads of a daemon-written state file.
   async function projectState(
     state: FileAnnotationsStateV1,
     paths: Paths,
@@ -318,13 +283,8 @@ export function createFileAnnotationEngine(
       paths,
     );
 
-  /** The digest of the bytes last copied aside, per state file. */
   const copiedBytes = new Map<string, string>();
 
-  /**
-   * Keeps one copy of bytes a write can't carry forward. A refused write
-   * repeats until the file is repaired; one copy of the same bytes is enough.
-   */
   const keepCopyOnce = async (
     statePath: string,
     bytes: Uint8Array,
@@ -345,16 +305,6 @@ export function createFileAnnotationEngine(
     return true;
   };
 
-  /**
-   * The state a write builds on. A state file that can't be read, isn't JSON
-   * or was written by a newer version refuses the write, so the write never
-   * replaces what it could not read; its bytes are kept in a copy once.
-   *
-   * A v1 file may still hold entries this version can't read. The write
-   * goes ahead without them, as it always has, but only once a copy of the
-   * file holds them. A version 1 file a version 2 writer reads comes back as
-   * `upgrading`, its bytes, for the write to copy once the change is accepted.
-   */
   const readForWrite = async (
     statePath: string,
   ): Promise<{ state: FileAnnotationsStateV1; upgrading?: Buffer }> => {
@@ -387,7 +337,6 @@ export function createFileAnnotationEngine(
     return { state: read.state, upgrading };
   };
 
-  /** Runs one read-modify-write under the state file's lock. */
   const mutate = async <Result>(
     scope: AnnotationScope,
     change: (
@@ -406,12 +355,7 @@ export function createFileAnnotationEngine(
       const paths = annotationDataRootPaths(dataRoot, options.platform);
       const state = await projectState(stored, paths);
       const { document, result } = await change(state, paths);
-      // The daemon supplies its canonical root. Retained v1 stores keep
-      // main's configured spelling so older readers still find their keys.
       const persisted = replaceDocument(state, document);
-      // A version 1 file the owner flip didn't back up (a link repaired since,
-      // a project saved later) is copied aside first, once the change is
-      // accepted, so a refused save leaves no copy.
       if (upgrading !== undefined)
         await keepVersionOneAnnotationStateCopy(
           statePath,
@@ -458,10 +402,6 @@ export function createFileAnnotationEngine(
         }
         const incoming = await paths.document(parsed);
         const stored = findDocument(state, incoming.filePath);
-        // A save without an expected revision (only pre-CAN-4104 remote
-        // controllers send one) merges as before and can still undo another
-        // caller's change. Revisit at the next REMOTE_PROTOCOL_VERSION bump or
-        // a minimum-controller-version gate.
         assertExpectedRevision(stored, input.expectedRevision);
         const annotationById = new Map(
           (stored?.annotations ?? []).map((annotation) => [
@@ -540,9 +480,6 @@ export function createFileAnnotationEngine(
           annotations: stored.annotations.filter(
             (annotation) => annotation.id !== input.annotationId,
           ),
-          // Clearing an agent highlight must not discard its discussion.
-          // Detach any existing thread from the removed annotation so it
-          // becomes a regular line-anchored file comment.
           commentThreads: stored.commentThreads.map((thread) =>
             thread.anchor.annotationId === input.annotationId
               ? {

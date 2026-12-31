@@ -211,7 +211,6 @@ function CollectionItem({
 
   return (
     <Surface variant="subtle" corner="12">
-      {/* The remove action sits beside the toggle, not inside it. */}
       <div className="flex items-center">
         <ControlButton
           type="button"

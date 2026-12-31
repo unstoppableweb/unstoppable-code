@@ -1,14 +1,3 @@
-/**
- * Pure prompt/schema builders for the code review annotation and diagram
- * generators.
- *
- * This module must stay dependency-free (no Node/Electron imports) so it can be
- * shared between the main process (generation) and any other surface. The
- * diagram schemas are reused from {@link ../lib/plan-diagram-prompts} to keep
- * the diagram data shapes consistent between plan diagrams and code review
- * diagrams.
- */
-
 import {
   DATA_MODEL_DIFF_GENERATION_JSON_SCHEMA,
   LOGIC_DIFF_DIAGRAM_JSON_SCHEMA,

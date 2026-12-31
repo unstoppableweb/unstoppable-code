@@ -166,7 +166,6 @@ export function BrowserNetworkPanel({
                       </span>
                       {details.length > 0 &&
                         (entry.failed ? (
-                          // The details wrap in full, so no tooltip repeats them.
                           <StatusLabel className="col-start-3 col-span-2 min-w-0 break-words">
                             {details}
                           </StatusLabel>
@@ -180,7 +179,7 @@ export function BrowserNetworkPanel({
                       variant="ghost"
                       size="compact"
                       onClick={(): void => {
-                        void stageBrowserNetworkEntry(entry);
+                        void stageBrowserNetworkEntry(browserId, entry);
                       }}
                     >
                       <ChatIcon size="sm" />

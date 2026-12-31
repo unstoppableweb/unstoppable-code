@@ -1,7 +1,6 @@
 import type { WorkEntryAutoDeleteArm } from '@canopy/protocol/work-entry-auto-delete';
 import { isRecord } from '../type-guards';
 
-/* Pure v1 disk codecs & exact merge-key validators for auto-delete (CAN-9905). */
 export const AUTO_DELETE_ARMS_FILE_VERSION = 1;
 export const AUTO_DELETE_ARCHIVE_ON_MERGE_FILE_VERSION = 1;
 export const AUTO_DELETE_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
@@ -64,7 +63,6 @@ export function isAutoDeleteIsoTimestamp(v: unknown, b = true): v is string {
   const m = isStr(v, 20, b ? 64 : undefined) ? ISO_RE.exec(v) : null;
   if (!m) return false;
   const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
-  // setUTCFullYear keeps years 0-99 literal; Date.UTC maps them to 1900-1999.
   const dt = new Date(0);
   dt.setUTCFullYear(y, mo - 1, d);
   return dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;

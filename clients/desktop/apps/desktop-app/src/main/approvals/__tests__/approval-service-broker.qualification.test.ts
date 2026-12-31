@@ -9,11 +9,13 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, relative } from 'node:path';
 import type { ApprovalRevalidation } from '@canopy/core-runtime/node/agent/approvals';
 import { evaluateApproval } from '@canopy/desktop-shared/lib/approval-engine';
+import { CodexAppServerClient } from '@canopy/desktop-shared/node/agent/providers/codex/app-server-client';
 import { isPathCaseInsensitiveAt } from '@canopy/desktop-shared/node/approvals/paths';
+import { approvalCheckForClaudeTool } from '@canopy/desktop-shared/node/approvals/tool-checks';
 import {
   FAIL_CLOSED_MESSAGE,
   POLICY_DENIED_FALLBACK_MESSAGE,
@@ -24,6 +26,12 @@ import type {
   ApprovalRule,
   PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
+import {
+  HIDDEN_IN_CODEX_SHELL,
+  inCodexShell,
+  PLAIN_IN_CODEX_SHELL,
+} from '../../../../../../packages/core-runtime/src/node/agent/approvals/__tests__/codex-shell-cases';
+import { authorizeCopilotNativeTool } from '../../copilot/tool-approval';
 import { createWorkspaceClaudeMd } from '../../lib/workspace-claude-md';
 import {
   AMBIENT_TURN_APPROVAL_DENIAL,
@@ -39,10 +47,23 @@ import {
   protectedApprovalWriteOnlyPaths,
 } from '../approval-rule-sources';
 import {
+  markApprovalSettled,
+  registerPendingApproval,
+} from '../pending-approvals';
+import {
   requestApprovalDecision,
   type ApprovalBridgeResult,
 } from '../prompt-bridge';
 import type * as PromptBridge from '../prompt-bridge';
+import { requestChatApproval } from '../approval-session-registry';
+import { asksForDaemonTurn, runForDaemonTurn } from '../daemon-turn-requests';
+import {
+  guardUnreadSessionRules,
+  noteSessionRulesRead,
+} from '../unread-session-rules';
+import * as daemonChatSession from '../../canopy-runtime/daemon-chat-session';
+import * as constructionGate from '../../services/chat-state-construction-gate';
+import * as receiptRoute from '../../canopy-runtime/daemon-chat-approval-receipt-route';
 
 jest.mock('../prompt-bridge', (): unknown => {
   const actual: typeof PromptBridge = jest.requireActual('../prompt-bridge');
@@ -87,8 +108,6 @@ jest.mock('../../lib/preferences-store', (): unknown => ({
   updatePreferencesFile: jest.fn(() => mockPreferencesSave),
 }));
 
-// The core daemon is the only approvals writer (CAN-9909): a remembered
-// rule's save settles when the daemon's does.
 jest.mock('../../canopy-runtime/daemon-approvals-route', (): unknown => ({
   addApprovalRuleInDaemon: jest.fn(() => mockPreferencesSave),
 }));
@@ -198,6 +217,9 @@ describe('approval session over the core broker', () => {
   it('records distinct safety denials when a continuation reuses the same tool id', async () => {
     let continuation = false;
     mockReceiptTab = { messages: [] };
+    const inMain = jest
+      .spyOn(receiptRoute, 'commitChatApprovalReceipt')
+      .mockImplementation((_chat, _receipt, inProcess) => inProcess());
     const handle = openSession({
       trackChatTurn: true,
       getTurnUserMessageId: (): string => 'user-message',
@@ -224,6 +246,7 @@ describe('approval session over the core broker', () => {
         command: 'git push --force origin ' + branch,
       })),
     );
+    inMain.mockRestore();
   });
 
   it("denies at once, never asking the owner, while the chat's turn answers someone else's Slack message (CAN-9801)", async () => {
@@ -232,7 +255,6 @@ describe('approval session over the core broker', () => {
       worktreeId: 'worktree-1',
       chatId: 'chat-1',
     };
-    // The provider's own turn ID is enough, before the dispatch records it.
     const handle = openSession({
       getTurnUserMessageId: (): string => 'ambient-turn-message',
     });
@@ -241,7 +263,6 @@ describe('approval session over the core broker', () => {
       message: AMBIENT_TURN_APPROVAL_DENIAL,
     });
     handle.dispose();
-    // And the Orchestrator's record of the chat's turn, in every mode.
     recordOrchestratorTurn(chat, 'ambient-turn-message');
     const recorded = openSession();
     await expect(recorded.check(CHECK, DISPLAY)).resolves.toEqual({
@@ -249,7 +270,6 @@ describe('approval session over the core broker', () => {
       message: AMBIENT_TURN_APPROVAL_DENIAL,
     });
     expect(mockRequestApprovalDecision).not.toHaveBeenCalled();
-    // The owner's own next turn asks as usual.
     recordOrchestratorTurn(chat, 'owner-turn-message');
     bridgeResolves({ kind: 'policy_denied' });
     await expect(recorded.check(CHECK, DISPLAY)).resolves.toEqual({
@@ -258,6 +278,63 @@ describe('approval session over the core broker', () => {
     });
     expect(mockRequestApprovalDecision).toHaveBeenCalledTimes(1);
   });
+
+  it('CAN-9905: a request still knows which core-daemon turn asks when it is sent', async () => {
+    const chat = {
+      projectId: 'project-1',
+      worktreeId: 'worktree-1',
+      chatId: 'chat-1',
+    };
+    const known: boolean[] = [];
+    mockRequestApprovalDecision.mockImplementation(({ event }) => {
+      known.push(asksForDaemonTurn(event));
+      return Promise.resolve({ kind: 'policy_denied' });
+    });
+    const handle = openSession();
+    await Promise.all([
+      runForDaemonTurn(chat, () => handle.check(CHECK, DISPLAY)),
+      runForDaemonTurn(chat, () => handle.check(CHECK, DISPLAY)),
+    ]);
+    await handle.check(CHECK, DISPLAY);
+    expect(known).toEqual([true, true, false]);
+  });
+
+  it.each(['dispose', 'invalidatePending'] as const)(
+    'CAN-9905: %s ends a request that registers only afterwards',
+    async (ending) => {
+      const handle = openSession();
+      const abort = new AbortController();
+      const requestId = randomUUID();
+      mockRequestApprovalDecision.mockImplementationOnce(
+        ({ sessionKey, event, getWindow, revalidate, onRegistered }) => {
+          handle[ending]?.();
+          registerPendingApproval({
+            requestId,
+            sessionKey,
+            presentation: event,
+            getWindow,
+            localWindowOnly: false,
+            revalidate,
+            redeliver: () => false,
+            host: null,
+            abort,
+          });
+          onRegistered?.(requestId);
+          return abort.signal.aborted
+            ? Promise.reject(new Error('The request ended.'))
+            : Promise.resolve({ kind: 'policy_denied' });
+        },
+      );
+      try {
+        await expect(handle.check(CHECK, DISPLAY)).resolves.toMatchObject({
+          decision: 'deny',
+        });
+        expect(abort.signal.aborted).toBe(true);
+      } finally {
+        markApprovalSettled(requestId);
+      }
+    },
+  );
 
   it('a broker policy denial denies the check without a user-denied message', async () => {
     const handle = openSession();
@@ -273,6 +350,28 @@ describe('approval session over the core broker', () => {
       message: FAIL_CLOSED_MESSAGE,
     });
   });
+
+  it('a pause core-daemon cannot record denies the check without asking', async () => {
+    const pauses: unknown[] = [];
+    const daemon = jest
+      .spyOn(daemonChatSession, 'openDaemonChatSession')
+      .mockResolvedValue({
+        instruction: (_operation: string, params: object): Promise<unknown> => {
+          pauses.push(Reflect.get(params, 'type'));
+          return pauses.length === 1
+            ? Promise.reject(new Error('not recorded'))
+            : Promise.resolve({ committed: true });
+        },
+      } as never);
+    const handle = openSession({ trackChatTurn: true });
+    await expect(handle.check(CHECK, DISPLAY)).resolves.toEqual({
+      decision: 'deny',
+      message: FAIL_CLOSED_MESSAGE,
+    });
+    expect(pauses).toEqual(['PauseOpened', 'PauseClosed']);
+    expect(mockRequestApprovalDecision).not.toHaveBeenCalled();
+    daemon.mockRestore();
+  }, 60_000);
 
   it('a remembered allow resumes the tool only after its rule is saved', async () => {
     const handle = openSession();
@@ -379,14 +478,12 @@ describe('approval session over the core broker', () => {
         connector: 'Slack',
         account: 'globex',
       },
-      // A remembered rule still names the raw server.
       suggestedTarget: {
         kind: 'mcp',
         server: 'appproxy-slack-globex--0123456789abcdef',
         tool: 'send_message',
       },
     });
-    // A server that is someone's only account reads as before.
     const only = mcp('appproxy-linear--fedcba9876543210');
     bridgeResolves({ kind: 'policy_denied' });
     await handle.check(only.check, only.display);
@@ -421,7 +518,22 @@ describe('an Auto session asks before an agent writes its workspace CLAUDE.md (C
     rmSync(join(workspace, 'CLAUDE.md'), { force: true });
   });
 
-  function autoSession(): ApprovalSessionHandle {
+  const writeRule = (
+    behavior: ApprovalRule['behavior'],
+    target: ApprovalRule['target'],
+  ): ApprovalRule => ({
+    id: `${behavior}-write`,
+    behavior,
+    target,
+    createdAt: '2026-12-27T00:00:00.000Z',
+    origin: 'prompt',
+  });
+
+  function autoSession(
+    sessionRules: ApprovalRule[] = [],
+    mode: ApprovalMode = 'auto',
+  ): ApprovalSessionHandle {
+    session?.dispose();
     session = createApprovalSession({
       sessionKey: 'session-claude-md',
       projectId: 'project-claude-md',
@@ -430,23 +542,19 @@ describe('an Auto session asks before an agent writes its workspace CLAUDE.md (C
       chatTurn: true,
       provider: 'claude',
       workspaceRoot: workspace,
-      mode: 'auto',
-      sessionRules: [],
+      mode,
+      sessionRules,
       getWindow: () => null,
       trackChatTurn: false,
     });
     return session;
   }
 
-  /**
-   * What the live session does with the write: asks the person (the card is
-   * refused), allows it without asking, or anything else.
-   */
   async function decide(
     handle: ApprovalSessionHandle,
     path: string,
     extra: { callerNamePath?: string; isGrant?: true } = {},
-  ): Promise<'asks' | 'allows' | 'other'> {
+  ): Promise<'asks' | 'allows' | 'denies' | 'other'> {
     mockRequestApprovalDecision.mockReset();
     bridgeResolves({ kind: 'policy_denied' });
     const check: ApprovalCheck = {
@@ -464,14 +572,210 @@ describe('an Auto session asks before an agent writes its workspace CLAUDE.md (C
     const asked = mockRequestApprovalDecision.mock.calls.length;
     if (outcome.decision === 'deny' && asked === 1) return 'asks';
     if (outcome.decision === 'allow' && asked === 0) return 'allows';
+    if (outcome.decision === 'deny' && asked === 0) return 'denies';
     return 'other';
   }
+
+  describe('a tool call is decided on the file the tool will really open (CAN-9909)', () => {
+    const HOME_FILE = '~/canopy-approval-file-target.md';
+    let outside = '';
+    let held = '';
+
+    beforeAll(() => {
+      outside = join(root, 'outside.md');
+      held = join(workspace, 'notes', 'held.md');
+      writeFileSync(outside, 'outside');
+      writeFileSync(held, 'held');
+      symlinkSync(outside, join(workspace, 'notes', 'link'));
+      symlinkSync(outside, join(workspace, 'notes', 'padded '));
+      symlinkSync(outside, `${held} `);
+      symlinkSync(
+        join(root, 'gone', 'x'),
+        join(workspace, 'notes', 'dangling'),
+      );
+      symlinkSync(held, join(workspace, 'notes', 'same'));
+      symlinkSync(held, join(workspace, 'notes', 'same '));
+    });
+
+    it('asks in Auto where that file differs or cannot be worked out, and allows plain paths inside', async () => {
+      const handle = autoSession();
+      for (const path of [
+        '~',
+        HOME_FILE,
+        ` ${HOME_FILE}`,
+        ` ${outside}`,
+        join(workspace, 'notes', 'link '),
+        join(workspace, 'notes', 'padded '),
+        `${join(workspace, 'notes', 'link')}\u00a0`,
+        join(workspace, 'notes', 'free.md '),
+        join(workspace, 'notes', 'dangling '),
+      ])
+        expect([path, await decide(handle, path)]).toEqual([path, 'asks']);
+      writeFileSync(join(workspace, 'CLAUDE.md'), 'instructions');
+      expect(await decide(handle, `${join(workspace, 'CLAUDE.md')} `)).toBe(
+        'asks',
+      );
+      for (const path of [
+        'notes/plain.md',
+        'notes/two words.md',
+        '~plain.md',
+        'notes/same ',
+      ])
+        expect([path, await decide(handle, path)]).toEqual([path, 'allows']);
+    });
+
+    it.each(['ask', 'auto', 'full-access'] as const)(
+      'denies in %s where a rule holds the file',
+      async (mode) => {
+        const home = join(homedir(), HOME_FILE.slice(2));
+        const handle = autoSession(
+          [held, home].map((path) =>
+            writeRule('deny', { kind: 'file-write', path }),
+          ),
+          mode,
+        );
+        for (const path of [held, `${held} `, `\n${held}`, HOME_FILE])
+          expect([path, await decide(handle, path)]).toEqual([path, 'denies']);
+        expect(await decide(handle, join(workspace, 'notes', 'free.md '))).toBe(
+          mode === 'full-access' ? 'allows' : 'asks',
+        );
+      },
+    );
+
+    it('offers to remember the full path of a write, and still asks where the file is unclear', async () => {
+      const { check, suggestedTarget } = approvalCheckForClaudeTool('Write', {
+        file_path: HOME_FILE,
+      });
+      expect(check).toEqual({ kind: 'file-write', path: HOME_FILE });
+      const handle = autoSession([writeRule('allow', suggestedTarget)]);
+      expect(await decide(handle, join(homedir(), HOME_FILE.slice(2)))).toBe(
+        'allows',
+      );
+      expect(await decide(handle, HOME_FILE)).toBe('asks');
+    });
+
+    it.each(['ask', 'auto'] as const)(
+      'asks in %s before a read of a protected file, however it is named, after an allow was saved',
+      async (mode) => {
+        writeFileSync(join(workspace, 'CLAUDE.md'), 'instructions');
+        const allow = ['Read', 'Grep', 'Glob'].map((toolName) =>
+          writeRule('allow', { kind: 'tool', toolName }),
+        );
+        const handle = autoSession(allow, mode);
+        const decision = async (
+          tool: string,
+          path: string,
+          copilot?: string,
+        ): Promise<string> => {
+          mockRequestApprovalDecision.mockReset();
+          bridgeResolves({ kind: 'policy_denied' });
+          const input = tool === 'Read' ? { file_path: path } : { path };
+          const { check, details } = approvalCheckForClaudeTool(
+            tool,
+            { ...input, pattern: '*' },
+            workspace,
+          );
+          const outcome = copilot
+            ? await authorizeCopilotNativeTool(
+                {
+                  toolName: copilot,
+                  toolArgs:
+                    copilot === 'view'
+                      ? { path }
+                      : { pattern: '*', paths: [path] },
+                } as Parameters<typeof authorizeCopilotNativeTool>[0],
+                {
+                  cwd: workspace,
+                  approval: handle,
+                  planMode: false,
+                  signal: new AbortController().signal,
+                  toolUseId: 'call-1',
+                },
+              )
+            : await handle.check(check, { title: tool, details });
+          const asked = mockRequestApprovalDecision.mock.calls.length;
+          return outcome.decision === 'allow'
+            ? 'allows'
+            : asked === 1
+              ? 'asks'
+              : 'other';
+        };
+        const secret = mockApprovalsFilePath;
+        const file = relative(workspace, secret);
+        for (const [tool, copilot] of [
+          ['Read', 'view'],
+          ['Grep', 'grep'],
+          ['Glob', 'glob'],
+        ] as const) {
+          for (const path of [secret, file, `${workspace}/notes/../${file}`])
+            for (const name of [undefined, copilot])
+              expect([tool, path, await decision(tool, path, name)]).toEqual([
+                tool,
+                path,
+                'asks',
+              ]);
+          for (const name of [undefined, copilot])
+            expect([tool, await decision(tool, 'notes', name)]).toEqual([
+              tool,
+              'allows',
+            ]);
+        }
+      },
+    );
+
+    it('asks for Copilot files and searches on the path the tool was given', async () => {
+      const handle = autoSession();
+      const copilot = async (
+        toolName: string,
+        toolArgs: Record<string, unknown>,
+      ): Promise<string> => {
+        mockRequestApprovalDecision.mockReset();
+        bridgeResolves({ kind: 'policy_denied' });
+        const { decision } = await authorizeCopilotNativeTool(
+          { toolName, toolArgs } as Parameters<
+            typeof authorizeCopilotNativeTool
+          >[0],
+          {
+            cwd: workspace,
+            approval: handle,
+            planMode: false,
+            signal: new AbortController().signal,
+            toolUseId: 'call-1',
+          },
+        );
+        return decision;
+      };
+      const link = join(workspace, 'notes', 'link');
+      const calls = (path: string): [string, Record<string, unknown>][] => [
+        ['view', { path }],
+        ['create', { path, file_text: 'x' }],
+        ['create', { path, file_text: 'x', paths: 'notes' }],
+        ['edit', { path, old_str: 'a', new_str: 'b' }],
+        ['grep', { pattern: 'x', paths: [path] }],
+        ['glob', { pattern: '*', paths: path }],
+      ];
+      for (const path of [
+        `${link} `,
+        ` ${outside}`,
+        HOME_FILE,
+        ` ${HOME_FILE}`,
+      ])
+        for (const [tool, args] of calls(path))
+          expect([tool, path, await copilot(tool, args)]).toEqual([
+            tool,
+            path,
+            'deny',
+          ]);
+      for (const [tool, args] of calls(held))
+        if (!('paths' in args && tool === 'create'))
+          expect([tool, await copilot(tool, args)]).toEqual([tool, 'allow']);
+    });
+  });
 
   it('asks for a case variant of the name where the volume ignores case', async () => {
     writeFileSync(join(workspace, 'CLAUDE.md'), 'instructions');
     const handle = autoSession();
     const caseInsensitive = await isPathCaseInsensitiveAt(workspace);
-    // A case-sensitive volume holds claude.md as another file, which Auto allows.
     expect(await decide(handle, join(workspace, 'claude.md'))).toBe(
       caseInsensitive ? 'asks' : 'allows',
     );
@@ -564,7 +868,6 @@ describe('an Auto session finds where a protected link points on every check (CA
     workspace = join(root, 'workspaces', 'project-links');
     mkdirSync(join(workspace, 'notes'), { recursive: true });
     mockApprovalsFilePath = join(workspace, 'approvals.json');
-    // Inside the workspace, where Auto allows an unprotected write.
     first = join(workspace, 'notes', 'first.md');
     second = join(workspace, 'notes', 'second.md');
     writeFileSync(first, 'first');
@@ -594,7 +897,6 @@ describe('an Auto session finds where a protected link points on every check (CA
     },
   ];
 
-  /** Auto, with optional remembered allows. */
   function autoSession(
     allow?: ApprovalRule['target'] | ApprovalRule['target'][],
     workspaceRoot = workspace,
@@ -623,7 +925,6 @@ describe('an Auto session finds where a protected link points on every check (CA
     return session;
   }
 
-  /** Asks the person (the card is refused), allows without asking, or other. */
   async function decide(
     handle: ApprovalSessionHandle,
     check: ApprovalCheck,
@@ -683,7 +984,6 @@ describe('an Auto session finds where a protected link points on every check (CA
   it.each(files)(
     'asks before a remembered write through $name once a link first replaces it mid-session',
     async ({ path }) => {
-      // Outside the workspace Auto alone asks, so an allow there shows the rule matching.
       const outside = join(root, 'elsewhere', 'remembered.md');
       mkdirSync(join(root, 'elsewhere'), { recursive: true });
       writeFileSync(outside, 'outside');
@@ -753,7 +1053,6 @@ describe('an Auto session finds where a protected link points on every check (CA
     const linked = join(workspace, 'notes', 'linked');
     mkdirSync(deep, { recursive: true });
     relink(linked, deep);
-    // `..` from inside the linked folder climbs from where it really is.
     relink(join(deep, 'hop.md'), join('..', 'end.md'));
     relink(join(workspace, 'CLAUDE.md'), join(linked, 'hop.md'));
     try {
@@ -772,7 +1071,6 @@ describe('an Auto session finds where a protected link points on every check (CA
     const linked = join(workspace, 'notes', 'linked-text');
     mkdirSync(deep, { recursive: true });
     relink(linked, deep);
-    // Not joined: the `..` must stay in the link's text, after the linked folder.
     relink(join(workspace, 'CLAUDE.md'), `${linked}/../end.md`);
     try {
       const handle = autoSession();
@@ -788,8 +1086,6 @@ describe('an Auto session finds where a protected link points on every check (CA
   });
 
   describe('a linked parent folder pointed elsewhere mid-session', () => {
-    // Outside the workspace Auto alone asks; each remembered allow shows the
-    // rule matching before the folder moves.
     const allow = (path: string): ApprovalRule['target'] => ({
       kind: 'file-write',
       path,
@@ -817,9 +1113,6 @@ describe('an Auto session finds where a protected link points on every check (CA
         expect(await decide(handle, write(join(after, 'approvals.json')))).toBe(
           'asks',
         );
-        // The old folder's file stays protected: a running provider reads the
-        // workspace's CLAUDE.md from the folder it started in
-        // (claude-worker-session-service.ts, claude-terminal-settings.ts).
         expect(
           await decide(handle, write(join(before, 'approvals.json'))),
         ).toBe('asks');
@@ -863,7 +1156,6 @@ describe('an Auto session finds where a protected link points on every check (CA
     it("asks before a write to where the old folder's approvals file links to", async () => {
       const policy = join(root, 'policy');
       const [before, after] = [join(root, 'policy-3'), join(root, 'policy-4')];
-      // Inside the workspace, where Auto alone allows a write.
       const target = join(workspace, 'notes', 'linked-approvals.json');
       writeFileSync(target, '{}');
       mkdirSync(before, { recursive: true });
@@ -981,7 +1273,6 @@ describe('an Auto session finds where a protected link points on every check (CA
         expect(
           await decide(handle, write(join(policy, 'approvals.json'))),
         ).toBe('asks');
-        // A write creating the file where the dangling link leads.
         expect(
           await decide(handle, write(join(missing, 'approvals.json'))),
         ).toBe('asks');
@@ -996,7 +1287,6 @@ describe('an Auto session finds where a protected link points on every check (CA
     const chain = (): string => join(workspace, 'notes', 'chain');
     const end = (): string => join(chain(), 'end.md');
 
-    /** CLAUDE.md and `count - 1` more links, ending at a missing file. */
     function linkChain(count: number): void {
       rmSync(chain(), { recursive: true, force: true });
       mkdirSync(chain(), { recursive: true });
@@ -1034,7 +1324,6 @@ describe('an Auto session finds where a protected link points on every check (CA
     const handle = autoSession();
     expect(await decide(handle, write(first))).toBe('asks');
     relink(join(workspace, 'CLAUDE.md'), second);
-    // A running provider may still read `first`, so it stays protected.
     expect(await decide(handle, write(first))).toBe('asks');
     expect(await decide(handle, write(second))).toBe('asks');
   });
@@ -1062,7 +1351,6 @@ describe('an Auto session finds where a protected link points on every check (CA
     relink(claudeMd, missing);
     const handle = autoSession();
     expect(await decide(handle, write(claudeMd))).toBe('asks');
-    // A dangling link protects the file a write through it would create.
     expect(await decide(handle, write(missing))).toBe('asks');
     relink(claudeMd, claudeMd);
     expect(await decide(handle, write(claudeMd))).toBe('asks');
@@ -1072,11 +1360,6 @@ describe('an Auto session finds where a protected link points on every check (CA
   });
 });
 
-/*
- * Protected storage rows (from protected-storage-records, CAN-9488): the
- * engine's outcome with the protected paths the app computes for ws-1, in a
- * data folder laid out as the app keeps it.
- */
 interface StorageWrite {
   name: string;
   path: () => string;
@@ -1093,7 +1376,6 @@ let storageSets: ProtectedSets = { write: [], writeOnly: [] };
 
 const under = (...segments: string[]): string => join(storageRoot, ...segments);
 
-/** Plain writes, each a '/'-separated path under the data folder. */
 const storageWrites = (paths: Record<string, string>): StorageWrite[] =>
   Object.entries(paths).map(([name, path]) => ({
     name,
@@ -1105,7 +1387,6 @@ const plainFile: StorageWrite = {
   path: () => under('notes', 'plain.txt'),
 };
 
-/** A session grant over the whole data folder, as an agent could hold. */
 const dataFolderGrant: ApprovalRule = {
   id: 'allow-data-folder',
   behavior: 'allow',
@@ -1143,7 +1424,6 @@ function storageOutcome(
   ).outcome;
 }
 
-/** Auto, with a remembered allow over the whole data folder. */
 function outcomeWith(
   paths: ProtectedSets,
   path: string,
@@ -1165,7 +1445,6 @@ const readCheck = (toolName: string, path: string): ApprovalCheck => ({
   resolvedReadPath: path,
 });
 
-/** A fresh data folder for the describe it is called in. */
 function useProtectedStorage(): void {
   const previousDataDir = process.env.CANOPY_DATA_DIR;
   const previousApprovalsFilePath = mockApprovalsFilePath;
@@ -1175,7 +1454,6 @@ function useProtectedStorage(): void {
       mkdtempSync(join(tmpdir(), 'protected-storage-')),
     );
     process.env.CANOPY_DATA_DIR = storageRoot;
-    // Where the unmocked store keeps ws-1's approvals file.
     mockApprovalsFilePath = under('workspaces', 'ws-1', 'approvals.json');
     for (const folder of [
       'storage-records/operation_ledger',
@@ -1238,7 +1516,6 @@ describe('protected storage: the preferences owner records and backups are agent
         'backups/work-entries/b1/workspaces/ws-1/work-entries.json',
       'the pipeline definitions row’s owner record':
         'storage-records/pipeline_definitions/owner-flip.json',
-      // Its drain sends a queued entry on the route it stores (CAN-8593).
       'the preference outbox': 'preference-outbox.json',
     }),
   ];
@@ -1304,12 +1581,6 @@ describe('protected storage: the live operation ledger and its side files are ag
 describe('protected storage: a session grant over the data folder does not cover a chat tab’s saved approval state (CAN-8301)', () => {
   useProtectedStorage();
 
-  /**
-   * Every file that holds a chat tab's saved approval mode and session rules:
-   * chat state v2, its authority manifests and the legacy files it migrates
-   * from, in a user workspace, an app-managed workspace and the data root, for
-   * this workspace and any other. A next turn trusts what they say.
-   */
   const chatStateWrites: StorageWrite[] = [
     ...storageWrites({
       'a tab’s live index in chat-storage-v2':
@@ -1430,7 +1701,6 @@ describe('protected storage: a session grant over the data folder does not cover
     );
   });
 
-  /** Folders named like a protected subtree, which its '**' entry must not reach. */
   const chatStoreSiblings: StorageWrite[] = storageWrites({
     'a sibling folder named like chat-storage-v2':
       'workspaces/ws-1/chat-storage-v2-backup/wt-1/live-index.json',
@@ -1558,7 +1828,6 @@ describe('protected storage: agent protected paths cover the workspace’s own C
           protectedFileWriteOnlyPaths: sets.writeOnly,
         },
       ).outcome;
-    // The remembered rule alone allows it; the protection makes it ask.
     expect(run({ write: [], writeOnly: [] })).toBe('allow');
     expect(run(paths)).toBe('prompt');
   });
@@ -1573,7 +1842,6 @@ describe('protected storage: a save that replaces a linked workspace CLAUDE.md o
     const claudeMd = under('workspaces', 'ws-3', 'CLAUDE.md');
     symlinkSync(under('elsewhere', 'claude-target.md'), claudeMd);
     const paths = await protectedSets('ws-3');
-    // The supported replace renames a synced sibling over the link.
     await createWorkspaceClaudeMd('ws-3', 'saved');
     expect(lstatSync(claudeMd).isSymbolicLink()).toBe(false);
     expect(outcomeWith(paths, claudeMd)).toBe('prompt');
@@ -1658,7 +1926,6 @@ describe('a rule save that starts while a check loads its rules (CAN-9909)', () 
       throw new Error('approval session has no evaluate');
     const outcome = handle.evaluate(CHECK);
     await until(() => workspaceReads === 1 && mockGlobalReads === 1);
-    // The global tier has loaded the allow; the removal enters its slot now.
     await new Promise((resolve) => setTimeout(resolve, 10));
     let commitRemoval: () => void = () => undefined;
     const removal = new Promise<void>((resolve) => {
@@ -1666,7 +1933,6 @@ describe('a rule save that starts while a check loads its rules (CAN-9909)', () 
     });
     void trackPreferencesAuthoritySave(removal, { narrowsFileWrites: true });
     releaseWorkspaceRead();
-    // Before the removal commits: an answer now must not be the allow.
     const early = await Promise.race([
       outcome,
       new Promise<'pending'>((resolve) => {
@@ -1677,6 +1943,71 @@ describe('a rule save that starts while a check loads its rules (CAN-9909)', () 
     markGlobalApprovalRulesChanged();
     commitRemoval();
     expect(early === 'pending' ? await outcome : early).not.toBe('allow');
+  });
+});
+
+describe('which saved rules and mode decide a check (CAN-10760)', () => {
+  const rule = (
+    behavior: 'allow' | 'deny',
+    toolName: string,
+  ): ApprovalRule => ({
+    id: `${behavior}-${toolName}`,
+    behavior,
+    target: { kind: 'tool', toolName },
+    createdAt: '2026-12-24T00:00:00.000Z',
+    origin: 'settings',
+  });
+  const outcomeOf = (
+    handle: ApprovalSessionHandle,
+    toolName: string,
+  ): Promise<string> => {
+    if (handle.evaluate === undefined)
+      throw new Error('approval session has no evaluate');
+    return handle.evaluate({ kind: 'tool', toolName });
+  };
+
+  beforeEach(() => {
+    mockGlobalApprovalRules = [
+      rule('allow', 'GlobalAllowed'),
+      rule('deny', 'GlobalDenied'),
+    ];
+  });
+  afterEach(() => {
+    session?.dispose();
+    session = null;
+    mockGlobalApprovalRules = [];
+    mockWorkspaceRead = null;
+  });
+
+  it('keeps only deny rules and asks, even in Full Access, while the workspace rules are unreadable', async () => {
+    mockWorkspaceRead = (): Promise<unknown> =>
+      Promise.resolve({
+        file: {
+          version: 1,
+          rules: [
+            rule('allow', 'ProjectAllowed'),
+            rule('deny', 'ProjectDenied'),
+          ],
+        },
+        status: 'unreadable',
+      });
+    const handle = openSession();
+    handle.setMode('full-access');
+    await expect(outcomeOf(handle, 'GlobalAllowed')).resolves.toBe('prompt');
+    await expect(outcomeOf(handle, 'ProjectAllowed')).resolves.toBe('prompt');
+    await expect(outcomeOf(handle, 'NoRule')).resolves.toBe('prompt');
+    await expect(outcomeOf(handle, 'GlobalDenied')).resolves.toBe('deny');
+    await expect(outcomeOf(handle, 'ProjectDenied')).resolves.toBe('deny');
+  });
+
+  it('uses every rule and the session mode while the rules are readable', async () => {
+    const handle = openSession();
+    await expect(outcomeOf(handle, 'GlobalAllowed')).resolves.toBe('allow');
+    await expect(outcomeOf(handle, 'GlobalDenied')).resolves.toBe('deny');
+    await expect(outcomeOf(handle, 'NoRule')).resolves.toBe('prompt');
+    handle.setMode('full-access');
+    await expect(outcomeOf(handle, 'NoRule')).resolves.toBe('allow');
+    await expect(outcomeOf(handle, 'GlobalDenied')).resolves.toBe('deny');
   });
 });
 
@@ -1692,8 +2023,6 @@ describe('a remembered global allow while the daemon cannot take it (CAN-9909)',
       await import('../../canopy-runtime/daemon-approvals-route');
     const { updatePreferencesFile } =
       await import('../../lib/preferences-store');
-    // As the route answers on every platform while the daemon is down: the
-    // save is refused with a typed error and nothing is written in process.
     jest.mocked(addApprovalRuleInDaemon).mockImplementationOnce(() =>
       Promise.reject(
         Object.assign(new Error('Core daemon is unavailable.'), {
@@ -1727,5 +2056,575 @@ describe('a remembered global allow while the daemon cannot take it (CAN-9909)',
     });
     expect(sender).toEqual({});
     expect(jest.mocked(updatePreferencesFile)).not.toHaveBeenCalled();
+  });
+});
+
+describe('several requests of one chat, one of them cancelled', () => {
+  const chat = {
+    projectId: 'project-cancelled',
+    worktreeId: 'worktree-1',
+    chatId: 'chat-1',
+  };
+  interface Card {
+    readonly title: string;
+    readonly closed: () => boolean;
+    readonly allow: () => void;
+  }
+  const cards: Card[] = [];
+  const shown = (): string[] =>
+    cards.filter(({ closed }) => !closed()).map(({ title }) => title);
+  const ask = (
+    handle: ApprovalSessionHandle,
+    title: string,
+  ): { readonly stop: AbortController; readonly decided: Promise<string> } => {
+    const stop = new AbortController();
+    return {
+      stop,
+      decided: handle
+        .check(CHECK, { ...DISPLAY, title, signal: stop.signal })
+        .then(
+          ({ decision }) => decision,
+          () => 'refused',
+        ),
+    };
+  };
+  let gate: jest.SpyInstance;
+
+  function open(rulesRead: boolean): ApprovalSessionHandle {
+    noteSessionRulesRead(chat, rulesRead);
+    session = guardUnreadSessionRules(
+      chat,
+      createApprovalSession({
+        ...chat,
+        sessionKey: 'session-cancelled',
+        chatTurn: true,
+        provider: 'claude',
+        workspaceRoot: '/tmp/canopy-approval-broker-qualification',
+        mode: 'ask',
+        sessionRules: [],
+        getWindow: () => null,
+        trackChatTurn: false,
+      }),
+    );
+    return session;
+  }
+
+  beforeEach(() => {
+    gate = jest
+      .spyOn(constructionGate, 'isChatStateConstructionAdmitted')
+      .mockReturnValue(false);
+    mockRequestApprovalDecision.mockImplementation(
+      ({ sessionKey, event, getWindow, revalidate, onRegistered }) =>
+        new Promise<ApprovalBridgeResult>((resolve, reject) => {
+          const requestId = randomUUID();
+          const abort = new AbortController();
+          let closed = false;
+          const close = (): void => {
+            closed = true;
+            markApprovalSettled(requestId);
+          };
+          abort.signal.addEventListener('abort', () => {
+            close();
+            reject(new Error('The request ended.'));
+          });
+          registerPendingApproval({
+            requestId,
+            sessionKey,
+            presentation: event,
+            getWindow,
+            localWindowOnly: false,
+            revalidate,
+            redeliver: () => false,
+            host: null,
+            abort,
+          });
+          cards.push({
+            title: event.title,
+            closed: () => closed,
+            allow: () => {
+              close();
+              resolve({
+                kind: 'decision',
+                by: 'client',
+                decision: { behavior: 'allow', scope: 'once' },
+              });
+            },
+          });
+          onRegistered?.(requestId);
+        }),
+    );
+  });
+  afterEach(() => {
+    session?.dispose();
+    session = null;
+    gate.mockRestore();
+    noteSessionRulesRead(chat, false);
+    mockGlobalApprovalRules = [];
+    mockWorkspaceRead = null;
+    mockRequestApprovalDecision.mockReset();
+    cards.length = 0;
+  });
+
+  describe.each([
+    ['whose rules are read', true],
+    ['whose rules are not read yet', false],
+  ])('in a chat %s', (_name, rulesRead) => {
+    it('closes only the card of the cancelled request, and the next one can be allowed', async () => {
+      const handle = open(rulesRead);
+      const first = ask(handle, 'first');
+      await until(() => cards.length === 1);
+      const second = ask(handle, 'second');
+      first.stop.abort();
+      await until(() => cards.length === 2);
+      expect(await first.decided).not.toBe('allow');
+      expect(shown()).toEqual(['second']);
+      cards[1]?.allow();
+      expect(await second.decided).toBe('allow');
+    });
+
+    it('a request cancelled while it waits opens no card, and the open one can be allowed', async () => {
+      const handle = open(rulesRead);
+      const first = ask(handle, 'first');
+      await until(() => cards.length === 1);
+      const second = ask(handle, 'second');
+      const third = ask(handle, 'third');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      second.stop.abort();
+      expect(await second.decided).not.toBe('allow');
+      expect(shown()).toEqual(['first']);
+      cards[0]?.allow();
+      expect(await first.decided).toBe('allow');
+      await until(() => cards.length === 2);
+      expect(shown()).toEqual(['third']);
+      cards[1]?.allow();
+      expect(await third.decided).toBe('allow');
+    });
+
+    it('a request cancelled while its rules are read opens no card and is not allowed', async () => {
+      let readRules: () => void = () => undefined;
+      let reads = 0;
+      const read = new Promise<void>((resolve) => {
+        readRules = resolve;
+      });
+      mockWorkspaceRead = async (): Promise<unknown> => {
+        reads += 1;
+        await read;
+        return {
+          file: {
+            version: 1,
+            rules: [
+              {
+                id: 'allow-notebook',
+                behavior: 'allow',
+                target: { kind: 'tool', toolName: 'NotebookEdit' },
+                createdAt: '2026-12-29T00:00:00.000Z',
+                origin: 'settings',
+              },
+            ],
+          },
+          status: 'ok',
+        };
+      };
+      const only = ask(open(rulesRead), 'only');
+      await until(() => reads > 0);
+      only.stop.abort();
+      readRules();
+      expect(await only.decided).not.toBe('allow');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(cards).toEqual([]);
+    });
+
+    it('Stop closes the open card and opens none of the waiting ones', async () => {
+      const handle = open(rulesRead);
+      const first = ask(handle, 'first');
+      await until(() => cards.length === 1);
+      const others = [ask(handle, 'second'), ask(handle, 'third')];
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      handle.invalidatePending?.();
+      for (const { decided } of [first, ...others])
+        expect(await decided).not.toBe('allow');
+      expect(shown()).toEqual([]);
+      expect(cards).toHaveLength(1);
+    });
+  });
+});
+
+describe("a chat's own deny against project and global allows (CAN-9908)", () => {
+  const chat = {
+    projectId: 'project-1',
+    worktreeId: 'worktree-1',
+    chatId: 'chat-1',
+  };
+  const PUSH: ApprovalCheck = {
+    kind: 'command',
+    command: 'git push origin main',
+    cwd: '/tmp',
+  };
+  const PUSH_DISPLAY = {
+    title: 'Shell',
+    details: PUSH,
+    suggestedTarget: { kind: 'command' as const, pattern: 'git push*' },
+  };
+  const rule = (
+    behavior: ApprovalRule['behavior'],
+    pattern: string,
+  ): ApprovalRule => ({
+    id: `${behavior}-${pattern}`,
+    behavior,
+    target: { kind: 'command', pattern },
+    createdAt: '2026-12-21T00:00:00.000Z',
+    origin: 'settings',
+  });
+  let gate: jest.SpyInstance;
+
+  function open(
+    sessionRules: ApprovalRule[] = [],
+    mode: ApprovalMode = 'ask',
+  ): ApprovalSessionHandle {
+    session = guardUnreadSessionRules(
+      chat,
+      createApprovalSession({
+        ...chat,
+        sessionKey: 'session-1',
+        chatTurn: true,
+        provider: 'claude',
+        workspaceRoot: '/tmp/canopy-approval-broker-qualification',
+        mode,
+        sessionRules,
+        getWindow: () => null,
+        trackChatTurn: false,
+      }),
+    );
+    return session;
+  }
+  function allowIn(tier: 'project' | 'global', rules: ApprovalRule[]): void {
+    if (tier === 'global') mockGlobalApprovalRules = rules;
+    else
+      mockWorkspaceRead = (): Promise<unknown> =>
+        Promise.resolve({ file: { version: 1, rules }, status: 'ok' });
+  }
+  const answer = (behavior: 'allow' | 'deny'): void =>
+    bridgeResolves({
+      kind: 'decision',
+      decision: { behavior, scope: 'once' },
+      by: 'client',
+    });
+
+  beforeEach(() => {
+    gate = jest
+      .spyOn(constructionGate, 'isChatStateConstructionAdmitted')
+      .mockReturnValue(false);
+    noteSessionRulesRead(chat, false);
+  });
+  afterEach(() => {
+    session?.dispose();
+    session = null;
+    gate.mockRestore();
+    noteSessionRulesRead(chat, false);
+    mockGlobalApprovalRules = [];
+    mockWorkspaceRead = null;
+    mockRequestApprovalDecision.mockReset();
+  });
+
+  it.each(['project', 'global'] as const)(
+    "a chat's deny it can read beats a %s allow",
+    async (tier) => {
+      allowIn(tier, [rule('allow', 'git *')]);
+      noteSessionRulesRead(chat, true);
+      const handle = open([rule('deny', 'git push *')]);
+      await expect(handle.check(PUSH, PUSH_DISPLAY)).resolves.toMatchObject({
+        decision: 'deny',
+      });
+      expect(mockRequestApprovalDecision).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['project', 'ask'],
+    ['global', 'ask'],
+    ['project', 'full-access'],
+  ] as const)(
+    'with unread chat rules a %s allow asks instead (%s)',
+    async (tier, mode) => {
+      allowIn(tier, [rule('allow', 'git *')]);
+      const handle = open([], mode);
+      noteSessionRulesRead(chat, true);
+      await expect(handle.evaluate?.(PUSH)).resolves.toBe('allow');
+      noteSessionRulesRead(chat, false);
+      await expect(handle.evaluate?.(PUSH)).resolves.toBe('prompt');
+      answer('deny');
+      await expect(handle.check(PUSH, PUSH_DISPLAY)).resolves.toMatchObject({
+        decision: 'deny',
+      });
+      answer('allow');
+      await expect(handle.check(PUSH, PUSH_DISPLAY)).resolves.toMatchObject({
+        decision: 'allow',
+      });
+      expect(mockRequestApprovalDecision).toHaveBeenCalledTimes(2);
+      const event = mockRequestApprovalDecision.mock.calls[0]?.[0].event;
+      expect(event?.details).toEqual(PUSH);
+      expect(event).not.toHaveProperty('suggestedTarget');
+    },
+  );
+
+  it('with unread chat rules a project deny still denies without a card', async () => {
+    allowIn('project', [rule('deny', 'git push *')]);
+    await expect(open().check(PUSH, PUSH_DISPLAY)).resolves.toMatchObject({
+      decision: 'deny',
+    });
+    expect(mockRequestApprovalDecision).not.toHaveBeenCalled();
+  });
+
+  it('asks for a check raised outside the provider too', async () => {
+    allowIn('project', [rule('allow', 'git *')]);
+    open();
+    answer('deny');
+    await expect(
+      requestChatApproval(
+        chat.projectId,
+        chat.worktreeId,
+        chat.chatId,
+        PUSH,
+        PUSH_DISPLAY,
+      ),
+    ).resolves.toMatchObject({ decision: 'deny' });
+    expect(mockRequestApprovalDecision).toHaveBeenCalledTimes(1);
+  });
+
+  it('a Stop denies a check that is still reading the rules', async () => {
+    const handle = open();
+    const waiting = handle.check(PUSH, PUSH_DISPLAY);
+    handle.invalidatePending?.();
+    await expect(waiting).resolves.toMatchObject({ decision: 'deny' });
+    expect(mockRequestApprovalDecision).not.toHaveBeenCalled();
+    answer('allow');
+    await expect(handle.check(PUSH, PUSH_DISPLAY)).resolves.toMatchObject({
+      decision: 'allow',
+    });
+  });
+
+  it('a deny saved while the card is up still wins', async () => {
+    const handle = open();
+    const clock = jest.spyOn(Date, 'now');
+    mockRequestApprovalDecision.mockImplementationOnce(() => {
+      allowIn('project', [rule('deny', 'git push *')]);
+      clock.mockReturnValue(Date.now() + 60_000);
+      return Promise.resolve({
+        kind: 'decision',
+        decision: { behavior: 'allow', scope: 'once' },
+        by: 'client',
+      });
+    });
+    await expect(handle.check(PUSH, PUSH_DISPLAY)).resolves.toMatchObject({
+      decision: 'deny',
+    });
+    clock.mockRestore();
+  });
+});
+
+describe('a command in the shell Codex adds, in a turn the app runs (CAN-9909)', () => {
+  const wrapped = (command: string, shell = '/usr/bin/zsh -lc'): string =>
+    `${shell} '${command}'`;
+  const rule = (
+    behavior: ApprovalRule['behavior'],
+    pattern: string,
+  ): ApprovalRule => ({
+    id: `${behavior}-${pattern}`,
+    behavior,
+    target: { kind: 'command', pattern },
+    createdAt: '2026-12-26T00:00:00.000Z',
+    origin: 'settings',
+  });
+  const botModeInputs: unknown[] = [];
+
+  function codex(mode: ApprovalMode): (command: string) => Promise<unknown> {
+    const approvals = openSession();
+    approvals.setMode(mode);
+    const sent: unknown[] = [];
+    const client = Object.create(CodexAppServerClient.prototype, {
+      approvalSession: {
+        value: {
+          check: (
+            ...args: Parameters<ApprovalSessionHandle['check']>
+          ): ReturnType<ApprovalSessionHandle['check']> =>
+            approvals.check(...args),
+          botModeToolRefusal: (_tool: string, input: unknown): null => {
+            botModeInputs.push(input);
+            return null;
+          },
+        },
+      },
+      connection: {
+        value: {
+          completePendingServerRequest: (): boolean => true,
+          send: (message: unknown): void => {
+            sent.push(message);
+          },
+        },
+      },
+    }) as CodexAppServerClient;
+    return async (command) => {
+      const params = { kind: 'command', itemId: 'i1', command, cwd: '/tmp' };
+      await client.handleApprovalRequest(
+        7,
+        'item/commandExecution/requestApproval',
+        { params },
+      );
+      return sent.pop();
+    };
+  }
+  const reply = (decision: 'accept' | 'decline'): unknown => ({
+    id: 7,
+    result: { decision },
+  });
+  const answer = (behavior: 'allow' | 'deny'): void =>
+    bridgeResolves({
+      kind: 'decision',
+      decision: { behavior, scope: 'once' },
+      by: 'client',
+    });
+
+  afterEach(() => {
+    session?.dispose();
+    session = null;
+    mockGlobalApprovalRules = [];
+    mockRequestApprovalDecision.mockReset();
+    botModeInputs.length = 0;
+  });
+
+  it.each(['ask', 'auto'] as const)(
+    '%s: asks about the command inside the shell, and only an allow runs it',
+    async (mode) => {
+      const run = codex(mode);
+      for (const [sent, command] of [
+        [wrapped('npm test'), 'npm test'],
+        ['/usr/bin/zsh -lc pwd', 'pwd'],
+      ] as const) {
+        mockRequestApprovalDecision.mockClear();
+        botModeInputs.length = 0;
+        answer('allow');
+        await expect(run(sent)).resolves.toEqual(reply('accept'));
+        answer('deny');
+        await expect(run(sent)).resolves.toEqual(reply('decline'));
+        expect(mockRequestApprovalDecision).toHaveBeenCalledTimes(2);
+        for (const [{ event }] of mockRequestApprovalDecision.mock.calls)
+          expect(event).toMatchObject({
+            details: { kind: 'command', command },
+            suggestedTarget: { kind: 'command', pattern: `${command} *` },
+          });
+        expect(botModeInputs.length).toBeGreaterThan(0);
+        for (const input of botModeInputs)
+          expect(input).toEqual({ command, cwd: '/tmp' });
+      }
+    },
+  );
+
+  it('a rule saved for the command decides it with no card', async () => {
+    mockGlobalApprovalRules = [
+      rule('allow', 'npm test *'),
+      rule('deny', 'npm run *'),
+    ];
+    const run = codex('ask');
+    await expect(run(wrapped('npm test -- a'))).resolves.toEqual(
+      reply('accept'),
+    );
+    await expect(run(wrapped('npm run build'))).resolves.toEqual(
+      reply('decline'),
+    );
+    expect(mockRequestApprovalDecision).not.toHaveBeenCalled();
+  });
+
+  it.each(['ask', 'auto'] as const)(
+    '%s: declines, with no card and whatever a rule allows, any other shell and an unsafe command inside it',
+    async (mode) => {
+      mockGlobalApprovalRules = [rule('allow', '*')];
+      const run = codex(mode);
+      await expect(run(wrapped('npm test'))).resolves.toEqual(reply('accept'));
+      for (const command of [
+        `/usr/bin/zsh -lc "/usr/bin/zsh -lc 'npm test'"`,
+        wrapped('sh -c "npm test"'),
+        `${wrapped('npm test')} 'extra'`,
+        wrapped('npm test', '/tmp/zsh -lc'),
+        wrapped('npm test', 'zsh -lc'),
+        "/usr/bin/zsh -lc 'npm test",
+        "/usr/bin/zsh -lc 'npm 'test",
+        '/usr/bin/zsh -lc "npm $A"',
+        ...['-x', '+x', 'ls extra', '~', '*', '$HOME', 'a=b', ''].map(
+          (word) => `/usr/bin/zsh -lc ${word}`,
+        ),
+        wrapped('eval ls'),
+        wrapped('echo $(id)'),
+        wrapped('rm -rf ~'),
+        `/usr/bin/zsh -lc "ls # it's\nrm -rf ~"`,
+        String.raw`"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -Command 'npm test'`,
+      ])
+        await expect(run(command)).resolves.toEqual(reply('decline'));
+      expect(mockRequestApprovalDecision).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['ask', 'auto'] as const)(
+    '%s: declines a command that would run more in the shell than it shows, also with a rule that allows it',
+    async (mode) => {
+      const ran: string[] = [];
+      for (const [command, pattern] of HIDDEN_IN_CODEX_SHELL) {
+        mockGlobalApprovalRules = [rule('allow', pattern)];
+        const { result } = (await codex(mode)(inCodexShell(command))) as {
+          result: { decision: string };
+        };
+        if (result.decision !== 'decline') ran.push(command);
+      }
+      expect(ran).toEqual([]);
+      expect(mockRequestApprovalDecision).not.toHaveBeenCalled();
+    },
+  );
+
+  it('asks about ordinary quotes, braces and variables in the shell, as the person reads them', async () => {
+    const run = codex('ask');
+    for (const command of PLAIN_IN_CODEX_SHELL) {
+      answer('allow');
+      await expect(run(inCodexShell(command))).resolves.toEqual(
+        reply('accept'),
+      );
+      expect(
+        mockRequestApprovalDecision.mock.lastCall?.[0].event.details,
+      ).toMatchObject({ command });
+    }
+  });
+
+  it.each(['/bin/zsh *', "/bin/zsh -lc 'curl example.com'", 'curl *'])(
+    'a deny rule for %s declines it in Ask and in Full access',
+    async (pattern) => {
+      mockGlobalApprovalRules = [rule('deny', pattern)];
+      for (const mode of ['ask', 'full-access'] as const)
+        await expect(
+          codex(mode)("/bin/zsh -lc 'curl example.com'"),
+        ).resolves.toEqual(reply('decline'));
+      expect(mockRequestApprovalDecision).not.toHaveBeenCalled();
+    },
+  );
+
+  it('a rule that allows the shell allows nothing in it', async () => {
+    mockGlobalApprovalRules = [rule('allow', '/bin/zsh *')];
+    answer('deny');
+    await expect(
+      codex('ask')("/bin/zsh -lc 'curl example.com'"),
+    ).resolves.toEqual(reply('decline'));
+    expect(mockRequestApprovalDecision).toHaveBeenCalledTimes(1);
+  });
+
+  it('Full access runs it without asking, and a deny rule still declines it', async () => {
+    mockGlobalApprovalRules = [rule('deny', 'curl *'), rule('deny', 'pwd')];
+    const run = codex('full-access');
+    for (const command of [
+      '/usr/bin/zsh -lc ls',
+      wrapped('npm test'),
+      wrapped('sh -c "npm test"'),
+      wrapped('npm test', '/tmp/zsh -lc'),
+    ])
+      await expect(run(command)).resolves.toEqual(reply('accept'));
+    for (const command of [wrapped('curl example.com'), '/usr/bin/zsh -lc pwd'])
+      await expect(run(command)).resolves.toEqual(reply('decline'));
+    expect(mockRequestApprovalDecision).not.toHaveBeenCalled();
   });
 });

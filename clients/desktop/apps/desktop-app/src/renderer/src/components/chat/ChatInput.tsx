@@ -1,3 +1,4 @@
+import { leftoverHarnessOf } from '@canopy/agent-transcript/lib/leftover-harness';
 import type { ThinkingLevel } from '@canopy/protocol/thinking';
 import { ComposerPlaceholderContext } from './composerPlaceholderContext';
 import {
@@ -9,12 +10,16 @@ import { withLiveShareMarkers } from '@canopy/protocol/untrusted-quote';
 import { POSTHOG_REPLAY_BLOCK_CLASS } from '@canopy/desktop-instrumentation/posthog-replay-privacy';
 import { useLiveShareRoomComposerState } from '@/live-share/useLiveShareRoomComposerState';
 import { RoomRecipientControl } from '@/live-share/RoomRecipientControl';
-import { useLiveShareQuoteStore } from '@/live-share/live-share-comments';
+import {
+  useLiveShareQuoteStore,
+  type LiveShareAttachedQuote,
+} from '@/live-share/live-share-comments';
 import { saveChatPluginSelections } from '@/lib/chatPluginSelectionSave';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import { isPlanProposal } from '@canopy/desktop-shared/plan-review';
 import { mintFenceTokenFor } from '@/stores/chat/paired-computer/dispatch-fence';
 import { activeChatSelection } from '@/stores/chat/active-chat-selection';
+import { holdChatSend } from '@/stores/chat/chat-sends-in-flight';
 import { createPairedChat } from '@/stores/chat/paired-create-chat';
 import { resumeFailureUserIndex } from '@canopy/protocol/session-recovery';
 import {
@@ -40,6 +45,7 @@ import {
   usePlanModeSuggestion,
   useComposerHintActivity,
   ClaudeModsComposerNotice,
+  ClaudeProjectServersNotice,
   type ComposerMenuCommandOutcome,
   type ComposerMenuPick,
 } from '@canopy/ui-app';
@@ -55,7 +61,6 @@ import { trackGitHubStarPromptAction } from '@/lib/githubStarPromptTelemetry';
 import { useGitHubStarPromptLogin } from '@/hooks/useGitHubStarPromptLogin';
 import {
   COMPACT_CHIPS_BREAKPOINT_REM,
-  COMPACT_CHIPS_HYSTERESIS_REM,
   CHAT_COMPOSER_MIN_TEXT_WIDTH_PX,
   ComposerStatusRow,
   expandedComposerEditorContainerClassName,
@@ -64,6 +69,7 @@ import {
   TERMINAL_MODE_SHELL_CLASS,
   TerminalModeLabel,
   useAnimatedComposerBox,
+  useComposerWidthCompact,
   useOneLineComposer,
   offeredPromptSuggestion,
   promptSuggestionKeyAction,
@@ -172,6 +178,7 @@ import {
   resolveLaneForTarget,
   resolveProviderDefaults,
   resolveTabDefaults,
+  ownSubmittedInputs,
   useChatStore as useLiveChatStore,
   useChatTabRenderState,
   type ChatRenderTarget,
@@ -195,6 +202,12 @@ import {
   useCancelShortcutConfirmationStore,
 } from './useCancelRunningChatShortcut';
 import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
+import {
+  chatFailurePlace,
+  failureDetails,
+  raiseActionFailure,
+  type ActionFailureInput,
+} from '@/stores/actionFailureStore';
 import { useGitHubStore } from '@/stores/githubStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useResourceMonitorStore } from '@/stores/resourceMonitorStore';
@@ -236,7 +249,10 @@ import { recommendedConnectorsHintSeen } from '@/lib/recommendedConnectorsHint';
 import { bringMainWindowForward } from '@/lib/panels/main-window-focus';
 import { usePanelOwnerDocument } from '@/lib/panels/panel-owner-document';
 import { usePanelVisible } from '@canopy/ui-app/panel-contexts';
-import { editChatPlugins } from '@/lib/chatPluginEditing';
+import {
+  editChatPlugins,
+  saveMenuPluginSelections,
+} from '@/lib/chatPluginEditing';
 import {
   chatInheritsProjectDefaults,
   chatSurfaceUsesGlobalPluginDefaults,
@@ -337,7 +353,10 @@ import {
 import { useComposerActions } from '@/hooks/useComposerActions';
 import { useComposerShortcutRequests } from '@/hooks/useComposerShortcutRequests';
 import { DICTATION_SHORTCUT_LABEL } from '@/lib/keyboardShortcuts';
-import type { ComposerShortcutScope } from '@/lib/composerShortcutRequests';
+import {
+  PROMPT_STASH_EVENT,
+  type ComposerShortcutScope,
+} from '@/lib/composerShortcutRequests';
 import {
   useCanopyClient,
   useOnboardingTipsStore,
@@ -373,7 +392,44 @@ import {
   cloudWorkspaceOwner,
   navigationOwnsCloudWorkspace,
 } from '@/cloud-chats/cloud-unlock-owner';
-import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
+import {
+  localSendOwner,
+  ownsLocalSend,
+  watchLocalSendOwner,
+} from '@/stores/chat/local-send-owner';
+import {
+  hasOwnedDraft,
+  usePendingReturns,
+  detachSentMessage,
+  dropWhenSent,
+  holdDisplacedReturn,
+  holdSentDraft,
+  followsLocalSend,
+  holdSentMessage,
+  holdLeavingSend,
+  keepSentFiles,
+  holdReturnedId,
+  releasePressedDraft,
+  returnedIdToSend,
+  holdSubmittingChat,
+  sentDraftOutcome,
+  settleSentDraft,
+  dropWaitingReturn,
+  returnDisplacedSend,
+  takeDisplacedSend,
+  type OwnedDraft,
+  ownPressedDraft,
+  isPrivateReturn,
+  isSentDraft,
+  messagesForRecall,
+  returnedMessageId,
+  rememberReturnedDraft,
+  rememberReturnedInputs,
+} from '@/stores/chat/local-refusal';
+import {
+  resolveSendIdentity,
+  useWorkspaceContextStore,
+} from '@/stores/workspaceContextStore';
 import {
   DEFAULT_APPROVAL_DEFAULTS,
   DEFAULT_MODEL,
@@ -395,7 +451,6 @@ import {
   type FileIndexResponse,
   type FileReference,
   type RepoFileIndex,
-  type LinearTicketSearchResult,
   type ScheduledActivity,
   type SlashCommandData,
   canSwitchProviderInPlace,
@@ -414,6 +469,7 @@ import {
 } from '@canopy/desktop-shared/types';
 import { computeUsageLimitResumePrompt } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
 import { normalizeEpochMs } from '@canopy/desktop-shared/ai-credits-routing-state';
+import { helperNoBillingSourceMessage } from '@canopy/desktop-shared/helper-no-billing-source-message';
 import {
   EMPTY_COMPLETION_RESUME_PROMPT,
   buildEmptyCompletionRetryPrompt,
@@ -421,6 +477,12 @@ import {
 } from '@/stores/chat/empty-completion';
 import { EmptyCompletionRecoveryNotice } from './EmptyCompletionRecoveryNotice';
 import { StoppedTurnResumeNotice } from './StoppedTurnResumeNotice';
+import { EarlierSendNotice } from './EarlierSendNotice';
+import {
+  clearStopFailedNotice,
+  sendIdentityLoaded,
+} from './composer-press-notices';
+import { ReturnedMessageNotice } from './ReturnedMessageNotice';
 import { HandoffModelRepairNotice } from './HandoffModelRepairNotice';
 import {
   HandoffModelUnavailableError,
@@ -483,6 +545,7 @@ import {
 } from '@/lib/strandedGatewayModel';
 import { useLocalModelUnavailable } from '@/lib/localModelAvailability';
 import { FirstSendFailedSlot } from './FirstSendFailedSlot';
+import { keepNoticesOffComposer } from '@/lib/composerClearance';
 import { usePanelHostState } from '@/lib/panels/panel-host-context';
 import { TransientRetryBanner } from './TransientRetryBanner';
 import { GatewayTurnFailedSlot } from './GatewayTurnFailedSlot';
@@ -491,6 +554,7 @@ import {
   useGatewayTurnFailure,
 } from '@/stores/gatewayTurnFailureStore';
 import { openClaudeModPluginDetails } from './open-claude-mod-plugin-details';
+import { SendRefusalNotice } from './CopilotRefusalNotice';
 import { ScheduledAutomationsNotice } from './ScheduledAutomationsNotice';
 import { TryItSignInBanner } from './TryItSignInBanner';
 import {
@@ -503,7 +567,6 @@ import {
 import {
   canRestoreComposerDraft,
   applyComposerRecovery,
-  composerRefusalNotice,
   decideComposerRecovery,
 } from '@canopy/ui-app/composer-recovery';
 import {
@@ -544,12 +607,24 @@ import {
 import { notifyAcceptedWorktreeTurn } from '@/components/onboarding-tips/homeSendEvents';
 import {
   resolveAiCreditsDuration,
+  hasConfirmedPayer,
   resolveChatBillingFramework,
   resolveCreditsModelRoutability,
+  shownPayer,
   type AiCreditsDuration,
   type ChatBillingResolution,
   type BillingFramework,
 } from '@/lib/chatBillingFramework';
+import {
+  pressBilling,
+  showBillingSource,
+  shownBillingSource,
+} from '@/lib/pressedBilling';
+import {
+  useAccountProxyRoutes,
+  useAccountProxyStatus,
+} from '@/stores/accountProxyStore';
+import { useChatUsesClaudeLogin, useProxyChatPin } from './useProxyChatPin';
 import type { ProviderSourceId } from '@canopy/app-state/provider-choice';
 import {
   accountUsageLimits,
@@ -602,7 +677,10 @@ import type {
 } from '@canopy/ui-rich/types';
 import { VoiceInputButton } from '../shared/VoiceInputButton';
 import { VoiceDictationErrorModal } from '../shared/VoiceDictationErrorModal';
-import { useVoiceTranscription } from '@/hooks/useVoiceTranscription';
+import {
+  useDictationSend,
+  useVoiceTranscription,
+} from '@/hooks/useVoiceTranscription';
 import { useHoldToDictate } from '@/hooks/useHoldToDictate';
 import { useSpeechModelPrompt } from '@/hooks/useSpeechModelPrompt';
 import { useDictationKeys } from '@/hooks/useDictationKeys';
@@ -628,6 +706,8 @@ import {
   mergePromptAwareFileReferences,
 } from '@/lib/promptMentionExpansion';
 import { useWorkspaceItemsStore } from '@/stores/workspaceItemsStore';
+import { usePromptMentionProblem } from './usePromptMentionProblem';
+import { useUnreadAccountNotice } from './useUnreadAccountNotice';
 import { AttachmentPillCarousel } from './AttachmentPillCarousel';
 import { ScheduledSendControl } from './ScheduledSendChip';
 import { ApprovalModePicker } from './ApprovalModePicker';
@@ -679,7 +759,6 @@ import {
   shouldHandleChatTextInsertion,
   stashPendingEditorRangeReveal,
   type EditorSelectionContext,
-  type InsertChatTextDetail,
   type RevealEditorRangeDetail,
   type SelectionFreshness,
 } from '@/lib/editorSelectionContext';
@@ -690,14 +769,46 @@ import {
   SAVE_CHAT_DRAFTS_EVENT,
   saveDraftForExistingTab,
   saveOpenChatDrafts,
+  TAKE_SENT_CHAT_DRAFT_EVENT,
+  takeSentChatDraft,
+  type TakeSentChatDraftDetail,
 } from '@/lib/chatDrafts';
-import { readTryItDraft, saveTryItDraft } from '@/lib/tryItDraftStorage';
-import { installChatDraftQuitFlush } from '@/lib/chatDraftStorage';
 import {
+  chatDraftRevision,
+  noteChatDraftChanged,
+} from '@/lib/chatDraftRevision';
+import {
+  claimDraftSend,
+  earlierChatSend,
+  isDraftSending,
+  noteChatSend,
+  waitForEarlierSend,
+} from '@/lib/chatSendsWaiting';
+import { pressedWebCorePrincipal } from '@/stores/chat/web-core/send-binding';
+import { skipEarlierCloudSends } from '@/stores/chat/web-core/send-order';
+import { whenMessageRuns } from '@/stores/chat/runtime-runs-turn';
+import { readTryItDraft, saveTryItDraft } from '@/lib/tryItDraftStorage';
+import {
+  cancelChatDraftWrite,
+  installChatDraftQuitFlush,
+  isSameChatDraft,
+  preserveOrdinaryDraft,
+} from '@/lib/chatDraftStorage';
+import {
+  resumePrivateReturn,
+  returnRefusedText,
   receiveChatDraftTexts,
+  saveAdoptedDraft,
   saveInsertedDraftText,
+  type DraftInsertion,
   useWaitingChatDrafts,
 } from '@/lib/chatDraftInbox';
+import {
+  dropReturnedRetry,
+  holdReturnedSends,
+  isDraftLeaving,
+  keepRefusedSend,
+} from '@/lib/stoppedSendCopies';
 import {
   DRAFT_HANDOFF_WAITING_MESSAGE,
   DRAFT_HANDOFF_WAITING_RETRY,
@@ -725,6 +836,7 @@ import {
   Notice,
   NoticeButton,
   StuckAgentNotice,
+  MemoryHoldNotice,
   CatchingUpNotice,
   SettingsNextTurnNotice,
   ConfirmDialog,
@@ -753,9 +865,29 @@ import {
   MessageEditCancelSave,
   ModelUnavailableNotice,
   PendingTurnSettingsHint,
+  Chip,
+  PromptStashMenu,
   useCompactQueue,
   useComposerNoticeSuspended,
 } from '@canopy/ui-shared/components';
+import { PROMPT_STASH_EXPERIMENT_ID } from '@canopy/desktop-shared/lib/labs-experiments';
+import { CardStackIcon } from '@canopy/ui-shared/icons/AppIcons';
+import {
+  deletePromptStashEntry,
+  promptStashPreview,
+  promptStashScope,
+  readPromptStash,
+  stashPrompt,
+  takePromptStashEntry,
+  usePromptStash,
+  type PromptStashResult,
+} from '@/lib/promptStashStorage';
+import {
+  isPromptStashShortcutEvent,
+  usePromptStashShortcut,
+} from '@/lib/promptStashShortcut';
+import { formatAcceleratorForDisplay } from '@canopy/protocol/shortcuts';
+import { rendererShortcutPlatform } from '@/lib/globalFocusShortcut';
 import {
   canContinueOnOtherHarness,
   canSwitchChatProvider,
@@ -779,9 +911,10 @@ import {
   useLabsExperimentEnabled,
   useLabsExperimentKnownOff,
 } from '@/stores/labsExperimentsStore';
-import { nextMsgId } from '@/stores/chat/ids';
+import { newComposerMessageId, nextMsgId } from '@/stores/chat/ids';
 import { ChatStateNotices } from './ChatStateNotices';
 import { hasPendingQuestionForChat } from '@/stores/chat/pending-questions';
+import type { CodexSpeedRouteContext } from '@canopy/execution-engine/types/codex-speed-capabilities';
 import { isTabAiCreditsRouted } from '@/stores/chat/tab-utils';
 import { tabRequestedCodexSpeed } from '@/stores/chat/codex-speed';
 import { usePendingTurnSettings } from './usePendingTurnSettings';
@@ -808,7 +941,8 @@ import {
   importWebCoreChatFiles,
   useCloudChatUploading,
 } from '@/lib/chatAttachments';
-import { stageLinearTicketAttachment } from '@/lib/linearTicketStaging';
+import { stageIssueAttachment } from '@/lib/issueAttachmentStaging';
+import type { IssueTrackerIssueSummary } from '@canopy/protocol/issue-trackers';
 import {
   addStagedDraftAttachments,
   captureDraftAttachmentTarget,
@@ -852,6 +986,7 @@ import type { BillingLane } from '@canopy/desktop-shared/lib/default-model-lane'
 import type { StuckAgentCheckResult } from '@canopy/ui-shared/components';
 import { checkChatStatus } from './check-chat-status';
 import { useCanopyOrgProjectsEnabled } from '@/hooks/useCanopyOrgProjectsEnabled';
+import { isRemoteWindow } from '@/client/relay-call';
 
 interface PipelinePluginCollectionContext {
   preferences: Record<string, PipelinePluginCollectionPreference>;
@@ -864,18 +999,16 @@ const WORKTREE_CHAT_TIPS: readonly OnboardingTipId[] = ['worktree-chat'];
 const NO_TIPS: readonly OnboardingTipId[] = [];
 
 const COMPACT_TOOLBAR_BREAKPOINT_REM = 40;
-const COMPACT_TOOLBAR_HYSTERESIS_REM = COMPACT_CHIPS_HYSTERESIS_REM;
+const COMPOSER_COMPACT_BREAKPOINTS_REM: readonly number[] = [
+  COMPACT_TOOLBAR_BREAKPOINT_REM,
+  COMPACT_CHIPS_BREAKPOINT_REM,
+];
 
 const DEFAULT_TERMINAL_SPAWN_COLS = 80;
 const DEFAULT_TERMINAL_SPAWN_ROWS = 24;
 
-// Stable empty list so tabs without staged editor selections do not re-render
-// the composer on unrelated store updates.
 const NO_PENDING_SELECTIONS: readonly EditorSelectionContext[] = [];
 
-// Writes that only repeat what the composer already holds return the held
-// value, so mounting it on a switch does not render it a second time in the
-// switch's first frame.
 const NO_COLLECTION_REFS: CollectionEnabledRefs = {
   skillRefs: [],
   pluginRefs: [],
@@ -891,16 +1024,12 @@ function keepSameEditorValue(
     JSON.stringify(previous) !== JSON.stringify(next) ? next : previous;
 }
 
-// Lazy-loaded so the Linear ticket picker (and its debounced-search UI) only
-// enters the chat chunk once a user actually opens the `+` menu's Linear row,
-// following the same named-export lazy pattern App.tsx uses for its pages.
-const LinearTicketPickerModal = lazy(() =>
-  import('@/components/shared/linear/LinearTicketPickerModal').then((m) => ({
-    default: m.LinearTicketPickerModal,
+const IssueAttachPicker = lazy(() =>
+  import('@/components/shared/issue-trackers/IssueAttachPicker').then((m) => ({
+    default: m.IssueAttachPicker,
   })),
 );
 
-/** Send's tooltip while a turn runs: what the key does with the message. */
 function runningTurnSendLabel(mode: 'steer' | 'queue'): string {
   return mode === 'steer' ? 'Steer' : 'Queue';
 }
@@ -912,18 +1041,6 @@ function getPendingPlanText(pendingExit: PendingPlanExit): string {
     : JSON.stringify(input, null, 2);
 }
 
-/**
- * Inline-editing contract for a queued message. When provided, ChatInput
- * renders as an in-place editor instead of the live composer:
- *  - editor content is seeded from `initialText` + `initialFileReferences`,
- *  - tab drafts are not saved or restored,
- *  - attachments use the caller-managed local list rather than the tab's
- *    `pendingAttachments`,
- *  - the streaming/idle send button is hidden in favor of a Cancel/Save row
- *    rendered just outside the rounded composer container,
- *  - banners that only apply to the live composer (stuck-agent, plan-exit,
- *    stale session) are suppressed.
- */
 export interface ChatInputEditingState {
   autoFocus?: boolean;
   initialText: string;
@@ -939,14 +1056,11 @@ export interface ChatInputEditingState {
     attachmentPromptContexts: ChatAttachmentPromptContext[] | undefined,
     inputMode: 'typed' | 'voice',
     scheduledSendDraft: { runAt: string } | undefined,
+    localAccountEpoch?: number,
   ) => void;
   scheduledSendDraft?: { runAt: string };
   scheduleEnabled?: boolean;
   pickersEnabled?: boolean;
-  /**
-   * The editor's text when it unmounts, whatever closed it; the host keeps
-   * text an edit closed without Save or Cancel would lose (CAN-6799).
-   */
   onUnmount?: (text: string, fileReferences: FileReference[]) => void;
 }
 
@@ -962,19 +1076,11 @@ export interface ComposerFileIndexState {
   fileRepos: RepoFileIndex[];
   fileIndexEntry: { data: FileIndexResponse; fetchedAt: number } | undefined;
   fileIndexLoading: boolean;
-  /**
-   * Repos to rewrite a submission's file references with. A missing index is
-   * fetched under a lease first, so a send during its reload still rewrites.
-   */
   resolveSubmissionFileRepos: (
     hasFileReferences: boolean,
   ) => Promise<RepoFileIndex[]>;
 }
 
-/**
- * Detect file-reference pills in the Slate paragraph values used by the
- * composer. The tree walk is linear and allocates nothing.
- */
 export function composerValueHasFileReferences(
   value: readonly Descendant[],
 ): boolean {
@@ -989,11 +1095,6 @@ export function composerValueHasFileReferences(
   return false;
 }
 
-/**
- * Keeps the current worktree's full index resident for the mounted composer
- * and loads it on demand for an open file menu or a draft containing file
- * references. Plain empty composers do not load the index until the menu opens.
- */
 export function useComposerFileIndex({
   fileListKey,
   projectId,
@@ -1108,41 +1209,21 @@ interface ChatInputProps {
   tab: ActiveComposerView | null;
   userMessageHistory?: readonly string[];
   beforeComposer?: ReactNode;
-  /**
-   * A Claude chat's interface modes (the app's chat, Auto, Claude Code),
-   * offered under View in the + menu. Supplied by worktree chat panels in the
-   * Canopy display surface; the terminal surface floats its own toggle.
-   */
   interfaceModeControl?: ChatInterfaceModeControl;
   extraFileReferences?: FileReference[];
   editingState?: ChatInputEditingState;
   targetOverride?: { projectId: string; worktreeId: string; chatId: string };
-  /**
-   * Marks a `targetOverride` composer as a live persisted chat session rather
-   * than a mirror/embedded surface. Code worktree, Cowork, and App Advisor
-   * composers opt in so scheduled sends and usage-limit resume target their
-   * existing chat; pipeline/plan/archive mirrors leave this disabled.
-   */
   nativeSessionComposer?: boolean;
-  /** Opt in only for the ordinary Code/worktree chat surface. */
   allowCursor?: boolean;
-  /** Whether this mounted composer owns global composer shortcut requests. */
   composerShortcutsEnabled?: boolean;
-  /** Owning document for shortcuts when rendered in a popped-out panel. */
   cancelShortcutOwnerDocument?: Document;
-  /** Active chat-panel root used to reject Escape from sibling surfaces. */
   cancelShortcutTargetRootRef?: RefObject<HTMLElement | null>;
   hidePlanMode?: boolean;
   hideDirectoryPicker?: boolean;
   disableTerminalMode?: boolean;
   disableFileTypeahead?: boolean;
-  /**
-   * Skills forced on for this surface that the user cannot remove. Forwarded to
-   * the plugins modal so matching rows render as locked. Used by the embedded
-   * pipeline-editor chat drawer for its required brand-specific
-   * pipeline-writing skill.
-   */
   lockedSkillRefs?: { sourceId: string; skillName: string }[];
+  offerNewChatRemoval?: boolean;
   onSendMessage?: (
     text: string,
     fileReferences?: FileReference[],
@@ -1170,16 +1251,12 @@ function attachmentPromptContextsFromMeta(
   return contexts.length > 0 ? contexts : undefined;
 }
 
-/**
- * App Advisor's questions answer and skip through its own store, which
- * resolves the waiting tool call at once.
- */
 const APP_ADVISOR_QUESTION_DELIVERY: ComposerQuestionDelivery = {
   answer: (requestId, answers): Promise<void> => {
     const store = useAppAdvisorStore.getState();
     const [answer] = answers;
-    if (answer) store.answerQuestion(requestId, answer);
-    else store.dismissQuestion(requestId);
+    if (answer) return store.answerQuestion(requestId, answer);
+    store.dismissQuestion(requestId);
     return Promise.resolve();
   },
   dismiss: (requestId): Promise<void> => {
@@ -1188,7 +1265,6 @@ const APP_ADVISOR_QUESTION_DELIVERY: ComposerQuestionDelivery = {
   },
 };
 
-/** The default a new chat in `projectId` starts on, read when a pick lands. */
 function chatDefaultModel(
   projectId: string | undefined,
   modelDefaults: Parameters<typeof resolveTabDefaults>[1],
@@ -1201,9 +1277,6 @@ function chatDefaultModel(
 export const ChatInput = memo(function ChatInput(
   props: ChatInputProps,
 ): JSX.Element {
-  // One composer notice at a time for this chat. A host that already
-  // scoped the chat (`ChatContent`, `WorktreeChatSurface`) passes the same
-  // key, so this reuses its slot.
   return (
     <ComposerNoticeScope
       scopeKey={props.tab?.id ?? props.targetOverride?.chatId ?? 'chat-input'}
@@ -1215,10 +1288,12 @@ export const ChatInput = memo(function ChatInput(
   );
 });
 
-/**
- * Why an attached live share message can't go with this send, or null: a
- * scheduled send or a command would drop the quote (CAN-10119).
- */
+const STASH_QUOTE_REFUSAL =
+  'Remove the quoted message to stash or restore a draft.';
+const STASH_DICTATION_REFUSAL = 'Stop dictation to stash or restore a draft.';
+const STASH_LIVE_SHARE_REFUSAL =
+  "Stashing isn't available while others are in this chat.";
+
 function liveShareQuoteBlockedReason(
   scheduled: boolean,
   text: string,
@@ -1230,10 +1305,6 @@ function liveShareQuoteBlockedReason(
   return null;
 }
 
-/**
- * Why room messages `@agent` attached can't go with this send (CAN-10563),
- * as for a quote: a scheduled send or a command would drop them silently.
- */
 function liveShareRoomBlockedReason(
   scheduled: boolean,
   text: string,
@@ -1263,6 +1334,7 @@ function ChatInputContent({
   disableTerminalMode = false,
   disableFileTypeahead = false,
   lockedSkillRefs,
+  offerNewChatRemoval = false,
   onSendMessage,
 }: ChatInputProps): JSX.Element {
   const useChatStore = useChatSurfaceStore(useLiveChatStore);
@@ -1280,8 +1352,6 @@ function ChatInputContent({
             editingState.initialFileReferences,
           )
         : createEmptyValue(),
-    // Only the initial render snapshot matters — re-mount the editor (via
-    // ChatMessageList's keyed wrapper) to seed a different message.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
@@ -1299,18 +1369,12 @@ function ChatInputContent({
   );
   const [, setSelectionRevision] = useState(0);
   const tabId = tab?.id;
-  // The tab the editor shows now, for the change handler. A tab switch
-  // restores the incoming draft in a layout effect, before Slate installs
-  // this render's handler, so a handler's own `tabId` can be the outgoing
-  // tab's (its draft would get the incoming text).
   const shownTabIdRef = useRef(tabId);
   shownTabIdRef.current = tabId;
   const messageHistoryNavigationRef =
     useRef<MessageHistoryNavigationState | null>(null);
   const historyNavigationProgrammaticChangeRef = useRef(false);
   const composerRootRef = useRef<HTMLDivElement | null>(null);
-  // The same element as state, for a hook that must follow the read-only
-  // and editable layouts swapping it.
   const [composerRoot, setComposerRoot] = useState<HTMLDivElement | null>(null);
   const attachComposerRoot = useCallback(
     (element: HTMLDivElement | null): void => {
@@ -1319,6 +1383,12 @@ function ChatInputContent({
     },
     [],
   );
+
+  useLayoutEffect(() => {
+    if (!composerRoot || isEditingQueued) return undefined;
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    return keepNoticesOffComposer(composerRoot);
+  }, [composerRoot, isEditingQueued]);
 
   const getDraftForSave = useCallback(
     (draftTabId: string | null, fallbackDraft: Descendant[]): Descendant[] => {
@@ -1329,6 +1399,24 @@ function ChatInputContent({
       return fallbackDraft;
     },
     [],
+  );
+
+  const installingDraft = useRef(false);
+  const loadedDraft = useRef<Descendant[] | undefined>(undefined);
+  const installDraft = useCallback(
+    (draft?: Descendant[]): void => {
+      installingDraft.current = true;
+      const shown = shownTabIdRef.current;
+      loadedDraft.current = shown && !hasOwnedDraft(shown) ? draft : undefined;
+      try {
+        if (draft?.length) restoreEditorContent(editor, draft);
+        else resetEditor(editor);
+        setValue([...editor.children]);
+      } finally {
+        installingDraft.current = false;
+      }
+    },
+    [editor],
   );
 
   const markHistoryNavigationProgrammaticChange = useCallback((): void => {
@@ -1342,15 +1430,9 @@ function ChatInputContent({
     messageHistoryNavigationRef.current = null;
   }, [tabId]);
 
-  // Save outgoing tab's draft and restore incoming tab's draft on tab switch.
-  // Uses useLayoutEffect to prevent a flash of stale content before the swap.
-  // A separate cleanup below saves the current draft when the composer
-  // unmounts, such as when a file tab becomes active.
   const prevTabIdRef = useRef<string | null>(null);
-  // Whether this composer is mounted: a Mod fill's take-back may undo in
-  // this editor only while it is.
   const composerMountedRef = useRef(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     composerMountedRef.current = true;
     return (): void => {
       composerMountedRef.current = false;
@@ -1358,8 +1440,6 @@ function ChatInputContent({
   }, []);
   useLayoutEffect(() => {
     if (isEditingQueued) {
-      // Edit-mode editor is seeded from `editingState.initialText`; drafts
-      // are intentionally untouched so the live composer below keeps its own.
       restoreEditorContent(editor, initialEditorValue);
       setValue(keepSameEditorValue(structuredClone(editor.children)));
       prevTabIdRef.current = tab?.id ?? null;
@@ -1369,8 +1449,6 @@ function ChatInputContent({
     const state = useChatStore.getState();
     const currentTabId = tab?.id ?? null;
 
-    // Save outgoing tab's draft — but only if the tab still exists (it may
-    // have been closed, in which case closeTab already cleared its draft).
     if (
       prevTabIdRef.current !== null &&
       prevTabIdRef.current !== currentTabId
@@ -1382,22 +1460,18 @@ function ChatInputContent({
       );
     }
 
-    // Restore incoming tab's draft or reset
     if (currentTabId !== null) {
       const draft = state.getTabDraft(currentTabId);
       if (draft && draft.length > 0) {
-        restoreEditorContent(editor, draft);
-        setValue(keepSameEditorValue(structuredClone(editor.children)));
+        installDraft(draft);
       } else if (
         prevTabIdRef.current !== null &&
         prevTabIdRef.current !== currentTabId
       ) {
-        resetEditor(editor);
-        setValue(createEmptyValue());
+        installDraft();
       }
     } else {
-      resetEditor(editor);
-      setValue(createEmptyValue());
+      installDraft();
     }
 
     prevTabIdRef.current = currentTabId;
@@ -1405,13 +1479,12 @@ function ChatInputContent({
     tab?.id,
     editor,
     getDraftForSave,
+    installDraft,
     isEditingQueued,
     initialEditorValue,
     useChatStore,
   ]);
 
-  // Discard in an unsaved-changes prompt that counted this tab's draft (the
-  // Pipeline Assistant's): empty the composer, so leaving saves nothing.
   const discardTabId = tab?.id ?? null;
   useEffect(() => {
     if (isEditingQueued || discardTabId === null) return undefined;
@@ -1420,8 +1493,6 @@ function ChatInputContent({
       const detail: unknown = event.detail;
       if (typeof detail !== 'object' || detail === null) return;
       if (Reflect.get(detail, 'tabId') !== discardTabId) return;
-      // A draft stashed while browsing sent messages is discarded too, or
-      // leaving would save it back.
       messageHistoryNavigationRef.current = null;
       resetEditor(editor);
       setValue(createEmptyValue());
@@ -1431,6 +1502,33 @@ function ChatInputContent({
       document.removeEventListener(DISCARD_CHAT_DRAFT_EVENT, handler);
     };
   }, [discardTabId, editor, isEditingQueued]);
+
+  useLayoutEffect(() => {
+    if (isEditingQueued || tabId === undefined) return undefined;
+    const handler = (event: Event): void => {
+      const detail = (event as CustomEvent<TakeSentChatDraftDetail>).detail;
+      if (detail.tabId !== tabId) return;
+      const stashed = messageHistoryNavigationRef.current;
+      if (stashed?.tabId === tabId) {
+        if (isSameChatDraft(stashed.draft, detail.sent))
+          messageHistoryNavigationRef.current = {
+            ...stashed,
+            draft: detail.prior ?? createEmptyValue(),
+          };
+        return;
+      }
+      if (
+        !draftHasContent(editor.children) ||
+        !isSameChatDraft(editor.children, detail.sent)
+      )
+        return;
+      installDraft(detail.prior);
+    };
+    document.addEventListener(TAKE_SENT_CHAT_DRAFT_EVENT, handler);
+    return (): void => {
+      document.removeEventListener(TAKE_SENT_CHAT_DRAFT_EVENT, handler);
+    };
+  }, [editor, installDraft, isEditingQueued, tabId]);
 
   useEffect(() => {
     if (!isEditingQueued) installChatDraftQuitFlush(saveOpenChatDrafts);
@@ -1468,22 +1566,14 @@ function ChatInputContent({
     };
   }, []);
 
-  // Reset dictation mode whenever the user switches tabs so a voice-marked
-  // draft does not accidentally follow the user into a different chat.
   useEffect(() => {
     dictationInputModeRef.current = 'typed';
   }, [tab?.id]);
 
-  // Several composers can be mounted at once (split chat panels and MainPage
-  // behind other pages). Document-level insert/focus events must only act on a
-  // composer the user can actually see, otherwise one event would fan out into
-  // every mounted editor.
   const isComposerVisible = useCallback((): boolean => {
     const node = composerRootRef.current;
     return node !== null && node.getClientRects().length > 0;
   }, []);
-  // The document of the window currently showing this panel: updates when a
-  // chat panel pops out to an auxiliary window or merges back.
   const panelOwnerDocument = usePanelOwnerDocument();
   const hostVisible = usePanelHostState().visible !== false;
   const panelVisible = usePanelVisible();
@@ -1496,14 +1586,17 @@ function ChatInputContent({
   const draftSaveFailed = useChatStore(
     (s) => tabId !== undefined && s.tabDraftSaveFailure === tabId,
   );
+  const waitingForOwner = useWaitingChatDrafts(
+    (s) => tabId !== undefined && s.waitingForOwner?.includes(tabId),
+  );
+  const privateReturnWaiting = usePendingReturns((state) =>
+    state.entries.some((entry) => entry.tabId === tabId),
+  );
   const draftHandoffWaiting = useWaitingChatDrafts(
     (s) => tabId !== undefined && s.chatIds.includes(tabId),
   );
   const cancelSession = useChatStore((s) => s.cancelSession);
   const resumeStoppedTurn = useChatStore((s) => s.resumeStoppedTurn);
-  // Escape-to-cancel confirmation (ECW-8986): the arming hook may live in a
-  // separate tree (ChatContent with hideComposer), so the pending state is
-  // read from the shared store, matched on this composer's chat identity.
   const cancelShortcutChatKey = useChatStore((s) => {
     if (targetOverride) {
       return `${targetOverride.projectId}/${targetOverride.worktreeId}/${targetOverride.chatId}`;
@@ -1536,8 +1629,6 @@ function ChatInputContent({
   const continueTabOnProvider = useChatStore((s) => s.continueTabOnProvider);
   const setSelectedRepoId = useChatStore((s) => s.setSelectedRepoId);
   const selectedWorktree = useChatStore((s) => s.selectedWorktree);
-  // The scope this composer imports into, which its strip's videos are read
-  // through: a pulled-out chat's own worktree, not the main window's pick.
   const attachmentScopeProjectId = (targetOverride ?? selectedWorktree)
     ?.projectId;
   const attachmentScopeWorktreeId = (targetOverride ?? selectedWorktree)
@@ -1553,12 +1644,9 @@ function ChatInputContent({
         : undefined,
     [attachmentScopeProjectId, attachmentScopeWorktreeId],
   );
-  // What this chat's scope serves (CAN-6175 D4): a cloud tab hides the
-  // controls its web core refuses.
   const scopeCapabilities = useScopeCapabilities({
     projectId: targetOverride?.projectId ?? selectedWorktree?.projectId ?? '',
   });
-  // A paired computer's queued row is edited as text only (CAN-8586).
   const pickersEnabled = editingState?.pickersEnabled !== false;
   const canChangePluginSelections =
     scopeCapabilities.chatPluginSelections === true && pickersEnabled;
@@ -1576,7 +1664,6 @@ function ChatInputContent({
       modelChangeKey ? s.pendingModelChanges[modelChangeKey] : undefined,
     ),
   );
-  // A paired computer's model change or Auto patch on its way (CAN-8345).
   const pairedWriteInFlight = useChatStore((s) =>
     pairedModelWriteInFlight(s, modelChangeKey),
   );
@@ -1606,8 +1693,6 @@ function ChatInputContent({
     if (!tabId) return null;
     if (targetOverride) return targetOverride;
     if (!selectedWorktree) return null;
-    // Cowork chats have no watcher destination — EXCEPT App Advisor, whose
-    // entry-keyed chats are the primary watcher recipients.
     if (
       isCoworkChatTarget(selectedWorktree.projectId) &&
       !isBotProjectId(selectedWorktree.projectId)
@@ -1628,10 +1713,6 @@ function ChatInputContent({
     };
   }, [selectedWorktree, tabId, targetOverride, useChatStore]);
 
-  // Own the automations store from the chat surface so the usage-limit banner's
-  // idempotency check and scheduled-message rows work without ever opening the
-  // Automations page. `subscribeBridge` is safe to mount from multiple
-  // components; the hydrated/loading guard avoids a duplicate initial list().
   useEffect(() => {
     const store = useAutomationsStore.getState();
     const unsubscribe = store.subscribeBridge();
@@ -1647,7 +1728,6 @@ function ChatInputContent({
     | 'not-ready' => {
     const root = composerRootRef.current;
     if (!root || !isComposerVisible()) return 'not-ready';
-    // Check when focus is about to move: a dialog can open after scheduling.
     if (hasOpenModalDialogAbove(root.ownerDocument, root)) {
       return 'modal-blocked';
     }
@@ -1655,12 +1735,6 @@ function ChatInputContent({
     return 'focused';
   }, [editor, isComposerVisible]);
 
-  // Focus the editor whenever the selected worktree or active tab changes so
-  // the user can start typing immediately after clicking a worktree in the
-  // sidebar or creating/switching tabs. A copy that just opened keeps the
-  // focus it was given (CAN-4782). A composer that mounts while the person
-  // types in another field (a second chat's composer, a terminal) leaves
-  // their focus alone.
   const worktreeKey = selectedWorktree
     ? `${selectedWorktree.projectId}/${selectedWorktree.worktreeId}`
     : null;
@@ -1669,7 +1743,6 @@ function ChatInputContent({
       return;
     }
 
-    // Defer focus until after Slate has rendered its DOM nodes
     const animationFrameId = requestAnimationFrame(() => {
       const doc = composerRootRef.current?.ownerDocument;
       if (
@@ -1716,12 +1789,6 @@ function ChatInputContent({
     };
   }, [focusComposerIfUnobstructed, isComposerVisible, tabId]);
 
-  // Listen for external file-reference insertion requests (e.g. @ mentions
-  // from the workspace-item activity cards). The event carries
-  // `detail.{displayPath, absolutePath, repoName?, kind?}` which are used to
-  // insert a FileReferenceElement pill at the end of the current editor
-  // content. `kind` tags note/prompt/attachment mentions for send-time
-  // handling (prompt expansion).
   useEffect(() => {
     const handler = (e: Event): void => {
       const detail = (
@@ -1759,15 +1826,17 @@ function ChatInputContent({
     };
   }, [editor, isComposerVisible]);
 
-  // Listen for external plain-text insertion requests (for example file and
-  // terminal selection toolbars). Targeted file requests route by chat tab;
-  // untargeted terminal requests retain visible-composer-only behavior. Text
-  // is appended with a blank line so selection blocks remain readable.
   useEffect(() => {
     const handler = (e: Event): void => {
-      const detail = (e as CustomEvent<InsertChatTextDetail>).detail;
+      const detail = (e as CustomEvent<DraftInsertion>).detail;
       const text = detail?.text;
-      if (!text) return;
+      if (
+        !text &&
+        !detail?.files?.length &&
+        !detail?.fileReferences?.length &&
+        !detail?.adopt
+      )
+        return;
       const composerVisible = isComposerVisible();
       if (
         !shouldHandleChatTextInsertion(
@@ -1780,28 +1849,34 @@ function ChatInputContent({
         return;
       }
 
-      // A handoff (CAN-9556 Rules D2, D3): merged into the draft this
-      // composer would save, its stash while it shows a recalled message,
-      // and stored before it is acknowledged. One that doesn't fit, or isn't
-      // stored, leaves the composer and the stored draft as they were.
       if (detail.persist === true && tabId) {
-        const next = saveInsertedDraftText(
-          tabId,
-          getDraftForSave(tabId, editor.children),
-          text,
-        );
+        const current = getDraftForSave(tabId, editor.children);
+        const next = detail.adopt
+          ? saveAdoptedDraft(tabId, current, detail.adopt)
+          : saveInsertedDraftText(
+              tabId,
+              current,
+              text,
+              detail.files,
+              detail.compact,
+              detail.fileReferences,
+              detail.owned,
+            );
         if (next === null) {
           detail.markFailed?.(new Error('The draft was not stored.'));
           return;
         }
         messageHistoryNavigationRef.current = null;
-        restoreEditorContent(editor, next);
-        setValue([...editor.children]);
+        installDraft(next);
         detail.markHandled?.();
         if (composerVisible) focusEditor(editor);
         return;
       }
       if (detail.stagingId && tabId) {
+        if (isPrivateReturn(tabId, getDraftForSave(tabId, editor.children))) {
+          detail.markFailed?.(new Error('Finish the current draft first.'));
+          return;
+        }
         if (readTryItDraft(tabId)?.stagingIds.includes(detail.stagingId)) {
           detail.markHandled?.();
           return;
@@ -1818,6 +1893,7 @@ function ChatInputContent({
         }
         messageHistoryNavigationRef.current = null;
         restoreEditorContent(editor, next);
+        noteChatDraftChanged(tabId);
         useChatStore.getState().saveTabDraft(tabId, next);
         setValue([...editor.children]);
         detail.markHandled?.();
@@ -1837,10 +1913,6 @@ function ChatInputContent({
         focusEditor(editor);
       }
 
-      // The composer is `max-h-[200px] overflow-y-auto`; after appending a
-      // chunk longer than that, the new text lives below the fold. Scroll
-      // its scrollable ancestor to the bottom on the next frame so the user
-      // can immediately see what was added.
       if (!composerVisible) return;
       requestAnimationFrame(() => {
         const editable = document.querySelector('[data-chat-textarea]');
@@ -1862,7 +1934,14 @@ function ChatInputContent({
     return (): void => {
       document.removeEventListener(INSERT_CHAT_TEXT_EVENT, handler);
     };
-  }, [editor, getDraftForSave, isComposerVisible, isEditingQueued, tabId]);
+  }, [
+    editor,
+    getDraftForSave,
+    installDraft,
+    isComposerVisible,
+    isEditingQueued,
+    tabId,
+  ]);
 
   const canUsePlanMode = Boolean(
     !hidePlanMode &&
@@ -1871,9 +1950,6 @@ function ChatInputContent({
     scopeCapabilities.chatWorkflows?.planMode === true,
   );
   const planMode = canUsePlanMode ? (tab?.planMode ?? false) : false;
-  // Unlike plan mode, the approval-mode picker is available on every chat
-  // surface, including cowork — Codex/Claude tool-approval prompts apply
-  // there too.
   const approvalModeTarget = useMemo(() => {
     if (targetOverride) return targetOverride;
     if (!selectedWorktree || !tabId) return undefined;
@@ -1883,7 +1959,6 @@ function ChatInputContent({
       chatId: tabId,
     };
   }, [selectedWorktree, tabId, targetOverride]);
-  // Same target the send reserves inputs for and refusal events carry.
   const composerRecoveryTargetKey = approvalModeTarget
     ? composerRecoveryKey(approvalModeTarget)
     : undefined;
@@ -1967,16 +2042,6 @@ function ChatInputContent({
     pairedApprovalDefault.isPaired,
     tab?.approvalMode,
   ]);
-  // Display-only fallback for the brief window before the tab's stamped mode
-  // or the cached surface default resolves. Derived from the single shared
-  // product default so it cannot drift.
-  //
-  // It tracks the PRODUCT default, not what main will necessarily enforce: on
-  // a degraded preferences read main fails closed to Ask while this still
-  // shows Full Access, so the capsule can briefly read more permissive than
-  // reality. That direction is deliberate — the send itself always goes
-  // through main's fail-closed resolver, and flashing a stricter mode on every
-  // normal open would be the more misleading of the two (CAN-3055).
   const approvalMode: ApprovalMode = pairedApprovalDefault.isPaired
     ? (tab?.approvalMode ??
       pairedApprovalDefault.mode ??
@@ -1985,17 +2050,24 @@ function ChatInputContent({
       approvalDefaultForProject ??
       settledApprovalDefault ??
       DEFAULT_APPROVAL_DEFAULTS.worktree);
-  const handleApprovalModeChange = useCallback(
-    (mode: ApprovalMode): void => {
-      void setTabApprovalMode(approvalModeTarget, mode).catch(
-        (error: unknown) => {
-          addToast('Failed to change approval mode.', 'error', undefined, {
-            caught: error,
-          });
-        },
-      );
+  const raiseChatFailure = useCallback(
+    (failure: ActionFailureInput): void => {
+      if (approvalModeTarget === undefined) return;
+      raiseActionFailure(chatFailurePlace(approvalModeTarget), failure);
     },
-    [addToast, approvalModeTarget, setTabApprovalMode],
+    [approvalModeTarget],
+  );
+  const changeApprovalMode = useCallback(
+    (mode: ApprovalMode): Promise<void> =>
+      setTabApprovalMode(approvalModeTarget, mode).catch((error: unknown) => {
+        raiseChatFailure({
+          source: 'chat-approval-mode',
+          message: "Couldn't change this chat's access.",
+          caught: error,
+          retry: () => changeApprovalMode(mode),
+        });
+      }),
+    [approvalModeTarget, raiseChatFailure, setTabApprovalMode],
   );
   const thinkingLevel = tab?.thinkingLevel ?? 'high';
   const model = tab?.model;
@@ -2014,6 +2086,11 @@ function ChatInputContent({
       if (!selection || !s.modelDefaults) {
         return DEFAULT_MODEL;
       }
+      if (isBotProjectId(selection.projectId))
+        return (
+          resolveTabDefaults(selection.projectId, s.modelDefaults).model ??
+          DEFAULT_MODEL
+        );
 
       const isStandalone = isCoworkChatTarget(selection.projectId);
       const resolved = isStandalone
@@ -2028,8 +2105,6 @@ function ChatInputContent({
       return resolved.model ?? DEFAULT_MODEL;
     }),
   );
-  // A gateway row that is gone still names its organization, so the key
-  // banner can speak for it.
   const selectedGatewayOrganizationId =
     resolveOrgGatewayOrganizationId(model ?? fallbackModel) ??
     parseOrgGatewayModelId(model ?? fallbackModel)?.organizationId;
@@ -2040,7 +2115,6 @@ function ChatInputContent({
   const readOnly = tab?.readOnly ?? false;
   const filesGuestGate = useDesktopFilesGuestGate(
     `${(targetOverride ?? selectedWorktree)?.projectId}/${(targetOverride ?? selectedWorktree)?.worktreeId}/${targetOverride?.chatId ?? tabId}/${readOnly}`,
-    // Only a cloud chat's files live in Canopy Cloud and need an account.
     {
       requireAccount: isWebCoreScope(
         (targetOverride ?? selectedWorktree)?.projectId ?? '',
@@ -2050,13 +2124,9 @@ function ChatInputContent({
   const staleSessionDetected = tab?.staleSessionDetected;
   const pluginSelections = tab?.pluginSelections;
   const tabDisabledGlobalPluginSelections = tab?.disabledGlobalPluginSelections;
-  // A chat written before project defaults were live keeps its own selection
-  // and inherits no project layer until main normalizes it.
   const tabInheritsProjectDefaults = chatInheritsProjectDefaults(
     tab ?? undefined,
   );
-  // Worktree and cowork chats inherit project and global default plugins;
-  // purpose-built surfaces keep only their explicit selections.
   const overlayProjectId =
     targetOverride?.projectId ?? selectedWorktree?.projectId;
   const overlayWorktreeId =
@@ -2084,8 +2154,6 @@ function ChatInputContent({
           ?.disabledGlobalPluginSelections
       : undefined,
   );
-  // In an organization's workspace a person's global connectors stay out
-  // (CAN-6230); the owner binding keeps its identity until that row changes.
   const connectorScopeWorkspace =
     overlayProjectId !== undefined && overlayWorktreeId !== undefined
       ? connectorScopeWorkspaceId(overlayProjectId, overlayWorktreeId)
@@ -2100,8 +2168,6 @@ function ChatInputContent({
     () => connectorScopeForOwner(connectorScopeOwner),
     [connectorScopeOwner],
   );
-  // The organization's shared skills and plugins this workspace's chats
-  // inherit, as the turn resolves them (CAN-6237).
   const organizationLayer = useOrganizationLayer(
     globalOverlayEligible ? overlayProjectId : undefined,
     overlayWorktreeId,
@@ -2110,9 +2176,6 @@ function ChatInputContent({
     () => organizationLayersFor(organizationLayer, tabInheritsProjectDefaults),
     [organizationLayer, tabInheritsProjectDefaults],
   );
-  // The chat's own organization picks its project no longer shares, which
-  // the turn leaves out (CAN-6240). Only once the layer has been read, so a
-  // pick never shows as left out while it loads.
   const organizationPicksLeftOut = useMemo((): OrganizationItemLeftOut[] => {
     if (organizationLayer === undefined || !pluginSelections) return [];
     const { dropped } = withOnlyAllowedOrganizationRefs(
@@ -2142,8 +2205,6 @@ function ChatInputContent({
     tabInheritsProjectDefaults,
     workspaceProjectPluginDefaults,
   ]);
-  // The global connectors this organization project leaves out (CAN-6230),
-  // for the one-time notice; empty in Personal workspaces.
   const workspaceDefaultsForNotice = useMemo(() => {
     const layer = scopedProjectPluginDefaults ?? workspaceProjectPluginDefaults;
     return layer ? normalizePluginSelections(layer) : undefined;
@@ -2157,8 +2218,6 @@ function ChatInputContent({
         ...(tabDisabledGlobalPluginSelections
           ? { chatTombstones: tabDisabledGlobalPluginSelections }
           : {}),
-        // The workspace's own defaults, inherited or not: a connector already
-        // there is one Add can't bring back, so it is not listed.
         ...(workspaceDefaultsForNotice
           ? { projectDefaults: workspaceDefaultsForNotice }
           : {}),
@@ -2218,11 +2277,8 @@ function ChatInputContent({
     [agentPluginSelections, displayedPluginSelections],
   );
   const tabUsage = tab?.usage;
-  const lastEventAt = tab?.lastEventAt;
   const tabDiscovery = tab?.discovery;
   const trackedPlanId = tab?.trackedPlanId;
-  // This composer's chat in the composer's worktree. Its selectors run only
-  // when this chat's tab changes, never for another chat's commit.
   const composerScope = targetOverride ?? selectedWorktree;
   const composerChatTarget: ChatRenderTarget | null =
     composerScope && tab
@@ -2256,10 +2312,6 @@ function ChatInputContent({
       composerWorktreeId,
       !isEditingQueued && !readOnly,
     );
-  // An unanswered ask-user card leaves the tab at `'idle'` with a paused timer,
-  // so the row-enable decision cannot see it from tab state alone. Subscribed
-  // as a boolean rather than the map so the composer only re-renders when the
-  // answer actually lands.
   const hasUnansweredQuestion = useChatStore((s) =>
     tab?.id === undefined ||
     composerProjectId === undefined ||
@@ -2272,10 +2324,6 @@ function ChatInputContent({
           tab.id,
         ),
   );
-  // A started chat switches provider in place (CAN-6445) to any provider in
-  // the in-place set. The transient blockers (busy, queued, a pending plan)
-  // don't depend on which one, so one probe target answers them for every
-  // switchable row.
   const switchProbeProvider: AgentProviderType =
     lockedProvider === 'claude' ? 'codex' : 'claude';
   const continueTargetProvider: AgentProviderType | undefined =
@@ -2283,14 +2331,9 @@ function ChatInputContent({
     canSwitchProviderInPlace(lockedProvider, switchProbeProvider)
       ? switchProbeProvider
       : undefined;
-  // `lockedProvider` already encodes "this tab has conversation state", which
-  // is the only thing `getLockedProvider` reads `messages` for.
   const continueSourceView = useMemo(
     (): ContinuableTabLike => ({
       messages: { length: 1 },
-      // The existing active-composer selector projects only the count. This
-      // keeps queued turns live without adding another store subscription and
-      // tab scan to every mounted composer.
       queuedMessages: { length: tab?.queuedMessageCount ?? 0 },
       providerType: lockedProvider,
       ...(tab?.readOnly ? { readOnly: true } : {}),
@@ -2317,16 +2360,11 @@ function ChatInputContent({
       composerProjectId,
     );
   }, [composerProjectId, continueSourceView, continueTargetProvider]);
-  // A custom Bot's Primary and an Orchestrator chat never switch in place: on
-  // Claude and Codex they continue in a new chat. For the Primary that is its
-  // handoff, which main makes the Primary (CAN-7402). Undefined for every other
-  // chat.
   const botsEnabled = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const composerTabIsPrimary = useChatTabRenderState(
     composerChatTarget,
     ({ tab: storeTab }) => hasComposerChatId && storeTab?.role === 'primary',
   );
-  // The project chip a custom Bot's Primary composer offers (BOTS-09).
   const composerContextProject = useBotComposerContextStore((state) =>
     composerTabIsPrimary === true &&
     botsEnabled &&
@@ -2362,8 +2400,6 @@ function ChatInputContent({
     continueTargetProvider,
     lockedProvider,
   ]);
-  // Whether a pick of `picked` opens the switch dialog: an in-place switch,
-  // or a continue in a new chat (Claude and Codex only).
   const opensProviderChangeDialog = useCallback(
     (picked: AgentProviderType): boolean =>
       lockedProvider !== undefined &&
@@ -2373,8 +2409,6 @@ function ChatInputContent({
           isContinuableHarnessPair(lockedProvider, picked))),
     [continueEligibility, lockedProvider, newChatContinueEligibility],
   );
-  // A transient block (busy, queued, a pending plan) explains the locked rows;
-  // a chat that only continues in a new chat reads that check's.
   const providerChangeEligibility =
     newChatContinueEligibility ?? continueEligibility;
   const providerChangeBlock =
@@ -2382,19 +2416,11 @@ function ChatInputContent({
     providerChangeEligibility.code !== 'not-continuable'
       ? providerChangeEligibility.reason
       : undefined;
-  // The dialog of a Bot Primary or an Orchestrator chat offers only a new
-  // chat, never a switch.
   const continuesInNewChatOnly = newChatContinueEligibility !== undefined;
-  // Bind the pending continue to the chat it was opened FOR, not to whatever
-  // chat happens to be active at confirm time. Not every surface remounts the
-  // composer on a chat switch: Plan Explore and Pipeline Assistant render a
-  // clickable `ChatTabBar` above a single unkeyed `ChatContent`, so switching
-  // there is a prop change and this component (and its state) survives it.
   const [continuePick, setContinuePick] = useState<
     | {
         tabId: string;
         model: ChatModel;
-        /** The provider the pick runs on; the chat switches to it in place. */
         provider: AgentProviderType;
         executionHarness?: ModelHarness;
         billingFramework?: BillingFramework;
@@ -2413,21 +2439,15 @@ function ChatInputContent({
   }, [continuePick]);
   const [continueBusy, setContinueBusy] = useState(false);
   const [continueError, setContinueError] = useState<string | null>(null);
-  // The shown text is a precondition, or a failure already recorded where it
-  // was caught, so the dialog must not record it again.
   const [continueErrorUnrecorded, setContinueErrorUnrecorded] = useState(false);
-  // The summary model couldn't run for this pick: the dialog offers its
-  // repair. Keyed to the pick, so a new pick never shows an old repair.
   const [continueRepairState, setContinueRepair] = useState<{
     readonly pick: NonNullable<typeof continuePick>;
     readonly unavailable: HandoffSummaryModelUnavailable;
   } | null>(null);
-  // Which answer the dialog is running, for its busy label.
   const [continueAction, setContinueAction] = useState<'switch' | 'fork'>(
     'switch',
   );
 
-  // Only honor the pending pick while its own chat is still the active one.
   const continueTargetModel =
     continuePick !== undefined && continuePick.tabId === tab?.id
       ? continuePick.model
@@ -2437,10 +2457,6 @@ function ChatInputContent({
       ? continueRepairState.unavailable
       : null;
 
-  // Owner of the work this composer bills (CAN-3463). AI Credits spill only
-  // onto that owner's organization pool, so every credits read on this surface
-  // (picker gating, Auto, banners, recovery) asks about this chat, not about
-  // whichever org happens to be funded.
   const creditsProjectId =
     targetOverride?.projectId ?? selectedWorktree?.projectId;
   const creditsWorktreeId =
@@ -2454,12 +2470,6 @@ function ChatInputContent({
   const autoRouting = useAutoModelRoutingAvailability(creditsScope);
   const autoRoutingProjectId =
     targetOverride?.projectId ?? selectedWorktree?.projectId;
-  /**
-   * Auto covers interactive chats only. The App Advisor, Pipeline Editor,
-   * plan-explore, and code-review surfaces are Canopy-owned assistants with
-   * their own model contracts — routing them per turn is explicitly out of
-   * scope for V1, and main refuses to route them regardless.
-   */
   const autoRoutingSurfaceEligible =
     autoRouting.offered &&
     tab !== null &&
@@ -2468,6 +2478,8 @@ function ChatInputContent({
     autoRoutingProjectId !== PIPELINE_EDITOR_PROJECT_ID &&
     autoRoutingProjectId !== PLAN_EXPLORE_CHAT_PROJECT_ID &&
     autoRoutingProjectId !== CODE_REVIEW_CHAT_PROJECT_ID;
+  const hasLeftoverHarness =
+    tab != null && leftoverHarnessOf(tab) !== undefined;
   const autoSelected = tab?.modelSelectionMode === 'auto';
   const handleSelectAuto = useCallback((): void => {
     void setModelSelectionMode('auto', targetOverride);
@@ -2492,8 +2504,6 @@ function ChatInputContent({
     handleSelectAuto,
   ]);
 
-  // The paired picker's Auto row: shown while the paired computer has Auto
-  // on, offered for turning on only as this window's Auto allows (CAN-8345).
   const pairedAutoOption = pairedPickerAutoOption({
     canChangeModel: scopeCapabilities.chatModelChange === true,
     hostAutoOn: autoSelected,
@@ -2507,10 +2517,6 @@ function ChatInputContent({
       billingFramework?: BillingFramework,
       executionHarness?: ModelHarness,
     ): void => {
-      // A pick from another provider in a started chat opens the switch
-      // dialog: switch this chat in place (CAN-6445) or, for Claude and Codex,
-      // continue in a new chat. Only pairs main switches in place open it;
-      // every other provider change takes the ordinary path below.
       const sourceTabId = tab?.id;
       const pickedProvider =
         executionHarness ??
@@ -2536,11 +2542,8 @@ function ChatInputContent({
         });
         return;
       }
-      // Picking a concrete model IS the exit from Auto (plan Key Decisions).
-      // Cleared here as well as in main so the chip stops reading `Auto`
-      // on the same frame as the pick rather than after the canonical patch
-      // round-trips.
-      void setModelSelectionMode('manual', targetOverride);
+      if (!hasLeftoverHarness || pickedProvider !== 'codex')
+        void setModelSelectionMode('manual', targetOverride);
       if (billingFramework || executionHarness) {
         void setModelAndWait(
           nextModel,
@@ -2553,6 +2556,7 @@ function ChatInputContent({
       }
     },
     [
+      hasLeftoverHarness,
       opensProviderChangeDialog,
       setModel,
       setModelAndWait,
@@ -2564,21 +2568,6 @@ function ChatInputContent({
     ],
   );
 
-  /**
-   * `handleModelChange`, but it reports whether the change actually LANDED.
-   *
-   * Used only by the recovery flow, which closes a modal on the strength of
-   * this call. `setModel` is fire-and-forget and main refuses a cross-provider
-   * change on a locked chat, so the ordinary path cannot tell a landed change
-   * from a dropped one — and closing the modal over a dropped one is the exact
-   * silent dead end CAN-2349 exists to remove. `setModelAndWait` surfaces
-   * main's `accepted` answer, which is authoritative for the ORIGINATING chat
-   * regardless of which chat the picker is rendering by then.
-   *
-   * Opening the continue dialog counts as landed: the user gets a visible
-   * surface that carries the pick forward, which is the opposite of a silent
-   * drop even though no model changed on THIS chat.
-   */
   const recoverySourceTarget = ((): typeof targetOverride => {
     const sourceId = tab?.id;
     const scope = targetOverride ?? selectedWorktree;
@@ -2586,9 +2575,9 @@ function ChatInputContent({
     if (targetOverride && targetOverride.chatId !== sourceId) return undefined;
     return useChatStore
       .getState()
-      .worktreeChats[
-        `${scope.projectId}/${scope.worktreeId}`
-      ]?.tabs.some((candidate) => candidate.id === sourceId && candidate.kind !== 'file')
+      .worktreeChats[`${scope.projectId}/${scope.worktreeId}`]?.tabs.some(
+        (candidate) => candidate.id === sourceId && candidate.kind !== 'file',
+      )
       ? {
           projectId: scope.projectId,
           worktreeId: scope.worktreeId,
@@ -2656,18 +2645,6 @@ function ChatInputContent({
     ],
   );
 
-  /**
-   * CAN-2349 case H — a cross-harness row that can NEVER be continued (an
-   * Ollama pair). There is no transient state to wait out, so the picker offers
-   * a fresh chat instead of refusing. Seed the model through `createTab`'s
-   * `CreateTabTarget`: `setModel(nextModel, targetOverride)` captures the OLD
-   * `chatId` on panel-targeted composers, and an async change-model IPC would
-   * therefore update the source tab (or no-op) rather than the tab just made.
-   *
-   * Deliberately does NOT touch the current chat's model — that is the whole
-   * difference between this and an ordinary pick, and the reason the picker
-   * cannot just call `onModelChange`.
-   */
   const handleStartNewChatWithModel = useCallback(
     (nextModel: ChatModel, billingFramework?: BillingFramework): void => {
       const target = targetOverride
@@ -2683,16 +2660,6 @@ function ChatInputContent({
     },
     [createTab, selectedWorktree, targetOverride],
   );
-  /**
-   * Whether case H can actually deliver a new chat.
-   *
-   * `ModelPicker` derives `canStartNewChat` from `onStartNewChat !== undefined`
-   * and clears its pending recovery BEFORE invoking the handler, so offering
-   * the affordance without a resolvable target would close the modal and do
-   * nothing — a dead click, on the one recovery branch with no async surface to
-   * report the failure through. Withholding the prop instead lets the gate fall
-   * back to the hard-disabled reason, which at least explains itself.
-   */
   const canStartNewChatWithModel = Boolean(targetOverride ?? selectedWorktree);
   const closeContinueDialog = useCallback((): void => {
     setContinuePick(undefined);
@@ -2700,27 +2667,8 @@ function ChatInputContent({
     setContinueRepair(null);
   }, []);
 
-  // Identifies the continue operation currently allowed to own the dialog's
-  // state. A run whose token has been retired must not touch `continuePick`,
-  // `continueError` or `continueBusy` on its way out, because by then those
-  // belong to a different chat.
   const continueRunIdRef = useRef(0);
 
-  // Hiding the pick on a chat switch is not enough on a surface that preserves
-  // this component across the switch (Plan Explore and Pipeline Assistant): the
-  // pick would still be sitting there, so switching BACK would resurrect the
-  // dialog — with a stale error attached — long after the user moved on. Drop
-  // it instead.
-  //
-  // Retiring the in-flight run matters just as much, and clearing the pick
-  // alone does not do it. `continueBusy` and the pending callback outlive the
-  // switch, so a dialog opened on the next chat would render already-busy
-  // (Confirm dead, Cancel disabled) and then be closed, or shown the previous
-  // chat's error, whenever the old request finally settled.
-  //
-  // Keyed off an actual change in tab identity rather than a dependency list:
-  // putting `continueBusy` in deps would re-run this when the spinner clears
-  // and wipe the very `continueError` the dialog just set.
   const activeComposerTabId = tab?.id;
   const lastComposerTabIdRef = useRef(activeComposerTabId);
   useEffect(() => {
@@ -2736,8 +2684,6 @@ function ChatInputContent({
   const runContinueOnProvider = useCallback(
     (useDefault: boolean): void => {
       if (continueBusy || continuePick === undefined) return;
-      // Re-check at confirm time: if the active chat moved on, the dialog is
-      // already hidden and confirming must not continue the newly-selected chat.
       if (
         continuePick.tabId !== tab?.id ||
         continuePick.isStillWanted?.() === false
@@ -2767,12 +2713,8 @@ function ChatInputContent({
           if (result.status === 'created' && billingFramework) {
             useChatStore.getState().rememberBillingFramework(billingFramework);
           }
-          // A retired run still created (or failed to create) its chat in the
-          // store — that part is done and correct. It just no longer owns this
-          // dialog, so it reports nothing rather than reporting to the wrong one.
           if (continueRunIdRef.current !== runId) return;
           if (result.status === 'handoff-model-unavailable') {
-            // An expected precondition with its own repair, not a failure.
             setContinueRepair({
               pick: continuePick,
               unavailable: result.unavailable,
@@ -2781,10 +2723,6 @@ function ChatInputContent({
           }
           setContinueRepair(null);
           if (result.status === 'failed' || result.status === 'refused') {
-            // Keep the dialog open so the user sees why nothing happened. The
-            // store creates no tab on failure, so there is nothing to roll back.
-            // A refusal is an expected precondition, and a failure main already
-            // recorded is not recorded again, so the dialog records neither.
             setContinueErrorUnrecorded(
               result.status === 'refused' || result.recorded,
             );
@@ -2793,9 +2731,6 @@ function ChatInputContent({
           }
           setContinuePick(undefined);
         } catch (error: unknown) {
-          // `continueTabOnProvider` converts expected failures into a `failed`
-          // result, so reaching here means something unexpected threw. Without
-          // this the dialog would just stop spinning and silently do nothing.
           if (continueRunIdRef.current !== runId) return;
           setContinueErrorUnrecorded(
             toAppError(resolveClientAppError(error))?.recordedBy !== undefined,
@@ -2824,9 +2759,6 @@ function ChatInputContent({
     [runContinueOnProvider],
   );
 
-  // Switch this chat to the picked provider in place (CAN-6445). Main parks
-  // the current provider's session, and the next turn carries the
-  // conversation to the new one; the notice says so in the transcript.
   const handleConfirmSwitch = useCallback((): void => {
     if (continueBusy || continuePick === undefined) return;
     setContinueRepair(null);
@@ -2838,8 +2770,6 @@ function ChatInputContent({
       setContinueError(null);
       return;
     }
-    // A turn, queued message, plan or question that arrived while the
-    // dialog was open (from another window or the Portal) blocks the switch.
     if (!continueEligibility || !continueEligibility.ok) {
       setContinueErrorUnrecorded(true);
       setContinueError(
@@ -2860,9 +2790,9 @@ function ChatInputContent({
     void (async (): Promise<void> => {
       try {
         const switchTarget = continuePick.recoveryTarget ?? targetOverride;
-        // A paired computer turns Auto off only when it takes the switch.
         if (
           !continuePick.isStillWanted &&
+          (!hasLeftoverHarness || continuePick.provider !== 'codex') &&
           (composerProjectId === undefined ||
             !isPairedComputerId(composerProjectId))
         )
@@ -2887,14 +2817,11 @@ function ChatInputContent({
           },
         );
         if (continueRunIdRef.current !== runId) return;
-        // A paired computer that didn't answer in time may have switched:
-        // the chat's notice says so, and its re-read shows the model.
         if (timedOut.unconfirmed) {
           setContinuePick(undefined);
           return;
         }
         if (!switched) {
-          // `setModelAndWait` answers false for a refusal, not a failure.
           setContinueErrorUnrecorded(true);
           setContinueError(
             `This chat couldn't switch to ${modelName}. Try again.`,
@@ -2905,8 +2832,6 @@ function ChatInputContent({
           useChatStore.getState().rememberBillingFramework(billingFramework);
         setContinuePick(undefined);
       } catch (error: unknown) {
-        // `setModelAndWait` reports refusals as false, so a throw here is
-        // unexpected: record it, and keep the dialog's own explanation.
         reportClientAppError(error);
         if (continueRunIdRef.current !== runId) return;
         setContinueErrorUnrecorded(true);
@@ -2922,6 +2847,7 @@ function ChatInputContent({
     continueBusy,
     continueEligibility,
     continuePick,
+    hasLeftoverHarness,
     setModelAndWait,
     setModelSelectionMode,
     tab?.id,
@@ -2944,22 +2870,16 @@ function ChatInputContent({
     ? editingState.attachments
     : livePendingAttachments;
 
-  // Editor selections staged on this tab (CAN-1250). Queued-message editing
-  // has no selection chips — chips belong to the live composer only.
   const livePendingSelections = useChatStore((s) =>
     tabId !== undefined ? s.pendingEditorSelections[tabId] : undefined,
   );
   const pendingSelections = isEditingQueued
     ? NO_PENDING_SELECTIONS
     : (livePendingSelections ?? NO_PENDING_SELECTIONS);
-  // A live share message the owner attached (CAN-10119): a removable chip;
-  // attaching or removing never sends. The live composer only.
   const liveAttachedQuote = useLiveShareQuoteStore((s) =>
     tabId !== undefined ? s.byChat[tabId] : undefined,
   );
   const attachedQuote = isEditingQueued ? undefined : liveAttachedQuote;
-  // The chips row owns the (provider-bound) freshness subscription and reports
-  // the latest map here for send-time serialization.
   const selectionFreshnessRef = useRef<Record<string, SelectionFreshness>>({});
   const handleSelectionFreshnessChange = useCallback(
     (freshness: Record<string, SelectionFreshness>): void => {
@@ -2970,8 +2890,6 @@ function ChatInputContent({
 
   const handleRevealSelection = useCallback(
     (selection: EditorSelectionContext): void => {
-      // Passive reveal (chip focused): highlight the range in any editor that
-      // currently shows the file, without opening tabs or stealing panels.
       const detail: RevealEditorRangeDetail = {
         absolutePath: selection.absolutePath,
         startLine: selection.startLine,
@@ -2988,8 +2906,6 @@ function ChatInputContent({
 
   const handleOpenSelection = useCallback(
     (selection: EditorSelectionContext): void => {
-      // Full open (chip activated): stash the reveal so a newly mounted or
-      // still-loading editor picks it up, then open/activate the file tab.
       const detail: RevealEditorRangeDetail = {
         absolutePath: selection.absolutePath,
         startLine: selection.startLine,
@@ -3022,19 +2938,13 @@ function ChatInputContent({
     () => resolveEffectiveProviderType(model, providerType),
     [model, providerType],
   );
-  // Match the provider key used by discovery requests. Ollama on Claude
-  // retains its local endpoint even though its execution harness is Claude.
   const discoveryProviderType = resolveDiscoveryProviderType({
     model,
     providerType: effectiveProviderType,
     executionHarness: lockedHarness ?? draftExecutionHarness,
   });
   const isAccountHarness = isPlanModeReadOnly(effectiveProviderType);
-  // The exact speed requested for this chat's next turn (never a claim about
-  // the turn in flight); the legacy boolean never outranks it.
   const storedSpeed = tab ? tabRequestedCodexSpeed(tab) : 'standard';
-  // A cloud chat's model is listed by its web core catalog, not the desktop
-  // model registry: its thinking levels come from there (CAN-6175 R5).
   const webCoreProjectId =
     composerProjectId !== undefined && isWebCoreScope(composerProjectId)
       ? composerProjectId
@@ -3050,8 +2960,6 @@ function ChatInputContent({
     cloud: webCoreProjectId !== undefined,
     paired: pairedComputerProjectId !== undefined,
   });
-  // The local chat's held agent secrets (U3): the Secrets chip and Codex's
-  // Restart to apply. Cloud chats list theirs through the web core (U5).
   const localAgentSecrets = useChatAgentSecrets(
     !nonLocalProject ? approvalModeTarget : undefined,
   );
@@ -3065,17 +2973,12 @@ function ChatInputContent({
           : effectiveProviderType === 'copilot'
             ? 'Copilot'
             : 'Claude';
-  // The paste guard (U6): a local chat's pasted secret is held out of the
-  // editor and its draft until the person sends it anyway or as a secret.
   const syncPastedText = useCallback((): void => {
     setValue([...editor.children]);
   }, [editor]);
   const { interceptPaste: interceptSecretPaste, notice: pastedSecretNotice } =
     usePastedSecretGuard({
       editor,
-      // Only chats whose agents can use a chat secret: not cloud chats (their
-      // secrets live in the cloud) and not App Advisor, which has no secret
-      // tools.
       scope:
         !nonLocalProject &&
         !(composerProjectId !== undefined && isBotProjectId(composerProjectId))
@@ -3084,16 +2987,11 @@ function ChatInputContent({
       readOnly,
       onInserted: syncPastedText,
     });
-  // CAN-6444 — this local chat's model can't run for this account; offer the
-  // user's own gateway model before send. Cloud chats bill in the web core.
   const unbillableModelCandidate = useUnbillableModelSwitch(
     !nonLocalProject
       ? (pendingModelChange?.model ?? model ?? fallbackModel)
       : undefined,
   );
-  // A chat with conversation state is locked to its provider and harness; the
-  // one-click switch is offered only when the gateway model keeps both, so it
-  // never needs a cross-harness continue the picker would gate.
   const unbillableModelSwitch =
     unbillableModelCandidate &&
     (lockedProvider === undefined ||
@@ -3104,9 +3002,6 @@ function ChatInputContent({
         lockedHarness)
       ? unbillableModelCandidate
       : null;
-  // A chat whose AI gateway is off or removed keeps its model and says so,
-  // offering the default a new chat would start on. It never moves on its
-  // own, so it can't start billing a hosted model behind the user's back.
   const strandedGatewayModel = useStrandedGatewayModel(
     !nonLocalProject ? model : undefined,
   );
@@ -3118,15 +3013,10 @@ function ChatInputContent({
         )
       : undefined,
   );
-  // The default can itself be unavailable, or out of this chat's harness;
-  // the notice still explains why.
   const strandedGatewaySwitchModel = strandedSwitchTarget(
     tab ?? undefined,
     strandedSwitchModel,
   );
-  // CAN-8293 — this local chat's Ollama model can't run right now. The chat
-  // keeps it, and sending still fails locally; this says why before typing.
-  // Local projects only: a paired computer's Ollama isn't readable here.
   const savedLocalModelUnavailable = useLocalModelUnavailable(
     !nonLocalProject && !readOnly && !isEditingQueued ? model : undefined,
   );
@@ -3134,7 +3024,6 @@ function ChatInputContent({
     pendingModelChange === undefined || pendingModelChange.model === model
       ? savedLocalModelUnavailable
       : null;
-  // Why the web core refused this cloud chat's last send (CAN-6364).
   const sendRefusalTarget = useMemo(
     () =>
       webCoreProjectId !== undefined &&
@@ -3148,9 +3037,6 @@ function ChatInputContent({
         : null,
     [composerWorktreeId, tabId, webCoreProjectId],
   );
-  // Why the host refused this chat's last send before saving it: the web
-  // core for a cloud chat, or main for a local one (CAN-6701, an enforced
-  // organization gateway). Either way the draft is back in the composer.
   const composerRefusalTarget = useMemo(
     () =>
       sendRefusalTarget ??
@@ -3173,8 +3059,6 @@ function ChatInputContent({
         ]?.tabs.find((entry) => entry.id === composerRefusalTarget.chatId)
           ?.sendRefusal,
   );
-  // A cloud chat's Stop: Stopping… until its turn ends, or why it couldn't
-  // stop yet (CAN-6592).
   const cloudStop = useChatStore((s) =>
     sendRefusalTarget === null
       ? undefined
@@ -3184,16 +3068,9 @@ function ChatInputContent({
           ]?.tabs.find((entry) => entry.id === sendRefusalTarget.chatId),
         ),
   );
-  // A cloud chat's skills, plugins and MCP servers are its web core
-  // catalog's, in the picker the web's cloud chats use (CAN-6175 R5).
-  // A tab this window created keeps the id it minted, which the web core
-  // backend maps to the chat's own once it sends the creation: read on every
-  // render, since the tab itself doesn't change when that happens.
   const cloudTabId = webCoreProjectId === undefined ? undefined : tab?.id;
   const cloudChatId =
     cloudTabId === undefined ? null : webCoreChatId(cloudTabId);
-  // A paired chat picks from that computer's catalog (CAN-8379), where that
-  // computer announces both `settings` and `pluginCatalog`.
   const pairedPluginsTarget = useMemo(
     () =>
       pairedComputerProjectId !== undefined &&
@@ -3228,8 +3105,6 @@ function ChatInputContent({
     if (webCoreProjectId !== undefined)
       void loadWebCoreModels(webCoreProjectId);
   }, [webCoreProjectId]);
-  // The unlock bills the navigation context, so a cloud chat lists its
-  // owner's locked models only when that context is the owner (CAN-6937).
   const webCoreOwner = useStore(cloudCoworkStore, (state) =>
     webCoreProjectId === undefined
       ? undefined
@@ -3249,7 +3124,6 @@ function ChatInputContent({
         : webCoreModelList(state, webCoreProjectId, webCoreUnlockable),
     ),
   );
-  // A cloud chat the web core names no model for reads Model (CAN-6365).
   const webCorePickerRows = useMemo(
     () =>
       webCoreModels === undefined
@@ -3257,17 +3131,12 @@ function ChatInputContent({
         : webCorePickerModels(webCoreModels, model),
     [model, webCoreModels],
   );
-  // A model the owner's library keeps locked is listed locked, as on the web,
-  // and its action starts the same unlock a local chat's locked row does. It
-  // names no model, so nothing is selected or sent with one (CAN-6937).
   const webCoreUnlockAccess = useWebCoreModelCatalogStore((state) =>
     webCoreProjectId === undefined || !webCoreUnlockable
       ? undefined
       : webCoreLockedAccess(state, webCoreProjectId),
   );
   const unlockModels = useUnlockModelsAction(creditsScope);
-  // An unlock that couldn't open says so here, in the composer that started
-  // it, never as a toast.
   const [cloudUnlockFailure, setCloudUnlockFailure] = useState<
     'failed' | 'contact-admin' | null
   >(null);
@@ -3286,7 +3155,6 @@ function ChatInputContent({
                     result.outcome === 'contact-admin'
                   )
                     setCloudUnlockFailure(result.outcome);
-                  // Already unlocked: list the models as they now are.
                   else if (result.outcome === 'unlocked')
                     void reloadWebCoreModels(webCoreProjectId);
                 },
@@ -3308,8 +3176,6 @@ function ChatInputContent({
         : webCoreThinkingLevels(state, webCoreProjectId, model),
     ),
   );
-  // A cloud chat's fast mode runs where its model's catalog says so, and is
-  // the window's choice for its sends (CAN-6322).
   const webCoreModelRunsFast = useWebCoreModelCatalogStore((state) =>
     webCoreProjectId === undefined
       ? false
@@ -3326,10 +3192,6 @@ function ChatInputContent({
       : effectiveProviderType
         ? modelConfigForProviderSupportsFastMode(effectiveProviderType)
         : false);
-  // Which providers the paired computer can run for this task, so its
-  // Cursor, Copilot, Antigravity and OpenCode rows open when ready there
-  // (CAN-8351): the sidebar store reads that computer's snapshot for this
-  // task while this chat is open. Its release drops this composer's task only.
   useEffect(() => {
     const project =
       pairedComputerProjectId === undefined
@@ -3352,8 +3214,6 @@ function ChatInputContent({
         ? undefined
         : pairedComputerProviderAvailability(state, pairedComputerProjectId),
   );
-  // The open task's catalog, from that computer's own snapshot for it
-  // (CAN-8352): undefined while its read is out, 'failed' when it failed.
   const pairedTask = usePairedComputerModelCatalogStore((state) =>
     pairedComputerProjectId === undefined
       ? undefined
@@ -3390,13 +3250,9 @@ function ChatInputContent({
         : pairedComputerPickerModels(pairedComputerModels, model),
     [model, pairedComputerModels, pairedComputerProjectId],
   );
-  // A paired computer's chat takes the pick on that computer (CAN-8345). A
-  // pick from another provider in a started chat opens the same switch
-  // dialog, and only its Switch chat sends the move as confirmed.
   const handlePairedModelChange = useCallback(
     (modelId: ChatModel, harness?: ModelHarness): void => {
       if (scopeCapabilities.chatModelChange !== true) return;
-      // The route the paired computer runs the pick on (CAN-8352).
       const { provider: pickedProvider, harness: routedHarness } =
         pairedPickedRoute(pairedComputerModels, modelId, harness);
       if (
@@ -3413,8 +3269,6 @@ function ChatInputContent({
         });
         return;
       }
-      // No separate Auto-off write: the paired computer turns Auto off only
-      // when it takes the model, so a refused pick leaves Auto as it was.
       void setModelAndWait(modelId, targetOverride, routedHarness);
     },
     [
@@ -3438,9 +3292,6 @@ function ChatInputContent({
     pairedComputerProjectId === undefined
       ? undefined
       : pairedComputerModelLabel(pairedComputerModels, model);
-  // A paired computer's chat offers the levels from its one source
-  // (CAN-8142): what that computer lists for the model, else the defaults
-  // of the harness that runs the chat, else none.
   const pairedChatLevels = useMemo(
     () =>
       pairedComputerProjectId === undefined
@@ -3460,12 +3311,7 @@ function ChatInputContent({
       tab?.providerType,
     ],
   );
-  // The Codex speed route is this computer's: non-local chats never read it.
   const localSpeedControl = supportsFastMode && !nonLocalProject;
-  // Thinking controls follow the captured (locked) or effective execution
-  // harness — a Codex-harnessed gateway/Ollama model shows Codex effort
-  // semantics — while billing, fast-mode, and source-specific affordances
-  // keep following the model's source provider.
   const thinkingHarness = useThinkingHarness({
     lockedHarness,
     executionHarness: draftExecutionHarness,
@@ -3473,28 +3319,24 @@ function ChatInputContent({
     effectiveProviderType,
   });
   const isCodex = thinkingHarness === 'codex';
-  // Capability lookups must follow the billing route the session executes
-  // on: an AI-Credits-routed chat displays and cycles the gateway-advertised
-  // set, not the model's native tiers.
   const aiCreditsRouted = tab ? isTabAiCreditsRouted(tab) : false;
-  // Speed availability follows this chat's actual route: its model, Auto
-  // routing, captured harness, and billing lane. Only Codex chats read it.
+  const codexRouteContext: CodexSpeedRouteContext | null =
+    tab && composerProjectId && composerWorktreeId
+      ? {
+          kind: 'chat',
+          projectId: composerProjectId,
+          worktreeId: composerWorktreeId,
+          chatId: tab.id,
+          billing: {
+            aiCreditsRouting: tab.aiCreditsRouting,
+            subscriptionBillingOverride: tab.subscriptionBillingOverride,
+          },
+        }
+      : null;
   const speedControl = useContextualCodexSpeedControl({
     enabled: localSpeedControl || (!nonLocalProject && isCodex),
-    context:
-      tab && composerProjectId && composerWorktreeId
-        ? {
-            kind: 'chat',
-            projectId: composerProjectId,
-            worktreeId: composerWorktreeId,
-            chatId: tab.id,
-          }
-        : null,
-    revalidationKey: JSON.stringify([
-      lockedHarness ?? draftExecutionHarness,
-      tab?.aiCreditsRouting,
-      tab?.subscriptionBillingOverride,
-    ]),
+    context: codexRouteContext,
+    revalidationKey: lockedHarness ?? draftExecutionHarness,
     route: {
       model,
       auto: autoSelected,
@@ -3522,18 +3364,12 @@ function ChatInputContent({
   const effortVisible =
     offersThinkingLevelChoice(supportedThinkingLevels) &&
     scopeCapabilities.chatThinkingLevel === true;
-  // A cloud or paired model that runs fast mode without effort levels gets
-  // the speed-only panel, as does any fast-mode model with a single level.
   const effortControl = composerEffortControl({
     effortVisible,
     supportsFastMode,
     runsElsewhere: nonLocalProject,
     singleLevel: supportedThinkingLevels.length === 1,
   });
-  // Tiers the model does not support display as the nearest lower supported
-  // tier (e.g. `ultra` on non-Ultra models) while the canonical stored value
-  // is preserved until the user cycles. Gateway-advertised supported levels
-  // are honored through the hydrated model registry.
   const displayThinkingLevel =
     thinkingLevel === 'persistent'
       ? thinkingLevel
@@ -3544,41 +3380,33 @@ function ChatInputContent({
           aiCreditsRouted,
           supportedThinkingLevels,
         );
-  // A model that cannot run Ultra fast steps the chat down to Fast (or
-  // Regular) rather than holding a choice its next turn would be refused.
   const localRequestedSpeed = useCodexSpeedDowngrade({
     enabled: localSpeedControl,
     speed: storedSpeed,
     control: speedControl,
     apply: (next): void => void setSpeed(next, targetOverride),
   });
-  // A cloud chat offers Regular and Fast.
   const requestedSpeed: CodexSpeed =
     webCoreProjectId === undefined
       ? localRequestedSpeed
       : webCoreFastMode
         ? 'fast'
         : 'standard';
-  // A cloud chat, and a paired computer's (CAN-8142), switch between Regular
-  // and Fast; the route that offers Ultra fast is the running computer's.
   const nextSpeed: CodexSpeed =
     webCoreProjectId === undefined && pairedComputerProjectId === undefined
       ? nextCodexSpeed(requestedSpeed, speedControl.states)
       : requestedSpeed === 'fast'
         ? 'standard'
         : 'fast';
-  // Speed applies to the next turn; an active turn is never interrupted.
-  // Regular → Fast → Ultra fast, where the route offers it.
   const cycleSpeed = useCallback((): void => {
     void setSpeed(nextSpeed, targetOverride);
   }, [setSpeed, nextSpeed, targetOverride]);
-  // Live session pending exit (from global store) or restored from persistence
-  // A paired chat's plan shows on its card wherever it runs: read-only from
-  // a computer that doesn't serve its approval here (CAN-8569).
-  // Canonical runtime decides whether a turn is running (a pending sending
-  // lease counts until main acknowledges it), never the tab's local status.
-  // Awaiting plan approval is treated as turn-ended (no cancel button, no
-  // spinner).
+  const ultraFastNote = speedControl.ultraFastNote;
+  const cycleSpeedFromMenu = useCallback((): void => {
+    cycleSpeed();
+    if (requestedSpeed === 'fast' && ultraFastNote !== null)
+      addToast(ultraFastNote, 'info');
+  }, [cycleSpeed, addToast, requestedSpeed, ultraFastNote]);
   const composerTurn = useComposerTurnActivity(composerChatTarget, tab?.status);
   const planReviewHere = scopeCapabilities.chatWorkflows?.planReview === true;
   const pairedQueuedInput = useChatTabRenderState(
@@ -3595,8 +3423,6 @@ function ChatInputContent({
     pairedComputerProjectId,
     tab,
   ]);
-  // A paired chat's revise turn leaves the exit on the tab until it commits:
-  // the card waits, so Stop stays (CAN-8569).
   const pairedPlan = pairedPlanCard({
     paired: pairedComputerProjectId !== undefined,
     queuedInput: pairedQueuedInput,
@@ -3681,10 +3507,6 @@ function ChatInputContent({
       ? tabRevisionNumber
       : undefined;
 
-  // The waiting plan whose unsent comments the prompt warns about. The exit
-  // must be in this composer's own scope; identifiers from another scope
-  // (a persisted exit read against a different selected worktree) are never
-  // combined, so the notice is simply absent.
   const pendingExitProjectId = pendingExit?.projectId;
   const pendingExitWorktreeId = pendingExit?.worktreeId;
   const pendingExitChatId = pendingExit?.chatId;
@@ -3713,18 +3535,12 @@ function ChatInputContent({
     composerProjectId,
     composerWorktreeId,
   ]);
-  // Copy plan copies this proposal's own Markdown, never the serialized tool
-  // input `getPendingPlanText` falls back to (CAN-5354).
   const pendingPlanCopy = useMemo((): PlanCopyState | undefined => {
     if (pendingExit === null) return undefined;
     const plan = pendingExit.toolInput.plan;
     return planCopyStateFromMarkdown(typeof plan === 'string' ? plan : null);
   }, [pendingExit]);
 
-  // A waiting plan turns the composer into the plan-approval prompt.
-  // Closing it (x, Escape) keeps the plan waiting: Plan's chip beside
-  // + then reads "Plan ready" and reopens it. The choice is per plan request,
-  // so the next plan asks again.
   const planRequestKey =
     pendingExit === null
       ? null
@@ -3737,16 +3553,6 @@ function ChatInputContent({
   const planCardOpen = planWaiting && closedPlanRequestKey !== planRequestKey;
   const planReady = planWaiting && !planCardOpen;
 
-  // A waiting question turns the composer into the question prompt, as a
-  // plan does. Closing it (x, Escape) keeps the question waiting: the
-  // "Question" chip beside + then reopens it. A question asks before a plan.
-  // App Advisor asks through its own store rather than the chat's MCP
-  // questions: its composer takes the question its chat asked, and one whose
-  // chat is not in this Work Entry (or names none), so a question is never
-  // out of sight. It never takes another Bot's question (CAN-9867), nor an
-  // Orchestrator question another Work Entry asked (CAN-9517), except a
-  // custom Bot's or the Primary's while the page can't show those; it
-  // answers through that store.
   const isAppAdvisorComposer =
     composerProjectId !== undefined && isBotProjectId(composerProjectId);
   const appAdvisorEntryTabIds = useChatStore(
@@ -3758,12 +3564,7 @@ function ChatInputContent({
         : [],
     ),
   );
-  // The page leaves the Orchestrator's Primary and every custom Bot once Labs
-  // reports Bots off (`BotWriteAdmissionSync`, BOTS-20).
   const botsKnownOff = useLabsExperimentKnownOff(BOTS_EXPERIMENT_ID);
-  // CAN-8111: a new local chat that starts on a replacement for the saved
-  // default says so. A chat with messages, or whose model someone picked,
-  // does not.
   const startsOnStampedDefault = useChatStore((s) => {
     const selection = targetOverride ?? s.selectedWorktree;
     const chatId = targetOverride?.chatId ?? tab?.id;
@@ -3820,7 +3621,6 @@ function ChatInputContent({
       APP_ADVISOR_QUESTION_DELIVERY,
       composerQuestions[0],
     );
-  // A RequestSecrets call: its own form, never the question's answers.
   const activeSecretRequest = appAdvisorPending
     ? undefined
     : composerQuestions[0]?.questions[0]?.secretRequest;
@@ -3846,7 +3646,6 @@ function ChatInputContent({
   const questionPromptOpen =
     activeQuestion !== undefined && !questionPromptClosed;
   const questionReady = activeQuestion !== undefined && !questionPromptOpen;
-  /** The composer box is asking something: a question or a plan. */
   const promptOpen = questionPromptOpen || planCardOpen;
   const readOnlyPlanHolds = readOnlyPlanHoldsComposer({
     planCardOpen,
@@ -3857,8 +3656,6 @@ function ChatInputContent({
     questionPrompt.prompt.question,
   );
 
-  // A cloud chat's sent turn runs before Core names it: Stop stays in place
-  // from Send until the turn ends, and cancels it by its receipt (CAN-6592).
   const cloudTurnStarting = useWebCoreStartingTurnStore(
     (s) =>
       sendRefusalTarget !== null &&
@@ -3866,10 +3663,6 @@ function ChatInputContent({
   );
   const isStreaming =
     (composerTurn.activity !== 'idle' || cloudTurnStarting) && !pendingExit;
-  // The running reply keeps the settings it started with (CAN-7356), so say
-  // before sending that a new message will queue. A paired chat follows its
-  // host's own rule, which an older host may still gate on Labs, so this
-  // computer doesn't speak for it.
   const sessionSettingsChanged = useChatTabRenderState(
     composerChatTarget,
     ({ runtime }) =>
@@ -3879,9 +3672,6 @@ function ChatInputContent({
     isStreaming &&
     sessionSettingsChanged &&
     pairedComputerProjectId === undefined;
-  // Read again when a secret request appears or settles here, and when a
-  // turn ends: a request answered elsewhere (the web) before this window saw
-  // it still adds secrets.
   const cloudAgentSecrets = useWebCoreChatSecrets(
     webCoreProjectId === undefined ? undefined : approvalModeTarget?.chatId,
     `${
@@ -3892,27 +3682,17 @@ function ChatInputContent({
   );
   const agentSecrets =
     webCoreProjectId === undefined ? localAgentSecrets : cloudAgentSecrets;
-  // The chat's sandbox as the web core reports it (CAN-6766): null for a
-  // local chat, or before the web core has said.
   const cloudSandboxState = useCloudSandboxState(
     sendRefusalTarget === null ? null : liveReplyKey(sendRefusalTarget),
   );
-  // A turn still starting on a project that is asleep or waking ends only
-  // once the project wakes. On an awake project, or one whose state is
-  // unknown, Stop reads plain Stopping… (CAN-6759, CAN-6766).
   const cloudTurnWaitsForWake =
     cloudTurnStarting &&
     (cloudSandboxState === 'asleep' || cloudSandboxState === 'waking');
-  // A sent cloud Stop on such a turn: Stop's tooltip says what it waits for,
-  // and the status row shows it (CAN-6721).
   const cloudStopWaitsForWake =
     isStreaming &&
     pendingModelChange === undefined &&
     (cloudStop === 'stopping' || cloudStop === 'retryable') &&
     cloudTurnWaitsForWake;
-  // A model or thinking-level change made mid-turn on a session that applies
-  // setters only from its next turn (OpenCode) shows as pending beside the
-  // controls until that turn ends.
   const pendingTurnSettingsState = usePendingTurnSettings({
     projectId: targetOverride?.projectId ?? selectedWorktree?.projectId,
     worktreeId: targetOverride?.worktreeId ?? selectedWorktree?.worktreeId,
@@ -3923,12 +3703,13 @@ function ChatInputContent({
     supportedThinkingLevels,
   });
   const chatSendDisabled = scopeCapabilities.chatSend === false;
-  // The turn a Stop was pressed for, so Stop keeps its slot until that turn
-  // ends even if the person types (a local cancel has no pending state of
-  // its own). Null once nothing runs.
   const runningTurnId = useChatTabRenderState(
     composerChatTarget,
     ({ runtime }) => runtime?.activeTurn?.userMessageId ?? null,
+  );
+  const stopRequested = useChatTabRenderState(
+    composerChatTarget,
+    ({ tab: storeTab }) => storeTab?.cancelRequestedByUser === true,
   );
   const [stopPressedForTurn, setStopPressedForTurn] = useState<
     string | null | undefined
@@ -3938,17 +3719,47 @@ function ChatInputContent({
   }, [isStreaming]);
   const stopPressedHere =
     stopPressedForTurn !== undefined && stopPressedForTurn === runningTurnId;
+  const [unconfirmedStop, setUnconfirmedStop] = useState<
+    string | null | undefined
+  >();
+  const [stopFailedDismissed, setStopFailedDismissed] = useState(false);
+  const stopAttempt = useRef(0);
+  const failedPress = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    stopAttempt.current += 1;
+    failedPress.current = undefined;
+    setUnconfirmedStop(undefined);
+  }, [cancelShortcutChatKey, runningTurnId, isStreaming]);
   const handleCancelRunningChat = useCallback((): void => {
     if (chatSendDisabled) return;
     setStopPressedForTurn(runningTurnId);
-    void cancelSession(targetOverride);
-  }, [cancelSession, chatSendDisabled, runningTurnId, targetOverride]);
+    setUnconfirmedStop(undefined);
+    const attempt = ++stopAttempt.current;
+    const press = failedPress.current ?? crypto.randomUUID();
+    failedPress.current = press;
+    void cancelSession(targetOverride, press)
+      .then(() => {
+        if (attempt === stopAttempt.current) failedPress.current = undefined;
+      })
+      .catch((error: unknown) => {
+        reportClientAppError(error);
+        if (attempt !== stopAttempt.current || !composerMountedRef.current)
+          return;
+        if (composerRefusalTarget)
+          clearStopFailedNotice(useChatStore, composerRefusalTarget);
+        setStopFailedDismissed(false);
+        setUnconfirmedStop(runningTurnId);
+      });
+  }, [
+    cancelSession,
+    chatSendDisabled,
+    composerRefusalTarget,
+    runningTurnId,
+    targetOverride,
+    useChatStore,
+  ]);
   useCancelRunningChatShortcut({
-    // A cloud Stop already sent waits for its turn to end.
     enabled: isStreaming && !chatSendDisabled && cloudStop !== 'stopping',
-    // Only the active panel owns document-level composer shortcuts. Keeping
-    // this separate from `enabled` prevents panel-focus handoffs from
-    // disarming a still-running chat's confirmation.
     active: composerShortcutsEnabled && !isEditingQueued,
     onCancel: handleCancelRunningChat,
     chatKey: cancelShortcutChatKey,
@@ -3956,25 +3767,21 @@ function ChatInputContent({
     targetRootRef: cancelShortcutTargetRootRef,
   });
 
-  // Only a turn main runs qualifies, never an unacknowledged send, and the
-  // warning waits for a fresh read to confirm that same turn.
+  const memoryHeldCount = tab?.queuedMemoryHeldCount;
+  const memoryHeldOldestIndex = tab?.queuedMemoryHeldOldestIndex;
   const stuckMinutes = useStuckAgentTimer(
     composerTurn.activity === 'active' &&
       !pendingExit &&
-      tab?.hasActiveAgentStep !== true,
-    lastEventAt,
-    tab?.id,
+      tab?.hasActiveAgentStep !== true &&
+      memoryHeldCount === undefined,
+    composerChatTarget,
     composerTurn.confirmStuckTurn,
   );
-  // A closed stuck warning returns when the turn stalls again or the tab
-  // changes.
   const stuck = stuckMinutes !== null;
   const [stuckDismissed, setStuckDismissed] = useState(false);
   useEffect((): void => {
     setStuckDismissed(false);
   }, [stuck, tab?.id]);
-  // A closed Stop failure returns after the next Stop attempt fails.
-  const [stopFailedDismissed, setStopFailedDismissed] = useState(false);
   useEffect((): void => {
     setStopFailedDismissed(false);
   }, [cloudStop]);
@@ -3985,44 +3792,26 @@ function ChatInputContent({
       if (!snapshot || snapshot.guards.chatTurns.blocked !== true) {
         return null;
       }
-      const { chatTurns } = snapshot.guards;
-      const memoryCritical = snapshot.pressure.level === 'critical';
       return {
-        reason: memoryCritical ? 'memory' : 'concurrency',
-        maxConcurrentTurns: chatTurns.maxConcurrentTurns,
+        maxConcurrentTurns: snapshot.guards.chatTurns.maxConcurrentTurns,
       };
     }),
   );
-  // Local memory and concurrency pressure apply to turns running on this
-  // computer, not turns dispatched to a paired computer.
   const resourceGuardBlock =
     pairedComputerProjectId !== undefined ? null : localResourceGuardBlock;
   const isResourceGuardBlocked = resourceGuardBlock !== null;
-  // Follows the "Sending paused" title on the same line: the cause, then
-  // what lifts it.
   const resourceGuardMessage: string | null = resourceGuardBlock
-    ? resourceGuardBlock.reason === 'memory'
-      ? 'Memory pressure is high, so sends resume when active work finishes.'
-      : resourceGuardBlock.maxConcurrentTurns !== null
-        ? `${brandText.appName} is at its limit of ${String(resourceGuardBlock.maxConcurrentTurns)} concurrent chat turn${resourceGuardBlock.maxConcurrentTurns === 1 ? '' : 's'}, so wait for one to finish before sending another.`
-        : 'Sends resume when active work finishes.'
+    ? resourceGuardBlock.maxConcurrentTurns !== null
+      ? `${brandText.appName} is at its limit of ${String(resourceGuardBlock.maxConcurrentTurns)} concurrent chat turn${resourceGuardBlock.maxConcurrentTurns === 1 ? '' : 's'}, so wait for one to finish before sending another.`
+      : 'Sends resume when active work finishes.'
     : null;
 
   const [pluginsModalOpen, setPluginsModalOpen] = useState(false);
-  // Inherited default layers (project, global, and the globals the project
-  // turned off) frozen when the plugins modal opens: display and the
-  // save-time split must use the same snapshot, or a defaults change landing
-  // mid-modal would misclassify entries (an added default would look turned
-  // off, a removed one would get pinned as local). `null` = the chat does not
-  // inherit defaults.
   const [pluginsModalInheritedLayers, setPluginsModalInheritedLayers] =
     useState<InheritedPluginLayers | null>(null);
   const [pluginsModalOrganization, setPluginsModalOrganization] = useState<
     OrganizationLayerView | undefined
   >(undefined);
-  // The project layer the modal's save is split against, when the chat
-  // inherits one (null: the project has none), which main checks the stored
-  // defaults against (CAN-9977). Undefined: the chat inherits no project layer.
   const [pluginsModalProjectBase, setPluginsModalProjectBase] = useState<
     ChatTabPluginSelections | null | undefined
   >(undefined);
@@ -4036,16 +3825,14 @@ function ChatInputContent({
       return;
     }
     if (!localPluginControls.modal) return;
-    // Retries a failed startup hydration and waits before mounting the picker.
-    // Opening against an unhydrated empty overlay would render globally
-    // supplied plugins unchecked and make unchecking them a silent no-op.
     const hydrated = await useGlobalPluginDefaultsStore.getState().hydrate();
     const defaultsStore = useGlobalPluginDefaultsStore.getState();
     if (globalOverlayEligible && (!hydrated || !defaultsStore.hydrated)) {
-      addToast(
-        'Could not load global plugin defaults. Try opening Plugins again.',
-        'error',
-      );
+      raiseChatFailure({
+        source: 'chat-plugin-defaults',
+        message: "Couldn't load your default plugins.",
+        retry: openPluginsModal,
+      });
       return;
     }
     const projectDefaults =
@@ -4062,8 +3849,6 @@ function ChatInputContent({
       overlayProjectId !== undefined
         ? getProjectPluginTombstones(overlayProjectId)
         : undefined;
-    // The organization layer is read before the picker opens, so it shows
-    // the shared items and a save keeps their owners (CAN-6237).
     let organizationView: OrganizationLayerView | null | undefined;
     if (
       globalOverlayEligible &&
@@ -4116,7 +3901,7 @@ function ChatInputContent({
     );
     setPluginsModalOpen(true);
   }, [
-    addToast,
+    raiseChatFailure,
     cloudPluginsTarget,
     globalOverlayEligible,
     overlayProjectId,
@@ -4126,15 +3911,12 @@ function ChatInputContent({
     tabInheritsProjectDefaults,
     webCoreProjectId,
   ]);
-  const [linearPickerOpen, setLinearPickerOpen] = useState(false);
+  const [issuePickerOpen, setIssuePickerOpen] = useState(false);
   const [pipelineModalOpen, setPipelineModalOpen] = useState(false);
   const [pipelineRunning, setPipelineRunning] = useState(false);
   const [pipelineRunError, setPipelineRunError] = useState<string | null>(null);
   const [handoffLoading, setHandoffLoading] = useState(false);
   const [handoffError, setHandoffError] = useState<string | null>(null);
-  // The summary model couldn't run: the read-only notice offers its repair.
-  // Keyed to the tab that handed off, since this composer outlives tab
-  // switches and Hand off acts on whichever tab is active.
   const [handoffRepairState, setHandoffRepair] = useState<{
     readonly tabId: string | undefined;
     readonly unavailable: HandoffSummaryModelUnavailable;
@@ -4143,7 +3925,6 @@ function ChatInputContent({
     handoffRepairState !== null && handoffRepairState.tabId === tabId
       ? handoffRepairState.unavailable
       : null;
-  // Which hand off is running, so only its own button shows busy.
   const [handoffUsingDefault, setHandoffUsingDefault] = useState(false);
 
   const setPluginSelections = useChatStore((s) => s.setPluginSelections);
@@ -4157,10 +3938,6 @@ function ChatInputContent({
       ),
     [lockedSkillRefs],
   );
-  // Recommendations this chat's effective selections don't turn on yet
-  // (CAN-8460 phase 05a): the Plugins row says how many.
-  // The list filters by the organization's tracked project, not this
-  // computer's workspace: only a workspace bound to one has its cues.
   const trackedProjectId = useProjectsStore((state) => {
     const owner = state.projects.find(
       (project) => project.id === composerScope?.projectId,
@@ -4235,7 +4012,6 @@ function ChatInputContent({
       a.name.localeCompare(b.name),
     );
 
-    // Check per-tab loading first, then worktree-level loading.
     const tabLoading = tab ? tabDiscoveryLoading.has(tab.id) : false;
     const wtKey = `${slashCommandTarget.projectId}/${slashCommandTarget.worktreeId}`;
     const refreshing = tabLoading || discoveryLoading.has(wtKey);
@@ -4255,27 +4031,17 @@ function ChatInputContent({
     discoveryLoading,
   ]);
 
-  // Prebuilt invocable-inventory cache for the execution harness. Read-only;
-  // the menu never scans skill/plugin folders on open.
   const inventoryProviderType = thinkingHarness;
   const invocableInventory = useInvocableInventory(inventoryProviderType);
 
-  // Flatten the tab's selected Collections into their enabled skill/plugin refs
-  // so already-enabled (via a Collection) inventory rows can be excluded. Loaded
-  // through the renderer-accessible collection configs; no file parsing here.
   const collectionIdsKey = (
     effectivePluginSelections?.collectionIds ?? []
   ).join('\n');
   const [collectionEnabledRefs, setCollectionEnabledRefs] =
     useState<CollectionEnabledRefs>(NO_COLLECTION_REFS);
-  // Each selected Collection's MCP refs, for the ids they were loaded for:
-  // the recommendation cue credits the tools a Collection turns on and
-  // waits for them (CAN-8460).
   const [collectionMcpRefs, setCollectionMcpRefs] = useState<CollectionMcpRefs>(
     NO_COLLECTION_MCP_REFS,
   );
-  // Whether a selected Collection is disabled, read only while some are
-  // selected: the status enumeration isn't free.
   const collectionStatus = useDesktopInstalledItemStatuses(
     collectionIdsKey !== '',
   );
@@ -4338,14 +4104,11 @@ function ChatInputContent({
     ],
   );
   const recommendedOff = recommendedOffItems.length;
-  // The hint asks the member to connect: only tools with no usable account
-  // (the cue above also counts connected tools the chat doesn't turn on).
   const recommendedToConnect = useMemo(
     () => recommendedOffItems.filter((item) => !item.hasUsableAccount),
     [recommendedOffItems],
   );
 
-  // Merge discovered and cached inventory rows for every composer entry point.
   const { typeaheadCommands } = useMemo(() => {
     const {
       discoveredCommands,
@@ -4382,7 +4145,6 @@ function ChatInputContent({
           tab?.scheduledSendDraft?.runAt !== undefined,
           serializedDraft.text.trim(),
         );
-  // The composer's text as the editor holds it now (CAN-6614 Copy draft).
   const readComposerText = useCallback(
     (): string => serializeEditorValue(editor.children).text.trim(),
     [editor],
@@ -4396,19 +4158,12 @@ function ChatInputContent({
     [extraFileReferences, serializedDraft.fileReferences],
   );
 
-  // Terminal mode: when the first non-whitespace character of the draft is `!`,
-  // the composer switches into a "send the rest of the line as a shell command"
-  // mode. Standalone-chat projects have no worktree-scoped terminal drawer to
-  // send the command into, so the mode is gated on a real worktree. The shared
-  // hook parses the command and owns the send's error/reset behavior; the run
-  // itself is wired below, once the terminal target is known.
   const terminalModeEnabled =
     !disableTerminalMode &&
     scopeCapabilities.terminalPty === true &&
     selectedWorktree !== null &&
     selectedWorktree !== undefined &&
     !isCoworkChatTarget(selectedWorktree.projectId) &&
-    // A paired task's shell isn't this computer's terminal drawer.
     !isPairedComputerTask(composerProjectId) &&
     !readOnly;
   const runTerminalCommandRef = useRef<(command: string) => Promise<void>>(() =>
@@ -4430,9 +4185,6 @@ function ChatInputContent({
     onSent: handleTerminalCommandSent,
   });
   const isTerminalMode = terminalMode.active;
-  // Live share room mode (CAN-10563): while someone else is in this chat,
-  // an empty composer's messages go to everyone and the agent acts only on
-  // `@agent`. Null where room mode doesn't apply; the composer is unchanged.
   const roomComposer = useLiveShareRoomComposerState({
     editor,
     chatId: tabId,
@@ -4442,9 +4194,25 @@ function ChatInputContent({
     sync: () => setValue(structuredClone(editor.children)),
   });
   const roomMode = roomComposer?.mode === 'room';
-  // Why the last room message didn't go; its draft came back.
   const [roomPostError, setRoomPostError] = useState<string | null>(null);
-  // Why the attached room messages can't go with this send.
+  const {
+    message: promptMentionProblem,
+    report: reportPromptMentionProblem,
+    clear: clearPromptMentionProblem,
+    noteDraftChange: notePromptMentionDraftChange,
+  } = usePromptMentionProblem(tabId, mergedFileReferences);
+  const {
+    message: unreadAccountNotice,
+    startPress: startSendPress,
+    clear: clearUnreadAccountNotice,
+  } = useUnreadAccountNotice(
+    JSON.stringify([
+      composerProjectId,
+      composerWorktreeId,
+      tabId,
+      isEditingQueued,
+    ]),
+  );
   const roomBlockedReason =
     roomComposer !== null &&
     roomComposer.recipient === 'agent' &&
@@ -4454,18 +4222,13 @@ function ChatInputContent({
           serializedDraft.text.trim(),
         )
       : null;
-  // Something drawn above the editor inside the box in room mode: the
-  // attached room messages or why a room send can't go.
   const roomHasRowsAboveEditor =
     roomComposer !== null &&
     (roomComposer.attachments.length > 0 ||
       roomBlockedReason !== null ||
       roomPostError !== null);
-  // A room message to everyone starts no turn: send takes the room send.
   const roomSendTone =
     roomMode && roomComposer?.recipient === 'everyone' ? 'neutral' : 'accent';
-  // Whether a send now asks to steer the running turn or waits in the queue
-  // (CAN-7353). Only this composer's own native send carries the request.
   const runningTurnSendChoice = useRunningTurnSendChoice();
   const noteSteeredSend = useFirstSteerNoteArming();
   const runningTurnSendMode = useChatTabRenderState(
@@ -4479,7 +4242,6 @@ function ChatInputContent({
             runningTurnSendChoice,
           ).mode,
   );
-  // What ⌘↵ sends instead while a turn runs; null when it would queue too.
   const runningTurnOtherWay = useChatTabRenderState(
     composerChatTarget,
     (entry) =>
@@ -4503,17 +4265,9 @@ function ChatInputContent({
   const slashTypeaheadEnabled = composerCommands.length > 0 || isRefreshing;
 
   const composerMenu = useComposerMenu(editor, {
-    // A text-only editor offers no `/`, `$` or `@` picker: each lists this
-    // computer's skills, plugins or files (CAN-8586).
     enabled: !isTerminalMode && !readOnly && pickersEnabled,
-    // In room mode `@` mentions Agent or a person (CAN-10563).
     at: !roomMode,
     dollar: isCodex,
-    // The scope is the composer's target only. A harness or provider switch
-    // commits in main after the picker already reads the new model, so a `/`
-    // typed in that window has Claude's rows open when the switch lands; the
-    // rows re-project from `commands` for the new harness, whereas a scope
-    // reset would dismiss the typed trigger and the menu would not return.
     scopeKey: `${slashCommandTarget?.projectId}/${slashCommandTarget?.worktreeId}/${tab?.id}`,
     onChange: () => setValue(structuredClone(editor.children)),
   });
@@ -4543,8 +4297,6 @@ function ChatInputContent({
       draftHasFileReferences,
     });
 
-  // The `!` typeahead: approved repository scripts for the terminal-mode
-  // draft. Selecting one only fills the box; the next Enter runs it.
   const replaceTerminalDraft = useCallback(
     (text: string): void => {
       messageHistoryNavigationRef.current = null;
@@ -4565,14 +4317,6 @@ function ChatInputContent({
     caretOnFirstLine: caretOnFirstLine(editor.selection),
     replaceDraft: replaceTerminalDraft,
   });
-  // Workspace items (notes/prompts/attachments) as extra `@` candidates.
-  // Lazy-loaded per selection; prompt mentions expand at send time.
-  // Scope to the composer's actual target: a `targetOverride` panel (cowork
-  // work-entry chats and other embedded surfaces) may not match the globally
-  // selected worktree, so prefer it just like `slashCommandTarget`. Without
-  // this, cowork prompt @-mentions never expanded — the send-time
-  // `expandPromptMentions` call keys off `mentionProjectId`, which was null/
-  // mismatched for cowork panels and left the raw prompt path in the message.
   const mentionProjectId =
     targetOverride?.projectId ?? selectedWorktree?.projectId ?? null;
   const mentionWorktreeId =
@@ -4598,9 +4342,6 @@ function ChatInputContent({
   ]);
   const workspaceItemSources = useWorkspaceItemsStore(
     useShallow((s): WorkspaceItemMentionSources => {
-      // Fallbacks must be the stable module-level empties: a fresh `[]` per
-      // snapshot makes useShallow always see a change and loops the
-      // useSyncExternalStore subscription (React max-update-depth crash).
       const attachmentsKey =
         mentionProjectId && mentionWorktreeId
           ? `${mentionProjectId}/${mentionWorktreeId}`
@@ -4623,10 +4364,6 @@ function ChatInputContent({
     (query: string) => searchWorkspaceItemMentions(query, workspaceItemSources),
     [workspaceItemSources],
   );
-  // The menu opened: list the inventory cache again so the backend can
-  // re-check the inherited Cursor folders (home skills, the Cursor app's
-  // plugin cache), which no Canopy mutation marks stale. Answered from the
-  // cache; a change arrives as the usual inventory push.
   const composerMenuOpen = composerMenu.open;
   const reloadInvocableInventory = invocableInventory.reload;
   useEffect(() => {
@@ -4642,23 +4379,12 @@ function ChatInputContent({
         : [],
     [fileTypeaheadEnabled, fileRepos, workspaceItemSearch],
   );
-  // A host's hint for this composer (the New Bot setup's steps); null
-  // elsewhere, so the composer keeps its own placeholder.
   const hostPlaceholder = useContext(ComposerPlaceholderContext);
   const chatPlaceholder = useMemo(
     () => defaultChatPlaceholder(slashTypeaheadEnabled, fileTypeaheadEnabled),
     [fileTypeaheadEnabled, slashTypeaheadEnabled],
   );
 
-  // -------------------------------------------------------------------------
-  // Existing-session scheduled send + usage-limit resume
-  // -------------------------------------------------------------------------
-
-  // Genuine native persisted-chat target. Code worktree, Cowork, and App
-  // Advisor composers all opt in explicitly when they render through a
-  // `targetOverride`; embedded mirrors (pipeline editor, plan-explore, archived
-  // transcripts) stay excluded. `workspaceId` in the automation action maps to
-  // projectId for every supported context.
   const sessionChatTarget = useMemo<{
     projectId: string;
     worktreeId: string;
@@ -4693,7 +4419,6 @@ function ChatInputContent({
     useChatStore,
   ]);
 
-  // The chat a Mod allow applies to: its repository finds a skills folder.
   const claudeModsComposerContext = useMemo(
     () =>
       sessionChatTarget
@@ -4705,13 +4430,9 @@ function ChatInputContent({
     [sessionChatTarget, selectedRepoId],
   );
 
-  // Code-worktree-only actions remain scoped to real worktrees. Cowork and App
-  // Advisor share scheduling, but do not gain worktree-specific plan detection
-  // or the per-worktree "Just this time" routing override as a side effect.
   const worktreeChatTarget = useMemo(() => {
     if (!sessionChatTarget) return null;
     if (
-      // Default Bot only: `global` is the legacy Orchestrator slot.
       sessionChatTarget.projectId === APP_ADVISOR_PROJECT_ID &&
       sessionChatTarget.worktreeId === APP_ADVISOR_WORKTREE_ID
     ) {
@@ -4721,43 +4442,36 @@ function ChatInputContent({
       ? null
       : sessionChatTarget;
   }, [sessionChatTarget]);
-  // A cloud chat runs in the web core, which draws no Mod surface: it never
-  // asks this computer's main process about one.
   const modSurfaceChat =
     sessionChatTarget !== null &&
     !isWebCoreScope(sessionChatTarget.projectId) &&
     !isPairedComputerId(sessionChatTarget.projectId)
       ? sessionChatTarget
       : null;
-  // A Claude Mod's toasts show as the app's own, under the Mod's name, in
-  // every native Claude chat (worktree, Cowork and App Advisor).
   useClaudeModSurfaceToasts(modSurfaceChat, (toast) =>
     addToast(toast.text, 'info', undefined, {
       title: toast.plugin,
-      // A Mod's text can hold conversation content, as its status lines can.
       blockMessageFromReplay: true,
       ...(sessionChatTarget ?? {}),
     }),
   );
-  // A Claude Mod reads and fills this chat's draft, and reads the person's
-  // selection in its transcript, only through this composer (site group M3).
   const claudeModComposer = useMemo<ClaudeModComposerAnswerer>(
     () => ({
       read: (): { text: string; cursor: number } => readEditorDraft(editor),
       fill: (fill): (() => boolean) | null => {
         const root = composerRootRef.current;
-        // A fill is a change the person sees: never into a hidden composer,
-        // nor while a dialog holds the keys.
         if (
           root === null ||
           !isComposerVisible() ||
+          (messageHistoryNavigationRef.current?.tabId ===
+            prevTabIdRef.current &&
+            draftHasContent(messageHistoryNavigationRef.current.draft)) ||
           root.ownerDocument.querySelector(
             '[role="dialog"][aria-modal="true"]',
           ) !== null
         ) {
           return null;
         }
-        // The fill, and its take-back for main's withdrawal.
         const takeBack = placeClaudeModFill(
           {
             editor,
@@ -4794,8 +4508,6 @@ function ChatInputContent({
       useChatStore,
     ],
   );
-  // No Mod composer state while a Mod flag is off: the composer answers
-  // nothing and reports no use.
   const claudeModsOn = useFeatureFlagsStore(
     (s) =>
       s.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopClaudeModSurface.key) &&
@@ -4808,26 +4520,7 @@ function ChatInputContent({
   );
   const modBandKinds = useClaudeModBandKinds(modSurfaceChat);
 
-  // General chat target valid on EVERY surface (worktree, standalone, App
-  // Advisor, pipeline editor, plan-explore). Unlike `worktreeChatTarget` this is
-  // populated for `targetOverride` surfaces too, so shared banners keyed by
-  // target (e.g. the AI Credits routing status) render everywhere (CAN-838).
   const modelDefaults = useChatStore((s) => s.modelDefaults);
-  // CAN-1929 dead end: no (lane, model) pair is both payable and allowed by
-  // org policy. Recomputed against `providerAvailability` because that is what
-  // changes when the underlying lane facts settle — `resolveLaneForTarget`
-  // itself reads the module-level runtime, not props.
-  //
-  // `resolveLaneForTarget` also reads module-level runtimes React cannot see —
-  // the billing-lane availability written from an app-root effect, the policy
-  // snapshot, and the model-registry/gateway-catalog hydration flags. None of
-  // those move `providerAvailability` or `modelDefaults`, so the memo is
-  // subscribed to their version counters as well; otherwise the banner stayed
-  // stale through exactly the hydration that would have cleared it.
-  //
-  // The third argument is the same getter: these are module-level renderer
-  // singletons with no server counterpart, and the static-markup render path
-  // used by the component health tests requires it to be present.
   const laneFactsVersion = useSyncExternalStore(
     subscribeRendererBillingLaneFacts,
     getRendererBillingLaneFactsVersion,
@@ -4855,19 +4548,6 @@ function ChatInputContent({
           missing: resolution.missing,
           lanesNeeded: resolution.lanesNeeded,
           hasPolicyAllowedLane: resolution.hasPolicyAllowedLane,
-          // Whether an org model policy is ACTUALLY in force (CAN-2436).
-          //
-          // `missing` / `lanesNeeded` cannot answer this. The resolver derives
-          // `lanesNeeded` from `policyAllowedLanes`, and a lane drops out of
-          // that set either because policy blocked its candidates OR simply
-          // because no candidate is runnable on it — a gateway-only default
-          // leaves `['ai-credits']` with no org involved at all. The banner
-          // uses that same shape to say "your organization only allows…", so
-          // without this flag it invents an organization the user may not have.
-          //
-          // An empty policy set means no restriction: `isModelBlocked` tests
-          // membership, so nothing is blocked and the dead end is about
-          // billing, not allowance.
           policyRestricted: getRendererModelPolicy().size > 0,
         }
       : null;
@@ -4880,7 +4560,6 @@ function ChatInputContent({
     laneFactsVersion,
     modelFactsVersion,
   ]);
-  // What an Agent that inherits the default would run on in this chat.
   const inheritedDefaultModel = useMemo((): ChatModel | undefined => {
     const projectId = targetOverride?.projectId ?? selectedWorktree?.projectId;
     return projectId
@@ -4913,8 +4592,6 @@ function ChatInputContent({
     selectedWorktree,
   ]);
 
-  // The approval dock shows above this composer whenever its chat has a
-  // pending approval and no queued message is being edited (CAN-4997).
   const approvalPending = useChatStore(
     (s): boolean =>
       !isEditingQueued &&
@@ -4926,8 +4603,6 @@ function ChatInputContent({
         bannerTarget.chatId,
       ),
   );
-  // Next prompt suggestions (a setting, on by default): only a native
-  // session composer, whose chat main sends them for, offers one.
   const promptSuggestionsEnabled = usePromptSuggestionsEnabled();
   const promptSuggestionTarget = promptSuggestionsEnabled
     ? sessionChatTarget
@@ -4935,7 +4610,6 @@ function ChatInputContent({
   const promptSuggestionEntry = usePromptSuggestionEntry(
     promptSuggestionTarget,
   );
-  // A suggestion follows the turn it came from; a later send makes it stale.
   const latestUserMessageId = useChatStore((s): string | undefined => {
     if (!promptSuggestionTarget || !promptSuggestionEntry) return undefined;
     const messages = s.worktreeChats[
@@ -4949,8 +4623,6 @@ function ChatInputContent({
     }
     return undefined;
   });
-  // A newly displayed approval card takes focus only from the body or this
-  // composer with no draft (`approval-focus-policy.ts`), evaluated now.
   const canApprovalTakeComposerFocus = useCallback((): boolean => {
     if (!isComposerVisible()) return false;
     const root = composerRootRef.current;
@@ -4964,45 +4636,25 @@ function ChatInputContent({
       modalOpen:
         doc.querySelector('[aria-modal="true"]') !== null ||
         doc.body.dataset.sidebarMenuOpen === 'true',
-      // Timed by useRefocusAfterPromptClose below, which follows the
-      // composer into a popped-out window's document.
       typedRecently: typedRecently(doc),
     });
   }, [editor, isComposerVisible]);
-  // After the last approval that owned focus is answered, focus returns to
-  // the composer with its draft intact; a hidden composer declines.
   const focusComposerAfterApproval = useCallback((): void => {
     if (!isComposerVisible()) return;
     focusEditor(editor);
   }, [editor, isComposerVisible]);
 
-  // Main reports that it is behind the agent (phase 15c). While it is, the
-  // composer says so instead of warning that the agent might be stuck.
   const catchingUpLag = useCatchingUpLag(bannerTarget);
 
-  // Per-chat billing framework toggle for the model picker. Shown only when the
-  // current model's provider has BOTH a native login and an AI Credits balance
-  // (`nativeAuth && creditsEligible`); otherwise the single available framework
-  // is chosen implicitly, exactly as before. The derived `value` prefers the
-  // explicit per-tab bits, then falls back to the live routing-active signal so
-  // the default is truthful when a global routing mode is silently routing.
   const billingRoutingActiveForChat = useAiCreditsRoutingActive(bannerTarget);
   const modelGatewayEnforced = useModelCatalogStore(
     (state) => state.modelGatewayEnforced,
   );
   const modelForBilling = model ?? fallbackModel;
-  // A persisted model can disappear from the registry between launches. Keep
-  // the composer renderable and prefer its persisted provider when available.
   const billingProvider =
     getProviderForModel(modelForBilling) ?? effectiveProviderType ?? 'claude';
-  // Whether this chat's model, and the default credits model, can bill to AI
-  // Credits (CAN-4900). The usage-limit banner, the provider list's credits
-  // row and its switch to the credits model, and stale-routing cleanup all
-  // read these. The answer
-  // depends on the gateway catalog, so it re-derives when model facts change.
   const creditsModelRoutability = useMemo(
     () => resolveCreditsModelRoutability(modelForBilling),
-    // Re-derive when the gateway catalog hydrates; React cannot see it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [modelForBilling, modelFactsVersion],
   );
@@ -5013,9 +4665,6 @@ function ChatInputContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [modelFactsVersion],
   );
-  // Stored "just this time" routing stops after its reset time or a native
-  // account change; main ignores it from then on, so the composer does too
-  // (CAN-4200).
   const {
     inEffect: aiCreditsRoutingInEffect,
     accountChangedAt: billingAccountChangedAt,
@@ -5027,24 +4676,29 @@ function ChatInputContent({
     bannerTarget,
     creditsModelRoutability,
   );
-  // Single pure resolver drives BOTH the picker toggle and the AI Credits
-  // banner, so they can never disagree. It locks the toggle (with a reason)
-  // when only one billing framework is possible for this model + account, and
-  // reports the effective framework plus `aiCreditsBannerVisible` — the
-  // banner's own gate, deliberately narrower than `framework === 'ai-credits'`
-  // for gateway-only models. Native-capable models keep the switch while auth
-  // is inconclusive; a confirmed sign-out with available credits and no
-  // explicit subscription override locks to credits, so the card offers no
-  // switch (CAN-5349), unless routing mode is `off` and the chat has no
-  // explicit credits choice: then nothing bills, no card shows, and the No
-  // billing source banner offers the choice (CAN-7062). Applies streaming or
-  // idle.
-  //
-  // The routing mode comes from the unscoped AI Credits usage cache, which the
-  // composer's UsageIndicator already subscribes to (`useChatAccountSource`),
-  // so this read adds no IPC and re-renders only when that snapshot changes.
-  // `null` until loaded keeps the CAN-5349 lock rather than flashing the banner.
   const { routingMode: aiCreditsRoutingMode } = useAiCreditsUsage();
+  const localProxyRoutes = useAccountProxyRoutes({
+    providerType: billingProvider,
+    model: modelForBilling,
+  });
+  const accountProxyRoutes =
+    webCoreProjectId === undefined && pairedComputerProjectId === undefined
+      ? localProxyRoutes
+      : false;
+  const claudeLoginChat =
+    accountProxyRoutes === true && billingProvider === 'claude' && bannerTarget
+      ? bannerTarget
+      : undefined;
+  const accountProxyReadAt = useAccountProxyStatus()?.refreshedAt;
+  useProxyChatPin({
+    chat: claudeLoginChat,
+    harness: 'claude',
+    model: modelForBilling,
+    refreshedAt: accountProxyReadAt,
+    turnActive: isStreaming,
+  });
+  const claudeLoginRead = useChatUsesClaudeLogin(claudeLoginChat);
+  const usesClaudeLogin = claudeLoginChat ? claudeLoginRead : false;
   const billingResolution = useMemo<ChatBillingResolution>(
     () =>
       resolveChatBillingFramework({
@@ -5056,6 +4710,8 @@ function ChatInputContent({
         routingActiveForChat: billingRoutingActiveForChat,
         modelGatewayEnforced,
         aiCreditsRoutingMode,
+        accountProxyRoutes,
+        usesClaudeLogin,
       }),
     [
       modelForBilling,
@@ -5066,12 +4722,16 @@ function ChatInputContent({
       billingRoutingActiveForChat,
       modelGatewayEnforced,
       aiCreditsRoutingMode,
+      accountProxyRoutes,
+      usesClaudeLogin,
     ],
   );
-  // How long this chat stays on AI Credits (CAN-7484, CAN-8724). One answer
-  // feeds both the card and the picker's chat-wide switch: the resolved
-  // framework first, then this chat's effective routing, then the account
-  // mode. A reset on an inactive or persistent record is ignored.
+  const shownSource = billingResolution.source;
+  useLayoutEffect(
+    () =>
+      bannerTarget ? showBillingSource(bannerTarget, shownSource) : undefined,
+    [bannerTarget, shownSource],
+  );
   const aiCreditsRoutingScope = aiCreditsRoutingInEffect
     ? tab?.aiCreditsRouting?.scope
     : undefined;
@@ -5099,10 +4759,6 @@ function ChatInputContent({
       aiCreditsRoutingMode,
     ],
   );
-  // One owner for the credit notice slot: a held message, then the No
-  // billing source notice, then the "Using AI Credits" card.
-  // Only a presented credits-held queue row is a held message (CAN-8894). A
-  // pending refusal still suppresses the card, as a no-billing-source state.
   const creditNotice = creditNoticeVisibility({
     creditHeld: tab?.queuedCreditHeld === true,
     noBillingSource:
@@ -5110,20 +4766,47 @@ function ChatInputContent({
       tab?.aiCreditsNoBillingSource !== undefined,
     aiCreditsBannerVisible: billingResolution.aiCreditsBannerVisible,
   });
-  // Nothing can pay for the next turn (billing setup gate, 2026-11-25): the
-  // billing resolver's No billing source lock, or a confirmed lane dead end.
-  // Only Claude and Codex models are judged, and only where the No billing
-  // source notice renders, so a blocked send always has a notice to point at.
-  // The send control stays enabled: Send and Enter reach `handleSend`, which
-  // keeps the draft and asks the notice for its provider list (a policy dead
-  // end only focuses the notice, which already says to contact an admin).
-  // Entries that bypass this composer (Remote Control, automations, the
-  // queue) rely on main's typed refusal.
-  //
-  // The CAN-7062 lock shares `lockKind: 'no-billing-source'` but is a consent
-  // state, not a dead end: credits CAN pay, nobody chose them. That send keeps
-  // reaching main, whose typed refusal ("You're signed out of …") returns the
-  // prompt to the composer; only spendable-credits-free locks block here.
+  const refusedSignedOut =
+    sendRefusal !== undefined &&
+    (billingProvider === 'claude' || billingProvider === 'codex') &&
+    sendRefusal === helperNoBillingSourceMessage(billingProvider);
+  const billingBannerSaysSignedOut =
+    refusedSignedOut &&
+    billingResolution.lockKind === 'no-billing-source' &&
+    pairedComputerProjectId === undefined &&
+    !isOrgGatewayRoute(modelForBilling) &&
+    !unbillableModelSwitch;
+  const signedOutRefusalSettled =
+    !refusedSignedOut ||
+    hasConfirmedPayer(
+      billingResolution,
+      providerAvailability[billingProvider],
+      accountProxyRoutes,
+    );
+  const refusalOnBillingBanner = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (sendRefusal === undefined || composerRefusalTarget === null) {
+      refusalOnBillingBanner.current = undefined;
+      return;
+    }
+    const { projectId, worktreeId, chatId } = composerRefusalTarget;
+    const chat = `${projectId}/${worktreeId}/${chatId}`;
+    if (billingBannerSaysSignedOut) {
+      refusalOnBillingBanner.current = chat;
+    } else if (
+      signedOutRefusalSettled &&
+      refusalOnBillingBanner.current === chat
+    ) {
+      refusalOnBillingBanner.current = undefined;
+      dismissSendRefusal(composerRefusalTarget);
+    }
+  }, [
+    billingBannerSaysSignedOut,
+    composerRefusalTarget,
+    dismissSendRefusal,
+    sendRefusal,
+    signedOutRefusalSettled,
+  ]);
   const billingModelProvider = getProviderForModel(modelForBilling);
   const canRetryDefault = useChatStore((s) =>
     canRetryChatAntigravityDefault(s, targetOverride),
@@ -5138,18 +4821,6 @@ function ChatInputContent({
       providerAvailability[billingProvider].creditsEligible !== true) ||
       noDispatchableModel !== null);
   const [billingRecoveryRequest, setBillingRecoveryRequest] = useState(0);
-  // Whether the "Using AI Credits" card will show once this chat can spend
-  // credits. Credits bought from the No billing source banner are confirmed
-  // in that card, and the CTA learns of a purchase before this composer's
-  // eligibility read does; the banner waits for the card instead of flashing
-  // its own notice first (CAN-5160).
-  //
-  // In the signed-out `off` state (CAN-7062) a funded chat resolves to the
-  // No billing source lock, and a purchase from this chat counts as choosing
-  // credits for it (`onCreditsArrived`), so the expected outcome is the
-  // consented credits lock and its card, not the banner again. Judged on the
-  // funded resolution: a buyer starts with no credits, where the current lock
-  // is `'no-credits'`.
   const fundedBillingResolution = useMemo((): ChatBillingResolution => {
     const availability = providerAvailability[billingProvider];
     if (!availability || availability.creditsEligible) {
@@ -5227,14 +4898,11 @@ function ChatInputContent({
     if (!bannerTarget) return undefined;
     const { framework, toggleVisible, toggleDisabled, lockedReason, lockKind } =
       billingResolution;
-    // The signed-out `off` lock (CAN-7062) bills nothing, but the picker still
-    // shows the toggle off and locked, with the shared reason and sign-in
-    // remedy.
     if (!toggleVisible) return undefined;
     if (!framework && lockKind !== 'no-billing-source') return undefined;
     const autoLaneLocked = autoSelected && hasStartedSession;
     return {
-      value: framework ?? 'subscription',
+      value: shownPayer(billingResolution, billingProvider).framework,
       allowUnverifiedSubscription: tab?.subscriptionBillingOverride === true,
       disabled: toggleDisabled || autoLaneLocked,
       provider: billingProvider,
@@ -5243,7 +4911,6 @@ function ChatInputContent({
         : lockedReason
           ? { lockedReason }
           : {}),
-      // A started Auto lane lock cannot offer the probe-recovery action.
       ...(lockKind && !autoLaneLocked ? { lockKind } : {}),
       ...(aiCreditsDuration ? { duration: aiCreditsDuration } : {}),
       onChange: (nextFramework): void => {
@@ -5261,25 +4928,31 @@ function ChatInputContent({
     tab?.subscriptionBillingOverride,
   ]);
 
-  // Credits bought from a non-worktree chat's usage-limit banner route that
-  // chat through the picker's own per-chat choice (CAN-5159). A hidden or
-  // locked toggle leaves the banner without it.
   const canUseCreditsForThisChat =
     worktreeChatTarget === null &&
     billingControl !== undefined &&
     billingControl.disabled !== true;
-  const handleUseCreditsForThisChat = useCallback((): void => {
-    // The banner offers nothing for a model that can't run on credits; the
-    // catalog can still change between render and click (CAN-4900).
-    if (!bannerTarget || creditsModelRoutability !== 'routable') return;
-    selectBillingFramework('ai-credits', bannerTarget);
-  }, [creditsModelRoutability, selectBillingFramework, bannerTarget]);
+  const routeCreditsContinuation = useChatStore(
+    (s) => s.routeCreditsContinuation,
+  );
+  const handleUseCreditsForThisChat = useCallback(
+    (owner?: number): void | Promise<boolean> => {
+      if (!bannerTarget || creditsModelRoutability !== 'routable')
+        return Promise.resolve(false);
+      if (owner !== undefined)
+        return routeCreditsContinuation(owner, bannerTarget, 'persistent').then(
+          (at) => at !== undefined,
+        );
+      selectBillingFramework('ai-credits', bannerTarget);
+    },
+    [
+      creditsModelRoutability,
+      selectBillingFramework,
+      bannerTarget,
+      routeCreditsContinuation,
+    ],
+  );
 
-  // The routing card's "Switch to subscription" acts exactly like the picker's
-  // subscription choice. Unlike the picker it ignores the Auto lane lock: a
-  // started Auto chat's next turn runs on the subscription with its pinned
-  // harness (CAN-4200). A still-limited subscription is confirmed in the card
-  // first, and the switch then restores the usage-limit warning (CAN-4759).
   const selectSubscriptionBilling = useCallback(
     (target: ChatBannerTarget): void => {
       selectBillingFramework('subscription', target);
@@ -5317,8 +4990,6 @@ function ChatInputContent({
     selectSubscription: selectSubscriptionBilling,
     focusComposer: focusComposerAfterSwitch,
   });
-  // A locked toggle, including a confirmed sign-out's `no-native-login` lock,
-  // leaves the card without a switch; the picker carries the sign-in remedy.
   const handleSwitchToSubscription =
     bannerTarget &&
     billingResolution.toggleVisible &&
@@ -5326,9 +4997,6 @@ function ChatInputContent({
       ? switchToSubscription
       : undefined;
 
-  // A 429 from the user's own AI gateway is the gateway's rate limit or
-  // balance, not a Claude or Codex usage limit, and AI Credits are no remedy:
-  // the turn's own error carries the gateway's message instead.
   const onOrgGatewayRoute = isOrgGatewayRoute(model ?? fallbackModel);
   useRestoredUsageLimitNotice(
     bannerTarget,
@@ -5345,10 +5013,6 @@ function ChatInputContent({
         bannerTarget.worktreeId,
       ),
   );
-  // "Just this chat" routing that started without a reset time keeps looking
-  // one up, after the provider's Retry-After, so the auto-revert can end it
-  // when the plan resets (CAN-7484). It runs only while a subscription could
-  // pay; a locked toggle (e.g. a confirmed sign-out) leaves no switch back.
   const { rememberLimitProvider } = useSessionCreditsRoutingResetLookup({
     routing:
       pairedComputerProjectId !== undefined ? undefined : tab?.aiCreditsRouting,
@@ -5374,11 +5038,6 @@ function ChatInputContent({
       : (tab?.aiCreditsNoBillingSource ??
         (usesCommittedChatState ? null : undefined));
 
-  // Scheduled send + resume run through the Canopy composer: available for
-  // native chats and `auto` terminal chats (the scheduled prompt is routed
-  // into the managed terminal once its turn is idle). Hidden only for the
-  // always-on `claude-code` terminal surface, which has no Canopy composer.
-  // Account harnesses follow the shared workflow decision for their target.
   const workflowGateProjectId = (
     sessionChatTarget ??
     targetOverride ??
@@ -5415,9 +5074,6 @@ function ChatInputContent({
     };
   }, [projects, sessionChatTarget, tab?.title]);
 
-  // The worktree chat tip (CAN-4904) names the project and the worktree as
-  // the sidebar does: its label, else its branch (a new worktree's branch is
-  // its own name).
   const worktreeTipContext = useMemo<OnboardingTipContext>(() => {
     if (!worktreeChatTarget) return {};
     const project = projects.find(
@@ -5436,9 +5092,6 @@ function ChatInputContent({
     };
   }, [projects, worktreeChatTarget]);
 
-  // The worktree tip shows only to a first-time worktree user (CAN-5005), so
-  // it needs this chat's own history. A tab the store does not hold yet, or
-  // one whose rows may be old, is still loading rather than empty.
   const worktreeTipTranscript = useChatStore(
     (state): 'loading' | 'empty' | 'used' | undefined => {
       if (!worktreeChatTarget) return undefined;
@@ -5483,10 +5136,6 @@ function ChatInputContent({
     [worktreeSessionNames],
   );
 
-  // Usage-limit banner is served by the shared target-keyed store, fed
-  // authoritatively by the main process for every chat surface (CAN-838).
-  // Existing-session Schedule Resume is wired here; the rest of the banner
-  // lives in the shared AiCreditsUsageLimitBanner component.
   const storedUsageLimitBanner = useVisibleUsageLimitBanner(bannerTarget);
   const showUsageLimitForProvider =
     billingProvider !== 'antigravity' ||
@@ -5534,8 +5183,6 @@ function ChatInputContent({
     checkReset();
     return (): void => clearTimeout(timer);
   }, [gatewayResumeResetAt]);
-  // In-chat resume for a turn an app close interrupted (CAN-5177). The
-  // banner above, when visible, already offers Resume and takes precedence.
   const interruptedTurnResumeUserMessageId =
     tab?.interruptedTurnResumeUserMessageId;
   const interruptedTurnResumeSessionKey =
@@ -5560,9 +5207,6 @@ function ChatInputContent({
       session: interruptedTurnResumeSession,
       usageLimitBannerVisible: usageLimitBanner !== null,
     });
-  // What the notice offers, decided once for its Resume and its copy
-  // (CAN-8555); the legacy Orchestrator slot is read-only and offers none,
-  // and a read-only tab never says to send.
   const usageLimitNoticeOffer =
     usageLimitBanner !== null && sessionChatTarget !== null
       ? usageLimitNoticeResume({
@@ -5577,14 +5221,10 @@ function ChatInputContent({
   const canScheduleUsageLimitResume = usageLimitNoticeOffer?.resume === true;
   const usageLimitNoticeOfferRef = useRef(usageLimitNoticeOffer);
   usageLimitNoticeOfferRef.current = usageLimitNoticeOffer;
-  // A Resume click acts only from the composer it was pressed in (CAN-8555
-  // I3): the refs above keep their last values after an unmount.
   const usageLimitClickMountRef = useUsageLimitClickMount();
 
   const findResumeAutomation = useCallback(
-    (
-      activities: readonly ScheduledActivity[],
-    ): ScheduledActivity | undefined =>
+    (activities: readonly ScheduledActivity[]): ScheduledActivity | undefined =>
       sessionChatTarget === null
         ? undefined
         : findPendingUsageLimitResume(
@@ -5599,7 +5239,6 @@ function ChatInputContent({
     [sessionChatTarget],
   );
 
-  // Select the first pending automation, evaluating the whole list at one time.
   const existingResumeAutomation = useMemo(
     () => findResumeAutomation(automationsActivities),
     [automationsActivities, findResumeAutomation],
@@ -5609,42 +5248,28 @@ function ChatInputContent({
   const [scheduleResumeError, setScheduleResumeError] = useState<string | null>(
     null,
   );
-  // Confirmed outcomes announced in the notice (CAN-7483): "Resume
-  // canceled." or why a resume couldn't wait for usage.
   const [scheduleResumeStatus, setScheduleResumeStatus] = useState<
     string | null
   >(null);
-  // Guards double clicks synchronously; the state above only drives the UI.
   const scheduleResumeInFlightRef = useRef(false);
-  // The chat and provider limit a click started on, checked again after each
-  // await. It leaves out the reset time, which the record read below may fill
-  // in while a click waits (CAN-8413); a later limit is caught by the click's
-  // second interruption read instead.
   const usageLimitResumeIdentity =
     sessionChatTarget !== null && usageLimitBanner !== null
       ? `${sessionChatTarget.projectId}/${sessionChatTarget.worktreeId}/${sessionChatTarget.chatId}#${usageLimitBanner.provider}`
       : null;
   const usageLimitResumeIdentityRef = useRef(usageLimitResumeIdentity);
   usageLimitResumeIdentityRef.current = usageLimitResumeIdentity;
-  // Which limit the notice shows, reset included: a new one is read again.
   const usageLimitNoticeKey =
     usageLimitResumeIdentity !== null && usageLimitBanner !== null
       ? `${usageLimitResumeIdentity}#${usageLimitBanner.dismissKey}#${
           usageLimitBanner.interruptedTurnId ?? ''
         }`
       : null;
-  // The latest notice, so a click plans with a reset filled in meanwhile.
   const usageLimitBannerRef = useRef(usageLimitBanner);
   usageLimitBannerRef.current = usageLimitBanner;
-  // The interruption main recorded for this limit, read while the notice can
-  // schedule, so a stopped usage check for it can say why.
   const [usageLimitResumeInterruption, setUsageLimitResumeInterruption] =
     useState<UsageLimitResumeInterruption | undefined>(undefined);
-  // The interruption the notice shows, so a click binds to it (CAN-8413).
   const usageLimitResumeInterruptionRef = useRef(usageLimitResumeInterruption);
   usageLimitResumeInterruptionRef.current = usageLimitResumeInterruption;
-  // Resume waits while the notice reads its interruption (CAN-8413): until
-  // then the notice shows none, so a click would be refused as stale.
   const [
     usageLimitResumeInterruptionReading,
     setUsageLimitResumeInterruptionReading,
@@ -5654,25 +5279,16 @@ function ChatInputContent({
   );
   usageLimitResumeInterruptionReadingRef.current =
     usageLimitResumeInterruptionReading;
-  // The chat, provider and notice the shown interruption was read for, so a
-  // running turn keeps it where Resume queues behind the turn (CAN-8555).
   const usageLimitShownReadRef = useRef<{
     chatKey: string;
     provider: string;
     notice: UsageLimitNoticeIdentity | undefined;
   } | null>(null);
-  // Read again when the chat's turn ends (CAN-8413): the notice can show
-  // before main records its interruption, which main does before the turn
-  // that hit the limit ends.
   const usageLimitTurnIdle = composerTurn.activity === 'idle';
   const usageLimitTurnIdleRef = useRef(usageLimitTurnIdle);
   usageLimitTurnIdleRef.current = usageLimitTurnIdle;
   useEffect(() => {
     const provider = usageLimitBanner?.provider;
-    // While an Orchestrator or Bot chat's turn runs, main's read leaves its
-    // record out, but its Resume still sends, queued behind the turn: the
-    // notice keeps the interruption its read showed for this same notice,
-    // and main checks it again at the send (CAN-8555).
     if (
       sessionChatTarget !== null &&
       provider !== undefined &&
@@ -5708,8 +5324,6 @@ function ChatInputContent({
       return;
     }
     let cancelled = false;
-    // The notice this read is for (CAN-8555 I3): its reset fills in only
-    // that notice, never a newer interruption's shown meanwhile.
     const readForNotice =
       bannerTarget === null
         ? undefined
@@ -5728,9 +5342,6 @@ function ChatInputContent({
           provider,
           notice: readForNotice,
         };
-        // The notice learns its reset from main's live event, which a
-        // composer mounted later or after a restart never saw (CAN-8413).
-        // Main's record keeps it, so show a reset still ahead.
         const resetsAt =
           record?.resetsAt === undefined
             ? undefined
@@ -5749,7 +5360,6 @@ function ChatInputContent({
           typeof shownNotice.resetsAt !== 'number' &&
           isSameUsageLimitNotice(shownNotice, readForNotice)
         ) {
-          // The same notice, so it keeps its interrupted turn (CAN-8555).
           setUsageLimitBanner(bannerTarget, {
             provider,
             resetsAt,
@@ -5801,16 +5411,8 @@ function ChatInputContent({
     runAt: string;
   } | null>(() => editingState?.scheduledSendDraft ?? null);
 
-  // Worktree-only "just this time" routing: enable a per-session override so the
-  // next turn on this worktree chat routes through AI Credits without changing
-  // the persistent mode. Other surfaces route a chat through the picker's
-  // per-chat billing choice once credits bought from its banner arrive, and
-  // otherwise rely on the banner's "Always use credits". Global on/on-quota
-  // auto-routing now lives in the main process, so the old renderer
-  // auto-enable effects were removed as redundant (CAN-838).
   const enableSessionCreditsRouting = useCallback(
     (target: CreditsModelSwitchTarget): boolean => {
-      // The Codex transcript banner carries the app-server's epoch seconds.
       const resetsAt =
         typeof usageLimitBanner?.resetsAt === 'number'
           ? normalizeEpochMs(usageLimitBanner.resetsAt)
@@ -5823,10 +5425,6 @@ function ChatInputContent({
         target,
       );
       if (activatedAt === undefined) return false;
-      // Without a reset time the routing would only end on an account switch or
-      // restored allowance, so the reset lookup hook keeps reading the limited
-      // provider's usage until one appears (CAN-4200, CAN-7484). Remember that
-      // provider now: the banner clears on the next message.
       if (typeof resetsAt !== 'number') {
         rememberLimitProvider(
           target.chatId,
@@ -5843,11 +5441,6 @@ function ChatInputContent({
       usageLimitBanner?.resetsAt,
     ],
   );
-  // Choosing AI Credits for this chat on its current model: "Just this chat"
-  // routing on worktree chats, the per-chat billing choice elsewhere. Shared by
-  // the provider list's credits row and by credits bought from this chat's No
-  // billing source banner while it is signed out (CAN-7062). Safe to call
-  // twice: both writes set the same choice again.
   const chooseCreditsForThisChat = useCallback((): boolean => {
     if (worktreeChatTarget) {
       return enableSessionCreditsRouting(worktreeChatTarget);
@@ -5861,10 +5454,6 @@ function ChatInputContent({
     selectBillingFramework,
     worktreeChatTarget,
   ]);
-  // A purchase from this chat's signed-out banner is an explicit credits
-  // choice for this chat. The banner calls this once per arrival record; a
-  // chat that already routes to credits needs nothing more. Returns `false`
-  // while the choice cannot be applied yet, so the banner retries it.
   const handleSignedOutCreditsArrived = useCallback((): boolean => {
     if (aiCreditsRoutingInEffect) return true;
     if (creditsModelRoutability !== 'routable') return false;
@@ -5874,30 +5463,46 @@ function ChatInputContent({
     chooseCreditsForThisChat,
     creditsModelRoutability,
   ]);
-  const handleUseAiCreditsJustThisTime = useCallback((): void => {
-    // Saved routing must match what the banner shows (CAN-4900).
-    if (!worktreeChatTarget || creditsModelRoutability !== 'routable') return;
-    enableSessionCreditsRouting(worktreeChatTarget);
-  }, [
-    creditsModelRoutability,
-    enableSessionCreditsRouting,
-    worktreeChatTarget,
-  ]);
+  const handleUseAiCreditsJustThisTime = useCallback(
+    (owner?: number): void | Promise<boolean> => {
+      if (!worktreeChatTarget || creditsModelRoutability !== 'routable')
+        return Promise.resolve(false);
+      if (owner !== undefined) {
+        const reset = usageLimitBanner?.resetsAt;
+        const resetsAt =
+          typeof reset === 'number' ? normalizeEpochMs(reset) : undefined;
+        return routeCreditsContinuation(
+          owner,
+          worktreeChatTarget,
+          'session',
+          resetsAt,
+        ).then((at) => {
+          if (at === undefined || !ownsLocalSend(owner)) return false;
+          if (resetsAt === undefined)
+            rememberLimitProvider(
+              worktreeChatTarget.chatId,
+              at,
+              usageLimitBanner?.provider,
+            );
+          return true;
+        });
+      }
+      enableSessionCreditsRouting(worktreeChatTarget);
+    },
+    [
+      rememberLimitProvider,
+      routeCreditsContinuation,
+      usageLimitBanner?.resetsAt,
+      usageLimitBanner?.provider,
+      creditsModelRoutability,
+      enableSessionCreditsRouting,
+      worktreeChatTarget,
+    ],
+  );
 
-  // The provider list's credits row on a worktree chat whose model has no
-  // gateway route (CAN-4900, CAN-6860): the chat moves onto the default
-  // credits model, then routes this session
-  // through AI Credits until the limit resets. Once the "Using AI Credits"
-  // card replaces the notice, focus follows it so it is not lost with the
-  // notice. The flag is set before the switch because the card can render
-  // before the switch's promise settles. The tab takes the new model before
-  // the store's settings write settles, so for that one round trip the notice
-  // can show its provider choice for the now-routable model; routing is
-  // written as soon as the switch resolves and the card replaces it.
   const pendingCardFocusRef = useRef(false);
   const handleContinueOnCreditsModel =
     useCallback(async (): Promise<CreditsModelSwitchResult> => {
-      // The catalog can change between render and click (CAN-4900).
       if (!worktreeChatTarget || !creditsTargetRoutable) return 'switch-failed';
       pendingCardFocusRef.current = true;
       const result = await continueOnCreditsModel({
@@ -5925,8 +5530,6 @@ function ChatInputContent({
       )
       ?.focus();
   }, [aiCreditsCardVisible]);
-  // A later card for another chat, or after the limit is dismissed, must not
-  // take focus.
   const worktreeChatTargetKey = worktreeChatTarget
     ? `${worktreeChatTarget.projectId}/${worktreeChatTarget.worktreeId}/${worktreeChatTarget.chatId}`
     : null;
@@ -5938,14 +5541,6 @@ function ChatInputContent({
     pendingCardFocusRef.current = false;
   }, [worktreeChatTargetKey]);
 
-  // Empty-completion recovery (CAN-2307). Main flags a turn the provider
-  // reported as complete while producing no visible output, and clears the
-  // flag itself once late output reconciles the same turn or a new turn
-  // starts — so neither action below has to retire the notice, and nothing
-  // here ever fires without a click.
-  // Reassembled from the composer view's three flat fields — see the note on
-  // `ActiveComposerView.emptyCompletionTurnUserMessageId` for why they travel
-  // flat and are only made into an object here.
   const emptyCompletionTurnId = tab?.emptyCompletionTurnUserMessageId;
   const stoppedTurnResumeUserMessageId = tab?.stoppedTurnResumeUserMessageId;
   const [turnLimitResumeBusy, setTurnLimitResumeBusy] = useState(false);
@@ -5982,23 +5577,19 @@ function ChatInputContent({
     }
   }, [sendMessage, sessionChatTarget]);
 
-  // Choosing AI Credits from the usage-limit banner continues the interrupted
-  // turn (CAN-4756). The "Using AI Credits" card offers the same send as
-  // Continue while the interruption is unanswered: after credits arrive from
-  // Buy AI Credits (routing only) or after a failed send.
   const {
     resume: resumeInterruptedTurnOnAiCredits,
     busy: continueOnAiCreditsBusy,
     error: continueOnAiCreditsError,
     pending: interruptedTurnPending,
   } = useResumeInterruptedTurnOnAiCredits(sessionChatTarget);
-  const handleContinueOnAiCredits = useCallback((): void => {
-    void resumeInterruptedTurnOnAiCredits();
-  }, [resumeInterruptedTurnOnAiCredits]);
+  const handleContinueOnAiCredits = useCallback(
+    (owner?: number): void => {
+      void resumeInterruptedTurnOnAiCredits(owner);
+    },
+    [resumeInterruptedTurnOnAiCredits],
+  );
 
-  // Provider choice (CAN-6860): what the recovery notices offer in place of a
-  // purchase. One context for both composer notices; each adds the credits
-  // purchase facts from its own coverage read.
   const providerChoiceModelDefaults = useChatStore((s) => s.modelDefaults);
   const providerChoiceProjectId = (targetOverride ?? selectedWorktree)
     ?.projectId;
@@ -6030,7 +5621,6 @@ function ChatInputContent({
       models.find((id) => id === 'antigravity:gemini-4-neon') ??
       models[0]
     );
-    // The native catalog and policy are read through the model facts version.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     antigravityRecoveryAvailable,
@@ -6041,27 +5631,13 @@ function ChatInputContent({
     providerChoiceProjectId,
     recoveryWorkOwner,
   ]);
-  // A usage limit is the account's, not the chat's: a limit another chat
-  // reached, or one this chat's banner no longer shows, still holds until it
-  // resets, so the list never offers a provider that is still limited.
   const usageLimitByChat = useAiCreditsBannerStore((s) => s.usageLimitByChat);
-  // The AI gateway row: present when gateway setup is available here, ready
-  // once this computer holds the key and the gateway has a sendable model.
   const providerChoiceGateway = useDesktopAiGatewayEntry();
   const providerChoiceGatewaySwitch = useMemo(
     () => personalGatewaySwitch(),
-    // Re-derive when the gateway catalog or lane facts change; React can't
-    // see either.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [modelFactsVersion, laneFactsVersion],
   );
-  // Each source's own route for this chat's model under another spelling (a
-  // gateway slug for a native model, or a native id for a gateway slug), so
-  // its row can stay on the chat's model and dispatch that route. Its own
-  // memo, keyed on everything it reads, so nothing runs per render or
-  // keystroke; the gateway's model list is built only here. An Agent chat
-  // never matches: a plain route would drop the Agent's instructions, the
-  // same guard the credits switch has.
   const providerChoiceEquivalents = useMemo((): {
     readonly gateway?: ChatModel;
     readonly native: Partial<Record<'claude' | 'codex', ChatModel>>;
@@ -6074,8 +5650,6 @@ function ChatInputContent({
       modelForBilling,
       personalGatewaySendableModels().map(toCandidate),
     )?.id;
-    // A native model already runs on its own login (`runsTargetModel`);
-    // only a chat on a gateway route looks for a native equivalent.
     const onGatewayRoute =
       isGatewayOnlyModel(modelForBilling) ||
       resolveGatewayModelEntry(modelForBilling)?.origin === 'org-gateway';
@@ -6090,8 +5664,6 @@ function ChatInputContent({
       }
     }
     return { ...(gateway !== undefined ? { gateway } : {}), native };
-    // Re-derive when the catalogs, policy or lane facts change; React can't
-    // see them.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasBannerTarget, modelForBilling, modelFactsVersion, laneFactsVersion]);
   const providerChoiceContext = useMemo<
@@ -6102,19 +5674,10 @@ function ChatInputContent({
       id,
       label: getModelDisplayName(id),
     });
-    // The chat's selected provider is its current source. The No billing
-    // source notice clears it: nothing pays for that chat, so its list names
-    // no current row and the notice reads "Choose provider".
-    const current: ProviderSourceId | null =
-      billingResolution.framework === 'ai-credits'
-        ? 'credits'
-        : billingProvider === 'claude' ||
-            billingProvider === 'codex' ||
-            billingProvider === 'antigravity'
-          ? billingProvider
-          : null;
-    // A started chat changes provider only in place, where main allows the
-    // pair and nothing blocks the hand-over (`canSwitchChatProvider`).
+    const current: ProviderSourceId | null = shownPayer(
+      { framework: billingResolution.framework },
+      billingProvider,
+    ).current;
     const providerSwitchBlockedReason = (
       provider: AgentProviderType,
     ): string | undefined => {
@@ -6129,12 +5692,6 @@ function ChatInputContent({
       }
       return describeLockedProviderReason(lockedProvider, provider);
     };
-    // The switch onto the default credits model keeps the guards the earlier
-    // "Continue on <credits model>" had: an Agent is never switched (the plain
-    // credits model would drop its instructions), and a worktree chat's
-    // switch writes Codex session routing without the switch dialog, so it
-    // needs a Codex chat. Elsewhere the switch dialog applies, so it needs a
-    // provider change the chat allows.
     const creditsSwitchOffered =
       creditsTargetRoutable &&
       !isAgentModel(modelForBilling) &&
@@ -6143,18 +5700,12 @@ function ChatInputContent({
         : providerSwitchBlockedReason(
             getProviderForModel(DEFAULT_CREDITS_CODEX_MODEL) ?? 'codex',
           ) === undefined);
-    // Outside worktree chats, moving onto credits is the per-chat billing
-    // choice, so it honors the billing toggle's lock.
-    // The signed-out `off` lock (CAN-7062) is the one lock whose remedy is
-    // choosing credits here, so it never blocks the credits row.
     const creditsUseBlockedReason =
       worktreeChatTarget === null &&
       billingControl?.disabled === true &&
       billingResolution.lockKind !== 'no-billing-source'
         ? (billingControl.lockedReason ?? 'Start a new chat to change billing.')
         : undefined;
-    // A chat on a Personal gateway model bills that gateway, not a
-    // subscription or credits.
     const gatewayEntry = resolveGatewayModelEntry(modelForBilling);
     const chatOnGateway =
       providerChoiceGateway !== null &&
@@ -6165,9 +5716,6 @@ function ChatInputContent({
       providerChoiceGatewayModel !== undefined
         ? getProviderForModel(providerChoiceGatewayModel)
         : undefined;
-    // The gateway's route for this chat's model, judged for the provider
-    // that route runs on: a blocked one is dropped, and the row falls back
-    // to the default model with that model's blocked reason, as before.
     const gatewayEquivalentCandidate = chatOnGateway
       ? undefined
       : providerChoiceEquivalents.gateway;
@@ -6265,15 +5813,11 @@ function ChatInputContent({
       onUse: async (row): Promise<boolean> => {
         if (row.source === 'credits') {
           if (row.outcome.kind === 'switch-model') {
-            // Routing is written only once the model change is accepted
-            // (`continueOnCreditsModel`); a cancelled switch writes nothing.
             if (worktreeChatTarget) {
               return (await handleContinueOnCreditsModel()) === 'switched';
             }
             return handleRecoveryCommit(row.outcome.target.id, 'ai-credits');
           }
-          // Same model: today's "Just this chat" on worktree chats, the
-          // per-chat billing choice elsewhere, then resend what stopped.
           if (!chooseCreditsForThisChat()) return false;
           if (sessionChatTarget !== null && interruptedTurnPending) {
             handleContinueOnAiCredits();
@@ -6281,12 +5825,6 @@ function ChatInputContent({
           return true;
         }
         if (row.source === 'gateway') {
-          // The gateway pays for its own models: the switch carries no
-          // billing choice, exactly as picking the model in the picker does.
-          // A same-model row with a `route` runs the gateway's own id for
-          // the chat's model; the resolver sets `route` on every matched
-          // gateway row, even one under the chat's own id. Without a route
-          // the chat already runs on the gateway, so there is nothing to do.
           if (row.outcome.kind === 'switch-model') {
             return handleRecoveryCommit(row.outcome.target.id);
           }
@@ -6370,15 +5908,12 @@ function ChatInputContent({
     ],
   );
   const [emptyCompletionBusy, setEmptyCompletionBusy] = useState(false);
-  // Closed per empty turn: the next empty turn has a new id and shows again.
   const [dismissedEmptyCompletionTurnId, setDismissedEmptyCompletionTurnId] =
     useState<string | null>(null);
   const [emptyCompletionError, setEmptyCompletionError] = useState<
     string | null
   >(null);
 
-  // A new empty turn is a new problem; carrying the previous attempt's failure
-  // line onto it would describe something that did not happen.
   useEffect(() => {
     setEmptyCompletionError(null);
   }, [emptyCompletionTurnId]);
@@ -6394,12 +5929,9 @@ function ChatInputContent({
       }
       setEmptyCompletionBusy(true);
       setEmptyCompletionError(null);
-      // The press is the intent: a paired chat's resend carries its fence.
       const pairedFence = mintFenceTokenFor(sessionChatTarget.projectId);
       try {
         if (mode === 'resume') {
-          // The same session, nudged. The agent reads its own history first,
-          // so whatever already ran is not issued a second time.
           await sendMessage(
             EMPTY_COMPLETION_RESUME_PROMPT,
             undefined,
@@ -6409,15 +5941,12 @@ function ChatInputContent({
           );
           return;
         }
-        // Read the prompt off the live store rather than the composer view:
-        // the transcript may have grown since this render, and the turn's own
-        // user message is the only correct source for a re-send.
         const key = `${sessionChatTarget.projectId}/${sessionChatTarget.worktreeId}`;
         const recoveryTab = useChatStore
           .getState()
-          .worktreeChats[
-            key
-          ]?.tabs.find((candidate) => candidate.id === sessionChatTarget.chatId);
+          .worktreeChats[key]?.tabs.find(
+            (candidate) => candidate.id === sessionChatTarget.chatId,
+          );
         const prompt = buildEmptyCompletionRetryPrompt(
           recoveryTab?.messages ?? [],
           emptyCompletionTurnId,
@@ -6463,31 +5992,21 @@ function ChatInputContent({
     ],
   );
 
-  // The notice's Resume click (CAN-7483). The interrupted account's usage,
-  // never the prompt, decides: a missing reset is not proof the limit
-  // cleared, so the click sends only when a fresh read for this interruption
-  // shows usage clear, and otherwise schedules a usage check or explains why
-  // it can't wait.
   const handleScheduleResume = useCallback(async (): Promise<void> => {
     if (!sessionChatTarget || !usageLimitBanner) return;
     if (scheduleResumeInFlightRef.current) return;
     if (usageLimitResumeInterruptionReadingRef.current) return;
     const provider = usageLimitBanner.provider;
     if (provider !== 'claude' && provider !== 'codex') return;
+    const owner = localSendOwner(sessionChatTarget.projectId);
     const identity = usageLimitResumeIdentityRef.current;
     const bannerKey = chatBannerKey(sessionChatTarget);
-    // The notice this click acts on, by its interrupted turn, and what it
-    // offered when pressed (CAN-8555 I3).
     const clickedNotice: UsageLimitNoticeIdentity | undefined =
       useAiCreditsBannerStore.getState().usageLimitByChat[bannerKey];
     const clickedOffer = usageLimitNoticeOfferRef.current;
     const clickedMount = usageLimitClickMountRef.current;
-    // Checked after every await: this composer is still mounted and still
-    // shows this chat's notice with the same offer, so a late reply never
-    // clears or speaks for a newer interruption, a mode or provider change
-    // never turns a click that offered guidance into a send, and an unmounted
-    // composer sends and sets nothing (CAN-8555 I3).
     const stillCurrent = (): boolean =>
+      ownsLocalSend(owner) &&
       identity !== null &&
       usageLimitResumeIdentityRef.current === identity &&
       isSameUsageLimitClickDecision(
@@ -6499,9 +6018,6 @@ function ChatInputContent({
         },
         { notice: clickedNotice, offer: clickedOffer, mount: clickedMount },
       );
-    // The click acts only on the interruption the notice showed when it was
-    // pressed (CAN-8413). Both record reads must still find that one; a
-    // newer interruption, even on the same provider and reset, is refused.
     const shown = usageLimitResumeInterruptionRef.current;
     scheduleResumeInFlightRef.current = true;
     setScheduleResumeInFlight(true);
@@ -6514,17 +6030,10 @@ function ChatInputContent({
       chatId: sessionChatTarget.chatId,
     };
     let creating = false;
-    // An Orchestrator or Bot chat's Resume queues behind a running turn
-    // (CAN-8555), so a running turn, which hides the record from the read,
-    // doesn't stop it: it sends the interruption the notice showed, and main
-    // decides to start, queue or refuse it, or creates the usage check bound
-    // to it (CAN-8505).
     const queuesBehindTurn = usageLimitResumeQueuesBehindTurn(
       target,
       clickedOffer,
     );
-    // False once a read stops the click: busy while a worktree chat's turn
-    // runs, which hides the record, or replaced by a newer interruption.
     const readStillShown = (
       read: UsageLimitResumeInterruption | undefined,
     ): boolean => {
@@ -6539,8 +6048,6 @@ function ChatInputContent({
       if (reply === 'busy')
         setScheduleResumeStatus(USAGE_LIMIT_RESUME_COPY.busy);
       else {
-        // Show the current one, so a deliberate second click acts on it
-        // once its own notice shows; under this notice it stays stale.
         setUsageLimitResumeInterruption(read);
         setScheduleResumeError(USAGE_LIMIT_RESUME_COPY.scheduleFailed);
       }
@@ -6550,11 +6057,7 @@ function ChatInputContent({
       const read = await readUsageLimitResumeInterruption(provider, target);
       if (!stillCurrent()) return;
       if (!readStillShown(read)) return;
-      // The read hid a running chat's record only where the click queues
-      // behind the turn, so the shown interruption stands for it.
       const interruption = read ?? shown;
-      // A failed read is not evidence of anything, so it never stands in
-      // for the cached usage.
       const usage = await refreshProviderUsageSnapshot(provider).catch(
         (error: unknown) => {
           reportClientAppError(error);
@@ -6563,7 +6066,6 @@ function ChatInputContent({
       );
       const refreshFailed = usage === undefined;
       if (!stillCurrent()) return;
-      // The interruption must not have moved on while usage was read.
       const confirmed = interruption
         ? await readUsageLimitResumeInterruption(provider, target)
         : undefined;
@@ -6577,12 +6079,6 @@ function ChatInputContent({
           .resetsAt,
         now: Date.now(),
       });
-      // An Orchestrator or Bot chat goes on to the send below with usage read
-      // clear (CAN-8555), or to its usage check otherwise (CAN-8505). When
-      // usage can't be checked it sends and schedules nothing and says only
-      // what the app confirmed: a known reset is still ahead, or it couldn't
-      // confirm the reset. A terminal-interface chat takes its prompt in the
-      // terminal, so its Resume only asks for a message (CAN-8555).
       const reply = usageLimitResumeClickReply(
         target,
         plan,
@@ -6606,19 +6102,12 @@ function ChatInputContent({
         );
         return;
       }
-      // Narrows the plan: `explain` always has a reply above.
       if (plan.kind === 'explain') return;
-      // Re-find a pending resume against the freshest store snapshot before
-      // sending or creating, so a second surface can't double it.
       if (findResumeAutomation(useAutomationsStore.getState().activities)) {
         return;
       }
       if (plan.kind === 'resume') {
         if (!interruption) return;
-        // The trusted resume entry derives the prompt, records it as sent
-        // automatically, and checks usage again before it sends. It is an
-        // ordinary send: it starts now or queues behind a running turn, and
-        // only the notice this click answered clears (CAN-8555).
         const sent = await sendUsageLimitResume({
           target,
           interruption,
@@ -6628,36 +6117,43 @@ function ChatInputContent({
           stillCurrent,
         });
         if (sent.kind === 'refused') {
-          // Nothing was sent, and the notice stays with its guidance.
           if (sent.reply.kind === 'status')
             setScheduleResumeStatus(sent.reply.text);
           else setScheduleResumeError(sent.reply.text);
         }
         return;
       }
-      // If the last turn was just the user's message hitting the usage limit
-      // before the agent did anything, resume by re-sending that message;
-      // otherwise fall back to the plain "Continue" nudge.
       const key = `${target.projectId}/${target.worktreeId}`;
       const resumeTab = useChatStore
         .getState()
-        .worktreeChats[
-          key
-        ]?.tabs.find((candidate) => candidate.id === target.chatId);
+        .worktreeChats[key]?.tabs.find(
+          (candidate) => candidate.id === target.chatId,
+        );
       if (!interruption) return;
       creating = true;
-      // An Orchestrator or Bot chat gets the usage check bound to its
-      // interruption, at a known reset too (CAN-8505).
-      const response = await createAutomationActivity(
-        usageLimitResumeScheduleRequest({
+      const composerOwner =
+        owner === undefined ? undefined : await resolveSendIdentity(owner);
+      if (!stillCurrent()) return;
+      if (composerOwner === null) {
+        setScheduleResumeError(USAGE_LIMIT_RESUME_COPY.scheduleFailed);
+        return;
+      }
+      const response = await createAutomationActivity({
+        composerOwner,
+        ...usageLimitResumeScheduleRequest({
           target,
           plan,
           interruption,
           providerName,
-          prompt: computeUsageLimitResumePrompt(resumeTab?.messages ?? []),
+          prompt: computeUsageLimitResumePrompt(
+            messagesForRecall(
+              resumeTab?.messages ?? [],
+              resumeTab?.pendingUserMessages,
+            ),
+          ),
           displayFields: buildWorktreeSessionDisplayFields(),
         }),
-      );
+      });
       if (!response.ok && stillCurrent()) {
         setScheduleResumeError(USAGE_LIMIT_RESUME_COPY.scheduleFailed);
       }
@@ -6684,8 +6180,6 @@ function ChatInputContent({
     useChatStore,
   ]);
 
-  // Cancel resume, for a timed resume and a usage check alike. Deleting the
-  // schedule is the only cancellation; dismissing the notice is not.
   const handleCancelResume = useCallback(async (): Promise<void> => {
     if (scheduleResumeInFlightRef.current) return;
     const pending = findResumeAutomation(
@@ -6725,23 +6219,17 @@ function ChatInputContent({
     }
   }, [deleteAutomationActivity, findResumeAutomation]);
 
-  // Schedule button + pill are offered on live persisted-session composers and
-  // on queued-message inline editors when the parent chat surface enables it.
   const showScheduleControls =
     supportsScheduledSends &&
     !isTerminalMode &&
     (isEditingQueued
       ? editingState.scheduleEnabled === true
       : sessionChatTarget !== null);
-  // Unsupported account-harness drafts remain clearable without exposing
-  // schedule editing.
   const showScheduledSendDraft =
     showScheduleControls || (nativeSessionComposer && isAccountHarness);
   const scheduledSendDraft = isEditingQueued
     ? editingScheduledSendDraft
     : (tab?.scheduledSendDraft ?? null);
-  // Send creates a one-time schedule instead of sending now, as handleSend
-  // decides: a staged schedule on a live chat, outside queued-message edits.
   const sendSchedules =
     !isEditingQueued &&
     tab?.scheduledSendDraft?.runAt !== undefined &&
@@ -6773,10 +6261,6 @@ function ChatInputContent({
     [isEditingQueued, sessionChatTarget, setScheduledSendDraft],
   );
 
-  // A cloud chat's files upload to this composer's chat as they are attached
-  // (CAN-6175 R6); nothing reads them from a path. Files left out say why
-  // beside the composer, as the web composer does. A staged Cowork file that
-  // could not be published at submit says so here too (CAN-9371).
   const [attachmentProblems, setAttachmentProblems] = useState<
     readonly string[]
   >(NO_ATTACHMENT_PROBLEMS);
@@ -6798,17 +6282,30 @@ function ChatInputContent({
       draftSubmission: DraftAttachmentSubmission | null,
       submittedRevision: number,
       liveRevertAttachment: string | undefined,
+      localAccountEpoch: number | undefined,
+      submittedDraft: Descendant[] | undefined,
+      markDispatched: () => void,
+      takeDisplaced: () => void,
     ): Promise<void> => {
       if (!sessionChatTarget) return;
+      const current = (): boolean => ownsLocalSend(localAccountEpoch);
+      const composerOwner =
+        localAccountEpoch === undefined
+          ? undefined
+          : useWorkspaceContextStore.getState().identityGeneration;
+      if (!current() || composerOwner === null) return;
       const scheduleTargetKey = composerRecoveryKey(sessionChatTarget);
       const showingSubmittedChat = (): boolean =>
+        current() &&
         recoveryContextRef.current.key === scheduleTargetKey &&
         draftSubmission?.isCurrentDraft() !== false;
       const restoreTiles = (tiles: readonly AttachmentMeta[] | null): void => {
-        if (tiles && tiles.length > 0)
+        if (current() && tiles && tiles.length > 0) {
+          rememberReturnedInputs(localAccountEpoch, tiles);
           useChatStore
             .getState()
             .addPendingAttachments([...tiles], sessionChatTarget);
+        }
       };
       const restoreBeforeSchedule = async (): Promise<void> => {
         if (draftSubmission)
@@ -6847,7 +6344,9 @@ function ChatInputContent({
           return;
         }
         try {
+          if (!current()) return;
           scheduledAttachments = await draftSubmission.promote();
+          if (!current()) return;
         } catch (error) {
           reportClientAppError(error, {
             source: 'chat_input.draft_attachment_promote',
@@ -6884,7 +6383,9 @@ function ChatInputContent({
       let response: Awaited<ReturnType<typeof createAutomationActivity>>;
       let scheduleInvoked = false;
       try {
+        if (!current()) return;
         const request: Parameters<typeof createAutomationActivity>[0] = {
+          composerOwner,
           name: 'Scheduled message',
           schedule: { kind: 'one_time', runAt: runAtIso, timezone: 'local' },
           action: {
@@ -6906,8 +6407,11 @@ function ChatInputContent({
           },
         };
         scheduleInvoked = true;
+        markDispatched();
         response = await createAutomationActivity(request);
+        if (!current()) return;
       } catch (error) {
+        if (!current()) return;
         if (scheduleInvoked) {
           if (draftSubmission) restoreTiles(draftSubmission.settleAmbiguous());
         } else {
@@ -6916,26 +6420,28 @@ function ChatInputContent({
         throw error;
       }
       if (!response.ok) {
-        // Keep editor content, attachments, and schedule intact on failure.
         if (draftSubmission) restoreTiles(draftSubmission.settleAmbiguous());
         if (!draftSubmission || showingSubmittedChat())
           setScheduleSendError('Could not schedule message.');
         return;
       }
       draftSubmission?.settleAccepted();
-      // Success: clear editor draft, attachments, the synthetic revert
-      // attachment, and the staged schedule — never sending immediately.
+      takeDisplaced();
       if (draftSubmission?.isCurrentDraft() === false) return;
       if (
-        !draftSubmission ||
-        (showingSubmittedChat() &&
-          draftRevisionRef.current === submittedRevision)
+        showingSubmittedChat() &&
+        draftRevisionRef.current === submittedRevision
       ) {
-        dictationInputModeRef.current = 'typed';
+        const recalled = messageHistoryNavigationRef.current;
+        dictationInputModeRef.current = recalled?.draftInputMode ?? 'typed';
         messageHistoryNavigationRef.current = null;
-        resetEditor(editor);
-        setValue(createEmptyValue());
-        if (tabId) useChatStore.getState().clearTabDraft(tabId);
+        installDraft(recalled?.draft);
+        if (tabId && !recalled) useChatStore.getState().clearTabDraft(tabId);
+      } else if (submittedDraft) {
+        takeSentChatDraft({
+          tabId: sessionChatTarget.chatId,
+          sent: submittedDraft,
+        });
       }
       const chatStore = useChatStore.getState();
       if (draftSubmission) {
@@ -6950,7 +6456,10 @@ function ChatInputContent({
         if (liveTab?.scheduledSendDraft?.runAt === runAtIso)
           void chatStore.setScheduledSendDraft(null, sessionChatTarget);
       } else {
-        chatStore.clearScheduledSendComposerState(sessionChatTarget);
+        chatStore.clearScheduledSendComposerState(sessionChatTarget, {
+          attachments: pendingAttachments,
+          revertAttachmentPath,
+        });
       }
       for (const selectionId of stagedSelectionIds) {
         chatStore.removePendingEditorSelection(
@@ -6963,7 +6472,7 @@ function ChatInputContent({
       buildWorktreeSessionDisplayFields,
       showDraftPromotionProblem,
       createAutomationActivity,
-      editor,
+      installDraft,
       modelChangeKey,
       pendingAttachments,
       resolveSubmissionFileRepos,
@@ -6976,8 +6485,6 @@ function ChatInputContent({
     ],
   );
 
-  // Mirror the schedule-modal open state into the store so the App Advisor
-  // current-UI snapshot can report it on the active chat. Cleared on unmount.
   useEffect(() => {
     useChatStore
       .getState()
@@ -6991,16 +6498,10 @@ function ChatInputContent({
     setValue(structuredClone(editor.children));
   }, [editor]);
 
-  // Live composer-content signal (CAN-1809): report emptiness flips so
-  // empty-state affordances (suggested prompts) hide while a draft is in
-  // progress. Cleared on unmount / tab change so stale tabs never read as
-  // "has text".
   const composerSignalTabId = tab?.id ?? null;
   const hadComposerTextRef = useRef(false);
   useEffect(() => {
     if (composerSignalTabId === null) return;
-    // Serialized emptiness: a draft holding only file-reference pills has no
-    // plain text but is still content the user typed into the composer.
     const serialized = serializeEditorValue(editor.children);
     const hasText =
       serialized.text.trim().length > 0 || serialized.fileReferences.length > 0;
@@ -7075,6 +6576,18 @@ function ChatInputContent({
       selectHistoryBoundary,
       syncEditorValue,
     ],
+  );
+
+  useLayoutEffect(
+    () =>
+      useWorkspaceContextStore.subscribe((next, previous) => {
+        if (next.accountEpoch === previous.accountEpoch) return;
+        const history = messageHistoryNavigationRef.current;
+        if (!history || history.tabId !== tabId) return;
+        messageHistoryNavigationRef.current = null;
+        installDraft(history.draft);
+      }),
+    [tabId, installDraft],
   );
 
   const handleMessageHistoryKeyDown = useCallback(
@@ -7175,14 +6688,52 @@ function ChatInputContent({
 
   const { voiceSupported, voiceEnabledPref } = useVoiceDictationGate();
 
-  // `dictationInputMode` tracks whether the next send was authored by the mic —
-  // flips to 'voice' when the provider commits a final transcript, and back to
-  // 'typed' on any keyboard input or after a send.
   const dictationInputModeRef = useRef<'typed' | 'voice'>('typed');
-  const voiceTarget = useMemo(() => createSlateVoiceTarget(editor), [editor]);
-  // Reported like `chat:message_send` (see `trackChatComposerSend`): workspace
-  // chat, standalone chat or App Advisor. Nothing for the Pipeline Editor, or
-  // for a composer with its own send handler (dev pages and previews).
+  const voiceTarget = useMemo(() => {
+    const target = createSlateVoiceTarget(editor);
+    return {
+      ...target,
+      commitFinal(text: string): void {
+        const shown = structuredClone(editor.children);
+        target.commitFinal(text);
+        if (!tabId || isEditingQueued) return;
+        const owner = localSendOwner(
+          targetOverride?.projectId ?? selectedWorktree?.projectId ?? '',
+        );
+        if (owner === undefined) return;
+        const recalled = messageHistoryNavigationRef.current;
+        const stash = recalled?.tabId === tabId ? recalled.draft : undefined;
+        if (stash) {
+          holdDisplacedReturn(tabId, stash);
+          messageHistoryNavigationRef.current = null;
+        }
+        const typed = stash === undefined && draftHasContent(shown);
+        const kept =
+          typed && !hasOwnedDraft(tabId)
+            ? preserveOrdinaryDraft(
+                tabId,
+                shown,
+                useChatStore.getState().tabDrafts[tabId],
+              )
+            : 'kept';
+        const saved = rememberReturnedDraft(tabId, owner, editor.children, {
+          prior: stash ?? shown,
+          includesPrior: typed,
+        });
+        if (kept !== 'kept' && saved === 'saved') cancelChatDraftWrite(tabId);
+        useChatStore
+          .getState()
+          .saveTabDraft(tabId, structuredClone(editor.children));
+      },
+    };
+  }, [
+    editor,
+    tabId,
+    isEditingQueued,
+    targetOverride?.projectId,
+    selectedWorktree?.projectId,
+    useChatStore,
+  ]);
   const voiceTelemetryProjectId = onSendMessage
     ? undefined
     : (targetOverride?.projectId ?? selectedWorktree?.projectId);
@@ -7192,7 +6743,6 @@ function ChatInputContent({
     telemetrySurface: voiceTelemetryProjectId
       ? chatMessageSendSurfaceForProject(voiceTelemetryProjectId)
       : null,
-    // With no chat to return to, the error modal explains the download.
     ...(cancelShortcutChatKey === null
       ? {}
       : { speechModelOffer: { destinationKey: cancelShortcutChatKey } }),
@@ -7200,16 +6750,11 @@ function ChatInputContent({
       if (shouldMarkFinalTranscriptAsVoiceInput(transcribed)) {
         dictationInputModeRef.current = 'voice';
       }
-      // Final transcript changes the editor content — sync our local value.
       setValue(structuredClone(editor.children));
       focusEditor(editor);
     },
   });
   const voiceAvailable = voiceSupported && voiceEnabledPref;
-  // With no speech model, the mic downloads it in the recording row, then
-  // starts the take (CAN-7341). The mic's own disabled conditions end what
-  // it started, and so does a chat that turns read-only, which hides the mic
-  // and the recording row.
   const speechModelPrompt = useSpeechModelPrompt({
     voice,
     enabled: voiceAvailable && !isTerminalMode && !sandbox && !readOnly,
@@ -7238,14 +6783,6 @@ function ChatInputContent({
     );
   }, []);
 
-  // Terminal mode bypasses the chat queue: it spawns a fresh PTY and writes
-  // the command directly, regardless of whether the agent is currently
-  // streaming. After the editor resets, `isTerminalMode` flips back to false,
-  // so the composer naturally returns to the streaming-aware UI (queue button
-  // / queue placeholder if still streaming, normal send otherwise). A script
-  // picked from the `!` typeahead runs its full body in its own repository and
-  // package directory; a raw command runs its first line where the composer
-  // points. Composer sends always start a new terminal.
   const canopyClient = useCanopyClient();
   runTerminalCommandRef.current = async (command: string): Promise<void> => {
     if (!slashCommandTarget) {
@@ -7256,9 +6793,6 @@ function ChatInputContent({
     const repoId =
       submission.kind === 'script' ? submission.selectedRepoId : selectedRepoId;
     const { cols, rows } = estimateTerminalSpawnSize();
-    // Surface the terminal in the panel grid: expand it if collapsed, or
-    // create a terminal panel (lower drawer) when none is open, so the
-    // spawned command is actually visible.
     const host = desktopTerminalRunHost({
       projectId,
       worktreeId,
@@ -7295,14 +6829,9 @@ function ChatInputContent({
   };
   const sendTerminalCommand = terminalMode.send;
   const handleSendTerminalCommand = useCallback(async (): Promise<void> => {
-    // A failure keeps the command in the box with the error in the mode
-    // label's place; nothing is retried.
     await sendTerminalCommand();
   }, [sendTerminalCommand]);
 
-  // Distinct drafts may be submitted while the previous send is awaiting
-  // main-process admission. Keep their order without letting a repeated Enter
-  // submit the same draft twice.
   const submittingDraftRevisionsRef = useRef(new Set<number>());
   const pendingSendRef = useRef<Promise<void>>(Promise.resolve());
   const draftRevisionRef = useRef(0);
@@ -7310,20 +6839,9 @@ function ChatInputContent({
     new WeakSet<(typeof editor.operations)[number]>(),
   );
 
-  /**
-   * Enable plugins for this chat the way the Plugins picker does: persist the
-   * merged selections through `chat:update-plugins` (materializing a Codex
-   * thread when needed) and mirror the response into the store. Shared by the
-   * composer menu's plugin rows and by send, which re-enables any mentioned
-   * plugin the user removed after dropping its pill. Resolves `false` on
-   * failure after surfacing a toast; callers decide whether to continue.
-   */
   const enablePluginsForChat = useCallback(
     async (refs: ChatTabPluginSelections['pluginRefs']): Promise<boolean> => {
       if (refs.length === 0) return true;
-      // Not `watcherDestination`: that one is null for cowork chats by
-      // design (they receive no watchers), but they do carry plugin
-      // selections and must enable mentions like any other chat.
       const destination =
         targetOverride ??
         (selectedWorktree && tabId
@@ -7334,7 +6852,6 @@ function ChatInputContent({
             }
           : null);
       if (!destination) return false;
-      // The local core holds no cloud chat's selection; its catalog does.
       if (isWebCoreScope(destination.projectId)) return true;
       return queueDesktopTryItSelectionUpdate(
         destination,
@@ -7350,9 +6867,6 @@ function ChatInputContent({
             currentTab.pendingInitialCreation
           )
             return false;
-          // Merge into the tab's LIVE selections, not a render-time snapshot: a
-          // second pick while the first round-trip is in flight must not drop
-          // the first plugin.
           const next = unionPluginSelections(
             currentTab.pluginSelections ?? createEmptySelections(),
             {
@@ -7368,7 +6882,9 @@ function ChatInputContent({
                 .getState()
                 .worktreeChats[
                   `${destination.projectId}/${destination.worktreeId}`
-                ]?.tabs.find((candidate) => candidate.id === destination.chatId);
+                ]?.tabs.find(
+                  (candidate) => candidate.id === destination.chatId,
+                );
               return saveChatPluginSelections({
                 ...destination,
                 pluginSelections,
@@ -7396,12 +6912,11 @@ function ChatInputContent({
             );
             return true;
           } catch (error) {
-            addToast(
-              'Could not enable this plugin. Please try again.',
-              'error',
-              undefined,
-              { caught: error },
-            );
+            raiseActionFailure(chatFailurePlace(destination), {
+              source: 'chat-enable-plugin',
+              message: "Couldn't turn on this plugin. Try again.",
+              caught: error,
+            });
             return false;
           }
         },
@@ -7415,17 +6930,12 @@ function ChatInputContent({
       thinkingHarness,
       selectedRepoId,
       setPluginSelections,
-      addToast,
     ],
   );
 
-  // A cloud chat's attachments upload before they join the message, so it
-  // waits for them, as the web composer does (CAN-6175 R6).
   const [cloudUploadsByTab, setCloudUploadsByTab] = useState<
     Readonly<Record<string, number>>
   >({});
-  // Also uploads this composer didn't start, such as a deleted chat's files
-  // attaching again to a new one (CAN-6614).
   const sharedCloudUploading = useCloudChatUploading(
     webCoreProjectId !== undefined &&
       composerWorktreeId !== undefined &&
@@ -7440,43 +6950,103 @@ function ChatInputContent({
   const cloudUploading =
     sharedCloudUploading ||
     (tabId !== undefined && (cloudUploadsByTab[tabId] ?? 0) > 0);
-  // Send is offered for typed text or, from the live composer, attached
-  // files alone; handleSend applies the same rule to the live store.
   const draftHasSendableContent = composerHasSendableContent({
     text: serializedDraft.text,
     attachmentCount: pendingAttachments.length,
     attachmentsCarried:
       !isEditingQueued && !isTerminalMode && !tab?.scheduledSendDraft?.runAt,
   });
-  // A cloud task deleted on another device takes no message; its notice
-  // offers a new chat with the draft instead (CAN-6614).
   const cloudChatDeleted = useCloudChatDeleted(
     webCoreProjectId,
     composerWorktreeId,
     tabId,
   );
 
-  // Which key sent this press: Enter (and Send) the way the person's setting
-  // says while a turn runs, ⌘↵ the other way. Read once, then reset.
   const nextSendWayRef = useRef<RunningTurnSendWay>('enter');
-  const handleSend = useCallback(() => {
+  const ownPress = useCallback(
+    (owner: number, waiting: boolean): (() => boolean) | undefined => {
+      if (!tabId || editingState || sandbox) return undefined;
+      const selection =
+        targetOverride ?? activeChatSelection(useChatStore.getState());
+      if (!selection) return undefined;
+      const target = { ...selection, chatId: tabId };
+      const current = ownSubmittedInputs(
+        target,
+        owner,
+        composerTabIsPrimary === true &&
+          botsEnabled &&
+          customBotIdForProject(target.projectId) !== null,
+      );
+      if (
+        !messageHistoryNavigationRef.current &&
+        draftHasContent(editor.children)
+      ) {
+        const content = structuredClone(editor.children);
+        ownPressedDraft(tabId, owner, content, waiting, loadedDraft.current);
+        loadedDraft.current = undefined;
+        if (waiting) useChatStore.getState().saveTabDraft(tabId, content);
+        else
+          useChatStore.setState((state) => ({
+            tabDrafts: { ...state.tabDrafts, [tabId]: content },
+          }));
+      }
+      return current;
+    },
+    [
+      tabId,
+      editingState,
+      sandbox,
+      targetOverride,
+      useChatStore,
+      composerTabIsPrimary,
+      botsEnabled,
+      editor,
+    ],
+  );
+
+  const sendHydrated = useCallback(() => {
     const way = nextSendWayRef.current;
     nextSendWayRef.current = 'enter';
     if (!editingState && tab?.firstSendPreparing) return;
     if (cloudUploading || cloudChatDeleted) return;
-    // A new send replaces why the last room message didn't go.
     setRoomPostError(null);
-    // A paired computer's send carries the fence of this press, before the
-    // submission waits behind earlier ones (CAN-8042).
-    const pairedFence = mintFenceTokenFor(
+    const projectAtPress =
       targetOverride?.projectId ??
-        activeChatSelection(useChatStore.getState())?.projectId ??
-        '',
-    );
-    // Slate mutates the editor tree before React commits the corresponding
-    // `value` update. A queued-message Save can therefore run in the same
-    // interaction window as the final edit and must read the live tree rather
-    // than the previous render's memoized serialization.
+      activeChatSelection(useChatStore.getState())?.projectId ??
+      '';
+    const pairedFence = mintFenceTokenFor(projectAtPress);
+    const localAccountEpoch =
+      editingState || !isTerminalMode
+        ? localSendOwner(projectAtPress)
+        : undefined;
+    const cloudAccountEpoch = isWebCoreScope(projectAtPress)
+      ? useWorkspaceContextStore.getState().accountEpoch
+      : undefined;
+    const cloudPrincipalId =
+      cloudAccountEpoch === undefined ? undefined : pressedWebCorePrincipal();
+    const pressOwner = localAccountEpoch ?? cloudAccountEpoch;
+    const ownsSubmission = (): boolean => ownsLocalSend(pressOwner);
+    const pressScope = targetOverride ?? selectedWorktree;
+    const pressChatId = targetOverride?.chatId ?? tabId;
+    const pressedTab =
+      pressScope && pressChatId
+        ? useChatStore
+            .getState()
+            .worktreeChats[
+              `${pressScope.projectId}/${pressScope.worktreeId}`
+            ]?.tabs.find((candidate) => candidate.id === pressChatId)
+        : undefined;
+    const pressedBilling =
+      pressScope && pressedTab
+        ? pressBilling(
+            pressedTab,
+            shownBillingSource({
+              projectId: pressScope.projectId,
+              worktreeId: pressScope.worktreeId,
+              chatId: pressedTab.id,
+            }),
+          )
+        : undefined;
     const currentDraft = editingState
       ? serializeEditorValue(editor.children)
       : serializedDraft;
@@ -7489,7 +7059,6 @@ function ChatInputContent({
       : mergedFileReferences;
     const trimmed = text.trim();
     if (chatSendDisabled && !editingState) return;
-    // A read-only plan card takes no note either (CAN-8569).
     if (readOnlyPlanHolds && !editingState) return;
     if (questionPromptOpen && !editingState) {
       if (questionPrompt.readOnlyHint !== undefined) return;
@@ -7534,13 +7103,10 @@ function ChatInputContent({
     if (
       !composerHasSendableContent({
         text: trimmed,
-        // Empty when this send cannot carry attachments (see above).
         attachmentCount: submittedAttachments.length,
       })
     )
       return;
-    // Read the live intent as well as disabling the button: a keyboard send
-    // can arrive in the same task as a model click, before React repaints.
     if (
       modelChangeKey &&
       useChatStore.getState().pendingModelChanges[modelChangeKey] &&
@@ -7550,14 +7116,8 @@ function ChatInputContent({
       return;
 
     if (isResourceGuardBlocked && !editingState && !isTerminalMode) {
-      // Banner above the composer explains why; bail silently so we never
-      // surface the raw ResourceGuardError IPC text in the transcript.
       return;
     }
-    // Live share room mode (CAN-10563): without `@agent` the message goes
-    // to everyone in the chat and starts no turn. It's the owner's room
-    // message, kept beside viewers' and never sent to the agent.
-    // A scheduled send and a command are the agent's: they go on as usual.
     if (
       roomComposer !== null &&
       roomComposer.mode === 'room' &&
@@ -7567,7 +7127,6 @@ function ChatInputContent({
       scheduledRunAt === undefined &&
       !trimmed.startsWith('/')
     ) {
-      // A room message is text only; files go to the agent.
       if (submittedAttachments.length > 0) {
         setRoomPostError(
           'Files go to the agent. Add @agent to send them, or remove them.',
@@ -7575,19 +7134,28 @@ function ChatInputContent({
         return;
       }
       const posted = structuredClone(editor.children);
+      const postId = crypto.randomUUID();
+      if (tabId) holdSentDraft(tabId, postId, posted);
+      const wasPrivate = isSentDraft(postId);
       resetEditor(editor);
       setValue(createEmptyValue());
       if (tabId) useChatStore.getState().clearTabDraft(tabId);
       setRoomPostError(null);
       void roomComposer.room.post(trimmed).then((result) => {
-        if (result.ok) return;
+        if (result.ok) settleSentDraft(postId);
+        if (result.ok || !ownsSubmission()) return;
         setRoomPostError(result.message);
+        if (tabId && wasPrivate) {
+          rememberReturnedDraft(tabId, localAccountEpoch, posted, {
+            sentId: postId,
+          });
+          useChatStore.getState().saveTabDraft(tabId, posted);
+        }
         restoreEditorContent(editor, posted);
         setValue(structuredClone(editor.children));
       });
       return;
     }
-    // Attached room messages ride an ordinary send only; the strip says why.
     if (
       !editingState &&
       !isTerminalMode &&
@@ -7598,14 +7166,9 @@ function ChatInputContent({
     )
       return;
     if (billingSendBlocked && !editingState && !isTerminalMode) {
-      // Keep the draft and open the No billing source notice's provider list
-      // instead of sending a turn main would refuse.
       setBillingRecoveryRequest((request) => request + 1);
       return;
     }
-    // An attached live share message rides an ordinary send only
-    // (CAN-10119): a scheduled send or a command would drop it silently.
-    // The chip says why (`quoteBlockedReason`); the send doesn't go.
     if (
       !editingState &&
       !isTerminalMode &&
@@ -7623,10 +7186,65 @@ function ChatInputContent({
     });
     const submittedDraftRevision = draftRevisionRef.current;
     if (submittingDraftRevisionsRef.current.has(submittedDraftRevision)) return;
-    submittingDraftRevisionsRef.current.add(submittedDraftRevision);
+    const submittedChatRevision =
+      tabId === undefined ? undefined : chatDraftRevision(tabId);
     const submittedEditorValue = structuredClone(editor.children);
-    // Snapshot selections before prompt expansion or scheduled-send creation
-    // yields. Anything staged afterward belongs to the next message.
+    const recalled = messageHistoryNavigationRef.current;
+    const chatOfSend = editingState || isTerminalMode ? undefined : tabId;
+    const draftOfSend =
+      chatOfSend !== undefined &&
+      submittedChatRevision !== undefined &&
+      !recalled &&
+      draftHasContent(submittedEditorValue)
+        ? { chatId: chatOfSend, revision: submittedChatRevision }
+        : undefined;
+    if (draftOfSend && isDraftSending(draftOfSend.chatId, draftOfSend.revision))
+      return;
+    const attachedAtSend =
+      submittedAttachments.length > 0 ||
+      liveTab?.pendingRevertAttachmentPath !== undefined ||
+      (roomComposer?.attachments.length ?? 0) > 0 ||
+      (attachmentTarget !== undefined &&
+        useBotComposerContextStore.getState().contexts[
+          attachmentTarget.projectId
+        ] !== undefined) ||
+      (tabId !== undefined &&
+        ((useChatStore.getState().pendingEditorSelections[tabId]?.length ?? 0) >
+          0 ||
+          useLiveShareQuoteStore.getState().byChat[tabId] !== undefined));
+    const returnedId =
+      tabId && !editingState && !recalled
+        ? returnedIdToSend(tabId, submittedEditorValue, attachedAtSend, (id) =>
+            dropReturnedRetry(tabId, id),
+          )
+        : undefined;
+    const retryOwner = returnedId
+      ? useWorkspaceContextStore.getState().messageOwner
+      : undefined;
+    const submissionId =
+      returnedId ?? newComposerMessageId(crypto.randomUUID());
+    const accountAtSend =
+      pressOwner ?? useWorkspaceContextStore.getState().accountEpoch;
+    const waitingAtSend = usePendingReturns.getState().entries;
+    let displaced: OwnedDraft | undefined;
+    const takeDisplaced = (sentId?: string): void => {
+      if (!tabId || recalled) return;
+      displaced = takeDisplacedSend(
+        tabId,
+        submittedEditorValue,
+        waitingAtSend,
+        returnedId,
+        sentId,
+      );
+      if (returnedId)
+        dropWhenSent(returnedId, () => dropReturnedRetry(tabId, returnedId));
+    };
+    const returnDisplaced = (): boolean =>
+      tabId !== undefined &&
+      displaced !== undefined &&
+      returnDisplacedSend(tabId, submissionId, displaced);
+    if (pressOwner !== undefined)
+      ownPress(pressOwner, Boolean(scheduledTarget));
     const stagedSelections =
       !editingState && !isTerminalMode && tabId !== undefined
         ? (useChatStore.getState().pendingEditorSelections[tabId] ??
@@ -7635,14 +7253,10 @@ function ChatInputContent({
     const stagedSelectionIds = stagedSelections.map(
       (selection) => selection.id,
     );
-    // The attached quote, snapshot like the selections: Send carries only
-    // its comment id, as the message's quote marker (CAN-10119).
     const stagedQuote =
       !editingState && !isTerminalMode && tabId !== undefined
         ? useLiveShareQuoteStore.getState().byChat[tabId]
         : undefined;
-    // The room messages `@agent` attaches (CAN-10563), as the chips show
-    // them at Send: a chip the owner removed is left out of the turn.
     const stagedRoomIds =
       !editingState &&
       !isTerminalMode &&
@@ -7651,15 +7265,11 @@ function ChatInputContent({
       roomComposer.recipient === 'agent'
         ? roomComposer.attachments.map((message) => message.commentId)
         : [];
-    // The target worktree's active plan, read at submit before anything
-    // yields: a plan focused while this send waits belongs to the next one.
     const activePlan = captureActivePlanContext(
       targetOverride ?? selectedWorktree,
     );
     const reserveComposerInputs =
       !editingState && !isTerminalMode && !tab?.scheduledSendDraft?.runAt;
-    // A custom Bot's project chip goes with this message only, as its hidden
-    // context project (BOTS-09); a refused send gives it back below.
     const submittedContextProject =
       reserveComposerInputs &&
       attachmentTarget !== undefined &&
@@ -7676,17 +7286,18 @@ function ChatInputContent({
         ? useBotComposerContextStore.getState().take(attachmentTarget.projectId)
         : undefined;
     let submittedRevertAttachmentPath: string | undefined;
-    // CAN-9371: staged tiles in this snapshot are reserved for this send and
-    // published into the project just before dispatch. Settled exactly once.
     const snapshot = scheduledTarget
       ? (liveTab?.pendingAttachments ?? [])
       : submittedAttachments;
     const draftSubmission =
       reserveComposerInputs || scheduledTarget
-        ? reserveDraftAttachmentSubmission(snapshotTarget, snapshot)
+        ? reserveDraftAttachmentSubmission(
+            snapshotTarget,
+            snapshot,
+            ownsSubmission,
+          )
         : null;
     if (draftSubmission === false) {
-      submittingDraftRevisionsRef.current.delete(submittedDraftRevision);
       showDraftPromotionProblem();
       return;
     }
@@ -7709,54 +7320,87 @@ function ChatInputContent({
         );
       }
     }
-    // Set just before the send call: a throw after it may have reached main.
+    clearPromptMentionProblem();
     let dispatchInvoked = false;
     const recoveryKey =
       !editingState && !isTerminalMode && attachmentTarget
         ? composerRecoveryKey(attachmentTarget)
         : undefined;
-    // A newer send supersedes a refused submission still waiting to return.
     const recoverySubmissionGeneration = recoveryKey
       ? composerRecoveryStore.beginSubmission(recoveryKey)
       : undefined;
     let reservedInputsSettled = false;
-    /**
-     * `dispatchMayHaveRun` marks a refusal after the send call was made: its
-     * published copies stay, and only those return as ordinary tiles.
-     */
+    const onOwnerChanged = (): void => {
+      if (reservedInputsSettled) return;
+      reservedInputsSettled = true;
+      draftSubmission?.settleOwnerChanged(dispatchInvoked);
+      if (
+        !dispatchInvoked &&
+        (reserveComposerInputs || draftSubmission) &&
+        snapshot.length > 0 &&
+        localAccountEpoch !== undefined &&
+        followsLocalSend(localAccountEpoch)
+      )
+        useGitHubStore
+          .getState()
+          .addToast(
+            "Files didn't come back with your message. Attach them again before you send.",
+            'info',
+            undefined,
+            snapshotTarget,
+          );
+    };
+    let stopWatchingOwner: (() => void) | undefined;
+    const ownerLeft = new Promise<void>((resolve) => {
+      stopWatchingOwner = watchLocalSendOwner(pressOwner, () => {
+        onOwnerChanged();
+        resolve();
+      });
+    });
     const restoreReservedInputs = (dispatchMayHaveRun = false): void => {
-      if ((!reserveComposerInputs && !draftSubmission) || reservedInputsSettled)
+      if (
+        !ownsSubmission() ||
+        (!reserveComposerInputs && !draftSubmission) ||
+        reservedInputsSettled
+      )
         return;
       reservedInputsSettled = true;
       const chatStore = useChatStore.getState();
       const restoreOtherInputs =
         reserveComposerInputs && draftSubmission?.isCurrentDraft() !== false;
       if (tabId && restoreOtherInputs) {
-        for (const selection of stagedSelections) {
-          chatStore.addPendingEditorSelection(tabId, selection);
-        }
-        if (stagedQuote && reserveComposerInputs)
-          useLiveShareQuoteStore.getState().attach(tabId, stagedQuote);
+        for (const selection of stagedSelections)
+          chatStore.addPendingEditorSelection(
+            tabId,
+            selection,
+            localAccountEpoch,
+          );
+        restoreQuote(tabId, stagedQuote, localAccountEpoch);
       }
       if (draftSubmission && dispatchMayHaveRun) {
         const restorable = draftSubmission.settleAmbiguous();
-        if (restorable && restorable.length > 0)
+        if (restorable && restorable.length > 0) {
+          rememberReturnedInputs(localAccountEpoch, restorable);
           chatStore.addPendingAttachments(restorable, snapshotTarget);
+        }
       } else if (draftSubmission) {
-        // Rolls back this attempt's copies first; a retired draft gets none.
         void draftSubmission.settlePreDispatchFailure().then((restorable) => {
-          if (restorable && restorable.length > 0)
+          if (ownsSubmission() && restorable && restorable.length > 0) {
+            rememberReturnedInputs(localAccountEpoch, restorable);
             useChatStore
               .getState()
               .addPendingAttachments(restorable, snapshotTarget);
+          }
         });
       } else if (submittedAttachments.length > 0) {
+        rememberReturnedInputs(localAccountEpoch, submittedAttachments);
         chatStore.addPendingAttachments(submittedAttachments, attachmentTarget);
       }
       if (restoreOtherInputs && submittedRevertAttachmentPath) {
         chatStore.restorePendingRevertAttachment(
           submittedRevertAttachmentPath,
           attachmentTarget,
+          localAccountEpoch,
         );
       }
       if (
@@ -7766,45 +7410,113 @@ function ChatInputContent({
       ) {
         useBotComposerContextStore
           .getState()
-          .restore(attachmentTarget.projectId, submittedContextProject);
+          .restore(
+            attachmentTarget.projectId,
+            submittedContextProject,
+            localAccountEpoch,
+          );
       }
     };
 
-    // Only a person's send from this composer asks to steer the running turn
-    // (CAN-7353). Decided here, when Send is pressed and before anything
-    // yields, for the chat the send goes to, so it names the turn the person
-    // saw running. `messaging.ts` drops it if that turn is no longer running.
     const steerIntent =
       !onSendMessage && !editingState && !isTerminalMode && attachmentTarget
         ? composerSteerIntent(useChatStore.getState(), attachmentTarget, way)
         : undefined;
-    // Only Enter follows the person's choice, so only its steer is "steered
-    // by default" and may carry the first-steer note (CAN-10306).
     const steersByDefault = steerIntent !== undefined && way === 'enter';
 
-    const submission = pendingSendRef.current.then(async (): Promise<void> => {
-      // A paired send pressed before an account switch or an unpair touches
-      // nothing once it is let through (CAN-8042): no draft of the chat as
-      // reopened since is cleared, and nothing is sent.
-      if (pairedFence !== undefined && !pairedFence.isCurrent()) return;
-      // Prompt @-mentions expand into the outgoing text before anything else
-      // (path rewriting, scheduling, send); note/attachment mentions pass
-      // through as pills. Skipped when no workspace scope is known.
+    const releaseId =
+      returnedId && !scheduledTarget
+        ? holdReturnedId(returnedId, submittedEditorValue, attachedAtSend)
+        : undefined;
+    const holdLeaving = (
+      message: Pick<
+        Parameters<typeof holdLeavingSend>[0],
+        'text' | 'fileReferences' | 'whileInDraft'
+      >,
+    ): (() => void) | undefined =>
+      attachmentTarget && localAccountEpoch !== undefined && !onSendMessage
+        ? holdLeavingSend({
+            projectId: attachmentTarget.projectId,
+            worktreeId: attachmentTarget.worktreeId,
+            chatId: attachmentTarget.chatId,
+            owner: localAccountEpoch,
+            userMessageId: submissionId,
+            ...message,
+          })
+        : undefined;
+    let releaseLeaving = reserveComposerInputs
+      ? holdLeaving({
+          text: trimmed,
+          fileReferences: currentFileReferences,
+          whileInDraft: true,
+        })
+      : undefined;
+    const letReturnedSendsIn =
+      tabId && !editingState && !isTerminalMode
+        ? holdReturnedSends(tabId)
+        : undefined;
+    const releaseTab =
+      tabId && localAccountEpoch !== undefined && !editingState
+        ? holdSubmittingChat(tabId)
+        : undefined;
+    const releaseSend =
+      tabId && !editingState ? holdChatSend(tabId) : undefined;
+    submittingDraftRevisionsRef.current.add(submittedDraftRevision);
+    const releaseDraftSend =
+      draftOfSend && claimDraftSend(draftOfSend.chatId, draftOfSend.revision);
+    const lastSendHere = pendingSendRef.current;
+    const earlierInChat =
+      chatOfSend === undefined ? undefined : earlierChatSend(chatOfSend);
+    const earlierSends = Promise.all([lastSendHere, earlierInChat?.ended]);
+    const otherSend =
+      lastSendHere === earlierInChat?.send ? Promise.resolve() : lastSendHere;
+    const wait =
+      chatOfSend === undefined
+        ? undefined
+        : waitForEarlierSend(
+            earlierSends,
+            {
+              chatId: chatOfSend,
+              accountEpoch: accountAtSend,
+              scheduled: scheduledTarget !== undefined,
+            },
+            () => {
+              if (
+                attachmentTarget &&
+                isWebCoreScope(attachmentTarget.projectId)
+              )
+                skipEarlierCloudSends(attachmentTarget);
+            },
+            earlierInChat && localAccountEpoch !== undefined && !scheduledTarget
+              ? (goOn): (() => void) =>
+                  whenMessageRuns(
+                    useChatStore,
+                    chatOfSend,
+                    earlierInChat.messageId,
+                    () => void otherSend.then(goOn),
+                  )
+              : undefined,
+          );
+    const turn: Promise<unknown> = wait?.turn ?? earlierSends;
+    const submission = turn.then(async (): Promise<void> => {
+      if (
+        !ownsSubmission() ||
+        (pairedFence !== undefined && !pairedFence.isCurrent())
+      )
+        return;
       const expandedResult = mentionProjectId
         ? await expandPromptMentions(
             mentionProjectId,
             text,
             currentFileReferences,
-          )
+          ).catch(reportPromptMentionProblem)
         : { text, fileReferences: [...currentFileReferences] };
+      if (!ownsSubmission()) return;
       const expanded = {
         ...expandedResult,
         text: expandedResult.text.trim(),
       };
 
-      // The model picker remains interactive while prompt mentions expand.
-      // Re-read the live intent after that await so an in-flight send cannot
-      // overtake a newer model selection.
       if (
         modelChangeKey &&
         useChatStore.getState().pendingModelChanges[modelChangeKey] &&
@@ -7815,9 +7527,6 @@ function ChatInputContent({
         return;
       }
 
-      // Staged editor selections (CAN-1250) ride the outgoing text as
-      // structured blocks, tagged with their freshness at the moment of send.
-      // Queued-message edits and terminal commands never carry them.
       expanded.text = appendSelectionContextBlocks(
         expanded.text,
         stagedSelections.map((selection) => ({
@@ -7825,9 +7534,6 @@ function ChatInputContent({
           freshness: selectionFreshnessRef.current[selection.id] ?? 'checking',
         })),
       );
-      // The attached quote's reference leads the visible text, then the
-      // attached room messages'; main resolves each from core's store at
-      // send (CAN-10119, CAN-10563).
       if (reserveComposerInputs)
         expanded.text = withLiveShareMarkers(expanded.text, {
           quotedCommentId: stagedQuote?.commentId ?? null,
@@ -7852,6 +7558,7 @@ function ChatInputContent({
         const attachmentPromptContexts = attachmentPromptContextsFromMeta(
           editingState.attachments,
         );
+        if (!ownsSubmission()) return;
         editingState.onSave(
           rewritten.text,
           rewritten.fileReferences,
@@ -7859,6 +7566,7 @@ function ChatInputContent({
           attachmentPromptContexts,
           inputMode,
           editingScheduledSendDraft ?? undefined,
+          localAccountEpoch,
         );
         return;
       }
@@ -7869,9 +7577,6 @@ function ChatInputContent({
         return;
       }
 
-      // Scheduled send: when a one-time schedule is staged on a supported live
-      // chat, create a `worktree_session_prompt` automation instead of sending
-      // now. The handler owns editor/attachment cleanup (only on success).
       if (scheduledRunAt && scheduledTarget) {
         await handleScheduledSend(
           expanded.text,
@@ -7881,12 +7586,16 @@ function ChatInputContent({
           draftSubmission,
           submittedDraftRevision,
           liveTab?.pendingRevertAttachmentPath,
+          localAccountEpoch,
+          recalled ? undefined : submittedEditorValue,
+          () => {
+            dispatchInvoked = true;
+          },
+          takeDisplaced,
         );
         return;
       }
 
-      // Recorded at submit, before dispatch, so a send that fails before its
-      // turn starts is still counted (CAN-4630).
       if (!onSendMessage) {
         trackChatComposerSend({
           target: attachmentTarget,
@@ -7894,32 +7603,94 @@ function ChatInputContent({
           model: modelForBilling,
           isAutoModel: autoSelected,
           isAiCreditsBilled: billingResolution.framework === 'ai-credits',
-          // The availability-gated composer state (CAN-5382), not hint
-          // retirement's `submittedPlanMode`, which drops read-only harnesses.
           isPlanMode: planMode,
         });
       }
 
       const inputMode = dictationInputModeRef.current;
       dictationInputModeRef.current = 'typed';
-      messageHistoryNavigationRef.current = null;
       let clearedDraftRevision: number | undefined;
-      // Prompt expansion is asynchronous while the composer remains editable.
-      // Preserve any newer draft the user created while this send was waiting.
-      if (pairedFence !== undefined && !pairedFence.isCurrent()) return;
-      if (draftRevisionRef.current === submittedDraftRevision) {
-        resetEditor(editor);
-        setValue(createEmptyValue());
-        clearedDraftRevision = draftRevisionRef.current;
-        if (tabId) {
+      let draftTaken = false;
+      if (
+        !ownsSubmission() ||
+        (pairedFence !== undefined && !pairedFence.isCurrent())
+      )
+        return;
+      const ownsChatDraft =
+        tabId !== undefined &&
+        chatDraftRevision(tabId) === submittedChatRevision;
+      const composerHoldsDraft =
+        composerMountedRef.current &&
+        draftRevisionRef.current === submittedDraftRevision;
+      const stash = messageHistoryNavigationRef.current;
+      if (
+        tabId &&
+        !recalled &&
+        !ownsChatDraft &&
+        stash?.tabId === tabId &&
+        hasOwnedDraft(tabId) &&
+        isSameChatDraft(stash.draft, submittedEditorValue) &&
+        isSameChatDraft(
+          useChatStore.getState().getTabDraft(tabId),
+          submittedEditorValue,
+        )
+      ) {
+        holdDisplacedReturn(tabId, stash.draft);
+        takeSentChatDraft({ tabId, sent: submittedEditorValue });
+      }
+      const messageOwner = onSendMessage ? undefined : localAccountEpoch;
+      if (tabId && !recalled) {
+        if (composerHoldsDraft || ownsChatDraft) {
+          holdSentDraft(
+            tabId,
+            submissionId,
+            submittedEditorValue,
+            messageOwner,
+          );
+          if (returnedId) {
+            dropWaitingReturn(tabId, returnedId);
+            dropWhenSent(returnedId, () =>
+              dropReturnedRetry(tabId, returnedId),
+            );
+          }
+        } else if (returnedId && returnedMessageId(tabId) === returnedId) {
+          detachSentMessage(tabId, returnedId);
+          dropWhenSent(returnedId, () => dropReturnedRetry(tabId, returnedId));
+        } else takeDisplaced(submissionId);
+      }
+      if (tabId && messageOwner !== undefined)
+        holdSentMessage(
+          tabId,
+          submissionId,
+          submittedEditorValue,
+          messageOwner,
+        );
+      if (composerHoldsDraft) {
+        messageHistoryNavigationRef.current = null;
+        installDraft(recalled?.draft);
+        if (recalled) dictationInputModeRef.current = recalled.draftInputMode;
+        if (!recalled || !draftHasContent(recalled.draft))
+          clearedDraftRevision = draftRevisionRef.current;
+        draftTaken = true;
+        if (tabId && !recalled) {
           useChatStore.getState().clearTabDraft(tabId);
         }
       }
+      if (tabId && ownsChatDraft && !recalled) {
+        takeSentChatDraft({ tabId, sent: submittedEditorValue });
+        draftTaken = true;
+      }
+      letReturnedSendsIn?.();
+      releaseLeaving = holdLeaving({
+        text: expanded.text,
+        fileReferences: expanded.fileReferences,
+      });
 
       const cwd = getCwdFromFileIndex(
         await resolveSubmissionFileRepos(expanded.fileReferences.length > 0),
         selectedRepoId,
       );
+      if (!ownsSubmission()) return;
       const rewritten = rewriteFileReferencesForCwd(
         expanded.text,
         expanded.fileReferences,
@@ -7942,53 +7713,58 @@ function ChatInputContent({
           chatStore.removePendingEditorSelection(tabId, selectionId);
         }
       };
-      /** Puts the submitted draft back; `false` when the composer moved on. */
+      const composerShowsChat = (): boolean =>
+        composerMountedRef.current &&
+        recoveryContextRef.current.key === recoveryKey;
+      const canRestoreRejectedDraft = (): boolean =>
+        composerShowsChat() &&
+        draftSubmission?.isCurrentDraft() !== false &&
+        canRestoreComposerDraft({
+          submittedTarget: recoveryKey,
+          currentTarget: recoveryContextRef.current.key,
+          submittedRevision: clearedDraftRevision,
+          currentRevision: draftRevisionRef.current,
+        });
       const restoreRejectedDraft = (): boolean => {
+        if (!ownsSubmission()) return false;
         restoreReservedInputs();
-        if (draftSubmission?.isCurrentDraft() === false) return false;
-        if (
-          !canRestoreComposerDraft({
-            submittedTarget: recoveryKey,
-            currentTarget: recoveryContextRef.current.key,
-            submittedRevision: clearedDraftRevision,
-            currentRevision: draftRevisionRef.current,
-          })
-        ) {
-          return false;
-        }
-        restoreEditorContent(editor, submittedEditorValue);
+        if (returnDisplaced()) return true;
+        if (!composerShowsChat())
+          return (
+            tabId !== undefined &&
+            draftTaken &&
+            draftSubmission?.isCurrentDraft() !== false &&
+            returnRefusedText(
+              tabId,
+              text,
+              localAccountEpoch,
+              currentFileReferences,
+              undefined,
+              returnedId,
+              { sentId: submissionId },
+            )
+          );
+        if (!canRestoreRejectedDraft()) return false;
+        installDraft(submittedEditorValue);
         const restoredValue = structuredClone(editor.children);
-        setValue(restoredValue);
         if (tabId) {
+          noteChatDraftChanged(tabId);
+          rememberReturnedDraft(tabId, localAccountEpoch, restoredValue, {
+            userMessageId: returnedId,
+            sentId: submissionId,
+          });
           useChatStore.getState().saveTabDraft(tabId, restoredValue);
         }
         focusEditor(editor);
         return true;
       };
-      const clearAcceptedSavedDraft = (): void => {
-        if (!tabId) return;
-        const chatStore = useChatStore.getState();
-        const savedDraft = chatStore.getTabDraft(tabId);
-        // A tab switch can save this already-submitted editor value while the
-        // send waits behind an earlier one. Clear only that exact snapshot;
-        // any newer draft in the same tab belongs to the next message.
-        if (
-          savedDraft &&
-          JSON.stringify(savedDraft) === JSON.stringify(submittedEditorValue)
-        ) {
-          chatStore.clearTabDraft(tabId);
-        }
-      };
-      // Mentioning a plugin means "use it": re-enable any `@plugin` pill whose
-      // plugin was removed after the pill was dropped, before the turn starts,
-      // so the agent is never told about a plugin it cannot load. A failed
-      // re-enable is surfaced by toast and does not block the send.
       await enablePluginsForChat(
         missingMentionedPluginRefs(
           rewritten.fileReferences,
           effectivePluginSelections?.pluginRefs ?? [],
         ),
       );
+      if (!ownsSubmission()) return;
       if (
         draftSubmission &&
         (!draftSubmission.isCurrentDraft() ||
@@ -7998,13 +7774,13 @@ function ChatInputContent({
         restoreRejectedDraft();
         return;
       }
-      // Staged tiles become project copies here, one file at a time and in
-      // tile order. No private path reaches dispatch, recovery or history.
       let sentAttachments = submittedAttachments;
       if (draftSubmission) {
         try {
           sentAttachments = await draftSubmission.promote();
+          if (!ownsSubmission()) return;
         } catch (error) {
+          if (!ownsSubmission()) return;
           reportClientAppError(error, {
             source: 'chat_input.draft_attachment_promote',
           });
@@ -8039,12 +7815,9 @@ function ChatInputContent({
         setHintDraftSession((current) => current + 1);
         reservedInputsSettled = true;
         removeStagedSelections();
-        clearAcceptedSavedDraft();
-        // An accepted new turn lifts a What's new hold on tips, and in a
-        // worktree chat retires the beginner worktree tip (CAN-5005).
-        noteOnboardingTurnSent({ worktreeChat: worktreeChatTarget !== null });
-        // App Advisor and terminal/pipeline sends do not count toward the
-        // GitHub star prompt (CAN-5604); a brand without one has no store.
+        noteOnboardingTurnSent({
+          worktreeChat: worktreeChatTarget !== null,
+        });
         if (!isAppAdvisorComposer && !isTerminalMode)
           void getGitHubStarPromptStore()?.getState().noteTurnSent();
       };
@@ -8057,13 +7830,13 @@ function ChatInputContent({
           attachmentPaths,
           attachmentPromptContexts,
         );
+        settleSentDraft(submissionId);
+        if (!ownsSubmission()) return;
         draftSubmission?.settleAccepted();
         if (draftSubmission?.isCurrentDraft() !== false) acceptSend();
       } else {
-        // Recorded with the final outbound text, before dispatch can emit a
-        // refusal, so a no-billing abort can hand this submission back
-        // (CAN-5348). The newest user message now predates this turn.
-        const recoveryUserMessageId = crypto.randomUUID();
+        const recoveryUserMessageId = submissionId;
+        keepSentFiles(submissionId, attachmentPaths ?? [], projectAtPress);
         if (steersByDefault) noteSteeredSend(recoveryUserMessageId);
         const recoveryGeneration =
           recoveryKey && attachmentTarget
@@ -8073,7 +7846,10 @@ function ChatInputContent({
                   editorValue: submittedEditorValue,
                   reservedInputs: {
                     attachments: sentAttachments,
+                    localAccountEpoch,
                     selections: stagedSelections,
+                    quote: stagedQuote,
+                    contextProject: submittedContextProject,
                     revertAttachmentPath: submittedRevertAttachmentPath,
                   },
                   outboundText: rewritten.text,
@@ -8083,10 +7859,10 @@ function ChatInputContent({
                       .getState()
                       .worktreeChats[
                         `${attachmentTarget.projectId}/${attachmentTarget.worktreeId}`
-                      ]?.tabs.find((candidate) => candidate.id === attachmentTarget.chatId)
-                      ?.messages ?? [],
+                      ]?.tabs.find(
+                        (candidate) => candidate.id === attachmentTarget.chatId,
+                      )?.messages ?? [],
                   ).lastUserMessageId,
-                  // Input typed while plugins were enabling is the user's own.
                   composerCleared:
                     clearedDraftRevision !== undefined &&
                     draftRevisionRef.current === clearedDraftRevision,
@@ -8106,7 +7882,10 @@ function ChatInputContent({
             recoveryKey,
             recoveryGeneration,
           );
+        const sentDraft = sentDraftOutcome(submissionId);
         const acceptNativeSend = (): void => {
+          sentDraft.accepted();
+          if (!ownsSubmission()) return onOwnerChanged();
           if (draftSubmission) {
             if (!draftSubmission.settleAccepted()) return;
             reservedInputsSettled = true;
@@ -8124,14 +7903,13 @@ function ChatInputContent({
               retry: Boolean(tab?.failedFirstSend),
             });
           }
-          // Host queue acceptance hands recovery to the queue in the same
-          // tick. Settling first would let a refusal processed before this
-          // acknowledgement restore the queued prompt (CAN-5618).
           settleAcceptedComposerRecovery(recoveryKey, recoveryGeneration);
         };
         const queueNativeSend = (
           location: QueuedWithoutDispatchLocation,
         ): void => {
+          sentDraft.queued(location);
+          if (!ownsSubmission()) return onOwnerChanged();
           handOffComposerRecoveryToQueue(
             recoveryKey,
             recoveryGeneration,
@@ -8140,13 +7918,20 @@ function ChatInputContent({
         };
         const acceptTerminalQueue = draftSubmission
           ? (): void => {
+              if (!ownsSubmission()) return onOwnerChanged();
               acceptNativeSend();
+              sentDraft.queued('renderer');
               releaseRecovery();
             }
           : undefined;
+        const keepUnconfirmedSend = (): void => {
+          if (!ownsSubmission()) return onOwnerChanged();
+          reservedInputsSettled = true;
+          draftSubmission?.settleAmbiguous();
+          releaseRecovery();
+        };
         const rejectNativeDispatch = (): void => {
-          // Returning the send's own reservations is not a new user edit.
-          // Dispatch may have reached main, so published copies stay.
+          if (!ownsSubmission()) return onOwnerChanged();
           if (recoveryKey && recoveryGeneration !== undefined) {
             restoreRejectedComposerInputs(recoveryKey, recoveryGeneration, () =>
               restoreReservedInputs(true),
@@ -8154,15 +7939,100 @@ function ChatInputContent({
           } else {
             restoreReservedInputs(true);
           }
-          // Recovery may own the restore; the staged originals still retire.
           draftSubmission?.settleAmbiguous();
         };
-        const rejectNativePreDispatch = (): boolean => {
-          // A newer send only supersedes editor recovery, never ownership of
-          // the rejected send's already-reserved attachments and selections.
+        const keepRefusedMessage = (reason?: string): boolean => {
+          if (
+            !attachmentTarget ||
+            reservedInputsSettled ||
+            draftSubmission?.isCurrentDraft() === false ||
+            (pairedFence !== undefined && !pairedFence.isCurrent())
+          )
+            return false;
+          const { projectId, worktreeId, chatId } = attachmentTarget;
+          let kept =
+            (!returnedId || reason !== undefined) &&
+            keepRefusedSend(
+              {
+                projectId,
+                worktreeId,
+                chatId,
+                userMessageId: recoveryUserMessageId,
+                text: rewritten.text,
+                ...(attachmentPaths ? { attachmentPaths } : {}),
+              },
+              reason,
+              returnedId
+                ? { owner: retryOwner, references: outboundFileReferences }
+                : undefined,
+            );
+          if (kept) {
+            settleSentDraft(submissionId, true);
+            if (returnedId) receiveChatDraftTexts();
+          } else if (returnedId || reason === undefined) {
+            const cloud = isWebCoreScope(projectId);
+            const attachAgain = (): void => {
+              const chatStore = useChatStore.getState();
+              chatStore.addPendingAttachments(
+                sentAttachments,
+                attachmentTarget,
+              );
+              if (submittedRevertAttachmentPath)
+                chatStore.restorePendingRevertAttachment(
+                  submittedRevertAttachmentPath,
+                  attachmentTarget,
+                  localAccountEpoch,
+                );
+            };
+            const filesAlone =
+              cloud && !rewritten.text.trim() && !outboundFileReferences;
+            if (filesAlone && !isDraftLeaving(chatId)) {
+              kept = ownsLocalSend(accountAtSend);
+              if (kept) attachAgain();
+            } else
+              kept = returnRefusedText(
+                chatId,
+                rewritten.text,
+                accountAtSend,
+                outboundFileReferences,
+                cloud ? undefined : attachmentPaths,
+                returnedId,
+                {
+                  sentId: submissionId,
+                  ...(cloud && { onReturned: attachAgain }),
+                },
+              );
+          }
+          if (!kept) return false;
+          reservedInputsSettled = true;
+          draftSubmission?.settleAmbiguous();
+          if (submittedContextProject !== undefined)
+            useBotComposerContextStore
+              .getState()
+              .restore(projectId, submittedContextProject, localAccountEpoch);
+          return true;
+        };
+        const rejectNativePreDispatch = (refusal?: {
+          readonly message: string;
+        }): boolean => {
+          if (!ownsSubmission()) {
+            onOwnerChanged();
+            return false;
+          }
+          if (!refusal && returnDisplaced()) {
+            restoreReservedInputs();
+            releaseRecovery();
+            return true;
+          }
+          if (
+            !(isCurrentRecovery() && canRestoreRejectedDraft()) &&
+            keepRefusedMessage(refusal?.message)
+          ) {
+            releaseRecovery();
+            return true;
+          }
           restoreReservedInputs();
-          if (!isCurrentRecovery()) return false;
-          // The existing rejection path restores the whole draft itself.
+          if (!isCurrentRecovery()) return returnDisplaced();
           releaseRecovery();
           return restoreRejectedDraft();
         };
@@ -8173,63 +8043,78 @@ function ChatInputContent({
             outboundFileReferences,
             draftSubmission ? attachmentTarget : targetOverride,
             inputMode,
-            attachmentPaths || attachmentPromptContexts
-              ? {
-                  ...(attachmentPaths ? { attachmentPaths } : {}),
-                  ...(attachmentPromptContexts
-                    ? { attachmentPromptContexts }
-                    : {}),
-                  ...(activePlan ? { activePlan } : {}),
-                  ...(submittedContextProject
-                    ? { contextProjectId: submittedContextProject.projectId }
-                    : {}),
-                  ...(pairedFence ? { pairedFence } : {}),
-                  replaceFailedFirstSend: tab?.failedFirstSend,
-                  composerAttachmentsReserved: reserveComposerInputs,
-                  reservedRevertAttachmentPath: submittedRevertAttachmentPath,
-                  userMessageId: recoveryUserMessageId,
-                  onDispatchAccepted: acceptNativeSend,
-                  onTerminalQueueAccepted: acceptTerminalQueue,
-                  onQueuedWithoutDispatch: queueNativeSend,
-                  onDispatchRejected: rejectNativeDispatch,
-                  onPreDispatchRejected: rejectNativePreDispatch,
-                  ...(steerIntent ? { steerIntent } : {}),
-                }
-              : {
-                  ...(activePlan ? { activePlan } : {}),
-                  ...(submittedContextProject
-                    ? { contextProjectId: submittedContextProject.projectId }
-                    : {}),
-                  ...(pairedFence ? { pairedFence } : {}),
-                  replaceFailedFirstSend: tab?.failedFirstSend,
-                  composerAttachmentsReserved: reserveComposerInputs,
-                  reservedRevertAttachmentPath: submittedRevertAttachmentPath,
-                  userMessageId: recoveryUserMessageId,
-                  onDispatchAccepted: acceptNativeSend,
-                  onQueuedWithoutDispatch: queueNativeSend,
-                  onDispatchRejected: rejectNativeDispatch,
-                  onPreDispatchRejected: rejectNativePreDispatch,
-                  ...(steerIntent ? { steerIntent } : {}),
-                },
+            {
+              ...(attachmentPaths ? { attachmentPaths } : {}),
+              ...(attachmentPromptContexts ? { attachmentPromptContexts } : {}),
+              ...(activePlan ? { activePlan } : {}),
+              ...(submittedContextProject
+                ? { contextProjectId: submittedContextProject.projectId }
+                : {}),
+              ...(pairedFence ? { pairedFence } : {}),
+              ...(pressedBilling ? { pressedBilling } : {}),
+              ...(localAccountEpoch !== undefined
+                ? {
+                    localAccountEpoch,
+                    onOwnerChanged,
+                    personalPrompt: true as const,
+                  }
+                : {}),
+              ...(cloudAccountEpoch !== undefined
+                ? {
+                    onOwnerChanged,
+                    webCoreAccountEpoch: cloudAccountEpoch,
+                    ...(cloudPrincipalId === undefined
+                      ? {}
+                      : { webCorePrincipalId: cloudPrincipalId }),
+                  }
+                : {}),
+              replaceFailedFirstSend: tab?.failedFirstSend,
+              composerAttachmentsReserved: reserveComposerInputs,
+              reservedRevertAttachmentPath: submittedRevertAttachmentPath,
+              userMessageId: recoveryUserMessageId,
+              onDispatchAccepted: acceptNativeSend,
+              onTerminalQueueAccepted: acceptTerminalQueue,
+              onQueuedWithoutDispatch: queueNativeSend,
+              onDispatchRejected: rejectNativeDispatch,
+              onDispatchUncertain: keepUnconfirmedSend,
+              onPreDispatchRejected: rejectNativePreDispatch,
+              ...(steerIntent ? { steerIntent } : {}),
+            },
           );
         } catch (error) {
+          if (!ownsSubmission()) return onOwnerChanged();
           releaseRecovery();
           throw error;
         }
       }
     });
-    // A later draft must reach the host after this one, including when prompt
-    // expansion or plugin activation took longer than the next key press.
-    pendingSendRef.current = submission.catch(() => {
+    const completion = Promise.race([submission, ownerLeft]);
+    pendingSendRef.current = completion.catch(() => {
       restoreReservedInputs(dispatchInvoked);
     });
-    void submission.then(
-      () => submittingDraftRevisionsRef.current.delete(submittedDraftRevision),
-      () => submittingDraftRevisionsRef.current.delete(submittedDraftRevision),
-    );
+    if (chatOfSend !== undefined)
+      noteChatSend(chatOfSend, submissionId, pendingSendRef.current);
+    const submissionEnded = (): void => {
+      wait?.end();
+      releaseDraftSend?.();
+      releaseLeaving?.();
+      releaseId?.();
+      releaseTab?.();
+      releaseSend?.();
+      stopWatchingOwner?.();
+      submittingDraftRevisionsRef.current.delete(submittedDraftRevision);
+      letReturnedSendsIn?.();
+      if (!tabId || !ownsSubmission()) return;
+      if (!dispatchInvoked) returnDisplaced();
+      resumePrivateReturn(tabId);
+    };
+    void completion.then(submissionEnded, submissionEnded);
   }, [
+    ownPress,
     roomComposer,
     showDraftPromotionProblem,
+    reportPromptMentionProblem,
+    clearPromptMentionProblem,
     noteSteeredSend,
     botsEnabled,
     billingSendBlocked,
@@ -8254,6 +8139,7 @@ function ChatInputContent({
     editor,
     extraFileReferences,
     handleScheduledSend,
+    installDraft,
     handleSendTerminalCommand,
     isResourceGuardBlocked,
     isTerminalMode,
@@ -8282,16 +8168,63 @@ function ChatInputContent({
     onSendMessage,
     useChatStore,
   ]);
+  const handleSend = useCallback((): void => {
+    const reportInComposer = startSendPress();
+    const context = useWorkspaceContextStore.getState();
+    if (context.identityGeneration !== null || isTerminalMode)
+      return sendHydrated();
+    const project =
+      targetOverride?.projectId ??
+      activeChatSelection(useChatStore.getState())?.projectId ??
+      '';
+    const owner = localSendOwner(project);
+    if (owner === undefined) return sendHydrated();
+    const ownedBefore = tabId === undefined || hasOwnedDraft(tabId);
+    const inputsCurrent = ownPress(owner, true);
+    const revision = draftRevisionRef.current;
+    const way = nextSendWayRef.current;
+    nextSendWayRef.current = 'enter';
+    const releasePress = (): void => {
+      const released =
+        tabId === undefined || ownedBefore
+          ? undefined
+          : releasePressedDraft(tabId, owner);
+      if (tabId !== undefined && released)
+        useChatStore.getState().saveTabDraft(tabId, released);
+    };
+    void sendIdentityLoaded(
+      useChatStore,
+      owner,
+      isEditingQueued ? null : composerRefusalTarget,
+      releasePress,
+      reportInComposer,
+    ).then((loaded) => {
+      if (
+        loaded &&
+        composerMountedRef.current &&
+        revision === draftRevisionRef.current &&
+        inputsCurrent?.() !== false
+      ) {
+        nextSendWayRef.current = way;
+        sendHydrated();
+      }
+    });
+  }, [
+    composerRefusalTarget,
+    isEditingQueued,
+    isTerminalMode,
+    targetOverride,
+    useChatStore,
+    sendHydrated,
+    ownPress,
+    startSendPress,
+    tabId,
+  ]);
   const handleSendOtherWay = useCallback((): void => {
     nextSendWayRef.current = 'other-way';
     handleSend();
   }, [handleSend]);
 
-  // CAN-5348: a no-billing refusal before any agent work hands the refused
-  // submission back to this composer once send cleanup and the tab's draft
-  // load are done, so the user can press Send again after recovering credits.
-  // Runs imperatively from store notifications to keep streaming re-renders
-  // out of the composer; most notifications return before any work.
   const recoveryContextRef = useRef({
     key: composerRecoveryTargetKey,
     target: approvalModeTarget,
@@ -8341,26 +8274,54 @@ function ChatInputContent({
           editor,
           structuredClone(entry.submission.editorValue),
         );
-        // Save the restored tree itself, not the stale pre-update React value.
         const restoredValue = structuredClone(editor.children);
         setValue(restoredValue);
         if (decision.restoreReservedInputs) {
-          const { attachments, selections, revertAttachmentPath } =
-            entry.submission.reservedInputs;
+          const {
+            attachments,
+            selections,
+            revertAttachmentPath,
+            quote,
+            contextProject,
+            localAccountEpoch,
+          } = entry.submission.reservedInputs;
+          restoreQuote(target.chatId, quote, localAccountEpoch);
+          if (contextProject)
+            useBotComposerContextStore
+              .getState()
+              .restore(target.projectId, contextProject, localAccountEpoch);
           for (const selection of selections) {
-            state.addPendingEditorSelection(target.chatId, selection);
+            state.addPendingEditorSelection(
+              target.chatId,
+              selection,
+              localAccountEpoch,
+            );
           }
           if (attachments.length > 0) {
             state.addPendingAttachments([...attachments], target);
           }
           if (revertAttachmentPath) {
-            state.restorePendingRevertAttachment(revertAttachmentPath, target);
+            state.restorePendingRevertAttachment(
+              revertAttachmentPath,
+              target,
+              localAccountEpoch,
+            );
           }
         }
+        const returned = entry.submission.reservedInputs;
+        rememberReturnedDraft(
+          target.chatId,
+          returned.localAccountEpoch,
+          restoredValue,
+          { sentId: entry.submission.userMessageId },
+        );
+        rememberReturnedInputs(
+          returned.localAccountEpoch,
+          returned.attachments,
+        );
         state.saveTabDraft(target.chatId, restoredValue);
       },
       () => {
-        // Restore only this composer's fields; preserve unrelated transcript/state.
         useChatStore.setState((current) => {
           const worktreeKey = `${target.projectId}/${target.worktreeId}`;
           const worktree = current.worktreeChats[worktreeKey];
@@ -8402,7 +8363,6 @@ function ChatInputContent({
     }
     if (!applied) return;
     setHintDraftSession((current) => current + 1);
-    // Never pull focus from billing UI, another field, or another tab.
     const focused = document.activeElement;
     if (
       isComposerVisible() &&
@@ -8428,7 +8388,6 @@ function ChatInputContent({
       unsubscribeRecovery();
       unsubscribeChat();
     };
-    // `tabId` and terminal mode re-run the check after a tab's draft loads.
   }, [
     composerRecoveryTargetKey,
     isEditingQueued,
@@ -8438,12 +8397,6 @@ function ChatInputContent({
     useChatStore,
   ]);
 
-  // CAN-5618 backstop: a credit-held queue row is that prompt's only recovery
-  // copy. When a known held row leaves the queue (retried, sent after funding,
-  // or deleted), clear a composer draft that is exactly its text so a stale
-  // restored copy cannot send it again. Text alone cannot tell a restored
-  // draft from identical typed text; both are cleared. A skipped release is
-  // still consumed, never applied later.
   const heldQueueEditingRef = useRef(isEditingQueued);
   heldQueueEditingRef.current = isEditingQueued;
   const heldQueueTab = (): ChatTab | undefined => {
@@ -8451,9 +8404,9 @@ function ChatInputContent({
     if (!target) return undefined;
     return useChatStore
       .getState()
-      .worktreeChats[
-        `${target.projectId}/${target.worktreeId}`
-      ]?.tabs.find((candidate) => candidate.id === target.chatId);
+      .worktreeChats[`${target.projectId}/${target.worktreeId}`]?.tabs.find(
+        (candidate) => candidate.id === target.chatId,
+      );
   };
   useHeldQueueComposerRecovery(composerRecoveryTargetKey, {
     subscribe: useChatStore.subscribe,
@@ -8487,8 +8440,6 @@ function ChatInputContent({
           scheduledSend: Boolean(liveTab.scheduledSendDraft),
           queuedEdit: heldQueueEditingRef.current,
           terminal,
-          // Message-history browsing can stash an independent draft that
-          // unmount would otherwise save back after this editor was cleared.
           stashedDraft: draftHasContent(
             messageHistoryNavigationRef.current?.draft ?? [],
           ),
@@ -8504,14 +8455,8 @@ function ChatInputContent({
     },
   });
 
-  // Dictation's controls take the toolbar's place while it runs, and its
-  // words show at the caret (see DictationComposerRow).
   const voiceRecording =
     voice.state === 'connecting' || voice.state === 'listening';
-  // Voice mode (CAN-8468): in this computer's own writable chats only, never
-  // a paired computer's, a cloud chat or a read-only one. While it runs it
-  // owns the box: its bar replaces the editor and the toolbar, or its view
-  // covers the chat pane (`VoiceModeViewHost`) when the pane is narrow.
   const voiceMode = useComposerVoiceMode(
     sessionChatTarget,
     sessionChatTarget !== null &&
@@ -8520,8 +8465,6 @@ function ChatInputContent({
       webCoreProjectId === undefined,
   );
   const voiceModeActive = voiceMode?.active === true && !voiceRecording;
-  // The recording row also shows the speech model download a first take
-  // waits for.
   const dictationRowShown = voiceRecording || speechModelPrompt.downloading;
   const cancelDictation = useCallback((): void => {
     if (speechModelPrompt.downloading) {
@@ -8531,27 +8474,11 @@ function ChatInputContent({
     dictationInputModeRef.current = 'typed';
     void voice.cancel();
   }, [speechModelPrompt.downloading, speechModelPrompt.cancel, voice]);
-  // Enter while dictating: stop the take, and send once its words have
-  // landed in the draft (the session reports idle after committing them).
-  const sendAfterVoiceRef = useRef(false);
-  useEffect(() => {
-    // A take discarded on a chat switch must not send the incoming draft.
-    sendAfterVoiceRef.current = false;
-  }, [cancelShortcutChatKey]);
-  const sendDictation = useCallback((): void => {
-    sendAfterVoiceRef.current = true;
-    void voice.stop({ send: true });
-  }, [voice]);
-  useEffect(() => {
-    if (!sendAfterVoiceRef.current) return;
-    if (voice.state === 'error') {
-      sendAfterVoiceRef.current = false;
-      return;
-    }
-    if (voice.state !== 'idle') return;
-    sendAfterVoiceRef.current = false;
-    handleSend();
-  }, [voice.state, handleSend]);
+  const sendDictation = useDictationSend(
+    voice,
+    cancelShortcutChatKey,
+    handleSend,
+  );
   useDictationKeys({
     editor,
     active: dictationRowShown,
@@ -8568,18 +8495,23 @@ function ChatInputContent({
   const handleEditorChange = useCallback(
     (newValue: Descendant[]): void => {
       const shownTabId = shownTabIdRef.current;
-      // Caret movement has only set_selection operations. Programmatic
-      // restore/reset swaps children directly and calls onChange with none.
       const contentChanged =
         editor.operations.length === 0 ||
         editor.operations.some(
           (operation) => operation.type !== 'set_selection',
         );
-      if (contentChanged) {
-        draftRevisionRef.current += 1;
-      }
-      // A user edit, even one deleted again, makes the cleared composer theirs:
-      // a refused submission must not reappear over it (CAN-5348).
+      if (contentChanged) draftRevisionRef.current += 1;
+      if (installingDraft.current) return;
+      if (contentChanged) clearUnreadAccountNotice();
+      if (
+        shownTabId &&
+        !isEditingQueued &&
+        !historyNavigationProgrammaticChangeRef.current &&
+        editor.operations.some(
+          (operation) => operation.type !== 'set_selection',
+        )
+      )
+        noteChatDraftChanged(shownTabId);
       if (
         !isEditingQueued &&
         composerRecoveryTargetKey &&
@@ -8592,13 +8524,42 @@ function ChatInputContent({
         composerRecoveryStore.noteUserInput(composerRecoveryTargetKey);
       }
       if (
+        contentChanged &&
         !historyNavigationProgrammaticChangeRef.current &&
         messageHistoryNavigationRef.current?.tabId === shownTabId
       ) {
+        const history = messageHistoryNavigationRef.current;
+        if (shownTabId && history && !isEditingQueued) {
+          holdDisplacedReturn(shownTabId, history.draft);
+          rememberReturnedDraft(
+            shownTabId,
+            useWorkspaceContextStore.getState().accountEpoch,
+            newValue,
+            { prior: history.draft },
+          );
+        }
         messageHistoryNavigationRef.current = null;
       }
+      if (messageHistoryNavigationRef.current === null)
+        notePromptMentionDraftChange(
+          shownTabId,
+          () => serializeEditorValue(newValue).fileReferences,
+        );
       setValue([...newValue]);
       if (shownTabId && !isEditingQueued) {
+        const returnWaits = usePendingReturns
+          .getState()
+          .entries.some((entry) => entry.tabId === shownTabId);
+        if (
+          contentChanged &&
+          (hasOwnedDraft(shownTabId) || returnWaits) &&
+          !draftHasContent(getDraftForSave(shownTabId, newValue))
+        ) {
+          if (hasOwnedDraft(shownTabId))
+            editor.history = { undos: [], redos: [] };
+          if (returnWaits && !messageHistoryNavigationRef.current)
+            queueMicrotask(() => resumePrivateReturn(shownTabId));
+        }
         if (readTryItDraft(shownTabId))
           useChatStore
             .getState()
@@ -8612,7 +8573,14 @@ function ChatInputContent({
             );
       }
     },
-    [editor, isEditingQueued, getDraftForSave, composerRecoveryTargetKey],
+    [
+      editor,
+      isEditingQueued,
+      getDraftForSave,
+      composerRecoveryTargetKey,
+      notePromptMentionDraftChange,
+      clearUnreadAccountNotice,
+    ],
   );
 
   const editingAddAttachmentsRef = useRef(editingState?.onAddAttachments);
@@ -8636,7 +8604,6 @@ function ChatInputContent({
       void importWebCoreChatFiles(chatTarget, files, isCurrent)
         .then(({ attachments, problems }) => {
           if (!isCurrent()) return;
-          // A slower earlier batch adds to a later one's reasons.
           if (problems.length > 0)
             setAttachmentProblems((current) => [
               ...new Set([...current, ...problems]),
@@ -8662,9 +8629,6 @@ function ChatInputContent({
     [tabId],
   );
 
-  // CAN-9371: a new message in a local Cowork project stages its pasted,
-  // dropped and browsed files privately until Send. Eligibility picks the
-  // import route only; a staged tile stays staged if the mode changes.
   const draftStagingTargetFor = useCallback(
     (
       target: { projectId: string; worktreeId: string } | null | undefined,
@@ -8737,9 +8701,6 @@ function ChatInputContent({
     targetOverride,
   ]);
 
-  // ⌘/Ctrl+U (ECW-7984): the global shortcut handler identifies the active
-  // chat explicitly so a split layout with multiple visible composers opens
-  // exactly one attachment picker.
   useEffect(() => {
     const attachmentTarget =
       targetOverride ??
@@ -8776,10 +8737,6 @@ function ChatInputContent({
     targetOverride,
   ]);
 
-  // ⌥M / ⌥T (ECW-7984 follow-up). Unlike the ⌘U path above, which gates on
-  // layout visibility, these match on the full chat identity the global
-  // handler resolved from the store's ACTIVE tab — so exactly one composer
-  // reacts even when several split panels are visible at once.
   const composerShortcutTarget = useMemo((): ComposerShortcutScope | null => {
     const scopeTarget = targetOverride ?? selectedWorktree;
     if (!scopeTarget || !tabId) {
@@ -8804,7 +8761,6 @@ function ChatInputContent({
     !readOnly && editingState === undefined,
   );
 
-  // Hold ⌃M to dictate (a tap leaves the take running hands-free).
   const holdToDictate = useHoldToDictate(voice, {
     blocked: speechModelPrompt.preparing,
     interceptStart: speechModelPrompt.interceptStart,
@@ -8825,23 +8781,17 @@ function ChatInputContent({
       editingState === undefined,
   });
 
-  // Mirrors `handleImportAttachments`'s target resolution and pending-sink
-  // wiring exactly (including the editing-state override) so a staged Linear
-  // ticket lands in the same place a picked file attachment would.
-  const handleSelectLinearTicket = useCallback(
-    async (ticket: LinearTicketSearchResult) => {
+  const handleSelectIssue = useCallback(
+    async (issue: IssueTrackerIssueSummary) => {
       const attachmentTarget = targetOverride ?? selectedWorktree;
       if (!attachmentTarget) return;
-      await stageLinearTicketAttachment(
-        attachmentTarget,
-        ticket,
-        (attachments) =>
-          addPendingAttachmentsAndRefreshIndex(
-            attachmentTarget,
-            attachments,
-            editingAddAttachmentsRef.current,
-            targetOverride,
-          ),
+      await stageIssueAttachment(attachmentTarget, issue, (attachments) =>
+        addPendingAttachmentsAndRefreshIndex(
+          attachmentTarget,
+          attachments,
+          editingAddAttachmentsRef.current,
+          targetOverride,
+        ),
       );
     },
     [selectedWorktree, targetOverride],
@@ -8934,10 +8884,9 @@ function ChatInputContent({
             source: 'chat_input.paste_attachments',
           });
           if (!canStage()) return;
-          // The report's own error, so the toast links it instead of
-          // recording the same failure a second time.
-          addToast(ATTACHMENT_IMPORT_ERROR_MESSAGE, 'error', undefined, {
-            category: 'Chat',
+          raiseChatFailure({
+            source: 'chat-paste-attachments',
+            message: ATTACHMENT_IMPORT_ERROR_MESSAGE,
             ...(reported === undefined ? {} : { caught: reported.error }),
           });
         });
@@ -8948,7 +8897,7 @@ function ChatInputContent({
       filesGuestGate,
       interceptSecretPaste,
       readOnly,
-      addToast,
+      raiseChatFailure,
       selectedWorktree,
       targetOverride,
     ],
@@ -8960,9 +8909,6 @@ function ChatInputContent({
   const targetOverrideRef = useRef(targetOverride);
   targetOverrideRef.current = targetOverride;
 
-  // Files dropped anywhere on the chat attach to this composer; the chat
-  // dims while they are dragged over it. The queued-message editor keeps
-  // drops on its own box for the message it edits.
   const fileDrop = useChatFileDrop({
     boxRef: dropContainerRef,
     rootRef: composerRootRef,
@@ -9024,10 +8970,9 @@ function ChatInputContent({
             source: 'chat_input.drop_attachments',
           });
           if (!canStage()) return;
-          // The report's own error, so the toast links it instead of
-          // recording the same failure a second time.
-          addToast(ATTACHMENT_IMPORT_ERROR_MESSAGE, 'error', undefined, {
-            category: 'Chat',
+          raiseChatFailure({
+            source: 'chat-drop-attachments',
+            message: ATTACHMENT_IMPORT_ERROR_MESSAGE,
             ...(reported === undefined ? {} : { caught: reported.error }),
           });
         });
@@ -9035,58 +8980,12 @@ function ChatInputContent({
   });
 
   const bottomRowRef = useRef<HTMLDivElement>(null);
-  const [isCompact, setIsCompact] = useState(false);
-  // A narrow box draws its chips small: Plan and watchers as icons, a
-  // scheduled send as its time.
-  const [chipsCompact, setChipsCompact] = useState(false);
-  useLayoutEffect(() => {
-    // Measure the composer box: on one line the toolbar row has no box of
-    // its own (`display: contents`), so it cannot be observed.
-    const el = dropContainerRef.current;
-    if (!el) return;
-    const updateCompactState = (width: number): void => {
-      if (width <= 0) return;
-      const rootFontSize = Number.parseFloat(
-        getComputedStyle(document.documentElement).fontSize,
-      );
-      const compactBreakpoint = COMPACT_TOOLBAR_BREAKPOINT_REM * rootFontSize;
-      const compactHysteresis = COMPACT_TOOLBAR_HYSTERESIS_REM * rootFontSize;
-      setIsCompact((prev) =>
-        prev
-          ? width < compactBreakpoint + compactHysteresis
-          : width < compactBreakpoint,
-      );
-      const chipsBreakpoint = COMPACT_CHIPS_BREAKPOINT_REM * rootFontSize;
-      setChipsCompact((prev) =>
-        prev
-          ? width < chipsBreakpoint + compactHysteresis
-          : width < chipsBreakpoint,
-      );
-    };
-    updateCompactState(el.getBoundingClientRect().width);
-    const observer = new ResizeObserver((entries) => {
-      const entry = entries[0];
-      if (!entry) return;
-      updateCompactState(entry.contentRect.width);
-    });
-    observer.observe(el);
-    const scaleObserver = new MutationObserver(() => {
-      updateCompactState(el.getBoundingClientRect().width);
-    });
-    scaleObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-ui-scale'],
-    });
-    return (): void => {
-      observer.disconnect();
-      scaleObserver.disconnect();
-    };
-  }, [readOnly, tab?.id]);
+  const [isCompact = false, chipsCompact = false] = useComposerWidthCompact(
+    dropContainerRef,
+    COMPOSER_COMPACT_BREAKPOINTS_REM,
+    `${readOnly}:${tab?.id ?? ''}`,
+  );
 
-  // One line by default; anything else that lives in the box (attachments,
-  // selections) needs the full layout. Chips beside + (Plan, a scheduled
-  // send) and the terminal mode label share the one line until
-  // they leave the text too little room; then they take the row under it.
   const composerSideContentKey = [
     planReady ? 'plan-ready' : planMode ? 'plan' : '',
     showScheduledSendDraft && scheduledSendDraft
@@ -9096,8 +8995,6 @@ function ChatInputContent({
       ? `terminal:${terminalModeError ?? ''}:${scriptTypeahead.hint ?? ''}`
       : '',
     chipsCompact ? 'compact' : '',
-    // The recipient chip widens with the people here; a change retries the
-    // one line, so it unfolds again when they leave.
     roomMode
       ? `room:${roomComposer?.recipient ?? ''}:${
           roomComposer?.room.people.filter((person) => person.where === 'here')
@@ -9105,33 +9002,21 @@ function ChatInputContent({
         }`
       : '',
   ].join('|');
-  // Only chips can crowd the text. With none beside it, the one line keeps
-  // its text slot however narrow it gets (the placeholder truncates), so a
-  // panel still widening as it opens never flips the layout under typing.
   const composerHasSideChips =
     planMode ||
     planReady ||
     (showScheduledSendDraft && scheduledSendDraft !== null) ||
     isTerminalMode ||
     roomMode;
-  // Nothing but the text line (or voice mode's row in its place) fills the
-  // box: no prompt, chips row or attachments.
   const composerHoldsOneRow =
     !isEditingQueued &&
-    // A prompt lays out its own rows.
     !promptOpen &&
     pendingSelections.length === 0 &&
     pendingAttachments.length === 0 &&
-    // Catalog selections awaiting setup get their own row above the text.
     !effectivePluginSelections?.unresolvedCapabilities?.length;
   const composerInline = useOneLineComposer({
     boxRef: dropContainerRef,
     hasDraftText: serializedDraft.text.length > 0,
-    // Voice mode's row spans the box and its live words wrap; the shell
-    // keeps it a pill on its own (`voiceOnly`).
-    // Room mode keeps the one line (its recipient chip sits beside send)
-    // unless it draws a row above the editor inside the box: attached room
-    // messages or a room send's error (CAN-10563, CAN-10560).
     allowed: composerHoldsOneRow && !voiceModeActive && !roomHasRowsAboveEditor,
     draftRevision: value,
     minTextWidth: composerHasSideChips
@@ -9139,10 +9024,7 @@ function ChatInputContent({
       : undefined,
     sideContentKey: composerSideContentKey,
   });
-  // The selectors under the box keep their labels until that row runs out
-  // of room, independently of the box's own narrow layout.
   const statusRowRef = useRef<HTMLDivElement>(null);
-  // A Claude chat's interface modes, offered in the + menu under View.
   const claudeTuiChatsEnabled = useClaudeTuiChatsEnabled();
   const interfaceModeOptions =
     interfaceModeControl?.providerIsClaude && claudeTuiChatsEnabled
@@ -9157,11 +9039,6 @@ function ChatInputContent({
     useState<ComposerDensity>('comfortable');
   useLayoutEffect(() => {
     const node = composerRootRef.current;
-    // The composer and the transcript column are siblings inside the
-    // height-constrained `flex flex-col` wrapper that each ChatContent
-    // caller provides (through ChatContent's `display: contents` root), so
-    // that wrapper's height is the panel/surface height and does not change
-    // when the composer shrinks — no measure→shrink→remeasure feedback loop.
     const panel = findComposerDensityPanel(node);
     if (!panel || typeof ResizeObserver === 'undefined') {
       return undefined;
@@ -9183,7 +9060,6 @@ function ChatInputContent({
 
   const handleApprove = useCallback(() => {
     if (pendingExit && planReadOnlyHint === undefined) {
-      // A paired chat's card approves only its own chat (CAN-8569).
       void approvePlanExit(
         pendingExit.requestId,
         pairedComputerProjectId === undefined
@@ -9197,9 +9073,6 @@ function ChatInputContent({
     }
   }, [pendingExit, approvePlanExit, planReadOnlyHint, pairedComputerProjectId]);
 
-  // Open the pending plan's Plan panel beside this chat. The plan is created
-  // from the pending text when its tracked id was never persisted (seeded tab
-  // state), so the panel always has a plan to show.
   const handleExplorePlan = useCallback(async (): Promise<void> => {
     if (
       !pendingExit ||
@@ -9222,17 +9095,22 @@ function ChatInputContent({
         trackedPlanId,
       );
     } catch (error: unknown) {
-      addToast(
-        error instanceof Error ? error.message : 'Failed to open plan',
-        'error',
-        undefined,
-        { category: 'Chat', projectId, worktreeId, caught: error },
+      raiseActionFailure(
+        chatFailurePlace({
+          projectId,
+          worktreeId,
+          chatId: pendingExit.chatId,
+        }),
+        {
+          source: 'chat-open-plan',
+          message: "Couldn't open the plan.",
+          ...failureDetails(error),
+          retry: handleExplorePlan,
+        },
       );
     }
-  }, [pendingExit, trackedPlanId, addToast]);
+  }, [pendingExit, trackedPlanId]);
 
-  // The plan prompt moves the editor into its text row and back, so focus
-  // follows it once the box has re-rendered.
   const focusEditorAfterPlanCardRef = useRef(false);
   const closePlanCard = useCallback((): void => {
     focusEditorAfterPlanCardRef.current = true;
@@ -9251,7 +9129,6 @@ function ChatInputContent({
     if (activeQuestion)
       setQuestionPromptClosed(activeQuestion.requestId, false);
   }, [activeQuestion]);
-  // A picked answer takes the typed text with it, as a send would.
   const takeQuestionText = useCallback((): string => {
     const { text } = serializeEditorValue(editor.children);
     if (!text.trim()) return '';
@@ -9268,11 +9145,6 @@ function ChatInputContent({
       worktreeId: composerWorktreeId,
       chatId,
     };
-    // Explicit navigation to pending attention also reopens a prompt the
-    // reader previously collapsed to its composer chip. Neither action
-    // resolves the pending question or plan. A reveal fired before this
-    // composer mounted (another worktree's chat) waits until its question is
-    // here, so a question that loads just after mount still opens.
     const reveal = (): void => {
       reopenQuestionPrompt();
       reopenPlanCard();
@@ -9301,30 +9173,21 @@ function ChatInputContent({
     focusEditorAfterPlanCardRef.current = false;
     focusEditor(editor);
   }, [planCardOpen, questionPromptOpen, editor]);
-  // A prompt that closes on its own also moves the editor out of its row;
-  // focus goes back if that dropped it mid-typing.
   useRefocusAfterPromptClose(planCardOpen || questionPromptOpen, {
     rootRef: composerRootRef,
     focusEditor: (): void => focusEditor(editor),
     canFocus: isComposerVisible,
   });
 
-  // A prompt that shows (a question, its next step, or a waiting plan) puts
-  // the cursor in the composer's input, ready for a typed answer or note. It
-  // never takes focus from another field or terminal the user is typing in.
   const promptFocusKey = questionPromptOpen
     ? `question:${activeQuestion?.requestId ?? ''}:${questionPrompt.prompt.step}`
     : planCardOpen
       ? `plan:${planRequestKey ?? ''}`
       : null;
-  // A question step with its own field focuses that field instead
-  // (QuestionPrompt).
   const promptFocusesEditor =
     !questionPromptOpen || questionPrompt.prompt.kind !== 'field';
   useEffect(() => {
     if (promptFocusKey === null || !promptFocusesEditor) return;
-    // The prompt moves the editor into its text row: wait for Slate to
-    // render it there before focusing.
     const frame = requestAnimationFrame(() => {
       if (!isComposerVisible()) return;
       if (!isTypingOutside(composerRootRef.current)) focusEditor(editor);
@@ -9348,8 +9211,6 @@ function ChatInputContent({
     target: 'worktree',
     capabilities: scopeCapabilities,
   });
-  // Implement and its keyboard shortcut share one check, so the shortcut
-  // never approves a plan the button can't, such as a Cursor plan (CAN-9377).
   const planImplementEnabled = !planReviewClosed && planImplementationAllowed;
   const planApprovalOptions: readonly PlanApprovalOption[] = [
     {
@@ -9381,8 +9242,6 @@ function ChatInputContent({
       : null,
   );
 
-  // The Feed's Run it as a workflow opens this chat and asks for the same
-  // picker this prompt's answer opens.
   const planWorkflowChatId = pendingExitChatId ?? tabId;
   useEffect(() => {
     if (
@@ -9434,7 +9293,6 @@ function ChatInputContent({
       setPipelineRunning(true);
       setPipelineRunError(null);
 
-      // Execute the pipeline and only dismiss plan approval on success
       let result: { success: boolean; error?: string; data?: { id?: string } };
       try {
         const appAdvisorPipelineWatchers =
@@ -9511,18 +9369,11 @@ function ChatInputContent({
     ],
   );
 
-  // A row that must be enabled first returns its outcome to the composer
-  // menu, which shows the row enabling and reports a failure in place.
-  // Dismissing the menu aborts `pick.signal`: the enable still runs to its
-  // end, but inserts nothing.
   const handleSelectCommand = useCallback(
     (
       cmd: SlashCommandData,
       pick?: ComposerMenuPick,
     ): Promise<ComposerMenuCommandOutcome> | undefined => {
-      // Replaces the trigger the command was picked from; while the menu
-      // holds an enabling pick, an edited trigger inserts nothing and this
-      // reports `false`.
       const insertSelection = (selected: typeof cmd): boolean => {
         if (!composerMenu.consumeTrigger()) return false;
         Transforms.insertText(editor, getSlashCommandInsertText(selected));
@@ -9560,7 +9411,7 @@ function ChatInputContent({
           ...(canUsePlanMode
             ? { plan: () => togglePlanMode(targetOverride) }
             : {}),
-          ...(supportsFastMode ? { fast: cycleSpeed } : {}),
+          ...(supportsFastMode ? { fast: cycleSpeedFromMenu } : {}),
           ...(showScheduleControls
             ? { schedule: () => setScheduleModalOpen(true) }
             : {}),
@@ -9570,7 +9421,10 @@ function ChatInputContent({
           handlers,
           syncDraft: syncEditorValue,
           onUnavailable: () =>
-            addToast('This action is unavailable in this composer.', 'error'),
+            raiseChatFailure({
+              source: 'chat-composer-action',
+              message: "This action isn't available in this chat.",
+            }),
         });
         return undefined;
       }
@@ -9580,22 +9434,12 @@ function ChatInputContent({
         focusEditor(editor);
       };
 
-      // Available-to-enable rows: enable the underlying skill/plugin for this
-      // chat (like the plugin picker), validate it live, then insert the
-      // RESOLVED invocation text. Inherited rows take the same path for the
-      // resolved id alone. Other discovered rows fall straight through.
       if (!inventoryRowNeedsResolution(cmd)) {
         insertDiscovered();
         return undefined;
       }
 
       const entry = cmd.inventoryEntry;
-      // Every enable failure is logged into the app diagnostics
-      // (`app-events`) with the chat, project and worktree the removed toast
-      // carried. The open menu shows it in place, and its banner records the
-      // surfaced error; a pick the person dismissed shows nothing, since a
-      // failed on-screen action does not toast (feedback.md, legacy error
-      // ratchet).
       const reportEnableFailure = (status: string): void =>
         reportRendererConsoleError('Composer menu could not enable a command', {
           status,
@@ -9610,7 +9454,6 @@ function ChatInputContent({
           ...(tab ? { chatId: tab.id } : {}),
         });
       if (!entry || !slashCommandTarget || !tab || !inventoryProviderType) {
-        // Nothing to enable here, so the menu offers no Try again.
         reportEnableFailure('unavailable');
         return Promise.resolve('unavailable');
       }
@@ -9619,8 +9462,6 @@ function ChatInputContent({
 
       let inserted = false;
       const enableAndInsert = async (): Promise<ComposerMenuCommandOutcome> => {
-        // The chat's checkout: Claude Code plugins installed for one
-        // repository are inherited (and numbered) only there.
         const projectPath = await window.api
           .getWorktreePath({
             projectId: target.projectId,
@@ -9646,25 +9487,26 @@ function ChatInputContent({
             resolveSelection: (request) =>
               window.invocableInventory.resolveSelection(request),
             applySelections: (next) =>
-              setPluginSelections(
+              saveMenuPluginSelections(
+                useChatStore.getState,
+                {
+                  projectId: target.projectId,
+                  worktreeId: target.worktreeId,
+                  chatId: tab.id,
+                },
                 stripAgentOnlyChatPluginSelections(
                   next,
                   agentPluginSelections,
                   pluginSelections,
                 ),
-                targetOverride,
               ),
             insertResolvedText: (insertText) => {
-              // The person dismissed the menu: the enable stands, but the
-              // command is not inserted.
               if (pick?.signal.aborted) return;
-              // Reuse the trigger-range replacement with the resolved value.
               if (!insertSelection({ ...cmd, insertText })) return;
               inserted = true;
               syncEditorValue();
               focusEditor(editor);
             },
-            // The outcome below reports a failure.
             onError: () => undefined,
             refreshInventory: () => {
               void invocableInventory.refresh();
@@ -9672,7 +9514,7 @@ function ChatInputContent({
           },
         });
         if (outcome !== 'inserted') {
-          reportEnableFailure(outcome);
+          if (outcome !== 'save-failed') reportEnableFailure(outcome);
           return 'failed';
         }
         return inserted ? 'done' : 'skipped';
@@ -9689,18 +9531,17 @@ function ChatInputContent({
       canUsePlanMode,
       togglePlanMode,
       supportsFastMode,
-      cycleSpeed,
+      cycleSpeedFromMenu,
       showScheduleControls,
       planPipelineAllowed,
       pendingExit,
-      addToast,
+      raiseChatFailure,
       editor,
       inventoryProviderType,
       effectivePluginSelections,
       invocableInventory,
       agentPluginSelections,
       pluginSelections,
-      setPluginSelections,
       slashCommandTarget,
       syncEditorValue,
       selectedRepoId,
@@ -9729,14 +9570,13 @@ function ChatInputContent({
     [confirmComposerTurn, verifyStreamingTabs],
   );
 
-  // Offered only where the default placeholder would show, so it never hides
-  // a question, plan, approval or other prompt the composer is waiting on.
+  const defaultPlaceholder = isAccountHarness
+    ? 'Send a message'
+    : (hostPlaceholder ?? chatPlaceholder);
   const promptSuggestion = offeredPromptSuggestion({
     suggestion: promptSuggestionEntry?.suggestion,
     dismissed: promptSuggestionEntry?.dismissed ?? false,
     latestUserMessageId,
-    // Untrimmed: Slate hides the placeholder for any text, whitespace too, and
-    // Tab must not insert a suggestion the person can no longer see.
     draftEmpty:
       serializedDraft.text.length === 0 &&
       serializedDraft.fileReferences.length === 0 &&
@@ -9750,21 +9590,303 @@ function ChatInputContent({
       !isTerminalMode &&
       !pendingExit &&
       !approvalPending &&
+      !roomMode &&
       !isStreaming &&
-      !isAccountHarness &&
       !readOnly &&
       !sandbox,
+    hasQueuedMessages: (tab?.queuedMessageCount ?? 0) > 0,
   });
 
+  const promptStashOn = useLabsExperimentEnabled(PROMPT_STASH_EXPERIMENT_ID);
+  const stashCloudChat =
+    tabId !== undefined &&
+    (isWebCoreScope(tabId) ||
+      isWebCoreScope((targetOverride ?? selectedWorktree)?.projectId ?? ''));
+  const stashAssistantChat =
+    autoRoutingProjectId === APP_ADVISOR_PROJECT_ID ||
+    autoRoutingProjectId === PIPELINE_EDITOR_PROJECT_ID ||
+    autoRoutingProjectId === PLAN_EXPLORE_CHAT_PROJECT_ID ||
+    autoRoutingProjectId === CODE_REVIEW_CHAT_PROJECT_ID;
+  const stashChatId =
+    promptStashOn &&
+    !isEditingQueued &&
+    !readOnly &&
+    !isTerminalMode &&
+    !stashCloudChat &&
+    !stashAssistantChat &&
+    !sandbox
+      ? tabId
+      : undefined;
+  const stashChord = usePromptStashShortcut();
+  const stashChordLabel =
+    stashChord === null
+      ? null
+      : formatAcceleratorForDisplay(stashChord, rendererShortcutPlatform());
+  const storedStashEntries = usePromptStash(stashChatId);
+  const [stashMenuOpen, setStashMenuOpen] = useState(false);
+  const [stashNotice, setStashNotice] = useState<
+    | { readonly kind: 'saved' | 'failed'; readonly text: string }
+    | { readonly kind: 'deleted'; readonly entryId: string }
+    | null
+  >(null);
+  const pendingStashDelete =
+    stashNotice?.kind === 'deleted' ? stashNotice.entryId : null;
+  const stashEntries = useMemo(
+    () =>
+      pendingStashDelete === null
+        ? storedStashEntries
+        : storedStashEntries.filter((entry) => entry.id !== pendingStashDelete),
+    [storedStashEntries, pendingStashDelete],
+  );
+  const stashDeleteUndoneRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (stashNotice?.kind !== 'deleted' || stashChatId === undefined)
+      return undefined;
+    const { entryId } = stashNotice;
+    const chatId = stashChatId;
+    return (): void => {
+      if (stashDeleteUndoneRef.current === entryId) {
+        stashDeleteUndoneRef.current = null;
+        return;
+      }
+      deletePromptStashEntry(chatId, entryId);
+    };
+  }, [stashNotice, stashChatId]);
+  const stashMenuShown = stashMenuOpen && stashEntries.length > 0;
+  const stashMenuEntries = useMemo(
+    () =>
+      stashMenuShown
+        ? stashEntries.map((entry) => ({
+            id: entry.id,
+            preview: promptStashPreview(entry),
+            savedAt: entry.savedAt,
+          }))
+        : [],
+    [stashMenuShown, stashEntries],
+  );
+  useEffect(() => {
+    setStashMenuOpen(false);
+    setStashNotice(null);
+  }, [stashChatId]);
+  const composerHasText = serializedDraft.text.trim().length > 0;
+  useEffect(() => {
+    if (composerHasText)
+      setStashNotice((current) =>
+        current !== null && current.kind !== 'failed' ? null : current,
+      );
+  }, [composerHasText]);
+  const roomActive = roomComposer !== null;
+  useEffect(() => {
+    if (roomActive) setStashMenuOpen(false);
+  }, [roomActive]);
+  useEffect(() => {
+    if (stashEntries.length === 0) setStashMenuOpen(false);
+  }, [stashEntries.length]);
+  const stashTarget =
+    targetOverride ??
+    (selectedWorktree && tabId
+      ? { ...selectedWorktree, chatId: tabId }
+      : undefined);
+
+  const stashChatStateRefusal = (): string | null => {
+    if (messageHistoryNavigationRef.current?.tabId === stashChatId)
+      return 'Return to your draft to stash or restore one.';
+    if (voiceRecording) return STASH_DICTATION_REFUSAL;
+    if (questionPromptOpen)
+      return 'Answer or dismiss the question to stash or restore a draft.';
+    if (roomComposer !== null) return STASH_LIVE_SHARE_REFUSAL;
+    if (attachedQuote !== undefined) return STASH_QUOTE_REFUSAL;
+    if (composerContextProject !== undefined)
+      return 'Remove the project context to stash or restore a draft.';
+    if (tab?.scheduledSendDraft !== undefined)
+      return 'Clear the scheduled send to stash or restore a draft.';
+    if (tab?.pendingRevertAttachmentPath !== undefined)
+      return 'Send or remove the revert summary to stash or restore a draft.';
+    return null;
+  };
+
+  const stashRowShown =
+    stashChatId !== undefined &&
+    (!composerMenu.open ||
+      (composerMenu.origin === 'toolbar' && composerMenu.query === ''));
+  const stashRowContent =
+    serializedDraft.text.trim().length > 0 ||
+    serializedDraft.fileReferences.length > 0
+      ? 'draft'
+      : pendingAttachments.length > 0 || pendingSelections.length > 0
+        ? 'other'
+        : 'empty';
+
+  const composerIsEmpty = (): boolean => {
+    const { text, fileReferences } = serializeEditorValue(editor.children);
+    return (
+      text.trim().length === 0 &&
+      fileReferences.length === 0 &&
+      pendingAttachments.length === 0 &&
+      pendingSelections.length === 0
+    );
+  };
+
+  const restoreStashedDraft = (entryId: string): void => {
+    if (stashChatId === undefined) return;
+    const refusal = stashChatStateRefusal();
+    if (refusal !== null) {
+      setStashMenuOpen(false);
+      setStashNotice({ kind: 'failed', text: refusal });
+      return;
+    }
+    if (!composerIsEmpty()) {
+      setStashMenuOpen(false);
+      setStashNotice({
+        kind: 'failed',
+        text: 'Clear the composer to restore a stashed draft.',
+      });
+      return;
+    }
+    const entry = readPromptStash(stashChatId).find(
+      (candidate) => candidate.id === entryId,
+    );
+    if (!entry) return;
+    if (putDraftInComposer(stashChatId, entry.content))
+      takePromptStashEntry(stashChatId, entryId);
+    else
+      setStashNotice({
+        kind: 'failed',
+        text: "The draft is back in the composer and still stashed: it couldn't be saved as this chat's draft.",
+      });
+  };
+
+  const putDraftInComposer = (
+    chatId: string,
+    content: readonly Descendant[],
+  ): boolean => {
+    const state = useChatStore.getState();
+    restoreEditorContent(editor, structuredClone([...content]));
+    const restored = structuredClone(editor.children);
+    setValue(restored);
+    const stored = isRemoteWindow() || state.commitTabDraft(chatId, restored);
+    if (stored) loadedDraft.current = restored;
+    Transforms.select(editor, Editor.end(editor, []));
+    focusEditor(editor);
+    return stored;
+  };
+
+  const stashFailureCopy: Record<
+    Exclude<PromptStashResult, 'stashed' | 'empty'>,
+    string
+  > = {
+    full: 'This chat has 50 stashed drafts. Delete one to stash another.',
+    'too-large':
+      'This draft is too large to stash. It is still in the composer.',
+    failed: "Couldn't stash the draft. It is still in the composer.",
+  };
+
+  const restoreFromStash = (): void => {
+    const refusal = stashChatStateRefusal();
+    if (refusal !== null) {
+      setStashNotice({ kind: 'failed', text: refusal });
+      return;
+    }
+    const [only] = stashEntries;
+    setStashNotice(null);
+    if (stashEntries.length === 1 && only) restoreStashedDraft(only.id);
+    else if (stashEntries.length > 1) setStashMenuOpen(true);
+  };
+
+  const stashDraft = (): void => {
+    if (stashChatId === undefined) return;
+    const refusal = stashChatStateRefusal();
+    if (refusal !== null) {
+      setStashNotice({ kind: 'failed', text: refusal });
+      return;
+    }
+    if (hasOwnedDraft(stashChatId)) {
+      setStashNotice({
+        kind: 'failed',
+        text: "A dictated, sent or returned message can't be stashed. Send it or clear it first.",
+      });
+      return;
+    }
+    if (pendingAttachments.length > 0 || pendingSelections.length > 0) {
+      setStashNotice({
+        kind: 'failed',
+        text: 'Stashing keeps text and @ mentions only. Send or remove the attached files and code selections first.',
+      });
+      return;
+    }
+    if (pendingStashDelete !== null)
+      deletePromptStashEntry(stashChatId, pendingStashDelete);
+    const result = stashPrompt(
+      stashChatId,
+      structuredClone(editor.children),
+      stashTarget
+        ? promptStashScope(stashTarget.projectId, stashTarget.worktreeId)
+        : undefined,
+    );
+    if (result === 'empty') return;
+    if (result !== 'stashed') {
+      setStashNotice({ kind: 'failed', text: stashFailureCopy[result] });
+      return;
+    }
+    setStashNotice({
+      kind: 'saved',
+      text:
+        stashChordLabel === null
+          ? 'Draft stashed.'
+          : `Draft stashed. Press ${stashChordLabel} in an empty composer to bring it back.`,
+    });
+    const state = useChatStore.getState();
+    resetEditor(editor);
+    setValue(createEmptyValue());
+    state.clearTabDraft(stashChatId);
+    focusEditor(editor);
+  };
+
+  const handleStashShortcut = (): void => {
+    if (composerIsEmpty()) restoreFromStash();
+    else stashDraft();
+  };
+
+  const handleStashShortcutRef = useRef(handleStashShortcut);
+  handleStashShortcutRef.current = handleStashShortcut;
+  useEffect(() => {
+    if (stashChatId === undefined) return undefined;
+    const handler = (event: Event): void => {
+      const detail: unknown =
+        event instanceof CustomEvent ? event.detail : null;
+      if (
+        event.defaultPrevented ||
+        typeof detail !== 'object' ||
+        detail === null ||
+        !('chatId' in detail) ||
+        detail.chatId !== stashChatId ||
+        !isComposerVisible()
+      )
+        return;
+      event.preventDefault();
+      window.setTimeout(() => {
+        if (isComposerVisible()) handleStashShortcutRef.current();
+      }, 0);
+    };
+    document.addEventListener(PROMPT_STASH_EVENT, handler);
+    return (): void => {
+      document.removeEventListener(PROMPT_STASH_EVENT, handler);
+    };
+  }, [isComposerVisible, stashChatId]);
+
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>): void => {
-    // The room's `@` menu (CAN-10563) takes its keys first while open.
+    if (
+      e.key === 'Enter' &&
+      e.repeat &&
+      !e.nativeEvent.isComposing &&
+      (!e.shiftKey || e.metaKey || e.ctrlKey)
+    ) {
+      e.preventDefault();
+      return;
+    }
     if (roomComposer?.mention.onKeyDown(e)) return;
-    // The `!` typeahead runs before send: Enter/Tab pick a script while it is
-    // open, and an unmatched draft still sends raw.
     if (scriptTypeahead.handleKeyDown(e)) return;
     if (composerMenu.handleKeyDown(e)) return;
-    // Menus had the key first, so their Tab and Escape still work. With no
-    // suggestion offered, Tab keeps moving focus.
     const suggestionAction = promptSuggestionKeyAction(
       {
         key: e.key,
@@ -9787,8 +9909,6 @@ function ChatInputContent({
       usePromptSuggestionStore.getState().dismiss(promptSuggestionTarget);
       return;
     }
-    // Cancel an active dictation session when the user hits Escape, and keep
-    // any keystroke from staying marked as voice input.
     if (e.key === 'Escape' && voice.state !== 'idle') {
       e.preventDefault();
       dictationInputModeRef.current = 'typed';
@@ -9799,9 +9919,32 @@ function ChatInputContent({
       dictationInputModeRef.current = 'typed';
     }
 
+    if (
+      stashChatId !== undefined &&
+      isPromptStashShortcutEvent(
+        {
+          code: e.code,
+          key: e.key,
+          metaKey: e.metaKey,
+          ctrlKey: e.ctrlKey,
+          altKey: e.altKey,
+          shiftKey: e.shiftKey,
+          isComposing: e.nativeEvent.isComposing,
+          altGraph: e.getModifierState('AltGraph'),
+        },
+        stashChord,
+        rendererShortcutPlatform(),
+      )
+    ) {
+      e.preventDefault();
+      if (e.repeat) return;
+      if (composerMenu.open) composerMenu.onOpenChange(false);
+      handleStashShortcut();
+      return;
+    }
+
     if (!isEditingQueued && handleMessageHistoryKeyDown(e)) return;
 
-    // ⌘/Ctrl+Enter while a turn runs: send the way Enter doesn't.
     if (
       isStreaming &&
       !isEditingQueued &&
@@ -9827,8 +9970,6 @@ function ChatInputContent({
       e.preventDefault();
       handleSend();
     }
-    // ⌘/Ctrl+Shift+Enter → approve plan exit (suppressed in edit-queued mode
-    // since the plan-exit bar is hidden and Cancel/Save own the action row).
     if (
       !isEditingQueued &&
       pendingExit &&
@@ -9870,7 +10011,6 @@ function ChatInputContent({
       setHandoffLoading(true);
       setHandoffUsingDefault(useDefaultModel);
       setHandoffError(null);
-      // The repair stays up while its own button runs, then settles.
       void handleStaleSessionHandOff(
         useDefaultModel ? { useDefaultModel: true } : undefined,
       )
@@ -9907,8 +10047,6 @@ function ChatInputContent({
     setHandoffRepair(null);
   }, []);
 
-  // Expanded, the editor sizes to its text like the one-line composer;
-  // the density step only caps its height on short panels.
   const expandedEditorContainerClassName =
     expandedComposerEditorContainerClassName(composerDensity);
   const slateContainerClassName = expandedEditorContainerClassName;
@@ -9921,14 +10059,8 @@ function ChatInputContent({
         primary={primary}
       />
     ) : null;
-  // The dictation microphone, then the voice mode button beside it. The
-  // microphone is the secondary action: it keeps its place and its quiet
-  // look whether or not there is a draft.
   const renderVoiceButton = (): JSX.Element | null =>
     voiceAvailable || voiceMode !== null ? (
-      // No gap inside the pair: two quiet buttons carry their own padding,
-      // so their icons sit as far apart as the second is from the filled
-      // button after it.
       <div className="flex shrink-0 items-center">
         {renderDictationButton()}
         {renderVoiceModeButton(false)}
@@ -9949,8 +10081,6 @@ function ChatInputContent({
       />
     ) : null;
 
-  // Terminal mode keeps the default box and adds its dashed warning edge,
-  // red while the last command could not be sent.
   /* eslint-disable shadcn/require-static-classes -- Preserve the existing terminal and prompt recipes in the shared shell. */
   const shellDecoration = isTerminalMode
     ? terminalModeError === null
@@ -9989,8 +10119,6 @@ function ChatInputContent({
         .getState()
         .saveTabDraft(chatId, [{ type: 'paragraph', children: [{ text }] }]);
     if (isPairedComputerId(target.projectId)) {
-      // That computer creates the chat with its own defaults, as its New chat
-      // does (CAN-8567); the draft lands once the chat arrives (CAN-9186).
       void createPairedChat(target, (arrived) => saveDraft(arrived.id));
       return;
     }
@@ -10053,9 +10181,9 @@ function ChatInputContent({
     onEnablePlanMode: () => {
       if (!tabId) return false;
       const current = useChatStore.getState();
-      const currentTab = Object.values(current.worktreeChats)
-        .flatMap((state) => state.tabs)
-        .find((candidate) => candidate.id === tabId);
+      const currentTab = current.worktreeChats[
+        `${composerProjectId}/${composerWorktreeId}`
+      ]?.tabs.find((candidate) => candidate.id === tabId);
       if (
         !currentTab ||
         resolveEffectiveProviderType(
@@ -10082,8 +10210,6 @@ function ChatInputContent({
     onAccepted: () => trackPlanModeHintAction('accepted', 'chat'),
     onDismissed: () => trackPlanModeHintAction('dismissed', 'chat'),
   });
-  // App Advisor never shows the star prompt; a brand without a source
-  // repository has no store, so nothing counts or shows there either.
   const starPromptStore = isAppAdvisorComposer
     ? null
     : getGitHubStarPromptStore();
@@ -10101,9 +10227,6 @@ function ChatInputContent({
       trackGitHubStarPromptAction('opened', { fallback }),
     onDismissed: () => trackGitHubStarPromptAction('dismissed'),
   });
-  // The chat-state notices (refresh, paired connection, refused changes)
-  // ride the stack of whichever composer shows: the chat's main composer,
-  // or the queued-message editor while the main one is hidden behind it.
   const composerSuspended = useComposerNoticeSuspended();
   const chatStateTarget = targetOverride ?? selectedWorktree;
   const chatStateNotices =
@@ -10122,12 +10245,9 @@ function ChatInputContent({
         data-chat-composer-tab-id={tabId}
         className="relative z-30 mx-auto w-full max-w-[var(--chat-composer-shell-width)] chat-width-transition shrink-0 px-4 pb-4 pt-2"
       >
-        {/* A refresh error or paired-computer notice still shows on a
-            read-only chat, in the composer's stack. */}
         <ComposerNoticeStack data-testid="chat-input-notices">
           {chatStateNotices}
         </ComposerNoticeStack>
-        {/* The banners above the composer, in place of the box. */}
         <NoticeShapeProvider shape="composer">
           {pairedComputerProjectId !== undefined ? (
             <Notice
@@ -10139,8 +10259,6 @@ function ChatInputContent({
               Messages are read-only on the paired computer.
             </Notice>
           ) : handoffRepair !== null ? (
-            // In place of the notice whose Hand off stopped: one problem,
-            // one notice. Choose a model brings that notice back.
             <HandoffModelRepairNotice
               unavailable={handoffRepair}
               kind="stale-session"
@@ -10161,8 +10279,6 @@ function ChatInputContent({
               Your last message was not delivered.
             </Notice>
           ) : tab?.importedFrom !== undefined ? (
-            // A chat imported as history: say where it came from, not that
-            // it was archived.
             <Notice
               intent="neutral"
               role="none"
@@ -10189,8 +10305,6 @@ function ChatInputContent({
     );
   }
 
-  // The editor and the controls around it, laid out by the box below: in
-  // the box itself, or in the plan-approval prompt's text row.
   const composerEditor = (
     <ComposerEditor
       editor={editor}
@@ -10233,19 +10347,14 @@ function ChatInputContent({
                         ? 'Message everyone, or type @agent'
                         : isStreaming
                           ? runningTurnPlaceholder(runningTurnSendMode)
-                          : isAccountHarness
-                            ? 'Send a message'
-                            : (promptSuggestion ??
-                              hostPlaceholder ??
-                              chatPlaceholder)
+                          : (promptSuggestion ?? defaultPlaceholder)
       }
+      label={promptSuggestion !== null ? defaultPlaceholder : undefined}
       placeholderSuffix={
         promptSuggestion !== null ? <PromptSuggestionKeyHint /> : undefined
       }
     />
   );
-  // Room mode's recipient chip, first on the trailing side, beside the send
-  // it scopes (CAN-10560).
   const roomRecipient =
     roomMode && roomComposer !== null && !promptOpen ? (
       <RoomRecipientControl roomComposer={roomComposer} />
@@ -10286,15 +10395,11 @@ function ChatInputContent({
         dataTestId="chat-input-controls-row"
         capsuleLayout
         compact={isCompact}
-        // In the plan prompt's text row the controls sit on its one line, as
-        // on the one-line composer.
         inline={composerInline || promptOpen}
         rowRef={bottomRowRef}
         leadingSlot={
           <>
             <div
-              // The prompt shows no +, but + stays mounted out of view: its menu
-              // is the popup @, / and $ open over the box, there as here.
               className={
                 promptOpen
                   ? 'sr-only'
@@ -10307,12 +10412,6 @@ function ChatInputContent({
                 composerMenu.open ? 'true' : undefined
               }
             >
-              {/* Non-interactive anchor for composer submenus. `Menu` attaches an
-                  ArrowDown/ArrowUp open listener to its anchor, so anchoring the
-                  popup on the wrapper that CONTAINS the `+` button gave ArrowDown a
-                  second meaning: the button's keydown bubbled to the wrapper and
-                  opened both surfaces. This span shares the wrapper's box (so
-                  placement is unchanged) without containing the trigger. */}
               <span
                 ref={composerPopupAnchorRef}
                 aria-hidden="true"
@@ -10328,18 +10427,16 @@ function ChatInputContent({
                   : {})}
                 {...(scopeCapabilities.chatInterfaceModes === true &&
                 pickersEnabled
-                  ? { onPickLinear: (): void => setLinearPickerOpen(true) }
+                  ? {
+                      onPickIssue: (): void => setIssuePickerOpen(true),
+                      issueProjectId: attachmentScopeProjectId ?? null,
+                    }
                   : {})}
                 disabled={isTerminalMode || sandbox}
                 dataTestIdPrefix="chat-input"
-                // The pickers' spacing: clear of the composer, like the
-                // model and approval menus.
                 gap={PICKER_GAP}
                 triggerRef={plusTriggerRef}
                 capsuleTrigger
-                // A chat scope that serves no attachments, plugins, files or
-                // composer actions shows no `+`; each key a backend turns on
-                // brings its row, and the `+`, back.
                 hideTriggerWhenEmpty
                 controller={composerMenu}
                 {...(fileTypeaheadEnabled
@@ -10355,18 +10452,12 @@ function ChatInputContent({
                 commands={composerCommands}
                 pluginSelections={effectivePluginSelections}
                 providerScope={effectiveProviderType ?? 'mixed'}
-                // The inline pick lists this computer's marketplaces and writes
-                // the local core's selection: a cloud or paired chat picks from
-                // its own catalog.
                 {...(localPluginControls.inlinePick
                   ? {
                       onSelectPlugin: (
                         ref: { marketplaceId: string; pluginName: string },
                         { label, enabled }: { label: string; enabled: boolean },
                       ): void => {
-                        // The mention pill lands regardless of enablement state
-                        // so an already-enabled plugin can still be called out
-                        // inline.
                         composerMenu.insertPlugin({ ...ref, label });
                         syncEditorValue();
                         if (!enabled) void enablePluginsForChat([ref]);
@@ -10394,6 +10485,17 @@ function ChatInputContent({
                     : {}),
                   ...(showScheduleControls
                     ? { onSchedule: (): void => setScheduleModalOpen(true) }
+                    : {}),
+                  ...(stashRowShown
+                    ? {
+                        stash: {
+                          content: stashRowContent,
+                          stashedCount: stashEntries.length,
+                          shortcut: stashChordLabel,
+                          onStash: stashDraft,
+                          onRestore: restoreFromStash,
+                        },
+                      }
                     : {}),
                   ...(interfaceModeOptions && interfaceModeControl
                     ? {
@@ -10455,12 +10557,6 @@ function ChatInputContent({
           ) : null
         }
         trailingSlot={
-          // Editing a queued message, Cancel and Save take send's place,
-          // as capsules at send's height. Otherwise (the plan prompt's text
-          // row too) the microphone keeps its place beside the trailing
-          // action, and with an empty draft voice mode takes Send's slot,
-          // so nothing moves or changes weight as the person types.
-          // A shell command is typed, not dictated: no microphone.
           <>
             {roomRecipient}
             {isEditingQueued && editingState ? (
@@ -10481,9 +10577,6 @@ function ChatInputContent({
               readOnlyPlanHolds ? null : questionPromptOpen &&
               (questionPrompt.prompt.skips(serializedDraft.text) ||
                 questionPrompt.prompt.sendAnswers(serializedDraft.text)) ? (
-              // An open question owns the trailing action, even mid-turn: stop
-              // returns once the question is closed (x or Esc).
-              // Until something is answered, Skip takes send's place.
               <>
                 {renderVoiceButton()}
                 {questionPrompt.prompt.skips(serializedDraft.text) &&
@@ -10521,10 +10614,6 @@ function ChatInputContent({
               !cancelShortcutArmed &&
               !stopPressedHere &&
               cloudStop === undefined ? (
-              // Typed while a turn runs: Send takes Stop's place and names what
-              // Enter does, and ⌘↵ when this chat can steer. Esc still stops.
-              // A Stop already pressed, armed or refused keeps its slot, and so
-              // does a pane that doesn't own Esc (an inactive split pane).
               <>
                 {renderDictationButton()}
                 <ComposerSendButton
@@ -10565,7 +10654,6 @@ function ChatInputContent({
                 />
               </>
             ) : isStreaming ? (
-              // Beside Stop only the microphone: voice mode waits for the turn.
               <>
                 {renderDictationButton()}
                 <ComposerSendButton
@@ -10576,8 +10664,9 @@ function ChatInputContent({
                     cloudStop === 'stopping' || cloudStop === 'retryable'
                   }
                   stopRetryable={cloudStop === 'retryable'}
-                  // A turn still starting on a sleeping project ends only once
-                  // it wakes: the stop says what it waits for (CAN-6721).
+                  stopSent={
+                    cloudStop === undefined && stopPressedHere && stopRequested
+                  }
                   stopWaitsForWake={cloudTurnWaitsForWake}
                   armed={cancelShortcutArmed}
                   shortcutReady={composerShortcutsEnabled}
@@ -10585,13 +10674,9 @@ function ChatInputContent({
                 />
               </>
             ) : voiceMode !== null &&
-              // In room mode the room send keeps its slot (CAN-10563).
               !roomMode &&
               !draftHasSendableContent &&
               pendingModelChange === undefined ? (
-              // Nothing to send: voice mode is the primary action, in Send's
-              // slot and Send's look. Typing swaps only the icon in that
-              // slot, so nothing beside it moves or changes weight.
               <>
                 {renderDictationButton()}
                 {renderVoiceModeButton(true)}
@@ -10639,7 +10724,6 @@ function ChatInputContent({
       />
     );
 
-  // A prompt's text row: the composer's own editor, microphone, and send.
   const promptTextRow = voiceRecording ? (
     <div className="flex min-w-0 flex-1 flex-col">
       {composerEditor}
@@ -10661,31 +10745,14 @@ function ChatInputContent({
       data-composer-motion-scope
       data-composer-density={composerDensity}
       data-question-prompt={questionPromptOpen}
-      // Under the controls row the panel edge sits as far from the controls
-      // as the composer box does above them (8px each side).
       className="relative z-30 mx-auto w-full max-w-[var(--chat-composer-shell-width)] chat-width-transition shrink-0 px-4 pt-2 pb-2"
     >
-      {/*
-        Guidance and its dismissal are owned by the hook, which resets them on
-        every attempt. Keying dismissal on the error message here used to
-        silence this modal permanently: a denied microphone reports the same
-        string on every retry.
-      */}
       <VoiceDictationErrorModal
         guidance={voice.errorGuidance}
         onDismiss={voice.dismissError}
       />
-      {/* Composer notices: the shared stack owns their spacing and composer
-          corners, and collapses when none render. Every notice is the shared
-          `Notice` primitive. */}
       <ComposerNoticeStack data-testid="chat-input-notices">
-        {/* One notice shows at a time: each member's rank is in
-            `COMPOSER_NOTICE_ORDER`, set on the notice or around its
-            wrapper here. Outside the queued-edit guards: the editor
-            renders them while it hides the main composer, so a refresh
-            error never hides during a queued edit. */}
         {chatStateNotices}
-        {/* Why voice mode ended early here, with Try again. */}
         {isEditingQueued ? null : (
           <ComposerVoiceModeFailure voiceMode={voiceMode} />
         )}
@@ -10733,8 +10800,6 @@ function ChatInputContent({
                     }
                   : undefined
               }
-              // A chat with conversation is locked to its provider, so the
-              // picker can't move it; an empty one can still choose.
               {...(lockedProvider === undefined
                 ? { onChooseModel: openModelPicker }
                 : {})}
@@ -10753,8 +10818,6 @@ function ChatInputContent({
             />
           </ComposerNoticeRank>
         ) : null}
-        {/* A cloud task the web core refused to create says why first, with
-            Try again (CAN-6098). */}
         {webCoreProjectId !== undefined && composerWorktreeId !== undefined ? (
           <ComposerNoticeRank kind="cloud-task-creation">
             <CloudTaskCreationNotice
@@ -10765,8 +10828,6 @@ function ChatInputContent({
             />
           </ComposerNoticeRank>
         ) : null}
-        {/* A cloud task deleted on another device keeps its draft and
-            attachments, and offers a new chat with them (CAN-6614). */}
         {webCoreProjectId !== undefined && composerWorktreeId !== undefined ? (
           <ComposerNoticeRank kind="cloud-chat-deleted">
             <CloudChatDeletedNotice
@@ -10784,32 +10845,22 @@ function ChatInputContent({
             <CloudChatFilesNotAttachedNotice tabId={tabId} />
           </ComposerNoticeRank>
         ) : null}
-        {/* A cloud chat whose models could not be read says so, with Try
-            again, instead of a raw model id and a disabled Send (CAN-6615). */}
         {webCoreProjectId !== undefined ? (
           <ComposerNoticeRank kind="model-catalog">
             <WebCoreModelCatalogNotice projectId={webCoreProjectId} />
           </ComposerNoticeRank>
         ) : null}
-        {/* A send refused before it was saved: the draft is back above, and
-            this says why (CAN-6364 cloud, CAN-6701 local gateway refusal), as
-            the cloud chat page does. */}
         {!isEditingQueued &&
         composerRefusalTarget !== null &&
-        sendRefusal !== undefined ? (
-          <Notice
-            errorSource="chat-input-send-refused"
-            composerRank="send-refused"
-            intent="destructive"
-            data-testid="chat-input-send-refused"
+        sendRefusal !== undefined &&
+        !billingBannerSaysSignedOut ? (
+          <SendRefusalNotice
+            key={composerRefusalTarget.chatId}
+            reason={sendRefusal}
+            repairable={!nonLocalProject}
             onDismiss={(): void => dismissSendRefusal(composerRefusalTarget)}
-            dismissLabel="Dismiss"
-          >
-            {composerRefusalNotice(sendRefusal)}
-          </Notice>
+          />
         ) : null}
-        {/* People arrived under a prompt to the agent: it still goes to
-            the agent (CAN-10563), said above the box so it doesn't move. */}
         {roomComposer !== null && roomComposer.notice !== null ? (
           <Notice
             composerRank="live-share-joined"
@@ -10821,7 +10872,6 @@ function ChatInputContent({
             </span>
           </Notice>
         ) : null}
-        {/* A locked model's unlock that couldn't open (CAN-6937). */}
         {!isEditingQueued &&
         webCoreProjectId !== undefined &&
         cloudUnlockFailure !== null ? (
@@ -10840,22 +10890,24 @@ function ChatInputContent({
                 })}
           </Notice>
         ) : null}
-        {/* A cloud Stop that couldn't name its turn: the turn may still run,
-            and Stop stays to try again (CAN-6592). It says "select" rather
-            than "click" so it reads for Esc and touch too. */}
         {!isEditingQueued &&
         isStreaming &&
-        cloudStop === 'not_stopped' &&
+        (cloudStop === 'not_stopped' || unconfirmedStop === runningTurnId) &&
         !stopFailedDismissed ? (
           <Notice
             errorSource="chat-input-stop-failed"
             composerRank="stop-failed"
             intent="destructive"
             data-testid="chat-input-stop-failed"
-            onDismiss={(): void => setStopFailedDismissed(true)}
+            onDismiss={(): void => {
+              failedPress.current = undefined;
+              setStopFailedDismissed(true);
+            }}
             dismissLabel="Dismiss"
           >
-            {"Couldn't stop the reply yet. Select Stop to try again."}
+            {unconfirmedStop === runningTurnId
+              ? "Couldn't confirm that the reply stopped. Select Stop to try again."
+              : "Couldn't stop the reply yet. Select Stop to try again."}
           </Notice>
         ) : null}
         {!isEditingQueued &&
@@ -10867,6 +10919,50 @@ function ChatInputContent({
               disabled={isStreaming}
             />
           </ComposerNoticeRank>
+        ) : null}
+        {stashChatId !== undefined && stashNotice?.kind === 'saved' ? (
+          <Notice
+            intent="neutral"
+            composerRank="prompt-stash-saved"
+            data-testid="chat-input-prompt-stash-saved"
+            onDismiss={(): void => setStashNotice(null)}
+            dismissLabel="Dismiss"
+          >
+            {stashNotice.text}
+          </Notice>
+        ) : null}
+        {stashChatId !== undefined && stashNotice?.kind === 'deleted' ? (
+          <Notice
+            intent="neutral"
+            composerRank="prompt-stash-saved"
+            data-testid="chat-input-prompt-stash-deleted"
+            onDismiss={(): void => setStashNotice(null)}
+            dismissLabel="Dismiss"
+            actions={
+              <NoticeButton
+                variant="primary"
+                onClick={(): void => {
+                  stashDeleteUndoneRef.current = stashNotice.entryId;
+                  setStashNotice(null);
+                }}
+              >
+                Undo
+              </NoticeButton>
+            }
+          >
+            Stashed draft deleted.
+          </Notice>
+        ) : null}
+        {stashChatId !== undefined && stashNotice?.kind === 'failed' ? (
+          <Notice
+            intent="attention"
+            composerRank="prompt-stash-failed"
+            data-testid="chat-input-prompt-stash-failed"
+            onDismiss={(): void => setStashNotice(null)}
+            dismissLabel="Dismiss"
+          >
+            {stashNotice.text}
+          </Notice>
         ) : null}
         {!isEditingQueued && attachmentProblems.length > 0 ? (
           <Notice
@@ -10911,7 +11007,15 @@ function ChatInputContent({
             {draftSaveFailedMessage()}
           </Notice>
         ) : null}
-        {!isEditingQueued && draftHandoffWaiting ? (
+        {!isEditingQueued ? <ReturnedMessageNotice chatId={tabId} /> : null}
+        {!isEditingQueued ? <EarlierSendNotice chatId={tabId} /> : null}
+        {!isEditingQueued &&
+        (draftHandoffWaiting || privateReturnWaiting) &&
+        !(
+          tabId !== undefined &&
+          !draftHasContent(value) &&
+          isDraftLeaving(tabId)
+        ) ? (
           <Notice
             intent="attention"
             composerRank="draft-handoff-waiting"
@@ -10920,18 +11024,22 @@ function ChatInputContent({
             actions={
               <NoticeButton
                 variant="primary"
-                onClick={(): void => receiveChatDraftTexts()}
+                onClick={(): void => {
+                  if (privateReturnWaiting && tabId) resumePrivateReturn(tabId);
+                  else receiveChatDraftTexts();
+                }}
               >
                 {DRAFT_HANDOFF_WAITING_RETRY}
               </NoticeButton>
             }
           >
-            {DRAFT_HANDOFF_WAITING_MESSAGE}
+            {privateReturnWaiting
+              ? 'Finish this draft to get your next unsent message.'
+              : waitingForOwner
+                ? 'Waiting for your account to load before returning your message.'
+                : DRAFT_HANDOFF_WAITING_MESSAGE}
           </Notice>
         ) : null}
-        {/* A Home first send whose model was refused (CAN-5021). First in
-            the stack: it says why the prompt above never sent. Only the
-            chat the user is looking at takes focus. */}
         {!isEditingQueued && sessionChatTarget && tab?.failedFirstSend ? (
           <ComposerNoticeRank kind="first-send-failed">
             <FirstSendFailedSlot
@@ -10953,7 +11061,29 @@ function ChatInputContent({
             />
           </ComposerNoticeRank>
         ) : null}
-        {/* Resource-guard warning (chat send blocked by memory pressure or concurrency cap) */}
+        {!isEditingQueued && memoryHeldCount !== undefined && (
+          <ComposerNoticeRank kind="memory-hold">
+            <MemoryHoldNotice
+              count={memoryHeldCount}
+              {...(sessionChatTarget === null ||
+              memoryHeldOldestIndex === undefined
+                ? {}
+                : {
+                    onStartNow: (): void => {
+                      useChatStore
+                        .getState()
+                        .forceQueuedMessage(
+                          memoryHeldOldestIndex,
+                          sessionChatTarget,
+                        );
+                    },
+                  })}
+              {...(pairedComputerProjectId === undefined
+                ? { onOpenSettings: (): void => openSettings('performance') }
+                : {})}
+            />
+          </ComposerNoticeRank>
+        )}
         {!isEditingQueued && resourceGuardMessage && (
           <Notice
             intent="attention"
@@ -10974,9 +11104,6 @@ function ChatInputContent({
           </Notice>
         )}
 
-        {/* Completed turn that produced nothing (CAN-2307). Sits above the
-              stuck-agent warning: this one describes a turn that is already
-              over, so it names the state the user is actually in. */}
         {!isEditingQueued &&
           sessionChatTarget !== null &&
           emptyCompletionRecovery !== undefined &&
@@ -11041,7 +11168,6 @@ function ChatInputContent({
             </Notice>
           )}
 
-        {/* Resume a turn the app closed on, in place (CAN-5177). */}
         {showInterruptedTurnResume &&
           sessionChatTarget !== null &&
           interruptedTurnResumeUserMessageId !== undefined && (
@@ -11050,6 +11176,9 @@ function ChatInputContent({
                 {...(tab?.interruptedTurnResumePromptKind
                   ? { promptKind: tab.interruptedTurnResumePromptKind }
                   : {})}
+                resumesAutomaticMessage={
+                  tab?.interruptedTurnResumesAutomaticMessage
+                }
                 busy={interruptedTurnResumeSession?.phase === 'resuming'}
                 {...(interruptedTurnResumeSession?.error
                   ? { error: interruptedTurnResumeSession.error }
@@ -11071,8 +11200,6 @@ function ChatInputContent({
             </ComposerNoticeRank>
           )}
 
-        {/* Explicit Resume for a turn the user stopped (CAN-3137). One resume
-            offer at a time: the app-closed one above wins. */}
         {!isEditingQueued &&
           shouldShowStoppedTurnResume({
             stoppedUserMessageId: stoppedTurnResumeUserMessageId,
@@ -11095,9 +11222,6 @@ function ChatInputContent({
             </ComposerNoticeRank>
           )}
 
-        {/* Catching up: main is behind the agent, so a quiet transcript is
-            not a stuck agent. It replaces the stuck warning and offers no
-            action that touches the turn; Stop stays. */}
         {!isEditingQueued && catchingUpLag !== null && (
           <ComposerNoticeRank kind="catching-up">
             <CatchingUpNotice lagMs={catchingUpLag.lagMs} />
@@ -11110,7 +11234,6 @@ function ChatInputContent({
           </ComposerNoticeRank>
         )}
 
-        {/* Stuck agent warning */}
         {!isEditingQueued &&
           stuckMinutes !== null &&
           !stuckDismissed &&
@@ -11124,13 +11247,6 @@ function ChatInputContent({
             </ComposerNoticeRank>
           )}
 
-        {/* Shared, universal AI Credits usage-limit + routing-status banners.
-            Driven by the target-keyed store (fed authoritatively by the main
-            process), so they render on every chat surface. Existing-session
-            scheduling and code-worktree-only actions are passed independently.
-            The usage-limit notice yields to the routing-status card whenever
-            that card shows, so the two never offer and confirm credits at
-            once (CAN-4757). */}
         {!isEditingQueued && pairedComputerProjectId === undefined && (
           <>
             <ComposerNoticeRank kind="usage-limit">
@@ -11208,8 +11324,6 @@ function ChatInputContent({
             <ComposerNoticeRank kind="transient-retry">
               <TransientRetryBanner target={bannerTarget} />
             </ComposerNoticeRank>
-            {/* A failed gateway-routed Claude turn (CAN-9268). Ranks above
-                the connector notice, so that can't displace its Try again. */}
             <ComposerNoticeRank kind="gateway-turn-failed">
               <GatewayTurnFailedSlot
                 target={bannerTarget}
@@ -11259,9 +11373,6 @@ function ChatInputContent({
                   />
                 </ComposerNoticeRank>
               )}
-            {/* While the usage-limit notice yields to this card, the card
-                stands in for it and takes its rank, so "This chat needs a
-                provider" can't take the slot from it. */}
             <ComposerNoticeRank
               kind={
                 usageLimitBanner !== null && aiCreditsCardVisible
@@ -11292,7 +11403,7 @@ function ChatInputContent({
                 sessionChatTarget !== null
                   ? {
                       continueInterruptedTurn: {
-                        onContinue: handleContinueOnAiCredits,
+                        onContinue: () => handleContinueOnAiCredits(),
                         busy: continueOnAiCreditsBusy,
                         error: continueOnAiCreditsError,
                       },
@@ -11308,18 +11419,12 @@ function ChatInputContent({
                 />
               </ComposerNoticeRank>
             ) : null}
-            {/* A confirmed advanced-model unlock, in the chat it started in
-                (CAN-5027). Hidden, not dismissed, while a queued message is
-                being edited. */}
             <ComposerNoticeRank kind="unlock-confirmed">
               <ModelUnlockConfirmedBanner
                 target={tab ? bannerTarget : null}
                 model={model}
               />
             </ComposerNoticeRank>
-            {/* An org gateway the member has no working key for. Reads its own
-                state rather than the target-keyed store: nothing has failed at
-                runtime yet — the point is to catch it BEFORE the first turn. */}
             {pairedComputerProjectId === undefined ? (
               <ComposerNoticeRank kind="gateway-key">
                 <ModelGatewayKeyBanner
@@ -11334,21 +11439,6 @@ function ChatInputContent({
                 agentName={agentSecretsAgentName}
               />
             </ComposerNoticeRank>
-            {/* Neither a native login nor spendable credits: nothing can pay for
-                the next turn, and the raw provider `Please run /login` names only
-                one of the two remedies. Surfaces both up front (ECW-9091). */}
-            {/* `target` feeds the runtime path: a turn that already died on an
-                empty credit balance shows the banner even when the derived
-                pre-flight condition says the user is fine (CAN-2413).
-                `gatewayOnlyModel` uses the same helper as the billing toggle's
-                `lockKind: 'gateway-only-model'`, so the banner and the toggle
-                never disagree about whether a native login is a remedy. */}
-            {/* An AI gateway model bills to the member's own gateway key, so
-                neither a Claude sign-in nor AI Credits is its remedy; a key
-                problem has its own gateway key banner. And while the
-                model-unavailable notice above offers the user's own gateway
-                model, it is the one notice for this dead end; the locked rows'
-                recovery still offers sign-in and credits (CAN-6444). */}
             {pairedComputerProjectId !== undefined ||
             isOrgGatewayRoute(modelForBilling) ||
             unbillableModelSwitch ? null : (
@@ -11361,6 +11451,7 @@ function ChatInputContent({
                   availability={providerAvailability[billingProvider]}
                   target={bannerTarget}
                   queuedCreditHeld={creditNotice.queuedCreditNoticeVisible}
+                  queuedHeldUntilRetry={tab?.queuedHeldUntilRetry === true}
                   persistedRefusal={creditRefusal}
                   interruptedTurn={tab?.aiCreditsRefusalInterrupted === true}
                   hasSendableDraft={draftHasSendableContent}
@@ -11377,6 +11468,7 @@ function ChatInputContent({
                     (tab?.aiCreditsRefusalInterrupted !== true ||
                       signedOutNoSourceWhenFunded)
                   }
+                  signedOutSendRefused={billingBannerSaysSignedOut}
                   {...(signedOutNoSourceWhenFunded
                     ? { onCreditsArrived: handleSignedOutCreditsArrived }
                     : {})}
@@ -11386,15 +11478,10 @@ function ChatInputContent({
             )}
           </>
         )}
-        {/* An advanced-model purchase still finishing in the browser
-            (CAN-5030). Beside the billing notices but outside their
-            queued-edit guard: while the purchase is pending, this is the only
-            cue that it is still being followed, so it never hides. */}
         <ComposerNoticeRank kind="unlock-pending">
           <ModelUnlockPendingBanner chatId={tabId} />
         </ComposerNoticeRank>
 
-        {/* Plan detection banner */}
         {!isEditingQueued && worktreeChatTarget && (
           <ComposerNoticeRank kind="plan-detection">
             <PlanDetectionBanner
@@ -11405,12 +11492,7 @@ function ChatInputContent({
           </ComposerNoticeRank>
         )}
 
-        {/* Suggests sharing a skill or plugin this chat keeps using, in the
-              shared suggestion corner (renders nothing here). Session
-              target so Cowork chats are covered too. */}
         {!isEditingQueued && sessionChatTarget && (
-          // Offers into the suggestion corner, not this stack, so it takes
-          // no part in the composer's slot.
           <ComposerNoticeOverlayBoundary>
             <SkillShareNudgeBanner
               projectId={sessionChatTarget.projectId}
@@ -11422,9 +11504,6 @@ function ChatInputContent({
           </ComposerNoticeOverlayBoundary>
         )}
 
-        {/* A guest Try it chat whose capability needs an account. A paired
-            computer's chat has no Try it here: its plugins aren't edited
-            from this window (CAN-8379). */}
         {!isEditingQueued &&
         sessionChatTarget &&
         pairedComputerProjectId === undefined ? (
@@ -11438,7 +11517,6 @@ function ChatInputContent({
           </ComposerNoticeRank>
         ) : null}
 
-        {/* Offers to turn a request the user keeps repeating into a skill. */}
         {!isEditingQueued && sessionChatTarget && (
           <ComposerNoticeRank kind="skill-suggestion">
             <SkillSuggestionBannerHost
@@ -11451,22 +11529,16 @@ function ChatInputContent({
           </ComposerNoticeRank>
         )}
 
-        {/* Recurring automations that target this chat. Session target, not
-              the worktree target: Cowork and App Advisor chats schedule too. */}
         {!isEditingQueued && (
           <ComposerNoticeRank kind="scheduled-automations">
             <ScheduledAutomationsNotice target={sessionChatTarget} />
           </ComposerNoticeRank>
         )}
 
-        {/* Mods of plugins this chat turned on that its next message won't
-            load, from discovery for the provider the chat uses now. */}
         {sessionChatTarget !== null && organizationPicksLeftOut.length > 0 ? (
           <ComposerNoticeRank kind="organization-items-left-out">
             <OrganizationItemsLeftOutNotice
               items={organizationPicksLeftOut}
-              // Any save of the chat's plugins resolves them against the
-              // project, which leaves these out.
               onRemove={(): Promise<void> =>
                 editChatPlugins(
                   useChatStore.getState,
@@ -11501,9 +11573,17 @@ function ChatInputContent({
             />
           </ComposerNoticeRank>
         ) : null}
-        {/* The project's recommended tools this chat doesn't turn on, once
-            per project for each it hasn't shown (CAN-8460). Mounted while
-            the list rereads too, so an unanswered hint survives a refresh. */}
+        {!isEditingQueued &&
+        !nonLocalProject &&
+        claudeModsComposerContext &&
+        discoveryProviderType === 'claude' ? (
+          <ComposerNoticeRank
+            key={`servers:${claudeModsComposerContext.chatId}`}
+            kind="mods-skipped"
+          >
+            <ClaudeProjectServersNotice context={claudeModsComposerContext} />
+          </ComposerNoticeRank>
+        ) : null}
         {!isEditingQueued && trackedProjectId !== undefined ? (
           <ComposerNoticeRank kind="recommended-connectors-hint">
             <RecommendedConnectorsHintHost
@@ -11511,8 +11591,6 @@ function ChatInputContent({
               items={recommendedToConnect}
               seenStore={recommendedConnectorsHintSeen()}
               onReview={(): void => {
-                // Customize opens in the main window: bring it in front of
-                // a popped-out chat.
                 bringMainWindowForward(
                   panelOwnerDocument ?? composerRootRef.current?.ownerDocument,
                 );
@@ -11526,10 +11604,6 @@ function ChatInputContent({
         ) : null}
       </ComposerNoticeStack>
 
-      {/* Docked tool-approval prompt(s) — replaces the previous in-transcript
-          card mount. Renders above the composer for the active chat only;
-          see `ToolApprovalDock.tsx` for the multi-approval navigation
-          contract. */}
       {!isEditingQueued && bannerTarget && (
         <ToolApprovalDock
           projectId={bannerTarget.projectId}
@@ -11542,18 +11616,10 @@ function ChatInputContent({
 
       {beforeComposer}
 
-      {/* Compact queue: the tip is a banner of its own, as wide as
-          the drawer, and the drawer's tabs hold the queue and the chat's
-          background work, one list open at a time. The queue stays while a
-          queued message is open in the editor. */}
       {compactQueue && (
         <>
           {!isEditingQueued && (
             <ComposerNoticeStack>
-              {/* Each tip holds its own place in the chat's one-notice
-                  slot (its tip claim or `composerRank`), so it records an
-                  impression or claims the shared suggestion slot only while
-                  it shows. */}
               <ComposerNoticeClaimed>
                 <PlanModeHint hint={hint} appearance="notice" />
                 <GitHubStarPrompt
@@ -11623,9 +11689,6 @@ function ChatInputContent({
         </>
       )}
 
-      {/* The composer's top drawer, under the notices and approvals: the
-          tip (CAN-4904) first, then the chat's background work (D11). It
-          draws nothing while neither shows. */}
       {!compactQueue && !isEditingQueued && (
         <ComposerDrawer edge="top" data-testid="chat-input-composer-drawer">
           <PlanModeHint hint={hint} />
@@ -11669,7 +11732,6 @@ function ChatInputContent({
                 : 'full'
         }
         className={containerClasses}
-        // Esc dismisses the `!` typeahead rather than stopping the turn.
         data-chat-cancel-shortcut-ignore={
           scriptTypeahead.open ? 'true' : undefined
         }
@@ -11689,7 +11751,24 @@ function ChatInputContent({
             dataTestIdPrefix="chat-input-scripts"
           />
         ) : null}
-        {/* The chat area dims while files are dragged over it. */}
+        {stashChatId !== undefined ? (
+          <PromptStashMenu
+            open={stashMenuShown}
+            entries={stashMenuEntries}
+            anchorRef={composerMenu.anchorRef}
+            returnFocusRef={composerMenu.editorRef}
+            onRestore={(entryId): void => {
+              setStashNotice(null);
+              restoreStashedDraft(entryId);
+            }}
+            onDelete={(entryId): void => {
+              setStashNotice({ kind: 'deleted', entryId });
+              setStashMenuOpen(false);
+              focusEditor(editor);
+            }}
+            onDismiss={(): void => setStashMenuOpen(false)}
+          />
+        ) : null}
         {filesGuestGate.status === 'signed-in' &&
           fileDrop.dragging &&
           fileDrop.zone &&
@@ -11711,6 +11790,26 @@ function ChatInputContent({
               />
             </div>
           )}
+        {promptMentionProblem !== null && (
+          <div className="flex min-w-0 px-2 pt-2">
+            <FieldError
+              id="chat-input-prompt-mention-problem"
+              data-testid="chat-input-prompt-mention-problem"
+            >
+              {promptMentionProblem}
+            </FieldError>
+          </div>
+        )}
+        {unreadAccountNotice !== null && (
+          <div className="flex min-w-0 px-2 pt-2">
+            <FieldError
+              id="chat-input-unread-account"
+              data-testid="chat-input-unread-account"
+            >
+              {unreadAccountNotice}
+            </FieldError>
+          </div>
+        )}
         {roomHasRowsAboveEditor && roomComposer !== null && (
           <div className="flex min-w-0 flex-col px-2 pt-2">
             <LiveShareRoomAttachments
@@ -11773,8 +11872,6 @@ function ChatInputContent({
             )}
           </div>
         )}
-        {/* Attachments lead the box, above the text: code selections first,
-            then files, in one strip. */}
         {(pendingAttachments.length > 0 || pendingSelections.length > 0) && (
           <AttachmentPillCarousel
             leading={
@@ -11797,8 +11894,6 @@ function ChatInputContent({
                 useChatStore
                   .getState()
                   .removePendingAttachment(absolutePath, targetOverride);
-                // Only a registered, unreserved staged tile has a private
-                // copy to discard; ordinary tiles never touch the disk.
                 discardRemovedDraftAttachment(absolutePath);
               }
             }}
@@ -11811,7 +11906,6 @@ function ChatInputContent({
         activeQuestion !== undefined &&
         activeSecretRequest !== undefined ? (
           <SecretRequestComposerPrompt
-            // Its send state belongs to one request: a new one starts clean.
             key={activeQuestion.requestId}
             requestId={activeQuestion.requestId}
             request={activeSecretRequest}
@@ -11828,6 +11922,7 @@ function ChatInputContent({
             prompt={questionPrompt.prompt}
             busy={questionPrompt.busy}
             errorKind={questionPrompt.errorKind}
+            errorReason={questionPrompt.errorReason}
             disconnected={questionPrompt.disconnected}
             onRetry={questionPrompt.retry}
             onClose={closeQuestionPrompt}
@@ -11841,8 +11936,6 @@ function ChatInputContent({
           </QuestionPrompt>
         ) : planCardOpen ? (
           <PlanApprovalPromptWithComments
-            // Unsent comments and Open plan read this computer's plans
-            // (CAN-8569).
             target={
               pairedComputerProjectId === undefined ? planCommentsTarget : null
             }
@@ -11868,25 +11961,16 @@ function ChatInputContent({
           </>
         )}
       </ChatComposerShell>
-      {/* A Claude Mod's status lines hang from the composer's bottom edge. */}
       <ClaudeModStatusDrawer chat={modSurfaceChat} />
 
-      {/* The queued-message editor edits text only and omits the row. */}
       {!isEditingQueued && (
         <ComposerStatusRow
           rowRef={statusRowRef}
-          // While a cloud Stop waits for its project to wake, the row says
-          // so in text under Stop (CAN-6721).
           stopWaitsForWake={cloudStopWaitsForWake}
-          // The model and its effort lead the row and take its free width,
-          // truncating as it narrows; the permission level and the usage
-          // meter trail it at their own width.
           fill="start"
           start={
             <>
               <div
-                // Nothing on the row collapses: the model name truncates as
-                // the row narrows, its icon folding away at the first ellipsis.
                 className="flex min-w-0 items-center"
                 aria-busy={
                   pendingModelChange !== undefined || pairedWriteInFlight
@@ -11906,8 +11990,6 @@ function ChatInputContent({
                       : { currentModelLabel: pairedComputerLabel })}
                     menuAlignRef={dropContainerRef}
                     triggerTooltip={null}
-                    // An Auto patch on its way: the chip keeps the paired
-                    // computer's value until it answers (CAN-8345).
                     disabled={
                       isTerminalMode ||
                       tab?.firstSendPreparing === true ||
@@ -11925,7 +12007,6 @@ function ChatInputContent({
                     {...(pairedCatalogState === undefined
                       ? {}
                       : { emptyCatalog: pairedCatalogState })}
-                    // The paired computer keeps an OpenCode chat on OpenCode.
                     {...(pairedLockedHarness === undefined
                       ? {}
                       : { capturedHarness: pairedLockedHarness })}
@@ -11933,10 +12014,6 @@ function ChatInputContent({
                     onSelect={handlePairedModelChange}
                   />
                 ) : webCorePickerRows !== undefined ? (
-                  // A cloud chat lists its web core catalog in the shared
-                  // picker the web's cloud chats use (CAN-6175 R5), with the
-                  // brand name the web passes for rows no vendor claims
-                  // (CAN-6753).
                   <RemoteControlModelPicker
                     hideAgents
                     statusRow
@@ -11949,9 +12026,6 @@ function ChatInputContent({
                     {...(webCoreLabel === undefined
                       ? {}
                       : { currentModelLabel: webCoreLabel })}
-                    // The harness the chat runs on, passed as the web
-                    // passes it: a model on another one can't be picked
-                    // (CAN-6761). None known restricts nothing.
                     {...(tab?.capturedHarness === undefined
                       ? {}
                       : {
@@ -11990,6 +12064,7 @@ function ChatInputContent({
                     {...(creditsScope ? { aiCreditsScope: creditsScope } : {})}
                     lockedProvider={lockedProvider}
                     lockedHarness={lockedHarness}
+                    leftoverHarness={tab?.leftoverHarness}
                     executionHarnessExplicitlyChosen={
                       tab?.executionHarnessExplicitlyChosen
                     }
@@ -12011,17 +12086,19 @@ function ChatInputContent({
                       : {})}
                     {...(billingControl ? { billing: billingControl } : {})}
                     capsule
-                    // The menu sits over the row, left-aligned to the box.
                     allowTriggerShrink
                     foldTriggerIconWhenTight
                     foldTriggerIconOnTruncate
                     hideTriggerChevron
                     menuAlignRef={dropContainerRef}
                     menuAlignEdge="left"
-                    // The composer already makes the chip's job plain.
                     triggerTooltip={null}
                     disabled={
                       isTerminalMode || tab?.firstSendPreparing === true
+                    }
+                    repairPending={
+                      pendingModelChange?.repair === true ||
+                      (hasLeftoverHarness && pendingModelChange !== undefined)
                     }
                     openSignal={modelPickerOpenSignal}
                     onRestoreFocus={(): void => {
@@ -12030,11 +12107,6 @@ function ChatInputContent({
                   />
                 )}
               </div>
-              {/* Tri-state contract: a model that declares an explicit empty
-              supported set does not think at all, and one with a single
-              level leaves nothing to pick, so the control is hidden
-              entirely (matching the web composer's gating). An absent
-              declaration already resolved to the provider fallback above. */}
               {effortControl !== 'none' ? (
                 <ThinkingLevelPanelPicker
                   testId="chat-input-thinking-level-button"
@@ -12044,11 +12116,7 @@ function ChatInputContent({
                     tab?.id,
                     model,
                   ])}
-                  // A cloud model may run fast mode without effort levels,
-                  // as on the web (CAN-6322).
                   speedOnly={effortControl === 'speed-only'}
-                  // Every level the model declares, None and Low included;
-                  // a stored level it lacks shows as its nearest lower one.
                   value={
                     supportedThinkingLevels.includes(thinkingLevel)
                       ? thinkingLevel
@@ -12064,17 +12132,23 @@ function ChatInputContent({
                   disabled={isTerminalMode}
                   allowTriggerShrink
                   hideTriggerChevron
-                  // Opens over its own trigger, 8px left of its edge.
                   menuAlignEdge="left"
                   menuAlignOffset={-8}
-                  // Fast mode rides in the effort panel, for models that
-                  // offer it; Ultra fast is its third, purple state.
                   {...(supportsFastMode
                     ? {
                         fastMode: {
                           on: requestedSpeed !== 'standard',
                           ultra: requestedSpeed === 'ultrafast',
                           disabled: isTerminalMode,
+                          ...(speedControl.ultraFastNote === null
+                            ? {}
+                            : {
+                                note: {
+                                  text: speedControl.ultraFastNote,
+                                  checking: speedControl.refreshing,
+                                  onCheckAgain: speedControl.refresh,
+                                },
+                              }),
                           onToggle: cycleSpeed,
                         },
                       }
@@ -12082,15 +12156,10 @@ function ChatInputContent({
                 />
               ) : null}
               {pendingTurnSettingsState ? (
-                // The row's own gap is zero (each control pads itself), so
-                // the cue carries its lead-in on a wrapper, never the badge.
                 <span className="flex shrink-0 pl-2">
                   <PendingTurnSettingsHint pending={pendingTurnSettingsState} />
                 </span>
               ) : null}
-              {/* Multi-repo projects: the folder the chat runs in, beside
-                  effort. Its name truncates with the model's as the row
-                  narrows. */}
               {isMultiRepo && !hideDirectoryPicker ? (
                 <DirectoryPicker
                   currentRepoId={selectedRepoId}
@@ -12105,8 +12174,20 @@ function ChatInputContent({
           }
           end={
             <>
+              {stashChatId !== undefined && stashEntries.length > 0 ? (
+                <Chip
+                  icon={CardStackIcon}
+                  aria-haspopup="menu"
+                  aria-expanded={stashMenuShown}
+                  onClick={(): void => setStashMenuOpen(true)}
+                  actionTestId="prompt-stash-chip"
+                >
+                  {stashEntries.length === 1
+                    ? '1 stashed draft'
+                    : `${stashEntries.length} stashed drafts`}
+                </Chip>
+              ) : null}
               <AgentSecretsComposerControl
-                // Its pending revokes, notice and open list belong to one chat.
                 key={approvalModeTarget?.chatId ?? ''}
                 secrets={agentSecrets}
                 agentName={agentSecretsAgentName}
@@ -12125,7 +12206,7 @@ function ChatInputContent({
                     ) : (
                       <ApprovalModePicker
                         mode={approvalMode}
-                        onChange={handleApprovalModeChange}
+                        onChange={changeApprovalMode}
                         disabled={
                           isTerminalMode ||
                           scopeCapabilities.chatApprovalMode !== true
@@ -12140,8 +12221,6 @@ function ChatInputContent({
                 }
                 usage={
                   scopeCapabilities.chatContextUsage === true &&
-                  // A cloud chat's meter is folded from its answers' meters
-                  // only: with none, no meter, never a zero (CAN-6755).
                   (webCoreProjectId === undefined || tabUsage !== undefined) ? (
                     <UsageIndicator
                       usage={tabUsage}
@@ -12158,8 +12237,6 @@ function ChatInputContent({
                       {...(effectiveProviderType
                         ? { providerType: effectiveProviderType }
                         : {})}
-                      // Every cloud turn bills to AI Credits, so a cloud chat's
-                      // meter shows no USD and no plan limits (CAN-5028).
                       aiCreditsRouted={
                         webCoreProjectId !== undefined || aiCreditsRouted
                       }
@@ -12192,8 +12269,6 @@ function ChatInputContent({
                             contextWindowSetting: tab.modelConfig.contextWindow,
                           }
                         : {})}
-                      // Only this computer's own sessions answer what fills
-                      // their window or what they cost; never a cloud chat.
                       {...(composerProjectId &&
                       composerWorktreeId &&
                       tab &&
@@ -12203,6 +12278,13 @@ function ChatInputContent({
                               projectId: composerProjectId,
                               worktreeId: composerWorktreeId,
                               chatId: tab.id,
+                            },
+                            codexRouteRequest: codexRouteContext && {
+                              context: codexRouteContext,
+                              model: model ?? null,
+                              modelSelection: autoSelected
+                                ? 'auto'
+                                : 'explicit',
                             },
                           }
                         : {})}
@@ -12284,21 +12366,13 @@ function ChatInputContent({
             if (!watcherDestination) {
               throw new Error('Chat target is unavailable');
             }
-            // The modal displayed the effective set (local ∪ surviving
-            // inherited defaults) computed from the layers frozen at modal
-            // open. Split the chosen set back into tab-local selections and
-            // tombstones against that same snapshot: unchecked inherited
-            // entries become durable chat-level rejections, entries the tab
-            // already owned locally stay local, and tombstones derive from
-            // the pre-strip chosen set so agent-locked stripping cannot
-            // reject a default the user left checked.
             const currentChatTab = useChatStore
               .getState()
               .worktreeChats[
                 `${watcherDestination.projectId}/${watcherDestination.worktreeId}`
-              ]?.tabs.find((candidate) => candidate.id === watcherDestination.chatId);
-            // A recommendation applied in the modal replaced the project
-            // layer; its new defaults are inherited, not the chat's own.
+              ]?.tabs.find(
+                (candidate) => candidate.id === watcherDestination.chatId,
+              );
             const inheritedLayers =
               pluginsModalInheritedLayers && appliedProjectDefaults
                 ? {
@@ -12315,6 +12389,7 @@ function ChatInputContent({
             const { tombstones } = splitChosenChatPluginSelections({
               chosen: selections,
               ...inheritedLayers,
+              previousLocal: pluginSelections,
               previousTombstones: tabDisabledGlobalPluginSelections,
             });
             const before =
@@ -12328,15 +12403,15 @@ function ChatInputContent({
                   .getState()
                   .worktreeChats[
                     `${watcherDestination.projectId}/${watcherDestination.worktreeId}`
-                  ]?.tabs.find((candidate) => candidate.id === watcherDestination.chatId);
+                  ]?.tabs.find(
+                    (candidate) => candidate.id === watcherDestination.chatId,
+                  );
                 if (
                   !liveTab ||
                   liveTab.readOnly ||
                   liveTab.pendingInitialCreation
                 )
                   throw new Error('Chat target is unavailable');
-                // Apply only this picker's intent after any pending authorization;
-                // its older snapshot must not remove the newly resolved capability.
                 const pluginSelections = unionPluginSelections(
                   subtractPluginSelections(
                     liveTab.pluginSelections ?? createEmptySelections(),
@@ -12350,7 +12425,6 @@ function ChatInputContent({
                   ...(pluginsModalInheritedLayers
                     ? { disabledGlobalPluginSelections: tombstones }
                     : {}),
-                  // The layer this save was split against (CAN-9977).
                   ...(appliedProjectDefaults
                     ? { basedOnProjectDefaults: appliedProjectDefaults }
                     : pluginsModalProjectBase !== undefined
@@ -12368,9 +12442,6 @@ function ChatInputContent({
                 });
                 const { defaultsChanged } = response;
                 if (defaultsChanged) {
-                  // Nothing was saved. The picker shows the chat against the
-                  // project's stored defaults, with the person's edits, and
-                  // its next save is split against them.
                   const stored = normalizePluginSelections(
                     defaultsChanged.projectDefaults,
                   );
@@ -12416,9 +12487,8 @@ function ChatInputContent({
           repoId={selectedRepoId ?? undefined}
           effectiveProviderType={effectiveProviderType}
           lockedSkillRefs={lockedSkillRefs}
+          {...(offerNewChatRemoval ? { offerNewChatRemoval } : {})}
           lockedSelections={agentPluginSelections}
-          // Managed account turns cannot reload their CLI mid-turn, so the
-          // deferred-tools setting has no effect there.
           showDeferredToolsToggle={
             !isAccountHarness ||
             effectiveProviderType === 'copilot' ||
@@ -12429,11 +12499,12 @@ function ChatInputContent({
         />
       )}
 
-      {linearPickerOpen && (
+      {issuePickerOpen && (
         <Suspense fallback={null}>
-          <LinearTicketPickerModal
-            onSelect={(ticket): void => void handleSelectLinearTicket(ticket)}
-            onClose={() => setLinearPickerOpen(false)}
+          <IssueAttachPicker
+            projectId={attachmentScopeProjectId ?? null}
+            onSelect={(issue): void => void handleSelectIssue(issue)}
+            onClose={() => setIssuePickerOpen(false)}
             ownerDocument={getDocument(composerRootRef.current)}
           />
         </Suspense>
@@ -12459,17 +12530,6 @@ function ChatInputContent({
         />
       )}
 
-      {/* Cross-provider switch confirmation (CAN-6445): switch this chat in
-          place, or for Claude and Codex continue in a new chat. Hosted here rather than inside
-          ModelPicker because the picker is shared with pipelines, hooks,
-          automations, the Agent base-model modal and the Home composer, none of
-          which have a chat to continue. Opened in the composer's own document
-          so a popped-out composer shows it, and takes its Escape, there.
-
-          The copy names the MODEL and nothing else. "Claude", "Codex" and
-          "harness" are internal vocabulary; the model the user just clicked is
-          the only name they have any reason to recognize, so the dialog is
-          written entirely in terms of it. Keep provider labels out of here. */}
       {continueTargetModel !== undefined &&
         continuePick !== undefined &&
         lockedProvider !== undefined && (
@@ -12487,8 +12547,6 @@ function ChatInputContent({
             }
             {...(continuesInNewChatOnly
               ? {
-                  // A Bot Primary (CAN-7402) or an Orchestrator chat only continues
-                  // in a new chat.
                   confirmLabel: 'Start new chat',
                   confirmTestId: 'continue-on-provider-confirm',
                   onConfirm: handleConfirmContinue,
@@ -12505,15 +12563,11 @@ function ChatInputContent({
               : { errorSource: 'chat-input-continue-draft' })}
             onCancel={closeContinueDialog}
             {...(!continuesInNewChatOnly &&
-            // A paired computer's chat switches in place only: the new
-            // chat's summary would run on this computer (CAN-8345).
             pairedComputerProjectId === undefined &&
             (continueRepair === null ||
               handoffModelRepairOffersRetry(continueRepair.reason)) &&
             isContinuableHarnessPair(lockedProvider, continuePick.provider)
               ? {
-                  // The explicit fork: a new chat that starts from a summary.
-                  // After a local model's refusal it is also the retry.
                   secondaryAction: {
                     label: 'Start new chat',
                     onSelect: handleConfirmContinue,
@@ -12524,10 +12578,6 @@ function ChatInputContent({
             ownerDocument={getDocument(composerRootRef.current)}
           >
             {continueRepair !== null ? (
-              // Start new chat steps aside unless the model is local (start
-              // Ollama, then retry); otherwise it would stop the same way.
-              // Switch chat doesn't use the handoff model. The dialog's own
-              // spinner reports the one-time default run.
               <HandoffModelRepairNotice
                 unavailable={continueRepair}
                 kind="continue-on-other-harness"
@@ -12541,4 +12591,16 @@ function ChatInputContent({
         )}
     </div>
   );
+}
+
+function restoreQuote(
+  chatId: string,
+  quote: LiveShareAttachedQuote | undefined,
+  owner: number | undefined,
+): void {
+  const store = useLiveShareQuoteStore.getState();
+  if (!quote || store.byChat[chatId]) return;
+  const restored = { ...quote };
+  rememberReturnedInputs(owner, [restored]);
+  store.attach(chatId, restored);
 }

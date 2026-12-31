@@ -6,12 +6,6 @@ const configDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(configDir, '../../../..');
 const selectedBrandId = process.env.CANOPY_BRAND ?? 'canopy';
 
-/**
- * Localhost lab for trying every shared marker state by hand
- * (`MarkersLabPage`): `pnpm exec vite --config
- * apps/desktop-app/src/renderer/markers-lab.vite.mts`, then
- * http://127.0.0.1:5187/markers-lab.html (`?view=<section>` for one section).
- */
 export default defineConfig({
   root: configDir,
   appType: 'spa',
@@ -24,7 +18,6 @@ export default defineConfig({
     fs: {
       allow: [repoRoot],
     },
-    // Build output, specs, and Playwright artifacts never affect the lab.
     watch: {
       ignored: [
         '**/out/**',

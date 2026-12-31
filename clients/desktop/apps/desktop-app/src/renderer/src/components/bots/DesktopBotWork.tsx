@@ -1,78 +1,59 @@
-import { useCallback, useEffect, type JSX } from 'react';
-import { useOptionalCanopyClient } from '@canopy/app-state';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  type JSX,
+  type ReactNode,
+} from 'react';
+import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type {
   BotWorkChatAddress,
   BotWorkItem,
   BotWorkLink,
+  BotWorkQuestion,
 } from '@canopy/protocol/canopy-core';
 import { isBotId } from '@canopy/protocol/chat-targets';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
-import { BotWorkPanelConnected } from '@canopy/ui-app/bots/work';
-import { openAgentArtifactNavigation } from '@/components/chat/agent-artifact-navigation';
-import { openBotTaskInPlace } from '@/lib/bots/open-bot-task-in-place';
-import type { BotWorkPanelEntryPoint } from '@canopy/desktop-shared/lib/bot-work';
-import { useAppAdvisorStore } from '@/stores/appAdvisorStore';
 import {
-  closeBotWorkPanel,
-  requestBotWorkPanel,
+  botWorkNeedsYou,
+  botWorkSection,
+  useBotWorkRecord,
+  type BotWorkTabProps,
+} from '@canopy/ui-app/bots/work';
+import { ipcCanopyClient } from '@/client/ipc-canopy-client';
+import { openAgentArtifactNavigation } from '@/components/chat/agent-artifact-navigation';
+import { useDesktopBotWorkEnabled } from '@/lib/bots/bot-work-enabled';
+import { openBotTaskInPlace } from '@/lib/bots/open-bot-task-in-place';
+import { openBotWork } from '@/lib/bots/open-bot-work';
+import {
+  sendBotWorkAnswer,
+  useAppAdvisorStore,
+} from '@/stores/appAdvisorStore';
+import {
   selectBotWorkItem,
   useBotWorkPanelStore,
 } from '@/stores/botWorkPanelStore';
-import { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
-import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
-import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import {
+  DesktopBotWorkEntryContext,
+  DesktopBotWorkTabContext,
+  type DesktopBotWorkEntry,
+} from './desktop-bot-work-context';
+import { useShownBotId } from './useBotWorkspace';
 
-/** Whether the desktop shows a Bot's Work panel: Bots and Bot work on. */
-export function useDesktopBotWorkEnabled(): boolean {
-  const botsOn = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
-  const workOn = useFeatureFlagsStore((flags) =>
-    flags.isEnabled(CLIENT_FEATURE_FLAGS.canopyDesktopBotWork.key),
-  );
-  return botsOn && workOn;
-}
-
-/**
- * Shows a Bot's Work panel from its chat (a tracking line's Open, the
- * check-in card), in whichever window shows the chat: main relays it to the
- * main window, where the panel lives beside the Bot page.
- */
-export function openBotWorkPanelFromChat(
-  botId: string,
-  itemId: string | null,
-  entryPoint: Exclude<BotWorkPanelEntryPoint, 'header'>,
-): void {
-  void window.api.botWork
-    .openPanel({ botId, itemId, entryPoint })
-    .catch(reportClientAppError);
-}
-
-/** The header opened the panel beside itself; main records it. */
-export function noteBotWorkPanelOpenedFromHeader(botId: string): void {
-  void window.api.botWork
-    .openPanel({ botId, itemId: null, entryPoint: 'header' })
-    .catch(reportClientAppError);
-}
-
-/**
- * The main window takes main's checked requests to show a Bot's Work panel:
- * the Bot page takes it once it shows that Bot, docking the Bot first when
- * its page isn't open here.
- */
 export function useBotWorkPanelOpenRequests(): void {
   const enabled = useDesktopBotWorkEnabled();
+  const shown = useShownBotId();
   useEffect(() => {
     if (!enabled) return undefined;
-    return window.api.botWork.onPanelOpen((request) => {
-      requestBotWorkPanel(request.botId, request.itemId);
+    return window.api.botWork.onPanelOpen(({ botId }) => {
       const advisor = useAppAdvisorStore.getState();
-      if (!(advisor.open && advisor.layout === 'docked'))
-        advisor.openBot(request.botId, { docked: true });
+      const showsBot = advisor.open && shown === botId;
+      if (showsBot && advisor.layout === 'docked') return;
+      if (showsBot && advisor.layout === 'full') advisor.openDialog();
+      else advisor.openBot(botId, { docked: true, forBotWork: true });
     });
-  }, [enabled]);
+  }, [enabled, shown]);
 }
 
-/** Opens a chat a work item names, by the routes the work card's Open uses. */
 export function openBotWorkChat(
   address: BotWorkChatAddress,
   bots: Parameters<typeof openBotTaskInPlace>[1],
@@ -93,20 +74,52 @@ export function openBotWorkChat(
   }).catch(reportClientAppError);
 }
 
-/**
- * A Bot's Work panel beside its page on this computer: the shared panel over
- * the desktop's client, with every action, and links that open a chat in
- * place or a URL in the external browser.
- */
-export function DesktopBotWorkPanel({
+async function answerBotWork(
+  pending: BotWorkQuestion,
+  answer: Parameters<NonNullable<BotWorkTabProps['onAnswer']>>[1],
+): Promise<boolean> {
+  await sendBotWorkAnswer(pending.requestId, pending.chatId, answer);
+  return true;
+}
+
+export function DesktopBotWorkProvider({
   botId,
+  projectId,
+  children,
 }: {
   readonly botId: string;
+  readonly projectId: string;
+  readonly children: (section: ReturnType<typeof botWorkSection>) => ReactNode;
 }): JSX.Element {
-  const client = useOptionalCanopyClient();
-  const bots = client?.capabilities.bots === true ? client.bots : undefined;
-  const selectedItemId = useBotWorkPanelStore((s) => s.selectedItemId);
-  const openLink = useCallback(
+  const enabled = useDesktopBotWorkEnabled();
+  const bots =
+    enabled && ipcCanopyClient.capabilities.bots === true
+      ? ipcCanopyClient.bots
+      : undefined;
+  const available = bots?.botWork !== undefined;
+  const record = useBotWorkRecord(bots, botId);
+  const pendingQuestions = useAppAdvisorStore(
+    (state) => state.pendingQuestions,
+  );
+  const questions = useMemo(
+    () =>
+      pendingQuestions.flatMap(({ requestId, chatId, scope, question }) =>
+        chatId &&
+        scope?.projectId === projectId &&
+        question.id?.startsWith('work:')
+          ? [{ requestId, chatId, question }]
+          : [],
+      ),
+    [pendingQuestions, projectId],
+  );
+  const selectedItemId = useBotWorkPanelStore(
+    (state) => state.selected[botId] ?? null,
+  );
+  const onSelectItem = useCallback(
+    (itemId: string | null): void => selectBotWorkItem(botId, itemId),
+    [botId],
+  );
+  const onOpenLink = useCallback(
     (_item: BotWorkItem, link: BotWorkLink): void => {
       if (link.kind === 'chat') openBotWorkChat(link.address, bots);
       else if (link.kind === 'url')
@@ -116,23 +129,67 @@ export function DesktopBotWorkPanel({
     },
     [bots],
   );
-  const openOrigin = useCallback(
+  const onOpenOrigin = useCallback(
     (item: BotWorkItem): void => {
       if (item.origin !== null) openBotWorkChat(item.origin.address, bots);
     },
     [bots],
   );
+  const { state, refresh } = record;
+  const tab = useMemo(
+    (): BotWorkTabProps | null =>
+      available
+        ? {
+            bots,
+            botId,
+            record: { state, refresh },
+            questions,
+            selectedItemId,
+            onSelectItem,
+            onAnswer: answerBotWork,
+            onOpenLink,
+            onOpenOrigin,
+            testIdPrefix: 'bot-work',
+          }
+        : null,
+    [
+      available,
+      bots,
+      botId,
+      state,
+      refresh,
+      questions,
+      selectedItemId,
+      onSelectItem,
+      onOpenLink,
+      onOpenOrigin,
+    ],
+  );
+  const needsYou = state.status === 'ready' && botWorkNeedsYou(state.items);
+  const entry = useMemo(
+    (): DesktopBotWorkEntry | null =>
+      available
+        ? {
+            needsYou,
+            open: (): void => openBotWork(botId, null, 'primary_tab'),
+          }
+        : null,
+    [available, botId, needsYou],
+  );
   return (
-    <BotWorkPanelConnected
-      key={botId}
-      bots={bots}
-      botId={botId}
-      selectedItemId={selectedItemId}
-      onSelectItem={selectBotWorkItem}
-      onClose={closeBotWorkPanel}
-      onOpenLink={openLink}
-      onOpenOrigin={openOrigin}
-      testIdPrefix="bot-work"
-    />
+    <DesktopBotWorkEntryContext.Provider value={entry}>
+      <DesktopBotWorkTabContext.Provider value={tab}>
+        {children(
+          available
+            ? botWorkSection(
+                state,
+                (itemId): void => openBotWork(botId, itemId, 'activity'),
+                refresh,
+                'bot-work-card',
+              )
+            : undefined,
+        )}
+      </DesktopBotWorkTabContext.Provider>
+    </DesktopBotWorkEntryContext.Provider>
   );
 }

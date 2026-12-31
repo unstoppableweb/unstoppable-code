@@ -15,19 +15,10 @@ import type {
   LiveShareViewerStatus,
 } from '@canopy/protocol/live-share';
 
-/**
- * The viewer's live shares on this desktop (CAN-10120): the "Shared with
- * you" rows, which one is open, and each connection's state. Fed by main's
- * viewer service; viewer surfaces depend only on a live grant (D27).
- */
 export interface LiveShareConnectionState {
   readonly status: LiveShareViewerStatus;
   readonly title?: string;
   readonly viewing?: number;
-  /**
-   * What the owner's computer serves this view (CAN-10565): `room` for room
-   * mode (CAN-10563) among them.
-   */
   readonly serves?: readonly string[];
 }
 
@@ -37,25 +28,9 @@ interface LiveShareViewerState {
   readonly rows: readonly LiveShareSharedWithMeRow[];
   readonly openGrantId: string | null;
   readonly connections: Readonly<Record<string, LiveShareConnectionState>>;
-  /** Rows the person removed from the sidebar after losing access. */
   readonly dismissed: ReadonlySet<string>;
-  /**
-   * Each share's accepted people, by key, from its host's last hello that
-   * named them (CAN-10562): their registered names and avatars for its
-   * bubbles. Kept across reconnects; a host on an earlier version names none.
-   */
   readonly people: Readonly<Record<string, readonly LiveShareKeyedPerson[]>>;
-  /**
-   * Shares whose room mentioned this person (`@Priya`) in a chat they
-   * didn't have open (CAN-10563): their "Shared with you" row is marked
-   * until they open that chat.
-   */
   readonly mentioned: Readonly<Record<string, readonly string[]>>;
-  /**
-   * Who is in each chat a share's view has open (CAN-10560), from each
-   * chat's `viewer.here` stream: grant id, then chat id, then person keys.
-   * The viewer's bar shows them.
-   */
   readonly hereByChat: Readonly<
     Record<string, Readonly<Record<string, readonly string[]>>>
   >;
@@ -71,18 +46,10 @@ export const useLiveShareViewerStore = create<LiveShareViewerState>(() => ({
   hereByChat: {},
 }));
 
-/**
- * How many chat views show each (grant, chat) now. The same chat can sit in
- * two panes of a followed layout; its entry goes only when the last closes.
- */
 const hereRetains = new Map<string, number>();
 const hereRetainKey = (grantId: string, chatId: string): string =>
   `${grantId}\n${chatId}`;
 
-/**
- * A chat view shows this chat. Returns the release for when it stops, which
- * says whether it was the last view of the chat (so its stream can close).
- */
 export function retainLiveShareChatHere(
   grantId: string,
   chatId: string,
@@ -104,10 +71,6 @@ export function retainLiveShareChatHere(
   };
 }
 
-/**
- * Who is in one open chat now; `null` removes its entry. People for a chat
- * no view shows are dropped (a frame that arrived after it closed).
- */
 export function setLiveShareChatHere(
   grantId: string,
   chatId: string,
@@ -127,14 +90,9 @@ export function setLiveShareChatHere(
   });
 }
 
-/** The chats each share shows now, and the reader's name (CAN-10563). */
 const shownChats = new Map<string, Map<string, number>>();
 let readerName: string | null = null;
 
-/**
- * A chat view shows this chat: a mention there is seen, and one that marked
- * the row is cleared. Returns the function to call when it stops showing it.
- */
 export function showLiveShareChat(
   grantId: string,
   chatId: string,
@@ -165,7 +123,6 @@ const CommentEventSchema = z.object({
   item: z.object({ change: LiveShareCommentChangeSchema }),
 });
 
-/** Marks the row when the room mentions the reader in a chat not shown. */
 function noteMention(grantId: string, frame: unknown): void {
   if (readerName === null) return;
   const parsed = CommentEventSchema.safeParse(frame);
@@ -185,7 +142,6 @@ function noteMention(grantId: string, frame: unknown): void {
 
 const frameListeners = new Map<string, Set<FrameListener>>();
 
-/** Frames of one share's open streams. */
 export function onLiveShareFrames(
   grantId: string,
   listener: FrameListener,
@@ -198,18 +154,8 @@ export function onLiveShareFrames(
   };
 }
 
-/**
- * How long the invite email's Join waits for its share to be listed: main
- * reads the list again as it delivers the link, which claims an invite the
- * account can now take.
- */
 export const LIVE_SHARE_JOIN_WAIT_MS = 30_000;
 
-/**
- * The share the invite email's Join asked for (CAN-10741), until the list
- * holds it or the wait ends. Only a listed share opens, and only for this
- * one request: a share listed later doesn't open over the person's work.
- */
 let pendingOpen: {
   readonly shareId: string;
   readonly timer: ReturnType<typeof setTimeout>;
@@ -229,7 +175,6 @@ function openPendingShare(): void {
     .rows.find((candidate) => candidate.shareId === shareId);
   if (row === undefined) return;
   clearPendingOpen();
-  // Join asked for it, so a row hidden here comes back with the view.
   useLiveShareViewerStore.setState((state) => {
     if (!state.dismissed.has(row.grantId)) return state;
     const dismissed = new Set(state.dismissed);
@@ -264,7 +209,6 @@ function apply(event: LiveShareViewerEvent): void {
       return;
     case 'status':
       useLiveShareViewerStore.setState((state) => {
-        // Kept across a reconnect's statuses until the next hello says.
         const serves = event.serves ?? state.connections[event.grantId]?.serves;
         return {
           connections: {
@@ -293,9 +237,6 @@ function apply(event: LiveShareViewerEvent): void {
     case 'ownerPresenceChanged':
       return;
     case 'reset':
-      // A pending Join outlives an account change: someone signed out when
-      // Join arrived signs in, and only the new account's own list can match
-      // it, so the entry opens once that list holds it.
       useLiveShareViewerStore.setState({
         rows: [],
         openGrantId: null,
@@ -311,7 +252,6 @@ function apply(event: LiveShareViewerEvent): void {
 
 let started = false;
 
-/** Subscribes to main's pushes and reads the list once. Idempotent. */
 export function startLiveShareViewer(): void {
   if (started) return;
   started = true;
@@ -320,7 +260,6 @@ export function startLiveShareViewer(): void {
     .viewer({ type: 'list' })
     .then((result) => {
       if (!result.ok || !Array.isArray(result.value)) return;
-      // main's own rows, as it pushes them in `sharedWithMe`.
       const rows: LiveShareSharedWithMeRow[] = result.value.filter(isRow);
       useLiveShareViewerStore.setState({ rows });
       openPendingShare();
@@ -346,15 +285,10 @@ export function openLiveShare(grantId: string): void {
 }
 
 export function closeLiveShare(): void {
-  // Every navigation calls this: with no share open, notify no subscriber.
   if (useLiveShareViewerStore.getState().openGrantId === null) return;
   useLiveShareViewerStore.setState({ openGrantId: null });
 }
 
-/**
- * Removes a share from this person's sidebar on the web (CAN-10738): every
- * one of their desktops stops listing it, and the owner's grant stands.
- */
 export async function removeLiveShareFromSidebar(
   grantId: string,
 ): Promise<LiveShareRemoveFromSidebarResult> {

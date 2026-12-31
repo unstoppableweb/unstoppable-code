@@ -1,4 +1,3 @@
-// Native capability probe only. All HTTPS responses and storage are synthetic.
 module.exports = async function partitioned({
   session,
   page,
@@ -53,8 +52,6 @@ module.exports = async function partitioned({
     recordProgress(stage, 'fulfilled', hostRole, expectedUrl);
     return value;
   };
-  // Real loopback TLS lets CDP Fetch observe requests. Session.protocol.handle
-  // bypasses that interceptor and cannot validate the trusted-document design.
   const server = createHttpsServer(tls, (request, response) => {
     if (request.url === '/__browser_profile_verify__') verificationRequests++;
     const origin = `https://${request.headers.host}`;
@@ -188,9 +185,6 @@ module.exports = async function partitioned({
     evidence.partitionCookieInspection.documentValues,
     ['partition-check=101', 'partition-check=102', 'partition-check=303'],
   );
-  // Electron's own Cookies instance supplies Session-scoped totals. CDP
-  // Storage.getCookies on a page target did not select this native Session;
-  // passing browserContextId is rejected unless attached to a Browser target.
   const cookiesBefore = (await native.cookies.get({})).filter(
     (cookie) =>
       cookie.name === 'partition-check' && cookie.domain === 'embedded.test',

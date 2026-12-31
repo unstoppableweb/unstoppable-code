@@ -1,9 +1,3 @@
-/**
- * A chat whose delegates or provider agents/workflows still run reports its
- * completion once, when it is idle again, not at every wake's result
- * (turn-state phase 36d). The latest notice is held per chat: a toast from the
- * unread transition stays a toast and takes the latest result's preview.
- */
 import {
   isUnreadChatActivityStillStoppedAndUnread,
   maybeFireChatActivityNotification,
@@ -19,7 +13,6 @@ import {
 } from '../delegationActivityStore';
 import { subscribeChatProviderWorkSettled } from '../liveBackgroundTaskStore';
 
-/** Settled work usually wakes the chat at once; its own result reports then. */
 const RELEASE_SETTLE_MS = 3_000;
 
 export interface CompletionNotice {
@@ -34,7 +27,6 @@ function noticeKey(target: ChatDelegationTarget): string {
   return JSON.stringify([target.projectId, target.worktreeId, target.chatId]);
 }
 
-/** A held toast takes the latest result's preview and covers its pings. */
 function mergeNotice(
   held: CompletionNotice | undefined,
   next: CompletionNotice,
@@ -54,11 +46,6 @@ function mergeNotice(
   };
 }
 
-/**
- * The notice to show now for a chat's result, or null while its background
- * work runs and the notice is held. A newer result takes a held notice, so
- * the chat reports once.
- */
 export function takeCompletionNotice(
   target: ChatDelegationTarget,
   next: CompletionNotice,
@@ -89,8 +76,6 @@ function forget(key: string): void {
   stopListening = undefined;
 }
 
-// A held notice quotes a paired chat's reply: it goes with the computer's
-// access, before its settle timer can show it (CAN-8042).
 registerPairedTeardown('held completion notices', (drops) => {
   for (const [key, notice] of heldNotices)
     if (drops(notice.toast?.projectId ?? notice.pings[0]?.projectId))
@@ -133,7 +118,6 @@ function releaseWhenIdle(target: ChatDelegationTarget): void {
     )
       return;
     forget(key);
-    // The chat may have been read while the notice waited.
     showCompletionNotice({
       toast:
         notice.toast && isUnreadChatActivityStillStoppedAndUnread(notice.toast)

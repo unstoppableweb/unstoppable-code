@@ -1,11 +1,37 @@
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
+import type { AgentHostClaudeModSurfacePush } from '@canopy/core-runtime/node/agent/host-hooks';
+import {
+  announceDaemonFileComments,
+  announceDaemonPlanComments,
+  raiseDaemonShowFiles,
+  raiseDaemonTurnCapabilities,
+  releaseDaemonTurnMcpServers,
+  type DaemonFileCommentsChange,
+  type DaemonPlanCommentsChange,
+  type DaemonShowFilesRequest,
+  type DaemonTurnCapabilitiesRequest,
+} from './agent-interface-requests';
+import type { DaemonSecretApp } from './agent-secret-turn-guard';
+import { createDaemonSecretApp } from './agent-secret-turn-tools';
 import { createBrokeredHelperRuntime } from './agent-brokered-helper';
 import type { HelperCredentialAuthority } from './agent-helper-broker';
+import type { MainHostedOwnerEvents } from './chat-turn-main-hosted';
+import {
+  raiseDaemonAgentItems,
+  type AskAgentItems,
+} from './delegate-agent-items';
+import {
+  raiseDaemonTurnModelGateway,
+  type DaemonTurnModelGatewayCheck,
+} from './chat-turn-model-gateway';
+import type { MainHostedRaise } from './chat-turn-main-hosted-controls';
 import {
   canopyCapabilityUnavailableError,
   createCanopyDispatcher,
   createDirectLocalWorkerTransport,
   createWorkerExecutorReceipts,
   defineRuntimeModule,
+  type ExecutionWakeLock,
   type RuntimeModule,
 } from '@canopy/core-runtime';
 import {
@@ -21,6 +47,8 @@ import {
 } from '@canopy/core-runtime/node/agent/helpers';
 import {
   AgentHostRequestBroker,
+  type AgentHostRequestOf,
+  type AgentHostResultOf,
   createAgentHostOwnerPorts,
   createClaudeTerminalOwnerPort,
   createClaudeWorkerToolApprovalPort,
@@ -39,8 +67,17 @@ import {
   createDaemonTurnCredentials,
   type DaemonTurnCredentials,
 } from './chat-turn-credentials';
+import type { SignedInAccountReader } from './chat-turn-expected-account';
+import type { DaemonClaudeFolders } from './claude-folder';
 import type { DaemonSelfCustody } from './agent-self-custody';
+import {
+  DAEMON_STAND_IN_KINDS,
+  DAEMON_STAND_IN_TURN_KINDS,
+  joinTurnCredentials,
+  type DaemonAgentStandIn,
+} from './agent-stand-in';
 import { typeCustodyRefusals } from './agent-self-custody-claude';
+import { keepAwakeWhileTurnsRun } from './agent-self-custody-host';
 import {
   createDaemonTurnModelDefault,
   type DaemonTurnModelDefault,
@@ -59,46 +96,52 @@ import {
 import { BackgroundHelperQueue } from '@canopy/desktop-shared/lib/background-helper-queue';
 import { createStructuredHelperHost } from '@canopy/desktop-shared/node/agent/helpers/structured-helper-host';
 import {
+  MAIN_HOSTED_OFFER_ANSWER_MS,
   WORKER_AGENT_HELPER_INSTRUCTION_DEFINITIONS,
+  WorkerAgentHostActionRequestSchema,
+  type VoiceBridgeIdentity,
   WORKER_AGENT_HOST_REQUEST_INSTRUCTION_DEFINITIONS,
   WORKER_AGENT_HOST_REQUEST_SCHEMA_REVISIONS,
   WORKER_AGENT_HOST_REQUEST_STREAM_DEFINITIONS,
   type CanopyCallerDescriptor,
   type WorkerAgentHelperConnectorReadUnavailableStatus,
+  type WorkerAgentAppToolResult,
+  type WorkerAgentShowFilesResult,
+  type WorkerAgentTurnCapabilities,
 } from '@canopy/protocol/canopy-core';
+import {
+  raiseDaemonAppTool,
+  raiseDaemonBotTool,
+  type DaemonAppToolRunRequest,
+  type DaemonBotToolRunRequest,
+} from './agent-app-tool-requests';
+import {
+  createDaemonVisualRenderer,
+  type DaemonVisualRenderer,
+} from './agent-visual-requests';
+import {
+  createDaemonCopilotLender,
+  type DaemonCopilotLender,
+} from './copilot-sign-in-lender';
+import {
+  raiseDaemonOpenCodeSignIn,
+  type DaemonOpenCodeSignInAsk,
+} from './opencode-sign-in';
+import {
+  raiseDaemonTurnShellVariables,
+  readServiceTurnShell,
+  type DaemonTurnShellAsk,
+} from './turn-shell-environment';
 import { readCodexSpeedRecord } from '@canopy/protocol/codex-speed';
+import { registerDaemonPromptSuggestionHost } from './agent-claude-suggestions';
 import type { DaemonAgentHelperWorker } from './agent-host-worker';
 import {
   createDaemonConnectorReadPorts,
   type DaemonConnectorReadDecisionDeps,
 } from './connector-read-helper-policy';
 
-/*
- * The daemon's helper model composition (CAN-9909 PR B1): `core.helper.run`
- * operations whose `worker.agent.helper.run` dispatch runs on a private
- * in-process worker, the structured helper host, the background helper queue,
- * and the agent owner channel (`worker.agent.hostRequests` and
- * `worker.agent.hostRequest.respond`) through which Electron main answers the
- * stored-policy check and route resolution. Those answers need the signed-in
- * account, credentials and billing state, which stay in Electron. A route
- * carries a lease id, the harness, provider type, source and route flags, and
- * may carry the SDK and resolved model, a Codex provider block and Ollama or
- * E2E-mock env (an E2E build's env includes the mock's auth). The schema does
- * not forbid other env. Only a New Bot job can redeem a matching
- * one-use ticket for a validated loopback route. Other proxy, gateway
- * and AI Credits routes are refused and released on the owner callback
- * path. The separate brokered instruction uses only daemon custody and
- * the daemon-local policy preflight.
- *
- * The provider runner is the agent host's (PR B2): the staged request's
- * prompts, schema and the route's env override go to the serving agent host
- * process, which runs the Claude structured query (Claude and Ollama routes)
- * or, from B2c, the report-only Codex query with the route's Codex provider
- * block (Codex routes); the caller's predicate picks the answer here. A daemon
- * composed without an agent worker refuses as unavailable. Nothing the route
- * carries is logged or recorded: the operation record keeps only usage and a
- * digest, and a failed run's error is a fixed message.
- */
+const PENDING_SUGGESTIONS_MAX = 16;
+const PROMPT_SUGGESTION_DEADLINE_MS = 5_000;
 
 const DAEMON_HELPER_CORE_CALLER: CanopyCallerDescriptor = {
   principalId: 'core',
@@ -114,13 +157,8 @@ const DAEMON_HELPER_CORE_CALLER: CanopyCallerDescriptor = {
   ),
 };
 
-/** A failed helper run's only message: no provider or error text. */
 export const DAEMON_HELPER_FAILED_MESSAGE = 'The helper model run failed.';
 
-/**
- * A failed agent host helper run, carrying only the usage the host reported
- * (read by the helper host as the run's usage) and a fixed message.
- */
 export class DaemonHelperRunError extends Error {
   constructor(readonly usage: DaemonAgentHelperUsage) {
     super(DAEMON_HELPER_FAILED_MESSAGE);
@@ -128,10 +166,6 @@ export class DaemonHelperRunError extends Error {
   }
 }
 
-/**
- * A connector-read helper run that stopped at init on the agent host because
- * its connector tool was not available, carrying the init status and usage.
- */
 export class DaemonConnectorReadUnavailableError extends Error {
   constructor(
     readonly status: WorkerAgentHelperConnectorReadUnavailableStatus,
@@ -142,10 +176,6 @@ export class DaemonConnectorReadUnavailableError extends Error {
   }
 }
 
-/**
- * A connector-read helper run whose raw SDK events exceeded the capture cap
- * on the agent host, carrying the usage reported before settlement.
- */
 export class DaemonConnectorReadOverflowError extends Error {
   constructor(readonly usage: DaemonAgentHelperUsage) {
     super('The connector read exceeded the raw event capture limit.');
@@ -160,7 +190,6 @@ function abortError(signal: AbortSignal): unknown {
   );
 }
 
-/** Runs staged helpers on the agent host (CAN-9909 B2). */
 export function createAgentHostHelperRunner(
   helpers: () => DaemonAgentHelperWorker | undefined,
 ): StructuredHelperRunner {
@@ -171,14 +200,11 @@ export function createAgentHostHelperRunner(
         throw canopyCapabilityUnavailableError(
           'This daemon composes no agent host for helper models.',
         );
-      // A Codex route carries its provider block, never the Claude env.
       const codex = route.harness === 'codex';
       if (!codex && route.providerType === 'codex')
         throw canopyCapabilityUnavailableError(
           'This daemon runs no Codex provider on a Claude harness.',
         );
-      // The requested Codex speed, never a substitute: Ultra fast needs a
-      // catalog check this daemon cannot make, so it is refused.
       const codexSpeed = codex
         ? (readCodexSpeedRecord(request.modelConfig) ?? 'standard')
         : undefined;
@@ -188,13 +214,17 @@ export function createAgentHostHelperRunner(
         );
       if (
         request.connectorRead !== undefined &&
-        (codex ||
+        (route.beforeDispatch !== undefined ||
+          codex ||
           route.providerType !== 'claude' ||
           route.envOverride !== undefined)
       )
         throw canopyCapabilityUnavailableError(
           'A connector read runs only on native Claude.',
         );
+      const signal = route.revoked
+        ? AbortSignal.any([abortController.signal, route.revoked])
+        : abortController.signal;
       const runAttempt = (): ReturnType<DaemonAgentHelperWorker['run']> =>
         worker.run(
           helperRunId,
@@ -220,6 +250,7 @@ export function createAgentHostHelperRunner(
             ...(codex
               ? route.codexConfig && { codexConfig: { ...route.codexConfig } }
               : route.envOverride && { envOverride: { ...route.envOverride } }),
+            ...(route.serviceLogin && { serviceLogin: true as const }),
             ...(codexSpeed !== undefined && { codexSpeed }),
             ...(!codex &&
               request.ephemeralSession === true && { freshSession: true }),
@@ -234,8 +265,8 @@ export function createAgentHostHelperRunner(
               },
             }),
           },
-          abortController.signal,
-          request.connectorRead?.beforeDispatch,
+          signal,
+          route.beforeDispatch ?? request.connectorRead?.beforeDispatch,
         );
       let result = await runAttempt();
       while (
@@ -276,8 +307,8 @@ export function createAgentHostHelperRunner(
           ? { value: null, usage: { ...result.usage } }
           : { value, usage: { ...result.usage } };
       }
-      if (result.status === 'cancelled' || abortController.signal.aborted)
-        throw abortError(abortController.signal);
+      if (result.status === 'cancelled' || signal.aborted)
+        throw abortError(signal);
       if (result.reason === 'connector_read_unavailable')
         throw new DaemonConnectorReadUnavailableError(
           result.unavailableStatus,
@@ -301,111 +332,199 @@ export interface BrokeredHelperBinding {
 }
 
 export interface DaemonHelperHost {
-  /** Structured helpers for daemon modules (local memory, bot avatars). */
+  readonly raiseMainHosted: MainHostedRaise;
+  readonly mainHostedOwner: MainHostedOwnerEvents;
   readonly service: StructuredHelperService;
-  /**
-   * Structured helpers for connector-read kinds (`gmail_trigger_poll`),
-   * using daemon-local policy and native-Claude route decisions with zero
-   * reverse callbacks to Electron main.
-   */
   readonly connectorReadService: StructuredHelperService;
-  /** Revalidates the pinned Cloud snapshot right before launching the worker. */
   readonly revalidateConnectorReadBeforeDispatch: ConnectorReadDispatchGuard;
-  /** The daemon's background helper queue. */
   readonly queue: BackgroundHelperQueue;
-  /** The agent owner channel, registered on the daemon's dispatcher. */
   readonly module: RuntimeModule;
-  /** Portable owner host-request ports (`isPackaged`, wake lock, model routing). */
+  publishClaudeModSurfacePush(update: AgentHostClaudeModSurfacePush): void;
+  readonly fileCommentsChanged: (change: DaemonFileCommentsChange) => void;
+  readonly planCommentsChanged: (change: DaemonPlanCommentsChange) => void;
+  readonly turnCapabilities: (
+    request: DaemonTurnCapabilitiesRequest,
+    signal: AbortSignal,
+  ) => Promise<WorkerAgentTurnCapabilities>;
+  readonly releaseTurnMcpServers: (leaseId: string) => void;
+  readonly turnShellVariables: DaemonTurnShellAsk;
+  readonly cursorFeedback: (
+    feedback: AgentHostRequestOf<'owner.cursor.feedback'>['feedback'],
+    signal: AbortSignal,
+  ) => Promise<AgentHostResultOf<'owner.cursor.feedback'> | undefined>;
+  readonly openCodeSignIn: DaemonOpenCodeSignInAsk;
+  readonly copilotLender: DaemonCopilotLender;
+  readonly agentSecrets: DaemonSecretApp;
+  readonly turnModelGateway: DaemonTurnModelGatewayCheck;
+  readonly agentItems: AskAgentItems;
+  readonly showFiles: (
+    request: DaemonShowFilesRequest,
+    signal: AbortSignal,
+  ) => Promise<WorkerAgentShowFilesResult>;
+  readonly runBotTool: (
+    request: DaemonBotToolRunRequest,
+    signal: AbortSignal,
+  ) => Promise<WorkerAgentAppToolResult>;
+  readonly runAppTool: (
+    request: DaemonAppToolRunRequest,
+    signal: AbortSignal,
+  ) => Promise<WorkerAgentAppToolResult>;
+  readonly appSetsBaseBranch: () => boolean;
+  readonly renderVisual: DaemonVisualRenderer;
+  readonly checkVoicePairing: (
+    bridge: VoiceBridgeIdentity,
+    ask?: { readonly fullWindow: true },
+  ) => Promise<
+    | {
+        paired: boolean;
+        connectionUnknown?: true;
+        fullWindow?: true;
+        senderLabel?: string;
+        reason?: 'revoked' | 'other_run';
+        devicePaired?: true;
+      }
+    | undefined
+  >;
   readonly owner: AgentHostOwnerPorts;
-  /** Owner-backed stored model-policy port (`helper.policy.check`, CAN-9909 S4-MP). */
   readonly ownerPorts: Pick<OwnerHelperPorts, 'policy'>;
-  /** Owner-backed Claude worker tool approval port (`claudeWorker.approval.*`, CAN-9909 B2). */
   readonly claudeWorkerApprovals: ClaudeWorkerToolApprovalPort;
-  /** Owner-backed daemon Claude terminal session port (`claudeTerminal.*`, CAN-9905). */
   readonly claudeTerminalOwner: ClaudeTerminalOwnerPort;
-  /**
-   * Gates and raises an agent-host model routing/invocation request over the
-   * owner channel, settling to route flags only (CAN-9909 PR 7a).
-   */
   raiseModelOwnerRequest(
     post: DaemonAgentOwnerPost,
     signal: AbortSignal,
   ): Promise<DaemonAgentOwnerOutcome>;
-  /** Who settles this channel's requests (CAN-10760). */
   readonly agentCustody: AgentCustodyMode;
-  /** Whether an owner subscription is open now. */
   ownerSubscribed(): boolean;
-  /**
-   * Main's per-attempt chat turn credential attestations (CAN-6995
-   * native_auth option A), on this owner channel.
-   */
+  ownerServesCoworkCopilot(): boolean;
+  onOwnerSubscribed(listener: () => void): () => void;
   readonly turnCredentials: DaemonTurnCredentials;
-  /**
-   * Main's lane-aware default model for a chat turn that names none
-   * (`owner.model.default`, CAN-6995 G2-b), on this owner channel.
-   */
+  standsIn(): boolean;
+  serviceLogin(turnRunId: string): string | undefined;
   readonly modelDefault: DaemonTurnModelDefault;
   close(): Promise<void>;
 }
 
-/**
- * Builds the daemon's helper composition. Its `LocalWorkerExecution`
- * registers the `core.delegation` domain for its `worker.agent.helper.run`
- * dispatches, recorded as `worker.agent.helper.daemonRun`, and
- * `CoreHelperRuns` the `core.helper.daemon` domain for
- * `core.helper.daemonRun`, so build it once per operation service. Electron
- * main claims `core.helper.run` and `worker.agent.helper.run` for the helpers
- * it still runs on the same ledger (CAN-9907: one claimant per kind).
- */
 export function createDaemonHelperHost(options: {
+  onOwnerSubscribed?: () => void;
   operations: OperationServicePort;
+  wakeLock?: ExecutionWakeLock;
   brokered?: BrokeredHelperBinding;
-  /** Owner id for helper work no organization owns. */
   systemOwnerId: string;
-  /**
-   * The agent worker's helper runs, read at run time: the agent worker is
-   * composed after this host. Absent, every helper refuses as unavailable.
-   */
   helpers?: () => DaemonAgentHelperWorker | undefined;
-  /**
-   * Daemon-local policy and native-route dependencies for connector-read
-   * helper kinds (`gmail_trigger_poll`). Absent, connector reads fail closed.
-   */
   connectorRead?: DaemonConnectorReadDecisionDeps;
-  /**
-   * `daemon` custody (CAN-10760): the daemon's own answers to the agent
-   * worker's host requests. Absent is `desktop` custody: only the owner
-   * answers, and the daemon never answers for itself.
-   */
   selfCustody?: DaemonSelfCustody;
+  standIn?: DaemonAgentStandIn;
+  signedInAccount?: SignedInAccountReader;
+  claudeFolders?: DaemonClaudeFolders;
 }): DaemonHelperHost {
-  const broker = new AgentHostRequestBroker(
-    options.selfCustody ? { selfCustody: options.selfCustody.handlers } : {},
-  );
-  const ownerPorts = createOwnerHelperPorts(broker);
+  const standIn = options.selfCustody ? undefined : options.standIn;
+  const ownCustody = options.selfCustody ?? standIn?.custody;
+  const broker = new AgentHostRequestBroker({
+    ...(options.selfCustody && { selfCustody: options.selfCustody.handlers }),
+    ...(standIn && {
+      standIn: {
+        handlers: standIn.custody.handlers,
+        kinds: DAEMON_STAND_IN_KINDS,
+        bySelfKinds: DAEMON_STAND_IN_TURN_KINDS,
+        active: standIn.active,
+      },
+    }),
+  });
+  if (options.onOwnerSubscribed)
+    broker.onOwnerSubscribed(options.onOwnerSubscribed);
+  let pendingSurfaces = 0;
+  let pendingSuggestions = 0;
+  const ownerPorts = createOwnerHelperPorts(broker, ownCustody?.helperRoutes);
   const hostOwnerPorts = createAgentHostOwnerPorts(broker);
-  const claudeWorkerApprovals = createClaudeWorkerToolApprovalPort(broker);
+  const brokeredApprovals = createClaudeWorkerToolApprovalPort(broker, {
+    os: hostOperatingSystem(),
+  });
+  const claudeWorkerApprovals =
+    options.selfCustody?.claudeWorkers?.bind(brokeredApprovals) ??
+    brokeredApprovals;
   const attested = createDaemonTurnCredentials({
+    daemonCustody: options.selfCustody !== undefined,
+    ...(options.signedInAccount && {
+      signedInAccount: options.signedInAccount,
+    }),
+    ...(options.claudeFolders && { claudeFolders: options.claudeFolders }),
     owner: {
       raise: (request, signal, raiseOptions) =>
         broker.raise(request, signal, raiseOptions),
       onOwnerLost: (listener) => broker.onOwnerLost(listener),
+      readsTurnBilling: () => broker.ownerReadsTurnBilling(),
     },
   });
   const claudeTerminalOwner = createClaudeTerminalOwnerPort(broker);
+  const underOwnLogin = (
+    credentials: DaemonTurnCredentials,
+    custody: DaemonSelfCustody,
+  ): DaemonTurnCredentials =>
+    keepAwakeWhileTurnsRun(
+      typeCustodyRefusals(credentials, custody.turns),
+      custody.host?.wakeLock,
+    );
+  const vouchedHere =
+    standIn &&
+    underOwnLogin(
+      createDaemonTurnCredentials({
+        daemonCustody: true,
+        owner: {
+          raise: (request, signal, raiseOptions) =>
+            broker.raise(request, signal, { ...raiseOptions, bySelf: true }),
+          onOwnerLost: () => (): void => undefined,
+        },
+      }),
+      standIn.custody,
+    );
   const turnCredentials = options.selfCustody
-    ? typeCustodyRefusals(attested, options.selfCustody.turns)
-    : attested;
+    ? underOwnLogin(attested, options.selfCustody)
+    : standIn && vouchedHere
+      ? joinTurnCredentials(
+          keepAwakeWhileTurnsRun(attested, options.wakeLock),
+          vouchedHere,
+          {
+            standsIn: () => broker.standsIn(),
+            isStillSignedIn: standIn.isStillSignedIn,
+          },
+        )
+      : keepAwakeWhileTurnsRun(attested, options.wakeLock);
+  const forgetSuggestions = registerDaemonPromptSuggestionHost({
+    wanted: (turnRunId) =>
+      turnCredentials.forRun(turnRunId)?.promptSuggestions === true,
+    offer: ({ projectId, worktreeId, chatId, turnUserMessageId, text }) => {
+      if (
+        !broker.ownerSubscribed() ||
+        pendingSuggestions >= PENDING_SUGGESTIONS_MAX
+      )
+        return;
+      const parsed = WorkerAgentHostActionRequestSchema.safeParse({
+        kind: 'owner.promptSuggestion.offer',
+        projectId,
+        worktreeId,
+        chatId,
+        turnUserMessageId,
+        text,
+      });
+      if (!parsed.success) return;
+      const lifetime = new AbortController();
+      const unsubscribe = broker.onOwnerLost(() => lifetime.abort());
+      pendingSuggestions++;
+      void broker
+        .raise(parsed.data, lifetime.signal, {
+          deadlineMs: PROMPT_SUGGESTION_DEADLINE_MS,
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          pendingSuggestions--;
+          unsubscribe();
+        });
+    },
+  });
   const modelOwnerDeps = createAgentOwnerModelRoutingDeps(
     hostOwnerPorts.modelRouting,
   );
   const queue = new BackgroundHelperQueue();
-  // Built on the first helper run, not at startup: until then the daemon
-  // claims no operation kind (`core.helper.daemonRun`, and
-  // `worker.agent.helper.daemonRun` under `core.delegation`) on the shared
-  // operation service. The daemon owns both records (B2); its agent host only
-  // runs the provider. Its kinds are its own (CAN-9907): Electron main keeps
-  // `core.helper.run` and `worker.agent.helper.run` for its helper runs.
   let helperRuns: CoreHelperRuns | null = null;
   let dispatcher: ReturnType<typeof createCanopyDispatcher> | null = null;
   const composeHelperRuns = (worker: HelperExecutionWorker): CoreHelperRuns => {
@@ -457,8 +576,6 @@ export function createDaemonHelperHost(options: {
         }
       : options.connectorRead,
   );
-  // The staged ledger dispatcher has one registration per operation service.
-  // Route its id-only requests to the host that staged the matching run.
   function helperService(): CoreHelperRuns {
     return composeHelperRuns(brokered?.worker ?? host.worker);
   }
@@ -475,7 +592,6 @@ export function createDaemonHelperHost(options: {
     helperRuns: helperService,
     routes: ownerPorts.routes,
     policy: ownerPorts.policy,
-    // The daemon has no observed helper tasks yet; nothing records routing.
     audit: { routed: () => undefined },
     runner,
     systemOwnerId: options.systemOwnerId,
@@ -523,7 +639,6 @@ export function createDaemonHelperHost(options: {
       },
       streams: handlers.streams,
     },
-    // Revision 2: owners opt in to route lookups (CAN-9909 QR-4).
     schemaRevisions: WORKER_AGENT_HOST_REQUEST_SCHEMA_REVISIONS,
   });
 
@@ -534,6 +649,121 @@ export function createDaemonHelperHost(options: {
       connectorReadPorts.revalidateBeforeDispatch,
     queue,
     module,
+    fileCommentsChanged: (change) => announceDaemonFileComments(broker, change),
+    planCommentsChanged: (change) => announceDaemonPlanComments(broker, change),
+    agentSecrets: createDaemonSecretApp(broker),
+    showFiles: (request, signal) =>
+      raiseDaemonShowFiles(broker, request, signal),
+    runBotTool: (request, signal) =>
+      raiseDaemonBotTool(broker, request, signal),
+    runAppTool: (request, signal) =>
+      raiseDaemonAppTool(broker, request, signal),
+    appSetsBaseBranch: () => broker.ownerSetsBaseBranch(),
+    turnCapabilities: (request, signal) =>
+      raiseDaemonTurnCapabilities(broker, request, signal),
+    releaseTurnMcpServers: (leaseId) =>
+      releaseDaemonTurnMcpServers(broker, leaseId),
+    turnModelGateway: (request, signal) =>
+      raiseDaemonTurnModelGateway(broker, request, signal),
+    renderVisual: createDaemonVisualRenderer(broker),
+    agentItems: (request, signal) =>
+      raiseDaemonAgentItems(broker, request, signal),
+    async turnShellVariables(scope, mcpServerNames, signal, turn) {
+      const noApp = standIn?.custody.noApp;
+      if (
+        noApp &&
+        turn &&
+        !turn.scheduled &&
+        vouchedHere?.forRun(turn.turnRunId)
+      ) {
+        const answer = await readServiceTurnShell(
+          noApp,
+          mcpServerNames,
+          signal,
+        );
+        if (answer !== 'no_app') return answer;
+      }
+      return raiseDaemonTurnShellVariables(
+        broker,
+        scope,
+        mcpServerNames,
+        signal,
+      );
+    },
+    cursorFeedback: async (feedback, signal) => {
+      if (!broker.ownerSubscribed()) return undefined;
+      try {
+        const result = await broker.raise(
+          { kind: 'owner.cursor.feedback', feedback },
+          signal,
+          { deadlineMs: 8_000 },
+        );
+        return result.status === 'cursor.feedback' ? result : undefined;
+      } catch (error) {
+        signal.throwIfAborted();
+        process.stderr.write(
+          JSON.stringify({
+            level: 'warn',
+            component: 'cursor',
+            message: 'The app could not check the Cursor account.',
+            error: error instanceof Error ? error.name : 'unknown',
+          }) + '\n',
+        );
+        return undefined;
+      }
+    },
+    openCodeSignIn: (names, signal) =>
+      raiseDaemonOpenCodeSignIn(broker, names, signal),
+    copilotLender: createDaemonCopilotLender(broker),
+    publishClaudeModSurfacePush(update) {
+      if (!broker.ownerSubscribed() || pendingSurfaces >= 16) return;
+      const parsed = WorkerAgentHostActionRequestSchema.safeParse({
+        ...update,
+        kind: 'owner.claudeMod.surfacePush',
+      });
+      if (!parsed.success) return;
+      const lifetime = new AbortController();
+      const unsubscribe = broker.onOwnerLost(() => lifetime.abort());
+      pendingSurfaces++;
+      void broker
+        .raise(parsed.data, lifetime.signal, { deadlineMs: 2000 })
+        .catch(() => undefined)
+        .finally(() => {
+          pendingSurfaces--;
+          unsubscribe();
+        });
+    },
+    mainHostedOwner: {
+      onOwnerSubscribed: (listener) => broker.onOwnerSubscribed(listener),
+      onOwnerLost: (listener) => broker.onOwnerLost(listener),
+    },
+    async raiseMainHosted(request, signal) {
+      if (!broker.ownerSubscribed()) throw new Error('No active turn owner.');
+      const lost = new AbortController();
+      const unsubscribe = broker.onOwnerLost(() => lost.abort());
+      try {
+        return await broker.raise(
+          request,
+          AbortSignal.any([signal, lost.signal]),
+          {
+            deadlineMs:
+              request.kind === 'chatTurn.mainHosted.offer'
+                ? MAIN_HOSTED_OFFER_ANSWER_MS
+                : 15000,
+          },
+        );
+      } finally {
+        unsubscribe();
+      }
+    },
+    async checkVoicePairing(bridge, ask) {
+      const result = await broker.raise(
+        { kind: 'owner.voice.pairing', bridge, ...ask },
+        AbortSignal.timeout(2000),
+        { deadlineMs: 2000 },
+      );
+      return result.status === 'voice.pairing' ? result : undefined;
+    },
     owner: hostOwnerPorts,
     ownerPorts: { policy: ownerPorts.policy },
     claudeWorkerApprovals,
@@ -542,16 +772,45 @@ export function createDaemonHelperHost(options: {
       raiseAgentOwnerRequest(modelOwnerDeps, post, signal),
     agentCustody: options.selfCustody ? 'daemon' : 'desktop',
     ownerSubscribed: () => broker.ownerSubscribed(),
+    ownerServesCoworkCopilot: () => broker.ownerServesCoworkCopilot(),
+    onOwnerSubscribed: (listener) => broker.onOwnerSubscribed(listener),
     turnCredentials,
-    modelDefault: createDaemonTurnModelDefault({
-      raise: (request, signal, raiseOptions) =>
-        broker.raise(request, signal, raiseOptions),
-    }),
+    standsIn: () => broker.standsIn(),
+    serviceLogin: (turnRunId) => vouchedHere?.forRun(turnRunId)?.signIn,
+    modelDefault: createDaemonTurnModelDefault(
+      {
+        raise: (request, signal, raiseOptions) =>
+          broker.raise(request, signal, raiseOptions),
+        connected: () => broker.ownerSubscribed(),
+        answersAnyProvider: () =>
+          options.selfCustody !== undefined ||
+          broker.ownerAnswersAnyProviderDefaults(),
+      },
+      {
+        ...(options.selfCustody?.appTurnDefault && {
+          appTurn: options.selfCustody.appTurnDefault,
+        }),
+        onRefused: (reason) => {
+          process.stderr.write(
+            `${JSON.stringify({
+              level: 'warn',
+              component: 'chat-turn-model-default',
+              message: 'A chat turn that names no model got no default model.',
+              reason,
+            })}\n`,
+          );
+        },
+      },
+    ),
     close: async () => {
+      forgetSuggestions();
       turnCredentials.close();
       claudeWorkerApprovals.close();
       hostOwnerPorts.close();
       broker.close();
+      ownCustody?.host?.close();
+      ownCustody?.helperRoutes?.close();
+      ownCustody?.claudeWorkers?.close();
       brokered?.close();
       queue.shutdown();
       await dispatcher?.shutdown();

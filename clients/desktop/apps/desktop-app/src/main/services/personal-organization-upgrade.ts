@@ -97,7 +97,6 @@ export function createPersonalOrganizationUpgradeService(
         active?.throwIfAborted();
         return { projects };
       };
-      // The original inline Portal request retains its broker window.
       return bounded || signal
         ? withPersonalProjectPreviewDeadline(discover, signal)
         : discover();
@@ -110,9 +109,7 @@ export function createPersonalOrganizationUpgradeService(
       const promotion = await deps.promote(request, identity);
       try {
         deps.onPromotion?.(promotion);
-      } catch {
-        /* Confirmed creation survives observers. */
-      }
+      } catch {}
       const warnings: PersonalOrganizationPromotionOutcome['warnings'] = [];
       let contextSwitched = false;
       try {
@@ -145,9 +142,7 @@ export function createPersonalOrganizationUpgradeService(
       const result = await deps.invite(organizationId, request, identity);
       try {
         deps.onInvite?.(result);
-      } catch {
-        /* Confirmed send survives observers. */
-      }
+      } catch {}
       return result;
     },
     async inviteStatus(

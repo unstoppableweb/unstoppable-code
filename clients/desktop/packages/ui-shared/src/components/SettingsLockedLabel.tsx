@@ -2,15 +2,6 @@ import type { JSX } from 'react';
 import { Badge } from '../primitives/Badge';
 import { Lock } from '../icons/AppIcons';
 
-/**
- * A settings row's label with the inline lock beside it when an organization
- * policy, not the member, sets the row's value ("Turned off by Acme",
- * "Required by Acme"). Shared by every locked row on the Privacy page (Usage
- * data and Activity sharing), so the reason is visible without hovering and
- * reads the same wherever it appears. The label and badge share one line and
- * wrap together on a narrow column; a reason wider than the column (a long
- * organization name) truncates inside the badge instead of overflowing it.
- */
 export function SettingsLockedLabel({
   label,
   reason,

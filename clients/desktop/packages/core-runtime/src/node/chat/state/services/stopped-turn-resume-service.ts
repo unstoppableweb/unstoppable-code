@@ -1,13 +1,11 @@
 import { randomUUID } from 'node:crypto';
 
-/** The chat a resume offer belongs to. */
 export interface StoppedTurnTarget {
   projectId: string;
   worktreeId: string;
   chatId: string;
 }
 
-/** How a resume request ended (the desktop `chat:resume-stopped-turn` answer). */
 export type StoppedTurnResumeDisposition =
   | 'dispatched'
   | 'already_dispatched'
@@ -17,9 +15,7 @@ export type StoppedTurnResumeDisposition =
 
 export interface StoppedTurnResumeResult {
   disposition: StoppedTurnResumeDisposition;
-  /** Actionable display-safe failure text. Present only for `failed`. */
   error?: string;
-  /** Failed dispatches retain the offer and may be attempted again. */
   retryable?: boolean;
 }
 
@@ -37,11 +33,6 @@ export interface ResumeOffer {
   invalidatedByNewTurn?: boolean;
 }
 
-/**
- * A caller that carries a Resume execution id is fenced to it.
- * shortcut: callers without one (every dispatcher until phase 35c2 wires the
- * id) keep today's unfenced behavior; drop this once they all pass it.
- */
 function matchesExecution(
   offer: ResumeOffer,
   executionId: string | undefined,
@@ -57,15 +48,6 @@ function displayError(): string {
   return 'Could not resume the stopped turn. Try again.';
 }
 
-/**
- * Process-local ownership for explicit stopped-turn resumes (CAN-9199 B2-A:
- * moved from Electron main so the daemon chat host keeps the same state
- * machine; Electron main keeps its own process instance).
- *
- * Offers intentionally do not survive restart: they describe a user stop in
- * the current provider/session lifecycle. Durable transcript state remains
- * authoritative, while this coordinator prevents stale or duplicate dispatch.
- */
 export class StoppedTurnResumeService {
   private readonly offers = new Map<string, ResumeOffer>();
   private readonly turnsWithUnpersistedContext = new Map<string, string>();
@@ -75,11 +57,6 @@ export class StoppedTurnResumeService {
     if (offer) this.completeOffer(target, offer);
   }
 
-  /**
-   * Record whether a new root turn carries context that canonical tab metadata
-   * cannot reconstruct. Resume must fail closed for that exact turn rather
-   * than recreating its provider session with missing capabilities.
-   */
   public recordTurnContext(
     target: StoppedTurnTarget,
     userMessageId: string,
@@ -127,6 +104,18 @@ export class StoppedTurnResumeService {
     return true;
   }
 
+  public availableOffer(target: StoppedTurnTarget): string | undefined {
+    const offer = this.offers.get(targetKey(target));
+    return offer?.state === 'available' ? offer.userMessageId : undefined;
+  }
+
+  public openOffer(target: StoppedTurnTarget): string | undefined {
+    const offer = this.offers.get(targetKey(target));
+    return offer && offer.state !== 'dispatched'
+      ? offer.userMessageId
+      : undefined;
+  }
+
   public invalidate(target: StoppedTurnTarget): void {
     this.offers.delete(targetKey(target));
   }
@@ -148,11 +137,6 @@ export class StoppedTurnResumeService {
     }
   }
 
-  /**
-   * Promote an in-progress attempt immediately before its synchronous queue
-   * reservation. From this point, a newer send may hide the offer but must not
-   * discard terminal-settlement ownership for the active resumed turn.
-   */
   public markDispatchStarted(
     target: StoppedTurnTarget,
     userMessageId: string,
@@ -172,7 +156,6 @@ export class StoppedTurnResumeService {
     return true;
   }
 
-  /** True while the resumed dispatch owns terminal settlement for this turn. */
   public ownsTerminalSettlement(
     target: StoppedTurnTarget,
     userMessageId: string,
@@ -189,7 +172,6 @@ export class StoppedTurnResumeService {
     );
   }
 
-  /** Release ownership once the resumed transport itself has settled. */
   public settleTerminalOwnership(
     target: StoppedTurnTarget,
     userMessageId: string,
@@ -299,7 +281,6 @@ export class StoppedTurnResumeService {
 
 let processService: StoppedTurnResumeService | undefined;
 
-/** Electron main's one in-process coordinator; the daemon chat host makes its own. */
 export function getStoppedTurnResumeService(): StoppedTurnResumeService {
   return (processService ??= new StoppedTurnResumeService());
 }

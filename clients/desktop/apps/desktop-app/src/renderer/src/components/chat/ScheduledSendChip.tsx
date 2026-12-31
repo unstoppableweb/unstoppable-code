@@ -13,29 +13,15 @@ import {
 } from '@/lib/scheduledSendLabel';
 
 export interface ScheduledSendChipProps {
-  /** When the draft is due (ISO). */
   readonly runAt: string;
-  /** Why the last attempt to schedule it failed, if it did. */
   readonly error: string | null;
-  /** The chat's harness can schedule; otherwise the chip only clears. */
   readonly editable: boolean;
-  /**
-   * A narrow box: the time alone today or tomorrow, else the day, and a
-   * failure as the glyph alone. The tooltip keeps the full moment.
-   */
   readonly compact?: boolean;
   readonly onEdit: () => void;
   readonly onClear: () => void;
-  /** For tests and galleries; defaults to the current time. */
   readonly now?: Date;
 }
 
-/**
- * The scheduled send beside +, in the Plan chip's shape: the time it goes
- * out (click to change it) and a clear. A failed attempt turns the chip red
- * and names the problem, with the reason in its tooltip, so the box never
- * grows a line for it.
- */
 export function ScheduledSendControl({
   runAt,
   error,
@@ -86,8 +72,6 @@ export function ScheduledSendControl({
         size="md"
         iconOnly
         ink="inherit"
-        // The capsule's end, beside the time: a touch screen grows the button
-        // itself, as it grows the time.
         touchArea="grown"
         onClick={onClear}
         aria-label="Clear scheduled send"

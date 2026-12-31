@@ -134,8 +134,6 @@ export async function updateDependentBaseBranchesForMergedWorktree(
     }
 
     try {
-      // `internal.worktree.git.observe` moves every base of this workspace
-      // that tracked the merged branch, in one locked write.
       const { updates: workspaceUpdates } = await observeWorktreeGit({
         kind: 'merged-base-retarget',
         workspaceId: item.id,
@@ -170,18 +168,12 @@ export async function updateDependentBaseBranchesForMergedWorktree(
     }
   }
 
-  // A merge-triggered base retarget is an explicit freshness boundary, not a
-  // periodic poll. Bypass the automatic-fetch TTL so the new destination ref
-  // is visible before the renderer recomputes each dependent branch. Repo
-  // paths are deduplicated because several dependents may share one checkout.
   await settleAll(
     Array.from(updatedRepoPaths).map((repoPath) =>
       fetchOrigin(repoPath, {
         backgroundPriority: true,
         signal: AbortSignal.timeout(DEPENDENT_BASE_REF_FETCH_TIMEOUT_MS),
       }).catch((error: unknown) => {
-        // Keep the persisted base update even when the machine is offline; a
-        // later automatic refresh can still reconcile the remote ref.
         // eslint-disable-next-line no-console
         console.warn(
           '[github-sync] failed to refresh a dependent worktree base ref',

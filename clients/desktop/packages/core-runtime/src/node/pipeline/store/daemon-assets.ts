@@ -24,17 +24,14 @@ import type {
   PipelineInstallJournalRecord,
 } from './install-journal';
 
-/** The module the daemon's pipeline asset writes claim for admission. */
 export const DAEMON_PIPELINE_ASSETS_MODULE =
   'packages/core-runtime/src/node/pipeline/store/daemon-assets.ts';
 
-/** `<dataRoot>/pipeline-data/<id>/assets`, as Electron main lays it out. */
 export function pipelineAssetsDir(dataRoot: string, id: string): string {
   validateId(id, 'pipeline data id');
   return join(dataRoot, 'pipeline-data', id, 'assets');
 }
 
-/** `<dataRoot>/pipeline-data/<id>/assets.json`. */
 export function pipelineAssetsManifestPath(
   dataRoot: string,
   id: string,
@@ -44,24 +41,12 @@ export function pipelineAssetsManifestPath(
 }
 
 export interface DaemonPipelineAssetEnvironmentOptions {
-  /** The data root the daemon checked at startup. */
   readonly dataRoot: string;
-  /** core-platform's directory flush. */
   readonly flushDirectorySync: (directory: string) => void;
-  /** Trusted composition only; defaults to the compiled ownership rows. */
   readonly ownership?: readonly StorageOwnershipRow[];
-  /** The daemon's own OS, which decides the platform-scoped rows (CAN-7524). */
   readonly platform: StorageHostPlatform;
 }
 
-/**
- * Pipeline assets over the daemon's own data root (CAN-7058): Electron
- * main's layout and modes, installed through the daemon's own durable
- * install. Every install is refused before anything is written unless both
- * `pipeline_definitions` and `pipeline_data` name the daemon, and each file
- * install admits its claim first. Dormant: nothing in production builds a
- * store over it.
- */
 export function createDaemonPipelineAssetEnvironment(
   options: DaemonPipelineAssetEnvironmentOptions,
 ): PipelineAssetEnvironment {
@@ -104,8 +89,6 @@ export function createDaemonPipelineAssetEnvironment(
     },
     createAssetFolder: (id, relativeFolder) => {
       admit();
-      // Only the asset dir itself gets its parents; every other folder is
-      // created alone, and an existing one fails with EEXIST.
       mkdirSync(
         resolve(assetsDir(id), ...relativeFolder.split('/')),
         relativeFolder === '.' ? { recursive: true } : {},
@@ -152,7 +135,6 @@ export function createDaemonPipelineAssetEnvironment(
   };
 }
 
-/** Why the daemon refused an install journal write (CAN-7058). */
 export type DaemonInstallJournalRefusal =
   | 'outside_root'
   | 'dotdot_segment'
@@ -161,7 +143,6 @@ export type DaemonInstallJournalRefusal =
   | 'link_on_path'
   | 'unsafe_id';
 
-/** A refused daemon install journal write; it never names a path. */
 export class DaemonInstallJournalWriteRefusedError extends Error {
   readonly reason: DaemonInstallJournalRefusal;
 
@@ -172,7 +153,6 @@ export class DaemonInstallJournalWriteRefusedError extends Error {
   }
 }
 
-/** The journal's two stores, each under its own folder of the data root. */
 type JournalNamespace = 'pipeline_install_intents' | 'pipeline_data';
 
 interface JournalRoot {
@@ -180,19 +160,13 @@ interface JournalRoot {
   readonly folder: string;
 }
 
-/** The ids the definitions store accepts; one plain folder name. */
 const STORED_PIPELINE_ID = /^[A-Za-z0-9_-]+$/;
 
 export interface DaemonPipelineInstallJournalEnvironmentOptions<TReceipt> {
-  /** The data root the daemon checked at startup. */
   readonly dataRoot: string;
-  /** core-platform's directory flush. */
   readonly flushDirectorySync: (directory: string) => void;
-  /** Trusted composition only; defaults to the compiled ownership rows. */
   readonly ownership?: readonly StorageOwnershipRow[];
-  /** The daemon's own OS, which decides the platform-scoped rows (CAN-7524). */
   readonly platform: StorageHostPlatform;
-  /** The daemon's definitions store, written under its own writer. */
   readonly definitions: PipelineInstallJournalEnvironment<
     TReceipt,
     PipelineInstallJournalRecord
@@ -206,18 +180,6 @@ export interface DaemonPipelineInstallJournalEnvironmentOptions<TReceipt> {
   readonly warn: (message: string, context?: unknown) => void;
 }
 
-/**
- * The install journal's environment over the daemon's own data root
- * (CAN-7058). Nothing is written unless `pipeline_definitions`,
- * `pipeline_data` and `pipeline_install_intents` all name the daemon, and
- * every write admits its claim first. Each path must sit inside
- * `pipeline-install-intents/` or `pipeline-data/`, a whole store folder is
- * never removed or renamed, a rename stays within one store, and no folder
- * on the way to a removal, rename or write may be a link. It has no install
- * records, receipts or shared-item ledger, so the journal leaves records
- * that need them for Electron main. Dormant: nothing in production builds a
- * journal over it.
- */
 export function createDaemonPipelineInstallJournalEnvironment<TReceipt>(
   options: DaemonPipelineInstallJournalEnvironmentOptions<TReceipt>,
 ): PipelineInstallJournalEnvironment<TReceipt, PipelineInstallJournalRecord> {
@@ -252,7 +214,6 @@ export function createDaemonPipelineInstallJournalEnvironment<TReceipt>(
       options.platform,
     );
   };
-  /** The store a path belongs to; refuses any other path. */
   const rootOf = (target: string): JournalRoot => {
     if (target.split(/[\\/]+/).includes('..')) refuse('dotdot_segment');
     if (!isAbsolute(target)) refuse('outside_root');
@@ -262,17 +223,11 @@ export function createDaemonPipelineInstallJournalEnvironment<TReceipt>(
     );
     return root ?? refuse('outside_root');
   };
-  /** Like `rootOf`, for a path that must be inside its store, not the store. */
   const entryOf = (target: string): JournalRoot => {
     const root = rootOf(target);
     if (resolve(target) === root.folder) refuse('root_target');
     return root;
   };
-  /**
-   * The store folder and every folder down to `folder` must be real folders,
-   * and `folder` must still resolve inside the store, so nothing reaches
-   * outside through a link. A missing folder holds nothing to follow.
-   */
   const assertRealFolders = async (
     root: JournalRoot,
     folder: string,
@@ -300,7 +255,6 @@ export function createDaemonPipelineInstallJournalEnvironment<TReceipt>(
         refuse('link_on_path');
       deepest = current;
     }
-    // The deepest folder that exists must still resolve inside the store.
     if (deepest === undefined) return;
     const [realRoot, realFolder] = await Promise.all([
       realpath(root.folder),
@@ -309,7 +263,6 @@ export function createDaemonPipelineInstallJournalEnvironment<TReceipt>(
     if (realFolder !== realRoot && !realFolder.startsWith(realRoot + sep))
       refuse('link_on_path');
   };
-  /** Admits a write of `target` inside its store, through real folders. */
   const admitEntry = async (target: string): Promise<JournalNamespace> => {
     const root = entryOf(target);
     await assertRealFolders(root, dirname(resolve(target)));
@@ -351,7 +304,6 @@ export function createDaemonPipelineInstallJournalEnvironment<TReceipt>(
     createDirectoryDurably: async (directoryPath) => {
       const root = rootOf(directoryPath);
       admit(root.namespace);
-      // Nothing is created through a folder on the way that is a link.
       await assertRealFolders(root, directoryPath);
       await mkdir(resolve(directoryPath), { recursive: true });
       await assertRealFolders(root, directoryPath);
@@ -377,8 +329,6 @@ export function createDaemonPipelineInstallJournalEnvironment<TReceipt>(
         install(resolve(targetPath), data, claim(namespace), writeOptions.mode);
       } catch (error) {
         if (!isStorageOutcomeUnknownError(error)) throw error;
-        // Installed, as Electron main's store write counts it: every later
-        // read sees it. Only its survival across power loss is unconfirmed.
         options.warn(
           '[storage] Store file installed, but its folder flush failed',
           { namespace, stage: error.stage },

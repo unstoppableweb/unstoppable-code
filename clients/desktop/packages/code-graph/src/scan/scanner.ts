@@ -49,8 +49,6 @@ async function statScanned(
       mtimeNs: String(stats.mtimeNs),
     };
   } catch (error) {
-    // Only a missing path vanished between listing and stat; any other
-    // error is not "gone" and reaches the caller.
     if (isMissingPathError(error)) return null;
     throw error;
   }
@@ -105,17 +103,7 @@ export interface EnumerateSourceFilesOptions {
     path: string,
     disposition: 'eligible' | 'unsupported' | 'excluded',
   ) => void;
-  // Validated CUSTOM language extensions from the worktree's
-  // `.canopy/code-graph/languages.json` (Phase 6 Task 8): the per-ENGINE
-  // additions to the built-in grammar + non-code extension corpus. Already
-  // normalized (lowercase, leading dot) by languages/custom-config.ts, and
-  // matched with the same endsWith convention `grammarForPath` uses.
   customExtensions?: readonly string[];
-  /**
-   * A listed file that exists but could not be stat'ed (for example EACCES).
-   * It is left out of the result; the caller keeps its prior facts. Without
-   * this callback the error rejects the scan.
-   */
   onUnreadable?: (relativePath: string) => void;
 }
 
@@ -153,9 +141,6 @@ export async function enumerateSourceFiles(
     options?.onDisposition?.(relativePath, disposition);
     if (disposition === 'eligible') candidates.push(relativePath);
   }
-  // Stat in bounded parallel lanes, then consume the outcomes in candidate
-  // order, so callbacks, the first reported error and the result match a
-  // serial pass exactly.
   const outcomes = await mapWithConcurrency(
     candidates,
     SCAN_STAT_CONCURRENCY,
@@ -184,15 +169,10 @@ export async function enumerateSourceFiles(
   return scanned;
 }
 
-/** In-flight `lstat` calls while scanning; well under typical fd limits. */
 const SCAN_STAT_CONCURRENCY = 64;
 
 type StatOutcome = { entry: ScannedSourceFile | null } | { error: unknown };
 
-/**
- * Maps `items` through `work` with at most `limit` calls in flight and
- * returns the results in input order.
- */
 export async function mapWithConcurrency<T, R>(
   items: readonly T[],
   limit: number,

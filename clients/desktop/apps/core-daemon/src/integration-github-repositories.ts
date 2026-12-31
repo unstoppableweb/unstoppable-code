@@ -18,29 +18,10 @@ import {
 } from './github-cli-credential';
 import { authorizationFor } from './github-read-transport';
 
-/*
- * CAN-9912 L6 (Ruling 12:38, Ruling 13:12 / Mike 13:01:40Z):
- * `core.integration.github.repositories.read`, the listing behind
- * `github:list-user-repos` and Electron main's `core.integration.resource.list`
- * GitHub port. Its credential is the app's: the stored PAT, else, only while
- * the desktop holds no PAT, the `gh` sign-in's token, the vault being locked
- * or unavailable included; a PAT saved mid-flight refuses as stale. The token
- * `gh auth token` gives is kept in memory for a minute, as Electron main
- * kept it, and zeroed when it expires or the daemon stops. The same
- * PAT-then-gh path serves every caller the op's grant admits (Ruling 13:51);
- * the handler has no per-client gate.
- */
-
 type GitHubListingSend = Parameters<
   typeof createCoreIntegrationGitHubRepositoriesModule
 >[0]['send'];
 
-/**
- * The listing's GitHub request, sent by the daemon as its GitHub read
- * transport sends a pull request read: the credential goes into this one
- * request's `authorization` header, read before `fetch` returns, and core
- * never builds the header (CAN-4109 credential boundary).
- */
 export function createGitHubListingSend(send: typeof fetch): GitHubListingSend {
   return ({ url, material, signal }) =>
     send(url, {
@@ -53,10 +34,8 @@ export function createGitHubListingSend(send: typeof fetch): GitHubListingSend {
     });
 }
 
-/** How long a token `gh` gave is reused before `gh` is asked again. */
 const GH_TOKEN_TTL_MS = 60_000;
 
-/** The `gh` token as fresh copies, cached for a minute; `null` when none. */
 export function cachedGitHubCliToken(
   run: GitHubCliTokenRun,
   signal?: AbortSignal,
@@ -98,7 +77,6 @@ export function cachedGitHubCliToken(
   };
 }
 
-/** A listed repository as the results-only GitHub handle reports it. */
 function repositoryRecord(
   access: CoreIntegrationGitHubRepositoryAccess,
 ): GitHubRepositorySnapshot['repositories'][number] {
@@ -113,30 +91,16 @@ function repositoryRecord(
 }
 
 export function createDaemonGitHubRepositoriesModule(options: {
-  /** The vault's GitHub credential authority: the stored PAT, always first. */
   readonly pat: GitHubCredentialSource & VaultFamilyPresenceSource;
-  /**
-   * The desktop PAT's generation; `null` while the desktop holds no PAT. Any
-   * other answer, or a failure to read it, keeps `gh` from running, as
-   * Electron main reads as its PAT then.
-   */
   readonly legacyGeneration: () => Promise<string | null>;
-  /** The daemon's environment snapshot; `gh` gets only allowlisted keys. */
   readonly environment: Readonly<Record<string, string | undefined>>;
   readonly log: (message: string) => void;
   readonly signal?: AbortSignal;
-  /** Test seams. */
   readonly githubCliRun?: GitHubCliTokenRun;
   readonly fetch?: typeof fetch;
 }): {
   readonly module: RuntimeModule;
-  /**
-   * CAN-9907 L0: the credential's configured state for `core.integration.get`
-   * and `list`, from the same order the listing uses (the stored PAT, else
-   * the `gh` sign-in while the desktop holds no PAT). No material leaves it.
-   */
   describe(): Promise<GitHubCredentialDescription>;
-  /** The listing as the results-only handle's snapshot. */
   listRepositories(signal: AbortSignal): Promise<GitHubRepositorySnapshot>;
   clearCaches(): void;
   shutdown(): void;
@@ -196,7 +160,6 @@ export function createDaemonGitHubRepositoriesModule(options: {
         options.pat.presence(),
         legacy(),
       ]);
-      // A desktop PAT the vault copy has not caught up with is still a PAT.
       if (vault === 'stored' || (desktop.ok && desktop.generation !== null))
         return { tokenSource: 'pat', storedCredential: 'present' };
       const storedCredential: GitHubCredentialDescription['storedCredential'] =
@@ -205,7 +168,6 @@ export function createDaemonGitHubRepositoriesModule(options: {
           : desktop.ok
             ? 'absent'
             : 'unreadable';
-      // `gh` serves only while the desktop holds no PAT, as the listing does.
       const token = desktop.ok ? await ghToken.read() : null;
       token?.fill(0);
       return { tokenSource: token ? 'gh-cli' : 'none', storedCredential };

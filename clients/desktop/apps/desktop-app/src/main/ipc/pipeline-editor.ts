@@ -1,9 +1,6 @@
 import { getWorkflowChatRegistry } from '../pipeline-editor/workflow-chat-registry';
 import { createWorkflowArchiveRoute } from '../canopy-runtime/daemon-chat-scope-workflow-archive-route';
-import {
-  daemonSession,
-  resolveChatScopeRoute,
-} from '../canopy-runtime/daemon-chat-scope-route';
+import { daemonSession } from '../canopy-runtime/daemon-chat-scope-route';
 import { archiveWorkflowLibraryInDaemon } from '../pipeline-editor/workflow-library-archive';
 import {
   getWorkflowAttachmentStore,
@@ -32,13 +29,6 @@ import { registerIpcHandler } from './register';
 import { resolveWorkflowChatScopeForRenderer } from '../pipeline-editor/workflow-scope-resolution';
 import { acknowledgeWorkflowDraftReconciliationForRenderer } from '../pipeline-editor/workflow-draft-reconciliation';
 
-/*
- * The Pipeline Editor's renderer tools reach the main window only through its
- * interface lease (CAN-5822): calls go out on `pipeline-editor:tool-request`
- * and replies come back on `pipeline-editor:tool-response`, where the lease
- * claims them before anything else sees them.
- */
-
 let interfaceToolReplyHandler:
   | ((
       senderWebContentsId: number,
@@ -46,14 +36,12 @@ let interfaceToolReplyHandler:
     ) => 'claimed' | 'not_claimed')
   | null = null;
 
-/** Replies to lease-delivered calls are claimed before they are ignored. */
 export function setPipelineEditorInterfaceToolReplyHandler(
   handler: typeof interfaceToolReplyHandler,
 ): void {
   interfaceToolReplyHandler = handler;
 }
 
-/** Deliver one lease-bound call to its renderer. */
 export function sendPipelineEditorInterfaceToolRequest(
   webContents: WebContents,
   request: PipelineEditorRendererToolRequest,
@@ -115,7 +103,6 @@ function parseTarget(value: unknown): PipelineEditorSaveTarget | null {
         typeof revision !== 'number' ||
         revision < 0)) ||
     (sharedRemoteId !== undefined && !isValidId(sharedRemoteId)) ||
-    // The ids a save writes under: a stored user pipeline's, or a share's.
     (persistedId !== undefined &&
       (source === 'user' || source === undefined) &&
       !isValidId(persistedId))
@@ -144,7 +131,6 @@ function parseSnapshot(value: unknown): PipelineEditorSaveSnapshot | null {
   const target = parseTarget(value.target);
   if (!target) return null;
   try {
-    // The same shape check every stored pipeline document passes.
     const pipeline = parsePipelineText(
       JSON.stringify({ pipeline: value.pipeline }),
     );
@@ -154,10 +140,6 @@ function parseSnapshot(value: unknown): PipelineEditorSaveSnapshot | null {
   }
 }
 
-/**
- * The fields of a renderer reply the tool results carry, in the order they
- * always have. Null for a reply that is not one.
- */
 export function parsePipelineEditorRendererToolResponse(
   value: unknown,
 ): PipelineEditorRendererToolResponse | null {
@@ -189,7 +171,6 @@ export function parsePipelineEditorRendererToolResponse(
   return response;
 }
 
-/** Today's response shapes for a lease-bound call's outcome (CAN-5822 D9). */
 export function pipelineEditorOutcomeToResponse(
   outcome: InterfaceToolOutcome,
   requestId: string,
@@ -232,29 +213,16 @@ async function migrateLibraryArchive(owner: WorkspaceContext): Promise<void> {
     const registry = getWorkflowChatRegistry();
     const source = await registry.getActiveLibraryScope(owner);
     if (!source) return;
-    // CAN-6995: under the daemon route Electron main builds no chat state
-    // service, so core-daemon writes the archive and main keeps its registry
-    // and attachment blobs; in process the chat state service copies it.
-    const archiveRoute = createWorkflowArchiveRoute({
-      route: resolveChatScopeRoute(),
-      session: daemonSession,
+    await archiveWorkflowLibraryInDaemon(source.scopeId, {
+      route: createWorkflowArchiveRoute({ session: daemonSession }),
+      registry,
+      attachments: getWorkflowAttachmentStore(),
+      isSourceUnavailable: (
+        error,
+      ): error is WorkflowSourceAttachmentUnavailableError =>
+        error instanceof WorkflowSourceAttachmentUnavailableError,
+      accessError: () => new WorkflowChatScopeAccessError(),
     });
-    if (archiveRoute.isDaemon()) {
-      await archiveWorkflowLibraryInDaemon(source.scopeId, {
-        route: archiveRoute,
-        registry,
-        attachments: getWorkflowAttachmentStore(),
-        isSourceUnavailable: (
-          error,
-        ): error is WorkflowSourceAttachmentUnavailableError =>
-          error instanceof WorkflowSourceAttachmentUnavailableError,
-        accessError: () => new WorkflowChatScopeAccessError(),
-      });
-    } else {
-      const { getChatStateService } =
-        await import('../services/chat-state-service');
-      await getChatStateService().copyWorkflowLibraryArchive(source.scopeId);
-    }
     await registry.retireWorkflowChatScope(source.scopeId);
   })();
   libraryArchiveCopies.set(ownerKey, copy);
@@ -269,7 +237,6 @@ export function registerPipelineEditorHandlers(): void {
   registerIpcHandler<[unknown], void>(
     IPC_CHANNELS.pipelineEditorToolResponse,
     (event, value) => {
-      // Nothing else waits on these replies: an unclaimed one is late or stray.
       interfaceToolReplyHandler?.(event.sender.id, value);
     },
   );

@@ -6,14 +6,18 @@ import {
 import type { JsonValue } from './generated/serde_json/JsonValue';
 import type { DynamicToolCallParams } from './generated/v2/DynamicToolCallParams';
 import type { DynamicToolCallResponse } from './generated/v2/DynamicToolCallResponse';
-import type { CodexHostToolPolicy } from './thread-handle';
+import type { CodexHostToolLimits, CodexHostToolPolicy } from './thread-handle';
 import {
   classifyCodexDynamicToolResult,
   type CodexDynamicToolResultClass,
 } from '@canopy/core-runtime/node/agent/codex-host-tool-result';
 
-const MAX_ARGUMENT_BYTES = 32 * 1024;
-const MAX_CALLS_PER_TURN = 64;
+export const DEFAULT_LIMITS: CodexHostToolLimits = {
+  argumentBytes: 32 * 1024,
+  argumentValues: 4096,
+  resultBytes: 64 * 1024,
+};
+const DEFAULT_MAX_CALLS = 64;
 
 function denied(text: string): DynamicToolCallResponse {
   return { success: false, contentItems: [{ type: 'inputText', text }] };
@@ -25,8 +29,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isBoundedJson(
   value: unknown,
-  depth = 0,
-  budget = { remaining: 4096, bytes: MAX_ARGUMENT_BYTES },
+  depth: number,
+  budget: { remaining: number; bytes: number },
 ): value is JsonValue {
   budget.remaining -= 1;
   if (depth > 32 || budget.remaining < 0 || budget.bytes < 0) return false;
@@ -73,7 +77,10 @@ function normalizeJson(value: JsonValue): JsonValue {
   return value;
 }
 
-function parseCall(request: unknown): DynamicToolCallParams | undefined {
+function parseCall(
+  request: unknown,
+  limits: CodexHostToolLimits,
+): DynamicToolCallParams | undefined {
   if (!isRecord(request) || !isRecord(request.params)) return undefined;
   const params = request.params;
   if (
@@ -90,11 +97,14 @@ function parseCall(request: unknown): DynamicToolCallParams | undefined {
       params.namespace === null ||
       (typeof params.namespace === 'string' && params.namespace.length <= 256)
     ) ||
-    !isBoundedJson(params.arguments)
+    !isBoundedJson(params.arguments, 0, {
+      remaining: limits.argumentValues,
+      bytes: limits.argumentBytes,
+    })
   )
     return undefined;
   const args = normalizeJson(params.arguments);
-  if (Buffer.byteLength(JSON.stringify(args), 'utf8') > MAX_ARGUMENT_BYTES)
+  if (Buffer.byteLength(JSON.stringify(args), 'utf8') > limits.argumentBytes)
     return undefined;
   return Object.freeze({
     threadId: params.threadId,
@@ -110,14 +120,14 @@ export { classifyCodexDynamicToolResult, type CodexDynamicToolResultClass };
 
 function boundResponse(
   response: DynamicToolCallResponse,
+  maxBytes: number,
 ): DynamicToolCallResponse {
-  const classified = classifyCodexDynamicToolResult(response);
+  const classified = classifyCodexDynamicToolResult(response, maxBytes);
   return classified.kind === 'ok'
     ? classified.normalized
     : denied(classified.text);
 }
 
-/** One turn's private dispatcher; no callback or tool authority survives it. */
 export class CodexHostToolDispatcher {
   private readonly calls = new Map<
     string,
@@ -140,7 +150,26 @@ export class CodexHostToolDispatcher {
         authorize: policy.authorize.bind(policy),
         execute: policy.execute.bind(policy),
         timeoutMs: policy.timeoutMs,
+        limits: policy.limits,
+        maxCalls: policy.maxCalls,
+        allowsChild: policy.allowsChild,
       };
+  }
+
+  private isOwnTurn(
+    call: DynamicToolCallParams,
+    policy: CodexHostToolPolicy,
+  ): boolean {
+    return call.threadId === this.threadId
+      ? call.turnId === this.getTurnId()
+      : policy.allowsChild?.(call) === true;
+  }
+
+  private limitsOf(tool: unknown): CodexHostToolLimits {
+    return (
+      (typeof tool === 'string' ? this.policy?.limits?.(tool) : undefined) ??
+      DEFAULT_LIMITS
+    );
   }
 
   async run(
@@ -153,15 +182,18 @@ export class CodexHostToolDispatcher {
       return denied('The host tool owner is no longer active.');
     let call: DynamicToolCallParams | undefined;
     try {
-      call = parseCall(request);
+      call = parseCall(
+        request,
+        this.limitsOf(
+          isRecord(request) && isRecord(request.params)
+            ? request.params.tool
+            : undefined,
+        ),
+      );
     } catch {
       return denied('Invalid host tool request.');
     }
-    if (
-      !call ||
-      call.threadId !== this.threadId ||
-      call.turnId !== this.getTurnId()
-    )
+    if (!call || !this.isOwnTurn(call, this.policy))
       return denied(
         'Host tool call does not match the active thread and turn.',
       );
@@ -173,12 +205,13 @@ export class CodexHostToolDispatcher {
     )
       return denied('This host tool is unavailable for the active turn.');
     const fingerprint = JSON.stringify(call);
-    const prior = this.calls.get(call.callId);
+    const key = JSON.stringify([call.threadId, call.callId]);
+    const prior = this.calls.get(key);
     if (prior)
       return prior.fingerprint === fingerprint
         ? prior.response
         : denied('Host tool call identity was reused with different input.');
-    if (this.calls.size >= MAX_CALLS_PER_TURN)
+    if (this.calls.size >= (this.policy.maxCalls ?? DEFAULT_MAX_CALLS))
       return denied('The host tool call limit was reached.');
     const response = this.execute(
       call,
@@ -187,7 +220,7 @@ export class CodexHostToolDispatcher {
         ? AbortSignal.any([this.signal, requestSignal])
         : this.signal,
     );
-    this.calls.set(call.callId, { fingerprint, response });
+    this.calls.set(key, { fingerprint, response });
     return response;
   }
 
@@ -196,9 +229,11 @@ export class CodexHostToolDispatcher {
     policy: CodexHostToolPolicy,
     signal: AbortSignal,
   ): Promise<DynamicToolCallResponse> {
-    // Include authorization and queued execution in the same wall-clock lease.
+    const { resultBytes } = this.limitsOf(call.tool);
     const timeoutMs =
-      policy.timeoutMs ??
+      (typeof policy.timeoutMs === 'function'
+        ? policy.timeoutMs(call)
+        : policy.timeoutMs) ??
       (isCanopyAskUserToolName(call.tool)
         ? ASK_USER_HTTP_TIMEOUT_MS
         : CANOPY_MCP_TOOL_TIMEOUT_MS);
@@ -222,7 +257,9 @@ export class CodexHostToolDispatcher {
         controller.abort();
         finish(denied('The host tool owner is no longer active.'));
       };
-      if (timeoutMs !== undefined)
+      const startDeadline = (): void => {
+        clearTimeout(timer);
+        if (settled || timeoutMs === undefined) return;
         timer = setTimeout(() => {
           controller.abort();
           finish(
@@ -231,6 +268,8 @@ export class CodexHostToolDispatcher {
             ),
           );
         }, timeoutMs);
+      };
+      startDeadline();
       signal.addEventListener('abort', onAbort, { once: true });
       if (signal.aborted) {
         onAbort();
@@ -244,8 +283,13 @@ export class CodexHostToolDispatcher {
             finish(denied('The host tool call was denied by policy.'));
             return;
           }
-          const response = await policy.execute(call, controller.signal);
-          if (!controller.signal.aborted) finish(boundResponse(response));
+          const response = await policy.execute(
+            call,
+            controller.signal,
+            startDeadline,
+          );
+          if (!controller.signal.aborted)
+            finish(boundResponse(response, resultBytes));
         } catch {
           finish(denied('The host tool call failed.'));
         }

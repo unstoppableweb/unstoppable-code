@@ -16,11 +16,6 @@ import {
   type CloudMcpServersModel,
 } from './cloud-mcp-servers-model';
 
-/**
- * The rail's MCP Servers section for a cloud task: the shared rows, read
- * only. A server that needs connecting or signing in opens its page on the
- * web, signed in, since the web core serves no connect here yet.
- */
 export function CloudMcpServersSectionBody({
   model,
 }: {
@@ -28,8 +23,6 @@ export function CloudMcpServersSectionBody({
 }): JSX.Element {
   const title = useEarlyAccessTitle('MCP Servers');
   const chrome = useCloudMcpServersHeaderChrome(model);
-  // The combined rail draws its own refresh; the card on its own needs one,
-  // and it retries a read that failed.
   const sectionChrome = useActivitySectionChrome();
   return (
     <PanelSection

@@ -19,14 +19,6 @@ import {
   memorySyncStateFile,
 } from './replica-layout';
 
-/*
- * The bookkeeping files of a replica (design §16.1): `account.json` at the
- * account folder, and `sync-state.json` and `sync-outbox.json` in each scope.
- * They are loose on disk: a writer keeps every field it read, so a newer
- * build's additions survive an older build's rewrite. Scope files are
- * written under the scope lock, atomically.
- */
-
 export type MemoryReplicaAccountFile = z.output<
   typeof MemoryReplicaAccountFileSchema
 >;
@@ -50,7 +42,6 @@ function serialize(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
-/** Undefined when absent; null when present but unreadable. */
 export async function readMemorySyncState(
   scopeDir: string,
 ): Promise<MemorySyncStateFile | null | undefined> {
@@ -71,13 +62,6 @@ export async function writeMemorySyncState(
   );
 }
 
-/**
- * Adds a conflict to `sync-state.json` as it is on disk, flushed, before the
- * document whose edit it keeps is replaced or removed. The rest of the state
- * a pull changes is written once the pull is done, so a pull cut short in
- * between replays with the conflict still recorded. The caller holds the
- * scope lock.
- */
 export async function recordMemorySyncConflict(
   scopeDir: string,
   conflict: MemorySyncStateFile['conflicts'][number],
@@ -121,7 +105,6 @@ export function initialMemorySyncState(
   };
 }
 
-/** An empty outbox when the file is absent; null when it is unreadable. */
 export async function readMemorySyncOutbox(
   scopeDir: string,
   binding: MemoryReplicaBinding,
@@ -152,7 +135,6 @@ export async function readMemoryReplicaAccount(
   return parsed.success ? parsed.data : null;
 }
 
-/** Callers hold the account's sync engine lock. */
 export async function writeMemoryReplicaAccount(
   accountDir: string,
   account: MemoryReplicaAccountFile,
@@ -164,13 +146,6 @@ export async function writeMemoryReplicaAccount(
   );
 }
 
-/**
- * Binds a replica to its cloud scope again under another project: the cloud
- * keyed the scope it already holds to that project (design §21.6, §22), so
- * its files stay where they are. The manifest and outbox go first and
- * `sync-state.json` last, which the engine maps replicas by, so a crash
- * between them is finished by the next pass. The caller holds the scope lock.
- */
 export async function rebindMemoryReplicaFiles(
   scopeDir: string,
   binding: MemoryReplicaBinding,

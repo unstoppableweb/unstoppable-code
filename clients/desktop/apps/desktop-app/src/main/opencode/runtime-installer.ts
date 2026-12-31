@@ -6,7 +6,6 @@ export class OpenCodeRuntimeInstaller extends ManagedRuntimeInstaller {
     root: string;
     artifact: OpenCodeRuntimeArtifact;
     executableName: 'opencode' | 'opencode.exe';
-    fetchArchive?: typeof fetch;
     allowLoopback?: boolean;
   }) {
     super({

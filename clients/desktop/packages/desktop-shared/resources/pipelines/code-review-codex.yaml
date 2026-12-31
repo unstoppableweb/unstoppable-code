@@ -945,19 +945,19 @@ pipeline:
           env:
             WORKSPACE_DETAILS_FILE: ${{ steps.resolve.outputs.workspace_details_file }}
 
-    linear_context:
-      name: Gather Linear Context
+    ticket_context:
+      name: Find Tickets
       needs:
         - pr_context
         - review_workspace_details
       outputs:
-        linear_context_file: ${{ steps.gather.outputs.linear_context_file }}
-        linear_summary_file: ${{ steps.gather.outputs.linear_summary_file }}
+        ticket_context_file: ${{ steps.gather.outputs.ticket_context_file }}
+        ticket_summary_file: ${{ steps.gather.outputs.ticket_summary_file }}
         detected_ticket_ids_json: ${{ steps.gather.outputs.detected_ticket_ids_json }}
         ticket_count: ${{ steps.gather.outputs.ticket_count }}
       steps:
         - id: gather
-          uses: builtin/gather-linear-context
+          uses: builtin/find-tickets
           with:
             current_branch: ${{ needs.review_workspace_details.outputs.current_branch }}
             pr_json_file: ${{ needs.pr_context.outputs.pr_json_file }}
@@ -1307,7 +1307,7 @@ pipeline:
         - review_workspace_details
         - instruction_scope
         - pr_context
-        - linear_context
+        - ticket_context
         - github_review_context
         - change_summary
       if: inputs.enable_repo_compliance_review_codex == true
@@ -1327,7 +1327,7 @@ pipeline:
               Read:
               - `${{ needs.review_workspace_details.outputs.workspace_summary_file }}`
               - `${{ needs.pr_context.outputs.pr_summary_file }}`
-              - `${{ needs.linear_context.outputs.linear_summary_file }}`
+              - `${{ needs.ticket_context.outputs.ticket_summary_file }}`
               - `${{ needs.github_review_context.outputs.review_context_summary_file }}`
               - `${{ needs.change_summary.outputs.summary_file }}`
               - `${{ needs.instruction_scope.outputs.instruction_files_file }}`
@@ -1520,7 +1520,7 @@ pipeline:
         - review_workspace_details
         - instruction_scope
         - pr_context
-        - linear_context
+        - ticket_context
         - github_review_context
         - change_summary
         - review_intent_context
@@ -1541,7 +1541,7 @@ pipeline:
               Read:
               - `${{ needs.review_workspace_details.outputs.workspace_summary_file }}`
               - `${{ needs.pr_context.outputs.pr_summary_file }}`
-              - `${{ needs.linear_context.outputs.linear_summary_file }}`
+              - `${{ needs.ticket_context.outputs.ticket_summary_file }}`
               - `${{ needs.github_review_context.outputs.review_context_summary_file }}`
               - `${{ needs.change_summary.outputs.summary_file }}`
 
@@ -1784,7 +1784,7 @@ pipeline:
         - review_workspace_details
         - instruction_scope
         - pr_context
-        - linear_context
+        - ticket_context
         - github_review_context
         - change_summary
         - review_intent_context
@@ -1808,7 +1808,7 @@ pipeline:
               Read:
               - `${{ needs.review_workspace_details.outputs.workspace_summary_file }}`
               - `${{ needs.pr_context.outputs.pr_summary_file }}`
-              - `${{ needs.linear_context.outputs.linear_summary_file }}`
+              - `${{ needs.ticket_context.outputs.ticket_summary_file }}`
               - `${{ needs.github_review_context.outputs.review_context_summary_file }}`
               - `${{ needs.change_summary.outputs.summary_file }}`
 
@@ -2013,7 +2013,7 @@ pipeline:
         - review_workspace_details
         - instruction_scope
         - pr_context
-        - linear_context
+        - ticket_context
         - github_review_context
         - change_summary
         - review_intent_context
@@ -2041,7 +2041,7 @@ pipeline:
               ${{ toJson(needs.pr_context.outputs.pr_summary_file) }},
               `\`
             - \``,
-              ${{ toJson(needs.linear_context.outputs.linear_summary_file) }},
+              ${{ toJson(needs.ticket_context.outputs.ticket_summary_file) }},
               `\`
             - \``,
               ${{ toJson(needs.github_review_context.outputs.review_context_summary_file) }},
@@ -2580,7 +2580,7 @@ pipeline:
         - repo_compliance_review_codex
         - methodical_reviewer
         - codex_security_review
-        - linear_context
+        - ticket_context
         - github_review_context
         - pr_context
         - review_workspace_details
@@ -2674,8 +2674,8 @@ pipeline:
 
             const contextArtifacts = [
               {
-                label: 'Linear context',
-                path: String(needsContext.linear_context?.outputs?.linear_context_file ?? '').trim(),
+                label: 'Ticket context',
+                path: String(needsContext.ticket_context?.outputs?.ticket_context_file ?? '').trim(),
               },
               {
                 label: 'GitHub review context',
@@ -2947,7 +2947,7 @@ pipeline:
 
             const contextSections =
               contextArtifacts.length === 0
-                ? 'No supplemental PR, Linear, or review-thread context artifacts were available.'
+                ? 'No supplemental PR, ticket, or review-thread context artifacts were available.'
                 : contextArtifacts
                     .map((artifact, index) =>
                       [
@@ -2977,7 +2977,7 @@ pipeline:
             const prompt = [
               'Given provided structured code review responses from different reviewer tracks, combine and aggregate them into one unified code review report.',
               'Do not review the diff again. Do not inspect repository files. Do not submit a PR review. Do not mention that multiple responses were provided except through sourceModels and reportedBy fields.',
-              'Use the supplied Linear, last-AI-review, existing-review-thread, and prior-finding verification context only to validate intent alignment, progress, duplicate findings, and thread actions.',
+              'Use the supplied ticket, last-AI-review, existing-review-thread, and prior-finding verification context only to validate intent alignment, progress, duplicate findings, and thread actions.',
               'Produce exactly one structured result whose only top-level property is review.',
               'Set review to the complete unified report object. The review object fields are exactly summary, sourceModels, riskScore, riskLevel, verdict, consensusNotes, positiveFindings, findings, and threadActions.',
               'Every required review property must be emitted as a real property of review. Never serialize sourceModels, riskScore, or any other review property into summary or another string.',
@@ -2997,7 +2997,7 @@ pipeline:
               '- Include only findings supported by changed code in the reviewed diff.',
               '- Preserve only locations whose full lineStart-lineEnd range is present in diff hunks. If a merged finding references code outside the diff hunks, set filePath to an empty string and both line fields to 0.',
               '- Include contributing reviewer labels in each finding reportedBy array.',
-              '- Use Linear ticket context to validate whether the implementation appears aligned with detected requirements; do not invent ticket requirements not present in the supplied context.',
+              '- Use ticket context to validate whether the implementation appears aligned with detected requirements; do not invent ticket requirements not present in the supplied context.',
               '- Prior finding verification results are reported separately from findings. Copy a prior finding into findings only when a current reviewer independently reported the same issue. Do not re-raise prior findings verified as fixed or rejected, or findings dismissed by human replies.',
               '- If any prior finding is verified as confirmed, do not return verdict pass.',
               '- If review completeness problems are listed, do not return verdict pass or a riskScore above 7, and name each problem in consensusNotes.',

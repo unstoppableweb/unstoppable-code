@@ -11,14 +11,11 @@ export function saveAppAdvisorPreferencePatch(
   void window.api
     .savePreferences(patch, { view: 'persisted' })
     .then((saved) => {
-      // An unconfirmed reply's domain keys are stand-ins (PreferencesSaveResult).
       if (saved.__preferencesUnconfirmed !== true) onPrefs(saved);
       return window.api.loadPreferences();
     })
     .then((runtime) => {
       useAppAdvisorStore.getState().applyPreferences(runtime);
     })
-    .catch(() => {
-      // Swallow — preference save can fail if userData is unavailable.
-    });
+    .catch(() => {});
 }

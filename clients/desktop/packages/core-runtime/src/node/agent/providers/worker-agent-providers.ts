@@ -15,13 +15,11 @@ import type {
   CanopyHandlerContext,
 } from '../../../runtime/types';
 
-/** The authority and target a `worker.agent.provider.*` host serves. */
 export interface WorkerAgentServedSelection {
   readonly authorityId: string;
   readonly targetId: string;
 }
 
-/** Refuses a scope selecting another authority or target before the host reads anything (D5). */
 export function assertWorkerAgentServedSelection(
   scope: { readonly authorityId?: string; readonly targetId?: string },
   host: WorkerAgentServedSelection,
@@ -38,12 +36,10 @@ export function assertWorkerAgentServedSelection(
     });
 }
 
-/** What the host lists; the handler adds the selection and the probe echo. */
 export interface WorkerAgentProviderInventory {
   readonly providers: readonly WorkerAgentProvider[];
 }
 
-/** Host port: the host reads its own registry, status, policy and usage sources. */
 export interface WorkerAgentProviderHost extends WorkerAgentServedSelection {
   list(
     request: {
@@ -52,11 +48,6 @@ export interface WorkerAgentProviderHost extends WorkerAgentServedSelection {
     },
     context: CanopyHandlerContext,
   ): Promise<WorkerAgentProviderInventory>;
-  /**
-   * The providers this worker's platform can run, from its pinned runtime
-   * artifacts and platform checks only: no executable lookup, hashing,
-   * status read or rollout flag.
-   */
   platformSupport(
     context: CanopyHandlerContext,
   ): Promise<readonly WorkerAgentProviderId[]>;
@@ -92,7 +83,6 @@ export function providerPlatformFailedError(
   );
 }
 
-/** Fixed provider order, no repeats, so clients can compare answers. */
 function orderedProviderIds(
   providerIds: readonly WorkerAgentProviderId[],
 ): WorkerAgentProviderId[] {
@@ -142,8 +132,6 @@ export function createWorkerAgentProviderHandlers(
         assertWorkerAgentServedSelection(params.scope, host);
         let inventory: WorkerAgentProviderInventory;
         try {
-          // Probes, usage and policy reads are shared or bounded in the host;
-          // an abandoned call stops waiting for them.
           inventory = await untilCallAborted(
             host.list({ scope: params.scope, probe: params.probe }, context),
             context.signal,

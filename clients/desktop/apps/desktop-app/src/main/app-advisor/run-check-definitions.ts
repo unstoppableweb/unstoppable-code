@@ -1,8 +1,3 @@
-/**
- * CAN-10170 RC3: RunCheck's description and JSON schema for the Claude route
- * and Codex dynamic tools. The handler validates every call with RC1's
- * `runCheckInputSchema`; this schema only guides the model.
- */
 import { RUN_CHECK_KINDS } from '@canopy/desktop-shared/lib/bot-run-check-plan';
 import type { JsonValue } from '@canopy/execution-engine/node/codex-runtime/generated/serde_json/JsonValue';
 

@@ -8,7 +8,22 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import type { ChatSendMessageRequest } from '@canopy/agent-transcript/chat-state/types';
 import { isInputLedger } from '@canopy/agent-transcript/chat-state/chat-input-delivery';
-import { isGeneratedInputRequest } from '@canopy/agent-transcript/chat-state/input-request-kind';
+import {
+  classifyInputRequest,
+  classifyTurnSource,
+  isGeneratedInputRequest,
+} from '@canopy/agent-transcript/chat-state/input-request-kind';
+import { isInternalChatRequest } from '@canopy/agent-transcript/chat-state/internal-chat-row';
+import {
+  CORE_CHAT_UNDELIVERED_INPUT_STATES,
+  CORE_CHAT_UNDELIVERED_INPUTS_MAX,
+  type CoreChatUndeliveredInput,
+} from '@canopy/protocol/canopy-core';
+import {
+  isDeliveryEditToken,
+  parseChatAgentSentInfo,
+  parseChatWatcherFiredInfo,
+} from '@canopy/protocol/remote-control/shell/input-delivery';
 
 export type InputLedger = ChatInputDeliveryLedger<ChatSendMessageRequest>;
 export type InputRow = ChatInputDeliveryRow<ChatSendMessageRequest>;
@@ -25,19 +40,13 @@ export type InputHistoryVerdict =
   | { kind: 'not-found' }
   | { kind: 'unreadable' };
 
-export { isInputLedger };
+export { classifyTurnSource, isInputLedger };
 
-/** A refused steer's restore, kept on its row until it lands (CAN-8517). */
 export const STEER_RESTORE_INTENT = 'steer-restore:';
-/** The same for a late settlement's requeue, which stays ordinary-only. */
 export const STEER_REQUEUE_INTENT = 'steer-requeue:';
 export const isSteerRestoreIntent = (commandId: string): boolean =>
   commandId.startsWith(STEER_RESTORE_INTENT) ||
   commandId.startsWith(STEER_REQUEUE_INTENT);
-/**
- * Follows either prefix above on a typed steer's intent. Its row returns to
- * the queue head, also after a restart (CAN-8967).
- */
 export const TYPED_STEER_INTENT_MARK = 'typed:';
 export const isTypedSteerRestoreIntent = (commandId: string): boolean =>
   isSteerRestoreIntent(commandId) &&
@@ -49,10 +58,6 @@ export const isTypedSteerRestoreIntent = (commandId: string): boolean =>
     )
     .startsWith(TYPED_STEER_INTENT_MARK);
 
-/**
- * Whether the chat still owes delivery work and must not close: a send in
- * flight, or a refused steer's restore that hasn't landed (CAN-8517).
- */
 export function hasPendingInputWork(ledger: unknown): boolean {
   return (
     isInputLedger(ledger) &&
@@ -67,15 +72,6 @@ export function hasPendingInputWork(ledger: unknown): boolean {
   );
 }
 
-/**
- * The host queue copies that steer claims took (CAN-8967). A claim owns the
- * copy it took: no queue save or hydration brings it back, whatever later
- * happens to its row. Only a restore queues the input again: under the row's
- * own ID, which is free again while the row is queued, or, for a workflow
- * steer, under the copy its attempt took, which that restore's commit hands
- * back (it drops the attempt's `queueId`). `restoring` names the restore
- * queueing a row in the same write, before its commit applies.
- */
 export function queueCopiesTakenByClaims(
   ledger: unknown,
   restoring?: { rowId: string; steerAttemptId?: string },
@@ -294,7 +290,6 @@ function applyTextShareWrite(write: StringPropertyWrite): void {
   }
 }
 
-/** Share equal hidden-context and submitted strings within each valid ledger row. */
 export function shareInputLedgerText(ledger: unknown): void {
   try {
     if (!isInputLedger(ledger)) return;
@@ -314,7 +309,6 @@ export function shareInputLedgerText(ledger: unknown): void {
   }
 }
 
-/** Whether a row may use provider history to resolve an unconfirmed send. */
 export function isHistoryCandidate(
   row: InputRow,
   liveGeneration?: string,
@@ -333,7 +327,6 @@ export function isHistoryCandidate(
   );
 }
 
-/** Resolve per-attempt provider-history results without treating gaps as absence. */
 export function inputHistoryVerdict(
   row: InputRow,
   results: ReadonlyMap<string, 'found' | 'not-found' | 'unreadable'>,
@@ -361,7 +354,6 @@ export function inputHistoryVerdict(
   return { kind: 'unreadable' };
 }
 
-/** Apply a fenced provider-history negative to one current, eligible attempt. */
 export function resolveInputHistoryNotDelivered(
   ledger: InputLedger,
   rowId: string,
@@ -426,10 +418,6 @@ export function observeInputDelivery(
       unknown: 'uncertainAt',
     } as const;
     const field = fields[event.phase];
-    // After a late acknowledgement revived the row, an unknown is fresh only
-    // when it reports something new: a withdrawal requested since (the row is
-    // cancelling) or the session ending. A failed withdrawal reports unknown
-    // twice, so a delayed copy of the first must not undo the revival.
     const freshUncertainty =
       event.phase === 'unknown' &&
       old.uncertainAt !== undefined &&
@@ -482,13 +470,8 @@ export function observeInputDelivery(
         reason: SUPERSEDED_PICKUP_REASON,
       };
     }
-    // Preserve evidence of pickup even if the root later stops. A conflicting
-    // withdrawal is uncertainty, never permission to replay the input.
     const conflict =
       attempt.pickedUpAt !== undefined && attempt.withdrawnAt !== undefined;
-    // The provider can take the input after Canopy gave up waiting. Only an
-    // acknowledgement from the live generation, strictly after the unknown,
-    // proves the input is still deliverable; anything else stays uncertain.
     const lateAdmission =
       attempt.uncertainAt !== undefined &&
       attempt.admittedAt !== undefined &&
@@ -506,14 +489,11 @@ export function observeInputDelivery(
               : 'cancelled'
             : row.state === 'cancelling'
               ? 'cancelling'
-              : // Stop or recovery can make a row uncertain without an
-                // `uncertainAt`; a later admission must not revive it.
-                row.state === 'uncertain' && !lateAdmission
+              : row.state === 'uncertain' && !lateAdmission
                 ? 'uncertain'
                 : attempt.admittedAt !== undefined
                   ? 'pending'
                   : row.state;
-    // The uncertainty reason no longer describes the row once it resolves.
     const keepReason = row.state !== 'uncertain' || state === 'uncertain';
     const next: InputRow = {
       ...row,
@@ -526,6 +506,12 @@ export function observeInputDelivery(
   });
   return changed ? { ...ledger, rows } : ledger;
 }
+
+export const UNCONFIRMED_INPUT_REASON =
+  'The provider session ended before delivery was confirmed. This message will not be resent automatically.';
+
+export const MOVE_INTERRUPTED_REASON =
+  'Move to queued was interrupted after the provider session ended. Retry Queue to finish the requested move.';
 
 export function restoreInputLedger(
   ledger: InputLedger,
@@ -546,16 +532,14 @@ export function restoreInputLedger(
         ...row,
         revision: row.revision + 1,
         state: 'cancelled',
-        reason:
-          'Move to queued was interrupted after the provider session ended. Retry Queue to finish the requested move.',
+        reason: MOVE_INTERRUPTED_REASON,
       };
     }
     return {
       ...row,
       revision: row.revision + 1,
       state: 'uncertain',
-      reason:
-        'The provider session ended before delivery was confirmed. This message will not be resent automatically.',
+      reason: UNCONFIRMED_INPUT_REASON,
     };
   });
   return changed ? { ...ledger, rows } : ledger;
@@ -603,12 +587,6 @@ export function settleInputExecution(
   return changed ? { ...ledger, rows } : ledger;
 }
 
-/**
- * The runtime's steering capabilities with only the steer block reason set
- * (CAN-7356). Settings that block steering now do not mean the harness can't
- * steer, so `steer` stays as the turn published it and a queued row keeps its
- * disabled Steer control and tooltip. Undefined when nothing would change.
- */
 export function withSteerBlockedReason(
   published: ChatSteeringCapabilities | undefined,
   reason: ChatSteerBlockedReason | undefined,
@@ -617,4 +595,63 @@ export function withSteerBlockedReason(
   const { steerBlockedReason: _shown, ...rest } = published;
   void _shown;
   return reason === undefined ? rest : { ...rest, steerBlockedReason: reason };
+}
+
+export * from './chat-input-bot-origins';
+
+export function projectUndeliveredInputs(
+  ledger: unknown,
+): CoreChatUndeliveredInput[] {
+  if (!isInputLedger(ledger)) return [];
+  return ledger.rows
+    .flatMap((row): CoreChatUndeliveredInput[] => {
+      const { payload } = row;
+      const state = CORE_CHAT_UNDELIVERED_INPUT_STATES.find(
+        (shown) => shown === row.state,
+      );
+      if (
+        state === undefined ||
+        row.dismissedAt !== undefined ||
+        row.terminalPlan !== undefined ||
+        isInternalChatRequest(payload) ||
+        row.attempts.some(
+          ({ payloadSnapshot }) =>
+            payloadSnapshot !== undefined &&
+            isInternalChatRequest(payloadSnapshot),
+        )
+      )
+        return [];
+      const watcherFired = parseChatWatcherFiredInfo(payload.watcherFired);
+      const agentSent = parseChatAgentSentInfo(payload.agentSent);
+      const kind = classifyInputRequest(payload);
+      const attachmentCount = payload.attachmentPaths?.length ?? 0;
+      return [
+        {
+          id: row.id,
+          revision: row.revision,
+          state,
+          text: row.text,
+          ...(row.draft !== undefined && { draft: row.draft }),
+          ...(row.reason !== undefined && { reason: row.reason }),
+          ...(row.editResubmits !== undefined && {
+            editResubmits: row.editResubmits,
+          }),
+          ...(isDeliveryEditToken(row.editToken) && {
+            editToken: row.editToken,
+          }),
+          ...(state === 'cancelled' &&
+            row.notDelivered !== undefined &&
+            row.notDelivered.attemptId === row.currentAttemptId && {
+              notDelivered: true as const,
+            }),
+          ...((kind === 'answer' || kind === 'automation') && {
+            generatedBy: kind,
+          }),
+          ...(watcherFired && { watcherFired: { ...watcherFired } }),
+          ...(agentSent && { agentSent: { ...agentSent } }),
+          ...(attachmentCount > 0 && { attachmentCount }),
+        },
+      ];
+    })
+    .slice(-CORE_CHAT_UNDELIVERED_INPUTS_MAX);
 }

@@ -6,18 +6,6 @@ import {
 } from '../../definitions';
 import { inherentOperationErrorSchema } from '../shared';
 
-/*
- * The resume queue (CAN-9909, CAN-4708, CAN-9908) on core-daemon, its single
- * writer on macOS, Linux and Windows: `<data>/resume-queue.json`
- * (`resume_queue`). Electron main reads, enqueues, loads and saves the
- * version 1 snapshot through these operations as the launching desktop's
- * proven peer and never reads or writes the file itself. Callers name chats
- * and pipeline executions by their IDs, never a path. All operations are
- * instructions on the usage-limit host grant (`core.agent.usageLimit.host`);
- * `load` and `get` are inherently idempotent.
- */
-
-/** Only the launching desktop's proven peer holds it. */
 export const CORE_AGENT_RESUME_QUEUE_GRANTS = {
   host: 'core.agent.usageLimit.host',
 } as const;
@@ -133,9 +121,6 @@ const common = {
 
 export const CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
-    // A strict read: missing file returns { snapshot: null }; corrupt or
-    // unsupported state fails unavailable with code
-    // `core.agent.usageLimit.unreadable` and never discards the file.
     'core.agent.usageLimit.resumeQueue.load': defineCanopyInstruction({
       ...common,
       idempotency: 'inherent',
@@ -152,8 +137,6 @@ export const CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS =
       }),
       result: EmptyResultSchema,
     }),
-    // Returns the authoritative version-1 resume queue snapshot (or an empty
-    // v1 snapshot when no file exists yet); corrupt state fails unreadable.
     'core.agent.usageLimit.resumeQueue.get': defineCanopyInstruction({
       ...common,
       idempotency: 'inherent',
@@ -162,9 +145,6 @@ export const CORE_AGENT_RESUME_QUEUE_INSTRUCTION_DEFINITIONS =
         snapshot: CoreAgentResumeQueueSnapshotSchema,
       }),
     }),
-    // Admits, deduplicates, checks automatic-resume suppressions and the 2,000
-    // entry cap inside the daemon's serialized resume-queue lane, persists on
-    // change, and returns the resulting snapshot.
     'core.agent.usageLimit.resumeQueue.enqueue': defineCanopyInstruction({
       ...common,
       idempotency: 'none',

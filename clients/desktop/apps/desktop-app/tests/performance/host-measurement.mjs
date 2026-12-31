@@ -1,8 +1,5 @@
 import os from 'node:os';
 
-// An admission rule, not a correction factor for measured latency. One runnable
-// task per logical CPU is the saturation boundary. It includes benchmark work
-// and cannot attribute contention to another process.
 const INTERVAL_MS = 1_000;
 const MAX_SAMPLE_GAP_MS = 5_000;
 

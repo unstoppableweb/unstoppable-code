@@ -28,16 +28,6 @@ const CALLER: CanopyCallerDescriptor = {
   grants: [CORE_CATALOG_INVOCABLE_INVENTORY_GRANT],
 };
 
-/**
- * Stands in for `../../lib/daemon-invocable-inventory-route` in suites that
- * run Electron main without a daemon. It serves
- * `core.catalog.invocableInventory.{load,refresh,resolve}` through a
- * dispatcher over the module `core-daemon` composes (CAN-9911), on the test's
- * data root, so the cache keeps its one writer. Use as a `jest.mock` factory:
- * `jest.mock('…/daemon-invocable-inventory-route', () =>
- *   jest.requireActual('…/helpers/invocable-inventory-daemon')
- *     .inProcessInvocableInventoryRoute())`.
- */
 export function inProcessInvocableInventoryRoute(): {
   readonly DAEMON_INVOCABLE_INVENTORY_PLATFORMS: Readonly<
     Record<'darwin' | 'linux' | 'win32', boolean>
@@ -53,7 +43,6 @@ export function inProcessInvocableInventoryRoute(): {
     params: CatalogInvocableInventoryResolveParams,
   ) => Promise<CatalogInvocableInventoryResolveResult>;
 } {
-  // One runtime per data root: suites move CANOPY_DATA_DIR between cases.
   const runtimes = new Map<string, CanopyDispatcher>();
   const dispatcher = (): CanopyDispatcher => {
     const dataRoot = getDataDir();

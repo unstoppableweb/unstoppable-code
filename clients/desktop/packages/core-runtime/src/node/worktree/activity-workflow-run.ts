@@ -29,7 +29,6 @@ const MAX_WORKFLOW_ENRICHMENT_TOTAL_BYTES = 4 * 1024 * 1024;
 const MAX_LIVE_META_BYTES = 64 * 1024;
 const MAX_LIVE_PROMPT_PREFIX_BYTES = 16 * 1024;
 const LIVE_PROMPT_MAX_CHARS = 400;
-/** Desktop's `INITIAL_PROMPT_PREFIX_BYTES` (`workflow-run-reader.ts`). */
 const TRANSCRIPT_PROMPT_PREFIX_BYTES = 64 * 1024;
 const NOT_REGULAR_FILE_MESSAGE = 'Workflow artifact is not a regular file';
 const O_NOFOLLOW_ANY_DARWIN = 0x20000000;
@@ -50,10 +49,6 @@ export interface ActivityWorkflowReadOptions {
   readonly homeDir?: string;
   readonly claudeConfigDir?: string;
   readonly signal?: AbortSignal;
-  /**
-   * Host operating system (`PlatformServices.os`, passed by the daemon
-   * composition); core-runtime reads no `process.platform` for it.
-   */
   readonly platform: PlatformOperatingSystem;
   readonly windowsFs?: () => ConfinedWindowReader;
 }
@@ -71,9 +66,7 @@ function errorCode(error: unknown): unknown {
 }
 
 function isDriveRelativeOrDevicePath(filePath: string): boolean {
-  // Windows drive-relative path (e.g. `C:foo`)
   if (/^[A-Za-z]:(?![\\/])/.test(filePath)) return true;
-  // Windows extended / device paths (`\\?\`, `\\.\`, `//?/`, `//./`)
   if (/^[/\\]{2}[?.][/\\]/.test(filePath)) return true;
   return false;
 }
@@ -142,8 +135,6 @@ async function resolveAllowedWorkflowAnchor(
   ]);
   options.signal?.throwIfAborted();
 
-  // Prefer the more specific root (`claudeReal` before `homeReal`) so confined
-  // walks traverse fewer components when the artifact lives in CLAUDE_CONFIG_DIR.
   const allowedRoots = [claudeReal, homeReal];
   let matchedRoot: string | undefined;
   let segments: readonly string[] | null = null;
@@ -166,19 +157,6 @@ async function resolveAllowedWorkflowAnchor(
     );
   }
   return { root: matchedRoot, segments, canonicalPath: real };
-}
-
-/**
- * Validate that a workflow artifact path is under home or `CLAUDE_CONFIG_DIR`
- * and names a `workflows` artifact without `..` traversal, NUL bytes,
- * drive-relative, or device paths. Returns the canonical path.
- */
-export async function assertAllowedActivityWorkflowPath(
-  filePath: string,
-  options: ActivityWorkflowReadOptions,
-): Promise<string> {
-  const anchor = await resolveAllowedWorkflowAnchor(filePath, options);
-  return anchor.canonicalPath;
 }
 
 function deriveWorkflowRunStatePath(
@@ -235,7 +213,6 @@ interface ConfinedReadOutcome {
   readonly text: string;
   readonly bytesRead: number;
   readonly mtimeMs?: number;
-  /** Where a `tail` read began; 0 for `full` and `head`. */
   readonly startOffset: number;
 }
 
@@ -276,8 +253,6 @@ async function readHandleFixed(
     readCap,
     Math.max(0, fileSize + (mode === 'full' ? 1 : 0)),
   );
-  // A tail read takes the newest `maxBytes` as the file stood at the first
-  // stat; a writer appending meanwhile only adds lines a later read sees.
   const startOffset = mode === 'tail' ? Math.max(0, fileSize - maxBytes) : 0;
   const buffer = Buffer.allocUnsafe(targetBytes);
   let offset = 0;
@@ -308,8 +283,6 @@ async function readHandleFixed(
       'Workflow artifact changed during read',
     );
   }
-  // A file that grew past the cap while it was read is over the cap, never a
-  // shorter prefix that a caller parses as an incomplete snapshot.
   if (mode === 'full' && after.size > BigInt(maxBytes)) {
     throw new ActivityWorkflowLimitError(
       'Workflow artifact exceeds size limit',
@@ -323,11 +296,6 @@ async function readHandleFixed(
   };
 }
 
-/**
- * Opens and reads a workflow artifact anchored beneath its verified root
- * without following symlinks, junctions, or reparse points in any component.
- * Returns `null` ONLY when the artifact does not exist (`ENOENT`/`ENOTDIR`).
- */
 async function readConfinedWorkflowFile(
   anchor: ConfinedWorkflowAnchor,
   maxBytes: number,
@@ -357,8 +325,6 @@ async function readConfinedWorkflowFile(
           result.bytes.byteOffset,
           result.bytes.byteLength,
         );
-        // The native reader returns no time. Only the modification time is
-        // taken by path; the bytes stay the handle-anchored read's.
         const mtimeMs = await stat(join(anchor.root, ...anchor.segments)).then(
           (info) => info.mtimeMs,
           () => undefined,
@@ -462,8 +428,6 @@ async function readConfinedWorkflowFile(
     }
   }
 
-  // macOS (`O_NOFOLLOW_ANY` rejects symlinks in any component beneath the
-  // canonical symlink-free root) and fallback POSIX.
   const openFlags =
     platform === 'darwin'
       ? baseFlags | O_NOFOLLOW_ANY_DARWIN
@@ -862,7 +826,6 @@ function buildLiveWorkflowRunState(
   };
 }
 
-/** The live enrichment reads ran past their aggregate byte budget. */
 function enrichmentExhausted(): ActivityWorkflowLimitError {
   return new ActivityWorkflowLimitError(
     'Workflow agent details exceed the enrichment byte budget',
@@ -889,10 +852,6 @@ export async function readActivityWorkflowRun(
     options,
   );
 
-  // Completed run-state snapshot is written once the workflow settles.
-  // Fall through to the live journal ONLY if the snapshot is absent (null)
-  // or incomplete/malformed JSON while being written; propagate size-limit,
-  // path-confinement, reader-unavailable, and abort errors!
   const runStateRead = await readConfinedWorkflowFile(
     runStateAnchor,
     MAX_WORKFLOW_ARTIFACT_BYTES,
@@ -944,7 +903,6 @@ export async function readActivityWorkflowRun(
       options,
     );
     if (metaRead !== null) {
-      // A read the budget clipped is over the budget.
       if (metaBudget < MAX_LIVE_META_BYTES && metaRead.bytesRead >= metaBudget)
         throw enrichmentExhausted();
       remainingEnrichmentBytes -= metaRead.bytesRead;
@@ -1008,21 +966,12 @@ export async function readActivityWorkflowRun(
   );
 }
 
-/** One workflow agent's transcript tail (`activity:read-workflow-agent-transcript`). */
 export interface ActivityWorkflowAgentTranscript {
   readonly lines: string[];
   readonly truncated: boolean;
   readonly initialPrompt?: string;
 }
 
-/**
- * The newest lines of a workflow agent's transcript (CAN-9912), as desktop's
- * `readWorkflowAgentTranscript` returns them: at most 20,000 non-empty lines
- * from the file's last 4 MiB, the first partial line of a cut tail dropped,
- * and the first user message from its first 64 KiB. Both reads are confined
- * beneath the run's verified root, as the run read's are. `null` when the
- * transcript does not exist.
- */
 export async function readActivityWorkflowAgentTranscript(
   rawTranscriptDir: string,
   agentId: string,
@@ -1046,8 +995,6 @@ export async function readActivityWorkflowAgentTranscript(
       options,
     );
   } catch (error) {
-    // A FIFO or a folder at the name is no transcript, as desktop's reader
-    // answered (its open never blocks either). A link is still refused.
     if (
       error instanceof ActivityWorkflowPathError &&
       error.message === NOT_REGULAR_FILE_MESSAGE

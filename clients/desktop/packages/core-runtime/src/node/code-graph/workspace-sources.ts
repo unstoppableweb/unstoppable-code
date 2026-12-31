@@ -12,10 +12,8 @@ import { readOverlaidRepos } from '../workspace/workspace-checkout-reads';
 const WORKSPACE_ID = /^[a-z0-9][a-z0-9-]*$/;
 const MAX_WORKSPACE_ID_LENGTH = 512;
 
-/** One repository a workspace's trusted manifest names, by repository id. */
 export interface CodeGraphWorkspaceRepository {
   readonly repoId: string;
-  /** The configured source checkout; null unless absolute and without NUL. */
   readonly repoPath: string | null;
 }
 
@@ -32,25 +30,11 @@ interface WorkspaceSourcesInput {
   ) => Promise<WorkspaceFileRead>;
 }
 
-/**
- * The source checkout's config reads that lay a multi-repo's declared
- * repositories over its stored ones, as the daemon's `core.workspace.list`
- * does (CAN-8809).
- */
 export interface CodeGraphWorkspaceSourceOverlay {
   readonly canopyJson: CanopyJsonSourcePort;
-  /** The reference checkout of the configured source path. */
   readonly repoRoot: ReferenceRepoRoot;
 }
 
-/**
- * Each repository's configured source checkout, by repository id, from the
- * workspace's trusted manifest, as Electron main seeds first graphs from
- * (desktop `canonicalSourceByRepoId`): a single-repo `repoPath`, or a
- * multi-repo `sourceRepoPath` and each `repos[].repoPath`. Only absolute
- * paths without NUL are kept. An absent, unreadable or malformed manifest
- * gives an empty map: the first graph builds cold.
- */
 export async function readCodeGraphWorkspaceSources(
   input: WorkspaceSourcesInput,
 ): Promise<ReadonlyMap<string, string>> {
@@ -62,16 +46,6 @@ export async function readCodeGraphWorkspaceSources(
   return sources;
 }
 
-/**
- * The repositories a workspace's trusted manifest names, root first, as
- * Electron main describes a workspace's base graphs (desktop
- * `describeCodeGraphBaseWorkspace`). With `overlay`, a multi-repo's members
- * are its effective ones, as main reads them through the sidebar's effective
- * config: the source checkout's config orders them, and drops the ones this
- * device suppressed or never stored. Null for a cowork project, or when the
- * manifest is absent, unreadable or malformed: no project with bases. An
- * invalid source config throws, as main's effective config read does.
- */
 export async function readCodeGraphWorkspaceRepositories(
   input: WorkspaceSourcesInput & {
     readonly overlay?: CodeGraphWorkspaceSourceOverlay;
@@ -149,7 +123,6 @@ export async function readCodeGraphWorkspaceRepositories(
           {
             type: 'multi-repo',
             sourceRepoPath: source,
-            // The overlay copies each kept member's stored path, checked below.
             repos: stored.map(({ id, name, repoPath }) => ({
               id,
               name,

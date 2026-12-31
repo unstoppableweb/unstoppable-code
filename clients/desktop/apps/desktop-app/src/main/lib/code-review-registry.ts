@@ -12,13 +12,6 @@ import {
   withCodeReviewTargetLifecycle,
 } from './code-review-storage-admission';
 
-/**
- * The real project/worktree (logical target) a code-review chat scope runs
- * against. The sentinel scope uses `projectId = CODE_REVIEW_CHAT_PROJECT_ID`
- * and `worktreeId = <scopeKey>`, the chat-storage identity. The registry maps
- * `scopeKey -> ref`, so lookups never parse the key and accept every key
- * version (see `buildCodeReviewScopeKey`).
- */
 export interface CodeReviewTargetRef {
   projectId: string;
   worktreeId: string;
@@ -27,11 +20,6 @@ export interface CodeReviewTargetRef {
 export interface CodeReviewTargetEntry extends CodeReviewTargetRef {
   incarnation?: string;
   state?: 'active' | 'retiring';
-  /**
-   * Leaked, unattributable chats whose recorded owner was deleted (see
-   * `detachCodeReviewTarget`). Never resolves, retires or re-attaches.
-   * Builds before CAN-6848 PR 4 ignore it.
-   */
   detached?: true;
 }
 
@@ -86,12 +74,6 @@ function parseRegistry(raw: string): CodeReviewRegistryFile {
   return parsed;
 }
 
-/**
- * Cache keyed by resolved path and last-modified time (ms).
- * `resolveWorktreeCwd` is synchronous and may be called per turn, so
- * the synchronous read below avoids re-parsing the (tiny) registry file unless
- * it has actually changed on disk.
- */
 let cachedRegistry: {
   filePath: string;
   mtimeMs: number;
@@ -149,7 +131,6 @@ function mutateRegistry(
         },
       );
     } finally {
-      // A failed post-install sync can leave the new file visible, not rolled back.
       cachedRegistry = null;
     }
   });
@@ -157,10 +138,6 @@ function mutateRegistry(
   return operation;
 }
 
-/**
- * Holds registry mutations while namespace qualification captures and
- * republishes the registry. `operation` must not mutate the registry itself.
- */
 export function withCodeReviewRegistryMutationsHeld<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
@@ -177,13 +154,11 @@ export async function registerCodeReviewTarget(
   ref: CodeReviewTargetRef,
 ): Promise<void> {
   const filePath = getCodeReviewRegistryFilePath();
-  // Copy before waiting: callers cannot change ownership behind the lease.
   const owner = { projectId: ref.projectId, worktreeId: ref.worktreeId };
   const identity = parseCodeReviewScopeKey(scopeKey);
   if (identity.version === 2 && !sameOwner(identity.target, owner))
     throw new CodeReviewTargetOwnershipError('owner_changed');
   return withCodeReviewTargetLifecycle(filePath, scopeKey, async (waited) => {
-    // Bounded lifecycle admission can precede reconciliation's row publication.
     const existing = await withCodeReviewRegistryMutationsHeld(async () =>
       ownTarget(await readRegistry(filePath), scopeKey),
     );
@@ -191,7 +166,6 @@ export async function registerCodeReviewTarget(
       throw new CodeReviewTargetOwnershipError('owner_changed');
     if (existing?.state === 'retiring') {
       if (waited) throw new CodeReviewTargetOwnershipError('retiring');
-      // Approved q-18 policy: only the persisted retirement authorizes recovery.
       const { retireCodeReviewTarget } = await import('./code-review-cleanup');
       await retireCodeReviewTarget(filePath, scopeKey, existing);
     }
@@ -202,12 +176,8 @@ export async function registerCodeReviewTarget(
           throw new CodeReviewTargetOwnershipError('owner_changed');
         if (target.state === 'retiring')
           throw new CodeReviewTargetOwnershipError('retiring');
-        // Presence can follow an outcome-unknown flush. Reconfirm durability
-        // without changing the incarnation, extensions or original bytes. A
-        // detached row stays detached: this caller cannot attribute it either.
         return raw;
       }
-      // Define an own key even when downlevel compilation would invoke __proto__.
       Object.defineProperty(current.targets, scopeKey, {
         value: { ...owner, incarnation: randomUUID(), state: 'active' },
         enumerable: true,
@@ -223,12 +193,6 @@ function sameOwner(a: CodeReviewTargetRef, b: CodeReviewTargetRef): boolean {
   return a.projectId === b.projectId && a.worktreeId === b.worktreeId;
 }
 
-/**
- * A version 1 key that another target also builds. Registration replaced
- * these rows before CAN-6848, so the recorded owner alone does not attribute
- * the key's chats. A row whose owner is not one of the key's targets was not
- * written by the version 1 builder, so that collision does not apply to it.
- */
 export function isAmbiguousHistoricalCodeReviewKey(
   scopeKey: string,
   owner: CodeReviewTargetRef,
@@ -251,7 +215,6 @@ function sameEntry(
   );
 }
 
-/** Compare before any destructive effect, and again before retiring the row. */
 export function markCodeReviewTargetRetiring(
   filePath: string,
   scopeKey: string,
@@ -261,20 +224,12 @@ export function markCodeReviewTargetRetiring(
     const target = ownTarget(current, scopeKey);
     if (!target || !sameEntry(target, expected))
       throw new CodeReviewTargetOwnershipError('owner_changed');
-    // A visible marker may follow an outcome-unknown flush. Reconfirm durability
-    // on every retry before teardown, even if it already says retiring.
     target.state = 'retiring';
     target.incarnation ??= 'legacy';
     return current;
   });
 }
 
-/**
- * Keeps an ambiguous historical row and its chats when its recorded owner is
- * deleted, without letting it resolve: worktree ids are reused, so a later
- * worktree with the same ids would otherwise inherit them. Base removed the
- * row here, so lookups already found nothing.
- */
 export function detachCodeReviewTarget(
   filePath: string,
   scopeKey: string,
@@ -284,7 +239,6 @@ export function detachCodeReviewTarget(
     const target = ownTarget(current, scopeKey);
     if (!target || !sameEntry(target, expected) || target.state === 'retiring')
       throw new CodeReviewTargetOwnershipError('owner_changed');
-    // Rewritten on every retry to reconfirm an outcome-unknown flush.
     target.detached = true;
     return current;
   });
@@ -324,17 +278,10 @@ export async function getCodeReviewTarget(
     );
     return target ? withCurrentWorktreeId(target) : null;
   } catch {
-    // Lookup compatibility is permissive; mutation and cleanup reads are not.
     return null;
   }
 }
 
-/**
- * Synchronous registry read for `resolveWorktreeCwd`, which is synchronous.
- * Reads the tiny registry file via `readFileSync` and caches the parsed result
- * keyed by path and mtime so repeated cwd resolutions avoid re-reading and
- * re-parsing unless the registry changed.
- */
 export function getCodeReviewTargetSync(
   scopeKey: string,
 ): CodeReviewTargetRef | null {
@@ -365,11 +312,6 @@ export function getCodeReviewTargetSync(
   return target ? withCurrentWorktreeId(target) : null;
 }
 
-/**
- * Whether the registry holds a row for this exact key, in any state: the
- * daemon serves its chats (CAN-9909 8a-H SC-5a, chat-code-review-registry.ts),
- * retiring and detached rows included, so one owner keeps them throughout.
- */
 export function hasCodeReviewTargetRowSync(scopeKey: string): boolean {
   getCodeReviewTargetSync(scopeKey);
   return (
@@ -377,7 +319,6 @@ export function hasCodeReviewTargetRowSync(scopeKey: string): boolean {
   );
 }
 
-/** Keep service admission closed after a failed cleanup, including restart. */
 export function isCodeReviewTargetRetiringSync(scopeKey: string): boolean {
   getCodeReviewTargetSync(scopeKey);
   return (
@@ -386,23 +327,12 @@ export function isCodeReviewTargetRetiringSync(scopeKey: string): boolean {
   );
 }
 
-/**
- * Unknown ownership must reject cleanup, not masquerade as an empty sweep.
- * Entries are returned unprojected: retirement compares an entry with the
- * stored one, so callers resolve a saved worktree reference themselves.
- */
 export async function listCodeReviewTargets(
   filePath = getCodeReviewRegistryFilePath(),
 ): Promise<Record<string, CodeReviewTargetEntry>> {
   return (await readRegistry(filePath)).targets;
 }
 
-/**
- * Strictly confirms that `scopeKey` is absent from an existing, valid v1
- * code-review registry file (CAN-9905). A missing, unreadable, or invalid
- * registry returns `false` so deferred sweeps never authorize deletion on an
- * unverified registry.
- */
 export async function isCodeReviewTargetConfirmedAbsent(
   scopeKey: string,
   filePath = getCodeReviewRegistryFilePath(),

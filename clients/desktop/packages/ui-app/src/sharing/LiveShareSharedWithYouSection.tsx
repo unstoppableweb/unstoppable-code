@@ -19,24 +19,12 @@ import { useState, type JSX } from 'react';
 import { ActivityCardRowMenu } from '../code/activity/ActivityCardRowMenu';
 import { LIVE_COLLABORATION_SECTION_LABEL } from './live-collaboration-copy';
 
-/** What removing a row from the sidebar came to (CAN-10738). */
 export type LiveShareRemoveFromSidebarResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly message: string };
 
 export const LIVE_SHARE_REMOVE_FROM_SIDEBAR_LABEL = 'Remove from sidebar';
 
-/**
- * The viewer's "Shared with you" sidebar section (CAN-10120, D9, D17;
- * CAN-10561): the live shares this person can watch. Each row leads with the
- * owner's avatar and online dot, then the entry's title as the owner sees it
- * on their row, over "Owner · worktree". A row stays while the owner is
- * offline, with a grey dot; the host opens the offline state. A row with
- * activity since the person last had it open, or an invite never opened,
- * shows the unread dot (CAN-10740). A removable row offers Remove from
- * sidebar in its right-click menu, confirmed first (CAN-10738).
- * Host-neutral and callback-driven.
- */
 export function LiveShareSharedWithYouSection({
   rows,
   selectedGrantId,
@@ -47,14 +35,9 @@ export function LiveShareSharedWithYouSection({
   readonly rows: readonly LiveShareSharedWithMeRow[];
   readonly selectedGrantId: string | null;
   readonly onOpen: (row: LiveShareSharedWithMeRow) => void;
-  /** Removes a row from this person's sidebar; absent, rows have no menu. */
   readonly onRemove?: (
     row: LiveShareSharedWithMeRow,
   ) => Promise<LiveShareRemoveFromSidebarResult>;
-  /**
-   * Shares whose room mentioned this person in a chat they don't have
-   * open (CAN-10563): the row is marked.
-   */
   readonly mentioned?: ReadonlySet<string>;
 }): JSX.Element | null {
   const [removing, setRemoving] = useState<LiveShareSharedWithMeRow | null>(
@@ -89,6 +72,7 @@ export function LiveShareSharedWithYouSection({
       className="contents"
       data-sidebar-flow-section=""
     >
+      <div aria-hidden="true" className="h-3" />
       <RailSectionHeader
         kind="projects"
         label={LIVE_COLLABORATION_SECTION_LABEL}
@@ -115,8 +99,6 @@ export function LiveShareSharedWithYouSection({
                 appearance={{ grid: 'list', height: 'two-line', selected }}
               >
                 <span className={SIDEBAR_ROW_LEADING_SLOT_CLASSNAME}>
-                  {/* The cut around the dot keeps it clear of the photo on a
-                    hovered or selected row (CAN-10560). */}
                   <PresenceAvatar
                     name={row.ownerName}
                     image={row.ownerImage}
@@ -151,8 +133,6 @@ export function LiveShareSharedWithYouSection({
                     )}
                   </span>
                 </span>
-                {/* One dot, by priority: a mention, then something new
-                    (CAN-10740), as an owned row's unread dot. */}
                 {mentioned?.has(row.grantId) === true ? (
                   <Dot
                     tone="attention"

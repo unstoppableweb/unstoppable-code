@@ -4,7 +4,6 @@ import {
   type SpawnOptionsWithoutStdio,
 } from 'node:child_process';
 
-/** Connection probes own subprocess execution, never config or evidence storage. */
 export function spawnMcpConnectionProbe(
   command: string,
   args: string[],

@@ -27,12 +27,6 @@ export function invalidateAgentCatalogCompatibility(): void {
 type ModelCatalogListener = () => Promise<void>;
 const modelCatalogListeners = new Set<ModelCatalogListener>();
 
-/**
- * Subscribes to model catalog changes (provider accounts, default models,
- * local runtimes). Returns the removal. Listeners don't push projections;
- * the provider setup facts mark themselves stale here and push when they
- * change (`provider-setup-status.ts`).
- */
 export function onModelCatalogChanged(
   listener: ModelCatalogListener,
 ): () => void {
@@ -42,16 +36,11 @@ export function onModelCatalogChanged(
   };
 }
 
-/**
- * The model catalog changed: drops the prepared Agent compatibility so the
- * next catalog projection re-inspects it, then awaits each listener in turn.
- */
 export async function notifyModelCatalogChanged(): Promise<void> {
   invalidateAgentCatalogCompatibility();
   for (const listener of [...modelCatalogListeners]) await listener();
 }
 
-/** Read-only inspection, deduplicated per destination/Agent/harness, never materialization. */
 export async function prepareAgentCatalogCompatibility(
   projectId: string,
 ): Promise<void> {
@@ -67,7 +56,6 @@ export async function prepareAgentCatalogCompatibility(
     const { getAgentModel } = await import('../agents/agent-model-store');
     const { agentModelPluginIncompatibility } =
       await import('../plugins/agent-model-compatibility');
-    // Sequential Agents bound filesystem pressure; each harness is inspected once.
     for (const id of agentIds) {
       try {
         const agent = await getAgentModel(id, projectId);
@@ -88,7 +76,6 @@ export async function prepareAgentCatalogCompatibility(
         result.set(id, new Set());
       }
     }
-    // Invalidated or superseded scans must not replace a newer snapshot.
     if (pending.get(projectId) !== entry) return;
     if (prepared.size >= 64 && !prepared.has(projectId))
       prepared.delete(prepared.keys().next().value ?? '');

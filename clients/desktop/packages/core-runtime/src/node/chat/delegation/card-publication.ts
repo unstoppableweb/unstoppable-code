@@ -15,7 +15,6 @@ import {
 } from './card-state-rules';
 import type { StoredCardPublication, StoredDelegationV3 } from './record-v3';
 
-/** Restore the separately admission-bounded prompt; never infer an amendment. */
 export function materializeCardDraft(
   record: StoredDelegationV3,
 ): CardStateDraft | undefined {
@@ -42,11 +41,6 @@ function publication(
   };
 }
 
-/**
- * Candidate-only queued amendment latch. Always run prepareCardPublication in
- * the same transaction before committing. A provisional first counter is not
- * an allocation: preparation allocates from the committed previous record.
- */
 export function setCardPromptAmended(
   record: StoredDelegationV3,
   snapshot: AgentDelegationSnapshot,
@@ -76,12 +70,6 @@ function retainField<Key extends keyof CardStateDraft>(
   else next[key] = previous[key];
 }
 
-/**
- * Pure serialized-admission preparation, before record encoding or storage.
- * latestResult for this generation proves canonical settle; a settling intent
- * alone does not. The committed fitted pair, not a recomputed snapshot, owns
- * the baseline. Creation/rollover starts with no draft and counter zero.
- */
 export function prepareCardPublication(
   previous: StoredDelegationV3 | undefined,
   candidate: StoredDelegationV3,
@@ -102,8 +90,6 @@ export function prepareCardPublication(
       : cardStateDraftFromSnapshot(previousSnapshot, {
           settled: canonicallySettled(previous),
         }));
-  // A candidate locator also proves the port has already committed canonical
-  // state; preserve the exact pair supplied to that settle on locator commit.
   const settled = canonicallySettled(previous) || canonicallySettled(candidate);
   const fitSettled = settled;
   const next = cardStateDraftFromSnapshot(candidateSnapshot, {
@@ -141,7 +127,6 @@ export function prepareCardPublication(
   const fitted = fitCardStateDraft(next, { settled: fitSettled });
   if (!admissibleCardDraft(prior, fitted, settled))
     throw new Error('The card publication changes retained or frozen fields.');
-  // The pair cannot encode an override other than this candidate's task.
   if (fitted.prompt !== undefined && fitted.prompt !== candidate.task.prompt)
     throw new Error('The card publication cannot change a locked prompt.');
   if (prior !== undefined && cardIdentity(prior) === cardIdentity(fitted))
@@ -158,7 +143,6 @@ export type CardDescriptorClassification =
   | { kind: 'rebase'; cardPublication: StoredCardPublication }
   | { kind: 'conflict' };
 
-/** Compare full fitted draft identities, never canonical wrappers or receipts. */
 export function classifyCardDescriptor(
   record: StoredDelegationV3,
   state: CardState | null | undefined,
@@ -174,7 +158,6 @@ export function classifyCardDescriptor(
       cardIdentity(draft ?? null)
       ? { kind: 'covered', cardRevision: revision }
       : { kind: 'conflict' };
-  // The task prompt is execution input; a card override never rewrites it.
   if (
     record.cardPublication !== undefined ||
     draft === undefined ||

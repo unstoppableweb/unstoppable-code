@@ -22,11 +22,6 @@ interface ProjectSettingsFrameProps<T extends string> extends Omit<
   readonly temporary?: boolean;
 }
 
-/**
- * Project settings as a page shaped like Settings: a short rail with the
- * project's pages beside one card that holds the 640px column. It covers the
- * window like Settings and closes with Back or Escape.
- */
 export function ProjectSettingsFrame<T extends string>({
   projectName,
   projectColor,
@@ -39,10 +34,6 @@ export function ProjectSettingsFrame<T extends string>({
   const sidebarWidth = useSidebarStore((state) => state.width);
   const setSidebarWidth = useSidebarStore((state) => state.setWidth);
 
-  // The main sidebar's content steps aside while this page's rail shows, and
-  // the shell under the page hides, as they do for Settings.
-  // A layout effect, so closing clears the handoff before the window page
-  // sends focus back into the shell.
   useLayoutEffect(() => {
     const handoff = useSidebarPageHandoffStore.getState();
     handoff.setActive(true, { coversMainShell: true });

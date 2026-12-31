@@ -3,10 +3,6 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-// Opt in only on a provisioned qualification host; CI rejects skipped cases.
-// When enabled, missing dependencies fail rather than silently skipping.
-// Real GNOME covers noninteractive behavior; controlled providers qualify
-// q-26/q-28 protocol safety, not rendered OS unlock UI.
 const linuxDescribe =
   process.platform === 'linux' &&
   process.env.CANOPY_SECRET_SERVICE_QUALIFICATION === '1'
@@ -120,7 +116,6 @@ linuxDescribe(
             cwd: root,
             encoding: 'utf8',
             timeout: 20_000,
-            // Child constructs private HOME/XDG and a bus; never inherits them.
             env: { PATH: '/usr/bin:/bin', TMPDIR: tmpdir() },
           },
         );

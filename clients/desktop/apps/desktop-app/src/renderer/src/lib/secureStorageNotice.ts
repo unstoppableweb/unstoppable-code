@@ -51,7 +51,6 @@ export function getSecureStorageNotice(
   };
 }
 
-/** Compatibility for older responses that expose only the availability flag. */
 export function unavailableSecureStorageFailure(
   operation: SecureStorageFailure['operation'] = 'probe',
 ): SecureStorageFailure {
@@ -65,7 +64,6 @@ export function unavailableSecureStorageFailure(
   };
 }
 
-/** An operation failed without a fresh native availability observation. */
 export function unknownSecureStorageFailure(
   operation: SecureStorageFailure['operation'],
 ): SecureStorageFailure {

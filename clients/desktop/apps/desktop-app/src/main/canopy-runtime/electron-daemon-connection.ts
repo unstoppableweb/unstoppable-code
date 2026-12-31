@@ -7,6 +7,7 @@ import {
   CanopyClientError,
   createCanopyAuthorityRegistry,
   createCanopyClientLease,
+  toCanopyClientError,
   type CanopyAuthorityConnection,
   type CanopyClientLease,
   type CanopyLeaseClient,
@@ -27,208 +28,134 @@ import { noteSecurityPolicyBlock } from './security-policy-block';
 
 type Connection = CanopyLeaseClient & CanopyAuthorityConnection;
 
-/**
- * Whether the daemon could be reached, as the service observes it. A typed
- * refusal from a connected daemon is none of these.
- */
 export type ElectronDaemonReachability =
-  /** An attach (setup or lease reconnect) resolved with a usable client. */
   | { readonly kind: 'reached' }
-  /**
-   * A connected client dropped while its session was live or still in setup.
-   * That session reports the restart's outcome: a reach,
-   * `reconnect_failed` or a kept diagnosis such as `data_folder_shared`, or
-   * `abandoned`.
-   */
   | { readonly kind: 'lost' }
-  /**
-   * The last session restarting after a `lost` closed before reporting its
-   * outcome, e.g. its owner closed or replaced it. Nothing proves either way.
-   */
   | { readonly kind: 'abandoned' }
   | {
       readonly kind: 'unreachable';
       readonly reason: BackgroundServiceUnreachableReason;
-      /** Timeout evidence when the status reason is reconnect_failed. */
-      readonly reconnectTimedOut?: true;
+      readonly mayPass?: true;
     };
 
 export interface ElectronDaemonSession<C extends Connection> {
-  /** Session lifetime, independent of the clients replaced during lease recovery. */
   readonly signal: AbortSignal;
   readonly client: C;
   readonly lease: Pick<CanopyClientLease<C>, 'state' | 'lease' | 'register'>;
   close(): Promise<void>;
 }
-/**
- * A hard hold no session signal can lift (CAN-9912): W5 recovery, a required
- * app restart, or quit.
- */
+
+export type ElectronDaemonSessionState<C extends Connection> =
+  | { readonly state: 'live'; readonly client: C }
+  | { readonly state: 'recovering' | 'ended' };
+
+export function readElectronDaemonSession<C extends Connection>(
+  session: ElectronDaemonSession<C> | undefined,
+): ElectronDaemonSessionState<C> {
+  if (!session || session.signal.aborted) return { state: 'ended' };
+  const { state } = session.lease;
+  if (state === 'released' || state === 'failed') return { state: 'ended' };
+  if (state !== 'active') return { state: 'recovering' };
+  try {
+    const { client } = session;
+    return client.signal.aborted
+      ? { state: 'recovering' }
+      : { state: 'live', client };
+  } catch {
+    return { state: 'recovering' };
+  }
+}
+
 export type ElectronDaemonHold =
   | 'none'
   | 'recovery'
   | 'restart_required'
   | 'stopped';
 
-/** The caller's current session, judged and handed over in one step. */
 export interface ElectronDaemonAcquired<C extends Connection> {
   readonly session: ElectronDaemonSession<C>;
-  /** Per caller key; a replacement session has a higher one. */
   readonly generation: number;
-  /** Records a failure a read saw on this generation; a no-op once replaced. */
   readonly fail: (reason: BackgroundServiceUnreachableReason) => void;
 }
 
 export interface ElectronDaemonConnectionService<C extends Connection> {
-  /** Caller and owner lifetime are resolved by trusted main, never renderer payloads. */
   get(
     caller: CanopyCallerDescriptor,
     owner: AbortSignal,
     options?: ElectronDaemonGetOptions<C>,
   ): Promise<ElectronDaemonSession<C>>;
-  /**
-   * Like `get`, but refuses ({@link isElectronDaemonRefusal}) without
-   * attaching during any hold, while this caller's own last attach failed
-   * since the last reach or Try again, or while its lease reconnects. A hold
-   * that starts during the attach still refuses.
-   */
   acquire(
     caller: CanopyCallerDescriptor,
     owner: AbortSignal,
   ): Promise<ElectronDaemonAcquired<C>>;
-  /**
-   * Waits until no route has a call in flight on a shared session, or its
-   * owner ends: the session a busy refusal from `get` names, else a route
-   * handle's. Checked and registered in one step, so a session already idle
-   * resolves at once. True unless the owner ended first; false at once for
-   * anything else, so a caller retries only after a busy refusal.
-   */
   idle?(session: object, owner: AbortSignal): Promise<boolean>;
+  reconnect?(needed: (client: C, clientInstanceId: string) => boolean): void;
   dispose(): Promise<void>;
 }
 
-/**
- * Where a session setup was when it timed out: resolving the authority,
- * attaching (discovery, launch, connection and handshake), verifying a
- * connected daemon (the attach's own checks after the handshake, which in a
- * flip build also stop the in-process W5 host), or acquiring the first lease.
- */
 export type ElectronDaemonSetupPhase =
   | 'authority'
   | 'attach'
   | 'verify'
   | 'lease';
 
+export type ElectronDaemonRefusalReason =
+  | 'no_free_session'
+  | 'held'
+  | 'backoff'
+  | 'client_not_accepted'
+  | 'changed_while_connecting';
+
+export interface ElectronDaemonRefusalNote {
+  readonly reason: ElectronDaemonRefusalReason;
+  readonly hold: ElectronDaemonHold;
+  readonly onDemand: number;
+  readonly onDemandLimit: number;
+  readonly pinned: number;
+  readonly shared: number;
+}
+
 export interface ElectronDaemonConnectionOptions<C extends Connection> {
   readonly enabled: boolean;
   readonly authorityId: string | ((signal: AbortSignal) => Promise<string>);
-  /**
-   * `connected`: the attach holds a handshaken client and now waits on the
-   * daemon's answers to its own checks. Optional to call.
-   */
   readonly attach: (
     signal: AbortSignal,
     connected: (client?: C) => void,
-    /**
-     * Each socket the attach opens, as soon as it is authenticated: counted
-     * against the budget until it physically closes, even when the attach
-     * then fails and never hands back a client (CAN-10106).
-     */
     opened?: (connection: ElectronDaemonTransport) => void,
-    /**
-     * Awaited before every dial, launcher retries included: settles once
-     * each socket this session opened before has physically closed, so one
-     * session never holds two daemon slots. Rejects when `signal` (the
-     * attempt's own) or the session ends first.
-     */
     beforeDial?: (signal: AbortSignal) => Promise<void>,
-    /**
-     * Called when the attach spawned a daemon. A setup's timer restarts from
-     * here, so pre-spawn work never eats the daemon's startup (CAN-9855).
-     */
     spawned?: () => void,
   ) => Promise<C>;
-  /**
-   * Setup budget, restarted once when the attach spawns a daemon; a setup
-   * never runs past twice this. Defaults to 30000 ms.
-   */
   readonly setupTimeoutMs?: number;
   readonly cleanupTimeoutMs?: number;
-  /**
-   * Observes each session a `get` resolves, new or reused. Observers ride the
-   * session; they never open one (W5e's commit event subscriber).
-   */
   readonly onSession?: (
     session: ElectronDaemonSession<C>,
     caller: CanopyCallerDescriptor,
   ) => void;
-  /** Observes reachability across every caller's session. Never throws into a read. */
   readonly onReachability?: (event: ElectronDaemonReachability) => void;
-  /**
-   * Each time a session's lease is active on its adopted client, after an
-   * acquire or a reconnect; a reach comes earlier, before the lease adopts the
-   * client. Never throws into a read.
-   */
-  readonly onLeaseActive?: () => void;
-  /**
-   * Observes the failure behind each unreachable setup, once per attempt;
-   * restart refusals and cancellations stay silent. Never throws into a read.
-   */
+  readonly onLeaseActive?: (client: C) => void;
+  readonly onRefusal?: (note: ElectronDaemonRefusalNote) => void;
   readonly onSetupFailure?: (
     error: unknown,
     reason: BackgroundServiceUnreachableReason,
     timeoutPhase?: ElectronDaemonSetupPhase,
   ) => void;
-  /**
-   * An attach rejection inside a restart the app runs itself: left untagged,
-   * so it shows nothing (q-13). Not consulted once the lifetime aborted.
-   */
   readonly isRestartRefusal?: (error: unknown) => boolean;
-  /**
-   * The current hard hold. `acquire` refuses during any; during W5 recovery
-   * every session's client refuses each new call until it is disposed.
-   */
   readonly hold?: () => ElectronDaemonHold;
-  /** Aborts when W5 recovery begins; every attach runs under it. */
   readonly recovery?: AbortSignal;
-  /** Moves on each Try again, so `acquire` re-probes a backed-off caller. */
   readonly retrySequence?: () => number;
-  /**
-   * The lease's label and presence; defaults to an interactive `Desktop`
-   * lease. The daemon owner session's is `Workflow host steps` (CAN-5771 D10).
-   */
   readonly lease?: {
     readonly label: string;
     readonly interactive: boolean;
     readonly foreground: boolean;
   };
-  /** Sessions held at once across every caller ({@link ELECTRON_DAEMON_MAX_SESSIONS}). */
-  readonly maxSessions?: number;
-  /** How long an idle window or relay session stays open after its last use. */
-  readonly idleSessionMs?: number;
 }
-/** A daemon socket as the budget follows it: open until `transportClosed`. */
 export interface ElectronDaemonTransport {
-  /** Resolves on the socket's close event, where the binding reports one. */
   readonly transportClosed?: Promise<void>;
-  /** Aborts when the connection ends locally. */
   readonly signal: AbortSignal;
 }
 export interface ElectronDaemonGetOptions<C extends Connection = Connection> {
-  /** Check a dedicated caller's required capabilities before leasing, including on reconnect. */
   readonly acceptClient?: (client: C) => boolean;
-  /**
-   * Attempt again even within a failed setup's 1 s reuse window (an explicit
-   * Try again). A live or pending session is still reused.
-   */
   readonly reprobe?: boolean;
-  /**
-   * Sessions (or route handles on one) whose handshake predates a verified
-   * owner credential adoption. A cached session that is still one of them is
-   * replaced by a fresh handshake, at most once: a session a replacing get
-   * opened is reused, and one another route has a call in flight on refuses
-   * as cancelled (retry later) instead of being torn down under it.
-   */
   readonly replacing?: readonly object[];
 }
 const failure = (
@@ -240,18 +167,10 @@ const failure = (
 const ignore = (): void => undefined;
 const unreachable = new WeakMap<object, BackgroundServiceUnreachableReason>();
 const refusals = new WeakSet<object>();
-/**
- * An outbound call rejected by the session proxy before `Reflect.apply`
- * (closed lifetime or W5 recovery hold): nothing was forwarded on the wire.
- */
 const preForwardRefusals = new WeakSet<object>();
-/** A `get` refused because another route's call was in flight: its session. */
 const busyRefusals = new WeakMap<object, object>();
+const lossCauses = new WeakMap<object, CanopyClientError>();
 
-/**
- * The service declined to attach or send: a hold, or the caller's own
- * backoff or reconnect. Untagged, so nothing falls back in process.
- */
 export function electronDaemonRefusal(): CanopyClientError {
   const error = failure(
     'unavailable',
@@ -265,21 +184,12 @@ export function isElectronDaemonRefusal(error: unknown): boolean {
   return typeof error === 'object' && error !== null && refusals.has(error);
 }
 
-/**
- * True only when the session proxy rejected an outbound call locally before
- * `Reflect.apply` (nothing was forwarded to the daemon).
- */
 export function isElectronDaemonPreForwardRefusal(error: unknown): boolean {
   return (
     typeof error === 'object' && error !== null && preForwardRefusals.has(error)
   );
 }
 
-/**
- * Fresh per-call refusal for an outbound call stopped by the session proxy
- * before `Reflect.apply`, preserving payload and tags without aliasing a
- * shared `stop()` reason that an in-flight call could throw after forwarding.
- */
 function markPreForwardRefusal(error: CanopyClientError): CanopyClientError {
   const copy = new CanopyClientError(error.payload);
   const reason = unreachable.get(error);
@@ -291,7 +201,6 @@ function markPreForwardRefusal(error: CanopyClientError): CanopyClientError {
   return copy;
 }
 
-/** Failures a new attempt would only repeat; a lost session is not one. */
 export const LATCHING_UNREACHABLE_REASONS: ReadonlySet<BackgroundServiceUnreachableReason> =
   new Set<BackgroundServiceUnreachableReason>([
     'start_failed',
@@ -304,23 +213,21 @@ export const LATCHING_UNREACHABLE_REASONS: ReadonlySet<BackgroundServiceUnreacha
     'reconnect_failed',
   ]);
 
-/**
- * Typed diagnoses a later failure can't disprove: a reconnect or restart
- * failure keeps them, and only reaching the service clears them.
- */
 export const DIAGNOSED_UNREACHABLE_REASONS: ReadonlySet<BackgroundServiceUnreachableReason> =
   new Set<BackgroundServiceUnreachableReason>([
     'endpoint_repair_required',
     'data_folder_shared',
-    // Only IT can lift it; a Try again after they do proves it.
     'security_policy_blocked',
     'data_folder_mismatch',
   ]);
 
-/**
- * Why a `get` failure means the daemon couldn't be reached, or `null` for a
- * refusal or cancellation. The failure keeps its identity.
- */
+const PASSING_FAILURES: ReadonlySet<CanopyClientError['payload']['kind']> =
+  new Set(['unavailable', 'internal', 'deadline_exceeded'] as const);
+
+const attemptMayPass = (error: unknown): boolean =>
+  canopyDaemonRefusal(error) === null &&
+  PASSING_FAILURES.has(toCanopyClientError(error).payload.kind);
+
 export function daemonUnreachableReason(
   error: unknown,
 ): BackgroundServiceUnreachableReason | null {
@@ -329,11 +236,12 @@ export function daemonUnreachableReason(
     : null;
 }
 
-/**
- * The daemon refused before any cloud call because its provisioned cloud
- * account is not the one main expected (`*.accountMismatch`, CAN-9911); the
- * call is safe to run in process under main's own credential.
- */
+export function daemonLossCause(error: unknown): CanopyClientError | undefined {
+  return typeof error === 'object' && error !== null
+    ? lossCauses.get(error)
+    : undefined;
+}
+
 export function isDaemonCloudAccountMismatch(error: unknown): boolean {
   return (
     error instanceof CanopyClientError &&
@@ -342,11 +250,6 @@ export function isDaemonCloudAccountMismatch(error: unknown): boolean {
   );
 }
 
-/**
- * Tags a failure as an unreachable daemon; only connect, setup and host
- * stages tag. The first reason wins: a reconnect failure surfaced by acquire
- * keeps its own.
- */
 export function markUnreachable<E>(
   error: E,
   reason: BackgroundServiceUnreachableReason,
@@ -359,16 +262,6 @@ export function markUnreachable<E>(
   return marked;
 }
 
-/**
- * Any attach rejection (spawn, exit before ready, data root preparation)
- * means no session could exist, so the daemon is unreachable; `cancelled` is
- * not. Callers skip this once the session's lifetime is aborted: that
- * rejection is the owner closing, never the daemon.
- *
- * A handshake `unauthenticated` and an incompatible protocol
- * (`failed_precondition`) also map to `start_failed`, by decision, even
- * though a live daemon answered: no session results, so nothing can serve.
- */
 function attachFailureReason(
   error: unknown,
 ): BackgroundServiceUnreachableReason | null {
@@ -378,10 +271,6 @@ function attachFailureReason(
   if (refusal === 'endpoint_repair_required') return 'endpoint_repair_required';
   if (refusal === 'data_folder_mismatch') return 'data_folder_mismatch';
   if (canopyPathSharedWithAnotherAccount(error)) return 'data_folder_shared';
-  // Not a pure check: a block keeps its evidence for Copy details for IT and
-  // tells listeners, which note its confidence and start the tool probe
-  // before this failure's `unreachable` event. After the shared-folder check,
-  // whose repair comes first.
   if (noteSecurityPolicyBlock(error)) return 'security_policy_blocked';
   if (!(error instanceof CanopyClientError)) return 'start_failed';
   return error.payload.kind === 'deadline_exceeded'
@@ -389,10 +278,8 @@ function attachFailureReason(
     : 'start_failed';
 }
 
-/** Sessions a window keeps open at once, one per grant set its routes ask with. */
 const SESSIONS_PER_CLIENT = 4;
 
-/** Client and connection calls that send to the daemon. */
 const OUTBOUND_CALLS: ReadonlySet<string | symbol> = new Set([
   'query',
   'instruction',
@@ -404,32 +291,21 @@ const OUTBOUND_CALLS: ReadonlySet<string | symbol> = new Set([
 const keyOf = (caller: CanopyCallerDescriptor): string =>
   `${caller.clientInstanceId}\0${stableStringify(caller)}`;
 
-/** Both shared sessions carry main's one peer id; the lane keeps them apart. */
 const keyFor = (
   caller: CanopyCallerDescriptor,
   lane?: ElectronMainSharedLane,
 ): string => (lane ? `${keyOf(caller)}\0${lane}` : keyOf(caller));
 
-/**
- * CAN-10106: sessions (each one socket and one lease) this process holds at
- * once, pending and closing included. The daemon closes a control client
- * past its live-client cap before the handshake; this stays a third of it,
- * leaving room for the owner session, recovery probes, CLI and workers.
- */
-export const ELECTRON_DAEMON_MAX_SESSIONS = 32;
+export const ELECTRON_DAEMON_MAX_ON_DEMAND_SESSIONS = 32;
 
-/** An idle window or relay session closes after this long unused. */
+export const CLOUD_ACCOUNT_REGISTRATION = 'cloud-account';
+
+const REFUSAL_NOTE_MS = 10_000;
 const IDLE_SESSION_MS = 60_000;
+const IDLE_SWEEP_MS = 15_000;
 
-/** The shared sessions' principal: one key per lane whatever a route names. */
 const SHARED_PRINCIPAL_ID = 'local-desktop-user';
 
-/**
- * Settles once a client's socket has physically closed, which is when the
- * daemon frees its live-client slot: the transport's own close where the
- * binding reports one, else the client's end.
- */
-/** The promise that settles when a socket physically closes, if it has one. */
 const transportClosedOf = (source: object): Promise<void> | undefined => {
   const own: unknown = Reflect.get(source, 'transportClosed');
   if (own instanceof Promise) return own;
@@ -439,11 +315,6 @@ const transportClosedOf = (source: object): Promise<void> | undefined => {
   return nested instanceof Promise ? nested : undefined;
 };
 
-/**
- * Settles once a socket has physically closed, which is when the daemon
- * frees its live-client slot: the transport's own close where the binding
- * reports one, else the connection's end.
- */
 const physicalClose = (source: {
   readonly signal: AbortSignal;
 }): Promise<void> => {
@@ -458,7 +329,6 @@ const physicalClose = (source: {
       });
 };
 
-/** An abort reason as a thrown value: an Error stays one, else a cancellation. */
 const toError = (reason: unknown): Error =>
   reason instanceof Error
     ? reason
@@ -470,35 +340,22 @@ const isClosable = (value: unknown): value is { close(): void } =>
   'close' in value &&
   typeof value.close === 'function';
 
-/** Calls whose last argument takes a route's signal and frame listener. */
 const ROUTED_OPTIONS: ReadonlySet<string | symbol> = new Set([
   'query',
   'instruction',
   'openStream',
 ]);
 
-/** A session handed out this recently is closed to make room only last. */
 const HANDOFF_GRACE_MS = 1_000;
 
-/** Read-only key a route handle's client answers with the client it wraps. */
 const ROUTE_CLIENT_SOURCE = Symbol('electron-daemon-route-client-source');
 
-/**
- * The connection client behind a shared route's fenced client (CAN-10106):
- * the one it was fenced from, never the session's current one, so a handle
- * from a replaced connection stays stale. Any other client is its own.
- */
 export function routeClientSource<T extends object>(client: T): T {
   return (Reflect.get(client, ROUTE_CLIENT_SOURCE) as T | undefined) ?? client;
 }
 
-/** The two shared sessions every reviewed Electron main route rides. */
 export type ElectronMainSharedLane = 'shared' | 'shared-events';
 
-/**
- * Where a caller's session lives: its own, or one of the service's shared
- * sessions with the requesting route's own owner and id kept beside it.
- */
 interface Routed {
   readonly caller: CanopyCallerDescriptor;
   readonly owner: AbortSignal;
@@ -506,26 +363,16 @@ interface Routed {
   readonly route?: { readonly id: string; readonly owner: AbortSignal };
 }
 
-/**
- * Whether the budget may close an idle session of this caller to make room:
- * not a shared or pinned one, nor one main keeps per process.
- */
-const isEvictable = (clientInstanceId: string): boolean => {
+const opensOnDemand = (clientInstanceId: string): boolean => {
   const lane = electronMainClientLane(clientInstanceId);
   return lane === null || lane === 'dedicated';
 };
 
-/**
- * Whether an unused session of this caller closes once idle: windows,
- * relays and other callers that are not Electron main's. A dedicated main
- * id may hold a read cursor a window still pages, so only the budget does.
- */
 const isIdleEvictable = (clientInstanceId: string): boolean =>
   (!clientInstanceId.startsWith('electron-main:') ||
     clientInstanceId.endsWith('-relay')) &&
   electronMainClientLane(clientInstanceId) !== 'pinned';
 
-/** One connection/lease per trusted caller lifetime, shared by its migrated consumers. */
 export function createElectronDaemonConnectionService<C extends Connection>(
   options: ElectronDaemonConnectionOptions<C>,
 ): ElectronDaemonConnectionService<C> {
@@ -536,85 +383,61 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     close: () => Promise<void>;
     usable: () => boolean;
     failedAt?: number;
+    failedBefore?: number;
+    unreachableAttempt?: number;
     generation: number;
-    /** Whether this session's lease is active on an open adopted client. */
     live: () => boolean;
+    connection: () => C | null;
+    refreshedOn?: C | null;
     fail: (reason: BackgroundServiceUnreachableReason) => void;
+    reconnect: (
+      needed: (client: C, clientInstanceId: string) => boolean,
+    ) => void;
     clientInstanceId: string;
-    /** One of the shared sessions: never closed for the budget or idleness. */
     shared: boolean;
-    /**
-     * Settles once this session's cleanup really ends and its sockets are
-     * closed, even after `close()` gave up waiting on it.
-     */
     drained: () => Promise<void>;
     activity: Activity;
-    /** The session once its setup settled. */
     session?: ElectronDaemonSession<C>;
   };
-  /** What the budget and idle sweep read: they close only an idle session. */
   type Activity = {
     lastUsed: number;
-    /** Unary calls awaiting their answer. */
     inflight: number;
-    /** Streams and channels opened and not yet closed by their holder. */
     streams: number;
-    /** Lease registrations not yet removed. */
     registrations: number;
-    /** Issued a window ticket, whose socket closes with this lease: never idle. */
     ticketed: boolean;
-    /** Setup settled; a pending session is never idle. */
     settled: boolean;
+    whenIdle?: () => void;
   };
   const entries = new Map<string, Entry>();
-  const maxSessions = options.maxSessions ?? ELECTRON_DAEMON_MAX_SESSIONS;
-  const idleSessionMs = options.idleSessionMs ?? IDLE_SESSION_MS;
-  /**
-   * Sessions out of `entries` whose cleanup has not ended: their sockets may
-   * still be open, so they count against the budget until it does.
-   */
   const drains = new Set<Promise<void>>();
+  const onDemandDrains = new Set<Promise<void>>();
   const retired = new WeakMap<Entry, Promise<void>>();
-  /**
-   * Callers waiting for budget room. A drain that ends, or disposal, wakes
-   * them all to recheck, so a waiter holds no listener on any signal and no
-   * reaction on any drain, however many wait or however long one stalls
-   * (CAN-10106).
-   */
+  const isOnDemand = (entry: Entry): boolean =>
+    !entry.shared && opensOnDemand(entry.clientInstanceId);
   const roomWaiters = new Set<() => void>();
   const wakeRoomWaiters = (): void => {
     const woken = Array.from(roomWaiters);
     roomWaiters.clear();
     for (const wake of woken) wake();
   };
-  /** Counts a closing session until it drains; once per session. */
   const retire = (entry: Entry): Promise<void> => {
     const known = retired.get(entry);
     if (known) return known;
     const drained = entry.drained().then(ignore, ignore);
     retired.set(entry, drained);
     drains.add(drained);
+    if (isOnDemand(entry)) onDemandDrains.add(drained);
     void drained.finally(() => {
       drains.delete(drained);
+      onDemandDrains.delete(drained);
       wakeRoomWaiters();
     });
     return drained;
   };
   let sweeper: ReturnType<typeof setInterval> | undefined;
-  /**
-   * Main's own client instance id on both shared sessions, unique to this
-   * process: leases are keyed by lease and connection, so both may hold it,
-   * and event acks and host responses match across the two.
-   */
   const peerId = `electron-main:peer:${randomUUID()}`;
-  /** The shared sessions live until disposal, not any one route's owner. */
   const sharedOwner = new AbortController();
-  /**
-   * Settles once any closing session drains or on disposal, so a caller
-   * waiting for budget room rechecks, even when disposal came first.
-   */
   const untilRoom = (): Promise<void> =>
-    // An evicted session's close may already have disposed the service.
     disposed
       ? Promise.resolve()
       : new Promise((resolve) => {
@@ -632,7 +455,7 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     let watched = false;
     for (const [key, entry] of Array.from(entries)) {
       if (entry.shared || !isIdleEvictable(entry.clientInstanceId)) continue;
-      if (idle(entry) && now - entry.activity.lastUsed >= idleSessionMs) {
+      if (idle(entry) && now - entry.activity.lastUsed >= IDLE_SESSION_MS) {
         entries.delete(key);
         void entry.close().catch(ignore);
         void retire(entry);
@@ -645,17 +468,9 @@ export function createElectronDaemonConnectionService<C extends Connection>(
   };
   const armSweep = (): void => {
     if (sweeper !== undefined || disposed) return;
-    sweeper = setInterval(
-      sweep,
-      Math.max(10, Math.min(idleSessionMs / 2, 15_000)),
-    );
+    sweeper = setInterval(sweep, IDLE_SWEEP_MS);
     sweeper.unref?.();
   };
-  /**
-   * The least recently used idle session the budget may close, failed ones
-   * first; one handed out within the grace (its holder may not have sent its
-   * call yet) only when no other is idle.
-   */
   const evictionCandidate = (): [string, Entry] | undefined => {
     const now = performance.now();
     const rank = (e: Entry): number =>
@@ -666,46 +481,55 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     let best: [string, Entry] | undefined;
     for (const candidate of entries) {
       const [, entry] = candidate;
-      if (
-        entry.shared ||
-        retired.has(entry) ||
-        !isEvictable(entry.clientInstanceId) ||
-        !idle(entry)
-      )
-        continue;
+      if (!isOnDemand(entry) || retired.has(entry) || !idle(entry)) continue;
       if (!best || rank(entry) < rank(best[1])) best = candidate;
     }
     return best;
   };
-  /**
-   * Sessions holding a socket: each active one, and each closing one once,
-   * whether it still sits in `entries` or not.
-   */
-  const occupied = (): number => {
-    let count = drains.size;
-    for (const entry of entries.values()) if (!retired.has(entry)) count += 1;
+  const onDemandSessions = (): number => {
+    let count = onDemandDrains.size;
+    for (const entry of entries.values())
+      if (isOnDemand(entry) && !retired.has(entry)) count += 1;
     return count;
   };
   const admissions = new Map<string, Promise<unknown>>();
-  /** The newest generation per caller key; it outlives a retired entry. */
   const generations = new Map<string, number>();
-  /** A caller key's own latching failure, with the sequences it saw. */
   const backoffs = new Map<string, { reaches: number; tries: number }>();
-  /** Every attach that resolved with a usable client, on any session. */
   let reaches = 0;
+  let answers = 0;
+  let attempts = 0;
   const tries = (): number => options.retrySequence?.() ?? 0;
   const hold = (): ElectronDaemonHold => options.hold?.() ?? 'none';
+  const refusalsNoted = new Map<ElectronDaemonRefusalReason, number>();
+  const refuse = (reason: ElectronDaemonRefusalReason): CanopyClientError => {
+    const now = performance.now();
+    const noted = refusalsNoted.get(reason);
+    if (noted === undefined || now - noted >= REFUSAL_NOTE_MS) {
+      refusalsNoted.set(reason, now);
+      let shared = 0;
+      let pinned = 0;
+      for (const entry of entries.values())
+        if (entry.shared) shared += 1;
+        else if (!isOnDemand(entry)) pinned += 1;
+      options.onRefusal?.({
+        reason,
+        hold: hold(),
+        onDemand: onDemandSessions(),
+        onDemandLimit: ELECTRON_DAEMON_MAX_ON_DEMAND_SESSIONS,
+        pinned,
+        shared,
+      });
+    }
+    return electronDaemonRefusal();
+  };
   let disposed = false;
   let disposing: Promise<void> | undefined;
-  /** Open sessions between their `lost` and reporting the restart's outcome. */
   let restarts = 0;
   const observe = (event: ElectronDaemonReachability): void => {
     if (disposed) return;
     try {
       options.onReachability?.(event);
-    } catch {
-      // An observer never fails the session's consumer.
-    }
+    } catch {}
   };
   async function get(
     raw: CanopyCallerDescriptor,
@@ -715,10 +539,9 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       replacing = [],
       acceptClient,
     }: ElectronDaemonGetOptions<C> = {},
-    /** `acquire`: a hold set by now refuses before any attach starts. */
     refuseHeld = false,
-    /** The shared session this caller (main's peer id) opens, if any. */
     lane?: ElectronMainSharedLane,
+    attemptsWhenAsked = attempts,
   ): Promise<ElectronDaemonSession<C>> {
     if (disposed || owner.aborted)
       throw failure('cancelled', 'Desktop connection owner is closed.');
@@ -732,23 +555,16 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       throw failure('unauthenticated', 'Desktop caller identity is invalid.');
     const caller = parsed.data;
     const scope = stableStringify(caller);
-    // Keyed by the whole caller, so a window's Files and Git-read sessions
-    // coexist instead of closing each other.
     const key = keyFor(caller, lane);
     const existing = entries.get(key);
-    // W5 recovery owns the data root: a cached unreachable failure must not
-    // send a routed caller to its in-process path meanwhile (CAN-9912).
     if (existing?.failedAt !== undefined && hold() === 'recovery')
-      throw electronDaemonRefusal();
-    // A session the caller names stale (a pre-adoption handshake, even on a
-    // shared socket) is replaced, never handed back. One a replacing get
-    // opened already carries the adopted proof, so it is never replaced again.
+      throw refuse('held');
     const cached = existing?.session;
     const stale =
+      existing !== undefined &&
       cached !== undefined &&
-      !refreshed.has(cached) &&
-      replacing.some((named) => (sources.get(named) ?? named) === cached);
-    // Replacing would cancel another route's call on the shared socket.
+      replacing.some((named) => (sources.get(named) ?? named) === cached) &&
+      !refreshedOnItsConnection(existing);
     if (stale && busy(cached)) {
       const refusal = failure(
         'cancelled',
@@ -763,20 +579,19 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       !stale &&
       (existing.failedAt === undefined
         ? existing.usable()
-        : !reprobe && performance.now() - existing.failedAt < 1_000)
+        : existing.failedBefore === answers &&
+          ((existing.unreachableAttempt ?? 0) > attemptsWhenAsked ||
+            (!reprobe && performance.now() - existing.failedAt < 1_000)))
     ) {
       existing.activity.lastUsed = performance.now();
       return existing.pending;
     }
     if (existing) {
-      // A cleanup that timed out still frees the key for a new session.
-      // Counted from the start of its close, never freed before it drains.
       const closing = existing.close().catch(ignore);
       void retire(existing);
       await closing;
       if (entries.get(key) === existing) entries.delete(key);
     }
-    // The shared sessions are never another session's siblings.
     const siblings = Array.from(entries).filter(
       ([other, entry]) =>
         !entry.shared && other.startsWith(`${caller.clientInstanceId}\0`),
@@ -788,32 +603,31 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       await closing;
       if (entries.get(oldestKey) === oldest) entries.delete(oldestKey);
     }
-    // CAN-10106: one budget across every caller, closing sessions included.
-    // Only an idle session the budget may close makes room; with none, this
-    // caller is refused rather than the daemon dropping a socket unanswered.
-    // A closed session counts until its cleanup really ends, so a stalled
-    // release never lets a replacement past the budget.
-    // Disposal or the owner's abort ends the loop before any eviction; the
-    // check below then refuses as cancelled.
-    // A caller closes one session at a time: while its victim still drains,
-    // another session's drain wakes it only to recheck, never to evict more.
+    const needsRoom =
+      lane === undefined && opensOnDemand(caller.clientInstanceId);
     let evicting: Promise<void> | undefined;
-    while (!disposed && !owner.aborted && occupied() >= maxSessions) {
+    while (
+      needsRoom &&
+      !disposed &&
+      !owner.aborted &&
+      onDemandSessions() >= ELECTRON_DAEMON_MAX_ON_DEMAND_SESSIONS
+    ) {
       const victim =
-        evicting && drains.has(evicting) ? undefined : evictionCandidate();
+        evicting && onDemandDrains.has(evicting)
+          ? undefined
+          : evictionCandidate();
       if (victim) {
         entries.delete(victim[0]);
         void victim[1].close().catch(ignore);
         evicting = retire(victim[1]);
         await untilRoom();
-      } else if (drains.size > 0) await untilRoom();
-      else throw electronDaemonRefusal();
+      } else if (onDemandDrains.size > 0) await untilRoom();
+      else throw refuse('no_free_session');
     }
     if (disposed || owner.aborted)
       throw failure('cancelled', 'Desktop connection owner is closed.');
     const generation = (generations.get(key) ?? 0) + 1;
     generations.set(key, generation);
-    /** This session's own latching failure backs its key off. */
     const backOff = (reason: BackgroundServiceUnreachableReason): void => {
       if (
         entries.get(key)?.generation === generation &&
@@ -821,7 +635,10 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       )
         backoffs.set(key, { reaches, tries: tries() });
     };
+    attempts += 1;
+    const attempt = attempts;
     const lifetime = new AbortController();
+    const launchExpiry = new AbortController();
     const activity: Activity = {
       lastUsed: performance.now(),
       inflight: 0,
@@ -834,12 +651,8 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     let setupPhase: ElectronDaemonSetupPhase = 'authority';
     let timedOutDuring: ElectronDaemonSetupPhase | undefined;
     const clients = new Set<C>();
-    /**
-     * Every socket this session opened whose physical close is pending, with
-     * the signal that says it has ended locally.
-     */
+    const replacedOnPurpose = new WeakSet<C>();
     const transports = new Map<Promise<void>, AbortSignal>();
-    /** By the socket's own close promise, so a client and its connection count once. */
     const tracked = new WeakSet<object>();
     const trackTransport = (source: { readonly signal: AbortSignal }): void => {
       const identity = transportClosedOf(source) ?? source;
@@ -859,8 +672,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     const leaseClients = new WeakMap<C, C>();
     const unwrap = (client: C): C => rawClients.get(client) ?? client;
 
-    // Unlike the session fence, the lease needs the socket's own signal:
-    // release drains outstanding writes after the session lifetime ends.
     const leaseClient = (connected: C): C => {
       const cached = leaseClients.get(connected);
       if (cached) return cached;
@@ -872,19 +683,14 @@ export function createElectronDaemonConnectionService<C extends Connection>(
           name === 'core.client.lease.acquire' && params && '_meta' in params
             ? params._meta?.idempotencyKey
             : undefined;
-        // Check every attempt, including delivery retries and reconnects.
-        // Quit saves and non-latch callers still need renewals until disposal.
         if (hold() === 'recovery') {
-          // A refused first attempt also leaves an unresolved intent. Only
-          // replay keys the daemon could already own, and only during cleanup.
           const cleanup =
             releasing &&
             (name === 'core.client.lease.release' ||
               (typeof acquireKey === 'string' &&
                 sentAcquireKeys.has(acquireKey)));
-          if (!cleanup) return Promise.reject(electronDaemonRefusal());
+          if (!cleanup) return Promise.reject(refuse('held'));
         } else if (typeof acquireKey === 'string' && !connected.signal.aborted)
-          // A closed socket writes nothing, so the daemon cannot own that key.
           sentAcquireKeys.add(acquireKey);
         return leaseCalls.sent(name, connected.instruction(...args));
       };
@@ -908,17 +714,14 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       rejectSetup = (): void => reject(stop());
       lifetime.signal.addEventListener('abort', rejectSetup, { once: true });
     });
-    // A setup that runs out under a hold that refuses it is that refusal,
-    // never a failed attach to report.
     const setupBudgetMs = options.setupTimeoutMs ?? 30_000;
     let setupSettled = false;
     let setupRestarted = false;
     const expireSetup = (): void => {
-      // Capture before abort listeners can settle the pending setup step.
       timedOutDuring = setupPhase;
       lifetime.abort(
         held()
-          ? electronDaemonRefusal()
+          ? refuse('held')
           : markUnreachable(
               failure(
                 'deadline_exceeded',
@@ -929,17 +732,12 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       );
     };
     let setupTimer = setTimeout(expireSetup, setupBudgetMs);
-    // CAN-9855: the setup's own attach spawned a daemon. Restarted once, and
-    // only before it expired, so a setup never runs past twice its budget; a
-    // lease's later replacement attach changes nothing here.
     const spawned = (): void => {
       if (setupSettled || setupRestarted || lifetime.signal.aborted) return;
       setupRestarted = true;
       clearTimeout(setupTimer);
       setupTimer = setTimeout(expireSetup, setupBudgetMs);
     };
-    // Set by this session's `lost` until it reports the restart's outcome:
-    // health hides that restart until then, even before setup finished.
     let restarting = false;
     const setRestarting = (next: boolean): void => {
       if (restarting === next) return;
@@ -958,7 +756,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
         }
         owner.removeEventListener('abort', onLoss);
         try {
-          // release stops active delivery synchronously before bounded cleanup.
           releasing = true;
           await lease?.release('normal_shutdown');
         } finally {
@@ -974,7 +771,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
         if (cached?.pending !== pending) return;
         const leave = (): void => {
           if (entries.get(key) !== cached) return;
-          // Still counted against the budget until its sockets are gone.
           void retire(cached);
           entries.delete(key);
         };
@@ -985,7 +781,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
             Math.max(0, 1_000 - (performance.now() - cached.failedAt)),
           ).unref();
       });
-      // Drained once cleanup ends and every socket it attached has closed.
       drained = cleanup
         .then(ignore, ignore)
         .then(() => Promise.all(Array.from(transports.keys())))
@@ -1011,46 +806,37 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       void close().catch(() => undefined);
     };
     let established = false;
-    // W5 recovery refuses every attach; any hold refuses `acquire`'s own
-    // until its session is established, a lease replacement included.
     const held = (): boolean =>
       hold() === 'recovery' ||
       (refuseHeld && !established && hold() !== 'none');
     const connect = async (): Promise<C> => {
       if (lifetime.signal.aborted) throw stop();
-      if (held()) throw electronDaemonRefusal();
+      if (held()) throw refuse('held');
       let client: C;
       try {
-        // Recovery aborts the attach itself: discovery, dial, capability reads.
         client = await options.attach(
-          options.recovery
-            ? AbortSignal.any([lifetime.signal, options.recovery])
-            : lifetime.signal,
+          AbortSignal.any([
+            launchExpiry.signal,
+            lifetime.signal,
+            ...(options.recovery ? [options.recovery] : []),
+          ]),
           (attached?: C) => {
-            // Its socket counts from the handshake on, even if the attach's
-            // own checks then fail and close it.
             if (attached) trackTransport(attached);
-            // Only the setup's own attach advances the phase, not the
-            // lease's replacement attach while the first lease is pending.
             if (setupPhase === 'attach') setupPhase = 'verify';
           },
-          // Every socket from authentication on, initialize failures included.
           (connection) => trackTransport(connection),
           (attempt) => previousTransportsClosed(attempt),
           spawned,
         );
       } catch (error) {
         if (lifetime.signal.aborted) throw error;
-        // Under a hold that refuses this attach, its failure (a discovery or
-        // dial deadline included) is that refusal, not an unreachable daemon.
-        if (held()) throw electronDaemonRefusal();
+        if (held()) throw refuse('held');
         const reason = options.isRestartRefusal?.(error)
           ? null
           : attachFailureReason(error);
         throw reason ? markUnreachable(error, reason) : error;
       }
       clients.add(client);
-      // Counted until its socket is gone, even after it leaves `clients`.
       trackTransport(client);
       client.signal.addEventListener('abort', () => clients.delete(client), {
         once: true,
@@ -1059,7 +845,7 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       const refused = lifetime.signal.aborted
         ? failure('cancelled', 'Desktop daemon authority is unavailable.')
         : held()
-          ? electronDaemonRefusal()
+          ? refuse('held')
           : client.identity.authorityId !== authorityId ||
               client.identity.profile === 'worker'
             ? markUnreachable(
@@ -1076,15 +862,14 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       }
       if (acceptClient && !acceptClient(client)) {
         await client.close();
-        throw electronDaemonRefusal();
+        throw refuse('client_not_accepted');
       }
-      // Listened only after the checks: closing a rejected client is no loss,
-      // nor is the lease closing a replacement it never adopted.
       client.signal.addEventListener(
         'abort',
         () => {
           if (
             !lifetime.signal.aborted &&
+            !replacedOnPurpose.has(client) &&
             (lease === undefined || unwrap(lease.client) === client)
           ) {
             setRestarting(true);
@@ -1095,16 +880,11 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       );
       if (!client.signal.aborted) {
         setRestarting(false);
+        answers += 1;
         observe({ kind: 'reached' });
       }
       return client;
     };
-    /**
-     * Settles once every socket this session opened so far has physically
-     * closed. Called only before a dial, when none of them can still serve
-     * (setup has none; a reconnect or retry follows a lost or refused one),
-     * whichever of the client's or connection's signals ended first.
-     */
     const previousTransportsClosed = (attempt?: AbortSignal): Promise<void> => {
       const open = Array.from(transports.keys());
       if (open.length === 0) return Promise.resolve();
@@ -1113,8 +893,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
         lifetime.signal.aborted ? stop() : toError(attempt?.reason ?? stop());
       if (signals.some((signal) => signal.aborted))
         return Promise.reject(reason());
-      // Whichever settles first removes the abort listeners, so repeated
-      // recovery never piles completed waiters onto the session's signal.
       return new Promise<void>((resolve, reject) => {
         const settle = (): void => {
           for (const signal of signals)
@@ -1199,23 +977,19 @@ export function createElectronDaemonConnectionService<C extends Connection>(
               return new Proxy(value, handler);
             if (typeof value !== 'function') return value;
             return (...args: unknown[]): unknown => {
-              // W5 recovery owns the data root: no new outbound call on any
-              // session. A send is rejected like any failed one, never
-              // thrown, after close too; other methods throw once closed.
               const outbound = OUTBOUND_CALLS.has(key);
               activity.lastUsed = performance.now();
               const streams = key === 'openStream' || key === 'openChannel';
               const refused = lifetime.signal.aborted
                 ? stop()
                 : outbound && hold() === 'recovery'
-                  ? electronDaemonRefusal()
+                  ? refuse('held')
                   : undefined;
               if (refused) {
                 if (outbound)
                   return Promise.reject(markPreForwardRefusal(refused));
                 throw refused;
               }
-              // A window ticket's socket closes with its issuer's lease.
               if (
                 key === 'instruction' &&
                 args[0] === 'core.client.window.issue'
@@ -1224,8 +998,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
               const result: unknown = Reflect.apply(value, target, args);
               if (!(result instanceof Promise)) return result;
               if (streams) {
-                // Busy until its holder closes it; one that ends without a
-                // close keeps the session busy, never evicted under it.
                 activity.streams += 1;
                 return result
                   .then(
@@ -1245,6 +1017,7 @@ export function createElectronDaemonConnectionService<C extends Connection>(
                 if (counted) {
                   activity.inflight -= 1;
                   activity.lastUsed = performance.now();
+                  if (activity.inflight === 0) activity.whenIdle?.();
                 }
               };
               return result.then(
@@ -1255,8 +1028,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
                 },
                 (error: unknown) => {
                   settle();
-                  // A reply the client refused against its result schema is a
-                  // defect the daemon did send, never an outage (CAN-9909).
                   if (lifetime.signal.aborted && !isCanopyInvalidResult(error))
                     throw stop();
                   throw error;
@@ -1267,16 +1038,11 @@ export function createElectronDaemonConnectionService<C extends Connection>(
         };
         return new Proxy<C>(connected, handler);
       };
-      // A hold that began after the attach's own check (during its reached
-      // notification, or before this continuation) sends no lease at all.
-      // The refusal ends the session: `pending` closes its client.
       if (held()) {
-        lifetime.abort(electronDaemonRefusal());
+        lifetime.abort(refuse('held'));
         throw stop();
       }
       let guardedClient = fence(client);
-      // A replacement can reach the daemon before its lease is active.
-      // Keep that interval separate from renewal on an already leased socket.
       let awaitingReplacementLease = false;
       const ownedLease = (lease = createCanopyClientLease({
         client: leaseClient(client),
@@ -1296,22 +1062,15 @@ export function createElectronDaemonConnectionService<C extends Connection>(
         }),
         onActive: () => {
           awaitingReplacementLease = false;
-          // Counted once the lease adopts the client: a late attach the
-          // lease discards lifts no backoff.
           reaches += 1;
-          if (!disposed) options.onLeaseActive?.();
+          answers += 1;
+          if (!disposed) options.onLeaseActive?.(unwrap(ownedLease.client));
         },
         onError: (error) => {
           if (lifetime.signal.aborted) return;
-          // A replacement attach the lease retries with backoff ("Core exited
-          // before it was ready."): still restarting, so nothing to show
-          // (Mike, q-13 GA3-1). Giving up fails the lease, reported below.
           if (ownedLease.state === 'reconnecting') return;
-          // Setup failures surface through `pending`; this sees later ones.
           if (!established || ownedLease.state !== 'failed') return;
           established = false;
-          // The lease delivery deadline is untagged and can expire on a
-          // still-open replacement. Typed refusals and holds stay refusals.
           const diagnosed = daemonUnreachableReason(error);
           const replacementTimedOut =
             awaitingReplacementLease &&
@@ -1331,33 +1090,28 @@ export function createElectronDaemonConnectionService<C extends Connection>(
                 ? diagnosed
                 : 'reconnect_failed';
             backOff(reason);
-            const reconnectTimedOut =
-              reason === 'reconnect_failed' && replacementTimedOut;
+            const mayPass =
+              reason === 'reconnect_failed' &&
+              (replacementTimedOut || attemptMayPass(error));
             observe({
               kind: 'unreachable',
               reason,
-              ...(reconnectTimedOut && { reconnectTimedOut }),
+              ...(mayPass && { mayPass }),
             });
           }
-          // CAN-10132: a lease lost while its socket stays open (a stalled
-          // daemon never answered the renew) retires the session now, so
-          // held calls fail instead of waiting on a lease the daemon will
-          // refuse, and cached holders see the signal abort and reconnect.
-          // The lifetime aborts before the sockets close, so their closing
-          // reports no `lost`. Nothing here replays a call.
           if (isElectronDaemonRefusal(error)) return;
           if (hold() !== 'recovery')
             leaseCalls.logLost(error, !ownedLease.client.signal.aborted);
+          const lost = failure(
+            'unavailable',
+            "The background service didn't renew this connection's lease.",
+          );
+          lossCauses.set(lost, error);
+          if (replacementTimedOut) launchExpiry.abort(error);
           lifetime.abort(
             hold() === 'recovery'
-              ? electronDaemonRefusal()
-              : markUnreachable(
-                  failure(
-                    'unavailable',
-                    "The background service didn't renew this connection's lease.",
-                  ),
-                  'connection_lost',
-                ),
+              ? refuse('held')
+              : markUnreachable(lost, 'connection_lost'),
           );
           for (const socket of Array.from(clients))
             void socket.close().catch(ignore);
@@ -1370,13 +1124,8 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       } catch (error) {
         const settled =
           lifetime.signal.aborted || isElectronDaemonRefusal(error);
-        // A refused replacement stays a refusal, not a lost connection.
         if (!settled && ownedLease.client.signal.aborted)
           throw markUnreachable(error, 'connection_lost');
-        // CAN-10106: the first lease's own delivery deadline can run out
-        // before the setup's, on a socket that stays open. It is the same
-        // stall as a setup timeout, unless a hold refuses this session;
-        // closing the session releases whatever the daemon may have granted.
         if (
           !settled &&
           !held() &&
@@ -1389,10 +1138,8 @@ export function createElectronDaemonConnectionService<C extends Connection>(
         throw error;
       }
       if (lifetime.signal.aborted) throw stop();
-      // A hold that began while the first lease request was pending: the
-      // lease the daemon granted is released with the session, never renewed.
       if (held()) {
-        lifetime.abort(electronDaemonRefusal());
+        lifetime.abort(refuse('held'));
         throw stop();
       }
       established = true;
@@ -1414,7 +1161,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
               authorityId,
             });
           } catch (error) {
-            // Down while the lease replaces it: as unreachable as a failed attach.
             throw ownedLease.client.signal.aborted
               ? markUnreachable(error, 'connection_lost')
               : error;
@@ -1422,9 +1168,9 @@ export function createElectronDaemonConnectionService<C extends Connection>(
           return guardedClient;
         },
         lease: {
-          // Callbacks send on the fenced client, like every other call.
           register: (key, issue) => {
-            activity.registrations += 1;
+            const inUse = key !== CLOUD_ACCOUNT_REGISTRATION;
+            if (inUse) activity.registrations += 1;
             const remove = ownedLease.register(key, (held, client) =>
               issue(held, fence(unwrap(client))),
             );
@@ -1432,8 +1178,10 @@ export function createElectronDaemonConnectionService<C extends Connection>(
             return (): void => {
               if (registered) {
                 registered = false;
-                activity.registrations -= 1;
-                activity.lastUsed = performance.now();
+                if (inUse) {
+                  activity.registrations -= 1;
+                  activity.lastUsed = performance.now();
+                }
               }
               remove();
             };
@@ -1466,16 +1214,36 @@ export function createElectronDaemonConnectionService<C extends Connection>(
         lease?.state !== 'failed' &&
         lease?.state !== 'released',
       generation,
-      // The lease's own state: a reconnect, or a re-acquire after an
-      // eviction on the same client, is not live.
       live: () =>
         !lifetime.signal.aborted &&
         lease?.state === 'active' &&
         !lease.client.signal.aborted,
+      connection: () =>
+        lease && !lifetime.signal.aborted && !lease.client.signal.aborted
+          ? lease.client
+          : null,
       fail: backOff,
+      reconnect: (needed) => {
+        const reconnectOnceIdle = (): void => {
+          const connected = lease && unwrap(lease.client);
+          if (
+            connected === undefined ||
+            lifetime.signal.aborted ||
+            connected.signal.aborted ||
+            !needed(connected, caller.clientInstanceId)
+          )
+            activity.whenIdle = undefined;
+          else if (activity.inflight > 0) activity.whenIdle = reconnectOnceIdle;
+          else {
+            activity.whenIdle = undefined;
+            replacedOnPurpose.add(connected);
+            void connected.close().catch(ignore);
+          }
+        };
+        reconnectOnceIdle();
+      },
       clientInstanceId: caller.clientInstanceId,
       shared: lane !== undefined,
-      // A session counted as draining is closing, whoever retired it.
       drained: () => {
         if (!drained) void close().catch(ignore);
         return drained ?? Promise.resolve();
@@ -1487,7 +1255,7 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     void pending.then(
       (session) => {
         entry.session = session;
-        if (replacing.length > 0) refreshed.add(session);
+        if (replacing.length > 0) entry.refreshedOn = entry.connection();
         activity.settled = true;
         activity.lastUsed = performance.now();
       },
@@ -1499,17 +1267,22 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     if (owner.aborted) onLoss();
     void pending.catch(async (error: unknown) => {
       entry.failedAt = performance.now();
+      entry.failedBefore = answers;
       const reason = daemonUnreachableReason(error);
       if (reason) {
-        // Lost mid-setup, its restart failed: reported like an established
-        // lease giving up, since health shows nothing else while it restarts.
+        entry.unreachableAttempt = attempt;
         const shown =
           restarting && !DIAGNOSED_UNREACHABLE_REASONS.has(reason)
             ? 'reconnect_failed'
             : reason;
         setRestarting(false);
         backOff(shown);
-        observe({ kind: 'unreachable', reason: shown });
+        observe({
+          kind: 'unreachable',
+          reason: shown,
+          ...((shown === 'reconnect_failed' || shown === 'start_failed') &&
+            attemptMayPass(error) && { mayPass: true }),
+        });
         try {
           options.onSetupFailure?.(
             error,
@@ -1518,21 +1291,15 @@ export function createElectronDaemonConnectionService<C extends Connection>(
               ? (timedOutDuring ?? setupPhase)
               : undefined,
           );
-        } catch {
-          // An observer never fails the session's consumer.
-        }
+        } catch {}
       }
-      // Release before allowing a later attempt. The service never retries a
-      // failed setup itself; health owns any automatic retry (CAN-10106).
       await close().catch(() => undefined);
     });
     return pending;
   }
-  /** Serialized per client instance: no other caller's `get` runs between. */
   function admit<T>(
     caller: CanopyCallerDescriptor,
     run: () => Promise<T>,
-    /** Each shared session admits on its own, so one stalled setup never blocks the other. */
     lane?: ElectronMainSharedLane,
   ): Promise<T> {
     const slot = lane
@@ -1555,15 +1322,9 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     const resolved = await session;
     try {
       options.onSession?.(resolved, caller);
-    } catch {
-      // An observer never fails the session's consumer.
-    }
+    } catch {}
     return resolved;
   }
-  /**
-   * A reviewed Electron main route rides one of the shared sessions under
-   * main's peer id; every other caller keeps its own (CAN-10106).
-   */
   function route(raw: CanopyCallerDescriptor, owner: AbortSignal): Routed {
     const parsed = CanopyCallerDescriptorSchema.safeParse(raw);
     if (!parsed.success || parsed.data.interfaceKind !== 'desktop')
@@ -1572,8 +1333,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     if (lane !== 'shared' && lane !== 'shared-events')
       return { caller: raw, owner };
     return {
-      // The daemon assigns this peer's grants per connection; the
-      // descriptor's grants never reach it, so the shared caller asks none.
       caller: {
         principalId: SHARED_PRINCIPAL_ID,
         clientInstanceId: peerId,
@@ -1587,20 +1346,22 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     };
   }
   let viewSeq = 0;
-  /** Each route handle's shared session, so a caller can name it stale. */
   const sources = new WeakMap<object, ElectronDaemonSession<C>>();
-  /** Sessions a replacing get opened after an adoption. */
-  const refreshed = new WeakSet<ElectronDaemonSession<C>>();
-  /** Each shared session's in-flight route calls, by that route's lifetime. */
+  const refreshedOnItsConnection = ({
+    refreshedOn,
+    connection,
+  }: Entry): boolean => {
+    if (refreshedOn === undefined) return false;
+    const current = connection();
+    return current === null || refreshedOn === current;
+  };
   const calls = new WeakMap<
     ElectronDaemonSession<C>,
     Set<{ readonly life: AbortSignal }>
   >();
   const busy = (session: ElectronDaemonSession<C>): boolean =>
     Array.from(calls.get(session) ?? []).some(({ life }) => !life.aborted);
-  /** Wakes waiting for a shared session to have no call in flight. */
   const idlers = new WeakMap<ElectronDaemonSession<C>, Set<() => void>>();
-  /** Wakes a shared session's waiters once no route call is in flight. */
   const settle = (session: ElectronDaemonSession<C>): void => {
     if (!busy(session))
       for (const wake of Array.from(idlers.get(session) ?? [])) wake();
@@ -1609,11 +1370,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     ElectronDaemonSession<C>,
     WeakMap<AbortSignal, Map<string, ElectronDaemonSession<C>>>
   >();
-  /**
-   * One route's handle on a shared session. Its signal and calls end with
-   * the route's own owner, and its close detaches it and drops its lease
-   * registrations; neither ever closes the shared socket other routes use.
-   */
   function view(
     session: ElectronDaemonSession<C>,
     { id, owner }: NonNullable<Routed['route']>,
@@ -1634,10 +1390,8 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     if (cached) return cached;
     const closed = (): CanopyClientError =>
       failure('cancelled', 'Desktop connection owner is closed.');
-    // An owner that ended while the shared session was set up gets no handle.
     if (owner.aborted) throw closed();
     const token = (viewSeq += 1);
-    // The route's own lifetime: its owner, or a close of this handle.
     const routeLife = new AbortController();
     const life = routeLife.signal;
     const removals = new Set<() => void>();
@@ -1646,22 +1400,17 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       owner.removeEventListener('abort', end);
       session.signal.removeEventListener('abort', forget);
       if (!life.aborted) routeLife.abort();
-      // Its unanswered calls stop counting as busy now, not when they settle.
       settle(session);
       for (const remove of Array.from(removals)) remove();
       for (const stream of Array.from(streams)) {
         streams.delete(stream);
         try {
           stream.close();
-        } catch {
-          // Closing a route's stream never fails another route.
-        }
+        } catch {}
       }
       if (byId?.get(id) === handle) byId.delete(id);
     };
-    // The shared session ending drops this handle and its owner listener.
     const forget = (): void => end();
-    // A session that already ended gets no handle: its own typed reason.
     if (session.signal.aborted) {
       const reason =
         session.signal.reason instanceof CanopyClientError
@@ -1671,7 +1420,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     }
     owner.addEventListener('abort', end, { once: true });
     session.signal.addEventListener('abort', forget, { once: true });
-    /** A stream the route opened: closed with the route, untracked on close. */
     const track = (answer: unknown): unknown => {
       if (!isClosable(answer)) return answer;
       const stream = answer;
@@ -1692,11 +1440,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
         },
       });
     };
-    /**
-     * A call's options with the route's lifetime joined to its signal, so the
-     * client abandons it when the route ends, and its frame listener muted
-     * from then on, frames delivered before the open answers included.
-     */
     const routeOptions = (options: unknown): Record<string, unknown> => {
       const given: Record<string, unknown> =
         typeof options === 'object' && options !== null ? { ...options } : {};
@@ -1710,7 +1453,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
         };
       return given;
     };
-    /** Every method ends with the route; `close` detaches only this route. */
     const fenceHandler = (signal?: AbortSignal): ProxyHandler<object> => ({
       get(inner, key): unknown {
         if (key === ROUTE_CLIENT_SOURCE) return inner;
@@ -1745,8 +1487,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
           };
           void result.then(done, done);
           const opens = key === 'openStream' || key === 'openChannel';
-          // An answer that lands after the route ended is not its answer,
-          // as a closed dedicated session's was not.
           return result.then((answer: unknown) => {
             if (opens) return track(answer);
             if (life.aborted) throw closed();
@@ -1773,7 +1513,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
         return routeFence(session.client);
       },
       lease: {
-        // Namespaced per route and owner handle: keys never replace another's.
         register: (key, issue) => {
           if (life.aborted) throw closed();
           const remove = session.lease.register(
@@ -1787,7 +1526,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
             removals.delete(removal);
             remove();
           };
-          // A replay can end the route before the remover is kept.
           if (life.aborted) removal();
           else removals.add(removal);
           return removal;
@@ -1799,7 +1537,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
           return session.lease.lease;
         },
       },
-      // Detaches only this route: the shared socket stays for the others.
       close: (): Promise<void> => {
         end();
         return Promise.resolve();
@@ -1817,23 +1554,20 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       const routed = route(raw, requester);
       if (routed.route?.owner.aborted) return cancelledRoute();
       const { caller, owner, lane } = routed;
+      const asked = attempts;
       return admit(
         caller,
-        () => observed(caller, get(caller, owner, getOptions, false, lane)),
+        () =>
+          observed(caller, get(caller, owner, getOptions, false, lane, asked)),
         lane,
       )
         .then((session) =>
           routed.route ? view(session, routed.route) : session,
         )
         .catch((error: unknown): never => {
-          // A requester that ended gets its cancellation, never a setup
-          // failure it could read as leave to fall back in process.
           if (requester.aborted) throw cancelledError();
-          // An attach failure that settles once recovery began is its refusal.
           if (hold() === 'recovery' && daemonUnreachableReason(error) !== null)
-            throw electronDaemonRefusal();
-          // A pool or session close during acquisition (not requester
-          // cancellation) proved nothing was forwarded.
+            throw refuse('held');
           if (
             error instanceof CanopyClientError &&
             error.payload.kind === 'cancelled' &&
@@ -1848,9 +1582,7 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       const session = (refused ?? sources.get(named)) as
         | ElectronDaemonSession<C>
         | undefined;
-      // Anything but a busy refusal or a route handle never reads as idle.
       if (!session || requester.aborted) return Promise.resolve(false);
-      // Already idle (its last call settled before this wait): no waiter.
       if (!busy(session)) return Promise.resolve(true);
       let wakes = idlers.get(session);
       if (!wakes) idlers.set(session, (wakes = new Set()));
@@ -1865,6 +1597,9 @@ export function createElectronDaemonConnectionService<C extends Connection>(
         requester.addEventListener('abort', wake, { once: true });
       });
     },
+    reconnect(needed): void {
+      for (const entry of Array.from(entries.values())) entry.reconnect(needed);
+    },
     acquire(raw, requester): Promise<ElectronDaemonAcquired<C>> {
       const routed = route(raw, requester);
       if (routed.route?.owner.aborted) return cancelledRoute();
@@ -1872,35 +1607,25 @@ export function createElectronDaemonConnectionService<C extends Connection>(
       return admit(
         caller,
         async () => {
-          if (hold() !== 'none') throw electronDaemonRefusal();
+          if (hold() !== 'none') throw refuse('held');
           const parsed = CanopyCallerDescriptorSchema.safeParse(caller);
           const key = parsed.success ? keyFor(parsed.data, lane) : '';
           const backoff = backoffs.get(key);
           const lifted =
             backoff !== undefined &&
             (backoff.reaches !== reaches || backoff.tries !== tries());
-          if (backoff && !lifted) throw electronDaemonRefusal();
+          if (backoff && !lifted) throw refuse('backoff');
           const before = entries.get(key);
           const session = await observed(
             caller,
             get(caller, owner, { reprobe: lifted }, true, lane),
           );
           const entry = entries.get(key);
-          // Checked again after the attach: a hold that started meanwhile, a
-          // lease reconnecting, or a failure a read recorded meanwhile on this
-          // session still refuses it. Only the backoff this call lifted clears.
           if (
             hold() !== 'none' ||
             !entry?.live() ||
             backoffs.get(key) !== backoff
           ) {
-            // A session this call opened is never handed out, and a hold
-            // refuses every pre-flight read: either one's lease and client go
-            // now, so nothing renews or reconnects under the owner's
-            // long-lived signal. A session handed out earlier that is only
-            // reconnecting stays with the callers already using it.
-            // A shared session other routes already use stays theirs: W5
-            // recovery fences and disposes it, never one route's refusal.
             if (
               entry &&
               (entry !== before || (hold() !== 'none' && !entry.shared))
@@ -1910,7 +1635,7 @@ export function createElectronDaemonConnectionService<C extends Connection>(
               if (entries.get(key) === entry) entries.delete(key);
               await closing;
             }
-            throw electronDaemonRefusal();
+            throw refuse('changed_while_connecting');
           }
           backoffs.delete(key);
           return {
@@ -1927,7 +1652,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
     dispose(): Promise<void> {
       disposed = true;
       sharedOwner.abort();
-      // Budget waiters end now; each refuses as cancelled after its loop.
       wakeRoomWaiters();
       if (sweeper !== undefined) clearInterval(sweeper);
       sweeper = undefined;
@@ -1937,8 +1661,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
         const closings = owned.map((entry) => entry.close());
         owned.forEach((entry) => void retire(entry));
         const outcomes = await Promise.allSettled(closings);
-        // Quiesce waits for every socket, swept and evicted ones included,
-        // within one more cleanup bound.
         let bound: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           Promise.all(Array.from(drains)),
@@ -1948,7 +1670,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
         ]);
         clearTimeout(bound);
         await Promise.allSettled(Array.from(admissions.values()));
-        // A cleanup that timed out still fails disposal, as before.
         const failed = outcomes.find(
           (outcome): outcome is PromiseRejectedResult =>
             outcome.status === 'rejected',
@@ -1960,7 +1681,6 @@ export function createElectronDaemonConnectionService<C extends Connection>(
   };
 }
 
-/** A session client a {@link createElectronDaemonRouteSessions} route can probe. */
 type RouteSessionClient = Connection & {
   readonly manifest: { has(kind: 'operations', name: string): boolean };
 };
@@ -1972,22 +1692,14 @@ interface RouteHandoverReattach<C extends RouteSessionClient> {
   readonly handoverState: RouteHandoverResult;
 }
 
-/** Everything a single-writer daemon route supplies to its shared session runner. */
 export interface ElectronDaemonRouteSessionOptions<
   C extends RouteSessionClient,
 > {
-  /** The route's operations; a session offering any of them serves the route. */
   readonly operations: readonly string[];
   readonly clientInstanceId: string;
   readonly grants: CanopyCallerDescriptor['grants'];
-  /** Whether this host routes to the daemon at all. */
   readonly selected: () => boolean;
-  /**
-   * The retryable outage refusal (kind `unavailable`); a busy shared socket's
-   * refusal comes as `cause`, for `idle()`.
-   */
   readonly unavailable: (cause?: unknown) => Error;
-  /** The adopted current-build daemon does not offer the operation. */
   readonly notOffered: () => Error;
   readonly connections: () => Pick<
     ElectronDaemonConnectionService<C>,
@@ -1997,7 +1709,6 @@ export interface ElectronDaemonRouteSessionOptions<
     readonly authorityId: string;
     readonly canonicalDataRoot: string;
   }>;
-  /** Whether the daemon's data root is this app's. */
   readonly sameDataRoot: (canonicalDataRoot: string) => Promise<boolean>;
   readonly health: {
     readonly isLatched: () => boolean;
@@ -2005,29 +1716,15 @@ export interface ElectronDaemonRouteSessionOptions<
     readonly noteFallback: (reason: BackgroundServiceUnreachableReason) => void;
   };
   readonly onLeaseActive: (listener: () => void) => () => void;
-  /** Bounded owner-credential adoption (`getDaemonOwnerSession({ reprobe: true })`). */
   readonly adoptOwner: () => Promise<unknown>;
-  /** Whether `identity` is an admitted surviving daemon of another build. */
   readonly isAnotherBuild: (identity: C['identity']) => boolean;
   readonly handoverBoundMs?: number;
   readonly rpcTimeoutMs?: number;
-  /**
-   * Operations whose wire contract declares `core.runtime.outcomeUnknown`:
-   * gives the daemon a bounded reply grace after `deadlineAt` and reports an
-   * unanswered post-dispatch timeout, disconnect, or lease loss as
-   * non-retryable `core.runtime.outcomeUnknown` instead of retryable
-   * `unavailable`.
-   */
   readonly outcomeUnknownOperations?: readonly string[];
   readonly deadlineReplyGraceMs?: number;
 }
 
 export interface ElectronDaemonRouteSessions<C extends RouteSessionClient> {
-  /**
-   * Sends one call on the route's shared session under a bounded acquisition
-   * and a `deadlineAt` the daemon enforces. Every outage, lease refusal or
-   * deadline answers `unavailable`; nothing runs in process.
-   */
   run<T>(
     operation: string,
     call: (
@@ -2038,7 +1735,6 @@ export interface ElectronDaemonRouteSessions<C extends RouteSessionClient> {
       },
     ) => Promise<T>,
   ): Promise<T>;
-  /** Incremented on each late owner adoption or lease recovery. */
   ownerAdoptedGeneration(): number;
   onOwnerAdopted(listener: () => void): () => void;
   setHandoverBoundMsForTests(ms: number): void;
@@ -2090,13 +1786,6 @@ async function waitUntilClockAtLeast(targetMs: number): Promise<void> {
   }
 }
 
-/**
- * One single-writer daemon route's main-process session (CAN-9905): an
- * ordinary desktop session reused across calls; when a surviving daemon does
- * not offer the route to it, one shared bounded owner handover and reprobe;
- * recovery notifications on late adoption or lease reacquisition; and a
- * per-call deadline the daemon checks before publishing a write.
- */
 export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
   options: ElectronDaemonRouteSessionOptions<C>,
 ): ElectronDaemonRouteSessions<C> {
@@ -2130,9 +1819,7 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
     for (const listener of Array.from(adoptedListeners)) {
       try {
         listener();
-      } catch {
-        // A listener never breaks the handover notification.
-      }
+      } catch {}
     }
   }
 
@@ -2166,8 +1853,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
     }
     const client = readLiveSessionClient(session);
     if (client === null || !offersRoute(client)) return;
-    // Activation is global. An unrelated lease becoming active after an
-    // RPC timeout or an ordinary renewal says nothing about this route.
     const leaseId = session.lease?.lease?.leaseId ?? null;
     if (client === latestOfferedClient && leaseId === latestOfferedLeaseId)
       return;
@@ -2182,22 +1867,15 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
     stopLeaseActiveListener = options.onLeaseActive(handleLeaseActive);
   }
 
-  /** Records the route's session; true when that notified a recovery. */
   function recordOfferedSession(
     entry: ElectronDaemonSession<C>,
     client: C,
   ): boolean {
     if (!offersRoute(client)) return false;
-    // An offer alone cannot establish recovery. Require an active lease
-    // and compare IDs because a renewal replaces the record in place.
     const leaseId =
       entry.lease?.state === 'active'
         ? (entry.lease.lease?.leaseId ?? null)
         : null;
-    // A replacement after a retryable failure (another session, or this
-    // session's client or lease replaced under it) is the route recovering
-    // (CAN-9910): its lease may have gone active before this record, so no
-    // later lease event would tell the listeners.
     const recovered =
       sawRetryableFailureSinceLeaseReady &&
       leaseId !== null &&
@@ -2234,12 +1912,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
       signal.addEventListener('abort', onAbort, { once: true });
     });
     try {
-      // Only reached after a live unprivileged attach, never when the daemon
-      // is unreachable. Trigger bounded owner-credential adoption so the
-      // single reprobe that follows can prove desktop peer identity against a
-      // surviving daemon. If adoption completes after the wait timed out,
-      // `onLateAdopted` reprobes and notifies listeners only once the adopted
-      // daemon actually advertises the route's operations.
       const handover: Promise<RouteHandoverResult> = options.adoptOwner().then(
         () => {
           if (timedOut && !signal.aborted) {
@@ -2260,8 +1932,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
     operation: Promise<T>,
     signal: AbortSignal,
   ): Promise<T> {
-    // Observe the rejection before any early throw so a stalled pre-RPC step
-    // that settles later never causes an unhandled rejection.
     void operation.catch(() => undefined);
     if (signal.aborted) {
       throw unavailable();
@@ -2313,12 +1983,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
       .catch(() => undefined);
   }
 
-  /**
-   * After a verified adoption, reprobe naming the stale shared sessions. If
-   * another route's call keeps the socket busy, the replacement is deferred
-   * until that session is idle, then made once; recovery is notified only once
-   * the fresh session offers the route. A route reset cancels the wait.
-   */
   let deferredRefresh: Promise<void> | null = null;
   function refreshAfterAdoption(
     caller: CanopyCallerDescriptor,
@@ -2336,9 +2000,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
             replacing,
           });
         } catch (error) {
-          // Only a busy refusal retries, once the session it named is idle,
-          // even if that read settled before this wait; never on an owner
-          // abort or any other cancellation.
           if (
             routeErrorPayload(error)?.kind !== 'cancelled' ||
             !(await connections.idle?.(error as object, currentOwner.signal))
@@ -2388,10 +2049,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
     }
     const currentOwner = owner;
     const pendingPreHandoverGets = Array.from(activeInitialGets);
-    // On a shared session, close only detaches this route and the socket
-    // keeps its pre-adoption handshake, so a reprobe after a verified
-    // adoption names the stale sessions for the connection service to
-    // replace with a fresh one. A failed claim changed no credential.
     const replacing: ElectronDaemonSession<C>[] = [staleEntry];
     const promise = (async (): Promise<RouteHandoverReattach<C>> => {
       await staleEntry.close().catch(() => undefined);
@@ -2406,9 +2063,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
       ) {
         throw unavailable();
       }
-      // Drain and close any unprivileged session that was already connecting
-      // before handover started so the post-adoption `reprobe: true` below is
-      // guaranteed to open a fresh handshake carrying the adopted peer proof.
       for (const pendingGet of pendingPreHandoverGets) {
         const preEntry = await pendingGet.catch(() => null);
         if (preEntry && preEntry !== staleEntry) {
@@ -2433,7 +2087,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
           !currentOwner.signal.aborted &&
           routeErrorPayload(error)?.kind === 'cancelled'
         ) {
-          // Busy shared session: replace once it is idle, then notify.
           if (handoverState === 'adopted')
             refreshAfterAdoption(caller, replacing, currentOwner);
           throw unavailable(error);
@@ -2449,8 +2102,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
       return { entry, handoverState };
     })();
     inFlightHandoverReattach = promise;
-    // Chain `.finally` onto `.catch` so a timed-out handover never creates a
-    // detached rejected promise and emits `unhandledRejection`.
     void promise
       .catch(() => undefined)
       .finally(() => {
@@ -2523,11 +2174,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
         if (joinOptions.closeIfUnoffered) {
           await shared.entry.close().catch(() => undefined);
         }
-        // Only report capability_unavailable (retry: never) when owner
-        // credential adoption succeeded against the current build's daemon; a
-        // transient claim failure or an admitted surviving older-build daemon
-        // stays retryable so queued callers and mounted renderers recover once
-        // the current daemon takes over.
         if (
           shared.handoverState !== 'adopted' ||
           options.isAnotherBuild(sharedClient.identity)
@@ -2539,17 +2185,10 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
       recordOfferedSession(shared.entry, sharedClient);
       return sharedClient;
     };
-    // If another caller of this route is already performing owner handover and
-    // reattachment, share that single handover instead of starting a
-    // concurrent pre-adoption ordinary connection that would pollute the
-    // connection cache.
     if (inFlightHandoverReattach !== null) {
       return joinActiveHandover(inFlightHandoverReattach);
     }
     let entry: ElectronDaemonSession<C>;
-    // Pass the stable route-lifetime `owner.signal` to `connections.get()` so
-    // overlapping requests reuse one shared session instead of closing each
-    // other's connection, while bounding this caller's wait on `signal`.
     const initialGet = options.connections().get(caller, owner.signal);
     activeInitialGets.add(initialGet);
     void initialGet
@@ -2561,10 +2200,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
       entry = await awaitWithAbortSignal(initialGet, signal);
     } catch (error) {
       if (signal.aborted && !currentOwner.signal.aborted) {
-        // If a slow initial lease/connection acquisition finishes AFTER this
-        // caller's per-call deadline and offers the operation, notify recovery
-        // listeners once so mounted renderers retry without ever broadcasting
-        // for a daemon that lacks the route.
         notifyIfOfferedLate(
           initialGet,
           (lateEntry) => lateEntry,
@@ -2583,10 +2218,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
     if (signal.aborted) {
       throw unavailable();
     }
-    // Recheck for an active handover BEFORE dereferencing `entry.client`: a
-    // sibling caller may have closed the shared unprivileged session right
-    // after `initialGet` resolved, which makes `entry.client` throw
-    // `cancelled`.
     if (inFlightHandoverReattach !== null) {
       return joinActiveHandover(inFlightHandoverReattach);
     }
@@ -2598,12 +2229,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
       throw unavailable();
     }
     if (!client.manifest.has('operations', operation)) {
-      // A reopened desktop can attach as an ordinary peer to a surviving
-      // daemon before owner handover adopts the peer credential. Share one
-      // handover + reprobe across concurrent callers, using the same bounded
-      // waiter + late-completion notifier for the starter and joiners, so no
-      // pre-adoption ordinary session survives into reprobe or silently drops
-      // recovery notifications when a delayed replacement lease completes.
       const replacement = await joinActiveHandover(
         startOrJoinHandoverReattach(caller, entry),
         { closeIfUnoffered: true },
@@ -2633,11 +2258,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
     if (!options.selected() || health.isLatched()) {
       throw unavailable();
     }
-    // Bound the pre-RPC acquisition phase (host context, dataRoot
-    // verification, connection setup, and owner handover) so a stalled host
-    // or filesystem lookup cannot keep tracked writes open and block cleanup
-    // indefinitely. An expired acquisition rejects retryably without sending
-    // a late RPC.
     const acquireController = new AbortController();
     const unlinkAcquireOwner = linkOwnerAbort(acquireController);
     const acquireTimer = setTimeout(() => {
@@ -2702,10 +2322,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
         },
         cause,
       );
-    // Fire strictly after Date.now() >= localAbortAtMs on the shared host clock
-    // so when a daemon write times out, core-daemon's synchronous deadlineAt
-    // check before rename() has already fired and (for outcome-unknown
-    // operations) had a bounded reply grace window to deliver its verdict.
     const scheduleDeadline = (): void => {
       const remaining = localAbortAtMs - Date.now();
       if (remaining <= 0) {
@@ -2730,8 +2346,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
         metadata: { deadlineAt },
         signal: callController.signal,
       });
-      // Suppress unhandled rejection if the bounded deadline wins the race
-      // while a wedged transport settles later.
       void rpcPromise.catch(() => undefined);
       return await Promise.race([rpcPromise, abortPromise]);
     } catch (error) {
@@ -2750,8 +2364,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
         if (!owner.signal.aborted) {
           await waitUntilClockAtLeast(deadlineAtMs);
         }
-        // The daemon's own pre-submit verdict: nothing was written, so keep
-        // its retry directive rather than inferring an unknown outcome.
         throw new CanopyOperationError(
           {
             kind: 'deadline_exceeded',
@@ -2772,10 +2384,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
         throw unavailable();
       }
       if (!session.signal.aborted && isLeaseRefusal(error)) {
-        // A daemon-confirmed lease refusal on an open socket is an
-        // authoritative pre-submit answer (post-submit lease loss on
-        // outcome-unknown operations arrives as `core.runtime.outcomeUnknown`
-        // above), so it stays retryable instead of turning into unknown outcome.
         sawRetryableFailureSinceLeaseReady = true;
         throw unavailable();
       }
@@ -2800,10 +2408,6 @@ export function createElectronDaemonRouteSessions<C extends RouteSessionClient>(
         throw unavailable();
       }
       if (isLeaseRefusal(wrapped)) {
-        // A lease refusal is the daemon's authoritative pre-admission answer:
-        // the call never reached dispatch, so it stays retryable. Lease loss
-        // after a write was submitted arrives as the daemon's own
-        // `core.runtime.outcomeUnknown` and is rethrown above.
         sawRetryableFailureSinceLeaseReady = true;
         throw unavailable();
       }

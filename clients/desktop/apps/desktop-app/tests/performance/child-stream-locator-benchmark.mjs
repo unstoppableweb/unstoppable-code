@@ -120,7 +120,6 @@ async function trial(layout, run) {
         throw Error('locator mismatch');
       parsedRows += 1;
     } else {
-      // One compact ID-to-bucket map plus physical checkpoints bounds the scan.
       const bucket = sparse.buckets[hash(entry.id)];
       const base = bucket * STRIDE;
       let cursor = sparse.checkpoints[bucket];

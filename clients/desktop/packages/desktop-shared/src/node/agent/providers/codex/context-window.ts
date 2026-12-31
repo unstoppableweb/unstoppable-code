@@ -11,21 +11,10 @@ import {
 import { codexProviderHostPort } from '@canopy/core-runtime/node/agent/providers/codex';
 
 export interface CodexContextWindowResolution {
-  /** Undefined sends nothing, so Codex uses the model's own window. */
   config: CodexContextWindowThreadConfig | undefined;
-  /**
-   * False when the setting needed bounds that couldn't be read yet (the
-   * catalog was unknown or still loading), so a later turn should retry.
-   */
   resolved: boolean;
 }
 
-/**
- * The thread config for a chat's requested context window on the route its
- * thread actually runs. Nothing is sent for the model default, a route other
- * than native Codex or the account proxy, a model that can't change, or
- * bounds that couldn't be read.
- */
 export async function resolveCodexContextWindowConfig(
   setting: CodexContextWindowSetting | undefined,
   route: CodexSpeedRouteFacts,

@@ -29,14 +29,6 @@ export const VOICE_GRANTS = {
   write: 'core.voice.write',
 } as const;
 
-/**
- * `unsupported`: the host offers no voice features now.
- * `sourceUnavailable`: this build has no download location for the model.
- * `chatUnavailable`: voice mode's chat is gone, read-only or not a chat.
- * `agentUnavailable`: the voice agent's model can't answer now (signed
- * out with no other billing source, or refused by model policy).
- * `handoffNotFound`: no handoff by that id in this voice session.
- */
 export const VOICE_ERROR_CODES = [
   'core.voice.unsupported',
   'core.voice.sourceUnavailable',
@@ -111,12 +103,6 @@ export const VOICE_INSTRUCTION_DEFINITIONS = defineCanopyInstructionRegistry(
   },
 );
 
-/**
- * Voice mode's conversation (CAN-8468): the voice agent's turns, the
- * handoff after a yes, and the handed-off work's progress. A model call or a
- * send that may have committed is never replayed, so none of these is
- * idempotent.
- */
 export const VOICE_CONVERSATION_INSTRUCTION_DEFINITIONS =
   defineCanopyInstructionRegistry('core', {
     'core.voice.agent.reply': defineCanopyInstruction({

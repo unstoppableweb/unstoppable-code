@@ -23,12 +23,6 @@ import type { ElectronDaemonClient } from './electron-daemon-host';
 import { getDaemonOwnerSession } from './electron-daemon-owner';
 import { getDataDir, isSameDataRoot } from '../lib/paths';
 
-/**
- * Electron main's daemon access client for
- * `core.workspace.adhocMultiRepoJoinOptions.list` (CAN-9912).
- *
- * The desktop IPC and advisor reads share this route on all three platforms.
- */
 export const DAEMON_ADHOC_JOIN_OPTIONS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {

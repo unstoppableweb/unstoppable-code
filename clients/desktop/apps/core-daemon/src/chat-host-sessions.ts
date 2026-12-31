@@ -1,4 +1,9 @@
 import {
+  mayOpenWorkflowScope,
+  serveWorkflowScopes,
+  workflowScopeOpen,
+} from './chat-host-workflow-scopes';
+import {
   CanopyOperationError,
   canopyInvalidArgumentError,
   defineRuntimeModule,
@@ -8,6 +13,7 @@ import {
 import { validateChatScopeIds } from '@canopy/core-runtime/node/chat/host/workspace/chat-scope-paths';
 import type { ChatQueueService } from '@canopy/core-runtime/node/chat/queue/chat-queue-service';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import type { StoppedTurnResumeService } from '@canopy/core-runtime/node/chat/state/services/stopped-turn-resume-service';
 import { isValidId } from '@canopy/core-runtime/node/identifiers';
 import {
   evaluateStorageWrite,
@@ -16,6 +22,7 @@ import {
 import {
   CORE_CHAT_RESET_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_RETRY_INSTRUCTION_DEFINITIONS,
+  CORE_CHAT_TRANSIENT_RETRY_CANCEL_RESUME_REVISION,
   CORE_CHAT_RETRY_QUERY_DEFINITIONS,
   CORE_CHAT_SESSION_INSTRUCTION_DEFINITIONS,
   CORE_CHAT_SESSION_QUERY_DEFINITIONS,
@@ -37,31 +44,9 @@ import {
   createDaemonChatResetHandler,
   type DaemonChatResetCheckoutsSeam,
 } from './chat-host-reset';
+import { underOwnWorktreeId } from './chat-host-queue';
+import type { DaemonChatRunningTurnReader } from './chat-host-running-turn';
 import type { DaemonChatTurnRun } from './chat-turn-launch';
-
-/**
- * The daemon chat host's live session reads and controls (CAN-9199 B2-B):
- * `core.chat.sessions.active.list`, `core.chat.session.contextUsage.get`,
- * `core.chat.session.destroy`, `core.chat.transientRetry.snapshot.get` and
- * `core.chat.transientRetry.cancel`, and (CAN-9199 B3-E)
- * `core.chat.resetToPoint` over the same admission (`chat-host-reset.ts`).
- *
- * Live provider sessions belong to the agent host lane (CAN-9909 8-C C/D),
- * which composes `DaemonChatLiveSessions`. This build composes none, so a
- * session read or destroy runs every check Electron main runs and then
- * refuses `capability_unavailable` with `details.reason:
- * 'execution_uncomposed'`; nothing falls back to another host.
- *
- * Transient-error retries are scheduled only by daemon-hosted turns, so a
- * daemon without `DaemonChatTransientRetries` has none: its snapshot is empty
- * and a cancel finds nothing. No retry state is ever written to Electron's
- * `usage_limited_chats`.
- *
- * Every result is portable: fields are copied by name, so a host working
- * directory, executable path or raw provider error never reaches the wire.
- * Workflow assistant scopes are refused `permission_denied`; the writes need
- * the daemon to own chat storage, a desktop caller, and a writable scope.
- */
 
 export const DAEMON_CHAT_SESSION_OPERATIONS = [
   'core.chat.resetToPoint',
@@ -78,11 +63,6 @@ type ScopeKey = { readonly projectId: string; readonly worktreeId: string };
 export type DaemonChatSessionTarget = ScopeKey & { readonly chatId: string };
 type ContextUsage = CoreChatContextUsage;
 
-/**
- * The live provider sessions of daemon-hosted turns (CAN-9909 8-C C/D). Each
- * member is optional: an operation whose member is absent refuses
- * `execution_uncomposed`.
- */
 export interface DaemonChatLiveSessions {
   readonly listActiveSessions?: (scope: ScopeKey) => Promise<{
     readonly activeChatIds: readonly string[];
@@ -91,57 +71,52 @@ export interface DaemonChatLiveSessions {
   readonly getContextUsage?: (
     target: DaemonChatSessionTarget,
   ) => Promise<unknown>;
+  readonly unconfirmedUnderWay?: (target: DaemonChatSessionTarget) => boolean;
+  readonly launching?: (attemptRef: string) => boolean;
+  readonly keptWorkChats?: (scope: ScopeKey) => readonly string[];
+  readonly keptWorkRefusesClose?: (
+    target: DaemonChatSessionTarget,
+    autoArchive: boolean,
+  ) => boolean;
   readonly destroySession?: (
     target: DaemonChatSessionTarget,
   ) => Promise<{ readonly destroyed: boolean }>;
   readonly clearLiveApprovalMode?: (target: DaemonChatSessionTarget) => unknown;
-  /** Moves a live session to a new model before `chat.set_model` commits. */
   readonly syncModel?: (request: {
     readonly target: DaemonChatSessionTarget;
     readonly model: string | null;
     readonly providerType: string;
   }) => Promise<void>;
-  /**
-   * Applies an approval mode to a live session (`chat.set_approval_mode`).
-   * `lowering`: the chat's mode is about to be lowered, so a turn already
-   * stricter is left alone. `committed`: a lowered mode is saved, so the live
-   * turn is brought down to it, a turn already stricter is left alone, and a
-   * turn that cannot take it is stopped, never left looser.
-   */
   readonly setLiveApprovalMode?: (request: {
     readonly target: DaemonChatSessionTarget;
     readonly approvalMode: string;
     readonly lowering?: true;
-    /** Includes the write and resync, even when the change fails. */
     readonly changeSettled?: Promise<void>;
     readonly committed?: true;
   }) => Promise<void>;
-  /**
-   * For a run just recorded accepted: applies a stricter mode the chat
-   * committed while the run was starting, as `committed` above.
-   */
   readonly confirmLaunchedApproval?: (run: DaemonChatTurnRun) => Promise<void>;
-  /** Applies committed settings fields to a live session. */
   readonly syncSettings?: (request: {
     readonly target: DaemonChatSessionTarget;
     readonly fields: readonly string[];
   }) => Promise<void>;
 }
 
-/** The transient-error retries of daemon-hosted turns. */
 export interface DaemonChatTransientRetries {
   readonly snapshot: () => readonly CoreChatTransientRetryEntry[];
-  /** An authorized Stop of a daemon-dispatched provider turn, never a dismissal. */
   readonly stopDispatched?: (
     target: DaemonChatSessionTarget,
     expectedUserMessageId: string | undefined,
     context: CanopyHandlerContext,
   ) => Promise<boolean>;
-  /** Cancels one chat's retry; true when one was scheduled. */
   readonly cancel?: (
     target: DaemonChatSessionTarget & { readonly reason: string },
   ) => boolean | Promise<boolean>;
 }
+
+export type DaemonChatStopPressed = (
+  target: DaemonChatSessionTarget,
+  userMessageId: string | undefined,
+) => void;
 
 export interface DaemonChatSessionModuleOptions {
   readonly dataRoot: string;
@@ -149,16 +124,13 @@ export interface DaemonChatSessionModuleOptions {
   readonly getQueue: () => ChatQueueService | undefined;
   readonly liveSessions?: DaemonChatLiveSessions;
   readonly transientRetry?: DaemonChatTransientRetries;
-  /** The chat repository a reset reads and commits through. */
+  readonly runningTurn?: DaemonChatRunningTurnReader;
+  readonly resumes?: Pick<StoppedTurnResumeService, 'availableOffer'>;
+  readonly noteStopPressed?: DaemonChatStopPressed;
   readonly getRepository?: () => ChatStateV2Repository | undefined;
-  /** The worktree checkouts a reset restores (CAN-9909 D5c-R). */
   readonly resetCheckouts?: DaemonChatResetCheckoutsSeam;
   readonly now?: () => number;
   readonly onError?: (error: unknown, context: string) => void;
-  /**
-   * CAN-9199 CQ-2a: the host's admission around the composed module (scope
-   * deletion fences, scope-load recovery), as the queue module takes it.
-   */
   readonly admit?: (module: RuntimeModule) => RuntimeModule;
 }
 
@@ -183,7 +155,6 @@ function denied(message: string): CanopyOperationError {
   });
 }
 
-/** A workflow assistant or Pipeline Assistant chat scope: never retried. */
 export function isDaemonWorkflowChatScope(scope: ScopeKey): boolean {
   const worktree = scope.worktreeId.toLowerCase();
   return (
@@ -214,7 +185,6 @@ const isNumber = (value: unknown): boolean =>
 const isPlain = (value: unknown): boolean =>
   value !== undefined && JSON.stringify(value) !== undefined;
 
-/** A live session as the wire carries it: named fields only, never a host path. */
 function portableSession(session: object): CoreChatActiveSession | null {
   const fields = {
     ...pick<CoreChatActiveSession>(
@@ -299,6 +269,28 @@ function portableRetry(
   };
 }
 
+const RETRY_SNAPSHOT = 'core.chat.transientRetry.snapshot.get';
+const RETRY_CANCEL = 'core.chat.transientRetry.cancel';
+
+export function serveWorkflowRetries(module: RuntimeModule): RuntimeModule {
+  const { queries, instructions } = module.handlers;
+  const opened = serveWorkflowScopes(module, 'managed').handlers;
+  return {
+    ...module,
+    handlers: {
+      ...module.handlers,
+      queries: {
+        ...queries,
+        [RETRY_SNAPSHOT]: opened.queries[RETRY_SNAPSHOT],
+      },
+      instructions: {
+        ...instructions,
+        [RETRY_CANCEL]: opened.instructions[RETRY_CANCEL],
+      },
+    },
+  };
+}
+
 export function createDaemonChatSessionModule(
   options: DaemonChatSessionModuleOptions,
 ): RuntimeModule {
@@ -314,12 +306,11 @@ export function createDaemonChatSessionModule(
     } catch {
       throw canopyInvalidArgumentError('Invalid chat scope identifier.');
     }
-    if (isDaemonWorkflowChatScope(scope))
+    if (isDaemonWorkflowChatScope(scope) && !workflowScopeOpen(scope))
       throw denied('Workflow assistant chats are not managed here.');
     return scope;
   };
 
-  /** Scope id checks, workflow refusal and S11b confinement. */
   const confine = async (
     wire: { readonly workspaceId: string; readonly worktreeId: string },
     chatId?: string,
@@ -335,7 +326,6 @@ export function createDaemonChatSessionModule(
     return scope;
   };
 
-  /** A write's checks before any I/O: owner, desktop caller, writable scope. */
   const admitWrite = async (
     params: {
       readonly scope: { workspaceId: string; worktreeId: string };
@@ -375,7 +365,6 @@ export function createDaemonChatSessionModule(
       retry: { kind: 'same_request', delayMs: 1_000 },
     });
 
-  /** Runs a live session call; its failure never carries a host message. */
   const liveCall = async <T>(
     call: () => Promise<T>,
     message: string,
@@ -407,8 +396,6 @@ export function createDaemonChatSessionModule(
   const built = defineRuntimeModule({
     name: DAEMON_CHAT_SESSION_MODULE,
     plane: 'core',
-    // Each operation is keyed here and in the handlers below, so the agent
-    // host census (agent-host-namespaces.test.mjs) traces it to this module.
     definitions: {
       queries: {
         'core.chat.sessions.active.list':
@@ -470,12 +457,14 @@ export function createDaemonChatSessionModule(
           );
           return { usage: portableUsage(usage) };
         },
-        'core.chat.transientRetry.snapshot.get': (params) =>
+        'core.chat.transientRetry.snapshot.get': (params, context) =>
           Promise.resolve().then(() => {
             const scope = params.scope && scopeOf(params.scope);
+            const { grants } = context.caller;
             const entries = (options.transientRetry?.snapshot() ?? []).filter(
               (entry) =>
-                !isDaemonWorkflowChatScope(entry) &&
+                (!isDaemonWorkflowChatScope(entry) ||
+                  mayOpenWorkflowScope(entry, grants)) &&
                 (!scope ||
                   (entry.projectId === scope.projectId &&
                     entry.worktreeId === scope.worktreeId)),
@@ -491,14 +480,14 @@ export function createDaemonChatSessionModule(
             throw daemonChatExecutionUncomposed(
               'Live chat sessions are not composed on this daemon.',
             );
-          // Electron main's order: the retry, the live approval mode, the
-          // session, then the queue's turn gate so queued rows drain.
           await cancelRetry(target, 'destroy-session');
           const { destroyed } = await liveCall(async () => {
             await live.clearLiveApprovalMode?.(target);
             return destroy(target);
           }, 'The chat session could not be closed.');
-          options.getQueue()?.onTurnTerminal(target, 'cancelled');
+          options
+            .getQueue()
+            ?.onTurnTerminal(underOwnWorktreeId(target), 'cancelled');
           return { destroyed: destroyed === true };
         },
         'core.chat.transientRetry.cancel': async (params, context) => {
@@ -506,23 +495,62 @@ export function createDaemonChatSessionModule(
           if (!params.stop)
             return { cancelled: await cancelRetry(target, 'banner-dismiss') };
           if (!context.caller.grants.includes('core.chat.write'))
-            throw denied('A chat write grant is required to stop a retry.');
+            throw denied('A chat write grant is required to stop a turn.');
           const expected = params.stop.expectedUserMessageId;
           if (expected !== undefined && !isValidId(expected))
             throw canopyInvalidArgumentError(
               'Invalid retry message identifier.',
             );
-          const cancelled = await options.transientRetry?.stopDispatched?.(
-            target,
-            expected,
-            context,
+          options.noteStopPressed?.(target, expected);
+          const running = await liveCall(
+            () =>
+              options.runningTurn?.(target, expected) ??
+              Promise.resolve(undefined),
+            'The running chat turn is unavailable.',
           );
-          return { cancelled: cancelled === true };
+          try {
+            if (expected === undefined) await cancelRetry(target, 'stop');
+            const cancelled = await options.transientRetry?.stopDispatched?.(
+              target,
+              expected,
+              context,
+            );
+            const answer = (
+              stopped: boolean,
+            ): {
+              cancelled: boolean;
+              resumableTurn?: { userMessageId: string };
+            } =>
+              stopped &&
+              params.revision ===
+                CORE_CHAT_TRANSIENT_RETRY_CANCEL_RESUME_REVISION &&
+              running !== undefined &&
+              options.resumes?.availableOffer(target) === running.messageId
+                ? {
+                    cancelled: true,
+                    resumableTurn: { userMessageId: running.messageId },
+                  }
+                : { cancelled: stopped };
+            if (cancelled === true || !running)
+              return answer(cancelled === true);
+            const stopped = await liveCall(
+              () => running.stop(context),
+              'The running chat turn could not be stopped.',
+            );
+            if (stopped) await cancelRetry(target, 'stop');
+            return answer(stopped);
+          } finally {
+            running?.release();
+          }
         },
         'core.chat.resetToPoint': async (params, context) =>
           reset(params, await admitWrite(params, context), context),
       },
       streams: {},
+    },
+    schemaRevisions: {
+      'core.chat.transientRetry.cancel':
+        CORE_CHAT_TRANSIENT_RETRY_CANCEL_RESUME_REVISION,
     },
   });
   return options.admit ? options.admit(built) : built;

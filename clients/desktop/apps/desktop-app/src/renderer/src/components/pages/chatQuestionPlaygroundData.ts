@@ -191,7 +191,6 @@ export const initialPlaygroundMachine: PlaygroundMachine = {
   events: ['Question requested'],
 };
 
-/** Local deterministic simulation. No timers, provider sessions or transport. */
 export function reduceQuestionPlayground(
   state: PlaygroundMachine,
   event: PlaygroundEvent,

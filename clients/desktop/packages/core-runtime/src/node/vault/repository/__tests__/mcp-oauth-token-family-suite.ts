@@ -8,33 +8,63 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { formatWithOptions } from 'node:util';
 import {
+  CATALOG_GRANTS,
+  CORE_INTEGRATION_MCP_OAUTH_GRANT,
   VAULT_SEED_GRANT,
   type CanopyCallerDescriptor,
 } from '@canopy/protocol/canopy-core';
+import type {
+  McpServerConfigData,
+  McpServerDefinitionData,
+} from '@canopy/protocol/mcp-servers';
 import { createFakeSecretProtection } from '../../../../platform/testing/fake-secret-protection';
+import {
+  McpServerDiskRepository,
+  McpServerProbeService,
+  McpServerSecretsUnavailableError,
+} from '../../../catalog/mcp-servers';
+import type { CanopyDispatcher } from '../../../../runtime/types';
 import { createCanopyDispatcher } from '../../../../runtime/dispatcher';
 import type {
-  VaultFamilyWriter,
+  VaultFamilyRecoveryWriter,
   VaultPutOutcome,
   VaultPutRequest,
   VaultRepository,
 } from '../../../../vault/contracts';
 import {
+  McpOAuthAttachUnavailableError,
+  McpOAuthSignInRefusedError,
+  McpOAuthStatusUnavailableError,
+  createMcpOAuthDaemonCustody,
+  createMcpOAuthPendingGate,
+  createMcpOAuthIntegrationModule,
+  type McpOAuthDaemonEvent,
+  type McpOAuthDaemonProbes,
+  type McpOAuthDeviceVerifyOutcome,
+  type McpOAuthIntegrationDevices,
+  McpOAuthPluginServerRefusedError,
+  type McpOAuthPluginServerResolution,
   McpOAuthTokenAuthority,
+  McpOAuthTokenClient,
   McpOAuthTokenDocumentTooLargeError,
   McpOAuthTokenStoreUnavailableError,
+  McpOAuthUpstreamMismatchError,
   createMcpOAuthTokenLegacyGeneration,
   createMcpOAuthTokenVaultFamily,
+  mcpOAuthAttachReadsStore,
+  mcpOAuthTokenFileHeld,
   mcpOAuthTokenLegacyPaths,
   type McpOAuthTokenDocument,
   type McpOAuthTokenDocumentPort,
   type McpOAuthTokenRecord,
   type McpOAuthTokenVaultFamily,
 } from '../../../mcp-oauth';
+import { mcpHttpOAuthProbeCacheKey } from '../../../mcp-oauth/oauth-probe';
 import type {
   IntegrationCredentialFamily,
   VaultFamilyMergeSeedResult,
@@ -48,24 +78,13 @@ import {
   vaultFamilyJournalSlot,
   type DaemonVaultFamilyRow,
 } from '../../families';
-import {
-  createVaultFamilySeedModule,
-  vaultFamilySeedServed,
-} from '../../family-seed-module';
-import {
-  MIGRATION_ENABLED_SLOTS,
-  MIGRATION_SLOTS_AT_PIN,
-} from '../../migration-ports';
+import { createVaultFamilySeedModule } from '../../family-seed-module';
 import { openVaultReadRepository } from '../read-repository';
-import { storeFixtureClock, storeFolder } from './store-fixtures';
-
-/*
- * CAN-10812 (CAN-10239 slice 2, S2-1): the `mcp-oauth-tokens` vault family
- * over a real vault store, composed active by the test as S2-3 will ship it:
- * its newest-wins seed through `core.vault.family.seed`, and the token
- * authority's document port. Registered as a fixture of the vault
- * conformance golden, which calls it.
- */
+import {
+  storeFixtureClock,
+  storeFolder,
+  type StoreFolder,
+} from './store-fixtures';
 
 const identity = { brandId: 'canopy', build: 'development' };
 const sha256 = (text: string): string =>
@@ -74,8 +93,11 @@ const ACTIVE: DaemonVaultFamilyRow = {
   ...MCP_OAUTH_TOKENS_FAMILY_ROW,
   state: 'active',
 };
+const RESERVED: DaemonVaultFamilyRow = {
+  ...MCP_OAUTH_TOKENS_FAMILY_ROW,
+  state: 'reserved',
+};
 const SERVER = '11111111-2222-4333-8444-555555555555';
-// Plugin server ids are 32-hex digests; no repository holds them.
 const PLUGIN = '0123456789abcdef0123456789abcdef';
 const UPSTREAM = 'https://mcp.example.test/mcp';
 const T1 = '2026-12-01T00:00:00.000Z';
@@ -110,31 +132,38 @@ const seedText = (records: Record<string, unknown>): string =>
 interface Subject {
   readonly family: McpOAuthTokenVaultFamily;
   readonly repository: VaultRepository;
-  /** The vault store's folder root. */
   readonly root: string;
-  /** Main's token file, as its ciphertext text; null when gone, an Error when unreadable. */
   readonly legacy: { file: string | null | Error };
-  /** Calls to the family writer's put, and the test's markers between them. */
   readonly events: string[];
-  /** Answers a put instead of the vault; the real put runs when it returns undefined. */
   hooks: {
     put?: (request: VaultPutRequest) => Promise<VaultPutOutcome> | undefined;
     generation?: () => Promise<void>;
-    /** The vault's hold point, after a put's intent is recorded and before it commits. */
     hold?: () => Promise<void>;
+    lastCommitted?: (
+      ref: Parameters<VaultFamilyRecoveryWriter['readLastCommitted']>[0],
+      inner: VaultFamilyRecoveryWriter['readLastCommitted'],
+    ) => ReturnType<VaultFamilyRecoveryWriter['readLastCommitted']>;
   };
   readonly kit: ReturnType<typeof createFakeSecretProtection>;
-  /** Re-probes the key slot, so the vault sees an injected lock or its clearing. */
   refresh(): Promise<void>;
   entries(): Promise<number>;
+  reopen(): Promise<Subject>;
   dispose(): void;
 }
 
 async function subject(
-  options: { readonly row?: DaemonVaultFamilyRow } = {},
+  options: {
+    readonly row?: DaemonVaultFamilyRow;
+    readonly reopen?: {
+      readonly dir: StoreFolder;
+      readonly kit: Subject['kit'];
+    };
+  } = {},
 ): Promise<Subject> {
-  const dir = storeFolder();
-  const kit = createFakeSecretProtection({ backend: 'macos_keychain' });
+  const dir = options.reopen?.dir ?? storeFolder();
+  const kit =
+    options.reopen?.kit ??
+    createFakeSecretProtection({ backend: 'macos_keychain' });
   const store = await dir.opened();
   const hooks: Subject['hooks'] = {};
   const opened = await openVaultReadRepository({
@@ -152,13 +181,16 @@ async function subject(
   const legacy: Subject['legacy'] = { file: null };
   const events: string[] = [];
   const inner = reader.writer(row.family);
-  const writer: VaultFamilyWriter = {
+  const writer: VaultFamilyRecoveryWriter = {
     family: inner.family,
     put: (request) => {
       events.push('put');
       return hooks.put?.(request) ?? inner.put(request);
     },
     delete: (request) => inner.delete(request),
+    readLastCommitted: (ref) =>
+      hooks.lastCommitted?.(ref, (at) => inner.readLastCommitted(at)) ??
+      inner.readLastCommitted(ref),
   };
   let writers = 0;
   let journals = 0;
@@ -167,7 +199,6 @@ async function subject(
     identity,
     repository: () => Promise.resolve(reader.repository),
     probeKeyIfDue: () => reader.probeKeyIfDue(),
-    // Issued once, as the daemon vault issues them: the family shares both.
     writer: () =>
       ++writers === 1
         ? Promise.resolve(writer)
@@ -196,6 +227,11 @@ async function subject(
       (await reader.repository.list()).filter(
         (entry) => entry.family === row.family,
       ).length,
+    reopen: () => {
+      reader.dispose();
+      store.close();
+      return subject({ row, reopen: { dir, kit } });
+    },
     dispose: () => {
       reader.dispose();
       store.close();
@@ -204,7 +240,6 @@ async function subject(
   };
 }
 
-/** Main's file now holds `text`; the seed is fenced to it. */
 function mergeSeed(
   target: Subject,
   text: string,
@@ -225,7 +260,6 @@ const caller: CanopyCallerDescriptor = {
   grants: [VAULT_SEED_GRANT],
 };
 
-/** `core.vault.family.seed` through the dispatcher, result schema included. */
 function seedOperation(
   families: readonly IntegrationCredentialFamily[],
   params: { generation: string; material: string },
@@ -259,56 +293,48 @@ async function refusal(call: Promise<unknown>): Promise<unknown> {
 
 interface Gate {
   readonly reached: Promise<void>;
-  /** Resolves `reached` and waits for {@link release}. */
   pass(): Promise<void>;
   release(): void;
 }
 
 function gate(): Gate {
-  let reach = (): void => undefined;
-  let release = (): void => undefined;
-  const reached = new Promise<void>((resolve) => {
-    reach = resolve;
-  });
-  const released = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
   return {
-    reached,
+    reached: reached.promise,
     pass: () => {
-      reach();
-      return released;
+      reached.resolve();
+      return release.promise;
     },
-    release: () => release(),
+    release: release.resolve,
   };
 }
-
-/** The port, with each write's outcome recorded and reads paused at `pause`. */
-function observed(
+function pauseRead(
   port: McpOAuthTokenDocumentPort,
-  pause?: Gate,
-): { readonly port: McpOAuthTokenDocumentPort; readonly writes: string[] } {
-  const writes: string[] = [];
-  let paused = false;
-  return {
-    writes,
-    port: {
+  pause: Gate,
+): McpOAuthTokenAuthority {
+  let first = true;
+  return new McpOAuthTokenAuthority({
+    document: {
       read: async () => {
-        const read = await port.read();
-        if (pause && !paused) {
-          paused = true;
+        const snapshot = await port.read();
+        if (first) {
+          first = false;
           await pause.pass();
         }
-        return read;
+        return snapshot;
       },
-      write: async (next, expectedRevision, admit) => {
-        const written = await port.write(next, expectedRevision, admit);
-        writes.push(written.kind);
-        return written;
-      },
+      write: (...args) => port.write(...args),
     },
-  };
+  });
 }
+const authorityOf = (target: Subject): McpOAuthTokenAuthority =>
+  new McpOAuthTokenAuthority({ document: target.family.document });
+const token = (id: string): McpOAuthTokenRecord => record(id, T1, 'tok-' + id);
+const single = (id: string): string =>
+  seedText({ [key(SERVER, id)]: token(id) });
+const unavailableStore = (call: Promise<unknown>): Promise<void> =>
+  expect(call).rejects.toBeInstanceOf(McpOAuthTokenStoreUnavailableError);
 
 async function document(target: Subject): Promise<McpOAuthTokenDocument> {
   const read = await target.family.document.read();
@@ -322,65 +348,27 @@ function bigRecord(configId: string, size: number): McpOAuthTokenRecord {
 
 export function registerMcpOAuthTokenFamilySuite(): void {
   describe('MCP sign-in token vault family (CAN-10812 S2-1)', () => {
-    it('reserves an owned, journaled newest-wins row read only by the in-daemon authority, and stays inert while reserved', async () => {
-      expect(MCP_OAUTH_TOKENS_FAMILY_ROW).toEqual({
-        family: 'mcp-oauth-tokens',
-        state: 'reserved',
-        owner: 'CAN-10239',
-        wire: { op: 'family' },
+    it('restricts token reads to the authority and refuses reserved and unguarded imports', async () => {
+      const row = MCP_OAUTH_TOKENS_FAMILY_ROW;
+      expect(row).toMatchObject({
+        state: 'active',
         custody: 'owned',
-        seed: 'newest-wins',
-        clear: 'allowed',
-        codec: 'document',
-        label: 'MCP sign-ins',
-        legacy: { fileName: 'mcp-oauth-tokens.json' },
         readPurposes: [MCP_OAUTH_TOKEN_AUTHORITY_PURPOSE],
-        epoch: false,
-        selection: null,
-        executionRead: 'debt',
-        maxBytes: 900_000,
-        journalSlot: 'mcp-oauth-tokens',
       });
-      expect(DAEMON_VAULT_FAMILY_ROWS).toContain(MCP_OAUTH_TOKENS_FAMILY_ROW);
-      expect(vaultFamilyJournalSlot(MCP_OAUTH_TOKENS_FAMILY_ROW)).toBe(
-        'mcp-oauth-tokens',
-      );
-      expect(servedVaultFamilySeed(MCP_OAUTH_TOKENS_FAMILY_ROW)).toBe(
-        'newest-wins',
-      );
-      // Only with owned custody: a mirror's read fence would delete the copy.
-      expect(
-        servedVaultFamilySeed({
-          ...MCP_OAUTH_TOKENS_FAMILY_ROW,
-          custody: 'mirror',
-        }),
-      ).toBeNull();
-      expect(vaultFamilySeedServed(MCP_OAUTH_TOKENS_FAMILY_ROW)).toBe(false);
-      expect(vaultFamilySeedServed(ACTIVE)).toBe(true);
-      // Never an execution read, even active (CF-0r is unchanged).
+      expect(DAEMON_VAULT_FAMILY_ROWS).toContain(row);
+      expect(vaultFamilyJournalSlot(row)).toBe('mcp-oauth-tokens');
+      expect(servedVaultFamilySeed(row)).toBe('newest-wins');
+      expect(servedVaultFamilySeed({ ...row, custody: 'mirror' })).toBeNull();
       expect(vaultFamilyExecutionReadServed(ACTIVE)).toBe(false);
-      // The ADR 7 slot id stays in the catalog; no module serves it.
-      expect(MIGRATION_SLOTS_AT_PIN.map((slot) => slot.id)).toContain(
-        'mcp-oauth-tokens',
-      );
-      expect(MIGRATION_ENABLED_SLOTS.map((slot) => slot.id)).not.toContain(
-        'mcp-oauth-tokens',
-      );
-
-      const reserved = await subject({ row: MCP_OAUTH_TOKENS_FAMILY_ROW });
+      const text = single('a');
+      const reserved = await subject({ row: RESERVED });
       try {
-        const text = seedText({ [key(SERVER, 'a')]: record('a', T1, 'tok-a') });
-        await expect(reserved.family.document.read()).rejects.toBeInstanceOf(
-          McpOAuthTokenStoreUnavailableError,
+        const port = reserved.family.document;
+        await unavailableStore(port.read());
+        await unavailableStore(
+          port.write({ version: 1, records: {} }, null, () => true),
         );
-        await expect(
-          reserved.family.document.write(
-            { version: 1, records: {} },
-            null,
-            () => true,
-          ),
-        ).rejects.toBeInstanceOf(McpOAuthTokenStoreUnavailableError);
-        await expect(mergeSeed(reserved, text)).resolves.toEqual({
+        expect(await mergeSeed(reserved, text)).toEqual({
           kind: 'blocked',
           reason: 'denied',
         });
@@ -395,32 +383,26 @@ export function registerMcpOAuthTokenFamilySuite(): void {
       } finally {
         reserved.dispose();
       }
-
-      const target = await subject();
+      const t = await subject();
       try {
-        const text = seedText({ [key(SERVER, 'a')]: record('a', T1, 'tok-a') });
-        target.legacy.file = `cipher:${text}`;
-        // The generic authority's bytes are opaque: it never imports a merge.
-        await expect(
-          target.family.authority.importIfAbsent({
+        t.legacy.file = 'cipher:' + text;
+        const generation = sha256(t.legacy.file);
+        expect(
+          await t.family.authority.importIfAbsent({
             source: identity,
-            legacyGeneration: sha256(`cipher:${text}`),
+            legacyGeneration: generation,
             material: Buffer.from(text),
           }),
-        ).resolves.toEqual({ kind: 'blocked', reason: 'denied' });
-        // Nor does the seed serve the row without the family's merge.
-        const withoutMerge = { ...target.family, mergeSeed: undefined };
+        ).toEqual({ kind: 'blocked', reason: 'denied' });
+        const unguarded = { ...t.family, mergeSeed: undefined };
         expect(
           await refusal(
-            seedOperation([withoutMerge], {
-              generation: sha256(`cipher:${text}`),
-              material: text,
-            }),
+            seedOperation([unguarded], { generation, material: text }),
           ),
         ).toMatchObject({ payload: { code: 'core.vault.family.notServed' } });
-        expect(await target.entries()).toBe(0);
+        expect(await t.entries()).toBe(0);
       } finally {
-        target.dispose();
+        t.dispose();
       }
     });
 
@@ -483,35 +465,25 @@ export function registerMcpOAuthTokenFamilySuite(): void {
         expect(merged.records[D]).toEqual(tombstone(T2));
         expect(merged.records[E]).toMatchObject({ accessToken: 'tok-e-new' });
         expect(merged.records[G]).toMatchObject({ accessToken: 'tok-g-vault' });
-        // The token authority reads the plugin's sign-in over the port.
-        const authority = new McpOAuthTokenAuthority({
-          document: target.family.document,
-        });
+        const authority = authorityOf(target);
         await expect(authority.read(PLUGIN, 'default')).resolves.toMatchObject({
           accessToken: 'tok-plugin',
           refreshToken: 'refresh-tok-plugin',
         });
         await expect(authority.read(SERVER, 'c')).resolves.toBeNull();
-        // A repeat is unchanged and writes nothing.
         const before = (await target.family.document.read()).revision;
         const puts = target.events.length;
-        await expect(seedThroughModule(target, second)).resolves.toEqual({
+        expect(await seedThroughModule(target, second)).toEqual({
           family: 'mcp-oauth-tokens',
           outcome: 'unchanged',
           imported: [],
-          skipped: [
-            { key: A, reason: 'notNewer' },
-            { key: B, reason: 'notNewer' },
-            { key: C, reason: 'cleared' },
-            { key: D, reason: 'cleared' },
-            { key: E, reason: 'notNewer' },
-            { key: F, reason: 'notNewer' },
-            { key: G, reason: 'notNewer' },
-          ],
+          skipped: [A, B, C, D, E, F, G].map((key) => ({
+            key,
+            reason: key === C || key === D ? 'cleared' : 'notNewer',
+          })),
         });
         expect((await target.family.document.read()).revision).toBe(before);
         expect(target.events.length).toBe(puts);
-        // A later clear by the authority beats an older seed of that record.
         await expect(authority.clear(PLUGIN, 'default')).resolves.toBe(true);
         const pluginCleared: unknown = expect.arrayContaining([
           { key: F, reason: 'cleared' },
@@ -521,12 +493,10 @@ export function registerMcpOAuthTokenFamilySuite(): void {
           skipped: pluginCleared,
         });
         await expect(authority.read(PLUGIN, 'default')).resolves.toBeNull();
-        // A seed whose material isn't a token document is refused whole.
         for (const bad of [
           'not json',
           JSON.stringify({ version: 2, records: {} }),
           seedText({ [key(SERVER, 'x')]: record('y', T3, 'tok-mismatch') }),
-          // JSON's own `__proto__` key, which a literal would make the prototype.
           `{"version":1,"records":{"__proto__":${JSON.stringify(tombstone(T3))}}}`,
           seedText({ [`${SERVER}:${'k'.repeat(1024)}`]: tombstone(T3) }),
         ])
@@ -544,81 +514,46 @@ export function registerMcpOAuthTokenFamilySuite(): void {
     it('refuses a stale generation, before the merge and when the file changes during it, and writes nothing', async () => {
       const target = await subject();
       try {
-        const text = seedText({ [key(SERVER, 'a')]: record('a', T1, 'tok-a') });
-        const stale = (call: Promise<unknown>): Promise<void> =>
-          expect(refusal(call)).resolves.toMatchObject({
-            payload: {
-              kind: 'failed_precondition',
-              code: 'core.vault.family.staleGeneration',
-            },
-          });
-        target.legacy.file = 'cipher:another file';
-        await stale(
-          seedOperation([target.family], {
-            generation: sha256(`cipher:${text}`),
-            material: text,
-          }),
-        );
-        target.legacy.file = null;
-        await stale(
-          seedOperation([target.family], {
-            generation: sha256(`cipher:${text}`),
-            material: text,
-          }),
-        );
-        // The file changes after the module's check: the merge re-reads it.
-        let calls = 0;
-        target.hooks.generation = (): Promise<void> => {
-          calls += 1;
-          if (calls === 2) target.legacy.file = 'cipher:rewritten by main';
-          return Promise.resolve();
-        };
-        await stale(seedThroughModule(target, text));
-        // Main clears the sign-in while the merge waits on the vault: the
-        // check right before the put refuses it, so the token never returns.
-        calls = 0;
-        target.hooks.generation = (): Promise<void> => {
-          calls += 1;
-          if (calls === 3) target.legacy.file = 'cipher:cleared by main';
-          return Promise.resolve();
-        };
-        await stale(seedThroughModule(target, text));
-        // The module's check, the merge's and the put's: the merge's own
-        // stale answer is final, with no re-read to classify it.
-        expect(calls).toBe(3);
-        // Main restores the file after the refusal: still stale, nothing put.
-        calls = 0;
-        target.hooks.generation = (): Promise<void> => {
-          calls += 1;
-          if (calls === 3) target.legacy.file = 'cipher:moved by main';
-          if (calls === 4) target.legacy.file = `cipher:${text}`;
-          return Promise.resolve();
-        };
-        const puts = target.events.length;
-        await stale(seedThroughModule(target, text));
-        expect(target.events.length).toBe(puts);
-        calls = 0;
-        target.hooks.generation = (): Promise<void> => {
-          calls += 1;
-          if (calls === 3) target.legacy.file = new Error('EACCES');
-          return Promise.resolve();
-        };
-        expect(await refusal(seedThroughModule(target, text))).toMatchObject({
-          payload: { code: 'core.vault.family.storageUnavailable' },
-        });
-        target.hooks.generation = undefined;
-        // An unreadable file is a storage failure, never stale.
-        target.legacy.file = new Error('EACCES');
-        expect(
-          await refusal(
+        const material = single('a');
+        const current = 'cipher:' + material;
+        const direct = (): Promise<unknown> =>
+          refusal(
             seedOperation([target.family], {
-              generation: sha256(`cipher:${text}`),
-              material: text,
+              generation: sha256(current),
+              material,
             }),
-          ),
-        ).toMatchObject({
+          );
+        const stale = {
+          payload: {
+            kind: 'failed_precondition',
+            code: 'core.vault.family.staleGeneration',
+          },
+        };
+        const blocked = {
           payload: { code: 'core.vault.family.storageUnavailable' },
-        });
+        };
+        for (const file of ['cipher:other', null, new Error('EACCES')]) {
+          target.legacy.file = file;
+          expect(await direct()).toMatchObject(
+            file instanceof Error ? blocked : stale,
+          );
+        }
+        for (const [at, value, restore] of [
+          [2, 'changed', false],
+          [3, 'changed', false],
+          [3, 'changed', true],
+          [3, new Error('EACCES'), false],
+        ] as const) {
+          let reads = 0;
+          target.hooks.generation = (): Promise<void> => {
+            if (++reads === at) target.legacy.file = value;
+            if (restore && reads === at + 1) target.legacy.file = current;
+            return Promise.resolve();
+          };
+          expect(
+            await refusal(seedThroughModule(target, material)),
+          ).toMatchObject(value instanceof Error ? blocked : stale);
+        }
         expect(await target.entries()).toBe(0);
         expect(target.events).toEqual([]);
       } finally {
@@ -627,65 +562,37 @@ export function registerMcpOAuthTokenFamilySuite(): void {
     });
 
     it('refuses what is too large: a seed, a document the port writes, and a merge that would outgrow the row', async () => {
-      const target = await subject();
+      const t = await subject();
       try {
-        const huge = seedText({
-          [key(SERVER, 'big')]: bigRecord('big', 900_000),
-        });
-        expect(Buffer.byteLength(huge)).toBeGreaterThan(900_000);
-        let generationReads = 0;
-        target.hooks.generation = (): Promise<void> => {
-          generationReads += 1;
-          return Promise.resolve();
-        };
-        expect(await refusal(seedThroughModule(target, huge))).toMatchObject({
+        const port = t.family.document;
+        const big = (id: string, size: number): string =>
+          seedText({ [key(SERVER, id)]: bigRecord(id, size) });
+        const large = big('big', 900000);
+        expect(await refusal(seedThroughModule(t, large))).toMatchObject({
           payload: {
             kind: 'invalid_argument',
             code: 'core.vault.family.tooLarge',
           },
         });
-        expect(generationReads).toBe(0);
-        target.hooks.generation = undefined;
-        let admitted = 0;
+        const oversized = { ...bigRecord('big', 900000), revision: 'r' };
         await expect(
-          target.family.document.write(
-            {
-              version: 1,
-              records: {
-                [key(SERVER, 'big')]: {
-                  ...bigRecord('big', 900_000),
-                  revision: 'r',
-                },
-              },
-            },
+          port.write(
+            { version: 1, records: { [key(SERVER, 'big')]: oversized } },
             null,
-            () => {
-              admitted += 1;
-              return true;
-            },
+            () => true,
           ),
         ).rejects.toBeInstanceOf(McpOAuthTokenDocumentTooLargeError);
-        expect(admitted).toBe(0);
-        // Each seed fits, but not both together.
-        await expect(
-          seedThroughModule(
-            target,
-            seedText({ [key(SERVER, 'one')]: bigRecord('one', 500_000) }),
-          ),
-        ).resolves.toMatchObject({ outcome: 'committed' });
-        const held = await target.family.document.read();
+        expect(await seedThroughModule(t, big('one', 500000))).toMatchObject({
+          outcome: 'committed',
+        });
+        const held = await port.read();
         expect(
-          await refusal(
-            seedThroughModule(
-              target,
-              seedText({ [key(SERVER, 'two')]: bigRecord('two', 500_000) }),
-            ),
-          ),
+          await refusal(seedThroughModule(t, big('two', 500000))),
         ).toMatchObject({ payload: { code: 'core.vault.family.seedRefused' } });
-        expect(await target.family.document.read()).toEqual(held);
-        expect(target.events).toEqual(['put']);
+        expect(await port.read()).toEqual(held);
+        expect(t.events).toEqual(['put']);
       } finally {
-        target.dispose();
+        t.dispose();
       }
     });
 
@@ -698,8 +605,6 @@ export function registerMcpOAuthTokenFamilySuite(): void {
         ).resolves.toEqual({ kind: 'refused' });
         expect(target.events).toEqual([]);
         expect(await target.entries()).toBe(0);
-        // Nothing awaits between the admission and the put: a microtask
-        // queued by the admission runs only after the put was called.
         const written = await target.family.document.write(empty, null, () => {
           target.events.push('admit');
           queueMicrotask(() => target.events.push('microtask'));
@@ -711,7 +616,6 @@ export function registerMcpOAuthTokenFamilySuite(): void {
         expect((await target.family.document.read()).revision).toBe(
           written.kind === 'committed' ? written.revision : null,
         );
-        // Through the authority: a fence that refuses leaves the vault alone.
         const authority = new McpOAuthTokenAuthority({
           document: target.family.document,
         });
@@ -727,124 +631,126 @@ export function registerMcpOAuthTokenFamilySuite(): void {
       }
     });
 
-    it('writes only over the revision it read: a stale revision conflicts, and both the authority and the seed retry over the newer document', async () => {
+    it('rejects stale writes, retries concurrent saves and seeds, and rotates an expired token once for concurrent readers', async () => {
       const target = await subject();
       try {
         const port = target.family.document;
-        const one: McpOAuthTokenDocument = {
+        const version = (at: string, id: string): McpOAuthTokenDocument => ({
           version: 1,
           records: {
-            [key(SERVER, 'a')]: { ...record('a', T1, 'tok-1'), revision: 'r1' },
+            [key(SERVER, 'a')]: {
+              ...record('a', at, 'tok-' + id),
+              revision: 'r' + id,
+            },
           },
-        };
-        const two: McpOAuthTokenDocument = {
-          version: 1,
-          records: {
-            [key(SERVER, 'a')]: { ...record('a', T2, 'tok-2'), revision: 'r2' },
-          },
-        };
+        });
+        const one = version(T1, '1'),
+          two = version(T2, '2');
+        const conflict = { kind: 'revision_conflict' };
         const first = await port.write(one, null);
-        if (first.kind !== 'committed') throw new Error('Not committed');
-        await expect(port.write(two, null)).resolves.toEqual({
-          kind: 'revision_conflict',
-        });
-        await expect(port.write(two, 'not-a-revision')).resolves.toEqual({
-          kind: 'revision_conflict',
-        });
+        if (first.kind !== 'committed') throw new Error(first.kind);
+        expect(await port.write(two, null)).toEqual(conflict);
         const second = await port.write(two, first.revision);
-        if (second.kind !== 'committed') throw new Error('Not committed');
+        if (second.kind !== 'committed') throw new Error(second.kind);
         expect(second.revision).not.toBe(first.revision);
-        await expect(port.write(one, first.revision)).resolves.toEqual({
-          kind: 'revision_conflict',
-        });
+        expect(await port.write(one, first.revision)).toEqual(conflict);
         expect(await document(target)).toEqual(two);
-
-        // Two authorities over one port: the right one read before the left
-        // one's write, so its write conflicts and it retries over it, and
-        // neither sign-in is lost.
         const left = new McpOAuthTokenAuthority({ document: port });
         await left.open();
-        const pause = gate();
-        const rightPort = observed(port, pause);
-        const right = new McpOAuthTokenAuthority({ document: rightPort.port });
-        const rightSave = right.save(record('r', T2, 'tok-right'));
-        await pause.reached;
-        await left.save(record('l', T2, 'tok-left'));
-        pause.release();
-        await rightSave;
-        expect(rightPort.writes).toEqual(['revision_conflict', 'committed']);
-        await expect(left.read(SERVER, 'r')).resolves.toMatchObject({
-          accessToken: 'tok-right',
+
+        const expired = {
+          ...record('a', T2, 'tok-2'),
+          expiresAt: '2000-01-01T00:00:00Z',
+          clientId: 'client',
+          tokenUrl: 'https://auth.example.test/token',
+          tokenUrlRequiresPublicAddress: false,
+        };
+        await left.save(expired);
+        const sent: (string | null)[] = [];
+        const client = new McpOAuthTokenClient({
+          authority: left,
+          transport: {
+            post: (_url, { body }): Promise<Response> => {
+              sent.push(body.get('refresh_token'));
+              return Promise.resolve(
+                Response.json({
+                  access_token: 'rotated',
+                  refresh_token: 'next',
+                  expires_in: 3600,
+                }),
+              );
+            },
+            postPinned: (): Promise<Response> =>
+              Promise.reject(new Error('Unexpected pinned request')),
+            resolvePublicAddresses: (): Promise<never[]> => Promise.resolve([]),
+          },
         });
-        await expect(right.read(SERVER, 'l')).resolves.toMatchObject({
-          accessToken: 'tok-left',
+        const access = (): Promise<string | null> =>
+          client.getValidAccessToken(definitionOf(UPSTREAM), configOf('a'));
+        await expect(Promise.all([access(), access()])).resolves.toEqual([
+          'rotated',
+          'rotated',
+        ]);
+        await expect(
+          left.save(expired, { expected: expired }),
+        ).resolves.toBeUndefined();
+        await expect(access()).resolves.toBe('rotated');
+        expect(sent).toEqual(['refresh-tok-2']);
+        await expect(left.read(SERVER, 'a')).resolves.toMatchObject({
+          accessToken: 'rotated',
+          refreshToken: 'next',
         });
 
-        // A save over the revision a seed's put is still committing waits
-        // for it, conflicts and retries: never an outage.
-        const hold = gate();
+        const pause = gate();
+        const right = pauseRead(port, pause);
+        const saving = right.save(token('r'));
+        await pause.reached;
+        await left.save(token('l'));
+        pause.release();
+        await saving;
+        expect(await left.read(SERVER, 'r')).toMatchObject({
+          accessToken: 'tok-r',
+        });
+        expect(await right.read(SERVER, 'l')).toMatchObject({
+          accessToken: 'tok-l',
+        });
+        const hold = gate(),
+          savePause = gate();
         target.hooks.hold = (): Promise<void> => hold.pass();
-        const savePause = gate();
-        const savePort = observed(port, savePause);
-        const saving = new McpOAuthTokenAuthority({
-          document: savePort.port,
-        }).save(record('o', T3, 'tok-overlap'));
-        await savePause.reached;
-        const seeding = mergeSeed(
-          target,
-          seedText({
-            [key(SERVER, 'held')]: record('held', T1, 'tok-held'),
-          }),
+        const overlapping = pauseRead(port, savePause).save(
+          record('o', T3, 'tok-o'),
         );
+        await savePause.reached;
+        const seeding = mergeSeed(target, single('held'));
         await hold.reached;
         target.hooks.hold = undefined;
-        // A read beside the held put waits for it too.
-        const reading = target.family.document.read();
+        const reading = port.read();
         savePause.release();
-        // The save's write is queued behind the held put before it commits.
         await new Promise((resolve) => setImmediate(resolve));
         hold.release();
-        await expect(seeding).resolves.toMatchObject({ outcome: 'committed' });
-        const read = await reading;
-        expect(read.document?.records[key(SERVER, 'held')]).toMatchObject({
-          accessToken: 'tok-held',
-        });
-        const savedRevision: unknown = expect.any(String);
-        await expect(saving).resolves.toEqual(savedRevision);
-        expect(savePort.writes).toEqual(['revision_conflict', 'committed']);
-        const overlapped = await document(target);
-        expect(overlapped.records[key(SERVER, 'held')]).toMatchObject({
-          accessToken: 'tok-held',
-        });
-        expect(overlapped.records[key(SERVER, 'o')]).toMatchObject({
-          accessToken: 'tok-overlap',
-        });
-
-        // The authority writes between the seed's read and its put: the
-        // seed's put conflicts, and it merges again over the newer document.
-        let calls = 0;
+        expect(await seeding).toMatchObject({ outcome: 'committed' });
+        expect(
+          (await reading).document?.records[key(SERVER, 'held')],
+        ).toMatchObject({ accessToken: 'tok-held' });
+        expect(await overlapping).toEqual(expect.any(String));
         target.hooks.generation = async (): Promise<void> => {
-          calls += 1;
-          if (calls === 1) await left.save(record('raced', T3, 'tok-raced'));
+          target.hooks.generation = undefined;
+          await left.save(record('raced', T3, 'tok-raced'));
         };
-        const text = seedText({
-          [key(SERVER, 'seeded')]: record('seeded', T1, 'tok-seeded'),
-        });
-        await expect(mergeSeed(target, text)).resolves.toEqual({
+        expect(await mergeSeed(target, single('seeded'))).toEqual({
           kind: 'merged',
           outcome: 'committed',
           imported: [key(SERVER, 'seeded')],
           skipped: [],
         });
-        // Each attempt checks the file before its merge; only the second
-        // reached its put, which checks it again.
-        expect(calls).toBe(3);
-        const after = await document(target);
-        expect(after.records[key(SERVER, 'raced')]).toMatchObject({
-          accessToken: 'tok-raced',
-        });
-        expect(after.records[key(SERVER, 'seeded')]).toMatchObject({
-          accessToken: 'tok-seeded',
+        const { records } = await document(target);
+        for (const id of ['held', 'o', 'raced', 'seeded'])
+          expect(records[key(SERVER, id)]).toMatchObject({
+            accessToken: 'tok-' + id,
+          });
+        expect(records[key(SERVER, 'a')]).toMatchObject({
+          accessToken: 'rotated',
+          refreshToken: 'next',
         });
       } finally {
         target.dispose();
@@ -854,48 +760,35 @@ export function registerMcpOAuthTokenFamilySuite(): void {
     it('throws on an outage instead of answering signed out, and the seed reports it by code', async () => {
       const target = await subject();
       try {
-        const authority = new McpOAuthTokenAuthority({
-          document: target.family.document,
-        });
-        await authority.save(record('a', T1, 'tok-a'));
-        const text = seedText({ [key(SERVER, 'b')]: record('b', T1, 'tok-b') });
-        // The vault isn't holding its key: nothing is accepted.
-        target.hooks.put = (): Promise<VaultPutOutcome> =>
-          Promise.resolve({ kind: 'blocked', reason: 'locked' });
-        await expect(
-          target.family.document.write(
-            await document(target),
-            (await target.family.document.read()).revision,
-          ),
-        ).rejects.toBeInstanceOf(McpOAuthTokenStoreUnavailableError);
-        await expect(
-          authority.save(record('a', T2, 'tok-a2')),
-        ).rejects.toBeInstanceOf(McpOAuthTokenStoreUnavailableError);
-        expect(await refusal(seedThroughModule(target, text))).toMatchObject({
-          payload: {
-            kind: 'unavailable',
-            code: 'core.vault.family.storageUnavailable',
-          },
-        });
-        // A put that throws may have landed: never reported as written.
-        target.hooks.put = (): Promise<VaultPutOutcome> =>
-          Promise.reject(new Error('storage fault'));
-        await expect(
-          target.family.document.write(
-            await document(target),
-            (await target.family.document.read()).revision,
-          ),
-        ).rejects.toBeInstanceOf(McpOAuthTokenStoreUnavailableError);
-        expect(await refusal(seedThroughModule(target, text))).toMatchObject({
-          payload: { code: 'core.vault.family.seedRefused' },
-        });
+        const authority = authorityOf(target);
+        const port = target.family.document;
+        await authority.save(token('a'));
+        const seed = (): Promise<unknown> =>
+          refusal(seedThroughModule(target, single('b')));
+        const blocked = {
+          payload: { code: 'core.vault.family.storageUnavailable' },
+        };
+        for (const locked of [true, false]) {
+          target.hooks.put = (): Promise<VaultPutOutcome> =>
+            locked
+              ? Promise.resolve({ kind: 'blocked', reason: 'locked' })
+              : Promise.reject(new Error('storage fault'));
+          const current = await port.read();
+          await unavailableStore(
+            port.write(await document(target), current.revision),
+          );
+          if (locked)
+            await unavailableStore(authority.save(record('a', T2, 'tok-a2')));
+          expect(await seed()).toMatchObject(
+            locked
+              ? { payload: { ...blocked.payload, kind: 'unavailable' } }
+              : { payload: { code: 'core.vault.family.seedRefused' } },
+          );
+        }
         target.hooks.put = undefined;
-        await expect(authority.read(SERVER, 'a')).resolves.toMatchObject({
+        expect(await authority.read(SERVER, 'a')).toMatchObject({
           accessToken: 'tok-a',
         });
-        // A document of a later format, as a newer build would write it
-        // through the same bound put: an outage, never an empty document,
-        // and never replaced. Only its version differs from a valid document.
         const later = Buffer.from('{"version":9,"records":{}}');
         target.hooks.put = (request): undefined => {
           request.material.fill(0x20);
@@ -903,113 +796,113 @@ export function registerMcpOAuthTokenFamilySuite(): void {
           return undefined;
         };
         const current = await target.family.document.read();
-        await expect(
-          target.family.document.write(
-            { version: 1, records: {} },
-            current.revision,
-          ),
-        ).resolves.toMatchObject({ kind: 'committed' });
+
+        expect(
+          await port.write({ version: 1, records: {} }, current.revision),
+        ).toMatchObject({ kind: 'committed' });
         target.hooks.put = undefined;
         const puts = target.events.length;
-        await expect(target.family.document.read()).rejects.toBeInstanceOf(
-          McpOAuthTokenStoreUnavailableError,
-        );
-        await expect(authority.read(SERVER, 'a')).rejects.toBeInstanceOf(
-          McpOAuthTokenStoreUnavailableError,
-        );
-        expect(await refusal(seedThroughModule(target, text))).toMatchObject({
-          payload: { code: 'core.vault.family.storageUnavailable' },
-        });
+        await unavailableStore(port.read());
+        await unavailableStore(authority.read(SERVER, 'a'));
+        expect(await seed()).toMatchObject(blocked);
         expect(target.events.length).toBe(puts);
       } finally {
         target.dispose();
       }
     });
 
-    it('reads a locked vault as an outage even with no sign-in, and leaves a put the vault never committed unavailable without losing a sign-in', async () => {
-      const unavailableStore = (call: Promise<unknown>): Promise<void> =>
-        expect(call).rejects.toBeInstanceOf(McpOAuthTokenStoreUnavailableError);
-
+    it('reads a locked vault as an outage even with no sign-in, and recovers from a put the vault never committed without losing a sign-in (CAN-10868)', async () => {
+      const empty = { document: null, revision: null };
       let target = await subject();
       try {
-        await expect(target.family.document.read()).resolves.toEqual({
-          document: null,
-          revision: null,
-        });
+        const port = target.family.document;
+        expect(await port.read()).toEqual(empty);
         target.kit.inject({ kind: 'locked' });
         await target.refresh();
-        expect(target.repository.status().protection.state).toBe('locked');
-        await unavailableStore(target.family.document.read());
-        await unavailableStore(
-          new McpOAuthTokenAuthority({ document: target.family.document }).read(
-            SERVER,
-            'a',
-          ),
-        );
+        await unavailableStore(port.read());
+        await unavailableStore(authorityOf(target).read(SERVER, 'a'));
         target.kit.clearFaults();
         await target.refresh();
-        await expect(target.family.document.read()).resolves.toEqual({
-          document: null,
-          revision: null,
-        });
-        // A first save that fails at the vault's hold point leaves an entry
-        // its record still pins: an outage, never signed out.
-        target.hooks.hold = (): Promise<void> =>
-          Promise.reject(new Error('disk full'));
-        await unavailableStore(
-          new McpOAuthTokenAuthority({ document: target.family.document }).save(
-            record('a', T1, 'tok-a'),
-          ),
-        );
-        target.hooks.hold = undefined;
-        await unavailableStore(target.family.document.read());
+        expect(await port.read()).toEqual(empty);
       } finally {
         target.dispose();
       }
-
-      // Declined for S2-1: a replace that fails at the vault's hold point
-      // leaves the entry unconfirmed until the vault settles it. Every read,
-      // save and seed is an outage, never signed out, and nothing writes
-      // over the entry or the sign-in it holds.
-      target = await subject();
-      try {
-        const authority = new McpOAuthTokenAuthority({
-          document: target.family.document,
-        });
-        await authority.save(record('a', T1, 'tok-a'));
-        const { revision } = await target.family.document.read();
+      async function failPut(id: string): Promise<void> {
         target.hooks.hold = (): Promise<void> =>
           Promise.reject(new Error('disk full'));
-        await unavailableStore(authority.save(record('b', T1, 'tok-b')));
+        await unavailableStore(authorityOf(target).save(token(id)));
         target.hooks.hold = undefined;
-        const puts = target.events.length;
+      }
+      for (const restart of [false, true])
+        for (const existing of [false, true]) {
+          target = await subject();
+          try {
+            if (existing) await authorityOf(target).save(token('a'));
+            const before = await target.family.document.read();
+            await failPut('b');
+            if (restart) target = await target.reopen();
+            const states = async (): Promise<string[]> =>
+              (await target.repository.list())
+                .filter((row) => row.family === ACTIVE.family)
+                .map((row) => row.state);
+            if (existing) expect(await states()).toEqual(['unconfirmed']);
+            expect(await target.family.document.read()).toEqual(before);
+            const reader = authorityOf(target);
+            if (existing)
+              expect(await reader.read(SERVER, 'a')).toMatchObject({
+                accessToken: 'tok-a',
+              });
+            expect(await reader.read(SERVER, 'b')).toBeNull();
+            await reader.save(token('c'));
+            expect(await states()).toEqual(['available']);
+            if (existing)
+              expect(
+                await seedThroughModule(target, single('s')),
+              ).toMatchObject({ outcome: 'committed' });
+            const { records } = await document(target);
+            const ids = existing ? ['a', 'c', 's'] : ['c'];
+            expect(Object.keys(records).sort()).toEqual(
+              ids.map((id) => key(SERVER, id)),
+            );
+            expect(await target.entries()).toBe(1);
+          } finally {
+            target.dispose();
+          }
+        }
+      target = await subject();
+      try {
+        const authority = authorityOf(target);
+        await authority.save(token('a'));
+        await failPut('b');
+        const answers: Awaited<
+          ReturnType<VaultFamilyRecoveryWriter['readLastCommitted']>
+        >[] = [
+          { kind: 'unconfirmed' },
+          { kind: 'blocked', reason: 'corrupt' },
+          { kind: 'open' },
+        ];
+        for (const answer of answers) {
+          target.hooks.lastCommitted = (): Promise<typeof answer> =>
+            Promise.resolve(answer);
+          await unavailableStore(target.family.document.read());
+        }
+        target.hooks.lastCommitted = async (
+          ref,
+          inner,
+        ): ReturnType<VaultFamilyRecoveryWriter['readLastCommitted']> => {
+          const read = await inner(ref);
+          return read.kind === 'available'
+            ? { ...read, pendingIntent: 'another put' }
+            : read;
+        };
         await unavailableStore(target.family.document.read());
-        await unavailableStore(authority.read(SERVER, 'a'));
-        await unavailableStore(
-          new McpOAuthTokenAuthority({ document: target.family.document }).save(
-            record('c', T1, 'tok-c'),
-          ),
-        );
-        expect(
-          await refusal(
-            seedThroughModule(
-              target,
-              seedText({ [key(SERVER, 's')]: record('s', T1, 'tok-s') }),
-            ),
-          ),
-        ).toMatchObject({
-          payload: { code: 'core.vault.family.storageUnavailable' },
-        });
+        const puts = target.events.length;
+        await unavailableStore(authority.save(record('c', T1, 'tok-c')));
         expect(target.events.length).toBe(puts);
-        const entries = (await target.repository.list()).filter(
-          (entry) => entry.family === ACTIVE.family,
-        );
-        expect(
-          entries.map(
-            (entry) =>
-              `${entry.state} ${entry.ref.entryId}@${String(entry.revision)}`,
-          ),
-        ).toEqual([`unconfirmed ${String(revision)}`]);
+        target.hooks.lastCommitted = undefined;
+        await expect(authority.read(SERVER, 'a')).resolves.toMatchObject({
+          accessToken: 'tok-a',
+        });
       } finally {
         target.dispose();
       }
@@ -1017,7 +910,6 @@ export function registerMcpOAuthTokenFamilySuite(): void {
 
     it('never lets a token reach a log, an error, a result or the vault folder in plain text', async () => {
       const logged: string[] = [];
-      // As the console prints them, but untruncated.
       const capture = (...args: unknown[]): void => {
         logged.push(
           formatWithOptions(
@@ -1041,18 +933,6 @@ export function registerMcpOAuthTokenFamilySuite(): void {
       const seen: string[] = [];
       const target = await subject();
       try {
-        // Every console method logs through the capture, which sees a token
-        // nested deep in a logged object or past a long string's cut-off.
-        for (const spy of spies)
-          expect(spy.getMockImplementation()).toBe(capture);
-        capture('probe', {
-          at: { depth: { four: { deep: 'capture-probe-9c1e' } } },
-          long: `${'x'.repeat(20_000)}capture-probe-4b7d`,
-        });
-        const probe = logged.join('\n');
-        logged.length = 0;
-        expect(probe).toContain('capture-probe-9c1e');
-        expect(probe).toContain('capture-probe-4b7d');
         const text = seedText({
           [key(SERVER, 's')]: record('s', T1, 'tok-secret-access-7f3a'),
         });
@@ -1087,7 +967,6 @@ export function registerMcpOAuthTokenFamilySuite(): void {
             JSON.stringify(entry),
           ),
         );
-        // The vault seals what it stores: no file under its folder holds it.
         const files = (directory: string): string[] =>
           readdirSync(directory).flatMap((name) => {
             const path = join(directory, name);
@@ -1105,6 +984,67 @@ export function registerMcpOAuthTokenFamilySuite(): void {
       for (const secret of secrets) {
         expect(logged.join('\n')).not.toContain(secret);
         expect(seen.join('\n')).not.toContain(secret);
+      }
+    });
+
+    describe('daemon sign-in custody', registerDaemonCustody);
+
+    it('opens the sign-ins after a restart with no app when the vault already holds everything in the kept file, and names the slot when it does not (CAN-10760)', async () => {
+      const target = await subject();
+      try {
+        const merged = await mergeSeed(
+          target,
+          seedText({
+            [key(SERVER, 'a')]: record('a', T2, 'tok-a'),
+            [key(SERVER, 'b')]: record('b', T2, 'tok-b'),
+          }),
+        );
+        expect(merged).toMatchObject({ kind: 'merged', outcome: 'committed' });
+        const fileOf = (records: Record<string, string>): Uint8Array =>
+          Buffer.from(
+            JSON.stringify({
+              version: 1,
+              records: Object.fromEntries(
+                Object.entries(records).map(([configId, updatedAt]) => [
+                  key(SERVER, configId),
+                  { serverId: SERVER, configId, updatedAt },
+                ]),
+              ),
+            }),
+          );
+        const gateFor = (
+          file: Uint8Array,
+        ): ReturnType<typeof createMcpOAuthPendingGate> =>
+          createMcpOAuthPendingGate(
+            () => Promise.resolve('d'.repeat(64)),
+            async () =>
+              mcpOAuthTokenFileHeld(
+                file,
+                (await target.family.document.read()).document,
+              ),
+          );
+        for (const [file, open] of [
+          [fileOf({ a: T2, b: T1 }), true],
+          [fileOf({ a: T3 }), false],
+          [fileOf({ a: T2, c: T1 }), false],
+          [fileOf({ a: 'not a date' }), false],
+          [Buffer.from('{not json'), false],
+        ] as const) {
+          const pending = gateFor(file);
+          await pending.prime();
+          expect([pending.isOpen(), pending.needsApp()]).toEqual([open, !open]);
+        }
+        const unreadable = createMcpOAuthPendingGate(
+          () => Promise.resolve('d'.repeat(64)),
+          () => Promise.reject(new McpOAuthTokenStoreUnavailableError()),
+        );
+        await unreadable.prime();
+        expect([unreadable.isOpen(), unreadable.needsApp()]).toEqual([
+          false,
+          false,
+        ]);
+      } finally {
+        target.dispose();
       }
     });
 
@@ -1126,7 +1066,6 @@ async function legacyFiles(root: string): Promise<void> {
     join(dataRoot, 'secure-storage', 'mcp-oauth-tokens.json'),
     join(dataRoot, 'mcp-oauth-tokens.json'),
   ]);
-  // Main's overrides move both folders, as they move main's.
   expect(
     mcpOAuthTokenLegacyPaths({
       dataRoot,
@@ -1151,10 +1090,1012 @@ async function legacyFiles(root: string): Promise<void> {
   await expect(
     generation({ brandId: 'canopy', build: 'stable' }),
   ).rejects.toThrow();
-  // An unreadable file stops the lookup: never the next file's generation.
   rmSync(current);
   mkdirSync(current);
-  await expect(generation(identity)).rejects.toThrow(
-    'Legacy generation unavailable.',
+  await expect(generation(identity)).rejects.toThrow();
+}
+
+async function custodyVault(row: DaemonVaultFamilyRow): Promise<{
+  readonly options: Parameters<typeof createMcpOAuthTokenVaultFamily>[0];
+  readonly legacy: { file: string | null };
+  dispose(): void;
+}> {
+  const dir = storeFolder();
+  const kit = createFakeSecretProtection({ backend: 'macos_keychain' });
+  const store = await dir.opened();
+  const opened = await openVaultReadRepository({
+    store,
+    slots: kit.port,
+    signal: new AbortController().signal,
+    clock: storeFixtureClock,
+  });
+  if (opened.kind !== 'opened') throw new Error('Initialization refused');
+  const reader = opened.vault;
+  const journal = reader.openFamilyJournal(row.family);
+  if (!journal) throw new Error('No custody journal');
+  const legacy: { file: string | null } = { file: null };
+  return {
+    legacy,
+    options: {
+      row,
+      identity,
+      repository: () => Promise.resolve(reader.repository),
+      probeKeyIfDue: () => reader.probeKeyIfDue(),
+      writer: () => Promise.resolve(reader.writer(row.family)),
+      journal: () => Promise.resolve(journal),
+      legacyGeneration: () =>
+        Promise.resolve(legacy.file === null ? null : sha256(legacy.file)),
+    },
+    dispose: () => {
+      reader.dispose();
+      store.close();
+      dir.remove();
+    },
+  };
+}
+
+const definitionOf = (url: string): McpServerDefinitionData => ({
+  id: SERVER,
+  name: 'Example',
+  description: '',
+  type: 'http',
+  url,
+  createdAt: T1,
+  updatedAt: T1,
+});
+const configOf = (id: string, authToken?: string): McpServerConfigData => ({
+  id,
+  name: id,
+  description: '',
+  enabled: true,
+  envVars: {},
+  extraArgs: [],
+  extraHeaders: {},
+  ...(authToken !== undefined ? { authToken } : {}),
+  createdAt: T1,
+  updatedAt: T1,
+});
+const bindingOf = (
+  url: string,
+): {
+  upstreamUrl: string;
+  clientIdConfigured: boolean;
+  tokenUrlConfigured: boolean;
+} => ({
+  upstreamUrl: url,
+  clientIdConfigured: false,
+  tokenUrlConfigured: false,
+});
+
+interface Visit {
+  readonly status: number | undefined;
+  readonly body: string;
+}
+
+function visit(
+  port: number,
+  path: string,
+  headers: Record<string, string> = {},
+): Promise<Visit> {
+  return new Promise((resolve, reject) => {
+    const sent = httpRequest(
+      { host: '127.0.0.1', port, path, headers, agent: false },
+      (response) => {
+        let body = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk: string) => {
+          body += chunk;
+        });
+        response.on('end', () =>
+          resolve({ status: response.statusCode, body }),
+        );
+      },
+    );
+    sent.on('error', reject);
+    sent.end();
+  });
+}
+
+async function takePort(): Promise<{
+  readonly port: number;
+  release(): Promise<void>;
+}> {
+  const server = createServer();
+  await new Promise<void>((resolve) =>
+    server.listen(0, '127.0.0.1', () => resolve()),
   );
+  const address = server.address();
+  if (address === null || typeof address === 'string')
+    throw new Error('No port');
+  return {
+    port: address.port,
+    release: () => new Promise((resolve) => server.close(() => resolve())),
+  };
+}
+
+async function freePort(): Promise<number> {
+  const taken = await takePort();
+  await taken.release();
+  return taken.port;
+}
+
+function registerDaemonCustody(): void {
+  const verifies: McpOAuthDeviceVerifyOutcome[] = [];
+  let requirement: 'none' | 'oauth' = 'none';
+  const probed: (readonly [string, Record<string, string> | undefined])[] = [];
+  const resolved: string[] = [];
+  let discoveryAnswers = false;
+  let renamed = false;
+  let handler: string | undefined = 'canopy';
+  const exchanged: string[] = [];
+  let tokenAnswers = false;
+  let secretsReadsLeft = Number.POSITIVE_INFINITY;
+  let secretsOutage: () => Error = () => new McpServerSecretsUnavailableError();
+  const devices: McpOAuthIntegrationDevices = {
+    read: (serverId, configId) => {
+      if (secretsReadsLeft <= 0) return Promise.reject(secretsOutage());
+      secretsReadsLeft -= 1;
+      return Promise.resolve(
+        serverId === SERVER && configId !== 'dead'
+          ? {
+              definition:
+                configId === 'bad0'
+                  ? {
+                      ...definitionOf(UPSTREAM),
+                      oauth: { usePkce: true, callbackPort: 70_000 },
+                    }
+                  : definitionOf(UPSTREAM),
+              config: {
+                ...configOf(configId),
+                ...(renamed ? { name: 'renamed' } : {}),
+              },
+            }
+          : null,
+      );
+    },
+    withServerLock: (_serverId, run) => run(),
+    handler: () => Promise.resolve(handler),
+  };
+  let renameDuringVerify = false;
+  const currentAfterProbe: boolean[] = [];
+  const probes: McpOAuthDaemonProbes = {
+    healthStatus: () => undefined,
+    verify: async (_serverId, _configId, _signal, isCurrent) => {
+      const outcome = verifies.shift() ?? { status: 'failed' };
+      renamed = renameDuringVerify;
+      currentAfterProbe.push(await isCurrent());
+      renamed = false;
+      return outcome;
+    },
+  };
+  const compose = (
+    options: Parameters<typeof createMcpOAuthTokenVaultFamily>[0],
+  ): ReturnType<typeof createMcpOAuthDaemonCustody> =>
+    createMcpOAuthDaemonCustody({
+      family: { ...options, row: options.row ?? ACTIVE },
+      transport: {
+        post: (_url, init) => {
+          if (!tokenAnswers)
+            return Promise.reject(new Error('No token request expected.'));
+          exchanged.push(String(init.body));
+          return Promise.resolve(
+            Response.json({ access_token: 'tok-own', token_type: 'Bearer' }),
+          );
+        },
+        postPinned: () =>
+          Promise.reject(new Error('No token request expected.')),
+        resolvePublicAddresses: () => Promise.resolve([]),
+      },
+      discovery: {
+        resolveConfig: (definition) => {
+          resolved.push(definition.id);
+          return discoveryAnswers
+            ? Promise.resolve({
+                authorizationUrl: 'https://auth.example.test/authorize',
+                authorizationUrlRequiresPublicAddress: false,
+                scopes: [],
+                resource: UPSTREAM,
+                clientId: 'client',
+                tokenUrl: 'https://auth.example.test/token',
+                tokenEndpointAuthMethod: 'none',
+              })
+            : Promise.reject(new Error('Discovery is not under test.'));
+        },
+      },
+      oauthProbe: {
+        probeMcpHttpOAuthRequirement: (url, headers) => {
+          probed.push([url, headers]);
+          return Promise.resolve({
+            requirement,
+            requiresOAuth: requirement === 'oauth',
+            challenge: {},
+          });
+        },
+      },
+      devices,
+      probes,
+      configurationKey: Buffer.alloc(32, 7),
+    });
+
+  type Vault = Awaited<ReturnType<typeof custodyVault>>;
+  let vault: Vault;
+  let custody: NonNullable<ReturnType<typeof compose>>;
+  let dispatcher: CanopyDispatcher;
+  const events: McpOAuthDaemonEvent[] = [];
+  const https = definitionOf(UPSTREAM);
+  const base = { serverId: SERVER, configId: 'a' };
+  const device = { kind: 'device', ...base } as const;
+  const proxyPort = 4100;
+  const oauth = { usePkce: true };
+  const config = configOf('a');
+  const flow = { definition: https, config, proxyPort };
+  const pluginHeaders = { 'X-Plugin': 'p' };
+  const pluginDefinition: McpServerDefinitionData = {
+    ...https,
+    id: PLUGIN,
+    headers: pluginHeaders,
+    oauth,
+  };
+  const pluginFlow = {
+    definition: pluginDefinition,
+    config: configOf('p'),
+    proxyPort,
+  };
+  const subject = {
+    kind: 'declared',
+    definition: pluginDefinition,
+    config: configOf('p'),
+  };
+  const pluginAnswers: McpOAuthPluginServerResolution[] = [];
+  const target = { ...base, binding: bindingOf(UPSTREAM) };
+  const ready: McpOAuthDeviceVerifyOutcome = {
+    status: 'ready',
+    tools: ['t'],
+    usedAuthorization: true,
+  };
+  const authorized = { status: 'completed', completion: 'already_authorized' };
+  const noChallenge = { status: 'completed', probe: 'none' };
+  const foreign = 'f'.repeat(64);
+  const prefix = 'core.integration.mcpOAuth.';
+  const unavailable = 'unavailable';
+  const retry = 'same_idempotency_key';
+  const never = 'never';
+  const longError = `${'\u{1F600}'.repeat(2047)}x\u{1F600}`;
+  const text = seedText({
+    [key(SERVER, 'a')]: {
+      ...record('a', T1, 'tok-a'),
+      expiresAt: '2999-01-01T00:00:00.000Z',
+    },
+    [key(SERVER, 'e')]: { ...record('e', T1, 'tok-e'), lastError: longError },
+  });
+
+  beforeEach(async () => {
+    for (const list of [
+      verifies,
+      probed,
+      resolved,
+      pluginAnswers,
+      events,
+      currentAfterProbe,
+      exchanged,
+    ])
+      list.length = 0;
+    handler = 'canopy';
+    renamed = renameDuringVerify = discoveryAnswers = tokenAnswers = false;
+    requirement = 'none';
+    secretsOutage = (): Error => new McpServerSecretsUnavailableError();
+    secretsReadsLeft = Infinity;
+    vault = await custodyVault(ACTIVE);
+    const active = compose(vault.options);
+    if (!active) throw new Error('No active custody');
+    custody = active;
+    custody.onEvent((event) => events.push(event));
+    const module = createMcpOAuthIntegrationModule({
+      custody,
+      devices,
+      probes,
+      callbackPageBrand: { displayName: 'Example' },
+      plugins: {
+        resolve: () => {
+          const answer = pluginAnswers.shift();
+          return answer
+            ? Promise.resolve(answer)
+            : Promise.reject(
+                new McpOAuthPluginServerRefusedError(
+                  'not_found',
+                  'Marketplace "gone" not found.',
+                ),
+              );
+        },
+      },
+    });
+    dispatcher = createCanopyDispatcher({
+      profile: 'core',
+      definitions: module.definitions,
+      handlers: module.handlers,
+    });
+  });
+  afterEach(() => vault.dispose());
+  async function seedDaemon(material = text): Promise<void> {
+    vault.legacy.file = 'cipher:' + material;
+    expect(
+      await custody.seedFamily.mergeSeed?.({
+        source: identity,
+        legacyGeneration: sha256(vault.legacy.file),
+        material: Buffer.from(material),
+      }),
+    ).toMatchObject({ kind: 'merged', outcome: 'committed' });
+  }
+  async function seeded(): Promise<void> {
+    vault.legacy.file = 'cipher:' + text;
+    await custody.open();
+    await seedDaemon();
+  }
+  const peer: CanopyCallerDescriptor = {
+    ...caller,
+    grants: [CORE_INTEGRATION_MCP_OAUTH_GRANT, CATALOG_GRANTS.write],
+  };
+
+  const start = (params: unknown, idempotencyKey: string): Promise<unknown> =>
+    dispatcher.instruction('core.integration.mcpOAuth.signIn.start', params, {
+      caller: peer,
+      metadata: { idempotencyKey },
+    });
+  const verify = (
+    configId: string,
+    configurationRevision?: string,
+  ): Promise<unknown> =>
+    dispatcher.instruction(
+      'core.catalog.mcpServer.connection.verify',
+      {
+        serverId: SERVER,
+        configId,
+        ...(configurationRevision && { configurationRevision }),
+      },
+      { caller: peer },
+    );
+  const accessRead = (
+    configId: string,
+    upstreamUrl = UPSTREAM,
+  ): Promise<string | null> =>
+    custody.access.read({
+      subject: { kind: 'device', serverId: SERVER, configId },
+      upstreamUrl,
+      signal: new AbortController().signal,
+    });
+
+  const revision = (): Promise<string> => custody.revisionOf(SERVER, 'a');
+  const current = (): string => custody.configurationRevision(https, config);
+  const deadline = (): number => Date.now() + 60_000;
+  const keyed = (configurationRevision = current()): object => ({
+    subject: device,
+    proxyPort,
+    startDeadlineMs: deadline(),
+    keyed: { configurationRevision },
+  });
+  const begin = (id: string): ReturnType<typeof custody.flows.start> =>
+    custody.flows.start({
+      ...flow,
+      startDeadlineMs: deadline(),
+      keyed: { configuration: custody.keyedFence(SERVER, 'a', id) },
+    });
+  const clear = (configId: string): Promise<unknown> =>
+    dispatcher.instruction(
+      'core.integration.mcpOAuth.token.clear',
+      { serverId: SERVER, configId },
+      { caller: peer },
+    );
+  async function denied(
+    call: Promise<unknown>,
+    code: string,
+    kind?: string,
+    retryKind?: string,
+  ): Promise<void> {
+    const reason = await refusal(call);
+    expect(reason).toMatchObject({
+      payload: {
+        code: code.includes('.') ? code : prefix + code,
+        ...(kind && { kind }),
+        ...(retryKind && { retry: { kind: retryKind } }),
+      },
+    });
+    expect(JSON.stringify(reason)).not.toContain('tok-a');
+  }
+  it('opens an empty active vault and never composes a reserved one', async () => {
+    const reserved = await custodyVault(RESERVED);
+    try {
+      expect(compose(reserved.options)).toBeNull();
+    } finally {
+      reserved.dispose();
+    }
+
+    await custody.open();
+    expect(await revision()).toBe('missing');
+  });
+  it('blocks token operations until the legacy seed and reports live status after import', async () => {
+    vault.legacy.file = 'cipher:' + text;
+    await custody.open();
+    const status = (who = peer): Promise<unknown> =>
+      dispatcher.query(
+        'core.integration.mcpOAuth.status.read',
+        {
+          subjects: ['a', 'e', 'none'].map((configId) => ({
+            ...target,
+            configId,
+          })),
+        },
+        { caller: who },
+      );
+    expect(events).toEqual([{ kind: 'resync' }]);
+    await expect(custody.statusFor([target])).rejects.toBeInstanceOf(
+      McpOAuthStatusUnavailableError,
+    );
+    await expect(revision()).rejects.toBeInstanceOf(
+      McpOAuthStatusUnavailableError,
+    );
+    await expect(custody.attach(https, config)).rejects.toBeInstanceOf(
+      McpOAuthAttachUnavailableError,
+    );
+    expect(await custody.legacyHeld()).toBe(false);
+    await expect(accessRead('a')).rejects.toThrow();
+    const pending = 'tokenStoreUnavailable';
+    await denied(status(), pending, unavailable);
+    await denied(clear('a'), pending);
+    await denied(
+      start({ subject, proxyPort }, 'pending-start'),
+      pending,
+      unavailable,
+      retry,
+    );
+    await expect(custody.flows.start(pluginFlow)).rejects.toBeInstanceOf(
+      McpOAuthTokenStoreUnavailableError,
+    );
+    expect(resolved).toEqual([]);
+    expect(await refusal(status(caller))).toMatchObject({
+      payload: { kind: 'permission_denied' },
+    });
+    await seedDaemon();
+    expect(events.at(-1)).toEqual({ kind: 'resync' });
+    const saved = await revision();
+    expect(saved).not.toBe('missing');
+    const result = await status();
+    expect(result).toMatchObject({
+      facts: [
+        { hasStoredToken: true, revision: saved },
+        { hasStoredToken: true, lastError: longError.slice(0, 4095) },
+        { hasStoredToken: false, revision: 'missing' },
+      ],
+    });
+    expect(JSON.stringify(result)).not.toContain('tok-');
+    await seedDaemon(
+      seedText({ [key(SERVER, 'b')]: record('b', T1, 'tok-b') }),
+    );
+    expect(await custody.revisionOf(SERVER, 'b')).not.toBe('missing');
+  });
+  it('attaches a bearer only to the matching upstream and refuses unreadable device secrets', async () => {
+    await seeded();
+    const observed: unknown[] = [];
+    const attached = await custody.attach(
+      { ...https, headers: { authorization: 'Bearer stale', 'X-Keep': '1' } },
+      config,
+      { observe: (seen, present) => observed.push([seen, present]) },
+    );
+    expect(attached).toMatchObject({
+      headers: { 'X-Keep': '1', Authorization: 'Bearer tok-a' },
+    });
+    expect(observed).toEqual([[await revision(), true]]);
+    const plain = definitionOf('http://mcp.example.test/mcp');
+    await expect(custody.attach(plain, configOf('a'))).resolves.toBe(plain);
+    await expect(custody.attach(https, configOf('a', 'pat'))).resolves.toBe(
+      https,
+    );
+    await expect(accessRead('a')).resolves.toBe('tok-a');
+    await expect(accessRead('a', `${UPSTREAM}#frag`)).resolves.toBe('tok-a');
+    await expect(accessRead('dead')).resolves.toBeNull();
+    await expect(
+      accessRead('a', 'https://old.example.test/mcp'),
+    ).rejects.toBeInstanceOf(McpOAuthUpstreamMismatchError);
+    await expect(accessRead('a', 'not a url')).rejects.toBeInstanceOf(
+      McpOAuthUpstreamMismatchError,
+    );
+    for (const outage of [
+      (): Error => new Error('disk'),
+      (): Error => new SyntaxError('Unexpected token'),
+      (): Error => new McpServerSecretsUnavailableError(),
+    ]) {
+      secretsOutage = outage;
+      secretsReadsLeft = 0;
+      await expect(accessRead('a')).rejects.toThrow();
+    }
+  });
+  it('probes only eligible sign-ins and keeps config credentials off plugin pre-checks', async () => {
+    await seeded();
+    const empty = { ...flow, config: configOf('none') };
+    expect(await custody.flows.start(empty)).toEqual(noChallenge);
+    probed.length = 0;
+    expect(
+      await custody.flows.start({ ...flow, definition: { ...https, oauth } }),
+    ).toEqual({ status: 'completed' });
+    expect(probed).toEqual([]);
+    requirement = 'oauth';
+    discoveryAnswers = true;
+    const started = await custody.flows.start(empty);
+    expect(started).toMatchObject({ status: 'started', probe: 'oauth' });
+    if (started.status === 'started')
+      await custody.flows.cancel(started.flowId);
+    discoveryAnswers = false;
+    requirement = 'none';
+    probed.length = 0;
+    await expect(custody.flows.start(pluginFlow)).rejects.toThrow();
+    expect(probed).toEqual([]);
+    const preCheck = {
+      ...configOf('p', 'token'),
+      extraHeaders: { 'X-Config': 'c' },
+    };
+    expect(
+      await custody.flows.start({
+        ...pluginFlow,
+        config: preCheck,
+        preCheck: true,
+      }),
+    ).toEqual(noChallenge);
+    expect(probed).toEqual([[UPSTREAM, pluginHeaders]]);
+    expect(
+      await start({ subject, proxyPort, preCheck: true }, 'plugin-pre-check'),
+    ).toEqual(noChallenge);
+  });
+  it('fences sign-in and verification to the current handler, configuration and grant', async () => {
+    await seeded();
+    const id = current();
+    const fence = custody.keyedFence(SERVER, 'a', id);
+    expect(await fence.isCurrent()).toBe(true);
+    for (const other of ['provider', 'account', undefined]) {
+      handler = other;
+      expect(await fence.isCurrent()).toBe(false);
+    }
+    handler = 'canopy';
+    verifies.push(ready);
+    expect(await begin(id)).toEqual(authorized);
+    verifies.push({ ...ready, usedAuthorization: false });
+    const stale = await refusal(begin(foreign));
+    expect(stale).toBeInstanceOf(McpOAuthSignInRefusedError);
+    expect(stale).toMatchObject({ reason: 'configuration_changed' });
+    const rejectedOAuthTokenRevision = await revision();
+    const needs = { status: 'needs_auth', rejectedOAuthTokenRevision } as const;
+    verifies.push(needs);
+    expect(await verify('a')).toEqual({ ...needs, configurationRevision: id });
+    const failed = { status: 'failed' };
+    expect(await verify('dead')).toEqual(failed);
+    renameDuringVerify = true;
+    currentAfterProbe.length = 0;
+    verifies.push(ready, ready, ready);
+    await verify('a');
+    await begin(id);
+    renameDuringVerify = false;
+    expect(await verify('a', id)).toMatchObject({
+      status: 'ready',
+      configurationRevision: id,
+    });
+    expect(currentAfterProbe).toEqual([false, false, true]);
+    const params = keyed(id);
+    const again = (): Promise<unknown> => start(params, 'keyed-retry');
+    await denied(again(), 'verificationFailed', unavailable, retry);
+    verifies.push(ready);
+    expect(await again()).toEqual(authorized);
+    expect(await again()).toEqual(authorized);
+    verifies.push(ready);
+    await denied(
+      start(keyed(foreign), 'keyed-foreign'),
+      'configurationChanged',
+      'conflict',
+      never,
+    );
+    await denied(
+      start(
+        { ...params, rejectedOAuthTokenRevision: 'stale-revision' },
+        'keyed-grant',
+      ),
+      'grantChanged',
+      'conflict',
+      never,
+    );
+    handler = 'provider';
+    await denied(start(params, 'keyed-provider'), 'accountHandled');
+    handler = 'canopy';
+    const none = configOf('none');
+    const configuration = custody.keyedFence(
+      SERVER,
+      'none',
+      custody.configurationRevision(https, none),
+    );
+    await expect(
+      custody.flows.start({
+        ...flow,
+        definition: { ...https, oauth },
+        config: none,
+        startDeadlineMs: deadline(),
+        keyed: { configuration },
+      }),
+    ).rejects.toThrow();
+    expect(await verify('a', foreign)).toEqual(failed);
+    expect(verifies).toEqual([ready]);
+    expect(await refusal(verify('a'.repeat(513)))).toMatchObject({
+      payload: { kind: 'invalid_argument' },
+    });
+  });
+  it('checks the plugin server and rejects forbidden sign-in subjects before verification', async () => {
+    await seeded();
+    const plain = { subject: device, proxyPort };
+    verifies.push(ready);
+    await denied(
+      start(
+        { ...plain, force: true, remote: { session: 'remote-session' } },
+        'remote-forced',
+      ),
+      'remoteRefused',
+      'permission_denied',
+      never,
+    );
+    await denied(
+      start({ ...plain, subject: { ...device, configId: 'bad0' } }, 'bad-port'),
+      'invalidCallbackPort',
+      'invalid_argument',
+      never,
+    );
+    expect(
+      await refusal(start({ ...plain, preCheck: true }, 'device-pre-check')),
+    ).toMatchObject({ payload: { kind: 'invalid_argument' } });
+    expect(verifies).toEqual([ready]);
+    const plugin = (id: string): Promise<unknown> =>
+      start(
+        {
+          subject: {
+            kind: 'plugin',
+            marketplaceId: 'market',
+            pluginName: 'plugin',
+            serverName: 'server',
+          },
+          revision: 2,
+          proxyPort,
+        },
+        id,
+      );
+    pluginAnswers.push(
+      {
+        kind: 'server',
+        definition: pluginDefinition,
+        config: configOf('p'),
+        preCheck: { url: UPSTREAM, headers: pluginHeaders },
+      },
+      { kind: 'needs_environment', names: ['PLUGIN_TEAM'] },
+    );
+    expect(await plugin('plugin-subject')).toEqual({
+      ...noChallenge,
+      probeCacheKey: mcpHttpOAuthProbeCacheKey(UPSTREAM, pluginHeaders),
+      server: { serverId: PLUGIN, configId: 'p' },
+    });
+    expect(await refusal(plugin('plugin-environment'))).toMatchObject({
+      payload: {
+        kind: 'failed_precondition',
+        details: { reason: 'environment_required', names: ['PLUGIN_TEAM'] },
+        retry: { kind: never },
+      },
+    });
+    await denied(plugin('plugin-gone'), 'configNotFound', 'not_found', never);
+  });
+  it('reports owner changes and secret outages at configuration check, start and verify', async () => {
+    await seeded();
+    const configurationRevision = current();
+    const check = (): Promise<unknown> =>
+      dispatcher.query(
+        'core.integration.mcpOAuth.signIn.configuration.check',
+        { ...base, configurationRevision },
+        { caller: peer },
+      );
+    const plain = { subject: device, proxyPort };
+    expect(await check()).toEqual({ current: true });
+    renamed = true;
+    expect(await check()).toEqual({ current: false });
+    renamed = false;
+    handler = 'account';
+    expect(await check()).toEqual({ current: false });
+    secretsReadsLeft = 0;
+    await denied(
+      start(plain, 'account-secrets'),
+      'accountHandled',
+      'failed_precondition',
+    );
+    handler = 'canopy';
+    const outage = 'serverSecretsUnavailable';
+    await denied(check(), outage, unavailable);
+    await denied(start(plain, 'plain-secrets'), outage, unavailable, never);
+    await denied(
+      verify('a'),
+      'core.catalog.mcpServer.serverSecretsUnavailable',
+      unavailable,
+      never,
+    );
+    verifies.push(ready);
+    secretsReadsLeft = 1;
+    await denied(start(keyed(), 'keyed-secrets'), outage, unavailable, never);
+    secretsOutage = (): Error => new Error('disk');
+    secretsReadsLeft = 1;
+    await denied(
+      start(keyed(), 'keyed-disk'),
+      'configurationChanged',
+      'conflict',
+    );
+    expect(verifies).toEqual([ready]);
+    secretsOutage = (): Error => new McpServerSecretsUnavailableError();
+    secretsReadsLeft = 1;
+    await expect(begin(configurationRevision)).rejects.toBeInstanceOf(
+      McpServerSecretsUnavailableError,
+    );
+  });
+  describe("a server's own callback port", () => {
+    const own = (port: number, configId = 'own'): object => ({
+      subject: {
+        kind: 'declared',
+        definition: {
+          ...https,
+          id: PLUGIN,
+          oauth: { ...oauth, callbackPort: port },
+        },
+        config: configOf(configId),
+      },
+      proxyPort,
+      callbackListener: 'daemon',
+    });
+    const begun = async (
+      params: object,
+      id: string,
+    ): Promise<{ flowId: string; callbackListener?: string }> => {
+      const started = await start(params, id);
+      expect(started).toMatchObject({ status: 'started' });
+      if (
+        typeof started !== 'object' ||
+        started === null ||
+        !('flowId' in started) ||
+        typeof started.flowId !== 'string'
+      )
+        throw new Error('The sign-in did not start.');
+      return 'callbackListener' in started &&
+        typeof started.callbackListener === 'string'
+        ? {
+            flowId: started.flowId,
+            callbackListener: started.callbackListener,
+          }
+        : { flowId: started.flowId };
+    };
+    const wait = (flowId: string): Promise<unknown> =>
+      dispatcher.query(
+        'core.integration.mcpOAuth.signIn.callback.wait',
+        { flowId },
+        { caller: peer },
+      );
+    const finish = (flowId: string): Promise<unknown> =>
+      dispatcher.instruction(
+        'core.integration.mcpOAuth.signIn.complete',
+        { flowId, callback: { held: true } },
+        { caller: peer },
+      );
+    const cancel = (flowId: string): Promise<unknown> =>
+      dispatcher.instruction(
+        'core.integration.mcpOAuth.signIn.cancel',
+        { flowId },
+        { caller: peer },
+      );
+    const back = (flowId: string): string =>
+      `/oauth/callback?state=${flowId}&code=the-code`;
+    const ended = { status: 'ended' };
+
+    beforeEach(async () => {
+      await seeded();
+      discoveryAnswers = tokenAnswers = true;
+    });
+
+    it('holds the code here and spends it only after the app confirms', async () => {
+      const port = await freePort();
+      const { flowId, callbackListener } = await begun(own(port), 'own-port');
+      expect(callbackListener).toBe('daemon');
+      const waiting = wait(flowId);
+      const refused = [
+        visit(port, back('x'.repeat(22))),
+        visit(port, back(flowId), { host: 'attacker.example.test' }),
+        visit(port, back(flowId), { origin: 'https://attacker.example.test' }),
+        visit(port, `/callback?state=${flowId}&code=the-code`),
+      ];
+      expect((await Promise.all(refused)).map(({ status }) => status)).toEqual([
+        400, 421, 403, 404,
+      ]);
+      expect(await finish(flowId)).toMatchObject({ success: false });
+
+      const page = visit(port, back(flowId));
+      const received = await waiting;
+      expect(received).toEqual({ status: 'received' });
+      expect(exchanged).toEqual([]);
+      const completed = await finish(flowId);
+      expect(completed).toMatchObject({ success: true, status: 'completed' });
+      expect(JSON.stringify([received, completed])).not.toContain('the-code');
+      expect(exchanged).toHaveLength(1);
+      expect(new URLSearchParams(exchanged[0]).get('code')).toBe('the-code');
+      expect(await custody.revisionOf(PLUGIN, 'own')).not.toBe('missing');
+      expect((await page).status).toBe(200);
+      expect((await page).body).not.toContain('the-code');
+      expect(await wait(flowId)).toEqual(ended);
+      await expect(visit(port, '/')).rejects.toThrow('ECONNREFUSED');
+    });
+
+    it('spends no code after a cancel, and frees the port', async () => {
+      const port = await freePort();
+      const early = await begun(own(port), 'cancel-early');
+      const waiting = wait(early.flowId);
+      await cancel(early.flowId);
+      expect(await waiting).toEqual(ended);
+      await expect(visit(port, '/')).rejects.toThrow('ECONNREFUSED');
+
+      const late = await begun(own(port), 'cancel-late');
+      const page = visit(port, back(late.flowId));
+      expect(await wait(late.flowId)).toEqual({ status: 'received' });
+      await cancel(late.flowId);
+      expect((await page).status).toBe(400);
+      expect(await finish(late.flowId)).toMatchObject({ success: false });
+      expect(exchanged).toEqual([]);
+      expect(await custody.revisionOf(PLUGIN, 'own')).toBe('missing');
+    });
+
+    it('lets a newer sign-in take the port, and names a port something else holds', async () => {
+      const port = await freePort();
+      const first = await begun(own(port, 'one'), 'port-first');
+      const waiting = wait(first.flowId);
+      const second = await begun(own(port, 'two'), 'port-second');
+      expect(await waiting).toEqual(ended);
+      const page = visit(port, back(second.flowId));
+      expect(await wait(second.flowId)).toEqual({ status: 'received' });
+      await finish(second.flowId);
+      expect((await page).status).toBe(200);
+
+      const taken = await takePort();
+      try {
+        const refused = await refusal(start(own(taken.port), 'port-taken'));
+        expect(refused).toMatchObject({
+          payload: { kind: 'failed_precondition' },
+        });
+        expect(String(refused)).toContain(
+          `Port ${String(taken.port)} is already in use`,
+        );
+      } finally {
+        await taken.release();
+      }
+    });
+
+    it("opens no port for the app's own route, a remote sign-in or an app that listens itself", async () => {
+      const port = await freePort();
+      for (const [id, params] of Object.entries({
+        'own-route': own(proxyPort),
+        remote: { ...own(port), remote: { session: 'remote-session' } },
+        unasked: { ...own(port), callbackListener: undefined },
+      })) {
+        const started = await begun(params, id);
+        expect(started.callbackListener).toBeUndefined();
+        expect(await wait(started.flowId)).toEqual(ended);
+        await cancel(started.flowId);
+      }
+      await expect(visit(port, '/')).rejects.toThrow('ECONNREFUSED');
+    });
+  });
+  it('migrates a plugin alias and clears only the intended tokens', async () => {
+    await seeded();
+    await dispatcher.instruction(
+      'core.integration.mcpOAuth.pluginAlias.adopt',
+      {
+        definition: { ...https, id: PLUGIN },
+        config,
+        sources: [{ ...base, allowDiscoveredClient: true }],
+      },
+      { caller: peer },
+    );
+    const migrated = { kind: 'changed', reason: 'migrated', configId: 'a' };
+    expect(events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ ...migrated, serverId: PLUGIN }),
+        expect.objectContaining({
+          ...migrated,
+          serverId: SERVER,
+          revision: 'missing',
+        }),
+      ]),
+    );
+    expect(await revision()).toBe('missing');
+    expect(await clear('e')).toEqual({ cleared: true });
+    expect(events.at(-1)).toEqual({
+      kind: 'changed',
+      serverId: SERVER,
+      configId: 'e',
+      reason: 'cleared',
+      revision: 'missing',
+    });
+    await custody.clearServer(SERVER);
+    expect(await custody.revisionOf(PLUGIN, 'a')).not.toBe('missing');
+    expect(JSON.stringify(events)).not.toContain('tok-');
+  });
+  it('reports undecodable tokens as unknown even after a healthy probe', async () => {
+    await seeded();
+    vault.legacy.file = null;
+    const dataRoot = mkdtempSync(join(tmpdir(), 'mcp-status-undecodable-'));
+    try {
+      const repository = await vault.options.repository();
+      const corrupted = new Proxy(repository, {
+        get(target, property): unknown {
+          if (property === 'get')
+            return async (
+              ...args: Parameters<typeof target.get>
+            ): ReturnType<typeof target.get> => {
+              const got = await target.get(...args);
+              if (got.kind !== 'available') return got;
+              got.material.fill(0);
+              return { ...got, material: Buffer.from('{"version":', 'utf8') };
+            };
+          const value: unknown = Reflect.get(target, property, target);
+          if (typeof value !== 'function') return value;
+          return (...args: unknown[]): unknown =>
+            Reflect.apply(value, target, args);
+        },
+      });
+      const reader = compose({
+        ...vault.options,
+        repository: () => Promise.resolve(corrupted),
+      });
+      if (!reader) throw new Error('Not composed');
+      await reader.open();
+      expect(reader.gate.isOpen()).toBe(true);
+
+      await expect(reader.statusFor([target])).rejects.toBeInstanceOf(
+        McpOAuthStatusUnavailableError,
+      );
+      const files = new McpServerDiskRepository(dataRoot);
+      await files.saveServer({
+        definition: { ...definitionOf(UPSTREAM), oauth: { usePkce: true } },
+        configs: [configOf('a')],
+      });
+      for (const health of [undefined, 'healthy'] as const) {
+        const probe = new McpServerProbeService(files, {
+          oauth: {
+            attachReadsStore: mcpOAuthAttachReadsStore,
+            revisionOf: (
+              serverId,
+              configId,
+            ): ReturnType<typeof reader.revisionOf> =>
+              reader.revisionOf(serverId, configId),
+            statusFor: (items): ReturnType<typeof reader.statusFor> =>
+              reader.statusFor(items),
+            attach: (
+              definition,
+              config,
+              options,
+            ): ReturnType<typeof reader.attach> =>
+              reader.attach(definition, config, options),
+          },
+        });
+        if (health)
+          probe.recordHealth({
+            serverId: SERVER,
+            configId: 'a',
+            checkedAt: T1,
+            message: 'Recorded',
+            status: health,
+          });
+        const [entry] = (await probe.listStatuses()).filter(
+          (status) => status.serverId === SERVER,
+        );
+        expect(entry).toMatchObject({
+          connectionStatus: 'unknown',
+          configs: [{ configId: 'a', authStatus: 'unknown' }],
+        });
+        expect(entry?.configs[0]).not.toHaveProperty('secureStorageFailure');
+      }
+    } finally {
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
 }

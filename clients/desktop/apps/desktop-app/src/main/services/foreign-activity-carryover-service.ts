@@ -1,10 +1,8 @@
-import { randomUUID } from 'node:crypto';
 import type {
   ForeignActivityProjection,
   ForeignActivityStopRequest,
 } from '@canopy/protocol/foreign-activity';
 import type { CoreWorkspaceForeignActivitySourceOperation } from '@canopy/protocol/canopy-core';
-import { getAllActiveSessionInfos } from '@canopy/core-runtime/node/agent/session';
 import type * as DaemonForeignActivityRoute from '../canopy-runtime/daemon-foreign-activity-route';
 import {
   readCanopyCloudAccountWithStatus,
@@ -12,7 +10,12 @@ import {
 } from '../lib/canopy-cloud-account-store';
 import { getWorkspaceContextService } from '../lib/workspace-context-service';
 import { organizationProjectsAvailable } from '../local-only/hosted-features';
+import { chatStateConstructionRefusal } from './chat-state-construction-gate';
 import type { ForeignActivityOperation } from './foreign-activity-ledger';
+import {
+  savedChatInMain,
+  savedChatOnDaemon,
+} from './foreign-activity-saved-chats';
 import {
   foreignActivitySourceSnapshot,
   publishForeignChatRetryActivity,
@@ -33,10 +36,6 @@ export function foreignActivityEnabled(): boolean {
 let daemonRoutePromise: Promise<typeof DaemonForeignActivityRoute> | null =
   null;
 
-/**
- * Lazy-load the daemon route so `canopy-runtime` stays out of the static
- * import graph of main-process modules until foreign activity runs.
- */
 function loadDaemonRoute(): Promise<typeof DaemonForeignActivityRoute> {
   daemonRoutePromise ??=
     import('../canopy-runtime/daemon-foreign-activity-route');
@@ -76,12 +75,6 @@ const DEFAULT_INIT_RETRY_INITIAL_DELAY_MS = 250;
 const DEFAULT_INIT_RETRY_MAX_DELAY_MS = 5_000;
 const DEFAULT_INIT_RETRY_MAX_ATTEMPTS = 10;
 
-/**
- * Coordinates desktop source observations, context/account transitions, and
- * startup hydration with `core-daemon`'s `core.workspace.foreignActivity.*`
- * store. `core-daemon` alone reads and writes `foreign-activity-ledger.json`
- * and computes the projection.
- */
 export class ForeignActivityCarryoverService {
   private readonly listeners = new Set<
     (projection: ForeignActivityProjection) => void
@@ -124,9 +117,7 @@ export class ForeignActivityCarryoverService {
 
   private enqueue(task: () => Promise<void>): Promise<void> {
     if (this.closing) return this.chain;
-    this.chain = this.chain.then(task).catch((): void => {
-      /* Observation cannot break execution. */
-    });
+    this.chain = this.chain.then(task).catch((): void => {});
     return this.chain;
   }
 
@@ -155,9 +146,7 @@ export class ForeignActivityCarryoverService {
     for (const listener of Array.from(this.listeners)) {
       try {
         listener(projection);
-      } catch {
-        // A faulty listener cannot break delivery to others.
-      }
+      } catch {}
     }
   }
 
@@ -187,8 +176,6 @@ export class ForeignActivityCarryoverService {
       this.triggerReinitialize();
       return;
     }
-    // First stream open: only re-initialize if the initial sync already ran
-    // and failed, or if the daemon restarted before the stream attached.
     if (!this.initialSyncAttempted || this.initAttemptInFlight) return;
     if (
       !this.daemonInitialized ||
@@ -277,9 +264,6 @@ export class ForeignActivityCarryoverService {
         syncedInstanceId !== null &&
         this.lastSeenStreamDaemonInstanceId !== syncedInstanceId
       ) {
-        // The stream and the sync reached different daemon instances. Retry
-        // with the bounded backoff so a lagging stream reconnect cannot spin
-        // initialize in a tight loop.
         shouldRetry = true;
         return;
       }
@@ -295,8 +279,6 @@ export class ForeignActivityCarryoverService {
     } finally {
       this.initialSyncAttempted = true;
       this.initAttemptInFlight = false;
-      // Runs on every exit, including the early returns above, so a
-      // reinitialize requested while this attempt was in flight is never lost.
       if (!this.closing) {
         if (this.reinitRequested) {
           this.reinitRequested = false;
@@ -316,8 +298,6 @@ export class ForeignActivityCarryoverService {
 
   private async start(): Promise<void> {
     const daemonRoute = await loadDaemonRoute();
-    // Retry banners bypass chat commits. Defer the local import to avoid the
-    // retry/session/chat-state initialization cycle, then observe state directly.
     const { subscribeTransientRetryActivity } =
       await import('../lib/transient-error-retry-service');
     if (this.closing) return;
@@ -383,8 +363,6 @@ export class ForeignActivityCarryoverService {
         }
         if (!foreignActivityEnabled()) return;
         if (this.accountId === '') return;
-        // Capture synchronously at the broadcast, before any metadata I/O. Events
-        // queued after this callback belong after this authoritative snapshot.
         const snapshot =
           state.reason === 'switch' || state.reason === 'departed'
             ? foreignActivitySourceSnapshot()
@@ -472,13 +450,12 @@ export class ForeignActivityCarryoverService {
     daemonGeneration: number,
   ): Promise<void> {
     const generation = this.generation;
-    // Lazy local imports avoid a service/execution initialization cycle.
     const [
       { getAdmittedChatStateService },
       { getActivePipelineExecutionHandles },
       { listTrackedShellScripts },
     ] = await Promise.all([
-      import('./chat-state-service'),
+      import('./chat-state-access'),
       import('../pipelines/pipeline-execution-registry'),
       import('../lib/script-runner'),
     ]);
@@ -487,29 +464,25 @@ export class ForeignActivityCarryoverService {
     const settledOperations: CoreWorkspaceForeignActivitySourceOperation[] = [];
     for (const operation of saved) {
       if (operation.source === 'chat' && operation.chatId !== undefined) {
-        // CAN-9909 Z-STRT: once the daemon hosts chats main cannot read
-        // this chat's state, so the saved chat operation is not retained.
-        const chatState = getAdmittedChatStateService();
-        if (!chatState) continue;
-        const snapshot = await chatState.getState({
+        const scope = {
           projectId: operation.workspaceId,
           worktreeId: operation.worktreeId,
-        });
+        };
+        const chatState = getAdmittedChatStateService();
+        const chat = chatState
+          ? savedChatInMain(
+              await chatState.getState(scope),
+              operation,
+              operation.chatId,
+            )
+          : await savedChatOnDaemon(
+              operation,
+              operation.chatId,
+              () => generation === this.generation,
+            );
         if (generation !== this.generation) return;
-        const tab = snapshot.tabsFile.tabs.find(
-          (candidate): boolean => candidate.id === operation.chatId,
-        );
-        const runtime = snapshot.runtimeByChatId[operation.chatId];
-        const alive =
-          runtime?.queuedMessageIds.includes(operation.operationId) ||
-          (runtime?.activeTurn?.userMessageId === operation.operationId &&
-            getAllActiveSessionInfos().some(
-              (session): boolean =>
-                session.projectId === operation.workspaceId &&
-                session.worktreeId === operation.worktreeId &&
-                session.chatId === operation.chatId &&
-                session.turnActive,
-            ));
+        if (chat === null) continue;
+        const { tab, alive } = chat;
         if (alive) {
           aliveOperations.push(toSourceOperation(operation));
           continue;
@@ -527,8 +500,6 @@ export class ForeignActivityCarryoverService {
               operation.resultToken.lastIndexOf(':') + 1,
             ) ?? 0,
           );
-          // Active turns retain the previous turn's token; compare revisions,
-          // not turn ids, to avoid treating an unchanged transcript as completion.
           if (
             !operation.active ||
             tab.transcript.transcriptRevision > savedRevision
@@ -629,81 +600,9 @@ export class ForeignActivityCarryoverService {
       ),
     );
     if (!active) throw new Error(FOREIGN_ACTIVITY_INACTIVE_ERROR);
-    // Use the exact existing execution controls; no new foreign execution authority.
-    if (target.source === 'chat' && target.chatId !== undefined) {
-      // Lazy local imports avoid the chat execution/service initialization cycle.
-      const { getChatStateService } = await import('./chat-state-service');
-      const chatTarget = {
-        projectId: target.workspaceId,
-        worktreeId: target.worktreeId,
-        chatId: target.chatId,
-      };
-      const snapshot = await getChatStateService().getState(chatTarget);
-      let runtime = snapshot.runtimeByChatId[target.chatId];
-      if (runtime?.queuedMessageIds.includes(target.operationId)) {
-        const { dispatchCanonicalChatCommand } = await import('../ipc/chat');
-        const receipt = await dispatchCanonicalChatCommand({
-          schemaVersion: 1,
-          commandId: randomUUID(),
-          projectId: chatTarget.projectId,
-          worktreeId: chatTarget.worktreeId,
-          command: {
-            type: 'chat.cancel_queued_message',
-            chatId: chatTarget.chatId,
-            queuedMessageId: target.operationId,
-          },
-        });
-        if (receipt.outcome === 'rejected') {
-          throw new Error(FOREIGN_ACTIVITY_BUSY_ERROR);
-        }
-        if (
-          receipt.outcome === 'applied' ||
-          receipt.outcome === 'already_applied'
-        ) {
-          return;
-        }
-        // Dispatch can move the queued message into an active turn during cancel.
-        const latest = await getChatStateService().getState(chatTarget);
-        runtime = latest.runtimeByChatId[target.chatId];
-      }
-      if (runtime?.activeTurn?.userMessageId === target.operationId) {
-        const { stopChatTurn } = await import('../lib/chat-turn-stop');
-        await stopChatTurn(chatTarget);
-      } else {
-        const { subscribeTransientRetryActivity } =
-          await import('../lib/transient-error-retry-service');
-        // Replay the live retry state, including retries awaiting dispatch.
-        // The source adapter keeps retries under the latest original chat turn.
-        const originalTurn = foreignActivitySourceSnapshot()
-          .operations.reverse()
-          .find(
-            (operation): boolean =>
-              operation.source === 'chat' &&
-              operation.workspaceId === target.workspaceId &&
-              operation.worktreeId === target.worktreeId &&
-              operation.chatId === target.chatId,
-          );
-        let matchingRetry = false;
-        const unsubscribe = subscribeTransientRetryActivity(
-          (retry, isActive, retryUserMessageId): void => {
-            if (
-              isActive &&
-              retry.projectId === target.workspaceId &&
-              retry.worktreeId === target.worktreeId &&
-              retry.chatId === target.chatId &&
-              (originalTurn?.operationId === target.operationId ||
-                retryUserMessageId === target.operationId)
-            ) {
-              matchingRetry = true;
-            }
-          },
-        );
-        unsubscribe();
-        if (!matchingRetry) throw new Error(FOREIGN_ACTIVITY_INACTIVE_ERROR);
-        const { stopChatTurn } = await import('../lib/chat-turn-stop');
-        await stopChatTurn(chatTarget);
-      }
-    } else if (target.source === 'pipeline') {
+    if (target.source === 'chat' && target.chatId !== undefined)
+      throw chatStateConstructionRefusal();
+    if (target.source === 'pipeline') {
       const { getActiveExecutionHandle } =
         await import('../pipelines/pipeline-execution-registry');
       const handle = getActiveExecutionHandle(target.operationId);

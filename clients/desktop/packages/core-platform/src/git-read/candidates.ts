@@ -1,15 +1,5 @@
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 
-/**
- * libuv's per-directory candidates: on Windows the name itself when it has an
- * extension, then `.com` and `.exe` (libuv ignores PATHEXT; `.cmd` and `.bat`
- * need a shell, which spawn refuses). libuv's extension test is its first dot
- * followed by any character, so `a.b.` is tried as-is but `git.` is not, and
- * it adds the dot before an extension only when the name lacks a trailing one
- * (`git.` gives `git.com`). A directory ending in `\`, `/` or `:` gets no
- * separator. On POSIX, the name. Joined literally, as libuv and execvp do:
- * normalizing `..` could pass a different file.
- */
 export function candidatesIn(
   os: PlatformOperatingSystem,
   directory: string,

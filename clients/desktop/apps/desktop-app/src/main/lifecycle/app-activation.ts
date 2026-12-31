@@ -1,10 +1,3 @@
-// Which window a Dock click (macOS `activate`) or the tray's open action
-// brings forward (CAN-4247). The main window and the windows showing a paired
-// computer are peers: with the main window closed, an open remote window is
-// focused instead of recreating the main window. The rules are pure so
-// `main/index.ts` only binds them to process state.
-
-/** The slice of `BrowserWindow` the activation rules need. */
 export interface ActivationWindow {
   isDestroyed(): boolean;
 }
@@ -15,9 +8,7 @@ export type AppActivationTarget<TWindow> =
 
 export interface AppActivationWindows<TWindow> {
   mainWindow: TWindow | null;
-  /** Windows showing a paired computer, oldest first. */
   remoteWindows: readonly TWindow[];
-  /** Larger is more recent; undefined when the window never had focus. */
   lastFocusedAt: (window: TWindow) => number | undefined;
 }
 
@@ -27,11 +18,6 @@ function isLive<TWindow extends ActivationWindow>(
   return window !== null && !window.isDestroyed();
 }
 
-/**
- * Focus the most recently focused open window. Without focus history, prefer
- * the main window, then the newest remote window; with no open window,
- * recreate the main window.
- */
 export function resolveAppActivationTarget<TWindow extends ActivationWindow>(
   windows: AppActivationWindows<TWindow>,
 ): AppActivationTarget<TWindow> {
@@ -57,10 +43,6 @@ export function resolveAppActivationTarget<TWindow extends ActivationWindow>(
   return { kind: 'focus', window: candidates[candidates.length - 1] };
 }
 
-/**
- * The tray's open action always brings back a live main window: on Windows,
- * closing it to the tray only hides it, and the tray is the way back to it.
- */
 export function resolveTrayOpenTarget<TWindow extends ActivationWindow>(
   windows: AppActivationWindows<TWindow>,
 ): AppActivationTarget<TWindow> {

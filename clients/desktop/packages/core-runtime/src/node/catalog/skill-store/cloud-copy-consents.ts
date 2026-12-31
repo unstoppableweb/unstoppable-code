@@ -7,32 +7,15 @@ import { damagedCopyPath } from '../../damaged-copies';
 import { isErrnoException } from '../../type-guards';
 import { logMainProcessWarn, writeFileAtomicallySync } from './host';
 
-/**
- * What a person agreed to when a custom skill was added to the cloud
- * (CAN-6176, D32): the copy it went to, whether to keep that copy up to date,
- * and the files that may travel. A republish that would carry another file,
- * or leave out one more, needs the consent dialog again.
- */
 export interface CloudCopyConsent {
   accountId: string;
   remoteId: string;
   keepInStep: boolean;
   consentedAt: string;
   selectedOptionalResourceIds: string[];
-  /** `resourceId|provider|root/path` of every consented file. */
   files: string[];
-  /** `assetId/relativePath` of every file left out at consent. */
   withheld: string[];
-  /**
-   * Who the person agreed would see the copy. Absent from consents recorded
-   * before the audience gate, which therefore ask again before a republish.
-   */
   audience?: CloudCopyAudience;
-  /**
-   * For a skill installed from GitHub, a URL or a local folder (CAN-6943):
-   * the fingerprint of its whole folder when the copy was made. Any other
-   * folder, or none recorded, shows the copy as out of date.
-   */
   sourceFingerprint?: string;
 }
 
@@ -48,23 +31,13 @@ const isAudience = (value: unknown): value is CloudCopyAudience =>
 
 const CONSENTS_FILE = '.cloud-copy-consents.json';
 
-/** The file's format: entries in an envelope. A bare map is version 0. */
 const FILE_VERSION = 1;
 
 interface StoredEntries {
   entries: Record<string, unknown>;
-  /**
-   * The bytes read when the file exists but can't be parsed, so it holds no
-   * readable consent; they are what a write first copies aside.
-   */
   damagedBytes?: Buffer;
 }
 
-/**
- * The file's entries; 'newer' when a later version of the app wrote it, and
- * 'unreadable' when it can't be read at all. Either then reads as no consent
- * and is never written over. A file that can't be parsed holds no consent.
- */
 function readEntries(filePath: string): StoredEntries | 'newer' | 'unreadable' {
   let bytes: Buffer;
   try {
@@ -75,7 +48,6 @@ function readEntries(filePath: string): StoredEntries | 'newer' | 'unreadable' {
       : 'unreadable';
   }
   const damaged = { entries: {}, damagedBytes: bytes };
-  // Decoding would turn a bad byte into U+FFFD and a rewrite would lose it.
   if (!isUtf8(bytes)) return damaged;
   let parsed: unknown;
   try {
@@ -141,7 +113,6 @@ function parseConsent(value: unknown): CloudCopyConsent | null {
   };
 }
 
-/** The consents beside the skills' share links, keyed by local skill id. */
 export class CloudCopyConsentStore {
   constructor(private readonly filePath: string) {}
 
@@ -149,10 +120,6 @@ export class CloudCopyConsentStore {
     return new CloudCopyConsentStore(path.join(skillsRoot, CONSENTS_FILE));
   }
 
-  /**
-   * An unreadable file, or one a newer app wrote, reads as no consent, which
-   * never republishes.
-   */
   read(): Record<string, CloudCopyConsent> {
     const stored = readEntries(this.filePath);
     if (stored === 'newer' || stored === 'unreadable') return {};
@@ -181,16 +148,11 @@ export class CloudCopyConsentStore {
     );
   }
 
-  /** Forgets every consent for a cloud copy, as removing it does. */
   clearByRemoteId(remoteId: string, beforeCommit?: () => void): void {
     const stored = readEntries(this.filePath);
-    // A newer file is left as it is; unpublish has already removed the copy.
     if (stored === 'newer') return;
-    // Refused, so unpublish keeps the link and a retry can finish.
     if (stored === 'unreadable') throw new Error(UNREADABLE_FILE_MESSAGE);
     const { entries } = stored;
-    // Judged by the stored remoteId, so an entry this version can't read
-    // still goes with its cloud copy; other unreadable entries are kept.
     const kept = Object.fromEntries(
       Object.entries(entries).filter(
         ([, value]) => !isPlainRecord(value) || value.remoteId !== remoteId,
@@ -207,10 +169,6 @@ export class CloudCopyConsentStore {
     return stored;
   }
 
-  /**
-   * Durable and atomic. The bytes of a damaged file, as read when it was judged
-   * damaged, are first copied aside durably under an unused name.
-   */
   private write(
     entries: Record<string, unknown>,
     damagedBytes: Buffer | undefined,

@@ -28,7 +28,6 @@ export interface PanelBranchCollapsedBarProps {
   renderTabTooltip?: (tab: PanelTabModel) => ReactNode | null;
 }
 
-/** A compact subtree retains separate, addressable groups in depth-first order. */
 export function PanelBranchCollapsedBar({
   groups,
   edge,
@@ -65,13 +64,9 @@ export function PanelBranchCollapsedBar({
           .map((tab) => getTabTitle?.(tab) ?? tab.title)
           .join(', ');
         const label = tabTitles || 'Empty panel group';
-        // The group's labels list every title, so one private title masks
-        // them all; the group shows only icons.
         const mask = group.tabs.some((tab) => isTabTitlePrivate?.(tab) === true)
           ? ` ${REPLAY_MASK_CLASS}`
           : '';
-        // Masked names are labels, not `aria-label` values, which click
-        // events copy past the mask.
         const nameId = (part: string): string =>
           `${statusIdPrefix}-${group.groupId}-${part}`;
         const name = (
@@ -97,7 +92,6 @@ export function PanelBranchCollapsedBar({
             }}
             onDragOver={(event) => {
               const dragged = readPanelTabDrag();
-              // A move the layout owner would refuse is not a drop target.
               if (
                 dragged !== null &&
                 callbacks.canDropPanel?.(
@@ -125,10 +119,6 @@ export function PanelBranchCollapsedBar({
               event.preventDefault();
               event.stopPropagation();
               clearPanelTabDrag();
-              // The expand is incidental: it makes room for the dropped tab,
-              // which then becomes active. The user never asked to see what
-              // this group already contained, so layout owners must not treat
-              // it as a reveal gesture.
               callbacks.onCollapseGroup?.(group.groupId, false, {
                 gesture: 'move',
               });

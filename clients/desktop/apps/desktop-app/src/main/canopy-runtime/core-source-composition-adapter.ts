@@ -6,11 +6,8 @@ import {
 import { daemonCompositionRefusalHandlers } from '../lib/daemon-workspace-composition-route';
 import type { WorkerGitWriteDispatcher } from './worker-git-adapter';
 
-/** The dispatcher a wire call's own worker effects run on, once it exists. */
 export type LifecycleEffectDispatcher = () => WorkerGitWriteDispatcher;
 
-// Loaded on the first lifecycle command, because the host modules import back
-// into the runtime.
 let loadingHost:
   | Promise<
       (dispatcher: LifecycleEffectDispatcher) => CoreSourceCompositionHost
@@ -31,8 +28,6 @@ function lazyHost(
   const host = async (): Promise<CoreSourceCompositionHost> =>
     (await loadHost())(dispatcher);
   return {
-    initializeSourceRepo: async (input, call) =>
-      (await host()).initializeSourceRepo(input, call),
     convertType: async (input, call) => (await host()).convertType(input, call),
     applySourceChanges: async (input, call) =>
       (await host()).applySourceChanges(input, call),
@@ -42,11 +37,6 @@ function lazyHost(
   };
 }
 
-/**
- * The keyed source, composition and rename lifecycles (W7b-4) over the
- * desktop's Electron boundaries, reached only through the dispatcher's grant
- * check. `dispatcher` runs a wire call's Git effect (`worker.git.*`).
- */
 export function createCoreSourceCompositionAdapter(
   host: CoreSourceCompositionHost | undefined,
   dispatcher: LifecycleEffectDispatcher,
@@ -55,8 +45,6 @@ export function createCoreSourceCompositionAdapter(
     host ?? lazyHost(dispatcher),
   );
   return {
-    // CAN-9912: combine, retry and split go to the daemon, which refuses
-    // them with these same handlers.
     instructions: {
       ...instructions,
       ...daemonCompositionRefusalHandlers(instructions),

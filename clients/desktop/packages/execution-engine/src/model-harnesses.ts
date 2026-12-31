@@ -58,13 +58,6 @@ export function isModelHarness(value: unknown): value is ModelHarness {
   );
 }
 
-/** Persist valid preferences even while a harness is disconnected. */
-export function isAssignableModelHarness(
-  value: unknown,
-): value is ModelHarness {
-  return isModelHarness(value);
-}
-
 export function isModelHarnessSource(
   value: unknown,
 ): value is ModelHarnessSource {
@@ -80,7 +73,6 @@ export function isModelHarnessSource(
   );
 }
 
-/** Resolve aliases transitively while failing closed on alias cycles. */
 export function canonicalizeModelAlias(
   modelId: string,
   aliases: Readonly<Record<string, string>> = {},
@@ -116,7 +108,6 @@ export function canonicalizeModelAlias(
   return current;
 }
 
-/** Drop malformed entries while retaining syntactically valid stale keys. */
 export function normalizeModelHarnessOverrides(
   value: unknown,
   aliases: Readonly<Record<string, string>> = {},
@@ -131,16 +122,11 @@ export function normalizeModelHarnessOverrides(
     }
     try {
       normalized[canonicalizeModelAlias(modelId, aliases)] = harness;
-    } catch {
-      // An invalid/cyclic alias is not safe to persist as an effective key.
-    }
+    } catch {}
   }
   return normalized;
 }
 
-/**
- * The explicit route base takes precedence over the Agent's default.
- */
 function agentRouteBaseModel(
   modelId: string,
   agentBaseModels: Readonly<Record<string, string>> | undefined,
@@ -340,11 +326,6 @@ export function buildModelHarnessAssignmentSnapshot(
   };
 }
 
-/**
- * Validate and normalize one mutation. A target equal to the live default is
- * represented as a reset; an existing explicit override remains explicit
- * across later recommendation changes until such a mutation occurs.
- */
 export function applyModelHarnessOverrideMutation(input: {
   modelId: string;
   harness?: unknown;
@@ -414,7 +395,6 @@ let hydratedAssignmentSnapshot: ModelHarnessAssignmentSnapshot = {
   assignments: [],
 };
 
-/** Initialize assignment transport state before a subprocess resolves models. */
 export function initModelHarnessAssignments(
   snapshot: ModelHarnessAssignmentSnapshot,
 ): void {
@@ -465,17 +445,12 @@ export function getHydratedModelHarnessAssignment(
   return assignment ? copyAssignment(assignment) : undefined;
 }
 
-/** A harness that runs only on the user's own provider account. */
 export type NativeOnlyHarness =
   | 'cursor'
   | 'copilot'
   | 'opencode'
   | 'antigravity';
 
-/**
- * Whether a harness runs only on the user's own provider account. These never
- * pass through AI Credits or gateway routing.
- */
 export function isNativeOnlyHarness(
   harness: ModelHarness | undefined,
 ): harness is NativeOnlyHarness {
@@ -487,7 +462,6 @@ export function isNativeOnlyHarness(
   );
 }
 
-/** Whether a model source runs only on the user's own provider account. */
 export function isNativeOnlyModelSource(
   source: ModelHarnessSource | undefined,
 ): boolean {
@@ -499,15 +473,6 @@ export function isNativeOnlyModelSource(
   );
 }
 
-/**
- * Reject a Cursor harness on a dispatch path that cannot run it.
- *
- * Cursor IS headless-capable now: pipeline steps run it through its own host
- * runner. What this guard protects are the paths with no Cursor support -
- * AI-Credits routing, the generic Claude worker, Ollama env resolution - whose
- * call sites decide Cursor before reaching here (see `step-runner.ts`). The
- * message therefore describes the dispatch, not the product.
- */
 export function requireHeadlessHarness(
   harness: ModelHarness,
 ): Exclude<ModelHarness, 'cursor' | 'copilot' | 'opencode' | 'antigravity'>;

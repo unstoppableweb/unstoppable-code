@@ -6,11 +6,6 @@ export type AppAdvisorPresentationReason =
   | 'watcher_turn'
   | 'queued_send';
 
-/**
- * CAN-4133 D13: the App Advisor window opens as a presentation reaction to a
- * turn, never as a precondition. Schedules ensureAppAdvisorWindow() on a later
- * microtask and returns at once; a failure is logged and never reaches the turn.
- */
 export function requestAppAdvisorPresentation(
   surfaces:
     | Pick<AppAdvisorToolRuntimeSurfaces, 'ensureAppAdvisorWindow'>

@@ -4,13 +4,11 @@ import { brandText } from '@/lib/brand';
 import type { CuratedAutomationsController } from '../../hooks/useCuratedAutomations';
 import { BusyLabel, Button } from '@canopy/ui-shared/components';
 
-/** Mirrors the curated pipeline catalog's saved-copy notice. */
 function curatedAutomationStaleMessage(cloudDisplayName: string): string {
   return `Showing saved catalog metadata. Connect to ${cloudDisplayName} to preview or add a workflow.`;
 }
 
 interface AutomationCatalogStatusProps {
-  /** Undefined while the account has no curated automation catalog. */
   readonly curated:
     | Pick<
         CuratedAutomationsController,
@@ -27,12 +25,6 @@ interface AutomationCatalogStatusProps {
   readonly onLoadMoreShared: () => void;
 }
 
-/**
- * What the Automations tab says under its list: a saved-catalog or
- * load-failure notice when one applies, and one control for the next page of
- * every catalog that has one. The Pipelines tab's `PipelineCatalogStatus`
- * follows the same rules.
- */
 export function AutomationCatalogStatus({
   curated,
   sharedNextCursor,

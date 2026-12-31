@@ -1,16 +1,3 @@
-/**
- * Map a filename or path to a Monaco language id.
- *
- * Returns the supplied language hint for extensions we don't have a more
- * specific mapping for. Desktop file previews use the lowercase extension as
- * that hint, and many of those extensions are already valid Monaco language
- * ids. Known LaTeX, BibTeX, and Lean extensions always use their canonical
- * Monaco language ids. Without a hint, unknown extensions and extensionless
- * files fall back to `'plaintext'`.
- *
- * Designed to be path-free so it can be unit-tested without filesystem
- * fixtures.
- */
 export function getMonacoLanguage(
   filename: string,
   languageHint?: string,
@@ -19,11 +6,9 @@ export function getMonacoLanguage(
     return languageHint ?? 'plaintext';
   }
 
-  // Strip directory components defensively in case a caller passes a path.
   const base = filename.split(/[\\/]/).pop() ?? filename;
   const lower = base.toLowerCase();
 
-  // Filenames that are common to recognize without an extension.
   if (lower === 'dockerfile' || lower.startsWith('dockerfile.')) {
     return 'plaintext';
   }

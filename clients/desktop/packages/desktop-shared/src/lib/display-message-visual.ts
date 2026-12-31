@@ -11,7 +11,6 @@ function blockHasVisual(block: DisplayBlock): boolean {
   );
 }
 
-/** Cached by message identity to avoid rescanning collapsed-turn hot rows. */
 export function displayMessageHasVisual(message: DisplayMessage): boolean {
   const cached = visualPresence.get(message);
   if (cached !== undefined) return cached;
@@ -20,7 +19,6 @@ export function displayMessageHasVisual(message: DisplayMessage): boolean {
   return hasVisual;
 }
 
-/** Keep only owning visual result blocks, without rendering their tool rows. */
 export function visualOnlyDisplayMessage(
   message: DisplayMessage,
 ): DisplayMessage {

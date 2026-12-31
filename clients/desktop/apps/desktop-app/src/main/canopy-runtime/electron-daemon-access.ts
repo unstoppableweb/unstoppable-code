@@ -1,4 +1,5 @@
 import { daemonCredentialRoute } from './daemon-credential-route';
+import { triggerCopilotSeedHandoff } from '../copilot/seed-handoff';
 import {
   DAEMON_DOMAIN_IDS,
   requireDaemonDomainRoute,
@@ -8,6 +9,7 @@ import { CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED } from '@canopy/core-runti
 import {
   logMainProcessError,
   logMainProcessInfo,
+  logMainProcessWarn,
 } from '../lib/main-process-logging';
 import {
   createCloudAccountOwnerClaim,
@@ -59,6 +61,7 @@ import {
 } from './electron-daemon-caller-lifetime';
 import {
   createElectronDaemonConnectionService,
+  readElectronDaemonSession,
   type ElectronDaemonConnectionOptions,
   type ElectronDaemonConnectionService,
   type ElectronDaemonSession,
@@ -71,6 +74,10 @@ import {
   type ElectronDaemonHostInputs,
 } from './electron-daemon-host';
 import { packagedDaemonMigration } from './migration-channel';
+import {
+  createSessionOwnerClaims,
+  reconnectsForDesktopProof,
+} from './session-owner-claims';
 import { getElectronDaemonHealth } from './electron-daemon-health';
 import type { ElectronDaemonOwnerClient } from './electron-daemon-owner';
 import {
@@ -94,6 +101,36 @@ import { getDaemonExecutionStatus } from './daemon-execution-status';
 import { getDaemonMcpCuratedEvents } from '../lib/daemon-mcp-curated-route';
 import type { WorkspaceCommitEventBinding } from './workspace-commit-events';
 
+let watchMcpOAuthEvents: ((reconnected?: boolean) => void) | undefined;
+function watchMcpOAuthEventsOnSession(reconnected = false): void {
+  if (watchMcpOAuthEvents) {
+    watchMcpOAuthEvents(reconnected);
+    return;
+  }
+  void import('../mcp/oauth-facts-cache').then(
+    (facts) => {
+      watchMcpOAuthEvents = facts.watchMcpOAuthEvents;
+      watchMcpOAuthEvents(reconnected);
+    },
+    () => undefined,
+  );
+}
+
+let resendAccountMcpReauthMarks: (() => void) | undefined;
+function resendAccountMcpReauthMarksOnSession(): void {
+  if (resendAccountMcpReauthMarks) {
+    resendAccountMcpReauthMarks();
+    return;
+  }
+  void import('../mcp/account-reauth-reports').then(
+    (reports) => {
+      resendAccountMcpReauthMarks = reports.resendAccountMcpReauthMarks;
+      resendAccountMcpReauthMarks();
+    },
+    () => undefined,
+  );
+}
+
 type ElectronDaemonHost = Awaited<ReturnType<typeof createElectronDaemonHost>>;
 
 let connections:
@@ -103,17 +140,15 @@ let host: Promise<ElectronDaemonHost> | undefined;
 let resolvedHost: ElectronDaemonHost | undefined;
 let lifetime: ElectronDaemonCallerLifetime | undefined;
 let stopped = false;
+const daemonStarts = new AbortController();
 let w5HandoffPhase: 'pending' | 'ready' | 'degraded' | 'cancelled' | undefined;
 let backupWarning: BackgroundServiceBackupWarning | undefined;
 let windowsPreparation:
   | { readonly scope: W5RootEvidenceScope; readonly pending: Promise<void> }
   | undefined;
-// W5e: every client instance id this process ever leased, so its subscriber
-// skips the commit events of its own commits (a session may end first).
 const ownClientInstances = new Set<string>();
 let workspaceCommitEvents: Promise<WorkspaceCommitEventBinding> | undefined;
 
-/** Loaded with the first session; observing never opens a connection. */
 function observeWorkspaceCommits(
   session: ElectronDaemonSession<ElectronDaemonClient>,
   clientInstanceId: string,
@@ -132,8 +167,6 @@ function observeWorkspaceCommits(
       readCache: (plan) => readCache.applyDesktopW5ReadCachePlan(plan),
       onStreamChanged: (ready) => {
         readCache.setDesktopW5ReadCacheStreamReady(ready);
-        // CAN-7156: the worktrees.json watcher is the fallback for W5e;
-        // closing the binding at quit starts none.
         if (!stopped)
           fileWatcher.setWorktreesFileWatchersCommitEventsLive(ready);
       },
@@ -147,16 +180,8 @@ function observeWorkspaceCommits(
     .catch(() => undefined);
 }
 
-/** The pre-spawn step's own budget: a large root's backup outlasts the launch's. */
 const W5_FLIP_STEP_TIMEOUT_MS = 120_000;
 
-/**
- * TRANSITIONAL (CAN-5543, GB12): a flip build spawns every daemon with the W5
- * host; off Windows, the claimed spawn first runs the backup and stops the
- * in-process commit log. Windows launches claim startup too (CAN-10274), but
- * the pre-spawn step stays off there until L7a: the connection boundary probes
- * without spawning and freshly prepares each spawn-capable attempt.
- */
 function w5LaunchInputs(): ElectronDaemonHostInputs {
   if (!isW5DaemonFlipCompiled()) return {};
   if (hostPlatformOperatingSystem() === 'win32') return { w5: {} };
@@ -173,14 +198,6 @@ function w5LaunchInputs(): ElectronDaemonHostInputs {
   return { w5: { beforeSpawn } };
 }
 
-/**
- * CAN-6995 (#12932): an E2E build of the app may launch the E2E-built daemon
- * (`CANOPY_E2E_BUILD=1 pnpm run build:core-daemon`), which builds into
- * `.cache/e2e-core-daemon-build` and never into `dist/core-daemon` (#12803).
- * Only with `CANOPY_E2E_STAGED_CORE_DAEMON=1`, only in an unpackaged E2E
- * build, and only that fixed path, resolved as the default daemon path is.
- * A production build compiles this to nothing; the default is unchanged.
- */
 function e2eStagedDaemonInputs(): ElectronDaemonHostInputs {
   if (
     !__CANOPY_E2E__ ||
@@ -192,20 +209,38 @@ function e2eStagedDaemonInputs(): ElectronDaemonHostInputs {
   return { executable: resolve('.cache', 'e2e-core-daemon-build', name) };
 }
 
-/** Health keeps the first warning of the launch; repeats are no-ops. */
 function publishBackupWarning(): void {
   if (!stopped && backupWarning !== undefined)
     getElectronDaemonHealth().noteBackupWarning(backupWarning);
 }
 
+export function refuseElectronDaemonStarts(): void {
+  daemonStarts.abort(hostCancelled());
+}
+
+function daemonStartSignal(signal: AbortSignal): AbortSignal {
+  return AbortSignal.any([signal, daemonStarts.signal]);
+}
+
 function w5SpawnAllowed(): boolean {
   return (
-    !stopped && (w5HandoffPhase === 'pending' || w5HandoffPhase === 'ready')
+    !stopped &&
+    !daemonStarts.signal.aborted &&
+    (w5HandoffPhase === 'pending' || w5HandoffPhase === 'ready')
+  );
+}
+
+export function areElectronDaemonStartsAllowed(): boolean {
+  return (
+    !stopped &&
+    !daemonStarts.signal.aborted &&
+    (!isW5DaemonFlipCompiled() || w5SpawnAllowed())
   );
 }
 
 function requireW5SpawnAllowed(signal: AbortSignal): void {
   signal.throwIfAborted();
+  daemonStarts.signal.throwIfAborted();
   if (!w5SpawnAllowed())
     throw new CanopyClientError({
       kind: 'failed_precondition',
@@ -214,7 +249,6 @@ function requireW5SpawnAllowed(signal: AbortSignal): void {
     });
 }
 
-/** Coalesce overlapping work only; every later attempt revalidates evidence. */
 async function prepareWindowsW5Spawn(
   trusted: ElectronDaemonHost,
 ): Promise<void> {
@@ -261,18 +295,12 @@ async function prepareWindowsW5Spawn(
   await requireRoot();
 }
 
-/** One daemon process: a restarted daemon has a new epoch. */
 const daemonInstance = (identity: ElectronDaemonClient['identity']): string =>
   `${identity.runtimeId}\0${identity.daemonEpoch}`;
 
-/** Daemons this process spawned: this build by construction, whatever their stamp. */
 const ownDaemons = new Set<string>();
-/** Launches in flight: a sibling's spawn is ours before it reports so. */
 const launches = new Set<Promise<unknown>>();
-/**
- * COMPATIBILITY DEBT (CAN-8121 Q1): another build's daemons the handoff
- * attached to at its bound; see `settleRefusedW5Daemon`.
- */
+const spawnedLaunches = new Set<symbol>();
 const admittedDaemons = new Set<string>();
 
 async function launchTrusted(
@@ -282,10 +310,14 @@ async function launchTrusted(
   beforeDial?: (signal: AbortSignal) => Promise<void>,
   spawned?: () => void,
 ): Promise<ElectronDaemonClient> {
+  const launch = Symbol('daemon launch');
   const pending = attachOrStartCanopyDaemon({
     ...trusted.launch,
-    signal,
-    ...(spawned && { onSpawn: spawned }),
+    signal: daemonStartSignal(signal),
+    onSpawn: () => {
+      spawnedLaunches.add(launch);
+      spawned?.();
+    },
     attach: (endpoint, setup) =>
       connectTrusted(trusted, endpoint, setup, opened, beforeDial),
     dispose: (connected) => connected.close(),
@@ -297,32 +329,27 @@ async function launchTrusted(
     return result.value;
   } finally {
     launches.delete(pending);
+    spawnedLaunches.delete(launch);
   }
 }
 
-/**
- * CAN-9855: whether a daemon this process spawned is still starting after its
- * launch ran out of time, within the host's bound. The next launch adopts it
- * instead of spawning; past the bound it is replaced by a prepared spawn.
- */
 export function isElectronDaemonStarting(): boolean {
   return (
     resolvedHost?.launch.ports.supervisor.retainedDaemon?.()?.expired === false
   );
 }
 
-// Abort listeners cannot return a promise to W5. Its subsequent connection
-// teardown (or a new host generation) must join the same drain.
+export function isElectronDaemonLaunchPending(): boolean {
+  return spawnedLaunches.size > 0 || isElectronDaemonStarting();
+}
+
 let hostTeardown: Promise<void> | undefined;
-// CAN-8315 runs after sessions close. Keep only the two lease-free reads
-// for quit, never a launchable host or a descriptor snapshot.
 let quitReads: ElectronDaemonHost['quitReads'] | undefined;
 
 async function disposeHost(): Promise<void> {
   if (hostTeardown) return hostTeardown;
   const retiring = resolvedHost;
   if (!retiring) {
-    // Setup in progress observes stopped/recovery before publishing the host.
     await host?.catch(() => undefined);
     return;
   }
@@ -337,7 +364,6 @@ async function disposeHost(): Promise<void> {
   return hostTeardown;
 }
 
-/** Stops a retained, still-starting daemon (quit, W5 recovery); never a committed one. */
 async function stopRetainedDaemon(retiring: ElectronDaemonHost): Promise<void> {
   const supervisor = retiring.launch.ports.supervisor;
   const starting = supervisor.retainedDaemon?.();
@@ -352,7 +378,6 @@ async function stopRetainedDaemon(retiring: ElectronDaemonHost): Promise<void> {
     );
 }
 
-/** Settles when every launch settles, or rejects when `signal` aborts. */
 function settledLaunches(signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.reject(toCanopyClientError(signal.reason));
   return new Promise<void>((resolve, reject) => {
@@ -365,11 +390,6 @@ function settledLaunches(signal: AbortSignal): Promise<void> {
   });
 }
 
-/**
- * CAN-8121: whether `client` reached another build's daemon, which this app
- * never routes to; lease-free. This app's build is the expression the daemon
- * is stamped with, never `app.getVersion()`; an unknown one never mismatches.
- */
 async function isAnotherBuildDaemon(
   client: ElectronDaemonClient,
   signal: AbortSignal,
@@ -383,12 +403,10 @@ async function isAnotherBuildDaemon(
       getDesktopInstrumentationConfig().appVersion,
     );
   if (!another()) return false;
-  // A concurrent launch may have spawned it, as an unstamped dev build does.
   if (launches.size > 0) await settledLaunches(signal);
   return another();
 }
 
-/** Closes and refuses another build's daemon, before any lease. */
 async function refuseAnotherBuild(
   client: ElectronDaemonClient,
   signal: AbortSignal,
@@ -408,19 +426,10 @@ async function refuseAnotherBuild(
   );
 }
 
-/**
- * COMPATIBILITY DEBT (CAN-8121 Q1): lets every connection use this other
- * build's daemon, as before CAN-8121. Only the handoff's bound calls it.
- */
 export function admitElectronDaemonOfAnotherBuild(instance: string): void {
   admittedDaemons.add(instance);
 }
 
-/**
- * Whether `identity` belongs to an admitted surviving daemon from another build
- * (either explicitly admitted at the handoff bound or mismatched against this
- * app's build stamp and not spawned by this process).
- */
 export function isAdmittedAnotherBuildDaemon(
   identity: ElectronDaemonClient['identity'] | undefined,
 ): boolean {
@@ -444,7 +453,6 @@ function hostCancelled(): CanopyClientError {
   });
 }
 
-// One trusted host per health generation. Never reuse a disposed host.
 function getHost(): Promise<ElectronDaemonHost> {
   if (stopped) return Promise.reject(hostCancelled());
   if (host) return host;
@@ -452,9 +460,7 @@ function getHost(): Promise<ElectronDaemonHost> {
   const recovery: AbortSignal | undefined = getElectronDaemonHealth().recovery;
   if (recovery?.aborted) return Promise.reject(hostCancelled());
   const inputs = { ...w5LaunchInputs(), ...e2eStagedDaemonInputs() };
-  // Off main's thread; no migration facts never stops the launch.
   const pending = packagedDaemonMigration({
-    // CAN-9055: why this launch does or doesn't migrate, closed codes only.
     report: (outcome) =>
       logMainProcessInfo('Background service migration facts', outcome),
   })
@@ -475,8 +481,6 @@ function getHost(): Promise<ElectronDaemonHost> {
   void pending.catch((error: unknown) => {
     if (host !== pending) return;
     host = undefined;
-    // Without a prepared data root no daemon can start. Reads resolve the host
-    // before they ask the connection service, so it never sees this failure.
     getElectronDaemonHealth().observe({
       kind: 'unreachable',
       reason: 'host_unavailable',
@@ -486,21 +490,14 @@ function getHost(): Promise<ElectronDaemonHost> {
   return pending;
 }
 
-/** The trusted daemon host, set up on first use (CAN-5771's owner session). */
 export function getElectronDaemonHost(): Promise<ElectronDaemonHost> {
   return getHost();
 }
 
-/** The resolved trusted host, or `undefined`; never starts one. */
 export function peekElectronDaemonHost(): ElectronDaemonHost | undefined {
   return resolvedHost;
 }
 
-/**
- * The process id the published core daemon descriptor names, or null when
- * no host is set up or no daemon is published. Never starts a host or a
- * daemon. Remote Control web preview counts it as Canopy's own (CAN-7679).
- */
 export async function publishedCoreDaemonPid(
   signal: AbortSignal,
 ): Promise<number | null> {
@@ -513,11 +510,6 @@ export async function publishedCoreDaemonPid(
   return parsed.data.pid;
 }
 
-/**
- * CAN-8315: the published core daemon descriptor, or null when none is
- * published, it is malformed, or no host is set up. Never starts a host or a
- * daemon, and never connects.
- */
 export async function readPublishedElectronDaemon(
   signal: AbortSignal,
 ): Promise<CanopyRuntimeDescriptor | null> {
@@ -527,8 +519,14 @@ export async function readPublishedElectronDaemon(
   return raw === null ? null : parseCanopyRuntimeDescriptor(raw);
 }
 
-/** Explicit migrated-consumer opt-in; construction does not open or start a daemon. */
-// CAN-6997: owns a session reopened as the proven peer; it lives until quit.
+const sessionOwnerClaims = createSessionOwnerClaims({
+  owner: () => import('./electron-daemon-owner'),
+  claimedHere: async (signal) =>
+    (await getHost()).owner.isSpawnedDaemon(signal),
+  reconnectUnproven: () => connections?.reconnect?.(reconnectsForDesktopProof),
+  show: (refusal) => getElectronDaemonHealth().noteOwnerRefusal?.(refusal),
+});
+
 const cloudAccountPeerOwner = new AbortController();
 const CLOUD_ACCOUNT_PEER_CLIENT = 'desktop-cloud-account-custody';
 
@@ -537,19 +535,14 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
   connections ??= createElectronDaemonConnectionService({
     enabled: !stopped,
     authorityId: async () => (await getHost()).authorityId,
-    // A flip setup can include the pre-spawn step on top of the launch.
     ...(flip && { setupTimeoutMs: 30_000 + W5_FLIP_STEP_TIMEOUT_MS }),
     attach: settlingFirstAttach(
       async (signal, connected, opened, beforeDial, spawned) => {
         const trusted = await getHost();
         let client: ElectronDaemonClient;
         const windows = isWindowsDaemonAttach();
-        // CAN-9855: a daemon still starting from an earlier attempt already
-        // had its spawn prepared. The launch adopts it, never spawning beside
-        // it, and a probe would only time out on it again.
         const starting = isElectronDaemonStarting();
         if (flip && !starting && (windows || !w5SpawnAllowed())) {
-          // Attachment cannot create a writer and needs no capture permission.
           const probe = (
             timeoutMs?: number,
             probeSignal = signal,
@@ -565,9 +558,6 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
               dispose: (late) => late.close(),
             });
           let found = await probe();
-          // CAN-9855: a kept child past its bound is committed when the
-          // probe reached it serving; otherwise it is stopped before any
-          // withdrawal wait, backup or spawn, never left beside them.
           const { supervisor } = trusted.launch.ports;
           const expired = supervisor.retainedDaemon?.();
           if (expired) {
@@ -575,7 +565,7 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
             const reached = found.kind === 'live' ? found : undefined;
             try {
               if (reached && reached.descriptor.pid === daemon.pid) {
-                supervisor.commitDaemon?.(daemon, signal);
+                supervisor.commitDaemon?.(daemon, daemonStartSignal(signal));
                 ownDaemons.add(daemonInstance(reached.value.identity));
               } else
                 await supervisor.terminateDaemon(
@@ -588,9 +578,6 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
             }
             if (!reached) found = await probe();
           }
-          // CAN-8196: on Windows, wait for a withdrawing daemon (a live
-          // descriptor whose endpoint or token is gone) to stop publishing,
-          // then probe again, up to the bound. Only a fresh probe may spawn.
           if (windows && found.kind === 'unreachable')
             found = await probeOutWithdrawingDaemon(found.descriptor, {
               boundMs: WITHDRAWING_DAEMON_BOUND_MS,
@@ -607,10 +594,6 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
             });
           if (found.kind === 'live') client = found.value;
           else {
-            // Unreachable/incompatible is not absence; discovery never permits
-            // the combined launcher to turn a failed attachment into a spawn.
-            // A daemon still unreachable here outlived the wait, or (off
-            // Windows) was never waited for.
             if (found.kind !== 'absent' && found.kind !== 'stale')
               throw canopyDaemonRefusalError(
                 found.kind === 'incompatible' ? 'version_skew' : 'peer_held',
@@ -635,14 +618,9 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
             beforeDial,
             spawned,
           );
-        // A setup timeout from here on means the daemon took the connection,
-        // then these checks didn't finish: its build and W5 capability answers
-        // or, in a flip build, stopping the in-process W5 host (CAN-10106).
         connected(client);
-        // Before the lease, on every connection: a reconnect may find another.
         await refuseAnotherBuild(client, signal);
         if (flip) {
-          // The connection service owns the client only after this attach returns.
           const closeOnAbort = (): void => {
             void client.close().catch(() => undefined);
           };
@@ -650,7 +628,6 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
           try {
             signal.throwIfAborted();
             await requireW5Capability(client, signal);
-            // Discovery may disappear; stop only after actual attach or prepared spawn.
             const { stopInProcessW5Host } =
               await import('../lib/w5-flip-backup');
             await stopInProcessW5Host();
@@ -668,18 +645,14 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
     onSession: (session, caller) => {
       publishBackupWarning();
       daemonCredentialRoute.observe(session);
+      const attached = readElectronDaemonSession(session);
+      if (!stopped && attached.state === 'live')
+        void triggerCopilotSeedHandoff(attached.client.identity.daemonEpoch);
       observeWorkspaceCommits(session, caller.clientInstanceId);
-      // The resource monitor follows the daemon's status (CAN-5690).
       if (!stopped) getDaemonExecutionStatus().observe(session);
-      // Window pushes for MCP curated & removal changes (CAN-3166 S11b).
       if (!stopped) getDaemonMcpCuratedEvents().observe(session);
-      // CAN-6997 / CAN-9913: provisions the daemon's own account record from
-      // this app's sign-in via the Lane 7 seam. desktop-runtime.ts (statically
-      // imported by main/index.ts, the sole main bundle entry) side-effect-
-      // imports daemon-cloud-account-cutover before any session can open.
-      // Inert when selection is off; fail loudly (log + throw) when selected
-      // and the route is missing so sign-in/sign-out sync never drops silently
-      // behind electron-daemon-connection's observer catch.
+      if (!stopped) watchMcpOAuthEventsOnSession();
+      if (!stopped) resendAccountMcpReauthMarksOnSession();
       if (CLOUD_ACCOUNT_AUTHORITY_COMPOSITION_SELECTED) {
         let cloudAccountRoute: CloudAccountDaemonRoute | null;
         try {
@@ -699,11 +672,7 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
           throw error;
         }
         cloudAccountRoute.observe(session);
-        // A reopened desktop's pre-handover session is no proven peer: take
-        // the daemon over and open main's own custody session, once.
         void ensureCloudAccountPeerSession(session, {
-          // Only a definitive refusal answers `refused`; transport and other
-          // transient failures throw and stay eligible for a retry.
           claimOwnership: createCloudAccountOwnerClaim({
             getOwnerSession: async (options) =>
               (await import('./electron-daemon-owner')).getDaemonOwnerSession(
@@ -716,10 +685,6 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
           }),
           isLaunchingPeer: () =>
             peekElectronDaemonHost()?.owner.hasSpawned() === true,
-          // Its own connection key, and a new owner per open (bounded by
-          // cloudAccountPeerOwner): a session cached for the previous owner is
-          // closed and handshakes again after the takeover. The feature
-          // session that triggered this stays with its owner.
           openCustodySession: (owner) =>
             getElectronDaemonConnections().get(
               { ...caller, clientInstanceId: CLOUD_ACCOUNT_PEER_CLIENT },
@@ -735,27 +700,26 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
         );
       }
     },
-    onLeaseActive: () => {
+    onLeaseActive: (client) => {
       noteDaemonConnectionLeaseActive();
-      // CAN-10232: a reconnect may reach a daemon whose PAT copy is missing or stale.
       void daemonCredentialRoute.seed();
+      if (!stopped) void triggerCopilotSeedHandoff(client.identity.daemonEpoch);
+      if (!stopped) watchMcpOAuthEventsOnSession(true);
       notifyLeaseActive();
     },
-    // CAN-9912: W5 recovery fences every session; any hold refuses acquire.
     hold: () => getElectronDaemonHealth().getHold(),
     recovery: getElectronDaemonHealth().recovery,
     retrySequence: () => getElectronDaemonHealth().getRetrySequence(),
     onReachability: (event) => {
       getElectronDaemonHealth().observe(event);
-      // A lease reconnect, as after a respawn, reaches without onSession.
       if (event.kind === 'reached') {
         publishBackupWarning();
         notifyReached();
       }
     },
     onSetupFailure: reportDaemonConnectionSetupFailure,
-    // The handoff waits a refused daemon out and settles any attach it
-    // refuses; after it, a refusal is a failed start that warns and latches.
+    onRefusal: (note) =>
+      logMainProcessWarn('Background service call refused in the app', note),
     isRestartRefusal: (error) => {
       if (w5HandoffPhase !== 'pending') return false;
       const refusal = canopyDaemonRefusal(error);
@@ -770,14 +734,10 @@ export function getElectronDaemonConnections(): ElectronDaemonConnectionService<
   return connections;
 }
 
-/**
- * TRANSITIONAL (CAN-5543, GB12): the flip handoff's phase, as daemon
- * reachability sees it. Pending is a restart window (q-13): attach refusals
- * show nothing and Files reads stay in-process. A degraded handoff warns at
- * once and latches, so reads stop contacting a daemon that cannot serve this
- * app, with its typed failure code and closed launch facts; `cancelled` is
- * quit.
- */
+export function handOverWorkflowKeysOnSession(): Promise<void> {
+  return daemonCredentialRoute.seedFamily('workflow-vault-keys');
+}
+
 export function noteElectronW5Handoff(
   ...[phase, failure, launch]:
     | [phase: 'pending' | 'ready' | 'cancelled']
@@ -788,59 +748,69 @@ export function noteElectronW5Handoff(
       ]
 ): void {
   w5HandoffPhase = phase;
+  if (phase !== 'pending') {
+    settleHandoff();
+    for (const wake of Array.from(handoffWaiters)) wake();
+  }
   if (failure !== undefined)
     getElectronDaemonHealth().requireRestart(failure, launch);
 }
 
-/** Health remembers an early flip failure until a consumer depends on it. */
 export function setElectronDaemonFilesConsumerEnabled(enabled: boolean): void {
   const health = getElectronDaemonHealth();
   health.setConsumerEnabled('files_reads', enabled);
 }
 
-/** Files reads bypass the daemon meanwhile, with nothing shown. */
 export function isElectronW5HandoffPending(): boolean {
   return w5HandoffPhase === 'pending';
 }
 
+const handoffWaiters = new Set<() => void>();
+
+export function waitForElectronW5Handoff(signal: AbortSignal): Promise<void> {
+  if (!isElectronW5HandoffPending() || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const wake = (): void => {
+      handoffWaiters.delete(wake);
+      signal.removeEventListener('abort', wake);
+      resolve();
+    };
+    handoffWaiters.add(wake);
+    signal.addEventListener('abort', wake, { once: true });
+  });
+}
+
+let settleHandoff: () => void = () => undefined;
+const handoffSettled = new Promise<void>((resolve) => {
+  settleHandoff = resolve;
+});
+
 let settleFirstAttach: () => void = () => undefined;
-/** Settles once this process's first interface attach attempt settles. */
 const firstAttachSettled = new Promise<void>((resolve) => {
   settleFirstAttach = resolve;
 });
-/** Notified each time any interface session reaches the daemon. */
 const reachListeners = new Set<() => void>();
 
 function notifyReached(): void {
   for (const listener of Array.from(reachListeners)) {
     try {
       listener();
-    } catch {
-      // A listener never fails the connection or the others.
-    }
+    } catch {}
   }
 }
 
-/** Notified each time an interface session's lease is active on its client. */
 const leaseActiveListeners = new Set<() => void>();
 
 function notifyLeaseActive(): void {
   for (const listener of Array.from(leaseActiveListeners)) {
     try {
       listener();
-    } catch {
-      // A listener never fails the lease or the others.
-    }
+    } catch {}
   }
 }
 
 const connectionsDisposedListeners = new Set<() => void>();
 
-/**
- * Fires synchronously when {@link disposeElectronDaemonConnections} tears down
- * daemon sessions (quit or W5 recovery), so background stream consumers stop
- * reattaching without circular imports. Returns the unsubscribe.
- */
 export function onElectronDaemonConnectionsDisposed(
   listener: () => void,
 ): () => void {
@@ -850,10 +820,6 @@ export function onElectronDaemonConnectionsDisposed(
   };
 }
 
-/**
- * Each time an interface session's lease is active on its adopted client, as
- * after a reconnect; a reach comes before that. Returns the unsubscribe.
- */
 export function onElectronDaemonLeaseActive(listener: () => void): () => void {
   leaseActiveListeners.add(listener);
   return () => {
@@ -864,51 +830,52 @@ export function onElectronDaemonLeaseActive(listener: () => void): () => void {
 function settlingFirstAttach(
   attach: ElectronDaemonConnectionOptions<ElectronDaemonClient>['attach'],
 ): ElectronDaemonConnectionOptions<ElectronDaemonClient>['attach'] {
+  const attachAsOwner = sessionOwnerClaims.beforeSession(attach);
   return (signal, connected, opened, beforeDial, spawned) =>
-    attach(signal, connected, opened, beforeDial, spawned).finally(
+    attachAsOwner(signal, connected, opened, beforeDial, spawned).finally(
       settleFirstAttach,
     );
 }
 
-/**
- * The preference route's session getters (CAN-5722 F1c1, T37), over this
- * module's connections, which bind every session to the trusted host's data
- * root. The preferences session is leased under the route's own client
- * instance, so the daemon attributes its commits to it.
- */
 export interface ElectronDaemonPreferenceSessions {
-  /**
-   * The live session's client, or null. With none, asks for one in the
-   * background, only once `attempted` settled and while health isn't latched.
-   */
   client(): ElectronDaemonClient | null;
-  /** The owner session's client; rejects while this app isn't the daemon's owner. */
+  waitingForAnotherBuild?(): boolean;
+  isReconnecting?(): boolean;
   ownerClient(): Promise<ElectronDaemonOwnerClient>;
-  /** Whether `identity` is another build's daemon (CAN-8121). */
   isAnotherBuild(identity: ElectronDaemonClient['identity']): boolean;
-  /**
-   * Settles once this process's first attach attempt, then the preferences
-   * session's own first attempt, settled: a preference read never makes the
-   * first attach, and one before it proves nothing about the daemon.
-   */
   readonly attempted: Promise<void>;
-  /** Reached and adopted-lease notifications; returns the unsubscribe. */
   onReached(listener: () => void): () => void;
 }
 
+interface ElectronDaemonPreferenceSource {
+  readonly authorityId: () => Promise<string>;
+  readonly connections: () => Pick<
+    ElectronDaemonConnectionService<ElectronDaemonClient>,
+    'get'
+  >;
+  readonly firstAttachSettled: Promise<void>;
+}
+
+const MAIN_PREFERENCE_SOURCE: ElectronDaemonPreferenceSource = {
+  authorityId: async () => (await getHost()).authorityId,
+  connections: getElectronDaemonConnections,
+  firstAttachSettled,
+};
+
 export function getElectronDaemonPreferenceSessions(
   clientInstanceId: string,
+  source: ElectronDaemonPreferenceSource = MAIN_PREFERENCE_SOURCE,
 ): ElectronDaemonPreferenceSessions {
-  // Main's own session, as the W5 record port's: it lives until quit.
   const owner = new AbortController();
   let session: ElectronDaemonSession<ElectronDaemonClient> | undefined;
   let opening: Promise<void> | undefined;
   let mayOpen = false;
+  let waitingForAnotherBuild = false;
   const open = (): Promise<void> =>
     (opening ??= (async (): Promise<void> => {
       try {
-        const { authorityId } = await getHost();
-        session = await getElectronDaemonConnections().get(
+        const authorityId = await source.authorityId();
+        session = await source.connections().get(
           {
             principalId: 'local-desktop-user',
             clientInstanceId,
@@ -921,46 +888,52 @@ export function getElectronDaemonPreferenceSessions(
             ],
           },
           owner.signal,
+          { reprobe: waitingForAnotherBuild },
         );
-        // Its own reach can land before the session is set: drain again.
+        waitingForAnotherBuild = false;
         notifyReached();
-      } catch {
-        // The connection service reports why to health; saves stay held.
+      } catch (error) {
+        waitingForAnotherBuild =
+          isElectronW5HandoffPending() &&
+          canopyDaemonRefusal(error) === 'version_skew';
+        if (waitingForAnotherBuild) {
+          void handoffSettled.then(() => {
+            if (
+              w5HandoffPhase === 'ready' &&
+              !stopped &&
+              !getElectronDaemonHealth().isLatched()
+            )
+              void open();
+            else waitingForAnotherBuild = false;
+          });
+        }
       } finally {
         opening = undefined;
       }
     })());
-  const attempted = firstAttachSettled.then(async () => {
+  const attempted = source.firstAttachSettled.then(async () => {
     if (stopped) return;
-    // As every consumer: a latched start failure waits for a reach or Try again.
     if (!getElectronDaemonHealth().isLatched()) await open();
     mayOpen = true;
   });
   return {
+    waitingForAnotherBuild: () => waitingForAnotherBuild,
     client: (): ElectronDaemonClient | null => {
-      const live = session;
-      const state = live?.lease.state;
-      if (live && !live.signal.aborted && state === 'active') {
-        try {
-          // A lease replaces its client in place; the getter refuses meanwhile.
-          const { client } = live;
-          return client.signal.aborted ? null : client;
-        } catch {
-          return null;
-        }
-      }
-      // Still recovering: the lease brings its own client back.
+      if (waitingForAnotherBuild) return null;
+      const current = readElectronDaemonSession(session);
+      if (current.state === 'live') return current.client;
       if (
-        live &&
-        !live.signal.aborted &&
-        state !== 'released' &&
-        state !== 'failed'
+        current.state === 'ended' &&
+        mayOpen &&
+        !stopped &&
+        !getElectronDaemonHealth().isLatched()
       )
-        return null;
-      if (mayOpen && !stopped && !getElectronDaemonHealth().isLatched())
         void open();
       return null;
     },
+    isReconnecting: () =>
+      opening !== undefined ||
+      readElectronDaemonSession(session).state === 'recovering',
     ownerClient: async () =>
       (await import('./electron-daemon-owner')).getDaemonPipelineOwnerClient(),
     isAnotherBuild: (identity) =>
@@ -972,8 +945,6 @@ export function getElectronDaemonPreferenceSessions(
     attempted,
     onReached: (listener) => {
       reachListeners.add(listener);
-      // Reached is reported before a reconnecting lease adopts its client.
-      // Consumers must also retry once client() can return that live client.
       const stopLeaseActive = onElectronDaemonLeaseActive(listener);
       return () => {
         reachListeners.delete(listener);
@@ -985,33 +956,24 @@ export function getElectronDaemonPreferenceSessions(
 
 type Endpoint = Parameters<ElectronDaemonHost['connect']>[0]['endpoint'];
 
-/** Keyed by each connection's own identity, which a session's fenced client passes through. */
 const verifiedEndpoints = new WeakMap<
   ElectronDaemonClient['identity'],
   Endpoint
 >();
 
-/**
- * The endpoint a connection reached after both runtime checks passed, so a
- * window admitted on it connects where main did (CAN-8068). Trusted main only.
- */
 export function verifiedDaemonEndpoint(
   client: Pick<ElectronDaemonClient, 'identity'>,
 ): Endpoint | undefined {
   return verifiedEndpoints.get(client.identity);
 }
 
-/** Connects and initializes; never leases. */
 async function connectTrusted(
   trusted: ElectronDaemonHost,
   endpoint: Endpoint,
   setup: { readonly timeoutMs: number; readonly signal: AbortSignal },
-  /** Each authenticated socket, before initialize (CAN-10106 budget). */
   opened?: (connection: ElectronDaemonTransport) => void,
-  /** Awaited before this dial: the session's earlier sockets have closed. */
   beforeDial?: (signal: AbortSignal) => Promise<void>,
 ): Promise<ElectronDaemonClient> {
-  // The attach signal carries W5 recovery: no dial once it begins.
   setup.signal.throwIfAborted();
   await beforeDial?.(setup.signal);
   setup.signal.throwIfAborted();
@@ -1021,13 +983,9 @@ async function connectTrusted(
     ...(opened && { onConnection: opened }),
     clientName: 'desktop',
     clientVersion: app.getVersion(),
-    // Electron main records daemon builds' generation reports (CAN-5627)
-    // and daemon reads' read reports (CAN-5691).
     clientCapabilities: [
       WORKER_CODE_GRAPH_GENERATION_REPORT_CAPABILITY,
       WORKER_CODE_GRAPH_READ_REPORT_CAPABILITY,
-      // Only this verified connection keeps daemon failure references
-      // (CAN-8606); every other client drops them.
       CORE_ERROR_REFERENCE_CAPABILITY,
     ],
     definitions: ELECTRON_DAEMON_DEFINITIONS,
@@ -1036,24 +994,16 @@ async function connectTrusted(
   return client;
 }
 
-/** The record port the daemon-backed W5 store calls, at these versions. */
 const W5_REQUIRED_OPERATIONS = {
   ...CORE_WORKSPACE_RECORDS_QUERY_DEFINITIONS,
   ...CORE_WORKSPACE_RECORDS_INSTRUCTION_DEFINITIONS,
 };
 
-/**
- * TRANSITIONAL (CAN-5722 Q3 (b), GB12): under a compiled daemon preferences
- * row, the flip launch waits out a W5 daemon that doesn't serve the document,
- * then attaches to it anyway; saves wait in the outbox meanwhile. Remove at
- * W15 with GB12.
- */
 const PREFERENCE_DOCUMENT_OPERATIONS = {
   'core.config.document.get':
     CORE_CONFIG_DOCUMENT_QUERY_DEFINITIONS['core.config.document.get'],
 };
 
-/** Lease-free reads only, so a daemon's idle grace keeps running. */
 async function classifyW5Daemon(
   client: ElectronDaemonClient,
   deadline: CanopyDaemonDeadline,
@@ -1068,7 +1018,6 @@ async function classifyW5Daemon(
     };
     return Promise.all([
       client.query('core.runtime.manifest.get', {}, options),
-      // Health only tells writer_held from a daemon to wait out.
       client
         .query('core.runtime.health.get', {}, options)
         .catch(() => undefined),
@@ -1083,7 +1032,6 @@ async function classifyW5Daemon(
   });
 }
 
-/** Closes and refuses a daemon that cannot serve the W5 store. */
 async function requireW5Capability(
   client: ElectronDaemonClient,
   signal: AbortSignal,
@@ -1100,8 +1048,6 @@ async function requireW5Capability(
   }
   if (verdict.kind === 'accept') return;
   await client.close();
-  // The handoff already waited a refused daemon out; a connection never waits
-  // on a capability refusal (attach waits only for a withdrawing daemon).
   throw verdict.kind === 'wait'
     ? canopyDaemonRefusalError(
         'peer_held',
@@ -1116,36 +1062,20 @@ async function requireW5Capability(
 }
 
 export type ElectronW5DaemonProbe =
-  /** Nothing live: a launch spawns ours. */
   | { readonly kind: 'absent' }
   | { readonly kind: 'accept' }
-  /** A peer holds the log; it will not go idle, so nothing waits. */
   | { readonly kind: 'refuse'; readonly refusal: 'writer_held' }
-  /**
-   * Live but unable to serve W5, or refusing connections: wait it out. A
-   * daemon that outlives the wait refuses `refusal`, else `peer_held`.
-   */
   | {
       readonly kind: 'wait';
       readonly descriptor: CanopyRuntimeDescriptor;
-      /** An older W5 build's daemon after an update, or an RC or prod peer. */
       readonly refusal?: 'version_skew';
-      /** Serves W5 but not the preference document: attach once the wait runs out. */
       readonly afterWait?: 'attach';
-      /**
-       * Serves W5 but is another build (CAN-8121), as after an in-app
-       * update: never routed to while it publishes. It carries no
-       * `afterWait`, served preference document or not: at the bound
-       * `settleRefusedW5Daemon`'s Q1 branch alone decides.
-       */
       readonly anotherBuild?: {
-        /** Opaque; {@link admitElectronDaemonOfAnotherBuild} takes it. */
         readonly instance: string;
         readonly buildVersion: string;
       };
     };
 
-/** GB12 step 1: reads, connects and classifies without a lease; closes what it opened. */
 export async function probeElectronDaemonW5(
   timeoutMs: number,
   signal?: AbortSignal,
@@ -1168,7 +1098,6 @@ export async function probeElectronDaemonW5(
         }),
       toCanopyClientError,
       (pending) => {
-        // Discovery can finish late; its returned client still needs closing.
         void pending
           .then((late) =>
             late.kind === 'live' ? late.value.close() : undefined,
@@ -1191,7 +1120,6 @@ export async function probeElectronDaemonW5(
           ? PREFERENCE_DOCUMENT_OPERATIONS
           : undefined,
       );
-      // Either serves W5, so either could be routed to: check its build first.
       if (
         verdict.kind === 'accept' ||
         (verdict.kind === 'wait' && verdict.afterWait === 'accept')
@@ -1221,9 +1149,7 @@ export async function probeElectronDaemonW5(
         ? { kind: 'refuse', refusal: 'writer_held' }
         : { kind: 'wait', descriptor, refusal: 'version_skew' };
     } catch (error) {
-      // Timeout/cancellation may close the socket too; they are not idle exits.
       if (deadline.failure) throw deadline.failure;
-      // A daemon exiting on idle can drop the probe mid-read.
       if (
         client.signal.aborted ||
         toCanopyClientError(error).payload.kind === 'unavailable'
@@ -1237,7 +1163,6 @@ export async function probeElectronDaemonW5(
   }
 }
 
-/** Re-reads the descriptor until `descriptor`'s daemon stops publishing. */
 export async function waitForElectronDaemonRelease(
   descriptor: CanopyRuntimeDescriptor,
   timeoutMs: number,
@@ -1252,21 +1177,10 @@ export async function waitForElectronDaemonRelease(
   });
 }
 
-/** A descriptor read and a process inspection are local; this bounds a stuck one. */
 const PUBLISHED_IDENTITY_TIMEOUT_MS = 10_000;
 
-export type PublishedDaemonIdentity =
-  /** Still published, and its PID still has the start identity it published. */
-  | 'same'
-  /** It stopped publishing, or another daemon publishes in its place. */
-  | 'changed'
-  /** A failed read or inspection, a malformed descriptor, or a PID that is gone or reused. */
-  | 'unconfirmed';
+export type PublishedDaemonIdentity = 'same' | 'changed' | 'unconfirmed';
 
-/**
- * CAN-8314: re-reads the descriptor and inspects the PID it names, before a
- * signal to `descriptor`'s daemon. Lease-free; never connects or signals.
- */
 export async function confirmPublishedElectronDaemon(
   descriptor: CanopyRuntimeDescriptor,
   signal: AbortSignal,
@@ -1308,11 +1222,6 @@ export async function confirmPublishedElectronDaemon(
   }
 }
 
-/**
- * The verified authority and canonical data root a daemon read projects
- * against. Trusted main only; resolving it prepares the data root but never
- * contacts a daemon.
- */
 export async function getElectronDaemonFilesContext(): Promise<{
   authorityId: string;
   canonicalDataRoot: string;
@@ -1321,22 +1230,15 @@ export async function getElectronDaemonFilesContext(): Promise<{
   return { authorityId, canonicalDataRoot };
 }
 
-/**
- * Document lifetimes shared by every migrated consumer, so one renderer
- * document holds one daemon session.
- */
 export function getElectronDaemonCallerLifetime(): ElectronDaemonCallerLifetime {
   if (!lifetime) {
     lifetime = createElectronDaemonCallerLifetime();
-    // Created after quit began: every owner is already closed.
     if (stopped) lifetime.disposeAll();
   }
   return lifetime;
 }
 
-/** Quit, before the W5 slot: ends document sessions, keeping W5 sessions and observation. */
 export function disposeElectronDaemonCallerLifetimes(): void {
-  // Quitting is never an unreachable service, though W5 sessions stay open.
   getElectronDaemonHealth().stop();
   lifetime?.disposeAll();
 }
@@ -1344,9 +1246,8 @@ export function disposeElectronDaemonCallerLifetimes(): void {
 export async function disposeElectronDaemonConnections(): Promise<void> {
   stopped = true;
   const draining = disposeHost();
-  // Ends the custody session and any open retries (CAN-6997).
+  sessionOwnerClaims.stop();
   cloudAccountPeerOwner.abort();
-  // Before the sessions close: quitting is never an unreachable service.
   getElectronDaemonHealth().stop();
   lifetime?.disposeAll();
   await workspaceCommitEvents
@@ -1359,15 +1260,11 @@ export async function disposeElectronDaemonConnections(): Promise<void> {
   for (const listener of Array.from(connectionsDisposedListeners)) {
     try {
       listener();
-    } catch {
-      // One teardown listener never blocks sibling cleanup.
-    }
+    } catch {}
   }
   try {
     await connections?.dispose();
   } finally {
-    // A daemon still starting is never left behind uncommitted (CAN-9855),
-    // even when a session's cleanup timed out.
     await draining;
   }
 }

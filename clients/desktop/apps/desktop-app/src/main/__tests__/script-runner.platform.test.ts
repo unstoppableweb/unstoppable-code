@@ -1,10 +1,3 @@
-/**
- * Worktree teardown must stop every owned script process, including descendants.
- * runShellScript exercises the worker.script.execute process runner through the
- * desktop host adapter, and worktree drain stops its real OS process tree.
- * Cancellation flows live in Electron goldens; executable qualification and
- * focused buffer regressions remain in ignored scratch.
- */
 import { execFile as execFileCallback } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
@@ -12,8 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HANDSHAKE_SOURCE } from './runner-fixtures/handshake';
 
-// Keep the desktop monitoring service off the import path; execution,
-// signals, pipes and process cleanup below all use real OS processes.
 jest.mock('../resource-monitor', () => ({
   getResourceMonitorService: (): {
     registerProcess(): { unregister(): void };
@@ -36,8 +27,6 @@ async function isLiveProcess(pid: number): Promise<boolean> {
   if (process.platform === 'linux') {
     try {
       const value = await readFile(`/proc/${pid}/stat`, 'utf8');
-      // Zombies are not live descendants or writers, even if init has not
-      // reaped them yet. Probe once, never retry waiting for external reaping.
       return !['Z', 'X'].includes(
         value.slice(value.lastIndexOf(')') + 2).split(/\s+/)[0],
       );
@@ -61,7 +50,6 @@ async function isLiveProcess(pid: number): Promise<boolean> {
     ]);
     return stdout.trim().length > 0 && !stdout.trim().startsWith('Z');
   } catch (error) {
-    // ps returns 1 when the process no longer exists.
     if (
       error &&
       typeof error === 'object' &&
@@ -89,9 +77,6 @@ posix('CAN-3211 worktree script cleanup', () => {
 
   beforeEach(async () => {
     directory = await mkdtemp(join(tmpdir(), 'runner-'));
-    // Ubuntu's interactive system bashrc prints sudo onboarding in a fresh
-    // HOME unless hushlogin exists. Keep it out of the isolated fixture HOME
-    // without changing the production shell argv or the user's script.
     await writeFile(join(directory, '.hushlogin'), '');
     fixture = join(directory, 'handshake.cjs');
     await writeFile(fixture, HANDSHAKE_SOURCE);

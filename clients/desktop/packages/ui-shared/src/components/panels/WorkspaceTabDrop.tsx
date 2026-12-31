@@ -39,8 +39,6 @@ interface Split {
   box: Box;
 }
 
-/** One unclipped preview across the grid. The tab bars own sorting and
- * insertion. The source keeps a neutral center for changing your mind. */
 export function WorkspaceTabDrop({
   hostRef,
   controller,
@@ -175,16 +173,12 @@ export function WorkspaceTabDrop({
       }
     };
     const leave = (event: DragEvent): void => {
-      if (
-        !(
-          event.relatedTarget instanceof Node &&
-          host.contains(event.relatedTarget)
-        )
-      )
+      if (!(
+        event.relatedTarget instanceof Node &&
+        host.contains(event.relatedTarget)
+      ))
         finish();
     };
-    // Capture enter too. Crossing many rows can yield consecutive enters
-    // without an over, and the strip consumes its own reorder events.
     host.addEventListener('dragenter', track, true);
     host.addEventListener('dragover', track, true);
     host.addEventListener('drop', track, true);

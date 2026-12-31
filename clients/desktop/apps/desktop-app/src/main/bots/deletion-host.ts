@@ -14,7 +14,7 @@ import {
   hasActiveWorkspacePanelLayoutHoldScope,
   removeWorkspaceWorktreeDataPreservingPanelLayout,
 } from '../lib/w5-workspace-directory-removal';
-import { getBotArchiveService } from './archive-host';
+import { countRunningBotTurns, getBotArchiveService } from './archive-host';
 import {
   createBotDeletionService,
   type BotDeletionDependencies,
@@ -23,20 +23,11 @@ import {
 import { isBotsExperimentEnabled } from './gate';
 import { getBotRegistryStore } from './store-runtime';
 import type * as DaemonBotShareRoute from '../lib/daemon-bots-share-route';
-import { getAllActiveSessionInfos } from '@canopy/core-runtime/node/agent/session';
-
-/**
- * BOTS-27 (D6): the Bot deletion owner in Electron main, over the paths the
- * app already uses: the Bot archive (BOTS-56), the Work Entry archive, the
- * automations service, the archived-container store and the Bot registry.
- * Services load on first use, so building it loads none of them.
- */
 
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-/** Remove `path` without following a link at its root; absent is fine. */
 async function removeTree(path: string): Promise<void> {
   try {
     const entry = await lstat(path);
@@ -51,16 +42,10 @@ async function removeTree(path: string): Promise<void> {
   await rm(path, { recursive: true, force: true });
 }
 
-/** CAN-9910: core-daemon's share route; main has no share handlers. */
 function daemonShareRoute(): Promise<typeof DaemonBotShareRoute> {
   return import('../lib/daemon-bots-share-route');
 }
 
-/**
- * What a Bot's deletion needs from Electron main: its share, chats, Tasks,
- * schedules, archive and files. The in-process deletion owner uses them, and
- * so does core-daemon's, through `owner.bots.delete.*` (CAN-9910 B3b).
- */
 export const MAIN_BOT_DELETION_HOST: Pick<
   BotDeletionDependencies,
   | 'share'
@@ -74,9 +59,6 @@ export const MAIN_BOT_DELETION_HOST: Pick<
   | 'removeBotFiles'
   | 'withBotPurgeLayoutHolds'
 > = {
-  // CAN-9594, CAN-9910: a delete's share steps run in core-daemon's per-Bot
-  // share queue, the share record's one writer. A daemon that can't be
-  // reached refuses the acceptance and fails the stop, so the delete stops.
   share: {
     takeDeleteAcceptance: async (botId) =>
       (await daemonShareRoute()).takeBotShareDeleteAcceptanceInDaemon(botId),
@@ -85,21 +67,12 @@ export const MAIN_BOT_DELETION_HOST: Pick<
         botId,
         acceptUnreadable,
       ),
-    // A failed restore's undo writes the tombstone back only inside the
-    // share queue. Main can't run it in the daemon's queue, so the Bot stays
-    // restored (the deletion owner logs it), as on core-daemon's own delete.
     runIfUnshared: () => Promise.resolve(false),
   },
-  hasRunningTurns: (projectId) =>
-    Promise.resolve().then(() =>
-      getAllActiveSessionInfos().some(
-        (info) => info.projectId === projectId && info.turnActive,
-      ),
-    ),
+  hasRunningTurns: async (projectId) =>
+    (await countRunningBotTurns(projectId)) > 0,
   listTasks: async (projectId) => {
     const { listWorkEntries } = await import('../lib/cowork-work-entries');
-    // Strict: an unreadable registry must refuse a delete or a purge,
-    // never read as "no Tasks".
     return (await listWorkEntries(projectId, { strictRead: true }))
       .map((entry) => entry.id)
       .filter((id) => id !== BOT_PRIMARY_SCOPE_ID);
@@ -128,8 +101,6 @@ export const MAIN_BOT_DELETION_HOST: Pick<
       (manifest) => manifest.restoredTo === undefined,
     ).length;
   },
-  // Strict: unreadable settings refuse the purge (the next sweep tries
-  // again) rather than purge on a default window.
   retentionDays: async (projectId) => {
     const { resolveContainerRetentionDays } =
       await import('../lib/archived-container-retention');
@@ -156,7 +127,6 @@ export const MAIN_BOT_DELETION_HOST: Pick<
     const { guardBotStorage } = await import('./bot-entry-guard');
     const projectId = projectIdForBotId(botId);
     const folder = getAppManagedChatWorkspaceDir(projectId);
-    // Link-free and contained, as every other removal in the folder.
     await guardBotStorage(projectId, [folder]);
     let folderStats;
     try {
@@ -173,11 +143,6 @@ export const MAIN_BOT_DELETION_HOST: Pick<
       } else if (!folderStats.isDirectory()) {
         await rm(folder, { recursive: true, force: true });
       } else {
-        // Delegate daemon-owned panel-layout.json removal (including the
-        // Primary scope) under confirmed dataCleanup holds so Electron main
-        // never unlinks panel-layout.json directly (CAN-9905). When called
-        // inside `withBotPurgeLayoutHolds`, reuse the outer hold scope so holds
-        // stay active until `purgeDeleted` commits.
         const removeFolderEntries = async (): Promise<void> => {
           const children = await readdir(folder);
           for (const child of children) {
@@ -213,7 +178,6 @@ export const MAIN_BOT_DELETION_HOST: Pick<
         }
       }
     }
-    // `<data>/bots/<botId>/`: the Bot's memory, through its owner.
     const { removeDeletedBotMemory } =
       await import('../memory/local/memory-store');
     await removeDeletedBotMemory(botId);
@@ -227,8 +191,6 @@ export function getBotDeletionService(): BotDeletionService {
     ...MAIN_BOT_DELETION_HOST,
     store: getBotRegistryStore(),
     archive: getBotArchiveService(),
-    // Keyed per Bot and revision, so a retry after an unknown outcome
-    // replays the same tombstone instead of writing a second one.
     tombstone: (botId, expectedRevision) => {
       const key = `bots.delete:${botId}:${expectedRevision}`;
       return getBotRegistryStore().delete(botId, expectedRevision, {

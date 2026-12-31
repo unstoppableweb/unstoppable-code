@@ -12,7 +12,6 @@ import { bringMainWindowForward } from '@/lib/panels/main-window-focus';
 import { filterWatchersForScope } from './automations-panel-data';
 import { useAutomationsStore } from '@/stores/automationsStore';
 
-/** Desktop presentation host; shared panel owns all Workflows rendering. */
 export function AutomationsPanel(props: AutomationsPanelProps): JSX.Element {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const watcherId = useWorkflowsPanelWatcherStore(

@@ -1,4 +1,3 @@
-/** Content-free journal facts for a delta-journal scope; reads the journal only. */
 import { dirname, join } from 'node:path';
 import {
   chatManifestRecord,
@@ -24,19 +23,12 @@ export function scopeManifestPath(scope: {
 }
 
 export interface DeltaJournalSummary {
-  /** Size of the journal file. */
   journalBytes: number;
-  /** End of its verified prefix. */
   validEnd: number;
-  /** Verified commit records in the current segment. */
   recordCount: number;
   tornTail?: DeltaJournalTornTail;
 }
 
-/**
- * Size and integrity facts about a scope's journal, for content-free
- * diagnostics. Reads and verifies the journal only; never the transcripts.
- */
 export async function summarizeDeltaJournal(scope: {
   directory: string;
   scopeId: string;
@@ -55,7 +47,6 @@ export async function summarizeDeltaJournal(scope: {
     scope.scopeId,
     scope.maxManifestVersion ?? 4,
   );
-  // A scope that selects no journal summarizes any leftover version 1 file.
   const journal = await readDeltaJournal(
     scope.directory,
     scope.scopeId,

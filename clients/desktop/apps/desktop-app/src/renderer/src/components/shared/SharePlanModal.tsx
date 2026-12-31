@@ -25,8 +25,6 @@ import { planShareAccess, useAccountDirectory } from './plan-share-access';
 
 export type PlanShareScope = 'team' | 'organization';
 
-// Re-scoping a plan share is not supported yet (CAN-5904), so the audience
-// stays locked and the reason names the way out.
 const AUDIENCE_LOCKED_REASON = 'Stop sharing to choose a different audience.';
 const SYNC_FAILED_TITLE = "The last update didn't reach the cloud";
 const SYNC_FAILED_FALLBACK = 'The last update failed.';
@@ -46,21 +44,13 @@ interface SharePlanModalProps {
   onClose: () => void;
   onShare: (request: SharePlanShareRequest) => Promise<TrackedPlanData | null>;
   onShared?: (plan: TrackedPlanData) => void;
-  /** Stops sharing the plan; resolves the plan with its `share` cleared. */
   onUnshare: () => Promise<TrackedPlanData | null>;
-  /** Fires after Stop sharing landed, before the panel closes. */
   onUnshared?: (plan: TrackedPlanData | null) => void;
-  /** The Share button the panel anchors to. */
   anchorRef?: RefObject<HTMLElement | null>;
 }
 
 const PLAN_ACCESS: readonly ShareAccessKind[] = ['team', 'organization'];
 
-/**
- * The plan share, as the General access panel (CAN-8226): the first pick
- * shares it at once. A plan's audience is fixed once shared, so a shared
- * plan shows its audience locked with the way out, Stop sharing.
- */
 export function SharePlanModal({
   planId,
   planTitle,
@@ -93,7 +83,6 @@ export function SharePlanModal({
     };
   }, [remoteId, scope]);
 
-  // Another window stopped sharing while this panel showed the share.
   const openedOnShare = useRef(planShare !== undefined);
   const stoppingHere = useRef(false);
   useEffect(() => {
@@ -115,7 +104,11 @@ export function SharePlanModal({
     async (
       next: ShareAccessChoice,
     ): Promise<{ readonly link: string | null }> => {
-      if (next.kind === 'public')
+      if (
+        next.kind === 'public' ||
+        next.kind === 'private' ||
+        next.kind === 'invited'
+      )
         throw new Error('Choose a team or organization for this plan.');
       const plan = await onShare({
         shareScope: next.kind,
@@ -181,7 +174,6 @@ export function SharePlanModal({
       if (!plan) throw new Error('The plan could not be shared.');
       onShared?.(plan);
     } catch (error) {
-      // Shown in the notice beside Try sharing again, and recorded.
       reportClientAppError(error);
       setRetryError(resolveSharedResourceErrorMessage(error));
     } finally {

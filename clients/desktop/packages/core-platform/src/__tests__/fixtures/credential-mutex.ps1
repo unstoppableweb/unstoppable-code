@@ -1,4 +1,3 @@
-# Independent synchronization-object ACL observer/holder. stdin EOF releases the handle.
 param([string]$Name, [string]$Mode = 'private')
 $ErrorActionPreference = 'Stop'
 if ($Mode -eq 'event') {

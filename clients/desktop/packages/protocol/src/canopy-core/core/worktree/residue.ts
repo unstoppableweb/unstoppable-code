@@ -87,7 +87,6 @@ export const CoreWorktreeResidueWarningCodeSchema = z.enum([
   'case-alias',
   'result-truncated',
 ]);
-/** The archive manifest fields the residue report reads; other fields pass through. */
 export const CoreWorktreeResidueArchiveManifestSchema = z.looseObject({
   version: z.union([z.literal(1), z.literal(2), z.literal(3)]),
   id: z.string().min(1),
@@ -107,7 +106,6 @@ export const CoreWorktreeResidueArchiveManifestSchema = z.looseObject({
     })
     .optional(),
 });
-/** A browser task slot record, as the browser profile writer stores it. */
 export const CoreWorktreeResidueTaskSlotSchema = z.looseObject({
   schemaVersion: z.literal(1),
   scope: z.discriminatedUnion('kind', [
@@ -133,7 +131,6 @@ export const CoreWorktreeResidueTaskSlotSchema = z.looseObject({
 export const CORE_WORKTREE_RESIDUE_LIMITS = Object.freeze({
   entries: 5000,
   encodedBytes: 2 * 1024 * 1024,
-  // A macOS name holds up to 255 Unicode characters, so up to 1020 UTF-8 bytes.
   nameBytes: 1024,
 });
 export const CoreWorktreeResidueParamsSchema = z.strictObject({
@@ -269,7 +266,6 @@ export const CoreWorktreeResidueErrorSchema = CanopyErrorPayloadSchema.extend({
     .optional(),
   retry: z.strictObject({ kind: z.literal('never') }),
 });
-// Admission only: only the daemon composes a handler, not CANOPY_* registries.
 export const CORE_WORKTREE_RESIDUE_QUERY_DEFINITIONS =
   defineCanopyQueryRegistry('core', {
     'core.worktree.residue.get': defineCanopyQuery({

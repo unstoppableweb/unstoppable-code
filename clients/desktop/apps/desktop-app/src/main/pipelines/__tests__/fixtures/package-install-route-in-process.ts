@@ -1,8 +1,3 @@
-// CAN-9910 (Audit #430): the kill qualification child's stand-in for main's
-// pipeline package route. The bundler sends every import of the route here;
-// this module re-exports the real one and serves the four
-// `core.pipeline.packageInstalls.*` senders in process, through the same
-// locked ledger writer the daemon composes. Test-only.
 import type {
   CapabilityPackageInstallOwner,
   CapabilityPackageInstallRecordV1,

@@ -29,12 +29,6 @@ export interface UnbillableModelSwitch {
   readonly switchModel: ChatModel;
 }
 
-/**
- * When the composer's model can't run for this account and the user's own AI
- * gateway has one that can, what to tell them and what to switch to. The
- * switch target is the gateway's route for the same model when it has one,
- * otherwise the model a new chat would default to.
- */
 export function useUnbillableModelSwitch(
   model: ChatModel | undefined,
 ): UnbillableModelSwitch | null {

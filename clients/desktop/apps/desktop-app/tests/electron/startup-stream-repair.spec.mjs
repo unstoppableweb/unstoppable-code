@@ -33,6 +33,7 @@ const TARGET = Object.freeze({
 });
 
 const ANCHOR_MESSAGE_ID = `delegated-agent-${DELEGATION_ID}-run-${RUN_GENERATION}`;
+const ROW_ID = `${ANCHOR_MESSAGE_ID}:startup-repair-row`;
 const PROMPT = 'Retain this stream for startup repair.';
 
 function routeSnapshot() {
@@ -183,10 +184,6 @@ function startupRepairDelegationRecord() {
   };
 }
 
-/**
- * Seed the isolated data root directly on disk before launch: format-4 parent
- * chat + open child stream + retained v3 delegation record in `delegation/runs`.
- */
 async function seedStartupRepairDataRoot(userDataDir) {
   const { require: tsRequire } = await import('tsx/cjs/api');
   const { ChatStateV2Repository } = tsRequire(
@@ -228,9 +225,14 @@ async function seedStartupRepairDataRoot(userDataDir) {
     'chat-storage-v2',
     storageKey,
   );
+  const seederRows = STORAGE_OWNERSHIP.map((row) =>
+    row.id === 'chat_storage_v2' || row.id === 'chat_storage_manifests'
+      ? { ...row, transitionOwner: 'daemon', currentWriters: ['daemon'] }
+      : row,
+  );
   const repository = new ChatStateV2Repository({
     writerPrincipal: 'daemon',
-    ownershipRows: STORAGE_OWNERSHIP,
+    ownershipRows: seederRows,
     enableFormat4: true,
     deltaJournalIncrementalStreamMetadata: true,
   });
@@ -261,7 +263,7 @@ async function seedStartupRepairDataRoot(userDataDir) {
       'e2e-startup-repair-row-v1',
       [
         {
-          id: 'startup-repair-row',
+          id: ROW_ID,
           role: 'assistant',
           timestamp: CREATED_AT,
           parentBlockId: ANCHOR_MESSAGE_ID,
@@ -320,10 +322,6 @@ function readStreamDescriptorSummary(workspaceRoot, storageKey) {
   };
 }
 
-/**
- * Read the retained delegation and parent card through daemon-owned read APIs
- * without opening a chat tab or starting a delegation actor.
- */
 async function readDaemonStartupRepairState(window) {
   return window.evaluate(
     async ({ projectId, worktreeId, chatId, delegationId, runGeneration }) => {
@@ -441,13 +439,12 @@ test('startup stream repair settles a never-opened stream card after restart', a
       readDelegationStreamRows(seeded.workspaceRoot, seeded.storageKey, TARGET),
     ).toMatchObject([
       {
-        id: 'startup-repair-row',
+        id: ROW_ID,
         itemRevision: 0,
         final: true,
       },
     ]);
 
-    // The target worktree/chat is never navigated to before or after restart.
     await closeCanopy(electronApp, userDataDir, { keepUserData: true });
     electronApp = (
       await launchCanopy({
@@ -462,10 +459,6 @@ test('startup stream repair settles a never-opened stream card after restart', a
     const driver = new CanopyAppDriver(window);
     await driver.waitForShell({ timeout: 30_000 });
 
-    // CAN-9908 / CAN-9909: the daemon runs the repair pass and owns reads of
-    // delegation_records. Poll daemon-owned reads and the on-disk stream
-    // descriptor until the retained run settles without opening the chat or
-    // creating a live scope actor.
     await expect
       .poll(
         async () => {
@@ -520,7 +513,7 @@ test('startup stream repair settles a never-opened stream card after restart', a
       readDelegationStreamRows(seeded.workspaceRoot, seeded.storageKey, TARGET),
     ).toMatchObject([
       {
-        id: 'startup-repair-row',
+        id: ROW_ID,
         itemRevision: 0,
         final: true,
       },

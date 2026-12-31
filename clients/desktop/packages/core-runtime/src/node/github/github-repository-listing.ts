@@ -1,5 +1,6 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import {
+  CORE_INTEGRATION_GITHUB_REPOSITORIES_PAGE_SIZE,
   CORE_INTEGRATION_GITHUB_REPOSITORIES_QUERY_DEFINITIONS,
   type CoreIntegrationGitHubRepositoriesReadResult,
   type CoreIntegrationGitHubRepositoryAccess,
@@ -19,45 +20,19 @@ import type { GitHubHeaders } from './broker/rate-limit';
 import { gitHubFailure } from './github-errors';
 import { GitHubRequestError } from './request-handle';
 
-/*
- * CAN-9912 L6 (Ruling 12:38, Ruling 13:12 / Mike 13:01:40Z): the
- * repositories the GitHub credential reaches, for
- * `core.integration.github.repositories.read`, moved from Electron main's
- * lib/github-repo-listing.ts with its limits: `GET /user/repos` for owned,
- * collaborator and organization-member repositories, most recently updated
- * first, 100 per page and 300 at most, 15 seconds a request and 30 a
- * lookup, cached for 60 seconds.
- *
- * The credential is resolved as the app's resolveGitHubCredential does: the
- * stored PAT first, then the `gh` sign-in's token whenever the PAT is not
- * available, the vault being locked or unavailable included. It is held in
- * memory only, for one request's authorization header, and zeroed after;
- * nothing logged, thrown or returned carries it. The cache and the broker's
- * quota are keyed by the credential's HMAC under a per-process key, so a
- * saved, removed or switched credential is a new key and Electron main
- * invalidates nothing.
- */
-
 const API = 'https://api.github.com/user/repos';
-const MAX_REPOS = 300;
 const PAGE_SIZE = 100;
 const CACHE_TTL_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 15_000;
-const LOOKUP_TIMEOUT_MS = 30_000;
+const NEXT_PAGE_TIMEOUT_MS = 30_000;
 const CALLER = 'core-integration-github-repositories';
 
 type Snapshot = CoreIntegrationGitHubRepositoriesReadResult;
 
-/**
- * The stored PAT as the vault's credential authority answers it: the
- * `github-api` resolution of a `GitHubCredentialSource`, by its shape only,
- * so this file takes no dependency on the Git policy.
- */
 export interface GitHubListingPatSource {
   resolve(purpose: 'github-api'): Promise<
     | {
         readonly kind: 'available';
-        /** Owned by the listing, which zeroes it. */
         readonly material: Uint8Array;
         admit<T>(
           use: () => T,
@@ -70,45 +45,25 @@ export interface GitHubListingPatSource {
   >;
 }
 
-/** Where the listing's credential comes from, in this order. */
 export interface GitHubRepositoryListingCredentials {
-  /** The stored PAT (the vault's credential authority): always asked first. */
   readonly pat: GitHubListingPatSource;
-  /** The `gh` sign-in, asked whenever the stored PAT is not available. */
   readonly githubCli?: {
-    /**
-     * A fresh copy of its token, which the listing zeroes; `null` when `gh`
-     * has none or the desktop holds a PAT (main reads as that PAT then).
-     */
     token(): Promise<Uint8Array | null>;
-    /**
-     * Asked again right before a request goes out under `gh`: `false` once
-     * the desktop holds a PAT, and the request is refused as stale.
-     */
     stillServes(): Promise<boolean>;
   };
 }
 
-/**
- * The host's side of one listing request, as the daemon's GitHub read
- * transport is for the pull request reads: it sends `GET url` to GitHub with
- * `material` as the request's credential header, built by the host, never
- * here. It must read `material` before it returns, since the listing zeroes
- * it right after; it keeps no copy.
- */
 export type GitHubListingSend = (request: {
   readonly url: string;
   readonly material: Uint8Array;
   readonly signal: AbortSignal;
 }) => Promise<Response>;
 
-/** One credential: its bytes and how to use them under its own admission. */
 interface Credential {
   readonly material: Uint8Array;
   use<T>(send: (material: Uint8Array) => T): Promise<T | null>;
 }
 
-/** A broker error, so the broker answers it at once and never retries it. */
 function notAuthenticated(): GitHubBrokerError {
   return new GitHubBrokerError(
     'not_authenticated',
@@ -146,7 +101,6 @@ async function resolveCredential(
   };
 }
 
-/** GitHub's answer other than 200: its status and quota headers only. */
 class GitHubListingResponseError extends Error {
   readonly status: number;
   readonly response: {
@@ -161,7 +115,6 @@ class GitHubListingResponseError extends Error {
   }
 }
 
-/** The quota and pause headers the broker reads, and no other. */
 function quotaHeaders(response: Response): GitHubHeaders {
   const headers: GitHubHeaders = {};
   response.headers.forEach((value, name) => {
@@ -182,7 +135,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 const text = (value: unknown): string | null =>
   typeof value === 'string' ? value : null;
 
-/** One listed repository, or `null` when GitHub's row lacks a field. */
 function rowOf(item: unknown): {
   repo: CoreIntegrationGitHubRepositorySummary;
   access: CoreIntegrationGitHubRepositoryAccess;
@@ -249,7 +201,6 @@ const REQUEST_CODES = {
   invalid_response: 'invalid_response',
 } as const;
 
-/** A failure as a fixed-text request error; no cause rides on it. */
 function requestError(error: unknown): GitHubRequestError {
   if (error instanceof GitHubRequestError) return error;
   if (!isGitHubBrokerError(error))
@@ -263,14 +214,12 @@ function requestError(error: unknown): GitHubRequestError {
 
 export interface GitHubRepositoryListing {
   read(signal: AbortSignal): Promise<Snapshot>;
-  /** Drops stored snapshots only, for heap pressure. */
   clear(): void;
   shutdown(): void;
 }
 
 export function createGitHubRepositoryListing(options: {
   readonly credentials: GitHubRepositoryListingCredentials;
-  /** Spend summaries, which carry no credential. */
   readonly log: (message: string) => void;
   readonly send: GitHubListingSend;
   readonly now?: () => number;
@@ -284,7 +233,6 @@ export function createGitHubRepositoryListing(options: {
   const pending = new Map<string, Promise<Snapshot>>();
   let sequence = 0;
 
-  // One scheduler, quota ledger and pause state per credential scope.
   const brokers = new Map<string, GitHubBroker<object>>();
   const lease = Object.freeze({});
   const brokerFor = (scope: string): GitHubBroker<object> => {
@@ -312,7 +260,6 @@ export function createGitHubRepositoryListing(options: {
     return created;
   };
 
-  /** One page under the credential of `scope`, resolved for this request. */
   async function page(
     scope: string,
     number: number,
@@ -324,7 +271,6 @@ export function createGitHubRepositoryListing(options: {
         let sent: { readonly response: Promise<Response> } | null;
         try {
           sent = await credential.use((material) => {
-            // Another account's request would spend its quota and cache.
             if (scopeOf(material) !== scope) return null;
             const url = new URL(API);
             url.searchParams.set(
@@ -346,19 +292,16 @@ export function createGitHubRepositoryListing(options: {
             return { response };
           });
         } catch {
-          // A fresh error: nothing of the request rides on it.
           throw new Error('The GitHub request failed.');
         } finally {
           credential.material.fill(0);
         }
-        // The credential changed since the lookup began.
         if (sent === null)
           throw new GitHubBrokerCredentialResetError('credential_reset');
         let response: Response;
         try {
           response = await sent.response;
         } catch {
-          // A fresh error: nothing of the request rides on it.
           const failure = new Error('The GitHub request failed.');
           failure.name = signal.aborted ? 'AbortError' : 'GitHubListingError';
           throw failure;
@@ -396,33 +339,37 @@ export function createGitHubRepositoryListing(options: {
   async function fetchRepositories(
     scope: string,
     signal: AbortSignal,
+    onPage: () => void,
   ): Promise<unknown[]> {
-    const results: unknown[] = [];
-    for (let number = 1; results.length < MAX_REPOS; number += 1) {
+    const found = new Map<string, unknown>();
+    for (let number = 1; ; number += 1) {
       const batch = await page(scope, number, signal);
       if (!Array.isArray(batch))
         throw new GitHubBrokerError(
           'invalid_response',
           'GitHub returned no repository list.',
         );
-      if (batch.length === 0) break;
+      onPage();
+      const known = found.size;
       for (const repo of batch) {
-        results.push(repo);
-        if (results.length >= MAX_REPOS) break;
+        const fullName = isRecord(repo) ? text(repo.full_name) : null;
+        if (fullName !== null && !found.has(fullName))
+          found.set(fullName, repo);
       }
-      if (batch.length < PAGE_SIZE) break;
+      if (batch.length < PAGE_SIZE || found.size === known) break;
     }
-    return results;
+    return Array.from(found.values());
   }
 
   const lookup = (scope: string): Promise<Snapshot> => {
-    // One read per scope, shared; a caller's abort does not end it.
     const controller = new AbortController();
     const timer = setTimeout(() => {
       controller.abort();
-    }, LOOKUP_TIMEOUT_MS);
+    }, NEXT_PAGE_TIMEOUT_MS);
     timer.unref?.();
-    const read = fetchRepositories(scope, controller.signal)
+    const read = fetchRepositories(scope, controller.signal, () => {
+      timer.refresh();
+    })
       .then((items): Snapshot => {
         const rows = items.flatMap((item) => rowOf(item) ?? []);
         sequence += 1;
@@ -490,18 +437,12 @@ export function createGitHubRepositoryListing(options: {
   };
 }
 
-/**
- * `core.integration.github.repositories.read` (CAN-9912 L6) for a host that
- * reads GitHub itself. One credential path for every caller the op's grant
- * admits (Ruling 13:51): the stored PAT, then `gh`; no per-client gate.
- */
 export function createCoreIntegrationGitHubRepositoriesModule(options: {
   readonly credentials: GitHubRepositoryListingCredentials;
   readonly log: (message: string) => void;
   readonly send: GitHubListingSend;
 }): {
   readonly module: RuntimeModule;
-  /** The listing the module serves, for the same host's other readers. */
   read(signal: AbortSignal): Promise<Snapshot>;
   clearCaches(): void;
   shutdown(): void;
@@ -523,11 +464,17 @@ export function createCoreIntegrationGitHubRepositoriesModule(options: {
     handlers: {
       queries: {
         'core.integration.github.repositories.read': async (
-          _params,
+          { offset = 0 },
           context,
         ) => {
           try {
-            return await listing.read(context.signal);
+            const snapshot = await listing.read(context.signal);
+            const end = offset + CORE_INTEGRATION_GITHUB_REPOSITORIES_PAGE_SIZE;
+            return {
+              snapshotId: snapshot.snapshotId,
+              repos: snapshot.repos.slice(offset, end),
+              access: snapshot.access.slice(offset, end),
+            };
           } catch (error) {
             throw gitHubFailure(error, {
               notAuthenticated: 'core.integration.notAuthenticated',

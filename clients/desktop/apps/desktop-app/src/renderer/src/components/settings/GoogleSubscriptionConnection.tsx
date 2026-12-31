@@ -13,28 +13,13 @@ import { DesktopHarnessSetupHost } from './DesktopHarnessSetupHost';
 import { LabsBadge } from '@canopy/ui-shared/components';
 
 interface GoogleSubscriptionConnectionProps {
-  /** Antigravity is still a Labs feature: its name takes the Labs badge. */
   readonly preview?: boolean;
-  /**
-   * What the Providers page read to place this row: the CLI's status and
-   * whether the person withdrew this app's access. The row starts on them,
-   * so it never opens on "Updating…" and then changes its line (Daniil,
-   * 2026-11-26). The page reads the CLI's status for it, once: the row then
-   * never reads it itself, as that read can hash the executable. The
-   * setting the row still reads again.
-   */
   readonly initial?: {
     readonly runtime: HarnessAntigravityRuntimeStatus | null;
     readonly disconnected: boolean;
   };
 }
 
-/**
- * The shared Antigravity row (`@canopy/ui-app/harness-setup`) with the
- * desktop's connection setting (`googleSubscriptionDisconnected`) and model
- * catalog. The managed CLI line comes from the shared row. One provider row
- * inside the caller's group on Settings, Providers.
- */
 export function GoogleSubscriptionConnection({
   preview = false,
   initial,

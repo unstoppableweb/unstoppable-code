@@ -22,13 +22,6 @@ import { publishOwnerLayout } from '../live-share/owner-layout';
 import { handleOwnerCommentRequest } from '../live-share/owner-comments';
 import { registerIpcHandler } from './register';
 
-/**
- * Live share over IPC (CAN-10120, docs/live-share.md): the owner's Share
- * dialog and the viewer's list and view. This computer's main window only;
- * never tunneled for Remote Control. Main validates every request; the
- * owner's flag is checked in the owner service, and viewer requests need
- * only a live grant (D27).
- */
 export function registerLiveShareHandlers(
   resolveSurface: (event: RendererRelayEvent) => RendererRelaySurfaceResolution,
 ): void {
@@ -53,7 +46,6 @@ export function registerLiveShareHandlers(
       return mainWindowOnly(event) && liveShare
         ? { ok: true, entries: liveShare.hosting.layoutWanted() }
         : { ok: false, reason: 'unavailable' };
-    // The owner's layout for a shared entry, to follow (CAN-10565).
     const layout = LiveShareOwnerLayoutRequestSchema.safeParse(input);
     if (layout.success)
       return mainWindowOnly(event) && liveShare
@@ -62,13 +54,11 @@ export function registerLiveShareHandlers(
             layout.data,
           )
         : { ok: false, reason: 'unavailable' };
-    // The owner's current row titles, kept on shared entries (CAN-10561).
     const titles = LiveShareOwnerTitlesRequestSchema.safeParse(input);
     if (titles.success)
       return mainWindowOnly(event) && liveShare
         ? liveShare.owner.titles(titles.data.entries)
         : { ok: false, reason: 'unavailable' };
-    // Viewers' messages in the owner's own chats (CAN-10119).
     const comments = LiveShareOwnerCommentRequestSchema.safeParse(input);
     if (comments.success)
       return mainWindowOnly(event) && liveShare
@@ -88,6 +78,12 @@ export function registerLiveShareHandlers(
         return liveShare.owner.remove(
           request.data.entry,
           request.data.viewerId,
+        );
+      case 'audience':
+        return liveShare.owner.audience(
+          request.data.entry,
+          request.data.audience,
+          request.data.organizationId,
         );
     }
   });

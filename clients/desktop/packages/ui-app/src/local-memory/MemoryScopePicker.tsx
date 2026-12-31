@@ -10,19 +10,6 @@ import type {
   MemoryScopeChoices,
 } from './memory-scope-choices';
 
-/**
- * What the host says about the Bots whose memory the Memory panel lists.
- * `listed`: the memory client's `listBotScopes` (`core.memory.scopes.list`),
- * the one source of that list, named and ordered by the host's Bot
- * registry. `none`: the host lists no Bots: no `client` (the caller needs
- * none), a client without `listBotScopes` (the web), no `bots` client, Bots
- * off in Labs, or a failed registry read. `unavailable`: the scope list
- * itself could not be read, with the registry's live rows when it read, so
- * a caller can tell this apart from Bots off instead of showing no Bot
- * memory. Both are read again on the registry's change events (Bots turned
- * on or off in Labs, the window shown again). Rows are names only; main
- * checks each Bot again before it reads any memory.
- */
 export type MemoryScopeBotsState =
   | { readonly status: 'listed'; readonly bots: readonly MemoryScopeBot[] }
   | { readonly status: 'none' }
@@ -85,10 +72,6 @@ export function useMemoryScopeBotsState(
   return state;
 }
 
-/**
- * The live Bots whose memory the Memory panel lists, from
- * {@link useMemoryScopeBotsState}; `null` unless the host listed them.
- */
 export function useMemoryScopeBots(
   client: LocalMemoryClient | null,
 ): readonly MemoryScopeBot[] | null {
@@ -100,15 +83,9 @@ export interface MemoryScopePickerProps {
   readonly choices: MemoryScopeChoices;
   readonly value: string;
   readonly onValueChange: (value: string) => void;
-  /** The person's own row, such as "Your memories". */
   readonly userLabel: string;
 }
 
-/**
- * Chooses whose memories the Memory panel shows: the person's own, or one
- * Bot's under a Bots heading. Renders nothing while there is no Bot to list,
- * so the panel looks as it did before Bots.
- */
 export function MemoryScopePicker({
   choices,
   value,
@@ -123,7 +100,6 @@ export function MemoryScopePicker({
       width="field"
       value={value}
       onValueChange={onValueChange}
-      // Bot names are user-authored titles.
       replayPrivacy={{ maskClassName: REPLAY_MASK_CLASS }}
       options={[
         {

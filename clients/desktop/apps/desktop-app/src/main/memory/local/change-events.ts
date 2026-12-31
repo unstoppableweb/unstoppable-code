@@ -23,20 +23,7 @@ import { sendToWebContents } from '../../lib/web-contents-send';
 import { resolveRemoteBridgeSender } from '../../remote-control/host/bridge-window';
 import { isBotMemoryAdmitted } from './policy';
 
-/**
- * Shell-side change notification bridge for the local memory Explorer
- * (CAN-9910 M1b).
- *
- * Device-local scope watches subscribe to `core.memory.scope.events` on
- * `core-daemon` (macOS, Linux, and Windows) and forward items to authorized
- * `BrowserWindow`s. For account replicas (M3) or when the daemon is
- * unavailable, watches fall back to the shared portable
- * `createMemoryScopeWatchRegistry` from `@canopy/core-runtime/node/memory`.
- * All Electron-specific Bot window gating stays in this shell bridge.
- */
 export const LOCAL_MEMORY_CHANGE_DEBOUNCE_MS = MEMORY_SCOPE_WATCH_DEBOUNCE_MS;
-
-export { localMemoryScopeKey };
 
 export interface BotWatchAdmission {
   isCurrent(): boolean;
@@ -197,10 +184,6 @@ async function attachScopeWatch(
           if (reason === 'disposed') {
             return;
           }
-          // A clean daemon-side end for a Bot scope means admission was
-          // revoked; never fall back to an in-process watcher for a revoked
-          // Bot scope. Non-Bot scopes fall back to local watching across
-          // daemon restarts or clean stream end.
           if (
             entry.scope.scope === 'bot' &&
             (reason === 'ended' || !isBotsExperimentEnabled())

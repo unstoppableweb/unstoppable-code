@@ -1,4 +1,3 @@
-/** A local Ledger authority's connection epoch, not the run's lifetime. */
 export class PipelineLedgerOwnerLifetime {
   private epoch: AbortController | null = new AbortController();
 
@@ -13,7 +12,6 @@ export class PipelineLedgerOwnerLifetime {
     }
     const previous = this.epoch;
     this.epoch = null;
-    // Reconnection creates a fresh epoch; issued tools never regain authority.
     previous?.abort();
   }
 }

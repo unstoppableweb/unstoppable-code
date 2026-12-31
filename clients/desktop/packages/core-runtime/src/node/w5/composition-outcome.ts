@@ -1,9 +1,3 @@
-/*
- * Promotion and combine outcomes, decoded by hand with the projection of the
- * zod schemas they replaced (CAN-5200; see ./outcome-decoding). Object
- * literals list fields in shape order, so output key order and the first
- * reported field both follow the replaced shape.
- */
 import {
   at,
   finiteNumber,
@@ -20,16 +14,10 @@ import {
   type W5WorktreeOutcome,
 } from './worktree-outcome';
 
-/**
- * The minimum a composition decoder must provide. A zod schema satisfies it,
- * so consumer-owned schemas plug in unchanged.
- */
 export interface W5OutcomeParser<T> {
-  /** Returns a fresh projection or throws for a refused outcome. */
   parse(outcome: unknown): T;
 }
 
-/** `core.workspace.composition.promote`'s saved outcome. */
 export interface W5PromoteOutcome {
   id: string;
   type: 'multi-repo';
@@ -53,7 +41,6 @@ export interface W5RepositoryMigrationOutcome {
   removedTemporaryWorkspaceId?: string;
 }
 
-/** `core.workspace.composition.combine`'s saved workspace-variant outcome. */
 export interface W5CombineOutcome extends W5RepositoryMigrationOutcome {
   sourceWorkspaceId: string;
   sourceWorktreeId: string;
@@ -66,7 +53,6 @@ export interface W5CombineOutcome extends W5RepositoryMigrationOutcome {
   removedSourceWorktree: boolean;
 }
 
-/** `core.workspace.composition.combine`'s saved existing-worktree outcome. */
 export interface W5ExistingCombineOutcome extends W5CombineOutcome {
   joinedWorktree: W5RepositoryMigrationOutcome & {
     workspaceId: string;
@@ -213,17 +199,14 @@ function decodeJoinedWorktree(
   };
 }
 
-/** Throws `W5OutcomeDecodeError` for an invalid outcome. */
 export const w5PromoteOutcomeParser: W5OutcomeParser<W5PromoteOutcome> = {
   parse: (outcome) => decodeWorkspace(outcome, ''),
 };
 
-/** Throws `W5OutcomeDecodeError` for an invalid outcome. */
 export const w5CombineOutcomeParser: W5OutcomeParser<W5CombineOutcome> = {
   parse: (outcome) => decodeCombine(object(outcome, '')),
 };
 
-/** Throws `W5OutcomeDecodeError` for an invalid outcome. */
 export const w5ExistingCombineOutcomeParser: W5OutcomeParser<W5ExistingCombineOutcome> =
   {
     parse: (outcome) => {
@@ -238,11 +221,6 @@ export const w5ExistingCombineOutcomeParser: W5OutcomeParser<W5ExistingCombineOu
     },
   };
 
-/**
- * Live results decode to what their saved receipt replays: parse, JSON
- * round-trip, parse again, so caller transforms and passthrough fields apply
- * to the serialized form.
- */
 export function decodeW5CompositionOutcome<T>(
   parser: W5OutcomeParser<T>,
   outcome: unknown,

@@ -21,15 +21,12 @@ export interface W5ServiceHistory {
   readonly scope: W5RootEvidenceScope;
   readonly firstServiceAt: string;
   readonly historyId: string;
-  /** Absence of an older artifact cannot establish absence of older service. */
   readonly priorHistory: 'unknown';
 }
 
-/** Frozen source evidence and destination admission supplied by the migration owner. */
 export interface W5ServiceHistoryRelocation {
   readonly transition: RelocationTransition;
   readonly sourceHistory: W5ServiceHistory | undefined;
-  /** Verifies the exact journaled transition and published destination identity. */
   admit(
     transition: RelocationTransition,
     scope: W5RootEvidenceScope,
@@ -52,7 +49,6 @@ function errno(error: unknown): unknown {
   return isRecord(error) ? error.code : undefined;
 }
 
-/** Unchanged-root provenance only; relocation must qualify its own mapping. */
 export async function w5RootEvidenceScope(
   dataRoot: string,
 ): Promise<W5RootEvidenceScope> {
@@ -91,7 +87,6 @@ export function sameW5RootEvidenceScope(
   );
 }
 
-/** Saved provenance only; live, same-startup checks must remain exact. */
 export function matchesSavedW5RootEvidenceScope(
   value: unknown,
   scope: W5RootEvidenceScope,
@@ -101,12 +96,10 @@ export function matchesSavedW5RootEvidenceScope(
     isW5RootEvidenceScope(value) &&
     value.canonicalDataRoot === scope.canonicalDataRoot &&
     value.inode === scope.inode &&
-    // macOS and Linux can renumber a data volume's device across mounts.
     (value.device === scope.device || os === 'darwin' || os === 'linux')
   );
 }
 
-/** Revalidate after awaited publication/exclusion work before admitting a host. */
 export async function requireW5RootEvidenceScope(
   scope: W5RootEvidenceScope,
 ): Promise<void> {
@@ -131,7 +124,6 @@ function sameFileIdentity(a: BigIntStats, b: BigIntStats): boolean {
   return a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
 }
 
-/** Missing is distinct from invalid/unreadable, and never proves pre-service history. */
 export async function readW5RootEvidence(path: string): Promise<unknown> {
   let inspected: BigIntStats;
   try {
@@ -188,15 +180,10 @@ export async function readW5RootEvidence(path: string): Promise<unknown> {
       await handle.close();
     }
   } catch {
-    // Once observed, disappearance/replacement is uncertainty, not absence.
     throw new W5ServiceHistoryError('invalid-evidence');
   }
 }
 
-/**
- * Publishes complete bytes once; on a retry, flushes existing evidence again
- * so an earlier uncertain directory flush cannot become silent success.
- */
 export async function publishW5RootEvidence(
   path: string,
   value: unknown,
@@ -338,7 +325,6 @@ export async function readW5ServiceHistory(
   const scope = Object.freeze(await w5RootEvidenceScope(dataRoot));
   const expectedScope = await historyScope(scope, relocation);
   const directory = join(scope.canonicalDataRoot, 'w5');
-  // Never follow a redirected evidence directory.
   try {
     if ((await realpath(directory)) !== directory)
       throw new W5ServiceHistoryError('scope-mismatch');
@@ -363,7 +349,6 @@ export async function readW5ServiceHistory(
   return value;
 }
 
-/** Called under startup/endpoint protection before every recovery-capable worker start. */
 export async function ensureW5ServiceHistory(
   canonicalDataRoot: string,
   syncDirectory: (path: string) => Promise<unknown>,

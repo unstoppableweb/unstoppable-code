@@ -1,6 +1,5 @@
 import type { PrPickerOption } from '@/stores/navigationStore';
 
-/** Whether a pull request matches the picker's search text. */
 export function prPickerOptionMatches(
   option: PrPickerOption,
   query: string,

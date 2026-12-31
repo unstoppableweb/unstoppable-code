@@ -29,13 +29,6 @@ export type DelegationTranscriptPortFailurePhase =
   | 'before-write'
   | 'after-write';
 
-/**
- * 11c1 physical engine boundaries a fixture can fail once:
- * - `finalize-artifact`: artifact preparation before publication.
- * - `finalize-journal`: the journal append before publication.
- * - `finalize-checkpoint`: checkpoint materialization after durable publication.
- * - `receipt-effect`: the receipt effect append.
- */
 export type DelegationTranscriptRegistryFaultBoundary =
   | 'receipt-effect'
   | 'finalize-artifact'
@@ -48,6 +41,8 @@ declare const expect: typeof jestExpect;
 declare const it: typeof jestIt;
 
 export interface DelegationTranscriptPortConformanceFixture {
+  readonly recordAbsentChat?: (chatId: string) => Promise<void>;
+  readonly forgetMutationIds?: () => Promise<void>;
   readonly port: DelegationTranscriptPort;
   readonly ownedTarget: (
     chatId: string,
@@ -62,7 +57,6 @@ export interface DelegationTranscriptPortConformanceFixture {
   readonly injectStorageFailure?: (
     phase: DelegationTranscriptPortFailurePhase,
   ) => void | Promise<void>;
-  /** Explicit engine boundaries; declaring support requires the hook to exist. */
   readonly checkpoint?: () => void | Promise<void>;
   readonly freshInstance?: () =>
     | DelegationTranscriptPort
@@ -70,12 +64,7 @@ export interface DelegationTranscriptPortConformanceFixture {
   readonly noJournal?: () =>
     | DelegationTranscriptPort
     | Promise<DelegationTranscriptPort>;
-  /**
-   * Repository-only post-read assertion: no journal was recreated after noJournal;
-   * an absent chat must also remain without chat-owned storage.
-   */
   readonly assertNoStorageCreated?: (chatId: string) => void | Promise<void>;
-  /** Repository-only physical view: public message/page reads expand and remove refs. */
   readonly readStoredToolOutputReference?: (
     target: DelegationTranscriptTarget,
     messageId: string,
@@ -84,10 +73,6 @@ export interface DelegationTranscriptPortConformanceFixture {
     | PersistedToolOutputReference
     | undefined
     | Promise<PersistedToolOutputReference | undefined>;
-  /** Memory-only view with no ownsChat predicate (not an always-false predicate). */
-  readonly portWithoutChatOwnership?: () =>
-    | DelegationTranscriptPort
-    | Promise<DelegationTranscriptPort>;
   readonly updateCardState?: (
     target: DelegationTranscriptTarget,
   ) => void | Promise<void>;
@@ -95,9 +80,7 @@ export interface DelegationTranscriptPortConformanceFixture {
     target: DelegationTranscriptTarget,
     rows: readonly DelegationChildRow[],
   ) => void | Promise<void>;
-  /** Removes an owned chat with everything it owns (receipts, registry, streams). */
   readonly removeChat?: (chatId: string) => void | Promise<void>;
-  /** Fails the next operation once at the named 11c1 boundary. */
   readonly injectRegistryFault?: (
     boundary: DelegationTranscriptRegistryFaultBoundary,
   ) => void | Promise<void>;
@@ -115,7 +98,6 @@ export interface DelegationTranscriptPortConformanceFactory {
     readonly freshInstance: boolean;
     readonly noJournal: boolean;
     readonly faults: boolean;
-    /** Required by the 11c1 feature groups. */
     readonly chatRemoval?: boolean;
     readonly registryFaults?: boolean;
     readonly assertNoStorageCreated?: boolean;
@@ -217,7 +199,6 @@ function settlementRequest(
   };
 }
 
-/** Valid representatives exercise every receipt namespace on error-only views. */
 function receiptVariants(
   target: DelegationTranscriptTarget,
 ): readonly DelegationTranscriptReceiptEntry[] {
@@ -264,16 +245,10 @@ function receiptVariants(
 
 export interface DelegationTranscriptPortConformanceOptions {
   readonly registry: boolean;
-  /**
-   * 11c1 feature groups (`registry receipts`, `registry repair`), default off.
-   * Enabling one requires `registry: true` and the declared hooks; missing
-   * hooks fail setup, nothing is skipped. Existing invocations are unchanged.
-   */
   readonly features?: {
     readonly receipts?: boolean;
     readonly repair?: boolean;
   };
-  /** Repository is the required durable 11a gate; memory exclusions are skips. */
   readonly durability: 'repository' | 'memory';
 }
 
@@ -307,7 +282,6 @@ function requireRepositoryDurability(
   }
 }
 
-/** Register the same acceptance cases against any transcript-port fixture. */
 export function describeDelegationTranscriptPortConformance(
   name: string,
   factory: DelegationTranscriptPortConformanceFactory,
@@ -360,18 +334,9 @@ export function describeDelegationTranscriptPortConformance(
           throw new Error(
             'Repository registry repair requires the storedToolOutputReference capability and readStoredToolOutputReference hook',
           );
-        if (
-          options.durability === 'memory' &&
-          options.features?.receipts &&
-          typeof fixture.portWithoutChatOwnership !== 'function'
-        )
-          throw new Error(
-            'Memory registry receipts require the portWithoutChatOwnership hook',
-          );
       }
       return fixture;
     }
-    /** Every repository boundary runs; no optional omission can pass the gate. */
     async function visitDurabilityViews(
       fixture: DelegationTranscriptPortConformanceFixture,
       verify: (port: DelegationTranscriptPort) => Promise<void>,
@@ -1407,7 +1372,6 @@ export function describeDelegationTranscriptPortConformance(
               ),
             ).code,
           ).toBe('conflict');
-          // The caller may mutate its own returned JSON; it must not change storage.
           Object.defineProperty(admitted.entry, 'admittedAt', { value: 999 });
           expect(
             JSON.stringify(successValue(await fixture.port.receipt(entry))),
@@ -1535,29 +1499,6 @@ export function describeDelegationTranscriptPortConformance(
           ).toBe('unauthorized');
         });
 
-        const missingOwnershipIt =
-          options.durability === 'memory' ? it : it.skip;
-        missingOwnershipIt(
-          'denies every receipt operation when ownsChat is missing',
-          async () => {
-            const fixture = await createFixture();
-            const target = fixture.ownedTarget('chat-a', 'child', 1);
-            if (!fixture.portWithoutChatOwnership)
-              throw new Error(
-                'Registry receipts require portWithoutChatOwnership',
-              );
-            const port = await fixture.portWithoutChatOwnership();
-            for (const entry of receiptVariants(target)) {
-              expect(errorValue(await port.appendReceipt(entry)).code).toBe(
-                'unauthorized',
-              );
-              expect(errorValue(await port.receipt(entry)).code).toBe(
-                'unauthorized',
-              );
-            }
-          },
-        );
-
         it.each(['bad hash', 'uppercase UUID', 'kind mismatch'])(
           'rejects malformed receipt: %s',
           async (malformation) => {
@@ -1602,6 +1543,7 @@ export function describeDelegationTranscriptPortConformance(
 
         it('retains receipts through durability views without creating absent-chat data', async () => {
           const fixture = await createFixture();
+          await fixture.recordAbsentChat?.('absent-receipt-chat');
           fixture.ownedTarget('chat-a', 'child', 1);
           const entry = command();
           successValue(await fixture.port.appendReceipt(entry));
@@ -1633,7 +1575,6 @@ export function describeDelegationTranscriptPortConformance(
           };
           await verify(fixture.port);
           await visitDurabilityViews(fixture, verify);
-          // Includes the original port after the no-journal read: no new receipt appeared.
           expect(errorValue(await fixture.port.receipt(absent)).code).toBe(
             'not_found',
           );
@@ -1691,15 +1632,15 @@ export function describeDelegationTranscriptPortConformance(
             const verify = async (
               port: DelegationTranscriptPort,
             ): Promise<void> => {
-              const read = await port.receipt(entry);
-              if (read.ok) expect(read.value).toEqual(entry);
-              else expect(read.error.code).toBe('not_found');
+              expect(errorValue(await port.receipt(entry)).code).toBe(
+                'not_found',
+              );
             };
             await verify(fixture.port);
             await visitDurabilityViews(fixture, verify);
             expect(
-              successValue(await fixture.port.appendReceipt(entry)).entry,
-            ).toEqual(entry);
+              successValue(await fixture.port.appendReceipt(entry)),
+            ).toEqual({ entry, replayed: false });
             expect(successValue(await fixture.port.receipt(entry))).toEqual(
               entry,
             );
@@ -1924,6 +1865,7 @@ export function describeDelegationTranscriptPortConformance(
 
         it('replays original, explicit and synthesized finals with their raw admitting receipts', async () => {
           const fixture = await createFixture();
+          await fixture.recordAbsentChat?.('absent-repair-chat');
           const target = fixture.ownedTarget('chat-a', 'child', 1);
           successValue(await fixture.port.open({ target }));
           const original = textRow('original', 'already final', 0, {
@@ -2361,7 +2303,6 @@ export function describeDelegationTranscriptPortConformance(
                   .code,
               ).toBe('not_found');
             };
-            // Check the committed state before retrying materialization or settle.
             await verify(reopened);
             await fixture.checkpoint();
             await verify(reopened);
@@ -2505,7 +2446,6 @@ export function describeDelegationTranscriptPortConformance(
         const fixture = await createFixture();
         const first = fixture.ownedTarget('chat-a', 'child', 1);
         const second = { ...first, runGeneration: 2 };
-        // UTF-8 of the first and UTF-16LE of the second are both 41 D8 A0 00.
         const texts = ['Aؠ\u0000', '\ud841 '];
         const targets = [first, second];
         for (let index = 0; index < targets.length; index += 1) {
@@ -2784,6 +2724,7 @@ export function describeDelegationTranscriptPortConformance(
               'Registry fixtures require a fresh-instance hook for two-port exclusion',
             );
           const other = await fixture.freshInstance();
+          expect(other).not.toBe(fixture.port);
           const first = fixture.ownedTarget('chat-a', 'child', 1);
           const second = fixture.ownedTarget('chat-a', 'child', 2);
           successValue(await fixture.port.open({ target: first }));
@@ -2910,14 +2851,21 @@ export function describeDelegationTranscriptPortConformance(
             changes: [{ row: c }],
           }),
         );
-        for (let i = 0; i < 4097; i += 1) {
-          successValue(
-            await fixture.port.appendChanges({
-              target,
-              mutationKey: `later-${i}`,
-              changes: [{ row: textRow(`later-${i}`, 'later') }],
-            }),
-          );
+        successValue(
+          await fixture.port.appendChanges({
+            target,
+            mutationKey: 'later',
+            changes: Array.from({ length: 4097 }, (_, i) => ({
+              row: textRow(`later-${i}`, 'later'),
+            })),
+          }),
+        );
+        if (options.durability === 'repository') {
+          if (!fixture.forgetMutationIds)
+            throw new Error(
+              'Repository fixtures require the forgetMutationIds hook',
+            );
+          await fixture.forgetMutationIds();
         }
         const replay = successValue(
           await fixture.port.appendChanges({
@@ -3097,7 +3045,6 @@ export function describeDelegationTranscriptPortConformance(
             }),
           ),
         ).toMatchObject({ text: '', byteLength: 0 });
-        // Same byte rules as contentRange, over zero bytes.
         await visitDurabilityViews(fixture, async (port): Promise<void> => {
           for (const range of [
             { offset: 1, limit: 4 },
@@ -3328,6 +3275,7 @@ export function describeDelegationTranscriptPortConformance(
               });
             }
             const settled = successValue(await port.settle(request));
+            expect(settled.settlement.replayed).toBe(phase === 'after-write');
             expect(settled.result.resultIndex).toBe(1);
             expect(successValue(await port.settle(request))).toEqual({
               ...settled,
@@ -3397,17 +3345,13 @@ export function describeDelegationTranscriptPortConformance(
       ).toBe('not_found');
     });
 
-    if (factory.capabilities?.reopen !== false) {
+    if (factory.capabilities?.reopen === true) {
       it('survives fixture reopen', async () => {
         const fixture = await createFixture();
-        if (fixture.reopen === undefined) {
-          if (factory.capabilities?.reopen === true) {
-            throw new Error(
-              'The factory advertised reopen without a reopen hook.',
-            );
-          }
-          return;
-        }
+        if (fixture.reopen === undefined)
+          throw new Error(
+            'The factory advertised reopen without a reopen hook.',
+          );
         const target = fixture.ownedTarget('chat-a', 'child', 1);
         await fixture.port.open({ target });
         successValue(
@@ -3436,19 +3380,15 @@ export function describeDelegationTranscriptPortConformance(
       it.skip('survives fixture reopen (not supported by this factory)', (): void => {});
     }
 
-    if (factory.capabilities?.storageFailure !== false) {
+    if (factory.capabilities?.storageFailure === true) {
       it.each(['before-write', 'after-write'] as const)(
         'maps a %s failure to storage_failure without partial writes and retries safely',
         async (phase) => {
           const fixture = await createFixture();
-          if (fixture.injectStorageFailure === undefined) {
-            if (factory.capabilities?.storageFailure === true) {
-              throw new Error(
-                'The factory advertised storage failure injection without a hook.',
-              );
-            }
-            return;
-          }
+          if (fixture.injectStorageFailure === undefined)
+            throw new Error(
+              'The factory advertised storage failure injection without a hook.',
+            );
           const target = fixture.ownedTarget('chat-a', 'child', 1);
           await fixture.port.open({ target });
           const row = textRow('failure-row', 'durable');

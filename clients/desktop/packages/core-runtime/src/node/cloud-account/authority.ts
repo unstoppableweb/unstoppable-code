@@ -18,6 +18,7 @@ import {
   isGuestCloudAccount,
   matchesCloudAccountTransition,
   readCloudAccountRecord,
+  withoutCloudAccountDaemonIssuer,
   type CloudAccountEntryJson,
   type CloudAccountRecord,
 } from './record';
@@ -28,14 +29,10 @@ import {
   type CloudAccountSessionProbe,
 } from './session';
 
-/** Sole writer of this daemon's record; client sign-in records are independent. */
-
 export type CloudAccountAuthorityFailure =
-  /** This daemon has not been provisioned. */
   | { readonly kind: 'inactive' }
   | {
       readonly kind: 'unavailable';
-      /** `busy`: another operation held the queue; nothing was attempted. */
       readonly reason:
         | CloudAccountCustodyUnavailable
         | 'outcome_unknown'
@@ -47,22 +44,7 @@ export interface CloudAccountAuthoritySnapshot {
   readonly credentialGeneration: number;
   readonly sessionExpired: boolean;
   readonly provenance?: CloudAccountProvenance;
-  /**
-   * The authority's own decision that this generation's credential is
-   * refused: an expired session, a recorded rejected or forbidden outcome,
-   * or a refusal not yet durable (its write queued, busy or failed), from a
-   * broker/sign-in refusal or a probe's own rejected or forbidden result
-   * until a newer probe accepts the credential. Nothing may be sent under
-   * it; absent when the credential is not refused.
-   */
   readonly credentialRefused?: true;
-  /**
-   * True when a policy refresh for `credentialGeneration` observed a newer
-   * policy from Cloud whose save did not commit, so the stored record may be
-   * stale and must not leave prior allows in force until a fresh policy
-   * commits. Distinct from ordinary `sessionExpired`, where last-known
-   * prohibitions continue to apply.
-   */
   readonly policyUnavailable?: true;
 }
 
@@ -74,7 +56,6 @@ export type CloudAccountRefreshSaveResult =
   | {
       readonly kind: 'saved';
       readonly record: CloudAccountRecord;
-      /** False when only the save time moved: a confirmation, not a change. */
       readonly changed: boolean;
     }
   | { readonly kind: 'superseded'; readonly record: CloudAccountRecord | null }
@@ -83,12 +64,10 @@ export type CloudAccountRefreshSaveResult =
 
 export type CloudAccountRejectionResult =
   | { readonly kind: 'recorded' }
-  /** The rejected generation is no longer current; nothing changed. */
   | { readonly kind: 'stale' }
   | CloudAccountAuthorityFailure;
 
 export type CloudAccountResetResult =
-  /** Custody is readable; nothing was reset, as in the app. */
   | { readonly kind: 'not-needed'; readonly record: CloudAccountRecord | null }
   | { readonly kind: 'reset' }
   | CloudAccountAuthorityFailure;
@@ -98,54 +77,32 @@ export type CloudAccountProvisionResult =
       readonly kind: 'provisioned' | 'unchanged' | 'cleared';
       readonly credentialGeneration: number;
     }
-  /** The held credential is not the one the client expected. */
   | { readonly kind: 'superseded' }
   | { readonly kind: 'invalid' }
-  /** Never `inactive`: provisioning creates the record. */
   | CloudAccountAuthorityFailure;
 
 export type { CloudAccountSessionProbe };
 
-/** What an `onAccountChanged` listener learns about the change it is told of. */
 export interface CloudAccountChangeNotice {
-  /**
-   * The probe whose save raised this notice. Cloud answered that save before
-   * anything recorded after this probe began, so the change it reports cannot
-   * retire such later evidence. Absent when no save raised the notice.
-   */
   readonly probe?: CloudAccountSessionProbe;
 }
 
 export interface CloudAccountAuthorityEvents {
-  /** Account content changed, including sign-out. */
   onChange?(record: CloudAccountRecord | null): void;
-  /** A refresh confirmed the stored account without changing it. */
   onConfirm?(probe?: CloudAccountSessionProbe): void;
-  /** Session expiry flipped for the current credential. */
   onSessionStatus?(): void;
 }
 
 export interface CloudAccountAuthority {
   read(options?: {
-    /** Reconciliation must observe issued writes even after their caller cancels. */
     readonly settleMutations?: boolean;
   }): Promise<CloudAccountAuthorityRead>;
-  /** Clear/reset withdraws broker routes, including in-flight requests. */
   onCustodyInvalidated?(listener: () => void): () => void;
-  /** Retires request headers on account changes, session refusal or uncertain writes. */
   onAccountChanged(
     listener: (notice?: CloudAccountChangeNotice) => void,
   ): () => void;
-  /** Process-local probe fence, captured before the network request. */
   beginProbe(): CloudAccountSessionProbe;
-  /** A credential write, or a probe result (a same-key sign-in's included) begun after `probe`. */
   isProbeSuperseded(probe: CloudAccountSessionProbe): boolean;
-  /**
-   * A client's sign-in becomes this daemon's own record (CAN-6997): created
-   * on first use, replaced or cleared after, fenced by the credential digest
-   * and generation the client last observed. Known client rejection
-   * is imported, never acceptance. The client's loss handoff stays the client's.
-   */
   provision(
     entry: CloudAccountEntryJson | null,
     expectedCredentialDigest: string | null,
@@ -153,26 +110,11 @@ export interface CloudAccountAuthority {
     expectedCredentialGeneration: number,
     credentialRejected?: boolean,
   ): Promise<CloudAccountProvisionResult>;
-  /**
-   * Register/join before probing. Successful receipts survive replacement and
-   * restart. `signal` ends only this caller's wait; the joined command, and
-   * the signal `verify` receives, stop once every waiting caller has left.
-   * `verify` runs a second time when a newer result for the held key
-   * committed while it probed.
-   */
   connectVerified(input: {
     readonly commandId: string;
     readonly credentialDigest: string;
-    /**
-     * The caller's effective `replace`, bound to the command with the key: a
-     * command id reused with either changed answers `superseded`.
-     */
     readonly replace: boolean;
     readonly signal: AbortSignal;
-    /**
-     * Checked under the fence after a completed receipt replays and before a
-     * receipt is written: false answers `refused` and changes nothing.
-     */
     readonly admit?: (previous: CloudAccountRecord | null) => boolean;
     readonly verify: (
       previous: CloudAccountRecord | null,
@@ -180,15 +122,13 @@ export interface CloudAccountAuthority {
       probe: CloudAccountSessionProbe,
       signal: AbortSignal,
     ) => Promise<CloudAccountEntryJson>;
+    readonly onCommitted?: () => void;
   }): Promise<
     | CloudAccountProvisionResult
     | { readonly kind: 'guest-protected' }
-    /** A newer committed result refused the key; nothing was installed. */
     | { readonly kind: 'credential-rejected' }
-    /** `admit` declined the held account; nothing was written. */
     | { readonly kind: 'refused' }
   >;
-  /** Refresh: persists only while the probed account is still current. */
   saveIfUnchanged(
     entry: CloudAccountEntryJson,
     expected: CloudAccountRecord,
@@ -198,40 +138,19 @@ export interface CloudAccountAuthority {
       readonly signal?: AbortSignal;
     },
   ): Promise<CloudAccountRefreshSaveResult>;
-  /** Records a definitive probe outcome for the credential still stored. */
   applyProbeResult(
     expected: CloudAccountRecord,
     probe: CloudAccountSessionProbe,
     outcome: 'accepted' | 'rejected' | 'forbidden' | 'unknown',
     signal?: AbortSignal,
   ): Promise<CloudAccountRejectionResult>;
-  /**
-   * Synchronous: whether a refusal of `credentialGeneration` (or, given
-   * `apiKey`, a probe's refusal of that key) has taken effect in memory. It
-   * holds even while a credential replacement's write is pending, when the
-   * refusal raises no account-change notice for an older generation.
-   */
   isCredentialRefused(credentialGeneration: number, apiKey?: string): boolean;
-  /** Broker/sign-in refusal, fenced to the credential generation the request used. */
   recordCredentialRejected(
     credentialGeneration: number,
     outcome?: 'rejected' | 'forbidden' | 'unknown',
     probe?: CloudAccountSessionProbe,
   ): Promise<CloudAccountRejectionResult>;
-  /** Clears only unreadable daemon custody; readable records are unchanged. */
   resetUnreadable(signal?: AbortSignal): Promise<CloudAccountResetResult>;
-  /**
-   * Runs `operation` on the account operation queue, so the writes of
-   * sign-in, sign-out, refresh and credential rejection wait for it to
-   * settle, or land before it starts (CAN-9527 Rule I: a shared Bot's
-   * writes are bound to the account that read the share). A refusal's
-   * in-memory effect, which takes hold before its write, is not held back.
-   * The operation reads the account itself and must not call a queued
-   * method here (`read` with `settleMutations`, or any write): it would
-   * wait on itself. Rejects with `CloudAccountOperationQueueTimeoutError`,
-   * without running `operation`, when the queue stays busy past its
-   * timeout.
-   */
   withAccountFence<T>(operation: () => Promise<T>): Promise<T>;
 }
 
@@ -243,7 +162,6 @@ type Held =
     }
   | CloudAccountAuthorityFailure;
 
-/** SHA-256 of a credential: what clients may see of it. */
 export function cloudAccountCredentialDigest(apiKey: string): string {
   return createHash('sha256').update(apiKey, 'utf8').digest('hex');
 }
@@ -256,7 +174,6 @@ function failure(
   return { kind: 'unavailable', reason: 'outcome_unknown' };
 }
 
-/** Errors pass through unchanged; any other reason becomes `message`. */
 function rejectionError(reason: unknown, message: string): Error {
   return reason instanceof Error ? reason : new Error(message);
 }
@@ -265,8 +182,6 @@ export function cloudAccountSnapshotProvenance(
   record: CloudAccountRecord,
   credentialGeneration: number,
 ): CloudAccountProvenance {
-  // Verification describes an account; one custody cannot identify proves
-  // nothing, and its membership has no checkpoint to fence on.
   const identified = record.accountId !== null;
   const membership =
     identified &&
@@ -300,9 +215,7 @@ export function createCloudAccountAuthority(options: {
   const accountChangeListeners = new Set<
     (notice?: CloudAccountChangeNotice) => void
   >();
-  // Counts notices so a write can tell whether one already covered it.
   let accountNotices = 0;
-  // The probe of the save whose settlement is raising notices, if any.
   let noticeProbe: CloudAccountSessionProbe | undefined;
   const accountChanged = (): void => {
     accountNotices++;
@@ -312,11 +225,7 @@ export function createCloudAccountAuthority(options: {
     for (const listener of accountChangeListeners) emit(() => listener(notice));
   };
   const unverifiedDigests = new Map<string, number>();
-  // Refusal takes effect even when its durable write is queued or busy.
   const pendingRefusals = new Map<number, number>();
-  // A probe's explicit refusal (rejected or forbidden) of a credential, by
-  // digest: effective before its write is admitted or lands, until a newer
-  // probe accepts the credential.
   const probeRefusals = new Map<string, number>();
   function refuseByProbe(
     record: CloudAccountRecord,
@@ -336,8 +245,6 @@ export function createCloudAccountAuthority(options: {
     if (probe.sequence > (probeRefusals.get(digest) ?? -1))
       probeRefusals.delete(digest);
   }
-  // Per generation, the newest observation whose policy save did not commit:
-  // the stored policy may be older than what Cloud answered.
   const unavailablePolicyGenerations = new Map<number, number>();
   function markPolicyUnavailable(generation: number, sequence: number): void {
     unavailablePolicyGenerations.set(
@@ -345,17 +252,11 @@ export function createCloudAccountAuthority(options: {
       Math.max(sequence, unavailablePolicyGenerations.get(generation) ?? -1),
     );
   }
-  /**
-   * After a committed write at `generation`: earlier generations' markers no
-   * longer apply. `settled` clears this generation's marker; returns whether
-   * one was cleared.
-   */
   function settlePolicyMarkers(generation: number, settled: boolean): boolean {
     for (const marked of unavailablePolicyGenerations.keys())
       if (marked < generation) unavailablePolicyGenerations.delete(marked);
     return settled && unavailablePolicyGenerations.delete(generation);
   }
-  // Explicit sign-ins order among themselves only, by when each began probing.
   let signInsBegun = 0;
   let newestCommittedSignIn = 0;
   function confirm(generation: number, probe: CloudAccountSessionProbe): void {
@@ -380,7 +281,6 @@ export function createCloudAccountAuthority(options: {
     confirm(generation, probe);
     const proof = cloudAccountSnapshotProvenance(record, generation);
     const digest = cloudAccountCredentialDigest(record.apiKey);
-    // A queued older success cannot erase newer evidence whose write failed.
     if (
       proof.credential === 'accepted' &&
       proof.membership &&
@@ -405,9 +305,7 @@ export function createCloudAccountAuthority(options: {
   const emit = (run: () => void): void => {
     try {
       run();
-    } catch {
-      // Account persistence must never fail because a subscriber failed.
-    }
+    } catch {}
   };
 
   let generationFloor = 0;
@@ -434,7 +332,6 @@ export function createCloudAccountAuthority(options: {
     credentialChanged: boolean,
     next: CloudAccountProvenance,
   ): CloudAccountProvenance {
-    // Policy uncertainty is not successful authentication.
     return !credentialChanged &&
       next.credential !== 'accepted' &&
       (current?.provenance?.credential === 'rejected' ||
@@ -482,7 +379,6 @@ export function createCloudAccountAuthority(options: {
     }
     if (commit.kind === 'superseded') return commit;
     if (commit.kind === 'outcome_unknown') accountChanged();
-    // The credential may have changed: retire probes begun against the old one.
     if (commit.kind === 'outcome_unknown' && credentialChanged)
       session.invalidateProbes();
     return failure(commit);
@@ -499,7 +395,6 @@ export function createCloudAccountAuthority(options: {
     });
     if (!parsed) return null;
     const nextIds = organizationMembershipIds(parsed.entry.organizations);
-    // An unverified list (a missing one normalizes to []) keeps the checkpoint.
     const organizationIds =
       organizationsRefreshed &&
       parsed.entry.organizationsVerified === true &&
@@ -507,8 +402,6 @@ export function createCloudAccountAuthority(options: {
         ? nextIds
         : (previous.organizationAccessLossState?.organizationIds ??
           organizationMembershipIds(previous.entry.organizations));
-    // Daemon membership has no pending-detachment consumer; desktop keeps its
-    // independent handoffs. Do not build an unused loss history here.
     return readCloudAccountRecord({
       ...parsed.entry,
       organizationAccessLossState:
@@ -525,8 +418,6 @@ export function createCloudAccountAuthority(options: {
     });
   }
 
-  // A queue timeout never started the operation, so it is a retryable typed
-  // failure rather than an unknown outcome.
   async function serial<T>(
     run: () => Promise<T>,
   ): Promise<T | CloudAccountAuthorityFailure> {
@@ -539,7 +430,6 @@ export function createCloudAccountAuthority(options: {
     }
   }
 
-  /** What readers and authorization subscribers see of `document`. */
   function effective(
     document: CloudAccountCustodyDocument,
   ): Pick<CloudAccountAuthoritySnapshot, 'sessionExpired' | 'provenance'> {
@@ -575,11 +465,6 @@ export function createCloudAccountAuthority(options: {
     };
   }
 
-  /**
-   * Runs `settle`, then notifies once when the entry changed (`settle`
-   * returns true) or what subscribers see changed without it, such as a
-   * recovery after a 403. A notice `settle` raised itself already covers it.
-   */
   function settleAndNotify(
     before: CloudAccountCustodyDocument,
     after: CloudAccountCustodyDocument,
@@ -629,18 +514,15 @@ export function createCloudAccountAuthority(options: {
   interface VerifiedConnect {
     readonly commandId: string;
     readonly credentialDigest: string;
-    /** What its receipt binds: connectRequestDigest. */
     readonly requestDigest: string;
     readonly generation: number;
     readonly probe: CloudAccountSessionProbe;
     readonly order: number;
-    /** A re-verification: superseded again, it answers without probing. */
     readonly final: boolean;
   }
   type SignInOutcome =
     | CloudAccountProvisionResult
     | { readonly kind: 'credential-rejected' }
-    /** Probe again: a newer result for the held key committed meanwhile. */
     | { readonly kind: 'reverify'; readonly previous: CloudAccountRecord };
   function provision(
     entry: CloudAccountEntryJson | null,
@@ -669,7 +551,6 @@ export function createCloudAccountAuthority(options: {
             unverifiedDigests.get(verified.credentialDigest) ?? -1,
           ),
         );
-        // It withdraws the held key's policy even if the commit then fails.
         if (expectedCredentialDigest === verified.credentialDigest)
           accountChanged();
       }
@@ -698,17 +579,10 @@ export function createCloudAccountAuthority(options: {
       const generation = held?.document.credentialGeneration ?? 0;
       if (generation !== expectedCredentialGeneration)
         return { kind: 'superseded' };
-      // The durable generation and the custody pin admit a sign-in; what was
-      // observed about another key never refuses one.
       if (verified && generation !== verified.generation)
         return { kind: 'superseded' };
-      // A same-key sign-in keeps the generation, so an older one that finishes
-      // probing last must not replace the newer one's snapshot.
       if (verified && verified.order < newestCommittedSignIn)
         return { kind: 'superseded' };
-      // For the held key the newest committed probe result wins: a sign-in
-      // probed before a newer refresh, 401, 403, uncertain write or failed
-      // refresh save re-verifies once instead of installing its older snapshot.
       if (
         verified &&
         next !== null &&
@@ -721,8 +595,6 @@ export function createCloudAccountAuthority(options: {
             (unavailablePolicyGenerations.get(generation) ?? -1))
       ) {
         if (!verified.final) return { kind: 'reverify', previous: current };
-        // Superseded again: answer from the committed state, never failing
-        // for ordering alone. Only the receipt is written.
         if (
           session.isExpired(current) ||
           held.document.provenance?.credential === 'rejected'
@@ -753,8 +625,6 @@ export function createCloudAccountAuthority(options: {
         return { kind: 'unchanged', credentialGeneration: generation };
       }
 
-      // Reconnection is not a policy refresh. Only the daemon's probe may
-      // replace a snapshot for the identity and credential it already holds.
       if (
         !verified &&
         next !== null &&
@@ -781,8 +651,6 @@ export function createCloudAccountAuthority(options: {
           (receipt) =>
             !receipt.completed && receipt.credentialGeneration === generation,
         );
-      // Even an empty clear fences client provisions still in transit, which
-      // have no daemon-side connect receipt. Do not treat it as a no-op.
       if (
         !verified &&
         next !== null &&
@@ -799,8 +667,6 @@ export function createCloudAccountAuthority(options: {
       const credentialGeneration =
         generation + (credentialChanged || held === null ? 1 : 0);
       generationFloor = Math.max(generationFloor, credentialGeneration);
-      // Same identity keeps the daemon's checkpoint; only its own verified
-      // probe advances it, never a client's organization claims.
       const accepted =
         current && next && !hasCloudAccountIdentityChanged(current, next)
           ? withMembershipCheckpoint(
@@ -823,8 +689,6 @@ export function createCloudAccountAuthority(options: {
         updatedAt: undefined,
         organizationAccessLossState: undefined,
       });
-      // Only identical policy already held by the daemon survives key rotation.
-      // The new key stays unverified: this preserves presentations, not admissions.
       const retainPolicy =
         current !== null &&
         accepted !== null &&
@@ -848,8 +712,6 @@ export function createCloudAccountAuthority(options: {
         state: 'active',
         credentialGeneration,
         record: accepted,
-        // Explicit sign-in authenticates even when its policy is still unknown.
-        // Client verification flags alone are not daemon probe evidence.
         provenance:
           accepted && verified
             ? cloudAccountSnapshotProvenance(accepted, credentialGeneration)
@@ -892,15 +754,11 @@ export function createCloudAccountAuthority(options: {
           : { kind: 'unavailable', reason: 'outcome_unknown' };
       }
       if (verified && accepted) {
-        // A new key starts a new probe order. The same key keeps its order: a
-        // result that began probing after this sign-in still lands after it.
         if (credentialChanged) session.resetCredential();
         const result = credentialChanged ? session.begin() : verified.probe;
         confirmSnapshot(accepted, credentialGeneration, result);
         session.record(result, accepted, 'accepted');
         newestCommittedSignIn = Math.max(newestCommittedSignIn, verified.order);
-        // It also retires a failed refresh save's marker: the fence above
-        // made the snapshot just committed the newest this daemon holds.
         settlePolicyMarkers(credentialGeneration, true);
       } else {
         settlePolicyMarkers(credentialGeneration, false);
@@ -924,13 +782,6 @@ export function createCloudAccountAuthority(options: {
     readonly generation: number;
   }
   type ConnectInput = Parameters<CloudAccountAuthority['connectVerified']>[0];
-  /**
-   * What a command id binds (CAN-10811): the key's digest, bound with
-   * `replace: false` when the caller did not replace. A replacing request
-   * keeps the plain digest, so receipts from before CAN-10811, which only
-   * the trusted connection (always replace) wrote, still replay; the custody
-   * format is unchanged.
-   */
   const connectRequestDigest = (input: ConnectInput): string =>
     input.replace
       ? input.credentialDigest
@@ -961,13 +812,9 @@ export function createCloudAccountAuthority(options: {
         if (receipt.credentialGeneration !== generation)
           return { kind: 'superseded' };
       }
-      // Refused before its receipt, so a refusal leaves custody untouched.
       if (previous && isGuestCloudAccount(previous))
         return { kind: 'guest-protected' };
       if (input.admit && !input.admit(previous)) return { kind: 'refused' };
-      // Persist before probing: a retained interrupted command cannot retry
-      // against a newer account state. A retry is rewritten as the newest
-      // receipt, so pruning cannot drop the fence of a command still in use.
       const receiptOrder = Object.keys(document?.connectReceipts ?? {});
       if (receiptOrder[receiptOrder.length - 1] !== input.commandId) {
         const commit = await custody.commit({
@@ -994,9 +841,7 @@ export function createCloudAccountAuthority(options: {
     });
 
   interface ConnectCommand {
-    /** connectRequestDigest of the input that started it. */
     readonly digest: string;
-    /** The command's own lifetime: aborted only when no caller still waits. */
     readonly lifetime: AbortController;
     waiters: number;
     readonly promise: Promise<ConnectOutcome>;
@@ -1011,8 +856,6 @@ export function createCloudAccountAuthority(options: {
     if (registered.kind !== 'registered') return registered;
     const { generation } = registered;
     let { previous } = registered;
-    // A re-verification keeps the sign-in's order: re-probing must not make
-    // it outrank a newer sign-in.
     const order = ++signInsBegun;
     for (let final = false; ; final = true) {
       signal.throwIfAborted();
@@ -1037,6 +880,10 @@ export function createCloudAccountAuthority(options: {
           final,
         },
       );
+      if (outcome.kind === 'provisioned')
+        try {
+          input.onCommitted?.();
+        } catch {}
       if (outcome.kind !== 'reverify') return outcome;
       previous = outcome.previous;
     }
@@ -1051,11 +898,6 @@ export function createCloudAccountAuthority(options: {
       promise: runConnect(input, lifetime.signal),
     };
     commands.set(input.commandId, command);
-    // Registration and success are durable. While retained, failed commands
-    // retry only against their original generation, never against a later
-    // replacement/disconnect. Unknown outcomes stay joined until restart,
-    // which consults the atomic receipt. Explicit unreadable reset loses
-    // unreadable receipts along with custody.
     const settle = (retain: boolean): void => {
       if (!retain && commands.get(input.commandId) === command)
         commands.delete(input.commandId);
@@ -1071,7 +913,6 @@ export function createCloudAccountAuthority(options: {
     return command;
   }
 
-  /** One caller's wait: its signal ends only its own wait. */
   function awaitConnect(
     command: ConnectCommand,
     input: ConnectInput,
@@ -1084,8 +925,6 @@ export function createCloudAccountAuthority(options: {
         if (!waiting) return;
         waiting = false;
         command.waiters -= 1;
-        // The last caller to leave stops the command. Custody checks the
-        // signal only before a write starts, so nothing is left half-written.
         if (command.waiters === 0) command.lifetime.abort(signal.reason);
         reject(rejectionError(signal.reason, 'The sign-in was cancelled.'));
       };
@@ -1103,8 +942,6 @@ export function createCloudAccountAuthority(options: {
         },
         (error: unknown) => {
           if (!settled()) return;
-          // Callers that all left stopped it before a write: resume the
-          // durable registration for this caller instead of their abort.
           if (command.lifetime.signal.aborted) resolve(connect(input));
           else reject(rejectionError(error, 'The sign-in failed.'));
         },
@@ -1146,9 +983,20 @@ export function createCloudAccountAuthority(options: {
         probeRefusals.has(cloudAccountCredentialDigest(apiKey))),
     withAccountFence: (operation) => queue.run(operation),
 
-    provision: async (...args) => {
-      const outcome = await provision(...args);
-      // Only verified sign-ins re-verify or answer from committed state.
+    provision: async (
+      entry,
+      expectedCredentialDigest,
+      signal,
+      expectedCredentialGeneration,
+      credentialRejected,
+    ) => {
+      const outcome = await provision(
+        entry === null ? null : withoutCloudAccountDaemonIssuer(entry),
+        expectedCredentialDigest,
+        signal,
+        expectedCredentialGeneration,
+        credentialRejected,
+      );
       return outcome.kind === 'reverify' ||
         outcome.kind === 'credential-rejected'
         ? { kind: 'superseded' }
@@ -1157,7 +1005,6 @@ export function createCloudAccountAuthority(options: {
     connectVerified: connect,
 
     saveIfUnchanged: (entry, expected, saveOptions = {}) => {
-      // Order even probe-less observations before queueing their writes.
       const observation = saveOptions.probe ?? session.begin();
       if (saveOptions.probe && session.isCurrent(saveOptions.probe)) {
         const candidate = readCloudAccountRecord(entry);
@@ -1197,7 +1044,6 @@ export function createCloudAccountAuthority(options: {
           entry,
           saveOptions.organizationsRefreshed === true,
         );
-        // A refresh must never carry a different credential or identity.
         if (
           !next ||
           next.apiKey !== expected.apiKey ||
@@ -1206,8 +1052,6 @@ export function createCloudAccountAuthority(options: {
           if (session.isCurrent(observation)) {
             distrust(expected, observation);
             accountChanged();
-            // An observation orders other observations; it never retires a
-            // newer probe or a sign-in. Only credential writes retire probes.
             session.observe(observation);
             const saved = await persist(
               current,
@@ -1241,7 +1085,6 @@ export function createCloudAccountAuthority(options: {
                 )
               : session.isExpired(previous)
                 ? {
-                    // Repair a failed refusal write without authenticating.
                     credentialGeneration: current.document.credentialGeneration,
                     credential: 'rejected',
                     membership: false,
@@ -1264,7 +1107,6 @@ export function createCloudAccountAuthority(options: {
         if (outcome.kind === 'superseded')
           return { kind: 'superseded', record: previous };
         if (outcome.kind !== 'committed') {
-          // A newly observed policy cannot leave the previous allow in force.
           markPolicyUnavailable(
             current.document.credentialGeneration,
             observation.sequence,
@@ -1276,7 +1118,6 @@ export function createCloudAccountAuthority(options: {
           current.document,
           outcome.document,
           () => {
-            // Older observations were refused above, so this one is the newest.
             const policyWasUnavailable = settlePolicyMarkers(
               current.document.credentialGeneration,
               true,
@@ -1310,7 +1151,6 @@ export function createCloudAccountAuthority(options: {
     ): Promise<CloudAccountRejectionResult> => {
       if (outcome !== 'accepted' && session.isCurrent(probe)) {
         distrust(expected, probe);
-        // An explicit refusal is effective now, not once its write lands.
         if (outcome === 'rejected' || outcome === 'forbidden')
           refuseByProbe(expected, probe);
         accountChanged();
@@ -1322,8 +1162,6 @@ export function createCloudAccountAuthority(options: {
         signal?.throwIfAborted();
         if (current.kind !== 'ok') return current;
         const record = current.document.record;
-        // Refusals concern the credential, not the snapshot's save timestamp.
-        // The probe fence retires replacements and orders same-key outcomes.
         if (
           !record ||
           record.apiKey !== expected.apiKey ||
@@ -1343,7 +1181,6 @@ export function createCloudAccountAuthority(options: {
         });
         if (saved.kind === 'superseded') return { kind: 'stale' };
         if (saved.kind !== 'committed') return saved;
-        // Acceptance alone can still withdraw membership and policy.
         if (outcome === 'accepted')
           settleAndNotify(current.document, saved.document, () => {
             acceptByProbe(record, probe);
@@ -1367,8 +1204,6 @@ export function createCloudAccountAuthority(options: {
           refusalProbe.sequence,
         ),
       );
-      // Withdraw presentations before waiting for persistence; stale refusals
-      // must not strip a newer generation's headers.
       if (credentialGeneration === generationFloor) accountChanged();
       return serial(async (): Promise<CloudAccountRejectionResult> => {
         const current = await held();
@@ -1379,7 +1214,6 @@ export function createCloudAccountAuthority(options: {
           !hasCloudAccountCredential(record) ||
           session.isSuperseded(refusalProbe)
         ) {
-          // Its withdrawal was announced, so its retraction is too.
           settleAndNotify(current.document, current.document, () => {
             if (
               pendingRefusals.get(credentialGeneration) ===
@@ -1412,7 +1246,6 @@ export function createCloudAccountAuthority(options: {
         if (current.kind === 'ok')
           return { kind: 'not-needed', record: current.document.record };
         if (current.kind === 'inactive') return current;
-        // Time separates unreadable old custody; the floor fences same-tick resets.
         const generation = Math.max(now().getTime(), generationFloor + 1);
         generationFloor = generation;
         const write = (): ReturnType<CloudAccountCustody['resetUnreadable']> =>

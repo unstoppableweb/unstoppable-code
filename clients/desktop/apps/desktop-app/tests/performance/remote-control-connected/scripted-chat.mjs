@@ -1,21 +1,3 @@
-/**
- * The one chat a scripted paired computer serves (CAN-7934): what a desktop
- * host answers on the one-window `chats`, `composer`, `approvals` and `send`
- * channels for one chat, so `paired-chat-stream-typing` can open it in the
- * measured app's main window, read it live and send to it.
- *
- * The shapes follow what a desktop host's chat handlers return and push for a
- * Claude chat: the revisioned snapshot (`chat:get-state`), the tabs file,
- * transcript pages, active sessions, an empty queue, and per committed change
- * a `chat:state-changed` event with the provider's raw event beside it on
- * `chat:event`. A send (`chat:command` `chat.send_message`) commits the
- * user's message and plays `turn` (`stream-typing-turn.mjs`): the steps the
- * local scenario's mock model streams, each an assistant paragraph, a tool
- * call and the call's result, as three commits `stepMs` apart, then the
- * completion text and the turn's end. Pushes follow the session's
- * declarations as the host's do: state changes only for declared scopes,
- * chat events only for chats the session shows or showed recently.
- */
 import { createHash, randomUUID } from 'node:crypto';
 import {
   STREAM_TYPING_COMPLETION_TEXT,
@@ -41,13 +23,7 @@ export const SCRIPTED_CHAT_CHANNELS = Object.freeze({
 });
 
 const MODEL = 'opus[1m]';
-/** The host reader's page size (`TRANSCRIPT_PAGE_SIZE`). */
 const TRANSCRIPT_PAGE_SIZE = 500;
-/**
- * The transcript page request keys this chat serves: the host's, without
- * the archived scopes (`archivedContainerId`, `standaloneHistory`), since the
- * chat has no archives.
- */
 const TRANSCRIPT_PAGE_REQUEST_KEYS = new Set([
   'projectId',
   'worktreeId',
@@ -58,10 +34,8 @@ const TRANSCRIPT_PAGE_REQUEST_KEYS = new Set([
   'transcriptRevision',
 ]);
 const PROVIDER_MODEL = 'claude-opus-5-5';
-/** Gaps between a step's three commits, as the local host commits them. */
 const TOOL_USE_AFTER_TEXT_MS = 2;
 const TOOL_RESULT_AFTER_TOOL_USE_MS = 12;
-/** The turn starts streaming about this long after the send commits. */
 const STREAMING_AFTER_SEND_MS = 700;
 
 function emptyTurnState() {
@@ -78,12 +52,6 @@ function digest(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
-/**
- * One scripted chat. `scope` names it as the host knows it (no paired-computer
- * qualifier: the controller adds that). `push(channel, payload, target)`
- * sends one push to every session whose declarations admit `target` and
- * returns how many went out; `onTurnChange` runs when a turn starts or ends.
- */
 export function createScriptedChat({ scope, title, turn, push, onTurnChange }) {
   const createdAt = new Date().toISOString();
   const messages = [];
@@ -107,7 +75,6 @@ export function createScriptedChat({ scope, title, turn, push, onTurnChange }) {
     turnsStarted: 0,
     turnsCompleted: 0,
     turnsCancelled: 0,
-    /** Whether a turn runs now. */
     turnActive: false,
     stepsCommitted: 0,
     stateChangesPushed: 0,
@@ -189,14 +156,6 @@ export function createScriptedChat({ scope, title, turn, push, onTurnChange }) {
     };
   }
 
-  /**
-   * One transcript page, as the host's reader pages: the
-   * `TRANSCRIPT_PAGE_SIZE` messages before `before` (the newest when absent),
-   * in the turn view with its turn summary and ordinals when asked. The
-   * host's request checks apply, a stale `transcriptRevision` included;
-   * paging into a turn's interior gap (`turnId`) is not served, since a
-   * scripted turn has none.
-   */
   function transcriptPage(request) {
     const unknown = Object.keys(request).filter(
       (key) => !TRANSCRIPT_PAGE_REQUEST_KEYS.has(key),
@@ -209,7 +168,6 @@ export function createScriptedChat({ scope, title, turn, push, onTurnChange }) {
       throw new Error('Invalid transcript view.');
     if (request.turnId !== undefined)
       throw new Error('This computer does not page inside a turn.');
-    // A page asked for at an older revision is refused, as the host refuses it.
     if (
       request.transcriptRevision !== undefined &&
       request.transcriptRevision !== transcriptRevision
@@ -278,7 +236,6 @@ export function createScriptedChat({ scope, title, turn, push, onTurnChange }) {
     };
   }
 
-  /** Commits `changes` (with the transcript's descriptor) and pushes them. */
   function commit(changes, rawEvent) {
     const baseRevision = scopeRevision;
     scopeRevision += 1;
@@ -710,10 +667,6 @@ export function createScriptedChat({ scope, title, turn, push, onTurnChange }) {
     };
   }
 
-  /**
-   * Answers one invoke on a chat channel, or returns `undefined` for a
-   * channel this chat does not serve.
-   */
   function invoke(channel, args) {
     const [request] = Array.isArray(args) ? args : [];
     switch (channel) {

@@ -18,23 +18,8 @@ import {
 } from '../canopy-runtime/electron-daemon-connection';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 import { resolveReadRoutePlatform } from '../canopy-runtime/daemon-read-route-guard';
+import { copilotVaultOwnedElsewhereError } from './daemon-copilot-vault-route';
 import { copilotSetupInProgressError } from './service-errors';
-
-/*
- * The seven `copilot-connection:*` channels on core-daemon (CAN-9909, boss
- * ruling Option A, Dec 21), darwin, linux and win32.
- *
- * The daemon admits every attempt (`worker.agent.copilotConnection.admit`):
- * one setup at a time, a setup supersedes the reads it overtakes, a window's
- * cancel retires that window's attempts, and each attempt has a deadline.
- * Electron main stays the only credential holder: the GitHub App grant, the
- * device flow and the managed runtime are reached only through
- * `copilot/connection.ts`, and only by `runAdmitted`, for a ticket the
- * daemon issued for that action and that has not run. The ticket seam is
- * `worker.agent.providerUsage.refresh`'s (#15224). Only an opaque window
- * key, the action, a ticket and an outcome cross; an outage refuses typed,
- * and nothing is admitted in process.
- */
 
 export const DAEMON_COPILOT_CONNECTION_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
@@ -44,20 +29,16 @@ const ADMIT = 'worker.agent.copilotConnection.admit' as const;
 const SETTLE = 'worker.agent.copilotConnection.settle' as const;
 const CANCEL = 'worker.agent.copilotConnection.cancel' as const;
 const OPERATIONS = [ADMIT, SETTLE, CANCEL] as const;
-/** Bounds each call, its session setup and owner handover included. */
 const CALL_TIMEOUT_MS = 10_000;
 const DAEMON_UNAVAILABLE_CODE =
   'worker.agent.copilotConnection.daemonUnavailable';
-/** A settle or compensating cancel the daemon missed is sent again. */
 const RETRY_FIRST_MS = 500;
 const RETRY_MAX_MS = 5_000;
-/** How long an attempt's result waits for its first settle to land. */
 const SETTLE_WAIT_MS = 2_000;
 
 type Action = WorkerAgentCopilotConnectionAction;
 type Outcome = 'succeeded' | 'failed' | 'cancelled';
 
-/** The retryable outage refusal every unreachable-daemon path answers. */
 export function createCopilotConnectionUnavailableError(
   cause?: unknown,
 ): CanopyOperationError {
@@ -73,7 +54,6 @@ export function createCopilotConnectionUnavailableError(
   );
 }
 
-/** A credential step asked for without a live daemon ticket for it. */
 export class CopilotAttemptNotAdmittedError extends Error {
   constructor() {
     super('This Copilot step was not admitted by the background service.');
@@ -86,7 +66,6 @@ export type CopilotConnectionRouteSessions = Pick<
   'run'
 >;
 
-/** The route's sessions on main's shared lane, with owner handover. */
 export function createCopilotConnectionRouteSessions(
   host: Omit<
     ElectronDaemonRouteSessionOptions<ElectronDaemonClient>,
@@ -109,12 +88,9 @@ export function createCopilotConnectionRouteSessions(
   });
 }
 
-/**
- * A daemon refusal's payload. Read by shape as well as by class: a client
- * error from another copy of `@canopy/core-client` (a second bundle or an
- * isolated module registry) is still the daemon's answer, not an outage.
- */
-function payloadOf(error: unknown): { kind?: string; code?: string } | null {
+export function payloadOf(
+  error: unknown,
+): { kind?: string; code?: string } | null {
   if (
     error instanceof CanopyClientError ||
     error instanceof CanopyOperationError
@@ -129,11 +105,6 @@ function payloadOf(error: unknown): { kind?: string; code?: string } | null {
   return { kind, ...(typeof code === 'string' ? { code } : {}) };
 }
 
-/**
- * Whether a failed admission may still have been admitted: the call timed
- * out, the connection dropped or the reply was lost, rather than the daemon
- * refusing it.
- */
 function admissionUnknown(error: unknown): boolean {
   const payload = payloadOf(error);
   return (
@@ -151,15 +122,6 @@ function pause(ms: number): Promise<void> {
   });
 }
 
-/** The daemon's busy refusal keeps the copy the setup surface shows. */
-function typed(error: unknown): unknown {
-  const payload = payloadOf(error);
-  if (payload?.code === WORKER_AGENT_COPILOT_CONNECTION_CODES.busy)
-    return copilotSetupInProgressError('Copilot setup is already running.');
-  if (payload) return error;
-  return createCopilotConnectionUnavailableError(error);
-}
-
 interface Admitted {
   readonly action: Action;
   readonly owner: string;
@@ -169,27 +131,24 @@ interface Admitted {
   done?: Promise<unknown>;
 }
 
+export type CopilotSetupHoldEnd = 'service_replaced' | 'service_kept';
+
+export interface CopilotSetupHold {
+  release(end: CopilotSetupHoldEnd): Promise<void>;
+}
+
 export interface CopilotConnectionDaemonRoute {
-  /**
-   * Asks the daemon to admit `action` for the window `owner`, stops the
-   * attempts it supersedes, then runs `work` under the issued ticket and
-   * settles it. `work` gets the attempt's signal: the window going away,
-   * the daemon retiring it or its deadline aborts it.
-   */
   run<T>(
     owner: string,
     action: Action,
     work: (signal: AbortSignal) => Promise<T>,
     options?: { readonly stop?: AbortSignal },
   ): Promise<T>;
-  /** The window's cancel: the daemon retires its attempts, and main stops them. */
   cancel(owner: string): Promise<void>;
-  /** Stops every attempt main runs; for quit. */
   abortAll(): Promise<void>;
-  /**
-   * Runs `work` only for a ticket the daemon issued for `action` in an
-   * admission reply, once. Anything else refuses before `work` runs.
-   */
+  probe(): Promise<void>;
+  setupRunning(): boolean;
+  holdSetups(): CopilotSetupHold | null;
   runAdmitted<T>(
     ticket: string,
     action: Action,
@@ -199,25 +158,25 @@ export interface CopilotConnectionDaemonRoute {
 
 export function createCopilotConnectionDaemonRoute(options: {
   readonly sessions: CopilotConnectionRouteSessions;
+  readonly daemonHeldElsewhere: () => Promise<boolean>;
 }): CopilotConnectionDaemonRoute {
   const { sessions } = options;
-  /** Only admission replies the daemon sent add a ticket here. */
   const admitted = new Map<string, Admitted>();
-  /** Set at quit: nothing is sent again after that. */
   let closed = false;
-  /** One compensating cancel per window at a time. */
-  const compensating = new Set<string>();
+  let compensating = new Set<string>();
+  let epoch = 0;
+  let setups = 0;
+  let held = false;
 
-  const call = async <R>(pending: () => Promise<R>): Promise<R> => {
-    try {
-      return await pending();
-    } catch (error) {
-      throw typed(error);
-    }
+  const typed = async (error: unknown): Promise<unknown> => {
+    const payload = payloadOf(error);
+    if (payload?.code === WORKER_AGENT_COPILOT_CONNECTION_CODES.busy)
+      return copilotSetupInProgressError('Copilot setup is already running.');
+    if (await options.daemonHeldElsewhere())
+      return copilotVaultOwnedElsewhereError();
+    return payload ? error : createCopilotConnectionUnavailableError(error);
   };
 
-  // Aborts each attempt and waits for those already running. One that has
-  // not started yet refuses when it reaches `runAdmitted`.
   const stop = async (tickets: readonly string[]): Promise<void> => {
     const pending: Promise<unknown>[] = [];
     for (const ticket of tickets) {
@@ -229,67 +188,69 @@ export function createCopilotConnectionDaemonRoute(options: {
     await Promise.allSettled(pending);
   };
 
-  /**
-   * Sends `send` until the daemon answers it or `until` (epoch ms) passes,
-   * backing off between tries. Resolves whether it was answered; never
-   * throws.
-   */
   const persist = async (
     send: () => Promise<unknown>,
     until: number,
+    current: () => boolean = () => true,
   ): Promise<boolean> => {
     let delay = RETRY_FIRST_MS;
     for (;;) {
       try {
         await send();
         return true;
-      } catch {
-        // Sent again below, while the attempt can still hold the daemon.
-      }
+      } catch {}
       if (closed || Date.now() + delay >= until) return false;
       await pause(delay);
+      if (!current()) return false;
       delay = Math.min(delay * 2, RETRY_MAX_MS);
     }
   };
 
-  /**
-   * An admission whose reply never came may still hold a ticket on the
-   * daemon, and a setup ticket would hold the setup slot for its whole
-   * window. Main cancels the window's attempts on the daemon instead; a
-   * cancelled setup frees the slot within the daemon's short stopping bound.
-   */
-  const compensate = (owner: string): void => {
-    if (compensating.has(owner)) return;
-    compensating.add(owner);
+  const sendCancel = (
+    owner: string,
+    current: () => boolean = () => true,
+  ): Promise<void> =>
+    sessions.run(CANCEL, async (client, callOptions) => {
+      if (current()) await client.instruction(CANCEL, { owner }, callOptions);
+    });
+
+  const compensate = (owner: string, since = epoch): void => {
+    const retries = compensating;
+    if (since !== epoch || retries.has(owner)) return;
+    retries.add(owner);
+    const current = (): boolean => since === epoch;
     void persist(
-      () =>
-        call(() =>
-          sessions.run(CANCEL, (client, callOptions) =>
-            client.instruction(CANCEL, { owner }, callOptions),
-          ),
-        ),
+      () => sendCancel(owner, current),
       Date.now() + WORKER_AGENT_COPILOT_CONNECTION_SETUP_MS,
-    ).finally(() => compensating.delete(owner));
+      current,
+    ).finally(() => retries.delete(owner));
+  };
+
+  const dropCompensations = (): string[] => {
+    const owners = [...compensating];
+    compensating = new Set();
+    epoch += 1;
+    return owners;
   };
 
   const admit = async (
     owner: string,
     action: Action,
   ): Promise<WorkerAgentCopilotConnectionAdmitResult> => {
+    const since = epoch;
     let reply: unknown;
     try {
       reply = await sessions.run(ADMIT, (client, callOptions) =>
         client.instruction(ADMIT, { owner, action }, callOptions),
       );
     } catch (error) {
-      // Judged on the daemon's own answer, before it is typed for the UI.
-      if (admissionUnknown(error)) compensate(owner);
-      throw typed(error);
+      if (admissionUnknown(error)) compensate(owner, since);
+      throw await typed(error);
     }
     const parsed =
       WorkerAgentCopilotConnectionAdmitResultSchema.safeParse(reply);
     if (!parsed.success) {
-      compensate(owner);
+      compensate(owner, since);
       throw createCopilotConnectionUnavailableError();
     }
     const { ticket, deadlineAtMs } = parsed.data;
@@ -303,12 +264,6 @@ export function createCopilotConnectionDaemonRoute(options: {
     return parsed.data;
   };
 
-  /**
-   * Settles the ticket, sending it again until the daemon answers or the
-   * ticket's deadline passes, so a lost settle never holds the setup slot
-   * for the whole setup window. The attempt's result waits only briefly for
-   * the first answer.
-   */
   const settle = async (
     ticket: string,
     outcome: Outcome,
@@ -316,21 +271,14 @@ export function createCopilotConnectionDaemonRoute(options: {
   ): Promise<void> => {
     const settled = persist(
       () =>
-        call(() =>
-          sessions.run(SETTLE, (client, callOptions) =>
-            client.instruction(SETTLE, { ticket, outcome }, callOptions),
-          ),
+        sessions.run(SETTLE, (client, callOptions) =>
+          client.instruction(SETTLE, { ticket, outcome }, callOptions),
         ),
       until,
     );
     await Promise.race([settled, pause(SETTLE_WAIT_MS)]);
   };
 
-  /**
-   * Main's own one-setup guard. A started setup refuses every other attempt
-   * but status, whatever the daemon answered: a restarted or newly adopted
-   * daemon no longer knows the setup main is still running.
-   */
   const assertNoRunningSetup = (except?: string): void => {
     for (const [ticket, attempt] of admitted)
       if (
@@ -341,7 +289,6 @@ export function createCopilotConnectionDaemonRoute(options: {
         throw copilotSetupInProgressError('Copilot setup is already running.');
   };
 
-  /** The window's own attempts main is holding, status reads aside. */
   const ownedBy = (owner: string): string[] =>
     Array.from(admitted)
       .filter(
@@ -374,59 +321,91 @@ export function createCopilotConnectionDaemonRoute(options: {
     }
   };
 
+  const runAction: CopilotConnectionDaemonRoute['run'] = async (
+    owner,
+    action,
+    work,
+    runOptions,
+  ) => {
+    if (action !== 'status') assertNoRunningSetup();
+    const admission = await admit(owner, action);
+    const { ticket, deadlineAtMs } = admission;
+    const attempt = admitted.get(ticket);
+    const abort = (): void => attempt?.controller.abort();
+    runOptions?.stop?.addEventListener('abort', abort, { once: true });
+    let outcome: Outcome = 'failed';
+    try {
+      runOptions?.stop?.throwIfAborted();
+      await stop(admission.supersedes);
+      if (action !== 'status') assertNoRunningSetup(ticket);
+      const result = await runAdmitted(ticket, action, work);
+      outcome = 'succeeded';
+      return result;
+    } catch (error) {
+      if (
+        attempt?.controller.signal.aborted === true ||
+        runOptions?.stop?.aborted === true
+      )
+        outcome = 'cancelled';
+      throw error;
+    } finally {
+      runOptions?.stop?.removeEventListener('abort', abort);
+      admitted.delete(ticket);
+      await settle(ticket, outcome, deadlineAtMs);
+    }
+  };
+
   return {
     async run(owner, action, work, runOptions) {
       runOptions?.stop?.throwIfAborted();
-      if (action !== 'status') assertNoRunningSetup();
-      const admission = await admit(owner, action);
-      const { ticket, deadlineAtMs } = admission;
-      const attempt = admitted.get(ticket);
-      const abort = (): void => attempt?.controller.abort();
-      runOptions?.stop?.addEventListener('abort', abort, { once: true });
-      let outcome: Outcome = 'failed';
+      if (!isWorkerAgentCopilotConnectionMutation(action))
+        return runAction(owner, action, work, runOptions);
+      if (held) throw createCopilotConnectionUnavailableError();
+      setups += 1;
       try {
-        // The window may have gone while its admission was in flight, before
-        // the listener above was attached.
-        runOptions?.stop?.throwIfAborted();
-        // A setup waits until the attempts it overtook have stopped.
-        await stop(admission.supersedes);
-        // Another setup may have started while this one waited for its
-        // admission.
-        if (action !== 'status') assertNoRunningSetup(ticket);
-        const result = await runAdmitted(ticket, action, work);
-        outcome = 'succeeded';
-        return result;
-      } catch (error) {
-        if (
-          attempt?.controller.signal.aborted === true ||
-          runOptions?.stop?.aborted === true
-        )
-          outcome = 'cancelled';
-        throw error;
+        return await runAction(owner, action, work, runOptions);
       } finally {
-        runOptions?.stop?.removeEventListener('abort', abort);
-        admitted.delete(ticket);
-        await settle(ticket, outcome, deadlineAtMs);
+        setups -= 1;
       }
+    },
+    async probe() {
+      try {
+        await sessions.run(ADMIT, () => Promise.resolve());
+      } catch (error) {
+        throw await typed(error);
+      }
+    },
+    setupRunning: () => setups > 0,
+    holdSetups() {
+      if (held || setups > 0) return null;
+      held = true;
+      const dropped = dropCompensations();
+      return {
+        async release(end) {
+          const owners = new Set([...dropped, ...dropCompensations()]);
+          try {
+            if (end === 'service_kept' && !closed)
+              await Promise.all(
+                Array.from(owners, (owner) =>
+                  sendCancel(owner).catch(() => compensate(owner)),
+                ),
+              );
+          } finally {
+            held = false;
+          }
+        },
+      };
     },
     async cancel(owner) {
       let listed: readonly string[] = [];
       try {
         const reply = WorkerAgentCopilotConnectionCancelResultSchema.parse(
-          await call(() =>
-            sessions.run(CANCEL, (client, callOptions) =>
-              client.instruction(CANCEL, { owner }, callOptions),
-            ),
+          await sessions.run(CANCEL, (client, callOptions) =>
+            client.instruction(CANCEL, { owner }, callOptions),
           ),
         );
         listed = reply.cancelled;
-      } catch {
-        // Stopping is always safe: an unreachable daemon still lets the
-        // window stop its own attempts below.
-      }
-      // The daemon's list and the window's own attempts: a restarted or
-      // newly adopted daemon answers `cancelled: []` for attempts main is
-      // still running.
+      } catch {}
       await stop([...new Set([...listed, ...ownedBy(owner)])]);
     },
     async abortAll() {
@@ -437,7 +416,6 @@ export function createCopilotConnectionDaemonRoute(options: {
   };
 }
 
-/** Whether this platform runs Copilot setup through the daemon. */
 export function selectDaemonCopilotConnection(): boolean {
   const platform = resolveReadRoutePlatform();
   return (

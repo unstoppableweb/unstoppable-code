@@ -13,10 +13,6 @@ import {
 export interface AutoArchiveToggleButtonProps {
   enabled: boolean;
   onToggle: () => void;
-  /**
-   * The chat the toggle belongs to. While it has live managed delegates or
-   * provider background agents/workflows, the tooltip says archiving waits.
-   */
   target?: { projectId: string; worktreeId: string; chatId: string };
 }
 

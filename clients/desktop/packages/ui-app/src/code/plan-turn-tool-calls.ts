@@ -18,7 +18,6 @@ import {
   type ToolOutputReader,
 } from './DeferredToolOutput';
 
-/** Only these calls can propose a plan; others are never parsed. */
 const PLAN_TOOL_NAMES: ReadonlySet<string> = new Set(['ExitPlanMode', 'Write']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -54,7 +53,6 @@ interface RemoteControlPlanToolCall extends PlanTurnToolCall {
   readonly inputRevision?: number;
 }
 
-/** Only a canonical occurrence can authorize reading a historical input. */
 function inputIdentity(
   part: RemoteControlChatPart,
 ): ToolOutputIdentity | undefined {
@@ -69,7 +67,6 @@ function inputIdentity(
   return { kind: 'row', messageId, blockOrdinal, field: 'input' };
 }
 
-/** A plan-relevant `tool_use` part, or `null` for any other part. */
 function readPlanToolUse(
   data: Record<string, unknown>,
   part: RemoteControlChatPart,
@@ -94,7 +91,6 @@ function readPlanToolUse(
   };
 }
 
-/** Settle a call from a `tool_result` part that arrived on its own. */
 function withLaterResult(
   { call, toolUseId, occurrenceId }: CollectedCall,
   laterResults: ReadonlyMap<string, PlanTurnToolCall['outcome']>,
@@ -119,7 +115,6 @@ function recordLaterResult(
   }
 }
 
-/** Whether a call was already collected; records it otherwise. */
 function isRepeat(collected: CollectedCall, seen: Set<string>): boolean {
   const key = collected.occurrenceId ?? collected.toolUseId;
   if (key === undefined) return false;
@@ -128,11 +123,6 @@ function isRepeat(collected: CollectedCall, seen: Set<string>): boolean {
   return false;
 }
 
-/**
- * A turn's plan-relevant tool calls in the order the agent made them, each
- * once (CAN-5354). A call's result may be folded into it or arrive as a
- * `tool_result` part of a later message in the turn.
- */
 function collectRemoteControlPlanToolCalls(
   messages: readonly RemoteControlChatMessage[],
 ): RemoteControlPlanToolCall[] {
@@ -162,7 +152,6 @@ function needsFullInput(input: unknown): boolean {
   return isRecord(input) && Object.values(input).some(needsFullInput);
 }
 
-/** Read every page of the exact stored input, never a display preview. */
 async function readFullInput(
   read: ToolOutputReader,
   identity: ToolOutputIdentity,
@@ -197,12 +186,6 @@ async function readFullInput(
   throw new Error('Cancelled');
 }
 
-/**
- * Resolve once per completed turn. When the wire cut a body, recover only its
- * canonical row/block input through the host's existing transcript reader.
- * That immutable occurrence is the proposal's own content, independent of a
- * tracked plan's current revision. Hosts without that read stay unavailable.
- */
 export function useRemoteControlTurnPlanCopy(
   messages: readonly RemoteControlChatMessage[],
   complete: boolean,
@@ -260,7 +243,6 @@ export function useRemoteControlTurnPlanCopy(
     }
     void load();
     return (): void => controller.abort();
-    // The serialized key includes every normalized call, input and identity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, read, recover]);
   if (!complete) return undefined;

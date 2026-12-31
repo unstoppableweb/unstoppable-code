@@ -1,8 +1,3 @@
-/**
- * Whether the Activity panel's MCP section last resolved with content, per
- * worktree and most recently overall, so a restarted detection can keep
- * showing that answer instead of guessing.
- */
 const byWorktree = new Map<string, boolean>();
 let latest: boolean | undefined;
 

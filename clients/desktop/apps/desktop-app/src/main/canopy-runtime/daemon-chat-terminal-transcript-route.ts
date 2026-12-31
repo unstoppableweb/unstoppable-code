@@ -10,23 +10,14 @@ import type {
   PersistedChatBlock,
   PersistedChatMessage,
 } from '@canopy/desktop-shared/types';
-import type {
-  CoreChatTerminalTranscriptImportParams,
-  CoreChatTerminalTranscriptImportResult,
-  CoreChatTerminalTranscriptMessage,
+import {
+  CORE_CHAT_TERMINAL_TRANSCRIPT_TURN_WINDOW_REVISION,
+  type CoreChatTerminalTranscriptImportParams,
+  type CoreChatTerminalTranscriptImportResult,
+  type CoreChatTerminalTranscriptMessage,
 } from '@canopy/protocol/canopy-core';
 import { openDaemonChatSession } from './daemon-chat-session';
 
-/*
- * CAN-6995 (push 12 item 4c): a Claude Code terminal chat's transcript is
- * imported by core-daemon (`core.chat.terminalTranscript.import`). Under the
- * daemon agent host route Electron main reads and writes no chat storage for
- * it: its sync parses the terminal's JSONL as before and sends the parsed
- * messages here, and a daemon it can't reach fails the sync, typed, with no
- * fallback to its own chat state. Under `in_process` main keeps its own sync.
- */
-
-/** Where terminal transcript imports go: every platform (win32 included). */
 export const DAEMON_CHAT_TERMINAL_TRANSCRIPT_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -35,7 +26,6 @@ export const DAEMON_CHAT_TERMINAL_TRANSCRIPT_PLATFORMS: Readonly<
   win32: true,
 };
 
-/** Whether core-daemon imports terminal transcripts on this host. */
 export function routesTerminalTranscriptToDaemon(): boolean {
   let platform: PlatformOperatingSystem;
   try {
@@ -51,7 +41,6 @@ export function routesTerminalTranscriptToDaemon(): boolean {
 
 type WireBlock = CoreChatTerminalTranscriptMessage['blocks'][number];
 
-/** A parsed block in its closed wire shape; a compaction keeps no host path. */
 function wireBlock(block: PersistedChatBlock): WireBlock {
   switch (block.type) {
     case 'text':
@@ -105,10 +94,6 @@ function wireBlock(block: PersistedChatBlock): WireBlock {
   });
 }
 
-/**
- * A parsed message in its wire shape: an extracted attachment goes by file
- * name only, and only from the sync's own attachments folder.
- */
 export function terminalTranscriptWireMessage(
   message: PersistedChatMessage,
   attachmentsDir: string,
@@ -140,9 +125,34 @@ export function terminalTranscriptWireMessage(
   };
 }
 
-/** One terminal transcript import on Electron main's chat write session. */
+type ImportParams = Omit<CoreChatTerminalTranscriptImportParams, '_meta'>;
+
+function paramsAtRevision(
+  params: ImportParams,
+  revision: number,
+  turnReplaced: () => boolean,
+): ImportParams {
+  if (
+    !params.turnWindow ||
+    revision >= CORE_CHAT_TERMINAL_TRANSCRIPT_TURN_WINDOW_REVISION
+  )
+    return params;
+  const { turnWindow: _turnWindow, ...latest } = params;
+  void _turnWindow;
+  if (!turnReplaced()) return latest;
+  const {
+    turnDiff: _turnDiff,
+    fallbackTurnTimer: _fallbackTurnTimer,
+    ...unplaced
+  } = latest;
+  void _turnDiff;
+  void _fallbackTurnTimer;
+  return unplaced;
+}
+
 export async function importTerminalTranscriptOnDaemon(
-  params: Omit<CoreChatTerminalTranscriptImportParams, '_meta'>,
+  params: ImportParams,
+  turnReplaced: () => boolean = () => true,
 ): Promise<CoreChatTerminalTranscriptImportResult> {
   try {
     return await runAgentHostWrite({
@@ -157,7 +167,16 @@ export async function importTerminalTranscriptOnDaemon(
         const idempotencyKey = randomUUID();
         return client.instruction(
           'core.chat.terminalTranscript.import',
-          { ...params, _meta: { idempotencyKey } },
+          {
+            ...paramsAtRevision(
+              params,
+              client.manifest.schemaRevisions?.get(
+                'core.chat.terminalTranscript.import',
+              ) ?? 1,
+              turnReplaced,
+            ),
+            _meta: { idempotencyKey },
+          },
           { metadata: { idempotencyKey } },
         );
       },

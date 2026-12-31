@@ -1,24 +1,6 @@
 import { MAX_MESSAGE_BYTES } from '@canopy/protocol/remote-control';
 import type { Bytes } from './bytes';
 
-/**
- * A pure-TypeScript reader and writer for the V8 value serialization format
- * that Node's `v8.serialize` / `v8.deserialize` (its `DefaultSerializer`)
- * use, so a browser or Node controller exchanges exactly the values a desktop
- * session carries: primitives, one- and two-byte strings, objects, dense and
- * sparse arrays, references and cycles, Date, RegExp, primitive wrappers,
- * BigInt, ArrayBuffer, Map, Set, Error and typed views.
- *
- * Writes format version 15 (Node 22/24). Reads versions 13 to 16; Electron 45
- * writes 16, which is byte-identical to 15 for every tag handled here.
- *
- * Typed arrays and DataViews travel as Node host objects
- * (`[\\][type index][byte length][bytes]`), only the view's own bytes, as
- * Node's `DefaultSerializer` writes them. Index 10 is Node's `Buffer`; it
- * reads back as a `Uint8Array`. The writer refuses anything V8 would refuse
- * (functions, symbols, promises, weak collections, shared memory) and any
- * object it cannot classify, instead of coercing it.
- */
 export const V8_SERIALIZATION_VERSION = 15;
 export const V8_MIN_READ_VERSION = 13;
 export const V8_MAX_READ_VERSION = 16;
@@ -45,55 +27,55 @@ export class V8SerializationError extends Error {
 const TAG = {
   version: 0xff,
   padding: 0x00,
-  verifyObjectCount: 0x3f, // ?
-  theHole: 0x2d, // -
-  undefined: 0x5f, // _
-  null: 0x30, // 0
-  true: 0x54, // T
-  false: 0x46, // F
-  int32: 0x49, // I
-  uint32: 0x55, // U
-  double: 0x4e, // N
-  bigint: 0x5a, // Z
-  utf8String: 0x53, // S
-  oneByteString: 0x22, // "
-  twoByteString: 0x63, // c
-  objectReference: 0x5e, // ^
-  beginJSObject: 0x6f, // o
-  endJSObject: 0x7b, // {
-  beginSparseJSArray: 0x61, // a
-  endSparseJSArray: 0x40, // @
-  beginDenseJSArray: 0x41, // A
-  endDenseJSArray: 0x24, // $
-  date: 0x44, // D
-  trueObject: 0x79, // y
-  falseObject: 0x78, // x
-  numberObject: 0x6e, // n
-  bigintObject: 0x7a, // z
-  stringObject: 0x73, // s
-  regExp: 0x52, // R
-  beginJSMap: 0x3b, // ;
-  endJSMap: 0x3a, // :
-  beginJSSet: 0x27, // '
-  endJSSet: 0x2c, // ,
-  arrayBuffer: 0x42, // B
-  resizableArrayBuffer: 0x7e, // ~
-  arrayBufferView: 0x56, // V
-  hostObject: 0x5c, // \
-  error: 0x72, // r
+  verifyObjectCount: 0x3f,
+  theHole: 0x2d,
+  undefined: 0x5f,
+  null: 0x30,
+  true: 0x54,
+  false: 0x46,
+  int32: 0x49,
+  uint32: 0x55,
+  double: 0x4e,
+  bigint: 0x5a,
+  utf8String: 0x53,
+  oneByteString: 0x22,
+  twoByteString: 0x63,
+  objectReference: 0x5e,
+  beginJSObject: 0x6f,
+  endJSObject: 0x7b,
+  beginSparseJSArray: 0x61,
+  endSparseJSArray: 0x40,
+  beginDenseJSArray: 0x41,
+  endDenseJSArray: 0x24,
+  date: 0x44,
+  trueObject: 0x79,
+  falseObject: 0x78,
+  numberObject: 0x6e,
+  bigintObject: 0x7a,
+  stringObject: 0x73,
+  regExp: 0x52,
+  beginJSMap: 0x3b,
+  endJSMap: 0x3a,
+  beginJSSet: 0x27,
+  endJSSet: 0x2c,
+  arrayBuffer: 0x42,
+  resizableArrayBuffer: 0x7e,
+  arrayBufferView: 0x56,
+  hostObject: 0x5c,
+  error: 0x72,
 } as const;
 
 const ERROR_TAG = {
-  evalError: 0x45, // E
-  rangeError: 0x52, // R
-  referenceError: 0x46, // F
-  syntaxError: 0x53, // S
-  typeError: 0x54, // T
-  uriError: 0x55, // U
-  message: 0x6d, // m
-  cause: 0x63, // c
-  stack: 0x73, // s
-  end: 0x2e, // .
+  evalError: 0x45,
+  rangeError: 0x52,
+  referenceError: 0x46,
+  syntaxError: 0x53,
+  typeError: 0x54,
+  uriError: 0x55,
+  message: 0x6d,
+  cause: 0x63,
+  stack: 0x73,
+  end: 0x2e,
 } as const;
 
 const ERROR_PROTOTYPE_TAGS: ReadonlyMap<string, number> = new Map([
@@ -129,7 +111,6 @@ const REGEXP_FLAGS: ReadonlyArray<readonly [string, number]> = [
   ['d', 128],
   ['v', 256],
 ];
-/** V8's non-standard linear-time flag; no portable runtime can build it. */
 const REGEXP_LINEAR_FLAG = 64;
 const REGEXP_KNOWN_FLAGS = 511;
 
@@ -178,7 +159,6 @@ const DATA_VIEW_KIND: ViewKind = {
       : new DataView(buffer, byteOffset, byteLength),
 };
 
-/** Node's host-object type indices (`lib/v8.js`); 10 is `Buffer`. */
 const HOST_VIEW_NAMES = [
   'Int8Array',
   'Uint8Array',
@@ -195,7 +175,6 @@ const HOST_VIEW_NAMES = [
   'BigUint64Array',
   'Float16Array',
 ] as const;
-/** Writable names by index; `Buffer` (10) is never a `toStringTag`. */
 const WRITABLE_HOST_VIEW_NAMES: ReadonlyArray<string> = HOST_VIEW_NAMES.map(
   (name) => (name === 'Buffer' ? '' : name),
 );
@@ -217,38 +196,33 @@ const VIEW_KINDS: Readonly<Record<string, ViewKind | null>> = {
   Float16Array: float16Kind(),
 };
 
-/** V8's native ArrayBufferView subtags, read when a view follows a buffer. */
 const NATIVE_VIEW_SUBTAGS: ReadonlyMap<number, string> = new Map([
-  [0x62, 'Int8Array'], // b
-  [0x42, 'Uint8Array'], // B
-  [0x43, 'Uint8ClampedArray'], // C
-  [0x77, 'Int16Array'], // w
-  [0x57, 'Uint16Array'], // W
-  [0x64, 'Int32Array'], // d
-  [0x44, 'Uint32Array'], // D
-  [0x68, 'Float16Array'], // h
-  [0x66, 'Float32Array'], // f
-  [0x46, 'Float64Array'], // F
-  [0x71, 'BigInt64Array'], // q
-  [0x51, 'BigUint64Array'], // Q
-  [0x3f, 'DataView'], // ?
+  [0x62, 'Int8Array'],
+  [0x42, 'Uint8Array'],
+  [0x43, 'Uint8ClampedArray'],
+  [0x77, 'Int16Array'],
+  [0x57, 'Uint16Array'],
+  [0x64, 'Int32Array'],
+  [0x44, 'Uint32Array'],
+  [0x68, 'Float16Array'],
+  [0x66, 'Float32Array'],
+  [0x46, 'Float64Array'],
+  [0x71, 'BigInt64Array'],
+  [0x51, 'BigUint64Array'],
+  [0x3f, 'DataView'],
 ]);
 const VIEW_FLAG_LENGTH_TRACKING = 1;
 const VIEW_FLAG_BACKED_BY_RAB = 2;
 
-/** Smallest Smi range across 64-bit V8 builds (pointer compression). */
 const SMI_MIN = -(2 ** 30);
 const SMI_MAX = 2 ** 30 - 1;
 const MAX_ARRAY_INDEX = 2 ** 32 - 2;
-/** Trailing holes a sparse array may declare beyond its message's bytes. */
 const SPARSE_ARRAY_HOLE_ALLOWANCE = 65_536;
 const DIGIT_ZERO = 0x30;
 const DIGIT_NINE = 0x39;
 
-/** A canonical array index (`0` or `[1-9][0-9]*`, at most 2^32 - 2). */
 function isArrayIndexKey(key: string): boolean {
   const first = key.charCodeAt(0);
-  // Most keys are names; this also rejects '' (NaN).
   if (!(first >= DIGIT_ZERO && first <= DIGIT_NINE)) return false;
   if (first === DIGIT_ZERO) return key.length === 1;
   if (key.length > 10) return false;
@@ -294,14 +268,6 @@ function defineData(
   }
 }
 
-/**
- * Adds an own enumerable data property to a decoded plain object, as V8's
- * deserializer does. Assignment is far cheaper than `defineProperty` and
- * creates the same property unless the prototype has the key: `__proto__`,
- * or an inherited name that may be a setter or read-only. Those are defined.
- * The object's own properties are all writable data, so assigning a repeated
- * key matches redefining it.
- */
 function createData(
   target: Record<string, unknown>,
   key: string,
@@ -311,17 +277,12 @@ function createData(
   else target[key] = value;
 }
 
-/**
- * As `createData`, for a decoded array. `Array.prototype` is an array with
- * its own `length`, so the array's `length` is defined (and refused) too.
- */
 function createArrayData(target: unknown[], key: string, value: unknown): void {
   if (key in Array.prototype) defineData(target, key, value);
   else Reflect.set(target, key, value);
 }
 
 export interface V8SerializeOptions {
-  /** Largest output; exceeding it throws `too_large` before allocating more. */
   maxBytes?: number;
   maxDepth?: number;
 }
@@ -422,16 +383,11 @@ class Writer {
   string(value: string): void {
     const start = this.length;
     if (value.length < 0x80) {
-      // A short string is written as one-byte in a single pass and rewound on
-      // its first wider unit; the reservation is too small to matter, and a
-      // two-byte string never fits where its one-byte prefix does not.
       this.reserve(2 + value.length);
       this.bytes[start] = TAG.oneByteString;
       this.bytes[start + 1] = value.length;
       this.length = start + 2;
     } else {
-      // A long one is scanned first, so a wide string over the limit is
-      // refused without first growing the buffer for its one-byte form.
       for (let index = 0; index < value.length; index += 1) {
         if (value.charCodeAt(index) > 0xff) {
           this.twoByteString(value);
@@ -458,7 +414,6 @@ class Writer {
 
   private twoByteString(value: string): void {
     const byteLength = value.length * 2;
-    // V8 aligns two-byte string data to an even offset.
     if ((this.length + 1 + varintSize(byteLength)) % 2 === 1) {
       this.byte(TAG.padding);
     }
@@ -528,10 +483,6 @@ class Writer {
     this.nextId += 1;
   }
 
-  /**
-   * Writes a receiver by kind. Brand checks run before its ID is assigned;
-   * no per-receiver closure is allocated.
-   */
   private write(value: object, depth: number): void {
     if (Array.isArray(value)) {
       const array: ReadonlyArray<unknown> = value;
@@ -671,8 +622,6 @@ class Writer {
     const keys = Object.keys(value);
     const length = value.length;
     const named: string[] = [];
-    // Every key is classified, not inferred from key order: a proxied array
-    // may list its keys in any order.
     let indices = 0;
     for (const key of keys) {
       if (isArrayIndexKey(key)) indices += 1;
@@ -706,7 +655,6 @@ class Writer {
 
   private arrayBuffer(value: object): void {
     const byteLength = brand(() => {
-      // The prototype getter with this receiver brand-checks the buffer.
       const length: unknown = Reflect.get(
         ArrayBuffer.prototype,
         'byteLength',
@@ -737,7 +685,6 @@ class Writer {
   }
 
   private hostView(view: ArrayBufferView): void {
-    // A Node Buffer reports `[object Uint8Array]` and is written as one.
     const name = toStringTag(view).slice('[object '.length, -1);
     const index = WRITABLE_HOST_VIEW_NAMES.indexOf(name);
     if (index < 0) throw unsupported(`A ${name}`);
@@ -749,7 +696,6 @@ class Writer {
 
   private regExp(value: object): void {
     const source = brand(() => {
-      // The prototype getter with this receiver brand-checks the RegExp.
       const text: unknown = Reflect.get(RegExp.prototype, 'source', value);
       if (typeof text !== 'string') throw new TypeError('Not a RegExp.');
       return text;
@@ -811,7 +757,6 @@ class Writer {
 
 function arrayBufferOf(value: object): ArrayBuffer {
   if (value instanceof ArrayBuffer) return value;
-  // A buffer from another realm: copy through a view, which brand-checks it.
   const bytes: unknown = Reflect.construct(Uint8Array, [value]);
   if (!(bytes instanceof Uint8Array)) throw unsupported('An ArrayBuffer');
   const copy = new Uint8Array(bytes.byteLength);
@@ -837,7 +782,6 @@ function varintSize(value: number): number {
   return size;
 }
 
-/** Serializes a value as Node's `v8.serialize` would, within `maxBytes`. */
 export function serializeV8(
   value: unknown,
   options: V8SerializeOptions = {},
@@ -856,10 +800,8 @@ export interface V8DeserializeOptions {
 }
 
 const STRING_CHUNK = 8_192;
-/** V8 joins strings at least this long into ropes instead of copying. */
 const CONS_STRING_MIN_LENGTH = 13;
-/** Recently decoded short keys, by a hash of their bytes. */
-const KEY_CACHE_SIZE = 1_024; // A power of two.
+const KEY_CACHE_SIZE = 1_024;
 const KEY_CACHE_MAX_LENGTH = 32;
 const KEY_CACHE: Array<string | undefined> = new Array<string | undefined>(
   KEY_CACHE_SIZE,
@@ -968,7 +910,6 @@ class Reader {
 
   private slice(length: number): Bytes {
     this.need(length);
-    // A copy even when the input is a Node Buffer, whose `slice` is a view.
     const output = new Uint8Array(length);
     output.set(this.bytes.subarray(this.offset, this.offset + length));
     this.offset += length;
@@ -1107,8 +1048,6 @@ class Reader {
     const bitfield = this.varint();
     const byteLength = Math.floor(bitfield / 2);
     const digits = this.slice(byteLength);
-    // One hex parse keeps decoding linear; shifting in a byte at a time is
-    // quadratic in the digit count, which a peer controls.
     const hex: string[] = [];
     for (let index = digits.byteLength - 1; index >= 0; index -= 1) {
       hex.push((digits[index] ?? 0).toString(16).padStart(2, '0'));
@@ -1129,7 +1068,6 @@ class Reader {
     }
     if (tag === TAG.oneByteString) return this.oneByteText(start, length);
     if (length % 2 !== 0) throw malformed('Serialized string is malformed.');
-    // Code units, not TextDecoder: lone surrogates must survive unchanged.
     let output = '';
     const units = new Array<number>(Math.min(STRING_CHUNK, length / 2));
     for (let unit = 0; unit < length / 2; unit += STRING_CHUNK) {
@@ -1144,9 +1082,6 @@ class Reader {
   }
 
   private oneByteText(start: number, length: number): string {
-    // Short strings stay flat when built a unit at a time, which beats
-    // `apply`; `apply` reads longer ones straight from the bytes, several
-    // times faster than spreading them.
     let output = '';
     if (length < CONS_STRING_MIN_LENGTH) {
       for (let index = start; index < start + length; index += 1) {
@@ -1165,12 +1100,6 @@ class Reader {
     return output;
   }
 
-  /**
-   * A one-byte property key. Objects in one message, and messages on one
-   * session, repeat their keys, so a short key equal to the cached string in
-   * its slot reuses it: no string to build, and a key that is already
-   * internalized for the property store that follows.
-   */
   private oneByteKey(): string {
     const length = this.varint();
     this.need(length);
@@ -1199,7 +1128,6 @@ class Reader {
     return key;
   }
 
-  /** A nested value that must be a string (RegExp source, error fields). */
   private string(depth: number): string {
     const value = this.value(depth + 1);
     if (typeof value !== 'string')
@@ -1208,7 +1136,6 @@ class Reader {
   }
 
   private propertyKey(depth: number): string {
-    // At the depth limit, `value` below throws `too_deep` for the key.
     if (this.peekTag() === TAG.oneByteString && depth + 1 <= this.maxDepth) {
       this.consumeTag();
       return this.oneByteKey();
@@ -1251,7 +1178,6 @@ class Reader {
 
   private denseArray(depth: number): unknown[] {
     const length = this.varint();
-    // Every element takes at least one byte.
     this.need(length);
     const array = this.register(new Array<unknown>());
     for (let index = 0; index < length; index += 1) {
@@ -1275,8 +1201,6 @@ class Reader {
 
   private sparseArray(depth: number): unknown[] {
     const length = this.varint();
-    // A sparse length costs a few bytes whatever its size, and later array
-    // walks visit every hole, so it may not outgrow what the message holds.
     if (length > this.remaining + SPARSE_ARRAY_HOLE_ALLOWANCE)
       throw malformed('Serialized array is too long.');
     const array = this.register(new Array<unknown>());
@@ -1406,7 +1330,6 @@ class Reader {
     if (byteLength % kind.bytesPerElement !== 0) {
       throw malformed('Serialized view is malformed.');
     }
-    // A fresh, aligned buffer holding only the view's bytes.
     const view = kind.create(this.slice(byteLength).buffer, 0, byteLength);
     this.objects.set(id, view);
     return view;
@@ -1453,7 +1376,6 @@ class Reader {
   }
 }
 
-/** Deserializes Node `v8.serialize` output (format versions 13 to 16). */
 export function deserializeV8(
   bytes: Uint8Array,
   options: V8DeserializeOptions = {},

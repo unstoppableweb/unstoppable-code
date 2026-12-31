@@ -18,7 +18,6 @@ import {
 } from '@canopy/ui-shared/icons/AppIcons';
 import { useRef, useState, type JSX, type ReactNode } from 'react';
 
-/** One toolbar contract for both presentations of a file panel's embedded tree. */
 export interface EmbeddedFileTreeToolbarProps {
   mode: 'file' | 'diff';
   onModeChange: (mode: 'file' | 'diff') => void;
@@ -58,8 +57,6 @@ export function EmbeddedFileTreeToolbar({
 }: EmbeddedFileTreeToolbarProps): JSX.Element {
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLButtonElement>(null);
-  // Early access draws the overflow glyph from the app icon set like its
-  // neighbours; off keeps the original dots.
   const OverflowIcon = MoreHorizontalIcon;
   const menuItems: ActionMenuItem[] = [
     ...(mode === 'file'

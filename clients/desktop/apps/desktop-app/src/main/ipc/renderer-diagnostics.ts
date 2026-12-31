@@ -169,8 +169,6 @@ function validateRendererLongFrame(value: unknown): RendererLongFrame {
       chatState: boundedNumber(deliveries.chatState, MAX_COUNT, true),
       chatEvent: boundedNumber(deliveries.chatEvent, MAX_COUNT, true),
       terminal: boundedNumber(deliveries.terminal, MAX_COUNT, true),
-      // Per frame, as the renderer bounds it: a freeze can land in a short
-      // window, so the window's cap would drop the frame it should report.
       deliveryMs: boundedNumber(deliveries.deliveryMs, MAX_WINDOW_MS),
     },
     focusedChatRows,
@@ -178,7 +176,6 @@ function validateRendererLongFrame(value: unknown): RendererLongFrame {
   };
 }
 
-/** Validate every property before an untrusted one-way IPC payload reaches disk. */
 export function validateRendererDiagnosticsSummary(
   value: unknown,
 ): RendererDiagnosticsSummary {
@@ -306,11 +303,6 @@ export function validateRendererDiagnosticsSummary(
   };
 }
 
-/**
- * Renderer diagnostics use a one-way send, not an invoke handler. They are
- * recorded through the portable observability ingest port, as other host
- * producers are, never the service class.
- */
 export function registerRendererDiagnosticsHandler(
   recorder: Pick<DesktopExecutionObservabilityIngest, 'recordAppDiagnostic'>,
 ): () => void {
@@ -319,7 +311,6 @@ export function registerRendererDiagnosticsHandler(
     try {
       rendererSummary = validateRendererDiagnosticsSummary(value);
     } catch {
-      // Invalid/untrusted payloads are dropped silently to avoid log loops.
       return;
     }
     recorder.recordAppDiagnostic({

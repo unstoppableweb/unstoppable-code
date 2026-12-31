@@ -23,7 +23,6 @@ export function PullRequestHeaderStatus({
   );
 }
 
-/** The pull request link in a header: a compact ghost button that opens it. */
 export function PullRequestHeaderLink(
   props: Omit<
     ButtonLinkProps,

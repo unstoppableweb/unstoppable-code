@@ -10,7 +10,6 @@ import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
 import type { useFeatureFlagsStore } from '@/stores/featureFlagsStore';
 import type { ModelRegistrySnapshot } from '@canopy/desktop-shared/types';
 
-/** Runtime status shared by the Providers page and its rows across group changes. */
 export const useAntigravityRuntimeStatus = create<{
   status: HarnessAntigravityRuntimeStatus | null | undefined;
 }>(() => ({ status: undefined }));
@@ -34,7 +33,6 @@ export async function readAntigravityRuntimeStatus(
   } catch (cause) {
     reportClientAppError(cause);
   }
-  // An install or a later status request supersedes this read.
   if (revision === runtimeRevision)
     useAntigravityRuntimeStatus.setState({ status });
 }
@@ -42,7 +40,6 @@ export async function readAntigravityRuntimeStatus(
 export function antigravitySignInState(
   snapshot: ModelRegistrySnapshot | null,
 ): NonNullable<ModelRegistrySnapshot['antigravitySignIn']> {
-  // Older paired hosts supply only models. Only a positive result is conclusive.
   return (
     snapshot?.antigravitySignIn ??
     (snapshot?.antigravity?.length ? 'connected' : 'unknown')
@@ -60,31 +57,19 @@ export function isAntigravityHarnessReleased(state: FlagReader): boolean {
   );
 }
 
-/**
- * Desktop operating systems with a pinned CLI on at least one architecture.
- * Main checks the host architecture against the release manifest.
- */
 export function isAntigravityPlatform(
   platform: NodeJS.Platform = window.platform,
 ): boolean {
   return platform === 'darwin' || platform === 'linux' || platform === 'win32';
 }
 
-/** The host-support IPC channel, named in an older host's refusal. */
 const HOST_SUPPORT_CHANNEL = 'antigravity-runtime:host-support';
 
-/** Share in-flight reads and cache only definitive answers per window. */
 const hostSupport = new WeakMap<object, Promise<boolean | undefined>>();
 const SUPPORT_RETRY_MS: readonly number[] = [
   1_000, 2_000, 4_000, 8_000, 15_000,
 ];
 
-/**
- * Whether main pins an Antigravity CLI for this host. It asks host support,
- * which reads the pinned artifacts without resolving or hashing the CLI. A controlled computer older than that
- * channel refuses it, so this falls back to its runtime status's `supported`.
- * A retryable local outage leaves support unknown until the next read.
- */
 export function readAntigravityHostSupport(
   platform: NodeJS.Platform = window.platform,
 ): Promise<boolean | undefined> {
@@ -96,7 +81,6 @@ export function readAntigravityHostSupport(
   const read = runtime
     .hostSupported()
     .catch((reason: unknown) => {
-      // Only a controlled computer older than this channel falls back.
       if (!isChannelUnavailableRejection(reason, HOST_SUPPORT_CHANNEL))
         throw reason;
       return runtime.status().then((status) => status.supported);
@@ -117,11 +101,6 @@ export function readAntigravityHostSupport(
   return read;
 }
 
-/**
- * readAntigravityHostSupport for a component, asked only once `enabled` (the
- * caller's rollout and feature checks) is true, so a window with Google chats
- * off never asks main. Undefined until main answers, and while not enabled.
- */
 export function useAntigravityHostSupport(
   enabled: boolean,
 ): boolean | undefined {
@@ -153,8 +132,6 @@ export function useAntigravityHostSupport(
           setSupported(value);
           return;
         }
-        // A lease can lapse without a health transition. Retry briefly, then
-        // keep listening for recovery even after the timers are spent.
         unsubscribe ??= window.api.backgroundService.onStatusChanged(
           (status) => {
             if (status.state !== 'ok') return;
@@ -173,7 +150,6 @@ export function useAntigravityHostSupport(
   return enabled ? supported : undefined;
 }
 
-/** useAntigravityHostSupport, false until main answers. */
 export function useAntigravityHostSupported(enabled: boolean): boolean {
   return useAntigravityHostSupport(enabled) === true;
 }

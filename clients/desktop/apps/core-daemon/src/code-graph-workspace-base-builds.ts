@@ -61,21 +61,23 @@ import {
   type WorkerGitRecordedRepositoryScope as RepoShadowScope,
 } from '@canopy/protocol/canopy-core';
 import { WORKSPACE_ROOT_REPO_ID } from '@canopy/protocol/ui-labels';
-
-// CAN-9905 S1: the workspace base graphs build here, each under an in-process
-// pin of the daemon's repo shadow (CAN-9912). Electron main keeps the cadence
-// (CAN-5619) and sends `worker.codeGraph.build`.
+import {
+  clearCodeGraphBaseCooldown,
+  codeGraphBaseCooldownReason,
+  forgetCodeGraphBaseCooldowns,
+  recordCodeGraphBaseFailure,
+  watchForSleepOrClockChange,
+} from './code-graph-base-cooldown';
 
 export interface CodeGraphWorkspaceBasePorts {
   readonly dataRoot: string;
   readonly resourcesDir: string;
   readonly builds: CodeGraphBuildScheduler;
   readonly reads: Pick<CodeGraphReadScheduler, 'run'>;
-  /** The daemon's shadow writer; absent where it composes none. */
   readonly shadow: () => WorkerGitRepoShadowHost | undefined;
   available(this: void, workspaceId: string): boolean;
+  generationTimeoutMs(this: void): number;
   canonicalRepoRoot(this: void, configured: string): Promise<string>;
-  /** The workspace's repositories from its trusted manifest; null: no bases. */
   repositories(
     this: void,
     workspaceId: string,
@@ -83,7 +85,6 @@ export interface CodeGraphWorkspaceBasePorts {
 }
 
 type CodeGraphBuildDiagnosticDetail = Record<string, unknown>;
-/** A failed base build's classes and stage, never a path or message. */
 function recordCodeGraphBuildDiagnostic(record: {
   detail: CodeGraphBuildDiagnosticDetail;
 }): void {
@@ -119,7 +120,6 @@ type StartupEvent = {
   event: 'repo-started' | 'worker-started';
   mode?: 'cold' | 'incremental';
 };
-// Relayed to Electron main's startup recorder with the answer (CAN-9905 Q10).
 const startupEvents = new AsyncLocalStorage<StartupEvent[]>();
 function recordRealisticStartupPerformanceEvent(
   event: string,
@@ -161,6 +161,7 @@ async function retireCodeGraphBaseVariantsIn(shadowDir: string): Promise<void> {
       .filter(([variantDir]) => variantDir.startsWith(prefix))
       .map(([, lock]) => lock.catch(() => undefined)),
   );
+  forgetCodeGraphBaseCooldowns(shadowDir);
 }
 
 const PIN_HOLDER = {
@@ -168,7 +169,6 @@ const PIN_HOLDER = {
   transportLeaseId: 'in-process',
 };
 
-/** Runs `fn` under an in-process pin, renewed until it settles (CAN-9912). */
 async function withRepoShadowLease<T>(
   scope: RepoShadowScope,
   options: { readonly force: boolean; readonly signal: AbortSignal },
@@ -240,6 +240,7 @@ export interface CodeGraphBaseMaintenanceOutcome {
   repoId: string;
   ok: boolean;
   message?: string;
+  coolingDown?: boolean;
 }
 
 const SNAPSHOT_COMPLETE_FILE = '.complete';
@@ -443,16 +444,11 @@ async function performCustomLanguageSnapshotMaterialization(
     }
     await writeFile(path.join(staging, SNAPSHOT_COMPLETE_FILE), fingerprint);
     await mkdir(path.dirname(destination), { recursive: true });
-    // CAN-9912: an expired shadow pin never switches a snapshot in.
     beforeSwitch?.();
     await rename(staging, destination).catch(async (error: unknown) => {
       if (await snapshotExists(destination)) {
         return;
       }
-      // A process can be interrupted after creating an older snapshot but
-      // before writing its completion marker. Such a directory is never a
-      // valid destination and prevents the atomic rename on macOS. Remove it
-      // and retry; if another writer wins that race, accept its complete copy.
       await rm(destination, { recursive: true, force: true });
       await rename(staging, destination).catch(
         async (retryError: unknown): Promise<void> => {
@@ -496,8 +492,6 @@ async function prepareWorkspaceCustomLanguages(
       ownerWorkspaceIds: new Set([workspace.workspaceId]),
       controller,
     });
-    // The workspace's own repository, leased from the daemon's shadow
-    // owner for the whole fingerprint and snapshot (CAN-9912).
     const prepared = await withRepoShadowLease(
       { workspaceId: workspace.workspaceId },
       { force: options?.forceRefresh === true, signal: controller.signal },
@@ -516,7 +510,6 @@ async function prepareWorkspaceCustomLanguages(
           fingerprint.value,
           lease.assertLive,
         );
-        // The fingerprint switch is fenced and persisted under the pin too.
         lease.assertLive();
         await persistPreparedCustomLanguageFingerprint(
           workspace.workspaceId,
@@ -538,10 +531,6 @@ async function prepareWorkspaceCustomLanguages(
   }
 }
 
-/**
- * The recorded identity a base's shadow lease names: a workspace that records
- * this repository under this id, preferring one that names the same path.
- */
 function leaseScope(
   repository: DesiredBaseRepository,
   ownerWorkspaceIds: readonly string[],
@@ -617,14 +606,6 @@ async function workspaceOwnersForRepositoryVariant(
   return availableOwnerWorkspaceIds(owners);
 }
 
-/**
- * The current generation from its manifest, once the read worker confirms its
- * database carries that identity. Main never opens the database, but a
- * generation it cannot vouch for must not be skipped as current or copied into
- * the next build, where finalization would reject every incremental rebuild.
- * A rejected generation yields null, so maintenance rebuilds from scratch.
- */
-/** Readonly admission decision only: never opens a writer or validates graph facts. */
 async function publishedSummaryRepairState(
   runnerKey: string,
   dbPath: string,
@@ -702,8 +683,6 @@ async function readUsableCodeGraphBase(
   }
   if (identityRead.state === 'missing') return null;
 
-  // Preserve the existing full validator as a fallback when the metadata-only
-  // probe cannot safely decide (e.g. older or damaged schemas).
   const fallback = await runCodeGraphWorkerRead({
     key: runnerKey,
     kind: 'base-validation',
@@ -784,7 +763,10 @@ async function maintainBase(
       runnerKey,
       Array.from(owners).filter(isCodeGraphAvailableForWorkspace),
     );
-    return await existing;
+    const outcome = await existing;
+    return options?.forceRefresh === true && outcome.coolingDown === true
+      ? maintainBase(repository, customLanguages, options)
+      : outcome;
   }
   const activeOwners = new Set(ownerWorkspaceIds);
   activeMaintenanceOwners.set(runnerKey, activeOwners);
@@ -832,8 +814,6 @@ async function maintainBase(
         identity,
       );
       const gitHead = lease.headSha;
-      // Main reads the manifest; the read worker checks the generation's
-      // identifying rows before it is trusted as current or as a seed.
       let published = await withCodeGraphBaseVariantLock(
         variantDir,
         async () => {
@@ -875,14 +855,35 @@ async function maintainBase(
             message: 'The retained code-graph summary could not be verified.',
           };
         }
-        // Only a confirmed pending projection reaches staging. Published bytes
-        // remain readonly and all ordinary activeMaintenance/variant fences apply.
       }
       if (
         published?.manifest.gitHead === gitHead &&
         options?.summaryProjectionRepair !== true
       ) {
         return { repoId: repository.repoId, ok: true };
+      }
+      const attempt =
+        published?.manifest.gitHead === gitHead
+          ? null
+          : {
+              variantDir,
+              gitHead,
+              timeoutMs: port().generationTimeoutMs(),
+            };
+      const cooldownReason =
+        attempt === null || options?.forceRefresh === true
+          ? null
+          : await codeGraphBaseCooldownReason(attempt);
+      if (cooldownReason !== null) {
+        return {
+          repoId: repository.repoId,
+          ok: false,
+          coolingDown: true,
+          message:
+            cooldownReason === 'timed_out'
+              ? 'The last base build of this commit timed out. It will be retried later.'
+              : 'The last base build of this commit failed. It will be retried later.',
+        };
       }
       const mode = published === null ? 'cold' : 'incremental';
       recordRealisticStartupPerformanceEvent(
@@ -901,7 +902,6 @@ async function maintainBase(
         outcome: 'success' | 'failure',
         extra: Partial<CodeGraphBuildDiagnosticDetail> = {},
       ): void => {
-        // Local diagnostic for this base build.
         recordCodeGraphBuildDiagnostic({
           detail: {
             scope: 'base',
@@ -916,7 +916,6 @@ async function maintainBase(
           },
         });
       };
-      // Cloning the published generation into staging is this build's copy.
       let seedCopyMs = 0;
       const staging = await withCodeGraphBaseVariantLock(
         variantDir,
@@ -943,8 +942,8 @@ async function maintainBase(
         };
       }
       let failureStage: 'worker-build' | 'publication' = 'worker-build';
-      // The worker's closed class and errno; its message stays in process.
       let workerFailure: Partial<CodeGraphBuildDiagnosticDetail> = {};
+      const disruption = watchForSleepOrClockChange();
       try {
         if (enabledOwners().length === 0) {
           throw new CodeGraphWorkerBuildError(
@@ -1021,8 +1020,6 @@ async function maintainBase(
               CODE_GRAPH_UNAVAILABLE_MESSAGE,
             );
           }
-          // The worker already recorded metadata, truncated the WAL, and ran
-          // the full integrity check; this only renames and swaps manifests.
           const installStartedAt = performance.now();
           try {
             return await installCodeGraphBaseGeneration({
@@ -1031,13 +1028,13 @@ async function maintainBase(
               identity,
               gitHead,
               flushRequiresWriteHandle: process.platform === 'win32',
-              // CAN-9912: an expired shadow pin never publishes a base.
               beforeSwitch: lease.assertLive,
             });
           } finally {
             installMs = performance.now() - installStartedAt;
           }
         });
+        await clearCodeGraphBaseCooldown(variantDir);
         recordBaseBuild('success', {
           filesScanned: response.result.filesScanned,
           filesParsed: response.result.filesParsed,
@@ -1056,9 +1053,7 @@ async function maintainBase(
           error instanceof CodeGraphIoError &&
           error.kind === 'durability-unverified'
         ) {
-          // Published and current, but its switch is not known durable; its
-          // staging is already the generation. A crash that loses the switch
-          // leaves the prior generation, which the next cycle rebuilds.
+          await clearCodeGraphBaseCooldown(variantDir);
           recordBaseBuild('failure', {
             failureStage: 'publication-durability',
             ...ioDetail,
@@ -1069,6 +1064,26 @@ async function maintainBase(
           () => undefined,
         );
         recordBaseBuild('failure', { failureStage, ...ioDetail });
+        const abandoned =
+          stopped ||
+          retiringRepoRoots.has(canonicalRepoRoot) ||
+          enabledOwners().length === 0 ||
+          (error instanceof CodeGraphWorkerBuildError &&
+            (error.reason === 'canceled' || error.reason === 'unavailable'));
+        if (
+          attempt !== null &&
+          options?.summaryProjectionRepair !== true &&
+          !abandoned &&
+          !disruption.seen()
+        ) {
+          await recordCodeGraphBaseFailure(
+            attempt,
+            error instanceof CodeGraphWorkerBuildError &&
+              error.reason === 'timeout'
+              ? 'timed_out'
+              : 'failed',
+          );
+        }
         return {
           repoId: repository.repoId,
           ok: false,
@@ -1080,6 +1095,8 @@ async function maintainBase(
                 ? error.message
                 : String(error),
         };
+      } finally {
+        disruption.stop();
       }
     },
   ).catch((error: unknown) => {
@@ -1106,7 +1123,6 @@ async function maintainBase(
   }
 }
 
-/** The workspace's bases as its trusted manifest names them, kept as desired. */
 async function noteWorkspace(workspaceId: string): Promise<boolean> {
   const repositories = await port().repositories(workspaceId);
   if (repositories === null) {
@@ -1138,7 +1154,6 @@ function baseOutcome(
   return 'failed';
 }
 
-/** `worker.codeGraph.build` of a workspace's bases, with its startup events. */
 export async function buildCodeGraphWorkspaceBases(
   scope: Extract<
     WorkerCodeGraphBuildParams['graphScope'],
@@ -1181,12 +1196,6 @@ export async function buildCodeGraphWorkspaceBases(
   };
 }
 
-/**
- * Refreshes every base the workspace needs. `forceRefresh` rebuilds now in
- * the agent class; `maintenance` is the periodic cycle's pass, which rebuilds
- * a base only when its shadow moved, one repository at a time, in the
- * maintenance class.
- */
 export async function maintainCodeGraphBasesForWorkspace(
   workspaceId: string,
   options: { forceRefresh: true } | { maintenance: true },
@@ -1251,11 +1260,6 @@ export async function maintainCodeGraphBasesForWorkspace(
   );
 }
 
-/**
- * Schedules a hidden projection repair for one immutable published base.
- * `maintainBase` rebuilds a private staging generation and atomically
- * installs it; the published generation is never opened for writing.
- */
 export function requestCodeGraphBaseSummaryRepair(
   workspaceId: string,
   repoId: string,
@@ -1411,10 +1415,6 @@ export async function retireCodeGraphBasesForRepo(
   };
 }
 
-/**
- * After the shadow manager reaps a shadow's checkout, retires and removes
- * the Code Graph bases beside it, built from the shadow (CAN-9912).
- */
 export async function retireCodeGraphBasesForShadowKeys(
   keys: readonly string[],
 ): Promise<void> {
@@ -1436,15 +1436,12 @@ export async function retireCodeGraphBasesForShadowKeys(
       release();
     }
   }
-  // A deleted workspace's entry and language fingerprint go too.
   for (const workspaceId of Array.from(desiredWorkspaces.keys()))
     await noteWorkspace(workspaceId).catch(() => true);
 }
 
 export async function shutdownCodeGraphWorkspaceBases(): Promise<void> {
   stopped = true;
-  // Abort network-bound shadow preparation before awaiting any maintenance
-  // promise that may itself be blocked on that Git subprocess.
   activeShadowPreparationControllers.forEach((preparation): void => {
     preparation.controller.abort();
   });
@@ -1468,6 +1465,7 @@ export async function shutdownCodeGraphWorkspaceBases(): Promise<void> {
   baseSummaryRepairVariants.clear();
   baseSummaryRepairVariantOwners.clear();
   baseSummaryRepairCooldownUntil.clear();
+  forgetCodeGraphBaseCooldowns();
   activeShadowPreparationControllers.clear();
   activeBaseKeysByRepo.clear();
   retiringRepoRoots.clear();

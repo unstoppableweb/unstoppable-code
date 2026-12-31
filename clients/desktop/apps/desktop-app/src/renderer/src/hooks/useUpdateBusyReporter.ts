@@ -13,9 +13,6 @@ function hasEntries(value: Set<unknown> | Record<string, unknown>): boolean {
 }
 
 function isAnyAgentBusy(): boolean {
-  // `worktreeChats` holds both worktree-bound chats and standalone chats;
-  // standalone entries are keyed under `${STANDALONE_CHAT_PROJECT_ID}/${projectId}`
-  // (see standaloneChatStore.ts), so one loop covers both.
   const chats = useChatStore.getState();
   const worktreeKeysWithPendingQuestionsByChat = new Set(
     Object.values(chats.pendingQuestions)
@@ -74,11 +71,6 @@ function isAnyAgentBusy(): boolean {
   return false;
 }
 
-/**
- * Reports the renderer's "any agent busy" state to the main process so the
- * updater can fire a deferred install once all agents are idle. Mounted once
- * at the App root.
- */
 export function useUpdateBusyReporter(): void {
   useEffect(() => {
     let lastReported: boolean | null = null;
@@ -89,9 +81,7 @@ export function useUpdateBusyReporter(): void {
         return;
       }
       lastReported = busy;
-      void window.api.update.reportBusyState(busy).catch(() => {
-        // Updater has its own error reporting; busy reporting is best-effort.
-      });
+      void window.api.update.reportBusyState(busy).catch(() => {});
     };
 
     const flush = (): void => {
@@ -123,9 +113,6 @@ export function useUpdateBusyReporter(): void {
     const unsubscribeChat = useChatStore.subscribe(schedule);
     const unsubscribePipelines = usePipelineRunsStore.subscribe(
       (state, previousState) => {
-        // Output buffering publishes frequently while pipelines stream, but
-        // it cannot change updater busy state. Avoid rescanning every chat and
-        // pipeline collection for those output-only store updates.
         if (
           state.hasHydratedGlobalPipelineStatuses ===
             previousState.hasHydratedGlobalPipelineStatuses &&
@@ -144,8 +131,6 @@ export function useUpdateBusyReporter(): void {
     );
     const unsubscribeGit = useGitHubStore.subscribe(schedule);
 
-    // Let store hydration and same-tick subscription setup settle before the
-    // first busy snapshot is reported to the main process.
     pendingTimer = setTimeout(flush, 0);
 
     return (): void => {

@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  Fragment,
   memo,
   useCallback,
   useMemo,
@@ -36,7 +37,7 @@ import {
   type WorkEntryRowDragBinding,
   type WorkEntryRowMenuContext,
 } from '@canopy/ui-shared/components';
-import { BulletListIcon, PlusIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { PlusIcon } from '@canopy/ui-shared/icons/AppIcons';
 import {
   BotsSectionMenu,
   botRowMenuItems,
@@ -48,6 +49,7 @@ import { SidebarOfflineRow } from '../code/shell/sidebar/SidebarOfflineRow';
 import {
   BOT_PAUSE_COPY,
   BOT_SHARE_COPY,
+  BOT_SIGN_IN_COPY,
   BOTS_COPY,
   NEW_BOT_COPY,
 } from './bots-copy';
@@ -57,152 +59,72 @@ import {
   type SuggestedBotRowItem,
 } from './SuggestedBotRow';
 import { SortableBotRow, SortableBotRows } from './SortableBotRows';
+import { DECISIONS_COPY } from './decisions/decisions-copy';
 
 const NO_PROJECTS: readonly BotsMenuProject[] = [];
 const NO_ROWS: readonly BotRecord[] = [];
 const NO_ORDER: readonly string[] = [];
 
-/**
- * The selected organization's suggested Bots the member has not added
- * (CAN-9818), listed after the member's own Bots. The host decides which show.
- */
+function botGrid(trigger: HTMLElement): Element | null {
+  return trigger.closest('[data-bot-grid]');
+}
+
 export interface BotsSidebarSuggestions {
   readonly organizationName: string | null;
   readonly bots: readonly SuggestedBotRowItem[];
-  /** Each row's Hide in flight or failed, by Bot id. */
   readonly hideStateFor?: (botId: string) => SuggestedBotHideState | undefined;
-  /** Opens the normal Add dialog for the suggested Bot. */
   readonly onTurnOn: (botId: string) => void;
-  /**
-   * Opens the suggested Bot's preview (CAN-10751); omitted, the name is
-   * plain text.
-   */
   readonly onPreview?: (botId: string) => void;
-  /** Hides the suggestion for this member; omitted, rows offer no Hide. */
   readonly onHide?: (botId: string) => void;
 }
 
-/** A Bot row's live state, as on a Work Entry row. */
 export interface BotRowStatus {
   readonly working?: boolean;
   readonly hasUnread?: boolean;
   readonly hasPendingQuestion?: boolean;
-  /**
-   * The Bot's chat is opening after a click on its row: a spinner stands in
-   * for its glyph until the chat shows (CAN-8917).
-   */
   readonly opening?: boolean;
-  /** A newer version of the share this Bot was added from (CAN-9529). */
   readonly updateAvailable?: boolean;
-  /** CAN-10682: its routines and triggers are paused (Hide and pause). */
   readonly paused?: boolean;
+  readonly needsLoginSites?: readonly string[];
+  readonly waitingDecisions?: number;
 }
 
-/**
- * Where a Bot was opened from: a pinned row passes its project, so the
- * composer can offer it as context (02-product-and-ux.md › Bot workspace).
- */
 export interface BotOpenOrigin {
   readonly pinnedProjectId: string;
 }
 
 export interface BotsSidebarSectionProps {
-  /** The window's Bot registry snapshot (`useSharedBotsSnapshot`). */
   readonly snapshot: BotsSnapshot;
   readonly collapsed: boolean;
   readonly onCollapsedChange: (collapsed: boolean) => void;
-  /** The Bot whose row is the current destination. */
   readonly selectedBotId: string | null;
   readonly onOpenBot: (botId: string) => void;
-  /** The header's list icon; omitted, the icon is absent. */
   readonly onOpenBotsList?: () => void;
-  /**
-   * The header's **+**, New Bot (BOTS-26). Omitted where the host offers no
-   * New Bot; like the Projects **+**, it shows without hover.
-   */
   readonly onNewBot?: () => void;
-  /**
-   * A New Bot draft not yet created, listed first ("New Bot" until it is
-   * named). Omitted, no draft row shows and the list is unchanged.
-   */
   readonly draftRow?: {
     readonly title: string;
-    /** The named draft's avatar; a dashed circle until then. */
     readonly glyph?: BotRecord['glyph'];
     readonly selected: boolean;
     readonly onOpen: () => void;
   };
-  /**
-   * A Bot listed first, ahead of its usual place (a Bot still on its New Bot
-   * setup). Omitted, the list keeps its order.
-   */
   readonly firstBotId?: string;
-  /**
-   * Opens a Bot's settings, as the Bot page header's gear does. A row the
-   * person can edit (`actions` writable) then shows a Settings cog on hover
-   * and a Settings item first in its menu.
-   */
   readonly onOpenBotSettings?: (botId: string) => void;
-  /**
-   * Which Bots have a settings view here. Passed, it alone decides the
-   * Settings cog and item (a host may show settings read-only, without
-   * placement writes); omitted, every writable row offers them.
-   */
   readonly canOpenBotSettings?: (bot: BotRecord) => boolean;
-  /**
-   * CAN-9525: opens Share for a custom Bot. Omitted where the host can't
-   * share Bots; the default Bot never offers it.
-   */
+  readonly onOpenBotWork?: (botId: string) => void;
+  readonly onSearchBotHistory?: (botId: string) => void;
   readonly onShareBot?: (botId: string) => void;
-  /** Live status for a Bot row (working, unread, question). */
   readonly statusFor?: (botId: string) => BotRowStatus | undefined;
-  /**
-   * A notice the host shows under one Bot's row while the section is
-   * expanded, such as a migration into it that still waits to finish. A
-   * Bot's conversations are never listed here (CAN-10248): its row is the one
-   * way into the Bot, which opens its Primary chat, and the Bot page lists
-   * the rest under Conversations.
-   */
   readonly renderBotNotices?: (botId: string) => ReactNode;
-  /**
-   * The person's placement writes (BOTS-08). Omitted or not writable, every
-   * row and the header render read-only, without menus.
-   */
   readonly actions?: BotsSidebarActions;
-  /** Projects a Bot can be pinned to, for Pin to project. */
   readonly projects?: readonly BotsMenuProject[];
-  /**
-   * CAN-10683: the projects one Bot can be pinned to, those in its own
-   * scope (rule D). Omitted, every row offers `projects`.
-   */
   readonly projectsFor?: (bot: BotRecord) => readonly BotsMenuProject[];
-  /**
-   * CAN-10683: the rows and Hidden Bots listed in the selected
-   * Personal/organization context, and which Bots belong to an organization
-   * the person left (marked Unavailable). Omitted, every Bot is listed.
-   */
   readonly scope?: BotsScopeFilter;
-  /** The last placement write's failure, until dismissed. */
   readonly writeFailure?: BotsWriteFailureReason | null;
   readonly onDismissWriteFailure?: () => void;
   readonly touch?: boolean;
-  /** CAN-9818: the organization's suggestions, after the member's Bots. */
   readonly suggestions?: BotsSidebarSuggestions;
-  /**
-   * The Bot ids in the order the person dragged them into (CAN-10632), from
-   * the sidebar sections store. Omitted or empty, the usual order.
-   */
   readonly botOrder?: readonly string[];
-  /**
-   * Saves the order after the person drags a Bot. Omitted, rows stay put
-   * (still shown in `botOrder`).
-   */
   readonly onReorderBots?: (order: readonly string[]) => void;
-  /**
-   * CAN-10633: a Bot row's hover card content. The card mounts it only while
-   * open, so a component element defers its reads to hover; omitted, rows
-   * show no card.
-   */
   readonly renderHoverPreview?: (
     bot: BotRecord,
     status: BotRowStatus | undefined,
@@ -215,39 +137,28 @@ export interface BotSidebarRowProps {
   readonly status: BotRowStatus | undefined;
   readonly onOpenBot: (botId: string, origin?: BotOpenOrigin) => void;
   readonly testIdPrefix: string;
+  readonly tile?: boolean;
   readonly touch: boolean;
   readonly actions?: BotsSidebarActions;
   readonly projects?: readonly BotsMenuProject[];
-  /**
-   * Its organization is one the person left: the row reads Unavailable, so
-   * the Bot can still be found and deleted (CAN-10683).
-   */
   readonly unavailable?: boolean;
-  /** Set on a row pinned under this project (its menu unpins it there). */
   readonly pinnedProjectId?: string;
-  /** Opens this Bot's settings (`BotsSidebarSectionProps.onOpenBotSettings`). */
   readonly onOpenBotSettings?: (botId: string) => void;
-  /** `BotsSidebarSectionProps.canOpenBotSettings`. */
   readonly canOpenBotSettings?: (bot: BotRecord) => boolean;
-  /** Opens Share for this Bot (`BotsSidebarSectionProps.onShareBot`). */
+  readonly onOpenBotWork?: (botId: string) => void;
+  readonly onSearchBotHistory?: (botId: string) => void;
   readonly onShareBot?: (botId: string) => void;
-  /** Makes the row a drag source in the Bots section (CAN-10632). */
   readonly drag?: WorkEntryRowDragBinding;
-  /** `BotsSidebarSectionProps.renderHoverPreview`. */
   readonly renderHoverPreview?: BotsSidebarSectionProps['renderHoverPreview'];
 }
 
-/**
- * One Bot row: the shared Work Entry row with the Bot's glyph in its leading
- * slot. It is not the sticky selected-item pin's row, so the active chat
- * keeps its pin.
- */
 export const BotSidebarRow = memo(function BotSidebarRow({
   bot,
   selected,
   status,
   onOpenBot,
   testIdPrefix,
+  tile = false,
   touch,
   actions,
   projects = NO_PROJECTS,
@@ -255,13 +166,12 @@ export const BotSidebarRow = memo(function BotSidebarRow({
   pinnedProjectId,
   onOpenBotSettings,
   canOpenBotSettings,
+  onOpenBotWork,
+  onSearchBotHistory,
   onShareBot,
   drag,
   renderHoverPreview,
 }: BotSidebarRowProps): JSX.Element {
-  // As on a worktree row: pressing the row (a click, a drag, its menu) hides
-  // the card until the pointer leaves, so it never sits over a menu or rides
-  // along with a drag.
   const [pressed, setPressed] = useState(false);
   const open = useCallback(
     (): void =>
@@ -271,24 +181,25 @@ export const BotSidebarRow = memo(function BotSidebarRow({
     [bot, onOpenBot, pinnedProjectId],
   );
   const writable = actions?.writable === true;
-  // A row the person can edit opens its Bot's settings from its hover cog
-  // and the top of its menu, as the Bot page header's gear does. A host
-  // that names which Bots have a settings view decides alone.
   const settingsShown =
     canOpenBotSettings === undefined ? writable : canOpenBotSettings(bot);
   const openSettings =
     settingsShown && onOpenBotSettings !== undefined
       ? (): void => onOpenBotSettings(bot.botId)
       : undefined;
+  const openWork =
+    onOpenBotWork === undefined
+      ? undefined
+      : (): void => onOpenBotWork(bot.botId);
+  const searchHistory =
+    onSearchBotHistory === undefined
+      ? undefined
+      : (): void => onSearchBotHistory(bot.botId);
   const share =
     writable && onShareBot !== undefined && bot.kind === 'custom'
       ? (): void => onShareBot(bot.botId)
       : undefined;
-  // A section row's hover shows the Settings cog and Pin to top; Hide from
-  // sidebar (hides the row only; the Bot keeps running) and Archive are in
-  // its menu. A pinned copy under a project keeps only its menu. Pin to top
-  // needs the host's placement writes.
-  const sectionRow = pinnedProjectId === undefined;
+  const inlineActions = !tile && pinnedProjectId === undefined;
   const menuItemsFor = (
     testIdFor: (suffix: string) => string,
   ): ReturnType<typeof botRowMenuItems> =>
@@ -303,9 +214,12 @@ export const BotSidebarRow = memo(function BotSidebarRow({
           ...(openSettings === undefined
             ? {}
             : { onOpenSettings: openSettings }),
+          ...(openWork === undefined ? {} : { onOpenWork: openWork }),
+          ...(searchHistory === undefined
+            ? {}
+            : { onSearchHistory: searchHistory }),
           ...(share === undefined ? {} : { onShare: share }),
         });
-  // The same items the menu renders, so a row never shows an empty ••• .
   const hasMenuItems = menuItemsFor(() => '').length > 0;
   const renderMenuItems = hasMenuItems
     ? (menu: WorkEntryRowMenuContext): ReactNode => (
@@ -319,9 +233,16 @@ export const BotSidebarRow = memo(function BotSidebarRow({
       )
     : undefined;
   const card = renderHoverPreview !== undefined && !touch;
+  const working =
+    status?.working === true &&
+    !status.hasPendingQuestion &&
+    !status.paused &&
+    !unavailable &&
+    !status.opening;
   const row = (
     <WorkEntryRow
       title={bot.name}
+      botTile={tile}
       titleTooltip={!card}
       testId={`${testIdPrefix}${bot.botId}`}
       entryId={bot.botId}
@@ -335,16 +256,28 @@ export const BotSidebarRow = memo(function BotSidebarRow({
             dataTestId={`${testIdPrefix}${bot.botId}-opening`}
           />
         ) : (
-          <BotGlyph value={bot.glyph} size="xs" emojiTile={false} />
+          <BotGlyph
+            value={bot.glyph}
+            size={tile ? 'md' : 'xs'}
+            emojiTile={false}
+            sidebarBotId={tile ? bot.botId : undefined}
+            working={tile && working}
+          />
         )
       }
-      // Unavailable wins over paused and an update: the Bot can't be used here.
       {...(unavailable
         ? {
             creatorSlot: (
-              <Tooltip label={BOTS_COPY.rowUnavailableTooltip}>
+              <Tooltip
+                label={BOTS_COPY.rowUnavailableTooltip}
+                className={tile ? 'max-w-full' : undefined}
+              >
                 <span
-                  className="text-xs fg-tertiary"
+                  className={
+                    tile
+                      ? 'truncate-fade text-left fg-tertiary'
+                      : 'text-xs fg-tertiary'
+                  }
                   data-testid={`${testIdPrefix}${bot.botId}-unavailable`}
                 >
                   {BOTS_COPY.rowUnavailable}
@@ -356,39 +289,75 @@ export const BotSidebarRow = memo(function BotSidebarRow({
           ? {
               creatorSlot: (
                 <span
-                  className="text-xs fg-secondary"
+                  className={
+                    tile
+                      ? 'max-w-full truncate-fade text-left fg-secondary'
+                      : 'text-xs fg-secondary'
+                  }
                   data-testid={`${testIdPrefix}${bot.botId}-paused`}
                 >
                   {BOT_PAUSE_COPY.rowPaused}
                 </span>
               ),
             }
-          : status?.updateAvailable === true
+          : status?.waitingDecisions !== undefined &&
+              status.waitingDecisions > 0
             ? {
                 creatorSlot: (
                   <Dot
-                    tone="unread"
-                    label={BOT_SHARE_COPY.updateAvailable}
-                    data-testid={`${testIdPrefix}${bot.botId}-update`}
+                    tone="attention"
+                    label={
+                      status.needsLoginSites !== undefined &&
+                      status.needsLoginSites.length > 0
+                        ? DECISIONS_COPY.waitingAndSignIn(
+                            DECISIONS_COPY.waitingCount(
+                              status.waitingDecisions,
+                            ),
+                            BOT_SIGN_IN_COPY.dot(status.needsLoginSites),
+                          )
+                        : DECISIONS_COPY.waitingCount(status.waitingDecisions)
+                    }
+                    data-testid={`${testIdPrefix}${bot.botId}-decisions`}
                   />
                 ),
               }
-            : {})}
+            : status?.needsLoginSites !== undefined &&
+                status.needsLoginSites.length > 0
+              ? {
+                  creatorSlot: (
+                    <Dot
+                      tone="attention"
+                      label={BOT_SIGN_IN_COPY.dot(status.needsLoginSites)}
+                      data-testid={`${testIdPrefix}${bot.botId}-needs-login`}
+                    />
+                  ),
+                }
+              : status?.updateAvailable === true
+                ? {
+                    creatorSlot: (
+                      <Dot
+                        tone="unread"
+                        label={BOT_SHARE_COPY.updateAvailable}
+                        data-testid={`${testIdPrefix}${bot.botId}-update`}
+                      />
+                    ),
+                  }
+                : {})}
       selected={selected}
-      working={status?.working === true}
+      working={tile ? working : status?.working === true}
       hasUnread={!selected && status?.hasUnread === true}
       hasPendingQuestion={status?.hasPendingQuestion === true}
       pinnedToTop={bot.pinnedToTop}
       hoverActions="compact"
       onOpen={open}
       touchTarget={touch}
-      {...(sectionRow && actions?.placementWritable === true
+      {...(inlineActions && actions?.placementWritable === true
         ? {
             onTogglePin: (next: boolean): void =>
               actions.setPinnedToTop(bot, next),
           }
         : {})}
-      {...(sectionRow && openSettings !== undefined
+      {...(inlineActions && openSettings !== undefined
         ? {
             onOpenSettings: openSettings,
             openSettingsLabel: BOTS_COPY.openSettings,
@@ -412,12 +381,13 @@ export const BotSidebarRow = memo(function BotSidebarRow({
       dismissOnEscape
       suppressed={pressed}
       preferRightPlacement
+      {...(tile ? { getRightPlacementBoundary: botGrid } : {})}
       rightPlacementAlign="start"
       interactive
       containEvents
       openOnTriggerKey={false}
       {...PREVIEW_CARD_SURFACE}
-      surfaceClassName="max-h-[calc(100vh-2rem)] overflow-y-auto"
+      surfaceClassName={`max-h-[calc(100vh-2rem)] overflow-y-auto ${tile ? 'has-[[data-bot-name-only]]:hidden' : ''}`}
       triggerWrapperClassName="w-full min-w-0 align-top"
     >
       <div
@@ -432,12 +402,6 @@ export const BotSidebarRow = memo(function BotSidebarRow({
   );
 });
 
-/**
- * The Bots section above Projects (BOTS-08, decision D1): the shared rail
- * section header and one shared Work Entry row per listed Bot, in the order
- * `deriveBotsSection` gives (decision N8). Renders nothing while the
- * snapshot is unavailable, so a host without Bots shows today's sidebar.
- */
 export function BotsSidebarSection({
   snapshot,
   collapsed,
@@ -450,6 +414,8 @@ export function BotsSidebarSection({
   firstBotId,
   onOpenBotSettings,
   canOpenBotSettings,
+  onOpenBotWork,
+  onSearchBotHistory,
   onShareBot,
   statusFor,
   renderBotNotices,
@@ -466,8 +432,6 @@ export function BotsSidebarSection({
   renderHoverPreview,
 }: BotsSidebarSectionProps): JSX.Element | null {
   const model = deriveBotsSection(snapshot);
-  // The person's dragged order (CAN-10632), then a Bot still on its New Bot
-  // setup first: the one order shown.
   const orderedRows = useMemo(
     () =>
       model === null
@@ -485,7 +449,6 @@ export function BotsSidebarSection({
           ...orderedRows.filter((bot) => bot.botId === firstBotId),
           ...orderedRows.filter((bot) => bot.botId !== firstBotId),
         ];
-  // The Bot on its setup stays where it is shown, so it is not sortable.
   const sortableIds = shownRows
     .filter((bot) => bot.botId !== firstBotId)
     .map((bot) => bot.botId);
@@ -503,42 +466,39 @@ export function BotsSidebarSection({
     },
     [orderedRows, botOrder, onReorderBots],
   );
-  // Hidden Bots shows a Bot again: a placement write.
   const placementWritable = actions?.placementWritable === true;
   const toggle = useCallback(
     (): void => onCollapsedChange(!collapsed),
     [collapsed, onCollapsedChange],
   );
   if (model === null) return null;
+  const hasGridRows =
+    shownRows.length > 0 || draftRow !== undefined || model.failed === true;
   const renderBotRow = (
     bot: BotRecord,
     drag?: WorkEntryRowDragBinding,
   ): ReactNode => (
-    <>
-      <BotSidebarRow
-        bot={bot}
-        selected={selectedBotId === bot.botId}
-        status={statusFor?.(bot.botId)}
-        onOpenBot={onOpenBot}
-        testIdPrefix="sidebar-bot-"
-        touch={touch}
-        actions={actions}
-        projects={projectsFor === undefined ? projects : projectsFor(bot)}
-        unavailable={scope?.unavailable(bot) === true}
-        onOpenBotSettings={onOpenBotSettings}
-        {...(canOpenBotSettings === undefined ? {} : { canOpenBotSettings })}
-        {...(onShareBot === undefined ? {} : { onShareBot })}
-        {...(drag === undefined ? {} : { drag })}
-        {...(renderHoverPreview === undefined ? {} : { renderHoverPreview })}
-      />
-      {renderBotNotices?.(bot.botId)}
-    </>
+    <BotSidebarRow
+      bot={bot}
+      selected={selectedBotId === bot.botId}
+      status={statusFor?.(bot.botId)}
+      onOpenBot={onOpenBot}
+      testIdPrefix="sidebar-bot-"
+      tile
+      touch={touch}
+      actions={actions}
+      projects={projectsFor === undefined ? projects : projectsFor(bot)}
+      unavailable={scope?.unavailable(bot) === true}
+      onOpenBotSettings={onOpenBotSettings}
+      {...(canOpenBotSettings === undefined ? {} : { canOpenBotSettings })}
+      {...(onOpenBotWork === undefined ? {} : { onOpenBotWork })}
+      {...(onSearchBotHistory === undefined ? {} : { onSearchBotHistory })}
+      {...(onShareBot === undefined ? {} : { onShareBot })}
+      {...(drag === undefined ? {} : { drag })}
+      {...(renderHoverPreview === undefined ? {} : { renderHoverPreview })}
+    />
   );
   return (
-    // Boxless, as the Chats section is (CAN-10098): a sticky header only
-    // sticks inside its parent box, so a wrapper ending with the Bots rows
-    // carried the header away as soon as the last row passed. As a flat
-    // sibling it stays seated until the next section's header covers it.
     <div
       className="contents"
       data-testid="sidebar-bots-section"
@@ -547,6 +507,7 @@ export function BotsSidebarSection({
       <RailSectionHeader
         kind="projects"
         label={BOTS_COPY.sectionLabel}
+        empty={!hasGridRows && !suggestions?.bots.length}
         expanded={!collapsed}
         touchTargets={touch}
         data-testid="sidebar-bots-header"
@@ -561,26 +522,20 @@ export function BotsSidebarSection({
         actions={
           onOpenBotsList || placementWritable || onNewBot ? (
             <span className="-mr-0.5 ml-auto flex shrink-0 items-center">
-              {placementWritable && actions !== undefined && (
+              {(onOpenBotsList || placementWritable) && (
                 <BotsSectionMenu
                   hidden={
                     scope === undefined
                       ? deriveBotsHidden(snapshot)
                       : deriveBotsHidden(snapshot).filter(scope.shows)
                   }
-                  actions={actions}
+                  {...(placementWritable && actions !== undefined
+                    ? { actions }
+                    : {})}
                   touch={touch}
-                />
-              )}
-              {onOpenBotsList && (
-                <RailIconButton
-                  icon={BulletListIcon}
-                  aria-label={BOTS_COPY.openList}
-                  title={BOTS_COPY.openList}
-                  data-testid="sidebar-bots-list"
-                  revealOnItemHover={!touch}
-                  coarsePointerTarget
-                  onClick={onOpenBotsList}
+                  {...(onOpenBotsList === undefined
+                    ? {}
+                    : { onOpenList: onOpenBotsList })}
                 />
               )}
               {onNewBot && (
@@ -598,8 +553,7 @@ export function BotsSidebarSection({
         }
       />
       {(writeFailure !== null || !collapsed) && (
-        // The 1px gaps the old wrapper's `gap-px` gave, header included.
-        <div className="flex min-w-0 flex-col gap-px pt-px">
+        <div className="flex min-w-0 flex-col gap-px pt-px empty:hidden">
           {writeFailure !== null && (
             <Notice
               intent="attention"
@@ -617,31 +571,38 @@ export function BotsSidebarSection({
               {botsWriteFailureCopy(writeFailure)}
             </Notice>
           )}
-          {!collapsed && (
+          {!collapsed && hasGridRows && (
             <div
-              className="flex flex-col gap-px"
+              className="grid min-w-0 grid-cols-3 items-start gap-px py-1"
+              data-bot-grid=""
               data-testid="sidebar-bots-rows"
             >
               {model.failed === true && (
-                <SidebarOfflineRow
-                  label={BOTS_COPY.listFailed}
-                  data-testid="sidebar-bots-failed"
-                />
+                <div className="col-span-full">
+                  <SidebarOfflineRow
+                    label={BOTS_COPY.listFailed}
+                    data-testid="sidebar-bots-failed"
+                  />
+                </div>
               )}
               {draftRow !== undefined && (
                 <WorkEntryRow
                   title={draftRow.title}
+                  botTile
                   testId="sidebar-bot-draft"
                   entryId="bot-draft"
                   stickySelection={false}
                   leadingGlyph={
                     draftRow.glyph === undefined ||
                     draftRow.glyph.kind === 'default' ? (
-                      <BotDraftGlyph testId="sidebar-bot-draft-dashed-avatar" />
+                      <BotDraftGlyph
+                        size="md"
+                        testId="sidebar-bot-draft-dashed-avatar"
+                      />
                     ) : (
                       <BotGlyph
                         value={draftRow.glyph}
-                        size="xs"
+                        size="md"
                         emojiTile={false}
                       />
                     )
@@ -654,7 +615,7 @@ export function BotsSidebarSection({
               )}
               {onReorderBots === undefined ? (
                 shownRows.map((bot) => (
-                  <div key={bot.botId} className="flex flex-col gap-px">
+                  <div key={bot.botId} className="flex min-w-0 flex-col gap-px">
                     {renderBotRow(bot)}
                   </div>
                 ))
@@ -667,7 +628,10 @@ export function BotsSidebarSection({
                 >
                   {shownRows.map((bot) =>
                     bot.botId === firstBotId ? (
-                      <div key={bot.botId} className="flex flex-col gap-px">
+                      <div
+                        key={bot.botId}
+                        className="flex min-w-0 flex-col gap-px"
+                      >
                         {renderBotRow(bot)}
                       </div>
                     ) : (
@@ -678,27 +642,33 @@ export function BotsSidebarSection({
                   )}
                 </SortableBotRows>
               )}
-              {suggestions?.bots.map((bot) => {
-                const hideState = suggestions.hideStateFor?.(bot.botId);
-                return (
-                  <SuggestedBotRow
-                    key={`suggested-${bot.botId}`}
-                    bot={bot}
-                    organizationName={suggestions.organizationName}
-                    onTurnOn={suggestions.onTurnOn}
-                    touch={touch}
-                    {...(suggestions.onPreview === undefined
-                      ? {}
-                      : { onPreview: suggestions.onPreview })}
-                    {...(suggestions.onHide === undefined
-                      ? {}
-                      : { onHide: suggestions.onHide })}
-                    {...(hideState === undefined ? {} : { hideState })}
-                  />
-                );
-              })}
             </div>
           )}
+          {!collapsed &&
+            renderBotNotices &&
+            shownRows.map((bot) => (
+              <Fragment key={bot.botId}>{renderBotNotices(bot.botId)}</Fragment>
+            ))}
+          {!collapsed &&
+            suggestions?.bots.map((bot) => {
+              const hideState = suggestions.hideStateFor?.(bot.botId);
+              return (
+                <SuggestedBotRow
+                  key={`suggested-${bot.botId}`}
+                  bot={bot}
+                  organizationName={suggestions.organizationName}
+                  onTurnOn={suggestions.onTurnOn}
+                  touch={touch}
+                  {...(suggestions.onPreview === undefined
+                    ? {}
+                    : { onPreview: suggestions.onPreview })}
+                  {...(suggestions.onHide === undefined
+                    ? {}
+                    : { onHide: suggestions.onHide })}
+                  {...(hideState === undefined ? {} : { hideState })}
+                />
+              );
+            })}
         </div>
       )}
     </div>

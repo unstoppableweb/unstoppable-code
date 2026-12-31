@@ -3,13 +3,6 @@ import {
   isLedgerStoreError,
 } from '@canopy/core-runtime/node/ledger/store';
 
-/*
- * Opens a Ledger database from a separate process, as a second app instance on
- * the same data directory would, without waiting for its lock, and prints the
- * outcome as one JSON line. The storage client tests run it through tsx;
- * tests must not import this module.
- */
-
 interface LedgerOpenProbeResult {
   opened: boolean;
   authorityId?: string;

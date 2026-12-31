@@ -247,7 +247,7 @@ if (mode === 'build') {
   run('apps/desktop-app/scripts/run-electron-vite-build.mjs');
   if (existsSync('scripts/build-core-daemon.mjs')) {
     run('scripts/build-owned-child.mjs');
-    run('scripts/build-core-daemon.mjs');
+    run('--single-threaded', 'scripts/build-core-daemon.mjs');
   }
   if (localOnly)
     writeFileSync(

@@ -1,39 +1,15 @@
-// How the proxy can be asked for one account alone (CAN-10365). CLIProxyAPI
-// publishes every model of a credential that has a `prefix` a second time as
-// `<prefix>/<model>`, and a request for that name is only ever served by the
-// credentials with that prefix, on retries too. A prefix that exactly one
-// credential has is therefore a route to that account and no other; a
-// prefix several share is a pool. With `routing.force-model-prefix` off (the
-// default) the credential keeps serving unprefixed requests, so giving one a
-// prefix leaves Automatic routing as it was.
-//
-// Pure: the service reads the proxy, this decides what the answers mean.
-
 import type {
   AccountProxyAccount,
   AccountProxyPinBlocker,
 } from '@canopy/desktop-shared/types/account-proxy';
 import type { AccountProxyRouteFacts } from './pin-route-facts';
 
-/** What a sign-in credential's published model list says about its prefix. */
 export type CredentialPrefix =
   | { readonly kind: 'none' }
   | { readonly kind: 'prefix'; readonly prefix: string }
-  /**
-   * Read, and it publishes no models, as a turned-off credential: it can't
-   * serve any route now. Turned on again, the next read (within a minute)
-   * sees its prefix.
-   */
   | { readonly kind: 'empty' }
-  /** Couldn't be read, or names more than one candidate prefix. */
   | { readonly kind: 'unknown' };
 
-/**
- * A sign-in credential's prefix, read from the models the proxy publishes
- * for it: with prefixes optional, every model appears both as itself and as
- * `<prefix>/<model>`; with them forced, only prefixed. Anything else, such
- * as two candidate prefixes, is unknown rather than guessed.
- */
 export function detectCredentialPrefix(
   modelIds: readonly string[],
   forceModelPrefix: boolean,
@@ -64,36 +40,21 @@ export function detectCredentialPrefix(
     : { kind: 'unknown' };
 }
 
-/**
- * The prefix this app gives a sign-in credential that has none. Opaque: the
- * proxy's `auth_index` already names the credential to anyone who can read
- * the model list, and it says nothing about the account.
- */
 export function provisionedAccountProxyPrefix(authIndex: string): string {
   return `pin-${authIndex}`;
 }
 
-/** Where one account's pin route stands. */
 export type AccountProxyPinRoute =
   | { readonly kind: 'route'; readonly prefix: string }
-  /** A sign-in this app can give its own prefix when it is pinned. */
   | { readonly kind: 'provision'; readonly prefix: string }
   | { readonly kind: 'blocked'; readonly blocker: AccountProxyPinBlocker };
 
 export interface AccountProxyPinRouteInput {
   readonly accounts: readonly AccountProxyAccount[];
   readonly facts: AccountProxyRouteFacts;
-  /** Sign-in credentials' prefixes by `auth_index`; absent when unread. */
   readonly credentialPrefixes: ReadonlyMap<string, CredentialPrefix>;
 }
 
-/**
- * Whether a sign-in's prefix couldn't be read. Whatever its provider, it
- * could share an operator's prefix and serve the same models (some providers
- * serve Claude models), so that prefix can't be shown to be one account's. A
- * sign-in that was read and publishes nothing serves no route, so it doesn't
- * count.
- */
 function hasUnreadSignIn(
   input: AccountProxyPinRouteInput,
   except: string,
@@ -107,7 +68,6 @@ function hasUnreadSignIn(
   );
 }
 
-/** Each account's prefix as far as it is known, for the uniqueness check. */
 function knownPrefixes(
   input: AccountProxyPinRouteInput,
 ): Map<string, Set<string>> {
@@ -126,11 +86,6 @@ function knownPrefixes(
   return owners;
 }
 
-/**
- * Every account's pin route. A prefix counts only when no other known
- * credential has it; a sign-in without one can be given one only while
- * prefixes are optional, so its unprefixed routing doesn't change.
- */
 export function resolveAccountProxyPinRoutes(
   input: AccountProxyPinRouteInput,
 ): Map<string, AccountProxyPinRoute> {
@@ -139,9 +94,6 @@ export function resolveAccountProxyPinRoutes(
     const set = owners.get(prefix);
     return set !== undefined && set.size === 1 && set.has(authIndex);
   };
-  // A prefix this app gives is the credential's own id, so no other
-  // credential has it; any other prefix is one only while every credential
-  // that could share it has been read.
   const ownRoute = (
     prefix: string,
     account: AccountProxyAccount,
@@ -177,8 +129,6 @@ export function resolveAccountProxyPinRoutes(
       routes.set(authIndex, ownRoute(detected.prefix, account));
       continue;
     }
-    // A prefix is given only while unprefixed requests keep using every
-    // credential, so Automatic routing doesn't change.
     if (input.facts.forceModelPrefix !== false) {
       routes.set(authIndex, {
         kind: 'blocked',
@@ -218,7 +168,6 @@ export function accountProxyPinBlockerMessage(
   return BLOCKER_MESSAGES[blocker];
 }
 
-/** `<prefix>/<model>`, unless the model already names that route. */
 export function pinnedModelName(prefix: string, model: string): string {
   return model.startsWith(`${prefix}/`) ? model : `${prefix}/${model}`;
 }

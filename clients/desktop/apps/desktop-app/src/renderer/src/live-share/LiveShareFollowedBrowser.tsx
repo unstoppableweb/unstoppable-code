@@ -12,15 +12,6 @@ import { LiveShareFileView } from './LiveShareFilesPanel';
 import { followedSession, hasFollowedSession } from './followed-pages';
 import { useLiveShareView } from './live-share-view-context';
 
-/*
- * The owner's browser page in a viewer's grid (CAN-10565): loaded on this
- * computer in a tab of the share's own cookie-free partition. External
- * pages load directly; the owner's dev servers through the owner's computer,
- * which tunnels only the ones it shows now; a local HTML file inside the
- * share reads as a saved file, script-free. Each followed tab keeps one
- * browser session for the view's life and goes where the owner goes.
- */
-
 function FollowedPage({
   tabId,
   url,
@@ -42,7 +33,6 @@ function FollowedPage({
         if (cancelled) return;
         setBrowserId(id);
         setFailed(false);
-        // A session made earlier goes where the owner went since.
         if (existed) return window.api.browser.navigate({ browserId: id, url });
         return undefined;
       })
@@ -83,7 +73,6 @@ export function LiveShareFollowedBrowser({
   readonly tabId: string;
   readonly target: LiveShareBrowserTarget;
   readonly visible: boolean;
-  /** The owner's computer serves its dev servers to this view. */
   readonly servesTunnel: boolean;
 }): JSX.Element {
   const { grantId, status, ownerName } = useLiveShareView();

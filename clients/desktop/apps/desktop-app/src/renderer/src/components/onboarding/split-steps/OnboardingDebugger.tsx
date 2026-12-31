@@ -11,22 +11,10 @@ const STEP_LABELS: Readonly<Record<OnboardingStepId, string>> = {
   welcome: 'Welcome',
   role: 'Role',
   agents: 'Agents',
-  bot: 'Bot',
   job: 'First job',
   projects: 'Projects',
 };
 
-/**
- * Development only: a small panel in the window's bottom-left corner while
- * onboarding is open. Restart opens the flow again from its first step with
- * nothing kept; a step opens the flow again on that step. While the terms
- * are still owed only the first step can be opened, since it records them,
- * and Close is off: the app behind the flow is not there until they are.
- * Close ends the run as finishing would, without adding projects.
- *
- * Fixed above the dialog's layer (`z-toast`) and outside it, so pressing it
- * never counts as a press on the dialog's backdrop.
- */
 export function OnboardingDebugger({
   step,
   termsOwed,

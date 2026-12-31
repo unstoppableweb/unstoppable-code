@@ -24,7 +24,6 @@ import {
   searchDeferredToolsSchema,
 } from './definitions';
 import { recordIssuedDeferredRefs, wasDeferredRefIssued } from './issued-refs';
-import { deferredToolsReloadCoordinator } from './reload-coordinator';
 
 export interface DeferredToolsReloadSink {
   request(input: {
@@ -47,9 +46,7 @@ export interface DeferredToolsExecutorRuntime {
   interfaceMode?: ChatInterfaceMode;
   assistantMode?: AssistantMode;
   pluginSelections?: ChatTabPluginSelections;
-  /** Missing values are allowed for backward compatibility. */
   allowed?: boolean;
-  /** Managed delegates route accepted loads to their in-run reload controller. */
   reloadSink?: DeferredToolsReloadSink;
 }
 
@@ -73,12 +70,7 @@ interface LoadDeferredToolsContext {
 function deferredProvider(
   providerType: AgentProviderType | undefined,
 ): DeferredToolProvider {
-  if (providerType === 'copilot') return 'copilot';
-  if (providerType === 'codex') return 'codex';
-  if (providerType === 'ollama') return 'ollama';
-  if (providerType === 'opencode') return 'opencode';
-  if (providerType === 'antigravity') return 'antigravity';
-  return 'claude';
+  return providerType === 'codex' ? 'codex' : 'claude';
 }
 
 function jsonText(value: unknown): string {
@@ -137,7 +129,8 @@ export async function executeLoadDeferredTools(
   runtime: DeferredToolsExecutorRuntime,
   context?: LoadDeferredToolsContext,
 ): Promise<DeferredToolsExecutionResult> {
-  if (runtime.allowed === false) {
+  const { reloadSink } = runtime;
+  if (runtime.allowed === false || !reloadSink) {
     return deferredToolsUnavailable();
   }
   const parsed = loadDeferredToolsSchema.safeParse(rawArgs);
@@ -157,47 +150,8 @@ export async function executeLoadDeferredTools(
     parsed.data.items.map((item) => item.ref),
     (ref) => wasDeferredRefIssued(runtime.scope, ref),
   );
-  const initialResult: LoadDeferredToolsResult = {
-    status:
-      classified.willEnable.length === 0
-        ? 'error'
-        : classified.rejected.length > 0
-          ? 'partial_success'
-          : 'success',
-    willEnable: classified.willEnable,
-    rejected: classified.rejected,
-  };
-
-  if (classified.willEnable.length === 0) {
-    return { text: jsonText(initialResult), isError: true };
-  }
-
-  if (!context?.toolUseId) {
-    return {
-      text: jsonText({
-        ...initialResult,
-        status: 'error',
-        rejected: [
-          ...initialResult.rejected,
-          ...classified.willEnable.map((item) => ({
-            ref: item.ref,
-            code: 'missing_tool_call_id' as const,
-            message:
-              'Cannot enable item because this tool call did not include a provider-owned tool call id.',
-          })),
-        ],
-        willEnable: [],
-      }),
-      isError: true,
-    };
-  }
-  const toolCallId = context.toolUseId;
-
-  const willEnable = classified.willEnable;
-  const rejected = classified.rejected;
-  const additions = classified.additions;
-
-  const baseResult: LoadDeferredToolsResult = {
+  const { willEnable, rejected, additions } = classified;
+  const result: LoadDeferredToolsResult = {
     status:
       willEnable.length === 0
         ? 'error'
@@ -209,73 +163,48 @@ export async function executeLoadDeferredTools(
   };
 
   if (willEnable.length === 0) {
-    return { text: jsonText(baseResult), isError: true };
+    return { text: jsonText(result), isError: true };
   }
 
-  if (runtime.reloadSink) {
-    const admission = runtime.reloadSink.request({
-      toolCallId,
-      refs: willEnable.map((item) => item.ref),
-      additions,
-      enabledResources: willEnable,
-    });
-    if (!admission.accepted) {
-      const result: DeferredLoadResult = {
+  if (!context?.toolUseId) {
+    return {
+      text: jsonText({
+        ...result,
         status: 'error',
-        willEnable: [],
         rejected: [
-          ...baseResult.rejected,
-          ...willEnable.map(
-            (item): DeferredLoadRejection => ({
-              ref: item.ref,
-              code: admission.code,
-              message: admission.message,
-            }),
-          ),
+          ...rejected,
+          ...willEnable.map((item) => ({
+            ref: item.ref,
+            code: 'missing_tool_call_id' as const,
+            message:
+              'Cannot enable item because this tool call did not include a provider-owned tool call id.',
+          })),
         ],
-      };
-      return { text: jsonText(result), isError: true };
-    }
-    return { text: jsonText(baseResult) };
+        willEnable: [],
+      }),
+      isError: true,
+    };
   }
-
-  const admission = await deferredToolsReloadCoordinator.request({
-    scope: runtime.scope,
-    toolCallId,
-    providerType: runtime.providerType,
-    interfaceMode: runtime.interfaceMode,
-    assistantMode: runtime.assistantMode,
+  const admission = reloadSink.request({
+    toolCallId: context.toolUseId,
+    refs: willEnable.map((item) => item.ref),
     additions,
     enabledResources: willEnable,
   });
   if (!admission.accepted) {
-    const message =
-      admission.reason === 'reload_in_progress'
-        ? 'Another deferred-tools reload is already in progress for this chat.'
-        : 'Deferred tools cannot reload this chat right now. Continue with the tools you have.';
-    return {
-      text: jsonText({
-        status: 'error',
-        willEnable: [],
-        rejected: [
-          ...baseResult.rejected,
-          ...willEnable.map((item) => ({
-            ref: item.ref,
-            code: 'reload_in_progress' as const,
-            message,
-          })),
-        ],
-      } satisfies LoadDeferredToolsResult),
-      isError: true,
+    const refused: DeferredLoadResult = {
+      status: 'error',
+      willEnable: [],
+      rejected: [
+        ...rejected,
+        ...willEnable.map((item): DeferredLoadRejection => ({
+          ref: item.ref,
+          code: admission.code,
+          message: admission.message,
+        })),
+      ],
     };
+    return { text: jsonText(refused), isError: true };
   }
-
-  return {
-    // ACP tool IDs differ from the HTTP request ID. The native completed
-    // tool result carries this receipt back after durable transcript delivery.
-    text: jsonText({
-      ...baseResult,
-      ...(provider === 'opencode' ? { requestId: admission.requestId } : {}),
-    }),
-  };
+  return { text: jsonText(result) };
 }

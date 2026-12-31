@@ -16,14 +16,12 @@ import {
   type HostLocalCapability,
 } from './prepared-trust';
 
-/** These cannot be bypassed by a checker report or a runtime image match. */
 export const WINDOWS_MIGRATION_PRODUCTION_BLOCKERS = Object.freeze([
   'CAN-5762:electron-main-role-proof',
   'CAN-5865:handle-custody',
   'CAN-5885:genuine-signed-package-qualification',
 ]);
 
-/** The reporting checker's actual result field is migrationRole, not exit code. */
 export interface WindowsMigrationPackageReport {
   readonly migrationRole: 'eligible' | 'disabled';
   readonly disabledReasons: readonly string[];
@@ -31,15 +29,7 @@ export interface WindowsMigrationPackageReport {
 }
 
 export interface WindowsMigrationPreparation {
-  /** Authenticated bootstrap only: all image/code/native pins precede launch. */
   readonly policy: PreparedWindowsMigrationTrust;
-  /**
-   * Trusted bootstrap must run the checker over the SAME pinned package as
-   * policy, including its update observation. Report fields do not authenticate
-   * a package: this adapter cannot detect a host supplying another package's
-   * report. No production Windows package authenticator is supplied here.
-   * Re-read on every lookup; a non-positive read permanently retires trust.
-   */
   readonly checkPackage: () => WindowsMigrationPackageReport | null;
 }
 
@@ -56,10 +46,6 @@ function eligible(report: WindowsMigrationPackageReport | null): boolean {
   );
 }
 
-/**
- * Disabled host composition of authenticated bootstrap observations, not a
- * package authenticator. CAN-5855 native load capabilities cannot mint this.
- */
 export function prepareWindowsMigrationTrust(
   options: WindowsMigrationPreparation,
 ): { readonly capability: Prepared; readonly invalidate: () => void } | null {
@@ -74,16 +60,12 @@ export function prepareWindowsMigrationTrust(
     for (const callback of [...callbacks]) {
       try {
         callback();
-      } catch {
-        /* One consumer must not prevent other channels/sessions retiring. */
-      }
+      } catch {}
     }
     callbacks.clear();
     try {
       unsubscribe();
-    } catch {
-      /* Already retired. */
-    }
+    } catch {}
   }
   try {
     if (!eligible(options.checkPackage()) || !options.policy.current())
@@ -120,9 +102,7 @@ export function prepareWindowsMigrationTrust(
             !retired
           )
             return true;
-        } catch {
-          /* Unreadable observations permanently withdraw the generation. */
-        }
+        } catch {}
         invalidate();
         return false;
       },
@@ -151,12 +131,7 @@ interface WindowsMigrationCompositionOptions {
   readonly prepared: unknown;
   readonly capture: (channel: object) => WindowsMigrationCapture | null;
   readonly host: () => MigrationHostFacts;
-  /** Must revoke issued sessions and fence releases already in flight. */
   readonly retireSessions: () => void;
-  /**
-   * CAN-5865 Unit A custody evidence, qualification only: both ends must
-   * carry the hardened process DACL. Production composes no verifier.
-   */
   readonly requireCustody?: boolean;
 }
 
@@ -171,14 +146,12 @@ interface WindowsMigrationComposition {
   readonly close: () => void;
 }
 
-/** Production stays disabled until role proof, custody and package qualification land. */
 export function createWindowsMigrationComposition(
   options: WindowsMigrationCompositionOptions,
 ): WindowsMigrationComposition {
   return compose(options, false);
 }
 
-/** Test-only W3 seam, not an enablement switch or a package authenticator. */
 export function qualifyWindowsMigrationComposition(
   options: WindowsMigrationCompositionOptions,
 ): WindowsMigrationComposition {
@@ -220,7 +193,6 @@ function compose(
     try {
       options.retireSessions();
     } catch {
-      /* The closed admission port also blocks issue/consume after host failure. */
     } finally {
       unsubscribe();
     }
@@ -252,9 +224,7 @@ function compose(
         )
       )
         return entry.caller;
-    } catch {
-      /* A host read cannot preserve stale admission. */
-    }
+    } catch {}
     close();
     return null;
   }

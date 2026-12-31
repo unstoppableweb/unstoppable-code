@@ -9,23 +9,6 @@ import {
   type LiveShareViewerSessionFeatures,
 } from './comment-forwarding';
 
-/*
- * The owner's layout as the relay transport passes it to one viewer
- * (CAN-10565). Core-daemon keeps only what live share serves; this drops
- * what only the chat host knows: chat tabs the share doesn't show this
- * viewer (the admitted `core.liveShareTranscript.chats.list`, on core-daemon
- * where it hosts the chats), as viewers' messages do. A group left empty
- * goes with them. The entry's context row (CAN-10739) goes only to a
- * session whose hello asked for it: an earlier viewer's strict schema would
- * refuse the whole frame.
- */
-
-/**
- * A viewer's layout frames, each with only the chats the share shows that
- * viewer, in the order they came. A frame that can't be read, or a chat list
- * that can't, ends the stream through `onFailure`: no frame goes out
- * unfiltered.
- */
 export function filterLiveShareLayoutChats(
   sharedChatIds: (
     viewer: LiveShareViewerIdentity,

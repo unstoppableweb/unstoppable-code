@@ -20,10 +20,14 @@ import type {
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
 import { IdentifierValidationError } from '@canopy/core-runtime/node/identifiers';
 import { worktreeStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
-import { StorageWriteRefusedError } from '@canopy/core-runtime/storage';
+import {
+  STORAGE_OWNERSHIP,
+  StorageWriteRefusedError,
+} from '@canopy/core-runtime/storage';
 import type {
   DelegationScopeParams,
   DelegationTranscriptGetParams,
+  DelegationTranscriptGetResult,
 } from '@canopy/protocol/canopy-core';
 import {
   isChatScopeWriterLockError,
@@ -32,7 +36,12 @@ import {
   isDelegationRegistryOperationError,
   resolveDaemonChatTabsFilePath,
 } from './chat-host-ports';
+import {
+  createArchivedContainerTranscriptReader,
+  servesArchivedContainer,
+} from './chat-host-archived-container-transcript';
 import { assertDerivedChatStorageConfined } from './chat-host-reads';
+import { chatStorageRefusalIn } from './chat-storage-refusals';
 import {
   DaemonRepositoryPortRefusalError,
   type DaemonRepositoryPortRefusalCode,
@@ -126,10 +135,6 @@ function unwrapCauseChain(error: unknown): unknown[] {
   return chain;
 }
 
-/**
- * Translates chat-host confinement, scope, and repository errors into fixed-message
- * `core.managedDelegation.*` operation errors so host paths never cross the wire.
- */
 function translateDelegationChatReadError(
   error: unknown,
   chatId?: string,
@@ -252,7 +257,10 @@ function translateDelegationChatReadError(
           'Format v4 chat storage is required for stream-backed delegation reads.',
         );
       }
-      if (isChatTranscriptInvalidStateError(candidate)) {
+      if (
+        isChatTranscriptInvalidStateError(candidate) &&
+        !chatStorageRefusalIn(candidate)
+      ) {
         throw new CanopyOperationError(
           {
             kind: 'failed_precondition',
@@ -336,11 +344,6 @@ async function assertNoSymlinkDirectoryChain(
   return true;
 }
 
-/**
- * Verifies every existing ancestor of `workspaces/<projectId>/worktree-data/<key>/delegation/runs`
- * is a real directory strictly inside `dataRoot` so symlinked ancestors cannot
- * redirect `FileDelegationStorage` outside the confined workspace root.
- */
 async function assertDelegationRecordAncestorsConfined(
   dataRoot: string,
   scope: DelegationScopeParams,
@@ -391,22 +394,17 @@ async function assertDelegationRecordAncestorsConfined(
 }
 
 export interface DaemonDelegationTranscriptReaderOptions {
-  /** Canonical daemon data root for S11b derived-storage confinement checks. */
   readonly dataRoot: string;
-  /** Supplies the daemon chat host's composed repository once started. */
   readonly getRepository: () => ChatStateV2Repository | undefined;
 }
 
-/**
- * Feeds format-v4 and stream-backed `core.managedDelegation.*` reads from the
- * daemon chat host's `ChatStateV2Repository` (CAN-9199 S17). Enforces S11b
- * derived chat storage confinement and served-scope checks before every
- * repository read and translates all repository errors into fixed-message
- * portable `CanopyOperationError` payloads.
- */
 export function createDaemonDelegationTranscriptReader(
   options: DaemonDelegationTranscriptReaderOptions,
 ): CoreDelegationTranscriptReader {
+  const openArchivedContainer = createArchivedContainerTranscriptReader({
+    dataRoot: options.dataRoot,
+    ownershipRows: STORAGE_OWNERSHIP,
+  });
   const requireRepository = (
     unavailableMessage: string,
   ): ChatStateV2Repository => {
@@ -471,6 +469,30 @@ export function createDaemonDelegationTranscriptReader(
   });
 
   return {
+    readArchivedContainer: async (params, context) => {
+      const { chatId, delegationId, runGeneration } = params;
+      const scope = {
+        workspaceId: params.projectId,
+        worktreeId: params.worktreeId,
+      };
+      if (!servesArchivedContainer(scope, params.archivedContainerId, context))
+        throw canopyCapabilityUnavailableError(
+          'Archived delegation transcripts require an archive store.',
+        );
+      try {
+        const chats = await openArchivedContainer(scope, context.signal);
+        const run = { delegationId, runGeneration };
+        const items = await chats.readDelegationItems(chatId, run);
+        if (
+          items.length === 0 &&
+          !(await chats.namesDelegation(scope, chatId, run))
+        )
+          throw notFound('The delegation was not found in this chat.');
+        return { items };
+      } catch (error) {
+        return translateDelegationChatReadError(error, chatId);
+      }
+    },
     isAvailable: () => options.getRepository() !== undefined,
     openScope: async (
       scope: DelegationScopeParams,
@@ -484,6 +506,7 @@ export function createDaemonDelegationTranscriptReader(
         port: createRepositoryPort(repository),
       });
       return {
+        ownsChatStorage: repository.ownsChatStorage(),
         resolveActivity: async (
           input: DelegationRecordReadInput,
         ): Promise<number> => {
@@ -528,10 +551,6 @@ export function createDaemonDelegationTranscriptReader(
           params: DelegationTranscriptGetParams,
         ): Promise<void> => {
           try {
-            // Uses loadChildReadScope (read-only on checkpointed format-4 scopes),
-            // verifies the parent chat is in scope, and refuses both opened child
-            // streams and registered-but-unopened stream generations so they never
-            // fall through to an absent legacy delegate log.
             const [descriptor, generation] = await Promise.all([
               repository.getChildStreamState(scope, {
                 kind: 'delegation',
@@ -561,6 +580,17 @@ export function createDaemonDelegationTranscriptReader(
             translateDelegationChatReadError(error, params.chatId);
           }
         },
+        readDelegationLog: (
+          params: DelegationTranscriptGetParams,
+        ): Promise<DelegationTranscriptGetResult['items']> =>
+          runPortRead(
+            () =>
+              repository.readDelegationItems(scope, params.chatId, {
+                delegationId: params.delegationId,
+                runGeneration: params.runGeneration,
+              }),
+            params.chatId,
+          ),
       };
     },
   };

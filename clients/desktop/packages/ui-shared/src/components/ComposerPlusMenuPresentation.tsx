@@ -23,7 +23,6 @@ import { PlusLargeIcon } from '../icons/AppIcons';
 
 export interface ComposerPlusMenuPresentationProps {
   keyboardNavigation?: boolean;
-  /** Disable when the anchor contains an editor that owns its arrow keys. */
   openOnArrowKeys?: boolean;
   isOpen: boolean;
   setIsOpen: (open: boolean) => void;
@@ -52,24 +51,15 @@ export interface ComposerPlusMenuPresentationProps {
   menuLabel?: string;
   shortcut?: string;
   loading?: boolean;
-  /** Head contiguous group runs so ranked rows keep their order. */
   groupRuns?: boolean;
-  /** Preserve ranked order in one list without section headings. */
   flat?: boolean;
-  /** Expands a capped result list; rendered after the groups. */
   showAll?: ComposerShowAllControl;
-  /** A pick that failed or only partly finished, above the rows. */
   error?: ComposerActionListError | null;
   fullWidth?: boolean;
   tapTarget?: 'compact' | 'touch';
-  /**
-   * Renders the menu without its `+` trigger, for a composer that hides its
-   * toolbar but still opens the menu from `/` and `@` in the draft.
-   */
   hideTrigger?: boolean;
 }
 
-/** Controlled presentation only. Hosts own discovery, policy and action execution. */
 export function ComposerPlusMenuPresentation({
   keyboardNavigation = false,
   openOnArrowKeys = !keyboardNavigation,
@@ -201,17 +191,11 @@ export function ComposerPlusMenuPresentation({
     <>
       {hideTrigger ? null : (
         <Tooltip
-          // Typing @ in the draft opens this same menu, so the tooltip teaches
-          // the shortcut beside what the button does.
           label={tooltipLabel}
           {...(shortcut ? { shortcut } : {})}
           suppressed={isOpen}
         >
           {capsuleTrigger ? (
-            // The capsule trigger (the chat and Home composers): send-button
-            // geometry (32px circle, 16px glyph) on a flat subtle fill that
-            // steps up to muted on hover, written as one explicit class list
-            // so no variant background can override it.
             <ControlButton
               ref={triggerRef}
               type="button"
@@ -240,8 +224,6 @@ export function ComposerPlusMenuPresentation({
               aria-expanded={isOpen}
               aria-controls={isOpen ? menuId : undefined}
             >
-              {/* The large plus: its ink matches the send arrow, the microphone
-              and stop beside it (the medium plus read a size smaller). */}
               <PlusLargeIcon size={16} />
             </ControlButton>
           ) : (
@@ -299,7 +281,6 @@ export function ComposerPlusMenuPresentation({
             ? 'w-[var(--floating-menu-anchor-width)]'
             : 'w-[min(42rem,calc(100vw-2rem))]'
         }`}
-        // This composer-attached surface matches the composer’s 20px corners.
         style={{ borderRadius: 'var(--radius-2xl)', paddingBlock: 0 }}
         heightLimit={280}
       >
@@ -321,9 +302,6 @@ export function ComposerPlusMenuPresentation({
           showAll={showAll}
           error={error}
           dataTestIdPrefix={dataTestIdPrefix}
-          // Session replay records each group's rows as a placeholder: the
-          // menu lists the whole skill/plugin/command catalog unwindowed, so
-          // opening it would otherwise serialize thousands of elements.
           blockRowsFromReplay
         />
       </Menu>

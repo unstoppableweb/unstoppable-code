@@ -23,20 +23,8 @@ import { WORKSPACE_ROOT_REPO_ID } from '@canopy/desktop-shared/types';
 import { isCodeGraphAvailableForWorkspace } from '../lib/code-graph-availability';
 import { recordRealisticStartupPerformanceEvent } from '../lib/realistic-startup-performance';
 
-/*
- * The code-graph base manager's maintenance as core initiated work
- * (CAN-5619). Each maintenance cycle maintains one workspace at a time: the
- * workspace's maintenance is one `core.initiatedWork.run` with a `system`
- * origin, and the run dispatches `worker.codeGraph.build` for the
- * workspace's bases in maintenance mode. The worker rebuilds a base only when
- * its shadow moved, one repository at a time, in the `maintenance` class, so
- * queue policy is unchanged. core-daemon builds the bases (CAN-9905); the
- * cycle's cadence, over the sidebar's workspaces, is below.
- */
-
 interface DesiredBaseWorkspace {
   workspaceId: string;
-  customLanguageRepoPath: string | null;
   repositories: { repoId: string; repoPath: string }[];
 }
 
@@ -53,32 +41,13 @@ export type BaseMaintenanceRuntime = Pick<
   'instruction' | 'initiatedWork'
 >;
 
-let runtimeForTests: BaseMaintenanceRuntime | null = null;
-
-/** Test seam: run base maintenance over a runtime built from real parts. */
-export function setBaseMaintenanceRuntimeForTests(
-  runtime: BaseMaintenanceRuntime | null,
-): void {
-  runtimeForTests = runtime;
-}
-
-function activeRuntime(): BaseMaintenanceRuntime | null {
-  return runtimeForTests ?? getActiveDesktopRuntimeIfAccepting();
-}
-
 export interface BaseMaintenanceRun {
   workspaceId: string;
   repositoryCount: number;
-  /** The code graph is still on for the workspace. */
   available(): boolean;
-  /** The base manager is shutting down. */
   stopped(): boolean;
 }
 
-/**
- * How a workspace's maintenance ended. `not-started`: no runtime accepts
- * work (the app is quitting), so nothing was recorded.
- */
 export type BaseMaintenanceOutcome =
   | InitiatedWorkRunResult['status']
   | 'skipped'
@@ -122,11 +91,6 @@ function gates(run: BaseMaintenanceRun): InitiatedWorkGateCheck[] {
   ];
 }
 
-/**
- * The run's status from the workspace's base outcomes: succeeded when every
- * base is current, timed out or stopped when that is what kept a base from
- * being current, failed otherwise.
- */
 function statusOf(
   result: WorkerCodeGraphBuildResult,
 ): InitiatedWorkRunResult['status'] {
@@ -156,7 +120,6 @@ async function execute(
       },
       {
         caller: BASE_MAINTENANCE_CALLER,
-        // One maintenance per run: a retry of the run's dispatch joins it.
         metadata: { idempotencyKey: control.operationId },
       },
     );
@@ -174,14 +137,11 @@ async function execute(
   }
 }
 
-/**
- * Maintains one workspace's bases as initiated work and resolves once the
- * run ends. Never rejects: a failed maintenance waits for the next cycle.
- */
 export async function runCodeGraphBaseMaintenance(
   run: BaseMaintenanceRun,
 ): Promise<BaseMaintenanceOutcome> {
-  const runtime = activeRuntime();
+  const runtime: BaseMaintenanceRuntime | null =
+    getActiveDesktopRuntimeIfAccepting();
   if (runtime === null) return 'not-started';
   const engine: InitiatedWorkEngine = runtime.initiatedWork;
   const context: InitiatedWorkCodeGraphBaseMaintenanceOriginContext = {
@@ -195,7 +155,6 @@ export async function runCodeGraphBaseMaintenance(
         sourceId: INITIATED_WORK_CODE_GRAPH_BASE_MAINTENANCE_SOURCE,
         context,
       },
-      // Local graph maintenance: the desktop authority is accountable.
       owner: { kind: 'system', id: LOCAL_DESKTOP_AUTHORITY_ID },
       scope: { workspaceId: run.workspaceId },
       targetKey: targetKey(run.workspaceId),
@@ -229,9 +188,8 @@ export async function runCodeGraphBaseMaintenance(
   }
 }
 
-/** Cancels every live base-maintenance run, recording why on each. */
 export function cancelCodeGraphBaseMaintenance(reason: string): void {
-  const runtime = activeRuntime();
+  const runtime = getActiveDesktopRuntimeIfAccepting();
   if (runtime === null) return;
   void runtime.initiatedWork
     .cancelWhere(isBaseMaintenanceRun, {
@@ -241,8 +199,6 @@ export function cancelCodeGraphBaseMaintenance(reason: string): void {
     .catch(() => undefined);
 }
 
-// --- The maintenance cadence ------------------------------------------------
-
 const desiredWorkspaces = new Map<string, DesiredBaseWorkspace>();
 let started = false;
 let stopped = false;
@@ -251,10 +207,16 @@ let cyclePromise: Promise<void> | null = null;
 let cycleTimer: NodeJS.Timeout | null = null;
 let periodicTimer: NodeJS.Timeout | null = null;
 const MAINTENANCE_INTERVAL_MS = 15 * 60 * 1000;
-// Base maintenance is opportunistic background work. Give latency-sensitive
-// startup, project hydration, and worktree creation a chance to settle before
-// cloning shadows or starting parser workers for the first time.
+const MAINTENANCE_MAX_INTERVAL_MS = 2 * 60 * 60 * 1000;
+const MAINTENANCE_IDLE_RATIO = 9;
 const MAINTENANCE_START_DELAY_MS = 10_000;
+
+function nextMaintenanceDelayMs(cycleDurationMs: number): number {
+  return Math.min(
+    MAINTENANCE_MAX_INTERVAL_MS,
+    Math.max(MAINTENANCE_INTERVAL_MS, cycleDurationMs * MAINTENANCE_IDLE_RATIO),
+  );
+}
 
 async function runMaintenanceCycle(): Promise<void> {
   if (stopped) {
@@ -273,9 +235,6 @@ async function runMaintenanceCycle(): Promise<void> {
       ),
     },
   );
-  // Each workspace's maintenance is one initiated-work run that dispatches
-  // worker.codeGraph.build in maintenance mode (CAN-5619); the run lands in
-  // core-daemon's base builds (CAN-9905). Workspaces run one at a time.
   for (const workspace of workspaces) {
     if (stopped) {
       return;
@@ -315,15 +274,19 @@ function scheduleMaintenanceCycle(options?: { immediate?: boolean }): void {
     () => {
       cycleTimer = null;
       dirty = false;
+      const cycleStartedAt = performance.now();
       cyclePromise = runMaintenanceCycle().finally(() => {
         cyclePromise = null;
         if (dirty) {
           scheduleMaintenanceCycle();
         } else if (!stopped && desiredWorkspaces.size > 0) {
-          periodicTimer = setTimeout(() => {
-            periodicTimer = null;
-            scheduleMaintenanceCycle();
-          }, MAINTENANCE_INTERVAL_MS);
+          periodicTimer = setTimeout(
+            () => {
+              periodicTimer = null;
+              scheduleMaintenanceCycle();
+            },
+            nextMaintenanceDelayMs(performance.now() - cycleStartedAt),
+          );
           periodicTimer.unref?.();
         }
       });
@@ -340,7 +303,6 @@ function workspaceDescriptor(item: SidebarItem): DesiredBaseWorkspace | null {
   if (item.type === 'single-repo') {
     return {
       workspaceId: item.id,
-      customLanguageRepoPath: item.repoPath,
       repositories: [
         { repoId: WORKSPACE_ROOT_REPO_ID, repoPath: item.repoPath },
       ],
@@ -348,7 +310,6 @@ function workspaceDescriptor(item: SidebarItem): DesiredBaseWorkspace | null {
   }
   return {
     workspaceId: item.id,
-    customLanguageRepoPath: item.sourceRepoPath ?? null,
     repositories: [
       ...(item.sourceRepoPath
         ? [
@@ -366,13 +327,11 @@ function workspaceDescriptor(item: SidebarItem): DesiredBaseWorkspace | null {
   };
 }
 
-/** Order-independent identity of the desired base set. */
 function desiredWorkspacesSignature(): string {
   return JSON.stringify(
     Array.from(desiredWorkspaces.values())
       .map((workspace) => [
         workspace.workspaceId,
-        workspace.customLanguageRepoPath,
         workspace.repositories.map((repository) => [
           repository.repoId,
           repository.repoPath,
@@ -416,18 +375,11 @@ export function syncCodeGraphBaseRepositories(
       ),
     },
   );
-  // Projects reload on many unrelated events. Re-arming here on every reload
-  // replaced the 15-minute cadence with a cycle 10 seconds after each one, so
-  // only an actual change to the desired repositories reschedules.
   if (desiredWorkspacesSignature() !== previousSignature) {
     scheduleMaintenanceCycle();
   }
 }
 
-/**
- * Availability changed: a cycle now. core-daemon stops the base builds of a
- * project turned off on its own preference poll.
- */
 export function reconcileCodeGraphBaseMaintenance(): Promise<void> {
   if (!stopped) scheduleMaintenanceCycle({ immediate: true });
   return Promise.resolve();

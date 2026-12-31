@@ -1,7 +1,3 @@
-// CAN-7524: the daemon writes the pipeline definitions, and Electron main
-// only reads them. A test stands in for the daemon with core-runtime's
-// definitions store over the daemon's environment, on this process's data
-// root and lock, so main reads the same files the daemon writes. Test-only.
 import { realpathSync } from 'node:fs';
 import {
   createCanopyDispatcher,
@@ -54,7 +50,6 @@ import {
 } from '../../../canopy-runtime/pipeline-definition-dispatch';
 import { answerDaemonDefinitionOwnerRequest } from '../../daemon-definition-owner-requests';
 
-/** The daemon's definitions store over `dataRoot`, this process's by default. */
 export function daemonDefinitionStore(
   dataRoot: string = getCanopyDataDir(),
 ): PipelineDefinitionStore {
@@ -69,7 +64,6 @@ export function daemonDefinitionStore(
   );
 }
 
-/** What main's owner session answers when a handler throws. */
 const FAILED_UNEXPECTEDLY: WorkerPipelineHostResult = {
   status: 'failure',
   failureReason: null,
@@ -77,7 +71,6 @@ const FAILED_UNEXPECTEDLY: WorkerPipelineHostResult = {
   outputs: {},
 };
 
-/** The client instance main's definition calls reach the daemon as. */
 export const DAEMON_STORE_ROUTE_CLIENT_INSTANCE_ID =
   'electron-main:pipeline-definitions';
 
@@ -89,7 +82,6 @@ const CALLER: CanopyCallerDescriptor = {
   grants: [PIPELINE_GRANTS.read, PIPELINE_GRANTS.write],
 };
 
-/** Main's owner session, which the import rides. */
 const OWNER_CALLER: CanopyCallerDescriptor = {
   principalId: 'electron-main',
   clientInstanceId: DAEMON_PIPELINE_OWNER_CLIENT_INSTANCE_ID,
@@ -100,7 +92,6 @@ const OWNER_CALLER: CanopyCallerDescriptor = {
 
 interface ComposedDaemon {
   readonly daemon: DaemonDispatcher;
-  /** Ends main's owner subscription. */
   readonly close: () => Promise<void>;
 }
 
@@ -110,12 +101,6 @@ type DaemonDispatcher = CanopyDispatcher<
   Record<never, never>
 >;
 
-/**
- * A daemon's definitions over `dataRoot`, composed as core-daemon composes
- * them: its definitions host over its store there, with the definitions'
- * owner channel answered by main's owner request handler, served by the
- * core definition handlers.
- */
 function composeDaemon(
   dataRoot: string,
   writeReplays: PipelineDefinitionReplayFileWriter | undefined,
@@ -155,9 +140,6 @@ function composeDaemon(
       streams: {},
     },
   });
-  // Main's owner subscription, declaring what main serves as main does: each
-  // request it serves is answered by main's handler and settled on the
-  // daemon's broker.
   const ended = new AbortController();
   const signal = ended.signal;
   if (mainOwner === false)
@@ -167,8 +149,6 @@ function composeDaemon(
       serves: Object.entries(
         mainOwner.serves ?? WORKER_PIPELINE_OWNER_SERVED_REVISIONS,
       ).map(([kind, revision]) => ({ kind, revision })),
-      // Main's own clients, as main declares them (CAN-7524): another
-      // client's write is not marked as main's.
       writerClients: [
         DAEMON_STORE_ROUTE_CLIENT_INSTANCE_ID,
         DAEMON_PIPELINE_OWNER_CLIENT_INSTANCE_ID,
@@ -180,8 +160,6 @@ function composeDaemon(
         if (typeof item !== 'object' || item === null || 'withdrawn' in item)
           return true;
         const request = item as WorkerPipelineHostRequest;
-        // As main's owner session settles it: a handler that throws answers
-        // that the step failed unexpectedly, never nothing.
         void answerDaemonDefinitionOwnerRequest(request, signal)
           .then(
             ({ result }) => result,
@@ -210,61 +188,36 @@ function composeDaemon(
   };
 }
 
-/** The daemon's definition operations, called as one caller. */
 export interface DaemonCaller {
   readonly query: DaemonDispatcher['query'];
   readonly instruction: DaemonDispatcher['instruction'];
 }
 
-/**
- * Main's owner subscription on a test daemon: the revisions it serves, as an
- * older main serves fewer, or `false` for no owner, as with the CLI alone.
- */
 export type DaemonStoreMainOwner =
   | { readonly serves?: Readonly<Record<string, number>> }
   | false;
 
-/** The daemon's read of main's package install ledger (CAN-7590). */
 export type DaemonPackageInstallsRead = NonNullable<
   Parameters<
     typeof createDaemonPipelineDefinitionHost
   >[0]['readPackageInstalls']
 >;
 
-/** A daemon route a suite set up, and its teardown. */
 export interface DaemonStoreDefinitionRoute {
   readonly route: DaemonPipelineDefinitionRoute & PipelineDefinitionWriteRoute;
-  /** The daemon's store on the route's data root, for a test's own commits. */
   readonly store: () => PipelineDefinitionStore;
-  /**
-   * The daemon's definitions as another caller reaches them: its queries
-   * and instructions called as the desktop client `clientInstanceId`.
-   */
   readonly dispatcher: (
     clientInstanceId: string,
     interfaceKind?: CanopyCallerDescriptor['interfaceKind'],
   ) => DaemonCaller;
-  /** Clears the route, as `tearDownDaemonStoreDefinitionRoute` does. */
   readonly tearDown: () => Promise<void>;
 }
 
-/**
- * The route main's definition calls take. main's dispatch takes one
- * provider per module registry, so this one is set once and answers a
- * scripted route while a suite has one, else the daemon route set up here;
- * with neither, main has no route, as before a daemon owns the definitions.
- */
 let current: DaemonStoreDefinitionRoute | null = null;
 let scripted: PipelineDefinitionWriteRoute | null = null;
 const currentRoute = (): PipelineDefinitionWriteRoute | null =>
   scripted ?? current?.route ?? null;
 
-/**
- * Makes `route`, a suite's own scripted route, the one main's definition
- * calls take, ahead of any daemon route set up here, through the one
- * provider the module registry allows. `null` restores the daemon route,
- * or no route when none is set up.
- */
 export function useScriptedDefinitionRoute(
   route: PipelineDefinitionWriteRoute | null,
 ): void {
@@ -272,27 +225,13 @@ export function useScriptedDefinitionRoute(
   scripted = route;
 }
 
-/**
- * Sets main's definitions route to a daemon in this process, composed as
- * core-daemon composes it, with main's own gated route and owner-session
- * import route in front. Every definition write main sends then commits
- * through the daemon's store, with main's prechecks and effects around it.
- * On `dataRoot`, or else on whichever data root the process points at when
- * main calls, one daemon for each. Replaces a route set up before.
- */
 export function setUpDaemonStoreDefinitionRoute(
   options: {
     readonly dataRoot?: string;
-    /**
-     * The daemon's replay receipts write, the portable one by default. A
-     * suite can make it fail to lose a write's receipt; a later setup then
-     * composes a fresh daemon over the same root, as a restart does.
-     */
     readonly writeReplays?: PipelineDefinitionReplayFileWriter;
-    /** Main's owner subscription; `false` subscribes none. */
     readonly owner?: DaemonStoreMainOwner;
-    /** The daemon's read of main's package install ledger, the file's by default. */
     readonly readPackageInstalls?: DaemonPackageInstallsRead;
+    readonly receiptOwner?: boolean;
   } = {},
 ): DaemonStoreDefinitionRoute {
   setPipelineDefinitionRouteProvider(currentRoute);
@@ -325,6 +264,26 @@ export function setUpDaemonStoreDefinitionRoute(
       });
     },
   });
+  const receiptOwner: NonNullable<
+    Parameters<
+      typeof createGatedDaemonPipelineDefinitionRoute
+    >[0]['receiptOwner']
+  > = () => {
+    const daemon = daemonHere();
+    return Promise.resolve({
+      query: ((operation: never, params: never, callOptions?: object) =>
+        daemon.query(operation, params, {
+          ...callOptions,
+          caller: OWNER_CALLER,
+        })) as never,
+      instruction: ((operation: never, params: never, callOptions?: object) =>
+        daemon.instruction(operation, params, {
+          ...callOptions,
+          caller: OWNER_CALLER,
+        })) as never,
+      manifest: { has: () => true } as never,
+    });
+  };
   const route = createGatedDaemonPipelineDefinitionRoute({
     clientInstanceId: DAEMON_STORE_ROUTE_CLIENT_INSTANCE_ID,
     importClientInstanceId: DAEMON_PIPELINE_OWNER_CLIENT_INSTANCE_ID,
@@ -349,6 +308,7 @@ export function setUpDaemonStoreDefinitionRoute(
       });
     },
     import: (params, options) => ownerImport.import(params, options),
+    ...(options.receiptOwner === true && { receiptOwner }),
   });
   const setUp: DaemonStoreDefinitionRoute = {
     route,
@@ -385,25 +345,12 @@ export function setUpDaemonStoreDefinitionRoute(
   return setUp;
 }
 
-/**
- * The daemon route set up here, which main's reads take as well as its
- * writes; null when none is set up.
- */
 export function currentDaemonStoreDefinitionRoute():
   | DaemonStoreDefinitionRoute['route']
   | null {
   return current?.route ?? null;
 }
 
-/** Clears the daemon route set up here and ends its daemons. */
-export async function tearDownDaemonStoreDefinitionRoute(): Promise<void> {
-  await current?.tearDown();
-}
-
-/**
- * Sets up the route on whichever data root the process points at when main
- * calls, for a suite that keeps it for its whole run.
- */
 export function registerDaemonStoreDefinitionRoute(): void {
   setUpDaemonStoreDefinitionRoute();
 }

@@ -3,18 +3,13 @@ import type {
   ClaimOrgProjectInstanceRequest,
   ClaimOrgProjectInstanceResponse,
   CompleteOrgProjectInstanceRequest,
-  EnsureOrgDefaultChatsResponse,
 } from '@canopy/protocol/org-projects';
-import { orgDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
 import type { WorkspaceOwnerBinding } from '@canopy/desktop-shared/types';
 import type { WorkspaceOwnershipRead } from './workspace-persistence';
 import { setupOwner } from './org-project-setup-journal';
 
 export interface OrgCoworkBindingDeps {
   cloud: {
-    ensureDefaultChats(
-      organizationId: string,
-    ): Promise<EnsureOrgDefaultChatsResponse>;
     claim(
       projectId: string,
       request: ClaimOrgProjectInstanceRequest,
@@ -36,8 +31,6 @@ export interface BindOrgCoworkWorkspaceInput {
   localWorkspaceId: string;
   createLocal(owner: WorkspaceOwnerBinding): Promise<void>;
   publishLocal(owner: WorkspaceOwnerBinding): Promise<void>;
-  /** A member project may replace one stale, spent deterministic claim key. */
-  rotateClaimKeyOnConflict?: boolean;
 }
 
 export interface OrgCoworkBindingResult {
@@ -48,11 +41,6 @@ export interface OrgCoworkBindingResult {
 export interface OrgCoworkBinding {
   bindOrgCoworkWorkspace(
     input: BindOrgCoworkWorkspaceInput,
-  ): Promise<OrgCoworkBindingResult>;
-  ensureOrgDefaultCoworkWorkspace(
-    organizationId: string,
-    createLocal: (owner: WorkspaceOwnerBinding) => Promise<void>,
-    publishLocal: (owner: WorkspaceOwnerBinding) => Promise<void>,
   ): Promise<OrgCoworkBindingResult>;
 }
 
@@ -102,11 +90,6 @@ function ownersMatch(
   );
 }
 
-/**
- * Pure organization-Cowork binding workflow. Product policy and host services
- * are injected so the same binder can serve the default Chats definition and
- * future user-created organization Cowork definitions.
- */
 export function createOrgCoworkBinding(
   deps: OrgCoworkBindingDeps,
 ): OrgCoworkBinding {
@@ -135,9 +118,7 @@ export function createOrgCoworkBinding(
     try {
       claim = await deps.cloud.claim(input.projectId, claimRequest());
     } catch (error) {
-      if (!input.rotateClaimKeyOnConflict || !deps.isClaimConflict(error)) {
-        throw error;
-      }
+      if (!deps.isClaimConflict(error)) throw error;
       claim = await deps.cloud.claim(
         input.projectId,
         claimRequest(randomUUID()),
@@ -176,21 +157,5 @@ export function createOrgCoworkBinding(
     return current;
   }
 
-  return {
-    bindOrgCoworkWorkspace,
-    async ensureOrgDefaultCoworkWorkspace(
-      organizationId,
-      createLocal,
-      publishLocal,
-    ): Promise<OrgCoworkBindingResult> {
-      const project = await deps.cloud.ensureDefaultChats(organizationId);
-      return bindOrgCoworkWorkspace({
-        organizationId,
-        projectId: project.id,
-        localWorkspaceId: orgDefaultCoworkWorkspaceId(organizationId),
-        createLocal,
-        publishLocal,
-      });
-    },
-  };
+  return { bindOrgCoworkWorkspace };
 }

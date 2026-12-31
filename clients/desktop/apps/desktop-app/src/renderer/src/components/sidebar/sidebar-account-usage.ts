@@ -19,10 +19,6 @@ import {
 } from '@/components/settings/account-proxy/accountProxyCopy';
 import { refreshAccountProxyStatus } from '@/stores/accountProxyStore';
 
-/**
- * Whether each harness's sign-in is live, from the status the Usage page's
- * account rows already read; null or absent while none is known.
- */
 export type SidebarUsageLiveAuth = Readonly<
   Partial<Record<AccountProxyHarness, boolean | null>>
 >;
@@ -33,11 +29,6 @@ function isAccountProxyHarness(
   return provider === 'claude' || provider === 'codex';
 }
 
-/**
- * A proxied harness's pool as the shared builder reads it (CAN-10871): the
- * accounts Remote Control publishes, while the Usage page would list them.
- * Not yet read, disconnected or failing: no list, so logo only.
- */
 function sidebarUsagePoolSource(
   accountProxy: AccountProxyStatus | null,
   harness: AccountProxyHarness,
@@ -58,7 +49,6 @@ function sidebarUsagePoolSource(
   };
 }
 
-/** One usage summary as the shared builder's source. */
 function sidebarUsageSource(
   summary: ProviderUsageSummary,
   proxied: ReadonlySet<AccountProxyHarness>,
@@ -69,7 +59,6 @@ function sidebarUsageSource(
     ? summary.provider
     : null;
   const isProxied = harness !== null && proxied.has(harness);
-  // Subscription limits only, titled as the Usage page titles them.
   const limits = subscriptionUsageLimits({
     provider: summary.provider,
     rateLimits: summary.rateLimits,
@@ -91,12 +80,6 @@ function sidebarUsageSource(
   };
 }
 
-/**
- * The sidebar account row's connected accounts (CAN-10774), from the usage
- * snapshot the renderer already holds: the Usage page's account providers in
- * wire order, derived by the builder web shares (CAN-10864), a proxied
- * harness as its proxy pool (CAN-10871).
- */
 export function buildSidebarUsageSnapshot(
   usage: AgentUsageOverview,
   proxied: ReadonlySet<AccountProxyHarness>,
@@ -110,17 +93,9 @@ export function buildSidebarUsageSnapshot(
   );
 }
 
-/** The fewest milliseconds between two pool reads a card opening asks for. */
 export const SIDEBAR_POOL_USAGE_CARD_READ_FLOOR_MS = 30_000;
 let sidebarPoolUsageReadAt = Number.NEGATIVE_INFINITY;
 
-/**
- * Reads the account proxy pool's usage for the sidebar row (CAN-10871):
- * nothing else reads it while only the sidebar shows it, so a new sign-in
- * stayed at `No usage yet`. Pool accounts with no share read at once; a card
- * opening reads at most every 30 seconds. Main still answers each account
- * from a read under 30 seconds old.
- */
 export function readSidebarPoolUsage(reason: 'missing' | 'card-open'): void {
   const now = Date.now();
   if (

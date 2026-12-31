@@ -1,51 +1,5 @@
-/**
- * Per-owner notification admission for one shared Codex app-server stdout.
- *
- * A pooled app-server multiplexes many owners (one per chat client or thread
- * handle) over a single ordered JSON-RPC stdout. An owner may return an
- * admission promise from a delivered notification (the desktop chat client
- * returns its durable canonical commit). Later transcript frames for that
- * owner wait for admission, but other owners and protocol control do not.
- *
- * The connection reads and routes every frame in pipe order, then hands each
- * transcript frame to `dispatch()`; responses, server requests and control
- * notifications bypass these lanes:
- *
- * - An owner with no pending admission and nothing queued receives the frame
- *   synchronously, exactly as before.
- * - Otherwise the frame joins that owner's FIFO lane and is delivered after
- *   every earlier admission for the owner has settled. A frame fanned out to
- *   several owners is dispatched to each lane separately, so it keeps its
- *   position in every recipient's order.
- * - The connection opts into `perOwnerRetention`: wire bytes above the
- *   owner's soft high water trigger full-snapshot coalescing, until that
- *   owner reaches low water. Only an owner still exceeding its hard limit
- *   after coalescing pauses the shared source, as a last-resort OOM guard.
- *   The primitive's legacy aggregate cap remains available without opt-in.
- * - A retired owner's lane stops holding and drains on a microtask; owners
- *   that are no longer live never hold a lane.
- * - `discardAll()` drops every queued frame when the worker goes away.
- *
- * Admissions that stay pending for `longHoldThresholdMs`, and source pauses
- * that last that long, produce one rate-limited warning line and one
- * content-free report: durations, frame counts and bytes only. An owner's
- * duration is that of one admission, never of the span over which the owner
- * had some admission pending: under an in-flight budget a busy owner's
- * admissions overlap, and it is reported only when one of them was slow.
- * A hard-limit fallback always warns immediately and reports on release or
- * discard, even when short. Diagnostics never contain owner identity/content.
- *
- * Per-owner in-flight budget (`ownerInFlight`, off by default). The desktop
- * app supplies one while its chat storage group-commits: several commits of
- * one chat can then be in flight together, so an owner's lane may deliver
- * further notifications while earlier admissions are pending, in pipe order,
- * up to a bound on the wire bytes and the frames whose admissions are
- * pending. Only frames marked `overlap` are delivered that way. Explicit
- * barriers in the primitive wait for every pending admission; the connection
- * never submits protocol control as a barrier. Bytes in flight count toward
- * the selected retention cap (per owner with opt-in, aggregate otherwise).
- * Without a budget, one admission is pending per owner at a time.
- */
+/// <reference lib="es2021.weakref" />
+import type { MemoryComponentReading } from '@canopy/core-runtime/node/heap-guard';
 
 export type OwnerLaneFrameKind = 'notification' | 'response' | 'server-request';
 
@@ -75,40 +29,15 @@ export interface CodexIngestionLagChange {
 
 export interface OwnerLaneFrame {
   kind: OwnerLaneFrameKind;
-  /**
-   * Provider lifecycle time in Unix milliseconds, when this frame has one.
-   * Invalid or future times are ignored in favor of lane receipt time.
-   */
   producedAtMs?: number;
-  /**
-   * Frames with the same key are full snapshots of one value: a later one
-   * replaces an earlier one still queued. Never set for deltas.
-   */
   coalesceKey?: string;
-  /**
-   * A notification that may be delivered while earlier admissions of its
-   * owner are pending, when a per-owner in-flight budget applies.
-   */
   overlap?: boolean;
-  /**
-   * Wire size of the frame; only called when the frame is retained, or
-   * while a per-owner in-flight budget applies.
-   */
   measureBytes(): number;
-  /**
-   * Delivers the frame to its owner. A returned promise is that owner's
-   * admission for the frame: later frames for the owner wait for it.
-   */
   deliver(): void | Promise<void>;
 }
 
 export type StdoutHoldKind = 'owner-admission' | 'stdout-byte-cap';
 
-/**
- * `released`: the admission settled or the byte cap drained. `detached`: the
- * owner was retired while its admission was pending. `failed`: the admission
- * rejected (connection-fatal). `discarded`: the worker went away.
- */
 export type StdoutHoldOutcome =
   | 'released'
   | 'detached'
@@ -119,38 +48,25 @@ export interface StdoutHoldReport {
   holdKind: StdoutHoldKind;
   holdOutcome: StdoutHoldOutcome;
   holdDurationMs: number;
-  /** Peak retained frames during the hold (that owner, or all owners). */
   queuedFrameCount: number;
-  /** Peak retained wire bytes during the hold (that owner, or all owners). */
   queuedFrameBytes: number;
-  /** Whether a JSON-RPC response was retained during the hold. */
   responseQueued: boolean;
 }
 
 export interface OwnerAdmissionLanesHost<TOwner> {
-  /** Owners that are not live (retired or unregistered) never hold a lane. */
   isLiveOwner(owner: TOwner): boolean;
   pauseSource(): void;
   resumeSource(): void;
-  /** Called when the byte-cap pause starts (`true`) or ends (`false`). */
   onSourcePauseChange(paused: boolean): void;
-  /** An owner admission rejected while it held its lane. */
-  onAdmissionFailure(error: Error): void;
-  /** Delivering a queued frame threw synchronously. */
-  onDeliveryFailure(error: Error): void;
+  onAdmissionFailure(error: Error, owner: TOwner): void;
   reportLongHold(report: StdoutHoldReport): void;
   warnLongHold(message: string): void;
-  /** Reporting is observational and must not affect owner admission. */
   onIngestionLagChange?(owner: TOwner, change: CodexIngestionLagChange): void;
-  /** Periodic lag samples are observational and must not affect admission. */
   onIngestionLagSample?(owner: TOwner, sample: CodexIngestionLagSample): void;
 }
 
-/** What one owner may have delivered and not yet admitted. */
 export interface OwnerInFlightBudget {
-  /** Wire bytes of the frames whose admissions are pending. */
   bytes: number;
-  /** Frames whose admissions are pending. */
   frames: number;
 }
 
@@ -158,24 +74,10 @@ export interface OwnerAdmissionLanesLimits {
   highWaterBytes: number;
   lowWaterBytes: number;
   longHoldThresholdMs: number;
-  /**
-   * Explicit opt-in to per-owner retention. high/low water become the owner's
-   * snapshot-coalescing hysteresis, not shared-source pause thresholds. Only
-   * an owner exceeding hardLimitBytes after coalescing pauses the source.
-   * Absent: preserve the primitive's legacy aggregate high/low byte cap.
-   */
   perOwnerRetention?: { hardLimitBytes: number };
-  /**
-   * The per-owner in-flight budget in force now, read at each delivery
-   * decision. Absent or undefined: one pending admission per owner.
-   */
   ownerInFlight?: () => OwnerInFlightBudget | undefined;
 }
 
-/**
- * Rejects the drains of an owner whose retained frames were dropped with
- * their worker. The connection caused it, so it is never a new failure.
- */
 export class TranscriptAdmissionDiscardedError extends Error {
   constructor() {
     super('Codex transcript admission discarded');
@@ -183,11 +85,6 @@ export class TranscriptAdmissionDiscardedError extends Error {
   }
 }
 
-/**
- * Coalesce snapshots at 8 MiB per owner, returning to ordinary FIFO below
- * 4 MiB. 64 MiB leaves headroom for lossless deltas/output while bounding a
- * single stalled owner's retention without creating a second canonical store.
- */
 export const DEFAULT_OWNER_LANE_HIGH_WATER_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_OWNER_LANE_LOW_WATER_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_OWNER_LANE_HARD_LIMIT_BYTES = 64 * 1024 * 1024;
@@ -199,10 +96,8 @@ const INGESTION_LAG_SAMPLE_INTERVAL_MS = 1_000;
 const QUEUE_COMPACTION_THRESHOLD = 1_024;
 
 interface QueuedFrame {
-  // Coalesced slots are tombstones, with their payload released immediately.
   frame: OwnerLaneFrame | undefined;
   bytes: number;
-  /** Order in which the frame reached its owner's lane. */
   seq: number;
   producedAtMs: number;
   source: CodexIngestionLagSource;
@@ -223,10 +118,8 @@ interface HoldStats {
   warned: boolean;
 }
 
-/** One delivered frame's admission, from its delivery until it settles. */
 interface PendingAdmission {
   startedAt: number;
-  /** The frame's order in its owner's lane. */
   seq: number;
   producedAtMs: number;
   source: CodexIngestionLagSource;
@@ -238,30 +131,17 @@ interface IngestionLagEpisode {
   source: CodexIngestionLagSource;
 }
 
-/** Waits until every frame up to `throughSeq` is delivered and admitted. */
 interface DrainWaiter {
   throughSeq: number;
   resolve(): void;
   reject(error: Error): void;
 }
 
-/**
- * One owner's hold: from its first pending admission to its last.
- * `startedAt` is when the oldest admission still pending was delivered.
- */
 interface OwnerHold extends HoldStats {
-  /** The pending admissions, oldest first. */
   admissions: Set<PendingAdmission>;
-  /**
-   * The longest an admission of this hold took to settle since the last
-   * report; a long hold is one slow admission, not a busy owner.
-   */
   longestSettledMs: number;
-  /** Admissions pending for this hold; always 1 without a budget. */
   pending: number;
-  /** Wire bytes of the frames those admissions belong to (budget only). */
   pendingBytes: number;
-  /** A pending admission belongs to a frame that may not overlap. */
   exclusive: boolean;
 }
 
@@ -276,7 +156,6 @@ interface Lane<TOwner> {
   coalescing: boolean;
   snapshots: Map<string, QueuedFrame>;
   hardPaused: boolean;
-  /** Sequence of the latest frame that reached this lane. */
   lastSeq: number;
   drainWaiters: Set<DrainWaiter>;
   queuedResponses: number;
@@ -295,12 +174,56 @@ function formatSeconds(ms: number): string {
   return (ms / 1000).toFixed(1);
 }
 
+interface LaneRetention {
+  queuedBytes: number;
+  queuedFrames: number;
+  inFlightBytes: number;
+}
+const laneRetentions = new Set<WeakRef<LaneRetention>>();
+export function codexOwnerLanesMemoryReading(): MemoryComponentReading {
+  let bytes = 0;
+  let items = 0;
+  let inFlightBytes = 0;
+  for (const ref of laneRetentions) {
+    const retention = ref.deref();
+    if (!retention) {
+      laneRetentions.delete(ref);
+      continue;
+    }
+    bytes += retention.queuedBytes;
+    items += retention.queuedFrames;
+    inFlightBytes += retention.inFlightBytes;
+  }
+  return { bytes, items, inFlightBytes };
+}
+
+function countedRetention(): LaneRetention {
+  const retention = { queuedBytes: 0, queuedFrames: 0, inFlightBytes: 0 };
+  laneRetentions.add(new WeakRef(retention));
+  return retention;
+}
+
 export class OwnerAdmissionLanes<TOwner> {
   private readonly lanes = new Map<TOwner, Lane<TOwner>>();
-  private queuedBytes = 0;
-  /** Wire bytes delivered under a budget whose admissions are pending. */
-  private inFlightBytes = 0;
-  private queuedFrames = 0;
+  private readonly retention = countedRetention();
+  private get queuedBytes(): number {
+    return this.retention.queuedBytes;
+  }
+  private set queuedBytes(value: number) {
+    this.retention.queuedBytes = value;
+  }
+  private get inFlightBytes(): number {
+    return this.retention.inFlightBytes;
+  }
+  private set inFlightBytes(value: number) {
+    this.retention.inFlightBytes = value;
+  }
+  private get queuedFrames(): number {
+    return this.retention.queuedFrames;
+  }
+  private set queuedFrames(value: number) {
+    this.retention.queuedFrames = value;
+  }
   private queuedResponses = 0;
   private sourcePause: HoldStats | null = null;
   private watchTimer: ReturnType<typeof setInterval> | null = null;
@@ -313,16 +236,11 @@ export class OwnerAdmissionLanes<TOwner> {
     private readonly now: () => number = Date.now,
   ) {}
 
-  /**
-   * Delivers `frame` to `owner` now, or retains it behind the owner's pending
-   * admission. Synchronous delivery errors propagate to the caller.
-   */
   dispatch(owner: TOwner, frame: OwnerLaneFrame): void {
     const timing = this.frameTiming(frame, this.now());
     const lane = this.lanes.get(owner);
     if (lane) {
       lane.lastSeq += 1;
-      // Behind a retained frame every later frame keeps its place.
       if (lane.head < lane.queue.length || !this.mayOverlap(lane, frame)) {
         this.enqueue(lane, frame, lane.lastSeq, timing);
         return;
@@ -341,11 +259,6 @@ export class OwnerAdmissionLanes<TOwner> {
     }
   }
 
-  /**
-   * Whether `frame` may be delivered while the lane's earlier admissions
-   * are pending: only under a budget, only a frame marked for it, only
-   * beside admissions of frames marked for it, and within the budget.
-   */
   private mayOverlap(
     lane: Lane<TOwner>,
     frame: OwnerLaneFrame,
@@ -360,15 +273,10 @@ export class OwnerAdmissionLanes<TOwner> {
     return hold.pendingBytes + bytes <= budget.bytes;
   }
 
-  /** Whether a frame dispatched to `owner` now would be retained. */
   isBusy(owner: TOwner): boolean {
     return this.lanes.has(owner);
   }
 
-  /**
-   * Reads the live oldest-frame lag for a registered owner. A registered
-   * owner with no outstanding transcript has a zero receipt-based snapshot.
-   */
   ingestionLag(owner: TOwner): CodexIngestionLagSnapshot | undefined {
     if (!this.host.isLiveOwner(owner)) return undefined;
     const lane = this.lanes.get(owner);
@@ -389,20 +297,11 @@ export class OwnerAdmissionLanes<TOwner> {
     return this.sourcePause !== null;
   }
 
-  /** Whether frames already read for `owner` wait in its lane, undelivered. */
   hasQueuedFrames(owner: TOwner): boolean {
     const lane = this.lanes.get(owner);
     return lane !== undefined && lane.head < lane.queue.length;
   }
 
-  /**
-   * Settles once every frame that has reached `owner`'s lane so far is
-   * delivered and admitted; frames that arrive later do not extend it. A
-   * terminal control frame uses it to follow the transcript read before it
-   * without being retained in the lane. Undefined when nothing is retained or
-   * pending for the owner. Rejects when an admission fails or the worker goes
-   * away.
-   */
   whenDrained(owner: TOwner): Promise<void> | undefined {
     const lane = this.lanes.get(owner);
     if (!lane) return undefined;
@@ -410,17 +309,11 @@ export class OwnerAdmissionLanes<TOwner> {
     const drained = new Promise<void>((resolve, reject) => {
       lane.drainWaiters.add({ throughSeq, resolve, reject });
     });
-    // A caller may return without observing the drain; its rejection must
-    // never surface as an unhandled rejection.
     void drained.catch(() => undefined);
     this.settleDrainWaiters(lane);
     return drained;
   }
 
-  /**
-   * Stops waiting for a retired owner's admission. Frames already retained
-   * for it are delivered on a microtask, in order, without holding again.
-   */
   retire(owner: TOwner): void {
     const lane = this.lanes.get(owner);
     if (!lane) return;
@@ -435,11 +328,6 @@ export class OwnerAdmissionLanes<TOwner> {
     this.scheduleDrain(lane);
   }
 
-  /**
-   * Drops every retained frame and pending hold (the worker is going away).
-   * Returns whether any owner lane or source pause was active, in which case
-   * the caller should stop reading the old source entirely.
-   */
   discardAll(): boolean {
     const hadActiveLanes = this.lanes.size > 0;
     for (const lane of Array.from(this.lanes.values())) {
@@ -507,15 +395,11 @@ export class OwnerAdmissionLanes<TOwner> {
     measuredBytes?: number,
   ): void {
     if (existingLane?.retired === true || !this.host.isLiveOwner(owner)) {
-      // Matches a detached receipt: the owner is gone, so nothing waits for
-      // it and a late rejection is not connection-fatal.
       void Promise.resolve(admission).catch(() => undefined);
       return;
     }
     const lane = existingLane ?? this.createLane(owner);
-    // A frame delivered with no lane opens one as its first frame.
     const admissionSeq = seq ?? (lane.lastSeq += 1);
-    // Frames in flight are charged only while a budget lets them overlap.
     const bytes = this.limits.ownerInFlight?.()
       ? (measuredBytes ?? Math.max(0, frame.measureBytes()))
       : 0;
@@ -571,17 +455,11 @@ export class OwnerAdmissionLanes<TOwner> {
           waiter.reject(toError(error));
         lane.drainWaiters.clear();
         if (this.lanes.get(owner) !== lane) return;
-        this.host.onAdmissionFailure(toError(error));
+        this.host.onAdmissionFailure(toError(error), owner);
       },
     );
   }
 
-  /**
-   * One admission of `hold` settled. The hold ends with its last admission.
-   * While others stay pending, the hold is measured from the oldest of them,
-   * and a slow admission is reported once nothing older than the threshold
-   * remains, so admissions that stalled together produce one report.
-   */
   private settleAdmission(
     lane: Lane<TOwner>,
     hold: OwnerHold,
@@ -609,7 +487,6 @@ export class OwnerAdmissionLanes<TOwner> {
     if (hold.longestSettledMs < threshold) return;
     if (now - oldest.startedAt >= threshold) return;
     this.finishHold('owner-admission', 'released', hold, hold.longestSettledMs);
-    // The owner stays held: later admissions start a new measurement.
     hold.longestSettledMs = 0;
     hold.warned = false;
     hold.peakFrames = lane.queuedFrames;
@@ -739,9 +616,7 @@ export class OwnerAdmissionLanes<TOwner> {
   ): void {
     try {
       this.host.onIngestionLagChange?.(owner, change);
-    } catch {
-      // Lag reporting is observational and must not affect admission.
-    }
+    } catch {}
   }
 
   private reportIngestionLagSample(
@@ -750,12 +625,9 @@ export class OwnerAdmissionLanes<TOwner> {
   ): void {
     try {
       this.host.onIngestionLagSample?.(owner, sample);
-    } catch {
-      // Lag sampling is observational and must not affect owner admission.
-    }
+    } catch {}
   }
 
-  /** Ends a hold whose admissions did not all settle. */
   private finishOwnerHold(
     holdOutcome: StdoutHoldOutcome,
     hold: OwnerHold,
@@ -822,7 +694,6 @@ export class OwnerAdmissionLanes<TOwner> {
           if (entry) this.coalesceSnapshot(lane, entry);
         }
       }
-      // Bound tombstone overhead as well as releasing obsolete wire payloads.
       if (
         lane.queue.length >= QUEUE_COMPACTION_THRESHOLD &&
         lane.queue.length >= lane.queuedFrames * 2
@@ -849,8 +720,6 @@ export class OwnerAdmissionLanes<TOwner> {
 
   private shift(lane: Lane<TOwner>): QueuedFrame | undefined {
     let next: QueuedFrame | undefined;
-    // Coalesced slots are skipped in a loop: a long run of them must not
-    // recurse once per slot.
     while (!next?.frame) {
       if (lane.head >= lane.queue.length) return undefined;
       next = lane.queue[lane.head];
@@ -891,7 +760,6 @@ export class OwnerAdmissionLanes<TOwner> {
 
   private drain(lane: Lane<TOwner>): void {
     while (this.lanes.get(lane.owner) === lane) {
-      // Skip coalesced slots before deciding whether the next live frame overlaps.
       while (lane.head < lane.queue.length && !lane.queue[lane.head]?.frame)
         lane.head += 1;
       const head = lane.queue[lane.head];
@@ -915,7 +783,7 @@ export class OwnerAdmissionLanes<TOwner> {
         admission = next.frame.deliver();
       } catch (error) {
         this.abortIngestionLagEpisode(lane);
-        this.host.onDeliveryFailure(toError(error));
+        this.host.onAdmissionFailure(toError(error), lane.owner);
         return;
       }
       if (admission)
@@ -934,11 +802,6 @@ export class OwnerAdmissionLanes<TOwner> {
     this.updateSourcePressure();
   }
 
-  /**
-   * Resolves the drains whose frames are all delivered and admitted. Frames
-   * reach a lane, are delivered and start their admissions in sequence order,
-   * so the oldest frame still queued or pending bounds every drain.
-   */
   private settleDrainWaiters(lane: Lane<TOwner>): void {
     if (lane.drainWaiters.size === 0) return;
     let outstanding = Number.POSITIVE_INFINITY;
@@ -958,8 +821,6 @@ export class OwnerAdmissionLanes<TOwner> {
       this.updatePerOwnerPressure(this.limits.perOwnerRetention.hardLimitBytes);
       return;
     }
-    // Retained frames, plus frames delivered under a budget whose admissions
-    // are pending.
     const heldBytes = this.queuedBytes + this.inFlightBytes;
     if (!this.sourcePause) {
       if (heldBytes > this.limits.highWaterBytes) {
@@ -1004,8 +865,6 @@ export class OwnerAdmissionLanes<TOwner> {
       previous.frame = undefined;
       previous.bytes = 0;
     }
-    // Keep the replacement at its newest position, not at the obsolete slot:
-    // every surviving frame keeps pipe order, including other items/deltas.
     lane.snapshots.set(key, entry);
   }
 
@@ -1022,11 +881,6 @@ export class OwnerAdmissionLanes<TOwner> {
       hardPaused ||= lane.hardPaused;
     }
     if (!this.sourcePause && hardPaused) {
-      // One multiplexed pipe has no per-owner flow-control protocol. Once an
-      // owner's lossless content (deltas, tool output, distinct snapshots) still
-      // exceeds 64 MiB after coalescing, pausing is the last-resort OOM guard.
-      // It necessarily delays unread peer/control frames until that owner
-      // drains to low water. Never drop deltas or spill into a second store.
       const pause: HoldStats = {
         startedAt: this.now(),
         peakFrames: this.queuedFrames,
@@ -1040,8 +894,6 @@ export class OwnerAdmissionLanes<TOwner> {
       this.host.warnLongHold(
         `Codex app-server stdout paused at the ${String(hardLimitBytes)}-byte hard per-owner retained-frame limit after snapshot coalescing; last-resort shared-pipe OOM guard`,
       );
-      // Warn immediately; record the content-free hold diagnostic on release
-      // or discard, even for a pause shorter than the long-hold threshold.
       this.ensureWatch();
     } else if (this.sourcePause && !hardPaused) {
       const pause = this.sourcePause;
@@ -1102,7 +954,6 @@ export class OwnerAdmissionLanes<TOwner> {
     }
   }
 
-  /** Warns once, while still pending, about each hold past the threshold. */
   private checkLongHolds(): void {
     let active = false;
     const now = this.now();

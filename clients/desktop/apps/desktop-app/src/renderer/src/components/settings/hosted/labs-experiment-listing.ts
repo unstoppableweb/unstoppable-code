@@ -4,11 +4,6 @@ import { isPageFeatureFlagGateOpen } from '@/lib/navigation/page-availability';
 
 type LabsExperimentEntry = LabsExperimentsSnapshot['experiments'][number];
 
-/**
- * The experiments the Labs box lists once main has answered: the listed ones
- * whose pages this build offers. Early access and the sidebar style have
- * rows of their own.
- */
 export function listedLabsExperiments(
   snapshot: LabsExperimentsSnapshot,
 ): readonly LabsExperimentEntry[] {
@@ -21,12 +16,6 @@ export function listedLabsExperiments(
   );
 }
 
-/**
- * Whether main has confirmed a Labs choice with a row of its own (the
- * sidebar style) as listed. Those rows also show, turned
- * off, while main has not answered; a reader that must not offer a row that
- * may yet be hidden asks this instead.
- */
 export function labsExperimentConfirmedListed(
   snapshot: LabsExperimentsSnapshot | null,
   id: string,

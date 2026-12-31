@@ -1,7 +1,3 @@
-/*
- * What the Cursor provider runtime asks of the host process
- * (CAN-9909, Lane 3 PR 6).
- */
 import type { AgentProvider } from '../../session/types';
 import { createPortSlot } from '../port-slot';
 import type {
@@ -12,6 +8,11 @@ import type {
   ProviderMcpHttpProxyService,
 } from '../shared-host-types';
 
+export interface CursorForkedTab {
+  readonly id: string;
+  readonly forkedFrom?: { readonly continuedFromProvider?: string };
+}
+
 export interface CursorHostPort {
   readonly logging: ProviderHostLoggingPort;
   readonly workerContext: {
@@ -19,10 +20,6 @@ export interface CursorHostPort {
     readonly spawnProviderProcess: ProviderHostType<'providerProcessSpawner'>;
   };
   readonly session: {
-    /**
-     * Temporary seam until PR 4a moves `claude-approval-adapter` and
-     * `cursor-session.ts` moves into `desktop-shared/node/agent/providers/cursor`.
-     */
     loadCursorProviderClass(): Promise<{
       readonly CursorProvider: new () => AgentProvider;
     }>;
@@ -68,10 +65,10 @@ export interface CursorHostPort {
         readonly fullTranscript?: boolean;
       },
     ): Promise<{
-      readonly tabs: readonly ProviderHostType<'persistedChatTab'>[];
+      readonly tabs: readonly CursorForkedTab[];
     }>;
     buildTranscriptForkPrompt(
-      tab: ProviderHostType<'persistedChatTab'>,
+      tab: CursorForkedTab,
       providerLabel: 'Cursor' | 'Copilot' | 'Google',
       userMessageId?: string,
     ): string;

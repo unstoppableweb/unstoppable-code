@@ -18,40 +18,23 @@ import { W5_RECORD_NAMESPACES } from './selector';
 
 export type { W5CommitLogFileStore, W5RecordPortTransport };
 
-/*
- * W6h0 (CAN-5554): the W5 store a CLI or headless built-in host writes
- * through once the selector routes (C1), over an injected record-port
- * transport, so this package needs no daemon client. It is W6g's image port
- * as Electron's daemon-backed store composes it: the host reads fresh images
- * from the authority's recovered position, never the local disk, applies its
- * decisions, and the daemon checks ownership as `daemon`, the fingerprints
- * and the revisions, then commits. Nothing here writes a W5 file.
- */
-
 export interface W5RoutedRecordStoreOptions {
   readonly transport: W5RecordPortTransport;
-  /** This host's W5 root; targets project onto it. */
   readonly root: string;
   readonly warn: (message: string, context: Record<string, unknown>) => void;
 }
 
 export interface W5RoutedRecordStore {
   readonly store: W5CommitLogFileStore;
-  /** Restores local admission's principal check. */
   close(): void;
 }
 
-/**
- * Opens the routed store and moves the W5 principal check from local
- * admission to the authority until `close`. Admission keeps its holds.
- */
 export function openW5RoutedRecordStore(
   options: W5RoutedRecordStoreOptions,
 ): ScopedW5RoutedRecordStore {
   return createScopedW5RoutedRecordStore(options);
 }
 
-/** Callback-scoped staging only; canonical ownership is still checked by the daemon and raw sinks. */
 export const admitRoutedW5Storage: W5StorageAdmission = (targets, operation) =>
   withStorageAuthorityAdmission(W5_RECORD_NAMESPACES, () =>
     withStorageAdmission(targets, operation),
@@ -78,7 +61,6 @@ function createRoutedStore(
     admit: (targets, operation) =>
       admission.run(() => withStorageAdmission(targets, operation)),
     admitWrite: (target, write) => admitStorageWrite(target, write),
-    // The authority checks ownership as `daemon`.
     assertWrite: () => undefined,
   });
   return store;
@@ -88,7 +70,6 @@ export interface ScopedW5RoutedRecordStore extends W5RoutedRecordStore {
   run<T>(operation: (store: W5CommitLogFileStore) => Promise<T>): Promise<T>;
 }
 
-/** No process-global routing. The owner must also retire its transport. */
 export function createScopedW5RoutedRecordStore(
   options: W5RoutedRecordStoreOptions,
 ): ScopedW5RoutedRecordStore {
@@ -105,7 +86,6 @@ export function createScopedW5RoutedRecordStore(
     listReservations: () => live(() => source.listReservations()),
     commit: (request) => live(() => source.commit(request)),
     reserve: (request) => live(() => source.reserve(request)),
-    // Cleanup facts may settle after stop, until the owner retires its transport.
     updateReservationDiagnostics: (request) =>
       source.updateReservationDiagnostics(request),
     releaseReservation: (id) => source.releaseReservation(id),

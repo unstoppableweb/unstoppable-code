@@ -15,8 +15,6 @@ interface DirectoryAclEntry {
 
 const MAX_DIRECTORY_BATCH_SIZE = 32;
 
-// Fixed JXA calls public SDK functions on inherited fds starting at 3; no pathname reaches it.
-// fstatx supplies identity and ACL together. The mode-valid bit rejects incomplete reads.
 const SCRIPT = String.raw`
 ObjC.import('Foundation');
 const bind = (name, ret, args) => ObjC.bindFunction(name, [ret, args]);
@@ -27,7 +25,6 @@ bind('filesec_free', 'void', ['void *']);
 bind('filesec_set_property', 'int', ['void *', 'int', 'unsigned long']);
 bind('filesec_query_property', 'int', ['void *', 'int', 'void *']);
 bind('filesec_get_property', 'int', ['void *', 'int', 'void *']);
-// x86_64 exports the legacy 32-bit-inode fstatx_np; fstatx64_np has the 64-bit layout and is absent on arm64.
 let fstatx = 'fstatx64_np';
 try { bind(fstatx, 'int', ['int', 'void *', 'void *']); } catch (e) { fstatx = 'fstatx_np'; bind(fstatx, 'int', ['int', 'void *', 'void *']); }
 bind('fchmodx_np', 'int', ['int', 'void *']);

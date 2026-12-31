@@ -6,21 +6,6 @@ import {
   readChatStorageDiscoveryIndex,
 } from './chat-storage-discovery';
 
-/**
- * Shared backfill answer to "has this user ever sent a chat message?", for
- * users who installed before a given signal existed.
- *
- * The activation notification campaigns use this memoized scan to backfill
- * installs predating first-task tracking.
- * Live sends latch through `latchFirstTaskSubmitted`, so the scan never needs
- * to rerun during this process.
- *
- * Only user-visible workspaces under `workspaces/` are scanned.
- * `app-workspaces/` (App Advisor, Code Review, Pipeline Editor) is excluded on
- * purpose: a Canopy-owned assistant turn is not the user starting work of
- * their own.
- */
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -39,7 +24,6 @@ async function chatFileHasUserMessage(filePath: string): Promise<boolean> {
         ),
     );
   } catch {
-    // A single unreadable or corrupt chat file must not abort the scan.
     return false;
   }
 }
@@ -50,10 +34,6 @@ export function hasEverSentChatMessage(): Promise<boolean> {
   userMessageScan ??= (async (): Promise<boolean> => {
     let workspaceIds: string[];
     try {
-      // `withFileTypes` matters: `workspaces/` also holds `index.json`, and
-      // without it every non-directory entry becomes a candidate workspace id
-      // whose `<entry>/chats` probe then fails — using a thrown ENOENT as
-      // control flow once per file.
       const entries = await readdir(getWorkspacesRootDir(), {
         withFileTypes: true,
       });
@@ -83,9 +63,7 @@ export function hasEverSentChatMessage(): Promise<boolean> {
             )
           )
             return true;
-        } catch {
-          // Preserve authority even when corrupt; continue with other scopes.
-        }
+        } catch {}
       }
       const chatsDir = join(getWorkspacesRootDir(), workspaceId, 'chats');
       let chatFiles: string[];
@@ -97,7 +75,6 @@ export function hasEverSentChatMessage(): Promise<boolean> {
       for (const chatFile of chatFiles) {
         if (!chatFile.endsWith('.json')) continue;
         if (canonicalScopes.has(chatFile.slice(0, -5))) continue;
-        // Short-circuit on the first hit: this only answers a yes/no.
         if (await chatFileHasUserMessage(join(chatsDir, chatFile))) return true;
       }
     }
@@ -106,10 +83,6 @@ export function hasEverSentChatMessage(): Promise<boolean> {
   return userMessageScan;
 }
 
-/**
- * Test-only: clears the memoized scan. Production never resets it — scanning
- * once per process is the point.
- */
 export function resetChatHistoryScanForTests(): void {
   userMessageScan = null;
 }

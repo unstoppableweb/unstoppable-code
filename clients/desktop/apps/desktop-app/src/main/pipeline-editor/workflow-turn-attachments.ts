@@ -1,35 +1,16 @@
-// In-memory delivery of workflow assistant attachments (workflow assistant
-// history plan, phase 01e4). A workflow scope's attachments are sealed
-// records; a turn names them by blob id, and the provider reads each one
-// through the turn-bound ReadWorkflowAttachment tool. Their bytes are opened
-// in memory for the tool result only and never written to disk.
-
 import { basename, resolve } from 'node:path';
 import type {
-  WorkflowAttachmentMetadata,
-  WorkflowAttachmentStore,
-} from './workflow-attachments';
+  WorkflowAttachmentReadResult,
+  WorkflowAttachmentRef,
+} from '@canopy/core-runtime/node/workflow/attachment-results';
+import type { WorkflowAttachmentStore } from './workflow-attachments';
 
-/** One sealed attachment a turn delivers, named by its blob id. */
-export interface WorkflowAttachmentRef {
-  readonly blobId: string;
-  readonly filename: string;
-  readonly mimeType: string;
-  readonly sizeBytes: number;
-}
+export {
+  workflowAttachmentNotice,
+  type WorkflowAttachmentReadResult,
+  type WorkflowAttachmentRef,
+} from '@canopy/core-runtime/node/workflow/attachment-results';
 
-export type WorkflowAttachmentReadResult =
-  | {
-      readonly ok: true;
-      readonly metadata: WorkflowAttachmentMetadata;
-      readonly bytes: Buffer;
-    }
-  | { readonly ok: false; readonly reason: 'not_attached' | 'unavailable' };
-
-/**
- * The attachments the turns of one workflow assistant chat delivered. Only a
- * blob a turn of this chat attached, in this chat's scope, is readable.
- */
 export interface WorkflowTurnAttachments {
   readonly scopeId: string;
   bindTurn(turnId: string, refs: readonly WorkflowAttachmentRef[]): void;
@@ -51,7 +32,6 @@ export function createWorkflowTurnAttachments(
   scopeId: string,
   store: WorkflowAttachmentStore,
 ): WorkflowTurnAttachments {
-  // Blob id to the turn that attached it.
   const originTurns = new Map<string, string>();
   return {
     scopeId,
@@ -73,11 +53,6 @@ export function createWorkflowTurnAttachments(
   };
 }
 
-/**
- * The refs of a turn's attachment paths. Each must be a sealed record of
- * this scope's store, as the attachment import returned it; anything else
- * refuses the turn rather than sending a path the provider can't open.
- */
 export async function resolveWorkflowAttachmentRefs(
   scopeId: string,
   paths: readonly string[],
@@ -106,27 +81,6 @@ export async function resolveWorkflowAttachmentRefs(
   return refs;
 }
 
-/** The prompt lines that name a turn's attachments for the provider. */
-export function workflowAttachmentNotice(
-  refs: readonly WorkflowAttachmentRef[],
-  toolName: string,
-): string {
-  return [
-    `Attached files. Read each one with ${toolName} and its blobId:`,
-    ...refs.map(
-      (ref) =>
-        `- ${ref.filename} (${ref.mimeType}, ${ref.sizeBytes} bytes): blobId ${ref.blobId}`,
-    ),
-  ].join('\n');
-}
-
-/**
- * The in-memory attachments a send delivers are bound to the session's own
- * runtime under the sending turn, so its tool reads only those. Both
- * supported harnesses call this from `sendMessage`. A send that carries
- * attachments to a runtime with no workflow binding, or without a turn id,
- * is refused: the provider would be told about files it can never read.
- */
 export function bindInMemoryAttachments(
   binding: WorkflowTurnAttachments | undefined,
   turnId: string | undefined,

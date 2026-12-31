@@ -50,19 +50,6 @@ import {
   type ArchiveLayout,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * CAN-9910 s20v2: `core.archive.execution.*`, the pipeline executions an
- * archived container captured, read-only over the archive Electron main
- * writes under this daemon's data root. A request names the container by
- * ids and a layout; the folder is derived here, never taken from the wire.
- * Every file is read through the bounded reader: no link at any component
- * from the data root down, contained by real path, opened without following
- * a link, refused with a second hard link, checked to be the file it
- * resolved to, and sized before any byte is buffered. Replies name files
- * relative to their execution's folder only; a run's cwd and target, plan
- * and task paths travel apart in `origin`, for display.
- */
-
 type Kind = 'invalid_argument' | 'not_found' | 'resource_exhausted';
 
 function refusal(
@@ -89,7 +76,6 @@ function isMissing(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
-/** The bounded reader's own refusals, without a path. */
 function readerRefusal(error: unknown): CanopyOperationError | null {
   if (!(error instanceof Error) || error instanceof CanopyOperationError)
     return null;
@@ -97,7 +83,6 @@ function readerRefusal(error: unknown): CanopyOperationError | null {
   if (error.message === 'too-large') return tooLarge();
   if (error.message === 'unsafe-path' || error.message === 'changed')
     return invalidPath();
-  // A link where a folder or file should be (O_NOFOLLOW).
   if (errnoCode(error) === 'ELOOP') return invalidPath();
   return null;
 }
@@ -158,7 +143,6 @@ function cancelled(): CanopyOperationError {
   });
 }
 
-/** `task`, with the bounded reader's refusals typed and nothing else changed. */
 async function typed<T>(task: () => Promise<T>): Promise<T> {
   try {
     return await task();
@@ -167,12 +151,10 @@ async function typed<T>(task: () => Promise<T>): Promise<T> {
   }
 }
 
-/** The executor's log name for a step (`getStepLogFilePath` in step-runner). */
 function sanitizePathSegment(value: string): string {
   return value.replace(/[^A-Za-z0-9._-]+/g, '_');
 }
 
-/** A step locator's log, relative to its execution's folder. */
 export function archivedStepLogRelativePath(
   locator: Extract<ArchiveExecutionLogLocator, { kind: 'step' }>,
   physicalJobId: string,
@@ -192,16 +174,13 @@ type ExecutionState = ReturnType<typeof parseExecutionStateText>;
 
 const SEPARATOR: '/' | '\\' = sep === '\\' ? '\\' : '/';
 
-/** The state as served: artifact paths archive-relative, origin apart. */
 export function toArchiveExecutionState(
   state: ExecutionState,
 ): ArchiveExecutionState {
   const record: Record<string, unknown> = Object.fromEntries(
     Object.entries(state),
   );
-  // The origin first: its paths are where the run happened, not artifacts.
   const { state: rest, origin } = splitArchiveExecutionOrigin(record);
-  // The executor's output-dir env names the run's own folder: empty on the wire.
   const portable = mapArchiveExecutionOutputDirEnv(
     mapArchiveExecutionArtifactPaths(
       rest,
@@ -244,11 +223,6 @@ export function toArchiveExecutionState(
   };
 }
 
-/**
- * At most `limit` tasks at once, the rest in arrival order. A waiting task
- * whose request ends (deadline, connection or lease closed) leaves the line
- * without running, so the caps bound the daemon's memory at `limit` reads.
- */
 export function createArchiveReadGate(
   limit: number,
 ): <T>(task: () => Promise<T>, signal: AbortSignal) => Promise<T> {
@@ -282,22 +256,14 @@ export function createArchiveReadGate(
 }
 
 export interface DaemonArchiveExecutionReadsOptions {
-  /** The canonical data root the daemon serves. */
   readonly dataRoot: string;
-  /** On Windows every access goes through the host's confined handles. */
   readonly windowsFs?: () => WindowsConfinedFs;
-  /** The clock the expiry check reads; `Date.now` by default. */
   readonly now?: () => number;
-  /** Per-file cap; 16 MiB by default. */
   readonly maxFileBytes?: number;
-  /** Execution list cap; 64 MiB by default. */
   readonly maxListBytes?: number;
-  /** Step log line cap; 200,000 by default. */
   readonly maxLogLines?: number;
 }
 
-/** Only a complete, top-level started_at counts. The prefix can end inside
- * a large snapshot, a quoted string or a nested step with its own start. */
 function startTimeInHead(head: Buffer): number {
   const text = head.toString('utf8');
   let depth = 0;
@@ -324,7 +290,6 @@ function logLines(bytes: Buffer): string[] {
   return lines;
 }
 
-/** Reads in flight at once; later ones wait. */
 const READS_IN_FLIGHT = 2;
 
 interface ContainerParams {
@@ -333,7 +298,6 @@ interface ContainerParams {
   readonly layout: ArchiveLayout;
 }
 
-/** `core.archive.execution.*`, read-only over the archive Electron main writes. */
 export function createDaemonArchiveExecutionReadsModule(
   options: DaemonArchiveExecutionReadsOptions,
 ): RuntimeModule {
@@ -346,8 +310,6 @@ export function createDaemonArchiveExecutionReadsModule(
   const windowsFs = options.windowsFs;
   type Folder = { readonly abs: string; readonly rel: string };
   type OpenedContainer = Folder & { readonly archivedAt: string };
-  // On Windows the absolute path is only for rehydrating persisted state.
-  // The addon walks from the root handle on every read and enumeration.
   const folder = async (rel: string): Promise<Folder> => ({
     abs: windowsFs ? join(root, rel) : await typed(() => safePath(root, rel)),
     rel,
@@ -390,7 +352,6 @@ export function createDaemonArchiveExecutionReadsModule(
     );
   };
 
-  /** The container's folder, by ids and layout only, once its manifest says it is live. */
   const openContainer = async (
     params: ContainerParams,
     signal: AbortSignal,
@@ -412,7 +373,6 @@ export function createDaemonArchiveExecutionReadsModule(
     let dir: Folder;
     let bytes: Buffer;
     try {
-      // No link anywhere from the data root to the container.
       dir = await folder(
         `${base}/${workspaceId}/archived-containers/${archiveId}`,
       );
@@ -424,8 +384,6 @@ export function createDaemonArchiveExecutionReadsModule(
           'full',
           budget,
         );
-      // Lock and unlock replace the manifest atomically. Retry an identity
-      // change once, with a fresh confined walk and the original deadline.
       bytes = (
         await typed(async () => {
           try {
@@ -439,7 +397,6 @@ export function createDaemonArchiveExecutionReadsModule(
       ).bytes;
     } catch (error) {
       if (isMissing(error)) throw containerNotFound(archiveId);
-      // A manifest too large to be one is no live container.
       if (
         error instanceof CanopyOperationError &&
         error.payload.code === 'core.archive.execution.tooLarge'
@@ -465,7 +422,6 @@ export function createDaemonArchiveExecutionReadsModule(
     return { ...dir, archivedAt: manifest.archivedAt };
   };
 
-  /** The executions folder, or null when the container keeps none. */
   const openExecutions = async (dir: Folder): Promise<Folder | null> => {
     try {
       return await folder(`${dir.rel}/pipeline-executions`);
@@ -480,7 +436,6 @@ export function createDaemonArchiveExecutionReadsModule(
     return executionId;
   };
 
-  /** One state's bytes, sized before they are read; null when none is stored. */
   const readStateBytes = async (
     executions: Folder,
     executionId: string,
@@ -505,11 +460,6 @@ export function createDaemonArchiveExecutionReadsModule(
     }
   };
 
-  /**
-   * The state, parsed by the executor's own parser after every recorded
-   * artifact path is first re-rooted under this execution's archived folder,
-   * so the parser's path checks never look outside the archive.
-   */
   const parseState = (
     bytes: Buffer,
     executions: Folder,
@@ -519,8 +469,6 @@ export function createDaemonArchiveExecutionReadsModule(
       const document: unknown = JSON.parse(bytes.toString('utf8'));
       if (typeof document !== 'object' || document === null)
         throw new Error('not a state');
-      // The origin is where the run happened, not an artifact: it is kept
-      // as recorded; host-only paths are left out, as on the wire.
       const { state: rest, origin } = splitArchiveExecutionOrigin(
         Object.fromEntries(Object.entries(document)),
       );
@@ -549,7 +497,6 @@ export function createDaemonArchiveExecutionReadsModule(
     }
   };
 
-  /** One state, sized before it is read; null when none is stored. */
   const readState = async (
     executions: Folder,
     executionId: string,
@@ -576,7 +523,6 @@ export function createDaemonArchiveExecutionReadsModule(
     return { state, executions };
   };
 
-  /** The execution's own output folder, or null when there is none. */
   const openOutput = async (
     executions: Folder,
     executionId: string,
@@ -592,8 +538,6 @@ export function createDaemonArchiveExecutionReadsModule(
   const queries: CanopyDispatcherHandlerMap<
     typeof CORE_ARCHIVE_EXECUTION_QUERY_DEFINITIONS
   > = {
-    // CAN-9908: regular non-dotfile attachments inside <container>/attachments/,
-    // newest first, without exposing host paths on the wire.
     'core.archive.attachment.list': async (params, { signal }) => {
       const container = await openContainer(params, signal);
       signal.throwIfAborted();
@@ -704,7 +648,6 @@ export function createDaemonArchiveExecutionReadsModule(
         });
       }
 
-      // Verify the attachments folder was not swapped or unlinked mid-listing.
       let rechecked: string;
       try {
         rechecked = await typed(() => safePath(root, attachmentsDir.rel));
@@ -770,13 +713,10 @@ export function createDaemonArchiveExecutionReadsModule(
           if (isMissing(error)) continue;
           throw error;
         }
-        // One huge run never hides the others: it is left out alone.
         if (size > maxFileBytes)
           omitted.push({ executionId, reason: 'tooLarge' });
         else candidates.push({ executionId, size });
       }
-      // The ordering pass can spend at most 1/16 of this same budget.
-      // An unknown start (outside the prefix) sorts last, by id.
       const prefixes = new Map<string, BoundedWindow>();
       const order = new Map<string, number>();
       if (
@@ -828,11 +768,7 @@ export function createDaemonArchiveExecutionReadsModule(
         }
         let bytes: Buffer | null;
         try {
-          // Capped at what the list has left, so a state that grew since it
-          // was sized can't take the list past its cap.
           if (prefix) {
-            // Reopen through confinement, including for a zero-byte suffix,
-            // so replacement or mutation never splices two different states.
             const suffix = await read(
               `${executions.rel}/${executionId}.json`,
               remaining,
@@ -872,7 +808,6 @@ export function createDaemonArchiveExecutionReadsModule(
         if (bytes === null) continue;
         try {
           const state = parseState(bytes, executions, executionId);
-          // A state the summary or the wire can't carry is left out alone.
           summarizeExecutionStates([state]);
           if (
             !ArchiveExecutionStateSchema.safeParse(
@@ -888,7 +823,6 @@ export function createDaemonArchiveExecutionReadsModule(
       const entries = summarizeExecutionStates(states);
       return {
         pathForm: 'archiveRelative',
-        // Newest first, as the executor orders its summaries.
         states: entries.map((entry) => toArchiveExecutionState(entry.state)),
         omitted,
       };
@@ -916,7 +850,6 @@ export function createDaemonArchiveExecutionReadsModule(
       if (output === null) throw reportNotFound();
       try {
         if (params.kind === 'json') {
-          // Structured: refused over the cap, never cut.
           const { bytes } = await typed(() =>
             read(`${output.rel}/${relativePath}`, maxFileBytes, signal, 'full'),
           );
@@ -929,7 +862,6 @@ export function createDaemonArchiveExecutionReadsModule(
         const { bytes, truncated } = await typed(() =>
           read(`${output.rel}/${relativePath}`, maxFileBytes, signal, 'tail'),
         );
-        // A tail starts at a character, never inside one.
         let start = 0;
         if (truncated)
           while (start < bytes.length && (bytes[start] & 0xc0) === 0x80)
@@ -953,8 +885,6 @@ export function createDaemonArchiveExecutionReadsModule(
       if (executions === null) return { lines: [], truncated: false };
       const { locator } = params;
       let relativePath: string;
-      // The state names the logs a run wrote. One that is gone, too large or
-      // unreadable names none: only logs/ is read, as by the step's name.
       let state: ExecutionState | undefined;
       try {
         state = (await readState(executions, executionId, signal)) ?? undefined;
@@ -970,8 +900,6 @@ export function createDaemonArchiveExecutionReadsModule(
       }
       if (locator.kind === 'relativePath') {
         if (!validRelativePath(locator.relativePath)) throw invalidPath();
-        // Only a log or transcript the run recorded, or one under logs/:
-        // never another file of the execution's folder.
         const recorded = new Set<string>();
         if (state)
           mapArchiveExecutionArtifactPaths(
@@ -993,7 +921,6 @@ export function createDaemonArchiveExecutionReadsModule(
           throw invalidPath();
         relativePath = locator.relativePath;
       } else {
-        // Where a migrated job's artifacts were written, as main read it.
         const artifact =
           state?.job_definitions[locator.jobId]?.artifact_locator;
         relativePath = archivedStepLogRelativePath(
@@ -1013,8 +940,6 @@ export function createDaemonArchiveExecutionReadsModule(
             'head',
           ),
         );
-        // Keep the first complete UTF-8 characters, including a partial
-        // final line. Count original bytes before normalizing CRLF.
         let end = Math.min(head.length, maxFileBytes);
         while (end > 0 && end < head.length && (head[end] & 0xc0) === 0x80)
           end--;
@@ -1036,8 +961,6 @@ export function createDaemonArchiveExecutionReadsModule(
         throw error;
       }
     },
-    // CAN-9910 S-AP: the container's captured plans, as main always read
-    // them: a missing or damaged capture (any plan unreadable) has none.
     'core.archive.plan.list': async (params, { signal }) => {
       const dir = await openContainer(params, signal);
       let bytes: Buffer;
@@ -1065,9 +988,9 @@ export function createDaemonArchiveExecutionReadsModule(
           : undefined;
       if (!Array.isArray(stored)) return { plans: [] };
       const plans: unknown[] = stored;
-      if (!plans.every(isTrackedPlanData)) return { plans: [] };
       return {
-        plans: [...plans]
+        plans: plans
+          .filter(isTrackedPlanData)
           .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
           .map((plan) => Object.fromEntries(Object.entries(plan))),
       };
@@ -1082,8 +1005,6 @@ export function createDaemonArchiveExecutionReadsModule(
         try {
           return await handler(params, context);
         } catch (error) {
-          // Typed refusals and the request's own end pass as they are; any
-          // other failure is one fixed error with no host detail.
           if (error instanceof CanopyOperationError || context.signal.aborted)
             throw error;
           throw new CanopyOperationError({
@@ -1129,7 +1050,6 @@ export function createDaemonArchiveExecutionReadsModule(
   });
 }
 
-/** The manifest's recorded worktree reads as main's reader accepts it. */
 function hasValidOriginalWorktree(
   workspaceId: string,
   originalWorktree: unknown,

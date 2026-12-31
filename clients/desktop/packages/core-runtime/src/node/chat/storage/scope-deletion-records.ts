@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readdir, readFile, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import {
   evaluateDaemonStorageWrite,
@@ -10,26 +9,10 @@ import {
   renameWithRetry,
   WINDOWS_RENAME_ATTEMPTS,
 } from '../delegation/private-storage';
+import { confinedFsAt, type ConfinedFs } from './confined-fs';
 
-/** The host OS the daemon passes in; core-runtime reads no platform itself. */
 export type ScopeDeletionRecordsOperatingSystem = string | null;
 
-/*
- * CAN-9908 fix round 1 (S-I1, S-I2): the durable record of a chat scope
- * wipe core-daemon has started; only the daemon chat host
- * (apps/core-daemon/src/chat-host-scope.ts) calls these. A
- * `core.chat.scope.deletion.complete` with
- * `wipe` writes it before it removes anything, bound to the exact storage
- * identity its fence froze, and removes it once the wipe applied or was
- * refused before removing anything. A record left behind (the daemon died
- * mid-wipe, or the wipe failed after it began removing chats) is replayed
- * by the next started chat host before it serves another scope fence: the
- * scope is wiped again under a storage fence if it still resolves to that
- * same storage, and the record is dropped otherwise, so a later scope that
- * reuses the ids is never touched.
- */
-
-/** The ownership row of the records (storage-ownership.yaml). */
 export const CHAT_SCOPE_DELETION_RECORDS_NAMESPACE =
   'chat_scope_deletion_records';
 
@@ -38,7 +21,6 @@ const RECORDS_DIRECTORY = 'chat-scope-deletions';
 export interface ChatScopeDeletionRecord {
   readonly version: 1;
   readonly scope: { readonly projectId: string; readonly worktreeId: string };
-  /** The storage the wipe's fence froze (`chatScopeStorageIdentity`). */
   readonly storageIdentity: string;
   readonly recordedAt: string;
 }
@@ -67,12 +49,6 @@ function isRecord(value: unknown): value is ChatScopeDeletionRecord {
   );
 }
 
-/**
- * Whether the daemon writes the records under `ownership`. Rows that name
- * no records row at all (a host composed with partial test rows) keep no
- * records; any other refusal throws, so a wipe never starts without its
- * record where the row exists.
- */
 function admitWrite(ownership: readonly StorageOwnershipRow[]): boolean {
   const decision = evaluateDaemonStorageWrite(
     CHAT_SCOPE_DELETION_RECORDS_NAMESPACE,
@@ -88,12 +64,12 @@ function admitWrite(ownership: readonly StorageOwnershipRow[]): boolean {
 }
 
 async function syncFolder(
+  files: ConfinedFs,
   path: string,
   os: ScopeDeletionRecordsOperatingSystem,
 ): Promise<void> {
-  // Windows cannot open a folder to flush it.
   if (os === 'win32') return;
-  const folder = await open(path, 'r');
+  const folder = await files.open(path, 'r');
   try {
     await folder.sync();
   } finally {
@@ -101,7 +77,6 @@ async function syncFolder(
   }
 }
 
-/** Writes the record durably (a synced sibling renamed into place). */
 export async function writeChatScopeDeletionRecord(
   dataRoot: string,
   ownership: readonly StorageOwnershipRow[],
@@ -112,7 +87,8 @@ export async function writeChatScopeDeletionRecord(
 ): Promise<void> {
   if (!admitWrite(ownership)) return;
   const filePath = recordPath(dataRoot, storageIdentity);
-  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+  const files = confinedFsAt(dataRoot);
+  await files.mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
   const record: ChatScopeDeletionRecord = {
     version: 1,
     scope: { projectId: scope.projectId, worktreeId: scope.worktreeId },
@@ -124,7 +100,7 @@ export async function writeChatScopeDeletionRecord(
     `.${basename(filePath)}.${randomUUID()}.tmp`,
   );
   try {
-    const file = await open(temp, 'wx', 0o600);
+    const file = await files.open(temp, 'wx', 0o600);
     try {
       await file.writeFile(`${JSON.stringify(record)}\n`, 'utf8');
       await file.sync();
@@ -135,39 +111,34 @@ export async function writeChatScopeDeletionRecord(
       temp,
       filePath,
       os === 'win32' ? WINDOWS_RENAME_ATTEMPTS : 1,
+      files.rename,
     );
   } catch (error) {
-    await rm(temp, { force: true });
+    await files.rm(temp, { force: true });
     throw error;
   }
-  await syncFolder(dirname(filePath), os);
+  await syncFolder(files, dirname(filePath), os);
 }
 
-/** Removes the record of `storageIdentity`; a missing one is fine. */
 export async function removeChatScopeDeletionRecord(
   dataRoot: string,
   ownership: readonly StorageOwnershipRow[],
   storageIdentity: string,
 ): Promise<void> {
   if (!admitWrite(ownership)) return;
-  await rm(recordPath(dataRoot, storageIdentity), { force: true });
+  await confinedFsAt(dataRoot).rm(recordPath(dataRoot, storageIdentity), {
+    force: true,
+  });
 }
 
-/**
- * CAN-9908 fix round 3b (sec m1): a record file read as one of three
- * things. A file gone meanwhile is `undefined` (settled). A file that is not
- * a record (damaged JSON, another shape, a name that does not match its
- * storage) is `undefined` too, left for an operator and never replayed.
- * Any other read failure throws, so a caller never takes an unreadable
- * record for a settled one.
- */
 async function readRecordFile(
+  files: ConfinedFs,
   path: string,
   name: string,
 ): Promise<ChatScopeDeletionRecord | undefined> {
   let text: string;
   try {
-    text = await readFile(path, 'utf8');
+    text = await files.readFile(path, 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
@@ -176,7 +147,6 @@ async function readRecordFile(
   try {
     parsed = JSON.parse(text);
   } catch {
-    // Not a record: left for an operator, never replayed.
     return undefined;
   }
   if (!isRecord(parsed)) return undefined;
@@ -184,31 +154,26 @@ async function readRecordFile(
   return expected === name ? parsed : undefined;
 }
 
-/**
- * CAN-9908 fix round 3b (I1): the record of `storageIdentity` as it is now,
- * or `undefined` when there is none. A read failure throws.
- */
 export async function readChatScopeDeletionRecord(
   dataRoot: string,
   storageIdentity: string,
 ): Promise<ChatScopeDeletionRecord | undefined> {
   const path = recordPath(dataRoot, storageIdentity);
-  const record = await readRecordFile(path, basename(path));
+  const record = await readRecordFile(
+    confinedFsAt(dataRoot),
+    path,
+    basename(path),
+  );
   return record?.storageIdentity === storageIdentity ? record : undefined;
 }
 
-/**
- * Every readable record, oldest first. A file that is not a record (a
- * temporary sibling, damaged JSON) is skipped and left as it is; a folder or
- * record that cannot be read throws (CAN-9908 fix round 3b, sec m1), so the
- * caller keeps chat writes closed rather than miss a pending wipe.
- */
 export async function readChatScopeDeletionRecords(
   dataRoot: string,
 ): Promise<ChatScopeDeletionRecord[]> {
+  const files = confinedFsAt(dataRoot);
   let names: string[];
   try {
-    names = await readdir(recordsDirectory(dataRoot));
+    names = await files.readdir(recordsDirectory(dataRoot));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw error;
@@ -217,6 +182,7 @@ export async function readChatScopeDeletionRecords(
   for (const name of names) {
     if (!/^[0-9a-f]{64}\.json$/.test(name)) continue;
     const record = await readRecordFile(
+      files,
       join(recordsDirectory(dataRoot), name),
       name,
     );

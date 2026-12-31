@@ -4,21 +4,12 @@ import type {
   AgentAuditStatus,
 } from '@canopy/desktop-shared/types';
 
-/*
- * The seam between the audit stream and its readers in main (the cost index).
- * Observability calls these; it never imports a reader. A reader registers
- * once at startup. Nothing here carries entry content: listeners get IDs and
- * status only.
- */
-
-/** The file a reader consumed. `ino` is absent when the platform reports none. */
 export interface AuditDayFileIdentity {
   readonly size: number;
   readonly mtimeMs: number;
   readonly ino?: number;
 }
 
-/** An inode of 0 is no identity: some filesystems report it for every file. */
 export function sameAuditDayFileIdentity(
   left: AuditDayFileIdentity,
   right: AuditDayFileIdentity,
@@ -31,25 +22,10 @@ export function sameAuditDayFileIdentity(
   );
 }
 
-/**
- * Asked before an audit day file is deleted by retention. The guard catches
- * its reader up on the file, then resolves with the identity of the file it
- * consumed completely, or null when it has not. Retention deletes the file
- * only while it still has that identity, so a line appended after the check
- * is kept. `dayFilename` is the file's name, such as `2026-10-08.jsonl`.
- *
- * A reader must register before observability initializes: its first prune
- * runs during initialization, and with no guard registered a due file is
- * deleted unread.
- */
 export type AuditDayPruneGuard = (
   dayFilename: string,
 ) => Promise<AuditDayFileIdentity | null>;
 
-/**
- * `verified` is the identity the reader consumed; the file may be deleted
- * only while it still matches. Without it the file is deleted as it is.
- */
 export type AuditDayPruneDecision =
   | { readonly prune: false }
   | { readonly prune: true; readonly verified?: AuditDayFileIdentity };
@@ -60,18 +36,9 @@ export function setAuditDayPruneGuard(guard: AuditDayPruneGuard | null): void {
   pruneGuard = guard;
 }
 
-/**
- * Whether retention may delete the day file now. The guard is always asked
- * first, so a reader gets its catch-up attempt however old the file is. A
- * file the guard refuses, or whose guard throws, is kept until it is
- * `retentionDays` past its own cutoff: a reader that never catches up cannot
- * keep audit data forever, and what it missed is lost with the file.
- */
 export async function mayPruneAuditDayFile(options: {
   readonly dayFilename: string;
-  /** Start of the day the file covers, in epoch milliseconds. */
   readonly fileDayTime: number;
-  /** Files older than this are due for deletion. */
   readonly cutoffTime: number;
   readonly retentionDays: number;
 }): Promise<AuditDayPruneDecision> {
@@ -90,13 +57,8 @@ export async function mayPruneAuditDayFile(options: {
     : { prune: false };
 }
 
-/**
- * Why an entry that is still running was queued again. `subagent_ended`: one
- * of the turn's subagents finished, and the entry now carries its usage.
- */
 export type AuditEntryEnqueueCause = 'subagent_ended';
 
-/** What a listener learns about an audit entry that was just queued. */
 export interface AuditEntryEnqueuedEvent {
   readonly eventType: AgentAuditEventType;
   readonly status: AgentAuditStatus;
@@ -113,7 +75,6 @@ export type AuditEntryEnqueuedListener = (
 
 const enqueuedListeners = new Set<AuditEntryEnqueuedListener>();
 
-/** Subscribes to queued audit entries. Returns the unsubscribe function. */
 export function onAuditEntryEnqueued(
   listener: AuditEntryEnqueuedListener,
 ): () => void {
@@ -123,7 +84,6 @@ export function onAuditEntryEnqueued(
   };
 }
 
-/** Called by observability for every entry it queues for the audit stream. */
 export function notifyAuditEntryEnqueued(
   entry: AgentAuditEntry,
   cause?: AuditEntryEnqueueCause,
@@ -143,14 +103,6 @@ export function notifyAuditEntryEnqueued(
   enqueuedListeners.forEach((listener): void => {
     try {
       listener(event);
-    } catch {
-      // A reader's failure must never affect audit recording.
-    }
+    } catch {}
   });
-}
-
-/** Test-only: drop the guard and every listener. */
-export function resetAuditStreamHooksForTest(): void {
-  pruneGuard = null;
-  enqueuedListeners.clear();
 }

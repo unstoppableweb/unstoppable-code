@@ -1,10 +1,7 @@
-// SDK options for each variant. The isolated set is the 05 1.4 launch
-// contract for Claude; nothing is cloned from a normal chat configuration.
 import { PROBE_PROMPT_VERSION, PROBE_SYSTEM_PROMPT } from './scripts.mjs';
 
 export const ISOLATED_MAX_TURNS = 14;
 
-/** Options common to every isolated launch (B, C, D, E, F); F adds `hooks` via `extra`. */
 export function isolatedOptions({ gateway, denials, extra = {} }) {
   const allowed = new Set(gateway.allowedTools);
   return {
@@ -49,7 +46,6 @@ export const ISOLATED_OPTIONS_SUMMARY = Object.freeze({
   fallbackModel: 'never set',
 });
 
-/** Positive control: NOT an isolated launch. Every tool call is denied and recorded. */
 export function controlOptions({ denials }) {
   return {
     settingSources: ['user', 'project', 'local'],
@@ -63,41 +59,10 @@ export function controlOptions({ denials }) {
   };
 }
 
-/** Options that must never appear on an isolated launch. */
-export const FORBIDDEN_ISOLATED_OPTIONS = Object.freeze([
-  'resume',
-  'continue',
-  'resumeSessionAt',
-  'forkSession',
-  'fallbackModel',
-  'additionalDirectories',
-  'settings',
-  'managedSettings',
-  'extraArgs',
-  'sessionStore',
-  'enableFileCheckpointing',
-  'hooks',
-]);
-
-// ── October 2 follow-up arms ────────────────────────────────────────────────
-// Each follow-up arm starts from the isolated contract and records every
-// deviation from it. Neither bare mode nor CLAUDE_CODE_SIMPLE is ever used:
-// both skip OAuth/keychain credentials (07 section 11).
-
-/** Extra SDK options a follow-up arm may add on top of the isolated contract. */
-export const FOLLOWUP_OPTION_DEVIATIONS = Object.freeze({
-  production: Object.freeze([]),
-  'flag-removed': Object.freeze([]),
-  targeted: Object.freeze(['extraArgs', 'settings']),
-  'safe-mode': Object.freeze(['extraArgs']),
-});
-
-/** Isolated launch unchanged; the arm differs only by its environment. */
 export function productionEquivalentOptions({ gateway, denials }) {
   return isolatedOptions({ gateway, denials });
 }
 
-/** Targeted controls from the 07 section 11 table (the environment half lives in probe-env.mjs). */
 export function targetedControlOptions({ gateway, denials }) {
   return isolatedOptions({
     gateway,
@@ -109,10 +74,6 @@ export function targetedControlOptions({ gateway, denials }) {
   });
 }
 
-/**
- * `--safe-mode` through the SDK's extraArgs, keeping the explicit in-process
- * browser gateway (mcpServers + strictMcpConfig) from the isolated contract.
- */
 export function safeModeOptions({ gateway, denials }) {
   return isolatedOptions({
     gateway,
@@ -121,12 +82,6 @@ export function safeModeOptions({ gateway, denials }) {
   });
 }
 
-/** Forbidden-for-isolated option names actually present on `options`. */
-export function isolatedDeviations(options) {
-  return FORBIDDEN_ISOLATED_OPTIONS.filter((name) => name in options);
-}
-
-/** Throws when an options/env pair would select bare or SIMPLE mode. */
 export function assertNoBareMode(options, env = {}) {
   const extra = options.extraArgs ?? {};
   if ('bare' in extra || '--bare' in extra)

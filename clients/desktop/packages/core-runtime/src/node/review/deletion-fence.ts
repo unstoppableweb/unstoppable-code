@@ -1,11 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-/*
- * The code-review deletion fence (CAN-9910 C1, lifted from Electron main
- * unchanged): review mutations run as tasks per worktree, and a worktree
- * deletion stops new ones and drains the rest. The host pins its storage
- * identity around each task and supplies the namespace admission notes.
- */
 export interface CodeReviewDeletionFencePorts {
   withStorageIdentity<T>(operation: () => Promise<T>): Promise<T>;
   waitForQualification(): Promise<void>;
@@ -108,16 +102,3 @@ export function isCodeReviewScopeStopped(
 ): boolean {
   return stoppedScopes.has(scopeKey(projectId, worktreeId));
 }
-
-export const __testing = {
-  reset(): void {
-    stoppedScopes.clear();
-    activeTasks.clear();
-  },
-  async idle(projectId: string, worktreeId: string): Promise<void> {
-    const key = scopeKey(projectId, worktreeId);
-    while (activeTasks.get(key)?.size) {
-      await Promise.allSettled(Array.from(activeTasks.get(key) ?? []));
-    }
-  },
-};

@@ -14,22 +14,12 @@ import {
   REPLAY_MASK_CLASS,
 } from '@canopy/ui-shared/lib/replay-privacy';
 
-/**
- * Set up one of the account's cloud projects on this computer (CAN-5192):
- * the list of projects from the user's other computers, then the repositories
- * to clone and where. Presentational: the host reads the catalog and the
- * project's repositories, runs the setup and reports its progress. Nothing is
- * cloned until the user picks Set up, and only the repositories they kept.
- */
-
 export interface CloudProjectSetupListEntry {
   readonly projectId: string;
   readonly name: string;
   readonly repositoryCount: number;
   readonly state: 'available' | 'setting-up' | 'here' | 'needs-attention';
-  /** Repositories added on another computer that this one has not taken. */
   readonly offeredRepositoryCount: number;
-  /** Why a setup here stopped; set only with `needs-attention`. */
   readonly errorCode?: CloudProjectSetupErrorCode;
 }
 
@@ -64,10 +54,6 @@ export type CloudProjectSetupErrorCode =
   | 'completion-pending'
   | 'setup-failed';
 
-/**
- * The setup in flight: the repository being cloned, or null once every
- * clone is done and the setup is finishing.
- */
 export interface CloudProjectSetupProgressLine {
   readonly repository: {
     readonly name: string;
@@ -94,7 +80,6 @@ export type CloudProjectSetupPanelState =
       readonly selectedIds: readonly string[];
       readonly destinationRoot: string | null;
       readonly busy: boolean;
-      /** The setup in flight, shown as one line such as `Cloning api (1 of 2)…`. */
       readonly progress: CloudProjectSetupProgressLine | null;
       readonly error: CloudProjectSetupErrorCode | null;
     };
@@ -116,7 +101,6 @@ function repositories(count: number): string {
   return `${count} ${count === 1 ? 'repository' : 'repositories'}`;
 }
 
-/** Why the list cannot be shown right now. */
 export function cloudProjectSetupUnavailableMessage(
   reason: CloudProjectSetupUnavailableReason,
 ): string {
@@ -134,7 +118,6 @@ export function cloudProjectSetupUnavailableMessage(
   }
 }
 
-/** The sentence under the form for a setup that did not finish. */
 export function cloudProjectSetupErrorMessage(
   code: CloudProjectSetupErrorCode,
   projectName: string,
@@ -330,10 +313,6 @@ export function CloudProjectSetupPanel({
       />
     );
   const selected = new Set(state.selectedIds);
-  // A project root is always cloned, so its row carries the selection on its
-  // own. With none kept, there is nothing to set up: Set up is off and the
-  // panel asks for a repository instead of letting the user press it and read
-  // a failure (CAN-5192 round 6).
   const nothingSelected = !state.repositories.some(
     (repository) => repository.root || selected.has(repository.repositoryId),
   );
@@ -365,7 +344,6 @@ export function CloudProjectSetupPanel({
                   <span className={`block truncate ${REPLAY_MASK_CLASS}`}>
                     {repository.name}
                   </span>
-                  {/* `host/owner/name` names the account and its private repository. */}
                   <span
                     className={`block truncate text-xs fg-secondary ${REPLAY_BLOCK_CLASS}`}
                   >
@@ -377,9 +355,6 @@ export function CloudProjectSetupPanel({
           ))}
         </ChoiceList>
       </div>
-      {/* The button is named by the label and the path, not a `<label for>`:
-          that would drop the path from its name and open the folder picker
-          when the label is clicked. */}
       <FormField label="Destination folder" labelId={DESTINATION_LABEL_ID}>
         <Button
           id="cloud-project-setup-destination"
@@ -392,7 +367,6 @@ export function CloudProjectSetupPanel({
           className="w-full"
         >
           <Inline as="span" justify="between" className="w-full min-w-0">
-            {/* A local path names the user's account folder; its tooltip too. */}
             <span
               id={DESTINATION_PATH_ID}
               className={`min-w-0 truncate font-mono ${state.destinationRoot === null ? '' : REPLAY_BLOCK_CLASS}`}
@@ -421,8 +395,6 @@ export function CloudProjectSetupPanel({
       {notice !== null ? (
         <Notice
           errorSource="cloud-project-setup-error"
-          // What to choose next, not a failure: a hint carries no alert and
-          // records no surfaced error.
           intent={
             notice === 'completion-pending' || notice === 'invalid-selection'
               ? 'neutral'

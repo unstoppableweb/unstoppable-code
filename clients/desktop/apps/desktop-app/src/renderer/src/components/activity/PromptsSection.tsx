@@ -1,10 +1,3 @@
-/**
- * Prompts activity card — workspace-global reusable prompt snippets with
- * branch-origin badges. An @-mention of a prompt is EXPANDED into the
- * outgoing message at send time (unlike notes/attachments, which stay
- * file-reference pills). Available on both the Code worktree and Cowork
- * activity rails.
- */
 import type { JSX } from 'react';
 import { EditBigIcon } from '@canopy/ui-shared/icons/AppIcons';
 import type { ActivitySectionRenderProps } from './activity-sections';

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { SharedArtifactsClient } from '@canopy/app-core';
 import type {
+  AnySharedArtifact,
   SharedArtifact,
   SharedArtifactListParams,
 } from '@canopy/protocol/canopy-core';
@@ -14,24 +15,26 @@ export type SharedArtifactListQuery = Pick<
   'view' | 'organizationId'
 >;
 
-export interface SharedArtifactListState {
+export interface SharedArtifactListState<
+  T extends { readonly id: string } = SharedArtifact,
+> {
   readonly status: 'unavailable' | 'loading' | 'ready' | 'failed';
-  readonly artifacts: readonly SharedArtifact[];
+  readonly artifacts: readonly T[];
   readonly nextCursor: string | null;
-  /** A first-page failure; the list shows the error state. */
   readonly failure: SharedArtifactFailure | null;
   readonly loadingMore: boolean;
-  /** A failed "Load more"; the rows already shown stay. */
   readonly loadMoreFailure: SharedArtifactFailure | null;
 }
 
-export interface UseSharedArtifactListResult {
-  readonly state: SharedArtifactListState;
+export interface UseSharedArtifactListResult<
+  T extends { readonly id: string } = SharedArtifact,
+> {
+  readonly state: SharedArtifactListState<T>;
   readonly loadMore: () => void;
   readonly retry: () => void;
 }
 
-const UNAVAILABLE: SharedArtifactListState = {
+const UNAVAILABLE: SharedArtifactListState<never> = {
   status: 'unavailable',
   artifacts: [],
   nextCursor: null,
@@ -40,22 +43,48 @@ const UNAVAILABLE: SharedArtifactListState = {
   loadMoreFailure: null,
 };
 
-const LOADING: SharedArtifactListState = {
+const LOADING: SharedArtifactListState<never> = {
   ...UNAVAILABLE,
   status: 'loading',
 };
 
-/**
- * Cursor paging over `core.sharedArtifact.list` (CAN-8017). Changing the
- * view or organization starts over and drops a page still in flight for the
- * previous query.
- */
+type ListPage<T> = (
+  client: SharedArtifactsClient,
+  params: SharedArtifactListParams,
+) => Promise<{
+  readonly artifacts: readonly T[];
+  readonly nextCursor: string | null;
+}>;
+
+const STATIC_PAGE: ListPage<SharedArtifact> = (client, params) =>
+  client.list(params);
+
+const ANY_PAGE: ListPage<AnySharedArtifact> = (client, params) =>
+  client.live === undefined
+    ? client.list(params)
+    : client.live.list({ ...params, includeLive: true });
+
 export function useSharedArtifactList(
   client: SharedArtifactsClient | null,
   query: SharedArtifactListQuery,
 ): UseSharedArtifactListResult {
+  return usePagedArtifacts(client, query, STATIC_PAGE);
+}
+
+export function useAnySharedArtifactList(
+  client: SharedArtifactsClient | null,
+  query: SharedArtifactListQuery,
+): UseSharedArtifactListResult<AnySharedArtifact> {
+  return usePagedArtifacts(client, query, ANY_PAGE);
+}
+
+function usePagedArtifacts<T extends { readonly id: string }>(
+  client: SharedArtifactsClient | null,
+  query: SharedArtifactListQuery,
+  page: ListPage<T>,
+): UseSharedArtifactListResult<T> {
   const { view, organizationId } = query;
-  const [state, setState] = useState<SharedArtifactListState>(
+  const [state, setState] = useState<SharedArtifactListState<T>>(
     client === null ? UNAVAILABLE : LOADING,
   );
   const [attempt, setAttempt] = useState(0);
@@ -80,7 +109,7 @@ export function useSharedArtifactList(
       return undefined;
     }
     setState(LOADING);
-    client.list(params()).then(
+    page(client, params()).then(
       (result) => {
         if (generation !== generationRef.current) return;
         setState({
@@ -102,7 +131,7 @@ export function useSharedArtifactList(
     return (): void => {
       generationRef.current += 1;
     };
-  }, [attempt, client, params]);
+  }, [attempt, client, page, params]);
 
   const loadMore = useCallback((): void => {
     const current = stateRef.current;
@@ -114,22 +143,18 @@ export function useSharedArtifactList(
     )
       return;
     const generation = generationRef.current;
-    // Set the ref now, so a second call before the next render sees the
-    // page in flight and doesn't fetch the same cursor again.
-    const pending: SharedArtifactListState = {
+    const pending: SharedArtifactListState<T> = {
       ...current,
       loadingMore: true,
       loadMoreFailure: null,
     };
     stateRef.current = pending;
     setState(pending);
-    client.list(params(current.nextCursor)).then(
+    page(client, params(current.nextCursor)).then(
       (result) => {
         if (generation !== generationRef.current) return;
         setState((latest) => ({
           ...latest,
-          // A page can repeat a row that moved between reads (CAN-8018):
-          // keep the first occurrence of each id.
           artifacts: appendUniqueArtifacts(latest.artifacts, result.artifacts),
           nextCursor: result.nextCursor,
           loadingMore: false,
@@ -144,17 +169,17 @@ export function useSharedArtifactList(
         }));
       },
     );
-  }, [client, params]);
+  }, [client, page, params]);
 
   const retry = useCallback((): void => setAttempt((value) => value + 1), []);
 
   return { state, loadMore, retry };
 }
 
-function appendUniqueArtifacts(
-  current: readonly SharedArtifact[],
-  page: readonly SharedArtifact[],
-): readonly SharedArtifact[] {
+function appendUniqueArtifacts<T extends { readonly id: string }>(
+  current: readonly T[],
+  page: readonly T[],
+): readonly T[] {
   const seen = new Set(current.map((artifact) => artifact.id));
   const added = page.filter((artifact) => {
     if (seen.has(artifact.id)) return false;

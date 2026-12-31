@@ -14,13 +14,8 @@ import type { PipelineTaskChoice } from '@canopy/ui-app/workflows';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { getWorktreeBranchDisplayName } from './worktreeDisplayName';
 
-/**
- * The least time between Work Entry reads that stale notices ask for: chat
- * activity marks the session stale often.
- */
 const REREAD_GAP_MS = 1000;
 
-/** A code project's tasks: its worktrees, by the name the sidebar shows. */
 export function worktreeTaskChoices(
   worktrees: readonly WorktreeData[],
 ): PipelineTaskChoice[] {
@@ -35,7 +30,6 @@ export function worktreeTaskChoices(
   });
 }
 
-/** A Cowork project's or a Bot's tasks: its Work Entries. */
 export async function workEntryTaskChoices(
   projectId: string,
 ): Promise<PipelineTaskChoice[]> {
@@ -46,11 +40,6 @@ export async function workEntryTaskChoices(
   }));
 }
 
-/**
- * A Bot's tasks with its Primary chat first (CAN-10659): a schedule's send
- * step takes the Bot's {@link BOT_PRIMARY_SCOPE_ID} scope as its task and
- * posts into the current Primary, so that value reads as "Primary chat".
- */
 export function withBotPrimaryTaskChoice(
   choices: readonly PipelineTaskChoice[],
 ): PipelineTaskChoice[] {
@@ -63,12 +52,6 @@ export function withBotPrimaryTaskChoice(
   ];
 }
 
-/**
- * The project a task input's tasks belong to, from the place its steps post
- * to and the values the form holds now: a project's own id, or a Bot's
- * project. `null` when it isn't known yet (an input left blank) or names no
- * Bot.
- */
 export function workflowTaskProjectId(
   place: PipelineInputTaskPlace | undefined,
   valueOf: (input: string) => string,
@@ -80,13 +63,6 @@ export function workflowTaskProjectId(
   return isBotId(id) ? projectIdForBotId(id) : null;
 }
 
-/**
- * The tasks of one project or Bot project: `undefined` while they load,
- * `null` when they can't be listed (no project, an unknown one, or a failed
- * read), so the field stays a text box. Work Entries are read again when the
- * host marks its session stale (an entry created, renamed or archived), so
- * an archived task leaves the list while the picker is open.
- */
 export function useWorkflowTaskChoices(
   projectId: string | null,
 ): readonly PipelineTaskChoice[] | null | undefined {
@@ -96,7 +72,6 @@ export function useWorkflowTaskChoices(
       ? undefined
       : state.projects.find((candidate) => candidate.id === projectId),
   );
-  // Work Entries are read over IPC: the projects store doesn't mirror them.
   const workEntryProjectId =
     projectId === null
       ? null
@@ -114,8 +89,6 @@ export function useWorkflowTaskChoices(
   useEffect(() => {
     if (workEntryProjectId === null) return undefined;
     let current = true;
-    // One read at a time: stale notices during a read fold into one more
-    // read after it, so a burst of notices can't keep the list loading.
     let reading = false;
     let readAgain = false;
     let timer: ReturnType<typeof setTimeout> | null = null;

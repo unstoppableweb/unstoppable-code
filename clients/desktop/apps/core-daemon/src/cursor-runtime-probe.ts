@@ -22,17 +22,6 @@ import {
   type DaemonEgressPolicy,
 } from './egress-policy';
 
-/*
- * Daemon-side runtime install inspection and Cursor CLI account probe
- * (CAN-9909). Self-contained on Node built-ins so `apps/core-daemon` stays
- * free of new `@canopy/desktop-shared` closure additions. `runtimeStatus.get`
- * is strictly read-only; `account.get` isolates HOME, XDG_CACHE_HOME,
- * CURSOR_CONFIG_DIR, CURSOR_DATA_DIR, and NODE_COMPILE_CACHE in a throwaway
- * scratch directory while pointing XDG_CONFIG_HOME/XDG_DATA_HOME (and win32
- * APPDATA/LOCALAPPDATA) at `<data>/cursor-runtime-state/home` when present so
- * the vendor CLI can read and, if needed, refresh its sign-in store.
- */
-
 export interface CursorPinnedArtifact {
   readonly version: string;
   readonly url: string;
@@ -120,7 +109,7 @@ const TARGETS: readonly CursorTargetSpec[] = [
 ];
 
 const CURSOR_RUNTIME_DIR_NAME = 'cursor-runtime';
-const CURSOR_RUNTIME_STATE_DIR_NAME = 'cursor-runtime-state';
+export const CURSOR_RUNTIME_STATE_DIR_NAME = 'cursor-runtime-state';
 const MAX_RUNTIME_ENTRIES = 2_000;
 const MAX_UNPACKED_BYTES = 800 * 1024 * 1024;
 const MAX_RETAINED_BYTES = 32 * 1024;
@@ -163,7 +152,6 @@ let cachedManifest:
     }
   | undefined;
 
-/** One full-tree runtime verification at a time bounds disk and CPU pressure. */
 let verificationQueue: Promise<void> = Promise.resolve();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -260,7 +248,6 @@ export interface CursorRuntimeInstallInspection {
   readonly archiveBytes?: number;
 }
 
-/** Cheap file presence check for the pinned Cursor runtime under `dataRoot`. */
 export async function inspectCursorRuntimeInstalled(options: {
   readonly dataRoot: string;
   readonly os: PlatformOperatingSystem;
@@ -550,13 +537,6 @@ export async function buildAccountProbeEnvironment(options: {
     await bridgeDarwinKeychains(homeOverlay);
   }
 
-  // Point XDG_CONFIG_HOME/XDG_DATA_HOME (and win32 APPDATA/LOCALAPPDATA) at
-  // `<dataRoot>/cursor-runtime-state/home` when present so Linux and Windows
-  // sign-in reads and any vendor token refresh stay coherent with Electron
-  // main's managed profile (declared on `cursor_runtime_state` in
-  // storage-ownership.yaml; main stands daemon probes down before logout/login
-  // via `accountChange.reserve`). Caches (`XDG_CACHE_HOME`,
-  // `NODE_COMPILE_CACHE`) and CLI config/data stay inside `scratchDir`.
   const profileBase = hasSharedHome ? sharedHomeCandidate : homeOverlay;
   const xdgConfig = join(profileBase, '.config');
   const xdgData = join(profileBase, '.local', 'share');
@@ -636,16 +616,12 @@ function terminateChildTree(
       killer.once('error', () => {
         try {
           process.kill(pid, 'SIGKILL');
-        } catch {
-          // Already exited.
-        }
+        } catch {}
       });
     } catch {
       try {
         process.kill(pid, 'SIGKILL');
-      } catch {
-        // Already exited.
-      }
+      } catch {}
     }
     return;
   }
@@ -654,9 +630,7 @@ function terminateChildTree(
   } catch {
     try {
       process.kill(pid, signal);
-    } catch {
-      // Already exited.
-    }
+    } catch {}
   }
 }
 
@@ -767,11 +741,6 @@ export function parseCursorSignInOutput(result: {
   return { state: 'signed-in', account: { email } };
 }
 
-/**
- * The sign-in a `status --format json` answer reports, signed out when it
- * hides an expired browser login (CAN-9418): the pinned CLI reports such a
- * login as authenticated, but every ACP session then fails to authenticate.
- */
 export async function resolveCursorSignInProbe(
   output: { readonly code: number | null; readonly stdout: string },
   env: NodeJS.ProcessEnv,
@@ -787,20 +756,20 @@ export async function resolveCursorSignInProbe(
     : parsed;
 }
 
-/**
- * Verifies the installed pinned Cursor runtime under `dataRoot` and queries
- * `status --format json` using a throwaway scratch overlay for HOME, caches,
- * and CLI config/data while sharing `<dataRoot>/cursor-runtime-state/home` for
- * sign-in reads and any vendor token refresh.
- */
-export async function probeCursorAccount(options: {
+export interface VerifiedCursorRuntime {
+  readonly launch: {
+    readonly command: string;
+    readonly prefix: readonly string[];
+  };
+  readonly version: string;
+}
+
+export async function verifyCursorRuntimeInstalled(options: {
   readonly dataRoot: string;
   readonly os: PlatformOperatingSystem;
   readonly arch: string;
-  readonly environment: Readonly<Record<string, string | undefined>>;
-  readonly egressPolicy?: DaemonEgressPolicy;
   readonly signal: AbortSignal;
-}): Promise<{ readonly email: string } | null> {
+}): Promise<VerifiedCursorRuntime> {
   options.signal.throwIfAborted();
   const resolved = resolveTarget(options.os, options.arch);
   if (!resolved) {
@@ -827,11 +796,26 @@ export async function probeCursorAccount(options: {
       'Cursor runtime verification failed. Reconnect Cursor in Settings.',
     );
   }
-  const launchParts = target.launch.map((name) => join(versionDir, name));
-  const [command, ...prefix] = launchParts;
+  const [command, ...prefix] = target.launch.map((name) =>
+    join(versionDir, name),
+  );
   if (!command) {
     throw new Error('Cursor runtime target has no launcher.');
   }
+  return { launch: { command, prefix }, version: artifact.version };
+}
+
+export async function probeCursorAccount(options: {
+  readonly dataRoot: string;
+  readonly os: PlatformOperatingSystem;
+  readonly arch: string;
+  readonly environment: Readonly<Record<string, string | undefined>>;
+  readonly egressPolicy?: DaemonEgressPolicy;
+  readonly signal: AbortSignal;
+}): Promise<{ readonly email: string } | null> {
+  const {
+    launch: { command, prefix },
+  } = await verifyCursorRuntimeInstalled(options);
   const scratchDir = await mkdtemp(join(tmpdir(), 'canopy-cursor-account-'));
   try {
     const env = await buildAccountProbeEnvironment({

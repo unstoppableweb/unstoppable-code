@@ -13,28 +13,15 @@ import { useBrowserStore } from '@/stores/browserStore';
 import { useTryItSetupPaneStore } from '@/stores/tryItSetupPaneStore';
 import { Heading } from '@canopy/ui-shared/components';
 
-/**
- * Transient native browser beside the marketplace, with external fallback.
- * A Try it chat reuses it beside the chat (CAN-4451) with its own title, and
- * without URL-based external opening: its page is single-use.
- */
 interface McpOAuthBrowserProps {
   url: string;
   owner?: object;
   onClose: () => void;
   title?: string;
-  /** Defaults to true; false hides the native view without destroying it. */
   visible?: boolean;
-  /** Offers Open in browser for this URL. Defaults to true. */
   allowExternalOpen?: boolean;
-  /**
-   * What Open in browser does instead of opening `url`, for a page whose
-   * link only works once, such as one the pane has already redeemed.
-   */
   onOpenExternal?: () => void;
-  /** Runs once when the native browser can't be created. */
   onError?: () => void;
-  /** Moves focus into the pane on open and closes it on Escape. */
   focusOnOpen?: boolean;
   testId?: string;
   className?: string;
@@ -182,7 +169,6 @@ export function McpOAuthBrowser({
       ) : (
         <div className="py-8">
           <DelayedLoadingPlaceholder slowNote="Still opening login…">
-            {/* The native sign-in browser has no DOM content to measure here. */}
             <CenteredLoadingSpinner />
           </DelayedLoadingPlaceholder>
         </div>

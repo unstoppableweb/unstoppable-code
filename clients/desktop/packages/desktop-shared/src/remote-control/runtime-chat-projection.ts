@@ -1,10 +1,3 @@
-/**
- * Desktop binding of the runtime chat projection, which lives in the
- * browser-safe `@canopy/agent-transcript` package so the portable CanopyClient
- * adapter shares it. These wrappers inject the desktop's full
- * `getRemoteControlChatToolFamily` resolver, so desktop output is unchanged and
- * existing importers keep this path.
- */
 import {
   createCursorAssistantPatchProjector as createCursorAssistantPatchProjectorCore,
   runtimeChatEventToRemoteControlMessage as runtimeChatEventToRemoteControlMessageCore,
@@ -57,15 +50,6 @@ export function createCursorAssistantPatchProjector(input: {
   });
 }
 
-/**
- * Project the canonical turn timers one acknowledged state commit touched, in
- * effect order and once per timer. Rows come only from the committed timer
- * messages and keep their persisted `chatTurnTimerId(T)` id, so live and
- * snapshot rows share one id. A timer effect without a committed row for the
- * same turn projects nothing; the host reports it. A turn Auto routed carries
- * its model chip (turn-state phase 43f): `autoRoutedModels` is the tab's map
- * of user message id to model, and the timer block names its user message.
- */
 export function projectCanonicalRemoteControlTurnTimers(input: {
   scope: 'worktree' | 'standalone' | 'app_advisor';
   chatId: string;
@@ -124,7 +108,6 @@ export function projectCanonicalRemoteControlTurnTimers(input: {
     );
     if (row) project(row, effect.turnId);
   }
-  // A binding alone can rewrite a row's anchor or wake cause, with no effect.
   for (const row of input.timerMessages) {
     if (seen.has(row.id)) continue;
     const timer = row.blocks.find((block) => block.type === 'turn_timer');

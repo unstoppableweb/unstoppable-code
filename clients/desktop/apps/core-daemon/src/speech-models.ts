@@ -5,7 +5,7 @@ import {
   type IncomingMessage,
 } from 'node:http';
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
-import { isIP } from 'node:net';
+import type { Socket } from 'node:net';
 import { join } from 'node:path';
 import { connect as tlsConnect, type TLSSocket } from 'node:tls';
 import {
@@ -33,6 +33,7 @@ import {
   DICTATION_GRANTS,
   DICTATION_INSTRUCTION_DEFINITIONS,
   DICTATION_QUERY_DEFINITIONS,
+  SPEECH_MODEL_PROXY_REVISION,
   VOICE_GRANTS,
   VOICE_INSTRUCTION_DEFINITIONS,
   VOICE_QUERY_DEFINITIONS,
@@ -43,15 +44,18 @@ import {
   type DaemonBuildProfile,
   type DaemonEgressPolicy,
 } from './egress-policy';
-
-/*
- * CAN-9909: core-daemon is the single writer of `<dataRoot>/dictation/models`
- * and its `.staging/` directory, serving all 4 `core.dictation.model.*` ops
- * and all 4 `core.voice.model.*` ops over the launching desktop's proven peer,
- * plus `core.voice.speech.availability.get` on the daemon's Cloud account.
- * Electron main keeps only read-only verification (`isVerifiedSpeechModelInstalled`)
- * when handing verified model directories to native speech/synthesis workers.
- */
+import {
+  effectivePort,
+  environmentProxyFor,
+  isLoopbackHost,
+  normalizeEgressHost,
+} from './environment-proxy';
+import {
+  openSocksTunnel,
+  speechModelHops,
+  speechModelHopUrl,
+  type SpeechModelHop,
+} from './speech-model-proxies';
 
 export const DAEMON_SPEECH_MODEL_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
@@ -67,11 +71,11 @@ export const DAEMON_SPEECH_MODEL_OPERATIONS: readonly string[] = [
   'core.dictation.model.install',
   'core.dictation.model.install.cancel',
   'core.dictation.model.remove',
+  'core.dictation.model.retired.remove',
   'core.voice.model.status.get',
   'core.voice.model.install',
   'core.voice.model.install.cancel',
   'core.voice.model.remove',
-  // CAN-9909: the paid cloud voice's availability, on the daemon's Cloud account.
   'core.voice.speech.availability.get',
 ];
 
@@ -108,32 +112,6 @@ class TunnelHttpsAgent extends HttpsAgent {
   override createConnection(): TLSSocket {
     return this.tunnelSocket;
   }
-}
-
-function normalizeEgressHost(raw: string): string {
-  let host = raw.trim().toLowerCase();
-  if (host.startsWith('[') && host.endsWith(']')) {
-    host = host.slice(1, -1);
-  }
-  if (host.endsWith('.')) {
-    host = host.slice(0, -1);
-  }
-  return host;
-}
-
-export function isLoopbackHost(rawHost: string): boolean {
-  const host = normalizeEgressHost(rawHost);
-  if (host === 'localhost') return true;
-  if (isIP(host) === 4) return host.split('.')[0] === '127';
-  if (isIP(host) !== 6) return false;
-  if (host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
-  const mapped = /^(?:0{0,4}:){0,5}:?ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(
-    host,
-  )?.[1];
-  if (mapped !== undefined) return isLoopbackHost(mapped);
-  const hexMapped =
-    /^(?:0{0,4}:){0,5}:?ffff:([0-9a-f]{1,4}):[0-9a-f]{1,4}$/.exec(host)?.[1];
-  return hexMapped !== undefined && parseInt(hexMapped, 16) >> 8 === 0x7f;
 }
 
 async function readLocalOnlyAllowedHosts(
@@ -180,91 +158,11 @@ async function blockedHostForPolicy(
   return allowedHosts.has(host) ? null : host;
 }
 
-function readEnvCaseInsensitive(
-  env: Readonly<Record<string, string | undefined>>,
-  names: readonly string[],
-): string | undefined {
-  for (const name of names) {
-    const direct = env[name]?.trim();
-    if (direct) return direct;
-  }
-  const upperTargets = new Set(names.map((name) => name.toUpperCase()));
-  for (const [key, value] of Object.entries(env)) {
-    if (upperTargets.has(key.toUpperCase()) && value?.trim()) {
-      return value.trim();
-    }
-  }
-  return undefined;
-}
-
-function effectivePort(url: URL): string {
-  if (url.port) return url.port;
-  return url.protocol === 'https:' ? '443' : '80';
-}
-
-function matchesNoProxy(
-  target: URL,
-  noProxyValue: string | undefined,
-): boolean {
-  if (!noProxyValue) return false;
-  const targetHost = normalizeEgressHost(target.hostname);
-  const targetPort = effectivePort(target);
-  for (const rawEntry of noProxyValue.split(/[\s,]+/)) {
-    const entry = rawEntry.trim().toLowerCase();
-    if (!entry) continue;
-    if (entry === '*') return true;
-    let hostPart = entry;
-    let portPart: string | undefined;
-    if (hostPart.startsWith('[')) {
-      const closing = hostPart.indexOf(']');
-      if (closing !== -1) {
-        const after = hostPart.slice(closing + 1);
-        if (after.startsWith(':')) portPart = after.slice(1);
-        hostPart = hostPart.slice(1, closing);
-      }
-    } else {
-      const lastColon = hostPart.lastIndexOf(':');
-      if (lastColon !== -1 && hostPart.indexOf(':') === lastColon) {
-        portPart = hostPart.slice(lastColon + 1);
-        hostPart = hostPart.slice(0, lastColon);
-      }
-    }
-    if (portPart && portPart !== targetPort) continue;
-    if (hostPart.startsWith('*.')) {
-      hostPart = hostPart.slice(2);
-    } else if (hostPart.startsWith('.')) {
-      hostPart = hostPart.slice(1);
-    }
-    const normalized = normalizeEgressHost(hostPart);
-    if (!normalized) continue;
-    if (targetHost === normalized || targetHost.endsWith(`.${normalized}`)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function resolveEnvProxy(
   target: URL,
   env: Readonly<Record<string, string | undefined>>,
 ): URL | null {
-  if (isLoopbackHost(target.hostname)) return null;
-  const noProxy = readEnvCaseInsensitive(env, ['NO_PROXY', 'no_proxy']);
-  if (matchesNoProxy(target, noProxy)) return null;
-  const raw =
-    target.protocol === 'https:'
-      ? readEnvCaseInsensitive(env, [
-          'HTTPS_PROXY',
-          'https_proxy',
-          'ALL_PROXY',
-          'all_proxy',
-        ])
-      : readEnvCaseInsensitive(env, [
-          'HTTP_PROXY',
-          'http_proxy',
-          'ALL_PROXY',
-          'all_proxy',
-        ]);
+  const raw = environmentProxyFor(target, env);
   if (!raw) return null;
   let parsed: URL;
   try {
@@ -436,6 +334,67 @@ function directNodeFetch(
   });
 }
 
+function proxyRefusal(status: number): SpeechModelInstallError {
+  return new SpeechModelInstallError(
+    'network',
+    status === 407
+      ? 'The proxy asks for a user name and password. Add them to the HTTPS_PROXY environment variable, then restart your computer.'
+      : `The proxy refused the speech model download with HTTP ${String(status)}.`,
+  );
+}
+
+function requestOverTunnel(
+  target: URL,
+  socket: Socket,
+  init: {
+    readonly headers: Record<string, string>;
+    readonly signal: AbortSignal;
+  },
+  tlsCa?: string | Buffer,
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    const fail = (error: unknown): void => {
+      socket.destroy();
+      reject(error instanceof Error ? error : new Error(String(error)));
+    };
+    const receive = (incoming: IncomingMessage): void => {
+      try {
+        resolve(incomingToResponse(incoming));
+      } catch (error) {
+        fail(error);
+      }
+    };
+    const request = {
+      method: 'GET',
+      headers: init.headers,
+      signal: init.signal,
+    };
+    if (target.protocol === 'http:') {
+      const req = httpRequest(
+        target,
+        { ...request, createConnection: () => socket },
+        receive,
+      );
+      req.on('error', fail);
+      req.end();
+      return;
+    }
+    const tlsSocket = tlsConnect({
+      socket,
+      servername: target.hostname,
+      ...(tlsCa !== undefined && { ca: tlsCa }),
+    });
+    tlsSocket.on('error', fail);
+    const req = httpsRequest(
+      target,
+      { ...request, agent: new TunnelHttpsAgent(tlsSocket) },
+      receive,
+    );
+    req.on('error', fail);
+    req.end();
+  });
+}
+
 function proxiedFetch(
   target: URL,
   proxy: URL,
@@ -458,7 +417,7 @@ function proxiedFetch(
       };
       const req = proxyTransport(
         {
-          hostname: proxy.hostname,
+          hostname: normalizeEgressHost(proxy.hostname),
           port: Number(effectivePort(proxy)),
           method: 'GET',
           path: target.toString(),
@@ -493,7 +452,7 @@ function proxiedFetch(
     };
     const authority = `${target.hostname}:${effectivePort(target)}`;
     const connectReq = proxyTransport({
-      hostname: proxy.hostname,
+      hostname: normalizeEgressHost(proxy.hostname),
       port: Number(effectivePort(proxy)),
       method: 'CONNECT',
       path: authority,
@@ -508,48 +467,70 @@ function proxiedFetch(
     connectReq.on('connect', (connectRes, socket) => {
       if (connectRes.statusCode !== 200) {
         socket.destroy();
-        settleReject(
-          new Error(
-            `Proxy CONNECT to ${authority} failed with HTTP ${connectRes.statusCode ?? 0}.`,
-          ),
-        );
+        settleReject(proxyRefusal(connectRes.statusCode ?? 0));
         return;
       }
-      const tlsSocket = tlsConnect({
-        socket,
-        servername: target.hostname,
-        ...(tlsCa !== undefined && { ca: tlsCa }),
-      });
-      tlsSocket.on('error', (error) => {
-        tlsSocket.destroy();
-        settleReject(error);
-      });
-      const agent = new TunnelHttpsAgent(tlsSocket);
-      const req = httpsRequest(
-        target,
-        {
-          method: 'GET',
-          headers: init.headers,
-          signal: init.signal,
-          agent,
-        },
-        (incoming) => {
-          try {
-            settleResolve(incomingToResponse(incoming));
-          } catch (error) {
-            tlsSocket.destroy();
-            settleReject(error);
-          }
-        },
+      requestOverTunnel(target, socket, init, tlsCa).then(
+        settleResolve,
+        settleReject,
       );
-      req.on('error', (error) => {
-        tlsSocket.destroy();
-        settleReject(error);
-      });
-      req.end();
     });
     connectReq.end();
   });
+}
+
+async function fetchThroughHop(
+  target: URL,
+  hop: SpeechModelHop,
+  init: {
+    readonly headers: Record<string, string>;
+    readonly signal: AbortSignal;
+  },
+  tlsCa?: string | Buffer,
+): Promise<Response> {
+  if (hop.kind === 'direct') return directNodeFetch(target, init, tlsCa);
+  if (hop.kind !== 'http')
+    return requestOverTunnel(
+      target,
+      await openSocksTunnel(hop, target, init.signal),
+      init,
+      tlsCa,
+    );
+  const response = await proxiedFetch(target, hop.proxy, init, tlsCa);
+  if (response.status !== 407) return response;
+  await response.body?.cancel().catch(() => {});
+  throw proxyRefusal(response.status);
+}
+
+async function fetchThroughHops(
+  target: URL,
+  hops: readonly SpeechModelHop[],
+  init: {
+    readonly headers: Record<string, string>;
+    readonly signal: AbortSignal;
+  },
+  blockedHost: (url: string) => Promise<string | null>,
+  tlsCa?: string | Buffer,
+): Promise<Response> {
+  let failure = new Error('No proxy or direct connection worked.');
+  for (const hop of hops) {
+    const address = speechModelHopUrl(hop);
+    const blocked = address === null ? null : await blockedHost(address);
+    if (blocked !== null) {
+      throw new SpeechModelInstallError(
+        'network',
+        `This local-only build blocks proxy ${blocked}. Add it to allowedHosts in local-only.json, then try again.`,
+      );
+    }
+    try {
+      return await fetchThroughHop(target, hop, init, tlsCa);
+    } catch (error) {
+      if (init.signal.aborted || error instanceof SpeechModelInstallError)
+        throw error;
+      failure = error instanceof Error ? error : new Error(String(error));
+    }
+  }
+  throw failure;
 }
 
 function daemonSpeechModelFetch(
@@ -594,23 +575,15 @@ function daemonSpeechModelFetch(
       if (customFetch) {
         response = await customFetch(currentUrl, init);
       } else {
-        const proxy = resolveEnvProxy(parsed, environment);
-        if (proxy !== null) {
-          const blockedProxy = await blockedHostForPolicy(
-            proxy.toString(),
-            dataRoot,
-            egressPolicy,
-          );
-          if (blockedProxy !== null) {
-            throw new SpeechModelInstallError(
-              'network',
-              `This local-only build blocks proxy ${blockedProxy}. Add it to allowedHosts in local-only.json, then try again.`,
-            );
-          }
-          response = await proxiedFetch(parsed, proxy, init, tlsCa);
-        } else {
-          response = await directNodeFetch(parsed, init, tlsCa);
-        }
+        response = await fetchThroughHops(
+          parsed,
+          speechModelHops(parsed, init.proxies, () =>
+            resolveEnvProxy(parsed, environment),
+          ),
+          init,
+          (url) => blockedHostForPolicy(url, dataRoot, egressPolicy),
+          tlsCa,
+        );
       }
       if (!REDIRECT_STATUSES.has(response.status)) {
         return response;
@@ -679,7 +652,6 @@ export interface DaemonSpeechModelsOptions {
   readonly isPackaged?: boolean;
   readonly egressPolicy?: DaemonEgressPolicy;
   readonly testing?: DaemonSpeechModelsTestOptions;
-  /** The daemon's Cloud account speech check; absent: always unavailable. */
   readonly cloudSpeechAvailable?: () => Promise<boolean>;
 }
 
@@ -796,6 +768,10 @@ export function createDaemonSpeechModels(
       },
       streams: {},
     },
+    schemaRevisions: {
+      'core.dictation.model.install': SPEECH_MODEL_PROXY_REVISION,
+      'core.voice.model.install': SPEECH_MODEL_PROXY_REVISION,
+    },
     handlers: {
       queries: {
         'core.dictation.model.status.get':
@@ -812,6 +788,8 @@ export function createDaemonSpeechModels(
           dictation.instructions['core.dictation.model.install.cancel'],
         'core.dictation.model.remove':
           dictation.instructions['core.dictation.model.remove'],
+        'core.dictation.model.retired.remove':
+          dictation.instructions['core.dictation.model.retired.remove'],
         'core.voice.model.install':
           voice.instructions['core.voice.model.install'],
         'core.voice.model.install.cancel':

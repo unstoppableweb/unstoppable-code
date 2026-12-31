@@ -34,10 +34,6 @@ import { getBrandHostedServicesUrl } from '@/lib/brand';
 import { SettingsGroup, SettingsSection } from './SettingsLayout';
 import { resolveUsageDataLocks } from './usageDataLocks';
 
-/**
- * Compile-time guard that the shared row list covers exactly the stored
- * Usage data keys, so a new flow can't ship without a Settings switch.
- */
 type AssertUsageDataRowParity = UsageDataKey extends UsageDataRowKey
   ? UsageDataRowKey extends UsageDataKey
     ? true
@@ -46,10 +42,6 @@ type AssertUsageDataRowParity = UsageDataKey extends UsageDataRowKey
 const _usageDataRowParity: AssertUsageDataRowParity = true;
 void _usageDataRowParity;
 
-/**
- * Each Privacy row leads with a mark for what it sends, in the mark column
- * the page's rows share.
- */
 const ROW_MARKS: Partial<Readonly<Record<UsageDataKey, ReactNode>>> = {
   productAnalytics: <BarChart3 size="md" className="shrink-0" />,
   sessionReplay: <RecordIcon size="md" className="shrink-0" />,
@@ -59,24 +51,6 @@ const ROW_MARKS: Partial<Readonly<Record<UsageDataKey, ReactNode>>> = {
   skillSafetyCheck: <ShieldCheck size="md" className="shrink-0" />,
 };
 
-/**
- * Settings → Privacy: what leaves this computer. The first row opens the
- * full list of outbound flows; then one switch per outbound flow the product
- * works without, as the first-run card lists them: Usage analytics with
- * Session recordings under it, Error reports, Active use count, Personalized
- * feature rollouts, and Skill safety check. Each switch saves its own flow
- * and no other: every flow is its own choice, so turning one on never turns
- * on another a person turned off. Opt-outs stay off even if saving fails;
- * only opt-ins roll back. `children` are rows the Privacy tab adds to the
- * same box (Share activity).
- *
- * The stored preference always holds the member's own choice. Main resolves
- * the effective policy for the selected workspace context (an organization's
- * prohibitions, or the fail-closed state while the account can't be read) and
- * delivers it here; a prohibited flow renders locked off with a badge naming
- * why, and never saves. Leaving the organization or switching to Personal
- * restores the member's choice, because nothing here rewrites it.
- */
 export function UsageDataSection({
   children,
 }: {
@@ -95,8 +69,6 @@ export function UsageDataSection({
     preferencesRef.current = preferences;
   }, [preferences]);
 
-  // Each loader returns a cancel function so a superseded response can't
-  // overwrite newer state out of order.
   const load = useCallback((): (() => void) => {
     let cancelled = false;
     void window.api
@@ -107,7 +79,6 @@ export function UsageDataSection({
         }
       })
       .catch((error: unknown) => {
-        // The rows stay disabled until preferences load.
         reportClientAppError(error);
       });
     void window.api.observability
@@ -118,7 +89,6 @@ export function UsageDataSection({
         }
       })
       .catch((error: unknown) => {
-        // Keep the last policy shown; the rows stay disabled until one loads.
         reportClientAppError(error);
       });
     return (): void => {
@@ -128,8 +98,6 @@ export function UsageDataSection({
 
   useEffect(() => {
     let cancel = load();
-    // Main broadcasts `preferencesChanged` when an org re-probe applies, and
-    // the policy channel when the selected context or prohibitions change.
     const unsubscribePreferences = window.api.onPreferencesChanged(() => {
       cancel();
       cancel = load();
@@ -146,7 +114,6 @@ export function UsageDataSection({
     };
   }, [load]);
 
-  // Skill safety check is protective, so no organization lock applies to it.
   const locks = useMemo(
     (): UsageDataRowLocks<UsageDataKey> => ({
       ...resolveUsageDataLocks(snapshot),
@@ -163,16 +130,12 @@ export function UsageDataSection({
         return;
       }
       const next: UsageDataPreferences = { ...previous, [key]: checked };
-      // Updated now, not after render, so a quick second toggle builds on
-      // this one instead of overwriting it.
       preferencesRef.current = next;
       setPreferences(next);
       void window.api
         .savePreferences({ usageData: { [key]: checked } })
         .catch((error: unknown) => {
           reportClientAppError(error);
-          // A failed opt-out remains denied. A failed opt-in rolls back only
-          // this key, and cannot undo a later opt-out.
           const current = preferencesRef.current;
           if (!checked || !current || current[key] !== checked) return;
           const rolledBack = { ...current, [key]: previous[key] };
@@ -185,8 +148,6 @@ export function UsageDataSection({
 
   const rowLocks: UsageDataRowLocks<UsageDataKey> = {
     ...locks,
-    // Session recordings are part of product analytics, so they are off
-    // wherever an organization turns that off.
     sessionReplay: locks.sessionReplay ?? locks.productAnalytics ?? null,
   };
 

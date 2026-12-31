@@ -56,10 +56,6 @@ export function getJsonStringField(
   return parsed ? getObjectStringField(parsed, field) : undefined;
 }
 
-// ---------------------------------------------------------------------------
-// Merge tool_result blocks into tool_use blocks
-// ---------------------------------------------------------------------------
-
 function parseAgentBlock(
   block: {
     type: 'tool_use';
@@ -207,11 +203,6 @@ function formatCodexAgentDisplayName(block: CodexAgentCallBlock): string {
     : 'Codex';
 }
 
-/**
- * Convert a persisted `codex_agent_call` block into the renderer's
- * `codex_agent` display block. Display fields (`displayName`, `description`)
- * are derived here so the AgentBlock UX can stay provider-agnostic.
- */
 function parseCodexAgentBlock(
   block: CodexAgentCallBlock,
   subBlocks: DisplayBlock[],
@@ -226,8 +217,6 @@ function parseCodexAgentBlock(
   const model = receiver?.model ?? block.model;
   const reasoningEffort = receiver?.reasoningEffort ?? block.reasoningEffort;
 
-  // Prefer the readable task title, with the first non-empty prompt line as
-  // a fallback. The full original prompt remains available in the card.
   let description = '';
   const promptLines = block.prompt.split(/\r?\n/);
   for (const line of promptLines) {
@@ -298,97 +287,53 @@ function toDisplayToolResult(
 type AgentDisplayBlock = Extract<DisplayBlock, { type: 'agent' }>;
 type ToolUseDisplayBlock = Extract<DisplayBlock, { type: 'tool_use' }>;
 
-/**
- * An agent card or a TaskOutput read in a turn's merged blocks, in the order
- * the TaskOutput fold visits them (each block before its sub-blocks).
- */
 type FoldNode =
   | {
       readonly kind: 'agent';
       readonly block: AgentDisplayBlock;
-      /** The turn message (by position) the card is in. */
       readonly message: number;
-      /** The card's tool use id and, once launched, its task id. */
       readonly ids: readonly string[];
     }
   | {
       readonly kind: 'read';
       readonly block: ToolUseDisplayBlock;
-      /** The turn message (by position) the read is in. */
       readonly message: number;
       readonly taskId: string | undefined;
-      /** The read's result when it returned after its agent finished. */
       readonly finished: ToolResult | undefined;
     }
   | {
-      /**
-       * A card the fold reaches again through a shared sub-block list. The
-       * fold indexes the cards below it again, which are this turn's nodes
-       * from `start` to `end` (its first visit).
-       */
       readonly kind: 'revisit';
       readonly start: number;
       readonly end: number;
     };
 
-/**
- * What the fold did to one node: the newest finished read an agent card
- * keeps (or none), or whether a read was folded into a card.
- */
 type FoldEffect = ToolResult | boolean | undefined;
 
-/** One agent usage a turn's merge read, and the value it read. */
 type UsageRead = readonly [string, AgentUsage | undefined];
 
-/** One root turn's merge, kept so an unchanged turn is not merged again. */
 interface MergedTurn {
-  /** The turn's first row id, numbered when an earlier turn shares it. */
   readonly key: string;
-  /** The turn's input rows. */
   readonly messages: readonly ChatMessage[];
   readonly usage: readonly UsageRead[];
-  /** The merge before the TaskOutput fold. Never mutated. */
   readonly fresh: readonly DisplayMessage[];
   readonly foldNodes: readonly FoldNode[];
-  /** The fold's effect on each of `foldNodes`. */
   readonly applied: readonly FoldEffect[];
-  /** The turn's visible display messages. */
   readonly output: readonly DisplayMessage[];
 }
 
-/**
- * The previous `mergeToolResultsIncremental` result, which the next call
- * reuses turn by turn. It is never mutated, so any number of callers can
- * continue from the same value.
- */
 export interface DisplayMergeCache {
-  /** Each root turn's merge, in transcript order. */
   readonly turns: readonly MergedTurn[];
   readonly split: SplitCheckpoint;
-  /** The TaskOutput calls from the split checkpoint on, in order. */
   readonly tailReads: readonly string[];
   readonly agentUsage: Record<string, AgentUsage> | undefined;
   readonly output: DisplayMessage[];
 }
 
-/**
- * The split's state where the transcript's last root turn began, so the next
- * split of a transcript with the same rows before that point resumes there
- * instead of starting over. Never mutated.
- */
 interface SplitCheckpoint {
-  /** The settled rows: the split's input before `index`. */
   readonly messages: readonly ChatMessage[];
-  /** Where the last root turn began. */
   readonly index: number;
-  /**
-   * The turns begun before `index`, with only their rows before it. Copies,
-   * so rows after the checkpoint never stay reachable through it.
-   */
   readonly turns: readonly (readonly ChatMessage[])[];
-  /** The turn (by position) that owns each tool or agent block id. */
   readonly owners: ReadonlyMap<string, number>;
-  /** The transcript-order number of each TaskOutput call. */
   readonly readOrder: ReadonlyMap<string, number>;
 }
 
@@ -396,7 +341,6 @@ interface RootTurnSplit {
   readonly turns: readonly (readonly ChatMessage[])[];
   readonly readOrder: (toolUseId: string) => number | undefined;
   readonly checkpoint: SplitCheckpoint;
-  /** The TaskOutput calls from the checkpoint on, in transcript order. */
   readonly tailReads: readonly string[];
 }
 
@@ -404,7 +348,6 @@ function rowParent(message: ChatMessage): string | undefined {
   return message.parentBlockId ?? message.parentToolUseId;
 }
 
-/** Where the transcript's last root turn begins, or 0. */
 function lastRootTurnStart(messages: readonly ChatMessage[]): number {
   for (let index = messages.length - 1; index > 0; index -= 1) {
     const message = messages[index];
@@ -413,7 +356,6 @@ function lastRootTurnStart(messages: readonly ChatMessage[]): number {
   return 0;
 }
 
-/** Whether `messages` holds the checkpoint's settled rows. */
 function hasSettledPrefix(
   checkpoint: SplitCheckpoint,
   messages: readonly ChatMessage[],
@@ -422,29 +364,14 @@ function hasSettledPrefix(
   for (let index = 0; index < checkpoint.index; index += 1) {
     const row = messages[index];
     const before = checkpoint.messages[index];
-    // Display rows such as a wake's head are rebuilt on every pass.
     if (row !== before && !structurallyEqual(before, row)) return false;
   }
   return true;
 }
 
-/**
- * Split messages into root turns. Root tool identities can be reused by a
- * later turn; background children still belong to their explicit parent
- * after another root turn begins. Also numbers every TaskOutput call in
- * transcript order, which decides the newest read of an agent card.
- *
- * With the previous split's checkpoint, a transcript that only changed after
- * its last root turn began is split from there: the earlier turns keep their
- * row arrays unless a later row joins them, which copies that turn.
- */
 function splitRootTurns(
   messages: readonly ChatMessage[],
   previous: SplitCheckpoint | undefined,
-  /**
-   * False for a one-shot merge: no checkpoint, tail reads or TaskOutput
-   * order are kept (its in-place fold numbers the reads itself).
-   */
   keepCheckpoint = true,
 ): RootTurnSplit {
   const lastStart = keepCheckpoint ? lastRootTurnStart(messages) : -1;
@@ -456,7 +383,6 @@ function splitRootTurns(
       : undefined;
   const start = resume?.index ?? 0;
   const turns: (readonly ChatMessage[])[] = resume ? [...resume.turns] : [];
-  // Rows this split may append to (by turn): the turns it began or copied.
   const writable: (ChatMessage[] | undefined)[] = [];
   const owners = new Map<string, number>();
   const ownerOf = (id: string): number | undefined =>
@@ -500,7 +426,6 @@ function splitRootTurns(
         owners.set(block.toolUseId, turn);
         if (keepCheckpoint && block.toolName === 'TaskOutput') {
           if (index >= lastStart) tailReads.push(block.toolUseId);
-          // A repeated id takes the current count without adding one.
           const known =
             readOrder.has(block.toolUseId) ||
             resume?.readOrder.has(block.toolUseId) === true;
@@ -529,19 +454,8 @@ function splitRootTurns(
   };
 }
 
-/**
- * The agent cards and TaskOutput reads in merged blocks, in fold order.
- *
- * Cards that share a tool use id share one sub-block list, so the fold
- * reaches a nested card more than once. Its reads count only the first
- * time: the fold has removed them by the next visit. A later visit only
- * re-indexes the cards below it, so it becomes one `revisit` node naming
- * their first visit's nodes. The walk stays linear in the blocks however
- * the lists are shared, and nothing is copied per revisit.
- */
 function collectFoldNodes(messages: readonly DisplayMessage[]): FoldNode[] {
   const nodes: FoldNode[] = [];
-  // Where each visited card's sub-blocks' nodes are.
   const below = new Map<DisplayBlock, { start: number; end: number }>();
   let message = 0;
   const visit = (blocks: readonly DisplayBlock[]): void => {
@@ -565,7 +479,6 @@ function collectFoldNodes(messages: readonly DisplayMessage[]): FoldNode[] {
             result && !isPendingTaskOutput(result.output) ? result : undefined,
         });
       }
-      // An empty list adds nothing on any visit.
       if (!('subBlocks' in block) || block.subBlocks.length === 0) continue;
       const range = below.get(block);
       if (range) {
@@ -573,7 +486,6 @@ function collectFoldNodes(messages: readonly DisplayMessage[]): FoldNode[] {
           nodes.push({ kind: 'revisit', start: range.start, end: range.end });
         continue;
       }
-      // Recorded before the walk, so a card is never revisited mid-walk.
       const first = { start: nodes.length, end: nodes.length };
       below.set(block, first);
       visit(block.subBlocks);
@@ -587,26 +499,14 @@ function collectFoldNodes(messages: readonly DisplayMessage[]): FoldNode[] {
   return nodes;
 }
 
-/**
- * Fold every TaskOutput row into the card of the background agent it reads,
- * from any root turn and at any depth. The card keeps the newest finished
- * read in transcript order; a read that returned before the agent finished
- * carries no result. Cards nest, so the tree's traversal order is not
- * transcript order, and a read can name a card the traversal reaches later:
- * it resolves to the latest card for its task id before it, else the first.
- *
- * Returns each turn's effects, aligned with its fold nodes.
- */
 function resolveTaskOutputFolds(
   turns: readonly (readonly FoldNode[])[],
   readOrder: (toolUseId: string) => number | undefined,
 ): (readonly FoldEffect[])[] {
   const firstAgentByTaskId = new Map<string, AgentDisplayBlock>();
-  // A revisit only matters for ids some read asks about.
   const queried = new Set<string>();
   for (const nodes of turns) {
     for (const node of nodes) {
-      // A revisit's cards were all indexed on their first visit.
       if (node.kind === 'agent') {
         for (const id of node.ids) {
           if (!firstAgentByTaskId.has(id))
@@ -624,8 +524,6 @@ function resolveTaskOutputFolds(
   >();
   const effects: FoldEffect[][] = turns.map((nodes) => {
     if (nodes.length === 0) return [];
-    // Each revisited range's net effect on the queried ids, worked out once
-    // for this resolution and not kept.
     let revisits:
       | Map<string, ReadonlyMap<string, AgentDisplayBlock>>
       | undefined;
@@ -672,7 +570,6 @@ function resolveTaskOutputFolds(
       return true;
     });
   });
-  // Cards take their newest finished read once every read is seen.
   turns.forEach((nodes, turn) => {
     nodes.forEach((node, index) => {
       if (node.kind === 'agent')
@@ -682,18 +579,12 @@ function resolveTaskOutputFolds(
   return effects;
 }
 
-/** Whether two fold effects produce the same display blocks. */
 function sameFoldEffect(left: FoldEffect, right: FoldEffect): boolean {
   if (left === right) return true;
   if (typeof left !== 'object' || typeof right !== 'object') return false;
   return structurallyEqual(left, right);
 }
 
-/**
- * Apply a turn's fold effects to its merged messages without mutating them:
- * remove the folded reads and give each card its newest finished read. A
- * message or block the fold leaves alone keeps its identity.
- */
 function applyTaskOutputFolds(
   messages: readonly DisplayMessage[],
   nodes: readonly FoldNode[],
@@ -701,9 +592,6 @@ function applyTaskOutputFolds(
 ): readonly DisplayMessage[] {
   const removed = new Set<DisplayBlock>();
   const reads = new Map<AgentDisplayBlock, ToolResult>();
-  // Only messages holding a folded read or card are rewritten. A shared
-  // sub-block list (a revisit) renders its blocks under several messages,
-  // so a turn with one rewrites them all.
   const touched = new Set<number>();
   let shared = false;
   nodes.forEach((node, index) => {
@@ -720,7 +608,6 @@ function applyTaskOutputFolds(
   });
   if (touched.size === 0) return messages;
   const rewrites = (index: number): boolean => shared || touched.has(index);
-  // A shared sub-block list folds once, however many cards hold it.
   const foldedLists = new Map<DisplayBlock[], DisplayBlock[]>();
   const foldBlocks = (blocks: DisplayBlock[]): DisplayBlock[] => {
     const known = foldedLists.get(blocks);
@@ -764,7 +651,6 @@ function applyTaskOutputFolds(
   });
 }
 
-/** Whether a turn's rows are unchanged since a previous merge. */
 function sameTurnRows(
   previous: readonly ChatMessage[],
   next: readonly ChatMessage[],
@@ -774,13 +660,11 @@ function sameTurnRows(
   for (let index = 0; index < next.length; index += 1) {
     const row = next[index];
     const before = previous[index];
-    // Display rows such as a wake's head are rebuilt on every pass.
     if (row !== before && !structurallyEqual(before, row)) return false;
   }
   return true;
 }
 
-/** Whether every agent usage a merge read still has the value it read. */
 function sameUsageReads(
   reads: readonly UsageRead[],
   agentUsage: Record<string, AgentUsage> | undefined,
@@ -791,24 +675,11 @@ function sameUsageReads(
   });
 }
 
-/**
- * Merge `tool_result` blocks into their `tool_use` blocks and fold subagent
- * rows into their parent blocks, producing the renderer's display messages.
- *
- * Pass the previous call's output as `previous` to keep object identity
- * stable: every display message and block that is structurally identical to
- * its counterpart in `previous` (same message id, same position) is returned
- * as the previous object, so `React.memo` boundaries keyed on them skip. The
- * returned value is deep-equal to the output without `previous`.
- */
 export function mergeToolResults(
   messages: ChatMessage[],
   agentUsage?: Record<string, AgentUsage>,
   previous?: DisplayMessage[],
 ): DisplayMessage[] {
-  // A one-shot merge keeps no per-turn state: it splits, merges and folds in
-  // place, as before incremental merging, so callers that never reuse a
-  // result pay nothing for the cache.
   const { turns } = splitRootTurns(messages, undefined, false);
   const usageOf = (id: string): AgentUsage | undefined => agentUsage?.[id];
   const merged = turns.flatMap((turn) =>
@@ -819,19 +690,6 @@ export function mergeToolResults(
   return previous ? shareDisplayMessages(previous, visible) : visible;
 }
 
-/**
- * The one-shot TaskOutput fold, rewriting the merged blocks in place (a
- * one-shot merge owns them). `resolveTaskOutputFolds` and
- * `applyTaskOutputFolds` are its incremental, non-mutating form and must
- * resolve exactly as it does.
- *
- * Fold every TaskOutput row into the card of the background agent it reads,
- * from any root turn and at any depth. The card keeps the newest finished
- * read in transcript order; a read that returned before the agent finished
- * carries no result. Cards nest, so the tree's traversal order is not
- * transcript order, and a read can name a card the traversal reaches later:
- * it resolves to the latest card for its task id before it, else the first.
- */
 function foldTaskOutputReads(
   merged: DisplayMessage[],
   messages: readonly ChatMessage[],
@@ -896,16 +754,6 @@ function foldTaskOutputReads(
   });
 }
 
-/**
- * `mergeToolResults` for a transcript that changes a little at a time, such
- * as a streaming turn after a long history. Pass the previous result as
- * `previous`: a root turn whose rows, agent usage and TaskOutput folds are
- * unchanged returns its previous display messages as they were, and a
- * changed turn shares its unchanged messages and blocks with them. Only the
- * changed turns are merged again, so the cost follows the change, not the
- * history. The output is deep-equal to `mergeToolResults(messages,
- * agentUsage)`.
- */
 export function mergeToolResultsIncremental(
   messages: ChatMessage[],
   agentUsage?: Record<string, AgentUsage>,
@@ -917,7 +765,6 @@ export function mergeToolResultsIncremental(
   const findPrevious = previousTurnLookup(previousTurns);
   const keyOf = turnKeys(split.turns);
   const bases = split.turns.map((rows, index) => {
-    // A settled turn keeps its row array and its position.
     const positional = previousTurns[index];
     const key = positional?.messages === rows ? positional.key : keyOf(index);
     const cached = positional?.key === key ? positional : findPrevious(key);
@@ -947,8 +794,6 @@ export function mergeToolResultsIncremental(
       },
     };
   });
-  // The fold reads only the agent cards and reads, and the order of reads.
-  // When none of them changed, every turn keeps the effects it had.
   const carried =
     previous !== undefined &&
     split.checkpoint === previous.split &&
@@ -973,7 +818,6 @@ export function mergeToolResultsIncremental(
     ),
   );
   const turns: MergedTurn[] = [];
-  // Settled turns at the start keep their output; it is copied at once.
   let sharedPrefix = previous !== undefined;
   let prefixLength = 0;
   let output: DisplayMessage[] = [];
@@ -1033,11 +877,6 @@ export function mergeToolResultsIncremental(
   };
 }
 
-/**
- * Each turn's key: its first row id, numbered after the first turn with it.
- * One lookup (the streaming turn) scans the earlier turns; more key every
- * turn in one pass.
- */
 function turnKeys(
   turns: readonly (readonly ChatMessage[])[],
 ): (index: number) => string {
@@ -1067,7 +906,6 @@ function turnKeys(
   };
 }
 
-/** Finds a previous turn by key, indexing them on first use. */
 function previousTurnLookup(
   turns: readonly MergedTurn[],
 ): (key: string) => MergedTurn | undefined {
@@ -1091,11 +929,6 @@ function sameStrings(
   );
 }
 
-/**
- * Whether two fold nodes feed the fold the same way. A streamed update
- * merges its turn again, so its nodes are new objects for the same cards
- * and reads.
- */
 function sameFoldNode(left: FoldNode, right: FoldNode): boolean {
   if (left === right) return true;
   if (left.kind === 'agent' && right.kind === 'agent')
@@ -1123,12 +956,6 @@ function sameNumbers(
 
 const foldNodeAliasCache = new WeakMap<readonly FoldNode[], number[]>();
 
-/**
- * For each fold node, the position of the first node for the same card or
- * read block (a shared sub-block list reaches one block more than once), or
- * -1 for a revisit. The fold keys its results by block, so two node lists
- * resolve alike only when they share blocks alike.
- */
 function foldNodeAliases(nodes: readonly FoldNode[]): number[] {
   const cached = foldNodeAliasCache.get(nodes);
   if (cached) return cached;
@@ -1144,12 +971,6 @@ function foldNodeAliases(nodes: readonly FoldNode[]): number[] {
   return aliases;
 }
 
-/**
- * When the turns hold the same agent cards and TaskOutput reads in the same
- * order as before (turns without any aside), shared alike, the fold resolves
- * the same way: each turn's effects, carried from its counterpart.
- * Otherwise undefined.
- */
 function carriedFoldEffects(
   previous: readonly MergedTurn[],
   next: readonly (readonly FoldNode[])[],
@@ -1185,7 +1006,6 @@ const messagesByIdCache = new WeakMap<
   ReadonlyMap<string, DisplayMessage>
 >();
 
-/** A turn's display messages by id, built once per turn output. */
 function displayMessagesById(
   messages: readonly DisplayMessage[],
 ): ReadonlyMap<string, DisplayMessage> {
@@ -1197,12 +1017,6 @@ function displayMessagesById(
   return byId;
 }
 
-/**
- * Find a previous display message by id in a turn this merge did not keep,
- * for a message whose own turn did not have it before (a turn boundary
- * moved). A kept turn still holds its messages, so only the replaced turns
- * are searched, indexed once on first use; the latest turn wins.
- */
 function previousMessageLookup(
   turns: readonly MergedTurn[],
   kept: ReadonlySet<MergedTurn>,
@@ -1224,12 +1038,6 @@ function mergeToolResultsFresh(
   messages: readonly ChatMessage[],
   usageOf: (id: string) => AgentUsage | undefined,
 ): DisplayMessage[] {
-  // 1. Separate main-flow messages from subagent messages.
-  //
-  // Provider-neutral grouping: prefer `parentBlockId` (Codex / new code) and
-  // fall back to `parentToolUseId` (Claude / legacy). This keeps Claude's
-  // existing `Agent` grouping intact while letting Codex subagent rows nest
-  // under their `codex_agent_call` parent.
   const mainMessages: ChatMessage[] = [];
   const subagentMsgsByParent = new Map<string, ChatMessage[]>();
 
@@ -1247,7 +1055,6 @@ function mergeToolResultsFresh(
     }
   }
 
-  // 2. Collect tool_result blocks from main-flow messages
   const resultMap = new Map<string, ToolResult>();
   for (const msg of mainMessages) {
     for (const block of msg.blocks) {
@@ -1257,10 +1064,6 @@ function mergeToolResultsFresh(
     }
   }
 
-  // 2b. Build an agentId → friendly recipient-name mapping so a later
-  // `SendMessage` `to` id can be rendered as the agent/task it targets. The
-  // recipient name prefers the dispatch `description`, falling back to the
-  // `subagent_type`.
   const recipientByAgentId = new Map<string, string>();
   for (const msg of mainMessages) {
     for (const block of msg.blocks) {
@@ -1274,7 +1077,6 @@ function mergeToolResultsFresh(
           recipientName = getObjectStringField(parsed, 'description') ?? '';
           recipientName ||= getObjectStringField(parsed, 'subagent_type') ?? '';
         }
-        // The Agent tool_use id can itself be a `SendMessage` target.
         if (recipientName) {
           recipientByAgentId.set(block.toolUseId, recipientName);
         }
@@ -1289,20 +1091,14 @@ function mergeToolResultsFresh(
     }
   }
 
-  // 3. For each subagent group, merge their blocks into DisplayBlocks
   const subBlocksByParent = new Map<string, DisplayBlock[]>();
   const visitingParents = new Set<string>();
   const buildSubBlocks = (parentId: string): DisplayBlock[] => {
     const cached = subBlocksByParent.get(parentId);
     if (cached) return cached;
-    // Imported/persisted data can contain an invalid parent cycle. Never
-    // construct a recursive display tree from one.
     if (visitingParents.has(parentId)) return [];
     visitingParents.add(parentId);
     const subMsgs = subagentMsgsByParent.get(parentId) ?? [];
-    // A multi-receiver Codex group holds several threads' rows, and Codex
-    // item ids are unique only per thread, so a result pairs with the call of
-    // its own thread. Rows without a thread keep the plain id lookup.
     const subResultMap = new Map<string, ToolResult>();
     const threadResultMap = new Map<string, ToolResult>();
     const threadResultKey = (threadId: string, toolUseId: string): string =>
@@ -1394,7 +1190,6 @@ function mergeToolResultsFresh(
     buildSubBlocks(parentId);
   });
 
-  // 4. Build display messages, attaching sub-blocks to agent blocks
   const managedCalls = new Set(
     mainMessages.flatMap((message) =>
       message.blocks.flatMap((block) =>
@@ -1423,9 +1218,6 @@ function mergeToolResultsFresh(
         if (isTransientCodexSpawnStart(block)) {
           continue;
         }
-        // Convert the persisted Codex collab block into the renderer's
-        // `codex_agent` display block. SubBlocks come from the
-        // provider-neutral grouping above (keyed by `agentBlockId`).
         displayBlocks.push(
           parseCodexAgentBlock(
             block,
@@ -1503,11 +1295,6 @@ function mergeToolResultsFresh(
   return out;
 }
 
-// ---------------------------------------------------------------------------
-// Structural sharing for display messages
-// ---------------------------------------------------------------------------
-
-/** Nesting bound for the structural comparison; deeper values never share. */
 const MAX_STRUCTURAL_SHARING_DEPTH = 64;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -1518,13 +1305,6 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return prototype === Object.prototype || prototype === null;
 }
 
-/**
- * True when two JSON-shaped values are indistinguishable: equal primitives,
- * arrays of equal elements, or plain objects with the same own keys in the
- * same order and equal values. Any other object compares by identity, so a
- * `true` result means substituting one value for the other cannot change
- * anything a reader observes, including key enumeration and serialization.
- */
 function structurallyEqual(left: unknown, right: unknown, depth = 0): boolean {
   if (Object.is(left, right)) return true;
   if (depth >= MAX_STRUCTURAL_SHARING_DEPTH) return false;
@@ -1554,8 +1334,6 @@ function shareDisplayBlock(
   next: DisplayBlock,
 ): DisplayBlock {
   if (structurallyEqual(previous, next)) return previous;
-  // A changed agent block still shares its unchanged sub-blocks, so a late
-  // subagent row re-renders only the nested blocks that changed.
   if (next.type === 'agent' && previous.type === 'agent') {
     const subBlocks = shareDisplayBlocks(previous.subBlocks, next.subBlocks);
     return subBlocks === next.subBlocks ? next : { ...next, subBlocks };
@@ -1574,11 +1352,6 @@ function shareDisplayBlock(
   return next;
 }
 
-/**
- * Positional structural sharing for one block list. Returns `previous` when
- * every block is unchanged, `next` when nothing could be shared, and
- * otherwise a new list mixing shared and new blocks.
- */
 function shareDisplayBlocks(
   previous: DisplayBlock[],
   next: DisplayBlock[],
@@ -1625,12 +1398,6 @@ function shareDisplayMessage(
   return blocks === next.blocks ? next : { ...next, blocks };
 }
 
-/**
- * Structural sharing across two `mergeToolResults` outputs: each message of
- * `next` whose id appears in `previous` keeps the previous message and block
- * objects wherever they are structurally identical. The result is deep-equal
- * to `next`; only object identity differs.
- */
 export function shareDisplayMessages(
   previous: DisplayMessage[],
   next: DisplayMessage[],

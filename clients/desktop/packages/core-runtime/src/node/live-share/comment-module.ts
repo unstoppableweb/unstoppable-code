@@ -38,26 +38,6 @@ import {
   type LiveShareAdmit,
 } from './host-module';
 
-/**
- * `core.liveShareComment.*` (CAN-10119, D8, D13): what live share viewers
- * write in a shared chat, kept in the host's comment store and broadcast to
- * every viewer of the entry. Viewer calls admit the relay's attestation
- * again first (the same admission as `core.liveShareHost.*`), so a removed
- * grant, share or entry can't read, write or delete. Open event streams are
- * admitted again every 15 seconds.
- *
- * Nothing here reaches an agent. The only way a comment's text leaves for
- * one is `owner.quote`, which the owner's own Send calls with the id of the
- * comment the owner attached, and which returns it wrapped as untrusted,
- * attributed data.
- *
- * Room mode (CAN-10563): the owner writes room messages too
- * (`owner.create`), stored under a grant id no viewer holds. Who is in
- * which chat lives here in memory only: a viewer is in a chat while its
- * `viewer.here` stream for that chat is open, and the owner reads it with
- * `owner.here`. Nothing about presence is written to disk.
- */
-
 export interface LiveShareCommentModuleOptions {
   readonly admit: LiveShareAdmit;
   readonly grants: Pick<LiveShareHostGrantStore, 'viewers'>;
@@ -66,10 +46,8 @@ export interface LiveShareCommentModuleOptions {
   readonly readmitIntervalMs?: number;
 }
 
-/** The name a comment carries when the owner entered none for its grant. */
 const UNLABELLED_VIEWER = 'Viewer';
 
-/** One open `viewer.here` stream: that viewer is in that chat now. */
 interface HereRow {
   readonly grantId: string;
   readonly chatId: string;
@@ -85,11 +63,6 @@ function utf8Length(text: string): number {
   return new TextEncoder().encode(text).length;
 }
 
-/**
- * A sliding one-minute window per grant, one viewer on one share (D13: 30
- * a minute). A create that fails, or that the store finds already written,
- * gives its slot back.
- */
 function createCommentLimiter(now: () => number): {
   take(key: string): number | null;
   refund(key: string, at: number): void;
@@ -123,11 +96,6 @@ function byOwner(comment: LiveShareStoredComment): boolean {
   return comment.grantId === LIVE_SHARE_OWNER_COMMENT_GRANT_ID;
 }
 
-/**
- * A comment as a caller receives it. The owner's own room messages carry
- * `byOwner` (main drops it for a viewer on an earlier version) and their
- * author is never removed.
- */
 function project(
   comment: LiveShareStoredComment,
   chatId: string,
@@ -148,35 +116,21 @@ function project(
   };
 }
 
-/** An attached comment, wrapped for the owner's turn. */
 export interface LiveShareQuote {
   readonly commentId: string;
   readonly authorName: string;
-  /**
-   * Attributed, untrusted data inside a `<system_instruction>`; for the
-   * owner's own room message, their own words.
-   */
   readonly text: string;
-  /** The message's length in UTF-8 bytes, for the room attach budget. */
   readonly bodyBytes: number;
   readonly byOwner?: true;
 }
 
 export interface LiveShareQuotes {
-  /**
-   * The comment from this chat's own store, wrapped as attributed,
-   * untrusted data; `notFound` when this chat has no such comment.
-   */
   quote(
     key: LiveShareCommentChatKey,
     commentId: string,
   ): Promise<LiveShareQuote>;
 }
 
-/**
- * The one place a comment's text leaves for an agent (CAN-10119, CAN-10172):
- * `core.liveShareComment.owner.quote`, and core-daemon's own send route.
- */
 export function createLiveShareQuotes(
   comments: Pick<LiveShareCommentStore, 'get'>,
 ): LiveShareQuotes {
@@ -184,8 +138,6 @@ export function createLiveShareQuotes(
     quote: async (key, commentId) => {
       const comment = await comments.get(key, commentId.toLowerCase());
       if (!comment) throw liveShareCommentNotFound();
-      // The owner's own room message is their request, not another
-      // person's text (CAN-10563).
       const owners = byOwner(comment);
       return {
         commentId: comment.commentId,
@@ -204,9 +156,6 @@ export function createLiveShareCommentModule(
   options: LiveShareCommentModuleOptions,
 ): RuntimeModule {
   const { grants, comments } = options;
-  // The owner's room messages are stored under a reserved grant id; no
-  // viewer is ever admitted under it, whatever the grant list says, so a
-  // viewer's message can never read as the owner's (CAN-10563).
   const admit: LiveShareAdmit = (viewer) =>
     viewer.grantId === LIVE_SHARE_OWNER_COMMENT_GRANT_ID
       ? Promise.reject(liveShareNotAdmitted())
@@ -253,11 +202,6 @@ export function createLiveShareCommentModule(
     return { deleted: deleted !== null };
   };
 
-  /**
-   * Writes one message, a viewer's or the owner's: the size limit, one
-   * slot of the author's per-minute budget (a retry of one already written
-   * takes none), then the store, which broadcasts a new one to the entry.
-   */
   const create = async (params: {
     readonly key: LiveShareCommentChatKey;
     readonly author: {
@@ -265,7 +209,6 @@ export function createLiveShareCommentModule(
       readonly userId: string;
       readonly authorName: string;
     };
-    /** Whose per-minute budget the message takes. */
     readonly budget: string;
     readonly commentId: string;
     readonly body: string;
@@ -280,7 +223,6 @@ export function createLiveShareCommentModule(
         retry: { kind: 'never' },
       });
     const existing = await comments.get(key, params.commentId);
-    // A retry of a create that already landed isn't counted again.
     const retried = existing?.grantId === author.grantId;
     const slot = retried ? null : limiter.take(params.budget);
     if (!retried && slot === null)
@@ -307,16 +249,10 @@ export function createLiveShareCommentModule(
     }
     const { comment, created } = stored;
     if (created) broadcast(key, 'created', comment);
-    // A concurrent retry the store wrote once costs one slot.
     else if (slot !== null) limiter.refund(params.budget, slot);
     return comment;
   };
 
-  /**
-   * Who is in which chat now (CAN-10563), per entry: one row per open
-   * `viewer.here` stream. Memory only; a stream that closes, or fails its
-   * admission again, leaves at once.
-   */
   const here = new Map<string, Map<symbol, HereRow>>();
   const hereListeners = new Map<string, Set<() => void>>();
   const hereChanged = (key: string): void => {
@@ -343,7 +279,6 @@ export function createLiveShareCommentModule(
             viewer.grantId,
           );
         },
-        // The owner's own room messages read as theirs (CAN-10563).
         'core.liveShareComment.owner.list': (key) =>
           listFor(key, LIVE_SHARE_OWNER_COMMENT_GRANT_ID),
         'core.liveShareComment.owner.here': async ({ projectId, entryId }) => {
@@ -384,7 +319,6 @@ export function createLiveShareCommentModule(
               authorName: active.get(viewer.grantId) ?? UNLABELLED_VIEWER,
             },
             budget: viewer.grantId,
-            // Ids are kept lowercase, as the owner's quote marker names them.
             commentId: givenId.toLowerCase(),
             body,
             anchorMessageId: anchorMessageId ?? null,
@@ -400,8 +334,6 @@ export function createLiveShareCommentModule(
           authorName,
         }) => {
           const active = await grants.viewers(projectId, entryId);
-          // Room messages belong to a shared entry; anywhere else nobody
-          // would read them.
           if (active.size === 0)
             throw new CanopyOperationError({
               kind: 'failed_precondition',
@@ -485,7 +417,6 @@ export function createLiveShareCommentModule(
               });
               return;
             }
-            // The author was on the list when it was written.
             emit({
               type: 'comment.created',
               comment: project(
@@ -532,8 +463,6 @@ export function createLiveShareCommentModule(
           let ended = false;
           let last: string | null = null;
           let chain: Promise<void> = Promise.resolve();
-          // Who else is in this chat, by the keys the hello names people
-          // by; sent again only when that changes.
           const send = (): void => {
             chain = chain.then(async () => {
               if (ended || context.signal.aborted) return;

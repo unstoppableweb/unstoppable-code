@@ -24,7 +24,6 @@ export function ChatDetailControl({
   onChange,
   disabled = false,
 }: {
-  /** The saved level, or `null` while it loads (no level is chosen). */
   readonly value: ChatDetail | null;
   readonly onChange: (next: ChatDetail) => void;
   readonly disabled?: boolean;

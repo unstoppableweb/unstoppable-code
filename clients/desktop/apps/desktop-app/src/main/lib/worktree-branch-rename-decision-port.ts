@@ -7,14 +7,6 @@ import type {
   WorktreeRecordTarget,
 } from './worktree-record-decisions';
 
-// The branch rename member of `W5RecordDecisionPort` (W6f1), applied through
-// the row writer the record used, unchanged. Kept apart so the other ports'
-// importers do not load it.
-
-/**
- * Records a rename on its row under the list lock, in the rename's boundary
- * step. `found` comes from the writer, the row from the updater's last pass.
- */
 export async function applyWorktreeBranchRenameDecision(
   target: WorktreeRecordTarget,
   decision: WorktreeBranchRenameDecision,

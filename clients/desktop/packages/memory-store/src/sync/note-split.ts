@@ -1,26 +1,9 @@
-/*
- * Cutting redacted memory text into note-sized pieces, in one place: a
- * conflict's side (design §13.2) and an import note first enable queues
- * (design §17) both go up as ordered notes when they do not fit one.
- *
- * Every caller redacts the whole text before it splits, because a secret
- * over several lines, such as a private key, is found only whole: a cut
- * inside one would leave each half unrecognizable and each piece would pass
- * the scan on its own. These helpers therefore only ever see redacted text,
- * and they keep the markers redaction left intact.
- */
-
 function utf8Bytes(text: string): number {
   return Buffer.byteLength(text, 'utf8');
 }
 
-/** The marker redaction leaves in place of a secret, such as `<SECRET>`. */
 const REDACTION_MARKER = /<[A-Za-z_-]+>/g;
 
-/**
- * Where to cut `line`, longer than `budget` bytes: after the longest prefix
- * that fits, at a code point, and never inside a redaction marker.
- */
 function cutWithin(line: string, budget: number): number {
   let bytes = 0;
   let end = 0;
@@ -38,15 +21,10 @@ function cutWithin(line: string, budget: number): number {
   return end;
 }
 
-/** The lines of `text`, each keeping its own line end. */
 function lines(text: string): string[] {
   return text.split(/(?<=\n)/);
 }
 
-/**
- * `text` in pieces of at most `budget` bytes, split at line ends when it
- * can and inside a line when one line alone is longer.
- */
 export function splitWithinBudget(text: string, budget: number): string[] {
   const parts: string[] = [];
   let part = '';
@@ -72,12 +50,6 @@ export function splitWithinBudget(text: string, budget: number): string[] {
   return parts;
 }
 
-/**
- * `text` in pieces of at most `budget` bytes, split only at line ends, or
- * null when one line alone is over the budget. For text whose lines are its
- * units, such as a document an import note carries: a piece cut mid-line
- * would read as two broken lines in the memory it is folded into.
- */
 export function splitOnLinesWithinBudget(
   text: string,
   budget: number,

@@ -1,15 +1,5 @@
 import type { DelegationPlacementRecords } from './placement-equality';
 
-/*
- * The reference placement for the equality check (ADR 23; CAN-6214): the
- * records desktop's core leaves when it dispatches a pipeline run's
- * `worker.pipeline.execution.start` to its in-process worker and the worker
- * answers, with identifiers and times replaced by stable ones. The
- * core-runtime golden (`pipeline-start-placement.qualification.test.ts`)
- * keeps it equal to what the operation ledger records, so every other
- * placement of a run start, such as a cloud run's (CP-21) or the daemon's
- * split worker (CAN-5098), is checked against desktop itself.
- */
 export const DESKTOP_PIPELINE_START_PLACEMENT: DelegationPlacementRecords = {
   target: {
     targetId: 'in_process_worker',

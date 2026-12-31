@@ -37,7 +37,6 @@ export function linuxDataRoots(
   ).slice(0, MAX_ROOTS);
 }
 
-/** Bounded reads also avoid blocking the main thread on FIFO/special-file entries. */
 export async function readDesktopBytes(
   file: string,
   limit: number,
@@ -84,11 +83,6 @@ function missing(error: unknown): boolean {
   );
 }
 
-/**
- * Claim IDs before opening/parsing files: hidden, invalid, oversized and dangling
- * user entries must never resurrect lower-priority system launchers.
- * An incomplete scan fails closed rather than weakening precedence.
- */
 export async function desktopFileIndex(
   roots: readonly string[],
 ): Promise<Map<string, string>> {
@@ -109,7 +103,6 @@ export async function desktopFileIndex(
       if (missing(error)) return;
       throw error;
     }
-    // opendir streams entries instead of allocating an unbounded readdir result.
     const children: string[] = [];
     for await (const entry of directory) {
       if (++entries > MAX_ENTRIES) throw new Error('Desktop scan limit');
@@ -120,7 +113,6 @@ export async function desktopFileIndex(
         if (!result.has(id)) result.set(id, posix.join(root, name));
       }
     }
-    // Top-level IDs win same-root nested collisions; deterministic nested traversal.
     for (const child of children.sort()) await walk(root, child, depth + 1);
   };
   try {
@@ -136,8 +128,6 @@ export async function linuxExecutable(
   command: string,
 ): Promise<{ command: string; canonical: string } | undefined> {
   if (!isSafeDesktopCommand(command)) return undefined;
-  // Share the app's cached login-shell PATH, including a cold startup from a
-  // desktop launcher with a minimal inherited PATH. Absolute entries need no probe.
   const searchPath = !posix.isAbsolute(command) && !command.includes('/');
   if (searchPath) await prewarmLoginShellPath();
   const candidates = posix.isAbsolute(command)
@@ -155,11 +145,8 @@ export async function linuxExecutable(
       if (!isSafeDesktopCommand(resolved) || !(await stat(resolved)).isFile())
         continue;
       await access(resolved, constants.X_OK);
-      // Keep the selected executable path (CLI symlinks can have dispatch semantics).
       return { command: file, canonical: resolved };
-    } catch {
-      /* Missing/unexecutable PATH entries are normal. */
-    }
+    } catch {}
   }
   return undefined;
 }

@@ -10,11 +10,9 @@ export interface W5ColdHostOptions {
   readonly dataRoot: string;
   readonly workerEntry: string;
   readonly confinementAddon?: string;
-  /** Additional trusted host checks cannot replace the core capability. */
   readonly admission?: () => Promise<void>;
 }
 
-/** Diagnosis never starts a worker; only admitted maintenance can recover/write. */
 export function createW5MaintenanceHost(
   options: W5ColdHostOptions,
 ): W5CommitLogHost {

@@ -6,11 +6,15 @@ import {
   type CanopyHandlerContext,
   type RuntimeModule,
 } from '@canopy/core-runtime';
-import { QUEUE_ENTRY_REVISION_CONFLICT_REASON } from '@canopy/core-runtime/node/chat/host/queue/receipt-reasons';
+import {
+  QUEUE_ENTRY_REVISION_CONFLICT_REASON,
+  STEER_REQUEUED_REASON,
+} from '@canopy/core-runtime/node/chat/host/queue/receipt-reasons';
 import {
   assertChatPairingAuthorized,
   CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
   ChatDispatchAuthorizationRegistry,
+  type ChatPairingCheck,
 } from '@canopy/core-runtime/node/chat/queue/chat-dispatch-authorization';
 import {
   ChatScopePathEscapeError,
@@ -22,7 +26,7 @@ import {
   isAutomationRunInput,
   sameDelivery,
   type ChatQueueEntryGuard,
-  type ChatQueueMutationResult,
+  type ChatQueueSteerResult,
   type ChatQueueOwnershipPort,
   type ChatQueuePersistenceMutation,
   type ChatQueuePersistenceWrite,
@@ -40,21 +44,21 @@ import {
   ChatStateRevisionConflictError,
 } from '@canopy/core-runtime/node/chat/state/services/chat-state-contracts';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import { buildUserMessage } from '@canopy/core-runtime/node/chat/state/services/chat-user-prompt-record';
 import {
   IdentifierValidationError,
   isValidId,
   validateId,
 } from '@canopy/core-runtime/node/identifiers';
-import {
-  createEmptyPluginSelections,
-  normalizeChatTabPluginSelections,
-} from '@canopy/core-runtime/node/preferences/domain';
+import { worktreeIdForStorageKey } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { createEmptyPluginSelections } from '@canopy/core-runtime/node/preferences/domain';
 import {
   evaluateStorageWrite,
   StorageWriteRefusedError,
   type StorageOwnershipRow,
 } from '@canopy/core-runtime/storage';
 import {
+  CORE_CHAT_QUEUE_ENTRY_TEXT_CHUNK,
   CORE_CHAT_QUEUE_SNAPSHOT_UNAVAILABLE,
   CORE_INSTRUCTION_DEFINITIONS,
   CORE_QUERY_DEFINITIONS,
@@ -62,27 +66,88 @@ import {
   type CanopyInstructionResult,
   type CanopyQueryParams,
   type CanopyQueryResult,
+  type CoreChatQueueEntryFile,
+  type VoiceBridgeIdentity,
 } from '@canopy/protocol/canopy-core';
+import { classifyChatScopeProject } from '@canopy/protocol/chat-targets';
 import {
-  classifyChatScopeProject,
-  isLegacyWorkflowArchiveScopeId,
-  isWorkflowAssistantScopeId,
-  PIPELINE_EDITOR_PROJECT_ID,
-} from '@canopy/protocol/chat-targets';
+  assertWorkflowMessageFiles,
+  assertWorkflowTurnsOpen,
+  isWorkflowAssistantProject,
+} from './chat-host-workflow-scopes';
+import { automationStartNotice } from './chat-automation-run-send';
+import {
+  isAgentsAnswer,
+  isDaemonQueuedAgentRow,
+  isWaitingAgentRow,
+} from './chat-turn-launch-features';
 import { stableStringify } from '@canopy/protocol/plans';
-import { readAutoResumeMetadata } from '@canopy/protocol/remote-control/shell';
-import { chatAgentSent } from '@canopy/protocol/remote-control/shell/external-agent-sender';
+import { CHAT_CHANGE_NOT_SAVED_REASON } from '@canopy/core-runtime/node/chat/state/lib/chat-set-model-reducer';
+import { CHAT_SEND_NOT_SAVED_REASON } from '@canopy/protocol/remote-control/shell/input-delivery';
+import type { DaemonChatBotGate } from './chat-bot-archive-state';
+import { REASON_CLOSE_BACKGROUND_WORK } from './chat-host-archive';
 import {
+  type ChatTurnLaunchAttemptRecord,
+  ChatTurnLaunchAttemptsView,
+  DAEMON_CHAT_AGENT_SEND_GRANT,
   guardDaemonChatBotStorage,
   isChatScopeWriterLockError,
+  resolveDaemonChatStorageDirectory,
   resolveDaemonChatTabsFilePath,
 } from './chat-host-ports';
+import { STEER_REFUSED } from './chat-host-steer';
+import { givenBy } from './chat-turn-given';
+import {
+  assertHostAttachmentPaths,
+  hostAttachmentsOf,
+  messageHostAttachments,
+  namedHostFiles,
+  namesOnlyHeldFiles,
+  type ChatHostAttachments,
+} from './chat-host-attachments';
+import type { DaemonChatFileRoots } from './chat-host-file-roots';
+import { storedInstructions } from './chat-host-pending-instructions';
+import { cutOffLaunchChatsOf, fencedChatsOf } from './chat-recovery-fences';
+import {
+  carriedAttemptFields,
+  noteWaitingResumesStopped,
+} from './chat-turn-attempt-fields';
+import {
+  holdsQueuedRowFiles,
+  queuedRowFiles,
+  readableRowFiles,
+} from './chat-queued-row-files';
+import {
+  usageLimitRowIds,
+  withUsageLimitReason,
+} from './chat-queued-row-sender';
 import {
   assertDerivedChatStorageConfined,
+  DerivedChatStorageConfinementTransientError,
   unservedScope,
   unwrapCauseChain,
 } from './chat-host-reads';
+import { chatStorageRefusalIn } from './chat-storage-refusals';
+import { desktopSharedPluginSelectionsNormalizer } from './canopy-json-source';
+import { pluginSelectionsEqual } from './catalog-selection';
+import { withoutRemoteCaller } from './chat-host-lifecycle-remote';
+import {
+  mintRequeuedAttempt,
+  requeuedSteerIds,
+  requeueRefusal,
+  RequeueRefusedError,
+} from './chat-host-requeue';
+import {
+  assertHoldReleaseTrusted,
+  assertRemoteQueueActorTrusted,
+  createRemoteQueueHolds,
+  openRemoteQueueAction,
+} from './chat-host-remote-queue';
+import { readDaemonChatCodexBackgroundWork } from './chat-codex-background-work';
 import { DaemonRepositoryPortRefusalError } from './chat-repository-port';
+import { isDaemonChatSplitLockedError } from './chat-turn-split-lock';
+import { restoreTurnLatch } from './chat-turn-start-latch';
+import { pairedRequestBinding } from './chat-host-paired-retry';
 import {
   DaemonWorkspacePathTransientError,
   DaemonWorkspaceScopeUnservedError,
@@ -93,57 +158,18 @@ import {
   DaemonWorkspaceWorktreeUnknownError,
 } from './chat-workspace-port-s2';
 
-/**
- * The daemon chat queue host and instruction module (CAN-9199 S29a):
- * composes a daemon-owned `ChatQueueService` over `ChatStateV2Repository` and
- * serves `core.chat.queue.entry.cancel` and `core.chat.queue.entry.update`
- * (`mutation.kind: 'edit' | 'move' | 'lock'`; `'steer'` with live execution).
- *
- * - Ownership: every call checks `chat_storage_v2` and `chat_storage_manifests`
- *   against the compiled ownership rows before any I/O; while Electron main
- *   remains the writer, calls refuse `capability_unavailable` with
- *   `details.reason: 'ownership'`.
- * - Execution boundary: `ChatQueueService` runs with `holdDrainsForStartup()`
- *   until live provider execution composes (S29b/S31b); without it a steer
- *   refuses `capability_unavailable` (`details.reason: 'execution_uncomposed'`).
- *   So does `core.chat.queue.entry.force` (CAN-9199 B2-A, Run now and Send
- *   now) for a row it finds: it answers a gone row `not_found` and a stale
- *   entry revision `conflict` as in process, and changes nothing before the
- *   refusal. A held remote row is released only by a Run now pressed in this
- *   computer's window (CAN-7947); the wire carries no release, so the daemon
- *   never releases one.
- * - `core.chat.queue.snapshot.get` (CAN-9199 B2-A) reads every queued row of
- *   a worktree scope without draining or dispatching. Host-local attachment
- *   paths, file references and prompt contexts reach only a caller holding
- *   `core.chat.write` (Electron main's proven-peer session); every other
- *   caller reads `hasAttachments: true` instead.
- * - Provenance & attachments: an edit without `mutation.attachments` passes
- *   `'preserve'` so existing host-side attachment paths, file references, and
- *   sender provenance remain intact. The desktop's own window edit carries its
- *   captured attachments as `replace` or `clear` over the proven desktop peer
- *   session (the only caller granted `core.chat.write`), and the edit then
- *   sets them exactly as the in-process queue command does.
- * - Keyed idempotency: scope-partitioned command keys bind `[operation, params]`
- *   (excluding `_meta`), rejecting cross-parameter or cross-operation reuse
- *   with `conflict`, replaying settled outcomes as `already_applied`, and
- *   honoring durable repository receipts across daemon restarts.
- */
-
-/** The queue instructions this module registers, sorted. */
 export const DAEMON_CHAT_QUEUE_OPERATIONS = [
   'core.chat.queue.entry.cancel',
   'core.chat.queue.entry.force',
   'core.chat.queue.entry.update',
 ] as const;
 
-/** The queue queries this module registers (CAN-9199 B2-A). */
 export const DAEMON_CHAT_QUEUE_QUERIES = [
   'core.chat.queue.snapshot.get',
 ] as const;
 
 export const DAEMON_CHAT_QUEUE_MODULE = 'core.daemon.chat-queue';
 
-/** The `core.chat.queue.entry.update` mutations served in S29a. */
 export const DAEMON_CHAT_QUEUE_SERVED_UPDATE_MUTATIONS = [
   'edit',
   'move',
@@ -164,6 +190,8 @@ const REASON_MOVE_BUSY =
 const REASON_DISPATCH_BUSY = 'The queued message is currently being dispatched';
 const REASON_LOCK_UNAVAILABLE = 'This message is no longer available to edit.';
 const REASON_LOCK_BUSY = 'Another message operation is in progress';
+const REASON_WAITS_FOR_MAIN =
+  'This message waits for the desktop app to run it.';
 
 const PORTABLE_REASONS: ReadonlySet<string> = new Set([
   REASON_CHAT_CHANGED,
@@ -173,10 +201,11 @@ const PORTABLE_REASONS: ReadonlySet<string> = new Set([
   REASON_DISPATCH_BUSY,
   REASON_LOCK_UNAVAILABLE,
   REASON_LOCK_BUSY,
+  REASON_WAITS_FOR_MAIN,
   QUEUE_ENTRY_REVISION_CONFLICT_REASON,
+  STEER_REFUSED,
 ]);
 
-/** Persisted live canonical turn statuses that queue reconciliation must preserve. */
 const LIVE_TURN_STATUSES: ReadonlySet<string> = new Set([
   'starting',
   'streaming',
@@ -186,7 +215,6 @@ const LIVE_TURN_STATUSES: ReadonlySet<string> = new Set([
 
 const MAX_BOUND_COMMAND_KEYS = 4_096;
 
-/** Bound on edited queued message text, matching desktop chat command validation. */
 const MAX_TEXT_LENGTH = 512 * 1024;
 
 type CancelParams = CanopyInstructionParams<'core.chat.queue.entry.cancel'>;
@@ -196,18 +224,118 @@ type QueueParams = CancelParams | UpdateParams | ForceParams;
 type SnapshotParams = CanopyQueryParams<'core.chat.queue.snapshot.get'>;
 type SnapshotResult = CanopyQueryResult<'core.chat.queue.snapshot.get'>;
 
-/** Queued-row fields that carry host-local paths, kept from non-writers. */
 const HOST_ATTACHMENT_FIELDS = [
   'attachmentPaths',
   'fileReferences',
   'attachmentPromptContexts',
 ] as const;
 
-/**
- * One scope's queues for the caller: a chat writer reads the rows as the
- * host projects them; any other caller reads `hasAttachments` in place of
- * host-local attachment paths, file references and prompt contexts.
- */
+const ENTRY_READ_FIELDS = [
+  'supersedesUserMessageId',
+  'editLocked',
+  'promptSource',
+  'inputMode',
+  'waitingReason',
+] as const;
+
+function entryTextChunk(
+  result: SnapshotResult,
+  entry: NonNullable<SnapshotParams['entry']>,
+  files?: readonly CoreChatQueueEntryFile[],
+): SnapshotResult {
+  const snapshot = result.snapshots.find(
+    ({ chatId }) => chatId === entry.chatId,
+  );
+  const row = snapshot?.queue.find((candidate) =>
+    entry.entryId !== undefined
+      ? candidate.id === entry.entryId
+      : candidate.supersedesUserMessageId === entry.messageId,
+  );
+  if (!snapshot || !row) return { snapshots: [] };
+  const hasAttachments =
+    row.hasAttachments === true ||
+    HOST_ATTACHMENT_FIELDS.some((field) => {
+      const value = row[field];
+      return Array.isArray(value) && value.length > 0;
+    });
+  const start = Math.min(entry.textOffset ?? 0, row.text.length);
+  let end = Math.min(start + CORE_CHAT_QUEUE_ENTRY_TEXT_CHUNK, row.text.length);
+  const last = row.text.charCodeAt(end - 1);
+  if (
+    end < row.text.length &&
+    end > start + 1 &&
+    last >= 0xd800 &&
+    last <= 0xdbff
+  )
+    end -= 1;
+  return {
+    snapshots: [
+      {
+        ...snapshot,
+        queue: [
+          {
+            id: row.id,
+            text: row.text.slice(start, end),
+            enqueuedAtMs: row.enqueuedAtMs,
+            ...(typeof row.revision === 'number' && {
+              revision: row.revision,
+            }),
+            ...Object.fromEntries(
+              ENTRY_READ_FIELDS.flatMap((field) => {
+                const value = row[field];
+                return typeof value === 'boolean' || typeof value === 'string'
+                  ? [[field, value] as const]
+                  : [];
+              }),
+            ),
+            ...(hasAttachments && { hasAttachments: true as const }),
+            textOffset: start,
+            textLength: row.text.length,
+            ...(files && files.length > 0 && { files: [...files] }),
+            ...(files?.length === 0 &&
+              holdsQueuedRowFiles(row) && { filesWithheld: true as const }),
+          },
+        ],
+      },
+    ],
+  };
+}
+
+async function entryFilesForMain(
+  repository: ChatStateV2Repository,
+  scope: ScopeKey,
+  entry: NonNullable<SnapshotParams['entry']>,
+): Promise<readonly CoreChatQueueEntryFile[]> {
+  try {
+    const state = await repository.getState(
+      scope,
+      { chatIds: [entry.chatId] },
+      { initializeIfMissing: false },
+    );
+    const row = state.runtimeByChatId[entry.chatId]?.queuedMessages?.find(
+      ({ id, request }) =>
+        entry.entryId !== undefined
+          ? id === entry.entryId
+          : request.userMessageId === entry.messageId,
+    );
+    if (!row) return [];
+    const record = new ChatTurnLaunchAttemptsView(
+      await repository.getTurnLaunchAttempts(scope),
+      0,
+    ).forMessage(entry.chatId, row.request.userMessageId);
+    if (
+      record?.state !== 'admitted' ||
+      record.claim ||
+      !record.queuedBehindHost ||
+      record.queueEntryId !== row.id
+    )
+      return [];
+    return readableRowFiles(queuedRowFiles(record, row.request)) ?? [];
+  } catch {
+    return [];
+  }
+}
+
 function projectQueueSnapshots(
   snapshots: ReturnType<ChatQueueService['getWorktreeSnapshots']>,
   writer: boolean,
@@ -248,135 +376,202 @@ type ChatMutation = Parameters<ChatStateV2Repository['transact']>[1][number];
 type PersistedHostQueuedMessage = NonNullable<
   ChatState['runtimeByChatId'][string]['queuedMessages']
 >[number];
+export type DaemonChatQueuedRow = PersistedHostQueuedMessage;
+
+export function isDaemonChatQueuedRow(
+  value: unknown,
+): value is DaemonChatQueuedRow {
+  if (!isPlainRecord(value)) return false;
+  const { id, origin, enqueuedAtMs, request } = value;
+  if (
+    typeof id !== 'string' ||
+    (origin !== 'desktop' && origin !== 'portal') ||
+    typeof enqueuedAtMs !== 'number' ||
+    !isPlainRecord(request)
+  )
+    return false;
+  return (
+    ['projectId', 'worktreeId', 'chatId', 'userMessageId', 'text'] as const
+  ).every((field) => typeof request[field] === 'string');
+}
 type ChatSendMessageRequest = PersistedHostQueuedMessage['request'];
 type ChatQueueTarget = Parameters<ChatQueueService['cancel']>[0];
 
 export interface DaemonChatQueueHandle {
   readonly service: ChatQueueService;
-  /** Clears any scheduled timers without mutating persisted state. */
   dispose(): void;
 }
 
 type ChatQueueDependencies = ConstructorParameters<typeof ChatQueueService>[0];
 
-/**
- * CAN-9199 CQ-1: the live turn execution the daemon queue drains into. The
- * chat host passes one only where it composes turn attempts (CAN-9199
- * L2-1'); without one the queue keeps its fail-closed defaults: dispatch and
- * cancel refuse `execution_uncomposed`, no provider turn reads active, and
- * drains stay held.
- */
 export interface DaemonChatQueueExecutionSeam {
+  readonly onSenderHold?: ChatQueueDependencies['onSenderHold'];
+  readonly onNoDispatch?: ChatQueueDependencies['onNoDispatch'];
+  readonly onDequeue?: ChatQueueDependencies['onDequeue'];
+  readonly onDrain?: ChatQueueDependencies['onDrain'];
   readonly ownerAtEdit?: ChatQueueDependencies['ownerAtEdit'];
+  readonly editsKeepAnyAttempt?: true;
+  readonly returnInterrupted?: (
+    scope: ScopeKey,
+    chatId?: string,
+  ) => Promise<void>;
   readonly dispatch: ChatQueueDependencies['dispatch'];
   readonly cancel: ChatQueueDependencies['cancel'];
   readonly hasActiveProviderTurn: ChatQueueDependencies['hasActiveProviderTurn'];
+  readonly isChatSessionLost?: ChatQueueDependencies['isChatSessionLost'];
+  readonly waitsForMain?: (error: unknown) => boolean;
+  readonly isTurnHeldForBackgroundWork?: (error: unknown) => boolean;
 }
 
 export interface DaemonChatQueueServiceOptions {
   readonly repository: ChatStateV2Repository;
+  readonly onMainRowChanged?: (
+    target: ChatQueueTarget,
+    attemptRef: string,
+  ) => void;
+  readonly offersServed?: boolean;
   readonly now?: () => number;
   readonly onError?: (error: unknown, context: string) => void;
-  /** Absent in production until the daemon agent worker composes. */
   readonly execution?: DaemonChatQueueExecutionSeam;
-  /** CAN-9908 L2-A2a: the steer step, where turn attempts compose. */
   readonly steer?: ChatQueueDependencies['steerQueued'];
-  /**
-   * CAN-9199 CQ-2c-0: releases a watcher's chat delivery authority when the
-   * queue drops its send unsent (a deletion's discard, a cancel), as
-   * Electron main's queue does. The watcher receipts live in main's App
-   * Advisor store, which the daemon does not serve yet, so production
-   * passes none; the queue then releases nothing, as before.
-   */
   readonly releaseWatcherAuthority?: (deliveryId: string) => void;
-  /**
-   * CAN-9909 D3: the canonical turn ownership the queue admits by and a
-   * park's wake check reads (OQ-4). Production passes none until D5a.
-   */
   readonly ownership?: ChatQueueOwnershipPort;
-  /** CAN-9908 B3q: host-only deliveries the queue keeps but never dispatches. */
+  readonly isLiveRemoteRow?: (rowId: string) => boolean;
+  readonly onExternalRetryParked?: (rowId: string) => void;
+  readonly onStoppedRestore?: ChatQueueDependencies['onStoppedRestore'];
   readonly holdsHostDelivery?: ChatQueueDependencies['holdsHostDelivery'];
-  /**
-   * CAN-9908 L2-B3a: whether a delegate's host-issued delivery is still
-   * admitted by its chat's delegation root. Without one this daemon queue
-   * fails closed and admits none.
-   */
+  readonly drainHoldMs?: ChatQueueDependencies['drainHoldMs'];
+  readonly selectAfterSenderHold?: ChatQueueDependencies['selectAfterSenderHold'];
+  readonly isRefusedRow?: ChatQueueDependencies['isRefusedRow'];
   readonly isDelegationDeliveryActive?: ChatQueueDependencies['isDelegationDeliveryActive'];
+  readonly hasNativeBackgroundWork?: (target: ChatQueueTarget) => boolean;
+  readonly memoryHold?: ChatQueueDependencies['memoryHold'];
 }
 
 export interface DaemonChatCommandFingerprintClaim {
-  /** Marks the key as settled so later operations with different params conflict. */
   settle(): void;
-  /** Releases an unsettled hold after a conflict or thrown error. */
   release(): void;
 }
 
-/**
- * Scope-partitioned command-key fingerprint store shared across daemon chat
- * write modules (lifecycle + queue) so reusing a commandId across operations
- * or with different parameters conflicts instead of replaying another op's
- * receipt.
- */
 export interface DaemonChatCommandFingerprints {
   claim(key: string, fingerprint: string): DaemonChatCommandFingerprintClaim;
 }
 
 export interface DaemonChatQueueModuleOptions {
-  /**
-   * CAN-9199 L2-1': the queue runs with live execution (the host composed
-   * its turn attempts), so Run now / Send now force the row once the chat's
-   * turn ownership is known; absent, force refuses `execution_uncomposed`
-   * after its row checks.
-   */
   readonly liveExecution?: {
     readonly ownershipKnown: (target: {
       readonly projectId: string;
       readonly worktreeId: string;
       readonly chatId: string;
     }) => Promise<boolean>;
+    readonly runningTurnId?: (target: {
+      readonly projectId: string;
+      readonly worktreeId: string;
+      readonly chatId: string;
+    }) => string | undefined;
+    readonly noteEndedByPerson?: (target: {
+      readonly projectId: string;
+      readonly worktreeId: string;
+      readonly chatId: string;
+    }) => void;
   };
+  readonly runningTurns?: (
+    scope: ScopeKey,
+  ) => readonly { readonly chatId: string; readonly userMessageId: string }[];
+  readonly keptWork?: (scope: ScopeKey) => readonly string[];
+  readonly botGate?: DaemonChatBotGate;
   readonly getRepository: () => ChatStateV2Repository | undefined;
   readonly getQueue: () => ChatQueueService | undefined;
+  readonly fileRoots?: DaemonChatFileRoots;
+  readonly remotePaired?: (bridge: VoiceBridgeIdentity) => Promise<boolean>;
+  readonly offersServed?: boolean;
+  readonly onMainLost?: (listener: () => void) => void;
   readonly dataRoot: string;
   readonly ownership: readonly StorageOwnershipRow[];
   readonly now?: () => number;
   readonly commandFingerprints?: DaemonChatCommandFingerprints;
-  /**
-   * Wraps the module before it is served: the chat host passes the S27a
-   * scope admission (`wrapChatModuleWithScopeAdmission`) here, as it does for
-   * the lifecycle module. It wraps outside this module's command keys, so a
-   * fenced scope's answer binds no command key, and an admitted queue write
-   * is counted while it runs so a new fence waits for it to drain.
-   */
   readonly admit?: (module: RuntimeModule) => RuntimeModule;
-  /**
-   * CAN-9199 CQ-2c-0: runs a snapshot's hydration from chat storage admitted
-   * as a chat command is, so a deletion fence begun meanwhile waits for it
-   * and its freeze sees every row it hydrated. Answers false, running
-   * nothing, while a fence holds the scope: a fenced read hydrates no row
-   * the fence's freeze never captured.
-   */
   readonly admitHydration?: (
     scope: ScopeKey,
     hydrate: () => Promise<void>,
   ) => Promise<boolean>;
 }
 
+function editFilesUntrusted(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: 'Files cannot be added to this queued message.',
+    details: {
+      reason: 'host_send_untrusted',
+      operation: 'core.chat.queue.entry.update',
+    },
+    retry: { kind: 'never' },
+  });
+}
+
+async function assertEditFiles(
+  repository: ChatStateV2Repository,
+  fileRoots: DaemonChatFileRoots | undefined,
+  scope: ScopeKey,
+  row: { readonly chatId: string; readonly entryId: string },
+  files: ChatHostAttachments,
+): Promise<void> {
+  const { records } = new ChatTurnLaunchAttemptsView(
+    await repository.getTurnLaunchAttempts(scope),
+    0,
+  ).toLedger();
+  const { runtimeByChatId } = await repository.getState(scope, {
+    chatIds: [row.chatId],
+  });
+  const request = runtimeByChatId[row.chatId]?.queuedMessages?.find(
+    ({ id }) => id === row.entryId,
+  )?.request;
+  const fromAnother =
+    request?.remoteInput === true ||
+    (request?.agentSent !== undefined && request.agentSent !== null) ||
+    records.some(
+      (record) =>
+        record.chatId === row.chatId &&
+        record.queueEntryId === row.entryId &&
+        (record.pairedSender ??
+          record.remoteBridge ??
+          record.agentSend ??
+          record.agentSent) !== undefined,
+    );
+  if (fromAnother && !namesOnlyHeldFiles(files, hostAttachmentsOf(request)))
+    throw editFilesUntrusted();
+  if (isWorkflowAssistantProject(scope.projectId))
+    assertWorkflowMessageFiles(files);
+  else await assertHostAttachmentPaths(fileRoots, scope, files);
+}
+
+async function assertEditLeavesFiles(
+  repository: ChatStateV2Repository,
+  scope: ScopeKey,
+  row: { readonly chatId: string; readonly entryId: string },
+  files: ChatHostAttachments | 'kept' | undefined,
+): Promise<void> {
+  const { runtimeByChatId } = await repository.getState(scope, {
+    chatIds: [row.chatId],
+  });
+  const request = runtimeByChatId[row.chatId]?.queuedMessages?.find(
+    ({ id }) => id === row.entryId,
+  )?.request;
+  if (request && !namedHostFiles(files === 'kept' ? request : files))
+    throw invalid('A queued message needs text or a file.');
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-/**
- * The sha256 binding of one queue request: its operation name and canonical
- * params (everything but `_meta`). The daemon stamps it on every durable
- * receipt it writes, and a stored receipt replays only under the same one.
- */
 function queueRequestFingerprint(
   operation: (typeof DAEMON_CHAT_QUEUE_OPERATIONS)[number],
   params: QueueParams,
 ): string {
-  const { _meta: _ignored, ...canonical } = params;
+  const { _meta: _ignored, remoteActor: _actor, ...canonical } = params;
   void _ignored;
+  void _actor;
   return createHash('sha256')
     .update(stableStringify([operation, canonical]) ?? 'null')
     .digest('hex');
@@ -387,11 +582,11 @@ function commandFingerprintKeyAndHash(
   params: unknown,
 ): { readonly key: string; readonly fingerprint: string } | null {
   if (!isPlainRecord(params)) return null;
+  if (operation === 'core.chat.send.supersede') return null;
   const commandId = params['commandId'];
   if (typeof commandId !== 'string' || commandId.length === 0) return null;
   const meta = params['_meta'];
   if (isPlainRecord(meta) && meta['idempotencyKey'] !== commandId) {
-    // Let the instruction handler reject mismatched idempotency keys as invalid_argument.
     return null;
   }
   let projectId: string | undefined;
@@ -415,20 +610,27 @@ function commandFingerprintKeyAndHash(
   if (projectId === undefined || worktreeId === undefined) return null;
   const { _meta: _ignored, ...canonical } = params;
   void _ignored;
-  // CAN-9908: as the send's own binding, a send's launch intent is not part
-  // of it (a replay whose settings moved is the same send).
-  if (operation === 'core.chat.message.send') delete canonical['launchIntent'];
+  if (operation === 'core.chat.message.send') {
+    delete canonical['launchIntent'];
+    delete canonical['expectedTurnRunId'];
+    delete canonical['pendingSystemInstructionIds'];
+  }
+  if (operation.startsWith('core.chat.queue.entry.'))
+    delete canonical['remoteActor'];
   const key = JSON.stringify([projectId, worktreeId, commandId]);
+  const bound =
+    operation === 'core.chat.message.send'
+      ? pairedRequestBinding(canonical)
+      : canonical;
   const fingerprint = createHash('sha256')
-    .update(stableStringify([operation, canonical]) ?? 'null')
+    .update(
+      stableStringify([operation, withoutRemoteCaller(operation, bound)]) ??
+        'null',
+    )
     .digest('hex');
   return { key, fingerprint };
 }
 
-/**
- * Builds the bounded command-key fingerprint store shared between chat write
- * modules composed in `apps/core-daemon/src/chat-host.ts`.
- */
 export function createDaemonChatCommandFingerprints(): DaemonChatCommandFingerprints {
   const entries = new Map<
     string,
@@ -485,12 +687,6 @@ export function createDaemonChatCommandFingerprints(): DaemonChatCommandFingerpr
   };
 }
 
-/**
- * Wraps a chat write module's instruction handlers with the shared command-key
- * fingerprint store so command IDs claimed by lifecycle writes conflict when
- * reused by queue instructions (and vice versa), without altering the wrapped
- * module's name or definitions.
- */
 export function wrapChatModuleWithSharedCommandFingerprints(
   module: RuntimeModule,
   commandFingerprints: DaemonChatCommandFingerprints,
@@ -513,7 +709,15 @@ export function wrapChatModuleWithSharedCommandFingerprints(
       const claim = commandFingerprints.claim(parsed.key, parsed.fingerprint);
       try {
         const result = await handler(params, context);
-        if (isPlainRecord(result) && result['outcome'] === 'conflict') {
+        if (
+          isPlainRecord(result) &&
+          (result['outcome'] === 'conflict' ||
+            result['reason'] === REASON_CLOSE_BACKGROUND_WORK ||
+            (result['outcome'] === 'rejected' &&
+              (result['reason'] === CHAT_SEND_NOT_SAVED_REASON ||
+                (operation === 'core.chat.create' &&
+                  result['reason'] === CHAT_CHANGE_NOT_SAVED_REASON))))
+        ) {
           claim.release();
         } else {
           claim.settle();
@@ -564,23 +768,59 @@ function readId(value: string, label: string): string {
   return value;
 }
 
-/** Workflow assistant scopes stay behind Electron main's owner guard. */
 function assertScopeServed(scope: ScopeKey): void {
-  const project = scope.projectId.toLowerCase();
-  const worktree = scope.worktreeId.toLowerCase();
-  if (
-    project === PIPELINE_EDITOR_PROJECT_ID ||
-    isWorkflowAssistantScopeId(scope.worktreeId) ||
-    isWorkflowAssistantScopeId(worktree) ||
-    isLegacyWorkflowArchiveScopeId(scope.worktreeId) ||
-    isLegacyWorkflowArchiveScopeId(worktree)
-  ) {
-    throw new CanopyOperationError({
-      kind: 'permission_denied',
-      message: 'Workflow assistant chats are not managed here.',
+  assertWorkflowTurnsOpen(scope);
+}
+
+export function chatTurnNotEndedError(cause?: unknown): CanopyOperationError {
+  return new CanopyOperationError(
+    {
+      kind: 'failed_precondition',
+      code: 'core.chat.busy',
+      message:
+        'The running turn has not ended yet, so this message was not sent. It is still in the queue.',
       retry: { kind: 'never' },
-    });
-  }
+    },
+    cause,
+  );
+}
+
+const isTurnNotEndedRefusal = (error: unknown): boolean =>
+  error instanceof CanopyOperationError &&
+  error.payload.code === 'core.chat.busy';
+
+const waitingRowIds = (
+  queue: ChatQueueService,
+  target: ChatQueueTarget,
+): readonly string[] =>
+  queue
+    .getWorktreeSnapshots(target.projectId, target.worktreeId)
+    .find(({ chatId }) => chatId === target.chatId)
+    ?.queue.map(({ id }) => id) ?? [];
+
+async function putFirst(
+  queue: ChatQueueService,
+  target: ChatQueueTarget,
+  entryId: string,
+  canCommit: ChatPairingCheck | undefined,
+): Promise<void> {
+  const [first] = waitingRowIds(queue, target);
+  if (first === undefined || first === entryId) return;
+  await queue
+    .move(target, entryId, first, undefined, undefined, canCommit)
+    .catch(() => undefined);
+}
+
+function isWaitForMainRefusal(error: unknown): boolean {
+  if (!(error instanceof CanopyOperationError)) return false;
+  const { code, details } = error.payload;
+  return (
+    code === 'core.chat.turn.launch.refused' &&
+    typeof details === 'object' &&
+    details !== null &&
+    'reason' in details &&
+    details.reason === 'host_unavailable'
+  );
 }
 
 function portableReason(
@@ -602,10 +842,6 @@ function portableLockErrorReason(error: unknown): string {
   return REASON_LOCK_UNAVAILABLE;
 }
 
-/**
- * Translates scope, confinement, and storage errors into fixed-message typed
- * errors valid under the queue instructions' keyed error schema.
- */
 function translateQueueStorageError(
   error: unknown,
 ): CanopyOperationError | null {
@@ -646,7 +882,10 @@ function translateQueueStorageError(
         error,
       );
     }
-    if (candidate instanceof DaemonWorkspacePathTransientError) {
+    if (
+      candidate instanceof DaemonWorkspacePathTransientError ||
+      candidate instanceof DerivedChatStorageConfinementTransientError
+    ) {
       return new CanopyOperationError(
         {
           kind: 'unavailable',
@@ -687,11 +926,17 @@ function translateQueueStorageError(
         error,
       );
     }
-    if (candidate instanceof ChatStateRepositoryLoadError) {
+    if (
+      candidate instanceof ChatStateRepositoryLoadError &&
+      !chatStorageRefusalIn(candidate)
+    ) {
       return new CanopyOperationError(
         {
           kind: 'unavailable',
           message: 'Chat storage could not be loaded.',
+          ...(candidate.lasting && {
+            details: { reason: 'chat_storage_unreadable' },
+          }),
           retry: { kind: 'never' },
         },
         error,
@@ -701,8 +946,77 @@ function translateQueueStorageError(
   return null;
 }
 
-/** Reopens an answered async question when its queued answer is edited or cancelled. */
-function reopenAsyncQuestionMutations(
+export const questionIdIsShared = (
+  questions: readonly PersistedPendingQuestion[] | undefined,
+  requestId: string,
+): boolean =>
+  (questions ?? []).filter((question) => question.requestId === requestId)
+    .length > 1;
+
+export const REASON_QUESTION_SHARED =
+  'Two chats in this workspace hold this question, so nothing was saved.';
+
+export function asyncAnswerOwner(
+  question: PersistedPendingQuestion,
+): string | undefined {
+  if (question.answeredAt === undefined || question.dismissedAt !== undefined)
+    return undefined;
+  const id: unknown = Reflect.get(question, 'answerUserMessageId');
+  return typeof id === 'string' ? id : undefined;
+}
+
+export function formatAsyncAnswers(
+  answers: readonly {
+    readonly question: string;
+    readonly selectedOptions: readonly string[];
+    readonly freeformText?: string;
+  }[],
+): string {
+  return answers
+    .map(
+      (answer) =>
+        `Q: ${answer.question}\nA: ${answer.selectedOptions.join(', ')}` +
+        (answer.freeformText ? `\nAdditional: ${answer.freeformText}` : ''),
+    )
+    .join('\n\n');
+}
+
+function isAnswerPrompt(
+  prompt: PersistedMessage | undefined,
+  card: PersistedPendingQuestion,
+  fromQueue: boolean,
+  byAgent: PersistedMessage['agentSent'],
+): boolean {
+  const [block, ...others] = prompt?.blocks ?? [];
+  if (
+    !prompt ||
+    prompt.role !== 'user' ||
+    prompt.cancelled ||
+    stableStringify(prompt.agentSent) !== stableStringify(byAgent) ||
+    prompt.watcherFired !== undefined ||
+    prompt.autoResume !== undefined ||
+    (byAgent === undefined &&
+      prompt.userMessageSource !== undefined &&
+      prompt.userMessageSource !== 'human') ||
+    others.length > 0 ||
+    block?.type !== 'text'
+  )
+    return false;
+  const answer = block.asyncQuestionAnswer;
+  if (fromQueue && answer === undefined)
+    return (
+      card.answers !== undefined &&
+      block.text === formatAsyncAnswers(card.answers)
+    );
+  return (
+    answer?.startsTurn === true &&
+    answer.requestId === card.requestId &&
+    block.text === formatAsyncAnswers(answer.answers) &&
+    stableStringify(answer.answers) === stableStringify(card.answers)
+  );
+}
+
+export function reopenAsyncQuestionMutations(
   pendingQuestions: readonly PersistedPendingQuestion[] | undefined,
   chatId: string,
   questionId: string,
@@ -727,55 +1041,436 @@ function reopenAsyncQuestionMutations(
   return [{ type: 'pending_question.upserted', question: pendingQuestion }];
 }
 
+export function reopenOwnedAsyncAnswerMutations(
+  pendingQuestions: readonly PersistedPendingQuestion[] | undefined,
+  chatId: string,
+  request: {
+    readonly asyncQuestionId?: string;
+    readonly userMessageId: string;
+  },
+): ChatMutation[] {
+  const questionId = request.asyncQuestionId;
+  if (questionId === undefined) return [];
+  const owned = pendingQuestions?.some(
+    (question) =>
+      question.requestId === questionId &&
+      question.chatId === chatId &&
+      Reflect.get(question, 'answerUserMessageId') === request.userMessageId,
+  );
+  return owned
+    ? reopenAsyncQuestionMutations(pendingQuestions, chatId, questionId)
+    : [];
+}
+
+function reopenAnswerOfMessageMutations(
+  pendingQuestions: readonly PersistedPendingQuestion[] | undefined,
+  chatId: string,
+  messageId: string,
+  prompt: PersistedMessage | undefined,
+  fromQueue: boolean,
+  byAgent?: PersistedMessage['agentSent'],
+): ChatMutation[] {
+  const card = pendingQuestions?.find(
+    (question) =>
+      question.chatId === chatId &&
+      question.delivery === 'async' &&
+      asyncAnswerOwner(question) === messageId,
+  );
+  return card && isAnswerPrompt(prompt, card, fromQueue, byAgent)
+    ? reopenAsyncQuestionMutations(pendingQuestions, chatId, card.requestId)
+    : [];
+}
+
+export function unclaimedAnswerMutations(
+  state: ChatState,
+  view: ChatTurnLaunchAttemptsView,
+  record: ChatTurnLaunchAttemptRecord,
+): ChatMutation[] {
+  if (
+    record.state !== 'admitted' ||
+    record.claim !== undefined ||
+    record.stopRequestId !== undefined ||
+    record.outcome !== undefined ||
+    record.newChatStartedAt !== undefined ||
+    record.sessionUnsaved !== undefined ||
+    record.queuedBehindHost !== undefined ||
+    record.takenRow !== undefined ||
+    record.pairedSender !== undefined ||
+    record.remoteBridge !== undefined
+  )
+    return [];
+  return endWithUnrunAnswer(state, view, record, []);
+}
+
+function leftQueue(
+  state: ChatState,
+  { chatId, messageId, queueEntryId, claim }: ChatTurnLaunchAttemptRecord,
+): boolean {
+  return (
+    claim?.host === 'electron_main' &&
+    !state.runtimeByChatId[chatId]?.queuedMessages?.some(
+      ({ id, request }) =>
+        id === queueEntryId || request.userMessageId === messageId,
+    )
+  );
+}
+
+function withoutAnchor(
+  mutation: ChatMutation,
+  messageId: string,
+): ChatMutation {
+  if (
+    mutation.type !== 'message.upserted' ||
+    mutation.afterMessageId !== messageId
+  )
+    return mutation;
+  const { afterMessageId: _removed, ...row } = mutation;
+  void _removed;
+  return row;
+}
+
+export function endWithUnrunAnswer(
+  state: ChatState,
+  view: ChatTurnLaunchAttemptsView,
+  record: ChatTurnLaunchAttemptRecord,
+  ended: ChatMutation[],
+  keepsReason = false,
+): ChatMutation[] {
+  const { chatId, messageId, attemptRef } = record;
+  if (
+    (record.queueEntryId !== undefined && !leftQueue(state, record)) ||
+    record.stagedTextDigest !== undefined ||
+    record.agentSend !== undefined ||
+    (record.agentSent !== undefined && !isAgentsAnswer(record)) ||
+    record.promptAcceptedKey !== undefined ||
+    record.providerSession !== undefined ||
+    record.eventNamespace !== 'initial'
+  )
+    return ended;
+  const tab = state.tabsFile.tabs.find(({ id }) => id === chatId);
+  const reopen = reopenAnswerOfMessageMutations(
+    state.tabsFile.pendingQuestions,
+    chatId,
+    messageId,
+    tab?.kind === 'file'
+      ? undefined
+      : tab?.messages.find(({ id }) => id === messageId),
+    record.queueEntryId !== undefined,
+    record.agentSent,
+  );
+  if (!reopen.length) return ended;
+  if (
+    !tab ||
+    tab.kind === 'file' ||
+    tab.lastAcceptedUserMessageId === messageId ||
+    view.forMessage(chatId, messageId)?.attemptRef !== attemptRef ||
+    view
+      .toLedger()
+      .records.some(
+        (other) =>
+          other.chatId === chatId &&
+          other.messageId === messageId &&
+          other.attemptRef !== attemptRef &&
+          !(
+            record.queueEntryId !== undefined &&
+            other.state === 'stopped' &&
+            other.requeuedAs !== undefined &&
+            other.promptAcceptedKey === undefined
+          ),
+      )
+  )
+    return ended;
+  const kept = ended.filter(
+    (m) =>
+      m.type !== 'message.upserted' ||
+      m.afterMessageId !== messageId ||
+      !m.message.blocks.some((block) => block.type === 'turn_timer'),
+  );
+  return [
+    ...(keepsReason ? kept.map((m) => withoutAnchor(m, messageId)) : kept),
+    { type: 'message.removed', chatId, messageId },
+    ...reopen,
+    ...restoreTurnLatch(state, chatId, record.priorRemoteTurnLatch),
+  ];
+}
+
 function buildRestoredUserMessage(
   request: ChatSendMessageRequest,
-  existingMessage: PersistedMessage,
+  existingMessage: Pick<
+    PersistedMessage,
+    | 'timestamp'
+    | 'handoffPending'
+    | 'voiceHandoff'
+    | 'continuesAutomated'
+    | 'botModeOriginsUnrecorded'
+  >,
 ): PersistedMessage {
-  const autoResume = readAutoResumeMetadata(request.autoResume);
+  const restored = buildUserMessage(request, existingMessage.timestamp);
   return {
-    id: request.userMessageId,
-    role: 'user',
-    ...(autoResume ? { autoResume } : {}),
-    userMessageSource: autoResume
-      ? 'auto_resume'
-      : chatAgentSent(request.agentSent)
-        ? 'agent'
-        : request.watcherFired
-          ? 'watcher'
-          : request.initiationSource === 'hook'
-            ? 'hook'
-            : 'human',
-    ...(request.agentSent ? { agentSent: request.agentSent } : {}),
-    ...(request.remoteInput === true ? { remoteInput: true } : {}),
-    timestamp: existingMessage.timestamp,
-    blocks: [
-      ...(request.fileReferences?.length
-        ? [
-            {
-              type: 'file_references' as const,
-              references: request.fileReferences,
-            },
-          ]
-        : []),
-      { type: 'text' as const, text: request.text },
-    ],
-    ...(request.attachmentPaths?.length
-      ? { attachmentPaths: request.attachmentPaths }
-      : {}),
-    ...(request.attachmentPromptContexts?.length
-      ? { attachmentPromptContexts: request.attachmentPromptContexts }
-      : {}),
-    ...(request.inputMode && !(autoResume && !autoResume.resendsUserMessage)
-      ? { inputMode: request.inputMode }
-      : {}),
-    ...(request.watcherFired ? { watcherFired: request.watcherFired } : {}),
-    ...(request.contextProjectId !== undefined
-      ? { contextProjectId: request.contextProjectId }
+    ...restored,
+    ...(existingMessage.botModeOriginsUnrecorded &&
+    restored.botModeOrigins === undefined
+      ? { botModeOriginsUnrecorded: true as const }
       : {}),
     ...(existingMessage.handoffPending
       ? { handoffPending: true as const }
       : {}),
+    ...(existingMessage.voiceHandoff ? { voiceHandoff: true as const } : {}),
+    ...(existingMessage.continuesAutomated
+      ? { continuesAutomated: true as const }
+      : {}),
   };
+}
+
+export function isHiddenQueueRow(
+  request: Pick<
+    ChatSendMessageRequest,
+    'internalRow' | 'managedDelegationDeliveryId'
+  >,
+): boolean {
+  return (
+    request.internalRow !== undefined || !!request.managedDelegationDeliveryId
+  );
+}
+
+export function runsAfterQueuedRow(
+  runtime: ChatState['runtimeByChatId'][string] | undefined,
+  messageId: string,
+): boolean {
+  const order = runtime?.queuedMessageIds ?? [];
+  const head = runtime?.queuedMessages?.find(
+    ({ dispatching, id }) => dispatching && !order.includes(id),
+  );
+  const rows = new Map(
+    (runtime?.queuedMessages ?? []).map((row) => [row.id, row.request]),
+  );
+  for (const id of head ? [head.id, ...order] : order) {
+    const request = rows.get(id);
+    if (request?.userMessageId === messageId) return false;
+    if (request && !isHostDelivery(request) && request.remoteInput !== true)
+      return true;
+  }
+  return false;
+}
+
+type QueuedAttempt = {
+  readonly chatId: string;
+  readonly messageId: string;
+  readonly queueEntryId?: string;
+  readonly voiceHandoff?: true;
+  readonly continuesAutomated?: true;
+} & Pick<
+  ChatTurnLaunchAttemptRecord,
+  | 'agentSend'
+  | 'queuedBehindHost'
+  | 'stagedTextDigest'
+  | 'scoped'
+  | 'remoteBridge'
+>;
+
+export function compareChatStorage(
+  one: ScopeKey,
+  other: ScopeKey,
+): 'same' | 'other' | 'unresolved' {
+  if (one.projectId !== other.projectId) return 'other';
+  if (one.worktreeId === other.worktreeId) return 'same';
+  try {
+    return resolveDaemonChatStorageDirectory(one.projectId, one.worktreeId) ===
+      resolveDaemonChatStorageDirectory(other.projectId, other.worktreeId)
+      ? 'same'
+      : 'other';
+  } catch {
+    return 'unresolved';
+  }
+}
+
+export function sameChatStorage(one: ScopeKey, other: ScopeKey): boolean {
+  return compareChatStorage(one, other) === 'same';
+}
+
+export function queuedRowForAttempt(
+  current: ChatState,
+  scope: ScopeKey,
+  { chatId, messageId, queueEntryId }: QueuedAttempt,
+): DaemonChatQueuedRow | undefined {
+  return current.runtimeByChatId[chatId]?.queuedMessages?.find(
+    ({ id, request }) =>
+      id === queueEntryId &&
+      request.chatId === chatId &&
+      request.userMessageId === messageId &&
+      sameChatStorage(request, scope),
+  );
+}
+
+export function unmatchedRowForAttempt(
+  current: ChatState,
+  scope: ScopeKey,
+  attempt: QueuedAttempt,
+): DaemonChatQueuedRow | undefined {
+  const row = current.runtimeByChatId[attempt.chatId]?.queuedMessages?.find(
+    ({ id }) => id === attempt.queueEntryId,
+  );
+  return row && !queuedRowForAttempt(current, scope, attempt) ? row : undefined;
+}
+
+export function queuedPromptMutations(
+  current: ChatState,
+  scope: ScopeKey,
+  attempt: QueuedAttempt,
+  action: 'launch' | 'fail',
+  sender?: Pick<
+    PersistedMessage,
+    'botModeOrigins' | 'botModeOriginsUnrecorded' | 'watcherFired'
+  >,
+): ChatMutation[] {
+  const { chatId, messageId, queueEntryId } = attempt;
+  if (!queueEntryId) return [];
+  const tab = current.tabsFile.tabs.find(
+    (t) => t.id === chatId && t.kind !== 'file',
+  );
+  const runtime = current.runtimeByChatId[chatId];
+  const row = queuedRowForAttempt(current, scope, attempt);
+  if (!tab || !runtime || !row) return [];
+  if (action === 'fail' && isHiddenQueueRow(row.request)) return [];
+  const mutations: ChatMutation[] = [];
+  const saved = tab.messages.find((m) => m.id === messageId);
+  if (
+    !saved &&
+    row.request.automationName !== undefined &&
+    isDaemonQueuedAgentRow(attempt, scope)
+  )
+    mutations.push(
+      automationStartNotice(
+        chatId,
+        messageId,
+        row.request.automationName,
+        row.enqueuedAtMs,
+      ),
+    );
+  if (!saved)
+    mutations.push({
+      type: 'message.upserted',
+      chatId,
+      message: buildRestoredUserMessage(
+        { ...row.request, ...sender },
+        {
+          timestamp: row.enqueuedAtMs,
+          ...(attempt.voiceHandoff && { voiceHandoff: true as const }),
+          ...(attempt.continuesAutomated && {
+            continuesAutomated: true as const,
+          }),
+        },
+      ),
+    });
+  else if (sender)
+    mutations.push({
+      type: 'message.upserted',
+      chatId,
+      message: { ...saved, ...sender },
+    });
+  if (action === 'launch') {
+    const queuedMessageIds = runtime.queuedMessageIds.filter(
+      (id) => id !== queueEntryId,
+    );
+    mutations.push({
+      type: 'runtime.patched',
+      chatId,
+      runtime: {
+        ...runtime,
+        status:
+          runtime.status === 'queued' && !queuedMessageIds.length
+            ? 'idle'
+            : runtime.status,
+        queuedMessageIds,
+        queuedMessages: runtime.queuedMessages?.filter(
+          ({ id }) => id !== queueEntryId,
+        ),
+      },
+    });
+  }
+  return mutations;
+}
+
+export function underOwnWorktreeId<T extends ScopeKey>(request: T): T {
+  const own = {
+    ...request,
+    worktreeId: worktreeIdForStorageKey(request.projectId, request.worktreeId),
+  };
+  return own.worktreeId !== request.worktreeId && sameChatStorage(own, request)
+    ? own
+    : request;
+}
+
+export function rowUnderOwnIdMutations(
+  current: ChatState,
+  chatId: string,
+  queueEntryId: string | undefined,
+): ChatMutation[] {
+  const runtime = current.runtimeByChatId[chatId];
+  const row = runtime?.queuedMessages?.find(({ id }) => id === queueEntryId);
+  if (!runtime || !row) return [];
+  const request = underOwnWorktreeId(row.request);
+  if (request === row.request) return [];
+  return [
+    {
+      type: 'runtime.patched',
+      chatId,
+      runtime: {
+        ...runtime,
+        queuedMessages: runtime.queuedMessages?.map((each) =>
+          each === row ? { ...row, request } : each,
+        ),
+      },
+    },
+  ];
+}
+
+export function returnedQueueRowMutations(
+  current: ChatState,
+  {
+    chatId,
+    messageId,
+    queueEntryId,
+  }: {
+    readonly chatId: string;
+    readonly messageId: string;
+    readonly queueEntryId?: string;
+  },
+  taken: DaemonChatQueuedRow | undefined,
+  ownId = false,
+): ChatMutation[] | undefined {
+  const runtime = current.runtimeByChatId[chatId];
+  const found =
+    runtime?.queuedMessages?.find(({ id }) => id === queueEntryId) ?? taken;
+  const tab = current.tabsFile.tabs.find(
+    ({ id, kind }) => id === chatId && kind !== 'file',
+  );
+  if (!runtime || !found || !tab) return undefined;
+  const prompt = tab.messages.find(({ id }) => id === messageId);
+  const row = {
+    ...found,
+    request: {
+      ...(ownId ? underOwnWorktreeId(found.request) : found.request),
+      ...(prompt?.remoteInput === true && { remoteInput: true as const }),
+      ...(prompt?.inputMode === 'voice' && { inputMode: 'voice' as const }),
+    },
+  };
+  delete row.dispatching;
+  const listed = runtime.queuedMessageIds.includes(row.id);
+  const rows = runtime.queuedMessages ?? [];
+  const next = {
+    ...runtime,
+    status: runtime.status === 'idle' ? ('queued' as const) : runtime.status,
+    queuedMessageIds: listed
+      ? runtime.queuedMessageIds
+      : [row.id, ...runtime.queuedMessageIds],
+    queuedMessages:
+      listed && rows.includes(found)
+        ? rows.map((each) => (each.id === row.id ? row : each))
+        : [row, ...rows.filter(({ id }) => id !== row.id)],
+  };
+  if (next.activeTurn?.userMessageId === messageId) delete next.activeTurn;
+  return [{ type: 'runtime.patched', chatId, runtime: next }];
 }
 
 function recordUnacceptedTurnEndMutation(
@@ -807,22 +1502,14 @@ function recordUnacceptedTurnEndMutation(
   };
 }
 
-const INPUT_UNAVAILABLE_TO_QUEUE = 'The input is no longer available to queue';
+export const INPUT_UNAVAILABLE_TO_QUEUE =
+  'The input is no longer available to queue';
 
-/**
- * Electron main's `restore-input` ledger write (chat-state-service.ts): the
- * withdrawn row (`cancelled` or `editing`, `uncertain` when allowed) of the
- * same epoch, still carrying the restore's intent, goes back to `queued`
- * with the restored text, and its draft, intent and continuation clear. A
- * miss throws, so the restore's queue copy never lands. Steer restore and
- * ordinary continuation restore are deferred to L2-A2b (CAN-9908), so a
- * restore carrying steer or continuation markers in either its arguments or
- * the persisted ledger row is refused.
- */
 function restoredInputMutation(
   tab: ChatState['tabsFile']['tabs'][number] | undefined,
   chatId: string,
   mutation: Extract<ChatQueuePersistenceMutation, { type: 'restore-input' }>,
+  view: ChatTurnLaunchAttemptsView | undefined,
 ): ChatMutation {
   const ledger = tab?.kind === 'file' ? undefined : tab?.inputDelivery;
   const row = isInputLedger(ledger)
@@ -835,10 +1522,12 @@ function restoredInputMutation(
     mutation.steerAttemptId !== undefined ||
     (mutation.intent !== undefined && isSteerRestoreIntent(mutation.intent)) ||
     mutation.continuation !== undefined ||
-    row.currentAttemptId !== undefined ||
     (row.queueIntent !== undefined &&
       isSteerRestoreIntent(row.queueIntent.commandId)) ||
     row.ordinaryContinuation !== undefined ||
+    (mutation.rowRevision !== undefined &&
+      row.revision !== mutation.rowRevision) ||
+    row.dismissedAt !== undefined ||
     (row.state !== 'cancelled' &&
       row.state !== 'editing' &&
       !(mutation.allowUncertain === true && row.state === 'uncertain')) ||
@@ -847,6 +1536,13 @@ function restoredInputMutation(
   ) {
     throw new Error(INPUT_UNAVAILABLE_TO_QUEUE);
   }
+  const refusal =
+    row.currentAttemptId !== undefined ||
+    view?.forMessage(chatId, row.id) !== undefined
+      ? requeueRefusal(row, chatId, view)
+      : undefined;
+  if (refusal)
+    throw new RequeueRefusedError(INPUT_UNAVAILABLE_TO_QUEUE, refusal);
   return {
     type: 'tab.metadata_patched',
     tabId: chatId,
@@ -859,11 +1555,17 @@ function restoredInputMutation(
             draft: _draft,
             queueIntent: _queueIntent,
             ordinaryContinuation: _ordinaryContinuation,
+            currentAttemptId: _currentAttemptId,
+            reason: _reason,
+            editToken: _editToken,
             ...kept
           } = candidate;
           void _draft;
           void _queueIntent;
           void _ordinaryContinuation;
+          void _currentAttemptId;
+          void _reason;
+          void _editToken;
           return {
             ...kept,
             state: 'queued',
@@ -878,12 +1580,55 @@ function restoredInputMutation(
   };
 }
 
+const queueChatKey = (target: ChatQueueTarget): string =>
+  JSON.stringify([target.projectId, target.worktreeId, target.chatId]);
+
+type SkippedRows = Map<string, ReadonlySet<string>>;
+const skippedQueueRows = new WeakMap<ChatQueueService, SkippedRows>();
+const skippedRowReports = new WeakMap<
+  ChatQueueService,
+  (chatId: string, rowId: string) => void
+>();
+
+function insertInSavedOrder(
+  row: PersistedHostQueuedMessage,
+  saved: readonly string[],
+  rows: PersistedHostQueuedMessage[],
+  ids: string[],
+): void {
+  const behind = idsAfter(row.id, saved);
+  const before = rows.findIndex(({ id }) => behind.has(id));
+  rows.splice(before < 0 ? rows.length : before, 0, row);
+  insertIdInSavedOrder(row.id, behind, ids);
+}
+
+function idsAfter(id: string, saved: readonly string[]): Set<string> {
+  const place = saved.indexOf(id);
+  return new Set(place < 0 ? [] : saved.slice(place + 1));
+}
+
+function insertIdInSavedOrder(
+  id: string,
+  behind: ReadonlySet<string>,
+  ids: string[],
+): void {
+  const index = ids.findIndex((candidate) => behind.has(candidate));
+  ids.splice(index < 0 ? ids.length : index, 0, id);
+}
+
 function reconcileDaemonHostQueue(
   repository: ChatStateV2Repository,
+  skippedByChat: SkippedRows,
   now: () => number,
   holdsHostDelivery?: ChatQueueDependencies['holdsHostDelivery'],
-  /** Held row ids the live queue hydrated or wrote (CAN-9908). */
   loadedRowIds: Set<string> = new Set(),
+  authenticationPauseOf: ChatQueueService['authenticationPauseOf'] = (
+    _target,
+    saved,
+  ) => saved,
+  onMainRowChanged?: (target: ChatQueueTarget, attemptRef: string) => void,
+  offersServed?: boolean,
+  editsKeepAnyAttempt?: boolean,
 ): (
   target: ChatQueueTarget,
   queuedMessageIds: readonly string[],
@@ -904,9 +1649,13 @@ function reconcileDaemonHostQueue(
     inFlight,
     write,
   ): Promise<void> => {
-    // CAN-9908: the held rows the queue knew when it took this snapshot (the
-    // call is synchronous with it), so a later hydration changes nothing.
     const known = new Set(loadedRowIds);
+    const skipped = skippedByChat.get(queueChatKey(target));
+    const anchor =
+      mutation?.type === 'edit' ||
+      (mutation?.type === 'cancel' && mutation.revokedPhoneRowId)
+        ? mutation.request.userMessageId
+        : (inFlight?.request.userMessageId ?? activeTurnUserMessageId);
     for (const message of queuedMessages ?? [])
       if (holdsHostDelivery?.(message.request) === true)
         loadedRowIds.add(message.id);
@@ -927,9 +1676,12 @@ function reconcileDaemonHostQueue(
       if (mutation?.type === 'restore-input') {
         throw new Error(INPUT_UNAVAILABLE_TO_QUEUE);
       }
+      await write?.preparePublish?.();
       write?.beforePublish?.();
       return;
     }
+    const mainRowsChanged: string[] = [];
+    let stoppedRestore = false;
     const commit = await repository.transactWith(
       scope,
       (current, _revision, transaction) => {
@@ -950,14 +1702,16 @@ function reconcileDaemonHostQueue(
             mutation?.type === 'cancel' &&
             mutation.request.userMessageId === inFlight.request.userMessageId
           );
-        const previousDispatchingRow = previous.queuedMessages?.find(
+        const previousRows = previous.queuedMessages ?? [];
+        const loadedRows = skipped
+          ? previousRows.filter(({ id }) => !skipped.has(id))
+          : previousRows;
+        const previousDispatchingRow = loadedRows.find(
           (message) =>
             message.dispatching === true &&
             message.request.userMessageId ===
               previous.activeTurn?.userMessageId,
         );
-        // A restore queues its own row in this write, before its commit
-        // applies, so that row's copy is not taken (main, CAN-8967).
         const takenByClaims = queueCopiesTakenByClaims(
           tab?.inputDelivery,
           mutation?.type === 'restore-input'
@@ -994,11 +1748,10 @@ function reconcileDaemonHostQueue(
             previousDispatchingRow.request.userMessageId,
           );
         }
-        for (const message of previous.queuedMessages ?? []) {
+        for (const message of loadedRows) {
           if (
             message.admitting !== true ||
             representedUserMessageIds.has(message.request.userMessageId) ||
-            // CQ-1: a cancelled (possibly recovered) admission stays cancelled.
             (mutation?.type === 'cancel' &&
               mutation.request.userMessageId ===
                 message.request.userMessageId) ||
@@ -1011,13 +1764,8 @@ function reconcileDaemonHostQueue(
           nextQueuedMessages.push(message);
           representedUserMessageIds.add(message.request.userMessageId);
         }
-        // CAN-9908: a held host delivery has no launch record and the queue
-        // never dispatches it, so a write whose snapshot never knew a saved
-        // one (taken before the queue hydrated it) keeps it, ahead of newer
-        // rows. A known row it leaves out (a failed save's rollback) goes, as
-        // does one a claim, its transcript row or a mutation naming it takes.
         const held: PersistedHostQueuedMessage[] = [];
-        for (const message of previous.queuedMessages ?? []) {
+        for (const message of loadedRows) {
           const id = message.request.userMessageId;
           if (
             holdsHostDelivery?.(message.request) !== true ||
@@ -1038,10 +1786,6 @@ function reconcileDaemonHostQueue(
         }
         nextQueuedMessages.unshift(...held);
         nextQueuedMessageIds.unshift(...held.map(({ id }) => id));
-        // CAN-9909 D3: a row bound to a live launch attempt stays until its
-        // drain or a cancel, whatever this process's queue holds in memory:
-        // a parked or held (claimed, outcome unknown) row first in line, an
-        // AQ-6 queued send in its place.
         const boundState = (
           message: PersistedHostQueuedMessage,
         ): string | undefined => {
@@ -1058,8 +1802,11 @@ function reconcileDaemonHostQueue(
             ? record.state
             : undefined;
         };
+        const steersBack = requeuedSteerIds(
+          tab && tab.kind !== 'file' ? tab.inputDelivery : undefined,
+        );
         for (const head of [false, true]) {
-          const rows = (previous.queuedMessages ?? [])
+          const rows = loadedRows
             .filter((message) => {
               const state = boundState(message);
               return head
@@ -1071,30 +1818,131 @@ function reconcileDaemonHostQueue(
               delete row.dispatching;
               return row;
             });
-          const ids = rows.map(({ id }) => id);
-          if (head) {
-            nextQueuedMessages.unshift(...rows);
-            nextQueuedMessageIds.unshift(...ids);
-          } else {
-            nextQueuedMessages.push(...rows);
-            nextQueuedMessageIds.push(...ids);
+          const first = head
+            ? rows
+            : rows.filter(({ request }) =>
+                steersBack.has(request.userMessageId),
+              );
+          nextQueuedMessages.unshift(...first);
+          nextQueuedMessageIds.unshift(...first.map(({ id }) => id));
+          if (head) continue;
+          for (const row of rows) {
+            if (steersBack.has(row.request.userMessageId)) continue;
+            insertInSavedOrder(
+              row,
+              previous.queuedMessageIds,
+              nextQueuedMessages,
+              nextQueuedMessageIds,
+            );
           }
         }
-        // Preserve live canonical turn statuses (`starting`, `streaming`,
-        // `awaiting_input`, `completing`) the way desktop's
-        // `projectReceiptRuntime` does so a queue edit/move/cancel never
-        // clobbers an active turn's status down to `queued` or `idle`.
+        const over = new Set(
+          nextQueuedMessages.flatMap(({ id, request }) => {
+            const record = transaction.turnLaunchAttempts?.forMessage(
+              target.chatId,
+              request.userMessageId,
+            );
+            return record?.queueEntryId === id &&
+              (record.state === 'stopped' ||
+                record.state === 'rejected' ||
+                (record.state === 'ended' &&
+                  record.claim?.consuming === true)) &&
+              !(mutation?.type === 'restore-input' && mutation.rowId === id)
+              ? [id]
+              : [];
+          }),
+        );
+        const keptMessages = nextQueuedMessages.filter(
+          ({ id }) => !over.has(id),
+        );
+        const keptMessageIds = nextQueuedMessageIds.filter(
+          (id) => !over.has(id),
+        );
+        const savedQueuedMessages: PersistedHostQueuedMessage[] =
+          keptMessages.map((message) => {
+            const { authenticationAttemptId: saved, ...row } = message;
+            const pause = authenticationPauseOf(target, saved);
+            return pause === undefined
+              ? row
+              : { ...row, authenticationAttemptId: pause };
+          });
+        if (skipped) {
+          for (const row of previousRows) {
+            if (!skipped.has(row.id)) continue;
+            if (savedQueuedMessages.some(({ id }) => id === row.id))
+              throw new Error(REASON_NOT_SAVED);
+            if (previous.queuedMessageIds.includes(row.id))
+              insertInSavedOrder(
+                row,
+                previous.queuedMessageIds,
+                savedQueuedMessages,
+                keptMessageIds,
+              );
+            else savedQueuedMessages.push(row);
+          }
+          const ledger = tab?.inputDelivery;
+          for (const { id, state } of isInputLedger(ledger) ? ledger.rows : [])
+            if (
+              state === 'queued' &&
+              skipped.has(id) &&
+              previous.queuedMessageIds.includes(id) &&
+              !keptMessageIds.includes(id)
+            )
+              insertIdInSavedOrder(
+                id,
+                idsAfter(id, previous.queuedMessageIds),
+                keptMessageIds,
+              );
+        }
         const hasLiveStatus =
           LIVE_TURN_STATUSES.has(previous.status) ||
           previous.turn?.current !== undefined;
-        const status = hasLiveStatus
-          ? previous.status
-          : !turnActive && nextQueuedMessageIds.length > 0
-            ? 'queued'
-            : previous.status === 'queued' && nextQueuedMessageIds.length === 0
-              ? 'idle'
-              : previous.status;
+        stoppedRestore =
+          previous.status === 'cancelled' &&
+          write?.onStoppedRestore !== undefined;
+        const preserveStop =
+          stoppedRestore ||
+          (previous.status === 'cancelled' &&
+            (write?.editLease ||
+              mutation?.type === 'edit' ||
+              mutation?.type === 'cancel'));
+        const status =
+          hasLiveStatus || preserveStop
+            ? previous.status
+            : !turnActive && keptMessageIds.length > 0
+              ? 'queued'
+              : previous.status === 'queued' && keptMessageIds.length === 0
+                ? 'idle'
+                : previous.status;
+        if (previous.status === 'cancelled' && status === 'queued')
+          noteWaitingResumesStopped(
+            transaction.turnLaunchAttempts,
+            target.chatId,
+            savedQueuedMessages,
+          );
         const timestamp = now();
+        const activeAttempt =
+          !turnActive || activeTurnUserMessageId === undefined
+            ? undefined
+            : transaction.turnLaunchAttempts?.forMessage(
+                target.chatId,
+                activeTurnUserMessageId,
+              );
+        const activeTurnOver =
+          activeAttempt?.state === 'ended' ||
+          (activeAttempt?.workerEnd !== undefined &&
+            activeAttempt.workerEnd.turnRunId ===
+              activeAttempt.claim?.turnRunId);
+        const startsAnother =
+          previous.status === 'starting' &&
+          previous.activeTurn !== undefined &&
+          previous.activeTurn.userMessageId !== activeTurnUserMessageId &&
+          ['claimed', 'accepted'].includes(
+            transaction.turnLaunchAttempts?.forMessage(
+              target.chatId,
+              previous.activeTurn.userMessageId,
+            )?.state ?? '',
+          );
         const mutations: ChatMutation[] = [
           {
             type: 'runtime.patched',
@@ -1102,13 +1950,14 @@ function reconcileDaemonHostQueue(
             runtime: {
               ...previous,
               status,
-              queuedMessageIds: nextQueuedMessageIds,
-              queuedMessages: nextQueuedMessages,
-              ...(turnActive && activeTurnUserMessageId
+              queuedMessageIds: keptMessageIds,
+              queuedMessages: savedQueuedMessages,
+              ...(turnActive && activeTurnUserMessageId && !activeTurnOver
                 ? {
                     activeTurn:
+                      startsAnother ||
                       previous.activeTurn?.userMessageId ===
-                      activeTurnUserMessageId
+                        activeTurnUserMessageId
                         ? previous.activeTurn
                         : {
                             userMessageId: activeTurnUserMessageId,
@@ -1122,7 +1971,17 @@ function reconcileDaemonHostQueue(
           },
         ];
         if (mutation?.type === 'restore-input') {
-          mutations.push(restoredInputMutation(tab, target.chatId, mutation));
+          const attempts = transaction.turnLaunchAttempts;
+          mutations.push(
+            restoredInputMutation(tab, target.chatId, mutation, attempts),
+          );
+          mintRequeuedAttempt(
+            attempts,
+            target.chatId,
+            mutation.rowId,
+            mutation.rowId,
+            offersServed ?? true,
+          );
         }
         const restoredAsyncQuestionId =
           mutation?.type === 'edit' || mutation?.type === 'restore-input'
@@ -1130,7 +1989,19 @@ function reconcileDaemonHostQueue(
             : mutation?.type === 'cancel'
               ? mutation.request.asyncQuestionId
               : undefined;
-        if (restoredAsyncQuestionId) {
+        const restoredCard = current.tabsFile.pendingQuestions?.find(
+          (question) =>
+            question.requestId === restoredAsyncQuestionId &&
+            question.chatId === target.chatId,
+        );
+        if (
+          restoredAsyncQuestionId &&
+          restoredCard &&
+          mutation !== undefined &&
+          'request' in mutation &&
+          (Reflect.get(restoredCard, 'answerUserMessageId') === undefined ||
+            asyncAnswerOwner(restoredCard) === mutation.request.userMessageId)
+        ) {
           mutations.push(
             ...reopenAsyncQuestionMutations(
               current.tabsFile.pendingQuestions,
@@ -1147,19 +2018,29 @@ function reconcileDaemonHostQueue(
               target.chatId,
               mutation.request.userMessageId,
             );
-            if (view && record?.queueEntryId === entryId) {
-              if (record.state !== 'admitted' && record.state !== 'parked')
+            if (
+              view &&
+              record?.queueEntryId === entryId &&
+              !isDaemonQueuedAgentRow(record, scope)
+            ) {
+              const editable =
+                record.state === 'admitted' || record.state === 'parked';
+              if (!editable && !editsKeepAnyAttempt)
                 throw new Error(INPUT_UNAVAILABLE_TO_QUEUE);
-              // An edit can restrict the send, never establish Personal
-              // ownership for an organization or an older, unknown send.
+              const { sentOwner, ...attempt } = record;
+              const signIn =
+                owner?.kind === 'personal' ? owner.signIn : undefined;
               if (
-                record.sentOwner?.kind !== 'organization' &&
-                owner?.kind !== 'personal'
-              ) {
-                const { sentOwner, ...attempt } = record;
-                if (owner) view.put({ ...attempt, sentOwner: owner });
-                else if (sentOwner) view.put(attempt);
-              }
+                editable &&
+                sentOwner?.kind !== 'organization' &&
+                owner?.kind === 'organization'
+              )
+                view.put({ ...attempt, sentOwner: owner });
+              else if (
+                sentOwner?.kind === 'personal' &&
+                (sentOwner.signIn !== signIn || (editable && !owner))
+              )
+                view.put(attempt);
             }
           }
           const ledger = tab?.inputDelivery;
@@ -1208,7 +2089,9 @@ function reconcileDaemonHostQueue(
               type: 'message.upserted',
               chatId: target.chatId,
               message: buildRestoredUserMessage(
-                mutation.request,
+                existingMessage.remoteInput === true
+                  ? { ...mutation.request, remoteInput: true }
+                  : mutation.request,
                 existingMessage,
               ),
             });
@@ -1234,7 +2117,8 @@ function reconcileDaemonHostQueue(
                   ...ledger,
                   rows: ledger.rows.map((row) =>
                     row.id === mutation.request.userMessageId &&
-                    row.state !== 'picked-up'
+                    row.state !== 'picked-up' &&
+                    row.state !== 'cancelled'
                       ? {
                           ...row,
                           revision: row.revision + 1,
@@ -1259,14 +2143,38 @@ function reconcileDaemonHostQueue(
               },
             });
           }
-          if (!mutation.keepPromptAsFailed) {
+          const stopped = transaction.turnLaunchAttempts?.forMessage(
+            target.chatId,
+            mutation.request.userMessageId,
+          );
+          const endedByStop =
+            stopped?.state === 'stopped' && stopped.stopRequestId !== undefined;
+          if (mutation.revokedPhoneRowId) {
+            const messageId = mutation.request.userMessageId;
+            const attempts = transaction.turnLaunchAttempts;
+            const attempt = attempts?.forMessage(target.chatId, messageId);
+            if (
+              attempts &&
+              attempt?.queueEntryId === mutation.revokedPhoneRowId &&
+              (attempt.state === 'parked' || attempt.state === 'admitted')
+            ) {
+              attempts.put({
+                ...attempt,
+                state: 'stopped',
+                reason: 'stopped_before_handoff',
+              });
+              mutations.push(
+                ...queuedPromptMutations(current, scope, attempt, 'fail'),
+              );
+            }
+          } else if (!mutation.keepPromptAsFailed && !endedByStop) {
             mutations.push({
               type: 'message.removed',
               chatId: target.chatId,
               messageId: mutation.request.userMessageId,
             });
           }
-          if (tab) {
+          if (tab && !endedByStop) {
             mutations.push(
               recordUnacceptedTurnEndMutation(
                 tab,
@@ -1276,6 +2184,88 @@ function reconcileDaemonHostQueue(
               ),
             );
           }
+        }
+        const view = transaction.turnLaunchAttempts;
+        const restated = (
+          attempt: ChatTurnLaunchAttemptRecord,
+        ): Pick<ChatTurnLaunchAttemptRecord, 'intent'> =>
+          mutation?.type === 'edit' &&
+          mutation.billing &&
+          attempt.intent &&
+          !isDaemonQueuedAgentRow(attempt, scope)
+            ? { intent: { ...attempt.intent, billing: mutation.billing } }
+            : {};
+        const changed =
+          (mutation?.type === 'edit' || mutation?.type === 'cancel') && view
+            ? view.forMessage(target.chatId, mutation.request.userMessageId)
+            : undefined;
+        if (
+          view &&
+          changed &&
+          (mutation?.type === 'edit' || mutation?.type === 'cancel') &&
+          changed.state === 'admitted' &&
+          !changed.claim &&
+          changed.queuedBehindHost &&
+          changed.queueEntryId !== undefined
+        ) {
+          if (mutation.type === 'cancel') {
+            view.put({
+              ...changed,
+              state: 'stopped',
+              reason: 'stopped_before_handoff',
+              stopRequestId: `queue-cancel:${changed.attemptRef}`,
+            });
+          } else {
+            const { releasedHere: _released, ...carried } =
+              carriedAttemptFields(changed);
+            void _released;
+            view.replaceMainOffer(changed.attemptRef, {
+              attemptRef: randomUUID(),
+              admissionGeneration: view.nextGeneration(),
+              chatId: changed.chatId,
+              messageId: changed.messageId,
+              eventNamespace: changed.eventNamespace,
+              state: 'admitted',
+              queueEntryId: changed.queueEntryId,
+              queuedBehindHost: 'electron_main',
+              ...carried,
+              ...restated(changed),
+            });
+          }
+          mainRowsChanged.push(changed.attemptRef);
+        } else if (
+          view &&
+          mutation?.type === 'cancel' &&
+          isWaitingAgentRow(changed, scope)
+        ) {
+          view.put({
+            ...changed,
+            state: 'stopped',
+            reason: 'stopped_before_handoff',
+            stopRequestId: `queue-cancel:${changed.attemptRef}`,
+          });
+        } else if (
+          view &&
+          changed &&
+          mutation?.type === 'edit' &&
+          changed.queueEntryId !== undefined &&
+          (changed.state === 'admitted' ||
+            changed.state === 'claimed' ||
+            changed.state === 'parked')
+        ) {
+          const prompt = tab?.messages.find(
+            ({ id }) => id === changed.messageId,
+          );
+          const row = current.runtimeByChatId[
+            target.chatId
+          ]?.queuedMessages?.find(({ id }) => id === changed.queueEntryId);
+          if (prompt && row && (row.revision ?? 1) === 1)
+            view.noteGivenBeforeEdit(changed, givenBy(prompt));
+          view.put({
+            ...changed,
+            queueRowEdited: true,
+            ...(changed.state !== 'claimed' && restated(changed)),
+          });
         }
         return mutations;
       },
@@ -1288,25 +2278,42 @@ function reconcileDaemonHostQueue(
             }
           : { source: 'automation' }),
         chatIds: [target.chatId],
+        ...(anchor && { messageAnchor: { messageId: anchor } }),
         ...(write ? { onQueued: write.onQueued } : {}),
         ...(write?.beforePublish ? { beforePublish: write.beforePublish } : {}),
+        ...(write?.preparePublish
+          ? { preparePublish: write.preparePublish }
+          : {}),
       },
     );
+    if (stoppedRestore) write?.onStoppedRestore?.();
     if (mutation?.type === 'restore-input' && !commit.applied) {
       throw new Error(INPUT_UNAVAILABLE_TO_QUEUE);
     }
+    if (commit.applied)
+      for (const attemptRef of mainRowsChanged)
+        onMainRowChanged?.(target, attemptRef);
   };
 }
 
-/**
- * Hydrates persisted queue rows for one chat from `ChatStateV2Repository` into
- * the daemon's `ChatQueueService` (idempotent per row id).
- */
+export function queueRequestForChat(
+  request: ChatSendMessageRequest,
+  target: ChatQueueTarget,
+): ChatSendMessageRequest | undefined {
+  if (request.chatId !== target.chatId || !sameChatStorage(request, target))
+    return undefined;
+  return request.worktreeId === target.worktreeId
+    ? request
+    : { ...request, worktreeId: target.worktreeId };
+}
+
 function hydratePersistedQueueForChat(
   queue: ChatQueueService,
   state: ChatState,
+  scope: ScopeKey,
   chatId: string,
 ): void {
+  const target = { ...scope, chatId };
   const tab = state.tabsFile.tabs.find(
     (candidate) => candidate.id === chatId && candidate.kind !== 'file',
   );
@@ -1334,8 +2341,6 @@ function hydratePersistedQueueForChat(
   };
   const persistedMessages = runtime?.queuedMessages ?? [];
   const loaded = loadedHostRowIds.get(queue);
-  for (const { id, request } of persistedMessages)
-    if (loaded?.holds(request) === true) loaded.ids.add(id);
   const orderIndex = new Map<string, number>();
   durableOrder.forEach((id, index) => orderIndex.set(id, index));
   const orderedMessages = [...persistedMessages].sort((left, right) => {
@@ -1346,7 +2351,14 @@ function hydratePersistedQueueForChat(
     const rightPos = orderIndex.get(right.id) ?? Number.MAX_SAFE_INTEGER;
     return leftPos - rightPos;
   });
+  const skipped = new Set<string>();
   for (const message of orderedMessages) {
+    const request = queueRequestForChat(message.request, target);
+    if (!request) {
+      skipped.add(message.id);
+      continue;
+    }
+    if (loaded?.holds(request) === true) loaded.ids.add(message.id);
     if (takenByClaims.has(message.id)) continue;
     const ledgerRow = queuedLedgerRowFor(message);
     const baseOptions = {
@@ -1356,7 +2368,7 @@ function hydratePersistedQueueForChat(
     };
     if (message.dispatching === true && !durableQueueIds.has(message.id)) {
       queue.hydratePersistedInput(
-        message.request,
+        request,
         message.id,
         message.origin,
         message.enqueuedAtMs,
@@ -1368,13 +2380,18 @@ function hydratePersistedQueueForChat(
     }
     if (!durableQueueIds.has(message.id)) continue;
     queue.hydratePersistedInput(
-      message.request,
+      request,
       message.id,
       message.origin,
       message.enqueuedAtMs,
       message.authenticationAttemptId,
       message.requiredAccountProxyConnectionId,
-      baseOptions,
+      {
+        ...baseOptions,
+        ahead: new Set(
+          durableOrder.slice((orderIndex.get(message.id) ?? 0) + 1),
+        ),
+      },
     );
   }
   if (inputLedger) {
@@ -1384,8 +2401,15 @@ function hydratePersistedQueueForChat(
           candidate.state === 'queued' && durableQueueIds.has(candidate.id),
       )
       .sort((left, right) => left.createdAt - right.createdAt)) {
+      if (skipped.has(row.id)) continue;
+      const request = queueRequestForChat(row.payload, target);
+      if (!request) {
+        if (!persistedMessages.some(({ id }) => id === row.id))
+          skipped.add(row.id);
+        continue;
+      }
       queue.hydratePersistedInput(
-        row.payload,
+        request,
         row.id,
         row.origin ?? 'desktop',
         row.createdAt,
@@ -1398,12 +2422,63 @@ function hydratePersistedQueueForChat(
       );
     }
   }
+  const byChat = skippedQueueRows.get(queue);
+  const reported = byChat?.get(queueChatKey(target));
+  if (skipped.size) byChat?.set(queueChatKey(target), skipped);
+  else byChat?.delete(queueChatKey(target));
+  for (const id of skipped)
+    if (!reported?.has(id)) skippedRowReports.get(queue)?.(chatId, id);
 }
 
-/**
- * CAN-9909 D3 (OQ-4): the waking turn a launch attempt parks behind, read
- * from the daemon queue's own canonical ownership; none without one.
- */
+function hasRowToHydrate(state: ChatState, chatId: string): boolean {
+  const tab = state.tabsFile.tabs.find(
+    (candidate) => candidate.id === chatId && candidate.kind !== 'file',
+  );
+  if (!tab) return false;
+  const runtime = state.runtimeByChatId[chatId];
+  const durable = new Set(runtime?.queuedMessageIds ?? []);
+  const taken = queueCopiesTakenByClaims(
+    isInputLedger(tab.inputDelivery) ? tab.inputDelivery : undefined,
+  );
+  return (runtime?.queuedMessages ?? []).some(
+    ({ id, dispatching }) =>
+      !taken.has(id) && (dispatching === true || durable.has(id)),
+  );
+}
+
+async function chatsNotLoaded(
+  repository: ChatStateV2Repository,
+  queue: ChatQueueService,
+  scope: ScopeKey,
+): Promise<string[]> {
+  const stored = { initializeIfMissing: false };
+  const cutOff = await cutOffLaunchChatsOf(repository, scope);
+  const listing = await repository.getState(scope, { chatIds: [] }, stored);
+  const loaded = new Set(
+    queue
+      .getWorktreeSnapshots(scope.projectId, scope.worktreeId)
+      .map(({ chatId }) => chatId),
+  );
+  const missing = new Set(cutOff.filter((chatId) => !loaded.has(chatId)));
+  for (const [chatId, listed] of Object.entries(listing.runtimeByChatId)) {
+    if ((listed?.queuedMessages?.length ?? 0) === 0) continue;
+    if (loaded.has(chatId) || missing.has(chatId)) continue;
+    const state = await repository.getState(
+      scope,
+      { chatIds: [chatId] },
+      stored,
+    );
+    if (
+      hasRowToHydrate(state, chatId) ||
+      (
+        await recoveredAdmittingRows(repository, scope, state, chatId, stored)
+      ).some(({ remoteCommandId }) => remoteCommandId === undefined)
+    )
+      missing.add(chatId);
+  }
+  return [...missing];
+}
+
 export function daemonChatQueueWakeBlocker(
   ownership: ChatQueueOwnershipPort | undefined,
 ): (key: {
@@ -1427,20 +2502,20 @@ export function daemonChatQueueWakeBlocker(
   };
 }
 
-/**
- * CAN-9909 D3: the queue row a park commits with the attempt, first in line
- * ahead of every later send. A dequeued send keeps its own row (identity,
- * origin, settings, original time); a direct send gets one from its
- * committed prompt. Undefined when the chat or the prompt is gone.
- */
-export function daemonChatQueueHandBack(
-  now: () => number = Date.now,
-): (
+export function daemonChatQueueHandBack(now: () => number = Date.now): (
   current: ChatState,
-  record: { readonly chatId: string; readonly messageId: string },
+  record: {
+    readonly chatId: string;
+    readonly messageId: string;
+    readonly pendingSystemInstructionIds?: readonly string[];
+  },
   scope: ScopeKey,
 ) => { queueEntryId: string; mutations: ChatMutation[] } | undefined {
-  return (current, { chatId, messageId }, scope) => {
+  return (
+    current,
+    { chatId, messageId, pendingSystemInstructionIds },
+    scope,
+  ) => {
     const tab = current.tabsFile.tabs.find(
       (candidate) => candidate.id === chatId && candidate.kind !== 'file',
     );
@@ -1453,6 +2528,7 @@ export function daemonChatQueueHandBack(
     const kept = rows.find((row) => row.request.userMessageId === messageId);
     const text = prompt?.blocks.find((block) => block.type === 'text');
     if (!tab || (!kept && (!prompt || text?.type !== 'text'))) return undefined;
+    const instructions = storedInstructions(tab, pendingSystemInstructionIds);
     const row: PersistedHostQueuedMessage = {
       ...(kept ?? {
         id: randomUUID(),
@@ -1462,12 +2538,49 @@ export function daemonChatQueueHandBack(
           chatId,
           userMessageId: messageId,
           text: text?.type === 'text' ? text.text : '',
+          ...(prompt?.remoteInput === true && { remoteInput: true as const }),
+          ...(prompt?.inputMode && { inputMode: prompt.inputMode }),
+          ...(prompt && messageHostAttachments(prompt)),
+          ...(instructions.length > 0 && {
+            pendingSystemInstructions: instructions,
+          }),
+          ...(prompt?.botModeOrigins !== undefined && {
+            botModeOrigins: prompt.botModeOrigins,
+          }),
+          ...(prompt?.watcherFired && { watcherFired: prompt.watcherFired }),
+          ...(prompt?.autoResume && { autoResume: prompt.autoResume }),
+          ...(prompt?.agentSent && { agentSent: prompt.agentSent }),
+          ...(text?.type === 'text' &&
+            text.asyncQuestionAnswer?.startsTurn === true && {
+              asyncQuestionId: text.asyncQuestionAnswer.requestId,
+            }),
         },
         origin: 'desktop' as const,
         enqueuedAtMs: prompt?.timestamp ?? now(),
       }),
     };
+    if (kept && prompt?.role === 'user')
+      row.request = {
+        ...kept.request,
+        ...(prompt.remoteInput === true && { remoteInput: true as const }),
+        ...(prompt.inputMode === 'voice' && { inputMode: 'voice' as const }),
+      };
     delete row.dispatching;
+    const inLine =
+      kept !== undefined && runtime.queuedMessageIds.includes(row.id);
+    const saved = (userMessageId: string): number =>
+      tab.messages.findIndex(({ id }) => id === userMessageId);
+    const own = saved(messageId);
+    const others = rows.filter(({ id }) => id !== row.id);
+    const place =
+      others
+        .map(({ request }) => {
+          const at = saved(request.userMessageId);
+          return at >= 0 && at < own;
+        })
+        .lastIndexOf(true) + 1;
+    const earlier = new Set(others.slice(0, place).map(({ id }) => id));
+    const ids = runtime.queuedMessageIds.filter((id) => id !== row.id);
     return {
       queueEntryId: row.id,
       mutations: [
@@ -1476,11 +2589,18 @@ export function daemonChatQueueHandBack(
           chatId,
           runtime: {
             ...runtime,
-            queuedMessageIds: [
-              row.id,
-              ...runtime.queuedMessageIds.filter((id) => id !== row.id),
-            ],
-            queuedMessages: [row, ...rows.filter(({ id }) => id !== row.id)],
+            ...(!kept &&
+              runtime.status === 'cancelled' && { status: 'queued' as const }),
+            queuedMessageIds: inLine
+              ? runtime.queuedMessageIds
+              : [
+                  ...ids.filter((id) => earlier.has(id)),
+                  row.id,
+                  ...ids.filter((id) => !earlier.has(id)),
+                ],
+            queuedMessages: inLine
+              ? rows.map((each) => (each.id === row.id ? row : each))
+              : [...others.slice(0, place), row, ...others.slice(place)],
             lastActivityAt: now(),
           },
         },
@@ -1489,7 +2609,6 @@ export function daemonChatQueueHandBack(
   };
 }
 
-/** The fail-closed execution every daemon queue runs with today. */
 const REFUSING_QUEUE_EXECUTION: DaemonChatQueueExecutionSeam = Object.freeze({
   dispatch: (): Promise<never> =>
     Promise.reject(
@@ -1506,19 +2625,12 @@ const REFUSING_QUEUE_EXECUTION: DaemonChatQueueExecutionSeam = Object.freeze({
   hasActiveProviderTurn: (): boolean => false,
 });
 
-/**
- * CAN-9199 CQ-1 (ported from desktop `reconcileScopeRuntime`): an
- * `admitting` row a quit or crash left behind, which no durable queue row,
- * transcript message or input delivery row holds. The daemon writes no
- * admitting rows of its own, so every one it reads is left over from an
- * earlier writer (Electron main before the handover, or a crash) and none has
- * an admission still running here.
- */
 async function recoveredAdmittingRows(
   repository: ChatStateV2Repository,
   scope: ScopeKey,
   state: ChatState,
   chatId: string,
+  options?: { readonly initializeIfMissing?: boolean },
 ): Promise<PersistedHostQueuedMessage[]> {
   const tab = state.tabsFile.tabs.find(
     (candidate) => candidate.id === chatId && candidate.kind !== 'file',
@@ -1529,7 +2641,9 @@ async function recoveredAdmittingRows(
   const recovered: PersistedHostQueuedMessage[] = [];
   for (const message of runtime.queuedMessages) {
     if (message.admitting !== true || durableQueueIds.has(message.id)) continue;
-    const { userMessageId } = message.request;
+    const request = queueRequestForChat(message.request, { ...scope, chatId });
+    if (!request) continue;
+    const { userMessageId } = request;
     if (
       isInputLedger(tab.inputDelivery) &&
       tab.inputDelivery.rows.some(
@@ -1545,19 +2659,13 @@ async function recoveredAdmittingRows(
       )
     )
       continue;
-    if (await repository.hasMessage(scope, chatId, userMessageId)) continue;
-    recovered.push(message);
+    if (await repository.hasMessage(scope, chatId, userMessageId, options))
+      continue;
+    recovered.push({ ...message, request });
   }
   return recovered;
 }
 
-/**
- * Recovers the leftover admitting rows of one chat into the daemon queue.
- * A local row returns to the queue as main does after a restart. A remote
- * row's pairing check did not survive the restart (CAN-7877), so it never
- * reaches the queue: a write path rejects its command and drops the row, and
- * a read only leaves it out.
- */
 async function recoverAdmittingQueueRowsForChat(
   repository: ChatStateV2Repository,
   queue: ChatQueueService,
@@ -1573,16 +2681,13 @@ async function recoverAdmittingQueueRowsForChat(
   const inputLedger = isInputLedger(tab.inputDelivery)
     ? tab.inputDelivery
     : undefined;
-  const candidates = await recoveredAdmittingRows(
-    repository,
-    scope,
-    state,
-    chatId,
-  );
+  const skipped = skippedQueueRows
+    .get(queue)
+    ?.get(queueChatKey({ ...scope, chatId }));
+  const candidates = (
+    await recoveredAdmittingRows(repository, scope, state, chatId)
+  ).filter(({ id }) => !skipped?.has(id));
   if (candidates.length === 0) return;
-  // As desktop does: hold the scope's hydration open, and recover only a row
-  // the current state still holds as admitting. The read snapshot can be
-  // stale by now: a cancel that committed since must not bring it back.
   const endHydration = queue.beginInputHydration(
     scope.projectId,
     scope.worktreeId,
@@ -1623,7 +2728,6 @@ async function recoverAdmittingQueueRowsForChat(
   }
 }
 
-/** Recovers one leftover admitting row; see recoverAdmittingQueueRowsForChat. */
 async function recoverAdmittingQueueRow(
   repository: ChatStateV2Repository,
   queue: ChatQueueService,
@@ -1647,10 +2751,6 @@ async function recoverAdmittingQueueRow(
       );
     return;
   }
-  // Desktop names an admission `admission:<userMessageId>`, which no queue
-  // instruction accepts as an entry id; the recovered row takes a valid id
-  // so it can be cancelled, edited, moved, locked or forced. A message id
-  // that cannot form one stays out of the queue (fail closed).
   const entryId = `admission-${message.request.userMessageId}`;
   if (!isValidId(entryId)) return;
   queue.hydratePersistedInput(
@@ -1668,26 +2768,34 @@ async function recoverAdmittingQueueRow(
   );
 }
 
-/**
- * CAN-9199 CQ-2c-0: clears a deleted scope's stored queued rows, as the
- * queue deletion's commit clears them from memory, so the next snapshot
- * hydrates none of them back. The chats stay. A scope a wipe already
- * removed has nothing to clear; nothing is written for a scope with no
- * stored queue.
- */
+function onlyWaited(
+  tab: PersistedTab,
+  attempts: ChatTurnLaunchAttemptsView,
+  { attemptRef, chatId, messageId }: ChatTurnLaunchAttemptRecord,
+): boolean {
+  return (
+    tab.lastAcceptedUserMessageId !== messageId &&
+    tab.turnEnds?.[messageId] === undefined &&
+    tab.unacceptedTurnEnds?.[messageId] === undefined &&
+    tab.interruptedTurns?.[messageId] === undefined &&
+    attempts
+      .toLedger()
+      .records.every(
+        (earlier) =>
+          earlier.chatId !== chatId ||
+          earlier.messageId !== messageId ||
+          earlier.attemptRef === attemptRef ||
+          earlier.state === 'parked' ||
+          earlier.withdrawnBeforeConsume === true ||
+          (earlier.state === 'stopped' && !earlier.claim),
+      )
+  );
+}
+
 export async function discardStoredScopeQueue(
   repository: ChatStateV2Repository,
   scope: ScopeKey,
-  /** Called as the discard's publication starts: from then on it may apply. */
   onWrite?: () => void,
-  /**
-   * Throws unless `scope` still resolves to the storage the fence froze. A
-   * caller passes `scope` pinned to that storage (`PinnedChatScopeKey`), so
-   * the listing, each prompt lookup and the transaction refuse another
-   * storage before loading it; this live check runs before the listing,
-   * after the lookups and as the publication's last guard, so a remap
-   * meanwhile fails the discard before anything is written.
-   */
   assertFencedStorage: () => void = () => undefined,
 ): Promise<void> {
   assertFencedStorage();
@@ -1695,6 +2803,7 @@ export async function discardStoredScopeQueue(
   if (repository.isAbsentScope(scope)) return;
   const listing = await repository.getState(scope, { pageOnly: true });
   assertFencedStorage();
+  const unsettled = fencedChatsOf(repository, scope);
   const chatIds = [
     ...new Set([
       ...Object.entries(listing.runtimeByChatId).flatMap(([chatId, runtime]) =>
@@ -1704,16 +2813,9 @@ export async function discardStoredScopeQueue(
         hasQueuedInput(tab) ? [tab.id] : [],
       ),
     ]),
-  ];
+  ].filter((chatId) => !unsettled.has(chatId));
   if (chatIds.length === 0) return;
-  // A send keeps its async answer only when its prompt reached the
-  // transcript. A transaction loads a bounded transcript view, so each
-  // answering send's prompt is looked up by id in the durable transcript
-  // first. The scope's fence holds, so no send lands before the discard.
-  // An answer still queued for delivery in the input ledger is looked up
-  // alike: desktop may have committed its prompt and exited before the
-  // acceptance event moved its row on.
-  const sentPrompts = new Set<string>(); // `${chatId}\0${userMessageId}`
+  const sentPrompts = new Set<string>();
   const promptKey = (chatId: string, userMessageId: string): string =>
     `${chatId}\0${userMessageId}`;
   for (const chatId of chatIds) {
@@ -1735,11 +2837,42 @@ export async function discardStoredScopeQueue(
   assertFencedStorage();
   await repository.transactWith(
     scope,
-    (current) => {
+    (current, _revision, { turnLaunchAttempts: attempts }) => {
       const mutations: ChatMutation[] = chatIds.flatMap((chatId) => {
         const runtime = current.runtimeByChatId[chatId];
         const tab = current.tabsFile.tabs.find(({ id }) => id === chatId);
         const patched: ChatMutation[] = [];
+        const cancelled: Record<string, 'cancelled'> = {};
+        const neverRan = new Set<string>();
+        for (const { id, request } of runtime?.queuedMessages ?? []) {
+          const attempt = attempts?.forMessage(chatId, request.userMessageId);
+          if (
+            !attempts ||
+            attempt?.queueEntryId !== id ||
+            (attempt.state !== 'admitted' && attempt.state !== 'parked')
+          )
+            continue;
+          attempts.put({
+            ...attempt,
+            state: 'stopped',
+            reason: 'stopped_before_handoff',
+          });
+          if (tab && onlyWaited(tab, attempts, attempt))
+            neverRan.add(request.userMessageId);
+          if (
+            isDaemonQueuedAgentRow(attempt, scope) ||
+            tab?.messages.some((row) => row.id === request.userMessageId)
+          )
+            cancelled[request.userMessageId] = 'cancelled';
+        }
+        if (tab && Object.keys(cancelled).length > 0)
+          patched.push({
+            type: 'tab.metadata_patched' as const,
+            tabId: chatId,
+            patch: {
+              unacceptedTurnEnds: { ...tab.unacceptedTurnEnds, ...cancelled },
+            },
+          });
         if (runtime && hasQueuedRuntime(runtime)) {
           const { queuedMessages: _discarded, ...rest } = runtime;
           void _discarded;
@@ -1753,13 +2886,6 @@ export async function discardStoredScopeQueue(
             },
           });
         }
-        // A discarded send that answered an async question takes its answer
-        // with it: the question reopens, as a cancelled answer's does. Only a
-        // send whose prompt reached the transcript keeps its answer, whatever
-        // its `dispatching` flag says: hydration puts a recovered dispatching
-        // row back at the queue head as unsent, and a later queue save then
-        // stores it without the flag though its prompt may have been sent.
-        // The same (chat, prompt) check holds for a ledger row still queued.
         const sent = new Set(tab?.messages.map(({ id }) => id));
         const unsent = (userMessageId: string): boolean =>
           !sent.has(userMessageId) &&
@@ -1787,9 +2913,19 @@ export async function discardStoredScopeQueue(
               questionId,
             ),
           );
-        // An input row still queued for delivery (an agent send Electron
-        // main recorded before the handover) is a queued send too: it is
-        // cancelled with the rest, never left pending for a later delivery.
+        for (const { request } of runtime?.queuedMessages ?? [])
+          if (
+            request.asyncQuestionId !== undefined &&
+            !answered.has(request.asyncQuestionId) &&
+            neverRan.has(request.userMessageId)
+          )
+            patched.push(
+              ...reopenOwnedAsyncAnswerMutations(
+                current.tabsFile.pendingQuestions,
+                chatId,
+                request,
+              ),
+            );
         if (tab && hasQueuedInput(tab) && isInputLedger(tab.inputDelivery))
           patched.push({
             type: 'tab.metadata_patched' as const,
@@ -1811,7 +2947,6 @@ export async function discardStoredScopeQueue(
           });
         return patched;
       });
-      // A concurrent writer cleared them first: commit no change.
       return mutations.length > 0
         ? mutations
         : chatIds.slice(0, 1).map((tabId) => ({
@@ -1830,6 +2965,21 @@ export async function discardStoredScopeQueue(
         onWrite?.();
       },
     },
+  );
+}
+
+export async function scopeHoldsStoredQueue(
+  repository: ChatStateV2Repository,
+  scope: ScopeKey,
+): Promise<boolean> {
+  await repository.getRevision(scope);
+  if (repository.isAbsentScope(scope)) return false;
+  const { runtimeByChatId, tabsFile } = await repository.getState(scope, {
+    pageOnly: true,
+  });
+  return (
+    Object.values(runtimeByChatId).some(hasQueuedRuntime) ||
+    tabsFile.tabs.some(hasQueuedInput)
   );
 }
 
@@ -1854,11 +3004,6 @@ function hasQueuedInput(tab: { readonly inputDelivery?: unknown }): boolean {
   );
 }
 
-/**
- * Drops a remote admission a restart left admitting and rejects its command,
- * so the controller sees the refusal and nothing is sent. An answer's
- * question opens again while that answer still owns it (as desktop does).
- */
 async function rejectRecoveredRemoteAdmission(
   repository: ChatStateV2Repository,
   scope: ScopeKey,
@@ -1918,12 +3063,10 @@ async function rejectRecoveredRemoteAdmission(
     },
     {
       source: 'renderer-command',
-      // Per command: a retry may reuse the message id (CAN-7877).
       mutationId: `${chatId}:${commandId}:recovered-remote-rejected`,
       commandResult: {
         commandId,
         outcome: 'rejected',
-        // Named so core.chat.send.receipt reads it back as this chat's send.
         entityId: chatId,
         messageId: userMessageId,
         reason: CHAT_SEND_AUTHORIZATION_REVOKED_MESSAGE,
@@ -1933,13 +3076,6 @@ async function rejectRecoveredRemoteAdmission(
   );
 }
 
-/**
- * CAN-9199 CQ-2a: rejects the remote admissions a restart left admitting in
- * one scope, as desktop does on its first reconcile of a loaded scope, so a
- * controller is answered without waiting for the next queue write in its
- * chat. Local admissions are left for the queue to recover. Each rejection
- * is keyed by its remote command id, so a repeat writes nothing.
- */
 async function rejectLeftoverRemoteAdmissions(
   repository: ChatStateV2Repository,
   scope: ScopeKey,
@@ -1975,21 +3111,11 @@ async function rejectLeftoverRemoteAdmissions(
   return rejected;
 }
 
-/** The fence registry calls a scope load needs (`ChatScopeFenceRegistry`). */
 interface ScopeLoadFences {
   isFenced(scope: ScopeKey): boolean;
   runAdmitted<T>(scope: ScopeKey, run: () => Promise<T>): Promise<T>;
 }
 
-/**
- * CAN-9199 CQ-2a: wraps the chat reads module so the first
- * `core.chat.snapshot.get` of a scope on this daemon (the scope load a window
- * opens with) answers that scope's leftover remote admissions first. It runs
- * only after the read itself was admitted and confined, only where the
- * daemon writes chat storage, never inside a deletion fence, and once per
- * scope; a failed pass is reported and retried on the next load, and never
- * fails the read.
- */
 export function withScopeLoadAdmissionRejection(
   module: RuntimeModule,
   options: {
@@ -1997,10 +3123,6 @@ export function withScopeLoadAdmissionRejection(
     readonly getRepository: () => ChatStateV2Repository | undefined;
     readonly getFences: () => ScopeLoadFences | undefined;
     readonly onError?: (error: unknown, context: string) => void;
-    /**
-     * CAN-9908: in the same admitted pass, drops the retry state an earlier
-     * daemon run left in the scope's chat runtimes (no live retry backs it).
-     */
     readonly clearStaleRetries?: (
       repository: ChatStateV2Repository,
       scope: ScopeKey,
@@ -2009,7 +3131,6 @@ export function withScopeLoadAdmissionRejection(
 ): RuntimeModule {
   const read = module.handlers.queries['core.chat.snapshot.get'];
   if (!read) return module;
-  // Per scope: the pass's rejection count, or null when it did not run.
   const loaded = new Map<
     string,
     { readonly pass: Promise<number | null>; settled: boolean }
@@ -2019,9 +3140,6 @@ export function withScopeLoadAdmissionRejection(
     const fences = options.getFences();
     if (!repository || fences?.isFenced(scope)) return null;
     try {
-      // Absent storage has no leftover admissions and must stay uninitialized
-      // on a read-only snapshot query (returns null so the pass runs once
-      // storage actually exists).
       if (await repository.scopeStorageMissing(scope)) return null;
       const run = async (): Promise<number> => {
         const rejected = await rejectLeftoverRemoteAdmissions(
@@ -2050,7 +3168,6 @@ export function withScopeLoadAdmissionRejection(
     ).scope;
     const scope = { projectId: wire.workspaceId, worktreeId: wire.worktreeId };
     const key = JSON.stringify([scope.projectId, scope.worktreeId]);
-    // A read that starts after the pass settled already sees its result.
     const settledBefore = loaded.get(key)?.settled === true;
     const first = await read(params, context);
     if (
@@ -2079,8 +3196,6 @@ export function withScopeLoadAdmissionRejection(
       if (loaded.get(key) === entry) loaded.delete(key);
       return first;
     }
-    // Every read that may have started before the pass committed answers
-    // from storage as it is now.
     return !settledBefore && rejected > 0 ? read(params, context) : first;
   };
   return {
@@ -2095,10 +3210,18 @@ export function withScopeLoadAdmissionRejection(
   };
 }
 
-/**
- * Builds the daemon-owned `ChatQueueService` over `ChatStateV2Repository`.
- * Drains stay held until live turn execution composes (S29b/S31b).
- */
+export function isBillingExpectationRefusal(error: unknown): boolean {
+  if (
+    !(error instanceof CanopyOperationError) ||
+    error.payload.code !== 'core.chat.turn.launch.refused'
+  )
+    return false;
+  const reason: unknown = Reflect.get(Object(error.payload.details), 'reason');
+  return (
+    reason === 'billing_choice_changed' || reason === 'billing_choice_missing'
+  );
+}
+
 export function createDaemonChatQueueService(
   options: DaemonChatQueueServiceOptions,
 ): DaemonChatQueueHandle {
@@ -2106,8 +3229,14 @@ export function createDaemonChatQueueService(
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const execution = options.execution ?? REFUSING_QUEUE_EXECUTION;
   const loadedRowIds = new Set<string>();
-  const service = new ChatQueueService({
+  const skippedByChat: SkippedRows = new Map();
+  const service: ChatQueueService = new ChatQueueService({
+    ...(options.memoryHold && { memoryHold: options.memoryHold }),
     ...(execution.ownerAtEdit && { ownerAtEdit: execution.ownerAtEdit }),
+    ...(execution.onSenderHold && { onSenderHold: execution.onSenderHold }),
+    ...(execution.onNoDispatch && { onNoDispatch: execution.onNoDispatch }),
+    ...(execution.onDequeue && { onDequeue: execution.onDequeue }),
+    ...(execution.onDrain && { onDrain: execution.onDrain }),
     dispatch: (...args): ReturnType<DaemonChatQueueExecutionSeam['dispatch']> =>
       execution.dispatch(...args),
     cancel: (...args): ReturnType<DaemonChatQueueExecutionSeam['cancel']> =>
@@ -2117,36 +3246,69 @@ export function createDaemonChatQueueService(
       ...args
     ): ReturnType<DaemonChatQueueExecutionSeam['hasActiveProviderTurn']> =>
       execution.hasActiveProviderTurn(...args),
+    isBackgroundServiceNotRunning: (error): boolean =>
+      execution.waitsForMain?.(error) === true,
+    ...(options.isLiveRemoteRow && {
+      isLiveRemoteRow: options.isLiveRemoteRow,
+    }),
+    ...(options.onStoppedRestore && {
+      onStoppedRestore: options.onStoppedRestore,
+    }),
+    ...(options.onExternalRetryParked && {
+      onExternalRetryParked: (_request: unknown, rowId: string): void =>
+        options.onExternalRetryParked?.(rowId),
+    }),
     hasPendingProviderContinuation: (): boolean => false,
-    // CAN-9910 row 35: whether a dispatched turn is an automation run's.
+    isChatSessionLost: (error): boolean =>
+      execution.isChatSessionLost?.(error) === true,
+    isModelGatewayRefusal: isBillingExpectationRefusal,
+    isPayerRefusal: isBillingExpectationRefusal,
+    ...(options.hasNativeBackgroundWork && {
+      hasNativeBackgroundWork: options.hasNativeBackgroundWork,
+      isTurnHeldForBackgroundWorkError: (error: unknown): boolean =>
+        execution.isTurnHeldForBackgroundWork?.(error) === true,
+      decideTurnSessionReuse: () => Promise.resolve({ kind: 'reuse' as const }),
+      holdsForBackgroundWork: (): boolean => false,
+    }),
     isAutomationRunInput,
+    pressReleasesCreditHold: true,
     holdsHostDelivery: options.holdsHostDelivery,
+    ...(options.drainHoldMs && { drainHoldMs: options.drainHoldMs }),
+    offersServed: options.offersServed === true,
+    ...(options.isRefusedRow && { isRefusedRow: options.isRefusedRow }),
+    ...(options.selectAfterSenderHold && {
+      selectAfterSenderHold: options.selectAfterSenderHold,
+    }),
     ...(options.releaseWatcherAuthority && {
       releaseWatcherAuthority: options.releaseWatcherAuthority,
     }),
     ...(options.ownership && { ownership: options.ownership }),
-    // Fails closed: no root check composed admits no delegation delivery.
+    isChatScopeDeletingError: (error): boolean =>
+      (error instanceof CanopyOperationError &&
+        error.payload.code === 'core.chat.scope.deleting') ||
+      isDaemonChatSplitLockedError(error),
     isDelegationDeliveryActive:
       options.isDelegationDeliveryActive ?? ((): boolean => false),
-    // L2-1': a composed queue issues its dispatch capabilities over the
-    // host's own turn ownership, never Electron main's process registry.
     ...(options.execution &&
       options.ownership && {
         authorization: new ChatDispatchAuthorizationRegistry(options.ownership),
       }),
     ...(options.steer && {
       steerQueued: options.steer,
-      // A daemon run launches with no plugin selections: a row with any waits.
       getActiveProviderPluginSelections: createEmptyPluginSelections,
-      normalizePluginSelections: normalizeChatTabPluginSelections,
-      pluginSelectionsEqual: (a, b): boolean =>
-        stableStringify(a) === stableStringify(b),
+      normalizePluginSelections: desktopSharedPluginSelectionsNormalizer,
+      pluginSelectionsEqual,
     }),
     persistRuntime: reconcileDaemonHostQueue(
       options.repository,
+      skippedByChat,
       now,
       options.holdsHostDelivery,
       loadedRowIds,
+      (target, saved) => service.savedAuthenticationPauseOf(target, saved),
+      options.onMainRowChanged,
+      options.offersServed,
+      execution.editsKeepAnyAttempt,
     ),
     hasCommittedMessage: (target, userMessageId): Promise<boolean> =>
       options.repository.hasMessage(
@@ -2172,7 +3334,16 @@ export function createDaemonChatQueueService(
       },
     }),
   });
+  skippedQueueRows.set(service, skippedByChat);
+  skippedRowReports.set(service, (chatId, rowId) =>
+    options.onError?.(
+      new Error('A waiting message names another project or folder.'),
+      `chat-host:queue-row-not-loaded:${chatId}:${rowId}`,
+    ),
+  );
   service.holdDrainsForStartup();
+  if (execution.returnInterrupted)
+    queueRecovery.set(service, execution.returnInterrupted);
   if (options.holdsHostDelivery)
     loadedHostRowIds.set(service, {
       ids: loadedRowIds,
@@ -2183,11 +3354,28 @@ export function createDaemonChatQueueService(
     dispose: () => {
       for (const handle of timers) clearTimeout(handle);
       timers.clear();
+      service.dispose();
     },
   };
 }
 
-/** Per hold-enabled queue: the saved rows it hydrated (CAN-9908). */
+export class QueueRecoveryError extends Error {
+  declare public readonly cause?: unknown;
+
+  public constructor(readonly failures: ReadonlyMap<string, unknown>) {
+    super('Some chat queues could not be recovered.');
+    Object.defineProperty(this, 'cause', {
+      value: failures.values().next().value,
+      writable: true,
+      configurable: true,
+    });
+  }
+}
+const queueRecovery = new WeakMap<
+  ChatQueueService,
+  (scope: ScopeKey, chatId?: string) => Promise<void>
+>();
+
 const loadedHostRowIds = new WeakMap<
   ChatQueueService,
   {
@@ -2195,19 +3383,11 @@ const loadedHostRowIds = new WeakMap<
     holds: NonNullable<ChatQueueDependencies['holdsHostDelivery']>;
   }
 >();
-/** Per queue and chat: the tail of its host-delivery work (CAN-9908). */
 const hostDeliveryTails = new WeakMap<
   ChatQueueService,
   Map<string, Promise<void>>
 >();
 
-/**
- * CAN-9908: runs `run` for one chat after its earlier host-delivery work,
- * with the chat's saved queue hydrated into `service` first, in durable
- * order, so a held delivery is never judged against a partial queue. Not
- * reentrant: `run` must not await host-delivery work for the same chat.
- * Callers pass a canonical worktree id (an alias gets its own queue entry).
- */
 export function withHostDeliveryChat<T>(
   service: ChatQueueService,
   repository: ChatStateV2Repository,
@@ -2217,19 +3397,18 @@ export function withHostDeliveryChat<T>(
   let tails = hostDeliveryTails.get(service);
   if (!tails)
     hostDeliveryTails.set(service, (tails = new Map<string, Promise<void>>()));
-  const key = JSON.stringify([
-    target.projectId,
-    target.worktreeId,
-    target.chatId,
-  ]);
+  const key = queueChatKey(target);
   const scope = { projectId: target.projectId, worktreeId: target.worktreeId };
   const work = async (): Promise<T> => {
     const end = service.beginInputHydration(scope.projectId, scope.worktreeId);
     try {
+      await queueRecovery.get(service)?.(scope, target.chatId);
       const state = await repository.getState(scope, {
         chatIds: [target.chatId],
+        hydratingQueue: true,
+        queuedInputOriginsFor: target.chatId,
       });
-      hydratePersistedQueueForChat(service, state, target.chatId);
+      hydratePersistedQueueForChat(service, state, scope, target.chatId);
       await recoverAdmittingQueueRowsForChat(
         repository,
         service,
@@ -2255,7 +3434,39 @@ export function withHostDeliveryChat<T>(
   return result;
 }
 
-/** Where storage has a held delivery: its transcript, a taken row, its queue. */
+export async function loadChatQueue(
+  service: ChatQueueService,
+  repository: ChatStateV2Repository,
+  target: ChatQueueTarget,
+): Promise<void> {
+  const scope = { projectId: target.projectId, worktreeId: target.worktreeId };
+  const end = service.beginInputHydration(scope.projectId, scope.worktreeId);
+  try {
+    await queueRecovery.get(service)?.(scope, target.chatId);
+    const state = await repository.getState(
+      scope,
+      {
+        chatIds: [target.chatId],
+        hydratingQueue: true,
+        queuedInputOriginsFor: target.chatId,
+      },
+      { initializeIfMissing: false },
+    );
+    if (!state.runtimeByChatId[target.chatId]?.queuedMessages?.length) return;
+    hydratePersistedQueueForChat(service, state, scope, target.chatId);
+    await recoverAdmittingQueueRowsForChat(
+      repository,
+      service,
+      scope,
+      state,
+      target.chatId,
+      'write',
+    );
+  } finally {
+    end();
+  }
+}
+
 async function savedHostDelivery(
   repository: ChatStateV2Repository,
   request: ChatSendMessageRequest,
@@ -2272,12 +3483,10 @@ async function savedHostDelivery(
     (candidate) => candidate.id === chatId && candidate.kind !== 'file',
   );
   if (!tab) return 'no-chat';
-  // A point lookup: a delivered message may be older than the loaded page.
   if (await repository.hasMessage(scope, chatId, id)) return 'delivered';
   const ledger = isInputLedger(tab.inputDelivery)
     ? tab.inputDelivery
     : undefined;
-  // Steered, claimed or withdrawn, or a cancel's durable turn end.
   if (
     tab.unacceptedTurnEnds?.[id] !== undefined ||
     ledger?.rows.some((row) => row.id === id && row.state !== 'queued')
@@ -2287,26 +3496,33 @@ async function savedHostDelivery(
     (message) => message.request.userMessageId === id,
   );
   if (!saved) return 'absent';
-  return sameDelivery(saved.request, request) ? 'queued' : 'changed';
+  const live = queueRequestForChat(saved.request, request);
+  return live && sameDelivery(live, request) ? 'queued' : 'changed';
 }
 
-/**
- * CAN-9908: submits a delegate's held host delivery once per delivery id.
- * The chat's saved queue loads first; a delivery storage already took (sent,
- * steered, claimed, cancelled) adds no row, and the queue dedupes the rest (a
- * saved, saving, reserved or withdrawn row). It answers only for this exact
- * delivery as storage holds it after the submit.
- */
 export function submitHostDelivery(
   service: ChatQueueService,
   repository: ChatStateV2Repository,
   request: ChatSendMessageRequest,
   options: ChatQueueSubmitOptions = {},
 ): Promise<'queued' | 'delivered'> {
+  return submitResolvedHostDelivery(
+    service,
+    repository,
+    underOwnWorktreeId(request),
+    options,
+  );
+}
+
+function submitResolvedHostDelivery(
+  service: ChatQueueService,
+  repository: ChatStateV2Repository,
+  request: ChatSendMessageRequest,
+  options: ChatQueueSubmitOptions,
+): Promise<'queued' | 'delivered'> {
   const id = request.managedDelegationDeliveryId;
   if (!id || id !== request.userMessageId)
     return Promise.reject(new Error('Invalid delegation delivery'));
-  // It never starts now, and no answer skips the pairing check.
   if (options.startNowOnly) return Promise.reject(new ChatTurnBusyError());
   return withHostDeliveryChat(service, repository, request, async () => {
     assertChatPairingAuthorized(options.canCommit);
@@ -2316,8 +3532,6 @@ export function submitHostDelivery(
     if (before === 'taken')
       throw new Error('This host-only delivery was already taken');
     await service.submit(request, 'desktop', undefined, options);
-    // A lost save, a failed cancel that put an unsaved row back, or another
-    // payload saved under this id: never acknowledged.
     const after = await savedHostDelivery(repository, request);
     if (after === 'delivered') return 'delivered';
     if (after === 'queued' || after === 'taken') return 'queued';
@@ -2325,30 +3539,22 @@ export function submitHostDelivery(
   });
 }
 
-/** CAN-9908 L2-B3a: whether a request is a delegation root's host delivery. */
 export const isHostDelivery = (request: ChatSendMessageRequest): boolean =>
   !!request.managedDelegationDeliveryId &&
   request.managedDelegationDeliveryId === request.userMessageId;
 
-/**
- * CAN-9908 L2-B3a: one delegate's upward message into its root chat, inside
- * the chat's host-delivery work (hydrated, serialized with its cancels). With
- * nothing live or saved ahead of it, a running daemon turn takes it through
- * the A2a steer, its claim rechecking that the root still holds it; a steer
- * the worker did not keep answers unknown. Otherwise, behind a foreground
- * turn, it is held as a hidden row, its save fenced on the root still
- * holding it. An idle parent's message is refused (R2).
- */
 export async function enqueueHostMessage(
   service: ChatQueueService,
   repository: ChatStateV2Repository,
-  request: ChatSendMessageRequest,
+  caller: ChatSendMessageRequest,
   options: {
     readonly steer: boolean;
     readonly live: () => boolean;
+    readonly waits?: boolean;
     readonly steerQueued?: ChatQueueDependencies['steerQueued'];
   },
-): Promise<'steered' | 'queued'> {
+): Promise<'steered' | 'queued' | 'refused'> {
+  const request = underOwnWorktreeId(caller);
   const deliveryId = request.managedDelegationDeliveryId;
   if (!deliveryId || !isHostDelivery(request) || !options.live())
     throw new Error('Invalid delegation delivery');
@@ -2357,13 +3563,11 @@ export async function enqueueHostMessage(
     options.steer &&
     steerQueued !== undefined &&
     (await withHostDeliveryChat(service, repository, request, async () => {
-      // Rechecked when the claim publishes; after it, only the root counts.
       let claimed = false;
       const first = (): boolean =>
         options.live() &&
         (claimed || service.hasNothingAhead(request, deliveryId));
       if (!first()) return false;
-      // A refusal before the claim wrote nothing: the queue may still take it.
       const taken = await steerQueued(
         request,
         () => [],
@@ -2388,20 +3592,24 @@ export async function enqueueHostMessage(
       return taken;
     }));
   if (steered) return 'steered';
-  // Queue-only, behind a turn that owns the chat (canonical ownership
-  // included). A host message never launches a turn by itself (R2).
+  if (options.waits === false) {
+    if ((await savedHostDelivery(repository, request)) === 'absent')
+      return 'refused';
+    throw new Error('The running turn did not confirm the delivery');
+  }
   if (!service.hasForegroundOwner(request))
     throw new Error('The parent chat has no running turn to queue behind');
-  // Its save commits only while the root still holds the delivery and the
-  // turn still owns the chat, so a close or an idle parent leaves no row.
-  const outcome = await submitHostDelivery(service, repository, request, {
-    canCommit: () => options.live() && service.hasForegroundOwner(request),
-  });
-  // Already in the transcript: nothing is left to withdraw.
+  const outcome = await submitResolvedHostDelivery(
+    service,
+    repository,
+    request,
+    {
+      canCommit: () => options.live() && service.hasForegroundOwner(request),
+    },
+  );
   return outcome === 'delivered' ? 'steered' : 'queued';
 }
 
-/** Whether the A2a steer kept the delivery row it claimed (not cancelled). */
 export async function steeredDeliveryKept(
   repository: ChatStateV2Repository,
   target: ChatQueueTarget,
@@ -2414,22 +3622,16 @@ export async function steeredDeliveryKept(
   const row = isInputLedger(ledger)
     ? ledger.rows.find((candidate) => candidate.id === id)
     : undefined;
-  // Only a worker-accepted steer counts; an uncertain one answers unknown.
   return row?.state === 'pending' || row?.state === 'picked-up';
 }
 
-/**
- * CAN-9908 L2-B3a: withdraws a delegation root's unsent host rows after its
- * chat's earlier host-delivery work; throws when one stays queued (a busy
- * cancel), so the close reports it.
- */
 export function cancelHostMessages(
   service: ChatQueueService,
   repository: ChatStateV2Repository,
-  target: ChatQueueTarget,
+  caller: ChatQueueTarget,
   pending: readonly string[],
 ): Promise<void> {
-  // After any delivery still being submitted, so it finds that row.
+  const target = underOwnWorktreeId(caller);
   return withHostDeliveryChat(service, repository, target, () =>
     withdrawHostRows(service, target, pending),
   );
@@ -2440,7 +3642,6 @@ async function withdrawHostRows(
   target: ChatQueueTarget,
   pending: readonly string[],
 ): Promise<void> {
-  // A cancel during queue recovery answers busy: retry until it settles.
   let ids = pending;
   for (let attempt = 0; ids.length; attempt += 1) {
     await service.cancelUserMessages(target, ids);
@@ -2455,6 +3656,95 @@ async function withdrawHostRows(
   }
 }
 
+function assertCallerWaits({
+  signal,
+  metadata,
+}: Pick<CanopyHandlerContext, 'signal' | 'metadata'>): void {
+  signal.throwIfAborted();
+  if (
+    metadata.deadlineAt !== undefined &&
+    Date.parse(metadata.deadlineAt) <= Date.now()
+  )
+    throw new Error('The sign-in pause call passed its deadline.');
+}
+
+export async function commitDaemonAuthenticationPause(
+  queue: ChatQueueService,
+  repository: ChatStateV2Repository,
+  caller: ChatQueueTarget,
+  change:
+    | { readonly kind: 'pause' | 'release'; readonly attemptId: string }
+    | { readonly kind: 'stop' },
+  context: Pick<CanopyHandlerContext, 'signal' | 'metadata'>,
+): Promise<string | null> {
+  const target = underOwnWorktreeId(caller);
+  const scope = {
+    projectId: target.projectId,
+    worktreeId: target.worktreeId,
+  };
+  const endHydration = queue.beginInputHydration(
+    scope.projectId,
+    scope.worktreeId,
+  );
+  const hasChat = (state: ChatState): boolean =>
+    state.tabsFile.tabs.some(
+      ({ id, kind }) => id === target.chatId && kind !== 'file',
+    );
+  try {
+    await queueRecovery.get(queue)?.(scope, target.chatId);
+    const state = await repository.getState(scope, {
+      chatIds: [target.chatId],
+      hydratingQueue: true,
+      queuedInputOriginsFor: target.chatId,
+    });
+    if (!hasChat(state)) return null;
+    hydratePersistedQueueForChat(queue, state, scope, target.chatId);
+    await recoverAdmittingQueueRowsForChat(
+      repository,
+      queue,
+      scope,
+      state,
+      target.chatId,
+      'write',
+    );
+    assertCallerWaits(context);
+    if (change.kind !== 'pause')
+      return (
+        (await queue.endAuthenticationPause(
+          target,
+          change.kind === 'release' ? change.attemptId : undefined,
+        )) ?? null
+      );
+    try {
+      await queue.pauseForAuthentication(target, change.attemptId);
+    } catch (error) {
+      queue.releaseAuthenticationPause(target, change.attemptId);
+      throw error;
+    }
+    if (
+      !hasChat(await repository.getState(scope, { chatIds: [target.chatId] }))
+    ) {
+      queue.forgetAuthenticationPause(target);
+      return null;
+    }
+    return change.attemptId;
+  } catch (error) {
+    const typed = translateQueueStorageError(error);
+    if (typed && typed.payload.retry.kind !== 'same_idempotency_key')
+      throw typed;
+    throw new CanopyOperationError(
+      {
+        kind: 'unavailable',
+        message: 'The sign-in pause was not saved.',
+        retry: { kind: 'same_request', delayMs: 1_000 },
+      },
+      error,
+    );
+  } finally {
+    endHydration();
+  }
+}
+
 interface CommandBinding {
   readonly fingerprint: string;
   holders: number;
@@ -2462,17 +3752,14 @@ interface CommandBinding {
   settled?: QueueResult;
 }
 
-/**
- * Registers `core.chat.queue.entry.cancel` and `core.chat.queue.entry.update`
- * on the daemon chat host over its composed `ChatQueueService` and
- * `ChatStateV2Repository`.
- */
 export function createDaemonChatQueueModule(
   options: DaemonChatQueueModuleOptions,
 ): RuntimeModule {
   const commandFingerprints =
     options.commandFingerprints ?? createDaemonChatCommandFingerprints();
   const bindings = new Map<string, CommandBinding>();
+  const remoteHolds = createRemoteQueueHolds(options.getQueue);
+  options.onMainLost?.(remoteHolds.mainLost);
 
   const requireDaemonWriter = (): void => {
     for (const namespace of CHAT_QUEUE_WRITE_NAMESPACES) {
@@ -2504,7 +3791,6 @@ export function createDaemonChatQueueModule(
     return { repository, queue };
   };
 
-  /** The scope's id and served-scope checks, which every operation runs. */
   const admitScope = (scope: ScopeKey): void => {
     try {
       validateChatScopeIds(scope.projectId, scope.worktreeId);
@@ -2514,12 +3800,6 @@ export function createDaemonChatQueueModule(
     assertScopeServed(scope);
   };
 
-  /**
-   * `admitScope`, then the workspace port's served-scope gate (served kind,
-   * W5 manifest, the derived path's confinement) and, unless `servedOnly`,
-   * the scope's chat storage confinement, which walks its directories: for
-   * an operation that opens chat storage.
-   */
   const confine = async (
     scope: ScopeKey,
     { servedOnly = false }: { servedOnly?: boolean } = {},
@@ -2601,11 +3881,6 @@ export function createDaemonChatQueueModule(
     params: QueueParams,
     fingerprint: string,
     start: () => Promise<QueueResult>,
-    /**
-     * Checks a replayed outcome against live state before answering. A lock
-     * is a lease: its cached success may have been released and taken by
-     * another acquisition since (CAN-4112).
-     */
     revalidate?: (replayed: QueueResult) => Promise<QueueResult>,
   ): Promise<QueueResult> => {
     const key = JSON.stringify([
@@ -2679,20 +3954,14 @@ export function createDaemonChatQueueModule(
     }
   };
 
-  /**
-   * A replayed lock acquisition confirms only while the same acquisition
-   * still holds the live lease, as a repeat through `setEditLock()` would.
-   * Released, or taken by another acquisition since, it answers the typed
-   * refusal a fresh competing acquisition gets, never success (CAN-4112).
-   */
   const revalidateLockReplay =
     (params: UpdateParams, acquisitionId: string | undefined) =>
     async (replayed: QueueResult): Promise<QueueResult> => {
       if (replayed.outcome !== 'already_applied') return replayed;
-      const scope: ScopeKey = {
+      const scope = underOwnWorktreeId({
         projectId: params.scope.workspaceId,
         worktreeId: params.scope.worktreeId,
-      };
+      });
       const { repository, queue } = requireHost();
       if (
         queue.holdsEditLock(
@@ -2716,13 +3985,18 @@ export function createDaemonChatQueueModule(
     scope: ScopeKey,
     commandId: string,
     chatId: string,
-    queueResult: ChatQueueMutationResult,
+    queueResult: ChatQueueSteerResult,
     isMove: boolean,
   ): Promise<QueueResult> => {
     const revision = await repository.getRevision(scope);
     if (queueResult === 'conflict') {
       return receiptResult(commandId, revision, 'conflict', {
         reason: QUEUE_ENTRY_REVISION_CONFLICT_REASON,
+      });
+    }
+    if (queueResult === 'requeued') {
+      return receiptResult(commandId, revision, 'rejected', {
+        reason: STEER_REQUEUED_REASON,
       });
     }
     if (queueResult === 'not_found') {
@@ -2750,20 +4024,15 @@ export function createDaemonChatQueueModule(
       guard: ChatQueueEntryGuard | undefined,
     ) => Promise<QueueResult>,
   ): Promise<QueueResult> => {
-    const scope: ScopeKey = {
+    const caller = {
       projectId: params.scope.workspaceId,
       worktreeId: params.scope.worktreeId,
     };
-    await confine(scope);
+    await confine(caller);
+    const scope = underOwnWorktreeId(caller);
     const { repository, queue } = requireHost();
     try {
       const receipt = await repository.getReceipt(scope, params.commandId);
-      // A stored receipt replays only for the exact request that wrote it:
-      // same operation, same params. One another operation wrote (a send, a
-      // lifecycle write, a desktop-prepared create, the other queue
-      // instruction) or that carries no binding this host can check
-      // conflicts, so a cancel never acknowledges itself through an update's
-      // or a send's receipt without cancelling anything.
       if (receipt && receipt.queueRequestFingerprint !== fingerprint) {
         return receiptResult(
           params.commandId,
@@ -2790,17 +4059,13 @@ export function createDaemonChatQueueModule(
           },
         );
       }
+      await queueRecovery.get(queue)?.(scope, params.chatId);
       if (
         executionOptions.checkExpectedRevision &&
         params.expectedRevision !== undefined
       ) {
         await repository.assertExpectedRevision(scope, params.expectedRevision);
       }
-      // CQ-1: the hydration guard holds until this command's own save
-      // settles, success or failure. While a cancel's save is pending, a
-      // read that ends meanwhile cannot prune the cancelled row's id, so a
-      // concurrent edit that still reads the row from storage skips it
-      // instead of restoring it.
       const endHydration = queue.beginInputHydration(
         scope.projectId,
         scope.worktreeId,
@@ -2808,8 +4073,10 @@ export function createDaemonChatQueueModule(
       try {
         const state = await repository.getState(scope, {
           chatIds: [params.chatId],
+          hydratingQueue: true,
+          queuedInputOriginsFor: params.chatId,
         });
-        hydratePersistedQueueForChat(queue, state, params.chatId);
+        hydratePersistedQueueForChat(queue, state, scope, params.chatId);
         await recoverAdmittingQueueRowsForChat(
           repository,
           queue,
@@ -2842,23 +4109,23 @@ export function createDaemonChatQueueModule(
     }
   };
 
-  /**
-   * The queue rows of one worktree scope, hydrated from chat storage. A read
-   * never drains or dispatches: the startup hold stays as it was.
-   */
   const readSnapshot = async (
     params: SnapshotParams,
     context: CanopyHandlerContext,
   ): Promise<SnapshotResult> => {
     requireDaemonWriter();
-    const scope: ScopeKey = {
+    if (params.entry && params.runningTurnsOnly)
+      throw new CanopyOperationError({
+        kind: 'invalid_argument',
+        message: 'An entry read reads queued rows, not running turns.',
+        retry: { kind: 'never' },
+      });
+    const caller = {
       projectId: params.scope.workspaceId,
       worktreeId: params.scope.worktreeId,
     };
-    // A turns-only read opens no chat storage, so it keeps the served-scope
-    // gate but skips the storage confinement walk (a large history would
-    // delay a live turn's lookup).
-    await confine(scope, { servedOnly: params.runningTurnsOnly === true });
+    await confine(caller, { servedOnly: params.runningTurnsOnly === true });
+    const scope = underOwnWorktreeId(caller);
     const repository = options.getRepository();
     const queue = options.getQueue();
     if (!repository || !queue) {
@@ -2869,16 +4136,7 @@ export function createDaemonChatQueueModule(
         retry: { kind: 'same_request', delayMs: 1_000 },
       });
     }
-    // CAN-9199 CQ-2c-0: a turns-only read answers from the daemon queue
-    // alone. A running turn's chat is always live in it (its dispatch put it
-    // there), so the read hydrates and recovers nothing and reads no chat
-    // storage. It carries no queued row, so no host path reaches its caller
-    // whatever grants its session holds; a full read keeps the strict v1
-    // answer an older reader parses.
     if (params.runningTurnsOnly) {
-      // A Bot scope keeps the registry and Labs admission a full read's
-      // repository runs (an unknown custom Bot refuses
-      // bot_storage_unavailable), still opening no chat storage.
       if (classifyChatScopeProject(scope.projectId) === 'bot')
         try {
           await guardDaemonChatBotStorage(scope.projectId, []);
@@ -2895,6 +4153,17 @@ export function createDaemonChatQueueModule(
             )
           );
         }
+      const attempts = new ChatTurnLaunchAttemptsView(
+        await repository.getTurnLaunchAttempts(scope, {
+          initializeIfMissing: false,
+        }),
+        0,
+      );
+      const automationRun = (chatId: string, userMessageId: string): boolean =>
+        (
+          attempts.forMessage(chatId, userMessageId) ??
+          attempts.forRun(chatId, userMessageId)
+        )?.automationRun === true;
       const runningTurns = queue
         .chatIdsWithEntries(scope.projectId, scope.worktreeId)
         .flatMap((chatId) => {
@@ -2905,46 +4174,106 @@ export function createDaemonChatQueueModule(
           };
           const userMessageId = queue.runningTurnUserMessageId(target);
           if (!userMessageId) return [];
-          // CAN-9910 row 35: an automation run's turn, which nobody watches.
-          return queue.runningAutomationTurn(target)
+          return queue.runningAutomationTurn(target) ||
+            automationRun(chatId, userMessageId)
             ? [{ chatId, userMessageId, automation: true as const }]
             : [{ chatId, userMessageId }];
         });
-      return runningTurns.length > 0
-        ? { snapshots: [], runningTurns }
-        : { snapshots: [] };
+      const listed = new Set(runningTurns.map(({ chatId }) => chatId));
+      for (const { chatId, userMessageId } of options.runningTurns?.(scope) ??
+        [])
+        if (!listed.has(chatId))
+          runningTurns.push({
+            chatId,
+            userMessageId,
+            ...(automationRun(chatId, userMessageId) && {
+              automation: true as const,
+            }),
+          });
+      const backgroundWork = readDaemonChatCodexBackgroundWork(scope);
+      const keptWork = params.keptWork
+        ? (options.keptWork?.(scope) ?? []).map((chatId) => ({ chatId }))
+        : [];
+      return {
+        snapshots: [],
+        ...(runningTurns.length > 0 && { runningTurns }),
+        ...((params.backgroundWork || backgroundWork.length > 0) && {
+          backgroundWork,
+        }),
+        ...(keptWork.length > 0 && { keptWork }),
+      };
     }
-    // CQ-1: the hydration guard holds for the whole read, so a cancel that
-    // commits meanwhile keeps its row id known to the queue rather than
-    // pruning it, and each chat hydrates from its current state, not from a
-    // scope snapshot taken before an earlier chat's recovery awaited. A
-    // durably cancelled row in another chat never comes back.
     const endHydration = queue.beginInputHydration(
       scope.projectId,
       scope.worktreeId,
     );
-    // A fenced scope answers its frozen in-memory rows.
+    let unread: readonly string[] = [...fencedChatsOf(repository, scope)];
     const hydrate = async (): Promise<void> => {
-      const listing = await repository.getState(scope, { pageOnly: true });
-      for (const [chatId, listed] of Object.entries(listing.runtimeByChatId)) {
-        if ((listed?.queuedMessages?.length ?? 0) === 0) continue;
-        const state = await repository.getState(scope, { chatIds: [chatId] });
-        if ((state.runtimeByChatId[chatId]?.queuedMessages?.length ?? 0) === 0)
-          continue;
-        hydratePersistedQueueForChat(queue, state, chatId);
-        await recoverAdmittingQueueRowsForChat(
-          repository,
-          queue,
-          scope,
-          state,
-          chatId,
-          'read',
-        );
+      const failed = new Map<string, unknown>();
+      try {
+        await queueRecovery.get(queue)?.(scope);
+      } catch (error) {
+        if (!(error instanceof QueueRecoveryError)) throw error;
+        for (const [id, cause] of error.failures) {
+          if (chatStorageRefusalIn(cause)) throw cause;
+          failed.set(id, cause);
+        }
       }
+      const listing = await repository.getState(
+        scope,
+        { chatIds: [] },
+        { initializeIfMissing: false },
+      );
+      for (const [chatId, listed] of Object.entries(listing.runtimeByChatId)) {
+        if (failed.has(chatId)) continue;
+        if ((listed?.queuedMessages?.length ?? 0) === 0) continue;
+        try {
+          const state = await repository.getState(scope, {
+            chatIds: [chatId],
+            hydratingQueue: true,
+            queuedInputOriginsFor: chatId,
+          });
+          if (
+            (state.runtimeByChatId[chatId]?.queuedMessages?.length ?? 0) === 0
+          )
+            continue;
+          const target = { ...scope, chatId };
+          const notLoaded = (
+            state.runtimeByChatId[chatId]?.queuedMessages ?? []
+          ).filter(({ id }) => queue.rowRevision(target, id) === undefined);
+          hydratePersistedQueueForChat(queue, state, scope, chatId);
+          await recoverAdmittingQueueRowsForChat(
+            repository,
+            queue,
+            scope,
+            state,
+            chatId,
+            'read',
+          );
+          if (
+            notLoaded.some(
+              ({ id }) => queue.rowRevision(target, id) !== undefined,
+            )
+          )
+            queue.wakeQueuedMessages(target);
+        } catch (error) {
+          if (chatStorageRefusalIn(error)) throw error;
+          failed.set(chatId, error);
+        }
+      }
+      if (params.entry && failed.has(params.entry.chatId))
+        throw failed.get(params.entry.chatId);
+      unread = [...failed.keys()];
     };
     try {
-      if (options.admitHydration) await options.admitHydration(scope, hydrate);
-      else await hydrate();
+      if (!options.admitHydration) await hydrate();
+      else if (!(await options.admitHydration(scope, hydrate)) && !params.entry)
+        unread = [
+          ...new Set([
+            ...unread,
+            ...(await chatsNotLoaded(repository, queue, scope)),
+          ]),
+        ];
     } catch (error) {
       const typed = translateQueueStorageError(error);
       if (typed) throw typed;
@@ -2959,9 +4288,34 @@ export function createDaemonChatQueueModule(
     } finally {
       endHydration();
     }
-    return projectQueueSnapshots(
-      queue.getWorktreeSnapshots(scope.projectId, scope.worktreeId),
-      context.caller.grants.includes('core.chat.write'),
+    const writer = context.caller.grants.includes('core.chat.write');
+    const shown = (): ReturnType<ChatQueueService['getWorktreeSnapshots']> =>
+      queue
+        .getWorktreeSnapshots(scope.projectId, scope.worktreeId)
+        .filter(({ chatId }) => !unread.includes(chatId));
+    const limitedRows = await usageLimitRowIds(
+      { ...scope, dataRoot: options.dataRoot },
+      repository,
+      shown(),
+      (options.now ?? Date.now)(),
+    ).catch((): ReadonlySet<string> => new Set());
+    const projected = projectQueueSnapshots(
+      shown().map((snapshot) => ({
+        ...withUsageLimitReason(snapshot, limitedRows),
+        worktreeId: caller.worktreeId,
+      })),
+      writer,
+    );
+    if (!params.entry)
+      return unread.length > 0
+        ? { ...projected, unreadChatIds: [...unread] }
+        : projected;
+    return entryTextChunk(
+      projected,
+      params.entry,
+      writer
+        ? await entryFilesForMain(repository, scope, params.entry)
+        : undefined,
     );
   };
 
@@ -2988,17 +4342,36 @@ export function createDaemonChatQueueModule(
         'core.chat.queue.snapshot.get': readSnapshot,
       },
       instructions: {
-        /**
-         * Run now / Send now. The row is found and fenced as in process;
-         * with live execution composed (L2-1') the queue forces it, else it
-         * is refused before any change.
-         */
         'core.chat.queue.entry.force': async (
           params,
           context,
         ): Promise<QueueResult> => {
           admit(params, context);
           validateQueueParams(params);
+          const pressStands = options.getQueue()?.watchPress({
+            ...underOwnWorktreeId({
+              projectId: params.scope.workspaceId,
+              worktreeId: params.scope.worktreeId,
+            }),
+            chatId: params.chatId,
+          });
+          if (params.releaseHold) assertHoldReleaseTrusted(params, context);
+          const pressedChat = {
+            ...underOwnWorktreeId({
+              projectId: params.scope.workspaceId,
+              worktreeId: params.scope.worktreeId,
+            }),
+            chatId: params.chatId,
+          };
+          const runningTurnId = (): string | undefined =>
+            options.liveExecution?.runningTurnId?.(pressedChat);
+          let pressedTurnId = runningTurnId();
+          const remote = await openRemoteQueueAction(
+            params.remoteActor,
+            params.scope,
+            context,
+            options.remotePaired,
+          );
           const fingerprint = queueRequestFingerprint(
             'core.chat.queue.entry.force',
             params,
@@ -3035,24 +4408,194 @@ export function createDaemonChatQueueModule(
                   throw executionUncomposedError(
                     'Sending a queued message now requires live turn execution, which is not composed on this daemon.',
                   );
-                // Its dispatch authorization reads the chat's ownership.
+                await options.botGate?.assertAdmits(scope.projectId);
+                const target = { ...scope, chatId: params.chatId };
+                if (queue.heldRemoteRowIds(target).has(params.entryId)) {
+                  if (!guard || remote || !params.releaseHold)
+                    return mapQueueOutcome(
+                      repository,
+                      scope,
+                      params.commandId,
+                      params.chatId,
+                      'busy',
+                      false,
+                    );
+                  let released = false;
+                  let changed = false;
+                  let taken = false;
+                  await repository.transactWith(
+                    scope,
+                    (state, _revision, transaction) => {
+                      const saved = state.runtimeByChatId[
+                        params.chatId
+                      ]?.queuedMessages?.find(
+                        ({ id }) => id === params.entryId,
+                      );
+                      if (
+                        !saved ||
+                        (saved.revision ?? 1) !== guard.entryRevision
+                      ) {
+                        changed = true;
+                        return [];
+                      }
+                      const view = transaction.turnLaunchAttempts;
+                      const waiting = view?.forMessage(
+                        params.chatId,
+                        saved.request.userMessageId,
+                      );
+                      if (
+                        !view ||
+                        !waiting ||
+                        (waiting.remoteBridge === undefined &&
+                          waiting.pairedSender === undefined)
+                      )
+                        return [];
+                      const waits =
+                        waiting.state === 'parked' ||
+                        (waiting.state === 'admitted' && !waiting.claim);
+                      if (
+                        waiting.remoteBridge === undefined &&
+                        waiting.queuedBehindHost === undefined &&
+                        (waits ? options.offersServed !== true : !waiting.claim)
+                      )
+                        return [];
+                      if (waiting.queueEntryId !== params.entryId || !waits) {
+                        taken = true;
+                        return [];
+                      }
+                      view.put({
+                        ...waiting,
+                        releasedHere: true,
+                        queuedBehindHost: 'electron_main',
+                      });
+                      released = true;
+                      return [];
+                    },
+                    {
+                      source: 'renderer-command',
+                      mutationId: `queue-release:${params.commandId}`,
+                      chatIds: [params.chatId],
+                    },
+                  );
+                  if (changed)
+                    return mapQueueOutcome(
+                      repository,
+                      scope,
+                      params.commandId,
+                      params.chatId,
+                      'conflict',
+                      false,
+                    );
+                  if (taken)
+                    return mapQueueOutcome(
+                      repository,
+                      scope,
+                      params.commandId,
+                      params.chatId,
+                      'busy',
+                      false,
+                    );
+                  if (released) {
+                    queue.releaseRemoteRow(target, params.entryId);
+                    return receiptResult(
+                      params.commandId,
+                      await repository.getRevision(scope),
+                      'rejected',
+                      { reason: REASON_WAITS_FOR_MAIN },
+                    );
+                  }
+                }
                 const known = await options.liveExecution.ownershipKnown({
                   ...scope,
                   chatId: params.chatId,
                 });
-                const outcome = !known
-                  ? 'busy'
-                  : await queue.force(
-                      { ...scope, chatId: params.chatId },
-                      params.entryId,
-                      {
-                        commandId: params.commandId,
-                        outcome: 'applied',
-                        entityId: params.chatId,
-                        queueRequestFingerprint: fingerprint,
+                let interrupting = false;
+                const force = async (): ReturnType<typeof queue.force> => {
+                  const held = remote
+                    ? await remote.guard(
+                        repository,
+                        target,
+                        params.entryId,
+                        guard,
+                      )
+                    : guard;
+                  const turnId = runningTurnId();
+                  pressedTurnId ??= turnId;
+                  if (turnId !== undefined && turnId !== pressedTurnId)
+                    return 'busy';
+                  return queue.force(
+                    target,
+                    params.entryId,
+                    {
+                      commandId: params.commandId,
+                      outcome: 'applied',
+                      entityId: params.chatId,
+                      queueRequestFingerprint: fingerprint,
+                    },
+                    {
+                      ...held,
+                      ...(pressStands && { pressStands }),
+                      ...(isWorkflowAssistantProject(scope.projectId) && {
+                        prioritizeOnRestore: isWaitForMainRefusal,
+                      }),
+                      beforeInterrupt: () => {
+                        interrupting = true;
+                        if (context.caller.grants.includes('core.chat.write'))
+                          options.liveExecution?.noteEndedByPerson?.(target);
                       },
-                      guard,
+                    },
+                    remote?.canCommit,
+                    params.releaseHold,
+                  );
+                };
+                let outcome: Awaited<ReturnType<typeof queue.force>>;
+                const press = (): ReturnType<typeof queue.force> =>
+                  remote ? remote.run(force) : force();
+                try {
+                  outcome = known ? await press() : 'busy';
+                  if (
+                    interrupting &&
+                    outcome === 'busy' &&
+                    pressStands?.() !== false &&
+                    waitingRowIds(queue, target).includes(params.entryId)
+                  ) {
+                    if (!queue.hasForegroundOwner(target))
+                      outcome = await press();
+                    if (outcome === 'busy' && pressStands?.() !== false)
+                      await putFirst(
+                        queue,
+                        target,
+                        params.entryId,
+                        remote?.canCommit,
+                      );
+                  }
+                } catch (error) {
+                  if (isTurnNotEndedRefusal(error) && pressStands?.() !== false)
+                    await putFirst(
+                      queue,
+                      target,
+                      params.entryId,
+                      remote?.canCommit,
                     );
+                  if (!isWaitForMainRefusal(error)) throw error;
+                  if (params.releaseHold)
+                    queue.releaseRemoteRow(target, params.entryId);
+                  if (isWorkflowAssistantProject(scope.projectId))
+                    return mapQueueOutcome(
+                      repository,
+                      scope,
+                      params.commandId,
+                      params.chatId,
+                      'applied',
+                      false,
+                    );
+                  return receiptResult(
+                    params.commandId,
+                    await repository.getRevision(scope),
+                    'rejected',
+                    { reason: REASON_WAITS_FOR_MAIN },
+                  );
+                }
                 return mapQueueOutcome(
                   repository,
                   scope,
@@ -3071,6 +4614,12 @@ export function createDaemonChatQueueModule(
         ): Promise<QueueResult> => {
           admit(params, context);
           validateQueueParams(params);
+          const remote = await openRemoteQueueAction(
+            params.remoteActor,
+            params.scope,
+            context,
+            options.remotePaired,
+          );
           const fingerprint = queueRequestFingerprint(
             'core.chat.queue.entry.cancel',
             params,
@@ -3087,12 +4636,15 @@ export function createDaemonChatQueueModule(
                   entityId: params.chatId,
                   queueRequestFingerprint: fingerprint,
                 };
-                const outcome = await queue.cancel(
-                  { ...scope, chatId: params.chatId },
-                  params.entryId,
-                  durableCommandResult,
-                  guard,
-                );
+                const cancel = (): ReturnType<typeof queue.cancel> =>
+                  queue.cancel(
+                    { ...scope, chatId: params.chatId },
+                    params.entryId,
+                    durableCommandResult,
+                    guard,
+                    remote?.canCommit,
+                  );
+                const outcome = await (remote ? remote.run(cancel) : cancel());
                 return mapQueueOutcome(
                   repository,
                   scope,
@@ -3127,11 +4679,56 @@ export function createDaemonChatQueueModule(
               { unsupported: ['mutation.acquisitionId'] },
             );
           }
+          if (
+            params.mutation.kind === 'edit' &&
+            params.mutation.attachments?.mode === 'replace' &&
+            !context.caller.grants.includes(DAEMON_CHAT_AGENT_SEND_GRANT)
+          )
+            throw editFilesUntrusted();
           validateQueueParams(params);
-          const { mutation } = params;
-          // Desktop excludes chat.set_queued_message_edit_lock from both
-          // durable receipts (CAN-4112 D7) and expectedRevision checks
-          // (`requiresExpectedRevision` in chat-state-service.ts).
+          const { mutation, remoteActor } = params;
+          if (
+            remoteActor &&
+            mutation.kind === 'edit' &&
+            mutation.billing !== undefined
+          )
+            throw invalid(
+              "Another computer's edit can't state what pays for a message.",
+            );
+          if (remoteActor?.sessionEnded) {
+            assertRemoteQueueActorTrusted(context);
+            if (
+              mutation.kind !== 'lock' ||
+              mutation.locked ||
+              remoteActor.holdOwner === undefined
+            )
+              throw invalid('An ended session only releases its edit holds.');
+            const { repository } = requireHost();
+            await remoteHolds.ended(remoteActor.holdOwner);
+            return receiptResult(
+              params.commandId,
+              await repository.getRevision({
+                projectId: params.scope.workspaceId,
+                worktreeId: params.scope.worktreeId,
+              }),
+              'applied',
+              { entityId: params.chatId },
+            );
+          }
+          const remote = await openRemoteQueueAction(
+            remoteActor,
+            params.scope,
+            context,
+            options.remotePaired,
+          );
+          const runQueue = <T>(action: () => Promise<T>): Promise<T> =>
+            remote ? remote.run(action) : action();
+          const remoteEdit = remote && {
+            remoteInput: true as const,
+            ...(remote.actor.senderLabel && {
+              remoteSenderLabel: remote.actor.senderLabel,
+            }),
+          };
           const isLock = mutation.kind === 'lock';
           const fingerprint = queueRequestFingerprint(
             'core.chat.queue.entry.update',
@@ -3146,7 +4743,6 @@ export function createDaemonChatQueueModule(
                 fingerprint,
                 {
                   durableReceiptExpected: !isLock,
-                  // As main's requiresExpectedRevision: not a lock or steer.
                   checkExpectedRevision: !isLock && mutation.kind !== 'steer',
                 },
                 async (repository, queue, scope, guard) => {
@@ -3157,11 +4753,22 @@ export function createDaemonChatQueueModule(
                     queueRequestFingerprint: fingerprint,
                   };
                   if (mutation.kind === 'steer') {
-                    const outcome = await queue.steer(
-                      { ...scope, chatId: params.chatId },
-                      params.entryId,
-                      durableCommandResult,
-                      guard,
+                    const target = { ...scope, chatId: params.chatId };
+                    const outcome = await runQueue(async () =>
+                      queue.steer(
+                        target,
+                        params.entryId,
+                        durableCommandResult,
+                        remote
+                          ? await remote.guard(
+                              repository,
+                              target,
+                              params.entryId,
+                              guard,
+                            )
+                          : guard,
+                        remote?.canCommit,
+                      ),
                     );
                     return mapQueueOutcome(
                       repository,
@@ -3174,34 +4781,60 @@ export function createDaemonChatQueueModule(
                   }
                   if (mutation.kind === 'edit') {
                     const attachments = mutation.attachments;
-                    const outcome = await queue.edit(
-                      {
-                        ...scope,
-                        chatId: params.chatId,
-                        entryId: params.entryId,
-                        text: mutation.text,
-                        ...(mutation.inputMode
-                          ? { inputMode: mutation.inputMode }
-                          : {}),
-                        // `clear` replaces with none; `replace` sets exactly these.
-                        ...(attachments?.mode === 'replace'
-                          ? {
-                              ...(attachments.fileReferences && {
-                                fileReferences: attachments.fileReferences,
-                              }),
-                              ...(attachments.attachmentPaths && {
-                                attachmentPaths: attachments.attachmentPaths,
-                              }),
-                              ...(attachments.attachmentPromptContexts && {
-                                attachmentPromptContexts:
-                                  attachments.attachmentPromptContexts,
-                              }),
-                            }
-                          : {}),
-                      },
-                      durableCommandResult,
-                      attachments === undefined ? 'preserve' : 'replace',
-                      guard,
+                    const files =
+                      attachments?.mode === 'replace'
+                        ? hostAttachmentsOf(attachments)
+                        : undefined;
+                    if (!mutation.text.trim())
+                      await assertEditLeavesFiles(
+                        repository,
+                        scope,
+                        { chatId: params.chatId, entryId: params.entryId },
+                        attachments === undefined ? 'kept' : files,
+                      );
+                    if (files)
+                      await assertEditFiles(
+                        repository,
+                        options.fileRoots,
+                        scope,
+                        { chatId: params.chatId, entryId: params.entryId },
+                        files,
+                      );
+                    const outcome = await runQueue(() =>
+                      queue.edit(
+                        {
+                          ...scope,
+                          chatId: params.chatId,
+                          entryId: params.entryId,
+                          text: mutation.text,
+                          ...remoteEdit,
+                          ...(mutation.inputMode
+                            ? { inputMode: mutation.inputMode }
+                            : {}),
+                          ...(mutation.billing && {
+                            billing: mutation.billing,
+                          }),
+                          ...(attachments?.mode === 'replace'
+                            ? {
+                                ...(attachments.fileReferences && {
+                                  fileReferences: attachments.fileReferences,
+                                }),
+                                ...(attachments.attachmentPaths && {
+                                  attachmentPaths: attachments.attachmentPaths,
+                                }),
+                                ...(attachments.attachmentPromptContexts && {
+                                  attachmentPromptContexts:
+                                    attachments.attachmentPromptContexts,
+                                }),
+                              }
+                            : {}),
+                        },
+                        durableCommandResult,
+                        attachments === undefined ? 'preserve' : 'replace',
+                        guard,
+                        remote?.canCommit,
+                        remote?.actor.holdOwner,
+                      ),
                     );
                     return mapQueueOutcome(
                       repository,
@@ -3213,12 +4846,15 @@ export function createDaemonChatQueueModule(
                     );
                   }
                   if (mutation.kind === 'move') {
-                    const outcome = await queue.move(
-                      { ...scope, chatId: params.chatId },
-                      params.entryId,
-                      mutation.beforeEntryId,
-                      durableCommandResult,
-                      guard,
+                    const outcome = await runQueue(() =>
+                      queue.move(
+                        { ...scope, chatId: params.chatId },
+                        params.entryId,
+                        mutation.beforeEntryId,
+                        durableCommandResult,
+                        guard,
+                        remote?.canCommit,
+                      ),
                     );
                     return mapQueueOutcome(
                       repository,
@@ -3229,19 +4865,23 @@ export function createDaemonChatQueueModule(
                       true,
                     );
                   }
-                  // `lock` is a lease, not a durable queue change (CAN-4112 D7).
-                  // Only the lock call is guarded: a failure mapping an
-                  // acquired lock must not read as a rejected one.
                   let lockOutcome: Awaited<
                     ReturnType<typeof queue.setEditLock>
                   >;
+                  const holdOwner = remote?.actor.holdOwner;
+                  if (mutation.locked && holdOwner !== undefined)
+                    remoteHolds.took(holdOwner);
                   try {
-                    lockOutcome = await queue.setEditLock(
-                      { ...scope, chatId: params.chatId },
-                      params.entryId,
-                      mutation.locked,
-                      mutation.acquisitionId,
-                      guard,
+                    lockOutcome = await runQueue(() =>
+                      queue.setEditLock(
+                        { ...scope, chatId: params.chatId },
+                        params.entryId,
+                        mutation.locked,
+                        mutation.acquisitionId,
+                        guard,
+                        remote?.canCommit,
+                        holdOwner,
+                      ),
                     );
                   } catch (error) {
                     const typed = translateQueueStorageError(error);

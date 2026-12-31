@@ -15,7 +15,6 @@ import { writeFileAtomically } from './atomic-file';
 import { logMainProcessWarn } from './main-process-logging';
 import {
   getCanopyCloudAccountFilePath,
-  getInternalLegacySharedCanopyCloudAccountFilePath,
   getLegacyCanopyCloudAccountFilePath,
 } from './paths';
 import { migrateSecureStorageFile } from './secure-storage-migration';
@@ -36,9 +35,6 @@ export type CanopyCloudCredentialPort<TRecord> = CloudCredentialPort<
   SafeStorageStatus
 >;
 
-// Account writes and grant publication share the account operation queue.
-// Retire existing grants synchronously before the file can become readable,
-// even when legacy cleanup delays the ordinary post-commit notification.
 const beforeInstall = new Set<(next: unknown) => void>();
 
 export function subscribeBeforeCloudCredentialInstall(
@@ -98,11 +94,21 @@ async function chooseUnusedRecoveryBackupPath(
   throw new Error('Unable to reserve a unique secure account backup name.');
 }
 
-/**
- * The Electron-main implementation over the encrypted account file. It is the
- * only module that reads or writes the file, its legacy copies and their
- * encryption; `normalize` turns decrypted JSON into a record or rejects it.
- */
+export async function hasStoredCanopyCloudAccount(): Promise<boolean> {
+  for (const path of [
+    getCanopyCloudAccountFilePath(),
+    getLegacyCanopyCloudAccountFilePath(),
+  ]) {
+    try {
+      await access(path);
+      return true;
+    } catch (error) {
+      if (!isErrnoException(error) || error.code !== 'ENOENT') return true;
+    }
+  }
+  return false;
+}
+
 export function createCanopyCloudCredentialPort<TRecord>(
   normalize: (value: unknown) => TRecord | null,
 ): CanopyCloudCredentialPort<TRecord> {
@@ -122,66 +128,26 @@ export function createCanopyCloudCredentialPort<TRecord>(
     cache?: CloudCredentialReadCache<TRecord>,
   ): Promise<CloudCredentialRead<TRecord, SecureStorageFailure>> => {
     try {
-      // A held cache never grants permission to expose unreadable credentials.
       getSecretStoragePolicy().assertCanRead();
       const backend = observedStorageBackend();
       const cached = cache?.get(backend);
       if (cached !== undefined) return { status: 'ok', record: cached };
 
-      const filePath = getCanopyCloudAccountFilePath();
       const migration = await migrateSecureStorageFile<TRecord>({
-        currentPath: filePath,
-        legacyPath: getInternalLegacySharedCanopyCloudAccountFilePath(),
+        currentPath: getCanopyCloudAccountFilePath(),
         decode,
-        encode,
-        storeKind: 'cloud-account',
-        beforeWrite: async () => {
-          await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
-          assertCanopyCloudStorageWritable();
-        },
-        writeOptions: { mode: 0o600 },
       });
       if (
         migration.status === 'storage-error' ||
         migration.status === 'current-error'
       )
         throw migration.error;
-      if (migration.status === 'unavailable') {
-        getSecretStoragePolicy().assertCanRead();
-        throw new Error(CANOPY_CLOUD_STORAGE_UNAVAILABLE_ERROR);
-      }
-      if (migration.status === 'foreign-legacy-skipped') {
-        if (!migration.secureStorageFailure) {
-          throw new Error(
-            `Invalid stored ${CLOUD_DISPLAY_NAME} account entry.`,
-          );
-        }
-        // Foreign identity data is not our account. Do not cache absence, so
-        // changing back to the original backend can still recover the source.
-        return { status: 'ok', record: null };
-      }
-      let normalized =
-        migration.status === 'current' ||
-        migration.status === 'migrated' ||
-        migration.status === 'legacy-decoded-write-deferred'
+      const record =
+        migration.status === 'current'
           ? migration.value
-          : null;
-      if (!normalized) {
-        normalized = decode(
-          await readFile(getLegacyCanopyCloudAccountFilePath()),
-        );
-      }
-      // Retry deferred migrations on the next ordinary read, not just at TTL.
-      if (migration.status !== 'legacy-decoded-write-deferred')
-        cache?.set(normalized, backend);
-      return {
-        status: 'ok',
-        record: normalized,
-        ...(migration.status === 'legacy-decoded-write-deferred' &&
-        migration.secureStorageFailure
-          ? { migrationWriteFailure: migration.secureStorageFailure }
-          : {}),
-      };
+          : decode(await readFile(getLegacyCanopyCloudAccountFilePath()));
+      cache?.set(record, backend);
+      return { status: 'ok', record };
     } catch (error) {
       const secureStorageFailure = getSecureStorageFailure(error);
       if (secureStorageFailure)
@@ -263,8 +229,6 @@ export function createCanopyCloudCredentialPort<TRecord>(
           failure.state === 'locked')
       )
         throw error;
-      // Explicit recovery preserves unreadable bytes, including ciphertext
-      // encrypted under a lost key, by renaming them to a backup.
     }
 
     const unreadablePath = filePath;

@@ -1,11 +1,3 @@
-/**
- * The run-wide pieces of `--remote-control` (CAN-7852): one device relay and
- * one scripted-peer bundle per run, and the scripted peers each scenario
- * starts: paired computers (`scripted-host.mjs`) for the controller role.
- * `run.mjs`
- * starts the runtime next to the mock server and stops it when the run ends;
- * scenarios start and stop their own peers.
- */
 import { spawn } from 'node:child_process';
 import { rmSync } from 'node:fs';
 import path from 'node:path';
@@ -18,26 +10,12 @@ import { PEER_LINE_PREFIX } from './peer-protocol.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SUPERVISOR_ENTRY = path.join(here, '../process-tree-supervisor.mjs');
-/** The scripted peer each role connects the scenario app to. */
 const PEER_ENTRIES = Object.freeze({
   controller: 'scripted-host',
 });
 const PEER_COMMAND_TIMEOUT_MS = 10_000;
 const MAX_PEER_OUTPUT_LINES = 400;
 
-/**
- * The scripted computers run on the same Electron binary as the measured
- * app, which `launchCanopy` takes from this runner's `electron` package, as
- * plain Node (`ELECTRON_RUN_AS_NODE`), never as an app: the transport's
- * message codec uses `v8.serialize`, and a desktop's V8 writes a serializer
- * version an older system Node cannot read, so a peer must run the same V8
- * as the app it talks to, as a real paired desktop's main process does.
- */
-/**
- * Starts the run's device relay and bundles `role`'s scripted peer against
- * `buildRoot`, the checkout whose app is measured, so the peers speak that
- * checkout's transport and protocol version, on the app's own Electron.
- */
 export async function startRemoteControlRuntime({ buildRoot, role }) {
   const entry = PEER_ENTRIES[role];
   if (!entry) throw new Error(`Unknown --remote-control role ${String(role)}`);
@@ -66,11 +44,6 @@ export async function startRemoteControlRuntime({ buildRoot, role }) {
   };
 }
 
-/**
- * Starts one scripted paired computer (controller role) under the
- * process-tree supervisor, which ends it if this runner dies. Resolves once
- * it is on the relay.
- */
 export function startScriptedHost(
   runtime,
   { apiKey, name, tasks, statusIntervalMs, mockBaseUrl, chatTurn = null },
@@ -91,7 +64,6 @@ async function startScriptedPeer(runtime, { name, label, config }) {
         ...process.env,
         CANOPY_PERF_REMOTE_CONTROL_PEER: JSON.stringify(config),
         NODE_ENV: 'production',
-        // Plain Node on the app's own Electron and V8.
         ELECTRON_RUN_AS_NODE: '1',
         CANOPY_E2E_OWNER_PID: String(process.pid),
         CANOPY_E2E_SUPERVISED_EXECUTABLE: runtime.executable,
@@ -146,7 +118,6 @@ class ScriptedPeer {
     });
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk) => this.record(chunk));
-    // A runner that writes after the peer exited must not crash on EPIPE.
     child.stdin.on('error', () => undefined);
   }
 
@@ -171,7 +142,6 @@ class ScriptedPeer {
     for (const waiter of Array.from(this.waiters)) waiter.check(message);
   }
 
-  /** The first message (already received or later) matching `predicate`. */
   waitFor(predicate, timeoutMs, what) {
     const found = this.messages.find(predicate);
     if (found) return Promise.resolve(found);
@@ -214,11 +184,6 @@ class ScriptedPeer {
     return true;
   }
 
-  /**
-   * Runs one command the peer answers with `done` (the scripted
-   * controller's `pair` and `connect`); returns its result or throws its
-   * error.
-   */
   async command(type, payload, timeoutMs) {
     const id = this.nextCommandId;
     this.nextCommandId += 1;
@@ -236,7 +201,6 @@ class ScriptedPeer {
     return reply.result;
   }
 
-  /** The peer's counters now. */
   async stats() {
     const id = this.nextCommandId;
     this.nextCommandId += 1;
@@ -250,10 +214,6 @@ class ScriptedPeer {
     return reply.stats;
   }
 
-  /**
-   * Stops the computer and waits for its process tree to end; returns its
-   * final counters, or null when it could not report them. Never throws.
-   */
   async stop() {
     let stats = null;
     if (!this.exit && this.send({ type: 'stop' })) {

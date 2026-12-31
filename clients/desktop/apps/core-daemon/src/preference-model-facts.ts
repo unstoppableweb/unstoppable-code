@@ -10,31 +10,22 @@ import {
 } from '@canopy/protocol/thinking';
 import { DAEMON_PREFERENCE_MODEL_PINS } from './preference-model-pins.generated';
 
-/*
- * The daemon's preference model facts (CAN-8106, CAN-5722 D2a, plan option
- * b″): a pure adapter over the package pins, until the daemon discovers
- * models itself (CAN-6995). The live registry stays in Electron main, so
- * anything the pins don't list (Ollama, Cursor, gateway-only, agents, a pin
- * behind a feature flag) answers `unknown`, and merge keeps a changed choice
- * of it as sent (T35). No pin answers `unavailable`: the daemon cannot see
- * sign-in or subscription state, so it never substitutes a choice.
- */
-
 export interface DaemonPreferenceModelPin {
   readonly id: string;
+  readonly label: string;
   readonly harness: 'claude' | 'codex';
   readonly thinkingLevels?: readonly ThinkingLevel[];
-  /** The pin names an AI Gateway route. */
   readonly gatewayRoutable: boolean;
+  readonly gatewayId?: string;
+  readonly description?: string;
+  readonly contextWindow?: number;
 }
 
-/** The package pins, as `scripts/generate-daemon-preference-model-pins.ts` writes them. */
 export interface DaemonPreferenceModelPins {
   readonly models: readonly DaemonPreferenceModelPin[];
   readonly aliases: Readonly<Record<string, string>>;
 }
 
-/** As execution-engine `OLLAMA_MODEL_PREFIX` and `DEFAULT_OLLAMA_HARNESS`. */
 const OLLAMA_MODEL_PREFIX = 'ollama-';
 const DEFAULT_OLLAMA_HARNESS: PreferencesModelHarness = 'codex';
 
@@ -42,11 +33,13 @@ export function isOllamaModel(model: string): boolean {
   return model.startsWith(OLLAMA_MODEL_PREFIX);
 }
 
+export function ollamaModelName(model: string): string {
+  return isOllamaModel(model) ? model.slice(OLLAMA_MODEL_PREFIX.length) : model;
+}
+
 export interface DaemonPreferenceModelFactsOptions {
   readonly pins?: DaemonPreferenceModelPins;
-  /** The host platform the saved focus shortcut is validated for. */
   readonly platform: string;
-  /** Electron's `__CANOPY_OLLAMA_ENABLED__` default; the pins list no Ollama model. */
   readonly ollamaEnabled?: boolean;
 }
 
@@ -83,17 +76,12 @@ export function createDaemonPreferenceModelFacts(
       return supported ? clampModelThinkingLevel(level, supported) : level;
     },
     isGatewayRoutable: (model) => pinOf(model)?.gatewayRoutable === true,
-    // The pins hold only Claude and Codex models; no Ollama model is known.
     isNativePreferenceOption: (model) => byId.has(model),
     ollamaEnabled: () => ollamaEnabled,
     shortcutPlatform: () => shortcutPlatform,
   };
 }
 
-/**
- * The thinking levels offered for a pinned model id (or alias), matching the
- * daemon's static model pins (CAN-9905).
- */
 export function createDaemonPreferenceThinkingLevels(
   pins: DaemonPreferenceModelPins = DAEMON_PREFERENCE_MODEL_PINS,
 ): (model: string) => readonly ThinkingLevel[] {
@@ -105,4 +93,24 @@ export function createDaemonPreferenceThinkingLevels(
     if (!pin) return providerFallbackThinkingLevels(undefined);
     return pin.thinkingLevels ?? providerFallbackThinkingLevels(pin.harness);
   };
+}
+
+export function daemonModelPin(
+  model: string,
+): DaemonPreferenceModelPin | undefined {
+  const { aliases, models } = DAEMON_PREFERENCE_MODEL_PINS;
+  const id = Object.prototype.hasOwnProperty.call(aliases, model)
+    ? aliases[model]
+    : model;
+  return models.find((pin) => pin.id === id);
+}
+
+export function daemonModelContextWindow(model: string): number | undefined {
+  return daemonModelPin(model)?.contextWindow;
+}
+
+export function daemonPinnedThinkingLevels(
+  model: string,
+): readonly ThinkingLevel[] | undefined {
+  return daemonModelPin(model)?.thinkingLevels;
 }

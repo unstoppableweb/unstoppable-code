@@ -13,7 +13,11 @@ import type {
 import { PIPELINE_CHANNELS } from '@canopy/desktop-shared/constants/ipc-channels';
 import type { WorkflowHistoryView } from '@canopy/protocol/pipelines';
 import type {
-  ActionDefinition,
+  PipelineDeleteOptions,
+  PipelineEditorSaveInput,
+} from '@canopy/desktop-shared/types';
+import type {
+  ApprovePipelineBrowserStepsRequest,
   ApprovePipelineForSchedulesRequest,
   ApprovePipelineForSchedulesResult,
   PipelineAdvisorEvent,
@@ -33,7 +37,6 @@ import type {
   PipelinePackageProgressEvent,
   PipelinePackageReadiness,
   PipelinePackageReadinessRequest,
-  PipelineSaveInput,
   CancelMatrixVariantRequest,
   IPCResult,
   IPCResultWithOutcome,
@@ -102,44 +105,32 @@ export interface PipelinesAPI {
   list(): Promise<IPCResult<PipelineInfo[]>>;
   discoverProject(cwd: string): Promise<IPCResult<PipelineInfo[]>>;
   get(request: PipelineLookupRequest): Promise<IPCResult<PipelineData>>;
-  /**
-   * A user workflow's History (CAN-7409), newest first; `null` for a
-   * workflow the window can't open or one not made on this computer.
-   */
   history(pipelineId: string): Promise<IPCResult<WorkflowHistoryView | null>>;
-  save(input: PipelineSaveInput): Promise<IPCResultWithOutcome<PipelineInfo>>;
-  /**
-   * CAN-5782: a person's Approve for schedules of the saved content the page
-   * shows. Main refuses a stale revision or a digest the stored content
-   * doesn't have.
-   */
+  save(
+    input: PipelineEditorSaveInput,
+  ): Promise<IPCResultWithOutcome<PipelineInfo>>;
+  approveBrowserSteps(
+    request: ApprovePipelineBrowserStepsRequest,
+  ): Promise<IPCResult>;
   approveForSchedules(
     request: ApprovePipelineForSchedulesRequest,
   ): Promise<ApprovePipelineForSchedulesResult>;
-  delete(id: string): Promise<IPCResultWithOutcome>;
+  delete(
+    id: string,
+    options?: PipelineDeleteOptions,
+  ): Promise<IPCResultWithOutcome>;
   duplicate(
     request: PipelineLookupRequest,
   ): Promise<IPCResultWithOutcome<PipelineInfo>>;
-  resolveAction(
-    usesRef: string,
-    repoPath?: string,
-  ): Promise<IPCResult<ActionDefinition | null>>;
-  listActions(): Promise<IPCResult<string[]>>;
-  /**
-   * A run with a `targetId` (CAN-6187): main starts it in the cloud through
-   * the web core, or answers why not. It never runs on this computer.
-   */
   execute(
     pipeline: PipelineData['content'],
     options: ExecutePipelineRequestOptions &
       PipelineRunLocationRequest & { targetId: string },
   ): Promise<CloudPipelineRunStartResult>;
-  // Last, so `Parameters<typeof execute>` reads the local run's options.
   execute(
     pipeline: PipelineData['content'],
     options: ExecutePipelineRequestOptions & { targetId?: undefined },
   ): Promise<PipelineExecutionStartResult>;
-  /** Whether the Run dialog may offer "Run on: Cloud" (CAN-6085 axis). */
   cloudRunsAvailability(): Promise<PipelineCloudRunsAvailability>;
   resume(
     executionId: string,
@@ -156,12 +147,6 @@ export interface PipelinesAPI {
   cancelMatrixVariant(
     request: CancelMatrixVariantRequest,
   ): Promise<ExecutionState>;
-  /**
-   * Cancel a pipeline execution that is currently queued (deferred by a
-   * concurrency constraint). The backend removes the queue entry and emits
-   * a `cancelled` `PipelineQueueEvent`. The result resolves once the queue
-   * entry has been removed.
-   */
   cancelQueuedExecution(queueId: string): Promise<IPCResult>;
   getExecution(executionId: string): Promise<IPCResult<ExecutionState | null>>;
   listExecutions(): Promise<IPCResult<ExecutionSummary[]>>;
@@ -170,12 +155,6 @@ export interface PipelinesAPI {
     executionId: string,
     hidden: boolean,
   ): Promise<IPCResult<ExecutionState>>;
-  /**
-   * Reads one step log. `lines` is the default; `{ format: 'text' }` returns
-   * the raw content with its byte length and, while this process owns the
-   * file's positioned writer, its content generation, for byte-exact joins
-   * with `StepOutputEvent.logPosition`.
-   */
   readStepLog(
     locator: StepLogLocator,
     options?: StepLogReadOptions,
@@ -184,199 +163,76 @@ export interface PipelinesAPI {
     executionId: string,
     kind: 'text' | 'json',
   ): Promise<IPCResult<{ content: string; filePath: string }>>;
-  /**
-   * Resolve the plugin-collection preview for a pipeline. Returns both the
-   * preview items (one per default) and the effective preferences the main
-   * process used to compute them (see `ResolvePluginCollectionsResponse`).
-   */
   resolvePluginCollections(
     request: ResolvePluginCollectionsRequest,
   ): Promise<IPCResult<ResolvePluginCollectionsResponse>>;
-  /**
-   * Summarize the capability refs (skills/plugins from `plugin_collections`)
-   * declared by every locally readable pipeline, resolved against the
-   * installed catalog. Powers the related-item sections on detail pages
-   * (CAN-2382). Shared Cloud pipelines are excluded.
-   */
   listCapabilityRefs(
     request?: ListPipelineCapabilityRefsRequest,
   ): Promise<IPCResult<ListPipelineCapabilityRefsResponse>>;
-  /**
-   * Save plugin-collection preferences for a pipeline. Returns
-   * `{ ok: false, reason: 'missing-locator' }` when invoked against an
-   * inline pipeline so the caller can disable its Save button instead of
-   * silently failing.
-   */
   savePluginCollectionPreferences(
     request: SavePluginCollectionPreferencesRequest,
   ): Promise<IPCResult<SavePluginCollectionPreferencesResponse>>;
-  /**
-   * Load saved per-pipeline model-alias preferences for a pipeline. The
-   * returned preferences never contain `reset` markers (the backend store
-   * normalizer strips them on save).
-   */
   loadModelAliasPreferences(
     request: LoadModelAliasPreferencesRequest,
   ): Promise<IPCResult<LoadModelAliasPreferencesResponse>>;
-  /**
-   * Save model-alias preferences for a pipeline. Returns
-   * `{ ok: false, reason: 'missing-locator' }` when invoked against an inline
-   * pipeline so the caller can disable "save as defaults" instead of silently
-   * failing. The request may carry `reset` markers, which the backend store
-   * normalizer strips on write.
-   */
   saveModelAliasPreferences(
     request: SaveModelAliasPreferencesRequest,
   ): Promise<IPCResult<SaveModelAliasPreferencesResponse>>;
-  /**
-   * List pipelines hosted on the configured Canopy Cloud backend. Mirrors
-   * `GET /api/v1/desktop-app/pipelines` with cursor-based pagination. The local
-   * IPC request does not carry a `serverId`; the main process resolves the
-   * Cloud base URL from the build-time constant.
-   */
   listShared(
     request: ListSharedPipelinesRequest,
   ): Promise<IPCResult<ListSharedPipelinesResponse>>;
-  /**
-   * Fetch a single shared pipeline (with raw source) from the configured
-   * Canopy Cloud backend. Mirrors `GET /api/v1/desktop-app/pipelines/[pipelineId]`.
-   */
   getShared(
     request: SharedPipelineGetRequest,
   ): Promise<IPCResult<SharedPipelineDetail>>;
-  /**
-   * Create a shared pipeline on the configured Canopy Cloud backend. Mirrors
-   * `POST /api/v1/desktop-app/pipelines`.
-   */
   createShared(
     request: SharedPipelineWriteRequest,
   ): Promise<IPCResult<SharedPipelineDetail>>;
-  /**
-   * Run a local dependency analysis for the pipeline document the publisher is
-   * about to share. Returns the reviewable closure (resources, step bindings,
-   * recipient environment requirements) plus any blockers that prevent a
-   * content-complete `package` share. Private dependency bytes stay in the
-   * main process; only metadata crosses this boundary.
-   */
   analyzePackage(
     request: PipelinePackageAnalyzeRequest,
   ): Promise<IPCResult<PipelinePackageAnalysisSummary>>;
-  /** Cancel an in-flight package analysis (modal close / re-analysis). */
   cancelPackageAnalysis(
     request: PipelinePackageCancelAnalysisRequest,
   ): Promise<IPCResult>;
-  /**
-   * Create a `package` shared pipeline: uploads the reviewed dependency
-   * closure and commits it before the pipeline row is created. Never falls
-   * back to a definition-only share on upload failure.
-   */
   createSharedPackaged(
     request: PipelinePackageCreateSharedRequest,
   ): Promise<IPCResult<SharedPipelineDetail>>;
-  /**
-   * Subscribe to packaging progress (`Preparing files…`, `Uploading files…`,
-   * `Finishing upload…`, `Retrying upload…`, `Publishing pipeline…`).
-   */
   onPackageProgress(
     callback: (event: PipelinePackageProgressEvent) => void,
   ): () => void;
-  /**
-   * Local readiness of a pipeline's packaged content: which recipient
-   * environment requirements are available, missing, or unknown. Unknown is
-   * never reported as available.
-   */
   getPackageReadiness(
     request: PipelinePackageReadinessRequest,
   ): Promise<IPCResult<PipelinePackageReadiness>>;
-  /**
-   * The local package-install ledger. Used by the deep-link landing to tell
-   * "installed" from "update available" for a package share.
-   */
   listPackageInstalls(): Promise<IPCResult<PipelinePackageInstallRecordV1[]>>;
-  /**
-   * Install a reviewed public package share: download, verify against the
-   * pinned digest, then save the pipeline and its package together. All or
-   * nothing — a failed download never leaves a YAML-only pipeline behind.
-   */
   installPackageShare(
     request: PipelinePackageInstallRequest,
   ): Promise<IPCResult<PipelinePackageInstallResult>>;
-  /**
-   * Local automations a save of this shared pipeline would send back to
-   * review. Desktop-only signal used to confirm a publisher's save.
-   */
   getSharedUpdateImpact(
     remoteId: string,
   ): Promise<IPCResult<SharedPipelineSaveImpact>>;
-  /**
-   * Update an existing shared pipeline. Mirrors
-   * `PUT /api/v1/desktop-app/pipelines/[pipelineId]`.
-   */
   updateShared(
     request: SharedPipelineWriteRequest & { remoteId: string },
   ): Promise<IPCResult<SharedPipelineDetail>>;
-  /**
-   * Delete a shared pipeline. Mirrors
-   * `DELETE /api/v1/desktop-app/pipelines/[pipelineId]`.
-   */
   deleteShared(request: SharedPipelineDeleteRequest): Promise<IPCResult>;
   publishPublicShare(
     remoteId: string,
   ): Promise<IPCResult<SharedPipelinePublicShareInfo>>;
   revokePublicShare(remoteId: string): Promise<IPCResult>;
-  /**
-   * List the organizations the current API user belongs to on the configured
-   * Canopy Cloud backend. Mirrors `GET /api/v1/desktop-app/organizations`.
-   */
   listSharedOrganizations(
     request: ListSharedOrganizationsRequest,
   ): Promise<IPCResult<ListSharedOrganizationsResponse>>;
-  /**
-   * List the teams the current API user is an effective member of on the
-   * configured Canopy Cloud backend. Mirrors `GET /api/v1/desktop-app/teams`.
-   * Each team row carries its parent organization.
-   */
   listSharedTeams(
     request: ListSharedTeamsRequest,
   ): Promise<IPCResult<ListSharedTeamsResponse>>;
   onExecutionEvent(callback: (event: ExecutionEvent) => void): () => void;
   onStepOutput(callback: (event: StepOutputEvent) => void): () => void;
-  /**
-   * Subscribe to pipeline queue lifecycle events. The renderer mirrors
-   * these into `pipelineRunsStore` so queued cards appear when an entry
-   * is enqueued, transition to running on `started`, and disappear when
-   * cancelled or failed.
-   */
   onQueueEvent(callback: (event: PipelineQueueEvent) => void): () => void;
-  /**
-   * Fetch the latest Pipeline Advisor snapshot for a single execution. Returns
-   * `null` when no snapshot has been persisted yet. The input must be a
-   * non-empty string; invalid input resolves to an IPC error result.
-   */
   getAdvisorSnapshot(
     executionId: string,
   ): Promise<IPCResult<PipelineAdvisorSnapshot | null>>;
-  /**
-   * Start a Pipeline Advisor run for a persisted execution that does not already
-   * have advisor data. The main process returns the persisted snapshot in its
-   * initial/running state and pushes later updates through `onAdvisorEvent`.
-   */
   runAdvisor(executionId: string): Promise<IPCResult<PipelineAdvisorSnapshot>>;
-  /**
-   * List the Pipeline Advisor snapshots for the given executions. Pass
-   * `undefined` (or omit) to list every snapshot under the executions
-   * directory. When `executionIds` is provided, every element must be a
-   * non-empty string or the call resolves to an IPC error result.
-   */
   listAdvisorSnapshots(
     executionIds?: string[],
   ): Promise<IPCResult<PipelineAdvisorSnapshot[]>>;
-  /**
-   * Subscribe to Pipeline Advisor snapshot mutations (state change, new
-   * report, error). The preload layer validates each event against the
-   * version 1 shape and silently drops malformed payloads — downstream
-   * consumers may assume `event.snapshot.version === 1`.
-   */
   onAdvisorEvent(callback: (event: PipelineAdvisorEvent) => void): () => void;
 }
 
@@ -394,11 +250,6 @@ const PACKAGE_PROGRESS_STAGES: readonly string[] = [
   'Retrying upload…',
 ];
 
-/**
- * Main is the single producer on the package-progress channel, but the
- * preload still shape-checks so renderer consumers may treat `stage` as the
- * documented literal union without a cast.
- */
 function isPipelinePackageProgressEvent(
   value: unknown,
 ): value is PipelinePackageProgressEvent {
@@ -744,14 +595,16 @@ export function createPipelinesAPI(): PipelinesAPI {
     history: (pipelineId) =>
       ipcRenderer.invoke(PIPELINE_CHANNELS.HISTORY, pipelineId),
     save: (input) => ipcRenderer.invoke(PIPELINE_CHANNELS.SAVE, input),
+    approveBrowserSteps: (request) =>
+      ipcRenderer.invoke(PIPELINE_CHANNELS.APPROVE_BROWSER_STEPS, request),
     approveForSchedules: (request) =>
       ipcRenderer.invoke(PIPELINE_CHANNELS.APPROVE_FOR_SCHEDULES, request),
-    delete: (id) => ipcRenderer.invoke(PIPELINE_CHANNELS.DELETE, id),
+    delete: (id, options) =>
+      options === undefined
+        ? ipcRenderer.invoke(PIPELINE_CHANNELS.DELETE, id)
+        : ipcRenderer.invoke(PIPELINE_CHANNELS.DELETE, id, options),
     duplicate: (request) =>
       ipcRenderer.invoke(PIPELINE_CHANNELS.DUPLICATE, request),
-    resolveAction: (usesRef, repoPath) =>
-      ipcRenderer.invoke(PIPELINE_CHANNELS.RESOLVE_ACTION, usesRef, repoPath),
-    listActions: () => ipcRenderer.invoke(PIPELINE_CHANNELS.LIST_ACTIONS),
     execute: (
       pipeline: PipelineData['content'],
       options: ExecutePipelineRequestOptions & PipelineRunLocationRequest,

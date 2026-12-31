@@ -25,14 +25,6 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { PersonConfirmation } from './advisor-records-actions';
 
-/**
- * CAN-6004: App Advisor's settings actions, in Electron main through
- * `core.config.get` and `core.config.update`. A person confirms before
- * delegation widens (C1), before the account proxy's routing changes (C2),
- * and before memory or Feed recording turns off or archived chats are
- * deleted sooner (C3). Launch at sign-in is the OS's, through main's own
- * service, and the proxy status is read from its main owner.
- */
 export const ADVISOR_SETTINGS_ACTION_TYPES = [
   'account_proxy.set_routing',
   'account_proxy.status',
@@ -63,20 +55,18 @@ export function isAdvisorSettingsAction(
   return ADVISOR_SETTINGS_ACTION_TYPES.some((type) => type === action.type);
 }
 
-/** `core.config.update` params without the request metadata the host adds. */
 export type AdvisorConfigUpdate = ConfigUpdateParams extends infer Params
   ? Params extends { _meta: unknown }
     ? Omit<Params, '_meta'>
     : never
   : never;
 
-/** The config operations and main's owners as the advisor chat; tests substitute them. */
 export interface AdvisorSettingsActionHost {
   read(namespace: ConfigWritableNamespace): Promise<ConfigGetResult>;
   update(update: AdvisorConfigUpdate): Promise<ConfigGetResult>;
   setLaunchAtLogin(enabled: boolean): Promise<LaunchAtLoginSetResult>;
   accountProxyStatus(refresh: boolean): Promise<AppAdvisorJson>;
-  /** One AskUserQuestion; only a person's answer can confirm. */
+  managedDelegationAvailable(): boolean;
   confirm(
     question: string,
     options: { confirm: string; decline: string },
@@ -90,6 +80,9 @@ export const ALLOW_DELEGATION = 'Allow';
 export const CHANGE_ROUTING = 'Change routing';
 export const TURN_OFF = 'Turn off';
 export const DELETE_SOONER = 'Delete sooner';
+
+export const DELEGATION_UNAVAILABLE =
+  "Managed delegation isn't available right now, so its settings can't be changed. The person's saved choice is unchanged and applies again when delegation is back.";
 
 const DELEGATION_REACH = { off: 0, 'explicit-only': 1, proactive: 2 } as const;
 
@@ -170,7 +163,6 @@ function memoryModelResult(
   };
 }
 
-/** C1: widening managed delegation asks a person; narrowing does not. */
 async function setDelegation(
   action: Extract<
     AdvisorSettingsAction,
@@ -182,6 +174,8 @@ async function setDelegation(
   >,
   host: AdvisorSettingsActionHost,
 ): Promise<Response> {
+  if (!host.managedDelegationAvailable())
+    return failure('surface_unavailable', DELEGATION_UNAVAILABLE);
   const { revision, value } = await agent(host);
   const question =
     action.type === 'settings.set_managed_delegation_mode'
@@ -225,7 +219,6 @@ async function setDelegation(
       };
 }
 
-/** C2: any change to where provider traffic goes asks a person. */
 async function setRouting(
   action: Extract<AdvisorSettingsAction, { type: 'account_proxy.set_routing' }>,
   host: AdvisorSettingsActionHost,
@@ -291,7 +284,6 @@ async function setRouting(
   };
 }
 
-/** C3: deleting archived chats sooner asks a person; keeping them longer does not. */
 async function updateAdvisorSettings(
   action: Extract<
     AdvisorSettingsAction,
@@ -314,9 +306,6 @@ async function updateAdvisorSettings(
       'invalid_payload',
       'Name archiveRetentionDays or autoArchiveDays.',
     );
-  // Two rules read the setting: App Advisor's purge keeps chats forever
-  // while it is unset or not positive, and the archive sweep reads that as
-  // its default window. Either one deleting sooner asks first.
   const nextRetention =
     action.archiveRetentionDays === undefined
       ? current.archiveRetentionDays
@@ -378,7 +367,6 @@ async function updateAdvisorSettings(
   };
 }
 
-/** C3: turning recording off asks a person; turning it on does not. */
 async function setRecording(
   action: Extract<
     AdvisorSettingsAction,
@@ -571,7 +559,6 @@ async function run(
           })
         ).value,
       );
-      // What was stored, not what was asked: the store trims and clamps.
       return {
         ok: true,
         result: {

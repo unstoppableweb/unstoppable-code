@@ -10,7 +10,6 @@ import type { DesktopDomainAdapter } from './desktop-runtime';
 
 const defaultDeps: CopyToCloudDeps = {
   accountEnabled: () => false,
-  // CAN-10237: the daemon reads the server's secrets itself; main never does.
   copyOnDaemon: async (params, expectedCloudAccountId, handoff) =>
     (
       await import('../lib/daemon-mcp-account-route')
@@ -27,8 +26,6 @@ const defaultDeps: CopyToCloudDeps = {
         import('../canopy-cloud/mcp-connections'),
       ]);
     const credentials = await resolveCanopyCloudCredentialContext();
-    // The auth link signs the browser in as main's account: only for the
-    // account the copy ran under, else the provider's page directly.
     await openAccountMcpSignIn(
       authorizationUrl,
       signInPath ?? null,
@@ -83,12 +80,6 @@ const defaultDeps: CopyToCloudDeps = {
   },
 };
 
-/**
- * `core.integration.mcpAccount.connect` on the desktop dispatcher (CAN-6176
- * PR 4a). A repeat with the same caller, key and parameters returns the first
- * outcome without connecting again, while this process runs; other
- * parameters under that key are `conflict`.
- */
 export function createCoreMcpAccountAdapter(
   deps: Partial<CopyToCloudDeps> & { accountEnabled: () => boolean },
 ): DesktopDomainAdapter {

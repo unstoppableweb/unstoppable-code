@@ -12,12 +12,17 @@ import {
   capturedWorktreeKeysFor,
   worktreeRowFor,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
+import { withRelatedPullRequests } from '@canopy/core-runtime/node/github/pr-related';
 import { registerWorktreeGitReadyHook } from './worktree-git-ready-hooks';
 import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
-import type { BrowserWindow } from 'electron';
+import { app, type BrowserWindow } from 'electron';
 import { IPC_CHANNELS, type SidebarItem } from '@canopy/desktop-shared/types';
-import { isHookKeyPaused } from '@canopy/protocol/canopy-core';
+import {
+  CorePullRequestWorktreeStatusSchema,
+  isHookKeyPaused,
+  type CorePullRequestWorktreeStatus,
+} from '@canopy/protocol/canopy-core';
 import type {
   DependentBaseBranchUpdate,
   GitHubRateLimitEvent,
@@ -108,7 +113,7 @@ import {
   readPausedHookKeys,
 } from './hook-initiated-work';
 import { startHookRecovery } from './hook-recovery';
-import { prHookOccurrenceKey } from './pr-hook-occurrence';
+import { prHookCause, prHookOccurrenceKey } from './pr-hook-occurrence';
 import { logMainProcessInfo, logMainProcessWarn } from './main-process-logging';
 import { getDataDir } from './paths';
 import {
@@ -137,10 +142,15 @@ import {
 } from './worktree-git-observations';
 import { sendToWindow } from './window-send';
 import { emitWorktreePrStatusChange } from './pr-status-change-emitter';
+import {
+  createSweepCheckoutReads,
+  type CheckoutReads,
+} from './sweep-checkout-reads';
 import { listWorkspaceWorktreeRepoEntries } from './worktree-repo-entries';
 import { isMultiRepoWorkspace } from './workspace-registry';
 import { getAppAdvisorWatcherService } from '../app-advisor/watchers';
 import {
+  DAEMON_PR_WATCH_LEDGER_CALL_TIMEOUT_MS,
   readGitHubRefreshLedgerEntry,
   removeGitHubRefreshLedgerEntry,
   recordGitHubRefreshAttempt,
@@ -156,15 +166,22 @@ import {
   selectPrForegroundInDaemon,
   type PrForeground,
 } from './daemon-pr-foreground';
+import {
+  createPrPollerHandover,
+  type TrackedPrWorktrees,
+} from './daemon-pr-poller';
+import { createDaemonPrPollerEvents } from './daemon-pr-poller-events';
 import { allowsAutomaticCall } from '../local-only/policy';
 
 const STALE_THRESHOLD = 30_000;
+const LEDGER_READ_CONCURRENCY = 8;
+const LEDGER_SWEEP_WAIT_MS = 1_000;
+const LEDGER_WARNING_INTERVAL_MS = 30_000;
 const IMMEDIATE_TICK_DELAY = 1_000;
 const ACTIVE_CI_SWEEP_INTERVAL = 60_000;
 const KNOWN_PR_SWEEP_INTERVAL = 120_000;
 const SLOW_SWEEP_INTERVAL = 300_000;
 const MIN_SWEEP_SPACING = 30_000;
-/** Worktrees due this soon join a sweep, so one document covers them. */
 const SWEEP_COALESCE_WINDOW = 30_000;
 const RATE_LIMIT_FALLBACK_BACKOFF = 60_000;
 const COMMENT_COLLECTION_HOOK_TRIGGERS = new Set<HookTriggerName>([
@@ -180,14 +197,13 @@ interface TrackedWorktree {
   lastCheckedAt: number;
   steadyDueAt: number;
   steadyHydrationGeneration: number;
-  steadyHydrationPending: boolean;
+  steadyHydrationUntil: number;
   lastStatus: WorktreePrStatus | null;
   lastPersistedStatus: WorktreePrStatus | null | undefined;
   createdAt?: string;
 }
 
 export interface TrackedWorkspaceReconciliationResult {
-  addedWorktreeIds: string[];
   removedWorktreeIds: string[];
 }
 
@@ -246,7 +262,6 @@ async function verifySnapshotReadIdentity(
   ) {
     throw new Error('GitHub acquisition identity changed.');
   }
-  // Never promote an unscoped acquisition, or stamp while identity is unknown.
   return current.scope === identity.credentialScope
     ? identity.credentialScope
     : undefined;
@@ -266,7 +281,6 @@ interface RepoRefreshRead extends PreparedRepoRefresh {
   trackingData: RepoPrTrackingData | null;
 }
 
-/** The last read of one repository of one worktree, for the next sweep. */
 interface SweptTarget {
   authenticationScope: string | undefined;
   credentialScope: string | undefined;
@@ -280,6 +294,14 @@ interface SweptTarget {
 }
 
 const tracked = new Map<string, TrackedWorktree>();
+type LedgerRead = (
+  onDispatch: (request: Promise<unknown>) => void,
+) => Promise<void>;
+const pendingLedgerReads = new Map<string, LedgerRead>();
+let ledgerBatchDeadline = 0;
+let nextLedgerWarningAt = 0;
+let activeLedgerReads = 0;
+let ledgerSweepDeadline = 0;
 const immediateQueue: string[] = [];
 const sweptTargets = new Map<string, SweptTarget>();
 let pollTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -293,7 +315,145 @@ let sweepPausedUntil = 0;
 let foreground: PrForeground | undefined;
 let foregroundGeneration = 0;
 let lastCommentFetchSkipNoticeAt = 0;
+let listedPreservedProjects: readonly string[] | null = null;
+let watchesFocus = false;
+const localPolls = new Set<Promise<unknown>>();
 const e2eSuspendedKeys = new Set<string>();
+
+const handover = createPrPollerHandover({
+  pause: async () => {
+    scheduleNext();
+    await settleAll(
+      Array.from(localPolls, (poll) =>
+        poll.then(
+          () => undefined,
+          () => undefined,
+        ),
+      ),
+    );
+  },
+  resume: () => {
+    sweptTargets.clear();
+    lastPollAt = Date.now();
+    scheduleNext();
+  },
+  handedOver: () => {
+    watchFocus();
+    scheduleNext();
+  },
+  tracked: () =>
+    listedPreservedProjects && {
+      key: JSON.stringify([
+        listedPreservedProjects,
+        Array.from(
+          tracked.values(),
+          ({ projectId, worktreeId, createdAt, storageKey }) => [
+            projectId,
+            worktreeId,
+            createdAt,
+            storageKey,
+          ],
+        ),
+      ]),
+      params: trackedForDaemon,
+    },
+  openWorktree: () =>
+    foreground && isWindowFocused()
+      ? {
+          projectId: foreground.projectId,
+          worktreeId: foreground.worktreeId,
+        }
+      : { projectId: null, worktreeId: null },
+  receive: createDaemonPrPollerEvents({
+    getWindow: () => getWindowFn?.() ?? null,
+    send: (channel, data) => sendToRenderer(channel, data),
+    onStatus: (projectId, worktreeId, status) => {
+      const entry = tracked.get(worktreeKey(projectId, worktreeId));
+      if (entry) {
+        const now = Date.now();
+        entry.lastStatus = status;
+        entry.lastCheckedAt = now;
+        entry.steadyHydrationGeneration += 1;
+        entry.steadyHydrationUntil = 0;
+        entry.steadyDueAt = now + getSteadyRefreshInterval(status);
+      }
+      sendPrStatusEvent({ projectId, worktreeId, status });
+    },
+    onStatusSaved: (projectId, worktreeId, status) => {
+      const entry = tracked.get(worktreeKey(projectId, worktreeId));
+      if (entry) entry.lastPersistedStatus = status;
+    },
+  }),
+});
+
+const pollsHere = (): boolean => handover.owner() === 'app';
+
+async function pollHere<T>(run: () => Promise<T>): Promise<T> {
+  const poll = run();
+  localPolls.add(poll);
+  try {
+    return await poll;
+  } finally {
+    localPolls.delete(poll);
+  }
+}
+
+function watchFocus(): void {
+  if (watchesFocus) return;
+  watchesFocus = true;
+  const onFocusChange = (): void => {
+    if (!pollsHere()) handover.changed();
+  };
+  app.on('browser-window-focus', onFocusChange);
+  app.on('browser-window-blur', onFocusChange);
+}
+
+function isWebLink(link: string | null): boolean {
+  return !link || /^https?:$/.test(URL.parse(link)?.protocol ?? '');
+}
+
+function statusForDaemon(
+  status: WorktreePrStatus | null,
+): CorePullRequestWorktreeStatus | null {
+  const parsed =
+    CorePullRequestWorktreeStatusSchema.nullable().safeParse(status);
+  if (!parsed.success || !parsed.data) return null;
+  return parsed.data.repos.every(
+    (repo) =>
+      isWebLink(repo.status?.prUrl ?? null) &&
+      (repo.status?.checkDetails ?? []).every(({ detailsUrl }) =>
+        isWebLink(detailsUrl),
+      ),
+  )
+    ? parsed.data
+    : null;
+}
+
+function trackedForDaemon(): TrackedPrWorktrees {
+  const projects = new Map<
+    string,
+    TrackedPrWorktrees['workspaces'][number]['worktrees']
+  >();
+  for (const entry of tracked.values()) {
+    const worktrees = projects.get(entry.projectId) ?? [];
+    projects.set(entry.projectId, worktrees);
+    worktrees.push({
+      worktreeId: entry.worktreeId,
+      ...(entry.createdAt !== undefined && { createdAt: entry.createdAt }),
+      ...(entry.storageKey !== undefined && { storageKey: entry.storageKey }),
+      lastKnownPrStatus: statusForDaemon(entry.lastStatus),
+    });
+  }
+  return {
+    workspaces: Array.from(projects, ([projectId, worktrees]) => ({
+      projectId,
+      worktrees,
+    })),
+    ...(listedPreservedProjects?.length && {
+      preserveProjectIds: [...listedPreservedProjects],
+    }),
+  };
+}
 
 function worktreeKey(projectId: string, worktreeId: string): string {
   return `${projectId}/${worktreeId}`;
@@ -358,10 +518,6 @@ function hasKnownOpenPrWithActiveCi(status: WorktreePrStatus | null): boolean {
       return false;
     }
 
-    // Inspect individual checks because a failing check takes precedence in
-    // the aggregate status and can otherwise hide another check that is still
-    // queued or running. The aggregate fallback preserves older snapshots
-    // that may not carry complete check details.
     return (
       (Array.isArray(pr.checkDetails) &&
         pr.checkDetails.some((check) => check.status === 'pending')) ||
@@ -420,14 +576,13 @@ function ensureTracked(
       lastCheckedAt: 0,
       steadyDueAt: 0,
       steadyHydrationGeneration: 0,
-      steadyHydrationPending: false,
+      steadyHydrationUntil: 0,
       lastStatus: null,
       lastPersistedStatus: undefined,
       createdAt,
     };
     tracked.set(key, entry);
   }
-  // The W5 row can be gone by the time the daemon retries cleanup.
   if (
     row?.storageKey ||
     (createdAt !== undefined && createdAt !== entry.createdAt)
@@ -447,7 +602,6 @@ function sendToRenderer(channel: string, data: unknown): void {
   sendToWindow(getWindowFn?.() ?? null, channel, data);
 }
 
-/** The manifest from the read cache when it can answer, else as today. */
 function readConfigThroughCache(
   workspaceId: string,
 ): Promise<WorkspaceConfigFile> {
@@ -602,7 +756,6 @@ async function hasActiveCommentCollectionHookWatcher(args: {
   });
 }
 
-/** Renderer events for automatic and recovered hook runs. */
 function automaticHookRunEvents(
   projectId: string,
   worktreeId: string,
@@ -635,7 +788,6 @@ function automaticHookRunEvents(
   };
 }
 
-/** Ledger failures that leave nothing recorded, so the same write may run again. */
 function retryableLedgerFailure(error: unknown): unknown {
   return error instanceof OperationLedgerError &&
     (error.code === 'STORAGE_UNAVAILABLE' ||
@@ -648,14 +800,6 @@ function retryableLedgerFailure(error: unknown): unknown {
     : error;
 }
 
-/**
- * Record a PR snapshot advance and every hook it fired in one ledger write
- * (CAN-4145, ADR 14): each configured trigger's run is accepted, or recorded
- * as skipped when the core hook source finds its hook paused. The write is
- * delivered under the shared delivery policy (CAN-4205): the same keyed
- * write, with backoff, within one deadline. A failure leaves the snapshot
- * unadvanced, so the next read fires the same triggers again.
- */
 async function acceptPrHookFirings(args: {
   projectId: string;
   worktreeId: string;
@@ -664,6 +808,7 @@ async function acceptPrHookFirings(args: {
   head: string;
   triggerNames: readonly string[];
   currentSnapshot: PersistedPrSnapshotFileV1 | null;
+  savedBefore: string;
   hookActionsByTrigger: Record<
     string,
     ReturnType<typeof getResolvedHookActions>
@@ -689,7 +834,12 @@ async function acceptPrHookFirings(args: {
         triggerName,
         firing: {
           hook: hookIdentity(hook),
-          occurrenceKey: prHookOccurrenceKey(snapshot, triggerName),
+          occurrenceKey: prHookOccurrenceKey(
+            snapshot,
+            triggerName,
+            args.savedBefore,
+          ),
+          cause: prHookCause(snapshot, triggerName),
           pullRequest: {
             repository: snapshot.repository.fullName,
             number: snapshot.pr.number,
@@ -727,8 +877,6 @@ async function acceptPrHookFirings(args: {
       { replay: 'same_idempotency_key' },
     );
   } catch (error) {
-    // A deadline can pass while the last write is still committing in this
-    // process. Its own outcome, not the deadline, decides the advance.
     if (!attempt.last) throw error;
     acceptances = await attempt.last;
   }
@@ -746,15 +894,14 @@ function dispatchAutomaticHooks(args: {
     string,
     ReturnType<typeof getResolvedHookActions>
   >;
-  /** What the watchers are told; the core hook source decides the pause. */
   pausedHookKeys: ReadonlySet<string>;
   currentSnapshot: NonNullable<
     Awaited<ReturnType<typeof advancePrTrackingState>>['currentSnapshot']
   >;
+  savedBefore: string;
   currentSnapshotPath: string;
   previousSnapshotPath: string;
   timeoutSeconds: number;
-  /** Each fired hook's acceptance, committed with the snapshot advance. */
   acceptances: ReadonlyMap<string, InitiatedWorkAcceptance>;
 }): void {
   const orderedTriggerNames = [...args.triggerNames].sort(compareTriggerNames);
@@ -789,7 +936,6 @@ function dispatchAutomaticHooks(args: {
       currentSnapshotPath: args.currentSnapshotPath,
       previousSnapshotPath: args.previousSnapshotPath,
     });
-    // A failing watcher must not keep an accepted hook from starting.
     try {
       fireHookTriggeredWatchers({
         projectId: args.projectId,
@@ -814,12 +960,10 @@ function dispatchAutomaticHooks(args: {
     const occurrenceKey = prHookOccurrenceKey(
       args.currentSnapshot,
       triggerName,
+      args.savedBefore,
     );
     const acceptance = args.acceptances.get(triggerName);
     if (acceptance && acceptance.status !== 'accepted') {
-      // Recorded with the advance: a paused skip, a skip because the pause
-      // state could not be read, or an occurrence the ledger already holds,
-      // which its first firing or recovery runs.
       if (acceptance.status === 'stopped')
         announceHookSkippedPaused({
           projectId: args.projectId,
@@ -838,6 +982,7 @@ function dispatchAutomaticHooks(args: {
         cwd: args.target.repoPath,
         invocation: 'automatic',
         pause: 'enforce',
+        cause: prHookCause(args.currentSnapshot, triggerName),
         occurrenceKey,
         ...(acceptance ? { acceptedOperationId: acceptance.operationId } : {}),
         clientPresence: hookClientPresence(() => getWindowFn?.() ?? null),
@@ -852,15 +997,9 @@ function dispatchAutomaticHooks(args: {
   }
 }
 
-/**
- * Whether a PR trigger would run a hook for one of the worktree's
- * repositories: a hook is configured for the repository's scope and is not
- * paused in this worktree. Resolves hooks the way automatic dispatch does.
- */
 export async function isPrHookActiveForRepo(args: {
   projectId: string;
   worktreeId: string;
-  /** Workspace repository id. Ignored in a single-repo project. */
   repoId?: string;
   triggerName: string;
 }): Promise<boolean> {
@@ -898,8 +1037,6 @@ async function persistLastKnownPrStatus(
     status,
   );
 
-  // `internal.worktree.git.observe` keeps the row's guard: an equivalent
-  // status is not rewritten, and a worktree that disappeared is not written.
   const persisted = await observeWorktreeGit({
     kind: 'pr-status',
     workspaceId: projectId,
@@ -910,8 +1047,6 @@ async function persistLastKnownPrStatus(
     () => false,
   );
 
-  // Subscribers decide whether a null status is relevant: the portal clears
-  // its PR card, while telemetry only amends live PRs.
   if (persisted && prStatusChanged) {
     emitWorktreePrStatusChange(projectId, worktreeId, status);
   }
@@ -933,11 +1068,19 @@ function notifyCommentFetchSkipped(
   });
 }
 
+type GitHubCheckoutReads = CheckoutReads<{ owner: string; repo: string }>;
+
+const directCheckoutReads: GitHubCheckoutReads = {
+  currentBranch: (repoPath) => getCurrentBranch(repoPath),
+  remote: (repoPath) => resolveGitHubRemoteForRepo(repoPath),
+};
+
 async function prepareRepoRefreshes(
   projectId: string,
   worktreeId: string,
   targets: RepoRefreshTarget[],
   recordStep?: GitHubPrepareStepRecorder,
+  checkoutReads = directCheckoutReads,
 ): Promise<PreparedRepoRefresh[]> {
   const admissionStartedAt = workAggregatesNow();
   return withWorktreeGitRead<PreparedRepoRefresh[]>(
@@ -952,9 +1095,9 @@ async function prepareRepoRefreshes(
       const prepared: PreparedRepoRefresh[] = [];
       for (const target of targets) {
         const branchStartedAt = workAggregatesNow();
-        const branchName = await getCurrentBranch(target.repoPath).catch(
-          () => '',
-        );
+        const branchName = await checkoutReads
+          .currentBranch(target.repoPath)
+          .catch(() => '');
         recordStep?.('currentBranch', workAggregatesNow() - branchStartedAt);
         if (!branchName) {
           prepared.push({
@@ -988,12 +1131,11 @@ async function prepareRepoRefreshes(
             target,
           }).catch(() => false);
         recordStep?.('hookWatcher', workAggregatesNow() - hookWatcherStartedAt);
-        // Read before the remote lookup's await, as the object literal did.
         const identity = unavailableSnapshotReadIdentity();
         const remoteStartedAt = workAggregatesNow();
         let remote: PreparedRepoRefresh['remote'];
         try {
-          remote = await resolveGitHubRemoteForRepo(target.repoPath);
+          remote = await checkoutReads.remote(target.repoPath);
         } finally {
           recordStep?.('remote', workAggregatesNow() - remoteStartedAt);
         }
@@ -1042,11 +1184,6 @@ async function applyEmptyRefresh(
   return emptyStatus;
 }
 
-/**
- * Advance snapshots, dispatch hooks, and publish status for reads that all
- * completed. Callers finish every fallible repository read first, so a later
- * failure never strands hook transitions whose earlier snapshots advanced.
- */
 async function applyRepoRefreshes(
   projectId: string,
   worktreeId: string,
@@ -1064,8 +1201,6 @@ async function applyRepoRefreshes(
     Parameters<typeof dispatchAutomaticHooks>[0]
   > = [];
 
-  // Read once, when the first advance fires hooks: the pause the watchers
-  // are told about.
   let watcherPause: Promise<ReadonlySet<string>> | null = null;
   const loadWatcherPause = (): Promise<ReadonlySet<string>> =>
     (watcherPause ??= readPausedHookKeys(projectId, worktreeId).catch(
@@ -1106,12 +1241,16 @@ async function applyRepoRefreshes(
     let acceptances = new Map<string, InitiatedWorkAcceptance>();
     let advancedState: Awaited<ReturnType<typeof advancePrTrackingState>>;
     try {
+      await handover.lastSaveEnded({
+        projectId,
+        worktreeId,
+        repoStorageKey: target.repoStorageKey,
+      });
       advancedState = await advancePrTrackingState({
         projectId,
         worktreeId,
         repoStorageKey: target.repoStorageKey,
         committedHead,
-        // Bot triggers (CAN-10219) read the same diff; no GitHub call of their own.
         observe: (advance) =>
           import('../bots/bot-trigger-github').then((github) =>
             github.observeGitHubPrAdvanceForBots(projectId, advance),
@@ -1129,6 +1268,7 @@ async function applyRepoRefreshes(
                     head: advance.head,
                     triggerNames: advance.triggers,
                     currentSnapshot: advance.currentSnapshot,
+                    savedBefore: advance.savedBefore,
                     hookActionsByTrigger,
                   });
                 },
@@ -1143,14 +1283,10 @@ async function applyRepoRefreshes(
               credentialScope: verifiedScopes.get(read),
             }
           : null,
-        // Side-effect-free read: ensureTracked would mutate the tracked entry
-        // mid-refresh.
         worktreeCreatedAt: tracked.get(worktreeKey(projectId, worktreeId))
           ?.createdAt,
       });
     } catch (error) {
-      // Hooks earlier repositories already accepted still start; this
-      // repository's snapshot did not advance, so its triggers fire again.
       advanceFailure = { error };
       break;
     }
@@ -1170,8 +1306,6 @@ async function applyRepoRefreshes(
       );
     }
     if (advancedState.currentSnapshot) {
-      // Settings → Git "Archive on merge" reads the stored state on every
-      // refresh, not only the merge edge; it decides whether it applies.
       const { branch, pr } = advancedState.currentSnapshot;
       trackDetachedWork(() =>
         import('./work-entry-auto-delete')
@@ -1195,7 +1329,8 @@ async function applyRepoRefreshes(
     if (
       hookActionsByTrigger === null ||
       advancedState.triggers.length === 0 ||
-      !advancedState.currentSnapshot
+      !advancedState.currentSnapshot ||
+      advancedState.savedBefore === null
     ) {
       continue;
     }
@@ -1208,6 +1343,7 @@ async function applyRepoRefreshes(
       hookActionsByTrigger,
       pausedHookKeys: new Set<string>(),
       currentSnapshot: advancedState.currentSnapshot,
+      savedBefore: advancedState.savedBefore,
       currentSnapshotPath: advancedState.currentSnapshotPath,
       previousSnapshotPath: advancedState.previousSnapshotPath,
       timeoutSeconds: scriptTimeoutMinutes * 60,
@@ -1318,10 +1454,6 @@ function rememberRead(
   });
 }
 
-/**
- * Sweep state is kept only once every repository of a worktree was read and
- * its snapshot advanced, so a partial failure re-reads all of them next time.
- */
 function commitSweptTargets(staged: Map<string, SweptTarget>): void {
   for (const [stateKey, target] of Array.from(staged.entries())) {
     sweptTargets.set(stateKey, target);
@@ -1420,8 +1552,6 @@ async function recordedRefresh(
   const entry = ensureTracked(projectId, worktreeId);
   if (!entry) return null;
   if (!(await isWorktreeReadAvailable(projectId, worktreeId))) {
-    // Missing folders, pending setup and unreadable lists skip this observation.
-    // Keep membership so a later authoritative removal still runs cleanup.
     if (isWorkspaceTargetRemovalPending(projectId, worktreeId))
       stopTracking(projectId, worktreeId);
     return null;
@@ -1457,7 +1587,7 @@ async function recordedRefresh(
     }).catch(() => undefined);
     recordLedgerWrite?.(workAggregatesNow() - successWriteStartedAt);
     entry.steadyHydrationGeneration += 1;
-    entry.steadyHydrationPending = false;
+    entry.steadyHydrationUntil = 0;
     entry.lastCheckedAt = succeededAt;
     entry.steadyDueAt = nextDueAt;
     return status;
@@ -1478,7 +1608,7 @@ async function recordedRefresh(
     recordLedgerWrite?.(workAggregatesNow() - failureWriteStartedAt);
     const retryAfterAt = Date.parse(failureEntry?.retryAfterAt ?? '');
     entry.steadyHydrationGeneration += 1;
-    entry.steadyHydrationPending = false;
+    entry.steadyHydrationUntil = 0;
     entry.steadyDueAt =
       isGitHubRateLimitError(error) && error.retryAt !== undefined
         ? error.retryAt
@@ -1489,31 +1619,50 @@ async function recordedRefresh(
   }
 }
 
-/** An interactive read of one worktree: focus, Merge, explicit refreshes. */
+async function refreshWhereOwned(
+  projectId: string,
+  worktreeId: string,
+  refreshHere: () => Promise<WorktreePrStatus | null>,
+): Promise<WorktreePrStatus | null> {
+  while (!pollsHere()) {
+    const answer = await handover.refresh(projectId, worktreeId);
+    if (answer.handled) return answer.status;
+    await handover.settled();
+  }
+  return pollHere(refreshHere);
+}
+
 export async function refreshNow(
   projectId: string,
   worktreeId: string,
 ): Promise<WorktreePrStatus | null> {
-  return recordedRefresh(projectId, worktreeId, () =>
-    refreshNowCore(projectId, worktreeId),
+  return refreshWhereOwned(projectId, worktreeId, () =>
+    recordedRefresh(projectId, worktreeId, () =>
+      refreshNowCore(projectId, worktreeId),
+    ),
   );
 }
 
-async function checkWorktree(entry: TrackedWorktree): Promise<void> {
-  const check = beginGitHubImmediateCheck();
+async function checkWorktree({
+  projectId,
+  worktreeId,
+}: TrackedWorktree): Promise<void> {
+  const refreshHere = async (): Promise<WorktreePrStatus | null> => {
+    const check = beginGitHubImmediateCheck();
+    try {
+      return await recordedRefresh(
+        projectId,
+        worktreeId,
+        () => refreshNowCore(projectId, worktreeId, check.recordStep),
+        check.recordLedgerWrite,
+      );
+    } finally {
+      check.finish();
+    }
+  };
   try {
-    // `refreshNow`, with this check's recorders.
-    await recordedRefresh(
-      entry.projectId,
-      entry.worktreeId,
-      () => refreshNowCore(entry.projectId, entry.worktreeId, check.recordStep),
-      check.recordLedgerWrite,
-    );
-  } catch {
-    // Silently ignore polling errors
-  } finally {
-    check.finish();
-  }
+    await refreshWhereOwned(projectId, worktreeId, refreshHere);
+  } catch {}
 }
 
 interface SweepRepoRead extends PreparedRepoRefresh {
@@ -1648,17 +1797,10 @@ async function readSwept(
               }
             : {}),
         });
-  const { status } = result.trackingData;
-  const trackingData =
-    status && (status.relatedPullRequests || lookup.relatedPullRequests)
-      ? {
-          ...result.trackingData,
-          status: {
-            ...status,
-            relatedPullRequests: lookup.relatedPullRequests,
-          },
-        }
-      : result.trackingData;
+  const trackingData = withRelatedPullRequests(
+    result.trackingData,
+    lookup.relatedPullRequests,
+  );
   rememberRead(
     key,
     read,
@@ -1690,6 +1832,7 @@ async function readSwept(
 async function prepareSweepWorktree(
   entry: TrackedWorktree,
   recordStep: GitHubPrepareStepRecorder,
+  checkoutReads: GitHubCheckoutReads,
 ): Promise<SweepWorktree> {
   const key = worktreeKey(entry.projectId, entry.worktreeId);
   try {
@@ -1703,6 +1846,7 @@ async function prepareSweepWorktree(
       entry.worktreeId,
       targets,
       recordStep,
+      checkoutReads,
     );
     return { entry, key, reads: prepared };
   } catch {
@@ -1749,10 +1893,6 @@ async function refreshSweptWorktree(
   return status;
 }
 
-/**
- * Read every due worktree with one fingerprint document per repository, then
- * read in detail only the pull requests whose fingerprint moved.
- */
 async function sweep(entries: TrackedWorktree[]): Promise<void> {
   const run = beginGitHubSweep(entries.length);
   try {
@@ -1773,9 +1913,13 @@ async function runSweep(
   const scriptTimeoutMinutes = await readScriptTimeoutMinutes();
   run.beginPhase1();
   const worktrees: SweepWorktree[] = [];
+  const checkoutReads = createSweepCheckoutReads(directCheckoutReads);
   for (const entry of entries) {
+    if (!pollsHere()) return;
     const prepareStartedAt = workAggregatesNow();
-    worktrees.push(await prepareSweepWorktree(entry, run.recordStep));
+    worktrees.push(
+      await prepareSweepWorktree(entry, run.recordStep, checkoutReads),
+    );
     run.recordPrepareWorktree(workAggregatesNow() - prepareStartedAt);
   }
   run.endPhase1();
@@ -1820,6 +1964,7 @@ async function runSweep(
       }),
   };
   for (const [groupKey, group] of Array.from(branchesByRemote.entries())) {
+    if (!pollsHere()) return;
     if (!identity.credential) {
       run.recordLookupSkippedNoToken();
       continue;
@@ -1852,6 +1997,7 @@ async function runSweep(
 
   run.beginPhase3();
   for (const worktree of worktrees) {
+    if (!pollsHere()) return;
     const { entry } = worktree;
     if (tracked.get(worktree.key) !== entry) {
       run.recordRefreshSkipped();
@@ -1893,10 +2039,7 @@ function getImmediateDueAt(): number | null {
     : null;
 }
 
-function getEntrySweepDueAt(entry: TrackedWorktree): number | null {
-  if (entry.steadyHydrationPending) {
-    return null;
-  }
+function getEntrySweepDueAt(entry: TrackedWorktree): number {
   if (
     foreground &&
     entry.projectId === foreground.projectId &&
@@ -1913,13 +2056,16 @@ function getEntrySweepDueAt(entry: TrackedWorktree): number | null {
 }
 
 function getSweepDueAt(): number | null {
-  // A local-only build has no background sweep; immediate refreshes the user
-  // requests still run.
-  if (!allowsAutomaticCall('github.pr-poll')) return null;
+  if (!pollsHere() || !allowsAutomaticCall('github.pr-poll')) return null;
+  if (activeLedgerReads > 0 && Date.now() < ledgerSweepDeadline)
+    return ledgerSweepDeadline;
   let earliest: number | null = null;
   for (const entry of tracked.values()) {
-    const dueAt = getEntrySweepDueAt(entry);
-    if (dueAt !== null && (earliest === null || dueAt < earliest)) {
+    const dueAt = Math.max(
+      entry.steadyHydrationUntil,
+      getEntrySweepDueAt(entry),
+    );
+    if (earliest === null || dueAt < earliest) {
       earliest = dueAt;
     }
   }
@@ -1937,8 +2083,9 @@ function getSweepDueAt(): number | null {
 function getSweepEntries(now: number): TrackedWorktree[] {
   const due: Array<{ entry: TrackedWorktree; dueAt: number }> = [];
   for (const entry of tracked.values()) {
+    if (entry.steadyHydrationUntil > now) continue;
     const dueAt = getEntrySweepDueAt(entry);
-    if (dueAt !== null && dueAt <= now + SWEEP_COALESCE_WINDOW) {
+    if (dueAt <= now + SWEEP_COALESCE_WINDOW) {
       due.push({ entry, dueAt });
     }
   }
@@ -1964,7 +2111,7 @@ function scheduleNext(): void {
     return;
   }
 
-  const nextDueAt = getNextDueAt();
+  const nextDueAt = handover.owner() === 'changing' ? null : getNextDueAt();
   if (nextDueAt === null) {
     if (pollTimeout !== null) {
       clearTimeout(pollTimeout);
@@ -1987,7 +2134,7 @@ function scheduleNext(): void {
 }
 
 async function tick(): Promise<void> {
-  if (!running || ticking) {
+  if (!running || ticking || handover.owner() === 'changing') {
     return;
   }
 
@@ -2012,7 +2159,7 @@ async function tick(): Promise<void> {
       const entries = getSweepEntries(now);
       if (entries.length > 0) {
         lastPollAt = Date.now();
-        await sweep(entries).catch(() => undefined);
+        await pollHere(() => sweep(entries)).catch(() => undefined);
       }
     }
   } finally {
@@ -2114,12 +2261,6 @@ export function requestRefresh(
   scheduleNext();
 }
 
-/**
- * Current foreground worktree as a `${projectId}/${worktreeId}` key, or null
- * when no worktree is selected. Consumers outside the GitHub poller (e.g. the
- * diff-stats batch handler's code-graph nudge gate) use this to distinguish
- * the user-visible worktree from background fleet members.
- */
 export function getForegroundWorktreeKey(): string | null {
   if (!foreground) return null;
   const key = worktreeKey(foreground.projectId, foreground.worktreeId);
@@ -2134,9 +2275,30 @@ export async function setForegroundWorktree(
   foreground = undefined;
   const entry =
     projectId && worktreeId ? ensureTracked(projectId, worktreeId) : undefined;
+  const selectHere = (): void => {
+    if (generation !== foregroundGeneration) return;
+    if (entry?.createdAt)
+      foreground = {
+        projectId: entry.projectId,
+        worktreeId: entry.worktreeId,
+        createdAt: entry.createdAt,
+        focusedIntervalMs: ACTIVE_CI_SWEEP_INTERVAL,
+      };
+    handover.changed();
+  };
+  if (!pollsHere()) {
+    selectHere();
+    return;
+  }
   try {
-    const selection = await selectPrForegroundInDaemon(projectId, worktreeId);
-    // A reply may race a new selection, a clear, or removal and re-enrollment.
+    const selection = await selectPrForegroundInDaemon(
+      projectId,
+      worktreeId,
+    ).catch((error: unknown) => {
+      if (pollsHere()) throw error;
+      selectHere();
+      return undefined;
+    });
     if (generation !== foregroundGeneration || !selection || !entry) return;
     if (
       entry === ensureTracked(selection.projectId, selection.worktreeId) &&
@@ -2148,11 +2310,50 @@ export async function setForegroundWorktree(
   }
 }
 
+function warnLedgerReadFailure(error: unknown): void {
+  const now = Date.now();
+  if (now < nextLedgerWarningAt) return;
+  nextLedgerWarningAt = now + LEDGER_WARNING_INTERVAL_MS;
+  logMainProcessWarn('[github-poller] failed to read refresh ledger', error);
+}
+
+function releaseLedgerRead(): void {
+  activeLedgerReads -= 1;
+  startPendingLedgerReads();
+  if (activeLedgerReads === 0 || Date.now() >= ledgerSweepDeadline)
+    scheduleNext();
+}
+
+function startPendingLedgerReads(): void {
+  while (activeLedgerReads < LEDGER_READ_CONCURRENCY) {
+    const next = pendingLedgerReads.entries().next();
+    if (next.done) return;
+    const [key, read] = next.value;
+    pendingLedgerReads.delete(key);
+    activeLedgerReads += 1;
+    trackDetachedWork(async () => {
+      let dispatched: Promise<unknown> | undefined;
+      try {
+        await read((request) => {
+          dispatched = request;
+        });
+      } finally {
+        if (dispatched)
+          void dispatched.then(releaseLedgerRead, releaseLedgerRead);
+        else releaseLedgerRead();
+      }
+    });
+  }
+}
+
 export function syncTrackedWorktrees(
   items: SidebarItem[],
   preserveWorkspaceIds: ReadonlySet<string> = new Set(),
 ): void {
   const nextKeys = new Set<string>();
+  const now = Date.now();
+  const startsBatch = activeLedgerReads === 0;
+  const holdUntil = now + DAEMON_PR_WATCH_LEDGER_CALL_TIMEOUT_MS;
 
   for (const item of items) {
     if (item.type === 'cowork') {
@@ -2166,41 +2367,42 @@ export function syncTrackedWorktrees(
       nextKeys.add(key);
       entry.steadyHydrationGeneration += 1;
       const hydrationGeneration = entry.steadyHydrationGeneration;
-      entry.steadyHydrationPending = true;
+      if (startsBatch || hydrationGeneration === 1)
+        entry.steadyHydrationUntil = holdUntil;
       entry.lastStatus = worktree.lastKnownPrStatus ?? null;
       entry.lastPersistedStatus = worktree.lastKnownPrStatus ?? null;
-      entry.lastCheckedAt = getStatusCheckedAt(entry.lastStatus);
-      trackDetachedWork(() =>
-        readGitHubRefreshLedgerEntry(item.id, worktree.uuid, worktree.createdAt)
-          .catch(() => null)
-          .then((ledgerEntry) => {
-            const current = tracked.get(key);
-            if (
-              current !== entry ||
-              current.steadyHydrationGeneration !== hydrationGeneration
-            ) {
-              return;
-            }
-            current.steadyHydrationPending = false;
-            const durableSuccessAt = Date.parse(
-              ledgerEntry?.lastSuccessAt ?? '',
-            );
-            if (Number.isFinite(durableSuccessAt)) {
-              current.lastCheckedAt = Math.max(
-                current.lastCheckedAt,
-                durableSuccessAt,
-              );
-            }
-            const durableNextDueAt = Date.parse(ledgerEntry?.nextDueAt ?? '');
-            const retryAfterAt = Date.parse(ledgerEntry?.retryAfterAt ?? '');
-            current.steadyDueAt = Math.max(
-              current.steadyDueAt,
-              Number.isFinite(durableNextDueAt) ? durableNextDueAt : 0,
-              Number.isFinite(retryAfterAt) ? retryAfterAt : 0,
-            );
-            scheduleNext();
-          }),
+      entry.lastCheckedAt = Math.max(
+        entry.lastCheckedAt,
+        getStatusCheckedAt(entry.lastStatus),
       );
+      pendingLedgerReads.set(key, async (onDispatch) => {
+        const isCurrent = (): boolean =>
+          tracked.get(key) === entry &&
+          entry.steadyHydrationGeneration === hydrationGeneration;
+        if (!isCurrent()) return;
+        const ledgerEntry = await readGitHubRefreshLedgerEntry(
+          item.id,
+          worktree.uuid,
+          worktree.createdAt,
+          { isCurrent, onDispatch },
+        ).catch((error: unknown) => {
+          warnLedgerReadFailure(error);
+          return null;
+        });
+        if (!isCurrent()) return;
+        entry.steadyHydrationUntil = 0;
+        const durableSuccessAt = Date.parse(ledgerEntry?.lastSuccessAt ?? '');
+        if (Number.isFinite(durableSuccessAt)) {
+          entry.lastCheckedAt = Math.max(entry.lastCheckedAt, durableSuccessAt);
+        }
+        const durableNextDueAt = Date.parse(ledgerEntry?.nextDueAt ?? '');
+        const retryAfterAt = Date.parse(ledgerEntry?.retryAfterAt ?? '');
+        entry.steadyDueAt = Math.max(
+          entry.steadyDueAt,
+          Number.isFinite(durableNextDueAt) ? durableNextDueAt : 0,
+          Number.isFinite(retryAfterAt) ? retryAfterAt : 0,
+        );
+      });
     }
   }
 
@@ -2216,6 +2418,16 @@ export function syncTrackedWorktrees(
     }
   }
 
+  listedPreservedProjects = Array.from(preserveWorkspaceIds).sort();
+  handover.changed();
+  if (pendingLedgerReads.size > 0) {
+    if (startsBatch) ledgerBatchDeadline = holdUntil;
+    ledgerSweepDeadline = Math.min(
+      now + LEDGER_SWEEP_WAIT_MS,
+      ledgerBatchDeadline,
+    );
+  }
+  startPendingLedgerReads();
   scheduleNext();
 }
 
@@ -2224,9 +2436,6 @@ function scheduleLedgerRemoval(
   worktreeId: string,
   storageKey?: string,
 ): void {
-  // While removal is pending, W5 still lists the worktree row; wait until the
-  // removal settles so a committed archive removes the ledger entries and a
-  // rolled-back archive keeps them.
   trackDetachedWork(async () => {
     await whenWorkspaceTargetRemovalSettled(projectId, worktreeId);
     if (tracked.has(worktreeKey(projectId, worktreeId))) return;
@@ -2241,8 +2450,8 @@ function scheduleLedgerRemoval(
 function removeTrackedKey(key: string): void {
   const previous = tracked.get(key);
   tracked.delete(key);
+  pendingLedgerReads.delete(key);
   if (previous)
-    // The ledger client retries latched removals once on recovery.
     scheduleLedgerRemoval(
       previous.projectId,
       previous.worktreeId,
@@ -2269,7 +2478,6 @@ export function reconcileTrackedWorkspaceWorktrees(
   const nextKeys = new Set(
     worktrees.map((worktree) => worktreeKey(workspaceId, worktree.uuid)),
   );
-  const addedWorktreeIds: string[] = [];
   const removedWorktreeIds: string[] = [];
 
   for (const worktree of worktrees) {
@@ -2277,14 +2485,10 @@ export function reconcileTrackedWorkspaceWorktrees(
     const isNew = !tracked.has(key);
     const entry = ensureTracked(workspaceId, worktree.uuid, worktree);
     if (!entry) continue;
-    // Reconciliation snapshots carry identity only (id/branch/createdAt), so
-    // status may only be seeded for NEW entries — overwriting an existing
-    // entry would null-clobber live PR status and demote its polling queue.
     if (isNew) {
       entry.lastStatus = worktree.lastKnownPrStatus ?? null;
       entry.lastPersistedStatus = worktree.lastKnownPrStatus ?? null;
       entry.lastCheckedAt = getStatusCheckedAt(entry.lastStatus);
-      addedWorktreeIds.push(worktree.uuid);
       moveToFront(immediateQueue, key);
     }
   }
@@ -2295,14 +2499,13 @@ export function reconcileTrackedWorkspaceWorktrees(
       removeTrackedKey(key);
     }
   }
+  handover.changed();
   scheduleNext();
-  return { addedWorktreeIds, removedWorktreeIds };
+  return { removedWorktreeIds };
 }
 
 export function startPolling(getWindow: () => BrowserWindow | null): void {
   getWindowFn = getWindow;
-  // Enroll ready checkouts even before the next sidebar sync, but only install
-  // this subscriber in hosts that actually initialize PR polling.
   gitReadySubscription ??= registerWorktreeGitReadyHook(
     async ({ projectId, worktreeId }) => {
       if (isWorkspaceTargetRemovalPending(projectId, worktreeId)) return;
@@ -2325,11 +2528,13 @@ export function startPolling(getWindow: () => BrowserWindow | null): void {
     ledgerExists: () => existsSync(operationLedgerPath(getDataDir())),
   });
   running = true;
+  handover.start();
   scheduleNext();
 }
 
 export function stopPolling(): void {
   running = false;
+  handover.stop();
   if (pollTimeout) {
     clearTimeout(pollTimeout);
     pollTimeout = null;
@@ -2339,6 +2544,7 @@ export function stopPolling(): void {
 export function stopTracking(projectId: string, worktreeId: string): void {
   const key = worktreeKey(projectId, worktreeId);
   removeTrackedKey(key);
+  handover.changed();
   scheduleNext();
 }
 
@@ -2358,8 +2564,6 @@ subscribeWorkspaceTargetRemoval((projectId, worktreeId) => {
   const wasTracked = tracked.has(worktreeKey(projectId, worktreeId));
   stopTracking(projectId, worktreeId);
   if (wasTracked) return;
-  // Take the legacy key now, while W5 still lists the row; once the archive
-  // commits, no one can resolve it from the UUID.
   scheduleLedgerRemoval(
     projectId,
     worktreeId,

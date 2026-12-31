@@ -1,25 +1,13 @@
 import type { BrowserSearchEngine } from './types';
 
-// ---------------------------------------------------------------------------
-// Browser-bar search engines
-// ---------------------------------------------------------------------------
-//
-// Like Chrome, a search engine is a name and a URL template with `%s` where
-// the typed words go. The built-in list is fixed; people can add their own,
-// which live in preferences next to the chosen engine's id.
-
-/** The query placeholder in a search URL template, as in Chrome. */
 export const BROWSER_SEARCH_QUERY_PLACEHOLDER = '%s';
 
 export const DEFAULT_BROWSER_SEARCH_ENGINE_ID = 'google';
 
-/** At most this many search engines of your own are kept. */
 export const MAX_CUSTOM_BROWSER_SEARCH_ENGINES = 50;
 
-/** Longest search engine name kept, in characters. */
 export const MAX_BROWSER_SEARCH_ENGINE_NAME_LENGTH = 80;
 
-/** Longest search URL template kept, in characters. */
 export const MAX_BROWSER_SEARCH_URL_TEMPLATE_LENGTH = 2048;
 
 const GOOGLE: BrowserSearchEngine = {
@@ -56,11 +44,6 @@ export function isBuiltInBrowserSearchEngineId(id: string): boolean {
   return BUILT_IN_BROWSER_SEARCH_ENGINES.some((engine) => engine.id === id);
 }
 
-/**
- * The engine the Browser bar searches with: the chosen one when it still
- * exists, otherwise Google. Returns a stored object, never a copy, so a
- * store selector can use it directly.
- */
 export function resolveBrowserSearchEngine(
   id: string | undefined,
   custom: readonly BrowserSearchEngine[],
@@ -75,10 +58,6 @@ export function resolveBrowserSearchEngine(
   );
 }
 
-/**
- * Why a search URL template cannot be used, or `null` when it can. A template
- * is an http(s) URL with `%s` where the search words go.
- */
 export function browserSearchUrlTemplateError(template: string): string | null {
   const trimmed = template.trim();
   if (!trimmed.includes(BROWSER_SEARCH_QUERY_PLACEHOLDER)) {
@@ -97,17 +76,10 @@ export function browserSearchUrlTemplateError(template: string): string | null {
     ) {
       return null;
     }
-  } catch {
-    // Not a URL; reported below.
-  }
+  } catch {}
   return 'Enter an http or https URL, like https://example.com/search?q=%s.';
 }
 
-/**
- * The search URL for `query`: every `%s` in the template replaced with the
- * encoded words. In the query string spaces become `+`, as Chrome sends them;
- * in the path they stay `%20`.
- */
 export function buildBrowserSearchUrl(
   urlTemplate: string,
   query: string,
@@ -133,10 +105,6 @@ function isBrowserSearchEngine(value: unknown): value is BrowserSearchEngine {
   );
 }
 
-/**
- * Stored search engines of your own, cleaned on load: usable templates only,
- * trimmed names, no ids that collide with a built-in engine or each other.
- */
 export function normalizeCustomBrowserSearchEngines(
   value: unknown,
 ): BrowserSearchEngine[] {

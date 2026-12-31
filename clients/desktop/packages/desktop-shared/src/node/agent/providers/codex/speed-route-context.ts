@@ -2,34 +2,11 @@ import type {
   CodexSpeedRouteObservation,
   CodexSpeedRouteDecision,
 } from '@canopy/protocol/canopy-core';
-/**
- * Context-scoped, non-billable projection of the route a Codex turn would use,
- * for speed selectors (Home, chat composers, default settings).
- *
- * The renderer names only a portable context (workspace/worktree/chat ids or
- * "defaults") and, optionally, the model it is evaluating. Everything that
- * decides the route is resolved here, in main, with the SAME resolvers the
- * interactive Codex session uses before `turn/start`:
- *
- * - the Canopy Environments overlay for the workspace
- *   (`resolveCodexRuntimeEnvironmentProfile({ runtime: 'agent', workspaceId })`),
- * - the deterministic E2E mock provider (`resolveCodexMockAppServerOverride`),
- * - the model's catalog source and execution harness,
- * - the account proxy, which takes the turn first unless AI Credits were
- *   chosen (`previewAccountProxySessionRoute`),
- * - AI Credits / organization gateway routing
- *   (`getModelGatewayRequirementForOwner`, `resolveGatewayModelEntry`,
- *   `resolveAiCreditsRoutingDecision` with the canonical tab's persisted
- *   routing state and billing override),
- *
- * then classified by the same `buildCodexSpeedRouteFacts` admission uses. No
- * host path, account identity, or credential value is returned: only the
- * portable {@link CodexSpeedRouteFacts}. A failed lookup is `unknown`, never
- * a guess. This is a hint for selectors; `admitCodexSpeed` in the session
- * remains the authoritative check before any request.
- */
 import type { CodexSpeedRouteFacts } from '@canopy/execution-engine/lib/codex-speed-availability';
-import type { ReadCodexSpeedRouteRequest } from '@canopy/execution-engine/types/codex-speed-capabilities';
+import type {
+  CodexSpeedChatBilling,
+  ReadCodexSpeedRouteRequest,
+} from '@canopy/execution-engine/types/codex-speed-capabilities';
 import { resolveGatewayModelEntry } from '@canopy/execution-engine/lib/gateway-model-availability';
 import { resolveCodexMockAppServerOverride } from '@canopy/execution-engine/node/e2e-mock-env';
 import {
@@ -46,43 +23,23 @@ import {
   codexSpeedGatewayForOrigin,
   type CodexSpeedRouteEvidence,
 } from './speed-policy';
+import { reportMainAppError } from './host-bridge';
 
-/**
- * Portable identity of the surface asking. IDs must already be validated by
- * the IPC boundary (`validateId`).
- *
- * - `chat`: an existing worktree, cowork, or standalone chat. The canonical
- *   tab supplies its model, captured harness, Auto mode, and routing state.
- * - `home`: the Home composer, optionally targeting a workspace whose
- *   Environments assignment applies.
- * - `defaults`: Codex default settings (no workspace; global assignment).
- */
 export type {
   CodexSpeedRouteContext,
   ReadCodexSpeedRouteRequest,
 } from '@canopy/execution-engine/types/codex-speed-capabilities';
 
-/** Host-resolved inputs of one prediction (never renderer-supplied). */
 export interface CodexSpeedRouteInputs {
-  /** Workspace whose Environments assignment applies; absent = global. */
   workspaceId?: string;
   model: string | null;
   modelSelection: 'explicit' | 'auto';
-  /** Harness captured on the chat, when it differs from the model default. */
   executionHarness?: ModelHarness;
-  /** Canonical tab routing state (AI Credits "just this time"/persistent). */
   aiCreditsRouting?: AiCreditsRoutingState;
-  /** Canonical per-chat native-billing override. */
   subscriptionBillingOverride?: boolean;
-  /** Host-resolved owner scope for gateway enforcement. */
   ownerScope?: AiCreditsScopeRequest;
 }
 
-/**
- * Predict whether the turn would route through a gateway. Mirrors the
- * session's AI Credits decision conservatively: an ambiguous case is
- * `unknown`, never native.
- */
 async function predictGateway(
   model: string,
   inputs: CodexSpeedRouteInputs,
@@ -102,8 +59,6 @@ async function predictGateway(
   if (entry?.gatewayOnly === true) {
     return codexSpeedGatewayForOrigin(entry.origin);
   }
-  // An `off`-mode sign-out (`no-billing-source`) is refused at spawn, never
-  // routed, so it is reported like the native path (CAN-7062).
   const attempt = host.aiCredits.routingAttemptOf(
     await host.aiCredits.resolveAiCreditsRoutingDecision(
       inputs.aiCreditsRouting,
@@ -117,15 +72,9 @@ async function predictGateway(
     ),
   );
   if (!attempt) return null;
-  // Routing may still fall back to the native sign-in (no gateway entry, a
-  // user-supplied credential, or no spendable credits); the session decides.
   return entry ? codexSpeedGatewayForOrigin(entry.origin) : 'unknown';
 }
 
-/**
- * Whether the account proxy would take the turn, as the session decides it:
- * first, unless AI Credits were chosen for the chat or for every session.
- */
 async function predictAccountProxy(
   model: string,
   inputs: CodexSpeedRouteInputs,
@@ -151,7 +100,6 @@ type Project = (
   evidence: CodexSpeedRouteEvidence,
 ) => CodexSpeedRouteFacts | Promise<CodexSpeedRouteFacts>;
 
-/** Resolve host evidence conservatively and propagate projection failures. */
 export async function predictCodexSpeedRouteFacts(
   inputs: CodexSpeedRouteInputs,
   project: Project = buildCodexSpeedRouteFacts,
@@ -186,8 +134,6 @@ export async function predictCodexSpeedRouteFacts(
   if (harness !== 'codex' || modelSource === 'ollama') {
     return project(base);
   }
-  // Only a failed host lookup means unknown. A dispatcher refusal must reach
-  // the caller without a second attempt using different evidence.
   return project(await resolveCodexRouteEvidence(model, inputs, base));
 }
 
@@ -228,13 +174,34 @@ async function resolveCodexRouteEvidence(
   }
 }
 
-/**
- * Read the predicted route for a portable surface context. Chat contexts use
- * the canonical tab (model, captured harness, Auto mode, routing state); a
- * missing or unreadable tab leaves its route unknown because its routing
- * state could not be resolved. The workspace for Environments is the chat's `projectId`,
- * exactly as the session resolves it.
- */
+function storedBilling(
+  tab: CodexSpeedChatBilling,
+  shown: CodexSpeedChatBilling | undefined,
+): CodexSpeedChatBilling | undefined {
+  try {
+    return {
+      aiCreditsRouting: tab.aiCreditsRouting,
+      subscriptionBillingOverride: tab.subscriptionBillingOverride,
+    };
+  } catch (error) {
+    if (!shown) throw error;
+    reportMainAppError(error, { source: 'codex-speed-stored-billing' });
+    return undefined;
+  }
+}
+
+function sameBilling(
+  left: CodexSpeedChatBilling,
+  right: CodexSpeedChatBilling,
+): boolean {
+  return (
+    (left.aiCreditsRouting?.active === true) ===
+      (right.aiCreditsRouting?.active === true) &&
+    (left.subscriptionBillingOverride === true) ===
+      (right.subscriptionBillingOverride === true)
+  );
+}
+
 export async function readCodexSpeedRouteFacts(
   request: ReadCodexSpeedRouteRequest,
   decide?: (
@@ -242,7 +209,6 @@ export async function readCodexSpeedRouteFacts(
   ) => Promise<CodexSpeedRouteDecision>,
 ): Promise<CodexSpeedRouteFacts> {
   const { context } = request;
-  // Do not catch a dispatcher refusal as a failed host lookup.
   const project: Project = decide
     ? async (evidence) =>
         buildCodexSpeedRouteFacts(
@@ -282,14 +248,17 @@ export async function readCodexSpeedRouteFacts(
       project,
     );
   }
-  const tab = await codexProviderHostPort()
-    .workspaceAndChat.readChatTabsFile(context.projectId, context.worktreeId)
-    .then((file) =>
-      file.tabs.find((candidate) => candidate.id === context.chatId),
-    )
-    .catch(() => undefined);
-  if (!tab) {
-    const model = request.model ?? null;
+  const { tabs } =
+    await codexProviderHostPort().workspaceAndChat.readChatTabsFile(
+      context.projectId,
+      context.worktreeId,
+    );
+  const tab = tabs.find((candidate) => candidate.id === context.chatId);
+  const model =
+    request.model === undefined ? (tab?.model ?? null) : request.model;
+  const stored = tab && storedBilling(tab, context.billing);
+  const billing = stored ?? context.billing;
+  if (!billing) {
     return project({
       modelSelection: request.modelSelection ?? 'explicit',
       selectedModel: model,
@@ -297,15 +266,12 @@ export async function readCodexSpeedRouteFacts(
       unresolvedRoute: true,
     });
   }
-  const model =
-    request.model === undefined ? (tab.model ?? null) : request.model;
-  // A candidate model that differs from the tab's resets the captured harness.
   const executionHarness =
     tab?.executionHarness !== undefined &&
     (request.model === undefined || request.model === tab.model)
       ? tab.executionHarness
       : undefined;
-  return predictCodexSpeedRouteFacts(
+  const facts = await predictCodexSpeedRouteFacts(
     {
       ownerScope: {
         kind: 'work',
@@ -319,13 +285,18 @@ export async function readCodexSpeedRouteFacts(
         request.modelSelection ??
         (tab?.modelSelectionMode === 'auto' ? 'auto' : 'explicit'),
       ...(executionHarness !== undefined ? { executionHarness } : {}),
-      ...(tab?.aiCreditsRouting !== undefined
-        ? { aiCreditsRouting: tab.aiCreditsRouting }
+      ...(billing.aiCreditsRouting !== undefined
+        ? { aiCreditsRouting: billing.aiCreditsRouting }
         : {}),
-      ...(tab?.subscriptionBillingOverride !== undefined
-        ? { subscriptionBillingOverride: tab.subscriptionBillingOverride }
+      ...(billing.subscriptionBillingOverride !== undefined
+        ? { subscriptionBillingOverride: billing.subscriptionBillingOverride }
         : {}),
     },
     project,
   );
+  return tab &&
+    context.billing &&
+    !(stored && sameBilling(stored, context.billing))
+    ? { ...facts, billingUnsaved: true }
+    : facts;
 }

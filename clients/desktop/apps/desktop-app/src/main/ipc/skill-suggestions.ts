@@ -68,12 +68,6 @@ export function validateSkillSuggestionResolveRequest(
   };
 }
 
-/**
- * Repeat-task skill suggestion IPC (CAN-385), answered by core-daemon, the
- * state's single writer (CAN-9911). `getPending` and `list` return nothing
- * while the feature gate is closed; `resolve` stays available so pending
- * resolution retries can drain.
- */
 export function registerSkillSuggestionHandlers(
   resolveCaller: DesktopIpcCallerResolver,
 ): () => void {
@@ -88,9 +82,7 @@ export function registerSkillSuggestionHandlers(
       if (sender.isDestroyed()) continue;
       try {
         sendToWebContents(sender, SKILL_SUGGESTION_CHANNELS.changed, event);
-      } catch {
-        /* A closing window must not fail an already durable resolution. */
-      }
+      } catch {}
     }
   });
   registerIpcHandler<[unknown], IPCResult<PendingSkillSuggestion | null>>(
@@ -99,7 +91,6 @@ export function registerSkillSuggestionHandlers(
       resolveCaller(event);
       const origin = validateSkillSuggestionOrigin(value);
       remember(event.sender);
-      // Served by core-daemon (CAN-9911); an outage shows no banner.
       return {
         success: true,
         data: await skillSuggestionSurfacing.getPending(
@@ -138,7 +129,6 @@ export function registerSkillSuggestionHandlers(
           ),
         };
       } catch {
-        // No suggestion content in diagnostics or errors.
         // eslint-disable-next-line no-console
         console.error('Failed to persist local skill suggestion resolution');
         return {

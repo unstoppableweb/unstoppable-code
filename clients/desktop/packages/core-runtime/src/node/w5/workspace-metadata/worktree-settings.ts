@@ -31,33 +31,14 @@ import type {
 } from './ports';
 import type { W5WorktreeSidebarGroups } from '../../sidebar-groups/w5-worktree-reconcile';
 
-/*
- * The daemon's decisions of three guarded W5 settings (CAN-9912, W5 PR-B):
- * `core.worktree.update` (#22), `core.worktree.reorder` (#23) and
- * `core.workspace.retention.update` (#11). Electron main's boundaries
- * (`worktree-update.ts`, `workspace-retention.ts`) decide the same changes
- * with the same core policy (`worktree/update-policy`); these run them over
- * the daemon's own W5 binding, so main sends the operation and the daemon
- * reads, decides and commits. Each is one decision-only unit with an
- * optional key and revision: a refusal here wrote nothing.
- */
-
-/** A list row as these commands read and write it. */
 export type W5WorktreeSettingsRow = W5WorktreeListReadRow &
   WorktreeMetadataRow & {
     hidden?: boolean;
     setupPhase?: unknown;
-    /** The Auto Delete watermark a retention change may stamp. */
     lastTouchedAt?: string;
-    /** Pipeline execution ids this worktree has marked seen. */
     seenPipelineExecutionIds?: string[];
   };
 
-/*
- * Every field these commands may clear is known, so a cleared field stays
- * cleared: a list write merges back each field of the old row it does not
- * know.
- */
 export const W5_WORKTREE_SETTINGS_ROW_FIELDS: ReadonlySet<string> = new Set([
   'label',
   'labelSource',
@@ -72,7 +53,6 @@ export const W5_WORKTREE_SETTINGS_ROW_FIELDS: ReadonlySet<string> = new Set([
   'seenPipelineExecutionIds',
 ]);
 
-/** Why one of these commands refused, as the guarded wire maps it. */
 export type W5WorktreeSettingsRefusal =
   | 'read-only-scope'
   | 'invalid-patch'
@@ -84,7 +64,6 @@ export type W5WorktreeSettingsRefusal =
   | 'revision-pending'
   | 'revision-unverified';
 
-/** A refusal before anything was written. */
 export class W5WorktreeSettingsRefusedError extends Error {
   constructor(
     readonly reason: W5WorktreeSettingsRefusal,
@@ -99,16 +78,12 @@ function refuse(reason: W5WorktreeSettingsRefusal, message: string): never {
   throw new W5WorktreeSettingsRefusedError(reason, message);
 }
 
-/** How the host read the list an edit decided from. */
 export interface W5WorktreeSettingsListRead {
   authority: 'ok' | 'partial' | 'absent' | 'unreadable';
-  /** The named reason an unreadable list could not be read. */
   message?: string;
-  /** The bytes the edit decided from; absent for an absent list. */
   raw?: string;
 }
 
-/** The host's guarded read-modify-write of one workspace's worktree list. */
 export interface W5WorktreeSettingsListEditor {
   edit(
     workspaceId: string,
@@ -126,27 +101,14 @@ export type W5WorktreeSettingsSource =
 export interface W5WorktreeSettingsCommandHost extends W5WorkspaceCommandHost<W5WorktreeSettingsSource> {
   worktrees: W5WorktreeSettingsListEditor;
   manifest: W5WorkspaceManifestEditor;
-  /** The writer principals of the manifest and the list. */
   storage: { manifest: W5StorageTarget; list: W5StorageTarget };
-  /** Whether a caller-selected scope may reach a settings writer. */
   isWritableScope: (workspaceId: string) => boolean;
   readOnlyScopeMessage: string;
-  /** The retention baseline's touch time; the host's clock. */
   now?: () => Date;
-  /**
-   * DP-1 for #22's revision, as `core.worktree.get` classifies the row from
-   * one capture: refuses a revision the read would withhold (`pending` may
-   * settle; the rest never do), and returns the captured list's fingerprint,
-   * which the decision's preimage must match.
-   */
   admitRowRevision: (
     workspaceId: string,
     worktreeId: string,
   ) => Promise<string | null>;
-  /**
-   * The sidebar group reconcile (CAN-9912, schema revision 3): a save that
-   * changes order, eligibility or branch stacks reconciles the sidecar after its list commits.
-   */
   sidebarGroups?: W5WorktreeSidebarGroups;
 }
 
@@ -154,27 +116,13 @@ export interface W5WorktreeUpdateRequest extends W5BoundaryOptions {
   workspaceId: string;
   worktreeId: string;
   patch: WorktreeMetadataPatch;
-  /**
-   * The row's `createdAt` as the caller read it (schema revision 2): a row
-   * recreated under the same id is refused as not found, and the list must
-   * read authoritatively.
-   */
   expectedCreatedAt?: string;
-  /**
-   * The list's ids in their new relative order (schema revision 2), applied
-   * in the same decision as the patch, as main's `reorderWorktreesById`.
-   */
   worktreeOrder?: readonly string[];
-  /**
-   * Checks the decided row before the commit: a row the caller's result
-   * cannot carry is refused with nothing written.
-   */
   admitRow?: (row: W5WorktreeSettingsRow) => void;
 }
 
 export interface W5WorktreeUpdateResult {
   outcome: W5WorktreeUpdateOutcome;
-  /** The written row, when this call decided (not a replay). */
   live: W5WorktreeSettingsRow | undefined;
 }
 
@@ -232,7 +180,6 @@ const PREFERENCES_UNAVAILABLE_MESSAGE =
 const WORKSPACE_LISTS_UNAVAILABLE_MESSAGE =
   "Couldn't change this project's retention because its worktree list couldn't be read. Try again.";
 
-/** The durable outcome of a row; never host journals (as main's). */
 export function w5WorktreeSettingsOutcomeRow(
   row: W5WorktreeSettingsRow,
 ): W5WorktreeOutcome {
@@ -276,7 +223,6 @@ function isDayCount(value: unknown, minimum: number): boolean {
   );
 }
 
-/** Main's `validatePatch`, with the messages the desktop has always shown. */
 function admitRetentionPatch(patch: W5RetentionPatch): W5RetentionPatch {
   const { archiveRetentionDays, autoArchiveDays } = patch;
   if (archiveRetentionDays !== null && !isDayCount(archiveRetentionDays, 0))
@@ -305,12 +251,10 @@ function admitRetentionPatch(patch: W5RetentionPatch): W5RetentionPatch {
   };
 }
 
-/** desktop-shared's `resolveAutoArchiveDays`: on for 1 to the maximum days. */
 function autoDeleteEnabled(autoArchiveDays: unknown): boolean {
   return isDayCount(autoArchiveDays, 1);
 }
 
-/** An absent or unparsable watermark is older than any touch (as main's). */
 function advanceWatermark(
   row: W5WorktreeSettingsRow,
   touchedAt: string,
@@ -342,7 +286,6 @@ function pipelineExecutionIds(ids: readonly unknown[] | undefined): string[] {
   );
 }
 
-/** Pure apply for `core.worktree.pipelineResults.markSeen` (CAN-9912). */
 export function markWorktreePipelineResultsSeen(
   worktree: W5WorktreeSettingsRow,
   change: { seen: readonly string[]; unseen: readonly string[] },
@@ -389,7 +332,6 @@ function isRefusal(error: unknown): boolean {
   return error instanceof W5WorktreeSettingsRefusedError;
 }
 
-/** The three commands over `host`, for one wire call's principal. */
 export function createW5WorktreeSettingsCommands(
   host: W5WorktreeSettingsCommandHost,
 ): W5WorktreeSettingsCommands {
@@ -415,10 +357,6 @@ export function createW5WorktreeSettingsCommands(
     return false;
   }
 
-  // One per decision, including a replay (which never calls edit). The W5
-  // list lock precedes the sidecar lock for both commands and group writes.
-  // The list replacement is staged inside withCommit, so only a successful
-  // settlement of the decision may install the sidecar.
   function listDecision(): W5WorktreeSettingsListEditor & {
     committed: <T>(value: T) => Promise<T>;
     failed: (error: unknown) => Promise<never>;
@@ -496,8 +434,6 @@ export function createW5WorktreeSettingsCommands(
         operation: 'core.worktree.update',
         source: 'worktree-metadata',
         idempotencyKey: request.idempotencyKey,
-        // As main's fingerprint: the host fields join it only when sent, so
-        // a revision-1 key's fingerprint is unchanged.
         parameters: () => ({
           workspaceId,
           worktreeId,
@@ -517,9 +453,6 @@ export function createW5WorktreeSettingsCommands(
             expectedRevisions: w5ExpectedRevision(resource, expectedRevision),
           },
           async () => {
-            // A new decision only: a saved outcome replays before this.
-            // Provenance first, so a counter the read would withhold is
-            // never compared (or revealed by a conflict's details).
             const verified = await host.admitRowRevision(
               workspaceId,
               worktreeId,
@@ -532,13 +465,10 @@ export function createW5WorktreeSettingsCommands(
             } = { changed: false };
             await list.edit(workspaceId, (rows, read) => {
               decided.read = read;
-              // An edit outside the commit log since the verified capture.
               if (fingerprintW5File(read.raw ?? null) !== verified)
                 throw new W5FileWriteRefusedError(
                   host.paths.worktreeList(workspaceId),
                 );
-              // A createdAt guard decides only from an authoritative list, as
-              // main's `requireAuthoritativeRead` and `requireExistingRead`.
               if (expectedCreatedAt !== undefined && read.authority !== 'ok')
                 refuse(
                   'worktrees-unavailable',
@@ -546,7 +476,6 @@ export function createW5WorktreeSettingsCommands(
                 );
               const index = rows.findIndex((row) => row.uuid === worktreeId);
               const target = rows[index];
-              // A recreated row is not the one the caller read.
               if (
                 !target ||
                 (expectedCreatedAt !== undefined &&
@@ -556,12 +485,10 @@ export function createW5WorktreeSettingsCommands(
               const next = applyWorktreeMetadataPatch(target, patch);
               decided.row = next;
               decided.changed = next !== target;
-              // Refused before the list is staged, so nothing commits.
               request.admitRow?.(next);
               const patched = decided.changed
                 ? rows.map((row, position) => (position === index ? next : row))
                 : rows;
-              // The order in the same decision (main's worktree-update.ts).
               return reorderWorktreesById(patched, worktreeOrder);
             });
             const { row } = decided;
@@ -600,7 +527,6 @@ export function createW5WorktreeSettingsCommands(
         storage: [host.storage.list],
       },
       () => Promise.resolve(),
-      // The saved outcome is `null`; it replays as `undefined`.
       (): void => undefined,
       (_admitted, options, save) =>
         host.withCommit(
@@ -654,7 +580,6 @@ export function createW5WorktreeSettingsCommands(
         host.withCommit(
           {
             ...options,
-            // Both files' entry images are fenced, as main's decision is.
             fenceLockedFiles: true,
             locks: locks({ manifests: [workspaceId], lists: [workspaceId] }),
             expectedRevisions: w5ExpectedRevision(resource, expectedRevision),
@@ -678,9 +603,6 @@ export function createW5WorktreeSettingsCommands(
                     : view.autoArchiveDays;
                 const activityBaselineRecorded =
                   !wasEnabled && autoDeleteEnabled(nextAutoArchiveDays);
-                // Every worktree's activity is stamped first, so none is
-                // deleted for inactivity before Auto Delete was on. A failed
-                // stamp leaves the manifest unwritten.
                 if (activityBaselineRecorded) {
                   const touchedAt = now().toISOString();
                   await host.worktrees.edit(workspaceId, (rows, listRead) => {

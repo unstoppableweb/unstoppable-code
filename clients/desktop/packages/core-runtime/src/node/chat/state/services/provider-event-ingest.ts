@@ -1,4 +1,5 @@
-// CAN-9199 I2a: main's ingestProviderEventWithResult as the one host engine.
+import { createHash } from 'node:crypto';
+import { stableStringify } from '@canopy/protocol/plans';
 import type { ChatSteeringCapabilities } from '@canopy/protocol/remote-control/shell';
 import { isRecord } from '../../../type-guards';
 import type { VisualToolIdentityResolver } from '../../storage/chat-visual-contracts';
@@ -35,10 +36,16 @@ export type UnservedProviderEventKind =
   | 'command_receipt'
   | 'publish_hook'
   | 'visual_unadmitted'
-  | 'identity_mismatch';
+  | 'identity_mismatch'
+  | 'host_only';
 export type ProviderEventIngestRefusal =
   | { reason: 'frame_kind_not_served'; kind: UnservedProviderEventKind }
-  | { reason: 'chat_start_unsupported' };
+  | { reason: 'chat_start_unsupported' }
+  | { reason: 'daemon_owns_turn' }
+  | { reason: 'turn_not_held' }
+  | { reason: 'peer_owns_turn' }
+  | { reason: 'key_conflict' }
+  | { reason: 'peer_key_invalid' };
 export type ProviderEventIngestEngineResult =
   | { readonly outcome: ChatTurnFrameIngestOutcome }
   | ({ readonly outcome: 'refused' } & ProviderEventIngestRefusal);
@@ -51,10 +58,26 @@ export type ProviderEventFrame = Omit<
 type Frame = ProviderEventFrame;
 type HostOnly = 'command_receipt' | 'publish_hook' | undefined;
 type PromptLoc = 'missing' | 'last' | 'relocate';
-export interface ProviderEventIngestOptions {
-  readonly origin: 'host'; // Seam: I2a-2 adds `'peer'` with its key and C5.
-  readonly identity: ChatIngestIdentity;
+export interface ProviderEventPeer {
+  readonly peerKey: string;
+  readonly turnRunId: string;
+  readonly idempotencyKey: string;
 }
+export type ProviderEventIngestOptions =
+  | { readonly origin: 'host'; readonly identity: ChatIngestIdentity }
+  | {
+      readonly origin: 'peer';
+      readonly identity: ChatIngestIdentity;
+      readonly peer: ProviderEventPeer;
+    };
+export type ProviderEventTurnHolder =
+  | { readonly kind: 'daemon' }
+  | {
+      readonly kind: 'peer';
+      readonly peerKey: string;
+      readonly turnRunId: string;
+      readonly messageId: string | undefined;
+    };
 export interface ProviderEventIngestStorageDiagnostic {
   readonly kind: 'ingest_rollback_failed';
   readonly outcome: 'identity_mismatch' | 'not-applied';
@@ -78,11 +101,13 @@ export interface ProviderEventIngestHost {
     identity: ChatIngestIdentity,
   ): void | Promise<void>;
   resolveInputHistory(identity: ChatIngestIdentity): void | Promise<void>;
+  holder?(identity: ChatIngestIdentity): ProviderEventTurnHolder | undefined;
   readonly observe?: {
     rejected?(frame: Frame, reason: string, ownerUserMessageId?: string): void;
     emptyCompletion?(diagnostic: EmptyCompletionDiagnostic): void;
     effectFailed?(frame: Frame, error: unknown): void;
     storageDiagnostic?(frame: Frame, diagnostic: StorageDiag): void;
+    peerIngested?(frame: Frame, peer: ProviderEventPeer, result: Result): void;
   };
 }
 export interface ProviderEventIngestEngine {
@@ -107,7 +132,7 @@ const halt = (result: Result | undefined): void => {
 function snapshot(frame: ProviderEventInput): [Frame, HostOnly] {
   const { onCommitQueued, commandResult, beforePublish, ...portable } = frame;
   void onCommitQueued;
-  Object.freeze(portable); // no host callback can retarget the queued frame
+  Object.freeze(portable);
   if (commandResult !== undefined) return [portable, 'command_receipt'];
   return [portable, beforePublish === undefined ? undefined : 'publish_hook'];
 }
@@ -142,10 +167,137 @@ function refusedFrame(
     return unserved('staged_prompt');
   return undefined;
 }
+const HOST_ONLY_TYPES: ReadonlySet<string> = new Set([
+  'org_memory_used',
+  'turn_diff',
+  'claude_terminal_transcript_sync',
+]);
+export function isHostOnlyProviderEventData(data: unknown): boolean {
+  const type = isRecord(data) ? data.type : undefined;
+  return (
+    typeof type === 'string' &&
+    (HOST_ONLY_TYPES.has(type) ||
+      (type.startsWith('canopy_') && type !== 'canopy_delegation'))
+  );
+}
+type PeerProvider = NonNullable<Frame['providerType']>;
+interface PeerCanopyType {
+  readonly providers: readonly PeerProvider[];
+  readonly tagged: boolean;
+  readonly identified?: true;
+  readonly primaryOnly?: true;
+}
+const PEER_CANOPY_TYPES: ReadonlyMap<string, PeerCanopyType> = new Map<
+  string,
+  PeerCanopyType
+>([
+  [
+    'canopy_assistant_patch',
+    {
+      providers: ['cursor', 'opencode', 'copilot', 'antigravity'],
+      tagged: true,
+    },
+  ],
+  ['canopy_cursor_usage', { providers: ['cursor'], tagged: true }],
+  ['canopy_opencode_usage', { providers: ['opencode'], tagged: true }],
+  ['canopy_turn_usage', { providers: ['antigravity'], tagged: true }],
+  [
+    'canopy_auth_failure',
+    {
+      providers: [
+        'claude',
+        'codex',
+        'ollama',
+        'cursor',
+        'opencode',
+        'copilot',
+        'antigravity',
+      ],
+      tagged: false,
+    },
+  ],
+  [
+    'canopy_account_proxy_switch',
+    { providers: ['claude', 'codex'], tagged: false },
+  ],
+  ['canopy_claude_mods_skipped', { providers: ['claude'], tagged: false }],
+  ['canopy_child_tools_ended', { providers: ['claude'], tagged: false }],
+  [
+    'canopy_session_restart',
+    {
+      providers: ['claude', 'ollama'],
+      tagged: true,
+      identified: true,
+      primaryOnly: true,
+    },
+  ],
+]);
+const MAX_ROW_ID_LENGTH = 512;
+export function isHostOnlyPeerProviderEvent(
+  frame: Pick<Frame, 'data' | 'providerType'>,
+): boolean {
+  const { data, providerType } = frame;
+  if (!isHostOnlyProviderEventData(data)) return false;
+  if (!isRecord(data) || typeof data.type !== 'string' || !providerType)
+    return true;
+  const allowed = PEER_CANOPY_TYPES.get(data.type);
+  return (
+    !allowed?.providers.includes(providerType) ||
+    (allowed.tagged && data.provider !== providerType) ||
+    (allowed.identified === true &&
+      (typeof data.sourceEventId !== 'string' ||
+        data.sourceEventId === '' ||
+        data.sourceEventId.length > MAX_ROW_ID_LENGTH))
+  );
+}
+const refusal = (
+  reason: 'daemon_owns_turn' | 'turn_not_held' | 'peer_owns_turn',
+) => ({ outcome: 'refused', reason }) as const;
+function ownerRefusal(
+  host: ProviderEventIngestHost,
+  frame: Frame,
+  options: ProviderEventIngestOptions,
+): Result | undefined {
+  const holder = host.holder?.(options.identity);
+  if (options.origin === 'host')
+    return holder?.kind === 'peer' ? refusal('peer_owns_turn') : undefined;
+  if (holder?.kind === 'daemon') return refusal('daemon_owns_turn');
+  return holder?.kind === 'peer' &&
+    holder.peerKey === options.peer.peerKey &&
+    holder.turnRunId === options.peer.turnRunId &&
+    holder.messageId === frame.turnUserMessageId
+    ? undefined
+    : refusal('turn_not_held');
+}
+function peerFingerprint(frame: Frame, peer: ProviderEventPeer): string {
+  return createHash('sha256')
+    .update(stableStringify([frame, peer.peerKey, peer.turnRunId]))
+    .digest('hex');
+}
+const REPLAY_NAMESPACES = 4_096;
+const REPLAY_KEYS = 256;
+const PEER_KEY_MAX = 512;
+const validPeerKey = (value: unknown): boolean =>
+  typeof value === 'string' && value.length > 0 && value.length <= PEER_KEY_MAX;
+const OWNER_REFUSALS: ReadonlySet<string> = new Set([
+  'daemon_owns_turn',
+  'turn_not_held',
+  'peer_owns_turn',
+]);
+const ownerRefused = (result: Result): boolean =>
+  result.outcome === 'refused' && OWNER_REFUSALS.has(result.reason);
+interface ReplayEntry {
+  readonly fingerprint: string;
+  readonly result: Promise<Result>;
+  settled: boolean;
+}
 export function createProviderEventIngestEngine(
   host: ProviderEventIngestHost,
 ): ProviderEventIngestEngine {
   const chats = new Map<string, ChatIngest>();
+  const replays = new Map<string, Map<string, ReplayEntry>>();
+  const namespaceOf = (chat: string, peerKey: string): string =>
+    JSON.stringify([chat, peerKey]);
   const keyOf = (identity: ChatIngestIdentity): string => {
     if (!isChatIngestIdentity(identity)) throw new ChatIngestIdentityError();
     return identity.key;
@@ -166,12 +318,18 @@ export function createProviderEventIngestEngine(
     hostOnly: HostOnly,
     state: ChatIngest,
     generation: number,
-    identity: ChatIngestIdentity,
+    options: ProviderEventIngestOptions,
   ): Promise<Result> {
-    // Seam: I2a-2 adds the peer checks (C5) here and in `voided`.
+    const { identity } = options;
     const voided = (): Result | undefined =>
-      state.generation === generation ? undefined : { outcome: 'not-applied' };
+      state.generation === generation
+        ? ownerRefusal(host, frame, options)
+        : { outcome: 'not-applied' };
     if (state.generation !== generation) return { outcome: 'not-applied' };
+    const owner = ownerRefusal(host, frame, options);
+    if (owner) return owner;
+    if (options.origin === 'peer' && isHostOnlyPeerProviderEvent(frame))
+      return unserved('host_only');
     if (hostOnly) return unserved(hostOnly);
     const { scope, chatId } = identity;
     const turns: ProviderEventTurnPort = {
@@ -200,6 +358,10 @@ export function createProviderEventIngestEngine(
           }
         : undefined;
     const t = data.type;
+    const primaryOnly =
+      options.origin === 'peer' &&
+      typeof t === 'string' &&
+      PEER_CANOPY_TYPES.get(t)?.primaryOnly === true;
     const checkpoint =
       host.isTerminalChatEventData(data) || t === USER_PROMPT_ACCEPTED;
     const refreshCaps =
@@ -210,7 +372,6 @@ export function createProviderEventIngestEngine(
         isRecord(data.event) &&
         typeof data.event.type === 'string' &&
         CODEX_EVENTS.includes(data.event.type));
-    // Read voided() after the resolver (which may reset reentrantly).
     const refused = (): Result | undefined => {
       const moved = chatIngestStorageMoved(host.storage, identity);
       return voided() ?? (moved ? unserved('identity_mismatch') : undefined);
@@ -247,7 +408,8 @@ export function createProviderEventIngestEngine(
           recheck();
         }
       const pid =
-        t === 'canopy_user_prompt' &&
+        (t === 'canopy_user_prompt' ||
+          (t === USER_PROMPT_ACCEPTED && frame.relocateQueuedPrompt)) &&
         typeof data.canopy_turn_user_message_id === 'string'
           ? data.canopy_turn_user_message_id
           : undefined;
@@ -268,6 +430,12 @@ export function createProviderEventIngestEngine(
             scope,
             async (current, _revision, context) => {
               halt(voided());
+              if (
+                primaryOnly &&
+                current.tabsFile.tabs.find(({ id }) => id === chatId)?.role !==
+                  'primary'
+              )
+                halt(unserved('host_only'));
               staged = true;
               reduction = await reduceProviderEvent(
                 current,
@@ -303,6 +471,8 @@ export function createProviderEventIngestEngine(
               chatIds: [chatId],
               fullTranscript: full,
               ...(full ? { rewriteReason: 'prompt_relocation' } : {}),
+              ...(full &&
+                frame.relocateQueuedPrompt && { rawStreamCards: true }),
               ...(anchor ? { messageAnchor: anchor } : {}),
               beforePublish: () => {
                 pub.refused = refused();
@@ -335,7 +505,11 @@ export function createProviderEventIngestEngine(
           : (voided() ?? pub.refused ?? refused());
         if (!torn) throw error;
         const outcome =
-          torn.outcome === 'refused' ? 'identity_mismatch' : 'not-applied';
+          torn.outcome === 'refused' &&
+          torn.reason === 'frame_kind_not_served' &&
+          torn.kind === 'identity_mismatch'
+            ? 'identity_mismatch'
+            : 'not-applied';
         if (staged)
           guard(frame, () =>
             host.observe?.storageDiagnostic?.(frame, {
@@ -352,7 +526,11 @@ export function createProviderEventIngestEngine(
     if (!reduced || late) return late ?? { outcome: 'not-applied' };
     const reason = reduced.canonicalAdmissionRejectionReason;
     const turnId = reduced.rootTerminalTurnId;
-    if (reason === undefined && turnId !== undefined && !voided()) {
+    if (
+      reason === undefined &&
+      turnId !== undefined &&
+      state.generation === generation
+    ) {
       state.fences.add(turnId);
       if (state.fences.size > 256)
         state.fences.delete(state.fences.values().next().value ?? turnId);
@@ -374,7 +552,8 @@ export function createProviderEventIngestEngine(
     return { outcome: 'applied' };
   }
   return {
-    async ingest(input, { identity }) {
+    async ingest(input, options) {
+      const { identity } = options;
       const [frame, hostOnly] = snapshot(input);
       if (
         !isChatIngestIdentity(identity) ||
@@ -384,6 +563,30 @@ export function createProviderEventIngestEngine(
       )
         return unserved('identity_mismatch');
       const chat = identity.key;
+      let replay: Map<string, ReplayEntry> | undefined;
+      let fingerprint = '';
+      if (options.origin === 'peer') {
+        const { peer } = options;
+        if (
+          !validPeerKey(peer.peerKey) ||
+          !validPeerKey(peer.turnRunId) ||
+          !validPeerKey(peer.idempotencyKey)
+        )
+          return { outcome: 'refused', reason: 'peer_key_invalid' };
+        const namespace = namespaceOf(chat, peer.peerKey);
+        replay = replays.get(namespace) ?? new Map<string, ReplayEntry>();
+        replays.delete(namespace);
+        replays.set(namespace, replay);
+        for (const oldest of replays.keys())
+          if (replays.size <= REPLAY_NAMESPACES) break;
+          else replays.delete(oldest);
+        fingerprint = peerFingerprint(frame, peer);
+        const seen = replay.get(peer.idempotencyKey);
+        if (seen)
+          return seen.fingerprint === fingerprint
+            ? seen.result
+            : { outcome: 'refused', reason: 'key_conflict' };
+      }
       const state: ChatIngest = chats.get(chat) ?? {
         generation: 0,
         chain: Promise.resolve(),
@@ -393,8 +596,34 @@ export function createProviderEventIngestEngine(
       chats.set(chat, state);
       const generation = state.generation;
       const result = state.chain.then(() =>
-        commit(frame, hostOnly, state, generation, identity),
+        commit(frame, hostOnly, state, generation, options),
       );
+      if (replay && options.origin === 'peer') {
+        const { peer } = options;
+        const keys = replay;
+        const entry: ReplayEntry = { fingerprint, result, settled: false };
+        keys.set(peer.idempotencyKey, entry);
+        for (const [oldest, kept] of keys)
+          if (keys.size <= REPLAY_KEYS) break;
+          else if (kept.settled) keys.delete(oldest);
+        const forget = (): void => {
+          if (keys.get(peer.idempotencyKey) === entry)
+            keys.delete(peer.idempotencyKey);
+        };
+        void result.then(
+          (settled) => {
+            entry.settled = true;
+            if (ownerRefused(settled)) forget();
+            guard(frame, () =>
+              host.observe?.peerIngested?.(frame, peer, settled),
+            );
+          },
+          () => {
+            entry.settled = true;
+            forget();
+          },
+        );
+      }
       state.chain = result.catch(() => undefined);
       state.pending += 1;
       const settle = (): void => {
@@ -408,6 +637,9 @@ export function createProviderEventIngestEngine(
       chats.get(keyOf(identity))?.fences.has(turnId) === true,
     reset(identity) {
       const chat = keyOf(identity);
+      for (const namespace of [...replays.keys()])
+        if ((JSON.parse(namespace) as [string, string])[0] === chat)
+          replays.delete(namespace);
       const state = chats.get(chat);
       if (!state) return;
       state.generation += 1;

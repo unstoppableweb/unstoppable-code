@@ -11,32 +11,23 @@ import type { ScheduledActivity } from '@canopy/desktop-shared/types';
 import { installStateOf } from '@/lib/automationShareRelationship';
 import { useAutomationsStore } from '@/stores/automationsStore';
 
-/** Debounce before a query change reaches the catalog. */
 const QUERY_DEBOUNCE_MS = 200;
 const PAGE_SIZE = 25;
-/** Page size used while a search pages through the whole catalog. */
 const SEARCH_PAGE_SIZE = 100;
 
 interface UseCuratedAutomationsOptions extends Pick<
   CuratedAutomationListQuery,
   'q' | 'category' | 'actionType'
 > {
-  /**
-   * False while the account lacks the `automation-catalog-v1` capability or
-   * the surface showing the catalog is not on screen. A disabled hook loads
-   * nothing and holds no rows.
-   */
   enabled?: boolean;
 }
 
-/** Whether a curated automation is installed here, and whether it is current. */
 export type CuratedAutomationLocalState = 'installed' | 'update-available';
 
 export interface CuratedAutomationsController {
   rows: CuratedAutomationSummary[];
   loading: boolean;
   error: string | null;
-  /** The rows came from the saved catalog because the service was unreachable. */
   stale: boolean;
   nextCursor: string | null;
   onRefresh: () => void;
@@ -45,11 +36,9 @@ export interface CuratedAutomationsController {
   detail: CuratedAutomationDetail | null;
   detailLoading: boolean;
   detailError: string | null;
-  /** The selected detail in the shape the install wizard consumes. */
   installSource: SharedAutomationInstallSource | null;
   onSelectKey: (key: string) => void;
   onClearDetail: () => void;
-  /** Per-key install state of the loaded rows and the selected detail. */
   localStateByKey: ReadonlyMap<string, CuratedAutomationLocalState>;
 }
 
@@ -69,12 +58,6 @@ function localStates(
   return states;
 }
 
-/**
- * Pages of the curated Automation catalog plus one explicitly selected
- * detail. Summaries never carry the automation document; selecting a key
- * loads it. The catalog belongs to the signed-in account, so an account
- * change drops every row and the open detail.
- */
 export function useCuratedAutomations({
   q,
   category,
@@ -136,9 +119,6 @@ export function useCuratedAutomations({
       setLoading(true);
       setError(null);
       try {
-        // A search reads the whole catalog and leaves matching to the
-        // Marketplace's own ranking, the same way curated pipelines do, so
-        // every kind on the page answers a query by one rule.
         const search = Boolean(query.q) && cursor === undefined;
         const requestQuery = search
           ? { ...query, q: undefined, limit: SEARCH_PAGE_SIZE }
@@ -182,7 +162,6 @@ export function useCuratedAutomations({
         setStale(pageIsStale);
       } catch (failure) {
         if (listSequence.current === sequence) {
-          // Rows already loaded stay if a later page or a refresh fails.
           setError(
             failure instanceof Error ? failure.message : String(failure),
           );

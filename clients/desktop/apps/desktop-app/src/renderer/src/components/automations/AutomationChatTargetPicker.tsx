@@ -1,20 +1,3 @@
-// CAN-2937 — destination picker for the "Existing chat" Run-in mode.
-//
-// The picker selects an existing worktree / Work Entry and then either one of
-// its chats or "New chat" (the default, `chatId: ''`). A specific chat maps to
-// a `worktree_session_prompt` that continues that persisted chat, keyed
-// `(workspaceId, worktreeId, chatId)`; "New chat" maps to the new-chat action
-// of the workspace kind that reuses the container (`existingWorktreeId` /
-// `workEntryId`). Cowork workspaces and App Advisor reuse the same triple: the
-// Work Entry id occupies the `worktreeId` slot (see CLAUDE.md -> "Cowork
-// workspaces"), so every kind hydrates its chat list through the one
-// `chat.loadTabs` read and only differs in how the middle level is enumerated
-// (`projectsStore` worktrees vs `workEntries.list`).
-//
-// The picker probes availability the way `resolveAvailableAutomationRunDestination`
-// does rather than trusting the saved ids: a target whose worktree/entry or
-// chat has since been deleted or archived renders an explanation and blocks
-// save, so a stale automation is re-pointed instead of silently substituted.
 import { useCallback, useEffect, useState, type JSX } from 'react';
 import {
   getExecutionHarnessForModel,
@@ -42,9 +25,7 @@ import {
 import type { WorktreeSessionTarget } from './worktreeSessionPrompt';
 import { ErrorBanner } from '@canopy/ui-shared/components';
 
-/** A positional worktree or Work Entry key (`positionalIds`). */
 const CONTAINER_KEY = 'container:';
-/** The key of a selected container that isn't listed (yet, or any more). */
 const CONTAINER_KEY_UNLISTED = 'container:selected';
 
 export const AUTOMATION_CHAT_TARGET_UNAVAILABLE_ERROR =
@@ -53,15 +34,8 @@ export const AUTOMATION_CHAT_TARGET_UNAVAILABLE_ERROR =
 export const AUTOMATION_CHAT_TARGET_INCOMPLETE_ERROR =
   'Pick a destination for this workflow.';
 
-/** Label of the default chat option that starts a new chat each run. */
 export const AUTOMATION_NEW_CHAT_TARGET_LABEL = `New ${CHAT_UNIT_LABEL.toLowerCase()}`;
 
-/**
- * Why the current selection cannot be saved — `incomplete` (nothing picked
- * yet) and `unavailable` (picked, but the target is gone) both block Save but
- * read very differently to a user, so they stay distinct signals rather than
- * one boolean.
- */
 export type AutomationChatTargetStatus = 'ready' | 'incomplete' | 'unavailable';
 
 interface ContainerOption {
@@ -75,36 +49,17 @@ interface ChatOption {
 }
 
 export interface AutomationChatTargetPickerProps {
-  /**
-   * Selected workspace, or `APP_ADVISOR_PROJECT_ID` for App Advisor Work
-   * Entries; `''` while no project is chosen yet.
-   */
   workspaceId: string;
-  /** `chatId: ''` selects "New chat" in the chosen worktree / Work Entry. */
   value: WorktreeSessionTarget | undefined;
   ownerDocument?: Document;
   onChange: (next: WorktreeSessionTarget | undefined) => void;
-  /** Reports whether the current selection resolves to a live, writable chat. */
   onStatusChange?: (status: AutomationChatTargetStatus) => void;
-  /** Lists the container's chats; off, only the container is picked. */
   showChat?: boolean;
-  /** Offers "New chat" among the chats (`chatId: ''`). */
   offerNewChat?: boolean;
-  /**
-   * Lists worktrees and Work Entries by position rather than by id: an id
-   * can carry a branch name, and the picker writes ids into the page.
-   */
   positionalIds?: boolean;
-  /** Says what a run does with the chosen chat (the automation form's copy). */
   showSummary?: boolean;
 }
 
-/**
- * Enumerate the selectable chats of one worktree / Work Entry. Read-only
- * (archived) and Cursor-backed tabs are excluded because automation dispatch
- * fails closed on both, so offering either would author a guaranteed-failing
- * automation.
- */
 async function loadChatOptions(
   workspaceId: string,
   containerId: string,
@@ -140,15 +95,12 @@ export function AutomationChatTargetPicker({
   showSummary = true,
 }: AutomationChatTargetPickerProps): JSX.Element {
   const projects = useProjectsStore((state) => state.projects);
-  // Default Bot only: this picker opens chats through the singleton Bot destination.
   const isAppAdvisor = workspaceId === APP_ADVISOR_PROJECT_ID;
   const project = projects.find((candidate) => candidate.id === workspaceId);
   const isCowork = project?.type === 'cowork';
   const workspaceName = project ? getWorkspaceDisplayName(project) : undefined;
   const containerLabel =
     isCowork || isAppAdvisor ? 'Work Entry' : WORKTREE_UNIT_LABEL;
-  // Work Entries are listed over IPC for both Cowork projects and App Advisor;
-  // worktrees come from the projects store.
   const workEntryProjectId = isAppAdvisor
     ? APP_ADVISOR_PROJECT_ID
     : project?.type === 'cowork'
@@ -165,8 +117,6 @@ export function AutomationChatTargetPicker({
   const selectedChatId =
     value && value.workspaceId === workspaceId ? value.chatId : '';
 
-  // Level 1: worktrees come straight from the projects store; Work Entries
-  // need the IPC read because the store does not mirror them.
   useEffect(() => {
     if (workEntryProjectId === undefined) {
       if (!project || project.type === 'cowork') {
@@ -209,7 +159,6 @@ export function AutomationChatTargetPicker({
     };
   }, [project, workEntryProjectId]);
 
-  // Level 2: the chats of the selected worktree / Work Entry.
   useEffect(() => {
     if (!workspaceId || !selectedContainerId) {
       setChats(null);
@@ -245,8 +194,6 @@ export function AutomationChatTargetPicker({
       (chats !== null &&
         !chats.some((option) => option.id === selectedChatId)));
   const unavailable = containerMissing || chatMissing;
-  // "New chat" (`chatId: ''`) is a complete selection: only the container must
-  // exist, so the chat list need not finish loading.
   const isNewChat = selectedChatId === '';
   const complete = selectedContainerId !== '';
   const probePending =
@@ -285,8 +232,6 @@ export function AutomationChatTargetPicker({
         return;
       }
       const label = containers?.find((option) => option.id === nextId)?.label;
-      // Changing the container invalidates the chat: chat ids are scoped to
-      // the worktree / Work Entry that owns the tab file.
       onChange({
         workspaceId,
         worktreeId: nextId,
@@ -342,7 +287,6 @@ export function AutomationChatTargetPicker({
               id={control.id}
               value={containerKey(selectedContainerId)}
               ownerDocument={ownerDocument}
-              // Worktree and Work Entry titles are user-authored.
               options={(containers ?? []).map((option) => ({
                 id: containerKey(option.id),
                 label: option.label,
@@ -369,8 +313,6 @@ export function AutomationChatTargetPicker({
               testId="automations-form-chat-target-worktree"
             />
           );
-          // The choices are on their way and nothing is chosen yet: the
-          // field itself is measured in place until they arrive.
           return containers === null && !selectedContainerId ? (
             <DelayedLoadingPlaceholder>
               <Skeleton
@@ -393,7 +335,6 @@ export function AutomationChatTargetPicker({
               id={control.id}
               value={selectedChatId}
               ownerDocument={ownerDocument}
-              // Chat titles are user-authored.
               options={(chats ?? []).map((option) => ({
                 id: option.id,
                 label: option.label,
@@ -440,10 +381,6 @@ export function AutomationChatTargetPicker({
             variant="link"
             onClick={(): void => {
               setOpenChatError(null);
-              // Cowork and App Advisor destinations live on their own surfaces,
-              // not a worktree chat pane, so the open path is chosen by
-              // workspace kind the same way the run-destination affordances
-              // resolve it.
               const destination: AutomationRunDestination = isAppAdvisor
                 ? { kind: 'app-advisor-chat', chatId: selectedChatId }
                 : isCowork

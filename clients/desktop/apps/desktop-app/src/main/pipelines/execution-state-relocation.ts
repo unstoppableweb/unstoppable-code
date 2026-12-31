@@ -28,12 +28,6 @@ function relocateValue(
   return value;
 }
 
-/**
- * Rebase execution-owned artifact references when its state and artifact tree
- * move between the live and archived execution roots. The recursive walk also
- * preserves and relocates future path-bearing state fields that this app
- * version does not know about yet.
- */
 export function relocateExecutionStateArtifactPaths(
   state: ExecutionState,
   sourceExecutionsDir: string,

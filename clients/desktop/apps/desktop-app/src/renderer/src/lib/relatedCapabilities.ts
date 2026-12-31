@@ -1,16 +1,3 @@
-// ---------------------------------------------------------------------------
-// Related-item computation for detail pages (CAN-2382)
-//
-// Pure, deterministic helpers that derive the "Related pipelines", "Similar
-// pipelines", and "Related skills and plugins" sections shown on skill,
-// plugin, and pipeline detail surfaces. Relationships come from declared
-// dependencies first (`plugin_collections` capability refs resolved by the
-// `pipelines:list-capability-refs` IPC), then curated/catalog metadata
-// (categories, marketplaces, sources). Every function excludes the current
-// item, deduplicates, and caps its result list; unmatched (not installed)
-// capability refs are never returned as recommendations.
-// ---------------------------------------------------------------------------
-
 import { pluginDisplayName } from '@canopy/ui-shared';
 import type {
   PipelineCapabilityRefsEntry,
@@ -25,7 +12,6 @@ import { entryIdForSelection } from '@canopy/desktop-shared/lib/capability-entry
 export { entryIdForSelection };
 import { TRIGGER_META } from '@/components/pipeline/pipeline-trigger-meta';
 
-/** The capability whose detail page is asking for related items. */
 export type CapabilitySubject =
   | { kind: 'skill'; sourceId: string; skillName: string }
   | { kind: 'plugin'; marketplaceId: string; pluginName: string };
@@ -34,17 +20,11 @@ export interface RelatedPipelineItem {
   id: string;
   source: 'bundled' | 'user' | 'project';
   name: string;
-  /** Pipeline icon (emoji), empty when the pipeline declares none. */
   icon: string;
   filePath?: string;
   reason: string;
 }
 
-/**
- * Compound identity for a pipeline across sources. Bundled, user, and project
- * pipelines live in separate namespaces, so a bare id is ambiguous — every
- * cross-pipeline map in this module keys on this form.
- */
 export function pipelineRefsKey(
   info: Pick<PipelineInfo, 'id' | 'source'>,
 ): string {
@@ -58,13 +38,11 @@ export interface SimilarPipelineItem {
 }
 
 export interface RelatedCapabilityItem {
-  /** Stable dedupe/react key (`skill:` / `plugin:` prefixed identity). */
   key: string;
   kind: 'skill' | 'plugin';
   title: string;
   subtitle?: string;
   reason?: string;
-  /** Unified Plugins-page entry id this item navigates to. */
   entryId: string;
   selection: PipelineCapabilitySelection;
 }
@@ -100,16 +78,10 @@ function selectionKey(selection: PipelineCapabilitySelection): string {
     : `plugin:${fold(selection.marketplaceId)}:${fold(selection.pluginName)}`;
 }
 
-/** Stable similarity identity for a raw ref that could not be resolved. */
 export function rawCapabilitySimilarityKey(key: string): string {
   return `raw:${fold(key)}`;
 }
 
-/**
- * Stable similarity identity for a capability summary. Supported portable-ref
- * syntaxes that resolve to the same installed selection intentionally share a
- * key; unresolved refs retain their folded raw syntax as a fail-soft fallback.
- */
 export function capabilitySimilarityKey(
   capability: Pick<
     PipelineCapabilitySummary,
@@ -121,11 +93,6 @@ export function capabilitySimilarityKey(
     : rawCapabilitySimilarityKey(capability.key);
 }
 
-/**
- * Pipelines whose declared `plugin_collections` resolve to the given
- * skill/plugin. The reason names the declaring collection so the relationship
- * is explained ("Required by collection …").
- */
 export function findRelatedPipelines(
   subject: CapabilitySubject,
   entries: readonly PipelineCapabilityRefsEntry[],
@@ -185,12 +152,6 @@ function textTokens(
   return new Set(tokens);
 }
 
-/**
- * Rank other pipelines by similarity to the current one. Structural signals
- * dominate (shared resolved capability refs, then shared trigger types); a
- * bounded name/description token overlap breaks ties. Candidates below the
- * minimum score are dropped so the section stays meaningful.
- */
 export function findSimilarPipelines(
   current: {
     info: Pick<
@@ -200,7 +161,6 @@ export function findSimilarPipelines(
     capabilityKeys: readonly string[];
   },
   candidates: readonly PipelineInfo[],
-  /** Capability keys per pipeline, keyed by {@link pipelineRefsKey}. */
   refsByPipeline: ReadonlyMap<string, readonly string[]>,
 ): SimilarPipelineItem[] {
   const currentKeys = new Set(current.capabilityKeys);
@@ -233,8 +193,6 @@ export function findSimilarPipelines(
       currentKeys.has(key),
     );
     if (sharedRefs.length > 0) {
-      // A single shared declared capability outranks the maximum text-overlap
-      // contribution: declared dependencies are the strongest signal.
       score += sharedRefs.length * 4;
       reasons.push(
         sharedRefs.length === 1
@@ -277,11 +235,6 @@ export function findSimilarPipelines(
   return scored.slice(0, RELATED_ITEMS_LIMIT);
 }
 
-/**
- * The skills and plugins a pipeline declares, as navigable related items.
- * Only refs that resolved against the installed catalog are returned —
- * an unmatched ref has no detail page to open.
- */
 export function findRelatedCapabilitiesForPipeline(
   capabilities: readonly PipelineCapabilitySummary[],
   marketplaces: readonly Pick<MarketplaceInfo, 'id' | 'curated'>[],
@@ -313,12 +266,6 @@ export function findRelatedCapabilitiesForPipeline(
   return items;
 }
 
-/**
- * Skills and plugins related to the given skill/plugin, from catalog
- * metadata. Priority order: containment (a plugin that includes a skill with
- * the subject's name, or vice versa), then same source/category, then same
- * marketplace. The subject itself is always excluded.
- */
 export function findRelatedCapabilitiesForSubject(
   subject: CapabilitySubject,
   catalog: {
@@ -358,8 +305,6 @@ export function findRelatedCapabilitiesForSubject(
   };
 
   if (subject.kind === 'skill') {
-    // Plugins that bundle a skill with the same name — the packaged form of
-    // this capability.
     for (const marketplace of catalog.marketplaces) {
       for (const plugin of marketplace.plugins) {
         const containsSkill = plugin.details?.skills.some(
@@ -379,7 +324,6 @@ export function findRelatedCapabilitiesForSubject(
         }
       }
     }
-    // Other skills installed from the same source (same repo/collection).
     for (const skill of catalog.skills) {
       if (fold(skill.sourceId) !== fold(subject.sourceId)) {
         continue;
@@ -405,7 +349,6 @@ export function findRelatedCapabilitiesForSubject(
     (plugin) => fold(plugin.name) === fold(subject.pluginName),
   );
 
-  // Skills installed standalone that this plugin also bundles.
   for (const pluginSkill of subjectPlugin?.details?.skills ?? []) {
     const installed = catalog.skills.find(
       (skill) => fold(skill.name) === fold(pluginSkill.name),
@@ -424,7 +367,6 @@ export function findRelatedCapabilitiesForSubject(
     }
   }
 
-  // Plugins sharing the subject's category, nearest marketplace first.
   const category = subjectPlugin?.category;
   if (category) {
     for (const marketplace of catalog.marketplaces) {
@@ -446,7 +388,6 @@ export function findRelatedCapabilitiesForSubject(
     }
   }
 
-  // Remaining plugins from the same marketplace.
   for (const plugin of subjectMarketplace?.plugins ?? []) {
     push(
       {

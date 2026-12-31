@@ -3,9 +3,6 @@ import type { PersistedChatTab } from '@canopy/agent-transcript/chat-state/types
 import { isRecord } from '../../type-guards';
 import { isPersistedChatMessage } from './persisted-chat-message-validation';
 
-/** Structural guard for one persisted chat tab. Desktop's `chat-tabs-reader`
- * re-exports this so the legacy readers in `node/chat/state` can use it
- * without pulling in the desktop reader's closure (CAN-9199 S7a). */
 export function isPersistedChatTab(value: unknown): value is PersistedChatTab {
   if (!isRecord(value)) {
     return false;

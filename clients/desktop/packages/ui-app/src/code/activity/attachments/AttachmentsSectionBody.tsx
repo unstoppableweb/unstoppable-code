@@ -43,14 +43,8 @@ import { dataTransferHasFiles } from '../../terminal/terminal-file-drop';
 import { GuestFilesState } from '../GuestFilesState';
 import { ActivityCardRowMenu } from '../ActivityCardRowMenu';
 
-/** One attachment the section lists. */
 export interface AttachmentListRow {
-  /** Stable within the scope: a file name, or the server's attachment id. */
   readonly id: string;
-  /**
-   * An opaque id the row may expose in the DOM. Session replay records
-   * attributes, so a host whose `id` is a filename leaves this unset.
-   */
   readonly domId?: string;
   readonly filename: string;
   readonly sizeBytes?: number;
@@ -62,55 +56,29 @@ export type AttachmentListLoad =
   | { readonly kind: 'error'; readonly retry: () => void }
   | { readonly kind: 'ready'; readonly rows: readonly AttachmentListRow[] };
 
-/** How files reach the scope. */
 export type AttachmentsAdd =
-  /**
-   * Each file uploads on its own. Its row shows while it uploads and keeps a
-   * failure with retry; the source's list shows it once it lands.
-   */
   | {
       readonly kind: 'upload';
       readonly upload: (file: File) => Promise<void>;
       readonly failureMessage: (error: unknown) => string;
     }
-  /**
-   * The host imports a batch and reports its own failures. `pick` opens the
-   * host's own file picker.
-   */
   | {
       readonly kind: 'import';
       readonly importFiles: (files: readonly File[]) => void;
       readonly pick: () => void;
     };
 
-/**
- * Everything the section can do for one scope. The section renders an action
- * only when the source provides it; it never asks which host it runs in.
- */
 export interface AttachmentsSource {
-  /** What the section lists. A change drops the previous scope's state. */
   readonly scopeKey: string | undefined;
   readonly load: AttachmentListLoad;
-  /** Absent for a scope that only lists (read-only, or no add path yet). */
   readonly add?: AttachmentsAdd;
-  /** Set while the viewer must sign in before using attachments. */
   readonly guest?: { readonly onSignIn: () => void };
-  /** What a row shows at its end, such as the file's size and date. */
   readonly detail?: (row: AttachmentListRow) => string | undefined;
-  /**
-   * What a click on a row does: a viewer, a preview, the file's own app.
-   * A rejection shows `failureMessage` under the list.
-   */
   readonly open?: {
     readonly canOpen: (row: AttachmentListRow) => boolean;
     readonly run: (row: AttachmentListRow) => void | Promise<void>;
     readonly failureMessage?: string;
   };
-  /**
-   * The host's own preview while the pointer rests on a row, for a file the
-   * scope cannot open (a read-only folder's document). `overlay` is drawn
-   * once, beside the list.
-   */
   readonly hover?: {
     readonly shows: (row: AttachmentListRow) => boolean;
     readonly onEnter: (row: AttachmentListRow, anchor: HTMLElement) => void;
@@ -118,7 +86,6 @@ export interface AttachmentsSource {
     readonly overlay: ReactNode;
   };
   readonly mention?: (row: AttachmentListRow) => void;
-  /** A rejection shows `failureMessage` under the list. */
   readonly reveal?: {
     readonly label: string;
     readonly run: (row: AttachmentListRow) => void | Promise<void>;
@@ -126,7 +93,6 @@ export interface AttachmentsSource {
   };
   readonly download?: (row: AttachmentListRow) => Promise<void>;
   readonly remove?: (row: AttachmentListRow) => Promise<void>;
-  /** Empty-state text for a scope that can't add files. */
   readonly emptyMessage?: string;
 }
 
@@ -139,7 +105,6 @@ export interface AttachmentsSectionTestIds {
   readonly loading: string;
   readonly error: string;
   readonly row: string;
-  /** The row's open button, where the row opens its file. */
   readonly rowContent?: string;
   readonly rowActions?: string;
   readonly mention: string;
@@ -155,7 +120,6 @@ export interface AttachmentsSectionTestIds {
   readonly actionError: string;
 }
 
-/** The section's test ids under one prefix, with per-host exceptions. */
 export function attachmentsSectionTestIds(
   prefix: string,
   overrides: Partial<AttachmentsSectionTestIds> = {},
@@ -189,7 +153,6 @@ export function formatAttachmentSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/** The open button's generic label; the row names the file. */
 function openLabel(row: AttachmentListRow): string {
   const type = row.mediaType ?? '';
   if (type.startsWith('image/') || IMAGE_FILENAME.test(row.filename))
@@ -202,11 +165,6 @@ function openLabel(row: AttachmentListRow): string {
 const IMAGE_FILENAME = /\.(png|jpe?g|gif|webp|bmp|svg|avif|heic|heif|tiff?)$/i;
 const VIDEO_FILENAME = /\.(mp4|mov|m4v|webm)$/i;
 
-/**
- * File drag state for an attachments drop target. Enter and leave fire for
- * every nested element the pointer crosses, so they are counted rather than
- * trusted one at a time, and a drag that ends elsewhere resets at the window.
- */
 export function useAttachmentFileDrag({
   enabled,
   onFiles,
@@ -284,7 +242,6 @@ interface PendingUpload {
 
 let uploadSequence = 0;
 
-/** Where focus goes once the row actions the user was in re-render. */
 type PendingFocus =
   | { readonly kind: 'delete-button'; readonly rowId: string }
   | {
@@ -293,7 +250,6 @@ type PendingFocus =
       readonly index: number;
     };
 
-/** Whether a row shows any control, so a row without one keeps its size. */
 function rowHasActions(source: AttachmentsSource): boolean {
   const { mention, reveal, download, remove } = source;
   return (
@@ -310,7 +266,6 @@ const SAMPLE_ROWS: readonly AttachmentListRow[] = [
   { id: 'sample-3', filename: 'requirements.pdf', sizeBytes: 96_000 },
 ];
 
-/** The list that has not arrived: real rows from samples, measured. */
 function AttachmentListSkeleton({
   testId,
   showDetail,
@@ -349,25 +304,10 @@ function AttachmentListSkeleton({
 export interface AttachmentsSectionBodyProps {
   readonly source: AttachmentsSource;
   readonly testIds: AttachmentsSectionTestIds;
-  /**
-   * Grow the list to the section's height, for a section that fills its panel
-   * (the desktop rail's frameless chrome). Otherwise the list scrolls past a
-   * fixed height.
-   */
   readonly fill?: boolean;
-  /**
-   * The section header renders outside this body, so its add button reaches
-   * the body's picker through this handle.
-   */
   readonly addTriggerRef?: RefObject<(() => void) | null>;
 }
 
-/**
- * The body of an attachments section: the files as rows
- * (`AttachmentItemRow`), the drop target, add and each file's actions. A
- * click on a row opens the file where the source can; uploads in flight are
- * rows after them.
- */
 export function AttachmentsSectionBody({
   source,
   testIds,
@@ -379,8 +319,6 @@ export function AttachmentsSectionBody({
   const [uploads, setUploads] = useState<readonly PendingUpload[]>([]);
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [deletePending, setDeletePending] = useState(false);
-  // Rows whose download is in flight. A ref, not `disabled`, so a second
-  // click is ignored without pulling the focused button out from under it.
   const downloadingRef = useRef(new Set<string>());
   const [actionError, setActionError] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState('');
@@ -389,9 +327,6 @@ export function AttachmentsSectionBody({
   const dropTargetRef = useRef<HTMLDivElement | null>(null);
   const pendingFocusRef = useRef<PendingFocus | null>(null);
 
-  // Mutations have no AbortSignal of their own (a half-applied delete must
-  // still land), so completions check that the scope they started in is still
-  // the one shown. The generation tells apart separate visits in A -> B -> A.
   const activationRef = useRef({ scopeKey, generation: 0 });
   const [renderedScope, setRenderedScope] = useState({
     scopeKey,
@@ -399,8 +334,6 @@ export function AttachmentsSectionBody({
   });
   const scopeChanged = renderedScope.scopeKey !== scopeKey;
   if (scopeChanged) {
-    // Reset during render, not in an effect, so the new scope's first paint
-    // never shows the previous scope's uploads, confirm or error.
     const next = { scopeKey, generation: renderedScope.generation + 1 };
     setRenderedScope(next);
     setUploads([]);
@@ -408,20 +341,15 @@ export function AttachmentsSectionBody({
     setDeletePending(false);
     setActionError(null);
     setAnnouncement('');
-    // Read only by completions, never rendered.
     // eslint-disable-next-line react-hooks/refs
     activationRef.current = next;
   }
 
-  // A new scope drops the previous one's focus intent and download guards.
-  // Declared before the focus effect below, so it runs first.
   useEffect(() => {
     pendingFocusRef.current = null;
     downloadingRef.current = new Set();
   }, [scopeKey]);
 
-  // A body that unmounts (a closed rail, or an account switch remounting the
-  // tree) stops its remaining uploads before they start.
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -455,7 +383,6 @@ export function AttachmentsSectionBody({
         try {
           await add.upload(entry.file);
           if (!isCurrent(generation)) return;
-          // The source lists the file once it lands; drop the stand-in.
           setUploads((previous) =>
             previous.filter((upload) => upload.localId !== entry.localId),
           );
@@ -474,7 +401,6 @@ export function AttachmentsSectionBody({
     })();
   };
 
-  /** The one funnel for the picker, the header and drops. */
   const addFiles = (files: readonly File[]): void => {
     if (guest !== undefined) {
       guest.onSignIn();
@@ -526,7 +452,6 @@ export function AttachmentsSectionBody({
 
   const handleFilesSelected = (event: ChangeEvent<HTMLInputElement>): void => {
     const files = Array.from(event.target.files ?? []);
-    // Clear the control so picking the same file again still fires `change`.
     event.target.value = '';
     addFiles(files);
   };
@@ -545,11 +470,6 @@ export function AttachmentsSectionBody({
     runUploads([staged], activationRef.current.generation);
   };
 
-  /**
-   * An open or reveal that fails says so under the list, beside the files.
-   * Only the latest one's failure is told: an earlier one that fails after a
-   * later one succeeded would bring back a banner for a done action.
-   */
   const fileActionRef = useRef(0);
   const runFileAction = (
     run: () => void | Promise<void>,
@@ -623,11 +543,6 @@ export function AttachmentsSectionBody({
       });
   };
 
-  // Upload rows come after the files, and a long folder already fills the
-  // list's height: bring newly added uploads (they join the end) into view, and an
-  // upload that has just failed, whose row grows by its Try again. A batch
-  // keeps its order, so a failed row can sit above later ones: the list
-  // scrolls to that row, not to its end.
   const shownUploadsRef = useRef<{
     readonly count: number;
     readonly failed: ReadonlySet<string>;
@@ -638,11 +553,6 @@ export function AttachmentsSectionBody({
     .filter((upload) => upload.state === 'error')
     .map((upload) => upload.localId)
     .join('\n');
-  // The list reloads after a later upload lands, which rebuilds the list and
-  // resets its scroll: a failed row already brought into view is brought
-  // back once the list is shown again.
-  // A drag over the section shows the drop zone in the list's place, so a
-  // row cannot be scrolled to until the drag ends.
   const listState = drag.dragging
     ? 'dragging'
     : load.kind === 'ready'
@@ -652,7 +562,6 @@ export function AttachmentsSectionBody({
     const list = dropTargetRef.current;
     const shown = shownUploadsRef.current;
     const failed = failedUploadKey === '' ? [] : failedUploadKey.split('\n');
-    // A failed row counts as shown only once it has been scrolled to.
     const shownFailed = new Set(failed.filter((id) => shown.failed.has(id)));
     const relisted = listState !== shown.listState;
     const target =
@@ -682,14 +591,9 @@ export function AttachmentsSectionBody({
     };
   }, [uploadCount, failedUploadKey, listState]);
 
-  // Focus was in the row's actions, which re-render or unmount, so place it
-  // again rather than let it fall to the page. A deleted row waits for the
-  // source to drop it, then focus moves to the row now in its place.
   useEffect(() => {
     const pending = pendingFocusRef.current;
     if (pending === null) return;
-    // Only replace focus the section lost: never pull it back from the
-    // composer or another pane the person moved to meanwhile.
     const active = document.activeElement;
     const root = dropTargetRef.current;
     if (
@@ -722,8 +626,6 @@ export function AttachmentsSectionBody({
       dropTargetRef.current?.querySelector<HTMLElement>('[role="button"]');
     target?.focus();
   }, [load, confirmingId, testIds.delete]);
-  // Pending rows are the source of truth for upload activity, so one batch
-  // finishing never clears another's.
   const uploadPending = uploads.some((upload) => upload.state !== 'error');
   const mutationsPending = deletePending || uploadPending;
   const uploadError = uploads.find(
@@ -755,9 +657,7 @@ export function AttachmentsSectionBody({
       <div
         className={
           inCard
-            ? // The card lists plain rows with Show more instead of a
-              // scrolling box; the drop zone takes room only while dragging.
-              drag.dragging
+            ? drag.dragging
               ? 'relative min-h-28'
               : 'relative'
             : fill
@@ -964,10 +864,6 @@ export function AttachmentsSectionBody({
   );
 }
 
-/**
- * The Activity card's size fact, as the card shows it: whole kilobytes,
- * megabytes to one place (`624 KB`, `1.2 MB`).
- */
 function formatCardAttachmentSize(bytes: number): string {
   if (bytes < 1024) return `${String(bytes)} B`;
   if (bytes < 1024 * 1024) return `${String(Math.round(bytes / 1024))} KB`;
@@ -978,13 +874,6 @@ type CardAttachmentEntry =
   | { readonly kind: 'row'; readonly row: AttachmentListRow }
   | { readonly kind: 'upload'; readonly upload: PendingUpload };
 
-/**
- * The section inside the Activity card: one plain row per file (its type
- * icon, name and size), uploads after them with a running glyph, and Show
- * more past five. A click opens the file; its other actions (mention,
- * reveal, download, delete) are on the row's right-click menu, and a delete
- * asks on the row before it runs.
- */
 function AttachmentsCardRows({
   source,
   testIds,
@@ -1023,9 +912,10 @@ function AttachmentsCardRows({
   const { load } = source;
   const entries: readonly CardAttachmentEntry[] = [
     ...rows.map((row): CardAttachmentEntry => ({ kind: 'row', row })),
-    ...uploads.map(
-      (upload): CardAttachmentEntry => ({ kind: 'upload', upload }),
-    ),
+    ...uploads.map((upload): CardAttachmentEntry => ({
+      kind: 'upload',
+      upload,
+    })),
   ];
   const visible = entries;
   if (load.kind === 'loading' && entries.length === 0) {
@@ -1211,10 +1101,6 @@ function AttachmentsCardRows({
   );
 }
 
-/**
- * A row's actions, which the row reveals on hover or focus. The delete
- * confirm takes their place while it asks, and stays up.
- */
 function AttachmentRowActions({
   row,
   nameId,
@@ -1245,8 +1131,6 @@ function AttachmentRowActions({
   readonly onDownload: () => void;
 }): JSX.Element {
   const { mention, reveal, download, remove } = source;
-  // Session replay records attributes, so labels stay generic and each
-  // control names its file through the row's blocked name.
   return (
     <span
       data-testid={testIds.rowActions}
@@ -1385,7 +1269,6 @@ function PendingUploadRow({
         <span
           id={nameId}
           className={`${REPLAY_BLOCK_CLASS} text-xs`}
-          // Safe in replay: the block class drops the element's attributes.
           title={upload.file.name}
         >
           {upload.file.name}

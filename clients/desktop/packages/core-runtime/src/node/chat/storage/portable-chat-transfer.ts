@@ -1,13 +1,4 @@
-import {
-  cp,
-  lstat,
-  mkdir,
-  mkdtemp,
-  readdir,
-  rename,
-  rm,
-  rmdir,
-} from 'node:fs/promises';
+import { cp, lstat, mkdir, readdir, rename } from 'node:fs/promises';
 import { dirname, join, sep } from 'node:path';
 import type { StorageOwnershipRow } from '../../../storage';
 import type { ChatStorageWriterPrincipal } from '../../agent/hosting';
@@ -23,24 +14,20 @@ import {
 } from './chat-delta-journal/writer-lock';
 import { ChatStorageV2 } from './chat-storage-v2';
 import {
+  assertPathConfined,
+  confinedFsAt,
+  rethrowConfinementError,
+} from './confined-fs';
+import {
   copyPortableChatScope,
   keepPortableEvidence,
 } from './portable-chat-filter';
 
-/*
- * CAN-6995 (boss rulings 2a-1, 2a-3): the chat storage steps of a project
- * bundle, run by core-daemon. Every private copy lives in a staging folder
- * the caller passes (the daemon's bundle staging area under its data root),
- * never in the OS temp folder or beside a workspace.
- */
-
-/** Who writes: the daemon, under its rows. */
 export interface PortableTransferAdmission {
   readonly writerPrincipal: ChatStorageWriterPrincipal;
   readonly ownershipRows?: readonly StorageOwnershipRow[];
 }
 
-/** Thrown for a bundle that holds a link or an unsafe name. */
 export class UnsafeBundleError extends Error {
   public constructor(message: string) {
     super(message);
@@ -48,7 +35,6 @@ export class UnsafeBundleError extends Error {
   }
 }
 
-/** Refuses a link anywhere under `source` (a bundle is plain files). */
 export async function assertBundleTreeHasNoLinks(
   source: string,
 ): Promise<void> {
@@ -68,30 +54,23 @@ export async function assertBundleTreeHasNoLinks(
   }
 }
 
-/** A private folder under `parent`, removed when `fn` settles. */
 export async function withPortableStaging<T>(
   parent: string,
   fn: (directory: string) => Promise<T>,
 ): Promise<T> {
   await mkdir(parent, { recursive: true });
-  const directory = await mkdtemp(join(parent, 'transfer-'));
+  const files = confinedFsAt(parent);
+  const directory = await files.mkdtemp(join(parent, 'transfer-'));
   try {
     return await fn(directory);
   } finally {
-    await rm(directory, { recursive: true, force: true });
+    await files.rm(directory, { recursive: true, force: true });
   }
 }
 
-/**
- * A prepared bundle's staged portable scope, `<folder>/portable/{scopeId}`
- * (CAN-6995 S4: core-daemon reaches the chat store only through these
- * bundle steps, never by importing it). `store` is what the repository
- * imports from; `state` reads its chats under the daemon's admission.
- */
 export interface StagedPortableScope {
   readonly store: ChatStorageV2;
   state(): ReturnType<ChatStateV2Backend['state']>;
-  /** How many legacy evidence files the scope's recovery index keeps. */
   legacyEvidenceCount(): Promise<number>;
 }
 
@@ -109,11 +88,6 @@ export function openStagedPortableScope(
   };
 }
 
-/**
- * Captures a live scope's committed chats into an export's portable store,
- * `<destinationPath>/chat-storage-v2/{worktreeId}`, through the portable
- * filter. The caller flushes the scope first.
- */
 export async function captureScopeForBundle(
   repository: ChatStateV2Repository,
   scope: ChatScopeKey,
@@ -127,18 +101,17 @@ export async function captureScopeForBundle(
   );
 }
 
-/**
- * Refuses a raw bundle copy whose storage this build cannot open, before
- * anything else reads it: each scope manifest under
- * `<raw>/chat-storage-manifests` must name a format this build knows.
- */
 export async function assertRawBundleStorageFormats(
   raw: string,
 ): Promise<void> {
   const manifests = join(raw, 'chat-storage-manifests');
-  const info = await lstat(manifests).catch(() => undefined);
-  if (!info?.isDirectory() || info.isSymbolicLink()) return;
-  const entries = await readdir(manifests, { withFileTypes: true });
+  const files = confinedFsAt(raw);
+  const info = await files.lstat(manifests).catch((error: unknown) => {
+    rethrowConfinementError(error);
+    return undefined;
+  });
+  if (!info?.isDirectory()) return;
+  const entries = await files.readdir(manifests, { withFileTypes: true });
   for (const entry of entries)
     if (
       entry.isFile() &&
@@ -148,12 +121,6 @@ export async function assertRawBundleStorageFormats(
       await new ChatStorageV2(raw, entry.name.slice(0, -5)).format();
 }
 
-/**
- * Stages one scope of a raw bundle copy as portable storage: a scope with
- * no journal is migrated from its legacy files first, its journal is
- * settled, then it is copied through the portable filter into
- * `<portable>/chat-storage-v2/{scopeId}`.
- */
 export async function stageRawBundleScope(
   raw: string,
   portable: string,
@@ -175,10 +142,6 @@ export async function stageRawBundleScope(
   await copyPortableChatScope(store, new ChatStorageV2(portable, scopeId));
 }
 
-/**
- * Settles a private copy's journal. Only for a copy nobody else writes:
- * live capture checkpoints under the repository's scope lease instead.
- */
 export async function flushStagedScope(
   store: ChatStorageV2,
   admission: PortableTransferAdmission,
@@ -194,19 +157,20 @@ export async function flushStagedScope(
     await backend.flush();
   } finally {
     backend.releaseJournal();
-    // A private copy: nobody else writes it, and its folder goes next.
     await releaseChatScopeWriterLock(store.directory);
   }
 }
 
-/**
- * The portable copy of a `chat-history` folder: each archived chat's store
- * (a legacy snapshot is migrated first, in a private copy) projected through
- * the portable filter, its summary, metadata and other sidecars kept, and
- * evidence that holds host-only data left behind. A corrupt snapshot fails
- * with `InvalidStandaloneArchiveSnapshotError` before `destination` holds
- * anything of it. `importing` also drops archived approval choices.
- */
+async function copyConfined(
+  source: { readonly root: string; readonly path: string },
+  target: { readonly root: string; readonly path: string },
+  options?: Parameters<typeof cp>[2],
+): Promise<void> {
+  await assertPathConfined(source.path, source.root);
+  await assertPathConfined(target.path, target.root);
+  await cp(source.path, target.path, options);
+}
+
 export async function copyPortableHistory(
   source: string,
   destination: string,
@@ -217,8 +181,13 @@ export async function copyPortableHistory(
   },
 ): Promise<number> {
   let archived = 0;
-  await mkdir(destination, { recursive: true });
-  for (const entry of await readdir(source, { withFileTypes: true })) {
+  const sourceRoot = dirname(source);
+  const targetRoot = dirname(destination);
+  const target = confinedFsAt(targetRoot);
+  await target.mkdir(destination, { recursive: true });
+  for (const entry of await confinedFsAt(sourceRoot).readdir(source, {
+    withFileTypes: true,
+  })) {
     const src = join(source, entry.name);
     const dst = join(destination, entry.name);
     if (entry.isSymbolicLink())
@@ -226,7 +195,10 @@ export async function copyPortableHistory(
         'Imported project bundles cannot contain symlinks',
       );
     if (!entry.isDirectory()) {
-      await cp(src, dst);
+      await copyConfined(
+        { root: sourceRoot, path: src },
+        { root: targetRoot, path: dst },
+      );
       continue;
     }
     const chatId = entry.name;
@@ -234,12 +206,15 @@ export async function copyPortableHistory(
       throw new UnsafeBundleError('Invalid archived chat identifier');
     await withPortableStaging(options.stagingParent, async (staging) => {
       const stagedChat = join(staging, chatId);
-      // Never copy a writer lock file: a lock means nothing in another root.
-      await cp(src, stagedChat, {
-        recursive: true,
-        filter: (path) =>
-          !path.split(sep).includes(CHAT_SCOPE_WRITER_LOCKS_DIRECTORY),
-      });
+      await copyConfined(
+        { root: sourceRoot, path: src },
+        { root: staging, path: stagedChat },
+        {
+          recursive: true,
+          filter: (path) =>
+            !path.split(sep).includes(CHAT_SCOPE_WRITER_LOCKS_DIRECTORY),
+        },
+      );
       const snapshot = join(stagedChat, 'conversation.json');
       const candidate = new ChatStorageV2(stagedChat, chatId, [snapshot]);
       const store = (await candidate.journalFile())
@@ -249,7 +224,7 @@ export async function copyPortableHistory(
             snapshot,
             options.admission,
           );
-      await mkdir(dst, { recursive: true });
+      await target.mkdir(dst, { recursive: true });
       if (store) {
         await flushStagedScope(store, options.admission);
         await copyPortableChatScope(
@@ -259,9 +234,7 @@ export async function copyPortableHistory(
         );
         archived += 1;
       }
-      // Ordinary summary, metadata and other sidecars. A legacy snapshot is
-      // represented by the projected store, never copied.
-      for (const sidecar of await readdir(stagedChat)) {
+      for (const sidecar of await confinedFsAt(staging).readdir(stagedChat)) {
         if (
           [
             'conversation.json',
@@ -277,23 +250,26 @@ export async function copyPortableHistory(
           !(await keepPortableEvidence(path))
         )
           continue;
-        await cp(path, join(dst, sidecar), { recursive: true });
+        await copyConfined(
+          { root: staging, path },
+          { root: targetRoot, path: join(dst, sidecar) },
+          { recursive: true },
+        );
       }
     });
   }
   return archived;
 }
 
-/**
- * Publishes a validated `chat-history` folder into a newly created
- * workspace: renamed into place from a sibling folder, so a reader sees the
- * whole folder or none of it. Only an empty scaffold is replaced.
- */
 export async function installPreparedHistory(
   source: string,
   destination: string,
 ): Promise<void> {
-  const local = await mkdtemp(join(dirname(destination), '.chat-history-'));
+  const files = confinedFsAt(dirname(destination));
+  await assertPathConfined(source, dirname(source));
+  const local = await files.mkdtemp(
+    join(dirname(destination), '.chat-history-'),
+  );
   try {
     const moved = join(local, 'chat-history');
     try {
@@ -307,9 +283,8 @@ export async function installPreparedHistory(
         throw error;
       await cp(source, moved, { recursive: true });
     }
-    // Windows requires the destination to be absent.
     try {
-      await rmdir(destination);
+      await files.rmdir(destination);
     } catch (error) {
       if (
         typeof error !== 'object' ||
@@ -318,8 +293,8 @@ export async function installPreparedHistory(
       )
         throw error;
     }
-    await rename(moved, destination);
+    await files.rename(moved, destination);
   } finally {
-    await rm(local, { recursive: true, force: true });
+    await files.rm(local, { recursive: true, force: true });
   }
 }

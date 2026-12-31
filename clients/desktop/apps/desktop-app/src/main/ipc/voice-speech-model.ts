@@ -18,7 +18,6 @@ type DictationDispatcher = Pick<
   'query' | 'instruction'
 >;
 
-/** Electron main's own caller for the launch check. */
 const LAUNCH_CALLER: CanopyCallerDescriptor = {
   principalId: 'core',
   clientInstanceId: 'electron-main-speech-model-launch',
@@ -27,7 +26,6 @@ const LAUNCH_CALLER: CanopyCallerDescriptor = {
   grants: [],
 };
 
-/** How long after launch to check whether a newer model should download. */
 const LAUNCH_PREFETCH_DELAY_MS = 30_000;
 
 function dictationCaller(
@@ -39,12 +37,6 @@ function dictationCaller(
   };
 }
 
-/**
- * The `voice:speech-model-*` channels project `core.dictation.model.*` on
- * the desktop dispatcher (CAN-7231). A refusal that the status explains, such
- * as a build with no download location, answers with that status so
- * Settings shows it; anything else rejects with the operation's message.
- */
 export function createSpeechModelActions(
   dispatcher: DictationDispatcher,
   callerDescriptor: CanopyCallerDescriptor,
@@ -53,6 +45,7 @@ export function createSpeechModelActions(
   install(trigger: 'user' | 'launch'): Promise<DictationModelStatus>;
   cancel(): Promise<DictationModelStatus>;
   remove(): Promise<DictationModelStatus>;
+  removeRetired(): Promise<DictationModelStatus>;
 } {
   const caller = dictationCaller(callerDescriptor);
   const status = (): Promise<DictationModelStatus> =>
@@ -98,6 +91,14 @@ export function createSpeechModelActions(
       explainedByStatus(() =>
         dispatcher.instruction('core.dictation.model.remove', {}, { caller }),
       ),
+    removeRetired: () =>
+      explainedByStatus(() =>
+        dispatcher.instruction(
+          'core.dictation.model.retired.remove',
+          {},
+          { caller },
+        ),
+      ),
   };
 }
 
@@ -119,28 +120,22 @@ export function registerSpeechModelHandlers(
   );
 }
 
-/**
- * When dictation is on, asks core at launch whether a newer model should
- * download in the background. Core only starts one to replace an older
- * installed model; a first install waits for someone to ask. Linux only:
- * other hosts have no model to manage.
- */
 export function scheduleSpeechModelLaunchPrefetch(
   dispatcher: DictationDispatcher,
 ): void {
   if (hostPlatformOperatingSystem() !== 'linux') return;
-  // A local-only build never downloads on its own; Settings still can.
-  if (!allowsAutomaticCall('dictation.speech-model-update')) return;
   const timer = setTimeout(() => {
     void (async (): Promise<void> => {
-      const preferences = await readPreferencesFile();
-      if (!preferences.voiceDictationEnabled) return;
-      await createSpeechModelActions(dispatcher, LAUNCH_CALLER).install(
-        'launch',
-      );
-    })().catch(() => {
-      // Best effort: Settings reports the model's state and offers a retry.
-    });
+      const actions = createSpeechModelActions(dispatcher, LAUNCH_CALLER);
+      if (allowsAutomaticCall('dictation.speech-model-update')) {
+        try {
+          const preferences = await readPreferencesFile();
+          if (preferences.voiceDictationEnabled)
+            await actions.install('launch');
+        } catch {}
+      }
+      await actions.removeRetired();
+    })().catch(() => {});
   }, LAUNCH_PREFETCH_DELAY_MS);
   timer.unref();
 }

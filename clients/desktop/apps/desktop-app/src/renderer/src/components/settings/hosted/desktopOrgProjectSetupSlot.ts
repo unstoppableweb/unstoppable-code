@@ -24,13 +24,6 @@ import { useNavigationStore } from '@/stores/navigationStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
-// Desktop's local status and Set up / Open for the organization Projects
-// page. Set up and Open run in the organization's context, as they would from
-// its sidebar, so both switch to it first. Settings close only once setup has
-// started, its dialog is opening, or the project is open: any failure before
-// then rejects, and the page shows it on the project's row. Cancelling the
-// setup dialog leaves the user in the organization's context.
-
 type OrganizationContext = Extract<WorkspaceContext, { kind: 'organization' }>;
 
 export type OrgProjectSetupSlotStore = Pick<
@@ -38,7 +31,6 @@ export type OrgProjectSetupSlotStore = Pick<
   'getState' | 'subscribe'
 >;
 
-/** How long Set up waits for this organization's links after a switch. */
 export const ORG_PROJECT_LINKS_WAIT_MS = 5_000;
 
 export const ORG_PROJECT_NOT_AVAILABLE_MESSAGE = 'Project not available';
@@ -70,7 +62,6 @@ function inOrganization(organizationId: string): boolean {
   );
 }
 
-/** Switches to the organization's context unless it is current. */
 async function enterOrganization(
   context: OrganizationContext,
   signal: AbortSignal,
@@ -87,10 +78,6 @@ async function enterOrganization(
     throw new Error("Couldn't switch to this organization. Try again.");
 }
 
-/**
- * Resolves once this organization's links are answered, or after the
- * timeout: Add then reports links it still cannot see.
- */
 function waitForLinks(
   organizationId: string,
   signal: AbortSignal,
@@ -122,12 +109,10 @@ function waitForLinks(
   });
 }
 
-/** The remembered clone folder; empty when none was chosen or it can't load. */
 async function rememberedDestination(): Promise<string> {
   const preferences = await window.api
     .loadPreferences()
     .catch((error: unknown): null => {
-      // Setup falls back to asking for a folder.
       reportClientAppError(error);
       return null;
     });
@@ -136,14 +121,6 @@ async function rememberedDestination(): Promise<string> {
     : (preferences.orgProjectDefaultDestinationRoot ?? '');
 }
 
-/**
- * Opens the Personal checkout linked to the project, which counts as Ready
- * and which the organization's sidebar shows in place of a bound one, through
- * the canonical open and its guards. Rejects before touching context or
- * Settings when nothing here is linked. Main answers links for the current
- * context, so the fresh check runs after the switch: a link gone by then
- * leaves the user in the organization with Settings open.
- */
 async function openLinkedCheckout(
   store: OrgProjectSetupSlotStore,
   organizationId: string,
@@ -160,8 +137,6 @@ async function openLinkedCheckout(
   const fresh = await window.api.orgProjects
     .linksList()
     .catch((error: unknown): null => {
-      // Treated as nothing linked: the open then reports the project as not
-      // available.
       reportClientAppError(error);
       return null;
     });
@@ -173,8 +148,6 @@ async function openLinkedCheckout(
         )
       : [],
   );
-  // The sidebar's representative: the first Personal checkout in stored
-  // project order.
   const workspace = useProjectsStore
     .getState()
     .projects.find(
@@ -196,7 +169,6 @@ async function openLinkedCheckout(
   useNavigationStore.getState().closeSettings();
 }
 
-/** Same projects with the same state and message. */
 function sameStatuses(
   left: ReadonlyMap<string, OrgProjectLocalStatus>,
   right: ReadonlyMap<string, OrgProjectLocalStatus>,
@@ -250,8 +222,6 @@ export function createDesktopOrgProjectSetupSlot(
         links.resolvedOrganizationId === organizationId ? links.projectIds : [],
       setupProgress,
     });
-    // The sidebar replaces `projects` on every load; keep the snapshot when
-    // no status changed, so the page does not re-render for nothing.
     const stable =
       cached !== undefined && sameStatuses(cached.statuses, statuses)
         ? cached.statuses
@@ -319,15 +289,11 @@ export function createDesktopOrgProjectSetupSlot(
         return;
       case 'setup-requested':
       case 'setup-started':
-        // The sidebar now carries the setup (its dialog or its progress).
-        // Settings stay open if the person already left this page.
         if (!signal.aborted) useNavigationStore.getState().closeSettings();
         return;
       case 'cancelled':
         throw abortError();
       case 'setup-failed':
-        // Settings are still open, so the page shows this on the row; its
-        // copy never quotes the reason.
         throw new Error(
           outcome.message === ''
             ? OUTCOME_MESSAGES['setup-failed']
@@ -360,12 +326,9 @@ export function createDesktopOrgProjectSetupSlot(
       { organizationId, projectId: project.id, workspaceId: workspace.id },
       store,
     );
-    // A newer open, account or context owns the UI: say nothing.
     if (outcome === 'superseded') throw abortError();
     if (outcome !== 'opened')
       throw new Error(ORG_PROJECT_NOT_AVAILABLE_MESSAGE);
-    // The project is already showing under Settings: close them even if the
-    // page went away meanwhile.
     useNavigationStore.getState().closeSettings();
   };
 

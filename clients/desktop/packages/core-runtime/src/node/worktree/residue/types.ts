@@ -16,7 +16,6 @@ export interface RowOwner extends WorktreeRowIdentity {
 export interface ArchiveOwner {
   id: string;
   identity?: WorktreeRowIdentity;
-  /** A version-1 archive without a row snapshot names its worktree only here. */
   legacyName?: string;
   restoredId?: string;
   state: NonNullable<CoreWorktreeResidueEntry['containerState']>;
@@ -42,7 +41,6 @@ export interface OwnerSnapshot {
   indexHasWorkspace: boolean;
   cowork: boolean;
   ignoredSlots: string[];
-  /** The directory, inside the workspace directory, its manifest names for checkouts. */
   checkoutRoot: string;
 }
 export interface ScannedEntry {

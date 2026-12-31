@@ -1,8 +1,15 @@
-import type { JSX } from 'react';
+import { useMemo, useState, type JSX, type RefObject } from 'react';
 import type { BrowserSessionSnapshot } from '@canopy/desktop-shared/types';
+import { botIdForProjectId } from '@canopy/protocol/chat-targets';
+import type { LiveArtifactWorkspace } from '@canopy/protocol/shared-artifacts';
 import {
+  LiveArtifactShareButton,
+  LiveArtifactSourceShareDialog,
   ShareAsArtifactButton,
+  liveArtifactPagePort,
   useSharedArtifactShareControl,
+  useSharedArtifactsHost,
+  type LiveArtifactShareRequest,
 } from '@canopy/ui-app/shared-artifacts';
 import {
   fileUrlToAbsolutePath,
@@ -14,18 +21,17 @@ import {
   useArtifactShareHostAvailable,
 } from '@/stores/shareRequestStore';
 
-/**
- * Share on the in-app browser's bar while it shows an HTML file from this
- * worktree (CAN-8230). It shares the file as
- * saved on disk, under the same source as the file viewer's Share, so both
- * show the same audience; the dialog proposes the page's `<title>`. Any
- * other page (a web address, a file outside the worktree) has no Share.
- *
- * It is the file viewer's `ShareAsArtifactButton`, so an `index.html` below
- * its file root opens the same menu: share the folder as a site (first), whose
- * local stylesheets and scripts are inlined, or share this page alone.
- */
 export function BrowserShareButton({
+  snapshot,
+}: {
+  readonly snapshot: BrowserSessionSnapshot;
+}): JSX.Element | null {
+  if (liveArtifactPagePort(snapshot.url) !== null)
+    return <BrowserLiveArtifactShareButton snapshot={snapshot} />;
+  return <BrowserFileShareButton snapshot={snapshot} />;
+}
+
+function BrowserFileShareButton({
   snapshot,
 }: {
   readonly snapshot: BrowserSessionSnapshot;
@@ -54,7 +60,6 @@ export function BrowserShareButton({
         relativePath: source.relativePath,
       }}
       dataTestId="browser-share"
-      // An icon tile like the bar's downloads and ⋯, not a labeled button.
       placement="toolbar"
       {...(shareHostAvailable
         ? {
@@ -73,5 +78,78 @@ export function BrowserShareButton({
           }
         : {})}
     />
+  );
+}
+
+function snapshotWorkspace(
+  snapshot: Pick<BrowserSessionSnapshot, 'projectId' | 'worktreeId'>,
+): LiveArtifactWorkspace {
+  const botId = botIdForProjectId(snapshot.projectId);
+  return botId === null
+    ? {
+        kind: 'project',
+        projectId: snapshot.projectId,
+        taskId: snapshot.worktreeId,
+      }
+    : { kind: 'bot', botId, taskId: snapshot.worktreeId };
+}
+
+function isRendererPort(port: number): boolean {
+  const { protocol, port: own } = window.location;
+  return (
+    (protocol === 'http:' || protocol === 'https:') && Number(own) === port
+  );
+}
+
+interface OpenLiveShare {
+  readonly request: LiveArtifactShareRequest;
+  readonly anchor: HTMLElement | null;
+}
+
+function BrowserLiveArtifactShareButton({
+  snapshot,
+}: {
+  readonly snapshot: BrowserSessionSnapshot;
+}): JSX.Element | null {
+  const host = useSharedArtifactsHost();
+  const [open, setOpen] = useState<OpenLiveShare | null>(null);
+  const anchor = open?.anchor ?? null;
+  const anchorRef = useMemo(
+    (): RefObject<HTMLElement | null> | undefined =>
+      anchor !== null && anchor.isConnected ? { current: anchor } : undefined,
+    [anchor],
+  );
+  const ownerDocument =
+    anchor !== null && anchor.ownerDocument !== document
+      ? anchor.ownerDocument
+      : undefined;
+  return (
+    <>
+      <LiveArtifactShareButton
+        page={{
+          url: snapshot.url,
+          title: snapshot.title,
+          workspace: snapshotWorkspace(snapshot),
+        }}
+        isAppPort={isRendererPort}
+        onShare={(request, pressed): void => {
+          setOpen({ request, anchor: pressed });
+        }}
+      />
+      {open !== null && host !== null && (
+        <LiveArtifactSourceShareDialog
+          key={`${open.request.source.port}:${open.request.moveArtifactId ?? ''}`}
+          host={host}
+          source={open.request.source}
+          title={open.request.title}
+          {...(open.request.moveArtifactId === undefined
+            ? {}
+            : { moveArtifactId: open.request.moveArtifactId })}
+          onClose={(): void => setOpen(null)}
+          {...(anchorRef === undefined ? {} : { anchorRef })}
+          {...(ownerDocument === undefined ? {} : { ownerDocument })}
+        />
+      )}
+    </>
   );
 }

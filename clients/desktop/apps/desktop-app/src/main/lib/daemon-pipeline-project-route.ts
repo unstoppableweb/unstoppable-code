@@ -22,18 +22,6 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import type { ElectronDaemonClient } from '../canopy-runtime/electron-daemon-host';
 
-/*
- * Electron main's project workflow operations on the daemon (CAN-9910 S1):
- * - `core.pipeline.project.discover`
- * - `core.pipeline.project.shareLink.get`
- * - `core.pipeline.project.shareLink.set`
- * - `core.pipeline.project.shareLink.clearByRemoteId`
- *
- * Core-daemon is the only writer of `<data>/pipelines/.project-share-links.json`
- * on every platform. Main keeps no local writer and no fallback: without the
- * daemon, discovery and every link read or write fail closed.
- */
-
 export const DAEMON_PIPELINE_PROJECT_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -99,7 +87,6 @@ async function onSession<T>(
 function rethrowDaemonError(error: unknown): never {
   const reason = daemonUnreachableReason(error);
   if (reason !== null) {
-    // A lost connection is already tracked by the lease's restart attempt.
     if (reason !== 'connection_lost') {
       getElectronDaemonHealth().observe({ kind: 'unreachable', reason });
     }
@@ -114,8 +101,6 @@ function rethrowDaemonError(error: unknown): never {
       error instanceof CanopyOperationError) &&
     error.payload.kind === 'permission_denied'
   ) {
-    // An attached desktop may lack the spawning desktop's proven-peer grants.
-    // Keep the refusal closed and expose an unavailable host capability.
     throw new CanopyOperationError(
       {
         kind: 'capability_unavailable',
@@ -131,7 +116,6 @@ function rethrowDaemonError(error: unknown): never {
   throw error;
 }
 
-/** Discovery with the daemon's share-link reconcile. */
 export async function discoverProjectPipelinesInDaemon(
   params: PipelineProjectDiscoverParams,
 ): Promise<PipelineProjectDiscoverResult> {

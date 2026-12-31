@@ -18,16 +18,11 @@ function isSnapshotChangedError(error: unknown): boolean {
   );
 }
 
-/** An active, organization-visible project as the Projects dialog lists it. */
 export interface RecommendedConnectorProject {
   readonly id: string;
   readonly name: string;
 }
 
-/**
- * Where a connector is recommended: every project (an organization default,
- * including new projects) or only the projects chosen for it.
- */
 export type RecommendedConnectorProjectsMode = 'every' | 'chosen';
 
 export type RecommendedConnectorProjectsSummary =
@@ -60,20 +55,14 @@ export function recommendedConnectorProjectsSummary(
     : { kind: 'none' };
 }
 
-/** Complete membership snapshot for editing one recommended connector's projects. */
 export interface CompleteOrganizationRecommendedConnector {
   readonly item: OrganizationRecommendedConnector | null;
-  /** Every active, organization-visible project currently recommending it. */
   readonly recommendingProjectIds: ReadonlySet<string>;
   readonly organizationDefaultCount: number;
   readonly affectedProjectsFingerprint?: string;
   readonly visibleProjectsFingerprint?: string;
 }
 
-/**
- * Loads all pages of the organization recommended connectors overview from one
- * stable snapshot, restarting from page 0 if the snapshot changes mid-read.
- */
 export async function loadAllOrganizationRecommendedConnectors(
   client: AccountOrganizationSettingsClient,
   organizationId: string,
@@ -125,11 +114,6 @@ export async function loadAllOrganizationRecommendedConnectors(
   );
 }
 
-/**
- * Loads the complete active project membership for one connector across all
- * pagination pages from one stable snapshot, restarting from page 0 whenever
- * membership or visible projects change between pages.
- */
 export async function loadCompleteOrganizationRecommendedConnector(
   client: AccountOrganizationSettingsClient,
   organizationId: string,
@@ -229,7 +213,6 @@ export async function loadCompleteOrganizationRecommendedConnector(
   );
 }
 
-/** The listed projects currently recommending this connector when the dialog opens. */
 export function initialRecommendedProjects(
   source:
     | Pick<OrganizationRecommendedConnector, 'projects'>
@@ -249,14 +232,12 @@ export function initialRecommendedProjects(
   );
 }
 
-/** One project whose recommendation state changed since the dialog read it. */
 export interface RecommendedConnectorProjectChange {
   readonly projectId: string;
   readonly recommend: boolean;
   readonly recommending: boolean;
 }
 
-/** Only the projects toggled since the dialog opened; untouched projects keep their state. */
 export function recommendedConnectorProjectChanges(
   projects: readonly RecommendedConnectorProject[],
   chosen: ReadonlySet<string>,
@@ -271,12 +252,6 @@ export function recommendedConnectorProjectChanges(
     }));
 }
 
-/**
- * Only the active projects excluded from an "Every project" selection, used
- * with `applyEveryVisibleProject: true` so organizations with more than 2,048
- * projects can save every-project recommendations without exceeding the
- * per-request changes cap.
- */
 export function recommendedConnectorEveryProjectExclusions(
   projects: readonly RecommendedConnectorProject[],
   chosen: ReadonlySet<string>,
@@ -320,13 +295,6 @@ export interface RecommendedConnectorProjectsUpdatePlan {
   readonly changes: RecommendedConnectorProjectChange[];
 }
 
-/**
- * Shared planner used by both the dialog's change-limit validation and submit.
- * Sends only toggled project deltas whenever they fit within the per-request
- * cap (so untouched existing exclusions never block a small edit), and switches
- * to `applyEveryVisibleProject: true` with exclusion-only `changes` when
- * saving an "Every project" change whose delta exceeds the cap.
- */
 export function planRecommendedConnectorProjectsUpdate({
   projects,
   mode,
@@ -370,10 +338,6 @@ export interface SaveRecommendedConnectorProjectsInput extends RecommendedConnec
   readonly serverKey: string;
 }
 
-/**
- * Saves where one connector is recommended across the organization in one
- * transaction (`core.catalog.recommendedConnectors.projects.update`).
- */
 export async function saveRecommendedConnectorProjects({
   client,
   organizationId,
@@ -424,12 +388,6 @@ export async function saveRecommendedConnectorProjects({
   return saved.item;
 }
 
-/**
- * Removes a recommendation from the organization's defaults and every active,
- * organization-visible project confirmed in the removal dialog, verifying under
- * the write lock (`removeEverywhere: true`) that no additional active project
- * started recommending or inheriting it since confirmation opened.
- */
 export async function removeOrganizationRecommendedConnector({
   client,
   organizationId,

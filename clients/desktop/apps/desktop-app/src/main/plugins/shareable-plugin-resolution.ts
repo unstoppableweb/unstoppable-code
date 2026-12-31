@@ -44,11 +44,6 @@ import { CUSTOM_SOURCE_ID } from '../skills/paths';
 export interface ShareablePluginCatalog {
   skills: InstalledSkillInfo[];
   marketplaces: MarketplaceInfo[];
-  /**
-   * Set for someone else's refs: whether an import may select the row a ref's
-   * name means. Asked once the row is picked, so another row of that name
-   * never takes the place of one it refuses (CAN-9966).
-   */
   mayImport?: (
     marketplace: MarketplaceInfo,
     plugin: PluginInfo,
@@ -89,16 +84,6 @@ export async function loadShareablePluginCatalog(): Promise<ShareablePluginCatal
   }));
 }
 
-/**
- * CAN-9968: the catalog an import of `refs` may select from. It withholds a
- * plugin the strict check `refused` that has no copy here (its Codex half
- * would still match, and a chat would then download it), and a hosted one
- * whose folder is missing. A row listed under another name isn't selected by
- * its own when the plugin listed under that name was refused. The person's own
- * selections read the whole catalog. CAN-10044 rule P1: a row a pinned ref
- * (its key in `pinnedKeys`) names is withheld while it has no copy here, so
- * no later default-branch download stands in for the pin.
- */
 export async function importablePluginCatalog(
   refs: readonly ShareablePluginRef[],
   catalog: ShareablePluginCatalog,
@@ -162,13 +147,6 @@ export async function importablePluginCatalog(
   };
 }
 
-/**
- * The keys of those `refs` not on this computer that an import is known not to
- * install, from the cached `catalog` alone (CAN-9966): one that isn't from
- * GitHub, or one its marketplace here lists with no address to fetch, a folder
- * it doesn't have, or an address that was refused. The marketplace can still
- * change the last three, so they are told, not skipped.
- */
 export function uninstallablePluginRefs(
   refs: readonly ShareablePluginRef[],
   catalog: ShareablePluginCatalog,
@@ -196,7 +174,6 @@ export function uninstallablePluginRefs(
   });
 }
 
-/** The row `name` means in `marketplace`, when it may be selected. */
 function selectableRow(
   catalog: ShareablePluginCatalog,
   marketplace: MarketplaceInfo,
@@ -209,12 +186,6 @@ function selectableRow(
     : undefined;
 }
 
-/**
- * How an import turns someone else's refs into selections (CAN-9968): it
- * records them as shared, matches what may be selected, and records what is
- * under its own name too. `preview` only shows the result, so it records
- * nothing.
- */
 export async function matchSharedImportRefs(
   refs: readonly ShareablePluginRef[],
   {
@@ -223,11 +194,9 @@ export async function matchSharedImportRefs(
     ...options
   }: ShareablePluginResolutionOptions & {
     readonly preview?: boolean;
-    /** Keys of the refs the caller's checked source pins (rule P1). */
     readonly pinnedKeys?: ReadonlySet<string>;
   } = {},
 ): Promise<ShareablePluginMatch[]> {
-  // Some imports pass refs they only checked loosely.
   const valid = refs.flatMap((ref) => {
     try {
       return [normalizeShareablePluginRef(ref)];
@@ -256,13 +225,6 @@ export async function matchSharedImportRefs(
   return matches;
 }
 
-/**
- * CAN-10044 rule B4a: of a workflow's required GitHub plugin defaults, the
- * ones an install may download at their pinned commit: the marketplace is
- * already added here and lists the plugin from an outside source with no
- * copy here. A plugin whose marketplace isn't added or doesn't list it, a
- * hosted row, and a copy already here (kept as it is) are left as today.
- */
 export async function refsNeedingPinnedInstall(
   refs: readonly ShareablePluginRef[],
   catalog: ShareablePluginCatalog,
@@ -292,20 +254,12 @@ export async function refsNeedingPinnedInstall(
   return needed;
 }
 
-/** CAN-10131: one required workflow plugin this computer doesn't have. */
 export interface RequiredPluginMissingHere {
   readonly pluginName: string;
-  /** The normalized `owner/repo`, or undefined when it isn't one. */
   readonly marketplace: string | undefined;
   readonly marketplaceAdded: boolean;
 }
 
-/**
- * CAN-10131 rule R2: of a workflow's required GitHub plugin defaults, the
- * ones the enable check's matcher finds no copy of here, once each, and
- * whether their marketplace is added. A plugin listed twice (as `plugin` and
- * `claude_plugin`, or in two collections) counts once.
- */
 export function requiredPluginsMissingHere(
   refs: readonly ShareablePluginRef[],
   catalog: ShareablePluginCatalog,
@@ -338,11 +292,6 @@ export function requiredPluginsMissingHere(
   return missing;
 }
 
-/**
- * CAN-10131: the plugin catalog R2 reads, strictly. A marketplace read that
- * fails throws, as the enable check's own catalog does, so a failed read is
- * never taken for "nothing is installed".
- */
 export async function loadStrictPluginCatalog(): Promise<ShareablePluginCatalog> {
   const result = await loadMarketplaces();
   if (!result.success || !result.data)
@@ -622,7 +571,6 @@ function toClaudePluginRef(
   };
 }
 
-/** The shareable ref an installed skill travels as, or none for a local one. */
 export function portableSkillRef(
   ref: { sourceId: string; skillName: string },
   catalog: ShareablePluginCatalog,
@@ -644,7 +592,6 @@ export function portableSkillRef(
   }
 }
 
-/** The shareable ref an installed plugin travels as, or none for a local one. */
 export function portablePluginRef(
   ref: { marketplaceId: string; pluginName: string },
   catalog: ShareablePluginCatalog,

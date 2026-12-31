@@ -12,7 +12,6 @@ import type {
 } from '@canopy/protocol/ledger-view';
 import { thrownResult } from './ledger-view-results';
 
-/** The statuses a task can still be worked in. */
 export const LEDGER_OPEN_TASK_STATUSES: readonly LedgerStatus[] = [
   'TODO',
   'IN_PROGRESS',
@@ -21,15 +20,11 @@ export const LEDGER_OPEN_TASK_STATUSES: readonly LedgerStatus[] = [
 ];
 
 const PAGE_LIMIT = 100;
-/** Pages of a nested entry's tree read before its count becomes a bound. */
 const TREE_PAGE_LIMIT = 20;
-/** Ancestors climbed to find a nested entry's top-level entry. */
 const ANCESTOR_LIMIT = 20;
 
-/** How many entries under an entry are still open, at any depth. */
 export interface LedgerOpenDescendants {
   readonly count: number;
-  /** More may be open than were counted. */
   readonly lowerBound: boolean;
 }
 
@@ -39,12 +34,6 @@ const UNCHECKED = {
   message: "Couldn't check this entry's open tasks.",
 } as const;
 
-/**
- * Counts the open entries under one entry, at any depth, including those under
- * closed tasks. A root search only matches the top of a tree, so a nested
- * entry (one with `parentEntryId`) first climbs to its top-level entry, then
- * reads that whole tree and counts below the entry.
- */
 export async function readLedgerOpenDescendants(
   client: Pick<LedgerClient, 'searchEntries' | 'getEntry'>,
   scope: LedgerViewScope,
@@ -67,8 +56,6 @@ export async function readLedgerOpenDescendants(
       limit: PAGE_LIMIT,
     });
     if (result.status !== 'ok') return result;
-    // A root search includes the root itself; a further page proves at least
-    // one open entry beneath it.
     const counted = result.value.entries.filter(
       (entry) => entry.entryId !== entryId,
     ).length;
@@ -133,7 +120,6 @@ export async function readLedgerOpenDescendants(
       below.push(child.entryId);
     }
   }
-  // Never report "nothing open" for a tree that wasn't read to the end.
   if (!complete && count === 0) return UNCHECKED;
   return { status: 'ok', value: { count, lowerBound: !complete } };
 }

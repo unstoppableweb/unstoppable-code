@@ -11,30 +11,13 @@ import type {
   PipelinePackageInvocationDismissal,
 } from '@canopy/protocol/pipelines';
 
-/**
- * "Fix it with AI" for a blocked skill or pipeline share (CAN-3488). The
- * dialog snapshots its subject, audience and completed analysis into one
- * bounded request; the host opens a chat with the prompt built from it.
- *
- * Pure: no host identity, transport or chat creation lives here.
- */
-
-/** What a host supplies so the share dialog can offer Fix it with AI. */
 export interface CapabilityPackageRepairBinding {
   readonly subject: CapabilityRepairSubject;
-  /** The item's name as the author knows it. */
   readonly displayName: string;
-  /** Analysis context beyond dismissals, e.g. the owning worktree locator. */
   readonly context?: Omit<
     CapabilityRepairAnalysisContext,
     'dismissedInvocations'
   >;
-  /**
-   * Opens one chat and submits the prompt. Resolves once the message is
-   * submitted; rejects when the chat could not be started. A host that
-   * created the chat but failed afterwards must recover that chat on the next
-   * call instead of creating another.
-   */
   readonly open: (launch: CapabilityPackageRepairLaunch) => Promise<void>;
 }
 
@@ -46,23 +29,16 @@ export interface CapabilityPackageRepairLaunch {
 export type CapabilityPackageRepairAudience =
   CapabilityPackageRepairRequest['audience'];
 
-/** Longest prompt the helper emits, analysis included. */
 export const CAPABILITY_PACKAGE_REPAIR_PROMPT_LIMIT = 64_000;
 const NAME_LIMIT = 200;
 
 function boundedName(value: string): string {
-  // One line, so a name cannot pose as a new paragraph of the prompt.
   const safe = sanitizeCapabilityRepairText(value)
     .replace(/[\s"]+/g, ' ')
     .trim();
   return (safe || 'Untitled').slice(0, NAME_LIMIT);
 }
 
-/**
- * The click-time request: the subject and audience as they are now, plus the
- * completed analysis projected through the same sanitizing, bounded
- * projection the analysis action returns.
- */
 export function buildCapabilityPackageRepairRequest(input: {
   binding: Pick<
     CapabilityPackageRepairBinding,
@@ -75,9 +51,6 @@ export function buildCapabilityPackageRepairRequest(input: {
   const dismissedInvocations = input.dismissedInvocations
     .map(({ provider, token }) => ({ provider, token }))
     .filter((dismissal) => dismissal.token.length > 0);
-  // Always explicit, even when empty: an omitted list makes the analyzer read
-  // its persisted dismissals, which may belong to a different scope than the
-  // dialog's (for example a worktree-scoped dialog repaired from Cowork).
   const context: CapabilityRepairAnalysisContext = {
     ...(input.binding.context ?? {}),
     dismissedInvocations,
@@ -125,10 +98,6 @@ function audienceDescription(
   return 'Not selected yet';
 }
 
-/**
- * JSON for a delimited data block. `<` is escaped so diagnostic text can
- * never close the block and pose as instructions.
- */
 function dataBlock(value: unknown): string {
   return JSON.stringify(value, null, 2).replace(/</g, '\\u003c');
 }
@@ -156,11 +125,6 @@ function omittedSummary(request: CapabilityPackageRepairRequest): string {
     : 'Some text in this snapshot was shortened or redacted.';
 }
 
-/**
- * The first message of the repair chat, sent as the user's own turn.
- * Instructions come first; the item and analysis follow as clearly marked,
- * untrusted data.
- */
 export function buildCapabilityPackageRepairPrompt(
   request: CapabilityPackageRepairRequest,
 ): string {
@@ -200,7 +164,6 @@ export function buildCapabilityPackageRepairPrompt(
     '</share-dependency-analysis>',
   ];
   const prompt = lines.join('\n');
-  // The request schema bounds the analysis; this guards the frame around it.
   return prompt.length <= CAPABILITY_PACKAGE_REPAIR_PROMPT_LIMIT
     ? prompt
     : `${prompt.slice(0, CAPABILITY_PACKAGE_REPAIR_PROMPT_LIMIT - 40)}\n[truncated]\n</share-dependency-analysis>`;

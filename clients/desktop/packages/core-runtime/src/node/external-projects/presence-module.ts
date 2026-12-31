@@ -13,18 +13,6 @@ import type { WorkspaceConfigNormalizer } from '../workspace/workspace-config-no
 import { collectExcludedRoots } from './excluded-roots';
 import { detectProviderStorePresenceByProvider } from './provider-presence';
 
-/*
- * `core.workspace.externalProviderPresence.get` (CAN-9912 L6): the bulk
- * project import's provider presence probe, served by core-daemon. Electron
- * main only asks; it no longer reads any provider store.
- */
-
-/**
- * Presence is asked for by every entry point that mounts (the invite host,
- * Home's Getting started module, the onboarding wizard), often at the same
- * moment. One bounded probe every few minutes is plenty: a provider store
- * appearing mid-session is picked up on the next window.
- */
 export const EXTERNAL_PROVIDER_PRESENCE_TTL_MS = 5 * 60 * 1000;
 
 type WorkspaceConfigReader = Pick<
@@ -32,12 +20,6 @@ type WorkspaceConfigReader = Pick<
   'normalizeWorkspaceConfig'
 >;
 
-/**
- * The external folders of attached Cowork projects, read from the W5 index
- * and manifest record images (read only). They are Canopy's own cwd, so a
- * Claude project directory created for one is not evidence of provider use.
- * An unreadable index or manifest names no folder, as main's sidebar read did.
- */
 export function createCoworkExternalFolderReader(options: {
   readonly dataRoot: string;
   readonly normalizer: WorkspaceConfigReader;
@@ -70,23 +52,16 @@ export function createCoworkExternalFolderReader(options: {
 }
 
 export interface ExternalProviderPresenceOptions {
-  /** The daemon's data root; the W5 records live under it. */
   readonly dataRoot: string;
-  /** The app's own data roots: the running one, its secure root and the brand's. */
   readonly ownDataRoots: readonly string[];
-  /** The data roots Canopy's OpenCode session bindings are collected from. */
   readonly ownOpenCodeDataDirs: readonly string[];
-  /** Codex originators of Canopy's own threads (the brand id and `canopy`). */
   readonly ownOriginators: readonly string[];
-  /** False only in an E2E build that opted temp-dir fixtures in. */
   readonly excludeTemporaryRoots: boolean;
   readonly normalizer: WorkspaceConfigReader;
-  /** The environment provider store locations resolve from. */
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly now?: () => number;
 }
 
-/** The memoized probe: one in flight at a time, reused for the TTL. */
 export function createExternalProviderPresenceReader(
   options: ExternalProviderPresenceOptions,
 ): () => Promise<CoreWorkspaceExternalProviderPresence> {

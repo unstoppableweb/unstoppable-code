@@ -17,14 +17,12 @@ export async function shutdownCursorApprovalChecks(): Promise<void> {
   await Promise.allSettled(runs.map((run) => run.done));
 }
 
-/** Local developer surface only. It does not register a general chat harness. */
 export function registerCursorApprovalCheckHandlers(): void {
   const available = (): boolean =>
     !app.isPackaged && hostOperatingSystem() === 'darwin';
   const cancel = async (sender: WebContents): Promise<void> => {
     const run = active.get(sender.id);
     run?.controller.abort();
-    // Run owns error reporting; Stop only waits for its teardown to settle.
     await run?.done.catch(() => {});
   };
   registerIpcHandler<[], boolean>(
@@ -56,7 +54,6 @@ export function registerCursorApprovalCheckHandlers(): void {
       owner.once('render-process-gone', stop);
       owner.once('did-start-navigation', stop);
       const done = (async (): Promise<CursorApprovalCheckResult> => {
-        // Keep the SDK and child-process code off the normal startup path.
         const { runCursorApprovalCheck } =
           await import('../cursor/approval-check');
         return runCursorApprovalCheck({

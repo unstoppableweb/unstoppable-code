@@ -22,28 +22,14 @@ export interface ShareYourConnectorsProps {
   readonly client: AccountOrganizationSettingsClient;
   readonly organizationId: string;
   readonly projectId: string;
-  /** The caller's own connectors the project doesn't hold yet. */
   readonly yours: readonly SharedConnectionOwn[];
   readonly disabled: boolean;
-  /** Opens the organization's sign-in (a same-origin web path). */
   readonly openSignIn: (signInPath: string) => void;
-  /** Reads the project's setup again: the shared connection is in it. */
   readonly onShared: () => void;
-  /**
-   * The sign-in state of a connection the project holds, as its setup last
-   * read: `pending` until its sign-in finishes; undefined when not held.
-   */
   readonly connectionStatus: (connectionId: string) => string | undefined;
   readonly logger?: SettingsLogger;
 }
 
-/**
- * "Share with this project" (CAN-6251; spec FR-10): an owner or admin picks
- * one of their own connectors, and the organization connects the same
- * service with a fresh sign-in, added to this project at once. Their own
- * connection is never read, converted or changed, and nothing is shared
- * until they confirm.
- */
 export function ShareYourConnectors({
   client,
   organizationId,
@@ -60,12 +46,6 @@ export function ShareYourConnectors({
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<SettingsFailure | null>(null);
-  /**
-   * The sign-in last opened and its connection, until the project's setup
-   * reads that connection as signed in. The sign-in is offered again in
-   * case the browser blocked it: on web it opens after the connect request,
-   * outside the click.
-   */
   const [sharing, setSharing] = useState<{
     readonly signInPath: string;
     readonly connectionId: string | null;
@@ -76,8 +56,6 @@ export function ShareYourConnectors({
       ? undefined
       : connectionStatus(sharing.connectionId);
 
-  // Done once a read of the setup holds the connection and it isn't waiting
-  // for its sign-in any more.
   useEffect(() => {
     if (status !== undefined && status !== 'pending') setSharing(null);
   }, [status]);
@@ -245,8 +223,6 @@ function YourConnectorRow({
         variant="secondary"
         size="compact"
         disabled={disabled}
-        // The name is masked in replay, so the button is named by the masked
-        // element rather than an aria-label.
         aria-labelledby={`${shareId} ${nameId}`}
         data-testid={`project-setup-share-yours-${connector.serverKey}`}
         onClick={onShare}

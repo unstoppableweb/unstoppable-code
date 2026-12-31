@@ -8,29 +8,6 @@ import type {
   DaemonEgressPolicy,
 } from './egress-policy';
 
-/*
- * CAN-9907: the core daemon's client for unauthenticated GETs to a fixed set
- * of third-party HTTPS hosts (first user: the plugin manifest preview, on
- * api.github.com and raw.githubusercontent.com).
- *
- * - Every request first asks the egress policy port for its automatic call
- *   id; a local-only or self-host daemon refuses before any DNS lookup or
- *   socket.
- * - HTTPS on the default port only, to a host on the client's allowlist,
- *   with no user info in the URL.
- * - Redirects are followed by hand, at most 5, and every hop must pass the
- *   same checks; a redirect off the allowlist or to another scheme is
- *   refused, never followed.
- * - Each hop resolves the host once, refuses it unless every address is
- *   public, and connects only to those addresses (a pinned lookup), so a
- *   rebinding answer cannot reach a private network.
- * - A deadline covers the whole request, redirects included, and the body
- *   is capped while it streams.
- * - It carries no credentials: callers set only `Accept`; there is no header,
- *   token, vault or Cloud account input, so nothing secret can follow a
- *   redirect or reach a log.
- */
-
 export const ALLOWLISTED_HTTPS_MAX_REDIRECTS = 5;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_TIMEOUT_MS = 30_000;
@@ -44,12 +21,10 @@ export interface PinnedAddress {
   readonly family: 4 | 6;
 }
 
-/** A response head and a body stream, from one pinned HTTPS GET. */
 export interface PinnedHttpsResponse {
   readonly status: number;
   readonly headers: IncomingHttpHeaders;
   readonly body: AsyncIterable<Uint8Array>;
-  /** Drops the connection without reading the rest of the body. */
   destroy(): void;
 }
 
@@ -67,37 +42,24 @@ export type HostLookup = (
 export interface AllowlistedHttpsClientOptions {
   readonly policy: DaemonEgressPolicy;
   readonly callId: DaemonAutomaticCallId;
-  /** Exact lowercase hostnames; no wildcards, ports or IP literals. */
   readonly allowedHosts: readonly string[];
   readonly userAgent: string;
-  /** Whole-request deadline, redirects included; capped at 30 s. */
   readonly timeoutMs?: number;
-  /** Test seam: DNS resolution. */
   readonly lookup?: HostLookup;
-  /** Test seam: the pinned HTTPS GET. */
   readonly get?: PinnedHttpsGet;
 }
 
 export interface AllowlistedHttpsRequest {
   readonly url: string;
   readonly accept?: string;
-  /** Body cap; a longer body is `tooLarge`. At most 16 MiB. */
   readonly maxBytes: number;
   readonly signal?: AbortSignal;
-  /**
-   * An `Authorization` value for the request's initial host only: once any
-   * redirect leaves that hostname, the header is permanently dropped for the
-   * rest of the redirect chain. Never logged or returned.
-   */
   readonly authorization?: string;
 }
 
 export type AllowlistedHttpsFailure =
-  /** The build profile turns this call off; nothing was sent. */
   | 'unavailable'
-  /** The URL or a redirect broke the scheme, host, port or hop rules. */
   | 'refused'
-  /** The host resolved to nothing, or to a non-public address. */
   | 'nonPublicAddress'
   | 'tooLarge'
   | 'timeout'
@@ -106,9 +68,7 @@ export type AllowlistedHttpsFailure =
 export type AllowlistedHttpsResult =
   | {
       readonly ok: true;
-      /** Any final, non-redirect status; the caller judges it. */
       readonly status: number;
-      /** The URL that answered, after redirects. */
       readonly url: string;
       readonly headers: IncomingHttpHeaders;
       readonly body: Buffer;
@@ -146,11 +106,6 @@ function checkedTarget(raw: string, allowed: ReadonlySet<string>): URL {
 const defaultLookup: HostLookup = (hostname) =>
   dnsLookup(hostname, { all: true, verbatim: true });
 
-/**
- * Starts `start()` unless `signal` has aborted, then settles with it or
- * rejects as soon as `signal` aborts. The started promise always has a
- * handler, so a late rejection is never unhandled.
- */
 function untilAborted<T>(
   start: () => Promise<T>,
   signal: AbortSignal,
@@ -180,7 +135,6 @@ function untilAborted<T>(
   });
 }
 
-/** A finite, non-negative integer within `max`; anything else is `fallback`. */
 function boundedInteger(value: number, fallback: number, max: number): number {
   return Number.isFinite(value)
     ? Math.min(Math.max(0, Math.floor(value)), max)
@@ -194,7 +148,6 @@ async function publicAddresses(
 ): Promise<PinnedAddress[]> {
   let resolved: readonly { address: string; family: number }[];
   try {
-    // The deadline covers resolution too; a slow resolver cannot outlive it.
     resolved = await untilAborted(() => lookup(hostname), signal);
   } catch {
     throw new RequestFailure('network');
@@ -212,7 +165,6 @@ async function publicAddresses(
   }));
 }
 
-/** The production GET: node:https, connecting only to `addresses`. */
 export const pinnedHttpsGet: PinnedHttpsGet = (
   url,
   addresses,
@@ -237,7 +189,6 @@ export const pinnedHttpsGet: PinnedHttpsGet = (
         headers,
         signal,
         lookup: pinnedLookup,
-        // No pooled socket: each hop connects to its own vetted addresses.
         agent: false,
       },
       (incoming) => {
@@ -299,10 +250,8 @@ export function createAllowlistedHttpsClient(
 
   return {
     async get(request): Promise<AllowlistedHttpsResult> {
-      // The chokepoint: before parsing, DNS or any socket.
       if (!policy.allowsAutomaticDaemonCall(callId))
         return { ok: false, reason: 'unavailable' };
-      // A missing or non-finite cap reads as 0 bytes, never as no cap.
       const maxBytes = boundedInteger(request.maxBytes, 0, MAX_BODY_BYTES);
       const controller = new AbortController();
       let timedOut = false;

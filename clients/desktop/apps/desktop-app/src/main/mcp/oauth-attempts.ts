@@ -4,7 +4,6 @@ import type {
   StartDeviceMcpOAuthResult,
 } from '@canopy/execution-engine/types/mcp-servers';
 
-/** The start deadline gates presentation, never the user's time at the provider. */
 export const MCP_OAUTH_CALLBACK_TTL_MS = 10 * 60_000;
 const MAX_START_MS = 2 * 60_000;
 const MAX_RECEIPTS = 512;
@@ -31,7 +30,6 @@ interface Receipt {
   configurationIsCurrent?: () => Promise<boolean>;
 }
 
-/** Process-local receipts, addressed by the initiating renderer document and a fresh UUID. */
 export class McpOAuthAttempts {
   private readonly receipts = new Map<string, Receipt>();
   constructor(private readonly cancelFlow: (flowId: string) => Promise<void>) {}
@@ -76,7 +74,9 @@ export class McpOAuthAttempts {
       startDeadlineMs: number;
     },
     scopeIsCurrent: () => boolean,
-    run: (attempt: McpOAuthAttempt) => Promise<StartMcpOAuthLoginResponse>,
+    run: (
+      attempt: McpOAuthAttempt,
+    ) => Promise<StartMcpOAuthLoginResponse | { status: 'unavailable' }>,
     configurationIsCurrent?: () => Promise<boolean>,
   ): Promise<StartDeviceMcpOAuthResult> {
     this.prune();
@@ -117,8 +117,6 @@ export class McpOAuthAttempts {
       if (existing.status === 'completed')
         return { status: 'completed', completion: existing.completion };
       if (existing.status !== 'pending') return { status: existing.status };
-      // Discovery/presentation may still be running. Share its actual outcome,
-      // never synthesize a pending URL or extend the admitted start deadline.
       return existing.handoff ?? { status: 'failed' };
     }
     const deadline = request.startDeadlineMs;
@@ -150,8 +148,6 @@ export class McpOAuthAttempts {
     });
     record.handoff = handoff;
     this.receipts.set(key, record);
-    // Comparing record identity also fences late work after an expired queue
-    // entry has been pruned and a retry admitted under the same UUID.
     const isLive = (): boolean =>
       record.status === 'pending' &&
       Date.now() < record.expiresAt &&
@@ -170,7 +166,6 @@ export class McpOAuthAttempts {
           ? { status: 'completed', completion: record.completion }
           : { status: record.status },
       );
-      // Release the authorization URL when a pending flow finishes.
       delete record.handoff;
       delete record.deliver;
     };
@@ -187,12 +182,17 @@ export class McpOAuthAttempts {
       .then(async (result) => {
         await this.refreshReceipt(key, record);
         if (!isLive()) {
+          if (result.status === 'started' && result.flowId)
+            void this.cancelFlow(result.flowId).catch(() => undefined);
           settle('failed');
           return;
         }
         if (result.status === 'completed') {
           record.completion = result.completion;
           settle('completed');
+        } else if (result.status === 'unavailable') {
+          record.deliver?.(result);
+          settle('failed');
         } else record.deliver?.(result);
       })
       .catch(() => settle('failed'));
@@ -231,7 +231,6 @@ export class McpOAuthAttempts {
     const key = this.key(ownerId, attemptId);
     const record = this.receipts.get(key);
     if (!record) {
-      // Cancellation can arrive before admission. Retain it for every valid start deadline.
       if (this.receipts.size >= MAX_RECEIPTS)
         throw new Error('Too many sign-in requests.');
       this.receipts.set(key, {

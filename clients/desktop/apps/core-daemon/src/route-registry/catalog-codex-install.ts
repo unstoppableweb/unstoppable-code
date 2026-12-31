@@ -10,8 +10,6 @@ import {
 import type { CodexInstallHost } from '../codex-install-host';
 import type { PluginMutationQueue } from '../plugin-mutation';
 
-// catalog.ts already lease-binds core.catalog.plugin.mutation. Use that
-// exact admission and peer grant for the holder's provider subcommand.
 export function catalogMutationRoute(
   queue: PluginMutationQueue,
   host: () => CodexInstallHost | undefined,

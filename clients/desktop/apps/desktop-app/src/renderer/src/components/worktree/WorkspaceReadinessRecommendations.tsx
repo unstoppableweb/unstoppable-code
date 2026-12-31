@@ -45,17 +45,7 @@ import {
 interface WorkspaceReadinessRecommendationsProps {
   workspaceId: string;
   worktreeId?: string;
-  /**
-   * Dismiss the host surface. Called when the user opens a launched chat, not
-   * when one is started: launching keeps this surface open so several
-   * recommendations can be fixed in one visit. Resolves whether the surface
-   * closed; the chat opens only once it has.
-   */
   onViewConversation: () => Promise<boolean>;
-  /**
-   * `card` frames the recommendations on their own. `row` is one settings
-   * row whose fixes sit under it, for a page that groups rows in one box.
-   */
   surface?: 'card' | 'row';
 }
 
@@ -71,10 +61,6 @@ export function WorkspaceReadinessRecommendations({
   const [issues, setIssues] = useState<WorkspaceReadinessIssue[]>([]);
   const [launchingKey, setLaunchingKey] = useState<string | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
-  /**
-   * Launched readiness fixes, shared with Home and the Overview and persisted
-   * across restarts. Only launches from this surface's audit target apply.
-   */
   const launchRecords = useWorkspaceReadinessLaunchStore(
     (state) => state.records,
   );
@@ -94,7 +80,6 @@ export function WorkspaceReadinessRecommendations({
     const generation = loadGeneration.current + 1;
     loadGeneration.current = generation;
     setLoadState('loading');
-    // Read the inventory now: a projects update must not restart the audit.
     const launchSnapshot = snapshotWorkspaceReadinessLaunches(
       workspaceId,
       worktreeId,
@@ -149,8 +134,6 @@ export function WorkspaceReadinessRecommendations({
     const key = `${launchTargetKey}:${issue.code === 'recovery-required' ? workspaceReadinessIssueKey(issue) : `${issue.repoId ?? 'project'}:${issue.code}`}`;
     setLaunchingKey(key);
     setLaunchError(null);
-    // Stay open so the remaining recommendations can be started too; the
-    // launch record turns the row into "View conversation".
     const result = await launchWorkspaceReadinessFix(
       workspaceId,
       issue,
@@ -178,7 +161,6 @@ export function WorkspaceReadinessRecommendations({
   const handleView = async (
     launched: WorkspaceReadinessLaunchResolution,
   ): Promise<void> => {
-    // Dismiss first so the chat is not opened behind this surface.
     if (!(await onViewConversation())) return;
     const route = readinessLaunchRoute(launched);
     await navigateToWorkspaceReadinessChat(
@@ -228,8 +210,6 @@ export function WorkspaceReadinessRecommendations({
           </div>
           <div className="flex shrink-0 items-center gap-1.5 text-s fg-secondary">
             {loadState === 'loading' ? (
-              // The count is the value still on its way: its real text,
-              // measured.
               <Skeleton
                 loading
                 label="Checking repository readiness"

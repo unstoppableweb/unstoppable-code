@@ -12,27 +12,21 @@ export type CanonicalTurnState = 'active' | 'inactive' | 'unknown';
 
 export interface CanonicalTurnConfirmation {
   state: CanonicalTurnState;
-  /** The active turn's user-message id when `state` is 'active'. */
   userMessageId?: string;
-  /** Snapshot revision the answer was read at; absent for 'unknown'. */
   revision?: number;
 }
 
-/** Whether one chat's canonical runtime holds a running turn. */
 export function canonicalTurnStateFor(
-  runtime: ChatRuntimeState | undefined,
+  runtime: Pick<ChatRuntimeState, 'status'> | undefined,
 ): Exclude<CanonicalTurnState, 'unknown'> {
   return runtimeRunsTurn(runtime) ? 'active' : 'inactive';
 }
 
 export interface ConfirmCanonicalTurnDeps {
   getState: (request: ChatGetStateRequest) => Promise<ChatStateSnapshot>;
-  /** Revision the renderer has applied for the scope, if any. */
   appliedRevision: (projectId: string, worktreeId: string) => number | null;
   timeoutMs: number;
-  /** The runtime the renderer holds for the chat. */
   cachedRuntime?: (chatId: string) => ChatRuntimeState | undefined;
-  /** Revision-guarded snapshot refresh of a live scope. */
   refresh?: (projectId: string, worktreeId: string) => void;
 }
 
@@ -47,7 +41,6 @@ const defaultDeps = (): ConfirmCanonicalTurnDeps => ({
     chatStoreApi().getState().refreshChatScopeRevisioned(projectId, worktreeId),
 });
 
-// One read per scope at a time; concurrent callers share it.
 const readsInFlight = new Map<string, Promise<ChatStateSnapshot | null>>();
 
 function readScope(
@@ -74,11 +67,6 @@ function readScope(
   return read;
 }
 
-/**
- * An awaited read of one chat's canonical runtime from main. A failed or
- * timed-out read, or one older than what the renderer already applied, is
- * 'unknown' rather than a guess.
- */
 export async function confirmCanonicalTurn(
   target: { projectId: string; worktreeId: string; chatId: string },
   deps: ConfirmCanonicalTurnDeps = defaultDeps(),
@@ -91,8 +79,6 @@ export async function confirmCanonicalTurn(
   }
   const runtime = snapshot.runtimeByChatId[target.chatId];
   const state = canonicalTurnStateFor(runtime);
-  // Main moved past a runtime the renderer still shows (missed revisions):
-  // catch the projection up instead of letting each caller patch around it.
   if (
     applied !== null &&
     snapshot.revision > applied &&

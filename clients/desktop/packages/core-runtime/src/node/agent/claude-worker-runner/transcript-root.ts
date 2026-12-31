@@ -72,10 +72,6 @@ export interface ConfinedTranscriptTarget {
 const { O_RDONLY, O_NOFOLLOW = 0, O_DIRECTORY = 0, O_NONBLOCK = 0 } = fsC;
 const BASE_DIR = O_RDONLY | O_DIRECTORY | O_NONBLOCK;
 const O_PATH_LINUX = 0x200000;
-/**
- * Linux walk ancestors only anchor the next lookup, so O_PATH suffices: it
- * needs search permission on the directory, not read permission.
- */
 export const LINUX_ANCESTOR_DIR_OPEN_FLAGS =
   O_PATH_LINUX | O_DIRECTORY | O_NOFOLLOW;
 const WIN32_DEV_NS = /^[\\/]{2}[?.](?:[\\/]|$)/;
@@ -102,15 +98,10 @@ const tryP = <T, R>(fn: PFn<T>, onE: (e: unknown) => R): Promise<T | R> =>
 const toNull = (): null => null;
 const closeQ = (h: { close(): Promise<void> }): Promise<void | null> =>
   tryP(() => h.close(), toNull);
-/**
- * tryP runs its operation one microtask after the caller's own abort check,
- * so the check is repeated in the same turn as the file-system call.
- */
 const live =
   <T>(sig: AbortSignal | undefined, fn: PFn<T>): PFn<T> =>
   () =>
     sig?.aborted ? fail('not_directory') : fn();
-/** Runs `run` with `h` open; an abort up to the end of close() refuses. */
 async function withOpen<T>(
   h: { close(): Promise<void> },
   sig: AbortSignal | undefined,
@@ -147,7 +138,6 @@ const sameId = (a: StatId, b: StatId): boolean =>
   a.dev === b.dev && a.ino === b.ino && a.birthtimeNs === b.birthtimeNs;
 const trimSep = (s: string, sep: string): string =>
   s.endsWith(sep) ? s.slice(0, -1) : s;
-/** XNU returns EINVAL if O_NOFOLLOW is combined with O_NOFOLLOW_ANY. */
 export const posixDirOpenFlags = (p: 'darwin' | 'linux'): number =>
   BASE_DIR | (p === 'darwin' ? O_NOFOLLOW_ANY_DARWIN : O_NOFOLLOW);
 function normRoot(p: Plat, raw: string): string | null {
@@ -169,7 +159,6 @@ function normRoot(p: Plat, raw: string): string | null {
   if (r && !r.split('\\').every(okWin)) return null;
   return `\\\\${u[1]}\\${u[2]}${r ? `\\${r}` : ''}`;
 }
-/** The root-path normalization pinTranscriptRoot applies (null = refused). */
 export const normalizeTranscriptRootPath = normRoot;
 export const sameRootStat = (p: Pin, st: Stat): boolean =>
   st.isDirectory() && !st.isSymbolicLink() && sameId(p, st)

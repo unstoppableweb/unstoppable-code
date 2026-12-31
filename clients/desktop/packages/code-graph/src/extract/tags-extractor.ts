@@ -30,16 +30,6 @@ export interface ExtractFileInput {
   mtimeNs: string;
   contentHash: string;
   isTestFile: boolean;
-  // Invoked with the parsed tree AND the definitions extracted so far (every
-  // non-file symbol built below; the file symbol itself is always excluded)
-  // after fact extraction, inside the tree's lifetime scope, so a single
-  // parse can serve additional passes (import extraction, rationale-comment
-  // binding) without reparsing the source. The definitions list must be
-  // handed over here rather than read back off the returned `CodeGraphFileFacts`
-  // afterwards: `extractFileFacts` returns only after this hook runs, and the
-  // underlying `Tree` is `.delete()`-d once `withTree`'s scope closes, so any
-  // pass that needs both the tree AND the definitions (e.g. rationale target
-  // binding) has to run synchronously inside this callback.
   onTree?: (tree: Tree, definitions: readonly CodeGraphSymbolRecord[]) => void;
 }
 
@@ -56,6 +46,7 @@ const DEFINITION_KIND_MAP: ReadonlyMap<string, CodeGraphSymbolKind> = new Map([
 
 const REFERENCE_CAPTURES: ReadonlySet<string> = new Set([
   'reference.call',
+  'reference.jsx',
   'reference.class',
   'reference.type',
   'reference.implementation',
@@ -84,8 +75,6 @@ interface RawReference {
 
 function exportStatement(node: Node): Node | null {
   let current = node.parent;
-  // Only wrappers around this declaration can export it. An enclosing
-  // function/class being exported does not export its nested declarations.
   while (current !== null) {
     if (current.type === 'export_statement') return current;
     if (
@@ -197,14 +186,13 @@ export function extractFileFacts(input: ExtractFileInput): CodeGraphFileFacts {
           const line = captureNode.startPosition.row + 1;
           const referenceKey = `${capture} ${name} ${captureNode.startIndex}`;
           if (seenReferences.has(referenceKey)) {
-            continue; // JS + TS queries can both capture the same reference.
+            continue;
           }
           seenReferences.add(referenceKey);
           references.push({ capture, name, line, node: captureNode });
         }
       }
 
-      // Containment: sort so parents precede children, then walk a stack.
       definitions.sort(
         (a, b) =>
           a.node.startIndex - b.node.startIndex ||
@@ -262,6 +250,12 @@ export function extractFileFacts(input: ExtractFileInput): CodeGraphFileFacts {
           stack.pop();
         }
         const parentEntry = stack.length > 0 ? stack[stack.length - 1] : null;
+        if (
+          definition.node.type === 'function_expression' &&
+          definition.node.parent?.type === 'arguments' &&
+          definition.name === parentEntry?.symbol.name
+        )
+          continue;
         const ancestors =
           parentEntry === null
             ? []
@@ -314,7 +308,7 @@ export function extractFileFacts(input: ExtractFileInput): CodeGraphFileFacts {
               ancestors,
             });
           }
-          continue; // JS + TS queries can both match the same definition.
+          continue;
         }
         seenQualifiedNames.add(qualifiedName);
         const symbol: CodeGraphSymbolRecord = {
@@ -415,7 +409,10 @@ export function extractFileFacts(input: ExtractFileInput): CodeGraphFileFacts {
       for (const reference of references) {
         const sourceSymbol = enclosingSymbolForSpan(reference.node);
         const kind =
-          reference.capture === 'reference.call' ? 'CALLS' : 'REFERENCES';
+          reference.capture === 'reference.call' ||
+          reference.capture === 'reference.jsx'
+            ? 'CALLS'
+            : 'REFERENCES';
         edges.push({
           id: edgeRowId({
             repoId: input.repoId,
@@ -446,12 +443,6 @@ export function extractFileFacts(input: ExtractFileInput): CodeGraphFileFacts {
         });
       }
 
-      // Reuse this same parsed tree for any additional passes (e.g. import
-      // extraction, rationale binding) before it is disposed by withTree's
-      // finally block. `symbols` is fully built by this point (fileSymbol at
-      // index 0 followed by every definition), so `symbols.slice(1)` is
-      // exactly "every definition in this file" -- safe to hand out here
-      // since callers only read fields, never mutate this array.
       input.onTree?.(tree, symbols.slice(1));
 
       return {

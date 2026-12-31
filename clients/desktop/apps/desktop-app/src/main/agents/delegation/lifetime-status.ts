@@ -12,7 +12,6 @@ export type LifetimeSnapshot =
       readonly reason: 'invalid_request' | 'scope_unavailable' | 'read_failed';
     };
 
-/** Session memory and one invalidation-fenced cached read per worktree. */
 export class ManagedDelegationLifetimeStatusService {
   private readonly scopes = new Map<string, LifetimeScope>();
   private readonly cache = new Map<
@@ -49,7 +48,6 @@ export class ManagedDelegationLifetimeStatusService {
           } catch {
             snapshot = { kind: 'error', reason: 'read_failed' };
           }
-          // A count/refusal/policy event during I/O supersedes this result.
           if (this.cache.get(key) !== pending)
             return this.getLifetimeStatus(scope);
           if (snapshot.kind !== 'available') return snapshot;
@@ -71,24 +69,11 @@ export class ManagedDelegationLifetimeStatusService {
     return pending;
   }
 
-  /**
-   * Registers a scope whose status is read elsewhere (core-daemon), so a
-   * settings change (`changedAll`) still notifies its viewers to read again.
-   */
   track(scope: LifetimeScope): void {
     this.scopes.set(this.key(scope), {
       projectId: scope.projectId,
       worktreeId: scope.worktreeId,
     });
-  }
-
-  /**
-   * Whether capacity refusals recorded in this process are pending for the
-   * scope. Only this service holds them, so a status read elsewhere would
-   * report none and hide the chat's limit notice.
-   */
-  hasRefusals(scope: LifetimeScope): boolean {
-    return (this.refusals.get(this.key(scope))?.size ?? 0) > 0;
   }
 
   refuse(
@@ -109,7 +94,6 @@ export class ManagedDelegationLifetimeStatusService {
     const value = JSON.stringify(snapshot);
     if (this.observations.get(key) === value) return;
     this.observations.set(key, value);
-    // Restoration is observed even if no UI is currently mounted.
     if (snapshot.kind === 'available' && !snapshot.atLimit)
       this.refusals.delete(key);
     this.changed(scope);
@@ -131,9 +115,7 @@ export class ManagedDelegationLifetimeStatusService {
         for (const listener of Array.from(this.listeners)) {
           try {
             listener(target);
-          } catch {
-            /* An observer cannot affect admission. */
-          }
+          } catch {}
         }
     });
   }

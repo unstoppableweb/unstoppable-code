@@ -18,11 +18,6 @@ function hasDestroyedEvents(
   );
 }
 
-/**
- * The window that shows one approval, as a delivery target (CAN-4129).
- * Attached while the window and its renderer exist. Decides only where and
- * when a card is shown; the chat wait lifecycle's presence decides no-client.
- */
 export function windowClientPresence(
   getWindow: () => SendableBrowserWindow | null,
 ): ApprovalDeliveryPresence {
@@ -43,8 +38,6 @@ export function windowClientPresence(
           signal.removeEventListener('abort', stop);
           resolve();
         };
-        // The event fires inside the window's constructor, before the
-        // caller stores it; check once that turn has finished.
         const onCreated = (): void => {
           queueMicrotask(() => {
             if (attached()) stop();

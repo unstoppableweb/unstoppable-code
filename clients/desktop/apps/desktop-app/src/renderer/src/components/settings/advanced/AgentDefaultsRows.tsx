@@ -68,12 +68,6 @@ const DEFERRED_TOOLS_OPTIONS = DEFERRED_TOOLS_ROW_DESCRIPTORS.map((row) => ({
   testId: row.testId,
 }));
 
-/**
- * Settings › Advanced › Agents: agent settings whose planned homes do not
- * exist yet, so they wait here. Deferred plugin loading belongs in Customize,
- * the worktree summary and its plugins in the Activity panel, and workflow
- * monitoring in workflow settings.
- */
 export function AgentDefaultsRows({
   preferences,
   onChange,

@@ -7,7 +7,6 @@ import { copilotReceiptStorage } from './receipt-storage';
 
 export * from '@canopy/copilot-recipient/runtime';
 
-/** Compatibility composition retains the existing host-owned receipt writer. */
 export function startCopilotRuntime(
   options: CopilotRuntimeOptions,
 ): Promise<OwnedCopilotRuntime> {

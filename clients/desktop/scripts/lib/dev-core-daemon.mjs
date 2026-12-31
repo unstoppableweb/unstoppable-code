@@ -1,16 +1,6 @@
-/**
- * Keeps the development core daemon current for dev runs (GA5, CAN-5540).
- * Unpackaged Electron launches `dist/core-daemon/<name>` through the
- * owned-child addon under `.cache/native-owned-child/<platform>-<arch>/`
- * (`electron-daemon-host.ts`); neither exists until something builds it.
- * `build` mode rebuilds whichever one is missing or no longer matches its
- * source record (scripts/lib/core-daemon-sources.mjs) and refuses when a
- * build fails; `check` mode only reports. `watchDevCoreDaemon` reports
- * inputs edited while dev runs. Only macOS, Windows and Linux (CAN-4966) can
- * launch the daemon, so other hosts build nothing.
- */
 import {
   readCloudBaseUrlForBundle,
+  readLaunchDarklyClientSideIdForBundle,
   readLocalOnlyBuildEnv,
   readSelfHostBuildEnv,
 } from './local-only-build-env.mjs';
@@ -69,8 +59,6 @@ const OWNED_CHILD_NATIVE = join(
 );
 const OWNED_CHILD_SCRIPT = join('scripts', 'build-owned-child.mjs');
 const CORE_DAEMON_SCRIPT = join('scripts', 'build-core-daemon.mjs');
-// A build takes minutes; a lock held past the stale limit is a hung or
-// killed build whose pid was reused, and the wait gives up after that.
 const BUILD_LOCK_GRACE_MS = 30_000;
 const BUILD_LOCK_STALE_MS = 15 * 60_000;
 const BUILD_LOCK_TIMEOUT_MS = 20 * 60_000;
@@ -79,7 +67,6 @@ function daemonReleaseFlavor(env) {
   return env.CANOPY_RELEASE_FLAVOR ?? 'stable';
 }
 
-/** Secure-folder build selection is independent of migration eligibility. */
 export function daemonSecureDirectoryDefines({ brand, env = process.env }) {
   return {
     __CANOPY_DAEMON_DATA_DIR_NAMES__: JSON.stringify(
@@ -92,11 +79,6 @@ export function daemonSecureDirectoryDefines({ brand, env = process.env }) {
   };
 }
 
-/**
- * The Ollama build gate baked into the daemon bundle (CAN-9909): on unless
- * CANOPY_OLLAMA_ENABLED is set to something other than 1/true/yes/on. Keep in
- * step with the `__CANOPY_OLLAMA_ENABLED__` define in build-core-daemon.mjs.
- */
 function readDaemonOllamaEnabled(env = process.env) {
   return env.CANOPY_OLLAMA_ENABLED === undefined
     ? true
@@ -105,7 +87,12 @@ function readDaemonOllamaEnabled(env = process.env) {
       );
 }
 
-/** What a daemon build is for, beyond its inputs. */
+export function readDaemonLaunchDarklyClientSideId(env = process.env) {
+  return env.CANOPY_E2E_BUILD === '1'
+    ? ''
+    : readLaunchDarklyClientSideIdForBundle(env);
+}
+
 export function coreDaemonFacts({
   identity,
   env = process.env,
@@ -116,6 +103,7 @@ export function coreDaemonFacts({
 }) {
   const cloud = readCloudBaseUrlForBundle(env);
   const pin = packageJson?.['cli-node'];
+  const launchDarkly = readDaemonLaunchDarklyClientSideId(env);
   return {
     node,
     platform,
@@ -123,16 +111,19 @@ export function coreDaemonFacts({
     identity: { ...identity },
     releaseFlavor: daemonReleaseFlavor(env),
     secureStorageLayout: 'nested-v1',
-    // Every profile bakes in its Cloud endpoint. In ordinary development
-    // builds fingerprint the input without recording a raw environment URL.
     ...(readLocalOnlyBuildEnv(env) ? { localOnlyBuild: true } : {}),
     ...(readSelfHostBuildEnv(env)
       ? { selfHostBuild: true, cloudOrigin: cloud }
       : cloud
         ? { cloudBaseUrlHash: createHash('sha256').update(cloud).digest('hex') }
         : {}),
-    // CAN-9909: the bundle bakes the Ollama gate into provider platform
-    // support, so turning it off must rebuild. Recorded only when off.
+    ...(launchDarkly
+      ? {
+          launchDarklyHash: createHash('sha256')
+            .update(launchDarkly)
+            .digest('hex'),
+        }
+      : {}),
     ...(readDaemonOllamaEnabled(env) ? {} : { ollamaEnabled: false }),
     ...(platform === 'win32' && arch === 'arm64' && packageJson
       ? {
@@ -163,7 +154,6 @@ function listPipelineFiles(anchorRoot, baseDir, label) {
     .sort();
 }
 
-/** The files the build stages from package `mod`, as checkout paths. */
 function collectRuntimeModuleFiles(root, mod) {
   const pkgDir = join(root, 'node_modules', ...mod.split('/'));
   if (!existsSync(pkgDir)) return [];
@@ -188,9 +178,7 @@ function sanitizeHostMsg(root, message) {
   let real = root;
   try {
     real = realpathSync(root);
-  } catch {
-    // Keep lexical root when realpath is unavailable.
-  }
+  } catch {}
   const prefixes = [
     ...new Set([root, real].flatMap((d) => [d, d.split(sep).join('/')])),
   ]
@@ -209,7 +197,6 @@ function sanitizeHostMsg(root, message) {
   return sanitizeDiagnosticText(out);
 }
 
-/** The non-bundled inputs a host daemon build stages or reads. */
 export function coreDaemonStaticInputs({
   root,
   brandId,
@@ -230,22 +217,15 @@ export function coreDaemonStaticInputs({
           'bundled pipeline sources',
         )
       : []),
-    // The packages the build copies or builds from, as it resolves them.
     ...[...STAGED_RUNTIME_MODULES, 'node-pty'].map((name) =>
       join(root, 'node_modules', name, 'package.json'),
     ),
-    // Staging copies this JavaScript without bundling it. Same-version pnpm
-    // patches must invalidate the daemon even when package.json is unchanged.
     ...filesUnder(join(root, 'node_modules', 'node-pty', 'lib')).filter(
       (path) => path.endsWith('.js') && !path.endsWith('.test.js'),
     ),
-    // The Copilot SDK subset is an input on every host (CAN-10638); the
-    // code-graph packages' files are inputs only on win32-arm64 below.
     ...COPILOT_SDK_RUNTIME_MODULES.flatMap((mod) =>
       collectRuntimeModuleFiles(root, mod),
     ),
-    // Native node-pty rebuilds from binding.gyp, src/, and deps/ on Windows,
-    // stages LICENSE, and copies the code-graph packages' subset.
     ...(platform === 'win32' && arch === 'arm64'
       ? [
           join(root, 'node_modules', 'node-pty', 'binding.gyp'),
@@ -261,7 +241,6 @@ export function coreDaemonStaticInputs({
           ),
         ]
       : []),
-    // Windows host builds also stage the W5 worker's owned-child addon.
     ...(platform === 'win32'
       ? [
           ...native('windows-pipe'),
@@ -283,7 +262,6 @@ function ownedChildInputs(root) {
   ];
 }
 
-/** The unpackaged lookup paths `createElectronDaemonHost` resolves. */
 export function devCoreDaemonPaths({ root, brand, platform, arch }) {
   return {
     executable: resolve(
@@ -302,10 +280,6 @@ export function devCoreDaemonPaths({ root, brand, platform, arch }) {
   };
 }
 
-/**
- * Why the staged files of `modules` no longer match the source record, or
- * null. Content edits already stale the record; this catches added files.
- */
 function runtimeModuleMembershipReason(root, record, modules, label) {
   for (const mod of modules) {
     const prefix = `node_modules/${mod}/`;
@@ -329,11 +303,6 @@ function runtimeModuleMembershipReason(root, record, modules, label) {
   return null;
 }
 
-/**
- * Why the staged files under any of `trees` beside the daemon no longer
- * match its record's companions, or null. The companion hashes catch
- * changed and missing files; this catches added ones.
- */
 function runtimeOutputMembershipReason(root, dir, record, trees) {
   const companionKeys = Object.keys(record?.companions ?? {});
   for (const tree of trees) {
@@ -362,10 +331,6 @@ function runtimeOutputMembershipReason(root, dir, record, trees) {
   return null;
 }
 
-/**
- * The Copilot SDK source subset on every host, and the staged runtime roots
- * beside the daemon except on win32-arm64, whose own check covers them.
- */
 function checkStagedRuntimeFreshness(root, artifactPath, status, outputTrees) {
   if (status.state !== 'fresh') return status;
   let record;
@@ -455,7 +420,6 @@ function checkWin32Arm64RuntimeFreshness(root, artifactPath, status) {
   return outputReason ? stale(outputReason) : status;
 }
 
-/** Both artifacts' states; reads the checkout, never builds. */
 export function inspectDevCoreDaemon({
   root,
   env = process.env,
@@ -517,12 +481,16 @@ function describe(root, status) {
 }
 
 function runNodeScript({ root, script, env }) {
-  const result = spawnSync(process.execPath, [join(root, script)], {
-    cwd: root,
-    env,
-    stdio: 'inherit',
-    windowsHide: true,
-  });
+  const result = spawnSync(
+    process.execPath,
+    ['--single-threaded', join(root, script)],
+    {
+      cwd: root,
+      env,
+      stdio: 'inherit',
+      windowsHide: true,
+    },
+  );
   if (result.error) throw result.error;
   return result.status ?? 1;
 }
@@ -535,10 +503,8 @@ function refuseFailedBuild(label, status) {
   );
 }
 
-// `ps` reports start times to the second.
 const START_TIME_SLACK_MS = 1_000;
 
-/** Running processes on macOS; other hosts report none. */
 export function listHostProcesses(platform = process.platform) {
   if (platform !== 'darwin') return [];
   const result = spawnSync('ps', ['-axww', '-o', 'pid=,lstart=,command='], {
@@ -547,7 +513,6 @@ export function listHostProcesses(platform = process.platform) {
   });
   if (result.status !== 0) return [];
   return result.stdout.split('\n').flatMap((line) => {
-    // `lstart` is fixed-width C-locale text: "Sun Nov  1 06:40:12 2026".
     const match = line.match(
       /^\s*(\d+)\s+(\w{3} \w{3} [ \d]\d \d\d:\d\d:\d\d \d{4})\s+(.+)$/,
     );
@@ -558,11 +523,6 @@ export function listHostProcesses(platform = process.platform) {
   });
 }
 
-/**
- * Daemons still running from `executable` that started before its current
- * build was written: a launcher attaches to them, so they serve older code
- * until they exit.
- */
 export function olderRunningDaemons({ executable, processes }) {
   let builtAtMs;
   try {
@@ -579,29 +539,20 @@ export function olderRunningDaemons({ executable, processes }) {
 
 const DATA_ROOT_SWITCH = ' --data-root ';
 
-/** The launch command before the launcher's switches, or `null` for a non-daemon. */
 function daemonLaunchPrefix(command, name) {
   const end = command.indexOf(DATA_ROOT_SWITCH);
   if (end < 0) return null;
   const prefix = command.slice(0, end);
-  // Launchers pass the executable path, with no extra arguments in dev.
   return basename(prefix) === name ? prefix : null;
 }
 
 const fromExecutable = (command, executable) =>
   command === executable || command.startsWith(`${executable} `);
 
-/**
- * The daemon a launcher for `dataRoot` attaches to: the live process its
- * descriptor (`<data root>/runtime/core.json`, read-only) names, launched for
- * that data root. `null` when none is registered or the descriptor is stale.
- */
 export function registeredDaemon({ dataRoot, processes, name }) {
   let canonical;
   let pid;
   try {
-    // Launchers serve the native realpath (local-authority.ts), which, unlike
-    // the JS one, also restores the on-disk letter case.
     canonical = realpathSync.native(dataRoot);
     ({ pid } = JSON.parse(
       readFileSync(join(canonical, 'runtime', 'core.json'), 'utf8'),
@@ -634,10 +585,6 @@ import(require('node:url').pathToFileURL(file).href).then((paths) => {
   process.stdout.write(JSON.stringify(resolve(mode).path));
 });`;
 
-/**
- * The data root dev Electron serves, from canopy-paths' own resolver (its
- * install-data checks decide between candidates), run through tsx.
- */
 export function resolveDevDataRoot({ root, env = process.env }) {
   const result = spawnSync(
     process.execPath,
@@ -662,11 +609,6 @@ export function resolveDevDataRoot({ root, env = process.env }) {
   return dataRoot;
 }
 
-/**
- * The daemon dev attaches to when another executable runs it, as from
- * another worktree or an installed app sharing the data root. Resolves the
- * data root only when such a daemon runs.
- */
 export function foreignRegisteredDaemon({
   executable,
   processes,
@@ -708,7 +650,6 @@ function warnRunningDaemons({
       `Warning: core daemon ${pid}${dataRoot ? ` (data root ${dataRoot})` : ''} started before ${relative(root, executable)} was last built and still runs the older build. ${advice}`,
     );
   }
-  // Launchers attach to a live compatible daemon without comparing executables.
   let foreign;
   try {
     foreign = foreignRegisteredDaemon({
@@ -735,16 +676,10 @@ function notFresh(state) {
   );
 }
 
-/** One build at a time per checkout; see `ensureDevCoreDaemon`. */
 function buildLockPath(root) {
   return join(root, '.cache', 'dev-core-daemon.lock');
 }
 
-/**
- * `build` mode brings both artifacts up to date before Electron starts and
- * throws when a build fails; `check` mode only reports. Both say why any
- * artifact is not current.
- */
 export function ensureDevCoreDaemon({
   root,
   mode = 'build',
@@ -799,9 +734,6 @@ export function ensureDevCoreDaemon({
     reportOlderDaemons();
     return { built: [] };
   }
-  // Two dev runs (or two test workers) building at once overwrite and
-  // re-sign the same files under each other; the second waits instead, then
-  // builds only what the first left stale.
   const lock = acquireDirectoryLock({
     lockPath: buildLockPath(root),
     timeoutMs: BUILD_LOCK_TIMEOUT_MS,
@@ -814,9 +746,6 @@ export function ensureDevCoreDaemon({
       ),
   });
   try {
-    // Another process may have built between the first look and taking
-    // the lock, with or without this one waiting, so only what is still
-    // stale gets built.
     const toBuild = notFresh(inspect());
     if (toBuild.length === 0) return upToDate();
     return buildPending({
@@ -861,7 +790,6 @@ function buildPending({
       script: isDaemon ? CORE_DAEMON_SCRIPT : OWNED_CHILD_SCRIPT,
     });
     if (exit !== 0) throw refuseFailedBuild(status.label, exit);
-    // A missing artifact is refused below, after every build.
     if (!isDaemon && existsSync(status.path)) {
       const record = writeSourcesRecord({
         root,
@@ -876,8 +804,6 @@ function buildPending({
         );
     }
     built.push(status.label);
-    // CAN-10418: macOS ties each data root's vault key to the ad-hoc
-    // signature of the daemon that created it, so a rebuilt one is refused.
     if (isDaemon && platform === 'darwin')
       warn(
         'Note: this daemon build has a new ad-hoc signature, so profiles whose vault an earlier build created cannot open it (Labs stays "unresolved", for example). See "Daemon rebuilds and the vault" in docs/development-workflow.md.',
@@ -901,15 +827,8 @@ function buildPending({
   return { built };
 }
 
-// Coalesces an editor's save burst into one check.
 const WATCH_DELAY_MS = 300;
 
-/**
- * Watches the directories of both artifacts' recorded inputs while dev runs.
- * The running daemon keeps its build, and Electron restarts reattach to it,
- * so each new reason an artifact is stale is reported once, and again only
- * after the artifact matches its sources and goes stale once more. Returns a handle whose `close` stops it.
- */
 export function watchDevCoreDaemon({
   root,
   env = process.env,
@@ -934,8 +853,6 @@ export function watchDevCoreDaemon({
     return [ownedChild, daemon];
   };
   const initial = inspect();
-  // Reasons already reported per artifact, startup's included, until it
-  // matches its sources again.
   const reported = new Map(
     initial
       .filter((status) => status.state !== 'fresh')
@@ -1004,12 +921,9 @@ export function watchDevCoreDaemon({
         { persistent: false },
         schedule,
       );
-      // A removed directory ends its watcher; the importing file still changes.
       watcher.on('error', () => {});
       watchers.push(watcher);
-    } catch {
-      // A directory gone since the build changes a recorded file elsewhere.
-    }
+    } catch {}
   }
   const resolvedRoot = resolve(root);
   if (
@@ -1028,9 +942,7 @@ export function watchDevCoreDaemon({
       );
       w.on('error', () => {});
       watchers.push(w);
-    } catch {
-      // Same non-fatal handling as recorded-input directories.
-    }
+    } catch {}
   }
   return {
     close() {

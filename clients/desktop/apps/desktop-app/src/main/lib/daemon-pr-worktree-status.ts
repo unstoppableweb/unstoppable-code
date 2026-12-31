@@ -12,17 +12,6 @@ import {
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { getDataDir, isSameDataRoot } from './paths';
 
-/*
- * `github:get-pr-state` on core-daemon (CAN-9912 L6 row 16): reads live
- * read-only pull request status for a worktree through
- * `core.pullRequest.worktreeStatus.read` as the launching desktop's proven
- * peer. Main attaches its ephemeral in-memory PR creation and merge progress
- * feeds in `services/pr-service.ts`.
- *
- * Unavailable daemon: the read rejects. There is no in-process fallback.
- */
-
-/** Every desktop platform routes; nothing here is POSIX-only. */
 export const DAEMON_PR_WORKTREE_STATUS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -31,7 +20,6 @@ export const DAEMON_PR_WORKTREE_STATUS_PLATFORMS: Readonly<
   win32: true,
 };
 
-/** A stalled daemon fails the read after this rather than hanging the UI. */
 export const DAEMON_PR_WORKTREE_STATUS_CALL_TIMEOUT_MS = 60_000;
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -42,9 +30,8 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-export function selectDaemonPrWorktreeStatus(
-  platform: PlatformOperatingSystem | null = hostPlatform(),
-): boolean {
+export function selectDaemonPrWorktreeStatus(): boolean {
+  const platform = hostPlatform();
   return (
     platform !== null &&
     DAEMON_PR_WORKTREE_STATUS_PLATFORMS[platform] &&
@@ -52,7 +39,6 @@ export function selectDaemonPrWorktreeStatus(
   );
 }
 
-/** One owner for every call, so calls share one session. */
 const owner = new AbortController();
 
 function withinBound<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -78,7 +64,6 @@ function withinBound<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-/** Reads a worktree's live PR status on core-daemon; null when unavailable. */
 export function readWorktreePrStatusFromDaemon(
   projectId: string,
   worktreeId: string,

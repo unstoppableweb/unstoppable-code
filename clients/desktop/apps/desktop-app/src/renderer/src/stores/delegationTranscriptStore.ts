@@ -1,21 +1,3 @@
-/**
- * Child transcripts of delegated agent runs whose cards keep them in the
- * parent chat's delegate log (`transcriptStore: 'chat-log-v1'`).
- *
- * Such a card is the run's only row in the committed transcript, so its
- * children and live progress come from here: live snapshots main pushes on
- * `chat:event` (never committed), and, for a run with no live snapshot in
- * this session, the delegate log read once when its card mounts. Live
- * snapshots alternate whole transcripts with patches of changed items
- * (`transcriptMode: 'patch'`), merged here by item id; a patch for a run whose
- * earlier items this window never saw reads the delegate log to fill them in.
- * Active cards in the current chat also read their existing snapshot endpoint
- * once after reconnect; a delegate log contains items, not live card progress.
- *
- * Bounded: the least recently used runs no mounted card holds are forgotten
- * beyond {@link DELEGATION_TRANSCRIPT_RUN_LIMIT}; a card mounted again reads
- * its log.
- */
 import { create } from 'zustand';
 import {
   DELEGATION_TRANSCRIPT_CHAT_LOG,
@@ -23,13 +5,11 @@ import {
   type AgentDelegationTranscript,
   type AgentDelegationTranscriptItem,
 } from '@canopy/protocol/delegation';
-// Type only: the chat store must not load the shared UI package at runtime.
 import type { ManagedDelegationProgress } from '@canopy/ui-app';
 import { isWebCoreScope } from '@/lib/chat-authority';
 
 export const DELEGATION_TRANSCRIPT_RUN_LIMIT = 48;
 
-/** Where a run's card is rendered, and so where its delegate log lives. */
 export interface DelegationTranscriptSource {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -39,27 +19,21 @@ export interface DelegationTranscriptSource {
 }
 
 export interface DelegationRunEntry {
-  /** The newest live snapshot this session (card fields and items). */
   readonly live?: AgentDelegationTranscript;
-  /** Newest stream-backed card progress, never child transcript items. */
   readonly streamProgress?: ManagedDelegationProgress & {
     readonly sequence: number;
     readonly arrivalStamp: number;
   };
-  /** Snapshot endpoint progress, ordered against live frame arrival. */
   readonly streamHydrated?: {
     readonly progress: ManagedDelegationProgress;
     readonly requestArrivalStamp: number;
   };
-  /** Current card fields read once after reconnect, never child-log items. */
   readonly hydrated?: {
     readonly snapshot: AgentDelegationSnapshot;
     readonly revision: number;
   };
   readonly snapshotRequested?: boolean;
-  /** `live` holds only patched items until the delegate log is read. */
   readonly partial?: boolean;
-  /** Items read from the delegate log. */
   readonly logged?: readonly AgentDelegationTranscriptItem[];
   readonly loading?: boolean;
   readonly failed?: boolean;
@@ -67,7 +41,6 @@ export interface DelegationRunEntry {
 
 interface DelegationTranscriptState {
   runs: Readonly<Record<string, DelegationRunEntry>>;
-  /** Least recently used first. */
   order: readonly string[];
   applyLive: (
     target: Pick<
@@ -76,12 +49,10 @@ interface DelegationTranscriptState {
     >,
     transcript: AgentDelegationTranscript,
   ) => void;
-  /** Reads the run's delegate log unless it is known or being read. */
   load: (
     source: DelegationTranscriptSource,
     run: { delegationId: string; runGeneration: number },
   ) => void;
-  /** Bootstraps current card progress without touching archived/history copies. */
   hydrateCurrent: (
     source: DelegationTranscriptSource,
     run: {
@@ -93,10 +64,6 @@ interface DelegationTranscriptState {
   reset: () => void;
 }
 
-/**
- * An archived or standalone-history copy of a chat keeps its own delegate
- * log under the same chat id, so the copy is part of the key.
- */
 export function delegationRunKey(
   source: Pick<
     DelegationTranscriptSource,
@@ -118,7 +85,6 @@ export function delegationRunKey(
   return `${copy}/${source.projectId}/${source.worktreeId}/${source.chatId}/${run.delegationId}:${String(run.runGeneration)}`;
 }
 
-/** `updates` over `base` by item id, in transcript order. */
 function mergeItems(
   base: readonly AgentDelegationTranscriptItem[],
   updates: readonly AgentDelegationTranscriptItem[],
@@ -130,13 +96,8 @@ function mergeItems(
   );
 }
 
-/** Mounted cards per run key: a held run is never evicted. */
 const heldRuns = new Map<string, number>();
 
-/**
- * Same rule as `isStreamBackedDelegation` in `@canopy/ui-app`: an unknown
- * store marker is not a delegate log, so it never reads one.
- */
 function isStreamBackedDelegation(
   transcriptStore: string | undefined,
 ): boolean {
@@ -146,7 +107,6 @@ function isStreamBackedDelegation(
   );
 }
 
-/** Shared arrival order for stream frames and snapshot requests. */
 let arrivalCounter = 0;
 
 function nextArrivalStamp(): number {
@@ -169,7 +129,6 @@ function progressFromSnapshot(
   };
 }
 
-/** Holds a run's entry while a card shows it; returns the release. */
 export function holdDelegationRun(key: string): () => void {
   heldRuns.set(key, (heldRuns.get(key) ?? 0) + 1);
   return () => {
@@ -189,8 +148,6 @@ function touch(
     ...state.runs,
     [key]: entry,
   };
-  // Least recently used first, skipping runs a mounted card shows: more
-  // mounted cards than the limit keep every one of them.
   for (
     let index = 0;
     order.length > DELEGATION_TRANSCRIPT_RUN_LIMIT && index < order.length;
@@ -245,8 +202,6 @@ export const useDelegationTranscriptStore = create<DelegationTranscriptState>(
       set((state) => {
         const entry = state.runs[key];
         const previous = entry?.live;
-        // An equal-sequence whole frame is main's catch-up keyframe for a
-        // window that missed patches and merged later ones over stale items.
         if (
           previous &&
           (previous.sequence > transcript.sequence ||
@@ -260,7 +215,6 @@ export const useDelegationTranscriptStore = create<DelegationTranscriptState>(
             live: transcript,
             partial: false,
           });
-        // A patch carries only changed items (none for a card-only patch).
         const base = previous?.transcript ?? entry?.logged;
         readLog = base === undefined;
         return touch(state, key, {
@@ -276,8 +230,6 @@ export const useDelegationTranscriptStore = create<DelegationTranscriptState>(
     },
     hydrateCurrent: (source, run): void => {
       if (source.archivedContainerId || source.standaloneHistory) return;
-      // A cloud chat's delegates read through the window's transcript reads,
-      // never this computer's delegation service (CAN-7027).
       if (isWebCoreScope(source.projectId)) return;
       const key = delegationRunKey(source, run);
       const streamBacked = isStreamBackedDelegation(run.transcriptStore);
@@ -317,8 +269,6 @@ export const useDelegationTranscriptStore = create<DelegationTranscriptState>(
                 current.streamProgress.arrivalStamp > requestArrivalStamp
               )
                 return state;
-              // Live delivery wins over a read started before it, including
-              // equal revisions whose queue details may have changed.
               if (
                 !current ||
                 (!streamBacked && current.live) ||
@@ -363,8 +313,6 @@ export const useDelegationTranscriptStore = create<DelegationTranscriptState>(
         set((state) => {
           const current = state.runs[key];
           if (current?.live) {
-            // A whole live snapshot that arrived meanwhile is newer than the
-            // log; patched items are newer than their logged versions.
             if (!current.partial || !next.logged)
               return touch(state, key, { ...current, loading: false });
             return touch(state, key, {

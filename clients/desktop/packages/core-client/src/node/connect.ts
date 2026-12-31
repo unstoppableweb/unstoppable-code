@@ -26,19 +26,8 @@ import {
 
 export interface CanopyConnectOptions {
   readonly endpoint: CanopyClientEndpoint;
-  /**
-   * One deadline for connect, authentication, and initialize; defaults to
-   * `CANOPY_CONNECTION_DEFAULTS.connectTimeoutMs`. Setup sends once: a caller
-   * retrying under its own deadline passes the time it has left.
-   */
   readonly timeoutMs?: number;
-  /** Cancels setup. After `connectCanopyClient` succeeds, aborting closes the client. */
   readonly signal?: AbortSignal;
-  /**
-   * Sees each authenticated connection as soon as it opens, before
-   * initialize: a caller budgeting sockets can follow one that setup then
-   * closes (its `transportClosed`) and never hands back.
-   */
   readonly onConnection?: (connection: CanopyFramedConnection) => void;
 }
 
@@ -51,12 +40,9 @@ const SETUP_MESSAGES = {
 function handshakeTimeoutMs(scope: CanopyDeliveryScope): number {
   const remaining = scope.remainingMs();
   scope.check();
-  // +1 ms (capped): the setup timer fires first and destroys the socket; the
-  // transport's own timeout writes a close frame a silent peer never reads.
   return Math.min(remaining + 1, MAX_CANOPY_CONNECT_TIMEOUT_MS);
 }
 
-/** Reads `code` structurally: Node errors may come from another realm (Jest). */
 function socketError(error: unknown): CanopyClientError {
   const { errno } = canopyLaunchDetails(error);
   const details = errno ? { errno } : undefined;
@@ -79,7 +65,6 @@ async function openFramed(
 ): Promise<CanopyFramedConnection> {
   if (endpoint.kind === 'inMemory') return endpoint.connection;
   const socket = createConnection({ path: endpoint.path });
-  // A late error after setup aborts `once` would otherwise be unhandled.
   socket.on('error', ignore);
   try {
     const connected = once(socket, 'connect', { signal: scope.signal });
@@ -109,7 +94,6 @@ function redacted(
 ): CanopyClientError {
   const failure = toCanopyClientError(error);
   if (endpoint.kind === 'inMemory') return failure;
-  // Compared JSON-escaped, so a pipe path's backslashes match too.
   const text = JSON.stringify(failure.payload);
   const leaks = [endpoint.path, endpoint.auth.secret].some(
     (value) =>
@@ -122,7 +106,6 @@ function redacted(
   return new CanopyClientError({
     kind,
     message: 'Connection setup failed.',
-    // `after_refresh` names a resource, which may itself leak.
     retry: retry.kind === 'after_refresh' ? { kind: 'never' } : retry,
   });
 }
@@ -144,7 +127,6 @@ async function setUp<T>(
     scope.check();
     return await scope.guard(run(scope), release);
   } catch (error) {
-    // The connector owns an adopted connection from the call onward.
     if (endpoint.kind === 'inMemory') endpoint.connection.close();
     throw redacted(error, endpoint);
   } finally {
@@ -152,7 +134,6 @@ async function setUp<T>(
   }
 }
 
-/** Connects and authenticates; the returned connection ignores later aborts of `signal`. */
 export function connectCanopyFramedConnection(
   options: CanopyConnectOptions,
 ): Promise<CanopyFramedConnection> {
@@ -163,7 +144,6 @@ export function connectCanopyFramedConnection(
   );
 }
 
-/** Connects, authenticates, and initializes under one deadline; then `signal` closes the client. */
 export function connectCanopyClient<
   Q extends CanopyQueryDefinitionMap,
   I extends CanopyInstructionDefinitionMap = Record<never, never>,
@@ -179,9 +159,7 @@ export function connectCanopyClient<
       const connection = await openFramed(options.endpoint, scope);
       try {
         options.onConnection?.(connection);
-      } catch {
-        // An observer never fails the connection it observes.
-      }
+      } catch {}
       const initializing = createCanopyClient<Q, I, S>({
         ...options,
         connection,

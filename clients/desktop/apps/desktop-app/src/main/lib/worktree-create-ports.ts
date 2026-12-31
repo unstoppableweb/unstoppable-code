@@ -79,28 +79,10 @@ import {
   applyWorktreeCreationReservation,
   applyWorktreeSetupRecord,
 } from './worktree-creation-decision-port';
-import { canonicalizePossiblyMissingPath } from './worktree-registration-removal';
+import { canonicalizePossiblyMissingPath } from '@canopy/core-runtime/node/git/worktree-registration-removal';
 
-/*
- * The desktop host's worktree create ports (CAN-4097 L5-2b), bound per call
- * for the core orchestration in
- * `@canopy/core-runtime/node/worktree/create-orchestration`: the metadata
- * claim, the reserved row, the reservation step and its P0 decision, the
- * create-scoped `worker.git.worktree.add` bridge, and the checkout paths. The
- * service's own branch reads and lifecycle hooks are passed in.
- */
-
-/** A claimed worktree's metadata directory, which only its create removes. */
 export type DesktopWorktreeClaim = MetadataWorktreeClaim;
 
-/** Select a restore identity without confusing a legacy row's missing field with absence. */
-/**
- * CAN-10906: whether `branchName` is local or on origin after a fetch of
- * origin, and whether that fetch refreshed origin. A repository with no
- * origin has nothing to refresh. `reportFailure` makes a failed fetch, or a
- * failed in-flight one this call joins, reach this call instead of being
- * awaited away, while the fetch stays shared and unbounded as before.
- */
 export async function readBranchFactsAfterFetch(
   repoPath: string,
   branchName: string,
@@ -127,7 +109,6 @@ export function selectUnusedRestoredWorktreeUuid(
   return selectUnusedRestoredUuid(offeredUuid, worktrees);
 }
 
-/** The desktop's worktree naming: animal names and its storage paths. */
 function desktopMetadataNaming(workspaceId: string): WorktreeMetadataNaming {
   return {
     workspaceId,
@@ -140,7 +121,6 @@ function desktopMetadataNaming(workspaceId: string): WorktreeMetadataNaming {
         () => getWorktreeDataDir(workspaceId, worktreeId),
       );
       await mkdir(dirname(metadataDir), { recursive: true });
-      // The claim reuses this path: its root can change with the registry.
       return {
         metadataDir,
         claim: (onReserved, captureIdentity) =>
@@ -179,8 +159,6 @@ async function isRegisteredCreationCheckoutPath(
   checkoutPath: string,
 ): Promise<boolean> {
   if (await isRegisteredWorktreePath(repositoryPath, checkoutPath)) return true;
-  // Missing-parent evidence supplements the legacy probe; its unavailability
-  // must not become a new admission refusal.
   const registeredPaths = await listRegisteredWorktreePaths(
     repositoryPath,
   ).catch(() => new Set<string>());
@@ -190,7 +168,6 @@ async function isRegisteredCreationCheckoutPath(
     checkoutPath,
   ).catch(() => checkoutPath);
   for (const registeredPath of Array.from(registeredPaths)) {
-    // A missing checkout can still be registered under a replaced parent.
     const canonicalRegistered = await canonicalizePossiblyMissingPath(
       registeredPath,
     ).catch(() => registeredPath);
@@ -199,10 +176,6 @@ async function isRegisteredCreationCheckoutPath(
   return false;
 }
 
-/**
- * Each member whose folder in the reserved row's recorded checkouts is not
- * its own id, by the rule every reader shares.
- */
 function recordedMemberCheckoutDirs(
   members: readonly MemberCheckoutRepo[],
   worktree: WorktreeData,
@@ -218,25 +191,16 @@ function recordedMemberCheckoutDirs(
 
 export interface WorktreeCreateReservationBinding {
   workspaceId: string;
-  /** A keyed create: reads skip tombstone cleanup and collisions write nothing. */
   keyed: boolean;
-  /** Read the list without tombstone cleanup (keyed or revision-checked). */
   readWithoutRemovalCleanup: boolean;
   boundaryCommit?: W5CommitOptions;
-  /** An archive restore's offered UUID, as the request carried it. */
   restoreWorktreeUuid?: string;
   gitProbe: WorktreeNameGitProbe;
   buildWorktree: (worktreeId: string, displayName: string) => WorktreeData;
   isCandidateUsable?: (displayName: string) => Promise<boolean>;
-  /**
-   * A multi-repo create's members (the list it grouped). The reserved row's
-   * recorded checkouts are published to the workspace registry, so member
-   * folder lookups serve them before the next sidebar read (CAN-8383 item 3).
-   */
   memberRepos?: readonly MemberCheckoutRepo[];
 }
 
-/** The claim, row, reservation step and reservation decision of one create. */
 export function worktreeCreateReservationPorts(
   binding: WorktreeCreateReservationBinding,
 ): WorktreeCreateReservationPorts<
@@ -278,7 +242,6 @@ export function worktreeCreateReservationPorts(
         boundaryCommit ? w5CompositionLocks({ lists: [workspaceId] }) : [],
         reserve,
       ),
-    // Inside a containing commit, only once that commit applies.
     ...(memberRepos
       ? {
           afterReserved: (row: WorktreeData): Promise<void> =>
@@ -296,12 +259,10 @@ export function worktreeCreateReservationPorts(
   });
 }
 
-/** A checkout's host paths: the repository and the checkout Git adds. */
 export interface WorktreeCreateCheckoutPaths {
   readonly target: WorktreeCreateTarget;
   readonly repoPath: string;
   readonly worktreePath: string;
-  /** The path text the shared branch-name probe reads; `repoPath` when absent. */
   readonly branchNameProbeRepoPath?: string;
 }
 
@@ -316,15 +277,8 @@ function sameTarget(
   );
 }
 
-/**
- * The commits this create's adds made their branches at, keyed by
- * repository and branch (`addedBranchCommitKey`): a cancel deletes a branch
- * only while it still points at its add's commit (CAN-10710). `null` is a
- * branch the add made without answering its commit, which a cancel keeps.
- */
 export type AddedBranchCommits = Map<string, string | null>;
 
-/** The `AddedBranchCommits` key of `branchName` in `repoPath`. */
 export function addedBranchCommitKey(
   repoPath: string,
   branchName: string,
@@ -332,15 +286,11 @@ export function addedBranchCommitKey(
   return JSON.stringify([resolve(repoPath), branchName]);
 }
 
-/**
- * The create-scoped add of each bound checkout, at today's paths as its
- * trusted projection. Deferred setup adds at background priority. A branch
- * the add made is recorded in `addedCommits` with its commit (CAN-10710).
- */
 function worktreeCreateCheckouts(
   checkouts: readonly WorktreeCreateCheckoutPaths[],
   backgroundPriority: boolean,
   addedCommits: AddedBranchCommits | undefined,
+  checkoutStartCommits: Map<string, string> | undefined,
 ): {
   paths: (target: WorktreeCreateTarget) => WorktreeCreateCheckoutPaths;
   git: WorktreeCreateGitPort;
@@ -359,7 +309,6 @@ function worktreeCreateCheckouts(
         const { repoPath, worktreePath } = paths(target);
         const added = await addCreatedWorktree(
           {
-            // A multi-repo root's checkout is the worktree's, with no repoId.
             scope: {
               workspaceId: target.workspaceId,
               worktreeId: target.worktreeId,
@@ -382,6 +331,8 @@ function worktreeCreateCheckouts(
             addedBranchCommitKey(repoPath, added.branch),
             added.commit ?? null,
           );
+        if (added.created && added.commit)
+          checkoutStartCommits?.set(worktreePath, added.commit);
         return added.branch;
       },
     },
@@ -390,18 +341,16 @@ function worktreeCreateCheckouts(
 
 export interface SingleRepoWorktreeCreateBinding<Response> {
   checkout: WorktreeCreateCheckoutPaths;
-  /** Deferred setup: Git runs at background priority. */
   deferred: boolean;
   branchFacts: Pick<
     WorktreeCreateBranchFacts,
     'suggestedExists' | 'assertCreatable' | 'reresolveExactBase'
   >;
   lifecycle: WorktreeCreateLifecyclePort<DesktopW5LifecycleTypes, Response>;
-  /** Where the add records the commit it made its branch at (CAN-10710). */
   addedCommits?: AddedBranchCommits;
+  checkoutStartCommits?: Map<string, string>;
 }
 
-/** A single-repository create's setup ports. */
 export function singleRepoWorktreeCreatePorts<Response>(
   binding: SingleRepoWorktreeCreateBinding<Response>,
 ): SingleRepoWorktreeCreatePorts<DesktopW5LifecycleTypes, Response> {
@@ -409,6 +358,7 @@ export function singleRepoWorktreeCreatePorts<Response>(
     [binding.checkout],
     binding.deferred,
     binding.addedCommits,
+    binding.checkoutStartCommits,
   );
   return {
     decisions: { applyReservedWorktreeRecord, applyWorktreeSetupRecord },
@@ -423,7 +373,6 @@ export function singleRepoWorktreeCreatePorts<Response>(
   };
 }
 
-/** A multi-repository root: its repository only when the project has a source. */
 export interface MultiRepoWorktreeCreateRoot {
   readonly target: WorktreeCreateTarget;
   readonly worktreePath: string;
@@ -432,23 +381,16 @@ export interface MultiRepoWorktreeCreateRoot {
 
 export interface MultiRepoWorktreeCreateBinding {
   root: MultiRepoWorktreeCreateRoot;
-  /** Each checkout group's folder, at its owner member's repository. */
   members: readonly WorktreeCreateCheckoutPaths[];
-  /** Deferred setup: Git runs at background priority. */
   deferred: boolean;
   branchFacts: Pick<
     WorktreeCreateBranchFacts,
     'suggestedExists' | 'assertCreatable'
   >;
-  /** Where each add records the commit it made its branch at (CAN-10710). */
   addedCommits?: AddedBranchCommits;
+  checkoutStartCommits?: Map<string, string>;
 }
 
-/**
- * A multi-repository create's host effects for the root and each group's
- * checkout. The root without a source repository is a plain folder: it has
- * paths but no repository, so only its directory ports serve it.
- */
 export function multiRepoWorktreeCreateHostPorts(
   binding: MultiRepoWorktreeCreateBinding,
 ): MultiRepoWorktreeCreateHostPorts<
@@ -469,6 +411,7 @@ export function multiRepoWorktreeCreateHostPorts(
         ],
     binding.deferred,
     binding.addedCommits,
+    binding.checkoutStartCommits,
   );
   const worktreePath = (target: WorktreeCreateTarget): string =>
     sameTarget(target, root.target)

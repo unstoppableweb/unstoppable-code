@@ -34,22 +34,6 @@ import {
   type CoreIntegrationLinearPreviewScopeResult,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * CAN-9907 L0: core-daemon serves `core.integration.get`, `list`,
- * `resource.list` and `resource.get`, which Electron main served in process.
- * The portable handlers run over the daemon's own sources: the GitHub
- * credential's configured state and repository listing (the vault PAT, else
- * the `gh` sign-in while the desktop holds no PAT), the bundled `gh auth
- * status` with the launch allowlist environment, and the Linear vault family
- * for the connection, team keys and issue previews. Main forwards the four
- * queries here and reads none of these sources for them.
- *
- * A Linear copy the desktop's file outran, or one never seeded, reads as no
- * token: the resource reads answer `core.integration.notAuthenticated` and the
- * connection still reads as stored from the legacy generation, so main seeds
- * once and asks again, as Linear issue search does.
- */
-
 export const CORE_INTEGRATION_CONNECTIONS_OPERATIONS: readonly string[] = [
   'core.integration.get',
   'core.integration.list',
@@ -83,7 +67,6 @@ const QUERY_DEFINITIONS = {
   ...CORE_INTEGRATION_LINEAR_PREVIEW_SCOPE_QUERY_DEFINITIONS,
 };
 
-/** The daemon's GitHub listing module, as the reads use it. */
 export interface DaemonIntegrationGitHub {
   describe: CoreIntegrationReadHost['github']['describe'];
   listRepositories(
@@ -92,24 +75,16 @@ export interface DaemonIntegrationGitHub {
 }
 
 export interface DaemonIntegrationLinearSource {
-  /** The Linear family's active authority (the mirror until owned custody). */
   readonly credentials: Pick<VaultFamilyAuthority, 'resolve'> &
     VaultFamilyPresenceSource;
-  /**
-   * The desktop's legacy `linear-token.enc` generation; `null` under owned
-   * custody, where the vault holds the only copy.
-   */
   readonly legacyGeneration: (() => Promise<string | null>) | null;
-  /** The Canopy account the preview scope binds; `''` when signed out. */
   readonly accountId: () => Promise<string>;
   readonly send?: typeof fetch;
-  /** Linear's GraphQL endpoint; `null` refuses every request. */
   readonly endpoint?: string | null;
   readonly isBlockedByEgress?: (endpoint: string) => Promise<boolean>;
   readonly isBlockedByEgressSync?: (endpoint: string) => boolean;
 }
 
-/** The usable Linear token and its admission, or `null`; material zeroed. */
 async function resolveLinearCredential(
   credentials: DaemonIntegrationLinearSource['credentials'],
 ): Promise<LinearPreviewCredential | null> {
@@ -125,19 +100,17 @@ async function resolveLinearCredential(
   }
 }
 
-/** The Linear connection's read port, plus the daemon-served preview scope. */
 export interface DaemonLinearReadPort extends LinearIntegrationReadPort {
   readPreviewScope(): Promise<CoreIntegrationLinearPreviewScopeResult>;
 }
 
-/** The Linear connection's read port over the daemon's vault family. */
-export function createDaemonLinearReadPort(
+export function createDaemonLinearPreviewReader(
   source: DaemonIntegrationLinearSource,
-  reader: LinearReferencePreviewReader = createLinearReferencePreviewReader({
+): LinearReferencePreviewReader {
+  return createLinearReferencePreviewReader({
     resolveCredential: () => resolveLinearCredential(source.credentials),
     resolveAccountId: source.accountId,
     transport: createLinearPreviewTransport(
-      // No endpoint (an unconfigured E2E build) sends nothing anywhere.
       source.endpoint === null
         ? {
             send: source.send ?? globalThis.fetch,
@@ -154,15 +127,20 @@ export function createDaemonLinearReadPort(
             }),
           },
     ),
-  }),
+  });
+}
+
+export function createDaemonLinearReadPort(
+  source: DaemonIntegrationLinearSource,
+  reader: LinearReferencePreviewReader = createDaemonLinearPreviewReader(
+    source,
+  ),
 ): DaemonLinearReadPort {
   return {
     readCredentialState: async () => {
       const presence = await source.credentials.presence();
       if (presence !== 'absent' || source.legacyGeneration === null)
         return presence;
-      // Mirror custody: the desktop's file is the key's authority until the
-      // copy is seeded, so a saved file reads as stored.
       try {
         return (await source.legacyGeneration()) === null ? 'absent' : 'stored';
       } catch {
@@ -191,14 +169,11 @@ export function createDaemonLinearReadPort(
         }
         return { scope: null };
       },
-    // The reader coalesces reads across callers and caches the catalog for
-    // five minutes, so one caller's signal must not abort them.
     readTeamKeys: () => reader.readTeamKeys(),
     readIssue: (request) => reader.readIssue(request),
   };
 }
 
-/** `gh auth status --json hosts` with the launch allowlist environment only. */
 export function createDaemonGitHubCliObserver(
   environment: Readonly<Record<string, string | undefined>>,
   run?: GitHubCliStatusReadHost['runGitHubCliStatus'],

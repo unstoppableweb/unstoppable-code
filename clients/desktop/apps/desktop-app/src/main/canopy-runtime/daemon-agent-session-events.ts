@@ -5,17 +5,31 @@ import {
   buildChatSessionKey,
   getLiveBackgroundTasksForChat,
 } from '@canopy/core-runtime/node/agent/session';
-import { readChatTabsFile } from '../lib/chat-tabs-reader';
-import type { PersistedChatTab } from '@canopy/desktop-shared/types';
+import {
+  desktopChatReader,
+  readChatSnapshot,
+} from '../lib/chat-snapshot-reader';
 import type { WorkerAgentSessionEvent } from '@canopy/protocol/canopy-core';
 import { TELEMETRY_ATTENTION_REASONS_BY_STATE } from '@canopy/protocol/telemetry';
-import { resolveWorkspaceRecordingSnapshot } from '../lib/resolve-workspace-display-name';
+import {
+  resolveWorkspaceRecordingSnapshot,
+  type WorkspaceRecordingSnapshot,
+} from '../lib/resolve-workspace-display-name';
 import { emitSessionEndedBackgroundTaskNotification } from '../lib/session-ended-background-tasks';
-import { recordUsageLimitedChat } from '../lib/usage-limited-chats-registry';
+import {
+  clearUsageLimitedChat,
+  recordUsageLimitedChat,
+} from '../lib/usage-limited-chats-registry';
 import { getExecutionObservabilityIngest } from '../observability/ingest';
 import { getAttentionTracker } from '../services/attention-tracker';
 import { getTelemetrySyncPort } from '../services/telemetry-sync-port';
 import type { ElectronDaemonOwnerClient } from './electron-daemon-owner';
+import {
+  limitedTurnStanding,
+  noteReportedUsageLimit,
+  showUsageLimitNotice,
+  type DaemonUsageLimit,
+} from './daemon-usage-limit-notice';
 
 export const DAEMON_AGENT_SESSION_EVENT_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
@@ -25,32 +39,156 @@ export const DAEMON_AGENT_SESSION_EVENT_PLATFORMS: Readonly<
   win32: true,
 };
 
+const TITLE_READER = desktopChatReader('usage-limit-record');
+const LABEL_READ_TIMEOUT_MS = 5_000;
+const LIMIT_HOLD_MS = 2 * LABEL_READ_TIMEOUT_MS;
+
+async function readUsageLimitLabels(
+  scope: { readonly projectId: string; readonly worktreeId: string },
+  chatId: string,
+): Promise<{
+  workspace: WorkspaceRecordingSnapshot;
+  title?: string;
+  limitStored?: boolean;
+}> {
+  const abandoned = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => {
+      resolve(undefined);
+      abandoned.abort();
+    }, LABEL_READ_TIMEOUT_MS);
+  });
+  const named = resolveWorkspaceRecordingSnapshot(scope.projectId).catch(
+    () => undefined,
+  );
+  const read = async (): Promise<{ title?: string; limitStored: boolean }> => {
+    const { tabs } = await readChatSnapshot(
+      scope,
+      TITLE_READER,
+      chatId,
+      abandoned.signal,
+    );
+    const row = tabs.items.find((item) => item.chatId === chatId);
+    return {
+      title: row?.storedTitle ?? row?.title,
+      limitStored: row?.usageLimit?.dismissed === false,
+    };
+  };
+  const titled = read().catch(() => undefined);
+  try {
+    const [workspace, row] = await Promise.all([
+      Promise.race([named, timeout]),
+      Promise.race([titled, timeout]),
+    ]);
+    return { workspace: workspace ?? { name: '' }, ...row };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+type OtherLogin = (
+  provider: DaemonUsageLimit['provider'],
+  workspaceId: string,
+) => Promise<boolean>;
+
+export async function signedInAccountEmail(
+  provider: DaemonUsageLimit['provider'],
+  projectId?: string,
+  otherLogin?: OtherLogin,
+): Promise<string | undefined> {
+  try {
+    if (projectId !== undefined && (await otherLogin?.(provider, projectId)))
+      return undefined;
+    const { peekProviderAccountIdentity } =
+      await import('../auth/provider-auth-state');
+    return peekProviderAccountIdentity(provider)?.accountEmail;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function recordAndShowUsageLimit(
+  limit: DaemonUsageLimit,
+  otherLogin?: OtherLogin,
+): Promise<void> {
+  const { projectId, worktreeId, chatId, provider, detectedAt } = limit;
+  const [{ workspace, title, limitStored }, accountEmail] = await Promise.all([
+    readUsageLimitLabels({ projectId, worktreeId }, chatId),
+    signedInAccountEmail(provider, projectId, otherLogin),
+  ]);
+  if (limitedTurnStanding(limit) === 'replaced') return;
+  await recordUsageLimitedChat({
+    projectId,
+    worktreeId,
+    chatId,
+    provider,
+    detectedAt,
+    ...(limit.turnId === undefined
+      ? {}
+      : { interruptedUserMessageId: limit.turnId }),
+    ...(accountEmail === undefined
+      ? {}
+      : { usageResumeAccountEmail: accountEmail }),
+    resumeReason: 'usage_limit',
+    resetsAt: limit.resetsAt,
+    workspaceName: workspace.name,
+    workspaceType: workspace.type,
+    chatTitle: title ?? '',
+  });
+  const standing = limitedTurnStanding(limit);
+  if (standing === 'replaced') {
+    await clearUsageLimitedChat(
+      { projectId, worktreeId, chatId },
+      { onlyIfDetectedAt: detectedAt },
+    );
+    return;
+  }
+  if (standing === 'latest' || (limitStored ?? standing === 'unseen'))
+    showUsageLimitNotice(limit);
+}
+
+async function holdFor(work: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      resolve();
+      void work.catch(() =>
+        logMainProcessWarn('[agent-owner] Late usage limit record failed'),
+      );
+    }, ms);
+  });
+  try {
+    await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const MAX_TURN_MESSAGE_IDS = 512;
+const turnMessageIds = new Map<string, string>();
+
 export async function writeDaemonSessionEvent(
   event: WorkerAgentSessionEvent,
+  arrivedAt: number = Date.now(),
+  otherLogin?: OtherLogin,
 ): Promise<void> {
-  if (!event.scope) return; // A turn-bound post always has the daemon's authoritative scope.
-  const { workspaceId: projectId, worktreeId, chatId } = event.scope;
+  if (!event.scope) return;
+  const { workspaceId: projectId, worktreeId, chatId, turnRunId } = event.scope;
   const chat = { projectId, worktreeId, chatId };
-  const readTab = async (): Promise<PersistedChatTab | undefined> => {
-    const file = await readChatTabsFile(projectId, worktreeId, {
-      chatIds: [chatId],
-    });
-    return file.tabs.find((tab) => tab.id === chatId);
-  };
   switch (event.kind) {
     case 'usageLimited': {
-      const workspace = await resolveWorkspaceRecordingSnapshot(projectId);
-      const tab = await readTab().catch(() => undefined);
-      return recordUsageLimitedChat({
+      const turnId = turnMessageIds.get(turnRunId);
+      const limit: DaemonUsageLimit = {
         ...chat,
         provider: event.provider,
-        detectedAt: Date.now(),
-        resumeReason: 'usage_limit',
-        resetsAt: event.resetAtMs ?? undefined,
-        workspaceName: workspace.name,
-        workspaceType: workspace.type,
-        chatTitle: tab?.title ?? '',
-      });
+        detectedAt: arrivedAt,
+        ...(event.resetAtMs === null ? {} : { resetsAt: event.resetAtMs }),
+        ...(turnId === undefined ? {} : { turnId }),
+      };
+      noteReportedUsageLimit(limit);
+      await holdFor(recordAndShowUsageLimit(limit, otherLogin), LIMIT_HOLD_MS);
+      return;
     }
     case 'attention':
       getAttentionTracker().mark({
@@ -86,14 +224,13 @@ export async function writeDaemonSessionEvent(
       return;
     }
     case 'sessionEnded':
+      turnMessageIds.delete(turnRunId);
       for (const task of getLiveBackgroundTasksForChat(
         projectId,
         worktreeId,
         chatId,
       ) ?? [])
         emitSessionEndedBackgroundTaskNotification(chat, task);
-      // Start the upload without holding later events and acknowledgements
-      // behind the shared telemetry upload chain.
       if (event.flushTelemetry)
         void Promise.resolve(
           getTelemetrySyncPort().flushWorktreeNow(projectId, worktreeId),
@@ -102,17 +239,15 @@ export async function writeDaemonSessionEvent(
         );
       return;
     case 'transientRetry':
-      // CAN-9908: the daemon's own retry scheduler ingests its turns'
-      // transient-retry signals (chat-host-transient-retry.ts); feeding them
-      // to main's scheduler too would schedule a second retry.
+      turnMessageIds.delete(turnRunId);
+      turnMessageIds.set(turnRunId, event.turnId);
+      for (const oldest of turnMessageIds.keys())
+        if (turnMessageIds.size > MAX_TURN_MESSAGE_IDS)
+          turnMessageIds.delete(oldest);
       return;
   }
 }
 
-// One reader per proven owner connection. Reattachment is driven by the
-// existing owner-session hook. The next open confirms the preceding writes.
-// The owner may be replaced during an asynchronous write. Serialize replay
-// with that write and forget its watermark when the daemon epoch changes.
 let delivery:
   | { epoch: string; ack?: number; writing?: Promise<void> }
   | undefined;
@@ -120,6 +255,7 @@ const readers = new WeakSet<ElectronDaemonOwnerClient>();
 export async function subscribeDaemonSessionEvents(
   client: ElectronDaemonOwnerClient,
   lifetime: AbortSignal,
+  otherLogin: OtherLogin,
 ): Promise<void> {
   if (
     !DAEMON_AGENT_SESSION_EVENT_PLATFORMS[hostPlatformOperatingSystem()] ||
@@ -128,13 +264,17 @@ export async function subscribeDaemonSessionEvents(
     return;
   readers.add(client);
   const epoch = client.identity.daemonEpoch;
-  if (delivery?.epoch !== epoch) delivery = { epoch };
+  if (delivery?.epoch !== epoch) {
+    delivery = { epoch };
+    turnMessageIds.clear();
+  }
   const state = delivery;
   try {
     while (!client.signal.aborted && !lifetime.aborted) {
       const stream = await client.openStream('worker.agent.session.events', {
         ack: state.ack,
       });
+      let written: Promise<void> | undefined;
       try {
         let complete = false;
         for await (const frame of stream.frames) {
@@ -144,28 +284,24 @@ export async function subscribeDaemonSessionEvents(
             break;
           }
           const { seq, event } = frame.item;
-          // A disconnected owner can leave a partly consumed batch. The hub
-          // replays it from the start until the entire window is confirmed.
-          state.writing = (state.writing ?? Promise.resolve()).then(
-            async () => {
-              if (seq <= (state.ack ?? 0)) return;
-              try {
-                await writeDaemonSessionEvent(event);
-              } catch {
-                // Delivery is an attempted write. Retrying a partial effect can
-                // double-apply it and a poisoned event must not block admission.
-                logMainProcessWarn(
-                  '[agent-owner] Session event writer failed',
-                  { kind: event.kind },
-                );
-              }
-              state.ack = seq;
-            },
-          );
-          await state.writing;
+          const arrivedAt = Date.now();
+          written = (state.writing ?? Promise.resolve()).then(async () => {
+            if (seq <= (state.ack ?? 0)) return;
+            if (client.signal.aborted || lifetime.aborted) return;
+            try {
+              await writeDaemonSessionEvent(event, arrivedAt, otherLogin);
+            } catch {
+              logMainProcessWarn('[agent-owner] Session event writer failed', {
+                kind: event.kind,
+              });
+            }
+            state.ack = seq;
+          });
+          state.writing = written;
         }
         if (!complete) return;
       } finally {
+        await written;
         stream.close();
       }
     }

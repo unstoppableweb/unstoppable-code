@@ -32,12 +32,6 @@ import {
 import { isReadLeaseLost } from '../canopy-runtime/daemon-read-lease';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 
-/*
- * CAN-9912: Electron main's daemon-access client for worktree archive recovery
- * (`core.worktree.recovery.{list,resolve,finish,setAside}`).
- *
- * Daemon admission and desktop W5 effect ownership are independent.
- */
 export const DAEMON_WORKTREE_RECOVERY_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -46,15 +40,8 @@ export const DAEMON_WORKTREE_RECOVERY_PLATFORMS: Readonly<
   win32: true,
 };
 
-/** Default wire deadline for worktree recovery RPCs (ms). */
 export const WORKTREE_RECOVERY_DEADLINE_MS = 30_000;
 
-/**
- * Wire deadline for the reviewed mutations (ms). The desktop effect runs to
- * completion once started (Git cleanup, checkout removal), so a short
- * deadline would report a finished recovery as failed. Matches the daemon's
- * owner-request cap.
- */
 export const WORKTREE_RECOVERY_MUTATION_DEADLINE_MS = 300_000;
 
 function hostPlatform(): PlatformOperatingSystem | null {
@@ -152,7 +139,6 @@ async function runWorktreeRecoveryOnDaemon<Result>(
       getElectronDaemonHealth().noteFallback('worktree_reads', reason);
       throw unavailableWorktreeRecoveryError(operation);
     }
-    // Only the list is a read; a decision whose lease ended may have applied.
     if (
       isLapsedLease(error) ||
       (operation === 'core.worktree.recovery.list' && isReadLeaseLost(error))
@@ -164,26 +150,18 @@ async function runWorktreeRecoveryOnDaemon<Result>(
   }
 }
 
-export interface DaemonWorktreeRecoveryCallOptions {
-  readonly deadlineMs?: number;
-}
-
-/**
- * Lists stranded worktree archive recovery entries via
- * `core.worktree.recovery.list` on `core-daemon`, or null when unavailable in the manifest.
- */
 export async function listWorktreeRecoveryInDaemon(
   params: WorktreeRecoveryListParams,
-  options?: DaemonWorktreeRecoveryCallOptions,
 ): Promise<WorktreeRecoveryListResult | null> {
   if (!selectDaemonWorktreeRecovery()) return null;
-  const deadlineMs = options?.deadlineMs ?? WORKTREE_RECOVERY_DEADLINE_MS;
   const result = await runWorktreeRecoveryOnDaemon(
     'core.worktree.recovery.list',
     (client) =>
       client.query('core.worktree.recovery.list', params, {
         metadata: {
-          deadlineAt: new Date(Date.now() + deadlineMs).toISOString(),
+          deadlineAt: new Date(
+            Date.now() + WORKTREE_RECOVERY_DEADLINE_MS,
+          ).toISOString(),
         },
       }),
   );
@@ -192,17 +170,10 @@ export async function listWorktreeRecoveryInDaemon(
     : WorktreeRecoveryListResultSchema.parse(result);
 }
 
-/**
- * Resolves a reviewed worktree archive recovery entry via
- * `core.worktree.recovery.resolve` on `core-daemon`.
- */
 export async function resolveWorktreeRecoveryInDaemon(
   params: WorktreeRecoveryResolveParams,
-  options?: DaemonWorktreeRecoveryCallOptions,
 ): Promise<WorktreeRecoveryResolveResult> {
   if (!selectDaemonWorktreeRecovery()) throw unavailableWorktreeRecoveryError();
-  const deadlineMs =
-    options?.deadlineMs ?? WORKTREE_RECOVERY_MUTATION_DEADLINE_MS;
   const result = await runWorktreeRecoveryOnDaemon(
     'core.worktree.recovery.resolve',
     async (client) => {
@@ -210,7 +181,7 @@ export async function resolveWorktreeRecoveryInDaemon(
         await import('./worktree-recovery-owner');
       return withPendingRecoveryReview(
         { action: 'owner.worktree.recovery.resolve', params },
-        deadlineMs,
+        WORKTREE_RECOVERY_MUTATION_DEADLINE_MS,
         (deadlineAt) =>
           client.instruction('core.worktree.recovery.resolve', params, {
             metadata: { deadlineAt },
@@ -222,17 +193,10 @@ export async function resolveWorktreeRecoveryInDaemon(
   return WorktreeRecoveryResolveResultSchema.parse(result);
 }
 
-/**
- * Finishes a committed or interrupted worktree archive via
- * `core.worktree.recovery.finish` on `core-daemon`.
- */
 export async function finishWorktreeRecoveryInDaemon(
   params: WorktreeRecoveryFinishParams,
-  options?: DaemonWorktreeRecoveryCallOptions,
 ): Promise<WorktreeRecoveryFinishResult> {
   if (!selectDaemonWorktreeRecovery()) throw unavailableWorktreeRecoveryError();
-  const deadlineMs =
-    options?.deadlineMs ?? WORKTREE_RECOVERY_MUTATION_DEADLINE_MS;
   const result = await runWorktreeRecoveryOnDaemon(
     'core.worktree.recovery.finish',
     async (client) => {
@@ -240,7 +204,7 @@ export async function finishWorktreeRecoveryInDaemon(
         await import('./worktree-recovery-owner');
       return withPendingRecoveryReview(
         { action: 'owner.worktree.recovery.finish', params },
-        deadlineMs,
+        WORKTREE_RECOVERY_MUTATION_DEADLINE_MS,
         (deadlineAt) =>
           client.instruction('core.worktree.recovery.finish', params, {
             metadata: { deadlineAt },
@@ -252,17 +216,10 @@ export async function finishWorktreeRecoveryInDaemon(
   return WorktreeRecoveryFinishResultSchema.parse(result);
 }
 
-/**
- * Sets a reviewed readable worktree archive journal record aside via
- * `core.worktree.recovery.setAside` on `core-daemon`.
- */
 export async function setAsideWorktreeRecoveryInDaemon(
   params: WorktreeRecoverySetAsideParams,
-  options?: DaemonWorktreeRecoveryCallOptions,
 ): Promise<WorktreeRecoverySetAsideResult> {
   if (!selectDaemonWorktreeRecovery()) throw unavailableWorktreeRecoveryError();
-  const deadlineMs =
-    options?.deadlineMs ?? WORKTREE_RECOVERY_MUTATION_DEADLINE_MS;
   const result = await runWorktreeRecoveryOnDaemon(
     'core.worktree.recovery.setAside',
     async (client) => {
@@ -270,7 +227,7 @@ export async function setAsideWorktreeRecoveryInDaemon(
         await import('./worktree-recovery-owner');
       return withPendingRecoveryReview(
         { action: 'owner.worktree.recovery.setAside', params },
-        deadlineMs,
+        WORKTREE_RECOVERY_MUTATION_DEADLINE_MS,
         (deadlineAt) =>
           client.instruction('core.worktree.recovery.setAside', params, {
             metadata: { deadlineAt },

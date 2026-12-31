@@ -25,19 +25,6 @@ import type {
   W5WorkspaceCommandStorage,
 } from './ports';
 
-/*
- * `core.workspace.type.convert` to a single-repo project on the daemon's W5
- * host (CAN-9912, CAN-3819): Electron main's `toSingleRepo` and
- * `recordConversion` (`workspace-type-conversion.ts`), decided here. The
- * admission (the multi-repo project, no worktree rows, a readable manifest, a
- * source repository) reads the stored records before any key is reserved; the
- * source repository's `canopy.json` loses `repos` after the reservation; then
- * the project's index entry and manifest change in one decision. The
- * conversion to multi-repo regenerates the instructions file, which the
- * daemon does not write yet, so it is refused here and stays in Electron main.
- */
-
-/** The caller of a hosted conversion: Electron main's own session. */
 export type WorkspaceTypeConvertSource = 'desktop';
 
 export interface WorkspaceSingleRepoConversionRequest {
@@ -52,9 +39,7 @@ export interface WorkspaceSingleRepoConversionResult {
   kind: 'single_repo';
 }
 
-/** The source repository's `canopy.json`, as desktop-shared reads and writes it. */
 export interface W5CanopyJsonWritePort {
-  /** The parsed file, `null` when missing; throws an invalid one. */
   read(repoPath: string): Promise<Record<string, unknown> | null>;
   write(repoPath: string, file: Record<string, unknown>): Promise<void>;
 }
@@ -67,7 +52,6 @@ export interface WorkspaceSingleRepoConversionHost extends W5WorkspaceCommandHos
   >;
   readWorktrees(workspaceId: string): Promise<WorktreeListRead>;
   storage: W5WorkspaceCommandStorage;
-  /** `getRepoRootFromWorktree` over the daemon's Git reader, else as given. */
   resolveReferenceRepoPath(sourceRepoPath: string): Promise<string>;
   canopyJson: W5CanopyJsonWritePort;
 }
@@ -107,7 +91,6 @@ function isPreEffectRefusal(error: unknown): boolean {
   );
 }
 
-/** The admitted conversion: the project's source repository, as recorded. */
 interface Admitted {
   sourceRepoPath: string;
 }
@@ -119,9 +102,7 @@ export function createWorkspaceSingleRepoConversionCommand(
 ) => Promise<WorkspaceSingleRepoConversionResult> {
   const locks = createW5CompositionLocks(host.paths);
 
-  /** Refuses unless the project provably has no worktree rows. */
   async function assertNoWorktrees(workspaceId: string): Promise<void> {
-    // Every durable row counts, recently removed ones included.
     const worktrees = await host.readWorktrees(workspaceId);
     if (
       worktrees.authority === 'unreadable' ||
@@ -132,10 +113,6 @@ export function createWorkspaceSingleRepoConversionCommand(
       throw refuse('has-worktrees', HAS_WORKTREES_REFUSAL);
   }
 
-  /**
-   * `toSingleRepo`'s admission, in its order, on the stored records, after
-   * the expected revision as Electron checks it first.
-   */
   async function admit(
     workspaceId: string,
     expectedRevision: number | undefined,
@@ -163,15 +140,11 @@ export function createWorkspaceSingleRepoConversionCommand(
         'no-source-repository',
         'Project does not have a source repository',
       );
-    // Stricter than Electron, which would resolve a relative stored path
-    // against its own working directory: the daemon refuses it rather than
-    // read or write a repository relative to its own.
     if (!isAbsolute(sourceRepoPath))
       throw refuse('source-unavailable', RELATIVE_SOURCE_REFUSAL);
     return { sourceRepoPath };
   }
 
-  /** `canopy.json` without `repos`, as `toSingleRepo` writes it. */
   async function stripManifestRepos(
     referenceRepoPath: string,
     beforeEffects: () => void,
@@ -180,9 +153,6 @@ export function createWorkspaceSingleRepoConversionCommand(
     try {
       stored = await host.canopyJson.read(referenceRepoPath);
     } catch (error) {
-      // Nothing is written yet: a typed refusal with the reader's own
-      // message, as Electron's conversion showed it, never "may have
-      // converted".
       throw new CoreLifecycleRefusedError(
         'source-unavailable',
         error instanceof Error && error.message.length > 0
@@ -206,11 +176,6 @@ export function createWorkspaceSingleRepoConversionCommand(
     await host.withCommit(
       {
         ...commit,
-        // The list lock only serializes this host's writers. Fencing its
-        // entry image puts the list in the commit's cross-process file set,
-        // so a worktree another process records after the check below (such
-        // as Electron main's creation, under its own lock) refuses the
-        // decision instead of landing in a single-repo project.
         fenceLockedFiles: true,
         locks: locks({
           index: true,
@@ -286,7 +251,6 @@ export function createWorkspaceSingleRepoConversionCommand(
             const referenceRepoPath = await admitW5Composition(
               attempt,
               async () => {
-                // Again just before the repository file changes.
                 await assertNoWorktrees(workspaceId);
                 const reference =
                   await host.resolveReferenceRepoPath(sourceRepoPath);

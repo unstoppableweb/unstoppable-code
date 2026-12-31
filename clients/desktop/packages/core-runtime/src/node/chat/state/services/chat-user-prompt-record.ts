@@ -6,13 +6,28 @@ import type {
 import { readAutoResumeMetadata } from '@canopy/protocol/remote-control/shell';
 import { chatAgentSent } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import { unionStoredBotModeOrigins } from '@canopy/protocol/bots/bot-mode-origins';
+import { isUnrecordedSender } from './chat-input-bot-origins';
 
-/** The sha256 of a text, as a stored body reference records it. */
 export function textDigest(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
-/** The request fields a stored user prompt is built from. */
+export function shouldCancelSplitRefusedPrompt(
+  messages: readonly PersistedChatMessage[],
+  messageId: string,
+): boolean {
+  const prompt = messages.find(
+    (message) => message.id === messageId && message.role === 'user',
+  );
+  if (!prompt) return false;
+  if (prompt.userMessageSource !== 'hook') return true;
+  const first = messages[0];
+  const banner = first?.role === 'system' ? first.blocks[0]?.type : undefined;
+  return (
+    banner === 'builtin_gh_chat_info' || banner === 'rebase_resolution_info'
+  );
+}
+
 export type UserPromptSource = Pick<
   ChatSendMessageRequest,
   'userMessageId' | 'text'
@@ -24,6 +39,7 @@ export type UserPromptSource = Pick<
       | 'agentSent'
       | 'agentSenderProvenance'
       | 'botModeOrigins'
+      | 'botModeOriginsUnrecorded'
       | 'remoteInput'
       | 'fileReferences'
       | 'attachmentPaths'
@@ -35,36 +51,71 @@ export type UserPromptSource = Pick<
     >
   >;
 
-/**
- * The Bot mode origins an input carried (CAN-10162 C2a), kept on its message
- * for an input without an input-delivery row: an agent's request's set, the
- * set main gives an automation run's native send, and the set of the turn
- * that armed a watcher delivery or a fork's first message (C3). A garbled set is kept
- * as the floor marker, never dropped.
- */
-function agentBotModeOrigins(
-  command: UserPromptSource,
-): Pick<PersistedChatMessage, 'botModeOrigins'> {
+type RowBotRecord = Pick<
+  PersistedChatMessage,
+  'botModeOrigins' | 'botModeOriginsUnrecorded'
+>;
+
+export function rowBotRecord(
+  {
+    agentSenderProvenance: provenance,
+    botModeOriginsUnrecorded,
+  }: {
+    readonly agentSenderProvenance?: unknown;
+    readonly botModeOriginsUnrecorded?: true;
+  },
+  ...stored: readonly unknown[]
+): RowBotRecord {
+  const botModeOrigins = unionStoredBotModeOrigins(
+    typeof provenance === 'object' && provenance !== null
+      ? Reflect.get(provenance, 'botModeOrigins')
+      : undefined,
+    ...stored,
+  );
+  if (botModeOriginsUnrecorded && !botModeOrigins?.length)
+    return { botModeOriginsUnrecorded };
+  if (botModeOrigins !== undefined) return { botModeOrigins };
+  return isUnrecordedSender(provenance)
+    ? { botModeOriginsUnrecorded: true }
+    : {};
+}
+
+export function mergedBotRecord(
+  existing: RowBotRecord,
+  candidate: RowBotRecord,
+): RowBotRecord {
+  const { botModeOrigins } = candidate;
+  if (
+    existing.botModeOriginsUnrecorded &&
+    (botModeOrigins === undefined || botModeOrigins.length === 0)
+  )
+    return { botModeOriginsUnrecorded: true };
+  const union = unionStoredBotModeOrigins(
+    existing.botModeOrigins,
+    botModeOrigins,
+  );
+  if (union !== undefined) return { botModeOrigins: union };
+  return candidate.botModeOriginsUnrecorded
+    ? { botModeOriginsUnrecorded: true }
+    : {};
+}
+
+function agentBotModeOrigins(command: UserPromptSource): RowBotRecord {
   const provenance: unknown =
     'agentSent' in command &&
     chatAgentSent(command.agentSent) &&
     'agentSenderProvenance' in command
       ? command.agentSenderProvenance
       : undefined;
-  const botModeOrigins = unionStoredBotModeOrigins(
-    typeof provenance === 'object' && provenance !== null
-      ? Reflect.get(provenance, 'botModeOrigins')
-      : undefined,
+  return rowBotRecord(
+    {
+      agentSenderProvenance: provenance,
+      botModeOriginsUnrecorded: command.botModeOriginsUnrecorded,
+    },
     'botModeOrigins' in command ? command.botModeOrigins : undefined,
   );
-  return botModeOrigins === undefined ? {} : { botModeOrigins };
 }
 
-/**
- * The one persisted record of a user prompt: every writer (a send, a queue
- * edit, a Bot dispatch) stores the same record for the same request, so a
- * same-id replay can be compared with what the chat shows (CAN-8459).
- */
 export function buildUserMessage(
   command: UserPromptSource,
   timestamp: number,
@@ -75,7 +126,6 @@ export function buildUserMessage(
   return {
     id: command.userMessageId,
     role: 'user',
-    // A message an external MCP agent sent stays the person's own.
     ...(autoResume ? { autoResume } : {}),
     userMessageSource: autoResume
       ? 'auto_resume'

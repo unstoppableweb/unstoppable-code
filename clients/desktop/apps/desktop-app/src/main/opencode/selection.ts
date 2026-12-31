@@ -8,7 +8,7 @@ import {
 } from '../agents/work-owner';
 import { assertOpenCodeModelAvailable } from './connection';
 
-export type OpenCodeSelection =
+type OpenCodeSelection =
   | { kind: 'native'; supportedThinkingLevels: readonly ThinkingLevel[] }
   | {
       kind: 'gateway';
@@ -17,7 +17,6 @@ export type OpenCodeSelection =
       funding: 'ai-credits' | 'org-gateway';
     };
 
-/** Validate a chat's actual funding authority before accepting durable work. */
 export async function assertOpenCodeSelectionAvailable(options: {
   model: string | undefined;
   session: WorkOwnerSession;
@@ -45,8 +44,6 @@ export async function assertOpenCodeSelectionAvailable(options: {
       supportedThinkingLevels: native.supportedThinkingLevels ?? [],
     };
   }
-  // Native selection stays on its existing light path. Managed admission uses
-  // the exact execution authority and disposes its unused local lease.
   const workOwner =
     session.executionContext === undefined
       ? resolveAiCreditsScopeOwner({ kind: 'work', ...session })

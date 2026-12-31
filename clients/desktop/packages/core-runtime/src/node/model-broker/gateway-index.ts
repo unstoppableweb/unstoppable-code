@@ -7,6 +7,10 @@ import type {
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import type { PersonalAiGatewayConfig } from '@canopy/protocol/model-gateway';
 import { gatewayHostname } from '@canopy/protocol/model-gateway/discovery';
+import {
+  orgGatewayModelId,
+  type OwnerGatewayNames,
+} from '@canopy/protocol/model-gateway/owner-model';
 import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 import { normalizeUuid } from '@canopy/protocol/workspace-owner';
 import type { CloudAccountRecord } from '../cloud-account/record';
@@ -16,17 +20,6 @@ import {
   type ModelGatewayOwnerFields,
 } from '../vault/model-gateway-document';
 
-/*
- * CAN-10600 (G-4a-2): the daemon's AI gateway index, ported from main's
- * `desktop-shared/src/lib/org-model-gateway.ts` (core-runtime may not import
- * desktop-shared) onto the daemon account record and device gateway. Same
- * meaning as main's: which gateways each owner has, the owner's gateway
- * requirement, and the organization-gateway model rule of main's catalog
- * (`ai-gateway-model-catalog.ts`). A migration equivalence golden holds the
- * two copies together until main's retires.
- */
-
-/** One switched-on gateway of an owner; `gatewayId` absent names the only one. */
 export interface DaemonModelGatewayRoute {
   readonly gatewayId?: string;
   readonly displayName?: string;
@@ -35,7 +28,6 @@ export interface DaemonModelGatewayRoute {
   readonly models: readonly ModelGatewayModel[];
 }
 
-/** An owner's gateways: the flat fields are its default, `gateways` lists all, the default first. */
 export interface DaemonOrganizationModelGateway {
   readonly organizationName: string;
   readonly displayName?: string;
@@ -64,12 +56,10 @@ export type DaemonModelGatewayRequirement =
       readonly reason: 'account-unavailable' | 'organization-unavailable';
     };
 
-/** The routable Personal gateway, shared by the account and the device. */
 export type DaemonPersonalModelGateway = NonNullable<
   CanopyAccountResponse['personalModelGateway']
 >;
 
-/** The account fields the index reads; null while signed out. */
 export type DaemonModelGatewayAccount = Pick<
   ModelGatewayOwnerFields,
   | 'accountId'
@@ -80,13 +70,10 @@ export type DaemonModelGatewayAccount = Pick<
   | 'personalModelGatewayEnforcementUnavailable'
 > & { readonly modelGatewayEnforcementUnavailable: boolean };
 
-/** The index's account fields from the daemon's Cloud account record. */
 export function daemonModelGatewayAccount(
   record: CloudAccountRecord,
 ): DaemonModelGatewayAccount {
   const owner = modelGatewayOwnerFields(record);
-  // A refresh saves the flag without the malformed gateway it discarded, so
-  // the parsed fields alone would read that Personal requirement as met.
   const personalUnavailable =
     owner.personalModelGatewayEnforcementUnavailable === true ||
     record.entry.personalModelGatewayEnforcementUnavailable === true;
@@ -100,10 +87,8 @@ export function daemonModelGatewayAccount(
   };
 }
 
-/** Personal organizations whose account gateway this computer doesn't use (CAN-7657). */
 export type DaemonModelGatewayDeviceOptOuts = ReadonlySet<string>;
 
-/** The device gateway config, projected as the account response projects a Personal gateway. */
 export function daemonLocalModelGatewayProjection(
   config: PersonalAiGatewayConfig | null | undefined,
   gatewayKind?: AiGatewayKind | null,
@@ -124,11 +109,6 @@ export function daemonLocalModelGatewayProjection(
   return projection;
 }
 
-/**
- * The Personal gateway that routes for this account: its own, or the device
- * gateway while the account names no Personal organization. An opt-out drops
- * only the account's own, and only while it isn't enforced.
- */
 export function effectiveDaemonPersonalModelGateway(
   account: DaemonModelGatewayAccount | null,
   localGateway?: DaemonPersonalModelGateway | null,
@@ -163,7 +143,9 @@ function routeOf(
   >,
 ): DaemonModelGatewayRoute {
   const route: {
-    -readonly [Key in keyof DaemonModelGatewayRoute]: DaemonModelGatewayRoute[Key];
+    -readonly [
+      Key in keyof DaemonModelGatewayRoute
+    ]: DaemonModelGatewayRoute[Key];
   } = { baseUrl: policy.baseUrl, models: policy.models };
   if (policy.gatewayId) route.gatewayId = policy.gatewayId;
   if (policy.displayName) route.displayName = policy.displayName;
@@ -171,7 +153,6 @@ function routeOf(
   return route;
 }
 
-/** One gateway per id, the first winning; an unnamed one only as the default. */
 function organizationRoutes(
   policies: readonly ModelGatewayEnforcedPolicy[],
 ): DaemonModelGatewayRoute[] {
@@ -189,11 +170,6 @@ function organizationRoutes(
   return routes;
 }
 
-/**
- * One organization's entry from one enforced-settings row. A repeated row
- * for the organization keeps what the earlier one held where this one is
- * silent, as main merges them.
- */
 function organizationEntry(
   setting: CanopyOrgEnforcedSettings,
   earlier: DaemonOrganizationModelGateway | undefined,
@@ -233,11 +209,6 @@ function organizationEntry(
   };
 }
 
-/**
- * The account's own Personal gateway list counts only while it starts with
- * the routed default and names no other organization; otherwise (the device
- * gateway, an older server) the default is the only route.
- */
 function personalRoutes(
   account: DaemonModelGatewayAccount | null,
   routed: DaemonPersonalModelGateway,
@@ -252,7 +223,6 @@ function personalRoutes(
   return agrees ? listed.map(routeOf) : [routeOf(routed)];
 }
 
-/** Main's `resolveModelGatewayIndex`, from the daemon's account fields. */
 export function resolveDaemonModelGatewayIndex(
   account: DaemonModelGatewayAccount | null,
   localGateway?: DaemonPersonalModelGateway | null,
@@ -271,7 +241,6 @@ export function resolveDaemonModelGatewayIndex(
     effectiveDaemonPersonalModelGateway(account, localGateway, deviceOptOuts);
   const personalUnavailable =
     account?.personalModelGatewayEnforcementUnavailable === true;
-  // Compared as sent: the parser already matched the two ids normalized.
   if (
     personal !== undefined &&
     personalOrganizationId !== undefined &&
@@ -310,7 +279,6 @@ const enforcedBy = (
     ? { kind: 'enforced', organizationIds }
     : UNRESTRICTED;
 
-/** Main's `gatewayRequirementForOwner`: which gateways may carry the owner's work. */
 export function daemonGatewayRequirementForOwner(
   index: DaemonModelGatewayIndex,
   owner?: WorkOwner,
@@ -339,7 +307,6 @@ export function daemonGatewayRequirementForOwner(
       organizationId !== null && gateway?.enforced ? [organizationId] : [],
     );
   }
-  // No owner: every organization but the Personal one counts.
   const others = [...index.byOrganization].filter(
     ([organizationId]) => organizationId !== index.personalOrganizationId,
   );
@@ -352,7 +319,6 @@ export function daemonGatewayRequirementForOwner(
   );
 }
 
-/** The owner's gateway with this id; absent names the default. */
 export function findDaemonOwnerGateway(
   gateway: DaemonOrganizationModelGateway | undefined,
   gatewayId: string | undefined,
@@ -361,7 +327,6 @@ export function findDaemonOwnerGateway(
   return gateway?.gateways.find((route) => route.gatewayId === gatewayId);
 }
 
-/** Whether two routes name the same gateway at the same URL. */
 export function isSameDaemonGatewayRoute(
   left: DaemonModelGatewayRoute,
   right: DaemonModelGatewayRoute,
@@ -369,9 +334,7 @@ export function isSameDaemonGatewayRoute(
   return left.gatewayId === right.gatewayId && left.baseUrl === right.baseUrl;
 }
 
-/** One organization-gateway model as main's catalog lists it. */
 export interface DaemonGatewayModel {
-  /** `<id>@<organizationId>`. */
   readonly modelId: string;
   readonly organizationId: string;
   readonly route: DaemonModelGatewayRoute;
@@ -379,11 +342,9 @@ export interface DaemonGatewayModel {
   readonly promptCachePassthrough: boolean;
 }
 
-/** Ollama ids stay local; main's catalog never routes them to a gateway. */
 const isGatewayCatalogModel = (model: ModelGatewayModel): boolean =>
   !model.id.startsWith('ollama-');
 
-/** Every routable gateway, by organization id, each in its owner's order. */
 function catalogRoutes(index: DaemonModelGatewayIndex): Array<{
   readonly organizationId: string;
   readonly gateway: DaemonOrganizationModelGateway;
@@ -399,18 +360,13 @@ function catalogRoutes(index: DaemonModelGatewayIndex): Array<{
     );
 }
 
-/**
- * Main's catalog rule over the index: each switched-on gateway's models as
- * `<id>@<orgId>`, Ollama ids skipped, the first gateway of an organization
- * keeping an id that another of its gateways repeats.
- */
 export function listDaemonGatewayModels(
   index: DaemonModelGatewayIndex,
 ): DaemonGatewayModel[] {
   const listed = new Map<string, DaemonGatewayModel>();
   for (const { organizationId, gateway, route } of catalogRoutes(index))
     for (const model of route.models.filter(isGatewayCatalogModel)) {
-      const modelId = `${model.id}@${organizationId}`;
+      const modelId = orgGatewayModelId(model.id, organizationId);
       if (listed.has(modelId)) continue;
       listed.set(modelId, {
         modelId,
@@ -423,12 +379,6 @@ export function listDaemonGatewayModels(
   return [...listed.values()];
 }
 
-/**
- * The gateway model a selection names: `<id>@<orgId>`, or a bare id saved
- * before that rule, which resolves only while exactly one gateway lists it
- * and nothing else (`isReserved`: a hosted or package model, an alias) owns
- * it, as main's catalog aliases it.
- */
 export function resolveDaemonGatewayModel(
   index: DaemonModelGatewayIndex,
   modelId: string,
@@ -445,15 +395,29 @@ export function resolveDaemonGatewayModel(
   const [organizationId] = listing;
   if (listing.length !== 1 || organizationId === undefined) return undefined;
   return models.find(
-    (candidate) => candidate.modelId === `${modelId}@${organizationId}`,
+    (candidate) =>
+      candidate.modelId === orgGatewayModelId(modelId, organizationId),
   );
 }
 
-/**
- * Main's `isOrgGatewayRouteUsableByOwner`: a gateway model runs only for its
- * own organization's work, or for Personal work on the Personal gateway.
- * Any other model, or no owner, is not this rule's to refuse.
- */
+export function daemonOwnerGatewayNames(
+  index: DaemonModelGatewayIndex,
+  reserved: (modelId: string) => string | undefined,
+): OwnerGatewayNames {
+  const listed = new Set(
+    listDaemonGatewayModels(index).map(({ modelId }) => modelId),
+  );
+  return {
+    known: (modelId) =>
+      reserved(modelId) ?? resolveDaemonGatewayModel(index, modelId)?.modelId,
+    listed: (modelId, organizationId) => {
+      const scoped = orgGatewayModelId(modelId, organizationId);
+      return listed.has(scoped) ? scoped : undefined;
+    },
+    personalOrganizationId: normalizeUuid(index.personalOrganizationId),
+  };
+}
+
 export function isDaemonGatewayModelUsableByOwner(
   index: DaemonModelGatewayIndex,
   modelId: string | undefined,

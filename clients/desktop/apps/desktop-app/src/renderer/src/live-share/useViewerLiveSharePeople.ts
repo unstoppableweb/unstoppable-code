@@ -8,19 +8,11 @@ import { useEffect, useMemo, useState } from 'react';
 
 const NONE: readonly LiveSharePerson[] = [];
 
-/**
- * The people a viewer's bubbles name (CAN-10562). The host's hello names
- * people by key, never by email; each message carries the email its author
- * was recorded under, so the authors here are matched by hashing that email
- * with the share's id. Only people who wrote in this chat are named, and
- * nobody's email comes from the hello.
- */
 export function useViewerLiveSharePeople(
   shareId: string | undefined,
   people: readonly LiveShareKeyedPerson[],
   comments: readonly LiveShareComment[],
 ): readonly LiveSharePerson[] {
-  // The distinct authors, stable while only the messages change.
   const authorsKey = useMemo(
     () =>
       [...new Set(comments.map((comment) => comment.authorName))]

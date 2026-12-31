@@ -33,7 +33,6 @@ export interface DaemonFeatureFlagHandlers {
   >;
 }
 
-// Same text as the core view: the evaluator's own error can name host paths.
 const EVALUATOR_ERROR = 'The feature flag evaluator reported an error.';
 
 function holdsDesktopGrant(caller: CanopyCallerDescriptor): boolean {
@@ -60,16 +59,9 @@ function evaluatorClosed(): CanopyOperationError {
   });
 }
 
-/**
- * `core.featureFlag.*` on core-daemon (CAN-9905). The core view (CAN-4181
- * handlers) serves every reader; the `desktop` scope and the three
- * instructions serve only callers holding `core.featureFlag.desktop`, which
- * core-daemon grants to the launching desktop's proven peer alone. The
- * instruction grant is also checked by the dispatcher; the scope check is
- * here because the read grant admits the call.
- */
 export function createDaemonFeatureFlagHandlers(
   evaluator: FeatureFlagEvaluator,
+  onDesktopPresence?: (attached: boolean) => void,
 ): DaemonFeatureFlagHandlers {
   const core = createCoreFeatureFlagHandlers({
     snapshot: () => evaluator.getSnapshot(),
@@ -79,6 +71,10 @@ export function createDaemonFeatureFlagHandlers(
   const desktopEpoch = crypto.randomUUID();
   let desktopSequence = 0;
   const desktopListeners = new Set<(state: FeatureFlagDesktopState) => void>();
+  const detach = (listener: (state: FeatureFlagDesktopState) => void): void => {
+    if (desktopListeners.delete(listener) && desktopListeners.size === 0)
+      onDesktopPresence?.(false);
+  };
   evaluator.onDesktopStateChanged(() => {
     desktopSequence += 1;
     const state = evaluator.getDesktopState();
@@ -143,7 +139,6 @@ export function createDaemonFeatureFlagHandlers(
           return core.streams['core.featureFlag.events'](params, context, sink);
         if (!holdsDesktopGrant(context.caller))
           return Promise.reject(desktopScopeRefused());
-        // Every event is the whole state, so the desktop scope never resumes.
         if (params.cursor)
           return Promise.reject(
             new CanopyOperationError({
@@ -152,8 +147,6 @@ export function createDaemonFeatureFlagHandlers(
               retry: { kind: 'never' },
             }),
           );
-        // Every event carries the whole state, so a reopened stream needs no
-        // history: it always opens on the current state.
         let open = true;
         const emit = (state: FeatureFlagDesktopState): void => {
           if (!open) return;
@@ -164,15 +157,16 @@ export function createDaemonFeatureFlagHandlers(
             ) === null
           ) {
             open = false;
-            desktopListeners.delete(emit);
+            detach(emit);
           }
         };
         desktopListeners.add(emit);
+        if (desktopListeners.size === 1) onDesktopPresence?.(true);
         emit(evaluator.getDesktopState());
         if (!open) return Promise.resolve();
         return Promise.resolve(() => {
           open = false;
-          desktopListeners.delete(emit);
+          detach(emit);
         });
       },
     },

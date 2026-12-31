@@ -42,40 +42,27 @@ import {
 
 export interface GatewayModelBrowserProps {
   readonly models: readonly ModelGatewayModel[];
-  /** Model IDs that are on. */
   readonly selected: ReadonlySet<string>;
-  /** The preset's suggested gateway IDs, in its order; none for custom. */
   readonly suggestedIds?: readonly string[];
-  /**
-   * Gateway IDs the gateway marked as open-weight. The Open weights filter
-   * shows only when the gateway marked at least one.
-   */
   readonly openWeightIds?: ReadonlySet<string>;
-  /** Saved models that count against `limit` but aren't rows here. */
   readonly reservedCount?: number;
   readonly limit: number;
-  /** Shown in the attention tone once the limit is reached. */
   readonly capHint: string;
   readonly disabled: boolean;
   readonly onToggle: (id: string) => void;
-  /** Opens the add form with this gateway ID filled in. */
   readonly onAddManually: (gatewayId: string) => void;
   readonly layout: 'page' | 'dialog';
-  /** Focus the search once mounted, as Connect succeeds. */
   readonly autoFocus?: boolean;
 }
 
-// One two-line row (name over ID) plus the hairline above it.
 const OPTION_HEIGHT_PX = 55;
 const HEADER_HEIGHT_PX = 28;
 const LIST_HEIGHT_PX = { page: 360, dialog: 300 } as const;
 const ROW_SELECTOR = 'input[type="checkbox"]';
-// Stable defaults, so the memoized view isn't rebuilt on every render.
 const NO_SUGGESTIONS: readonly string[] = [];
 const NO_SELECTION: ReadonlySet<string> = new Set();
 const NO_OPEN_WEIGHTS: ReadonlySet<string> = new Set();
 
-/** The last group header at or above the first row in view, or null. */
 function stickyIndexFor(
   stickyIndexes: readonly number[],
   startIndex: number,
@@ -88,12 +75,6 @@ function stickyIndexFor(
   return sticky;
 }
 
-/**
- * Every model a gateway lists, browsable at 500+ rows: a search pinned
- * above a virtualized list of checkboxes, filters, and provider groups whose header
- * sticks while its rows scroll. Nothing is paged away; search, filters and
- * groups make the whole catalog reachable.
- */
 export const GatewayModelBrowser = forwardRef<
   HTMLInputElement,
   GatewayModelBrowserProps
@@ -118,8 +99,6 @@ export const GatewayModelBrowser = forwardRef<
   const [query, setQuery] = useState('');
   const deferredQuery = useDeferredValue(query);
   const [filter, setFilter] = useState<GatewayModelFilter>('all');
-  // The last focused option, by key: an index would point at another row
-  // once a search or filter changes the list.
   const [activeKey, setActiveKey] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const pendingFocusRef = useRef<number | null>(null);
@@ -129,10 +108,7 @@ export const GatewayModelBrowser = forwardRef<
     [models, openWeightIds],
   );
   const hasOpenWeights = openWeightIds.size > 0;
-  // A refresh that no longer reports open weights can't strand the filter.
   const shownFilter = filter === 'open' && !hasOpenWeights ? 'all' : filter;
-  // Only the On filter reads the selection, so a toggle elsewhere doesn't
-  // regroup the catalog.
   const viewSelected = shownFilter === 'on' ? selected : NO_SELECTION;
   const { items, optionCount } = useMemo(
     () =>
@@ -151,7 +127,6 @@ export const GatewayModelBrowser = forwardRef<
   );
   const enabledCount = selectedCount + reservedCount;
   const atCapacity = enabledCount >= limit;
-  // A query of separators only (`-`) folds away and isn't a search.
   const searching = foldGatewayQuery(deferredQuery).tokens.length > 0;
 
   const stickyIndexes = useMemo(
@@ -179,14 +154,10 @@ export const GatewayModelBrowser = forwardRef<
     initialRect: { width: 0, height: LIST_HEIGHT_PX[layout] },
   });
 
-  // A search or filter change can drop the pending row for good, so it
-  // never steals focus later.
   useLayoutEffect(() => {
     pendingFocusRef.current = null;
   }, [items]);
 
-  // Focus follows a key press once its row has rendered: `scrollToIndex`
-  // runs first, so focus never lands on a row the virtualizer dropped.
   useLayoutEffect(() => {
     const pending = pendingFocusRef.current;
     if (pending === null) return;
@@ -207,7 +178,6 @@ export const GatewayModelBrowser = forwardRef<
     setActiveKey(items[at]?.key ?? null);
     pendingFocusRef.current = at;
     virtualizer.scrollToIndex(at);
-    // Already rendered rows take focus now; others when they render.
     const row = scrollRef.current?.querySelector<HTMLElement>(
       `[data-index="${at}"] ${ROW_SELECTOR}`,
     );
@@ -252,10 +222,7 @@ export const GatewayModelBrowser = forwardRef<
     activeAt !== -1
       ? activeAt
       : items.findIndex((item) => item.kind === 'option');
-  // The virtualizer drops far-off rows; keep the tab stop on a rendered
-  // option so Tab still reaches the list after a scroll.
   const renderedRows = virtualizer.getVirtualItems();
-  // `range` is the one `rangeExtractor` just saw.
   const activeSticky = virtualizer.range
     ? stickyIndexFor(stickyIndexes, virtualizer.range.startIndex)
     : null;
@@ -281,7 +248,6 @@ export const GatewayModelBrowser = forwardRef<
 
   const renderItem = (item: GatewayModelListItem, at: number): JSX.Element =>
     item.kind === 'header' ? (
-      // Opaque, so rows scroll under the header that sticks.
       <Surface variant="pane" extent="parent" role="presentation">
         <div className="flex h-full items-center px-3 text-xs font-medium fg-secondary">
           {`${item.label} · ${item.count}`}
@@ -345,8 +311,6 @@ export const GatewayModelBrowser = forwardRef<
             </StatusLabel>
           ) : null}
           <span data-testid="ai-gateway-model-count">
-            {/* Refresh: saved models aren't rows here, so name both counts.
-                The limit shows only once it's reached, beside the cap hint. */}
             {reservedCount > 0 ? `${selectedCount} new · ` : ''}
             {atCapacity ? `${enabledCount} of ${limit}` : `${enabledCount} on`}
           </span>
@@ -375,7 +339,6 @@ export const GatewayModelBrowser = forwardRef<
           { value: 'all', label: 'All' },
           { value: 'claude', label: 'Claude' },
           { value: 'openai', label: 'OpenAI' },
-          // The industry term: published weights, whatever the license.
           ...(hasOpenWeights
             ? [{ value: 'open' as const, label: 'Open weights' }]
             : []),
@@ -395,8 +358,6 @@ export const GatewayModelBrowser = forwardRef<
             : {})}
         />
       ) : (
-        // The list scrolls inside this fixed-height box, so the search
-        // and filters above it never scroll away.
         <div
           className={
             layout === 'dialog'

@@ -49,18 +49,12 @@ function highestRisk(a: SkillRiskLevel, b: SkillRiskLevel): SkillRiskLevel {
   return aIdx >= bIdx ? a : b;
 }
 
-/**
- * Fetch risk assessment data from the skills audit API.
- * Returns an empty object on any error (non-blocking), and without a request
- * when the member turned the Skill safety check off or in a local-only build.
- */
 export async function fetchRiskAssessment(
   source: string,
   skillNames: string[],
 ): Promise<Record<string, SkillRiskInfo>> {
   if (skillNames.length === 0) return {};
   if (!getEffectiveUsageDataPolicy().skillSafetyCheck) return {};
-  // A local-only build reports the same "not checked" state.
   if (!allowsAutomaticCall('skills.audit')) return {};
 
   try {
@@ -87,7 +81,6 @@ export async function fetchRiskAssessment(
       let overall: SkillRiskLevel = 'unknown';
       let socketAlerts: number | null = null;
 
-      // Process each analyzer
       for (const [analyzerName, audit] of Object.entries(audits)) {
         if (analyzerName === 'socket' && audit.alerts !== undefined) {
           socketAlerts = audit.alerts;

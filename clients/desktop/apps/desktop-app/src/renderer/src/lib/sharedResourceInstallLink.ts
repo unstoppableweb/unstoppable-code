@@ -3,15 +3,6 @@ import type { UnifiedEntryRef } from '@canopy/protocol/unified-entry';
 import type { DeepLinkShareOpenEvent } from '@canopy/desktop-shared/types';
 import type { ShareInstallEntity } from '@canopy/ui-app/sharing/share-install-copy';
 
-/**
- * Builds the install-review link for a shared resource listed inside the app
- * (CAN-3710), so an in-app Install opens the same review a link from the web
- * does. A team or organization item resolves through the authenticated
- * fallback only when its audience is named; a private item resolves for
- * nobody else, so it gets no link and its row offers no Install.
- */
-
-/** Every share scope a shared skill, collection, agent or automation carries. */
 export type SharedResourceScope = 'private' | 'team' | 'organization';
 
 export function shareScopeAudience(
@@ -52,7 +43,6 @@ const PUBLIC_SHARE_ENTITY: Readonly<
   collection: 'collection',
 };
 
-/** The shared lists a Marketplace card resolves its install link against. */
 export interface SharedInstallInventory {
   readonly sharedSkills: readonly {
     readonly id: string;
@@ -81,12 +71,6 @@ export interface SharedInstallInventory {
   }[];
 }
 
-/**
- * The install-review link for a Marketplace shared entry: `undefined` when
- * the entry is not a shared resource this review installs, `null` when it
- * is one but has nothing to install from here (a private share, or a row the
- * inventory no longer lists).
- */
 export function marketplaceEntryInstallLink(
   ref: UnifiedEntryRef,
   inventory: SharedInstallInventory,
@@ -161,7 +145,6 @@ export function marketplaceEntryInstallLink(
     case 'curated-automation':
       return curatedAutomationInstallLink({ key: ref.key });
     case 'public-share':
-      // A public share resolves for everyone, so it needs no audience.
       return {
         entity: PUBLIC_SHARE_ENTITY[ref.shareKind],
         externalId: ref.externalId,
@@ -172,10 +155,6 @@ export function marketplaceEntryInstallLink(
   }
 }
 
-/**
- * A project template resolves public-first, then for members; the pin keeps
- * the review on the version the Marketplace listed.
- */
 export function sharedBlueprintInstallLink(blueprint: {
   readonly externalId: string;
   readonly audience: DesktopShareDeepLinkAudience;
@@ -190,10 +169,6 @@ export function sharedBlueprintInstallLink(blueprint: {
   };
 }
 
-/**
- * A curated catalog automation resolves by its catalog key; the pin, when the
- * caller has the loaded detail, keeps the review on the version it showed.
- */
 export function curatedAutomationInstallLink(automation: {
   readonly key: string;
   readonly contentHash?: string;

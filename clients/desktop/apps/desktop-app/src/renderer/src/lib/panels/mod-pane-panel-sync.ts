@@ -1,10 +1,3 @@
-/**
- * Desktop's host for the shared Mod pane panel bridge
- * (`installClaudeModPanePanelSync`): panes open through the content panel
- * placement beside their chat, a worktree's layouts are keyed
- * `projectId/worktreeId`, and the focus rule reads the chat store and every
- * open panel window.
- */
 import {
   installClaudeModPanePanelSync,
   modPanePanelSeed,
@@ -29,10 +22,6 @@ import {
 
 export { MOD_PANE_PANEL_NAME, modPanePanelInstanceKey } from '@canopy/ui-app';
 
-/**
- * Opens, or reveals, the panel of one pane a Mod opened in `chat`. Fails
- * before touching the layout when the binding is not valid.
- */
 export function openModPanePanel(
   chat: ClaudeModSurfaceChat,
   pane: Pick<ClaudeModPane, 'id' | 'title'>,
@@ -51,12 +40,10 @@ function openSeed(
   return openContentPanel(
     makeWorktreePanelKey(chat.projectId, chat.worktreeId),
     seed,
-    // From its chat: placed beside the conversation, never over it.
     { intent, origin: { chatTabId: chat.chatId } },
   );
 }
 
-/** A modal dialog is open in the main window or a popped-out panel window. */
 function modalDialogOpen(): boolean {
   const documents = [
     document,
@@ -79,7 +66,6 @@ function chatTab(
   );
 }
 
-/** No turn is in flight in the chat, and no send waits for main to take it. */
 function turnIsIdle(
   state: ReturnType<typeof useChatStore.getState>,
   chat: ClaudeModSurfaceChat,
@@ -95,7 +81,6 @@ function turnIsIdle(
   );
 }
 
-/** Calls `onEnd` once the chat's turn has ended; at once when none runs. */
 function whenTurnEnds(
   chat: ClaudeModSurfaceChat,
   onEnd: () => void,
@@ -112,12 +97,10 @@ function whenTurnEnds(
   return unsubscribe;
 }
 
-/** The chat's composer holds nothing and no turn runs, and no dialog is up. */
 function composerIsIdle(chat: ClaudeModSurfaceChat): boolean {
   const state = useChatStore.getState();
   const tab = chatTab(state, chat);
   if (tab === undefined) return false;
-  // A turn in flight, or a send main has yet to take.
   if (!turnIsIdle(state, chat)) return false;
   if (state.composerTextPresent[chat.chatId] === true) return false;
   if ((tab.pendingAttachments?.length ?? 0) > 0) return false;
@@ -142,8 +125,6 @@ const desktopHost: ClaudeModPanePanelHost = {
   openPanel: (chat, seed) => openSeed(chat, seed),
   composerIsIdle,
   whenTurnEnds,
-  // The desktop runs the session, so it answers every ask a paired Portal
-  // cannot grant.
   settlesFocusRequests: true,
   reportError: (error) => {
     reportClientAppError(error);
@@ -152,16 +133,6 @@ const desktopHost: ClaudeModPanePanelHost = {
 
 let uninstall: (() => void) | null = null;
 
-/**
- * Installs the bridge (idempotent; called from `PanelGridSurface` beside the
- * other panel bridges).
- */
 export function initModPanePanelSync(): void {
   uninstall ??= installClaudeModPanePanelSync(desktopHost);
-}
-
-/** Test-only: tears down the subscriptions and clears all module state. */
-export function resetModPanePanelSyncForTests(): void {
-  uninstall?.();
-  uninstall = null;
 }

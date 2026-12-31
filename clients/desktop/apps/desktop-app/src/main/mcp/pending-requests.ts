@@ -4,6 +4,7 @@ import type {
 } from '@canopy/desktop-shared/types';
 import type { ChatWaitSettlement } from '@canopy/core-runtime/node/agent/waits';
 import { getDesktopChatWaits } from '../chat-waits/desktop-chat-waits';
+import { canonicalDaemonChatScope } from '../lib/cowork-migration-map';
 
 export interface PendingQuestionScope {
   projectId: string;
@@ -33,10 +34,6 @@ function answersOrThrow(
   throw new Error(questionWaitError(settlement));
 }
 
-// The question waits each lifecycle opened, so an answer can tell a wait that
-// closed (it expired, or its session ended) from a question restored from
-// disk that never had one in this process (CAN-8168). Keyed by the lifecycle,
-// so a fresh one starts empty.
 const openedQuestionWaits = new WeakMap<object, Set<string>>();
 
 function openedWaits(): Set<string> {
@@ -49,7 +46,6 @@ function openedWaits(): Set<string> {
   return opened;
 }
 
-/** True while a question for this session waits on the user. */
 export function hasPendingRequestForSession(sessionKey: string): boolean {
   return getDesktopChatWaits().hasOpenForSession(sessionKey, 'question');
 }
@@ -81,22 +77,14 @@ export function createPendingRequest(
       : {}),
     ...(options?.onTimeout ? { onExpired: options.onTimeout } : {}),
   });
-  // A wait the lifecycle refused at open (no client) never waited, and its
-  // caller stops before persisting the question: nothing to track.
   if (getDesktopChatWaits().isOpen(requestId)) openedWaits().add(requestId);
   return wait.settled.then(answersOrThrow);
 }
 
-/** False once the request settled, including at open in the lifecycle's fail mode. */
 export function isPendingRequestOpen(requestId: string): boolean {
   return getDesktopChatWaits().isOpen(requestId);
 }
 
-/**
- * An unanswered secret request that no wait here can answer: its wait is
- * opened once, before its record is written, and never reopened. Never
- * shown, and never what keeps a chat waiting on the person (CAN-8754).
- */
 export function isOrphanedSecretRequest(
   question: PersistedPendingQuestion,
 ): boolean {
@@ -107,19 +95,15 @@ export function isOrphanedSecretRequest(
   );
 }
 
-/**
- * True once a wait this process opened for the request is no longer open: its
- * provider stopped waiting. False for a question restored without one.
- */
 export function isPendingRequestClosed(requestId: string): boolean {
   return (
     openedWaits().has(requestId) && !getDesktopChatWaits().isOpen(requestId)
   );
 }
 
-/** Forget a consumed question's wait. */
 export function forgetPendingRequest(requestId: string): void {
   openedWaits().delete(requestId);
+  stoppedRequests.delete(requestId);
 }
 
 export function resolveRequest(
@@ -145,7 +129,6 @@ export function isAskUserRequestCancelled(requestId: string): boolean {
 
 export function clearAskUserRequestCancellation(requestId: string): void {
   getDesktopChatWaits().forgetLateAnswerRefusal(requestId);
-  // Cleared when the request is done, persisted or not.
   forgetPendingRequest(requestId);
 }
 
@@ -153,8 +136,34 @@ export function hasPendingRequestsForSession(sessionKey: string): boolean {
   return getDesktopChatWaits().hasOpenForSession(sessionKey, 'question');
 }
 
+const stoppedRequests = new Set<string>();
+
+export function noteChatQuestionsStopped(chat: PendingQuestionScope): void {
+  const waits = getDesktopChatWaits();
+  const stopped = canonicalDaemonChatScope(chat);
+  for (const requestId of openedWaits()) {
+    const scope = waits.scopeOf(requestId);
+    if (scope?.chatId !== chat.chatId) continue;
+    const asked = canonicalDaemonChatScope({
+      projectId: scope.workspaceId,
+      worktreeId: scope.worktreeId,
+    });
+    if (
+      asked.projectId === stopped.projectId &&
+      asked.worktreeId === stopped.worktreeId
+    )
+      stoppedRequests.add(requestId);
+  }
+}
+
+export function wasRequestStopped(requestId: string): boolean {
+  return stoppedRequests.has(requestId);
+}
+
+export const SESSION_LOST_REASON = 'session_destroyed';
+
 export function rejectAllForSession(sessionKey: string): void {
   getDesktopChatWaits().cancelSession(sessionKey, 'question', {
-    reason: 'session_destroyed',
+    reason: SESSION_LOST_REASON,
   });
 }

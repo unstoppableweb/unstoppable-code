@@ -1,16 +1,3 @@
-// Pipeline definition reads and writes (CAN-7510): many user workflows, then
-// repeated `pipelines:list`, `pipelines:get`, `pipelines:save` (an update of
-// an existing workflow), `pipelines:duplicate` and
-// `preferences:set-pipeline-disabled` (turning a workflow off and on) calls
-// from the renderer.
-//
-// It times, in the running app, each call's main handler and renderer round
-// trip, and for each write the slowest renderer-to-main ping overlapping it
-// (the main-thread block it caused), and Electron main's event-loop delay
-// over the whole measured window. It reuses the Code Review registry
-// workload's handler probe and main ping. Nothing here depends on whether
-// main serves the definitions in process or through the daemon, so the same
-// driver measures both. No step runs and no agent or model is called.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
@@ -19,8 +6,6 @@ import {
   stopMainPingRenderer,
 } from './code-review-registry-scenario.mjs';
 import { writeJson } from '../electron/seeders/fsHelpers.mjs';
-
-export const PIPELINE_DEFINITIONS_SCENARIO = 'pipeline-definitions';
 
 const LIST_CHANNEL = 'pipelines:list';
 const GET_CHANNEL = 'pipelines:get';
@@ -33,8 +18,6 @@ const PING_GLOBAL = '__canopyPipelineDefinitionsPing';
 const LOOP_DELAY_GLOBAL = '__canopyPipelineDefinitionsLoopDelay';
 const STAMP = '2026-11-01T00:00:00.000Z';
 const SAMPLE_PAUSE_MS = 250;
-// A ping is in flight before the write starts, and pings either side of a
-// short write still bracket it.
 const PING_LEAD_MS = 100;
 const PING_WINDOW_PAD_MS = 50;
 const WRITE_TIMEOUT_MS = 120_000;
@@ -45,8 +28,6 @@ function positiveInteger(value, name) {
   return value;
 }
 
-// UUID-length, as the store names a user workflow, so the index has the
-// field's size per entry.
 function definitionId(index) {
   return `perfdef0-0000-4000-8000-${String(index).padStart(12, '0')}`;
 }
@@ -68,11 +49,6 @@ function definitionYaml(name, index) {
   ].join('\n');
 }
 
-/**
- * Seeds `pipelineDefinitions` user workflows: each a YAML document and its
- * `pipelines/index.json` entry, in the fields the store writes. The first is
- * the one every get, save and duplicate names.
- */
 export function preparePipelineDefinitions(userDataDir, config) {
   const definitions = positiveInteger(
     config.pipelineDefinitions,
@@ -132,12 +108,10 @@ function installProbe(electronApp) {
       DELETE_CHANNEL,
       ENABLE_CHANNEL,
     ],
-    // The registry probe reads a purge request's container id; no channel here.
     purgeChannel: null,
   });
 }
 
-/** Starts Electron main's event-loop delay histogram (10 ms resolution). */
 function startMainLoopDelay(electronApp) {
   return electronApp.evaluate((_electron, loopGlobal) => {
     const { monitorEventLoopDelay } =
@@ -148,14 +122,12 @@ function startMainLoopDelay(electronApp) {
   }, LOOP_DELAY_GLOBAL);
 }
 
-/** Drops what the histogram recorded so far, so warm-up stays out of it. */
 function resetMainLoopDelay(electronApp) {
   return electronApp.evaluate((_electron, loopGlobal) => {
     globalThis[loopGlobal].reset();
   }, LOOP_DELAY_GLOBAL);
 }
 
-/** Stops the histogram and answers its p99 and max in milliseconds. */
 function stopMainLoopDelay(electronApp) {
   return electronApp.evaluate((_electron, loopGlobal) => {
     const histogram = globalThis[loopGlobal];
@@ -184,7 +156,6 @@ function probeEntriesSince(electronApp, from) {
   );
 }
 
-/** The one ended handler entry of `channel` among `entries`. */
 function singleHandler(entries, channel, label) {
   const matching = entries.filter((entry) => entry.channel === channel);
   if (matching.length !== 1)
@@ -199,7 +170,6 @@ function singleHandler(entries, channel, label) {
   return entry;
 }
 
-/** Runs in the renderer: one timed list and how many user workflows it had. */
 async function listInRenderer() {
   const startedAt = performance.now();
   const result = await window.pipelines.list();
@@ -212,7 +182,6 @@ async function listInRenderer() {
   };
 }
 
-/** Runs in the renderer: one timed get of the target workflow. */
 async function getInRenderer({ id }) {
   const startedAt = performance.now();
   const result = await window.pipelines.get({ id, source: 'user' });
@@ -225,10 +194,6 @@ async function getInRenderer({ id }) {
   };
 }
 
-/**
- * Runs in the renderer: reads the target, then times a save that renames it
- * under the revision it read (epoch ms bound the write for the pings).
- */
 async function saveInRenderer({ id, name }) {
   const loaded = await window.pipelines.get({ id, source: 'user' });
   if (!loaded.success)
@@ -256,7 +221,6 @@ async function saveInRenderer({ id, name }) {
   };
 }
 
-/** Runs in the renderer: times a duplicate of the target; returns the copy. */
 async function duplicateInRenderer({ id }) {
   const startedAt = performance.now();
   const result = await window.pipelines.duplicate(id);
@@ -271,10 +235,6 @@ async function duplicateInRenderer({ id }) {
   };
 }
 
-/**
- * Runs in the renderer: times one enabled-state change of the target through
- * the call the Workflows page makes, and checks the preferences it answers.
- */
 async function setEnabledInRenderer({ id, disabled }) {
   const startedAt = performance.now();
   const preferences = await window.api.setPipelineDisabledPreference({
@@ -296,7 +256,6 @@ async function setEnabledInRenderer({ id, disabled }) {
   };
 }
 
-/** Runs in the renderer: removes a copy outside the timed calls. */
 async function deleteInRenderer({ id }) {
   const result = await window.pipelines.delete(id);
   return result.success
@@ -312,11 +271,6 @@ function assertListed(fixture, listed, label) {
     );
 }
 
-/**
- * Before the measured window: installs the handler probe, lists once and
- * gets the target once, which warms main and checks that every seeded
- * workflow loads.
- */
 export async function setupPipelineDefinitions({ page, electronApp, fixture }) {
   await installProbe(electronApp);
   await startMainLoopDelay(electronApp);
@@ -331,7 +285,6 @@ export async function setupPipelineDefinitions({ page, electronApp, fixture }) {
   fixture.warmListMs = listed.roundTripMs;
 }
 
-/** Times one renderer write with the main pings that overlap it. */
 async function timedWrite(page, electronApp, run, label) {
   const from = await probeLength(electronApp);
   await page.evaluate(startMainPingRenderer, PING_GLOBAL);
@@ -478,8 +431,6 @@ export async function runPipelineDefinitions({
       durationMs: timed.pingMaxMs,
       pings: timed.pings,
     });
-    // The copy goes before the next sample, so every duplicate lists the
-    // same number of workflows.
     const removed = await page.evaluate(deleteInRenderer, {
       id: timed.written.copyId,
     });
@@ -487,7 +438,6 @@ export async function runPipelineDefinitions({
     await page.waitForTimeout(SAMPLE_PAUSE_MS);
   }
 
-  // Each sample turns the target off, then on again, so it ends enabled.
   for (let sample = 0; sample < fixture.samples; sample += 1) {
     for (const disabled of [true, false]) {
       const label = `Enable sample ${sample + 1} (${disabled ? 'off' : 'on'})`;

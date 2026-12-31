@@ -10,9 +10,8 @@ import {
   resolve,
 } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { ContentBlock } from '@agentclientprotocol/sdk';
+import type { ContentBlock } from '@agentclientprotocol/sdk/unstable';
 
-/** Supplied by the host from an explicit attachment selection, never parsed from text. */
 export interface AcpAttachmentSelection {
   baseDir: string;
   paths: readonly string[];
@@ -29,32 +28,22 @@ const IMAGE_TYPES: Readonly<Record<string, string>> = {
   '.webp': 'image/webp',
 };
 
-/** Per-prompt bounds shared by every attachment a single ACP prompt carries. */
 export const ACP_ATTACHMENT_LIMITS = {
   count: MAX_ATTACHMENTS,
   encodedBytes: MAX_ENCODED_BYTES,
-  /** Raw bytes one read may carry, so also the most one file can be. */
   rawBytes: MAX_ATTACHMENT_BYTES,
 } as const;
 
-/**
- * The reader refuses this file's type (a refused PDF, or bytes that are not
- * UTF-8 text). Attaching the same file again cannot help; the message is the
- * same one the current message shows.
- */
 export class AcpAttachmentTypeError extends Error {}
 
-/** Whether the reader sends this file as an image block. */
 export function isAcpImagePath(path: string): boolean {
   return extname(path).toLowerCase() in IMAGE_TYPES;
 }
 
-/** The encoded size counted against `ACP_ATTACHMENT_LIMITS.encodedBytes`. */
 export function acpAttachmentEncodedBytes(block: ContentBlock): number {
   return Buffer.byteLength(JSON.stringify(block));
 }
 
-/** Imported attachments are regular files under a host-owned directory. */
 export async function readAcpAttachments(
   selection: AcpAttachmentSelection | undefined,
   signal: AbortSignal,
@@ -89,8 +78,6 @@ export async function readAcpAttachments(
         `${label} attachments must be files in this chat's attachment directory.`,
       );
     const file = join(canonicalRoot, localPath);
-    // Portal imports use a per-request subdirectory. Permit it while rejecting
-    // links at every directory component, including links back inside the root.
     let parent = canonicalRoot;
     for (const part of relative(canonicalRoot, dirname(file))
       .split(sep)
@@ -112,8 +99,6 @@ export async function readAcpAttachments(
       );
     if (info.size > remaining)
       throw new Error(`${label} attachments must total 4 MB or less.`);
-    // Nonblocking prevents a raced FIFO from hanging the turn. NOFOLLOW prevents
-    // replacing the selected file with a symlink between lstat and open.
     const handle = await open(
       file,
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,

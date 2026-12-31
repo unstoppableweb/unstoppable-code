@@ -10,29 +10,6 @@ import { isE2eBuild } from './e2e-gate';
 import { logMainProcessDebug } from './main-process-logging';
 import type { IpcWindowLabel } from './web-contents-send';
 
-/**
- * Right-click menu for http(s) links (CAN-2632): Copy link, Open in browser
- * (the app's Browser panel) and Open in external browser, in every app
- * window. Left-click routing is unchanged and a right-click never navigates.
- *
- * Coexists with the CAN-3378 editable menu on the same `webContents`: editable
- * targets return early here, so at most one of the two presents. Chat message
- * rows cancel the DOM `contextmenu` event and show the shared CAN-4277 menu,
- * which carries the same link items, so this menu never reaches them. In-app
- * browser tabs never fire `browser-window-created` and stay untouched.
- *
- * "Open in browser" is offered only while the main-window renderer reports a
- * selected worktree on the main page (see {@link setLinkBrowserTargetAvailable})
- * and only in the main window and pull-outs.
- *
- * E2E seam: as for the editable menu, an E2E build (`isE2eBuild()`) does not
- * pop the native menu. Each presented menu is recorded on
- * `globalThis.__CANOPY_E2E_LINK_CONTEXT_MENU__` as `{ count, windowId, url,
- * items }`; a right-click that builds no menu records nothing. Specs choose
- * an item by emitting {@link E2E_LINK_CONTEXT_MENU_CLICK_CHANNEL} on
- * `ipcMain` with the item id, which runs it for the last recorded menu.
- */
-
 export type LinkContextMenuAction =
   | 'copyLink'
   | 'openInBrowser'
@@ -44,15 +21,12 @@ export interface LinkContextMenuItem {
 }
 
 export interface LinkContextMenu {
-  /** The resolved absolute URL, query and hash intact. */
   url: string;
   items: LinkContextMenuItem[];
 }
 
-/** Evaluated at right-click (or item click) time. */
 export interface LinkContextMenuDeps {
   canOpenInBrowser: () => boolean;
-  /** Resolves `true` once the renderer acknowledged the request. */
   openInBrowser: (url: string) => Promise<boolean>;
   openExternal: (url: string) => Promise<void>;
 }
@@ -63,7 +37,6 @@ interface LinkContextMenuE2eRecord extends LinkContextMenu {
 }
 
 declare global {
-  // Evidence for the Electron UI automation spec; written only in E2E builds.
   var __CANOPY_E2E_LINK_CONTEXT_MENU__: LinkContextMenuE2eRecord | undefined;
 }
 
@@ -76,11 +49,6 @@ const MENU_ITEMS: ReadonlyArray<LinkContextMenuItem> = [
   { id: 'openExternal', label: 'Open in external browser' },
 ];
 
-/**
- * The menu for a right-click, or `null` outside http(s) links and inside
- * editable fields. Chromium's own link menu shows no shortcuts, so neither
- * does this one.
- */
 export function buildLinkContextMenuItems(
   params: Pick<ContextMenuParams, 'linkURL' | 'isEditable'>,
   options: { canOpenInBrowser: boolean },
@@ -96,12 +64,6 @@ export function buildLinkContextMenuItems(
   };
 }
 
-/**
- * Only the main window and its pull-outs offer "Open in browser"; both place
- * the tab through the main renderer, in its selected worktree. The main
- * window is matched by identity because remote-control client windows load
- * the same renderer URL. App Advisor windows and views never offer it.
- */
 export function shouldOfferOpenInBrowser(args: {
   label: IpcWindowLabel;
   isMainWindow: boolean;
@@ -126,7 +88,6 @@ export function isLinkContextMenuAction(
   return MENU_ITEMS.some((item) => item.id === value);
 }
 
-/** Fire-and-forget; the renderer owns failure UX for "Open in browser". */
 export function runLinkContextMenuAction(
   id: LinkContextMenuAction,
   url: string,
@@ -155,7 +116,6 @@ export function runLinkContextMenuAction(
 let e2eLastMenu: { url: string; deps: LinkContextMenuDeps } | null = null;
 let e2eClickListenerRegistered = false;
 
-/** Once per process: a per-window listener would run each click per window. */
 function registerE2eClickListener(): void {
   if (e2eClickListenerRegistered) return;
   e2eClickListenerRegistered = true;
@@ -183,22 +143,15 @@ function presentLinkContextMenu(
     };
     return;
   }
-  const template = menu.items.map(
-    (item): MenuItemConstructorOptions => ({
-      label: item.label,
-      click: (): void => {
-        runLinkContextMenuAction(item.id, menu.url, deps);
-      },
-    }),
-  );
-  // No x/y: the menu opens at the pointer, as the editable menu does.
+  const template = menu.items.map((item): MenuItemConstructorOptions => ({
+    label: item.label,
+    click: (): void => {
+      runLinkContextMenuAction(item.id, menu.url, deps);
+    },
+  }));
   Menu.buildFromTemplate(template).popup({ window });
 }
 
-/**
- * A window's own page, or a page hosted in a view (App Advisor's page, which
- * moves between windows), with the window holding it when the menu opens.
- */
 type LinkContextMenuTarget =
   | BrowserWindow
   | {
@@ -226,7 +179,6 @@ export function attachLinkContextMenu(
   });
 }
 
-/** {@link attachLinkContextMenu} for a page hosted in a view. */
 export function attachLinkContextMenuToContents(
   contents: WebContents,
   hostWindow: () => BrowserWindow | null,

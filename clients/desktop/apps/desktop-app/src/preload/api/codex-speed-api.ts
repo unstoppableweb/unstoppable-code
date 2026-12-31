@@ -15,7 +15,6 @@ import { isCodexSpeedCatalog } from '@canopy/execution-engine/lib/codex-speed-av
 
 const INVALID_REQUEST = 'Invalid Codex speed capability request.';
 const UNAVAILABLE = 'Codex speed capabilities were unavailable.';
-// Mirrors the main-process validation in `main/ipc/codex-speed.ts`.
 const MAX_CONSUMER_ID_LENGTH = 128;
 const CONSUMER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:_-]*$/;
 
@@ -50,7 +49,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return prototype === Object.prototype || prototype === null;
 }
 
-/** Valid read options as a fresh object, or undefined for a plain read. */
 function parseReadOptions(
   options: unknown,
 ): CodexSpeedReadCapabilitiesOptions | undefined {
@@ -71,7 +69,6 @@ function parseReadOptions(
   };
 }
 
-/** A fresh request carrying only the validated fields. */
 function parseSetActiveRequest(request: unknown): CodexSpeedSetActiveRequest {
   if (!isPlainObject(request)) throw new Error(INVALID_REQUEST);
   const { consumerId, active } = request;
@@ -85,7 +82,6 @@ function parseSetActiveRequest(request: unknown): CodexSpeedSetActiveRequest {
   return { consumerId, active };
 }
 
-/** Build the Codex speed capability bridge against an injectable IPC seam. */
 export function createCodexSpeedApi(ipc: CodexSpeedIpc): CodexSpeedApi {
   return {
     readRoute: async (request): Promise<CodexSpeedRouteFacts> => {
@@ -101,7 +97,6 @@ export function createCodexSpeedApi(ipc: CodexSpeedIpc): CodexSpeedApi {
       if (!isCodexSpeedRouteFacts(response)) throw new Error(UNAVAILABLE);
       return response;
     },
-    // Async so invalid input rejects, before any IPC, instead of throwing.
     readCapabilities: async (
       options?: CodexSpeedReadCapabilitiesOptions,
     ): Promise<CodexSpeedCatalog> => {

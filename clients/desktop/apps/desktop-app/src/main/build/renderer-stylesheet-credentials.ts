@@ -1,7 +1,5 @@
 import { TextDecoder } from 'node:util';
 import type { Plugin } from 'vite';
-// Relative, not `@canopy/...`: electron-vite loads this config with every
-// bare import external, and Node can't load those packages' TypeScript.
 import {
   findSharedTextCredentialRule,
   type SharedTextCredentialRule,
@@ -14,23 +12,12 @@ import {
 } from '../../../../../packages/desktop-instrumentation/src/client/stylesheet-items';
 import type { RendererBundleOutput } from './renderer-react-work-hook';
 
-/**
- * Build check for the renderer's stylesheets (CAN-7593). Session replay
- * records every linked stylesheet, and the desktop `before_send` masks a rule
- * the shared credential check flags, so a credential-shaped string in the
- * app's own CSS would be masked out of every recording. The build fails
- * instead, naming the asset, the check's rule, the offset and the item, never
- * the matched text or its selector.
- */
-
-/** The longest sheet session replay scans (UTF-16 code units); longer ones are emptied. */
 export const MAX_RENDERER_STYLESHEET_LENGTH = 4 * 1024 * 1024;
 
 export type StylesheetCredentialHit =
   | { rule: SharedTextCredentialRule; offset: number; item: number }
   | { rule: SharedTextCredentialRule; offset: null; item: null };
 
-/** The innermost flagged items in `css`, at absolute offsets from `base`. */
 function locateFlaggedItems(
   css: string,
   base: number,
@@ -59,11 +46,6 @@ function locateFlaggedItems(
   return found;
 }
 
-/**
- * Where the shared credential check flags `css`: each innermost flagged rule
- * with its offset and top-level item index, or one unlocated hit when the text
- * trips only as a whole (across items) or can't be split. Empty when it passes.
- */
 export function findStylesheetCredentialHits(
   css: string,
 ): StylesheetCredentialHit[] {
@@ -91,7 +73,6 @@ function describeHit(
   return `${fileName}: ${hit.rule}, ${splittable ? 'across items' : 'not splittable'}`;
 }
 
-/** `<file>: <problem>` for every renderer stylesheet the build must not ship. */
 export function findRendererStylesheetProblems(
   outputs: readonly RendererBundleOutput[],
 ): string[] {
@@ -123,7 +104,6 @@ export function findRendererStylesheetProblems(
   return problems;
 }
 
-/** Fails every renderer build whose stylesheets session replay would have to mask. */
 export function rendererStylesheetCredentialPlugin(): Plugin {
   return {
     name: 'canopy:renderer-stylesheet-credentials',

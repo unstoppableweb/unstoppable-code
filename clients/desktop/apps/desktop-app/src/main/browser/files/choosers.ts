@@ -1,13 +1,7 @@
 import type { OpenDialogOptions } from 'electron';
 
-/** A pending chooser ends after this, or sooner when its frame navigates. */
 export const FILE_CHOOSER_LIFETIME_MS = 10 * 60_000;
 
-/**
- * The native open dialog for a file input: one file, several, or a folder,
- * filtered by the extensions its `accept` lists. An `accept` that names a
- * MIME type is not filtered, as a mismatch is the page's to judge.
- */
 export function chooserDialogOptions(input: {
   multiple: boolean;
   directory?: boolean;

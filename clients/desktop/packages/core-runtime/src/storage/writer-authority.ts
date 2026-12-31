@@ -24,11 +24,6 @@ export type StorageBackupShape = 'namespace_backup' | 'owner_flip';
 export type StorageSchemaVersion = number | 'none';
 export const STORAGE_PLATFORMS = ['darwin', 'linux', 'win32'] as const;
 export type StoragePlatform = (typeof STORAGE_PLATFORMS)[number];
-/**
- * The evaluating host's own OS, from its PlatformServices or core-platform's
- * `hostOperatingSystem()`, never a caller's claim; `null` when unsupported
- * (CAN-7524). Only a row with `legacyPlatforms` reads it.
- */
 export type StorageHostPlatform = PlatformOperatingSystem | null;
 
 export interface StorageOwnershipRow<Id extends string = string> {
@@ -40,50 +35,17 @@ export interface StorageOwnershipRow<Id extends string = string> {
   readonly workPackage?: string;
   readonly backupShape?: StorageBackupShape;
   readonly plane?: 'core' | 'worker';
-  /**
-   * The only source modules that may write the row (abbreviated as in the
-   * manifest). Enforced by the ownership census, the admitted-writers lint
-   * and, for writes through the shared writer, `evaluateAdmittedWriter`.
-   */
   readonly admittedWriters?: readonly string[];
-  /**
-   * Platforms where a daemon-owned row is still written as a legacy one, by
-   * its `currentWriters` and never the daemon, so each platform has one
-   * writer (CAN-7524).
-   */
   readonly legacyPlatforms?: readonly StoragePlatform[];
-  /**
-   * On `legacyPlatforms`, the only source modules that may write the row, in
-   * place of `admittedWriters`, so each platform admits one writer
-   * (CAN-7524).
-   */
   readonly legacyWriters?: readonly string[];
-  /**
-   * TRANSITIONAL (CAN-9910 O3a, Ruling 23:11): legacy principals that still
-   * write a daemon-owned row beside the daemon, under the row's shared
-   * writer lock. The daemon stays the row's one owner. Honored only for
-   * {@link TRANSITIONAL_WRITER_NAMESPACES}; O3b removes the entry before
-   * 2026-12-24, and this field with it when no row uses it.
-   */
   readonly transitionalWriters?: readonly LegacyStorageWriter[];
-  /** CAN-9910 opt-in: the listed daemon writes this legacy row as an admitted writer. */
   readonly daemonAdmitted?: true;
 }
 
-/**
- * TRANSITIONAL: the only rows whose `transitionalWriters` are honored (the
- * census refuses the key on any other row), the rows of the census's
- * TRANSITIONAL_WRITER_TABLE (ownership-validate.mjs), each removed by its
- * follow-up before its deadline: O3b (CAN-9910) for pipeline_local_metadata,
- * before 2026-12-24. chat_history_legacy left the table with Path 2
- * (CAN-6995): the row stays Electron main's, so main writes it as a current
- * writer, not a transitional one.
- */
 export const TRANSITIONAL_WRITER_NAMESPACES: readonly string[] = [
   'pipeline_local_metadata',
 ];
 
-/** The only rows whose `daemonAdmitted` is honored (Ruling 08:09 C). */
 export const DAEMON_ADMITTED_NAMESPACES: readonly string[] = Object.freeze([
   'pipeline_plugin_preferences',
   'bot_memory',
@@ -129,11 +91,6 @@ function refuse(reason: StorageWriteRefusalReason): StorageWriteDecision {
   return { allowed: false, reason };
 }
 
-/**
- * Who owns the row on `platform`. A row with `legacyPlatforms` is decided
- * only with the host's platform: without one it is `platform_required`, so
- * nothing guesses; `null` decides it as written, for the daemon.
- */
 function decidedOwner(
   row: StorageOwnershipRow,
   platform: StorageHostPlatform | undefined,
@@ -148,7 +105,6 @@ function decidedOwner(
 
 const reportedPlatformSites = new Set<string>();
 
-/** Reports a call site that left out the platform, once per site. */
 function reportPlatformRequired(namespaceId: string): void {
   const frames = (new Error().stack ?? '').split('\n').slice(1);
   const site =
@@ -163,14 +119,6 @@ function reportPlatformRequired(namespaceId: string): void {
     );
 }
 
-/**
- * Decides a write from the supplied ownership rows alone; the caller names
- * its principal explicitly. Unknown namespaces and principals fail closed.
- * `offline` refuses every writer, the daemon included, until a maintenance
- * lock principal exists; revisit when that authority lands. A daemon row is
- * decided as a legacy one on its `legacyPlatforms`, by the host `platform`
- * the caller passes; without one it is refused as `platform_required`.
- */
 export function evaluateStorageWrite<Id extends string>(
   namespaceId: NoInfer<Id>,
   writer: StorageWriterPrincipal,
@@ -215,14 +163,6 @@ export function assertStorageWriteAllowed<Id extends string>(
     throw new StorageWriteRefusedError(namespaceId, writer, decision.reason);
 }
 
-/**
- * The daemon's check of its own write, including to a shared row (CAN-8965).
- * It admits what `evaluateStorageWrite` admits for `daemon`, plus a `legacy`
- * row that lists `daemon` in `currentWriters`, which that function refuses so
- * its daemon answer stays "is the row handed to the daemon yet". A daemon row
- * still legacy on this host's `legacyPlatforms` stays refused: those
- * platforms are written by their current writers, never the daemon.
- */
 export function evaluateDaemonStorageWrite<Id extends string>(
   namespaceId: NoInfer<Id>,
   rows: readonly StorageOwnershipRow<Id>[],
@@ -238,7 +178,6 @@ export function evaluateDaemonStorageWrite<Id extends string>(
     : decision;
 }
 
-/** Throws `StorageWriteRefusedError` unless `evaluateDaemonStorageWrite` admits the write. */
 export function assertDaemonStorageWriteAllowed<Id extends string>(
   namespaceId: NoInfer<Id>,
   rows: readonly StorageOwnershipRow<Id>[],
@@ -249,11 +188,6 @@ export function assertDaemonStorageWriteAllowed<Id extends string>(
     throw new StorageWriteRefusedError(namespaceId, 'daemon', decision.reason);
 }
 
-/**
- * The principal decision plus, for a row that names `admittedWriters`, the
- * writer module. `module` is self-declared, like the principal: it refuses
- * an accidental writer, not code that forges another module's name.
- */
 export function evaluateAdmittedWriter<Id extends string>(
   namespaceId: NoInfer<Id>,
   writer: StorageWriterPrincipal,
@@ -263,7 +197,6 @@ export function evaluateAdmittedWriter<Id extends string>(
 ): StorageWriteDecision {
   const decision = evaluateStorageWrite(namespaceId, writer, rows, platform);
   const row = rows.find((candidate) => candidate.id === namespaceId);
-  // A listed daemon on an opted-in legacy row; its module is checked below.
   const daemonAdmitted =
     writer === 'daemon' &&
     !decision.allowed &&
@@ -274,8 +207,6 @@ export function evaluateAdmittedWriter<Id extends string>(
     row.currentWriters.includes('daemon') &&
     (row.admittedWriters?.length ?? 0) > 0;
   if (!decision.allowed && !daemonAdmitted) return decision;
-  // Only a daemon row still legacy on this platform swaps in its legacy
-  // writers; every other row keeps its admitted writers.
   const admitted =
     row !== undefined &&
     row.transitionOwner === 'daemon' &&

@@ -58,6 +58,7 @@ import type {
   RetryMatrixJobRequest,
 } from '@canopy/execution-engine/types/pipeline';
 import { isPipelineJsonValue } from '@canopy/execution-engine/pipelines/json-values';
+import { executionStateSignature } from './execution-state-signature';
 import {
   EXECUTION_ERRNO_CODES,
   isExecutionErrnoCode,
@@ -149,10 +150,6 @@ function isExecutionPersistFailureCode(
   return typeof value === 'string' && PERSIST_FAILURE_CODE_SET.has(value);
 }
 
-/**
- * The closed code for a failed {@link saveExecutionState} (CAN-7095). Only
- * allowlisted values leave: never the error's message, path or other text.
- */
 export function executionPersistFailureCode(
   error: unknown,
 ): ExecutionPersistFailureCode {
@@ -165,11 +162,6 @@ export function executionPersistFailureCode(
   return isExecutionErrnoCode(code) ? code : 'unknown';
 }
 
-/**
- * Whether the store refused a save because the run is another owner's, or
- * this process's lease on it ended (CAN-6198): that owner's saved state
- * stands, and this process has nothing more to write or report for the run.
- */
 export function isExecutionOwnerWriteRefusal(error: unknown): boolean {
   return (
     isExecutionStateWriteRefusal(error, 'owned_by_other_process') ||
@@ -312,11 +304,6 @@ async function readInstalledExecutionState(
   }
 }
 
-/**
- * Refuses a write the installed owner fence does not admit (CAN-6198): a
- * live run another owner holds, or any write once this process's lease is
- * gone. `installed` is null when no readable state is stored.
- */
 async function refuseForeignExecutionOwner(
   executionId: string,
   installed: Extract<InstalledExecutionState, { kind: 'ok' }> | null,
@@ -412,21 +399,8 @@ export async function installRestoredExecutionState(
   executionsDir: string,
   document: Readonly<Record<string, unknown>>,
   options?: {
-    /**
-     * Runs under the execution's write lock before the state is installed,
-     * only when it will be: a handoff restores the execution's directory
-     * here (CAN-6198), so no concurrent restore or writer sees one without
-     * the other.
-     */
     readonly prepare?: () => Promise<void>;
-    /** Undoes `prepare` under the same lock when the install fails. */
     readonly rollback?: (error: unknown) => Promise<void>;
-    /**
-     * Whether the writer still holds its lease, for a process that writes
-     * outside the lease fence (CAN-6376): asked again just before the state
-     * is installed, and the install is refused `owner_fenced` when it
-     * answers false.
-     */
     readonly leaseHeld?: () => boolean;
   },
 ): Promise<RestoredExecutionStateInstall> {
@@ -460,7 +434,6 @@ export async function installRestoredExecutionState(
         case 'unreadable':
           throw new ExecutionStateWriteRefusedError(executionId, 'unreadable');
         case 'damaged':
-          // A runner whose lease ended restores nothing (CAN-6198).
           await refuseForeignExecutionOwner(executionId, null);
           try {
             await fs.copyFile(
@@ -483,7 +456,6 @@ export async function installRestoredExecutionState(
       try {
         if (options?.prepare) {
           await options.prepare();
-          // The lease may have ended while the directory was copied.
           await refuseForeignExecutionOwner(executionId, null);
         }
         await writeFileAtomically(
@@ -504,7 +476,6 @@ export async function installRestoredExecutionState(
           },
         );
       } catch (error) {
-        // Still under the lock, so no other restore sees a half-undone copy.
         await options?.rollback?.(error);
         throw error;
       }
@@ -514,21 +485,9 @@ export async function installRestoredExecutionState(
   );
 }
 
-/**
- * State files can each be megabytes. Parsing a few at a time keeps a cold
- * listing from holding dozens of parsed documents in the main-process heap at
- * once; the parse itself is synchronous, so more readers would not finish
- * sooner.
- */
 const EXECUTION_SUMMARY_READ_CONCURRENCY = 8;
-/** Executions directories whose summaries stay cached (most recent first). */
 const EXECUTION_SUMMARY_CACHE_DIRECTORY_LIMIT = 16;
 
-/**
- * Version 7 was the short-lived PR 2047 persistence shape. Keep its nested
- * foreach fields private to the migration boundary so they cannot leak back
- * into the current pipeline or execution contracts.
- */
 interface LegacyV7ChildResult extends JobResult {
   id: string;
   index: number;
@@ -581,12 +540,6 @@ const UUID_PATTERN =
 // eslint-disable-next-line no-control-regex
 const ANSI_PATTERN = /\u001b\[[0-?]*[ -/]*[@-~]/g;
 
-/**
- * A pause that stopped work at a checkpoint rather than on a provider error:
- * shutdown, sign-in, a lost remote owner (CAN-6102), a host rollover
- * (CAN-6199) or a lost daemon core (CAN-6481). Resume picks each up the same
- * way.
- */
 function isCheckpointPauseReason(kind: PipelineStatusReasonKind): boolean {
   return (
     kind === 'app_shutdown' ||
@@ -670,11 +623,6 @@ export interface ResumePoint {
   stepIndex: number;
 }
 
-/**
- * Where the store keeps one execution (CAN-6198): its state file, its
- * cancellation marker and its directory of logs, outputs and host-step
- * journals. A handoff between runner incarnations carries all three.
- */
 export function executionStoreEntries(
   executionId: string,
   executionsDir: string,
@@ -1552,8 +1500,6 @@ function migrateExecutionStateV9ToV10(state: ExecutionState): ExecutionState {
 }
 
 function migrateExecutionStateToCurrent(state: ExecutionState): ExecutionState {
-  // loadExecutionState owns this freshly parsed object, so migrations can safely
-  // mutate it instead of cloning the full execution once per version boundary.
   const v2State =
     state.version === 1 ? migrateExecutionStateV1ToV2(state) : state;
   const v3State =
@@ -1688,14 +1634,14 @@ function toSummary(state: ExecutionState): ExecutionSummary {
   };
 }
 
-/** The initiator without its host-only gate output and presentation. */
 function summaryInitiator(
   initiator: PipelineExecutionInitiator | undefined,
 ): PipelineExecutionInitiator | undefined {
   if (initiator?.kind !== 'automation') return initiator;
-  const { ifCommandOutput, background, ...rest } = initiator;
+  const { ifCommandOutput, background, pairedDeviceId, ...rest } = initiator;
   void ifCommandOutput;
   void background;
+  void pairedDeviceId;
   return rest;
 }
 
@@ -1716,6 +1662,8 @@ function prepareExecutionStateForInstall(
     model_config: normalizedModelConfig,
     codex_fast_mode_enabled: undefined,
   };
+  const deviceId = initiatorDeviceId(persistedState.initiator);
+  if (deviceId !== undefined) persistedState.paired_device_id ??= deviceId;
   normalizeStatusReasons(persistedState, { allowEmptyPaused: true });
   persistedState.env = {
     ...persistedState.env,
@@ -1726,25 +1674,45 @@ function prepareExecutionStateForInstall(
 }
 
 export interface SaveExecutionStateOptions {
-  /**
-   * Omitted: sync the snapshot and flush its folder, reporting a failed flush
-   * after the install instead of rejecting. `true`: reject that failure with
-   * `StorageOutcomeUnknownError`. `false`: no sync.
-   */
   readonly durable?: boolean;
   readonly cancellation?: 'clear_before' | 'clear_after';
-  /**
-   * Checked synchronously under the execution write lock and again
-   * immediately before each atomic file install attempt, before a
-   * `clear_before` cancellation marker is cleared (CAN-9910); throws to refuse
-   * committing the state.
-   */
   readonly beforeInstall?: () => void;
 }
 
 interface InstallOptions extends SaveExecutionStateOptions {
-  readonly expectedRevision?: string;
+  readonly expectedRevision?: string | null;
 }
+
+const CLAIM_STOP_SEPARATOR = '/';
+const NO_STOP_REQUEST = '0';
+
+function claimOf(revision: string, stop: string | null): string {
+  return `${revision}${CLAIM_STOP_SEPARATOR}${stop ?? NO_STOP_REQUEST}`;
+}
+
+function claimPartsOf(expected: string | undefined): {
+  readonly revision: string | undefined;
+  readonly stop: string | undefined;
+} {
+  const [revision, stop] = expected?.split(CLAIM_STOP_SEPARATOR, 2) ?? [];
+  return { revision, stop };
+}
+
+export function claimedRevision(claim: string): string {
+  return claimPartsOf(claim).revision ?? claim;
+}
+
+export function claimSawStopRequest(claim: string): boolean {
+  const { stop } = claimPartsOf(claim);
+  return stop !== undefined && stop !== NO_STOP_REQUEST;
+}
+
+export function executionClaimAfterSave(claim: string, saved: string): string {
+  const { stop } = claimPartsOf(claim);
+  return stop === undefined ? saved : claimOf(saved, stop);
+}
+
+class ExecutionStopRequestedError extends Error {}
 
 async function unlinkExecutionCancellation(
   executionId: string,
@@ -1772,7 +1740,6 @@ async function readExecutionCancellation(
   }
 }
 
-/** Puts back a cancel request an install cleared but never landed (CAN-9910). */
 async function restoreExecutionCancellation(
   executionId: string,
   executionsDir: string,
@@ -1791,15 +1758,25 @@ async function installUnderLock(
   options?: InstallOptions,
 ): Promise<boolean> {
   const targetPath = getExecutionStatePath(persistedState.id, executionsDir);
+  const expected =
+    options?.expectedRevision === null
+      ? { revision: null, stop: undefined }
+      : claimPartsOf(options?.expectedRevision);
+  let expectedStop = expected.stop;
+  const stopChanged = async (): Promise<boolean> =>
+    expectedStop !== undefined &&
+    ((await readStateFileSignature(
+      getExecutionCancellationPath(persistedState.id, executionsDir),
+    )) ?? NO_STOP_REQUEST) !== expectedStop;
   if (
-    options?.expectedRevision !== undefined &&
-    (await readStateFileSignature(targetPath)) !== options.expectedRevision
+    (expected.revision !== undefined &&
+      (await readStateFileSignature(targetPath)) !== expected.revision) ||
+    (await stopChanged())
   ) {
     return false;
   }
   await admitExecutionWrite(persistedState.id, executionsDir);
   options?.beforeInstall?.();
-  /** The cancel request a `clear_before` install took out, until it lands. */
   let clearedCancellation: string | undefined;
   let installed = false;
   try {
@@ -1810,27 +1787,33 @@ async function installUnderLock(
         {
           encoding: 'utf8',
           durable: options?.durable ?? true,
-          // The lease may have ended or a hold may have arrived while the
-          // file was written (CAN-6198, CAN-9910).
+          ...(options?.expectedRevision === null && {
+            overwrite: false,
+            linkFallback: 'locked-rename' as const,
+          }),
           beforeInstall: async (): Promise<void> => {
             await refuseForeignExecutionOwner(persistedState.id, null);
             options?.beforeInstall?.();
-            // CAN-9910: the request this install supersedes is cleared only
-            // once every check admitted it, and checked again right before
-            // the rename; an install that fails or is refused after the
-            // clear puts the request back.
-            if (options?.cancellation === 'clear_before') {
-              clearedCancellation =
-                (await readExecutionCancellation(
+            const clears =
+              options?.cancellation === 'clear_before' &&
+              expectedStop !== NO_STOP_REQUEST;
+            const stopRequest = clears
+              ? await readExecutionCancellation(
                   persistedState.id,
                   executionsDir,
-                )) ?? clearedCancellation;
+                )
+              : undefined;
+            if (await stopChanged()) throw new ExecutionStopRequestedError();
+            if (clears) {
+              clearedCancellation = stopRequest ?? clearedCancellation;
               await unlinkExecutionCancellation(
                 persistedState.id,
                 executionsDir,
               );
-              options.beforeInstall?.();
+              if (expectedStop !== undefined) expectedStop = NO_STOP_REQUEST;
             }
+            if (clears || expectedStop !== undefined)
+              options?.beforeInstall?.();
           },
         },
       );
@@ -1865,6 +1848,7 @@ async function installUnderLock(
           `[pipelines] ${persistedState.id}: could not restore its cancel request: ${String(restoreError)}\n`,
         );
       });
+    if (error instanceof ExecutionStopRequestedError) return false;
     throw error;
   }
   return true;
@@ -1878,15 +1862,10 @@ export async function saveExecutionState(
   await saveExecutionStateIfUnchanged(state, executionsDir, undefined, options);
 }
 
-/**
- * {@link saveExecutionState}, installing only while the file still has
- * `expectedRevision` from {@link loadExecutionStateRevision}. Resolves false,
- * having written nothing, when another install came first.
- */
 export async function saveExecutionStateIfUnchanged(
   state: ExecutionState,
   executionsDir: string,
-  expectedRevision: string | undefined,
+  expectedRevision: string | null | undefined,
   options?: SaveExecutionStateOptions,
 ): Promise<boolean> {
   await fs.mkdir(executionsDir, { recursive: true });
@@ -1900,12 +1879,6 @@ export async function saveExecutionStateIfUnchanged(
   );
 }
 
-/**
- * `filePath` relative to the executions directory, or null outside it. The
- * daemon's pipeline host records paths through the canonical data root, while
- * Electron main reads the same store through the root it was given, which can
- * be a symlink (CAN-5958): a path passes lexically as named, or by realpath.
- */
 export function relativeToExecutionsDir(
   executionsDir: string,
   filePath: string,
@@ -2075,12 +2048,10 @@ function validateForeachState(
   }
 }
 
-/** Structural checks for the physical/logical shape introduced in version 8. */
 function validateCurrentExecutionState(
   state: ExecutionState,
   executionsDir: string,
 ): void {
-  // Callers validate after migration, so every supported version reaches here.
   if (state.version !== CURRENT_EXECUTION_STATE_VERSION) {
     throw new Error(
       `Execution state version ${String(state.version)} was not migrated before validation`,
@@ -2161,7 +2132,6 @@ function validateCurrentExecutionState(
       !definition ||
       definition.logical_job_id !== checkpoint.logical_job_id ||
       result?.status !== 'paused' ||
-      // A run-pipeline step offers its child's pause under the child's id.
       !(step?.pause_requested || step?.child_pause?.id === checkpoint.id)
     ) {
       throw new Error(`Pause checkpoint "${checkpoint.id}" is stale`);
@@ -2188,10 +2158,31 @@ export async function loadExecutionState(
   }
 }
 
-/**
- * The stored file's revision without reading it, as
- * {@link loadExecutionStateRevision} reports it; null when nothing is stored.
- */
+export async function readSavedRunOrigin(
+  executionId: string,
+  executionsDir: string,
+): Promise<{
+  readonly status: unknown;
+  readonly parentId: string | undefined;
+  readonly fromPairedDevice: boolean;
+}> {
+  const saved: unknown = JSON.parse(
+    await fs.readFile(
+      getExecutionStatePath(executionId, executionsDir),
+      'utf8',
+    ),
+  );
+  if (!isRecord(saved)) throw new Error('The saved run is unreadable.');
+  const { status, initiator, paired_device_id: deviceId } = saved;
+  return {
+    status,
+    parentId: nonEmptyString(saved.parent_execution_id),
+    fromPairedDevice:
+      deviceId !== undefined ||
+      (isRecord(initiator) && initiator.pairedDeviceId !== undefined),
+  };
+}
+
 export function readExecutionStateRevision(
   executionId: string,
   executionsDir: string,
@@ -2201,11 +2192,6 @@ export function readExecutionStateRevision(
   );
 }
 
-/**
- * The state with the revision of the file it was read from, for
- * {@link saveExecutionStateIfUnchanged}. Every install replaces the file, so a
- * later install changes the revision.
- */
 export async function loadExecutionStateRevision(
   executionId: string,
   executionsDir: string,
@@ -2220,19 +2206,29 @@ export async function loadExecutionStateRevision(
     if (fileErrorCode(error) === 'ENOENT') return null;
     throw error;
   }
-  // One handle pins one file: installs replace the file by rename, so these
-  // bytes and this revision belong together, and a later install changes the
-  // revision at the path.
   try {
     const stats = await handle.stat({ bigint: true });
     const parsed: unknown = JSON.parse(await handle.readFile('utf8'));
     return {
       state: parseExecutionStateDocument(parsed, executionId, executionsDir),
-      revision: `${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`,
+      revision: executionStateSignature(stats),
     };
   } finally {
     await handle.close();
   }
+}
+
+export async function loadExecutionClaim(
+  executionId: string,
+  executionsDir: string,
+): Promise<{ state: ExecutionState; claim: string } | null> {
+  const stop = await readStateFileSignature(
+    getExecutionCancellationPath(executionId, executionsDir),
+  );
+  const loaded = await loadExecutionStateRevision(executionId, executionsDir);
+  return (
+    loaded && { state: loaded.state, claim: claimOf(loaded.revision, stop) }
+  );
 }
 
 function parseExecutionStateDocument(
@@ -2283,6 +2279,11 @@ function parseExecutionStateDocument(
   ) {
     throw new Error('Invalid persisted child pipeline authorizations');
   }
+  if (
+    parsed.nesting_depth !== undefined &&
+    (!Number.isSafeInteger(parsed.nesting_depth) || parsed.nesting_depth < 1)
+  )
+    delete parsed.nesting_depth;
   parsed.inputs_persisted = parsed.inputs !== undefined;
   parsed.inputs = parsed.inputs ?? {};
   parsed.rerun_context = normalizeRerunContext(parsed.rerun_context);
@@ -2300,13 +2301,22 @@ function parseExecutionStateDocument(
   parsed.initiation_source = normalizeUsageInitiationSource(
     parsed.initiation_source,
   );
-  parsed.initiator = normalizeExecutionInitiator(parsed.initiator);
+  const savedInitiator: unknown = parsed.initiator;
+  parsed.initiator = normalizeExecutionInitiator(savedInitiator);
+  const savedDeviceId: unknown = parsed.paired_device_id;
+  if (
+    losesPairedDevice(savedInitiator, parsed.initiator) ||
+    savedDeviceId !== initiatorDeviceId(parsed.initiator)
+  )
+    parsed.initiator_unreadable = true;
+  else if (parsed.initiator_unreadable !== true)
+    delete parsed.initiator_unreadable;
+  parsed.paired_device_id = nonEmptyString(savedDeviceId);
+  if (parsed.paired_device_id === undefined) delete parsed.paired_device_id;
   parsed.agent_origin = normalizeAgentChatAddress(parsed.agent_origin);
   if (parsed.agent_origin === undefined) delete parsed.agent_origin;
-  // The stored value reaches telemetry (CAN-7095): only a closed code may.
   if (!isExecutionPersistFailureCode(parsed.persist_failure_code))
     delete parsed.persist_failure_code;
-  // So do the run's and its steps' failure codes (CAN-7118).
   dropUnknownFailureFields(parsed);
   if (!isExecutionFailureCode(parsed.plan_persist_failure_code))
     delete parsed.plan_persist_failure_code;
@@ -2316,7 +2326,6 @@ function parseExecutionStateDocument(
         for (const step of Object.values(job.steps))
           if (isRecord(step)) {
             dropUnknownFailureFields(step);
-            // A garbled block is no block: the step reads as a plain failure.
             if (
               step.bot_mode_block !== undefined &&
               parseBotModeStepBlock(step.bot_mode_block) === undefined
@@ -2334,11 +2343,6 @@ function parseExecutionStateDocument(
   return migrated;
 }
 
-/**
- * A run saved before a worktree's ID changed names it by its older ID, so
- * every reader sees the owners as current IDs: replay, locks and archive
- * fences then agree. Reading never writes; the next save records them.
- */
 function projectSavedWorktreeOwners(state: ExecutionState): void {
   if (state.project_id !== undefined && state.worktree_id !== undefined)
     state.worktree_id = worktreeIdForSavedReference(
@@ -2367,7 +2371,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-/** Drops a stored failure origin or code outside its closed set. */
 function dropUnknownFailureFields(record: {
   failure_origin?: unknown;
   failure_code?: unknown;
@@ -2409,7 +2412,6 @@ export function normalizeAgentChatAddress(
     : undefined;
 }
 
-/** Drop a persisted initiator that does not match a known shape. */
 export function normalizeExecutionInitiator(
   value: unknown,
 ): PipelineExecutionInitiator | undefined {
@@ -2423,6 +2425,7 @@ export function normalizeExecutionInitiator(
       const automationId = nonEmptyString(value.automationId);
       if (!automationId) return undefined;
       const automationName = nonEmptyString(value.automationName);
+      const pairedDeviceId = nonEmptyString(value.pairedDeviceId);
       return {
         kind: 'automation',
         automationId,
@@ -2431,6 +2434,7 @@ export function normalizeExecutionInitiator(
           ? { ifCommandOutput: value.ifCommandOutput }
           : {}),
         ...(value.background === true ? { background: true } : {}),
+        ...(pairedDeviceId ? { pairedDeviceId } : {}),
       };
     }
     case 'app_advisor': {
@@ -2456,6 +2460,34 @@ export function normalizeExecutionInitiator(
     default:
       return undefined;
   }
+}
+
+export function initiatorDeviceId(
+  initiator: PipelineExecutionInitiator | undefined,
+): string | undefined {
+  return initiator?.kind === 'automation'
+    ? initiator.pairedDeviceId
+    : undefined;
+}
+
+function losesPairedDevice(
+  saved: unknown,
+  read: PipelineExecutionInitiator | undefined,
+): boolean {
+  if (saved === undefined) return false;
+  if (!isRecord(saved)) return true;
+  if (saved.pairedDeviceId !== undefined)
+    return read?.kind !== 'automation' || read.pairedDeviceId === undefined;
+  return (
+    read === undefined && saved.kind !== 'agent' && saved.kind !== 'webhook'
+  );
+}
+
+export function replayInitiator(
+  saved: PipelineExecutionInitiator | undefined,
+  given: PipelineExecutionInitiator | undefined,
+): PipelineExecutionInitiator | undefined {
+  return initiatorDeviceId(saved) !== undefined ? saved : (given ?? saved);
 }
 
 function normalizeRerunContext(
@@ -2487,11 +2519,13 @@ function normalizeRerunContext(
   const taskReady = eventData.task_ready;
   if (isRecord(taskReady)) {
     const taskText = taskReady.task_text;
+    const planText = taskReady.plan_text;
     if (typeof taskText === 'string') {
       return {
         event_data: {
           task_ready: {
             task_text: taskText,
+            ...(typeof planText === 'string' && { plan_text: planText }),
           },
         },
       };
@@ -2556,14 +2590,10 @@ export async function setExecutionHidden(
   executionId: string,
   hidden: boolean,
   executionsDir: string,
-  // Receipt settlement shares the state/delete lock so cleanup cannot remove
-  // the execution and then have an in-flight writer recreate its payload.
   commitVisibilityReceipt?: (state: ExecutionState) => Promise<void>,
   signal?: AbortSignal,
 ): Promise<ExecutionState | null> {
   return withExecutionWriteLock(executionId, executionsDir, async () => {
-    // A disconnected desktop can be replaced while its request waits. Refuse
-    // that stale intent under the lock before it can undo the new owner's choice.
     signal?.throwIfAborted();
     const state = await loadExecutionState(executionId, executionsDir);
     if (!state) {
@@ -2592,14 +2622,15 @@ export async function setExecutionHidden(
 export async function requestExecutionCancellation(
   executionId: string,
   executionsDir: string,
+  endingChildren?: readonly string[],
 ): Promise<void> {
-  // Any process may ask a run to stop, except a runner whose lease ended
-  // (CAN-6198): the marker travels with the run's handoff.
   await refuseForeignExecutionOwner(executionId, null);
   await fs.mkdir(executionsDir, { recursive: true });
+  if (!endingChildren && (await readEndingChildren(executionId, executionsDir)))
+    return;
   await writeFileAtomically(
     getExecutionCancellationPath(executionId, executionsDir),
-    'cancel',
+    endingChildren ? JSON.stringify({ endingChildren }) : 'cancel',
     {
       encoding: 'utf8',
       durable: true,
@@ -2614,6 +2645,61 @@ export async function clearExecutionCancellation(
 ): Promise<void> {
   await withExecutionWriteLock(executionId, executionsDir, async () => {
     await admitExecutionWrite(executionId, executionsDir);
+    await unlinkExecutionCancellation(executionId, executionsDir);
+  });
+}
+
+export async function readEndingChildren(
+  executionId: string,
+  executionsDir: string,
+): Promise<string[] | null> {
+  const content = await readExecutionCancellation(executionId, executionsDir);
+  if (!content?.startsWith('{')) return null;
+  try {
+    const parsed: unknown = JSON.parse(content);
+    const children: unknown =
+      typeof parsed === 'object' && parsed !== null
+        ? Reflect.get(parsed, 'endingChildren')
+        : undefined;
+    return Array.isArray(children)
+      ? children.filter((child): child is string => typeof child === 'string')
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function listEndingExecutions(
+  executionsDir: string,
+): Promise<string[]> {
+  const names = await fs
+    .readdir(executionsDir)
+    .catch((error: unknown): string[] => {
+      if (fileErrorCode(error) === 'ENOENT') return [];
+      throw error;
+    });
+  const ending: string[] = [];
+  for (const name of names) {
+    if (!name.endsWith('.cancel')) continue;
+    const executionId = name.slice(0, -'.cancel'.length);
+    const children = await readEndingChildren(executionId, executionsDir).catch(
+      () => null,
+    );
+    if (children) ending.push(executionId);
+  }
+  return ending;
+}
+
+export async function finishExecutionCancellation(
+  executionId: string,
+  executionsDir: string,
+  cleanUp: (state: ExecutionState) => Promise<void>,
+): Promise<void> {
+  await withExecutionWriteLock(executionId, executionsDir, async () => {
+    const state = await loadExecutionState(executionId, executionsDir);
+    if (state?.status !== 'cancelled') return;
+    await admitExecutionWrite(executionId, executionsDir);
+    await cleanUp(state);
     await unlinkExecutionCancellation(executionId, executionsDir);
   });
 }
@@ -2672,19 +2758,10 @@ interface CachedExecutionSummary {
   summary: ExecutionSummary;
 }
 
-/**
- * Summaries derived from each state file, keyed by executions directory and
- * file name. A summary depends only on its file's contents, and every save
- * replaces the file through a rename, so an unchanged inode, size, and
- * modification and change times mean an unchanged summary. Listings stat
- * every file but parse only new or rewritten ones, and retain nothing larger
- * than the summaries. Callers receive copies, never the cached objects.
- */
 const executionSummaryCache = new Map<
   string,
   Map<string, CachedExecutionSummary>
 >();
-/** Parses shared by overlapping listings of the same file version. */
 const pendingExecutionSummaries = new Map<
   string,
   Promise<CachedExecutionSummary | null>
@@ -2701,7 +2778,7 @@ async function readStateFileSignature(
 ): Promise<string | null> {
   try {
     const stats = await fs.stat(filePath, { bigint: true });
-    return `${stats.ino}:${stats.size}:${stats.mtimeNs}:${stats.ctimeNs}`;
+    return executionStateSignature(stats);
   } catch (error) {
     if (fileErrorCode(error) === 'ENOENT') return null;
     throw error;
@@ -2712,8 +2789,6 @@ function summaryCacheFor(
   executionsDir: string,
 ): Map<string, CachedExecutionSummary> {
   const existing = executionSummaryCache.get(executionsDir);
-  // Re-inserting keeps the most recently listed directories last, so the
-  // bound below evicts the directory listed longest ago.
   executionSummaryCache.delete(executionsDir);
   const cache = existing ?? new Map<string, CachedExecutionSummary>();
   executionSummaryCache.set(executionsDir, cache);
@@ -2746,18 +2821,14 @@ function loadExecutionSummaryOnce(
   return load;
 }
 
-/**
- * Newest first, ties broken by id, with each parent's direct-child count.
- * `child_count` is assigned on the objects the caller receives.
- */
 function orderExecutionSummaries<T>(
   entries: T[],
   summaryOf: (entry: T) => ExecutionSummary,
 ): T[] {
+  const startedAt = (entry: T): number =>
+    new Date(summaryOf(entry).started_at).getTime() || 0;
   const ordered = entries.sort((left, right) => {
-    const startedDiff =
-      new Date(summaryOf(right).started_at).getTime() -
-      new Date(summaryOf(left).started_at).getTime();
+    const startedDiff = startedAt(right) - startedAt(left);
     if (startedDiff !== 0) {
       return startedDiff;
     }
@@ -2810,8 +2881,6 @@ async function listCachedExecutionSummaries(
     fileNames,
     EXECUTION_SUMMARY_READ_CONCURRENCY,
     async (fileName): Promise<ExecutionSummary | null> => {
-      // Outside the per-file catch: an aborted list stops reading state
-      // files instead of finishing the whole store scan.
       signal?.throwIfAborted();
       try {
         const signature = await readStateFileSignature(
@@ -2829,9 +2898,6 @@ async function listCachedExecutionSummaries(
                 fileName,
                 signature,
               );
-        // `null` means the file disappeared mid-listing (ENOENT): there is
-        // nothing left to relocate or delete, so it is not reported as
-        // unreadable.
         if (!entry) {
           cache.delete(fileName);
           return null;
@@ -2867,14 +2933,6 @@ export async function listExecutionSummaries(
 
 export interface ExecutionSummariesForArchival {
   summaries: ExecutionSummary[];
-  /**
-   * State files that exist but could not be loaded (corrupt JSON, unsupported
-   * version, ids that fail validation, …). They cannot be attributed to any
-   * worktree, so archival cleanup never deletes them — skipping them loses
-   * nothing, but callers surface them as warnings instead of failing the
-   * whole archive (a single foreign file in the shared executions directory
-   * must not brick every worktree deletion).
-   */
   unreadableFiles: string[];
 }
 
@@ -2889,12 +2947,6 @@ export async function listExecutionSummariesForArchival(
   return { summaries, unreadableFiles };
 }
 
-/**
- * Like {@link listExecutionSummaries}, but keeps the parsed `ExecutionState`
- * alongside each summary so callers that need both (e.g. the archived
- * containers' Pipelines tab feeding `DagProgressBar` per row) parse each
- * state file exactly once instead of re-reading per execution.
- */
 export async function listExecutionSummariesWithStates(
   executionsDir: string,
 ): Promise<ExecutionSummaryWithState[]> {
@@ -2909,7 +2961,6 @@ export async function listExecutionSummariesWithStates(
             entry.name.slice(0, -'.json'.length),
             executionsDir,
           );
-          // `null` means the file disappeared mid-listing (ENOENT).
           return state ? { summary: toSummary(state), state } : null;
         } catch {
           return null;
@@ -2931,11 +2982,6 @@ export async function listExecutionSummariesWithStates(
   }
 }
 
-/**
- * A stored state's text, parsed, checked and migrated as
- * {@link loadExecutionState} reads it, without opening any file: for a reader
- * that bounds and confines the bytes itself (CAN-9910 s20v2).
- */
 export function parseExecutionStateText(
   raw: string,
   executionId: string,
@@ -2945,10 +2991,6 @@ export function parseExecutionStateText(
   return parseExecutionStateDocument(parsed, executionId, executionsDir);
 }
 
-/**
- * Summaries for states already read, ordered and counted as
- * {@link listExecutionSummariesWithStates} returns them.
- */
 export function summarizeExecutionStates(
   states: readonly ExecutionState[],
 ): ExecutionSummaryWithState[] {
@@ -2970,10 +3012,15 @@ function resetRunningStep(step: StepResult): StepResult {
     agent_recovery: step.agent_recovery,
     agent_recovery_history: step.agent_recovery_history,
     recovery_count: step.recovery_count,
-    // The checkpoint's Ledger agent session resumes with it.
     ...(step.agent_recovery && step.ledger_agent_session_id
       ? { ledger_agent_session_id: step.ledger_agent_session_id }
       : {}),
+    ...(step.agent_recovery &&
+      step.agentTerminalMode === false && { agentTerminalMode: false }),
+    ...(step.child_execution_id !== undefined && {
+      child_execution_id: step.child_execution_id,
+    }),
+    ...(step.action_progress && { action_progress: step.action_progress }),
   };
 }
 
@@ -3371,11 +3418,9 @@ export function prepareMatrixJobRetryState(
   retryState.completed_at = undefined;
   resetExecutionPauseClock(retryState);
   retryState.error = undefined;
-  // The failed run reported why it failed; the retry starts clean (CAN-7118).
   delete retryState.failure_origin;
   delete retryState.failure_code;
   delete retryState.plan_persist_failure_code;
-  // A retried run is no longer the run a newer one replaced.
   delete retryState.superseded_by;
   retryState.report_outputs = undefined;
   retryState.pending_input = undefined;
@@ -3466,8 +3511,6 @@ function shouldResetEntireInterruptedJobForRetry(
 }
 
 function isInterruptedRetryJob(job: JobResult): boolean {
-  // A continue-on-error job can fail while its dependency-gating conclusion is
-  // success. Retry the work outcome in addition to conclusion-based failures.
   return (
     job.status === 'failure' ||
     job.conclusion === 'failure' ||
@@ -3591,11 +3634,9 @@ export function prepareRetryState(state: ExecutionState): ExecutionState {
   retryState.completed_at = undefined;
   resetExecutionPauseClock(retryState);
   retryState.error = undefined;
-  // The failed run reported why it failed; the retry starts clean (CAN-7118).
   delete retryState.failure_origin;
   delete retryState.failure_code;
   delete retryState.plan_persist_failure_code;
-  // A retried run is no longer the run a newer one replaced.
   delete retryState.superseded_by;
   retryState.report_outputs = undefined;
   retryState.plan_hash_before = undefined;
@@ -3626,7 +3667,6 @@ function recoverJobResult(
       incomplete = true;
       continue;
     }
-    // A step held for memory never started; it waits to start again.
     if (currentStep.status === 'waiting_for_capacity') {
       job.steps[step.id] = { ...currentStep, status: 'pending' };
       recoveredRunningStep = true;
@@ -3781,7 +3821,6 @@ function applyExecutionResumeSelection(
         `Status reason "${reason.id}" no longer has a valid step checkpoint`,
       );
     }
-    // A child's own approval resumes that child by its own reason (CAN-6868).
     if (
       reason.kind === 'action_paused' &&
       step.status === 'paused' &&
@@ -3860,8 +3899,6 @@ function applyExecutionResumeSelection(
     job.conclusion = undefined;
     job.outcome = undefined;
   }
-  // Every selected reason requeued its job; a job that is no longer paused has
-  // no pause checkpoint (see syncPendingPauseForJob).
   const requeuedJobIds = new Set(
     prepared.status_reasons
       .filter((reason) => selectedIds.has(reason.id))
@@ -3888,22 +3925,14 @@ export function prepareExecutionResume(
   applyExecutionResumeSelection(prepared, state.id, selection);
   prepared.status = 'pending';
   prepared.completed_at = undefined;
-  // Bank the pause the moment the user resumes, so the wait is excluded even
-  // if the run never reaches `running` again.
   endExecutionPause(prepared);
   return prepared;
 }
 
-/**
- * Prepares paused jobs for recovery without resetting sibling jobs that are
- * still running in the same live execution. The caller merges the selected
- * jobs and remaining reasons into its in-memory execution state.
- */
 export function prepareActiveExecutionResume(
   state: ExecutionState,
   selection: {
     statusReasonIds: readonly string[];
-    /** Jobs a pause answer of the same resume already requeued. */
     requeuedJobIds?: ReadonlySet<string>;
   },
 ): ExecutionState {
@@ -3981,4 +4010,15 @@ export function findResumePoint(state: ExecutionState): ResumePoint | null {
   }
 
   return null;
+}
+
+export function childExecutionIdsOf(state: ExecutionState): string[] {
+  const ids = new Set<string>();
+  for (const job of Object.values(state.jobs))
+    for (const step of Object.values(job.steps))
+      if (step.child_execution_id) ids.add(step.child_execution_id);
+  for (const reason of state.status_reasons)
+    if (reason.source.child_execution_id)
+      ids.add(reason.source.child_execution_id);
+  return [...ids];
 }

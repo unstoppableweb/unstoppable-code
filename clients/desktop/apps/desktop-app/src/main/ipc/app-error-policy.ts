@@ -1,7 +1,6 @@
 import { is } from '@electron-toolkit/utils';
 import { showsRawErrorDetail } from '@canopy/protocol/app-errors';
 
-/** Build facts are evaluated per call; absent or broken policy fails closed. */
 export function ipcShowsRawErrorDetail(): boolean {
   try {
     if (

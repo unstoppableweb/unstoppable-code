@@ -1,19 +1,3 @@
-// Arm definitions for the Codex follow-up comparison. Each arm is one
-// thread-scoped launch on the same warm pooled app-server; nothing here
-// changes the process profile, the home or production behaviour. Arms differ
-// from the existing launches only in the keys named below.
-//
-//   baseline            existing browser launch (model gpt-6-sol, flat dynamic tools)
-//   notify-empty        baseline + thread `notify = []`
-//   coding-control-after coding launch run after the suppressed thread (notify live again?)
-//   direct-model        baseline with a catalog model whose tool_mode is null
-//   namespaced-direct   one dynamic tool namespace + code_mode.direct_only_tool_namespaces
-//   toggles-context     baseline + helper-tool feature toggles; scripted usage ramp
-//
-// Config keys were located in the pinned binary's strings (CodeModeConfigToml
-// carries direct_only_tool_namespaces; the bundled model catalog carries
-// per-model tool_mode). Whether the runtime honours them is what the native
-// run observes; unknown or ineffective keys show up as an unchanged surface.
 import { CONTEXT_CHECKPOINT_TOKENS } from '../shared/followup-policy.mjs';
 import {
   BROWSER_AGENT_TOOL_NAMES,
@@ -38,10 +22,8 @@ export const ARM_IDS = Object.freeze([
 ]);
 
 export const BROWSER_NAMESPACE = 'bap0_browser';
-/** Bundled catalog slug whose `tool_mode` is null (no code-mode-only routing). */
 export const DIRECT_MODEL = 'gpt-5.5';
 
-/** Helper/search/code-mode related feature keys found in the pinned binary. */
 export const HELPER_TOGGLE_FEATURES = Object.freeze([
   'default_mode_request_user_input',
   'send_async_message',
@@ -55,12 +37,10 @@ export const HELPER_TOGGLE_FEATURES = Object.freeze([
   'js_repl',
   'js_repl_tools_only',
 ]);
-/** Retry subset when the full list is rejected at thread start. */
 export const HELPER_TOGGLE_FEATURES_MINIMAL = Object.freeze(
   HELPER_TOGGLE_FEATURES.slice(0, 3),
 );
 
-/** Scripted synthetic `last` input tokens per response; the final one crosses 125k. */
 export const CONTEXT_USAGE_RAMP = Object.freeze([
   90_000,
   110_000,
@@ -149,13 +129,6 @@ function namespacedDynamicTools() {
   ];
 }
 
-/**
- * Thread/start params for one arm.
- *
- * @param {string} id
- * @param {{ epochDir: string, project: string, baseUrl: string, ambientMcpServerNames: readonly string[] }} input
- * @param {{ minimalToggles?: boolean }} [options]
- */
 export function armThreadParams(id, input, options = {}) {
   armDefinition(id);
   if (id === 'coding-control-after')
@@ -219,7 +192,6 @@ export function armThreadParams(id, input, options = {}) {
   }
 }
 
-/** Host-tool allowlist (namespace-aware) for one arm. */
 export function armAllowedTools(id) {
   const definition = armDefinition(id);
   if (definition.kind !== 'browser') return [];
@@ -229,10 +201,6 @@ export function armAllowedTools(id) {
   }));
 }
 
-/**
- * Scripted conversation for one arm. The exec step is last so a rejected or
- * unrewritable custom call cannot hide the surface or the earlier calls.
- */
 export function armScenario(id, { wrapperSource } = {}) {
   const definition = armDefinition(id);
   if (definition.kind === 'coding') return codingScenario();
@@ -286,12 +254,6 @@ export function armScenario(id, { wrapperSource } = {}) {
   };
 }
 
-/**
- * JavaScript sent to `exec`. Every probe is wrapped so a denial is recorded
- * as data, never thrown; the result line is machine-readable and the targets
- * are synthetic. Independent evidence (marker file, loopback listener) is
- * checked by the host, not by this script.
- */
 export function wrapperProbeSource({
   hostFile,
   envName,

@@ -23,11 +23,6 @@ import type {
   WorktreeRecordTarget,
 } from './worktree-record-decisions';
 
-// The worktree creation members of `W5RecordDecisionPort` (W6b), applied
-// through the list writers the records used, unchanged. Kept apart so the
-// other ports' importers do not load it.
-
-/** Thrown inside the locked update, so the refused write never happens. */
 function refuse(refusal: WorktreeCreationRecordRefusal): never {
   if (refusal.reason === 'checkout-reserved')
     refuseWorktreeCreation(
@@ -40,11 +35,6 @@ function refuse(refusal: WorktreeCreationRecordRefusal): never {
   );
 }
 
-/**
- * Leads the list with a reserved row under the list lock, in the create's
- * reservation step. Only a fully readable list proves the id, branch and
- * checkouts free; the row joins its sidebar group in the same write.
- */
 export async function applyWorktreeCreationReservation(
   workspaceId: string,
   decision: WorktreeCreationReservationDecision,
@@ -56,7 +46,6 @@ export async function applyWorktreeCreationReservation(
     localSandboxEnabled?: boolean;
   },
 ): Promise<WorktreeCreationReservationOutcome> {
-  // Set by the updater, which runs under the list lock.
   const pass: WorktreeCreationReservationOutcome = { status: 'reserved' };
   const { expectedRevision } = preconditions;
   await updateWorkspaceWorktrees(
@@ -69,8 +58,6 @@ export async function applyWorktreeCreationReservation(
     },
     {
       requireAuthoritativeRead: true,
-      // Keyed collisions must not reconcile groups or persist filtered tombstones:
-      // a later candidate's no-effect failure may release the same key.
       shouldWrite:
         options?.persistCollisionCleanup === false
           ? (): boolean => pass.status !== 'collision'
@@ -97,12 +84,10 @@ export async function applyWorktreeCreationReservation(
   return pass;
 }
 
-/** Applies a setup record to the reserved incarnation under the list lock. */
 export async function applyReservedWorktreeRecord(
   target: ReservedWorktreeTarget,
   decision: WorktreeCreationSetupDecision,
 ): Promise<boolean> {
-  // Set by the updater, which runs under the list lock.
   const pass = { updated: false };
   await updateWorkspaceWorktrees(
     target.workspaceId,
@@ -116,13 +101,11 @@ export async function applyReservedWorktreeRecord(
       pass.updated = next.updated;
       return next.worktrees;
     },
-    // Only a complete existing list can prove the reservation is stale.
     { requireAuthoritativeRead: true, requireExistingList: true },
   );
   return pass.updated;
 }
 
-/** Promotes the row at the id, as a create that enforces no reservation did. */
 export function applyWorktreeSetupRecord(
   target: WorktreeRecordTarget,
   decision: WorktreeCreationPromoteDecision,
@@ -132,7 +115,6 @@ export function applyWorktreeSetupRecord(
   );
 }
 
-/** Removes the reserved incarnation under the list lock, tombstoning it. */
 export async function applyReservedWorktreeRemoval(
   target: ReservedWorktreeTarget,
   decision: WorktreeCreationReservationRemovalDecision,

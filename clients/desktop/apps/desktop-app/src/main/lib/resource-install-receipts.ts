@@ -1,10 +1,3 @@
-/**
- * Device-local, account-partitioned origin ledger (CAN-2962).
- * Editing, managed import, cache failure, sign-out, or revocation must never
- * erase organization origin. There is no general delete/clear API and
- * org-to-Personal conversion is rejected. Receipts are not access grants and
- * must stay out of telemetry, catalog sync, and default diagnostics.
- */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -112,13 +105,7 @@ function mergedUninstalledIds(
     : undefined;
 }
 
-// One writer per file across account-bound handles; account switches cannot
-// redirect a queued write, and a rejected write does not poison later writes.
 const writes = new Map<string, Promise<void>>();
-// The file whose queued write is running its caller's terminal validator.
-// That validator may read receipts (a collection update rereads its own
-// collection), so those reads see the committed file instead of waiting for
-// the write that waits on them. A write from inside it fails for the same reason.
 const validating = new AsyncLocalStorage<string>();
 
 function pendingWrite(file: string): Promise<void> | undefined {
@@ -272,8 +259,6 @@ export function createResourceInstallReceiptsStore(
             normalized.uninstalledLocalResourceIds?.length &&
             previous.length
           ) {
-            // A removal records only lifecycle state. It cannot advance or
-            // rewind source metadata captured before this queued mutation.
             const latest = previous[previous.length - 1];
             normalized = {
               ...normalizeReceipt(latest),
@@ -303,7 +288,6 @@ export function createResourceInstallReceiptsStore(
             ))
               previousHashes[id] = hash;
           }
-          // Older writers cannot justify a new baseline for existing copies.
           if (
             normalized.localContentHashes ||
             Object.keys(previousHashes).length
@@ -409,14 +393,10 @@ export function createResourceInstallReceiptsStore(
       return run;
     },
     rollbackInstall(receipt, previous): Promise<void> {
-      // Only an aborted install may undo its newly created aliases. Preserve
-      // older origins and any aliases added by another operation meanwhile.
       const nested = nestedWriteError(file);
       if (nested) return Promise.reject(nested);
       const run = (writes.get(file) ?? Promise.resolve()).then(
         async (): Promise<void> => {
-          // Strict like every other mutation: a malformed account entry must
-          // fail the rollback instead of being rewritten as an empty array.
           const state = await readReceipts(file, true, false);
           const pending = state.pendingCollection;
           const skills = state.pendingSkills;
@@ -443,15 +423,12 @@ export function createResourceInstallReceiptsStore(
             ? state.byAccount[accountId]
             : [];
           const next = rows.map((row): unknown => {
-            // Malformed rows are provenance too: carry them through untouched.
             if (!isInstallReceipt(row)) return row;
             if (
               row.family !== receipt.family ||
               row.remoteId !== receipt.remoteId
             )
               return row;
-            // An alias an uninstall marked removed since stays with its
-            // marker: a marker without its alias makes the row invalid.
             const added = (receipt.localResourceIds ?? []).filter(
               (id) =>
                 !previous?.localResourceIds?.includes(id) &&
@@ -460,14 +437,6 @@ export function createResourceInstallReceiptsStore(
             const aliases = (row.localResourceIds ?? []).filter(
               (id) => !added.includes(id),
             );
-            // A failed skill or workflow replacement must not advance its
-            // installed hash or attribution: the organization content check
-            // reads a workflow's hash (CAN-5678). Compare the whole attempted
-            // snapshot so rollback cannot erase a later update; aliases are
-            // reconciled separately. Wire-projected skill origin-copy plans
-            // strip host-only attribution before crossing the wire, so when
-            // neither `receipt` nor `previous` carries host-only attribution,
-            // compare the wire-safe fields and preserve `row`'s attribution.
             if (
               (row.family === 'skills' || row.family === 'pipelines') &&
               previous
@@ -512,8 +481,6 @@ export function createResourceInstallReceiptsStore(
                 };
               }
             }
-            // A later update keeps the row, but an alias the attempt revived
-            // from removed is removed again: its copy didn't stay.
             const revived = (
               previous?.uninstalledLocalResourceIds ?? []
             ).filter(
@@ -624,8 +591,6 @@ export async function hasPendingSkillReceipts(): Promise<boolean> {
   return Boolean((await readReceipts(file, true, false)).pendingSkills);
 }
 
-// The daemon opens a replacement responder only after its old reservation
-// drains. At that boundary recover either outcome, including a lost reply.
 export function settleCollectionReceipt(
   revision?: string,
   dataDir = getDataDir(),

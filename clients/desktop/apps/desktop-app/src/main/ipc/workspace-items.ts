@@ -1,21 +1,3 @@
-/**
- * Workspace items IPC — Notes/Prompts/Attachments for the shared activity
- * cards. Notes, prompts and attachment imports and lists are compatibility
- * projections over `core.workspace.item.*` on the desktop dispatcher:
- *
- * - Cowork workspaces keep notes, prompts, and pre-S2 attachment I/O under the
- *   brand-managed subdirs (`../lib/standalone-workspace-files`), while
- *   receipt-based rollback of promoted Cowork attachments runs exclusively on
- *   `core-daemon` (`core.workspace.item.rollbackPromoted`, CAN-4735 / CAN-9912).
- *   Chat draft files stay in private app data until promoted; discard uses core
- *   item deletion.
- * - Code workspaces store notes/prompts machine-locally under
- *   `{dataDir}/workspaces/{workspaceId}/notes|prompts/` with branch-origin
- *   tracking (`../lib/workspace-items`), and keep attachments in the
- *   per-worktree attachment dirs.
- *
- * The renderer is storage-agnostic: one `window.api.workspaceItems` surface.
- */
 import { canopyPermissionDeniedError } from '@canopy/core-runtime';
 import { CORE_WORKSPACE_ITEM_ROLLBACK_MAX_RECEIPTS } from '@canopy/protocol/canopy-core';
 import { encodeChatDraftAttachmentScope } from '@canopy/desktop-shared/lib/chat-draft-attachment-scope';
@@ -47,9 +29,11 @@ import {
 } from '@canopy/desktop-shared/types';
 import { isSafeAttachmentLeaf } from '../lib/chat-draft-attachment-files';
 import { isDraftAttachmentWorkspace } from '../canopy-runtime/core-workspace-items-adapter';
-import { rollbackPromotedAttachmentsInDaemon } from '../canopy-runtime/daemon-workspace-items-route';
+import {
+  readPromptFileInDaemon,
+  rollbackPromotedAttachmentsInDaemon,
+} from '../canopy-runtime/daemon-workspace-items-route';
 import { preserveRuntimeCauseError } from '../canopy-runtime/runtime-cause-error';
-import { readWorkspacePromptBodyByPath } from '../lib/workspace-prompt-mentions';
 import { chooseFilesForEvent } from '../lib/dialog-window';
 import { validateId } from '../lib/validation';
 import { assertWritableScope } from '../lib/read-only-scope';
@@ -68,15 +52,13 @@ import {
   readTextItemForIpc,
   saveTextItemForIpc,
 } from '../canopy-runtime/workspace-item-notes-dispatch';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import type { DesktopIpcCallerResolver } from './file-tree';
 import { registerIpcHandler } from './register';
 
-/** The dispatcher and caller resolver the workspace item channels project onto. */
 export interface WorkspaceItemsIpcRuntime {
   dispatcher: WorkspaceItemsDispatcher;
   resolveCaller: DesktopIpcCallerResolver;
-  /** Optional override for tests wiring an in-memory daemon route. */
-  rollbackPromotedAttachments?: typeof rollbackPromotedAttachmentsInDaemon;
 }
 
 function assertLocalDraftAttachmentAccess(
@@ -94,13 +76,8 @@ function assertLocalDraftAttachmentAccess(
 export function registerWorkspaceItemHandlers(
   runtime: WorkspaceItemsIpcRuntime,
 ): void {
-  // Clean up any ephemeral Cowork attachment staging directories left behind by
-  // an interrupted prior process, independent of future imports (CAN-9912).
   void cleanupOrphanedEphemeralCoworkStages().catch(() => undefined);
 
-  // Notes and prompts: core.workspace.item.list, get, upsert and delete. Each
-  // handler reads its fields first, so a missing payload keeps its legacy
-  // TypeError.
   registerIpcHandler<[WorkspaceNotesListRequest], WorkspaceNoteItem[]>(
     IPC_CHANNELS.workspaceNotesList,
     async (event, req) => {
@@ -144,6 +121,7 @@ export function registerWorkspaceItemHandlers(
         {
           projectId,
           ...(noteId !== undefined ? { itemId: noteId } : {}),
+          expectedRevision: req.expectedRevision,
           title,
           content,
           ...(originWorktreeId !== undefined ? { originWorktreeId } : {}),
@@ -155,6 +133,8 @@ export function registerWorkspaceItemHandlers(
   registerIpcHandler<[WorkspaceNoteDeleteRequest], void>(
     IPC_CHANNELS.workspaceNotesDelete,
     async (event, req) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
       const projectId = req.projectId;
       const noteId = req.noteId;
       await deleteTextItemForIpc(
@@ -163,6 +143,8 @@ export function registerWorkspaceItemHandlers(
         'note',
         projectId,
         noteId,
+        assertCanRemove,
+        req.expectedRevision,
       );
     },
   );
@@ -199,17 +181,12 @@ export function registerWorkspaceItemHandlers(
     [WorkspacePromptReadByPathRequest],
     WorkspacePromptReadByPathResponse
   >(IPC_CHANNELS.workspacePromptsReadByPath, async (_event, req) => {
-    validateId(req.projectId, 'projectId');
-    // shortcut: prompt-mention expansion reads by host path until provider
-    // prompt consumption moves to core (Phase 5 inventory debt). Path
-    // validation and the read live in the shared main lib so the portal send
-    // path's expansion enforces the exact same containment.
-    return {
-      content: await readWorkspacePromptBodyByPath(
-        req.projectId,
-        req.absolutePath,
-      ),
-    };
+    const workspaceId = req.projectId;
+    const path = req.absolutePath;
+    validateId(workspaceId, 'projectId');
+    if (typeof path !== 'string' || path === '')
+      throw new Error('Invalid absolutePath: must be a non-empty string');
+    return readPromptFileInDaemon({ workspaceId, path });
   });
 
   registerIpcHandler<[WorkspacePromptSaveRequest], WorkspacePromptItem>(
@@ -227,6 +204,7 @@ export function registerWorkspaceItemHandlers(
         {
           projectId,
           ...(promptId !== undefined ? { itemId: promptId } : {}),
+          expectedRevision: req.expectedRevision,
           title,
           content,
           ...(originWorktreeId !== undefined ? { originWorktreeId } : {}),
@@ -238,6 +216,8 @@ export function registerWorkspaceItemHandlers(
   registerIpcHandler<[WorkspacePromptDeleteRequest], void>(
     IPC_CHANNELS.workspacePromptsDelete,
     async (event, req) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
       const projectId = req.projectId;
       const promptId = req.promptId;
       await deleteTextItemForIpc(
@@ -246,6 +226,8 @@ export function registerWorkspaceItemHandlers(
         'prompt',
         projectId,
         promptId,
+        assertCanRemove,
+        req.expectedRevision,
       );
     },
   );
@@ -254,8 +236,6 @@ export function registerWorkspaceItemHandlers(
     [WorkspaceAttachmentsListRequest],
     WorkspaceAttachmentItem[]
   >(IPC_CHANNELS.workspaceAttachmentsList, async (event, req) => {
-    // core.workspace.item.list; read the fields first so a missing payload
-    // keeps its legacy TypeError.
     const projectId = req.projectId;
     const worktreeId = req.worktreeId;
     return listAttachmentsForIpc(
@@ -277,7 +257,6 @@ export function registerWorkspaceItemHandlers(
 
     const hasClipboardItems =
       req.clipboardItems !== undefined && req.clipboardItems.length > 0;
-    // The native chooser stays in this host handler; only its picks travel.
     const selectedFilePaths =
       req.filePaths.length > 0 || hasClipboardItems
         ? req.filePaths
@@ -286,8 +265,6 @@ export function registerWorkspaceItemHandlers(
       return { attachments: [] };
     }
 
-    // core.workspace.item.import; Cowork and App Advisor keep workspace-level
-    // attachments even when Electron's in-memory registry cache is cold.
     const scope = await resolveWorkspaceItemsChannelScope(
       req.projectId,
       req.worktreeId,
@@ -304,8 +281,8 @@ export function registerWorkspaceItemHandlers(
   registerIpcHandler<[WorkspaceAttachmentDeleteRequest], void>(
     IPC_CHANNELS.workspaceAttachmentsDelete,
     async (event, req) => {
-      // core.workspace.item.delete; read the fields first so a missing payload
-      // keeps its legacy TypeError.
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
       const projectId = req.projectId;
       const worktreeId = req.worktreeId;
       const filename = req.filename;
@@ -315,6 +292,8 @@ export function registerWorkspaceItemHandlers(
         projectId,
         worktreeId,
         filename,
+        assertCanRemove,
+        req.shownPath,
       );
     },
   );
@@ -392,9 +371,7 @@ export function registerWorkspaceItemHandlers(
         ...(request.reconcileOnly ? { reconcileOnly: true } : {}),
       };
       return preserveRuntimeCauseError(
-        runtime.rollbackPromotedAttachments
-          ? runtime.rollbackPromotedAttachments(rollbackParams)
-          : rollbackPromotedAttachmentsInDaemon(rollbackParams),
+        rollbackPromotedAttachmentsInDaemon(rollbackParams),
       );
     },
   );

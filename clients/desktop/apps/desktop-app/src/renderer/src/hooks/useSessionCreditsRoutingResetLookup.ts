@@ -15,37 +15,20 @@ import { scheduleAt } from '@/lib/scheduleAt';
 import { useChatStore } from '@/stores/chatStore';
 import { useObservabilityStore } from '@/stores/observabilityStore';
 
-/** Shortest wait between two of the hook's own usage reads. */
 const MIN_RECHECK_MS = 60_000;
 
 interface ReadOutcome {
-  /** The overview the refresh resolved with; absent when it rejected. */
   usage?: AgentUsageOverview;
-  /** The provider's Retry-After, when its usage read was refused. */
   retryAt?: string;
 }
 
-/**
- * Lookup state for one routing activation of one chat. It lives in a ref so
- * an effect restart (the banner clearing, a model change) neither repeats a
- * read inside a Retry-After window nor forgets the provider that hit the limit.
- */
 interface LookupRecord {
-  /** `${chatId}:${activatedAt}`; each activation of each chat has its own. */
   key: string;
-  /** Provider passed by the click that activated this routing. */
   remembered: AgentProviderType | undefined;
-  /**
-   * The provider checked for this activation once resolved; `null` when the
-   * limit came from a provider whose usage can't be read here.
-   */
   provider: NativeAccountProvider | null | undefined;
   firstReadSettled: boolean;
-  /** When the next own read may start; `undefined` once retries expired. */
   nextCheckAt: number | undefined;
-  /** A read that has not settled yet, shared across effect restarts. */
   inFlight: Promise<ReadOutcome> | undefined;
-  /** Set once the reset time was written. */
   done: boolean;
 }
 
@@ -55,7 +38,6 @@ function isNativeAccountProvider(
   return provider === 'claude' || provider === 'codex';
 }
 
-/** Stores `record`, dropping the chat's records for earlier activations. */
 function replaceChatRecord(
   records: Map<string, LookupRecord>,
   chatId: string,
@@ -79,11 +61,6 @@ function createRecord(key: string): LookupRecord {
   };
 }
 
-/**
- * When the hook may read again after a read that wrote nothing: Retry-After
- * with a floor, a default interval otherwise, and never past the seven-day
- * expiry that also bounds Schedule Resume. `undefined` means stop reading.
- */
 function nextCheckAfter(
   activatedAt: number,
   now: number,
@@ -98,8 +75,6 @@ function nextCheckAfter(
       ...(retryAt !== undefined ? { retryAt } : {}),
     }),
   );
-  // The helper clamps to the expiry, which can sit inside the floor; the floor
-  // keeps a clamp from turning into a tight loop.
   const at =
     Number.isFinite(suggested) && suggested > now + MIN_RECHECK_MS
       ? suggested
@@ -109,50 +84,18 @@ function nextCheckAfter(
 
 export interface SessionCreditsRoutingResetLookupInput {
   routing: AiCreditsRoutingState | undefined;
-  /** `inEffect` from `useEffectiveAiCreditsRouting`. */
   inEffect: boolean;
-  /** True when the chat can run on the provider subscription. */
   subscriptionUsable: boolean;
-  /** `tab.llmProviderUsageLimitBanner?.provider`, when still present. */
   bannerProvider: AgentProviderType | undefined;
   billedProvider: NativeAccountProvider | undefined;
-  /** Native model whose subscription windows apply to the billed provider. */
   model: string | undefined;
   target: { projectId: string; worktreeId: string; chatId: string } | null;
-  /** Whether the chat's state is committed through the chat-state boundary. */
   live: boolean;
 }
 
-/**
- * Learns the reset time for "just this chat" AI Credits routing that started
- * without one (CAN-7484), so the auto-revert in `useEffectiveAiCreditsRouting`
- * can end it when the plan resets.
- *
- * While the routing is in effect with no `resetsAt` and the subscription could
- * pay, the hook reads the limited provider's usage, then reads again after the
- * provider's Retry-After (at least a minute apart, 15 minutes by default) until
- * a read shows a future reset, or until seven days after activation. Usage that
- * main pushes into the observability store after the first read counts too.
- * The first future reset that `classifyProviderUsageSnapshot` reports, the
- * same rule the routing card uses, is saved with `setAiCreditsRoutingResetsAt`;
- * the store ignores it if the routing changed meanwhile.
- *
- * The provider checked is the one whose limit caused the routing: the provider
- * given to `rememberLimitProvider` by the click that activated it, else the
- * tab's usage-limit banner, else the billed provider. A limit from a provider
- * whose usage can't be read here disables the lookup for that activation.
- *
- * Holds no React state and subscribes to the store outside render, so it adds
- * no renders. Mount once per chat, in `ChatInput`.
- */
 export function useSessionCreditsRoutingResetLookup(
   input: SessionCreditsRoutingResetLookupInput,
 ): {
-  /**
-   * Records the provider whose limit caused the routing that a click wrote to
-   * `chatId` at `activatedAt`. Takes the chat the routing was written to,
-   * which can differ from the mounted chat once an async model switch settles.
-   */
   rememberLimitProvider: (
     chatId: string,
     activatedAt: number,
@@ -169,9 +112,6 @@ export function useSessionCreditsRoutingResetLookup(
     target,
     live,
   } = input;
-  // One record per chat, keyed by `${chatId}:${activatedAt}`, so a click that
-  // routes another chat (an async model switch settling after navigation)
-  // can't replace the mounted chat's record.
   const recordsRef = useRef(new Map<string, LookupRecord>());
 
   const projectId = target?.projectId;
@@ -185,7 +125,6 @@ export function useSessionCreditsRoutingResetLookup(
     inEffect &&
     subscriptionUsable &&
     target !== null &&
-    // Only a live chat scope has committed state to read and write.
     live;
 
   const rememberLimitProvider = useCallback(
@@ -234,14 +173,10 @@ export function useSessionCreditsRoutingResetLookup(
       const limitProvider = record.remembered ?? bannerProvider;
       const resolved = limitProvider ?? billedProvider;
       if (resolved === undefined) return;
-      // Never fall through to the billed provider when a different provider
-      // hit the limit: its reset would end this routing at the wrong time.
       record.provider = isNativeAccountProvider(resolved) ? resolved : null;
     }
     const provider = record.provider;
     if (provider === null) return;
-    // On the CAN-4900 path the chat moved to another provider's credits model;
-    // that model id must not filter the limited provider's windows.
     const classifyModel = provider === billedProvider ? model : undefined;
     const chatTarget = { projectId, worktreeId, chatId };
 
@@ -254,7 +189,6 @@ export function useSessionCreditsRoutingResetLookup(
       disposeTimer = undefined;
     };
 
-    /** Saves a future reset from `usage`; returns whether it did. */
     const apply = (usage: AgentUsageOverview): boolean => {
       if (cancelled || record.done) return record.done;
       lastHandled = usage;
@@ -271,7 +205,6 @@ export function useSessionCreditsRoutingResetLookup(
       } catch (error) {
         reportClientAppError(error);
       }
-      // A past reset would end the routing on a guess; keep checking instead.
       if (resetAt === undefined || !Number.isFinite(resetAt) || resetAt <= now)
         return false;
       record.done = true;
@@ -303,8 +236,6 @@ export function useSessionCreditsRoutingResetLookup(
           },
         )
         .then((outcome) => {
-          // Bookkeeping belongs to the activation, not to this effect run, so
-          // a restart during the read still waits for the next check time.
           record.inFlight = undefined;
           record.firstReadSettled = true;
           record.nextCheckAt = nextCheckAfter(
@@ -332,8 +263,6 @@ export function useSessionCreditsRoutingResetLookup(
       if (cancelled || record.done) return;
       const outcome = await startRead();
       if (cancelled || record.done) return;
-      // A later read's store update already reached `apply` through the
-      // subscription; don't classify the same overview twice.
       if (
         outcome.usage &&
         outcome.usage !== lastHandled &&
@@ -343,9 +272,6 @@ export function useSessionCreditsRoutingResetLookup(
       armNextCheck();
     };
 
-    // Main pushes background usage refreshes into the store. Until this
-    // activation's first read settles, cached usage can describe a previous
-    // account, so pushes before it are ignored. A push never moves the timer.
     const unsubscribe = useObservabilityStore.subscribe((state) => {
       if (!record.firstReadSettled || state.usage === lastHandled) return;
       apply(state.usage);

@@ -31,13 +31,6 @@ import {
   writeRegularFile,
 } from './regular-file-io';
 
-/*
- * A worktree root's files over Node's filesystem (CAN-10303), for a host with
- * no desktop-shared bindings: the daemon. Each step is the desktop's
- * (`writeWorkspaceRootFiles` and desktop-shared's node instruction ports),
- * so the two hosts leave a root the same.
- */
-
 const FILES: InstructionFilePorts = {
   lstat: (path) => lstat(path),
   readlink: (path) => readlink(path),
@@ -68,16 +61,12 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-/** The project config's reads and write, which the host's brand decides. */
 export interface NodeWorkspaceRootConfig<Manifest> {
-  /** The brand's project config file name (CAN-9604). */
   configFileName(root: string): string;
-  /** The config, `null` when absent; throws when it is invalid. */
   readConfig(root: string): Promise<unknown>;
   writeConfig(root: string, manifest: Manifest): Promise<void>;
 }
 
-/** The root-file ports a repair needs, less the workspace's own reads. */
 export type NodeWorkspaceRootFiles<Manifest> = Omit<
   WorkspaceRootRepairPorts<Manifest>,
   'readSettings' | 'resolveReferenceRepoPath' | 'readReferenceManifest'
@@ -123,10 +112,7 @@ export function nodeWorkspaceRootFiles<Manifest>(
               restoreProjectInstructionFiles(source, target, platform, FILES),
           },
         );
-      } catch {
-        // As the desktop: a root whose instructions can't be restored is
-        // still repaired; validation reports what is missing.
-      }
+      } catch {}
     },
   };
 }

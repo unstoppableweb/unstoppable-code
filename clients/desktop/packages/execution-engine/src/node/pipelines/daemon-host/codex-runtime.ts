@@ -10,7 +10,6 @@ import {
 } from '../../codex-runtime';
 import { daemonHostSandboxDeniedReadPaths } from '../../codex-runtime/confined-sandbox';
 
-/** An app-server the runtime started or saw exit, for the host's supervisor (CAN-5095 D27). */
 export type DaemonPipelineCodexProcessEvent =
   | {
       readonly state: 'started';
@@ -31,14 +30,8 @@ function launcherKey(launcher: CodexMcpLauncherCommand): string {
   return JSON.stringify([launcher.command, ...launcher.args]);
 }
 
-/**
- * The pipeline host's one Codex runtime (CAN-5095 D17), created at its first
- * Codex workflow step. App-servers spawn in their own process group, which
- * is reported so a lost host's are killed with its step process groups.
- */
 export function acquireDaemonPipelineCodexRuntime(options: {
   readonly dataRoot: string;
-  /** The daemon's secure data root, used verbatim for the key-folder deny. */
   readonly secureDataRoot?: string;
   readonly mcpLauncher: CodexMcpLauncherCommand;
   readonly onProcess: (event: DaemonPipelineCodexProcessEvent) => void;
@@ -71,9 +64,6 @@ export function acquireDaemonPipelineCodexRuntime(options: {
       ids.delete(child);
       options.onProcess({ state: 'exited', id });
     },
-    // Pipeline steps in a read-only or workspace-write sandbox can't read
-    // any chat's Full-access agent secrets under this data root, or the
-    // server vault key.
     sandboxDeniedReadPaths: () =>
       daemonHostSandboxDeniedReadPaths(options.dataRoot, {
         ...(options.secureDataRoot !== undefined && {
@@ -90,7 +80,6 @@ export function acquireDaemonPipelineCodexRuntime(options: {
   return service;
 }
 
-/** Shuts the host's Codex runtime down once; a later step creates a new one. */
 export async function shutdownDaemonPipelineCodexRuntime(): Promise<void> {
   const current = holder;
   holder = undefined;

@@ -1,15 +1,5 @@
 import { useId, type JSX, type SVGProps } from 'react';
 
-/**
- * IBM Bob's mark, from the official icon IBM serves at
- * https://bob.ibm.com/icon.svg (retrieved 2026-12-03): the hard hat over
- * Bob's face, with the paths unchanged and the hat's fade expressed in alpha.
- * Monochrome in `currentColor`, as the other gateway marks are, in place of the
- * artwork's purple-to-blue gradient and navy (light) or off-white (dark)
- * ink. The viewBox pads the full-bleed 32 grid as the other gateway marks
- * are padded. Mask and gradient ids are per instance, so several marks on
- * one page don't share a definition.
- */
 export function IbmBobLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
   const id = useId();
   const fadeId = `${id}-fade`;
@@ -46,7 +36,6 @@ export function IbmBobLogo(props: SVGProps<SVGSVGElement>): JSX.Element {
           maskUnits="userSpaceOnUse"
           style={{ maskType: 'alpha', fill: 'initial' }}
         >
-          {/* Bleed and overlap avoid clipping the hat twice or leaving antialias seams. */}
           <path d="M-1-1h34v34H-1zM11 7v7h10V7z" fillRule="evenodd" />
           <path d="M10 0h12v14H10z" fill={`url(#${fadeId})`} />
         </mask>

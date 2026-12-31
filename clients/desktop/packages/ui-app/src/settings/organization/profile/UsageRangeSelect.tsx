@@ -26,7 +26,6 @@ interface UsageRangeSelectProps {
   testId?: string;
 }
 
-/** Range dropdown shared by the gated profile usage sections. */
 export function UsageRangeSelect({
   rangeMs,
   onChange,

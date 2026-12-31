@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 interface GitObservation {
+  open: boolean;
   commonDirectories: Map<string, Promise<string>>;
   originUrls: Map<string, Promise<string | null>>;
   branchPresence: Map<string, Promise<boolean>>;
@@ -8,16 +9,25 @@ interface GitObservation {
 
 const observations = new AsyncLocalStorage<GitObservation>();
 
-/** Advisory facts for one backend observation, never shared between requests. */
 export function withGitObservation<T>(read: () => Promise<T>): Promise<T> {
-  return observations.run(
-    {
-      commonDirectories: new Map(),
-      originUrls: new Map(),
-      branchPresence: new Map(),
-    },
-    read,
-  );
+  const observation: GitObservation = {
+    open: true,
+    commonDirectories: new Map(),
+    originUrls: new Map(),
+    branchPresence: new Map(),
+  };
+  return observations.run(observation, async () => {
+    try {
+      return await read();
+    } finally {
+      observation.open = false;
+    }
+  });
+}
+
+function currentObservation(): GitObservation | undefined {
+  const observation = observations.getStore();
+  return observation?.open ? observation : undefined;
 }
 
 function once<T>(
@@ -47,19 +57,14 @@ export function observeGitCommonDirectory(
   repoPath: string,
   read: () => Promise<string>,
 ): Promise<string> {
-  return once(
-    observations.getStore()?.commonDirectories,
-    repoPath,
-    read,
-    Boolean,
-  );
+  return once(currentObservation()?.commonDirectories, repoPath, read, Boolean);
 }
 
 export function observeGitOriginUrl(
   repoPath: string,
   read: () => Promise<string | null>,
 ): Promise<string | null> {
-  return once(observations.getStore()?.originUrls, repoPath, read, Boolean);
+  return once(currentObservation()?.originUrls, repoPath, read, Boolean);
 }
 
 export function observeGitBranchPresence(
@@ -68,14 +73,13 @@ export function observeGitBranchPresence(
   read: () => Promise<boolean>,
 ): Promise<boolean> {
   return once(
-    observations.getStore()?.branchPresence,
+    currentObservation()?.branchPresence,
     `${repoPath}\0${ref}`,
     read,
     Boolean,
   );
 }
 
-/** Fetch can change refs; facts from before its effects cannot answer later reads. */
 export function invalidateObservedGitRefs(): void {
-  observations.getStore()?.branchPresence.clear();
+  currentObservation()?.branchPresence.clear();
 }

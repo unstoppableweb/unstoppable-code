@@ -47,6 +47,7 @@ import {
   initialWorktreeCheckoutRootIn,
   SPOTLIGHT_EXCLUDED_WORKTREE_CHECKOUTS_DIR,
 } from '@canopy/core-runtime/node/workspace/worktree-checkout-location';
+import { isQualifiedHostPath } from '@canopy/core-runtime/node/org-projects/folder-inspection-policy';
 import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { join } from 'node:path';
 import {
@@ -63,6 +64,7 @@ import type {
   ChatTabPluginSelections,
   HookOverrides,
   PluginSelectionTombstones,
+  SidebarItem,
   WorkspaceConfigFile,
   WorkspaceOwnerBinding,
   WorkspaceOwnershipTransfer,
@@ -86,7 +88,10 @@ import {
 import { MAX_ARCHIVE_RETENTION_DAYS } from '@canopy/desktop-shared/lib/archive-retention';
 import { normalizeScriptInputMap } from '@canopy/desktop-shared/scripts';
 import { isProjectStartPage } from '@canopy/protocol/start-page';
-import { CANOPY_IN_PROCESS_WORKER_TARGET_ID } from '@canopy/protocol/canopy-core';
+import {
+  CANOPY_IN_PROCESS_WORKER_TARGET_ID,
+  isIssueTrackerConnection,
+} from '@canopy/protocol/canopy-core';
 import {
   WORKSPACE_MANIFEST_KEYS,
   WORKSPACE_MANIFEST_REPOSITORY_KEYS,
@@ -153,7 +158,6 @@ import {
 } from '../mcp/server-ref-rewrite-outcome';
 import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
-/** Main's composition of the shared manifest normalizer (CAN-8809). */
 export const desktopWorkspaceConfigNormalizer = createWorkspaceConfigNormalizer(
   {
     normalizeHookInputMap,
@@ -170,19 +174,13 @@ export { WorktreeRegistryUnreadableError } from './worktree-list-repository';
 export type { PersistedFileAuthority } from './w5-file-store';
 
 export interface WorktreeRegistryWriteOptions {
-  /** Decide this list replacement under the existing lock, before post-write effects. */
   w5Commit?: W5CommitOptions;
   groupMutation?: boolean;
   requireAuthoritativeRead?: boolean;
-  /** Refuse a mutation that is not allowed to create the registry. */
   requireExistingRead?: boolean;
-  /** Refuse to initialize a list for an operation on an existing workspace. */
   requireExistingList?: boolean;
-  /** Exact removed incarnations a composition rollback may restore. */
   restoreWorktrees?: readonly Pick<WorktreeData, 'uuid' | 'createdAt'>[];
-  /** Allows a locked read decision without replacing the list. */
   shouldWrite?: () => boolean;
-  /** Runs under the list lock once the write is durable. */
   afterApply?: () => void;
   sidebarItemGroupId?: string;
   newItemId?: string;
@@ -203,16 +201,11 @@ type WorktreeRegistryReconciler = (
   current: WorktreeData[],
   next: WorktreeData[],
   options?: WorktreeRegistryWriteOptions,
-  /**
-   * Ids of rows on disk this version cannot read. The write keeps them, so
-   * their sidebar-group membership must be kept too (CAN-3803).
-   */
   retainedItemIds?: readonly string[],
 ) => Promise<SidebarGroupRegistryReconciliation<WorktreeData>>;
 
 let worktreeRegistryReconciler: WorktreeRegistryReconciler | undefined;
 
-/** Host initialization installs membership policy without moving this writer. */
 export function setWorktreeRegistryReconciler(
   reconciler: WorktreeRegistryReconciler,
 ): void {
@@ -226,7 +219,6 @@ const recordImages = createW5RecordImageRepositories({
 const rawWorkspaceManifestRepository =
   recordImages.manifest<WorkspaceConfigFile>({
     writer: WORKSPACE_MANIFEST_STORAGE.writer,
-    // Every manifest field this version reads; any other field is kept.
     knownFields: new Set(WORKSPACE_MANIFEST_KEYS),
     knownRepoFields: new Set(WORKSPACE_MANIFEST_REPOSITORY_KEYS),
   });
@@ -273,12 +265,10 @@ async function recordWorkspaceOwnerChange(
   });
 }
 
-/** The desktop's `workspace.json` repository (CAN-3800). */
 export function getWorkspaceManifestRepository(): WorkspaceManifestRepository {
   return workspaceManifestRepository;
 }
 
-/** Every worktree row field this version reads; any other field is kept. */
 const WORKTREE_ROW_FIELDS: Record<keyof WorktreeData, true> = {
   replica: true,
   uuid: true,
@@ -323,8 +313,6 @@ const worktreeListRepository = withWorktreeDiscovery(
     knownRowFields: new Set(Object.keys(WORKTREE_ROW_FIELDS)),
     async localReplicaContext(workspaceId) {
       const read = await readWorkspaceConfigDetailed(workspaceId);
-      // Missing/degraded configuration cannot establish repository membership.
-      // Keep a never-recorded row unchanged until its existing writer knows it.
       if (read.authority !== 'ok') return undefined;
       return {
         authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
@@ -336,19 +324,10 @@ const worktreeListRepository = withWorktreeDiscovery(
   getWorktreeDiscoveryFilePath,
 );
 
-// Keep stale-snapshot tombstones for the process lifetime. The key includes
-// createdAt, so a newly-created worktree can reuse the same animal id without
-// being filtered, while delayed renderer saves cannot resurrect archived rows.
 const recentlyRemovedWorktrees = new Set<string>();
 
-// Tombstones added outside a committed list removal: the matching incarnation
-// may still be present in the committed list, so daemon reads defer to main's
-// tombstone filter only while one of these markers is active (CAN-9905).
 const uncommittedRemovedWorktrees = new Set<string>();
 
-// Restores a W5 commit scope has staged but not yet applied. Their tombstones
-// stay until the decision applies, yet later writes in the same scope must
-// treat the rows as restored rather than drop them again (CAN-9905).
 const stagedRestoresByScope = new WeakMap<object, Set<string>>();
 
 function stagedRestores(): Set<string> | undefined {
@@ -356,23 +335,15 @@ function stagedRestores(): Set<string> | undefined {
   try {
     scope = currentW5CommitScope();
   } catch {
-    // A finished scope stages nothing more.
     return undefined;
   }
   return scope ? stagedRestoresByScope.get(scope) : undefined;
 }
 
-/** Whether `key` is tombstoned for the current context's reads and writes. */
 function isRemovalTombstoned(key: string): boolean {
   return recentlyRemovedWorktrees.has(key) && !stagedRestores()?.has(key);
 }
 
-/**
- * Stages the restore of `keys` and returns the callback that lifts their
- * tombstones. The writer runs it once its decision applies (right away when
- * unscoped); a refused scope never runs it, so the rows stay removed. A later
- * removal in the same scope cancels the lift for its row.
- */
 function stageRestoredTombstoneLift(keys: readonly string[]): () => void {
   let scope: object | undefined;
   try {
@@ -437,10 +408,6 @@ export function markWorkspaceWorktreeRecentlyRemoved(
   markWorktreeRecentlyRemovedAt(workspaceId, worktreeId, createdAt);
 }
 
-/**
- * Whether this process removed the worktree from the list (an archive or a
- * deletion without retention). Without `createdAt`, any incarnation counts.
- */
 export function isWorkspaceWorktreeRecentlyRemoved(
   workspaceId: string,
   worktreeId: string,
@@ -457,13 +424,6 @@ export function isWorkspaceWorktreeRecentlyRemoved(
   );
 }
 
-/**
- * Whether this process holds any uncommitted removal tombstones for
- * `workspaceId` whose matching incarnation may still be present in the
- * committed disk list. Ordinary committed removals stay in
- * `recentlyRemovedWorktrees` for stale renderer saves without disabling daemon
- * reads (CAN-9905).
- */
 export function hasRecentlyRemovedWorktrees(workspaceId: string): boolean {
   const prefix = `${workspaceId}/`;
   return Array.from(uncommittedRemovedWorktrees).some((key) =>
@@ -488,7 +448,6 @@ function pruneUncommittedRemovedWorktrees(
   }
 }
 
-/** @internal - exposed for testing only */
 export const workspacePersistenceTestExports: {
   markWorktreeRecentlyRemoved: typeof markWorktreeRecentlyRemoved;
 } = {
@@ -502,11 +461,9 @@ function markWorktreeRecentlyRemovedAt(
   committedRemoval = false,
 ): void {
   const key = worktreeRemovalKey(workspaceId, worktreeId, createdAt);
-  // A removal after a staged restore in the same scope keeps the tombstone.
   stagedRestores()?.delete(key);
   if (!recentlyRemovedWorktrees.has(key)) {
     recentlyRemovedWorktrees.add(key);
-    // A refused W5 decision keeps the row, so its tombstone must not outlive it.
     onW5Abort(() => recentlyRemovedWorktrees.delete(key));
   }
   if (committedRemoval) {
@@ -558,7 +515,6 @@ async function withWorktreeFileLock<T>(
   );
 }
 
-/** Removes only the two W5 records; directory cleanup belongs to the caller. */
 export function removeWorkspaceRecords(
   workspaceId: string,
   options?: { deferPluginDefaultsRefresh?: true },
@@ -598,19 +554,12 @@ export function removeWorkspaceRecords(
   );
 }
 
-/**
- * Authority of a worktree list read: `partial` when the list was readable but
- * rows this version cannot read were left out, so an id missing from it is
- * not proof that the worktree is gone (CAN-3803).
- */
 export type WorktreeListAuthority = PersistedFileAuthority | 'partial';
 
-/** Why `read` failed, so a refusal can name it (CAN-5531). */
 function readError(read: WorktreeListRead): Error | undefined {
   return read.authority === 'unreadable' ? read.error : undefined;
 }
 
-/** One locked read: its rows and authority, plus the read a write reuses. */
 async function readWorkspaceWorktreesFileDetailed(
   workspaceId: string,
 ): Promise<{
@@ -631,7 +580,6 @@ async function readWorkspaceWorktreesFileDetailed(
 function writeWorkspaceWorktreesFile(
   ...args: Parameters<typeof writeAdmittedWorktreesFile>
 ): Promise<WorktreeData[]> {
-  // Before the group pre-write, so a refusal needs no rollback.
   return withStorageAdmission([WORKTREE_LIST_STORAGE], () =>
     writeAdmittedWorktreesFile(...args),
   );
@@ -705,13 +653,10 @@ async function writeAdmittedWorktreesFile(
   workspaceId: string,
   worktrees: WorktreeData[],
   options?: WorktreeRegistryWriteOptions,
-  /** The read this write is built from, made under the same lock. */
   previousRead?: WorktreeListRead,
 ): Promise<WorktreeData[]> {
   if (options?.sidebarItemGroupId && !worktreeRegistryReconciler)
     throw new Error('Sidebar item group service is not initialized');
-  // Every write is built from a read of the list under this lock; rewriting
-  // one that could not be read would drop its rows (CAN-3803).
   const previous =
     previousRead ?? (await worktreeListRepository.read(workspaceId));
   if (previous.authority === 'unreadable')
@@ -736,11 +681,8 @@ async function writeAdmittedWorktreesFile(
     options?.localSandboxEnabled,
     options?.sandboxAdmission,
   );
-  // Browser retirement and other registry readers do not take this writer's
-  // in-process lock. Never expose a truncated or partially written registry.
   let prepared = false;
   const commit = options?.w5Commit;
-  // Unscoped replace can decide internally; nested scopes decide after we return.
   let scopedDecisionNotSubmitted = Boolean(commit);
   let serialized: string;
   try {
@@ -762,8 +704,6 @@ async function writeAdmittedWorktreesFile(
         )
       : await replaceWorktreeList();
   } catch (error) {
-    // Transport failure can follow application. Keep intent until the owner
-    // can reconcile it; only a proven no-effect refusal permits rollback.
     const refused = scopedDecisionNotSubmitted || isDefiniteW5Refusal(error);
     if (prepared && refused && reconciliation?.rollback) {
       try {
@@ -777,8 +717,6 @@ async function writeAdmittedWorktreesFile(
     }
     throw error;
   }
-  // Group reconciliation writes a snapshot taken under the list lock, so it
-  // must finish before that lock is released to a concurrent group change.
   const reconcileAfterWrite = reconciliation?.afterWrite;
   await afterW5Apply(async (): Promise<void> => {
     options?.afterApply?.();
@@ -794,9 +732,6 @@ async function writeAdmittedWorktreesFile(
     }
   });
   await afterW5Commit(async (): Promise<void> => {
-    // Every durable worktree-list mutation (create/archive/update/reorder,
-    // desktop- or portal-initiated) funnels through this writer, so this is the
-    // one shared point that keeps a connected portal session current (CAN-1304).
     await runWorktreeListAfterWriteEffects(
       workspaceId,
       previous.authority === 'ok'
@@ -812,8 +747,6 @@ async function writeAdmittedWorktreesFile(
       options?.afterWrite,
     );
   });
-  // Return the identity that this write actually recorded, including initial
-  // replicas. No second disk read or raw replica JSON reaches compatibility callers.
   const committed = parseWorktreeList(serialized, workspaceId);
   if (committed.authority !== 'ok') throw new WorktreeRegistryUnreadableError();
   const committedByIncarnation = new Map(
@@ -826,8 +759,6 @@ async function writeAdmittedWorktreesFile(
     const persisted = committedByIncarnation.get(
       worktreeRemovalKey(workspaceId, row.uuid, row.createdAt),
     );
-    // The write already committed; a row this version cannot read back keeps
-    // the caller's values rather than failing the completed write.
     if (!persisted) return { ...row, replica: undefined };
     const persistedRecord: Record<string, unknown> = Object.fromEntries(
       Object.entries(persisted),
@@ -839,7 +770,6 @@ async function writeAdmittedWorktreesFile(
   });
 }
 
-/** Rows without the `discovery` overlay, which the list never stores. */
 function storedWorktreeRows(rows: readonly WorktreeData[]): WorktreeData[] {
   return rows.map(({ discovery: _discovery, ...row }) => {
     void _discovery;
@@ -847,11 +777,6 @@ function storedWorktreeRows(rows: readonly WorktreeData[]): WorktreeData[] {
   });
 }
 
-/**
- * Rows the renderer is shown: rows this process removed stay on disk
- * mid-session but are never delivered, including ones removed after a
- * delivery. The JSON form makes a key holding `undefined` match its absence.
- */
 function comparableWorktreeRows(
   workspaceId: string,
   rows: readonly WorktreeData[],
@@ -863,11 +788,6 @@ function comparableWorktreeRows(
   return comparable;
 }
 
-/**
- * Whether worktrees.json content holds the rows a projects load delivered.
- * Absent or unreadable content holds no rows; a partial list holds its
- * readable rows.
- */
 export function worktreesContentHoldsRows(
   workspaceId: string,
   content: string | null,
@@ -891,21 +811,58 @@ export async function readWorkspaceConfig(
   return (await readWorkspaceConfigDetailed(workspaceId)).config;
 }
 
-/** {@link readWorkspaceConfig} plus read authority and owner validity. */
 export async function readWorkspaceConfigDetailed(
   workspaceId: string,
 ): Promise<WorkspaceConfigDetail> {
   return (await readWorkspaceConfigState(workspaceId)).detail;
 }
 
-/**
- * Reads a code workspace's manifest unless this process already has, so the
- * synchronous checkout path helpers (`getWorkspaceWorktreesRootDir` and the
- * paths built on it) resolve its recorded root. Call it before deriving a
- * checkout path where nothing has read the manifest yet, such as startup
- * recovery. Returns whether the root is known; a missing or unreadable
- * manifest leaves `worktrees/` and is reported once.
- */
+export interface AttachedRepository {
+  projectName: string;
+  name: string;
+  repoPath: string;
+}
+
+export async function readAttachedRepositories(
+  items: ReadonlyArray<Pick<SidebarItem, 'id' | 'name' | 'type'>>,
+  options?: { requireComplete?: boolean },
+): Promise<AttachedRepository[]> {
+  const lists = await settleAll(
+    items
+      .filter((item) => item.type === 'cowork')
+      .map(async (item) => {
+        const {
+          detail: { authority, config },
+          manifest,
+        } = await readWorkspaceConfigState(item.id);
+        if (authority === 'unreadable')
+          throw new WorkspaceConfigUnreadableError();
+        const attached = config.repos.flatMap(({ name, repoPath }) =>
+          isQualifiedHostPath(repoPath, hostOperatingSystem() === 'win32')
+            ? [{ projectName: item.name, name, repoPath }]
+            : [],
+        );
+        if (options?.requireComplete && manifest.authority !== 'absent') {
+          if (manifest.authority !== 'ok')
+            throw new WorkspaceConfigUnreadableError();
+          const { repos: stored = [] } = manifest.document;
+          if (!Array.isArray(stored) || stored.length !== attached.length)
+            throw new WorkspaceConfigUnreadableError();
+        }
+        return attached;
+      }),
+  );
+  return lists.flat();
+}
+
+export async function isWorkspaceManifestAbsent(
+  workspaceId: string,
+): Promise<boolean> {
+  return (
+    (await readWorkspaceConfigDetailed(workspaceId)).authority === 'absent'
+  );
+}
+
 export async function loadWorkspaceWorktreeCheckoutRoot(
   workspaceId: string,
 ): Promise<boolean> {
@@ -928,38 +885,26 @@ export async function loadWorkspaceWorktreeCheckoutRoot(
   return false;
 }
 
-/** Projects whose unknown checkout root this process already reported. */
 const unknownCheckoutRootsLogged = new Set<string>();
 
-/**
- * {@link getWorkspaceWorktreeDir} after {@link loadWorkspaceWorktreeCheckoutRoot},
- * for async callers that may run before anything read the manifest. When the
- * manifest can't name the root, the checkout is looked for under both roots,
- * so a caller deciding whether it exists doesn't miss one under
- * `worktrees.noindex/`.
- */
 export async function resolveWorkspaceWorktreeDir(
   workspaceId: string,
   worktreeId: string,
 ): Promise<string> {
   if (await loadWorkspaceWorktreeCheckoutRoot(workspaceId))
     return getWorkspaceWorktreeDir(workspaceId, worktreeId);
-  // Unknown root: the helper resolves `worktrees/`.
   const legacy = getWorkspaceWorktreeDir(workspaceId, worktreeId);
   const spotlightExcluded = join(
     getWorkspaceDir(workspaceId),
     SPOTLIGHT_EXCLUDED_WORKTREE_CHECKOUTS_DIR,
     worktreeCheckoutName(workspaceId, worktreeId),
   );
-  // Only a proven absence counts, as at first write. When both roots hold
-  // the id, or neither does, the helper's `worktrees/` path stands.
   return (await entryPresent(spotlightExcluded)) &&
     !(await entryPresent(legacy))
     ? spotlightExcluded
     : legacy;
 }
 
-/** The normalized config together with the manifest read it came from. */
 const cachedWorkspaceConfig = createW5ImageReadCache<{
   detail: WorkspaceConfigDetail;
   manifest: WorkspaceManifestRead;
@@ -981,7 +926,6 @@ async function readWorkspaceConfigState(workspaceId: string): Promise<{
       workspaceId,
       detail.config.worktreeCheckoutRoot,
     );
-  // Account references can change independently of the W5 image.
   return {
     detail:
       detail.authority === 'ok'
@@ -991,11 +935,6 @@ async function readWorkspaceConfigState(workspaceId: string): Promise<{
   };
 }
 
-/**
- * The project layer a chat's plugin resolution inherits: this workspace's
- * default plugins and the global defaults it turned off. Served from memory
- * after the first read; every write of `workspace.json` invalidates it.
- */
 export function readProjectPluginDefaults(
   workspaceId: string,
 ): Promise<ProjectPluginDefaults> {
@@ -1009,6 +948,7 @@ export function readProjectPluginDefaults(
           defaultPluginSelections: config.defaultPluginSelections,
           disabledGlobalPluginSelections: config.disabledGlobalPluginSelections,
           mcpScopeFills: config.mcpScopeFills,
+          ...(authority === 'unreadable' ? { unread: true as const } : {}),
         },
         cacheable: authority !== 'unreadable',
       };
@@ -1016,10 +956,6 @@ export function readProjectPluginDefaults(
   );
 }
 
-/**
- * Legacy `account:<connectionId>` MCP refs read as `{ serverKey, configId }`.
- * Also rewrites the daemon's settings reply (CAN-9912); it reads nothing else.
- */
 export async function withAccountMcpRefs(
   config: WorkspaceConfigFile,
 ): Promise<WorkspaceConfigFile> {
@@ -1046,16 +982,6 @@ export async function withAccountMcpRefs(
   }
 }
 
-/**
- * How a config write treats `owner` and `ownershipTransfer`. Ownership is
- * main-owned (CAN-3415): an ordinary write — a sidebar save from a renderer
- * that has not reloaded yet, or any read-modify-write that started before a
- * conversion — keeps what an authoritative read of `workspace.json` holds, so
- * it can never undo a conversion or a move back. Only code that binds a
- * workspace passes `replace`; a missing file takes the caller's values either
- * way, as a new workspace must. No write replaces an unreadable file
- * (CAN-3563): it is refused with {@link WorkspaceConfigUnreadableError}.
- */
 export type WorkspaceConfigOwnershipWrite = 'preserve' | 'replace';
 
 export async function writeWorkspaceConfig(
@@ -1072,11 +998,6 @@ export async function writeWorkspaceConfig(
   );
 }
 
-/**
- * Bind inherited organization hooks inside the existing owner/config write
- * queue. Returns the owner the hooks were bound under so overlay filtering
- * cannot disagree with a concurrent ownership change.
- */
 export async function ensureOrganizationSourceHookBindings(args: {
   workspaceId: string;
   source: HookOverrides | undefined;
@@ -1117,7 +1038,6 @@ export async function ensureOrganizationSourceHookBindings(args: {
     );
     if (bound === scope.hooks) return;
     result = { hooks: bound, owner: config.owner };
-    // A query's read view refuses writes; the binding is written as it closes.
     if (
       deferUntilW5ReadViewCloses(() =>
         ensureOrganizationSourceHookBindings(args),
@@ -1143,11 +1063,6 @@ export type WorkspaceOwnershipRead =
     } & WorkspaceOwnership)
   | { authority: 'absent' | 'unreadable' };
 
-/**
- * Authoritative ownership of one workspace. A malformed owner is reported as
- * unreadable rather than Personal: converting over it would overwrite a
- * binding nobody can read.
- */
 export async function readWorkspaceOwnership(
   workspaceId: string,
 ): Promise<WorkspaceOwnershipRead> {
@@ -1169,13 +1084,6 @@ export type WorkspaceOwnershipUpdate =
   | 'absent'
   | 'unreadable';
 
-/**
- * The single writer of an existing workspace's ownership (CAN-3415). `update`
- * sees the authoritative current ownership inside the per-workspace write
- * queue and returns the replacement, or `null` to leave the file alone, so a
- * caller's precondition and its write cannot be separated by another writer.
- * Everything else in `workspace.json` is kept.
- */
 export async function updateWorkspaceOwnership(
   workspaceId: string,
   update: (
@@ -1218,13 +1126,6 @@ export async function updateWorkspaceOwnership(
   return outcome.value;
 }
 
-/**
- * The single writer of a workspace's `cloudBinding` (CAN-5190). `decide` sees
- * the authoritative manifest inside the per-workspace write queue and returns
- * the replacement binding (`undefined` removes it), or `null` to leave the
- * file alone. Only that key changes: the rest of the stored document is
- * written back as read. A missing manifest is never created.
- */
 export async function updateWorkspaceCloudBinding(
   workspaceId: string,
   decide: WorkspaceCloudBindingCompare,
@@ -1317,13 +1218,11 @@ function serializeWorkspaceConfig<T>(
   return workspaceManifestRepository.serialize(workspaceId, work);
 }
 
-/** Refuses a write over an unreadable `workspace.json` (CAN-3563). */
 async function refuseUnreadableWorkspaceConfig(
   manifest: WorkspaceManifestRead,
 ): Promise<never> {
   const cause =
     manifest.authority === 'unreadable' ? manifest.error : undefined;
-  // An unreachable authority never showed the file unreadable (CAN-5542).
   if (!(cause instanceof W5AuthorityUnreachableError))
     await recordWorkspaceConfigWriteRefused();
   throw new WorkspaceConfigUnreadableError(cause);
@@ -1338,35 +1237,15 @@ async function recordWorkspaceConfigWriteRefused(): Promise<void> {
       kind: 'workspace_config_write_refused',
       reason: 'unreadable',
     });
-  } catch {
-    // Diagnostics are best effort; the refusal itself protects the config.
-  }
+  } catch {}
 }
 
-/** What {@link updateWorkspaceConfig} read, inside its write queue. */
 export interface WorkspaceConfigUpdateRead {
-  /** `absent` means the config passed to `update` is the default one. */
   authority: 'ok' | 'absent';
   ownerMalformed: boolean;
   memoryMalformed: boolean;
 }
 
-/**
- * The guarded read-modify-write of one workspace's `workspace.json`. Reads
- * the file inside the per-workspace write queue, lets `update` change that
- * config in place (throw to abort), and writes it back, so no other writer
- * can land between the read and the write. Fields `update` leaves alone keep
- * their on-disk values.
- *
- * The plain reader falls back to a default config with no repositories when
- * the file cannot be read (truncated, corrupt, permission denied, or an I/O
- * error such as EMFILE). Writing that default back would erase the project's
- * repositories and settings (CAN-3563), so an unreadable file is left as it
- * is and the update is refused with {@link WorkspaceConfigUnreadableError}.
- * An absent file still reads as the default config; `update` sees which one
- * it got in its second argument, so a typed command can refuse to create a
- * manifest or to write over a malformed owner or memory policy.
- */
 export async function updateWorkspaceConfig<T>(
   workspaceId: string,
   update: (
@@ -1375,17 +1254,7 @@ export async function updateWorkspaceConfig<T>(
   ) => T | Promise<T>,
   options?: {
     ownership?: WorkspaceConfigOwnershipWrite;
-    /**
-     * Decides from `update`'s result whether to write; omitted, the update
-     * is always written. Lets a sweep that changed nothing leave the file,
-     * and a missing workspace, untouched.
-     */
     shouldWrite?: (result: T) => boolean;
-    /**
-     * Commit against the manifest `update` was given, not a later read: a
-     * change landed in between refuses the write as stale, for the caller's
-     * retry to apply again, instead of being overwritten.
-     */
     commitAgainstRead?: boolean;
   },
 ): Promise<T> {
@@ -1422,25 +1291,12 @@ let beforeProjectPluginDefaultsChange:
 export const PROJECT_PLUGIN_DEFAULTS_NORMALIZATION_FAILED =
   "Couldn't change this project's default plugins because some of its chats couldn't be updated first. Try again.";
 
-/**
- * Registers the work that must finish before a workspace's
- * `defaultPluginSelections` change on disk (the one-time chat normalization
- * against the defaults being replaced). The handler runs inside this
- * workspace's config write chain, so it must never write this workspace's
- * config itself.
- */
 export function setBeforeProjectPluginDefaultsChangeHandler(
   handler: ProjectPluginDefaultsChangeHandler | undefined,
 ): void {
   beforeProjectPluginDefaultsChange = handler;
 }
 
-/**
- * Runs the registered pre-decision chat normalization before a workspace's
- * `defaultPluginSelections` change on disk, preserving its friendly failure
- * and diagnostics (used both by in-process manifest writes and by
- * daemon-routed Cowork settings saves).
- */
 export async function runBeforeProjectPluginDefaultsChange(
   workspaceId: string,
   previousDefaults: ChatTabPluginSelections | undefined,
@@ -1466,14 +1322,6 @@ export async function runBeforeProjectPluginDefaultsChange(
   }
 }
 
-/**
- * CAN-9911: main's read of a project whose stored defaults hold a legacy
- * `account:` ref main resolves, with the defaults it resolves them to (as
- * main's own write saves them); null otherwise. A daemon below useHere
- * revision 2 cannot resolve these refs, so main decides a recommended
- * connector's add on this read (compatibility debt until CAN-10573; a newer
- * daemon resolves them itself, CAN-10590).
- */
 export async function legacyAccountResolvedView(workspaceId: string): Promise<{
   readonly config: WorkspaceConfigFile;
   readonly resolved: ChatTabPluginSelections;
@@ -1492,14 +1340,6 @@ export async function legacyAccountResolvedView(workspaceId: string): Promise<{
     : { config: detail.config, resolved };
 }
 
-/**
- * The preimage for saving `next`, refused unless the captured view still
- * decides it (`decide`): the owner, the person's accounts and the defaults
- * are unchanged since main read them, so the save never restores defaults
- * another writer changed, nor writes where the add would now skip (CAN-9911).
- * Only for a daemon below useHere revision 2 (compatibility debt until
- * CAN-10573, CAN-10590).
- */
 export function prepareDaemonLegacyAccountSave(
   workspaceId: string,
   decide: (config: WorkspaceConfigFile) => ChatTabPluginSelections | null,
@@ -1517,12 +1357,6 @@ export function prepareDaemonLegacyAccountSave(
   });
 }
 
-/**
- * Preserve the existing account-ref canonicalization before a settings save.
- * Sent only to a daemon that doesn't resolve legacy account refs itself
- * (compatibility debt until CAN-10573, CAN-10590). The refs resolve only for
- * `accountId`, the account the save started under; otherwise they're kept.
- */
 export function normalizeWorkspacePluginDefaultsForSave(
   selections: ChatTabPluginSelections,
   accountId: string | null,
@@ -1534,30 +1368,10 @@ export function normalizeWorkspacePluginDefaultsForSave(
   );
 }
 
-/**
- * A `prepareDaemonPluginDefaultsSave` decision that normalizes the project's
- * chats whatever the defaults become: the daemon resolves legacy account refs
- * main can't predict (CAN-10590).
- */
 export const NORMALIZE_PROJECT_CHATS = 'normalize-project-chats';
 
-/**
- * CAN-9912: prepare the legacy-chat effect before a daemon default-plugins
- * decision. The config and raw preimage come from one fresh captured view.
- * Chat writes run after the view closes. The daemon must refuse if anything
- * replaced that preimage while normalization ran; main never saves it here.
- */
 export async function prepareDaemonPluginDefaultsSave(
   workspaceId: string,
-  /**
-   * The defaults the save leaves, (CAN-9911) how the daemon's decision would
-   * change this view's config (callback returning null writes nothing and
-   * skips normalization; `NORMALIZE_PROJECT_CHATS` always normalizes), or
-   * top-level null when the daemon derives the defaults (CAN-9911 T05:
-   * always normalize). The callback is also told whether the stored defaults
-   * it hashes hold a legacy account ref (CAN-10590): its config has them
-   * mapped where main could read the account list.
-   */
   change:
     | ChatTabPluginSelections
     | ((
@@ -1565,7 +1379,6 @@ export async function prepareDaemonPluginDefaultsSave(
         stored: { readonly holdsLegacyAccountMcpRefs: boolean },
       ) => ChatTabPluginSelections | typeof NORMALIZE_PROJECT_CHATS | null)
     | null,
-  /** The caller's own refusal for a read's cause, before the generic one. */
   refuseUnreadable?: (cause: unknown) => Error | undefined,
 ): Promise<string> {
   const { detail, manifest } = await runW5ReadView(
@@ -1622,7 +1435,6 @@ export async function prepareDaemonPluginDefaultsSave(
   return createHash('sha256').update(manifest.raw).digest('hex');
 }
 
-/** Preserve the existing failure message, warning and normalization phase. */
 async function normalizeProjectChatsBeforeDefaultsChange(
   workspaceId: string,
   previous: WorkspaceConfigFile,
@@ -1653,7 +1465,6 @@ async function normalizeProjectChatsBeforeDefaultsChange(
 function writeWorkspaceConfigSerialized(
   ...args: Parameters<typeof writeAdmittedWorkspaceConfig>
 ): Promise<void> {
-  // Before chat normalization for a defaults change.
   return withStorageAdmission([WORKSPACE_MANIFEST_STORAGE], () =>
     writeAdmittedWorkspaceConfig(...args),
   );
@@ -1678,19 +1489,10 @@ async function writeAdmittedWorkspaceConfig(
   const filePath = w5RecordReadPaths.manifest(workspaceId);
   const { detail: previous, manifest } =
     await readWorkspaceConfigState(workspaceId);
-  // Built from an earlier read that another writer has since changed: never
-  // commit (or skip as unchanged) against the newer file; refuse as stale
-  // for the caller's retry to apply its change again.
   if (readFrom !== undefined && !sameManifestRead(readFrom, manifest))
     throw new W5FileWriteRefusedError(filePath);
-  // An atomic replace needs no read permission, so nothing else stops a
-  // write over a file this process cannot read. Whatever the caller built,
-  // it was not built from that file: replacing it would drop every field
-  // the caller does not carry, such as `ownershipTransfer` (CAN-3563).
   if (previous.authority === 'unreadable')
     return refuseUnreadableWorkspaceConfig(manifest);
-  // A first manifest records where the code workspace's checkouts live;
-  // checkouts already in its directory keep their root.
   const worktreeCheckoutRoot =
     previous.authority === 'absent' && config.type !== 'cowork'
       ? await initialWorktreeCheckoutRootIn(
@@ -1721,8 +1523,6 @@ async function writeAdmittedWorkspaceConfig(
           undefined,
           ACCOUNT_MCP_REF_LOADER_WAIT,
         ),
-    // Only a change made to this very read may have changed the fills; any
-    // other config may hold older ones.
     readFrom === undefined
       ? previous.config.mcpScopeFills
       : config.mcpScopeFills,
@@ -1806,6 +1606,9 @@ async function writeAdmittedWorkspaceConfig(
     ...(config.startPage === null || isProjectStartPage(config.startPage)
       ? { startPage: config.startPage }
       : {}),
+    ...(isIssueTrackerConnection(config.issueTracker)
+      ? { issueTracker: config.issueTracker }
+      : {}),
     ...(config.type === 'multi-repo'
       ? {
           temporarySourceWorkspaceIds: normalizeStringList(
@@ -1830,12 +1633,6 @@ async function writeAdmittedWorkspaceConfig(
   const layerChanged =
     defaultsChanged || projectPluginLayerChanged(previous.config, payload);
   try {
-    // Sidebar loads and other readers do not take this writer's queue. Never
-    // expose a truncated file: a reader would fall back to a default config
-    // with no repositories, and a later save would persist it (CAN-3563).
-    // Only the first write records the checkout root. It goes last, where
-    // every later write keeps it as an unknown field, so neither the desktop
-    // nor a hosted manifest edit reorders it.
     await workspaceManifestRepository.replace(
       workspaceId,
       worktreeCheckoutRoot ? { ...payload, worktreeCheckoutRoot } : payload,
@@ -1864,27 +1661,19 @@ export async function readWorkspaceWorktrees(
   return (await readWorkspaceWorktreesDetailed(workspaceId, options)).worktrees;
 }
 
-/** {@link readWorkspaceWorktrees} plus the authority of that same read. */
 export async function readWorkspaceWorktreesDetailed(
   workspaceId: string,
-  /** Revisioned admission must not repair a list before checking its precondition. */
   options?: {
     persistRemovalCleanup?: false;
-    /** Durable admission includes tombstoned rows and never persists cleanup. */
     includeRecentlyRemoved?: true;
   },
 ): Promise<{
   worktrees: WorktreeData[];
-  /** Unchanged by removal filtering, which these ids record instead. */
   authority: WorktreeListAuthority;
-  /** Rows this process removed that the read left out, when any. */
   recentlyRemovedWorktreeIds?: string[];
-  /** The named reason an unreadable list could not be read (CAN-5531, CAN-5542). */
   unserved?: W5NamedUnreadableError;
 }> {
   const filePath = w5RecordReadPaths.worktrees(workspaceId);
-  // A21′: read-repair is effect-free, so a conflicting routed write reruns
-  // the locked read (W6g). The commit label stays `w5.worktree_list.write`.
   return runW5PreEffectUnit('internal.repository.write', () =>
     readRepairingWorktrees(workspaceId, filePath, options),
   );
@@ -1903,7 +1692,6 @@ function readRepairingWorktrees(
     const { worktrees, authority, read } =
       await readWorkspaceWorktreesFileDetailed(workspaceId);
     const unserved = w5NamedUnreadable(readError(read));
-    // An unreadable read has no rows to filter, so it keeps its reason below.
     const named = unserved ? { unserved } : {};
     if (options?.includeRecentlyRemoved)
       return { worktrees, authority, ...named };
@@ -1915,7 +1703,6 @@ function readRepairingWorktrees(
       return { worktrees, authority, ...named };
     if (
       options?.persistRemovalCleanup !== false &&
-      // Re-read after closure so cleanup cannot overwrite a newer list.
       !deferUntilW5ReadViewCloses(() =>
         readWorkspaceWorktreesDetailed(workspaceId, options),
       )
@@ -1944,27 +1731,12 @@ function readRepairingWorktrees(
   );
 }
 
-/**
- * One read of the committed list that takes no lock and never writes.
- * For backend readers that may run inside another task's lock
- * context (the Ledger lifecycle, CAN-5478). There the locked read waits on a
- * held list, refuses the lock order, or throws once an inherited commit scope
- * has finished.
- */
 export async function readWorkspaceWorktreesUnlocked(
   workspaceId: string,
 ): Promise<{ worktrees: WorktreeData[]; authority: WorktreeListAuthority }> {
   const { worktrees, authority } =
     await readWorkspaceWorktreesFileDetailed(workspaceId);
   return { worktrees, authority };
-}
-
-/** Visibility depends on committed rows, without waiting for discovery files. */
-export async function hasCommittedWorkspaceWorktrees(
-  workspaceId: string,
-): Promise<boolean> {
-  const list = await worktreeListRepository.readCommitted(workspaceId);
-  return list.authority === 'ok' && list.worktrees.length > 0;
 }
 
 export async function isWorkspaceWorktreeCurrent(
@@ -1984,11 +1756,24 @@ export async function isWorkspaceWorktreeCurrent(
     : createdAt === expectedCreatedAt;
 }
 
+export async function readWorkspaceWorktreeIdentity(
+  workspaceId: string,
+  worktreeId: string,
+): Promise<{ authority: WorktreeListAuthority; createdAt?: string }> {
+  const { authority, worktrees } = await readWorkspaceWorktreesDetailed(
+    workspaceId,
+    { persistRemovalCleanup: false },
+  );
+  return {
+    authority,
+    createdAt: worktrees.find((entry) => entry.uuid === worktreeId)?.createdAt,
+  };
+}
+
 export async function getWorkspaceWorktreeCreatedAt(
   workspaceId: string,
   worktreeId: string,
 ): Promise<string | null> {
-  // Reads never write (RR1): removed rows are still filtered, not persisted.
   const worktrees = await readWorkspaceWorktrees(workspaceId, {
     persistRemovalCleanup: false,
   });
@@ -2038,10 +1823,7 @@ export async function writeWorkspaceWorktrees(
       undefined,
       current.read,
     );
-    // Announce only what the commit above made durable.
     await afterW5Commit(async (): Promise<void> => {
-      // Lazy: a static import pulls script-runner -> resource-monitor ->
-      // observability (and session-manager) into every importer of this file.
       const { markForeignPipelineResultsSeen } =
         await import('../services/foreign-activity-sources');
       for (const [worktreeId, newlySeen] of seen.newlySeen) {
@@ -2051,15 +1833,6 @@ export async function writeWorkspaceWorktrees(
   });
 }
 
-/**
- * Applies each saved row's seen pipeline executions as
- * `internal.worktree.pipelineResults.markSeen` (CAN-3821): the snapshot is
- * diffed against the committed row and the change is applied to that row,
- * in the same write. Returns the newly seen executions per row for the
- * post-commit announcement. The diff is against the committed row, not the
- * snapshot's read, so a stale save can still unmark executions (F4) until
- * the `projects:save` adapter carries the revision it read (CAN-3818).
- */
 function markSavedPipelineResultsSeen(
   incomingWorktrees: WorktreeData[],
   currentWorktrees: WorktreeData[],
@@ -2088,10 +1861,6 @@ function markSavedPipelineResultsSeen(
   return { worktrees, newlySeen };
 }
 
-/**
- * Metadata persisted by main-process observers or targeted commands survives a
- * wholesale renderer save whose snapshot predates the observer write.
- */
 function preserveMainOwnedWorktreeMetadata(
   workspaceId: string,
   incomingWorktrees: WorktreeData[],
@@ -2123,7 +1892,6 @@ function preserveMainOwnedWorktreeMetadata(
     const identity = readWorktreeRowIdentity(workspaceId, 2, incomingRecord);
     if (identity === null) throw new TypeError('Malformed worktree identity');
     if (!current) {
-      // BOTS-21: only main's creation sets a creator, never a snapshot row.
       const { createdBy: _createdBy, ...row } = incomingWorktree;
       void _createdBy;
       return { ...row, ...identity };
@@ -2133,22 +1901,12 @@ function preserveMainOwnedWorktreeMetadata(
       ...identity,
       replica: current.replica,
       creation: current.creation,
-      // BOTS-21: the creator is set once by main from the trusted caller; a
-      // renderer snapshot can neither add, change nor drop it.
       createdBy: current.createdBy,
-      // Only main's targeted Git setup write can promote a pending checkout.
       ...(current.setupPhase === 'git-pending'
         ? { setupPhase: current.setupPhase }
         : {}),
-      // Activity is written by main-process observers. A renderer snapshot
-      // loaded before the latest touch must never move the inactivity
-      // watermark backward or erase it.
       lastTouchedAt: current.lastTouchedAt,
-      // Pinning is a targeted main-process mutation. Preserve both the true
-      // marker and its deliberate absence across stale whole-list saves.
       pinned: current.pinned,
-      // Visibility, labels and grouping have targeted mutations too. Keep
-      // deliberate clears authoritative, just like pinning and tracked bases.
       hidden: current.hidden,
       label: current.label,
       labelSource: current.labelSource,
@@ -2157,37 +1915,14 @@ function preserveMainOwnedWorktreeMetadata(
       ...(current.chatBadges !== undefined
         ? { chatBadges: current.chatBadges }
         : {}),
-      // Hook pause/resume uses targeted writes. A stale sidebar save must not
-      // undo a pause or resurrect keys removed by an explicit resume.
       pausedHookKeys: current.pausedHookKeys,
-      // Targeted/main-process base writes own the scalar value, including an
-      // absent value for worktrees that have never selected a tracked base.
       trackedBaseBranch: current.trackedBaseBranch,
-      // Unlike the scalar value (whose explicit clear is `null`), clearing the
-      // final per-repo override removes this property. Keep that absence
-      // authoritative too, otherwise an older renderer snapshot can resurrect
-      // the map immediately after the targeted IPC cleared it.
       trackedRepoBaseBranches: current.trackedRepoBaseBranches,
-      // A targeted retarget also removes grouping. Keep both the current value
-      // and its absence authoritative against a stale renderer snapshot.
       branchGroupingParentWorktreeId: current.branchGroupingParentWorktreeId,
     };
   });
 }
 
-/**
- * Wholesale full-file saves (e.g. the renderer persisting the entire sidebar
- * via `writeAllSidebarItems`) trust a caller-supplied snapshot. If that snapshot
- * predates an entry that was appended directly to `worktrees.json` in the main
- * process — as the Split PR engine does when it creates child worktrees during a
- * multi-minute run — a naive full-file overwrite silently drops the newer rows.
- *
- * Snapshot order is not an order mutation: keep the current registry's entire
- * live order, merging incoming fields by UUID, then append genuinely new rows.
- * Removed rows have already been tombstone-filtered from both inputs. Explicit
- * reorder/grouping operations use `updateWorkspaceWorktrees` under this same
- * lock; archive restore uses `restoreWorkspaceWorktrees` instead.
- */
 function preserveCanonicalWorktreeOrder(
   incomingWorktrees: WorktreeData[],
   currentWorktrees: WorktreeData[],
@@ -2213,8 +1948,6 @@ export async function restoreWorkspaceWorktrees(
     const restoredKeys = worktrees.map((worktree) =>
       worktreeRemovalKey(workspaceId, worktree.uuid, worktree.createdAt),
     );
-    // Only a write the enclosing W5 decision applied may lift the tombstones;
-    // a refused restore keeps the rows removed (CAN-9905).
     await writeWorkspaceWorktreesFile(workspaceId, worktrees, {
       afterApply: stageRestoredTombstoneLift(restoredKeys),
     });
@@ -2267,7 +2000,6 @@ export async function updateWorkspaceWorktrees(
     worktrees: WorktreeData[],
     read?: {
       authority: WorktreeListAuthority;
-      /** The named reason an unreadable list could not be read (CAN-5531, CAN-5542). */
       unserved?: W5NamedUnreadableError;
     },
   ) => WorktreeData[] | Promise<WorktreeData[]>,
@@ -2278,8 +2010,6 @@ export async function updateWorkspaceWorktrees(
     filePath,
     async () => {
       const detailed = await readWorkspaceWorktreesFileDetailed(workspaceId);
-      // A partial read leaves out rows, so it cannot prove what a caller that
-      // needs the whole registry (such as a group mutation) would change.
       if (
         (options?.requireAuthoritativeRead &&
           (detailed.authority === 'unreadable' ||
@@ -2332,8 +2062,6 @@ export async function updateWorkspaceWorktrees(
           ),
         )
         .map((row) => worktreeRemovalKey(workspaceId, row.uuid, row.createdAt));
-      // An enclosing W5 commit can still refuse this restore; the writer lifts
-      // the tombstones only once its decision applies (CAN-9905).
       const liftRestored =
         restoredKeys.length > 0
           ? stageRestoredTombstoneLift(restoredKeys)

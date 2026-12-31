@@ -8,9 +8,9 @@ import {
   type SignInExecutionWorker,
   type WorkerAgentSignInHandlers,
 } from './sign-in/worker-sign-in';
-import type { WorkerAgentTurnRunParams } from '@canopy/protocol/canopy-core';
 import type { TurnEventSink } from './turns/core-chat-turn-runs';
 import {
+  agentRunLaunchUnavailableError,
   createWorkerAgentRunHandlers,
   createWorkerAgentTurnControlHandlers,
   type SubagentExecutionWorker,
@@ -29,11 +29,6 @@ export type WorkerAgentHandlers = {
     WorkerAgentSignInHandlers['instructions'];
 };
 
-/**
- * The turn and subagent run handlers for the daemon chat host's private
- * in-process local worker (CAN-6995 C1). The daemon host loads this via
- * the allowed handler-host import, keeping the low-level factory enclosed.
- */
 export function createWorkerChatHandlers(options: {
   turns: TurnExecutionWorker;
   subagents: SubagentExecutionWorker;
@@ -42,34 +37,13 @@ export function createWorkerChatHandlers(options: {
   return createWorkerAgentRunHandlers(options);
 }
 
-/**
- * The helper run alone, for a daemon's private in-process helper worker
- * (CAN-9909 B1).
- */
 export function createWorkerHelperHandlers(
   worker: HelperExecutionWorker,
 ): WorkerAgentHelperHandlers {
   return createWorkerAgentHelperHandlers(worker);
 }
 
-/**
- * Turns another worker owns. Ownership is decided before any dispatch, from
- * the run itself: a run this process staged or serves is never forwarded,
- * and a forwarded run is never retried in process after a refusal.
- */
-export interface WorkerAgentTurnForwarder {
-  /** A run with a portable launch that this process neither staged nor serves. */
-  ownsRun(params: WorkerAgentTurnRunParams): Promise<boolean>;
-  /** A run this forwarder is carrying now; its steers and controls follow it. */
-  ownsLiveRun(turnRunId: string): boolean;
-  run: WorkerAgentRunHandlers['instructions']['worker.agent.turn.run'];
-  steer: WorkerAgentTurnControlHandlers['instructions']['worker.agent.turn.steer'];
-  control: WorkerAgentTurnControlHandlers['instructions']['worker.agent.turn.control'];
-}
-
 export function createWorkerAgentHandlers(options: {
-  /** The turns a remote worker owns, including their live controls. */
-  forwardTurns?: WorkerAgentTurnForwarder;
   loadHelpers: () => Promise<HelperExecutionWorker>;
   loadSignInWorker: () => Promise<SignInExecutionWorker>;
   loadRuns: () => Promise<{
@@ -107,7 +81,6 @@ export function createWorkerAgentHandlers(options: {
           ...createWorkerAgentTurnControlHandlers({ controls }).instructions,
         },
       })));
-  const forward = options.forwardTurns;
   return {
     instructions: {
       'worker.agent.helper.run': async (params, context) =>
@@ -121,31 +94,51 @@ export function createWorkerAgentHandlers(options: {
           context,
         ),
       'worker.agent.turn.run': async (params, context) =>
-        forward && (await forward.ownsRun(params))
-          ? forward.run(params, context)
-          : (await runs()).instructions['worker.agent.turn.run'](
-              params,
-              context,
-            ),
+        (await runs()).instructions['worker.agent.turn.run'](params, context),
       'worker.agent.subagent.run': async (params, context) =>
         (await runs()).instructions['worker.agent.subagent.run'](
           params,
           context,
         ),
       'worker.agent.turn.steer': async (params, context) =>
-        forward?.ownsLiveRun(params.turnRunId)
-          ? forward.steer(params, context)
-          : (await runs()).instructions['worker.agent.turn.steer'](
-              params,
-              context,
-            ),
+        (await runs()).instructions['worker.agent.turn.steer'](params, context),
       'worker.agent.turn.control': async (params, context) =>
-        forward?.ownsLiveRun(params.turnRunId)
-          ? forward.control(params, context)
-          : (await runs()).instructions['worker.agent.turn.control'](
-              params,
-              context,
-            ),
+        (await runs()).instructions['worker.agent.turn.control'](
+          params,
+          context,
+        ),
+    },
+  };
+}
+
+export type WorkerAgentHandlersWithoutTurns = {
+  instructions: WorkerAgentHelperHandlers['instructions'] &
+    Pick<WorkerAgentRunHandlers['instructions'], 'worker.agent.subagent.run'> &
+    WorkerAgentSignInHandlers['instructions'];
+};
+
+export function createWorkerAgentHandlersWithoutTurns(options: {
+  loadHelpers: () => Promise<HelperExecutionWorker>;
+  loadSignInWorker: () => Promise<SignInExecutionWorker>;
+  loadSubagents: () => Promise<SubagentExecutionWorker>;
+}): WorkerAgentHandlersWithoutTurns {
+  const runsNoTurn = (): Promise<never> =>
+    Promise.reject(agentRunLaunchUnavailableError());
+  const { instructions } = createWorkerAgentHandlers({
+    loadHelpers: options.loadHelpers,
+    loadSignInWorker: options.loadSignInWorker,
+    loadRuns: async () => ({
+      turns: { run: runsNoTurn },
+      subagents: await options.loadSubagents(),
+      controls: { control: runsNoTurn },
+    }),
+    sinkFor: () => null,
+  });
+  return {
+    instructions: {
+      'worker.agent.helper.run': instructions['worker.agent.helper.run'],
+      'worker.agent.signIn.run': instructions['worker.agent.signIn.run'],
+      'worker.agent.subagent.run': instructions['worker.agent.subagent.run'],
     },
   };
 }

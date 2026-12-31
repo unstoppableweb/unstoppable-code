@@ -1,6 +1,3 @@
-/*
- * Copilot provider runtime port (CAN-9909, Lane 3 PR 6).
- */
 import { createPortSlot } from '../port-slot';
 import type {
   ProviderDelegateCanopyTools,

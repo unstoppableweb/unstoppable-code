@@ -1,4 +1,3 @@
-/** Trusted qualification producer only. Release bundles replace the global with a literal. */
 import { copyFileSync, mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';

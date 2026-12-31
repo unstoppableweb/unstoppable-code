@@ -1,3 +1,4 @@
+import { inlineRevisionRunRefusal } from './automation-pipeline-install';
 import {
   isPipelineDefinitionClaimed,
   pipelineDefinitionRecoveryRefusal,
@@ -58,7 +59,6 @@ import {
   getUserPipelinesDir,
 } from './config-paths';
 import type {
-  AgentPromptWorkerResult,
   CursorPromptRunnerRequest,
   CursorPromptRunnerResult,
   ExecutionRuntime,
@@ -75,16 +75,11 @@ import { pipelineRuntimePlanPersistence } from '../canopy-runtime/plan-host-writ
 import { resolvePipelinePluginCollections } from './plugin-collection-resolver';
 import { resolveClaudeCompatibleInvocation } from '@canopy/desktop-shared/node/claude/ollama-claude-compatible';
 import { getCodexGatewayProxyService } from '@canopy/core-runtime/node/agent/providers/codex';
-import { getClaudeWorkerSessionService } from '../integration/claude-worker-session-service';
 import { resolveClaudeModAdmissionContext } from '@canopy/desktop-shared/node/claude/claude-mod-admission-launch';
+import { readPipelineAgentEnvironmentSecretValues } from '../lib/user-environment-runtime';
 import { getWorktreeCliRecord } from '../lib/worktree-service';
-import { classifyAgentFailure } from '@canopy/execution-engine/agent-failures';
-import { transcriptHasAgentActivity } from '@canopy/execution-engine/lib/usage-limit-resume-prompt';
 import { runPipelineProcessInExecutionHost } from './process-host-runner';
-import {
-  createDesktopPipelineLedgerPort,
-  getPipelineLedgerAttemptTools,
-} from './pipeline-ledger';
+import { createDesktopPipelineLedgerPort } from './pipeline-ledger';
 import { createDesktopPipelineHostActions } from './host-actions';
 import {
   createWorkerPipelineHostActions,
@@ -100,49 +95,12 @@ import {
   resolveDesktopPipelineHarnessInvocation,
   resolveDesktopPipelineOwnerGatewayModel,
 } from './pipeline-model-invocation';
-import {
-  PIPELINE_AGENT_SESSION_START_TIMEOUT_MS,
-  runCodexPipelinePromptWith,
-} from '@canopy/execution-engine/node/pipelines/codex-pipeline-prompt';
+import { runCodexPipelinePromptWith } from '@canopy/execution-engine/node/pipelines/codex-pipeline-prompt';
+import { savedPairedDeviceProjects } from '@canopy/execution-engine/node/pipelines/paired-device-projects';
 import { desktopCodexPipelinePromptPorts } from './codex-pipeline-prompt-ports';
-import { readGitHubPatForExecution } from '../lib/github-pat-env';
+import { readGitHubPatEnvironmentForAgentStep } from './agent-step-github-pat';
 import { createDesktopBotModeStepPort } from './bot-mode-step-port';
-
-/**
- * Fixed and value-free; the read failure itself was already reported. Names
- * both ways out, because a token that no longer decrypts stays unreadable
- * after the keychain unlocks.
- */
-const AGENT_STEP_GITHUB_PAT_UNAVAILABLE_MESSAGE =
-  "Couldn't start this agent step because your saved GitHub token couldn't be read. Unlock your system keychain, or save the token again in Settings.";
-
-/**
- * The agent step's GH_TOKEN, or none when no PAT is configured. Throws a
- * fixed error when a stored GitHub PAT cannot be read.
- */
-function readGitHubPatEnvironmentForAgentStep(): Record<string, string> {
-  let pat: string | null;
-  try {
-    pat = readGitHubPatForExecution();
-  } catch {
-    throw new Error(AGENT_STEP_GITHUB_PAT_UNAVAILABLE_MESSAGE);
-  }
-  return pat ? { GH_TOKEN: pat } : {};
-}
-
-function parseTranscriptEvents(jsonl: string): unknown[] {
-  return jsonl
-    .split(/\r?\n/)
-    .filter(Boolean)
-    .flatMap((line) => {
-      try {
-        const event: unknown = JSON.parse(line);
-        return [event];
-      } catch {
-        return [];
-      }
-    });
-}
+import { readStandaloneMcpValuesOnDaemon } from '../mcp/device-mcp-execution-values';
 import {
   assertPipelineHostTargetOwner,
   createDesktopPipelineOwnershipPort,
@@ -162,15 +120,10 @@ async function resolveStoredChildFile(
   return resolveReadyUserChild(id, { filePath, filename });
 }
 
-/**
- * CAN-9910: a child workflow refuses to start while a rollback holds it or a
- * schedule a failed rollback saved off still names it.
- */
 async function assertChildNotHeldByRollback(id: string): Promise<void> {
   await assertWorkflowRunNotHeldByRollback(id);
 }
 
-/** The IDs a rollback hold can name for a child: its own and its saved ID. */
 async function childHoldIds(
   pipelineId: string,
   preferenceLocator?: PipelinePreferenceLocator,
@@ -199,7 +152,6 @@ async function resolveReadyUserChild(
   const refusal = await pipelineDefinitionRecoveryRefusal(id);
   if (refusal) throw new Error(refusal.error);
   const checked = withStoredPipelineDefinitionLock(() => {
-    // A new install can claim this definition after the recovery wait settles.
     if (isPipelineDefinitionClaimed(id))
       throw new Error(PIPELINE_DEFINITION_INSTALLING_MESSAGE);
     const markerRefusal = pipelineMarkerRefusalMessage(id);
@@ -214,11 +166,12 @@ async function resolveReadyUserChild(
     return { ok: true, value: document };
   });
   if (!checked.ok) throw new Error(checked.message);
-  // CAN-9550: asked of the text just read (see `reviewHeldWorkflowRefusal`).
   const held = await storedReviewHoldRefusal(id);
   if (held !== undefined) throw new Error(held);
   await assertChildNotHeldByRollback(id);
   const { entry, rawContent } = checked.value;
+  const notReady = inlineRevisionRunRefusal(id);
+  if (notReady !== undefined) throw new Error(notReady);
   return {
     pipeline: parsePipelineText(rawContent),
     pipelineId: file ? path.basename(file.filePath) : id,
@@ -238,11 +191,8 @@ export function createElectronExecutionRuntime(
     assertTargetOwner: assertPipelineHostTargetOwner,
     ...(getWindow ? { getWindow } : {}),
   });
-  // CAN-9910: the hold IDs each child start resolved (by its saved file
-  // too), for the synchronous check right before it commits.
   const childHoldIdsByRef = new Map<string, string[]>();
   const runtime: ExecutionRuntime = {
-    // A method keeps copying/serializing recovery runtimes independent of Node.
     resolveNodeRuntime: getDesktopNodeRuntime,
     resolvePipelineContextResource: async (parent, executionContext) => {
       if (!pipelineResourceContextEnabled()) return undefined;
@@ -251,7 +201,6 @@ export function createElectronExecutionRuntime(
       const parentShared = parseSharedPipelineLocalId(parent.pipelineId);
       let resource: ResourceContextInput['resource'];
       if (parentShared) {
-        // The run's own pipeline, in the run's workspace (CAN-6237).
         await assertOrganizationPipelineAllowed(
           parent.projectId,
           parentShared.remoteId,
@@ -314,7 +263,6 @@ export function createElectronExecutionRuntime(
       const resolved = await (async (): Promise<
         ResolvedChildPipeline | undefined
       > => {
-        // The final target pass authorizes the child the resolver already read.
         if (!pipelineResourceContextEnabled()) {
           if (target) return undefined;
           if (file) return resolveStoredChildFile(file.filePath);
@@ -342,9 +290,6 @@ export function createElectronExecutionRuntime(
           );
         }
         if (file) {
-          // Bundled presets resolved by relative file name are system-owned and
-          // live outside every project root, so they never go through the
-          // project resolver.
           const owner: ResourceContextInput['resource']['owner'] = isPathInside(
             getBundledPipelinesDir(),
             file.filePath,
@@ -376,8 +321,6 @@ export function createElectronExecutionRuntime(
         const shared = parseSharedPipelineLocalId(reference);
         if (!shared && !getStoredPipelinePathWithSource(reference).success)
           return undefined;
-        // A child pipeline aimed at a project is admitted there (CAN-6237); an
-        // untargeted child names no workspace at this hook.
         if (shared)
           await assertOrganizationPipelineAllowed(
             target?.projectId,
@@ -420,22 +363,15 @@ export function createElectronExecutionRuntime(
         }
         return undefined;
       })();
-      // CAN-9910: a rollback can have held the child since the resolver read
-      // it, or during this pass's authorization: check again last.
       if (target) await assertChildNotHeldByRollback(reference);
       return resolved;
     },
-    // CAN-9910: checked last at child start and resume, after the target
-    // hook and the parent step's patch, so a rollback hold taken meanwhile
-    // still refuses the child.
     assertChildPipelineStart: async (id, preferenceLocator) => {
       const ids = await childHoldIds(id, preferenceLocator);
       if (childHoldIdsByRef.size >= 256) childHoldIdsByRef.clear();
       childHoldIdsByRef.set(childHoldKey(id, preferenceLocator), ids);
       for (const held of ids) await assertChildNotHeldByRollback(held);
     },
-    // The synchronous last check, inside the executor right before the
-    // child's start or resume commits, over the IDs resolved just before.
     assertChildPipelineStartNow: (id, preferenceLocator) => {
       for (const held of childHoldIdsByRef.get(
         childHoldKey(id, preferenceLocator),
@@ -453,16 +389,10 @@ export function createElectronExecutionRuntime(
     reportEngineError: reportPipelineEngineError,
     onStepPostProcess: createDesktopStepPostProcess(getWindow),
     planPersistence: pipelineRuntimePlanPersistence,
-    // The executor's third argument names the execution, not a catalog.
     resolvePipelinePluginCollections: (collections, preferences) =>
       resolvePipelinePluginCollections(collections, preferences),
     resolveClaudeModAdmissionContext: (request) =>
       resolveClaudeModAdmissionContext(request),
-    // CAN-9909: the one gate for a step a turned-off Claude worker would
-    // have run, loaded only when one asks. The step reads its GitHub PAT
-    // with the worker's own strict launch read right before spawning: a
-    // saved token that can't be read refuses the step instead of the
-    // best-effort injector silently omitting it.
     admitDisplacedClaudeLaunch: async (request) =>
       (
         await import('../integration/displaced-claude-launch-gate')
@@ -470,6 +400,7 @@ export function createElectronExecutionRuntime(
         request,
         readGitHubPatEnvironmentForAgentStep,
       ),
+    readAgentEnvironmentSecretValues: readPipelineAgentEnvironmentSecretValues,
     resolveClaudeCompatibleInvocation,
     resolveModelHarnessInvocation: resolveDesktopPipelineHarnessInvocation,
     resolveAiCreditsRouting: resolveDesktopPipelineAiCreditsRouting,
@@ -484,10 +415,9 @@ export function createElectronExecutionRuntime(
     recordModelPolicyRefusal: recordDesktopPipelineModelPolicyRefusal,
     resolvePipelineTarget: resolveDesktopPipelineTarget,
     pipelineLedger: createDesktopPipelineLedgerPort(),
-    // Host steps reach core as worker-to-core requests.
     pipelineHostActions: createWorkerPipelineHostActions(desktopHost),
     pipelineOwnership: createDesktopPipelineOwnershipPort(),
-    // Each step of a run Bots started asks the Bot mode gate (CAN-10162 R5).
+    pairedDeviceProjects: savedPairedDeviceProjects(getDataDir()),
     pipelineBotModeSteps: createDesktopBotModeStepPort(),
     codexPromptRunner: {
       runCodexPrompt: (request) =>
@@ -527,170 +457,13 @@ export function createElectronExecutionRuntime(
       async runCursorPrompt(
         request: CursorPromptRunnerRequest,
       ): Promise<CursorPromptRunnerResult> {
-        // Dynamic import (local module): './cursor-prompt-runner'
-        // transitively reaches the ESM-only '@agentclientprotocol/sdk' via
-        // node/cursor/turn-driver -> node/acp/client. execution-runtime.ts
-        // is statically imported by ipc/archived-containers.ts,
-        // ipc/usage-limited-chats.ts, and pipelines/pipeline-handlers.ts, all
-        // reachable at Electron main startup, so a static import here would
-        // put that ESM chain on the static require graph the
-        // bytecode-compiled main build resolves at load. The dynamic edge
-        // keeps it off that graph and defers EVALUATION until a Cursor step
-        // actually runs, mirroring agents/session-manager.ts's dynamic load
-        // of the Cursor provider. It does not keep the bytes out of the
-        // emitted chunk: the main build sets `inlineDynamicImports: true`
-        // (electron.vite.config.ts) for the executor's circular import, so
-        // Rollup inlines this module — deferred evaluation, not code
-        // splitting, is the guarantee here.
         const { runCursorPipelinePrompt } =
           await import('./cursor-prompt-runner');
         return runCursorPipelinePrompt(request);
       },
     },
-    agentPromptWorker: {
-      async runAgentPrompt(request): Promise<AgentPromptWorkerResult> {
-        const workerService = getClaudeWorkerSessionService();
-        const abortSignal = request.signal;
-        let workerId: string | undefined;
-        const cancelWorker = (): void => {
-          if (workerId) {
-            void workerService.cancel(workerId);
-          }
-        };
-        const captureWorkerId = (id: string): void => {
-          workerId = id;
-          if (abortSignal?.aborted) {
-            queueMicrotask(cancelWorker);
-          }
-        };
-        abortSignal?.addEventListener('abort', cancelWorker, { once: true });
-
-        let result;
-        try {
-          // The spawn injector omits an unreadable PAT, so the step fails
-          // instead. Checked before queueing to fail fast, and again at
-          // launch, which passes the token it read (CAN-7096).
-          readGitHubPatEnvironmentForAgentStep();
-          result = await workerService.runWorker({
-            kind: 'pipeline_agent_prompt',
-            label: request.stepLabel,
-            cwd: request.cwd,
-            systemPrompt: request.systemPrompt ?? '',
-            prompt: request.prompt,
-            schema: request.schema,
-            resumeSessionId: request.resumeSessionId,
-            model: request.model,
-            thinkingLevel: request.thinkingLevel,
-            permission: request.permission,
-            approvalMode: request.approvalMode,
-            settingSources: request.settingSources,
-            maxTurns: request.maxTurns,
-            mcpServers: request.mcpServers,
-            claudeEnvOverride: request.claudeEnvOverride,
-            launchEnvironment: readGitHubPatEnvironmentForAgentStep,
-            // A pipeline agent's Ledger tools; helper workers never get any.
-            ledgerTools: getPipelineLedgerAttemptTools(
-              request.ledgerAttemptKey,
-            ),
-            // Posting a review as the GitHub App (CAN-7742): only a
-            // `dangerous_all` step in a real project. The worker request has
-            // no preset, and `mapWorkerPermission` gives only that preset the
-            // full-access approval mode. The worker rechecks its launch
-            // permission and scope.
-            pipelineAgentActions:
-              request.approvalMode === 'full-access' &&
-              request.projectId !== undefined,
-            projectId: request.projectId,
-            worktreeId: request.worktreeId,
-            pipelineExecutionId: request.executionId,
-            stepId: request.stepId,
-            linkTarget: request.linkTarget,
-            startupTimeoutMs: PIPELINE_AGENT_SESSION_START_TIMEOUT_MS,
-            onCreated: captureWorkerId,
-            onStarted: (id) => {
-              captureWorkerId(id);
-              void request.onWorkerStarted?.(id);
-            },
-            onQueued: (id) => {
-              captureWorkerId(id);
-              void request.onWorkerQueued?.(id);
-            },
-          });
-        } catch (error) {
-          const message =
-            error instanceof Error ? error.message : String(error);
-          return {
-            status: 'failure',
-            transcript: '',
-            projectedMessages: [],
-            failure: {
-              version: 1,
-              provider: 'claude',
-              agent_harness: 'claude',
-              had_agent_activity: false,
-              classification:
-                classifyAgentFailure({
-                  provider: 'claude',
-                  model: request.model,
-                  accountScope: 'native',
-                  error,
-                }) ?? undefined,
-              message,
-            },
-          };
-        } finally {
-          abortSignal?.removeEventListener('abort', cancelWorker);
-          if (request.aiCreditsRouteSessionId) {
-            getCodexGatewayProxyService().unregisterRoutesForSession(
-              request.aiCreditsRouteSessionId,
-            );
-          }
-        }
-        if (result.status !== 'success') {
-          const message =
-            result.error ??
-            `Claude worker failed with status: ${result.status}`;
-          const hadAgentActivity = transcriptHasAgentActivity(
-            result.transcript,
-          );
-          return {
-            status: result.status === 'cancelled' ? 'cancelled' : 'failure',
-            workerId: result.workerId,
-            transcript: result.transcriptJsonl,
-            projectedMessages: result.transcript,
-            failure: {
-              version: 1,
-              provider: 'claude',
-              agent_harness: 'claude',
-              session_id: result.sessionId,
-              had_agent_activity: hadAgentActivity,
-              classification:
-                classifyAgentFailure({
-                  provider: 'claude',
-                  model: request.model,
-                  accountScope: 'native',
-                  events: parseTranscriptEvents(result.transcriptJsonl),
-                  error: new Error(message),
-                }) ?? undefined,
-              message,
-            },
-          };
-        }
-        return {
-          status: 'success',
-          workerId: result.workerId,
-          sessionId: result.sessionId,
-          rawText: result.finalText,
-          structured:
-            request.schema !== undefined
-              ? (result.result ?? undefined)
-              : undefined,
-          transcript: result.transcriptJsonl,
-          proposedPlan: result.proposedPlan,
-          projectedMessages: result.transcript,
-        };
-      },
-    },
+    readStandaloneMcpValues: (requests, signal) =>
+      readStandaloneMcpValuesOnDaemon(requests, signal),
   };
   runtime.spawnedProcessRunner = (
     processSpec,
@@ -701,7 +474,6 @@ export function createElectronExecutionRuntime(
       options,
       runtime.resourceMonitor,
     );
-  // A daemon run's host steps are applied with its start's desktop host (CAN-5771).
   registerDesktopPipelineHostActions(runtime, desktopHost);
   return runtime;
 }
@@ -709,7 +481,6 @@ export function createElectronExecutionRuntime(
 function effectivePipelineOwner(
   resource: ResourceContextInput['resource'],
 ): unknown {
-  // Receipts preserve organization origin even if the current owner is portable.
   return resource.provenance?.ownerContext.kind === 'organization' &&
     typeof classifyResourceOwner(resource.owner, { strict: true }) !== 'object'
     ? {

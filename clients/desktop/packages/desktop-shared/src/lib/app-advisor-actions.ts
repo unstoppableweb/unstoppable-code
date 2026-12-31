@@ -1,72 +1,62 @@
-import { scriptPreferencesActionCatalog } from '@canopy/agent-actions/families/settings/script-preferences';
-import { SHARED_ARTIFACT_SITE_GUIDANCE } from '@canopy/protocol/shared-artifacts';
 import {
+  AGENT_WORKTREE_TITLE_MAX_LENGTH,
+  scriptPreferencesActionCatalog,
+  SHARED_ARTIFACT_SITE_GUIDANCE,
   CHAT_CREATION_ACTION_TYPES,
   PROJECT_MESSAGE_CONTROL_ACTION_TYPES,
   CHAT_SEND_ACTION_TYPES,
-} from './chat-send-actions';
-import { PROJECT_READ_ACTION_TYPES } from './project-reads';
-import { PROJECT_DISCOVERY_ACTION_TYPES } from './project-discovery';
-import { BOT_ACTION_TYPES, BOT_MONITOR_TYPES } from './bot-discovery';
-import { PROJECT_ACTION_CATALOG } from '@canopy/agent-actions/families/projects/catalog';
-import { BOT_ACTION_CATALOG } from '@canopy/agent-actions/families/bots/catalog';
-import { BROWSER_ACTION_CATALOG } from '@canopy/agent-actions/families/browser/catalog';
-import {
+  PROJECT_READ_ACTION_TYPES,
+  PROJECT_DISCOVERY_ACTION_TYPES,
+  BOT_ACTION_TYPES,
+  BOT_MONITOR_TYPES,
+  PROJECT_ACTION_CATALOG,
+  BOT_ACTION_CATALOG,
+  BROWSER_ACTION_CATALOG,
   PIPELINE_EXECUTION_ACTION_CATALOG,
   PIPELINE_EXECUTION_CHAIN_ACTION_CATALOG,
-} from '@canopy/agent-actions/families/pipeline-executions/catalog';
-import { editorSetupActionCatalog } from '@canopy/agent-actions/families/editor-setup/catalog';
-import { cloudChatActionCatalog } from '@canopy/agent-actions/families/cloud-chats/catalog';
-import { CODE_GRAPH_QUERY_MODES } from '../types/code-graph-tools';
-// Subpath imports keep the agent action tool engine out of renderer bundles.
-import {
+  editorSetupActionCatalog,
+  cloudChatActionCatalog,
+  CODE_GRAPH_QUERY_MODES,
   searchAgentActionCatalog,
-  type AgentActionSearchInput,
-  type AgentActionSearchResult,
-  type AgentActionSearchResultAction,
-} from '@canopy/agent-actions/catalog/search';
-import type {
-  AgentActionCatalogEntry,
-  AgentActionField,
-} from '@canopy/agent-actions/catalog/types';
-import { BRAND } from '@canopy/brand/current';
-import {
+  BRAND,
   CHAT_UNIT_LABEL,
   CHAT_UNIT_LABEL_PLURAL,
   CUSTOMIZE_LABEL,
   REMOTE_CONTROL_LABEL,
   WORKTREE_LABEL,
-} from '@canopy/protocol';
-import { PROFILE_ROLES } from '@canopy/protocol/plugin-catalog';
-import { SIDEBAR_ITEM_GROUP_NAME_LIMIT } from '@canopy/protocol/sidebar';
-import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
-import {
+  PROFILE_ROLES,
+  SIDEBAR_ITEM_GROUP_NAME_LIMIT,
+  CLIENT_FEATURE_FLAGS,
   MEMBER_ORG_PROJECT_LIMIT,
   ORG_PROJECT_LIMITS,
-} from '@canopy/protocol/org-projects';
-import { MAX_MANAGED_DELEGATION_DEPTH } from '@canopy/protocol/delegation/discovery';
-import { NAVIGATION_PAGE_MAP, PLUGINS_MANAGEMENT_SECTIONS } from '../types';
+  MAX_MANAGED_DELEGATION_DEPTH,
+  NAVIGATION_PAGE_MAP,
+  PLUGINS_MANAGEMENT_SECTIONS,
+  HOOK_TRIGGER_CATALOG,
+  rankHookTriggers,
+  PIPELINE_EDITOR_REQUIRED_SKILL_REF,
+  MAX_ARCHIVE_RETENTION_DAYS,
+} from './app-advisor-action-inputs';
+import type {
+  AgentActionSearchInput,
+  AgentActionSearchResult,
+  AgentActionSearchResultAction,
+} from '@canopy/agent-actions/catalog/search';
+import type {
+  AgentActionCatalogEntry,
+  AgentActionField,
+} from '@canopy/agent-actions/catalog/types';
 import type {
   AppAdvisorAction,
   HookWatcherTriggerCatalogEntry,
   NavigationPage,
 } from '../types';
-import { HOOK_TRIGGER_CATALOG, rankHookTriggers } from './app-advisor-watchers';
-import { PIPELINE_EDITOR_REQUIRED_SKILL_REF } from './pipeline-editor-tools';
-import { MAX_ARCHIVE_RETENTION_DAYS } from './archive-retention';
+export { AGENT_WORKTREE_TITLE_MAX_LENGTH } from './app-advisor-action-inputs';
 
 const appName = BRAND.displayName;
 
 const cloudName = `${appName} Cloud`;
 
-/**
- * Page ids the catalog never advertises: compatibility aliases opening
- * another destination, and the hosted page, which opens only with its route.
- * The agent should call that destination's own action instead:
- * plugins.open_management with section mcp, navigation.open_settings with
- * section environment, or the settings route action for a Timeline,
- * Statistics or Digests page.
- */
 const COMPATIBILITY_ALIAS_NAVIGATION_PAGES: ReadonlySet<NavigationPage> =
   new Set<NavigationPage>([
     'mcp-account-connections',
@@ -86,12 +76,10 @@ export type AppAdvisorActionCatalogEntry = AgentActionCatalogEntry<
   AppAdvisorAction
 > &
   Partial<AppAdvisorActionSearchExtras> & {
-    /** Accepted compatibility adapter omitted from action discovery. */
     hidden?: boolean;
   };
 
 export interface SearchAppAdvisorActionsInput extends AgentActionSearchInput {
-  /** Renderer decisions from a fresh UI snapshot; missing means unknown. */
   availablePages?: readonly string[];
 }
 
@@ -102,9 +90,6 @@ export type SearchAppAdvisorActionsResult = AgentActionSearchResult<
   >
 >;
 
-/** CAN-10391: the longest name an agent may give a worktree it creates. */
-export const AGENT_WORKTREE_TITLE_MAX_LENGTH = 120;
-
 const WORKTREE_TITLE_FIELD_DESCRIPTION = `Optional name for the task, e.g. "Code research" (one line, up to ${AGENT_WORKTREE_TITLE_MAX_LENGTH} characters). It becomes the worktree's name in the sidebar; the receipt's name confirms it was applied.`;
 
 export const APP_ADVISOR_REVISION_AGNOSTIC_ACTION_TYPES = [
@@ -114,17 +99,11 @@ export const APP_ADVISOR_REVISION_AGNOSTIC_ACTION_TYPES = [
   ...CHAT_CREATION_ACTION_TYPES,
   ...PROJECT_MESSAGE_CONTROL_ACTION_TYPES,
   ...BOT_ACTION_TYPES,
-  // A proposal changes no Bot; its accept checks the Bot's revision.
   'bots.propose',
-  // BOTS-21: monitors change no Bot or task.
   ...BOT_MONITOR_TYPES,
-  // Note: preferences.set_global_plugin_selections is intentionally NOT
-  // revision-agnostic — a full-replacement write from a stale advisor
-  // snapshot could silently undo a newer user edit.
   'preferences.get_global_plugin_selections',
   'navigation.go_to_page',
   'navigation.open_chat_turn',
-  // Opening or searching the Ledger reads no prior UI state.
   'ledger.open',
   'ledger.search',
   'navigation.go_back',
@@ -135,17 +114,12 @@ export const APP_ADVISOR_REVISION_AGNOSTIC_ACTION_TYPES = [
   'navigation.open_customize_sidebar',
   'navigation.close_settings',
   'navigation.open_import_projects',
-  // Opening the Cursor rules review reads and changes nothing; the member
-  // consents, scans, and applies inside the review.
   'navigation.open_editor_setup',
   'script_actions.list',
   'script_actions.rescan',
   'script_actions.open_review',
-  // Opening the Add project dialog changes nothing, so a stale snapshot is
-  // no reason to refuse it.
   'workspace.open_add_dialog',
   'workspace.open_clone_progress',
-  // A read-only owner lookup changes nothing and reads no UI state.
   'workspace.find_repository_owner',
   'navigation.open_command_palette',
   'navigation.open_file_search',
@@ -156,8 +130,6 @@ export const APP_ADVISOR_REVISION_AGNOSTIC_ACTION_TYPES = [
   'usage.open_resume_queue',
   'settings.set_local_memory_enabled',
   'account_proxy.set_routing',
-  // Remote control reads, focuses a window, or flips one switch; none of them
-  // overwrites state a stale snapshot could hold.
   'remote_control.get_state',
   'remote_control.open_computer',
   'remote_control.set_allow_incoming',
@@ -171,16 +143,12 @@ export const APP_ADVISOR_REVISION_AGNOSTIC_ACTION_TYPES = [
   'settings.get_handoff_model',
   'settings.set_handoff_model',
   'settings.set_claude_max_turns',
-  // The OS registration is the only state; there is no revisioned preference
-  // for a stale snapshot to overwrite.
   'settings.set_launch_at_login',
   'settings.set_managed_delegation_mode',
   'settings.set_managed_delegation_max_depth',
   'workspace_context.switch',
   'memory.import_external',
   'memory.consolidate_now',
-  // Read-only. memory.restore_snapshot is destructive and, like
-  // memory.rebuild, requires the current revision.
   'memory.list_snapshots',
   'settings.set_profile_role',
   'settings.open_memory_folder',
@@ -232,9 +200,6 @@ export const APP_ADVISOR_REVISION_AGNOSTIC_ACTION_TYPES = [
   'org_project.list',
   'org_project.setup_start',
   'org_project.setup_cancel',
-  // Like setup_start, it re-reads the selected organization's live catalog
-  // and refuses a project outside it, so a revision taken while a context
-  // switch is still settling guards nothing (CAN-3592).
   'workspace.add_org_project',
   'workspace.list',
   'workspace.list_worktrees',
@@ -244,8 +209,6 @@ export const APP_ADVISOR_REVISION_AGNOSTIC_ACTION_TYPES = [
   'worktree.get_settings',
   'worktree.list_scripts',
   'worktree.list_git_actions',
-  // Advisor chat starts are dispatched in main against explicit targets and
-  // never read the renderer's UI snapshot.
   'advisor-chat.create_entry',
   'advisor-chat.create_chat',
   'advisor-chat.send_message',
@@ -344,6 +307,7 @@ export const APP_ADVISOR_REVISION_AGNOSTIC_ACTION_TYPES = [
   'browser.screenshot',
   'browser.input_snapshot',
   'browser.inspect',
+  'browser.read_elements',
   'browser.get_console',
   'browser.get_network',
   'browser.list_transfers',
@@ -404,18 +368,9 @@ const EXECUTION_FIELD: AppAdvisorActionField = {
   description: 'Pipeline execution id.',
 };
 
-/** How agents send a custom skill's supporting files (CAN-7498). */
-/**
- * Headless schedule changes (2026-12-11, replacing CAN-7370's card): an
- * agent's schedule change is written without asking the person.
- */
 const SCHEDULE_CHANGE_NOTE =
   ' Nothing asks the person first, so it works with no window (a Slack request, a Bot); a stopped turn returns authorization_conflict and changes nothing.';
 
-/**
- * CAN-8019 (amended 2026-12-11): an agent binds an automation to a shared
- * artifact itself, with no editor step.
- */
 const ARTIFACT_REPUBLISH_AGENT_NOTE =
   'artifactRepublish: { artifactId } gives the schedule a standing grant to publish new revisions of that shared artifact (one the signed-in person can edit); null removes it. Each run then calls shared_artifact.republish with the file or visual it built, and the link stays the same. It works for a local worktree_prompt, standalone_prompt or worktree_session_prompt, or a worktree_pipeline running a saved workflow (pipelineSource "user"), including one you created or edited with pipeline.create or pipeline.update; in a workflow, a dangerous_all Claude or Codex agent step makes the call. The result reports artifactRepublishFailure when the grant could not be issued (for example signed out); the schedule itself is still saved.';
 
@@ -431,25 +386,25 @@ function field(
   return { name, type, required, description };
 }
 
-// The shared project and bot rows, in App Advisor's own order, which its
-// search ranking ties depend on.
-const PROJECT_BOT_ROWS = [
-  ...CHAT_CREATION_ACTION_TYPES,
-  ...PROJECT_MESSAGE_CONTROL_ACTION_TYPES,
-  ...CHAT_SEND_ACTION_TYPES,
-  ...PROJECT_DISCOVERY_ACTION_TYPES,
-  ...PROJECT_READ_ACTION_TYPES,
-  ...BOT_ACTION_TYPES,
-  'bots.propose',
-  ...BOT_MONITOR_TYPES,
-].flatMap((type) =>
-  [...PROJECT_ACTION_CATALOG, ...BOT_ACTION_CATALOG].filter(
-    (entry) => entry.type === type,
-  ),
-);
+const PROJECT_BOT_ROWS =
+  /* @__PURE__ */ ((): readonly AppAdvisorActionCatalogEntry[] =>
+    [
+      ...CHAT_CREATION_ACTION_TYPES,
+      ...PROJECT_MESSAGE_CONTROL_ACTION_TYPES,
+      ...CHAT_SEND_ACTION_TYPES,
+      ...PROJECT_DISCOVERY_ACTION_TYPES,
+      ...PROJECT_READ_ACTION_TYPES,
+      ...BOT_ACTION_TYPES,
+      'bots.propose',
+      ...BOT_MONITOR_TYPES,
+    ].flatMap((type) =>
+      [...PROJECT_ACTION_CATALOG, ...BOT_ACTION_CATALOG].filter(
+        (entry) => entry.type === type,
+      ),
+    ))();
 
 export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[] =
-  [
+  /* @__PURE__ */ ((): readonly AppAdvisorActionCatalogEntry[] => [
     {
       type: 'code-graph.get_context',
       category: 'code-graph',
@@ -1210,6 +1165,12 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           false,
           `Optional legacy tab when page is automations: scheduled opens Library filtered to scheduled and one-time triggers, watchers opens Runs filtered to watchers, shared opens ${CUSTOMIZE_LABEL} → Workflows filtered to Shared by me.`,
         ),
+        field(
+          'decisionId',
+          'string',
+          false,
+          'Optional, only when page is decisions: the decisionId of a Bot decision to open in the Decisions inbox.',
+        ),
       ],
       example: {
         type: 'navigation.go_to_page',
@@ -1309,7 +1270,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'selections',
           'ChatTabPluginSelections',
           true,
-          'Complete replacement selections object. Only installed, available items.',
+          'Complete replacement selections object. Items you add must be installed and available. Leave out saved items that no longer exist.',
         ),
         field(
           'expectedRevision',
@@ -1577,8 +1538,6 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         ),
       ],
       example: { type: 'cursor.connection', operation: 'connect' },
-      // Both account operations are pinned here so the schema test catches a
-      // catalog that documents one the dispatch contract will not accept.
       additionalExamples: [
         { type: 'cursor.connection', operation: 'change-account' },
         { type: 'cursor.connection', operation: 'sign-in' },
@@ -4640,6 +4599,12 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           false,
           'Optional initial worktree chat message.',
         ),
+        field(
+          'startFrom',
+          'string[]',
+          false,
+          'The user’s choices after a result asked which linked pull request, repository or project to use, in order and copied from that result.',
+        ),
         field('title', 'string', false, WORKTREE_TITLE_FIELD_DESCRIPTION),
       ],
       example: {
@@ -4664,7 +4629,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     {
       type: 'worktree.create_from',
       category: 'worktree',
-      summary: `Create a new ${WORKTREE_LABEL} entry (worktree) from an existing branch, a GitHub pull request, or a Linear issue.`,
+      summary: `Create a new ${WORKTREE_LABEL} entry (worktree) from an existing branch, a GitHub pull request, or an issue tracker issue such as a Linear issue.`,
       fields: [
         field(
           'workspaceId',
@@ -4674,15 +4639,21 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         ),
         field(
           'source',
-          "'branch' | 'pr' | 'linear'",
+          "'branch' | 'pr' | 'issue' | 'linear'",
           true,
-          'What kind of reference to create from.',
+          "What kind of reference to create from. 'linear' is the same as 'issue' with provider 'linear'.",
+        ),
+        field(
+          'provider',
+          'string',
+          false,
+          "Issue tracker id for source 'issue', such as 'linear'. Omit it to look the issue up in every connected tracker. If two trackers have the key, or a connected one can't be checked, nothing is created and the error names both; set provider to choose one.",
         ),
         field(
           'reference',
           'string',
           true,
-          'Branch name, PR URL or number (e.g. "#123"), or Linear issue identifier/URL (e.g. "ECW-8121").',
+          'Branch name, PR URL or number (e.g. "#123"), or issue identifier/URL (e.g. "ECW-8121").',
         ),
         field(
           'baseBranch',
@@ -4708,7 +4679,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         {
           type: 'worktree.create_from',
           workspaceId: 'workspace-1',
-          source: 'linear',
+          source: 'issue',
+          provider: 'linear',
           reference: 'ECW-8121',
         },
         {
@@ -8735,7 +8707,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'definition',
       ],
       notes: [
-        'Agent-dispatched pipeline.update rejects shell run steps in supplied YAML. Reference an existing trusted action with uses, or configure shell pipelines manually in the pipeline editor. Metadata-only updates may leave an existing trusted definition unchanged.',
+        "Agent-dispatched pipeline.update rejects supplied YAML that adds or changes a shell run step or a run-pipeline step naming another pipeline, or changes anything that runs before one: the steps before it in its job, its job's settings, any job other than those downstream of its job, or the workflow's settings other than its name, description and icon. Shell steps the stored workflow already has may stay while the bodies of steps after them (same ids and order, in a job that runs its steps once), jobs downstream of them and the name change. Reference an existing trusted action with uses, or configure shell pipelines manually in the pipeline editor.",
+        "Agent-dispatched pipeline.update clears the person's schedule approval. When the saved workflow's only trigger is workflow (no dispatch) and it has enabled local timed schedules a person created, those schedules pause until the person approves the change on its page; the result includes schedulesApprovalRequired: true and a message you must relay to the user.",
       ],
     },
     {
@@ -9631,11 +9604,11 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
           'groupId',
           'string',
           false,
-          'Panel group id to receive the tab. Defaults to the active group.',
+          "Panel group id to receive the tab. Defaults to the active group. Not used when kind is 'bot-work'.",
         ),
         field(
           'kind',
-          "'chat' | 'file-diff' | 'terminal' | 'activity-section' | 'browser' | 'file-explorer' | 'activity-card' | 'usage' | 'automations' | 'plan' | 'plan-diagram' | 'subagents' | 'ledger' | 'cost' | 'session-breakdown' | 'chat-visuals' | 'mod-pane'",
+          "'chat' | 'file-diff' | 'terminal' | 'activity-section' | 'browser' | 'file-explorer' | 'activity-card' | 'usage' | 'automations' | 'plan' | 'plan-diagram' | 'subagents' | 'ledger' | 'cost' | 'session-breakdown' | 'chat-visuals' | 'mod-pane' | 'bot-work'",
           true,
           'Panel kind for the new tab.',
         ),
@@ -9724,6 +9697,7 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         { type: 'panel.add_tab', kind: 'subagents' },
         { type: 'panel.add_tab', kind: 'ledger' },
         { type: 'panel.add_tab', kind: 'cost' },
+        { type: 'panel.add_tab', kind: 'bot-work' },
         {
           type: 'panel.add_tab',
           kind: 'session-breakdown',
@@ -9762,12 +9736,14 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'observed cost',
         'spend',
         'session breakdown',
+        'bot work',
         'grid',
       ],
       notes: [
         'The new tab is activated and its group is focused.',
         "The 'ledger' panel, titled Feed, shows the Feed of the selected worktree or Work Entry. It requires the Feed to be turned on, and a worktree has at most one.",
         "The 'cost' panel, titled Cost, shows the observed cost of the selected worktree or Work Entry by chat and pipeline run; a worktree has at most one. The 'session-breakdown' panel shows one chat's cost, context and activity and requires chatId; an open breakdown for that chat is revealed where it is instead of being added again.",
+        "The 'bot-work' panel, titled Work, belongs to a Bot's own view, not the selected worktree. Use it from a Bot's own chat with Bot work turned on: the app shows that Bot and opens or reveals its one Work tab. It takes no groupId. The result, { botId, requested: true }, means the app was asked to show it, not that the tab is open.",
         "Usage tabs require variant: 'all', 'active-chat', 'codex', 'claude', 'cursor', or 'copilot'. The 'cursor' and 'copilot' variants require their harness rollouts to be enabled.",
         "Workflows tabs (kind 'automations') require variant: 'full', 'upcoming', 'overview', or 'completed'.",
         "A 'mod-pane' tab shows one pane a Claude Mod has open in a chat of the selected worktree and requires chatId and paneId. A Mod's panes open as tabs on their own, and the current UI state's panels list each pane tab with its chatId and paneId; this reveals one, or, given a paneId the chat's Mod still has open, opens it again after the person closed its tab. It fails when the chat has no open pane with that id.",
@@ -10419,13 +10395,14 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         "A pipeline schedule with no project is owned by the caller: a code or cowork agent creates it in its own project's owner, Orchestrator in the selected owner. It keeps that owner when it is turned on, run, or edited, and a user pipeline it names must belong to the same owner. Do not pass executionContext.",
         'Agent-dispatched automation.create cannot configure an If Command gate because it would execute host shell content. Configure trusted gates manually in Workflows.',
         ARTIFACT_REPUBLISH_AGENT_NOTE,
-        'For prompt actions, model accepts agent_model_<id>@<model-id> for any Agent, overriding its default with a selectable, compatible, policy-allowed model under normal approval. Optional model, modelConfig, pluginSelections, legacy portable plugins, and approvalMode mirror the chat settings of the Workflows schedule editor; omit model/modelConfig/approvalMode to use the destination defaults. pluginSelections uses the full chat picker shape: collectionIds, skillRefs, pluginRefs, and mcpServerRefs. worktree_prompt also supports planMode and interfaceMode; baseBranch creates a fresh branch from an existing local/remote branch, while existingBranch checks out that branch directly. baseWorktreeId, baseBranch, and existingBranch are mutually exclusive.',
+        'Only a person can set Full access (approvalMode "full-access") in the automation editor. For new chat prompts, set approvalMode to "ask" or "auto", or omit it. You cannot add a schedule to an automation-owned workflow if a step requests Full access (approval_mode "full-access" or permission_preset "dangerous_all", set or by default), sets either input with an expression or the workflow or its ownership cannot be read.',
+        'For prompt actions, model accepts agent_model_<id>@<model-id> for any Agent, overriding its default with a selectable, compatible, policy-allowed model under normal approval. Optional model, modelConfig, pluginSelections and legacy portable plugins mirror the chat settings of the Workflows schedule editor. Omit model/modelConfig/approvalMode to use the destination defaults. pluginSelections uses the full chat picker shape: collectionIds, skillRefs, pluginRefs, and mcpServerRefs. worktree_prompt also supports planMode and interfaceMode; baseBranch creates a fresh branch from an existing local/remote branch, while existingBranch checks out that branch directly. baseWorktreeId, baseBranch, and existingBranch are mutually exclusive.',
         'worktree_prompt existingWorktreeId opens the NEW chat on that already-existing worktree with no provisioning (no worktree row, no setup scripts); the run fails when the worktree does not exist in the target project. It cannot be combined with baseWorktreeId, baseBranch, or existingBranch. Get a worktree id from a prior scheduled run result ({ worktreeId } — the same-worktree handoff case) or from projects.list_tasks for the code project: the returned taskId is the worktree id, scoped by projectId. This still opens a fresh chat tab; it never injects into an existing chat session.',
         'app_advisor_prompt and standalone_prompt workEntryId likewise open the NEW chat inside that already-existing Work Entry (an Orchestrator Work Entry, or a Work Entry of the cowork project) instead of creating a Work Entry per run; the run fails when the entry no longer exists. The Workflows schedule editor authors these, and existingWorktreeId, as its "Existing chat" Run-in mode with "New chat" picked.',
         `sidebarGroupName is an optional destination-local group name for prompt actions; each newly created Work Entry or worktree joins that group (created if needed). Blank is absent, names are trimmed to at most ${SIDEBAR_ITEM_GROUP_NAME_LIMIT} Unicode code points, existing Work Entry/worktree targets ignore it, and this local customization is not included in a shared schedule document.`,
         'worktree_prompt is an automation-owned worktree prompt and is not a scheduled send into an existing chat tab/session. If the user asks to schedule a message, response, or Continue into the current/existing worktree chat, use projects.schedule_message instead.',
         'Do not create worktree_session_prompt activities through generic automation.create. Scheduled worktree chat messages are created from projects.schedule_message, the target chat composer, or the usage-limit banner, then managed as triggered activities with automation.list / automation.get / automation.update / automation.disable / automation.delete / automation.run_now.',
-        'A chat prompt schedule (worktree_prompt, standalone_prompt, app_advisor_prompt) may be stored, and read back by automation.list / automation.get, as a worktree_pipeline with target { kind: "global" } that runs a workflow the schedule owns, built from create-task, send-message and wait-for-reply steps. Its runs send the same chat. Create it with the chat action either way; a prompt that sets plugins (directly or through a prompt reference) or an approval mode, and an Orchestrator prompt that sets a model, is stored as the chat action.',
+        'A chat prompt schedule (worktree_prompt, standalone_prompt, app_advisor_prompt) may be stored, and read back by automation.list / automation.get, as a worktree_pipeline with target { kind: "global" } that runs a workflow the schedule owns, built from create-task, send-message and wait-for-reply steps. Its runs send the same chat. Create it with the chat action either way. The workflow can retain an explicit approval mode. A prompt with a plugin reference stays a chat action.',
       ],
     },
     {
@@ -10513,7 +10490,8 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
         'For existing worktree_session_prompt activities, use automation.get first, then include the same workspaceId, worktreeId, chatId, and purpose in any action patch. You may update prompt, fileReferences, attachmentPaths, attachmentPromptContexts, inputMode, schedule, name, or enabled. Creating, converting, retargeting, or changing purpose for worktree_session_prompt is blocked.',
         'Agent-dispatched automation.update cannot add or replace an If Command gate. If the activity already has one, only enabled: false is allowed unless the patch also sets ifCommand to an empty string to clear the gate.',
         ARTIFACT_REPUBLISH_AGENT_NOTE,
-        'A schedule stored as a worktree_pipeline with target { kind: "global" } running a workflow it owns stands for a chat action. Patch name, schedule or enabled as usual, or send a chat action (worktree_prompt, standalone_prompt, app_advisor_prompt) to change what it sends; it may then be stored as the chat action again. Edit the owned workflow with pipeline.update only for what a chat action cannot express; once it was changed that way, a chat action patch is refused.',
+        'Only a person can set Full access (approvalMode "full-access"), edit a Full access prompt automation or turn it back on. The same restriction applies to schedules of an automation-owned workflow if a step requests Full access (approval_mode "full-access" or permission_preset "dangerous_all", set or by default), sets either input with an expression or the workflow or its ownership cannot be read. You can pause with { enabled: false } as the only change in the patch, or use automation.delete.',
+        'A schedule stored as a worktree_pipeline with target { kind: "global" } running a workflow it owns stands for a chat action. For schedules outside these restrictions, patch name, schedule or enabled, or send a chat action (worktree_prompt, standalone_prompt, app_advisor_prompt) to change what it sends; it may then be stored as the chat action again. Edit the owned workflow with pipeline.update only for what a chat action cannot express; once it was changed that way, a chat action patch is refused.',
       ],
     },
     {
@@ -10699,20 +10677,16 @@ export const APP_ADVISOR_ACTION_CATALOG: readonly AppAdvisorActionCatalogEntry[]
     },
     ...BROWSER_ACTION_CATALOG,
     ...PROJECT_BOT_ROWS,
-  ] as const;
+  ])();
 
-// Compatibility projection for snapshots predating availablePages. This is
-// deliberately conservative metadata, not a main-process gate evaluator.
 const PAGES_REQUIRING_AVAILABILITY: ReadonlySet<NavigationPage> =
   new Set<NavigationPage>([
-    // Labs page experiments, off by default (CAN-3678).
     'statistics',
     'audit',
     'workers',
-    // Hosted: off in a local-only build (CAN-8018).
     'shared-artifacts',
-    // The Bots list, behind the Bots Labs experiment (BOTS-08).
     'bots',
+    'decisions',
     'header-states',
     'worktree-states',
     'activity-states',
@@ -10727,8 +10701,6 @@ function projectPageAvailability(
   input: SearchAppAdvisorActionsInput,
 ): AppAdvisorActionCatalogEntry | undefined {
   if (entry.type.startsWith('agents.')) {
-    // Only navigation depends on a page. Local and shared resource operations
-    // keep their own authorization, even when Marketplace is unavailable.
     if (
       entry.type === 'agents.open_manager' &&
       (!Array.isArray(input.availablePages) ||
@@ -10774,11 +10746,6 @@ function projectPageAvailability(
   };
 }
 
-/**
- * Searches the Advisor catalog. The main process passes shared-family rows
- * it composes (`sharedCatalog`) so they share one ranking and limit; this
- * module never copies them.
- */
 export function searchAppAdvisorActions<
   TShared extends AgentActionCatalogEntry = never,
 >(
@@ -10790,9 +10757,6 @@ export function searchAppAdvisorActions<
     AppAdvisorActionSearchExtras
   >
 > {
-  // Older snapshot reducers can collapse arrays to count objects. Treat an
-  // invalid transport shape as unknown availability, preserving unrelated
-  // results without advertising gated destinations.
   const reportedPages = Array.isArray(input.availablePages)
     ? input.availablePages
     : undefined;

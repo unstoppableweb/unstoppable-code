@@ -13,9 +13,6 @@ import * as primaryChat from '../../bots/primary-chat';
 import * as desktopSandboxStore from '../desktop-local-sandbox-store';
 import type * as usageLimitedChats from '../usage-limited-chats-registry';
 
-// Each function member looks the desktop export up on every call, so old-path
-// jest.mock and jest.spyOn keep working after a consumer moves. The error
-// class is the host's own, so `new` and `instanceof` share one identity.
 export const repositoryPort: RepositoryPort = {
   readDesktopLocalSandboxEnabled: (...args) =>
     labsChoice.readDesktopLocalSandboxEnabled(...args),
@@ -31,9 +28,6 @@ export const repositoryPort: RepositoryPort = {
     primaryChat.isTombstonedBotPrimaryScope(...args),
   isRegistryPrimaryChat: (...args) =>
     primaryChat.isRegistryPrimaryChat(...args),
-  // Loaded on demand, as the legacy migration loaded it: only a turn that
-  // otherwise completed reads the registry, so the repository's graph stays
-  // free of it until then.
   hasShutdownRecordForTurn: async (...args) =>
     (await import('../usage-limited-chats-registry')).hasShutdownRecordForTurn(
       ...args,
@@ -55,7 +49,6 @@ type PortBindOwner = ReturnType<
   Port<'createDesktopLocalSandboxStore'>
 >['trusted']['bindOwner'];
 
-// The port's structural types must stay equal to the host originals.
 export type RepositoryPortTypesMatchTheHost = [
   Same<
     Port<'readDesktopLocalSandboxEnabled'>,

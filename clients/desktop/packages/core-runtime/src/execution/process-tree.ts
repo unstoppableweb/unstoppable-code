@@ -11,7 +11,6 @@ import type {
 
 export const PROCESS_TABLE_UNAVAILABLE = 'process-table sampling unavailable';
 
-/** One read of the host: its process table and any host-reported rows. */
 export interface ProcessSample<TMetadata extends { type: string }> {
   readonly rows: ReadonlyMap<number, PlatformProcessTableRow>;
   readonly hostRows: ReadonlyMap<number, ExecutionResourceItem<TMetadata>>;
@@ -22,7 +21,6 @@ export interface ProcessSample<TMetadata extends { type: string }> {
 export interface ProcessTreeOptions<TMetadata extends { type: string }> {
   readonly rootPid: number;
   readonly groupLabel: (id: ExecutionResourceGroupId) => string;
-  /** Groups pipeline steps under the execution that ran them. */
   readonly executionIdOf: (
     metadata: ExecutionResourceItem<TMetadata>['metadata'],
   ) => string | undefined;
@@ -121,7 +119,6 @@ class GroupBuilder<TMetadata extends { type: string }> {
     if (shouldCount(item)) this.count(group, item);
   }
 
-  /** Counts usage already shown inside another item's rollup. */
   countOnly(item: ExecutionResourceItem<TMetadata>): void {
     this.count(this.group(item.groupId), item);
   }
@@ -303,11 +300,6 @@ function unregisteredDescendants<TMetadata extends { type: string }>(
   return rows;
 }
 
-/**
- * Groups the root's process tree: host rows, registered work with its
- * descendants and process group, pipeline steps rolled up under their
- * execution, and unregistered descendants classified by command.
- */
 export function buildResourceGroups<TMetadata extends { type: string }>(
   registrations: readonly ExecutionRegistration<TMetadata>[],
   sample: ProcessSample<TMetadata>,
@@ -363,8 +355,6 @@ export function buildResourceGroups<TMetadata extends { type: string }>(
     }
   }
 
-  // A host that reports no rows of its own (the daemon) is measured from the
-  // table; Electron reports its main process itself.
   const rootRow = sample.rows.get(options.rootPid);
   if (options.countRootFromTable && rootRow && !claimed.has(rootRow.pid)) {
     groups.add({
@@ -409,7 +399,6 @@ export function buildResourceGroups<TMetadata extends { type: string }>(
   return groups.build();
 }
 
-/** Pressure from the root tree's resident memory against the host thresholds. */
 export function computePressure(
   memoryRssBytes: number,
   tableAvailable: boolean,

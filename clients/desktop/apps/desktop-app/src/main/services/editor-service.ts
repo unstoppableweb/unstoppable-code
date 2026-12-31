@@ -5,12 +5,10 @@ import {
   isAgentModel,
   resolvePersistedChatExecutionHarness,
   type ChatTabPluginSelections,
-  type HostRemoteControlEditorFileMentionOption,
   type InvocableInventoryEnableRef,
   type ModelHarness,
   type PersistedChatTab,
   type ResolveInvocableSelectionRequest,
-  type RemoteControlEditorListFileMentionsPayload,
   type RemoteControlEditorListSlashCommandsPayload,
   type RemoteControlEditorSlashCommandOption,
   type WorktreeData,
@@ -36,43 +34,18 @@ import { getAgentModel } from '../agents/agent-model-store';
 import { invocableResolveParams } from '../plugins/invocable-inventory-service';
 import { getFeatureFlagService } from '../feature-flags';
 import { readLatestChatDiscovery } from '../ipc/worktree-discovery';
-import { createRemoteControlCaller } from '../remote-projection/remote-control-caller';
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
-import { RemoteControlServiceError } from './remote-control-service-error';
-import { buildFileIndexes } from './files-service';
-import { selectRemoteControlFileReference } from '../remote-projection/remote-control-file-reference-selection';
-import type { RemoteControlFileReferenceScope } from '../remote-projection/remote-control-file-reference-selection';
 
-const MENTION_DEFAULT_LIMIT = 50;
-const MENTION_MAX_LIMIT = 200;
-
-/**
- * Who a worktree read is attributed to: a Portal session, or an IPC caller
- * (a controller reaching this computer without Portal, CAN-5985).
- */
-export type EditorReadAttribution =
-  | { readonly sessionId: string }
-  | { readonly caller: CanopyCallerDescriptor };
-
-function editorReadCaller(
-  attribution: EditorReadAttribution,
-): CanopyCallerDescriptor {
-  return 'caller' in attribution
-    ? attribution.caller
-    : createRemoteControlCaller(attribution, ['core.worktree.read']);
-}
-
-/** The worktree row through `core.worktree.get`; null when it can't be read. */
 async function readWorktree(
   projectId: string,
   worktreeId: string,
-  session: EditorReadAttribution,
+  caller: CanopyCallerDescriptor,
 ): Promise<WorktreeData | null> {
   try {
     const { legacyResult } =
       await getDesktopCanopyRuntime().queryWorktreeGetForLegacyIpc(
         { worktreeId, scope: { workspaceId: projectId } },
-        { caller: editorReadCaller(session) },
+        { caller },
       );
     return legacyResult;
   } catch {
@@ -80,22 +53,13 @@ async function readWorktree(
   }
 }
 
-/**
- * Returns the slash-command catalog already discovered for the worktree. The
- * desktop discovery system (`discoverWorktreeEnvironment`) persists results
- * to `worktrees.json`; we never re-run discovery here — the portal pulls a
- * cached snapshot. If the worktree hasn't been discovered yet the list is
- * empty. Read by core-daemon (`core.worktree.slashCommands.list`, CAN-8398)
- * once the caller is known to hold the worktree read.
- */
 export async function listEditorSlashCommands(
   payload: RemoteControlEditorListSlashCommandsPayload,
-  session: EditorReadAttribution,
+  { caller }: { readonly caller: CanopyCallerDescriptor },
 ): Promise<RemoteControlEditorSlashCommandOption[]> {
   validateId(payload.projectId, 'projectId');
   validateId(payload.worktreeId, 'worktreeId');
 
-  const caller = editorReadCaller(session);
   if (!caller.grants.includes('core.worktree.read')) return [];
   const saved = await listWorktreeSlashCommandsInDaemon(
     { workspaceId: payload.projectId, worktreeId: payload.worktreeId },
@@ -103,7 +67,7 @@ export async function listEditorSlashCommands(
       const worktree = await readWorktree(
         payload.projectId,
         payload.worktreeId,
-        session,
+        caller,
       );
       if (!worktree?.discovery) return { discovered: false, commands: [] };
       return {
@@ -141,116 +105,14 @@ export async function listEditorSlashCommands(
   }));
 }
 
-function fuzzyContains(query: string, target: string): boolean {
-  if (query.length === 0) return true;
-  const q = query.toLowerCase();
-  const t = target.toLowerCase();
-  let qi = 0;
-  for (let ti = 0; ti < t.length && qi < q.length; ti += 1) {
-    if (t.charCodeAt(ti) === q.charCodeAt(qi)) {
-      qi += 1;
-    }
-  }
-  return qi === q.length;
-}
-
-/**
- * Returns a flat list of files across the worktree's roots suitable for the
- * `@`-mention typeahead. The list is bounded by `limit` (cap of 200) and
- * pre-filtered by `query` with a simple fuzzy-contains predicate so the
- * payload stays small over the wire.
- */
-export async function listEditorFileMentions(
-  payload: RemoteControlEditorListFileMentionsPayload,
-  referenceScope?: RemoteControlFileReferenceScope,
-): Promise<HostRemoteControlEditorFileMentionOption[]> {
-  validateId(payload.projectId, 'projectId');
-  validateId(payload.worktreeId, 'worktreeId');
-
-  const limit = Math.min(
-    payload.limit ?? MENTION_DEFAULT_LIMIT,
-    MENTION_MAX_LIMIT,
-  );
-  if (limit <= 0) {
-    return [];
-  }
-
-  let response: Awaited<ReturnType<typeof buildFileIndexes>>;
-  try {
-    response = await buildFileIndexes({
-      projectId: payload.projectId,
-      worktreeId: payload.worktreeId,
-    });
-  } catch (error) {
-    if (error instanceof RemoteControlServiceError) {
-      throw error;
-    }
-    throw new RemoteControlServiceError(
-      'execution_failed',
-      error instanceof Error ? error.message : String(error),
-    );
-  }
-
-  const query = payload.query?.trim() ?? '';
-  if (payload.selector) {
-    const repos = response.repos.filter(
-      (repo) => repo.repoId === payload.selector?.repoId,
-    );
-    const repo = repos[0];
-    if (repos.length !== 1 || !repo)
-      throw new RemoteControlServiceError(
-        'invalid_target',
-        'The selector root is not in the authorized file catalog.',
-      );
-    if (!referenceScope)
-      throw new RemoteControlServiceError(
-        'invalid_target',
-        'The selector requires an authorized Portal session.',
-      );
-    return [
-      await selectRemoteControlFileReference({
-        scope: referenceScope,
-        repo,
-        relativePath: payload.selector.relativePath,
-        kind: payload.selector.kind,
-      }),
-    ];
-  }
-  const results: HostRemoteControlEditorFileMentionOption[] = [];
-  for (const repo of response.repos) {
-    for (const file of repo.files) {
-      if (file.isIgnored) continue;
-      if (query && !fuzzyContains(query, file.relativePath)) continue;
-      results.push({
-        repoId: repo.repoId,
-        repoName: repo.repoName,
-        relativePath: file.relativePath,
-        filename: file.filename,
-        absolutePath: file.absolutePath,
-        ...(repo.rootKind === 'attachments' ? { isAttachment: true } : {}),
-      });
-      if (results.length >= limit) {
-        return results;
-      }
-    }
-  }
-  return results;
-}
-
-/**
- * The canonical scope that owns a chat. Standalone chats live in a Work Entry
- * and have no code worktree, so they never read worktree discovery.
- */
 export interface InvocableChatScope {
   projectId: string;
   worktreeId: string;
   standalone: boolean;
 }
 
-/** The harness the desktop composer lists inventory for (`useThinkingHarness`). */
 function inventoryProviderForTab(
   tab: PersistedChatTab,
-  /** CAN-6995: core-daemon's fact, for a tab it sends without its transcript. */
   started: boolean = Boolean(tab.sdkSessionId) ||
     (tab.transcript?.messageCount ?? tab.messages.length) > 0,
 ): ModelHarness {
@@ -265,19 +127,10 @@ function inventoryProviderForTab(
   );
 }
 
-/**
- * One chat's composer facts for core-daemon's `chatList` (CAN-9911), which
- * only main reads while it owns chats: the selections a turn runs (an Agent's
- * merged in after its context check), the inventory and discovery providers
- * derived from the chat's model, and the Mod forecast from its latest
- * discovery. Read-only, an Agent's install receipt included; nothing here is
- * a secret.
- */
 export async function readInvocableChatFacts(
   scope: { workspaceId: string; worktreeId: string },
   tab: PersistedChatTab,
   enableRef?: InvocableInventoryEnableRef,
-  /** Whether the chat started, where core-daemon sent the tab without its transcript (CAN-6995). */
   started?: boolean,
 ): Promise<{
   localSelections: ChatTabPluginSelections | undefined;
@@ -286,8 +139,6 @@ export async function readInvocableChatFacts(
   discoveryProviderType: string | undefined;
   skippedMods: RemoteControlEditorSkippedMod[] | undefined;
 }> {
-  // A read: the Agent's context check authorizes as a turn's would, but a
-  // missing install receipt is left for a check that may write (CAN-9911).
   const agent = isAgentModel(tab.model)
     ? await getAgentModel(
         getAgentModelSelectionId(tab.model),
@@ -322,12 +173,6 @@ export async function readInvocableChatFacts(
   };
 }
 
-/**
- * The Mods the chat's discovery forecast to skip, for the web composer's
- * notice (CAN-7436), under the desktop composer's own condition: the
- * forecast is for the chat's current provider. Undefined while the admission
- * flag is off or nothing is skipped.
- */
 export function chatSkippedModsForecast(
   tab: PersistedChatTab,
   discovery: WorktreeDiscovery | undefined,
@@ -348,7 +193,6 @@ export function chatSkippedModsForecast(
   }));
 }
 
-/** Main's daemon resolve request for one row of a chat (CAN-9911 chatResolve); throws when refused. */
 export async function readInvocableResolveFacts(
   scope: { workspaceId: string; worktreeId: string },
   tab: PersistedChatTab,

@@ -10,16 +10,11 @@ function buildContext(thing: string): ShareGateContext {
   };
 }
 
-/** Personalized Cloud sign-in prompt copy for each share-out surface. */
 export const SHARE_PLAN_GATE_CONTEXT = buildContext('plan');
 export const SHARE_PIPELINE_GATE_CONTEXT = buildContext('pipeline');
 export const SHARE_SKILL_GATE_CONTEXT = buildContext('skill');
 export const SHARE_COLLECTION_GATE_CONTEXT = buildContext('collection');
 
-/**
- * Plugins share a public reference, so their prompt names the link rather
- * than a team.
- */
 export const SHARE_PLUGIN_GATE_CONTEXT: ShareGateContext = {
   title: 'Log in to share plugins',
   description: 'Connect your account to create a public plugin link.',

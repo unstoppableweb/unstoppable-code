@@ -10,8 +10,6 @@ interface CachedAuthStatus {
   cachedAtMs: number;
 }
 
-// Bound how long a confirmed status is reused so a stale negative can never
-// outlive the condition that produced it; failed probes are never cached.
 const AUTH_STATUS_CACHE_TTL_MS = 60_000;
 
 let cache: CachedAuthStatus | null = null;
@@ -19,10 +17,6 @@ let pending: Promise<AgentProviderAuthStatus> | null = null;
 let requestVersion = 0;
 let cacheEpoch = 0;
 const subscribers = new Set<() => void>();
-/**
- * Every mounted reader, told each confirmed status as it lands, so a reader
- * that starts no read of its own (`enabled: false`) follows the others.
- */
 const confirmedStatusListeners = new Set<
   (status: AgentProviderAuthStatus) => void
 >();
@@ -48,10 +42,6 @@ export function invalidateCodexAuthStatusCache(): void {
 export function useCodexAuthStatus(
   refreshKey: number = 0,
   options: {
-    /**
-     * Off: no status read is started. A fresh cached status still shows, and
-     * the reader follows every status another reader confirms.
-     */
     enabled?: boolean;
   } = {},
 ): AgentProviderAuthStatus | null {
@@ -65,8 +55,6 @@ export function useCodexAuthStatus(
 
   useEffect(() => {
     const subscriber = (): void => {
-      // The sign-in changed: what this reader showed no longer holds. A
-      // reader that reads re-checks below; one that doesn't waits for a read.
       setStatus(null);
       setObservedCacheEpoch(cacheEpoch);
     };
@@ -104,11 +92,8 @@ export function useCodexAuthStatus(
       const activeRequestVersion = requestVersion;
       const probe = beginRuntimeAuthProbe();
       const promise = window.api
-        // A deliberate refresh (post-sign-in / cache invalidation) bypasses the
-        // main-process TTL cache too so the re-probe reflects the new state.
         .getCodexAuthStatus(bypassCache ? { forceRefresh: true } : undefined)
         .then((s: AgentProviderAuthStatus) => {
-          // Never persist an inconclusive probe — it must re-probe, not stick.
           if (
             activeRequestVersion === requestVersion &&
             s.probeFailed !== true
@@ -116,17 +101,12 @@ export function useCodexAuthStatus(
             cache = { status: s, cachedAtMs: Date.now() };
             confirmedStatusListeners.forEach((listener) => listener(s));
           }
-          // Observed per request, so consumers sharing it count once. A rejected
-          // invoke lands in the catch below and is never an observation.
           if (activeRequestVersion === requestVersion) {
             observeRuntimeAuthProbe('codex', probe, s);
           }
           return s;
         })
         .catch((): AgentProviderAuthStatus => {
-          // A rejected invoke is itself an inconclusive probe: mark it
-          // probeFailed so it reads as "unknown" (hidden toggle), and do not
-          // cache it so the next render re-probes.
           const fallback: AgentProviderAuthStatus = {
             authenticated: false,
             accountLabel: null,

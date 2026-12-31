@@ -49,6 +49,7 @@ import {
 } from '../memory/local/consolidation-run-tracker';
 import { resolveLocalMemoryPolicy } from '../memory/local/policy';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { getLabsExperimentsService } from '../services/labs-experiments-runtime';
 import { registerIpcHandler } from './register';
 import {
@@ -79,25 +80,10 @@ function scopeToExplorerTarget(
   return { scope: 'bot', botId: scope.botId };
 }
 
-/** The Bot snapshot list reads a device-local Bot from the daemon (M-Bot). */
-function shouldUseDaemonExplorer(scope: LocalMemoryScopeRequest): boolean {
-  return localMemoryStore.resolve(scope).location === 'device-local';
-}
-
-/**
- * This computer's own windows fail closed on a daemon outage (unavailable, no
- * in-process read or write); Remote Control keeps its fallback
- * (CAN-9913 PR 7.11y, Ruling 19:10).
- */
 function failsClosed(event: IpcMainInvokeEvent): boolean {
   return resolveRemoteBridgeSender(event.sender) === null;
 }
 
-/**
- * Whether the scope is the signed-in account's synced replica, which
- * core-daemon serves (CAN-9910 PR1). Main's projection only picks the outage
- * policy; the daemon resolves the folder itself.
- */
 function isAccountReplica(scope: LocalMemoryScopeRequest): boolean {
   return (
     scope.scope !== 'bot' &&
@@ -109,12 +95,6 @@ function replicaInProcessRefused(): Promise<never> {
   return Promise.reject(canopyUnavailableError());
 }
 
-/**
- * Where an Explorer call may run if the daemon can't take it. An account
- * replica is the daemon's for every sender (CAN-9910 PR1): main never reads
- * or writes one in process, so its call fails closed. Device-local memory
- * keeps the sender's outage policy.
- */
 function explorerRoute<T>(
   event: IpcMainInvokeEvent,
   scope: LocalMemoryScopeRequest,
@@ -136,9 +116,6 @@ interface PendingBotWatchAdmission {
 }
 
 const pendingBotWatchAdmissions = new Map<string, PendingBotWatchAdmission[]>();
-// One step per Bots on-to-off transition. A Bot request that began before a
-// step is refused, also when Labs is on again by the time its policy read
-// returns.
 let botLabsGeneration = 0;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -309,17 +286,6 @@ function field(request: Record<string, unknown>, key: string): string {
   return request[key];
 }
 
-/**
- * Derives the caller descriptor for `local-memory:list-snapshots` synchronously
- * on handler entry (before any async work). Refuses with
- * `canopyPermissionDeniedError` when the handler has been closed or the sender
- * is not on its current live main frame (matching `deriveDesktopIpcCaller` and
- * `deriveRemoteBridgeCaller`). Only a verified local app window
- * (`isLocalAppSurface`, never a Remote Control bridge) receives an
- * `electron-web-contents:` client id so `core.memory.snapshot.list` routes
- * device-local reads through the daemon seam (CAN-9056, CAN-8983); remote
- * bridge and other live main-frame callers stay in-process via the dispatcher.
- */
 function snapshotListCaller(
   event: IpcMainInvokeEvent,
   isLocalAppSurface: ((contents: WebContents) => boolean) | undefined,
@@ -347,13 +313,6 @@ function snapshotListCaller(
   };
 }
 
-/**
- * Lists memory snapshots for a user or workspace target through
- * `core.memory.snapshot.list` on the desktop runtime dispatcher, wrapping the
- * legacy `LocalMemorySnapshotSummary[]` IPC projection around the canonical
- * response (CAN-9913 PR 7.9e). Refuses with `canopyUnavailableError()` when
- * no runtime is accepting calls.
- */
 async function listLocalMemorySnapshotsForIpc(
   target: MemoryTarget,
   caller: CanopyCallerDescriptor,
@@ -373,10 +332,6 @@ async function listLocalMemorySnapshotsForIpc(
   }));
 }
 
-/**
- * CAN-9910 M-1 (Ruling 06:42 OQ-2): consolidate and rebuild run on
- * core-daemon only, for every sender; an outage or older build refuses.
- */
 function daemonOnly(): Promise<never> {
   return Promise.reject(
     canopyUnavailableError("The app's background service is unavailable.", {
@@ -385,11 +340,6 @@ function daemonOnly(): Promise<never> {
   );
 }
 
-/**
- * A Remote Control bridge never retries a memory write outage: a latched or
- * unreachable daemon refuses it as unavailable, never (CAN-9910 M-1). A
- * window on this computer keeps the route's retry advice.
- */
 async function bridgeOutageFinal<T>(
   event: IpcMainInvokeEvent,
   write: () => Promise<T>,
@@ -449,7 +399,6 @@ export function registerLocalMemoryHandlers(
     IPC_CHANNELS.localMemoryList,
     async (event, value) => {
       const scope = await requestScope(event, value);
-      // The daemon answers each file's advisory usage (revision 2).
       const route = explorerRoute(event, scope, () =>
         localMemoryStore.listDocuments(scope).then((f) => ({ files: f })),
       );
@@ -514,16 +463,19 @@ export function registerLocalMemoryHandlers(
   registerIpcHandler<[unknown], LocalMemoryDocument>(
     IPC_CHANNELS.localMemoryDeleteItem,
     async (event, value) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
       const scope = await requestScope(event, value);
       const request = record(value);
       if (scope.scope !== 'bot') await localMemoryRoutingSettled();
-      const route = explorerRoute(event, scope, () =>
-        localMemoryStore.mutateItem(scope, {
+      assertCanRemove?.();
+      const route = explorerRoute(event, scope, () => {
+        assertCanRemove?.();
+        return localMemoryStore.mutateItem(scope, {
           fileKey: field(request, 'fileKey'),
           itemId: field(request, 'itemId'),
           revision: field(request, 'revision'),
-        }),
-      );
+        });
+      });
       const result = await deleteMemoryItemInDaemon(
         scopeToExplorerTarget(scope),
         {
@@ -534,6 +486,7 @@ export function registerLocalMemoryHandlers(
         },
         route.inProcess,
         route.failClosed,
+        assertCanRemove,
       );
       if (scope.scope === 'bot') await requestScope(event, scope);
       broadcastLocalMemoryChanged(scope);
@@ -579,26 +532,28 @@ export function registerLocalMemoryHandlers(
   registerIpcHandler<[unknown], void>(
     IPC_CHANNELS.localMemoryDeleteFile,
     async (event, value) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
       const scope = await requestScope(event, value);
       const request = record(value);
       const fileKey = field(request, 'fileKey');
       const revision = field(request, 'revision');
       if (scope.scope !== 'bot') await localMemoryRoutingSettled();
-      const route = explorerRoute(event, scope, () =>
-        localMemoryStore.deleteDocument(scope, { fileKey, revision }),
-      );
+      assertCanRemove?.();
+      const route = explorerRoute(event, scope, () => {
+        assertCanRemove?.();
+        return localMemoryStore.deleteDocument(scope, { fileKey, revision });
+      });
       await deleteMemoryDocumentInDaemon(
         scopeToExplorerTarget(scope),
         { fileKey, revision, idempotencyKey: randomUUID() },
         route.inProcess,
         route.failClosed,
+        assertCanRemove,
       );
       if (scope.scope === 'bot') await requestScope(event, scope);
       broadcastLocalMemoryChanged(scope);
     },
   );
-  // A busy reply is still part of the manual operation. Only the standalone
-  // status channel may use the Explorer fallback (CAN-9910 M-1).
   const statusOf = async (
     source: IpcMainInvokeEvent | 'manual',
     scope: LocalMemoryScopeRequest,
@@ -629,9 +584,6 @@ export function registerLocalMemoryHandlers(
       return status;
     },
   );
-  // Every scope consolidates on the daemon only, for every sender (CAN-9910
-  // PR2, M-1). Main holds its reservation across the call and reads no
-  // replica file. A Bot is admitted again after the reply.
   const runInDaemonWithLock = async <T, D>(
     event: IpcMainInvokeEvent,
     scope: LocalMemoryScopeRequest,
@@ -674,7 +626,6 @@ export function registerLocalMemoryHandlers(
             target,
             { idempotencyKey: randomUUID(), replica: localDir === null },
             daemonOnly,
-            true,
           ),
         (result) => ({ ...result, rebuilding: false }),
       );
@@ -684,6 +635,12 @@ export function registerLocalMemoryHandlers(
     IPC_CHANNELS.localMemoryRebuild,
     async (event, value) => {
       const scope = await requestScope(event, value);
+      const { accountId } = record(value);
+      if (
+        scope.scope !== 'bot' &&
+        (accountId === null || typeof accountId === 'string')
+      )
+        await localMemoryRoutingSettled(accountId);
       return runInDaemonWithLock(
         event,
         scope,
@@ -699,7 +656,6 @@ export function registerLocalMemoryHandlers(
           },
           status: await statusOf('manual', scope),
         }),
-        // A replica's rebuild is skipped before any revision check.
         async (target, localDir) =>
           rebuildMemoryInDaemon(
             target,
@@ -713,7 +669,6 @@ export function registerLocalMemoryHandlers(
               replica: localDir === null,
             },
             daemonOnly,
-            true,
           ),
         ({ consolidation, reason, ...rest }) => ({
           rebuild: { ...rest, ...(reason !== null ? { reason } : {}) },
@@ -728,8 +683,6 @@ export function registerLocalMemoryHandlers(
       const shape = scopeRequestShape(value);
       if (shape.scope === 'bot') {
         const scope = await requestScope(event, value);
-        if (!shouldUseDaemonExplorer(scope))
-          return localMemoryStore.listSnapshots(scope);
         const { snapshots } = await listBotMemorySnapshotsInDaemon(
           { scope: 'bot', botId: shape.botId },
           async () => ({

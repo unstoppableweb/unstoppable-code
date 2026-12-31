@@ -71,8 +71,6 @@ export function registerScriptHandlers(
       dispatcher: runtime.dispatcher,
       caller: runtime.resolveCaller(event),
     });
-  // CAN-8117: a window matches by its renderer, so the early access
-  // Orchestrator view qualifies wherever it is hosted and its shell does not.
   const routeContext = (
     event: Pick<IpcMainInvokeEvent, 'sender'> | null | undefined,
   ): DaemonScriptRouteContext => ({
@@ -183,9 +181,6 @@ export function registerScriptHandlers(
       loadWorktreeScriptRuns(request, windowRunReader(event)),
   );
 
-  // One script's latest run as its log tail, the read Portal's script log
-  // request runs, without its event-stream push (browser Remote Control,
-  // CAN-5985).
   registerIpcHandler(
     IPC_CHANNELS.scriptReadRunLog,
     async (

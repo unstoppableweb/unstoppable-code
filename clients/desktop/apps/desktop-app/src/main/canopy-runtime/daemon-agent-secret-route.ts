@@ -6,6 +6,7 @@ import {
 } from '@canopy/core-runtime';
 import {
   AGENT_SECRET_HOST_GRANT,
+  CORE_AGENT_SECRET_GUARD_SCHEDULES_REVISION,
   CORE_AGENT_SECRET_INSTRUCTION_DEFINITIONS as definitions,
   CORE_AGENT_SECRET_OPERATIONS,
 } from '@canopy/protocol/canopy-core';
@@ -38,7 +39,6 @@ export type AgentSecretCall = {
 }[Operation];
 
 function unavailable(): CanopyOperationError {
-  // Never retain an exception from a parser, the transport or a native port.
   return new CanopyOperationError({
     kind: 'unavailable',
     message: 'Secret request unavailable.',
@@ -46,12 +46,6 @@ function unavailable(): CanopyOperationError {
   });
 }
 
-/**
- * Keeps only the kind of a daemon refusal, with fixed text: `permission_denied`
- * means the broker no longer holds the handle (consumed, expired, or dropped
- * with its lease or a daemon restart), so the caller can end its wait;
- * `invalid_argument` means the person's selection didn't match the form.
- */
 function preserved(error: unknown): CanopyOperationError {
   const kind =
     error instanceof CanopyOperationError || error instanceof CanopyClientError
@@ -96,6 +90,19 @@ function sessions(): ElectronDaemonRouteSessions<ElectronDaemonClient> {
     notOffered: unavailable,
   });
   return route;
+}
+
+export async function daemonKeepsSecretsFromSchedules(): Promise<boolean> {
+  try {
+    return await sessions().run('core.agent.secretGuard.sync', (session) =>
+      Promise.resolve(
+        (session.manifest.schemaRevisions?.get('core.agent.secretGuard.sync') ??
+          1) >= CORE_AGENT_SECRET_GUARD_SCHEDULES_REVISION,
+      ),
+    );
+  } catch (error) {
+    throw preserved(error);
+  }
 }
 
 export async function sendAgentSecretCall(
@@ -157,6 +164,12 @@ export async function sendAgentSecretCall(
           case 'core.agent.managedSecrets.restart':
             return session.instruction(
               'core.agent.managedSecrets.restart',
+              call.params,
+              options,
+            );
+          case 'core.agent.secretGuard.sync':
+            return session.instruction(
+              'core.agent.secretGuard.sync',
               call.params,
               options,
             );

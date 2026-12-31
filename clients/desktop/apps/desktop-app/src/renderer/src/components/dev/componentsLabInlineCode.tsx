@@ -9,7 +9,6 @@ import {
 const LONG_PATH =
   '/Users/someone/Library/Application Support/app/workspaces/a-project-with-a-long-name/worktrees/feature-branch';
 
-/** InlineCode: a branch name or path inside a sentence, at the text's size. */
 export function InlineCodeSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

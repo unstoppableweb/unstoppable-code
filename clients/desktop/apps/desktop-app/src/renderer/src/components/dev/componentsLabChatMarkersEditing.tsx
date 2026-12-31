@@ -225,7 +225,6 @@ export function ChatCopyActionSheet(): JSX.Element {
   );
 }
 
-/** A live specimen: the button cycles idle → playing → idle when pressed. */
 function ReadAloudToggleSpecimen(): JSX.Element {
   const [playing, setPlaying] = useState(false);
   return (
@@ -277,7 +276,6 @@ export function ChatReadAloudActionSheet(): JSX.Element {
   );
 }
 
-/** A live specimen: the button turns voice mode on and off when pressed. */
 function VoiceModeToggleSpecimen(): JSX.Element {
   const [active, setActive] = useState(false);
   return (
@@ -288,7 +286,6 @@ function VoiceModeToggleSpecimen(): JSX.Element {
   );
 }
 
-/** The voice view's specimens draw the product mark's stand-in. */
 const VOICE_MODE_LAB_IDENTITY: VoiceModeIdentity = { kind: 'product' };
 
 export function VoiceModeControlsSheet(): JSX.Element {
@@ -342,7 +339,6 @@ export function VoiceModeControlsSheet(): JSX.Element {
       } | null;
     } = {},
   ): JSX.Element => (
-    // The view covers its host; the cell stands in for a phone's chat.
     <div className="relative h-160 w-full overflow-hidden">
       <VoiceModeView
         phase={phase}

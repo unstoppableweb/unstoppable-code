@@ -1,9 +1,6 @@
 import * as fs from 'fs';
 import { readdir, readFile } from 'node:fs/promises';
 
-/**
- * Safely read and parse a JSON file, returning `null` on any error.
- */
 export function safeReadJson<T>(filePath: string): T | null {
   try {
     const raw = fs.readFileSync(filePath, 'utf-8');
@@ -13,12 +10,6 @@ export function safeReadJson<T>(filePath: string): T | null {
   }
 }
 
-/**
- * Async {@link safeReadJson}. Prefer this on any path that runs on the Electron
- * main thread during a user interaction — `readFileSync` blocks the main event
- * loop, and the send-time auth preflight reads one server file per selected MCP
- * server on every send (CAN-1814 review).
- */
 export async function safeReadJsonAsync<T>(
   filePath: string,
 ): Promise<T | null> {
@@ -30,9 +21,6 @@ export async function safeReadJsonAsync<T>(
   }
 }
 
-/**
- * Safely read a text file, returning `null` on any error.
- */
 export function safeReadText(filePath: string): string | null {
   try {
     return fs.readFileSync(filePath, 'utf-8');

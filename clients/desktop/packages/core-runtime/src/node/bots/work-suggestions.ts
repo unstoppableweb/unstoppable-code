@@ -9,17 +9,8 @@ import {
 import type { BotWorkIds } from './work';
 import { isInsideActiveHours, nextActiveStart } from './work-check-ins';
 
-/*
- * The host's limit on a Bot's unprompted suggestions. In a check-in turn the
- * Bot must claim a suggestion before it offers one; the host grants it only
- * inside the Bot's active hours, once the last one was answered (or is a
- * week old), and under the Bot's rolling 24-hour count.
- */
-
 const HOUR_MS = 60 * 60_000;
-/** A granted suggestion counts toward the daily limit for this long. */
 export const BOT_SUGGESTION_WINDOW_MS = 24 * HOUR_MS;
-/** An unanswered suggestion blocks the next one for this long. */
 export const BOT_SUGGESTION_UNANSWERED_HOLD_MS = 7 * 24 * HOUR_MS;
 
 export interface BotSuggestionSettings {
@@ -30,11 +21,6 @@ export interface BotSuggestionSettings {
 export interface BotSuggestionRequest {
   readonly text: string;
   readonly itemId: string | null;
-  /**
-   * Whether the person sent their own message in the Bot chat after the
-   * last granted suggestion; null when the host could not tell, which counts
-   * as not answered.
-   */
   readonly personRepliedSince: boolean | null;
 }
 
@@ -49,11 +35,6 @@ function refused(
   };
 }
 
-/**
- * Decides one claim, checking in order: off, outside active hours, waiting
- * for a reply, daily limit. The first that fails is the refusal. A grant is
- * recorded (newest first, the newest 50 kept) before the Bot replies.
- */
 export function claimBotSuggestion(
   record: BotWorkFile,
   request: BotSuggestionRequest,
@@ -112,12 +93,4 @@ export function claimBotSuggestion(
     },
     result: { granted: true, suggestionId: suggestion.suggestionId },
   };
-}
-
-/** The time of the Bot's last granted suggestion, or null. */
-export function lastBotSuggestionAt(record: BotWorkFile): string | null {
-  let latest: string | null = null;
-  for (const suggestion of record.suggestions)
-    if (latest === null || suggestion.at > latest) latest = suggestion.at;
-  return latest;
 }

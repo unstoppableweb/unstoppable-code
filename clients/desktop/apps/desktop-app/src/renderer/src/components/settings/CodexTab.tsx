@@ -52,7 +52,6 @@ import { holdsStoredPreferences } from './stored-preference-reads';
 
 const SAVE_FAILED = "Couldn't save Codex settings.";
 
-/** The saved Codex default speed: exact speed, then the legacy booleans. */
 function readDefaultSpeed(prefs: PreferencesData): CodexSpeed {
   return (
     readCodexSpeedRecord(
@@ -71,13 +70,6 @@ interface CodexDefaultSpeedRowProps {
   readonly onChange: (speed: CodexSpeed) => void;
 }
 
-/**
- * The speed new Codex chats request. Every speed stays listed; Ultra fast
- * can be chosen only when the scoped `defaults` route projection is native
- * and a model on that connection offers it. A speed that can't be chosen
- * says why under the row, with Check again, and a saved choice stays shown
- * until the user changes it.
- */
 function CodexDefaultSpeedRow({
   speed,
   onChange,
@@ -95,7 +87,6 @@ function CodexDefaultSpeedRow({
     }),
     [candidate?.model],
   );
-  // The host's scoped projection of the default route; never the catalog.
   const route = useCodexSpeedRoute({ request });
   useCodexSpeedRouteCatalog(true, route.route?.routeProfile);
   const status = route.status === 'loading' ? 'loading' : capabilities.status;
@@ -180,7 +171,6 @@ function CodexDefaultSpeedRow({
 
 type DefaultContextWindow = Exclude<CodexContextWindowSetting, number>;
 
-/** The saved default, as one of the three presets Settings offers. */
 function readDefaultContextWindow(
   prefs: PreferencesData,
 ): DefaultContextWindow {
@@ -210,11 +200,6 @@ function isDefaultContextWindow(value: string): value is DefaultContextWindow {
   );
 }
 
-/**
- * The Codex-wide context window for chats. Presets rather than a number:
- * the same number means different things on different models. Delegated
- * agents and pipeline steps always use each model's own window.
- */
 function CodexDefaultContextWindowRow({
   value,
   onChange,
@@ -223,7 +208,6 @@ function CodexDefaultContextWindowRow({
   readonly onChange: (value: DefaultContextWindow) => void;
 }): JSX.Element {
   const capabilities = useCodexSpeedCapabilities({ enabled: true });
-  // Models whose own default already passes the long-context threshold.
   const aboveThreshold = (capabilities.catalog?.models ?? [])
     .filter(
       (model) =>
@@ -350,11 +334,6 @@ function CodexSubagentLimitRow({
   );
 }
 
-/**
- * Settings, Providers, Codex's dialog: the defaults new Codex chats start
- * with and subagents, each a plain row on the dialog. The account is on the
- * Providers row that opens this, so it is not repeated.
- */
 export function CodexProviderCard(): JSX.Element {
   const [prefs, setPrefs] = useState<PreferencesData | null>(null);
   const [loadError, setLoadError] = useState(false);
@@ -366,14 +345,11 @@ export function CodexProviderCard(): JSX.Element {
     void window.api
       .loadPreferences()
       .then((loaded) => {
-        // Stand-ins are no answer: the speed and context window rows save
-        // the whole model-config record, built on what was read.
         if (holdsStoredPreferences(loaded)) setPrefs(loaded);
         else setLoadError(true);
       })
       .catch((error: unknown) => {
         reportClientAppError(error);
-        // A read that fails once the rows have their values keeps them.
         setLoadError(true);
       });
   }, []);
@@ -382,10 +358,6 @@ export function CodexProviderCard(): JSX.Element {
     loadPreferences();
   }, [loadPreferences]);
 
-  /**
-   * One optimistic save. Model-config defaults also reach the chat store, so
-   * the composer's defaults follow at once and roll back with the save.
-   */
   const commit = useCallback(
     (patch: Partial<PreferencesData>): void => {
       if (!prefs) return;
@@ -406,7 +378,6 @@ export function CodexProviderCard(): JSX.Element {
       void window.api
         .savePreferences(patch)
         .then((normalized) => {
-          // A reply that holds stand-ins confirms nothing was stored.
           if (!holdsStoredPreferences(normalized)) {
             restore();
             setSaveError({ error: SAVE_FAILED });
@@ -429,8 +400,6 @@ export function CodexProviderCard(): JSX.Element {
 
   const saveDefaultSpeed = (speed: CodexSpeed): void => {
     if (!prefs) return;
-    // The exact speed and its derived boolean are written together; main
-    // derives the boolean from the record.
     commit({
       providerModelConfigDefaults: {
         ...(prefs.providerModelConfigDefaults ?? {}),

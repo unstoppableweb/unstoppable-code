@@ -7,17 +7,28 @@ import {
 import { evaluateTurnAdmission } from '@canopy/core-runtime/node/chat/queue/chat-turn-phase';
 import type {
   ChatTurnStateChange,
+  ChatTurnStateCommit,
   ChatTurnStateScope,
 } from '@canopy/core-runtime/node/chat/queue/chat-turn-state-handoff';
 import {
   daemonChatQueueHandBack,
   daemonChatQueueWakeBlocker,
 } from './chat-host-queue';
-import type { DaemonChatTurnAttemptsOptions } from './chat-turn-launch';
+import type { ChatTurnRunOutcome } from './chat-host-ports';
+import type {
+  DaemonChatLaunchAdmission,
+  DaemonChatTurnAttempts,
+  DaemonChatTurnAttemptsOptions,
+} from './chat-turn-launch';
 
 type TurnState = NonNullable<ReturnType<ChatTurnStateSource['getTurnState']>>;
 
-/** A chat with no persisted turn state: idle, nothing running. */
+export interface QueuedHandoff {
+  withdraw(): boolean;
+  confirmed: boolean;
+  expired: boolean;
+}
+
 const IDLE: TurnState = {
   phase: 'idle',
   decisionPending: false,
@@ -26,20 +37,53 @@ const IDLE: TurnState = {
   background: { native: [], managed: { live: 0, queued: 0 } },
 };
 
-/**
- * CAN-9909 D3 wiring: the daemon chat host's canonical turn ownership, which
- * its queue admits by and a launch's park reads. Main's source is its chat
- * state service; the daemon runs no turn reducer, so its receipts are the
- * turns it accepted itself (AQ-5b2) and its committed half is the
- * repository's persisted turn state.
- */
+export interface DaemonChatRunningTurn {
+  readonly scope: ChatTurnStateScope;
+  readonly turnId: string;
+  readonly userMessageId: string | undefined;
+}
+
+export type DaemonChatRunEndListener = (
+  outcome: ChatTurnRunOutcome,
+  creditRefused?: boolean,
+) => void;
+
 export interface DaemonChatTurnOwnership {
   readonly port: ChatQueueOwnershipPort;
-  /** Publishes the scope's live turn state (a daemon-accepted run's). */
-  publish(scope: ChatTurnStateScope, state: TurnState): void;
-  /** Hydrates the scope; true once its ownership is known. Never throws. */
+  publish(
+    scope: ChatTurnStateScope,
+    state: TurnState,
+    options?: {
+      readonly committed?: boolean;
+      readonly outcome?: ChatTurnRunOutcome;
+      readonly creditRefused?: boolean;
+    },
+  ): void;
+  onRunEnd?(
+    scope: ChatTurnStateScope,
+    turnRunId: string,
+    listener: DaemonChatRunEndListener,
+  ): void;
+  dispatchStarted?(
+    scope: ChatTurnStateScope,
+    dispatch: {
+      readonly dispatchOwner: symbol;
+      readonly operationEpoch: number;
+    },
+    turnRunId: string,
+  ): void;
+  untilRunEnd?(
+    scope: ChatTurnStateScope,
+    turnRunId: string,
+    limitMs: number,
+  ): Promise<boolean>;
+  state?(scope: ChatTurnStateScope): TurnState | undefined;
+  running?(): readonly DaemonChatRunningTurn[];
+  readonly admitLaunch?: DaemonChatLaunchAdmission;
   known(scope: ChatTurnStateScope): Promise<boolean>;
-  /** The scopes where a published live turn of this user message runs now. */
+  trackQueued?(attemptRef: string, handoff: QueuedHandoff): () => void;
+  queuedExpired?(attemptRef: string): boolean;
+  closed?(): boolean;
   runningScopes(
     chatId: string,
     userMessageId: string,
@@ -52,24 +96,95 @@ const keyOf = ({ projectId, worktreeId, chatId }: ChatTurnStateScope): string =>
 
 export function createDaemonChatTurnOwnership(options: {
   readonly getRepository: () => ChatStateV2Repository | undefined;
-}): DaemonChatTurnOwnership {
+  readonly admitLaunch?: DaemonChatLaunchAdmission;
+  readonly onCreditRefusedEnd?: (
+    scope: ChatTurnStateScope,
+    userMessageId: string | undefined,
+  ) => void;
+  readonly onDirectCompletedEnd?: (scope: ChatTurnStateScope) => void;
+}): DaemonChatTurnOwnership & {
+  drainQueued(
+    attempts: Pick<DaemonChatTurnAttempts, 'awaitHandoff'>,
+    onError: (error: unknown, context: string) => void,
+  ): Promise<ReadonlySet<string>>;
+} {
   const aggregate = createChatTurnOwnershipSource();
   const live = new Map<
     string,
-    { scope: ChatTurnStateScope; state: TurnState; generation: number }
+    {
+      scope: ChatTurnStateScope;
+      state: TurnState;
+      generation: number;
+      run?: DaemonChatRunningTurn;
+      outcome?: ChatTurnRunOutcome;
+      creditRefused?: boolean;
+    }
   >();
+  const runEnds = new Map<string, DaemonChatRunEndListener>();
+  const waits = new Set<() => void>();
+  const runOf = (
+    scope: ChatTurnStateScope,
+    { phase, current }: TurnState,
+  ): DaemonChatRunningTurn | undefined =>
+    phase === 'foreground' && current
+      ? { scope, turnId: current.id, userMessageId: current.userMessageId }
+      : undefined;
   const listeners = new Set<(change: ChatTurnStateChange) => void>();
+  const queued = new Map<string, QueuedHandoff>();
+  const expired = new Set<string>();
+  let draining: Promise<ReadonlySet<string>> | undefined;
+  const drainQueued = async (
+    attempts: Pick<DaemonChatTurnAttempts, 'awaitHandoff'>,
+    onError: (error: unknown, context: string) => void,
+  ): Promise<ReadonlySet<string>> => {
+    const confirmed = new Set<string>();
+    const withdrawn = [...queued].filter(([, handoff]) => handoff.withdraw());
+    if (!withdrawn.length) return confirmed;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), 1_000);
+    });
+    try {
+      await Promise.all(
+        withdrawn.map(async ([ref, handoff]) => {
+          try {
+            if (
+              (await Promise.race([attempts.awaitHandoff(ref), deadline])) ===
+              'timeout'
+            ) {
+              handoff.expired = true;
+              onError(
+                new Error('Queued hand-off did not finish before quit.'),
+                'chat-host:queue-handoff-timeout',
+              );
+            } else if (handoff.confirmed) confirmed.add(ref);
+          } catch (error) {
+            handoff.expired = true;
+            onError(error, 'chat-host:queue-handoff');
+          } finally {
+            if (handoff.expired) expired.add(ref);
+          }
+        }),
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+    return confirmed;
+  };
+  let disposed = false;
+  const commitListeners = new Set<(commit: ChatTurnStateCommit) => void>();
   const source: ChatTurnStateSource = {
     getTurnState: (scope) => live.get(keyOf(scope))?.state,
     onTurnStateChange: (listener) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    // No daemon turn reducer commits yet; the committed half is hydrated.
-    onTurnStateCommitted: () => () => undefined,
+    onTurnStateCommitted: (listener) => {
+      commitListeners.add(listener);
+      return () => commitListeners.delete(listener);
+    },
   };
-  // As main's `loadCommittedTurnState`: a failed or unrecoverable read
-  // rejects, so it can never certify a chat idle.
   const unbind = aggregate.bind(source, async (scope) => {
     const repository = options.getRepository();
     if (!repository) throw new Error('The chat host has not started.');
@@ -86,13 +201,87 @@ export function createDaemonChatTurnOwnership(options: {
   });
   return {
     port: aggregate,
-    publish: (scope, state): void => {
+    ...(options.admitLaunch && { admitLaunch: options.admitLaunch }),
+    publish: (scope, state, published): void => {
+      if (disposed) return;
       const key = keyOf(scope);
-      const generation = (live.get(key)?.generation ?? 0) + 1;
-      live.set(key, { scope, state, generation });
+      const before = live.get(key);
+      const generation = (before?.generation ?? 0) + 1;
+      const outcome = published?.outcome;
+      const creditRefused = published?.creditRefused === true;
+      const run = runOf(scope, state);
+      live.set(key, {
+        scope,
+        state,
+        generation,
+        ...(run && { run }),
+        ...(outcome && { outcome }),
+        ...(creditRefused && { creditRefused }),
+      });
       for (const listener of listeners)
         listener({ scope, state, effects: [], generation, cause: 'lifecycle' });
+      if (published?.committed)
+        for (const listener of commitListeners)
+          listener({ scope, state, generation });
+      for (const turnRunId of state.endedTurnIds) {
+        const ended = runEnds.get(turnRunId);
+        runEnds.delete(turnRunId);
+        if (!creditRefused) {
+          if (ended) ended(outcome ?? 'interrupted');
+          else if (outcome === 'completed')
+            options.onDirectCompletedEnd?.(scope);
+        } else if (ended) ended(outcome ?? 'interrupted', true);
+        else if (before?.run?.turnId === turnRunId)
+          options.onCreditRefusedEnd?.(scope, before.run.userMessageId);
+      }
     },
+    onRunEnd: (scope, turnRunId, listener): void => {
+      const now = live.get(keyOf(scope));
+      if (now?.state.current?.id === turnRunId)
+        runEnds.set(turnRunId, listener);
+      else {
+        const ended = now?.state.endedTurnIds.includes(turnRunId)
+          ? now
+          : undefined;
+        const outcome = ended?.outcome ?? 'interrupted';
+        if (ended?.creditRefused) listener(outcome, true);
+        else listener(outcome);
+      }
+    },
+    dispatchStarted: (scope, dispatch, turnRunId): void => {
+      aggregate.bindDispatchOwner(
+        scope,
+        dispatch.dispatchOwner,
+        dispatch.operationEpoch,
+        turnRunId,
+      );
+    },
+    untilRunEnd: (scope, turnRunId, limitMs) =>
+      new Promise((resolve) => {
+        const key = keyOf(scope);
+        const over = (): boolean =>
+          live.get(key)?.state.current?.id !== turnRunId;
+        if (disposed || over()) {
+          resolve(!disposed);
+          return;
+        }
+        const finish = (ended: boolean): void => {
+          clearTimeout(timer);
+          listeners.delete(check);
+          waits.delete(giveUp);
+          resolve(ended);
+        };
+        const check = (): void => {
+          if (over()) finish(true);
+        };
+        const giveUp = (): void => finish(false);
+        const timer = setTimeout(giveUp, limitMs);
+        listeners.add(check);
+        waits.add(giveUp);
+      }),
+    state: (scope) => live.get(keyOf(scope))?.state,
+    running: () =>
+      Array.from(live.values()).flatMap(({ run }) => (run ? [run] : [])),
     known: async (scope): Promise<boolean> => {
       try {
         await aggregate.hydrate(scope);
@@ -101,6 +290,14 @@ export function createDaemonChatTurnOwnership(options: {
       }
       return aggregate.getSnapshot(scope).knowledge === 'known';
     },
+    trackQueued: (attemptRef, handoff) => {
+      queued.set(attemptRef, handoff);
+      return () => queued.delete(attemptRef);
+    },
+    queuedExpired: (ref) => expired.has(ref),
+    drainQueued: (attempts, onError) =>
+      (draining ??= drainQueued(attempts, onError)),
+    closed: () => disposed,
     runningScopes: (chatId, userMessageId) =>
       [...live.values()]
         .filter(
@@ -113,25 +310,34 @@ export function createDaemonChatTurnOwnership(options: {
           worktreeId,
         })),
     dispose: (): void => {
+      disposed = true;
+      for (const giveUp of waits) giveUp();
       unbind();
       aggregate.dispose();
       listeners.clear();
+      commitListeners.clear();
+      runEnds.clear();
       live.clear();
     },
   };
 }
 
-/**
- * D3: what the composed turn attempts park by. A launch hydrates its scope's
- * ownership first; unknown ownership never proceeds (fail closed).
- */
 export function daemonChatTurnParking(
   ownership: DaemonChatTurnOwnership,
 ): Pick<
   DaemonChatTurnAttemptsOptions,
-  'wakeBlocker' | 'handBack' | 'ownershipKnown' | 'ownershipAllowsAdmissionNow'
+  | 'wakeBlocker'
+  | 'handBack'
+  | 'ownershipKnown'
+  | 'ownershipAllowsAdmissionNow'
+  | 'closing'
+  | 'admitLaunch'
+  | 'queuedExpired'
 > {
   return {
+    closing: () => ownership.closed?.() === true,
+    ...(ownership.admitLaunch && { admitLaunch: ownership.admitLaunch }),
+    queuedExpired: (ref) => ownership.queuedExpired?.(ref) === true,
     wakeBlocker: daemonChatQueueWakeBlocker(ownership.port),
     handBack: daemonChatQueueHandBack(),
     ownershipAllowsAdmissionNow: ({ scope, chatId }) =>

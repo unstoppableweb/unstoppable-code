@@ -2,13 +2,10 @@ import type { JSX } from 'react';
 import { ModelProviderIcon } from '../../../../icons/ModelProviderIcon';
 
 export interface SubagentHarnessMarkProps {
-  /** The harness that runs the subagent, such as `claude` or `codex`. */
   readonly harnessId: string | undefined;
-  /** Glyph size in pixels. Defaults to 12. */
   readonly size?: number;
 }
 
-/** The provider glyph beside a model name; nothing when the harness is unknown. */
 export function SubagentHarnessMark({
   harnessId,
   size = 12,

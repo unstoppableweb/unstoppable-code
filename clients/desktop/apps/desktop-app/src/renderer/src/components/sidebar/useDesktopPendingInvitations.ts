@@ -16,18 +16,12 @@ import { openSettingsPathOrWeb } from '@/lib/navigation/settings-destinations';
 import { selectOrganizationWhenListed } from '@/lib/selectOrganizationWhenListed';
 import { useWorkspaceContextStore } from '@/stores/workspaceContextStore';
 
-/** How long an accepted invitation waits for main to list its membership. */
 const MEMBERSHIP_TIMEOUT_MS = 15_000;
 
 function currentMemberships(): readonly WorkspaceContextOrganization[] {
   return useWorkspaceContextStore.getState().state.organizations;
 }
 
-/**
- * The joined membership once main lists it, or `null` on timeout or abort.
- * An invitation without an organization id resolves only to the one
- * same-named membership added since `before`.
- */
 function waitForJoinedMembership(
   invitation: IncomingTeamInvitation,
   before: readonly WorkspaceContextOrganization[],
@@ -72,11 +66,6 @@ function selectJoined(
   });
 }
 
-/**
- * Re-reads main's account, waits for the joined membership, selects it, and
- * only then opens its Projects inside Settings (or on the web without hosted
- * settings), so the page never opens on an organization main has not listed.
- */
 async function openJoinedOrganization(
   { invitation, before, signal }: AcceptedInvitationFollowUp,
   onSelecting: (organizationId: string) => void,
@@ -91,7 +80,6 @@ async function openJoinedOrganization(
   if (signal.aborted) return null;
   if (!selected) return ACCEPTED_FOLLOW_UP_FALLBACK_COPY;
   const { context } = useWorkspaceContextStore.getState().state;
-  // A newer choice in the switcher wins over this destination.
   if (context.kind !== 'organization' || context.organizationId !== joined.id)
     return null;
   openSettingsPathOrWeb(
@@ -108,15 +96,6 @@ const openOrganizations = (): void => {
   openSettingsPathOrWeb(settingsRouteToPath({ scope: 'organizations' }));
 };
 
-/**
- * The desktop switcher's pending organization invitations (CAN-3672). Reads
- * only through the hosted settings client this window may use (capability,
- * a local window) and only for a signed-in, non-guest
- * `accountKey`. Completed account notifications, including same-account
- * refreshes, trigger list reads. Membership broadcasts drive the destination
- * observer above, so a broadcast followed by its refresh-complete event does
- * not issue two invitation reads.
- */
 export function useDesktopPendingInvitations(
   accountKey: string | null,
 ): SidebarContextInvitations {
@@ -168,8 +147,6 @@ export function useDesktopPendingInvitations(
         )
           return;
         const context = next.state.context;
-        // A switch from another entry point (including the command palette) also
-        // wins, even if it chose Personal again while acceptance was in flight.
         if (
           context.kind !== 'organization' ||
           context.organizationId !== selecting.current?.organizationId

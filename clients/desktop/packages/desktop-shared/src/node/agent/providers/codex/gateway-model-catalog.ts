@@ -41,8 +41,6 @@ export function buildGatewayCompatibleCodexCatalog(
       bundledBySlug.get(gateway.modelId) ??
       (gateway.gatewayOnly ? fallbackProfile : undefined);
     if (!bundledModel) {
-      // Managed routes require their native profile. API-only routes use the
-      // standard bundled fallback when one is available.
       continue;
     }
     includedGatewayIds.add(gateway.gatewayId);
@@ -77,10 +75,6 @@ function gatewayRouteRevision(
   return JSON.stringify(gatewayEntries);
 }
 
-/**
- * Materialize a process-local Codex catalog that preserves bundled model
- * metadata while giving AI Gateway IDs a portable standard-Responses profile.
- */
 export function ensureGatewayCompatibleCodexCatalog(): Promise<
   string | undefined
 > {
@@ -132,7 +126,6 @@ export function ensureGatewayCompatibleCodexCatalog(): Promise<
   return catalogPathPromise;
 }
 
-/** Remove the process-local catalog after every app-server has stopped. */
 export async function cleanupGatewayCompatibleCodexCatalog(): Promise<void> {
   const pending = Array.from(catalogPathPromises.values());
   catalogPathPromises.clear();

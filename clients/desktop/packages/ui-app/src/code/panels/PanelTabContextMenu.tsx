@@ -1,17 +1,5 @@
 'use client';
 
-/**
- * The tab menu acts on the clicked tab. New window here detaches one tab
- * from a multi-tab group. The tab bar moves the entire group.
- *
- * Aux-window correctness: `ownerDocument` is threaded through to
- * {@link TabContextMenu} so a right-click inside a pulled-out window opens
- * and positions the menu in THAT window's document, not the main one.
- *
- * Host seam: tab closing defaults to the raw layout-store `closeTab` /
- * `closeTabs` actions; hosts whose panels carry bound sessions (desktop chat
- * ⇄ panel sync) inject sync-aware closers via `onCloseTab`/`onCloseTabs`.
- */
 import { type JSX } from 'react';
 import type { PanelTabModel } from '@canopy/ui-shared/panels';
 import {
@@ -39,6 +27,7 @@ import {
   usePanelLayoutStore,
   usePanelLayoutViewModel,
 } from './panel-layout-store';
+import { shownPanelLayout, type IsPanelTabHidden } from './shown-panel-layout';
 import {
   isUngroupedTerminal,
   useTerminalStore,
@@ -49,10 +38,6 @@ export interface PanelTabContextMenuTarget {
   readonly panelId: string;
   readonly x: number;
   readonly y: number;
-  /**
-   * The strip's selection when the tab right-clicked is in one of two or
-   * more; the menu then offers rows for the selection instead of the tab.
-   */
   readonly selectedPanelIds?: readonly string[];
 }
 
@@ -68,113 +53,41 @@ export type ClosePanelTabs = (
 ) => void;
 
 export interface PanelTabContextMenuProps {
-  /** Store layout key the menu's ops dispatch against (main or aux layout). */
   layoutKey: string;
   target: PanelTabContextMenuTarget;
+  isTabHidden?: IsPanelTabHidden;
   onClose: () => void;
-  /** Owner document for aux windows; defaults to the main renderer document. */
   ownerDocument?: Document;
-  /**
-   * When provided, chat panels gain a "Share session" scope picker. Omitted
-   * by hosts without a worktree scope (e.g. a pulled-out aux window), which
-   * simply hide it.
-   */
   onShareSession?: (chatTabId: string, ownerDocument?: Document) => void;
   canShareSession?: (chatTabId: string) => boolean;
-  /** Opens the secure, one-time session snapshot export confirmation. */
   onExportSession?: (chatTabId: string, ownerDocument?: Document) => void;
-  /**
-   * Opens the rename dialog for a chat panel. Hosts supply it only when they
-   * can persist a chat's custom name; omitted, chat panels offer no Rename.
-   */
   onRenameChat?: (chatTabId: string, ownerDocument?: Document) => void;
-  /** Whether a chat panel offers Rename (a protected chat does not). */
   canRenameChat?: (chatTabId: string) => boolean;
-  /**
-   * Opens the rename dialog for a terminal panel. Omitted, terminal panels
-   * offer no Rename.
-   */
   onRenameTerminal?: (terminalId: string, ownerDocument?: Document) => void;
-  /**
-   * Current read state of a chat panel, read when the menu opens; undefined
-   * where the host has none for that chat, which hides the read item.
-   */
   getChatReadState?: (chatTabId: string) => 'read' | 'unread' | undefined;
-  /**
-   * Marks a chat panel unread (true) or read (false). Omitted, chat panels
-   * offer no "Mark as unread" / "Mark as read".
-   */
   onSetChatUnread?: (chatTabId: string, unread: boolean) => void;
-  /**
-   * Opens only the clicked tab in a new auxiliary window. When omitted, the
-   * "New window" item is not rendered.
-   */
   onNewWindow?: (groupId: string, panelId: string) => void;
-  /** App-owned pop-out eligibility check (window-bound tabs return false). */
   canOpenInNewWindow?: (kind: string) => boolean;
-  /** Sync-aware single-tab closer; defaults to the raw store `closeTab`. */
   onCloseTab?: ClosePanelTab;
-  /** Sync-aware bulk closer; defaults to the raw store `closeTabs`. */
   onCloseTabs?: ClosePanelTabs;
-  /**
-   * Protected tabs omit Close. Close others skips protected and pinned tabs.
-   * If omitted, every tab can be closed individually.
-   */
   canCloseTab?: (tab: PanelTabModel) => boolean;
-  /**
-   * Whether the host's batch close takes a tab (a desktop batch leaves a file
-   * with unsaved edits open). The selection rows count only these.
-   */
   canBatchCloseTab?: (tab: PanelTabModel) => boolean;
-  /** Copies a file panel's bound absolute path to the host clipboard. */
   onCopyFilePath?: (absolutePath: string) => void;
-  /** Copies a file panel's path relative to its owning workspace. */
   onCopyRelativeFilePath?: (absolutePath: string) => void;
-  /** Reveals a file panel's bound absolute path in the host file manager. */
   onOpenFileInFileManager?: (absolutePath: string) => void;
-  /** Resolves legacy/persisted file panels that are bound only by fileTabId. */
   resolveFileTabPath?: (fileTabId: string) => string | undefined;
-  /** Host-native label, such as "Open in Finder". */
   openInFileManagerLabel?: string;
   getStartPageMenuState?: (
     tab: PanelTabModel,
   ) => { isStartPage: boolean } | null;
   onToggleStartPage?: (tab: PanelTabModel) => void;
-  /**
-   * Minimal mode's fixed layout. With classic tabs the menu offers only the
-   * eligible single-tab Close or Archive. With `fill` tabs it leaves out
-   * New window and keeps the remaining tab actions.
-   */
   layoutLocked?: boolean;
-  /**
-   * The tab bar's style. `fill` (early access) keeps the fuller Minimal-mode
-   * menu described under {@link layoutLocked}.
-   */
   tabStyle?: PanelTabStyle;
-  /**
-   * Presentation for hosts in a document-first mode (desktop Work navigation):
-   * a file tab's menu starts with the file-manager item, then Copy path, and
-   * leaves out Copy relative path. Other tab kinds keep their usual order.
-   */
   fileActionsFirst?: boolean;
-  /**
-   * The tab's archive row, last among the close rows, when the host offers
-   * one: a cloud task's own chat tab, which can't close, archives the task
-   * (CAN-6511). Absent leaves the menu unchanged.
-   */
   getArchiveAction?: (
     tab: PanelTabModel,
   ) => { readonly label: string; readonly onSelect: () => void } | undefined;
-  /**
-   * Host rows for this tab, in their own group at the top of the menu (the
-   * desktop Activity tab's Move to chat). Absent leaves the menu unchanged.
-   */
   getLeadingActions?: (tab: PanelTabModel) => readonly TabContextMenuItem[];
-  /**
-   * Leaves out the tab's close rows (Close, Close others, to the right, to
-   * the left, Close all) for a host whose tab closes another way; its
-   * archive row stays. Absent leaves the menu unchanged.
-   */
   hideCloseItems?: (tab: PanelTabModel) => boolean;
 }
 
@@ -188,6 +101,7 @@ const closeTabsWithStore: ClosePanelTabs = (layoutKey, groupId, panelIds) => {
 export function PanelTabContextMenu({
   layoutKey,
   target,
+  isTabHidden,
   onClose,
   ownerDocument,
   onShareSession,
@@ -218,9 +132,12 @@ export function PanelTabContextMenu({
   getLeadingActions,
   hideCloseItems,
 }: PanelTabContextMenuProps): JSX.Element | null {
-  // Classic tabs in a fixed layout keep only the close rows.
   const closeOnly = layoutLocked && tabStyle !== 'fill';
-  const viewModel = usePanelLayoutViewModel(layoutKey);
+  const savedViewModel = usePanelLayoutViewModel(layoutKey);
+  const viewModel =
+    savedViewModel === null
+      ? null
+      : shownPanelLayout(savedViewModel, isTabHidden);
   const group = viewModel?.groups.find(
     (candidate) => candidate.groupId === target.groupId,
   );
@@ -229,9 +146,6 @@ export function PanelTabContextMenu({
   );
   if (!group || !tab) return null;
 
-  // Right-clicking a tab in the strip's selection acts on the selection, and
-  // only on it while the menu is open: a selected tab closing meanwhile
-  // shrinks the rows, never turns them into the tab's own (Close others).
   const selectedTabs = group.tabs.filter((candidate) =>
     target.selectedPanelIds?.includes(candidate.panelId),
   );
@@ -313,8 +227,6 @@ export function PanelTabContextMenu({
         }
       : undefined;
 
-  // A pinned tab can still be closed explicitly. Close others skips pinned
-  // and protected peers, and disappears when it would leave everything open.
   const otherIds = closeOnly
     ? []
     : group.tabs
@@ -383,7 +295,6 @@ export function PanelTabContextMenu({
           : undefined) ?? tab.instance?.filePath)
       : undefined;
   const startPageState = getStartPageMenuState?.(tab);
-  // The menu mounts on open, so this reads the state at open time.
   const chatReadState =
     chatTabId && onSetChatUnread ? getChatReadState?.(chatTabId) : undefined;
   const readStateItem: TabContextMenuItem | undefined =
@@ -467,8 +378,6 @@ export function PanelTabContextMenu({
           },
         ]
       : [];
-  // Document-first file menu: reveal and Copy path lead, the developer-only
-  // Copy relative path drops out, and the window and close rows stay.
   const fileFirstGroups: TabContextMenuItem[][] | undefined =
     fileActionsFirst && filePath && !closeOnly
       ? [
@@ -479,11 +388,6 @@ export function PanelTabContextMenu({
         ]
       : undefined;
 
-  // Each group starts a new section; empty groups drop out, and the divider
-  // goes on the first row of every group after the first.
-  // Close rows only, as fill tabs in a fixed layout offer them: Close,
-  // Close others, to the right and to the left (never Close all, which a
-  // fixed group refuses), then the host's archive row.
   const groups: TabContextMenuItem[][] = closeOnly
     ? [closeRows]
     : (fileFirstGroups ?? [

@@ -20,46 +20,23 @@ import { publishWorktreeLifecycleChange } from './worktree-lifecycle-signals';
 import { sendToWindow } from './window-send';
 import { markDesktopW5ReadCacheDirty } from '../canopy-runtime/w5-read-cache-server';
 
-/*
- * TRANSITIONAL (CAN-7156): the fallback that notices worktrees.json changes
- * from outside this process while the daemon's W5e commit stream is not live.
- * While it is live, other origins' commits arrive as events
- * (`workspace-commit-events.ts`), so no watcher runs. A watcher announces
- * only content whose bytes differ from what it last read, or, when a
- * delivered projects load started it, content not holding the delivered
- * rows. It records none of this process's writes, so an own write's echo
- * during an outage is announced once. Retire at W5 activation, when change
- * notification moves behind the authority.
- */
-
 type ExternalSnapshotHandler = (
   workspaceId: string,
   worktrees: readonly WorktreeData[],
-  /** The rows of the last read, so cleanup keeps a removed row's keys. */
-  previousWorktrees: readonly WorktreeData[],
 ) => void;
 
 interface WorktreesFileWatcherEntry {
   watcher: WorktreeWatch | null;
-  /** The bytes last read (`null`: absent or unreadable); unset until the first read. */
   lastContent: string | null | undefined;
   debounceTimer: ReturnType<typeof setTimeout> | null;
-  /** Reads and announcements run one at a time, in order. */
   queue: Promise<void>;
   closed: boolean;
-  /** Closed because the stream went live: its final check still runs. */
   draining: boolean;
 }
 
 const WORKTREES_FILE_DEBOUNCE_MS = 500;
 const worktreesFileWatchers = new Map<string, WorktreesFileWatcherEntry>();
-/**
- * Watchers the stream's going live closed. A restart compares against their
- * last read, because a commit the dropped stream never delivered is already
- * on disk when the restarted watcher first reads.
- */
 const retiredWatchers = new Map<string, WorktreesFileWatcherEntry>();
-/** What the last sync asked to watch; restarted when the stream drops. */
 const wantedWorkspaceIds = new Set<string>();
 let getTargetWindow: () => BrowserWindow | null = () => null;
 let externalSnapshotHandler: ExternalSnapshotHandler | undefined;
@@ -69,7 +46,6 @@ function running(entry: WorktreesFileWatcherEntry): boolean {
   return !entry.closed || entry.draining;
 }
 
-/** The list file's bytes (`null`: absent or unreadable); W1's compare input. */
 export function readWorktreesFileContent(
   workspaceId: string,
 ): Promise<string | null> {
@@ -87,37 +63,20 @@ function enqueue(
   return entry.queue;
 }
 
-function readRows(
-  workspaceId: string,
-  content: string | null | undefined,
-): readonly WorktreeData[] {
-  return content
-    ? (parseWorktreesFileReconciliationSnapshot(content, workspaceId) ?? [])
-    : [];
-}
-
-function announce(
-  workspaceId: string,
-  content: string | null,
-  previousWorktrees: readonly WorktreeData[],
-): void {
-  // Even malformed or missing files invalidate before reconciliation or
-  // the renderer reload can read the old cached rows.
+function announce(workspaceId: string, content: string | null): void {
   markDesktopW5ReadCacheDirty([{ kind: 'worktrees', workspaceId }]);
   if (content !== null) {
     const worktrees = parseWorktreesFileReconciliationSnapshot(
       content,
       workspaceId,
     );
-    if (worktrees !== null)
-      externalSnapshotHandler?.(workspaceId, worktrees, previousWorktrees);
+    if (worktrees !== null) externalSnapshotHandler?.(workspaceId, worktrees);
   }
   publishWorktreeLifecycleChange('worktree-list-membership');
   const event: WorktreesFileChangedEvent = { workspaceId };
   sendToWindow(getTargetWindow(), IPC_CHANNELS.worktreesFileChanged, event);
 }
 
-/** W1's compare (CAN-7144): only changed bytes are an outside change. */
 function enqueueCheck(
   workspaceId: string,
   entry: WorktreesFileWatcherEntry,
@@ -126,9 +85,8 @@ function enqueueCheck(
     if (!running(entry)) return;
     const content = await readWorktreesFileContent(workspaceId);
     if (!running(entry) || content === entry.lastContent) return;
-    const previousWorktrees = readRows(workspaceId, entry.lastContent);
     entry.lastContent = content;
-    announce(workspaceId, content, previousWorktrees);
+    announce(workspaceId, content);
   });
 }
 
@@ -159,13 +117,10 @@ function closeEntry(
     entry.debounceTimer = null;
   }
   if (!drain) return;
-  // One last read whether or not an event arrived: a write that landed before
-  // the stream opened is on disk now, and its file event may still be in flight.
   retiredWatchers.set(workspaceId, entry);
   void enqueueCheck(workspaceId, entry);
 }
 
-/** A retired watcher whose workspace is no longer wanted announces nothing. */
 function forgetRetired(workspaceId: string): void {
   const retired = retiredWatchers.get(workspaceId);
   if (!retired) return;
@@ -187,7 +142,6 @@ function startWatcher(
     closed: false,
     draining: false,
   };
-  // Deep copy: the caller keeps and may change the delivered rows.
   const delivered =
     deliveredWorktrees === undefined
       ? undefined
@@ -217,10 +171,6 @@ function startWatcher(
   const retired = retiredWatchers.get(workspaceId);
   retiredWatchers.delete(workspaceId);
   const retiredDone = retired?.queue;
-  // The first read is the baseline. Content is announced like any outside
-  // change when it does not hold a delivered load's rows (an outside write
-  // between the load's read and this watch), or, without them, when it
-  // differs from the retired watcher's last read.
   void enqueue(entry, async () => {
     if (retired) {
       await retiredDone;
@@ -233,12 +183,7 @@ function startWatcher(
       delivered !== undefined
         ? !worktreesContentHoldsRows(workspaceId, content, delivered)
         : retired?.lastContent !== undefined && content !== retired.lastContent;
-    if (unannounced)
-      announce(
-        workspaceId,
-        content,
-        delivered ?? readRows(workspaceId, retired?.lastContent),
-      );
+    if (unannounced) announce(workspaceId, content);
   });
 }
 
@@ -249,10 +194,7 @@ function startWanted(
     if (worktreesFileWatchers.has(workspaceId)) continue;
     try {
       startWatcher(workspaceId, delivered?.get(workspaceId));
-    } catch {
-      // The workspace directory may disappear between the sidebar read and
-      // watcher creation. A later projects sync will retry it.
-    }
+    } catch {}
   }
 }
 
@@ -261,7 +203,6 @@ export function syncWorktreesFileWatchers(
   getWindow: () => BrowserWindow | null,
   preserveWorkspaceIds: ReadonlySet<string> = new Set(),
   onExternalSnapshot?: ExternalSnapshotHandler,
-  /** True when `items` is the snapshot the renderer receives. */
   itemsDelivered = false,
 ): void {
   getTargetWindow = getWindow;
@@ -284,10 +225,6 @@ export function syncWorktreesFileWatchers(
   if (!commitEventsLive) startWanted(itemsDelivered ? watchedItems : undefined);
 }
 
-/**
- * Follows the W5e commit stream (CAN-7156): live stops every watcher after
- * one final check; not live starts the wanted ones again.
- */
 export function setWorktreesFileWatchersCommitEventsLive(live: boolean): void {
   if (live === commitEventsLive) return;
   commitEventsLive = live;

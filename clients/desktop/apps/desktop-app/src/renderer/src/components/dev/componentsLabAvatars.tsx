@@ -15,7 +15,6 @@ import {
   SpecimenPanel,
 } from './componentsLabParts';
 
-// A stand-in profile photo (the lab has no network).
 const PHOTO = `data:image/svg+xml;utf8,${encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#c9a27e"/><stop offset="1" stop-color="#6b4f3a"/></linearGradient></defs><rect width="64" height="64" fill="url(#g)"/><circle cx="32" cy="26" r="11" fill="#f1d7c1"/><path d="M12 64c2-14 10-20 20-20s18 6 20 20z" fill="#2f3e57"/></svg>',
 )}`;

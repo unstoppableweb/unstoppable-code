@@ -9,23 +9,12 @@ const TOOL_NAMES: Record<BackgroundProcess['kind'], string> = {
   workflow: 'Workflow',
 };
 
-/** Prefixes the id of every process a web core agent task publishes. */
 const WEB_CORE_TASK_PROCESS_ID_PREFIX = 'web-core-task:';
 
-/**
- * Whether the web core published `process` for a cloud chat's agent task.
- * Its transcript holds no launch for it, so a rebuild must keep it (CAN-6452).
- */
 export function isWebCoreTaskProcess(process: BackgroundProcess): boolean {
   return process.id.startsWith(WEB_CORE_TASK_PROCESS_ID_PREFIX);
 }
 
-/**
- * A cloud chat's background work as the desktop tray lists a local chat's:
- * each agent task row the web core reports, through the same classification
- * the cloud chat page used (`agentTaskBackgroundTasks`). Cloud tasks offer no
- * Stop until the web core serves it (CAN-6107).
- */
 export function cloudChatBackgroundProcesses(
   chatId: string,
   tasks: readonly AgentTaskRow[],

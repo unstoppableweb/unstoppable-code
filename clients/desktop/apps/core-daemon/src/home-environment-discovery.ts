@@ -111,9 +111,11 @@ import type {
   getClaudeNativeMemoryOptions,
   startClaudeDiscoveryQuery,
 } from './home-environment-claude-discovery-worker';
+import { claudeCompatibleOllamaEnv } from './agent-ollama-turns';
 import type { DaemonOllama } from './ollama';
 import { resolveDaemonBundledSkillsDir } from './plugin-reads';
 import type { DaemonPreferenceDocument } from './preferences';
+import { appendLoopbackNoProxy } from './loopback-no-proxy';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DISCOVERY_STDERR_TAIL_LINES = 20;
@@ -127,11 +129,6 @@ interface ClaudeDiscoveryWorker {
 }
 let claudeDiscoveryWorker: Promise<ClaudeDiscoveryWorker> | undefined;
 
-/**
- * The Claude SDK discovery leaf, loaded on the first Claude discovery like
- * `agent-claude-turn-harness.ts`: the SDK's graph has load-time effects that
- * fail at module init in the bundled daemon, so it stays off the eager path.
- */
 function loadClaudeDiscoveryWorker(): Promise<ClaudeDiscoveryWorker> {
   claudeDiscoveryWorker ??=
     import('./home-environment-claude-discovery-worker');
@@ -147,11 +144,9 @@ interface DiscoveryCollectionRecord {
     readonly marketplaceId: string;
     readonly pluginName: string;
   }[];
-  /** CAN-9909: the Collection's standalone MCP servers. */
   readonly mcpServerRefs?: readonly SelectedMcpServerRef[];
 }
 
-/** The inventory's installed-item policy: skills, plugins and Collections. */
 interface DiscoveryDisabledPolicy {
   isDisabled(ref: InstalledItemRef): boolean;
 }
@@ -183,19 +178,10 @@ export interface DaemonHomeEnvironmentDiscoveryOptions {
     'normalizeWorkspaceConfig'
   >;
   readonly bots?: () => DaemonBotsCoreBundle | undefined;
-  /**
-   * The App Advisor instructions store's scaffold (its single writer), run
-   * under the admitted discovery request; `checkNotEnded` throws once the
-   * request ends.
-   */
   readonly scaffoldAppAdvisorHome?: (
     checkNotEnded: () => void,
   ) => Promise<void>;
   readonly preferences?: () => DaemonPreferenceDocument | undefined;
-  /**
-   * The chat selection layers (`catalog-selection`): attached once the
-   * catalog selection composes; absent, discovery is refused.
-   */
   readonly discoverySelections?: () => DaemonDiscoverySelections | undefined;
   readonly readCollection?: (
     collectionId: string,
@@ -209,22 +195,11 @@ export interface DaemonHomeEnvironmentDiscoveryOptions {
   readonly githubPatAuthority?: () => VaultFamilyAuthority | undefined;
   readonly ollama?: () => DaemonOllama | undefined;
   readonly codexLauncher?: () => ProviderLaunchPort | undefined;
-  /**
-   * The W5 host's commit observations. Each one rechecks a running worktree
-   * discovery's row, so a commit that archives, deletes or unsettles it
-   * cancels the discovery. Retirement that starts before its commit is
-   * Electron main's (it owns that state): main refuses to send and aborts
-   * the request, which cancels it here.
-   */
   readonly w5Commits?: () =>
     | {
         observe(listener: () => void): () => void;
       }
     | undefined;
-  /**
-   * Decides the discovery CLI's guarded child opt-outs; the build's own
-   * policy when omitted.
-   */
   readonly egressPolicy?: DaemonEgressPolicy;
   readonly testing?: DaemonHomeEnvironmentDiscoveryTesting;
 }
@@ -281,6 +256,15 @@ function parsePluginCopyProvenance(
   };
 }
 
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await access(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function resolveCachedPluginFacetPath(
   facetValue: unknown,
   marketplaceInstallLocation: string | undefined,
@@ -298,7 +282,7 @@ async function resolveCachedPluginFacetPath(
   if (
     cachePath &&
     isAbsolute(cachePath) &&
-    existsSync(cachePath) &&
+    (await pathExists(cachePath)) &&
     (await isUsablePluginCopyAsync(cachePath, provenance))
   ) {
     return cachePath;
@@ -309,7 +293,7 @@ async function resolveCachedPluginFacetPath(
     !externalSourceUrl &&
     installLocation &&
     isAbsolute(installLocation) &&
-    existsSync(installLocation) &&
+    (await pathExists(installLocation)) &&
     (await isUsablePluginCopyAsync(installLocation, provenance))
   ) {
     return installLocation;
@@ -328,7 +312,7 @@ async function resolveCachedPluginFacetPath(
     }
     if (
       resolvedPath &&
-      existsSync(resolvedPath) &&
+      (await pathExists(resolvedPath)) &&
       (await isUsablePluginCopyAsync(resolvedPath, provenance))
     ) {
       return resolvedPath;
@@ -338,10 +322,6 @@ async function resolveCachedPluginFacetPath(
   return null;
 }
 
-/**
- * Parses a Codex app server `skills/list` JSON-RPC result into slash command
- * rows, matching `parseSkillsListPayload` in `app-server-client.ts`.
- */
 export function parseCodexSkillsListPayload(
   value: unknown,
 ): CoreWorkspaceHomeEnvironmentSlashCommand[] | null {
@@ -414,10 +394,6 @@ function parseSimpleSkillFrontmatter(content: string): {
   return result;
 }
 
-/**
- * Reads thread-scoped Codex plugin skills directly from an immutable plugin
- * root's `.codex-plugin/plugin.json` and `skills/<name>/SKILL.md`.
- */
 export async function readSelectedCodexRootSkills(
   rootPath: string,
 ): Promise<CoreWorkspaceHomeEnvironmentSlashCommand[]> {
@@ -457,9 +433,7 @@ export async function readSelectedCodexRootSkills(
         displayName: `$${qualifiedName}`,
         insertText: `$${qualifiedName} `,
       });
-    } catch {
-      // Malformed skill must not hide other selected capabilities.
-    }
+    } catch {}
   }
   return commands;
 }
@@ -498,7 +472,6 @@ export async function resolveDaemonDiscoveryBinaries(options: {
   readonly os: PlatformOperatingSystem;
   readonly arch: string;
   readonly environment: Readonly<Record<string, string | undefined>>;
-  /** The daemon's brand; its own prefix wins over `CANOPY_` (default canopy). */
   readonly brandId?: string;
   readonly location?: BundledGhLocation;
 }): Promise<{
@@ -517,8 +490,6 @@ export async function resolveDaemonDiscoveryBinaries(options: {
     ...location,
     os: options.os,
     environment: options.environment,
-    // Pre-CAN-9912 order: <BRAND>_CLAUDE_BINARY_PATH, then
-    // CANOPY_CLAUDE_BINARY_PATH, then CLAUDE_CODE_EXECUTABLE.
     brand: {
       envCandidates: (suffix) =>
         brandEnvPrefixesFor(options.brandId ?? 'canopy').map(
@@ -541,22 +512,6 @@ export async function resolveDaemonDiscoveryBinaries(options: {
   return { claudeBinaryPath, ripgrepBinaryPath };
 }
 
-function appendLoopbackNoProxy(existing: string | undefined): string {
-  const required = ['localhost', '127.0.0.1', '::1'];
-  const entries = (existing ?? '')
-    .split(',')
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
-  const lower = new Set(entries.map((item) => item.toLowerCase()));
-  for (const host of required) {
-    if (!lower.has(host)) {
-      entries.push(host);
-      lower.add(host);
-    }
-  }
-  return entries.join(',');
-}
-
 export function buildClaudeDiscoveryEnvironment(options: {
   readonly baseEnv: Readonly<Record<string, string | undefined>>;
   readonly os: PlatformOperatingSystem;
@@ -571,7 +526,6 @@ export function buildClaudeDiscoveryEnvironment(options: {
   for (const [key, value] of Object.entries(options.baseEnv)) {
     if (value === undefined) continue;
     const upper = key.toUpperCase();
-    // Strip inherited Claude plugin dirs and Electron crashpad pipes.
     if (
       upper.startsWith('CLAUDE_PLUGIN_') ||
       upper === 'ELECTRON_CRASHPAD_PIPE_NAME' ||
@@ -615,8 +569,6 @@ export function buildClaudeDiscoveryEnvironment(options: {
   env.NO_PROXY = noProxy;
   env.no_proxy = noProxy;
 
-  // Last, so no inherited, user or override value turns off a local-only or
-  // self-host opt-out.
   return applyDaemonGuardedChildEnv(
     env,
     options.egressPolicy ?? createDaemonEgressPolicy(),
@@ -634,16 +586,6 @@ async function isAccessibleDirectory(dir: string): Promise<boolean> {
   }
 }
 
-/**
- * Composes core-daemon's Home and Worktree provider environment discovery
- * ports (`core.workspace.homeEnvironment.discover` and
- * `core.workspace.worktreeEnvironment.discover`, CAN-9912).
- *
- * Uses only core-daemon owned state and services (W5 manifests/worktrees,
- * preferences, collections, plugins-cache, chat-plugins, feature flags,
- * user-environment vault, github-pat vault, Ollama, Codex admin client, and
- * Claude Agent SDK). Zero `@canopy/desktop-shared` imports.
- */
 export function createDaemonHomeEnvironmentDiscoveryPorts(
   options: DaemonHomeEnvironmentDiscoveryOptions,
 ): CoreWorkspaceHomeEnvironmentRuntimePorts {
@@ -704,12 +646,6 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
     }
   };
 
-  /**
-   * The worktree's settled row in its list, by the list reader's normalized
-   * identity (a version 1 row's derived UUID included). Null when the list
-   * is absent or unreadable, the row isn't listed, or it is still being
-   * created (`git-pending`): nothing is probed or launched for it.
-   */
   const readSettledWorktreeRow = async (
     workspaceId: string,
     worktreeId: string,
@@ -776,9 +712,6 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
       return worktreeRoot;
     }
     if (normalized.type !== 'multi-repo') return null;
-    // A member's folder under `repos/`, as every reader takes it: the
-    // checkout its create recorded (an alias shares its owner's), else its
-    // own folder. An unknown member has no checkout here.
     const configured = configuredMembers(document);
     if (!configured?.some((member) => member.id === repoId)) return null;
     const dirName = await presentMemberCheckoutDirName(
@@ -790,11 +723,6 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
     return join(worktreeRoot, 'repos', dirName);
   };
 
-  /**
-   * Whether the target is still one discovery may run in: a Cowork home (it
-   * has no list row), or a settled, listed code worktree. Unreadable reads
-   * refuse.
-   */
   const isTargetListed = async (
     workspaceId: string,
     worktreeId: string,
@@ -821,11 +749,6 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
     (await isTargetListed(workspaceId, worktreeId)) &&
     isAccessibleDirectory(cwd);
 
-  /**
-   * Cancels a running discovery once a W5 commit leaves its worktree no
-   * longer a settled row. One recheck runs at a time; commits that land
-   * during it run one more.
-   */
   const subscribeWorktreeRemoval = (
     workspaceId: string,
     worktreeId: string,
@@ -875,12 +798,6 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
       cause === undefined ? undefined : { cause },
     );
 
-  /**
-   * The chat's effective selections by the layers its turn reads, expanded
-   * through its enabled Collections; a disabled Collection is never
-   * expanded, and disabled skills and plugins are dropped after. Any layer
-   * or policy that can't be read refuses the discovery.
-   */
   const expandEffectiveSelections = async (
     request: HomeProviderDiscoveryRequest,
   ): Promise<{
@@ -892,12 +809,10 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
       readonly sourceId: string;
       readonly skillName: string;
     }[];
-    /** CAN-9909: the selected standalone MCP servers, direct and by Collection. */
     readonly mcpServerRefs: readonly SelectedMcpServerRef[];
   }> => {
     const resolveSelections = options.discoverySelections?.();
     if (!resolveSelections) {
-      // The catalog selection layers aren't composed on this daemon.
       throw new CanopyOperationError({
         kind: 'unavailable',
         message:
@@ -986,16 +901,18 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
     };
   };
 
-  const resolveSkillDir = (ref: {
+  const resolveSkillDir = async (ref: {
     readonly sourceId: string;
     readonly skillName: string;
-  }): string | null =>
-    resolveSkillDirForRef(
-      options.dataRoot,
-      bundledSkillsDir,
-      options.os,
-      ref,
-      options.brandId,
+  }): Promise<string | null> =>
+    (
+      await resolveSkillDirForRef(
+        options.dataRoot,
+        bundledSkillsDir,
+        options.os,
+        ref,
+        options.brandId,
+      )
     )?.dir ?? null;
 
   const resolveDiscoveryPluginsForClaude = async (
@@ -1047,10 +964,10 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
         sourceDir: string;
       }[] = [];
       for (const ref of skillRefs) {
-        const dir = resolveSkillDir(ref);
+        const dir = await resolveSkillDir(ref);
         if (!dir) continue;
         const skillMd = join(dir, 'SKILL.md');
-        if (!existsSync(skillMd)) continue;
+        if (!(await pathExists(skillMd))) continue;
         const content = await readFile(skillMd, 'utf8').catch(() => '');
         const fm = parseSimpleSkillFrontmatter(content);
         chatSkills.push({
@@ -1073,15 +990,16 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
               sourceDir,
             })),
           });
-          if (materialized.pluginDir && existsSync(materialized.pluginDir)) {
+          if (
+            materialized.pluginDir &&
+            (await pathExists(materialized.pluginDir))
+          ) {
             sdkPlugins.push({
               type: 'local',
               path: materialized.pluginDir,
             });
           }
-        } catch {
-          // Best-effort: discovery proceeds without materialized skill plugin.
-        }
+        } catch {}
       }
     }
 
@@ -1149,10 +1067,7 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
       }
     }
 
-    // Standalone selected skills load under Codex's generated aggregate
-    // root, by the names it generates (sanitized, collisions numbered), so
-    // each row names what the session can invoke.
-    const generatedNames = codexAggregateSkillInvocationNamesForRefs(
+    const generatedNames = await codexAggregateSkillInvocationNamesForRefs(
       options.dataRoot,
       bundledSkillsDir,
       options.os,
@@ -1161,7 +1076,7 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
     );
     for (const ref of skillRefs) {
       const generatedName = generatedNames.get(skillKey(ref));
-      const dir = resolveSkillDir(ref);
+      const dir = await resolveSkillDir(ref);
       if (!dir || generatedName === undefined) continue;
       try {
         const skillMd = join(dir, 'SKILL.md');
@@ -1176,9 +1091,7 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
           displayName: `$${name}`,
           insertText: `$${name} `,
         });
-      } catch {
-        // Malformed skill must not hide other capabilities.
-      }
+      } catch {}
     }
 
     return Array.from(commands.values());
@@ -1197,8 +1110,6 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
       return null;
     }
     request.signal.addEventListener('abort', onParentAbort, { once: true });
-    // The listener spans preparation and the query: an early refusal or a
-    // failed preparation must not leave it on the request signal.
     try {
       return await (async (): Promise<CoreWorkspaceHomeEnvironmentDiscovery | null> => {
         let ollamaEnvOverride: Record<string, string> | undefined;
@@ -1212,16 +1123,10 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
               retry: { kind: 'never' },
             });
           }
-          // The desktop prepared the server under its reserved port; this only
-          // confirms its API under the request's cancellation and environment.
           const { port } = await ollama.prepareForClaudeDiscovery(
             request.context,
           );
-          ollamaEnvOverride = {
-            ANTHROPIC_AUTH_TOKEN: 'ollama',
-            ANTHROPIC_API_KEY: '',
-            ANTHROPIC_BASE_URL: `http://127.0.0.1:${String(port)}`,
-          };
+          ollamaEnvOverride = claudeCompatibleOllamaEnv(port);
         }
 
         let userEnvironment: Record<string, string> | undefined;
@@ -1235,9 +1140,7 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
                 runtime: 'agent',
                 workspaceId: request.workspaceId,
               });
-            } catch {
-              // Best-effort spawn: vault unavailable or priming yields empty user env.
-            }
+            } catch {}
           }
           const patAuthority = options.githubPatAuthority?.();
           if (patAuthority) {
@@ -1250,9 +1153,7 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
                   resolved.material.fill(0);
                 }
               }
-            } catch {
-              // Best-effort spawn: omit GH_TOKEN when unavailable.
-            }
+            } catch {}
           }
         }
 
@@ -1288,7 +1189,6 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
         const nativeMemoryOptions =
           claudeDiscovery.getClaudeNativeMemoryOptions(localMemoryEnabled);
 
-        // Evaluate Claude Mod admission when the feature flag is enabled.
         let queryPlugins: { type: 'local'; path: string }[] = sdkPlugins.map(
           (plugin) => ({ type: plugin.type, path: plugin.path }),
         );
@@ -1408,9 +1308,6 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
           ];
         }
 
-        // The CLI applies a settings file's `env` over its process
-        // environment, so a user or project file could undo the opt-outs.
-        // Flag settings outrank those files. Empty in a default build.
         const optOuts = applyDaemonGuardedChildEnv<Record<string, string>>(
           {},
           options.egressPolicy ?? createDaemonEgressPolicy(),
@@ -1578,8 +1475,6 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
       launch: launcher,
       clientInfo: { name: 'canopy-core-daemon', version: '1' },
       timeoutMs: options.testing?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      // The empty MCP config goes ahead of the shared-marketplace guard, so
-      // the guard stays the app-server's last args (CAN-10040).
       sharedMarketplaceGuardArgs: async () => [
         ...(request.strictEmptyMcpConfig ? EMPTY_MCP_CONFIG_ARGS : []),
         ...(await sharedMarketplaceGuardArgs({
@@ -1638,7 +1533,6 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
       request.providerType === 'codex'
         ? await discoverWithCodex(request, preferences)
         : await discoverWithClaude(request, preferences);
-    // CAN-9909: the advisor's selected standalone MCP servers fail closed.
     if (!discovery || !isAdvisorDiscoveryScope(request.workspaceId))
       return discovery;
     const { mcpServerRefs } = await expandEffectiveSelections(request);
@@ -1651,9 +1545,6 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
 
   return {
     guardBotEntry,
-    // The App Advisor instructions store is the home's single writer; the
-    // handler admitted the desktop peer first, and the scaffold stops once
-    // that request ends. No caller is minted for it.
     ensureAppAdvisorHomeScaffold: async (context) => {
       const scaffold = options.scaffoldAppAdvisorHome;
       if (!scaffold) {
@@ -1672,7 +1563,6 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
         workspaceId === APP_ADVISOR_PROJECT_ID ? 'app-advisor' : workspaceId;
       const cwd = join(options.dataRoot, 'app-workspaces', folder, 'home');
       if (isCustomBotProject(workspaceId)) {
-        // The Bot's link-free home, and the folder contained in it.
         const bots = options.bots?.();
         if (!bots) return null;
         try {
@@ -1704,7 +1594,6 @@ export function createDaemonHomeEnvironmentDiscoveryPorts(
           'utf8',
         ).catch(() => null),
       ]);
-      // The installed-item policy discovery applies (preferences side).
       const prefs: Record<string, unknown> = isRecord(preferences)
         ? preferences
         : {};

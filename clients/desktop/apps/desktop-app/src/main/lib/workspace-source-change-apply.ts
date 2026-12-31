@@ -138,9 +138,7 @@ interface PreparedRepoWorktree {
   repo: WorkspaceRepoData;
   repoId: string;
   manifestUrl: string;
-  /** The checkout's folder under `repos/`: its group owner's id. */
   checkoutDirName: string;
-  /** Another member's checkout is already there: run setup only. */
   checkoutExists: boolean;
 }
 
@@ -214,9 +212,7 @@ async function readExistingWorkspaceRepoIds(
         }
       }
     }
-  } catch {
-    // The worktrees directory may not exist yet.
-  }
+  } catch {}
 
   return existingRepoIds;
 }
@@ -422,7 +418,6 @@ async function safeRemoveRepoWorktree(
   try {
     await git.removeWorktree(repoPath, worktreePath);
   } catch (error) {
-    // A refusal or lost reply never authorizes deleting a checkout.
     if (!(error instanceof WorktreePruneRequired)) throw error;
     git.bestEffortPruneWorktrees(
       repoPath,
@@ -471,11 +466,6 @@ type RepoAddStep =
   | { status: 'repository-id-conflict' }
   | { status: 'repository-not-local' };
 
-/**
- * Saves one addition to `repos` (unless its repository is already there)
- * and finds its checkout. The apply and its keyed admission both run this,
- * so they refuse the same additions.
- */
 function stageRepoAdd(
   repos: CanopyJsonRepoEntry[],
   config: WorkspaceConfigFile,
@@ -529,7 +519,6 @@ function refuseRepoAdd(
   throw new WorkspaceSourceChangesRefusedError(reason, message);
 }
 
-/** The `canopy.json` an apply edits: its worktree's, or the source checkout a new one starts from. */
 async function readAdmissionTargetManifest(
   request: WorkspaceApplySourceChangesRequest,
   config: WorkspaceConfigFile,
@@ -547,19 +536,9 @@ async function readAdmissionTargetManifest(
   const referenceRepoPath = await resolveWorkspaceReferenceRepoPath(
     config.sourceRepoPath,
   );
-  // The new worktree starts from a commit, not this working copy, so an
-  // unreadable copy leaves the conflict check to the apply.
   return (await readCanopyJson(referenceRepoPath).catch(() => null)) ?? empty;
 }
 
-/**
- * `prepareRepoAdds`' refusals (`stageRepoAdd`) for additions without a
- * `repoPath` (a wire change), in memory on the target's `canopy.json`, so a
- * keyed caller refuses them before its reservation instead of failing inside
- * the apply. Removals apply first, as in the apply. A new worktree's
- * `canopy.json` is read from the source checkout, which a fetch of its
- * default branch may still move.
- */
 export async function checkRepoAddsWithoutPaths(
   request: WorkspaceApplySourceChangesRequest,
 ): Promise<void> {
@@ -704,7 +683,6 @@ async function prepareRepoAdds(params: {
 }): Promise<PreparedRepoWorktree[]> {
   const repos = ensureManifestRepos(params.manifest);
   const repoWorktreesToCreate: PreparedRepoWorktree[] = [];
-  // Configured members, then this request's additions in order.
   const members: Array<{ id: string; repoPath: string }> = [
     ...params.config.repos,
   ];
@@ -730,7 +708,6 @@ async function prepareRepoAdds(params: {
 
     if (!members.some((member) => member.id === repoAdd.repoId))
       members.push({ id: repoAdd.repoId, repoPath: binding.repoPath });
-    // A member sharing a repository with an earlier one uses its checkout.
     const checkoutDirName = memberCheckoutDirName(members, repoAdd.repoId);
     const repoWorktreePath = getWorkspaceWorktreeRepoDir(
       params.workspaceId,
@@ -743,7 +720,6 @@ async function prepareRepoAdds(params: {
     )
       .then((): boolean => true)
       .catch((): boolean => false);
-    // A member joining another member's existing checkout still runs its setup.
     if (worktreeExists && checkoutDirName === repoAdd.repoId) {
       continue;
     }
@@ -770,12 +746,9 @@ async function createPreparedRepoWorktrees(
     workspaceId: string;
     worktreeId: string;
     repos: PreparedRepoWorktree[];
-    createdWorktree: boolean;
     getWindow: () => BrowserWindow | null;
   },
 ): Promise<void> {
-  // Additions sharing a repository share one checkout, created once; their
-  // setups then run in turn there.
   const byCheckout = new Map<string, PreparedRepoWorktree[]>();
   for (const prepared of params.repos) {
     const members = byCheckout.get(prepared.checkoutDirName);
@@ -805,17 +778,15 @@ async function createPreparedRepoWorktrees(
         );
       }
 
-      if (!params.createdWorktree) {
-        detachedWorkCallback(async () => {
-          for (const member of members)
-            await startWorkspaceRepoSetupAndDiscovery({
-              workspaceId: params.workspaceId,
-              worktreeId: params.worktreeId,
-              repo: member.repo,
-              getWindow: params.getWindow,
-            });
-        })();
-      }
+      detachedWorkCallback(async () => {
+        for (const member of members)
+          await startWorkspaceRepoSetupAndDiscovery({
+            workspaceId: params.workspaceId,
+            worktreeId: params.worktreeId,
+            repo: member.repo,
+            getWindow: params.getWindow,
+          });
+      })();
     }),
   );
 }
@@ -829,7 +800,6 @@ async function createWorkspaceRepoWorktrees(
     repos: WorkspaceRepoData[];
   },
 ): Promise<void> {
-  // One checkout per repository: Git refuses the branch in a second one.
   await settleAll(
     memberCheckouts(params.repos).map(async (group) => {
       const repoWorktreePath = getWorkspaceWorktreeRepoDir(
@@ -870,9 +840,7 @@ async function removeRepoWorktrees(
   params: {
     workspaceId: string;
     worktreeId: string;
-    /** Every configured member after the change; removed members stay as local. */
     configuredRepos: readonly WorkspaceRepoData[];
-    /** The target manifest's members after the change. */
     remainingRepoIds: readonly string[];
     repoIds: string[];
   },
@@ -881,8 +849,6 @@ async function removeRepoWorktrees(
   const remaining = new Set(
     params.remainingRepoIds.filter((id) => !removed.has(id)),
   );
-  // A member that stays keeps the checkout it shares with a removed owner;
-  // the last member to leave takes the shared checkout with it.
   const retainedCheckouts = new Set(
     memberCheckouts(params.configuredRepos)
       .filter((group) => group.memberIds.some((id) => remaining.has(id)))
@@ -959,8 +925,6 @@ async function rollbackCreatedWorktree(
   context: TargetWorkspaceContext,
   repos: WorkspaceRepoData[],
 ): Promise<void> {
-  // A refused removal or lost reply never authorizes a local directory
-  // delete. Keep unwinding the other checkouts and the recorded row.
   const remove = async (
     repoPath: string,
     worktreePath: string,
@@ -1270,9 +1234,7 @@ async function applyAdmittedWorkspaceSourceChanges(
         routed?.localRepoBindingsUpdated ?? syncedBindings.updated,
       referenceRepoPath,
     };
-    // Canonical bindings must settle before admission and the accepted receipt retire.
     if (!routed && syncedBindings.updated) {
-      // An uncertain canonical decision must not delete the already-applied checkout.
       acceptanceStarted = true;
       await applyWorkspaceManifestDecision(
         normalizedRequest.workspaceId,
@@ -1282,15 +1244,12 @@ async function applyAdmittedWorkspaceSourceChanges(
     acceptanceStarted ||= transition !== undefined;
     const accepted = transition ? await transition.complete(result) : result;
 
-    // Tracked, so it stays admitted after the apply returns.
     trackDetachedWork(() =>
       (async (): Promise<void> => {
         try {
           await removeRepoWorktrees(git, {
             workspaceId: normalizedRequest.workspaceId,
             worktreeId: targetContext.worktreeId,
-            // Post-change members: a member this request adds keeps a
-            // checkout it shares with one it removes.
             configuredRepos: syncedBindings.config.repos,
             remainingRepoIds: (targetManifest.repos ?? []).map(
               (repo) => repo.id,
@@ -1300,9 +1259,6 @@ async function applyAdmittedWorkspaceSourceChanges(
 
           if (targetContext.createdWorktree) {
             const refreshedConfig = syncedBindings.config;
-            // New worktrees are populated from the post-sync config so newly
-            // added manifest repos and pre-existing workspace repos are created
-            // together with one branch name.
             await createWorkspaceRepoWorktrees(git, {
               workspaceId: normalizedRequest.workspaceId,
               worktreeId: targetContext.worktreeId,
@@ -1324,7 +1280,6 @@ async function applyAdmittedWorkspaceSourceChanges(
             workspaceId: normalizedRequest.workspaceId,
             worktreeId: targetContext.worktreeId,
             repos: repoWorktreesToCreate,
-            createdWorktree: targetContext.createdWorktree,
             getWindow,
           });
         } catch (backgroundError) {

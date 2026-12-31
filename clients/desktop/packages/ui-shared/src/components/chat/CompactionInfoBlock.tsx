@@ -5,14 +5,6 @@ import { TranscriptEventMarker } from './TranscriptEventRow';
 import { CHAT_META_TEXT_CLASS } from '../../primitives/control-button-shared';
 import { Button } from '../../primitives/Button';
 
-/**
- * Who compacted the session, keyed off both provider and interface mode so a
- * native Codex compaction never inherits the Claude-specific copy and a Claude
- * Code terminal compaction is named as such. The ONE rule for every host: the
- * desktop transcript and the shared portal transcript both read it, so the
- * same persisted compaction is captioned the same way everywhere
- * (docs/ux-writing.md, "Context compaction").
- */
 export function compactionHeadline(
   provider: string | undefined,
   interfaceMode: string | undefined,
@@ -27,25 +19,13 @@ export function compactionHeadline(
 }
 
 export interface CompactionInfoBlockProps {
-  /** Who compacted the session, e.g. `Claude compacted this session`. */
   headline: string;
-  /** Epoch ms when the compaction completed. */
   timestamp: number;
-  /** Optional summary text produced by the provider. */
   summary?: string;
-  /**
-   * Opens a search of the chat's earlier history (a Bot's chat, CAN-7402).
-   * Unset hides the entry; the host decides where it is offered.
-   */
   onSearchHistory?: () => void;
   dataTestId?: string;
 }
 
-/**
- * Append-only transcript banner marking a context compaction. Pure display:
- * the host resolves the provider-specific headline and the timestamp; the
- * block never rewrites earlier transcript content.
- */
 function CompactionInfoBlockComponent({
   headline,
   timestamp,
@@ -57,8 +37,6 @@ function CompactionInfoBlockComponent({
     hour: 'numeric',
     minute: '2-digit',
   });
-  // Clean chat look: a quiet notice centered in the chat column between
-  // the messages, like a date divider, instead of a boxed banner.
 
   return (
     <div

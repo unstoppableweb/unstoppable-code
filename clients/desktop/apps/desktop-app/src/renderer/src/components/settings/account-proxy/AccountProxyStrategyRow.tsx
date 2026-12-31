@@ -21,7 +21,6 @@ const STRATEGY_OPTIONS: readonly SettingsSelectOption<AccountProxyRoutingStrateg
 const STRATEGY_DESCRIPTION =
   "Round robin sends each request to the next ready account. Weighted round robin spreads requests by each account's weight. Fill first uses one account until it reaches a limit.";
 
-/** "Account order": the proxy's own `routing.strategy`, changed on the proxy. */
 export function AccountProxyStrategyRow({
   status,
 }: {

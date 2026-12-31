@@ -3,22 +3,17 @@
 import type { JSX } from 'react';
 import { SuggestionCard, type SuggestionCardProps } from './SuggestionCard';
 
-/** Which offer action is in flight, or `null` when idle. */
 export type NotificationOfferNoticeBusyAction = 'enable' | 'dismiss' | null;
 
 export interface NotificationOfferNoticeProps {
-  /** The action whose answer is being saved; disables both choices. */
   busyAction: NotificationOfferNoticeBusyAction;
-  /** The last answer could not be saved; the choices stay available to retry. */
   saveFailed: boolean;
-  /** Retry the original choice after a failed save; the other stays disabled. */
   retryAction?: NotificationOfferNoticeBusyAction;
   onEnable: () => void;
   onDismiss: () => void;
   testId?: string;
 }
 
-/** The notification offer's card, for hosts that render it in a shared corner. */
 export function notificationOfferCardProps({
   busyAction,
   saveFailed,
@@ -59,15 +54,6 @@ export function notificationOfferCardProps({
   };
 }
 
-/**
- * The one-time offer to turn on notifications after a background task
- * finishes (CAN-4005). A floating card in the host's notification corner with
- * exactly two choices and no close control, timer, or Escape dismissal: the
- * host records either answer. It announces politely and never takes focus.
- *
- * Pure display: the host decides when to show it and owns persistence. The
- * card itself is the shared `SuggestionCard` (CAN-4343).
- */
 export function NotificationOfferNotice(
   props: NotificationOfferNoticeProps,
 ): JSX.Element {

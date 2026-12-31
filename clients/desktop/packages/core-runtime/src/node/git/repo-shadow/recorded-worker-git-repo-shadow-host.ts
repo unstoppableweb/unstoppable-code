@@ -54,7 +54,6 @@ interface ShadowSources {
   unresolved(this: void): WorkerGitScopeError;
 }
 
-/** Compose the shadow writer only in the daemon's recorded Git host graph. */
 export function createRecordedRepoShadowHost(
   options: RecordedWorkerGitHostsOptions,
   {
@@ -72,7 +71,6 @@ export function createRecordedRepoShadowHost(
   }: ShadowSources,
 ): WorkerGitRepoShadowHost {
   const { dataRoot, authorityId, git } = options;
-  /** A recorded location's main root, which Git confirms as a work tree top. */
   async function shadowRepositoryRoot(
     location: string,
     invocation: GitRepositoryReadInvocation,
@@ -89,7 +87,6 @@ export function createRecordedRepoShadowHost(
     return root;
   }
 
-  /** Request Git never asks for a credential sign-in (CAN-9905 R6). */
   function withoutSignIn(
     environment: GitChildEnvironment | undefined,
   ): GitChildEnvironment | undefined {
@@ -112,7 +109,6 @@ export function createRecordedRepoShadowHost(
           )
         ).defaultBranch,
       hasOriginUrl: async (repoRoot) => {
-        // Git prints the remote name itself for a section with no URL.
         const url = await git
           .read({ kind: 'origin-url' }, repoRoot, invocation)
           .catch(() => '');
@@ -152,7 +148,6 @@ export function createRecordedRepoShadowHost(
           continue;
         }
         for (const location of recordedLocations(record)) {
-          // A location Git cannot resolve still counts as referenced.
           const root = await linkedMainRoot(
             location,
             backgroundInvocation,

@@ -1,14 +1,11 @@
-/**
- * Helpers of the provider-event reducer, moved from main's
- * chat-state-service.ts (CAN-9199 I1a and I1-0b): pure transcript and
- * runtime helpers, and createProviderEventRuntime over an audit port. Main
- * imports them back; the daemon frame writer will share them.
- */
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  applyClaudeTranscriptEvent,
   CHILD_TOOLS_ENDED_EVENT_TYPE,
   claudeResultErrorMessage,
+  createEmptyTranscriptReducerState,
+  isNoBillingSourceFailureEvent,
 } from '@canopy/agent-transcript';
 import type { TranscriptReducerState } from '@canopy/agent-transcript';
 import {
@@ -17,6 +14,7 @@ import {
 } from '@canopy/agent-transcript/chat-state/chat-tab-metadata';
 import type {
   ArchivedChatEntry,
+  ChatCoreMutation,
   ChatRuntimeState,
   ChatTabMetadataPatch,
   PersistedChatMessage,
@@ -24,11 +22,13 @@ import type {
   PersistedPendingQuestion,
 } from '@canopy/agent-transcript/chat-state/types';
 import {
+  isRootUserTurnBoundary,
   unacceptedTurnTimerId,
   unsentPromptErrorId,
 } from '@canopy/agent-transcript/lib/turn-boundary';
 import type { PersistedChatTurnState } from '@canopy/agent-transcript/turn';
 import type { PersistedVisualReference } from '@canopy/agent-transcript/types';
+import { mergedBotRecord } from './chat-user-prompt-record';
 import { isPlanProposal } from '@canopy/protocol/canopy-core';
 import { chatAgentSent } from '@canopy/protocol/remote-control/shell/external-agent-sender';
 import { isRecord } from '../../../type-guards';
@@ -45,7 +45,6 @@ import {
 } from '../lib/chat-turn-ends';
 import type { ChatScopeKey } from './chat-state-contracts';
 
-/** The fields of main's `ProviderEventInput` these helpers read. */
 export interface ProviderEventScopeInput extends ChatScopeKey {
   chatId: string;
   data: unknown;
@@ -53,11 +52,16 @@ export interface ProviderEventScopeInput extends ChatScopeKey {
   mutationId?: string;
 }
 
-/** Same shape as main's `VisualToolTarget` (services/visual-tool-identity). */
 export interface VisualToolTarget {
   projectId: string;
   worktreeId: string;
   chatId: string;
+}
+
+export function isCreditRefusalEvent(data: unknown): boolean {
+  return isRecord(data) && data.type === 'codex'
+    ? isNoBillingSourceFailureEvent(data.event, 'codex')
+    : isNoBillingSourceFailureEvent(data, 'claude');
 }
 
 function isSuccessfulToolResult(value: unknown): boolean {
@@ -93,15 +97,10 @@ function cursorPatchHasToolResult(data: Record<string, unknown>): boolean {
   );
 }
 
-/**
- * The ACP harnesses whose sessions record trusted ShowVisual invocations in
- * a turn ledger.
- */
 function isAcpVisualProvider(provider: unknown): boolean {
   return provider === 'cursor' || provider === 'opencode';
 }
 
-/** True only for native provider result events that can safely admit visuals. */
 export function isNativeVisualToolResultEvent(event: {
   providerType?: string;
   source?: string;
@@ -144,7 +143,6 @@ export function isNativeVisualToolResultEvent(event: {
   return data.type === 'assistant' && cursorSnapshotHasToolResult(data);
 }
 
-/** Resolves only an exact injected provider tool name; empty is fail-closed. */
 export function createShowVisualToolKeyResolver(
   knownToolNames: ReadonlySet<string>,
 ): VisualToolIdentityResolver {
@@ -187,7 +185,6 @@ export function visualResolverForEvent(
   return () => undefined;
 }
 
-/** The rows an unaccepted end adds after its prompt. */
 export function unacceptedEndRowIds(userMessageId: string): string[] {
   return [
     unsentPromptErrorId(userMessageId),
@@ -325,6 +322,8 @@ export function mergePromptMessages(
       const {
         inputMode: candidateInputMode,
         userMessageSource: candidateUserMessageSource,
+        botModeOrigins,
+        botModeOriginsUnrecorded,
         timestamp: _candidateTimestamp,
         ...candidateFields
       } = withAnswerDecoration;
@@ -354,17 +353,22 @@ export function mergePromptMessages(
         ...(existing.attachmentPromptContexts !== undefined
           ? { attachmentPromptContexts: existing.attachmentPromptContexts }
           : {}),
-        // Another computer's input stays marked (CAN-8335).
         ...(existing.remoteInput === true ? { remoteInput: true } : {}),
+        ...mergedBotRecord(existing, {
+          botModeOrigins,
+          botModeOriginsUnrecorded,
+        }),
+        ...(existing.scopedCaller === true ? { scopedCaller: true } : {}),
+        ...(existing.voiceHandoff === true ? { voiceHandoff: true } : {}),
+        ...(existing.continuesAutomated === true
+          ? { continuesAutomated: true }
+          : {}),
       };
       next[index] = isSamePersistedValue(existing, normalized)
         ? existing
         : normalized;
     }
   }
-  // Only a real user-prompt event establishes a new turn. Queued prompts and
-  // answers may have been submitted during an earlier turn; move their boundary
-  // to the actual dispatch position while retaining structured answer data.
   const promptIndex = next.findIndex(
     (message) => message.id === data.canopy_turn_user_message_id,
   );
@@ -405,10 +409,6 @@ export function mergePromptMessages(
   return next;
 }
 
-/**
- * Structural equality of persisted JSON data, independent of key order and
- * object prototypes; an undefined member is equivalent to an absent one.
- */
 export function isSamePersistedValue(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   if (Array.isArray(left) || Array.isArray(right)) {
@@ -439,13 +439,6 @@ const NON_METADATA_TAB_KEYS = new Set([
   'role',
 ]);
 
-/**
- * Build the smallest canonical mutation for provider-owned tab metadata.
- * Provider reduction intentionally carries the existing transcript alongside
- * metadata, but journaling that whole tab turns every usage/session update
- * into an O(transcript) record. Missing optional fields are encoded as null so
- * replay removes them rather than retaining stale metadata.
- */
 export function buildTabMetadataPatch(
   current: PersistedChatTab,
   next: PersistedChatTab,
@@ -468,11 +461,6 @@ export function buildTabMetadataPatch(
   return patch;
 }
 
-/**
- * A fresh start for this auto-archive incarnation: not the turn it closed,
- * not a recovered restart, and started after its cutoff. A legacy or unknown
- * fence authorizes no automatic restoration.
- */
 export function isFreshArchivedStart(
   entry: ArchivedChatEntry | undefined,
   turn: Pick<PersistedChatTurnState, 'current'> | undefined,
@@ -489,7 +477,15 @@ export function isFreshArchivedStart(
   );
 }
 
-/** A new turn retires the tab's waiting non-proposal plan request. */
+export function resumeArchivedChatMutations({
+  tab,
+}: ArchivedChatEntry): ChatCoreMutation[] {
+  return [
+    { type: 'archive.removed', archiveEntryId: tab.id, chatId: tab.id },
+    { type: 'tab.created', tab },
+  ];
+}
+
 function retiresSupersededPlanExit(tab: PersistedChatTab | undefined): boolean {
   return (
     tab?.pendingPlanExit !== undefined &&
@@ -500,10 +496,8 @@ function retiresSupersededPlanExit(tab: PersistedChatTab | undefined): boolean {
   );
 }
 
-/** Longest a streaming chat's persisted runtime.lastActivityAt may lag. */
 const PROVIDER_ACTIVITY_PERSIST_INTERVAL_MS = 10_000;
 
-/** Restores trusted prior refs and strips any ref supplied by parsed data. */
 export function preserveProviderVisualReferences(
   previousMessages: readonly PersistedChatMessage[],
   reducedMessages: readonly PersistedChatMessage[],
@@ -595,12 +589,6 @@ const UNFINISHED_RUNTIME_STATUSES: readonly string[] = [
   'completing',
 ];
 
-/**
- * The chat's turn ends after a runtime commit: a turn whose runtime settles
- * records how it ended, and a turn that runs again drops its record. A
- * settled runtime that stays settled records nothing, since a terminal
- * runtime no longer names the turn it settled.
- */
 function settleTurnEnds(
   ends: TurnEnds | undefined,
   previous: ChatRuntimeState | undefined,
@@ -630,7 +618,6 @@ function settleTurnEnds(
     : ends;
 }
 
-/** The turn the runtime holds as an empty completion, which failed. */
 function emptyCompletionTurn(
   runtime: ChatRuntimeState | undefined,
 ): string | undefined {
@@ -639,11 +626,6 @@ function emptyCompletionTurn(
     : undefined;
 }
 
-/**
- * A provider can complete a turn without output, which fails it, and its
- * late output recovers it. Either can follow the turn's canonical end, so
- * the end it recorded follows the runtime.
- */
 function reclassifyEmptyCompletionEnd(
   ends: TurnEnds | undefined,
   previous: ChatRuntimeState | undefined,
@@ -673,7 +655,6 @@ function reclassifyEmptyCompletionEnd(
   );
 }
 
-/** Whether a provider runtime patch only advances a recent activity time. */
 function isRecentActivityOnlyRuntime(
   current: ChatRuntimeState | undefined,
   next: ChatRuntimeState,
@@ -726,23 +707,6 @@ function hasVisibleTurnOutput(
   });
 }
 
-/**
- * Whether the input that opened a turn may end it without a reply (CAN-10314):
- * a notice another Canopy chat or Bot sent, or a fired watcher. No person
- * waits on that turn in this chat, so an empty end is the agent having
- * nothing to add. The host-recorded origin decides, never the message text,
- * and the opening message decides for the whole turn, steers included.
- *
- * A person's own prompt, an external MCP agent's or a managed delegate's
- * (both stored as the person's own), a resume, a hook's prompt (a task the
- * person wrote ahead), and a workflow or automation send, whose
- * wait-for-reply needs the answer, still count an empty end as a missing
- * reply. A sender kind added later stays flagged until listed here.
- *
- * The trade-off: a provider that wrongly returns nothing for a background
- * turn also reads as a quiet end, and the chat offers no retry for it. The
- * input stays in the transcript, and a sending chat reads that no reply came.
- */
 function turnInputAllowsNoReply(
   messages: PersistedChatMessage[],
   turnUserMessageId: string,
@@ -752,7 +716,6 @@ function turnInputAllowsNoReply(
       candidate.id === turnUserMessageId && candidate.role === 'user',
   );
   if (!message || message.autoResume !== undefined) return false;
-  // The trusted prompt event carries a watcher delivery's marker but no source.
   if (message.watcherFired !== undefined) return true;
   switch (message.userMessageSource) {
     case 'watcher':
@@ -776,13 +739,71 @@ function countTurns(tab: PersistedChatTab): number {
     return tab.transcript.userMessageCount;
   return tab.messages.filter((message) => message.role === 'user').length;
 }
+
+export function endedChildToolParents(
+  data: unknown,
+): readonly string[] | undefined {
+  if (!isRecord(data) || data.type !== CHILD_TOOLS_ENDED_EVENT_TYPE)
+    return undefined;
+  const ids: unknown = data.parent_tool_use_ids;
+  return Array.isArray(ids) &&
+    ids.length > 0 &&
+    ids.every((id): id is string => typeof id === 'string')
+    ? ids
+    : undefined;
+}
+
+export function closeEndedTurnChildTools(
+  messages: readonly PersistedChatMessage[],
+  turnUserMessageId: string,
+  parentToolUseIds: readonly string[],
+  options: { readonly now: number; readonly createMessageId: () => string },
+): PersistedChatMessage[] {
+  const start = messages.findIndex(
+    ({ id, role }) => id === turnUserMessageId && role === 'user',
+  );
+  if (start < 0) return [];
+  const next = messages.findIndex(
+    (message, index) => index > start && isRootUserTurnBoundary(message),
+  );
+  const end = next < 0 ? messages.length : next;
+  const calls = new Map<
+    string,
+    { readonly index: number; readonly message: PersistedChatMessage }[]
+  >();
+  messages.forEach((message, index) => {
+    for (const block of message.blocks) {
+      if (block.type !== 'tool_use') continue;
+      const seen = calls.get(block.toolUseId) ?? [];
+      seen.push({ index, message });
+      calls.set(block.toolUseId, seen);
+    }
+  });
+  const ranInTurn = (id: string, under: ReadonlySet<string>): boolean => {
+    const placed = calls.get(id);
+    return (
+      placed !== undefined &&
+      !under.has(id) &&
+      placed.every(({ index, message }) =>
+        message.parentBlockId !== undefined
+          ? false
+          : message.parentToolUseId === undefined
+            ? index > start && index < end
+            : ranInTurn(message.parentToolUseId, new Set([...under, id])),
+      )
+    );
+  };
+  const own = parentToolUseIds.filter((id) => ranInTurn(id, new Set()));
+  if (own.length === 0) return [];
+  return applyClaudeTranscriptEvent(
+    { ...createEmptyTranscriptReducerState(), messages: [...messages] },
+    { type: CHILD_TOOLS_ENDED_EVENT_TYPE, parent_tool_use_ids: own },
+    { childToolLiveness: { kind: 'unknown' }, ...options },
+  ).messages.slice(messages.length);
+}
+
 type ThreadEventRead = (data: unknown, threadId?: string) => boolean;
 
-/**
- * Main's chat-turn-audit reads and prompt-accepted event type, unchanged.
- * Every read must stay pure: the runtime helpers may call each one any
- * number of times while they reduce one event.
- */
 export interface ProviderEventAuditPort {
   readonly CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE: 'canopy_user_prompt_accepted';
   readonly isClaudeChildFrame: (data: unknown) => boolean;
@@ -795,7 +816,6 @@ export interface ProviderEventAuditPort {
   readonly isUserAbortResult: (eventData: Record<string, unknown>) => boolean;
 }
 
-/** The provider runtime helpers main reads through one audit port. */
 export interface ProviderEventRuntime {
   readonly runtimeForEvent: (
     current: ChatRuntimeState | undefined,
@@ -815,7 +835,6 @@ export interface ProviderEventRuntime {
   ) => boolean;
 }
 
-/** The provider runtime helpers over one audit port. */
 export function createProviderEventRuntime({
   CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE,
   isClaudeChildFrame,
@@ -827,11 +846,6 @@ export function createProviderEventRuntime({
   isSetAutoArchiveRequestedEventData,
   isUserAbortResult,
 }: ProviderEventAuditPort): ProviderEventRuntime {
-  /**
-   * The runtime after one provider event. A chat's automatic retry state
-   * (CAN-7735) is written only by the retry service, so every runtime this
-   * builds keeps the stored value.
-   */
   function runtimeForEvent(
     current: ChatRuntimeState | undefined,
     data: unknown,
@@ -897,8 +911,6 @@ export function createProviderEventRuntime({
       if (!effectiveTurnUserMessageId || turnHasVisibleOutput !== false) {
         return null;
       }
-      // The Claude CLI ran this command itself and never called the model, so
-      // no output is missing: `/clear` prints nothing (CAN-6416).
       if (data.type === 'result' && typeof data.local_command === 'string') {
         return null;
       }
@@ -997,8 +1009,6 @@ export function createProviderEventRuntime({
         eventType === 'turn.completed' &&
         !isCodexSubagentTerminalEvent(data, codexRootThreadId)
       ) {
-        // A stop can tear the session down before its terminal result, so the
-        // interrupted completion itself must settle the turn as cancelled.
         if (data.event.status === 'interrupted') {
           return {
             status: 'cancelled',
@@ -1053,8 +1063,6 @@ export function createProviderEventRuntime({
       };
     }
     if (isRootTerminalChatEventData(data, codexRootThreadId)) {
-      // A plan handed to review ends its turn by an abort, which may leave no
-      // visible output; the turn still did its work.
       const planHandoff = isPlanHandoffResult(data);
       const cancelled =
         !planHandoff &&
@@ -1096,14 +1104,6 @@ export function createProviderEventRuntime({
       };
     }
     if (data.type === CANOPY_USER_PROMPT_ACCEPTED_EVENT_TYPE) {
-      // Every dispatch commits its prompt (`starting`) before the host records
-      // acceptance, so a turn that is already completed, failed or cancelled
-      // here ended while its prompt was being handed over: the provider failed
-      // to start (an MCP proxy port held by another instance, a spawn or
-      // authentication failure) or Stop won the race. Acceptance is host
-      // bookkeeping, not provider activity, and must not reopen that turn as a
-      // live one nothing will ever settle. An `interrupted` turn (restart
-      // recovery) can still be redispatched under its original prompt.
       if (['completed', 'failed', 'cancelled'].includes(base.status)) {
         return { ...base, lastActivityAt: now };
       }

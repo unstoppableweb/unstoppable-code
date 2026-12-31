@@ -1,13 +1,15 @@
-import { useWorkspaceDrawers } from '@canopy/ui-app';
+import { useWorkspaceDrawers, useWorktreeActivity } from '@canopy/ui-app';
 import {
   WorkspacePanelToggles,
   type WorkspacePanelOptions,
   ActivityActionRow,
+  ActivityCardLayoutContext,
+  Popover,
+  TitlebarIconButton,
   WorkspaceChrome,
   WorkspaceLayoutTools,
   type WorkspaceLayouts,
 } from '@canopy/ui-shared/components';
-import { DEFAULT_CHAT_GROUP_ID } from '@/lib/panels/panel-group-ids';
 import { CollapsedTitlebarToggle } from '@/components/sidebar/CollapsedTitlebarToggle';
 import {
   ACTIVITY_CARD_ELEMENT_ID,
@@ -15,7 +17,7 @@ import {
   useActivityCardStore,
   isActivityCardOpen,
 } from '@/stores/activityCardStore';
-import { TerminalIcon } from '@canopy/ui-shared/icons/AppIcons';
+import { BulletListIcon, TerminalIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { ActivityCardToggle } from '@/components/activity/ActivityCardControl';
 import {
   captureLayoutTemplate,
@@ -24,9 +26,15 @@ import {
 import { useScopeCapabilities } from '@/hooks/useScopeCapabilities';
 import { pairedTaskBlocksCommand } from '@/lib/panels/paired-computer-support';
 import {
-  DEFAULT_EXTRAS_GROUP_ID,
-  DEFAULT_TERMINAL_GROUP_ID,
-} from '@/lib/panels/panel-group-ids';
+  addBotWorkTab,
+  awaitBotWorkDefault,
+  takeBotWorkDefault,
+} from '@/lib/panels/bot-work-panel';
+import { DEFAULT_TERMINAL_GROUP_ID } from '@/lib/panels/panel-group-ids';
+import {
+  createWorkspaceSideGroup,
+  workspacePanelGroups,
+} from '@/lib/panels/workspace-side-group';
 import { panelSurfaceForWorktreeKey } from '@/lib/panels/panel-surface';
 import {
   ensureTerminalPanelVisible,
@@ -35,29 +43,75 @@ import {
 import { setWorkspacePanelLayoutMode } from '@/lib/panels/workspace-layout-mode-actions';
 import { emitPreferencesUpdated } from '@/lib/preferences-events';
 import { requestTerminalSpawn } from '@/lib/terminalSpawnRequests';
-import { useGitHubStore } from '@/stores/githubStore';
+import {
+  raiseActionFailure,
+  worktreeFailurePlace,
+} from '@/stores/actionFailureStore';
 import {
   makeWorktreePanelKey,
   usePanelLayoutStore,
 } from '@/stores/panelLayoutStore';
 import { useTerminalDrawerAttentionStore } from '@/stores/terminalDrawerAttentionStore';
 import { useWorkspaceLayoutModeStore } from '@/stores/workspaceLayoutModeStore';
-import { TitlebarIconButton } from '@canopy/ui-shared';
-import {
-  BottombarHiddenBottomWideIcon,
-  SidebarHiddenRightWideIcon,
-} from '@canopy/ui-shared/icons/AppIcons';
 import {
   useCallback,
   useEffect,
+  useRef,
   useState,
   type JSX,
   type ReactNode,
 } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 
+export function WorkspaceActionsPopover({
+  worktreeId,
+}: {
+  worktreeId: string;
+}): JSX.Element | null {
+  const workspace = useWorktreeActivity(worktreeId);
+  const anchorRef = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  if (!workspace?.actions && !workspace?.projectSettings) return null;
+  return (
+    <>
+      <TitlebarIconButton
+        ref={anchorRef}
+        icon={BulletListIcon}
+        surface="panelChrome"
+        aria-label="Workspace actions"
+        title="Workspace actions"
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        onClick={() => setOpen(!open)}
+      />
+      <Popover
+        anchorRef={anchorRef}
+        open={open}
+        onOpenChange={setOpen}
+        placement="bottom-right"
+        aria-label="Workspace actions"
+      >
+        <ActivityCardLayoutContext.Provider value>
+          {workspace.folder}
+          <div
+            onClick={(event) => {
+              if (
+                event.target instanceof Element &&
+                event.target.closest('button:not([aria-haspopup="menu"])')
+              )
+                setOpen(false);
+            }}
+          >
+            {workspace.projectSettings}
+            {workspace.actions}
+          </div>
+        </ActivityCardLayoutContext.Provider>
+      </Popover>
+    </>
+  );
+}
+
 interface WorkspaceLayoutControlsProps {
-  /** Native window controls reserve a different corner in the Orchestrator. */
   leading?: ReactNode;
   children?: ReactNode;
   projectId: string;
@@ -78,8 +132,6 @@ export function WorkspaceLayoutControls({
   const layout = usePanelLayoutStore(
     useShallow((state) => state.layouts[worktreeKey]),
   );
-  // The drawer's toggle starts a terminal, which a scope without one hides,
-  // as does a paired task whose computer is offline (CAN-7779).
   const { terminalPty } = useScopeCapabilities({ projectId });
   const opensTerminal =
     terminalPty === true &&
@@ -93,61 +145,31 @@ export function WorkspaceLayoutControls({
   );
   const host = activityCardHost(layout, focused);
   const groups = layout?.groups ?? {};
-  const root =
-    groups[DEFAULT_CHAT_GROUP_ID] && !groups[DEFAULT_CHAT_GROUP_ID].collapsed
-      ? DEFAULT_CHAT_GROUP_ID
-      : Object.keys(groups).find(
-          (id) =>
-            !groups[id]?.collapsed &&
-            groups[id]?.tabs.some((tab) => tab.kind === 'chat'),
-        );
-  const anchor =
-    layout?.maximizedGroupId ??
-    host?.groupId ??
-    root ??
-    layout?.activeGroupId ??
-    DEFAULT_CHAT_GROUP_ID;
-  const terminalId =
-    Object.keys(groups).find(
-      (id) =>
-        id !== anchor &&
-        groups[id]?.tabs.some((tab) => tab.kind === 'terminal'),
-    ) ?? DEFAULT_TERMINAL_GROUP_ID;
+  const { root, anchor, terminalId, sideId } = workspacePanelGroups(
+    layout,
+    host?.groupId,
+  );
   const terminal = groups[terminalId];
   const terminalHasTab = terminal?.tabs.some((tab) => tab.kind === 'terminal');
-  const sideId = groups[DEFAULT_EXTRAS_GROUP_ID]
-    ? DEFAULT_EXTRAS_GROUP_ID
-    : (Object.keys(groups).find(
-        (id) =>
-          id !== anchor &&
-          id !== terminalId &&
-          groups[id]?.tabs.some(
-            (tab) => tab.kind === 'file-explorer' || tab.kind === 'file-diff',
-          ),
-      ) ?? DEFAULT_EXTRAS_GROUP_ID);
   const sidePanel = groups[sideId];
-  // Early access presses (and highlights) the toggle of each visible panel;
-  // off keeps the original pressed-while-collapsed state and no highlight.
-
-  // Early access is also the inset window layout (see App.tsx).
-
-  const sidePanelVisible = sidePanel !== undefined && !sidePanel.collapsed;
+  const isCovered = (groupId: string): boolean =>
+    (layout?.maximizedGroupId ?? groupId) !== groupId;
+  const sidePanelOpen = sidePanel !== undefined && !sidePanel.collapsed;
+  const sidePanelVisible = sidePanelOpen && !isCovered(sideId);
   const terminalVisible =
-    terminal !== undefined && terminalHasTab === true && !terminal.collapsed;
+    terminal !== undefined &&
+    terminalHasTab === true &&
+    !terminal.collapsed &&
+    !isCovered(terminalId);
   useWorkspaceDrawers(
     worktreeKey,
-    children !== undefined && !layout?.maximizedGroupId && root
-      ? layout?.revision
-      : undefined,
+    children !== undefined ? layout : undefined,
+    anchor,
     sideId !== anchor ? sideId : undefined,
     opensTerminal && terminalHasTab && terminalId !== anchor
       ? terminalId
       : undefined,
   );
-  // With the pressed highlight carrying the state, early access names each
-  // toggle for its panel instead of the next action.
-  const sidePanelLabel = 'Toggle side panel';
-  const terminalLabel = 'Toggle bottom drawer';
   const terminalNeedsAttention = useTerminalDrawerAttentionStore((state) => {
     const entry = state.worktrees[worktreeKey];
     const boundTerminalIds = new Set(
@@ -173,43 +195,47 @@ export function WorkspaceLayoutControls({
       .setCollapsed(worktreeKey, Boolean(terminal?.collapsed));
   }, [terminal?.collapsed, worktreeKey]);
 
-  const reportFailure = useCallback(() => {
-    useGitHubStore.getState().addToast("Couldn't switch layout mode", 'error');
-  }, []);
-
-  // Early access: the mode picked here is also what new worktrees start in
-  // (Settings → Display → Project layout), so the last choice carries over.
-  // A failed save keeps the worktree's switch; the setting just stays as it
-  // was.
   const rememberDefaultMode = useCallback(
     (next: 'minimal' | 'advanced'): void => {
       void window.api
         .savePreferences({ workspaceDefaultLayoutMode: next })
         .then(emitPreferencesUpdated)
-        .catch(() => {
-          /* The default keeps its last saved value. */
-        });
+        .catch(() => {});
     },
     [],
   );
 
   const selectMode = useCallback(
-    (next: 'minimal' | 'advanced'): void => {
+    async (next: 'minimal' | 'advanced'): Promise<void> => {
       if (conversionBusy || next === mode) return;
       const settle = (changed: boolean): void => {
         if (changed) rememberDefaultMode(next);
-        else reportFailure();
+        else
+          raiseActionFailure(worktreeFailurePlace({ projectId, worktreeId }), {
+            source: 'layout-switch-mode',
+            message: "Couldn't switch the layout.",
+            retry: () => selectMode(next),
+          });
       };
       if (next === 'advanced') {
-        void setWorkspacePanelLayoutMode(worktreeKey, 'advanced').then(settle);
+        settle(await setWorkspacePanelLayoutMode(worktreeKey, 'advanced'));
         return;
       }
       setConversionBusy(true);
-      void setWorkspacePanelLayoutMode(worktreeKey, 'minimal')
-        .then(settle)
-        .finally(() => setConversionBusy(false));
+      try {
+        settle(await setWorkspacePanelLayoutMode(worktreeKey, 'minimal'));
+      } finally {
+        setConversionBusy(false);
+      }
     },
-    [conversionBusy, mode, rememberDefaultMode, reportFailure, worktreeKey],
+    [
+      conversionBusy,
+      mode,
+      projectId,
+      rememberDefaultMode,
+      worktreeId,
+      worktreeKey,
+    ],
   );
 
   const restoreMaximizedGroup = (): void => {
@@ -227,11 +253,9 @@ export function WorkspaceLayoutControls({
     if (!group) return;
     if (collapsed && group.collapsed === undefined) {
       store.collapseGroup(worktreeKey, groupId);
-    } else if (!collapsed && group.collapsed !== undefined) {
+    } else if (!collapsed) {
       store.expandGroup(worktreeKey, groupId);
-      // Explicit toggle gesture: the minimal-mode Bottom Drawer button and
-      // the advanced-mode group toggles. A no-op for non-terminal and
-      // already-bound tabs.
+      store.focusGroup(worktreeKey, groupId);
       requestRevealedTerminalPanelSpawn(
         projectId,
         worktreeId,
@@ -251,7 +275,7 @@ export function WorkspaceLayoutControls({
 
   const toggleTerminal = (): void => {
     if (terminal && terminalHasTab && terminalId !== anchor) {
-      setGroupCollapsed(terminalId, !terminal.collapsed);
+      setGroupCollapsed(terminalId, terminalVisible);
       return;
     }
     restoreMaximizedGroup();
@@ -259,28 +283,23 @@ export function WorkspaceLayoutControls({
   };
 
   const toggleSide = (): void => {
+    const showsWork = sidePanelOpen ? null : takeBotWorkDefault(worktreeKey);
     if (sidePanel) {
-      setGroupCollapsed(sideId, !sidePanel.collapsed);
+      if (showsWork === 'now') addBotWorkTab(worktreeKey, sideId);
+      setGroupCollapsed(sideId, sidePanelVisible);
+      if (showsWork === 'after-flags') awaitBotWorkDefault(worktreeKey, sideId);
       return;
     }
     restoreMaximizedGroup();
-    const store = usePanelLayoutStore.getState();
-    const created = store.splitGroup(worktreeKey, root ?? anchor, 'right', {
-      kind: 'file-explorer',
-      groupId: DEFAULT_EXTRAS_GROUP_ID,
-    });
-    if (created) {
-      const current = store.layouts[worktreeKey];
-      const view = current?.leafViews.get(created);
-      if (current && view) {
-        const { height } = current.grid.getViewSize(view);
-        store.resizeGroup(worktreeKey, created, {
-          width: Math.round(current.grid.width * 0.37),
-          height,
-        });
-      }
-      store.focusGroup(worktreeKey, root ?? anchor);
-    }
+    const created = createWorkspaceSideGroup(
+      worktreeKey,
+      root ?? anchor,
+      showsWork === 'now',
+    );
+    if (created === null) return;
+    if (showsWork === 'now') addBotWorkTab(worktreeKey, created);
+    usePanelLayoutStore.getState().focusGroup(worktreeKey, root ?? anchor);
+    if (showsWork === 'after-flags') awaitBotWorkDefault(worktreeKey, created);
   };
 
   if (
@@ -290,18 +309,18 @@ export function WorkspaceLayoutControls({
     return <div data-testid="workspace-layout-controls-loading" />;
   }
 
-  // Early access puts the Side Panel toggle after the terminal toggle, at the
-  // end nearest the Side Panel; off keeps the original order.
-  const sidePanelToggle = (
-    <TitlebarIconButton
-      data-testid="workspace-layout-side-panel-toggle"
-      icon={SidebarHiddenRightWideIcon}
-      onClick={toggleSide}
-      aria-label={sidePanelLabel}
-      aria-pressed={sidePanelVisible}
-      title={sidePanelLabel}
-    />
-  );
+  const drawers: WorkspacePanelOptions = {
+    ...(opensTerminal
+      ? {
+          terminal: {
+            shown: terminalVisible,
+            toggle: toggleTerminal,
+            status: terminalStatus,
+          },
+        }
+      : {}),
+    side: { shown: sidePanelVisible, toggle: toggleSide },
+  };
 
   const toggles = (
     <div className="electron-no-drag inline-flex items-center">
@@ -314,18 +333,7 @@ export function WorkspaceLayoutControls({
         inert={mode !== 'minimal'}
       >
         <span className="workspace-layout-toggle-reveal-content">
-          {opensTerminal && (
-            <TitlebarIconButton
-              data-testid="workspace-layout-terminal-toggle"
-              icon={BottombarHiddenBottomWideIcon}
-              onClick={toggleTerminal}
-              aria-label={terminalLabel}
-              aria-pressed={terminalVisible}
-              aria-description={terminalStatus}
-              title={terminalStatus ?? terminalLabel}
-            />
-          )}
-          {sidePanelToggle}
+          <WorkspacePanelToggles {...drawers} />
         </span>
       </span>
     </div>
@@ -365,6 +373,17 @@ export function WorkspaceLayoutControls({
         target,
       ),
   };
+  const layoutTools = (
+    <WorkspaceLayoutTools
+      key={worktreeKey}
+      layouts={layouts}
+      modePicker={{
+        mode,
+        disabled: conversionBusy,
+        onModeChange: (next): void => void selectMode(next),
+      }}
+    />
+  );
   if (children !== undefined) {
     const options: WorkspacePanelOptions = {
       ...(host
@@ -377,16 +396,7 @@ export function WorkspaceLayoutControls({
             },
           }
         : {}),
-      ...(opensTerminal
-        ? {
-            terminal: {
-              shown: terminalVisible,
-              toggle: toggleTerminal,
-              status: terminalStatus,
-            },
-          }
-        : {}),
-      side: { shown: sidePanelVisible, toggle: toggleSide },
+      ...drawers,
     };
     return (
       <WorkspaceChrome.Provider
@@ -396,8 +406,19 @@ export function WorkspaceLayoutControls({
             layout?.maximizedGroupId ??
             layout?.viewModel.groups.find((group) => !group.collapsed)?.groupId,
           leading,
-          toggles: <WorkspacePanelToggles {...options} />,
-          layouts,
+          toggles: (
+            <>
+              {cowork && !host && (
+                <WorkspaceActionsPopover
+                  key={worktreeKey}
+                  worktreeId={worktreeId}
+                />
+              )}
+              <WorkspacePanelToggles {...options} />
+              {cowork && layoutTools}
+            </>
+          ),
+          layouts: cowork ? undefined : layouts,
         }}
       >
         {children}
@@ -407,15 +428,7 @@ export function WorkspaceLayoutControls({
   return (
     <div className="electron-no-drag -mr-px inline-flex items-center">
       {toggles}
-      <WorkspaceLayoutTools
-        key={worktreeKey}
-        layouts={layouts}
-        modePicker={{
-          mode,
-          disabled: conversionBusy,
-          onModeChange: selectMode,
-        }}
-      />
+      {layoutTools}
     </div>
   );
 }

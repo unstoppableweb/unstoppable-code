@@ -9,14 +9,13 @@ import {
   type ScriptDevServerPattern,
   type ScriptLifecyclePhase,
   type ScriptOverrides,
-  type ScriptScope,
 } from '@canopy/protocol/scripts';
-import {
-  parseWorkspaceRepoScopedValue,
-  titleCaseIdentifier,
-} from './lib/scoped-config-utils';
 
 export * from '@canopy/protocol/scripts';
+export {
+  createScriptKey,
+  parseScriptKey,
+} from '@canopy/execution-engine/lib/script-keys';
 
 export interface ScriptEnvVarDefinition {
   name: string;
@@ -79,13 +78,6 @@ export function shouldRefreshDiscoveryAfterScriptLifecycle(
   );
 }
 
-/**
- * Legacy helper that normalizes a plain string-or-null script value. Retained
- * for callers that only ever produce string commands (legacy `setupScript` /
- * `runScript` / `teardownScript` fields). New callers should prefer
- * {@link normalizeScriptDefinition}, which accepts the wider `ScriptValue`
- * shape.
- */
 export function normalizeScriptValue(
   value: string | null | undefined,
 ): string | null | undefined {
@@ -99,11 +91,6 @@ export function normalizeScriptValue(
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-/**
- * Resolve the canonical script definition (command + optional timeout) for the
- * given script name. Returns `undefined` for missing entries and null
- * tombstones.
- */
 export function getScriptDefinition(
   scripts: ScriptOverrides | undefined,
   scriptName: string,
@@ -132,13 +119,6 @@ export function getScriptCommand(
   return undefined;
 }
 
-/**
- * Return the configured `timeoutSeconds` for a script as stored on the
- * overrides record. Plain string overrides return `undefined` (use the global
- * default); object overrides return whatever the user persisted (a positive
- * integer or `null` for "disabled"). Missing entries and null tombstones
- * return `undefined`.
- */
 export function getScriptTimeoutSeconds(
   scripts: ScriptOverrides | undefined,
   scriptName: string,
@@ -150,16 +130,6 @@ export function getScriptTimeoutSeconds(
   return undefined;
 }
 
-/**
- * Return the configured `devServerPattern` for a script as stored on the
- * overrides record. Plain string overrides have no pattern attached and
- * return `undefined`; object overrides return whatever the user persisted.
- * Missing entries and null tombstones return `undefined`.
- *
- * The renderer and main process both call this helper against the same
- * effective scripts map so optimistic-start descriptors agree with the
- * descriptor the main process emits over IPC.
- */
 export function getScriptDevServerPattern(
   scripts: ScriptOverrides | undefined,
   scriptName: string,
@@ -244,79 +214,6 @@ export function listRunnableScripts(
   return runnableEntries;
 }
 
-export function getScriptDisplayName(scriptName: string): string {
-  if (scriptName === 'setup') {
-    return 'Setup';
-  }
-  if (scriptName === 'launch') {
-    return 'Launch';
-  }
-  if (scriptName === 'teardown') {
-    return 'Teardown';
-  }
-
-  return titleCaseIdentifier(scriptName);
-}
-
 export function createScriptEnvVarToken(name: string): string {
   return `$${name}`;
-}
-
-export function createScriptKey(
-  scope: ScriptScope,
-  scriptName: string,
-  repoId?: string,
-): string {
-  if (scope === 'workspace-root') {
-    return `workspace-root:${scriptName}`;
-  }
-
-  if (scope === 'workspace-repo') {
-    if (!repoId) {
-      throw new Error('repoId is required for workspace-repo script keys');
-    }
-    return `workspace-repo:${repoId}:${scriptName}`;
-  }
-
-  return `project:${scriptName}`;
-}
-
-export function parseScriptKey(
-  scriptKey: string,
-): { scope: ScriptScope; scriptName: string; repoId?: string } | null {
-  if (scriptKey.startsWith('project:')) {
-    const scriptName = scriptKey.slice('project:'.length);
-    if (scriptName.length === 0) {
-      return null;
-    }
-    return {
-      scope: 'project',
-      scriptName,
-    };
-  }
-
-  if (scriptKey.startsWith('workspace-root:')) {
-    const scriptName = scriptKey.slice('workspace-root:'.length);
-    if (scriptName.length === 0) {
-      return null;
-    }
-    return {
-      scope: 'workspace-root',
-      scriptName,
-    };
-  }
-
-  if (scriptKey.startsWith('workspace-repo:')) {
-    const parsed = parseWorkspaceRepoScopedValue(scriptKey, 'workspace-repo:');
-    if (!parsed) {
-      return null;
-    }
-    return {
-      scope: 'workspace-repo',
-      repoId: parsed.repoId,
-      scriptName: parsed.scopedValue,
-    };
-  }
-
-  return null;
 }

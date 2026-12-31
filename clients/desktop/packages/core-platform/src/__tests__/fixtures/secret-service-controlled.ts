@@ -1,4 +1,3 @@
-// All provider replies are barrier-controlled on a disposable bus, never a login bus.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -57,7 +56,6 @@ function isNative(value: unknown): value is Native {
   );
 }
 
-// Event history avoids a lost readiness signal; exit/EOF fails every pending wait.
 class Peer {
   readonly child: ChildProcessWithoutNullStreams;
   readonly closed: Promise<void>;
@@ -75,7 +73,6 @@ class Peer {
     json = true,
   ) {
     this.child = spawn(file, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
-    // No arbitrary provider diagnostics, attributes or material in failures.
     this.child.stderr.resume();
     this.child.stdin.on('error', () => {});
     const fail = (): void => {
@@ -98,7 +95,6 @@ class Peer {
         value = json ? JSON.parse(line) : { event: 'address', address: line };
         if (typeof value !== 'object' || value === null || Array.isArray(value))
           throw new Error();
-        // Rebuild from entries to narrow untrusted JSON without a forced cast.
         const event = Object.fromEntries(Object.entries(value));
         if (typeof event.event !== 'string') throw new Error();
         this.events.push(event);
@@ -172,7 +168,6 @@ const watchdog = setTimeout(() => {
 }, 15_000);
 watchdog.unref();
 try {
-  // No activation directories: even an unexpected service loss cannot start a real keyring.
   const config = join(root, 'bus.conf');
   writeFileSync(
     config,
@@ -211,7 +206,6 @@ try {
       build: 'dev',
       authorityId: 'a'.repeat(64),
     });
-  // Recompose for every call: the latch must survive fresh factory adapters.
   const run = async (
     op: Operation,
     signal = new AbortController().signal,
@@ -268,7 +262,6 @@ try {
   );
   let settled = false;
   let settlements = 0;
-  // Observe rejection immediately, including while waiting for provider barriers.
   const pending = run(operation, controller.signal).then(
     (code) => {
       settled = true;
@@ -314,7 +307,6 @@ try {
           (error: unknown) => error === reason,
         );
       });
-      // Exercise middle/tail/head unlinking while the active OS prompt remains unanswered.
       for (const index of [1, 2, 0]) controls[index].abort(reason);
       await Promise.all(queued);
       assert.equal(native.diagnostics().apiCalls, before);
@@ -334,11 +326,9 @@ try {
       const result = await pending;
       assert.equal(result.rejected, true);
       assert.equal(result.sameReason, true);
-      // A live entry must survive unlinking its aborted neighbors.
       if (survivor) assert.equal(await survivor, 'locked');
       assert.equal(native.diagnostics().ownedBytes, 0);
       assert.equal(settlements, 1);
-      // No reply or Completed is released until abort settles. The prompt is not dismissed.
       if (mode === 'prompt-reply-abort') await server.control('prompt-ack');
       if (mode === 'prompt-completed')
         await server.control('release-completed', 'dismiss-ack');

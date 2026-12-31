@@ -17,6 +17,7 @@ import {
   type CopilotSessionPolicy,
 } from './session-policy';
 import { CopilotEventProjection } from './events';
+import type { CopilotWireBounds } from './wire-bounds';
 import { CopilotToolAuthorization } from './tool-authorization';
 import { handleCopilotTurnCleanupError } from './turn-cleanup';
 import { CopilotRecipientFailure, copilotSdkErrorType } from './failure';
@@ -24,11 +25,10 @@ import { CopilotRecipientFailure, copilotSdkErrorType } from './failure';
 type TurnSession = Pick<CopilotSession, 'sessionId' | 'send' | 'abort'> & {
   rpc?: CopilotToolMetadataRpc;
 };
-/** Minimal SDK boundary consumed by a turn; the full owned runtime satisfies it. */
 interface TurnRuntime extends Pick<OwnedCopilotRuntime, 'exited' | 'close'> {
   tokenProviderForSession?(sessionId?: string): GitHubTokenProvider;
-  /** Sees the turn's failure before the runtime is closed for it. */
   failed?(error: Error): void;
+  finished?(): void;
   client: {
     createSession(
       ...args: Parameters<OwnedCopilotRuntime['client']['createSession']>
@@ -41,42 +41,32 @@ interface TurnRuntime extends Pick<OwnedCopilotRuntime, 'exited' | 'close'> {
 
 export interface CopilotTurnOptions extends CopilotSessionPolicy {
   runtime: TurnRuntime;
-  /** Local P5 host retains successful results admission until its final delivery. */
   deferSuccessfulClose?: boolean;
+  bounds?: CopilotWireBounds;
   turnId: string;
   sessionId?: string;
   prompt: string;
-  /** Host-owned history handoff after create/resume chooses the actual conversation. */
   preparePrompt?(sessionId: string): Promise<string>;
-  /** The SDK accepted the prompt, even if the later model turn fails. */
   onPromptAccepted?(sessionId: string): void | Promise<void>;
   timeoutMs?: number;
   secretValues?: readonly string[];
   emit(event: Record<string, unknown>): void | Promise<void>;
   onSession(sessionId: string): void | Promise<void>;
-  /**
-   * Verify native capabilities before publishing session identity or
-   * sending. `servers` lists every selected MCP server with its status, so
-   * the host can report the ones that sat out of the snapshot.
-   */
   onToolsReady?(
     snapshot: CopilotCapabilitySnapshot,
     servers: readonly CopilotMcpServerReadiness[],
   ): void | Promise<void>;
   onMcpToolsReady?: Parameters<typeof readCopilotToolSnapshot>[3];
-  /** Interactive-only recovery, before sending anything to a missing conversation. */
   onSessionUnavailable?(): void | Promise<void>;
   beforePrompt?(): Promise<void>;
 }
 
-/** A consumer's turn; the recipient supplies the runtime and session identity. */
 export type CopilotTurnRequest = Omit<
   CopilotTurnOptions,
-  'runtime' | 'gitHubTokenProvider' | 'deferSuccessfulClose'
+  'runtime' | 'gitHubTokenProvider' | 'deferSuccessfulClose' | 'bounds'
 >;
 
 export interface CopilotTurnResult {
-  /** The SDK conversation id: an opaque handle for a later resume. */
   sessionId: string;
   text: string;
   usage: {
@@ -87,7 +77,6 @@ export interface CopilotTurnResult {
   };
 }
 
-/** One owned runtime per turn, one SDK conversation retained across turns. */
 export async function runCopilotTurn(
   options: CopilotTurnOptions,
 ): Promise<CopilotTurnResult> {
@@ -95,6 +84,7 @@ export async function runCopilotTurn(
     options.turnId,
     options.workingDirectory,
     options.secretValues,
+    options.bounds,
   );
   const usage = {
     input_tokens: 0,
@@ -107,7 +97,6 @@ export async function runCopilotTurn(
   const failed = new Promise<never>((_resolve, reject) => {
     rejectFailure = reject;
   });
-  // An observer may fail during setup, before the turn race is installed.
   void failed.catch(() => undefined);
   let idle!: () => void;
   const completed = new Promise<void>((resolve) => {
@@ -118,6 +107,7 @@ export async function runCopilotTurn(
   let receiving = false;
   let failure: Error | undefined;
   let turnFailed = false;
+  let finished = false;
   const admissions = new Set<Promise<void>>();
   let deliveryTail = Promise.resolve();
   const usageIds = new Set<string>();
@@ -146,8 +136,6 @@ export async function runCopilotTurn(
   const onEvent: NonNullable<SessionConfig['onEvent']> = (
     event: SessionEvent,
   ): void => {
-    // Resume can replay historical events before returning. Only this send's
-    // live events belong in the current canonical turn transcript.
     if (!receiving || failure || options.signal.aborted) return;
     try {
       authorization.observe(event);
@@ -161,6 +149,8 @@ export async function runCopilotTurn(
           fail(new DOMException('Copilot turn cancelled.', 'AbortError'));
           return;
         }
+        finished = true;
+        options.runtime.finished?.();
         idle();
       }
       if (event.type === 'session.error' && !event.agentId) {
@@ -183,8 +173,6 @@ export async function runCopilotTurn(
           typeof value === 'number' && Number.isFinite(value) && value >= 0
             ? value
             : 0;
-        // The pinned CLI normalizes all providers to inclusive input tokens.
-        // Canonical transcripts use disjoint uncached/read/write buckets.
         const read = bounded(event.data.cacheReadTokens);
         const written = bounded(event.data.cacheWriteTokens);
         usage.input_tokens += Math.max(
@@ -197,8 +185,6 @@ export async function runCopilotTurn(
       }
       const projected = projection.accept(event);
       if (!projected) return;
-      // The SDK's observer cannot backpressure the socket. Bound undelivered
-      // admissions as well as cumulative response bytes; close on overload.
       void deliver(projected);
     } catch (error) {
       fail(error);
@@ -233,7 +219,6 @@ export async function runCopilotTurn(
             'Missing conversation',
             'Session not found',
             `Session not found: ${options.sessionId}`,
-            // Native CLI 1.0.89 wraps a missing session in this JSON-RPC error.
             `Request session.resume failed with message: Failed to load session events: Session not found: ${options.sessionId}`,
           ].includes(error.message)
         )
@@ -365,7 +350,8 @@ export async function runCopilotTurn(
       }),
       options.runtime.exited.then(() => {
         options.signal.throwIfAborted();
-        throw new Error('Copilot runtime stopped before the turn finished.');
+        if (!finished)
+          throw new Error('Copilot runtime stopped before the turn finished.');
       }),
     ]);
     for (const event of projection.drain()) await deliver(event);

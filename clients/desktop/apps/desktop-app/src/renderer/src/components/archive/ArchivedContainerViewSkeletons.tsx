@@ -4,13 +4,6 @@ import type { ExecutionSummary } from '@canopy/execution-engine/types/pipeline';
 import { ArchivedAttachmentRow } from './ArchivedAttachmentRow';
 import { ArchivedExecutionRow } from './ArchivedExecutionRow';
 
-/**
- * Loading states for the archive's row lists. Each renders the loaded rows
- * from plain samples inside `Skeleton`, so skullet measures them into bars
- * and the loaded list replaces the skeleton in place. Wrap each in
- * `DelayedLoadingPlaceholder` so a fast read never flashes it.
- */
-
 const noop = (): void => undefined;
 
 const SAMPLE_TIME = '2026-01-01T12:00:00.000Z';
@@ -21,10 +14,6 @@ const SAMPLE_NAV_ROWS = [
   'Add release notes',
 ] as const;
 
-/**
- * A left nav of chats or plans; the selected item's pane stays empty until
- * the list arrives.
- */
 export function ArchivedNavListSkeleton({
   label,
   testId,
@@ -69,7 +58,6 @@ const SAMPLE_EXECUTIONS: readonly ExecutionSummary[] = [
   sampleExecution('sample-3', 'Nightly tests'),
 ];
 
-/** The retained workflow runs. */
 export function ArchivedExecutionListSkeleton(): JSX.Element {
   return (
     <Skeleton
@@ -98,7 +86,6 @@ const SAMPLE_ATTACHMENTS = [
   'error-log.txt',
 ] as const;
 
-/** The retained attachments. */
 export function ArchivedAttachmentListSkeleton(): JSX.Element {
   return (
     <Skeleton

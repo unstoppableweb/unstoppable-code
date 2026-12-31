@@ -7,21 +7,6 @@ import {
   type VoiceMediaEvent,
 } from '@canopy/desktop-shared/voice-call/media-channels';
 
-/**
- * Preload for a phone call's hidden media window. It holds the call's one
- * WebRTC peer connection with the phone (Opus over DTLS-SRTP), and is the
- * only place that call's audio exists on this computer:
- *
- * - the phone's decoded audio is read off its track into bounded 16 kHz
- *   frames for the recognition worker (`VoiceAudioEngine`);
- * - synthesized phrases play into a Web Audio graph whose only output is the
- *   track sent back to the phone.
- *
- * It never opens this computer's microphone or speakers: the AudioContext
- * renders to no device, and the window's session refuses every permission.
- * It exposes nothing to the page and stores nothing.
- */
-
 function report(event: VoiceMediaEvent): void {
   ipcRenderer.send(VOICE_MEDIA_CHANNELS.event, event);
 }
@@ -35,10 +20,6 @@ function audioEngine(): VoiceAudioEngine {
   return engine;
 }
 
-/**
- * Chromium decodes a remote WebRTC track only while a media element renders
- * it. The element is muted, so it sends no sound to any speaker.
- */
 async function capture(track: MediaStreamTrack): Promise<void> {
   const sink = new Audio();
   sink.muted = true;
@@ -139,7 +120,6 @@ function handle(command: VoiceMediaCommand): void {
     case 'release':
       engine?.release();
       return;
-    // Desktop voice mode never reaches the phone's media window.
     case 'local-start':
     case 'local-stop':
       return;

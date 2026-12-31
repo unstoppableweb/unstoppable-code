@@ -135,7 +135,6 @@ function SharedByYouBound({
       onUnshared={(mode) => {
         if (!active.current) return;
         if (mode === 'revoke') setRemovedSnapshot(snapshotKey);
-        // Keep existing host refresh/navigation callbacks explicit about the effect.
         onUnshared(
           mode === 'revoke'
             ? {

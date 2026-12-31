@@ -1,4 +1,3 @@
-/** An outcome classification supplied by the service after each completed read. */
 export type ClaudeUsageFetchGateOutcome =
   | { status: 'success' }
   | {
@@ -7,16 +6,13 @@ export type ClaudeUsageFetchGateOutcome =
       retryAfter?: string | null;
     };
 
-/** Result returned for a skipped, deferred, or completed usage read. */
 export type ClaudeUsageFetchGateResult<T> =
   | { kind: 'fresh'; lastSuccessAt: number }
   | { kind: 'cooldown'; retryAt: number }
   | { kind: 'completed'; value: T; startedAt: number; retryAt?: number };
 
-/** Injectable time and randomness sources for deterministic gate tests. */
 export interface ClaudeUsageFetchGateOptions {
   now?: () => number;
-  random?: () => number;
   onRateLimited?: (cooldown: { retryAt: number; cooldownMs: number }) => void;
 }
 
@@ -35,28 +31,16 @@ const FALLBACK_RETRY_MAX_MS = 15 * 60 * 1_000;
 const HTTP_DATE_PATTERN =
   /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
 
-/**
- * Per-account single-flight, freshness, and rate-limit timing for Claude usage.
- *
- * This class intentionally retains only timing metadata and the in-flight read;
- * the caller remains the sole owner of the canonical usage summary.
- */
 export class ClaudeUsageFetchGate<T> {
   private readonly accounts = new Map<string | null, AccountTiming<T>>();
   private readonly now: () => number;
-  private readonly random: () => number;
   private readonly onRateLimited: ClaudeUsageFetchGateOptions['onRateLimited'];
 
   public constructor(options: ClaudeUsageFetchGateOptions = {}) {
     this.now = options.now ?? Date.now;
-    this.random = options.random ?? Math.random;
     this.onRateLimited = options.onRateLimited;
   }
 
-  /**
-   * Join an existing read, report a cooldown or fresh successful read, or start
-   * one read for `accountKey`. A `null` key is one shared accountless group.
-   */
   public run(
     accountKey: string | null,
     freshnessMs: number,
@@ -185,11 +169,7 @@ export class ClaudeUsageFetchGate<T> {
   private getFallbackRetryDelay(consecutive429Count: number): number {
     const exponent = Math.max(0, Math.min(consecutive429Count - 1, 52));
     const baseDelayMs = FALLBACK_RETRY_BASE_MS * 2 ** exponent;
-    const randomValue = this.random();
-    const normalizedRandom = Number.isFinite(randomValue)
-      ? Math.min(1, Math.max(0, randomValue))
-      : 0.5;
-    const jitterMultiplier = 0.8 + normalizedRandom * 0.4;
+    const jitterMultiplier = 0.8 + Math.random() * 0.4;
 
     return Math.min(
       FALLBACK_RETRY_MAX_MS,

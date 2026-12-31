@@ -40,33 +40,30 @@ import {
   projectW5Repository,
   readW5DecidedWorkspace,
 } from './decided-workspace';
+import { DAEMON_HOOK_SETTINGS_PEER_GRANT } from './hook-settings-module';
 import { readW5ManifestView } from './manifest-edit';
 import type { W5WorkspaceManifestView } from './ports';
 import { WorkspaceRepositoryRefusedError } from './repositories';
 import type { W5DecisionOnlyRetry } from './retry';
 
-/*
- * The registered `core.workspace.*` metadata commands (W7a, CAN-5523) on the
- * W5 qualification daemon (W7a-3): W7a-2's handlers over the daemon's own
- * host, which runs the W5 command cores through W5d1's binding (CAN-5522).
- * Composed only by the W5 qualification host with W5e events; the daemon
- * binds them to the interface lease and grants `core.workspace.write` only
- * there. Each wire call is addressed before any key is reserved (RR5), and
- * its receipts name the authenticated principal (A13), never the lease.
- */
-
-/** The names a host binds to its interface lease (`leaseBoundOperations`). */
 export const W5_HOSTED_METADATA_OPERATIONS: readonly string[] = Object.keys(
   CORE_WORKSPACE_METADATA_COMMAND_DEFINITIONS,
 );
 
-/**
- * The marker only the launching desktop's proven peer holds (CAN-9912).
- * `core.workspace.write` reaches every same-user peer on the W5 host
- * (tracked before W15), so a daemon `core.workspace.repository.add` requires
- * this marker too: a window, bridge, Portal or CLI connection never reaches
- * it.
- */
+const SCRIPTS_UPDATE = 'core.workspace.scripts.update';
+
+const HOSTED_METADATA_DEFINITIONS = {
+  ...CORE_WORKSPACE_METADATA_COMMAND_DEFINITIONS,
+  [SCRIPTS_UPDATE]: {
+    ...CORE_WORKSPACE_METADATA_COMMAND_DEFINITIONS[SCRIPTS_UPDATE],
+    requiredGrants: [
+      ...CORE_WORKSPACE_METADATA_COMMAND_DEFINITIONS[SCRIPTS_UPDATE]
+        .requiredGrants,
+      DAEMON_HOOK_SETTINGS_PEER_GRANT,
+    ] as const,
+  },
+};
+
 export const DAEMON_REPOSITORY_ADD_PEER_GRANT =
   'core.workspace.repository.write';
 export const DAEMON_REPOSITORY_ADD_CALLER_GRANTS: Readonly<
@@ -74,21 +71,9 @@ export const DAEMON_REPOSITORY_ADD_CALLER_GRANTS: Readonly<
 > = [DAEMON_REPOSITORY_ADD_PEER_GRANT];
 
 export interface W5HostedMetadataModuleOptions extends W5DaemonMetadataBindingOptions {
-  /**
-   * The trusted projection of a caller's repository selection to a host
-   * path (D8). Absent on the production daemon, which serves peer-only
-   * `core.workspace.repository.add` via host-reserved
-   * `_meta.repositorySelectionPath` (`DAEMON_REPOSITORY_ADD_PEER_GRANT`) and
-   * returns `permission_denied` to non-peers; undefined means an unknown
-   * selection.
-   */
   readonly projectRepositorySelection?: (
     selectionId: string,
   ) => string | undefined | Promise<string | undefined>;
-  /**
-   * Receives the hosted `core.workspace.scripts.update`, so the daemon's
-   * script definition writes use this same admission (CAN-7973).
-   */
   readonly onUpdateScripts?: (
     update: CoreWorkspaceMetadataHost['updateScripts'],
   ) => void;
@@ -96,7 +81,6 @@ export interface W5HostedMetadataModuleOptions extends W5DaemonMetadataBindingOp
 
 export interface W5HostedMetadata {
   readonly module: RuntimeModule;
-  /** The bounded retry's per-label counts. */
   readonly retry: Pick<W5DecisionOnlyRetry, 'counts'>;
 }
 
@@ -110,13 +94,7 @@ const INDEX_UNAVAILABLE_MESSAGE =
 const ORGANIZATION_OWNED_MESSAGE =
   "An organization project's repositories can't be changed this way yet.";
 
-/** The longest name an added repository takes from its folder. */
 const DERIVED_REPOSITORY_NAME_MAX = 512;
-/*
- * Leaves room for `uniqueId`'s `-<n>` under the 512-character `repoId` a
- * remove request takes. A folder name of 255 `İ` slugifies to 509 characters
- * on APFS or NTFS.
- */
 const DERIVED_REPOSITORY_ID_MAX = 500;
 
 function boundary(
@@ -179,18 +157,10 @@ function selectionUnknown(): CanopyOperationError {
   });
 }
 
-/**
- * The daemon host of the seven commands. A call's source is fixed: no
- * daemon peer is a Portal session, and `interfaceKind` is self-declared.
- */
 function createW5DaemonWorkspaceMetadataHost(
   binding: W5DaemonMetadataBinding,
   options: W5HostedMetadataModuleOptions,
 ): CoreWorkspaceMetadataHost {
-  /**
-   * RR5: the workspace is in the index exactly once, or the call is refused
-   * before any key is reserved. `missing` is the refusal for an unknown one.
-   */
   async function admitWorkspace(
     workspaceId: string,
     missing: Extract<
@@ -205,7 +175,6 @@ function createW5DaemonWorkspaceMetadataHost(
         INDEX_UNAVAILABLE_MESSAGE,
       );
     const readable = entries.filter((entry) => entry.id === workspaceId).length;
-    // An unreadable row with this ID is a duplicate: a write would drop it.
     const unreadable = (unreadableRowIds ?? []).filter(
       (id) => id === workspaceId,
     ).length;
@@ -223,11 +192,6 @@ function createW5DaemonWorkspaceMetadataHost(
       );
   }
 
-  /**
-   * An unreadable index, or a named workspace stored more than once, is
-   * refused before any key is reserved: a whole order can't place a
-   * duplicated id's rows (RR5).
-   */
   async function admitIndex(workspaceOrder: readonly string[]): Promise<void> {
     const { entries, authority, unreadableRowIds } = await binding.index.read();
     if (authority === 'unreadable')
@@ -251,7 +215,6 @@ function createW5DaemonWorkspaceMetadataHost(
     }
   }
 
-  /** A workspace the organization multi-repo sync covers has no wire form yet. */
   async function admitPersonalRepositories(workspaceId: string): Promise<void> {
     const read = await binding.readManifest(workspaceId);
     if (
@@ -264,7 +227,6 @@ function createW5DaemonWorkspaceMetadataHost(
       );
   }
 
-  /** Legacy ownership rows refuse before any receipt lookup or read. */
   function commands(
     call: CoreWorkspaceMetadataCall,
     hooks: W5DaemonMetadataCall,
@@ -279,7 +241,6 @@ function createW5DaemonWorkspaceMetadataHost(
     return project;
   }
 
-  /** The selected folder's path, checked to fit a remove request's bounds. */
   async function selectedRepoPath(
     project: SelectionPort,
     repository: AddRepository,
@@ -290,11 +251,6 @@ function createW5DaemonWorkspaceMetadataHost(
     return repoPath;
   }
 
-  /**
-   * Refuses, before any decision, a folder whose name would become a name
-   * over 512 characters or an id too long for a remove request to name. The
-   * wire bounds a sent id or name; only the folder-name fallback is unbounded.
-   */
   function assertDerivedValuesFit(
     repository: AddRepository,
     repoPath: string,
@@ -326,20 +282,15 @@ function createW5DaemonWorkspaceMetadataHost(
         ...(input.requireKind !== undefined && {
           requireKind: input.requireKind,
         }),
-        // The wire source, as the desktop's registered command names it.
         source: 'desktop_canopy_client',
         ...boundary(input, call),
       });
-      // Version 1 receipts (PR B's qualification port) saved no workspace.
       return outcome.workspace === undefined
         ? readW5DecidedWorkspace(binding, input.workspaceId)
         : CoreWorkspaceUpdateResultSchema.parse(outcome.workspace);
     },
     async reorder(input, call) {
       if ('workspaceOrder' in input) {
-        // Schema revision 2 (CAN-9912): the sidebar save's whole order. A
-        // named workspace not in the index keeps no slot, as the save it
-        // replaces left it, so only the index itself is addressed.
         await commands(call, {
           admitAddress: () => admitIndex(input.workspaceOrder),
         }).metadata.reorder({
@@ -417,11 +368,6 @@ function createW5DaemonWorkspaceMetadataHost(
             throw unprojectableSelectionPath();
           throw error;
         }
-        // Path-free receipt parameter fingerprint: binds both the opaque
-        // selection and the projected path hash, so a same-key retry with a
-        // different folder refuses as key-reused without placing the raw host
-        // path in receipt parameters (stored outcomes retain host-local
-        // `repoPath` per DQ-7(i) and are projected path-free on the wire).
         reference = `${repository.selection.selectionId}:${pathFingerprint}`;
         resolveRepoPath = (): Promise<string> => {
           assertDerivedValuesFit(repository, repositorySelectionPath);
@@ -430,8 +376,6 @@ function createW5DaemonWorkspaceMetadataHost(
       } else if (options.projectRepositorySelection) {
         const project = repositorySelectionPort();
         let selected: Promise<string> | undefined;
-        // The selection resolves only for a new decision, once across its
-        // stale-file retries, so a keyed retry replays after it expired.
         resolveRepoPath = (): Promise<string> =>
           (selected ??= selectedRepoPath(project, repository));
       } else {
@@ -466,7 +410,6 @@ function createW5DaemonWorkspaceMetadataHost(
         },
         admitManifestRead: (workspaceId, view) => {
           refuseOrganizationOwned(workspaceId, view);
-          // The result carries the removed repository as stored.
           const repository = view.repos.find(({ id }) => id === input.repoId);
           if (repository) deliverableW5Result(projectW5Repository(repository));
         },
@@ -498,27 +441,21 @@ export function createW5HostedMetadata(
       plane: 'core',
       definitions: {
         queries: {},
-        instructions: CORE_WORKSPACE_METADATA_COMMAND_DEFINITIONS,
+        instructions: HOSTED_METADATA_DEFINITIONS,
         streams: {},
       },
       handlers: {
         queries: {},
-        // The request's abort signal never reaches the decision: once
-        // admitted, a hosted command runs to its decision, as the record
-        // port's commits do.
         instructions: createCoreWorkspaceMetadataHandlers(
           createW5DaemonWorkspaceMetadataHost(binding, options),
         ),
         streams: {},
       },
-      // Revision 2 of `core.workspace.reorder` (the whole-order form) and of
-      // `core.workspace.update` (`requireKind`, CAN-10226).
       schemaRevisions: CORE_WORKSPACE_METADATA_SCHEMA_REVISIONS,
     }),
   };
 }
 
-/** The hosted module alone, for compositions that need no retry counts. */
 export function createW5HostedMetadataModule(
   options: W5HostedMetadataModuleOptions,
 ): RuntimeModule {

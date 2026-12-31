@@ -156,7 +156,6 @@ export function applyTrustedEventMetadata(
         ...tab.inputDelivery,
         rows: tab.inputDelivery.rows.map((row) =>
           row.id === data.canopy_turn_user_message_id &&
-          // A queued row's turn consumed the queue's only copy of the input.
           (row.payload.agentSenderProvenance || row.state === 'queued')
             ? { ...row, state: 'picked-up', revision: row.revision + 1 }
             : row,
@@ -169,8 +168,6 @@ export function applyTrustedEventMetadata(
       if (Object.keys(ends).length > 0) acceptedTab.unacceptedTurnEnds = ends;
       else delete acceptedTab.unacceptedTurnEnds;
     }
-    // The accepted turn's own limit can be committed before its acceptance;
-    // only a notice of an earlier interruption ends (CAN-8555 I3).
     if (
       usageLimitInterruptionEndedByTurn(
         tab.llmProviderUsageLimitBanner?.interruptedTurnId,
@@ -206,7 +203,6 @@ export function applyTrustedEventMetadata(
   return tab;
 }
 
-/** An archive incarnation and cutoff (contracts §5), never a start permit. */
 export function archiveTurnFence(
   tab: PersistedChatTab,
   turn: PersistedChatTurnState | undefined,

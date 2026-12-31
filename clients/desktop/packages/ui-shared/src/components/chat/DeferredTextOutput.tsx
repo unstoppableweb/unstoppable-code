@@ -11,7 +11,6 @@ interface DeferredTextOutputProps {
   text?: string;
   loading: boolean;
   error?: string;
-  /** The raw failure behind `error`, offered through Copy details. */
   details?: string;
   opened: boolean;
   hasPrevious: boolean;
@@ -21,16 +20,10 @@ interface DeferredTextOutputProps {
   onNext: () => void;
   onRetry: () => void;
   onClose: () => void;
-  /** Field-specific copy; tool output keeps the defaults. */
   openLabel?: string;
   loadingLabel?: string;
 }
 
-/**
- * A long output's box with its paging buttons under it. Host-owned reads keep
- * this shared viewer independent of disk/network APIs. It draws the step's
- * output box, so it sits in an opened step's body like any other output.
- */
 export const DeferredTextOutput = memo(function DeferredTextOutput({
   preview,
   text,
@@ -48,9 +41,6 @@ export const DeferredTextOutput = memo(function DeferredTextOutput({
   openLabel = 'View full output',
   loadingLabel = 'Loading output…',
 }: DeferredTextOutputProps): JSX.Element {
-  // Opening, closing and reaching the last page swap or disable the pressed
-  // button, which drops keyboard focus to the page. After a press here, put
-  // focus back on the controls, unless the user has moved it elsewhere.
   const controlsRef = useRef<HTMLDivElement>(null);
   const restoreFocus = useRef(false);
   useEffect(() => {
@@ -62,13 +52,10 @@ export const DeferredTextOutput = memo(function DeferredTextOutput({
       ?.querySelector<HTMLButtonElement>('button:not(:disabled)')
       ?.focus({ preventScroll: true });
   }, [opened, loading, hasPrevious, hasNext]);
-  // An opened step that shows its input too names this box "Output".
   const label = useToolCallBoxLabel();
   const showBox = opened || preview.length > 0;
   return (
     <Stack gap="tight" data-testid="chat-deferred-output">
-      {/* A host that already shows the bounded output passes an empty
-          preview; only the controls render until the full output opens. */}
       {showBox ? (
         <ToolCallBox label={label} dataTestId="chat-tool-output-text">
           {opened ? text : preview}
@@ -99,7 +86,6 @@ export const DeferredTextOutput = memo(function DeferredTextOutput({
               variant="ghost"
               size="compact"
               data-testid="chat-tool-output-previous"
-              // aria-disabled while a page loads keeps focus on the pressed button.
               disabled={!hasPrevious}
               aria-disabled={loading || undefined}
               onClick={onPrevious}
@@ -110,7 +96,6 @@ export const DeferredTextOutput = memo(function DeferredTextOutput({
               variant="ghost"
               size="compact"
               data-testid="chat-tool-output-next"
-              // aria-disabled while a page loads keeps focus on the pressed button.
               disabled={!hasNext}
               aria-disabled={loading || undefined}
               onClick={onNext}
@@ -128,7 +113,6 @@ export const DeferredTextOutput = memo(function DeferredTextOutput({
           </>
         )}
         {loading && (
-          // Said in words, as a running step is, with no spinner.
           <span
             className="px-3 text-xs fg-tertiary"
             role="status"

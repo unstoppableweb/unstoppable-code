@@ -7,15 +7,6 @@ export interface SecurityAuditSummaryProps {
   dataTestId?: string;
 }
 
-/**
- * One-line "Security scan" readout for a marketplace listing: the shared
- * RiskBadge for the rolled-up level plus the Socket alert count when there is
- * one. An `unknown` level means the advisory scan has no result for at least
- * one of the plugin's skills (the service never indexed the repository, or has
- * not covered every skill). That reads as "not available" rather than as a
- * neutral "unknown" badge or as "pending", which would promise a result the
- * service may never produce.
- */
 export function SecurityAuditSummary({
   audit,
   dataTestId,

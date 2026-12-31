@@ -2,17 +2,8 @@ import { useEffect, useState } from 'react';
 import { readDisplayPreferences } from '@/lib/mountReads';
 import { subscribePreferencesUpdated } from '@/lib/preferences-events';
 
-/**
- * The last answer any mount read. A picker mounted later starts from it, so a
- * connected user does not see "Connect Cursor" while the new read is pending.
- */
 let lastKnownAvailable: boolean | undefined;
 
-/**
- * Tri-state availability (installed and on): `undefined` until the first
- * status read settles, so billing readiness never treats a pending read as
- * "not set up". A caller that is not enabled settles `false` straight away.
- */
 export function useCursorChatAvailability(
   enabled: boolean,
 ): boolean | undefined {
@@ -25,8 +16,6 @@ export function useCursorChatAvailability(
     let revision = 0;
     const refresh = (): void => {
       const current = ++revision;
-      // Read the preference first: most users never enable Cursor, and the
-      // runtime status probe touches the filesystem on the main thread.
       void readDisplayPreferences(current === 1 ? 'mount' : 'refresh')
         .then((preferences) =>
           preferences.cursorEnabled

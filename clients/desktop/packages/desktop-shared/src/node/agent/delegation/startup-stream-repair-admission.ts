@@ -1,4 +1,3 @@
-/** One in-flight stream-repair owner for each delegation runs directory. */
 export class StartupStreamRepairAdmissions {
   private readonly pending = new Map<string, Promise<void>>();
 

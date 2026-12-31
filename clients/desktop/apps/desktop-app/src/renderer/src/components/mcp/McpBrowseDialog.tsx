@@ -11,10 +11,6 @@ import {
   type McpDetailEntry,
 } from '@canopy/ui-app/capability';
 
-// ---------------------------------------------------------------------------
-// Curated logo (remote CDN <img> with icon fallback)
-// ---------------------------------------------------------------------------
-
 interface CuratedLogoProps {
   curatedKey?: string;
   logoUrl?: string;
@@ -23,10 +19,6 @@ interface CuratedLogoProps {
   className?: string;
 }
 
-/**
- * Curated entry logo: the shared circular {@link McpServerLogo} with the
- * monogram fallback (entries are identified by name in this dialog).
- */
 function CuratedLogo({
   curatedKey,
   logoUrl,
@@ -48,10 +40,6 @@ function CuratedLogo({
   );
 }
 
-// ---------------------------------------------------------------------------
-// Detail view
-// ---------------------------------------------------------------------------
-
 export interface CuratedDetailProps<
   T extends McpDetailEntry = CuratedMcpServerEntry,
 > extends Pick<
@@ -67,14 +55,11 @@ export interface CuratedDetailProps<
   | 'availability'
 > {
   entry: T;
-  /** Installed server id when this curated entry is already added, else null. */
   installedServerId: string | null;
   onAdd?: (entry: T) => void;
-  /** Open the installed server's configuration editor. */
   onConfigure?: () => void;
   actions?: ReactNode;
   connectionContent?: ReactNode;
-  /** Other ways to reach the service, after this entry's own route. */
   routes?: CuratedMcpDetailRoutes;
   toolsRevision?: number;
   statusContent?: ReactNode;
@@ -82,12 +67,6 @@ export interface CuratedDetailProps<
   flush?: boolean;
 }
 
-/**
- * Read-only detail for one curated MCP catalog entry, with the Add affordance
- * the caller wires to `McpServerDialog`. Exported so the Plugins discovery
- * detail wrapper renders the same surface as the browse dialog instead of
- * forking it (API-2153, design section 4).
- */
 export function CuratedDetail<T extends McpDetailEntry>({
   entry,
   installedServerId,
@@ -102,10 +81,6 @@ export function CuratedDetail<T extends McpDetailEntry>({
   flush,
   ...layoutSlots
 }: CuratedDetailProps<T>): JSX.Element {
-  // Discovered tools are INSTALLED-ONLY: the catalog carries none, and
-  // discovery needs a live endpoint + the user's credentials that do not exist
-  // before the server is added. `null` = not installed (section omitted);
-  // an array (possibly empty) = installed and resolved.
   const providerOnly = curatedMcpProviderOnly(entry);
   const [tools, setTools] = useState<string[] | null>(null);
   const [toolsLoading, setToolsLoading] = useState(false);

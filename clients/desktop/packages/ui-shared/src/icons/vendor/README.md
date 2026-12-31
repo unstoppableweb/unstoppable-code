@@ -15,6 +15,14 @@ step with the generated module. Do not edit these files by hand.
 | `octicons/`     | [@primer/octicons](https://www.npmjs.com/package/@primer/octicons) `build/svg/<name>-24.svg`                                                                    | `19.40.0`                                         | MIT, `octicons/LICENSE`                       |
 | `lucide-next/`  | [lucide-icons/lucide](https://github.com/lucide-icons/lucide), `lucide-static` raw `icons/<name>.svg`, for glyphs newer than the `lucide/` pin (Bot mode icons) | `1.91.0`                                          | ISC, `lucide-next/LICENSE`                    |
 
+## Central
+
+The Resources process icons and the grouped provider icon in
+[CanopyGlyphs.tsx](../CanopyGlyphs.tsx) come from the local Iconists package
+`@central-icons-react/round-outlined-radius-3-stroke-2` version 1.2.3.
+The [manifest](../icon-manifest.json) records the original icon names.
+See the [Iconists license](central/LICENSE).
+
 ## Lucide
 
 The app UI uses Lucide 1.59.0. SVGs are stored byte-for-byte from the pinned
@@ -97,6 +105,20 @@ and LobeHub marks. Octicons are © GitHub, Inc., licensed under the MIT License.
 The Git logo (`simple-icons/git.svg`) is by Jason Long and is licensed under
 the [Creative Commons Attribution 3.0 Unported License](https://creativecommons.org/licenses/by/3.0/).
 Source: [git-scm.com/downloads/logos](https://git-scm.com/downloads/logos).
+
+## Marks kept in source
+
+These marks are not in the manifest. A third-party licence is in the header of
+the file itself.
+
+| File                            | Source                                                                                                                     |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `../LinkedInLogo.tsx`           | simple-icons 11.0.0, CC0-1.0. Later releases removed the mark                                                              |
+| `../LiteLLMLogo.tsx`            | BerriAI/litellm, MIT                                                                                                       |
+| `../RequestyLogo.tsx`           | requestyai/n8n-requesty, MIT                                                                                               |
+| `../IbmBobLogo.tsx`             | IBM's own icon, `https://bob.ibm.com/icon.svg`, retrieved 2026-12-03                                                       |
+| `../FolderDropIllustration.tsx` | The back is adapted from Central `IconFolder1`                                                                             |
+| `../../lib/mcp-brand-logos.ts`  | Design-provided marks, plus glyphs from SVGL, Simple Icons, Iconify (`thesvg`, `vscode-icons`) and the vendors' own assets |
 
 ## Trademarks
 

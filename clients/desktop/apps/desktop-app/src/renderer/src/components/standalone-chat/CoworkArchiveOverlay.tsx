@@ -1,17 +1,5 @@
-/**
- * Archive surfaces for cowork / App Advisor, shown as an overlay ABOVE the
- * panel grid so grid content (Slate composers, terminals) never unmounts
- * while browsing: the retained-container viewer, the legacy archived-chat
- * viewer (driven by the standalone store's `archiveOverlayChatId`), and the
- * workspace-scoped "Archived and deleted" overview page, in that precedence.
- * Extracted from `StandaloneChatPage` so the Cowork page and the App Advisor
- * workspace surface share one implementation.
- *
- * Stacking: `z-30` — above chat grid/composer surfaces by paint order in the
- * same stacking context, while staying below semantic app overlay tiers.
- */
 import { Surface } from '@canopy/ui-shared/components';
-import { useCallback, useEffect, type JSX } from 'react';
+import { useCallback, useEffect, type JSX, type ReactNode } from 'react';
 import {
   Button,
   DelayedLoadingPlaceholder,
@@ -38,7 +26,6 @@ const SUMMARY_LOADING = '__loading__';
 
 const SAMPLE_ARCHIVE_TIME = '2026-01-01T12:00:00.000Z';
 
-/** A plain archive the loading skeleton lays out in the viewer. */
 const SAMPLE_ARCHIVE_META: StandaloneChatMeta = {
   id: 'archive-skeleton',
   title: 'Fix the flaky checkout test',
@@ -51,24 +38,14 @@ const SAMPLE_ARCHIVE_SUMMARY =
   'The retry test raced the payment stub. It now waits on the settled event instead of a fixed timeout, and the suite passes.';
 
 export interface CoworkArchiveOverlayProps {
-  /**
-   * Which mount owns this overlay: the cowork chat page or the App Advisor
-   * workspace surface (popout). Determines which work-entry containers this
-   * instance renders so both surfaces can be mounted simultaneously.
-   */
   surface?: CoworkArchiveOverlaySurface;
+  leading?: ReactNode;
 }
 
 export function CoworkArchiveOverlay({
   surface = 'cowork',
+  leading,
 }: CoworkArchiveOverlayProps = {}): JSX.Element | null {
-  // Archived work-entry container viewer (Archive & Retention). Takes
-  // precedence over the legacy single-chat archive when open for this
-  // surface; worktree-kind containers render in WorktreeManager instead.
-  // Gate on the OWNING WORKSPACE (synchronously known), never on the loaded
-  // summary: waiting for summaries delays the open, and a consumed summary
-  // mid-restore would drop the overlay early and flash the underlying grid.
-  // The app-advisor surface shows the shown Bot's archive (BOTS-09).
   const shownBotProjectId = useActiveBotProjectId();
   const archivedEntryViewer = useArchivedContainersStore(
     useShallow((s) =>
@@ -81,8 +58,6 @@ export function CoworkArchiveOverlay({
   const closeArchivedOverview = useArchivedContainersStore(
     (s) => s.closeOverview,
   );
-  // Overview page for this surface's workspaces; same ownership gate as the
-  // container viewer above.
   const archivedOverviewWorkspaceId = useArchivedContainersStore((s) =>
     selectArchivedOverviewWorkspaceForSurface(
       s.overview,
@@ -98,9 +73,6 @@ export function CoworkArchiveOverlay({
   const activeChatProjectId = useStandaloneChatStore(
     (s) => s.activeChatProjectId,
   );
-  // Legacy archived metas are no longer part of the live entry list; read the
-  // lazily loaded legacy slice (loaded by the sidebar on expand and again here
-  // as a fallback for direct opens, e.g. ForkedFromLink).
   const legacyArchivedLoaded = useStandaloneChatStore(
     (s) => s.legacyArchivedByProject[s.activeChatProjectId] !== undefined,
   );
@@ -124,9 +96,7 @@ export function CoworkArchiveOverlay({
   const overlayOpen = archiveOverlayChatId !== null;
   useEffect(() => {
     if (overlayOpen && !legacyArchivedLoaded) {
-      void loadLegacyArchivedChats(activeChatProjectId).catch(() => {
-        // Meta lookup is best-effort; the viewer falls back to the snapshot.
-      });
+      void loadLegacyArchivedChats(activeChatProjectId).catch(() => {});
     }
   }, [
     overlayOpen,
@@ -147,15 +117,8 @@ export function CoworkArchiveOverlay({
         className="absolute inset-0 z-30 flex flex-col"
         data-testid="cowork-archive-overlay"
       >
-        {surface === 'app-advisor' && (
-          // The viewer covers the popout's tab strip.
-          // reserve its 43px titlebar row (window-drag region + the strip the
-          // persistent AppAdvisorTitlebarCorner controls sit over when the
-          // nav is collapsed) so the viewer header stays clear of window
-          // chrome.
-          <div className="electron-drag h-10.75 shrink-0" />
-        )}
         <ArchivedContainerView
+          leading={leading}
           workspaceId={archivedEntryViewer.workspaceId}
           containerId={archivedEntryViewer.containerId}
           onClose={closeArchivedViewerToOverview}
@@ -175,24 +138,19 @@ export function CoworkArchiveOverlay({
         className="absolute inset-0 z-30 flex flex-col"
         data-testid="cowork-archive-overlay"
       >
-        {surface === 'app-advisor' && (
-          <div className="electron-drag h-10.75 shrink-0" />
-        )}
         {isWebCoreScope(archivedOverviewWorkspaceId) ? (
-          // A cloud project's archive is the web core's (CAN-6511).
           <CloudArchivedTasksPage
             projectId={archivedOverviewWorkspaceId}
             onClose={closeArchivedOverview}
           />
         ) : surface === 'app-advisor' ? (
           <ArchivedContainersOverviewPage
+            leading={leading}
             workspaceId={archivedOverviewWorkspaceId}
             surface={surface}
             onClose={closeArchivedOverview}
           />
         ) : (
-          // A chat project's More page is the code projects' one: its
-          // earlier, archived and deleted chats in one place.
           <MoreWorktreesOverviewPage
             key={archivedOverviewWorkspaceId}
             workspaceId={archivedOverviewWorkspaceId}

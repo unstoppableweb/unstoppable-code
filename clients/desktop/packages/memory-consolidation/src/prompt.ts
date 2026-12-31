@@ -36,12 +36,6 @@ function formatInputOmission(
   return `${omission.fileCount} ${label} ${fileNoun} (${kilobytes} KB) omitted this run due to input budget; ${pronoun} on disk`;
 }
 
-/**
- * Asks for a compacted index when the generated one is over its limits. The
- * helper sees only what it produced, so it may add new topics but must return
- * every topic from that answer it keeps, and must not rewrite topics it was
- * not given.
- */
 export function buildCompactionPrompt(
   output: ConsolidationOutput,
   existingTopicFilenames: string[],
@@ -72,9 +66,6 @@ export function buildCompactionPrompt(
   ].join('\n');
 }
 
-// Reserve an independent share for orphans so repeated missing references
-// cannot crowd them out. The envelope fits in the remaining 512 bytes; costs
-// include UTF-8 JSON escaping and separators, rather than raw name lengths.
 interface LinkHealthPromptProjection {
   unresolvedLinks: Array<{ source: string; target: string }>;
   orphanTopics: string[];
@@ -115,8 +106,6 @@ export function projectLinkHealth(
     orphanTopics.push(name);
     orphanBytes += cost;
   }
-  // This is only a prompt projection. Keep the complete health/retry data on
-  // input so the runner repairs the whole tree and measures every occurrence.
   return {
     unresolvedLinks,
     orphanTopics,
@@ -164,8 +153,6 @@ function usefulnessEntry(file: ConsolidationInputFile): {
     : null;
 }
 
-// Each array entry is indented two more spaces per line inside its section
-// and followed by a ",\n" separator. Charging four overestimates on purpose.
 function arrayEntryTokens(value: unknown): number {
   const serialized = JSON.stringify(value, null, 2);
   return (
@@ -174,11 +161,6 @@ function arrayEntryTokens(value: unknown): number {
   );
 }
 
-/**
- * What one selected file adds to the consolidation prompt, in estimated
- * tokens (CAN-10328): its own entry, plus the retention and usefulness rows
- * topics and inbox notes carry.
- */
 export function consolidationFileTokens(
   file: ConsolidationInputFile,
   section: 'topic' | 'inbox' | 'import',
@@ -192,14 +174,8 @@ export function consolidationFileTokens(
   );
 }
 
-// Room for the omission lines and the usefulness heading, which the base
-// estimate leaves out because they depend on the selection.
 const PROMPT_SELECTION_SLACK_TOKENS = 512;
 
-/**
- * The estimated tokens of a consolidation prompt with no topics, notes or
- * imports selected: the instructions, MEMORY.md and the link health.
- */
 export function consolidationPromptBaseTokens(
   input: ConsolidationInput,
 ): number {

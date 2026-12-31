@@ -14,7 +14,6 @@ import { WatchingIcon, TrashIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { DrawerRow } from './DrawerRow';
 
-/** A subscribing chat's watcher, projected by its host without execution state. */
 export interface BackgroundTrayWatcher {
   readonly id: string;
   readonly name: string;

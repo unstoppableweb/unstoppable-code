@@ -1,16 +1,5 @@
 #!/usr/bin/env node
 
-/**
- * Standalone daemon idle/shutdown population (macOS). Each launch gets a fresh
- * disposable data root, a leased client renewing at desktop's 15 s cadence,
- * a declared warm-up, one idle window and one stop; see
- * docs/desktop-app-performance.md#daemon-idle-and-shutdown-populations-can-4608.
- *
- * Usage: node --import tsx daemon-idle-shutdown-run.mjs [--executable <path>]
- *   [--arm standalone|product-on|flag-off] [--stop signal|idle-grace]
- *   [--cycles <n>] [--output <path>]
- */
-
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -57,7 +46,6 @@ const { values } = parseArgs({
     output: { type: 'string' },
   },
 });
-// Validated before the output path is built or cleared.
 if (!POPULATION_ARMS.includes(values.arm))
   throw new Error(`--arm must be one of ${POPULATION_ARMS.join(', ')}`);
 if (!STOP_MODES.includes(values.stop))
@@ -75,7 +63,6 @@ const output = path.resolve(
 );
 if (values.output === undefined && path.dirname(output) !== outputDirectory)
   throw new Error(`Default output escapes ${outputDirectory}: ${output}`);
-// An aborted run must not leave an earlier run's result at this path.
 rmSync(output, { force: true });
 const executable = path.resolve(
   values.executable ??
@@ -87,13 +74,11 @@ if (native.unavailable) throw new Error(native.unavailable);
 const network = await createNetworkResourceReader({ resourceReader: native });
 statSync(executable);
 
-/** Without `GIT_*`, so a run from a Git hook never targets this checkout. */
 const environment = Object.fromEntries(
   Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')),
 );
 
 function createDataRoot() {
-  // Native: the daemon compares against the native realpath.
   const dataRoot = realpathSync.native(
     mkdtempSync(path.join(tmpdir(), 'daemon-idle-')),
   );
@@ -101,17 +86,10 @@ function createDataRoot() {
   return dataRoot;
 }
 
-/**
- * Deliberate exception to apps/desktop-app AGENTS.md's central binary lookup
- * and enhanced environment rule: like scripts/smoke-core-daemon.mjs, the
- * standalone population measures the built artifact itself under a controlled
- * environment, not the desktop launch path. Product arms launch nothing: their build-default collector is not implemented.
- */
 function spawnDaemon(dataRoot) {
   return spawn(executable, ['--data-root', dataRoot, '--runtime-mode', 'dev'], {
     env: environment,
     stdio: ['ignore', 'inherit', 'inherit'],
-    // Own process group, so late group members stay attributable after exit.
     detached: true,
   });
 }
@@ -152,7 +130,6 @@ async function attach(descriptor, dataRoot) {
       throw new Error(`Daemon is ${health.runtime.state}, not ready.`);
     const lease = createCanopyClientLease({
       client: counted,
-      // A reconnect would change the measured connection; fail the trial instead.
       attach: () =>
         Promise.reject(new Error('Reconnect is outside this measurement.')),
       identity: {
@@ -193,8 +170,6 @@ const context = await collectContext({
   ],
   options: { brand: brand.id, renewalIntervalMs: RENEWAL_INTERVAL_MS },
 });
-// Each daemon runs in its own process group, so it never sees the terminal's
-// SIGINT; default termination here would strand it and its data root.
 const interruption = interruptOnSignals();
 const artifact = await runIdleShutdownPopulation(
   {

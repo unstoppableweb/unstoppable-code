@@ -41,10 +41,6 @@ export interface W5PluginDefaultsSave extends W5BoundaryOptions {
   readonly workspaceId: string;
   readonly defaultPluginSelections: CoreWorkspacePluginSelections;
   readonly pluginDefaultsPreimage: string;
-  /**
-   * The account main is signed in as (CAN-10590): legacy account refs in the
-   * selections are resolved from that account's list. Absent, none are.
-   */
   readonly expectedCloudAccountId?: string;
 }
 
@@ -55,20 +51,9 @@ export interface W5PluginDefaultsHost extends W5WorkspaceCommandHost<'workspace_
   >;
   readonly storage: Pick<W5WorkspaceCommandStorage, 'manifest'>;
   readonly normalizeSelections: (value: unknown) => unknown;
-  /** Absent, legacy account refs are saved as they came (CAN-10590). */
   readonly accountMcpRefs?: W5AccountMcpRefs;
 }
 
-/**
- * One manifest decision, with its receipt in the same commit. Main has
- * normalized legacy chats against exactly the preimage it sends. Every
- * stale-file retry rechecks that preimage; a concurrent edit is refused,
- * never applied against defaults those chats did not normalize under.
- * With the caller's account, legacy account refs are resolved from its list
- * under the reservation, before the commit (CAN-10590): the keyed parameters
- * stay the selections as sent, so a same-key retry replays whatever the list
- * answers then.
- */
 export function createW5PluginDefaultsCommand(
   host: W5PluginDefaultsHost,
 ): (
@@ -129,12 +114,6 @@ export function createW5PluginDefaultsCommand(
   };
 }
 
-/**
- * Main normalized the project's chats against exactly this manifest
- * (CAN-9912). Every stale-file retry rechecks it; a concurrent edit is
- * refused, never applied against defaults those chats did not normalize
- * under.
- */
 function checkPreimage(raw: string, preimage: string): void {
   if (fingerprintW5File(raw) !== preimage)
     throw new CanopyOperationError({
@@ -173,12 +152,6 @@ function refuseReadOnly(workspaceId: string): void {
     );
 }
 
-/**
- * One decision over a manifest's plugin defaults, with its receipt in the
- * same commit: `decide` runs under the manifest's serialization, after the
- * preimage check, and returns the result plus the document to write (null
- * writes nothing).
- */
 function createW5PluginsDecision<Source extends string>(
   host: Omit<W5PluginDefaultsHost, 'decision' | 'normalizeSelections'> & {
     readonly decision: W5WorkspaceCommandHost<Source>['decision'];
@@ -189,16 +162,10 @@ function createW5PluginsDecision<Source extends string>(
     readonly pluginDefaultsPreimage: string;
     readonly source: Source;
     readonly parameters: unknown;
-    /** Runs in the commit queue right before the decision is submitted. */
     readonly beforeDecision?: () => void;
-    /**
-     * Under the reservation, before the commit and its locks; a replay never
-     * runs it, a stale-file retry runs it again.
-     */
     readonly reservedAdmit?: () => Promise<void>;
   },
   decide: (previous: Extract<ManifestRead, { authority: 'ok' }>) => {
-    /** Parsed as the result schema before it is saved. */
     readonly result: unknown;
     readonly document: Record<string, unknown> | null;
   },
@@ -216,8 +183,6 @@ function createW5PluginsDecision<Source extends string>(
         operation: 'core.workspace.plugins.update',
         source: request.source,
         idempotencyKey: request.idempotencyKey,
-        // The preimage, like expectedRevision, is an admission precondition,
-        // not intent: a same-key retry replays before rechecking either.
         parameters: () => request.parameters,
         storage: [host.storage.manifest],
         ...(request.reservedAdmit && { reservedAdmit: request.reservedAdmit }),
@@ -266,7 +231,6 @@ type RecommendedChange = Extract<
   { kind: 'selectRecommended' }
 >;
 
-/** Merge only the selected refs and opt-out delta in one fenced manifest decision. */
 export function createW5RecommendedPluginsCommand(
   host: Omit<W5PluginDefaultsHost, 'decision'> &
     Pick<W5WorkspaceCommandHost<'recommended_plugins'>, 'decision'>,
@@ -359,8 +323,6 @@ export function createW5RecommendedPluginsCommand(
         const recommendedPluginOptOutKeys = [...keys].sort();
         const defaultPluginSelections = { ...EMPTY_DEFAULTS, ...selections };
         const next = { ...document, defaultPluginSelections };
-        // Main's write maps the exclusions' legacy account refs as well, so
-        // they keep matching the defaults they turn off.
         const exclusions = normalizePluginSelectionTombstones(
           document.disabledGlobalPluginSelections,
         );
@@ -401,17 +363,7 @@ export interface W5PluginMcpAccountAdd extends W5BoundaryOptions {
     readonly projectId?: string;
   };
   readonly pluginDefaultsPreimage: string;
-  /**
-   * The account main is signed in as (CAN-10590): legacy account refs in the
-   * stored defaults are resolved from that account's list before deciding.
-   * Absent, such a project is skipped as `unresolvedSelection`.
-   */
   readonly expectedCloudAccountId?: string;
-  /**
-   * Aborted when the caller's connection closes. Main holds its signed-in
-   * account fence only while the call is open, so a decision still queued
-   * then writes nothing (CAN-9911).
-   */
   readonly signal?: AbortSignal;
 }
 
@@ -420,13 +372,6 @@ export type W5PluginMcpAccountHost = Omit<
   'decision' | 'normalizeSelections'
 > &
   Pick<W5WorkspaceCommandHost<'recommended_connectors'>, 'decision'> & {
-    /**
-     * Electron main's manifest read (`normalizeWorkspaceConfig`): the
-     * canonical owner and the normalized, owned default selections main's
-     * in-process add decided on. It maps no legacy account ref: with the
-     * caller's account, `accountMcpRefs` does (CAN-10590); an older app
-     * resolves the ones it can before it sends (CAN-9911).
-     */
     readonly normalizeConfig: (manifest: WorkspaceManifestRead) => {
       readonly authority: string;
       readonly config: {
@@ -437,17 +382,9 @@ export type W5PluginMcpAccountHost = Omit<
         readonly mcpScopeFills?: unknown;
       };
     };
-    /** Absent, legacy account refs stay unresolved (CAN-10590). */
     readonly accountMcpRefs?: W5AccountMcpRefs;
   };
 
-/**
- * Why an add writes nothing, as Electron main's `skipsAddMcpAccount` decides
- * for its in-process host: the project is no longer the organization project
- * read, or (with `onlyIfNoneSelected`) already picks one of the person's
- * accounts of the server or holds a legacy `account:<connectionId>` ref that
- * may be one.
- */
 function mcpAccountAddSkip(
   selections: { readonly mcpServerRefs?: readonly McpAccountSelectionRef[] },
   owner: unknown,
@@ -480,7 +417,6 @@ function mcpAccountAddSkip(
     : null;
 }
 
-/** Electron main's empty defaults (`normalizeDefaultPluginSelections`). */
 const EMPTY_DEFAULTS = {
   collectionIds: [],
   skillRefs: [],
@@ -489,21 +425,6 @@ const EMPTY_DEFAULTS = {
   mcpHttpAuthPreferences: [],
 };
 
-/**
- * `addMcpAccount` (CAN-9911): adds one of the person's accounts of a
- * connector to the project's defaults and drops their other accounts of it,
- * with main's three skips (the project changed owner, already picks one of
- * their accounts, or holds an unresolved legacy account ref). Main has
- * normalized the project's chats against the preimage it sends. Only the MCP
- * refs change; every other stored field is kept as it is.
- *
- * With the caller's account (CAN-10590), an unlocked read under the
- * reservation finds stored legacy account refs, and the account's list is
- * read once, outside the commit's locks. The decision then maps the locked
- * read's refs with it, before its skips, and writes the mapped defaults with
- * the account added. Without the list, or with a legacy ref the unlocked
- * read did not see, the add is still skipped as `unresolvedSelection`.
- */
 export function createW5PluginMcpAccountCommand(
   host: W5PluginMcpAccountHost,
 ): (
@@ -538,8 +459,6 @@ export function createW5PluginMcpAccountCommand(
         }),
         pluginDefaultsPreimage: request.pluginDefaultsPreimage,
         source: 'recommended_connectors',
-        // Main's fence is held only while the call is open: checked in the
-        // commit queue, right before the decision is submitted.
         beforeDecision: () => {
           if (request.signal?.aborted)
             throw new CanopyOperationError({
@@ -548,7 +467,6 @@ export function createW5PluginMcpAccountCommand(
               retry: { kind: 'never' },
             });
         },
-        // Main's keyed parameters for the same change.
         parameters: { workspaceId, change },
         reservedAdmit: async () => {
           mapper = null;
@@ -557,7 +475,6 @@ export function createW5PluginMcpAccountCommand(
             !request.expectedCloudAccountId?.trim()
           )
             return;
-          // The decision's own locked read refuses what this one can't read.
           const involved = await host.manifest.read(workspaceId).then(
             (unlocked) => {
               if (unlocked.authority !== 'ok') return false;
@@ -599,7 +516,6 @@ export function createW5PluginMcpAccountCommand(
         );
         if (next === current)
           return { result: { workspaceId, written: false }, document: null };
-        // As main's write: the normalized selections and the fills they own.
         const rest = { ...previous.document };
         delete rest.mcpScopeFills;
         return {

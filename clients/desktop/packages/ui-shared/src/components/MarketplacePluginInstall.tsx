@@ -5,19 +5,6 @@ import { Button } from '../primitives/Button';
 import { Tooltip } from '../primitives/Tooltip';
 import { RefreshSpinner } from './RefreshSpinner';
 
-// ---------------------------------------------------------------------------
-// Portable marketplace install presentation, moved out of the desktop
-// renderer (apps/desktop-app/.../pages/MarketplacePluginInstall.tsx, which is
-// now a re-export shim) for reuse by the portal Plugins section — see
-// docs/planning/2026-08-27-portal-plugins-section/design.md.
-//
-// These three components were already pure and callback-driven: no IPC, no
-// stores, no `window.*`. The only host coupling was the desktop's
-// `IconTooltip`, itself a pass-through wrapper over this package's `Tooltip`
-// with the same `label`/`className`/`children` props, so importing `Tooltip`
-// directly here renders identically to the previous desktop output.
-// ---------------------------------------------------------------------------
-
 interface MissingPluginsBadgeProps {
   count: number;
   testId?: string;
@@ -41,10 +28,6 @@ interface BulkInstallButtonProps {
   onClick: () => void;
 }
 
-/**
- * Warning-colored "[download] N" badge shown on a marketplace row when some of
- * its plugins still need installing. Renders nothing when count is 0.
- */
 export function MissingPluginsBadge({
   count,
   testId,
@@ -63,14 +46,6 @@ export function MissingPluginsBadge({
   );
 }
 
-/**
- * Per-plugin install status cell for the marketplace plugins modal.
- *
- * - installing → the install button, busy, with a spinner
- * - needsInstall + error → destructive retry button (message in tooltip)
- * - needsInstall → warning install button
- * - otherwise (installed external or inline) → green check
- */
 export function PluginInstallStatusCell({
   pluginName,
   needsInstall,
@@ -80,9 +55,6 @@ export function PluginInstallStatusCell({
   onInstall,
 }: PluginInstallStatusCellProps): JSX.Element {
   if (needsInstall || installing) {
-    // One button for both states, so focus stays on it while the install runs.
-    // The label is an install failure, which can quote paths and command
-    // output: replay blocks the tooltip.
     return (
       <Tooltip
         label={error}
@@ -135,11 +107,6 @@ export function PluginInstallStatusCell({
   );
 }
 
-/**
- * Header action that installs every plugin in the marketplace that still needs
- * installing, plus an inline summary after a run. Renders nothing when there is
- * nothing to install and no summary to show.
- */
 export function BulkInstallButton({
   disabled = false,
   missingCount,

@@ -26,7 +26,6 @@ import {
 } from './daemon-binding';
 import { w5DaemonReceiptCaller } from './receipt-caller';
 
-/** The daemon-hosted branch rename operation (CAN-3820). */
 export const W5_HOSTED_BRANCH_RENAME_OPERATIONS: readonly string[] = [
   'core.worktree.branch.rename',
 ];
@@ -34,7 +33,6 @@ export const W5_HOSTED_BRANCH_RENAME_OPERATIONS: readonly string[] = [
 const INDEX_UNAVAILABLE_MESSAGE =
   "Couldn't update this project because the project list couldn't be read. Try again.";
 
-/** The workspace once in a readable index (CAN-3820; repair, CAN-10303). */
 export async function admitW5Workspace(
   binding: W5DaemonMetadataBinding,
   workspaceId: string,
@@ -90,10 +88,6 @@ async function admitWorktree(
     );
 }
 
-/**
- * A narrow git host for branch rename: renames the current branch of the
- * worktree checkout identified by `scope`. Errors propagate as-is.
- */
 export interface W5BranchRenameGitHost {
   rename(
     scope: WorkerGitCheckoutScope,
@@ -104,23 +98,12 @@ export interface W5BranchRenameGitHost {
 }
 
 export interface W5HostedBranchRenameModuleOptions extends W5DaemonMetadataBindingOptions {
-  /**
-   * The daemon's instruction guard (the owner's mutation fence). The graph
-   * guards only forwarded worker instructions, so this core-plane write runs
-   * it itself, when a new key is admitted, and releases it once settled.
-   */
   readonly guard?: RuntimeInstructionGuard;
-  /** The git branch write host, injected from daemon composition (CAN-3820). */
   readonly branchRenameGit: W5BranchRenameGitHost;
 }
 
 const BRANCH_RENAME = 'core.worktree.branch.rename';
 
-/**
- * Runs one guarded W5 branch rename: workspace/worktree admission, mutation
- * fence (`core.worktree.branch.rename`), Git rename (with optional
- * `expectedBranch` compare-and-swap precondition), and durable W5 recording.
- */
 export async function runGuardedW5BranchRename(
   options: Pick<W5HostedBranchRenameModuleOptions, 'guard' | 'branchRenameGit'>,
   binding: W5DaemonMetadataBinding,
@@ -148,8 +131,6 @@ export async function runGuardedW5BranchRename(
         if (release) releases.push(release);
       },
       async () => {
-        // Convert git refusals to lifecycle refusals so they survive
-        // the wire (worker codes fail the operation's error schema).
         try {
           await options.branchRenameGit.rename(
             {
@@ -228,7 +209,6 @@ export async function runGuardedW5BranchRename(
   }
 }
 
-/** `core.worktree.branch.rename` on the daemon's W5 host (CAN-3820). */
 export function createW5HostedBranchRenameModule(
   options: W5HostedBranchRenameModuleOptions,
 ): RuntimeModule {

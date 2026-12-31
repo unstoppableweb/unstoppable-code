@@ -14,13 +14,6 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useGitHubStore } from '@/stores/githubStore';
 import { useProjectsStore } from '@/stores/projectsStore';
 
-/**
- * The desktop host of the shared cloud project setup panel (CAN-5192), shown
- * in the Add project dialog's Personal "From your other computers" option.
- * Main owns the catalog, the repositories and the setup; this component only
- * carries the user's choices to it and its progress back.
- */
-
 interface AddCloudProjectSetupProps {
   readonly enabled: boolean;
   readonly cancel: () => void;
@@ -48,11 +41,6 @@ function listState(
     : { kind: 'unavailable', reason: catalog.reason };
 }
 
-/**
- * The repositories the panel shows as kept, in its own order: the ones the
- * user selected, plus the project root, which is always cloned and has no
- * row to deselect.
- */
 function repositoryIds(choosing: Choosing): string[] {
   const kept = new Set(choosing.selectedIds);
   return choosing.repositories
@@ -98,7 +86,6 @@ export function AddCloudProjectSetup({
   const onOpen = useCallback((): void => setOpened(true), []);
   const generation = useRef(0);
 
-  // Ignore late catalog and setup responses after closing Browse or opting out.
   const invalidateRequests = useCallback((): void => {
     generation.current++;
   }, []);
@@ -109,7 +96,6 @@ export function AddCloudProjectSetup({
       const catalog = await window.api.cloudProjects.setupCatalog();
       if (generation.current === request) setList(listState(catalog));
     } catch (cause) {
-      // The panel shows the failure in place; record it for diagnostics.
       reportClientAppError(cause, {
         surface: 'inline',
       });
@@ -210,8 +196,6 @@ export function AddCloudProjectSetup({
 
   const start = async (): Promise<void> => {
     if (choosing === null || choosing.destinationRoot === null || busy) return;
-    // The panel turns Set up off with nothing kept; main would refuse the
-    // empty selection anyway, so never send it.
     if (repositoryIds(choosing).length === 0) {
       setError('invalid-selection');
       return;

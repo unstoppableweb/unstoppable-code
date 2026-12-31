@@ -1,10 +1,3 @@
-/**
- * The Linux app-owned writer inspection (CAN-6899), synchronous so it can run
- * on a worker thread: one walk of the app's process tree costs thousands of
- * /proc reads, which a loaded main thread could not finish in time. No
- * Electron or app imports; the worker and tests load it directly.
- */
-
 export interface SyncLinuxProcFs {
   readFile(path: string): string;
   readlink(path: string): string;
@@ -17,12 +10,9 @@ export interface CapturedLinuxOwner {
 }
 
 export interface LinuxWriterInspectionInput {
-  /** The app's main process, whose tree is inspected. */
   rootPid: number;
   worktreePaths: readonly string[];
-  /** Owners captured by earlier inspections of this worktree. */
   owners: ReadonlyArray<readonly [number, CapturedLinuxOwner]>;
-  /** Time the inspection may take before it refuses as incomplete. */
   budgetMs: number;
 }
 
@@ -34,14 +24,9 @@ export type LinuxWriterInspectionResult =
     }
   | {
       readonly ok: false;
-      /** `incomplete`: nothing is proved. `error`: a /proc read failed. */
       readonly reason: 'incomplete' | 'error';
       readonly message: string;
       readonly code?: string;
-      /**
-       * Owners as far as the walk got: a writer seen before the failure stays
-       * tracked if it is reparented before the retry.
-       */
       readonly owners?: Array<[number, CapturedLinuxOwner]>;
     };
 
@@ -89,13 +74,10 @@ function readIdentity(
     .slice(stat.lastIndexOf(')') + 2)
     .trim()
     .split(/\s+/);
-  // A process can become a zombie between reading stat and opening fd. Linux
-  // may deny fd inspection then, but an exited process has no writable handles.
   if (fields[0] === 'Z' || fields[0] === 'X') return undefined;
   return fields[19];
 }
 
-/** Inspect only this app's process tree; unreadable unrelated terminals are not owners. */
 export function inspectLinuxWritersSync(
   input: LinuxWriterInspectionInput,
   procFs: SyncLinuxProcFs,
@@ -139,7 +121,6 @@ function walk(
     worktreeRelated: boolean;
     identity?: string;
   }> = [{ pid: rootPid, worktreeRelated: false }];
-  // Retain birth identities across reparenting without adopting reused PIDs.
   for (const [pid, owner] of owners) {
     checkDeadline();
     try {
@@ -166,7 +147,6 @@ function walk(
     checkDeadline();
     const root = `/proc/${pid}`;
     let inspectionFailure: Error | undefined;
-    // A denied cwd must not hide readable argv, handles, or terminal ancestry.
     const readEvidence = <T>(read: () => T): T | undefined => {
       try {
         return readProc(read);
@@ -179,7 +159,6 @@ function walk(
     };
     const identity = readEvidence(() => readIdentity(pid, procFs));
     if (identity === undefined && inspectionFailure === undefined) continue;
-    // A captured PID may be reused between the seed read and this inspection.
     if (candidate.identity !== undefined && identity !== candidate.identity) {
       if (inspectionFailure && (candidate.worktreeRelated || pid === rootPid))
         throw inspectionFailure;
@@ -247,7 +226,6 @@ function walk(
         throw error;
       continue;
     }
-    // Do not retain descriptors or child PIDs read from a recycled process.
     if (
       finalIdentity === undefined ||
       (identity !== undefined && finalIdentity !== identity)
@@ -258,7 +236,6 @@ function walk(
     for (const child of childrenToInspect)
       pending.push({
         pid: child,
-        // Main owns many worktrees. Its open files never implicate every PTY.
         worktreeRelated: pid !== rootPid && worktreeRelated,
       });
     if (writing) {

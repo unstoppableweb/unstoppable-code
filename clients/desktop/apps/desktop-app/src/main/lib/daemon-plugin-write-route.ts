@@ -44,24 +44,6 @@ import { getDataDir, isSameDataRoot } from './paths';
 import { pluginWriteOutageError } from '../plugins/plugin-write-outage';
 import { syncDaemonCatalogToken } from '../plugins/plugin-catalog-store';
 
-/**
- * Electron main's `core.catalog.*` plugin/marketplace write route (CAN-3166 S9).
- * Routes all 12 write instructions, and the catalog install alias (CAN-9911
- * I3), on macOS, Linux, and Windows over main's proven
- * peer (`core.catalog.pluginWrite.local`).
- * Session setup failures, another data folder and expired leases refuse
- * before local execution. A preselection hand-back or explicit host decline
- * still requires daemon admission at the service writer. A lost connection
- * after sending throws `same_idempotency_key` unless the
- * session already declined `hostUnattached` for that same operation (CAN-9911
- * T06 D2: the daemon attaches hosts per operation). The harness install
- * writes (`installForHarnesses`, `retryHarnessInstall`,
- * `harnessRecords.update`) have no in-process path: their callers pass a
- * fallback that refuses, so the daemon stays the records' one writer
- * (CAN-9911).
- */
-
-/** Which hosts send plugin/marketplace writes to the daemon. macOS, Linux, and Windows. */
 export const DAEMON_PLUGIN_WRITE_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -75,7 +57,6 @@ export interface DaemonPluginWriteClient {
     ElectronDaemonClient['manifest'],
     'has' | 'schemaRevisions'
   >;
-  /** The session's add/refresh progress stream (CAN-9911 S1b). */
   readonly openStream?: MarketplaceProgressClient['openStream'];
 }
 
@@ -89,15 +70,25 @@ export interface DaemonPluginWriteRouteOptions {
     error: unknown,
   ) => BackgroundServiceUnreachableReason | null;
   readonly onFallback?: (code: PluginWriteFallbackCode, reason: string) => void;
-  /**
-   * Runs once a send reached the daemon, whatever it answered, before the
-   * caller sees the outcome (never after a pre-effect decline). The daemon
-   * may have published the catalog, so main learns its token (CAN-9911).
-   */
   readonly afterSend?: () => Promise<void>;
+  readonly savedChats?: {
+    readonly check: () => Promise<void>;
+    readonly prune: (marketplaceId: string) => Promise<void>;
+    readonly onIncomplete?: (marketplaceId: string) => void;
+  };
 }
 
-// CAN-9911 I3: the catalog install alias rides the same proven-peer session.
+function marketplaceGone(result: unknown): boolean {
+  if (typeof result !== 'object' || result === null) return false;
+  const data: unknown = Reflect.get(result, 'data');
+  return (
+    Reflect.get(result, 'success') === true &&
+    typeof data === 'object' &&
+    data !== null &&
+    Reflect.get(data, 'marketplace') === null
+  );
+}
+
 type PluginWriteDefs =
   typeof CORE_CATALOG_PLUGIN_WRITE_INSTRUCTION_DEFINITIONS &
     Pick<
@@ -113,14 +104,8 @@ type OpResult<K extends PluginWriteOp> = CanopySchemaOutput<
 >;
 type StripMeta<T> = Omit<T, '_meta'> & { readonly idempotencyKey?: string };
 
-/**
- * Why a write runs in process. `daemonDeclined`: the daemon has no host for
- * the write (`hostUnattached`), so no send of this key ran it (CAN-9911 S1).
- * An admission or per-request decline speaks only for its own send.
- */
 export interface InProcessFallback {
   readonly daemonDeclined: boolean;
-  /** CAN-9913: the pre-send outage that sent it here, if any. */
   readonly outage?: string;
 }
 
@@ -146,8 +131,8 @@ type OpMethod<K extends PluginWriteOp> = <TInProcess>(
         }
       : unknown),
   inProcess: (fallback?: InProcessFallback) => Promise<TInProcess>,
-  /** Add and refresh only: the daemon's frames for this write's key. */
   onProgress?: ProgressSink,
+  assertCanSend?: () => void,
 ) => Promise<RoutedOutcome<OpResult<K>, TInProcess>>;
 
 export interface DaemonPluginWriteRoute {
@@ -159,7 +144,6 @@ export interface DaemonPluginWriteRoute {
   installBuiltIn: OpMethod<'core.catalog.plugin.installBuiltIn'>;
   installForHarnesses: OpMethod<'core.catalog.plugin.installForHarnesses'>;
   retryHarnessInstall: OpMethod<'core.catalog.plugin.retryHarnessInstall'>;
-  /** CAN-9911: every other plugin install record write; main has none. */
   updateHarnessRecords: OpMethod<'core.catalog.plugin.harnessRecords.update'>;
   setCodexCompatDisabled: OpMethod<'core.catalog.plugin.codexCompat.setDisabled'>;
   prepareCodexCompatibility: OpMethod<'core.catalog.plugin.codexCompat.prepare'>;
@@ -171,17 +155,11 @@ const owner = new AbortController();
 const IN_PROCESS = Symbol('in process');
 type InProcessSession = typeof IN_PROCESS;
 const PROGRESS_STREAM = 'core.catalog.pluginMarketplace.progress';
-/** One relay for every routed add and refresh: main reads its refresh state. */
 export const marketplaceProgressRelay = new MarketplaceProgressRelay();
 const PROGRESS_OPERATIONS: Partial<Record<PluginWriteOp, 'add' | 'refresh'>> = {
   'core.catalog.pluginMarketplace.add': 'add',
   'core.catalog.pluginMarketplace.refresh': 'refresh',
 };
-/**
- * Writes that never touch the plugin catalog (CAN-9911: the per-harness
- * install records), so main does not resync its catalog token after them and
- * a scan already running is not made stale by one.
- */
 const NO_CATALOG_EFFECT: ReadonlySet<PluginWriteOp> = new Set([
   'core.catalog.plugin.installForHarnesses',
   'core.catalog.plugin.retryHarnessInstall',
@@ -202,16 +180,6 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/** Reads only local state: a selected host and the daemon not latched unreachable. */
-export function selectDaemonPluginWrites(): boolean {
-  const platform = hostPlatform();
-  return (
-    platform !== null &&
-    DAEMON_PLUGIN_WRITE_PLATFORMS[platform] === true &&
-    !getElectronDaemonHealth().isLatched()
-  );
-}
-
 function defaultNoteFallback(
   code: PluginWriteFallbackCode,
   reason: string,
@@ -224,10 +192,6 @@ function defaultNoteFallback(
 }
 
 async function defaultAskSession(
-  /**
-   * Whether a daemon on another spelling of this data folder still serves
-   * the write: harness installs and recommendation saves both require the daemon.
-   */
   sameRootServes = false,
 ): Promise<DaemonPluginWriteClient | InProcessSession> {
   getElectronDaemonHealth().setConsumerEnabled('catalog_plugin_writes', true);
@@ -241,7 +205,6 @@ async function defaultAskSession(
   if (context.canonicalDataRoot !== dataDir) {
     if (!(await isSameDataRoot(context.canonicalDataRoot, dataDir)))
       throw pluginWriteOutageError('data_root_mismatch');
-    // Keep the existing hand-back for an alias of the same directory.
     if (!sameRootServes) return IN_PROCESS;
   }
   const caller: CanopyCallerDescriptor = {
@@ -273,8 +236,6 @@ function mayHaveCompleted(idempotencyKey: string): CanopyOperationError {
 }
 
 function preEffectDeclinedReason(payload: CanopyErrorPayload): string | null {
-  // hostDeclined is one request's decline; only hostUnattached marks the
-  // session hostless for the operation (CAN-9911 S1).
   if (
     payload.kind === 'capability_unavailable' &&
     (payload.code === CORE_CATALOG_PLUGIN_WRITE_CODES.hostUnattached ||
@@ -282,8 +243,6 @@ function preEffectDeclinedReason(payload: CanopyErrorPayload): string | null {
   ) {
     return payload.code;
   }
-  // Only the admission refusal is pre-effect: the lease fence's code-less
-  // `not_found` can come after the handler ran, so it stays unknown.
   if (
     payload.kind === 'not_found' &&
     payload.code === undefined &&
@@ -341,7 +300,6 @@ export function createDaemonPluginWriteRoute(
     return (
       payload.retry.kind === 'same_idempotency_key' ||
       UNKNOWN_OUTCOME_KINDS.has(payload.kind) ||
-      // A code-less lease fence (expired or moved) can follow the effect.
       ((payload.kind === 'not_found' ||
         payload.kind === 'failed_precondition') &&
         payload.code === undefined)
@@ -359,7 +317,6 @@ export function createDaemonPluginWriteRoute(
       DAEMON_PLUGIN_WRITE_PLATFORMS[platform] !== true ||
       !isReachable()
     ) {
-      // A selected host gets here only when the daemon is latched.
       return platform !== null && DAEMON_PLUGIN_WRITE_PLATFORMS[platform]
         ? outage('latched')
         : NOT_DECLINED;
@@ -377,7 +334,6 @@ export function createDaemonPluginWriteRoute(
       throw pluginWriteOutageError(reason);
     }
     if (client === IN_PROCESS) return NOT_DECLINED;
-    // A daemon before CAN-9911 refuses `origin`: those stay in process.
     if (
       !client.manifest.has('operations', operation) ||
       (client.manifest.schemaRevisions?.get(operation) ?? 1) < minimumRevision
@@ -398,6 +354,7 @@ export function createDaemonPluginWriteRoute(
     inProcess: (fallback?: InProcessFallback) => Promise<TInProcess>,
     onRefusal?: (payload: CanopyErrorPayload) => OpResult<K>,
     onProgress?: ProgressSink,
+    assertCanSend?: () => void,
   ): Promise<RoutedOutcome<OpResult<K>, TInProcess>> {
     const client = await acquireSession(operation, prepared.minimumRevision);
     if (!('instruction' in client))
@@ -405,7 +362,6 @@ export function createDaemonPluginWriteRoute(
     const afterSend = NO_CATALOG_EFFECT.has(operation)
       ? (): Promise<void> => Promise.resolve()
       : afterCatalogSend;
-    // CAN-9911 T07: rows past 32 KiB only from a daemon that advertises them.
     const params = withPluginMarketplaceRowRevision(
       operation,
       prepared.params,
@@ -415,10 +371,9 @@ export function createDaemonPluginWriteRoute(
       client.instruction(operation, params, { signal: client.signal });
     const progressOperation = PROGRESS_OPERATIONS[operation];
     const { openStream } = client;
+    assertCanSend?.();
     let result: OpResult<K>;
     try {
-      // Opened before the send so a fast write's frames reach the caller;
-      // a stream that cannot open never fails the write.
       result =
         onProgress &&
         progressOperation &&
@@ -450,7 +405,6 @@ export function createDaemonPluginWriteRoute(
           const unattached =
             declined === CORE_CATALOG_PLUGIN_WRITE_CODES.hostUnattached;
           if (unattached) hostless.declined(client, operation);
-          // TRANSITIONAL (CAN-9911 S1): a typed hand-back names its residual.
           const decline: unknown = Reflect.get(
             Object(payload.details),
             'decline',
@@ -486,13 +440,67 @@ export function createDaemonPluginWriteRoute(
     return { routed: true, result };
   }
 
+  const unfinished = new Map<
+    string,
+    OpResult<'core.catalog.pluginMarketplace.remove'>
+  >();
+  async function removeMarketplace<TInProcess>(
+    req: Parameters<DaemonPluginWriteRoute['removeMarketplace']>[0],
+    fb: (fallback?: InProcessFallback) => Promise<TInProcess>,
+    onProgress?: ProgressSink,
+    assertCanRemove?: () => void,
+  ): Promise<
+    RoutedOutcome<OpResult<'core.catalog.pluginMarketplace.remove'>, TInProcess>
+  > {
+    const { savedChats } = options;
+    const refused = (
+      error: unknown,
+    ): OpResult<'core.catalog.pluginMarketplace.remove'> => ({
+      success: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    try {
+      await savedChats?.check();
+    } catch (error) {
+      return { routed: true, result: refused(error) };
+    }
+    const outcome = await send(
+      'core.catalog.pluginMarketplace.remove',
+      withMeta(req),
+      fb,
+      ipcFailure,
+      onProgress,
+      assertCanRemove,
+    );
+    if (!savedChats) return outcome;
+    const gone = marketplaceGone(outcome.result);
+    const earlier = unfinished.get(req.id);
+    const absent =
+      outcome.routed &&
+      !outcome.result.success &&
+      outcome.result.error === `Marketplace "${req.id}" not found.`;
+    if (!gone && !(earlier && absent)) return outcome;
+    try {
+      await savedChats.prune(req.id);
+    } catch (error) {
+      savedChats.onIncomplete?.(req.id);
+      if (!outcome.routed) throw error;
+      unfinished.set(
+        req.id,
+        gone ? outcome.result : (earlier ?? outcome.result),
+      );
+      return { routed: true, result: refused(error) };
+    }
+    unfinished.delete(req.id);
+    return earlier && absent ? { routed: true, result: earlier } : outcome;
+  }
+
   return {
     addMarketplace: (req, fb, onProgress) =>
       send(
         'core.catalog.pluginMarketplace.add',
         {
           ...withMeta(req),
-          // CAN-9911 A2: an earlier daemon refuses `fromShare`; main adds it.
           minimumRevision:
             req.fromShare === undefined
               ? undefined
@@ -502,13 +510,7 @@ export function createDaemonPluginWriteRoute(
         ipcFailure,
         onProgress,
       ),
-    removeMarketplace: (req, fb) =>
-      send(
-        'core.catalog.pluginMarketplace.remove',
-        withMeta(req),
-        fb,
-        ipcFailure,
-      ),
+    removeMarketplace,
     updateMarketplace: (req, fb) =>
       send(
         'core.catalog.pluginMarketplace.update',
@@ -583,4 +585,29 @@ export function createDaemonPluginWriteRoute(
 }
 
 export const daemonPluginWriteRoute: DaemonPluginWriteRoute =
-  createDaemonPluginWriteRoute({ afterSend: syncDaemonCatalogToken });
+  createDaemonPluginWriteRoute({
+    afterSend: syncDaemonCatalogToken,
+    savedChats: {
+      check: async () =>
+        (
+          await import('../plugins/saved-chat-selections')
+        ).assertSavedChatsCanFollow(),
+      prune: async (marketplaceId) =>
+        (
+          await import('../plugins/saved-chat-selections')
+        ).pruneMarketplaceFromSavedChats(marketplaceId),
+      onIncomplete: (marketplaceId) => {
+        void import('../plugins/plugin-service').then((module) =>
+          module.scheduleSelectionRefsPruneForMarketplace(
+            marketplaceId,
+            undefined,
+          ),
+        );
+        void import('../plugins/invocable-inventory-service').then((module) =>
+          module.refreshInvocableInventoryAfterMutation(
+            'plugins:removeMarketplace',
+          ),
+        );
+      },
+    },
+  });

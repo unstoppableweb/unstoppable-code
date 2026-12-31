@@ -5,11 +5,6 @@ import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 
-/**
- * A Node fixture's connection to the suite. The kernel closes it when the
- * fixture's process ends, so an open lifeline proves that the process first
- * seen as `pid` still runs, without any process query.
- */
 export interface Lifeline {
   readonly role: string;
   readonly fixture: string;
@@ -21,11 +16,9 @@ export interface Lifeline {
   stranded: boolean;
 }
 
-/** A non-Node process, identified by its .NET start time (GetProcessTimes), not CIM. */
 export interface NativeProcess {
   readonly label: string;
   readonly pid: number;
-  /** FILETIME UTC; null when the snapshot failed or found no process. */
   readonly start: string | null;
   readonly absentAtSnapshot: boolean;
   readonly snapshotFailure: unknown;
@@ -40,7 +33,6 @@ export interface ProcessRow {
   readonly pid: number;
   readonly ppid: number;
   readonly name: string;
-  /** CIM CreationDate as FILETIME UTC digits, for ordering only. */
   readonly created: string;
   readonly commandLine: string;
 }
@@ -52,17 +44,14 @@ export interface CleanupResult {
 }
 
 export interface FixtureProcesses {
-  /** JS that joins the lifeline as `role`; `fixture` is a JS expression. */
   join(role: string, fixture: string): string;
   lifeline(fixtureDir: string, role: string, ms?: number): Promise<Lifeline>;
   find(fixtureDir: string, role: string): Lifeline | undefined;
   closedWithin(line: Lifeline, ms: number): Promise<boolean>;
   trackNatives(entries: readonly { label: string; pid: number }[]): NativeProcess[]; // prettier-ignore
   nativeStates(list: readonly NativeProcess[]): Liveness[];
-  /** .NET identities by PID, as recorded evidence. */
   identities(pids: readonly number[]): unknown;
   processTable(): { rows: ProcessRow[] } | { failure: unknown };
-  /** Ends what remains; `all` includes earlier tests' survivors. */
   reap(scope: 'test' | 'all'): Promise<CleanupResult>;
   close(): Promise<void>;
 }
@@ -78,7 +67,6 @@ const text = (value: unknown, key: string): string => {
 const fixtureKey = (dir: string): string => basename(dir).toLowerCase();
 const filetimeOrder = (digits: string): string => digits.padStart(24, '0');
 
-/** A PID is present; the process it names may be another one. */
 export function present(pid: number): boolean {
   if (pid <= 1) return false;
   try {
@@ -109,7 +97,6 @@ function lifelineModule(address: string): string {
   ].join('\n');
 }
 
-/** Each fixture-started process, tracked so cleanup can end it and confirm it gone. */
 export async function createFixtureProcesses(options: {
   readonly dir: string;
   readonly systemRoot: string;
@@ -208,7 +195,6 @@ export async function createFixtureProcesses(options: {
     | { readonly kind: 'absent' | 'other' | 'killed' }
     | { readonly kind: 'failed'; readonly failure: unknown };
 
-  /** One result per PID; a failed query fails every PID with its output. */
   const parse = (
     pids: readonly number[],
     output: ReturnType<typeof powershell>,
@@ -239,7 +225,6 @@ export async function createFixtureProcesses(options: {
     return results;
   };
 
-  // Get-Process reads the start time through OpenProcess and GetProcessTimes.
   const IDENTITY_LOOP = [
     "$ErrorActionPreference = 'Stop'",
     'foreach ($e in $entries) {',
@@ -252,7 +237,6 @@ export async function createFixtureProcesses(options: {
     '  try { $p.Kill(); [void]$p.WaitForExit(5000); "$id killed" } catch { "$id failed $($_.Exception.Message -replace \'\\s+\', \' \')" }', // prettier-ignore
     '}',
   ].join('\n');
-  /** Reads identities; with a start, kills the process only if it still has that start. */
   const identityScript = (entries: readonly string[]): string =>
     `$entries = @(${entries.map((entry) => `'${entry}'`).join(', ')})\n${IDENTITY_LOOP}`; // prettier-ignore
   const observe = (pids: readonly number[]): Map<number, Observed> =>
@@ -392,7 +376,6 @@ export async function createFixtureProcesses(options: {
           ([, liveness]) => liveness.state !== 'gone',
         ),
       });
-      // Bounded: ask, then terminate; a native is killed only at its start time.
       for (let attempt = 1; attempt <= 3; attempt += 1) {
         const { open, live } = survivors();
         if (open.length === 0 && live.length === 0) break;
@@ -402,7 +385,6 @@ export async function createFixtureProcesses(options: {
             actions.push({ attempt, process: label(line), pid: line.pid, via: 'exit request' }); // prettier-ignore
             continue;
           }
-          // The open lifeline shows the PID still names this fixture.
           let error: unknown = null;
           try {
             process.kill(line.pid);
@@ -450,7 +432,6 @@ export async function createFixtureProcesses(options: {
   };
 }
 
-/** Descendants of `root` in the table, each created no earlier than its parent. */
 export function descendantsOf(
   rows: readonly ProcessRow[],
   root: number,
@@ -478,10 +459,6 @@ export function descendantsOf(
   return found;
 }
 
-/**
- * Rows created since `since` that run under one of `names` or in `dir`,
- * except the PowerShell `self` started for this table and what it started.
- */
 export function startedSince(
   rows: readonly ProcessRow[],
   options: {
@@ -508,7 +485,6 @@ export function startedSince(
   );
 }
 
-/** `Date.now()` as FILETIME UTC digits. */
 export function filetimeAt(epochMs: number): string {
   return `${Math.floor(epochMs) + 11_644_473_600_000}0000`;
 }

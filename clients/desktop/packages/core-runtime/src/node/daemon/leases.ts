@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { uptime } from 'node:os';
+import { performance } from 'node:perf_hooks';
 import type {
   CanopyErrorPayload,
   CanopySchemaOutput,
@@ -9,13 +11,37 @@ import type {
 
 import { CanopyOperationError } from '../../runtime/errors';
 
-/** Injected so tests drive lease and idle timers without real time. */
+export interface CanopySleepClock {
+  elapsed(): number;
+  cpu(): number;
+}
+
 export interface CanopyDaemonClock {
   now(): number;
   setTimer(callback: () => void, delayMs: number): { cancel(): void };
+  readonly sleep?: CanopySleepClock;
+}
+
+function createSystemSleepClock(): CanopySleepClock {
+  const monotonic = performance.now.bind(performance);
+  const ahead = (): number => uptime() * 1_000 - monotonic();
+  let start: number | undefined;
+  let gained = 0;
+  return {
+    elapsed: (): number => {
+      start ??= ahead();
+      gained = Math.max(gained, ahead() - start);
+      return monotonic() + gained;
+    },
+    cpu: (): number => {
+      const { user, system } = process.threadCpuUsage();
+      return (user + system) / 1_000;
+    },
+  };
 }
 
 export const CANOPY_SYSTEM_CLOCK: CanopyDaemonClock = {
+  sleep: createSystemSleepClock(),
   now: () => Date.now(),
   setTimer: (callback, delayMs) => {
     const timer = setTimeout(callback, delayMs);
@@ -24,13 +50,10 @@ export const CANOPY_SYSTEM_CLOCK: CanopyDaemonClock = {
   },
 };
 
-/** ADR 13a local socket/pipe defaults; runtime configuration, not protocol constants. */
 export interface CanopyLeaseOptions {
   readonly minRenewalIntervalMs?: number;
   readonly maxRenewalIntervalMs?: number;
-  /** TTL is this many renewal intervals: 60 s at the 15 s default. */
   readonly missedRenewals?: number;
-  /** Lease retention after transport close, honoring `previousLeaseId`. */
   readonly reconnectGraceMs?: number;
 }
 
@@ -49,17 +72,14 @@ export interface CanopyClientLeaseView extends CoreClientLease {
 export type CanopyLeaseEnd = 'released' | 'evicted';
 
 export interface CanopyLeaseRegistry {
-  /** Leases held, including ones inside their reconnect grace. */
   readonly size: number;
   lease(connectionId: string): CanopyClientLeaseView | null;
-  /** The bound connection; null inside the reconnect grace or once ended. */
   holder(leaseId: string): string | null;
+  some(matches: (lease: CanopyClientLeaseView) => boolean): boolean;
   acquire(connectionId: string, params: AcquireParams): CanopyClientLeaseView;
   renew(connectionId: string, params: RenewParams): CanopyClientLeaseView;
   release(connectionId: string): boolean;
-  /** Transport close: the lease survives the reconnect grace, then is evicted. */
   detach(connectionId: string): void;
-  /** Fires after a lease ends; the eviction broadcast hangs off this seam. */
   onEnd(
     listener: (lease: CanopyClientLeaseView, end: CanopyLeaseEnd) => void,
   ): () => void;
@@ -71,12 +91,13 @@ interface LeaseRecord {
   view: CanopyClientLeaseView;
   connectionId: string | null;
   timer: { cancel(): void } | null;
-  /** When the pending TTL or grace timer is due, checked again on access. */
   deadline: number;
 }
 
+const HEARTBEAT_MS = 5_000;
+const LATE_MS = 5_000;
+
 const MAX_REPLAYS = 4_096;
-// The catalog lease id bound; this registry issues UUIDs.
 const MAX_LEASE_ID_LENGTH = 512;
 
 function leaseError(
@@ -91,7 +112,6 @@ function leaseError(
     kind,
     code,
     message,
-    // Revision drift is recoverable: re-read the lease, then renew.
     retry:
       code === 'core.client.lease.revisionConflict'
         ? { kind: 'after_refresh', resource: 'core.client.lease' }
@@ -105,10 +125,6 @@ function positive(name: string, value: number): number {
   return value;
 }
 
-/**
- * One lease per authenticated connection. Keyed acquire replays return the
- * original outcome; a released or evicted lease is never rebound (fence).
- */
 export function createCanopyLeaseRegistry(
   options: CanopyLeaseOptions = {},
   clock: CanopyDaemonClock = CANOPY_SYSTEM_CLOCK,
@@ -133,13 +149,19 @@ export function createCanopyLeaseRegistry(
   );
   const leases = new Map<string, LeaseRecord>();
   const byConnection = new Map<string, LeaseRecord>();
-  /** `clientInstanceId\0idempotencyKey` → the acquire's arguments and bound lease. */
   const replays = new Map<string, { args: string; leaseId: string }>();
   const endListeners = new Set<
     (lease: CanopyClientLeaseView, end: CanopyLeaseEnd) => void
   >();
   const changeListeners = new Set<() => void>();
   let closed = false;
+  const { sleep } = clock;
+  const elapsed = (): number => sleep?.elapsed() ?? clock.now();
+  let heartbeat: {
+    at: number;
+    cpu: number;
+    timer: { cancel(): void };
+  } | null = null;
 
   const changed = (): void => changeListeners.forEach((listener) => listener());
   const remember = (key: string, args: string, leaseId: string): void => {
@@ -155,30 +177,67 @@ export function createCanopyLeaseRegistry(
     end: CanopyLeaseEnd,
   ): void => {
     record.timer?.cancel();
-    record.deadline = clock.now() + delayMs;
-    record.timer = clock.setTimer(() => finish(record, end), delayMs);
+    record.deadline = elapsed() + delayMs;
+    const timer = clock.setTimer(() => {
+      noticeSleep();
+      if (record.timer === timer) finish(record, end);
+    }, delayMs);
+    record.timer = timer;
   };
-  /** A late timer never lets an expired lease be renewed or rebound. */
+  const beat = (): void => {
+    if (!sleep || closed) return;
+    heartbeat = {
+      at: sleep.elapsed(),
+      cpu: sleep.cpu(),
+      timer: clock.setTimer(() => {
+        noticeSleep();
+        heartbeat = null;
+        if (byConnection.size > 0) beat();
+      }, HEARTBEAT_MS),
+    };
+  };
   const live = (record: LeaseRecord | undefined): LeaseRecord | undefined => {
-    if (record && record.deadline <= clock.now()) finish(record, 'evicted');
+    noticeSleep();
+    if (record && record.deadline <= elapsed()) finish(record, 'evicted');
     return record && leases.get(record.view.leaseId) === record
       ? record
       : undefined;
   };
-  const refresh = (record: LeaseRecord): void => {
-    const ttlMs = record.view.renewAfterMs * missedRenewals;
+  const expireIn = (record: LeaseRecord, ttlMs: number): void => {
     record.view = {
       ...record.view,
       expiresAt: new Date(clock.now() + ttlMs).toISOString(),
     };
     schedule(record, ttlMs, 'evicted');
   };
+  const refresh = (record: LeaseRecord): void =>
+    expireIn(record, record.view.renewAfterMs * missedRenewals);
   const bind = (record: LeaseRecord, connectionId: string): void => {
     if (record.connectionId !== null) byConnection.delete(record.connectionId);
     record.connectionId = connectionId;
     byConnection.set(connectionId, record);
     refresh(record);
+    if (!heartbeat) beat();
   };
+  function noticeSleep(): void {
+    if (!sleep || !heartbeat) return;
+    const last = heartbeat.at;
+    const now = sleep.elapsed();
+    const lateMs = now - last - HEARTBEAT_MS;
+    if (lateMs < LATE_MS) return;
+    const cpu = sleep.cpu();
+    const busy = (cpu - heartbeat.cpu) * 2 >= lateMs;
+    heartbeat.at = now;
+    heartbeat.cpu = cpu;
+    if (busy) return;
+    byConnection.forEach((record) => {
+      if (record.deadline <= last) return;
+      expireIn(
+        record,
+        Math.max(record.deadline - now, record.view.renewAfterMs),
+      );
+    });
+  }
   function finish(record: LeaseRecord, end: CanopyLeaseEnd): void {
     if (leases.get(record.view.leaseId) !== record) return;
     record.timer?.cancel();
@@ -198,6 +257,11 @@ export function createCanopyLeaseRegistry(
     },
     lease: (connectionId) => live(byConnection.get(connectionId))?.view ?? null,
     holder: (leaseId) => live(leases.get(leaseId))?.connectionId ?? null,
+    some: (matches) =>
+      [...leases.values()].some((record) => {
+        const held = live(record);
+        return held !== undefined && matches(held.view);
+      }),
     acquire(connectionId, params): CanopyClientLeaseView {
       if (closed)
         throw new CanopyOperationError({
@@ -213,7 +277,6 @@ export function createCanopyLeaseRegistry(
           retry: { kind: 'never' },
         });
       const replayKey = `${args.clientInstanceId}\0${_meta.idempotencyKey}`;
-      // A fixed-size digest keeps the replay cache bounded in bytes too.
       const fingerprint = createHash('sha256')
         .update(JSON.stringify({ ...args, renewalIntervalMs, previousLeaseId }))
         .digest('base64url');
@@ -234,8 +297,6 @@ export function createCanopyLeaseRegistry(
           'The lease this acquire bound has ended.',
         );
       if (held) {
-        // A held lease is only ever re-acquired as itself, by its own client;
-        // any other target or client would orphan one of the two leases.
         if (
           held.view.clientInstanceId !== params.clientInstanceId ||
           (target !== undefined && target !== held)
@@ -255,7 +316,6 @@ export function createCanopyLeaseRegistry(
         Math.max(minInterval, renewalIntervalMs),
       );
       let record: LeaseRecord;
-      // Retained only for the same client instance; otherwise a new lease.
       if (target && target.view.clientInstanceId === params.clientInstanceId) {
         record = target;
         if (!replay)
@@ -332,6 +392,8 @@ export function createCanopyLeaseRegistry(
     },
     close(): void {
       closed = true;
+      heartbeat?.timer.cancel();
+      heartbeat = null;
       leases.forEach((record) => record.timer?.cancel());
       leases.clear();
       byConnection.clear();
@@ -342,25 +404,26 @@ export function createCanopyLeaseRegistry(
   };
 }
 
-/** Background work that keeps an idle daemon alive. Empty through W5 (ADR 5). */
 export interface CanopyObligationRegistry {
   readonly size: number;
-  /** Returns the idempotent release. */
+  count(reason: string): number;
   hold(reason: string): () => void;
   onChange(listener: () => void): () => void;
 }
 
 export function createCanopyObligationRegistry(): CanopyObligationRegistry {
-  const held = new Set<object>();
+  const held = new Map<object, string>();
   const listeners = new Set<() => void>();
   const changed = (): void => listeners.forEach((listener) => listener());
   return {
     get size(): number {
       return held.size;
     },
-    hold(): () => void {
+    count: (reason): number =>
+      Array.from(held.values()).filter((value) => value === reason).length,
+    hold(reason): () => void {
       const token = {};
-      held.add(token);
+      held.set(token, reason);
       changed();
       return () => {
         if (held.delete(token)) changed();
@@ -374,14 +437,9 @@ export function createCanopyObligationRegistry(): CanopyObligationRegistry {
 }
 
 export interface CanopyIdleGraceOptions {
-  /** ADR 5: tens of seconds by default; the host tunes it from launch args or preferences. */
   readonly graceMs?: number;
 }
 
-/**
- * Calls `onIdle` once after `graceMs` with no lease and no obligation. The
- * grace starts at launch too, so a daemon nobody attaches to still exits.
- */
 export function startCanopyIdleGrace(
   leases: Pick<CanopyLeaseRegistry, 'size' | 'onChange'>,
   obligations: Pick<CanopyObligationRegistry, 'size' | 'onChange'>,

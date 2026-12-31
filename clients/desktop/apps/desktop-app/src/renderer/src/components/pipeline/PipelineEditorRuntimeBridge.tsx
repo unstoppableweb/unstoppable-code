@@ -58,12 +58,9 @@ const PAGE_CONTROLLER_TIMEOUT_MS = 5_000;
 const EDITOR_CONTROLLER_TIMEOUT_MS = 5_000;
 const BRIDGE_WAIT_INTERVAL_MS = 25;
 const MAX_REMEMBERED_SNAPSHOTS = 8;
-// Longer than main's save round trip; a save whose report never arrives
-// (main restarted, the lease ended) frees the editor's save guard anyway.
 const SAVE_HOLD_TIMEOUT_MS = 120_000;
 const SAVE_BUSY_MESSAGE = 'Failed to save the pipeline.';
 
-/** The catalog tools this bridge serves on the main window's lease (CAN-5822). */
 const PIPELINE_EDITOR_INTERFACE_TOOLS: readonly InterfaceToolName[] = [
   'ui.pipeline_editor.adopt_saved',
   'ui.pipeline_editor.create',
@@ -82,21 +79,16 @@ interface SnapshotRoute {
   scopeId: string | undefined;
 }
 
-/** An active save hold can still apply its snapshot to the originating editor. */
 interface HeldSnapshot extends SnapshotRoute {
   kind: 'held';
-  /** The editor that handed over the draft; only it may adopt the save. */
   controller: PipelineEditorControllerAdapter;
   owner: ReturnType<typeof captureWorkflowOwnerSelection>;
-  /** The loaded row the draft saves over, absent for a new draft. */
   loaded?: { id: string; source: PipelineInfo['source'] };
   pipeline: Pipeline;
   rawYamlText?: string;
   draftRevision: number;
   rawRevision: number;
-  /** Names from which the saved Orchestrator entry was retitled. */
   retitledFrom?: readonly string[];
-  /** Frees the editor's save guard, held until main reports the save. */
   release: () => void;
 }
 
@@ -112,17 +104,6 @@ function toValidationIssues(
   }));
 }
 
-/**
- * Renderer end of the pipeline-editor renderer-tool round-trip. Mirrors
- * {@link AppAdvisorRuntimeBridge}: it subscribes to main-process tool requests
- * over `window.api.pipelineEditor.onToolRequest`, applies each request to the
- * mounted editor (or to page/navigation state when no editor is mounted) via
- * the {@link usePipelineEditorBridgeStore}, and replies with
- * `completeToolRequest`.
- *
- * Mounted once at the `PipelinesPage` root (outside the list/editor switch) so
- * it lives across list↔editor navigation.
- */
 export function PipelineEditorRuntimeBridge(): JSX.Element {
   const responseCacheRef = useRef<
     Map<string, PipelineEditorRendererToolResponse>
@@ -144,8 +125,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
       withdrawTools();
       dispose();
     };
-    // `handleRequest` reads only the bridge store (via getState) and stable
-    // module helpers; listing it would force a re-subscription each render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -193,7 +172,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
 
     switch (request.kind) {
       case 'list': {
-        // Refused before the page is shown, and again after waiting for it.
         if (isOtherOwner(request.originOwner)) {
           return { requestId, ok: false, error: OTHER_OWNER_MESSAGE };
         }
@@ -212,7 +190,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
       }
 
       case 'open': {
-        // Refused before the page is shown, so nothing navigates.
         const refused = refusedNavigation(requestId, request, true);
         if (refused) {
           return refused;
@@ -230,7 +207,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
       }
 
       case 'create': {
-        // Refused before the page is shown, so nothing navigates.
         const refused = refusedNavigation(requestId, request, true);
         if (refused) {
           return refused;
@@ -248,7 +224,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
       }
 
       case 'to_list': {
-        // Refused before the page is shown, so nothing navigates.
         const refused = refusedNavigation(requestId, request, false);
         if (refused) {
           return refused;
@@ -278,7 +253,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
         return handleAdoptSaved(request);
 
       default: {
-        // Exhaustiveness guard for the current union shape.
         const _exhaustive: never = request;
         void _exhaustive;
         return {
@@ -290,11 +264,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     }
   }
 
-  /**
-   * Refuses a navigation for another owner than the one this window shows,
-   * and a workflow chat's navigation away from its own workflow: it may
-   * neither open nor create another, nor leave an editor bound elsewhere.
-   */
   function refusedNavigation(
     requestId: string,
     origin: RequestOrigin,
@@ -364,11 +333,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     );
   }
 
-  /**
-   * Runs `handleReady` on the ready editor. A workflow assistant turn's
-   * request (phase 01f3) acts only on an editor bound to the turn's own
-   * workflow scope, so it never reads or overwrites another workflow.
-   */
   async function withReadyEditorController(
     requestId: string,
     origin: RequestOrigin,
@@ -383,8 +347,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     if (!ready.ok) {
       return ready.response;
     }
-    // Checked as it acts, against the owner this window shows: a draft
-    // read, written or snapshotted is never another owner's.
     if (isOtherOwner(origin.originOwner)) {
       return { requestId, ok: false, error: OTHER_OWNER_MESSAGE };
     }
@@ -451,10 +413,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     return handleReady(ready.editorController);
   }
 
-  /**
-   * Keeps the draft main will save and describes it: which pipeline it
-   * saves over and the revision this editor loaded, the save's precondition.
-   */
   function forgetSnapshot(id: string): RememberedSnapshot | undefined {
     const remembered = snapshotsRef.current.get(id);
     snapshotsRef.current.delete(id);
@@ -462,9 +420,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     return remembered;
   }
 
-  /**
-   * Keeps the draft and its acquired save hold until main settles the save.
-   */
   function rememberSnapshot(
     editorController: PipelineEditorControllerAdapter,
     pipeline: Pipeline,
@@ -484,8 +439,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
       scopeId: editorController.getWorkflowScopeId?.(),
     };
     const timer = setTimeout(() => {
-      // A late result can still record the promotion or conflict. It no
-      // longer owns the editor and cannot apply the captured document.
       snapshotsRef.current.set(id, { ...route, kind: 'expired' });
       releaseHold();
     }, SAVE_HOLD_TIMEOUT_MS);
@@ -525,10 +478,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     };
   }
 
-  /**
-   * The window's half of an agent save: the draft for main to save, or, when
-   * another save is running, today's refusal.
-   */
   function toSave(
     state: Pick<
       PipelineEditorRendererToolResponse,
@@ -538,9 +487,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     draft: Pipeline,
     draftYamlText?: string,
   ): PipelineEditorRendererToolResponse {
-    // A renamed Orchestrator workflow's new entries take its new name
-    // (CAN-5782). Main saves the retitled draft and the agent's result shows
-    // it; the editor shows it once the save is adopted.
     const editor = editorController.getEditor();
     const info = editor.pipelineInfo;
     const pipeline =
@@ -548,8 +494,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
         ? retitleChatAutomationEntry(draft, editor.retitleFromNames())
         : draft;
     const retitled = pipeline !== draft && info !== null;
-    // The raw text the editor shows, clean or not, so adoption can retitle
-    // it too.
     const shownYamlText =
       draftYamlText ??
       (editorController.isRawMode()
@@ -592,7 +536,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     }
   }
 
-  /** Validates the agent's YAML and stages it for main to save (CAN-5822). */
   async function handleApplyYaml(
     requestId: string,
     yamlText: string,
@@ -623,7 +566,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
 
         const result = tryParseAndValidateYaml(yamlText);
         if (!result.success) {
-          // Parse/validation failure: report it without mutating the editor.
           return {
             requestId,
             ok: false,
@@ -648,7 +590,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     );
   }
 
-  /** Hands main a snapshot of the draft, including any valid raw buffer. */
   async function handlePrepareSave(
     requestId: string,
     origin: RequestOrigin,
@@ -685,8 +626,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
           };
         }
 
-        // Raw mode validates the proposed buffer without applying it before
-        // main accepts the save.
         if (
           readyEditorController.isRawMode() &&
           readyEditorController.isRawYamlDirty()
@@ -729,10 +668,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     );
   }
 
-  /**
-   * Shows what core saved as the editor's saved state, when the editor still
-   * shows the pipeline it was saved from. Edits made since stay unsaved.
-   */
   function handleAdoptSaved(
     request: Extract<
       PipelineEditorRendererToolRequest,
@@ -740,7 +675,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
     >,
   ): PipelineEditorRendererToolResponse {
     const { requestId, saved } = request;
-    // Main reports every save it ran, so the save guard is freed either way.
     const remembered = forgetSnapshot(request.snapshotId);
     if (
       !remembered ||
@@ -766,8 +700,6 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
       shown?.id !== remembered.loaded?.id ||
       shown?.source !== remembered.loaded?.source
     ) {
-      // A different editor cannot adopt the save, but a later visit can
-      // recover the conflict or load the promoted definition.
       const { draftKey, pipelineId, sharedRemoteId } = remembered.target;
       const pending = request.reconciliationRequired;
       const { ownerKey } = remembered;
@@ -1006,13 +938,11 @@ export function PipelineEditorRuntimeBridge(): JSX.Element {
   }
 }
 
-/** Who a request acts for: a workflow chat's scope and the turn's owner. */
 type RequestOrigin = Pick<
   PipelineEditorRendererToolRequest,
   'originScopeId' | 'originOwner'
 >;
 
-/** Whether a turn's owner is not the owner this window shows. */
 function isOtherOwner(originOwner: string | undefined): boolean {
   return (
     originOwner !== undefined &&

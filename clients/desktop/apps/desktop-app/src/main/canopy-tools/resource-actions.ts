@@ -5,7 +5,7 @@ import {
 import { agentVisibleActivity } from '../automations/credits-hold';
 import { isDeepStrictEqual } from 'node:util';
 import { isBotsExperimentEnabled } from '../bots/gate';
-import { startedWorkBotModeOrigins } from '../bots/bot-mode-origins';
+import { startedWorkRecord } from '../bots/bot-mode-origins';
 import { workflowAuthorForAgentChat } from '../lib/workflow-provenance-author';
 import { filterAutomationTargets } from '@canopy/desktop-shared/lib/workflow-target';
 import { createHash } from 'node:crypto';
@@ -27,7 +27,9 @@ import {
   type WorkflowProvenanceChat,
 } from '@canopy/protocol/pipelines';
 import type { CommittedScheduleProvenance } from '../automations/service';
-import { getBotHomeDirForProjectId } from '../lib/paths';
+import { getBotHomeDirForProjectId, getDataDir } from '../lib/paths';
+import { isWorkflowOnlyTriggerTypes } from '@canopy/desktop-shared/lib/schedule-run-event';
+import { pipelinePackageInstallState } from '../pipelines/pipeline-package-install-store';
 import {
   provenanceChatReadDecider,
   withReadableMakerChats,
@@ -81,6 +83,12 @@ import {
 } from '@canopy/desktop-shared/lib/agent-artifacts';
 import {
   AGENT_AUTOMATION_IF_COMMAND_POLICY_ERROR,
+  AGENT_AUTOMATION_SHARED_WORKFLOW_DELETE_POLICY_ERROR,
+  agentWorkflowRestrictionError,
+  type AgentAutomationPolicyAction,
+  type AgentWorkflowRestriction,
+  hasAutomationFullAccess,
+  isAgentAutomationPause,
   validateAgentAutomationCreatePolicy,
   validateAgentAutomationRunPolicy,
   validateAgentAutomationUpdatePolicy,
@@ -89,7 +97,10 @@ import {
   isGlobalPipelineAutomationAction,
   pipelineAutomationTargetSummary,
 } from '@canopy/desktop-shared/lib/automation-pipeline-target';
-import { validateAgentPipelineMutationPolicy } from '@canopy/desktop-shared/lib/agent-pipeline-policy';
+import {
+  ownedWorkflowRestriction,
+  validateAgentPipelineMutationPolicy,
+} from '@canopy/desktop-shared/lib/agent-pipeline-policy';
 import { parsePipelineText } from '@canopy/execution-engine/pipelines/parse-pipeline';
 import { normalizePipeline } from '@canopy/execution-engine/pipelines/normalize-pipeline';
 import { getTriggerTypes } from '@canopy/execution-engine/types/pipeline';
@@ -108,8 +119,10 @@ import type {
   PipelineAgentAuthor,
   PipelineData,
   PipelineInfo,
+  PipelineTurnOrigin,
   SharedPipelineDetail,
 } from '@canopy/execution-engine/types/pipeline';
+import { readTurnOrigin } from '../remote-control/host/remote-turn';
 import type { DispatchActionArgs } from './definitions';
 import { getSharedPipelineSaveImpact } from '../pipelines/shared-pipeline-save-impact';
 import {
@@ -129,12 +142,22 @@ import type {
 } from '../automations/routine-change-undo';
 import {
   isOwnedPipelineHiddenFromAgent,
+  ownedPipelineId,
   ownsOrchestratorPromptPipeline,
 } from '../automations/owned-pipeline';
 import {
+  installSuccessor,
+  isSharedByOtherSchedules,
+  possibleStoredSchedulePipelineId,
   scheduledUserPipelineId,
   targetsAgentHiddenPipeline,
+  userPipelineMetadata,
 } from '../automations/workflow-schedules';
+import {
+  isPipelineLocalMetadataReadable,
+  readUserPipelineMetadata,
+} from '../pipelines/pipeline-local-metadata-store';
+import { strictestOrigin } from '../pipelines/browser-step-remote-runs';
 import {
   captureBackgroundExecutionContext,
   scopeAutomationsToSelectedContext,
@@ -277,47 +300,17 @@ export interface AgentResourceActionRuntime {
   repoId?: string;
   executionScope?: 'worktree' | 'directory';
   getWindow: () => BrowserWindow | null;
-  /** Scope for stored definitions; defaults to this runtime's project. */
   definitionScope?: { workspaceId?: string };
-  /** The chat to record as a write's agent author, when it lives outside this scope. */
   authorChat?: { projectId: string; worktreeId: string; chatId: string };
-  /** The chat whose approval cards ask, when it is not this runtime's chat. */
   approvalChat?: { projectId: string; worktreeId: string; chatId: string };
-  /** The call's stop signal: a stopped turn changes no schedule. */
   signal?: AbortSignal;
-  /** Host facts about a schedule change; see {@link AgentScheduleChangeContext}. */
   scheduleChange?: AgentScheduleChangeContext;
-  /**
-   * Host-only: the owner the calling turn started for (a Pipeline Editor
-   * turn, phase 01f3b). An automation action acts for the caller's owner only
-   * while it is this one, checked again in the service queue, and otherwise
-   * fails closed as an unknown owner.
-   */
   pinnedCallerOwner?: WorkspaceContext;
-  /**
-   * Host-only, never from tool input: the person started the workflow
-   * assistant turn making this call, so a schedule it creates or updates is
-   * theirs and records no agent author. Its history still names the chat.
-   */
   personTurn?: true;
 }
 
-/**
- * Host facts about an agent's schedule change. No change asks the person
- * (headless, 2026-12-11); this only marks the host's own follow-up write.
- */
 export interface AgentScheduleChangeContext {
-  /**
-   * Host-only, never from tool input: the host's own follow-up to a change
-   * the agent already made, as when a create with inline watchers turns
-   * itself on once its watchers are armed. It records no separate Undo and
-   * skips the Stop and staleness checks the agent's change already passed.
-   */
   hostFollowUp?: true;
-}
-
-export function isAgentResourceActionType(type: string): boolean {
-  return RESOURCE_ACTION_TYPES.has(type);
 }
 
 export function isAgentResourceAction(action: {
@@ -344,10 +337,6 @@ function authorChatForRuntime(
   );
 }
 
-/**
- * The author a write records, with the writing turn's Bot mode origins
- * (CAN-10162 R3 c, g), so runs of what it wrote carry them.
- */
 async function agentAuthorForRuntime(
   runtime: AgentResourceActionRuntime,
 ): Promise<PipelineAgentAuthor> {
@@ -355,14 +344,15 @@ async function agentAuthorForRuntime(
   return {
     chat,
     recordedAt: new Date().toISOString(),
-    botModeOrigins: await startedWorkBotModeOrigins(chat),
+    ...(await startedWorkRecord(chat)),
   };
 }
 
-/**
- * The author a schedule write records: the agent's, or none in a turn the
- * person started, with the history naming the chat either way.
- */
+const turnOriginOf = (
+  runtime: AgentResourceActionRuntime,
+): Promise<PipelineTurnOrigin> =>
+  readTurnOrigin(runtime.approvalChat ?? authorChatForRuntime(runtime));
+
 async function scheduleWriteAuthor(
   runtime: AgentResourceActionRuntime,
 ): Promise<{
@@ -372,16 +362,33 @@ async function scheduleWriteAuthor(
   return {
     agentAuthor: runtime.personTurn
       ? null
-      : await agentAuthorForRuntime(runtime),
+      : {
+          ...(await agentAuthorForRuntime(runtime)),
+          turnOrigin: await turnOriginOf(runtime),
+        },
     provenance: workflowAuthorForAgentChat(authorChatForRuntime(runtime)),
   };
+}
+
+async function savedWorkflowOrigin(
+  pipelineId: string,
+): Promise<PipelineTurnOrigin> {
+  const metadata = await readUserPipelineMetadata(pipelineId);
+  if (metadata === undefined || metadata.markerWritePending) return 'unknown';
+  return metadata.agentAuthor === undefined
+    ? 'local'
+    : (metadata.agentAuthor.turnOrigin ?? 'unknown');
 }
 
 async function agentPipelineMarker(
   runtime: AgentResourceActionRuntime,
   owner?: string,
+  copiedFrom: PipelineTurnOrigin = 'local',
 ): Promise<RequiredUserPipelineMarker> {
-  const author = await agentAuthorForRuntime(runtime);
+  const author = {
+    ...(await agentAuthorForRuntime(runtime)),
+    turnOrigin: strictestOrigin(copiedFrom, await turnOriginOf(runtime)),
+  };
   return {
     author,
     owner,
@@ -389,7 +396,6 @@ async function agentPipelineMarker(
   };
 }
 
-/** Saves a copy of a project file this runtime found, through core. */
 async function saveAgentProjectCopy(
   info: PipelineInfo,
   runtime: AgentResourceActionRuntime,
@@ -508,9 +514,6 @@ async function resolveActionShareOrganization(action: {
   if (action.shareScope !== 'organization' || action.organizationId) {
     return { ok: true, organizationId: action.organizationId };
   }
-  // Mirror the renderer's scoping rule (`getSidebarScopingContext`): with the
-  // org-projects flag off there is no selected context to default from.
-  // `pipelineResourceContextEnabled` reads that same flag.
   const context = pipelineResourceContextEnabled()
     ? await selectedWorkspaceContext()
     : undefined;
@@ -547,13 +550,6 @@ function ipcFailure(message: string): AppAdvisorActionResponse {
   return failure('validation_failed', message);
 }
 
-/**
- * Adds each schedule's `createdBy` from its committed history and applies
- * the `createdBy` filter (BOTS-17 phase 02). A schedule with no known
- * maker has no field and matches no filter value; runs follow their
- * schedules. Only rows the caller may already read come in, and a maker's
- * chat address stays only when the caller may read that chat.
- */
 async function withScheduleMakers<
   T extends {
     activities: readonly { id: string }[];
@@ -800,8 +796,6 @@ async function skillAction(
         : ipcFailure(result.error ?? 'Failed to read skill file.');
     }
     case 'skills.create_custom': {
-      // The Skills editor's save (CAN-7498): the same core operation, so its
-      // path, size and count checks apply to the agent's files too.
       const result = await saveCustomSkillThroughCore({
         name: action.name,
         description: action.description,
@@ -832,9 +826,6 @@ async function skillAction(
       await assertStoredSkillContext(
         `${CUSTOM_SOURCE_ID}/${action.originalName}`,
       );
-      // Agent updates run one at a time (CAN-7498): each reads the skill and
-      // builds its full file set, so two overlapping updates would otherwise
-      // each drop the files the other added.
       const saved = await serializeAgentSkillUpdate(
         async (): Promise<
           | { response: AppAdvisorActionResponse }
@@ -865,6 +856,7 @@ async function skillAction(
             const merged = mergeCustomSkillActionFiles({
               existingFiles: listed.data.files,
               truncated: listed.data.truncated,
+              folder: listed.data.folder,
               ...(action.files ? { files: action.files } : {}),
               ...(action.removeFiles
                 ? { removeFiles: action.removeFiles }
@@ -872,23 +864,8 @@ async function skillAction(
             });
             if ('error' in merged)
               return { response: ipcFailure(merged.error) };
-            // The save keeps exactly the listed files, and the listing leaves
-            // hidden entries, symlinks and special files out, so they would
-            // be deleted unasked.
-            const uncarried = await findUncarriedSkillEntry(
-              action.originalName,
-            );
-            if (uncarried)
-              return {
-                response: failure(
-                  'validation_failed',
-                  `Skill ${action.originalName} has ${uncarried}, a hidden file, symlink or special file that changing its files would delete. Remove or replace it first.`,
-                ),
-              };
             files = merged.files;
           }
-          // The Skills editor's save (CAN-7498); files left out keep the
-          // skill's supporting files as they are.
           const result = await saveCustomSkillThroughCore({
             originalName: action.originalName,
             name: action.name ?? action.originalName,
@@ -934,7 +911,6 @@ async function skillAction(
     case 'skills.delete_custom': {
       const localId = `${CUSTOM_SOURCE_ID}/${action.name}`;
       await assertStoredSkillContext(localId);
-      // Checked again after the uninstall reads the folder, before it commits.
       const result = await skillService.removeSkillForContext(
         CUSTOM_SOURCE_ID,
         action.name,
@@ -1006,8 +982,6 @@ async function skillAction(
           : {}),
         rawSkill,
         ...packaged.fields,
-        // The bytes the package analysis read; a SKILL.md edited since is
-        // refused instead of shared unscanned (CAN-7498).
         expectedSourceSha256: sha256Hex(rawSkill),
         shareScope: action.shareScope,
         teamId: action.teamId,
@@ -1090,8 +1064,6 @@ async function skillAction(
         skillId: action.skillId,
         rawSkill,
         ...packaged.fields,
-        // The bytes the package analysis read; a SKILL.md edited since is
-        // refused instead of shared unscanned (CAN-7498).
         expectedSourceSha256: sha256Hex(rawSkill),
         expectedContentHash: current.contentHash,
       });
@@ -1116,9 +1088,6 @@ async function skillAction(
           'You do not have permission to delete this shared skill.',
         );
       await deleteSharedSkill({ skillId: action.skillId });
-      // Its link on this computer goes too, with any a pending rename saved,
-      // as the IPC delete clears it. A retry would stop at the cloud's 404,
-      // so a failure here says the shared copy is already gone.
       try {
         await skillService.clearSkillRemoteMetadataByRemoteId(action.skillId);
       } catch {
@@ -1140,7 +1109,6 @@ function sha256Hex(text: string): string {
 
 let agentSkillUpdates: Promise<unknown> = Promise.resolve();
 
-/** Runs agent custom skill updates one after another. */
 function serializeAgentSkillUpdate<T>(run: () => Promise<T>): Promise<T> {
   const next = agentSkillUpdates.then(run, run);
   agentSkillUpdates = next.catch(() => undefined);
@@ -1157,53 +1125,6 @@ type AgentSkillSharePackage =
     }
   | { ok: false; response: AppAdvisorActionResponse };
 
-const MAX_UNCARRIED_ENTRY_SCAN = 2_000;
-
-/**
- * The first entry in a custom skill's folder, at any depth, that its file
- * listing leaves out and a save with a file set would therefore delete: a
- * hidden entry, a symlink, or anything that is neither a file nor a folder.
- * Returned as a skill-relative path, or null. macOS's .DS_Store is OS
- * metadata and is ignored. Symlinks are not followed.
- */
-async function findUncarriedSkillEntry(
-  skillName: string,
-): Promise<string | null> {
-  const pending: Array<{ absolute: string; relative: string }> = [
-    { absolute: getSkillDir(CUSTOM_SOURCE_ID, skillName), relative: '' },
-  ];
-  let visited = 0;
-  while (pending.length > 0 && visited < MAX_UNCARRIED_ENTRY_SCAN) {
-    const current = pending.pop();
-    if (!current) break;
-    const entries = await readdir(current.absolute, { withFileTypes: true });
-    for (const entry of entries) {
-      visited += 1;
-      const relative = current.relative
-        ? `${current.relative}/${entry.name}`
-        : entry.name;
-      if (entry.name === '.DS_Store') continue;
-      if (
-        entry.name.startsWith('.') ||
-        entry.isSymbolicLink() ||
-        (!entry.isFile() && !entry.isDirectory())
-      )
-        return relative;
-      if (entry.isDirectory())
-        pending.push({
-          absolute: path.join(current.absolute, entry.name),
-          relative,
-        });
-    }
-  }
-  return null;
-}
-
-/**
- * Whether a custom skill's folder holds anything besides SKILL.md, hidden
- * entries included. An unreadable folder counts as having some, so the share
- * still goes through the package analysis.
- */
 async function hasSupportingEntries(skillName: string): Promise<boolean> {
   try {
     const entries = await readdir(getSkillDir(CUSTOM_SOURCE_ID, skillName));
@@ -1226,11 +1147,6 @@ function agentShareRefusal(
   };
 }
 
-/**
- * Whether a package carries only the shared skill itself: each resource is a
- * copy of the skill, recognized by its SKILL.md as the install recognizes it,
- * with no dependencies on other skills or tools.
- */
 function packagesOnlyTheSkill(manifest: PipelinePackageManifestV1): boolean {
   return manifest.resources.every(
     (resource) =>
@@ -1247,30 +1163,16 @@ function packagesOnlyTheSkill(manifest: PipelinePackageManifestV1): boolean {
   );
 }
 
-/**
- * The package a direct agent share sends with a custom skill (CAN-7498), made
- * as the share dialog makes it: the same analysis, secret checks and upload.
- * It carries only the skill's own files; a skill whose analysis is blocked,
- * or that would bring other skills or tools, is refused, since only the
- * share dialog can take a person's review of those. A skill with nothing
- * beyond its SKILL.md shares with no package.
- */
 async function packageCustomSkillForAgentShare(
   skillName: string,
   rawSkill: string,
 ): Promise<AgentSkillSharePackage> {
-  // A skill that is only its SKILL.md has nothing to package, so it shares
-  // with no package and no analysis, as before. The analysis can't find a
-  // skill the invocable inventory leaves out (user-invocable: false).
   if (!(await hasSupportingEntries(skillName))) return { ok: true, fields: {} };
   const summary = await analyzeSkillCapabilityPackage(
     { sourceId: CUSTOM_SOURCE_ID, skillName, rawSkill },
     { persistDismissals: false },
   );
   const manifest = summary.manifest;
-  // Any blocker refuses, whatever the manifest holds: a blocked file, hidden
-  // ones included, is left out of it, so an empty manifest can't tell "no
-  // files" from "files withheld".
   if (summary.state !== 'ready') {
     await cancelPackageAnalysis(summary.analysisId).catch(() => undefined);
     return agentShareRefusal(
@@ -1293,8 +1195,6 @@ async function packageCustomSkillForAgentShare(
       'It uses other skills or tools that would be shared with it.',
     );
   }
-  // Released after the commit so it doesn't hold a place in the analysis
-  // cache that the share dialog also uses.
   try {
     const committed = await createSubjectCapabilityPackage({
       analysisId: summary.analysisId,
@@ -1390,22 +1290,13 @@ export async function loadAgentPipelineById(
   return (await loadAgentPipelineSnapshot(id, runtime, cwd))?.pipeline ?? null;
 }
 
-/**
- * {@link loadAgentPipelineById}, with the checksum of what core read; a
- * project file read from the runtime's directory has none.
- */
 async function loadAgentPipelineSnapshot(
   id: string,
   runtime: AgentResourceActionRuntime,
   cwd = runtime.cwd,
 ): Promise<{ pipeline: PipelineData; checksum?: string } | null> {
-  // Core resolves every definition but a project file, which is found from
-  // this runtime's directory: core reads project definitions by worktree
-  // scope.
   if (!id.startsWith('project--')) {
     try {
-      // Core hides a workflow an Orchestrator automation owns from this
-      // runtime's place as not found (CAN-4551, CAN-6032).
       const snapshot = await readDesktopPipelineSnapshot(
         id,
         definitionScope(runtime),
@@ -1414,7 +1305,6 @@ async function loadAgentPipelineSnapshot(
       );
       return { pipeline: snapshot.data, checksum: snapshot.checksum };
     } catch (error) {
-      // A store id that names nothing is reported as not found.
       if (
         isPipelineDefinitionNotFound(error) &&
         !id.startsWith('curated:') &&
@@ -1445,11 +1335,6 @@ async function loadAgentPipelineSnapshot(
     : null;
 }
 
-/**
- * A pipeline an agent runs with no project: curated, authorized shared,
- * bundled, or local user. Project pipelines are never discovered, so one is
- * reported as not found.
- */
 export async function loadAgentGlobalPipelineById(
   id: string,
   executionContext: string,
@@ -1464,8 +1349,6 @@ export async function loadAgentGlobalPipelineById(
     : undefined;
   if (remoteId) {
     await assertPipelinesCapability();
-    // Read for the account, not the selected navigation context; the run's
-    // owner is authorized next.
     const detail = await getSharedPipelineForExecutionContext(remoteId);
     if (pipelineResourceContextEnabled())
       await assertPipelineContext(
@@ -1479,8 +1362,6 @@ export async function loadAgentGlobalPipelineById(
   const stored = pipelineStore.getPipeline(id);
   if (!stored.success || !stored.data || stored.data.info.source === 'project')
     return null;
-  // Authorize against the run's owner, like the shared branch, never the
-  // selected navigation context.
   if (pipelineResourceContextEnabled())
     await assertPipelineContext(
       await readStoredPipelineContext(id, executionContext),
@@ -1579,7 +1460,6 @@ export async function pipelineReceipt(
     ...(content.description ? { description: content.description } : {}),
     enabled: !disabledPipelineIds.includes(pipeline.info.id),
     scopes: normalized.scope,
-    // `workflow` starts only from the Workflows page, never an agent run.
     runModes: portablePipelineTriggerTypes(getTriggerTypes(content.on)),
     jobCount: Object.keys(content.jobs).length,
     stepCount: Object.values(content.jobs).reduce(
@@ -1600,6 +1480,41 @@ export async function pipelineReceipt(
       ...(remoteId ? { sharedRemoteId: remoteId } : {}),
     },
   });
+}
+
+const WORKFLOW_SCHEDULES_PAUSED_MESSAGE =
+  "This workflow's timed schedules are paused until you approve the change on its page.";
+
+async function mayBePackageInstalled(pipelineId: string): Promise<boolean> {
+  try {
+    if (
+      (await pipelinePackageInstallState(getDataDir(), pipelineId)) !==
+      'not_installed'
+    )
+      return true;
+    const { automationPackageInstallState } =
+      await import('../automations/service');
+    return (
+      (await automationPackageInstallState(pipelineId)) !== 'not_installed'
+    );
+  } catch {
+    return true;
+  }
+}
+
+async function workflowSchedulesNeedApprovalWarning(
+  pipelineId: string,
+  content: Pipeline,
+): Promise<boolean> {
+  const triggerTypes = getTriggerTypes(content.on);
+  if (!isWorkflowOnlyTriggerTypes(triggerTypes)) return false;
+  try {
+    const { hasEnabledSchedulesForUserPipeline } =
+      await import('../automations/service');
+    return await hasEnabledSchedulesForUserPipeline(pipelineId, triggerTypes);
+  } catch {
+    return true;
+  }
 }
 
 async function pipelineAction(
@@ -1672,17 +1587,19 @@ async function pipelineAction(
           const content =
             raw !== null ? parsePipelineText(raw) : current.content;
           if (raw !== null) {
-            const policyError = validateAgentPipelineMutationPolicy(content);
+            const policyError = validateAgentPipelineMutationPolicy(content, {
+              baseline: (await mayBePackageInstalled(action.pipelineId))
+                ? undefined
+                : current.content,
+            });
             if (policyError) return failure('validation_failed', policyError);
           }
-          // An update keeps the pipeline's stored owner.
           const ownerError = await validatePipelineOwnerTargetsOnSave(
             content,
             await getUserPipelineOwner(action.pipelineId),
           );
           if (ownerError) return failure('validation_failed', ownerError);
           const saveData = pipelineSaveData(content, action);
-          // The revision read above refuses an edit that landed meanwhile.
           const saved = await saveUserPipeline(
             {
               ...saveData,
@@ -1702,9 +1619,23 @@ async function pipelineAction(
             info: saved.data,
             content: saveData.content,
           };
-          return withAgentArtifacts(ok({ pipeline: saved.data }), [
-            await pipelineReceipt(action.type, pipeline, runtime),
-          ]);
+          const schedulesApprovalRequired =
+            await workflowSchedulesNeedApprovalWarning(
+              action.pipelineId,
+              saveData.content,
+            );
+          return withAgentArtifacts(
+            ok({
+              pipeline: saved.data,
+              ...(schedulesApprovalRequired
+                ? {
+                    schedulesApprovalRequired: true,
+                    message: WORKFLOW_SCHEDULES_PAUSED_MESSAGE,
+                  }
+                : {}),
+            }),
+            [await pipelineReceipt(action.type, pipeline, runtime)],
+          );
         },
       );
     }
@@ -1726,8 +1657,6 @@ async function pipelineAction(
               'read_only_source',
               `${current.info.source} pipelines are read-only.`,
             );
-          // Core deletes it with its preferences, local metadata,
-          // subscription ledger entry and package install.
           const deleted = await deleteUserPipeline(
             action.pipelineId,
             current.info.revision ?? 0,
@@ -1743,8 +1672,6 @@ async function pipelineAction(
       return withAgentPipelineTelemetry(
         { action: 'duplicate', source: 'unknown', hasPipelineId: true },
         async () => {
-          // The policy checks the very document core copies: a source that
-          // changed since its checksum was read is refused.
           const snapshot = await loadAgentPipelineSnapshot(
             action.pipelineId,
             runtime,
@@ -1771,11 +1698,13 @@ async function pipelineAction(
           );
           if (ownerError) return failure('validation_failed', ownerError);
           const saveData = pipelineSaveData(duplicateContent, {});
-          // Core copies the definition under an id it assigns, with its
-          // provenance. A project file found from this runtime's directory is
-          // saved through core from the content read here, as core reads
-          // project definitions by worktree scope.
-          const marker = await agentPipelineMarker(runtime, owner.owner);
+          const marker = await agentPipelineMarker(
+            runtime,
+            owner.owner,
+            current.info.source === 'user'
+              ? await savedWorkflowOrigin(action.pipelineId)
+              : 'local',
+          );
           const saved =
             current.info.source === 'project'
               ? await saveAgentProjectCopy(
@@ -1871,8 +1800,6 @@ async function pipelineAction(
                     : { kind: 'stored', id: action.pipelineId },
               })
             : createSharedPipeline(shareRequest));
-          // Sharing always keeps the local pipeline. A legacy `deleteLocal`
-          // request is accepted and ignored; deletion is `pipeline.delete`.
           const loaded = materializeSharedPipeline(shared);
           return withAgentArtifacts(
             ok({ pipeline: shared, localDeleted: false }),
@@ -2083,7 +2010,6 @@ function isAppAdvisorAutomation(activity: ScheduledActivity): boolean {
   return (
     agentPolicyAction(activity).type === 'app_advisor_prompt' ||
     ownsOrchestratorPromptPipeline(activity) ||
-    // CAN-5782: a schedule on an Orchestrator pipeline whose owner is gone.
     targetsAgentHiddenPipeline(activity)
   );
 }
@@ -2132,11 +2058,6 @@ function automationReceipt(
 async function automationAction(
   action: AgentResourceAction,
   runtime: AgentResourceActionRuntime,
-  /**
-   * CAN-8143: removed schedules' stand-ins for `automation.list` to decide
-   * in place of the live schedules, by the same steps. It answers the ones
-   * it keeps, before any row projection.
-   */
   removedStandIns?: readonly ScheduledActivity[],
 ): Promise<AppAdvisorActionResponse | null> {
   if (!action.type.startsWith('automation.')) return null;
@@ -2220,9 +2141,6 @@ async function automationAction(
       : { kind: 'unknown' };
   };
   const callerOwner = await resolveCallerOwner();
-  // A turn whose owner is no longer the resolved one gets the same answer
-  // whatever the action names, so it cannot tell another owner's schedules
-  // from missing ones.
   if (runtime.pinnedCallerOwner && callerOwner.kind === 'unknown')
     return automationOwnerUnavailable();
   const advisorAccess = await decideAppAdvisorAccessForCaller(
@@ -2232,8 +2150,6 @@ async function automationAction(
   const deniedAdvisorAccess = appAdvisorAccessFailure(advisorAccess);
   const callerContext = automationOwnerContext(callerOwner);
 
-  // Defer the scheduler/service graph until an automation resource action is
-  // dispatched so non-automation agent calls do not initialize it eagerly.
   const {
     automationActionWithCurrentWorktreeReferences,
     getAutomationsService,
@@ -2243,10 +2159,6 @@ async function automationAction(
     callerContext ? service.listForContext(callerContext) : service.list();
   const find = async (id: string): Promise<ScheduledActivity | undefined> =>
     (await snapshot()).activities.find((activity) => activity.id === id);
-  // One view of the caller's owner and its decisions. The initial view is
-  // resolved once per action and caches target decisions; mutation guards
-  // build a fresh view inside the service queue so an owner change that lands
-  // while the mutation waits is seen.
   interface OwnerView {
     callerOwner: ResolvedProjectOwner;
     decideTarget: (target: ProjectOwnerTarget) => Promise<SameOwnerDecision>;
@@ -2276,7 +2188,6 @@ async function automationAction(
         ),
     };
   };
-  // A pipeline with no project belongs to the owner it is saved with.
   const globalOwnerOf = (activity: ScheduledActivity): string =>
     activity.executionContext ?? 'personal';
   const decideOwnerForAction = (
@@ -2340,19 +2251,9 @@ async function automationAction(
       operation === 'delete' ? undefined : current.id,
     );
   };
-  /**
-   * Whether this write is the agent's own change rather than the host's
-   * follow-up to one (`hostFollowUp`). An agent's change is checked for a
-   * Stop and for a schedule changed since it was read, Bots on or off.
-   */
   const agentChange = (): boolean => !runtime.scheduleChange?.hostFollowUp;
-  /**
-   * With Bots on, the Orchestrator's untyped patch may set only fields the
-   * host checks, and a create or trigger is validated before anything else.
-   */
   const strictRequest = (): boolean =>
     isBotsExperimentEnabled() && agentChange();
-  /** The schedule as the agent read it, for the staleness check and Undo. */
   const readSnapshot = (
     activity: ScheduledActivity,
   ): ScheduleApprovalConfiguration | undefined =>
@@ -2366,13 +2267,6 @@ async function automationAction(
       fresh,
       automationActionWithCurrentWorktreeReferences,
     );
-  /**
-   * What every queued schedule write checks, in this order: the caller's
-   * access, so one who lost it learns nothing more; that the schedule is
-   * still the one the agent read; the action's own checks; and the person's
-   * Stop, last, as close to the write as possible. The host's own follow-up
-   * write skips the second and the last.
-   */
   const queuedRefusal = async (checks: {
     access: (view: OwnerView) => Promise<AppAdvisorActionResponse | null>;
     stale?: () => AppAdvisorActionResponse | undefined;
@@ -2388,11 +2282,16 @@ async function automationAction(
   };
   const currentPolicyFailure = (
     current: ScheduledActivity,
-    operation: 'update' | 'disable' | 'run_now',
-    updatePatch?: Extract<
-      AgentResourceAction,
-      { type: 'automation.update' }
-    >['patch'],
+    operation:
+      | 'disable'
+      | 'run_now'
+      | {
+          action: AgentAutomationPolicyAction;
+          patch: Extract<
+            AgentResourceAction,
+            { type: 'automation.update' }
+          >['patch'];
+        },
   ): AppAdvisorActionResponse | null => {
     if (operation === 'run_now') {
       if (current.ifCommand?.trim()) {
@@ -2404,18 +2303,14 @@ async function automationAction(
       const policyError = validateAgentAutomationRunPolicy(current.action);
       return policyError ? failure('validation_failed', policyError) : null;
     }
-    const patch =
-      operation === 'disable' ? { enabled: false } : (updatePatch ?? {});
     const policyError = validateAgentAutomationUpdatePolicy(
-      agentPolicyAction(current),
-      patch,
+      operation === 'disable' ? agentPolicyAction(current) : operation.action,
+      operation === 'disable' ? { enabled: false } : operation.patch,
       current.ifCommand,
       Boolean(current.agentScheduledSend),
     );
     return policyError ? failure('validation_failed', policyError) : null;
   };
-  // CAN-6065: an Orchestrator workflow takes any number of schedules, so an
-  // agent that can't see its pipeline can't add one to it either.
   const hiddenPipelineTargetFailure = async (
     target: ScheduledActivity['action'],
   ): Promise<AppAdvisorActionResponse | null> => {
@@ -2425,6 +2320,76 @@ async function automationAction(
       ? failure('not_found', `Pipeline ${pipelineId} was not found.`)
       : null;
   };
+  const ownerWorkflowRestriction = async (
+    target: AutomationAction,
+  ): Promise<AgentWorkflowRestriction | undefined> => {
+    if (
+      possibleStoredSchedulePipelineId({ action: target }) !== undefined &&
+      !isPipelineLocalMetadataReadable()
+    )
+      return 'unreadable';
+    const pipelineId = scheduledUserPipelineId({ action: target });
+    if (pipelineId === undefined) return undefined;
+    const ownerId = userPipelineMetadata(pipelineId).ownerAutomationId;
+    if (ownerId === undefined) return undefined;
+    const owner = await service.findActivityForBackgroundAuthorization(ownerId);
+    if (!owner || ownedPipelineId(owner) !== pipelineId) return undefined;
+    const prompt = agentPolicyAction(owner);
+    if (prompt.type !== 'worktree_pipeline')
+      return hasAutomationFullAccess(prompt) ? 'full-access' : undefined;
+    const stored = pipelineStore.getStoredPipelineBySource('user', pipelineId);
+    return stored.success && stored.data?.rawContent
+      ? ownedWorkflowRestriction(stored.data.rawContent)
+      : 'unreadable';
+  };
+  const fullAccessWorkflowFailure = async (
+    target: AutomationAction,
+  ): Promise<AppAdvisorActionResponse | null> => {
+    const restriction = await ownerWorkflowRestriction(target);
+    return restriction
+      ? failure('validation_failed', agentWorkflowRestrictionError(restriction))
+      : null;
+  };
+  const sharedWorkflowDeleteFailure = async (
+    current: ScheduledActivity,
+  ): Promise<AppAdvisorActionResponse | null> => {
+    if (
+      possibleStoredSchedulePipelineId(current) !== undefined &&
+      !isPipelineLocalMetadataReadable()
+    )
+      return failure(
+        'validation_failed',
+        agentWorkflowRestrictionError('unreadable'),
+      );
+    const pipelineId = ownedPipelineId(current);
+    if (
+      pipelineId === undefined ||
+      !(await ownerWorkflowRestriction(current.action))
+    )
+      return null;
+    const activities = await service.allActivities();
+    const owner = activities.find(({ id }) => id === current.id) ?? current;
+    return isSharedByOtherSchedules(activities, owner, pipelineId) &&
+      !installSuccessor(activities, owner, pipelineId)
+      ? failure(
+          'validation_failed',
+          AGENT_AUTOMATION_SHARED_WORKFLOW_DELETE_POLICY_ERROR,
+        )
+      : null;
+  };
+  const updatePolicyAction = async (
+    current: ScheduledActivity,
+  ): Promise<AgentAutomationPolicyAction> => {
+    const projected = agentPolicyAction(current);
+    return (await ownerWorkflowRestriction(projected)) ?? projected;
+  };
+  const disable = (
+    id: string,
+    authorize: (fresh: ScheduledActivity) => Promise<boolean>,
+  ): ReturnType<typeof service.update> =>
+    service.update({ id, enabled: false }, authorize, callerContext, {
+      provenance: workflowAuthorForAgentChat(authorChatForRuntime(runtime)),
+    });
   const patchTargetFailure = async (
     current: ScheduledActivity,
     patch: Extract<AgentResourceAction, { type: 'automation.update' }>['patch'],
@@ -2437,8 +2402,10 @@ async function automationAction(
     }
     const hiddenFailure = await hiddenPipelineTargetFailure(patch.action);
     if (hiddenFailure) return hiddenFailure;
-    return automationOwnerDecisionFailure(
-      await decideOwnerForAction(patch.action, view, globalOwnerOf(current)),
+    return (
+      automationOwnerDecisionFailure(
+        await decideOwnerForAction(patch.action, view, globalOwnerOf(current)),
+      ) ?? (await fullAccessWorkflowFailure(patch.action))
     );
   };
   const respondMutation = async (
@@ -2448,7 +2415,6 @@ async function automationAction(
     before?: ScheduledActivity,
     appliedWithoutAsking?: RoutineChangeApplied,
   ): Promise<AppAdvisorActionResponse> => {
-    // CAN-8174: the store's per-Bot limit refusal, typed as it is defined.
     if (!response.ok && response.error === BOT_SCHEDULE_LIMIT_ERROR.message)
       return { requestId: '', ok: false, error: BOT_SCHEDULE_LIMIT_ERROR };
     if (!response.ok) return ipcFailure(response.error);
@@ -2460,10 +2426,8 @@ async function automationAction(
         run.activityId === responseActivity.id && run.status === 'running',
     );
     const success = ok({
-      // CAN-5727: every schedule an agent reads, a mutation's included.
       activity: agentVisibleActivity(responseActivity),
       ...(response.run ? { run: response.run } : {}),
-      // CAN-9953: what the chat's line shows and its button takes back.
       ...(appliedWithoutAsking ? { appliedWithoutAsking } : {}),
     });
     return receipt
@@ -2618,8 +2582,6 @@ async function automationAction(
         action.input.action,
       );
       if (hiddenFailure) return hiddenFailure;
-      // A pipeline with no project is owned by the caller's project (the
-      // selected context for App Advisor), never by a caller-supplied value.
       let owner: string | undefined;
       if (isGlobalPipelineAutomationAction(createInput.action)) {
         const resolved = await agentPipelineOwnerContext(runtime);
@@ -2631,6 +2593,10 @@ async function automationAction(
         await decideOwnerForAction(createInput.action, initialView, owner),
       );
       if (ownerFailure) return ownerFailure;
+      const workflowFailure = await fullAccessWorkflowFailure(
+        createInput.action,
+      );
+      if (workflowFailure) return workflowFailure;
       const policyError = validateAgentAutomationCreatePolicy(createInput);
       if (policyError) return failure('validation_failed', policyError);
       if (
@@ -2639,7 +2605,6 @@ async function automationAction(
       ) {
         return automationInterfaceModeFailure();
       }
-      // The service's first check, before anything else is read.
       if (strictRequest()) {
         const requestError = validateAutomationCreateRequest(action.input);
         if (requestError) return failure('validation_failed', requestError);
@@ -2660,17 +2625,15 @@ async function automationAction(
               ? automationOwnerUnavailable()
               : null;
           },
-          // Again in the queue: the pipeline may have been hidden meanwhile.
           others: async (view) =>
             (await hiddenPipelineTargetFailure(action.input.action)) ??
             automationOwnerDecisionFailure(
               await decideOwnerForAction(createInput.action, view, owner),
-            ),
+            ) ??
+            (await fullAccessWorkflowFailure(createInput.action)),
         });
         return guardRefusal === undefined;
       };
-      // CAN-4551 7c: converted while the chat automation pipelines
-      // experiment is on.
       const { createAutomationForAgent } =
         await import('../automations/chat-automation-save');
       const response = await createAutomationForAgent(
@@ -2688,8 +2651,6 @@ async function automationAction(
       return respondMutation(action.type, response, true, undefined, applied);
     }
     case 'automation.update': {
-      // The Orchestrator keeps extra patch keys at its tool boundary, so the
-      // card can only show what the write does when the patch has no others.
       const unsupportedPatchFields = Object.keys(action.patch).filter(
         (field) => !AGENT_SCHEDULE_PATCH_FIELDS.has(field),
       );
@@ -2714,13 +2675,12 @@ async function automationAction(
       if (existingFailure) return existingFailure;
       const targetFailure = await patchTargetFailure(current, patch);
       if (targetFailure) return targetFailure;
-      const policyError = validateAgentAutomationUpdatePolicy(
-        agentPolicyAction(current),
+      const currentAction = await updatePolicyAction(current);
+      const refused = currentPolicyFailure(current, {
+        action: currentAction,
         patch,
-        current.ifCommand,
-        Boolean(current.agentScheduledSend),
-      );
-      if (policyError) return failure('validation_failed', policyError);
+      });
+      if (refused) return refused;
       if (
         patch.action &&
         !isClaudeTuiChatsEnabled() &&
@@ -2743,7 +2703,10 @@ async function automationAction(
           stale: () => changedSince(readConfiguration, fresh),
           others: async (view) =>
             (await patchTargetFailure(fresh, patch, view)) ??
-            currentPolicyFailure(fresh, 'update', patch) ??
+            currentPolicyFailure(fresh, {
+              action: await updatePolicyAction(fresh),
+              patch,
+            }) ??
             (patch.action &&
             !isClaudeTuiChatsEnabled() &&
             hasAutomationTerminalInterfaceMode(patch.action)
@@ -2752,29 +2715,27 @@ async function automationAction(
         });
         return guardRefusal === undefined;
       };
-      // CAN-4551 7c: a converted automation stays converted, or converts
-      // back once its agent-authored runs would be refused.
       const { updateAutomationForAgent } =
         await import('../automations/chat-automation-save');
-      const response = await updateAutomationForAgent(
-        { ...patch, id: action.id },
-        {
-          authorize,
-          ...(callerContext ? { callerContext } : {}),
-          ...(await scheduleWriteAuthor(runtime)),
-          botScheduleLimit: true,
-          // Converting back writes an Orchestrator prompt natively, which
-          // needs the caller's Orchestrator access, as a native create does.
-          authorizeNative: async (native): Promise<boolean> => {
-            if (native.type !== 'app_advisor_prompt') return true;
-            guardRefusal = await queuedRefusal({
-              access: (view) => view.advisorFailure(),
-            });
-            return guardRefusal === undefined;
-          },
-        },
-        service,
-      );
+      const response = isAgentAutomationPause(patch)
+        ? await disable(action.id, authorize)
+        : await updateAutomationForAgent(
+            { ...patch, id: action.id },
+            {
+              authorize,
+              ...(callerContext ? { callerContext } : {}),
+              ...(await scheduleWriteAuthor(runtime)),
+              botScheduleLimit: true,
+              authorizeNative: async (native): Promise<boolean> => {
+                if (native.type !== 'app_advisor_prompt') return true;
+                guardRefusal = await queuedRefusal({
+                  access: (view) => view.advisorFailure(),
+                });
+                return guardRefusal === undefined;
+              },
+            },
+            service,
+          );
       if (guardRefusal) return guardRefusal;
       if (!response.ok && response.error === 'Activity not found.') {
         return hiddenAutomationNotFound(action.id);
@@ -2802,15 +2763,7 @@ async function automationAction(
         });
         return guardRefusal === undefined;
       };
-      const updateRequest = { id: action.id, enabled: false };
-      const response = await service.update(
-        updateRequest,
-        authorize,
-        callerContext,
-        {
-          provenance: workflowAuthorForAgentChat(authorChatForRuntime(runtime)),
-        },
-      );
+      const response = await disable(action.id, authorize);
       if (guardRefusal) return guardRefusal;
       if (!response.ok && response.error === 'Activity not found.') {
         return hiddenAutomationNotFound(action.id);
@@ -2828,7 +2781,9 @@ async function automationAction(
           : await service.delete(deleteRequest, authorizeMissing);
         return respondMutation(action.type, response, false);
       }
-      const existingFailure = await currentActivityFailure(current, 'delete');
+      const existingFailure =
+        (await currentActivityFailure(current, 'delete')) ??
+        (await sharedWorkflowDeleteFailure(current));
       if (existingFailure) return existingFailure;
       const readConfiguration = readSnapshot(current);
       const deleteRefusal = await scheduleChangeRefusal(runtime);
@@ -2838,6 +2793,7 @@ async function automationAction(
         guardRefusal = await queuedRefusal({
           access: (view) => currentActivityFailure(fresh, 'delete', view),
           stale: () => changedSince(readConfiguration, fresh),
+          others: () => sharedWorkflowDeleteFailure(fresh),
         });
         return guardRefusal === undefined;
       };
@@ -2871,17 +2827,14 @@ async function automationAction(
         return guardRefusal === undefined;
       };
       const runRequest = { id: action.id };
-      // An agent's Run now starts as `dispatch` (CAN-5782).
       const response = await service.runNow(
         runRequest,
         authorize,
         callerContext,
-        // The calling turn's Bots join this run only (CAN-10162 R4).
         {
           agent: true,
-          botModeOrigins: await startedWorkBotModeOrigins(
-            authorChatForRuntime(runtime),
-          ),
+          ...(await startedWorkRecord(authorChatForRuntime(runtime))),
+          turnOrigin: await turnOriginOf(runtime),
         },
       );
       if (guardRefusal) return guardRefusal;
@@ -2889,37 +2842,34 @@ async function automationAction(
         return hiddenAutomationNotFound(action.id);
       }
       if (!response.ok) return ipcFailure(response.error);
-      // The authorize callback approved the fresh row that actually ran.
-      const ran = response.activity ?? current;
-      const success = ok({
-        ...(response.activity ? { activity: response.activity } : {}),
-        run: response.run,
-      });
+      const success = ok({ run: response.run });
       if (!response.run) return success;
       const run = response.run;
-      const receipts: unknown[] = [buildAutomationRunArtifactReceipt(ran, run)];
+      const receipts: unknown[] = [
+        buildAutomationRunArtifactReceipt(current, run),
+      ];
       const executionId = run.result?.pipelineExecutionId;
       const projectId = run.result?.projectId;
       const worktreeId = run.result?.worktreeId;
       const pipeline =
-        ran.action.type === 'worktree_pipeline'
-          ? pipelineStore.getPipeline(ran.action.pipelineId)
+        current.action.type === 'worktree_pipeline'
+          ? pipelineStore.getPipeline(current.action.pipelineId)
           : undefined;
       if (
         executionId &&
         projectId &&
         worktreeId &&
-        ran.action.type === 'worktree_pipeline'
+        current.action.type === 'worktree_pipeline'
       ) {
         receipts.push(
           buildPipelineRunArtifactReceipt({
             operation: action.type,
             executionId,
-            pipelineId: ran.action.pipelineId,
+            pipelineId: current.action.pipelineId,
             pipelineName:
               pipeline?.success && pipeline.data
                 ? pipeline.data.info.name
-                : ran.action.pipelineId,
+                : current.action.pipelineId,
             initialStatus: 'pending',
             queuedAt: run.startedAt,
             projectId,
@@ -2933,52 +2883,6 @@ async function automationAction(
           }),
         );
       }
-      if (
-        executionId &&
-        projectId &&
-        worktreeId &&
-        ran.action.type === 'pipeline_execution_resume'
-      ) {
-        try {
-          const { createElectronExecutionRuntime } =
-            await import('../pipelines/execution-runtime');
-          const { loadExecutionState } =
-            await import('@canopy/execution-engine/node/pipelines/executor/execution-state');
-          const execution = await loadExecutionState(
-            executionId,
-            createElectronExecutionRuntime().executionsDir,
-          );
-          if (
-            execution &&
-            execution.project_id === projectId &&
-            execution.worktree_id === worktreeId
-          )
-            receipts.push(
-              buildPipelineRunArtifactReceipt({
-                operation: action.type,
-                executionId,
-                pipelineId: execution.pipeline_id,
-                pipelineName: execution.pipeline_snapshot.name,
-                initialStatus:
-                  execution.status === 'running' ||
-                  execution.status === 'paused'
-                    ? execution.status
-                    : 'pending',
-                queuedAt: execution.started_at,
-                projectId,
-                worktreeId,
-                navigationTarget: {
-                  kind: 'pipeline_execution',
-                  executionId,
-                  projectId,
-                  worktreeId,
-                },
-              }),
-            );
-        } catch {
-          /* A missing historical execution must not discard the persisted automation run. */
-        }
-      }
       return withAgentArtifacts(success, receipts);
     }
     default:
@@ -2986,8 +2890,6 @@ async function automationAction(
   }
 }
 
-/** Execute resource actions without consulting or mutating renderer UI state. */
-/** The runtime Orchestrator's automation actions run under in main. */
 export function appAdvisorAutomationRuntime(
   destination: { projectId: string; worktreeId: string; chatId: string },
   getWindow: () => BrowserWindow | null,
@@ -3002,17 +2904,6 @@ export function appAdvisorAutomationRuntime(
   };
 }
 
-/**
- * The schedules this caller's `automation.list` lists now (BOTS-17 phase
- * 02). It runs that action's own branch, so a history read shows exactly
- * the schedules the caller may already list, under the same context, owner
- * and Orchestrator decisions. A refusal (an owner that can't be confirmed)
- * or a failure lists none.
- *
- * With `removedStandIns` (CAN-8143), which of those removed schedules the
- * same branch would list were they live with their kept target and owner;
- * the live schedules are not read.
- */
 export async function agentListedScheduleIds(
   runtime: AgentResourceActionRuntime,
   removedStandIns?: readonly ScheduledActivity[],
@@ -3047,7 +2938,6 @@ export async function agentListedScheduleIds(
   );
 }
 
-/** The refusal of a schedule change whose turn the person has stopped. */
 function stoppedRefusal(
   runtime: AgentResourceActionRuntime,
 ): AppAdvisorActionResponse | undefined {
@@ -3056,14 +2946,6 @@ function stoppedRefusal(
     : undefined;
 }
 
-/**
- * Headless schedule changes (2026-12-11, replacing CAN-7370's card): an
- * agent's schedule change is written without asking, so a windowless turn (a
- * Slack request, a Bot) can schedule work. The person's Stop still refuses,
- * Bots on or off: a turn stopped before the write writes nothing. With Bots
- * on, a change from a Bot chat is kept for Undo (CAN-9953's record); a
- * delete keeps nothing to undo. Null when the change may be written.
- */
 async function scheduleChangeRefusal(
   runtime: AgentResourceActionRuntime,
   undo?: UndoRecord,
@@ -3080,7 +2962,6 @@ async function scheduleChangeRefusal(
     };
   const botId = botIdForProjectId(chat.projectId);
   if (undo && botId !== null) {
-    // Loaded now, so nothing is waited for between the write and its record.
     const undoStore = await import('../automations/routine-change-undo');
     undo.save = (before, response): Promise<RoutineChangeApplied | undefined> =>
       undoStore.recordRoutineChange(
@@ -3092,7 +2973,6 @@ async function scheduleChangeRefusal(
   return null;
 }
 
-/** CAN-9953: keeps what a Bot chat's change replaced, for its Undo. */
 interface UndoRecord {
   save:
     | ((
@@ -3102,45 +2982,23 @@ interface UndoRecord {
     | null;
 }
 
-/**
- * Writes whose text other chats later read: a schedule's prompt, a skill's
- * body, a workflow's steps, and their shared copies (CAN-10777).
- */
-const CONTENT_SHARING_RESOURCE_ACTIONS: ReadonlySet<string> = new Set([
-  'automation.create',
-  'automation.update',
-  'skills.create_custom',
-  'skills.update_custom',
-  'skills.share_custom',
-  'skills.update_shared',
-  'pipeline.create',
-  'pipeline.update',
-  'pipeline.share',
-  'pipeline.update_shared',
-]);
+async function scheduleAction(
+  action: AgentResourceAction,
+  runtime: AgentResourceActionRuntime,
+): Promise<AppAdvisorActionResponse | null> {
+  if (action.type !== 'automation.update')
+    return automationAction(action, runtime);
+  const { getAutomationsService } = await import('../automations/service');
+  return getAutomationsService().whileEditingSchedule(action.id, () =>
+    automationAction(action, runtime),
+  );
+}
 
 export async function dispatchAgentResourceAction(
   action: AgentResourceAction,
   runtime: AgentResourceActionRuntime,
 ): Promise<AppAdvisorActionResponse> {
   try {
-    // The writing chat's content reaches other chats, so a loss in its scope
-    // must reach every chat. Recorded before anything is written.
-    if (CONTENT_SHARING_RESOURCE_ACTIONS.has(action.type)) {
-      const { contentShareRefusal } =
-        await import('../agent-secrets/content-lineage');
-      const refused = await contentShareRefusal(authorChatForRuntime(runtime));
-      // Not a resource error, so not normalized: the same refusal sends
-      // give, before anything is written.
-      if (refused !== null)
-        return {
-          requestId: '',
-          ok: false,
-          error: { code: 'policy_blocked', message: refused, retryable: false },
-        };
-    }
-    // Even a name-only agent update can change the automation's author and
-    // regenerate its owned workflow. Run now advances the schedule cursor.
     const changesSchedule =
       action.type === 'automation.create' ||
       action.type === 'automation.update' ||
@@ -3161,7 +3019,7 @@ export async function dispatchAgentResourceAction(
     return (
       (await skillAction(action)) ??
       (await pipelineAction(action, runtime)) ??
-      (await automationAction(action, runtime)) ??
+      (await scheduleAction(action, runtime)) ??
       failure('unsupported_action', `${action.type} is not a resource action.`)
     );
   } catch (cause) {
@@ -3169,7 +3027,6 @@ export async function dispatchAgentResourceAction(
   }
 }
 
-/** CAN-7370: what an agent's schedule patch may set; never the record's ID. */
 const AGENT_SCHEDULE_PATCH_FIELDS: ReadonlySet<string> = new Set([
   'name',
   'schedule',

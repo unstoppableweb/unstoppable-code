@@ -3,7 +3,6 @@ import type { DynamicToolCallOutputContentItem } from './generated/v2/DynamicToo
 import type { ThreadItem } from './generated/v2/ThreadItem';
 import { codexAsyncQuestionText } from '@canopy/agent-transcript/lib/codex-tool-images';
 
-/** Upgrade gate: every generated item requires a deliberate display decision. */
 export const CODEX_THREAD_ITEM_DISPOSITIONS = {
   userMessage: 'host-input',
   hookPrompt: 'host-input',
@@ -230,10 +229,6 @@ function projectCollabAgentToolCall(
   };
 }
 
-/**
- * Project an app-server thread item into the provider-neutral Codex JSONL
- * shape shared by interactive chat and pipeline transcript consumers.
- */
 export function projectCodexThreadItem(
   value: unknown,
   options: CodexThreadItemProjectionOptions = {},
@@ -252,9 +247,6 @@ export function projectCodexThreadItem(
       return {
         type: 'agent_message',
         id: itemId,
-        // The text already contains the questions as a fallback for clients
-        // without structured question controls. These are two representations
-        // of the same item, not two assistant messages.
         text:
           readString(value, 'text') || codexAsyncQuestionText(value.questions),
         phase: readString(value, 'phase') ?? '',

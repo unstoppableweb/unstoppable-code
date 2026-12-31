@@ -14,7 +14,6 @@ export type AiGatewayKeyState =
   | { kind: 'unavailable' }
   | { kind: 'stored'; suffix: string; failed: boolean };
 
-/** The host supplies sanitized state and the existing secure credential writer. */
 export function AiGatewayConnectionSlot({
   state,
   label = 'API key',
@@ -39,9 +38,6 @@ export function AiGatewayConnectionSlot({
     setBusy(true);
     setError(null);
     try {
-      // Applied whether or not the field is on screen: a desktop Settings
-      // page keeps it mounted and hidden, and shows it again with this state.
-      // The typed key must not stay in it after the save that used it.
       const failure = await save(secret);
       setError(failure);
       if (failure === null) {

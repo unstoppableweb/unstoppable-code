@@ -1,11 +1,3 @@
-/*
- * Electron main's composition of `AgentSessionHostPort` (CAN-9909, Lane 3 PR 3).
- *
- * Only the composition root (`canopy-runtime/desktop-runtime.ts`) constructs
- * and installs this port; session modules in `@canopy/desktop-shared/node/agent/session/*`
- * never import Electron or anything from `apps/desktop-app`. Turn frames are
- * injected via Lane 2's `ChatTurnFrameSink` (`desktopChatTurnFrameSink`).
- */
 import type {
   AgentSessionHostPort,
   ChatTurnFrameSink,
@@ -23,6 +15,9 @@ declare module '@canopy/core-runtime/node/agent/session' {
     inheritedCapabilityOverlay: MaterializedCapabilityOverlay;
   }
 }
+import { BRAND } from '@canopy/brand/current';
+import { managedDelegationUnavailableInstruction } from '@canopy/core-runtime/storage';
+import { delegatesThroughDaemon } from '../agents/delegation/gate';
 import { previewAccountProxySessionRoute } from '../account-proxy/routing';
 import { accountProxySettingsSignature } from '../account-proxy/service';
 import {
@@ -51,6 +46,7 @@ import { hasPendingApprovalsForSession } from '../approvals/pending-approvals';
 import {
   ensureProviderAuthBaselineForSession,
   peekProviderNativeAuthAvailability,
+  peekProviderAccountIdentity,
 } from '../auth/provider-auth-state';
 import { deferredToolsReloadCoordinator } from '../deferred-tools/reload-coordinator';
 import { createDesktopSessionHelperExecutionPort } from '../helper-runs/session-helper-host';
@@ -73,6 +69,7 @@ import {
   readPreferencesFileDetailed,
 } from '../lib/preferences-store';
 import { emitSessionEndedBackgroundTaskNotification } from '../lib/session-ended-background-tasks';
+import { withPausedAccount } from '../lib/usage-limited-chats-recording';
 import {
   clearAuthenticationInterruptedChat,
   recordInterruptedChats,
@@ -100,10 +97,6 @@ export interface DesktopAgentSessionHostDeps {
   readonly turnFrames: ChatTurnFrameSink;
 }
 
-/**
- * Build Electron main's `AgentSessionHostPort`. Turn frames are supplied by
- * the composition root through Lane 2's `ChatTurnFrameSink`.
- */
 export function createDesktopAgentSessionHostPort(
   deps: DesktopAgentSessionHostDeps,
 ): AgentSessionHostPort {
@@ -162,17 +155,32 @@ export function createDesktopAgentSessionHostPort(
     hasPendingRequestsForSession,
     rejectAllForSession,
     deferredToolsReloadCoordinator: () => deferredToolsReloadCoordinator,
+    managedDelegationNote: (savedMode, chat) =>
+      chat && delegatesThroughDaemon(chat)
+        ? undefined
+        : managedDelegationUnavailableInstruction(savedMode, BRAND.displayName),
     backgroundAndQueue: {
       flushAndStopOutputPollingForSession,
       stopAllOutputPolling,
       emitSessionEndedBackgroundTaskNotification,
       flushTelemetryWorktreeNow: (projectId, worktreeId) =>
         getTelemetrySyncService().flushWorktreeNow(projectId, worktreeId),
-      recordInterruptedChats,
+      recordInterruptedChats: (entries) =>
+        recordInterruptedChats(
+          entries.map((entry) =>
+            withPausedAccount(
+              entry,
+              (provider) => peekProviderAccountIdentity(provider)?.accountEmail,
+            ),
+          ),
+        ),
       noteInterruptedBotChats,
       clearAuthenticationInterruptedChat,
-      releaseAuthenticationPauseForStop: (target) =>
-        getDesktopAuthPauseBridge()?.releaseAuthenticationPauseForStop(target),
+      releaseAuthenticationPauseForStop: (target, attemptId) =>
+        getDesktopAuthPauseBridge()?.releaseAuthenticationPauseForStop(
+          target,
+          attemptId,
+        ),
       releaseAuthenticationPause: (target, attemptId): void => {
         getDesktopAuthPauseBridge()?.releaseAuthenticationPause(
           target,
@@ -180,9 +188,9 @@ export function createDesktopAgentSessionHostPort(
         );
       },
       pauseForAuthentication: async (target, attemptId): Promise<void> => {
-        const { getChatQueueService } =
-          await import('../services/chat-queue-service');
-        await getChatQueueService().pauseForAuthentication(target, attemptId);
+        const { pauseChatForAuthentication } =
+          await import('../canopy-runtime/daemon-chat-ingest-route');
+        await pauseChatForAuthentication(target, attemptId);
       },
     },
     get readPreferencesFile(): AgentSessionHostPort['readPreferencesFile'] {

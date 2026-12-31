@@ -21,7 +21,6 @@ import type { JSX } from 'react';
 import { liveSharePresenceLabel } from './LiveShareButton';
 import { LIVE_COLLABORATION_VIEWING_LABEL } from './live-collaboration-copy';
 
-/** The owner's sidebar context row for the entry, read-only (CAN-10739). */
 export interface LiveShareViewerContextRow {
   readonly pullRequest: WorktreeRowPrStatus | null;
   readonly diff: WorktreeRowDiffStats | null;
@@ -31,41 +30,21 @@ export interface LiveShareViewerBarProps {
   readonly title: string;
   readonly ownerName: string;
   readonly ownerImage: string | null;
-  /** The worktree's name, once known. */
   readonly entryName?: string | null;
-  /**
-   * The owner's context row (its PR with CI, and lines changed), when the
-   * owner's computer sends it.
-   */
   readonly context?: LiveShareViewerContextRow | null;
-  /** The owner's computer is connected now. */
   readonly connected: boolean;
   readonly reconnecting: boolean;
   readonly notUpdating: boolean;
-  /** Null when the owner's computer publishes no layout. */
   readonly follow: {
     readonly following: boolean;
     readonly onFollow: () => void;
     readonly onStopFollowing: () => void;
   } | null;
-  /** The other people in the chats this view has open. */
   readonly others: readonly AvatarStackPerson[];
-  /** Shown as "N here" only when `others` cannot be known. */
   readonly fallbackCount?: number;
   readonly onClose: () => void;
 }
 
-/**
- * A live share viewer's bar (CAN-10560): whose share this is on the left,
- * with the owner's sidebar context row (CAN-10739) after the worktree's
- * name; on the right, the follow control, the other people here, and Close.
- * Host-neutral and callback driven.
- *
- * The follow control says the state and offers the opposite action
- * (CAN-10739): while following, "Following <owner>" beside a "Stop
- * following" button; otherwise a "Follow <owner>" button. It is one button
- * whose label changes, so keyboard focus stays on it.
- */
 export function LiveShareViewerBar({
   title,
   ownerName,

@@ -1,5 +1,4 @@
 import { resolveClientAppError } from '@canopy/desktop-instrumentation/client';
-import { extractIpcErrorMessage } from '@/lib/errors';
 import { toAppError } from '@canopy/protocol/app-errors';
 import { inlineFailure } from '@/lib/inline-app-error';
 import type { ComposerWorkDrawerSections } from '@canopy/ui-app';
@@ -21,7 +20,6 @@ import {
   githubBackgroundTrayRun,
   githubPullRequestBackgroundTrayRun,
   pipelineBackgroundTrayRun,
-  pipelineTrayRunStatus,
   type BackgroundTrayAgent,
   type BackgroundTrayCounts,
   type BackgroundTrayRun,
@@ -62,7 +60,13 @@ import {
   usePipelineRunsStore,
 } from '@/stores/pipelineRunsStore';
 import { usePipelineExecutionSummaryInterest } from '@/stores/pipelineDetailCoordinator';
-import { gitActionFailureRaiser, useGitHubStore } from '@/stores/githubStore';
+import {
+  chatFailurePlace,
+  failureDetails,
+  raiseActionFailure,
+  type ActionFailureInput,
+} from '@/stores/actionFailureStore';
+import { gitActionFailureRaiser } from '@/stores/githubStore';
 import { openPipelineExecutionFromUi } from '@/lib/panels/open-pipeline-execution';
 import { detectChatStoreSurface } from '@/stores/chat/surface';
 import { backgroundProcessToTask } from '@/lib/background-tasks';
@@ -103,11 +107,6 @@ export interface ChatBackgroundTrayProps {
     readonly worktreeId: string;
     readonly chatId: string;
   };
-  /**
-   * Draws the tray as the Background tab of the composer work drawer
-   * (Compact queue Labs): the host receives the list and its counts, and
-   * places them in `ComposerWorkDrawer`.
-   */
   readonly children?: (
     tray: ReactNode,
     counts: BackgroundTrayCounts,
@@ -115,30 +114,17 @@ export interface ChatBackgroundTrayProps {
   ) => ReactNode;
 }
 
-/**
- * A run's tray state from its live execution state, or `null` before that
- * state loads: a receipt says only how the run started, and trusting it
- * would list a run that finished long ago as live.
- */
-export function trayRunStatus(
-  state: Pick<ExecutionState, 'status' | 'pending_pauses'> | undefined,
-): BackgroundTrayRunStatus | null {
-  return state === undefined
-    ? null
-    : pipelineTrayRunStatus(state.status, state.pending_pauses);
-}
-
-function showPipelineError(message: string): void {
-  useGitHubStore
-    .getState()
-    .addToast(message, 'error', undefined, { category: 'Pipeline' });
+function raiseRunFailure(
+  target: ChatBackgroundTrayProps['target'],
+  failure: ActionFailureInput,
+): void {
+  raiseActionFailure(chatFailurePlace(target), failure);
 }
 
 function openOnGitHub(
   url: string,
   target: ChatBackgroundTrayProps['target'],
 ): void {
-  // A git action that starts while the link opens owns the banner.
   const raiseFailure = gitActionFailureRaiser(
     target.projectId,
     target.worktreeId,
@@ -150,27 +136,18 @@ function openOnGitHub(
   });
 }
 
-/** A watched pull request: its last snapshot and the watcher following it. */
 interface WatchedPullRequest {
   readonly watcherId: string;
-  /** Whether an active watcher still follows it. */
   readonly active: boolean;
   readonly pr: GitHubPullRequestWatchProgress;
 }
 
-/**
- * The pull requests the chat's watchers follow, by row key, the newest
- * observation kept. A pull request has no receipt: its row comes straight
- * from its watchers (desktop only, D1b), and a fired watcher keeps its final
- * state in the fire history.
- */
 function watchedPullRequests(
   summaries: readonly AppAdvisorWatcherSummary[],
   target: ChatBackgroundTrayProps['target'],
 ): ReadonlyMap<string, WatchedPullRequest> {
   const rows = new Map<string, WatchedPullRequest>();
   for (const watcher of summaries) {
-    // Fired watchers count too: the visible-watcher filters drop them.
     if (
       watcher.trigger !== 'github_pull_requests_changed' ||
       watcher.destination.projectId !== target.projectId ||
@@ -200,22 +177,12 @@ function isLiveStatus(status: BackgroundTrayRunStatus): boolean {
   );
 }
 
-/**
- * The desktop's composer background drawer (turn-state phases 39a and 39b,
- * background drawer Phases 04 and 05): the chat's background processes from
- * the activity store, as portable tasks with the Agent activity cards'
- * actions (Stop, output, detail, workflow progress); its live subagents as
- * its transcript publishes them; and the live runs it follows, pipeline and
- * GitHub, as its transcript places them, with their state from the run
- * store and the watcher summaries.
- */
 export function ChatBackgroundTray({
   target,
   children,
 }: ChatBackgroundTrayProps): JSX.Element | null {
   const { projectId, worktreeId, chatId } = target;
   const chatKey = chatBackgroundWorkKey(projectId, worktreeId, chatId);
-  // A Bot's chats list that Bot's active monitors beside their watchers.
   const botMonitors = useBackgroundTrayBotMonitors(
     botIdForProjectId(projectId),
   );
@@ -227,8 +194,6 @@ export function ChatBackgroundTray({
         : all.filter((process) => process.chatId === chatId);
     }),
   );
-  // Published by the chat's transcript (`ChatMessageList`), with each
-  // logged delegate's steps and live status from its own transcript.
   const publishedAgents = useChatBackgroundWorkStore(
     (state) => state.agentsByChat[chatKey] ?? EMPTY_AGENTS,
   );
@@ -246,9 +211,6 @@ export function ChatBackgroundTray({
       }),
     [agentLive, chatKey, publishedAgents],
   );
-  // Main counts every queued or running delegation in the chat's tree; the
-  // drawer counts the ones its transcript has not listed (a turn outside the
-  // loaded page, a nested delegate).
   const liveDelegations = useDelegationActivityStore((state) => {
     const entry =
       state.byChat[chatDelegationKey(projectId, worktreeId, chatId)];
@@ -279,10 +241,7 @@ export function ChatBackgroundTray({
     () => pipelineReceipts.map((receipt) => receipt.executionId),
     [pipelineReceipts],
   );
-  // Keeps these runs' row state cached and live under execution events.
   usePipelineExecutionSummaryInterest(executionIds);
-  // An open run's full state, else its row state: the store keeps full
-  // states only for open runs, and a row has the jobs the dots need.
   const states = usePipelineRunsStore(
     useShallow((state) =>
       executionIds.map(
@@ -298,22 +257,14 @@ export function ChatBackgroundTray({
       ),
     ),
   );
-  // Runs main has no record of (CAN-9866). Their receipts say only how they
-  // started, so they are not listed; their cards stay in their turns. A run
-  // that is in fact live comes back with its next execution event.
   const missing = usePipelineRunsStore(
     useShallow((state) =>
       executionIds.map((id) => isExecutionRecordMissing(state, id)),
     ),
   );
-  // The tray loads a run's row itself: the transcript card that otherwise
-  // loads it may sit in an unmounted turn. A run main has no record of is
-  // not asked about again each time another run's row loads.
   const unloadedKey = executionIds
     .filter((_, index) => states[index] === undefined && !missing[index])
     .join('\0');
-  // Each lookup owns its retry until that ID resolves or leaves the chat.
-  // A sibling finishing must not restart the other reads.
   const lookups = useRef(
     new Map<string, { cancel: () => void; recover: () => void }>(),
   );
@@ -360,8 +311,6 @@ export function ChatBackgroundTray({
           window.clearTimeout(timer);
         },
         recover(): void {
-          // A scheduled retry already covers this event. During a read,
-          // coalesce events and retry only if that read fails.
           if (!failed || timer !== undefined) return;
           if (pending) requested = true;
           else void load();
@@ -398,8 +347,6 @@ export function ChatBackgroundTray({
       void load();
     }
   }, [unloadedKey]);
-  // GitHub state comes from the watcher summaries main already broadcasts,
-  // as the run card reads it; never a request of its own.
   useEffect(() => retainAppAdvisorWatchersBridge(), []);
   const { watchers, completedWatchers } = useAppAdvisorWatchersStore(
     useShallow((state) => ({
@@ -468,8 +415,6 @@ export function ChatBackgroundTray({
       ),
     [completedWatchers, githubReceipts, watchers],
   );
-  // What a watcher last observed is kept, so a run's final state outlives
-  // the watcher's summaries.
   useEffect(() => {
     publishChatBackgroundRuns(chatKey, liveGitHubReceipts);
   }, [chatKey, liveGitHubReceipts]);
@@ -482,8 +427,6 @@ export function ChatBackgroundTray({
       }),
     [chatId, completedWatchers, projectId, watchers, worktreeId],
   );
-  // What a watcher last observed is kept, so a finished pull request
-  // outlives its watcher's summaries.
   useEffect(() => {
     publishChatBackgroundPullRequests(chatKey, watchedNow);
   }, [chatKey, watchedNow]);
@@ -514,8 +457,6 @@ export function ChatBackgroundTray({
       dismissed: state.dismissed,
     })),
   );
-  // Transcript placement sends unresolved receipts here for lookup. Their
-  // launch status alone cannot tell us whether they are still running.
   const candidates = [
     ...pipelineReceipts.flatMap((receipt, index): BackgroundTrayRun[] => {
       const state = states[index];
@@ -539,8 +480,6 @@ export function ChatBackgroundTray({
         pipelineBackgroundTrayRun(receipt.dedupeKey, receipt, known, state),
       ];
     }),
-    // A GitHub run is live only while a watcher follows it: once no watcher
-    // does, its snapshot no longer changes.
     ...liveGitHubReceipts.flatMap((receipt): BackgroundTrayRun[] => {
       const run = githubBackgroundTrayRun(receipt.dedupeKey, receipt);
       const watched = [...watchers, ...completedWatchers].some(
@@ -549,7 +488,6 @@ export function ChatBackgroundTray({
       );
       return run.status === 'running' && !watched ? [] : [run];
     }),
-    // So is an open pull request.
     ...Array.from(pullRequests).flatMap(
       ([key, { active, pr }]): BackgroundTrayRun[] => {
         const run = githubPullRequestBackgroundTrayRun(key, pr);
@@ -566,8 +504,6 @@ export function ChatBackgroundTray({
       markChatBackgroundRunsSeenLive(chatKey, liveRunKey.split('\0'));
     }
   }, [chatKey, liveRunKey]);
-  // A finished run shows only if the tray saw it running, until dismissed,
-  // so an old chat's history never fills the tray.
   const runs = candidates.filter((run) => {
     if (run.status === 'unavailable' || isLiveStatus(run.status)) return true;
     const key = chatBackgroundRunKey(chatKey, run.id);
@@ -578,7 +514,6 @@ export function ChatBackgroundTray({
     () => processes.map(backgroundProcessToTask),
     [processes],
   );
-  // App Advisor reads which process's detail modal is open.
   const reportSelectedProcess = useCallback(
     (selectedTaskId: string | null): void =>
       reportBackgroundProcessSelection({
@@ -595,16 +530,12 @@ export function ChatBackgroundTray({
     processes,
     onSelectedTaskIdChange: reportSelectedProcess,
   });
-  // A scope that doesn't stop its delegates itself (a cloud chat's) offers
-  // neither Stop nor Stop all, as the web leaves both out.
   const { delegationStop } = useScopeCapabilities({ projectId });
   const stopAll = useCallback(
     (): Promise<boolean> =>
       requestManagedDelegationStopAll({ projectId, worktreeId, chatId }),
     [chatId, projectId, worktreeId],
   );
-  // Delegates stop as their Agent activity card stops them; a Claude agent
-  // stops through its own task, in the drawer.
   const stopAgent = useCallback(
     (agent: BackgroundTrayAgent): Promise<boolean> =>
       agent.kind === 'delegate' && agent.target !== null
@@ -628,23 +559,30 @@ export function ChatBackgroundTray({
     [receipts],
   );
   const stopRun = useCallback(
-    (runKey: string): void => {
+    async (runKey: string): Promise<void> => {
       const receipt = pipelineReceipt(runKey);
       if (receipt === null) return;
-      window.pipelines.cancelExecution(receipt.executionId).then(
+      const report = (
+        reason: Pick<ActionFailureInput, 'caught' | 'details'>,
+      ): void =>
+        raiseRunFailure(
+          { projectId, worktreeId, chatId },
+          {
+            source: 'chat-run-stop',
+            message: "Couldn't stop this run.",
+            ...reason,
+            retry: () => stopRun(runKey),
+          },
+        );
+      await window.pipelines.cancelExecution(receipt.executionId).then(
         (result) => {
-          if (!result.success) {
-            showPipelineError(result.error ?? 'Failed to cancel execution');
-          }
+          if (!result.success) report({ details: result.error });
         },
-        (error: unknown) => showPipelineError(extractIpcErrorMessage(error)),
+        (error: unknown) => report(failureDetails(error)),
       );
     },
-    [pipelineReceipt],
+    [chatId, pipelineReceipt, projectId, worktreeId],
   );
-  // The run's own owner, as its transcript card opens it: an App Advisor
-  // chat's run belongs to the worktree it ran in. A GitHub run opens on
-  // GitHub.
   const openRun = useCallback(
     (runKey: string): void => {
       const pullRequest = pullRequests.get(runKey);
@@ -655,7 +593,10 @@ export function ChatBackgroundTray({
       const receipt = receipts[runKey];
       if (receipt === undefined) return;
       if (receipt.kind === 'github_workflow_run') {
-        void openAgentArtifactNavigation(receipt.navigationTarget);
+        void openAgentArtifactNavigation(
+          receipt.navigationTarget,
+          chatFailurePlace(target),
+        );
         return;
       }
       const owner = {
@@ -700,8 +641,6 @@ export function ChatBackgroundTray({
     (run: BackgroundTrayRun): JSX.Element | null => {
       const pullRequest = pullRequests.get(run.id);
       if (pullRequest !== undefined) {
-        // Every watcher of this chat still following it, not only the one
-        // that supplied the newest snapshot.
         const { repository, number } = pullRequest.pr;
         const following = watchers.filter(
           (watcher) =>
@@ -761,22 +700,32 @@ export function ChatBackgroundTray({
     [chatId, projectId, pullRequests, receipts, watchers, worktreeId],
   );
   const resumeRun = useCallback(
-    (runKey: string): void => {
+    async (runKey: string): Promise<void> => {
       const receipt = pipelineReceipt(runKey);
       if (receipt === null) return;
-      usePipelineRunsStore
+      const report = (
+        reason: Pick<ActionFailureInput, 'caught' | 'details'>,
+      ): void =>
+        raiseRunFailure(
+          { projectId, worktreeId, chatId },
+          {
+            source: 'chat-run-resume',
+            message: "Couldn't resume this run.",
+            ...reason,
+            retry: () => resumeRun(runKey),
+          },
+        );
+      await usePipelineRunsStore
         .getState()
         .resumeExecution(receipt.executionId)
         .then(
           (result) => {
-            if (!result.success) {
-              showPipelineError(result.error ?? 'Failed to resume execution');
-            }
+            if (!result.success) report({ details: result.error });
           },
-          (error: unknown) => showPipelineError(extractIpcErrorMessage(error)),
+          (error: unknown) => report(failureDetails(error)),
         );
     },
-    [pipelineReceipt],
+    [chatId, pipelineReceipt, projectId, worktreeId],
   );
   const dismissRun = useCallback(
     (runKey: string): void => dismissChatBackgroundRun(chatKey, runKey),

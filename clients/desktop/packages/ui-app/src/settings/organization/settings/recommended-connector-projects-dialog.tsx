@@ -113,24 +113,12 @@ export interface RecommendedConnectorProjectsDialogProps {
     readonly serverKey: string;
     readonly name: string;
   };
-  /** Null when adding a new recommendation from the catalog picker. */
   readonly existing: OrganizationRecommendedConnector | null;
-  /**
-   * Starting scope when adding a new recommendation: `chosen` on Integrations,
-   * `every` on Project defaults. Falls back to `every` when the organization
-   * has no active projects yet.
-   */
   readonly defaultMode?: RecommendedConnectorProjectsMode;
   readonly onClose: () => void;
   readonly onSaved: () => void;
 }
 
-/**
- * Sets where one connector is recommended across the organization: every
- * project (including new ones, with optional exclusions) or only chosen
- * projects. Used for both pre-selecting projects when adding a recommendation
- * and editing an existing recommendation's scope.
- */
 export function RecommendedConnectorProjectsDialog({
   organizationId,
   server,
@@ -166,18 +154,12 @@ export function RecommendedConnectorProjectsDialog({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<SettingsFailure | null>(null);
   const [query, setQuery] = useState('');
-  // Tracks whether the admin manually toggled individual project checkboxes
-  // during an add flow, so flipping Every project -> Only chosen starts clean
-  // instead of forcing Clear all first.
   const touchedProjects = useRef(false);
 
   useEffect(() => {
     let active = true;
     void (async (): Promise<void> => {
       try {
-        // Load the server snapshot (and visibleProjectsFingerprint) before
-        // reading the project checklist so any project created afterwards is
-        // guaranteed to mismatch the fingerprint under the write lock.
         const complete = await loadCompleteOrganizationRecommendedConnector(
           client,
           organizationId,

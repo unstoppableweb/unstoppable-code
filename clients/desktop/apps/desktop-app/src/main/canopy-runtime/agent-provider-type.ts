@@ -1,6 +1,5 @@
 import type { AgentProviderType } from '@canopy/desktop-shared/types';
 
-// Keyed by the union, so adding a provider fails to compile until it is listed.
 const AGENT_PROVIDER_TYPES: Record<AgentProviderType, true> = {
   claude: true,
   codex: true,

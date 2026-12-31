@@ -53,6 +53,7 @@ export interface CoreWorktreeDiscardExecuteHost {
     context: CanopyHandlerContext,
     execute: () => Promise<CoreWorktreeDiscardResult>,
   ): Promise<CoreWorktreeDiscardResult>;
+  assertWorkspaceRemovable?(workspaceId: string): Promise<void>;
 }
 
 export function createCoreWorktreeDiscardDescribeModule(
@@ -81,8 +82,6 @@ export function createCoreWorktreeDiscardDescribeModule(
 
 type Deletion = Extract<WorkspaceRemovalTarget, { kind: 'delete' }>;
 
-// Called after W5 receipt lookup, revision and source admission, under the
-// desktop deletion lease. Rollback never runs user teardown scripts.
 export async function runWorkspaceRemovalSteps(
   target: Pick<Deletion, 'userDeletion' | 'projectKind'>,
   step: (kind: 'fence' | 'archive' | 'remove') => Promise<unknown>,
@@ -95,6 +94,7 @@ export async function runWorkspaceRemovalSteps(
 
 async function deleteWorkspace(
   sessions: RemovalHostSessions,
+  host: CoreWorktreeDiscardExecuteHost,
   params: CoreWorkspaceDeleteParams,
   context: CanopyHandlerContext,
 ): Promise<CoreWorkspaceDeleteResult> {
@@ -117,7 +117,10 @@ async function deleteWorkspace(
     async (target, step) => {
       if (target.kind !== 'delete')
         throw new Error('Invalid deletion session.');
-      await runWorkspaceRemovalSteps(target, step);
+      await runWorkspaceRemovalSteps(target, async (kind) => {
+        await host.assertWorkspaceRemovable?.(workspaceId);
+        return step(kind);
+      });
       return {
         operationId: deriveCoreLifecycleOperationId(
           context.caller.principalId,
@@ -174,7 +177,7 @@ export function createCoreWorktreeDiscardExecuteModule(
         'core.workspace.removal.hostStep': (params, context) =>
           sessions.exchange(params, context),
         'core.workspace.delete': (params, context) =>
-          deleteWorkspace(sessions, params, context),
+          deleteWorkspace(sessions, host, params, context),
       },
       streams: {},
     },

@@ -4,13 +4,6 @@ import type {
 } from '@canopy/execution-engine/types/pipeline';
 import { getAttentionTracker } from '../services/attention-tracker';
 
-/**
- * Pipeline checkpoints do not belong to a chat turn. Use a stable synthetic
- * chat key so the existing `(worktree, chat)` attention transport can still
- * collapse one live state per execution. Mobile cannot resolve this key as a
- * chat and therefore falls back to the feed, which is the correct pipeline
- * landing surface until the push contract grows a pipeline deep link.
- */
 export function pipelineAttentionChatId(executionId: string): string {
   return `pipeline:${executionId}`;
 }
@@ -43,15 +36,11 @@ function usageLimitDetail(reason: PipelineStatusReason): string | undefined {
   })}`;
 }
 
-/** Project actionable pipeline status reasons into the shared attention path. */
 export function syncPipelineAttention(event: ExecutionEvent): void {
   const projectId = event.state.project_id;
   const worktreeId = event.state.worktree_id;
   if (!projectId || !worktreeId) return;
 
-  // Category priority is load-bearing: input checkpoints get first claim on
-  // the shared rate ceiling, then authentication, then usage limits. Retryable
-  // provider outages are automation concerns and never ask the human to act.
   const statusReasons = event.state.status_reasons ?? [];
   const input = statusReasons.find(
     (candidate) =>
@@ -64,8 +53,6 @@ export function syncPipelineAttention(event: ExecutionEvent): void {
     (candidate) => candidate.kind === 'provider_usage_limit',
   );
   const chatId = pipelineAttentionChatId(event.state.id);
-  // One pipeline execution has one projected state. Reusing one source keeps
-  // transitions last-write-wins even when a reason later cycles back.
   const sourceId = 'pipeline-status';
   const tracker = getAttentionTracker();
 

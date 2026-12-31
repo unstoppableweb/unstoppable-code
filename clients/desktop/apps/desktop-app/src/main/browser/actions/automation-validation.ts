@@ -62,12 +62,6 @@ function present(value: RecordValue, key: string): boolean {
   return hasOwn(value, key) && value[key] !== undefined;
 }
 
-/**
- * The optional `frame` (a frameRef or an iframe CSS selector) with the
- * shared schemas' rules: a non-blank string that scopes a locator only,
- * never a ref or coordinates. The renderer route is not trusted to have
- * applied them.
- */
 function frameError(value: RecordValue, kind: string): string | undefined {
   if (!present(value, 'frame')) return undefined;
   const frame = value.frame;
@@ -279,7 +273,6 @@ function elementTargetError(
   );
 }
 
-/** A file input: a ref, a locator, or a pending chooser's id. */
 function fileInputTargetError(
   value: RecordValue,
   kind: string,
@@ -377,7 +370,6 @@ function setCheckedFieldsError(value: RecordValue): string | undefined {
   );
 }
 
-/** `upload_files` takes a file input or a chooser; `drop_files` takes a drop target. */
 function uploadFilesFieldsError(
   value: RecordValue,
   kind: 'upload_files' | 'drop_files',
@@ -637,7 +629,6 @@ function pointerViewportError(
         return 'Use an element or a point, not both.';
       if (!present(value, 'x') || !present(value, 'y'))
         return 'x and y must be provided together.';
-      // Negative coordinates move the pointer off the page.
       return [value.x, value.y].every(
         (coordinate) =>
           typeof coordinate === 'number' && Number.isFinite(coordinate),
@@ -689,7 +680,6 @@ function pointerViewportError(
   return undefined;
 }
 
-/** Returns a validation message for an untrusted automation command. */
 export function validateBrowserAutomationCommand(
   value: unknown,
 ): string | undefined {
@@ -741,11 +731,6 @@ export function validateBrowserAutomationCommand(
   }
 }
 
-/**
- * The `frame` of an inspect or input-snapshot request. The renderer's IPC
- * handlers check only the browser id, so the service is the boundary: a
- * frame that is present must be a non-empty string.
- */
 export function requestFrame(value: unknown): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== 'string' || value.trim().length === 0)

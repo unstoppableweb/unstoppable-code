@@ -1,9 +1,11 @@
+import { hasUserSuppliedClaudeCredentialInEnv } from '@canopy/core-runtime/node/agent/provider-auth';
 import {
   AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG,
   AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG,
   refusedBillingOwner,
 } from '@canopy/protocol';
-import { isWatchDelegatesCompatibilityName } from '@canopy/desktop-shared/node/delegation/watch-delegates-tombstone';
+import { isWatchDelegatesCompatibilityName } from '@canopy/core-runtime/node/chat/delegation/watch-delegates-tombstone';
+import { parseLeadingInvocationToken } from '@canopy/execution-engine/lib/invocation-prefix-normalizer';
 import {
   bindInMemoryAttachments,
   secretFileReadRedirect,
@@ -50,13 +52,12 @@ import {
   type SkillUsageTracker,
   claudeCodeGraphSteeringContext,
   createManagedDelegationSession,
-  buildClaudeCodeGraphPreToolUseContext,
   isClaudeCodeGraphBuildToolName,
   isClaudeCodeGraphPostToolUse,
   isClaudeCodeGraphToolName,
   loadConfiguredClaudeCodeGraphSourceExtensions,
   beginClaudeCodeGraphToolCall,
-  isClaudeCodeGraphOrientationCurrent,
+  steerClaudeCodeGraphToolUse,
   readClaudeCodeGraphToolAnswer,
   recordClaudeCodeGraphOrientation,
   recordUsageLimitedChat,
@@ -93,6 +94,7 @@ import {
   createE2eClaudeQueryWithPrelude,
   ambientTurnClaudeToolRefusal,
   botModeToolRefusal,
+  planExitRefusal,
 } from './session-host';
 import {
   artifactRepublishRuntimeFields,
@@ -114,6 +116,8 @@ import {
   type ChildToolLiveness,
   readClaudeApiErrorStatus,
 } from '@canopy/agent-transcript';
+import { CANOPY_SESSION_RESTART_EVENT_TYPE } from '@canopy/agent-transcript/types';
+import { readClaudeSessionModelFallback } from '@canopy/agent-transcript/lib/claude-model-fallback';
 import { withProxyFailureRestored } from '@canopy/desktop-shared/node/agent/ai-credits-proxy-failure-restore';
 import { chatInputRefusal } from '@canopy/protocol/remote-control/shell/input-delivery';
 import {
@@ -155,6 +159,7 @@ import {
   withDeliveryDeadline,
 } from '@canopy/desktop-shared/node/agent/providers/claude/claude-input-delivery';
 import { ClaudeSteerContinuation } from '@canopy/desktop-shared/node/agent/providers/claude/claude-steer-continuation';
+import { ChatPluginsUncheckedError } from '@canopy/desktop-shared/node/claude/chat-plugins-unchecked-error';
 import {
   createFirstPromptSignal,
   PRE_SPAWN_SESSION_CLOSED,
@@ -217,10 +222,10 @@ import {
   DEFAULT_CLAUDE_MODEL,
   NO_BILLING_SOURCE_ERROR_CODE,
   hasAnySelections,
+  resolveModelAlias,
   type ApprovalMode,
   type TrackedPlanData,
   type ChatModel,
-  CODE_REVIEW_CHAT_PROJECT_ID,
   OLLAMA_SERVER_UNAVAILABLE_ERROR_CODE,
   type ThinkingLevel,
   type PlanExitRequestEvent,
@@ -232,6 +237,7 @@ import {
   CLAUDE_PLAN_MODE_BOOKKEEPING_CONTEXT,
   isClaudePlanModeBookkeepingTool,
 } from '@canopy/desktop-shared/node/claude/claude-approval-adapter';
+import { reportedToolFolder } from '@canopy/desktop-shared/node/approvals/tool-checks';
 import {
   resolveClaudeModAdmissionContext,
   resolveClaudeModAdmissionLaunch,
@@ -248,7 +254,10 @@ import {
   isClaudeModHotReloadQuestion,
   withClaudeModHotReloadAnswers,
 } from '@canopy/desktop-shared/node/agent/claude-mod-hot-reload-question';
-import { ClaudeModSurfaceBridge } from '@canopy/desktop-shared/node/agent/providers/claude/claude-mod-surface-bridge';
+import {
+  ClaudeModSurfaceBridge,
+  runClaudeModSurfaceCommand,
+} from '@canopy/desktop-shared/node/agent/providers/claude/claude-mod-surface-bridge';
 import { isClaudeModSurfaceMessage } from '@canopy/protocol/extension-ui';
 import { CANOPY_INJECTED_TOOL_REGISTRY } from '@canopy/execution-engine/lib/canopy-injected-tools';
 import {
@@ -274,6 +283,7 @@ import {
   recordClaudeSessionCronHookInput,
   createSessionPhaseTimer,
   recordSessionAccountProxyRoute,
+  recordSessionNativeLogin,
   resetSessionLiveBackgroundTasks,
 } from '@canopy/desktop-shared/node/agent/session/session-manager';
 import { notifySteeringEligibilityChanged } from '@canopy/core-runtime/node/agent/session';
@@ -293,7 +303,10 @@ import {
 } from '@canopy/core-runtime/node/agent/session';
 import { isRecord } from '@canopy/core-runtime/node/type-guards';
 
-import { buildRtkClaudeHooks } from '@canopy/execution-engine/node/rtk/claude-hooks';
+import {
+  buildRtkClaudeHooks,
+  type RtkClaudeHookRewrite,
+} from '@canopy/execution-engine/node/rtk/claude-hooks';
 import { resolveAnthropicMockEnvOverride } from '@canopy/execution-engine/node/e2e-mock-env';
 import { CLAUDE_SESSION_TITLE_OPT_OUT_ENV } from '@canopy/execution-engine/node/claude-session-title';
 import {
@@ -304,43 +317,38 @@ import {
   getChatTurnAuditStatus,
   isPlanHandoffResult,
 } from '@canopy/desktop-shared/node/lib/chat-turn-audit';
+import { attachAnsweredMessageId } from '@canopy/desktop-shared/node/lib/provider-run-reconciliation';
 import {
   claudeQueryFailureState,
   turnEndStateStamp,
 } from '@canopy/desktop-shared/node/agent/turn-end-state';
 import { assertAgentWorkerContext } from '@canopy/desktop-shared/node/lib/agent-worker-context';
+import { isChatEventBacklogCapped } from '@canopy/core-runtime/node/heap-guard/chat-event-backlog';
+
+export { runClaudeModSurfaceCommand };
 
 const SUBAGENT_SECRET_REQUEST_DENIAL =
   'RequestSecrets, RunWithSecrets and WriteSecretsFile are not available to subagents. Use them from the main conversation instead.';
 
-/** The Claude names of the three agent secret tools. */
 const CLAUDE_SECRET_TOOL_NAMES: ReadonlySet<string> = new Set([
   CANOPY_INJECTED_TOOL_REGISTRY.request_secrets.claudeToolName,
+  CANOPY_INJECTED_TOOL_REGISTRY.run_with_secrets.claudeToolName.replace(
+    CANOPY_INJECTED_TOOL_REGISTRY.run_with_secrets.displayName,
+    CANOPY_INJECTED_TOOL_REGISTRY.request_secrets.displayName,
+  ),
   CANOPY_INJECTED_TOOL_REGISTRY.run_with_secrets.claudeToolName,
   CANOPY_INJECTED_TOOL_REGISTRY.write_secrets_file.claudeToolName,
 ]);
 
-/** Map of session keys to their active Query refs — used by stopTaskForClaudeSession. */
 const queryRefs = new Map<string, Query>();
 const sessionOwners = new Map<string, symbol>();
 const CLAUDE_RECEIPT_QUEUE_LIMIT = 256;
 export const CLAUDE_STOP_TIMEOUT_MS = 10_000;
 const CLAUDE_PICKED_MESSAGE_LIMIT = 256;
 
-/**
- * The hosted SDK attempt hook (CAN-9909 G0-3b-2): every SDK attempt's options
- * pass through it last, before `query()`; a throw fails the attempt before
- * any CLI starts. Only the daemon agent host installs one, never main.
- */
 export type HostedClaudeSdkAttempt = (options: QueryOptions) => QueryOptions;
 let hostedClaudeSdkAttempt: HostedClaudeSdkAttempt | undefined;
 
-/**
- * A hosted attempt's tool check, watched for the plan exit: the hosted host
- * answers ExitPlanMode itself, so when it ends the turn there (a deny that
- * interrupts, as main's own plan review does) the turn's result is marked as
- * the plan handoff and settles as done, not as a user interrupt.
- */
 function watchHostedPlanExit(
   options: QueryOptions,
   handOff: () => void,
@@ -360,7 +368,6 @@ function watchHostedPlanExit(
   return { ...options, canUseTool: watched };
 }
 
-/** Installs the process's hosted attempt hook; a second install throws. */
 export function installHostedClaudeSdkAttempt(
   hook: HostedClaudeSdkAttempt,
 ): void {
@@ -369,22 +376,13 @@ export function installHostedClaudeSdkAttempt(
   hostedClaudeSdkAttempt = hook;
 }
 
-/** How long a CLI may outlive its session's query loop before it is SIGKILLed. */
 const CLAUDE_CLI_EXIT_GRACE_MS = 5_000;
 
-/**
- * Nothing reads a CLI once its session's query loop has exited, however the
- * loop ended, and the SDK's own close() and kill escalation may never have
- * run. Close its input as close() would, then SIGKILL its process group
- * through the host unless it exits within the grace.
- */
 function reapClaudeCliAfterLoopExit(cli: SpawnedProcess, key: string): void {
   if (cli.exitCode !== null || (cli.signalCode ?? null) !== null) return;
   try {
     if (!cli.stdin.writableEnded) cli.stdin.end();
-  } catch {
-    // The host already tore stdin down; the exit or the kill below settles it.
-  }
+  } catch {}
   const timer = setTimeout(() => {
     logMainProcessWarn(
       `[claude-session] Claude CLI for ${key} outlived its query loop; killing it`,
@@ -395,10 +393,6 @@ function reapClaudeCliAfterLoopExit(cli: SpawnedProcess, key: string): void {
   cli.once('exit', () => clearTimeout(timer));
 }
 
-/**
- * Key-scoped bookkeeping a session's query loop performs. A session acts on it
- * only while the key is its own: see `getSessionKeyOwnership`.
- */
 interface OwnedSessionKey extends OwnedTurnState {
   release(): void;
 }
@@ -459,6 +453,24 @@ export function interruptClaudeSessionForStop(
   return controller.interrupt(capturedFence);
 }
 
+export function claudeModelToReapplyAfterFallback(live: {
+  fallbackModel: string | undefined;
+  selectedModel: ChatModel | undefined;
+  reappliedFallbackModel?: string;
+}): ChatModel | undefined {
+  const { fallbackModel, selectedModel, reappliedFallbackModel } = live;
+  if (!fallbackModel || !selectedModel) return undefined;
+  const fallback = resolveModelAlias(fallbackModel);
+  if (
+    reappliedFallbackModel !== undefined &&
+    fallback === resolveModelAlias(reappliedFallbackModel)
+  )
+    return undefined;
+  return fallback === resolveModelAlias(selectedModel)
+    ? undefined
+    : selectedModel;
+}
+
 export interface ClaudeCompatibleInvocation {
   providerType: 'claude' | 'ollama';
   sdkModel?: string;
@@ -507,10 +519,7 @@ interface ClaudeEventReceipt {
   readonly creditsOwner: ClaudeCreditsTurnOwner | undefined;
   readonly hasForegroundTurn: boolean;
   readonly gatewayTurnFailure: GatewayTurnFailedEventData | undefined;
-  /**
-   * A wake's turn id, set when this terminal seals it (turn-state phase 40f),
-   * so admission stamps the turn the terminal ended, not the tracker's next.
-   */
+  readonly answeredMessageId: string | undefined;
   wakeTurnId?: string;
 }
 
@@ -544,7 +553,6 @@ function isClaudeRootTerminalEvent(
   );
 }
 
-/** A reply a typed steer interrupted; the steer's turn continues it (CAN-10430). */
 function isClaudeContinuedResult(
   value: unknown,
 ): value is Record<string, unknown> {
@@ -563,6 +571,21 @@ function isClaudeRootErrorEvent(
     isRecord(value) &&
     value.type === 'error' &&
     value.parent_tool_use_id == null
+  );
+}
+
+function claudeEndedToolCalls({
+  type,
+  message,
+}: Record<string, unknown>): string[] {
+  if (type !== 'user' || !isRecord(message) || !Array.isArray(message.content))
+    return [];
+  return message.content.flatMap((block: unknown) =>
+    isRecord(block) &&
+    block.type === 'tool_result' &&
+    typeof block.tool_use_id === 'string'
+      ? [block.tool_use_id]
+      : [],
   );
 }
 
@@ -597,13 +620,6 @@ function readClaudeLifecycleResultIndex(
     : undefined;
 }
 
-/**
- * Resumed Claude sessions can flush a completed background-task notification
- * before they begin the foreground user turn. The SDK gives that side-channel
- * delivery its own zero-turn result, but the long-lived query remains active
- * and subsequently emits the foreground assistant response. Treating this as
- * terminal briefly marks the resumed session as expired in the renderer.
- */
 function isClaudeTaskNotificationPreludeResult(
   event: Record<string, unknown>,
 ): boolean {
@@ -623,17 +639,6 @@ function isClaudeTaskNotificationPreludeResult(
   return kind === 'task-notification' || kind === 'task_notification';
 }
 
-/**
- * Markers the Claude CLI uses to refuse a point-in-time fork resume.
- *
- * `resumeSessionAt` is validated against the source session's main chain, so
- * an anchor the CLI cannot find (a compacted or replaced session file, or a
- * sidechain uuid) is a hard failure rather than a silent full resume: the CLI
- * emits an `error_during_execution` result whose reason lands in `errors`,
- * and the SDK iterator then throws an `Error` carrying the same text.
- * `resumeDropsTurn` is not sent today; its refusal prefix is matched here so
- * adding it later cannot reintroduce an unrecoverable turn.
- */
 const CLAUDE_FORK_RESUME_POINT_REJECTION_MARKERS = [
   'No message found with message.uuid of:',
   'Resume rejected by --resume-drops-turn:',
@@ -645,36 +650,34 @@ function containsClaudeForkResumePointRejection(text: string): boolean {
   );
 }
 
-/**
- * True for the CLI's refusal of a point-in-time fork resume, in either shape:
- * the `error_during_execution` result event, or the error the SDK iterator
- * throws for it.
- */
 function isClaudeForkResumePointRejection(value: unknown): boolean {
-  if (value instanceof Error) {
-    return containsClaudeForkResumePointRejection(value.message);
-  }
-  if (typeof value === 'string') {
-    return containsClaudeForkResumePointRejection(value);
-  }
+  return isClaudeResumeRefusal(value, containsClaudeForkResumePointRejection);
+}
+
+function isClaudeLostSessionRejection(value: unknown): boolean {
+  return isClaudeResumeRefusal(value, (text) =>
+    text.includes('No conversation found with session ID:'),
+  );
+}
+
+function isClaudeResumeRefusal(
+  value: unknown,
+  matches: (text: string) => boolean,
+): boolean {
+  if (value instanceof Error) return matches(value.message);
+  if (typeof value === 'string') return matches(value);
   if (!isRecord(value) || value.type !== 'result' || value.is_error !== true) {
     return false;
   }
   const errors: unknown[] = Array.isArray(value.errors) ? value.errors : [];
   const candidates: unknown[] = [...errors, value.result];
   return candidates.some(
-    (entry) =>
-      typeof entry === 'string' &&
-      containsClaudeForkResumePointRejection(entry),
+    (entry) => typeof entry === 'string' && matches(entry),
   );
 }
 
-/**
- * Sentinel returned by the AI Credits routing resolvers when the defensive
- * backstop fires: the resolver has already emitted a clear error and the caller
- * must abort the session instead of falling back to native provider auth.
- */
 const AI_CREDITS_BACKSTOP_ABORT = 'backstop-abort';
+const PLUGINS_REFUSED = 'plugins-refused';
 
 function getProviderErrorCode(error: unknown): string | undefined {
   if (typeof error !== 'object' || error === null || !('code' in error)) {
@@ -683,7 +686,6 @@ function getProviderErrorCode(error: unknown): string | undefined {
   return typeof error.code === 'string' ? error.code : undefined;
 }
 
-/** Only terminal/error-bearing Claude events can interrupt account recovery. */
 function isClaudeAccountChangeFailureEvent(event: unknown): boolean {
   if (typeof event !== 'object' || event === null) return false;
   if (!('type' in event)) return false;
@@ -695,14 +697,6 @@ function isClaudeAccountChangeFailureEvent(event: unknown): boolean {
   );
 }
 
-/**
- * Resolve AI Credits gateway routing for a Claude session, if active. Returns
- * the proxy env override and gateway model id to apply at session spawn,
- * `'backstop-abort'` when the backstop error was emitted and the caller must
- * not spawn the session, or `null` when routing is inactive / not a
- * Claude-harness model / no cloud context is available (in which case the
- * session uses native provider auth).
- */
 async function resolveClaudeAiCreditsRouting(
   opts: AgentSessionOptions,
   emit: (data: unknown) => void | Promise<void>,
@@ -719,9 +713,6 @@ async function resolveClaudeAiCreditsRouting(
   | typeof AI_CREDITS_BACKSTOP_ABORT
   | null
 > {
-  // Ollama sessions share the Claude-compatible SDK transport, but their
-  // model registry and authentication are entirely local. Never apply Claude
-  // AI Credits availability backstops to an Ollama model.
   if (opts.providerType === 'ollama') {
     return null;
   }
@@ -731,6 +722,7 @@ async function resolveClaudeAiCreditsRouting(
     () =>
       isProviderNativelyAuthenticatedForRouting('claude', 'ai-credits-routing'),
     opts.subscriptionBillingOverride,
+    opts.projectId,
   );
   const attempt = routingAttemptOf(decision);
   const signedOutWithoutBillingSource = decision.kind === 'no-billing-source';
@@ -740,16 +732,6 @@ async function resolveClaudeAiCreditsRouting(
   );
   if (!gatewayCheck.ok) throw new Error(gatewayCheck.message);
   const gatewayEnforced = gatewayCheck.orgRoute;
-  // The confirmed-logout contract behind `no-native-auth` only covers what the
-  // auth probe can see, and the probe deliberately runs without the Canopy
-  // Environments injector that the spawn below uses. A user who supplies their
-  // own `ANTHROPIC_API_KEY` (or a Bedrock/Vertex redirect) through Environments
-  // therefore reads as signed out here while having a working provider at spawn
-  // time — and routing them would SUPPRESS it, since the proxy env blanks
-  // `ANTHROPIC_API_KEY` and is spread after the user environment. Fall through
-  // to the native spawn, which is what `off` mode did before ECW-9091. The
-  // same holds for an `off`-mode sign-out (CAN-7062): the turn is not refused
-  // when Environments supplies a working credential.
   if (
     (attempt?.reason === 'no-native-auth' || signedOutWithoutBillingSource) &&
     !gatewayEnforced &&
@@ -757,11 +739,6 @@ async function resolveClaudeAiCreditsRouting(
   ) {
     return null;
   }
-  // `AgentSessionOptions.model` is optional. Before ECW-9091 a model-less spawn
-  // in `off` mode resolved no attempt and went native; now the attempt is
-  // non-null, so without a default the gateway lookup misses and the backstop
-  // below aborts a session that should just work. Scope the default to the new
-  // reason so `on` / `on-quota` behavior is untouched.
   const selectedModel =
     attempt?.modelId ??
     opts.model ??
@@ -774,11 +751,6 @@ async function resolveClaudeAiCreditsRouting(
     });
     return AI_CREDITS_BACKSTOP_ABORT;
   }
-  // A gateway-only model can never be billed via a native Claude login, so it
-  // must always route through the gateway — even when the attempt resolver
-  // returns null (e.g. a natively-authenticated user with routing mode off who
-  // selected it anyway). The picker greys such rows without credits, but the
-  // session must be robust to a forced/restored selection.
   const entry = resolveGatewayModelEntry(selectedModel);
   if (gatewayEnforced && entry?.origin !== 'org-gateway') {
     await emit({
@@ -790,14 +762,6 @@ async function resolveClaudeAiCreditsRouting(
   }
   const gatewayOnly = entry?.gatewayOnly === true;
   const enforcedOrgRoute = gatewayEnforced && entry?.origin === 'org-gateway';
-  // Confirmed sign-out, routing mode `off`, no explicit credits choice: missing
-  // native auth is not consent to spend credits, and a native spawn would only
-  // fail with a raw `Please run /login` (CAN-7062). Refuse before spawn with the
-  // typed `no_billing_source` error; the renderer restores the composer and the
-  // No billing source banner offers the choice. This is not the runtime "credits
-  // didn't cover the turn" signal, so `emitAiCreditsNoBillingSource` is not
-  // raised. Gateway-only models and enforced organization routes have no native
-  // path and keep routing below.
   if (signedOutWithoutBillingSource && !gatewayOnly && !enforcedOrgRoute) {
     await emit({
       type: 'error',
@@ -810,14 +774,6 @@ async function resolveClaudeAiCreditsRouting(
     return null;
   }
   if (!entry) {
-    // Defensive backstop: the user picked a model AI Credits can't cover. If
-    // they also have no native Claude login, surface a clear error instead of
-    // falling through to a raw native provider auth failure (a 401). The picker
-    // (Part B) prevents this, but the global routing modes ('on'/'on-quota')
-    // resolve an attempt *before* native auth is ever consulted, so a
-    // reason of 'mode'/'session-override' alone does not tell us whether the
-    // user can fall back to a native spawn — re-check native auth here.
-    // (`gatewayOnly` is false in this branch, so `attempt` is non-null.)
     const nativelyAuthenticated =
       attempt?.reason === 'no-native-auth'
         ? false
@@ -828,8 +784,6 @@ async function resolveClaudeAiCreditsRouting(
         error:
           "This model can't be used with AI Credits and Claude isn't connected. Connect Claude or pick a model covered by AI Credits.",
       });
-      // Abort rather than fall through to a native spawn — that would surface a
-      // second raw provider auth failure on top of this clear message.
       return AI_CREDITS_BACKSTOP_ABORT;
     }
     return null;
@@ -881,23 +835,11 @@ async function resolveClaudeAiCreditsRouting(
   const context = await getAiCreditsRoutingContext({
     owner: attribution.workOwner,
   });
-  // Skip routing when the account has no usable AI-credit balance — otherwise
-  // the session is pointed at the gateway only to fail with a 402 instead of
-  // falling back to native provider auth.
   if (!context || !context.creditsEligible) {
-    // A gateway-only model has no native path to fall back to, so a missing
-    // balance must surface a clear message and abort rather than spawn a
-    // session that can't be billed (which would 401/402 natively).
     if (gatewayOnly) {
-      // The steady-state out-of-credits refusal, as in `codex-session.ts`:
-      // stamped so the reducer marks the refused turn and the recovery
-      // surface shows, and a reply wait reads it as out of credits
-      // (CAN-5727).
       await emitAiCreditsNoBillingSource(emit, 'claude');
       await emit({
         type: 'error',
-        // Marks the refused turn only when the balance read settled empty;
-        // a failed or inconclusive read keeps the error unmarked.
         ...(context?.creditsEligibilityKnown === true
           ? {
               [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: true,
@@ -909,31 +851,6 @@ async function resolveClaudeAiCreditsRouting(
       });
       return AI_CREDITS_BACKSTOP_ABORT;
     }
-    // No native login (that is exactly what `no-native-auth` confirms) and no
-    // spendable credits: nothing can pay for this turn. Falling through would
-    // spawn natively and surface a raw `Please run /login`, which names the one
-    // remedy the user may not have. Abort with a message that offers both
-    // (ECW-9091).
-    //
-    // A `mode` / `session-override` attempt resolves before native auth is
-    // consulted, so it says nothing about the login on its own. Re-check it, as
-    // the `!entry` branch above does: a confirmed sign-out with a settled
-    // ineligible balance has nothing to pay for the turn either, and spawning
-    // natively would only surface a raw `Failed to authenticate` (billing setup
-    // gate, 2026-11-25). The re-check reads a status no older than a few
-    // seconds, so a sign-in done outside the app is seen before refusing. An
-    // authenticated or inconclusive probe (`probeFailed` reads as
-    // authenticated) and a credential supplied through Environments keep the
-    // native spawn. A failed or inconclusive credits read (`!context`,
-    // or `creditsEligibilityKnown: false`) also keeps it: only a settled
-    // ineligible balance refuses. Gateway models (Personal and organization)
-    // returned above, and an account proxy route skips this resolver.
-    //
-    // `error_code` makes the abort machine-identifiable (same precedent as
-    // `OLLAMA_SERVER_UNAVAILABLE_ERROR_CODE`). The visible remedy is
-    // `NoBillingSourceBanner`, which renders from the same availability state
-    // and is already on screen when this fires — the desktop transcript has no
-    // error-string surface of its own.
     const refuse =
       attempt?.reason === 'no-native-auth' ||
       (context !== null &&
@@ -944,9 +861,6 @@ async function resolveClaudeAiCreditsRouting(
           'ai-credits-routing',
         )));
     if (refuse) {
-      // CAN-5727: a settled empty balance marks the refused turn, so a reply
-      // wait reads it as out of credits; a failed or inconclusive read, a
-      // sign-in-only refusal, doesn't.
       const balanceEmpty = context !== null && context.creditsEligibilityKnown;
       if (balanceEmpty) await emitAiCreditsNoBillingSource(emit, 'claude');
       await emit({
@@ -954,7 +868,6 @@ async function resolveClaudeAiCreditsRouting(
         ...(balanceEmpty
           ? {
               [AI_CREDITS_NO_BILLING_SOURCE_EVENT_FLAG]: true,
-              // Signing in to Claude runs this model too (CAN-5727).
               [AI_CREDITS_SIGN_IN_RESOLVES_EVENT_FLAG]: true,
               ...refusedBillingOwner(attribution.workOwner),
             }
@@ -1014,9 +927,6 @@ function withChildToolLivenessStamp(
   };
 }
 
-/**
- * Stop a specific task within a Claude session. Called from session-manager.
- */
 export async function stopTaskForClaudeSession(
   projectId: string,
   worktreeId: string,
@@ -1035,9 +945,6 @@ export async function stopTaskForClaudeSession(
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
     const status = /status:\s*([a-z_]+)/i.exec(message)?.[1]?.toLowerCase();
-    // The CLI already reaped the task. Stopping it is a success, but no
-    // terminal notification will ever arrive, so the caller must reconcile the
-    // activity card itself.
     if (
       status === 'killed' ||
       status === 'stopped' ||
@@ -1059,12 +966,6 @@ export type ClaudeNativeSubagentStopOutcome =
   | 'not_running'
   | 'failed';
 
-/**
- * Stop one Claude Task subagent owned by the named root query. The caller must
- * supply the provider task id resolved from that same chat's task_started
- * notification; the UI's tool_use id is used only to ask the SDK to background
- * that exact Task call if it is still foreground.
- */
 export async function stopNativeSubagentForClaudeSession(
   projectId: string,
   worktreeId: string,
@@ -1092,13 +993,6 @@ export async function stopNativeSubagentForClaudeSession(
   }
 }
 
-/**
- * What fills a Claude session's context window, by category, from the live
- * query (the data behind the CLI's /context). `summary` answers from the last
- * response's usage and local estimates, so opening the composer's usage
- * popover never makes extra token-counting API calls. Resolves `null` when
- * the chat has no live query (not started yet, or ended).
- */
 export async function getContextUsageForClaudeSession(
   projectId: string,
   worktreeId: string,
@@ -1121,7 +1015,6 @@ export async function getContextUsageForClaudeSession(
   };
 }
 
-/** An assistant message holding only tool uses Canopy already sent early. */
 function isEarlyClaudeToolUseCopy(
   data: Record<string, unknown>,
   earlyToolUseIds: ReadonlySet<string>,
@@ -1153,10 +1046,6 @@ export class ClaudeCodeProvider implements AgentProvider {
     this.prepareInvocationImpl =
       options?.prepareInvocation ??
       ((model: ChatModel | undefined): Promise<ClaudeCompatibleInvocation> => {
-        // Under the UI-automation/E2E build, redirect the Claude SDK to the mock
-        // LLM server so live chat turns are deterministic. The gate and mock
-        // literals live inside the shared helper, which production builds fold
-        // to `return undefined` (Doc 11).
         const envOverride =
           this.providerType === 'claude'
             ? resolveAnthropicMockEnvOverride()
@@ -1180,8 +1069,6 @@ export class ClaudeCodeProvider implements AgentProvider {
     const sessionOwner = Symbol();
     sessionOwners.set(key, sessionOwner);
     const ownsSession = (): boolean => sessionOwners.get(key) === sessionOwner;
-    // Bind the owner of this chat's work to the context current as it starts
-    // (CAN-3456); a later sidebar switch must not move it.
     captureSessionWorkOwner(opts);
     const codeGraphToolsAdvertised =
       opts.codeGraphToolsAdvertised ??
@@ -1191,12 +1078,9 @@ export class ClaudeCodeProvider implements AgentProvider {
     const sessionOpts: AgentSessionOptions = {
       ...opts,
       codeGraphToolsAdvertised,
-      // One live list: the approval session adds grants to it, and managed
-      // delegates evaluate their approvals against it.
       sessionApprovalRules: opts.sessionApprovalRules ?? [],
     };
     const abortController = new AbortController();
-    // Routing refusals wait for a turn to carry them (CAN-10866).
     const firstPrompt = createFirstPromptSignal(abortController.signal);
     const nativeClaudeSession = this.providerType === 'claude';
     const lifecycleScope = {
@@ -1213,11 +1097,10 @@ export class ClaudeCodeProvider implements AgentProvider {
     const lifecycleProducer = nativeClaudeSession
       ? getClaudeTurnLifecycleProducer(lifecycleScope)
       : undefined;
-    // Ollama binds turns by queue order (no tracker), but canonical root turns
-    // still need each one's start and end.
     const queueOrderLifecycleProducer = nativeClaudeSession
       ? undefined
       : getClaudeTurnLifecycleProducer(lifecycleScope);
+    const deliveredMessageIds = new Map<string, string>();
     let lifecycleTurnStartedAtMs: number | undefined;
     let pendingWakeCause: SpawnedBy | undefined;
     let nativeSessionStateObserved = false;
@@ -1309,7 +1192,6 @@ export class ClaudeCodeProvider implements AgentProvider {
       )
         return false;
       const current = getForegroundFenceIdentity();
-      // A running turn keeps its id while uuid evidence rebinds its message.
       if (fence.turnId !== undefined) return current.turnId === fence.turnId;
       return (
         current.turnId === undefined &&
@@ -1389,7 +1271,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         source: 'result-fallback',
       });
     };
-    /** Returns the sealed turn's id when it is a wake: autonomous, with a cause. */
     const publishLifecycleTerminal = (
       data: Record<string, unknown>,
       turn: RunningClaudeTurn | undefined,
@@ -1425,16 +1306,12 @@ export class ClaudeCodeProvider implements AgentProvider {
             : typeof data.result === 'string'
               ? data.result
               : undefined;
-      // An interrupted result is an error result too; Stop decides first.
       const stopped =
         getChatTurnAuditStatus(data) === 'interrupted' ||
         (turn !== undefined &&
           stopTerminalWaiters.some((waiter) =>
             fenceTargetsTurn(waiter.fence, turn, undefined),
           ));
-      // An event or peer-message wake's cause, or one held while a send could
-      // still bind the turn, arrives at its result, and the reducer takes a
-      // cause from a binding update, not from the turn's end.
       if (binding.spawnedBy !== undefined && causeBeforeSeal === undefined)
         publishLifecycleTurnStarted(binding, 'binding-update');
       lifecycleProducer.turnEnded({
@@ -1459,7 +1336,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         : undefined;
     };
 
-    // Message queue for multi-turn communication (same pattern as Conductor)
     let accountProxyConnectionId: string | undefined;
     const messageQueue: QueuedClaudeMessage[] = [];
     const pickedOrdinaryMessages = new Map<string, PickedClaudeMessage>();
@@ -1481,23 +1357,17 @@ export class ClaudeCodeProvider implements AgentProvider {
     );
     let queryRef: Query | null = null;
     let approvalSessionRef: ApprovalSessionHandle | null = null;
-    // A turn's in-flight tool calls end where its approval cards are
-    // withdrawn, and stay ended for a late request until the next turn
-    // starts: the routes read this signal on every call (CAN-4169).
     let turnCalls = new AbortController();
     const endTurnCalls = (): void => {
       turnCalls.abort();
     };
     let rtkEnabled = opts.rtkEnabled !== false;
     let activeTurn: QueuedClaudeMessage | undefined;
-    // Transcript ownership outlives receipt ownership while a terminal admits.
     const receivedTerminalTurns = new WeakSet<QueuedClaudeMessage>();
     let pendingTurn: QueuedClaudeMessage | undefined;
     let lastCreditsFailureTurn: QueuedClaudeMessage | undefined;
     let lastCreditsFailureOwner: ClaudeCreditsTurnOwner | undefined;
     let runningTurn: RunningClaudeTurn | undefined;
-    // Provider completion fences steering before durable terminal delivery
-    // settles the running turn's transcript and ownership.
     let runningTurnTerminalReceived = false;
     let latestDispatchedUserMessageId: string | undefined;
     let lastDispatchedMessage: QueuedClaudeMessage | undefined;
@@ -1509,14 +1379,14 @@ export class ClaudeCodeProvider implements AgentProvider {
     let currentModel: ChatModel | undefined = opts.model;
     let currentSelectedModel: ChatModel | undefined =
       opts.selectedModel ?? opts.model;
+    let liveFallbackModel: string | undefined;
+    let reappliedFallbackModel: string | undefined;
     let currentPlanMode = opts.planMode ?? false;
     let currentThinkingLevel: ThinkingLevel = opts.thinkingLevel ?? 'high';
     let currentApprovalMode: ApprovalMode = opts.approvalMode ?? 'ask';
     let planModeEnabled = opts.planMode === true;
     let currentAiCreditsRouted = false;
     let currentHostedAiCreditsRouted = false;
-    // The model a user message was sent on, so a typed steer reads its turn's
-    // settings only while that model is still the live one (CAN-10286).
     let typedSteerDispatch:
       | {
           readonly userMessageId: string;
@@ -1526,15 +1396,10 @@ export class ClaudeCodeProvider implements AgentProvider {
     let currentNativeAuthFallback = false;
     let currentGatewayRoute: ClaudeGatewayRouteIdentity | undefined;
     let gatewayTurns: ClaudeGatewayTurnTracker<QueuedClaudeMessage> | undefined;
-    // Weak identity keys bound deduplication to each foreground turn without
-    // retaining completed turns. Routing is captured at query launch, never
-    // re-read from account preferences while consuming delayed provider events.
     const creditsRecoveryTurns = new WeakSet<ClaudeCreditsTurnOwner>();
     const creditsDiagnosticTurns = new WeakSet<ClaudeCreditsTurnOwner>();
     let uncorrelatedCreditsRecovery = false;
     let uncorrelatedCreditsDiagnostic = false;
-    // Reset time from this turn's latest rejected `rate_limit_event`. Claude
-    // reports it separately from the 429 that ends the turn (CAN-4200).
     let lastClaudeRejectedResetsAt: number | undefined;
     let currentProviderSessionId = opts.sdkSessionId;
     const hostedProcesses = new Set<SpawnedProcess>();
@@ -1553,14 +1418,11 @@ export class ClaudeCodeProvider implements AgentProvider {
         isRegistered: () => keyOwnership() === 'registered',
         recordDiagnostic: (diagnostic): void => {
           recordHostedClaudeProcessDiagnostic(context, diagnostic);
-          // The host reports a real PID once; a spawn that never starts doesn't.
           if (diagnostic.kind === 'claude_process_started') onStarted?.();
         },
       });
       hostedProcesses.add(process);
       process.on('exit', (code, signal) => {
-        // The cause lands on the key's entry, so it must be this instance's:
-        // the owner check kills CLIs whose instance has lost the key.
         if (
           ownsSession() &&
           keyOwnership() === 'registered' &&
@@ -1576,9 +1438,7 @@ export class ClaudeCodeProvider implements AgentProvider {
           if (cause) {
             try {
               markSessionTeardownCause(key, cause);
-            } catch {
-              // Session-cause bookkeeping must never block provider cleanup.
-            }
+            } catch {}
           }
         }
         hostedProcesses.delete(process);
@@ -1590,10 +1450,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         reapClaudeCliAfterLoopExit(process, key);
       hostedProcesses.clear();
     };
-    // Teardown runs late: an aborted loop ends only once its CLI exits, and a
-    // replacement may have registered under the same key by then. This
-    // instance's key-scoped state is its own while it is registered, or while
-    // nothing is (a successor registers before it creates any such state).
     const keyOwnership = (): SessionKeyOwnership =>
       getSessionKeyOwnership(key, session);
     const ownedKey: OwnedSessionKey = {
@@ -1607,8 +1463,6 @@ export class ClaudeCodeProvider implements AgentProvider {
           );
           return;
         }
-        // A newer Claude instance for the key, created but not yet
-        // registered, may already hold the key's approvals and routes.
         if (ownsSession()) {
           rejectAllForSession(key);
           trackedPlansBySession.delete(key);
@@ -1623,14 +1477,12 @@ export class ClaudeCodeProvider implements AgentProvider {
       admission: void | Promise<void>,
     ): void => {
       if (!admission || typeof admission.then !== 'function') return;
-      // Chat storage group-commits, so the SDK keeps receiving events during
-      // a pending admission, within a byte bound, so several of this chat's
-      // commits can share one journal sync. Receipt-time signals must fit
-      // beyond the host's forwarding window.
-      const inFlightLimitBytes = Math.max(
-        CLAUDE_STDOUT_IN_FLIGHT_LIMIT_BYTES,
-        CLAUDE_RECEIPT_READ_AHEAD_BYTES,
-      );
+      const inFlightLimitBytes = isChatEventBacklogCapped(key)
+        ? 0
+        : Math.max(
+            CLAUDE_STDOUT_IN_FLIGHT_LIMIT_BYTES,
+            CLAUDE_RECEIPT_READ_AHEAD_BYTES,
+          );
       for (const process of Array.from(hostedProcesses)) {
         withholdClaudeProcessStdoutCreditUntil(
           process,
@@ -1744,7 +1596,6 @@ export class ClaudeCodeProvider implements AgentProvider {
               ? 'failed'
               : 'completed',
         ...(reason ? { terminalReason: reason } : {}),
-        // A turn cleared without its result ended with its query.
         source: terminal === undefined ? 'abort-fallback' : 'result',
       });
       queueOrderLifecycleProducer.sessionState({
@@ -1920,8 +1771,6 @@ export class ClaudeCodeProvider implements AgentProvider {
       if (picked) {
         for (const submissionId of binding.submissionIds)
           pickedOrdinaryMessages.delete(submissionId);
-        // Keep the phase-01 turn id stable while restoring the dispatched
-        // prompt's original skill-accounting eligibility after UUID binding.
         skillUsage.endTurn();
         picked.startSkillUsage(turn.id);
       }
@@ -1990,9 +1839,7 @@ export class ClaudeCodeProvider implements AgentProvider {
             error: evidence,
             ...(turn ? { providerTurnId: turn.turnId } : {}),
           });
-        } catch {
-          // Diagnostics are best effort and must not suppress provider events.
-        }
+        } catch {}
       }
     };
     const clearRunningTurn = (terminal?: Record<string, unknown>): void => {
@@ -2053,7 +1900,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         isClaudeRootTerminalEvent(frame) || isClaudeRootErrorEvent(frame),
     );
 
-    // Author details a Ledger binding records: this session's live settings.
     const readLedgerSettings = (): LedgerChatSettings => ({
       model: currentModel ?? null,
       thinkingEffort: clampThinkingLevelForModel(
@@ -2079,11 +1925,40 @@ export class ClaudeCodeProvider implements AgentProvider {
       );
     };
 
+    const applyModelToQuery = async (
+      model: ChatModel,
+      reappliedAfterFallbackModel?: string,
+    ): Promise<void> => {
+      reappliedFallbackModel = reappliedAfterFallbackModel;
+      liveFallbackModel = undefined;
+      if (!queryRef) return;
+      const invocation = await prepareInvocation(model, 'model-change');
+      await queryRef.setModel(invocation.sdkModel ?? model);
+      await applyCurrentThinkingFlagSettings();
+    };
+
+    const reapplySelectedModelAfterFallback = async (): Promise<void> => {
+      const fallbackModel = liveFallbackModel;
+      const model = claudeModelToReapplyAfterFallback({
+        fallbackModel,
+        selectedModel: currentModel,
+        reappliedFallbackModel,
+      });
+      if (model === undefined) return;
+      try {
+        await applyModelToQuery(model, fallbackModel);
+      } catch (error: unknown) {
+        logMainProcessWarn(
+          '[claude-session] Could not apply the selected model after a fallback',
+          error,
+        );
+      }
+    };
+
     const sendMessage = (
       text: string,
       sendOptions?: AgentSessionSendOptions,
     ): void => {
-      // Refused before anything is queued: the turn names files it must read.
       bindInMemoryAttachments(
         isRecord(opts.pipelineEditorRuntime)
           ? opts.pipelineEditorRuntime.workflowAttachments
@@ -2111,6 +1986,10 @@ export class ClaudeCodeProvider implements AgentProvider {
       pendingOrdinaryMessages.add(queuedMessage);
       pendingTurn ??= queuedMessage;
       firstPrompt.markQueued();
+      if (queuedMessage.userMessageId !== undefined)
+        for (const [uuid, id] of Array.from(deliveredMessageIds))
+          if (id === queuedMessage.userMessageId)
+            deliveredMessageIds.delete(uuid);
       ownedKey.noteSessionMessageQueued(messageQueue.length);
       if (waitingForMessage) {
         const resolver = waitingForMessage;
@@ -2147,10 +2026,7 @@ export class ClaudeCodeProvider implements AgentProvider {
     const receiveEvent = (data: unknown): ClaudeEventReceipt => {
       const receivedAtMonotonicMs = performance.now();
       fenceSteeringForTerminal(data);
-      // The CLI starts a wake turn for a finished task; a prompt that binds
-      // the turn makes it a user turn instead.
       pendingWakeCause = readClaudeWakeCause(data) ?? pendingWakeCause;
-      // A cron job's fire starts its turn with a command no send queued.
       const startedCommand = readClaudeStartedCommandUuid(data);
       if (
         startedCommand !== undefined &&
@@ -2163,10 +2039,11 @@ export class ClaudeCodeProvider implements AgentProvider {
         startRunningTurnForInit();
         openLifecycleTurnForRunningTurn();
       }
+      const sessionFallback = readClaudeSessionModelFallback(data);
+      if (sessionFallback?.subtype === 'model_fallback')
+        liveFallbackModel = sessionFallback.fallbackModel;
       inputDelivery.receive(data);
       managedDelegation?.observe(data, runningTurn?.id);
-      // Bind the session-local turn only from UUID evidence present at receipt;
-      // a queued prompt's FIFO position is not evidence that a wake consumed it.
       observeLifecycleBindingEvidence(data);
       retirePickedMessages(data);
       if (
@@ -2191,7 +2068,6 @@ export class ClaudeCodeProvider implements AgentProvider {
       const creditsFailure =
         currentAiCreditsRouted &&
         detectAiCreditsNoBillingSource(normalizedData);
-      // The next prompt may already have replaced activeTurn before receipt.
       const runningMessage =
         runningTurn?.pickedMessage ??
         (runningTurn?.origin === 'user' &&
@@ -2258,12 +2134,23 @@ export class ClaudeCodeProvider implements AgentProvider {
           }
         }
       }
+      const answeredUuid =
+        nativeClaudeSession &&
+        isRecord(data) &&
+        data.parent_tool_use_id == null &&
+        typeof data.user_message_uuid === 'string'
+          ? data.user_message_uuid
+          : startedCommand;
       const receipt: ClaudeEventReceipt = {
         receivedAtMonotonicMs,
         eventTurn,
         runningTurn,
         creditsOwner,
         gatewayTurnFailure,
+        answeredMessageId:
+          answeredUuid === undefined
+            ? undefined
+            : deliveredMessageIds.get(answeredUuid),
         hasForegroundTurn:
           activeReceiptTurn !== undefined || pendingTurn !== undefined,
       };
@@ -2302,9 +2189,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         detectAiCreditsNoBillingSource(normalizedData);
       const { eventTurn } = receipt;
       const creditsOwner = receipt.runningTurn ?? receipt.creditsOwner;
-      // A wake's root terminal carries its turn id, taken when it sealed the
-      // turn, so the host files the wake's own turn diff under the wake's turn
-      // (turn-state phase 40f).
       const { wakeTurnId } = receipt;
       const executionTurnId =
         isClaudeRootTerminalEvent(data) || isClaudeRootErrorEvent(data)
@@ -2328,6 +2212,8 @@ export class ClaudeCodeProvider implements AgentProvider {
                 : {}),
             }
           : stampedData;
+      if (receipt.answeredMessageId !== undefined && isRecord(eventData))
+        attachAnsweredMessageId(eventData, receipt.answeredMessageId);
       if (
         currentHostedAiCreditsRouted &&
         isAiCreditsFailureEventShape(data, 'claude') &&
@@ -2361,25 +2247,6 @@ export class ClaudeCodeProvider implements AgentProvider {
           ...(creditsOwnerId ? { turnUserMessageId: creditsOwnerId } : {}),
         });
       }
-      // Held until after `onEvent(eventData)` below. Ordering is load-bearing
-      // for the shapes that DO produce an anchor, because the reducer writes
-      // that notice while reducing THIS same event — emitting first would find
-      // no anchor at all. Two shapes qualify (CAN-1814 review round 2):
-      //   - a `result` whose text `isClaudeAuthenticationFailureMessage`
-      //     recognizes, which `handleClaudeResultEvent` turns into a `system`
-      //     message carrying that text;
-      //   - a `{ type: 'error' }` event, which `handleClaudeErrorEvent` turns
-      //     into a `system` `Error: <message>` notice.
-      //
-      // Ordering is NOT what keeps the failure off the wrong block. The shapes
-      // `classifyAgentFailure` accepts that write NO block are
-      // `{ type: 'assistant', error: 'authentication_failed' }` — the assistant
-      // handler returns state untouched when the event carries no content
-      // blocks — and a `result` whose body is unrecognized but whose turn
-      // buffered an HTTP 401 elsewhere. For those,
-      // `attachAuthFailureToMessages` deliberately attaches nothing rather than
-      // falling back to the newest text block — which was the user's own prompt
-      // bubble (CAN-1814 review).
       let providerAuthEvent: CanopyAuthFailureEventData | null = null;
       const sideAdmissions: Promise<void>[] = [];
       const trackSideAdmission = (admission: void | Promise<void>): void => {
@@ -2388,8 +2255,6 @@ export class ClaudeCodeProvider implements AgentProvider {
           sideAdmissions.push(Promise.resolve(admission));
         }
       };
-      // Every notice derived from this event names the agent it came from, so
-      // a sub-agent's failure is never read as the root turn's (CAN-4629).
       const emitDerivedNotice = scopeDerivedNotices(onEvent, eventData);
       const proxyInterruption =
         isRecord(data) &&
@@ -2412,8 +2277,6 @@ export class ClaudeCodeProvider implements AgentProvider {
       if (proxyInterruption) {
         trackSideAdmission(recordUsageLimitedChat(proxyInterruption));
       }
-      // A proxy account's sign-in or limit is not the user's own, so it never
-      // starts native account recovery (CAN-4020).
       const resume =
         isClaudeAccountChangeFailureEvent(data) &&
         !isSessionAccountProxyRouted(
@@ -2440,31 +2303,29 @@ export class ClaudeCodeProvider implements AgentProvider {
           emitAiCreditsNoBillingSource(emitDerivedNotice, 'claude'),
         );
       }
-      // Feed the common on-quota state so any surface's next session recreates
-      // through AI Credits when Claude's native quota is reached (CAN-838), and
-      // surface the shared usage-limit banner on every chat surface.
-      // A 429 from an AI gateway route is that gateway's rate limit or
-      // balance, not Claude's quota: marking Claude's quota would steer every
-      // surface to credits, and the banner would offer the wrong remedy.
       if (
         resumeReason === 'usage_limit' &&
         !isOrgGatewayRoute(currentSelectedModel) &&
         detectClaudeQuotaReached(data)
       ) {
         const resetsAt = lastClaudeRejectedResetsAt ?? resume?.resetsAt;
-        markProviderQuotaReached('claude', resetsAt, startQuotaObservation());
+        markProviderQuotaReached(
+          'claude',
+          resetsAt,
+          startQuotaObservation(),
+          opts.projectId,
+        );
         trackSideAdmission(
           emitAiCreditsUsageLimitReached(emitDerivedNotice, 'claude', resetsAt),
         );
-        // Recorded before this event, and so before the turn ends, reaches
-        // the chat: the notice reads the record again once the turn ends
-        // (CAN-8413). A failed write never holds the event back.
         trackSideAdmission(
           (async (): Promise<void> => {
             const interruptedUserMessageId = activeTurn?.userMessageId;
             const detectedAt = Date.now();
-            const usageResumeAccountEmail =
-              peekProviderAccountIdentity('claude')?.accountEmail;
+            const usageResumeAccountEmail = peekProviderAccountIdentity(
+              'claude',
+              opts.projectId,
+            )?.accountEmail;
             const workspace = await resolveWorkspaceRecordingSnapshot(
               opts.projectId,
             );
@@ -2489,15 +2350,10 @@ export class ClaudeCodeProvider implements AgentProvider {
           }),
         );
       }
-      // A turn's result is its last frame; its reset time never applies to a
-      // later turn.
       if (isRecord(data) && data.type === 'result') {
         lastClaudeRejectedResetsAt = undefined;
       }
       if (resumeReason === 'authentication' && accountScope === 'native') {
-        // A stale credential can keep the cached status at signed in while
-        // every native turn fails; re-probe (deduped and rate-limited) so a
-        // confirmed sign-out reaches billing readiness.
         refreshProviderAuthAfterNativeFailure('claude');
         const classification = classifyAgentFailure({
           provider: 'claude',
@@ -2582,14 +2438,7 @@ export class ClaudeCodeProvider implements AgentProvider {
             ? Promise.resolve(delivery).then(deliverGatewayFailure)
             : deliverGatewayFailure();
         }
-        // `recordSessionEvent` is session bookkeeping (lastActivityAt,
-        // lastEventType, wake lock) and never reaches the renderer; `onEvent`
-        // is the delivery path. Deliberately NOT also recorded: stamping
-        // `lastEventType: 'canopy_auth_failure'` after a terminal `result` would
-        // hide the terminal event from restore.
         if (stampedProviderAuthEvent) {
-          // Stamped like every other emitted event. Only terminal events
-          // consult turn ids today, but skipping the stamp is a latent trap.
           if (delivery && typeof delivery.then === 'function') {
             return Promise.resolve(delivery).then(() => {
               if (
@@ -2732,15 +2581,11 @@ export class ClaudeCodeProvider implements AgentProvider {
             return abortForStopFallback(fence, capturedQuery);
           return { outcome: 'interrupted', fence };
         }
-        // An idle session has no foreground turn: Stop leaves it untouched.
         if (fence.turnId === undefined && fence.userMessageId === undefined)
           return { outcome: 'interrupted', fence };
         approvalSessionRef?.invalidatePending?.();
         endTurnCalls();
 
-        // A query can be unavailable while the first invocation is still
-        // preparing. Abort against the captured owner before withdrawing its
-        // staged message, since withdrawal clears its pending projection.
         if (
           !capturedQuery ||
           capturedQuery !== queryRef ||
@@ -2764,10 +2609,7 @@ export class ClaudeCodeProvider implements AgentProvider {
           waiter.resolve = resolve;
         });
         stopTerminalWaiters.push(waiter);
-        // A reply held for a steer is the turn's terminal for this Stop.
         steerContinuation.release();
-        // Only a running root turn owes a terminal; the sweep withdraws a
-        // send that has not started one.
         const stopsRunningTurn = fence.turnId !== undefined;
 
         try {
@@ -2819,8 +2661,6 @@ export class ClaudeCodeProvider implements AgentProvider {
 
     const runPromise = Promise.resolve().then(async () => {
       if (managedDelegationEnabled(sessionOpts)) {
-        // The host loads its delegation service only once this session
-        // actually enables managed child agents.
         managedDelegation = await createManagedDelegationSession({
           harness: 'claude',
           onTranscript: (delegation, options): void => {
@@ -2860,8 +2700,6 @@ export class ClaudeCodeProvider implements AgentProvider {
           waitingForMessage = resolver;
         },
         (message) => {
-          // A new user turn ends the last one's calls; a steer that didn't
-          // interrupt keeps the running turn's.
           if (!message.steering || turnCalls.signal.aborted) {
             turnCalls.abort();
             turnCalls = new AbortController();
@@ -2870,8 +2708,6 @@ export class ClaudeCodeProvider implements AgentProvider {
             activeTurn = message;
             lastCreditsFailureTurn = undefined;
             lastClaudeRejectedResetsAt = undefined;
-            // A new user turn resolves any prior plan-review or terminal-error
-            // attention state for this chat before the next outcome is known.
             getAttentionTracker().clear(
               opts.projectId,
               opts.worktreeId,
@@ -2900,6 +2736,14 @@ export class ClaudeCodeProvider implements AgentProvider {
           lastDispatchedMessage = message;
           if (message.userMessageId !== undefined)
             latestDispatchedUserMessageId = message.userMessageId;
+          if (!message.steering && message.userMessageId !== undefined)
+            for (const uuid of [deliveryUuid, message.submissionId])
+              if (uuid) deliveredMessageIds.set(uuid, message.userMessageId);
+          while (deliveredMessageIds.size > CLAUDE_PICKED_MESSAGE_LIMIT) {
+            const oldest = deliveredMessageIds.keys().next();
+            if (oldest.done) break;
+            deliveredMessageIds.delete(oldest.value);
+          }
           if (lifecycleTracker) {
             const submissionId = message.submissionId ?? deliveryUuid;
             if (submissionId) {
@@ -2939,7 +2783,6 @@ export class ClaudeCodeProvider implements AgentProvider {
             } else legacyPickedOrdinaryMessages.push(picked);
           }
         },
-        // The SDK reader is the only caller, so every frame here is a provider frame.
         (data) => {
           contractGuard.observe(data, isClaudeRootTerminalEvent(data));
           return receiveEvent(data);
@@ -2989,6 +2832,8 @@ export class ClaudeCodeProvider implements AgentProvider {
           pendingTurn !== undefined,
         (q) => {
           if (queryRef !== q) {
+            liveFallbackModel = undefined;
+            reappliedFallbackModel = undefined;
             activeProcessOwner = Symbol('native-claude-process');
             nativeSessionStateObserved = false;
             lastResultFallbackStateTurnId = undefined;
@@ -3028,12 +2873,10 @@ export class ClaudeCodeProvider implements AgentProvider {
         },
         () => turnCalls.signal,
         steerContinuation,
+        () => latestDispatchedUserMessageId,
+        reapplySelectedModelAfterFallback,
       );
     });
-    // _runQuery settles (it catches its own startup/runtime errors) exactly
-    // when the query loop has exited and its cleanup unregistered the
-    // session — after that point queued messages can never be drained, even
-    // though neither destroyRequested nor the abort signal was set.
     void runPromise.then(
       () => {
         queryLoopExited = true;
@@ -3096,9 +2939,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         };
       },
       getSteeringWorkingDirectory: () => opts.cwd,
-      // The settings the running user turn applies right now: Claude applies
-      // thinking changes to the live query at once, so the live values are
-      // the turn's. The typed steer compares them with the turn's dispatch.
       getTypedSteerAppliedSettings(turnId) {
         const turn = runningTurn;
         if (
@@ -3178,10 +3018,6 @@ export class ClaudeCodeProvider implements AgentProvider {
             refuseBeforeHandoffOnDeadline: handoff !== undefined,
           },
         );
-        // A typed steer interrupts a reply with no tool call in flight once
-        // Claude has queued it, so it is answered now (CAN-10430). Only the
-        // `claude` provider launches with `perTaskStopAffordance`, which keeps
-        // background tasks alive through an interrupt.
         if (handoff && providerType === 'claude')
           void submitted.then((result) => {
             if (
@@ -3232,12 +3068,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         return currentProviderSessionId;
       },
       isDisposed(): boolean {
-        // destroy() sets destroyRequested; cancel() aborts the controller,
-        // which permanently ends the SDK query loop and unregisters the
-        // session; and a query loop that exited on its own (caught startup
-        // or runtime error) unregisters the session without setting either
-        // flag. In all three cases a message queued after the fact can never
-        // reach the provider.
         return (
           destroyRequested || abortController.signal.aborted || queryLoopExited
         );
@@ -3252,8 +3082,6 @@ export class ClaudeCodeProvider implements AgentProvider {
           disposeSkillUsage();
           inputDelivery.dispose();
           abortController.abort();
-          // Stop ends this turn and its query, never the chat's delegations:
-          // they keep running under the chat root until the user stops them.
           detachManagedDelegation();
         }
       },
@@ -3265,14 +3093,10 @@ export class ClaudeCodeProvider implements AgentProvider {
         abortController.abort();
         endTurnCalls();
         ownedKey.release();
-        // Unblock any waiting message promise so the generator can exit
         if (waitingForMessage) {
           waitingForMessage(undefined);
           waitingForMessage = null;
         }
-        // Recreate-on-next-turn waits on destroy(); do not let a replacement
-        // session register under this key while the old query is still cleaning
-        // up keyed session state.
         return runPromise;
       },
       setManagedDelegationMode(mode): void {
@@ -3290,9 +3114,6 @@ export class ClaudeCodeProvider implements AgentProvider {
           currentApprovalMode === 'full-access' &&
           (opts.approvalMode ?? 'ask') !== 'full-access'
         ) {
-          // This query was launched without the SDK's dangerous-skip
-          // capability. The plan-mode toggle marks the session for next-turn
-          // recreation, so keep the existing query in plan mode until then.
           return;
         }
         await queryRef.setPermissionMode(
@@ -3301,14 +3122,10 @@ export class ClaudeCodeProvider implements AgentProvider {
         currentPlanMode = enabled;
       },
       async setApprovalMode(mode: ApprovalMode) {
-        // A newly created query already has this mode. Besides avoiding an
-        // unnecessary control request, this lets fork recovery receive its
-        // first prompt even if the original query rejects its resume point.
         if (mode === currentApprovalMode) return;
         const previousMode = currentApprovalMode;
         currentApprovalMode = mode;
         approvalSessionRef?.setMode(mode);
-        // Leaving Full access withdraws the chat's ambient values first.
         await ambientSecretModeChanged({
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
@@ -3319,9 +3136,6 @@ export class ClaudeCodeProvider implements AgentProvider {
           mode === 'full-access' &&
           (opts.approvalMode ?? 'ask') !== 'full-access'
         ) {
-          // This query was not launched with the SDK's dangerous-skip
-          // capability. The caller marks it for next-turn recreation; avoid
-          // asking the existing query to enter an unsupported bypass mode.
           return;
         }
         try {
@@ -3353,17 +3167,12 @@ export class ClaudeCodeProvider implements AgentProvider {
       async setModel(model: ChatModel) {
         currentModel = model;
         currentSelectedModel = model;
-        if (!queryRef) return;
-        const invocation = await prepareInvocation(model, 'model-change');
-        await queryRef.setModel(invocation.sdkModel ?? model);
-        await applyCurrentThinkingFlagSettings();
+        await applyModelToQuery(model);
       },
     };
 
     const lifecycleRouteSession = session;
 
-    // Ollama shares the SDK process plumbing, but retains its existing queue
-    // and cancellation behavior. Native Claude delivery controls are opt-in.
     if (this.providerType !== 'claude') {
       delete session.getSteeringCapabilities;
       delete session.getSteeringWorkingDirectory;
@@ -3451,25 +3260,15 @@ export class ClaudeCodeProvider implements AgentProvider {
     setAccountProxyConnectionId?: (connectionId: string | undefined) => void,
     turnSignal?: () => AbortSignal,
     steerContinuation?: ClaudeSteerContinuation,
+    lastDispatchedUserMessageId?: () => string | undefined,
+    beforeOrdinaryPrompt?: () => Promise<void>,
   ): Promise<void> {
     let terminalEmitted = false;
     let accountProxyConnectionId: string | undefined;
-    /** Ends the transcript's account switch lines for this query (CAN-4021). */
     let stopAccountProxySwitches: (() => void) | undefined;
-    // Opened below with the default Canopy route or the App Advisor route
-    // when the Ledger exposure gate passes; fixed for this query's lifetime.
-    // A holder, because the prompt generator reads it after the assignment
-    // below.
     const ledger: { tools: LedgerChatToolsSession | null } = { tools: null };
     let terminalTurn: QueuedClaudeMessage | undefined;
-    /**
-     * The user message of the last root turn that ended in a successful
-     * result, while no later turn has started: the only turn a Claude
-     * `prompt_suggestion` may follow. Wakes, task notifications and cron turns
-     * have no person waiting to type, so they leave it unset.
-     */
     let suggestibleTurnUserMessageId: string | undefined;
-    /** The turn whose plan went to review, which its result then marks. */
     let planHandoff: { turn: QueuedClaudeMessage | undefined } | undefined;
     let lastRootAssistantContext:
       | {
@@ -3500,7 +3299,6 @@ export class ClaudeCodeProvider implements AgentProvider {
     setRunningTurnStartEffect(resetCodeGraphTurnState);
     const invocationProvider = this.providerType;
     let approvalSession: ApprovalSessionHandle | undefined;
-    // Full-access ambient secrets for this CLI process's own commands.
     let ambientSecrets: ClaudeAmbientSecretEnv | null = null;
     let closeClaudeModSurface: (() => void) | undefined;
     try {
@@ -3521,11 +3319,8 @@ export class ClaudeCodeProvider implements AgentProvider {
         phase: 'claude.prepare_invocation.complete',
       });
 
-      // Resolve plugin selections into SDK plugin configs
       let sdkPlugins: { type: 'local'; path: string }[] = [];
       let resolvedMcpServers: Record<string, McpServerConfig> = {};
-      // One overlay pass: effective selections are computed here (with all
-      // overlay IO) and passed straight into resolvePlugins.
       const pluginContext = await resolveEffectiveChatPluginContext(
         opts.pluginSelections,
         opts,
@@ -3533,10 +3328,8 @@ export class ClaudeCodeProvider implements AgentProvider {
       );
       const effectiveSelections = pluginContext.selections;
       const settingSources = ['user', 'project', 'local'] as const;
-      // Inspect the config dir the child gets: its agent env plus overrides.
       const claudeModAdmissionEnvironment = {
         environment: { runtime: 'agent' as const, workspaceId: opts.projectId },
-        // A resume or fork reloads the Mods Claude wrote in that session.
         ...(opts.sdkSessionId ? { sessionId: opts.sdkSessionId } : {}),
         ...(invocation.envOverride?.CLAUDE_CONFIG_DIR !== undefined
           ? { claudeConfigDir: invocation.envOverride.CLAUDE_CONFIG_DIR }
@@ -3547,7 +3340,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         settingSources,
         ...claudeModAdmissionEnvironment,
       });
-      // The CLI's session, whose dev-mods folder holds the Mods Claude writes.
       let claudeProviderSessionId = opts.sdkSessionId;
       const claudeModSurface = new ClaudeModSurfaceBridge(
         {
@@ -3555,22 +3347,17 @@ export class ClaudeCodeProvider implements AgentProvider {
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
         },
-        claudeModAdmissionContext !== undefined,
-        // Init arrives on the live attempt, so the query exists by then.
+        claudeModAdmissionContext?.enabled === true,
         (request) => queryResult.request(request),
         (host) => queryResult.setUiHost(host),
+        lastDispatchedUserMessageId,
       );
       closeClaudeModSurface = (): void => claudeModSurface.close();
-      // The consent epoch when the person picked "Turn them on".
       let claudeModHotReloadAcceptedEpoch: number | undefined;
-      // The CLI sends the question's block only once it is answered, but the
-      // Portal attaches its card to that block: send it first, drop the copy.
       const earlyClaudeToolUseIds = new Set<string>();
       let emitEarlyClaudeEvent:
         | ((data: Record<string, unknown>) => void)
         | undefined;
-      // Claude reloads those Mods as they change, so consent follows them to
-      // each turn's end; admission off (no context) records nothing.
       const recordClaudeSessionModConsent = (): void => {
         const claudeConfigDir = claudeModAdmissionContext?.claudeConfigDir;
         const sessionId = claudeProviderSessionId;
@@ -3578,8 +3365,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         if (acceptedEpoch === undefined || !claudeConfigDir || !sessionId) {
           return;
         }
-        // A Disallow or the kill switch since the answer ends the consent
-        // instead of being undone by it.
         if (currentClaudeModConsentEpoch() !== acceptedEpoch) {
           claudeModHotReloadAcceptedEpoch = undefined;
           return;
@@ -3605,11 +3390,18 @@ export class ClaudeCodeProvider implements AgentProvider {
             )
           : 200;
 
-      if (
-        hasAnySelections(effectiveSelections) ||
-        opts.packageOverlay ||
-        claudeModAdmissionContext !== undefined
-      ) {
+      const launchFailureEvent = (error: unknown): Record<string, unknown> => ({
+        type: 'error',
+        error: error instanceof Error ? error.message : String(error),
+        ...turnEndStateStamp(claudeQueryFailureState(error)),
+      });
+      const loadPlugins = async (): Promise<void> => {
+        if (
+          !hasAnySelections(effectiveSelections) &&
+          !opts.packageOverlay &&
+          claudeModAdmissionContext === undefined
+        )
+          return;
         try {
           ownedKey.recordSessionEvent({
             type: 'phase',
@@ -3637,6 +3429,11 @@ export class ClaudeCodeProvider implements AgentProvider {
                 ? { packageOverlay: opts.packageOverlay }
                 : {}),
               ...unattendedPluginOptions(opts),
+              chatSelections: opts.pluginSelections,
+              pluginDefaults: {
+                defaultsUnread: pluginContext.defaultsUnread,
+                untouchedAppPlugins: pluginContext.untouchedAppPlugins,
+              },
               ...(pluginContext.preferences
                 ? { preferences: pluginContext.preferences }
                 : {}),
@@ -3657,11 +3454,10 @@ export class ClaudeCodeProvider implements AgentProvider {
             phase: 'claude.resolve_plugins.complete',
           });
         } catch (err) {
+          if (err instanceof ChatPluginsUncheckedError) throw err;
           // eslint-disable-next-line no-console
           console.error('[plugin-resolver] Failed to resolve plugins:', err);
           if (claudeModAdmissionContext) {
-            // Without the resolver's decision, launch with no selected
-            // plugins and still turn off unadmitted ambient Mods.
             sdkPlugins = [];
             const ambientOnly = await resolveClaudeModAdmissionLaunch({
               cwd: opts.cwd,
@@ -3678,17 +3474,20 @@ export class ClaudeCodeProvider implements AgentProvider {
               : undefined;
           }
         }
-      }
+      };
+      const loaded = await resolveRoutingForQueuedPrompt(loadPlugins, {
+        abort: PLUGINS_REFUSED,
+        emit: (data) => emitEvent(data),
+        firstPrompt,
+        failureEvent: launchFailureEvent,
+      });
+      if (loaded === PRE_SPAWN_SESSION_CLOSED || loaded === PLUGINS_REFUSED)
+        return;
       replaceClaudeModAdmissionSessionRecords(
         key,
         claudeModAdmission?.skippedMods ?? [],
       );
 
-      // A point-in-time fork of a chat taken mid tool call resumes at an
-      // assistant entry whose calls are still open; its first prompt must
-      // answer them or the provider rejects the dangling tool_use.
-      // Only a well-formed forked resume ends on those calls; a runtime
-      // rejection strips these blocks from the replayed fresh prompt.
       let pendingForkToolResults =
         opts.sdkSessionId &&
         opts.claudeForkSession &&
@@ -3710,10 +3509,7 @@ export class ClaudeCodeProvider implements AgentProvider {
         uuid?: UUID;
       }
       const stagedHandoffs = new WeakMap<ClaudePromptMessage, () => boolean>();
-      // A new native conversation with no stored history starts by replaying
-      // the chat's earlier turns, once, ahead of its first normal message.
       let historyRecoveryPending = opts.nativeHistory !== undefined;
-      // Async generator for multi-turn prompts (same pattern as Conductor claudeHandler.ts:1164-1196)
       const promptInput =
         (async function* (): AsyncGenerator<ClaudePromptMessage> {
           while (!abortController.signal.aborted) {
@@ -3730,11 +3526,12 @@ export class ClaudeCodeProvider implements AgentProvider {
             }
 
             if (queuedMessage === undefined) {
-              // Session destroyed
               return;
             }
 
-            const inventory = await loadCachedInventory().catch(() => null);
+            const inventory = parseLeadingInvocationToken(queuedMessage.text)
+              ? await loadCachedInventory(invocationProvider).catch(() => null)
+              : null;
             if (abortController.signal.aborted) return;
             const normalizedText = inventory
               ? normalizeInvocationToken(
@@ -3764,16 +3561,11 @@ export class ClaudeCodeProvider implements AgentProvider {
                 ) ?? [],
               );
             };
-            // Claude reports a steer's lifecycle under the UUID it was sent
-            // with, and input delivery knows it only by its attempt id, so a
-            // delegate's steered message keeps that id, not its delivery id.
             const deliveryUuid = queuedMessage.steering
               ? queuedMessage.submissionId
               : (managedDelegation?.parent.nativeMessageUuid(
                   queuedMessage.userMessageId,
                 ) ?? queuedMessage.submissionId);
-            // A normal turn starts with a bounded hint when entries assigned
-            // to this chat changed since it last looked.
             const ledgerHint =
               ledger.tools !== null && !queuedMessage.steering
                 ? await ledger.tools.assignmentHint()
@@ -3789,6 +3581,10 @@ export class ClaudeCodeProvider implements AgentProvider {
             const turnText = [recoveredHistory, ledgerHint, normalizedText]
               .filter((part): part is string => Boolean(part))
               .join('\n\n');
+            if (!queuedMessage.steering && beforeOrdinaryPrompt) {
+              await beforeOrdinaryPrompt();
+              if (abortController.signal.aborted) return;
+            }
             if (!isTypedSteer)
               onPromptDispatched(queuedMessage, startSkillUsage, deliveryUuid);
             if (!queuedMessage.steering)
@@ -3837,14 +3633,6 @@ export class ClaudeCodeProvider implements AgentProvider {
           }
         })();
 
-      // A point-in-time fork resume can be refused by the CLI, and the only
-      // safe recovery is a second fresh `query()` with no source-session
-      // resume fields. `promptInput`
-      // is a single live generator over the message queue, so the prompt it
-      // already handed to the failed attempt would otherwise be lost: buffer
-      // yielded ordinary prompts and replay them into the retry in order. `next()` is
-      // driven manually rather than with `for await` so tearing down an
-      // attempt's wrapper never closes the shared generator underneath it.
       const bufferedPrompts: ClaudePromptMessage[] = [];
       let replayBufferedPrompts = false;
       let pendingPromptNext:
@@ -3870,7 +3658,10 @@ export class ClaudeCodeProvider implements AgentProvider {
             replayBufferedPrompts = false;
             const promptsToReplay = bufferedPrompts.splice(0);
             for (const prompt of promptsToReplay) {
-              // The fresh retry has no source calls to answer.
+              if (lostSessionRestarted) {
+                yield prompt;
+                continue;
+              }
               const content = prompt.message.content;
               yield typeof content === 'string'
                 ? prompt
@@ -3888,9 +3679,6 @@ export class ClaudeCodeProvider implements AgentProvider {
             }
           }
           for (;;) {
-            // A failed SDK iterator can leave its prompt wrapper parked on an
-            // eager pull. Reuse that exact pull in the retry so a later user
-            // message cannot be consumed by the abandoned wrapper.
             const next = await nextSharedPrompt();
             if (next.done === true) return;
             const claimHandoff = stagedHandoffs.get(next.value);
@@ -3898,9 +3686,10 @@ export class ClaudeCodeProvider implements AgentProvider {
               if (promptAttempt !== currentPromptAttempt) return;
               if (!claimHandoff()) continue;
             } else if (
-              forkResumePointRequested &&
-              !forkResumePointAccepted &&
-              !forkResumePointRejected
+              (forkResumePointRequested &&
+                !forkResumePointAccepted &&
+                !forkResumePointRejected) ||
+              canRestartLostSession()
             ) {
               bufferedPrompts.push(next.value);
             }
@@ -3912,10 +3701,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         opts.claudeForkSession &&
         isClaudeChainUuid(opts.claudeForkResumeAt),
       );
-      // A supplied point-in-time anchor is part of the fork's context-safety
-      // contract. If it is malformed, fail closed before the first query;
-      // treating it like an absent anchor would resume the full source session
-      // and expose turns the fork deliberately discarded.
       let forkResumePointRejected = Boolean(
         opts.sdkSessionId &&
         opts.claudeForkSession &&
@@ -3923,10 +3708,20 @@ export class ClaudeCodeProvider implements AgentProvider {
         !isClaudeChainUuid(opts.claudeForkResumeAt),
       );
       let forkResumePointAccepted = false;
+      const lostSessionRestartAllowed = Boolean(
+        opts.claudeRestartLostSession &&
+        opts.sdkSessionId &&
+        !opts.nativeHistory &&
+        !opts.claudeForkSession,
+      );
+      let lostSessionRestarted = false;
+      let lostSessionResumed = false;
+      let lostSessionRetryPending = false;
+      const canRestartLostSession = (): boolean =>
+        lostSessionRestartAllowed &&
+        !lostSessionRestarted &&
+        !lostSessionResumed;
 
-      const isCodeReview = opts.projectId === CODE_REVIEW_CHAT_PROJECT_ID;
-      // The one declaration for this session's routes, approval session and
-      // native check (CAN-10162 C4): only the pipeline editor has no tab.
       const chatTurn = opts.assistantMode !== 'pipeline-editor';
       const useHttpCanopyMcp =
         opts.assistantMode === 'app-advisor'
@@ -3935,18 +3730,12 @@ export class ClaudeCodeProvider implements AgentProvider {
             ? Boolean(opts.pipelineEditorRuntime)
             : true;
       const canopyMcpServers: Record<string, McpServerConfig> = {};
-      // Every server this session can call, which a flattened MCP tool name
-      // is resolved against before it is approved (CAN-10319).
       const sessionMcpServers = new ClaudeSessionMcpServers(() => [
         ...Object.keys(resolvedMcpServers),
         ...Object.keys(canopyMcpServers),
       ]);
       let mcpStatusQuery: Query | undefined;
       if (opts.assistantMode === 'app-advisor' && opts.appAdvisorRuntime) {
-        // The Work Entry this session started in: the Ledger stays bound to
-        // it, whatever entry the App Advisor window selects later. The gate
-        // runs once per session, and each call re-checks the flag and the
-        // "Agents add to the Feed" setting.
         const ledgerTarget: LedgerChatTarget = {
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
@@ -3958,7 +3747,6 @@ export class ClaudeCodeProvider implements AgentProvider {
             ? await openLedgerChatTools({
                 target: ledgerTarget,
                 harness: 'claude',
-                // App Advisor advertises the Ledger tools under its own names.
                 toolNames: getAppAdvisorLedgerToolNames('claude'),
                 readSettings: readLedgerSettings,
               })
@@ -3974,7 +3762,6 @@ export class ClaudeCodeProvider implements AgentProvider {
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
-          // A chat tab's own turns: the Bot mode gate reads them (CAN-10162 C4).
           chatTurn,
           interfaceTools: opts.interfaceTools ?? [],
           assistantMode: 'app-advisor',
@@ -4034,7 +3821,6 @@ export class ClaudeCodeProvider implements AgentProvider {
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
-          // The pipeline editor's assistant has no chat tab.
           chatTurn,
           interfaceTools: opts.interfaceTools ?? [],
           assistantMode: 'pipeline-editor',
@@ -4073,9 +3859,6 @@ export class ClaudeCodeProvider implements AgentProvider {
           chatId: opts.chatId,
           assistantMode: opts.assistantMode,
         };
-        // The exposure gate runs once per session: a session keeps the
-        // Ledger tools it started with, and each call re-checks the flag and
-        // the "Agents add to the Feed" setting.
         ledger.tools =
           readLedgerSettings && mayExposeLedgerTools(ledgerTarget)
             ? await openLedgerChatTools({
@@ -4098,17 +3881,13 @@ export class ClaudeCodeProvider implements AgentProvider {
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
           chatId: opts.chatId,
-          // A chat tab's own turns: the Bot mode gate reads them (CAN-10162 C4).
           chatTurn,
           interfaceTools: opts.interfaceTools ?? [],
           assistantMode: 'default',
           toolSurface: isCoworkWorkspace(opts.projectId)
             ? 'native-sdk-standalone'
             : 'native-sdk',
-          // CAN-8019: the automation turn's republish context.
           ...artifactRepublishRuntimeFields(opts),
-          // RequestSecrets: interactive root chats only (a background run
-          // carries an executionContext).
           ...((opts.providerType ?? 'claude') === 'claude' &&
           opts.executionContext === undefined
             ? { secretRequests: true, getApprovalMode }
@@ -4149,11 +3928,6 @@ export class ClaudeCodeProvider implements AgentProvider {
               }
             : {}),
           autoArchiveAvailable: true,
-          ...(isCodeReview
-            ? {
-                isCodeReview: true,
-              }
-            : {}),
         });
         const mainUrl = proxyService.getCanopyWorktreeMcpUrl(key);
         const uiUrl = proxyService.getCanopyWorktreeUiMcpUrl(key);
@@ -4174,23 +3948,7 @@ export class ClaudeCodeProvider implements AgentProvider {
         };
       }
 
-      // Permission bypass: this desktop assistant runs in a user-selected
-      // worktree where the user explicitly chose to start an agent. The agent
-      // operates under the user's OS-level permissions (same as running a
-      // terminal command). Restricting SDK permissions here would only add
-      // friction without improving security, since Electron already runs with
-      // full user privileges. Prompt-injection mitigations should be addressed
-      // at the SDK/model layer, not by re-prompting the user for each tool call.
       const rtkBinaryPath = getBundledRtkBinaryPath();
-      // Always call the async resolver; it returns `null` fast on the common
-      // native path (one cached auth read after warm, no cloud I/O). It
-      // consults per-session override, the global mode + per-provider quota
-      // state, and finally native-auth presence, so routing applies to every
-      // chat surface — not just ones that thread per-tab routing state.
-      // The account proxy the user turned on for this device goes first. Only
-      // AI Credits chosen for this chat or for every session, Ollama, an
-      // organization gateway, or a model only AI Credits serves skip it
-      // (CAN-4020, CAN-4090).
       if (
         opts.requiredAccountProxyConnectionId &&
         (opts.providerType === 'ollama' ||
@@ -4227,8 +3985,6 @@ export class ClaudeCodeProvider implements AgentProvider {
       if (accountProxyRoute) {
         stopAccountProxySwitches = watchAccountProxySwitches(key, emitEvent);
       }
-      // A refusal reaches the turn it refuses, after the dispatch has sent it
-      // (CAN-10866): never an untagged terminal that closes the run first.
       const aiCreditsRouting = accountProxyRoute
         ? null
         : await resolveRoutingForQueuedPrompt(
@@ -4237,18 +3993,11 @@ export class ClaudeCodeProvider implements AgentProvider {
               abort: AI_CREDITS_BACKSTOP_ABORT,
               emit: (data) => emitEvent(data),
               firstPrompt,
-              failureEvent: (error) => ({
-                type: 'error',
-                error: error instanceof Error ? error.message : String(error),
-                ...turnEndStateStamp(claudeQueryFailureState(error)),
-              }),
+              failureEvent: launchFailureEvent,
             },
           );
       if (aiCreditsRouting === PRE_SPAWN_SESSION_CLOSED) return;
       if (aiCreditsRouting === AI_CREDITS_BACKSTOP_ABORT) {
-        // The resolver already emitted a clear error explaining why this model
-        // can't run. Do not spawn the native session — it would emit a second
-        // raw provider auth failure on top of the backstop message (CAN-838).
         const statusAdmission = emitAiCreditsRoutingStatus(
           emitEvent,
           'claude',
@@ -4265,8 +4014,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         aiCreditsRouting?.nativeAuthFallback === true,
         aiCreditsRouting?.gatewayRoute,
       );
-      // Clamp against the metadata for the route that will actually execute
-      // this session. Live gateway levels can differ from the native model.
       const thinkingLevel = clampThinkingLevelForModel(
         opts.thinkingLevel ?? 'high',
         opts.model,
@@ -4274,11 +4021,7 @@ export class ClaudeCodeProvider implements AgentProvider {
         aiCreditsRouted,
       );
       const thinkingOptions = buildClaudeThinkingOptions(thinkingLevel);
-      // Local memory is opt-in; only an enabled preference suppresses
-      // harness-native auto-memory on this launch (CAN-1969).
       const localMemoryEnabled = await readLocalMemoryEnabledPreference();
-      // Authoritatively tell the renderer whether this session is routing, so
-      // the shared status banner is correct on every surface (CAN-838).
       const statusAdmission = emitAiCreditsRoutingStatus(
         emitEvent,
         'claude',
@@ -4290,9 +4033,6 @@ export class ClaudeCodeProvider implements AgentProvider {
       const enhancedEnv = getEnhancedEnv({
         environment: { runtime: 'agent', workspaceId: opts.projectId },
       });
-      // Full access in an interactive root Claude chat: the chat's secrets
-      // reach the commands this process runs through a value-free
-      // `CLAUDE_ENV_FILE` stub (agent-secrets/ambient-env.ts).
       if (
         invocation.providerType === 'claude' &&
         opts.executionContext === undefined
@@ -4312,8 +4052,6 @@ export class ClaudeCodeProvider implements AgentProvider {
       const sdkEnv = {
         ...enhancedEnv,
         ...(invocation.envOverride ?? {}),
-        // AI Credits gateway proxy env wins over native provider auth for this
-        // session when fallback routing is active (CAN-838).
         ...(aiCreditsRouting?.env ?? {}),
         ...(accountProxyRoute?.env ?? {}),
         [brandEnvName('RTK_BINARY_PATH')]: rtkBinaryPath,
@@ -4325,6 +4063,13 @@ export class ClaudeCodeProvider implements AgentProvider {
         ...CLAUDE_SESSION_TITLE_OPT_OUT_ENV,
       };
 
+      recordSessionNativeLogin(
+        key,
+        invocation.providerType === 'claude' &&
+          accountProxyRoute === null &&
+          aiCreditsRouting === null &&
+          !hasUserSuppliedClaudeCredentialInEnv(sdkEnv),
+      );
       const connectorManagedRoute: ClaudeConnectorManagedRoute | undefined =
         accountProxyRoute
           ? 'account_proxy'
@@ -4359,17 +4104,8 @@ export class ClaudeCodeProvider implements AgentProvider {
         onAwaitingUser: () => ownedKey.markTurnAwaitingUser(),
       });
       setApprovalSessionRef(approvalSession);
-      // `approvalSession` is declared with `let` outside the `try` block (so
-      // the `finally` block below can dispose it), which means TypeScript
-      // cannot narrow it to non-`undefined` inside the `canUseTool` closure
-      // created further down. Capture it in a `const` here instead.
       const approvalSessionHandle = approvalSession;
 
-      // Claude can enforce one invocation through both `canUseTool` and the
-      // authoritative PreToolUse hook. Newer CLI builds call both seams for
-      // the same tool-use id; treating them as separate checks makes an
-      // "Allow once" decision prompt twice. Share the first result while
-      // failing closed if the host ever reuses an id for different input.
       const approvalResultsByToolUseId = new Map<
         string,
         {
@@ -4378,12 +4114,23 @@ export class ClaudeCodeProvider implements AgentProvider {
           result: Promise<PermissionResult>;
         }
       >();
+      const rtkRewritesByToolUseId = new Map<
+        string,
+        Pick<RtkClaudeHookRewrite, 'original' | 'rewritten'>
+      >();
+      const inputBeforeRtk = (
+        toolName: string,
+        input: Record<string, unknown>,
+        toolUseID: string,
+      ): Record<string, unknown> => {
+        const rewrite = rtkRewritesByToolUseId.get(toolUseID);
+        return toolName === 'Bash' &&
+          rewrite &&
+          isDeepStrictEqual(rewrite.rewritten, input)
+          ? rewrite.original
+          : input;
+      };
 
-      /**
-       * An ambient Slack turn's tool gate (CAN-9801), before any mode: only
-       * the turn's read-only Orchestrator tools run; null allows the call on
-       * to the ordinary checks.
-       */
       const ambientTurnDenial = (
         toolName: string,
         toolInput: unknown,
@@ -4400,16 +4147,11 @@ export class ClaudeCodeProvider implements AgentProvider {
               toolInput,
             )
           : null;
-      /**
-       * Bot modes (CAN-10155): what a Bot chat's mode allows, read for this
-       * call before any approval mode. Null at once for other chats. The
-       * tool use's id lets a held call become an approval request
-       * (CAN-10415).
-       */
       const botModeDenial = (
         toolName: string,
         toolInput: unknown,
         toolUseId: string | undefined,
+        agentId: string | undefined,
       ): Promise<string | null> | null =>
         botModeToolRefusal(
           {
@@ -4419,6 +4161,7 @@ export class ClaudeCodeProvider implements AgentProvider {
             chatTurn,
             cwd: opts.cwd,
             ...(toolUseId === undefined ? {} : { toolUseId }),
+            ...(agentId === undefined ? {} : { fromSubagent: true }),
           },
           toolName,
           toolInput,
@@ -4432,6 +4175,7 @@ export class ClaudeCodeProvider implements AgentProvider {
           toolUseID?: string;
           agentID?: string;
           signal?: AbortSignal;
+          toolFolder?: string;
         },
       ): Promise<PermissionResult> => {
         const ambientDenial = ambientTurnDenial(toolName, input);
@@ -4442,27 +4186,19 @@ export class ClaudeCodeProvider implements AgentProvider {
           toolName,
           input,
           authorizationOptions.toolUseID,
+          authorizationOptions.agentID,
         );
         if (modeDenial !== null)
           return { behavior: 'deny', message: modeDenial };
-        // Native subagents don't get the secret tools in v1 (CONTRACTS.md §5).
         if (
           authorizationOptions.agentID &&
           CLAUDE_SECRET_TOOL_NAMES.has(toolName)
         ) {
           return { behavior: 'deny', message: SUBAGENT_SECRET_REQUEST_DENIAL };
         }
-        // The secret request form is not an approval: it needs the person in
-        // every mode, so a tool approval card before it would only ask twice.
-        // RunWithSecrets and WriteSecretsFile raise their own approval, which
-        // names the command or file and the secrets and which no saved rule
-        // answers (CONTRACTS.md §5). The router refuses the calls when the
-        // session does not offer secret requests.
         if (CLAUDE_SECRET_TOOL_NAMES.has(toolName)) {
           return { behavior: 'allow' };
         }
-        // Native Plan mode may still call this fallback after the hook. Honor
-        // Full Access before parsing policy requirements, as the hook does.
         if (
           getApprovalMode() === 'full-access' &&
           !authorizationOptions.signal?.aborted
@@ -4474,9 +4210,6 @@ export class ClaudeCodeProvider implements AgentProvider {
           opts.appAdvisorRuntime &&
           toolName === APP_ADVISOR_TOOL_REGISTRY.watch_command.claudeToolName
         ) {
-          // The App Advisor runtime resolves the selected worktree and performs
-          // the command approval there. A provider-level MCP approval here is
-          // both less specific and would prompt a second time.
           return { behavior: 'allow' };
         }
         const approval = approvalCheckForClaudeTool(toolName, input, opts.cwd, {
@@ -4485,6 +4218,10 @@ export class ClaudeCodeProvider implements AgentProvider {
             mcpStatusQuery,
             authorizationOptions.signal,
           ),
+          toolFolder: await reportedToolFolder(
+            authorizationOptions.toolFolder,
+            opts.cwd,
+          ),
         });
         if (approval.failClosedReason) {
           return {
@@ -4492,18 +4229,13 @@ export class ClaudeCodeProvider implements AgentProvider {
             message: approval.failClosedReason,
           };
         }
-        const invalidateOnAbort = (): void => {
-          approvalSessionHandle.invalidatePending?.();
-        };
         const { signal } = authorizationOptions;
         if (signal?.aborted) {
-          invalidateOnAbort();
           return {
             behavior: 'deny',
             message: APPROVAL_CANCELLED_MESSAGE,
           };
         }
-        signal?.addEventListener('abort', invalidateOnAbort, { once: true });
         try {
           const requirements = [
             approval,
@@ -4526,6 +4258,7 @@ export class ClaudeCodeProvider implements AgentProvider {
                     }
                   : {}),
                 suggestedTarget: requirement.suggestedTarget,
+                ...(signal && { signal }),
                 ...(authorizationOptions.toolUseID
                   ? { toolUseId: authorizationOptions.toolUseID }
                   : {}),
@@ -4550,11 +4283,11 @@ export class ClaudeCodeProvider implements AgentProvider {
               };
             }
           }
-          // The mode may have been lowered while the card was open.
           const afterCard = await botModeDenial(
             toolName,
             input,
             authorizationOptions.toolUseID,
+            authorizationOptions.agentID,
           );
           return afterCard === null
             ? { behavior: 'allow' }
@@ -4562,10 +4295,10 @@ export class ClaudeCodeProvider implements AgentProvider {
         } catch {
           return {
             behavior: 'deny',
-            message: APPROVAL_CHECK_FAILED_MESSAGE,
+            message: signal?.aborted
+              ? APPROVAL_CANCELLED_MESSAGE
+              : APPROVAL_CHECK_FAILED_MESSAGE,
           };
-        } finally {
-          signal?.removeEventListener('abort', invalidateOnAbort);
         }
       };
 
@@ -4577,6 +4310,7 @@ export class ClaudeCodeProvider implements AgentProvider {
           toolUseID?: string;
           agentID?: string;
           signal?: AbortSignal;
+          toolFolder?: string;
         },
       ): Promise<PermissionResult> => {
         const toolUseID = authorizationOptions.toolUseID;
@@ -4610,8 +4344,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         return result;
       };
 
-      // Claude's question about the Mods it writes in this session goes to the
-      // person as a chat question (decision 65); "Turn them on" is consent.
       const answerClaudeModHotReloadQuestion = async (
         input: Record<string, unknown>,
         questionOptions: { toolUseID?: string; signal?: AbortSignal },
@@ -4691,13 +4423,28 @@ export class ClaudeCodeProvider implements AgentProvider {
           return answerClaudeModHotReloadQuestion(input, canUseToolOptions);
         }
         if (toolName !== 'ExitPlanMode') {
-          return authorizeClaudeToolOnce(toolName, input, {
-            title: canUseToolOptions.title,
+          const judged = inputBeforeRtk(
+            toolName,
+            input,
+            canUseToolOptions.toolUseID,
+          );
+          return authorizeClaudeToolOnce(toolName, judged, {
+            title: judged === input ? canUseToolOptions.title : undefined,
             toolUseID: canUseToolOptions.toolUseID,
             agentID: canUseToolOptions.agentID,
             signal: canUseToolOptions.signal,
           });
         }
+        const planRefusal = await planExitRefusal({
+          projectId: opts.projectId,
+          worktreeId: opts.worktreeId,
+          chatId: opts.chatId,
+          ...(canUseToolOptions.agentID === undefined
+            ? {}
+            : { fromSubagent: true }),
+        });
+        if (planRefusal !== null)
+          return { behavior: 'deny' as const, message: planRefusal };
         let trackedPlan: TrackedPlanData | null = null;
         if (!isCoworkWorkspace(opts.projectId)) {
           try {
@@ -4710,9 +4457,7 @@ export class ClaudeCodeProvider implements AgentProvider {
               invocation.providerType,
               input,
             );
-          } catch {
-            // Non-fatal: still fire plan:exit-request without planId
-          }
+          } catch {}
         }
         const pendingInstruction = trackedPlan
           ? await buildPlanFileSystemInstruction({
@@ -4741,10 +4486,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         };
         await commitPendingPlanExit(planExitEvent);
         interfacePort.presentPlanExit(planExitEvent);
-        // A plan awaiting review is blocked on a human exactly like an approval
-        // prompt, and is one of the signals that previously never left the
-        // desktop. Cleared when the chat's next turn starts (the user approved,
-        // rejected, or kept iterating).
         getAttentionTracker().mark({
           projectId: opts.projectId,
           worktreeId: opts.worktreeId,
@@ -4769,7 +4510,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         hookOptions: { signal: AbortSignal },
       ): Promise<HookJSONOutput> => {
         if (input.hook_event_name !== 'PreToolUse') return { continue: true };
-        // Before every mode, Full Access and Plan mode included (CAN-9801).
         const ambientDenial = ambientTurnDenial(
           input.tool_name,
           input.tool_input,
@@ -4784,15 +4524,12 @@ export class ClaudeCodeProvider implements AgentProvider {
           };
         }
         if (input.tool_name === 'ExitPlanMode') return { continue: true };
-        // A main-thread tool call proves a root turn is running even when the
-        // query loop has not read its init yet. Start it before the per-turn
-        // skill and Code Graph state below is read.
         if (input.agent_id === undefined) ensureRunningTurnForToolCall();
-        // Bot modes (CAN-10155): before Plan mode and Full Access.
         const modeDenial = await botModeDenial(
           input.tool_name,
           input.tool_input,
           toolUseID ?? input.tool_use_id,
+          input.agent_id,
         );
         if (modeDenial !== null) {
           return {
@@ -4813,7 +4550,9 @@ export class ClaudeCodeProvider implements AgentProvider {
             isRecord(input.tool_input) &&
             typeof input.tool_input.skill === 'string'
           ) {
-            const inventory = await loadCachedInventory().catch(() => null);
+            const inventory = await loadCachedInventory(
+              invocationProvider,
+            ).catch(() => null);
             const token = input.tool_input.skill;
             skillUsage.observeInvocation(
               turn,
@@ -4834,7 +4573,6 @@ export class ClaudeCodeProvider implements AgentProvider {
             },
           };
         }
-        // Full access skips authorizeClaudeTool, so subagents are refused here.
         if (input.agent_id && CLAUDE_SECRET_TOOL_NAMES.has(input.tool_name)) {
           return {
             hookSpecificOutput: {
@@ -4844,10 +4582,6 @@ export class ClaudeCodeProvider implements AgentProvider {
             },
           };
         }
-        // A file WriteSecretsFile wrote holds secret values: a Read of it, or
-        // a Grep naming it, is sent to RunWithSecrets instead, in every mode.
-        // A nudge only: a shell command or a wider search still reads it, as
-        // the tool's warning says.
         if (input.tool_name === 'Read' || input.tool_name === 'Grep') {
           const redirect = await secretFileReadRedirect(
             input.tool_name === 'Read'
@@ -4887,7 +4621,6 @@ export class ClaudeCodeProvider implements AgentProvider {
           turn: codeGraphOrientationTurn,
         };
         const graphCallId = toolUseID ?? input.tool_use_id;
-        // Also before a first build, which must orient later turns.
         if (graphCallId && isClaudeCodeGraphToolName(input.tool_name)) {
           await beginClaudeCodeGraphToolCall(
             graphScope,
@@ -4895,35 +4628,24 @@ export class ClaudeCodeProvider implements AgentProvider {
             input.tool_name,
           );
         }
-        const steeringContext = buildClaudeCodeGraphPreToolUseContext({
+        const steering = await steerClaudeCodeGraphToolUse(graphScope, {
           toolName: input.tool_name,
           toolInput: input.tool_input,
           cwd: opts.cwd,
           graphAvailable: codeGraphAvailableThisTurn,
           customSourceExtensions: codeGraphCustomSourceExtensionsThisTurn,
+          orientationBlocked: codeGraphOrientationBlockedThisTurn,
         });
-        const additionalContext =
-          steeringContext &&
-          !(await isClaudeCodeGraphOrientationCurrent(graphScope))
-            ? steeringContext
-            : undefined;
-        const advisoryContext =
-          additionalContext && codeGraphOrientationBlockedThisTurn
-            ? additionalContext
-            : undefined;
-        if (additionalContext && !advisoryContext) {
+        if (steering?.decision === 'deny') {
           return {
             hookSpecificOutput: {
               hookEventName: 'PreToolUse',
               permissionDecision: 'deny',
-              permissionDecisionReason: additionalContext,
-              additionalContext,
+              permissionDecisionReason: steering.context,
             },
           };
         }
-        // Plan mode's explicit bookkeeping exception: Ledger calls follow the
-        // ordinary approval policy, never a Plan mode denial, and carry a
-        // reminder that they grant no edits or execution.
+        const advisoryContext = steering?.context;
         const bookkeepingContext =
           isPlanModeEnabled() &&
           isClaudePlanModeBookkeepingTool(input.tool_name)
@@ -4931,8 +4653,6 @@ export class ClaudeCodeProvider implements AgentProvider {
             : undefined;
         if (getApprovalMode() === 'full-access') {
           if (isPlanModeEnabled()) {
-            // Keep the native planning workflow without letting its permission
-            // classifier override the user's Full Access policy.
             const planContext = advisoryContext ?? bookkeepingContext;
             return {
               hookSpecificOutput: {
@@ -4959,6 +4679,7 @@ export class ClaudeCodeProvider implements AgentProvider {
             toolUseID: toolUseID ?? input.tool_use_id,
             agentID: input.agent_id,
             signal: hookOptions.signal,
+            toolFolder: input.cwd,
           },
         );
         const permissionDecisionReason =
@@ -5042,8 +4763,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         });
       };
 
-      // Session crons fire turns from inside the CLI process; the idle release
-      // keeps a session that has any.
       const sessionCronHook = (input: HookInput): Promise<HookJSONOutput> => {
         recordClaudeSessionCronHookInput(key, input);
         return Promise.resolve({ continue: true });
@@ -5051,12 +4770,16 @@ export class ClaudeCodeProvider implements AgentProvider {
 
       const rtkHooks = buildRtkClaudeHooks({
         rtkBinaryPath,
+        cwd: opts.cwd,
+        answersAskRules: true,
         env: sdkEnv,
         isEnabled: isRtkEnabled,
+        onRewrite: ({ toolUseId, original, rewritten }): void => {
+          if (toolUseId !== undefined)
+            rtkRewritesByToolUseId.set(toolUseId, { original, rewritten });
+        },
       });
 
-      // The Ledger block rides with this session's prompt only while its
-      // Ledger tools are exposed.
       const systemPromptAppend = [
         opts.systemPromptAppend,
         managedDelegation?.systemPromptGuidance,
@@ -5065,28 +4788,15 @@ export class ClaudeCodeProvider implements AgentProvider {
         .filter(Boolean)
         .join('\n\n');
 
-      // Merge approval fallback and thinking settings (Ultra sets
-      // `ultracode`) before applying native-memory suppression so none
-      // of the independently owned settings overwrite another.
       const nativeMemoryOptions = claudeNativeMemoryOptions(
         localMemoryEnabled,
         {
           ...thinkingOptions.settings,
-          // Claude applies settings-file env after its launch environment.
-          // Pin the selected proxy at the flag tier so ambient provider
-          // defaults cannot replace its broker URL or authentication.
           ...(accountProxyRoute ? { env: accountProxyRoute.env } : {}),
-          // Native deny rules hold in every mode, Full access included: no
-          // chat's file tools read or write any chat's ambient secrets
-          // (agent-secrets/ambient-env.ts). This chat's own CLI still runs
-          // its CLAUDE_ENV_FILE, which is not a tool call.
           permissions: {
             deny: ambientSecretDenyRules(),
             ...(approvalMode !== 'full-access' ? { ask: ['*'] } : {}),
           },
-          // Claude Code 2.1.310+ gives Plan mode auto-mode semantics by
-          // default, where its classifier decides and hooks cannot approve.
-          // The session's approval mode stays authoritative while planning.
           useAutoModeDuringPlan: false,
         },
       );
@@ -5099,8 +4809,6 @@ export class ClaudeCodeProvider implements AgentProvider {
       const connectorSettingsEnv = (
         admittedSdkSettings ?? nativeMemoryOptions.settings
       )?.env;
-      // Read once for this CLI process: the option is a launch flag, so an
-      // open chat follows a settings change once its session restarts.
       const promptSuggestionsEnabled =
         invocation.providerType === 'claude' &&
         (await readPromptSuggestionsEnabled());
@@ -5111,8 +4819,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         abortController,
         pathToClaudeCodeExecutable: getBundledClaudeBinaryPath(),
         spawnClaudeCodeProcess: (options): SpawnedProcess => {
-          // Snapshot this process’s facts now; publish only after its real
-          // PID arrives. Strict discovery/helper queries never enter this path.
           const skippedNotice = buildClaudeModsSkippedEvent(key);
           let launch: ConnectorLaunch | undefined;
           if (
@@ -5173,32 +4879,18 @@ export class ClaudeCodeProvider implements AgentProvider {
         ...(invocation.providerType === 'claude'
           ? { perTaskStopAffordance: true }
           : {}),
-        // Its suggestion arrives after the turn's `result`.
         ...(promptSuggestionsEnabled ? { promptSuggestions: true } : {}),
         systemPrompt: {
           type: 'preset',
           preset: 'claude_code',
           ...(systemPromptAppend ? { append: systemPromptAppend } : {}),
         },
-        // The authoritative PreToolUse hook evaluates governed tools before
-        // native permission classification, so project instructions can remain
-        // available without letting repository allowlists bypass Canopy policy.
         settingSources: ['user', 'project', 'local'],
-        // Keep the native permission callback as an independent enforcement
-        // path if repository settings disable hooks. Policy-tier `ask` rules
-        // outrank repository allowlists while still letting `canUseTool` return
-        // the Canopy decision without showing a second prompt; full access uses
-        // a non-matching managed deny to keep Claude's plugin guard ahead of
-        // user-installed Mod approval.
         ...(approvalMode !== 'full-access'
           ? {
               managedSettings: {
                 permissions: { ask: ['*'] },
               },
-              // An administrator-managed tier may deliberately drop parent
-              // managed settings. Keep the native guard in the highest-
-              // priority user-controlled tier as a fallback against repository
-              // allowlists; administrator policy remains authoritative.
             }
           : { managedSettings: claudeManagedSettingsGuard() }),
         ...thinkingOptions,
@@ -5207,10 +4899,11 @@ export class ClaudeCodeProvider implements AgentProvider {
           ? { settings: admittedSdkSettings }
           : {}),
         ...(routedSdkModel ? { model: routedSdkModel } : {}),
-        // Workflow assistant sessions write no native transcript, so there is
-        // nothing to resume; their history is replayed from the Canopy chat.
         ...(opts.nativeHistory ? { persistSession: false } : {}),
-        ...(opts.sdkSessionId && !opts.nativeHistory && !forkResumePointRejected
+        ...(opts.sdkSessionId &&
+        !opts.nativeHistory &&
+        !forkResumePointRejected &&
+        !lostSessionRestarted
           ? { resume: opts.sdkSessionId }
           : {}),
         ...(opts.sdkSessionId &&
@@ -5218,10 +4911,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         !forkResumePointRejected
           ? { forkSession: true }
           : {}),
-        // Point-in-time fork: resume only the chain entries the forked
-        // transcript kept. Meaningless without `resume` + `forkSession`, and
-        // the CLI hard-errors on an id it cannot find on the main chain, so
-        // it is only ever sent alongside both.
         ...(opts.sdkSessionId &&
         opts.claudeForkSession &&
         isClaudeChainUuid(opts.claudeForkResumeAt) &&
@@ -5281,6 +4970,7 @@ export class ClaudeCodeProvider implements AgentProvider {
                           !isWatchDelegatesCompatibilityName(
                             input.tool_name,
                             'claude',
+                            BRAND.tools.namespace,
                           ) &&
                           !managedDelegation.ownsTool(input.tool_name)
                         )
@@ -5296,9 +4986,6 @@ export class ClaudeCodeProvider implements AgentProvider {
                         const approvalIdentity = toolUseId ?? input.tool_use_id;
                         const approved =
                           approvalResultsByToolUseId.get(approvalIdentity);
-                        // Only this host-minted binding may extend already checked
-                        // arguments. Do not strip arbitrary correlation fields in
-                        // canUseTool: changed model arguments must still fail closed.
                         if (
                           bound.ok &&
                           approved &&
@@ -5379,7 +5066,6 @@ export class ClaudeCodeProvider implements AgentProvider {
           ],
           Stop: [{ hooks: [sessionCronHook] }],
         },
-        // Replace app-owned tools and disable native subagents for managed parents.
         disallowedTools: [
           'AskUserQuestion',
           'ScheduleWakeup',
@@ -5399,14 +5085,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         canUseTool,
       });
 
-      // Bounded one-shot recovery for a point-in-time fork whose anchor the
-      // CLI cannot find on the source chain (a compacted or replaced session
-      // file). That refusal is a hard error — the CLI emits an
-      // `error_during_execution` result carrying the reason in `errors` and
-      // the SDK iterator then throws — so without this the whole turn fails.
-      // We swallow that one result, retry once with genuinely fresh model
-      // context, and record the fallback in session diagnostics. Never a
-      // second retry: the refusal is deterministic.
       let forkResumeRetryPending = false;
       const canRetryWithoutForkResumePoint = (): boolean =>
         forkResumePointRequested &&
@@ -5463,12 +5141,7 @@ export class ClaudeCodeProvider implements AgentProvider {
           : createSdkQuery(prompt);
         setQueryRef(attempt);
         mcpStatusQuery = attempt;
-        // A new process attaches its Mod surface again at its first init.
         claudeModSurface.restart();
-        // Every attempt starts a fresh CLI process, which owns no background
-        // tasks yet. The SDK emits no `background_tasks_changed` at startup,
-        // and `system`/`init` arrives every turn, so this process boundary is
-        // the authoritative point at which to clear the prior live set.
         if (ownsSession()) {
           if (ownedKey.ownsKeyResources()) resetSessionLiveBackgroundTasks(key);
           ownedKey.recordSessionEvent({
@@ -5559,7 +5232,7 @@ export class ClaudeCodeProvider implements AgentProvider {
                 const next = await iterator.next();
                 if (next.done) {
                   iteratorCompleted = true;
-                  if (!forkResumeRetryPending)
+                  if (!forkResumeRetryPending && !lostSessionRetryPending)
                     fenceSteeringForTerminal({ type: 'error' });
                   break;
                 }
@@ -5567,11 +5240,11 @@ export class ClaudeCodeProvider implements AgentProvider {
                 if (readerStopped) break;
                 const data: unknown = structuredClone(next.value);
                 if (!isRecord(data)) continue;
+                for (const id of claudeEndedToolCalls(data))
+                  rtkRewritesByToolUseId.delete(id);
                 if (isEarlyClaudeToolUseCopy(data, earlyClaudeToolUseIds)) {
                   continue;
                 }
-                // A Mod's surface messages never reach the transcript,
-                // whatever the flags; the bridge draws the ones it may.
                 if (isClaudeModSurfaceMessage(data)) {
                   claudeModSurface.receive(data);
                   continue;
@@ -5589,6 +5262,21 @@ export class ClaudeCodeProvider implements AgentProvider {
                   forkResumeRetryPending = true;
                   continue;
                 }
+                if (
+                  canRestartLostSession() &&
+                  isClaudeLostSessionRejection(data)
+                ) {
+                  lostSessionRetryPending = true;
+                  continue;
+                }
+                if (
+                  canRestartLostSession() &&
+                  (data.type === 'assistant' ||
+                    (data.type === 'system' && data.subtype === 'init'))
+                ) {
+                  lostSessionResumed = true;
+                  bufferedPrompts.length = 0;
+                }
                 if (forkResumePointRequested && !forkResumePointRejected) {
                   forkResumePointAccepted = true;
                   bufferedPrompts.length = 0;
@@ -5600,8 +5288,6 @@ export class ClaudeCodeProvider implements AgentProvider {
                   data.parent_tool_use_id == null
                 ) {
                   const launch = latestConnectorLaunch;
-                  // Init is sent again for each turn. Only this process’s first
-                  // root init may refine its own (unknown) launch fact.
                   delete data.canopy_claude_connector_availability;
                   if (launch && !launch.initSeen && ownsSession()) {
                     launch.initSeen = true;
@@ -5614,8 +5300,6 @@ export class ClaudeCodeProvider implements AgentProvider {
                   claudeProviderSessionId = data.session_id;
                   sessionMcpServers.observeInit(data);
                   claudeModSurface.init(data);
-                  // The commands Mods register as the session starts reach
-                  // the chat's menu only from here.
                   const { slash_commands: names } = data;
                   if (Array.isArray(names)) {
                     void addSessionSlashCommands(
@@ -5643,9 +5327,6 @@ export class ClaudeCodeProvider implements AgentProvider {
                   isClaudeRootTerminalEvent(data) ||
                   isClaudeRootErrorEvent(data)
                 ) {
-                  // The SDK reports the interrupt that hands a plan to review
-                  // as an aborted tool call; mark it before its receipt ends
-                  // the turn, so the turn settles as done.
                   if (
                     data.type === 'result' &&
                     data.terminal_reason === 'aborted_tools' &&
@@ -5667,6 +5348,11 @@ export class ClaudeCodeProvider implements AgentProvider {
                   canRetryWithoutForkResumePoint() &&
                   (forkResumeRetryPending ||
                     isClaudeForkResumePointRejection(error))
+                ) &&
+                !(
+                  canRestartLostSession() &&
+                  (lostSessionRetryPending ||
+                    isClaudeLostSessionRejection(error))
                 )
               )
                 fenceSteeringForTerminal({ type: 'error' });
@@ -5688,7 +5374,6 @@ export class ClaudeCodeProvider implements AgentProvider {
               wake();
               const { data, receipt } = item;
               if (isClaudeTaskNotificationPreludeResult(data)) {
-                // Resumed task notifications are side channels, not root terminals.
                 if (receipt.hasForegroundTurn) {
                   data.canopy_session_continues = true;
                   const admission = emitEvent(data, undefined, receipt);
@@ -5707,7 +5392,6 @@ export class ClaudeCodeProvider implements AgentProvider {
                 continue;
               }
               if (data.type === 'prompt_suggestion') {
-                // Shown only by the composer, never written to the transcript.
                 const turnUserMessageId = suggestibleTurnUserMessageId;
                 suggestibleTurnUserMessageId = undefined;
                 if (
@@ -5715,8 +5399,6 @@ export class ClaudeCodeProvider implements AgentProvider {
                   getForegroundTurn() === undefined &&
                   messageQueue.length === 0
                 ) {
-                  // Fire and forget, never unhandled: a host that shows no
-                  // suggestions may refuse it.
                   void sendPromptSuggestion(
                     interfacePort,
                     {
@@ -5799,7 +5481,6 @@ export class ClaudeCodeProvider implements AgentProvider {
               if (admission) await admission;
               if (isTerminal) clearActiveTurn(receipt);
             }
-            // SDK exit follows every event the reader already received.
             if (readerFailure) throw readerFailure.error;
             if (
               readerStopped &&
@@ -5819,12 +5500,16 @@ export class ClaudeCodeProvider implements AgentProvider {
           }
         } catch (error: unknown) {
           if (
-            !canRetryWithoutForkResumePoint() ||
-            !(forkResumeRetryPending || isClaudeForkResumePointRejection(error))
-          ) {
-            throw error;
-          }
-          forkResumeRetryPending = true;
+            canRetryWithoutForkResumePoint() &&
+            (forkResumeRetryPending || isClaudeForkResumePointRejection(error))
+          )
+            forkResumeRetryPending = true;
+          else if (
+            canRestartLostSession() &&
+            (lostSessionRetryPending || isClaudeLostSessionRejection(error))
+          )
+            lostSessionRetryPending = true;
+          else throw error;
         } finally {
           if (invocationProvider === 'claude') {
             getExecutionObservabilityIngest().endClaudeQuery(
@@ -5832,13 +5517,36 @@ export class ClaudeCodeProvider implements AgentProvider {
             );
           }
         }
-        // A cancelled turn is not recovered: the outer catch owns the abort
-        // shape, and a retry would only race the teardown it is part of.
+        const restartsLostSession =
+          canRestartLostSession() && lostSessionRetryPending;
         if (
-          !(canRetryWithoutForkResumePoint() && forkResumeRetryPending) ||
+          !(
+            (canRetryWithoutForkResumePoint() && forkResumeRetryPending) ||
+            restartsLostSession
+          ) ||
           abortController.signal.aborted
         ) {
           break;
+        }
+        if (restartsLostSession) {
+          lostSessionRestarted = true;
+          lostSessionRetryPending = false;
+          terminalEmitted = false;
+          terminalTurn = undefined;
+          ownedKey.recordSessionEvent({
+            type: 'phase',
+            phase: 'claude.lost_session_restarted',
+          });
+          await emitEvent({
+            type: CANOPY_SESSION_RESTART_EVENT_TYPE,
+            provider: invocationProvider,
+            timestamp: Date.now(),
+            sourceEventId: randomUUID(),
+          });
+          if (abortController.signal.aborted) break;
+          replayBufferedPrompts = true;
+          queryResult = startAttempt();
+          continue;
         }
         forkResumePointRejected = true;
         forkResumeRetryPending = false;
@@ -5868,24 +5576,10 @@ export class ClaudeCodeProvider implements AgentProvider {
       terminalTurn = getForegroundTurn();
       fenceSteeringForTerminal({ type: 'error' });
       if (ownsSession()) ownedKey.markTurnIdle();
-      // The SDK surfaces a user-initiated abort in more than one shape: a
-      // DOMException-style AbortError, or a plain Error('Operation aborted')
-      // thrown by the transport when a write lands after abort() (its abort
-      // error class extends Error without overriding `name`, so a `name`
-      // check alone misses it). Treat any error raised while our own abort
-      // signal is set as a clean cancellation, emitting a result so the
-      // renderer closes the turn timer, resets status, and flushes queued
-      // messages instead of surfacing a spurious error.
       if (
         abortController.signal.aborted ||
         (error instanceof Error && error.name === 'AbortError')
       ) {
-        // Replacing or unloading an idle session must not emit an uncorrelated
-        // terminal event into the chat. The renderer may already have opened
-        // the replacement turn's optimistic timer, and an idle teardown has no
-        // active user-message id with which to distinguish its result from that
-        // newer turn. Active-turn destroys still emit the normal correlated
-        // cancellation so their timer closes.
         if (shouldEmitTerminalEvent()) {
           const terminalAdmission = emitEvent(
             {
@@ -5901,8 +5595,6 @@ export class ClaudeCodeProvider implements AgentProvider {
         return;
       }
       const errorCode = getProviderErrorCode(error);
-      // An iterator rejection is also a settled root failure. Preserve quota
-      // recovery without admitting child errors or advance limit notices.
       if (terminalTurn) {
         const interruption = buildAccountProxyUsageLimitedEntry(
           {
@@ -5937,14 +5629,8 @@ export class ClaudeCodeProvider implements AgentProvider {
       stopAccountProxySwitches?.();
       closeClaudeModSurface?.();
       try {
-        // The query loop is gone; the chat's delegations outlive it.
         detachManagedDelegation();
       } finally {
-        // Current foreground ownership is the completion authority. A terminal
-        // clears that ownership immediately; if a later queued turn is still
-        // pending when this reused SDK query exits, it remains owned and needs
-        // its own correlated safety-net terminal regardless of what an earlier
-        // turn emitted.
         const unfinishedTurn = getForegroundTurn();
         if (
           ownsSession() &&

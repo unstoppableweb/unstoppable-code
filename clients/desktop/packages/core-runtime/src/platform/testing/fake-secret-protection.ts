@@ -16,12 +16,6 @@ import type {
 export const KEY_SLOT_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const KEY_SLOT_MAX_BYTES = 1024;
 
-/**
- * Protection faults persist until `clearFaults` or, for `locked` and
- * `unknown`, until an `interaction: 'allowed'` call prompts. Slot faults change
- * one slot. `uncertain` and `write_failed` arm the next mutation of that kind
- * that would otherwise succeed; `abort` arms the next call not `blocked`.
- */
 export type FakeSecretProtectionFault =
   | { readonly kind: 'locked'; readonly evidence?: 'reported' | 'inferred' }
   | { readonly kind: 'unknown' }
@@ -35,11 +29,9 @@ export type FakeSecretProtectionFault =
   | {
       readonly kind: 'uncertain';
       readonly operation: 'write' | 'delete';
-      /** Whether the mutation lands despite the `uncertain` result. */
       readonly applied: boolean;
     }
   | { readonly kind: 'write_failed' }
-  /** The next call stalls until its signal aborts; a mutation then reports `uncertain`. */
   | { readonly kind: 'abort'; readonly applied?: boolean };
 
 export interface FakeSecretProtectionOptions {
@@ -52,11 +44,8 @@ export type FakeKeySlotContents = Uint8Array | 'corrupt' | null;
 export interface FakeSecretProtection {
   readonly port: PlatformSecretProtectionServices;
   inject(fault: FakeSecretProtectionFault): void;
-  /** Restores `available` and disarms pending faults; slot contents stay. */
   clearFaults(): void;
-  /** Prompts shown so far; only `interaction: 'allowed'` calls may add one. */
   readonly prompts: number;
-  /** A copy of the stored slot, for assertions. */
   peek(name: string): FakeKeySlotContents;
 }
 
@@ -98,7 +87,6 @@ function checkInteraction(
     throw new TypeError('Invalid key slot interaction.');
 }
 
-// Never `slice()`: on a Node Buffer it returns a view of the caller's memory.
 function copyBytes(bytes: Uint8Array): Uint8Array {
   return Uint8Array.from(bytes);
 }
@@ -110,7 +98,6 @@ function aborted(signal: AbortSignal): Promise<void> {
   });
 }
 
-/** In-memory port with fault injection, for vault tests before V2–V4 land. */
 export function createFakeSecretProtection(
   options: FakeSecretProtectionOptions,
 ): FakeSecretProtection {
@@ -128,7 +115,6 @@ export function createFakeSecretProtection(
     { readonly result: 'uncertain' | 'failed'; readonly applied: boolean }
   >();
 
-  // Returns null when the call may reach the backend.
   function gate(
     interaction: PlatformKeySlotCallOptions['interaction'],
   ): PlatformKeySlotBlocked | null {
@@ -155,8 +141,6 @@ export function createFakeSecretProtection(
     }
   }
 
-  // Resolves false when nothing stalled; throws for a stalled read. Callers
-  // recheck their signal after a false result: an abort may land in the await.
   async function stall(
     signal: AbortSignal,
     mutation: (() => void) | null,

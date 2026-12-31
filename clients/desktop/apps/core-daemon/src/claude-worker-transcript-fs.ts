@@ -19,33 +19,11 @@ import type {
 import type { TranscriptRootFs } from '@canopy/core-runtime/node/agent/claude-worker-runner/transcript-root';
 import type { ConfinedWindowResult } from '@canopy/core-runtime/node/bounded-file-reader';
 
-/**
- * CAN-9909: the native ports #14856's pinned transcript reader needs, built
- * from the owned-child addon beside the daemon.
- *
- * Darwin and Linux: every directory entry below the pinned root is opened
- * with openat(2) relative to its parent's held descriptor and re-proved with
- * fstatat(2) (AT_SYMLINK_NOFOLLOW). Every identity stat is native: Linux uses
- * statx(2) and reports `statxMask`, so a kernel or file system that returns
- * no birth time fails the reader closed instead of passing ctime off as one.
- * Only the root itself (and, on Linux, its `/proc/self/fd` walk) is opened by
- * path, exactly as the reader's default ports do.
- *
- * Windows: the root is identified through a handle whose final path must be
- * exactly the resolved root (never a reparse point), and the transcript is
- * read below a root handle whose identity stamp must still match, walking one
- * name at a time with FILE_OPEN_REPARSE_POINT (the W5 confined reader's walk).
- *
- * When the addon or one of its calls is missing, the daemon passes no ports
- * and the reader fails closed (no transcript, no transcript usage). It never
- * falls back to a path-based reader.
- */
 export type ClaudeWorkerTranscriptFs = NonNullable<
   ClaudeWorkerRunnerOptions['transcriptFs']
 >;
 
 const { S_IFMT, S_IFDIR, S_IFLNK, S_IFREG } = fsConstants;
-// FILETIME (100 ns since 1601) of the Unix epoch.
 const FILETIME_UNIX_EPOCH = 116_444_736_000_000_000n;
 
 function invalid(): Error {
@@ -66,7 +44,6 @@ function uint32Field(value: object, key: string): number {
   return field;
 }
 
-/** One native stat result, checked, with Node-style kind predicates. */
 export function parseTranscriptStat(
   value: unknown,
   os: 'darwin' | 'linux',
@@ -100,7 +77,6 @@ function posixPorts(
   const statFd = async (fd: number): Promise<TranscriptFileStat> =>
     parseTranscriptStat(await calls.fstat(fd), os);
 
-  // A descriptor the addon opened with openat(2); closed exactly once.
   const fromDescriptor = (fd: number): TranscriptFileHandle => {
     let closing: Promise<void> | undefined;
     return {
@@ -123,8 +99,6 @@ function posixPorts(
     };
   };
 
-  // The pinned root (and Linux's `/proc/self/fd` walk) opened by path, as
-  // the reader's default ports open it; its identity stat is native.
   const openPath = async (
     path: string,
     flags: number,
@@ -162,7 +136,6 @@ function posixPorts(
   return { rootFs, readFs };
 }
 
-/** One native windowed read result, checked. */
 export function parseTranscriptWindow(value: unknown): ConfinedWindowResult {
   if (typeof value !== 'object' || value === null)
     return { state: 'unreadable', reason: 'io' };
@@ -238,8 +211,6 @@ function windowsPorts(
   const openWin32Dir = async (
     target: string,
   ): Promise<Win32VerifiedTranscriptReadDirHandle> => {
-    // The native identity call opens this exact final path and refuses a
-    // reparse point, so the realpath result is checked, not trusted.
     const realPath = await realpath(target);
     const identity = parseRootIdentity(await calls.rootIdentity(realPath));
     const sinceEpoch = (identity.created - FILETIME_UNIX_EPOCH) * 100n;
@@ -271,23 +242,16 @@ function windowsPorts(
   };
 }
 
-// Windows pins through openWin32Dir only; the reader never lstats there.
 function unsupportedLstat(): Promise<never> {
   return Promise.reject(invalid());
 }
 
-/** The transcript ports over already loaded addon calls. */
 export function createClaudeWorkerTranscriptFs(
   calls: TranscriptFsCalls,
 ): ClaudeWorkerTranscriptFs {
   return calls.os === 'win32' ? windowsPorts(calls) : posixPorts(calls);
 }
 
-/**
- * Loads the ports from the owned-child addon beside the daemon, or returns
- * `undefined` (the reader then fails closed) when there is no addon or it
- * lacks the transcript calls.
- */
 export function loadClaudeWorkerTranscriptFs(
   os: PlatformOperatingSystem,
   addonPath: string | undefined,

@@ -14,14 +14,9 @@ interface CalendarToolbarProps {
   onNext: () => void;
   onCalendarViewChange: (view: CalendarView) => void;
   onToggleShowDisabled: (showDisabled: boolean) => void;
-  /** Host filters, placed before the show-disabled toggle. */
   filters?: ReactNode;
 }
 
-/**
- * Top bar of the calendar: `Today` button, prev/next chevrons, the view title,
- * a "Show disabled" toggle, and the Day/Week/Month/Schedule view picker.
- */
 export function CalendarToolbar({
   title,
   calendarView,

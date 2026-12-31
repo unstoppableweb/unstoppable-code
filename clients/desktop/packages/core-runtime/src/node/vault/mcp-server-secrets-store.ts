@@ -15,7 +15,6 @@ import {
 } from './mcp-server-secrets-document';
 import { VAULT_FAMILY_OWNED_PUT_GENERATION } from './repository/family-custody';
 
-/** A document over the row's bound: nothing is written, and the plaintext stays. */
 export class McpServerSecretsOverflowError extends Error {
   constructor() {
     super('MCP server secrets exceed the vault document bound.');
@@ -32,15 +31,6 @@ export type McpServerSecretsVaultOptions = Pick<
     readonly identity: GitHubCredentialIdentity;
   };
 
-/**
- * CAN-10581 M-1b: the `mcp-server` owned family's document over its family
- * authority. No legacy file binds it: every write is the daemon's own save,
- * bound with the owned-put generation, as the gateway custody's put is
- * (CAN-10610), and its custody journal commits with the put. A document over
- * `row.maxBytes` is refused before the vault is touched (fail closed), its
- * encoding stopped at the bound.
- * Failures carry fixed messages only, never a value.
- */
 export function createMcpServerSecretsVault(
   options: McpServerSecretsVaultOptions,
 ): McpServerSecretsStore {

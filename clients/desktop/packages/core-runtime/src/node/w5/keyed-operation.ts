@@ -1,6 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-// Explicit commit-log modules only: the commit-log index loads node:sqlite,
-// which only the worker opens.
 import type {
   W5CommitRequest,
   W5ReceiptLookup,
@@ -13,31 +11,19 @@ import type { W5CommitOptions } from './commit-scope';
 
 const preEffectRefusals = new WeakSet<object>();
 
-/** Confirmed pre-effect failure with a durably released reservation. */
 export function isW5PreEffectRefusal(error: unknown): boolean {
   return (
     typeof error === 'object' && error !== null && preEffectRefusals.has(error)
   );
 }
 
-/** Owned by one keyed attempt; no async-context state leaks into child operations. */
 export interface W5KeyedAttempt {
   beforeEffects(this: void): void;
-  /** Only after a closed effect is proved absent and its staged decision is removed. */
   confirmEffectsAbsent(this: void, error: Error): Error;
-  /** Capture only this boundary's synchronous, read-only validation errors. */
   validate(this: void, check: () => void): void;
-  /** Tag an error created by a read-only branch/base validator; preserve identity/copy. */
   validationError(this: void, error: Error): Error;
 }
 
-/**
- * CAN-5377: a read-only lifecycle-journal admission, called before the
- * attempt's first effect. Its `recovery-required` refusal describes existing
- * evidence, not this attempt, so it releases a new reservation for a retry
- * after repair. Nothing else is tagged, and after `beforeEffects()` the tag
- * no longer releases.
- */
 export async function admitLifecycleJournals<T>(
   attempt: W5KeyedAttempt | undefined,
   read: () => Promise<T>,
@@ -55,7 +41,6 @@ export async function admitLifecycleJournals<T>(
   }
 }
 
-/** Keyed admission never acquires repository leases or the final decision queue. */
 export type W5ReceiptStore = Pick<
   W5CommitLogFileStore,
   | 'lookupReceipt'
@@ -67,22 +52,13 @@ export type W5ReceiptStore = Pick<
 export type W5AttemptHold = <R>(run: () => Promise<R>) => Promise<R>;
 
 export interface W5KeyedOperationInput {
-  /** Trusted host-composed caller identity, distinct from the writer principal. */
   caller: string;
   operation: string;
   idempotencyKey: string;
   parameters: unknown;
-  /** State-dependent read-only admission runs only for a new key. */
   admit?: () => Promise<void>;
-  /**
-   * Holds what the attempt writes (the host's storage admission) from the
-   * reservation until the attempt settles. The lookup and `admit` run before
-   * it, so an admission that waits on the network holds nothing.
-   */
   hold?: W5AttemptHold;
-  /** Boundary-owned typed refusals, only safe before the attempt's first effect. */
   isPreEffectRefusal: (error: unknown) => boolean;
-  /** Observes that a saved outcome is returned instead of running the work. */
   onReplay?: () => void;
 }
 
@@ -93,7 +69,6 @@ export type W5KeyedOperationRunner = <T>(
 ) => Promise<T>;
 
 export interface W5KeyedOperationBindings {
-  /** Resolved once per attempt, after the parameters are hashed. */
   getReceiptStore: () => W5ReceiptStore;
 }
 
@@ -117,13 +92,10 @@ function failureDiagnostics(
       /^[A-Z][A-Z0-9_]{0,63}$/.test(error.code)
     )
       diagnostics.errorCode = error.code;
-  } catch {
-    // Error accessors are untrusted too. Never substitute the original failure.
-  }
+  } catch {}
   return diagnostics;
 }
 
-/** Sorted JSON object keys; array order is semantic. Callers select validated fields. */
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
   if (isRecord(value)) {
@@ -139,14 +111,12 @@ function canonical(value: unknown): unknown {
   throw new Error('W5 parameters must be JSON values');
 }
 
-/** Shared by the keyed owner and its qualified offline relocation projection. */
 export function fingerprintW5Parameters(parameters: unknown): string {
   return createHash('sha256')
     .update(JSON.stringify(canonical(parameters)))
     .digest('hex');
 }
 
-/** No lock spans effects. SQLite reservation uniqueness closes concurrent admission. */
 export function createW5KeyedOperationRunner(
   bindings: W5KeyedOperationBindings,
 ): W5KeyedOperationRunner {
@@ -165,9 +135,7 @@ export function createW5KeyedOperationRunner(
     const replay = (outcome: T): T => {
       try {
         input.onReplay?.();
-      } catch {
-        // An observer failure never changes the saved outcome or its replay.
-      }
+      } catch {}
       return outcome;
     };
     const admit = (
@@ -214,15 +182,12 @@ export function createW5KeyedOperationRunner(
     try {
       await input.admit?.();
     } catch (error) {
-      // A concurrent winner may have changed the state admission reads.
       const latest = admit(await store.lookupReceipt(receipt));
       if (latest.status === 'replay') return replay(latest.outcome);
       throw error;
     }
     const reserveAndRun = async (): Promise<T> => {
       const reservationId = randomUUID();
-      // Reclassify a racing winner after a reserve refusal, without retrying work.
-      // Never release uncertain reservations.
       try {
         await store.reserve({
           reservationId,
@@ -285,10 +250,7 @@ export function createW5KeyedOperationRunner(
               failureDiagnostics(input.operation, error),
             );
           }
-        } catch {
-          // Keep the original error, including when a decision already consumed the
-          // reservation or the worker is unavailable. Launch recovery is the fallback.
-        }
+        } catch {}
         throw error;
       }
     };

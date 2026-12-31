@@ -1,14 +1,6 @@
-/**
- * The CAN-7176 child chat writer: a plain Node process that composes the real
- * chat repository over a scratch root and runs the R0 workload's steps on
- * request. Each request is one line of JSON on a Unix socket and is answered,
- * after its commit resolves, with the commit's revision. When the step named
- * by R0_PAUSE_STEP reaches the journal boundary named by R0_PAUSE_AT, the
- * child prints `paused <boundary>` and waits for its parent to kill it.
- */
 import { createServer, type Socket } from 'node:net';
 import { createInterface } from 'node:readline';
-import type { DeltaJournalBoundary } from '../../lib/chat-delta-journal/writer';
+import type { DeltaJournalBoundary } from '@canopy/core-runtime/node/chat/storage/chat-delta-journal/writer';
 import { STEPS, openAt, scope } from './chat-r0-commit-workload';
 
 const root = process.env.R0_WRITER_ROOT ?? '';

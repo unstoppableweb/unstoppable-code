@@ -48,7 +48,6 @@ export interface ResumeQueueDaemonEnqueueRequest {
 }
 
 export interface ResumeQueueDependencies {
-  /** Canonical interrupted work bounds Stop tombstones by live intent, not age. */
   readLiveAutomaticResumeInterruptionKeys?: (
     entries: NonNullable<ResumeQueueSnapshot['suppressedAutomaticResumes']>,
   ) => Promise<ReadonlySet<string> | null>;
@@ -81,7 +80,6 @@ function currentTarget(
   };
 }
 
-/** Project only the dispatch view; durable queue entries keep their saved ID. */
 export function currentResumeQueueEntry(
   entry: ResumeQueueEntry,
 ): ResumeQueueEntry {
@@ -152,21 +150,20 @@ const pending = (entry: ResumeQueueEntry): boolean =>
 const QUEUE_FULL_MESSAGE =
   'The resume queue is full. Finish or stop the current queue first.';
 
-/**
- * CAN-9908: a dispatch the daemon chat route refused before any write, which
- * a later daemon may accept. Its entry stays `waiting` (with the reason) and
- * this process skips it, so it is neither burned as failed nor retried in a
- * loop; the next launch tries it again.
- */
 export class ResumeQueueEntryHeldError extends Error {
-  override name = 'ResumeQueueEntryHeldError';
+  override name: string = 'ResumeQueueEntryHeldError';
 }
 
-/**
- * A daemon outage that a later call can survive: not running, latched,
- * restarting, handing over, or past the call deadline. Only corrupt or
- * unreadable state (and other non-retryable failures) pauses the queue.
- */
+export class ResumeQueueEntryRetryError extends ResumeQueueEntryHeldError {
+  override name = 'ResumeQueueEntryRetryError';
+  constructor(
+    message: string,
+    readonly counts: boolean,
+  ) {
+    super(message);
+  }
+}
+
 export function isTransientResumeQueueError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
   if (error instanceof Error && error.name === 'TimeoutError') return true;
@@ -190,7 +187,6 @@ function boundError(error: string | undefined): string | undefined {
     : error.slice(0, CORE_AGENT_RESUME_QUEUE_MAX_ERROR);
 }
 
-/** Core-owned admission policy. Dispatch never holds the command/persistence lock. */
 export class ResumeQueueService {
   private state: ResumeQueueSnapshot = {
     version: 1,
@@ -203,14 +199,14 @@ export class ResumeQueueService {
   private busy = false;
   private tickDone: Promise<void> = Promise.resolve();
   private dispatchingId: string | undefined;
-  /** CAN-9908: entries the daemon route held this process; see the error. */
   private readonly heldIds = new Set<string>();
+  private readonly refusedAt = new Map<string, number>();
+  private refusals = 0;
   private handoffStartedId: string | undefined;
   private stopped = false;
   private admissionBlocked = false;
   private nextStartAt = 0;
   private storageError: Error | undefined;
-  /** A transient daemon call may have landed; refetch before the next write. */
   private stale = false;
 
   constructor(private readonly deps: ResumeQueueDependencies) {}
@@ -219,10 +215,6 @@ export class ResumeQueueService {
     return structuredClone(this.state);
   }
 
-  /**
-   * Reads the authoritative snapshot from core-daemon when wired, serialized
-   * behind in-flight queue mutations. Preserves paused storage-error state.
-   */
   async readSnapshot(
     readFromDaemon?: () => Promise<ResumeQueueSnapshot>,
   ): Promise<ResumeQueueSnapshot> {
@@ -237,7 +229,6 @@ export class ResumeQueueService {
         this.state = await getSnapshot();
         this.stale = false;
       } catch (error) {
-        // A daemon outage keeps the last known state; the next read retries.
         if (!isTransientResumeQueueError(error)) this.failStorage(error);
       }
       return this.snapshot();
@@ -272,8 +263,6 @@ export class ResumeQueueService {
       if (changed) await this.commit(recovered);
       else this.deps.changed(this.snapshot());
     })().catch((error: unknown) => {
-      // A daemon outage during startup is retried on the next call; only
-      // corrupt or unreadable state latches the pause.
       if (!isTransientResumeQueueError(error)) this.failStorage(error);
       else if (!this.storageError) this.initialized = undefined;
       throw error;
@@ -298,8 +287,6 @@ export class ResumeQueueService {
     try {
       await this.deps.save(next);
     } catch (error) {
-      // A daemon outage leaves the last committed state in place for a retry;
-      // only non-retryable save failures latch the pause.
       if (!isTransientResumeQueueError(error)) this.failStorage(error);
       throw error;
     }
@@ -353,7 +340,6 @@ export class ResumeQueueService {
             (error instanceof Error && error.message === QUEUE_FULL_MESSAGE) ||
             isTransientResumeQueueError(error)
           ) {
-            // A timed-out enqueue may still have been accepted by the daemon.
             if (isTransientResumeQueueError(error)) this.stale = true;
             throw error;
           }
@@ -361,8 +347,6 @@ export class ResumeQueueService {
           throw error;
         }
       }
-      // Evaluate current Stop intent under the same lock as admission. A
-      // collector can outlive Stop followed by Dismiss during inventory reads.
       const suppressed = options.automatic
         ? new Set([
             ...(next.suppressedAutomaticResumes ?? []).map(
@@ -510,7 +494,6 @@ export class ResumeQueueService {
     });
   }
 
-  /** Remove only interruptions the canonical owners no longer report. */
   async pruneAutomaticResumeSuppressions(): Promise<void> {
     await this.mutate(async () => {
       const next = this.snapshot();
@@ -528,11 +511,10 @@ export class ResumeQueueService {
     });
   }
 
-  /** One admission per call, paced after the previous startup finishes. */
   async tick(
     canDispatch:
       | boolean
-      | ((entry: ResumeQueueEntry) => Promise<boolean>) = true,
+      | ((entry: ResumeQueueEntry) => Promise<boolean | string>) = true,
   ): Promise<void> {
     if (this.busy || this.stopped) return;
     this.busy = true;
@@ -552,7 +534,11 @@ export class ResumeQueueService {
         if (this.stopped || this.admissionBlocked || this.state.paused)
           return undefined;
         let selectedId: string | undefined;
-        for (const candidate of this.state.entries) {
+        const waitReasons = new Map<string, string>();
+        const order = (id: string): number => this.refusedAt.get(id) ?? 0;
+        for (const candidate of [...this.state.entries].sort(
+          (left, right) => order(left.id) - order(right.id),
+        )) {
           if (candidate.status !== 'waiting' || this.heldIds.has(candidate.id))
             continue;
           const projectedCandidate = currentResumeQueueEntry(candidate);
@@ -562,13 +548,29 @@ export class ResumeQueueService {
               : canDispatch;
           if (this.stopped || this.admissionBlocked || this.state.paused)
             return undefined;
-          if (ready) {
+          if (typeof ready === 'string') waitReasons.set(candidate.id, ready);
+          else if (ready) {
             selectedId = candidate.id;
             break;
           }
         }
-        if (!selectedId) return undefined;
         const next = this.snapshot();
+        let noted = false;
+        for (const waiting of next.entries) {
+          const reason = boundError(waitReasons.get(waiting.id));
+          if (
+            reason === undefined ||
+            waiting.status !== 'waiting' ||
+            waiting.error === reason
+          )
+            continue;
+          waiting.error = reason;
+          noted = true;
+        }
+        if (!selectedId) {
+          if (noted) await this.commit(next);
+          return undefined;
+        }
         const selected = next.entries.find(
           (candidate) => candidate.id === selectedId,
         );
@@ -579,29 +581,30 @@ export class ResumeQueueService {
         return currentResumeQueueEntry(selected);
       });
       if (!entry) return;
-      // A pause/quit can arrive during the durable claim; do not start in that case.
       if (this.stopped || this.admissionBlocked || this.state.paused) {
-        await this.finish(entry.id, 'waiting');
+        await this.finish(entry.id, 'waiting', entry.error);
         return;
       }
       let status: ResumeQueueEntry['status'];
       let error: string | undefined;
+      let held = false;
       try {
         this.handoffStartedId = entry.id;
         status = await this.deps.dispatch(entry);
       } catch (failure) {
-        // A quitting host may reject preparation after its durable claim.
-        // Keep that claim for recovery rather than recording a terminal failure.
         if (this.stopped) return;
-        const held = failure instanceof ResumeQueueEntryHeldError;
-        if (held) this.heldIds.add(entry.id);
+        held = failure instanceof ResumeQueueEntryHeldError;
+        if (failure instanceof ResumeQueueEntryRetryError)
+          this.refusedAt.set(entry.id, (this.refusals += 1));
+        else if (held) this.heldIds.add(entry.id);
         status = held ? 'waiting' : 'failed';
         error = boundError(
           failure instanceof Error ? failure.message : String(failure),
         );
       }
       await this.finish(entry.id, status, error);
-      this.nextStartAt = this.deps.now() + RESUME_START_SPACING_MS;
+      if (status !== 'waiting') this.refusedAt.delete(entry.id);
+      if (!held) this.nextStartAt = this.deps.now() + RESUME_START_SPACING_MS;
     } finally {
       this.busy = false;
       this.dispatchingId = undefined;
@@ -620,14 +623,12 @@ export class ResumeQueueService {
       const entry = next.entries.find((candidate) => candidate.id === id);
       if (!entry || entry.status === 'stopped') return;
       entry.status = status;
-      // A settled dispatch drops a held entry's earlier reason.
       if (error) entry.error = boundError(error);
       else delete entry.error;
       await this.commit(next);
     });
   }
 
-  /** Stops admission synchronously. The persisted in-flight claim survives abrupt exit. */
   isStopping(): boolean {
     return this.stopped;
   }

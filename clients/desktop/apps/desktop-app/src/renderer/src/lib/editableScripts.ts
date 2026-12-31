@@ -17,46 +17,14 @@ import {
   MAX_SCRIPT_DEV_SERVER_PATTERNS,
 } from '@canopy/desktop-shared/scripts';
 
-/**
- * Renderer-side editable representation of a single dev-server pattern row.
- * Persisted shapes collapse single/multi entries, but the editor always holds
- * a list so reordering and add/remove map cleanly to React keys. Canonical
- * persisted shape is produced by {@link editableDevServerPatternsToScriptValue}.
- *
- * `id` is a stable client-side identifier for React keys + validity row
- * tracking. Generated on row creation; never persisted.
- */
 export interface EditableDevServerPattern {
   id: string;
   pattern: string;
   label: string;
-  /**
-   * Where a matched URL opens. Defaults to `'in-app'` for legacy persisted
-   * rows and freshly-added blank rows; only `'external'` survives
-   * canonicalization in object form.
-   */
   openTarget: ScriptDevServerOpenTarget;
-  /** Explicit opt-in; absent rows use manual opening. */
   autoOpen?: boolean;
 }
 
-/**
- * Renderer-side editable representation of a single script value. Mirrors the
- * canonical {@link ScriptDefinition} shape from `@canopy/desktop-shared`, but
- * always carries a `command` string so the UI can edit it directly. The
- * `timeoutSeconds` field follows the same tri-state semantics as the transport
- * layer:
- *
- *   - `undefined` (or omitted) → use the global default script timeout.
- *   - positive integer → custom timeout, in seconds.
- *   - `null` → timeout explicitly disabled.
- *
- * `devServerPatterns` is the editor-only list form of the persisted
- * `devServerPattern` field. `undefined` means "no patterns configured". An
- * empty list also serializes back to `undefined` after canonicalization, so
- * users may temporarily leave an empty list around while editing without
- * marking the entry dirty in a meaningful way.
- */
 export interface EditableScript {
   command: string;
   interactive?: boolean;
@@ -67,7 +35,6 @@ export interface EditableScript {
 
 export type EditableScripts = Record<string, EditableScript>;
 
-/** Whether a dev-server pattern compiles as a regular expression. */
 export function isRegexParseable(source: string): boolean {
   try {
     new RegExp(source);
@@ -77,11 +44,6 @@ export function isRegexParseable(source: string): boolean {
   }
 }
 
-/**
- * Ids of the dev-server pattern rows that cannot be saved: too long, not a
- * regular expression, or with a label that is too long. Empty rows are not
- * listed; saving drops them.
- */
 export function invalidDevServerPatternRowIds(
   patterns: readonly EditableDevServerPattern[] | undefined,
 ): string[] {
@@ -100,11 +62,6 @@ export function invalidDevServerPatternRowIds(
   return invalid;
 }
 
-/**
- * Whether any script in a draft has a dev-server pattern that cannot be
- * saved. Read from the draft itself, so it holds whether or not the script's
- * editor is open.
- */
 export function hasInvalidDevServerPatterns(scripts: EditableScripts): boolean {
   return Object.values(scripts).some(
     (script) =>
@@ -128,12 +85,6 @@ function nextDevServerPatternId(): string {
   return `devsrv-${devServerPatternIdCounter}`;
 }
 
-/**
- * Expand a persisted {@link ScriptDevServerPattern} into the editor's list
- * representation. A bare string becomes `[{ pattern, label: '' }]`; an object
- * entry becomes `[{ pattern, label }]`; an array preserves the input order.
- * Labels are trimmed at save time, not here, so the user can paste freely.
- */
 export function editableDevServerPatternsFromScriptValue(
   value: ScriptDevServerPattern | undefined,
 ): EditableDevServerPattern[] | undefined {
@@ -163,9 +114,6 @@ export function editableDevServerPatternsFromScriptValue(
       id: nextDevServerPatternId(),
       pattern: entry.pattern,
       label: entry.label ?? '',
-      // Legacy/persisted object entries only carry `openTarget` when it is
-      // `'external'`; everything else (omitted / invalid) restores to the
-      // `'in-app'` default.
       openTarget: entry.openTarget === 'external' ? 'external' : 'in-app',
       ...(entry.autoOpen === true ? { autoOpen: true } : {}),
     });
@@ -173,22 +121,6 @@ export function editableDevServerPatternsFromScriptValue(
   return editable.length > 0 ? editable : undefined;
 }
 
-/**
- * Canonicalize the editor list back into a persisted
- * {@link ScriptDevServerPattern}:
- *
- *   - drop entries whose trimmed `pattern` is empty,
- *   - empty list → `undefined`,
- *   - single entry with empty/whitespace `label` → bare pattern string,
- *   - single entry with a non-empty label → `{ pattern, label }`,
- *   - multiple entries → array (each normalized the same way, drop empty
- *     labels).
- *
- * Patterns are trimmed at this boundary so user-pasted leading/trailing
- * whitespace never leaks into the on-disk file. Length caps and regex
- * parseability are enforced by the transport-layer normalization helpers, so
- * editor canonicalization stays minimal.
- */
 export function editableDevServerPatternsToScriptValue(
   patterns: EditableDevServerPattern[] | undefined,
 ): ScriptDevServerPattern | undefined {
@@ -206,10 +138,6 @@ export function editableDevServerPatternsToScriptValue(
     }
     const label = entry.label.trim();
     const isExternal = entry.openTarget === 'external';
-    // Collapse to a bare string only when nothing non-default needs to survive
-    // (no label, default `in-app` target, auto-open off). Any metadata forces
-    // the object form; default destination and auto-open values are dropped so legacy files
-    // stay byte-stable.
     if (label.length === 0 && !isExternal && entry.autoOpen !== true) {
       cleaned.push(pattern);
       continue;
@@ -235,14 +163,6 @@ export function editableDevServerPatternsToScriptValue(
   return cleaned;
 }
 
-/**
- * Build the editable representation of a script overrides record. Reads
- * `string`, {@link ScriptDefinition}, and `null` values via
- * {@link listRunnableScripts}; null tombstones are intentionally not surfaced
- * here so the UI does not render an empty editor row for a disabled inherited
- * script. Callers that need to preserve tombstones on save (the project /
- * workspace settings modals) pass the raw overrides to {@link toScriptInputMap}.
- */
 export function createEditableScripts(
   scripts: ScriptOverrides | undefined,
 ): EditableScripts {
@@ -280,12 +200,6 @@ export function getEditableScriptValue(
   return scripts[scriptName]?.command ?? '';
 }
 
-/**
- * Read the configured `timeoutSeconds` for a script in the editable model.
- * Returns `undefined` when the entry has no timeout metadata (use the global
- * default), a positive integer for a custom timeout, or `null` when the
- * timeout is explicitly disabled. Missing entries also return `undefined`.
- */
 export function getEditableScriptTimeoutSeconds(
   scripts: EditableScripts,
   scriptName: string,
@@ -293,12 +207,6 @@ export function getEditableScriptTimeoutSeconds(
   return scripts[scriptName]?.timeoutSeconds;
 }
 
-/**
- * Read the editor's dev-server pattern list for a script. Returns `undefined`
- * when the entry has no patterns configured so callers can distinguish
- * "patterns not configured" from "patterns explicitly cleared to an empty
- * list".
- */
 export function getEditableScriptDevServerPatterns(
   scripts: EditableScripts,
   scriptName: string,
@@ -337,13 +245,6 @@ export function getEditableCustomScripts(
     });
 }
 
-/**
- * Update only the `command` for a script entry. The previously configured
- * `timeoutSeconds` and `devServerPatterns` (if any) are preserved so toggling
- * any sub-field independently does not silently drop the user's other choices.
- * An empty/whitespace command removes the entry entirely; the existing UI
- * relies on this to "delete" a script by clearing its textarea.
- */
 export function setEditableScriptValue(
   scripts: EditableScripts,
   scriptName: string,
@@ -372,12 +273,6 @@ export function setEditableScriptValue(
   return nextScripts;
 }
 
-/**
- * Update only the `timeoutSeconds` for a script entry. Timeout-only drafts are
- * allowed so users can choose timeout behavior before typing a command; save
- * payload generation ignores entries whose command is still empty. Reverting
- * such a timeout-only draft to Default removes the entry entirely.
- */
 export function setEditableScriptTimeoutSeconds(
   scripts: EditableScripts,
   scriptName: string,
@@ -412,13 +307,6 @@ export function setEditableScriptTimeoutSeconds(
   return nextScripts;
 }
 
-/**
- * Update only the dev-server pattern list for a script entry. Preserves
- * `timeoutSeconds` and `command`, mirroring the timeout setter's shape
- * preservation. Passing `undefined` removes the patterns sub-field entirely;
- * any other value (including an empty array) is stored verbatim so the UI can
- * temporarily hold an empty list while the user edits.
- */
 export function setEditableScriptDevServerPatterns(
   scripts: EditableScripts,
   scriptName: string,
@@ -537,14 +425,6 @@ export function removeEditableScript(
   return nextScripts;
 }
 
-/**
- * Convert an editable script entry into its canonical persisted form. Produces
- * a bare command string when `timeoutSeconds`, `devServerPattern`, `shell`, and `interactive`
- * canonicalize to `undefined`, so legacy `canopy.json` files remain visually
- * stable on disk after a no-op save. Object form always emits keys in the
- * fixed order `command`, `timeoutSeconds`, `devServerPattern` so
- * JSON.stringify-based dirty-state comparisons are deterministic.
- */
 export function editableScriptToScriptValue(
   script: EditableScript,
 ): ScriptValue {
@@ -575,25 +455,12 @@ export function editableScriptToScriptValue(
   return next;
 }
 
-/**
- * Build the IPC payload from the editable model. Preserves any raw `null`
- * tombstones from `rawOverrides` so that disabled inherited scripts are not
- * silently re-enabled when saving unrelated edits.
- *
- * Each emitted value is canonicalized via {@link editableScriptToScriptValue}:
- * strings round-trip as strings, custom/disabled timeouts round-trip as
- * `{ command, timeoutSeconds }` objects in a fixed key order. This is required
- * so {@link serializeEditableScriptsForSettings} (which uses `JSON.stringify`,
- * preserving insertion order) produces stable output for equivalent states.
- */
 export function toScriptInputMap(
   scripts: EditableScripts,
   rawOverrides?: ScriptOverrides,
 ): ScriptInputMap {
   const payload: ScriptInputMap = {};
 
-  // Preserve null tombstones from raw overrides so that disabled inherited
-  // scripts are not silently re-enabled when saving unrelated edits.
   if (rawOverrides) {
     for (const [scriptName, value] of Object.entries(rawOverrides)) {
       if (value === null) {
@@ -602,7 +469,6 @@ export function toScriptInputMap(
     }
   }
 
-  // Apply editable entries (overrides any tombstone if the user re-enabled).
   for (const [scriptName, script] of Object.entries(scripts)) {
     if (script.command.trim().length === 0) {
       continue;
@@ -619,10 +485,6 @@ export function toScriptInputMap(
   return payload;
 }
 
-/**
- * Create a fresh, blank editable dev-server pattern row. Exposed so settings
- * UI components can append rows without leaking the id-generation detail.
- */
 export function createEmptyEditableDevServerPattern(): EditableDevServerPattern {
   return {
     id: nextDevServerPatternId(),

@@ -8,47 +8,24 @@ import {
 } from '@canopy/protocol/bots-section';
 import { botNamesFor } from '@canopy/protocol/ui-labels';
 
-/**
- * Pure projections of one Bot registry snapshot for the Bots section, the
- * pinned rows under projects and the Bots list (BOTS-08). Each projection is
- * memoized per snapshot object: `useBotsSnapshot` keeps the same object while
- * the registry content is unchanged, so a projection runs once per registry
- * revision, not once per render.
- */
-
-/** The Bots section rows, in order. `null` while Bots are unavailable. */
 export interface BotsSectionModel {
   readonly rows: readonly BotRecord[];
-  /** The registry could not be read: the section stays and says so. */
   readonly failed?: boolean;
 }
 
-/** A project's pinned Bot rows, keyed by project ID. */
 export type BotsPinnedRowsModel = ReadonlyMap<string, readonly BotRecord[]>;
 
-/** The Bots list sections. */
 export interface BotsListModel {
-  /** The default Bot, unless the search hides it. */
   readonly defaultBot: BotRecord | null;
-  /** Bots with no pins. */
   readonly global: readonly BotRecord[];
-  /** Bots with one or more pins. */
   readonly pinned: readonly BotRecord[];
-  /** Archived Bots (BOTS-56), by name: only here, with Unarchive. */
   readonly archived: readonly BotRecord[];
-  /** The registry holds only the default Bot: the first-run state. */
   readonly firstRun: boolean;
 }
 
 export interface BotsListFilter {
-  /** Case-insensitive match on name and description. */
   readonly query?: string;
-  /** Only Bots pinned to this project. */
   readonly projectId?: string | null;
-  /**
-   * CAN-10683: only Bots listed in the selected context
-   * (`BotsScopeFilter.shows`). Omitted, every Bot.
-   */
   readonly inScope?: (bot: BotRecord) => boolean;
 }
 
@@ -63,18 +40,8 @@ const archivedModels = new WeakMap<BotsSnapshot, readonly BotRecord[]>();
 const notDeleted = (bot: BotRecord): boolean => bot.deletedAt === null;
 const isArchived = (bot: BotRecord): boolean =>
   bot.archive?.state === 'archived';
-/**
- * Listed in the sidebar and the Bots list. An archived Bot (BOTS-56) is only
- * in the list's Archived section; a Bot still being archived stays listed
- * until all its activity has stopped.
- */
 const live = (bot: BotRecord): boolean => isBotLive(bot);
 
-/**
- * The Bots section rows, in the shared order (`botsSectionRows`), which the
- * phone's menu lists too. Pinning to or unpinning from a project never
- * changes the section.
- */
 export function deriveBotsSection(
   snapshot: BotsSnapshot,
 ): BotsSectionModel | null {
@@ -86,7 +53,6 @@ export function deriveBotsSection(
   } else if (snapshot.status === 'ready') {
     model = {
       rows: botsSectionRows(snapshot.bots),
-      // The Bots last read stay listed; the failed read is said above them.
       ...(snapshot.stale === true ? { failed: true } : {}),
     };
   }
@@ -94,13 +60,6 @@ export function deriveBotsSection(
   return model;
 }
 
-/**
- * Bots the section does not list (`showInSidebar: false`), by name: the
- * header menu's Hidden Bots, each of which can be shown in the sidebar
- * again. Hide from sidebar puts a Bot here; a new Bot is listed whether or not
- * it is pinned to a project, and pinning or unpinning it later never moves
- * it. Empty while Bots are unavailable.
- */
 export function deriveBotsHidden(snapshot: BotsSnapshot): readonly BotRecord[] {
   if (snapshot.status !== 'ready') return EMPTY_ROWS;
   const cached = hiddenModels.get(snapshot);
@@ -112,11 +71,6 @@ export function deriveBotsHidden(snapshot: BotsSnapshot): readonly BotRecord[] {
   return hidden;
 }
 
-/**
- * An active custom Bot's record in a ready registry read: not deleted, not
- * archiving or archived (BOTS-09). `null` otherwise, so a Bot that stops
- * being usable falls back to the default Bot's presentation.
- */
 export function findActiveCustomBot(
   snapshot: BotsSnapshot,
   botId: string | null,
@@ -133,12 +87,6 @@ export function findActiveCustomBot(
 
 const workflowBotModels = new WeakMap<BotsSnapshot, readonly BotRecord[]>();
 
-/**
- * The custom Bots a workflow or schedule can target (BOTS-15), by name:
- * active ones only, as `findActiveCustomBot` reads them. The default Bot is
- * not listed; pickers offer it first on their own. `null` while Bots are
- * unavailable, so a picker offers only what it did before Bots.
- */
 export function deriveWorkflowTargetBots(
   snapshot: BotsSnapshot,
 ): readonly BotRecord[] | null {
@@ -157,32 +105,20 @@ export function deriveWorkflowTargetBots(
   return bots;
 }
 
-/** One schedule's place, keyed by the workflow it belongs to (BOTS-15). */
 export interface BotWorkflowTargetEntry {
-  /** Schedules of one workflow page share a key, so it counts once. */
   readonly workflowKey: string;
-  /** Where the schedule runs; `undefined` while that is unknown. */
   readonly target:
     | { readonly kind: 'bot'; readonly botId: string }
     | { readonly kind: 'project' | 'several' | 'none' }
     | undefined;
 }
 
-/**
- * How many workflows run in each Bot (BOTS-15), by Bot ID, as the Library's
- * Bot filter counts them: a workflow counts when every one of its schedules
- * runs in that Bot. Only the Bots a workflow can target have a count, the
- * default Bot and the active custom Bots of
- * {@link deriveWorkflowTargetBots}, so a deleted or archived Bot has none.
- * `null` while Bots are unavailable.
- */
 export function deriveBotWorkflowCounts(
   snapshot: BotsSnapshot,
   entries: Iterable<BotWorkflowTargetEntry>,
 ): ReadonlyMap<string, number> | null {
   const bots = deriveWorkflowTargetBots(snapshot);
   if (bots === null) return null;
-  // The Bot each workflow runs in; `null` once its schedules disagree.
   const workflowBots = new Map<string, string | null>();
   for (const { workflowKey, target } of entries) {
     const botId = target?.kind === 'bot' ? target.botId : null;
@@ -204,10 +140,6 @@ export function deriveBotWorkflowCounts(
   return counts;
 }
 
-/**
- * The pinned Bot rows for every project: each Bot pinned to a project, by
- * when it was pinned there (oldest first), then by name.
- */
 export function deriveBotsPinnedRows(
   snapshot: BotsSnapshot,
 ): BotsPinnedRowsModel {
@@ -243,7 +175,6 @@ export function deriveBotsPinnedRows(
   return model;
 }
 
-/** The pinned Bot rows of one project. */
 export function botsPinnedToProject(
   snapshot: BotsSnapshot,
   projectId: string,
@@ -251,7 +182,6 @@ export function botsPinnedToProject(
   return deriveBotsPinnedRows(snapshot).get(projectId) ?? EMPTY_ROWS;
 }
 
-/** Archived Bots by name (BOTS-56). Empty while Bots are unavailable. */
 export function deriveBotsArchived(
   snapshot: BotsSnapshot,
 ): readonly BotRecord[] {
@@ -267,20 +197,12 @@ export function deriveBotsArchived(
 
 function matchesQuery(bot: BotRecord, query: string): boolean {
   if (query === '') return true;
-  // Every name it answers to: the renamed Orchestrator still finds as
-  // "Orchestrator" (CAN-10062).
   return (
     botNamesFor(bot).some((name) => name.toLocaleLowerCase().includes(query)) ||
     (bot.description ?? '').toLocaleLowerCase().includes(query)
   );
 }
 
-/**
- * The Bots list: Default, Global (no pins) and Pinned to projects, each
- * filtered by the search and the project filter, and the Archived Bots
- * (BOTS-56). `null` while Bots are unavailable. Bots hidden from the sidebar are still listed: Hide from
- * sidebar hides only the sidebar row.
- */
 export function deriveBotsList(
   snapshot: BotsSnapshot,
   filter: BotsListFilter = {},
@@ -306,7 +228,6 @@ export function deriveBotsList(
       .filter((bot) => bot.pins.length > 0 && shown(bot))
       .sort(compareByName),
     archived: archived.filter(shown),
-    // Every Bot, listed here or not: another context's Bots aren't a first run.
     firstRun: custom.length === 0 && archived.length === 0,
   };
 }

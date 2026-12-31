@@ -1,17 +1,5 @@
 export {
-  appendInboxNote,
   isAllowedMemoryFileKey,
   listTopics,
-  readMemoryFile,
-  readMemoryIndex,
-  readRecentInboxNoteEntries,
-  readRecentInboxNotes,
-  readTopic,
-  saveInboxNote,
-  savePreparedInboxNote,
-  searchMemory,
-  type InboxNoteInput,
-  type InboxNoteTarget,
-  type PreparedInboxNote,
   type RecentInboxNote,
 } from '@canopy/memory-store/store';

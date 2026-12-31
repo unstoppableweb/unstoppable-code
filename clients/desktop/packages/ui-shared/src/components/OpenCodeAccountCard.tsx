@@ -47,15 +47,9 @@ const WINDOW_LABELS = {
 
 interface OpenCodeAccountCardProps {
   readonly snapshot: OpenCodeAccountSnapshot;
-  /** Omit when the host cannot open native provider settings. */
   readonly onManageProviders?: () => void;
 }
 
-/**
- * Provider names distinguish accounts with the same native label. Selection
- * applies to each provider, not to one global OpenCode account, and does not
- * prove successful authentication. The host owns refresh and management.
- */
 export function OpenCodeAccountCard({
   snapshot,
   onManageProviders,

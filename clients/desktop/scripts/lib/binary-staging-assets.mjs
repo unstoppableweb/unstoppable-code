@@ -38,8 +38,6 @@ export const RTK_ASSETS = Object.freeze({
   'darwin-arm64': 'rtk-aarch64-apple-darwin.tar.gz',
   'darwin-x64': 'rtk-x86_64-apple-darwin.tar.gz',
   'win32-x64': 'rtk-x86_64-pc-windows-msvc.zip',
-  // Upstream RTK does not yet publish an aarch64 Windows binary; Windows 11
-  // ARM64 executes the pinned x64 binary under Prism emulation.
   'win32-arm64': 'rtk-x86_64-pc-windows-msvc.zip',
   'linux-x64': 'rtk-x86_64-unknown-linux-musl.tar.gz',
   'linux-arm64': 'rtk-aarch64-unknown-linux-gnu.tar.gz',

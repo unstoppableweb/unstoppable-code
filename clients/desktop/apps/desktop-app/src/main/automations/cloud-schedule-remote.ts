@@ -1,8 +1,3 @@
-/**
- * The web core client for cloud workflow schedules (CAN-6183):
- * `core.pipeline.schedule.*` on main's own web core connection, one
- * connection per call, as attachment uploads do.
- */
 import { randomUUID } from 'node:crypto';
 import {
   CORE_PIPELINE_CLOUD_MODEL_INSTRUCTION_DEFINITIONS,
@@ -39,7 +34,6 @@ import {
 import type { CloudSchedulePlace } from './cloud-schedule-destinations';
 import { githubRepositoryOfRemote } from '../pipelines/cloud-run-local-checkout';
 
-/** The cloud places a move re-points a schedule at (CAN-6917). */
 const PLACE_QUERIES = defineCanopyQueryRegistry('core', {
   'core.workspace.list': CORE_QUERY_DEFINITIONS['core.workspace.list'],
   'core.worktree.list': CORE_QUERY_DEFINITIONS['core.worktree.list'],
@@ -60,12 +54,10 @@ const DEFINITIONS = {
   streams: {},
 } as const;
 
-/** The operations whose revision 2 a move needs (CAN-6917). */
 const GUARDED_OPERATIONS = [
   'core.pipeline.schedule.create',
   'core.pipeline.schedule.delete',
 ] as const;
-/** How long one manifest read answers whether the guard is served. */
 const GUARD_TTL_MS = 60_000;
 const PLACE_PAGE = 500;
 
@@ -86,7 +78,6 @@ function remoteError(error: unknown): CloudScheduleRemoteError {
   );
 }
 
-/** The remote main uses, bound to its web core credentials. */
 export function createWebCoreCloudScheduleRemote(
   binding: WebCoreBindingOptions,
   clientVersion: string,
@@ -117,8 +108,6 @@ export function createWebCoreCloudScheduleRemote(
     }
   }
 
-  // Whether this account's web core serves the single-fire guard, read
-  // from its manifest at most once a minute.
   let guard: { readonly at: number; readonly answer: boolean } | null = null;
   async function singleFireGuard(): Promise<boolean> {
     if (guard !== null && Date.now() - guard.at < GUARD_TTL_MS)
@@ -138,11 +127,6 @@ export function createWebCoreCloudScheduleRemote(
     guard = { at: Date.now(), answer };
     return answer;
   }
-  /**
-   * Revision 2 when served, so answers carry `firedThrough`. A manifest that
-   * can't be read fails the call: a move back sent as revision 1 would lose
-   * the slot the cloud fired last.
-   */
   async function revision(): Promise<
     { revision: typeof PIPELINE_SCHEDULE_FIRED_THROUGH_REVISION } | object
   > {
@@ -232,7 +216,6 @@ export function createWebCoreCloudScheduleRemote(
       ),
     saveModels: (params) =>
       call((client) =>
-        // Inherently idempotent: saving the same choices stores the same row.
         client.instruction('core.pipeline.cloudModels.save', {
           ...params,
           choices: [...params.choices],
@@ -244,7 +227,6 @@ export function createWebCoreCloudScheduleRemote(
       const result = await call((client) =>
         client.instruction('core.pipeline.schedule.create', {
           ...rest,
-          // Sent only to a web core that keeps it: an older one refuses it.
           ...('revision' in guarded && firedThrough !== undefined
             ? { firedThrough }
             : {}),
@@ -301,8 +283,6 @@ export function createWebCoreCloudScheduleRemote(
         }
 
         const first = await read();
-        // Revisions only advance. Two matching traversals establish that
-        // every expected revision held at the boundary between them.
         return first.match && (!first.paginated || (await read()).match);
       }),
     async update(params) {
@@ -316,7 +296,6 @@ export function createWebCoreCloudScheduleRemote(
     },
     async delete(scheduleId, idempotencyKey) {
       try {
-        // The same params on a retry, so the key replays the first answer.
         const guarded = await revision();
         const result = await call((client) =>
           client.instruction('core.pipeline.schedule.delete', {

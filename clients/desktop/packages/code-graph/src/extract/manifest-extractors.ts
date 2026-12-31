@@ -26,8 +26,6 @@ type ConfigParser = Pick<
 let configParser: ConfigParser | undefined;
 
 function getConfigParser(): ConfigParser {
-  // Importing the engine (including a verified no-op update) must not load the
-  // compiler. Use the packaged loader so the CLI's SEA runtime works too.
   configParser ??= loadRequiredNodeModule<ConfigParser>({
     moduleId: 'typescript',
     requireFrom: __filename,
@@ -39,25 +37,10 @@ function getConfigParser(): ConfigParser {
   return configParser;
 }
 
-// Real (Task 5) extractors for the three JSON manifest kinds routed by
-// `extractor-registry.ts`: package.json, tsconfig*.json, and .mcp.json/
-// mcp.json. All three share the same shape of work: parse the JSON body
-// (throwing on syntax errors so the engine's existing failed-file path takes
-// over — see `buildFailedNonCodeFileFacts` in `../engine.ts`), narrow the
-// parsed value with `isRecord` (never a cast), and emit a small number of
-// cheap-but-honest child symbols/edges. None of these extractors touch
-// `input.runtime` — they never need web-tree-sitter.
-
 function basenameOf(relativePath: string): string {
   return relativePath.split('/').pop() ?? relativePath;
 }
 
-// `isRecord` deliberately passes arrays (`typeof [] === 'object'`), but every
-// manifest block these extractors walk with Object.entries/Object.keys —
-// scripts, dependency groups, mcpServers, a server's env, compilerOptions,
-// paths — is only meaningful as a plain key→value object. An array there is
-// nonsense input whose numeric indices would otherwise be extracted as entry
-// names, so reject arrays explicitly.
 function isNonArrayRecord(value: unknown): value is Record<string, unknown> {
   return isRecord(value) && !Array.isArray(value);
 }
@@ -66,11 +49,6 @@ function lineCountOf(source: string): number {
   return Math.max(1, source.split('\n').length);
 }
 
-// Every manifest extractor throws a real `Error` (never a literal) on a JSON
-// syntax error. The engine's non-code processing path (Task 3) already
-// catches extractor throws and persists a `parseStatus: 'failed'` file
-// record + failure count, so this is the ONLY error-signaling contract these
-// extractors need to honor.
 function parseJsonOrThrow(source: string, relativePath: string): unknown {
   try {
     return JSON.parse(source);
@@ -136,14 +114,6 @@ export function countNewlinesBefore(source: string, index: number): number {
   return count;
 }
 
-// Cheap and honest line-number recovery: find the group key's own first
-// occurrence in the raw source, then find the first occurrence of the
-// entry's own quoted text AT OR AFTER that point, and count newlines before
-// it. This is O(source length) per call and is documented as approximate —
-// it can mis-locate a line only in pathological cases (e.g. a value string
-// that happens to collide with an unrelated earlier occurrence of the same
-// quoted text), which is an accepted trade-off for not re-parsing the JSON
-// with a location-aware parser.
 function approximateLineNumber(
   source: string,
   groupKey: string,
@@ -188,10 +158,6 @@ function structuralEdge(input: {
   };
 }
 
-// ---------------------------------------------------------------------------
-// package.json
-// ---------------------------------------------------------------------------
-
 const MAX_PACKAGE_ENTRIES = 500;
 const MAX_SCRIPT_SIGNATURE_LENGTH = 200;
 const DEPENDENCY_GROUPS = [
@@ -201,19 +167,10 @@ const DEPENDENCY_GROUPS = [
   'optionalDependencies',
 ] as const;
 
-// One declaration edge to emit for a pending child symbol. A symbol may own
-// more than one (a dependency listed in multiple groups), so the edge specs
-// live on the pending entry rather than being derived one-per-symbol.
 interface PendingEdgeSpec {
   kind: CodeGraphEdgeKind;
   line: number;
   evidence: Record<string, unknown>;
-  // Extra id-hash input. Two DECLARES_DEPENDENCY edges from the same file
-  // symbol to the same merged dependency symbol (one per group) can land on
-  // the SAME approximate line (e.g. a single-line manifest), and `edgeRowId`
-  // does not hash evidence — so without a discriminator their ids would
-  // collide and INSERT OR REPLACE would silently drop one. `null` keeps the
-  // plain `target = symbol.id` hash input (scripts, unchanged ids).
   idDiscriminator: string | null;
 }
 
@@ -238,7 +195,7 @@ function collectScriptEntries(
   const pending: PendingChildSymbol[] = [];
   for (const [name, value] of Object.entries(scriptsValue)) {
     if (typeof value !== 'string') {
-      continue; // malformed script entry; not extractable as a command string
+      continue;
     }
     const line = approximateLineNumber(source, 'scripts', name);
     pending.push({
@@ -269,15 +226,6 @@ interface MergedDependency {
   edges: PendingEdgeSpec[];
 }
 
-// The same package may legitimately appear in more than one dependency group
-// (dependencies + devDependencies, peerDependencies + devDependencies for
-// library authors, ...). The qualifiedName is `${rel}::deps.${name}`
-// regardless of group, so emitting one symbol per (group, name) pair would
-// produce id-colliding rows and the store's INSERT OR REPLACE would silently
-// keep only the LAST group's metadata. Merge deliberately instead: ONE
-// dependency symbol per package name whose `extra.groups` accumulates every
-// group occurrence in DEPENDENCY_GROUPS order, plus one DECLARES_DEPENDENCY
-// edge per group occurrence carrying `evidence.group`.
 function collectDependencyEntries(
   relativePath: string,
   source: string,
@@ -291,7 +239,7 @@ function collectDependencyEntries(
     }
     for (const [name, value] of Object.entries(groupValue)) {
       if (typeof value !== 'string') {
-        continue; // malformed dependency range; not extractable
+        continue;
       }
       const line = approximateLineNumber(source, group, name);
       const edge: PendingEdgeSpec = {
@@ -315,22 +263,17 @@ function collectDependencyEntries(
       });
     }
   }
-  return Array.from(merged.values()).map(
-    (dependency): PendingChildSymbol => ({
-      kind: 'dependency',
-      name: dependency.name,
-      qualifiedName: dependency.qualifiedName,
-      signature: null,
-      extra: { groups: dependency.groups },
-      line: dependency.firstLine,
-      edges: dependency.edges,
-    }),
-  );
+  return Array.from(merged.values()).map((dependency): PendingChildSymbol => ({
+    kind: 'dependency',
+    name: dependency.name,
+    qualifiedName: dependency.qualifiedName,
+    signature: null,
+    extra: { groups: dependency.groups },
+    line: dependency.firstLine,
+    edges: dependency.edges,
+  }));
 }
 
-// Root-level manifest children get parentSymbolId: null, exactly like
-// top-level markdown doc_sections — the file relationship is carried by the
-// DECLARES_SCRIPT/DECLARES_DEPENDENCY edge, not this field.
 function buildPendingSymbolsAndEdges(
   repoId: string,
   fileId: string,
@@ -421,16 +364,10 @@ export function extractPackageJsonFacts(
   };
 }
 
-// ---------------------------------------------------------------------------
-// tsconfig*.json
-// ---------------------------------------------------------------------------
-
 function isRelativeExtendsPath(value: string): boolean {
   return value.startsWith('./') || value.startsWith('../');
 }
 
-// extra_json records `compilerOptions.paths` alias KEYS only (never the
-// resolved glob arrays) and `references[].path` values.
 function buildTsconfigExtra(
   root: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -463,7 +400,6 @@ function buildTsconfigExtra(
   return extra;
 }
 
-// Relative config inheritance is resolved after all repository facts are indexed.
 function buildExtendsReferenceEdge(input: {
   repoId: string;
   fileId: string;
@@ -571,10 +507,6 @@ export function extractTsconfigFacts(
   };
 }
 
-// ---------------------------------------------------------------------------
-// .mcp.json / mcp.json
-// ---------------------------------------------------------------------------
-
 export function extractMcpConfigFacts(
   input: NonCodeExtractorInput,
 ): CodeGraphFileFacts {
@@ -599,9 +531,6 @@ export function extractMcpConfigFacts(
       );
       const line = approximateLineNumber(input.source, 'mcpServers', name);
 
-      // Env var NAMES ONLY — never values. This is a hard rule: secrets in
-      // `.mcp.json` `env` blocks (API keys, tokens) must never be persisted
-      // into the graph store, even indirectly via `extra_json`.
       let envNames: string[] = [];
       const envValue = value.env;
       if (isNonArrayRecord(envValue)) {

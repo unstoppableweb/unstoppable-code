@@ -3,6 +3,10 @@ import {
   IPC_CHANNELS,
   type CopilotConnectionStatus,
 } from '@canopy/desktop-shared/types';
+import {
+  COPILOT_SERVICE_REPAIRS,
+  type CopilotServiceRepair,
+} from '@canopy/desktop-shared/types/copilot-connection';
 import type { WorkerAgentCopilotConnectionAction } from '@canopy/protocol/canopy-core';
 import { readErrorClassification } from '@canopy/protocol/app-errors/classification';
 import { readCopilotSetupStep } from '@canopy/desktop-shared/node/copilot/setup-step';
@@ -13,19 +17,12 @@ import {
   getCopilotConnectionDaemonRoute,
   peekCopilotConnectionDaemonRoute,
 } from '../copilot/daemon-copilot-connection-access';
+import type { CopilotServiceRepairs } from '../copilot/service-repair';
 import { broadcastModelRegistryUpdated } from '../models/model-registry';
 import { notifyModelCatalogChanged } from '../remote-projection/agent-catalog-compatibility';
 
-/*
- * CAN-9909 (Option A): core-daemon admits, serializes, cancels and times out
- * every Copilot setup and read attempt (`worker.agent.copilotConnection.*`);
- * a status read stays main's own read of its connection record. Main runs
- * each attempt only under the daemon's ticket, through
- * `copilot/connection.ts`, and stays the only holder of the Copilot
- * credential. See `copilot/daemon-copilot-connection-route.ts`.
- */
-
 const running = new Set<Promise<unknown>>();
+const serviceRepairsEnd = new AbortController();
 let shuttingDown = false;
 
 function assertOwner(event: IpcMainInvokeEvent): void {
@@ -38,9 +35,20 @@ function assertOwner(event: IpcMainInvokeEvent): void {
     throw new Error('Copilot setup window is unavailable.');
 }
 
-/** The window's key on the daemon: an id, never a credential. */
 function ownerKey(event: IpcMainInvokeEvent): string {
   return `window:${event.sender.id}`;
+}
+
+function serviceRepair(value: unknown): CopilotServiceRepair {
+  const repair = COPILOT_SERVICE_REPAIRS.find((known) => known === value);
+  if (!repair) throw new Error('Unknown background service repair.');
+  return repair;
+}
+
+async function serviceRepairs(): Promise<CopilotServiceRepairs> {
+  const { getCopilotServiceRepairs } =
+    await import('../copilot/service-repair-access');
+  return getCopilotServiceRepairs(serviceRepairsEnd.signal);
 }
 
 async function owned<T>(
@@ -89,13 +97,6 @@ async function owned<T>(
 const ERROR_NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{1,39}$/;
 
-/**
- * One `main.log` line for a connect that ended without connecting
- * (CAN-7884): the step it stopped at, its catalog code when it is a known
- * outcome, the names of the error and its cause, and its system code. Never
- * the message, which can carry a path or a provider response, and never a
- * token. A cancel leaves no line.
- */
 function logConnectFailure(error: unknown, change: boolean): void {
   try {
     const name: unknown = Reflect.get(Object(error), 'name');
@@ -117,9 +118,7 @@ function logConnectFailure(error: unknown, change: boolean): void {
           ? causeName
           : undefined,
     });
-  } catch {
-    /* Logging must never change the rejection. */
-  }
+  } catch {}
 }
 
 function publish(): void {
@@ -129,6 +128,7 @@ function publish(): void {
 
 export async function shutdownCopilotConnections(): Promise<void> {
   shuttingDown = true;
+  serviceRepairsEnd.abort();
   const stopping = peekCopilotConnectionDaemonRoute()?.abortAll();
   const { shutdownCopilotRuntimes } = await import('../copilot/connection');
   await Promise.allSettled([
@@ -139,9 +139,6 @@ export async function shutdownCopilotConnections(): Promise<void> {
 }
 
 export function registerCopilotConnectionHandlers(): void {
-  // Status stays in main: it reads only main's own connection record, which
-  // the daemon never refuses, so it answers as before while the daemon is
-  // unreachable (CAN-9909 review I5).
   registerIpcHandler(IPC_CHANNELS.copilotConnectionStatus, async (event) => {
     assertOwner(event);
     const { copilotConnectionStatus } = await import('../copilot/connection');
@@ -173,7 +170,6 @@ export function registerCopilotConnectionHandlers(): void {
           await import('../copilot/connection');
         try {
           const status = await connectCopilot(signal, progress, change);
-          // A temporary catalog failure does not undo a confirmed account sign-in.
           await listCopilotModels(signal).catch(() => undefined);
           return status;
         } catch (error) {
@@ -194,6 +190,32 @@ export function registerCopilotConnectionHandlers(): void {
     assertOwner(event);
     await getCopilotConnectionDaemonRoute().cancel(ownerKey(event));
   });
+  registerIpcHandler(
+    IPC_CHANNELS.copilotConnectionRepairCheck,
+    async (event, value: unknown) => {
+      assertOwner(event);
+      const repair = serviceRepair(value);
+      return (await serviceRepairs()).check(repair);
+    },
+  );
+  registerIpcHandler(
+    IPC_CHANNELS.copilotConnectionRepair,
+    async (event, value: unknown) => {
+      assertOwner(event);
+      const repair = serviceRepair(value);
+      const pending = serviceRepairs().then((repairs) =>
+        repairs.repair(repair),
+      );
+      running.add(pending);
+      try {
+        const outcome = await pending;
+        if (outcome === 'done') publish();
+        return outcome;
+      } finally {
+        running.delete(pending);
+      }
+    },
+  );
   registerIpcHandler(IPC_CHANNELS.copilotConnectionDisconnect, (event) =>
     owned(event, 'disconnect', async () => {
       const { disconnectCopilot } = await import('../copilot/connection');

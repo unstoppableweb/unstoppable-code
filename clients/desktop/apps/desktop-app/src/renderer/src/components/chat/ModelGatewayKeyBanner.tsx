@@ -21,34 +21,13 @@ type KeyState =
   | { status: 'ok' }
   | { status: 'missing' }
   | { status: 'rejected'; reason: string | null }
-  /** Saved against a URL the admin has since changed — the key is for a different endpoint. */
   | { status: 'stale-endpoint' };
 
-/**
- * The composer's answer to "why can't I send this?" when the reason is the
- * organization's model gateway.
- *
- * It shares the slot with the AI Credits exhausted and org-lapsed banners on
- * purpose: this is the place a user already looks when a turn cannot be sent
- * for a billing or access reason, and one more bespoke surface would just be
- * one more place to check.
- *
- * Renders only when there is something to DO. An additive gateway with no key
- * stays quiet while another model is selected, but becomes actionable when the
- * current model uses that gateway. Rejected keys and retired endpoints always
- * remain visible because the user already configured them and must repair them.
- *
- * The gateway is the selected model's org when that model is a gateway row,
- * else the gateway of the org that owns the active work. Never an unrelated
- * org: Personal work only sees a banner for a gateway row it selected. With
- * the owner unknown every org applies, so an enforcing gateway is preferred.
- */
 export function ModelGatewayKeyBanner({
   selectedGatewayOrganizationId,
   selectedAiGatewayId,
 }: {
   selectedGatewayOrganizationId?: string;
-  /** The selected model's gateway when it is not its owner's default. */
   selectedAiGatewayId?: string;
 }): JSX.Element | null {
   const gateways = useOrgModelGateways();
@@ -57,8 +36,6 @@ export function ModelGatewayKeyBanner({
   const organizationList = useOrgModelGatewayList();
   const activeOwner = useModelCatalogStore((state) => state.activeOwner);
   const gateway = useMemo(() => {
-    // A model of another gateway in the owner's list (CAN-10012) speaks for
-    // that gateway and its own key, not the default's.
     if (selectedGatewayOrganizationId && selectedAiGatewayId) {
       const listed = [...personalList, ...(organizationList ?? [])].find(
         (candidate) =>
@@ -78,8 +55,6 @@ export function ModelGatewayKeyBanner({
       );
     }
     if (activeOwner) return selectGatewayForOwner(gateways, activeOwner);
-    // Owner unknown (org projects off, or the context not hydrated): every
-    // org applies under the legacy union, so keep the account-wide read.
     return (
       gateways.find((candidate) => candidate.enforced) ?? gateways[0] ?? null
     );
@@ -114,6 +89,10 @@ export function ModelGatewayKeyBanner({
           gatewayId,
         );
         if (cancelled) return;
+        if (record.secureStorageFailure || !record.storageAvailable) {
+          setKeyState({ status: 'ok' });
+          return;
+        }
         if (!record.hasKey) {
           setKeyState({
             status: record.keyForOtherUrl ? 'stale-endpoint' : 'missing',
@@ -134,8 +113,6 @@ export function ModelGatewayKeyBanner({
             : { status: 'ok' },
         );
       } catch {
-        // A failed read is not evidence of a missing key; stay quiet rather
-        // than accuse the user of something we cannot see.
         if (!cancelled) setKeyState({ status: 'ok' });
       }
     };
@@ -146,7 +123,6 @@ export function ModelGatewayKeyBanner({
     );
     const unsubscribeRuntime =
       window.api.onModelGatewayCredentialChanged?.((changedOrganizationId) => {
-        // Any of the owner's gateways: the default reads without an id.
         if (changedOrganizationId === organizationId) void readCredential();
       }) ?? ((): void => undefined);
     return (): void => {
@@ -166,8 +142,6 @@ export function ModelGatewayKeyBanner({
     return null;
   }
 
-  // Short title for the state, then the org-specific explanation and remedy
-  // on the same line.
   const title =
     keyState.status === 'missing'
       ? 'Your AI gateway needs a key'

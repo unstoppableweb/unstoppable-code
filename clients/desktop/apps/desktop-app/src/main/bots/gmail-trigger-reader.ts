@@ -1,12 +1,3 @@
-// ---------------------------------------------------------------------------
-// The Gmail reader (CAN-10504, Gmail Bots G3b): one search page through the
-// locked-down `gmail_trigger_poll` helper (G3a). Canopy proves from the run's
-// raw events that the connector's search ran with exactly the input asked
-// for, and reads only Gmail's own result, closed. The model's answer is never
-// read for data. Every outcome is typed, carries no mail or error text, and
-// says how many tokens the run used. Nothing calls it yet: G4 polls.
-// ---------------------------------------------------------------------------
-
 import type { WorkOwner } from '@canopy/protocol/llm-gateway';
 import { WorkerAgentHelperConnectorReadParamsSchema } from '@canopy/protocol/canopy-core';
 import type { StructuredHelperUsage } from '@canopy/core-runtime/node/agent/helpers';
@@ -30,7 +21,6 @@ import {
   type GmailSearchRequest,
 } from './gmail-trigger-search-result';
 
-/** The claude.ai Gmail connector's server, as the init event names it. */
 const GMAIL_SERVER_NAME = 'claude.ai Gmail';
 const DISALLOWED_TOOLS_MAX = 500;
 
@@ -49,29 +39,17 @@ function isAnswer(value: unknown): value is { done: boolean } {
 }
 
 interface GmailReadCommon {
-  /** The deny list for the next read: carry it forward. */
   readonly disallowedTools: readonly string[];
   readonly usage: StructuredHelperUsage;
 }
 
-/** Why a read found nothing. No variant carries mail or error text. */
 type GmailReadFailure =
-  /**
-   * `own_sign_in`: not the person's own Claude sign-in (AI Credits, a
-   * gateway). `api_key`: an API key pays, so connectors are off.
-   * `gmail_not_linked`: Gmail isn't connected in Claude, or no sign-in.
-   */
   | {
       readonly kind: 'not_connected';
       readonly reason: 'own_sign_in' | 'api_key' | 'gmail_not_linked';
     }
-  /** Gmail is connected but its search tool isn't offered. */
   | { readonly kind: 'no_gmail_tool' }
   | { readonly kind: 'usage_limit' }
-  /**
-   * `unverified`: no search with Canopy's input and a result for it.
-   * `unreadable`: Gmail's answer is off the contract.
-   */
   | {
       readonly kind: 'error';
       readonly reason:
@@ -95,15 +73,12 @@ export type GmailReadOutcome = GmailReadCommon &
 
 export interface GmailReadInput {
   readonly search: GmailSearchRequest;
-  /** The previous read's `disallowedTools`; empty after start. */
   readonly disallowedTools: readonly string[];
   readonly workOwner: WorkOwner | null;
-  /** When the poll started: no mail is dated later. */
   readonly observedAt: Date;
   readonly signal?: AbortSignal;
 }
 
-/** The test seam: the G3a helper by default. */
 export interface GmailReaderDeps {
   readonly runHelper: typeof runGmailTriggerPollHelper;
 }
@@ -115,7 +90,6 @@ function initEvent(events: readonly unknown[]): Record<string, unknown> | null {
   return null;
 }
 
-/** Whether the next read's launch and wire schema both accept `entry`. */
 function isAcceptedDenyEntry(entry: string): boolean {
   if (
     !WorkerAgentHelperConnectorReadParamsSchema.safeParse({
@@ -137,13 +111,6 @@ function isAcceptedDenyEntry(entry: string): boolean {
   }
 }
 
-/**
- * `previous` plus every other connector tool this run's init event listed.
- * A union: a run given a deny list lists only its own tools, and a shorter
- * list would send the next read back to ToolSearch. Only entries the launch
- * accepts are kept (one it refuses would fail every read), the first 500 in
- * sorted order; past that the rest stay deferred, costing tokens only.
- */
 export function nextDisallowedTools(
   previous: readonly string[],
   init: Record<string, unknown> | null,
@@ -161,7 +128,6 @@ export function nextDisallowedTools(
     .slice(0, DISALLOWED_TOOLS_MAX);
 }
 
-/** The Gmail connector's status at init; null when it isn't listed. */
 function gmailServerStatus(init: Record<string, unknown> | null): unknown {
   const servers = init?.mcp_servers;
   if (!Array.isArray(servers)) return null;
@@ -178,11 +144,6 @@ const TOKEN_FIELDS = [
   ['cacheCreationInputTokens', 'cache_creation_input_tokens'],
 ] as const;
 
-/**
- * The tokens of a run the helper reported none for (a crash reports `{}`):
- * the sum over its model calls. Each content block is its own assistant
- * event, so a call counts once per message id.
- */
 function eventUsage(events: readonly unknown[]): StructuredHelperUsage {
   const total: StructuredHelperUsage = {};
   const counted = new Set<unknown>();
@@ -200,10 +161,6 @@ function eventUsage(events: readonly unknown[]): StructuredHelperUsage {
   return total;
 }
 
-/**
- * The structured failure fields of the run's events, and nothing else: text
- * anywhere in a run can quote mail, so the classifier never sees any.
- */
 function failureSignals(events: readonly unknown[]): Record<string, unknown>[] {
   const signals: Record<string, unknown>[] = [];
   for (const event of events) {
@@ -224,11 +181,6 @@ function failureSignals(events: readonly unknown[]): Record<string, unknown>[] {
 
 const FAILED: GmailReadFailure = { kind: 'error', reason: 'failed' };
 
-/**
- * Why the run threw, from the error's type (matched by name: another bundle
- * copy has its own class) and structured event fields only. Anything not
- * named here, a deadline or a worker cancel included, is `failed`.
- */
 function failureOf(
   error: unknown,
   events: readonly unknown[],
@@ -244,7 +196,6 @@ function failureOf(
     if (status === 'api_key')
       return { kind: 'not_connected', reason: 'api_key' };
     if (status !== 'tool_missing') return FAILED;
-    // Still connecting or failing for now is not "not linked".
     const gmail = gmailServerStatus(init);
     if (gmail === 'connected') return { kind: 'no_gmail_tool' };
     if (gmail === null || gmail === 'needs-auth')
@@ -266,15 +217,6 @@ function userMessage(input: GmailSearchInput): string {
   return `Call ${GMAIL_SEARCH_THREADS_TOOL} once with exactly this input: ${JSON.stringify(input)}`;
 }
 
-/**
- * Reads one search page. Throws only for a request off the contract (a
- * caller bug); every run failure is an outcome.
- *
- * The search is the run's last turn, so the model never acts after reading
- * mail. Once the verified call has its result, that result alone decides the
- * outcome: a later failure can't turn a read into an error that every later
- * poll repeats.
- */
 export async function readGmailTriggerMail(
   input: GmailReadInput,
   deps: GmailReaderDeps = { runHelper: runGmailTriggerPollHelper },

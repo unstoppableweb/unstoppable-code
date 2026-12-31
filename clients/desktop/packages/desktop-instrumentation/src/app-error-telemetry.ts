@@ -17,18 +17,9 @@ import { sanitizeInstrumentationContext } from './privacy';
 import type { DesktopInstrumentationContext } from './types';
 
 export const APP_ERROR_POSTHOG_EVENT = 'app:operation_fail';
-/**
- * A renderer saw a failure another process owns. Links that reference to this
- * session's replay; it is not a failure count, so never sum it with the above.
- */
 export const APP_ERROR_VIEW_POSTHOG_EVENT = 'app:error_view';
-/**
- * A main-process cap was first hit in its window. Carries only the cap name
- * and dropped counts, so it is never a failure count either.
- */
 export const APP_ERROR_CAP_POSTHOG_EVENT = 'app:error_cap_reach';
 
-/** Host adapters supply SDK accessors, never caller context or identity URLs. */
 export interface AppErrorTelemetrySessions {
   datadog?: { getSessionId(): unknown };
   posthog?: {
@@ -77,7 +68,6 @@ function metadata(record: AppErrorRecord): DesktopInstrumentationContext {
   const operationFailure = normalizeAppErrorOperationFailure(
     record.operationFailure,
   );
-  // Revalidate each value; one that fails its allowlist is omitted, not cut.
   const errorClass = AppErrorClassSchema.safeParse(error.detail.name);
   const errno = AppErrorErrnoSchema.safeParse(error.detail.errno);
   const operationCode = AppErrorOperationFailureSchema.shape.code.safeParse(
@@ -137,10 +127,6 @@ export function buildAppErrorViewPostHogProperties(
   );
 }
 
-/**
- * Validated session links for one error occurrence. Read when the error is
- * caught so a later session never claims it; a replay URL needs a recording.
- */
 export function buildFeedbackReportTelemetry(
   sessions: AppErrorTelemetrySessions = {},
 ): FeedbackReportTelemetry {

@@ -135,27 +135,11 @@ import type {
   MemorySyncTransport,
 } from './transport';
 
-/*
- * The desktop memory sync engine for one account (design §8–§10, §16). It
- * keeps that account's replicas in step with Canopy Cloud: it registers this
- * launch's device session, creates a replica from the cloud snapshot, pulls
- * the change feed (on a nudge, every five minutes, on resume) and pushes each
- * scope's outbox, one pass at a time and off every turn's path.
- *
- * It holds no Electron handle: the file system is the replica, and the
- * transport, timers and clock are passed in (D15), so it can move to the core
- * daemon. Only the holder of the account's sync engine lock
- * (`memory-replicas/<accountId>/.lock`) runs passes; another process on the
- * same data saves notes into the replica and its outbox and leaves sending
- * to the holder.
- */
-
 type MemoryDevicePlatform = z.output<typeof MemoryDevicePlatformSchema>;
 
 export interface MemorySyncDevice {
   deviceId: string;
   installationGeneration: number;
-  /** Minted once per launch. */
   sessionNonce: string;
   label: string;
   platform: MemoryDevicePlatform;
@@ -185,22 +169,16 @@ export const MEMORY_SYNC_ENGINE_TIMING: MemorySyncEngineTiming = {
 };
 
 export type MemorySyncEngineState =
-  /** Waiting for its first pass. */
   | 'starting'
   | 'running'
-  /** Another process on this data runs the engine for the account. */
   | 'standby'
-  /** Sync is off for the account; replicas keep working locally. */
   | 'paused'
-  /** Memory sync is not available to the account (rollout). */
   | 'unavailable'
-  /** The server needs a newer app; local memory keeps working. */
   | 'update_required'
   | 'stopped';
 
 export type MemorySyncScopeMode =
   | MemorySyncStateFile['mode']
-  /** Device-local memory exists; merging it is the first-enable flow. */
   | 'needs_first_enable';
 
 export interface MemorySyncScopeStatus {
@@ -217,14 +195,11 @@ export interface MemorySyncScopeStatus {
 export interface MemorySyncEngineStatus {
   accountId: string;
   state: MemorySyncEngineState;
-  /** Why the engine stopped or pauses, as a code. */
   reason: string | null;
-  /** The last pass failed and the engine is backing off (often offline). */
   retrying: boolean;
   scopes: MemorySyncScopeStatus[];
 }
 
-/** A content-free event for diagnostics: a kind and a code, never an ID. */
 export interface MemorySyncProblem {
   kind:
     | 'page_check'
@@ -244,79 +219,41 @@ export interface MemorySyncProblem {
 
 export interface MemorySyncEngineOptions {
   accountId: string;
-  /** `<data>/memory-replicas`. */
   replicasRoot: string;
   transport: MemorySyncTransport;
   device: MemorySyncDevice;
   registry: MemoryReplicaRegistry;
-  /**
-   * The scope's device-local folder. A replica is created on its own only
-   * when that folder holds no memory; otherwise merging it is the first
-   * enable flow's job (design §17).
-   */
   deviceLocalDir: (scope: MemoryScopeRef) => string | null;
   now?: () => number;
-  /** In [0, 1); jitters a retry. */
   random?: () => number;
   setTimer?: (run: () => void, delayMs: number) => MemorySyncTimer;
   timing?: Partial<MemorySyncEngineTiming>;
-  /** Bracket automatic registration, including the wait for the local scope lock. */
   onFirstEnablePending?: (pending: boolean) => void;
   onStatusChanged?: (status: MemorySyncEngineStatus) => void;
-  /** A pull wrote into the scope's replica: what shows it should refresh. */
   onScopeChanged?: (scope: MemoryScopeRef) => void;
-  /**
-   * A consolidation run ended without a commit for a reason the next run may
-   * not meet (memory moved on, the lease was held or lost, the network): run
-   * the scope's consolidation again after `delayMs` (design §12.1 step 8).
-   */
   requestConsolidation?: (scope: MemoryScopeRef, delayMs: number) => void;
   recordProblem?: (problem: MemorySyncProblem) => void;
-  /** Content-free sync measures (design §20). */
   recordMetric?: (metric: MemorySyncMetric) => void;
-  /**
-   * The account's project memory scopes, as the workspaces bound to cloud
-   * projects stand now (design §22). A rejection keeps every project scope
-   * from syncing that pass. Without it the engine keeps the user scope only.
-   */
   projectScopes?: () => Promise<readonly ProjectMemoryScopeTarget[]>;
-  /**
-   * One project scope as its workspace's files stand now, read again right
-   * before anything is sent to it; null when no single workspace of the
-   * account maps to it. Without it the engine reads `projectScopes`.
-   */
   projectScope?: (
     projectId: string,
   ) => Promise<ProjectMemoryScopeTarget | null>;
-  /**
-   * Whether the account is still the one signed in and syncing here, asked
-   * right before anything is sent to any of its scopes.
-   */
   accountEligible?: () => boolean;
-  /** The account's per-project modes changed, as read or as set here. */
   onProjectModesChanged?: () => void;
 }
 
-/**
- * A project scope waiting for the first-enable merge (design §17, §22): its
- * workspace's device-local folder holds memory, so the engine creates no
- * replica on its own and uploads nothing. The first-enable flow reviews and
- * merges `sourceDir` into `scope`.
- */
 export interface ProjectFirstEnableCandidate {
   scope: Extract<MemoryScopeRef, { kind: 'project' }>;
   workspaceId: string;
   sourceDir: string;
 }
 
-/** A project replica on disk, by the project its binding names. */
 interface ProjectReplica {
   dir: string;
   projectId: string;
   scopeId: string;
 }
 
-/** How a leased consolidation ended, for the retry it may ask for. */
 interface ConsolidationEnd {
   retry: boolean;
   retryAfterMs?: number;
@@ -335,27 +272,19 @@ export type MemorySyncMetric =
       outcome: string;
     };
 
-/**
- * What a scope's pass may send, as it stood when the pass reached the scope
- * (design §22). A binding, private memory or mode change of the scope after
- * `generation` ends it before its next write, and aborts `signal`.
- */
 interface ScopeFence {
   scope: MemoryScopeRef;
   key: string;
   generation: number;
-  /** The workspace a project scope syncs for; null for the user scope. */
   workspaceId: string | null;
   signal: AbortSignal;
 }
 
-/** Asked under the replica's lock right before a write is sent. */
 interface WriteGate {
   maySend: () => Promise<boolean>;
   refused: boolean;
 }
 
-/** A scope stopped syncing while its pass ran: nothing more is sent to it. */
 class MemoryScopeFencedError extends Error {
   constructor() {
     super('The memory scope no longer syncs');
@@ -369,23 +298,16 @@ type PassOutcome =
   | { kind: 'standby' }
   | { kind: 'halt'; state: MemorySyncEngineState; reason: string };
 
-/** How one scope's sync ended: a pass outcome, or a retry of that scope only. */
 type ScopeOutcome =
   | PassOutcome
   | { kind: 'scope_retry'; retryAfterMs?: number };
 
-/** Retry codes about the connection or the whole account, not one scope. */
 const ACCOUNT_RETRY_CODES: ReadonlySet<string> = new Set([
   'network',
   'memory_ingest_disabled',
   'memory_rate_limited',
 ]);
 
-/**
- * Whether a failure concerns the account or the connection (the session,
- * sign-in, the server, the network, rate limits) and so ends the pass, rather
- * than one scope, which waits on its own while the others sync.
- */
 function isAccountWide(failure: MemorySyncFailure): boolean {
   switch (failure.kind) {
     case 'register':
@@ -404,7 +326,6 @@ function isAccountWide(failure: MemorySyncFailure): boolean {
   }
 }
 
-/** A control's answer: done, or a code the settings and panel explain. */
 export type MemorySyncControlResult<Value> =
   | { ok: true; value: Value }
   | { ok: false; code: string };
@@ -416,11 +337,6 @@ export type MemorySyncSettingsPatch = Partial<
   >
 >;
 
-/**
- * Runs the first-enable merge consolidation without writing anything.
- * `scopeTopics` is the cloud scope's whole topic set, which the input's own
- * topics are only the budgeted part of.
- */
 export type MemoryFirstEnableMergeRunner = (
   input: ConsolidationInput,
   scopeTopics: ScopeTopicInventory,
@@ -433,11 +349,6 @@ export type MemoryFirstEnableMergeRunner = (
   reason?: string;
 }>;
 
-/**
- * What a first enable does with the two sets of memory: upload this
- * device's to an empty cloud scope, merge them, or keep the cloud's as it
- * is because nothing of this device's is left to merge.
- */
 export type MemoryFirstEnableKind = 'upload' | 'merge' | 'keep';
 
 export interface MemoryFirstEnablePreview {
@@ -447,26 +358,13 @@ export interface MemoryFirstEnablePreview {
   device: MemoryMergeDocument[];
   result: MemoryMergeDocument[];
   deviceNotes: number;
-  /**
-   * Notes that stay on this device: those an organization keeps off the
-   * cloud, and those the cloud refused on an earlier try of this first
-   * enable, which `sync-state.json` records as local-only.
-   */
   keptOnDevice: number;
   skipped: number;
-  /** Memory that is not UTF-8 text, part of {@link skipped}. */
   skippedNotText: number;
-  /**
-   * Documents a commit cannot carry that go up as ordered notes instead,
-   * for the next consolidation to fold in. Not part of {@link skipped}:
-   * their content reaches the cloud.
-   */
   tooLargeAsNotes: number;
 }
 
-/** What an applied first enable left, for what the person is told. */
 export interface MemoryFirstEnableApplied {
-  /** Notes the cloud refused, which stay on this device only. */
   refusedNotes: number;
 }
 
@@ -477,27 +375,12 @@ interface PendingFirstEnable {
   kind: MemoryFirstEnableKind;
   baseRevision: number;
   sourceDir: string;
-  /**
-   * The workspace a project scope's memory was read from; null for the user
-   * scope. The apply reads the binding again and refuses when it no longer
-   * names this workspace, so a project relinked during the review never
-   * takes another project's memory (design §22).
-   */
   workspaceId: string | null;
-  /** What the review showed, to find what was saved after it. */
   review: MemoryFirstEnableReview;
   fingerprint: string;
-  /**
-   * Every note the merge read, consumed or not, with its organization: a
-   * merge may carry any of them into a document, so the apply refuses one
-   * that must stay on this device now.
-   */
   inputNotes: ReadonlyArray<{ noteId: string; organizationId: string | null }>;
-  /** Inbox notes that stay on this device: held back or local-only. */
   keptOnDeviceIds: string[];
-  /** This device's inbox notes, written into the replica and queued. */
   inbox: MemoryFirstEnableInboxNote[];
-  /** Import notes for a merge, queued without a file. */
   imports: MemoryNoteOp[];
   changes: MemoryDocumentChange[];
   consumedNoteIds: string[];
@@ -513,17 +396,10 @@ interface PendingFirstEnable {
   tooLargeAsNotes: number;
 }
 
-/** First enable gives up on notes still queued after this many pushes. */
 const FIRST_ENABLE_PUSH_ROUNDS = 20;
 
-/** Replicas moved aside under the account; nothing removes them. */
 const RETIRED_DIRNAME = '.retired';
 
-/**
- * What an applied first enable reviewed, kept in its replica until it is
- * done, so the memory saved after the review is carried over even after a
- * restart (design §17).
- */
 const FirstEnableReviewFileSchema = z.looseObject({
   version: z.literal(1),
   kind: z.enum(['upload', 'merge', 'keep']),
@@ -534,12 +410,6 @@ function firstEnableReviewFile(dir: string): string {
   return join(dir, MEMORY_SYNC_PRIVATE_DIRNAME, 'first-enable-review.json');
 }
 
-/**
- * The memory a first enable sends, read under its folder's scope lock so a
- * write in progress there is never seen half done; null while a local
- * consolidation, rebuild or restore of that folder runs, which leaves it
- * changing for a while, unless the caller reserved the folder itself.
- */
 async function readFirstEnableSourceSettled(
   sourceDir: string,
   reserved = false,
@@ -557,7 +427,6 @@ async function readFirstEnableSourceSettled(
   }
 }
 
-/** Which folder in `.retired/` a pending re-enable sends. */
 const RetiredSourceRecordSchema = z.looseObject({
   version: z.literal(1),
   dir: z
@@ -617,9 +486,7 @@ function controlResultOf(failure: MemorySyncFailure): {
 interface LeaseRun {
   lost: boolean;
   committed: boolean;
-  /** Ended for a reason the next run may not meet: run again later. */
   retry: boolean;
-  /** Released: no renewal may be scheduled any more. */
   done: boolean;
   renewal: MemorySyncTimer | null;
 }
@@ -640,7 +507,6 @@ function leaseOutcome(
   }
 }
 
-/** A failure another attempt may not meet. */
 function isTransient(failure: MemorySyncFailure): boolean {
   return (
     failure.kind === 'retry' ||
@@ -650,11 +516,6 @@ function isTransient(failure: MemorySyncFailure): boolean {
   );
 }
 
-/**
- * How long a consolidation that ended worth retrying waits before the next
- * run: the idle debounce, doubled for each such run in a row, up to the
- * per-scope interval, and never less than the server asked.
- */
 function consolidationRetryDelay(
   attempt: number,
   retryAfterMs: number | undefined,
@@ -677,7 +538,6 @@ function projectScopeRef(projectId: string): ProjectScopeRef {
   return { kind: 'project', projectId };
 }
 
-/** Whether a replica's binding names `scope` for `accountId`. */
 function bindsScope(
   binding: MemoryReplicaBinding,
   accountId: string,
@@ -735,7 +595,6 @@ function isReady(state: MemorySyncStateFile): boolean {
   );
 }
 
-/** A replica created here that has not been registered for the first time. */
 function awaitsFirstEnable(state: MemorySyncStateFile): boolean {
   return state.firstEnable !== null && state.firstEnable.state !== 'done';
 }
@@ -768,13 +627,11 @@ export class MemorySyncEngine {
   private engineState: MemorySyncEngineState = 'starting';
   private reason: string | null = null;
   private lock: MemoryScopeLock | null = null;
-  /** The release of a lock a halt gave up, which `stop` waits for. */
   private lockReleased: Promise<void> = Promise.resolve();
   private deviceSessionId: string | null = null;
   private settings: MemorySyncSettings | null = null;
   private policy: MemoryAccountPolicy | null = null;
   private quietUntil = 0;
-  /** After a failed pass, no trigger runs another before this time. */
   private retryNotBefore = 0;
   private timer: MemorySyncTimer | null = null;
   private timerAt = Number.POSITIVE_INFINITY;
@@ -783,44 +640,27 @@ export class MemorySyncEngine {
   private failures = 0;
   private controller = new AbortController();
   private stopped = false;
-  /** Stopped by the server (a newer client, another session): no more passes. */
   private halted = false;
-  /** A halt a leased run met, for the next pass to apply. */
   private pendingHalt: PassOutcome | null = null;
   private exclusiveTail: Promise<void> = Promise.resolve();
-  /** The reviewed first enable of each scope, by scope key, until applied. */
   private readonly firstEnables = new Map<string, PendingFirstEnable>();
-  /** A pending re-enable's deleted copy this engine serves, by scope key. */
   private readonly retiredServed = new Map<string, string>();
-  /** A re-enable's retired source this engine holds in the run registry. */
   private readonly retiredReserved = new Set<string>();
   private readonly scopeStatus = new Map<string, MemorySyncScopeStatus>();
-  /** Consolidation runs in a row that ended worth retrying, by scope key. */
   private readonly consolidationRetries = new Map<string, number>();
-  /** The account's project replicas on disk, by the project each names. */
   private projectReplicas = new Map<string, ProjectReplica>();
-  /** Projects more than one replica on disk names: none of them is used. */
   private contestedProjects = new Set<string>();
-  /** The projects bound workspaces map to, as the last pass read them. */
   private targetedProjects = new Set<string>();
-  /** The account's per-project modes as last read; null before a read. */
   private projectModes: Map<string, 'sync' | 'device_only'> | null = null;
-  /** "Keep memory on this device" asked for here and not answered yet. */
   private readonly requestedProjectModes = new Map<
     string,
     'sync' | 'device_only'
   >();
-  /** Counts eligibility changes; a fence holds while nothing changed after it. */
   private eligibilityClock = 0;
-  /** When each scope's eligibility last changed, by scope key. */
   private readonly scopeChangedAt = new Map<string, number>();
-  /** When a change that may concern any project scope last happened. */
   private projectsChangedAt = 0;
-  /** Aborts the requests of a scope's pass when its eligibility changes. */
   private readonly scopeControllers = new Map<string, AbortController>();
-  /** Project scopes whose change waits to be applied outside a pass. */
   private pendingSettle: Set<string> | 'all' | null = null;
-  /** Scopes waiting out a failure of their own, by scope key. */
   private readonly scopeRetries = new Map<
     string,
     { failures: number; notBefore: number }
@@ -841,16 +681,10 @@ export class MemorySyncEngine {
     return this.options.accountId;
   }
 
-  /** This device's name, as its notes record it. */
   get deviceLabel(): string {
     return this.options.device.label;
   }
 
-  /**
-   * Registers the account's ready replicas, so the resolver finds them now.
-   * Reads local files only. Every standby pass runs it again, so a process
-   * that lost the lock race finds a replica the holder made ready later.
-   */
   async loadReplicas(): Promise<void> {
     await this.registerReplica(USER_SCOPE);
     const targets = await this.readProjectTargets();
@@ -862,7 +696,6 @@ export class MemorySyncEngine {
     }
   }
 
-  /** The bound project scopes, or null when they cannot be read now. */
   private async readProjectTargets(): Promise<
     readonly ProjectMemoryScopeTarget[] | null
   > {
@@ -878,12 +711,6 @@ export class MemorySyncEngine {
     }
   }
 
-  /**
-   * Finds the account's project replicas on disk by the project their
-   * binding names, which is the folder's own name unless the cloud keyed
-   * its scope to another project since. A project two folders name is used
-   * by neither (fail closed).
-   */
   private async scanProjectReplicas(): Promise<void> {
     const root = memoryReplicaProjectsDir(
       this.options.replicasRoot,
@@ -937,11 +764,6 @@ export class MemorySyncEngine {
     this.contestedProjects = contested;
   }
 
-  /**
-   * Settles the local deletes and edits cut short in every replica of this
-   * account, whatever the pass does next: sync off, a device-only or deleted
-   * scope, a failed request and standby all return before the scope syncs.
-   */
   private async finishLocalDeletes(): Promise<void> {
     await this.scanProjectReplicas();
     const dirs = [
@@ -971,10 +793,6 @@ export class MemorySyncEngine {
     }
   }
 
-  /**
-   * Finishes the conflict notes a crash cut short or an earlier build never
-   * queued (see {@link queueConflictNotes}); a failure waits for the next pass.
-   */
   private async queueConflictNotes(
     dir: string,
     binding: MemoryReplicaBinding,
@@ -1000,14 +818,12 @@ export class MemorySyncEngine {
     }
   }
 
-  /** Starts passes after the launch quiet period. Reads nothing before. */
   start(): void {
     if (this.stopped) return;
     this.quietUntil = this.now() + this.timing.launchQuietMs;
     this.schedule(0);
   }
 
-  /** Cancels what is in flight and releases the account's engine lock. */
   async stop(): Promise<void> {
     this.stopped = true;
     this.timer?.cancel();
@@ -1026,12 +842,6 @@ export class MemorySyncEngine {
     this.emitStatus();
   }
 
-  /**
-   * A workspace's binding or private memory, or the account's mode for a
-   * project, changed (design §22): a pass of those project scopes (of every
-   * project scope without `projectIds`) sends nothing more, and a scope that
-   * no longer syncs is kept as local memory now, its queued notes unsent.
-   */
   projectEligibilityChanged(projectIds?: readonly string[]): void {
     if (projectIds?.length === 0) return;
     this.eligibilityClock += 1;
@@ -1057,20 +867,14 @@ export class MemorySyncEngine {
     this.settleProjectsSoon(projectIds);
   }
 
-  /** A note changed here: push after the debounce. */
   requestPush(): void {
     this.schedule(this.timing.pushDebounceMs);
   }
 
-  /** A nudge, a resume or a network change: pull now. */
   requestPull(): void {
     this.schedule(0);
   }
 
-  /**
-   * Runs a pass now, past the launch quiet period and any retry wait, once
-   * any pass in flight has finished. Resolves with the status after it.
-   */
   async syncNow(): Promise<MemorySyncEngineStatus> {
     if (this.stopped || this.halted) return this.status();
     await this.running?.catch(() => undefined);
@@ -1083,31 +887,6 @@ export class MemorySyncEngine {
     return this.status();
   }
 
-  /**
-   * The first-enable hook for project scopes (design §17, §22): every bound
-   * project whose memory syncs and whose workspace still holds device-local
-   * memory the cloud has not merged. The engine never creates such a
-   * project's replica on its own; the first-enable flow reviews and merges
-   * each candidate's `sourceDir` into its scope. Reads the bindings fresh.
-   */
-  async projectFirstEnableCandidates(): Promise<ProjectFirstEnableCandidate[]> {
-    const targets = await this.firstEnableTargets();
-    const candidates: ProjectFirstEnableCandidate[] = [];
-    for (const target of targets) {
-      const candidate = await this.firstEnableCandidate(target);
-      if (candidate !== null) candidates.push(candidate);
-    }
-    return candidates;
-  }
-
-  /**
-   * One project scope's first-enable source, read fresh, or null when the
-   * scope may not be merged now: no longer bound by exactly one workspace of
-   * this account, kept on this device, private, detached or moved, its modes
-   * unread, its replica contested or already merged, or no device-local
-   * memory left. The first-enable flow asks again right before it writes and
-   * stops on null, so a binding that changed meanwhile never mixes memory.
-   */
   async projectFirstEnableSource(
     scope: ProjectScopeRef,
   ): Promise<ProjectFirstEnableCandidate | null> {
@@ -1150,10 +929,6 @@ export class MemorySyncEngine {
       }
       if (!awaitsFirstEnable(state) && !rebinding) return null;
     }
-    // The memory a first enable of this project would send: the copy a
-    // re-enable moved aside, else the workspace's own folder. A replica the
-    // cloud deleted still gets its review and no-op apply, as the user
-    // scope's does.
     const sourceDir = await this.firstEnableSourceDir(scope);
     if (sourceDir === null) return null;
     if (!(await this.firstEnableSourceHasMemory(scope)) && !rebinding) {
@@ -1162,10 +937,6 @@ export class MemorySyncEngine {
     return { scope, workspaceId: target.workspaceId, sourceDir };
   }
 
-  /**
-   * The account's mode for a project: its own choice, else the default for
-   * projects; null until this engine has read them.
-   */
   projectMode(projectId: string): 'sync' | 'device_only' | null {
     if (this.projectModes === null || this.settings === null) return null;
     return (
@@ -1173,12 +944,6 @@ export class MemorySyncEngine {
     );
   }
 
-  /**
-   * Sets "keep memory on this device" for a project (design §22): the
-   * account's choice, which every device honors. Refused while sync is off
-   * for the account. Keeping memory on this device fences the project's
-   * sync at once, before the cloud answers; the next pass applies the rest.
-   */
   async setProjectMode(
     projectId: string,
     mode: 'sync' | 'device_only',
@@ -1351,11 +1116,6 @@ export class MemorySyncEngine {
         );
   }
 
-  /**
-   * When the first scope still waiting out its own failure may sync again,
-   * infinite without one: a deadline already past asks for no pass of its
-   * own, so passes keep their own spacing.
-   */
   private nextScopeRetryAt(): number {
     const now = this.now();
     let at = Number.POSITIVE_INFINITY;
@@ -1365,26 +1125,14 @@ export class MemorySyncEngine {
     return at;
   }
 
-  /** Whether a scope still waits out a failure of its own. */
   private scopeWaits(key: string): boolean {
     return (this.scopeRetries.get(key)?.notBefore ?? 0) > this.now();
   }
 
-  /**
-   * Forgets a scope's backoff, which only scopes that sync here now keep: a
-   * scope this pass skipped or held waits out nothing, so its deadline never
-   * outlives its eligibility and asks for passes of a scope that stopped
-   * syncing.
-   */
   private clearScopeRetry(scope: MemoryScopeRef): void {
     this.scopeRetries.delete(memoryScopeKey(scope));
   }
 
-  /**
-   * Records how a scope's sync ended: a retry of that scope backs it off on
-   * its own schedule, and the pass goes on; anything else about the whole
-   * engine ends the pass, returned here.
-   */
   private afterScope(key: string, outcome: ScopeOutcome): PassOutcome | null {
     if (outcome.kind === 'scope_retry') {
       const failures = (this.scopeRetries.get(key)?.failures ?? 0) + 1;
@@ -1399,7 +1147,6 @@ export class MemorySyncEngine {
     return null;
   }
 
-  /** What a scope's failure means: that scope's retry, or the engine's. */
   private scopeFailureOutcome(failure: MemorySyncFailure): ScopeOutcome {
     if (isAccountWide(failure)) return this.engineOutcome(failure);
     switch (failure.kind) {
@@ -1505,13 +1252,6 @@ export class MemorySyncEngine {
     return this.syncProjects(settings, signal);
   }
 
-  /**
-   * Syncs every project scope a bound workspace maps to (design §22): a
-   * project keeping private memory, kept on its devices by the account's
-   * choice, or whose binding was detached or moved keeps its replica as
-   * local memory and syncs nothing. A replica no workspace maps to any more
-   * stops resolving and syncing, and stays on disk.
-   */
   private async syncProjects(
     settings: MemorySyncSettings,
     signal: AbortSignal,
@@ -1577,10 +1317,6 @@ export class MemorySyncEngine {
     return { kind: 'ok' };
   }
 
-  /**
-   * Syncs one bound project as the pass found it, under a fence opened at
-   * `generation`. Returns the outcome that ends the pass, else null.
-   */
   private async syncProject(
     target: ProjectMemoryScopeTarget,
     settings: MemorySyncSettings,
@@ -1620,10 +1356,6 @@ export class MemorySyncEngine {
     return null;
   }
 
-  /**
-   * Syncs a scope under its fence: 'fenced' when the scope stopped syncing
-   * for this account meanwhile, so the pass sent nothing more to it.
-   */
   private async syncFenced(
     fence: ScopeFence,
   ): Promise<ScopeOutcome | 'fenced'> {
@@ -1647,7 +1379,6 @@ export class MemorySyncEngine {
     );
   }
 
-  /** Opens a scope's fence as its eligibility stood at `generation`. */
   private openFence(
     scope: MemoryScopeRef,
     workspaceId: string | null,
@@ -1663,11 +1394,6 @@ export class MemorySyncEngine {
     return { scope, key, generation, workspaceId, signal: controller.signal };
   }
 
-  /**
-   * Whether a fence still holds as the engine stands now: nothing about its
-   * scope changed after it opened, the account is still the one syncing
-   * here with sync on, and the scope's own mode is sync.
-   */
   private fenceHolds(fence: ScopeFence): boolean {
     const changedAt = Math.max(
       this.scopeChangedAt.get(fence.key) ?? 0,
@@ -1694,10 +1420,6 @@ export class MemorySyncEngine {
     if (!this.fenceHolds(fence)) throw new MemoryScopeFencedError();
   }
 
-  /**
-   * Whether the fence's scope still syncs as its workspace's files stand
-   * now: read again, it maps to the same workspace and syncs.
-   */
   private async stillBound(fence: ScopeFence): Promise<boolean> {
     if (fence.scope.kind === 'user') return true;
     const target = await this.freshProjectTarget(fence.scope.projectId);
@@ -1709,11 +1431,6 @@ export class MemorySyncEngine {
     );
   }
 
-  /**
-   * Whether a write to the cloud scope `scopeId` may go now, decided under
-   * the replica's lock: the fence holds, the replica still syncs that scope
-   * for this account, and the scope's binding, read again, still syncs.
-   */
   private async mayWrite(
     fence: ScopeFence,
     dir: string,
@@ -1749,7 +1466,6 @@ export class MemorySyncEngine {
     return gate;
   }
 
-  /** A project scope as its workspace's files stand now. */
   private async freshProjectTarget(
     projectId: string,
   ): Promise<ProjectMemoryScopeTarget | null | 'unreadable'> {
@@ -1764,7 +1480,6 @@ export class MemorySyncEngine {
     );
   }
 
-  /** The account's mode for a project, a device-only choice here first. */
   private accountProjectMode(
     projectId: string,
     settings: MemorySyncSettings,
@@ -1776,10 +1491,6 @@ export class MemorySyncEngine {
     return this.projectModes.get(projectId) ?? settings.defaultProjectScope;
   }
 
-  /**
-   * Applies a project's eligibility change outside a pass, after the one in
-   * flight: a scope that no longer syncs is kept as local memory at once.
-   */
   private settleProjectsSoon(projectIds: readonly string[] | undefined): void {
     if (this.stopped || this.halted) return;
     const queued = this.pendingSettle;
@@ -1818,12 +1529,6 @@ export class MemorySyncEngine {
     });
   }
 
-  /**
-   * Puts a project scope whose eligibility changed in the state its
-   * workspace's files ask for now: no longer bound here, it stops resolving
-   * and pauses; private, kept on this device, detached or moved, it is kept
-   * as local memory. True when it still syncs.
-   */
   private async settleProject(
     scope: ProjectScopeRef,
     settings: MemorySyncSettings,
@@ -1851,7 +1556,6 @@ export class MemorySyncEngine {
     return false;
   }
 
-  /** Keeps the account's per-project modes as read; null when unread. */
   private applyProjectModes(list: MemoryProjectSettingList | null): void {
     const next =
       list === null
@@ -1874,11 +1578,6 @@ export class MemorySyncEngine {
     this.projectEligibilityChanged(changed);
   }
 
-  /**
-   * What a bound project's memory does now: the workspace's own state, then
-   * the account's choice for the project, else its default for projects.
-   * Null while the account's choices could not be read: nothing syncs.
-   */
   private projectScopeMode(
     target: ProjectMemoryScopeTarget,
     settings: MemorySyncSettings,
@@ -1889,11 +1588,6 @@ export class MemorySyncEngine {
     return mode === 'device_only' ? 'device_only' : 'sync';
   }
 
-  /**
-   * Keeps a project scope that does not sync: its replica, when it has a
-   * ready one, stays the workspace's memory in `mode`; without one the
-   * workspace keeps its device-local folder.
-   */
   private async holdProjectScope(
     scope: ProjectScopeRef,
     mode: 'paused' | 'device_only',
@@ -1917,14 +1611,6 @@ export class MemorySyncEngine {
     await this.registerReplica(scope);
   }
 
-  /**
-   * Takes over a replica of this account that no workspace maps to any
-   * more when the cloud has keyed its scope to `scope`'s project (a merged
-   * duplicate, or a project moved into or out of an organization, design
-   * §21.6): the same memory, so its files stay where they are and only its
-   * binding names the project now. A scope that is not that replica's is
-   * never touched, so two projects' memory never mix.
-   */
   private async adoptRekeyedReplica(
     scope: ProjectScopeRef,
     signal: AbortSignal,
@@ -1973,10 +1659,6 @@ export class MemorySyncEngine {
     return null;
   }
 
-  /**
-   * Registers this device and keeps its session, settings and policy. Null
-   * once registered; `unsupported` when the server needs a newer protocol.
-   */
   private async registerDevice(
     signal: AbortSignal,
   ): Promise<MemorySyncFailure | 'unsupported' | null> {
@@ -2006,7 +1688,6 @@ export class MemorySyncEngine {
     return null;
   }
 
-  /** What a failure means for the whole engine. */
   private engineOutcome(failure: MemorySyncFailure): PassOutcome {
     switch (failure.kind) {
       case 'retry':
@@ -2038,12 +1719,6 @@ export class MemorySyncEngine {
     }
   }
 
-  /**
-   * Settles a failure met outside a pass (a leased run's lease call, pull or
-   * commit, or a control call) as a pass would: a lost registration is
-   * forgotten and a halt kept, and the pass asked for now registers again or
-   * halts.
-   */
   private leaseRunFailure(failure: MemorySyncFailure): void {
     const outcome = this.engineOutcome(failure);
     if (outcome.kind === 'halt') this.pendingHalt = outcome;
@@ -2051,11 +1726,6 @@ export class MemorySyncEngine {
     this.requestPull();
   }
 
-  /**
-   * A control call's answer for `failure`, settled as a pass settles it
-   * first: a call that finds this device unregistered leaves the next one
-   * to register again.
-   */
   private controlFailure(failure: MemorySyncFailure): {
     ok: false;
     code: string;
@@ -2064,11 +1734,6 @@ export class MemorySyncEngine {
     return controlResultOf(failure);
   }
 
-  /**
-   * Registers this device before a control call writes, when no session is
-   * known: none yet, or the last one was lost or ended by deleting cloud
-   * memory, which deletes the account's devices.
-   */
   private async ensureDeviceSession(
     signal: AbortSignal,
   ): Promise<{ ok: false; code: string } | null> {
@@ -2097,7 +1762,6 @@ export class MemorySyncEngine {
     );
   }
 
-  /** Puts a replica the account no longer syncs into an idle mode. */
   private async setIdleMode(
     scope: MemoryScopeRef,
     mode: 'paused' | 'device_only',
@@ -2129,12 +1793,6 @@ export class MemorySyncEngine {
     });
   }
 
-  /**
-   * Registers a replica that is ready (pulled at least once, first enable
-   * done) and bound to this account, so the resolver uses it. A stopped
-   * engine registers nothing: its host has already unregistered its
-   * replicas, also when a pass in flight gets here after that.
-   */
   private async registerReplica(scope: MemoryScopeRef): Promise<boolean> {
     const dir = this.scopeDir(scope);
     if (this.stopped) return false;
@@ -2145,7 +1803,6 @@ export class MemorySyncEngine {
       !bindsScope(state.binding, this.options.accountId, scope) ||
       !isReady(state)
     ) {
-      // Until a re-enable is done, its deleted copy stays this device's memory.
       const retired = await this.pendingRetiredSource(scope);
       if (retired !== null) await this.registerRetiredSource(scope, retired);
       return false;
@@ -2225,14 +1882,11 @@ export class MemorySyncEngine {
       await this.refreshScopeStatus(scope);
       return { kind: 'ok' };
     }
-    // A replica held paused or on this computer while its first enable was
-    // unfinished syncs again before that first enable resumes.
     if (state.mode !== 'syncing' && state.mode !== 'repair_needed') {
       state = { ...state, mode: 'syncing' };
       await this.updateState(dir, { mode: 'syncing' });
     }
     if (state.firstEnable === null && state.cursor === null) {
-      // An earlier build created replicas without a pending first enable.
       state = {
         ...state,
         firstEnable: firstEnableStarted(new Date(this.now())),
@@ -2268,9 +1922,6 @@ export class MemorySyncEngine {
       { refusal: 'push_refused', run: () => this.push(fence) },
       { refusal: 'usage_refused', run: () => this.pushUsage(fence) },
     ];
-    // A refusal answers that one request: it is recorded and the next step
-    // still runs. Only a failure worth retrying or one about the whole scope
-    // or engine ends the pass here.
     for (const step of steps) {
       this.checkAborted(signal);
       const failure = await step.run();
@@ -2295,11 +1946,6 @@ export class MemorySyncEngine {
     await this.recordScopeError(dir, code);
   }
 
-  /**
-   * Commits the replica's document edits as one `manual_edit` at its base
-   * (design §13.1). A compare-and-set loss pulls, which merges, and sends
-   * what is left once more.
-   */
   private async commitEdits(
     fence: ScopeFence,
   ): Promise<MemorySyncFailure | null> {
@@ -2347,13 +1993,6 @@ export class MemorySyncEngine {
     return null;
   }
 
-  /**
-   * Sends a commit, recording it as pending first so a crash is resolved by
-   * the next pull (design §12.1), and applies the accepted revision through
-   * the replica writer. A manual edit leaves the live documents as they are.
-   * An applied revision that wrote into the replica is reported as a scope
-   * change, as a pulled one is.
-   */
   private async sendCommit(
     scope: MemoryScopeRef,
     state: MemorySyncStateFile,
@@ -2405,17 +2044,11 @@ export class MemorySyncEngine {
         this.options.onScopeChanged?.(scope);
       }
     } else if (result.failure.kind !== 'retry') {
-      // Refused: the commit did not land. A lost answer stays pending.
       await this.updateState(dir, { pendingCommit: null });
     }
     return result;
   }
 
-  /**
-   * Sends the scope's usage deltas (design §15) the way notes go: the push
-   * is taken and marked sent under the scope lock, sent again as it was
-   * until it is answered, and settled by its `seq`.
-   */
   private async pushUsage(
     fence: ScopeFence,
   ): Promise<MemorySyncFailure | null> {
@@ -2433,8 +2066,6 @@ export class MemorySyncEngine {
       fence.signal,
     );
     if (!result.ok) {
-      // Sent again as it is, a refused push would be refused forever and
-      // hold back every later use: drop it.
       if (result.failure.kind === 'refused') {
         await settleMemoryUsagePush(dir, state.binding, push.seq);
       }
@@ -2444,14 +2075,6 @@ export class MemorySyncEngine {
     return null;
   }
 
-  /**
-   * Runs a consolidation of a synced scope holding its lease (design §11,
-   * §12.1): pull to the head, take the lease (desktop first, D4a), settle
-   * the local deletes and edits cut short and pull again under it, as a pass
-   * does, renew it every 30 seconds while `run` generates, commit under its
-   * epoch, and release it. A lease held elsewhere or a base that moved
-   * cancels the run; nothing is applied unless the commit is accepted.
-   */
   async runLeasedConsolidation(
     scope: MemoryScopeRef,
     reason: 'scheduled' | 'manual',
@@ -2484,11 +2107,6 @@ export class MemorySyncEngine {
     }
   }
 
-  /**
-   * Asks the host for another run of a consolidation that ended worth
-   * retrying, waiting longer for each in a row; any other end starts over.
-   * Nothing is asked for a replica this engine no longer keeps.
-   */
   private afterConsolidation(
     scope: MemoryScopeRef,
     ended: ConsolidationEnd,
@@ -2523,9 +2141,6 @@ export class MemorySyncEngine {
     const engine = await this.syncNow();
     const scopeFence = await this.syncingFence(scope);
     if (engine.state !== 'running') {
-      // Still starting: no pass has synced yet, each one failing for a
-      // reason worth retrying (the network, a registration). Any other state
-      // is one this process does not consolidate in.
       ended.retry = engine.state === 'starting';
       return cancelled('cancelled');
     }
@@ -2540,9 +2155,6 @@ export class MemorySyncEngine {
     ) {
       return cancelled('cancelled');
     }
-    // The existing scope fence is checked under the write lock and again
-    // immediately before transport.commit. A cancelled run must invalidate
-    // both checks without cancelling other work on the same scope.
     if (runSignal) {
       scopeFence.signal = AbortSignal.any([scopeFence.signal, runSignal]);
       if (scopeFence.signal.aborted) return cancelled('cancelled');
@@ -2671,11 +2283,6 @@ export class MemorySyncEngine {
     }
   }
 
-  /**
-   * Commits a leased run's output, unless the lease is gone, the base moved,
-   * or something the run read changed meanwhile (`inputsCurrent`, checked
-   * here so no pass runs between it and the commit).
-   */
   private async commitConsolidation(
     scope: MemoryScopeRef,
     leaseBase: number,
@@ -2733,10 +2340,6 @@ export class MemorySyncEngine {
     return 'changed';
   }
 
-  /**
-   * A fence for a scope that syncs now, its project's binding read fresh;
-   * null when the scope does not sync for this account.
-   */
   private async syncingFence(
     scope: MemoryScopeRef,
   ): Promise<ScopeFence | null> {
@@ -2753,11 +2356,6 @@ export class MemorySyncEngine {
     return this.fenceHolds(fence) ? fence : null;
   }
 
-  /**
-   * Whether this engine still keeps the replica at `dir`: it runs and the
-   * replica is registered for its account. An engine that stopped, or whose
-   * host unregistered its replicas, commits nothing more to them.
-   */
   private keeps(dir: string): boolean {
     return (
       !this.stopped &&
@@ -2766,9 +2364,6 @@ export class MemorySyncEngine {
     );
   }
 
-  // Controls the Memory settings and panel call (design §14, §17).
-
-  /** The account's settings and policy as the engine last read them. */
   accountSettings(): {
     settings: MemorySyncSettings;
     policy: MemoryAccountPolicy;
@@ -2778,7 +2373,6 @@ export class MemorySyncEngine {
       : { settings: this.settings, policy: this.policy };
   }
 
-  /** The scope's sync state on disk, or null when it has no replica. */
   async scopeState(scope: MemoryScopeRef): Promise<MemorySyncStateFile | null> {
     return (await readMemorySyncState(this.scopeDir(scope))) ?? null;
   }
@@ -2789,7 +2383,6 @@ export class MemorySyncEngine {
       : { ok: false, code: 'not_running' };
   }
 
-  /** Changes account settings, reapplying once over a newer revision. */
   async updateSettings(
     patch: MemorySyncSettingsPatch,
   ): Promise<MemorySyncControlResult<null>> {
@@ -2851,7 +2444,6 @@ export class MemorySyncEngine {
       : this.controlFailure(result.failure);
   }
 
-  /** Restores an earlier revision in the cloud and pulls it (design §14.1). */
   async restoreRevision(
     scope: MemoryScopeRef,
     targetRevision: number,
@@ -2899,16 +2491,11 @@ export class MemorySyncEngine {
     return result;
   }
 
-  /**
-   * "Delete from the cloud" (design §14.4): every scope of the account and
-   * sync off. Replicas stay on this device as local memory.
-   */
   async deleteFromCloud(): Promise<MemorySyncControlResult<null>> {
     const refused = this.controlling();
     if (refused !== null) return refused;
     const result = await this.exclusive(async () => {
       const purged = await this.options.transport.purge(this.controller.signal);
-      // The purge deletes the account's devices: the next write registers.
       if (purged.ok) this.forgetDeviceSession();
       return purged;
     });
@@ -2924,11 +2511,6 @@ export class MemorySyncEngine {
     return readReplicaConflict(this.scopeDir(scope), path);
   }
 
-  /**
-   * Restores this device's kept version of a conflict (committed next as a
-   * manual edit) or dismisses the entry. Conflicts resolve themselves, so
-   * both are optional (design §13.2).
-   */
   async settleConflict(
     scope: MemoryScopeRef,
     path: string,
@@ -2953,22 +2535,6 @@ export class MemorySyncEngine {
     return { ok: true, value: null };
   }
 
-  /**
-   * The first-enable review (design §17), changing nothing anywhere: this
-   * device's memory against the cloud's, and what merging them leaves. An
-   * empty cloud scope is uploaded as it is; otherwise `runMerge` runs the
-   * merge consolidation over the cloud documents and this device's memory.
-   * When the filters leave it nothing of this device's to read, the cloud
-   * memory is kept as it is and the review is a `keep`, which the apply only
-   * records. A first enable the cloud already accepted is finished instead,
-   * answering `already_applied`.
-   *
-   * `nothing_to_merge` answers a scope a pass finishes on its own: an empty
-   * device folder is bound and pulled without a review. A replica the cloud
-   * deleted, or one a re-enable already moved aside, is not such a scope:
-   * only a first enable retires and binds it again, so an empty one still
-   * gets this review and its no-op apply (see {@link awaitsRebinding}).
-   */
   async previewFirstEnable(
     scope: MemoryScopeRef,
     runMerge: MemoryFirstEnableMergeRunner,
@@ -2992,9 +2558,6 @@ export class MemorySyncEngine {
     }
     const sourceDir = await this.firstEnableSourceDir(scope);
     if (sourceDir === null) return { ok: false, code: 'nothing_to_merge' };
-    // A project scope is reviewed only while its binding still allows the
-    // merge, read again here (design §22): one workspace of this account
-    // bound to it, syncing, neither private nor detached nor moved.
     const bound = await this.boundFirstEnableWorkspace(scope);
     if (bound === null) return { ok: false, code: 'not_bound' };
     const source = await readFirstEnableSourceSettled(sourceDir);
@@ -3012,8 +2575,6 @@ export class MemorySyncEngine {
       documents: MemoryDocument[];
       pendingNotes: MemoryNoteRecord[];
     } = { revision: 0, documents: [], pendingNotes: [] };
-    // Notes an earlier try sent that the cloud has consumed since: replayed
-    // into this merge they could never be consumed again.
     let consumedInCloud = new Set<string>();
     if (resolved.ok) {
       const read = await this.readSnapshot(
@@ -3036,8 +2597,6 @@ export class MemorySyncEngine {
     };
     const notes = firstEnableNotes(source, device);
     const origins = this.originPolicy(scope);
-    // Notes the cloud refused or an organization held back on an earlier
-    // try stay on this device: a merge that consumed one would be refused.
     const localOnly = await this.localOnlyNoteIds(scope, sourceDir);
     const keptOnDeviceIds = notes.inbox
       .filter(
@@ -3059,7 +2618,6 @@ export class MemorySyncEngine {
       path: document.path,
       content: document.content,
     }));
-    // Two spellings of one topic are merged, never uploaded side by side.
     const empty =
       cloud.revision === 0 &&
       cloud.documents.length === 0 &&
@@ -3070,16 +2628,9 @@ export class MemorySyncEngine {
     if (empty) {
       const upload = firstEnableUpload(source, device);
       const result = upload.documents;
-      // A note the cloud refused on an earlier try stays on this device, as
-      // it does on the merge path.
       const uploadNotes = upload.notes.filter(
         (op) => !localOnly.has(noteIdOf(op)),
       );
-      // The documents go up as themselves here, not as notes, so what stays
-      // behind is what the read carried nothing from, an inbox note that
-      // could not be made into one, a document no budget could carry even as
-      // notes, and a note refused before. A staged import is not sent on
-      // this path and waits for the outbox, which reports it as any note.
       const skipped =
         source.skipped.length +
         (source.notes.length - notes.inbox.length) +
@@ -3103,8 +2654,6 @@ export class MemorySyncEngine {
         inputHash: null,
         model: null,
         cloud: [],
-        // Every document this computer holds, the ones going up as notes
-        // included: the review says what is here before what goes up.
         device: source.documents.map(({ path, content }) => ({
           path,
           content,
@@ -3123,10 +2672,6 @@ export class MemorySyncEngine {
         new Date(this.now()).toISOString(),
         origins,
       );
-      // Nothing of this device's is left for the merge to read: every note
-      // stays here, or another device consumed them all. Consolidation
-      // would do nothing, so no model runs and the cloud memory is kept as
-      // it is; the apply just records this device's first enable.
       const run = isConsolidationInputClean(merge.input)
         ? null
         : await runMerge(merge.input, merge.scopeTopics, this.scopeDir(scope));
@@ -3169,15 +2714,9 @@ export class MemorySyncEngine {
         keptOnDevice,
         skipped,
         skippedNotText: notes.notText,
-        // Every document goes up as notes on this path, split to fit, and
-        // the merge has already folded in those it read.
         tooLargeAsNotes: 0,
       };
     }
-    // Nothing a review shows may be refused when it is applied: an upload
-    // leaves a document outside the contract on this device, so only a merge
-    // answer can reach this, and an answer no commit could carry is no
-    // answer. Showing it would give a review that fails on every apply.
     if (
       preview.changes.some(
         (change) =>
@@ -3205,14 +2744,6 @@ export class MemorySyncEngine {
     };
   }
 
-  /**
-   * Applies a reviewed first enable: binds the replica, sends this device's
-   * notes, and commits the upload (`import`) or the merge (`merge`) under a
-   * `first_enable` lease at the reviewed base. `changed` means memory moved
-   * since the review and it must be shown again. A first enable the cloud
-   * already accepted, whose answer or the pull after it was lost, is
-   * finished without sending anything again.
-   */
   async applyFirstEnable(
     scope: MemoryScopeRef,
     previewId: string,
@@ -3240,15 +2771,9 @@ export class MemorySyncEngine {
         ) {
           return { ok: false, code: 'changed' };
         }
-        // The scope's source is resolved again: one that moved or is gone
-        // since the review is reviewed again.
         if ((await this.firstEnableSourceDir(scope)) !== preview.sourceDir) {
           return { ok: false, code: 'changed' };
         }
-        // And a project's binding is read again right here: a project
-        // unbound, relinked, made private, detached, moved or kept on this
-        // device since the review sends nothing (design §22). Every write
-        // below is fenced on it too; this refuses before the first one.
         const stillBound = await this.boundFirstEnableWorkspace(scope);
         if (
           stillBound === null ||
@@ -3256,8 +2781,6 @@ export class MemorySyncEngine {
         ) {
           return { ok: false, code: 'changed' };
         }
-        // No local consolidation, rebuild or restore of the memory sent
-        // starts while it is sent, and none may be in progress now.
         const reserved = preview.sourceDir;
         if (!beginLocalMemoryConsolidationRun(reserved, 'first_enable')) {
           return { ok: false, code: 'memory_busy' };
@@ -3296,12 +2819,6 @@ export class MemorySyncEngine {
     return result;
   }
 
-  /**
-   * The notes an earlier try of this first enable sent that the cloud no
-   * longer holds as pending: consumed (or removed) since, so a merge that
-   * read them again could never consume them. Empty without an earlier try
-   * of this cloud scope.
-   */
   private async earlierTryConsumed(
     scope: MemoryScopeRef,
     scopeId: string,
@@ -3330,12 +2847,6 @@ export class MemorySyncEngine {
     );
   }
 
-  /**
-   * The memory a first enable sends: the deleted copy a re-enable moved
-   * aside, until that first enable is done; a replica the cloud deleted,
-   * before it moves; otherwise this device's own folder. Null once the
-   * replica is in use.
-   */
   private async firstEnableSourceDir(
     scope: MemoryScopeRef,
   ): Promise<string | null> {
@@ -3348,24 +2859,11 @@ export class MemorySyncEngine {
     return this.options.deviceLocalDir(scope);
   }
 
-  /**
-   * Whether only a first enable can put this scope back in use: a replica
-   * the cloud deleted has to be retired and bound to a new cloud scope, and
-   * one a re-enable already moved aside has to finish. A pass does neither,
-   * so such a scope is reviewed and applied even with nothing of this
-   * device's left to merge; the apply is then the `keep` or empty-`upload`
-   * no-op, which still retires and rebinds.
-   */
   private async awaitsRebinding(scope: MemoryScopeRef): Promise<boolean> {
     if ((await this.pendingRetiredSource(scope)) !== null) return true;
     return (await this.scopeState(scope))?.mode === 'deleted_in_cloud';
   }
 
-  /**
-   * The workspace whose memory a first enable of `scope` would send, read
-   * again now: null when a project scope may not be merged (design §22).
-   * The user scope has no binding and answers `null` for its workspace.
-   */
   private async boundFirstEnableWorkspace(
     scope: MemoryScopeRef,
   ): Promise<{ workspaceId: string | null } | null> {
@@ -3374,7 +2872,6 @@ export class MemorySyncEngine {
     return candidate === null ? null : { workspaceId: candidate.workspaceId };
   }
 
-  /** Whether the memory a first enable would send holds anything. */
   private async firstEnableSourceHasMemory(
     scope: MemoryScopeRef,
   ): Promise<boolean> {
@@ -3384,11 +2881,6 @@ export class MemorySyncEngine {
       : scopeFolderHasMemory(retired);
   }
 
-  /**
-   * Notes that stay on this device for the scope: those the cloud refused
-   * or an organization held back, recorded by the replica of an earlier try
-   * and by a deleted copy being sent again.
-   */
   private async localOnlyNoteIds(
     scope: MemoryScopeRef,
     sourceDir: string,
@@ -3401,17 +2893,10 @@ export class MemorySyncEngine {
     return ids;
   }
 
-  /** `.retired/` under the account, where moved-aside replicas are kept. */
   private get retiredDir(): string {
     return join(this.accountDir, RETIRED_DIRNAME);
   }
 
-  /**
-   * Names the deleted copy a pending re-enable sends; written before it
-   * moves. It is keyed by the scope's own folder name, not the folder a
-   * re-keyed project maps to now, so a restart that maps the scope to
-   * another folder still finds it.
-   */
   private retiredSourceRecord(scope: MemoryScopeRef): string {
     const scopeName = basename(
       memoryReplicaScopeDir(
@@ -3423,11 +2908,6 @@ export class MemorySyncEngine {
     return join(this.retiredDir, `first-enable-${scopeName}.json`);
   }
 
-  /**
-   * The deleted copy a re-enable moved aside, while its first enable is
-   * pending: it is what the review shows and sends, and this device's
-   * memory meanwhile. A record left once the replica is ready is removed.
-   */
   private async pendingRetiredSource(
     scope: MemoryScopeRef,
   ): Promise<string | null> {
@@ -3446,29 +2926,18 @@ export class MemorySyncEngine {
     const moved = await pathExists(join(dir, MEMORY_SYNC_STATE_FILENAME));
     const state = await readMemorySyncState(this.scopeDir(scope));
     if (state !== undefined && state !== null && !awaitsFirstEnable(state)) {
-      // A ready replica: its first enable is done, unless the record was
-      // just written and the deleted copy has not moved yet.
       if (moved) await rm(record, { force: true });
       return null;
     }
     return moved ? dir : null;
   }
 
-  /**
-   * Moves a replica the cloud deleted aside, so a new replica can take its
-   * folder, and keeps serving it as this device's memory until the first
-   * enable sending it is done. Its new place is recorded first, so a
-   * failure or a quit at any later step still finds it.
-   */
   private async retireDeletedReplica(
     scope: MemoryScopeRef,
   ): Promise<string | null> {
     const dir = this.scopeDir(scope);
     const name = `${new Date(this.now()).toISOString().replace(/[:.]/g, '-')}-${basename(dir)}`;
     const retired = join(this.retiredDir, name);
-    // The memory sent is reserved where it moves before it is served there,
-    // so no restore or run of the retired copy starts while it is sent
-    // (CAN-9910 MS(b)); the apply releases it when it settles.
     if (!beginLocalMemoryConsolidationRun(retired, 'first_enable')) return null;
     this.retiredReserved.add(retired);
     try {
@@ -3495,7 +2964,6 @@ export class MemorySyncEngine {
     return retired;
   }
 
-  /** Serves a pending re-enable's deleted copy as the scope's memory. */
   private async registerRetiredSource(
     scope: MemoryScopeRef,
     dir: string,
@@ -3528,14 +2996,6 @@ export class MemorySyncEngine {
     return true;
   }
 
-  /**
-   * Finishes a first enable whose commit the cloud accepted though this
-   * device never saw it land (its answer or the pull after it was lost):
-   * the commit recorded before sending is looked up in the scope's history,
-   * and when it is there the replica pulls it, is marked done and is used.
-   * Its notes are never sent again: the cloud consumed them. `none` when no
-   * such commit is pending or it did not land.
-   */
   private async recoverFirstEnable(
     scope: MemoryScopeRef,
     signal: AbortSignal,
@@ -3573,8 +3033,6 @@ export class MemorySyncEngine {
       signal,
     );
     if (!listed.ok) {
-      // The scope is gone, and the commit with it: the next review starts
-      // over from this device's memory, which nothing changed.
       return listed.failure.kind === 'scope_deleted' ||
         failureCode(listed.failure) === 'memory_scope_not_found'
         ? forget()
@@ -3584,7 +3042,6 @@ export class MemorySyncEngine {
       (revision) => revision.revision === parent + 1,
     );
     if (landed === undefined) return 'none';
-    // Another commit took that revision: this one never will.
     if (landed.commitId !== firstEnable.commitId) return forget();
     const pulled = await this.pull(scope, signal);
     if (pulled !== null) return pulled;
@@ -3593,8 +3050,6 @@ export class MemorySyncEngine {
       startedAt: firstEnable.startedAt,
       preMergeRevision: landed.kind === 'merge' ? parent : null,
     };
-    // The review the replica recorded carries what was saved since it into
-    // the replica, in this session or after a restart.
     const reviewed = await this.readFirstEnableReview(dir);
     const sourceDir =
       reviewed === null ? null : await this.firstEnableSourceDir(scope);
@@ -3602,9 +3057,6 @@ export class MemorySyncEngine {
       await this.markFirstEnableDone(scope, done);
       return 'done';
     }
-    // The source stays reserved through the cutover (CAN-9910 MS(b)): no
-    // consolidation, rebuild or restore of it starts while its late notes
-    // go into the replica and the scope moves to it.
     if (!beginLocalMemoryConsolidationRun(sourceDir, 'first_enable')) {
       return { kind: 'retry', code: 'memory_busy' };
     }
@@ -3621,7 +3073,6 @@ export class MemorySyncEngine {
     return 'done';
   }
 
-  /** Records the first enable done, uses the replica, forgets its source. */
   private async markFirstEnableDone(
     scope: MemoryScopeRef,
     firstEnable: NonNullable<MemorySyncStateFile['firstEnable']>,
@@ -3637,10 +3088,6 @@ export class MemorySyncEngine {
     preview: PendingFirstEnable,
   ): Promise<MemorySyncControlResult<MemoryFirstEnableApplied>> {
     const { signal } = this.controller;
-    // The scope's eligibility as it stands right now, its project binding
-    // read again: every write below is gated on it still holding, so a
-    // project unbound, made private or set device_only during the apply
-    // sends nothing (design §22).
     const scopeFence = await this.syncingFence(scope);
     if (scopeFence === null) {
       return {
@@ -3659,8 +3106,6 @@ export class MemorySyncEngine {
     if (record.revision !== preview.baseRevision) {
       return { ok: false, code: 'changed' };
     }
-    // The organizations that keep notes off the cloud now, not at the
-    // review: nothing a merge read and nothing sent may be held back.
     const settings = await this.options.transport.settings(signal);
     if (!settings.ok) return this.controlFailure(settings.failure);
     this.settings = settings.value.settings;
@@ -3674,15 +3119,10 @@ export class MemorySyncEngine {
         if (existing.mode !== 'deleted_in_cloud') {
           return { ok: false, code: 'already_applied' };
         }
-        // The deleted copy is the memory being sent: it moves aside now,
-        // after the cloud scope was checked, and stays this device's memory
-        // until the first enable is done.
         const retired = await this.retireDeletedReplica(scope);
         if (retired === null) return { ok: false, code: 'memory_busy' };
         preview.sourceDir = retired;
       } else if (existing.binding.scopeId !== record.scopeId) {
-        // An earlier try's replica of a cloud scope that is gone holds only
-        // copies; it moves aside so this one starts clean.
         await mkdir(this.retiredDir, { recursive: true });
         await rename(
           dir,
@@ -3710,8 +3150,6 @@ export class MemorySyncEngine {
           : read;
       await writeMemorySyncState(dir, {
         ...state,
-        // A note kept on this device stays so in the new replica, also when
-        // a re-enable sends a deleted copy that kept it.
         localOnlyNoteIds: [
           ...new Set([...state.localOnlyNoteIds, ...preview.keptOnDeviceIds]),
         ],
@@ -3793,11 +3231,6 @@ export class MemorySyncEngine {
     return { ok: true, value: { refusedNotes } };
   }
 
-  /**
-   * The organizations that keep this scope's notes off the cloud now, as the
-   * account policy names them. The review, the apply, the outbox and a
-   * leased consolidation all hold back notes by this one rule.
-   */
   private originPolicy(scope: MemoryScopeRef): MemoryOriginPolicy {
     return {
       scopeKind: scope.kind,
@@ -3807,11 +3240,6 @@ export class MemorySyncEngine {
     };
   }
 
-  /**
-   * Whether a note the review sends or its merge read must stay on this
-   * device under the current policy: the merge may carry any note it read
-   * into a document, consumed or not, so the review must be shown again.
-   */
   private reviewHoldsBackNotes(
     scope: MemoryScopeRef,
     preview: PendingFirstEnable,
@@ -3829,7 +3257,6 @@ export class MemorySyncEngine {
     );
   }
 
-  /** The review an applied first enable recorded in its replica, if any. */
   private async readFirstEnableReview(dir: string): Promise<{
     kind: MemoryFirstEnableKind;
     review: MemoryFirstEnableReview;
@@ -3849,14 +3276,6 @@ export class MemorySyncEngine {
     }
   }
 
-  /**
-   * Marks an applied first enable done and uses the replica, in one critical
-   * section under the scope lock of the memory it sent, which every writer
-   * to that folder holds: memory saved there after the review goes into the
-   * replica as notes first (an inbox note as itself, a document or import
-   * as an import note), so nothing saved meanwhile is left behind. A save
-   * that waited for the lock finds the scope resolving to the replica.
-   */
   private async finishAppliedFirstEnable(
     scope: MemoryScopeRef,
     binding: MemoryReplicaBinding,
@@ -3869,8 +3288,6 @@ export class MemorySyncEngine {
     fence?: ScopeFence,
   ): Promise<boolean> {
     return withMemoryScopeLock(applied.sourceDir, async () => {
-      // A scope relinked, unbound or kept on this device since the apply
-      // began takes no late note and stays unfinished.
       if (
         fence !== undefined &&
         (!this.fenceHolds(fence) || !(await this.stillBound(fence)))
@@ -3904,15 +3321,6 @@ export class MemorySyncEngine {
     });
   }
 
-  /**
-   * Puts this device's inbox notes into the replica as its own notes, each
-   * queued before its file is written as a note save does, and queues import
-   * notes alone. A note in `kept` stays on this device: it is marked
-   * local-only before its file is written and never sent. A note the
-   * replica already holds (pending or consumed), or that an earlier try
-   * queued, is left as it is; one whose name another note holds is written
-   * under a name of its own.
-   */
   private async queueFirstEnableNotes(
     dir: string,
     binding: MemoryReplicaBinding,
@@ -3992,18 +3400,6 @@ export class MemorySyncEngine {
     });
   }
 
-  /**
-   * Sends the first enable's notes the way every note goes: in batches taken
-   * from the outbox under the scope lock, holding back notes an organization
-   * keeps off the cloud (design §10.4), settled by `seq`. Resolves the notes
-   * the merge may consume: those the cloud took, by the ID it keeps. A note
-   * the merge read that now stays here (its organization began keeping it
-   * off the cloud, or the cloud refused it) answers `changed`, consumed or
-   * not: the merged documents may carry its content, so the person reviews
-   * again without it. Also resolves how many of this device's notes the
-   * cloud refused, so the apply never reports a plain success for a first
-   * enable that left notes here.
-   */
   private async pushFirstEnableNotes(
     scopeFence: ScopeFence,
     preview: PendingFirstEnable,
@@ -4082,9 +3478,6 @@ export class MemorySyncEngine {
     let committed = false;
     try {
       const state = await readMemorySyncState(this.scopeDir(scope));
-      // The replica is not registered until the first enable is done, so
-      // nothing else stops this commit for an engine that stopped or a
-      // replica bound to another account.
       if (
         this.stopped ||
         state?.binding.accountId !== this.options.accountId ||
@@ -4147,7 +3540,6 @@ export class MemorySyncEngine {
     }
   }
 
-  /** Runs `section` alone among passes and commits. */
   private exclusive<T>(section: () => Promise<T>): Promise<T> {
     const next = this.exclusiveTail.then(section, section);
     this.exclusiveTail = next.then(
@@ -4157,10 +3549,6 @@ export class MemorySyncEngine {
     return next;
   }
 
-  /**
-   * What a scope's failure means: scope modes here, a retry of the scope's
-   * own on its schedule, and what concerns the account engine-wide.
-   */
   private async scopeOutcome(
     scope: MemoryScopeRef,
     failure: MemorySyncFailure,
@@ -4195,10 +3583,6 @@ export class MemorySyncEngine {
     }
   }
 
-  /**
-   * Creates the replica of a scope this device has no memory in yet: the
-   * cloud scope, its folder bound to it, then its snapshot.
-   */
   private async createReplica(fence: ScopeFence): Promise<ScopeOutcome> {
     const { scope, signal } = fence;
     if (await this.firstEnableSourceHasMemory(scope)) {
@@ -4240,11 +3624,6 @@ export class MemorySyncEngine {
     return { kind: 'ok' };
   }
 
-  /**
-   * A project scope the cloud will not create (kept on devices, private, a
-   * project this account can no longer use) is that project's state, not
-   * the engine's: the other scopes still sync.
-   */
   private projectCreateRefusal(
     scope: ProjectScopeRef,
     failure: MemorySyncFailure,
@@ -4276,7 +3655,6 @@ export class MemorySyncEngine {
     return localDir !== null && (await scopeFolderHasMemory(localDir));
   }
 
-  /** Device-local memory exists: merging it is the first-enable flow's job. */
   private markNeedsFirstEnable(scope: MemoryScopeRef): void {
     this.scopeStatus.set(memoryScopeKey(scope), {
       scope,
@@ -4290,16 +3668,6 @@ export class MemorySyncEngine {
     });
   }
 
-  /**
-   * Registers a replica created here for the first time, in one critical
-   * section under the device-local folder's scope lock, which every writer
-   * to that folder holds while it writes: the folder must still hold no
-   * memory, otherwise the first enable stays pending (design §17) and the
-   * device keeps its device-local memory. A save that waited for the lock
-   * finds the scope resolving to the replica. The bare scope lock, unlike
-   * `withMemoryWriteLock`, neither backfills the device-local folder nor
-   * refuses one a newer build made read-only.
-   */
   private async finishFirstEnable(scope: MemoryScopeRef): Promise<boolean> {
     const dir = this.scopeDir(scope);
     const localDir =
@@ -4346,7 +3714,6 @@ export class MemorySyncEngine {
     });
   }
 
-  /** Pulls to the head; takes a snapshot when there is no usable cursor. */
   private async pull(
     scope: MemoryScopeRef,
     signal: AbortSignal,
@@ -4365,8 +3732,6 @@ export class MemorySyncEngine {
           signal,
         );
         if (step === 'done') {
-          // Caught up: a commit this replica sent and never saw land did
-          // not land (design §12.1); its run is gone.
           if ((await readMemorySyncState(dir))?.pendingCommit != null) {
             await this.updateState(dir, { pendingCommit: null });
           }
@@ -4387,10 +3752,6 @@ export class MemorySyncEngine {
     return null;
   }
 
-  /**
-   * Pulls and applies one page from `fromCursor`. A page that does not
-   * continue the replica marks it for a snapshot ('more' then takes it).
-   */
   private async pullPage(
     scope: MemoryScopeRef,
     scopeId: string,
@@ -4438,7 +3799,6 @@ export class MemorySyncEngine {
     return result.value.hasMore ? 'more' : 'done';
   }
 
-  /** Every page of the scope's snapshot, pinned to one revision. */
   private async readSnapshot(
     scopeId: string,
     signal: AbortSignal,
@@ -4511,13 +3871,6 @@ export class MemorySyncEngine {
     return null;
   }
 
-  /**
-   * Sends the scope's outbox in order, one batch at a time. Each batch is
-   * taken from the outbox as it is then, under the account's current origin
-   * policy, so a note queued during a push is held back like any other.
-   * When an answer replays a note the last snapshot kept for the outbox's
-   * sake, the scope pulls again afterwards, which settles that note.
-   */
   private async push(
     fence: ScopeFence,
     onResults?: (results: readonly MemoryNoteOpResult[]) => void,

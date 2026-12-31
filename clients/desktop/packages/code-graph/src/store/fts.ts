@@ -17,12 +17,6 @@ import {
 const SYMBOL_FTS_MAPPING_VERSION_KEY = 'symbol_fts_mapping_version';
 const SYMBOL_FTS_MAPPING_VERSION_VALUE = '5:rowid-v1';
 
-/**
- * The mapping is trusted only when a complete writer has published it for the
- * exact schema/writer pair. Its rowids are deleted through the mapping indexes;
- * validating every row against the facts here would turn each build into a
- * graph-wide scan.
- */
 export function isSymbolFtsMappingTrusted(db: CodeGraphDatabase): boolean {
   return (
     getMetadataValue(db, 'schema_version') ===
@@ -32,22 +26,12 @@ export function isSymbolFtsMappingTrusted(db: CodeGraphDatabase): boolean {
   );
 }
 
-/**
- * Rebuilds both FTS tables and their rowid map in one existing/immediate
- * transaction.
- */
 export function rebuildSymbolFts(db: CodeGraphDatabase): void {
   withImmediateTransaction(db, () => {
     rebuildSymbolFtsInTransaction(db);
   });
 }
 
-/**
- * Replaces only rows for these file ids from their final facts. Store writers
- * call `deleteSymbolFtsForFiles` before changing facts and this helper after
- * the replacement. The engine only repairs a still-untrusted mapping after
- * writers finish; it does not repeat a completed selective projection.
- */
 export function replaceSymbolFtsForFiles(
   db: CodeGraphDatabase,
   fileIds: readonly string[],
@@ -61,9 +45,6 @@ export function replaceSymbolFtsForFiles(
   });
 }
 
-/**
- * Deletes mapped rows for file ids before the owning writer removes facts.
- */
 export function deleteSymbolFtsForFiles(
   db: CodeGraphDatabase,
   fileIds: readonly string[],
@@ -76,10 +57,6 @@ export function deleteSymbolFtsForFiles(
   });
 }
 
-/**
- * Deletes a repository partition using the indexed opaque `repositories.id`
- * identity, not the public `repo_id` and never the FTS UNINDEXED symbol_id.
- */
 export function deleteSymbolFtsForRepository(
   db: CodeGraphDatabase,
   repositoryRowId: string,
@@ -102,10 +79,6 @@ export function deleteSymbolFtsForRepository(
   });
 }
 
-/**
- * Marks the mapping untrusted, inside the caller's transaction, so the next
- * writer or the engine's post-writer repair rebuilds both indexes once.
- */
 export function invalidateSymbolFtsMapping(db: CodeGraphDatabase): void {
   deleteMetadataValue(db, SYMBOL_FTS_MAPPING_VERSION_KEY);
 }
@@ -117,10 +90,6 @@ function ensureSymbolFtsMapping(db: CodeGraphDatabase): void {
 }
 
 function rebuildSymbolFtsInTransaction(db: CodeGraphDatabase): void {
-  // Marker invalidation, both index resets, bounded facts projection and final
-  // marker publication all share this transaction. A failed rebuild rolls all
-  // of it back, including the previous marker. Keyset pages keep statement
-  // result memory bounded independently of graph size.
   deleteMetadataValue(db, SYMBOL_FTS_MAPPING_VERSION_KEY);
   db.exec('DELETE FROM symbol_fts');
   db.exec('DELETE FROM symbol_fragment_fts');
@@ -201,8 +170,6 @@ function rebuildSymbolFtsInTransaction(db: CodeGraphDatabase): void {
     }
     if (rows.length < batchSize) break;
   }
-  // This is deliberately the final write: the marker becomes visible only
-  // with the completed map and both completed FTS indexes at transaction commit.
   setMetadataValue(
     db,
     SYMBOL_FTS_MAPPING_VERSION_KEY,
@@ -253,8 +220,6 @@ function nextMappedRowid(
   db: CodeGraphDatabase,
   column: 'symbol_fts_rowid' | 'fragment_fts_rowid',
 ): number {
-  // Both rowid columns have UNIQUE indexes, so MAX is an index-edge lookup,
-  // not a table or FTS scan on the trusted selective path.
   const row = requireRow(
     cachedStatement(
       db,
@@ -375,7 +340,6 @@ export function searchSymbolFts(
     .normalize('NFC')
     .match(new RegExp('[\\p{L}\\p{N}_]+', 'gu'));
   if (tokens === null || tokens.length === 0) return [];
-  // Bound query complexity independently of graph size. Never interpret FTS syntax.
   if (tokens.length > 16 || tokens.some((token) => token.length > 256))
     throw new Error(
       'Symbol search accepts at most 16 terms of 256 characters each.',
@@ -389,19 +353,6 @@ export function searchSymbolFts(
     JOIN repositories r ON r.id = s.repository_id`;
   const scope = repoId === undefined ? '' : ' AND r.repo_id = ?';
   const parameters = repoId === undefined ? [] : [repoId];
-  // Exact and prefix name matches must be selected independently of the
-  // broad FTS query. Otherwise signature/path hits with a better BM25 score
-  // can consume the primary LIMIT before the application-level name ranking
-  // sees the exact symbol. This query is bounded by the caller's result count.
-  //
-  // The leading bare `LIKE` adds no filtering: both arms of the original
-  // disjunction already imply it (NOCASE equality and LIKE fold the same
-  // ASCII letters, and the escaped pattern is the query followed by `%`).
-  // SQLite turns that bare prefix `LIKE` into a range seek on
-  // `idx_symbols_name_nocase`; the disjunction itself, whose `LIKE` carries a
-  // collation, would scan every symbol. The unary `+` (an identity on the
-  // text id) keeps a repository-scoped search from walking that repository's
-  // every symbol through `idx_symbols_repo_name` instead.
   const prefixPattern = escapeLikePrefix(query.normalize('NFC'));
   const priority = db
     .prepare(
@@ -430,10 +381,6 @@ export function searchSymbolFts(
     ORDER BY bm25(symbol_fts), fts.qualified_name, fts.symbol_id LIMIT ?`,
     )
     .all(sanitized, ...parameters, count);
-  // Interior fragments use a Unicode-folded trigram FTS index. The primary
-  // token-prefix query remains authoritative when it already fills the limit.
-  // Short terms cannot use a trigram by themselves; when a longer term exists,
-  // filter those short terms inside the bounded indexed candidate set.
   const foldedTerms = terms.map(foldForFragmentSearch);
   const indexedTerms = foldedTerms.filter((term) => term.length >= 3);
   const fragmentQuery = indexedTerms.map((term) => `"${term}"`).join(' AND ');
@@ -498,7 +445,6 @@ export function searchSymbolFts(
     const name = foldForFragmentSearch(hit.name);
     return name === needle ? 0 : name.startsWith(needle) ? 1 : 2;
   };
-  // Stable sort retains BM25 order within equally ranked primary hits.
   return Array.from(rows.values())
     .sort((a, b) => rank(a) - rank(b))
     .slice(0, count);

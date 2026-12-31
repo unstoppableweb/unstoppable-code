@@ -146,10 +146,6 @@ function isGitHubPluginRef(
   );
 }
 
-/**
- * CAN-10044 rules W3 and A3: resolve reviewed GitHub plugin commit pins from
- * the daemon's cached plugin marketplaces without trusting any renderer pin.
- */
 export function resolveReviewedTemplatePluginPins(
   rawRefs: readonly CoreTemplateSharePluginRef[],
   marketplaces: CatalogPluginsCache['marketplaces'],
@@ -590,7 +586,6 @@ export function createCoworkTemplateShareCloudService(
         });
       }
 
-      // 404 on anonymous public share: try authenticated TEAM/ORG share read.
       const requests = requireRequests(true);
       const scopedPath = `/api/v1/${cloud.apiNamespace}/workspace-template-shares/${encodeURIComponent(params.externalId)}${querySuffix}`;
       const sendScoped = async (
@@ -799,10 +794,6 @@ function orderManifestKeys(
   return ordered;
 }
 
-/**
- * Single-writer W5 manifest update for `sharedTemplate*` fields on a Cowork
- * workspace, preserving every unknown manifest/cowork key.
- */
 export async function recordCoworkTemplateShareInW5(
   deps: {
     readonly index: Pick<StoredWorkspaceIndexRepository, 'update'>;

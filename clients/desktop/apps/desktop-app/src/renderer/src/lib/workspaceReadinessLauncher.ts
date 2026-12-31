@@ -1,7 +1,9 @@
+import { localSendOwner, ownsLocalSend } from '@/stores/chat/local-send-owner';
 import type { OnBackgroundTurnNeedsPerson } from '@/lib/app-actions/request-presentation';
 import { normalizePluginSelections } from '@canopy/execution-engine/lib/plugin-selections-normalization';
 import type {
   ChatTabPluginSelections,
+  RelayedActionReference,
   WorkspaceReadinessIssue,
 } from '@canopy/desktop-shared/types';
 import { reconcileWorkspaceReadinessLaunches } from '@/hooks/useWorkspaceReadinessLaunchReconciliation';
@@ -22,40 +24,14 @@ export type WorkspaceReadinessLaunchResult =
   | { ok: false; message: string };
 
 export interface LaunchWorkspaceReadinessFixOptions {
-  /**
-   * Whether the launcher navigates to the created chat itself. The New Task
-   * Getting started's final repository-setup row keeps the default: launching
-   * from onboarding is a hand-off into the fix chat. The Overview and the
-   * workspace-settings surface both pass `false` — they stay put and own navigation through
-   * {@link navigateToWorkspaceReadinessChat} / their own affordances.
-   *
-   * Note for default-navigation callers: the launcher navigates on success
-   * BEFORE the trailing `sendMessage` settles, so the calling component may
-   * unmount mid-launch. A post-navigation send failure surfaces as a system
-   * error inside the launched chat's transcript, not through the caller's
-   * error state.
-   */
   navigateToChat?: boolean;
-  /**
-   * CAN-10546: a launch a Bot turn the person didn't start makes. It
-   * navigates nowhere (as `navigateToChat: false`) and creates the new
-   * worktree in the background, so the person's selection stays.
-   */
   background?: true;
-  /**
-   * CAN-10712: set with `background`. A create that needs repair opens no
-   * repair dialog; the launch fails and this is called.
-   */
   onNeedsPerson?: OnBackgroundTurnNeedsPerson;
+  relayedAction?: RelayedActionReference;
 }
 
 const activeLaunches = new Set<string>();
 
-/**
- * Open a previously launched readiness chat. Mirrors the worktree-chat branch
- * of the Workers page link-target handler so both surfaces select the worktree,
- * hydrate its tabs, and activate the specific chat the same way.
- */
 export async function navigateToWorkspaceReadinessChat(
   workspaceId: string,
   worktreeId: string,
@@ -101,19 +77,13 @@ function withConfigSkill(
   };
 }
 
-/**
- * Launches a readiness fix, or reopens the one already launched for the same
- * workspace, audit target and issue. Every entry point (Home, the Overview,
- * workspace settings and `workspace.start_readiness_fix`) goes through here,
- * so a retained launch record is reused instead of creating another worktree
- * and send.
- */
 export async function launchWorkspaceReadinessFix(
   workspaceId: string,
   issue: WorkspaceReadinessIssue,
   baseWorktreeId?: string,
   options?: LaunchWorkspaceReadinessFixOptions,
 ): Promise<WorkspaceReadinessLaunchResult> {
+  const localAccountEpoch = localSendOwner(workspaceId);
   const fixPrompt = issue.fixPrompt;
   if (fixPrompt === null) return { ok: false, message: issue.message };
   const navigates =
@@ -130,8 +100,6 @@ export async function launchWorkspaceReadinessFix(
     };
   }
 
-  // Only authoritative evidence retires a record; an incomplete inventory
-  // keeps it, and the launch reopens that destination.
   reconcileWorkspaceReadinessLaunches();
   const workspace = useProjectsStore
     .getState()
@@ -160,7 +128,6 @@ export async function launchWorkspaceReadinessFix(
     issueKey,
   );
   if (retained) {
-    // A record this inventory does not list reopens its saved destination.
     const { worktreeId } = readinessLaunchRoute(retained);
     const { chatId } = retained.saved.record;
     if (navigates) {
@@ -207,6 +174,9 @@ export async function launchWorkspaceReadinessFix(
             ...(options?.onNeedsPerson
               ? { onNeedsPerson: options.onNeedsPerson }
               : {}),
+            ...(options?.relayedAction
+              ? { relayedAction: options.relayedAction }
+              : {}),
           })
         : await projectsStore.createWorktree(workspaceId, {
             baseWorktreeId: currentBaseWorktreeId,
@@ -214,6 +184,9 @@ export async function launchWorkspaceReadinessFix(
             ...(options?.background ? { background: true } : {}),
             ...(options?.onNeedsPerson
               ? { onNeedsPerson: options.onNeedsPerson }
+              : {}),
+            ...(options?.relayedAction
+              ? { relayedAction: options.relayedAction }
               : {}),
           });
     if (!created) {
@@ -236,6 +209,8 @@ export async function launchWorkspaceReadinessFix(
     const target = { projectId: workspaceId, worktreeId: created.id };
     const chatStore = useChatStore.getState();
     await chatStore.loadAllWorktreeTabs([target]);
+    if (!ownsLocalSend(localAccountEpoch))
+      return { ok: false, message: issue.message };
 
     const hydratedChat =
       useChatStore.getState().worktreeChats[`${workspaceId}/${created.id}`];
@@ -260,10 +235,8 @@ export async function launchWorkspaceReadinessFix(
       };
     }
 
-    // Record the destination before navigating or sending: the caller may
-    // unmount once navigation starts, and a failed send must still leave the
-    // chat reachable instead of offering another launch.
     const launches = useWorkspaceReadinessLaunchStore.getState();
+    let uncertain = false;
     launches.setSendPending(key, true);
     launches.recordLaunch({
       workspaceId,
@@ -283,9 +256,14 @@ export async function launchWorkspaceReadinessFix(
       await useChatStore
         .getState()
         .sendMessage(fixPrompt, undefined, { ...target, chatId }, undefined, {
+          localAccountEpoch,
           throwOnDispatchFailure: true,
+          onDispatchUncertain: () => {
+            uncertain = true;
+          },
         });
     } catch (cause) {
+      if (uncertain) return { ok: true, worktreeId: created.id, chatId };
       useWorkspaceReadinessLaunchStore.getState().setSendFailed(key, true);
       throw cause;
     } finally {

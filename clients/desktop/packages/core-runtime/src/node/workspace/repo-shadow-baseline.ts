@@ -2,15 +2,6 @@ import { createHash } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import { join, relative, isAbsolute, sep } from 'node:path';
 
-/*
- * Where a workspace's source config is read from, as Electron main's
- * `getBaselineReadPath` decides it, read-only: a completed `repo_shadows`
- * checkout when one exists for the reference repo, else the repo itself.
- * Electron main owns `repo_shadows`; nothing here creates, refreshes or
- * writes a shadow.
- */
-
-/** Resolves a configured source path to its reference checkout. */
 export type ReferenceRepoRoot = (sourceRepoPath: string) => Promise<string>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -29,7 +20,6 @@ function isShadowMeta(
   );
 }
 
-/** The reference checkout, or the configured path when it can't resolve. */
 export async function referenceRepoRoot(
   sourceRepoPath: string,
   repoRoot: ReferenceRepoRoot | undefined,
@@ -47,7 +37,6 @@ function repoShadowsRoot(dataRoot: string): string {
   return join(dataRoot, 'repo-shadows');
 }
 
-/** A completed `repo_shadows` checkout, else the reference repo; never refreshed here. */
 export async function shadowBaselineReadPath(
   dataRoot: string,
   repoRoot: string,
@@ -74,10 +63,6 @@ function isMissingFileError(error: unknown): boolean {
   return isRecord(error) && error.code === 'ENOENT';
 }
 
-/**
- * `shadowBaselineReadPath`, with a shadow checkout's real path kept inside
- * the data root's shadows folder. Null when it resolves outside it.
- */
 export async function confinedShadowBaselineReadPath(
   dataRoot: string,
   repoRoot: string,
@@ -92,7 +77,6 @@ export async function confinedShadowBaselineReadPath(
       realpath(path),
     ]);
   } catch (error) {
-    // A checkout removed since its meta was read reads as an empty folder.
     if (isMissingFileError(error)) return path;
     throw error;
   }

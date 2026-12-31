@@ -73,30 +73,25 @@ export interface CanopyEventCursorStore {
 export interface CanopyEventSubscriptionOptions {
   families: readonly string[];
   scope?: CanopyWorkspaceScope;
-  /** Resolve only after the event or output-gap recovery is durably handled. */
   handle(
     delivery: CanopyEventDelivery,
     context: CanopyEventContext,
   ): Promise<void>;
-  /** Re-query canonical state; return its checkpoint, or null for retained replay. */
   snapshot(
     context: CanopyEventContext & {
       reason: 'initial' | 'snapshot_required' | 'epoch_changed';
     },
   ): Promise<CanopyStreamCursor | null>;
-  /** Unclassified events are lifecycle events and are never coalesced. */
   classify?(event: CanopyEvent): CanopyEventPriority;
   store?: CanopyEventCursorStore;
   maxBufferedOutput?: number;
   maxBufferedOutputBytes?: number;
-  /** Bounds all unacknowledged entries, including ones handled out of order. */
   maxPendingEvents?: number;
   maxSnapshotAttempts?: number;
   signal?: AbortSignal;
 }
 
 export interface CanopyEventSubscription {
-  /** Reattach a newly connected client; replaces this authority's previous stream. */
   attach(client: CanopyEventsConnection): Promise<void>;
   cursor(authorityId: string): CanopyStreamCursor | null;
   state(authorityId: string): 'detached' | 'rehydrating' | 'open' | 'failed';

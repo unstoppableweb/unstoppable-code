@@ -15,6 +15,7 @@ import { StorageOutcomeUnknownError } from '@canopy/core-runtime/storage';
 import {
   browserTaskScopeTuple,
   isBrowserTaskScope,
+  sameBrowserProfileName,
   isProfileId,
   isProfileRecord,
   isBrowserProfileSelection,
@@ -59,7 +60,6 @@ export interface BrowserProfileMaintenanceBinding {
   profileId: string;
   storageGeneration: number;
   metadataRevision: number;
-  /** Set only by a main-owned scoped dispatch; omitted for trusted user commands. */
   actor?: { kind: 'agent'; scope: BrowserTaskScope; incarnationId: string };
 }
 interface StoredProfile {
@@ -305,23 +305,13 @@ function validateCatalog(value: unknown): Catalog {
   return value;
 }
 
-/**
- * Absolute on its own. A Windows `\Profiles\Partitions\<leaf>` path is absolute
- * only on the current drive: it resolves onto a drive root and is refused.
- */
 function isRooted(path: string): boolean {
-  // Normalized first, so `C:/` and `C:\` spell the same root.
   return (
     isAbsolute(path) &&
     parse(resolve(path)).root === parse(normalize(path)).root
   );
 }
 
-/**
- * The same partition directory name under a different session data root.
- * The roots are compared on disk, so a root linked to the other one is the
- * same root and never re-homed.
- */
 async function isOtherSessionRootLocator(
   recorded: unknown,
   current: string,
@@ -341,7 +331,6 @@ async function isOtherSessionRootLocator(
       resolveOnDisk(recorded),
       resolveOnDisk(current),
     ]);
-  // The recorded store may be linked to this app's one, or into or around it.
   const within = (inner: string, outer: string): boolean =>
     inner === outer ||
     inner.startsWith(outer.endsWith(sep) ? outer : outer + sep);
@@ -352,7 +341,6 @@ async function isOtherSessionRootLocator(
   );
 }
 
-/** Async, process-crash recoverable metadata. All methods serialize desktop/CLI writers. */
 export class BrowserProfileRepository {
   constructor(
     readonly root: string,
@@ -364,16 +352,9 @@ export class BrowserProfileRepository {
   private async checkpoint(stage: Checkpoint): Promise<void> {
     await this.options.checkpoint?.(stage);
   }
-  /**
-   * Resolves once the file and every folder entry leading to it are durable.
-   * A flush failing after the install rejects with StorageOutcomeUnknownError;
-   * the journal stays, so recovery republishes the same decision.
-   */
   private async publish(path: string, value: unknown): Promise<void> {
     const folder = dirname(path);
-    // Created here first: createDirectoryDurably would use the default mode.
     await mkdir(folder, { recursive: true, mode: 0o700 });
-    // The root is always `<data>/browser-profiles` (its storage-ownership row).
     await createDirectoryDurably(folder, { dataRoot: dirname(this.root) });
     await writeFileAtomically(path, `${JSON.stringify(value)}\n`, {
       durable: true,
@@ -381,13 +362,11 @@ export class BrowserProfileRepository {
       encoding: 'utf8',
     });
   }
-  /** Only after the receipt: a journal that reappears replays as a no-op. */
   private async removeJournal(): Promise<void> {
     await rm(join(this.root, 'transaction.json'));
     try {
       await syncDirectory(this.root);
     } catch (error) {
-      // The decision is durable; the removal is not until a later root flush.
       throw new StorageOutcomeUnknownError('directory_flush', error);
     }
   }
@@ -401,8 +380,6 @@ export class BrowserProfileRepository {
     operationId: string;
     taskKey?: string;
   }): Promise<void> {
-    // An unrenamed temporary of the journal's own slot is an interrupted write,
-    // not a published decision. Receipts follow the catalog, so none can be.
     for (const [directory, allowed, interruptible] of [
       ['operations', initial?.operationId, false],
       ['task-slots', initial?.taskKey, true],
@@ -490,7 +467,6 @@ export class BrowserProfileRepository {
       const key = scopeKey(candidate);
       const value = await readProfileJson(this.taskPath(key));
       if (value === undefined) {
-        // A missing indexed sidecar is corruption, not a new original owner.
         if (catalog.taskKeys.includes(key)) invalidMetadata();
         continue;
       }
@@ -514,9 +490,6 @@ export class BrowserProfileRepository {
     slot: BrowserTaskSlot,
     catalog: Catalog,
   ): BrowserTaskSlot {
-    // Old-format metadata-only slots predate the explicit marker. A committed
-    // retirement for this scope proves that a later empty slot is a replacement,
-    // never an original legacy owner. Aborted preparations do not consume it.
     slot.legacyOwnershipResolved ??=
       !!slot.taskProfileId ||
       slot.nextStorageGeneration > 1 ||
@@ -559,7 +532,6 @@ export class BrowserProfileRepository {
     const installed = await readProfileJson(join(this.root, 'catalog.json'));
     if (installed === undefined) {
       if (value.expectedRevision !== 0) invalidMetadata();
-      // Initial recovery can itself have stopped after installing its sidecars.
       await this.assertUnusedNamespace({
         operationId: value.operationId,
         taskKey: task?.key,
@@ -577,8 +549,6 @@ export class BrowserProfileRepository {
     const outcome = await readProfileJson(outcomePath);
     if (outcome !== undefined && !isDeepStrictEqual(outcome, value.outcome))
       invalidMetadata();
-    // The journal may be unflushed (a failed flush, a killed writer) or from an
-    // earlier non-syncing writer; it must be durable before its decision is.
     await this.publish(join(this.root, 'transaction.json'), value);
     if (task) {
       await this.publish(this.taskPath(task.key), task.slot);
@@ -700,7 +670,6 @@ export class BrowserProfileRepository {
     });
   }
 
-  /** Keep the permission check and the small binding commit serialized with user edits. */
   async withActiveBinding<T>(
     binding: {
       profileId: string;
@@ -827,7 +796,6 @@ export class BrowserProfileRepository {
     return stored;
   }
 
-  /** Native clear starts inside this short writer boundary; await its completion outside it. */
   async withActiveProfile<T>(
     request: BrowserProfileMaintenanceBinding,
     commit: () => Promise<T>,
@@ -838,7 +806,6 @@ export class BrowserProfileRepository {
     });
   }
 
-  /** User measurement publication; permissions may change without invalidating a storage generation. */
   async withActiveGeneration<T>(
     profileId: string,
     generation: number,
@@ -931,6 +898,7 @@ export class BrowserProfileRepository {
   async listPage(
     offset = 0,
     scope?: BrowserTaskScope,
+    alsoProfileId?: string,
   ): Promise<BrowserProfilePage> {
     if (!revision(offset))
       throw new BrowserProfileError('invalid_request', 'Invalid profile page.');
@@ -944,6 +912,7 @@ export class BrowserProfileRepository {
           (record) =>
             record.lifecycle === 'active' &&
             (!savedScopes ||
+              record.profileId === alsoProfileId ||
               record.owner.kind === 'user' ||
               (record.owner.kind === 'task' &&
                 savedScopes.has(
@@ -955,6 +924,27 @@ export class BrowserProfileRepository {
         ...(offset + 100 < records.length ? { nextOffset: offset + 100 } : {}),
       });
     });
+  }
+
+  async listNamed(): Promise<BrowserProfileRecord[]> {
+    return this.read((catalog) =>
+      structuredClone(
+        Object.values(catalog.profiles)
+          .map((entry) => entry.record)
+          .filter(
+            (record) =>
+              record.lifecycle === 'active' && record.kind === 'named',
+          ),
+      ),
+    );
+  }
+
+  async findNamedByDisplayName(
+    displayName: string,
+  ): Promise<BrowserProfileRecord[]> {
+    return (await this.listNamed()).filter((record) =>
+      sameBrowserProfileName(displayName, record.displayName),
+    );
   }
 
   async list(offset = 0, limit = 100): Promise<BrowserProfileRecord[]> {
@@ -989,17 +979,6 @@ export class BrowserProfileRepository {
       return slots;
     });
   }
-  /**
-   * Records where the runtime keeps a profile generation's storage. Resolves
-   * true when an earlier locator was re-homed: it named the same partition
-   * directory under another session data root on disk. That happens when
-   * this metadata was written by another app identity (the Internal build's
-   * data root is cloned from the shared root, but each app keeps its own
-   * Electron session data) or this app's session data moved. The caller has
-   * already verified `nativePath` is this app's own directory for the
-   * partition; the old directory is never adopted or deleted. Any other
-   * change still requires recovery.
-   */
   async recordNativePath(
     profileId: string,
     generation: number,
@@ -1037,7 +1016,6 @@ export class BrowserProfileRepository {
       },
     );
   }
-  /** Internal recovery evidence; never resolves a retired identity for browser use. */
   async retirementStatus(
     profileId: string,
     generation: number,
@@ -1484,9 +1462,6 @@ export class BrowserProfileRepository {
       ['prepareRetirement', scope, ownerCreatedAt, legacyPartition],
       scope,
       (catalog, task) => {
-        // Decided in the same writer turn that marks the slot pending: a
-        // browser open admitted before it has created the slot, and one after
-        // it is refused, so the answer cannot go stale (CAN-9912).
         const slotExisted = task.slot !== null;
         task.slot ??= this.newSlot(task.scope ?? scope, ownerCreatedAt);
         if (

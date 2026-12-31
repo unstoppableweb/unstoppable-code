@@ -13,17 +13,6 @@ import { subscribePreferencesUpdated } from '@/lib/preferences-events';
 import { subscribeRendererModelFacts } from './modelPolicyRuntime';
 import { readRemoteControlContext } from './remoteControlStore';
 
-/**
- * The window's copy of the saved model choices main replaces (CAN-8111),
- * the `__modelFallbacks` every `preferences:load` reply carries, for the
- * warnings in Settings, Models, the composer and the Orchestrator settings.
- * Main computes the list on read and pushes nothing, so the store reads it
- * again on each preference broadcast and save, and whenever the model facts
- * change (a registry, gateway catalog or Ollama update): a source answering
- * turns "Checking…" into the answer. Only the latest read applies. A host
- * that does not send the field, or a failed read, lists nothing: a warning
- * only shows what main said.
- */
 interface ModelFallbacksState {
   readonly fallbacks: readonly ModelPreferenceFallback[] | null;
 }
@@ -59,10 +48,6 @@ function readFallbacks(): Promise<void> {
 
 let readQueued = false;
 
-/**
- * One read for a burst of signals: a save in main arrives as both the
- * preferences broadcast and the window's own updated event.
- */
 function followReads(): void {
   if (readQueued) return;
   readQueued = true;
@@ -75,8 +60,6 @@ function followReads(): void {
 function followModelFallbacks(): void {
   if (following) return;
   following = true;
-  // A window whose API predates an event (or a partial stand-in) still reads
-  // the list once and on the events it has.
   const api: Partial<
     Pick<CanopyApi, 'onPreferencesSynced' | 'onPreferencesChanged'>
   > = window.api;
@@ -87,18 +70,15 @@ function followModelFallbacks(): void {
   followReads();
 }
 
-/** Reads the list again, after a save that may have changed it. */
 export function refreshModelFallbacks(): Promise<void> {
   return readFallbacks();
 }
 
-/** The replaced saved model choices; re-renders when the list changes. */
 export function useModelFallbacks(): readonly ModelPreferenceFallback[] | null {
   useEffect(followModelFallbacks, []);
   return useModelFallbacksStore((state) => state.fallbacks);
 }
 
-/** A replaced choice as `ModelReplacedNotice` names it on this desktop. */
 export function modelReplacedNoticeFacts(
   facts: ModelFallbackNoticeFacts,
 ): Pick<
@@ -115,7 +95,6 @@ export function modelReplacedNoticeFacts(
       facts.inUseModel === null ? null : getModelDisplayName(facts.inUseModel),
     status: facts.status,
     localModel: isOllamaModel(facts.storedModel),
-    // A window showing a paired computer reads that computer's list.
     ...(readRemoteControlContext().mode === 'local'
       ? {}
       : { computerLabel: 'the connected computer' }),

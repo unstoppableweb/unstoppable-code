@@ -43,16 +43,6 @@ import { daemonHostPlatform } from './daemon-mcp-curated-route';
 import { isLapsedLease } from './daemon-memory-session';
 import { getDataDir, isSameDataRoot } from './paths';
 
-/**
- * Electron main's daemon route for `core.memory.orgFeedback.get` (CAN-9910).
- * core-daemon calls Canopy Cloud with its own provisioned Cloud account
- * custody (CAN-6997), pinned to the account main has signed in. Main never
- * calls the organization memory feedback GET endpoint in process: an
- * unselected host, latched or unreachable daemon, foreign data root, unadmitted
- * account, lost reply, lapsed lease, or post-dispatch cancellation fails closed
- * with a typed error. Windows included: Cloud only, no POSIX paths.
- */
-
 export const DAEMON_ORG_MEMORY_FEEDBACK_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -65,13 +55,7 @@ export const ORG_MEMORY_FEEDBACK_UNCONFIRMED_REASON =
   'outcome_unconfirmed' as const;
 
 const OP_ORG_MEMORY_FEEDBACK_GET = 'core.memory.orgFeedback.get' as const;
-// Per-attempt custody/eligibility reads and IPC round trip on top of the
-// Cloud retry budget.
 const ROUTE_DISPATCH_OVERHEAD_MS = 3_000;
-// The session deadline starts before the route awaits account admission, so
-// it must cover a slow but successful admission and then core-daemon's full
-// bounded Cloud GET retry window (shared constants, 3 x 4s + 2 x 5s max
-// Retry-After = 22s).
 export const ORG_MEMORY_FEEDBACK_ROUTE_TIMEOUT_MS =
   DAEMON_ACCOUNT_ADMISSION_TIMEOUT_MS +
   ORG_MEMORY_FEEDBACK_CLOUD_RETRY_BUDGET_MS +
@@ -123,24 +107,6 @@ function accountChangedError(): CanopyOperationError {
   });
 }
 
-function preDispatchCancelledError(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'cancelled',
-    message: 'The organization memory feedback lookup was cancelled.',
-    retry: { kind: 'same_request' },
-  });
-}
-
-function postDispatchCancelledError(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'cancelled',
-    message:
-      'The organization memory feedback lookup was cancelled before it could be confirmed.',
-    details: { reason: ORG_MEMORY_FEEDBACK_UNCONFIRMED_REASON },
-    retry: { kind: 'same_request' },
-  });
-}
-
 function postDispatchUnconfirmedError(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'unavailable',
@@ -167,28 +133,6 @@ function isDeadlineExceededRefusal(error: unknown): boolean {
   return payload?.kind === 'deadline_exceeded';
 }
 
-function raceSignal<T>(
-  work: Promise<T>,
-  signal: AbortSignal | undefined,
-  onAbortError: () => CanopyOperationError = preDispatchCancelledError,
-): Promise<T> {
-  if (!signal) return work;
-  if (signal.aborted) return Promise.reject(onAbortError());
-  let onAbort: (() => void) | undefined;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = (): void => reject(onAbortError());
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-  return Promise.race([work, aborted]).finally(() => {
-    if (onAbort) signal.removeEventListener('abort', onAbort);
-  });
-}
-
-// Created on first use, so importing the route opens nothing. Uses the
-// handover-aware route-session helper so a desktop relaunch against a
-// surviving daemon reattaches to a proven peer connection instead of staying
-// stuck on an ordinary handshake, and passes a stable route owner signal to
-// connections.get() so per-call AbortSignals never leak listeners.
 let routeSessions: ElectronDaemonRouteSessions<ElectronDaemonClient> | null =
   null;
 const sessions = (): ElectronDaemonRouteSessions<ElectronDaemonClient> =>
@@ -229,8 +173,6 @@ async function resolveSignedInAccount(): Promise<SignedInAccountState> {
   let keyFromWarmCache = entry !== null;
 
   if (peekCanopyCloudAccountId() === undefined) {
-    // One status-preserving read so accountId and apiKey always come from the
-    // same stored entry, even when a deferred migration leaves cache cold.
     const result = await readCanopyCloudAccountWithStatus().catch(() => null);
     if (!result || result.status !== 'ok') {
       throw unavailableError();
@@ -259,14 +201,12 @@ async function resolveSignedInAccount(): Promise<SignedInAccountState> {
 async function admit(
   session: ElectronDaemonClient,
   accountId: string,
-  signal: AbortSignal | undefined,
 ): Promise<void> {
   const route = getDaemonDomainRoute<CloudAccountDaemonRoute>(
     DAEMON_DOMAIN_IDS.cloudAccount,
   );
   if (!route) throw unavailableError();
-  const admitted = await raceSignal(route.admissionIdentity(session), signal);
-  if (signal?.aborted) throw preDispatchCancelledError();
+  const admitted = await route.admissionIdentity(session);
   if (session.signal.aborted) throw unavailableError();
   if (admitted === accountId) return;
   if (admitted) throw accountChangedError();
@@ -281,22 +221,10 @@ async function admit(
   throw unavailableError();
 }
 
-export interface GetOrgMemoryFeedbackInDaemonOptions {
-  readonly signal?: AbortSignal;
-}
-
 export async function getOrgMemoryFeedbackInDaemon(
   request: OrgMemoryFeedbackQuery,
-  options?: GetOrgMemoryFeedbackInDaemonOptions,
 ): Promise<OrgMemoryFeedbackQueryResponse> {
-  const callerSignal = options?.signal;
-  if (callerSignal?.aborted) throw preDispatchCancelledError();
-
-  // Resolve confirmed sign-out or guest before checking daemon health/platform
-  // so an offline or latched daemon never turns an ordinary signed-out lookup
-  // into an unavailable error or IPC defect.
-  const signedIn = await raceSignal(resolveSignedInAccount(), callerSignal);
-  if (callerSignal?.aborted) throw preDispatchCancelledError();
+  const signedIn = await resolveSignedInAccount();
   if (signedIn.kind === 'signed_out') {
     return EMPTY_FEEDBACK;
   }
@@ -330,13 +258,6 @@ export async function getOrgMemoryFeedbackInDaemon(
   const runInSession = sessions().run(
     OP_ORG_MEMORY_FEEDBACK_GET,
     async (session, callOptions) => {
-      if (callerSignal?.aborted) {
-        preDispatchError = preDispatchCancelledError();
-        throw preDispatchError;
-      }
-
-      // Refresh warm-cache key snapshot right before admission if it warmed
-      // since resolveSignedInAccount().
       const beforeAdmit = peekCanopyCloudAccount();
       if (beforeAdmit !== null) {
         if (savedKey !== undefined && beforeAdmit.apiKey !== savedKey) {
@@ -348,25 +269,17 @@ export async function getOrgMemoryFeedbackInDaemon(
       }
 
       try {
-        await admit(session, expectedCloudAccountId, callerSignal);
+        await admit(session, expectedCloudAccountId);
       } catch (error) {
         if (error instanceof CanopyOperationError) {
           preDispatchError = error;
         }
         throw error;
       }
-      if (callerSignal?.aborted) {
-        preDispatchError = preDispatchCancelledError();
-        throw preDispatchError;
-      }
       if (moved() || replaced()) {
         preDispatchError = accountChangedError();
         throw preDispatchError;
       }
-
-      const callSignal = callerSignal
-        ? AbortSignal.any([callOptions.signal, session.signal, callerSignal])
-        : AbortSignal.any([callOptions.signal, session.signal]);
 
       dispatched = true;
       try {
@@ -378,17 +291,13 @@ export async function getOrgMemoryFeedbackInDaemon(
             factId: request.factId,
           },
           {
-            signal: callSignal,
+            signal: AbortSignal.any([callOptions.signal, session.signal]),
             metadata: {
               ...callOptions.metadata,
               expectedCloudAccountId,
             },
           },
         );
-        if (callerSignal?.aborted) {
-          postDispatchError = postDispatchCancelledError();
-          throw postDispatchError;
-        }
         if (moved() || replaced()) {
           postDispatchError = accountChangedError();
           throw postDispatchError;
@@ -396,10 +305,6 @@ export async function getOrgMemoryFeedbackInDaemon(
         return result;
       } catch (error) {
         if (postDispatchError !== undefined) throw postDispatchError;
-        if (callerSignal?.aborted) {
-          postDispatchError = postDispatchCancelledError();
-          throw postDispatchError;
-        }
         if (moved() || replaced()) {
           postDispatchError = accountChangedError();
           throw postDispatchError;
@@ -413,9 +318,6 @@ export async function getOrgMemoryFeedbackInDaemon(
           isDeadlineExceededRefusal(error)
         ) {
           postDispatchError = postDispatchUnconfirmedError();
-          // Throw the unavailable unconfirmed error on deadline_exceeded so
-          // routeSessions does not wait out the full write-rename fence for a
-          // read-only Cloud query.
           throw isDeadlineExceededRefusal(error) ? postDispatchError : error;
         }
         if (error instanceof CanopyClientError) {
@@ -433,18 +335,14 @@ export async function getOrgMemoryFeedbackInDaemon(
   );
 
   try {
-    return await raceSignal(runInSession, callerSignal, () =>
-      dispatched ? postDispatchCancelledError() : preDispatchCancelledError(),
-    );
+    return await runInSession;
   } catch (error) {
     if (postDispatchError !== undefined) throw postDispatchError;
     if (dispatched) {
-      if (callerSignal?.aborted) throw postDispatchCancelledError();
       if (moved() || replaced()) throw accountChangedError();
       if (daemonAnswerError !== undefined) throw daemonAnswerError;
       throw postDispatchUnconfirmedError();
     }
-    if (callerSignal?.aborted) throw preDispatchCancelledError();
     if (preDispatchError !== undefined) throw preDispatchError;
     throw error;
   }

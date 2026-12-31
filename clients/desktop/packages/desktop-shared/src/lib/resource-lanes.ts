@@ -39,7 +39,6 @@ export interface LaneState<T> {
   version: LaneVersion;
 }
 
-/** Hosts own composition; a lane never borrows another lane's authorization. */
 export class LanePartitioned<T> {
   private readonly states = new Map<string, LaneState<T>>();
 
@@ -94,7 +93,6 @@ export interface ResourceLanePage<T> {
   nextCursor: string | null;
 }
 
-/** Compose fetched lane pages in their deterministic input order. */
 export function composeLanePages<T>(
   pages: ResourceLanePage<T>[],
   limit: number,

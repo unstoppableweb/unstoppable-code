@@ -17,26 +17,13 @@ import {
   type GatewayCatalogStore,
 } from './service';
 
-// ---------------------------------------------------------------------------
-// `core.model.gatewayCatalog.*` (CAN-9909): the core daemon owns the AI
-// Gateway model catalog refresh and is the desktop's one writer of the
-// shared catalog cache. Electron main follows the events and applies each
-// catalog to its registry; it never fetches or writes the cache itself.
-// ---------------------------------------------------------------------------
-
 export interface CoreModelGatewayCatalogModuleOptions {
-  /**
-   * The shared `<data>/.cache/model-catalog/ai-gateway-v1.json` on the
-   * build's public, credential-free catalog route. Null when the build has
-   * no Cloud endpoint: the state is `unconfigured` and nothing is fetched.
-   */
   readonly store: GatewayCatalogStore | null;
   readonly now?: () => number;
 }
 
 export interface CoreModelGatewayCatalogModule {
   readonly module: RuntimeModule;
-  /** Test seam: the service, created on first use. */
   peekService(): GatewayCatalogService | undefined;
 }
 
@@ -74,34 +61,20 @@ export function createCoreModelGatewayCatalogModule(
     for (const listener of Array.from(listeners)) {
       try {
         listener(next);
-      } catch {
-        // A failing stream listener must never block sibling subscribers.
-      }
+      } catch {}
     }
   };
 
-  /**
-   * The refresh lives only while main follows the stream: once the last
-   * stream closes (Desktop quit or stopped), the in-flight fetch is aborted
-   * and no timer is left, so a daemon another client keeps alive never
-   * contacts a previous origin (CAN-9905).
-   */
   const stopUnlessFollowed = (): void => {
     if (listeners.size > 0) return;
     service?.dispose();
     service = undefined;
   };
 
-  /**
-   * The service starts on the first call from main (the grant holder), so a
-   * daemon no desktop asked about the catalog never fetches it.
-   */
   const ensureStarted = async (
     expected: CoreModelGatewayCatalogSource | null,
   ): Promise<GatewayCatalogService | undefined> => {
     if (!options.store || stopped) return;
-    // A development desktop can attach to a daemon from a previous run.
-    // The caller can veto this build's endpoint, never choose another.
     if (
       !expected ||
       expected.serverOrigin !== source?.serverOrigin ||
@@ -163,7 +136,6 @@ export function createCoreModelGatewayCatalogModule(
         'core.model.gatewayCatalog.retry': async ({ expectedSource }) => {
           const currentService = await ensureStarted(expectedSource);
           await currentService?.retry();
-          // The answer leaves the catalog out; main reads `get` if it needs it.
           const current = state();
           stopUnlessFollowed();
           return {

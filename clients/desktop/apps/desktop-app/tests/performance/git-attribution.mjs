@@ -200,8 +200,6 @@ function taskEpochMs(mark) {
     : null;
 }
 
-/** Recorded task windows on the host wall clock. A task without both renderer
- * marks has no window. */
 function scenarioTaskWindows(tasks) {
   if (!Array.isArray(tasks)) return [];
   return tasks
@@ -218,9 +216,6 @@ function scenarioTaskWindows(tasks) {
     );
 }
 
-/** Launches grouped by the recorded task whose window encloses their start
- * (the latest-starting one when windows overlap). This is time overlap only;
- * it does not show that the task caused the launch. */
 function byScenarioTask(records, tasks) {
   const windows = scenarioTaskWindows(tasks);
   const windowStats = new Map();
@@ -256,8 +251,6 @@ function byScenarioTask(records, tasks) {
   });
 }
 
-/** `main` when Electron main launched the shim, `other` for any other parent,
- * and `unknown` when the log or the run lacks a parent PID. */
 function byLauncher(records, mainPid) {
   const knownMainPid =
     Number.isInteger(mainPid) && mainPid > 0 ? String(mainPid) : null;
@@ -315,12 +308,7 @@ function timeline(records) {
   };
 }
 
-/** Summarizes a wrapper log. `tasks` are the scenario's recorded tasks and
- * `mainPid` the Electron main process ID; both are optional. Start rows carry
- * an optional trailing parent PID; logs written before it still parse. */
 export function summarizeGitAttributionLog(text, { tasks, mainPid } = {}) {
-  // Every start row is its own record; an end row completes the latest open
-  // start with its PID, so a reused PID never replaces an earlier launch.
   const records = [];
   const openByPid = new Map();
   for (const line of text.split('\n')) {
@@ -373,10 +361,6 @@ export function summarizeGitAttributionLog(text, { tasks, mainPid } = {}) {
   };
 }
 
-/** The command-family parse, log rows and exit propagation the zsh and bash
- * shims share. `timeFormat` and `timeValue` print the current wall-clock time
- * in epoch seconds without a subshell. The start row's trailing column is the
- * shim's parent PID. */
 function shimBody(timeFormat, timeValue) {
   return `source_name="\${CANOPY_GIT_REQUEST_SOURCE:-untagged}"
 request_id="\${CANOPY_GIT_REQUEST_ID:-unset}"
@@ -420,7 +404,6 @@ zmodload zsh/datetime
 ${shimBody('%.6f', '"$EPOCHREALTIME"')}`;
 }
 
-// Bash 5 formats $EPOCHREALTIME with the locale's decimal separator.
 function bashShim() {
   return `#!/usr/bin/env bash
 ${shimBody('%s', '"${EPOCHREALTIME/,/.}"')}`;
@@ -434,9 +417,7 @@ function findExecutableOnPath(name, pathValue) {
       if (!statSync(candidate).isFile()) continue;
       accessSync(candidate, constants.X_OK);
       return candidate;
-    } catch {
-      // Not present or not executable here; keep searching.
-    }
+    } catch {}
   }
   return null;
 }
@@ -455,9 +436,6 @@ function readBashMajorVersion(env) {
   }
 }
 
-/** The wrapper and real Git for this host: zsh and `/usr/bin/git` on macOS,
- * bash 5 and the first `git` on `PATH` on Linux. Other platforms refuse.
- * `host` lets tests substitute the platform, environment and bash probe. */
 export function resolveGitAttributionHost({
   platform = process.platform,
   env = process.env,
@@ -503,7 +481,6 @@ export function prepareGitAttributionCapture(userDataDir, host) {
       CANOPY_PERFORMANCE_GIT_ATTRIBUTION_LOG: logPath,
       CANOPY_PERFORMANCE_REAL_GIT: realGitPath,
     },
-    /** `tasks` and `mainPid` enable `byScenarioTask` and `byLauncher`. */
     summarize: ({ tasks, mainPid } = {}) =>
       summarizeGitAttributionLog(
         existsSync(logPath) ? readFileSync(logPath, 'utf8') : '',

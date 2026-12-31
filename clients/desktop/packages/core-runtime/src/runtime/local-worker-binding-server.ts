@@ -36,37 +36,19 @@ import {
 
 export interface ServeLocalWorkerBindingOptions {
   readonly dispatcher: CanopyDispatcher;
-  /** The worker dispatcher's maps; the dispatcher exposes only its queries. */
   readonly definitions: WorkerBindingDefinitions;
   readonly boundOperations?: () => ReturnType<typeof bindOperations>;
-  /** The trusted owning core every request runs as; grants are checked here too. */
   readonly caller: CanopyCallerDescriptor;
-  /** The worker end of the binding. */
   readonly connection: WorkerBindingConnection;
-  /**
-   * The worker's executor receipts, recorded by its wrapped instruction
-   * handlers. Without them every receipt lookup answers that nothing arrived.
-   */
   readonly receipts?: WorkerExecutorReceipts;
 }
 
-/** The worker half of a local worker binding. */
 export interface LocalWorkerBindingServer {
-  /** Aborts once the binding has stopped; the reason is the typed error. */
   readonly signal: AbortSignal;
-  /**
-   * Resolves once every query dispatch in flight now has returned (CAN-9912).
-   * A drained query's dispatch returns only after its handler settles.
-   */
   queriesSettled(): Promise<void>;
   close(error?: CanopyOperationError): void;
 }
 
-/**
- * Serves worker queries, instructions and streams to the core end of
- * `connection`, on the worker dispatcher, as the trusted owning core.
- * Cancellation and receipt lookups arrive as binding-private messages.
- */
 export function serveLocalWorkerBinding({
   dispatcher,
   definitions,
@@ -92,11 +74,8 @@ export function serveLocalWorkerBinding({
     if (closed) return;
     closed = true;
     connection.signal.removeEventListener('abort', disconnected);
-    // Served calls abort here, not through a per-call AbortSignal.any.
     served.forEach((controller) => controller.abort());
     for (const resume of replyWaiters.splice(0)) resume();
-    // Published first: a linked core half stops with this error, not with
-    // the bare disconnect a synchronous close would show it.
     stopped.abort(error);
     connection.close(error.payload);
   };
@@ -113,8 +92,6 @@ export function serveLocalWorkerBinding({
     if (closed) return;
     try {
       await connection.send(response).catch((error: unknown) => {
-        // Refused before a byte was written, such as too large to send: the
-        // call fails on its own and the binding stays open.
         if (
           connection.signal.aborted ||
           !('id' in response) ||
@@ -137,7 +114,6 @@ export function serveLocalWorkerBinding({
       else replySends -= 1;
     }
   };
-  // Frames skip the reply waiters: one send in flight per open stream.
   const pumpStream = async (
     { id, method }: CanopyJsonRpcRequest,
     handle: CanopyStreamHandle<unknown, unknown>,
@@ -147,7 +123,6 @@ export function serveLocalWorkerBinding({
     for await (const frame of handle.frames) {
       if (closed) return;
       if (frame.kind === 'end') {
-        // Freed before the end crosses: the core reuses the slot on receipt.
         served.delete(id);
         return connection.send({
           jsonrpc: '2.0',
@@ -178,10 +153,6 @@ export function serveLocalWorkerBinding({
         delivered = frame.cursor;
         continue;
       }
-      // Refused before a byte was written, such as larger than the core
-      // joins: only this stream ends, with the typed error (CAN-5684), at
-      // the position before the refused item, where the core's stream ends
-      // too (CAN-5696).
       served.delete(id);
       handle.close();
       return connection.send({
@@ -254,7 +225,6 @@ export function serveLocalWorkerBinding({
       await sendReply(reply);
       await pumpStream(request, handle);
     } finally {
-      // Still served: the pump stopped before the end, so stop the stream too.
       if (served.delete(id)) handle.close();
     }
   };
@@ -332,7 +302,6 @@ export function serveLocalWorkerBinding({
       active -= 1;
       served.delete(id);
     }
-    // A peer can read the reply before send resolves under write backpressure.
     await sendReply(response);
   };
   const cancelServed = (notification: CanopyJsonRpcNotification): void => {
@@ -349,7 +318,6 @@ export function serveLocalWorkerBinding({
       (typeof requestId !== 'string' && typeof requestId !== 'number')
     )
       throw new Error('Unexpected worker binding notification');
-    // A cancel that crossed its reply finds nothing left to stop.
     served.get(requestId)?.abort();
   };
   const read = async (): Promise<void> => {
@@ -370,7 +338,6 @@ export function serveLocalWorkerBinding({
         served.has(message.id)
       )
         throw new Error('Worker request capacity exceeded');
-      // Registered before serving so a cancel right behind the request is kept.
       const controller = new AbortController();
       served.set(message.id, controller);
       active += 1;

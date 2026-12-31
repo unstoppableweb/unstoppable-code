@@ -61,7 +61,6 @@ function hasTimingData(
   return startedAt !== undefined || completedAt !== undefined;
 }
 
-/** Identity used only while an inline step has no resolved step. */
 const UNRESOLVED_STEP_LOG = {
   executionId: '',
   jobId: '',
@@ -96,13 +95,8 @@ function InlineStepDetail({
   const recoveryCount = resolved?.stepResult?.recovery_count;
   const recovery = recoveryCount ?? 0;
   const logFilePath = resolved?.stepResult?.log_file;
-  // Only a settled step is terminal. Pending, paused, and not-yet-started
-  // steps are not: their direct move to a settled state must still produce
-  // the terminal edge that triggers the final authoritative read.
   const isStepSettled = isTerminalStepStatus(resolved?.stepResult?.status);
 
-  // Live runs read and follow the log through one shared interest; the
-  // archived transport is a separate one-shot read.
   const liveLog = useStepLogInterest({
     identity:
       jobId !== undefined && stepId !== undefined && attempt !== undefined
@@ -131,7 +125,6 @@ function InlineStepDetail({
   );
 
   if (!resolved) return <></>;
-  // CAN-10162 R5: a step a Bot's mode stopped waits on the person.
   const stepBlock =
     resolved.stepResult?.status === 'failure'
       ? parseBotModeStepBlock(resolved.stepResult.bot_mode_block)
@@ -232,9 +225,6 @@ function InlineStepDetail({
   );
 }
 
-/**
- * Compact matrix summary for the inline nested-execution job list.
- */
 function InlineMatrixJobSummary({
   state,
   jobId,
@@ -292,7 +282,6 @@ function InlineMatrixJobSummary({
   );
 }
 
-/** What a nested inline child inherits from the detail that renders it. */
 export interface PipelineInlineChildContext {
   owner: PipelineDetailOwner | null;
   detailEnabled: boolean;
@@ -345,11 +334,6 @@ function ChildPipelineToggle({
   );
 }
 
-/**
- * One nested child run rendered inline under its parent step. The archived
- * source is threaded through, so an archived child reads its state and logs
- * through the archive transport like its parent.
- */
 export function ChildPipelineExpansion({
   childExecutionId,
   childContext,
@@ -372,21 +356,12 @@ export function ChildPipelineExpansion({
 
 export interface PipelineExecutionInlineDetailProps {
   executionId: string;
-  /** Lease owner; inline children inherit their parent detail's owner. */
   owner: PipelineDetailOwner | null;
-  /** Visibility gate for the lease and log interests. Defaults to true. */
   detailEnabled?: boolean;
   archivedSource?: ArchivedPipelineSource;
-  /** Opens a terminal-mode step's worker. */
   onViewWorker?: (workerId: string) => void;
 }
 
-/**
- * The inline accordion for a child run nested under its parent's step: one
- * card per job with attempts and steps, each step expanding to its log. It
- * holds its own lease (under the parent's owner) and never reports current UI
- * state; the parent detail does.
- */
 export function PipelineExecutionInlineDetail({
   executionId,
   owner,
@@ -429,8 +404,6 @@ export function PipelineExecutionInlineDetail({
     setSelectedStep(null);
   }, [executionId]);
 
-  // Follow the current attempt of the expanded step as retries and
-  // iterations advance.
   useEffect(() => {
     if (!state || !selectedStep || selectedStep.source !== 'current') {
       return;
@@ -745,11 +718,6 @@ export function PipelineExecutionInlineDetail({
   );
 }
 
-/**
- * A step row's error label: a step a Bot's mode stopped says so (Needs
- * approval, or Stopped when there is nothing to approve); any other failure,
- * or a block that doesn't parse, stays an error.
- */
 function StepErrorLabel({
   stepResult,
 }: {

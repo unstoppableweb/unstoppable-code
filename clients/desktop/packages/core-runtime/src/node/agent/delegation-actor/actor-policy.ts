@@ -1,9 +1,3 @@
-/**
- * CAN-9909 B2a: a delegation broker actor's lifetime owner and
- * generation-store policy, lifted unchanged from Electron main's actor
- * (`apps/desktop-app/src/main/agents/delegation/service.ts`), which imports
- * them from here, so the core-daemon's broker actor host (B2b) shares them.
- */
 import {
   DELEGATION_STORAGE_RECORD_LIMIT,
   MAX_MANAGED_DELEGATION_LIFETIME_LIMIT,
@@ -33,7 +27,6 @@ export type ManagedDelegationLifetimeLimitResult =
       readonly reason: 'at_cap' | 'no_increase' | 'unavailable';
     };
 
-/** Host policy construction. The shipped singleton never overrides the measured cap. */
 export class ManagedDelegationLifetimeService {
   private setting: unknown;
   readonly cap: number;
@@ -90,7 +83,6 @@ export class ManagedDelegationLifetimeOwner {
     }
   }
 
-  /** core-daemon reported an uncertain baseline write; fence until re-read. */
   markUncertain(): void {
     this.unavailable = 'uncertain';
   }
@@ -133,7 +125,6 @@ export class ManagedDelegationLifetimeOwner {
   private async extendCommittedBaseline(): Promise<ManagedDelegationLifetimeLimitResult> {
     if (this.retired || !this.active() || this.unavailable)
       return { ok: false, reason: 'unavailable' };
-    // Confirm inside the single owner queue before counting or checking eligibility.
     await this.initialize();
     if (this.retired || !this.active() || this.unavailable)
       return { ok: false, reason: 'unavailable' };
@@ -169,29 +160,19 @@ export class ManagedDelegationLifetimeOwner {
     let confirmed: number | undefined;
     try {
       confirmed = await readDelegationLifetimeBaseline(this.storage);
-    } catch {
-      // Admission stays fenced until a confirmed actor is constructed afresh.
-    }
-    // The re-read decides: the new value confirms the write, the old restores it.
+    } catch {}
     if (confirmed === retained) return extended();
     if (confirmed === this.baseline) this.unavailable = undefined;
     return { ok: false, reason: 'unavailable' };
   }
 }
 
-/** A scope's chat-storage format, as `ChatStateV2Repository.generationStoreReadiness` reports it. */
 export interface DelegationGenerationStoreReadiness {
   readonly formatVersion: 1 | 2 | 3 | 4;
   readonly enableFormat4: boolean;
   readonly promotes: boolean;
 }
 
-/**
- * Where a record's generations are stored: a v3 record always streams; any
- * other streams once its scope is on format 4, stays legacy while format 4
- * is off or its scope will not promote, and is refused while a promotion is
- * due or the readiness read fails.
- */
 export function createDelegationGenerationStore(
   readiness: (scope: {
     readonly projectId: string;

@@ -19,23 +19,15 @@ import {
   type WorktreeDiscardRequest,
   type WorktreeDiscardResult,
 } from '@canopy/desktop-shared/types';
-import {
-  describeProjectDeletionDiscardThroughDaemon,
-  describeWorktreeDiscardThroughDaemon,
-} from '../lib/daemon-worktree-discard-route';
+import { describeWorktreeDiscardThroughDaemon } from '../lib/daemon-worktree-discard-route';
+import { describeProjectDeletion } from '../lib/managed-folder-confirmation';
 import { assertWritableScope } from '../lib/read-only-scope';
 import { validateId } from '../lib/validation';
 import { withDiscardRecoveryDiagnosis } from '../lib/worktree-discard';
 import { discardWorktreeFromInterface } from '../lib/worktree-discard-interface';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { registerIpcHandler } from './register';
 
-/**
- * Grant only this reviewed mutation, for an archive recovery reviewer: the
- * local desktop user or a paired controller through the remote-control bridge
- * (CAN-7444). The caller's own principal is kept, so a controller's action
- * stays attributed to its `remote-device:<id>`. The renderer relay, agents,
- * MCP, the remote core session and hosted chat callers stay refused.
- */
 function recoveryWriteCaller(
   caller: CanopyCallerDescriptor,
 ): CanopyCallerDescriptor {
@@ -46,11 +38,6 @@ function recoveryWriteCaller(
   return { ...caller, grants: ['core.worktree.write'] };
 }
 
-/**
- * CAN-5334: the user-only worktree discard. Both channels are kind-agnostic
- * (the project kind comes from its configuration) and resolve typed refusals
- * instead of throwing them. Shared-container viewer scopes refuse first.
- */
 export function registerWorktreeDiscardHandlers(runtime: {
   dispatcher: DesktopCanopyDispatcher;
   resolveCaller: DesktopIpcCallerResolver;
@@ -138,15 +125,18 @@ export function registerWorktreeDiscardHandlers(runtime: {
   registerIpcHandler(
     IPC_CHANNELS.worktreeDiscard,
     async (
-      _event,
+      event,
       request: WorktreeDiscardRequest,
     ): Promise<WorktreeDiscardResult> => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
       validateId(request.projectId, 'projectId');
       assertWritableScope(request.projectId);
       validateId(request.worktreeId, 'worktreeId');
       if (typeof request.confirmation !== 'string' || !request.confirmation)
         throw new Error('A worktree discard requires its confirmation.');
+      assertCanRemove?.();
       return discardWorktreeFromInterface({
+        ...(assertCanRemove && { assertCanRemove }),
         workspaceId: request.projectId,
         worktreeId: request.worktreeId,
         confirmation: request.confirmation,
@@ -158,7 +148,6 @@ export function registerWorktreeDiscardHandlers(runtime: {
     },
   );
 
-  // CAN-5337 / CAN-9912: read-only on core-daemon; each item is discarded through the channel above.
   registerIpcHandler(
     IPC_CHANNELS.workspaceDeleteDiscardDescribe,
     async (
@@ -168,10 +157,10 @@ export function registerWorktreeDiscardHandlers(runtime: {
       validateId(request.workspaceId, 'workspaceId');
       assertWritableScope(request.workspaceId);
       return request.retainedArchives === true
-        ? describeProjectDeletionDiscardThroughDaemon(request.workspaceId, {
+        ? describeProjectDeletion(request.workspaceId, {
             retainedArchives: true,
           })
-        : describeProjectDeletionDiscardThroughDaemon(request.workspaceId);
+        : describeProjectDeletion(request.workspaceId);
     },
   );
 }

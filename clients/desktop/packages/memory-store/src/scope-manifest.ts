@@ -24,14 +24,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/*
- * `manifest.json` of a device-local scope. Version 2 carries the scope's
- * incarnation and document revision, which every document write advances
- * under the scope lock, and the oldest writer format allowed to change the
- * scope. A build that predates version 2 rewrites it to version 1; the next
- * write here backfills again under a new incarnation.
- */
-
 export const LOCAL_MEMORY_READ_ONLY_MESSAGE = `These memories were saved by a newer version of ${BRAND.displayName}. Update ${BRAND.displayName} to change them.`;
 
 export class LocalMemoryScopeReadOnlyError extends Error {
@@ -42,10 +34,8 @@ export class LocalMemoryScopeReadOnlyError extends Error {
 }
 
 type ManifestState =
-  /** No manifest, version 1, or one this build cannot parse. */
   | { kind: 'legacy'; raw: Record<string, unknown> }
   | { kind: 'current'; manifest: MemoryManifestFile }
-  /** A later version: kept as written; its own `minWriterFormat` gates writes. */
   | { kind: 'newer'; raw: Record<string, unknown> };
 
 async function readManifestState(scopeDir: string): Promise<ManifestState> {
@@ -73,10 +63,6 @@ async function readManifestState(scopeDir: string): Promise<ManifestState> {
     : { kind: 'legacy', raw };
 }
 
-/**
- * Fails closed: a manifest naming a `minWriterFormat` this build cannot
- * read as a number, or above its own format, makes the scope read-only.
- */
 function isWritable(state: ManifestState): boolean {
   if (state.kind === 'current') {
     return state.manifest.minWriterFormat <= MEMORY_LOCAL_FORMAT_VERSION;
@@ -95,10 +81,6 @@ function isWritable(state: ManifestState): boolean {
   );
 }
 
-/**
- * Whether an existing scope this build may write still needs its backfill,
- * so a reader about to hand out revisions of its files can run it first.
- */
 export async function memoryScopeNeedsBackfill(
   scopeDir: string,
 ): Promise<boolean> {
@@ -127,10 +109,10 @@ async function writeManifest(
 async function backfillAndWriteManifest(
   scopeDir: string,
   state: Exclude<ManifestState, { kind: 'newer' }>,
+  phase: 'full' | 'inbox-only' = 'full',
 ): Promise<void> {
-  const { complete } = await backfillMemoryScope(scopeDir);
+  const { complete } = await backfillMemoryScope(scopeDir, phase);
   const now = new Date().toISOString();
-  // An incomplete backfill leaves `backfilledAt` null: the next write retries.
   const backfilledAt = complete ? now : null;
   const manifest: MemoryManifestFile =
     state.kind === 'current'
@@ -149,12 +131,35 @@ async function backfillAndWriteManifest(
   await writeManifest(scopeDir, manifest);
 }
 
-/**
- * Readies a scope for a write: refuses a read-only scope with
- * {@link LocalMemoryScopeReadOnlyError}, removes the temp files of writes a
- * crash cut short, and backfills a scope this build has not yet given a
- * version 2 manifest. Callers hold the scope lock.
- */
+async function admitScopeWrite(scopeDir: string): Promise<ManifestState> {
+  await ensureOwnerOnlyDir(scopeDir, { trustedScopeRoot: scopeDir });
+  const state = await readManifestState(scopeDir);
+  if (!isWritable(state)) throw new LocalMemoryScopeReadOnlyError();
+  await sweepAbandonedMemoryWrites(scopeDir);
+  return state;
+}
+
+export async function prepareMemoryScopeForRebuild(
+  scopeDir: string,
+): Promise<(hasImportLedger: boolean) => Promise<void>> {
+  await admitScopeWrite(scopeDir);
+  return async (hasImportLedger) => {
+    const state = await readManifestState(scopeDir);
+    if (!isWritable(state)) throw new LocalMemoryScopeReadOnlyError();
+    if (
+      state.kind === 'legacy' ||
+      (state.kind === 'current' && state.manifest.backfilledAt === null)
+    ) {
+      await backfillAndWriteManifest(
+        scopeDir,
+        state,
+        hasImportLedger ? 'inbox-only' : 'full',
+      );
+    }
+    await advanceMemoryScopeRevision(scopeDir);
+  };
+}
+
 export async function prepareMemoryScopeForWrite(
   scopeDir: string,
   shouldContinue?: MemoryWriteAdmission,
@@ -164,20 +169,12 @@ export async function prepareMemoryScopeForWrite(
       prepareMemoryScopeForWrite(scopeDir),
     );
   }
-  await ensureOwnerOnlyDir(scopeDir, { trustedScopeRoot: scopeDir });
-  const state = await readManifestState(scopeDir);
-  if (!isWritable(state)) throw new LocalMemoryScopeReadOnlyError();
-  await sweepAbandonedMemoryWrites(scopeDir);
+  const state = await admitScopeWrite(scopeDir);
   if (state.kind === 'newer') return;
   if (state.kind === 'current' && state.manifest.backfilledAt !== null) return;
   await backfillAndWriteManifest(scopeDir, state);
 }
 
-/**
- * Gives a new account replica its version 2 manifest, bound to its account
- * and cloud scope. A replica starts empty, so there is nothing to backfill.
- * Keeps a manifest that is already there. Callers hold the scope lock.
- */
 export async function createReplicaManifest(
   scopeDir: string,
   binding: NonNullable<MemoryManifestFile['binding']>,
@@ -199,12 +196,6 @@ export async function createReplicaManifest(
   await writeManifest(scopeDir, manifest);
 }
 
-/**
- * Names the cloud scope an account replica's manifest is bound to again,
- * after the cloud keyed that scope to another project (design §21.6, §22).
- * A manifest this build may not write is left as it is. Callers hold the
- * scope lock.
- */
 export async function rebindReplicaManifest(
   scopeDir: string,
   binding: NonNullable<MemoryManifestFile['binding']>,
@@ -219,10 +210,6 @@ export async function rebindReplicaManifest(
   );
 }
 
-/**
- * The scope's document revision as an opaque token: equal tokens mean no
- * document write happened in between, in any process.
- */
 export async function readMemoryScopeRevision(
   scopeDir: string,
 ): Promise<string> {
@@ -236,7 +223,6 @@ export async function readMemoryScopeRevision(
   return `legacy:${randomUUID()}`;
 }
 
-/** Advances the scope's document revision. Callers hold the scope lock. */
 export async function advanceMemoryScopeRevision(
   scopeDir: string,
   shouldContinue?: MemoryWriteAdmission,
@@ -248,7 +234,6 @@ export async function advanceMemoryScopeRevision(
   }
   let state = await readManifestState(scopeDir);
   if (state.kind === 'legacy') {
-    // An older build rewrote the manifest since this lock was taken.
     await prepareMemoryScopeForWrite(scopeDir);
     state = await readManifestState(scopeDir);
   }

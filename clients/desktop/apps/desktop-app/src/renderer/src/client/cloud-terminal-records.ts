@@ -5,7 +5,6 @@ import type {
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 
 const STORAGE_KEY = 'canopy.webCoreTerminalRecords.v1';
-/** Records kept; the least recently saved drop first. */
 const STORED_RECORD_LIMIT = 64;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -41,7 +40,6 @@ function readRecords(storage: Storage): DurableTerminalRecord[] {
     if (!Array.isArray(parsed)) return [];
     return parsed.flatMap((value) => terminalRecordOf(value) ?? []);
   } catch (error) {
-    // Unreadable records: each bound tab then shows as ended, with restart.
     reportClientAppError(error);
     return [];
   }
@@ -57,15 +55,10 @@ function writeRecords(
       JSON.stringify(records.slice(-STORED_RECORD_LIMIT)),
     );
   } catch (error) {
-    // Storage full or unavailable: the terminals still work for this page.
     reportClientAppError(error);
   }
 }
 
-/**
- * This window's cloud terminal records (CAN-6939), beside the panel layouts
- * that bind them (`panel-layout-storage.ts`). They hold no credentials.
- */
 export function createCloudTerminalRecordStore(
   storage: Storage = window.localStorage,
 ): DurableTerminalRecordStore {

@@ -1,21 +1,27 @@
 import type { JSX } from 'react';
+import { settingsRouteToPath } from '@canopy/protocol/settings';
+import { openAuthenticatedCloudPage } from '@/lib/openAuthenticatedCloudPage';
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
-import { APP_ADVISOR_BOT_ID } from '@canopy/protocol/chat-targets';
+import { BOTS_EXPERIMENT_ID } from '@canopy/protocol/experiments';
+import { useLabsExperimentEnabled } from '@/stores/labsExperimentsStore';
+import {
+  APP_ADVISOR_BOT_ID,
+  botIdForProjectId,
+} from '@canopy/protocol/chat-targets';
+import { useOrchestratorArchive } from './AppAdvisorSidebarEntries';
 import { WorktreeActivityProvider } from '@canopy/ui-app';
 import { useOrchestratorName } from '@canopy/ui-app/orchestrator/OrchestratorName';
 import { OrchestratorGlyph } from '@canopy/ui-app/orchestrator/OrchestratorGlyph';
-import {
-  ActivityActionRow,
-  ActivityCardItem,
-  BotGlyph,
-} from '@canopy/ui-shared/components';
+import { ActivityActionRow, BotGlyph } from '@canopy/ui-shared/components';
 import {
   AppAdvisorIcon,
   ArchiveBoxIcon,
-  SettingsIcon,
 } from '@canopy/ui-shared/icons/AppIcons';
-import { REPLAY_MASK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
-import { DesktopBotModeControl } from '@/components/bots/DesktopBotModeControl';
+
+import { BotActivityHeader } from '@canopy/ui-app/bots/work';
+import { DesktopBotWorkProvider } from '@/components/bots/DesktopBotWork';
+import { BotShareDialogHost } from '@/components/bots/share/BotShareDialogHost';
+import { useBotShareDialogStore } from '@/stores/botShareDialogStore';
 import { useActiveCustomBot } from '@/components/bots/useBotWorkspace';
 import { ArchivedChatsControl } from '@/components/chat/ArchivedChatsControl';
 import {
@@ -32,12 +38,37 @@ import { localPlatform } from '@/lib/local-platform';
 import { useArchivedContainersStore } from '@/stores/archivedContainersStore';
 import { appAdvisorTitlebarCornerWidthCss } from './AppAdvisorTitlebarCorner';
 
+function openBotAccountSettings(): void {
+  openAuthenticatedCloudPage(
+    settingsRouteToPath({ scope: 'account', page: 'account' }),
+  );
+}
+
+export function AppAdvisorTitlebarSpacer({
+  reserveCorner,
+}: {
+  reserveCorner: boolean;
+}): JSX.Element {
+  return (
+    <div
+      className="electron-drag shrink-0 self-stretch"
+      data-testid="page-titlebar-spacer"
+      style={{
+        width: reserveCorner
+          ? appAdvisorTitlebarCornerWidthCss(
+              shouldReserveSidebarTrafficLightRegion(localPlatform()),
+            )
+          : 0,
+      }}
+    />
+  );
+}
+
 interface AppAdvisorPanelGridProps extends PanelGridSurfaceProps {
   reserveCorner: boolean;
   onOpenSettings: () => void;
 }
 
-/** The live chat renderer owns the grid and all actions scoped to its current entry. */
 export function AppAdvisorPanelGrid({
   reserveCorner,
   onOpenSettings,
@@ -45,75 +76,77 @@ export function AppAdvisorPanelGrid({
 }: AppAdvisorPanelGridProps): JSX.Element {
   const { projectId, worktreeId } = grid;
   const bot = useActiveCustomBot();
+  const botsOn = useLabsExperimentEnabled(BOTS_EXPERIMENT_ID);
   const orchestratorName = useOrchestratorName();
   const name = bot?.name ?? orchestratorName;
   const scope = { projectId, worktreeId };
+  const archive = useOrchestratorArchive(projectId, worktreeId);
+  const botId = botIdForProjectId(projectId) ?? APP_ADVISOR_BOT_ID;
+  const header = (
+    <BotActivityHeader
+      testIdPrefix="app-advisor-dock"
+      name={name}
+      glyph={
+        bot ? (
+          <BotGlyph value={bot.glyph} sidebarBotId={botId} size="xs" />
+        ) : (
+          <OrchestratorGlyph
+            size="xs"
+            fallback={<AppAdvisorIcon size={16} />}
+          />
+        )
+      }
+      {...(bot
+        ? {
+            onShare: (): void => {
+              useBotShareDialogStore.getState().open(bot.botId);
+            },
+          }
+        : {})}
+      settingsLabel={
+        bot || botsOn ? 'Bot settings' : ORCHESTRATOR_LABEL + ' settings'
+      }
+      onSettings={onOpenSettings}
+    />
+  );
   return (
-    <WorktreeActivityProvider
-      worktreeId={worktreeId}
-      location="Local"
-      branch=""
-      folder={
-        <ActivityCardItem
-          icon={
-            bot ? (
-              <BotGlyph value={bot.glyph} size="xs" />
-            ) : (
-              <OrchestratorGlyph
-                size="xs"
-                fallback={<AppAdvisorIcon size={16} />}
-              />
-            )
-          }
-          label={<span className={REPLAY_MASK_CLASS}>{name}</span>}
+    <DesktopBotWorkProvider key={botId} botId={botId} projectId={projectId}>
+      {(work) => (
+        <WorktreeActivityProvider
+          worktreeId={worktreeId}
+          location="Local"
+          branch=""
+          botActivity={{
+            header,
+            ...(work ? { work } : {}),
+          }}
           actions={
-            <DesktopBotModeControl
-              botId={bot?.botId ?? APP_ADVISOR_BOT_ID}
-              botName={name}
-            />
+            <>
+              <OpenDropdown {...scope} card />
+              <TerminalActivityAction {...scope} />
+              <ArchivedChatsControl scope={scope} />
+              {archive?.action}
+              <ActivityActionRow
+                icon={<ArchiveBoxIcon />}
+                label="Archived and deleted"
+                testId="app-advisor-dock-archived"
+                onClick={() =>
+                  useArchivedContainersStore.getState().openOverview(projectId)
+                }
+              />
+            </>
           }
-        />
-      }
-      actions={
-        <>
-          <OpenDropdown {...scope} card />
-          <TerminalActivityAction {...scope} />
-          <ArchivedChatsControl scope={scope} />
-          <ActivityActionRow
-            icon={<ArchiveBoxIcon />}
-            label="Archived and deleted"
-            testId="app-advisor-dock-archived"
-            onClick={() =>
-              useArchivedContainersStore.getState().openOverview(projectId)
-            }
-          />
-          <ActivityActionRow
-            icon={<SettingsIcon />}
-            label={bot ? 'Bot settings' : `${ORCHESTRATOR_LABEL} settings`}
-            testId="app-advisor-dock-settings"
-            onClick={onOpenSettings}
-          />
-        </>
-      }
-    >
-      <WorkspaceLayoutControls
-        {...scope}
-        leading={
-          <div
-            className="electron-drag shrink-0 self-stretch"
-            data-testid="page-titlebar-spacer"
-            style={{
-              width: reserveCorner
-                ? appAdvisorTitlebarCornerWidthCss(
-                    shouldReserveSidebarTrafficLightRegion(localPlatform()),
-                  )
-                : 0,
-            }}
-          />
-        }
-      >
-        <PanelGridSurface {...grid} />
-      </WorkspaceLayoutControls>
-    </WorktreeActivityProvider>
+        >
+          <WorkspaceLayoutControls
+            {...scope}
+            leading={<AppAdvisorTitlebarSpacer reserveCorner={reserveCorner} />}
+          >
+            <PanelGridSurface {...grid} />
+          </WorkspaceLayoutControls>
+          {archive?.dialog}
+          {bot && <BotShareDialogHost openAccount={openBotAccountSettings} />}
+        </WorktreeActivityProvider>
+      )}
+    </DesktopBotWorkProvider>
   );
 }

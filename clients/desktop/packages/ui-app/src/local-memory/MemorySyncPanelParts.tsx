@@ -47,7 +47,6 @@ import {
   memorySyncStatusLine,
 } from './memory-sync-copy';
 
-/** Memory sync's state, kept current while mounted; null until it loads. */
 export function useMemorySyncState(
   sync: LocalMemorySyncClient | undefined,
 ): LocalMemorySyncState | null {
@@ -64,7 +63,6 @@ export function useMemorySyncState(
         if (current) setState(next);
       })
       .catch((error: unknown) => {
-        // Pushes still arrive through the watch below; nothing shows.
         if (current)
           recordSurfacedError({
             chokePoint: 'notice',
@@ -83,16 +81,11 @@ export function useMemorySyncState(
   return state;
 }
 
-/**
- * The Memory panel's sync view as its host's assistant context sees it:
- * which view is open and how many conflicts wait, never memory names.
- */
 export interface MemorySyncPanelUiState {
   readonly view: 'conflicts' | 'history';
   readonly conflicts: number;
 }
 
-/** The user scope is syncing (or tried to): history and conflicts apply. */
 export function memorySyncActive(state: LocalMemorySyncState | null): boolean {
   return (
     state?.availability === 'available' &&
@@ -104,14 +97,12 @@ export function memorySyncActive(state: LocalMemorySyncState | null): boolean {
 
 export const MEMORY_SYNC_MARKDOWN_CLASS = `flex min-w-0 flex-col gap-2 text-xs fg-primary wrap-anywhere ${REPLAY_BLOCK_CLASS} [&_li]:my-0 [&_ol]:my-0 [&_ol]:list-decimal [&_ol]:pl-4 [&_p]:my-0 [&_pre]:my-0 [&_pre]:overflow-auto [&_ul]:my-0 [&_ul]:list-disc [&_ul]:pl-4`;
 
-/** The line under the search: how sync stands, and edits merged on their own. */
 export function MemorySyncStatusRow({
   state,
   prefix,
   onReviewConflicts,
 }: {
   readonly state: LocalMemorySyncState | null;
-  /** Names the scope when the panel also lists a project's memories. */
   readonly prefix?: string;
   readonly onReviewConflicts: () => void;
 }): JSX.Element | null {
@@ -140,13 +131,6 @@ export function MemorySyncStatusRow({
   );
 }
 
-/**
- * A linked project's memories in the Memory panel (design §22): the switch
- * that keeps them on this computer, and the review when this computer holds
- * memories the cloud has not merged yet. The project's own settings decide
- * where its memories live while Private memory is on, so the switch is then
- * read-only and says so.
- */
 export function MemoryProjectSyncRow({
   memory,
   saving,
@@ -251,13 +235,6 @@ function VersionBlock({
   );
 }
 
-/**
- * The merged edits view (design §13.2): memories changed on this computer
- * and another at once. Each resolved itself (every computer uses the version
- * that synced first, and this computer's edit goes to the next consolidation
- * as a note), so nothing here is required: the person may read the kept
- * copy, restore it, or dismiss the entry.
- */
 export function MemorySyncConflictsView({
   sync,
   state,
@@ -270,6 +247,7 @@ export function MemorySyncConflictsView({
   readonly onBack: () => void;
 }): JSX.Element {
   const conflicts = state?.user?.conflicts ?? [];
+  const accountId = state?.accountId ?? null;
   const [path, setPath] = useState<string | null>(null);
   const [conflict, setConflict] = useState<LocalMemorySyncConflict | null>(
     null,
@@ -309,7 +287,7 @@ export function MemorySyncConflictsView({
       if (open === null) return;
       setBusy(action);
       try {
-        const result = await sync.settleConflict(open, action);
+        const result = await sync.settleConflict(open, action, accountId);
         if (!result.ok) {
           notify({
             message: memorySyncFailureText(result.code),
@@ -330,7 +308,7 @@ export function MemorySyncConflictsView({
         setBusy(null);
       }
     },
-    [sync, open, notify, onBack],
+    [sync, open, accountId, notify, onBack],
   );
 
   return (
@@ -452,17 +430,14 @@ export function MemorySyncConflictsView({
   );
 }
 
-/**
- * Sync history (design §14.1): every version of these memories the cloud
- * keeps, newest first, with what changed and where; any earlier version can
- * come back as a new one.
- */
 export function MemorySyncHistoryView({
   sync,
+  accountId,
   notify,
   onBack,
 }: {
   readonly sync: LocalMemorySyncClient;
+  readonly accountId: string | null;
   readonly notify: LocalMemoryNotify;
   readonly onBack: () => void;
 }): JSX.Element {
@@ -522,7 +497,7 @@ export function MemorySyncHistoryView({
     setRestoreError(null);
     setRestoreRecorded(false);
     try {
-      const result = await sync.restore(restoring.revision);
+      const result = await sync.restore(restoring.revision, accountId);
       if (!result.ok) {
         setRestoreError(memorySyncFailureText(result.code));
         return;
@@ -652,27 +627,16 @@ function countLabel(count: number, one: string, many: string): string {
   return count === 1 ? `1 ${one}` : `${count} ${many}`;
 }
 
-/**
- * What the review says about memories too large to sync as they are: their
- * content still goes up, as notes a later consolidation folds in, so the
- * sentence says where they went rather than asking for anything.
- */
 function tooLargeSentence(count: number): string {
   return count === 1
     ? '1 memory is too large to sync as it is, so it goes to the cloud as notes. The next consolidation folds it in.'
     : `${count} memories are too large to sync as they are, so they go to the cloud as notes. The next consolidation folds them in.`;
 }
 
-/**
- * The first-enable review as its host's assistant context sees it: its
- * progress and counts, never memory names or contents.
- */
 export interface MemorySyncReviewUiState {
   readonly phase: 'loading' | 'ready' | 'applying' | 'failed';
   readonly kind: 'upload' | 'merge' | 'keep' | null;
-  /** Loaded again because memories changed while it was open. */
   readonly reloadedAfterChange: boolean;
-  /** The last failure, as a code. */
   readonly failure: string | null;
   readonly documentsAfter: number;
   readonly notesSent: number;
@@ -680,11 +644,6 @@ export interface MemorySyncReviewUiState {
   readonly memoriesSkipped: number;
 }
 
-/*
- * What the first-enable review calls itself, by what it does. `keep` merges
- * nothing, so it names the one thing it changes: this computer starts
- * syncing with the memories the other computers already share.
- */
 const REVIEW_TITLE: Readonly<
   Record<LocalMemorySyncMergePreview['kind'], string>
 > = {
@@ -714,12 +673,6 @@ const APPLIED_MESSAGE: Readonly<
   keep: 'Syncing started. This computer now uses the same memories as your other computers.',
 };
 
-/**
- * What an apply that left memories behind says instead: syncing started, but
- * those memories stay here, so it never reads as a plain success. Both the
- * memories the cloud refused and the ones this computer could not send
- * count. The status line explains why each stayed.
- */
 function appliedMessage(
   kind: LocalMemorySyncMergePreview['kind'],
   keptHere: number,
@@ -781,12 +734,6 @@ function DocumentList({
   );
 }
 
-/**
- * The first-enable review (design §17): what the cloud holds, what this
- * computer holds, and the memories merging them leaves, before anything is
- * sent. Merging keeps the version before it in history. A `keep` review has
- * nothing of this computer's to merge, so it only starts syncing.
- */
 export function MemorySyncMergeReview({
   sync,
   notify,
@@ -796,10 +743,6 @@ export function MemorySyncMergeReview({
 }: {
   readonly sync: LocalMemorySyncClient;
   readonly notify: LocalMemoryNotify;
-  /**
-   * Reviews the cloud project this workspace is linked to; omitted, it
-   * reviews the memories saved for every project (design §22).
-   */
   readonly workspaceId?: string;
   readonly onClose: () => void;
   readonly onStateChange: (state: MemorySyncReviewUiState) => void;
@@ -813,7 +756,6 @@ export function MemorySyncMergeReview({
   const [selected, setSelected] = useState<string | null>(null);
   const error = failure === null ? null : memorySyncFailureText(failure);
 
-  // Another try already finished it: nothing is left to review.
   const finishedElsewhere = useCallback((): void => {
     notify({ message: 'Your memories are already syncing.' });
     onClose();

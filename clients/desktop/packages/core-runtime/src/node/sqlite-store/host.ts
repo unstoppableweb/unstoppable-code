@@ -58,7 +58,6 @@ export interface SqliteStoreHostOptions {
   readonly maxQueuedCalls?: number;
   readonly maxOpenDatabases?: number;
   readonly idleCloseMs?: number;
-  /** An idle worker always stops after idleStopMs milliseconds. */
   readonly idleStopMs?: number;
   readonly receiptRetentionMs?: number;
   readonly restartLimit?: number;

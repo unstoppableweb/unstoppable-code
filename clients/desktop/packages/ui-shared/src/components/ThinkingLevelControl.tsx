@@ -5,6 +5,7 @@ import {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type JSX,
@@ -39,23 +40,13 @@ export interface ThinkingLevelControlProps {
   value: ThinkingLevel | undefined;
   supportedLevels: readonly ThinkingLevel[];
   onChange: (next: ThinkingLevel | undefined) => void;
-  /**
-   * `select` variant only: fill the parent's width, so the thinking dropdown
-   * lines up with the ones in neighboring rows.
-   */
   selectFill?: boolean;
   variant?: 'cycle' | 'capsule' | 'select';
-  /**
-   * Hide the effort label while keeping the icon, dots, and capsule geometry.
-   * Space-constrained composer rails pass this as they narrow.
-   */
   compact?: boolean;
   disabled?: boolean;
   allowWorkspaceDefault?: boolean;
   testId?: string;
-  /** Override the cycle/capsule button's default accessible label. */
   ariaLabel?: string;
-  /** Preserve canonical `low` for editor surfaces that historically exposed it. */
   includeLow?: boolean;
 }
 
@@ -68,11 +59,6 @@ const ThinkingLevelProviderHintContext = createContext<string | undefined>(
   undefined,
 );
 
-/**
- * Supplies the host's provider discriminator without widening the shared
- * control's model-only props contract. The legacy/default branch uses the
- * Claude dot table; Codex hosts pass `providerHint="codex"`.
- */
 export function ThinkingLevelProviderHint({
   providerHint,
   children,
@@ -182,8 +168,6 @@ export function ThinkingLevelControl(
   ]);
 
   if (variant === 'select') {
-    // The shared Settings dropdown, so the effort menu matches the model
-    // menu beside it.
     const workspaceDefaultOption: readonly SettingsSelectOption[] =
       allowWorkspaceDefault
         ? [{ value: '', label: WORKSPACE_DEFAULT_LABEL }]
@@ -215,10 +199,6 @@ export function ThinkingLevelControl(
 
   const isWorkspaceDefault = value === undefined;
   const isActive = normalizedValue !== undefined && normalizedValue !== 'off';
-  // Off shows only the resting glyph; compact mode hides the effort label but
-  // preserves the same horizontal padding and target geometry as the other
-  // capsule controls. Whenever the label is hidden the tooltip names the
-  // current effort so the state stays legible.
   const labelVisible = !compact && (isActive || isWorkspaceDefault);
   const capsule = variant === 'capsule';
 
@@ -249,8 +229,6 @@ export function ThinkingLevelControl(
             includeLow={includeLow}
           />
         )}
-        {/* Folds with the row's compact switch and the off level; the
-            negative margin takes back the button's gap while folded. */}
         <FoldReveal
           open={labelVisible}
           className={capsule ? '-ml-1.5' : '-ml-1'}
@@ -268,21 +246,11 @@ export interface ThinkingLevelPickerProps {
   onChange: (next: ThinkingLevel | undefined) => void;
   disabled?: boolean;
   allowWorkspaceDefault?: boolean;
-  /** Preserve canonical `low` for surfaces that historically exposed it. */
   includeLow?: boolean;
-  /**
-   * Lines the menu's right edge up with this element (the composer box), as
-   * the permission and model menus do, while it still opens above the trigger.
-   */
   menuAlignRef?: RefObject<HTMLElement | null>;
   testId?: string;
 }
 
-/**
- * Effort as a dropdown: the level's name and a chevron on the trigger, and
- * the model's levels in a menu with a check on the current one. The
- * alternative to the cycling capsule, for rows that read as a set of pickers.
- */
 export function ThinkingLevelPicker({
   value,
   supportedLevels,
@@ -337,6 +305,7 @@ export function ThinkingLevelPicker({
           ? { alignRef: menuAlignRef, gap: COMPOSER_ROW_MENU_GAP }
           : {})}
         placement="top-right"
+        motion="none"
         aria-label="Effort options"
         data-testid={testId ? `${testId}-menu` : undefined}
         className="w-44"
@@ -383,57 +352,69 @@ export interface ThinkingLevelPanelPickerProps {
   supportedLevels: readonly ThinkingLevel[];
   onChange: (next: ThinkingLevel | undefined) => void;
   disabled?: boolean;
-  /** Hosts that can clear a sticky override opt in; desktop keeps its existing panel. */
   allowWorkspaceDefault?: boolean;
-  /** Inheritance is separate from the resolved level displayed by the host. */
   workspaceDefaultSelected?: boolean;
-  /** Invalidates previews when the host switches model or draft scope. */
   selectionKey?: string;
-  /** A model may offer speed without exposing any effort levels. */
   speedOnly?: boolean;
-  /** Preserve canonical `low` for surfaces that historically exposed it. */
   includeLow?: boolean;
-  /**
-   * The chat's fast mode, when its model offers it: the panel carries its
-   * switch, and the trigger leads with the bolt while it is on. `ultra` marks
-   * the on state as Ultra fast, which turns the bolt the special purple; the
-   * host owns the cycle, so `onToggle` selects whichever speed comes next.
-   */
   fastMode?: {
     on: boolean;
     ultra?: boolean;
     disabled?: boolean;
+    note?: {
+      text: string;
+      checking: boolean;
+      onCheckAgain: () => void;
+    };
     onToggle: () => void;
   };
-  /** Lines the panel's right edge up with this element (the composer box). */
   menuAlignRef?: RefObject<HTMLElement | null>;
-  /**
-   * Which edge the panel lines up with, of `menuAlignRef` or else of the
-   * trigger itself; `right` by default.
-   */
   menuAlignEdge?: 'left' | 'right';
-  /** Horizontal shift of the panel, in pixels (negative is left). */
   menuAlignOffset?: number;
-  /**
-   * Where the scale starts: `off` (thinking off, the composer's usual
-   * floor) or `low` (thinking always on; Low replaces Off).
-   */
   lowestLevel?: 'off' | 'low';
-  /**
-   * Lets the trigger shrink with its row, truncating the level's name,
-   * instead of holding its full width.
-   */
   allowTriggerShrink?: boolean;
-  /** Leaves the trigger's chevron off: the level's name alone. */
   hideTriggerChevron?: boolean;
   testId?: string;
 }
 
-/**
- * Effort as a panel: the trigger names the level, and opens a panel headed by
- * the level, with fast mode as a toggle in its top-right corner, over a slider
- * across the model's levels.
- */
+function SpeedNote({
+  text,
+  checking,
+  onCheckAgain,
+  returnFocusRef,
+  testId,
+}: {
+  text: string;
+  checking: boolean;
+  onCheckAgain: () => void;
+  returnFocusRef: RefObject<HTMLButtonElement | null>;
+  testId: string | undefined;
+}): JSX.Element {
+  const checkRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const check = checkRef.current;
+    return (): void => {
+      if (check !== null && check.ownerDocument.activeElement === check)
+        returnFocusRef.current?.focus();
+    };
+  }, [returnFocusRef]);
+  return (
+    <p className="text-xs text-pretty fg-secondary" data-testid={testId}>
+      <span role="status">{text}</span>{' '}
+      <Button
+        ref={checkRef}
+        variant="link"
+        aria-disabled={checking}
+        onClick={(): void => {
+          if (!checking) onCheckAgain();
+        }}
+      >
+        {checking ? 'Checking…' : 'Check again'}
+      </Button>
+    </p>
+  );
+}
+
 export function ThinkingLevelPanelPicker({
   value,
   supportedLevels,
@@ -455,8 +436,8 @@ export function ThinkingLevelPanelPicker({
 }: ThinkingLevelPanelPickerProps): JSX.Element {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const speedButtonRef = useRef<HTMLButtonElement>(null);
   const panelId = useId();
-  // Starting at Low keeps the model's Low and drops Off.
   const lowFloor = lowestLevel === 'low';
   const keepsLow = includeLow || lowFloor;
   const ordinary = thinkingControlLevels(supportedLevels, keepsLow);
@@ -466,8 +447,6 @@ export function ThinkingLevelPanelPicker({
   const current = value === 'low' && !keepsLow ? 'medium' : value;
   const persistent = current === 'persistent';
   const showPersistent = supportedLevels.includes('persistent') || persistent;
-  // Keep the slider at the last ordinary choice. Clicking any stop, including
-  // the same one, exits Persistent. A reopened chat may have no prior choice.
   const [previous, setPrevious] = useState<{
     key?: string;
     level: StandardThinkingLevel;
@@ -479,8 +458,6 @@ export function ThinkingLevelPanelPicker({
       : levels.includes('high')
         ? 'high'
         : levels[0];
-  // A drag previews its level in the panel; the chat's setting, and the
-  // trigger under the composer, change only when it lands.
   const [draft, setDraft] = useState<StandardThinkingLevel | null>(null);
   const shown = draft ?? (current === 'persistent' ? standard : current);
   const index = shown === undefined ? -1 : levels.indexOf(shown);
@@ -527,7 +504,6 @@ export function ThinkingLevelPanelPicker({
       {...(testId ? { dataTestId: `${testId}-slider` } : {})}
     />
   );
-  // Ultra fast is fast mode at its top speed, set apart by the special hue.
   const ultraFast = fastMode?.on === true && fastMode.ultra === true;
   const fastModeName = ultraFast ? 'Ultra fast mode' : 'Fast mode';
   return (
@@ -556,23 +532,12 @@ export function ThinkingLevelPanelPicker({
           data-thinking-level={current ?? 'default'}
         >
           {fastMode ? (
-            // The bolt's slot opens and closes with fast mode, so the trigger
-            // (and the model picker beside it) resizes smoothly, while the
-            // bolt itself fades and scales from its centre rather than being
-            // clipped by the moving edge. The trigger keeps its 12px
-            // label-first inset; open, the slot takes 2px back so the glyph
-            // sits at a glyph trigger's 10px. Its -mr-1 takes back the
-            // trigger's 4px gap while closed; open, the 22px slot (16px glyph,
-            // 6px after) plus that gap less the margin leaves 6px to the label.
             <span
               aria-hidden="true"
               className={`relative -mr-1 inline-flex h-4 shrink-0 transition-[width,margin] duration-200 ease-out motion-reduce:transition-none ${
                 fastMode.on ? '-ml-0.5 w-5.5' : 'ml-0 w-0'
               }`}
             >
-              {/* The model picker's glyph ink and ink height: the filled bolt
-                  spans nearly its whole grid, so it draws at 14px in the 16px
-                  slot, its stroke scaled to the composer's weight. */}
               <span
                 data-testid={testId ? `${testId}-speed-bolt` : undefined}
                 className={`absolute left-0 top-0 inline-flex h-4 w-4 items-center justify-center transition-[opacity,scale] duration-200 ease-out motion-reduce:transition-none ${
@@ -601,8 +566,6 @@ export function ThinkingLevelPanelPicker({
         open={open}
         onOpenChange={setOpen}
         anchorRef={triggerRef}
-        // 4px over the row, whether it spans to the composer's edge or opens
-        // over its own trigger.
         {...(menuAlignRef ? { alignRef: menuAlignRef } : {})}
         gap={COMPOSER_ROW_MENU_GAP}
         {...(menuAlignOffset !== undefined
@@ -610,11 +573,11 @@ export function ThinkingLevelPanelPicker({
           : {})}
         placement={menuAlignEdge === 'left' ? 'top-left' : 'top-right'}
         interaction="manual"
+        motion="none"
         trapFocus
         padding="readout"
         aria-label={speedOnly ? 'Speed' : 'Effort'}
         data-testid={testId ? `${testId}-panel` : undefined}
-        // No text selection: a slider drag must not select the heading.
         className={
           showPersistent && !speedOnly ? 'w-72 select-none' : 'w-55 select-none'
         }
@@ -633,7 +596,6 @@ export function ThinkingLevelPanelPicker({
               </span>
             </div>
             {fastMode ? (
-              // The corner toggle follows the selected speed tier.
               <Tooltip
                 label={`${fastModeName}: ${(ultraFast
                   ? ULTRA_FAST_DESCRIPTION
@@ -642,11 +604,11 @@ export function ThinkingLevelPanelPicker({
                 delay="long"
               >
                 <Button
+                  ref={speedButtonRef}
                   variant="ghost"
                   size="sm"
                   iconOnly
                   iconShape="nested"
-                  // 8px from the top and right edges of a panel padded 12px.
                   className="-my-1 -mr-1"
                   ink={ultraFast ? 'special' : 'default'}
                   aria-pressed={fastMode.on}
@@ -667,9 +629,13 @@ export function ThinkingLevelPanelPicker({
               </Tooltip>
             ) : null}
           </div>
-          {/* The heading names the level; the slider needs no scale. It
-                sits 4px low so the track (not the taller thumb) keeps the
-                panel's 12px inset at the bottom, as at the sides. */}
+          {fastMode?.note ? (
+            <SpeedNote
+              {...fastMode.note}
+              returnFocusRef={speedButtonRef}
+              testId={testId ? `${testId}-speed-note` : undefined}
+            />
+          ) : null}
           {speedOnly ? null : showPersistent ? (
             <div className="flex items-center gap-2">
               <div className="min-w-0 flex-1">{slider}</div>

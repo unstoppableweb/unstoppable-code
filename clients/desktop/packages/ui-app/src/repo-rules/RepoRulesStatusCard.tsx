@@ -18,15 +18,8 @@ import { Surface } from '@canopy/ui-shared/components';
 
 export interface RepoRulesStatusCardProps {
   readonly workspaceId: string;
-  /** Opens the review for this workspace. */
   readonly onReview: () => void;
-  /** Change it to reload the saved setting, e.g. after the review closes. */
   readonly refreshToken?: number;
-  /**
-   * `card` frames the setting on its own. `row` is one settings row, for a
-   * page that groups its rows in one box: label and status leading, the
-   * actions trailing.
-   */
   readonly surface?: 'card' | 'row';
 }
 
@@ -62,14 +55,6 @@ function statusSentence(
   return `On. New chats use this project's Cursor rules${except}. Chats already running keep the instructions they started with.`;
 }
 
-/**
- * Saved Cursor rules setting for one workspace (CAN-2053), for Project
- * Settings. Shows the saved policy first and never scans the repository, so
- * turning rules off works even when the checkout is unavailable. For enabled
- * rules it then asks `repoRules.check` which repositories new chats can't
- * read, and says why (CAN-6368). Renders nothing on a host without
- * `repoRulesImport`.
- */
 export function RepoRulesStatusCard(
   props: RepoRulesStatusCardProps,
 ): JSX.Element {
@@ -105,8 +90,6 @@ function RepoRulesStatusCardBody({
         if (generation.current !== current) return;
         setState({ kind: 'ready', status });
         if (!status.enabled) return;
-        // The status line and Turn off are already shown; a slow or failed
-        // check only leaves the rules shown as on.
         client
           .query('repoRules.check', { workspaceId })
           .then((check) => {
@@ -146,7 +129,6 @@ function RepoRulesStatusCardBody({
             ? cause.message
             : "Couldn't turn off Cursor rules.",
         );
-        // A failed turn-off may still be saved (outcomeUnknown); show what is.
         setReload((count) => count + 1);
       });
   };

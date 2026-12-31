@@ -12,6 +12,7 @@
 //   cursor → CursorLogo
 //   hermesAgent → HermesLogo
 //   ibmBob → IbmBobLogo
+//   jira → JiraLogo
 //   linear → LinearLogo
 //   linkedin → LinkedInLogo
 //   litellm → LiteLLMLogo
@@ -24,7 +25,24 @@
 //   slack → SlackLogo
 import React, { type JSX } from 'react';
 import { AppIconBase, type AppIconBaseProps } from './AppIconBase';
-import { IconMergeQueue, IconShimmer } from './CanopyGlyphs';
+import {
+  IconMergeQueue,
+  IconOtherProviders,
+  IconProjectGit,
+  IconProjectMemory,
+  IconResourceAgent,
+  IconResourceAppProcesses,
+  IconResourceBackgroundTab,
+  IconResourceBrowser,
+  IconResourceGpu,
+  IconResourceGraph,
+  IconResourceMain,
+  IconResourceRenderer,
+  IconResourceService,
+  IconResourceTerminal,
+  IconResourceUtility,
+  IconShimmer,
+} from './CanopyGlyphs';
 
 /** Every generated glyph accepts the shared base props. */
 export type AppGlyph = React.ComponentType<AppIconBaseProps>;
@@ -5211,4 +5229,21 @@ export const IconZai: AppGlyph = LobehubZaiInset2;
 export const IconZap: AppGlyph = LucideZap;
 export const IconZapFilled: AppGlyph = LucideZapFill1;
 
-export { IconMergeQueue, IconShimmer };
+export {
+  IconMergeQueue,
+  IconOtherProviders,
+  IconProjectGit,
+  IconProjectMemory,
+  IconResourceAgent,
+  IconResourceAppProcesses,
+  IconResourceBackgroundTab,
+  IconResourceBrowser,
+  IconResourceGpu,
+  IconResourceGraph,
+  IconResourceMain,
+  IconResourceRenderer,
+  IconResourceService,
+  IconResourceTerminal,
+  IconResourceUtility,
+  IconShimmer,
+};

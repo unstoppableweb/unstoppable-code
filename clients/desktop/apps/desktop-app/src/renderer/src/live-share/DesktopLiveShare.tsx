@@ -12,7 +12,6 @@ import {
   useLiveShareViewerStore,
 } from './live-share-viewer-store';
 
-/** The sidebar's "Shared with you" (CAN-10120); renders nothing when empty. */
 export function DesktopLiveShareSharedWithYou(): JSX.Element | null {
   useEffect(() => startLiveShareViewer(), []);
   const rows = useLiveShareViewerStore((state) => state.rows);
@@ -36,18 +35,10 @@ export function DesktopLiveShareSharedWithYou(): JSX.Element | null {
   );
 }
 
-/**
- * The open live share, in the window's own frame (D22), until the person
- * closes it or opens something else (`lib/mainContentCoverLeave.ts`). It
- * replaces the page in the content area: App hides the pages under it and
- * makes them inert while it shows (CAN-10474).
- */
 export function DesktopLiveShareViewer(): JSX.Element | null {
   const openGrantId = useLiveShareViewerStore((state) => state.openGrantId);
   if (openGrantId === null) return null;
   return (
-    // No z-index: the pages it replaces are hidden, not under it. Sized by
-    // the content area's card, not the window (`page` is min-h-screen).
     <Surface
       variant="app-pane"
       className="absolute inset-0 flex"

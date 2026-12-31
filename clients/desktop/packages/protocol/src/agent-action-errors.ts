@@ -1,8 +1,3 @@
-/**
- * Closed enum of error codes returned from agent action dispatches.
- * Consumers must use these exact strings — ad-hoc error code strings break
- * cross-layer recovery logic.
- */
 export type AgentActionErrorCode =
   | 'invalid_payload'
   | 'invalid_target'
@@ -29,5 +24,4 @@ export type AgentActionErrorCode =
   | 'unsupported_filter'
   | 'scan_budget_exceeded'
   | 'unknown_bot'
-  /** A managed delegation child's grant does not allow the action. */
   | 'policy_blocked';

@@ -28,6 +28,8 @@ export {
   type BotApprovalLineButton,
   type BotApprovalLineContent,
   type BotApprovalLineProps,
+  type BotApprovalLineUploadContent,
+  type BotApprovalLineUploadForm,
 } from './BotApprovalLine';
 export {
   BOT_PROPOSAL_CARD_LABELS,
@@ -39,6 +41,7 @@ export {
   type BotProposalCardSource,
 } from './bot-proposal-card-model';
 export { readBotProposalToolCall } from './bot-proposal-tool-call';
+export { readBotDecisionOpenToolCall } from './bot-decision-tool-call';
 export {
   deriveRoutineChangeLineModel,
   readRoutineChangeToolCall,

@@ -11,21 +11,8 @@ import { runInDaemonHeldPluginMutation } from '../plugins/plugin-mutation-queue'
 import { installedItemDeleteScope } from './installed-item-admission';
 import type { InstalledItemRecord } from './installed-item-status-service';
 
-/*
- * CAN-9911 L5: main's answers to the core daemon's installed-item host
- * requests. Each kind is one narrow effect (or read) the daemon's uninstall
- * asks for; it calls main's existing function unchanged, under the call's
- * admission main registered (`validatorFor`) and inside the plugin
- * change slot the daemon holds for the whole uninstall
- * (`runInDaemonHeldPluginMutation`). Only the daemon raises these: the
- * stream and its answer need `INSTALLED_ITEM_HOST_GRANT`, which no window,
- * relay or Remote Control holds. Credentials never cross: a failure is
- * reported as allowlisted tokens and fixed facts.
- */
-
 type Callback = (callback: InstalledItemHostCallback) => Promise<void>;
 
-/** A failure's allowlisted tokens; never a stack, path or file contents. */
 export function installedItemHostFailure(
   error: unknown,
   facts: {
@@ -38,8 +25,6 @@ export function installedItemHostFailure(
   const code = 'code' in object ? object.code : undefined;
   const classification = readErrorClassification(error);
   const payload = 'payload' in object ? object.payload : undefined;
-  // The service's outage, or a device MCP write it doesn't offer this app
-  // (CAN-10242 W2b): both carry their repair step, shown as they are.
   const outage =
     typeof payload === 'object' &&
     payload !== null &&
@@ -70,7 +55,6 @@ export function installedItemHostFailure(
   };
 }
 
-/** One record as the daemon's inventory schema reads it, no credentials. */
 function hostRecord(record: InstalledItemRecord): InstalledItemHostRecord {
   const connection = record.accountConnection;
   const codex = record.codex;
@@ -130,12 +114,6 @@ function hostRecord(record: InstalledItemRecord): InstalledItemHostRecord {
   };
 }
 
-/**
- * The validateCurrent one request's effect runs under: the admission main
- * registered for the call (C1), on main's own context and counters. An
- * unknown or finished call refuses. Without a fence the effect runs
- * unchecked, as main's unadmitted calls did.
- */
 function validatorFor(
   fence: Extract<InstalledItemHostRequestBody, { fence?: unknown }>['fence'],
 ): (() => Promise<void>) | undefined {
@@ -157,6 +135,9 @@ async function answer(
       const read = request.read;
       switch (read.mode) {
         case 'list': {
+          const { assertSavedChatsCanFollow } =
+            await import('../plugins/saved-chat-selections');
+          await assertSavedChatsCanFollow();
           const { readInstalledItemRecords } =
             await import('./installed-item-service');
           const inventory: {
@@ -192,12 +173,6 @@ async function answer(
           );
           return { records: records.map(hostRecord), ...inventory };
         }
-        case 'assertSkillAbsent': {
-          const { assertInstalledSkillAbsent } =
-            await import('./installed-item-service');
-          await assertInstalledSkillAbsent(read.ref, read.scope);
-          return null;
-        }
         case 'pluginRefs': {
           const { listInstalledPluginRefs } =
             await import('./installed-item-service');
@@ -215,7 +190,6 @@ async function answer(
       break;
     }
     case 'skillRemove': {
-      // TODO(CAN-7733): the skill store stays main's to call.
       const { removeSkillForContext } = await import('../skills/skill-service');
       const outcome = await removeSkillForContext(
         request.ref.sourceId,
@@ -227,7 +201,6 @@ async function answer(
       return null;
     }
     case 'accountMcpRemove': {
-      // TODO(CAN-9055): the account connection route stays main's.
       const { accountMcpConnectionsEditable } =
         await import('../canopy-cloud/mcp-connections');
       if (!(await accountMcpConnectionsEditable()))
@@ -243,29 +216,32 @@ async function answer(
       return null;
     }
     case 'codexPluginUninstall': {
-      // The Codex facet went on the daemon's checked writer (I3); main
-      // keeps the cleanup its catalog and selections need.
       const validateCurrent = validatorFor(request.fence);
       const {
         removeInstalledPluginCache,
         pruneSelectionRefsForInstalledItem,
         refreshInstalledPluginCatalog,
       } = await import('../plugins/plugin-service');
+      const { pruneInstalledItemSelections } =
+        await import('../plugins/saved-chat-selections');
       await removeInstalledPluginCache(
         request.target.marketplaceId,
         request.target.pluginName,
         validateCurrent,
       );
       for (const ref of request.pruneRefs)
-        await pruneSelectionRefsForInstalledItem(ref, {
-          strictWorkspaceDiscovery: false,
+        await pruneInstalledItemSelections(ref, {
           ...(validateCurrent && { validateCurrent }),
+          pruneOthers: () =>
+            pruneSelectionRefsForInstalledItem(ref, {
+              strictWorkspaceDiscovery: false,
+              ...(validateCurrent && { validateCurrent }),
+            }),
         });
       await refreshInstalledPluginCatalog(request.target.marketplaceId);
       return null;
     }
     case 'deviceMcpUninstall': {
-      // TODO(CAN-10242): main keeps the server lease and the sign-ins.
       const { uninstallInstalledDeviceMcpServer } =
         await import('../ipc/mcp-servers');
       const validateCurrent = validatorFor(request.fence);
@@ -287,18 +263,22 @@ async function answer(
       return null;
     }
     case 'selectionPrune': {
-      // TODO(CAN-9908): saved selections stay main's to write.
       const { pruneSelectionRefsForInstalledItem } =
         await import('../plugins/plugin-service');
+      const { pruneInstalledItemSelections } =
+        await import('../plugins/saved-chat-selections');
       const validateCurrent = validatorFor(request.fence);
-      await pruneSelectionRefsForInstalledItem(request.ref, {
-        strictWorkspaceDiscovery: request.strictWorkspaceDiscovery,
+      await pruneInstalledItemSelections(request.ref, {
         ...(validateCurrent && { validateCurrent }),
+        pruneOthers: () =>
+          pruneSelectionRefsForInstalledItem(request.ref, {
+            strictWorkspaceDiscovery: request.strictWorkspaceDiscovery,
+            ...(validateCurrent && { validateCurrent }),
+          }),
       });
       return null;
     }
     case 'deviceMcpRecovery': {
-      // TODO(CAN-10242): each mode in main's lease; custody stays main's.
       const removal = await import('../ipc/mcp-servers');
       const validateCurrent = validatorFor(request.fence);
       const recovery = request.recovery;
@@ -372,8 +352,6 @@ async function answer(
       break;
     }
     case 'collectionEffect': {
-      // TODO(CAN-9911 T02): the store's lock and resource-context
-      // authorization stay main's; the daemon writes what main decided.
       const effects = await import('./installed-item-service');
       const validateCurrent = validatorFor(request.fence);
       const effect = request.effect;
@@ -411,15 +389,10 @@ async function answer(
   throw new Error('This installed-item host request is not served here.');
 }
 
-/**
- * Answers one daemon host request, inside the plugin change slot the
- * daemon's uninstall holds. Never throws: a failure is the answer.
- */
 export async function respondToInstalledItemHostRequest(
   request: InstalledItemHostRequest,
   callback: Callback,
 ): Promise<InstalledItemHostResponse> {
-  // Only an agent's call (R2) or main's own repair (I4) re-runs an admission.
   if (
     request.request.kind === 'admissionCheck' &&
     request.initiator !== 'agent' &&

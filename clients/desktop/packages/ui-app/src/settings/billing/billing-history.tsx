@@ -1,20 +1,5 @@
 'use client';
 
-// ---------------------------------------------------------------------------
-// The personal Billing page's two lists, newest first.
-//
-// - Invoices (`account.billing.invoices`) are the record of what was paid:
-//   each row opens its invoice. They are their own section.
-// - Credit history (`account.billing.creditsLedger`) is what was added to and
-//   spent from the AI Credits balance, in credits. The History button beside
-//   the balance opens it in a small dialog, as a list of rows (what it was,
-//   the day under it, the credits at the end), not a table (Daniil,
-//   2026-11-26); it is read when the dialog opens.
-// - Payments are not listed on their own: every payment is on its invoice.
-// - Each list pages on its own with "Load more", and a list that fails to
-//   load shows one notice with Try again.
-// ---------------------------------------------------------------------------
-
 import {
   useCallback,
   useEffect,
@@ -72,7 +57,6 @@ const CREDIT_HISTORY_COPY: HistoryCopy = {
   loadMoreError: "Couldn't load more credit history.",
 };
 
-/** Plain rows the credit history's loading skeleton measures. */
 const SAMPLE_CREDIT_ROWS = [
   {
     id: 'sample-1',
@@ -116,7 +100,6 @@ interface SourcePage {
 interface SourceState {
   readonly status: 'loading' | 'ready' | 'error';
   readonly items: readonly HistoryItem[];
-  /** The next page's cursor; `null` once the source has no more. */
   readonly cursor: string | null;
 }
 
@@ -132,16 +115,11 @@ function timeOf(iso: string): number {
 }
 
 export interface BillingHistoryProps {
-  /** Bumped when the wallet changed (a purchase, "Check again"): reload. */
   readonly reloadSignal: number;
 }
 
 interface HistoryList {
   readonly state: SourceState;
-  /**
-   * The first page is being read: Load more waits for it, since the cursor
-   * on screen belongs to the rows that read replaces.
-   */
   readonly firstPagePending: boolean;
   readonly loadingMore: boolean;
   readonly loadMoreFailed: boolean;
@@ -149,7 +127,6 @@ interface HistoryList {
   readonly loadMore: () => void;
 }
 
-/** One source's rows, paged, reloaded when `reloadSignal` changes. */
 function useHistoryList(
   source: HistorySource,
   reloadSignal: number,
@@ -162,8 +139,6 @@ function useHistoryList(
   const [loadMoreFailed, setLoadMoreFailed] = useState(false);
   const generationRef = useRef(0);
   const [firstPagePending, setFirstPagePending] = useState(true);
-  // The generation whose first page answered last: the one the rows and
-  // cursor on screen belong to.
   const [settledGeneration, setSettledGeneration] = useState(0);
 
   const readPage = useCallback(
@@ -197,17 +172,13 @@ function useHistoryList(
     [client, source],
   );
 
-  /** Reads the first page, replacing the rows. */
   const loadFirstPage = useCallback(
     (options: { silent: boolean }): void => {
       generationRef.current += 1;
       const generation = generationRef.current;
-      // A load-more still on its way is dropped when it answers, so it never
-      // clears its own busy state: paging starts over with the rows.
       setLoadingMore(false);
       setLoadMoreFailed(false);
       setFirstPagePending(true);
-      // Rows already on screen stay while they are read again.
       if (!options.silent)
         setState((current) =>
           current.status === 'ready' ? current : LOADING_SOURCE,
@@ -226,7 +197,6 @@ function useHistoryList(
           if (generationRef.current !== generation) return;
           settled();
           logSettingsError(log, `load ${source} history`, error);
-          // A reload keeps the rows it already has.
           setState((current) =>
             current.status === 'ready'
               ? current
@@ -243,10 +213,6 @@ function useHistoryList(
   }, [loadFirstPage, reloadSignal]);
 
   const loadMore = (): void => {
-    // Not while the first page is being read again: the cursor here is the
-    // old rows', and the refresh replaces whatever this page would add. The
-    // generation is compared as drawn, so a press that lands before the
-    // refresh is drawn (either end of it) waits too.
     if (settledGeneration !== generationRef.current) return;
     if (loadingMore || state.status !== 'ready' || state.cursor === null)
       return;
@@ -284,7 +250,6 @@ function useHistoryList(
   };
 }
 
-/** A list's notices, its rows in one box, and Load more. */
 function HistoryListBody({
   list,
   copy,
@@ -292,7 +257,6 @@ function HistoryListBody({
 }: {
   readonly list: HistoryList;
   readonly copy: HistoryCopy;
-  /** Shown in place of the rows once the list loaded with none. */
   readonly empty: JSX.Element | null;
 }): JSX.Element {
   const { state } = list;
@@ -310,15 +274,11 @@ function HistoryListBody({
       ) : null}
       {items.length > 0 ? (
         <SettingsRowsGroup dataTestId={`${copy.testId}-rows`}>
-          {/* Only invoices list as rows; the credit history is a table in
-              its dialog. */}
           {items.map((item) =>
             item.kind === 'invoice' ? (
               <InvoiceRow key={item.key} invoice={item.invoice} />
             ) : null,
           )}
-          {/* The next page is one more row of the list, not a button
-              under it (Daniil, 2026-11-30). */}
           {state.status === 'ready' && state.cursor !== null ? (
             <SettingsLoadMoreRow
               onClick={list.loadMore}
@@ -346,7 +306,6 @@ function HistoryListBody({
   );
 }
 
-/** The Invoices section of the personal Billing page. */
 export function BillingInvoicesSection({
   reloadSignal,
 }: BillingHistoryProps): JSX.Element {
@@ -370,11 +329,6 @@ export function BillingInvoicesSection({
   );
 }
 
-/**
- * The History button beside the AI Credits balance: opens what was added to
- * and spent from the balance in a dialog. The history is read when the
- * dialog opens, so the page itself does not load it.
- */
 export function BillingCreditHistory({
   reloadSignal,
 }: BillingHistoryProps): JSX.Element {
@@ -400,11 +354,6 @@ export function BillingCreditHistory({
   );
 }
 
-/**
- * Exactly the customer-safe fields a credit history row shows (CAN-2300):
- * `description` is the server's safe display string, rendered as it comes.
- */
-/** A change the server gave no description for. */
 const NO_DESCRIPTION_LABEL = 'Adjustment';
 
 type CreditHistoryEntry = Pick<
@@ -412,20 +361,12 @@ type CreditHistoryEntry = Pick<
   'id' | 'createdAt' | 'credits' | 'description'
 >;
 
-/**
- * The credit history as rows: what the change was, the day under it, and the
- * credits on the title's line, in the title's own style. Added credits lead
- * with `+`. A long description keeps to two lines (the whole of it is the
- * row's hover text), and a change with none is an "Adjustment". No box: the
- * dialog is already the card.
- */
 function CreditHistoryRows({
   entries,
 }: {
   readonly entries: readonly CreditHistoryEntry[];
 }): JSX.Element {
   return (
-    // Flush: the dialog's own inset is the space around the list.
     <SettingsRowsGroup surface="plain" flush>
       {entries.map((entry) => (
         <SettingsRowsRow
@@ -454,7 +395,6 @@ function CreditHistoryRows({
   );
 }
 
-/** The credit history, newest first, as a list in a small dialog. */
 function CreditHistoryDialog({
   reloadSignal,
   onClose,
@@ -474,8 +414,6 @@ function CreditHistoryDialog({
       title="Credit history"
       maxWidth="sm"
       dataTestId="billing-credit-history-dialog"
-      // Nothing to confirm in a read-only list: the dialog closes from its
-      // X, Escape or the backdrop, with no Done button (Daniil, 2026-11-26).
       onClose={onClose}
     >
       <div className="flex flex-col gap-3">
@@ -532,7 +470,6 @@ function CreditHistoryDialog({
   );
 }
 
-/** An invoice row that opens its invoice in Settings. */
 function InvoiceRow({
   invoice,
 }: {

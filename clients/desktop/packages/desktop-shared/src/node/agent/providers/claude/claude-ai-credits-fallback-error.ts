@@ -5,7 +5,6 @@ import { isRecord } from '@canopy/core-runtime/node/type-guards';
 const MESSAGE_CONTENT_REJECTION =
   /^API Error: 400 messages(?:\[\d+\]|\.\d+)\.content:\s*Invalid input\s*$/;
 
-/** Keep provider diagnostics intact; attach only a trusted presentation hint. */
 export function withClaudeAiCreditsFallbackError(
   event: unknown,
   nativeAuthFallback: boolean,

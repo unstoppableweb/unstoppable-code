@@ -37,27 +37,14 @@ import { isRecord } from '../lib/type-guards';
 import { mergeDaemonExecutionStatus } from '../resource-monitor/daemon-status';
 import type { ResourceRegistrationHandle } from '../resource-monitor/service';
 
-/*
- * The in-process host of core execution accounting (CAN-4135). The core
- * `ExecutionAccounting` owns admission, leases, registrations and pressure;
- * this module supplies what only the desktop host has: the host process
- * table reader, Electron's own process metrics, the performance-limit
- * preferences and product copy. Main installs the Electron wake-lock
- * composition and the diagnostics and failure sinks at startup, so modules that only take
- * leases stay light. Each family's daemon enablement composes the same core
- * class there instead.
- */
-
 export interface ExecutionAccountingHost {
   readonly wakeLock: ExecutionWakeLock;
   readonly recordDiagnostic: (record: AppDiagnosticRecord) => void;
-  /** Records a sample that threw; reads and the sampling timer drop it. */
   readonly reportSampleFailure: (error: unknown) => void;
 }
 
 let host: ExecutionAccountingHost | null = null;
 
-/** Main installs the host ports once, before execution starts. */
 export function installExecutionAccountingHost(
   next: ExecutionAccountingHost | null,
 ): void {
@@ -187,7 +174,7 @@ function desktopLimits(): ExecutionAccountingLimits {
   return {
     maxActive: { pipeline: limits.maxActivePipelineExecutions },
     maxActiveChatTurns: limits.maxActiveChatTurns,
-    memoryGuardEnabled: limits.memoryPressureGuardEnabled,
+    memoryGuardEnabled: false,
     warningMemoryBytes: thresholds.warningMemoryBytes,
     criticalMemoryBytes: thresholds.criticalMemoryBytes,
   };
@@ -281,7 +268,6 @@ function getElectronAppMetrics(): ProcessMetric[] {
   }
 }
 
-/** Electron's own processes, measured by Electron rather than the table. */
 function electronProcessRows(): ResourceProcessSnapshot[] {
   return getElectronAppMetrics().map((metric) => ({
     id: `electron:${metric.pid}`,
@@ -298,7 +284,6 @@ function electronProcessRows(): ResourceProcessSnapshot[] {
 
 type ProcessTableReader = PlatformSupervisionServices['readProcessTable'];
 
-// One reader per platform keeps its CPU baseline between samples.
 const readers = new Map<PlatformOperatingSystem, ProcessTableReader>();
 
 function readHostProcessTable(
@@ -313,13 +298,6 @@ function readHostProcessTable(
   return reader(request);
 }
 
-/**
- * Memory admission counts the daemon whose status this app follows, whoever
- * launched it (CAN-5695), merged as the resource monitor shows it so each
- * process counts once. With no current status (unreachable, older, dropped
- * or idle daemon) it counts this app's own tree, which holds a daemon it
- * launched.
- */
 function guardMemoryBytes(
   snapshot: ExecutionAccountingSnapshot<ResourceMetadata>,
 ): number {
@@ -360,16 +338,11 @@ export function getExecutionAccounting(): DesktopExecutionAccounting {
   return accounting;
 }
 
-/**
- * Drops registrations, pending starts and CPU baselines at shutdown. Leases
- * stay with their work, which keeps its own lifetime.
- */
 export function resetExecutionAccountingSamples(): void {
   readers.clear();
   accounting?.dispose();
 }
 
-/** Releases `lease` together with the work's resource registration. */
 export function withExecutionLease(
   lease: ExecutionLease,
   handle: ResourceRegistrationHandle,

@@ -1,3 +1,4 @@
+import { sameJsonValue } from '@canopy/app-state';
 import { create } from 'zustand';
 import type {
   HookCompleteEvent,
@@ -44,7 +45,6 @@ export interface HookRunState {
 }
 
 interface HooksState {
-  /** Keyed by `${projectId}/${worktreeId}` -> hookKey -> HookRunState */
   runs: Record<string, Record<string, HookRunState>>;
   startRun: (
     projectId: string,
@@ -317,16 +317,10 @@ export const useHooksStore = create<HooksState>((set) => {
         for (const snapshot of snapshots) {
           loadedRuns[snapshot.hook.hookKey] = runStateFromSnapshot(snapshot);
         }
-        const existing = state.runs[wk] ?? {};
-        return {
-          runs: {
-            ...state.runs,
-            [wk]: {
-              ...loadedRuns,
-              ...existing,
-            },
-          },
-        };
+        const existing = state.runs[wk];
+        const merged = { ...loadedRuns, ...existing };
+        if (sameJsonValue(existing, merged)) return state;
+        return { runs: { ...state.runs, [wk]: merged } };
       });
     },
 
@@ -366,10 +360,6 @@ export const useHooksStore = create<HooksState>((set) => {
   };
 });
 
-/**
- * Immediately flush any buffered `appendOutput` events into the store.
- * Exposed for testing.
- */
 export function flushPendingHookOutputs(): void {
   outputBuffer?.flush();
 }

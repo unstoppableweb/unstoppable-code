@@ -8,6 +8,7 @@ import {
   redactToolResultOutput,
 } from '@canopy/agent-transcript/lib/tool-call-input-redaction';
 import type { FileReference } from '@canopy/agent-transcript/types';
+import { issueSnapshotAttachments } from '@canopy/protocol/issue-trackers';
 import type {
   ChatSendMessageRequest,
   PendingSystemInstruction,
@@ -21,36 +22,29 @@ import type {
 } from '@canopy/protocol/remote-control/shell';
 import { observeInputDelivery } from '../services/chat-input-delivery-state';
 
-/*
- * CAN-6995: the pure steps of a Claude Code terminal transcript import, shared
- * by Electron main's in-process sync and core-daemon's
- * `core.chat.terminalTranscript.import`, so both hosts correlate, drop a
- * replayed prefix, settle and append exactly alike. Moved from
- * desktop-shared's terminal-input and terminal-user-text (which re-export it)
- * and from main's claude-terminal-transcript-sync.ts. Host-free: it reads only
- * the tab and messages it is given.
- */
-
 export type {
   PersistedChatMessage,
   PersistedChatTab,
 } from '@canopy/agent-transcript/chat-state/types';
 export type { TurnDiffData } from '@canopy/agent-transcript/chat-state/activity-panel';
 
-/** Internal submission identity (desktop-shared lib/terminal-presentation). */
 const TERMINAL_TURN_MARKER = /^<!-- canopy-terminal-turn:([^\s<>]+) -->\r?\n/;
 
 function stripTerminalTurnMarker(text: string): string {
   return text.replace(TERMINAL_TURN_MARKER, '');
 }
 
-/**
- * The pending system instruction wrapper the send path writes
- * (desktop-shared lib/pending-system-instructions, browser-safe, so it cannot
- * import this Node module): an instruction holding the reserved closing
- * delimiter is dropped.
- */
-function formatPendingInstructionBlock(
+function terminalTurnMarkerId(text: string): string | undefined {
+  const encoded = TERMINAL_TURN_MARKER.exec(text)?.[1];
+  if (!encoded) return undefined;
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    return undefined;
+  }
+}
+
+export function formatPendingInstructionBlock(
   instructions: PendingSystemInstruction[] | undefined,
 ): string {
   const texts = (instructions ?? [])
@@ -68,20 +62,10 @@ function formatPendingInstructionBlock(
 const CLAUDE_IMAGE_MARKER_PATTERN = /\[Image #\d+\]\s*/g;
 const CLAUDE_IMAGE_SOURCE_LINE_PATTERN = /^\[Image: source: .*\]$/;
 
-/**
- * Clean TUI attachment artifacts out of an imported user prompt so the
- * Canopy transcript matches a native send (one bubble of the user's own
- * words, attachments as pills): the Claude Code composer rewrites pasted
- * image paths into `[Image #N]` markers, appends `[Image: source: …]`
- * reference lines for pasted images, and older Canopy sends carried an
- * "Attached context paths:" block listing the pasted paths.
- */
 export function sanitizeImportedUserText(
   text: string,
   convertedImagePaths: readonly string[] = [],
 ): string {
-  // Only main-retained attachment-path lines are candidates for the TUI image
-  // conversion. Do not reinterpret body text or infer authority from a marker.
   const imagePaths = new Set(
     convertedImagePaths.filter((filePath) => {
       const extension = filePath
@@ -158,6 +142,43 @@ function terminalRequestFromRow(
   return undefined;
 }
 
+function terminalPlanRequestFromRow(
+  tabId: string,
+  row: ChatInputDeliveryRow<ChatSendMessageRequest>,
+): ChatSendMessageRequest | undefined {
+  const request =
+    row.terminalPlan && retainedTerminalAttempt(row) ? row.payload : undefined;
+  if (
+    !request ||
+    request.userMessageId !== row.id ||
+    request.chatId !== tabId ||
+    request.agentSent ||
+    request.hiddenContext
+  )
+    return undefined;
+  return request;
+}
+
+const PLAN_IMPORT_CLOCK_SLACK_MS = 2_000;
+
+function planRowCanTake(
+  row: ChatInputDeliveryRow<ChatSendMessageRequest>,
+  at: number,
+  markerId: string | undefined,
+  taken: ReadonlySet<string> | undefined,
+): boolean {
+  if (taken?.has(row.id)) return false;
+  if (markerId !== undefined && markerId !== row.id) return false;
+  const claim = row.terminalPlan?.claim;
+  const attempt = retainedTerminalAttempt(row);
+  if (!claim || !attempt || at < claim.at - PLAN_IMPORT_CLOCK_SLACK_MS)
+    return false;
+  return (
+    attempt.turnSettledAt === undefined ||
+    at <= attempt.turnSettledAt + PLAN_IMPORT_CLOCK_SLACK_MS
+  );
+}
+
 function retainedTerminalAttempt(
   row: ChatInputDeliveryRow<ChatSendMessageRequest>,
 ): ChatInputAttempt<ChatSendMessageRequest> | undefined {
@@ -169,7 +190,6 @@ function retainedTerminalAttempt(
   );
 }
 
-/** Lookup only main-retained evidence. A public message id is correlation, not authority. */
 export function retainedTerminalAgentInput(
   tab: PersistedChatTab,
   userMessageId: string,
@@ -181,7 +201,6 @@ export function retainedTerminalAgentInput(
   );
 }
 
-/** Native scheduler handoffs and agent sends share the durable terminal ledger. */
 export function retainedTerminalInput(
   tab: PersistedChatTab,
   userMessageId: string,
@@ -194,7 +213,6 @@ export function retainedTerminalInput(
   );
 }
 
-/** Update only the current, non-withdrawn attempt correlated to this input. */
 export function observeTerminalInputDelivery(
   tab: PersistedChatTab,
   inputId: string,
@@ -221,35 +239,33 @@ export function observeTerminalInputDelivery(
   return updated === ledger ? tab : { ...tab, inputDelivery: updated };
 }
 
-/** Mirrors the terminal transport's path-only attachment suffix, not message authority. */
 function terminalAttachmentSuffix(request: ChatSendMessageRequest): string {
   const browser = new Set(
     (request.attachmentPromptContexts ?? [])
       .filter((context) => context.promptKind === 'in-app-browser-resource')
       .map((context) => context.attachmentPath),
   );
-  const linear = new Set(
-    (request.attachmentPromptContexts ?? [])
-      .filter((context) => context.promptKind === 'linear-ticket')
-      .map((context) => context.attachmentPath),
+  const issueSnapshots = issueSnapshotAttachments(
+    request.attachmentPromptContexts,
   );
+  const issues = issueSnapshots.paths;
   const paths = (request.attachmentPaths ?? []).filter(
     (value, index, values) => values.indexOf(value) === index,
   );
   const browserPaths = paths.filter((value) => browser.has(value));
-  const linearPaths = paths.filter((value) => linear.has(value));
+  const issuePaths = paths.filter((value) => issues.has(value));
   const references = [
     ...(request.fileReferences ?? []).map(
       (reference) => reference.absolutePath || reference.displayPath,
     ),
-    ...paths.filter((value) => !browser.has(value) && !linear.has(value)),
+    ...paths.filter((value) => !browser.has(value) && !issues.has(value)),
   ].filter((value, index, values) => value && values.indexOf(value) === index);
   return [
     browserPaths.length
       ? `In-app browser resource attachments:\nThese were captured from the in-app browser session and may reference selected UI elements, page URL/title, locators, DOM excerpts, screenshots, viewport/theme, and recent console/network diagnostics.\n${browserPaths.map((value) => `- ${value}`).join('\n')}`
       : '',
-    linearPaths.length
-      ? `Linear ticket snapshot attachments:\nRead the referenced markdown file(s) and treat the ticket as the task's source context.\n${linearPaths.map((value) => `- ${value}`).join('\n')}`
+    issuePaths.length
+      ? `${issueSnapshots.heading}:\nRead the referenced markdown file(s) and treat the ticket as the task's source context.\n${issuePaths.map((value) => `- ${value}`).join('\n')}`
       : '',
     references.join('\n'),
   ]
@@ -257,23 +273,31 @@ function terminalAttachmentSuffix(request: ChatSendMessageRequest): string {
     .join('\n\n');
 }
 
-/**
- * Exact trusted-submission correlation, not delimiter parsing or text-derived
- * authority. Unrecognized terminal text is never assigned sender metadata.
- */
 export function correlateTerminalAgentMessage(
   tab: PersistedChatTab,
   message: PersistedChatMessage,
+  taken?: Set<string>,
 ): PersistedChatMessage {
   if (message.role !== 'user') return message;
   const ledger = tab.inputDelivery;
   if (!isInputLedger(ledger)) return message;
-  const text = message.blocks
+  const raw = message.blocks
     .map((block) => (block.type === 'text' ? block.text : ''))
     .join('\n');
-  for (const row of ledger.rows) {
-    const request = terminalRequestFromRow(tab.id, row);
+  const markerId = terminalTurnMarkerId(raw);
+  const planRows = ledger.rows
+    .filter((row) => terminalPlanRequestFromRow(tab.id, row) !== undefined)
+    .reverse();
+  for (const row of [
+    ...ledger.rows.filter((row) => row.terminalPlan === undefined),
+    ...planRows,
+  ]) {
+    const plan = terminalPlanRequestFromRow(tab.id, row);
+    if (plan && !planRowCanTake(row, message.timestamp, markerId, taken))
+      continue;
+    const request = plan ?? terminalRequestFromRow(tab.id, row);
     if (!request) continue;
+    const text = plan ? stripTerminalTurnMarker(raw) : raw;
     const normalize = (value: string): string =>
       value
         .replace(/\r\n?/g, '\n')
@@ -296,7 +320,6 @@ export function correlateTerminalAgentMessage(
       .filter((part) => part.length > 0)
       .join('\n\n')
       .replace(/\r\n?/g, '\n')
-      // Same normalization as the terminal bracketed-paste transport.
       // eslint-disable-next-line no-control-regex
       .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
       .trim();
@@ -318,6 +341,36 @@ export function correlateTerminalAgentMessage(
       text !== convertedSubmission
     )
       continue;
+    if (plan) taken?.add(row.id);
+    const saved = plan
+      ? tab.messages.find((candidate) => candidate.id === row.id)
+      : undefined;
+    if (saved) return saved;
+    if (plan)
+      return {
+        id: row.id,
+        role: 'user',
+        timestamp: message.timestamp,
+        userMessageSource: 'human',
+        blocks: [
+          ...(request.fileReferences?.length
+            ? [
+                {
+                  type: 'file_references' as const,
+                  references: request.fileReferences,
+                },
+              ]
+            : []),
+          { type: 'text', text: request.text },
+        ],
+        ...(request.attachmentPaths?.length
+          ? { attachmentPaths: request.attachmentPaths }
+          : {}),
+        ...(request.attachmentPromptContexts?.length
+          ? { attachmentPromptContexts: request.attachmentPromptContexts }
+          : {}),
+        ...(request.inputMode ? { inputMode: request.inputMode } : {}),
+      };
     return {
       id: row.id,
       role: 'user',
@@ -349,7 +402,6 @@ export function correlateTerminalAgentMessage(
   return message;
 }
 
-/** Settle main-correlated imports in the same commit that appends their visible messages. */
 export function settleTerminalAgentImports(
   tab: PersistedChatTab,
   messages: readonly PersistedChatMessage[],
@@ -375,10 +427,6 @@ export function settleTerminalAgentImports(
   return updated;
 }
 
-/**
- * Projected rows masked as a row projected now is. Rows stored before the
- * masking compare equal to their replay only in this form.
- */
 export function maskedRows(
   messages: readonly PersistedChatMessage[],
 ): PersistedChatMessage[] {
@@ -400,12 +448,6 @@ export function maskedRows(
   }));
 }
 
-/**
- * Layout-only messages are excluded from transcript comparison. Backed by the
- * shared `LAYOUT_BLOCK_TYPES` set so main and the renderer cannot drift again
- * — this copy used to be missing `claude_terminal_sync_warning`, so the two
- * dedupers disagreed about that one variant (CAN-3083).
- */
 function isTranscriptLayoutMessage(message: PersistedChatMessage): boolean {
   return message.blocks.every((block) => LAYOUT_BLOCK_TYPES.has(block.type));
 }
@@ -468,17 +510,13 @@ export function appendUnique<T extends { id: string }>(
     : [...items, item];
 }
 
-/** One user root of a terminal chat's history and the outcome of its turn. */
 export interface TerminalRootTurn {
   readonly id: string;
   readonly timestamp: number;
-  /** A completed `turn_timer` landed in the turn. */
   readonly turnCompleted: boolean;
-  /** The turn shows the person at least one visible assistant message. */
   readonly visibleOutput: boolean;
 }
 
-/** A visible reference's file name, inferring the separator from its locator. */
 function referenceName(reference: FileReference): string {
   const posix =
     reference.absolutePath.startsWith('/') &&
@@ -495,11 +533,6 @@ function referenceName(reference: FileReference): string {
   return '';
 }
 
-/**
- * Whether `message` is an assistant message a chat read shows with text, the
- * test desktop-shared's serializeVisibleReadMessage applies (visible, top
- * level, non-empty text or a named file reference).
- */
 export function isVisibleAssistantOutput(
   message: PersistedChatMessage,
 ): boolean {
@@ -518,27 +551,24 @@ export function isVisibleAssistantOutput(
   );
 }
 
-/**
- * The user roots of `messages` in order, each with its turn's outcome: what
- * watcher delivery needs from a terminal chat's full history, without its
- * content.
- */
+function isRootPrompt(message: PersistedChatMessage): boolean {
+  return message.role === 'user' && !message.parentToolUseId;
+}
+
 export function terminalRootTurns(
   messages: readonly PersistedChatMessage[],
 ): TerminalRootTurn[] {
   const roots: TerminalRootTurn[] = [];
   let index = 0;
-  const isRoot = (message: PersistedChatMessage): boolean =>
-    message.role === 'user' && !message.parentToolUseId;
   while (index < messages.length) {
     const message = messages[index];
     index += 1;
-    if (!message || !isRoot(message)) continue;
+    if (!message || !isRootPrompt(message)) continue;
     let turnCompleted = false;
     let visibleOutput = false;
     while (index < messages.length) {
       const next = messages[index];
-      if (!next || isRoot(next)) break;
+      if (!next || isRootPrompt(next)) break;
       index += 1;
       turnCompleted ||= next.blocks.some(
         (block) =>
@@ -560,9 +590,7 @@ function messageHasTurnTimer(message: PersistedChatMessage): boolean {
   return message.blocks.some((block) => block.type === 'turn_timer');
 }
 
-export function messagesHaveTurnTimer(
-  messages: PersistedChatMessage[],
-): boolean {
+function messagesHaveTurnTimer(messages: PersistedChatMessage[]): boolean {
   return messages.some(messageHasTurnTimer);
 }
 
@@ -579,11 +607,73 @@ function latestUserMessageWithoutTurnDiff(
   return undefined;
 }
 
+export interface TerminalTurnWindow {
+  readonly userMessageId?: string;
+  readonly promptAt?: number;
+  readonly after: number;
+  readonly until: number;
+}
+
+const PROMPT_HOOK_LAG_MS = 10_000;
+
+function isTranscriptPrompt(message: PersistedChatMessage): boolean {
+  return isRootPrompt(message) && message.userMessageSource === undefined;
+}
+
+function promptTimes({ promptAt, after, until }: TerminalTurnWindow): {
+  readonly from: number;
+  readonly to: number;
+} {
+  if (promptAt === undefined) return { from: after, to: until };
+  if (promptAt <= after)
+    return {
+      from: promptAt - PROMPT_HOOK_LAG_MS,
+      to: Math.min(promptAt, until),
+    };
+  return {
+    from: after,
+    to: until <= after ? promptAt : Math.min(promptAt, until),
+  };
+}
+
+function terminalTurnStart(
+  messages: readonly PersistedChatMessage[],
+  turnWindow: TerminalTurnWindow,
+): number {
+  const { userMessageId, promptAt } = turnWindow;
+  const named = messages.findIndex(
+    (message) => message.id === userMessageId && isRootPrompt(message),
+  );
+  if (named >= 0) return named;
+  const { from, to } = promptTimes(turnWindow);
+  let start = -1;
+  messages.forEach((message, index) => {
+    const { timestamp } = message;
+    if (!isTranscriptPrompt(message) || timestamp <= from || timestamp > to)
+      return;
+    if (
+      start < 0 ||
+      (promptAt === undefined
+        ? timestamp < messages[start].timestamp
+        : timestamp >= messages[start].timestamp)
+    )
+      start = index;
+  });
+  return start;
+}
+
 export function resolveTurnDiffUserMessageId(
   existingMessages: PersistedChatMessage[],
   importedMessages: PersistedChatMessage[],
   existingTurnDiffs: Record<string, TurnDiffData> | undefined,
+  turnWindow?: TerminalTurnWindow,
 ): string | undefined {
+  if (turnWindow) {
+    const messages = importedMessages.reduce(appendUnique, existingMessages);
+    const start = terminalTurnStart(messages, turnWindow);
+    const id = start < 0 ? undefined : messages[start].id;
+    return id !== undefined && !existingTurnDiffs?.[id] ? id : undefined;
+  }
   const importedUserMessage = importedMessages.find(
     (message) => message.role === 'user',
   );
@@ -594,23 +684,45 @@ export function resolveTurnDiffUserMessageId(
     ?.id;
 }
 
-/** The terminal-changed settings that differ from the stored chat. */
 export interface TerminalSettingsSync {
   model?: string;
   planMode?: boolean;
 }
 
-/** One message an import commits, with the parsed id correlation replaced. */
 export interface TerminalImportedMessage {
   readonly message: PersistedChatMessage;
   readonly sourceId?: string;
   readonly kind: 'message' | 'correlatedPrompt' | 'fallbackTimer';
 }
 
-/**
- * The fallback turn timer message an import adds when the transcript
- * recorded no completed timer (Claude writes its duration after the Stop).
- */
+export function fallbackTurnTimerIndex(
+  existingMessages: PersistedChatMessage[],
+  importedMessages: PersistedChatMessage[],
+  timerId: string,
+  turnWindow?: TerminalTurnWindow,
+): number | undefined {
+  if (existingMessages.some((message) => message.id === timerId))
+    return undefined;
+  if (!turnWindow)
+    return messagesHaveTurnTimer(importedMessages)
+      ? undefined
+      : importedMessages.length;
+  const messages = importedMessages.reduce(appendUnique, existingMessages);
+  const start = terminalTurnStart(messages, turnWindow);
+  if (start < 0) return undefined;
+  const next = messages.findIndex(
+    (message, index) =>
+      index > start &&
+      isRootPrompt(message) &&
+      !(isTranscriptPrompt(message) && message.timestamp <= turnWindow.until),
+  );
+  const turn = messages.slice(start, next < 0 ? undefined : next);
+  if (messagesHaveTurnTimer(turn)) return undefined;
+  if (next < 0) return importedMessages.length;
+  const index = importedMessages.indexOf(messages[next]);
+  return index < 0 ? undefined : index;
+}
+
 export function fallbackTurnTimerMessage(timer: {
   readonly id: string;
   readonly startedAt?: number;
@@ -632,7 +744,6 @@ export function fallbackTurnTimerMessage(timer: {
   };
 }
 
-/** Settings the terminal changed, as a delta against the stored chat. */
 export function terminalSettingsSync(
   tab: PersistedChatTab | undefined,
   detected: { readonly model?: string; readonly planMode?: boolean },
@@ -648,12 +759,6 @@ export function terminalSettingsSync(
   };
 }
 
-/**
- * The messages one transcript sync imports into `tab`: each parsed message
- * correlated with the chat's retained terminal input, a prefix the chat
- * already holds dropped when the transcript was read from its start, then
- * the fallback turn timer when no completed timer landed.
- */
 export function terminalImportedMessages(
   tab: PersistedChatTab | undefined,
   parsed: readonly PersistedChatMessage[],
@@ -664,11 +769,15 @@ export function terminalImportedMessages(
       readonly startedAt?: number;
       readonly completedAt: number;
     };
+    readonly turnWindow?: TerminalTurnWindow;
   },
 ): TerminalImportedMessage[] {
   const sources = new Map<PersistedChatMessage, PersistedChatMessage>();
+  const taken = new Set<string>();
   const correlated = parsed.map((message) => {
-    const next = tab ? correlateTerminalAgentMessage(tab, message) : message;
+    const next = tab
+      ? correlateTerminalAgentMessage(tab, message, taken)
+      : message;
     sources.set(next, message);
     return next;
   });
@@ -683,23 +792,22 @@ export function terminalImportedMessages(
       : { message, kind: 'message' };
   });
   const timer = options.fallbackTurnTimer;
-  if (
+  const timerIndex =
     timer &&
-    !messagesHaveTurnTimer(kept) &&
-    !tab?.messages.some((message) => message.id === timer.id)
-  )
-    imported.push({
+    fallbackTurnTimerIndex(
+      tab?.messages ?? [],
+      kept,
+      timer.id,
+      options.turnWindow,
+    );
+  if (timer && timerIndex !== undefined)
+    imported.splice(timerIndex, 0, {
       message: fallbackTurnTimerMessage(timer),
       kind: 'fallbackTimer',
     });
   return imported;
 }
 
-/**
- * `tab` with an import applied, as one compatibility write: the correlated
- * agent inputs settled, each message whose id is new appended, the changed
- * settings and the matched turn diff.
- */
 export function applyTerminalImport(
   tab: PersistedChatTab,
   imported: readonly PersistedChatMessage[],

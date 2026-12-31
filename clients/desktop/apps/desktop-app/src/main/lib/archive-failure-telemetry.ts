@@ -2,7 +2,7 @@ import { isSavedReferenceOfWorktreeRow } from '@canopy/desktop-shared/lib/worktr
 import {
   archiveErrorWithFrames,
   restoredArchiveErrorFrames,
-} from './archive-error-frames';
+} from '@canopy/core-runtime/node/archive/io/archive-error-frames';
 import {
   archiveCleanupChecks,
   ArchiveTurnDiffCleanupError,
@@ -61,11 +61,8 @@ interface ArchiveFailureReport {
   gitCaptureRefusal?: ArchiveGitCaptureRefusal;
 }
 
-/** A Git snapshot refusal this archive took the files-only recovery after. */
 export interface ArchiveGitCaptureRefusal {
-  /** Path-redacted; it names the Git version the refusal checked. */
   message: string;
-  /** The Git the capture spawned, home-relative, or null when unrecorded. */
   gitExecutable: string | null;
 }
 const context = new AsyncLocalStorage<ArchiveFailureContext>();
@@ -123,11 +120,6 @@ export function setArchiveFailurePhase(phase: string): void {
   if (active && !active.closed && !active.report.closed) active.phase = phase;
 }
 
-/**
- * Keeps a Git snapshot refusal for this archive's failure log line, so a
- * files-only recovery that then fails still says why Git was not captured
- * (CAN-10194). The local log only: instrumentation never receives it.
- */
 export function recordArchiveGitCaptureRefusal(
   refusal: ArchiveGitCaptureRefusal,
 ): void {
@@ -136,7 +128,6 @@ export function recordArchiveGitCaptureRefusal(
   scope.report.gitCaptureRefusal = refusal;
 }
 
-/** A typed refusal resolves, but it still belongs in the failure count. */
 export function recordArchiveRefusal(
   error: unknown,
   discard: WorktreeDiscardDescription | null,
@@ -160,7 +151,6 @@ export async function withArchiveFailureTelemetry<T>(
   run: () => Promise<T>,
   options?: ArchiveFailureTelemetryOptions,
 ): Promise<T> {
-  // Async ancestry alone does not grant ownership of a background operation.
   const ambient = context.getStore();
   const parent =
     options?.telemetryParent === 'inherit' &&
@@ -196,7 +186,6 @@ export async function withArchiveFailureTelemetry<T>(
         return await run();
       } catch (error) {
         rememberAppErrorNativeFrames(error);
-        // Keep each innermost failure even when sibling scopes overlap.
         if (
           !child.closed &&
           !active.closed &&
@@ -251,7 +240,6 @@ export async function withArchiveFailureTelemetry<T>(
           WorkspaceTargetAutoArchiveExcludedError
         )
       ) {
-        // Reporting and read-only inspection must never replace the original result.
         try {
           const error = active.failure.error;
           const addressed =
@@ -264,7 +252,6 @@ export async function withArchiveFailureTelemetry<T>(
               addressed.workspaceId,
               addressed.worktreeId,
             ).catch(() => null);
-            // Slots outlive completed operations and can belong to a reused ID.
             if (candidate?.createdAt && candidate.state !== 'completed') {
               let createdAt = addressed.expectedCreatedAt;
               const addressedWorktreeId = addressed.worktreeId;
@@ -274,7 +261,6 @@ export async function withArchiveFailureTelemetry<T>(
               ) {
                 const { readWorkspaceWorktreesUnlocked } =
                   await import('./workspace-persistence');
-                // Inspection may inherit a closed commit scope or a held list lock.
                 const list = await readWorkspaceWorktreesUnlocked(
                   addressed.workspaceId,
                 ).catch(() => null);
@@ -321,7 +307,6 @@ export async function withArchiveFailureTelemetry<T>(
                 }
               : diagnostic,
           );
-          // Only native or validated worker frames reach the existing sanitizer.
           captureDesktopInstrumentationError(
             archiveErrorWithFrames(
               'Worktree archive failed',
@@ -329,9 +314,7 @@ export async function withArchiveFailureTelemetry<T>(
             ),
             { context: diagnostic },
           );
-        } catch {
-          // Telemetry is best effort, independent of archive/refusal delivery.
-        }
+        } catch {}
       }
     }
   });
@@ -352,6 +335,7 @@ const refusalReasons = new Set([
   'not-found',
   'busy',
   'source-unavailable',
+  'checkout-shared',
   'protected',
   'configuration-unavailable',
   'not-single-repo',
@@ -359,6 +343,7 @@ const refusalReasons = new Set([
   'git-cleanup-pending',
   'archive-recovery-unverified',
   'archive-in-progress',
+  'repositories-unconfirmed',
 ]);
 function safeRefusalReason(reason: string): string {
   return refusalReasons.has(reason) ? reason : 'unknown';

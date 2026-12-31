@@ -129,13 +129,6 @@ import {
 
 const AUTOMATIONS_CRUD_CAPABILITY = 'automations-crud-v1';
 
-/**
- * Main's reason for a failed included-files check, the only diagnostic the
- * author sees. Stable builds send the error code's catalog copy instead
- * ("Something went wrong. Reload…"), which would contradict Try again, so
- * that and an empty message give no reason and the dialog shows its generic
- * failure alone.
- */
 function analysisFailureReason(error: unknown): string {
   const reason = extractIpcErrorMessage(error);
   if (reason === 'Unknown error') return '';
@@ -146,7 +139,6 @@ function analysisFailureReason(error: unknown): string {
   return reason === catalogCopy ? '' : reason;
 }
 
-/** Runs the included-files check, keeping main's reason on a failure. */
 function analyzeWithFailureReason(
   request: Parameters<
     typeof window.api.automations.analyzeCapabilityPackage
@@ -169,8 +161,6 @@ const automationLinks = createShareLinkResolver(
   resolveSharedAutomationUrl,
   'automation',
 );
-// What a recipient keeps after an audience change removes their access
-// (CAN-8296). A scope change in the cloud can't reach their devices.
 const NARROWED_ACCESS_NOTE =
   "People who lost access can't install this workflow or get updates from this share. Copies they already installed aren't removed, but runs that depend on shared content still require access to that content.";
 const SHARE_RELOAD_MESSAGE =
@@ -196,7 +186,6 @@ const TARGET_NARROWING_CHOICES: readonly {
     testId: 'share-automation-target-worktree',
   },
 ];
-/** Block reasons that only mean a target fact is still being resolved. */
 const MODEL_PRESET_SHARE_BLOCK_MESSAGES: Partial<
   Record<AutomationShareBlockReason, string>
 > = {
@@ -218,10 +207,6 @@ interface ShareAutomationModalProps {
   onShared: (detail: SharedAutomationDetail) => void;
 }
 
-/**
- * The packaged pipelines that ship: the analysis also lists name-matched
- * suggestions the author left out, which are not in the manifest.
- */
 function shippedPackagedPipelines(
   analysis: PipelinePackageAnalysisSummary | null | undefined,
 ): PipelinePackagePackagedPipeline[] {
@@ -236,7 +221,6 @@ function isReferenceOnlyBuiltIn(ref: ShareablePluginRef): boolean {
   return source.type === 'builtin' || source.type === 'codex-builtin';
 }
 
-/** Automation snapshot/package binding around the common share dialog. */
 export function ShareAutomationModal({
   activity: listed,
   onClose,
@@ -244,14 +228,10 @@ export function ShareAutomationModal({
   onShared,
 }: ShareAutomationModalProps): JSX.Element {
   const { account: cloudAccount } = useCanopyCloudAccountState();
-  // The shared projection preserves Agent routes and installed chat packages.
   const chatProjection = useMemo(
     () => sharedAutomationActivity(listed),
     [listed],
   );
-  // CAN-6455: behind the flag, a packaged install shares the workflow it runs,
-  // with the installed package rebuilt for that workflow, once the server
-  // takes the v6 documents a workflow's global target needs.
   const serverAcceptsPipelineTarget =
     cloudAccount?.capabilities.includes(
       SHARED_AUTOMATION_PIPELINE_TARGET_CAPABILITY,
@@ -270,34 +250,21 @@ export function ShareAutomationModal({
   });
   const api = window.api.automations;
   const [description, setDescription] = useState('');
-  // On by default, except when the command may hold a secret: then the
-  // sharer opts in before it leaves this machine.
   const [includeRunCondition, setIncludeRunCondition] = useState(
     () =>
       !detectRunConditionShareWarnings(
         activity.ifCommand?.trim() ?? '',
       ).includes('possible_secret'),
   );
-  // The dialog replaces its whole form (options included) when the server
-  // lacks the required capability, so a v4 default would leave no way back to
-  // v3. Without the capability the command stays private, as before v4. This
-  // fails closed: until a conclusive account read shows the capability (or if
-  // that read fails), the command stays private too.
   const serverAcceptsRunCondition =
     cloudAccount?.capabilities.includes(
       SHARED_AUTOMATION_RUN_CONDITION_CAPABILITY,
     ) === true;
-  // v4 validation rejects hidden characters, so such a command stays private
-  // rather than failing the whole share.
   const runConditionShareable = !sharedRunConditionHasHiddenCharacters(
     activity.ifCommand?.trim() ?? '',
   );
   const includesRunCondition =
     includeRunCondition && serverAcceptsRunCondition && runConditionShareable;
-  // Pipelines travel only in v5 documents. A server whose account read shows
-  // it can't publish them gets the pre-v5 shape instead: the action pipeline
-  // inline and no prompt dependencies. Until a conclusive read, pipelines are
-  // analyzed as usual.
   const serverRejectsPipelineDependencies =
     cloudAccount !== null &&
     !cloudAccount.capabilities.includes(
@@ -307,8 +274,6 @@ export function ShareAutomationModal({
     useState<SharedAutomationDetail | null>(null);
   const [remoteLink, setRemoteLink] = useState<ShareDialogLink | null>(null);
   const [remoteMissing, setRemoteMissing] = useState(false);
-  // Compared with the hash main kept when the share landed (CAN-8242). Both
-  // hash the automation as listed, before the share projection.
   const [localContentHash, setLocalContentHash] = useState<string | null>(null);
   const contentKey = useMemo(() => automationShareContentKey(listed), [listed]);
   useEffect(() => {
@@ -318,8 +283,6 @@ export function ShareAutomationModal({
       (hash) => {
         if (!cancelled) setLocalContentHash(hash);
       },
-      // Without a hash the fact stays unknown: no label, and Publish update
-      // stays offered, as before CAN-8242.
       () => undefined,
     );
     return (): void => {
@@ -415,8 +378,6 @@ export function ShareAutomationModal({
   const [pipelineLoading, setPipelineLoading] = useState(
     needsSharedPipelinePin,
   );
-  // CAN-3734: a session prompt shares into the destination its bound project
-  // implies, so the project's kind must be resolved before building.
   const sessionAction =
     activity.action.type === 'worktree_session_prompt' ? activity.action : null;
   const [sessionTargetKind, setSessionTargetKind] = useState<
@@ -425,8 +386,6 @@ export function ShareAutomationModal({
   const [sessionTargetLoading, setSessionTargetLoading] = useState(
     sessionAction !== null,
   );
-  // Pipelines whose bytes are not otherwise loaded (curated, bundled, legacy)
-  // still need verified scopes before publication.
   const needsPipelineScopes =
     pipelineAction !== null &&
     pipelineAction.pipelineSource !== 'user' &&
@@ -440,9 +399,6 @@ export function ShareAutomationModal({
   const [declaredTargetContexts, setDeclaredTargetContexts] = useState<
     TargetContext[] | undefined
   >(activity.targetRequirement?.contexts);
-  // Public shares carry no file assets, so the analysis must know when the
-  // automation is public. Only that distinction re-runs it; the panel checks
-  // a public analysis itself before sharing to anyone with the link.
   const [publicAudience, setPublicAudience] = useState(false);
   const handleDialogStateChange = useCallback(
     (state: ShareResourceDialogState): void => {
@@ -450,12 +406,8 @@ export function ShareAutomationModal({
     },
     [],
   );
-  // The last analysis main returned, so the document version (and the
-  // capability the server needs for it) follows its packaged pipelines.
   const [latestAnalysis, setLatestAnalysis] =
     useState<PipelinePackageAnalysisSummary | null>(null);
-  // The stored pipeline list plus pipelines added from this dialog, which
-  // are saved with the automation before the analysis runs again.
   const storedPipelineDependencies = activity.dependencies?.pipelines;
   const [addedPipelineDependencies, setAddedPipelineDependencies] = useState<
     AutomationPipelineDependency[]
@@ -488,7 +440,6 @@ export function ShareAutomationModal({
     void listPipelines()
       .then((result) => {
         if (cancelled) return;
-        // A user pipeline's package key is its id.
         setAddablePipelines(
           (result.data ?? [])
             .filter((pipeline) => pipeline.source === 'user')
@@ -768,14 +719,11 @@ export function ShareAutomationModal({
     };
   }, [needsPipelineScopes, pipelineAction]);
 
-  // Contexts the selected pipeline supports on its own, before any author
-  // narrowing; drives the narrowing control and the "Runs in" line.
   const pipelineTargetContexts = useMemo((): TargetContext[] | undefined => {
     if (!pipelineAction) return undefined;
     const resolution = bundledPipeline
       ? pipelineResolutionFromRaw(bundledPipeline.rawPipeline)
       : pipelineScopes;
-    // Checked against the action's destination, as the shared document is.
     const resolved = resolveAutomationTargetRequirement(
       'worktree_pipeline',
       activity.installedFrom ? activity.targetRequirement : undefined,
@@ -902,8 +850,6 @@ export function ShareAutomationModal({
         state: 'ready',
         pipelineContentHash: '0'.repeat(64),
         blockers: [],
-        // Main holds no analysis for an installed package, so this review
-        // never expires; an expired one would send Share into a recheck loop.
         expiresAt: INSTALLED_ANALYSIS_EXPIRES_AT,
         manifest: {
           version: 1,
@@ -921,7 +867,6 @@ export function ShareAutomationModal({
             },
           ],
           bindings: [
-            // Rebuilt for the workflow, the package binds its send step.
             installedWorkflow
               ? {
                   jobId: CHAT_AUTOMATION_JOB,
@@ -1000,10 +945,6 @@ export function ShareAutomationModal({
     installedCapabilityPackage === undefined &&
     shippedPackagedPipelines(latestAnalysis).length > 0;
 
-  /**
-   * Publishes or resolves the share's link once the cloud accepted `detail`,
-   * then records it as the share this panel reviews.
-   */
   const finishShare = useCallback(
     async (
       input: ShareResourceShareInput,
@@ -1122,12 +1063,6 @@ export function ShareAutomationModal({
     [api, onShared, readBackShare],
   );
 
-  /**
-   * CAN-8296: an audience change on the existing share sends the reviewed
-   * shared copy, never the local automation, so edits stay unpublished. Main
-   * sends the stored copy under the reviewed hash; this document also keeps
-   * an older host that ignores `keepsPublishedContent` from publishing edits.
-   */
   const changeAudience = useCallback(
     async (input: ShareResourceShareInput): Promise<ShareResourceOutcome> => {
       const remoteId = getLinkedRemoteId();
@@ -1187,12 +1122,6 @@ export function ShareAutomationModal({
     ],
   );
 
-  /**
-   * What an audience change on the existing share does to its content. A
-   * scoped copy with a package may hold files kept to teams and
-   * organizations, so making it public rebuilds the package from the
-   * automation as it is now, behind the public confirmation.
-   */
   const audienceChange = useCallback(
     (nextScope: ShareResourceScope): ShareAudienceChange =>
       nextScope === 'public' &&
@@ -1234,8 +1163,6 @@ export function ShareAutomationModal({
       let outgoing = buildResult.document;
       let committedPackageUploadId: string | undefined;
       if (selection !== null) {
-        // A packaged install shared as its workflow keeps its install pinned
-        // to the chat it shows, so the pin check hashes that chat.
         const expectedInstalledPackageContentHash = installedWorkflow
           ? await hashPipelineDocumentYaml(
               JSON.stringify({
@@ -1321,9 +1248,6 @@ export function ShareAutomationModal({
         outgoing = rebuilt.document;
       }
 
-      // CAN-6455: a chat document without a package shares
-      // as its workflow when the shared converter accepts it, once the server
-      // takes v6 documents; otherwise the chat form, as before.
       if (
         serverAcceptsPipelineTarget &&
         outgoing.action.type !== 'worktree_pipeline' &&
@@ -1334,9 +1258,6 @@ export function ShareAutomationModal({
       }
 
       const ownerFields = shareOwnerFields(input, remoteDetail);
-      // CAN-10044 rule C1: main pins the packaged workflow's plugin defaults
-      // from its YAML; it uses this text only when it hashes to the
-      // document's packaged pipeline.
       const packagedWorkflow =
         outgoing.action.type === 'worktree_pipeline' &&
         outgoing.action.pipeline.source === 'packaged' &&
@@ -1351,8 +1272,6 @@ export function ShareAutomationModal({
             automation: outgoing,
             ...(committedPackageUploadId ? { committedPackageUploadId } : {}),
             ...packagedWorkflow,
-            // Fork lineage names a team share. A public-share id or a curated
-            // catalog key is a different namespace and is never one.
             ...(activity.installedFrom &&
             (activity.installedFrom.sourceKind ?? 'shared') === 'shared'
               ? {
@@ -1462,8 +1381,6 @@ export function ShareAutomationModal({
     pendingShared.current = null;
   }, [onShared]);
 
-  // What stops the automation from being shared, shown under General access
-  // (CAN-8228): access changes wait until it's fixed.
   const reviewedShareUnavailable =
     (listedRemoteId !== undefined || remoteMissing) &&
     !remoteDetail &&
@@ -1551,7 +1468,6 @@ export function ShareAutomationModal({
                     <ShareCheckbox
                       key={context}
                       checked={checked}
-                      // At least one context must stay allowed.
                       disabled={checked && selected.length === 1}
                       onChange={(next) =>
                         setDeclaredTargetContexts(

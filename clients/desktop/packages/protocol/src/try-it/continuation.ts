@@ -6,7 +6,6 @@ import {
   type TryItCapability,
 } from './index';
 
-/** Resolve only one unambiguous, enabled account connection for this launch. */
 export function tryItAccountMcpSelection(
   capability: TryItCapability,
   connections: readonly {
@@ -56,43 +55,32 @@ export type TryItContinuationFailure =
   | 'acceptance-uncertain'
   | 'capability-unavailable';
 
-/** An authoritative acceptance, scoped to the actual destination and owner. */
 export interface TryItContinuationReceipt {
   accountKey: string;
   chatId: string;
   requestId: string;
 }
 
-/**
- * Recovery metadata, never an authorization grant. Hosts verify ownership and
- * an actual guest-to-authenticated transition before binding a destination.
- * Host extensions contain only that host's validated recovery data.
- */
 export interface TryItContinuation<Host = never> {
   version: 1;
-  /** New draft continuations resolve only capability selections. */
   intent?: 'select-capability';
   sourceChatId: string;
   sourceSessionId: string;
   sourceAccountKey: string;
   capability: TryItCapability;
-  /** Distinct from the initial, already attempted guest turn. */
   sourceRequestId: string;
   requestId: string;
   prompt: string;
   createdAtMs: number;
   status: TryItContinuationStatus;
   destinationAccountKey?: string;
-  /** Absent means the retained source chat, not an arbitrary new chat. */
   destinationChatId?: string;
   failure?: TryItContinuationFailure;
   receipt?: TryItContinuationReceipt;
-  /** Capability selection accepted; this is not a turn/send receipt. */
   selectionResolution?: TryItContinuationReceipt;
   host?: Host;
 }
 
-/** Requeue setup only; send acceptance and retry semantics stay authoritative. */
 export function resumeTryItContinuationAfterSetup<Host>(
   record: TryItContinuation<Host>,
 ): TryItContinuation<Host> {
@@ -153,7 +141,6 @@ function isReceipt(value: unknown): value is TryItContinuationReceipt {
   );
 }
 
-/** Reject unparsed host data; a host must supply its own narrowing predicate. */
 export function isTryItContinuation<Host = never>(
   value: unknown,
   options: {
@@ -271,9 +258,7 @@ export type TryItCapabilityReadiness =
   | 'unavailable-other'
   | 'unknown';
 
-/** Hosts project their runtime references onto catalog identities explicitly. */
 export interface TryItCapabilitySnapshot {
-  /** False for loading, failed reads, stale selections or a previous account. */
   authoritative: boolean;
   unresolved?: readonly TryItCapability[];
   unavailable?: readonly {
@@ -302,7 +287,6 @@ export function tryItCapabilityReadiness(
   const selected = snapshot.selected?.filter((entry) =>
     sameTryItCapability(target, entry.capability),
   );
-  // Contradictory or missing runtime data cannot authorize a continuation.
   if (selected?.some((entry) => !entry.usable)) return 'unavailable-other';
   return selected?.length ? 'resolved' : 'unknown';
 }
@@ -316,7 +300,6 @@ export type TryItSignInGateState =
   | 'continuing'
   | 'setup-required';
 
-/** Pure policy shared by both hosts; it does not authorize or dispatch sends. */
 export function resolveTryItSignInGate(input: {
   account: 'loading' | 'guest' | 'signed-in';
   accountKey?: string;
@@ -325,15 +308,10 @@ export function resolveTryItSignInGate(input: {
   transcriptLoading: boolean;
   initialAttemptSettled: boolean;
   hasUserTurn: boolean;
-  /**
-   * The capability was staged, unsent, in this chat's composer (CAN-5218).
-   * Stands in for `hasUserTurn`: a staged draft has no turn yet.
-   */
   staged?: boolean;
   readiness: TryItCapabilityReadiness;
   authentication: 'idle' | 'active' | 'cancelled' | 'failed';
   setup?: 'idle' | 'active' | 'cancelled' | 'failed';
-  /** Validate persisted data, including its host extension, before passing it. */
   continuation?: TryItContinuation<unknown> | null;
   reconciling?: boolean;
 }): TryItSignInGateState {

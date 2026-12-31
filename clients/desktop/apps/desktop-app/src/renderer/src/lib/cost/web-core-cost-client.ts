@@ -1,7 +1,7 @@
 import type { CostClient } from '@canopy/app-core';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import {
-  CORE_QUERY_DEFINITIONS,
+  COST_QUERY_DEFINITIONS,
   type CanopyErrorPayload,
 } from '@canopy/protocol/canopy-core';
 import type {
@@ -13,20 +13,10 @@ import type {
 import type { CanopyCoreRelayApi } from '../../../../shared/canopy-core-relay';
 import { webCoreLocalId, webCoreScopeId } from '../chat-authority';
 
-/*
- * The cost client for a cloud task (CAN-6180): `core.cost.scope.get` and
- * `core.cost.chat.get` over the renderer relay with the web core authority,
- * so a cloud id never reaches main's cost index. Scope and chat ids cross
- * the relay without their `web-core:` prefix and come back with it, as the
- * cloud task's other surfaces name them. The web core keeps no refresh or
- * update stream for cost: the views read again when they open.
- */
-
 const READ_FAILED = "Couldn't read cost.";
 
 const noop = (): void => undefined;
 
-/** The web core form of a desktop cloud scope, or null for any other scope. */
 function webCoreScope(scope: CostScopeRef): CostScopeRef | null {
   const projectId = webCoreLocalId(scope.projectId);
   if (projectId === null) return null;
@@ -37,7 +27,6 @@ function webCoreScope(scope: CostScopeRef): CostScopeRef | null {
 }
 
 function failure<Value>(error: CanopyErrorPayload): CostViewResult<Value> {
-  // The web core doesn't serve this read; asking again won't change it.
   if (error.kind === 'capability_unavailable')
     return { status: 'unavailable', reason: 'not_served' };
   return {
@@ -61,7 +50,6 @@ function malformed<Value>(): CostViewResult<Value> {
   return { status: 'error', reason: 'UNKNOWN', message: READ_FAILED };
 }
 
-/** The view with its ids named as this desktop names a cloud task's. */
 function desktopScopeView(
   view: CostScopeView,
   scope: CostScopeRef,
@@ -115,7 +103,6 @@ export function createWebCoreCostClient(
       const value = parse(reply.value);
       return value === null ? malformed() : { status: 'ok', value };
     } catch (error) {
-      // The relay answers a refusal as a reply, so a rejection is a defect.
       reportClientAppError(error);
       return malformed();
     }
@@ -126,7 +113,7 @@ export function createWebCoreCostClient(
       if (remote === null) return NO_SCOPE;
       return request('core.cost.scope.get', { scope: remote }, (value) => {
         const parsed =
-          CORE_QUERY_DEFINITIONS['core.cost.scope.get'].result.safeParse(value);
+          COST_QUERY_DEFINITIONS['core.cost.scope.get'].result.safeParse(value);
         return parsed.success ? desktopScopeView(parsed.data, scope) : null;
       });
     },
@@ -144,16 +131,14 @@ export function createWebCoreCostClient(
         },
         (value) => {
           const parsed =
-            CORE_QUERY_DEFINITIONS['core.cost.chat.get'].result.safeParse(
+            COST_QUERY_DEFINITIONS['core.cost.chat.get'].result.safeParse(
               value,
             );
           return parsed.success ? desktopChatView(parsed.data) : null;
         },
       );
     },
-    // Cloud workflow runs are billed separately and have no cost view yet.
     getPipelineRun: () => Promise.resolve(RUNTIME_UNAVAILABLE),
-    // The web core reads the ledger on each request; there is no index to refresh.
     refresh: () =>
       Promise.resolve({
         status: 'ok',

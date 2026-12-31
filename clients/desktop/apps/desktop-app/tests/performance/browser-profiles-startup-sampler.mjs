@@ -1,4 +1,3 @@
-/** External, read-only macOS sampler; never runs inside Electron's event loops. */
 import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
@@ -9,7 +8,6 @@ const exec = promisify(execFile);
 const DIAGNOSTIC_TEXT_LIMIT = 128;
 const DIAGNOSTIC_COMMAND_LIMIT = 1024;
 
-/** Reject missing samples before the shared monitor can normalize them to zero. */
 export function validateAppResourceMetrics(metrics) {
   if (!Array.isArray(metrics) || metrics.length === 0)
     throw new Error('App resource sample is missing process metrics');
@@ -29,13 +27,6 @@ export function validateAppResourceMetrics(metrics) {
   return metrics;
 }
 
-/**
- * Limited adapter passed only to startPerformanceMonitor. Its only Electron
- * evaluate call reads app.getAppMetrics; validating the returned batch here
- * covers every observation, including processes first appearing after startup.
- * Rejection becomes a fatal resource sample in the ordinary monitor, which
- * assertValidMonitoring rejects while preserving the failed raw observation.
- */
 export function createValidatedAppMetricSource(electronApp) {
   return {
     async evaluate(...args) {
@@ -45,8 +36,6 @@ export function createValidatedAppMetricSource(electronApp) {
 }
 
 export function parsePsCpuTime(value) {
-  // Darwin TIME uses minutes:seconds.hundredths; long-lived processes can
-  // have hours:minutes:seconds. Accept arbitrary minutes in the short form.
   const match = /^(?:(\d+):)?(\d+):(\d{2})(?:\.(\d{1,3}))?$/.exec(value);
   if (!match || Number(match[3]) >= 60 || (match[1] && Number(match[2]) >= 60))
     throw new Error(`Invalid ps CPU time: ${value}`);
@@ -63,7 +52,6 @@ export function parsePsSnapshot(text) {
   const pids = new Set();
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
-    // lstart is a PID-reuse identity guard, with LC_ALL=C enforced by caller.
     const match =
       /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(\S+)\s+([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+?)\s*$/.exec(
         line,
@@ -124,10 +112,6 @@ export function createOwnedCpuLedger(rootPid) {
   });
   const isConfirmedZombie = (row) =>
     row.state.startsWith('Z') && row.command === '<defunct>';
-  // Darwin ps emits E for P_WEXIT before zombie state. Its Mach task data
-  // may already be unavailable, leaving raw CPU zero and run state '?'.
-  // Match the ps modifier order; '?' or unavailable command text alone is
-  // not exit evidence. Parsed state tokens contain no whitespace.
   const isConfirmedExiting = (row) =>
     /^[RUSITH?](?:<|N)?X?EV?L?s?\+?$/.test(row.state);
   const diagnosticRow = (observation) => {
@@ -192,8 +176,6 @@ export function createOwnedCpuLedger(rootPid) {
       if (!root || (rootIdentity && rootIdentity !== identity(root)))
         throw new Error('Owned Electron root missing or PID reused');
       const nextRootIdentity = rootIdentity ?? identity(root);
-      // Retain previously observed descendants across reparenting, provided
-      // their PID+start identity matches. Unrelated trees are never included.
       const owned = new Set(
         rows
           .filter((row) => row.pid === rootPid || ledger.has(identity(row)))
@@ -226,8 +208,6 @@ export function createOwnedCpuLedger(rootPid) {
         const terminalPrior = terminalObservations.get(key);
         const zombie = isConfirmedZombie(row);
         const terminal = zombie || isConfirmedExiting(row);
-        // Exiting may progress to zombie, but zombie cannot become exiting
-        // or live again under the same PID/start identity.
         const terminalRegression =
           terminalPrior &&
           (!terminal || (isConfirmedZombie(terminalPrior.row) && !zombie));
@@ -260,11 +240,6 @@ export function createOwnedCpuLedger(rootPid) {
         if (row.pid !== rootPid && terminal)
           nextTerminalObservations.set(key, current);
       }
-      // Keep each exited child's last cumulative CPU: summing only live
-      // processes would produce negative deltas on exit. The cumulative ledger
-      // is a lower bound because CPU after its last observation is unavailable.
-      // Its DELTA RATE is not exact interval CPU or an interval lower bound:
-      // newly discovered children can add CPU from before the previous sample.
       const observedCumulativeCpuMs = [...nextLedger.values()].reduce(
         (sum, observation) => sum + observation.row.cpuTimeMs,
         0,
@@ -289,7 +264,6 @@ export function createOwnedCpuLedger(rootPid) {
         observedCpuDeltaMs,
         intervalMs,
         observedCpuLedgerDeltaRatePercent,
-        // Compatibility alias; same ledger-delta-rate semantics, not interval CPU.
         observedCpuPercent: observedCpuLedgerDeltaRatePercent,
         rssKb: processes.reduce((sum, row) => sum + row.rssKb, 0),
         observedProcessIdentities: nextLedger.size,
@@ -355,7 +329,6 @@ export function startStartupSampler({
       while (!stopped && raw.rootPid === null) {
         try {
           const contents = await readPidFile(pidFile, 'utf8');
-          // writeFile may have opened but not completed its tiny write yet.
           if (contents.trim()) raw.rootPid = parsePid(contents);
         } catch (error) {
           if (error.code !== 'ENOENT') throw error;

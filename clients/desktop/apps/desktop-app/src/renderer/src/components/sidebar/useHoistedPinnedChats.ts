@@ -197,9 +197,6 @@ export function useHoistedPinnedChats({
     };
   }, []);
 
-  // Eagerly load Work Entry lists only for inactive Cowork folders whose
-  // sidebar summary reports at least one pinned entry, retrying transient
-  // failures with bounded exponential backoff while the folder stays in scope.
   useEffect(() => {
     const clearRetryTimer = (workspaceId: string): void => {
       const existing = retryTimersRef.current.get(workspaceId);
@@ -310,9 +307,6 @@ export function useHoistedPinnedChats({
     ],
   );
 
-  // Keep item-group stores hydrated and entry snapshots observed for any
-  // collapsed Cowork folder contributing hoisted pinned chats, so `Group >`
-  // works from the hoisted row without expanding its origin folder first.
   const hoistedFolderIdsKey = useMemo(
     () =>
       [...new Set(hoistedPinnedChats.map((item) => item.workspace.id))].join(

@@ -13,9 +13,11 @@ import {
 import {
   currentResumeQueueEntry,
   isTransientResumeQueueError,
+  ResumeQueueEntryRetryError,
   ResumeQueueService,
   type ResumeQueueDependencies,
 } from './resume-queue-service';
+import { ResumeQueueChecks } from './resume-queue-checks';
 import {
   enqueueResumeQueueOnDaemon,
   getResumeQueueFromDaemon,
@@ -29,15 +31,21 @@ interface HostDependencies {
   readLiveAutomaticResumeInterruptionKeys?: ResumeQueueDependencies['readLiveAutomaticResumeInterruptionKeys'];
   dispatch: ResumeQueueDependencies['dispatch'];
   reconcile: ResumeQueueDependencies['reconcile'];
-  canDispatch: (entries: ResumeQueueSnapshot['entries']) => Promise<boolean>;
+  canDispatch: (
+    entries: ResumeQueueSnapshot['entries'],
+  ) => Promise<boolean | string>;
 }
 let queue: ResumeQueueService | undefined;
 let dependencies: HostDependencies | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let shuttingDown = false;
 let started = false;
+const checks = new ResumeQueueChecks();
+let shownWaits = '';
 
-function broadcast(snapshot: ResumeQueueSnapshot): void {
+function broadcast(current: ResumeQueueSnapshot): void {
+  shownWaits = checks.shownKey(current);
+  const snapshot = checks.shown(current);
   for (const window of BrowserWindow.getAllWindows()) {
     if (!window.isDestroyed() && !window.webContents.isDestroyed())
       sendToWebContents(
@@ -75,14 +83,20 @@ export function getResumeQueue(): ResumeQueueService {
     dispatch: async (entry): Promise<'resumed' | 'skipped'> => {
       if (shuttingDown || !dependencies)
         throw new Error('The application is shutting down.');
+      const refusal = checks.refusal(entry.id);
+      if (refusal !== undefined) throw new Error(refusal);
       logMainProcessInfo('[resume-queue] Starting session', {
         id: entry.id,
         kind: entry.target.kind,
       });
       const startedAt = performance.now();
-      const result = await dependencies.dispatch(
-        currentResumeQueueEntry(entry),
-      );
+      const result = await dependencies
+        .dispatch(currentResumeQueueEntry(entry))
+        .catch((error: unknown): never => {
+          if (error instanceof ResumeQueueEntryRetryError)
+            checks.retryLater(entry.id, error);
+          throw error;
+        });
       logMainProcessInfo('[resume-queue] Session dispatched', {
         id: entry.id,
         result,
@@ -98,17 +112,18 @@ export function getResumeQueue(): ResumeQueueService {
   return queue;
 }
 
-export function getResumeQueueSnapshot(): Promise<ResumeQueueSnapshot> {
-  return getResumeQueue().readSnapshot(() => getResumeQueueFromDaemon());
+export async function getResumeQueueSnapshot(): Promise<ResumeQueueSnapshot> {
+  return checks.shown(
+    await getResumeQueue().readSnapshot(() => getResumeQueueFromDaemon()),
+  );
 }
 
-export function enqueueResumeQueueItems(
+export async function enqueueResumeQueueItems(
   items: ResumeQueueItem[],
 ): Promise<ResumeQueueSnapshot> {
-  return getResumeQueue().enqueue(items);
+  return checks.shown(await getResumeQueue().enqueue(items));
 }
 
-/** Called only after interrupted-work recovery, handler registration and renderer readiness. */
 export function startResumeQueue(): void {
   if (started || shuttingDown) return;
   started = true;
@@ -120,7 +135,6 @@ export function startResumeQueue(): void {
         try {
           await service.initialize();
         } catch (error) {
-          // A daemon outage during startup: retry on the next tick.
           if (isTransientResumeQueueError(error)) return;
           throw error;
         }
@@ -128,8 +142,6 @@ export function startResumeQueue(): void {
           try {
             await dependencies?.collect?.(service);
           } catch (error) {
-            // Collection is advisory. A transient read or a full history must
-            // not prevent already accepted native/manual resumes from running.
             logMainProcessError(
               '[resume-queue] Proxy recovery collection failed',
               error,
@@ -142,15 +154,18 @@ export function startResumeQueue(): void {
           snapshot.entries.some((entry) => entry.status === 'waiting')
         ) {
           await service.tick((candidate) =>
-            dependencies
-              ? dependencies.canDispatch([candidate])
-              : Promise.resolve(false),
+            checks.ready(candidate, () =>
+              dependencies
+                ? dependencies.canDispatch([candidate])
+                : Promise.resolve(false),
+            ),
           );
+          const current = service.snapshot();
+          if (checks.shownKey(current) !== shownWaits) broadcast(current);
         }
       })()
         .catch((error: unknown) => {
           if (isTransientResumeQueueError(error)) {
-            // A daemon outage: the queue state is unchanged, so retry next tick.
             logMainProcessError('[resume-queue] Tick deferred', error);
             return;
           }

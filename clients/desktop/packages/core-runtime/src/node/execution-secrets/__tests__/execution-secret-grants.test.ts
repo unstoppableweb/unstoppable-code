@@ -49,8 +49,8 @@ it('redeems a staged grant once and refuses a second redemption', async () => {
 
 it('refuses an unstaged, expired, revoked, widened or narrowed request before reading any value', async () => {
   let now = 0;
-  const read = jest.fn(
-    (): ReturnType<ExecutionSecretReader['read']> => Promise.resolve([]),
+  const read = jest.fn((): ReturnType<ExecutionSecretReader['read']> =>
+    Promise.resolve([]),
   );
   const grants = new ExecutionSecretGrants({
     reader: { read },
@@ -141,8 +141,8 @@ it('turns a reader failure or missing value into unavailable with a fixed messag
 });
 
 it('refuses account-proxy routes as unsupported before reading anything', async () => {
-  const read = jest.fn(
-    (): ReturnType<ExecutionSecretReader['read']> => Promise.resolve([]),
+  const read = jest.fn((): ReturnType<ExecutionSecretReader['read']> =>
+    Promise.resolve([]),
   );
   const grants = new ExecutionSecretGrants({ reader: { read } });
   const proxy: ExecutionSecretBinding = {

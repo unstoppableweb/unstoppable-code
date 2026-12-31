@@ -54,10 +54,6 @@ const REFUSAL_KINDS: Record<OperationLedgerRefusal, CanopyErrorKind> = {
   'unknown-parent': 'failed_precondition',
 };
 
-/**
- * A ledger refusal as `core.operationLedger.refused`, naming the refusal so
- * the owner raises the one the in-process ledger would.
- */
 function translate(error: unknown): unknown {
   if (error instanceof OperationLedgerRefusedError) {
     const { operationId, currentRevision } = error.details;
@@ -92,7 +88,6 @@ function translate(error: unknown): unknown {
   return error;
 }
 
-/** A wire failure as an error payload: the same plane-qualified code rule. */
 function payload(
   error: OperationFailure | undefined,
 ): CanopyErrorPayload | undefined {
@@ -121,11 +116,6 @@ async function translated<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-/**
- * The `core.operationLedger.*` handlers over the ledger owner's service
- * (CAN-6986 L3): each one calls one `OperationService` method with the
- * validated params. The dispatcher admits only the owner's grant.
- */
 export function createCoreOperationLedgerHandlers(
   service: OperationService,
 ): CoreOperationLedgerHandlers {
@@ -156,8 +146,6 @@ export function createCoreOperationLedgerHandlers(
       'core.operationLedger.lookupReceipt': ({ kind, receipt }) =>
         translated(async () => {
           const lookup = await service.lookupReceipt(kind, receipt);
-          // Only a caller that sent a token reads whose attempt the row is;
-          // an earlier caller gets the lookup it always did.
           if (
             lookup.status !== 'in-progress' ||
             receipt.attemptToken !== undefined
@@ -291,11 +279,6 @@ export function createCoreOperationLedgerHandlers(
         })),
     },
     streams: {
-      /*
-       * Every durable change at the ledger's own cursors, for the owner's
-       * subscribers; it resumes from its last cursor after a reconnect, as
-       * `core.operation.events` does.
-       */
       'core.operationLedger.events': async (
         params,
         context,

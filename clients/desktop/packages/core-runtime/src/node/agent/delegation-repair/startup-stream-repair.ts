@@ -35,10 +35,6 @@ export interface StartupStreamRepairScope {
   readonly worktreeId: string;
   readonly identity: string;
   readonly runsDirectory?: string;
-  /**
-   * The runs directory's exact dev and inode as discovery read them. The
-   * repair pass must open this same directory, or the scope fails.
-   */
   readonly expectedRunsDirectory?: {
     readonly dev: bigint;
     readonly ino: bigint;
@@ -49,10 +45,6 @@ export interface StartupStreamRepairScope {
 export interface StartupStreamRepairCandidate {
   readonly scope: StartupStreamRepairScope;
   readonly runsDirectory?: string;
-  /**
-   * The runs directory's dev and inode as discovery read them. The count
-   * must open this same directory, or the scope fails.
-   */
   readonly expectedRunsDirectory?: {
     readonly dev: bigint;
     readonly ino: bigint;
@@ -64,9 +56,6 @@ export interface StartupStreamRepairDiscovery {
   readonly provisionalRecordCount: number;
   readonly failed: number;
   readonly complete: boolean;
-  /**
-   * Positive version 3 record counts per scope (`<projectId>/<worktreeId>`).
-   */
   readonly streamRecordCounts: Readonly<Record<string, number>>;
 }
 
@@ -82,7 +71,6 @@ export interface StartupStreamRepairScopeResult {
   readonly repaired: number;
   readonly failed: number;
   readonly skipped: boolean;
-  /** Version 3 records that the repair read observed, when it completed. */
   readonly observedStreamRecords?: number;
 }
 
@@ -90,7 +78,6 @@ interface ReadOnlyResult {
   readonly missing: boolean;
   readonly counts: Pick<DelegationRecordVersionCounts, 'v3'> &
     Partial<Pick<DelegationRecordVersionCounts, 'v1' | 'v2'>>;
-  /** Records the scan could not read or validate; each fails its scope. */
   readonly damaged?: number;
 }
 
@@ -105,19 +92,13 @@ interface JobDiscovery {
   readonly streamRecordCounts?: Readonly<Record<string, number>>;
 }
 
-/** What the job writes with a checkpoint (checkpoint version 2). */
 export interface StartupStreamRepairCheckpointDetails {
   readonly scopes: Readonly<Record<string, number>>;
-  /** Keep this earlier cutoff instead of advancing it (the zero-count guard). */
   readonly keepCutoff?: number;
 }
 
 export interface StartupStreamRepairJobDependencies {
   readonly discover: () => Promise<JobDiscovery>;
-  /**
-   * ONE read of the last checkpoint per pass: its cutoff and, for version 2,
-   * its per-scope record counts come from the same file.
-   */
   readonly readRepairCheckpoint: (
     now: number,
   ) => Promise<StartupStreamRepairCheckpointState | undefined>;
@@ -142,7 +123,6 @@ export interface StartupStreamRepairJob {
 }
 
 const APP_MANAGED_PROJECT_IDS: readonly string[] = [
-  // Default Bot only: the only Bot until the Bot registry lists the rest.
   APP_ADVISOR_PROJECT_ID,
   PLAN_EXPLORE_CHAT_PROJECT_ID,
   CODE_REVIEW_CHAT_PROJECT_ID,
@@ -150,14 +130,10 @@ const APP_MANAGED_PROJECT_IDS: readonly string[] = [
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
 ];
 
-// These paths are permanently app-managed in paths.ts. The other reserved
-// IDs can also be real indexed workspaces; in that case their index/manifest
-// is authoritative and their canonical root is workspaces/<id>.
 const PERMANENT_APP_MANAGED_PROJECT_IDS: readonly string[] = [
   SHARED_CONTAINER_VIEWER_PROJECT_ID,
 ];
 
-// The host's reads, under the names the job used when it lived in Electron main.
 function getWorkspaceDir(projectId: string): string {
   return startupStreamRepairHostPorts().getWorkspaceDir(projectId);
 }
@@ -211,16 +187,11 @@ function shouldSkipSealedWorkflowScope(
   projectId: string,
   scopeId: string,
 ): boolean {
-  // A sealed workflow assistant scope is never read here. A workflow
-  // assistant can't start a managed delegation (the delegation gate refuses
-  // its runtime), and run records aren't sealed: a phase that lets it
-  // delegate seals them and repairs these scopes through the codec.
   return (
     projectId === PIPELINE_EDITOR_PROJECT_ID && isSealedChatScopeId(scopeId)
   );
 }
 
-/** Exact (bigint) dev and inode text; every revalidation compares this. */
 function identityOf(info: BigIntStats): string {
   return `${String(info.dev)}:${String(info.ino)}`;
 }
@@ -229,7 +200,6 @@ type DirectoryIdentityRead =
   | {
       readonly kind: 'present';
       readonly identity: string;
-      /** Exact (unrounded) dev and inode, for the expected-directory check. */
       readonly dev: bigint;
       readonly ino: bigint;
     }
@@ -245,8 +215,6 @@ async function readDirectoryIdentity(
     return info.isDirectory()
       ? {
           kind: 'present',
-          // The exact text of identityOf: the revalidation reads admit repair
-          // writes, so they never compare rounded values.
           identity: identityOf(info),
           dev: info.dev,
           ino: info.ino,
@@ -381,9 +349,6 @@ async function authoritativeWorkspaceTypes(
       reportFailure();
       continue;
     }
-    // The two hard-routed sentinels stay app-managed even if stale index rows
-    // exist. Other reserved IDs use their canonical indexed workspace when
-    // the index contains them.
     if (
       isBotProjectId(projectId) ||
       PERMANENT_APP_MANAGED_PROJECT_IDS.some((id) => id === projectId)
@@ -680,7 +645,6 @@ async function indexedScopeCandidates(
           )
         ).entries;
       } catch (error) {
-        // Like the Work Entry reader, a missing registry means no entries yet.
         if (errnoCode(error) !== 'ENOENT') reportFailure();
       }
       candidates.push(
@@ -691,7 +655,6 @@ async function indexedScopeCandidates(
           reportFailure,
         )),
       );
-      // Home chats have their own scope, which no Work Entry lists.
       if (!entries.some((entry) => entry.id === COWORK_HOME_WORKTREE_ID)) {
         const home = await coworkHomeCandidate(projectId, reportFailure);
         if (home) candidates.push(home);
@@ -816,7 +779,6 @@ async function appManagedScopeCandidates(
       } catch (error) {
         if (errnoCode(error) !== 'ENOENT') reportFailure();
       }
-      // Default Bot only: the legacy global slot belongs to the Orchestrator.
       if (projectId === APP_ADVISOR_PROJECT_ID) {
         const global = await appAdvisorGlobalCandidate(reportFailure);
         if (global) candidates.push(global);
@@ -895,8 +857,6 @@ export async function createStartupStreamRepairDiscovery(
     try {
       const result = await readOnly(candidate);
       if (result.missing) continue;
-      // A damaged record fails the scope (the pass stays incomplete), but its
-      // healthy version 3 records are still repaired.
       if ((result.damaged ?? 0) > 0) failed += 1;
       const provisionalRecordCount = result.counts.v3;
       if (provisionalRecordCount > 0) {
@@ -957,8 +917,6 @@ export async function discoverStartupStreamRepairScopes(): Promise<JobDiscovery>
     candidates,
     async (candidate): Promise<ReadOnlyResult> => {
       if (!candidate.runsDirectory) return { missing: true, counts: { v3: 0 } };
-      // Version prefixes only: discovery needs no record bodies (CAN-7164).
-      // The count must open the directory discovery identified.
       return new FileDelegationStorage(candidate.runsDirectory, {
         create: false,
         ...(candidate.expectedRunsDirectory
@@ -995,10 +953,7 @@ export function createStartupStreamRepairJob(
     let scopes: readonly StartupStreamRepairScope[] = [];
     let streamRecordCounts: Readonly<Record<string, number>> | undefined;
     let cutoff: number | undefined;
-    // The per-scope numbers of the last checkpoint (version 2 only): the
-    // version 3 records that a pass audited and covered.
     let previous: Readonly<Record<string, number>> | undefined;
-    // The version 3 records that each scope's repair read observed.
     const observedStream = new Map<string, number>();
     try {
       const discovery = await dependencies.discover();
@@ -1021,7 +976,6 @@ export function createStartupStreamRepairJob(
         cutoff = state?.cutoff;
         previous = state?.scopes;
       } catch {
-        // An unreadable checkpoint is a full-audit condition, not a failed pass.
         cutoff = undefined;
         previous = undefined;
       }
@@ -1033,10 +987,6 @@ export function createStartupStreamRepairJob(
           complete = false;
           break;
         }
-        // Per-scope coverage: with version 2 counts, the saved cutoff applies
-        // only to a scope whose version 3 records the last checkpoint saved as
-        // audited and covered. Omitted scopes and scopes saved as zero in a
-        // previous checkpoint are audited in full. No v2 map: global cutoff.
         const key = `${scope.projectId}/${scope.worktreeId}`;
         const scopeCutoff =
           previous === undefined || (previous[key] ?? 0) > 0
@@ -1063,9 +1013,6 @@ export function createStartupStreamRepairJob(
     if (complete && !stopped) {
       try {
         const discoveredStream = streamRecordCounts ?? {};
-        // Compare against the whole scan before bounding saved coverage.
-        // A real drop retains the cutoff. Dropped scopes are omitted so they
-        // receive a full audit if they return.
         const streamDropped = Array.from(observedStream).some(
           ([key, records]): boolean => records < (discoveredStream[key] ?? 0),
         );

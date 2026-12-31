@@ -7,7 +7,6 @@ setGitHubBrokerProvider(getGitHubBroker);
 
 export * from '@canopy/desktop-shared/node/github/merge-queue-read-model';
 
-/** Legacy IPC validation, before canonical envelope validation. */
 export function validateGitHubMergeQueueRequest(
   request: GitHubMergeQueueRequest,
 ): void {

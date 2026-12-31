@@ -9,37 +9,18 @@ import {
 } from './plugin-copy-references';
 import { readOtherPluginCopyReaderLeases } from './plugin-copy-reader-lease';
 
-/** CAN-9911 I4a (Ruling 16:12 Q8): at most one GC run in this window. */
 export const COMPAT_GC_INTERVAL_MS = 6 * 60 * 60 * 1000;
-/** Q2: a key's mtime and its first non-current mark must both be this old. */
 export const COMPAT_GC_GRACE_MS = 24 * 60 * 60 * 1000;
-/**
- * Build temps are private until publication, so readers never lease them.
- * Q4 assumes a builder outside D3 finishes within an hour. A longer build
- * needs its own lease before this grace can safely cover it.
- */
 export const COMPAT_GC_TEMP_GRACE_MS = 60 * 60 * 1000;
-/** Under the compat root, written only by the daemon GC (atomic rename). */
 export const COMPAT_GC_MARKS_FILE = '.gc-marks.json';
 
 export interface CodexCompatGcEntry {
-  /** Relative to the compat root, forward slashes: `<mkt>/<plugin>/<name>`. */
   readonly path: string;
-  /** A key dir, a `.tmp-*` build temp, or a `.gc-*` quarantined key. */
   readonly kind: 'key' | 'temp' | 'quarantine';
   readonly mtimeMs: number;
-  /** `<mkt>/<plugin>|mcp-<bool>` from the key's sidecar; none if unreadable. */
   readonly variant?: string;
 }
 
-/**
- * The pure GC rule. A key goes only when it is not current (no Codex compat
- * facet points inside it and it is not the newest key of its MCP variant),
- * no live reader leases it, its mtime is past the grace, and it was already
- * marked non-current by a run at least the grace ago. Any lease that cannot
- * be judged deletes nothing. A `.tmp-*` past its grace and a `.gc-*` left by
- * a crash between rename and removal always go.
- */
 export function selectCodexCompatGc(input: {
   readonly entries: readonly CodexCompatGcEntry[];
   readonly current: (entry: string) => boolean;
@@ -54,7 +35,7 @@ export function selectCodexCompatGc(input: {
     if (!seen || entry.mtimeMs > seen.mtimeMs) newest.set(entry.variant, entry);
   }
   const remove: string[] = [];
-  const marks: Record<string, number> = {}; // first seen non-current
+  const marks: Record<string, number> = {};
   for (const entry of input.entries) {
     const age = input.now - entry.mtimeMs;
     if (entry.kind !== 'key') {
@@ -85,7 +66,6 @@ async function childDirs(dir: string): Promise<string[]> {
   const entries = await fs
     .readdir(dir, { withFileTypes: true })
     .catch(() => []);
-  // Symlinks and files are never GC entries.
   return entries.filter((entry) => entry.isDirectory()).map((e) => e.name);
 }
 
@@ -95,7 +75,6 @@ const readJson = (file: string): Promise<unknown> =>
     .then((text): unknown => JSON.parse(text))
     .catch(() => undefined);
 
-/** Every key, temp and quarantine dir under `<mkt>/<plugin>`; `_aggregate` excluded (Q9). */
 async function scan(compatRoot: string): Promise<CodexCompatGcEntry[]> {
   const entries: CodexCompatGcEntry[] = [];
   for (const mkt of await childDirs(compatRoot)) {
@@ -110,7 +89,6 @@ async function scan(compatRoot: string): Promise<CodexCompatGcEntry[]> {
           : name.startsWith('.gc-')
             ? 'quarantine'
             : 'key';
-        // A pre-P0 `<plugin>/local` keeps its sidecar beside it.
         const sidecar = (await readJson(
           path.join(
             parent,
@@ -134,7 +112,6 @@ async function scan(compatRoot: string): Promise<CodexCompatGcEntry[]> {
   return entries;
 }
 
-/** Read-only attributes cleared first on a retry (win32), as the capability store does. */
 async function makeWritable(target: string): Promise<void> {
   const stat = await fs.lstat(target);
   if (stat.isSymbolicLink()) return;
@@ -144,23 +121,13 @@ async function makeWritable(target: string): Promise<void> {
       await makeWritable(path.join(target, name));
 }
 
-/**
- * CAN-9911 I4a: one keyed GC run over `<data>/plugin-cache/codex-compatibility`,
- * for the daemon, its sole deleter, to call holding the D3 marketplace lock.
- * Skipped inside the interval, or when the catalog is not read valid as is.
- * Each removal renames the dir to `.gc-<name>-<uuid>` beside it, then removes
- * that; a rename the OS refuses (a win32 handle) keeps the key and its mark.
- */
 export async function runCodexCompatGc(options: {
   readonly dataRoot: string;
   readonly now?: number;
-  readonly rename?: (from: string, to: string) => Promise<void>;
 }): Promise<{ ran: boolean; removed: string[] }> {
   const managedRoot = path.join(options.dataRoot, 'plugin-cache');
   const compatRoot = path.join(managedRoot, 'codex-compatibility');
   const marksFile = path.join(compatRoot, COMPAT_GC_MARKS_FILE);
-  // A junction at either level escapes the directory the daemon owns.
-  // Validate before reading marks, as well as before any destructive walk.
   const [data, cache, compat, resolved] = await Promise.all([
     fs.realpath(options.dataRoot).catch(() => undefined),
     fs.lstat(managedRoot).catch(() => undefined),
@@ -218,10 +185,7 @@ export async function runCodexCompatGc(options: {
   });
   const marks = { ...selection.marks };
   const removed: string[] = [];
-  const rename = options.rename ?? fs.rename;
   for (const entry of selection.remove) {
-    // Lease publication and rename are not atomic. A reader arriving after
-    // this last check can still lose the key and rebuild on a cache miss.
     if (marks[entry] !== undefined && (await leasedNow(entry))) continue;
     let doomed = full(entry);
     if (!path.basename(entry).startsWith('.gc-')) {
@@ -230,9 +194,9 @@ export async function runCodexCompatGc(options: {
         `.gc-${path.basename(entry)}-${randomUUID()}`,
       );
       try {
-        await rename(full(entry), doomed);
+        await fs.rename(full(entry), doomed);
       } catch {
-        continue; // EPERM/EBUSY/EACCES on win32: kept, mark kept.
+        continue;
       }
     }
     delete marks[entry];
@@ -243,7 +207,7 @@ export async function runCodexCompatGc(options: {
         await makeWritable(doomed);
         await fs.rm(doomed, { recursive: true, force: true, maxRetries: 3 });
       })
-      .catch(() => undefined); // A `.gc-*` left here goes next run.
+      .catch(() => undefined);
   }
   const temp = `${marksFile}.${randomUUID()}.tmp`;
   await fs.writeFile(temp, JSON.stringify({ lastRunAt: now, marks }));

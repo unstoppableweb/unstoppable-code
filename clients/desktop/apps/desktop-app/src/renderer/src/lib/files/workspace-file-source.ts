@@ -15,13 +15,7 @@ import { isWebCoreScope } from '../chat-authority';
 import { createWebCoreFileOperations } from './web-core-file-operations';
 import { createWebCoreFileSource } from './web-core-file-source';
 
-/** The file reads and writes the explorer and viewer make for one work entry (CAN-6175 D2). */
 export interface WorkspaceFileSource {
-  /**
-   * The files are on this computer: the OS can open, reveal, watch and trash
-   * them, and main copies them. A cloud chat's sandbox files are none of
-   * these, so the explorer hides those actions.
-   */
   readonly onThisComputer: boolean;
   getFileIndex(request: FileIndexRequest): Promise<FileIndexResponse>;
   getFileTreeRoots(
@@ -36,7 +30,6 @@ export interface WorkspaceFileSource {
   readFileContent(request: FileContentRequest): Promise<FileContentResponse>;
 }
 
-/** The local IPC reads, unchanged; `window.api` is read at call time. */
 export const localWorkspaceFileSource: WorkspaceFileSource = {
   onThisComputer: true,
   getFileIndex: (request) => window.api.getFileIndex(request),
@@ -48,7 +41,6 @@ export const localWorkspaceFileSource: WorkspaceFileSource = {
 
 let webCoreFileSource: WorkspaceFileSource | null = null;
 
-/** A cloud chat's work entry reads through the web core; any other, locally. */
 export function workspaceFileSourceFor(
   worktreeId: string,
 ): WorkspaceFileSource {
@@ -59,7 +51,6 @@ export function workspaceFileSourceFor(
 
 let webCoreFileOperations: ScopedFileOperations | null = null;
 
-/** The shared viewer's file operations for a cloud chat; undefined keeps IPC. */
 export function scopedFileOperationsFor(
   worktreeId: string,
 ): ScopedFileOperations | undefined {

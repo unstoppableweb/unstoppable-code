@@ -23,13 +23,6 @@ import type {
 } from './project-defaults-model';
 import { RecommendedConnectorsCardSkeleton } from './recommended-connectors-skeleton';
 
-/**
- * The Project defaults page's cards and its loading state, light so the
- * organization Settings route skeleton can draw them before the page's
- * sections load.
- */
-
-/** The cards the page shows, in order. */
 export function projectDefaultKinds(
   agentsAndPipelinesEnabled: boolean,
 ): readonly ProjectDefaultKind[] {
@@ -68,8 +61,6 @@ export const PROJECT_DEFAULTS_CARD_COPY: Record<
       'A model preset that is on is available in every project, including new ones.',
     empty: 'No model presets are shared with this organization yet',
   },
-  // The `pipeline` kind is shown as a workflow, as the Workflows library
-  // and Customize name it.
   pipeline: {
     title: 'Workflows',
     subtitle:
@@ -234,18 +225,10 @@ function SampleSkeleton({
 }
 
 export interface ProjectDefaultsSkeletonProps {
-  /** Organization projects are on: the page also lists agents and workflows. */
   readonly agentsAndPipelinesEnabled: boolean;
-  /** The viewer may change the defaults (owners and admins). */
   readonly canEdit: boolean;
 }
 
-/**
- * The page while it loads, card for card as an organization with something
- * shared lays it out: the search row, one card per kind with a sample row,
- * then Shared connections and Recommended connectors for an editor. Card
- * titles show; their contents are bars.
- */
 export function ProjectDefaultsSkeleton({
   agentsAndPipelinesEnabled,
   canEdit,

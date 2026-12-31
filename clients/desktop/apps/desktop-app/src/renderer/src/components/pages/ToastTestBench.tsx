@@ -3,13 +3,6 @@ import { Stack, Heading, NoticeButton } from '@canopy/ui-shared/components';
 import { useGitHubStore } from '@/stores/githubStore';
 import { TOAST_TEST_SAMPLES, type ToastSample } from './toastTestSamples';
 
-/**
- * Development-only bench on the Notice states page: each button raises a real
- * toast through the store the app uses, so the shipping `ToastContainer`
- * renders it in place. Every sample is forced in-app and never raises a
- * native banner, so it shows whatever the notification settings are.
- */
-
 function raiseToast(sample: ToastSample): void {
   useGitHubStore.getState().addToast(sample.message, sample.type, undefined, {
     ...sample.meta,

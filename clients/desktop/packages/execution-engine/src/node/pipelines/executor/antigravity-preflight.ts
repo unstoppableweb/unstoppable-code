@@ -10,11 +10,6 @@ const GOOGLE_STEP_ACTIONS = new Set([
 const DONE = new Set(['success', 'skipped']);
 const INPUT_REFERENCE = /^\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}$/;
 
-/**
- * The step's model when it is certainly known before the run: a literal, or
- * exactly one run input. Any other expression or alias is left to the step
- * runner, which refuses an unavailable Google model before inference.
- */
 function knownStepModel(
   model: unknown,
   inputs: ExecutionState['inputs'],
@@ -29,22 +24,11 @@ function knownStepModel(
   return value.includes('${{') ? undefined : value;
 }
 
-/**
- * Whether a Google step of this run is expected to run and has not finished
- * in every variant yet. This is an early signal, not a schedule: work that may
- * be skipped or is allowed to fail is left to the step runner's own refusal,
- * as before. That covers steps and jobs with an `if:` condition or a literal
- * or expression `continue_on_error`, jobs with an iteration expression or a
- * dynamic matrix (which can expand to nothing), and every job that depends,
- * directly or not, on such a job. Groups that already
- * ended are ignored. An unexpanded group that has not ended has no results,
- * so its Google steps count as pending.
- */
 export function runStillNeedsGoogle(state: ExecutionState): boolean {
   const pipeline = state.pipeline_snapshot;
   const jobs = Object.entries(pipeline.jobs);
   const mayNotRun = new Set<string>();
-  for (let grew = true; grew; ) {
+  for (let grew = true; grew;) {
     grew = false;
     for (const [jobId, job] of jobs) {
       if (mayNotRun.has(jobId)) continue;
@@ -84,11 +68,6 @@ export function runStillNeedsGoogle(state: ExecutionState): boolean {
   return false;
 }
 
-/**
- * Refuses a run, before any job starts, when it still needs a Google step
- * that this host cannot run now. Covers start, resume, retry, rerun, child
- * and scheduled runs, which all start through the same executor.
- */
 export async function assertGoogleAvailableForRun(
   state: ExecutionState,
   runtime: ExecutionRuntime,
@@ -96,7 +75,6 @@ export async function assertGoogleAvailableForRun(
 ): Promise<void> {
   if (!runStillNeedsGoogle(state)) return;
   const runner = runtime.antigravityPromptRunner;
-  // A run cancelled now takes the executor's cancelled path.
   if (signal?.aborted) return;
   if (!runner)
     throw new Error(
@@ -105,7 +83,6 @@ export async function assertGoogleAvailableForRun(
   try {
     await runner.preflight?.(signal);
   } catch (error) {
-    // A run cancelled during the check takes the executor's cancelled path.
     if (signal?.aborted) return;
     throw error;
   }

@@ -1,9 +1,3 @@
-// Store-free, props-in/callbacks-out presentation for a Canopy AskUserQuestion.
-// Shared between the desktop renderer (via a thin store-connected wrapper) and
-// the web portal (via the ChatPartView interaction context / message-renderer).
-// This module is display-only: NO stores, IPC, fetching, Electron, or Next
-// imports — hosts thread in the projected protocol state plus submit/dismiss
-// callbacks.
 import { ListRowFrame } from '../../primitives/ListRow';
 import { Dot } from '../../primitives/Badge';
 import {
@@ -44,14 +38,11 @@ import {
 } from '../../lib/replay-privacy';
 import { TranscriptCard } from './TranscriptCard';
 
-// A pending-input form: the neutral group box (docs/design/surfaces.md).
 const QUESTION_BOX_CLASS = surfaceClassName({
   variant: 'subtle',
   corner: '16',
 });
 
-// Browsers ignore autocomplete="off" on a password field; keep password
-// managers from saving or filling an agent's secret.
 const SECRET_FIELD_PROPS = {
   autoComplete: 'off',
   'data-1p-ignore': true,
@@ -63,22 +54,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-// ---------------------------------------------------------------------------
-// Question identity (matching lives in `ask-user-question-presentation.ts`)
-// ---------------------------------------------------------------------------
-
-/** Whether a tool-use id was minted by a Codex ask-user path (`codex-*`). */
 export function isCodexAskUserToolUseId(
   toolUseId: string | undefined,
 ): boolean {
   return typeof toolUseId === 'string' && toolUseId.startsWith('codex-');
 }
 
-/**
- * Parse the ordered question text from a serialized AskUserQuestion tool input
- * (`{ questions: [{ question }] }`). Returns `undefined` when the input is not
- * parseable question JSON, so only an exact tool-use id can match it.
- */
 export function parseAskUserQuestionTexts(
   input: string | undefined,
 ): string[] | undefined {
@@ -99,16 +80,6 @@ export function parseAskUserQuestionTexts(
   return texts.length > 0 ? texts : undefined;
 }
 
-// ---------------------------------------------------------------------------
-// Answered read-only display
-// ---------------------------------------------------------------------------
-
-/**
- * Normalized answered-display row consumed by {@link AnsweredQuestionsBlock}.
- * `answer` is the already-joined selected options (', '); `additional` is the
- * optional freeform text. `secret` masks `additional` as `[hidden]` even if an
- * unredacted value reaches the component (defense-in-depth).
- */
 export interface AnsweredQuestionDisplay {
   question: string;
   answer: string;
@@ -116,15 +87,12 @@ export interface AnsweredQuestionDisplay {
   secret?: boolean;
 }
 
-/** Map projected protocol answers into the normalized answered-display rows. */
 export function answersToDisplay(
   answers: readonly RemoteControlAskUserQuestionAnswer[],
   questions?: readonly RemoteControlAskUserQuestion[],
 ): AnsweredQuestionDisplay[] {
   if (!Array.isArray(answers)) return [];
   return answers.flatMap((answer: unknown, i: number) => {
-    // Restored/projected data may predate validation. Malformed answers still
-    // settle the record, but must never fabricate text or crash the transcript.
     if (
       !isRecord(answer) ||
       typeof answer.question !== 'string' ||
@@ -147,15 +115,11 @@ export function answersToDisplay(
   });
 }
 
-/** Grouped read-only answers; secret freeform is always shown as `[hidden]`. */
 export const AnsweredQuestionsBlock = memo(function AnsweredQuestionsBlock({
   answers,
 }: {
   answers: readonly AnsweredQuestionDisplay[];
 }): JSX.Element {
-  // The changed-files card's surface with no header: each answer in its
-  // own 12px-inset section, hairlines between them. The question is the
-  // quiet 12px line, cut after two lines; the answer is the main line.
   return (
     <TranscriptCard data-testid="answered-questions">
       <div className="flex flex-col">
@@ -203,17 +167,6 @@ export const AnsweredQuestionsBlock = memo(function AnsweredQuestionsBlock({
   );
 });
 
-// ---------------------------------------------------------------------------
-// Interactive question form
-// ---------------------------------------------------------------------------
-
-/**
- * Serializable in-progress answers for one question request, so a host can
- * keep them while the card is unmounted (for example across a panel switch).
- * Keys of `selections` and `otherTexts`, and entries of `otherSelected`, are
- * question indexes. May contain secret answers: hosts must keep drafts in
- * memory only.
- */
 export interface AskUserQuestionDraft {
   readonly step: number;
   readonly selections: Readonly<Record<number, readonly string[]>>;
@@ -223,49 +176,23 @@ export interface AskUserQuestionDraft {
 }
 
 export interface AskUserQuestionCardProps {
-  /** Projected protocol state for this question request. */
   state: RemoteControlAskUserQuestionState;
-  /** Optional host markdown renderer for question/header text. */
   renderMarkdown?: (markdown: string) => ReactNode;
-  /** Hard-disable all controls (e.g. host not connected). */
   disabled?: boolean;
-  /** Async questions preselect the first option but never submit automatically. */
   defaultFirstOption?: boolean;
-  /** The in-flight action, if any. Drives button labels + `aria-busy`. */
   busy?: 'answer' | 'dismiss' | null;
-  /** When true, render read-only with the reconnect helper. */
   disconnected?: boolean;
-  /** Which action last failed, so the matching retry copy is shown. */
   errorKind?: 'submit' | 'dismiss' | null;
-  /** Submit the structured answers (raw freeform; host redacts for display). */
   onSubmit: (answers: RemoteControlAskUserQuestionAnswer[]) => void;
-  /** Dismiss the question without answering. */
   onDismiss: () => void;
-  /**
-   * Render without the card's own surface, for a host that places the form
-   * inside a surface it already draws (the desktop composer dock).
-   */
   embedded?: boolean;
-  /**
-   * In-progress answers to restore for `state.requestId`. Read only on mount
-   * and when the request changes; when present it replaces
-   * `defaultFirstOption` seeding.
-   */
   draft?: AskUserQuestionDraft;
-  /**
-   * Reported with the next form state each time the person changes a step,
-   * selection, freeform text or the minimized state. Not reported for submit,
-   * dismiss, or a request change.
-   */
   onDraftChange?: (draft: AskUserQuestionDraft) => void;
 }
 
-/** Local form state behind the interactive card. */
 interface QuestionForm {
   readonly step: number;
   readonly minimized: boolean;
-  // Per-question selected real options (Other tracked separately, never as a
-  // magic option string that could collide with a genuine option value).
   readonly selections: ReadonlyMap<number, ReadonlySet<string>>;
   readonly otherSelected: ReadonlySet<number>;
   readonly otherTexts: ReadonlyMap<number, string>;
@@ -340,15 +267,10 @@ function initialForm(
     : seededForm(questions, defaultFirstOption);
 }
 
-/** Short `select` lists read faster as visible rows than behind a dropdown. */
 const SELECT_AS_ROWS_MAX_OPTIONS = 5;
 
 type PresentedControl = RemoteControlAskUserQuestion['control'];
 
-/**
- * Whether a choice question offers "Other" for the person's own answer: every
- * choice does, unless the provider cannot accept one.
- */
 function offersOwnAnswer(question: RemoteControlAskUserQuestion): boolean {
   const choice =
     question.control === undefined ||
@@ -357,11 +279,6 @@ function offersOwnAnswer(question: RemoteControlAskUserQuestion): boolean {
   return choice && question.allowOther !== false;
 }
 
-/**
- * The control the card actually draws for a question. A multi-select `select`
- * always renders as checkbox rows: the native list box cannot take our
- * styling and hides multiple selection behind modifier-clicks.
- */
 function presentedControl(
   question: RemoteControlAskUserQuestion,
 ): PresentedControl {
@@ -372,22 +289,9 @@ function presentedControl(
     : question.control;
 }
 
-// One 8px inset on every side: 8 + the 20px text line + 8 fills the 36px row,
-// and the 44px coarse-pointer row takes 12px so its content stays centred.
-
-/**
- * A row whose choice is a `ChoiceField`: the row keeps the hover and focus
- * fill, and the field's `row` layout makes its label the padded, touch-sized
- * row itself, so a click anywhere on the row (its padding and letter hint
- * included) toggles the choice.
- */
-/** Letter shortcut, shown while the row is hovered or focused. */
 function ChoiceShortcut({ index }: { index: number }): JSX.Element | null {
   if (index >= 26) return null;
   return (
-    // The cap is 18px on the row's 20px text line, so 1px down centres it:
-    // 9px from the row's top and bottom. 1px in from the row's 8px padding
-    // puts it 9px from the end too, and its corner nests in the row's.
     <span
       aria-hidden="true"
       data-testid="ask-user-question-choice-shortcut"
@@ -398,7 +302,6 @@ function ChoiceShortcut({ index }: { index: number }): JSX.Element | null {
   );
 }
 
-/** The `Select` value (an option's index) of a single-select answer. */
 function selectedOptionValue(
   options: readonly string[],
   selected: ReadonlySet<string>,
@@ -431,8 +334,6 @@ function AskUserQuestionCardImpl({
   draft,
   onDraftChange,
 }: AskUserQuestionCardProps): JSX.Element {
-  // Behind refs so a host's per-render values neither re-seed the form nor
-  // re-run effects.
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const onDraftChangeRef = useRef(onDraftChange);
@@ -440,8 +341,6 @@ function AskUserQuestionCardImpl({
   const [form, setForm] = useState<QuestionForm>(() =>
     initialForm(draft, state.questions, defaultFirstOption),
   );
-  // The latest form, so each handler computes and reports the exact next state
-  // it sets, even before React re-renders.
   const formRef = useRef(form);
   const commitForm = useCallback(
     (change: (current: QuestionForm) => QuestionForm): void => {
@@ -467,7 +366,6 @@ function AskUserQuestionCardImpl({
     [commitForm],
   );
   const minimizedButton = useRef<HTMLButtonElement>(null);
-  // Seeded from the restored form so only a user toggle moves focus.
   const previouslyMinimized = useRef(minimized);
   const stepHeading = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -484,10 +382,6 @@ function AskUserQuestionCardImpl({
   const [validationError, setValidationError] = useState<string | null>(null);
   const validationErrorId = useId();
 
-  // Reset local form state whenever the request changes so a recycled card
-  // never carries a previous prompt's selection: restore the new request's
-  // draft when the host has one. Not reported, so the previous form is never
-  // reported under the new request.
   const prevRequestId = useRef(state.requestId);
   useEffect(() => {
     if (prevRequestId.current !== state.requestId) {
@@ -520,7 +414,6 @@ function AskUserQuestionCardImpl({
           options.add(option);
         }
         const nextOther = new Set(prev.otherSelected);
-        // Radio semantics: choosing a concrete option clears Other.
         if (!multiSelect) nextOther.delete(qIdx);
         return {
           ...prev,
@@ -538,7 +431,6 @@ function AskUserQuestionCardImpl({
         const nextOther = new Set(prev.otherSelected);
         if (nextOther.has(qIdx)) nextOther.delete(qIdx);
         else nextOther.add(qIdx);
-        // Radio semantics: choosing Other clears the concrete selections.
         const nextSelections =
           !multiSelect && prev.selections.has(qIdx)
             ? new Map(prev.selections).set(qIdx, new Set<string>())
@@ -612,7 +504,6 @@ function AskUserQuestionCardImpl({
   const controlsDisabled =
     disabled === true || disconnected === true || busy != null;
 
-  // Delivery state the user should know about while the form stays open.
   const deliveryNotice = disconnected
     ? {
         intent: 'neutral' as const,
@@ -633,7 +524,6 @@ function AskUserQuestionCardImpl({
           }
         : null;
 
-  // Answered records render read-only, never the interactive form.
   if (state.answered) {
     return (
       <div data-testid="ask-user-question-card">
@@ -683,7 +573,6 @@ function AskUserQuestionCardImpl({
   const nativeField =
     q !== undefined && (isDirectField(q) || control === 'select');
   const QuestionLabel = nativeField ? 'label' : 'div';
-  // Content-bearing names point at blocked text: replay records attributes.
   const headerId = `${groupName}-header`;
   const questionId = `${groupName}-question`;
 
@@ -702,7 +591,6 @@ function AskUserQuestionCardImpl({
         handleSubmit();
       }}
       onKeyDown={(event) => {
-        // A TextArea that already submitted on Cmd+Enter prevents the default.
         if (event.defaultPrevented) return;
         if (controlsDisabled || event.nativeEvent.isComposing || event.repeat)
           return;
@@ -731,8 +619,6 @@ function AskUserQuestionCardImpl({
           const actionButton = target.closest(
             'button:not([data-question-option])',
           );
-          // A phone keyboard has no Shift+Enter, so Enter in a textarea adds a
-          // line on touch and the button advances.
           const touchNewline =
             target.matches('textarea') && isCoarsePointerNow();
           if (
@@ -828,7 +714,6 @@ function AskUserQuestionCardImpl({
 
           <div className="-mx-2 flex flex-col gap-0.5">
             {isDirectField(q) ? (
-              // The agent writes the placeholder; replay masks it and records the field.
               <div className={`${REPLAY_MASK_CLASS} px-2`}>
                 {q.control === 'textarea' && !q.secret ? (
                   <TextArea
@@ -860,7 +745,6 @@ function AskUserQuestionCardImpl({
                 <Select
                   id={groupName}
                   aria-labelledby={questionId}
-                  // Values are indexes: replay records them.
                   options={q.options.map((option, optionIndex) => ({
                     value: String(optionIndex),
                     label: option,
@@ -1002,7 +886,6 @@ function AskUserQuestionCardImpl({
       {validationError && (
         <div>
           <FieldError id={validationErrorId} announce>
-            {/* The message can quote the question. */}
             <span className={REPLAY_BLOCK_CLASS}>{validationError}</span>
           </FieldError>
         </div>
@@ -1056,8 +939,4 @@ function AskUserQuestionCardImpl({
   );
 }
 
-/**
- * Memoized so a streaming transcript frame that appends a new part does not
- * re-render an unrelated, already-settled card.
- */
 export const AskUserQuestionCard = memo(AskUserQuestionCardImpl);

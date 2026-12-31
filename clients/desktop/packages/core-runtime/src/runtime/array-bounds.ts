@@ -5,24 +5,10 @@ import {
   type CanopyOperationError,
 } from './errors';
 
-/** Deepest nesting a bounds walk follows before it refuses the value. */
 export const ARRAY_BOUNDS_MAX_DEPTH = 64;
-/** Most array slots and object entries one bounds walk visits. */
 export const ARRAY_BOUNDS_MAX_NODES = 1_000_000;
-/**
- * The length an array declared without `.max()` may reach before the
- * operation's schema runs (CAN-9223).
- */
 export const UNDECLARED_ARRAY_MAX_ITEMS = 10_000;
-/**
- * The entries a record declared without a cap may hold before the
- * operation's schema runs (CAN-9223).
- */
 export const UNDECLARED_RECORD_MAX_ENTRIES = 10_000;
-/**
- * Where a record schema built by the protocol's bounded record helper keeps
- * its entry cap, so the walk can read it before the record's own check runs.
- */
 const MAX_ENTRIES_MARKER = Symbol.for('canopy.maxEntries');
 
 interface ArrayBounds {
@@ -41,11 +27,6 @@ interface Bounds {
 
 const UNCHECKED: Bounds = { array: undefined, object: undefined };
 
-/**
- * Bounds for a schema that recurses or nests past
- * {@link ARRAY_BOUNDS_MAX_DEPTH}: every list below holds at most the
- * undeclared cap and no gaps, and the walk's own depth and size limits apply.
- */
 const RECURSIVE: Bounds = { array: undefined, object: undefined };
 RECURSIVE.array = { maxItems: UNDECLARED_ARRAY_MAX_ITEMS, element: RECURSIVE };
 RECURSIVE.object = {
@@ -99,11 +80,6 @@ function mergeObjectBounds(
   return { keys, rest, maxEntries };
 }
 
-/**
- * Schema types whose own parse never visits list items or record entries one
- * by one, so the walk leaves their values to them. Any type outside this set
- * and the followed ones gets the generic bound.
- */
 const OPAQUE_LEAVES = new Set([
   'any',
   'bigint',
@@ -137,7 +113,6 @@ const WRAPPERS = new Set([
   'nonoptional',
 ]);
 
-/** The internal definition zod keeps on every schema, read structurally. */
 function definitionOf(schema: unknown): {
   internals: object;
   definition: object;
@@ -178,14 +153,6 @@ function declaredMaxEntries(schema: unknown): number | undefined {
   return typeof marked === 'number' ? marked : undefined;
 }
 
-/**
- * The arrays, sets and records a schema declares, with the most items or
- * entries each may hold. Union branches merge, keeping each largest cap, so no
- * branch's parse can meet a longer list. Opaque values (`unknown`, `any`,
- * custom checks such as JSON values) are not followed: their schemas never
- * visit list items one by one. Where a schema recurses, or has a type the walk
- * does not know, {@link RECURSIVE} bounds what lies below.
- */
 function compileBounds(
   schema: unknown,
   inProgress: Set<unknown>,
@@ -301,11 +268,6 @@ function boundsFor(schema: object): Bounds {
   return bounds;
 }
 
-/**
- * Where a refusal happened, built only when one is reported. Only keys a
- * schema declares are named; any other key shows as `*`, so a refusal never
- * repeats the request's content.
- */
 interface Location {
   parent: Location | undefined;
   segment: string | number;
@@ -343,14 +305,6 @@ function refusal(
   );
 }
 
-/**
- * Refuses params whose declared arrays are sparse or longer than their cap,
- * before the operation's schema visits any item (CAN-9223). zod 4 checks
- * `.max()` only after parsing every slot, so a 1,000,000-slot list would cost
- * one issue per slot. The walk follows only the schema's declared structure,
- * goes at most {@link ARRAY_BOUNDS_MAX_DEPTH} deep and visits at most
- * {@link ARRAY_BOUNDS_MAX_NODES} slots and entries, refusing beyond either.
- */
 export function refuseUnboundedArrays(
   schema: CanopySchema | object,
   params: unknown,
@@ -481,14 +435,6 @@ function walkBounds(
   }
 }
 
-/**
- * Refuses arguments holding a sparse list anywhere, before any handler code or
- * schema reads them (CAN-9223). Structured clone carries holes, so a list of
- * 1,000,000 slots with two items crosses IPC in a few bytes. The walk follows
- * lists, plain objects, maps and sets at most {@link ARRAY_BOUNDS_MAX_DEPTH}
- * deep and visits at most {@link ARRAY_BOUNDS_MAX_NODES} values, refusing
- * beyond either.
- */
 export function refuseSparseArrays(
   subject: string,
   args: readonly unknown[],

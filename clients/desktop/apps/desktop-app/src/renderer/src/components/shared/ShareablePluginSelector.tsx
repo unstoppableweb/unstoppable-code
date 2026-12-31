@@ -18,7 +18,6 @@ interface ShareablePluginSelectorProps {
   onChange: (next: ShareablePluginRef[]) => void;
   emptyText?: string;
   helperText?: string;
-  /** Show the selected portable manifest as a locked, read-only table. */
   manifestOnly?: boolean;
 }
 
@@ -32,7 +31,6 @@ interface PortableRowEntry {
   row: UnifiedTableRow;
   ref: ShareablePluginRef;
   refKey: string;
-  /** Every key a selection may name this row by (CAN-10001). */
   matchKeys: readonly string[];
 }
 
@@ -42,10 +40,6 @@ function buildMissingSelectionRow(
 ): UnifiedTableRow {
   const display = buildShareablePluginDisplay(ref);
   const kind = ref.type === 'skill' ? 'skill' : 'plugin';
-  // GitHub-backed marketplace plugins render the repo glyph; built-in
-  // marketplace plugins (and built-in skills) render the app glyph. The
-  // historical `claude_plugin` discriminator is preserved for backward
-  // compatibility but is not surfaced to end users.
   const sourceIcon =
     ref.type === 'codex_plugin'
       ? 'app'
@@ -107,17 +101,6 @@ function buildSourceOptionForMissingRef(ref: ShareablePluginRef): SourceOption {
   };
 }
 
-/**
- * Reusable selector for `ShareablePluginRef[]` arrays. Filters the unified
- * plugin/skill table to rows that carry a portable `shareableRef`, so callers
- * can edit `canopy.json.plugins`-style lists without exposing Collections, MCP
- * servers, or local-only catalog entries.
- *
- * Selections that are not currently visible (because the underlying entry
- * isn't installed locally yet) are preserved across renders so a user editing
- * source-controlled recommendations doesn't lose entries just because the
- * catalog hasn't caught up.
- */
 export function ShareablePluginSelector({
   selections,
   onChange,
@@ -125,16 +108,12 @@ export function ShareablePluginSelector({
   helperText,
   manifestOnly = false,
 }: ShareablePluginSelectorProps): JSX.Element {
-  // Map incoming refs by canonical key so toggle/save flows can round-trip
-  // refs whose underlying catalog entries aren't currently visible.
   const selectedRefByKey = useMemo(() => {
     const map = new Map<string, ShareablePluginRef>();
     for (const ref of selections) {
       try {
         map.set(getShareablePluginRefKey(ref), ref);
-      } catch {
-        // Drop malformed selections; they cannot round-trip safely.
-      }
+      } catch {}
     }
     return map;
   }, [selections]);
@@ -146,9 +125,7 @@ export function ShareablePluginSelector({
         for (const key of equivalentShareablePluginRefKeys(ref)) {
           keys.add(key);
         }
-      } catch {
-        // Drop malformed selections; they cannot round-trip safely.
-      }
+      } catch {}
     }
     return keys;
   }, [selections]);
@@ -158,8 +135,6 @@ export function ShareablePluginSelector({
     includeMcp: false,
   });
 
-  // Pre-compute each portable row's canonical key alongside its ref so we
-  // don't recompute keys during toggle handling.
   const portableRows = useMemo(() => {
     const result: PortableRowEntry[] = [];
     for (const row of rows) {
@@ -172,13 +147,9 @@ export function ShareablePluginSelector({
           row,
           ref,
           refKey: getShareablePluginRefKey(ref),
-          // A selection saved before names an installed plugin by its own
-          // name; it still selects this row.
           matchKeys: rowShareKeys(row)?.all ?? [],
         });
-      } catch {
-        // Malformed ref; exclude it because callers cannot persist it anyway.
-      }
+      } catch {}
     }
     return result;
   }, [rows]);
@@ -258,9 +229,6 @@ export function ShareablePluginSelector({
     return map;
   }, [displayedEntries]);
 
-  // Translate selected canonical ref keys into the row keys UnifiedTable uses.
-  // Missing catalog entries are represented by synthetic rows so users can
-  // remove source-controlled refs that are not installed locally.
   const selectedRowKeys = useMemo(() => {
     const next = new Set<string>();
     for (const entry of displayedEntries) {
@@ -307,10 +275,7 @@ export function ShareablePluginSelector({
             sourceOptions={tableSourceOptions}
             selectedKeys={selectedRowKeys}
             onToggle={handleToggle}
-            onView={(): void => {
-              // Detail overlays live on the global Plugins/Skills tabs;
-              // selecting here is intentionally a flat checkbox UI.
-            }}
+            onView={(): void => {}}
             showCollectionKind={false}
             loading={loading}
             autoFocusSearch

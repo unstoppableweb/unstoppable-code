@@ -7,3 +7,6 @@ export * from './model-policy-facts';
 export * from './owner-ports';
 export * from './claude-terminal-owner';
 export * from './self-custody-handlers';
+export * from './opencode-sign-in-variables';
+export * from './opencode-turn-variables';
+export * from './turn-shell-variables';

@@ -50,14 +50,6 @@ import {
 } from './daemon-routable-caller';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
-/**
- * CAN-9911 S-E1: core-daemon serves `core.catalog.entry.delete` and the
- * management read for main's own windows (CAN-8983); main runs one itself
- * only before the send or on `capability_unavailable`. CAN-9911 S-E2: also
- * the entry read and upsert; the daemon's guard checks every one of them, and
- * main checks nothing before the send (cutover). CAN-9913 evict8: a window's
- * outage (latched, unreachable, data root, lapsed lease) refuses instead.
- */
 export const DAEMON_COLLECTION_ENTRY_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = { darwin: true, linux: true, win32: true };
@@ -73,13 +65,11 @@ type UpsertHandler = Instructions['core.catalog.entry.upsert'];
 type ImportHandler = Instructions['core.catalog.entry.import'];
 
 const owner = new AbortController();
-/** The daemon's principal for main's peer; the fallback's receipts too. */
 const RECEIPT_PRINCIPAL = 'local-user';
 const asReceiptPeer = <C extends { caller: object }>(context: C): C => ({
   ...context,
   caller: { ...context.caller, principalId: RECEIPT_PRINCIPAL },
 });
-/** Same-key deletes: the source to drop once (`false`: dropped), sends, an unknown outcome. */
 type Calls = {
   source: Parameters<typeof noteCollectionEntryDeleteInDaemon>[1] | false;
   unknown: boolean;
@@ -98,12 +88,6 @@ const unreadable = (): CanopyOperationError =>
     retry: { kind: 'never' },
   });
 
-/**
- * CAN-9913 evict8: the outage error for a window of this computer (window IPC
- * or, past the routable gate, the main surface's relay); the App Advisor
- * relay, Remote Control and agents get none. The op's error contract carries
- * no idempotency key in its details.
- */
 const outage = (
   caller: Parameters<typeof isDaemonRoutableWindowCaller>[0] | true,
   kind: 'same_request' | 'same_idempotency_key' | 'never',
@@ -118,11 +102,6 @@ const outage = (
       })
     : undefined;
 
-/**
- * CAN-9911 R1: the daemon guard's policy denial (`permission_denied` with the
- * op's entryUnreadable code) reads as main's own refusal, and main records
- * `resource_context_denied` from its reason as its policy service does.
- */
 function deniedByDaemonGuard(error: unknown): boolean {
   if (
     !(error instanceof CanopyClientError) ||
@@ -151,7 +130,6 @@ function deniedByDaemonGuard(error: unknown): boolean {
   return true;
 }
 
-/** Main's peer session, or null before the send; an outage throws `closed`. */
 async function session(
   op: string,
   closed?: CanopyOperationError,
@@ -231,8 +209,6 @@ async function session(
 
 let recoveryScheduled = false;
 
-// A replacement subscription is admitted only after the previous reservation
-// drains. Never sweep a live writer just because the desktop restarted.
 export function recoverPendingSkillReceipts(): void {
   if (recoveryScheduled) return;
   recoveryScheduled = true;
@@ -270,7 +246,6 @@ export async function installSkillPackageInDaemon(
 const STOPPED =
   "The app's background service stopped before it answered. Reload the collection and try again.";
 
-/** The daemon's answer, or `declined` for its typed refusal before any effect. */
 async function sent<T>(
   client: ElectronDaemonClient,
   write: boolean,
@@ -285,9 +260,8 @@ async function sent<T>(
     const p = error instanceof CanopyClientError ? error.payload : null;
     const lapsed = p?.kind === 'not_found' && p.code === undefined;
     if (closed && lapsed && p.message === DAEMON_LEASE_REQUIRED_MESSAGE)
-      throw closed; // A lapsed lease, refused before admission.
+      throw closed;
     if (closed && lapsed && p.message === 'The client lease expired.')
-      // Admitted, then evicted: it may have run, so never the same object.
       throw new CanopyOperationError(
         { ...closed.payload, message: STOPPED },
         error,
@@ -298,11 +272,9 @@ async function sent<T>(
         ? markUnreachable(error, 'connection_lost')
         : error;
     if (daemonUnreachableReason(tagged) !== null)
-      // Sent, then the connection dropped: never run again in process.
       throw new CanopyOperationError({
         kind: 'unavailable',
         message: STOPPED,
-        // A window's own retry: the keyless duplicate never.
         retry: closed?.payload.retry ?? {
           kind: write ? 'same_idempotency_key' : 'same_request',
         },
@@ -313,7 +285,6 @@ async function sent<T>(
   }
 }
 
-/** The management and entry reads on the daemon; `importReadiness` in process. */
 export function withDaemonCollectionEntryGet(
   inProcess: GetHandler,
 ): GetHandler {
@@ -335,7 +306,6 @@ export function withDaemonCollectionEntryGet(
   };
 }
 
-/** S-E2: an upsert on the daemon; in process only once it declined, before any effect. */
 export function withDaemonCollectionEntryUpsert(
   inProcess: UpsertHandler,
 ): UpsertHandler {
@@ -349,10 +319,9 @@ export function withDaemonCollectionEntryUpsert(
       (await sent(client, true, closed, () =>
         client.instruction('core.catalog.entry.upsert', params),
       ).catch((error: unknown) => {
-        noteCollectionEntryWriteInDaemon(); // It may have written.
+        noteCollectionEntryWriteInDaemon();
         throw error;
       }));
-    // The daemon's receipt identity, so a same-key retry on either path replays.
     if (!answer || answer.declined)
       return inProcess(params, asReceiptPeer(context));
     noteCollectionEntryWriteInDaemon();
@@ -360,7 +329,6 @@ export function withDaemonCollectionEntryUpsert(
   };
 }
 
-/** Both delete modes on the daemon, with main's subscribers. */
 export function withDaemonCollectionEntryDelete(
   inProcess: DeleteHandler,
 ): DeleteHandler {
@@ -379,7 +347,6 @@ export function withDaemonCollectionEntryDelete(
       k.source = false;
     };
     try {
-      // A delete in process drops its own install; a replay confirms a sent one.
       const fallback: () => ReturnType<DeleteHandler> = async () => {
         const result = await inProcess(params, asReceiptPeer(context));
         if (k.unknown || k.sends.size) confirm();
@@ -387,31 +354,27 @@ export function withDaemonCollectionEntryDelete(
         return result;
       };
       const closed = outage(context?.caller, 'same_idempotency_key');
-      // A window's outage throws here, before any read, bookkeeping or send.
       const client = await session('core.catalog.entry.delete', closed);
       if (!client) return await fallback();
       const sharedSource =
         mode === 'delete' ? await readCollectionSharedSource(id) : null;
-      k.source ??= sharedSource; // Read before any same-key delete.
+      k.source ??= sharedSource;
       const send = sent(client, true, closed, () =>
         client.instruction('core.catalog.entry.delete', params),
       );
       k.sends.add(send);
       const answer = await send.catch((error: unknown) => {
         k.sends.delete(send);
-        if (error === closed) throw error; // A lapsed lease: never admitted.
-        // May have deleted (keyed retry): subscribers re-read; a refusal keeps it.
+        if (error === closed) throw error;
         if (error instanceof CanopyOperationError)
           k.unknown ||= error.payload.retry.kind === 'same_idempotency_key';
         noteCollectionEntryDeleteInDaemon(id, undefined);
         throw error;
       });
       if (!answer.declined) confirm();
-      k.sends.delete(send); // Only once confirmed: a fallback reads it.
-      // Declined: after any same-key send in flight, which may delete.
+      k.sends.delete(send);
       if (answer.declined)
         return await Promise.allSettled(k.sends).then(fallback);
-      // Residual: only the daemon reads a source from unreadable bytes.
       if (mode === 'deleteCorrupt')
         logMainProcessWarn('Collection deleted by its stored bytes hash', {
           code: 'shared_uninstall_unrecorded',
@@ -424,7 +387,6 @@ export function withDaemonCollectionEntryDelete(
   };
 }
 
-/** CAN-9911 L5: the duplicate on the daemon; in process only before the send or once declined. */
 export async function duplicateCollectionOnDaemon<T>(
   id: unknown,
   inProcess: () => Promise<T>,
@@ -443,9 +405,8 @@ export async function duplicateCollectionOnDaemon<T>(
   const answer = await sent(client, true, closed, () =>
     client.instruction(op, { id }),
   ).catch((error: unknown) => {
-    noteCollectionEntryWriteInDaemon(); // It may have written.
+    noteCollectionEntryWriteInDaemon();
     const kind = error instanceof CanopyOperationError && error.payload.kind;
-    // Main's own refusals, as the in-process duplicate words them.
     if (kind === 'not_found' || kind === 'invalid_argument')
       throw refusal(
         kind === 'not_found' ? 'not_found' : 'invalid_payload',
@@ -516,16 +477,9 @@ type InstallSource =
   | null
   | undefined;
 
-/** Keys whose install subscription is recorded: a replay records none. */
 const subscribedKeys = new Set<string>();
 const MAX_SUBSCRIBED_KEYS = 1024;
 
-/**
- * The install's shared-item subscription, once, with the effect: only while
- * the saved Collection still carries this exact source (a replay after a
- * delete or a newer update records nothing) and once per idempotency key.
- * No receipt and no Cloud read: off the policy plane main records none.
- */
 async function recordInstallSubscriptionOnce(
   localId: string,
   source: InstallSource,
@@ -548,7 +502,6 @@ async function recordInstallSubscriptionOnce(
   recordCollectionInstallSubscription(localId, source);
 }
 
-/** CAN-9911 L5: `core.catalog.entry.import` `mode: 'install'` on core-daemon. */
 export function withDaemonCollectionEntryImport(
   inProcess: ImportHandler,
   recorded?: (...args: Parameters<ImportHandler>) => Promise<boolean>,
@@ -557,8 +510,6 @@ export function withDaemonCollectionEntryImport(
     if (params.mode !== 'install' || !isDaemonRoutableCaller(context?.caller))
       return inProcess(params, context);
     if (context?.signal?.aborted) throw canopyCancelledError();
-    // Before cutover main admitted imports under the original caller. An
-    // upgrade retry must not allocate a second local ID under local-user.
     if (
       context.caller.principalId !== RECEIPT_PRINCIPAL &&
       (await recorded?.(params, context))
@@ -625,7 +576,6 @@ export function withDaemonCollectionEntryImport(
   };
 }
 
-/** CAN-9911 L5: `collections:package-install` on core-daemon; in process only before send or when declined. */
 export async function installCollectionPackageOnDaemon<T>(
   request: unknown,
   inProcess: () => Promise<T>,
@@ -701,7 +651,6 @@ function sharedUpdateCodeFromDetails(
   return { code, partialResourceEffects };
 }
 
-/** CAN-9911 L5: `collections:apply-shared-update` on core-daemon; in process only before send or when declined. */
 export async function applyCollectionSharedUpdateOnDaemon<T>(
   request: unknown,
   inProcess: () => Promise<T>,

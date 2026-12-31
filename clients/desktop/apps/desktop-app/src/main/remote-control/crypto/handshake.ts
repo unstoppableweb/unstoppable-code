@@ -23,25 +23,6 @@ import {
   type DeviceKeyPair,
 } from './device-key';
 
-/**
- * Mutually authenticated key exchange between two paired devices, carried
- * over the untrusted relay.
- *
- * Signed ephemeral Diffie-Hellman (SIGMA-style): each side contributes an
- * ephemeral X25519 key and a nonce, and each signs a hash of the whole
- * transcript with its long-term Ed25519 identity key under a role label.
- * The initiator commits to its ephemeral key before seeing the responder's,
- * so a man in the middle cannot grind ephemeral keys to make the short
- * authentication string shown during first-time pairing collide.
- *
- *   1. I → R  hello1  { purpose, initiatorKey, commitment = H(eI || nI) }
- *   2. R → I  hello2  { responderKey, eR, nR }
- *   3. I → R  hello3  { eI, nI, sig_I("initiator" || transcript) }
- *   4. R → I  hello4  { sig_R("responder" || transcript) }
- *
- * Traffic keys come from HKDF over X25519(eI, eR) salted with the
- * transcript hash: one key per direction.
- */
 export const HANDSHAKE_PROTOCOL = 'canopy-remote-control/1';
 
 export type HandshakePurpose = 'control' | 'pair';
@@ -57,12 +38,6 @@ export const Hello1Schema = z.object({
   purpose: z.enum(['control', 'pair']),
   initiatorKey: base64UrlField,
   commitment: base64UrlField,
-  /**
-   * A hosted agents root's signed grant for this ephemeral initiator key.
-   * Not part of the transcript: its session key must equal `initiatorKey`,
-   * which the transcript already binds. The responder authorizes it before
-   * hello2 and again after hello3.
-   */
   delegation: HostedDelegationSchema.optional(),
 });
 export type Hello1 = z.infer<typeof Hello1Schema>;
@@ -91,14 +66,8 @@ export interface HandshakeResult {
   sendKey: Buffer;
   receiveKey: Buffer;
   transcriptHash: Buffer;
-  /** Six-digit short authentication string for first-time pairing. */
   shortAuthenticationString: string;
-  /** The initiator's hello1 delegation, on the responder side only. */
   delegation: HostedDelegation | null;
-  /**
-   * Authenticates session resume messages (`resume1`, `resume2`). Derived
-   * like the traffic keys under its own label, so it never encrypts.
-   */
   resumeKey: Buffer;
 }
 
@@ -279,14 +248,8 @@ export interface HandshakeInitiatorOptions {
   sessionId: Uint8Array;
   purpose: HandshakePurpose;
   identity: DeviceKeyPair;
-  /** Device the initiator addressed through the relay. */
   peerDeviceId: string;
-  /**
-   * Pinned public key for `control` sessions. Pairing has no pin yet; the
-   * peer key must still hash to `peerDeviceId`.
-   */
   pinnedPeerPublicKey: string | null;
-  /** Sent in hello1 when this initiator acts for a hosted root. */
   delegation?: HostedDelegation;
 }
 
@@ -386,7 +349,6 @@ export class HandshakeInitiator {
   }
 }
 
-/** Throws unless hello1's initiator key hashes to the relay-reported sender. */
 export function assertHello1Sender(hello1: Hello1, peerDeviceId: string): void {
   if (deriveDeviceId(hello1.initiatorKey) !== peerDeviceId) {
     throw new HandshakeError(
@@ -399,13 +361,7 @@ export function assertHello1Sender(hello1: Hello1, peerDeviceId: string): void {
 export interface HandshakeResponderOptions {
   sessionId: Uint8Array;
   identity: DeviceKeyPair;
-  /** Source device reported by the relay for hello1. */
   peerDeviceId: string;
-  /**
-   * Decides whether a peer may open a session of this purpose. For `control`
-   * this checks the pinned controller list; for `pair` it checks that the
-   * device accepts pairing requests.
-   */
   authorize: (purpose: HandshakePurpose, initiatorKey: string) => boolean;
 }
 
@@ -416,10 +372,6 @@ export class HandshakeResponder {
 
   constructor(private readonly options: HandshakeResponderOptions) {
     assertSessionId(options.sessionId);
-  }
-
-  get purpose(): HandshakePurpose | null {
-    return this.hello1?.purpose ?? null;
   }
 
   receiveHello1(hello1: Hello1): Hello2 {

@@ -8,11 +8,6 @@ export interface PanelAddPanelButtonProps {
   addPanel: NonNullable<PanelTabBarAddTab['addPanel']>;
 }
 
-/**
- * The `Add panel` affordance: opens the app-supplied panel catalog. Rendered
- * in the title bar's RIGHT cluster (beside the group chrome), unlike the `+`
- * add-tab button which hugs the last tab.
- */
 export function PanelAddPanelButton({
   groupId,
   addPanel,

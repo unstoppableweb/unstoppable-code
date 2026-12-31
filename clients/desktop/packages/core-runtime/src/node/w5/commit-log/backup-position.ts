@@ -18,7 +18,6 @@ function text(value: unknown): string {
     'Unexpected backup position.',
   );
 }
-/** The caller owns one consistent read transaction or the writer's exclusive connection. */
 export function readW5BackupPosition(
   db: Pick<DatabaseSync, 'prepare'>,
 ): W5BackupPosition {
@@ -45,14 +44,14 @@ export function readW5BackupPosition(
     revisions[text(row.resource)] = integer(row.revision);
   const pending = db
     .prepare(
-      "SELECT commit_id FROM w5_commits WHERE state != 'applied' ORDER BY commit_id LIMIT 1",
+      "SELECT commit_id, state FROM w5_commits WHERE state != 'applied' ORDER BY state = 'recovery-required' DESC, commit_id LIMIT 1",
     )
     .get();
   if (pending)
     throw new W5CommitRefusedError(
       'recovery-required',
       'W5 backup requires completed file recovery.',
-      { commitId: integer(pending.commit_id) },
+      { commitId: integer(pending.commit_id), state: text(pending.state) },
     );
   return { commitId, schemaVersion, revisions };
 }

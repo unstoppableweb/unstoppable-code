@@ -21,14 +21,6 @@ import {
 } from '../execution-secrets';
 import { catalogMaterializationIdentity } from './revision';
 
-/*
- * `worker.catalog.*` on the in-process worker (CAN-4123): materializations
- * are in-memory records under their content-addressed id. A ready or failed
- * record is never rewritten; only a released one materializes again. MCP
- * server secrets (CAN-4125) are redeemed once, after every revision check,
- * and live only in the ready record's bundle.
- */
-
 export interface WorkerCatalogPluginInstall {
   pluginRevision: string;
   roots: {
@@ -39,22 +31,16 @@ export interface WorkerCatalogPluginInstall {
 
 export interface WorkerCatalogSkillInstall {
   skillRevision: string;
-  /** Lexically contained directory (Claude and Codex sessions read it in place). */
   sourceDir: string;
-  /** Realpath-contained directory, or null when it escapes (Cursor, Copilot and OpenCode sessions copy from it). */
   canonicalSourceDir: string | null;
   skillMdPath: string;
 }
 
-/** One MCP server configuration as the worker's host sees it now. Host-local, never on the wire. */
 export interface WorkerCatalogMcpServerInstall {
-  /** The current `configRevision` of this server, config and binding. */
   readonly configRevision: string;
-  /** The pinned server record with each redeemed value in place of its reference. Memory only. */
   pin(values: ReadonlyMap<string, string>): Readonly<Record<string, unknown>>;
 }
 
-/** The host refuses damaged MCP state; the handler fails closed without storing anything. */
 export class WorkerCatalogMcpStateError extends Error {
   constructor(message: string) {
     super(message);
@@ -62,28 +48,20 @@ export class WorkerCatalogMcpStateError extends Error {
   }
 }
 
-/** The worker's view of installed plugins and MCP servers; host-local, never on the wire. */
 export interface WorkerCatalogHost {
   lookupPlugin(
     marketplaceId: string,
     pluginName: string,
   ): Promise<WorkerCatalogPluginInstall | null>;
-  /** CAN-4124. */
   lookupSkill(
     sourceId: string,
     skillName: string,
   ): Promise<WorkerCatalogSkillInstall | null>;
-  /** Null when the server or the config is absent; throws WorkerCatalogMcpStateError on damaged state. */
   lookupMcpServer(
     serverId: string,
     configId: string,
     binding: 'device' | 'account',
   ): Promise<WorkerCatalogMcpServerInstall | null>;
-  /**
-   * Called once secrets are redeemed, before MCP servers are looked up
-   * again: a host that reuses one snapshot per pass must read a fresh one,
-   * so a change made during redemption is never published.
-   */
   beginMcpRecheck?(): void;
 }
 
@@ -93,11 +71,9 @@ export interface WorkerMaterializedMcpServer {
   readonly configId: string;
   readonly transport: 'stdio' | 'http';
   readonly binding: 'device' | 'account';
-  /** The host's pinned record; holds redeemed secret values. Never logged, recorded or returned. */
   readonly server: Readonly<Record<string, unknown>>;
 }
 
-/** Worker-local handoff (CAN-4115 reads it at session start). Paths never cross the wire. */
 export interface WorkerCatalogMaterializedBundle {
   materializationId: string;
   fingerprint: string;
@@ -110,7 +86,6 @@ export interface WorkerCatalogMaterializedBundle {
       codex?: { root: string; mode: 'native' | 'compat' };
     };
   }[];
-  /** CAN-4124. */
   skills: readonly {
     entryId: string;
     sourceId: string;
@@ -119,12 +94,10 @@ export interface WorkerCatalogMaterializedBundle {
     canonicalSourceDir: string | null;
     skillMdPath: string;
   }[];
-  /** Sorted by entryId. */
   mcpServers: readonly WorkerMaterializedMcpServer[];
 }
 
 export interface WorkerCatalogMaterializationReader {
-  /** A ready materialization's pinned roots; null when unknown, failed or released. */
   resolve(materializationId: string): WorkerCatalogMaterializedBundle | null;
 }
 
@@ -134,40 +107,28 @@ export interface WorkerCatalogHandlers {
     typeof WORKER_CATALOG_INSTRUCTION_DEFINITIONS
   >;
   reader: WorkerCatalogMaterializationReader;
-  /** The stored record and its owner; compare by identity to fence replacement. */
   peek(
     materializationId: string,
   ): StoredWorkerCatalogMaterialization | undefined;
-  /** Removes one stored record (only `expected`, when given) for custody invalidation. */
   evict(
     materializationId: string,
     expected?: StoredWorkerCatalogMaterialization,
   ): void;
-  /** Purges all stored records and in-flight tracking (for worker shutdown). */
   purge(): void;
 }
 
 interface MaterializationRecord {
   materialization: WorkerCatalogMaterialization;
   bundle: WorkerCatalogMaterializedBundle | null;
-  /** A failed record's refusal, repeated to every later attempt. */
   error: CanopyOperationError | null;
-  /** The cloud account owning this record, or null when device-only; kept on failed and released records. */
   owner: string | null;
 }
 
-/** A stored record as its composition sees it; never carries the bundle. */
 export interface StoredWorkerCatalogMaterialization {
   readonly materialization: WorkerCatalogMaterialization;
   readonly owner: string | null;
 }
 
-/**
- * Authorizes publishing a ready or failed record: resolves its owner (null
- * when device-only), or throws so nothing is stored. The record is stored in
- * the same continuation the returned owner resolves in, so record and owner
- * are published together.
- */
 export type WorkerCatalogPublishAuthorizer = (
   materializationId: string,
   state: 'ready' | 'failed',
@@ -208,10 +169,8 @@ const byEntryId = (a: { entryId: string }, b: { entryId: string }): number =>
 
 export function createWorkerCatalogHandlers(options: {
   host: WorkerCatalogHost;
-  /** Required: every composition names its secret source (CAN-5067 D15). */
   secrets: ExecutionSecretSource;
   maxRecords?: number;
-  /** Composition-owned publication check; absent means device-only records. */
   authorizePublish?: WorkerCatalogPublishAuthorizer;
 }): WorkerCatalogHandlers {
   const { host } = options;
@@ -221,7 +180,6 @@ export function createWorkerCatalogHandlers(options: {
   const records = new Map<string, MaterializationRecord>();
   const running = new Map<string, Promise<WorkerCatalogMaterialization>>();
 
-  // Ready records go last: sessions read them through the reader.
   const oldestIn = (
     state: WorkerCatalogMaterialization['state'],
   ): string | undefined => {
@@ -252,8 +210,6 @@ export function createWorkerCatalogHandlers(options: {
     const effectiveItems: EffectiveItem[] = [];
     const plugins: BundlePlugin[] = [];
     const skills: BundleSkill[] = [];
-    // A revision conflict publishes a failed record (with its owner) only
-    // once the composition authorizes it; otherwise nothing is stored.
     const failRevision = async (message: string): Promise<never> => {
       const error = fail('conflict', message, {
         code: 'worker.catalog.revisionConflict',
@@ -364,8 +320,6 @@ export function createWorkerCatalogHandlers(options: {
       effectiveItems.push({ entryId, kind: 'plugin', providers });
       plugins.push({ entryId, marketplaceId, pluginName, roots });
     }
-    // Damaged state stores nothing; an absent or changed configuration
-    // stores a failed record. Used before and after redemption.
     const lookupMcpServer = async (
       item: CatalogMaterializationMcpServerDescriptor,
     ): Promise<WorkerCatalogMcpServerInstall> => {
@@ -418,9 +372,6 @@ export function createWorkerCatalogHandlers(options: {
     host.beginMcpRecheck?.();
     const mcpServers: WorkerMaterializedMcpServer[] = [];
     for (const item of mcpItems) {
-      // The owner read the values after the first check, so a save in
-      // between could pair a checked endpoint with a newer credential:
-      // check again and pin what was confirmed, or drop the values.
       const install = await lookupMcpServer(item);
       const values = new Map<string, string>();
       for (const ref of item.secretRefs) {
@@ -523,7 +474,6 @@ export function createWorkerCatalogHandlers(options: {
       'worker.catalog.materialization.release': (params) => {
         const record = records.get(params.materializationId);
         if (!record) throw notFound();
-        // The tombstone keeps its owner so custody still gates it.
         if (record.materialization.state !== 'released')
           records.set(params.materializationId, {
             materialization: {

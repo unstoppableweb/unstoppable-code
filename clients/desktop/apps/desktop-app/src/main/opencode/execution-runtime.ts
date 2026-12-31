@@ -30,7 +30,6 @@ export interface OpenCodeExecutionRuntime extends ManagedOpenCodeRuntime {
   failureError?: OpenCodeInferenceLease['failureError'];
 }
 
-/** One host authority/cleanup path for interactive, delegated and pipeline turns. */
 export async function openOpenCodeExecutionRuntime(input: {
   model: string;
   sessionId: string;
@@ -61,7 +60,6 @@ export async function openOpenCodeExecutionRuntime(input: {
           await runtime?.close();
         }
       } catch (error) {
-        // Cleanup can fail after a paid response. Never turn that into a new paid retry.
         throw lease ? lease.failureError(error) : error;
       }
     })());
@@ -82,7 +80,6 @@ export async function openOpenCodeExecutionRuntime(input: {
         sessionId: options.sessionId,
         attribution,
         signal: options.signal,
-        // Explicit app response budget. Catalogs do not declare provider output maxima.
         outputLimit: Math.min(16_384, entry.contextWindow),
       });
       if (!lease)

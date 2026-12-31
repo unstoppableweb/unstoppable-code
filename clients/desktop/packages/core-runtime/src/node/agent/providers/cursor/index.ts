@@ -1,3 +1,4 @@
+export { CursorForkContext } from './fork-context';
 export {
   CursorHostPortAlreadyConfiguredError,
   CursorHostPortNotConfiguredError,

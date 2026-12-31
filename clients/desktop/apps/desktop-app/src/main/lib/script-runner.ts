@@ -3,13 +3,11 @@ import { spawn } from 'node:child_process';
 import { hostPlatformOperatingSystem } from '@canopy/core-platform';
 import { withW5ProcessFileLocks } from '@canopy/core-platform/w5-process-file-lock';
 import {
-  buildScriptShellCommand,
   ScriptExecutionWorker,
   type ScriptChildProcess,
   type ScriptCommandShell,
   type ScriptExecutionWorkerHost,
   type ScriptRunTracking,
-  type ScriptShellCommand,
   type StoppedScriptRun,
 } from '@canopy/core-runtime/node/script/execution';
 import { findExecutableOnPath } from '@canopy/execution-engine/node/lib/path-lookup';
@@ -42,13 +40,6 @@ import {
   StorageWriteRefusedError,
 } from '@canopy/core-runtime/storage';
 
-/**
- * Admits Electron main's run-log writes (CAN-6985). Every write and delete of
- * the run logs enters `logLock`, so this is their one admission. It admits
- * them while `script_runs` stays legacy and refuses them once the daemon owns
- * the store. A section that only reads the run logs (a snapshot copied
- * elsewhere) is not a write and is not checked.
- */
 function admitRunLogWrite<T>(write: () => Promise<T>): Promise<T> {
   const decision = evaluateStorageWrite(
     'script_runs',
@@ -66,12 +57,6 @@ function admitRunLogWrite<T>(write: () => Promise<T>): Promise<T> {
       );
 }
 
-/**
- * Electron main's host for the worker's script execution (CAN-4143): process
- * effects, run-log paths and the projection of a script's context onto this
- * machine's checkouts. The runner, registry and run log are worker code in
- * `@canopy/core-runtime/node/script/execution`.
- */
 const desktopScriptHost: ScriptExecutionWorkerHost = {
   secrets: getDesktopExecutionSecrets(),
   authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
@@ -154,7 +139,6 @@ const desktopScriptHost: ScriptExecutionWorkerHost = {
       writeFileAtomically(path, text, { encoding: 'utf8' }),
   },
   writerFence: desktopScriptRunWriterFence,
-  // The daemon writes the same run logs under the same lock (CAN-5839).
   logLock: {
     run: (runDir, work, access) => {
       const lock = { dataRoot: getResolvedCanopyDataDir().path };
@@ -163,10 +147,8 @@ const desktopScriptHost: ScriptExecutionWorkerHost = {
         : admitRunLogWrite(() => withW5ProcessFileLocks([runDir], lock, work));
     },
   },
-  // Manual runs reveal their terminal, as before the move (CAN-5062).
   revealTerminal: (tracking) =>
     tracking.invocation?.startsWith('manual') === true,
-  // Keep the PTY backend off the import path of hooks and ordinary runs.
   terminals: async () =>
     (await import('../terminal/worker-terminal')).workerTerminal,
   resolvePlace: async (scope, context, secrets) =>
@@ -178,7 +160,6 @@ const desktopScriptHost: ScriptExecutionWorkerHost = {
   warn: (message, details) => logMainProcessWarn(message, details),
 };
 
-/** This process's local worker script execution; the dispatcher serves it. */
 export const desktopScriptWorker = new ScriptExecutionWorker(desktopScriptHost);
 
 export type ScriptTrackingInfo = ScriptRunTracking;
@@ -188,28 +169,18 @@ export interface RunShellScriptOptions {
   script: string;
   cwd: string;
   shell?: ScriptCommandShell;
-  /** Pass null or omit to disable the timeout. Must be positive when set. */
   timeoutSeconds?: number | null;
   onChunk?: (lines: string[]) => void;
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
   tracking?: ScriptTrackingInfo;
-  /**
-   * Run the shell and the processes it launches below the app's priority.
-   * Intended for automatic background work, not user-started scripts.
-   */
   backgroundPriority?: boolean;
-  /** Run in one of the worker's terminals so the script can accept input. */
   interactive?: boolean;
-  /** Visible title for an interactive terminal session. */
   terminalTitle?: string;
-  /** Reveal and focus the interactive terminal when it is spawned. */
   focusOnSpawn?: boolean;
-  /** Called synchronously after the child/PTY is registered for teardown. */
   onProcessStarted?: () => void;
 }
 
-/** A positive timeout in seconds, clamped, as the runner's milliseconds. */
 export function scriptTimeoutMs(
   timeoutSeconds: number | null | undefined,
 ): number | null {
@@ -218,20 +189,9 @@ export function scriptTimeoutMs(
     : null;
 }
 
-export function buildShellScriptCommand(
-  script: string,
-  shell?: ScriptCommandShell,
-  options?: { interactive?: boolean },
-): ScriptShellCommand {
-  return buildScriptShellCommand(desktopScriptHost, script, shell, options);
-}
-
-/** Runs this process tracks that another host executes (CAN-5087). */
 export interface ExternalScriptRuns {
   list(): ScriptRunTracking[];
   subscribe(listener: () => void): () => void;
-  /** Stops every external run of the script key; resolves once each settled. */
-  stop(target: ScriptRunTracking): Promise<StoppedScriptRun[]>;
   stopRun(
     target: ScriptRunTracking & { runId: string },
   ): Promise<StoppedScriptRun | null>;
@@ -240,7 +200,6 @@ export interface ExternalScriptRuns {
     shouldDrain: (tracking: ScriptRunTracking) => boolean,
   ): Promise<StoppedScriptRun[]>;
   drainWorktree(projectId: string, worktreeId: string): Promise<void>;
-  /** Requests a stop of every external run without waiting. */
   stopAll(): void;
 }
 
@@ -289,18 +248,6 @@ export function stopAllRunningShellScripts(): void {
   external?.stopAll();
 }
 
-export async function stopTrackedShellScript(
-  target: ScriptTrackingInfo,
-): Promise<StoppedTrackedShellScript | null> {
-  // Both hosts may hold a run of the key: stop every one of them.
-  const [own, others] = await Promise.all([
-    desktopScriptWorker.registry.stop(target),
-    external?.stop(target) ?? Promise.resolve([]),
-  ]);
-  return own ?? others[0] ?? null;
-}
-
-/** Stop one concrete run without affecting concurrent instances of its script. */
 export async function stopTrackedShellScriptRun(
   target: ScriptTrackingInfo & { logRef: ScriptRunLogRef },
 ): Promise<StoppedTrackedShellScript | null> {
@@ -314,7 +261,6 @@ export async function stopTrackedShellScriptRun(
   );
 }
 
-/** See {@link ScriptRunRegistry.drainMatching}. */
 export async function drainTrackedShellScriptRunsForWorktree(
   target: { projectId: string; worktreeId: string },
   shouldDrain: (tracking: ScriptTrackingInfo) => boolean,
@@ -326,7 +272,6 @@ export async function drainTrackedShellScriptRunsForWorktree(
   return [...own, ...others];
 }
 
-/** Includes hooks, automatic setup, and duplicate keys absent from renderer state. */
 export async function drainWorktreeShellScripts(
   projectId: string,
   worktreeId: string,
@@ -352,11 +297,6 @@ export function isTrackedShellScriptRunning(
   );
 }
 
-/**
- * List the tracking info for every currently-running tracked shell script that
- * belongs to a given worktree. Used by the Split PR start handler to enumerate
- * (and then stop) running scripts for the worktree before acquiring the lock.
- */
 export function listTrackedShellScriptsForWorktree(target: {
   projectId: string;
   worktreeId: string;
@@ -372,12 +312,6 @@ export function listTrackedShellScriptsForWorktree(target: {
   ];
 }
 
-/**
- * Run a command on this process's worker without a run log or dispatch
- * record, in a process or, when interactive, in one of the worker's
- * terminals. Scripts run through `lib/script-execution`; this remains for
- * hook commands (CAN-4146).
- */
 export function runShellScript(
   options: RunShellScriptOptions,
 ): Promise<ScriptRunResponse> {

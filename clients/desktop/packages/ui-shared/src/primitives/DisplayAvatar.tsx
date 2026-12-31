@@ -11,7 +11,6 @@ import type { IconSize } from '../icons/icon-size';
 import { displayInitials } from '../lib/display-avatar';
 import { REPLAY_BLOCK_CLASS } from '../lib/replay-privacy';
 
-/** The avatar steps: 16, 20, 24, 32 and 40px, and 72px for a profile. */
 export type DisplayAvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl' | '2xl';
 
 export const DISPLAY_AVATAR_SIZE_PX: Readonly<
@@ -25,7 +24,6 @@ export const DISPLAY_AVATAR_SIZE_PX: Readonly<
   '2xl': 72,
 };
 
-/** The icon step a `glyph` takes at each avatar size. */
 export const DISPLAY_AVATAR_GLYPH_SIZE: Readonly<
   Record<DisplayAvatarSize, IconSize>
 > = {
@@ -37,7 +35,6 @@ export const DISPLAY_AVATAR_GLYPH_SIZE: Readonly<
   '2xl': '2xl',
 };
 
-/** The props an injected image component receives (a `next/image` subset). */
 export interface DisplayAvatarImageProps {
   readonly src: string;
   readonly alt: string;
@@ -54,58 +51,18 @@ export type DisplayAvatarImageComponent =
   ComponentType<DisplayAvatarImageProps>;
 
 export interface DisplayAvatarProps {
-  /** Whose avatar it is; the initials come from it. */
   readonly name: string;
   readonly image?: string | null;
   readonly size?: DisplayAvatarSize;
-  /**
-   * The avatar's accessible name. Empty (the default) when the name already
-   * shows beside it, so the avatar stays decorative.
-   */
   readonly alt?: string;
-  /** Placement only (margins, shrink); the avatar owns its look. */
   readonly className?: string;
   readonly testId?: string;
-  /**
-   * Who the avatar depicts: a person is a circle, a group (a team or an
-   * organization) a rounded square. A person's photo or initials
-   * are personal identity, so session replay records a same-size box; a
-   * group's are recorded unless `replayBlocked` says otherwise.
-   */
   readonly subject?: 'person' | 'group';
-  /**
-   * Blocks the photo or initials from session replay. Defaults to true for a
-   * person; a host that treats a group as private (an organization's logo)
-   * sets it.
-   */
   readonly replayBlocked?: boolean;
-  /**
-   * An actor's glyph (an agent, a pipeline, You) drawn in the avatar's shell
-   * in place of the initials, sized by {@link DISPLAY_AVATAR_GLYPH_SIZE}. A
-   * photo still wins when there is one. Glyphs are recorded by session
-   * replay.
-   */
   readonly glyph?: ReactNode;
-  /**
-   * `one` shows a single initial at any size, for an avatar another one
-   * overlaps (`AvatarStack`). Default `auto`: two, or one at 16px.
-   */
   readonly initials?: 'auto' | 'one';
-  /**
-   * The host's image component (`next/image` on web); a plain `<img>`
-   * otherwise. The URL may come from any provider host, so it is rendered
-   * unoptimized.
-   */
   readonly imageComponent?: DisplayAvatarImageComponent;
-  /**
-   * Called when the photo fails to load, after the avatar has fallen back to
-   * the initials; for a host that remembers failed URLs.
-   */
   readonly onImageError?: (image: string) => void;
-  /**
-   * `data-*` attributes for the avatar's element, such as a kind marker. A
-   * host image component receives only the test id.
-   */
   readonly [dataAttribute: `data-${string}`]: string | undefined;
 }
 
@@ -126,10 +83,6 @@ function shapeClassName(
   return size === 'xs' || size === 'sm' ? 'rounded' : 'rounded-md';
 }
 
-/**
- * Two initials, or one in the 16px avatar where two overflow the circle, or
- * one on request where another avatar overlaps this one.
- */
 function avatarInitials(
   name: string,
   size: DisplayAvatarSize,
@@ -139,7 +92,6 @@ function avatarInitials(
   return size === 'xs' || initials === 'one' ? letters.slice(0, 1) : letters;
 }
 
-/** Renders the host's image component (a capitalized name for JSX). */
 function HostImage({
   Image,
   ...props
@@ -149,12 +101,6 @@ function HostImage({
   return <Image {...props} />;
 }
 
-/**
- * The one avatar: a person's photo or initials in a circle, a group's in a
- * rounded square, or an actor's glyph in the same shell. Initials are grey
- * (`bg-muted`, `fg-secondary`); a photo has a hairline edge. A photo that
- * fails to load falls back to the initials.
- */
 export function DisplayAvatar({
   name,
   image,
@@ -170,7 +116,6 @@ export function DisplayAvatar({
   onImageError,
   ...data
 }: DisplayAvatarProps): JSX.Element {
-  // The URL that failed, so a later, different URL is tried again.
   const [failedImage, setFailedImage] = useState<string | null>(null);
   const shape = shapeClassName(subject, size);
   const box = `${SIZE_CLASS_NAMES[size]} ${shape} inline-flex shrink-0 select-none items-center justify-center overflow-hidden`;
@@ -178,8 +123,6 @@ export function DisplayAvatar({
 
   if (image && failedImage !== image) {
     const px = DISPLAY_AVATAR_SIZE_PX[size];
-    // The hairline is an inset outline: an inset ring (a box shadow) would
-    // paint under the picture.
     const imageClassName = `${replay}${SIZE_CLASS_NAMES[size]} ${shape} shrink-0 object-cover outline-solid outline-[length:var(--border-hairline)] -outline-offset-[length:var(--border-hairline)] outline-line-base ${className}`;
     const handleError = (): void => {
       setFailedImage(image);

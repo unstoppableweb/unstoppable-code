@@ -36,6 +36,10 @@ import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { isCoworkChatTarget } from '../lib/cowork';
 import { toSourceFileRootId } from '../lib/plans/tracked-plan-sources';
 import {
+  chatFailurePlace,
+  raiseActionFailure,
+} from '@/stores/actionFailureStore';
+import {
   committedTooLarge,
   instructOnce,
   isRemoteWindow,
@@ -47,16 +51,6 @@ import {
   type RelayReply,
 } from './relay-call';
 
-/*
- * The main window's plan reads and plan writes, as core.plan calls through
- * the renderer relay (CAN-4165 PRs 7a, 7b and 7c). They answer what the tracked-plans and
- * detected-plans channels answer. A remote window can't use the relay (its
- * channel is blocked there), so it keeps the channels, which reach the
- * computer it shows; a read too large for the relay does too.
- * shortcut: a scope this large reads twice, until bounded plan reads (a
- * summary list plus each plan's body on request) replace the whole-scope list.
- */
-
 function scopeOf(request: TrackedPlanListRequest): {
   projectId: string;
   worktreeId: string;
@@ -64,12 +58,6 @@ function scopeOf(request: TrackedPlanListRequest): {
   return { projectId: request.projectId, worktreeId: request.worktreeId };
 }
 
-/**
- * The list over the channels, for a remote window or a scope too large for
- * the relay: the host's count of records it left out
- * (CAN-6666), or the plain list from a host on an older release, which
- * refuses the newer read.
- */
 async function listOverChannels(
   request: TrackedPlanListRequest,
 ): Promise<TrackedPlanListWithSkippedResult> {
@@ -84,11 +72,6 @@ async function listOverChannels(
   }
 }
 
-/** A worktree's tracked plans, and how many stored records were left out. */
-/**
- * A task on another computer reads its plans from that computer, read only
- * (CAN-7777): no plan read or write here reaches this computer for it.
- */
 export function refusePairedTask(request: {
   readonly projectId: string;
 }): void {
@@ -111,7 +94,6 @@ export async function listTrackedPlans(
   return skipped > 0 ? { plans, skipped } : { plans };
 }
 
-/** The plan, or null when the scope has none by that id. */
 export async function getTrackedPlan(
   request: TrackedPlanGetRequest,
 ): Promise<TrackedPlanData | null> {
@@ -126,7 +108,6 @@ export async function getTrackedPlan(
   return plan && isTrackedPlanData(plan) ? plan : null;
 }
 
-/** A worktree's detected plan files. */
 export async function listDetectedPlans(
   request: DetectedPlansListRequest,
 ): Promise<DetectedPlanEntry[]> {
@@ -140,11 +121,6 @@ export async function listDetectedPlans(
   return DetectedPlanListResultSchema.parse(valueOf(reply)).detected;
 }
 
-/**
- * A worktree's detected plan files, read back after a committed write: over
- * the channel when the relay's read fails, since only a write never falls
- * back.
- */
 async function readBackDetectedPlans(
   request: DetectedPlansListRequest,
 ): Promise<DetectedPlanEntry[]> {
@@ -156,19 +132,8 @@ async function readBackDetectedPlans(
   }
 }
 
-/*
- * A banner dismissal, about 7.6 s: the banner sends every pending dismissal
- * at once, past the relay's 32-call cap, and each waits here for admission.
- */
 const DETECTED_UPDATE_BACKOFF_MS = [50, 150, 400, 1_000, 2_000, 4_000];
 
-/*
- * A keyed write its reply didn't settle: it committed with a reply too large
- * to cross, or its outcome was lost (a deadline, a closed session, a
- * cancelled join or a lost reply), so it is never re-sent (CAN-8382). What
- * `read` finds stored is the answer, with no rollback; a read that fails or
- * finds nothing to answer (undefined) keeps the reply's own error.
- */
 async function readBack<T>(
   reply: RelayReply,
   read: () => Promise<T | undefined>,
@@ -183,12 +148,10 @@ async function readBack<T>(
   throw new Error('An unsettled write reply was not a failure.');
 }
 
-/** Its reply doesn't settle it, so what is stored answers it. */
 function unsettled(reply: RelayReply): boolean {
   return committedTooLarge(reply) || outcomeUnknown(reply);
 }
 
-/** The plan a write stored, which the main window can only show if tracked. */
 function writtenPlan(record: PlanRecord | null): TrackedPlanData {
   if (!record || !isTrackedPlanData(record))
     throw new Error('The stored plan could not be read.');
@@ -200,9 +163,6 @@ export async function createTrackedPlan(
 ): Promise<TrackedPlanData> {
   refusePairedTask(request);
   if (isRemoteWindow()) return window.api.activity.plans.create(request);
-  // Its own id lets a create whose reply is too large read its plan back. A
-  // Cursor proposal without one merges into its chat's pending plan, so it
-  // keeps none and is found by its proposal request instead.
   const planId =
     request.id ??
     (request.source === 'cursor' && request.proposalRequestId
@@ -216,8 +176,6 @@ export async function createTrackedPlan(
     }),
   );
   if (unsettled(reply))
-    // A proposal re-save answers the plan its request already stored, which
-    // may have another id, so it is found by that request instead.
     return readBack(
       reply,
       async () =>
@@ -234,12 +192,13 @@ export async function createTrackedPlan(
   return writtenPlan(PlanWriteResultSchema.parse(valueOf(reply)).plan);
 }
 
-/** The updated plan, or null when the scope has none by that id. */
 export async function updateTrackedPlan(
   request: UpdateTrackedPlanRequest,
+  intent?: 'implement',
 ): Promise<TrackedPlanData | null> {
   refusePairedTask(request);
-  if (isRemoteWindow()) return window.api.activity.plans.update(request);
+  if (intent === 'implement' || isRemoteWindow())
+    return window.api.activity.plans.update(request);
   const reply = await instructOnce(
     'core.plan.update',
     trackedPlanUpdateParams(scopeOf(request), request),
@@ -251,8 +210,6 @@ export async function updateTrackedPlan(
         ...scopeOf(request),
         planId: request.planId,
       });
-      // A proposal counts as saved only once its revision is stored, so the
-      // chat's proposal recovery still re-saves one that never landed.
       return !proposalRequestId ||
         plan?.revisions.some(
           (revision) => revision.proposalRequestId === proposalRequestId,
@@ -269,9 +226,6 @@ export async function deleteTrackedPlan(
 ): Promise<void> {
   refusePairedTask(request);
   if (isRemoteWindow()) return window.api.activity.plans.delete(request);
-  // A lost outcome stays unknown: core.plan.get answers null for a record it
-  // can't read as well as for one that's gone, so no read confirms a delete.
-  // A delete that landed still reaches the window through its push.
   valueOf(
     await instructOnce('core.plan.delete', {
       scope: scopeOf(request),
@@ -280,32 +234,32 @@ export async function deleteTrackedPlan(
   );
 }
 
-/**
- * The imported plan. Browsing for the file (no path) stays on the channel:
- * a file the native dialog picks may be anywhere, which no portable path
- * names (CAN-4165 5a debt). Null when the person cancels that dialog.
- * `worktreeRootRepoId` is the repo id that names the worktree root: the
- * workspace's own id in a single-repo workspace.
- */
 export async function importTrackedPlan(
   request: ImportTrackedPlanRequest,
   worktreeRootRepoId?: string,
 ): Promise<TrackedPlanData | null> {
   refusePairedTask(request);
-  const { filePath } = request;
-  // The host queues an origin chat's instruction itself (CAN-9225).
-  if (isRemoteWindow() || !filePath || request.originChatId !== undefined)
-    return (await window.api.activity.plans.import(request)).plan;
+  const { filePath, originChatId } = request;
+  if (isRemoteWindow() || !filePath || originChatId !== undefined) {
+    const { plan, originChatNotTold } =
+      await window.api.activity.plans.import(request);
+    if (originChatNotTold && originChatId !== undefined)
+      raiseActionFailure(
+        chatFailurePlace({ ...scopeOf(request), chatId: originChatId }),
+        {
+          source: 'chat-plan-import-untold',
+          message:
+            'The plan was saved, but this chat may not know about it. Mention the plan in your next message.',
+        },
+      );
+    return plan;
+  }
   const params = trackedPlanImportParams(scopeOf(request), {
     ...request,
     filePath,
   });
-  // Main stamps createdAt in milliseconds on this machine's clock, after it.
   const sentAt = Date.now();
   const reply = await instructOnce('core.plan.import', params);
-  // Core mints the id, so the stored import is the one plan of that file and
-  // repository created since the send; none, or several, leaves the outcome
-  // unknown. Main stores the repo as sent, or the worktree root's as the root.
   if (outcomeUnknown(reply))
     return readBack(reply, async () => {
       const imported = (await listTrackedPlans(scopeOf(request))).plans.filter(
@@ -323,10 +277,6 @@ export async function importTrackedPlan(
   return writtenPlan(plan);
 }
 
-/**
- * The scan's whole list and what it added. A cowork chat has no detected
- * plans, so it answers nothing without asking, as the channel does.
- */
 export async function scanDetectedPlans(
   request: DetectedPlansScanRequest,
 ): Promise<DetectedPlansScanResponse> {
@@ -338,15 +288,10 @@ export async function scanDetectedPlans(
     'core.plan.detected.scan',
     detectedPlanScanParams(scopeOf(request), request),
   );
-  // Nothing ran, so the channel, which has no cap, scans it instead. Only a
-  // scan: an update is small, and a write that ran never falls back.
   if (requestTooLarge(reply))
     return window.api.activity.detectedPlans.scan(request);
-  // Its additions are in the list read back; no caller reads newlyDetected.
   if (unsettled(reply))
     return {
-      // The list answers [] for a store it can't read, so an empty list stays
-      // unknown rather than seed the cache as empty.
       entries: await readBack(reply, async () => {
         const detected = await readBackDetectedPlans(scopeOf(request));
         return detected.length ? detected : undefined;
@@ -359,7 +304,6 @@ export async function scanDetectedPlans(
   return { entries: detected, newlyDetected };
 }
 
-/** The worktree's detected plans after the update. */
 export async function updateDetectedPlan(
   request: DetectedPlanUpdateRequest,
 ): Promise<DetectedPlanEntry[]> {
@@ -370,8 +314,6 @@ export async function updateDetectedPlan(
   const reply = await instructOnce(
     'core.plan.detected.update',
     detectedPlanUpdateParams(scopeOf(request), request),
-    // Only a bannerSeen-only write may wait out a busy relay: it only ever
-    // sets true, so a late copy undoes nothing a newer write did.
     bannerSeen === true && !status && !importedPlanId
       ? DETECTED_UPDATE_BACKOFF_MS
       : [],
@@ -379,8 +321,6 @@ export async function updateDetectedPlan(
   if (unsettled(reply))
     return readBack(reply, async () => {
       const detected = await readBackDetectedPlans(scopeOf(request));
-      // The list answers [] for a store it can't read, so only the entry with
-      // every sent field applied confirms the update.
       const entry = detected.find(({ id }) => id === request.entryId);
       return entry &&
         (!status || entry.status === status) &&

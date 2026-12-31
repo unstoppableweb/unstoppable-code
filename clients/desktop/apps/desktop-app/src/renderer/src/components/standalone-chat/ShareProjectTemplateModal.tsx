@@ -51,7 +51,6 @@ function scopeFor(
   return 'public';
 }
 
-/** The share panel for a desktop project-template draft. */
 export function ShareProjectTemplateModal({
   projectId,
   built,
@@ -136,7 +135,6 @@ export function ShareProjectTemplateModal({
     await window.api.chatProject.revokeTemplateShare({ projectId });
     onRevoked();
   }, [onRevoked, projectId]);
-  // Stop sharing takes the template down; the project stays as it is.
   const stopSharing = useMemo(
     (): ShareStopSharing => ({
       body: SHARE_PANEL_COPY.stopSharingBody(
@@ -166,13 +164,10 @@ export function ShareProjectTemplateModal({
       )
       .then(
         (link) => {
-          // Without the cloud base URL the resolver answers a path; reopening
-          // never offers a path-only Copy link.
           if (!cancelled && /^https?:\/\//.test(link.url))
             setExistingLink(link);
         },
         (error: unknown) => {
-          // No link to show: the panel keeps Copy link disabled.
           reportClientAppError(error);
         },
       );
@@ -203,7 +198,6 @@ export function ShareProjectTemplateModal({
             targetAudience: audience,
           }
         : {}),
-      // The shared copy is pinned to the draft it was published from.
       unpublishedChanges: !existing.upToDate,
       ...(existingLink === null ? {} : { link: existingLink }),
     };

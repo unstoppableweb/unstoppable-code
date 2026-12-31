@@ -435,9 +435,7 @@ export async function recordConsolidationRun(
         ...effectiveOutcome,
         metrics: measureMemoryConsolidation(tree, tree, 0),
       };
-    } catch {
-      // Persist outcome even when health metrics cannot be computed.
-    }
+    } catch {}
   }
   const previous = await readConsolidationState(scopeDir).catch(() => null);
   const succeeded =

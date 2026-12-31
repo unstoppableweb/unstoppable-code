@@ -11,19 +11,8 @@ import {
 import { CanopyOperationError } from '../../runtime/errors';
 import type { CanopyControlReplyFit } from '../daemon/control-plane';
 
-/*
- * One request's read-host reads, as their query telemetry and local read
- * diagnostics record them (CAN-5691). Electron main records its own reads
- * from its read scheduler; the core daemon collects the same observations
- * from its scheduler and returns them with its answer, and the requesting
- * interface replays them into the recorders its own scheduler feeds, so a
- * daemon read is recorded as an in-process read is, once. The structural
- * types mirror `@canopy/code-graph`'s, which this package may not import.
- */
-
 type Read = WorkerCodeGraphReportedRead;
 
-/** One settled read, as the read scheduler observes it. */
 export interface CodeGraphReadObservationInput {
   readonly kind: string;
   readonly outcome: string;
@@ -32,7 +21,6 @@ export interface CodeGraphReadObservationInput {
   readonly readFailure?: string;
 }
 
-/** The read scheduler host's recorders, which a report replays into. */
 export interface CodeGraphReadRecorders {
   recordReadDiagnostic(input: Read & { key: string }): void;
 }
@@ -46,11 +34,6 @@ function duration(value: number): number {
     : 0;
 }
 
-/**
- * Collects one request's reads for its report. A read the wire would refuse
- * (an unknown kind, say) is left out rather than failing the request, and
- * past 64 reads the rest are left out.
- */
 export class CodeGraphReadReportCollector {
   private readonly reads: Read[] = [];
 
@@ -68,13 +51,11 @@ export class CodeGraphReadReportCollector {
     if (read.success) this.reads.push(read.data);
   }
 
-  /** The report so far; absent when no read reached a read host. */
   report(): WorkerCodeGraphReadReport | undefined {
     return this.reads.length === 0 ? undefined : { reads: [...this.reads] };
   }
 }
 
-/** A read refusal that also carries how its reads went, if any ran. */
 export function withCodeGraphReadReport(
   error: unknown,
   report: WorkerCodeGraphReadReport | undefined,
@@ -91,7 +72,6 @@ export function withCodeGraphReadReport(
   );
 }
 
-/** The read report a code-graph read refusal carries, if any. */
 export function codeGraphReadReportOf(
   details: unknown,
 ): WorkerCodeGraphReadReport | null {
@@ -99,11 +79,6 @@ export function codeGraphReadReportOf(
   return parsed.success ? parsed.data.read : null;
 }
 
-/**
- * Records a report's reads as the requester's read scheduler records its
- * own: each read's local read diagnostic under `key`
- * (`${workspaceId}/${worktreeId}`).
- */
 export function recordCodeGraphReadReport(
   report: WorkerCodeGraphReadReport,
   key: string,
@@ -112,9 +87,7 @@ export function recordCodeGraphReadReport(
   for (const read of report.reads) {
     try {
       recorders.recordReadDiagnostic({ ...read, key });
-    } catch {
-      // Local diagnostic storage must not fail the read, as in process.
-    }
+    } catch {}
   }
 }
 
@@ -126,11 +99,6 @@ function without(value: object, key: string): Record<string, unknown> {
   );
 }
 
-/**
- * Leaves read reports out of `worker.codeGraph.query` replies to a client
- * that did not announce it decodes them: an older client's strict result
- * schema refuses the field.
- */
 export const codeGraphReadReportFit: CanopyControlReplyFit = {
   result: (method, result, capabilities) =>
     method === QUERY &&

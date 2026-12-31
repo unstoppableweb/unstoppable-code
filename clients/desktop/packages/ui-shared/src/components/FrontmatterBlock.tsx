@@ -20,20 +20,10 @@ export function visibleFrontmatterEntries(
 }
 
 export interface FrontmatterBlockProps {
-  /** Parsed YAML frontmatter. Empty/null/undefined values are dropped. */
   readonly frontmatter: Record<string, unknown>;
-  /** Extra classes appended to the outer card (e.g. spacing). */
   readonly className?: string;
 }
 
-/**
- * Renders frontmatter as a bordered fact list: each literal key in a mono
- * label, its value wrapping beside it (design call 5A, 2026-10-31). Returns an
- * empty fragment when there is nothing worth showing, so callers can render it
- * unconditionally. Shared by the skills/plugins detail views (via
- * {@link import('./MarkdownFrontmatterContent').MarkdownFrontmatterContent})
- * and the file viewer's markdown preview.
- */
 export function FrontmatterBlock({
   frontmatter,
   className,

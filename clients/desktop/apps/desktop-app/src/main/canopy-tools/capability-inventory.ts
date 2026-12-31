@@ -46,7 +46,6 @@ function row(
   };
 }
 
-/** Scoped authenticated lists and cache-only catalogs; never refreshes or fetches a supplied URL. */
 export async function readCapabilityInventory(
   kind: CapabilityItemKind,
   scope?: WorktreeActionRuntime,
@@ -171,8 +170,6 @@ export async function readCapabilityInventory(
         if (!result.success || !result.data)
           throw new Error('Pipeline inventory unavailable');
         const items: CapabilityCandidate[] = [];
-        // Every workflow is checked against the same project: read its
-        // target once for the listing.
         const resolveTarget = createPipelineContextTargetResolver();
         for (const p of result.data.slice(0, MAX_ITEMS)) {
           try {

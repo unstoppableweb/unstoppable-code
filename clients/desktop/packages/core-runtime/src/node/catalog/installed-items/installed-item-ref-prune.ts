@@ -9,7 +9,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** Selection metadata only; historical messages and transcript bodies are immutable. */
 export function pruneInstalledItemRefs(
   value: unknown,
   ref: InstalledItemRef,
@@ -92,10 +91,6 @@ export function pruneInstalledItemRefs(
   return changed;
 }
 
-/**
- * The names Claude may list a marketplace under (the catalog read's rule,
- * kept here so Electron main loads no file reader with it).
- */
 function claudeMarketplaceNames(
   marketplace: InstalledItemPruneMarketplace,
 ): string[] {
@@ -109,7 +104,6 @@ function claudeMarketplaceNames(
   );
 }
 
-/** A marketplace's identity fields, as the installed catalog lists them. */
 export interface InstalledItemPruneMarketplace {
   readonly id: string;
   readonly name?: string;
@@ -119,10 +113,6 @@ export interface InstalledItemPruneMarketplace {
   };
 }
 
-/**
- * The refs an uninstall prunes: each plugin ref with every alias of its
- * marketplace that resolves back to it (main's installed-item prune).
- */
 export function expandInstalledItemPruneRefs(
   refs: readonly InstalledItemRef[],
   marketplaces: readonly InstalledItemPruneMarketplace[],

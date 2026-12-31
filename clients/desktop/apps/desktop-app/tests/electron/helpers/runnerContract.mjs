@@ -3,10 +3,6 @@ import path from 'node:path';
 import { expect } from '@playwright/test';
 import { closeCanopy } from '../launchCanopy.mjs';
 
-// Real children wait on filesystem barriers; there are no timing sleeps or
-// reruns. The descendant acknowledges readiness over IPC before cancellation.
-// A barrier polls as well as watching, since `fs.watch` can miss a write on
-// macOS (CAN-6409).
 export const FIXTURE_DIR = '.runner-contract';
 export const WORKTREE_ID = 'demo-main';
 
@@ -133,8 +129,6 @@ export async function expectFinalOutput(output) {
 }
 
 export async function cleanupFixture(electronApp, userDataDir, dir) {
-  // Release a failed stream assertion before the production harness reaps
-  // the supervised tree and its recorded process groups.
   writeFileSync(path.join(dir, 'partial.release'), 'cleanup');
   writeFileSync(path.join(dir, 'exit.release'), 'cleanup');
   await closeCanopy(electronApp, userDataDir);

@@ -55,14 +55,10 @@ export interface CostScopeViewProps {
   readonly client: CostClient;
   readonly navigator: CostNavigator;
   readonly scope: CostScopeRef;
-  /** Retained entries: `Final as of Oct 6`, no refresh, nothing running. Defaults to `scope.kind === 'retained'`. */
   readonly sealed?: boolean;
-  /** The archived viewer's selection: rows call this instead of the navigator, and the matching row carries aria-current. */
   readonly onSelectRow?: (target: CostScopeRowTarget) => void;
   readonly selectedRow?: CostScopeRowTarget | null;
-  /** A store the host already holds (shared with the Activity section); otherwise the view creates its own. */
   readonly store?: CostScopeStore;
-  /** Clock for relative times; tests pass a fixed value. Default Date.now() per render. */
   readonly now?: number;
 }
 
@@ -235,7 +231,6 @@ function CostScopeViewContent({
           const unattachedVisible = hasUnattachedCost(view.unattached);
           const hasRows =
             chats.length > 0 || runs.length > 0 || unattachedVisible;
-          // The filter can hide every row; its control must stay reachable.
           const archivedHidden = view.chats.length > chats.length;
           const showList = hasRows || archivedHidden;
           const isEmpty = !view.building && !showList;

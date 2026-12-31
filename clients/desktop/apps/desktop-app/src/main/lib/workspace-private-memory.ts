@@ -39,7 +39,6 @@ type PrivateMemoryCommand = (
   request: WorkspacePrivateMemoryUpdateRequest,
 ) => Promise<WorkspacePrivateMemoryUpdateOutcome>;
 
-/** The desktop's private memory command, under `host`'s decisions and receipts. */
 export function createDesktopWorkspacePrivateMemoryCommand(
   host: W5WorkspaceCommandHost<WorkspacePrivateMemorySource>,
 ): PrivateMemoryCommand {
@@ -55,12 +54,6 @@ export function createDesktopWorkspacePrivateMemoryCommand(
 
 let updateCommand: PrivateMemoryCommand | undefined;
 
-/**
- * The typed in-process `core.workspace.privateMemory.update` boundary
- * (CAN-3817): the local private memory choice of one workspace, from
- * `workspace:set-private-memory` through the registered operation (W7a),
- * decided by the core-runtime command.
- */
 export async function updateWorkspacePrivateMemory(
   request: WorkspacePrivateMemoryUpdateRequest,
 ): Promise<WorkspacePrivateMemoryUpdateOutcome> {
@@ -81,17 +74,6 @@ export interface OrganizationPrivateMemoryRecord {
   privateMemory: boolean;
 }
 
-/**
- * The private memory part of `internal.workspace.ownership.record` (CAN-3799
- * D9): the organization materialization and catalog reconciliation record an
- * organization project's inherited policy, together with the marker that
- * stops a local change. It is the sole writer of `privateMemoryManagedBy`.
- *
- * The workspace must still be bound to that organization project when the
- * write queue reaches it; otherwise, or when the manifest is missing,
- * unreadable or malformed, nothing is written. Resolves whether it changed
- * the manifest. The decision applies through the record decision port (W5c2).
- */
 export async function recordOrganizationPrivateMemory(
   record: OrganizationPrivateMemoryRecord,
 ): Promise<boolean> {

@@ -1,5 +1,3 @@
-// The operation service and its handlers. The SQLite ledger is the
-// `./ledger` subpath, so `node:sqlite` loads only when a host opens it.
 export {
   OperationCancelRefusedError,
   OperationOwnerCancelUnavailableError,

@@ -13,12 +13,6 @@ import {
 import type { ShareActionState } from '@canopy/ui-shared/components';
 import { CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT } from '@canopy/desktop-shared/constants/canopy-cloud';
 
-/**
- * A plan share's audience names and General access (CAN-5904, CAN-8226),
- * from the cached cloud account, which names the share's team and
- * organization without a network read.
- */
-
 export type AccountDirectory = Pick<
   CanopyCloudAccountPublicState,
   'teams' | 'organizations'
@@ -58,10 +52,6 @@ function planShareAudienceNames(
   return undefined;
 }
 
-/**
- * The cached account directory for audience names, read once per window and
- * read again after the account changes (sign-in, sign-out, a new team).
- */
 let directoryRead: Promise<AccountDirectory | null> | null = null;
 let directoryGeneration = 0;
 if (typeof window !== 'undefined')
@@ -73,14 +63,11 @@ if (typeof window !== 'undefined')
 function readAccountDirectory(): Promise<AccountDirectory | null> {
   directoryRead ??= window.api
     .loadCanopyCloudAccount()
-    .then(
-      (account): AccountDirectory => ({
-        teams: account.teams ?? [],
-        organizations: account.organizations ?? [],
-      }),
-    )
+    .then((account): AccountDirectory => ({
+      teams: account.teams ?? [],
+      organizations: account.organizations ?? [],
+    }))
     .catch((error: unknown) => {
-      // The generic audience names stay in place; try again next time.
       reportClientAppError(error);
       directoryRead = null;
       return null;
@@ -88,7 +75,6 @@ function readAccountDirectory(): Promise<AccountDirectory | null> {
   return directoryRead;
 }
 
-/** The account directory, read again after the account changes. */
 export function useAccountDirectory(): AccountDirectory | null {
   const [directory, setDirectory] = useState<AccountDirectory | null>(null);
   const [generation, setGeneration] = useState(directoryGeneration);
@@ -116,9 +102,6 @@ export function planShareAccess(
 ): ShareAccess {
   if (!share || share.shareScope === 'private') return { kind: 'none' };
   const names = planShareAudienceNames(share, directory);
-  // A share stored without its team or organization id is still shared: it
-  // keeps a generic audience, so the panel stays locked and offers Stop
-  // sharing instead of a picker.
   if (names === undefined)
     return share.shareScope === 'team'
       ? {
@@ -145,10 +128,6 @@ export function planShareAccess(
     : { kind: 'organization', target: names.target };
 }
 
-/**
- * The plan Share button's glyph and tooltip (CAN-8226): the label stays
- * Share, the glyph shows the audience and the tooltip names it.
- */
 export function usePlanShareButtonState(
   share: TrackedPlanData['share'],
 ): ShareActionState {

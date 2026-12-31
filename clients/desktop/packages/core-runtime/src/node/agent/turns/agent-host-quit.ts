@@ -3,22 +3,15 @@ import type { WorkerAgentTurnScope } from '@canopy/protocol/canopy-core';
 import type { OperationServicePort } from '../../operations/service';
 import type { ChatTurnRunRef } from './core-chat-turn-runs';
 
-/** The ledger's cancel reason for a quit (ADR 5); the stored resume reason stays app_shutdown. */
 export const AGENT_HOST_QUIT_REASON = 'desktop_quit';
 
-/**
- * How long a quit waits for the owner to record its interrupted turns before
- * it stops them anyway. Inside the app's quit budget.
- */
 export const AGENT_HOST_QUIT_RECORD_DEADLINE_MS = 3_000;
 
 export interface InterruptedChatTurn {
   readonly scope: WorkerAgentTurnScope;
-  /** The turn's user message id, which Resume's accepted-prompt guard needs. */
   readonly interruptedUserMessageId: string;
 }
 
-/** Where a quit records its interrupted turns; the owner channel in the daemon. */
 export interface InterruptedChatRecorder {
   record(turns: readonly InterruptedChatTurn[]): Promise<void>;
 }
@@ -40,19 +33,11 @@ function turnKey(turn: InterruptedChatTurn): string {
   ].join('\u0000');
 }
 
-/**
- * The quit order (CAN-6995 S8a): no new turn starts; every running
- * turn is recorded as interrupted with its user message id, within a deadline;
- * only then does any run stop. A recorded quit cancels each run as desktop_quit.
- * A record that fails or misses the deadline still stops every run, through
- * `abandon`, which leaves each turn's durable running marker in place, so the
- * next start's reconciliation records it.
- */
 export async function quitAgentHost(options: {
   runs: { closeAdmission(): Promise<readonly ChatTurnRunRef[]> };
   operations: Pick<OperationServicePort, 'cancel'>;
+  attached?: readonly InterruptedChatTurn[];
   recorder: InterruptedChatRecorder;
-  /** Stops a run without settling its chat turn, as a crash would. */
   abandon: (ref: ChatTurnRunRef) => Promise<void>;
   requestedBy: string;
   deadlineMs?: number;
@@ -64,6 +49,7 @@ export async function quitAgentHost(options: {
     const turn = { scope: ref.scope, interruptedUserMessageId: ref.turnId };
     byTurn.set(turnKey(turn), turn);
   }
+  for (const turn of options.attached ?? []) byTurn.set(turnKey(turn), turn);
   const interrupted = Array.from(byTurn.values());
   const record =
     interrupted.length === 0

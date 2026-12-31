@@ -9,14 +9,6 @@ import { useLiveShareOwnerAvailable } from './useLiveShareOwnerAvailable';
 
 const NONE: readonly LiveShareOwnerPerson[] = [];
 
-/**
- * The people on one of the owner's shared entries (CAN-10120, CAN-10562):
- * who is here now, and each person's registered name and avatar once they
- * opened the share. Read again whenever who is here changes; main answers
- * from its last read of the web, and asks the web again only when someone
- * who just joined has no name yet. Nothing while `enabled` is false or this
- * window may not share.
- */
 export function useOwnerLiveSharePeople(
   projectId: string | undefined,
   worktreeId: string | undefined,

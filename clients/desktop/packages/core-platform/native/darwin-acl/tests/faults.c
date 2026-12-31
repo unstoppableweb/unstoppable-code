@@ -1,4 +1,3 @@
-/* Unshipped: links operation.c, never main.c or a staged bin directory. */
 #include "../operation.h"
 #include <assert.h>
 #include <errno.h>
@@ -38,7 +37,6 @@ static void payload(unsigned char *buffer, uint32_t count) {
 }
 static const unsigned char *guard_page;
 static size_t guard_size;
-/* SA_RESETHAND: a fault outside the guard page re-raises with the default action. */
 static void guard_fault(int sig, siginfo_t *info, void *context) {
     (void)sig; (void)context;
     const unsigned char *at = info->si_addr;
@@ -47,7 +45,6 @@ static void guard_fault(int sig, siginfo_t *info, void *context) {
     (void)write(2, message, sizeof(message) - 1);
     _exit(86);
 }
-/* Runs the witness on a copy ending at a PROT_NONE page, so any over-read faults. */
 static int guarded(const unsigned char *bytes, size_t n, const struct stat *sb, int *entries) {
     size_t page = (size_t)getpagesize();
     assert(n <= page);
@@ -74,7 +71,6 @@ static void parser_tests(void) {
         assert((rc == 0) == (counts[i] <= ACL_ENTRY_CEILING));
         if (rc == 0) assert(entries == (int)counts[i]);
     }
-    /* Each edit starts from a valid empty witness, not initialized zeros. */
     for (int fault = 0; fault < 30; fault++) {
         payload(buffer, 0);
         struct acl_attributes fixed;
@@ -102,14 +98,14 @@ static void parser_tests(void) {
             case 18: value = KAUTH_FILESEC_NOACL; break;
             case 19: value = 1025; break;
             case 20: value = UINT32_MAX - 1; break;
-            case 21: value = 1; break; /* ACE missing from slice */
-            case 22: value = 0x6dc12c01; break; /* swapped magic */
+            case 21: value = 1; break;
+            case 22: value = 0x6dc12c01; break;
             case 23: value = 0; break;
             case 24: fixed.returned.commonattr &= ~ATTR_CMN_FILEID; break;
             case 25: fixed.returned.commonattr &= ~ATTR_CMN_EXTENDED_SECURITY; break;
             case 26: fixed.security.attr_dataoffset = -4; break;
             case 27: fixed.length++; fixed.security.attr_length++; break;
-            case 28: fixed.device ^= INT32_MIN; break; /* identity differs in the top bit only */
+            case 28: fixed.device ^= INT32_MIN; break;
             case 29: fixed.file_id ^= 1ULL << 63; break;
         }
         memcpy(buffer, &fixed, sizeof(fixed));
@@ -127,17 +123,15 @@ static void parser_tests(void) {
     assert(guarded(buffer, 43, &sample, &entries) != 0);
     memset(buffer, 0, sizeof(buffer));
     assert(acl_count_witness(buffer, sizeof(buffer), &sample, &entries) != 0);
-    /* Capacity is the reported full size. One rule decides each layout; magic
-       is planted wherever a mutant would look. */
     const struct stat planted = {.st_dev = sample.st_dev, .st_ino = (uint64_t)KAUTH_FILESEC_MAGIC << 32 | 5};
     const uint32_t h = (uint32_t)header, ace = sizeof(struct kauth_ace);
     const struct { uint32_t full, start, slice, count; int accepted; } edges[] = {
-        {44 + h, 44, h, 0, 1},                           /* full size equals capacity */
-        {40 + h, 40, h, 0, 0},                           /* overlaps file_id's magic high word */
-        {46 + h, 46, h, 0, 0},                           /* misaligned, in bounds */
-        {44 + h, 200, h, 0, 0},                          /* aligned, beyond the full size */
-        {64, 60, 4, 0, 0},                               /* slice ends at the allocation */
-        {44 + h + 4 * ace - 4, 44, h + 4 * ace - 4, 4, 0}, /* final ACE short by 4 */
+        {44 + h, 44, h, 0, 1},
+        {40 + h, 40, h, 0, 0},
+        {46 + h, 46, h, 0, 0},
+        {44 + h, 200, h, 0, 0},
+        {64, 60, 4, 0, 0},
+        {44 + h + 4 * ace - 4, 44, h + 4 * ace - 4, 4, 0},
     };
     for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
         build(buffer, &planted, edges[i].full, edges[i].start, edges[i].slice, edges[i].count);
@@ -162,7 +156,7 @@ static void *allocate(size_t n) {
     assert(n == ACL_BUFFER_BYTES);
     if (is("allocation")) return NULL;
     buffer_live++; owned_buffer = malloc(n);
-    return owned_buffer ? memset(owned_buffer, 0xA5, n) : NULL; /* dirty, as malloc may be */
+    return owned_buffer ? memset(owned_buffer, 0xA5, n) : NULL;
 }
 static void release(void *p) { assert(buffer_live-- == 1 && p == owned_buffer); free(p); owned_buffer = NULL; }
 static filesec_t sec_init(void) {
@@ -185,7 +179,6 @@ static int stat_fd(int fd, struct stat *sb, filesec_t sec) {
 }
 static int sec_query(filesec_t sec, filesec_property_t p, int *valid) {
     assert(sec && (p == FILESEC_MODE || p == FILESEC_ACL));
-    /* libc reports its FS_VALID_* bit (MODE 16, ACL 32), not 1; main checks MODE. */
     *valid = (p == FILESEC_MODE ? is("mode-missing") : is("absent")) ? 0 : p == FILESEC_MODE ? 16 : 32;
     return is(p == FILESEC_MODE ? "mode-query" : "acl-query") ? failure() : 0;
 }
@@ -209,7 +202,7 @@ static int attributes(int fd, struct attrlist *q, void *buffer, size_t n, unsign
 }
 static ssize_t write_fd(int fd, const void *bytes, size_t n) {
     assert(fd == 1 && !sec_live && !acl_live && !buffer_live && target_closed);
-    assert(!write_stopped); /* only EINTR is retried */
+    assert(!write_stopped);
     writes++;
     if (is("eintr") && writes == 1) { errno = EINTR; return -1; }
     write_stopped = 1;
@@ -264,7 +257,6 @@ static void run_pair(const char *name, const char *cleanup, int restrict_acl, in
 }
 static void run(const char *name, int restrict_acl, int expected) { run_pair(name, NULL, restrict_acl, expected); }
 int main(int argc, char **argv) {
-    /* Exec with the pipe reader already gone: exercise real product SIGPIPE/EPIPE. */
     if (argc == 2 || argc == 3) {
         int p[2];
         int destination = argc == 3 ? 2 : 1;

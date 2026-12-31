@@ -1,27 +1,21 @@
-import type {
-  WorkerAgentHostActionRequest,
-  WorkerAgentHostResult,
+import {
+  modelDefaultsScope,
+  type ModelDefaultsScope,
+} from '@canopy/core-runtime/node/preferences/domain';
+import {
+  WORKER_AGENT_HARNESSES,
+  type WorkerAgentHarness,
+  type WorkerAgentHostActionRequest,
+  type WorkerAgentHostResult,
 } from '@canopy/protocol/canopy-core';
-import type {
-  AgentProviderType,
-  ChatModel,
-  PreferencesData,
-  ProviderModelSelection,
+import {
+  getProviderForModel,
+  type AgentProviderType,
+  type ChatModel,
+  type PreferencesData,
+  type ProviderModelSelection,
 } from '@canopy/desktop-shared/types';
 import type { LaneCredentialScope } from '../lib/default-model-lane-resolver';
-
-/*
- * Electron main's answer to `owner.model.default` (CAN-6995 G2-b): the model
- * a daemon chat turn that names none runs on. Main resolves it exactly as its
- * own model-less send does (worktree-chat-turn.ts, `laneDefault`): the
- * preferences file, the chat or worktree lane by the workspace, the same
- * workspace credential scope, the turn's provider forced, and no Portal
- * projection stamp. AI Credits, gateway and account routing stay here. A lane
- * that hands back another provider's model is answered with that provider
- * (`resolveLaneSubstitutedProviderType`), so the daemon runs nothing it was
- * not told about. No preferences, or no dispatchable default
- * (`NoDispatchableModelError`), is answered `selection: null`.
- */
 
 type ModelDefaultRequest = Extract<
   WorkerAgentHostActionRequest,
@@ -37,7 +31,7 @@ export interface DaemonModelDefaultDeps {
   readonly isCoworkWorkspace: (workspaceId: string) => boolean;
   readonly requireLaneAwareDefaultSelection: (
     preferences: PreferencesData,
-    scope: 'chat' | 'worktree',
+    scope: ModelDefaultsScope,
     credentialScope: LaneCredentialScope,
     preferredProvider?: AgentProviderType,
     stampProjection?: boolean,
@@ -48,6 +42,9 @@ export interface DaemonModelDefaultDeps {
     requestedProviderType: AgentProviderType | undefined;
     selectedModel: ChatModel | undefined;
   }) => AgentProviderType | undefined;
+  readonly providerForModel: (
+    model: ChatModel,
+  ) => AgentProviderType | undefined;
 }
 
 async function loadDeps(): Promise<DaemonModelDefaultDeps> {
@@ -64,8 +61,14 @@ async function loadDeps(): Promise<DaemonModelDefaultDeps> {
     isNoDispatchableModel: (error) =>
       error instanceof resolver.NoDispatchableModelError,
     laneSubstitutedProvider: substitution.resolveLaneSubstitutedProviderType,
+    providerForModel: getProviderForModel,
   };
 }
+
+const isWorkerHarness = (
+  provider: AgentProviderType | undefined,
+): provider is WorkerAgentHarness =>
+  WORKER_AGENT_HARNESSES.some((known) => known === provider);
 
 const NONE: ModelDefaultResult = { status: 'model.default', selection: null };
 
@@ -74,18 +77,19 @@ export async function answerDaemonModelDefault(
   deps?: DaemonModelDefaultDeps,
 ): Promise<ModelDefaultResult> {
   const d = deps ?? (await loadDeps());
+  const anyProvider = request.anyProvider === true;
+  const requested = request.provider;
   const preferences = await d.readPreferences().catch(() => null);
   if (!preferences) return NONE;
   let model: ChatModel;
   try {
     ({ model } = await d.requireLaneAwareDefaultSelection(
       preferences,
-      d.isCoworkWorkspace(request.workspaceId) ? 'chat' : 'worktree',
-      // Same workspace the turn's environment resolves for.
+      modelDefaultsScope({
+        coworkProject: d.isCoworkWorkspace(request.workspaceId),
+      }),
       { workspaceId: request.workspaceId },
-      request.provider,
-      // Forced to this turn's provider: "what should THIS turn run?", so it
-      // must not stamp the Portal catalog projection.
+      requested,
       false,
     ));
   } catch (error) {
@@ -94,11 +98,14 @@ export async function answerDaemonModelDefault(
   }
   const substituted = d.laneSubstitutedProvider({
     explicitModel: undefined,
-    requestedProviderType: request.provider,
+    requestedProviderType: requested,
     selectedModel: model,
   });
-  const provider = substituted ?? request.provider;
-  // The daemon runs Claude and Codex turns only; any other lane has none.
+  const provider = substituted ?? requested ?? d.providerForModel(model);
+  if (anyProvider) {
+    if (!isWorkerHarness(provider)) return NONE;
+    return { status: 'model.default', selection: { model, provider } };
+  }
   if (provider !== 'claude' && provider !== 'codex') return NONE;
   return { status: 'model.default', selection: { model, provider } };
 }

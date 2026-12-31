@@ -19,15 +19,6 @@ import {
   type CodeGraphBuildQueueWorker,
 } from './worker-code-graph-builds';
 
-/*
- * The build queue controls over a host's code-graph build scheduler: its
- * queue entries projected to portable queue items, and its reorder, cancel
- * and build. Electron main and the core daemon each compose one over their
- * own scheduler; the structural types here mirror `@canopy/code-graph`'s,
- * which this package may not import.
- */
-
-/** One scheduler queue entry with the scheduling class it holds. */
 export interface CodeGraphSchedulerQueueEntry {
   readonly id: string;
   readonly scope: string;
@@ -44,7 +35,6 @@ export interface CodeGraphSchedulerQueueEntry {
   readonly priority: WorkerCodeGraphQueueItem['priority'];
 }
 
-/** The scheduler surface the build and queue operations need. */
 export interface CodeGraphSchedulerQueue {
   build(
     graphScope: WorkerCodeGraphBuildParams['graphScope'],
@@ -60,7 +50,6 @@ export interface CodeGraphSchedulerQueue {
   cancelQueueItem(
     queueItemId: string,
   ): Promise<WorkerCodeGraphQueueItem['state'] | null>;
-  /** See {@link CodeGraphBuildQueueWorker.cancelWorktree}. */
   cancelWorktree(workspaceId: string, worktreeId: string): Promise<number>;
 }
 
@@ -98,10 +87,6 @@ function queueItem(
   };
 }
 
-/**
- * The scheduler's queue as queue items, cut to the protocol's 1,000 items
- * from the end of its queued tail (running entries come first).
- */
 export function projectCodeGraphBuildQueue(
   status: ReturnType<CodeGraphSchedulerQueue['queueStatus']>,
   now: number,
@@ -123,7 +108,6 @@ export function createCodeGraphBuildQueueWorker(
   return {
     queue,
     reorder: (expectedRevision, orderedQueueItemIds) => {
-      // Queued entries the cut left out keep their place after the rest.
       const cut = scheduler
         .queueStatus()
         .entries.slice(WORKER_CODE_GRAPH_QUEUE_MAX_ITEMS)
@@ -150,7 +134,6 @@ export function createCodeGraphBuildQueueWorker(
   };
 }
 
-/** A worktree build's result, as the graph engine returns it. */
 export interface CodeGraphWorktreeBuildCounts {
   readonly filesScanned: number;
   readonly filesParsed: number;
@@ -161,13 +144,9 @@ export interface CodeGraphWorktreeBuildCounts {
   readonly symbolCount: number;
   readonly edgeCount: number;
   readonly durationMs: number;
-  /** Epoch milliseconds of the build's `last_build_at` stamp. */
   readonly lastBuildAt?: number;
-  /** The build published before its derived analysis. */
   readonly derivedDeferred?: boolean;
-  /** One entry per repository; empty when no derived analysis ran. */
   readonly derived: readonly { readonly warnings: readonly string[] }[];
-  /** Null without a custom-language configuration. */
   readonly customLanguages: {
     readonly configPath: string;
     readonly diagnostics: readonly {
@@ -181,9 +160,6 @@ const LIMITS = WORKER_CODE_GRAPH_BUILD_WARNING_LIMITS;
 
 const ABSOLUTE_PATH = /(?:\b[A-Za-z]:[\\/]|(?<![\w.~-])\/)[^\s"'`,;()]+/g;
 
-// Build warnings are host text, and a grammar or derived-analysis failure
-// can name an absolute path. The result keeps paths relative to the config
-// directory or the worktree, and hides any other absolute path.
 function portableText(roots: readonly string[]): (text: string) => string {
   return (text) => {
     let portable = text;
@@ -207,9 +183,6 @@ function omittedNote(message: string, omitted: number): string {
   return `${message.slice(0, LIMITS.messageLength - note.length)}${note}`;
 }
 
-// A repository's custom-language configuration decides how many diagnostics
-// a build reports and how long they are; the result keeps within its schema
-// so a committed build is never reported as failed.
 function boundedList<T>(
   items: T[],
   max: number,
@@ -222,10 +195,6 @@ function boundedList<T>(
   return kept;
 }
 
-/**
- * A completed worktree build as `worker.codeGraph.build` answers it, with
- * every warning made portable against the worktree root the host resolved.
- */
 export function codeGraphWorktreeBuildResult(
   result: CodeGraphWorktreeBuildCounts,
   worktreeRoot: string | null,
@@ -287,7 +256,6 @@ type WorktreeBuildScope = Extract<
   { kind: 'worktree' }
 >;
 
-/** How a worktree generation starts for a `worker.codeGraph.build` scope. */
 export interface CodeGraphWorktreeGenerationStart {
   readonly reason:
     | Exclude<
@@ -310,15 +278,10 @@ const BUILD_MODE_OPTIONS = {
   full: { forceReparse: true },
 } as const;
 
-/**
- * A person's or agent's build keeps its trigger; a background build
- * (CAN-5617) keeps the scheduler's trigger and the fingerprint it read.
- */
 export function codeGraphWorktreeGenerationStart(
   scope: WorktreeBuildScope,
 ): CodeGraphWorktreeGenerationStart {
   const { background } = scope;
-  // A seed or a summary repair is no generation; its host answers it apart.
   if (scope.mode === 'seed' || background?.trigger === 'summary-repair')
     throw codeGraphBuildFailedError('internal');
   const options = BUILD_MODE_OPTIONS[scope.mode];
@@ -346,11 +309,6 @@ const FAILURES: Readonly<Record<string, WorkerCodeGraphBuildFailure>> = {
   'malformed-response': 'malformed_response',
 };
 
-/**
- * The typed refusal for a build the scheduler rejected. Its failures carry a
- * `reason`, as `CodeGraphWorkerBuildError` does; the channels matched them
- * by that field before this operation existed.
- */
 export function codeGraphBuildRefusal(error: unknown): CanopyOperationError {
   const reason =
     typeof error === 'object' && error !== null && 'reason' in error

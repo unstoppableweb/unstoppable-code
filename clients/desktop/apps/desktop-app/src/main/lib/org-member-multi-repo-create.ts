@@ -17,24 +17,14 @@ export interface OrgMemberMultiRepoCreatorDeps {
     path: string,
   ): Promise<OrgMemberFolderInspection>;
   workspace: {
-    /** A new Personal multi-repo project with no repositories yet; its id. */
     create(name: string): Promise<string>;
-    /** Add a multi-repo project folder as a Personal project; its id. */
     importFolder(path: string): Promise<string>;
-    /**
-     * Remove a project this create added. `sourceRepo` also removes the root
-     * folder `create` started; an imported folder is the member's own.
-     */
     remove(
       workspaceId: string,
       options: { sourceRepo: boolean },
     ): Promise<void>;
   };
   materialization: {
-    /**
-     * `memberCreated`: the member's own project, which may have no
-     * repository yet (CAN-3546).
-     */
     adoptMultiRepoWorkspace(
       request: OrgProjectConvertMultiRepoWorkspaceRequest,
       options: OrgProjectConversionOptions,
@@ -43,7 +33,6 @@ export interface OrgMemberMultiRepoCreatorDeps {
 }
 
 export interface OrgMemberMultiRepoCreator {
-  /** Existing W5 lifecycle ports, shared with the daemon's member workflow. */
   readonly workspace: OrgMemberMultiRepoCreatorDeps['workspace'];
   create(
     request: CreateOrgMemberMultiRepoProjectRequest,
@@ -51,13 +40,8 @@ export interface OrgMemberMultiRepoCreator {
   ): Promise<CreateOrgMemberMultiRepoProjectResult>;
 }
 
-/** How a local project came to exist for this create, if it did. */
 type LocalOrigin = 'existing' | 'created' | 'imported';
 
-/**
- * Refusals the organization gave before it made anything: the local project
- * this create added has nothing to resume, so it is removed again.
- */
 export const NOTHING_CREATED: readonly OrgProjectConversionErrorCode[] = [
   'disabled',
   'member-project-limit',
@@ -65,15 +49,6 @@ export const NOTHING_CREATED: readonly OrgProjectConversionErrorCode[] = [
   'unsupported-workspace',
 ];
 
-/**
- * A member's multi-repo organization project from Add project (CAN-3546).
- * Create new makes the local multi-repo project with no repositories and
- * binds it in place through the materialization coordinator, which creates
- * the member's private project on the server; the project's settings then
- * add its repositories, each checked against the organization's projects.
- * Existing folder checks every repository of the folder first, then adds
- * (or reuses) the project and binds it the same way.
- */
 export function createOrgMemberMultiRepoCreator(
   deps: OrgMemberMultiRepoCreatorDeps,
 ): OrgMemberMultiRepoCreator {
@@ -89,11 +64,10 @@ export function createOrgMemberMultiRepoCreator(
       await options?.beforeMutation?.();
       result = await deps.materialization.adoptMultiRepoWorkspace(
         { workspaceId, organizationId },
-        // The member's own project: a Create new one (or its resume) has no
-        // repository yet.
         {
           memberCreated: true,
           beforeMutation: options?.beforeMutation,
+          assertCanStart: options?.assertCanStart,
           credentialContext: options?.credentialContext,
           onMemberCreated: options?.onMemberCreated,
           ...(privateMemory !== undefined ? { privateMemory } : {}),
@@ -155,7 +129,6 @@ export function createOrgMemberMultiRepoCreator(
     folderPath: string,
     options?: OrgMemberCreationOptions,
   ): Promise<CreateOrgMemberMultiRepoProjectResult> {
-    // Checked again at create time: the folder may have changed since.
     const inspection = await deps.inspect(request.organizationId, folderPath);
     if (inspection.kind === 'refused')
       return {
@@ -195,7 +168,6 @@ export function createOrgMemberMultiRepoCreator(
       try {
         if (!(await deps.eligible(request.organizationId, options?.scope)))
           return { ok: false, code: 'unavailable' };
-        // A resume binds the project a failed attempt already made.
         if (request.localWorkspaceId !== undefined)
           return await bind(
             request.organizationId,

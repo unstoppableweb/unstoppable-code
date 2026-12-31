@@ -12,7 +12,6 @@ import { Button, Disclosure, Notice } from '@canopy/ui-shared/components';
 import { formatByteSize } from '@canopy/ui-shared/lib/format-byte-size';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
-/** The inventory can hold thousands of files; it grows on request. */
 const INVENTORY_PAGE_SIZE = 200;
 
 const DOWNLOAD_REQUIRED_COPY: Record<
@@ -38,10 +37,6 @@ export interface FeedbackDiagnosticsPreviewProps {
   readonly onExpired: () => void;
 }
 
-/**
- * The inventory and manifest of one prepared archive, read back from the
- * archive itself. Its text renders only as text and stays out of session replay.
- */
 export function FeedbackDiagnosticsPreview({
   client,
   snapshot,

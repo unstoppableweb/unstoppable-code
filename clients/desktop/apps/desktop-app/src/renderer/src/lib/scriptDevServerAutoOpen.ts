@@ -16,7 +16,6 @@ export interface ScriptDevServerAutoOpener {
   completed: (event: RunIdentity) => void;
 }
 
-/** Live events only: independent of selected worktree and persisted log hydration. */
 export function createScriptDevServerAutoOpener(
   open: (hit: DevServerHit, context: OpenContext) => void,
 ): ScriptDevServerAutoOpener {
@@ -40,7 +39,6 @@ export function createScriptDevServerAutoOpener(
         return;
       }
       const entries = Array.isArray(pattern) ? pattern : [pattern];
-      // Legacy scripts pay no regex/detection cost on this additional path.
       if (
         !entries.some(
           (entry) => typeof entry === 'object' && entry?.autoOpen === true,
@@ -55,7 +53,6 @@ export function createScriptDevServerAutoOpener(
         lines: event.lines,
         existingHits: previous,
       });
-      // Record before opening, so reentrant or repeated events cannot reopen.
       hitsByRun.set(runKey, hits);
       for (const hit of hits.slice(previous.length)) {
         if (hit.autoOpen === true) {

@@ -40,13 +40,6 @@ const dataClassLabels: Record<string, string> = {
   serviceWorkers: 'service workers',
   cache: 'site caches',
 };
-/**
- * Plain-language name for a job status. The wire values (`queued`, `running`,
- * `irreversible`) are transport state, not something to show a user.
- *
- * Typed against the status union rather than `string` so a new wire status
- * fails the build here instead of leaking its raw value into the interface.
- */
 const jobStatusLabels: Record<BrowserDataJobStatus, string> = {
   queued: 'Queued',
   running: 'Running',
@@ -56,18 +49,9 @@ const jobStatusLabels: Record<BrowserDataJobStatus, string> = {
   cancelled: 'Cancelled',
   interrupted: 'Interrupted',
 };
-/** What the job is doing, in the user's words. */
 const jobKindLabel = (job: BrowserDataJob): string =>
   job.kind === 'inventory' ? 'Measurement' : 'Data cleanup';
 
-/**
- * What a cleanup is acting on, as the sentence subject.
- *
- * `reset` is the only kind that touches everything. Describing a cache or
- * single-site clear as the profile's browser data would tell the user they had
- * just lost every login they have — the one outcome they would act on, by
- * re-authenticating everywhere or abandoning the profile.
- */
 function jobSubject(job: BrowserDataJob): string {
   switch (job.kind) {
     case 'cache':
@@ -81,15 +65,6 @@ function jobSubject(job: BrowserDataJob): string {
   }
 }
 
-/**
- * The explanation that follows the job's state, as one sentence.
- *
- * A finished job never borrows in-flight wording: "Complete. Removing the
- * browser data…" reads as a contradiction. Only queued, running, and
- * irreversible jobs describe work still happening; every terminal state says
- * what it left behind. A job that stopped partway says so, because data the
- * user asked to remove may still be on disk.
- */
 function describeJob(job: BrowserDataJob): string {
   if (job.message) return job.message;
   if (job.kind === 'inventory') {
@@ -107,7 +82,6 @@ function describeJob(job: BrowserDataJob): string {
   return `The cleanup ${stoppedEnding(job)}. Some of ${subject} may still be stored.`;
 }
 
-/** How a job that never reached `complete` ended, as a verb phrase. */
 function stoppedEnding(job: BrowserDataJob): string {
   if (job.status === 'cancelled') return 'stopped';
   return job.status === 'interrupted' ? 'was interrupted' : 'could not finish';
@@ -140,8 +114,6 @@ export function BrowserProfileDataSettings({
   const [inventory, setInventory] = useState<BrowserProfileInventory>();
   const [job, setJob] = useState<BrowserDataJob>();
   const [preview, setPreview] = useState<BrowserClearPreview>();
-  // A failed load offers Try again; any other failed action keeps the data
-  // refresh beside it.
   const [error, setError] = useState<
     (InlineFailure & { readonly failedLoad: boolean }) | null
   >(null);
@@ -290,8 +262,6 @@ export function BrowserProfileDataSettings({
   };
   const blocked =
     busy || !!(job && (isActive(job) || isBlockingMaintenance(job)));
-  // Built ahead of the notice so a job with neither control passes no actions
-  // at all, rather than an empty fragment the notice would still lay out for.
   const jobButtons = job
     ? [
         job.cancellable ? (
@@ -533,7 +503,9 @@ export function BrowserProfileDataSettings({
                 ? `Clear ${preview.operation.origin}?`
                 : preview.operation.kind === 'cache'
                   ? 'Clear the cache?'
-                  : `Reset ${profile.displayName}?`
+                  : profile.kind === 'task'
+                    ? 'Reset this task-only profile?'
+                    : `Reset ${profile.displayName}?`
             }
             message={
               <Stack gap="tight">
@@ -557,13 +529,10 @@ export function BrowserProfileDataSettings({
             destructive
             busy={busy}
             errorMessage={inlineFailureText(error)}
-            // The section banner records this failure.
             errorRecordingDisabled
             {...(error?.details === undefined
               ? {}
               : { errorDetails: error.details })}
-            // The control that asked for the preview is disabled while the
-            // preview loads, so name it rather than restore to <body>.
             restoreFocusRef={focusReturn}
             onCancel={closePreview}
             onConfirm={() =>

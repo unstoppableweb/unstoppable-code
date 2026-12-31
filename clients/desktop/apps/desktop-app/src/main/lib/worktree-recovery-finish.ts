@@ -16,6 +16,7 @@ import {
 } from './stranded-archive-journals';
 import { validateId } from './validation';
 import { exactArchiveJournal } from './w5-destructive-recovery';
+import { WorktreeArchiveRefusedError } from './worktree-archive-refusal';
 import { listWorktreeRecovery } from './worktree-recovery-description';
 import { checkArchiveFinishAdmission } from './worktree-recovery-finish-admission';
 import {
@@ -70,14 +71,12 @@ export async function readAdmittedFinishOperation(
   return operation;
 }
 
-/** Core-owned Finish only: no withdrawal, reset, snapshot release or generic archive replay. */
 export function finishWorktreeRecovery(
   request: WorktreeRecoveryFinishParams,
 ): Promise<WorktreeRecoveryFinishResult> {
   validateId(request.workspaceId, 'workspaceId');
   assertWritableScope(request.workspaceId);
   return serializeWorkspaceMutation(async () => {
-    // Resolve the opaque address before taking a target-specific lifecycle fence.
     const initial = await readArchiveJournalOperations(request.workspaceId);
     const target = initial.operations.find(
       (entry) => entry.record.operationId === request.operationId,
@@ -88,9 +87,7 @@ export function finishWorktreeRecovery(
     validateId(worktreeId, 'worktreeId');
     let executionStarted = false;
     try {
-      // Retirement and runtime-preparation cancellation cannot be rolled back.
       await readAdmittedFinishOperation(request);
-      // A removed archive's app-owned diff refs need no retained manifest or live teardown.
       const diagnosis = await listWorktreeRecovery({
         workspaceId: request.workspaceId,
         operationId: request.operationId,
@@ -118,7 +115,6 @@ export function finishWorktreeRecovery(
         worktreeId,
         (onLiveSessionsDestroyed, onArchiveDeletionCommitted) =>
           withArchivedWorkspaceOperationLock(request.workspaceId, async () => {
-            // Revalidate after acquiring the execution fences; preflight is not a lease.
             const operation = await readAdmittedFinishOperation(request);
             executionStarted = true;
             const result = await finishInterruptedArchiveCleanup(
@@ -171,6 +167,8 @@ export function finishWorktreeRecovery(
       });
       if (error instanceof FinishRefused)
         return { status: 'refused', check: error.check };
+      if (error instanceof WorktreeArchiveRefusedError)
+        return { status: 'refused', check: error.reason };
       if (error instanceof W5CommitRefusedError)
         return {
           status: executionStarted ? 'interrupted' : 'refused',

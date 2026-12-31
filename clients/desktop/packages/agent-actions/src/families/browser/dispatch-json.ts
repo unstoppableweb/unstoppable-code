@@ -1,3 +1,4 @@
+import { BROWSER_PAGE_READ_LIMITS } from '@canopy/protocol/browser';
 import type { AgentActionFamilyJsonSchema } from '../../surface/family';
 import type { AgentJsonSchema } from '../../tools/definition';
 import {
@@ -8,7 +9,6 @@ import {
   mcpBrowserDispatchJsonSchemaRules,
 } from './schemas';
 
-/** Advertised payload properties of the browser actions. */
 export const BROWSER_DISPATCH_JSON_PROPERTIES: AgentJsonSchema = {
   transferId: {
     type: 'string',
@@ -138,17 +138,24 @@ export const BROWSER_DISPATCH_JSON_PROPERTIES: AgentJsonSchema = {
   selection: {
     type: 'object',
     properties: {
-      kind: { type: 'string', enum: ['task', 'named'] },
+      kind: { type: 'string', enum: ['task', 'named', 'bot'] },
       profileId: { type: 'string', minLength: 1, maxLength: 256 },
+      displayName: { type: 'string', minLength: 1, maxLength: 256 },
     },
     required: ['kind'],
     additionalProperties: false,
     description:
-      'Profile for browser.open or browser.profile.switch. Omission on open uses the task default. New tabs require agent enable permission.',
+      "Profile for browser.open or browser.profile.switch. Omission on open uses the task default. On browser.open a Named profile takes its profileId or its unambiguous displayName, exactly one; browser.profile.switch takes profileId only. browser.profile.switch also takes {kind: bot} in a Bot's chat: the profile the Bot's setting gives a new tab. New tabs require agent enable permission.",
     oneOf: [
       {
         type: 'object',
         properties: { kind: { const: 'task' } },
+        required: ['kind'],
+        additionalProperties: false,
+      },
+      {
+        type: 'object',
+        properties: { kind: { const: 'bot' } },
         required: ['kind'],
         additionalProperties: false,
       },
@@ -159,6 +166,15 @@ export const BROWSER_DISPATCH_JSON_PROPERTIES: AgentJsonSchema = {
           profileId: { type: 'string', minLength: 1, maxLength: 256 },
         },
         required: ['kind', 'profileId'],
+        additionalProperties: false,
+      },
+      {
+        type: 'object',
+        properties: {
+          kind: { const: 'named' },
+          displayName: { type: 'string', minLength: 1, maxLength: 256 },
+        },
+        required: ['kind', 'displayName'],
         additionalProperties: false,
       },
     ],
@@ -226,7 +242,7 @@ export const BROWSER_DISPATCH_JSON_PROPERTIES: AgentJsonSchema = {
     minLength: 1,
     pattern: '\\S',
     description:
-      'Frame ref from browser.input_snapshot or CSS selector for the iframe element. Elements in iframes have their own refs; frame narrows a locator to one frame. Use only with locator on click, fill, press, focus, hover, and inspect; with locator or text on wait_for; with locator or toText on scroll; or as a filter on input_snapshot.',
+      'Frame ref from browser.input_snapshot or CSS selector for the iframe element. Elements in iframes have their own refs; frame narrows a locator to one frame. Use only with locator on click, fill, press, focus, hover, inspect, and read_elements; with locator or text on wait_for; with locator or toText on scroll; or as a filter on input_snapshot.',
   },
   x: { type: 'number', description: 'Viewport x coordinate.' },
   y: { type: 'number', description: 'Viewport y coordinate.' },
@@ -390,22 +406,54 @@ export const BROWSER_DISPATCH_JSON_PROPERTIES: AgentJsonSchema = {
     type: 'integer',
     minimum: 0,
     description:
-      'For browser.input_snapshot or browser.list_transfers, the zero-based pagination offset.',
+      'For browser.input_snapshot, browser.read_elements or browser.list_transfers, the zero-based pagination offset.',
   },
   limit: {
     type: 'integer',
     minimum: 1,
     maximum: 100,
     description:
-      'For browser.input_snapshot or browser.list_transfers, the page size. Defaults to 25; maximum 100.',
+      'For browser.input_snapshot, browser.read_elements or browser.list_transfers, the page size. Defaults to 25; maximum 100.',
+  },
+  attributes: {
+    type: 'array',
+    items: { type: 'string', minLength: 1, maxLength: 64 },
+    minItems: 1,
+    maxItems: BROWSER_PAGE_READ_LIMITS.maxAttributes,
+    description:
+      'For browser.read_elements, attribute names to read from each match, such as href or aria-label.',
+  },
+  fields: {
+    type: 'object',
+    description:
+      'For browser.read_elements, named parts of each match: { name: locator } or { name: { locator, attributes } }. Each locator is matched inside the match; a part with no match reads { missing: true }.',
   },
 };
 
-/** The browser family's advertised DispatchAction payload schema. */
 export const browserDispatchJsonSchema: AgentActionFamilyJsonSchema = {
   properties: BROWSER_DISPATCH_JSON_PROPERTIES,
   allOf: [
     ...mcpBrowserDispatchJsonSchemaRules(),
     ...browserTransferJsonSchemaRules(),
+    {
+      if: {
+        properties: { type: { const: 'browser.profile.switch' } },
+        required: ['type'],
+      },
+      then: {
+        properties: { selection: { not: { required: ['displayName'] } } },
+      },
+    },
+    {
+      if: {
+        properties: { type: { const: 'browser.open' } },
+        required: ['type'],
+      },
+      then: {
+        properties: {
+          selection: { not: { properties: { kind: { const: 'bot' } } } },
+        },
+      },
+    },
   ],
 };

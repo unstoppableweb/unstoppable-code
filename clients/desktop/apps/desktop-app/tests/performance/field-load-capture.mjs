@@ -1,30 +1,4 @@
 #!/usr/bin/env node
-/**
- * Content-free capture of a running installation's chat load, for replay by
- * `chat-storage-field-load.mjs`.
- *
- *   node apps/desktop-app/tests/performance/field-load-capture.mjs \
- *     --data-dir <app data directory> [--label NAME] [--window-ms 60000] \
- *     [--diagnostics-minutes 240] [--app-pid PID] [--output FILE]
- *
- * The capture reads the data directory and never writes to it. It records
- * sizes, counts, rates, provider kinds, and status names only: no scope or
- * chat identifiers, titles, message text, paths, or model names. Scopes are
- * relabelled `scope-NN` in descending commit-rate order.
- *
- * Per scope it records the chat-storage index sizes and revision, the commit
- * rate over the sampling window (revision delta), and each chat's committed
- * transcript size, runtime status, and tab-index footprint. For every chat in
- * the working set (an active turn or an observed committed rewrite, above
- * `--min-transcript-bytes`) it also streams the transcript once for the row
- * size distribution, block-type counts, and where delegated-agent cards sit in
- * the log, because a patched committed card rewrites everything after it.
- *
- * The app diagnostics of the same period supply the storage activity windows,
- * Codex stdout holds, committed rewrites, event-loop stalls, and resource
- * pressure. Rewrites are joined to chats through the diagnostic's opaque chat
- * key.
- */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -58,7 +32,6 @@ const TERMINAL_CARD_STATUSES = new Set([
   'deadline_exceeded',
   'interrupted',
 ]);
-/** Tab-index fields at or above this serialized size are named in the capture. */
 const LARGE_TAB_FIELD_BYTES = 16 * 1024;
 const CARD_FRACTION_LIMIT = 32;
 
@@ -118,11 +91,6 @@ function directories(directory) {
   }
 }
 
-/**
- * The opaque key `chat_transcript_full_rewrite` diagnostics carry instead of
- * a chat id (`chat-transcript-rewrite-diagnostics.ts`). Recomputed here only
- * to join rewrites to the captured chat; the key itself is not retained.
- */
 export function rewriteChatKey(chatId) {
   return createHash('sha256')
     .update('chat-transcript-rewrite\0')
@@ -131,7 +99,6 @@ export function rewriteChatKey(chatId) {
     .slice(0, 16);
 }
 
-/** One chat's content-free tab-index and runtime shape. */
 export function chatShape(tab, runtime) {
   const transcript = tab.transcript ?? {};
   const largeTabFields = {};
@@ -155,7 +122,6 @@ export function chatShape(tab, runtime) {
   };
 }
 
-/** Yields each newline-terminated row of a JSONL file as a Buffer. */
 async function* jsonlRows(file) {
   let pending = [];
   for await (const chunk of createReadStream(file)) {
@@ -173,10 +139,6 @@ async function* jsonlRows(file) {
   if (pending.length > 0) yield Buffer.concat(pending);
 }
 
-/**
- * Row sizes, block types, and delegated-agent card placement of one committed
- * transcript. `rows` yields one serialized message per item.
- */
 export async function transcriptShape(rows) {
   const rowBytes = [];
   const blockTypes = {};
@@ -214,8 +176,6 @@ export async function transcriptShape(rows) {
       count: cards.length,
       byStatus: countBy(cards.map((card) => card.status)),
       bytes: distribution(cards.map((card) => card.bytes)),
-      // Byte position of each card as a fraction of the log: a patch to a
-      // committed card rewrites the log from there to the end.
       liveByteFractions: live.slice(-CARD_FRACTION_LIMIT).map(fraction),
       lastByteFractions: cards.slice(-CARD_FRACTION_LIMIT).map(fraction),
     },
@@ -243,12 +203,6 @@ function summarizeWindows(records, field) {
   return distribution(records.map((record) => record[field] ?? 0));
 }
 
-/**
- * Summarizes app diagnostic records at or after `sinceMs`. Rewrites are also
- * returned per opaque chat key, for joining to chats; the keys stay out of
- * the summary.
- */
-/** `part` as a share of `total`, or null when nothing was attributed. */
 function share(part, total) {
   return total > 0 ? part / total : null;
 }
@@ -257,7 +211,6 @@ function sumOf(items, pick) {
   return items.reduce((total, item) => total + (pick(item) ?? 0), 0);
 }
 
-/** `renderer_frame_summary`: long frames and the off-screen share of chat delivery. */
 function summarizeRendererFrames(records) {
   const summaries = records
     .map((record) => record.rendererSummary)
@@ -326,12 +279,10 @@ function summarizeRendererFrames(records) {
     terminalDeliveries: sumOf(summaries, (s) => s.terminal?.deliveries),
     delegationEvents: sumOf(summaries, (s) => s.chatEvent?.delegationEvents),
     offScreenChangeShare: share(offChanges, onChanges + offChanges),
-    // Delegation events are not attributed to a chat on screen; left out.
     offScreenApplyShare: share(offApply, onApply + offApply + mixedApply),
   };
 }
 
-/** `remote_push_summary`: what remote access hosts forwarded per session. */
 function summarizeRemotePushes(records) {
   const summaries = records
     .map((record) => record.remotePushSummary)
@@ -355,7 +306,6 @@ function summarizeRemotePushes(records) {
       channels.reduce((total, channel) => total + (s[channel]?.bytes ?? 0), 0),
     ),
     duplicateDrops: sumOf(summaries, (s) => s.duplicateDrops),
-    // Sessions without a declared interest only report totals.
     offScreenChatByteShare: share(offBytes, attributedBytes),
   };
 }
@@ -410,8 +360,6 @@ export function summarizeDiagnostics(records, sinceMs) {
           patchedBlockTypes: {},
         })
         .get(key);
-    // One record stands for itself plus the rewrites its rate limit
-    // suppressed during the previous minute.
     const rewrites = 1 + (record.chatTranscriptRewriteSuppressedCount ?? 0);
     entry.count += rewrites;
     entry.bytes += rewrites * (record.chatTranscriptRewriteCommittedBytes ?? 0);
@@ -518,7 +466,6 @@ function readDiagnostics(dataDir, sinceMs, nowMs) {
     'app-events',
   );
   const records = [];
-  // Files are named by UTC day; the window may span two of them.
   const days = new Set(
     [sinceMs, nowMs].map((ms) => new Date(ms).toISOString().slice(0, 10)),
   );
@@ -533,9 +480,7 @@ function readDiagnostics(dataDir, sinceMs, nowMs) {
       if (!line.startsWith('{')) continue;
       try {
         records.push(JSON.parse(line));
-      } catch {
-        // A torn final line is not a record.
-      }
+      } catch {}
     }
   }
   return records;
@@ -552,7 +497,6 @@ const PROCESS_CLASSES = [
   ['shell', /(^|[\\/])(zsh|bash|sh|fish)( |$)/],
 ];
 
-/** Classifies `ps` rows (`pid ppid %cpu rssKb command`) under one root pid. */
 export function processCensus(rows, rootPid) {
   const children = new Map();
   for (const row of rows) {
@@ -645,10 +589,6 @@ function readScope(scope) {
   };
 }
 
-/**
- * Captures the load shape of the installation under `dataDir`. `wait` covers
- * the commit-rate window so tests need not sleep.
- */
 export async function captureFieldLoad({
   dataDir,
   label = 'field-load',
@@ -808,7 +748,6 @@ async function main() {
       output: { type: 'string' },
     },
   });
-  // No default: this tool must never guess which installation to read.
   if (!values['data-dir'])
     throw new Error('Pass --data-dir <app data directory>');
   const dataDir = path.resolve(values['data-dir']);

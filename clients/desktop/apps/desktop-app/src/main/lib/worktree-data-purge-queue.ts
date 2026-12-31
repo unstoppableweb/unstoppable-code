@@ -49,36 +49,13 @@ import { isErrnoException, isRecord } from './type-guards';
 import { confirmWorktreeDataHold } from './workspace-target-exclusion';
 import { deleteDetectedPlansForWorktree } from './detected-plan-persistence';
 
-/**
- * Worktrees whose data was deleted while the daemon could not hold it. The
- * next owner session holds each one, removes its data again and releases it,
- * so a daemon write that landed meanwhile does not bring the data back.
- */
 export interface PendingWorktreeDataPurge {
   readonly projectId: string;
   readonly worktreeId: string;
-  /**
-   * The worktree's storage key and checkout name when it was queued. Its row
-   * is gone by the sweep, so a legacy key would otherwise resolve to the ID.
-   */
   readonly storageKey: string;
   readonly checkoutName: string;
-  /**
-   * Preserves deferred panel-layout-mode cleanup for workspaces (such as Cowork
-   * Work Entries) that do not track plan files, when remote fence confirmation
-   * timed out during cleanup.
-   */
   readonly includePanelLayoutMode?: boolean;
-  /**
-   * Preserves deferred daemon-owned `panel-layout.json` cleanup when fence
-   * publication or daemon layout cleanup could not complete during teardown.
-   */
   readonly includePanelLayout?: boolean;
-  /**
-   * True when deferred cleanup was queued during whole-workspace deletion so
-   * the sweep verifies workspace absence against the complete workspace index
-   * rather than expecting the deleted workspace's per-worktree registry.
-   */
   readonly workspaceDeleted?: boolean;
 }
 
@@ -126,7 +103,6 @@ const sameScope =
     entry.projectId === scope.projectId &&
     entry.worktreeId === scope.worktreeId;
 
-/** Read-modify-write cycles on the file run one at a time in this process. */
 let queue: Promise<unknown> = Promise.resolve();
 function serialized<T>(run: () => Promise<T>): Promise<T> {
   const next = queue.then(run, run);
@@ -190,12 +166,6 @@ export function pendingWorktreeDataPurges(): Promise<
   return serialized(read);
 }
 
-/**
- * Queues a worktree for the next owner session; once per worktree. Called
- * while its row or captured keys still name its storage. Queued inside a
- * fence holder, it also sweeps once that holder ends (see
- * {@link sweepAfterLocalFenceHolderEnds}).
- */
 export function queueWorktreeDataPurge(
   scope: PurgeScope & {
     readonly storageKey?: string;
@@ -258,9 +228,6 @@ function dropWorktreeDataPurge(swept: PendingWorktreeDataPurge): Promise<void> {
     const pending = await read();
     const kept = pending.filter((current) => {
       if (!sameScope(swept)(current)) return true;
-      // Retain an entry concurrently upgraded to require panel-layout-mode,
-      // daemon panel-layout cleanup, or workspace-deleted verification after
-      // this sweep read an older unflagged copy.
       return (
         (current.includePanelLayoutMode === true &&
           swept.includePanelLayoutMode !== true) ||
@@ -273,11 +240,9 @@ function dropWorktreeDataPurge(swept: PendingWorktreeDataPurge): Promise<void> {
   });
 }
 
-/** One page of a workspace's `core.worktree.list`, as the sweep reads it. */
 export interface WorktreeListPage {
   readonly worktreeIds: readonly string[];
   readonly nextCursor: string | null;
-  /** Set only on a complete, verified listing. */
   readonly collectionRevision?: number;
 }
 
@@ -294,10 +259,6 @@ const PURGE_LIST_CALLER: CanopyCallerDescriptor = {
   grants: ['core.worktree.read'],
 };
 
-/**
- * A page of the workspace's worktrees from `core.worktree.list` on the
- * desktop dispatcher, over the W5 read view main's worktree reads use.
- */
 export async function listWorktreePageThroughCore(
   projectId: string,
   cursor: string | undefined,
@@ -324,12 +285,6 @@ export async function listWorktreePageThroughCore(
 
 const MAX_LISTING_PAGES = 1000;
 
-/**
- * The workspace's worktree IDs, or null unless the listing is complete:
- * every page answered, the last with a null cursor, and every page carrying
- * the same collectionRevision. A cursor that repeats, or a listing still
- * paging after MAX_LISTING_PAGES pages, is incomplete.
- */
 async function listAllWorktrees(
   projectId: string,
   listPage: ListWorktreePage,
@@ -366,11 +321,6 @@ function isPlanExploreTargetEntry(value: unknown): boolean {
   );
 }
 
-/**
- * Strictly confirms that `targetKey` is absent from an existing, fully
- * validated v1 plan-explore registry file (CAN-9905). A missing, unreadable,
- * or malformed registry returns `false`.
- */
 async function isTargetAbsentFromStrictPlanExploreRegistry(
   registryPath: string,
   targetKey: string,
@@ -398,19 +348,10 @@ async function isTargetAbsentFromStrictPlanExploreRegistry(
   return !Object.prototype.hasOwnProperty.call(parsed.targets, targetKey);
 }
 
-/**
- * Whether the worktree is gone, from the registry its workspace keeps: the
- * work entries of a Bot or Work Entry workspace, its complete
- * `core.worktree.list` otherwise. Listed (an aborted delete, or an archive
- * restored under the same ID) is live, and a registry that is missing,
- * incomplete or can't be read proves nothing. Only a complete registry
- * without it is gone; an empty listing counts only once `worktrees.json`
- * itself verifies as a complete, empty list.
- */
 async function worktreeGone(
   scope: PendingWorktreeDataPurge,
   listPage: ListWorktreePage,
-): Promise<boolean> {
+): Promise<boolean | 'never-ordered'> {
   if (scope.projectId === SHARED_CONTAINER_VIEWER_PROJECT_ID) {
     return true;
   }
@@ -464,10 +405,6 @@ async function worktreeGone(
     await import('./workspace-registry');
   let isWorkEntry = isWorkEntryWorkspace(scope.projectId);
   if (!isWorkEntry && getWorkspaceType(scope.projectId) === null) {
-    // The first owner snapshot after restart can sweep before the sidebar
-    // populates the in-memory workspace type cache; resolve the type from the
-    // durable workspace index so a Cowork workspace still reads
-    // work-entries.json instead of falling through to code worktree listing.
     try {
       const { readWorkspaceIndexEntriesWithAuthority } =
         await import('./sidebar-items');
@@ -490,10 +427,6 @@ async function worktreeGone(
     const { readExistingWorkEntryIdentityStrict } =
       await import('./cowork-work-entries-file');
     try {
-      // Distinguish a missing or unreadable registry (proves nothing) from a
-      // validated on-disk file, including `{ version: 1, entries: [] }`
-      // written when the final Work Entry is removed and large valid
-      // registries that exceed the in-memory cache budget.
       const lookup = await readExistingWorkEntryIdentityStrict(
         scope.projectId,
         scope.worktreeId,
@@ -505,18 +438,16 @@ async function worktreeGone(
   }
   const listed = await listAllWorktrees(scope.projectId, listPage);
   if (listed === null || listed.has(scope.worktreeId)) return false;
+  if (
+    scope.includePanelLayout === true &&
+    scope.includePanelLayoutMode !== true &&
+    scope.checkoutName === scope.worktreeId
+  )
+    return 'never-ordered';
   if (listed.size > 0) return true;
-  // An empty listing reads the same as a registry that lost its rows (or is
-  // missing), so deleting a project's last worktree is proven only by the
-  // file itself: present, complete, readable and holding no rows (CAN-9905).
   return isWorktreeListVerifiedEmpty(scope.projectId);
 }
 
-/**
- * Whether the workspace's `worktrees.json` exists and strictly parses as a
- * complete, empty v1 list. Missing, unreadable, partial or non-empty lists
- * prove nothing.
- */
 async function isWorktreeListVerifiedEmpty(
   workspaceId: string,
 ): Promise<boolean> {
@@ -536,7 +467,6 @@ async function isWorktreeListVerifiedEmpty(
   }
 }
 
-/** Whether the project keeps this kind of data at all (cowork does not). */
 function keeps(
   resolvePath: (projectId: string, worktreeId: string) => string,
   scope: PurgeScope,
@@ -562,7 +492,6 @@ let cachedFolderCommit: FolderEntryCommit | null = null;
 let folderCommitOverrideForTests: FolderEntryCommit | 'unavailable' | null =
   null;
 
-/** Tests only: override the handle-relative unlink helper. */
 export function setPanelLayoutModeFolderCommitForTests(
   commit: FolderEntryCommit | 'unavailable' | null,
 ): void {
@@ -594,17 +523,6 @@ function resolvePanelLayoutModeFolderCommit(
   }
 }
 
-/**
- * Removes `panel-layout-mode.json` only when every ancestor from `dataRoot`
- * down to `worktreeDataDir` is a real non-symlink directory confined inside
- * `dataRoot`. Deletion runs exclusively through handle-relative
- * `folderEntryCommit('unlink', ...)` anchored to `canonicalRoot` via the
- * owned-child addon (verifying both parent and file identities). When handle
- * confinement is unavailable on the host (for example when the addon cannot be
- * loaded or on platforms without a handle-relative unlink export) or detects a
- * changed directory/file identity, the call throws so the purge stays queued
- * instead of falling back to pathname-based deletion.
- */
 const MODE_PURGE_REFUSED = 'Refused panel-layout mode purge';
 
 async function removeConfinedPanelLayoutModeFile(
@@ -615,9 +533,6 @@ async function removeConfinedPanelLayoutModeFile(
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
     throw new Error(`${MODE_PURGE_REFUSED}: outside Canopy data root.`);
   }
-  // Resolve the trusted configured dataRoot to its canonical real path first
-  // so a symlinked data root works while symlinks/junctions below it remain
-  // strictly refused.
   let canonicalRoot: string;
   try {
     canonicalRoot = await realpath(dataRoot);
@@ -677,14 +592,6 @@ async function removeConfinedPanelLayoutModeFile(
 
 const WORKSPACE_INCARNATION_MARKER = '.w5-incarnation';
 
-/**
- * Tidies a deleted workspace directory after deferred daemon cleanup removed the
- * last `panel-layout.json`. When `.w5-incarnation` is the sole remaining file
- * inside the confined directory (no symlink ancestors, unchanged dev/ino),
- * removes that marker exclusively through handle-relative
- * `folderEntryCommit('unlink', ...)` and retries `rmdir` so a deferred purge
- * never strands a marker-only workspace folder or falls back to pathname unlink.
- */
 async function tidyDeletedWorkspaceDirectory(
   dataRoot: string,
   workspaceDir: string,
@@ -758,25 +665,14 @@ async function tidyDeletedWorkspaceDirectory(
       entry: `${markerStats.dev}:${markerStats.ino}`,
     });
     await rmdir(current);
-  } catch {
-    // Best-effort cleanup of an already-deleted workspace folder; never throw.
-  }
+  } catch {}
 }
 
-/**
- * Removes the data a daemon writer could bring back: tracked plans,
- * detected plans, per-worktree panel layout (through daemon-owned cleanup under
- * the active `dataCleanup` hold), and per-worktree layout mode, where the
- * project keeps them. Review state joins this when its writer moves to the
- * daemon. Loaded on use, so the queue stays light.
- */
 async function removeWorktreeData(
   scope: PendingWorktreeDataPurge,
 ): Promise<void> {
   const { resolveDetectedPlansFilePath, resolveTrackedPlansFilePath } =
     await import('./resolve-worktree');
-  // Each clear runs whatever the other's outcome. A clear whose file is gone
-  // returns without asking the daemon, so a retry redoes only the failed one.
   const clearFailures: unknown[] = [];
   if (keeps(resolveTrackedPlansFilePath, scope)) {
     try {
@@ -809,9 +705,6 @@ async function removeWorktreeData(
   const { getDataDir, getWorktreeDataDir } = await import('./paths');
   const worktreeDataDir = getWorktreeDataDir(scope.projectId, scope.worktreeId);
   await removeConfinedPanelLayoutModeFile(getDataDir(), worktreeDataDir);
-  // Tidy an empty directory left behind when teardown preserved
-  // `panel-layout.json` for daemon cleanup. Strictly `rmdir` so Electron main
-  // never unlinks files here.
   await rmdir(worktreeDataDir).catch(() => undefined);
   if (scope.workspaceDeleted === true) {
     const worktreeDataRoot = dirname(worktreeDataDir);
@@ -823,14 +716,6 @@ async function removeWorktreeData(
   }
 }
 
-/**
- * Holds, removes and releases each queued worktree's data, in order, under
- * the keys captured when it was queued. Only a worktree its registry shows
- * is gone is purged; a listed one, or one whose registry is missing or can't
- * be read, stays queued untouched. A hold that can't be published stops the sweep and keeps the
- * rest queued for the next owner session. A removal that fails keeps that
- * entry queued and the sweep goes on to the next.
- */
 export async function sweepPendingWorktreeDataPurges(
   listPage: ListWorktreePage,
 ): Promise<void> {
@@ -844,8 +729,6 @@ export async function sweepPendingWorktreeDataPurges(
         checkoutName: entry.checkoutName,
       },
       async () => {
-        // A project that keeps none of this data has nothing to purge unless
-        // panel-layout or panel-layout-mode cleanup was deferred.
         if (
           !(await keepsData(entry)) &&
           entry.includePanelLayoutMode !== true &&
@@ -853,13 +736,13 @@ export async function sweepPendingWorktreeDataPurges(
         ) {
           return true;
         }
-        if (!(await worktreeGone(entry, listPage))) return false;
+        const gone = await worktreeGone(entry, listPage);
+        if (gone !== true) return gone === 'never-ordered';
         const release = await confirmTrackedWorktreeDataHold(
           entry.projectId,
           entry.worktreeId,
         );
         try {
-          // Checked again under the hold, nearer the removal.
           if (!(await worktreeGone(entry, listPage))) return false;
           await removeWorktreeData(entry);
           return true;
@@ -883,13 +766,6 @@ export async function sweepPendingWorktreeDataPurges(
 let sweepRunning: Promise<void> | null = null;
 let sweepQueued: Promise<void> | null = null;
 
-/**
- * Runs a sweep now, or once more after the one in flight, so an entry queued
- * after an owner snapshot already swept (boot discovery of a CLI deletion's
- * preserved layout) does not wait for the next owner lease (CAN-9905).
- * Concurrent requests share one follow-up sweep. Rejects like the sweep: a
- * hold that can't be published leaves the entries queued.
- */
 export function requestWorktreeDataPurgeSweep(
   listPage: ListWorktreePage = listWorktreePageThroughCore,
 ): Promise<void> {
@@ -912,7 +788,6 @@ export function requestWorktreeDataPurgeSweep(
   return queued;
 }
 
-/** The daemon mutation fence's readiness, as the post-commit sweep reads it. */
 interface MutationFenceReadiness {
   readonly generation: () => number;
   readonly onReady: (listener: () => void) => () => void;
@@ -927,7 +802,6 @@ let postCommitSweepDepsForTests: PostCommitSweepDeps | null = null;
 let stopAwaitingFenceReady: (() => void) | null = null;
 const holdersAwaitingSweep = new WeakSet<LocalFenceHolder>();
 
-/** Tests only: the fence readiness and listing the post-commit sweep uses. */
 export function setPostCommitPurgeSweepForTests(
   deps: PostCommitSweepDeps | null,
 ): void {
@@ -938,7 +812,6 @@ export function setPostCommitPurgeSweepForTests(
 
 async function postCommitSweepDeps(): Promise<PostCommitSweepDeps> {
   if (postCommitSweepDepsForTests !== null) return postCommitSweepDepsForTests;
-  // Loaded on use, as the fence loads this queue: neither pulls in the other.
   const { getDaemonMutationFenceReadyGeneration, onDaemonMutationFenceReady } =
     await import('../canopy-runtime/daemon-split-lock-fences');
   return {
@@ -957,13 +830,6 @@ function warnPostCommitSweepFailed(error: unknown): void {
   });
 }
 
-/**
- * Sweeps now once the daemon mutation fence has been ready in this process,
- * or else on its next readiness, with one wait however many ask meanwhile.
- * The fence may have closed since it was ready, so a sweep now that leaves
- * entries queued sweeps once more on the next readiness; a readiness sweep
- * leaves what it can't clear for the lease sweep. Never rejects.
- */
 function requestSweepWhenFenceReady(): void {
   void postCommitSweepDeps()
     .then(async ({ readiness, listPage }) => {
@@ -975,7 +841,6 @@ function requestSweepWhenFenceReady(): void {
       if (generation > 0) {
         await sweep();
         if ((await pendingWorktreeDataPurges()).length === 0) return;
-        // Readiness came back while that sweep ran: the wait would miss it.
         if (readiness.generation() !== generation) {
           await sweep();
           return;
@@ -1003,17 +868,9 @@ function awaitFenceReadyThenSweep(
     stop();
     void sweep();
   });
-  // A listener called during `onReady` has already swept.
   if (!wait.active) wait.unsubscribe();
 }
 
-/**
- * Inside a fence holder, sweeps once after it ends: after a delete's row
- * removal commits and its own data hold is released, which both run inside
- * the holder. Outside one, the caller's own sweep or the next lease's covers
- * the entry. A holder its owner keeps across requests sweeps only when its
- * owner releases it.
- */
 function sweepAfterLocalFenceHolderEnds(): void {
   const holder = currentLocalFenceHolder();
   if (holdersAwaitingSweep.has(holder)) return;
@@ -1051,12 +908,6 @@ function trackConfirmedWorktreeDataHold(
   };
 }
 
-/**
- * True when this process currently holds a daemon-confirmed `dataCleanup` fence
- * for `(projectId, worktreeId)`. Teardown checks this before sending daemon
- * `panel-layout.json` cleanup RPCs so a failed fence publication suppresses
- * immediate unlink and keeps the deferred purge entry.
- */
 export function hasConfirmedWorktreeDataHold(
   projectId: string,
   worktreeId: string,
@@ -1068,11 +919,6 @@ export function hasConfirmedWorktreeDataHold(
   );
 }
 
-/**
- * Confirms a daemon `dataCleanup` fence hold for `(projectId, worktreeId)` and
- * records it in this process's ref-counted confirmed-hold table so cleanup
- * helpers know whether daemon unlink is fenced without re-acquiring.
- */
 export async function confirmTrackedWorktreeDataHold(
   projectId: string,
   worktreeId: string,
@@ -1081,13 +927,6 @@ export async function confirmTrackedWorktreeDataHold(
   return trackConfirmedWorktreeDataHold(projectId, worktreeId, release);
 }
 
-/**
- * Holds a worktree's data on the daemon while desktop deletes it, whatever
- * the read routes' latch says. When the hold can't be published, the delete
- * goes ahead and the worktree is queued: the next owner session holds,
- * removes and releases its data again. Never rejects, so a failure here
- * can't block the delete.
- */
 export async function holdWorktreeDataForCleanup(
   projectId: string,
   worktreeId: string,

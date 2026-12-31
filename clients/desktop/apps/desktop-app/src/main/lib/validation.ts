@@ -21,7 +21,6 @@ export function validateId(
 
 const LOCAL_AGENT_MODEL_ID_PREFIX = 'agent_model_';
 
-/** A saved local Agent id: `agent_model_` followed by a valid slug. */
 export function validateAgentModelId(value: unknown, label: string): void {
   if (
     typeof value !== 'string' ||
@@ -32,13 +31,8 @@ export function validateAgentModelId(value: unknown, label: string): void {
   }
 }
 
-/** Cloud MCP server refs: `custom:<id>` keys and legacy `account:<id>` refs. */
 const MCP_SERVER_REF_PREFIXES = ['custom:', 'account:'] as const;
 
-/**
- * An MCP server id as selections store it: a device id or curated key that
- * passes {@link validateId}, or a cloud ref whose part after the prefix does.
- */
 export function validateMcpServerRefId(
   value: unknown,
   label: string,
@@ -57,11 +51,6 @@ export function validateMcpServerRefId(
 
 const MEMORY_REPORT_ID_RE = /^(?:report|auto)-\d{8}T\d{6}Z(?:-[1-9]\d{0,5})?$/;
 
-/**
- * A memory report or automatic dump folder name, such as
- * `report-20261021T162619Z` or `auto-20261021T162619Z-2`. The uppercase `T`
- * and `Z` are part of the UTC timestamp, so {@link validateId} cannot be used.
- */
 export function isMemoryReportId(value: unknown): value is string {
   return typeof value === 'string' && MEMORY_REPORT_ID_RE.test(value);
 }
@@ -79,10 +68,6 @@ export function validateMessageAnchorId(
       `${label} must be a nonempty string of at most ${String(MAX_MESSAGE_ANCHOR_ID_LENGTH)} characters.`,
     );
   }
-  // Transcript anchors are not repository entity ids. Main deliberately mints
-  // composite ids as `<chatId>:<mutationId>:<sequence>`, and provider block
-  // ids may also contain `_` or `.`. Keep that distinct contract explicit and
-  // bounded while rejecting whitespace, path separators, and other syntax.
   if (
     value.split('').some((character) => {
       const code = character.charCodeAt(0);
@@ -127,11 +112,6 @@ export function validatePipelineDefinitionLocator(
     throw new Error(`Invalid ${label}: must be a pipeline identifier`);
   }
   if (isSharedPipelineLocalId(value)) {
-    // `shared:<serverId>:<remoteId>` is the only pipeline id with no file and
-    // no local store entry behind it; the colons alone would fail the safe-ID
-    // charset below, so shared rows offered by the portal picker (CAN-3021)
-    // need their own shape check. Resolution is a Canopy Cloud fetch keyed by
-    // `remoteId`, never a filesystem path.
     const parsed = parseSharedPipelineLocalId(value);
     if (
       !parsed ||
@@ -150,11 +130,6 @@ export function validatePipelineDefinitionLocator(
     return;
   }
 
-  // `project--` ids embed the discovered YAML file's repo-relative path, so
-  // segments may use any filename characters and cannot be held to the
-  // lowercase safe-ID charset. Resolution is a catalog lookup against
-  // discovered pipelines, never direct filesystem access; this check is
-  // defense-in-depth against traversal and control-character payloads.
   const relativePath = value.slice('project--'.length);
   // eslint-disable-next-line no-control-regex
   const hasControlCharacters = /[\u0000-\u001f\u007f]/.test(relativePath);

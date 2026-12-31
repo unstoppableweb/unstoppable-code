@@ -15,13 +15,8 @@ import {
 type Selection = Parameters<typeof preparePersistentSettings>[2];
 type Verify = Awaited<ReturnType<typeof preparePersistentSettings>>;
 
-// Never serialize account identity or re-interpret editable text. Queue
-// rewrites keep the override or carry the original request as callerRequest.
-// A restored override with neither cannot prove its original account.
 const proofs = new WeakMap<ChatSendTurnOverride, Verify>();
 
-/** A setup or queue wait may outlast the auth cache. Refresh the evidence,
- * keeping the original account and generation bound to the verifier. */
 export async function refreshPersistentPromptEvidence(): Promise<void> {
   const auth = await import('../auth/provider-auth-state');
   const status = await auth.getCachedCodexAuthStatusObserved(
@@ -45,24 +40,6 @@ export function persistentPromptProof(
   return verify;
 }
 
-export function assertPersistentPromptDispatch(
-  request: Selection & Pick<ChatSendMessageRequest, 'turnOverride'>,
-  runtimeModel: string | undefined,
-  harness: string | undefined,
-  effort: string | undefined,
-): void {
-  const verify = persistentPromptProof(request);
-  if (!verify) return;
-  if (
-    effort !== 'persistent' ||
-    harness !== 'codex' ||
-    !runtimeModel ||
-    runtimeModel !== request.model
-  )
-    throw new PersistentSettingsRefusal();
-  verify(request);
-}
-
 export function isPersistentComposerPrompt(
   request: ChatSendMessageRequest,
 ): boolean {
@@ -84,7 +61,6 @@ export async function admitCodexPersistentPrompt(
   if (legacy) throw new LegacyEffortRefusal();
   if (!prompt)
     throw new PersistentSettingsRefusal('Add a prompt after /persistent.');
-  // Stripping the command must not create an attachment after quote validation.
   if (parseLiveShareQuoteMarker(prompt))
     throw new PersistentSettingsRefusal(
       'Remove the quoted message to use /persistent.',

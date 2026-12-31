@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { access } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import {
   CanopyClientError,
   type CanopyClientInstructionOptions,
@@ -33,12 +33,15 @@ import {
   type CoreWorkspaceItemHandlers,
   type CoreWorkspaceItemScopeHost,
 } from '@canopy/core-runtime/node/workspace/workspace-items';
+import { classifyError } from '@canopy/protocol/app-errors/classification';
 import {
   CanopyErrorPayloadSchema,
+  CORE_WORKSPACE_CONTEXT_ACCOUNT_REVISION,
   CORE_WORKSPACE_ITEM_COWORK_ATTACHMENTS_SCHEMA_REVISION,
   CORE_WORKSPACE_ITEM_GRANTS,
   CORE_WORKSPACE_ITEM_KINDS,
   CORE_WORKSPACE_ITEM_LIST_MAX_LIMIT,
+  CORE_WORKSPACE_PROMPT_FILE_GRANTS,
   CoworkFolderMissingSchema,
   type CanopyCallerDescriptor,
   type CanopyErrorPayload,
@@ -58,6 +61,8 @@ import {
   type CoreWorkspaceItemRollbackPromotedParams,
   type CoreWorkspaceItemRollbackPromotedResult,
   type CoreWorkspaceItemUpsertParams,
+  type CoreWorkspacePromptFileReadParams,
+  type CoreWorkspacePromptFileReadResult,
 } from '@canopy/protocol/canopy-core';
 import { isBotProjectId } from '@canopy/protocol/chat-targets';
 import { isOrgDefaultCoworkWorkspaceId } from '@canopy/protocol/ui-labels';
@@ -68,9 +73,11 @@ import {
   STANDALONE_CHAT_PROJECT_ID,
 } from '@canopy/desktop-shared/types';
 import { resolveCoworkWorkspaceId } from '../lib/cowork-migration-map';
+import { otherProjectRefusal } from '../lib/other-project-refusal';
 import { getDataDir, isAppManagedChatWorkspace } from '../lib/paths';
 import { isWorkflowAssistantChatScope } from '../lib/resolve-worktree';
 import { runWithResolvedCoworkWorkspaceOverride } from '../lib/standalone-workspace-files';
+import { untilAborted } from '../lib/until-aborted';
 import {
   getWorkspaceExternalPath,
   getWorkspaceType,
@@ -96,40 +103,9 @@ import {
   daemonUnreachableReason,
   markUnreachable,
 } from './electron-daemon-connection';
+import { openWhenStreamCapacityAvailable } from './daemon-stream-retry';
 import { getElectronDaemonHealth } from './electron-daemon-health';
 
-/**
- * Electron main's daemon route for code-workspace attachment items
- * (`core.workspace.item.{get,list,import,delete}`), code-workspace notes and
- * prompts (`core.workspace.item.{get,list,upsert,delete}`), and workspace
- * navigation context (`core.workspace.context.{get,set,syncAccount,events}`)
- * (CAN-9912).
- *
- * The daemon is the one writer of code-workspace notes and prompts
- * (`workspace_notes`, `workspace_prompts`): every caller's request for one
- * goes there, sent as main's own peer, and nothing falls back to process. A
- * daemon that cannot take it refuses it as `unavailable`. Cowork and Bot notes
- * and prompts stay in process (CAN-4735). For attachments, Cowork, Bot,
- * Workflow Assistant, app-managed, and shared-container viewer scopes also
- * stay in process. Unselected platforms,
- * attached non-peers and unadvertised operations keep their local paths.
- * For eligible window writes, a latch, unreachable daemon or missing lease
- * before dispatch means `unavailable` (CAN-9913). Eligible window attachment
- * reads refuse the same way, and also when the session drops under the read
- * (CAN-9913 L7 C1). Attachment imports
- * never fall back after dispatch: a lost response throws a typed
- * `same_idempotency_key` unavailable error so local fallback cannot duplicate
- * already-committed attachments.
- */
-
-/**
- * Which hosts route workspace attachment items and workspace context to the daemon.
- * The context ops and the item write marker (DAEMON_WORKSPACE_ITEMS_PEER_GRANT)
- * reach only the spawned daemon's proven peer, which Windows main is since
- * CAN-5771 D19 mints its owner credential on every OS (CAN-9905). A desktop
- * that only attached keeps them in process before the send (see
- * `lacksPeerItemWrite`).
- */
 export const DAEMON_WORKSPACE_ITEMS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -146,20 +122,12 @@ function hostPlatform(): PlatformOperatingSystem | null {
   }
 }
 
-/**
- * The IPC importer uses this to choose inline sources. A latch must still
- * reach the write route, or main would silently import via host handles.
- */
 export function selectDaemonWorkspaceItems(
   platform: PlatformOperatingSystem | null = hostPlatform(),
 ): boolean {
   return platform !== null && DAEMON_WORKSPACE_ITEMS_PLATFORMS[platform];
 }
 
-/**
- * Whether an attachment scope is a plain code-workspace worktree store that
- * the daemon serves directly under `<dataRoot>/workspaces/<workspaceId>/attachments/`.
- */
 export function isDaemonRoutableAttachmentScope(
   scope: CoreWorkspaceItemScope,
 ): boolean {
@@ -175,12 +143,6 @@ export function isDaemonRoutableAttachmentScope(
   return true;
 }
 
-/**
- * Synchronous check for whether a scope addresses a Cowork workspace's shared
- * attachments store (`<coworkRoot>/.{brand}/attachments/`), served exclusively
- * by `core-daemon` (`CAN-4735` / `CAN-9912`). Bot and App Advisor scopes stay
- * in Electron main.
- */
 export function isCoworkAttachmentScope(
   scope: CoreWorkspaceItemScope,
 ): boolean {
@@ -215,11 +177,6 @@ export interface ResolvedCoworkAttachmentScope {
   readonly externalRoot: string | null;
 }
 
-/**
- * Authoritative async Cowork attachment scope resolver that reads
- * `cowork-migration.json` and W5 `workspaces/index.json` when Electron's
- * in-memory registry has not hydrated the workspace or legacy alias yet.
- */
 export async function resolveCoworkAttachmentScopeDetailsAsync(
   scope: CoreWorkspaceItemScope,
 ): Promise<ResolvedCoworkAttachmentScope | null> {
@@ -234,8 +191,6 @@ export async function resolveCoworkAttachmentScopeDetailsAsync(
     return null;
   }
   const dataRoot = getDataDir();
-  // Read on-disk cowork-migration.json strictly first so a corrupt entry
-  // fails closed even when Electron's in-memory cache is cold.
   const mappedId = await readCoworkMigrationWorkspaceId(dataRoot, workspaceId);
   if (
     mappedId === SHARED_CONTAINER_VIEWER_PROJECT_ID ||
@@ -295,14 +250,6 @@ export async function resolveCoworkAttachmentScopeAsync(
   return (await resolveCoworkAttachmentScopeDetailsAsync(scope)) !== null;
 }
 
-/**
- * Cowork attachments live at workspace level, so a direct item request that
- * names a persisted Cowork workspace (or its legacy alias) together with a
- * Work Entry or worktree ID is refused before any route is chosen. The
- * workspace identity is read from disk, so a cold in-memory registry cannot
- * send it down the generic code-worktree route to an S1 daemon (CAN-9912).
- * Chat-draft staging scopes stay with their own handling.
- */
 export async function assertNotCoworkWorktreeAttachmentScope(
   scope: CoreWorkspaceItemScope,
 ): Promise<void> {
@@ -322,7 +269,6 @@ export async function assertNotCoworkWorktreeAttachmentScope(
   });
 }
 
-/** A paired controller's caller on its bridge, as main derives it. */
 function isRemoteBridgeCaller(
   caller: CanopyCallerDescriptor | undefined,
 ): caller is CanopyCallerDescriptor {
@@ -335,13 +281,6 @@ function isRemoteBridgeCaller(
   );
 }
 
-/**
- * Single uniform write admission policy for Cowork workspace attachments across
- * inline imports, `> 4 MiB` staged imports, and deletes (`CAN-9912`): local
- * desktop windows/main relay surfaces and paired Remote Control bridges
- * admitted by Electron main. All other callers are refused with
- * `permission_denied` before any local file access, staging, or daemon send.
- */
 export function isCoworkAttachmentWriteCaller(
   caller: CanopyCallerDescriptor | undefined,
 ): caller is CanopyCallerDescriptor {
@@ -401,6 +340,10 @@ export interface DaemonWorkspaceItemsClient {
     params: CoreWorkspaceItemListParams,
   ): Promise<CoreWorkspaceItemListResult>;
   query(
+    name: 'core.workspace.promptFile.read',
+    params: CoreWorkspacePromptFileReadParams,
+  ): Promise<CoreWorkspacePromptFileReadResult>;
+  query(
     name: 'core.workspace.context.get',
     params: Record<string, never>,
   ): Promise<CoreWorkspaceContextSnapshot>;
@@ -458,20 +401,15 @@ export interface DaemonWorkspaceItemsRouteDependencies {
   readonly isLatched?: () => boolean;
   readonly noteFallback?: (reason: BackgroundServiceUnreachableReason) => void;
   readonly setConsumerEnabled?: (enabled: boolean) => void;
-  readonly getFilesContext?: () => Promise<{ readonly authorityId: string }>;
+  readonly getFilesContext?: () => Promise<{
+    readonly authorityId: string;
+    readonly canonicalDataRoot?: string;
+  }>;
   readonly getSession?: (
     caller: CanopyCallerDescriptor,
     signal: AbortSignal,
   ) => Promise<DaemonWorkspaceItemsSession>;
   readonly onLeaseActive?: (listener: () => void) => () => void;
-  /**
-   * When true (production, CAN-9913 PR 7.11x), an attachment import or delete
-   * whose daemon is latched, unreachable before the send, or whose lease
-   * lapsed before dispatch refuses as `unavailable` instead of running in
-   * process. Attachment get and list refuse likewise, and also on a session
-   * lost after the send (CAN-9913 L7 C1). Defaults to false.
-   */
-  readonly failClosed?: boolean;
 }
 
 type TextItemWriteContext = Pick<
@@ -499,67 +437,44 @@ export interface DaemonWorkspaceItemsRoute {
     idempotencyKey: string | undefined,
     inProcess: () => Promise<CoreWorkspaceItemDeleteResult>,
   ): Promise<CoreWorkspaceItemDeleteResult>;
-  /** A code-workspace note or prompt `get`, on the daemon only. */
   getTextItem(params: CoreWorkspaceItemGetParams): Promise<CoreWorkspaceItem>;
-  /** A code-workspace notes or prompts `list`, on the daemon only. */
   listTextItems(
     params: CoreWorkspaceItemListParams,
   ): Promise<CoreWorkspaceItemListResult>;
-  /**
-   * A code-workspace note or prompt `upsert`, on the daemon only. A call
-   * whose `signal` aborts before the send is never sent.
-   */
   upsertTextItem(
     params: CoreWorkspaceItemUpsertParams,
     context: TextItemWriteContext,
   ): Promise<CoreWorkspaceItem>;
-  /** A code-workspace note or prompt `delete`, on the daemon only; as `upsertTextItem`. */
   deleteTextItem(
     params: CoreWorkspaceItemDeleteParams,
     context: TextItemWriteContext,
   ): Promise<CoreWorkspaceItemDeleteResult>;
-  /** A Cowork workspace attachment `get`, on the daemon only (`schemaRevision >= 2`). */
   getCoworkAttachment(
     params: CoreWorkspaceItemGetParams,
   ): Promise<CoreWorkspaceItem>;
-  /** A Cowork workspace attachments `list`, on the daemon only (`schemaRevision >= 2`). */
   listCoworkAttachments(
     params: CoreWorkspaceItemListParams,
   ): Promise<CoreWorkspaceItemListResult>;
-  /** A Cowork workspace attachments `import`, on the daemon only (`schemaRevision >= 2`). */
   importCoworkAttachments(
     params: CoreWorkspaceItemImportParams,
     context: TextItemWriteContext,
   ): Promise<CoreWorkspaceItemImportResult>;
-  /** A Cowork workspace attachment `delete`, on the daemon only (`schemaRevision >= 2`). */
   deleteCoworkAttachment(
     params: CoreWorkspaceItemDeleteParams,
     context: TextItemWriteContext,
   ): Promise<CoreWorkspaceItemDeleteResult>;
-  /**
-   * Receipt-matched Cowork promoted-attachment rollback or reconciliation,
-   * on the daemon only (`CAN-4735` / `CAN-9912`). Never falls back in process.
-   */
   rollbackPromotedAttachments(
     params: CoreWorkspaceItemRollbackPromotedParams,
   ): Promise<CoreWorkspaceItemRollbackPromotedResult>;
+  readPromptFile(
+    params: CoreWorkspacePromptFileReadParams,
+  ): Promise<CoreWorkspacePromptFileReadResult>;
   getWorkspaceContext(
     inProcess: () => Promise<CoreWorkspaceContextSnapshot>,
   ): Promise<CoreWorkspaceContextSnapshot>;
   setWorkspaceContext(
     params: CoreWorkspaceContextSetParams,
-    inProcess: () => Promise<CoreWorkspaceContextSnapshot>,
   ): Promise<CoreWorkspaceContextSnapshot>;
-  syncWorkspaceContextAccount(
-    params: CoreWorkspaceContextSyncAccountParams,
-    inProcess: () => Promise<CoreWorkspaceContextSnapshot>,
-  ): Promise<CoreWorkspaceContextSnapshot>;
-  subscribeWorkspaceContextEvents(
-    onEvent: (event: CoreWorkspaceContextEvent) => void,
-  ): () => void;
-  registerWorkspaceContextSyncProvider(
-    provider: WorkspaceContextDaemonSyncProvider,
-  ): () => void;
   readonly workspaceContextBridge: WorkspaceContextDaemonBridge;
 }
 
@@ -570,26 +485,16 @@ const ITEM_IMPORT = 'core.workspace.item.import';
 const ITEM_UPSERT = 'core.workspace.item.upsert';
 const ITEM_DELETE = 'core.workspace.item.delete';
 const ITEM_ROLLBACK_PROMOTED = 'core.workspace.item.rollbackPromoted';
+const PROMPT_FILE_READ = 'core.workspace.promptFile.read';
 export const COWORK_ATTACHMENTS_CAPABILITY_OPERATION = ITEM_ROLLBACK_PROMOTED;
 const SAME_IDEMPOTENCY_KEY = 'same_idempotency_key';
 const UNAVAILABLE = 'unavailable';
 const CONNECTION_LOST = 'connection_lost';
 const NOT_FOUND = 'not_found';
 const WORKSPACE_CONTEXT_BOOTSTRAP_KEY = 'workspace-context:bootstrap';
-// Exact pre-dispatch / lease-fencing messages produced by
-// packages/core-runtime/src/node/daemon/control-plane.ts and
-// apps/desktop-app/src/main/canopy-runtime/electron-daemon-connection.ts.
 const LEASE_EXPIRED_MESSAGE = 'The client lease expired.';
 const TRANSPORT_DISABLED_MESSAGE = 'Desktop daemon transport is disabled.';
 
-/**
- * Item import and delete are advertised to any `core.workspace.write` holder,
- * but the daemon checks the peer-only DAEMON_WORKSPACE_ITEMS_PEER_GRANT marker
- * after the send. `core.workspace.context.get` is offered only with that marker
- * (the same `peer && window === null` grant set), so its absence means a
- * desktop that only attached: the write stays in process before the send
- * instead of being refused with permission_denied after it (CAN-9905).
- */
 const PEER_ONLY_OPERATION = 'core.workspace.context.get';
 
 function lacksPeerItemWrite(client: DaemonWorkspaceItemsClient): boolean {
@@ -599,12 +504,6 @@ function lacksPeerItemWrite(client: DaemonWorkspaceItemsClient): boolean {
   );
 }
 
-/**
- * Capability gate for Cowork promoted-attachment rollback on `core-daemon`
- * (`CAN-4735` / `CAN-9912`). Fails closed whenever the daemon handshake
- * manifest is absent or does not advertise `core.workspace.item.rollbackPromoted`
- * (pre-cutover daemons or non-peer sessions).
- */
 export function hasCoworkRollbackPromotedCapability(
   client: Pick<DaemonWorkspaceItemsClient, 'manifest'>,
 ): boolean {
@@ -614,13 +513,6 @@ export function hasCoworkRollbackPromotedCapability(
   );
 }
 
-/**
- * Capability gate for Cowork attachment I/O (`get`/`list`/`import`/`delete`)
- * that S2 keys off so neither pre-S1 daemons nor S1-only daemons (which lack
- * Cowork `list`/`get`/`import`/`delete` handlers) can silently return empty
- * results for Cowork scopes. Requires both the S1 Cowork store foundation
- * operation and schema revision `>= 2` on the addressed v1 operation.
- */
 export function hasCoworkAttachmentIoCapability(
   client: Pick<DaemonWorkspaceItemsClient, 'manifest'>,
   operation:
@@ -667,9 +559,6 @@ function isFallbackRefusal(
   ) {
     return false;
   }
-  // A missing lease answers `not_found` with no code/details and the exact
-  // control-plane refusal message; an expired lease only falls back on reads,
-  // never on writes that may already have been admitted.
   if (payload.kind === NOT_FOUND) {
     if (payload.message === DAEMON_LEASE_REQUIRED_MESSAGE) return true;
     if (
@@ -680,10 +569,6 @@ function isFallbackRefusal(
     }
     return false;
   }
-  // An older daemon that does not advertise the operation, or a disabled
-  // daemon transport, refuses pre-dispatch with `capability_unavailable`,
-  // no code/details, and the exact client/connection refusal message. If the
-  // daemon's manifest advertises the operation, fail closed.
   if (payload.kind === 'capability_unavailable') {
     if (payload.message === TRANSPORT_DISABLED_MESSAGE) return true;
     return context.operations.some(
@@ -710,6 +595,33 @@ function classifyWorkspaceContextError(
   return null;
 }
 
+function workspaceContextUnavailable(cause?: unknown): CanopyOperationError {
+  return classifyError(
+    new CanopyOperationError(
+      {
+        kind: UNAVAILABLE,
+        message:
+          "Couldn't switch context because the background service is unavailable. Try again in a moment.",
+        retry: { kind: 'same_request' },
+      },
+      cause,
+    ),
+    'external.service_unavailable',
+  );
+}
+
+function isWorkspaceContextOutage(error: unknown): boolean {
+  const payload = errorPayloadOf(error);
+  return (
+    payload?.kind === UNAVAILABLE ||
+    payload?.kind === 'deadline_exceeded' ||
+    (payload?.kind === NOT_FOUND &&
+      payload.code === undefined &&
+      (payload.message === DAEMON_LEASE_REQUIRED_MESSAGE ||
+        payload.message === LEASE_EXPIRED_MESSAGE))
+  );
+}
+
 function mayHaveCompletedImport(
   idempotencyKey: string | undefined,
 ): CanopyOperationError {
@@ -722,11 +634,6 @@ function mayHaveCompletedImport(
   });
 }
 
-/**
- * A code-workspace note or prompt the daemon could not take. Main is not its
- * writer, so there is nothing to fall back to: a write that may have been
- * sent is retried with its key, a read is simply retried (CAN-9912).
- */
 function textItemUnavailable(
   idempotencyKey: string | undefined,
 ): CanopyOperationError {
@@ -759,7 +666,6 @@ function coworkAttachmentUnavailable(
   });
 }
 
-/** Only pre-dispatch failures are safe to describe as retryable outages. */
 function itemWriteUnavailable(
   reason: BackgroundServiceUnreachableReason | 'latched' | 'lease_lapsed',
   idempotencyKey: string | undefined,
@@ -796,10 +702,29 @@ function writeOptions(
   return idempotencyKey === undefined ? {} : { metadata: { idempotencyKey } };
 }
 
+function syncParamsFor(
+  client: DaemonWorkspaceItemsClient,
+  params: CoreWorkspaceContextSyncAccountParams,
+): CoreWorkspaceContextSyncAccountParams {
+  const revision =
+    client.manifest?.schemaRevisions?.get(CONTEXT_SYNC_ACCOUNT) ?? 1;
+  if (revision >= CORE_WORKSPACE_CONTEXT_ACCOUNT_REVISION) return params;
+  const legacy = { ...params };
+  delete legacy.accountUnavailable;
+  return legacy;
+}
+
+function daemonSpelledPath(
+  path: string,
+  canonicalDataRoot: string | undefined,
+): string {
+  const prefix = `${getDataDir()}${sep}`;
+  return canonicalDataRoot !== undefined && path.startsWith(prefix)
+    ? join(canonicalDataRoot, sep) + path.slice(prefix.length)
+    : path;
+}
+
 function clientSyncKey(client: DaemonWorkspaceItemsClient): object {
-  // The fenced session proxy passes through the underlying connection's
-  // `identity` object unchanged, so lease registrations and session reads
-  // share the same key per daemon connection epoch.
   return client.identity ?? client;
 }
 
@@ -811,9 +736,6 @@ export function createDaemonWorkspaceItemsRoute(
   const syncedClients = new WeakMap<
     object,
     { readonly fallbackGeneration: number; readonly promise: Promise<void> }
-  >();
-  const standaloneEventListeners = new Set<
-    (event: CoreWorkspaceContextEvent) => void
   >();
   let syncProvider: WorkspaceContextDaemonSyncProvider | null = null;
   let activeStreamKey: object | null = null;
@@ -832,7 +754,10 @@ export function createDaemonWorkspaceItemsRoute(
     else
       getElectronDaemonHealth().setConsumerEnabled('workspace_items', enabled);
   };
-  const getFilesContext = (): Promise<{ readonly authorityId: string }> =>
+  const getFilesContext = (): Promise<{
+    readonly authorityId: string;
+    readonly canonicalDataRoot?: string;
+  }> =>
     deps.getFilesContext
       ? deps.getFilesContext()
       : getElectronDaemonFilesContext();
@@ -852,24 +777,11 @@ export function createDaemonWorkspaceItemsRoute(
     return selectDaemonWorkspaceItems(currentPlatform()) && !isLatched();
   }
 
-  function hasEventConsumers(): boolean {
-    return syncProvider !== null || standaloneEventListeners.size > 0;
-  }
-
   function dispatchEvent(event: CoreWorkspaceContextEvent): void {
     if (syncProvider !== null) {
       try {
         syncProvider.onEvent(event);
-      } catch {
-        // A faulty listener must not break event delivery.
-      }
-    }
-    for (const listener of Array.from(standaloneEventListeners)) {
-      try {
-        listener(event);
-      } catch {
-        // A faulty listener must not break event delivery for others.
-      }
+      } catch {}
     }
   }
 
@@ -880,7 +792,7 @@ export function createDaemonWorkspaceItemsRoute(
   }
 
   function startEventStreamOnClient(client: DaemonWorkspaceItemsClient): void {
-    if (!hasEventConsumers() || client.signal.aborted) return;
+    if (syncProvider === null || client.signal.aborted) return;
     const key = clientSyncKey(client);
     if (
       activeStreamKey === key &&
@@ -895,11 +807,14 @@ export function createDaemonWorkspaceItemsRoute(
     activeStreamController = controller;
     void (async (): Promise<void> => {
       try {
-        const stream = await client.openStream(
-          'core.workspace.context.events',
-          {},
-          { signal: controller.signal },
+        const signal = AbortSignal.any([controller.signal, client.signal]);
+        const stream = await openWhenStreamCapacityAvailable(signal, () =>
+          client.openStream('core.workspace.context.events', {}, { signal }),
         );
+        if (signal.aborted) {
+          stream.close();
+          return;
+        }
         controller.signal.addEventListener(
           'abort',
           () => {
@@ -912,8 +827,6 @@ export function createDaemonWorkspaceItemsRoute(
           if (frame.kind === 'item') dispatchEvent(frame.item);
         }
       } catch {
-        // Unreachable, disconnected, or unsupported daemon: lease reconnect
-        // opens a fresh stream against the replacement client.
       } finally {
         if (activeStreamController === controller) {
           activeStreamKey = null;
@@ -940,7 +853,7 @@ export function createDaemonWorkspaceItemsRoute(
     const pending = (async (): Promise<void> => {
       const snapshot = await client.instruction(
         CONTEXT_SYNC_ACCOUNT,
-        provider.getSyncParams(),
+        syncParamsFor(client, provider.getSyncParams()),
       );
       if (syncProvider === provider) {
         provider.onDaemonSynced(snapshot, fallbackGeneration);
@@ -961,8 +874,6 @@ export function createDaemonWorkspaceItemsRoute(
   ): void {
     const provider = syncProvider;
     if (provider !== null) {
-      // Serialize background reconnect reconciliation with service mutations so
-      // an in-flight switch or account change can never race bootstrap sync.
       void provider
         .runSerialized(() => ensureWorkspaceContextSynced(client))
         .catch(() => undefined);
@@ -981,9 +892,7 @@ export function createDaemonWorkspaceItemsRoute(
     );
   }
 
-  async function openSession(
-    signal: AbortSignal = owner.signal,
-  ): Promise<DaemonWorkspaceItemsSession> {
+  async function openSession(): Promise<DaemonWorkspaceItemsSession> {
     setConsumerEnabled(true);
     let authorityId: string;
     try {
@@ -1000,10 +909,11 @@ export function createDaemonWorkspaceItemsRoute(
         CORE_WORKSPACE_ITEM_GRANTS.read,
         CORE_WORKSPACE_ITEM_GRANTS.write,
         DAEMON_WORKSPACE_ITEMS_PEER_GRANT,
+        CORE_WORKSPACE_PROMPT_FILE_GRANTS.read,
         ...CORE_WORKSPACE_CONTEXT_CALLER_GRANTS,
       ],
     };
-    return getSession(caller, signal);
+    return getSession(caller, owner.signal);
   }
 
   async function runOnDaemon<Result>(
@@ -1030,7 +940,7 @@ export function createDaemonWorkspaceItemsRoute(
   ): Promise<Result> {
     if (!selectDaemonWorkspaceItems(currentPlatform())) return inProcess();
     const { itemWrite, writeContext } = options;
-    const failClosed = (itemWrite || options.itemRead) && deps.failClosed;
+    const failClosed = itemWrite !== undefined || options.itemRead === true;
     function outage(
       reason: BackgroundServiceUnreachableReason | 'latched' | 'lease_lapsed',
     ): Promise<Result> {
@@ -1039,7 +949,6 @@ export function createDaemonWorkspaceItemsRoute(
       return inProcess();
     }
     if (writeContext !== undefined) {
-      // Check cancellation and deadline before acquiring a session.
       textWriteOptions(writeContext);
     }
     if (isLatched()) return outage('latched');
@@ -1047,11 +956,9 @@ export function createDaemonWorkspaceItemsRoute(
     let sent = false;
     const operation = options.operations[0];
     try {
-      const sessionSignal =
-        writeContext !== undefined
-          ? AbortSignal.any([owner.signal, writeContext.signal])
-          : owner.signal;
-      const session = await openSession(sessionSignal);
+      const session = await (writeContext === undefined
+        ? openSession()
+        : untilAborted(openSession(), writeContext.signal));
       client = session.client;
       if (options.observeContextLifecycle !== false) {
         observeSession(session);
@@ -1070,8 +977,6 @@ export function createDaemonWorkspaceItemsRoute(
               client.manifest &&
               !client.manifest.has('operations', operation))));
       if (!localOnly) {
-        // Re-check cancellation and deadline right before dispatch, after
-        // session acquisition, so an expired/cancelled call never sends.
         const writeOpts =
           writeContext !== undefined
             ? textWriteOptions(writeContext)
@@ -1094,13 +999,9 @@ export function createDaemonWorkspaceItemsRoute(
       }
       const payload = errorPayloadOf(error);
       const refusal = isFallbackRefusal(payload, { ...options, client });
-      // A missing lease is a definitive refusal before handler admission,
-      // even if the connection also closed while delivering it.
       if (failClosed && refusal && payload?.kind === NOT_FOUND)
         return outage('lease_lapsed');
       if (operation === ITEM_IMPORT && sent) {
-        // Only a proven pre-handler refusal can rule out a committed import.
-        // Replaying an ambiguous result locally could create duplicates.
         if (
           !refusal &&
           (client?.signal.aborted ||
@@ -1122,7 +1023,6 @@ export function createDaemonWorkspaceItemsRoute(
         );
         if (reason !== null) {
           noteFallback(reason);
-          // A read is safe to refuse after the send; a write keeps its recovery.
           return sent && itemWrite ? inProcess() : outage(reason);
         }
       }
@@ -1131,7 +1031,6 @@ export function createDaemonWorkspaceItemsRoute(
         ? wrapDaemonClientError(error)
         : error;
     }
-    // A local failure must never enter the daemon's recovery path.
     return inProcess();
   }
 
@@ -1209,11 +1108,6 @@ export function createDaemonWorkspaceItemsRoute(
     );
   }
 
-  /**
-   * A code-workspace note or prompt on the daemon. Its in-process path is a
-   * refusal, so no outage, older daemon or attached-only desktop can make
-   * main write the store (CAN-9912).
-   */
   function runTextItem<Result>(
     send: (client: DaemonWorkspaceItemsClient) => Promise<Result>,
     operation: string,
@@ -1251,8 +1145,6 @@ export function createDaemonWorkspaceItemsRoute(
     );
   }
 
-  // Session acquisition can outlast the deadline timer. Only the client
-  // knows when its own pre-send checks have passed.
   function textWriteOptions(
     context: TextItemWriteContext,
   ): CanopyClientInstructionOptions {
@@ -1376,11 +1268,6 @@ export function createDaemonWorkspaceItemsRoute(
     );
   }
 
-  /**
-   * Receipt-matched Cowork promoted-attachment rollback/reconciliation on the
-   * daemon (`CAN-4735` / `CAN-9912`). Fails closed on outage, latch, older
-   * daemon, or attached-only session with no in-process fallback.
-   */
   function rollbackPromotedAttachments(
     params: CoreWorkspaceItemRollbackPromotedParams,
   ): Promise<CoreWorkspaceItemRollbackPromotedResult> {
@@ -1395,6 +1282,23 @@ export function createDaemonWorkspaceItemsRoute(
         itemWrite: { idempotencyKey: undefined },
         requireCoworkRollbackCapability: true,
       },
+    );
+  }
+
+  function readPromptFile(
+    params: CoreWorkspacePromptFileReadParams,
+  ): Promise<CoreWorkspacePromptFileReadResult> {
+    return runTextItem(
+      async (client) => {
+        const { canonicalDataRoot } = await getFilesContext();
+        return client.query(PROMPT_FILE_READ, {
+          ...params,
+          path: daemonSpelledPath(params.path, canonicalDataRoot),
+        });
+      },
+      PROMPT_FILE_READ,
+      undefined,
+      false,
     );
   }
 
@@ -1414,32 +1318,33 @@ export function createDaemonWorkspaceItemsRoute(
     );
   }
 
-  function setWorkspaceContext(
+  async function setWorkspaceContext(
     params: CoreWorkspaceContextSetParams,
-    inProcess: () => Promise<CoreWorkspaceContextSnapshot>,
   ): Promise<CoreWorkspaceContextSnapshot> {
-    return runOnDaemon(
-      async (client) => {
-        await ensureWorkspaceContextSynced(client);
-        // Every set is checked against a revision, so one that was sent and
-        // then lost can never land after a later one (CAN-10139). A caller
-        // with none switches from what is current now, which after the sync
-        // is main's revision: main is the daemon context's only writer.
-        const expectedRevision =
-          params.expectedRevision ?? syncProvider?.getRevision();
-        return client.instruction(
-          'core.workspace.context.set',
-          expectedRevision === undefined
-            ? params
-            : { ...params, expectedRevision },
-        );
-      },
-      inProcess,
-      {
-        operations: [CONTEXT_SYNC_ACCOUNT, 'core.workspace.context.set'],
-        allowEvictedLease: false,
-      },
-    );
+    try {
+      return await runOnDaemon(
+        async (client) => {
+          await ensureWorkspaceContextSynced(client);
+          const expectedRevision =
+            params.expectedRevision ?? syncProvider?.getRevision();
+          return client.instruction(
+            'core.workspace.context.set',
+            expectedRevision === undefined
+              ? params
+              : { ...params, expectedRevision },
+          );
+        },
+        () => Promise.reject(workspaceContextUnavailable()),
+        {
+          operations: [CONTEXT_SYNC_ACCOUNT, 'core.workspace.context.set'],
+          allowEvictedLease: false,
+        },
+      );
+    } catch (error) {
+      throw isWorkspaceContextOutage(error)
+        ? workspaceContextUnavailable(error)
+        : error;
+    }
   }
 
   function syncWorkspaceContextAccount(
@@ -1450,7 +1355,10 @@ export function createDaemonWorkspaceItemsRoute(
       async (client, session) => {
         const key = clientSyncKey(client);
         const fallbackGeneration = syncProvider?.getFallbackGeneration() ?? 0;
-        const run = client.instruction(CONTEXT_SYNC_ACCOUNT, params);
+        const run = client.instruction(
+          CONTEXT_SYNC_ACCOUNT,
+          syncParamsFor(client, params),
+        );
         const tracked = run.then(() => undefined);
         const record = { fallbackGeneration, promise: tracked };
         syncedClients.set(key, record);
@@ -1459,9 +1367,6 @@ export function createDaemonWorkspaceItemsRoute(
             syncedClients.delete(key);
           }
         });
-        // Register lifecycle after marking this client as syncing so an
-        // already-active lease opens the event stream without issuing a
-        // duplicate syncAccount for the same connection epoch.
         observeSession(session);
         return run;
       },
@@ -1478,33 +1383,11 @@ export function createDaemonWorkspaceItemsRoute(
     if (!select()) return;
     void openSession()
       .then((session) => {
-        if (!hasEventConsumers()) return;
+        if (syncProvider === null) return;
         observeSession(session);
         reconcileSessionInBackground(session.client);
       })
-      .catch(() => {
-        // Unreachable or unsupported daemon: in-process broadcasts stay active
-        // until a later lease activation or request attaches.
-      });
-  }
-
-  function subscribeWorkspaceContextEvents(
-    onEvent: (event: CoreWorkspaceContextEvent) => void,
-  ): () => void {
-    standaloneEventListeners.add(onEvent);
-    const unsubscribeLease = onLeaseActive(() => {
-      if (standaloneEventListeners.has(onEvent)) {
-        bootstrapSessionInBackground();
-      }
-    });
-    bootstrapSessionInBackground();
-    return () => {
-      standaloneEventListeners.delete(onEvent);
-      unsubscribeLease();
-      if (!hasEventConsumers()) {
-        stopEventStream();
-      }
-    };
+      .catch(() => {});
   }
 
   function registerWorkspaceContextSyncProvider(
@@ -1520,9 +1403,7 @@ export function createDaemonWorkspaceItemsRoute(
       unsubscribeLease();
       if (syncProvider === provider) {
         syncProvider = null;
-        if (!hasEventConsumers()) {
-          stopEventStream();
-        }
+        stopEventStream();
       }
     };
   }
@@ -1549,29 +1430,19 @@ export function createDaemonWorkspaceItemsRoute(
     importCoworkAttachments,
     deleteCoworkAttachment,
     rollbackPromotedAttachments,
+    readPromptFile,
     getWorkspaceContext,
     setWorkspaceContext,
-    syncWorkspaceContextAccount,
-    subscribeWorkspaceContextEvents,
-    registerWorkspaceContextSyncProvider,
     workspaceContextBridge,
   };
 }
 
-// Production: main's own windows' attachment writes fail closed (CAN-9913).
-const defaultRoute = createDaemonWorkspaceItemsRoute({ failClosed: true });
+const defaultRoute = createDaemonWorkspaceItemsRoute();
 
-/** Whether an item kind is a note or prompt. */
 function isTextItemKind(kind: string): kind is 'note' | 'prompt' {
   return kind === 'note' || kind === 'prompt';
 }
 
-/**
- * Whether a scope is a code workspace's own notes and prompts store, which
- * the daemon alone serves: workspace level, and classified `code` by the
- * same scope host the in-process handlers use. An ID the host rejects is
- * left to the handlers, which refuse it before reading anything.
- */
 function isCodeTextItemScope(
   scopes: CoreWorkspaceItemScopeHost,
   scope: CoreWorkspaceItemScope,
@@ -1603,12 +1474,8 @@ async function listMixedCoworkItems(
   };
   const digest = workspaceItemListCursorDigest(requested, ordered);
   const offset = readWorkspaceItemListCursor(params.cursor, digest);
-  // Validate scope IDs with the same scope host before reading either store.
   admitWorkspaceItemScope(scopes, requested, 'attachment', 'read');
 
-  // Always fetch Cowork attachments from the S2-gated daemon route first so an
-  // S1-only or latched daemon refuses loudly with `unavailable` instead of
-  // returning empty attachments or partial results.
   const attachmentItems: CoreWorkspaceItem[] = [];
   const seenAttachments = new Set<string>();
   let attachmentCursor: string | null = null;
@@ -1658,7 +1525,6 @@ async function listMixedCoworkItems(
     } while (textCursor !== null);
   }
 
-  // Catalog kind order: notes, prompts, then attachments.
   const combined = [...textItems, ...attachmentItems];
   const end = offset + params.limit;
   return {
@@ -1667,18 +1533,26 @@ async function listMixedCoworkItems(
   };
 }
 
-/**
- * Wrap the desktop `core.workspace.item.*` handlers so eligible local desktop
- * attachment operations route to the daemon, and every caller's
- * code-workspace note and prompt operations run on the daemon alone; Cowork
- * and Bot notes and prompts stay in process (CAN-4735). The caller's grants
- * were checked by the dispatcher before the handler runs.
- */
+function refuseItemOfOtherProject(scope: CoreWorkspaceItemScope | null): void {
+  const refusal =
+    scope?.worktreeId === null && otherProjectRefusal(scope.workspaceId);
+  if (!refusal) return;
+  throw new CanopyOperationError(
+    {
+      kind: 'failed_precondition',
+      code: 'core.workspace.item.readOnlyScope',
+      message: refusal.message,
+      retry: { kind: 'never' },
+    },
+    refusal,
+  );
+}
+
 export function withDaemonWorkspaceItems(
   handlers: CoreWorkspaceItemHandlers,
   scopes: CoreWorkspaceItemScopeHost,
-  route: DaemonWorkspaceItemsRoute = defaultRoute,
 ): CoreWorkspaceItemHandlers {
+  const route = defaultRoute;
   const inProcessGet = handlers.queries[ITEM_GET];
   const inProcessList = handlers.queries[ITEM_LIST];
   const inProcessImport = handlers.instructions[ITEM_IMPORT];
@@ -1709,8 +1583,6 @@ export function withDaemonWorkspaceItems(
           : inProcessGet(params, context);
       },
       [ITEM_LIST]: async (params, context) => {
-        // Only lists that name attachments resolve Cowork identity from disk;
-        // a notes/prompts-only list keeps its existing route (CAN-9912).
         if (params.kinds.includes('attachment')) {
           await assertNotCoworkWorktreeAttachmentScope(params);
           const resolvedCowork =
@@ -1733,8 +1605,6 @@ export function withDaemonWorkspaceItems(
             );
           }
         }
-        // A workspace-level code scope holds no attachments, so the daemon
-        // answers a list that also names `attachment` exactly as main would.
         if (
           params.kinds.some(isTextItemKind) &&
           isCodeTextItemScope(scopes, params)
@@ -1798,14 +1668,18 @@ export function withDaemonWorkspaceItems(
           async () => inProcessImport(params, context),
         );
       },
-      [ITEM_UPSERT]: (params, context) =>
-        isTextItemKind(params.kind) && isCodeTextItemScope(scopes, params)
+      [ITEM_UPSERT]: async (params, context) => {
+        if (params.itemId !== null) refuseItemOfOtherProject(params);
+        return isTextItemKind(params.kind) &&
+          isCodeTextItemScope(scopes, params)
           ? route.upsertTextItem(params, context)
-          : inProcessUpsert(params, context),
+          : inProcessUpsert(params, context);
+      },
       [ITEM_DELETE]: async (params, context) => {
+        const decoded = decodeWorkspaceItemId(params.itemId);
+        refuseItemOfOtherProject(decoded);
         if (textItemId(params.itemId))
           return route.deleteTextItem(params, context);
-        const decoded = decodeWorkspaceItemId(params.itemId);
         if (decoded?.kind === 'attachment') {
           await assertNotCoworkWorktreeAttachmentScope(decoded);
           if (await resolveCoworkAttachmentScopeAsync(decoded)) {
@@ -1827,56 +1701,29 @@ export function withDaemonWorkspaceItems(
   };
 }
 
-/** List Cowork attachments on the default daemon route (used by adapter mixed-kind lists). */
 export function listCoworkAttachmentsInDaemon(
   params: CoreWorkspaceItemListParams,
 ): Promise<CoreWorkspaceItemListResult> {
   return defaultRoute.listCoworkAttachments(params);
 }
 
-/** Read the current workspace context snapshot from the daemon when selected. */
 export function getWorkspaceContextInDaemon(
   inProcess: () => Promise<CoreWorkspaceContextSnapshot>,
 ): Promise<CoreWorkspaceContextSnapshot> {
   return defaultRoute.getWorkspaceContext(inProcess);
 }
 
-/** Switch workspace context on the daemon when selected. */
-export function setWorkspaceContextInDaemon(
-  params: CoreWorkspaceContextSetParams,
-  inProcess: () => Promise<CoreWorkspaceContextSnapshot>,
-): Promise<CoreWorkspaceContextSnapshot> {
-  return defaultRoute.setWorkspaceContext(params, inProcess);
-}
-
-/** Synchronize account and organization memberships into the daemon context authority. */
-export function syncWorkspaceContextAccountInDaemon(
-  params: CoreWorkspaceContextSyncAccountParams,
-  inProcess: () => Promise<CoreWorkspaceContextSnapshot>,
-): Promise<CoreWorkspaceContextSnapshot> {
-  return defaultRoute.syncWorkspaceContextAccount(params, inProcess);
-}
-
-/**
- * Subscribe to `core.workspace.context.events` on the daemon when selected.
- * Automatically re-subscribes across daemon lease reconnects.
- */
-export function subscribeWorkspaceContextEventsInDaemon(
-  onEvent: (event: CoreWorkspaceContextEvent) => void,
-): () => void {
-  return defaultRoute.subscribeWorkspaceContextEvents(onEvent);
-}
-
-/** Lazy-loaded daemon bridge used by `workspace-context-service.ts`. */
 export const workspaceContextDaemonBridge: WorkspaceContextDaemonBridge =
   defaultRoute.workspaceContextBridge;
 
-/**
- * Roll back or reconcile promoted Cowork attachments on `core-daemon` only
- * (`CAN-4735` / `CAN-9912`), failing closed with no in-process fallback.
- */
 export function rollbackPromotedAttachmentsInDaemon(
   params: CoreWorkspaceItemRollbackPromotedParams,
 ): Promise<CoreWorkspaceItemRollbackPromotedResult> {
   return defaultRoute.rollbackPromotedAttachments(params);
+}
+
+export function readPromptFileInDaemon(
+  params: CoreWorkspacePromptFileReadParams,
+): Promise<CoreWorkspacePromptFileReadResult> {
+  return defaultRoute.readPromptFile(params);
 }

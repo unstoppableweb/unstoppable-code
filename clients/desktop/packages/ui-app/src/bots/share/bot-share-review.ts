@@ -9,19 +9,11 @@ import {
 import { BOT_SHARE_COPY } from '../bots-copy';
 import { sharedBotNeededPlugins } from './SharedBotPreview';
 
-/**
- * CAN-10029 rule R4: a share carries everything that can be shared. The
- * Share dialog reads and publishes with this, so the preview's content hash
- * is the hash of what is sent.
- */
 export const SHARE_EVERYTHING = { plugins: true, routines: true } as const;
 
-/** One row of the Share dialog's problems table. */
 export interface BotShareProblem {
   readonly key: string;
-  /** The finding itself, so a later Fix (CAN-10030) can act on its row. */
   readonly finding: BotContentFinding;
-  /** Where it is, as the person reads it: "Line 4", "Description". */
   readonly where: string;
   readonly problem: string;
 }
@@ -53,12 +45,6 @@ function problemOf(finding: BotContentFinding): string {
     : BOT_SHARE_COPY.problem[finding.kind];
 }
 
-/**
- * CAN-10029 rule R1: the one list of what stops a share, from main's one
- * screen of the copy it would send: its secrets and its warnings (local
- * paths, email addresses). The callout's count and the preview's table both
- * read this list; one finding per place and kind, ordered as the Bot reads.
- */
 export function botShareProblems(
   screening: SharedBotScreeningResult,
 ): readonly BotShareProblem[] {
@@ -83,17 +69,12 @@ export function botShareProblems(
   );
 }
 
-/** CAN-10029 rule R2: a Bot is shared only once no problem remains. */
 export function botShareCanShare(
   problems: readonly BotShareProblem[],
 ): boolean {
   return problems.length === 0;
 }
 
-/**
- * CAN-10029 rule R3: the counts line, from the same document main hashed and
- * would send: "2 plugins, 1 routine", or none when it carries neither.
- */
 export function botShareIncludedSummary(
   document: Pick<SharedBotDocument, 'plugins' | 'routines'>,
 ): string {
@@ -108,10 +89,6 @@ export function botShareIncludedSummary(
     : parts.join(', ');
 }
 
-/**
- * CAN-9924 rule O: the GitHub repositories a share names, which may be
- * private. The dialog lists them by name before anything is shared.
- */
 export function botShareGitHubSources(
   document: Pick<SharedBotDocument, 'plugins' | 'routines'>,
 ): readonly string[] {
@@ -123,7 +100,6 @@ export function botShareGitHubSources(
   return [...repos];
 }
 
-/** Whether the share carries any workflow's whole text (CAN-9550). */
 export function botShareCarriesWorkflowText(
   document: Pick<SharedBotDocument, 'routines'>,
 ): boolean {

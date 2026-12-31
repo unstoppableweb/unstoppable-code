@@ -3,20 +3,12 @@ import { GlobeIcon } from '../../icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '../../lib/replay-privacy';
 
 export interface BrowserTabPreviewCardProps {
-  /** The page title, as the tab resolves it. */
   title: string;
-  /** The page URL; empty leaves the location row out. */
   url: string;
-  /** The last capture of the page, or `null` while there is none. */
   previewSrc: string | null;
-  /** Drawn in the preview's place without a capture; defaults to the globe. */
   fallbackIcon?: ReactNode;
 }
 
-/**
- * The location row's text: host and path for web pages, with the scheme and
- * a bare root slash dropped; any other URL as it is.
- */
 export function browserTabPreviewLocation(url: string): string {
   const match = /^https?:\/\/(.+)$/.exec(url);
   if (!match) return url;
@@ -26,14 +18,6 @@ export function browserTabPreviewLocation(url: string): string {
     : rest;
 }
 
-/**
- * Pure display card that previews a background browser tab from its tab, on
- * the {@link ChatTabPreviewCard}'s surface and width: the page title, its
- * host and path in the quiet ink under it, then the last capture of the
- * page. Without a capture (or when it fails to
- * load) the preview keeps its 16:9 space and shows the site's icon. Mount it
- * on the same hover surface as the chat card.
- */
 export function BrowserTabPreviewCard({
   title,
   url,
@@ -43,9 +27,6 @@ export function BrowserTabPreviewCard({
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const showImage = previewSrc !== null && previewSrc !== failedSrc;
   return (
-    // The title and location sit 12px in from the surface's top and sides,
-    // like the chat card's text. The preview sits 4px in from the left,
-    // right and bottom edges, so its 8px corners nest in the surface's 12px.
     <div
       className="-mx-1 flex flex-col gap-2.5 pt-2 text-xs"
       data-testid="browser-tab-preview"

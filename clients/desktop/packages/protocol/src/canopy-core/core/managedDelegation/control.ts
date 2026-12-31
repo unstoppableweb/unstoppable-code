@@ -34,25 +34,6 @@ import {
   ManagedDelegationErrorCodeSchema,
 } from './operations';
 
-/*
- * Additional managed delegation control & proven-owner settlement operations
- * under `core.managedDelegation.*` (CAN-9909).
- *
- * `core.managedDelegation.message`, `core.managedDelegation.stop`, and
- * `core.managedDelegation.stopAll` are reused directly from `./operations`
- * with no duplicate definitions.
- *
- * Security-sensitive domain:
- * - `core.managedDelegation.control` is granted on core-daemon ONLY to the
- *   launching desktop's proven peer (`peer && window === null`), never to
- *   ordinary socket peers, windows, CLI, or token clients, and every control
- *   instruction is lease-bound.
- * - `core.managedDelegation.host` is granted ONLY to the proven `owning-core`
- *   daemon owner connection (`core.managedDelegation.hostRequests` /
- *   `core.managedDelegation.hostRequest.respond`), restricted in
- *   `runtime-profiles.yaml` to the `owner` access mode.
- */
-
 export const MANAGED_DELEGATION_CONTROL_HARNESSES = [
   'claude',
   'codex',
@@ -117,7 +98,6 @@ export const ManagedDelegationMessageFailureCodeSchema = z.enum([
   'failed',
 ]);
 
-// 1. core.managedDelegation.lifetime.extend
 export const ManagedDelegationLifetimeExtendParamsSchema = z.strictObject({
   ...scopeField,
   _meta: keyedMeta,
@@ -144,7 +124,6 @@ export const ManagedDelegationLifetimeExtendResultSchema = z.discriminatedUnion(
   ],
 );
 
-// 2. core.managedDelegation.policy.update
 export const ManagedDelegationPolicyUpdateParamsSchema = z.strictObject({
   mode: ManagedDelegationPolicyModeSchema.optional(),
   maxDepth: z
@@ -191,7 +170,6 @@ export const ManagedDelegationPolicyUpdateResultSchema = z.object({
     .optional(),
 });
 
-// 3. core.managedDelegation.revoke
 export const ManagedDelegationRevokeParamsSchema = z.strictObject({
   harnessId: ManagedDelegationControlHarnessSchema.optional(),
   _meta: keyedMeta,
@@ -201,7 +179,6 @@ export const ManagedDelegationRevokeResultSchema = z.object({
   ok: z.literal(true),
 });
 
-// 4. core.managedDelegation.scope.close
 export const ManagedDelegationScopeCloseParamsSchema = z.strictObject({
   ...scopeField,
   chatId: id.optional(),
@@ -212,7 +189,6 @@ export const ManagedDelegationScopeCloseResultSchema = z.object({
   ok: z.literal(true),
 });
 
-// 5 & 6. Reverse host-request owner channel (owning-core principal only)
 export const ManagedDelegationHostRequestPayloadSchema = z.discriminatedUnion(
   'action',
   [
@@ -303,11 +279,6 @@ export const ManagedDelegationHostRequestItemSchema = z.discriminatedUnion(
   ],
 );
 
-/**
- * Strictly bounded delegation snapshot carried in `hostRequest.respond` params
- * for v2 stream receipts (matches `ManagedMessageReceiptSnapshotV2`: every
- * string/field bounded, no unbounded arrays or opaque blobs).
- */
 export const ManagedDelegationBoundedSnapshotSchema = z.strictObject({
   delegationId: DelegationIdentifierSchema,
   runGeneration: z.number().int().positive().optional(),
@@ -383,7 +354,6 @@ export const ManagedDelegationHostResponsePayloadSchema = z.discriminatedUnion(
           ok: z.literal(false),
           error: z.string().max(4096),
           errorCode: AgentDelegationErrorCodeSchema.optional(),
-          /** Whether the owner's failure allows a retry (default false). */
           retryable: z.boolean().optional(),
         }),
       ]),
@@ -400,7 +370,6 @@ export const ManagedDelegationHostResponsePayloadSchema = z.discriminatedUnion(
           ok: z.literal(false),
           error: z.string().max(4096),
           errorCode: AgentDelegationErrorCodeSchema.optional(),
-          /** Whether the owner's failure allows a retry (default false). */
           retryable: z.boolean().optional(),
         }),
       ]),
@@ -420,10 +389,6 @@ export const ManagedDelegationHostResponsePayloadSchema = z.discriminatedUnion(
       action: z.literal('delegation.policy.update'),
       ok: z.boolean(),
       error: z.string().max(4096).optional(),
-      /**
-       * The values the owner applied: the newest committed preference for
-       * each requested field, which a delayed request may not match.
-       */
       applied: ManagedDelegationPolicyUpdateResultSchema.omit({ ok: true })
         .strict()
         .optional(),

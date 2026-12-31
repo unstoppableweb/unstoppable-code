@@ -49,21 +49,10 @@ import {
   type OrgCatalogSession,
 } from './orgCatalogSession';
 
-// The desktop host of the shared organization catalog (CAN-3537): the list
-// itself is `OrgProjectCatalogList` from `@canopy/ui-app`, the same component
-// the web portal renders. This adapter supplies the catalog the dialog reads
-// from the org projects store, what is on this computer, setup progress, the
-// remembered clone folder, what Add does here (set the project up on this
-// computer), and an owner's or admin's setup pages (CAN-3984).
-
 type OrganizationContext = Extract<WorkspaceContext, { kind: 'organization' }>;
 
 const SETUP_FAILED = "Couldn't set up the project.";
 
-/**
- * The catalog's one-line error for a refused setup start: main's own
- * sentence when it wrote one, otherwise ours; raw text never leads.
- */
 function setupFailureText(cause: unknown): string {
   const appError = toAppError(resolveClientAppError(cause));
   if (!appError) return SETUP_FAILED;
@@ -79,18 +68,11 @@ interface AddOrgProjectCatalogProps {
   organization:
     | { name: string; role: WorkspaceContextOrganizationRole }
     | undefined;
-  /** The dialog's read of this catalog; the list loads nothing itself. */
   session: OrgCatalogSession;
   onClose: () => void;
   onAddActivityChange: (delta: 1 | -1) => void;
-  /**
-   * A project to add once, as its Add would, as soon as the catalog lists it
-   * and Add is available: the create-time nudge's "Add to <organization>"
-   * continuing a clone the member started in Personal.
-   */
   initialAddProjectId?: string;
   claimInitialAdd?: () => boolean;
-  /** Where that add clones; the remembered folder when absent. */
   initialDestination?: string;
 }
 
@@ -113,9 +95,6 @@ export function AddOrgProjectCatalog({
   const linkedProjectIds = useLinkedPersonalWorkspacesStore(
     (store): readonly string[] => store.projectIds,
   );
-  // Links arrive asynchronously. Until they are answered for this
-  // organization, a project that is linked looks like one that is not, so
-  // Add stays unavailable rather than risk a second checkout (CAN-3469).
   const linksResolved = useLinkedPersonalWorkspacesStore(
     (store): boolean => store.resolvedOrganizationId === context.organizationId,
   );
@@ -124,8 +103,6 @@ export function AddOrgProjectCatalog({
   );
   const [error, setError] = useState('');
   const [pending, setPending] = useState<string | null>(null);
-  // An Add that settles after this dialog closed must not close the next one,
-  // which shares the same close callback.
   const mounted = useRef(true);
   useEffect((): (() => void) => {
     mounted.current = true;
@@ -141,13 +118,9 @@ export function AddOrgProjectCatalog({
     initialDestination,
   );
   const { destination } = folder;
-  // Projects found linked by the fresh check after listing, until the sidebar
-  // publishes the same answer.
   const [linkedAfterListing, setLinkedAfterListing] = useState<
     readonly string[]
   >([]);
-  // One derivation with the organization Projects page, so "Added" here and
-  // "Ready" there cannot disagree.
   const localStatuses = useMemo(
     (): ReadonlyMap<string, OrgProjectLocalStatus> =>
       deriveOrgProjectLocalStatuses({
@@ -174,20 +147,13 @@ export function AddOrgProjectCatalog({
       ),
     [localStatuses],
   );
-  // The open's GitHub re-read failed or ran long: the list is the cached one
-  // and may miss repositories created since (CAN-3489).
   const { stale, unauthorized, githubRefreshFailed, githubNotConnected } =
     deriveOrgCatalogReadState(snapshot, loadError);
-  // An owner or admin is offered setup on an empty catalog (CAN-3984). Only
-  // a confirmed missing connection offers Connect GitHub; a failed or
-  // unsupported check offers Choose projects, whose page handles setup too.
   const connection: OrgProjectCatalogGithubConnection = !session.settled
     ? 'checking'
     : githubNotConnected
       ? 'not-connected'
       : 'unavailable';
-  // Organization Settings → Integrations or Projects, inside Settings when
-  // hosted settings are openable here, otherwise on the web.
   const openOrganizationPage = async (path: string): Promise<void> => {
     setError('');
     const opened = await openSettingsPathOrWebReported(path);
@@ -211,8 +177,6 @@ export function AddOrgProjectCatalog({
           },
         }
       : undefined;
-  // Add sets up this one project on demand (CAN-3386, CAN-3469) through the
-  // routine App Advisor's add shares (CAN-3592).
   const addProject = async (
     project: OrgProjectSummary,
     requestedDestination: string | null,
@@ -234,7 +198,6 @@ export function AddOrgProjectCatalog({
       setError('Couldn’t check for an existing checkout. Try again.');
     else if (outcome.kind === 'listing-failed')
       setError("Couldn't add the project.");
-    // Found linked by the fresh check: its row re-renders without Add.
     else if (outcome.kind === 'linked')
       setLinkedAfterListing((previous): readonly string[] => [
         ...previous,
@@ -242,12 +205,8 @@ export function AddOrgProjectCatalog({
       ]);
     else if (outcome.kind === 'setup-failed')
       setError(setupFailureText(outcome.cause));
-    // Accepted clones keep their progress in the review. Only a separate
-    // consent step (such as binding a local folder) takes over the dialog.
     else if (outcome.kind === 'setup-requested') onClose();
   };
-  // Add the handed-over project once, through the same Add as its row, when
-  // the row would offer it. Already on this computer, or not addable: nothing.
   const initialProject =
     initialAddProjectId === undefined
       ? undefined

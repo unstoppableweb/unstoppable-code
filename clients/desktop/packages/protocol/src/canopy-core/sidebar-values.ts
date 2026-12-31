@@ -1,4 +1,3 @@
-/** Sidebar group colors and bounds, shared by sidebar contracts and core protocol. */
 export const SIDEBAR_ITEM_GROUP_COLORS = [
   'neutral',
   'categorical-1',

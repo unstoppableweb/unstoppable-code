@@ -1,4 +1,3 @@
-// C2a verifies composition; C5 supplies real endpoint contract targets.
 import type {
   PlatformEndpointSemantics,
   PlatformEndpointServices,

@@ -27,9 +27,7 @@ function commitFailureReason(diagnostics: string | null): string {
     if (isRecord(value) && typeof value.error === 'string' && value.error)
       return value.error;
     if (typeof value === 'string' && value) return value;
-  } catch {
-    // Older or malformed diagnostics remain reviewable rather than hiding the commit.
-  }
+  } catch {}
   return diagnostics;
 }
 
@@ -53,9 +51,10 @@ export function internalRootCommitAbandonments(
   diagnosis: W5Diagnosis,
   commitIds: readonly number[],
 ): readonly W5MaintenanceDecision[] {
-  const decisions = commitIds.map(
-    (commitId): W5MaintenanceDecision => ({ kind: 'abandon-commit', commitId }),
-  );
+  const decisions = commitIds.map((commitId): W5MaintenanceDecision => ({
+    kind: 'abandon-commit',
+    commitId,
+  }));
   if (!decisions.length) return decisions;
   for (const commitId of commitIds)
     if (
@@ -69,7 +68,6 @@ export function internalRootCommitAbandonments(
         'recovery-required',
         `--abandon-commit ${commitId} does not match a recovery-required W5 commit at the original root.`,
       );
-  // Inventory previews before ordinary launch recovery; settlement rechecks the full diagnosis.
   const refusal = refuseW5MaintenanceDecisions(
     {
       ...diagnosis,
@@ -88,7 +86,6 @@ export function internalRootCommitAbandonments(
   return decisions;
 }
 
-/** Persist complete deleted rows before any abandon; no journal schema change. */
 export async function retainInternalRootCommits(
   qualification: InternalRootColdRecovery,
   host: InternalRootFilesystemHost,

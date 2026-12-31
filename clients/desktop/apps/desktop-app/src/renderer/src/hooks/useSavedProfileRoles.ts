@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import type { PreferencesData } from '@canopy/desktop-shared/types';
 import type { ProfileRoleId } from '@canopy/protocol/plugin-catalog';
 
-/** Saved roles, preferring the multi-role list over the legacy single role. */
 export function savedProfileRoles(
   prefs: Pick<PreferencesData, 'profileRoles' | 'profileRole'>,
 ): readonly ProfileRoleId[] | null {
@@ -21,13 +20,6 @@ function sameRoles(
   return a.every((role, index) => role === b[index]);
 }
 
-/**
- * The user's saved work roles, kept current across Settings edits and cloud
- * preference sync. `undefined` means the initial read is unresolved; `null`
- * means the read confirmed no saved role. Sync broadcasts can arrive out of
- * order, so each one triggers a canonical re-read and only the newest read is
- * applied.
- */
 export function useSavedProfileRoles():
   | readonly ProfileRoleId[]
   | null
@@ -48,9 +40,7 @@ export function useSavedProfileRoles():
           const next = savedProfileRoles(prefs);
           setRoles((previous) => (sameRoles(previous, next) ? previous : next));
         })
-        .catch(() => {
-          // Keep the last confirmed roles until another read succeeds.
-        });
+        .catch(() => {});
     };
     const unsubscribe = window.api.onPreferencesSynced?.(() => read());
     read();

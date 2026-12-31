@@ -1,19 +1,3 @@
-// The environment an E2E app launch inherits from the test process.
-//
-// A launch never copies the test process environment. It keeps only the
-// inherited names below, then gives the app its own HOME and config roots
-// inside the run's temporary root. Everything the app starts (the Claude
-// process host, the `claude` CLI, shells, the daemon) copies the app's
-// environment, so this is the one place that keeps the developer's
-// credentials and files away from them.
-//
-// Both launchers use it: launchCanopy.mjs and local-only/launcher.mjs. Keep
-// this file inside tests/electron with node built-ins only, because the
-// public client export carries local-only/launcher.mjs and its imports.
-//
-// Limit: Linux keeps the private UI session's HOME and XDG roots, which the
-// harness makes per session, not per launch. A Linux run on a developer
-// machine is not isolated; see docs/ui-automation.md.
 import {
   chmodSync,
   existsSync,
@@ -23,10 +7,8 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 
-/** The final PATH, read by the per-run login profile on macOS. */
 export const LOGIN_SHELL_PATH_ENV = 'CANOPY_E2E_LOGIN_SHELL_PATH';
 
-/** What the Keychain refusal stub returns: `security`'s "item not found". */
 export const KEYCHAIN_REFUSAL_EXIT_CODE = 44;
 
 const POSIX_NAMES = new Set([
@@ -38,8 +20,6 @@ const POSIX_NAMES = new Set([
   'SHELL',
 ]);
 
-// The private UI session that run-linux-ui-command.mjs makes and
-// assertPrivateLinuxSession checks before a launch.
 const LINUX_SESSION_NAMES = new Set([
   'HOME',
   'XDG_CONFIG_HOME',
@@ -52,16 +32,11 @@ const LINUX_SESSION_NAMES = new Set([
   'DISPLAY',
   'WAYLAND_DISPLAY',
   'DBUS_SESSION_BUS_ADDRESS',
-  // The Xvfb authority file that xvfb-run exports for its child; Electron
-  // cannot open the display without it. Kept by name: on Linux the display
-  // authority is the harness session's (a documented limit).
   'XAUTHORITY',
 ]);
 
-// Linux session names that the credential rule would drop by name (AUTH).
 const LINUX_SESSION_CREDENTIAL_SHAPED = new Set(['XAUTHORITY']);
 
-// Windows names are case-insensitive; these are stored in upper case.
 const WINDOWS_NAMES = new Set(
   [
     'PATH',
@@ -93,10 +68,6 @@ const WINDOWS_NAMES = new Set(
   ].map((name) => name.toUpperCase()),
 );
 
-// Harness and CI switches the app or its launcher reads from the inherited
-// environment. CANOPY_CLOUD_BASE_URL: CI points the app at the mock server
-// for the whole job. ASDF_DATA_DIR and MISE_DATA_DIR: tool-manager data
-// directories that PATH shims need; they hold no credential.
 const HARNESS_NAMES = new Set([
   'CI',
   'CANOPY_CLOUD_BASE_URL',
@@ -114,12 +85,10 @@ const CREDENTIAL_NAME =
 const CREDENTIAL_PREFIX =
   /^(?:ANTHROPIC|CLAUDE|OPENAI|CODEX|AWS|GOOGLE|AZURE|GH|GITHUB)_/i;
 
-/** True when a variable name looks like a credential or a provider setting. */
 export function isCredentialShapedName(name) {
   return CREDENTIAL_NAME.test(name) || CREDENTIAL_PREFIX.test(name);
 }
 
-/** True when a launch may inherit this variable from the test process. */
 export function isAllowedInheritedName(name, platform = process.platform) {
   if (platform === 'linux' && LINUX_SESSION_CREDENTIAL_SHAPED.has(name))
     return true;
@@ -131,19 +100,10 @@ export function isAllowedInheritedName(name, platform = process.platform) {
   return platform === 'linux' && LINUX_SESSION_NAMES.has(name);
 }
 
-/**
- * The inherited variables a launch keeps. Every other name is dropped, and
- * no dropped name or value is reported anywhere.
- *
- * @param {Readonly<Record<string, string | undefined>>} inherited
- * @param {NodeJS.Platform} [platform]
- * @returns {Record<string, string>}
- */
 export function allowlistedInheritedEnvironment(
   inherited,
   platform = process.platform,
 ) {
-  /** @type {Record<string, string>} */
   const env = {};
   for (const [name, value] of Object.entries(inherited)) {
     if (value === undefined) continue;
@@ -168,18 +128,6 @@ function xdgRoots(home) {
   };
 }
 
-/**
- * The per-run home variables. macOS: HOME, the XDG roots, and PATH with the
- * Keychain refusal stub first, then the running Node's own directory (a
- * version-manager shim on the inherited PATH cannot find its data under the
- * per-run HOME; `#!/usr/bin/env node` scripts, such as the launch
- * supervisor, must still start), then the inherited PATH. Windows: HOME,
- * USERPROFILE, APPDATA, LOCALAPPDATA, HOMEDRIVE and HOMEPATH. Linux: none
- * (the session's own).
- *
- * @param {{ home: string, stubBinDir: string, inheritedPath?: string, nodeBinDir?: string, platform?: NodeJS.Platform }} options
- * @returns {Record<string, string>}
- */
 export function isolatedHomeEnvironment({
   home,
   stubBinDir,
@@ -190,7 +138,6 @@ export function isolatedHomeEnvironment({
   if (platform === 'linux') return {};
   if (platform === 'win32') {
     const appData = windowsAppData(home);
-    /** @type {Record<string, string>} */
     const env = {
       HOME: home,
       USERPROFILE: home,
@@ -230,10 +177,6 @@ const LOGIN_PROFILE = [
   '',
 ].join('\n');
 
-/**
- * True when both paths name one existing directory, by any spelling (case,
- * Unicode form, symlink, firmlink): same device and inode.
- */
 export function isSameDirectory(first, second) {
   try {
     const a = statSync(first);
@@ -244,10 +187,6 @@ export function isSameDirectory(first, second) {
   }
 }
 
-/**
- * Writes the login profiles that set the launch's final PATH. With
- * `keepExisting`, a profile a fixture already wrote is left as it is.
- */
 export function writeLoginProfiles(home, { keepExisting = false } = {}) {
   mkdirSync(home, { recursive: true });
   for (const profile of ['.bash_profile', '.zprofile', '.profile']) {
@@ -268,12 +207,6 @@ function keychainRefusalStub(logPath) {
   ].join('\n');
 }
 
-/**
- * Creates the per-run home before a launch: its config roots, the login
- * profiles and, on macOS, the `security` refusal stub.
- *
- * @param {{ home: string, stubBinDir: string, keychainRefusalLog: string, platform?: NodeJS.Platform }} options
- */
 export function prepareIsolatedHome({
   home,
   stubBinDir,

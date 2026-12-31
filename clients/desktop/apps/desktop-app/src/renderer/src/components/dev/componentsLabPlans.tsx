@@ -17,7 +17,6 @@ import {
 
 const noop = (): void => undefined;
 
-/** PlanOpenImplementationAction: venue, emphasis and compact. */
 export function PlanOpenActionSpecimen(): JSX.Element {
   return (
     <SpecimenPanel title="Open, in place of Execute while an attempt runs and after it succeeds">
@@ -82,7 +81,6 @@ const STATUSES = [
   { kind: 'unknown', label: 'Unknown' },
 ] as const;
 
-/** PlanReviewStatusBadge, PlanStatusNote and PlanProvenance. */
 export function PlanStatusSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">
@@ -246,7 +244,6 @@ const ACCOUNT_CASES: readonly {
   },
 ];
 
-/** ProviderAccountUsage and its Details form, every state. */
 export function ProviderAccountUsageSpecimen(): JSX.Element {
   return (
     <div className="flex flex-col gap-6">

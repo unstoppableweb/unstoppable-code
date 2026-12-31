@@ -1,63 +1,138 @@
 import {
   CORE_AUTOMATION_MANAGE_INSTRUCTION_DEFINITIONS,
   CORE_AUTOMATION_MANAGE_QUERY_DEFINITIONS,
+  CORE_AUTOMATION_MANAGE_STREAM_DEFINITIONS,
   CORE_AUTOMATION_STORE_INSTRUCTION_DEFINITIONS,
   CORE_AUTOMATION_STORE_QUERY_DEFINITIONS,
+  type AutomationManageChange,
 } from '@canopy/protocol/canopy-core';
 import { CanopyOperationError } from '../../runtime/errors';
+import type {
+  CanopyHandlerContext,
+  CanopyStreamSink,
+} from '../../runtime/types';
 import {
   defineRuntimeModule,
   type RuntimeModule,
 } from '../../kernel/runtime-profile-graph';
-import { AutomationStore } from './store';
+import { type AutomationStore } from './store';
 import {
   createAutomationManageHandlers,
   type AutomationManageHost,
+  type AutomationManageOwnership,
+  type AutomationManagePairing,
+  type NoOwnerManage,
+  type NoOwnerManageStore,
 } from './manage';
-import type { FlushAutomationDirectory } from './backup';
 import {
   AutomationScheduler,
   type AutomationSchedulerHost,
   type AutomationSchedulerOptions,
 } from './scheduler';
 
-/** No owner channel to reach the Automations page's owner host on. */
+const notServed = (): CanopyOperationError =>
+  new CanopyOperationError({
+    kind: 'capability_unavailable',
+    message: 'This core does not serve the Automations page.',
+    retry: { kind: 'never' },
+  });
+
 const noManageHost: AutomationManageHost = {
-  raise: () =>
-    Promise.reject(
-      new CanopyOperationError({
-        kind: 'capability_unavailable',
-        message: 'This core does not serve the Automations page.',
-        retry: { kind: 'never' },
-      }),
-    ),
+  raise: () => Promise.reject(notServed()),
 };
 
-/**
- * With `scheduler`, the module also runs the automation clock (CAN-9910 A1)
- * from start to stop. Without it (no owner channel to run on), nothing fires.
- * With `manage`, it serves the Automations page (`core.automation.manage.*`,
- * CAN-9910 W611, and its installs and review approvals, W622) against this
- * store; without it those answer
- * `capability_unavailable`.
- */
+export interface AutomationManageRemoteOptions {
+  readonly remoteCaller: (ctx: CanopyHandlerContext) => boolean;
+  readonly detached?: NoOwnerManage;
+  readonly pairing?: AutomationManagePairing;
+  readonly ownership?: AutomationManageOwnership;
+  readonly onSelectedContextChange?: (changed: () => void) => () => void;
+}
+
+function refuseEndedRemoteSession(
+  remote: AutomationManageRemoteOptions | undefined,
+  ctx: CanopyHandlerContext,
+): void {
+  remote?.remoteCaller(ctx);
+}
+
+function automationChanges(
+  store: AutomationStore,
+  served: boolean,
+  remote: AutomationManageRemoteOptions | undefined,
+): (
+  params: unknown,
+  ctx: CanopyHandlerContext,
+  sink: CanopyStreamSink<AutomationManageChange>,
+) => Promise<() => void> {
+  return async (_params, ctx, sink) => {
+    if (!served) throw notServed();
+    refuseEndedRemoteSession(remote, ctx);
+    let latest: AutomationManageChange | undefined;
+    const emit = (revision: AutomationManageChange['revision']): void => {
+      latest = { revision };
+      sink.emit(latest);
+    };
+    const stopStore = store.onChange(emit);
+    const stopContext = remote?.onSelectedContextChange?.(() => {
+      if (latest !== undefined) sink.emit(latest);
+    });
+    const unsubscribe = (): void => {
+      stopStore();
+      stopContext?.();
+    };
+    const end = (): void => {
+      unsubscribe();
+      sink.end('cancelled');
+    };
+    if (ctx.signal.aborted) {
+      end();
+      return unsubscribe;
+    }
+    ctx.signal.addEventListener('abort', end, { once: true });
+    try {
+      const { revision } = await store.get(ctx.signal);
+      if (latest === undefined) emit(revision);
+    } catch (error) {
+      ctx.signal.removeEventListener('abort', end);
+      unsubscribe();
+      throw error;
+    }
+    return unsubscribe;
+  };
+}
+
 export function createAutomationStoreModule(
-  dataRoot: string,
-  flush: FlushAutomationDirectory,
-  flushRequiresWriteHandle: boolean,
+  store: AutomationStore,
   scheduler?: {
     host: AutomationSchedulerHost;
     options?: AutomationSchedulerOptions;
   },
   manageHost?: AutomationManageHost,
+  remote?: AutomationManageRemoteOptions,
 ): RuntimeModule {
-  const store = new AutomationStore(dataRoot, flush, flushRequiresWriteHandle);
   const clock =
     scheduler &&
     new AutomationScheduler(store, scheduler.host, scheduler.options);
+  const detachedStore: NoOwnerManageStore = {
+    get: (signal) => store.get(signal),
+    commit: (input, signal, edit, admit) =>
+      store.commit(input, signal, edit, admit),
+    deleteRuns: (activityId, signal) => store.delete(activityId, signal),
+    append: (run, signal) => store.append(run, signal),
+    settle: (settle, signal) => store.settle(settle, signal),
+  };
   const manage = createAutomationManageHandlers(
     store,
     manageHost ?? noManageHost,
+    remote && {
+      remoteCaller: remote.remoteCaller,
+      ...(remote.detached && {
+        detached: { host: remote.detached, store: detachedStore },
+      }),
+      ...(remote.pairing && { pairing: remote.pairing }),
+      ...(remote.ownership && { ownership: remote.ownership }),
+    },
   );
   return defineRuntimeModule({
     name: 'core.automation.store',
@@ -73,8 +148,6 @@ export function createAutomationStoreModule(
       ],
     }),
     definitions: {
-      // `core.automation.run.list` has one owner, the read-only
-      // `core.automation.runs` module (apps/core-daemon/src/automation-runs.ts).
       queries: {
         ...CORE_AUTOMATION_STORE_QUERY_DEFINITIONS,
         ...CORE_AUTOMATION_MANAGE_QUERY_DEFINITIONS,
@@ -83,7 +156,7 @@ export function createAutomationStoreModule(
         ...CORE_AUTOMATION_STORE_INSTRUCTION_DEFINITIONS,
         ...CORE_AUTOMATION_MANAGE_INSTRUCTION_DEFINITIONS,
       },
-      streams: {},
+      streams: CORE_AUTOMATION_MANAGE_STREAM_DEFINITIONS,
     },
     handlers: {
       queries: {
@@ -93,7 +166,9 @@ export function createAutomationStoreModule(
         'core.automation.run.find': (params, ctx) =>
           store.find(params, ctx.signal),
         'core.automation.manage.list': (params, ctx) =>
-          manage.list(params, ctx.signal),
+          manage.list(params, ctx),
+        'core.automation.manage.workflow.list': (_, ctx) =>
+          manage.listWorkflows(ctx),
       },
       instructions: {
         'core.automation.create': (params, ctx) =>
@@ -132,31 +207,63 @@ export function createAutomationStoreModule(
           return {};
         },
         'core.automation.manage.create': (params, ctx) =>
-          manage.create(params, ctx.signal),
+          manage.create(params, ctx),
         'core.automation.manage.delete': (params, ctx) =>
-          manage.delete(params, ctx.signal),
+          manage.delete(params, ctx),
+        'core.automation.manage.setEnabled': (params, ctx) =>
+          manage.setEnabled(params, ctx),
+        'core.automation.manage.update': (params, ctx) =>
+          manage.update(params, ctx),
         'core.automation.manage.runNow': (params, ctx) =>
-          manage.runNow(params, ctx.signal),
+          manage.runNow(params, ctx),
         'core.automation.manage.moveSchedule': (params, ctx) =>
-          manage.moveSchedule(params, ctx.signal),
+          manage.moveSchedule(params, ctx),
         'core.automation.manage.installShared': (params, ctx) =>
-          manage.installShared(params, ctx.signal),
+          manage.installShared(params, ctx),
         'core.automation.manage.installCapabilityPackage': (params, ctx) =>
-          manage.installCapabilityPackage(params, ctx.signal),
+          manage.installCapabilityPackage(params, ctx),
         'core.automation.manage.approveSharedPipelineReview': (params, ctx) =>
-          manage.approveSharedPipelineReview(params, ctx.signal),
+          manage.approveSharedPipelineReview(params, ctx),
       },
-      streams: {},
+      streams: {
+        'core.automation.manage.changes': automationChanges(
+          store,
+          manageHost !== undefined,
+          remote,
+        ),
+      },
     },
   });
 }
 
 export { restoreAutomationBackup } from './backup';
+export { createRefusedByOwnership } from './manage';
+export { AutomationStore } from './store';
+export {
+  listSchedulableWorkflows,
+  noSchedulableWorkflows,
+  storedWorkflowLibrary,
+  type CreateRefusedFor,
+  type SchedulableProjects,
+} from './schedulable-workflows';
+export { scheduleInputs } from '../pipeline/store/schedule-inputs';
 export type {
   AutomationSchedulerHost,
   AutomationSchedulerOptions,
 } from './scheduler';
 export type {
+  AutomationManageApproval,
   AutomationManageHost,
   AutomationManageOwnerRequest,
+  AutomationManageOwnership,
+  AutomationManagePairing,
+  AutomationManagePairingAccess,
+  AutomationManageViewer,
+  AutomationManageWorkflows,
+  AdmittedCreate,
+  NoOwnerManage,
+  NoOwnerManageCall,
+  NoOwnerManageStore,
+  NoOwnerWorkflowListCall,
+  ScheduleOwnership,
 } from './manage';

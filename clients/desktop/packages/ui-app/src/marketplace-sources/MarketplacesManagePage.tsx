@@ -41,23 +41,14 @@ import {
 
 export interface MarketplacesManagePageProps {
   readonly state: UseMarketplaceSourcesResult;
-  /** The back link's target and label (`Customize`). */
   readonly back: { readonly label: string; readonly onClick: () => void };
-  /** Opens the host's existing add flow; absent when adding is unavailable. */
   readonly onAddMarketplace?: () => void;
   readonly onOpenSource: (sourceId: string) => void;
-  /** Host copy (brand helpers) shown before Remove is called. */
   readonly removeConfirmation?: (
     source: MarketplaceSource,
   ) => MarketplaceSourceRemoveConfirmation;
-  /**
-   * Updates per source id. Hosts that cannot detect updates omit it, which
-   * hides the banner and every row's update state.
-   */
   readonly updateCounts?: MarketplaceSourceUpdateCounts;
-  /** The banner's Review: opens the host's list of updates. */
   readonly onReviewUpdates?: () => void;
-  /** `none` when the host already insets the page top (the web frame). */
   readonly headerInset?: 'page' | 'none';
 }
 
@@ -77,10 +68,6 @@ function defaultRemoveConfirmation(
   };
 }
 
-/**
- * A marketplace's mark: its avatar, with the Claude or Codex glyph for a
- * provider marketplace. The list row and the detail page wear the same one.
- */
 export function MarketplaceSourceLogo({
   source,
   size = 'lg',
@@ -125,12 +112,6 @@ function busyLabel(
   );
 }
 
-/**
- * The Marketplaces page (CAN-6814, New Customize): every marketplace source
- * with its counts and actions, an updates banner, and Check now. A new layout
- * over the existing source operations; adding stays the host's existing flow.
- * Shared by desktop and Portal.
- */
 export function MarketplacesManagePage({
   state,
   back,
@@ -153,7 +134,6 @@ export function MarketplacesManagePage({
   const updateAll = async (ids: readonly string[]): Promise<void> => {
     setUpdatingAll(true);
     try {
-      // One at a time: the source operations refuse overlapping work.
       for (const id of ids) await state.update(id);
     } finally {
       setUpdatingAll(false);

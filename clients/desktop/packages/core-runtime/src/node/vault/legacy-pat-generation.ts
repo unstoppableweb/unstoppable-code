@@ -8,10 +8,6 @@ export function legacyPatCiphertextGeneration(ciphertext: Uint8Array): string {
   return createHash('sha256').update(ciphertext).digest('hex');
 }
 
-/**
- * Any family row's legacy ciphertext (the PAT's, Linear's), despite the name.
- * Never decrypts or mutates the source. Read errors stop lookup, not fall through.
- */
 export function createLegacyPatGenerationReader(options: {
   readonly identity: GitHubCredentialIdentity;
   readonly paths: readonly string[];
@@ -31,11 +27,6 @@ export function createLegacyPatGenerationReader(options: {
   };
 }
 
-/**
- * Read-only migration source for the native decryptor. Core resolves exactly
- * the daemon's two build-owned paths. The caller cannot supply ciphertext
- * from the wire for Electron to decrypt or obtain a path to mutate.
- */
 export async function readLegacyLinearCiphertext(
   dataRoot: string,
 ): Promise<Buffer | null> {
@@ -50,7 +41,7 @@ export async function readLegacyLinearCiphertext(
   );
 }
 
-async function readLegacyCiphertext(
+export async function readLegacyCiphertext(
   paths: readonly string[],
 ): Promise<Buffer | null> {
   for (const path of paths) {

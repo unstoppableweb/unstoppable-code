@@ -1,18 +1,6 @@
 import {
-  isScriptActionsListRequest,
-  isScriptActionsContext,
-  isScriptActionsReviewRequest,
-  isScriptActionsShortcutRequest,
-  isScriptActionsPinRequest,
-  isScriptActionsReceiptRequest,
   isScriptActionsSnapshot,
   isScriptActionsAddReceipt,
-  type ScriptActionsContext,
-  type ScriptActionsListRequest,
-  type ScriptActionsReviewRequest,
-  type ScriptActionsShortcutRequest,
-  type ScriptActionsPinRequest,
-  type ScriptActionsReceiptRequest,
   type ScriptActionsSnapshot,
   type ScriptActionsAddReceipt,
   type ScriptActionsResult,
@@ -27,43 +15,6 @@ export type ScriptActionsOperation =
   | 'setPinned'
   | 'enableShellAliasScan'
   | 'receipt';
-
-export interface ScriptActionsOperationsTarget {
-  list(request: ScriptActionsListRequest): Promise<ScriptActionsSnapshot>;
-  rescan(request: ScriptActionsContext): Promise<ScriptActionsSnapshot>;
-  review(request: ScriptActionsReviewRequest): Promise<ScriptActionsSnapshot>;
-  setShortcut(
-    request: ScriptActionsShortcutRequest,
-  ): Promise<ScriptActionsSnapshot>;
-  setPinned(request: ScriptActionsPinRequest): Promise<ScriptActionsSnapshot>;
-  enableShellAliasScan(
-    request: ScriptActionsContext,
-  ): Promise<ScriptActionsSnapshot>;
-  receipt(
-    request: ScriptActionsReceiptRequest,
-  ): Promise<ScriptActionsAddReceipt | null>;
-}
-
-export function validScriptActionsRequest(
-  operation: ScriptActionsOperation,
-  input: unknown,
-): boolean {
-  switch (operation) {
-    case 'list':
-      return isScriptActionsListRequest(input);
-    case 'rescan':
-    case 'enableShellAliasScan':
-      return isScriptActionsContext(input);
-    case 'review':
-      return isScriptActionsReviewRequest(input);
-    case 'setShortcut':
-      return isScriptActionsShortcutRequest(input);
-    case 'setPinned':
-      return isScriptActionsPinRequest(input);
-    case 'receipt':
-      return isScriptActionsReceiptRequest(input);
-  }
-}
 
 export async function runScriptActionsResult<
   T extends ScriptActionsSnapshot | ScriptActionsAddReceipt | null,
@@ -96,35 +47,4 @@ export async function runScriptActionsResult<
       },
     };
   }
-}
-
-export async function dispatchScriptActionsOperation(
-  target: ScriptActionsOperationsTarget,
-  operation: ScriptActionsOperation,
-  input: unknown,
-): Promise<
-  ScriptActionsResult<ScriptActionsSnapshot | ScriptActionsAddReceipt | null>
-> {
-  return runScriptActionsResult<
-    ScriptActionsSnapshot | ScriptActionsAddReceipt | null
-  >(operation, () => {
-    if (operation === 'list' && isScriptActionsListRequest(input))
-      return target.list(input);
-    if (operation === 'rescan' && isScriptActionsContext(input))
-      return target.rescan(input);
-    if (operation === 'review' && isScriptActionsReviewRequest(input))
-      return target.review(input);
-    if (operation === 'setShortcut' && isScriptActionsShortcutRequest(input))
-      return target.setShortcut(input);
-    if (operation === 'setPinned' && isScriptActionsPinRequest(input))
-      return target.setPinned(input);
-    if (operation === 'enableShellAliasScan' && isScriptActionsContext(input))
-      return target.enableShellAliasScan(input);
-    if (operation === 'receipt' && isScriptActionsReceiptRequest(input))
-      return target.receipt(input);
-    throw new ScriptActionsError(
-      'invalid_payload',
-      'Invalid script action request.',
-    );
-  });
 }

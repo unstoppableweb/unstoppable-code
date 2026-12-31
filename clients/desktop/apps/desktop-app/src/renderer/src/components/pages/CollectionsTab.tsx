@@ -90,10 +90,6 @@ import {
 } from '@canopy/ui-shared/components';
 import { DocumentPencilIcon as AppCatalogDocumentPencilIcon } from '@canopy/ui-shared/icons/AppIcons';
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 function skillKey(ref: CollectionSkillRef): string {
   return `${ref.sourceId}/${ref.skillName}`;
 }
@@ -122,11 +118,6 @@ function toggleSetKey(prev: Set<string>, key: string): Set<string> {
   return next;
 }
 
-/**
- * Local Collection editor. Renamed from `BundleModal` to `CollectionModal`;
- * all user-facing copy uses "Collection" wording per the Bundles→Collections
- * rename plan.
- */
 export function CollectionModal({
   collectionId,
   onClose,
@@ -141,12 +132,10 @@ export function CollectionModal({
   onShare,
   identity,
 }: {
-  /** New Customize: the tile's logo and publisher; the page uses the layout. */
   identity?: { logo: ReactNode; publisher: ReactNode };
-  collectionId: string | null; // null = create mode, string = edit mode
+  collectionId: string | null;
   onClose: () => void;
   onSaved: () => Promise<void>;
-  /** Names the collection a create-mode save added. */
   onCreated?: (collectionId: string) => void;
   onUnknownCreate?: () => void;
   presentation?: 'modal' | 'page';
@@ -190,14 +179,12 @@ export function CollectionModal({
 
   const detailView = useUnifiedTableDetailView();
 
-  // Unified table data (skills + plugins, no collections)
   const {
     rows: tableRows,
     sourceOptions,
     loading: tableLoading,
   } = useUnifiedTableData({ includeCollections: false, includeMcp: true });
 
-  // Combined selected keys for the table
   const selectedKeys = useMemo(
     () =>
       new Set([
@@ -208,7 +195,6 @@ export function CollectionModal({
     [selectedSkills, selectedPlugins, selectedMcpKeys],
   );
 
-  // Load collection config when editing
   useEffect(() => {
     setSaveCommitted(false);
     setSaving(false);
@@ -390,7 +376,6 @@ export function CollectionModal({
   };
 
   function handleToggle(key: string): void {
-    // Determine if this is a skill or plugin by finding the row
     const row = tableRows.find((r) => r.key === key);
     if (!row) return;
     if (row.kind === 'skill') {
@@ -456,9 +441,6 @@ export function CollectionModal({
   }, [readCollection, tableRows]);
 
   if (presentation === 'page' && readOnly) {
-    // The shared Marketplace detail chrome, as for a shared collection and on
-    // the web Portal: one Back row with the action bar, clear of the host's
-    // breadcrumb. The wider column fits the member table.
     return (
       <div className="mx-auto flex min-h-0 w-full max-w-4xl flex-col">
         <MarketplaceDetailPageShell
@@ -487,8 +469,6 @@ export function CollectionModal({
           }
         >
           <div className="flex flex-col gap-4">
-            {/* New Customize says the failure under the page's facts once the
-                collection has loaded; a failed load keeps the banner. */}
             {(!identity || !readCollection) && (
               <ErrorBanner errorSource="collection-modal" error={error} />
             )}
@@ -580,7 +560,6 @@ export function CollectionModal({
             disabled={saving}
           />
 
-          {/* Unified skills & plugins table */}
           <UnifiedTable
             rows={tableRows}
             sourceOptions={sourceOptions}
@@ -611,16 +590,11 @@ function SharedCollectionDetailShell({
   presentation: 'modal' | 'page';
   onClose: () => void;
   closeOnBackdrop: boolean;
-  /** The standard action bar's slots: `[Unshare] [Edit] [Add]`. */
   actions?: DetailPageActionsProps;
   onNavigateBack?: () => void;
   children: JSX.Element;
 }): JSX.Element {
   if (presentation === 'page') {
-    // The shared Marketplace detail chrome, as on the web Portal: its top
-    // inset keeps the Back row and actions clear of the host's pinned
-    // titlebar, which a hand-rolled row here once tucked them under. The
-    // wider column fits the member table.
     return (
       <div className="mx-auto w-full max-w-4xl">
         <MarketplaceDetailPageShell
@@ -666,24 +640,11 @@ export function SharedCollectionDetailModal({
   summary: SharedCollectionSummary;
   onClose: () => void;
   onUpdated: (detail: SharedCollectionDetail) => void;
-  /**
-   * Opens the editor. Omitted where the host cannot edit shared collections
-   * (`marketplace-shared-collection-edit`), which hides Edit.
-   */
   onSwitchToEdit?: () => void;
   presentation?: 'modal' | 'page';
   onNavigateBack?: () => void;
   onAdd?: () => Promise<void>;
-  /**
-   * The owner's Unshare, first among the secondaries once the detail loads.
-   * The host gates it on the loaded detail's own verdict; Edit stays gated
-   * on `canUpdate` independently.
-   */
   renderUnshare?: (detail: SharedCollectionDetail) => ReactNode;
-  /**
-   * The owner's "Shared by you" section for the loaded detail (CAN-4842),
-   * with a re-read for after a public link is removed.
-   */
   renderSharedByYou?: (
     detail: SharedCollectionDetail,
     refresh: () => Promise<void>,
@@ -744,15 +705,12 @@ export function SharedCollectionDetailModal({
     };
   }, [mode, summary.canUpdate, summary.id]);
 
-  // Re-reads the share after its public link changed; non-fatal.
   const refreshDetail = async (): Promise<void> => {
     try {
       const nextDetail = await window.collections.getShared(summary.id);
       setDetail(nextDetail);
       onUpdated(nextDetail);
-    } catch {
-      // The mutation already succeeded; the detail stays stale until reopened.
-    }
+    } catch {}
   };
 
   const updateEditable = (
@@ -800,7 +758,6 @@ export function SharedCollectionDetailModal({
   const tableRows = useMemo(() => {
     if (!merge) return [];
     if (isEdit) return merge.rows;
-    // In view mode, lock every row so users cannot toggle from the picker.
     return merge.rows.map((row) => ({
       ...row,
       toggleMode: 'disabled' as const,
@@ -940,7 +897,6 @@ export function SharedCollectionDetailModal({
       menuTestId="plugins-entry-detail-menu"
     />
   ) : null;
-  // The standard action bar: [Unshare] [Edit] [Add].
   const unshareAction = detail ? renderUnshare?.(detail) : null;
   const showEdit = canUpdate && onSwitchToEdit !== undefined;
   const pageActions: DetailPageActionsProps | undefined =
@@ -1156,7 +1112,6 @@ export function SharedCollectionDetailModal({
               </>
             )}
           </div>
-          {/* View mode has no footer: a Close would duplicate the X. */}
           {presentation === 'modal' && isEdit && (
             <Surface variant="section" boundary="top">
               <div className="flex items-center justify-end gap-2 px-6 py-3">

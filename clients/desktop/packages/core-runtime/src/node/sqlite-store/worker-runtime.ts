@@ -325,7 +325,6 @@ function checkpointFailure(error: unknown): SqliteStoreError {
   );
 }
 
-/** Each port has one worker session, one serial SQLite queue, and its own file claims. */
 class StoreWorker {
   private readonly databases = new Map<string, OpenDatabase>();
   private readonly carried = new Map<string, Batch>();
@@ -336,12 +335,9 @@ class StoreWorker {
     | { readonly id: number; readonly answer: (message: unknown) => void }
     | undefined;
   private readonly registrations = new Map<string, SqliteStoreDatabaseRef>();
-  // One owner for ids: an id at or below the mark is pending here or already answered.
   private readonly pending = new Map<number, Call | 'close'>();
   private mark = 0;
-  // Claim entries outlive their connection and stay reserved through worker exit.
   private readonly claims = new Map<string, FileClaim>();
-  // A retired call's waiter keeps the identity until a late answer can be declined.
   private readonly identityWaiters = new Map<number, IdentityWaiter>();
   private imageWaiter: ImageWaiter | undefined;
   private imageHolder: number | undefined;
@@ -358,7 +354,6 @@ class StoreWorker {
     drain: false,
     current: (): boolean => true,
   };
-  // Keys whose handle failed to close. Ownership is uncertain, so they stay refused.
   private readonly quarantined = new Set<string>();
   private readonly now: () => Date;
 
@@ -384,13 +379,11 @@ class StoreWorker {
         waiter.answer(message);
       return;
     }
-    // Grant answers and retirement must reach the active call while it awaits.
     if (isSqliteStoreWorkerControl(message)) {
       this.receiveControl(message);
       return;
     }
     const id = readRequestId(message);
-    // An id not above the mark is pending or answered, so it gets no reply.
     if (id === undefined || id <= this.mark) return;
     this.mark = id;
     if (!this.live(this.session)) {
@@ -461,7 +454,6 @@ class StoreWorker {
         const live = this.live(waiter.owner);
         this.identityWaiters.delete(id);
         if (!live) {
-          // An ended call keeps its timeout or shutdown result.
           if (message.type === 'identity_grant') {
             this.post({
               type: 'identity_grant_declined',
@@ -612,7 +604,6 @@ class StoreWorker {
         ...(opened ? { opened } : {}),
       });
     } catch {
-      // A write can already be committed when its reply fails to post.
       const reason = write ? 'STORE_OUTCOME_UNKNOWN' : 'INTERNAL';
       this.refuse(id, new SqliteStoreError(reason), opened);
     }
@@ -678,7 +669,6 @@ class StoreWorker {
   private async reportStats(id: number): Promise<void> {
     try {
       const activeCalls = this.active === undefined ? 0 : 1;
-      // A close id is pending only after close, when stats are refused.
       const queuedCalls = this.pending.size - activeCalls;
       const stats: SqliteStoreStats = {
         ...this.bufferStats(),
@@ -721,7 +711,6 @@ class StoreWorker {
     } finally {
       if (database !== undefined) {
         const { connection } = database;
-        // A protected handle refuses every read after one failed trust check.
         const retired = connection.readOnly
           ? failure instanceof SqliteStoreError &&
             failure.reason === 'STORE_UNAVAILABLE'
@@ -794,7 +783,6 @@ class StoreWorker {
           readOnlyReason: 'newer_schema',
         });
       }
-      // The protected read awaits trust checks, so a retire can arrive meanwhile.
       const value = await connection.read(request.method, request.args, () =>
         this.requireLive(call),
       );
@@ -1299,7 +1287,6 @@ class StoreWorker {
       takeIdentityGrant: (file, facts): Promise<void> =>
         this.takeIdentityGrant(call, ref, file, facts),
     }).catch((error: unknown): never => {
-      // Open kept a protected handle it could not close. Refuse this key.
       if (isOwnershipUncertain(error)) this.quarantined.add(ref.key);
       if (
         carried &&
@@ -1342,7 +1329,6 @@ class StoreWorker {
         };
         batch.token = token;
       }
-      // Close can arrive during any awaited part of the connection open.
       this.requireLive(call);
       if (!connection.readOnly) {
         this.checkpoint(connection.db);
@@ -1548,9 +1534,7 @@ class StoreWorker {
       ) {
         delay = 0;
       }
-    } catch {
-      // Pruning is best effort. The next interval or open tries again.
-    }
+    } catch {}
     this.schedulePrune(database, delay);
   }
 
@@ -1613,7 +1597,6 @@ class StoreWorker {
     try {
       await connection.close();
     } catch {
-      // A failed close leaves ownership uncertain. Refuse this key's opens.
       this.quarantined.add(key);
     }
   }

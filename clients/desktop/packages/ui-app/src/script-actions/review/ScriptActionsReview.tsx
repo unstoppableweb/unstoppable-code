@@ -22,14 +22,15 @@ import { useScriptActions } from '@canopy/app-state/script-actions';
 import {
   Stack,
   Button,
-  Checkbox,
+  ChoiceField,
+  ChoiceList,
   DelayedLoadingPlaceholder,
   Disclosure,
   ErrorBanner,
   LoadingSpinner,
   Notice,
-  SettingsRowsSubRow,
-  ToggleSwitch,
+  OverlayScrollArea,
+  ToggleSwitchField,
   EmptyStateRow,
   StatusLabel,
   Heading,
@@ -62,21 +63,11 @@ import {
 } from './shortcut-validation';
 import { Surface } from '@canopy/ui-shared/components';
 
-/** Host-supplied, platform-dependent parts of the review. */
 export interface ScriptActionsReviewHostProps {
-  /** Platform whose keys the shortcut recorder reads and displays. */
   readonly shortcutPlatform: ShortcutPlatform;
-  /**
-   * Platforms a shortcut must be valid on. Defaults to `shortcutPlatform`.
-   * A host that cannot tell which desktop executes the shortcut passes every
-   * platform so validation is the strictest union.
-   */
   readonly shortcutValidationPlatforms?: readonly ShortcutPlatform[];
-  /** Host chords beyond the shared desktop command table. */
   readonly reservedShortcuts?: readonly ReservedScriptShortcut[];
-  /** Explains where shortcut and pin preferences apply, when not here. */
   readonly preferencesNote?: string;
-  /** Host display names for a project's repository IDs. */
   readonly resolveRepositoryName?: (
     projectId: string,
     repoId: string,
@@ -86,9 +77,7 @@ export interface ScriptActionsReviewHostProps {
 export interface ScriptActionsReviewProps extends ScriptActionsReviewHostProps {
   readonly projectId: string;
   readonly worktreeId: string;
-  /** `dialog` scrolls the body and pins the review actions to the bottom. */
   readonly layout?: 'inline' | 'dialog';
-  /** Opening the review dialog asks for a fresh scan. */
   readonly rescanOnMount?: boolean;
 }
 
@@ -138,18 +127,9 @@ const DECISION_COPY: Record<
   dismiss: { done: 'Dismissed', verb: 'dismiss' },
 };
 
-/**
- * Review for repository scripts and personal shell aliases (CAN-2050):
- * approve or dismiss detected entries, edit shortcut and pin preferences for
- * approved ones, restore dismissed ones, and opt in to shell alias scanning.
- * Hosts supply state through `useScriptActions` and gate it with
- * `CanopyCapabilities.scriptActions`; without it the review renders a notice
- * and makes no client calls.
- */
 export function ScriptActionsReview(
   props: ScriptActionsReviewProps,
 ): JSX.Element {
-  // A new target starts with a clean selection and fresh row state.
   return (
     <ScriptActionsReviewBody
       key={JSON.stringify([props.projectId, props.worktreeId])}
@@ -208,8 +188,6 @@ function ScriptActionsReviewBody({
   const [selectionState, setSelection] = useState<ScriptReviewSelection>(
     () => new Map(),
   );
-  // Every snapshot change drops selections whose row vanished or changed. The
-  // render-time pass keeps a stale row out before the effect lands.
   useEffect(() => {
     setSelection((previous) => {
       const next = reconcileScriptSelection(previous, pending);
@@ -386,34 +364,31 @@ function ScriptActionsReviewBody({
     );
 
   const header = (
-    <div className="flex flex-wrap items-start justify-between gap-3">
-      <Stack gap="tight" className="min-w-0 flex-1">
-        {layout === 'inline' ? (
-          <Heading level={3} variant="title">
-            Detected scripts
-          </Heading>
-        ) : null}
-        <p className="text-xs fg-secondary">
-          Scripts found in this worktree and your personal aliases. Only
-          approved scripts can run, and they run in a terminal, never through
-          the agent.
-        </p>
-      </Stack>
-      <Button
-        size="compact"
-        variant="secondary"
-        disabled={rescanning}
-        onClick={runRescan}
-        data-testid="script-actions-rescan"
-      >
-        {rescanning ? <LoadingSpinner decorative /> : null}
-        {rescanning ? 'Rescanning…' : 'Rescan'}
-      </Button>
-    </div>
+    <Stack gap="tight">
+      {layout === 'inline' ? (
+        <Heading level={3} variant="title">
+          Detected scripts
+        </Heading>
+      ) : null}
+      <p className="text-xs text-pretty fg-secondary">
+        Scripts found in this worktree and your personal aliases. Only approved
+        scripts can run, and they run in a terminal, never through the agent.
+      </p>
+    </Stack>
+  );
+  const rescanButton = (
+    <Button
+      variant="link"
+      touchArea="expanded"
+      disabled={rescanning}
+      onClick={runRescan}
+      data-testid="script-actions-rescan"
+    >
+      {rescanning ? 'Rescanning…' : 'Rescan'}
+    </Button>
   );
 
   const loadError = scripts.error;
-  // Recording only: the banner's copy stays the legacy string.
   const errorCodeProp =
     scripts.appError === null
       ? {}
@@ -445,6 +420,7 @@ function ScriptActionsReviewBody({
               disabled={false}
               onSelectionChange={noop}
               renderPreferences={(): null => null}
+              renderRowError={(): null => null}
             />
           </Skeleton>
         </DelayedLoadingPlaceholder>
@@ -479,51 +455,56 @@ function ScriptActionsReviewBody({
           selection={selection}
           disabled={saving !== null}
           onSelectionChange={setSelection}
-          renderPreferences={(action) => (
-            <div className="flex shrink-0 flex-col items-end gap-2">
-              {action.shortcut ? (
-                <Button
-                  size="compact"
-                  variant="secondary"
-                  disabled={rowBusy[action.id] || saving !== null}
-                  data-testid="script-actions-clear-shortcut"
-                  onClick={() =>
-                    runRowWrite(
-                      action.id,
-                      () => scripts.setShortcut(action.id, null),
-                      "Couldn't clear the shortcut.",
-                    )
-                  }
-                >
-                  Clear shortcut
-                </Button>
-              ) : null}
-              {action.pinned ? (
-                <Button
-                  size="compact"
-                  variant="secondary"
-                  disabled={rowBusy[action.id] || saving !== null}
-                  data-testid="script-actions-clear-pin"
-                  onClick={() =>
-                    runRowWrite(
-                      action.id,
-                      () => scripts.setPinned(action.id, false),
-                      "Couldn't clear the pin.",
-                    )
-                  }
-                >
-                  Unpin
-                </Button>
-              ) : null}
-              {rowErrors[action.id] ? (
-                <ErrorBanner
-                  errorSource="script-action-apply-review"
-                  className=""
-                  error={rowErrors[action.id]}
-                />
-              ) : null}
-            </div>
-          )}
+          action={rescanButton}
+          renderRowError={(action) =>
+            rowErrors[action.id] ? (
+              <ErrorBanner
+                errorSource="script-action-apply-review"
+                className=""
+                error={rowErrors[action.id]}
+              />
+            ) : null
+          }
+          renderPreferences={(action) =>
+            !action.shortcut && !action.pinned ? null : (
+              <div className="flex flex-wrap gap-2">
+                {action.shortcut ? (
+                  <Button
+                    size="compact"
+                    variant="secondary"
+                    disabled={rowBusy[action.id] || saving !== null}
+                    data-testid="script-actions-clear-shortcut"
+                    onClick={() =>
+                      runRowWrite(
+                        action.id,
+                        () => scripts.setShortcut(action.id, null),
+                        "Couldn't clear the shortcut.",
+                      )
+                    }
+                  >
+                    Clear shortcut
+                  </Button>
+                ) : null}
+                {action.pinned ? (
+                  <Button
+                    size="compact"
+                    variant="secondary"
+                    disabled={rowBusy[action.id] || saving !== null}
+                    data-testid="script-actions-clear-pin"
+                    onClick={() =>
+                      runRowWrite(
+                        action.id,
+                        () => scripts.setPinned(action.id, false),
+                        "Couldn't clear the pin.",
+                      )
+                    }
+                  >
+                    Unpin
+                  </Button>
+                ) : null}
+              </div>
+            )
+          }
         />
         <ApprovedSection
           groups={approvedGroups}
@@ -622,14 +603,18 @@ function ScriptActionsReviewBody({
         className="flex min-h-0 flex-1 flex-col"
         data-testid="script-actions-review"
       >
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-6 grid grid-cols-1 content-start gap-4">
+        <OverlayScrollArea
+          className="flex-1"
+          viewportClassName="overscroll-contain"
+          contentClassName={`grid grid-cols-1 content-start gap-4 px-6 pt-1 ${footer ? 'pb-1' : 'pb-6'}`}
+          thumbEndInset={0}
+          edgeFadeSize={16}
+        >
           {header}
           {body}
-        </div>
+        </OverlayScrollArea>
         {footer ? (
-          <Surface variant="section" boundary="top" padding="dialog-footer">
-            {footer}
-          </Surface>
+          <div className="shrink-0 px-6 pt-4 pb-6">{footer}</div>
         ) : null}
       </div>
     );
@@ -667,7 +652,6 @@ function sampleScript(id: string, name: string, command: string): ScriptAction {
   };
 }
 
-/** Plain scripts the loading skeleton measures, under Needs review. */
 const SAMPLE_PENDING: readonly ScriptAction[] = [
   sampleScript('script-actions-skeleton-1', 'test', 'pnpm test'),
   sampleScript('script-actions-skeleton-2', 'build', 'pnpm build'),
@@ -726,46 +710,69 @@ function ScanStatusLine({
   );
 }
 
-function ScriptDetails({
+function ScriptName({
   action,
   nameId,
-  commandId,
 }: {
   readonly action: ScriptAction;
   readonly nameId?: string;
-  readonly commandId?: string;
 }): JSX.Element {
   return (
-    <Stack gap="tight" className="min-w-0 flex-1">
-      <p className="flex flex-wrap items-baseline gap-x-2 text-s">
-        <span
-          id={nameId}
-          className={`font-medium fg-primary ${REPLAY_MASK_CLASS}`}
-        >
-          {action.name}
-        </span>
-        {action.kind === 'tracked' ? (
-          <span className="text-xs fg-tertiary">From project settings</span>
-        ) : null}
-      </p>
-      <Surface variant="subtle" corner="8" className="overflow-hidden">
-        <CodeBlock
-          id={commandId}
-          variant="command-preview"
-          size="xs"
-          wrap="all"
-          tone="secondary"
-          replay="block"
-          className="max-h-24"
-          data-testid="script-actions-command"
-        >
-          {action.command}
-        </CodeBlock>
-      </Surface>
-      <p className={`text-xs fg-tertiary ${REPLAY_BLOCK_CLASS}`}>
+    <span className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-s">
+      <span
+        id={nameId}
+        className={`min-w-0 font-medium wrap-anywhere fg-primary ${REPLAY_MASK_CLASS}`}
+      >
+        {action.name}
+      </span>
+      <span
+        className={`min-w-0 text-xs wrap-anywhere fg-tertiary ${REPLAY_BLOCK_CLASS}`}
+      >
         {scriptSourceLabel(action)}
-      </p>
-    </Stack>
+      </span>
+      {action.kind === 'tracked' ? (
+        <span className="text-xs fg-tertiary">From project settings</span>
+      ) : null}
+    </span>
+  );
+}
+
+function ScriptCommand({
+  action,
+  commandId,
+  scroll = true,
+}: {
+  readonly action: ScriptAction;
+  readonly commandId?: string;
+  readonly scroll?: boolean;
+}): JSX.Element {
+  return (
+    <CodeBlock
+      id={commandId}
+      variant="bare"
+      size="xs"
+      wrap="all"
+      tone="secondary"
+      replay="block"
+      overflow={scroll ? 'auto' : 'visible'}
+      className={scroll ? 'max-h-24' : ''}
+      data-testid="script-actions-command"
+    >
+      {action.command}
+    </CodeBlock>
+  );
+}
+
+function ScriptDetails({
+  action,
+}: {
+  readonly action: ScriptAction;
+}): JSX.Element {
+  return (
+    <div className="flex min-w-0 flex-1 flex-col">
+      <ScriptName action={action} />
+      <ScriptCommand action={action} />
+    </div>
   );
 }
 
@@ -776,6 +783,8 @@ function PendingSection({
   disabled,
   onSelectionChange,
   renderPreferences,
+  renderRowError,
+  action,
 }: {
   readonly groups: ReturnType<typeof groupScriptActions>;
   readonly pending: readonly ScriptAction[];
@@ -783,6 +792,8 @@ function PendingSection({
   readonly disabled: boolean;
   readonly onSelectionChange: (next: ScriptReviewSelection) => void;
   readonly renderPreferences: (action: ScriptAction) => ReactNode;
+  readonly renderRowError: (action: ScriptAction) => ReactNode;
+  readonly action?: ReactNode;
 }): JSX.Element {
   const headingId = useId();
   return (
@@ -792,8 +803,10 @@ function PendingSection({
       aria-labelledby={headingId}
       data-testid="script-actions-pending"
     >
-      <div className="flex items-center gap-3">
-        {pending.length > 0 ? (
+      <div
+        className={`flex items-center gap-3 ${groups.length > 1 ? 'pl-3' : ''}`}
+      >
+        {groups.length > 1 ? (
           <SelectionCheckbox
             state={selectAllState(selection, pending)}
             label="Select all scripts that need review"
@@ -810,6 +823,7 @@ function PendingSection({
             <span className="pl-1 fg-tertiary">{pending.length}</span>
           ) : null}
         </Heading>
+        {action ? <span className="ml-auto flex text-xs">{action}</span> : null}
       </div>
       {pending.length === 0 ? (
         <p
@@ -827,6 +841,7 @@ function PendingSection({
             disabled={disabled}
             onSelectionChange={onSelectionChange}
             renderPreferences={renderPreferences}
+            renderRowError={renderRowError}
           />
         ))
       )}
@@ -840,12 +855,14 @@ function PendingGroup({
   disabled,
   onSelectionChange,
   renderPreferences,
+  renderRowError,
 }: {
   readonly group: ReturnType<typeof groupScriptActions>[number];
   readonly selection: ScriptReviewSelection;
   readonly disabled: boolean;
   readonly onSelectionChange: (next: ScriptReviewSelection) => void;
   readonly renderPreferences: (action: ScriptAction) => ReactNode;
+  readonly renderRowError: (action: ScriptAction) => ReactNode;
 }): JSX.Element {
   const labelId = useId();
   return (
@@ -872,26 +889,25 @@ function PendingGroup({
           {group.label}
         </span>
       </div>
-      <Surface variant="outline">
-        <ul className="divide-y">
-          {group.actions.map((action) => (
-            <PendingRow
-              key={action.id}
-              action={action}
-              preferences={renderPreferences(action)}
-              checked={selection.get(action.id) === action.revision}
-              disabled={disabled}
-              onToggle={(): void => {
-                const next = new Map(selection);
-                if (next.get(action.id) === action.revision)
-                  next.delete(action.id);
-                else next.set(action.id, action.revision);
-                onSelectionChange(next);
-              }}
-            />
-          ))}
-        </ul>
-      </Surface>
+      <ChoiceList aria-label="Scripts that need review">
+        {group.actions.map((action) => (
+          <PendingRow
+            key={action.id}
+            action={action}
+            preferences={renderPreferences(action)}
+            error={renderRowError(action)}
+            checked={selection.get(action.id) === action.revision}
+            disabled={disabled}
+            onToggle={(): void => {
+              const next = new Map(selection);
+              if (next.get(action.id) === action.revision)
+                next.delete(action.id);
+              else next.set(action.id, action.revision);
+              onSelectionChange(next);
+            }}
+          />
+        ))}
+      </ChoiceList>
     </Stack>
   );
 }
@@ -902,33 +918,45 @@ function PendingRow({
   disabled,
   onToggle,
   preferences,
+  error,
 }: {
   readonly action: ScriptAction;
   readonly checked: boolean;
   readonly disabled: boolean;
   readonly onToggle: () => void;
   readonly preferences: ReactNode;
+  readonly error: ReactNode;
 }): JSX.Element {
   const nameId = useId();
   const commandId = useId();
-  return (
-    <li
-      className="flex items-start gap-3 p-3"
-      data-testid="script-actions-pending-row"
+  const row = (
+    <ChoiceField
+      layout="row"
+      label={<ScriptName action={action} nameId={nameId} />}
+      description={
+        <ScriptCommand action={action} commandId={commandId} scroll={false} />
+      }
+      checked={checked}
+      disabled={disabled}
+      aria-labelledby={nameId}
+      aria-describedby={commandId}
+      onChange={onToggle}
+      data-testid="script-actions-row-select"
       data-script-name={action.name}
-    >
-      <Checkbox
-        className="mt-0.5"
-        checked={checked}
-        disabled={disabled}
-        aria-labelledby={nameId}
-        aria-describedby={commandId}
-        onChange={onToggle}
-        data-testid="script-actions-row-select"
-      />
-      <ScriptDetails action={action} nameId={nameId} commandId={commandId} />
-      {preferences}
-    </li>
+    />
+  );
+  if (!preferences && !error) return row;
+  return (
+    <div className="flex flex-col">
+      {row}
+      <div
+        className="flex flex-col gap-2 pr-3 pb-2 pl-10"
+        data-testid="script-actions-row-extras"
+      >
+        {preferences}
+        {error}
+      </div>
+    </div>
   );
 }
 
@@ -978,7 +1006,7 @@ function ApprovedSection({
           title="No approved scripts yet."
         />
       ) : (
-        groups.map((group, groupIndex) => (
+        groups.map((group) => (
           <Stack gap="tight" key={group.key}>
             <p
               className={`pl-3 text-xs font-medium fg-tertiary ${REPLAY_MASK_CLASS}`}
@@ -987,7 +1015,7 @@ function ApprovedSection({
             </p>
             <Surface variant="outline">
               <ul className="divide-y">
-                {group.actions.map((action, index) => (
+                {group.actions.map((action) => (
                   <li
                     key={action.id}
                     className="p-3 flex flex-col gap-2"
@@ -1014,7 +1042,7 @@ function ApprovedSection({
                         {action.unavailableReason}
                       </p>
                     ) : null}
-                    <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
                       <ShortcutRecorderField
                         value={action.shortcut}
                         platform={shortcutPlatform}
@@ -1026,20 +1054,13 @@ function ApprovedSection({
                         disabled={busy[action.id] === true}
                         testId="script-actions-shortcut"
                       />
-                      {/* The caption labels the switch, so a click on it flips it. */}
-                      <SettingsRowsSubRow
-                        label="Pin to header"
-                        htmlFor={`${headingId}-pin-${groupIndex}-${index}`}
-                        control={
-                          <ToggleSwitch
-                            id={`${headingId}-pin-${groupIndex}-${index}`}
-                            checked={action.pinned}
-                            disabled={busy[action.id] === true}
-                            label={`Pin ${action.name} to the header`}
-                            onChange={(next): void => onPin(action, next)}
-                            dataTestId="script-actions-pin"
-                          />
-                        }
+                      <ToggleSwitchField
+                        caption="Pin to header"
+                        checked={action.pinned}
+                        disabled={busy[action.id] === true}
+                        label={`Pin ${action.name} to the header`}
+                        onChange={(next): void => onPin(action, next)}
+                        dataTestId="script-actions-pin"
                       />
                     </div>
                     {action.shortcutConflict ? (
@@ -1184,9 +1205,7 @@ function ReviewFooter({
       {feedback !== null ? <FeedbackLine feedback={feedback} /> : null}
       <div className="flex flex-wrap items-center justify-end gap-2">
         <span className="mr-auto text-xs fg-tertiary" aria-live="polite">
-          {selectedCount === 0
-            ? 'Select scripts to review'
-            : `${scriptCountLabel(selectedCount)} selected`}
+          {selectedCount === 0 ? '' : `${selectedCount} selected`}
         </span>
         <Button
           size="compact"

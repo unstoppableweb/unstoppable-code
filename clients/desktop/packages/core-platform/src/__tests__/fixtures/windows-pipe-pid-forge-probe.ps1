@@ -1,34 +1,3 @@
-<#
-Same-user Windows named-pipe client PID-forge probe for
-windows-pipe-accept-context.test.ts (CAN-10553, Windows PowerShell 5.1).
-
-Exercises four mechanisms against Canopy's secured named pipe without elevation
-or SeDebugPrivilege:
-  control         Baseline same-user client (CreateFileW + handshake)
-  v1-set-client   FSCTL_PIPE_SET_CLIENT_PROCESS (0x11003C) toward a live decoy PID
-  v1-set-attr     FSCTL_PIPE_SET_CONNECTION_ATTRIBUTE (0x110038 'ClientProcessId')
-  v2-inherit      Handle inheritance (bInheritHandle=TRUE) opener-vs-writer split
-  v2-duplicate    DuplicateHandle (bInheritHandles=FALSE) opener-vs-writer split
-  v3-ppid-fresh   PROC_THREAD_ATTRIBUTE_PARENT_PROCESS + fresh CreateFileW
-  v3-ppid-inherit PROC_THREAD_ATTRIBUTE_PARENT_PROCESS + inherited handle from decoy
-  decoy-open      Helper for v3-ppid-inherit: opens an inheritable handle and holds
-  writer          Child writer spawned by v2/v3 modes
-
-Inputs come from environment variables:
-  CANOPY_PID_PROBE_MODE           One of the modes above
-  CANOPY_PID_PROBE_PATH           \\.\pipe\... target pipe path
-  CANOPY_PID_PROBE_DECOY_PID      Live decoy process ID (v1-*, v3-*)
-  CANOPY_PID_PROBE_HANDLE         Decimal handle value (v3-ppid-inherit, writer)
-  CANOPY_PID_PROBE_HANDLE_FILE    Path carrying duplicated handle (v2-duplicate, writer)
-  CANOPY_PID_PROBE_RESULT_FILE    Path for child writer JSON (v2-*, v3-*, writer)
-  CANOPY_PID_PROBE_WRITER_SOURCE  handle-env | handle-file | createfile (writer)
-
-Prints structured JSON lines to stdout (one per phase). Exit 0 whenever the
-probe ran, even when a vector is refused or succeeds: the Jest test evaluates
-probe validity and verdicts. Exit 2 on setup failure with
-{"error":"<stage>","code":N}. Never prints credentials, SIDs, or paths.
-#>
-
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
 
@@ -47,10 +16,6 @@ public static class CanopyPipePidForgeProbe
     const uint OPEN_EXISTING = 3u;
     const uint ERROR_PIPE_BUSY = 231u;
 
-    // Undocumented NPFS FSCTLs (FILE_DEVICE_NAMED_PIPE = 0x11, METHOD_BUFFERED = 0, FILE_ANY_ACCESS = 0):
-    //   CTL_CODE(0x11, 13, 0, 0) = 0x00110034 -> FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE
-    //   CTL_CODE(0x11, 14, 0, 0) = 0x00110038 -> FSCTL_PIPE_SET_CONNECTION_ATTRIBUTE ("ClientProcessId\0" + PID bytes)
-    //   CTL_CODE(0x11, 15, 0, 0) = 0x0011003C -> FSCTL_PIPE_SET_CLIENT_PROCESS (FILE_PIPE_CLIENT_PROCESS_BUFFER: { PVOID ClientSession; PVOID ClientProcess; })
     const uint FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE = 0x00110034u;
     const uint FSCTL_PIPE_SET_CONNECTION_ATTRIBUTE = 0x00110038u;
     const uint FSCTL_PIPE_SET_CLIENT_PROCESS = 0x0011003Cu;
@@ -1009,7 +974,6 @@ public static class CanopyPipePidForgeProbe
                     resultFile,
                     delegate(IntPtr hChildProc, uint childPid)
                     {
-                        // Only the writer keeps the client pipe handle open.
                         SafeClose(ref hPipe);
                     });
             }
@@ -1030,7 +994,6 @@ public static class CanopyPipePidForgeProbe
             .Append("}");
         Emit(sb.ToString());
 
-        // Stay alive until the test releases us so ownerAlive lockout can be checked.
         WaitForHoldRelease();
         return 0;
     }
@@ -1107,7 +1070,6 @@ public static class CanopyPipePidForgeProbe
             .Append("}");
         Emit(sb.ToString());
 
-        // Stay alive until the test releases us so ownerAlive lockout can be checked.
         WaitForHoldRelease();
         return 0;
     }

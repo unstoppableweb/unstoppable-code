@@ -1,10 +1,6 @@
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 
-// The hashing worker is a separately bundled thread-worker entry
-// (`runtime-hash-worker.ts`, registered in scripts/lib/utility-worker-entries.mjs
-// and built by electron.vite.config.ts next to the main bundle). Paths are
-// data, never code.
 const HASH_WORKER = join(__dirname, 'cursor-runtime-hash-worker.js');
 
 interface HashRequest {
@@ -15,8 +11,6 @@ interface HashRequest {
   executables?: readonly string[];
 }
 
-// One verifier at a time bounds CPU/disk pressure across concurrent chats.
-// Cancelled queued requests return immediately and never launch a worker.
 let pending: Promise<void> = Promise.resolve();
 export async function hashCursorRuntime(
   request: HashRequest,
@@ -76,9 +70,6 @@ async function runWorker(
         );
       signal.addEventListener('abort', cancel, { once: true });
       if (signal.aborted) cancel();
-      // A full-tree fingerprint hashes the whole ~584 MB runtime; give it a
-      // larger budget than a single-file digest so a slow disk is not reported
-      // as a damaged installation.
       timer = setTimeout(
         () => reject(new Error('Cursor verification timed out.')),
         request.kind === 'directory' ? 180_000 : 60_000,
@@ -96,7 +87,6 @@ async function runWorker(
   } finally {
     clearTimeout(timer);
     signal.removeEventListener('abort', cancel);
-    // Stop, timeout, worker error, and success all drain the owned worker.
     await worker.terminate();
   }
 }

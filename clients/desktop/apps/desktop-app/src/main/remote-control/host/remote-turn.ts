@@ -1,25 +1,38 @@
+import { readChatTurnRemote } from '../../canopy-runtime/daemon-chat-turn-origin-route';
 import { isTerminalRemotePending } from './terminal-input-origin';
 
-/**
- * Whether a chat's running turn is another computer's, so it may not use
- * this computer's host-only actions (CAN-8335). The turn's own inputs decide,
- * from the saved transcript (`ChatStateService.turnHasRemoteInput`), so a
- * later send from this computer never makes a remote turn read local, and a
- * restart keeps the answer. A Claude terminal's prompt is decided as the
- * terminal submits it, from who wrote its input; a remote decision that
- * failed to commit still reads remote. A failed read refuses.
- */
-export async function isRemoteTurn(chat: {
-  projectId: string;
-  worktreeId: string;
-  chatId: string;
-}): Promise<boolean> {
-  if (isTerminalRemotePending(chat.chatId)) return true;
+export async function readTurnOrigin(
+  chat: { projectId: string; worktreeId: string; chatId: string },
+  signal?: AbortSignal,
+): Promise<'local' | 'remote' | 'unknown'> {
+  if (isTerminalRemotePending(chat)) return 'remote';
+  let remote: unknown;
   try {
-    const { getChatStateService } =
-      await import('../../services/chat-state-service');
-    return await getChatStateService().turnHasRemoteInput(chat);
+    const { localMainHostedTurn, mainKnowsRemoteInput } =
+      await import('../../canopy-runtime/daemon-chat-provider-event-route');
+    if (mainKnowsRemoteInput(chat)) return 'remote';
+    const local = localMainHostedTurn(chat);
+    remote = await readChatTurnRemote(
+      chat,
+      async () => {
+        const { getChatStateService } =
+          await import('../../services/chat-state-access');
+        return getChatStateService().turnHasRemoteInput(chat);
+      },
+      signal,
+      () => local !== undefined && localMainHostedTurn(chat) === local,
+    );
+    if (mainKnowsRemoteInput(chat)) return 'remote';
   } catch {
-    return true;
+    return 'unknown';
   }
+  if (remote === true || isTerminalRemotePending(chat)) return 'remote';
+  return remote === false ? 'local' : 'unknown';
+}
+
+export async function isRemoteTurn(
+  chat: { projectId: string; worktreeId: string; chatId: string },
+  signal?: AbortSignal,
+): Promise<boolean> {
+  return (await readTurnOrigin(chat, signal)) !== 'local';
 }

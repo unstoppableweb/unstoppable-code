@@ -41,7 +41,6 @@ const ALLOWED_KEYWORDS = new Set([
   'allOf',
 ]);
 
-/** Wire-aligned 256 KiB UTF-8 JSON schema for `ReportStructuredResult`. */
 export const CLAUDE_WORKER_STRUCTURED_RESULT_JSON_SCHEMA =
   canopyJsonValueSchemaWithin(WORKER_AGENT_CLAUDE_WORKER_RESULT_MAX_TEXT);
 
@@ -160,8 +159,6 @@ function isValidSubschema(
   if (typeof candidate === 'boolean') return !isRoot;
   if (!isPlainObject(candidate)) return false;
 
-  // MCP `tools/list` (`ToolSchema.shape.inputSchema`) requires root `type: "object"`
-  // and plain-object entries directly under root `properties` (never booleans).
   if (isRoot && candidate.type !== 'object') return false;
 
   for (const key in candidate) {
@@ -259,7 +256,6 @@ function isValidSubschema(
   return true;
 }
 
-/** Checks that `candidate` is an MCP-advertisable closed-dialect root schema. */
 export function isValidStructuredOutputRootSchema(
   candidate: unknown,
 ): candidate is Record<string, unknown> {
@@ -272,7 +268,6 @@ export function isValidStructuredOutputRootSchema(
   );
 }
 
-/** Parses and validates a JSON-encoded structured output root schema. */
 export function parseStructuredOutputSchema(
   jsonText: string,
 ): Record<string, unknown> | null {
@@ -502,7 +497,6 @@ function validateNode(
           if (!res.ok) return res;
         }
       } else if (schema.additionalProperties === false) {
-        // Redact payload-defined key names so retry errors never leak them.
         return {
           ok: false,
           error: `${path}.<property>: additional property is not allowed`,
@@ -567,7 +561,6 @@ function validateNode(
   return { ok: true };
 }
 
-/** Validates a value against a validated structured output root schema. */
 export function validateStructuredOutputValue(
   schema: Record<string, unknown>,
   value: unknown,
@@ -597,10 +590,6 @@ export function validateStructuredOutputValue(
   return res.ok ? { ok: true } : { ok: false, error: res.error };
 }
 
-/**
- * Validates a `ReportStructuredResult` payload against the 256 KiB wire JSON
- * limit BEFORE walking schema branches, then checks the staged root schema.
- */
 export function validateStructuredOutputReport(
   schema: Record<string, unknown>,
   payload: unknown,

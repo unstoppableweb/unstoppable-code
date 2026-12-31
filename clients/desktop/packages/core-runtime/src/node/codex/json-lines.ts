@@ -7,7 +7,6 @@ interface PendingInput {
   final: boolean;
 }
 
-/** A frame grew past the `maxFrameChars` its stream was created with. */
 export class JsonLineFrameTooLongError extends Error {
   constructor(maxFrameChars: number) {
     super(`A JSONL frame is longer than ${maxFrameChars} characters.`);
@@ -38,9 +37,6 @@ class JsonLineTransform extends Transform {
   }
 
   override _read(size: number): void {
-    // The previous transform callback remains pending after readable push()
-    // reaches its high-water mark. Resume parsing only when a reader asks for
-    // more, so one input chunk cannot become a second unbounded frame queue.
     const pending = this.pending;
     if (pending) {
       this.pending = null;
@@ -57,9 +53,6 @@ class JsonLineTransform extends Transform {
     this.fragmentChars = 0;
     const pending = this.pending;
     this.pending = null;
-    // Destroying while readable pressure holds a transform must settle the
-    // producer's write callback; otherwise a canceled rollout read can leave
-    // its upstream writer waiting forever.
     pending?.callback(error ?? new Error('JSONL parser destroyed'));
     super._destroy(error, callback);
   }
@@ -87,8 +80,6 @@ class JsonLineTransform extends Transform {
       }
     }
     if (start < text.length) {
-      // Checked before the fragment is kept, so an over-long frame is never
-      // buffered in full.
       if (this.fragmentChars + text.length - start > this.maxFrameChars) {
         this.refuseFrame(callback);
         return;
@@ -111,13 +102,6 @@ class JsonLineTransform extends Transform {
   }
 }
 
-/**
- * JSONL frames end at LF bytes, not Unicode line/paragraph separators. Node's
- * readline also splits U+2028/U+2029, which are legal inside JSON strings.
- * Keep partial frames as fragments so large resume histories are copied once.
- * With `maxFrameChars`, a frame longer than that fails the stream with
- * {@link JsonLineFrameTooLongError} before it is buffered in full.
- */
 export function createJsonLineStream(
   input: Readable,
   options: { maxFrameChars?: number } = {},

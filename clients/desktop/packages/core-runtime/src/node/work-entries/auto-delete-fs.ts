@@ -19,7 +19,6 @@ export const AUTO_DELETE_FS_ERROR_CODES = {
 const CAP = AUTO_DELETE_MAX_HANDLED_MERGES;
 const E = AUTO_DELETE_FS_ERROR_CODES;
 type FsCode = (typeof E)[keyof typeof E] | typeof CANOPY_OUTCOME_UNKNOWN_CODE;
-// Bounds a stored arms or archive file before it is read into memory.
 export const AUTO_DELETE_MAX_READ_BYTES = 256 * 1024 * 1024;
 const UTC_RE =
   /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?Z$/;
@@ -47,7 +46,6 @@ export type AutoDeleteFsDeps = {
   readonly canonicalDataRoot?: string;
   readonly platform: string | null;
   readonly openDirectory?: (d: string, fl: 'r+' | number) => Promise<DirH>;
-  /** Test seam: wraps `lstat` on each confinement path segment. */
   readonly confinementLstat?: (p: string) => Promise<Stats>;
   readonly renameFile?: (a: string, b: string) => Promise<void>;
   readonly sleep?: (ms: number) => Promise<void>;
@@ -133,9 +131,7 @@ export function createAutoDeleteFs(deps: AutoDeleteFsDeps): AutoDeleteFs {
     const r = realpathSync(pinRoot ?? root);
     const s = !pinRoot || r === pinRoot ? lstatSync(r, { bigint: true }) : null;
     if (s?.isDirectory() && !s.isSymbolicLink()) [pinRoot, pinId] = [r, s];
-  } catch {
-    /* root may be created on first write */
-  }
+  } catch {}
   const assertConfined: Fs['assertConfined'] = async (p, exp) => {
     const target = resolve(p);
     const rel = relative(root, target);
@@ -164,7 +160,7 @@ export function createAutoDeleteFs(deps: AutoDeleteFsDeps): AutoDeleteFs {
     if (exp != null && !sameId(pid, exp)) throw deny();
     return pid;
   };
-  const readConfinedUtf8: Fs['readConfinedUtf8'] = async (p) => {
+  const readOnce = async (p: string): Promise<string | null | undefined> => {
     const file = resolve(p);
     const parent = await assertConfined(file);
     const fh = await open(file, RD).catch((e: unknown) => {
@@ -180,11 +176,18 @@ export function createAutoDeleteFs(deps: AutoDeleteFsDeps): AutoDeleteFs {
       const text = await fh.readFile({ encoding: 'utf8' });
       await assertConfined(file, parent);
       const a = await lstat(file, { bigint: true });
-      if (a.isSymbolicLink() || !a.isFile() || !sameId(a, s)) throw deny();
-      return text;
+      if (a.isSymbolicLink() || !a.isFile()) throw deny();
+      return sameId(a, s) ? text : undefined;
     } finally {
       await fh.close().catch(() => undefined);
     }
+  };
+  const readConfinedUtf8: Fs['readConfinedUtf8'] = async (p) => {
+    const first = await readOnce(p);
+    if (first !== undefined) return first;
+    const second = await readOnce(p);
+    if (typeof second !== 'string') throw deny();
+    return second;
   };
   const writeAtomically: Fs['writeAtomically'] = async (p, t, e = {}) => {
     const file = resolve(p);
@@ -241,8 +244,6 @@ export function createAutoDeleteFs(deps: AutoDeleteFsDeps): AutoDeleteFs {
         await h.close();
       }
     } catch (x) {
-      // The file is already installed: a failed directory sync or close leaves
-      // its durability unknown, so report outcomeUnknown, not a raw fs error.
       if (stage === 2)
         throw new CanopyOperationError(
           {

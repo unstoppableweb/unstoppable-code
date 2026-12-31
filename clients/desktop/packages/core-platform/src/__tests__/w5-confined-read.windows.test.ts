@@ -32,47 +32,26 @@ import {
   type WindowsConfinedFs,
 } from '../windows-confined-fs';
 
-// Native Windows evidence for handle-confined W5 capture reads (CAN-5202).
-// Off Windows nothing runs. On Windows the suite builds the owned-child addon
-// unless CANOPY_OWNED_CHILD_ADDON names a prebuilt one, which
-// CANOPY_OWNED_CHILD_ACCEPTANCE=1 requires. Symlink cases need Developer Mode
-// (or the symlink privilege); junctions need none. Every race writes
-// `[confined-read evidence]` lines to stderr.
-
 const windows = process.platform === 'win32';
 const windowsDescribe = windows ? describe : describe.skip;
 const acceptance = process.env.CANOPY_OWNED_CHILD_ACCEPTANCE === '1';
 const ROOT = path.resolve(__dirname, '../../../..');
 const BUILD = path.join(ROOT, 'scripts', 'build-owned-child.mjs');
-// Loaded addons stay mapped on Windows, so they live outside the deleted `dir`.
-// Not `jest-*`: the owned-child suite prunes those scratch directories.
 const NATIVE = path.join(ROOT, '.cache', 'native-owned-child');
 const LIMIT = 1024 * 1024;
-// Reading continues until the racer has completed MIN_SWAPS swaps (and the
-// reads saw MIN_ATTEMPTS results and a refusal), bounded by RACE_MS.
-// MIN_SWAPS puts 2 * 200 state transitions under a tight read loop. At the
-// expected few milliseconds per swap it is reached in about a second, so
-// RACE_MS is headroom for a slow disk or antivirus, not the usual length.
 const RACE_MS = 20_000;
 const MIN_ATTEMPTS = 500;
 const MIN_SWAPS = 200;
-// The racer stops itself this long after starting, even if never told to.
 const RACER_MAX_MS = 25_000;
 const STOP_WAIT_MS = 5_000;
 const run = promisify(execFile);
 
-// Shared counters: the test reads them live and sets STOP.
 const STOP = 0;
 const CYCLES = 1;
 const SWAPPED = 2;
 const FAILED = 3;
 const COUNTERS = 4;
 
-// Swaps `target` for a junction to `outside` and back until STOP or its
-// deadline, holding each state for `holdMs` by spinning: Atomics.wait and
-// timers round up to the 15.6 ms Windows tick. A failed step retries at once
-// and is counted by step and errno code; a reader's open handle can fail a
-// rename. Restoring retries until it succeeds. Posts the failure tally last.
 const RACER = `
 const fs = require('node:fs');
 const { parentPort, workerData } = require('node:worker_threads');
@@ -90,7 +69,6 @@ const spin = (ms) => {
   const end = performance.now() + ms;
   while (performance.now() < end);
 };
-// rmdir removes a Windows junction; unlink removes a POSIX symlink.
 const removeLink = () => {
   try { fs.rmdirSync(target); } catch { fs.unlinkSync(target); }
 };
@@ -124,7 +102,6 @@ while (Atomics.load(count, STOP) === 0 && Date.now() < deadline) {
   }
   spin(holdMs);
   if (!restore()) break;
-  // A swap completes once the real directory is back.
   if (linked) Atomics.add(count, SWAPPED, 1);
   spin(holdMs);
 }
@@ -132,11 +109,8 @@ parentPort.postMessage(failures);
 `;
 
 interface RaceCount {
-  /** Attempts to park the real directory. */
   readonly cycles: number;
-  /** Completed swaps: a junction in place of the directory, then the directory back. */
   readonly swapped: number;
-  /** Failed steps, by `step:code`. */
   readonly failures: Record<string, number>;
   readonly failed: number;
 }
@@ -153,9 +127,6 @@ function evidence(name: string, detail: unknown): void {
   );
 }
 
-// Names the addon refuses itself (CAN-9905): no stream, separator, wildcard
-// or control syntax, no trailing dot or space, no reserved device name, and
-// no path past the NT limit. Depth and Unicode alone are no reason.
 const INVALID_NAMES: readonly (readonly string[])[] = [
   ['..'],
   ['.'],
@@ -194,7 +165,6 @@ const text = (value: Awaited<ReturnType<typeof read>>): string | null =>
 async function resolveAddon(): Promise<{ addon: string; prebuilt: boolean }> {
   const configured = process.env.CANOPY_OWNED_CHILD_ADDON;
   const prebuilt = configured ? path.resolve(ROOT, configured) : undefined;
-  // Outside acceptance, a prebuilt addon from before CAN-5202 is rebuilt.
   if (
     prebuilt !== undefined &&
     existsSync(prebuilt) &&
@@ -214,7 +184,6 @@ async function resolveAddon(): Promise<{ addon: string; prebuilt: boolean }> {
     timeout: 540_000,
     maxBuffer: 1 << 24,
   }).catch((error: unknown) => {
-    // MSBuild reports compiler errors on stdout, which the error omits.
     const stdout: unknown = Reflect.get(Object(error), 'stdout');
     throw new Error(
       `build-owned-child failed: ${String(error)}\n${String(stdout).slice(-8000)}`,
@@ -224,12 +193,10 @@ async function resolveAddon(): Promise<{ addon: string; prebuilt: boolean }> {
 }
 
 interface Race {
-  /** Completed swaps so far, read live. */
   readonly swaps: () => number;
   readonly stop: () => Promise<RaceCount>;
 }
 
-// Races not yet stopped; afterEach stops them before deleting `dir`.
 const active = new Set<Race>();
 
 const within = <T>(promise: Promise<T>, ms: number): Promise<T | 'timeout'> => {
@@ -240,11 +207,6 @@ const within = <T>(promise: Promise<T>, ms: number): Promise<T | 'timeout'> => {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 };
 
-/**
- * Starts a worker thread that swaps `target` with a junction to `to` until
- * stopped. A thread, not a process: its counters are live in shared memory,
- * and the kernel sees the same concurrent renames either way.
- */
 function race(target: string, to: string): Race {
   const parked = `${target}-parked`;
   const counters = new SharedArrayBuffer(COUNTERS * 4);
@@ -282,7 +244,6 @@ function race(target: string, to: string): Race {
       if ((await within(exited, STOP_WAIT_MS)) === 'timeout')
         throw new Error(`The racer for ${target} did not exit`);
     }
-    // A terminated racer can stop between its steps; put the directory back.
     if (
       existsSync(parked) &&
       lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()
@@ -309,11 +270,6 @@ function race(target: string, to: string): Race {
   return handle;
 }
 
-/**
- * Whether reading under `swap` should go on: until the racer completed
- * MIN_SWAPS swaps, MIN_ATTEMPTS results came back and `refused()` holds, or
- * RACE_MS passed.
- */
 function racing(
   swap: Race,
   started: number,
@@ -326,17 +282,9 @@ function racing(
   );
 }
 
-// Every result a confined read may give while a workspace directory is
-// swapped: its parked moment reads as absent, and a rename's sharing
-// violation as io.
 const READ_OUTCOMES = ['present', 'absent', 'unsafe-path', 'io'];
-// While an ancestor of the root is swapped only root-level results may come
-// back, never one file's absence or unsafety: the root resolves to the decoy
-// or is moved mid-walk (`root-changed`, even if it is back by the recheck), or
-// is parked or mid-rename (`root-unavailable`).
 const ROOT_SWAP_OUTCOMES = ['present', 'root-changed', 'root-unavailable'];
 
-/** Every outcome in `tally` is one of `allowed`. */
 function expectOnly(
   tally: Record<string, number>,
   allowed: readonly string[],
@@ -346,7 +294,6 @@ function expectOnly(
   );
 }
 
-/** Reads `components` from `from` while `swap` runs, until `refusal` was seen. */
 async function readDuringRace(
   swap: Race,
   components: readonly string[],
@@ -361,7 +308,6 @@ async function readDuringRace(
     const result = await read(components, LIMIT, from);
     const key = result.state === 'unreadable' ? result.reason : result.state;
     tally[key] = (tally[key] ?? 0) + 1;
-    // Only in-root bytes may ever come back.
     if (result.state === 'present') expect(text(result)).toBe('inside');
   }
   return tally;
@@ -396,7 +342,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
   });
 
   afterEach(async () => {
-    // A test that failed or timed out mid-race must not leave a racer running.
     const running: Race[] = Array.from(active);
     await Promise.allSettled(running.map((swap) => swap.stop()));
     rmSync(dir, {
@@ -413,7 +358,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
     writeFileSync(path.join(root, 'plain'), 'not a directory');
     expect(text(await read(['index.json']))).toBe('inside');
     expect(text(await read(['alpha', 'workspace.json']))).toBe('inside');
-    // Case-insensitive like every Win32 open, but the opened path must match.
     expect(await read(['ALPHA', 'workspace.json'])).toEqual({
       state: 'unreadable',
       reason: 'unsafe-path',
@@ -494,7 +438,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       expect(await read(['index.json'], LIMIT, from)).toEqual({
         state: 'root-changed',
       });
-    // A root that is now a file was replaced; one that is gone is unavailable.
     const plain = path.join(dir, 'plain-root');
     writeFileSync(plain, 'not a directory');
     expect(await read(['index.json'], LIMIT, plain)).toEqual({
@@ -541,11 +484,9 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
         args,
         'ERR_CONFINED_READ_ARGUMENT',
       ]);
-    // The device prefix the addon adds itself still reads.
     expect(
       Reflect.get(Object(call(root, ['index.json'], LIMIT)), 'state'),
     ).toBe('present');
-    // Depth, Unicode and lookalikes of reserved names are valid requests.
     for (const names of [
       ['a', 'b', 'c', 'd', 'e', 'f'],
       ['Résumé final', '日本語'],
@@ -573,7 +514,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
         components,
         { state: 'unreadable', reason: 'unsafe-path' },
       ]);
-    // With its second link gone, the file is one link again and reads.
     rmSync(path.join(root, 'alpha', 'worktrees.json'));
     expect(text(await read(['alpha', 'workspace.json']))).toBe('inside');
   });
@@ -586,7 +526,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
     expect(text(await read([...deep, 'café notes.json']))).toBe('deep inside');
     expect(text(await read([' leading space']))).toBe('spaced');
     expect(await read([...deep, 'missing.json'])).toEqual({ state: 'absent' });
-    // Past MAX_PATH (260): 12 components of 30 characters.
     const long = Array.from(
       { length: 12 },
       (_, at) => `${String(at).padStart(2, '0')}-${'l'.repeat(27)}`,
@@ -611,7 +550,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       entries: [{ name: 'long.json', kind: 'file', size: 11 }],
       truncated: false,
     });
-    // A junction deep in the walk is refused like one at the top.
     symlinkSync(outside, path.join(root, ...deep, 'link'), 'junction');
     expect(await read([...deep, 'link', 'workspace.json'])).toEqual({
       state: 'unreadable',
@@ -637,7 +575,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
   }, 60_000);
 
   it('never yields outside bytes while an ancestor of the root is repeatedly swapped for a junction', async () => {
-    // root = dir\tree\workspaces; the swap points `tree` at a decoy tree.
     const tree = path.join(dir, 'tree');
     const decoy = path.join(dir, 'decoy');
     mkdirSync(path.join(tree, 'workspaces'), { recursive: true });
@@ -682,21 +619,13 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
     const messages: unknown[] = await once(worker, 'message');
     expect(await exited).toEqual([0]);
     expect(messages).toEqual([{ state: 'present', text: 'inside' }]);
-    // The main thread's load still serves reads after the worker's env is torn down.
     expect(text(await read(['index.json']))).toBe('inside');
   });
 
-  /** A failed capture, labelled by its error's class and reason. */
   interface Refusal {
     readonly refusal: string;
   }
 
-  /**
-   * `refused:<details.capture>` for the typed refusal (with the errno code of
-   * a root that did not resolve, or `native` for one the reader could not
-   * open); `untyped:<name>:<code or message>` for anything else, which the
-   * read view could only treat as a failed capture.
-   */
   function refusal(error: unknown): Refusal {
     if (error instanceof W5CommitRefusedError) {
       const reason = String(error.details.capture);
@@ -720,17 +649,12 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
     };
   }
 
-  /** The capture root the host's first worker anchors for `trusted`. */
   async function anchor(trusted: string): Promise<string> {
     const anchored = await anchorW5CaptureRoot(trusted, undefined);
     if (anchored === undefined) throw new Error(`${trusted} did not anchor`);
     return anchored;
   }
 
-  /**
-   * Captures under `trusted` as the W5 worker does, confined to `captureRoot`
-   * (anchored when the host started), with refusals as results.
-   */
   async function capture(
     log: W5CommitLog,
     trusted: string,
@@ -752,7 +676,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
           Promise.reject(new Error('read-only')),
       },
       'win32',
-      // The suite's one load, as the W5 worker keeps its first.
       () => reader,
     );
     return handler
@@ -784,7 +707,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
     );
     symlinkSync(outside, path.join(root, 'beta'), 'junction');
     const log = W5CommitLog.open(path.join(dir, 'commit-log.sqlite'));
-    // A sibling of `dir`, so the junction to `dir` forms no cycle inside it.
     const parentAlias = `${dir}-alias`;
     try {
       const secret = Buffer.from('outside secret').toString('base64');
@@ -799,8 +721,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       expect(Reflect.get(Object(result), 'discovery')).toBe('complete');
       expect(outcomes(result)).toEqual(expected);
       expect(JSON.stringify(result)).not.toContain(secret);
-      // A root that is, or sits under, a junction when the host anchors it
-      // captures through the anchored realpath.
       const alias = path.join(dir, 'alias');
       symlinkSync(root, alias, 'junction');
       symlinkSync(dir, parentAlias, 'junction');
@@ -814,7 +734,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       expect(outcomes(await capture(log, underAlias, true, root))).toEqual(
         expected,
       );
-      // Retargeted after anchoring, the root is refused before any read.
       rmdirSync(alias);
       symlinkSync(outside, alias, 'junction');
       const swapped = await capture(log, alias, true, anchored);
@@ -838,7 +757,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       'outside secret',
     );
     const nested = realpathSync.native(path.join(tree, 'workspaces'));
-    // Anchored before the swaps start, as the host's first worker does.
     const anchored = await anchor(nested);
     const secret = Buffer.from('outside secret').toString('base64');
     const log = W5CommitLog.open(path.join(dir, 'commit-log.sqlite'));
@@ -847,7 +765,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
     try {
       const started = Date.now();
       let attempts = 0;
-      // The refusal proves the capture saw the decoy and did not read it.
       const refusedDecoy = (): boolean =>
         Boolean(tally['refused:root-changed']);
       while (racing(swap, started, attempts, refusedDecoy)) {
@@ -862,10 +779,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       evidence('capture ancestor-swap results', tally);
       expect(count.swapped).toBeGreaterThanOrEqual(MIN_SWAPS);
       expect(refusedDecoy()).toBe(true);
-      // A full capture or a typed refusal of the whole query, never one
-      // file's absence or unsafety: a root resolving to the decoy, before or
-      // after realpath, or one mid-swap that did not resolve or open (ENOENT
-      // while parked, an error code a rename leaves, or `native`).
       expectOnly(tally, [
         'present',
         'refused:root-changed',
@@ -882,8 +795,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
   }, 60_000);
 
   it('captures from a data root under the user profile, spelled as the host spells it', async () => {
-    // getWorkspacesRootDir(): join(os.homedir(), <brand dir>, 'workspaces'),
-    // never resolved through realpath before it reaches the worker.
     const brand = mkdtempSync(path.join(homedir(), '.canopy-w5-confined-'));
     const log = W5CommitLog.open(path.join(dir, 'commit-log.sqlite'));
     try {
@@ -899,8 +810,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
           await capture(log, workspaces, true, await anchor(workspaces)),
         ),
       ).toEqual(['present']);
-      // Another spelling, such as a drive letter's case, anchors to the same
-      // root and captures.
       if (/^[A-Z]:\\/.test(workspaces)) {
         const lower = `${workspaces.charAt(0).toLowerCase()}${workspaces.slice(1)}`;
         expect(await anchor(lower)).toBe(await anchor(workspaces));
@@ -928,8 +837,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
     }
   });
 
-  // CAN-9905: the same walk off the JS thread, for the worktree residue
-  // report: listConfinedDirectory and readConfinedFileAsync.
   describe('asynchronous confined listing and reads (CAN-9905)', () => {
     let fs: WindowsConfinedFs;
 
@@ -946,7 +853,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
     ): Promise<ConfinedDirectoryListing> =>
       fs.listDirectory(from, components, limit);
 
-    /** `name:kind:size` for each entry, sorted, or the refusal. */
     const names = (listing: ConfinedDirectoryListing): unknown =>
       listing.state === 'listed'
         ? listing.entries
@@ -973,7 +879,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
         state: 'unreadable',
         reason: 'io',
       });
-      // Case-insensitive like every Win32 open, but the opened path must match.
       expect(await list(['ALPHA'])).toEqual({
         state: 'unreadable',
         reason: 'unsafe-path',
@@ -1004,8 +909,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
     });
 
     it('lists a directory that spans many enumeration buffers, and truncates in a later buffer', async () => {
-      // 2000 names of 200 characters are about 1 MB of FileIdBothDirectoryInfo
-      // records: many 64 KiB buffers and several array growths.
       const big = path.join(root, 'big');
       mkdirSync(big);
       const expected: string[] = [];
@@ -1033,7 +936,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
         path.join(root, 'file-link'),
         'file',
       );
-      // Even to an in-root directory.
       symlinkSync(
         path.join(root, 'alpha'),
         path.join(root, 'gamma'),
@@ -1125,7 +1027,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       expect(
         await fs.readFile(path.join(dir, 'missing'), ['index.json'], LIMIT),
       ).toEqual({ state: 'root-unavailable' });
-      // Many at once share the pool without crossing results.
       const results = await Promise.all(
         Array.from({ length: 64 }, (_, at) =>
           at % 2 === 0
@@ -1152,8 +1053,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
         if (typeof call !== 'function') return `no ${name}`;
         try {
           const result: unknown = Reflect.apply(call, native, args);
-          // Settled before the test ends, so no call outlives the tree. The
-          // addon's promise is from Node's realm, not Jest's: check `then`.
           const then: unknown = Reflect.get(Object(result), 'then');
           if (typeof then === 'function') started.push(Promise.resolve(result));
           return 'no error';
@@ -1216,7 +1115,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       );
       expect(nested.state === 'present' && text(nested)).toBe('deep inside');
       expect(names(await list(deep))).toEqual(['café notes.json:file:11']);
-      // A listing names a hard link as a file; reading it is still refused.
       expect(names(await list([]))).toContain('index.json.bak:file:14');
     });
 
@@ -1231,16 +1129,11 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       ) {
         attempts += 1;
         const listing = await list(['alpha']);
-        // An empty listing is the empty directory Node makes at `alpha`
-        // before it turns it into a junction (or removes it on EBUSY): a
-        // real in-root directory, unchanged across the whole listing, so
-        // listing it empty is true. Counted apart so the evidence shows it.
         const key =
           listing.state === 'listed' && listing.entries.length === 0
             ? 'listed-empty'
             : outcome(listing);
         tally[key] = (tally[key] ?? 0) + 1;
-        // Only the in-root directory's own names may ever come back.
         if (listing.state === 'listed')
           expect([[], ['workspace.json:file:6']]).toContainEqual(
             names(listing),
@@ -1251,10 +1144,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       evidence('list workspace-swap results', tally);
       expect(count.swapped).toBeGreaterThanOrEqual(MIN_SWAPS);
       expect(tally['unsafe-path']).toBeGreaterThan(0);
-      // `root-changed` too: when the racer's junction cannot be set (EBUSY,
-      // a sharing violation with the listing's own handle), Node removes the
-      // empty directory it made, and a handle to a deleted directory is named
-      // outside the root, which the walk reads as root-level, as reads do.
       expectOnly(tally, [
         'listed',
         'listed-empty',
@@ -1283,7 +1172,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
         racing(swap, started, attempts, () => Boolean(tally['root-changed']))
       ) {
         attempts += 1;
-        // The root itself, then a directory below it, alternately.
         const components = attempts % 2 === 0 ? [] : ['inner'];
         const listing = await list(components, 1024, nested);
         const key = outcome(listing);
@@ -1345,7 +1233,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
             native.readConfinedFileAsync(workerData.root, ['index.json'], 1024).catch(() => {});
           }
           parentPort.postMessage(first.state);
-          // Stay alive until terminated.
           setInterval(() => {}, 1000);
         });
         `,
@@ -1356,7 +1243,6 @@ windowsDescribe('Windows handle-confined W5 capture reads (CAN-5202)', () => {
       expect(messages).toEqual(['listed']);
       await worker.terminate();
       expect(await exited).toEqual([1]);
-      // The main thread's load still serves both calls afterwards.
       expect(names(await list(['alpha']))).toEqual(['workspace.json:file:6']);
       const after = await fs.readFile(root, ['index.json'], LIMIT);
       expect(after.state === 'present' && text(after)).toBe('inside');

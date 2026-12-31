@@ -10,16 +10,9 @@ import {
   type LiveBackgroundTaskWorktreeTarget,
 } from '@/stores/liveBackgroundTaskStore';
 
-// Control characters never appear in ids, so the joined list round-trips.
 const ID_SEPARATOR = '\u0000';
 const TARGET_SEPARATOR = '\u0001';
 
-/**
- * Pull each listed worktree's live-task snapshot once. The mirror is
- * push-only, so work that started before this renderer subscribed would
- * otherwise count as nothing. Hydrated worktrees are skipped, and a failed
- * pull is retried only when the list changes or the reader remounts.
- */
 export function useLiveTaskSnapshots(
   targets: readonly LiveBackgroundTaskWorktreeTarget[],
 ): void {
@@ -37,13 +30,6 @@ export function useLiveTaskSnapshots(
   }, [targetList]);
 }
 
-/**
- * Live background tasks per worktree or Work Entry of a project: queued and
- * live delegations plus every provider task, shells included (turn-state D11).
- * Rows draw the background spinner from it (D15). A count changes only when
- * work starts or ends, so streaming never re-renders a reader. The reader's
- * worktrees are pulled once (see {@link useLiveTaskSnapshots}).
- */
 export function useBackgroundTaskCounts(
   projectId: string,
   worktreeIds: readonly string[],

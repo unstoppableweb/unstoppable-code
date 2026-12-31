@@ -14,12 +14,19 @@ import {
   type SplitWorkflowHostReservation,
 } from '@canopy/core-runtime/node/github/split-workflow';
 import { CORE_PULL_REQUEST_SPLIT_WORKFLOW_GRANTS } from '@canopy/protocol/canopy-core';
+import {
+  worktreeFenceKey,
+  type WorktreeRootLookup,
+} from '@canopy/core-runtime/node';
+import {
+  chatCheckoutScope,
+  type DaemonChatSplitLockScope,
+} from './chat-turn-split-lock';
 import type { MutationFenceRegistry } from './mutation-fence';
 
 export { CORE_PULL_REQUEST_SPLIT_WORKFLOW_OPERATIONS };
 export type { SplitWorkflowHostCoordination };
 
-/** Only the launching desktop's proven peer receives these grants (`connectionCaller`). */
 export const CORE_PULL_REQUEST_SPLIT_WORKFLOW_CALLER_GRANTS = [
   CORE_PULL_REQUEST_SPLIT_WORKFLOW_GRANTS.read,
   CORE_PULL_REQUEST_SPLIT_WORKFLOW_GRANTS.write,
@@ -30,21 +37,11 @@ export interface DaemonGitHubSplitWorkflowHandle {
   readonly coordinator: SplitWorkflowCoordinator;
 }
 
-/**
- * Per-data-root host coordination override registry (used by daemon suites
- * that inject deterministic barriers or fake host probes). Takes precedence
- * over the default production `mutationFence`-backed coordination.
- */
 const registeredHostCoordination = new Map<
   string,
   SplitWorkflowHostCoordination
 >();
 
-/**
- * Registers a `SplitWorkflowHostCoordination` override for a daemon's
- * canonical `dataRoot`. Returns an idempotent undo that removes only this
- * registration.
- */
 export function registerDaemonSplitWorkflowHostCoordination(
   dataRoot: string,
   coordination: SplitWorkflowHostCoordination,
@@ -65,25 +62,31 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * Production `SplitWorkflowHostCoordination` backed by the daemon's
- * `MutationFenceRegistry` and supervised `worker.pipeline` host:
- * - `start` verifies the launching desktop owner's `splitLock` fence is held
- *   on `canonicalKey` (and no `archive`/`autoDelete`/`dataCleanup` hold
- *   conflicts) before committing daemon split state.
- * - Unlocked `discard` acquires an in-flight `mutationFence.admit` fence on
- *   `canonicalKey` across `lstat`, split-map read, and `unlink` so concurrent
- *   `splitLock`/`archive`/`autoDelete` publishes cannot race it.
- * - `isExecutionRunning` queries the daemon's supervised pipeline host for
- *   live `pending`/`running`/`paused` execution handles.
- */
 export function createDaemonSplitWorkflowHostCoordination(options: {
   readonly authorityId: string;
   readonly mutationFence: Pick<MutationFenceRegistry, 'admit' | 'assertHeld'>;
   readonly getPipelines: () => RuntimeModule | undefined;
+  readonly lookupWorktreeRoot: WorktreeRootLookup;
+  readonly getChatScopes: () => readonly DaemonChatSplitLockScope[];
 }): SplitWorkflowHostCoordination {
   return {
-    probeBlockers: () => ({}),
+    probeBlockers: async (_projectId, _worktreeId, canonicalKey) => {
+      const checked = new Set<string>();
+      for (const scope of options.getChatScopes()) {
+        const id = JSON.stringify([scope.projectId, scope.worktreeId]);
+        if (checked.has(id)) continue;
+        checked.add(id);
+        const checkout = chatCheckoutScope(scope);
+        if (!checkout) continue;
+        const key = await worktreeFenceKey(
+          checkout.projectId,
+          checkout.worktreeId,
+          options.lookupWorktreeRoot,
+        );
+        if (key === canonicalKey) return { activeChat: true };
+      }
+      return { activeChat: false };
+    },
     acquireReservation: ({
       workspaceId,
       worktreeId,
@@ -179,12 +182,6 @@ export function createDaemonSplitWorkflowHostCoordination(options: {
   };
 }
 
-/**
- * Pull request split workflow coordination and lockdown operations on
- * core-daemon (CAN-9912 L6): serves `lockState.get`, `start`, `approve`,
- * `cancel`, `exit` and `discard` on macOS, Linux and Windows for the launching
- * desktop's proven peer.
- */
 export function createDaemonGitHubSplitWorkflow(
   options: SplitWorkflowCoordinatorOptions & {
     planInputs?: Parameters<typeof createCorePullRequestSplitWorkflowModule>[1];

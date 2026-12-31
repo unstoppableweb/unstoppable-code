@@ -35,19 +35,13 @@ export type DigestAnchorField = 'weeklyAnchorDay' | 'monthlyAnchorDay';
 
 export interface DigestCadenceListProps {
   readonly preferences: DigestPreferencesValue;
-  /** Whether `preferences` came from the server; see `useDigestPreferences`. */
   readonly resolved: boolean;
-  /** Set while a save runs, which holds every control. */
   readonly saving: boolean;
   readonly testIdPrefix: string;
   readonly onToggle: (field: DigestCadenceField) => void;
   readonly onAnchorChange: (field: DigestAnchorField, value: string) => void;
 }
 
-/**
- * The three cadence rows, each with its anchor day where it has one. The
- * card draws them, and so does its loading state, with placeholder values.
- */
 export function DigestCadenceList({
   preferences,
   resolved,
@@ -76,8 +70,6 @@ export function DigestCadenceList({
               </div>
               {anchorField && (
                 <div className="flex items-center gap-2 text-xs fg-secondary">
-                  {/* The dropdown carries its own name; this is its visible
-                      lead-in. */}
                   <span aria-hidden="true">
                     {anchorField === 'weeklyAnchorDay'
                       ? 'Send on'
@@ -85,8 +77,6 @@ export function DigestCadenceList({
                   </span>
                   <SettingsSelect
                     value={String(preferences[anchorField])}
-                    // Unresolved state carries placeholder anchors, so writing
-                    // from it would persist a value the user never chose.
                     disabled={saving || !resolved}
                     aria-label={`${cadence.label} digest anchor`}
                     data-testid={`${testIdPrefix}-digest-anchor-${cadence.field}`}
@@ -103,8 +93,6 @@ export function DigestCadenceList({
               )}
             </div>
             <SettingsCardSwitch
-              // Only a server-read value paints as on, so the announced and
-              // painted state cannot claim a preference not read yet.
               checked={preferences[cadence.field] && resolved}
               busy={!resolved}
               label={`${cadence.label} digest`}
@@ -119,7 +107,6 @@ export function DigestCadenceList({
   );
 }
 
-/** The card's trailing content under its hairline, e.g. the archive link. */
 export function DigestPreferencesFooter({
   children,
 }: {
@@ -139,15 +126,9 @@ export interface DigestPreferencesCardSkeletonProps {
   readonly title: string;
   readonly description: string;
   readonly testIdPrefix: string;
-  /** The footer the loaded card shows, if any. */
   readonly footer?: ReactNode;
 }
 
-/**
- * The cadence card while its preferences load: its title and description,
- * with the rows and footer measured into bars. Shown only where the surface
- * is known to exist, so it never names an unreleased feature.
- */
 export function DigestPreferencesCardSkeleton({
   title,
   description,

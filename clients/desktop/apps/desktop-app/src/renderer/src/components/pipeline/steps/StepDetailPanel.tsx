@@ -50,54 +50,49 @@ interface StepDetailPanelProps {
   onChange: (step: Step) => void;
   onClose: () => void;
   readonly?: boolean;
-  /**
-   * Sets the step's ID through a check, and returns why a new ID was
-   * refused, or null once applied. The Designer
-   * passes its checked rename (CAN-4224 phase 02), which refuses an ID that
-   * another step reads.
-   */
   onRenameId?: (id: string | undefined) => string | null;
-  /**
-   * Keeps the whole step read-only and says why. The Designer sets it on a
-   * router step that isn't a split it draws as paths: other jobs'
-   * conditions read its routes, and it can't change both together.
-   */
   lockedReason?: string;
-  /**
-   * Values the steps' `inputs.*` stand for, such as a workflow's first
-   * schedule's (CAN-5782), to resolve a create step's project.
-   */
   inputValues?: Readonly<Record<string, string>>;
-  /** A send step's "Send as" (CAN-7186), when the host offers it. */
   sendAs?: StepSendAsField | undefined;
-  /**
-   * Draws its own header; off when a host frames it, as the Designer's
-   * details panel does (CAN-7836).
-   */
   framed?: boolean;
-  /**
-   * One of the Designer's tabs (CAN-7836): Setup holds what the step runs,
-   * Settings its ID, name and common settings. Omitted, both show, in the
-   * order List and Map have always shown them.
-   */
   section?: StepDetailSection;
 }
 
-/**
- * `more` is only the environment and skip on missing action: the Designer's
- * Settings tab draws the rest itself (CAN-7836 phase 02). `action` is Setup
- * without the inputs, for a Setup layout that edits them itself (phase 03).
- */
 export type StepDetailSection = 'setup' | 'settings' | 'more' | 'action';
 
-/** A send step's "Send as" choice, as the workflow page reads it. */
 export interface StepSendAsField {
   readonly connectors: readonly AutomationSendAsConnector[];
   readonly onChange: (serverKey: string, configId: string) => void;
-  /** The choice can't be made here yet; `notes` say why. */
   readonly disabled: boolean;
-  /** Where the choice applies, or why it can't be made yet. */
   readonly notes: readonly string[];
+}
+
+export function StepSendAsControl({
+  field,
+  readonly,
+}: {
+  field: StepSendAsField | undefined;
+  readonly: boolean;
+}): JSX.Element | null {
+  if (!field || (field.connectors.length === 0 && field.notes.length === 0))
+    return null;
+  return (
+    <Stack gap="inline">
+      {field.connectors.length > 0 && (
+        <AutomationSendAs
+          connectors={field.connectors}
+          onChange={field.onChange}
+          disabled={readonly || field.disabled}
+          subject="step"
+        />
+      )}
+      {field.notes.map((note) => (
+        <p key={note} className="text-xs fg-secondary text-pretty">
+          {note}
+        </p>
+      ))}
+    </Stack>
+  );
 }
 
 type StepMode = 'action' | 'script';
@@ -132,7 +127,6 @@ function parseLogFormatHintValue(value: string): LogFormatHint | undefined {
   return undefined;
 }
 
-/** The only `uses` value that carries a `target`. */
 const RUN_PIPELINE_USES = 'builtin/run-pipeline';
 
 export function StepDetailPanel({
@@ -155,8 +149,6 @@ export function StepDetailPanel({
   const readonly = readonlyProp || lockedReason !== undefined;
   const [idDraft, setIdDraft] = useState(step.id ?? '');
   const [idError, setIdError] = useState<string | null>(null);
-  // An ID changed elsewhere (undo, YAML) shows in the field. Each selection
-  // mounts its own panel, so a draft never carries to another step.
   const shownId = useRef(step.id);
   if (shownId.current !== step.id) {
     shownId.current = step.id;
@@ -164,10 +156,6 @@ export function StepDetailPanel({
     setIdError(null);
   }
 
-  /**
-   * Applies each change as it is typed, like the panel's other fields, so
-   * the draft always holds the ID shown or says why it was refused.
-   */
   function changeId(value: string): void {
     setIdDraft(value);
     if (!onRenameId) return;
@@ -181,16 +169,12 @@ export function StepDetailPanel({
   }
 
   const mode = getMode(step);
-  // By number: a step's ID is authored, and its field shows it below.
   const headerLabel = `Step ${String(stepIndex + 1)}`;
 
   function handleModeSwitch(newMode: StepMode): void {
     if (newMode === mode) return;
 
     if (newMode === 'script') {
-      // Switching to Script: clear action-specific fields. `target` is part of
-      // the action contract (it only applies to `builtin/run-pipeline`), so it
-      // is cleared alongside `uses`/`with` rather than left orphaned.
       const updated = { ...step };
       delete updated.uses;
       delete updated.with;
@@ -200,7 +184,6 @@ export function StepDetailPanel({
       updated.run = '';
       onChange(updated);
     } else {
-      // Switching to Action: clear script-specific fields
       const updated = { ...step };
       delete updated.run;
       delete updated.shell;
@@ -261,8 +244,6 @@ export function StepDetailPanel({
   const sidebarGroup = stepSidebarGroupField(step, inputValues);
   const targetForm = readStepTargetForm(step.target);
 
-  // Rebuild and store the whole `target` object on every field change. We never
-  // delete `target` here, so editing an unrelated target field cannot drop it.
   function updateTargetForm(patch: Partial<StepTargetFormState>): void {
     const next = buildStepTargetFromForm({ ...targetForm, ...patch });
     onChange({ ...step, target: next });
@@ -279,14 +260,12 @@ export function StepDetailPanel({
           {lockedReason}
         </Notice>
       )}
-      {/* Step ID */}
       {showSettings && (
         <FormField
           label="Step ID"
           hint="Optional identifier for this step"
           {...(idError !== null
             ? {
-                // It can quote another step's authored name: never recorded.
                 error: <span className={REPLAY_BLOCK_CLASS}>{idError}</span>,
               }
             : {})}
@@ -296,8 +275,6 @@ export function StepDetailPanel({
               value={idDraft}
               onChange={(e): void => changeId(e.target.value)}
               onBlur={(): void => {
-                // Refused text never outlives the field's focus: it shows the
-                // ID the step has, which is the one a save writes.
                 if (idError !== null) {
                   setIdDraft(step.id ?? '');
                   setIdError(null);
@@ -319,7 +296,6 @@ export function StepDetailPanel({
         </FormField>
       )}
 
-      {/* Step Name */}
       {showSettings && (
         <FormField label="Step name" hint="Optional display name">
           <TextField
@@ -333,7 +309,6 @@ export function StepDetailPanel({
         </FormField>
       )}
 
-      {/* Type toggle */}
       {showSetup && (
         <FormField label="Type">
           <SegmentedControl
@@ -347,7 +322,6 @@ export function StepDetailPanel({
         </FormField>
       )}
 
-      {/* Mode-specific fields */}
       {showSetup && (
         <div>
           {section === undefined && <Divider />}
@@ -391,27 +365,7 @@ export function StepDetailPanel({
                   </FormField>
                 )}
 
-                {sendAs &&
-                  (sendAs.connectors.length > 0 || sendAs.notes.length > 0) && (
-                    <Stack gap="inline">
-                      {sendAs.connectors.length > 0 && (
-                        <AutomationSendAs
-                          connectors={sendAs.connectors}
-                          onChange={sendAs.onChange}
-                          disabled={readonly || sendAs.disabled}
-                          subject="step"
-                        />
-                      )}
-                      {sendAs.notes.map((note) => (
-                        <p
-                          key={note}
-                          className="text-xs fg-secondary text-pretty"
-                        >
-                          {note}
-                        </p>
-                      ))}
-                    </Stack>
-                  )}
+                <StepSendAsControl field={sendAs} readonly={readonly} />
 
                 {showInputs && (
                   <Stack gap="inline">
@@ -443,8 +397,6 @@ export function StepDetailPanel({
                   />
                 </FormField>
 
-                {/* The Designer's Run another workflow layout draws Target
-                    itself, as where it runs. */}
                 {isRunPipeline && section !== 'action' && (
                   <div
                     className="flex flex-col pt-2 gap-4"
@@ -517,7 +469,6 @@ export function StepDetailPanel({
                 )}
               </>
             ) : section === 'action' ? null : (
-              // The Designer's Run script layout draws these itself.
               <>
                 <FormField label="Run" hint="Inline script to execute">
                   <TextAreaField
@@ -564,12 +515,10 @@ export function StepDetailPanel({
         </div>
       )}
 
-      {/* Common fields */}
       {showMore && (
         <div>
           {section === undefined && <Divider />}
           <div className="flex flex-col pt-2 gap-4">
-            {/* The Settings tab is its own heading. */}
             {section === undefined && (
               <Heading level={4} variant="label">
                 Common settings

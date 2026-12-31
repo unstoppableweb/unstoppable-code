@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import {
   chmod,
@@ -22,14 +23,20 @@ import type {
   ClaudeTerminalRuleTarget,
 } from '@canopy/core-runtime/node/agent/host-requests';
 import type { CanopyLeaseEnd } from '@canopy/core-runtime/node';
+import type { TerminalRootCreate } from '@canopy/core-runtime/node/terminal/host';
 import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state/services/chat-state-v2-repository';
+import { worktreeIdForSavedReference } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import { evaluateApproval } from '@canopy/desktop-shared/lib/approval-engine';
 import { createApprovalCanonicalizer } from '@canopy/desktop-shared/node/approvals/canonicalize';
-import { approvalCheckForClaudeTool } from '@canopy/desktop-shared/node/approvals/tool-checks';
+import {
+  approvalCheckForClaudeTool,
+  reportedToolFolder,
+} from '@canopy/desktop-shared/node/approvals/tool-checks';
 import {
   CLAUDE_PLAN_MODE_BOOKKEEPING_CONTEXT,
   isClaudePlanModeBookkeepingTool,
 } from '@canopy/desktop-shared/node/claude/claude-approval-adapter';
+import { APP_ADVISOR_TOOL_REGISTRY } from '@canopy/execution-engine/lib/app-advisor-tools';
 import {
   getCanonicalCanopyToolKey,
   isCodeGraphInjectedToolKey,
@@ -50,6 +57,7 @@ import {
   CORE_CLAUDE_TERMINAL_GRANT,
   CORE_TERMINAL_CLAUDE_HOOK_INSTRUCTION_DEFINITIONS,
   claudeTerminalIndirectPolicyKind,
+  isClaudeTerminalBotScope,
   isClaudeTerminalDaemonHookScope,
   resolveIndirectPolicyBinding,
   type CanopyCallerDescriptor,
@@ -60,42 +68,16 @@ import {
   type CoreTerminalClaudeSessionFile,
   type CoreTerminalClaudeSessionOpenParams,
 } from '@canopy/protocol/canopy-core';
+import { stableStringify } from '@canopy/protocol/plans';
 import { DESKTOP_INTEGRATION_TOKEN_ENV_VAR } from '@canopy/desktop-shared/lib/desktop-integration-transport';
 import { brandEnvName } from '@canopy/execution-engine/brand/env';
+import {
+  claudeTurnApprovalMode,
+  createDaemonStoredApprovalModes,
+} from './agent-turn-approval-mode';
 import type { DaemonClaudeTerminalRuleSource } from './approvals';
+import type { ClaudeTerminalBotHome } from './claude-terminal-bot-scope';
 
-/*
- * Daemon-owned interactive Claude Code terminal sessions (CAN-9905). Electron
- * main keeps the loopback listener the CLI posts its hooks to, but only
- * forwards them here (`core.terminal.claude.hook`); this module decides the
- * answer. It owns, per session:
- * - the launch: the runtime folder and its staged files, and the per-launch
- *   route token, asked of main once per launch and held in memory only until
- *   the CLI's terminal starts, when it goes into that CLI's environment and
- *   nowhere else (`launchEnvironment`). It is never written or logged. No
- *   token, no launch.
- * - tool approvals: each PreToolUse is checked against the session, project
- *   and global rules with the shared policy engine. Allow and deny resolve
- *   here; only an ask goes to main, as a card to show
- *   (`claudeTerminal.approval.card`). No answer is a deny.
- * - the turn's cancel latch and Code Graph steering latch.
- * Advisory text (Code Graph steering, the Ledger hint) is read from main and
- * left out when main does not answer. Bot modes stay main's (CAN-10155): a
- * turn they govern asks main's Bot mode gate for each tool call, and a turn
- * main cannot say is ungoverned is governed.
- *
- * Each hook the daemon answered goes back to main for its presentation
- * (`claudeTerminal.hook.observed`), in order per session. A turn-boundary
- * hook is answered once main presented it, as when main answered it itself,
- * but never later than a bound inside the CLI's own hook timeout; a tool
- * call's hooks never wait for it.
- */
-
-/**
- * The env names a launch's CLI reads: the route token (its hook stub and MCP
- * config), and its own session key and chat id, which match a terminal
- * create to the session that owns its token.
- */
 export function claudeTerminalLaunchEnvNames(): {
   readonly tokenEnvVar: string;
   readonly sessionKeyEnvVar: string;
@@ -112,16 +94,10 @@ export const CLAUDE_TERMINAL_HOOKS_CALLER_GRANTS = [
   CORE_CLAUDE_TERMINAL_GRANT,
 ] as const;
 
-/** Sessions one daemon holds; a new one past this refuses. */
 const SESSIONS_MAX = 512;
 
-/**
- * How long one tool call may wait on main in all (Bot mode check, steering,
- * card): inside the CLI's 600-second approval hook timeout.
- */
 const TOOL_CALL_DEADLINE_MS = 590_000;
 
-/** The title actor, as Electron main's terminal shows it. */
 const CARD_ACTOR = 'Claude Code';
 
 const SAFETY_LABELS: Readonly<Record<string, string>> = {
@@ -132,31 +108,28 @@ const SAFETY_LABELS: Readonly<Record<string, string>> = {
 };
 
 export interface ClaudeTerminalHooksOptions {
-  /** The desktop owner's channel; absent until the agent host composes. */
   readonly owner: () => ClaudeTerminalOwnerPort | undefined;
-  /** The daemon's approval rules; absent, every tool call is denied. */
   readonly rules: () => DaemonClaudeTerminalRuleSource | undefined;
-  /**
-   * The chat host's repository, where a session-scope Always answer is saved
-   * on the chat tab, as Electron main saved it, so a relaunch keeps it.
-   */
-  readonly chatRepository?: () => ChatStateV2Repository | undefined;
-  /** The env name the CLI's hook stub and MCP config read the token from. */
+  readonly approvalDefault?: (scope: {
+    workspaceId: string;
+    worktreeId: string;
+  }) => Promise<ApprovalMode>;
+  readonly chatRepository?: () =>
+    | Pick<ChatStateV2Repository, 'getState' | 'transactWith'>
+    | undefined;
+  readonly botHome?: ClaudeTerminalBotHome;
   readonly tokenEnvVar: string;
-  /** The launch env names that carry its session key and chat id. */
   readonly sessionKeyEnvVar: string;
   readonly chatIdEnvVar: string;
   readonly platform: NodeJS.Platform;
-  /** Test seam: writes a staged file. */
   readonly writeFile?: (
     path: string,
     content: string,
     mode: number | undefined,
   ) => Promise<void>;
   readonly now?: () => number;
-  /** Test seam: caps every presentation wait (milliseconds). */
+  readonly stopping?: AbortSignal;
   readonly presentationWaitMs?: number;
-  /** Where a missed hand-back is logged; never given a payload or token. */
   readonly log?: (message: string, details: Record<string, unknown>) => void;
 }
 
@@ -165,14 +138,15 @@ interface Session {
   leaseId: string | null;
   readonly scope: CoreTerminalClaudeHookScope;
   readonly sessionKey: string;
-  /** The launch the session was opened for; a replayed open names it again. */
   readonly launchId: string;
-  /** Dropped once the CLI's terminal starts with it. */
   token: string | null;
+  admittedMode: ApprovalMode;
   mode: ApprovalMode;
+  turnEnded: boolean;
   planMode: boolean;
   sessionRules: ApprovalRule[];
   readonly workspaceRoot: string;
+  readonly botHome: string | undefined;
   readonly protectedPaths: {
     readonly fileWrite: readonly string[];
     readonly writeOnly: readonly string[];
@@ -182,22 +156,13 @@ interface Session {
     readonly ledger: boolean;
   };
   turnCancelled: boolean;
-  /** A Code Graph call was denied this turn: steering becomes advisory. */
   codeGraphBlockedThisTurn: boolean;
-  /** Bot modes check this turn's tool calls; true until main says not. */
   botModesGovern: boolean;
-  /** Aborted on close, cancel and lease release: withdraws open requests. */
   turn: AbortController;
   readonly closed: AbortController;
   observed: Promise<void>;
-  /** Recent tool-use decisions, joined by a retried hook. Bounded. */
   readonly decisions: Map<string, Decision>;
   canonicalizer: ReturnType<typeof createApprovalCanonicalizer> | undefined;
-  /**
-   * Where the session reads and saves its approval rules: its own project,
-   * or an indirect scope's binding verified at open. A binding whose target
-   * went missing or was replaced stays invalid until the next launch.
-   */
   readonly policy:
     | { readonly kind: 'direct' }
     | {
@@ -209,10 +174,12 @@ interface Session {
 
 type HookOutput = Record<string, CanopyJsonValue> | null;
 
-/** A tool use's decision, kept so a retried hook joins it. */
+type AnsweredChecks = Map<number, boolean>;
+
 interface Decision {
-  /** The turn it was decided in. */
   readonly turn: AbortController;
+  readonly call: string;
+  readonly answered: AnsweredChecks;
   settled: boolean;
   readonly output: Promise<HookOutput>;
 }
@@ -225,6 +192,16 @@ function isAllow(output: HookOutput): boolean {
     !Array.isArray(specific) &&
     specific.permissionDecision === 'allow'
   );
+}
+
+function toolCallDigest(payload: CanopyJsonValue): string {
+  return createHash('sha256')
+    .update(
+      stableStringify(
+        isRecord(payload) ? [payload.tool_name, payload.tool_input] : payload,
+      ),
+    )
+    .digest('hex');
 }
 
 function hookError(
@@ -247,12 +224,6 @@ function hookError(
   });
 }
 
-/**
- * A session is the launching desktop's, by the launch's random session key:
- * main reaches it from its terminal connection as well as its Claude terminal
- * one, so the key is not tied to one client instance. A desktop's ended
- * lease drops its sessions (`leaseEnded`).
- */
 function keyFor(caller: CanopyCallerDescriptor, sessionKey: string): string {
   if (!isDesktopPeerCaller(caller)) {
     throw new CanopyOperationError({
@@ -273,6 +244,19 @@ function sameScope(
     a.worktreeId === b.worktreeId &&
     a.chatId === b.chatId
   );
+}
+
+function terminalScope(
+  session: Pick<Session, 'scope' | 'policy'>,
+): CoreTerminalClaudeHookScope {
+  const { scope, policy } = session;
+  if (policy.kind === 'direct') return scope;
+  const { policyWorkspaceId: projectId, targetWorktreeId } = policy.binding;
+  return {
+    projectId,
+    worktreeId: worktreeIdForSavedReference(projectId, targetWorktreeId),
+    chatId: scope.chatId,
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -325,7 +309,6 @@ function isCodeGraphTool(toolName: string): boolean {
   return key !== null && isCodeGraphInjectedToolKey(key);
 }
 
-/** Read tools Code Graph steering applies to, besides its own tools. */
 const STEERED_TOOLS: ReadonlySet<string> = new Set([
   'Read',
   'Grep',
@@ -333,10 +316,6 @@ const STEERED_TOOLS: ReadonlySet<string> = new Set([
   'Bash',
 ]);
 
-/**
- * Writes one staged file inside the runtime folder, never through a link at
- * the file itself (`O_NOFOLLOW` where the platform has it).
- */
 async function writeStagedFile(
   path: string,
   content: string,
@@ -359,7 +338,6 @@ async function writeStagedFile(
   }
 }
 
-/** A card's portable details: no host paths beside the display ones. */
 function cardDetails(
   details: ReturnType<typeof approvalCheckForClaudeTool>['details'],
 ): ClaudeTerminalCardPresentation['details'] {
@@ -421,12 +399,10 @@ function cardDetails(
         ...(details.reason !== undefined && { reason: details.reason }),
       };
     default:
-      // A Claude tool maps to none of the browser or secret cards.
       return { kind: 'tool', toolName: 'Unknown' };
   }
 }
 
-/** The card's suggested rule, as the desktop keeps rule targets. */
 function cardTarget(
   target: ReturnType<typeof approvalCheckForClaudeTool>['suggestedTarget'],
 ): ClaudeTerminalRuleTarget | undefined {
@@ -448,11 +424,6 @@ function cardTarget(
   }
 }
 
-/**
- * The rule a card's Always answer saves. Main only returns the click: a
- * path target is saved only when it is the suggestion this daemon made, so
- * no answer can widen a file rule; the other kinds name no host path.
- */
 function ruleTargetOf(
   decision: ClaudeTerminalCardDecision,
   suggested: ClaudeTerminalRuleTarget | undefined,
@@ -468,12 +439,6 @@ function ruleTargetOf(
 
 export interface ClaudeTerminalHooks {
   readonly module: RuntimeModule;
-  /**
-   * The env a managed `claude-code` terminal create adds for a session this
-   * daemon opened: the route token, given once. Undefined for any other
-   * create. Throws for a create that names an open session it does not fit,
-   * or one whose token was already given, so it never starts without it.
-   */
   launchEnvironment(
     caller: CanopyCallerDescriptor,
     create: {
@@ -483,8 +448,14 @@ export interface ClaudeTerminalHooks {
       readonly env: Readonly<Record<string, unknown>> | undefined;
     },
   ): Readonly<Record<string, string>> | undefined;
+  botLaunchRoot(
+    create: TerminalRootCreate & {
+      readonly projectId: string;
+      readonly worktreeId: string;
+    },
+  ): Promise<string | undefined>;
+  cancelTurn(sessionKey: string, scope: CoreTerminalClaudeHookScope): void;
   leaseEnded(leaseId: string, reason: CanopyLeaseEnd): void;
-  /** Withdraws every open request and forgets every session and token. */
   close(): void;
 }
 
@@ -492,12 +463,7 @@ export function createClaudeTerminalHooks(
   options: ClaudeTerminalHooksOptions,
 ): ClaudeTerminalHooks {
   const sessions = new Map<string, Session>();
-  /**
-   * Session keys of sessions that ended: a terminal create that still names
-   * one is refused, never started without its token. Bounded.
-   */
   const retired = new Set<string>();
-  /** Leases released while an open was in flight: the open installs nothing. */
   const releasedLeases = new Set<string>();
   const keepRecent = <T>(set: Set<T>, value: T, max: number): void => {
     set.delete(value);
@@ -525,6 +491,11 @@ export function createClaudeTerminalHooks(
     if (sessions.get(session.key) === session) sessions.delete(session.key);
   }
 
+  function cancelTurn(session: Session): void {
+    session.turnCancelled = true;
+    session.turn.abort(new Error('The owning turn was cancelled.'));
+  }
+
   function ownerScope(session: Session): ClaudeTerminalOwnerScope {
     return {
       sessionKey: session.sessionKey,
@@ -545,9 +516,6 @@ export function createClaudeTerminalHooks(
         message: 'The runtime folder must be an absolute path.',
         retry: { kind: 'never' },
       });
-    // Main, the trusted peer, chooses this path under its data root (an
-    // aliased parent such as macOS /var is fine); the folder itself must not
-    // be a link, and every file stays inside its real path.
     const root = resolve(runtimeDir);
     await mkdir(root, { recursive: true, mode: 0o700 });
     if ((await lstat(root)).isSymbolicLink())
@@ -559,7 +527,6 @@ export function createClaudeTerminalHooks(
     const realRoot = await realpath(root);
     if (options.platform !== 'win32') await chmod(root, 0o700);
     for (const file of files) {
-      // The token reaches the CLI by its environment only.
       if (file.content.includes(token))
         throw new CanopyOperationError({
           kind: 'invalid_argument',
@@ -574,8 +541,6 @@ export function createClaudeTerminalHooks(
           message: 'A staged file must stay inside the runtime folder.',
           retry: { kind: 'never' },
         });
-      // Never through a link: each folder below the runtime folder is made
-      // one level at a time and must not be a link, and neither may the file.
       const outside = (): CanopyOperationError =>
         new CanopyOperationError({
           kind: 'invalid_argument',
@@ -592,8 +557,6 @@ export function createClaudeTerminalHooks(
       }
       if ((await lstat(target).catch(() => undefined))?.isSymbolicLink())
         throw outside();
-      // Right before the write: the file's real folder is still the runtime
-      // folder or one below it (the file itself is opened without following).
       const realParent = await realpath(join(target, '..'));
       const realInside = relative(realRoot, realParent);
       if (
@@ -614,8 +577,9 @@ export function createClaudeTerminalHooks(
     }
   }
 
-  /** Opens of one chat run one at a time. */
   const opening = new Map<string, Promise<unknown>>();
+  const chatKey = (scope: CoreTerminalClaudeHookScope): string =>
+    JSON.stringify([scope.projectId, scope.worktreeId, scope.chatId]);
 
   function open(
     params: CoreTerminalClaudeSessionOpenParams,
@@ -623,11 +587,7 @@ export function createClaudeTerminalHooks(
     leaseId: string | undefined,
     signal: AbortSignal,
   ): Promise<{ injectedEnv: string[] }> {
-    const chat = JSON.stringify([
-      params.scope.projectId,
-      params.scope.worktreeId,
-      params.scope.chatId,
-    ]);
+    const chat = chatKey(params.scope);
     const run = (opening.get(chat) ?? Promise.resolve())
       .catch(() => undefined)
       .then(() => openNow(params, caller, leaseId, signal));
@@ -663,6 +623,15 @@ export function createClaudeTerminalHooks(
         'core.terminal.claude.credentialsUnavailable',
         "The desktop app isn't answering, so the terminal can't start.",
       );
+    const isBot = isClaudeTerminalBotScope(params.scope);
+    const botHome = isBot
+      ? await verifiedBotHome(params.scope, params.approval.workspaceRoot)
+      : undefined;
+    if (isBot && botHome === undefined)
+      throw hookError(
+        'core.terminal.claude.unsupportedScope',
+        "This Bot isn't available, so the terminal can't start.",
+      );
     const policy = await bindPolicy(params.scope);
     if (policy === undefined)
       throw hookError(
@@ -679,8 +648,6 @@ export function createClaudeTerminalHooks(
         retry: { kind: 'never' },
       });
     }
-    // A replayed open of the same launch answers as the first did: its
-    // token was redeemed once and stays with that session.
     const existing = sessions.get(key);
     if (
       existing &&
@@ -717,15 +684,11 @@ export function createClaudeTerminalHooks(
         "The desktop app didn't vouch for this launch, so the terminal can't start.",
       );
     await stageFiles(params.runtimeDir, params.files, token);
-    // The desktop went away while this open ran: install nothing.
     if (releasedLeases.has(leaseId) || signal.aborted)
       throw hookError(
         'core.terminal.claude.credentialsUnavailable',
         'The desktop went away while the terminal was opening.',
       );
-    // Only a launch main vouched for replaces the chat's earlier session and
-    // its requests, by session key or by chat (an earlier close may have
-    // been lost); a stale replay that failed to redeem replaced nothing.
     for (const session of predecessors())
       drop(session, 'The terminal was relaunched.');
     const session: Session = {
@@ -735,10 +698,13 @@ export function createClaudeTerminalHooks(
       sessionKey: params.sessionKey,
       launchId: params.launchId,
       token,
+      admittedMode: params.approval.mode,
       mode: params.approval.mode,
+      turnEnded: false,
       planMode: params.approval.planMode,
       sessionRules,
       workspaceRoot: params.approval.workspaceRoot,
+      botHome,
       protectedPaths: params.approval.protectedPaths,
       advisories: params.advisories,
       turnCancelled: false,
@@ -755,7 +721,20 @@ export function createClaudeTerminalHooks(
     return { injectedEnv: [options.tokenEnvVar] };
   }
 
-  /** An indirect scope's verified binding; undefined when it cannot be made. */
+  async function verifiedBotHome(
+    scope: { readonly projectId: string },
+    workspaceRoot: string,
+  ): Promise<string | undefined> {
+    try {
+      const home = await options.botHome?.(scope.projectId);
+      return home !== undefined && (await realpath(workspaceRoot)) === home
+        ? home
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   async function bindPolicy(
     scope: CoreTerminalClaudeHookScope,
   ): Promise<Session['policy'] | undefined> {
@@ -767,10 +746,6 @@ export function createClaudeTerminalHooks(
     return binding && { kind: 'indirect', binding, invalid: false };
   }
 
-  /**
-   * The workspace whose rules the session reads and saves now, re-verified
-   * for an indirect scope. Undefined once its target is missing or replaced.
-   */
   async function policyWorkspace(
     session: Session,
   ): Promise<string | undefined> {
@@ -817,14 +792,16 @@ export function createClaudeTerminalHooks(
     return session.canonicalizer;
   }
 
-  /** One requirement's policy outcome: allow, a denial, or an ask. */
   async function evaluate(
     session: Session,
     check: ReturnType<typeof approvalCheckForClaudeTool>['check'],
   ): Promise<
     | { readonly outcome: 'allow' }
     | { readonly outcome: 'deny'; readonly message: string }
-    | { readonly outcome: 'prompt' }
+    | {
+        readonly outcome: 'prompt';
+        readonly unreadable: boolean;
+      }
   > {
     const source = options.rules();
     if (!source)
@@ -867,7 +844,8 @@ export function createClaudeTerminalHooks(
       protectedFileWriteOnlyPaths: protectedWriteOnly,
     });
     if (evaluation.outcome === 'allow') return { outcome: 'allow' };
-    if (evaluation.outcome === 'prompt') return { outcome: 'prompt' };
+    if (evaluation.outcome === 'prompt')
+      return { outcome: 'prompt', unreadable: tiers.forcePrompt };
     if (evaluation.safety)
       return {
         outcome: 'deny',
@@ -897,11 +875,6 @@ export function createClaudeTerminalHooks(
     };
   }
 
-  /**
-   * The chat scope that stores the session's tab. The chat host serves a
-   * standalone chat only as its cowork workspace's `home` entry, never by the
-   * sentinel; a code review chat keeps its stored scope.
-   */
   function tabScope(session: Session): {
     readonly projectId: string;
     readonly worktreeId: string;
@@ -915,10 +888,6 @@ export function createClaudeTerminalHooks(
       : { projectId: scope.projectId, worktreeId: scope.worktreeId };
   }
 
-  /**
-   * Adds a session rule to the chat tab, while the tab still names this
-   * session. False when there is no chat host or the tab moved on.
-   */
   async function saveSessionRule(
     session: Session,
     rule: ApprovalRule,
@@ -962,7 +931,6 @@ export function createClaudeTerminalHooks(
     return saved;
   }
 
-  /** Saves a card's Always answer where the person chose. */
   async function remember(
     session: Session,
     decision: ClaudeTerminalCardDecision,
@@ -979,8 +947,6 @@ export function createClaudeTerminalHooks(
       origin: 'prompt',
     };
     if (decision.scope === 'session') {
-      // Applied for this session whatever the save does, so a deny is never
-      // lost; saved on the tab so a relaunch seeds it again.
       session.sessionRules = [...session.sessionRules, rule];
       if (!(await saveSessionRule(session, rule)))
         log('claude_terminal_session_rule_unsaved', {
@@ -989,7 +955,6 @@ export function createClaudeTerminalHooks(
         });
       return;
     }
-    // A rule that fails to save still decided this call; the next asks.
     const workspaceId = await policyWorkspace(session);
     if (workspaceId === undefined) return;
     await options
@@ -1005,6 +970,12 @@ export function createClaudeTerminalHooks(
     toolUseId: string | undefined,
     signal: AbortSignal,
   ): Promise<string | null> {
+    if (
+      session.botHome !== undefined &&
+      (await verifiedBotHome(session.scope, session.workspaceRoot)) !==
+        session.botHome
+    )
+      return "This Bot isn't available, so this tool call is denied.";
     if (!session.botModesGovern) return null;
     const owner = options.owner();
     if (!owner)
@@ -1020,10 +991,6 @@ export function createClaudeTerminalHooks(
     );
   }
 
-  /**
-   * The call's turn ended (cancelled, even if a new prompt began since) or
-   * the session closed while this call was decided.
-   */
   function stale(session: Session, turn: AbortController): boolean {
     return (
       turn.signal.aborted ||
@@ -1032,11 +999,46 @@ export function createClaudeTerminalHooks(
     );
   }
 
+  async function refreshTurnMode(
+    session: Session,
+    turn: AbortController,
+    newPrompt = false,
+  ): Promise<void> {
+    const previous = session.mode;
+    const { projectId, worktreeId } = tabScope(session);
+    const readMode = createDaemonStoredApprovalModes({
+      getRepository: () => options.chatRepository?.(),
+      approvalDefault: async () => {
+        const workspaceId = await policyWorkspace(session);
+        return workspaceId
+          ? options.approvalDefault?.({ workspaceId, worktreeId })
+          : undefined;
+      },
+    });
+    const stored = await readMode({
+      workspaceId: projectId,
+      worktreeId,
+      chatId: session.scope.chatId,
+    });
+    if (stale(session, turn)) return;
+    session.mode = claudeTurnApprovalMode({
+      stored,
+      admitted:
+        newPrompt && session.mode === previous
+          ? session.admittedMode
+          : session.mode,
+      restricted: false,
+    });
+  }
+
   async function decideToolCall(
     session: Session,
     payload: CanopyJsonValue,
+    turn: AbortController = session.turn,
+    answered: AnsweredChecks = new Map(),
+    retry?: AbortSignal,
   ): Promise<HookOutput> {
-    if (session.turnCancelled)
+    if (stale(session, turn))
       return preToolUse('deny', { reason: 'The owning turn was cancelled.' });
     if (!isRecord(payload))
       return preToolUse('deny', { reason: 'Malformed approval hook payload.' });
@@ -1047,25 +1049,22 @@ export function createClaudeTerminalHooks(
     const toolInput = payload.tool_input ?? null;
     const toolUseId = stringField(payload, 'tool_use_id');
     const graphTool = isCodeGraphTool(toolName);
-    const turn = session.turn;
     const denied = (reason: string, stopTurn?: boolean): HookOutput => {
       if (graphTool && !stale(session, turn))
         session.codeGraphBlockedThisTurn = true;
       return preToolUse('deny', { reason, ...(stopTurn && { stopTurn }) });
     };
-    // Every request this call makes of main shares one deadline inside the
-    // CLI's approval hook timeout, so no card is still open after the CLI
-    // stopped waiting.
     const call = AbortSignal.any([
+      ...(retry ? [retry] : []),
       turn.signal,
       AbortSignal.timeout(TOOL_CALL_DEADLINE_MS),
+      ...(options.stopping ? [options.stopping] : []),
     ]);
     const allowed = (context: string | undefined): HookOutput =>
       stale(session, turn)
         ? denied('The owning turn was cancelled.')
         : preToolUse('allow', context ? { context } : {});
 
-    // Bot modes, before any approval mode (CAN-10155), main's gate.
     const modeRefusal = await botModeRefusal(
       session,
       toolName,
@@ -1074,11 +1073,17 @@ export function createClaudeTerminalHooks(
       call,
     );
     if (modeRefusal !== null) return denied(modeRefusal);
+    if (
+      session.botHome !== undefined &&
+      toolName === APP_ADVISOR_TOOL_REGISTRY.watch_command.claudeToolName
+    )
+      return allowed(undefined);
 
-    // Code Graph steering: advisory text main supplies, decided here.
     let advisory: string | undefined;
     if (
+      retry === undefined &&
       session.advisories.codeGraph &&
+      !session.codeGraphBlockedThisTurn &&
       (graphTool || STEERED_TOOLS.has(toolName))
     ) {
       const facts = await options.owner()?.codeGraphContext(
@@ -1090,40 +1095,61 @@ export function createClaudeTerminalHooks(
         },
         call,
       );
-      const steering =
-        facts && facts.context !== null && !facts.orientationCurrent
-          ? facts.context
-          : undefined;
-      if (steering !== undefined) {
-        if (!session.codeGraphBlockedThisTurn)
-          return preToolUse('deny', { reason: steering, context: steering });
-        advisory = steering;
+      if (facts && facts.context !== null) {
+        if (!facts.orientationCurrent)
+          return preToolUse('deny', { reason: facts.context });
+        advisory = facts.context;
       }
     }
     const bookkeeping =
       session.planMode && isClaudePlanModeBookkeepingTool(toolName)
         ? CLAUDE_PLAN_MODE_BOOKKEEPING_CONTEXT
         : undefined;
+    if (session.mode !== 'ask') {
+      await refreshTurnMode(session, turn);
+      if (stale(session, turn)) return denied('The owning turn was cancelled.');
+    }
     if (session.mode === 'full-access') return allowed(advisory ?? bookkeeping);
 
     const approval = approvalCheckForClaudeTool(
       toolName,
       rawInput,
       session.workspaceRoot,
+      {
+        toolFolder: await reportedToolFolder(
+          stringField(payload, 'cwd'),
+          session.workspaceRoot,
+        ),
+      },
     );
     if (approval.failClosedReason) return denied(approval.failClosedReason);
     const requirements = [approval, ...(approval.additionalRequirements ?? [])];
-    let carded = false;
-    for (const requirement of requirements) {
-      let verdict: Awaited<ReturnType<typeof evaluate>>;
-      try {
-        verdict = await evaluate(session, requirement.check);
-      } catch {
-        return denied(APPROVAL_CHECK_FAILED_MESSAGE);
+    for (;;) {
+      let ask:
+        | {
+            readonly index: number;
+            readonly requirement: (typeof requirements)[number];
+            readonly unreadable: boolean;
+          }
+        | undefined;
+      for (const [index, requirement] of requirements.entries()) {
+        let verdict: Awaited<ReturnType<typeof evaluate>>;
+        try {
+          verdict = await evaluate(session, requirement.check);
+        } catch {
+          return denied(APPROVAL_CHECK_FAILED_MESSAGE);
+        }
+        if (verdict.outcome === 'deny') return denied(verdict.message);
+        if (verdict.outcome === 'allow') {
+          answered.delete(index);
+          continue;
+        }
+        const seen = answered.get(index);
+        if (seen !== undefined && (seen || !verdict.unreadable)) continue;
+        ask ??= { index, requirement, unreadable: verdict.unreadable };
       }
-      if (verdict.outcome === 'deny') return denied(verdict.message);
-      if (verdict.outcome === 'allow') continue;
-      // A real ask: main shows the card and returns the click, nothing more.
+      if (ask === undefined) break;
+      const { requirement } = ask;
       const suggested = cardTarget(requirement.suggestedTarget);
       const owner = options.owner();
       const decision = owner
@@ -1147,26 +1173,11 @@ export function createClaudeTerminalHooks(
         : null;
       if (stale(session, turn)) return denied('The owning turn was cancelled.');
       if (decision === null) return denied(APPROVAL_CHECK_FAILED_MESSAGE);
-      if (decision.behavior === 'deny') {
-        await remember(session, decision, suggested);
-        return denied(userDeniedMessage(decision.message), decision.stopTurn);
-      }
       await remember(session, decision, suggested);
-      carded = true;
+      if (decision.behavior === 'deny')
+        return denied(userDeniedMessage(decision.message), decision.stopTurn);
+      answered.set(ask.index, ask.unreadable);
     }
-    // A deny rule saved while a card was open still wins over the click, for
-    // every requirement of the call, not only the one the card asked about.
-    if (carded)
-      for (const requirement of requirements) {
-        let recheck: Awaited<ReturnType<typeof evaluate>>;
-        try {
-          recheck = await evaluate(session, requirement.check);
-        } catch {
-          return denied(APPROVAL_CHECK_FAILED_MESSAGE);
-        }
-        if (recheck.outcome === 'deny') return denied(recheck.message);
-      }
-    // The mode may have been lowered while a card was open.
     const afterCard = await botModeRefusal(
       session,
       toolName,
@@ -1185,27 +1196,40 @@ export function createClaudeTerminalHooks(
     const owner = options.owner();
     switch (params.hookEventName) {
       case 'PreToolUse': {
-        // A retried hook for the same tool use joins its decision: one card.
-        const toolUseId = stringField(params.hookPayload, 'tool_use_id');
+        const { hookPayload } = params;
+        const toolUseId = stringField(hookPayload, 'tool_use_id');
         if (toolUseId === undefined)
-          return decideToolCall(session, params.hookPayload);
-        const joined = (entry: Decision): Promise<HookOutput> =>
-          entry.output.then((output) =>
-            // A lost reply's allow is not reused once that turn ended.
-            isAllow(output) && stale(session, entry.turn)
-              ? preToolUse('deny', {
-                  reason: 'The owning turn was cancelled.',
-                })
-              : output,
-          );
+          return decideToolCall(session, hookPayload);
+        const call = toolCallDigest(hookPayload);
         const known = session.decisions.get(toolUseId);
-        if (known) return joined(known);
-        const entry: Decision = {
-          turn: session.turn,
-          settled: false,
-          output: decideToolCall(session, params.hookPayload),
+        if (known && known.call !== call)
+          return preToolUse('deny', {
+            reason:
+              'Conflicting tool input reused an approval identity; denied by default.',
+          });
+        const turn = known?.turn ?? session.turn;
+        const answered: AnsweredChecks = known?.answered ?? new Map();
+        const deadline = AbortSignal.timeout(TOOL_CALL_DEADLINE_MS);
+        const again = async (saved: HookOutput): Promise<HookOutput> => {
+          if (!isAllow(saved)) return saved;
+          const current = await decideToolCall(
+            session,
+            hookPayload,
+            turn,
+            answered,
+            deadline,
+          );
+          return isAllow(current) ? saved : current;
         };
-        // Only settled decisions age out; one whose card is open stays.
+        const entry: Decision = {
+          turn,
+          call,
+          answered,
+          settled: false,
+          output: known
+            ? known.output.then(again)
+            : decideToolCall(session, hookPayload, turn, answered),
+        };
         const trim = (): void => {
           for (const [id, held] of session.decisions) {
             if (session.decisions.size <= 256) break;
@@ -1216,18 +1240,28 @@ export function createClaudeTerminalHooks(
           entry.settled = true;
           trim();
         };
-        // Both branches handled: a failed decision is the caller's deny, never
-        // an unhandled rejection here.
         entry.output.then(settle, settle);
         session.decisions.set(toolUseId, entry);
         trim();
         return entry.output;
       }
+      case 'Stop':
+      case 'StopFailure':
+        session.turnEnded = true;
+        return null;
       case 'UserPromptSubmit': {
-        // A new prompt starts the turn's latches over.
-        session.turnCancelled = false;
+        if (session.turnEnded || session.turnCancelled) {
+          if (session.turn.signal.aborted) session.turn = new AbortController();
+          session.turnEnded = false;
+          session.turnCancelled = false;
+          if (session.mode !== session.admittedMode)
+            await refreshTurnMode(session, session.turn, true);
+        }
         session.codeGraphBlockedThisTurn = false;
-        if (session.turn.signal.aborted) session.turn = new AbortController();
+        if (session.botHome !== undefined)
+          return params.botMemoryContext !== undefined
+            ? additionalContext('UserPromptSubmit', params.botMemoryContext)
+            : null;
         const facts = owner
           ? await owner.promptFacts(ownerScope(session), session.turn.signal)
           : { ledgerHint: null, botModesGovern: true };
@@ -1264,10 +1298,6 @@ export function createClaudeTerminalHooks(
     }
   }
 
-  /**
-   * Hands the answered hook to main, in order per session. Resolves true once
-   * main presented it, false when it did not; never rejects.
-   */
   function observe(
     session: Session,
     params: CoreTerminalClaudeHookParams,
@@ -1298,14 +1328,6 @@ export function createClaudeTerminalHooks(
     return session.observed.then(() => taken);
   }
 
-  /**
-   * How long a hook's answer waits for main's presentation: as when main
-   * answered them itself, a turn's last transcript import and plan
-   * settlement finish before the CLI moves on or exits. Each bound fits
-   * inside the CLI's own timeout for that hook (5 seconds for SessionStart
-   * and UserPromptSubmit, which also reads the prompt's facts first; 10 for
-   * the rest). A tool call's hooks never wait.
-   */
   const PRESENTATION_WAIT_MS: Readonly<Record<string, number>> = {
     SessionStart: 3_000,
     UserPromptSubmit: 2_500,
@@ -1316,19 +1338,12 @@ export function createClaudeTerminalHooks(
     SessionEnd: 8_000,
   };
 
-  /**
-   * Waits for main's presentation of a turn-boundary hook, at most its
-   * bound. A dead or hung main never holds the hook: past the bound it is
-   * answered anyway and the missed hand-back is logged (names only).
-   */
   async function awaitPresentation(
     presented: Promise<boolean>,
     params: CoreTerminalClaudeHookParams,
   ): Promise<void> {
     const { hookEventName } = params;
     const toolName = stringField(params.hookPayload, 'tool_name');
-    // A Code Graph call's result orients the next steering read: main
-    // records it first (inside PostToolUse's 5-second timeout).
     const bound =
       hookEventName === 'PostToolUse' &&
       toolName !== undefined &&
@@ -1372,8 +1387,10 @@ export function createClaudeTerminalHooks(
             params.scope,
           );
           if (!session) return Promise.resolve({ applied: false });
-          if (params.approvalMode !== undefined)
+          if (params.approvalMode !== undefined) {
+            session.admittedMode = params.approvalMode;
             session.mode = params.approvalMode;
+          }
           if (params.planMode !== undefined) session.planMode = params.planMode;
           if (params.sessionRules !== undefined) {
             try {
@@ -1381,27 +1398,24 @@ export function createClaudeTerminalHooks(
                 fromPortableApprovalRule,
               );
             } catch {
-              // An unreadable rule list keeps no allow and every deny it can.
               session.sessionRules = session.sessionRules.filter(
                 (rule) => rule.behavior === 'deny',
               );
             }
           }
-          if (params.turnCancelled) {
-            session.turnCancelled = true;
-            session.turn.abort(new Error('The owning turn was cancelled.'));
-          }
+          if (params.turnCancelled) cancelTurn(session);
           return Promise.resolve({ applied: true });
         },
-        'core.terminal.claude.session.close': (params, context) => {
+        'core.terminal.claude.session.close': async (params, context) => {
+          await opening.get(chatKey(params.scope))?.catch(() => undefined);
           const session = sessionFor(
             context.caller,
             params.sessionKey,
             params.scope,
           );
-          if (!session) return Promise.resolve({ applied: false });
+          if (!session) return { applied: false };
           drop(session, 'The terminal session closed.');
-          return Promise.resolve({ applied: true });
+          return { applied: true };
         },
         'core.terminal.claude.hook': async (params, context) => {
           const receivedAt = now();
@@ -1448,9 +1462,6 @@ export function createClaudeTerminalHooks(
       if (typeof sessionKey !== 'string') return undefined;
       const session = sessions.get(sessionKey);
       if (!session) {
-        // A launch whose session ended, or that this daemon never opened (a
-        // restart), never starts without its token. Main's own launches
-        // (Bot, App Advisor) carry theirs in the env and pass through.
         if (
           retired.has(sessionKey) ||
           typeof create.env?.[options.tokenEnvVar] !== 'string'
@@ -1464,7 +1475,7 @@ export function createClaudeTerminalHooks(
         return undefined;
       }
       if (
-        !sameScope(session.scope, {
+        !sameScope(terminalScope(session), {
           projectId: create.projectId,
           worktreeId: create.worktreeId,
           ...(typeof chatId === 'string' && { chatId }),
@@ -1478,9 +1489,34 @@ export function createClaudeTerminalHooks(
           retry: { kind: 'never' },
         });
       const token = session.token;
-      // Given once: a second start of the same launch has none.
       session.token = null;
       return { [options.tokenEnvVar]: token };
+    },
+    async botLaunchRoot(create) {
+      const sessionKey = create.env?.[options.sessionKeyEnvVar];
+      const chatId = create.env?.[options.chatIdEnvVar];
+      if (
+        create.kind !== 'managed' ||
+        create.cwdRelativePath !== '' ||
+        !isDesktopPeerCaller(create.caller) ||
+        typeof sessionKey !== 'string' ||
+        typeof chatId !== 'string'
+      )
+        return undefined;
+      const { projectId, worktreeId } = create;
+      const session = sessions.get(sessionKey);
+      if (
+        session?.botHome === undefined ||
+        session.token === null ||
+        !sameScope(session.scope, { projectId, worktreeId, chatId })
+      )
+        return undefined;
+      const home = await verifiedBotHome(session.scope, session.workspaceRoot);
+      return home === session.botHome ? home : undefined;
+    },
+    cancelTurn(sessionKey, scope) {
+      const session = sessions.get(sessionKey);
+      if (session && sameScope(session.scope, scope)) cancelTurn(session);
     },
     leaseEnded(leaseId, reason) {
       if (reason === 'released') keepRecent(releasedLeases, leaseId, 1_024);
@@ -1488,7 +1524,6 @@ export function createClaudeTerminalHooks(
         if (session.leaseId !== leaseId) continue;
         if (reason === 'released') drop(session, 'The desktop went away.');
         else {
-          // A sleeping desktop resumes the same session; its token is gone.
           session.leaseId = null;
           session.token = null;
         }

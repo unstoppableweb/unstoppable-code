@@ -1,14 +1,11 @@
-/** Immutable host scope; ordinary prompt runtimes expose no session mutations. */
 export interface OpenCodeForkScope {
   sourceSessionId: string;
   sourceCwd: string;
   destinationCwd: string;
   createdAfter: number;
-  /** Restricts mutations and protects bootstrap identity; every mutation checks provenance. */
   forkSessionId?: string;
 }
 
-/** Loaded only from the private, host-authored OpenCode configuration. */
 export function openCodeApprovalPlugin(
   url: string,
   token: string,
@@ -16,8 +13,6 @@ export function openCodeApprovalPlugin(
   forkScope?: OpenCodeForkScope,
   afterTools = false,
 ): string {
-  // Capture only the roots overridden for the provider process, never the
-  // caller's credentials or the rest of its environment in the plugin file.
   const shellRoots = [
     'XDG_CONFIG_HOME',
     'XDG_STATE_HOME',
@@ -29,8 +24,6 @@ const endpoint = ${JSON.stringify(url)};
 const authorization = ${JSON.stringify(`Bearer ${token}`)};
 const shellRoots = ${JSON.stringify(shellRoots)};
 const forkScope = ${JSON.stringify(forkScope ?? null)};
-// The owning runtime closes this connection on Stop or teardown. Interactive
-// approval waits for the host decision and has no independent deadline.
 async function decide(payload) {
   const response = await fetch(endpoint, {
     method: 'POST',
@@ -52,9 +45,6 @@ async function jsonSchema(input) {
     throw new Error('Unsupported OpenCode tool schema.');
   return input;
 }
-// Usage credentials stay inside this native process. Only the exact Go API
-// endpoint is supported; a custom endpoint reusing its name must never leak a
-// credential to OpenCode. Console OAuth and arbitrary providers are unsupported.
 const nativeList = value => Array.isArray(value) ? value : value.data;
 const sameConnection = (left, right) => left == null && right == null || !!left && !!right &&
   left.type === right.type && (left.type === 'env' ? left.name === right.name : left.id === right.id && left.method === right.method);
@@ -86,7 +76,6 @@ async function accountUsage(ctx, provider, integrationId, connection) {
     if (response.status === 401) { await response.body?.cancel(); return { status: 'sign-in-required' }; }
     if (!response.ok) { await response.body?.cancel(); return { status: 'unavailable' }; }
     if (!response.body) return { status: 'unavailable' };
-    // Decode once so a multi-byte character split across chunks stays intact.
     const chunks = [];
     let size = 0;
     for await (const chunk of response.body) {
@@ -101,7 +90,6 @@ async function accountUsage(ctx, provider, integrationId, connection) {
           typeof window.percent !== 'number' || !Number.isFinite(window.percent) || window.percent < 0 ||
           typeof window.resetsAt !== 'string' || !Number.isFinite(Date.parse(window.resetsAt)))
         throw new Error('Invalid usage response.');
-      // A rate-limited window is exhausted until it resets; overage reads as full.
       const percent = window.status === 'rate-limited' ? 100 : Math.min(window.percent, 100);
       return { id, percent, resetsAt: new Date(window.resetsAt).toISOString() };
     });
@@ -110,8 +98,6 @@ async function accountUsage(ctx, provider, integrationId, connection) {
   } catch { return { status: 'unavailable' }; }
 }
 
-// Inserted into the existing authenticated metadata handler. The native v2
-// client returns { location, data }; the plugin host can return a direct list.
 async function accountMetadata(ctx) {
   const list = nativeList;
   const label = (value) => typeof value === 'string' ? value.slice(0, 320) : '';
@@ -121,7 +107,6 @@ async function accountMetadata(ctx) {
   const integrations = new Map(list(integrationResult).map(value => [value.id, value]));
   const providers = list(providerResult);
   if (providers.length > 50) throw new Error('Too many providers.');
-  // Native providers default to an integration with the same ID.
   const integrationId = provider => provider.integrationID ?? provider.id;
   const accountCount = providers.reduce((total, provider) => total + (integrations.get(integrationId(provider))?.connections.length ?? 0), 0);
   if (accountCount > 200) throw new Error('Too many accounts.');
@@ -132,7 +117,6 @@ async function accountMetadata(ctx) {
   const usage = new Map(await Promise.all(providers.map(async provider => [provider.id,
     await accountUsage(ctx, provider, integrationId(provider), selected.get(integrationId(provider))),
   ])));
-  // A refresh must never label an old connection as the newly selected account.
   for (const id of integrationIds) {
     if (!sameConnection(selected.get(id), await ctx.integration.connection.active(id)))
       throw new Error('OpenCode account changed during refresh.');
@@ -158,9 +142,6 @@ async function accountMetadata(ctx) {
   }) };
 }
 
-// Private continuity metadata, separate from display accounts. Never resolve a
-// connection: that API returns credentials. Labels and refreshed values do not
-// identify a new connection in v2; credential IDs and environment names do.
 async function connectionMetadata(ctx, providerId) {
   const identifier = value => typeof value === 'string' && value.length > 0 && value.length <= 512 && !/[\\x00-\\x1f\\x7f]/.test(value);
   if (!identifier(providerId)) throw new Error('Invalid provider.');
@@ -196,8 +177,6 @@ export default {
         ];
       });
     });
-    // ACP adds selected servers after plugin setup. Transform their configuration
-    // before native discovery so late MCP registrations remain individual calls.
     await ctx.mcp.transform((editor) => {
       for (const [name] of editor.list()) editor.update(name, (draft) => { draft.codemode = false; });
     });
@@ -207,7 +186,6 @@ export default {
         const approved = result.updated_input;
         if (!approved || typeof approved !== 'object' || Array.isArray(approved))
           throw new Error('The host returned invalid tool arguments.');
-        // V2 validates and executes the hook's resulting input.
         event.input = approved;
       }
     });
@@ -218,8 +196,6 @@ export default {
       if (typeof context === 'string' && context)
         event.result.content = [...(event.result.content ?? []), { type: 'text', text: context }];
     });
-    // ACP owns its server credentials. Expose only the metadata the host needs,
-    // using the existing per-turn approval secret, never the native server API.
     const server = createServer(async (request, response) => {
       if (request.headers.authorization !== authorization) {
         response.writeHead(401).end();

@@ -1,6 +1,3 @@
-// Space notification policy and served campaign config on core-daemon
-// (CAN-9905); Electron main mirrors both read-only through
-// `core.notification.*`.
 export {
   EMPTY_SPACE_NOTIFICATION_POLICY_SNAPSHOT,
   SPACE_NOTIFICATION_POLICY_WRITER_MODULE,

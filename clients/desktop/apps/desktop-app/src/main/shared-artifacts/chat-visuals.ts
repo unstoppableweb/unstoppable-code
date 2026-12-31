@@ -1,17 +1,14 @@
 import type { CanopyCallerDescriptor } from '@canopy/protocol/canopy-core';
+import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
 import type { PersistedVisualReference } from '@canopy/agent-transcript/types';
+import {
+  findChatVisualOnDaemon,
+  routesChatVisualFindToDaemon,
+} from '../canopy-runtime/daemon-chat-visual-find-route';
 import { getDesktopCanopyRuntime } from '../canopy-runtime/desktop-runtime-access';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../canopy-runtime/desktop-runtime-identity';
 import { getAdmittedChatStateService } from '../services/chat-state-service';
-
-/**
- * Chat visual access for shared artifacts (CAN-8018), behind the core chat
- * boundary. Bytes are read through `core.chat.visual.read`, the same
- * operation the renderer's visual reads use. Locating a visual by its anchor
- * or `vis_…` id has no core operation yet, so that one bounded, read-only
- * lookup is the inventoried direct read (scripts/lib/check-core-chat-boundary.mjs).
- * Neither ever writes chat state.
- */
+import { sharedArtifactFailure } from './hosted-client';
 
 const caller: CanopyCallerDescriptor = {
   principalId: 'local-desktop-user',
@@ -20,6 +17,22 @@ const caller: CanopyCallerDescriptor = {
   interfaceKind: 'desktop',
   grants: ['core.chat.read'],
 };
+
+const PERMANENT_REFUSALS: ReadonlySet<string> = new Set([
+  'invalid_argument',
+  'failed_precondition',
+  'permission_denied',
+  'capability_unavailable',
+]);
+
+function isPermanentRefusal(error: unknown): boolean {
+  if (!(error instanceof CanopyOperationError)) return false;
+  const { kind, retry } = error.payload;
+  return (
+    PERMANENT_REFUSALS.has(kind) &&
+    !(kind === 'capability_unavailable' && retry.kind === 'after_refresh')
+  );
+}
 
 export interface SharedArtifactVisualScope {
   readonly projectId: string;
@@ -32,11 +45,6 @@ export interface FoundSharedArtifactVisual {
   readonly reference: PersistedVisualReference;
 }
 
-/**
- * The visual in `chatId` matching an anchor or a `vis_…` id, or undefined.
- * The scope's repository only knows its own chats, so this also checks that
- * the chat belongs to the project and worktree.
- */
 export async function findSharedArtifactVisual(
   scope: SharedArtifactVisualScope,
   chatId: string,
@@ -44,8 +52,26 @@ export async function findSharedArtifactVisual(
     | { readonly messageId: string; readonly toolUseId: string }
     | { readonly visualId: string },
 ): Promise<FoundSharedArtifactVisual | undefined> {
-  // CAN-9909 Z-P0: once the daemon hosts chats main has no chat state
-  // service and no core operation locates a visual yet, so it is not found.
+  if (routesChatVisualFindToDaemon()) {
+    try {
+      const found = await findChatVisualOnDaemon(
+        scope,
+        chatId,
+        'visualId' in match
+          ? { kind: 'visual', visualId: match.visualId }
+          : {
+              kind: 'anchor',
+              messageId: match.messageId,
+              toolUseId: match.toolUseId,
+            },
+      );
+      return found ?? undefined;
+    } catch (error) {
+      throw sharedArtifactFailure(
+        isPermanentRefusal(error) ? 'failed_precondition' : 'unavailable',
+      );
+    }
+  }
   try {
     return await getAdmittedChatStateService()?.findVisualReference(
       scope,
@@ -57,7 +83,6 @@ export async function findSharedArtifactVisual(
   }
 }
 
-/** Raw bytes `[offset, offset + limit)` of a stored visual. */
 export async function readSharedArtifactVisual(input: {
   readonly scope: SharedArtifactVisualScope;
   readonly chatId: string;
@@ -78,7 +103,6 @@ export async function readSharedArtifactVisual(input: {
       toolUseId: input.visual.toolUseId,
       reference: {
         ...reference,
-        // The protocol takes mutable pairs; the stored type is readonly.
         ...(heights
           ? {
               heights: heights.map(([width, height]): [number, number] => [

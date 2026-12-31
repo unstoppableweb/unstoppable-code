@@ -6,17 +6,6 @@ import {
   type ProviderProcess,
 } from './provider-launch';
 
-/*
- * CAN-9911 T06 (Q1): the daemon's narrow Codex admin. One bundled
- * `codex app-server` per operation, JSON-RPC over JSONL, and only the six
- * marketplace methods (`plugin/installed`: CAN-9911 BF1, as main resolves a
- * registration `plugin/list` omits) plus the read-only `skills/list` the
- * provider carry-over summary counts with and a fixed passive account read (CAN-9909). It is not the agent runtime's pooled connection: it
- * holds no thread, auth session or MCP broker, and stops its process as soon
- * as the one answer arrives. The process starts through the launch port, so
- * the launch environment (CAN-7798) decides its credentials.
- */
-
 export const CODEX_ADMIN_METHODS = [
   'marketplace/add',
   'marketplace/upgrade',
@@ -24,7 +13,6 @@ export const CODEX_ADMIN_METHODS = [
   'plugin/list',
   'plugin/read',
   'plugin/installed',
-  // CAN-9909: read-only, for the provider carry-over summary's skill count.
   'skills/list',
 ] as const;
 export type CodexAdminMethod = (typeof CODEX_ADMIN_METHODS)[number];
@@ -37,28 +25,10 @@ export interface CodexAdminClientOptions {
     readonly version: string;
   };
   readonly timeoutMs?: number;
-  readonly maxOutputBytes?: number;
-  /**
-   * CAN-10040: the `-c` overrides that keep this app-server's startup
-   * marketplace auto-upgrade off the marketplaces a share named. Every
-   * `codex app-server` runs that sync once at start, so this one does too.
-   * The composition passes `sharedMarketplaceGuardArgs`
-   * (`@canopy/execution-engine`), computed from the launcher's exact
-   * environment at each call. Required, so no launcher can leave it out; a
-   * rejection fails the request before anything starts.
-   */
   readonly sharedMarketplaceGuardArgs: () => Promise<readonly string[]>;
 }
 
 export interface CodexAdminRequestOptions {
-  /**
-   * Cancels the request: checked before the guard is read, handed to the
-   * launch port, and settles the conversation as aborted (the process is
-   * stopped in every case). Per-request config args are not an option here:
-   * the guard must stay the last args, so a caller that needs extra `-c`
-   * overrides composes them ahead of the guard in its own
-   * `sharedMarketplaceGuardArgs`.
-   */
   readonly signal?: AbortSignal;
 }
 
@@ -70,7 +40,6 @@ export interface CodexAdminClient {
   ): Promise<unknown>;
 }
 
-/** A JSON-RPC error the app-server answered; the message is the server's. */
 export class CodexAdminJsonRpcError extends Error {
   constructor(
     readonly code: number,
@@ -88,7 +57,6 @@ const WRITE_ID = 3;
 
 interface CheckedPluginWrite {
   readonly method: 'plugin/install' | 'plugin/uninstall';
-  /** Synchronous: the last lease/deadline check and write cannot straddle an await. */
   beforeSend(listing: unknown): Readonly<Record<string, unknown>>;
 }
 
@@ -103,7 +71,6 @@ interface JsonRpcReply {
   readonly error?: { readonly code?: unknown; readonly message?: unknown };
 }
 
-/** Sends one request after the handshake and resolves with its result. */
 function converse(
   child: ProviderProcess,
   method: CodexAdminMethod | 'account/read',
@@ -113,16 +80,12 @@ function converse(
   write?: CheckedPluginWrite,
 ): Promise<unknown> {
   const timeoutMs = options.timeoutMs ?? PROVIDER_CLI_TIMEOUT_MS;
-  const maxOutputBytes =
-    options.maxOutputBytes ?? PROVIDER_CLI_MAX_OUTPUT_BYTES;
   return new Promise<unknown>((resolve, reject) => {
     let expected = INITIALIZE_ID;
     let settled = false;
     let outputBytes = 0;
     const lines = createJsonLineStream(child.stdout);
     let abortListener: (() => void) | undefined;
-    // Declared before any path can settle: a request cancelled before the
-    // timer starts must settle as cancelled, not hit the timer's TDZ.
     const timeout: { timer?: ReturnType<typeof setTimeout> } = {};
     const finish = (outcome: () => void): void => {
       if (settled) return;
@@ -146,10 +109,6 @@ function converse(
       abortListener = (): void => fail(new Error('Discovery aborted'));
       signal.addEventListener('abort', abortListener, { once: true });
     }
-    // ChildProcess errors do not cover the Writable: a broken pipe (EPIPE)
-    // while the app-server exits must reject this request, never escape as an
-    // uncaught error. The listener stays on the discarded pipe for late errors
-    // during shutdown; after settlement it is a no-op.
     child.stdin.on('error', fail);
     if (write)
       void child.exited.then(() => fail(new Error('Codex exited.')), fail);
@@ -176,7 +135,7 @@ function converse(
     child.stdout.on('data', (chunk: Buffer | string) => {
       outputBytes +=
         typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
-      if (outputBytes > maxOutputBytes)
+      if (outputBytes > PROVIDER_CLI_MAX_OUTPUT_BYTES)
         finish(() =>
           reject(new Error(`Codex answered ${method} with too much output.`)),
         );
@@ -195,7 +154,6 @@ function converse(
       } catch {
         return;
       }
-      // A request from the server: this client serves none.
       if (reply?.method !== undefined && reply.id !== undefined) {
         send({
           id: reply.id,
@@ -228,8 +186,6 @@ function converse(
         expected = WRITE_ID;
         try {
           const checked = write.beforeSend(reply.result);
-          // After commit only the owned launcher bounds the child. Never
-          // kill an active cache write on the admin conversation clock.
           clearTimeout(timer);
           send({ id: WRITE_ID, method: write.method, params: checked });
         } catch (error) {
@@ -250,13 +206,10 @@ function converse(
   });
 }
 
-/** CAN-10040: the one admin app-server launch. Every conversation, read or
- * checked write, starts here so the guard args follow the subcommand. */
 async function launchAdminAppServer(
   options: CodexAdminClientOptions,
   signal?: AbortSignal,
 ): Promise<ProviderProcess> {
-  // Read at every start, never cached: a share may name it since.
   const guardArgs = await options.sharedMarketplaceGuardArgs();
   const child = await options.launch.launch({
     provider: 'codex',
@@ -279,8 +232,6 @@ export function createCodexAdminClient(
   };
 }
 
-/** Only this paired exchange can mutate plugins. The general request allowlist
- * deliberately cannot send a write or replay a check on a restarted process. */
 export async function runCheckedCodexPluginWrite(
   options: CodexAdminClientOptions,
   write: CheckedPluginWrite,
@@ -304,11 +255,136 @@ export async function runCheckedCodexPluginWrite(
   }
 }
 
-/** Keep account/read off the catalog method allowlist. No caller can request a token refresh. */
 export function readCodexAdminAccount(
   options: CodexAdminClientOptions,
 ): Promise<unknown> {
   return requestOnce(options, 'account/read', { refreshToken: false });
+}
+
+const DEVICE_LOGIN_START_TIMEOUT_MS = 30_000;
+
+export interface CodexDeviceLogin {
+  readonly verificationUrl: string;
+  readonly userCode: string;
+  readonly completed: Promise<boolean>;
+  stop(): Promise<void>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export async function startCodexDeviceLogin(
+  options: CodexAdminClientOptions,
+  signal: AbortSignal,
+): Promise<CodexDeviceLogin> {
+  signal.throwIfAborted();
+  const child = await launchAdminAppServer(options, signal);
+  child.stderr?.resume();
+  const stop = async (): Promise<void> => {
+    child.kill();
+    await child.exited.catch(() => undefined);
+  };
+  let finish: (success: boolean) => void = () => undefined;
+  const completed = new Promise<boolean>((resolve) => {
+    finish = resolve;
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const login = await new Promise<
+      Pick<CodexDeviceLogin, 'verificationUrl' | 'userCode'>
+    >((resolve, reject) => {
+      const outcomes = new Map<string, boolean>();
+      let activeLoginId: string | undefined;
+      const settle = (): void => {
+        const outcome =
+          activeLoginId === undefined ? undefined : outcomes.get(activeLoginId);
+        if (outcome !== undefined) finish(outcome);
+      };
+      const lost = (): void => {
+        reject(new Error('Codex stopped before the login finished.'));
+        finish(false);
+      };
+      const send = (payload: Record<string, unknown>): void => {
+        child.stdin.write(`${JSON.stringify(payload)}\n`, (error) => {
+          if (error) lost();
+        });
+      };
+      timer = setTimeout(lost, DEVICE_LOGIN_START_TIMEOUT_MS);
+      child.stdin.on('error', lost);
+      const lines = createJsonLineStream(child.stdout);
+      lines.on('error', lost);
+      lines.on('end', lost);
+      lines.on('data', (line: string) => {
+        let message: unknown;
+        try {
+          message = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (!isRecord(message)) return;
+        if (message.method !== undefined) {
+          if (message.id !== undefined)
+            send({
+              id: message.id,
+              error: { code: METHOD_NOT_FOUND, message: 'Not supported.' },
+            });
+          else if (
+            message.method === 'account/login/completed' &&
+            isRecord(message.params) &&
+            typeof message.params.loginId === 'string' &&
+            outcomes.size < 16
+          ) {
+            outcomes.set(
+              message.params.loginId,
+              message.params.success === true,
+            );
+            settle();
+          }
+          return;
+        }
+        if (message.id === INITIALIZE_ID && message.error === undefined) {
+          send({ method: 'initialized' });
+          send({
+            id: REQUEST_ID,
+            method: 'account/login/start',
+            params: { type: 'chatgptDeviceCode' },
+          });
+          return;
+        }
+        if (message.id !== INITIALIZE_ID && message.id !== REQUEST_ID) return;
+        const { result } = message;
+        if (
+          !isRecord(result) ||
+          result.type !== 'chatgptDeviceCode' ||
+          typeof result.loginId !== 'string' ||
+          typeof result.verificationUrl !== 'string' ||
+          typeof result.userCode !== 'string'
+        )
+          return lost();
+        activeLoginId = result.loginId;
+        resolve({
+          verificationUrl: result.verificationUrl,
+          userCode: result.userCode,
+        });
+        settle();
+      });
+      send({
+        id: INITIALIZE_ID,
+        method: 'initialize',
+        params: {
+          clientInfo: options.clientInfo,
+          capabilities: { experimentalApi: true, requestAttestation: false },
+        },
+      });
+    });
+    return { ...login, completed, stop };
+  } catch (error) {
+    await stop();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function requestOnce(

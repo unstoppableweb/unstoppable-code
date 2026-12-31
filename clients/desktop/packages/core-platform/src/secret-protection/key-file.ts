@@ -23,15 +23,6 @@ import {
   type PrivateFileServices,
 } from './private-file';
 
-/*
- * CAN-10781 (b1): the vault's key slot as a 0600 file owned by the service
- * user, for headless Linux servers that chose it at service install. The KEK
- * is plaintext at rest, protected only by Unix permissions; the vault entries
- * stay sealed. Never a fallback: only an explicit selection composes it.
- * Never prompts. Refuses without repair. Local filesystems only.
- */
-
-/** `<secure>/vault-key/`: not `vault-key-slots`, the native catalog member. */
 export const SERVER_KEY_FILE_FOLDER = 'vault-key';
 
 export function serverKeyFileFolder(secureDataRoot: string): string {
@@ -54,7 +45,6 @@ function sha256(...parts: readonly Uint8Array[]): Buffer {
   return hash.digest();
 }
 
-/** Binds a file to its format, brand+build service, authority and slot. */
 function namespaceDigest(namespace: KeychainNamespace, slot: string): Buffer {
   return sha256(
     Buffer.from(
@@ -64,7 +54,6 @@ function namespaceDigest(namespace: KeychainNamespace, slot: string): Buffer {
   );
 }
 
-/** The caller zeroes the result. */
 function encode(material: Uint8Array, digest: Buffer): Buffer {
   const body = HEADER_BYTES + DIGEST_BYTES + material.byteLength;
   const bytes = Buffer.alloc(body + DIGEST_BYTES);
@@ -77,7 +66,6 @@ function encode(material: Uint8Array, digest: Buffer): Buffer {
   return bytes;
 }
 
-/** A fresh copy of the material, or null for anything malformed or foreign. */
 function decode(bytes: Buffer, digest: Buffer): Uint8Array | null {
   if (bytes.byteLength < HEADER_BYTES + DIGEST_BYTES * 2 + 1) return null;
   if (!bytes.subarray(0, MAGIC.byteLength).equals(MAGIC)) return null;
@@ -157,12 +145,10 @@ async function writeKeyFile(
 
 export interface KeyFileSecretProtectionOptions {
   readonly secureDataRoot: string;
-  /** Undefined without a local authority: every call is refused. */
   readonly namespace: KeychainNamespace | undefined;
   readonly secureFiles: PrivateFileServices;
 }
 
-/** POSIX only. One call at a time; callers own lifetime tracking and drain. */
 export function createKeyFileSecretProtection(
   options: KeyFileSecretProtectionOptions,
 ): PlatformSecretProtectionServices {
@@ -170,19 +156,8 @@ export function createKeyFileSecretProtection(
   const namespace = options.namespace && { ...options.namespace };
   const { secureFiles } = options;
   let tail: Promise<unknown> = Promise.resolve();
-  /*
-   * Slots whose last write ended uncertain: readable bytes may not be on
-   * disk, so they never read present until a write succeeds. No re-sync:
-   * after a failed fsync, Linux may report a later one clean without writing
-   * the data. A new process reads whatever survived.
-   */
   const undurable = new Set<string>();
 
-  /**
-   * Starts no work after the signal aborts. Without an authority it touches
-   * no file and returns `unbound`; unexpected errors, raised before anything
-   * changed, become `fallback`.
-   */
   function serialized<T>(
     signal: AbortSignal,
     results: { readonly unbound: T; readonly fallback: T },
@@ -206,7 +181,6 @@ export function createKeyFileSecretProtection(
 
   const file = (name: string): string => join(folder, `${name}.key`);
 
-  /** Creates the folder private, or verifies an existing one, then syncs its entry. */
   async function ensureFolder(): Promise<
     'ready' | 'insecure' | 'denied' | 'failed'
   > {
@@ -226,8 +200,6 @@ export function createKeyFileSecretProtection(
       action: created ? 'restrict' : 'verify',
     });
     if (checked.state !== 'private') return 'insecure';
-    // Also when it existed: a run that stopped before this sync left the
-    // folder's entry unsynced, and a key inside it is durable only with it.
     await secureFiles.syncDirectory(options.secureDataRoot);
     return 'ready';
   }
@@ -339,7 +311,6 @@ export function createKeyFileSecretProtection(
               if (folderState === 'insecure') return BLOCKED_UNAVAILABLE;
               if (folderState === 'failed') return { kind: 'failed' };
             }
-            // The commit point: nothing has changed the slot before it.
             call.signal.throwIfAborted();
             const bytes = encode(owned, namespaceDigest(bound, name));
             let written: PlatformKeySlotWriteResult;

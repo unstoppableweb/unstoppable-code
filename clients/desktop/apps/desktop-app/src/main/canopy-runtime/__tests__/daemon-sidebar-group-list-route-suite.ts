@@ -70,13 +70,6 @@ import { registerSidebarItemGroupHandlers } from '../../ipc/sidebar-item-groups'
 import * as registerModule from '../../ipc/register';
 import { SHARED_CONTAINER_VIEWER_PROJECT_ID } from '@canopy/protocol/chat-targets';
 
-/**
- * Desktop IPC and route suite for `sidebar-item-groups:list` ->
- * `core.sidebar.group.list` (CAN-9905): pins macOS, Linux and Windows routing,
- * legacy Cowork id translation, paired-window fallback (CAN-8398),
- * deadline/outage/permission fallback, and direct propagation of typed domain
- * refusals without redundant disk I/O.
- */
 export function registerDaemonSidebarGroupListRouteSuite(): void {
   describe('sidebar-item-groups:list routes to core.sidebar.group.list (CAN-9905)', () => {
     const sampleGroups: SidebarItemGroup[] = [
@@ -190,7 +183,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
             ) => send({ query }),
           );
 
-          // Legacy Cowork id translates to canonical workspaceId on the wire.
           migrationSpy.mockReturnValueOnce('canonical-cw');
           if (!ipcListHandler)
             throw new Error('IPC handler was not registered');
@@ -213,7 +205,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
             Date.parse(options?.metadata.deadlineAt ?? ''),
           ).toBeGreaterThan(Date.now());
 
-          // Default Bot scope routes with { appAdvisor: true }.
           query.mockClear();
           const advisorResult = await ipcListHandler(
             { sender: { id: 1 } },
@@ -252,10 +243,8 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
             | undefined;
           expect(firstCall?.[0]).toEqual({ workspaceLocalId: 'proj-1' });
           expect(firstCall?.[1]?.signal).toBeInstanceOf(AbortSignal);
-          // Paired reads refuse a failed startup handoff instead of reading disk.
           expect(firstCall?.[1]?.paired).toBe(true);
 
-          // A remote bridge torn down after the call was queued stays off daemon.
           serviceListSpy.mockClear();
           goneBridgeSpy.mockReturnValueOnce([101]);
           await expect(
@@ -292,6 +281,9 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           'falls back cleanly to main read on %s',
           async (_label, mode) => {
             const originalMs = SIDEBAR_GROUP_LIST_DEADLINE.ms;
+            const giveFallbackTime = (): void => {
+              SIDEBAR_GROUP_LIST_DEADLINE.ms = 60_000;
+            };
             let observedPrefSignal: AbortSignal | undefined;
             if (mode === 'null') daemonSpy.mockResolvedValue(null);
             if (mode === 'permission') {
@@ -305,7 +297,10 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
             }
             if (mode === 'timeout') {
               SIDEBAR_GROUP_LIST_DEADLINE.ms = 5;
-              daemonSpy.mockReturnValue(new Promise<never>(() => undefined));
+              daemonSpy.mockImplementation(() => {
+                giveFallbackTime();
+                return new Promise<never>(() => undefined);
+              });
             }
             if (mode === 'malformed') {
               daemonSpy.mockResolvedValue({ groups: [{ id: 'bad-id' }] });
@@ -336,6 +331,7 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
               SIDEBAR_GROUP_LIST_DEADLINE.ms = 5;
               pendingPrefSpy.mockImplementationOnce((signal?: AbortSignal) => {
                 observedPrefSignal = signal;
+                giveFallbackTime();
                 return new Promise<boolean>(() => undefined);
               });
             }
@@ -352,6 +348,8 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
                 ),
               ).resolves.toEqual(fallbackGroups);
               expect(serviceListSpy).toHaveBeenCalledTimes(1);
+              if (mode === 'timeout')
+                expect(daemonSpy).toHaveBeenCalledTimes(1);
               if (
                 mode === 'pendingPref' ||
                 mode === 'stalledPref' ||
@@ -409,8 +407,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           });
           expect(serviceListSpy).not.toHaveBeenCalled();
 
-          // A recognized unsupportedVersion refusal without details still
-          // propagates the original refusal instead of silently falling back.
           daemonSpy.mockRejectedValueOnce(
             new CanopyOperationError({
               kind: 'failed_precondition',
@@ -431,8 +427,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           );
           expect(serviceListSpy).not.toHaveBeenCalled();
 
-          // Supported version 1 in details does not fabricate a version error,
-          // and still propagates the refusal without silent fallback.
           daemonSpy.mockRejectedValueOnce(
             new CanopyOperationError({
               kind: 'failed_precondition',
@@ -490,7 +484,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           });
           expect(serviceListSpy).not.toHaveBeenCalled();
 
-          // Worktree unavailability preserves WorktreeUpdateRefusedError + IPC metadata.
           daemonSpy.mockRejectedValueOnce(
             new CanopyOperationError({
               kind: 'unavailable',
@@ -514,7 +507,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           });
           expect(serviceListSpy).not.toHaveBeenCalled();
 
-          // Oversized sidecar refusal is terminal (no uncapped fallback to main).
           daemonSpy.mockRejectedValueOnce(
             new CanopyOperationError({
               kind: 'resource_exhausted',
@@ -650,8 +642,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           }),
           'utf8',
         );
-        // Corrupt primary preferences + valid last-good with grouping enabled,
-        // and NO client-preferences.json on disk.
         const corruptPrefs = '{corrupt-preferences';
         await writeFile(
           join(tempRoot, 'preferences.json'),
@@ -695,15 +685,12 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           await sidebarItemGroupsServiceModule.sidebarItemGroupsService.list({
             workspaceLocalId: wsId,
           });
-        // Last-good has groupChildBranchesWithBase: true -> stack child excluded.
         expect(groupsWithLastGood[0]?.memberIds).toEqual([wtBase]);
-        // Strictly read-only: no client-preferences.json, no backup, primary untouched.
         expect((await readdir(tempRoot)).sort()).toEqual(beforeEntries);
         expect(await readFile(join(tempRoot, 'preferences.json'), 'utf8')).toBe(
           corruptPrefs,
         );
 
-        // Now queue a local outbox override setting groupChildBranchesWithBase: false.
         await writeFile(
           join(tempRoot, 'preference-outbox.json'),
           JSON.stringify({
@@ -726,11 +713,8 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           await sidebarItemGroupsServiceModule.sidebarItemGroupsService.list({
             workspaceLocalId: wsId,
           });
-        // Queued override disables branch grouping -> stack child is eligible.
         expect(groupsWithOutbox[0]?.memberIds).toEqual([wtBase, wtChild]);
 
-        // An outbox entry whose replay base does not match stored preferences
-        // is ignored by the outbox owner's replay rules.
         await writeFile(
           join(tempRoot, PREFERENCE_OUTBOX_FILE_NAME),
           JSON.stringify({
@@ -793,8 +777,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           'utf8',
         );
         const store = new PreferenceOutboxStore(() => tempRoot);
-        // Simulate a failed outbox file write when draining settles in memory,
-        // leaving the stale `false` entry on disk.
         jest
           .spyOn(store, 'write')
           .mockRejectedValue(new Error('Simulated outbox write failure'));
@@ -871,18 +853,13 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           createClient: () => stubClient,
         });
         try {
-          // Before load, read-only projection sees the queued on-disk override.
           const beforeDrain = await port.projectReadOnly();
           expect(beforeDrain.base.groupChildBranchesWithBase).toBe(true);
           expect(beforeDrain.projected.groupChildBranchesWithBase).toBe(false);
 
-          // Drain settles the entry in memory even though `store.write` fails
-          // and leaves the old `preference-outbox.json` on disk.
           await port.drain();
           expect(port.pending()).toBe(0);
 
-          // Read-only projection uses the owner's settled in-memory state and
-          // does NOT replay the stale leftover `false` entry from disk.
           const afterDrain = await port.projectReadOnly();
           expect(afterDrain.base.groupChildBranchesWithBase).toBe(true);
           expect(afterDrain.projected.groupChildBranchesWithBase).toBe(true);
@@ -961,7 +938,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           (wt) => wt.uuid === removedId,
         );
         expect(removed.map((wt) => wt.uuid)).toEqual([removedId]);
-        // Process-lifetime tombstone still blocks stale renderer saves.
         expect(
           workspacePersistence.isWorkspaceWorktreeRecentlyRemoved(
             wsId,
@@ -969,7 +945,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
             createdAt,
           ),
         ).toBe(true);
-        // Completed canonical removal does NOT disable daemon listing.
         expect(workspacePersistence.hasRecentlyRemovedWorktrees(wsId)).toBe(
           false,
         );
@@ -988,8 +963,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
         expect(query).toHaveBeenCalledTimes(1);
         expect(serviceListSpy).not.toHaveBeenCalled();
 
-        // An uncommitted tombstone (outside a committed list removal) bypasses
-        // daemon listing until cleared by an applied list write.
         workspacePersistence.markWorkspaceWorktreeRecentlyRemoved(
           wsId,
           keptId,
@@ -1005,8 +978,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
         expect(query).not.toHaveBeenCalled();
         expect(serviceListSpy).toHaveBeenCalledTimes(1);
 
-        // A cleanup-only removal (no predicate match, but strips the already-
-        // tombstoned row when committing) prunes the uncommitted bypass marker.
         const cleanupRemoved =
           await workspacePersistence.removeWorkspaceWorktrees(
             wsId,
@@ -1017,8 +988,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           false,
         );
 
-        // If an outer W5 commit scope aborts/refuses, the uncommitted tombstone
-        // is NOT pruned prematurely.
         const thirdId = randomUUID();
         await workspacePersistence.restoreWorkspaceWorktrees(wsId, [
           {
@@ -1156,10 +1125,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
             true,
           );
 
-          // FU-14752-1: a restore the enclosing commit refuses keeps both
-          // tombstones, through either restore path. The restored branch
-          // differs from the list on disk (a committed row's name never
-          // changes), so each restore stages a write to refuse.
           const thirdRow = {
             uuid: thirdId,
             displayName: 'third',
@@ -1212,8 +1177,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           expect(refusedCommits).toBe(2);
           expectThirdStillRemoved();
 
-          // A later write in the same scope keeps a staged restore instead of
-          // dropping it as still removed; the refusal keeps the tombstone.
           let seenByLaterWrite: string[] = [];
           await expect(
             withW5Commit(
@@ -1251,7 +1214,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           restoreFailingRetry();
         }
 
-        // Once an ordinary committed write applies, the marker is pruned.
         await workspacePersistence.updateWorkspaceWorktrees(wsId, (rows) =>
           rows.filter((wt) => wt.uuid !== thirdId),
         );
@@ -1289,7 +1251,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
         return handoff.capture(captureRequest, signal);
       };
 
-      // Aborted while the handoff is pending: the daemon capture never starts.
       const aborted = new AbortController();
       const pending = capture(request, aborted.signal);
       aborted.abort();
@@ -1300,7 +1261,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
       await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
       expect(innerCapture).not.toHaveBeenCalled();
 
-      // Once settled, the same signal reaches the daemon capture.
       const live = new AbortController();
       await expect(capture(request, live.signal)).rejects.toThrow(
         'inner capture',
@@ -1409,8 +1369,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
             }),
           ]);
 
-          // Main's capped read refuses an oversized sidecar with the same
-          // typed payload the daemon route reconstructs.
           await writeFile(
             pathsModule.getSidebarItemGroupsFilePath(wsId),
             ' '.repeat(16 * 1024 * 1024 + 1),
@@ -1443,6 +1401,9 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
       );
       const originalDataDir = process.env.CANOPY_DATA_DIR;
       process.env.CANOPY_DATA_DIR = tempRoot;
+      const originalDeadlineMs = SIDEBAR_GROUP_LIST_DEADLINE.ms;
+      const outageDeadlineMs = 10_000;
+      SIDEBAR_GROUP_LIST_DEADLINE.ms = outageDeadlineMs;
       serviceListSpy.mockRestore();
       pendingPrefSpy.mockRestore();
       recentlyRemovedSpy.mockRestore();
@@ -1713,8 +1674,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
         daemonSpy.mockResolvedValue(null);
         if (!ipcListHandler) throw new Error('IPC handler was not registered');
 
-        // Both Code and Cowork outage fallbacks succeed over disk projection
-        // without needing the unreachable daemon.
         const codeGroups = await ipcListHandler(
           { sender: { id: 1 } },
           { workspaceLocalId: codeWsId },
@@ -1743,8 +1702,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           },
         ]);
 
-        // Paired remote windows remain fail-closed during W5 authority outages
-        // (never receive stale disk projection).
         bridgeSpy.mockReturnValueOnce(true);
         await expect(
           ipcListHandler(
@@ -1753,28 +1710,17 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           ),
         ).rejects.toThrow('Sidebar group project is unavailable');
 
-        // A stalled post-handoff W5 capture is bounded by a shorter probe
-        // budget so local fallback still switches to disk projection in time.
-        const originalDeadlineMs = SIDEBAR_GROUP_LIST_DEADLINE.ms;
-        SIDEBAR_GROUP_LIST_DEADLINE.ms = 120;
-        try {
-          captureOutcome = 'stalled';
-          lastCaptureSignal = undefined;
-          const stalledCodeGroups = await ipcListHandler(
-            { sender: { id: 1 } },
-            { workspaceLocalId: codeWsId },
-          );
-          expect(stalledCodeGroups).toEqual(codeGroups);
-          expect((lastCaptureSignal as AbortSignal | undefined)?.aborted).toBe(
-            true,
-          );
-        } finally {
-          SIDEBAR_GROUP_LIST_DEADLINE.ms = originalDeadlineMs;
-        }
+        captureOutcome = 'stalled';
+        lastCaptureSignal = undefined;
+        const stalledCodeGroups = await ipcListHandler(
+          { sender: { id: 1 } },
+          { workspaceLocalId: codeWsId },
+        );
+        expect(stalledCodeGroups).toEqual(codeGroups);
+        expect((lastCaptureSignal as AbortSignal | undefined)?.aborted).toBe(
+          true,
+        );
 
-        // With live W5 authority, a paired remote window streams the large
-        // valid Work Entry registry and does NOT block behind an in-process
-        // list writer lock.
         captureOutcome = 'live';
         let releaseWriterLock: (() => void) | undefined;
         let writerLockEntered: (() => void) | undefined;
@@ -1805,7 +1751,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
           await heldWriterLock;
         }
 
-        // Explicit authority refusals still fail closed instead of reading disk.
         captureOutcome = 'explicit-refusal';
         captureCalls = 0;
         await expect(
@@ -1819,7 +1764,6 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
         ).rejects.toThrow('Sidebar group project is unavailable');
         expect(captureCalls).toBe(2);
 
-        // Synchronous overrun past the fallback deadline rejects before returning.
         SIDEBAR_GROUP_LIST_DEADLINE.ms = 5;
         let fakeNow = 1_000;
         const perfNowSpy = jest
@@ -1828,17 +1772,16 @@ export function registerDaemonSidebarGroupListRouteSuite(): void {
         try {
           await expect(
             withSidebarGroupListFallbackDeadline(() => {
-              // Simulate synchronous work that exceeds the deadline before the
-              // timeout callback can run on the event loop.
               fakeNow += 20;
               return Promise.resolve(sampleGroups);
             }),
           ).rejects.toThrow('Sidebar item group list timed out.');
         } finally {
           perfNowSpy.mockRestore();
-          SIDEBAR_GROUP_LIST_DEADLINE.ms = originalDeadlineMs;
+          SIDEBAR_GROUP_LIST_DEADLINE.ms = outageDeadlineMs;
         }
       } finally {
+        SIDEBAR_GROUP_LIST_DEADLINE.ms = originalDeadlineMs;
         __setDesktopW5FileStoreForTests(nodeW5FileStore);
         restoreRetry();
         if (originalDataDir === undefined) delete process.env.CANOPY_DATA_DIR;

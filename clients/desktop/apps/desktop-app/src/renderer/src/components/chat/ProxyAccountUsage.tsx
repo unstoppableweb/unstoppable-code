@@ -55,15 +55,12 @@ import { useProxyUsageExpandedStore } from '@/stores/proxyUsageExpandedStore';
 import { useNativeAccountIdentity } from './useNativeAccountIdentity';
 import { useProxyChatPin, type ProxyChatPinState } from './useProxyChatPin';
 
-/** More accounts than this read as a count under the last one. */
 const MAX_SHOWN_ACCOUNTS = 3;
 
 interface ProxyUsageRow {
   readonly accountKey: string;
   readonly provider: string | undefined;
   readonly name: string;
-  /** What follows the via label: the share of turns and the estimate. */
-  /** The account's share of the chat's turns (`75% of turns`). */
   readonly share: string;
   readonly account: AccountProxyAccount | undefined;
 }
@@ -78,7 +75,6 @@ function summaryLimits(
     : [];
 }
 
-/** When a resting account can serve again, or undefined. */
 function restingUntil(
   account: AccountProxyAccount | undefined,
 ): number | undefined {
@@ -87,10 +83,6 @@ function restingUntil(
     : undefined;
 }
 
-/**
- * A card's limits: a resting account's limiting window drops its reset time,
- * which the card's header already shows as "Back at".
- */
 function cardLimits(
   account: AccountProxyAccount | undefined,
   backAt: number | undefined,
@@ -109,7 +101,6 @@ function cardLimits(
   });
 }
 
-/** A card's line for a failed read; routine freshness is not repeated. */
 function cardStatus(
   account: AccountProxyAccount | undefined,
   nowMs: number,
@@ -133,7 +124,6 @@ const PIN_PROBLEM_TITLES: Readonly<Record<AccountProxyPinProblemCode, string>> =
     unchecked: "Couldn't check the account",
   };
 
-/** The pinned card's notice when its account can't serve the chat now. */
 function pinProblemNotice(
   view: AccountProxyChatPinView,
 ): UsageIndicatorAccountPin['problem'] {
@@ -150,7 +140,6 @@ function pinProblemNotice(
   };
 }
 
-/** The `auth_index` of a row on `connectionId`, or undefined for another's. */
 function authIndexOf(
   accountKey: string,
   connectionId: string | undefined,
@@ -162,19 +151,12 @@ function authIndexOf(
     : undefined;
 }
 
-/** The provider's mark at the card's plan line (12px, quiet ink). */
 function providerMark(provider: string | undefined): JSX.Element | undefined {
   if (provider === 'claude') return <ClaudeIcon size={12} />;
   if (provider === 'codex') return <CodexIcon size={12} />;
   return undefined;
 }
 
-/**
- * Proxy account cards (Labs): one "Proxy accounts" row with Manage, then the
- * cards it folds. Open, the last card sits 4px above the divider of the
- * popover's "See detailed breakdown" footer (its inset again) rather than
- * the popover's 16px: the section pulls back the 12px gap.
- */
 function ProxyAccountsSection({
   label = 'Proxy accounts',
   collapsed,
@@ -182,7 +164,6 @@ function ProxyAccountsSection({
   onManage,
   children,
 }: {
-  /** `Accounts` when the Claude login sits beside the proxy's accounts. */
   readonly label?: string;
   readonly collapsed: boolean;
   readonly onToggle: () => void;
@@ -212,7 +193,6 @@ function ProxyAccountsSection({
   );
 }
 
-/** The pool line: the via label, why no account is named, and its usage. */
 function poolStatus(
   detail: string | null,
   only: AccountProxyAccount | undefined,
@@ -231,7 +211,6 @@ function poolStatus(
   return usage === undefined ? via : `${via}. ${usage}`;
 }
 
-/** The accounts serving the chat's live session, read once per open. */
 function useSessionAccounts(
   chat: AccountProxyChatRequest | undefined,
 ): readonly AccountProxySessionAccount[] {
@@ -259,13 +238,6 @@ function useSessionAccounts(
   return accounts;
 }
 
-/**
- * The account-proxy accounts behind a chat the proxy serves, for the
- * composer's usage popover: the account serving its session now, then each
- * account's share of the chat's recorded turns, its estimate, and the limits
- * the proxy last reported for it (CAN-4021). Before any account has answered,
- * the pool the proxy picks from.
- */
 export function ProxyAccountUsage({
   accounts,
   harness,
@@ -278,16 +250,9 @@ export function ProxyAccountUsage({
   readonly accounts: readonly CostProxyAccountRow[];
   readonly harness: AccountProxyHarness;
   readonly chat?: AccountProxyChatRequest;
-  /** The chat's model, for the accounts' configured model lists. */
   readonly model?: string;
-  /**
-   * False when the chat's live session runs on the device's own sign-in.
-   * The accounts then show only when the host offers the Claude login as
-   * a choice (CAN-10320); an older host's popover shows `nativeFallback`.
-   */
   readonly sessionOnProxy?: boolean;
   readonly nativeFallback?: ReactNode;
-  /** While the chat's reply runs; its end applies a waiting choice. */
   readonly turnActive?: boolean;
 }): JSX.Element | null {
   const status = useAccountProxyStatus();
@@ -314,8 +279,6 @@ export function ProxyAccountUsage({
     turnActive,
   });
   const nativeIdentity = useNativeAccountIdentity('claude');
-  // Once shown in this popover, the accounts stay while choices change, so
-  // the popover shows the result where it was chosen.
   const [accountsShown, setAccountsShown] = useState(false);
   const nowMs = useMinuteClock();
   const onManage = (): void => openSettings('account-proxy');
@@ -339,12 +302,6 @@ export function ProxyAccountUsage({
       account,
     };
   });
-  // The account serving the session now leads, even before its first turn
-  // is recorded. It is keyed by the connection that served it: after a move
-  // to another connection, the live list names other credentials under the
-  // same ids, so `byKey` finds it only while its own connection is live. A
-  // host that does not report the connection leaves it unled rather than
-  // guessing the live one.
   const current = sessionAccounts.find((entry) => entry.current);
   const currentConnectionId = current?.connectionId;
   if (current !== undefined && currentConnectionId !== undefined) {
@@ -374,17 +331,8 @@ export function ProxyAccountUsage({
     if (currentRow) rows.unshift(currentRow);
   }
 
-  // A chat that can be pinned (CAN-10365) lists every configured account,
-  // including ones that never served it, so any of them can be pinned.
-  // A pinned chat keeps these controls even when the proxy can't be read,
-  // so its pin can always be changed or cleared.
   const pinView = pinning.view;
   const pinConnectionId = connectionId ?? pinView?.pin?.connectionId;
-  // A host that offers the Claude login (CAN-10320) lists the accounts
-  // whatever the live session uses: a choice made since applies at the next
-  // turn, so the popover must show it and let it change again.
-  // Until the choices load, a chat whose session isn't on the proxy keeps
-  // its plan usage rather than a proxy pool it isn't using.
   const offered =
     accountsShown ||
     sessionOnProxy ||
@@ -411,10 +359,7 @@ export function ProxyAccountUsage({
         view={pinView}
         pinning={pinning}
         connectionId={pinConnectionId}
-        lastUsed={
-          // Only a row keyed by the connection that served it leads.
-          currentConnectionId === undefined ? undefined : rows[0]?.name
-        }
+        lastUsed={currentConnectionId === undefined ? undefined : rows[0]?.name}
         nativeAccount={nativeIdentity}
         onSignIn={(): void => openSettings('harnesses')}
         nowMs={nowMs}
@@ -429,8 +374,6 @@ export function ProxyAccountUsage({
     );
   }
 
-  // With cards on and no account named yet, the pool the proxy picks from
-  // shows as cards too, each without a share.
   let rowsArePool = false;
   if (
     rows.length === 0 &&
@@ -560,11 +503,6 @@ export function ProxyAccountUsage({
   );
 }
 
-/**
- * The served accounts, then every other configured account the chat can be
- * pinned to, in the proxy's list order; and the pinned account even when the
- * proxy no longer lists it, so its card can say why.
- */
 function withPinCatalog(
   served: readonly ProxyUsageRow[],
   view: AccountProxyChatPinView,
@@ -593,7 +531,6 @@ function withPinCatalog(
         label: account?.label ?? '',
         provider,
       }),
-      // It never served this chat, whatever the others' shares.
       share: 'Not used yet',
       account,
     });
@@ -618,7 +555,6 @@ function withPinCatalog(
   return rows;
 }
 
-/** The waiting choice as the status line names it. */
 function pendingStatus(
   pending: AccountProxyPendingChatRoute,
   rows: readonly ProxyUsageRow[],
@@ -636,14 +572,6 @@ function pendingStatus(
   };
 }
 
-/**
- * The Proxy accounts section for a chat that can be pinned: Automatic, then
- * every account's card with its Pin action, then what the chat uses now.
- * For a Claude chat on a host that offers it (CAN-10320), it is the Accounts
- * section: the Claude login sits beside Automatic, and the cards follow
- * under the proxy's name. Choosing keeps the popover open, so the result
- * shows where it was chosen; during a reply it says what applies after it.
- */
 function PinnableProxyAccounts({
   rows,
   view,
@@ -661,9 +589,7 @@ function PinnableProxyAccounts({
   readonly view: AccountProxyChatPinView;
   readonly pinning: ProxyChatPinState;
   readonly connectionId: string;
-  /** The account that served the chat's latest request, if known. */
   readonly lastUsed: string | undefined;
-  /** The device's own Claude account, when it is signed in. */
   readonly nativeAccount: string | undefined;
   readonly onSignIn: () => void;
   readonly nowMs: number;
@@ -678,7 +604,6 @@ function PinnableProxyAccounts({
   const pin = view.pin;
   const direct = view.direct;
   const pending = view.pending ?? null;
-  // What the person chose: the waiting choice, else the one in effect.
   const selectedPin =
     pending === null ? pin : pending.kind === 'pin' ? pending.pin : null;
   const nativeSelected =

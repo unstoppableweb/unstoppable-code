@@ -19,12 +19,10 @@ const MANAGED_ENV_KEYS = [
 ];
 
 interface ClaudeLaunchSettingsEvidence {
-  /** The inline flag settings already being passed to this SDK launch. */
   settingsEnv?: Readonly<Record<string, unknown>>;
   managedEnv?: Readonly<Record<string, string | undefined>>;
 }
 
-/** Without launch settings, env is an already-effective environment. */
 export function classifyClaudeConnectorAvailability(
   launchId: string,
   env: Readonly<Record<string, string | undefined>>,
@@ -56,10 +54,6 @@ export function classifyClaudeConnectorAvailability(
 
   if (managedRoute) {
     const selectedEnv = launchSettings?.managedEnv;
-    // The CLI applies settings.env after process env. An already selected
-    // route is not proof on its own: only the admitted flag tier can pin its
-    // endpoint, bearer, and explicit API-key unset over user/project/local.
-    // Mod admission also merges into that tier, before we inspect it here.
     const pinned =
       !launchSettings ||
       (selectedEnv !== undefined &&
@@ -74,9 +68,6 @@ export function classifyClaudeConnectorAvailability(
         !flagEnv('ANTHROPIC_AUTH_TOKEN')?.trim()
       )
         return { launchId, status: 'eligible', cause: 'native' };
-      // Preserve the configuration actually supplied to this child, with
-      // explicit uncertainty about the CLI's later settings application.
-      // A known displaced setting must not retain the selected route label.
       const launchedSelectedRoute =
         selectedEnv !== undefined &&
         MANAGED_ENV_KEYS.every(
@@ -97,8 +88,6 @@ export function classifyClaudeConnectorAvailability(
       : unknown;
   }
 
-  // An inherited credential may be cleared or replaced by unseen settings.
-  // Use a known inline flag or the SDK init source to establish API auth.
   const authEnv = launchSettings ? flagEnv : knownEnv;
   if (
     authEnv('ANTHROPIC_API_KEY')?.trim() ||
@@ -112,8 +101,6 @@ export function classifyClaudeConnectorAvailability(
     knownEnv('CLAUDE_ENV_FILE')?.trim()
   )
     return unknown;
-  // `none` covers OAuth but also bearer and third-party routes on recent
-  // CLIs. Do not infer eligibility from ambiguous or absent evidence.
   return apiKeySource === 'oauth'
     ? { launchId, status: 'eligible', cause: 'native' }
     : unknown;

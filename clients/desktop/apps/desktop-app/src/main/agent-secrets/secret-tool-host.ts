@@ -6,6 +6,11 @@ import type {
   ApprovalRequestDetails,
 } from '@canopy/desktop-shared/types';
 import type { ExecutionSecretAudience } from '@canopy/core-runtime/node/execution-secrets';
+import {
+  AgentSecretToolError,
+  agentSecretUseDenied,
+  agentSecretUsePrompt,
+} from '@canopy/execution-engine/node/canopy-tools/secret-tools';
 import { requestChatApproval } from '../approvals/approval-session-registry';
 import { getDesktopExecutionSecrets } from '../execution-secrets/owner';
 import {
@@ -14,24 +19,17 @@ import {
   type ChatSecretScope,
 } from './chat-secret-store';
 
-/*
- * What RunWithSecrets and WriteSecretsFile share (CONTRACTS.md §2–§5, §8):
- * the chat they act for, its approval, the single-use grant that hands them
- * values, and the worktree boundary their paths stay inside.
- */
+export type AgentSecretUseDetails = Extract<
+  ApprovalRequestDetails,
+  { kind: 'agent-secret-use' }
+>;
 
-/** The chat a RunWithSecrets or WriteSecretsFile call acts for. */
 export interface AgentSecretToolHost {
   scope: ChatSecretScope;
-  /** The chat's worktree or work entry folder: the tools stay inside it. */
   root: string;
-  /** The agent's name for the approval card ("Claude", "Codex", "Cursor"...). */
   agentName: string;
-  /**
-   * Ends the chat's turn, for "Deny and stop". Called after the tool's
-   * result is returned, so the provider records the denial first.
-   */
   stopTurn?: () => void;
+  approve?: (details: AgentSecretUseDetails) => boolean;
 }
 
 export interface AgentSecretToolCallOptions {
@@ -39,24 +37,11 @@ export interface AgentSecretToolCallOptions {
   signal?: AbortSignal;
 }
 
-/** A refusal the model sees as an error result, with no value in it. */
-export class AgentSecretToolError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'AgentSecretToolError';
-  }
-}
+export { AgentSecretToolError };
 
-/** What the person sees when the store was damaged and lost its values. */
 export const SECRET_STORE_DAMAGED_MESSAGE =
   'Secrets for this chat are unavailable; provide them again. Ask for them again with RequestSecrets.';
 
-/**
- * The names among `names` the chat does not hold now, sorted. Throws
- * {@link AgentSecretToolError} when the store was found damaged and the
- * person hasn't provided secrets since: values it held are gone, so nothing
- * runs with secrets until then.
- */
 export async function missingSecretNames(
   scope: ChatSecretScope,
   names: readonly string[],
@@ -69,19 +54,12 @@ export async function missingSecretNames(
   return unique.filter((name) => !held.has(name)).sort();
 }
 
-/**
- * Asks the chat's approval policy before secrets reach a command or file.
- * Full Access allows; every other mode shows the card, and no saved rule
- * answers it (`agent-secret-use` in the approval engine). A chat with no
- * live approval prompt is denied. Throws when the person denies; resolves
- * whether the person answered the card (false when the mode allowed it,
- * before the card or by a mode change while it was up).
- */
 export async function approveSecretUse(
   host: AgentSecretToolHost,
-  details: Extract<ApprovalRequestDetails, { kind: 'agent-secret-use' }>,
+  details: AgentSecretUseDetails,
   options: AgentSecretToolCallOptions,
 ): Promise<boolean> {
+  if (host.approve) return host.approve(details);
   let asked = false;
   const check: ApprovalCheck = {
     kind: 'agent-secret-use',
@@ -94,15 +72,7 @@ export async function approveSecretUse(
     host.scope.chatId,
     check,
     {
-      title:
-        details.tool === 'RunWithSecrets'
-          ? 'Run a command with secrets?'
-          : 'Write a secrets file?',
-      description: `${host.agentName} wants to give ${
-        details.secretNames.length === 1
-          ? 'a secret'
-          : `${details.secretNames.length} secrets`
-      } to ${details.tool === 'RunWithSecrets' ? 'this command' : 'this file'}.`,
+      ...agentSecretUsePrompt(host.agentName, details),
       details,
       onAwaitingUser: (): void => {
         asked = true;
@@ -117,21 +87,10 @@ export async function approveSecretUse(
     const stop = host.stopTurn;
     setImmediate(stop);
   }
-  if (outcome.decision !== 'allow')
-    throw new AgentSecretToolError(
-      outcome.message?.trim()
-        ? `The person denied this use of secrets: ${outcome.message.trim()}`
-        : 'The person denied this use of secrets, so nothing ran. Continue without it or stop.',
-    );
-  // A card a mode change released was not answered by the person.
+  if (outcome.decision !== 'allow') throw agentSecretUseDenied(outcome.message);
   return asked && outcome.grantedByModeChange !== true;
 }
 
-/**
- * Reads the values of `names` through one single-use, 5-minute execution
- * secret grant (CAN-5067), staged and redeemed here. The result maps each
- * secret name to its value; keep it in memory only.
- */
 export async function redeemChatSecrets(
   scope: ChatSecretScope,
   names: readonly string[],
@@ -168,7 +127,6 @@ function inside(root: string, target: string): boolean {
   );
 }
 
-/** The chat's root, resolved through links. */
 export async function resolveToolRoot(root: string): Promise<string> {
   try {
     return await realpath(root);
@@ -177,10 +135,6 @@ export async function resolveToolRoot(root: string): Promise<string> {
   }
 }
 
-/**
- * Resolves an existing relative path inside `root` (already resolved),
- * through links, and refuses one that leaves it.
- */
 export async function resolveInside(
   root: string,
   path: string,
@@ -199,7 +153,6 @@ export async function resolveInside(
   return resolved;
 }
 
-/** Resolves `cwd` for a command: a directory inside the root. */
 export async function resolveCommandDirectory(
   root: string,
   cwd: string | undefined,

@@ -1,15 +1,8 @@
-/** The persisted identity and parent link needed to verify pipeline lineage. */
 export interface PipelineExecutionLineage {
   readonly id: string;
   readonly parent_execution_id?: string;
 }
 
-/**
- * Resolve a child execution to its root only when every parent link is present
- * and consistent. `parentChain` is ordered from the immediate parent to the
- * oldest ancestor. A root execution resolves to its own id; callers that only
- * record a root id for nested work should omit that result for root executions.
- */
 export function resolveRootPipelineExecutionId(
   state: PipelineExecutionLineage,
   parentChain: readonly PipelineExecutionLineage[],
@@ -45,7 +38,6 @@ export function resolveRootPipelineExecutionId(
   return undefined;
 }
 
-/** Return a verified root id only when the current execution is nested. */
 export function getNestedRootPipelineExecutionId(
   state: PipelineExecutionLineage,
   parentChain: readonly PipelineExecutionLineage[],
@@ -55,7 +47,6 @@ export function getNestedRootPipelineExecutionId(
     : resolveRootPipelineExecutionId(state, parentChain);
 }
 
-/** Load and verify a nested execution's entire ancestor chain before resolving. */
 export async function loadNestedRootPipelineExecutionId(
   state: PipelineExecutionLineage,
   loadParent: (

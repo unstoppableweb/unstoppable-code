@@ -2,20 +2,6 @@ import {
   PIPELINE_EDITOR_TOOL_ENTRIES,
   type PipelineEditorToolKey,
 } from './pipeline-editor-tools';
-/**
- * Identity of an MCP tool call as the pinned Cursor CLI reports it over ACP.
- *
- * The CLI titles both the `tool_call` update and the matching
- * `session/request_permission` request as `"<server>: <tool>"` with
- * `kind: "other"`. The `tool_call` update additionally carries a structured
- * `rawInput` of `{ providerIdentifier, toolName, args }`; the permission
- * request omits `rawInput`, so callers correlate it with the earlier update by
- * `toolCallId` and fall back to the title only when no structured input exists.
- *
- * Keep this file dependency-free apart from the injected-tool registry so the
- * main process (approval routing) and the renderer (transcript folding) share
- * one parser.
- */
 
 import { BRAND } from '@canopy/brand/current';
 import {
@@ -35,7 +21,6 @@ export interface CursorMcpToolCall {
   args?: unknown;
 }
 
-/** Native ACP tool kinds the pinned CLI never uses for MCP calls. */
 const NATIVE_TOOL_KINDS: ReadonlySet<string> = new Set([
   'read',
   'edit',
@@ -62,12 +47,6 @@ function validIdentifier(value: string): boolean {
   );
 }
 
-/**
- * Returns the MCP server and tool behind a Cursor ACP tool call, or `null`
- * when the payload describes a native tool (or nothing recognizable).
- * Structured `rawInput` wins; a title that disagrees with valid structured
- * input is rejected rather than trusted.
- */
 export function parseCursorMcpToolCall(input: {
   title?: string | null;
   rawInput?: unknown;
@@ -104,11 +83,6 @@ export function parseCursorMcpToolCall(input: {
   return fromTitle;
 }
 
-/**
- * App tools that only read state, ask the user, or present content, so read-only plan mode may
- * still run them. Every other tool on the `cursor-acp` surface changes app
- * state or, for `WatchCommand`, runs a shell command.
- */
 const CURSOR_READ_ONLY_APP_TOOL_KEYS: ReadonlySet<CanopyInjectedToolKey> =
   new Set<CanopyInjectedToolKey>([
     'get_script_output',
@@ -137,23 +111,15 @@ const CURSOR_READ_ONLY_APP_TOOL_KEYS: ReadonlySet<CanopyInjectedToolKey> =
     'get_review_context',
   ]);
 
-/** Whether read-only plan mode may run this app tool from a Cursor chat. */
 export function isReadOnlyCursorAppTool(key: CanopyInjectedToolKey): boolean {
   return CURSOR_READ_ONLY_APP_TOOL_KEYS.has(key);
 }
 
-/** Which of the app's tool sets a Cursor session was created for. */
 export type CursorCanopyServerMode =
   | 'default'
   | 'app-advisor'
   | 'pipeline-editor';
 
-/**
- * The two MCP server names this app registers for a Cursor chat. The main
- * server carries the worktree tool set by default and the App Advisor tool
- * set in App Advisor sessions; the proxy announces the same names in its
- * `serverInfo`, and Claude configures them identically.
- */
 export function cursorCanopyMcpServerNames(
   mode: CursorCanopyServerMode = 'default',
 ): {
@@ -171,7 +137,6 @@ export function cursorCanopyMcpServerNames(
   };
 }
 
-/** Which app tool set a Cursor route carries on its main server. */
 export type CursorCanopyToolSurface =
   | 'cursor-acp'
   | 'cursor-acp-standalone'
@@ -182,19 +147,8 @@ export type CursorCanopyToolSurface =
   | 'opencode-acp-standalone'
   | 'copilot-sdk-standalone';
 
-/**
- * Maps a Cursor MCP call on one of this app's own servers to its canonical
- * injected-tool key. Anything on another server, or a tool the given surface
- * does not advertise, resolves to `null`. The Cowork surface is a strict subset
- * of the worktree one, so callers that only need an identity (transcript
- * display, the turn driver's gate bookkeeping) may keep the default; the
- * approval policy and the proxy pass the route's real surface.
- */
 export function resolveCursorCanopyToolKey(
   call: Pick<CursorMcpToolCall, 'server' | 'tool'>,
-  // Identity-only callers (the turn driver, the headless policy, transcript
-  // display) rely on this default being a superset of every other surface;
-  // the strict-subset test in cursor-mcp-tool-call.test.ts guards that.
   surface: CursorCanopyToolSurface = 'cursor-acp',
 ): CanopyInjectedToolKey | null {
   const names = cursorCanopyMcpServerNames();
@@ -212,11 +166,6 @@ export function resolveCursorCanopyToolKey(
   );
 }
 
-/**
- * Maps a Cursor MCP call on the App Advisor servers to its canonical App
- * Advisor tool key. AskUserQuestion lives only on the `_ui` server, every
- * other tool only on the main server; anything else resolves to `null`.
- */
 export function resolveCursorAppAdvisorToolKey(
   call: Pick<CursorMcpToolCall, 'server' | 'tool'>,
 ): AppAdvisorToolKey | null {
@@ -234,7 +183,6 @@ export function resolveCursorAppAdvisorToolKey(
   return entry?.canonicalKey ?? null;
 }
 
-/** Pipeline Assistant tools are isolated from the worktree and Advisor sets. */
 export function resolveCursorPipelineEditorToolKey(
   call: Pick<CursorMcpToolCall, 'server' | 'tool'>,
 ): PipelineEditorToolKey | null {

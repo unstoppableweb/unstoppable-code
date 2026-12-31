@@ -16,24 +16,13 @@ import {
   writeBotFileAtomically,
 } from './registry-store';
 
-/**
- * Bot monitors (BOTS-21): the project tasks each Bot follows, whose updates
- * reach its Primary chat. One single-owner JSON file beside the Bot registry,
- * written atomically by this store alone, serialized in process. A record is
- * an active monitor; stopping or ending one removes it.
- */
 const MONITORS_VERSION = 1;
 
 export { BOT_MONITOR_STARTED_BY, BOT_MONITOR_TITLE_MAX, type BotMonitorRecord };
 
-/**
- * A task title cut to what a monitor record keeps. Task titles have no length
- * limit of their own, and a record over the limit would fail the next load.
- */
 export function boundBotMonitorTitle(title: string | null): string | null {
   if (title === null || title.length <= BOT_MONITOR_TITLE_MAX) return title;
   const end = BOT_MONITOR_TITLE_MAX;
-  // Do not keep half of a surrogate pair.
   const last = title.charCodeAt(end - 1);
   return title.slice(0, last >= 0xd800 && last <= 0xdbff ? end - 1 : end);
 }
@@ -58,21 +47,12 @@ export class BotMonitorError extends Error {
 
 export interface BotMonitorTransaction {
   readonly records: readonly BotMonitorRecord[];
-  /**
-   * False when the file could not be read or uses a newer version: `records`
-   * is then empty, not the stored monitors, and every write is refused.
-   */
   readonly readable: boolean;
   readonly now: Date;
   write(next: readonly BotMonitorRecord[]): Promise<void>;
 }
 
 export interface BotMonitorStore {
-  /**
-   * Runs `operation` alone: no other read or write of the file interleaves.
-   * `allowWhileOff` lets an operation that only removes monitors run while
-   * Bots are off, so a task archived meanwhile leaves no monitor behind.
-   */
   run<T>(
     operation: (tx: BotMonitorTransaction) => Promise<T>,
     options?: { allowWhileOff?: boolean },
@@ -88,7 +68,6 @@ export interface BotMonitorStoreDependencies {
   rename?: (oldPath: string, newPath: string) => Promise<void>;
   writeAtomically?: (filePath: string, contents: string) => Promise<void>;
   syncDirectory?: (directoryPath: string) => Promise<void>;
-  /** After each write that may have changed the file. Never throws. */
   onWritten?: () => void;
 }
 
@@ -125,7 +104,6 @@ export function createBotMonitorStore(
 
   let records: BotMonitorRecord[] = [];
   let loaded = false;
-  // 'retry': unreadable now, reread next time. 'permanent': a newer version.
   let readOnly: 'retry' | 'permanent' | null = null;
   let lastFileStamp: string | null = null;
   let queue: Promise<void> = Promise.resolve();
@@ -162,9 +140,7 @@ export function createBotMonitorStore(
   function log(message: string, error: unknown): void {
     try {
       dependencies.log(message, error);
-    } catch {
-      // Logging must not change whether a write is safe.
-    }
+    } catch {}
   }
 
   function written(): void {
@@ -234,7 +210,6 @@ export function createBotMonitorStore(
       lastFileStamp = await currentFileStamp();
       return;
     }
-    // A corrupt file is set aside: monitors can be started again.
     try {
       const quarantine = join(
         dirname(dependencies.filePath),
@@ -278,7 +253,6 @@ export function createBotMonitorStore(
               gate();
               if (readOnly !== null)
                 throw new BotMonitorError('storage_failed');
-              // A record the next load would reject is refused, not saved.
               const checked = BotMonitorFileSchema.safeParse({
                 version: MONITORS_VERSION,
                 monitors: next,
@@ -295,7 +269,6 @@ export function createBotMonitorStore(
               try {
                 await atomicWrite(dependencies.filePath, contents);
               } catch (error) {
-                // Reread before the next operation: the rename may have landed.
                 loaded = false;
                 lastFileStamp = null;
                 log('Could not durably write Bot monitors', error);
@@ -321,7 +294,6 @@ export function createBotMonitorStore(
   };
 }
 
-/** Maps a Bot monitor start error to a typed `CanopyOperationError`. */
 export function toMonitorStartError(error: unknown): CanopyOperationError {
   if (error instanceof CanopyOperationError) return error;
   const reason: BotMonitorFailure | 'unknown_bot' =

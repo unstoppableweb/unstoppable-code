@@ -9,7 +9,6 @@ import { notifyModelGatewayCredentialChanged } from '@/lib/integrationConnection
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 
-/** Shared credential presentation; the host writes the secret and reads back only its status. */
 export function DesktopAiGatewayConnectionKey({
   organizationId,
   baseUrl,
@@ -25,11 +24,8 @@ export function DesktopAiGatewayConnectionKey({
     () =>
       window.api.onModelGatewayCredentialChanged?.(
         (changed, changedGateway) => {
-          // Another gateway's key changing leaves this one's as it was.
           if (
             changed === organizationId &&
-            // Without an id this reads the default, whichever
-            // id a change names, so any change re-reads it.
             (gatewayId === undefined ||
               changedGateway === undefined ||
               changedGateway === gatewayId)
@@ -88,14 +84,11 @@ export function DesktopAiGatewayConnectionKey({
   const save = useCallback(
     async (apiKey: string): Promise<string | null> => {
       try {
-        // This existing repair operation remains available to members and when setup is off.
         const result = await window.api.saveModelGatewayCredential({
           organizationId,
           baseUrl,
           apiKey,
           ...(gatewayKind ? { kind: gatewayKind } : {}),
-          // The key goes to this gateway's slot, never another gateway's
-          // at the same URL.
           ...(gatewayId ? { gatewayId } : {}),
         });
         if (result.secureStorageFailure)
@@ -106,8 +99,6 @@ export function DesktopAiGatewayConnectionKey({
         setChanges((count) => count + 1);
         return null;
       } catch (cause) {
-        // Preserve IPC linkage with the caught value. appErrorException emits only
-        // catalog summary/code and permitted native frames, never transport messages or secrets.
         reportClientAppError(cause, {
           surface: 'inline',
         });

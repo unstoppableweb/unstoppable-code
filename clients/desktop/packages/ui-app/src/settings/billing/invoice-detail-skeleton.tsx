@@ -27,7 +27,6 @@ function sampleLineItem(id: string, chargedAt: string): InvoiceLineItem {
   };
 }
 
-/** A closed period with two charges and no credit activity. */
 const SAMPLE_INVOICE: InvoiceDetail = {
   id: '2026-01-01',
   number: 'INV-20260101',
@@ -57,11 +56,6 @@ const SAMPLE_INVOICE: InvoiceDetail = {
 
 const sampleDate = (iso: string): string => iso.slice(0, 10);
 
-/**
- * An invoice page (`account.invoice`, `organization.invoice`) before it
- * loads: `InvoiceDetailPage`'s column and measure, its back link as itself,
- * and the invoice document drawn from a sample.
- */
 export function invoiceDetailLoadingBody(): JSX.Element {
   return (
     <SettingsPageColumn>

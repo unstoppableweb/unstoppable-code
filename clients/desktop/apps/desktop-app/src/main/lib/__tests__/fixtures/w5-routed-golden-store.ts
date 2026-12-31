@@ -2,15 +2,15 @@ import type * as TsxWorkerThreads from '../../../ledger/__tests__/fixtures/tsx-w
 
 jest.mock('node:worker_threads', () =>
   jest
-    .requireActual<
-      typeof TsxWorkerThreads
-    >('../../../ledger/__tests__/fixtures/tsx-worker-threads')
+    .requireActual<typeof TsxWorkerThreads>(
+      '../../../ledger/__tests__/fixtures/tsx-worker-threads',
+    )
     .createTsxWorkerThreads(),
 );
 
 import type { W5RecordPortTransport } from '@canopy/core-runtime/node/w5/record-port';
 import type { W5CommitLogFileStore } from '@canopy/core-runtime/node/w5/commit-log-file-store';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { buildSync } from 'esbuild';
@@ -100,37 +100,32 @@ function toWireResolveBranch(
   }
 }
 
-/**
- * Closes the store. `routeMetadata` registers main's metadata route to the
- * hosted commands again (a no-op without `routeMetadata`): a desktop runtime
- * created later registers its own route, which the newest registration
- * replaces.
- */
 export type RoutedW5GoldenStoreClose = (() => Promise<void>) & {
   readonly routeMetadata: () => void;
 };
 
-/**
- * Jest runs TypeScript sources, so the source worker entry would load its
- * whole module graph through tsx on every worker start: about 1.5 s of CPU,
- * paid again by every store, which outlasted a 5 s beforeEach on loaded CI
- * shards (CAN-10182). Bundle the same entry instead, as the daemon ships it;
- * the worker then starts in a fraction of that. The store owns the bundle's
- * folder and removes it once its worker has exited.
- */
+let sourceWorkerBundle: Uint8Array | undefined;
+function buildSourceWorker(): Uint8Array {
+  const [bundle] = buildSync({
+    entryPoints: [join(__dirname, 'w5-commit-log-source-worker.ts')],
+    outfile: 'w5-commit-log-worker.js',
+    write: false,
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    external: ['node:*'],
+    logLevel: 'error',
+  }).outputFiles;
+  if (!bundle) throw new Error('The W5 worker was not bundled');
+  return bundle.contents;
+}
+
 async function bundleSourceWorker(): Promise<string> {
+  const bundle = (sourceWorkerBundle ??= buildSourceWorker());
   const folder = await mkdtemp(join(tmpdir(), 'w5-golden-worker-'));
   const outfile = join(folder, 'w5-commit-log-worker.js');
   try {
-    buildSync({
-      entryPoints: [join(__dirname, 'w5-commit-log-source-worker.ts')],
-      outfile,
-      bundle: true,
-      platform: 'node',
-      format: 'cjs',
-      external: ['node:*'],
-      logLevel: 'error',
-    });
+    await writeFile(outfile, bundle);
   } catch (error) {
     await rm(folder, { recursive: true, force: true });
     throw error;
@@ -138,17 +133,11 @@ async function bundleSourceWorker(): Promise<string> {
   return outfile;
 }
 
-/** Real authority and framed record port; no Electron canonical-write exception. */
 export async function installRoutedW5GoldenStore(
   options: {
     wrapTransport?: (transport: W5RecordPortTransport) => W5RecordPortTransport;
     onStore?: (store: W5CommitLogFileStore) => void;
-    /**
-     * Host the daemon's metadata commands and register main's route to them,
-     * the only decider of `core.workspace.update` and `.reorder` (CAN-9912 C1).
-     */
     routeMetadata?: boolean;
-    /** Each metadata command main's route sends to the hosted commands. */
     observeMetadata?: (operation: string, params: unknown) => void;
   } = {},
 ): Promise<RoutedW5GoldenStoreClose> {
@@ -158,7 +147,6 @@ export async function installRoutedW5GoldenStore(
   await mkdir(root, { recursive: true });
   const dbPath = join(dataRoot, 'w5', 'commit-log.sqlite');
   const repositoryRoot = resolve(__dirname, '../../../../../../..');
-  // Match the native CI addon override and build-owned-child.mjs default output.
   const confinementAddon =
     process.platform === 'win32'
       ? resolve(
@@ -184,8 +172,6 @@ export async function installRoutedW5GoldenStore(
   let restore = (): void => undefined;
   let unrouteMetadata = (): void => undefined;
   let routeMetadata = (): void => undefined;
-  // Mount core-runtime's single-writer auto-delete store for the test data dir
-  // so goldens calling work-entry-auto-delete exercise the daemon store path.
   const autoDeleteStore = createWorkEntryAutoDeleteStore({
     dataRoot: getDataDir(),
     platform: process.platform,
@@ -215,15 +201,6 @@ export async function installRoutedW5GoldenStore(
               ...(opts?.checkBotStorage ? { checkBotStorage: true } : {}),
             },
             opts?.signal ? { signal: opts.signal } : {},
-          )
-        ).arms.map(toWireArm),
-      ),
-    replaceWorkspace: (workspaceId, arms, signal) =>
-      withAbort(signal, async () =>
-        (
-          await autoDeleteStore.set(
-            { mode: 'replace-workspace', workspaceId, arms: [...arms] },
-            signal ? { signal } : {},
           )
         ).arms.map(toWireArm),
       ),
@@ -263,7 +240,6 @@ export async function installRoutedW5GoldenStore(
   try {
     const transport = w5RecordPortTransport(await harness.connect());
     const store = createW5DaemonRecordStore({
-      // The interface projects its selected path; the authority anchors realpath.
       root: getWorkspacesRootDir(),
       transport: options.wrapTransport?.(transport) ?? transport,
     });

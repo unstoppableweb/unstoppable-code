@@ -9,6 +9,7 @@ import {
 } from '../../storage/chat-artifact-references';
 import type {
   ChatStorageTransactions,
+  ChildArtifactSnapshot,
   ChatTranscriptWrite,
 } from '../../storage/chat-storage-transactions';
 import type { TranscriptDescriptor } from '../../storage/chat-transcript-log';
@@ -24,7 +25,6 @@ interface ReferenceScan {
   identity: string;
   committedIdentity?: string;
   filter: CountingArtifactReferenceFilter;
-  /** Then each registered child stream: committed log, then open sidecar. */
   primaryComplete: boolean;
   childIndex: number;
   childCommittedComplete: boolean;
@@ -49,6 +49,7 @@ interface ArtifactState {
   filter?: CountingArtifactReferenceFilter;
   identity?: string;
   childIdentity?: string;
+  roundChildren?: ChildArtifactSnapshot;
   scan?: ReferenceScan;
   directory?: Dir;
   directoryFamilyIndex: number;
@@ -72,10 +73,8 @@ const FILTER_BYTES = MAX_REFERENCE_BYTES / MAX_STATES;
 const MAX_CANDIDATES = 256;
 const DIRECTORY_ENTRIES_PER_SLICE = 64;
 const UNLINKS_PER_SLICE = 16;
-/** Delay before waking more waiters when woken ones left slots unused. */
 const CAPACITY_RECHECK_MS = 50;
 let capacityRecheck: ReturnType<typeof setTimeout> | undefined;
-/** Woken waiters not yet matched by a slot being taken. */
 let promisedWakes = 0;
 
 const ARTIFACT_LOCATIONS = storedArtifactLocations();
@@ -88,7 +87,6 @@ function aggregateFailure(errors: unknown[], message: string): Error {
   return Object.assign(new Error(message), { name: 'AggregateError', errors });
 }
 
-/** Saturation is sticky: collisions may retain orphans, never hide live refs. */
 export class CountingArtifactReferenceFilter {
   private readonly counters = new Uint8Array(FILTER_BYTES);
   public readonly chargedBytes = FILTER_BYTES;
@@ -133,7 +131,6 @@ async function visitReferences(
 ): Promise<void> {
   let blocks = 0;
   for (const message of messages) {
-    // Only a paged row's references need its pages read.
     const logical = message.blocksRef
       ? await artifacts.expandBlocks(chatId, message)
       : message;
@@ -181,6 +178,11 @@ async function clearReferenceScan(state: ArtifactState): Promise<void> {
   await scan?.registryReferences?.return?.();
 }
 
+async function endRound(state: ArtifactState): Promise<void> {
+  state.roundChildren = undefined;
+  await clearReferenceScan(state);
+}
+
 async function closeDirectory(state: ArtifactState): Promise<void> {
   const directory = state.directory;
   if (directory)
@@ -203,14 +205,6 @@ function availableCapacity(): number {
   return Math.max(0, MAX_STATES - states.size - admissions) + evictable;
 }
 
-/**
- * Wakes waiting maintainers first come, first served, at most one per free
- * or evictable slot. Waking every waiter whenever a slot frees (every scope
- * of a busy desktop) makes all but one fail and wait again. A woken waiter
- * starts its work later, so its slot stays promised until a slot is taken.
- * A woken waiter that leaves its slot unused must not strand the rest, so a
- * later check releases unused promises and wakes more while capacity remains.
- */
 function notifyCapacity(): void {
   let available = availableCapacity() - promisedWakes;
   for (const listener of Array.from(capacityListeners)) {
@@ -220,9 +214,7 @@ function notifyCapacity(): void {
     capacityListeners.delete(listener);
     try {
       listener();
-    } catch {
-      // A derived wake-up cannot change a durable storage result.
-    }
+    } catch {}
   }
   if (promisedWakes > 0 && capacityListeners.size > 0 && !capacityRecheck) {
     capacityRecheck = setTimeout(() => {
@@ -257,18 +249,8 @@ function hasCapacity(): boolean {
   return states.size + admissions < MAX_STATES || !!evictableState();
 }
 
-/** Derived reachability only. The repository supplies the scope lease. */
 export class ChatArtifactMaintenance {
   private readonly owner = Symbol('artifact-maintenance-owner');
-  /**
-   * Chats this owner last left with no obsolete output, keyed to the
-   * reference identity they had then. The shared slots hold eight chats, so
-   * a desktop with more evicts finished ones; without this record an evicted
-   * chat looks unknown again and its whole transcript is rescanned on the
-   * next request. An unchanged identity means no row changed, so no
-   * reference can have become obsolete. Skipping work can only retain an
-   * orphan, never remove a referenced output.
-   */
   private readonly clean = new Map<string, string>();
   private readonly childClean = new Map<string, string>();
   public constructor(
@@ -311,7 +293,7 @@ export class ChatArtifactMaintenance {
       evictable[1].identity = undefined;
       admissions += 1;
       try {
-        await clearReferenceScan(evictable[1]);
+        await endRound(evictable[1]);
         evictable[1].candidates.clear();
         evictable[1].discoveryComplete = false;
         await closeDirectory(evictable[1]);
@@ -399,8 +381,6 @@ export class ChatArtifactMaintenance {
     const key = `${family}:${artifactId}`;
     if (state.candidates.has(key)) return;
     if (state.candidates.size >= MAX_CANDIDATES) {
-      // A later directory walk can rediscover an overflowed orphan. With no
-      // walk in progress, it must start again from the first family.
       state.discoveryComplete = false;
       if (!state.directory) state.directoryFamilyIndex = 0;
       return;
@@ -470,7 +450,7 @@ export class ChatArtifactMaintenance {
   private async resetCandidateDiscovery(state: ArtifactState): Promise<void> {
     state.filter = undefined;
     state.identity = undefined;
-    await clearReferenceScan(state);
+    await endRound(state);
     state.discoveryComplete = false;
     await closeDirectory(state);
     state.directoryFamilyIndex = 0;
@@ -490,11 +470,6 @@ export class ChatArtifactMaintenance {
     return identity === state.identity ? identity : undefined;
   }
 
-  /**
-   * Rebase an already-counted journal projection after its checkpoint. The
-   * backend captures the physical identity before checkpoint under its lease;
-   * any unknown primary change or child/registry change forces a full scan.
-   */
   public async checkpointedJournal(
     chatId: string,
     beforeIdentity?: string,
@@ -523,7 +498,6 @@ export class ChatArtifactMaintenance {
     }
   }
 
-  /** Called in commit order; pending journals still prohibit reclamation. */
   public async committed(
     chatId: string,
     write: ChatTranscriptWrite,
@@ -534,6 +508,7 @@ export class ChatArtifactMaintenance {
     this.clean.delete(chatId);
     const state = await this.state(chatId, true);
     if (!state) return;
+    state.roundChildren = undefined;
     try {
       if (state.directory) {
         await closeDirectory(state);
@@ -541,7 +516,7 @@ export class ChatArtifactMaintenance {
         state.discoveryComplete = false;
       }
       if (write.kind === 'delete') {
-        await clearReferenceScan(state);
+        await endRound(state);
         await closeDirectory(state);
         state.reserved = false;
         states.delete(this.key(chatId));
@@ -551,15 +526,13 @@ export class ChatArtifactMaintenance {
         state.reserved = false;
         state.filter = undefined;
         state.identity = undefined;
-        await clearReferenceScan(state);
+        await endRound(state);
         state.discoveryComplete = false;
         await closeDirectory(state);
         state.directoryFamilyIndex = 0;
         return;
       }
       if (options?.journalPending && write.kind === 'append') {
-        // Appends change committed files and must be checkpointed before
-        // acknowledgement. An unexpected ordering never receives new identity.
         await this.resetCandidateDiscovery(state);
         return;
       }
@@ -567,9 +540,6 @@ export class ChatArtifactMaintenance {
         write.kind === 'active' || write.kind === 'active-replace'
           ? write.messages
           : [];
-      // The canonical scan verifies reachability. It is safe to submit every
-      // previous active reference as a possible orphan; no duplicate maps of
-      // a potentially huge active tail are needed for this hint.
       const artifacts = this.storage.transcripts.artifacts;
       await visitReferences(artifacts, chatId, oldActive, (id, family) =>
         this.candidate(state, family, id),
@@ -612,9 +582,6 @@ export class ChatArtifactMaintenance {
           await this.resetCandidateDiscovery(state);
           return;
         }
-        // With pending active records, the exact logical active references
-        // above are counted, but their on-disk identity has not changed yet.
-        // A later checkpoint rebases it only from a trusted cached identity.
         if (options?.journalPending) return;
         state.identity =
           await this.storage.transcripts.artifactReferenceIdentity(
@@ -630,17 +597,10 @@ export class ChatArtifactMaintenance {
     }
   }
 
-  /**
-   * A probe: it neither takes a shared slot nor evicts another chat's
-   * progress. A chat without a slot has work unless it was left clean at its
-   * current reference identity.
-   */
   public async hasWork(chatId: string): Promise<boolean> {
     const state = states.get(this.key(chatId));
     if (state && !state.closing) {
       if (state.candidates.size > 0 || !state.discoveryComplete) return true;
-      // Child/registry writes do not pass through primary committed(). A
-      // finished candidate walk cannot hide references they replaced.
       const child = await this.storage.childArtifactSnapshot(chatId);
       return state.childIdentity !== child.identity;
     }
@@ -674,7 +634,6 @@ export class ChatArtifactMaintenance {
     }
   }
 
-  /** An ineligible or cancelled job releases its slot without unlinking. */
   public async abandon(chatId: string): Promise<void> {
     this.clean.delete(chatId);
     const state = states.get(this.key(chatId));
@@ -683,7 +642,7 @@ export class ChatArtifactMaintenance {
     state.inFlight += 1;
     try {
       state.reserved = false;
-      await clearReferenceScan(state);
+      await endRound(state);
       state.candidates.clear();
       state.discoveryComplete = false;
       await closeDirectory(state);
@@ -698,14 +657,17 @@ export class ChatArtifactMaintenance {
     maxBytes: number,
     expected?: TranscriptDescriptor | (() => Promise<TranscriptDescriptor>),
   ): Promise<ArtifactMaintenanceProgress> {
-    const child = await this.storage.childArtifactSnapshot(chatId);
+    const roundChildren = states.get(this.key(chatId))?.roundChildren;
+    const child = await this.storage.childArtifactSnapshot(
+      chatId,
+      roundChildren,
+    );
     const cleanIdentity = this.clean.get(chatId);
     if (cleanIdentity !== undefined && !states.has(this.key(chatId))) {
       if (!(await this.storage.journalIsClear()))
         throw new Error(
           'Artifact maintenance deferred while replay is pending',
         );
-      // Re-queued after eviction with nothing changed: no slot, no rescan.
       const canonical =
         typeof expected === 'function' ? await expected() : expected;
       if (
@@ -729,6 +691,7 @@ export class ChatArtifactMaintenance {
       identity?: string,
     ): ArtifactMaintenanceProgress => {
       state.reserved = !result.complete;
+      if (result.complete) state.roundChildren = undefined;
       if (
         result.complete &&
         identity !== undefined &&
@@ -742,6 +705,12 @@ export class ChatArtifactMaintenance {
       }
       return result;
     };
+    const childrenChanged = async (): Promise<boolean> => {
+      const current = await this.storage.childArtifactSnapshot(chatId);
+      if (current.identity === child.identity) return false;
+      await this.resetCandidateDiscovery(state);
+      return true;
+    };
     try {
       if (!(await this.storage.journalIsClear()))
         throw new Error(
@@ -751,18 +720,19 @@ export class ChatArtifactMaintenance {
         typeof expected === 'function' ? await expected() : expected;
       const transcript = this.storage.transcripts;
       if (state.childIdentity !== child.identity) {
-        // Rediscover candidates too: a formerly reachable registry answer or
-        // child-only output may have been discarded by an earlier walk.
         await this.resetCandidateDiscovery(state);
         state.childIdentity = child.identity;
       }
+      state.roundChildren = child;
       if (
         !state.candidates.size &&
         !state.scan &&
         !state.filter &&
         !state.discoveryComplete &&
         !(await this.openCandidateDirectory(state, chatId))
-      )
+      ) {
+        if (child === roundChildren && (await childrenChanged()))
+          return progress({ complete: false, scannedBytes: 0, removed: 0 });
         return progress(
           { complete: true, scannedBytes: 0, removed: 0 },
           await transcript.artifactReferenceIdentity(
@@ -771,6 +741,7 @@ export class ChatArtifactMaintenance {
             child.identityInputs,
           ),
         );
+      }
       const actualIdentity = await transcript.artifactReferenceIdentity(
         chatId,
         canonical,
@@ -780,7 +751,6 @@ export class ChatArtifactMaintenance {
         await this.resetCandidateDiscovery(state);
       }
       let scannedBytes = 0;
-      // Complete one canonical reference pass before new directory batches.
       if (
         !state.discoveryComplete &&
         !state.scan &&
@@ -791,7 +761,9 @@ export class ChatArtifactMaintenance {
           return progress({ complete: false, scannedBytes, removed: 0 });
       }
       if (!state.filter) {
-        if (state.candidates.size === 0)
+        if (state.candidates.size === 0) {
+          if (child === roundChildren && (await childrenChanged()))
+            return progress({ complete: false, scannedBytes, removed: 0 });
           return progress(
             {
               complete: state.discoveryComplete,
@@ -800,6 +772,7 @@ export class ChatArtifactMaintenance {
             },
             actualIdentity,
           );
+        }
         const scan = (state.scan ??= {
           offset: 0,
           committedComplete: false,
@@ -871,8 +844,6 @@ export class ChatArtifactMaintenance {
           if (child.streams.length > 0)
             return progress({ complete: false, scannedBytes, removed: 0 });
         } else if (scan.childIndex < child.streams.length) {
-          // Child streams share the parent's artifact owner; scan them in
-          // the same bounded slices instead of one unbudgeted pass.
           const stream = child.streams[scan.childIndex];
           const store = this.storage.childArtifactStore(stream.target);
           const slice = scan.childCommittedComplete
@@ -908,8 +879,6 @@ export class ChatArtifactMaintenance {
           scan.registryReferences ??= this.storage
             .registryAnswerReferences(chatId)
             [Symbol.asyncIterator]();
-          // Registry records are bounded metadata. Charge every record, with
-          // or without an answer, and yield without a registry-sized array.
           const budget = Math.max(1, Math.floor(maxBytes / 512));
           for (let index = 0; index < budget; index++) {
             const next = await scan.registryReferences.next();
@@ -943,15 +912,14 @@ export class ChatArtifactMaintenance {
         throw new Error(
           'Artifact maintenance deferred while replay is pending',
         );
-      if (
-        (await this.storage.childArtifactSnapshot(chatId)).identity !==
-        child.identity
-      ) {
-        state.filter = undefined;
-        state.identity = undefined;
-        await clearReferenceScan(state);
+      const filter = state.filter;
+      if (!filter)
         return progress({ complete: false, scannedBytes, removed: 0 });
-      }
+      const removes = Array.from(state.candidates.values()).some(
+        ({ artifactId }) => !filter.maybeHas(artifactId),
+      );
+      if ((removes || state.discoveryComplete) && (await childrenChanged()))
+        return progress({ complete: false, scannedBytes, removed: 0 });
       if (
         (await transcript.artifactReferenceIdentity(
           chatId,
@@ -962,16 +930,12 @@ export class ChatArtifactMaintenance {
         await this.resetCandidateDiscovery(state);
         return progress({ complete: false, scannedBytes, removed: 0 });
       }
-      const filter = state.filter;
-      if (!filter)
-        return progress({ complete: false, scannedBytes, removed: 0 });
       const obsolete: ArtifactCandidate[] = [];
       for (const [key, candidate] of Array.from(state.candidates)) {
         if (filter.maybeHas(candidate.artifactId)) state.candidates.delete(key);
         else obsolete.push(candidate);
         if (obsolete.length >= UNLINKS_PER_SLICE) break;
       }
-      // The digest-only filter may retain a cross-family orphan, never a live artifact.
       for (const { family } of ARTIFACT_LOCATIONS) {
         const ids = obsolete.flatMap((candidate) =>
           candidate.family === family ? [candidate.artifactId] : [],
@@ -991,11 +955,10 @@ export class ChatArtifactMaintenance {
       );
     } catch (error) {
       state.reserved = false;
+      state.roundChildren = undefined;
       this.clean.delete(chatId);
-      // An async generator that threw is exhausted on its next call. Never
-      // interpret that exhaustion as a complete reachability proof on retry.
       if (state.scan) {
-        await clearReferenceScan(state);
+        await endRound(state);
         state.filter = undefined;
         state.identity = undefined;
       }
@@ -1013,9 +976,6 @@ export class ChatArtifactMaintenance {
         state.owners.delete(this.owner);
         if (state.owners.size === 0) state.closing = true;
         try {
-          // A second repository can hold a bounded slice over the same
-          // derived state. Wait for its pin, but never await an entire cleanup
-          // job or close a newer owner's state through a reused path.
           await waitForIdle(state);
           if (states.get(key) !== state || state.owners.size > 0) continue;
           state.closing = true;
@@ -1028,9 +988,8 @@ export class ChatArtifactMaintenance {
                 state.identity = undefined;
                 state.candidates.clear();
                 state.discoveryComplete = false;
-                // The close starts in this tick: a held close pins the path.
                 await closeDirectory(state);
-                await clearReferenceScan(state);
+                await endRound(state);
                 state.directoryFamilyIndex = 0;
                 if (states.get(key) === state) states.delete(key);
               } finally {

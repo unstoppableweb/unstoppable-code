@@ -39,13 +39,8 @@ import {
   readPackageVersioned,
 } from './pipeline-shared';
 
-/** The server capability the curated catalog needs (canopy-server list). */
 const CATALOG_CAPABILITY = 'automation-catalog-v1';
 
-/**
- * Every resource with files is reachable from a binding: bound directly, or
- * a dependency of a reachable resource (matches `pipeline-package-service.ts`).
- */
 function automationPackageHasValidBindings(
   manifest: PipelinePackageManifestV1,
 ): boolean {
@@ -76,22 +71,11 @@ function computeManifestDigest(manifest: PipelinePackageManifestV1): string {
   );
 }
 
-/*
- * CAN-9910: shared automations and public links, one signed cloud
- * request each under the daemon's cloud account. The daemon keeps no pages:
- * Electron main keeps each lane's page and ETag and sends the ETag back as
- * `ifNoneMatch`. Main checks the returned owner against the caller's context.
- * The curated catalog is read the same way; main keeps its page cache.
- */
 export function createDaemonAutomationSharedModule(
   services: DaemonCloudAccountServices,
   cloud: DaemonCloudEndpoint,
   options?: {
     readonly environment?: Readonly<Record<string, string | undefined>>;
-    /**
-     * CAN-9910 W623: the committed schedules and the selected context's view
-     * for `core.automation.shared.saveImpact`. Absent, it is unavailable.
-     */
     readonly saveImpact?: {
       readonly activities: () => Promise<readonly SaveImpactActivity[]>;
       readonly visibility: () => Promise<SaveImpactVisibility | null>;
@@ -109,34 +93,19 @@ export function createDaemonAutomationSharedModule(
     cloud,
     family,
   );
-  // The curated catalog: the same account lease, its own unbranded path.
   const curated = createDaemonCloudShareTransport(services, cloud, {
     ...family,
     catalog: 'curated-automations',
   });
-  // CAN-10571: the Bot template catalog, under the same lease. It needs no
-  // capability: an older server's 404 is a refusal, and main falls back.
   const botTemplates = createDaemonCloudShareTransport(services, cloud, {
     ...family,
     catalog: 'curated-bot-templates',
   });
-  // Shared automation capability package API (`/api/v1/automations/{id}/package`).
   const packages = createDaemonCloudShareTransport(services, cloud, {
     ...family,
     packageApi: true,
   });
-  // Public share capability package API (`/api/v1/public-shares/automations/{id}/package`), unauthenticated.
   const publicPackages = createDaemonPublicCloudTransport(cloud, family);
-  /*
-   * CAN-9910: the catalog capability, checked against the account the daemon
-   * holds, so main neither discovers nor stores capabilities for the catalog.
-   * A held list without it (or no list) re-probes the account; the refresher
-   * stores what it finds. Only a probe that saved a list still without it
-   * refuses. An unconfirmed probe (offline, a 401, custody) leaves the
-   * decision to the read, whose fence and status say what happened, and an
-   * account other than the caller's is never probed for it: the read's own
-   * fence refuses it.
-   */
   let probing:
     | { readonly generation: number; readonly outcome: Promise<string | null> }
     | undefined;
@@ -160,9 +129,6 @@ export function createDaemonAutomationSharedModule(
     };
     if ((await held()) !== false) return;
     ctx.signal.throwIfAborted();
-    // Reads that miss together share one probe per generation, kept until
-    // the probe itself settles (each of its requests is bounded by the
-    // probe's own timeout) and never cancelled by one caller leaving.
     let outcome =
       probing?.generation === generation ? probing.outcome : undefined;
     if (!outcome) {
@@ -178,10 +144,8 @@ export function createDaemonAutomationSharedModule(
     }
     const settled = await outcome;
     ctx.signal.throwIfAborted();
-    // A superseded save confirms nothing: a newer write may hold the list.
     if (settled !== 'applied') return;
     if ((await held()) !== false) return;
-    // A bare refusal: main reports it, never serving its cached page for it.
     throw new CanopyOperationError({
       kind: 'capability_unavailable',
       message: 'Cloud does not support the workflow catalog.',
@@ -198,12 +162,6 @@ export function createDaemonAutomationSharedModule(
         readonly outcome: Promise<RefreshResult | null>;
       }
     | undefined;
-  /**
-   * CAN-9910: curated package readiness requires positive confirmation of
-   * `automation-catalog-v1` under the caller's exact account and credential
-   * generation before fetching the package, failing closed when discovery is
-   * inconclusive or offline.
-   */
   async function assertCatalogConfirmed(
     ctx: CanopyHandlerContext,
     generation: number,
@@ -340,7 +298,6 @@ export function createDaemonAutomationSharedModule(
             AutomationSharedDetailSchema,
             await fresh(ctx, credentialGeneration, '/' + remoteId),
           ),
-        // CAN-9910 W623: each linked share is the same read as `shared.get`.
         'core.automation.shared.saveImpact': async (
           { remoteId, credentialGeneration },
           ctx,
@@ -357,8 +314,6 @@ export function createDaemonAutomationSharedModule(
           return computeSharedSaveImpact({
             remoteId,
             activities: await ports.activities(),
-            // A stored id joins the signed request path only when it is one
-            // path segment; any other id is refused, so it counts as affected.
             share: async (id) => {
               ctx.signal.throwIfAborted();
               if (
@@ -380,7 +335,6 @@ export function createDaemonAutomationSharedModule(
             signal: ctx.signal,
           });
         },
-        // Main's query order: limit, q, category, cursor, then the kind.
         'core.automation.curated.list': async (
           { credentialGeneration, limit = 25, ...filters },
           ctx,
@@ -436,8 +390,6 @@ export function createDaemonAutomationSharedModule(
           ctx,
         ) => {
           delete filters._meta;
-          // The direct client's query order: limit, cursor, q, createdBy,
-          // then the lane.
           const query = new URLSearchParams();
           for (const [key, value] of Object.entries(filters))
             if (

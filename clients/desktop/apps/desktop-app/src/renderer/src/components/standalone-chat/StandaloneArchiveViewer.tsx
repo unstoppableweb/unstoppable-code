@@ -20,6 +20,7 @@ import { useStandaloneChatStore } from '@/stores/standaloneChatStore';
 import { dismissPageLikeViewers } from '@/lib/dismissPageLikeViewers';
 import type { ChatTab } from '@/stores/chatStore';
 import type { StandaloneChatMeta } from '@canopy/desktop-shared/types';
+import { UNREADABLE_ARCHIVED_CHATS_ID } from '@canopy/protocol/canopy-core/core/chat/history-archive';
 import { LoadingSpinner } from '../shared/loading/spinners/LoadingSpinner';
 import { getStandaloneChatDisplayLabel } from './chat-label';
 import { focusChatTextarea } from './focusChatTextarea';
@@ -80,12 +81,9 @@ export function StandaloneArchiveViewer({
       lease.current++;
     };
   }, [initialTab, transcriptScope]);
-  // Memoized so the transcript rows (memoized on their `onLoadHistory` prop)
-  // keep a stable callback across unrelated viewer re-renders.
   const loadPage = useCallback(
     async (older: boolean, turnId?: string): Promise<void> => {
       if (!tab || !transcriptScope) return;
-      // A turn outside the loaded window walks the global history cursor.
       const knownTurn = turnId
         ? tab.transcriptWindow?.turns?.find((turn) => turn.id === turnId)
         : undefined;
@@ -133,12 +131,10 @@ export function StandaloneArchiveViewer({
   );
   const startNewChat = useStandaloneChatStore((s) => s.startNewChat);
   const archiveChatId = meta?.id ?? tab?.id ?? null;
+  const isUnreadableRow = archiveChatId === UNREADABLE_ARCHIVED_CHATS_ID;
 
   const handleResume = useCallback(() => {
     if (archiveChatId) {
-      // Resuming lands in a live chat: leave the page-like archive surfaces
-      // (including the "Archived and deleted" overview beneath this legacy
-      // viewer) the same way sidebar navigation does.
       dismissPageLikeViewers();
       void resumeArchivedChat(archiveChatId);
     }
@@ -186,18 +182,20 @@ export function StandaloneArchiveViewer({
                 <AppCatalogPlusIcon size="sm" />
               </Button>
             </Tooltip>
-            <Button
-              variant="primary"
-              size="compact"
-              onClick={handleResume}
-              disabled={!archiveChatId}
-            >
-              Resume as new chat
-            </Button>
+            {!isUnreadableRow && (
+              <Button
+                variant="primary"
+                size="compact"
+                onClick={handleResume}
+                disabled={!archiveChatId}
+              >
+                Resume as new chat
+              </Button>
+            )}
           </div>
         </div>
         <div className="flex flex-col gap-5">
-          {meta && (
+          {meta && !isUnreadableRow && (
             <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs fg-secondary">
               <span>Created {formatDate(meta.createdAt)}</span>
               {meta.archivedAt && (
@@ -206,11 +204,6 @@ export function StandaloneArchiveViewer({
             </div>
           )}
           {tab ? (
-            // `ChatMessageList` renders an `absolute inset-0` scroller inside a
-            // `relative flex-1` root, so it only has height inside a flex column
-            // with a resolved height. A plain `min-h` block collapses that
-            // scroller to 0px and the transcript renders invisibly, so give it an
-            // explicit flex-column height here.
             <Surface variant="subtle" className="overflow-hidden">
               <div className="flex flex-col h-[min(70vh,800px)] min-h-80">
                 <Suspense

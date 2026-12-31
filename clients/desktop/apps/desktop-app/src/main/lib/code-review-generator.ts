@@ -41,14 +41,6 @@ import {
 import { spawnClaudeCodeProcessOffMain } from '../agents/claude-process-host-runner';
 
 export interface CodeReviewGeneratorBaseOptions {
-  /**
-   * True when the user explicitly armed or refreshed this review, false for the
-   * debounced activity trigger. Gates whether an absent native login may spend
-   * AI Credits (ECW-9091 review round 8) — code review is NOT scheduler-only:
-   * `armCodeReview` and `requestManualCodeReviewRefresh` are both IPC handlers
-   * that call `runNow` synchronously, and denying those would spawn natively
-   * with no login and silently produce nothing.
-   */
   userInitiated?: boolean;
   diffBundleText: string;
   repoPath: string;
@@ -60,25 +52,6 @@ export interface CodeReviewGeneratorBaseOptions {
   signal?: AbortSignal;
 }
 
-/**
- * AI Credits routing options shared by every code review helper call
- * (ECW-9091 review round 7).
- *
- * Code review runs from two kinds of trigger, and they must be treated
- * differently. `code-review-scheduler.ts` debounces on activity and fires with
- * no user action at that moment — that must never route through AI Credits
- * merely because the user has no native login, or a credits-only user's daily
- * allowance can be consumed by background work. But `armCodeReview` and
- * `requestManualCodeReviewRefresh` are IPC handlers that run immediately, and
- * those are the user asking for the work, so they keep the interactive default.
- * `options.userInitiated` carries that distinction. An explicit routing mode, a
- * session override, and gateway-only models all still route regardless.
- *
- * `workspaceId` is equally load-bearing: the user-supplied-credential guard has
- * to resolve the same Canopy Environments assignment these helpers spawn with
- * (every call below already passes `workspaceId: options.projectId`), because a
- * workspace assignment REPLACES the global one rather than merging.
- */
 function buildHelperRoutingOptions(options: CodeReviewGeneratorBaseOptions): {
   allowNoNativeAuthFallback: boolean;
   workspaceId: string;
@@ -414,12 +387,6 @@ export async function generateReviewDataModelDiff(
   }
 }
 
-/**
- * Drop or clamp model-returned annotations that do not resolve against the
- * actual working tree: unknown repoId, unreadable file, or inverted ranges.
- * 'new'-side ranges are clamped to the file's current line count; 'old'-side
- * ranges are kept as returned (the old content is not on disk).
- */
 export async function sanitizeReviewAnnotations(
   set: ReviewAnnotationSet,
   repos: ReviewRepoRef[],
@@ -462,9 +429,6 @@ export async function sanitizeReviewAnnotations(
       }
       const content = await readFile(fileRealPath, 'utf8');
       const lines = content.split('\n');
-      // A trailing newline produces a final empty split element that is not
-      // an actual line in the file; drop it so line numbers match what the
-      // diff hunks (and the model) refer to.
       count =
         lines.length > 0 && lines[lines.length - 1] === ''
           ? lines.length - 1
@@ -481,8 +445,6 @@ export async function sanitizeReviewAnnotations(
     if (!repo) {
       continue;
     }
-    // Drop annotations whose filePath is absolute or escapes the repo root —
-    // a model must never point a review annotation outside the checkout.
     if (
       isAbsolute(annotation.filePath) ||
       !isPathInside(repo.repoPath, join(repo.repoPath, annotation.filePath))

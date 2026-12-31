@@ -1,13 +1,11 @@
 import type { VaultStoredIntent } from './store-records';
 
-/** Supplied only after authenticating the current entry and its contiguous chain. */
 interface AuthenticatedMigrationLineage {
   readonly entryId: string;
   readonly importSequence: number;
   readonly revision: number;
 }
 
-/** Migration fences only; does not change vault mutation or replay semantics. */
 export function isLiveMigrationIntent(
   intent: VaultStoredIntent,
   intents: readonly VaultStoredIntent[],
@@ -16,7 +14,6 @@ export function isLiveMigrationIntent(
 ): boolean {
   if (isRunning(intent.sequence)) return true;
   if (intent.state !== 'pending') return false;
-  // Committed deletes outlive tombstone pruning and permanently forbid writes.
   if (
     intents.some(
       (item) =>

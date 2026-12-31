@@ -30,10 +30,6 @@ import {
 } from './telemetry-sharing';
 import { NO_LOCKS, type TelemetryLockMap } from './telemetryLocks';
 
-/**
- * The mark each kind of activity leads its row with, in the mark column the
- * Privacy rows share.
- */
 const DATA_TYPE_MARKS: Readonly<
   Record<keyof TelemetrySharingPreferences, ReactNode>
 > = {
@@ -43,77 +39,30 @@ const DATA_TYPE_MARKS: Readonly<
   transcripts: <MessagesSquare size="md" className="shrink-0" />,
 };
 
-/**
- * A kind shared with the organization can be opened by its owners; the row
- * says so in one line while it is shared there.
- */
 const ORGANIZATION_ACCESS_NOTE =
   "Your organization's owners can view and download it.";
 
 const SHARE_ACTIVITY_LABEL = 'Share activity';
-/** The row's one line while no single visibility is chosen (Off, Custom). */
 const SHARE_ACTIVITY_DESCRIPTION =
   'Sync agent activity to search past runs and share them with your team.';
 
-/** The Share activity choice: one visibility for every kind, or Custom. */
 type ShareActivityChoice = TelemetrySharingVisibility | 'custom';
 
 interface TelemetrySharingControlsProps {
-  /** Per-data-type selections used for *display*. */
   value: TelemetrySharingPreferences;
-  /**
-   * As-persisted selections used as the base when building the next value to
-   * save. Defaults to {@link value} when omitted, so editing one kind keeps
-   * each sibling's stored visibility.
-   */
   rawValue?: TelemetrySharingPreferences;
-  /** Invoked with the next full preferences object whenever a selection changes. */
   onChange: (next: TelemetrySharingPreferences) => void;
-  /**
-   * Scopes the user may select. Always includes `off` / `private` ("Just me");
-   * `organization` is present only when the linked account belongs to one.
-   * `team` is never offered as a choice, but a value persisted earlier still
-   * shows as a read-only fallback.
-   */
   availableScopes: readonly TelemetrySharingVisibility[];
-  /** Disable all controls (e.g. while preferences are loading). */
   disabled?: boolean;
-  /**
-   * Per-kind org enforcement. A locked kind is pinned to its enforced value
-   * (`organization` when required, `off` when prohibited), its dropdown is
-   * disabled, and its row says why. The Share activity choice never
-   * overrides a locked kind.
-   */
   locked?: TelemetryLockMap;
-  /** Shown on a REQUIRED kind, e.g. "Managed by Acme. Contact an admin to change." */
   lockTooltip?: string;
-  /** Shown on a PROHIBITED kind, explaining that the block applies everywhere. */
   blockedTooltip?: string;
-  /**
-   * The selected org that holds the locks, named in each locked row's inline
-   * badge ("Required by Acme" / "Turned off by Acme").
-   */
   lockOrganizationName?: string;
-  /**
-   * What each visibility means. Defaults to the context-free descriptions;
-   * surfaces pass {@link resolveTelemetryScopeDescriptions} so `Organization`
-   * names the selected org, or explains that Personal work stays private.
-   * The chosen one shows under the Share activity row's subtitle.
-   */
   scopeDescriptions?: Record<TelemetrySharingVisibility, string>;
-  /** The sync status line, shown under the Share activity row. */
   status?: ReactNode;
-  /**
-   * A sync that is not getting through. Its sentence takes the Share activity
-   * row's subtitle, and its fix sits before the row's dropdown.
-   */
   problem?: { readonly message: string; readonly action?: ReactNode };
 }
 
-/**
- * The visibility every data type shares, or `null` when they differ, so the
- * Share activity choice reads Custom over mixed choices.
- */
 function commonScope(
   value: TelemetrySharingPreferences,
 ): TelemetrySharingVisibility | null {
@@ -126,7 +75,6 @@ function commonScope(
   return rest.every((scope) => scope === first) ? first : null;
 }
 
-/** The scopes a dropdown offers: the available ones, and the chosen one. */
 function shownScopes(
   available: readonly TelemetrySharingVisibility[],
   selected: TelemetrySharingVisibility | null,
@@ -136,21 +84,6 @@ function shownScopes(
   );
 }
 
-/**
- * Privacy → Share activity: one dropdown sets every kind of activity at
- * once (Off, Just me, Organization), which is what "All activity" did.
- * Custom, or kinds whose choices differ, show the four per-kind rows right
- * under it, each a row of its own with the features it powers. Rows only;
- * the Privacy tab places them in its box. Pure: it takes `value` +
- * `onChange` and never touches `window.api`.
- *
- * Kinds the selected organization enforces stay pinned to the enforced
- * value and always show their own rows, so the lock is visible; the Share
- * activity choice then saves only the kinds that are not locked. A member
- * changing their own sharing affects only themselves, so there is no
- * confirmation step here; the org-side card confirms because an admin's
- * change reaches every member.
- */
 export function TelemetrySharingControls({
   value,
   rawValue,
@@ -166,19 +99,8 @@ export function TelemetrySharingControls({
   problem,
 }: TelemetrySharingControlsProps): JSX.Element {
   const [customChosen, setCustomChosen] = useState(false);
-  // Persist edits from the stored preference so display-only org locks are
-  // never baked into storage; fall back to `value` when no raw value is supplied.
   const persistBase = rawValue ?? value;
 
-  /**
-   * Show every locked kind at its enforced value, leaving user-controlled
-   * kinds untouched. Pinning to the lock's own value (rather than assuming
-   * `organization`) is what shows a prohibited kind at `off`.
-   *
-   * Display only (CAN-3459): locks describe the selected org's policy, which
-   * main applies per item to that org's work. They are never written into the
-   * saved preference, which always holds the member's own choice.
-   */
   function applyLocks(
     next: TelemetrySharingPreferences,
   ): TelemetrySharingPreferences {
@@ -201,9 +123,6 @@ export function TelemetrySharingControls({
   const choice: ShareActivityChoice =
     showKinds || common === null ? 'custom' : common;
 
-  // Every dependent kind silently uploads nothing while Usage metadata is not
-  // reaching the organization, so each row below flags that dependency
-  // inline rather than leaving the member to discover the dead end later.
   const prerequisiteShared = sharesWithOrganization(
     displayValue[DATA_SHARING_PREREQUISITE_SCOPE],
   );
@@ -214,7 +133,6 @@ export function TelemetrySharingControls({
       return;
     }
     setCustomChosen(false);
-    // Locked kinds keep the member's stored choice; main enforces the lock.
     const result = { ...persistBase };
     for (const dataType of TELEMETRY_DATA_TYPES) {
       if (locked[dataType.key] === null) result[dataType.key] = next;
@@ -229,13 +147,6 @@ export function TelemetrySharingControls({
     if (locked[key] !== null) {
       return;
     }
-    // Build from `persistBase` (not the display `value`) so changing one kind
-    // preserves each sibling's genuine stored visibility. Locks are
-    // deliberately NOT applied here: they are display only, and the saved
-    // preference keeps the member's own choice for every kind. Main enforces
-    // each org's policy per item against the org that owns the work, so
-    // pinning the selected org's values would leak them into Personal and
-    // other orgs' work (CAN-3459).
     onChange({ ...persistBase, [key]: scope });
   }
 
@@ -249,19 +160,12 @@ export function TelemetrySharingControls({
       <div data-testid="telemetry-sharing-controls">
         <SettingsRow
           dataTestId="telemetry-sharing-share-activity"
-          // One line under the name: a sync problem when there is one,
-          // otherwise what the chosen visibility does, or what sharing is
-          // for while none is chosen. The quiet sync status is a line under
-          // the row.
           label={
             <SettingsMarkLabel
               mark={<ShareIcon size="md" className="shrink-0" />}
               title={SHARE_ACTIVITY_LABEL}
               subtitle={
                 problem !== undefined ? (
-                  // A row notice with no glyph is one line in the
-                  // subtitle's size and the destructive ink. Main records
-                  // the failure itself.
                   <Notice
                     shape="row"
                     intent="destructive"
@@ -295,7 +199,6 @@ export function TelemetrySharingControls({
                   ...choiceScopes.map((scope) => ({
                     value: scope,
                     label: TELEMETRY_SCOPE_LABELS[scope],
-                    // A `team` value saved earlier shows, but is never offered.
                     disabled: !availableScopes.includes(scope),
                     testId: `telemetry-sharing-bulk-${scope}`,
                   })),
@@ -309,7 +212,6 @@ export function TelemetrySharingControls({
             </>
           }
         >
-          {/* Under the row's text, past the mark column. */}
           {status ? <div className="pl-8">{status}</div> : null}
         </SettingsRow>
       </div>
@@ -338,18 +240,12 @@ export function TelemetrySharingControls({
                 ? ORGANIZATION_ACCESS_NOTE
                 : null);
             return (
-              // The wrapper is the group's row: it carries the lock state the
-              // row itself has no attribute for.
               <div
                 key={dataType.key}
                 data-testid={`telemetry-sharing-row-${dataType.key}`}
                 data-locked={isLocked ? 'true' : undefined}
               >
                 <SettingsRow
-                  // Minimal, like the other settings rows (Daniil,
-                  // 2026-11-30): the kind's name, what it is, and at most one
-                  // note: who enforces a locked kind, or that the
-                  // organization's owners can open what it shares.
                   label={
                     <SettingsMarkLabel
                       mark={DATA_TYPE_MARKS[dataType.key]}
@@ -389,8 +285,6 @@ export function TelemetrySharingControls({
                     />
                   }
                 >
-                  {/* Only when sharing is set up so that it uploads nothing:
-                      under the row's text, past the mark column. */}
                   {showDependencyNote ? (
                     <p
                       className="pl-8 text-xs fg-warning"

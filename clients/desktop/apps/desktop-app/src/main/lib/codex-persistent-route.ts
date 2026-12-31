@@ -3,7 +3,6 @@ import {
   getProviderForModel,
   type ChatSendMessageRequest,
 } from '@canopy/desktop-shared/types';
-/** Classify only a resolved send route, never a queue action or free text. */
 export function isCodexPersistentSendRoute(
   route: Pick<
     ChatSendMessageRequest,

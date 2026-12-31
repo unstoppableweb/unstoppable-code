@@ -1,7 +1,13 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { AgentHostRequestBroker } from '@canopy/core-runtime/node/agent/host-requests';
 import {
   isWorkerAgentHostWithdrawal,
+  workerAdmitsPromptSuggestions,
   WORKER_AGENT_HOST_REQUEST_SCHEMA_REVISIONS,
+  WORKER_AGENT_HOST_REQUEST_COWORK_COPILOT_REVISION,
+  WORKER_AGENT_PROMPT_SUGGESTIONS_REVISION,
   WorkerAgentHostRequestRespondParamsSchema,
   WorkerAgentHostRequestsItemSchema,
   WorkerAgentHostRequestsParamsSchema,
@@ -27,27 +33,12 @@ import {
   type DaemonTurnCredentialIssuer,
   type DaemonTurnCredentialIssuerDeps,
 } from '../daemon-turn-credentials';
-
-/*
- * CAN-6995 native_auth option A, end to end over `worker.agent.hostRequests`
- * (CAN-9907 L0 acceptance goldens for #12932). The daemon's credential side
- * raises its vouch requests on the real host request broker; a main owner
- * built on the real issuer answers them the way Electron main's settle loop
- * does: items and answers pass the wire schemas, an answer the daemon did
- * not apply is forgotten, and a closed subscription releases everything.
- *
- * (a) malformed, extra-field and wrong-version requests and grants are
- *     refused on both sides;
- * (b) fail closed: main down, timeout, refusal, attestation mismatch, a
- *     non-loopback broker and a user API key all leave the launch with no
- *     credential, and nothing stays leased;
- * (c) replay: an attestation answered by a restarted main is released
- *     (methodical I1), and a re-vouch for an attempt whose run is already
- *     bound is refused by the daemon before main is asked (security I2).
- *
- * The two tests marked RED fail on the #12932 WIP at b9a774cf0862: they are
- * the acceptance proof for the I1 and I2 fixes.
- */
+import {
+  CUSTODY_KEY_CANARY,
+  custodyAccount,
+  useDaemonCustody,
+  type DaemonCustodyOptions,
+} from './daemon-custody-fixture';
 
 const BINDING: WorkerAgentTurnCredentialBinding = {
   attemptRef: 'attempt-vouch-1',
@@ -81,13 +72,11 @@ const flush = async (rounds = 6): Promise<void> => {
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
-/** What main sees and holds: its view of the route and its live leases. */
 interface MainView {
   route: WorkerAgentTurnCredentialRoute;
   signedIn: boolean;
   userKey: boolean;
   baseUrl: string;
-  /** Holds every answer until the test lets it go. */
   gate?: Promise<void>;
   readonly leased: string[];
   readonly releasedLeases: string[];
@@ -107,12 +96,26 @@ function mainView(overrides: Partial<MainView> = {}): MainView {
   };
 }
 
+const CLAUDE_FACTS = {
+  route: 'native_subscription',
+  quota: 'clear',
+  userCredential: false,
+  nativeAccountChangedAtMs: null,
+  modAdmission: false,
+  modSurface: false,
+} as const;
+
 function issuerDeps(view: MainView): DaemonTurnCredentialIssuerDeps {
   let next = 0;
   return {
     testProfile: () => Promise.resolve(undefined),
     nativeAuthenticated: () => Promise.resolve(view.signedIn),
     userSuppliedCredential: () => Promise.resolve(view.userKey),
+    servesBilling: () => true,
+    workOwner: () =>
+      Promise.resolve({ owner: { kind: 'personal' }, commit: () => true }),
+    claudeRouting: () =>
+      Promise.resolve(view.route === 'native' ? undefined : CLAUDE_FACTS),
     routing: async (binding) => {
       view.attests.push(binding);
       await view.gate;
@@ -138,7 +141,6 @@ function issuerDeps(view: MainView): DaemonTurnCredentialIssuerDeps {
   };
 }
 
-/** A copy of an attestation with one field removed. */
 const without = (
   attestation: WorkerAgentTurnCredentialAttestation,
   key: keyof WorkerAgentTurnCredentialAttestation,
@@ -151,21 +153,14 @@ const liveLeases = (view: MainView): string[] =>
 interface MainOwner {
   readonly issuer: DaemonTurnCredentialIssuer;
   readonly items: WorkerAgentHostRequestsItem[];
-  /** Main's subscription ends (quit, crash or a replaced connection). */
   close(): void;
 }
 
-/**
- * Electron main's owner for one subscription: it subscribes on the broker's
- * stream with the open params its revision admits, and settles each item as
- * `electron-daemon-owner.ts` `settle()` does.
- */
 async function connectMain(
   broker: AgentHostRequestBroker,
   view: MainView,
   options: {
     readonly revision?: number;
-    /** A tampering owner: rewrites the attestation before it crosses. */
     readonly tamper?: (
       attestation: WorkerAgentTurnCredentialAttestation,
     ) => unknown;
@@ -174,11 +169,12 @@ async function connectMain(
   const issuer = createDaemonTurnCredentialIssuer(issuerDeps(view));
   const items: WorkerAgentHostRequestsItem[] = [];
   const inFlight = new Map<string, AbortController>();
-  const revision = options.revision ?? 4;
+  const revision = options.revision ?? 13;
   const params = WorkerAgentHostRequestsParamsSchema.parse({
     ...(revision >= 2 && { proxyFreeHelperRoutes: true }),
     ...(revision >= 3 && { claudeWorkerToolApprovals: true }),
     ...(revision >= 4 && { turnCredentialAttestations: true }),
+    ...(revision >= 13 && { turnBilling: true }),
   });
   let ended = false;
   const end = (): void => {
@@ -222,7 +218,6 @@ async function connectMain(
       forget?.();
       return;
     }
-    // The respond instruction's schema guards what crosses to the daemon.
     const parsed = WorkerAgentHostRequestRespondParamsSchema.safeParse({
       requestId,
       result,
@@ -238,9 +233,7 @@ async function connectMain(
           status: 'failure',
           message: 'The desktop could not vouch for this turn.',
         });
-      } catch {
-        // Already settled or withdrawn.
-      }
+      } catch {}
       return;
     }
     if (signal.aborted || outcome !== 'applied') forget?.();
@@ -251,7 +244,6 @@ async function connectMain(
     {} as never,
     {
       emit: (item: WorkerAgentHostRequestsItem) => {
-        // Main's stream client admits only items the wire schema admits.
         const frame = WorkerAgentHostRequestsItemSchema.parse(item);
         items.push(frame);
         if (isWorkerAgentHostWithdrawal(frame)) {
@@ -294,7 +286,6 @@ function daemonSide(
   });
 }
 
-/** A worker whose bound run stays live until the test settles it. */
 function liveWorker(): {
   readonly worker: DaemonAgentWorker;
   readonly hostBinds: string[];
@@ -336,11 +327,15 @@ function liveWorker(): {
 }
 
 const runParams = (turnRunId = 'run-v'): WorkerAgentTurnRunParams =>
-  ({ turnRunId, scope: BINDING.scope }) as unknown as WorkerAgentTurnRunParams;
+  ({
+    turnRunId,
+    scope: BINDING.scope,
+    providerId: 'claude',
+    launch: { cwdRootId: 'root-v' },
+  }) as unknown as WorkerAgentTurnRunParams;
 
 const noSink = (): Promise<void> => Promise.resolve();
 
-/** The launch has no credential: the host is never reached. */
 async function expectLaunchRefused(
   credentials: DaemonTurnCredentials,
 ): Promise<void> {
@@ -371,7 +366,6 @@ function setup(options: { ownerWaitMs?: number; attestMs?: number } = {}): {
   return { broker, credentials };
 }
 
-/** Run by a registered golden host (electron-daemon-runtime-client.test.ts). */
 export function describeTurnCredentialVouch(): void {
   describe('main <-> daemon per-turn credential vouch (CAN-6995 option A, CAN-9907 L0 goldens)', () => {
     describe('(a) schema: malformed, extra-field and wrong-version vouches are refused on both sides', () => {
@@ -468,7 +462,8 @@ export function describeTurnCredentialVouch(): void {
           WORKER_AGENT_HOST_REQUEST_SCHEMA_REVISIONS[
             'worker.agent.hostRequests'
           ],
-        ).toBe(4);
+        ).toBe(64);
+        expect(WORKER_AGENT_HOST_REQUEST_COWORK_COPILOT_REVISION).toBe(54);
         for (const value of [false, 'true', 1])
           expect(
             WorkerAgentHostRequestsParamsSchema.safeParse({
@@ -796,12 +791,84 @@ export function describeTurnCredentialVouch(): void {
         expect(credentials.forRun('run-v')).toBeUndefined();
         expect(liveLeases(view)).toEqual([]);
       });
+
+      it('main away before or while the turn is bound: the refusal says so, and any other one keeps its own text (CAN-9909)', async () => {
+        const DISCONNECTED = 'The app lost its connection for a moment';
+        const vouched = async (): Promise<{
+          credentials: DaemonTurnCredentials;
+          leave: () => void;
+        }> => {
+          const { broker, credentials } = setup();
+          const main = await connectMain(broker, mainView());
+          cleanups.push(() => main.close());
+          await expect(credentials.attest(BINDING)).resolves.toMatchObject({
+            ok: true,
+          });
+          return { credentials, leave: () => main.close() };
+        };
+        const bind = (
+          credentials: DaemonTurnCredentials,
+          worker = liveWorker().worker,
+          attempt = ATTEMPT,
+        ): Promise<DaemonAgentTurnBinding> =>
+          credentials
+            .wrap(worker)
+            .bindTurn(
+              runParams(),
+              attempt,
+              new AbortController().signal,
+              noSink,
+            );
+
+        const before = await vouched();
+        before.leave();
+        await expect(
+          bind(before.credentials, undefined, {
+            ...ATTEMPT,
+            generation: ATTEMPT.generation + 1,
+          }),
+        ).rejects.toThrow('no credential its owner vouched for');
+        await expect(bind(before.credentials)).rejects.toThrow(DISCONNECTED);
+
+        const failing = (leave: () => void): DaemonAgentWorker => ({
+          ...liveWorker().worker,
+          bindTurn: () => {
+            leave();
+            return Promise.reject(new Error('No route.'));
+          },
+        });
+        const during = await vouched();
+        await expect(
+          bind(during.credentials, failing(during.leave)),
+        ).rejects.toThrow(DISCONNECTED);
+
+        const after = await vouched();
+        const bound = await bind(after.credentials);
+        expect(bound.appDisconnected?.()).toBe(false);
+        after.leave();
+        expect(bound.appDisconnected?.()).toBe(true);
+
+        const connected = await vouched();
+        await expect(
+          bind(
+            connected.credentials,
+            failing(() => undefined),
+          ),
+        ).rejects.toThrow('No route.');
+        const closed = await vouched();
+        const running = await bind(closed.credentials);
+        closed.credentials.close();
+        expect(running.ownerLost?.()).toBe(true);
+        expect(running.appDisconnected?.()).toBe(false);
+        const unused = await vouched();
+        unused.credentials.close();
+        await expectLaunchRefused(unused.credentials);
+      });
     });
 
     describe('(c) replay', () => {
       it('RED until I1: an attestation answered by a restarted main is released on that main', async () => {
         const { broker, credentials } = setup();
-        // main #1 takes the request and never answers: it is restarting.
         let never!: () => void;
         const first = mainView({
           route: 'accountProxy',
@@ -814,8 +881,6 @@ export function describeTurnCredentialVouch(): void {
         const outcome = credentials.attest(PROXY);
         await flush();
         expect(first.attests).toHaveLength(1);
-        // main #2 subscribes: main #1 is lost, and the pending request is
-        // replayed to main #2, which vouches and leases.
         const second = mainView({ route: 'accountProxy' });
         const main2 = await connectMain(broker, second);
         cleanups.push(() => main2.close());
@@ -827,9 +892,6 @@ export function describeTurnCredentialVouch(): void {
         await flush();
         expect(second.leased).toHaveLength(1);
         expect(credentials.size()).toBe(0);
-        // The daemon never uses that attestation, so main #2 must not keep it:
-        // each restart would otherwise hold a lease until the 64-entry cap
-        // refuses every later turn.
         expect(main2.issuer.size()).toBe(0);
         expect(liveLeases(second)).toEqual([]);
         expect(liveLeases(first)).toEqual([]);
@@ -871,9 +933,7 @@ export function describeTurnCredentialVouch(): void {
           ok: false,
         });
         await flush();
-        // Refused by the daemon: main never saw a second attest request...
         expect(view.attests).toHaveLength(1);
-        // ...so it never tore down the lease the live run streams through.
         expect(view.leased).toHaveLength(1);
         expect(liveLeases(view)).toEqual(view.leased);
         expect(main.issuer.size()).toBe(1);
@@ -916,5 +976,466 @@ export function describeTurnCredentialVouch(): void {
         expect(liveLeases(view)).toEqual([]);
       });
     });
+
+    describe('suggested next prompts (CAN-9909 row 222)', () => {
+      const attested = async (
+        promptSuggestions: DaemonTurnCredentialIssuerDeps['promptSuggestions'],
+        binding: WorkerAgentTurnCredentialBinding = BINDING,
+      ): Promise<Record<string, unknown>> => {
+        const { result } = await createDaemonTurnCredentialIssuer({
+          ...issuerDeps(mainView()),
+          ...(promptSuggestions && { promptSuggestions }),
+        }).answer(
+          { kind: 'owner.turnCredential.attest', binding },
+          new AbortController().signal,
+        );
+        if (result.status !== 'turnCredential.attested')
+          throw new Error('Not attested.');
+        return { ...result.attestation };
+      };
+
+      it("main's answer to a Claude or Codex launch says the preference is on, and says nothing otherwise", async () => {
+        const codex = { ...BINDING, provider: 'codex' } as const;
+        await expect(
+          attested(() => Promise.resolve(true)),
+        ).resolves.toMatchObject({ promptSuggestions: true });
+        const codexOn = await attested(() => Promise.resolve(true), codex);
+        expect(codexOn).toMatchObject({ promptSuggestions: true });
+        expect(codexOn).not.toHaveProperty('claudeRouting');
+        for (const silent of [
+          await attested(() => Promise.resolve(false)),
+          await attested(() => Promise.reject(new Error('unreadable'))),
+          await attested(undefined),
+          await attested(() => Promise.resolve(false), codex),
+          await attested(() => Promise.reject(new Error('unreadable')), codex),
+        ])
+          expect(silent).not.toHaveProperty('promptSuggestions');
+      });
+
+      it('a Codex launch carries them to a worker at revision 7 with the preference on, never at 6 or with it off', async () => {
+        const codex = { ...BINDING, provider: 'codex' } as const;
+        const atRevision = (
+          revision: number,
+          on: boolean,
+        ): Promise<Record<string, unknown>> =>
+          attested(
+            () =>
+              Promise.resolve(workerAdmitsPromptSuggestions(revision) && on),
+            codex,
+          );
+        await expect(atRevision(7, true)).resolves.toMatchObject({
+          promptSuggestions: true,
+        });
+        for (const silent of [
+          await atRevision(6, true),
+          await atRevision(7, false),
+          await atRevision(6, false),
+        ])
+          expect(silent).not.toHaveProperty('promptSuggestions');
+      });
+
+      it('a worker admits them from open revision 7, which this one lists', () => {
+        expect(WORKER_AGENT_PROMPT_SUGGESTIONS_REVISION).toBe(7);
+        for (const older of [1, 5, 6])
+          expect(workerAdmitsPromptSuggestions(older)).toBe(false);
+        expect(
+          workerAdmitsPromptSuggestions(
+            WORKER_AGENT_HOST_REQUEST_SCHEMA_REVISIONS[
+              'worker.agent.hostRequests'
+            ],
+          ),
+        ).toBe(true);
+      });
+
+      const CHAT = { projectId: 'ws-v', worktreeId: 'wt-v', chatId: 'chat-v' };
+      const offer = (
+        text: string,
+      ): Extract<
+        WorkerAgentHostActionRequest,
+        { kind: 'owner.promptSuggestion.offer' }
+      > => ({
+        kind: 'owner.promptSuggestion.offer',
+        ...CHAT,
+        turnUserMessageId: 'user-1',
+        text,
+      });
+
+      it("shows one through main's own port for the chat's latest turn only", async () => {
+        const { takeDaemonPromptSuggestion } =
+          await import('../daemon-prompt-suggestion');
+        const shown: unknown[] = [];
+        const port = {
+          publishPromptSuggestion: (...args: unknown[]): void => {
+            shown.push(args);
+          },
+          publishIngestionLag: (): void => undefined,
+        };
+        const take = (
+          latest: () => Promise<string | undefined>,
+          signal = new AbortController().signal,
+        ): Promise<void> =>
+          takeDaemonPromptSuggestion(offer(' Now ship it '), signal, {
+            latestUserMessageId: latest,
+            interfacePort: () => port,
+          });
+        await take(() => Promise.resolve('user-2'));
+        await take(() => Promise.resolve(undefined));
+        await take(() => Promise.reject(new Error('no daemon')));
+        const withdrawn = new AbortController();
+        await take(() => {
+          withdrawn.abort();
+          return Promise.resolve('user-1');
+        }, withdrawn.signal);
+        expect(shown).toEqual([]);
+        await take(() => Promise.resolve('user-1'));
+        expect(shown).toEqual([
+          [
+            CHAT,
+            {
+              type: 'canopy_prompt_suggestion',
+              text: 'Now ship it',
+              turnUserMessageId: 'user-1',
+            },
+          ],
+        ]);
+      });
+
+      it("CAN-9905: shows one for a Bot chat on the Bot's own page, and any other in the main window", async () => {
+        const [
+          { takeDaemonPromptSuggestion },
+          { setBotWindowResolver },
+          { setMainWindowResolver },
+        ] = await Promise.all([
+          import('../daemon-prompt-suggestion'),
+          import('../../lib/chat-window'),
+          import('../../lib/main-window-focus'),
+        ]);
+        const page = (id: number): { send: jest.Mock; window: never } => {
+          const send = jest.fn();
+          return {
+            send,
+            window: {
+              isDestroyed: () => false,
+              webContents: {
+                id,
+                isDestroyed: () => false,
+                isCrashed: () => false,
+                mainFrame: { isDestroyed: () => false, detached: false },
+                send,
+              },
+            } as never,
+          };
+        };
+        const [main, bot] = [page(1), page(2)];
+        let botPage: ReturnType<Parameters<typeof setBotWindowResolver>[0]> =
+          bot.window;
+        setMainWindowResolver(() => main.window);
+        setBotWindowResolver(() => botPage);
+        try {
+          const shown: number[][] = [];
+          for (const projectId of ['app-advisor', CHAT.projectId]) {
+            await takeDaemonPromptSuggestion(
+              { ...offer('Now ship it'), projectId },
+              new AbortController().signal,
+              { latestUserMessageId: () => Promise.resolve('user-1') },
+            );
+            await sleep(30);
+            shown.push([main.send, bot.send].map((s) => s.mock.calls.length));
+          }
+          botPage = null;
+          await takeDaemonPromptSuggestion(
+            { ...offer('Now ship it'), projectId: 'app-advisor' },
+            new AbortController().signal,
+            { latestUserMessageId: () => Promise.resolve('user-1') },
+          );
+          await sleep(30);
+          shown.push([main.send, bot.send].map((s) => s.mock.calls.length));
+          expect(shown).toEqual([
+            [0, 1],
+            [1, 1],
+            [2, 1],
+          ]);
+        } finally {
+          setMainWindowResolver(() => null);
+          setBotWindowResolver(() => null);
+        }
+      });
+
+      it('never shows one that repeats a secret: the window port keeps its guard', async () => {
+        const { takeDaemonPromptSuggestion } =
+          await import('../daemon-prompt-suggestion');
+        const { windowAgentInterfacePort } =
+          await import('../../agent-host-adapters/window-agent-interface-port');
+        const { ChatSecretStore, setChatSecretStoreForTests } =
+          await import('../../agent-secrets/chat-secret-store');
+        const dir = mkdtempSync(join(tmpdir(), 'canopy-l3-suggest-'));
+        const store = new ChatSecretStore({
+          filePath: (): string => join(dir, 'chat-secrets.json'),
+          auditFilePath: (): string => join(dir, 'audit.jsonl'),
+          encryption: {
+            available: (): boolean => true,
+            encrypt: (text): Buffer =>
+              Buffer.from(Buffer.from(text, 'utf8').map((byte) => byte ^ 0x5a)),
+            decrypt: (sealed): string =>
+              Buffer.from(sealed.map((byte) => byte ^ 0x5a)).toString('utf8'),
+          },
+        });
+        const send = jest.fn();
+        const window = {
+          isDestroyed: (): boolean => false,
+          webContents: {
+            id: 1,
+            isDestroyed: (): boolean => false,
+            isCrashed: (): boolean => false,
+            mainFrame: { isDestroyed: (): boolean => false, detached: false },
+            send,
+          },
+        };
+        setChatSecretStoreForTests(store);
+        try {
+          await store.put(CHAT, { API_TOKEN: 'canary-secret-value' });
+          const take = (text: string): Promise<void> =>
+            takeDaemonPromptSuggestion(
+              offer(text),
+              new AbortController().signal,
+              {
+                latestUserMessageId: () => Promise.resolve('user-1'),
+                interfacePort: () =>
+                  windowAgentInterfacePort(() => window as never),
+              },
+            );
+          await take('Deploy with canary-secret-value');
+          await take('Now ship it');
+          for (let i = 0; i < 100 && send.mock.calls.length === 0; i += 1)
+            await sleep(5);
+          await sleep(20);
+          expect(JSON.stringify(send.mock.calls)).not.toContain('canary');
+          expect(send).toHaveBeenCalledTimes(1);
+          expect(JSON.stringify(send.mock.calls)).toContain('Now ship it');
+        } finally {
+          setChatSecretStoreForTests(null);
+          rmSync(dir, { recursive: true, force: true });
+        }
+      });
+
+      it('shows none when the person switched the preference off after the turn', async () => {
+        const { takeDaemonPromptSuggestion } =
+          await import('../daemon-prompt-suggestion');
+        const {
+          agentSessionHostPort,
+          configureAgentSessionHostPort,
+          resetAgentSessionHostPortForTests,
+        } = await import('@canopy/core-runtime/node/agent/session');
+        type HostPort = ReturnType<typeof agentSessionHostPort>;
+        let real: HostPort | undefined;
+        try {
+          real = agentSessionHostPort();
+        } catch {
+          real = undefined;
+        }
+        const off = Object.create(real ?? null, {
+          readPreferencesFile: {
+            value: () => Promise.resolve({ promptSuggestionsEnabled: false }),
+          },
+        }) as HostPort;
+        const shown: unknown[] = [];
+        const port = {
+          publishPromptSuggestion: (...args: unknown[]): void => {
+            shown.push(args);
+          },
+          publishIngestionLag: (): void => undefined,
+        };
+        resetAgentSessionHostPortForTests();
+        configureAgentSessionHostPort(off);
+        try {
+          await takeDaemonPromptSuggestion(
+            offer('Now ship it'),
+            new AbortController().signal,
+            {
+              latestUserMessageId: () => Promise.resolve('user-1'),
+              interfacePort: () => port,
+            },
+          );
+          expect(shown).toEqual([]);
+        } finally {
+          resetAgentSessionHostPortForTests();
+          if (real) configureAgentSessionHostPort(real);
+        }
+      });
+    });
   });
+}
+
+export function describeDaemonCustodyVouch(): void {
+  const describePosix = process.platform === 'win32' ? describe.skip : describe;
+  describePosix(
+    'core-daemon vouches for its own turns, with no app (CAN-10760)',
+    () => {
+      const custody = useDaemonCustody();
+      const bind = (
+        credentials: DaemonTurnCredentials,
+        worker: DaemonAgentWorker,
+        turnRunId?: string,
+      ): Promise<DaemonAgentTurnBinding> =>
+        credentials
+          .wrap(worker)
+          .bindTurn(
+            runParams(turnRunId),
+            ATTEMPT,
+            new AbortController().signal,
+            noSink,
+          );
+
+      it('a signed-in Claude chat runs on that login, with no lease, until its turn ends', async () => {
+        const { turnCredentials: credentials } = custody().daemon;
+        await expect(credentials.attest(BINDING)).resolves.toMatchObject({
+          ok: true,
+        });
+        const fake = liveWorker();
+        const bound = await bind(credentials, fake.worker);
+        expect(fake.hostBinds).toEqual(['run-v']);
+        expect(credentials.forRun('run-v')).toEqual({
+          binding: BINDING,
+          profile: 'default',
+        });
+        fake.settle();
+        await bound.result;
+        await flush();
+        expect(credentials.forRun('run-v')).toBeUndefined();
+        expect(credentials.size()).toBe(0);
+      });
+
+      it.each<[string, DaemonCustodyOptions, string]>([
+        [
+          'Claude is signed out',
+          { status: { authenticated: false } },
+          'owner_refused',
+        ],
+        [
+          'Claude is signed in with an API key',
+          { status: { accountKind: 'api_key' } },
+          'owner_refused',
+        ],
+        [
+          'the sign-in could not be checked',
+          { status: { probeFailed: true } },
+          'owner_refused',
+        ],
+        [
+          'a user API key is set beside the login',
+          { environment: { ANTHROPIC_API_KEY: CUSTODY_KEY_CANARY } },
+          'route_unsupported',
+        ],
+        [
+          'AI Credits are on',
+          { preferences: { aiCreditsRoutingMode: 'on' } },
+          'route_unsupported',
+        ],
+        [
+          'the preferences cannot be read',
+          { preferences: 'unreadable' },
+          'route_unsupported',
+        ],
+        [
+          'an organization owns the work',
+          { owner: { kind: 'organization', organizationId: 'org-v' } },
+          'route_unsupported',
+        ],
+        [
+          'nobody is known to own the work',
+          { owner: { kind: 'unknown' } },
+          'route_unsupported',
+        ],
+      ])('refusal: %s', async (_case, options, reason) => {
+        const { turnCredentials: credentials } = custody(options).daemon;
+        await expect(credentials.attest(BINDING)).resolves.toMatchObject({
+          ok: false,
+          reason,
+        });
+        expect(credentials.size()).toBe(0);
+        await expectLaunchRefused(credentials);
+      });
+
+      it.each<[string, Partial<WorkerAgentTurnCredentialBinding>]>([
+        ['an API key', { route: 'apiKey' }],
+        ['the account proxy', { route: 'accountProxy' }],
+        ['a gateway', { route: 'modelGateway' }],
+        ['AI Credits', { route: 'aiCredits' }],
+        ["Codex's own login", { provider: 'codex' }],
+      ])(
+        'a turn on %s is refused, never moved to the Claude login',
+        async (_case, route) => {
+          const { turnCredentials: credentials } = custody().daemon;
+          await expect(
+            credentials.attest({ ...BINDING, ...route }),
+          ).resolves.toMatchObject({ ok: false, reason: 'route_unsupported' });
+          expect(credentials.size()).toBe(0);
+          await expectLaunchRefused(credentials);
+        },
+      );
+
+      it('no app may become the owner, so none is asked to vouch', async () => {
+        const { broker, daemon } = custody();
+        const view = mainView();
+        await expect(connectMain(broker, view)).rejects.toMatchObject({
+          payload: { kind: 'capability_unavailable' },
+        });
+        expect(broker.ownerSubscribed()).toBe(false);
+        await expect(
+          daemon.turnCredentials.attest(BINDING),
+        ).resolves.toMatchObject({ ok: true });
+        expect(view.attests).toEqual([]);
+      });
+
+      it('starts no run once the login is gone, even for a turn already vouched for', async () => {
+        const { daemon, signOutOfClaude } = custody();
+        const { turnCredentials: credentials } = daemon;
+        await expect(credentials.attest(BINDING)).resolves.toMatchObject({
+          ok: true,
+        });
+        await signOutOfClaude();
+        const fake = liveWorker();
+        await expect(bind(credentials, fake.worker)).rejects.toThrow(
+          /Claude login/,
+        );
+        expect(fake.hostBinds).toEqual([]);
+        expect(credentials.size()).toBe(0);
+      });
+
+      it('one attestation starts one run, and a bound attempt is not vouched for again', async () => {
+        const { turnCredentials: credentials } = custody().daemon;
+        await credentials.attest(BINDING);
+        const fake = liveWorker();
+        const bound = await bind(credentials, fake.worker);
+        await expect(bind(credentials, fake.worker, 'run-v2')).rejects.toThrow(
+          'no credential its owner vouched for',
+        );
+        await expect(credentials.attest(BINDING)).resolves.toEqual({
+          ok: false,
+          reason: 'run_bound',
+        });
+        expect(fake.hostBinds).toEqual(['run-v']);
+        fake.settle();
+        await bound.result;
+      });
+
+      it('signing out of the Canopy account mid-turn stops the bound run', async () => {
+        const { daemon, changeAccount } = custody({
+          account: custodyAccount(),
+        });
+        const { turnCredentials: credentials } = daemon;
+        await expect(credentials.attest(BINDING)).resolves.toMatchObject({
+          ok: true,
+        });
+        const bound = await bind(credentials, liveWorker().worker);
+        changeAccount({ kind: 'inactive' });
+        await expect(bound.result).resolves.toMatchObject({
+          status: 'cancelled',
+        });
+        await flush();
+        expect(credentials.forRun('run-v')).toBeUndefined();
+        expect(credentials.size()).toBe(0);
+      });
+    },
+  );
 }

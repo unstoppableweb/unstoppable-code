@@ -17,12 +17,7 @@ import {
 import { logMainProcessWarn } from './main-process-logging';
 
 export type ClaudeModOperationErrorCode =
-  | 'invalid-input'
-  | 'plugin-not-found'
-  | 'plugin-ambiguous'
-  | 'not-a-mod'
   | 'plugin-unreadable'
-  | 'digest-changed'
   | 'authority-unreadable'
   | 'save-failed'
   | 'save-outcome-unknown';
@@ -77,9 +72,6 @@ async function updatePreferencesAndNotify(
 ): Promise<PreferencesWriteResult> {
   let callbackFailure: { error: unknown } | undefined;
   try {
-    // Conditional write: `admitClaudeSessionMods` checks `acceptedEpoch` at
-    // commit time and must never be queued as a blind outbox patch that could
-    // replay after a daemon-side `disallow` and restore a revoked Mod.
     await updatePreferencesFile(
       updater,
       onCommitted
@@ -103,14 +95,6 @@ async function updatePreferencesAndNotify(
     : { success: true };
 }
 
-/**
- * The person turned on the Mods Claude writes in a session: admit each Mod in
- * that session's dev-mods folder at its current content. The session calls this
- * at each turn end, while Claude may still be changing them. A Mod it cannot
- * read is left out and stays off at the next start. `acceptedEpoch` is the
- * consent epoch when the person answered: a Disallow or the kill switch since
- * then wins, and nothing is written.
- */
 export async function admitClaudeSessionMods(
   claudeConfigDir: string,
   sessionId: string,
@@ -154,7 +138,6 @@ export async function admitClaudeSessionMods(
   if (fresh.length === 0) return succeeded([]);
   let superseded = false;
   const write = await updatePreferencesAndNotify((latest) => {
-    // A Disallow or the kill switch committed since the answer wins.
     superseded = currentClaudeModConsentEpoch() !== acceptedEpoch;
     if (superseded) return {};
     return {
@@ -174,10 +157,6 @@ export async function admitClaudeSessionMods(
   return succeeded(superseded ? [] : fresh);
 }
 
-/**
- * Running Claude chats decide admission again at their next turn, so a change
- * applies from the next message instead of only in new chats.
- */
 export async function reloadClaudeChatsForModChange(
   scope: 'skipped' | 'all',
 ): Promise<void> {

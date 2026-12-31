@@ -1,7 +1,5 @@
 import type { PostHogSessionState } from '@canopy/execution-engine/types/observability';
 
-/** PostHog bootstrap requires UUIDv7, with a timestamp no more than one
- * minute in the future. The browser owns idle and maximum-age rotation. */
 export function isValidPostHogSessionId(value: unknown): value is string {
   if (
     typeof value !== 'string' ||
@@ -32,22 +30,12 @@ export function isPostHogSessionState(
 
 export interface PostHogSessionStore {
   get(): PostHogSessionState;
-  /** The current state if one was ever created or adopted; never creates one. */
   peek(): PostHogSessionState | undefined;
-  /** Forgets any state; the next `get` starts a new session. */
   clear(): void;
-  /**
-   * Takes over a session another store already handed out: keeps its id and
-   * never lets the revision go below one a reader may already hold.
-   */
   carry(state: PostHogSessionState): PostHogSessionState;
-  /** Synchronous compare-and-swap. Concurrent or delayed proposals receive the
-   * winning state and cannot resurrect an old session. */
   adopt(proposal: PostHogSessionState): PostHogSessionState;
 }
 
-/** `crypto.randomUUID` is missing in some hosts (older globals, jsdom-style
- * test environments); fall back to `getRandomValues` before giving up. */
 function randomUuid(): string {
   const webCrypto = globalThis.crypto;
   if (typeof webCrypto?.randomUUID === 'function')
@@ -65,8 +53,6 @@ export function createPostHogSessionStore(): PostHogSessionStore {
   let session: PostHogSessionState | undefined;
   const get = (): PostHogSessionState => {
     if (!session) {
-      // UUIDv7's first 48 bits are milliseconds; the remaining random bits and
-      // RFC variant come from a cryptographically random UUID.
       const timestamp = Date.now().toString(16).padStart(12, '0');
       const random = randomUuid();
       session = {

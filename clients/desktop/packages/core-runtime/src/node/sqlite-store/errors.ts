@@ -1,54 +1,30 @@
 import { types } from 'node:util';
 
-/*
- * Portable errors of the shared SQLite store foundation (CAN-7173). An error
- * names a reason, a fixed message and a few scalar details. It never carries
- * a host path, SQL text or a stored value, so it can cross a worker, process
- * or wire boundary as it is.
- */
-
 export const SQLITE_STORE_ERROR_REASONS = [
-  /** The worker stopped, did not start, or broke the protocol (reads). */
   'STORE_UNAVAILABLE',
-  /** A write timed out, its worker stopped, or its COMMIT failed. */
   'STORE_OUTCOME_UNKNOWN',
-  /** Another connection holds the database. Nothing was written. */
   'STORE_WRITER_UNAVAILABLE',
-  /** The storage-ownership manifest refuses this writer. */
   'STORE_WRITE_REFUSED',
-  /** The database has a newer schema, so writes are refused. */
   'STORE_READ_ONLY',
-  /** A newer schema prevents a read, or a fence blocks a required upgrade. */
   'STORE_UNSUPPORTED_SCHEMA',
-  /** A migration step failed. The earlier version stays. */
   'STORE_MIGRATION_FAILED',
-  /** The file belongs to another store, or to no store. */
   'STORE_MISMATCH',
-  /** SQLite reports a damaged file, or the version record is unreadable. */
   'STORE_DAMAGED',
-  /** The disk is full. The transaction rolled back. */
   'STORE_DISK_FULL',
-  /** The call queue or the batch buffer is full. */
   'STORE_BUSY',
-  /** The host is shut down. */
   'STORE_SHUT_DOWN',
-  /** The idempotency key names a different request. */
   'IDEMPOTENCY_KEY_REUSED',
-  /** Unknown method or database, or arguments that do not parse. */
   'INVALID_REQUEST',
-  /** Any other failure. Its own text is dropped. */
   'INTERNAL',
 ] as const;
 
 export type SqliteStoreErrorReason =
   (typeof SQLITE_STORE_ERROR_REASONS)[number];
 
-/** Scalar details only: never a path, SQL text or a stored value. */
 export type SqliteStoreErrorDetails = Readonly<
   Record<string, string | number | boolean>
 >;
 
-/** The plain form of a `SqliteStoreError` for a message or the wire. */
 export interface PortableSqliteStoreError {
   readonly reason: SqliteStoreErrorReason;
   readonly message: string;
@@ -76,12 +52,6 @@ const DEFAULT_MESSAGES: Readonly<Record<SqliteStoreErrorReason, string>> = {
   INTERNAL: 'The SQLite store call failed unexpectedly',
 };
 
-/**
- * Fixed messages for one step of a reason. A `create_check` refusal says that
- * a stray empty file may exist, with no path and no ID, so whatever later
- * logs or shows the error carries it (the first host composition, CAN-7165,
- * logs it).
- */
 const STEP_MESSAGES: ReadonlyMap<string, string> = new Map([
   [
     'STORE_UNAVAILABLE:directory_acl',
@@ -97,7 +67,6 @@ const STEP_MESSAGES: ReadonlyMap<string, string> = new Map([
   ],
 ]);
 
-/** The fixed message for a reason and its step. */
 function canonicalMessage(
   reason: SqliteStoreErrorReason,
   details: SqliteStoreErrorDetails | undefined,
@@ -138,10 +107,6 @@ export class SqliteStoreError extends Error {
   }
 }
 
-/**
- * Reliable for errors from this package instance, including every error the
- * host returns, and not across a separately bundled copy of the package.
- */
 export function isSqliteStoreError(error: unknown): error is SqliteStoreError {
   return typeof error === 'object' && error !== null && STORE_ERRORS.has(error);
 }
@@ -269,11 +234,6 @@ const DETAIL_STEPS: ReadonlySet<string> = new Set([
   'write_mode',
 ]);
 
-/*
- * The details a store error may carry across the worker boundary, each with
- * its value rule. A diagnostic step has a fixed vocabulary. Store IDs are
- * omitted here because error details do not carry trusted store metadata.
- */
 const DETAIL_RULES: Readonly<Record<string, (value: unknown) => boolean>> = {
   step: (value) => typeof value === 'string' && DETAIL_STEPS.has(value),
   readOnlyReason: (value) => value === 'newer_schema',
@@ -325,10 +285,6 @@ function normalizeErrorRecord(
   );
 }
 
-/**
- * The portable form that crosses the worker boundary: the reason, the fixed
- * message for that reason and only the allowlisted scalar details.
- */
 export function toPortableSqliteStoreError(
   error: unknown,
   fallback: SqliteStoreErrorReason,
@@ -336,13 +292,11 @@ export function toPortableSqliteStoreError(
   return serializeError(error, fallback);
 }
 
-/** Rebuilds a received error with the same rules, as a second check. */
 export function fromPortableSqliteStoreError(error: unknown): SqliteStoreError {
   const { reason, details } = normalizeErrorRecord(error);
   return new SqliteStoreError(reason, undefined, details);
 }
 
-/** SQLite primary result codes the foundation maps. */
 const SQLITE_BUSY = 5;
 const SQLITE_LOCKED = 6;
 const SQLITE_READONLY = 8;
@@ -351,11 +305,6 @@ const SQLITE_FULL = 13;
 const SQLITE_AUTH = 23;
 const SQLITE_NOTADB = 26;
 
-/**
- * The SQLite extended result code of a thrown error, read as an OWN DATA
- * property `errcode` that is a non-negative safe integer: no getter and no
- * prototype is read, or undefined.
- */
 export function ownSqliteExtendedCode(error: unknown): number | undefined {
   const value = ownData(error, 'errcode');
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -363,11 +312,6 @@ export function ownSqliteExtendedCode(error: unknown): number | undefined {
     : undefined;
 }
 
-/**
- * The SQLite primary code of a thrown error, read as an OWN DATA property
- * `errcode` that is a number: no getter and no prototype is read, or
- * undefined (P1).
- */
 export function ownSqlitePrimaryCode(error: unknown): number | undefined {
   const extended = ownSqliteExtendedCode(error);
   return extended === undefined ? undefined : extended & 0xff;
@@ -375,12 +319,6 @@ export function ownSqlitePrimaryCode(error: unknown): number | undefined {
 
 export { ownSqlitePrimaryCode as sqlitePrimaryCode };
 
-/**
- * Maps any failure to a store error with a fixed message. A store error keeps
- * its reason. A SQLite error maps by its result code. Every other failure
- * becomes `fallback`; its own text is dropped, because it can quote stored
- * content or a path.
- */
 export function toSqliteStoreError(
   error: unknown,
   fallback: SqliteStoreErrorReason,

@@ -5,7 +5,6 @@ import {
   waitForCodeReviewNamespaceQualification,
 } from './code-review-storage-admission';
 
-// The fence lives in core-runtime (CAN-9910 C1); main hosts it unchanged.
 installCodeReviewDeletionFencePorts({
   withStorageIdentity: (operation) => withCodeReviewStorageIdentity(operation),
   waitForQualification: () => waitForCodeReviewNamespaceQualification(),
@@ -13,7 +12,6 @@ installCodeReviewDeletionFencePorts({
 });
 
 export {
-  __testing,
   drainCodeReviewTasks,
   isCodeReviewScopeStopped,
   releaseCodeReviewTasks,

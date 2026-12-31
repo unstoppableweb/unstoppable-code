@@ -1,8 +1,6 @@
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { useEffect, useRef, useState } from 'react';
 
-// Only an explicit folder choice changes the saved default. Opening Browse
-// must not pin today's application default or overwrite a member's choice.
 export function useOrgCloneDestination(
   enabled: boolean,
   initial?: string,

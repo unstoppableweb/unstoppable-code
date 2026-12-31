@@ -11,7 +11,6 @@ import type { AgentModelDefinition } from '@canopy/execution-engine/types/agent-
 import type { AgentDefinitionSummaryPlugin } from '@canopy/ui-shared/components';
 import type { UnifiedPluginEntry } from '@canopy/ui-shared/lib/unified-plugin-entry';
 
-/** Capabilities an agent selects: collections, skills, plugins and servers. */
 export function agentPluginCount(agent: AgentModelDefinition): number {
   const selections = agent.pluginSelections;
   return (
@@ -22,12 +21,10 @@ export function agentPluginCount(agent: AgentModelDefinition): number {
   );
 }
 
-/** The base model as the model pickers name it. */
 export function agentBaseModelLabel(agent: AgentModelDefinition): string {
   return describeAgentBaseModel(agent.baseModel, getModelDisplayName);
 }
 
-/** Readable labels for the capabilities an agent selects. */
 export function agentPluginLabels(
   agent: AgentModelDefinition,
 ): AgentDefinitionSummaryPlugin[] {
@@ -52,15 +49,10 @@ export function agentPluginLabels(
   ];
 }
 
-/**
- * The shared agent this local agent is a copy of, if any: the share it was
- * published as, or the share it was installed from.
- */
 function sharedRemoteId(agent: AgentModelDefinition): string | undefined {
   return agent.remoteId ?? agent.importedFromRemoteId;
 }
 
-/** Instructions summarize an agent; the base model stands in when empty. */
 function agentDescription(agent: AgentModelDefinition): string {
   const firstLine = agent.instructions
     .split('\n')
@@ -69,7 +61,6 @@ function agentDescription(agent: AgentModelDefinition): string {
   return firstLine ?? agentBaseModelLabel(agent);
 }
 
-/** Map local definitions onto the portable Marketplace inventory input. */
 export function marketplaceLocalAgentInputs(
   agents: readonly AgentModelDefinition[],
 ): UnifiedLocalAgentInput[] {
@@ -88,12 +79,6 @@ export function marketplaceLocalAgentInputs(
   });
 }
 
-/**
- * The Customize tiles of what an agent selects, from the list's entries, and
- * the selections that no tile stands for. Each one opens its own page. An
- * installed publisher skill has no tile of its own (the list folds its copy
- * into the publisher's entry), so its selection resolves to that entry.
- */
 export function agentSelectionEntries(
   agent: AgentModelDefinition,
   entries: readonly UnifiedPluginEntry[],
@@ -106,7 +91,6 @@ export function agentSelectionEntries(
     label: string,
     match: (entry: UnifiedPluginEntry) => boolean,
   ): void => {
-    // A skill or plugin can be listed more than once; the first is enough.
     const entry = entries.find(match);
     if (!entry) unresolved.push(label);
     else if (!found.includes(entry)) found.push(entry);
@@ -133,8 +117,6 @@ export function agentSelectionEntries(
         entryRef.pluginName === ref.pluginName
       )
         return true;
-      // A curated plugin is a card of its own under its catalog key, or is
-      // folded into the integration card of the one server it needs.
       if (ref.marketplaceId !== CURATED_PLUGIN_MARKETPLACE_ID) return false;
       return (
         (entryRef.type === 'curated-plugin' &&
@@ -152,10 +134,6 @@ export function agentSelectionEntries(
         (entryRef.configId === undefined || entryRef.configId === ref.configId)
       )
         return true;
-      // A curated integration card stands for its server whatever the
-      // configuration: the picker saves each enabled configuration by its own
-      // id but the card lists only the first, so a saved secondary one
-      // resolves to the card of its server.
       return (
         entry.integration?.connections.some(
           (connection) => connection.serverId === ref.serverId,

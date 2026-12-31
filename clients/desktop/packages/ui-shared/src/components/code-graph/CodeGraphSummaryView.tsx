@@ -12,10 +12,6 @@ import { Surface } from '../../primitives/Surface';
 import { EmptyStateRow } from '../../primitives/StatusBlocks';
 import { Button } from '../../primitives/Button';
 
-/**
- * Graph state shown by the summary. `'partial'` applies only to the aggregate
- * summary; repository rows use `'missing' | 'ready' | 'stale' | 'error'`.
- */
 export type CodeGraphSummaryViewState =
   | 'missing'
   | 'ready'
@@ -23,33 +19,23 @@ export type CodeGraphSummaryViewState =
   | 'stale'
   | 'error';
 
-/**
- * Readability of the published summary, independent of source generation.
- * `'readable'` means the counts were measured; the other states carry no
- * measured counts.
- */
 export type CodeGraphSummaryViewSnapshotState =
   | 'missing'
   | 'summary-pending'
   | 'readable'
   | 'read-error';
 
-/** Source generation activity for the scope, independent of readability. */
 export type CodeGraphSummaryViewBuildState = 'idle' | 'queued' | 'running';
 
-/** Shown while the published summary is still being prepared. */
 export const CODE_GRAPH_SUMMARY_PENDING_MESSAGE =
   'Code Graph details are being prepared. Try again.';
 
-/** Shown when a read of the published summary failed and can be retried. */
 export const CODE_GRAPH_SUMMARY_READ_FAILURE_MESSAGE =
   'Could not read the Code Graph. Try again.';
 
-/** Shown when the read was turned away because the graph was busy. */
 export const CODE_GRAPH_SUMMARY_BUSY_MESSAGE =
   'Code Graph is busy. Try again in a moment.';
 
-/** Measured graph counts for one summary scope. */
 export interface CodeGraphSummaryViewTotals {
   fileCount: number;
   symbolCount: number;
@@ -60,79 +46,41 @@ export interface CodeGraphSummaryViewTotals {
   flowCount: number;
 }
 
-/** One repository row. Hosts may pass richer objects; only these fields render. */
 export interface CodeGraphSummaryViewRepository {
   repoId: string;
   name: string;
   state: CodeGraphSummaryViewState;
-  /** Epoch ms of the last build for this repository, or null if never built. */
   lastBuildAt: number | null;
   gitHead: string | null;
 }
 
-/**
- * Browser-safe summary data. Structurally compatible with the desktop
- * `CodeGraphUiSummary`, so a host can pass its summary through unchanged.
- * Carries safe display data only, never a filesystem or shadow path.
- */
 export interface CodeGraphSummaryViewData {
   enabled: boolean;
   state: CodeGraphSummaryViewState;
   repositories: readonly CodeGraphSummaryViewRepository[];
   totals: CodeGraphSummaryViewTotals;
-  /** Epoch ms of the most recent build across the scope, or null. */
   lastBuildAt: number | null;
-  /** Safe, human-readable message. */
   message?: string;
-  /**
-   * Readability of the published summary. When absent (older hosts), an
-   * aggregate `'error'` state is treated as unmeasured.
-   */
   snapshotState?: CodeGraphSummaryViewSnapshotState;
-  /** Source generation activity; never hides readable counts. */
   buildState?: CodeGraphSummaryViewBuildState;
 }
 
 export interface CodeGraphSummaryViewProps {
-  /**
-   * Load lifecycle owned by the host. While `'loading'` with a summary, the
-   * previous summary stays in place until the read settles.
-   */
   phase: 'loading' | 'loaded' | 'error';
-  /**
-   * Last loaded summary, or null when none is available. Hosts clear it when
-   * a read fails, so retained counts are never shown after a failure.
-   */
   summary: CodeGraphSummaryViewData | null;
-  /** Safe message shown when the summary could not be loaded. */
   loadErrorMessage: string;
-  /** Readiness from a failed read; carries no availability or measured counts. */
   loadSnapshotState?: CodeGraphSummaryViewSnapshotState;
-  /** Safe, retryable build failure shown inline, or null. */
   buildErrorMessage: string | null;
-  /** True while a build started here or elsewhere is running. */
   building: boolean;
-  /** Loads the summary again after a load failure. */
   onRetry: () => void;
-  /** Starts a build or refresh of the graph. */
   onBuild: () => void;
-  /** Opens Code Graph settings. */
   onOpenSettings: () => void;
   testId?: string;
-  /**
-   * `cards` shows the counts as stat cards, for a dialog. `rows` shows them
-   * as plain settings rows with the update action on the first row, for a
-   * settings page.
-   */
   layout?: 'cards' | 'rows';
 }
 
 type SummaryReadiness = 'missing' | 'pending' | 'unreadable' | 'measured';
 
-/**
- * Whether the summary's counts were measured. Pending and unreadable
- * summaries carry placeholder totals that must not render as metrics.
- */
 function summaryReadiness(summary: CodeGraphSummaryViewData): SummaryReadiness {
   switch (summary.snapshotState) {
     case 'missing':
@@ -247,8 +195,6 @@ function SummaryDetails({
         />
       </div>
 
-      {/* The same rows the Settings page shows for these numbers (design
-          call 6B, 2026-10-31). */}
       <SettingsRowsGroup dataTestId="code-graph-summary-health">
         <HealthRows totals={totals} />
         <SummaryRow
@@ -310,7 +256,6 @@ function RepositoryRow({
   );
 }
 
-/** One settings row: label and hint leading, value or control trailing. */
 function SummaryRow({
   label,
   description,
@@ -332,7 +277,6 @@ function SummaryRow({
   );
 }
 
-/** A section of rows: a text-only heading over one grouped box. */
 function SummarySection({
   title,
   description,
@@ -380,7 +324,6 @@ function BuildButton({
   );
 }
 
-/** The index's health counts as settings rows, in a group the caller owns. */
 function HealthRows({
   totals,
 }: {
@@ -410,7 +353,6 @@ function HealthRows({
   );
 }
 
-/** The loaded summary as settings rows: index counts, then health. */
 function SummaryRows({
   summary,
   status,
@@ -509,12 +451,6 @@ function RetryButton({
   );
 }
 
-/**
- * Notice shown in place of metrics when the summary's counts were not
- * measured: a pending summary is announced as status, an unreadable one as
- * an alert. Only an explicit read failure offers Retry; an older error
- * summary recovers by updating the graph instead.
- */
 function ReadinessNotice({
   readiness,
   snapshotState,
@@ -569,15 +505,6 @@ function ReadinessNotice({
   );
 }
 
-/**
- * Pure Code Graph summary display shared by every host. Renders the loading,
- * load failure, disabled, missing, pending, unreadable, and loaded states from
- * props; the host owns loading, building, retries, and any state reporting.
- *
- * Counts render only when they were measured. A pending or unreadable summary
- * shows its notice in place of the metrics instead of placeholder zeros, and
- * readable counts stay visible whatever the source generation is doing.
- */
 export function CodeGraphSummaryView({
   phase,
   summary,
@@ -591,7 +518,6 @@ export function CodeGraphSummaryView({
   testId = 'code-graph-summary',
   layout = 'cards',
 }: CodeGraphSummaryViewProps): JSX.Element {
-  // A reload keeps the previous summary in place until the read settles.
   if (phase === 'loading' && !summary) {
     return (
       <div
@@ -695,8 +621,6 @@ export function CodeGraphSummaryView({
           >
             Code Graph is not enabled for this project.
           </Notice>
-          {/* Retained measured data stays visible read-only beneath the
-              callout; an unmeasured summary says why instead. */}
           {(readiness === 'pending' || readiness === 'unreadable') && (
             <ReadinessNotice
               readiness={readiness}

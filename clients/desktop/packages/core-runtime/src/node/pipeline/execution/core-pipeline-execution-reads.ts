@@ -68,7 +68,6 @@ import type {
 } from '../../../runtime/types';
 import { isValidId } from '../../identifiers';
 
-/** Grants for the launching desktop's proven peer calling S4 pipeline execution ops. */
 export const CORE_PIPELINE_EXECUTION_CALLER_GRANTS = [
   PIPELINE_EXECUTION_GRANTS.read,
   PIPELINE_EXECUTION_GRANTS.write,
@@ -134,11 +133,6 @@ export function corePipelineExecutionWriteRefusedError(
   );
 }
 
-/**
- * The store's owner fence refused a visibility write because another live
- * process owns the run. Nothing was written, so the request is settled: the
- * owning process (Electron main for a run it executes) writes it instead.
- */
 export function corePipelineExecutionOwnedElsewhereError(
   cause?: unknown,
 ): CanopyOperationError {
@@ -152,15 +146,6 @@ export function corePipelineExecutionOwnedElsewhereError(
     },
     cause,
   );
-}
-
-export function corePipelineWorktreeNotFoundError(): CanopyOperationError {
-  return new CanopyOperationError({
-    kind: 'not_found',
-    code: 'core.pipeline.worktreeNotFound',
-    message: 'Worktree not found.',
-    retry: { kind: 'never' },
-  });
 }
 
 export function corePipelineWorktreeDefinitionNotFoundError(): CanopyOperationError {
@@ -201,12 +186,6 @@ function assertValidId(value: string, label: string): void {
     throw canopyInvalidArgumentError(`Invalid ${label}: ${String(value)}`);
 }
 
-/**
- * Host implementation port for S4 pipeline execution reads and light writes
- * (`core.pipeline.execution.*`, `core.pipeline.history.get`,
- * `core.pipeline.worktree.*`). Kept free of Electron and desktop-shared so
- * core-daemon can compose it directly over the shared data root.
- */
 export interface CorePipelineExecutionReadHost {
   getAdvisor(
     params: CorePipelineExecutionGetParams,
@@ -271,9 +250,6 @@ export type CorePipelineExecutionReadHandlers = {
   streams: Record<never, never>;
 };
 
-/**
- * Validates portable identifiers and dispatches each S4 operation to `host`.
- */
 export function createCorePipelineExecutionReadHandlers(
   host: CorePipelineExecutionReadHost,
   options: { readonly isStopped?: () => boolean } = {},
@@ -367,10 +343,6 @@ export function createCorePipelineExecutionReadHandlers(
   };
 }
 
-/**
- * Runtime module for S4 pipeline execution reads and light writes
- * (`core.pipeline.executions`), composed into core-daemon's core plane.
- */
 export function createCorePipelineExecutionReadModule(
   host: CorePipelineExecutionReadHost,
 ): RuntimeModule {
@@ -382,7 +354,6 @@ export function createCorePipelineExecutionReadModule(
       {
         name: 'core.pipeline.executions',
         plane: 'core',
-        // Stop before shared workspace reads shut down at phase 4.
         stop: {
           3: (): void => {
             stopped = true;
@@ -401,7 +372,6 @@ export function createCorePipelineExecutionReadModule(
   });
 }
 
-/** Parsed pipeline document and its trigger types for worktree read projection. */
 export interface ParsedWorktreePipelineDocument {
   readonly content: Pipeline;
   readonly triggerTypes: readonly PipelineTriggerType[];
@@ -433,11 +403,6 @@ function remoteControlInputDefs(
   return defs ? withInferredInputPickers(defs, pipeline) : undefined;
 }
 
-/**
- * Pure pipeline-document projection for `core.worktree.activityEntities.list`:
- * parses the YAML document once and returns portable trigger, input, step-count
- * and scope metadata for the activity entity payload.
- */
 export function projectWorktreePipelineDocument(
   document: string,
 ): ProjectedWorktreePipelineMetadata {
@@ -544,10 +509,6 @@ function provenanceTimeOf(at: string): number {
   return Number.isNaN(time) ? Number.NEGATIVE_INFINITY : time;
 }
 
-/**
- * Workflow history view projection used by the daemon's `core.pipeline.history.get`
- * op (CAN-7409 / CAN-3166 S4).
- */
 export async function assembleWorkflowHistoryView(
   pipelineId: string,
   deps: AssembleWorkflowHistoryDeps,
@@ -667,14 +628,12 @@ export async function assembleWorkflowHistoryView(
   };
 
   const entries: WorkflowHistoryEntry[] = await Promise.all(
-    ordered.map(
-      async ({ event, schedule }): Promise<WorkflowHistoryEntry> => ({
-        change: schedule ? scheduleChange(event.change) : event.change,
-        actor: await actorJson(event.actor),
-        at: event.at,
-        ...(schedule ? { schedule } : {}),
-      }),
-    ),
+    ordered.map(async ({ event, schedule }): Promise<WorkflowHistoryEntry> => ({
+      change: schedule ? scheduleChange(event.change) : event.change,
+      actor: await actorJson(event.actor),
+      at: event.at,
+      ...(schedule ? { schedule } : {}),
+    })),
   );
   return { pipelineId, entries, dropped };
 }
@@ -683,13 +642,6 @@ export type WorkflowProvenanceLogReader = (
   log: WorkflowProvenanceLog,
 ) => WorkflowProvenanceLog;
 
-/**
- * Workflow and schedule logs keep each actor's chat address as it was
- * written; one written before UUID worktree IDs names its worktree by
- * name. Readers compare those addresses with the caller's and project
- * them to agents, so they read each one with its worktree ID resolved.
- * Use one reader per read: it resolves each saved address once.
- */
 export function workflowProvenanceLogReader(): WorkflowProvenanceLogReader {
   const resolved = new Map<string, string>();
   const chatWithCurrentWorktreeId = (
@@ -726,7 +678,6 @@ export function workflowProvenanceLogReader(): WorkflowProvenanceLogReader {
   });
 }
 
-/** One saved log as readers see it: each actor chat's worktree ID resolved. */
 export function workflowProvenanceLogWithCurrentWorktreeIds(
   log: WorkflowProvenanceLog,
 ): WorkflowProvenanceLog {

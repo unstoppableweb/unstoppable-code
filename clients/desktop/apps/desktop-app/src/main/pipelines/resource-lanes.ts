@@ -60,7 +60,6 @@ export async function pipelineContextAllowed(
   return decision.allow;
 }
 
-/** A resource-context refusal, as `assertPipelineContext` and its callers raise them. */
 export function isPipelineContextDenial(error: unknown): error is Error {
   return (
     error instanceof Error &&
@@ -70,11 +69,6 @@ export function isPipelineContextDenial(error: unknown): error is Error {
 
 type PipelineContextTarget = NonNullable<ResourceContextInput['target']>;
 
-/**
- * Resolves the workspace target a pipeline context check reads. A check reads
- * one per call; a caller checking many workflows against one project shares
- * one resolver, so the target is read once for the batch.
- */
 export type PipelineContextTargetResolver = (
   projectId: string,
   context: WorkspaceContext,
@@ -86,7 +80,6 @@ async function resolvePipelineContextTarget(
   context: WorkspaceContext,
   executionContext: string | undefined,
 ): Promise<PipelineContextTarget> {
-  // Defer the sidebar/catalog graph until target authorization.
   const { resolveWorkspaceTarget, WorkspaceTargetResolutionError } =
     await import('../services/workspace-target');
   try {
@@ -116,13 +109,6 @@ async function resolvePipelineContextTarget(
   }
 }
 
-/**
- * One resolver for a batch of checks: each distinct project, context and
- * execution context is resolved once, and every check in the batch shares
- * that result or its refusal. Listing a project's workflows used to resolve
- * the same target once per stored workflow, each a full workspace discovery
- * (2026-12-07). Keep a resolver to one batch: it never sees later changes.
- */
 export function createPipelineContextTargetResolver(): PipelineContextTargetResolver {
   const targets = new Map<string, Promise<PipelineContextTarget>>();
   return (projectId, context, executionContext) => {
@@ -224,7 +210,6 @@ function decodeCursor(value: string, snapshot: string, query: string): Cursor {
   return { snapshot, query, lanes };
 }
 
-/** Each lane keeps its own conditional response, cursor and in-flight request. */
 export async function listPipelineLanes(
   params: ListSharedPipelinesRequest,
   fetch: (
@@ -308,9 +293,8 @@ export async function listPipelineLanes(
           },
         );
         const allowed = await Promise.all(
-          page.data.map(
-            async (row): Promise<boolean> =>
-              pipelineContextAllowed({ owner: row.owner }),
+          page.data.map(async (row): Promise<boolean> =>
+            pipelineContextAllowed({ owner: row.owner }),
           ),
         );
         const data = page.data.filter((row, index) => {

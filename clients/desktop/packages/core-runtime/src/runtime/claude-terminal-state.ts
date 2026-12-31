@@ -3,7 +3,6 @@ import type {
   CoreClaudeTerminalState,
 } from '@canopy/protocol/canopy-core';
 
-/** Fold a lifecycle observation for daemon commit or a host recovery snapshot. */
 export function projectClaudeTerminalState(
   state: CoreClaudeTerminalState,
   event: CoreClaudeTerminalEvent,
@@ -23,7 +22,6 @@ export function projectClaudeTerminalState(
   switch (event.kind) {
     case 'spawn':
       if (state.terminalId || state.turnState === 'exited') return undefined;
-      // A hook can arrive before the daemon terminal host answers create.
       return {
         ...state,
         terminalId: event.terminalId,
@@ -59,7 +57,6 @@ export function projectClaudeTerminalState(
         case 'SessionEnd':
           turnState = 'exited';
           break;
-        // Stop stays running until its final transcript import settles.
         case 'Stop':
         case 'SubagentStart':
         case 'SubagentStop':

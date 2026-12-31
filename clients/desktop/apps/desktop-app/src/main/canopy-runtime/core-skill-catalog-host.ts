@@ -1,13 +1,7 @@
 import { createHash } from 'node:crypto';
-import type { SaveCustomSkillRequest } from '@canopy/desktop-shared/types/skills';
-import {
-  getCustomSkillNameValidationError,
-  getSkillFilePathValidationError,
-} from '@canopy/desktop-shared/skill-name';
 import {
   CATALOG_SKILL_REFUSAL_ERRORS,
   CatalogSkillRefusedError,
-  type CatalogSkillCustomSaveRequest,
   type CatalogSkillRef,
   type CatalogSkillRefusal,
   type CoreSkillCatalogHost,
@@ -22,11 +16,10 @@ import {
 import type { AppError } from '@canopy/protocol/app-errors';
 import type { InstalledSkillInfo } from '@canopy/protocol/skills';
 import type { IPCResultWithAppError } from '@canopy/execution-engine/types/pipeline';
-import { sanitizeName } from '../skills/installer';
 import type * as SkillContext from '../skills/skill-install-context';
 import type * as SkillService from '../skills/skill-service';
-import { getLockKey, parseLockKey } from '../skills/lock-file';
-import { deriveSourceId, getSkillsRootDir } from '../skills/paths';
+import { getLockKey } from '../skills/lock-file';
+import { getSkillsRootDir } from '../skills/paths';
 import {
   CloudCopyConsentStore,
   type CloudCopyConsent,
@@ -35,14 +28,10 @@ import { isInstalledSkillSourceId } from '../skills/installed-skill-cloud-copy';
 import {
   readSkillLockSnapshot,
   skillLockEntryString,
-  type SkillLockSnapshot,
 } from '../skills/skill-lock-snapshot';
-import { parseGitHubSource } from '../skills/source-parser';
 
-/** A skill service `{ success: false, error }` result kept as a refusal's cause (CAN-4124 D12). */
 export class SkillServiceResultError extends Error {
   override readonly name = 'SkillServiceResultError';
-  /** The failure main recorded for the result, so IPC callers link to it. */
   readonly appError: AppError | undefined;
   constructor(message: string, appError?: AppError) {
     super(message);
@@ -55,40 +44,11 @@ export type SkillCatalogOperation =
   | 'read'
   | 'filesList'
   | 'fileRead'
-  | 'discover'
-  | 'install'
-  | 'update'
-  | 'remove'
-  | 'customSave'
-  | 'updatesCheck';
+  | 'discover';
 
-export interface DesktopSkillCatalogDeps {
-  service: Pick<
-    typeof SkillService,
-    | 'loadSkills'
-    | 'readRawSkill'
-    | 'readInstalledSkillForCloudCopy'
-    | 'fingerprintInstalledSkillForCloudCopy'
-    | 'readSkillContent'
-    | 'listSkillFiles'
-    | 'readSkillFile'
-    | 'fetchAvailable'
-    | 'installSkills'
-    | 'updateSkill'
-    | 'removeSkillForContext'
-    | 'saveCustomSkill'
-    | 'checkUpdates'
-  >;
-  context: Pick<
-    typeof SkillContext,
-    | 'assertStoredSkillContext'
-    | 'filterStoredSkillContexts'
-    | 'annotateSharedSkillInstalls'
-  >;
-  refreshInventory: (reason: string) => void;
-  readLockSnapshot: () => Promise<SkillLockSnapshot>;
-  /** A local skill's cloud-copy consent, or null (CAN-6176, CAN-6943). */
-  readCloudCopyConsent: (localId: string) => CloudCopyConsent | null;
+interface DesktopSkillCatalogDeps {
+  service: typeof SkillService;
+  context: typeof SkillContext;
 }
 
 const FAILURE_REFUSALS: Readonly<
@@ -99,54 +59,22 @@ const FAILURE_REFUSALS: Readonly<
   filesList: 'skills-unavailable',
   fileRead: 'skills-unavailable',
   discover: 'skill-discovery-failed',
-  install: 'skill-install-failed',
-  update: 'skill-update-failed',
-  remove: 'skill-remove-failed',
-  customSave: 'skill-save-failed',
-  updatesCheck: 'skill-update-check-failed',
 };
 
 const failureOf = (operation: SkillCatalogOperation): CatalogSkillRefusal =>
   FAILURE_REFUSALS[operation];
 
-const PATH_INVALID =
-  /^(Invalid skill path|Invalid file path|Invalid skill name|Invalid original skill name|Skill directory is unsafe to modify|Original skill directory is unsafe to modify)\.$/;
+const PATH_INVALID = /^(Invalid skill path|Invalid file path)\.$/;
 const NOT_FOUND = [
   /^Skill ".*" not found\.$/,
-  /^Skill ".*" no longer found in source\.$/,
   /^SKILL\.md not found for ".*"\.$/,
   /^Built-in skill ".*" not found\.$/,
   /^File ".*" not found\.$/,
-  /^Original skill ".*" does not exist\.$/,
 ];
 
-function isCustomSaveValidation(
-  message: string,
-  customSave: CatalogSkillCustomSaveRequest | undefined,
-): boolean {
-  if (customSave === undefined) return false;
-  return (
-    message === getCustomSkillNameValidationError(customSave.name) ||
-    message === 'Skill description is required.' ||
-    /^A skill can have at most \d+ files\.$/.test(message) ||
-    /^Duplicate file path ".*"\.$/.test(message) ||
-    /^File ".*" conflicts with a folder of the same name\.$/.test(message) ||
-    (customSave.files ?? []).some(
-      (file) => message === getSkillFilePathValidationError(file.path.trim()),
-    )
-  );
-}
-
-/** The refusal a service message names, or null (CAN-4124 D12). */
 export function classifySkillServiceMessage(
   message: string,
-  operation: SkillCatalogOperation,
-  customSave?: CatalogSkillCustomSaveRequest,
 ): CatalogSkillRefusal | null {
-  if (operation === 'customSave' && isCustomSaveValidation(message, customSave))
-    return 'skill-invalid';
-  if (/^Built-in skills cannot be (removed|updated)\.$/.test(message))
-    return 'skill-read-only';
   if (PATH_INVALID.test(message)) return 'skill-path-invalid';
   if (
     message.startsWith('Skill unavailable (') &&
@@ -155,8 +83,6 @@ export function classifySkillServiceMessage(
     return 'skill-context-refused';
   if (NOT_FOUND.some((pattern) => pattern.test(message)))
     return 'skill-not-found';
-  if (/^A skill named ".*" already exists\.$/.test(message))
-    return 'skill-name-taken';
   if (message.startsWith('Invalid source.')) return 'skill-source-invalid';
   return null;
 }
@@ -171,7 +97,6 @@ const isPlainObject = (
 ): value is Record<string, CanopyJsonValue> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
-/** The frontmatter entries the read result can carry, and whether any were dropped (CAN-5873 D5). */
 function wireFrontmatter(frontmatter: Record<string, CanopyJsonValue>): {
   frontmatter: Record<string, CanopyJsonValue>;
   dropped: boolean;
@@ -188,11 +113,9 @@ function wireFrontmatter(frontmatter: Record<string, CanopyJsonValue>): {
 
 const SKILL_CONTENT_HASH = /^[a-f0-9]{64}$/;
 
-/** The row's link to a cloud custom skill, preferring the author's own share. */
 async function cloudShareOf(
   row: InstalledSkillInfo,
   readRawSkill: (localId: string) => Promise<string>,
-  /** For an installed-source skill: whether its folder is the consented one. */
   folderUnchanged?: (localId: string, remoteId: string) => Promise<boolean>,
 ): Promise<CatalogSkillCloudShare | undefined> {
   const link = row.remote
@@ -236,19 +159,15 @@ async function cloudShareOf(
   };
 }
 
-/**
- * Whether an installed skill's folder is still the one its cloud copy was
- * made from (CAN-6943): its consent for that copy recorded the folder's
- * fingerprint. No consent, no fingerprint, or a folder that can't be read
- * all count as changed, so the row offers "Update in cloud".
- */
+const readCloudCopyConsent = (localId: string): CloudCopyConsent | null =>
+  CloudCopyConsentStore.inSkillsRoot(getSkillsRootDir()).get(localId);
+
 async function installedFolderUnchanged(
   localId: string,
   remoteId: string,
   fingerprint: (localId: string) => Promise<string>,
-  readConsent: (localId: string) => CloudCopyConsent | null,
 ): Promise<boolean> {
-  const consent = readConsent(localId);
+  const consent = readCloudCopyConsent(localId);
   if (
     consent === null ||
     consent.remoteId !== remoteId ||
@@ -262,22 +181,10 @@ async function installedFolderUnchanged(
   }
 }
 
-async function loadDeps(
-  overrides: Partial<DesktopSkillCatalogDeps>,
-): Promise<DesktopSkillCatalogDeps> {
+async function loadDeps(): Promise<DesktopSkillCatalogDeps> {
   return {
-    service: overrides.service ?? (await import('../skills/skill-service')),
-    context:
-      overrides.context ?? (await import('../skills/skill-install-context')),
-    refreshInventory:
-      overrides.refreshInventory ??
-      (await import('../plugins/invocable-inventory-service'))
-        .refreshInvocableInventoryAfterMutation,
-    readLockSnapshot: overrides.readLockSnapshot ?? readSkillLockSnapshot,
-    readCloudCopyConsent:
-      overrides.readCloudCopyConsent ??
-      ((localId): CloudCopyConsent | null =>
-        CloudCopyConsentStore.inSkillsRoot(getSkillsRootDir()).get(localId)),
+    service: await import('../skills/skill-service'),
+    context: await import('../skills/skill-install-context'),
   };
 }
 
@@ -286,11 +193,9 @@ const refused = (
   cause: unknown,
 ): CatalogSkillRefusedError => new CatalogSkillRefusedError(refusal, cause);
 
-/** A `{ success: false, error }` result as a refusal with its text kept as the cause. */
 function fail(
   result: Pick<IPCResultWithAppError<unknown>, 'error' | 'appError'>,
   operation: SkillCatalogOperation,
-  customSave?: CatalogSkillCustomSaveRequest,
 ): CatalogSkillRefusedError {
   const fallback =
     operation === 'read'
@@ -298,13 +203,11 @@ function fail(
       : CATALOG_SKILL_REFUSAL_ERRORS[failureOf(operation)].message;
   const error = result.error ?? '';
   return refused(
-    classifySkillServiceMessage(error, operation, customSave) ??
-      failureOf(operation),
+    classifySkillServiceMessage(error) ?? failureOf(operation),
     new SkillServiceResultError(error || fallback, result.appError),
   );
 }
 
-/** Runs a service call; a throw (they normally return results) is the operation's failure. */
 async function call<T>(
   operation: SkillCatalogOperation,
   run: () => Promise<T> | T,
@@ -319,18 +222,16 @@ async function call<T>(
 function succeeded<T>(
   result: IPCResultWithAppError<T>,
   operation: SkillCatalogOperation,
-  customSave?: CatalogSkillCustomSaveRequest,
 ): T | undefined {
-  if (!result.success) throw fail(result, operation, customSave);
+  if (!result.success) throw fail(result, operation);
   return result.data;
 }
 
-export function createDesktopSkillCatalogHost(
-  overrides: Partial<DesktopSkillCatalogDeps> = {},
-): CoreSkillCatalogHost {
+const SERVED_BY_DAEMON = 'Skill changes are served by core-daemon (CAN-9911).';
+
+export function createDesktopSkillCatalogHost(): CoreSkillCatalogHost {
   let loaded: Promise<DesktopSkillCatalogDeps> | null = null;
-  const deps = (): Promise<DesktopSkillCatalogDeps> =>
-    (loaded ??= loadDeps(overrides));
+  const deps = (): Promise<DesktopSkillCatalogDeps> => (loaded ??= loadDeps());
 
   const guard = async (
     ref: CatalogSkillRef,
@@ -343,8 +244,7 @@ export function createDesktopSkillCatalogHost(
       );
     } catch (error) {
       throw refused(
-        classifySkillServiceMessage(messageOf(error), operation) ??
-          failureOf(operation),
+        classifySkillServiceMessage(messageOf(error)) ?? failureOf(operation),
         error,
       );
     }
@@ -353,8 +253,7 @@ export function createDesktopSkillCatalogHost(
 
   return {
     async list() {
-      const { service, context, readLockSnapshot, readCloudCopyConsent } =
-        await deps();
+      const { service, context } = await deps();
       const loadedRows =
         succeeded(await call('list', () => service.loadSkills()), 'list') ?? [];
       let rows: typeof loadedRows;
@@ -365,11 +264,8 @@ export function createDesktopSkillCatalogHost(
       }
       try {
         rows = await context.annotateSharedSkillInstalls(rows);
-      } catch {
-        // Without the receipts a received skill has no cloud link, so it reads
-        // as not uploaded, never as ready; the list itself still answers.
-      }
-      const lock = await readLockSnapshot();
+      } catch {}
+      const lock = await readSkillLockSnapshot();
       return Promise.all(
         rows.slice(0, 10_000).map(async (row): Promise<CatalogSkillRow> => {
           const origin = row.builtIn
@@ -382,10 +278,6 @@ export function createDesktopSkillCatalogHost(
               ? lock.entries.get(getLockKey(row.sourceId, row.name))
               : undefined;
           const hash = skillLockEntryString(entry, 'skillFolderHash');
-          // A skill installed from GitHub, a URL or a local folder is read
-          // through the installed-source reader (CAN-6943), which serves
-          // GitHub and URL installs `readRawSkill` doesn't, and its copy is
-          // current only while its whole folder matches the consent's.
           const installedCopy =
             isInstalledSkillSourceId(row.sourceId) && origin === 'installed';
           const cloudShare = await cloudShareOf(
@@ -399,7 +291,6 @@ export function createDesktopSkillCatalogHost(
                     localId,
                     remoteId,
                     service.fingerprintInstalledSkillForCloudCopy,
-                    readCloudCopyConsent,
                   )
               : undefined,
           );
@@ -506,122 +397,10 @@ export function createDesktopSkillCatalogHost(
       };
     },
 
-    async install({ source, skillNames }, abort) {
-      const { service, refreshInventory, readLockSnapshot } = await deps();
-      succeeded(
-        await call('install', () =>
-          service.installSkills(source, [...skillNames], abort),
-        ),
-        'install',
-      );
-      refreshInventory('skills:install');
-      const parsed = parseGitHubSource(source);
-      if (parsed === null) throw refused(failureOf('install'), undefined);
-      const sourceId = deriveSourceId(
-        'github',
-        `${parsed.owner}/${parsed.repo}`,
-      );
-      const names = [...new Set(skillNames.map((name) => sanitizeName(name)))];
-      const lock = await readLockSnapshot();
-      return {
-        sourceId,
-        skillNames: names.filter(
-          (name) =>
-            lock.state === 'unreadable' ||
-            lock.entries.has(getLockKey(sourceId, name)),
-        ),
-      };
-    },
-
-    async update(ref, abort) {
-      const { service, refreshInventory } = await guard(ref, 'update');
-      succeeded(
-        await call('update', () =>
-          service.updateSkill(ref.sourceId, ref.skillName, abort),
-        ),
-        'update',
-      );
-      refreshInventory('skills:update');
-    },
-
-    async remove(ref) {
-      const { service, context, refreshInventory } = await guard(ref, 'remove');
-      const localId = `${ref.sourceId}/${ref.skillName}`;
-      succeeded(
-        await call('remove', () =>
-          // Checked again after the uninstall reads the folder, before it commits.
-          service.removeSkillForContext(
-            ref.sourceId,
-            ref.skillName,
-            undefined,
-            () => context.assertStoredSkillContext(localId),
-          ),
-        ),
-        'remove',
-      );
-      refreshInventory('skills:remove');
-    },
-
-    async saveCustom(request) {
-      const { service, refreshInventory } = await deps();
-      const payload: SaveCustomSkillRequest = {
-        name: request.name,
-        description: request.description,
-        body: request.body,
-        ...(request.originalName !== null
-          ? { originalName: request.originalName }
-          : {}),
-        ...(request.extraMetadata !== null
-          ? { extraMetadata: request.extraMetadata }
-          : {}),
-        ...(request.preservedMetadata !== null
-          ? { preservedMetadata: request.preservedMetadata }
-          : {}),
-        ...(request.files !== null
-          ? {
-              files: request.files.map((file) =>
-                file.content === null
-                  ? { path: file.path }
-                  : { path: file.path, content: file.content },
-              ),
-            }
-          : {}),
-      };
-      const data = succeeded(
-        await call('customSave', () => service.saveCustomSkill(payload)),
-        'customSave',
-        request,
-      );
-      if (!data) throw refused(failureOf('customSave'), undefined);
-      refreshInventory('skills:save-custom');
-      return { skillName: data.name };
-    },
-
-    async checkUpdates(abort) {
-      const { service } = await deps();
-      const data =
-        succeeded(
-          await call('updatesCheck', () =>
-            service.checkUpdates(undefined, abort),
-          ),
-          'updatesCheck',
-        ) ?? {};
-      const rows: {
-        sourceId: string;
-        skillName: string;
-        updateAvailable: boolean;
-      }[] = [];
-      for (const [key, updateAvailable] of Object.entries(data)) {
-        if (rows.length >= 10_000) break;
-        let parsedKey: { sourceId: string; skillName: string };
-        try {
-          parsedKey = parseLockKey(key);
-        } catch {
-          continue;
-        }
-        rows.push({ ...parsedKey, updateAvailable });
-      }
-      return rows;
-    },
+    install: () => Promise.reject(new Error(SERVED_BY_DAEMON)),
+    update: () => Promise.reject(new Error(SERVED_BY_DAEMON)),
+    remove: () => Promise.reject(new Error(SERVED_BY_DAEMON)),
+    saveCustom: () => Promise.reject(new Error(SERVED_BY_DAEMON)),
+    checkUpdates: () => Promise.reject(new Error(SERVED_BY_DAEMON)),
   };
 }

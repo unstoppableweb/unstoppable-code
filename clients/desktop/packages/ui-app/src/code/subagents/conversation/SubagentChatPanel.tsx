@@ -40,52 +40,31 @@ import { subagentHasIsolatedChanges } from '../types';
 import { SubagentComposer } from './SubagentComposer';
 import { useFollowLatest } from './useFollowLatest';
 
-/** Inputs required to render one shared subagent conversation panel. */
 export interface SubagentChatPanelProps {
-  /** The root chat's subagent tree, or null while the host loads it. */
   readonly tree: SubagentTree | null;
-  /** Identity of the selected managed, provider-native, or workflow agent. */
   readonly subagentId: string;
-  /** Host-derived capabilities that gate messaging, workflow, and worktree actions. */
   readonly capabilities: SubagentViewerCapabilities;
-  /** Host-rendered transcript blocks, including any task/user bubbles. */
   readonly transcript: ReactNode;
-  /** Whether older transcript items can be paged into view. */
   readonly hasOlder?: boolean;
-  /** True while the host is loading earlier transcript items. */
   readonly loadingOlder?: boolean;
-  /** Load older transcript items when the user selects Show earlier messages. */
   readonly onLoadOlder?: () => void;
-  /** Whether the root chat's own agent is busy, for the recipient picker. */
   readonly rootChatBusy?: boolean;
-  /** Managed delegate run mode displayed in Setup. */
   readonly executionMode?: 'foreground' | 'background';
-  /** Optional change totals displayed in the banner facts line. */
   readonly changeTotals?: SubagentChangeTotals;
-  /** Isolated worktree summary state, supplied by the host. */
   readonly worktree?: SubagentWorktreeSummaryState;
-  /** The host's Cost section body; omit it when the subagent has no Cost section. */
   readonly costDetails?: ReactNode;
-  /** Open or focus the root chat, a subagent chat, or a workflow lineage item. */
   readonly onOpenLineage: (target: SubagentLineageTarget) => void;
-  /** Notify the host when the banner details are opened or closed. */
   readonly onDetailsExpandedChange?: (expanded: boolean) => void;
-  /** Open the host's diff view for the isolated delegate. */
   readonly onShowChanges?: () => void;
-  /** Open a workflow run in the host's workflow view. */
   readonly onOpenWorkflow?: (runId: string) => void;
-  /** Send a follow-up, steer or interrupt operation to this managed subagent. */
   readonly onMessageSubagent?: (
     request: SubagentMessageRequest,
   ) => Promise<SubagentMessageResult>;
-  /** Interrupt a provider-native subagent. */
   readonly onInterruptNative?: () => Promise<SubagentNativeInterruptResult>;
-  /** Send to a parent/root recipient and open or focus that recipient's chat. */
   readonly onSendToRecipient?: (
     recipient: SubagentRecipient,
     text: string,
   ) => Promise<SubagentCommandResult>;
-  /** Inject a deterministic operation identifier generator in tests. */
   readonly createOperationId?: () => string;
 }
 
@@ -93,7 +72,6 @@ function detailsLayout(width: number): 'columns' | 'stacked' {
   return width >= 720 ? 'columns' : 'stacked';
 }
 
-/** Share of the panel the open details may cover before they scroll. */
 const DETAILS_MAX_HEIGHT_RATIO = 0.5;
 const DETAILS_MIN_MAX_HEIGHT = 160;
 
@@ -105,10 +83,6 @@ function detailsMaxHeight(panelHeight: number): number | undefined {
   );
 }
 
-/**
- * Shared, host-agnostic subagent chat: sticky identity banner, transcript,
- * persistent local queue, and a capability-gated composer.
- */
 export function SubagentChatPanel({
   tree,
   subagentId,
@@ -200,7 +174,6 @@ export function SubagentChatPanel({
     <div
       ref={panelRef}
       data-testid="subagent-chat-panel"
-      // Chat keeps plain line breaks (see canopy-tokens-core.css).
       data-chat-window
       data-panel-width={panelWidth}
       className="flex min-h-0 flex-1 flex-col overflow-hidden"

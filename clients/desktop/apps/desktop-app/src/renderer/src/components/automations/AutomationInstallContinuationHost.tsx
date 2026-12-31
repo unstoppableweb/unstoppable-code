@@ -19,12 +19,6 @@ import {
 import { InstallSharedAutomationModal } from './InstallSharedAutomationModal';
 import { AutomationsE2eInstallFixtureHost } from './AutomationsE2eInstallFixtureHost';
 
-/**
- * Always-mounted automation install surfaces: the wizard resumed after a
- * project was created for it and, in E2E builds only, the install-fixture
- * seam. `__CANOPY_E2E__` makes the fixture branch dead code that the
- * production bundle eliminates.
- */
 export function AutomationInstallContinuationHost(): JSX.Element {
   return (
     <>

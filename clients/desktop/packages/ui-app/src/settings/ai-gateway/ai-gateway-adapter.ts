@@ -21,54 +21,37 @@ import {
   updateAiGatewayConfig,
 } from '../organization/team-api';
 
-/** One scope's gateway, as the server last confirmed it. */
 export interface AiGatewayEditorConfig {
   readonly displayName: string | null;
   readonly baseUrl: string | null;
-  /** The preset a custom URL belongs to, such as a self-hosted IBM Bob. */
   readonly gatewayKind: AiGatewayKind | null;
   readonly models: readonly ModelGatewayModel[];
-  /** Personal: the gateway is on. Team: offered to members. */
   readonly enabled: boolean;
-  /** Personal only mode, or the team's members requirement. */
   readonly onlyThisGateway: boolean;
   readonly revision: string;
-  /** Personal: whether cloud chats use the gateway, as stored. */
   readonly useInCloudChats?: boolean;
-  /** The gateway in the owner's list (CAN-10012); absent for the single editor. */
   readonly gatewayId?: string;
-  /** False for a gateway other than the owner's default. */
   readonly isDefault?: boolean;
 }
 
 export interface AiGatewayEditorPatch {
   readonly displayName?: string | null;
   readonly baseUrl?: string | null;
-  /**
-   * Sent only when set: a server that predates kinds refuses the field, and
-   * a new URL without one clears the stored kind.
-   */
   readonly kind?: AiGatewayKind;
   readonly models?: readonly ModelGatewayModel[];
   readonly enabled?: boolean;
   readonly onlyThisGateway?: boolean;
-  /** Personal only. */
   readonly useInCloudChats?: boolean;
 }
 
 export interface AiGatewayConnectInput {
   readonly baseUrl: string;
-  /** The preset chosen in setup; a custom Bob URL needs it to be probed. */
   readonly kind?: AiGatewayKind;
-  /** Omitted to reuse this device's stored key for the same endpoint. */
   readonly apiKey?: string;
-  /** The gateway in the owner's list the key is for; omitted is the default. */
   readonly gatewayId?: string;
-  /** `false` probes without keeping the key, for a gateway not added yet. */
   readonly saveKey?: boolean;
 }
 
-/** The fields one gateway in an owner's list takes. */
 export interface AiGatewayListFields {
   readonly displayName?: string | null;
   readonly baseUrl?: string;
@@ -77,19 +60,12 @@ export interface AiGatewayListFields {
   readonly enabled?: boolean;
 }
 
-/** The owner-level switches every gateway of the owner shares. */
 export interface AiGatewayOwnerPatch {
   readonly onlyThisGateway?: boolean;
-  /** Personal only. */
   readonly useInCloudChats?: boolean;
-  /** Organization only: Offer to members. */
   readonly offeredToMembers?: boolean;
 }
 
-/**
- * An owner's list of gateways (CAN-10012). Each write answers with the whole
- * list as the server stored it, the default first.
- */
 export interface AiGatewayListPort {
   read(): Promise<AiGatewayList>;
   create(
@@ -104,52 +80,32 @@ export interface AiGatewayListPort {
     fields: AiGatewayListFields,
     expectedRevision: string,
   ): Promise<AiGatewayList>;
-  /** A real delete, with this gateway's cloud chats keys. */
   remove(gatewayId: string, expectedRevision: string): Promise<AiGatewayList>;
   makeDefault(
     gatewayId: string,
     expectedListRevision: string,
   ): Promise<AiGatewayList>;
-  /** Change owner-level switches through the default's single-gateway write. */
   saveOwner(patch: AiGatewayOwnerPatch): Promise<AiGatewayList>;
 }
 
-/**
- * Load, connect and save for one scope. Shared gateway UI talks only to this,
- * so Personal and organization gateways render the same components.
- */
 export interface AiGatewayEditorAdapter {
   readonly scope: 'personal' | 'organization';
-  /** The organization the gateway, its model IDs and its key belong to. */
   readonly organizationId: string;
-  /** The label when the gateway has no name; `null` uses its hostname. */
   readonly fallbackName: string | null;
   connect(input: AiGatewayConnectInput): Promise<AiGatewayConnectionResult>;
   save(
     patch: AiGatewayEditorPatch,
     expectedRevision: string,
   ): Promise<AiGatewayEditorConfig>;
-  /** The owner's gateway list, where the server keeps one. */
   readonly list: AiGatewayListPort;
-  /**
-   * Every other gateway's model IDs, which a new model's ID must not reuse
-   * (IDs are unique across the owner's gateways). Empty for the single editor.
-   */
   readonly reservedModelIds?: readonly string[];
 }
 
-/**
- * A host that keeps no key on the device also saves a key typed to connect
- * as the member's cloud chats key. Best effort: a refusal, or cloud keys off
- * (404), leaves Cloud chats showing its own not-saved state.
- */
 export async function keepKeyForCloudChats(
   client: AccountOrganizationSettingsClient,
   organizationId: string,
   apiKey: string,
-  /** The gateway the key connected to; the server refuses if another is stored. */
   expectedBaseUrl: string,
-  /** Its id in the owner's list, since two gateways can share a URL. */
   expectedGatewayId?: string,
 ): Promise<void> {
   try {
@@ -159,15 +115,9 @@ export async function keepKeyForCloudChats(
       expectedBaseUrl,
       ...(expectedGatewayId ? { expectedGatewayId } : {}),
     });
-  } catch {
-    // Silent on purpose: the section below reports the key's state.
-  }
+  } catch {}
 }
 
-/**
- * Removes the gateway: no endpoint, no models, switches off. The name goes
- * too, or setup would offer the removed gateway again.
- */
 export const CLEARED_GATEWAY_PATCH: AiGatewayEditorPatch = {
   enabled: false,
   onlyThisGateway: false,
@@ -176,10 +126,8 @@ export const CLEARED_GATEWAY_PATCH: AiGatewayEditorPatch = {
   displayName: null,
 };
 
-/** The revision a scope without a stored gateway reports. */
 export const ABSENT_GATEWAY_REVISION = 'absent';
 
-/** Display name, then the organization name or hostname. */
 export function aiGatewayLabel(
   config: Pick<AiGatewayEditorConfig, 'displayName' | 'baseUrl'>,
   fallbackName: string | null,
@@ -206,7 +154,6 @@ function personalEditorConfig(
   };
 }
 
-/** `useInCloudChats` is the stored value; a host without cloud chats omits it. */
 export function personalGatewayEditorConfig(
   gateway: PersonalAiGatewayConfig | null,
   useInCloudChats = true,
@@ -231,7 +178,6 @@ export function organizationGatewayEditorConfig(
   };
 }
 
-/** One list entry as the editor's config. */
 export function listEntryEditorConfig(
   list: AiGatewayList,
   entry: AiGatewayEntry,
@@ -252,7 +198,6 @@ export function listEntryEditorConfig(
   };
 }
 
-/** Models with their thinking levels copied, as the strict wire wants them. */
 function wireModels(models: readonly ModelGatewayModel[]): ModelGatewayModel[] {
   return models.map((model) => ({
     ...model,
@@ -318,8 +263,6 @@ export function usePersonalAiGatewayAdapter(
             expectedListRevision,
           }),
         saveOwner: async ({ onlyThisGateway, useInCloudChats }) => {
-          // Owner-level switches live with the default's single-gateway
-          // write, which checks the default's revision.
           const { gateway } = await client.read(
             'account.settings.ai-gateway.read',
             {},
@@ -402,8 +345,6 @@ export function useOrganizationAiGatewayAdapter(
             expectedListRevision,
           }),
         saveOwner: async ({ onlyThisGateway, offeredToMembers }) => {
-          // Offer to members lives on the organization's policy write, which
-          // checks the default's revision.
           const config = await getOrganizationConfig(client, organizationId);
           await updateAiGatewayConfig(client, organizationId, {
             ...(config.modelGatewayRevision

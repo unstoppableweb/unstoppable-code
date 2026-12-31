@@ -33,7 +33,6 @@ export interface SubagentRunRef {
   readonly delegationId: string;
   readonly runGeneration: number;
 }
-/** The delegated run a cancelled core.agent.subagent.run must stop (CAN-4112). */
 export interface SubagentNativeStopTarget {
   readonly subagentRunId: string;
   readonly delegationId: string;
@@ -49,7 +48,6 @@ export interface CoreSubagentBeginRequest {
 type SubagentOutput = NonNullable<
   Extract<WorkerAgentSubagentRunResult, { status: 'completed' }>['output']
 >;
-/** `output` is what a daemon-served child answered; never kept on the ledger. */
 export type CoreSubagentRunResult =
   | { status: 'completed'; ref: SubagentRunRef; output?: SubagentOutput }
   | {
@@ -91,12 +89,6 @@ function toErrorPayload(failure: OperationFailure): CanopyErrorPayload {
     : rest;
 }
 
-/**
- * Managed subagent generations as core operations (CAN-4115). Each run is one
- * `core.agent.subagent.run`, a child of the turn or subagent run that started
- * it, whose `worker.agent.subagent.run` child is dispatched through
- * `LocalWorkerExecution`. A finished lineage parent never refuses the run.
- */
 export class CoreSubagentRuns {
   private readonly live = new Map<string, SubagentRunRef>();
   private readonly reserved = new Set<string>();
@@ -176,7 +168,6 @@ export class CoreSubagentRuns {
     return this.live.get(`${delegationId}\u0000${runGeneration}`) ?? null;
   }
 
-  /** Whether the ledger records this operation as a core.agent.subagent.run (CAN-6000). */
   async isSubagentRun(operationId: string): Promise<boolean> {
     const operation = await this.options.operations
       .get(operationId)
@@ -230,8 +221,6 @@ export class CoreSubagentRuns {
         })
       ).operation.operationId;
     } catch (error) {
-      // Lineage alone never refuses a subagent run, but a parent that is
-      // still stopping keeps it inside its cancellation.
       if (!(error instanceof OperationLedgerRefusedError)) throw error;
       const parent = await operations
         .get(request.parentOperationId)

@@ -72,8 +72,6 @@ const DismissArgs = z.tuple([
   }),
 ]);
 const ConfigIdSchema = z.string().min(1).max(256).regex(/\S/);
-// Malformed requests are refused here, never left to the projection's
-// direct-call fallback.
 const UseHereArgs = z.tuple([
   z.strictObject({
     accountKey: z.string().regex(/^[a-f0-9]{64}$/),
@@ -87,22 +85,8 @@ const UseHereArgs = z.tuple([
   }),
 ]);
 
-/**
- * A recommended connector's "use here" (CAN-9911) is decided by the daemon's
- * W5 host, the workspace manifest's only writer, on every platform the
- * curated peer routes select (`DAEMON_MCP_CURATED_PEER_PLATFORMS`: macOS,
- * Linux and Windows). Main keeps what only main has: the signed-in account
- * fence (its caller holds it across the send), the project chats'
- * normalization against the manifest preimage the daemon checks, and the
- * plugin-defaults refresh after. It fails closed: an unselected host, a
- * latched or unreachable daemon, another data root or a daemon without the
- * host is a typed refusal, never an in-process write. A daemon advertising
- * useHere revision 2 resolves legacy account refs in the stored defaults
- * itself, for the fenced account main names (CAN-10590).
- */
 const USE_HERE = 'core.catalog.recommendedConnectors.useHere';
 
-/** A skip's answer, as the daemon maps its own (CAN-9911). */
 const SKIP_OUTCOMES = {
   ownerChanged: 'excluded',
   unresolvedSelection: 'unresolved',
@@ -112,7 +96,6 @@ const SKIP_OUTCOMES = {
 async function useRecommendedConnectorHereInDaemon(
   request: z.output<typeof UseHereArgs>[0],
   caller: CanopyCallerDescriptor,
-  /** The signed-in account the fence holds across this call. */
   signedInAccountId: string,
 ): Promise<CatalogRecommendedConnectorsUseHereResult> {
   const workspaceId = request.projectId;
@@ -122,11 +105,8 @@ async function useRecommendedConnectorHereInDaemon(
   try {
     const answer = await onDaemonSession(
       async (session): Promise<CatalogRecommendedConnectorsUseHereResult> => {
-        // An attached desktop that isn't the proven peer is not offered it.
         if (!session.manifest.has('operations', USE_HERE))
           throw daemonNotOfferedError();
-        // The request's ref, replaceConfigIds and expectedOwner, as main's
-        // own add took them.
         const change = {
           ...request,
           kind: 'addMcpAccount' as const,
@@ -139,11 +119,6 @@ async function useRecommendedConnectorHereInDaemon(
           signedInAccountId,
         );
         if (account !== null) {
-          // The daemon resolves stored legacy refs and decides the add on
-          // them. Their stored bytes always normalize the chats: its list
-          // may map them where main's read did not (CAN-10590). A project
-          // bound to another owner since is never normalized: the daemon
-          // answers `excluded` at commit, and main writes nothing for it.
           const pluginDefaultsPreimage = await prepareDaemonPluginDefaultsSave(
             workspaceId,
             (config, stored) =>
@@ -161,16 +136,11 @@ async function useRecommendedConnectorHereInDaemon(
             },
           });
         }
-        // An older daemon can't resolve legacy account refs: main decides on
-        // its resolved read, as its own add did (compatibility debt until
-        // CAN-10573). A skip answers here, writing nothing; an add saves the
-        // resolved defaults with the account added.
         const legacy = await prepareLegacyMcpAccountAdd(workspaceId, change);
         if (legacy.kind === 'unchanged') return { outcome: 'unchanged' };
         if (legacy.kind === 'skipped')
           return { outcome: SKIP_OUTCOMES[legacy.skipped] };
         if (legacy.kind === 'save') {
-          // One daemon decision, bound to the read main decided on.
           if (
             (await routeDefaultPluginsSave(
               { workspaceId },
@@ -199,28 +169,20 @@ async function useRecommendedConnectorHereInDaemon(
       },
       WRITE_GRANTS,
     );
-    // Another data root: nothing was sent, and nothing runs in process.
     if (answer === IN_PROCESS) throw daemonUnavailableError();
     return answer;
   } catch (error) {
-    // An unreadable project file refuses as main's own add did.
     if (error instanceof WorkspaceConfigUnreadableError)
       throw new CanopyOperationError({
         kind: 'failed_precondition',
         message: error.message,
         retry: { kind: 'never' },
       });
-    // A plugins save that may have landed stays refresh-first, even when its
-    // lost connection also tagged it unreachable (CAN-10276).
     if (readErrorClassification(error)?.code === 'external.state_changed')
       throw error;
     const reason = daemonUnreachableReason(error);
     if (reason !== null)
       getElectronDaemonHealth().noteFallback('catalog_mcp_curated', reason);
-    // Lost before or after the send (the add is inherently idempotent, so
-    // the same request may be asked again), or an uncoded not_found: the
-    // lease's, required or expired (the daemon's own carries
-    // recommendedConnectors.notFound).
     if (
       reason !== null ||
       (error instanceof CanopyClientError &&
@@ -230,7 +192,6 @@ async function useRecommendedConnectorHereInDaemon(
       throw daemonUnavailableError();
     throw error;
   } finally {
-    // The daemon may have written the manifest: refresh main's views of it.
     if (sent)
       await afterSave({
         operation: 'core.workspace.plugins.update',
@@ -247,8 +208,6 @@ async function reply<T extends object>(
   } catch (error) {
     if (typeof error !== 'object' || error === null || !('payload' in error))
       throw error;
-    // A save main marked refresh-first (a lost reply that may have landed,
-    // CAN-10276) keeps its mark: rebuilt below, it would read as failed.
     if (readErrorClassification(error)?.code === 'external.state_changed')
       throw error;
     const payload = CanopyErrorPayloadSchema.safeParse(error.payload);
@@ -273,9 +232,6 @@ export function registerRecommendedConnectorsHandlers(runtime: {
     ): Promise<RecommendedConnectorsListIpcResult> => {
       const [params] = ListArgs.parse(args);
       return reply(async () => {
-        // The key and the account it names come from one credential read: the
-        // daemon serves only that account and refuses before any cloud call
-        // otherwise, so the label always names the account read (CAN-9911).
         const account = await currentRecommendationAccount();
         if (account === null || account.accountId === null)
           return listRecommendedConnectors(params);
@@ -289,8 +245,6 @@ export function registerRecommendedConnectorsHandlers(runtime: {
             fallbackAccountKey = direct.accountKey;
             return direct.value;
           },
-          // Only this computer's windows reach this channel (CAN-9913).
-          { failClosed: true },
         );
         return { accountKey: fallbackAccountKey ?? accountKey, value };
       });
@@ -308,9 +262,6 @@ export function registerRecommendedConnectorsHandlers(runtime: {
         async (): Promise<{
           value: CatalogRecommendedConnectorsDismissResult;
         }> => {
-          // Bind the daemon's dismiss to the account `accountKey` names: the
-          // daemon refuses before any cloud call when its credential is
-          // another account's (CAN-9911).
           const accountId = await requireRecommendationAccount(accountKey);
           const dismissParams = { ...params, _meta: { idempotencyKey } };
           const inProcess =
@@ -322,7 +273,6 @@ export function registerRecommendedConnectorsHandlers(runtime: {
                   dismissParams,
                   accountId,
                   inProcess,
-                  { failClosed: true },
                 )
               : await inProcess(),
           };
@@ -348,17 +298,9 @@ export function registerRecommendedConnectorsHandlers(runtime: {
             | 'unresolved';
         }> => {
           await requireRecommendationAccount(request.accountKey);
-          // Only the local window's own request; nothing runs in process.
           const caller = runtime.resolveCaller(event);
           if (!isDaemonRoutableWindowCaller(caller))
             throw new Error('Not local.');
-          // The daemon decides the guarded add on its W5 host (CAN-9911):
-          // inside the workspace's write it skips a project that already
-          // selects one of the member's accounts or is no longer the
-          // organization project read. The account fence is held across the
-          // whole call, so sign-out or another account waits for it and it
-          // never lands for an account or credential that changed meanwhile:
-          // the key is checked again under the fence.
           let fencedAccountId = '';
           const outcome = await withSignedInCanopyCloudAccount(
             (signedIn) => {

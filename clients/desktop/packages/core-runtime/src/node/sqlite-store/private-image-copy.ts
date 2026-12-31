@@ -27,54 +27,27 @@ import {
   verifyCheckedChildDirectoryAcl,
 } from './store-root';
 
-/** Filename of the verified copy metadata record inside a private copy folder. */
 export const SQLITE_STORE_COPY_RECORD = 'source.json';
 
-/**
- * Fixed internal basename for the copied main database inside a private copy
- * folder, avoiding collision when the source database is named `source.json`.
- */
 export const SQLITE_STORE_PRIVATE_DB_NAME = 'database.sqlite';
 
-/** Prefix for private copy folders inside a store's directory. */
 export const SQLITE_STORE_COPY_FOLDER_PREFIX = '.canopy-identify-';
 
-/** Prefix of a recovery copy folder (`mkdtemp` adds six characters). */
 export const SQLITE_STORE_RECOVERY_FOLDER_PREFIX = '.canopy-recover-';
 
-/** Maximum number of kept private copy folders per database directory. */
 export const SQLITE_STORE_IDENTIFY_COPIES_MAX = 3;
 
-/** Required free disk reserve (1 GiB) above a private copy's peak size. */
 export const SQLITE_STORE_COPY_DISK_RESERVE_BYTES = 1024n * 1024n * 1024n;
 
-/**
- * Copyable SQLite side-file suffixes tracked alongside a database main file.
- * Excludes `-shm` because SQLite rebuilds shared memory from `-wal` and
- * opening/closing a descriptor on a live `-shm` file releases POSIX WAL record
- * locks held by another thread in this process.
- */
 export const SIDE_FILE_SUFFIXES = ['-wal', '-journal'] as const;
 
-/** Copyable side-file suffix derived from a checked owning main database path. */
 export type SideFileSuffix = (typeof SIDE_FILE_SUFFIXES)[number];
 
-/** Verifies that an opened regular-file descriptor on macOS has no extended ACL. */
 export type VerifyDarwinFileDescriptorAcl = (
   handle: FileHandle,
   observed: BigIntStats,
 ) => Promise<boolean>;
 
-/**
- * Checked owning main database path, identity, and complete set of store
- * database basenames in that store folder. Side-file helpers derive
- * `${path}-wal` and `${path}-journal` internally, refuse any candidate whose
- * basename collides with any store database name in that folder (exact or
- * case-folded) or whose inode matches `identity` or any registered sibling
- * database, and verify the opened descriptor against macOS regular-file ACL
- * policy so a live main database inode is never opened or closed by the
- * side-file copier.
- */
 export interface CheckedMainDatabase {
   readonly path: string;
   readonly identity: CheckedSource;
@@ -84,7 +57,6 @@ export interface CheckedMainDatabase {
   readonly verifyDarwinFileAcl?: VerifyDarwinFileDescriptorAcl;
 }
 
-/** Allowed destination filenames inside a verified private copy folder. */
 export type CopyOutputFileName =
   | typeof SQLITE_STORE_PRIVATE_DB_NAME
   | `${typeof SQLITE_STORE_PRIVATE_DB_NAME}${SideFileSuffix}`
@@ -97,7 +69,6 @@ const COPY_OUTPUT_FILE_NAMES: ReadonlySet<string> = new Set([
   SQLITE_STORE_COPY_RECORD,
 ]);
 
-/** All SQLite side-file suffixes checked via `lstat` without opening a handle. */
 const SQLITE_ARTIFACT_SUFFIXES = ['-wal', '-journal', '-shm'] as const;
 
 const COPY_RECORD_FORMAT = 2;
@@ -107,11 +78,6 @@ const SQLITE_FULL_CODE = 13;
 
 const checkedCopyFolderMint = Symbol('checked-copy-folder');
 
-/**
- * Unforgeable binding to a verified private copy folder under a checked store
- * chain. Destination paths are derived internally from this binding so writes,
- * verifications, and cleanup cannot target an unrelated directory.
- */
 export class CheckedCopyFolder {
   readonly #root: CheckedRoot;
   readonly #chain: readonly CheckedFolder[];
@@ -172,11 +138,6 @@ export class CheckedCopyFolder {
   }
 }
 
-/**
- * Verifies an existing private copy folder directly beneath the checked store
- * directory (checking chain, owner-only `0700` mode, and Darwin directory ACL)
- * and returns a minted `CheckedCopyFolder` binding.
- */
 export async function openCheckedCopyFolder(
   root: CheckedRoot,
   chain: readonly CheckedFolder[],
@@ -242,14 +203,12 @@ function resolveCopyTarget(
   return target;
 }
 
-/** Identity facts recorded after SQLite inspects a private copy. */
 export interface CopyIdentity {
   readonly storeId: string | undefined;
   readonly hasMeta: boolean;
   readonly tables: number;
 }
 
-/** Verified metadata record for a kept private copy folder. */
 export interface CopyRecord {
   readonly databaseName: string;
   readonly source: string;
@@ -257,7 +216,6 @@ export interface CopyRecord {
   readonly mainCopy: CheckedSource;
 }
 
-/** One kept private copy folder discovered in a store directory. */
 export interface KeptCopy {
   readonly folder: string;
   readonly bytes: bigint;
@@ -366,12 +324,6 @@ function deriveSideFilePath(
   return derived;
 }
 
-/**
- * Validates a recorded database basename using the same rule as
- * `openSqliteStore`: non-empty, not `.` or `..`, a single path segment with no
- * platform path separator, no NUL byte, and lossless UTF-8 encoding. Accepts
- * literal backslashes on POSIX platforms.
- */
 function isStoreDatabaseName(name: string): boolean {
   return (
     name !== '' &&
@@ -396,42 +348,36 @@ async function lstatOrAbsent(
   }
 }
 
-/** Refusal when free disk space is below peak copy bytes plus the 1 GiB reserve. */
 export function copyDiskReserve(): SqliteStoreError {
   return new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
     step: 'copy_disk_reserve',
   });
 }
 
-/** Refusal when the private copy folder or its entries changed unexpectedly. */
 export function copyFolderChanged(): SqliteStoreError {
   return new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
     step: 'copy_folder_changed',
   });
 }
 
-/** Refusal when a copy source changed identity, size, or mtime during inspection. */
 export function copySourceChanged(): SqliteStoreError {
   return new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
     step: 'copy_source_changed',
   });
 }
 
-/** Refusal when a copy size or page-count product exceeds its checked bound. */
 export function copySizeLimit(): SqliteStoreError {
   return new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
     step: 'copy_size_limit',
   });
 }
 
-/** Refusal when a store folder already holds the maximum kept private copies. */
 export function copyLimit(): SqliteStoreError {
   return new SqliteStoreError('STORE_UNAVAILABLE', undefined, {
     step: 'copy_limit',
   });
 }
 
-/** Maps ENOSPC, EDQUOT, or SQLITE_FULL on the copy route to `copy_disk_reserve`. */
 export function diskFullAsReserve(error: unknown): unknown {
   const code = fsErrorCode(error);
   return code === 'ENOSPC' ||
@@ -457,7 +403,6 @@ export function copyPrefix(
   return `${prefix}${tag}-`;
 }
 
-/** Whether `name` has the exact shape of a kept private copy folder. */
 export function isCopyFolderName(name: string): boolean {
   if (!name.startsWith(SQLITE_STORE_COPY_FOLDER_PREFIX)) return false;
   const rest = name.slice(SQLITE_STORE_COPY_FOLDER_PREFIX.length);
@@ -470,7 +415,6 @@ export function isCopyFolderName(name: string): boolean {
   );
 }
 
-/** Whether `name` has the exact shape of a `mkdtemp` recovery folder. */
 export function isRecoveryFolderName(name: string): boolean {
   return (
     name.startsWith(SQLITE_STORE_RECOVERY_FOLDER_PREFIX) &&
@@ -480,10 +424,6 @@ export function isRecoveryFolderName(name: string): boolean {
   );
 }
 
-/**
- * The fixed internal main database filename and its tracked side-file names
- * inside a private copy folder (independent of the original database basename).
- */
 export function copyNames(): string[] {
   return [
     SQLITE_STORE_PRIVATE_DB_NAME,
@@ -493,7 +433,6 @@ export function copyNames(): string[] {
   ];
 }
 
-/** Formats a regular file's checked identity as `dev:ino:size:mtimeNs`. */
 export function identityText(
   entry: CheckedState | undefined,
 ): string | undefined {
@@ -502,11 +441,6 @@ export function identityText(
     : `${String(entry.dev)}:${String(entry.ino)}:${String(entry.size)}:${String(entry.mtimeNs)}`;
 }
 
-/**
- * Computes a copy file's live state string (`dev:ino:size:mtimeNs`), `'absent'`
- * on ENOENT, or `'unsafe'` on links, multi-link files, non-regular entries,
- * untrusted mode/owner, or stat failures.
- */
 export async function copyFileState(path: string): Promise<string> {
   try {
     const entry = await lstat(path, { bigint: true });
@@ -524,7 +458,6 @@ export async function copyFileState(path: string): Promise<string> {
   }
 }
 
-/** Extracts `dev` and `ino` from a valid `copyFileState` string, or `undefined`. */
 export function recordedIdentity(
   state: string | undefined,
 ): CheckedSource | undefined {
@@ -535,7 +468,6 @@ export function recordedIdentity(
   return { dev: BigInt(dev), ino: BigInt(ino) };
 }
 
-/** Encodes the checked source identity of a main database and its side files. */
 export function sourceIdentity(
   main: CheckedState,
   ledger: ReadonlyMap<string, CheckedState | undefined>,
@@ -549,7 +481,6 @@ export function sourceIdentity(
   return parts.join('|');
 }
 
-/** Whether `entry` is an owner-only mode `0700` non-symlink directory. */
 export function isPrivateCopyFolder(entry: BigIntStats): boolean {
   const uid = processUid();
   return (
@@ -695,12 +626,6 @@ async function verifiedCopyRecordWithStates(
   };
 }
 
-/**
- * Reads and verifies a kept copy folder's `source.json` record through one
- * checked handle bounded to 4 KiB, confirming format 2, matching original
- * `databaseName`, own-property schema, and live identity match for the fixed
- * internal database copy and every tracked side-file slot.
- */
 export async function verifiedCopyRecord(
   folder: string,
   databaseName: string,
@@ -708,11 +633,6 @@ export async function verifiedCopyRecord(
   return (await verifiedCopyRecordWithStates(folder, databaseName))?.record;
 }
 
-/**
- * Checks that a kept copy folder contains exactly the fixed internal database
- * copy (`database.sqlite`) and `source.json` (no extra entries), each a
- * trusted single-link regular file.
- */
 export async function keptFolderReadable(folder: string): Promise<boolean> {
   const names = await readdir(folder).catch((): undefined => undefined);
   if (
@@ -744,13 +664,6 @@ export async function keptFolderReadable(folder: string): Promise<boolean> {
   return true;
 }
 
-/**
- * Lists kept private copy folders in a checked store folder. Every prefixed
- * directory counts toward the cap and stats, while records are read only for
- * `databaseName`'s own private folders after verifying the checked folder chain
- * and the chain's bound Darwin directory ACL policy, and revalidated against
- * the checked chain and child directory identity before returning any record.
- */
 export async function listKeptCopies(
   root: CheckedRoot,
   chain: readonly CheckedFolder[],
@@ -870,10 +783,6 @@ export async function listKeptCopies(
   return kept;
 }
 
-/**
- * Verifies that the filesystem holding `folder` has at least `peak` plus 1 GiB
- * of available space (`bavail * bsize`), throwing `copy_disk_reserve` otherwise.
- */
 export async function requireDiskReserve(
   folder: string,
   peak: bigint,
@@ -890,13 +799,6 @@ export async function requireDiskReserve(
   }
 }
 
-/**
- * Exclusively creates one `0600` file inside a checked private copy folder,
- * verifying the folder chain and folder identity before create, the opened
- * handle against `lstat(target)`, and the copy folder again before returning.
- * If post-create verification fails after the first descriptor stat, the handle
- * is closed and checked cleanup removes the created output.
- */
 export async function createInCopyFolder(
   copyFolder: CheckedCopyFolder,
   fileName: CopyOutputFileName,
@@ -938,9 +840,7 @@ export async function createInCopyFolder(
   } catch (error) {
     try {
       await output.close();
-    } catch {
-      // Preserve the original failure and still attempt checked cleanup.
-    }
+    } catch {}
     if (made !== undefined) {
       await cleanupCreatedCopyOutput(copyFolder, target, made);
     }
@@ -986,14 +886,6 @@ async function assertNoSiblingInodeCollision(
   }
 }
 
-/**
- * Derives a copyable side-file path (`${main.path}-wal` or
- * `${main.path}-journal`) from the checked owning main database, refuses any
- * path or live inode colliding with `main.identity` or any registered sibling
- * database in the folder before opening, then opens with
- * `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` and verifies `isFile`, `nlink === 1n`,
- * trusted facts, `dev`, `ino`, `size`, and `mtimeNs` on the opened handle.
- */
 export async function openCheckedSource(
   main: CheckedMainDatabase,
   suffix: SideFileSuffix,
@@ -1045,16 +937,6 @@ export async function openCheckedSource(
   }
 }
 
-/**
- * Best-effort cleanup of a newly created copy output when copying fails:
- * unlinks `target` only after rechecking the copy folder chain, copy folder
- * identity, and that `target` still matches the created `(dev, ino)` as a
- * trusted single-link regular file.
- *
- * Known runtime limit: `node:fs/promises` exposes `unlink(path)` without a
- * directory-descriptor or inode-conditioned unlink primitive, so cleanup relies
- * on owner-only `0700` folder isolation plus pre-unlink identity rechecks.
- */
 async function cleanupCreatedCopyOutput(
   copyFolder: CheckedCopyFolder,
   target: string,
@@ -1069,19 +951,9 @@ async function cleanupCreatedCopyOutput(
     if (isMadeCopy(entry, made)) {
       await unlink(target);
     }
-  } catch {
-    // Preserve the original copy failure; never unlink without verified match.
-  }
+  } catch {}
 }
 
-/**
- * Copies a checked side file (`-wal` or `-journal` derived from the checked
- * owning main database) into the bound private copy folder strictly through
- * handles, bounded to `maxBytes` (refusing both growth and shrinkage) and
- * cleaning up the created destination on failure after rechecking identity.
- * `gate` runs right before the create and before each write, in the same turn
- * as the effect, and stops the copy when it throws.
- */
 export async function copyThroughHandle(
   main: CheckedMainDatabase,
   suffix: SideFileSuffix,
@@ -1181,7 +1053,6 @@ function isMadeCopy(
   );
 }
 
-/** Verifies asynchronously that every made copy file keeps its exact identity. */
 export async function requireMadeCopies(
   made: ReadonlyMap<string, CheckedSource>,
 ): Promise<void> {
@@ -1193,7 +1064,6 @@ export async function requireMadeCopies(
   }
 }
 
-/** Synchronous variant for the window between SQLite open and its first read. */
 export function requireMadeCopiesSync(
   made: ReadonlyMap<string, CheckedSource>,
 ): void {
@@ -1216,7 +1086,6 @@ function isMadeNameSet(
   );
 }
 
-/** Verifies asynchronously that `folder` holds exactly the made copy filenames. */
 export async function requireMadeNames(
   folder: string,
   made: ReadonlyMap<string, CheckedSource>,
@@ -1225,7 +1094,6 @@ export async function requireMadeNames(
   if (!isMadeNameSet(names, made)) throw copyFolderChanged();
 }
 
-/** Synchronous variant for the window between SQLite open and its first read. */
 export function requireMadeNamesSync(
   folder: string,
   made: ReadonlyMap<string, CheckedSource>,

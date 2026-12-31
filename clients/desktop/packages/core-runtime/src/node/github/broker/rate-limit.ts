@@ -111,12 +111,6 @@ export function retryAfterMs(
   return Number.isFinite(dateMs) ? Math.max(0, dateMs - nowMs) : undefined;
 }
 
-/**
- * A primary limit (`kind: 'primary'`) empties one bucket and pauses only that
- * bucket; secondary throttling is account-wide. GraphQL reports an empty
- * point bucket as a `RATE_LIMITED` error, usually with HTTP 200, so
- * `graphQlRateLimited` makes it primary even without `remaining: 0`.
- */
 export function classifyGitHubRateLimit(options: {
   status: number | undefined;
   headers?: GitHubHeaders;

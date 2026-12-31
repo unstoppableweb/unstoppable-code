@@ -1,11 +1,7 @@
-// Pure fact builders for the env probe (env-probe-claude.mjs). They take an
-// environment as a name lookup and return booleans and variable NAMES only,
-// never a value.
 import { accessSync, constants } from 'node:fs';
 import path from 'node:path';
 import { ENV_PROBE_CANARY_NAMES as NAMES } from './env-probe-names.mjs';
 
-/** True when `value` is a path strictly inside `root`. */
 export function insideRoot(root, value) {
   if (typeof value !== 'string' || value.length === 0 || !root) return false;
   const relative = path.relative(path.resolve(root), path.resolve(value));
@@ -23,14 +19,11 @@ function firstOnPath(command, pathValue) {
     try {
       accessSync(candidate, constants.X_OK);
       return candidate;
-    } catch {
-      // Not here; keep looking.
-    }
+    } catch {}
   }
   return undefined;
 }
 
-/** A `/proc/<pid>/environ` block as a name lookup. */
 export function environFromProcBlock(text) {
   const map = new Map(
     text
@@ -44,30 +37,22 @@ export function environFromProcBlock(text) {
   return (name) => map.get(name);
 }
 
-/**
- * True when the block holds at least one `NAME=value` entry with a valid
- * variable name. The process title that Chromium writes over an Electron
- * child's environ block on Linux has none.
- */
 export function isEnvironmentBlock(text) {
   return text
     .split('\0')
     .some((entry) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(entry));
 }
 
-/** Where a path variable points: `unset`, `inside` the run root, `outside`. */
 export function pathState(root, value) {
   if (typeof value !== 'string' || value.length === 0) return 'unset';
   return insideRoot(root, value) ? 'inside' : 'outside';
 }
 
-/** Facts about one environment, read through `get(name)`. */
 export function environmentFacts(
   get,
   { root, sessionHome, platform = process.platform, readable = true },
 ) {
   return {
-    // From what the read block IS (isEnvironmentBlock); `process.env` is.
     environReadable: readable,
     homeState: pathState(root, get('HOME')),
     claudeConfigState: pathState(root, get('CLAUDE_CONFIG_DIR')),
@@ -85,13 +70,6 @@ export function environmentFacts(
   };
 }
 
-/**
- * The rule for the Claude process host's receipt (read from outside):
- * `strong` when its environment block was readable; `linux-limit` only on
- * Linux with an explicitly unreadable block (named limit: Chromium reuses
- * an Electron child's environ block for its process title). Any other case
- * fails closed, macOS included.
- */
 export function checkHostReceipt(facts, platform) {
   if (facts.environReadable === true) return 'strong';
   if (facts.environReadable === false && platform === 'linux')

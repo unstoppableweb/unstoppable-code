@@ -1,37 +1,4 @@
 import { parsePipelineAgentAliasRoute } from '@canopy/pipeline-interop/agent-alias-model';
-// ---------------------------------------------------------------------------
-// Automations — shared trigger + automation helpers
-// ---------------------------------------------------------------------------
-//
-// Pure helper module shared by the renderer (validation + next-trigger preview)
-// and the main-process trigger scheduler (validation + dispatch). Stays
-// dependency-free so it can be imported from both Electron processes and any
-// node/jest test environment.
-//
-// Cron grammar implemented here is the locked-down five-field variant
-// documented in the transport plan:
-//   * Exactly five fields: minute, hour, day-of-month, month, day-of-week.
-//   * Tokens: `*`, `*/N`, `A`, `A-B`, `A-B/N`, and comma-separated
-//     combinations of any of the above.
-//   * No named tokens (`@daily`, `MON`, `JAN`, …). The grammar is strict.
-//   * Numeric ranges:
-//       minute        0..59
-//       hour          0..23
-//       day-of-month  1..31
-//       month         1..12
-//       day-of-week   0..7  (0 and 7 both mean Sunday)
-//   * Day-of-month / day-of-week matching rule mirrors POSIX cron: when both
-//     fields are restricted, a moment matches if EITHER field matches;
-//     otherwise all fields must match.
-//
-// DST behavior is inherited from Node's local-time `Date` constructor:
-// `getNextCronRun` iterates minute boundaries by building local-time `Date`
-// instances and reading their fields back via the `getXxx()` family. That
-// means spring-forward gaps are skipped (a wall-clock time that does not
-// exist locally never matches) and fall-back overlaps run a wall-clock
-// match once per real minute — the resulting `Date` is taken at face value
-// by the scheduler, which dedupes downstream by
-// `${activity.id}:${scheduledFor}`.
 
 import { ORCHESTRATOR_LABEL } from '@canopy/protocol';
 import {
@@ -39,12 +6,22 @@ import {
   BOT_PRIMARY_SCOPE_ID,
   isBotId,
 } from '@canopy/protocol/chat-targets';
-import { validateSharedAutomationTargetRequirement } from '@canopy/protocol/automations';
+import {
+  AUTOMATION_IF_CMD_IDEMPOTENCY_KEY_SUFFIX,
+  AUTOMATION_IF_CMD_IDEMPOTENCY_SCOPE_SUFFIX,
+  automationIfCommandIdempotencyVarNames,
+  parseIfCommandOutput,
+  validateSharedAutomationTargetRequirement,
+} from '@canopy/protocol/automations';
+import {
+  AUTOMATION_ENABLED_ERROR,
+  AUTOMATION_NAME_ERROR,
+  AUTOMATION_REQUEST_OBJECT_ERROR,
+} from '@canopy/protocol/automations/schedule-manage';
 import type {
   AgentModelConfig,
   AutomationAction,
   AutomationDependencies,
-  AutomationIfCommandIdempotencyScope,
   AutomationTrigger,
   ParsedAutomationIfCommandOutput,
   ScheduledActivity,
@@ -79,47 +56,21 @@ import {
 } from '@canopy/protocol/pipelines';
 import { SIDEBAR_ITEM_GROUP_NAME_LIMIT } from '@canopy/protocol/sidebar';
 
-// Cron parsing and next-run lookup live in `@canopy/pipeline-interop` so the
-// shared Bot install gate applies the same rule (CAN-9523).
 import {
-  cronScheduleError,
-  getNextCronRun,
+  getNextAutomationTriggerRun,
+  validateAutomationTrigger,
 } from '@canopy/pipeline-interop/cron-schedule';
 
 export {
   CRON_LOOKAHEAD_MINUTES,
   CRON_NO_FUTURE_RUNS,
+  getNextAutomationTriggerRun,
   getNextCronRun,
   parseFiveFieldCron,
+  validateAutomationTrigger,
   type ParsedCron,
   type ParsedCronField,
 } from '@canopy/pipeline-interop/cron-schedule';
-
-/**
- * Compute the next fire time for an {@link AutomationTrigger}. Mirrors
- * {@link getNextCronRun} for scheduled `cron` triggers; for `one_time`
- * triggers returns the parsed `runAt` if it is strictly after `after`, or
- * `null` otherwise (one-time triggers never repeat).
- */
-export function getNextAutomationTriggerRun(
-  trigger: AutomationTrigger,
-  after: Date,
-): Date | null {
-  if (trigger.kind === 'cron') {
-    return getNextCronRun(trigger.expression, after);
-  }
-  if (trigger.kind === 'one_time') {
-    const runAt = new Date(trigger.runAt);
-    if (Number.isNaN(runAt.getTime())) {
-      return null;
-    }
-    if (runAt.getTime() <= after.getTime()) {
-      return null;
-    }
-    return runAt;
-  }
-  return null;
-}
 
 export function getAutomationTriggerLabel(trigger: AutomationTrigger): string {
   switch (trigger.kind) {
@@ -132,86 +83,26 @@ export function getAutomationTriggerLabel(trigger: AutomationTrigger): string {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Occurrence enumeration — calendar-view contract
-// ---------------------------------------------------------------------------
-//
-// Shared, in-process contract surface for the Automations "Triggered" calendar
-// view. The renderer (consumer) plots every fire time of each automation inside
-// a visible window; the expansion of a recurring trigger into concrete dated
-// events is a pure, dependency-free helper so it stays importable from the
-// renderer and unit-testable in plain Node.
-//
-// There is no IPC / network boundary here: the "transport" is this synchronous
-// shared-library API. The types, signatures, and the exported cap constant
-// below are the agreed surface across which the backend plan (producer of the
-// real bodies) and the frontend plan (consumer) build independently.
-
-/**
- * A single concrete fire of a {@link ScheduledActivity} at a dated instant.
- *
- * `key` is exactly `` `${activity.id}:${occursAt.getTime()}` ``. The renderer
- * relies on this format to de-dupe enumerated occurrences against past runs,
- * whose key is `` `${run.activityId}:${new Date(run.scheduledFor).getTime()}` ``.
- * Because cron `occursAt` and run `scheduledFor` are both minute-aligned local
- * instants produced by the same cron math, the keys for the same fire collide
- * exactly.
- */
 export interface AutomationOccurrence {
-  /** `${activity.id}:${occursAt.getTime()}` — stable de-dupe key. */
   key: string;
-  /** The owning activity (carried so the renderer can label/colour the event). */
   activity: ScheduledActivity;
-  /** Local-time instant at which this occurrence fires. */
   occursAt: Date;
 }
 
-/**
- * Options for {@link enumerateAutomationOccurrences}.
- *
- * The window is half-open: an occurrence exactly on `rangeStart` is included;
- * one exactly on `rangeEnd` is excluded.
- */
 export interface EnumerateOccurrencesOptions {
-  /** Inclusive lower bound of the visible window. */
   rangeStart: Date;
-  /** Exclusive upper bound of the visible window (half-open). */
   rangeEnd: Date;
-  /**
-   * Per-activity cap on enumerated occurrences within the window. Defaults to
-   * {@link DEFAULT_MAX_OCCURRENCES_PER_ACTIVITY} when omitted.
-   */
   maxOccurrencesPerActivity?: number;
-  /** When `true`, activities where `!activity.enabled` are also enumerated. */
   includeDisabled?: boolean;
 }
 
-/**
- * Result of {@link enumerateAutomationOccurrences}.
- *
- * `occurrences` are sorted ascending by `occursAt`. `truncated` is the OR of
- * per-activity truncation (any activity that hit `maxOccurrencesPerActivity`
- * within the window); it is informational, not an error.
- */
 export interface EnumerateOccurrencesResult {
   occurrences: AutomationOccurrence[];
   truncated: boolean;
 }
 
-/**
- * Default per-activity occurrence cap. Public surface: the backend uses this as
- * the default when `EnumerateOccurrencesOptions.maxOccurrencesPerActivity` is
- * omitted, and the frontend may reference it.
- */
 export const DEFAULT_MAX_OCCURRENCES_PER_ACTIVITY = 2000;
 
-/**
- * Enumerate every fire time of a single {@link AutomationTrigger} within the
- * half-open window `[rangeStart, rangeEnd)`, up to `maxOccurrences`.
- *
- * Returns the concrete `Date`s (ascending) plus a `truncated` flag set when the
- * cap was reached before the window was exhausted.
- */
 export function enumerateAutomationTriggerOccurrences(
   trigger: AutomationTrigger,
   rangeStart: Date,
@@ -239,21 +130,6 @@ export function enumerateAutomationTriggerOccurrences(
   };
 }
 
-/**
- * Enumerate the occurrences of many {@link ScheduledActivity activities} across
- * the half-open window described by `options`, returning a flat, time-sorted
- * list plus an aggregate `truncated` flag.
- *
- * Contract semantics (binding on both the frontend and backend plans):
- * - The trigger for each activity is read from `activity.schedule` (named
- *   `schedule`, not `trigger`, for persisted compatibility).
- * - Activities where `!activity.enabled` are skipped unless
- *   `options.includeDisabled` is set.
- * - Each {@link AutomationOccurrence.key} is
- *   `` `${activity.id}:${occursAt.getTime()}` ``.
- * - `occurrences` are sorted ascending by `occursAt`.
- * - `truncated` is the OR of per-activity truncation.
- */
 export function enumerateAutomationOccurrences(
   activities: ScheduledActivity[],
   options: EnumerateOccurrencesOptions,
@@ -295,47 +171,6 @@ export function enumerateAutomationOccurrences(
   return { occurrences, truncated };
 }
 
-// ---------------------------------------------------------------------------
-// Validation
-// ---------------------------------------------------------------------------
-
-/**
- * Validate an {@link AutomationTrigger}-shaped value. Returns `null` on
- * success, or a plain-English error message that callers can render inline.
- *
- * Renderer and main process MUST share this validator so a payload accepted
- * by the form is also accepted by the IPC handler.
- */
-export function validateAutomationTrigger(trigger: unknown): string | null {
-  if (!isPlainObject(trigger)) {
-    return 'Trigger must be an object.';
-  }
-  if (trigger.timezone !== 'local') {
-    return 'Trigger timezone must be "local".';
-  }
-  if (trigger.kind === 'cron') {
-    if (typeof trigger.expression !== 'string') {
-      return 'Scheduled trigger expression must be a string.';
-    }
-    return cronScheduleError(trigger.expression);
-  }
-  if (trigger.kind === 'one_time') {
-    if (typeof trigger.runAt !== 'string' || trigger.runAt.trim() === '') {
-      return 'One-time trigger runAt must be a non-empty ISO string.';
-    }
-    const runAt = new Date(trigger.runAt);
-    if (Number.isNaN(runAt.getTime())) {
-      return 'One-time trigger runAt must be a valid ISO date string.';
-    }
-    return null;
-  }
-  return `Unknown trigger kind: ${String(trigger.kind)}`;
-}
-
-/**
- * Validate an {@link AutomationAction}. Returns `null` on success, or a
- * plain-English error message describing the first failure encountered.
- */
 export function validateAutomationAction(action: unknown): string | null {
   if (!isPlainObject(action)) {
     return 'Action must be an object.';
@@ -412,7 +247,6 @@ export function validateAutomationAction(action: unknown): string | null {
         (typeof action.botId !== 'string' || !isBotId(action.botId))
       )
         return 'The Bot ID (botId) of this prompt action is not valid.';
-      // A custom Bot's workspace has no sidebar groups yet.
       if (
         action.botId !== undefined &&
         action.botId !== APP_ADVISOR_BOT_ID &&
@@ -700,9 +534,6 @@ export function validateAutomationAction(action: unknown): string | null {
           'Worktree pipeline action modelConfig',
         );
         if (modelConfigError) return modelConfigError;
-        // Ultra fast is rejected on writes (validateAutomationActionForWrite)
-        // and before a run, not here: this validator also gates persisted
-        // reads, where rejecting would silently drop the stored automation.
       }
       return null;
     }
@@ -790,11 +621,6 @@ function validateAutomationPromptChatSettings(
   return null;
 }
 
-/**
- * An automation's allowed writes on its project's shared connections
- * (CAN-6252): tool names by connection id, within the bounds a scheduled
- * claim carries.
- */
 export function isSharedConnectionWriteList(
   value: unknown,
 ): value is Record<string, string[]> {
@@ -905,11 +731,6 @@ function validateAutomationModelConfig(
   return null;
 }
 
-/**
- * Pipeline runs keep the legacy boolean Fast mode and cannot run Ultra fast.
- * Returns a user-facing rejection for an Ultra fast request (validated at
- * create/update and re-checked before a run starts), never a silent downgrade.
- */
 export function automationPipelineSpeedError(
   config: AgentModelConfig | undefined,
 ): string | null {
@@ -918,18 +739,11 @@ export function automationPipelineSpeedError(
     : null;
 }
 
-/**
- * Validation for create/update writes: {@link validateAutomationAction} plus
- * write-only policy such as rejecting Ultra fast on pipeline actions. Persisted
- * reads keep using `validateAutomationAction` so stored records are never
- * silently dropped; runs re-check {@link automationPipelineSpeedError}.
- */
 export function validateAutomationActionForWrite(
   action: unknown,
 ): string | null {
   const actionError = validateAutomationAction(action);
   if (actionError) return actionError;
-  // CAN-10174: only main marks a check its Bot's setting created.
   if (isPlainObject(action) && action.usageResumeArmedBy !== undefined)
     return 'Only the app can mark a usage check as armed by a Bot setting.';
   if (
@@ -950,26 +764,10 @@ export function validateAutomationActionForWrite(
   return null;
 }
 
-/**
- * Validate a `automations.create` request payload. Returns `null` on
- * success, or the first plain-English validation error encountered.
- *
- * The validator is intentionally strict about strings (non-empty after
- * trim) so renderer and main process reject the same inputs. `enabled`
- * defaults are NOT applied here — the validator only flags
- * structural/data errors.
- */
-// Same contract as the app's `validateId` (`main/lib/validation.ts`):
-// lowercase alphanumerics and hyphens, starting alphanumeric. Server-side
-// shared-resource UUIDs satisfy it. Replicated here because desktop-shared
-// cannot import app main modules.
 const INSTALLED_FROM_REMOTE_ID_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
-// Server-computed content hashes are 64 lowercase hex characters (the same
-// contract the web service enforces for savedFrom lineage).
 const INSTALLED_FROM_CONTENT_HASH_PATTERN = /^[0-9a-f]{64}$/;
 const INSTALLED_FROM_PIPELINE_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
-/** Most pipelines one automation may list as dependencies. */
 export const MAX_AUTOMATION_PIPELINE_DEPENDENCIES = 50;
 const MAX_AUTOMATION_PIPELINE_DEPENDENCY_ID_CHARS = 1024;
 
@@ -1011,12 +809,6 @@ export function normalizeAutomationSharedPipelineReview(
   };
 }
 
-/**
- * Shape check for {@link AutomationInstalledFromMetadata} on IPC requests:
- * `remoteId` must satisfy the repo id contract, `contentHash` must be a
- * 64-hex server hash, and `installedAt` plus the optional stale/reported
- * stamps must be parseable timestamps.
- */
 export function validateAutomationInstalledFrom(value: unknown): string | null {
   if (value === undefined) return null;
   if (!isPlainObject(value)) {
@@ -1123,12 +915,6 @@ function validateInstalledPipelineDependencies(value: unknown): string | null {
   return null;
 }
 
-/**
- * Shape check for {@link AutomationDependencies} on a write. `null` is
- * accepted only when `allowNull` is set (an update clearing the list).
- * Duplicates are allowed here and removed by
- * {@link normalizeAutomationDependencies}.
- */
 export function validateAutomationDependencies(
   value: unknown,
   options: { allowNull?: boolean } = {},
@@ -1157,11 +943,6 @@ export function validateAutomationDependencies(
   return null;
 }
 
-/**
- * Canonical stored form of validated dependencies: only the known fields, in
- * first-seen order, deduplicated by `source` + `pipelineId`. Returns
- * `undefined` for an empty list so the activity omits the field.
- */
 export function normalizeAutomationDependencies(
   value: AutomationDependencies,
 ): AutomationDependencies | undefined {
@@ -1182,11 +963,6 @@ export function normalizeAutomationDependencies(
 const ARTIFACT_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/**
- * CAN-8019: an `artifactRepublish` request is `{ artifactId }` (a UUID), or
- * `null` to turn it off. The stored binding's other fields are main-written,
- * so a request carrying any of them, or any other key, is refused.
- */
 export function validateAutomationArtifactRepublishRequest(
   input: unknown,
 ): string | null {
@@ -1206,13 +982,13 @@ export function validateAutomationArtifactRepublishRequest(
 
 export function validateAutomationCreateRequest(input: unknown): string | null {
   if (!isPlainObject(input)) {
-    return 'Automation request must be an object.';
+    return AUTOMATION_REQUEST_OBJECT_ERROR;
   }
   if (!isNonEmptyString(input.name)) {
-    return 'Automation name must be a non-empty string.';
+    return AUTOMATION_NAME_ERROR;
   }
   if (input.enabled !== undefined && typeof input.enabled !== 'boolean') {
-    return 'Automation enabled, when provided, must be a boolean.';
+    return AUTOMATION_ENABLED_ERROR;
   }
   const scheduleError = validateAutomationTrigger(input.schedule);
   if (scheduleError) return scheduleError;
@@ -1237,7 +1013,6 @@ export function validateAutomationCreateRequest(input: unknown): string | null {
   if (installedFromError) return installedFromError;
   const dependenciesError = validateAutomationDependencies(input.dependencies);
   if (dependenciesError) return dependenciesError;
-  // Main parses the owner and checks it against the account.
   if (
     input.executionContext !== undefined &&
     typeof input.executionContext !== 'string'
@@ -1253,23 +1028,11 @@ export function validateAutomationCreateRequest(input: unknown): string | null {
   return validateAutomationArtifactRepublishRequest(input.artifactRepublish);
 }
 
-/**
- * Format a parser-level cron error string for user-facing surfaces. Today
- * this is a thin pass-through that capitalizes the first letter; it exists
- * so the renderer and main process can share a single formatter if the
- * preview rendering grows more nuanced (e.g. localized strings).
- */
 export function formatCronValidationError(error: string): string {
   if (typeof error !== 'string' || error.length === 0) return error;
   return error.charAt(0).toUpperCase() + error.slice(1);
 }
 
-/**
- * Build a short human-readable label for an {@link AutomationAction}. Used
- * by both the renderer (history rows / form preview) and the main process
- * (log lines / OS notifications) so both surfaces describe the same action
- * with identical text.
- */
 export interface AutomationActionNameResolver {
   standaloneChatProjectName?: (chatProjectId: string) => string | undefined;
   workspaceName?: (workspaceId: string) => string | undefined;
@@ -1284,35 +1047,17 @@ export interface AutomationActionNameResolver {
   ) => string | undefined;
 }
 
-/**
- * Where a chat action posts each run. `primary_chat` is a Bot prompt that
- * posts into its Bot's Primary chat (CAN-10659): `workEntryId` is the Bot's
- * {@link BOT_PRIMARY_SCOPE_ID} scope, which the send step resolves to the
- * current Primary at run time (CAN-10645). It is never a Work Entry.
- */
 export type AutomationChatRunMode =
   | 'new_chat'
   | 'existing_chat'
   | 'primary_chat';
 
-/** Whether a Bot prompt posts into its Bot's Primary chat. */
 export function isBotPrimaryChatEntry(
   workEntryId: string | undefined,
 ): boolean {
   return workEntryId === BOT_PRIMARY_SCOPE_ID;
 }
 
-/**
- * Return the chat run mode expressed by an action, or `undefined` for actions
- * that do not use the automation chat-destination selector.
- *
- * `existing_chat` covers every action that reuses an existing worktree or
- * Work Entry: continuing one of its chats, or opening a new chat in it each
- * run (`existingWorktreeId` / `workEntryId`). Worktree provisioning sources
- * (`baseWorktreeId`, `baseBranch`, `existingBranch`) still create a new
- * worktree, so they deliberately remain in `new_chat` mode. A Bot prompt to
- * its Primary chat's scope is `primary_chat`, not a Work Entry.
- */
 export function getAutomationChatRunMode(
   action: AutomationAction,
 ): AutomationChatRunMode | undefined {
@@ -1337,12 +1082,6 @@ export function getAutomationChatRunMode(
   }
 }
 
-/**
- * The existing worktree / Work Entry an `existing_chat` action runs in, keyed
- * like a chat session: the Work Entry id occupies the `worktreeId` slot and
- * App Advisor entries use `APP_ADVISOR_PROJECT_ID`. `chatId` is `''` when each
- * run opens a new chat in the container. `undefined` for every other action.
- */
 export interface AutomationExistingChatTarget {
   workspaceId: string;
   worktreeId: string;
@@ -1409,7 +1148,6 @@ export function getAutomationChatRunModeLabel(
     case 'existing_chat':
       return 'Existing chat';
     case 'primary_chat':
-      // The role name a Bot's Primary chat goes by everywhere it is shown.
       return 'Primary chat';
   }
 }
@@ -1482,10 +1220,6 @@ export function describeAutomationAction(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -1500,12 +1234,6 @@ function isStringArray(value: unknown): value is string[] {
   );
 }
 
-/**
- * Structural guard for a serializable {@link FileReference}
- * (`{ displayPath, absolutePath, repoName? }`). Mirrors the shape in
- * `types.ts` without importing the type so the validator can run in any
- * environment.
- */
 function isSerializableFileReference(value: unknown): boolean {
   if (!isPlainObject(value)) return false;
   if (typeof value.displayPath !== 'string') return false;
@@ -1516,12 +1244,6 @@ function isSerializableFileReference(value: unknown): boolean {
   return true;
 }
 
-/**
- * Structural guard for a {@link ChatAttachmentPromptContext}
- * (`{ attachmentPath, promptKind }`). Kind membership is delegated to the
- * shared `isChatAttachmentPromptKind` predicate so newly added prompt kinds
- * are accepted here automatically.
- */
 function isChatAttachmentPromptContext(value: unknown): boolean {
   if (!isPlainObject(value)) return false;
   if (typeof value.attachmentPath !== 'string') return false;
@@ -1550,18 +1272,8 @@ function truncatePrompt(prompt: string): string {
   return `${trimmed.slice(0, 77)}...`;
 }
 
-// ---------------------------------------------------------------------------
-// If Command gate output variable
-// ---------------------------------------------------------------------------
-
-/** Env-var suffix for the If Command stdout, brand-prefixed at runtime. */
 export const AUTOMATION_IF_CMD_OUTPUT_SUFFIX = 'AUTOMATION_IF_CMD_OUTPUT';
 
-/**
- * Brand-prefixed candidate names for the If Command output variable. Index 0
- * is the canonical brand-prefixed variable; later entries are
- * configured brand fallbacks (mirrors hook env var aliasing).
- */
 export const AUTOMATION_IF_CMD_OUTPUT_VAR_NAMES: string[] = brandEnvCandidates(
   AUTOMATION_IF_CMD_OUTPUT_SUFFIX,
 );
@@ -1570,63 +1282,23 @@ const AUTOMATION_IF_CMD_OUTPUT_VAR_NAME_SET = new Set<string>(
   AUTOMATION_IF_CMD_OUTPUT_VAR_NAMES,
 );
 
-/** Env-var suffix for the If Command stdout idempotency key marker. */
-export const AUTOMATION_IF_CMD_IDEMPOTENCY_KEY_SUFFIX = 'IDEMPOTENCY_KEY';
-
-/** Env-var suffix for the If Command stdout idempotency scope marker. */
-export const AUTOMATION_IF_CMD_IDEMPOTENCY_SCOPE_SUFFIX = 'IDEMPOTENCY_SCOPE';
-
-/** Maximum stored If Command idempotency key length. */
-export const MAX_AUTOMATION_IF_COMMAND_IDEMPOTENCY_KEY_CHARS = 512;
-
-const AUTOMATION_IF_CMD_IDEMPOTENCY_COMPAT_PREFIXES = [
-  'CANOPY',
-  'UNSTOPPABLE_CODE',
-] as const;
-
-function automationIfCommandIdempotencyVarNames(suffix: string): string[] {
-  const names = brandEnvCandidates(suffix);
-  const seen = new Set(names);
-  for (const prefix of AUTOMATION_IF_CMD_IDEMPOTENCY_COMPAT_PREFIXES) {
-    const name = `${prefix}_${suffix}`;
-    if (seen.has(name)) continue;
-    seen.add(name);
-    names.push(name);
-  }
-  return names;
-}
-
-/**
- * Brand-prefixed candidate names accepted for the If Command idempotency key.
- * Index 0 is the canonical active-brand name; later entries are compatibility
- * aliases.
- */
 export const AUTOMATION_IF_CMD_IDEMPOTENCY_KEY_VAR_NAMES: string[] =
   automationIfCommandIdempotencyVarNames(
+    brandEnvCandidates(AUTOMATION_IF_CMD_IDEMPOTENCY_KEY_SUFFIX),
     AUTOMATION_IF_CMD_IDEMPOTENCY_KEY_SUFFIX,
   );
 
-/**
- * Brand-prefixed candidate names accepted for the If Command idempotency scope.
- * Index 0 is the canonical active-brand name; later entries are compatibility
- * aliases.
- */
 export const AUTOMATION_IF_CMD_IDEMPOTENCY_SCOPE_VAR_NAMES: string[] =
   automationIfCommandIdempotencyVarNames(
+    brandEnvCandidates(AUTOMATION_IF_CMD_IDEMPOTENCY_SCOPE_SUFFIX),
     AUTOMATION_IF_CMD_IDEMPOTENCY_SCOPE_SUFFIX,
   );
 
-const AUTOMATION_IF_CMD_IDEMPOTENCY_KEY_VAR_NAME_SET = new Set<string>(
-  AUTOMATION_IF_CMD_IDEMPOTENCY_KEY_VAR_NAMES,
-);
+const AUTOMATION_IF_CMD_IDEMPOTENCY_VAR_NAMES = {
+  key: new Set(AUTOMATION_IF_CMD_IDEMPOTENCY_KEY_VAR_NAMES),
+  scope: new Set(AUTOMATION_IF_CMD_IDEMPOTENCY_SCOPE_VAR_NAMES),
+};
 
-const AUTOMATION_IF_CMD_IDEMPOTENCY_SCOPE_VAR_NAME_SET = new Set<string>(
-  AUTOMATION_IF_CMD_IDEMPOTENCY_SCOPE_VAR_NAMES,
-);
-
-/**
- * Insert-variable definitions surfaced under the automation prompt textarea.
- */
 export function getAutomationIfCommandVariableDefinitions(): Array<{
   name: string;
   description: string;
@@ -1641,16 +1313,10 @@ export function getAutomationIfCommandVariableDefinitions(): Array<{
   ];
 }
 
-/** Build the `{{NAME}}` prompt token for an automation variable. */
 export function createAutomationPromptVariableToken(name: string): string {
   return `{{${name}}}`;
 }
 
-/**
- * Replace `{{CANOPY_AUTOMATION_IF_CMD_OUTPUT}}` (and brand aliases) with the
- * If Command stdout. Unknown `{{...}}` placeholders are left intact so authors
- * can spot typos instead of having them silently expand to empty strings.
- */
 export function interpolateAutomationIfCommandOutput(
   text: string,
   output: string,
@@ -1662,10 +1328,6 @@ export function interpolateAutomationIfCommandOutput(
   );
 }
 
-/**
- * Return a copy of `action` with its prompt interpolated against the If
- * Command output. Pipeline actions carry no prompt and are returned unchanged.
- */
 export function interpolateAutomationActionIfCommandOutput(
   action: AutomationAction,
   output: string,
@@ -1688,62 +1350,14 @@ export function interpolateAutomationActionIfCommandOutput(
   }
 }
 
-/**
- * Parse automation control lines from If Command stdout. Lines exactly shaped
- * like a supported brand-prefixed `NAME=value` control marker are removed from
- * the prompt-injected output. Empty or oversized key values are ignored, and
- * invalid/missing scopes default to `self`.
- */
 export function parseAutomationIfCommandOutput(
   stdout: string,
 ): ParsedAutomationIfCommandOutput {
-  let idempotencyKey: string | undefined;
-  let idempotencyScope: AutomationIfCommandIdempotencyScope = 'self';
-  const outputLines: string[] = [];
-
-  for (const line of stdout.split(/\r?\n/)) {
-    const marker = /^([A-Z0-9_]+)=(.*)$/.exec(line);
-    if (!marker) {
-      outputLines.push(line);
-      continue;
-    }
-
-    const [, name, rawValue] = marker;
-    const value = rawValue.trim();
-    if (AUTOMATION_IF_CMD_IDEMPOTENCY_KEY_VAR_NAME_SET.has(name)) {
-      if (
-        value.length > 0 &&
-        value.length <= MAX_AUTOMATION_IF_COMMAND_IDEMPOTENCY_KEY_CHARS
-      ) {
-        idempotencyKey = value;
-      }
-      continue;
-    }
-    if (AUTOMATION_IF_CMD_IDEMPOTENCY_SCOPE_VAR_NAME_SET.has(name)) {
-      const normalizedScope = value.toLowerCase();
-      if (normalizedScope === 'global' || normalizedScope === 'self') {
-        idempotencyScope = normalizedScope;
-      }
-      continue;
-    }
-
-    outputLines.push(line);
-  }
-
-  return {
-    output: outputLines.join('\n').trim(),
-    ...(idempotencyKey ? { idempotencyKey } : {}),
-    idempotencyScope,
-  };
+  return parseIfCommandOutput(stdout, AUTOMATION_IF_CMD_IDEMPOTENCY_VAR_NAMES);
 }
 
-/** Maximum stored If Command length. */
 export const MAX_AUTOMATION_IF_COMMAND_CHARS = 20_000;
 
-/**
- * Validate an optional If Command value. Returns an error message string, or
- * `null` when the value is absent/empty or a valid command string.
- */
 export function validateAutomationIfCommand(value: unknown): string | null {
   if (value === undefined) return null;
   if (typeof value !== 'string') {

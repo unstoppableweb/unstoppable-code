@@ -11,15 +11,10 @@ import type { CanopyFramedPair } from '../in-memory';
 import type { CanopyByteChannel } from '../types';
 import type { CanopyTransportConformanceOptions } from './index';
 
-/** One live control plane whose channel registry and lease clock the kit drives. */
 export interface CanopyChannelConformanceInstance {
-  /** An authenticated client end served by the control plane, plus its raw wire. */
   connect(): Promise<Pick<CanopyFramedPair, 'client' | 'clientWire'>>;
-  /** The lease clock, in epoch milliseconds. */
   now(): number;
-  /** Moves the lease clock forward and runs the timers that fall due. */
   advance(ms: number): Promise<void>;
-  /** Resolves once the server has seen the lease's connection close. */
   whenDetached(leaseId: string): Promise<void>;
   readonly reconnectGraceMs: number;
   close(): Promise<void>;
@@ -27,9 +22,7 @@ export interface CanopyChannelConformanceInstance {
 
 export interface CanopyChannelConformanceTarget {
   readonly name: string;
-  /** An advertised kind whose consumer writes every chunk it reads back. */
   readonly echoKind: string;
-  /** An advertised kind whose consumer never reads. */
   readonly holdKind: string;
   start(): Promise<CanopyChannelConformanceInstance>;
 }
@@ -95,7 +88,6 @@ function detail(payload: CanopyErrorPayload, key: string): unknown {
     : undefined;
 }
 
-/** The typed error a channel or connection closed with. */
 async function aborted(signal: AbortSignal): Promise<CanopyErrorPayload> {
   if (!signal.aborted)
     await new Promise((resolve) =>
@@ -108,10 +100,6 @@ function tick(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-/**
- * Fills the credit window, then starts one write that must stay pending;
- * resolves the error that write later fails with (null if it succeeds).
- */
 async function exhaust(
   channel: CanopyByteChannel,
 ): Promise<{ readonly error: Promise<CanopyErrorPayload | null> }> {
@@ -133,10 +121,6 @@ async function exhaust(
   return { error };
 }
 
-/**
- * Registers the bulk-channel cases against a control plane: admission order,
- * the per-lease cap, chunk and credit limits, and lease-bound teardown.
- */
 export function runCanopyChannelConformance(
   options: CanopyChannelConformanceOptions,
 ): void {
@@ -201,7 +185,6 @@ export function runCanopyChannelConformance(
     leaseId: string,
   ): Promise<CanopyByteChannel> =>
     client.openChannel({ kind, leaseId, caps: REQUESTED_CAPS });
-  // Bypasses the client's own cap and credit checks.
   const writeRaw = (
     { clientWire }: Client,
     channel: CanopyByteChannel,
@@ -290,7 +273,6 @@ export function runCanopyChannelConformance(
             detail(over, 'maxChannelsPerLease'),
             maxChannelsPerLease,
           );
-          // The close frame precedes the next open on the same connection.
           channels[0]?.close();
           await open(first, holdKind, leaseId);
 

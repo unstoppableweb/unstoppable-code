@@ -10,13 +10,6 @@ import {
 } from '../../definitions';
 import { inherentOperationErrorSchema } from '../shared';
 
-/*
- * CAN-9912: transcript GitHub reference previews, read by the core under its
- * own GitHub lease. Expected outcomes (signed out, not found, rate limited)
- * are results in the reference-preview statuses, never errors; the shapes
- * are the desktop's `@canopy/protocol/reference-previews` types.
- */
-
 const Owner = z.string().regex(GITHUB_OWNER_PATTERN);
 const Repository = z.string().regex(GITHUB_REPOSITORY_PATTERN);
 const Scope = z.string().min(1).max(256);

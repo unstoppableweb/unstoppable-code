@@ -1,3 +1,5 @@
+import { useLiveShareQuoteStore } from '@/live-share/live-share-comments';
+import { useBotComposerContextStore } from './bots/botComposerContextStore';
 import {
   createStore,
   useStore,
@@ -10,9 +12,6 @@ import {
   type ChatSurfaceStore,
 } from './chat/surface-store';
 
-// Re-export so the renderer's transcript / display layers can import these
-// from a single source of truth. The shared module owns the canonical shape;
-// `chatStore` just forwards them so existing renderer imports keep working.
 export type {
   CodexAgentState,
   CodexAgentCallBlock,
@@ -29,8 +28,6 @@ import {
   type WorktreeChatOpenArchiveTranscriptDetail,
   type WorktreeChatState,
 } from './chat/types';
-// Re-export the public chat types from their new home so the existing
-// `@/stores/chatStore` import sites keep working unchanged.
 export {
   WORKTREE_CHAT_OPEN_ARCHIVE_TRANSCRIPT_EVENT,
   type AppliedOrgMemoryTurn,
@@ -43,8 +40,6 @@ export {
   type WorktreeChatOpenArchiveTranscriptDetail,
   type WorktreeChatState,
 };
-// Re-export helpers that moved to ./chat/* but are part of the public
-// chatStore surface consumed elsewhere in the renderer.
 export { getTextBlocks } from './chat/messages';
 export {
   clearResumedChatUsageLimitBanner,
@@ -66,6 +61,39 @@ export {
   type WorktreeChatNavigationTarget,
 } from './chat/notifications';
 import type { ChatState } from './chat/state';
+import { getWorktreeChatContext, updateCapturedChatTab } from './chat/context';
+import { localSendOwner } from './chat/local-send-owner';
+import { useWorkspaceContextStore } from './workspaceContextStore';
+import { takeSentChatDraft } from '@/lib/chatDrafts';
+import { serializeEditorValue } from '@canopy/ui-rich/editor/editor-value';
+import {
+  clearDepartedDrafts,
+  departedInput,
+  type GuestMessage,
+  isHandedOver,
+  leavingSendsOf,
+  moveGuestDrafts,
+  presentOwner,
+  rekeyOwnedDrafts,
+  rememberReturnedInputs,
+  saveUnstoredDrafts,
+  shownPrivateDrafts,
+  usePendingReturns,
+  withoutRefusedRows,
+} from './chat/local-refusal';
+import { restoreUnsavedChats } from './chat/tab-lifecycle';
+import { splitWorktreeKey } from './chat/utils';
+import {
+  hasStoppedSend,
+  isGuestSignIn,
+  rekeyStoppedSends,
+} from '@/lib/stoppedSendCopies';
+import {
+  clearLocalSubmissions,
+  clearAcceptedQueuedComposerAttachments,
+  unansweredSends,
+} from './chat/optimistic-presentation';
+import { composerRecoveryStore } from './composerRecoveryStore';
 import { registerChatStoreApi } from './chat/store-ref';
 import { reconcileInterruptedTurnResumeSessions } from './chat/interrupted-turn-resume';
 import {
@@ -100,7 +128,10 @@ import { createDeferredToolsSlice } from './chat/slices/deferred-tools';
 import { createRevisionedSlice } from './chat/slices/revisioned';
 import { createTurnFeedbackSlice } from './chat/slices/turn-feedback';
 import { getVisibleWorktreeKey } from './chat/notifications';
-import { syncClaudeTerminalRuntimeStateToChatTab } from './chat/terminal-runtime';
+import {
+  endClaudeTerminalSend,
+  syncClaudeTerminalRuntimeStateToChatTab,
+} from './chat/terminal-runtime';
 import {
   type ClaudeTerminalClientState,
   useClaudeTerminalStore,
@@ -140,13 +171,6 @@ const chatStore = createStore<ChatState>()((...a) => ({
   ...createTurnFeedbackSlice(...a),
 }));
 
-/**
- * React's view of the chat store. Every store update reaches it at once,
- * except streamed content that `useChatEventSubscriptions` applies inside
- * `deferNotifications`, which reaches React once per animation frame. All
- * imperative access (`useChatStore.getState()`, `setState`, `subscribe`, and
- * store actions) reads and writes the store itself, so it is always current.
- */
 export const chatStoreRenderView: FrameBatchedStoreView<ChatState> =
   createFrameBatchedStoreView(chatStore);
 
@@ -161,8 +185,6 @@ function useChatStoreSelector<U>(
 ): ChatState | U {
   const select: (state: ChatState) => ChatState | U =
     selector ?? selectChatState;
-  // Inside a chat surface (the question sandbox) hook reads come from its own
-  // store; everywhere else from the frame-batched view of the live store.
   const surface = useChatSurfaceScope();
   return useStore(surface?.store ?? chatStoreRenderView, select);
 }
@@ -173,6 +195,274 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = Object.assign(
 );
 
 registerChatStoreApi(useChatStore);
+
+export function ownSubmittedInputs(
+  target: { projectId: string; worktreeId: string; chatId: string },
+  owner: number,
+  includeBotContext: boolean,
+): () => boolean {
+  const { chatId, projectId } = target;
+  const state = useChatStore.getState();
+  const context = getWorktreeChatContext(state, target);
+  const tab = context?.activeTab;
+  const selections = state.pendingEditorSelections[chatId];
+  const quote = useLiveShareQuoteStore.getState().byChat[chatId];
+  const chip = includeBotContext
+    ? useBotComposerContextStore.getState().contexts[projectId]
+    : undefined;
+  rememberReturnedInputs(owner, selections ?? []);
+  rememberReturnedInputs(owner, tab?.pendingAttachments ?? []);
+  if (quote) rememberReturnedInputs(owner, [quote]);
+  if (chip) rememberReturnedInputs(owner, [chip]);
+  const path = tab?.pendingRevertAttachmentPath;
+  if (context && path && tab?.returnedRevert?.path !== path) {
+    useChatStore.setState((current) =>
+      updateCapturedChatTab(current, context, (live) =>
+        live.pendingRevertAttachmentPath === path
+          ? { ...live, returnedRevert: { path, owner } }
+          : live,
+      ),
+    );
+  }
+  return (): boolean => {
+    const current = useChatStore.getState();
+    const live = getWorktreeChatContext(current, target)?.activeTab;
+    return (
+      live !== undefined &&
+      live.pendingAttachments === tab?.pendingAttachments &&
+      live.pendingRevertAttachmentPath === path &&
+      current.pendingEditorSelections[chatId] === selections &&
+      useLiveShareQuoteStore.getState().byChat[chatId] === quote &&
+      (!includeBotContext ||
+        useBotComposerContextStore.getState().contexts[projectId] === chip)
+    );
+  };
+}
+
+function unansweredGuestMessages(owner: number): readonly GuestMessage[] {
+  const shown = Object.entries(useChatStore.getState().worktreeChats).flatMap(
+    ([key, { tabs }]) => {
+      const [projectId = '', ...tree] = key.split('/');
+      const worktreeId = tree.join('/');
+      return tabs.flatMap(({ id: chatId, ...tab }) =>
+        unansweredSends(tab, owner).map((message) => ({
+          ...message,
+          projectId,
+          worktreeId,
+          chatId,
+        })),
+      );
+    },
+  );
+  const ids = new Set(shown.map(({ userMessageId }) => userMessageId));
+  const { worktreeChats, getTabDraft } = useChatStore.getState();
+  return [
+    ...shown,
+    ...leavingSendsOf(owner).filter((send) => {
+      const { projectId, worktreeId, chatId, userMessageId, text } = send;
+      const scope = worktreeChats[`${projectId}/${worktreeId}`];
+      if (scope && !scope.tabs.some(({ id }) => id === chatId)) return false;
+      if (ids.has(userMessageId)) return false;
+      const stillThere = [
+        getTabDraft(chatId) ?? [],
+        ...usePendingReturns
+          .getState()
+          .entries.filter(
+            ({ tabId, draft }) =>
+              tabId === chatId &&
+              draft.owner === owner &&
+              draft.userMessageId === undefined,
+          )
+          .map(({ draft }) => draft.content),
+      ];
+      return !(
+        send.whileInDraft &&
+        stillThere.some(
+          (content) =>
+            serializeEditorValue(content).text.trim() === text.trim(),
+        )
+      );
+    }),
+  ].filter(
+    (message) =>
+      !hasStoppedSend(message) && !isHandedOver(message.userMessageId),
+  );
+}
+
+function restoreUnsavedChatsOfAccount(): void {
+  const { chatStateSync, selectedWorktree, worktreeChats } =
+    useChatStore.getState();
+  if (selectedWorktree) restoreUnsavedChats(selectedWorktree);
+  for (const key of new Set([
+    ...Object.keys(chatStateSync),
+    ...Object.keys(worktreeChats),
+  ]))
+    restoreUnsavedChats(splitWorktreeKey(key));
+}
+
+useWorkspaceContextStore.subscribe((current, previous) => {
+  if (current.accountEpoch === previous.accountEpoch) {
+    const { messageOwner, messageOwnerEnrichedFrom: from } = current;
+    if (messageOwner === previous.messageOwner) return;
+    if (
+      messageOwner !== undefined &&
+      from !== undefined &&
+      from === (previous.messageOwner ?? previous.displayedOwner)
+    ) {
+      rekeyOwnedDrafts(from, messageOwner);
+      rekeyStoppedSends(from, messageOwner);
+    }
+    if (messageOwner !== undefined) {
+      saveUnstoredDrafts();
+      restoreUnsavedChatsOfAccount();
+    }
+    return;
+  }
+  const { messageOwner: guest, identityGeneration: generation } = previous;
+  const { messageOwner: account } = current;
+  if (
+    guest !== undefined &&
+    account !== undefined &&
+    isGuestSignIn(guest, account) &&
+    generation !== null &&
+    current.identityGeneration === generation + 1
+  ) {
+    moveGuestDrafts(
+      { owner: previous.accountEpoch, account: guest },
+      { owner: current.accountEpoch, account },
+      unansweredGuestMessages(previous.accountEpoch),
+    );
+    for (const [tabId, content] of shownPrivateDrafts())
+      useChatStore.getState().saveTabDraft(tabId, content);
+  }
+  clearDepartedDrafts(current.accountEpoch, takeSentChatDraft);
+  restoreUnsavedChatsOfAccount();
+  const before = useChatStore.getState();
+  for (const [key, scope] of Object.entries(before.worktreeChats)) {
+    const [projectId, ...tree] = key.split('/');
+    if (!projectId || localSendOwner(projectId) === undefined) continue;
+    for (const tab of scope.tabs) {
+      const index = tab.editingQueuedMessageIndex;
+      if (index !== undefined && tab.queuedMessages[index]?.hostQueueEntryId)
+        void before.setEditingQueuedMessage(null, {
+          projectId,
+          worktreeId: tree.join('/'),
+          chatId: tab.id,
+        });
+    }
+  }
+  const quotes = useLiveShareQuoteStore.getState();
+  for (const [id, quote] of Object.entries(quotes.byChat))
+    if (departedInput(quote, current.accountEpoch)) quotes.clear(id);
+  const chips = useBotComposerContextStore.getState();
+  for (const [id, chip] of Object.entries(chips.contexts))
+    if (departedInput(chip, current.accountEpoch)) chips.clear(id);
+  for (const key of composerRecoveryStore.keys()) {
+    const entry = composerRecoveryStore.get(key);
+    if (
+      entry?.settlement === 'pending' ||
+      entry?.submission?.reservedInputs?.localAccountEpoch !== undefined
+    )
+      composerRecoveryStore.forget(key);
+  }
+  const droppedRows: QueuedChatMessage[] = [];
+  useChatStore.setState((state) => {
+    const worktreeChats = { ...state.worktreeChats };
+    for (const [key, scope] of Object.entries(worktreeChats)) {
+      const local = localSendOwner(key.split('/')[0] ?? '') !== undefined;
+      const tabs = scope.tabs.map((tab) => {
+        let next = withoutRefusedRows(
+          clearLocalSubmissions(tab),
+          current.accountEpoch,
+        );
+        const queue = next.queuedMessages.filter(
+          (row) =>
+            row.hostQueueEntryId !== undefined ||
+            row.dispatchOptions?.localAccountEpoch === undefined ||
+            row.dispatchOptions.localAccountEpoch === current.accountEpoch ||
+            (isHandedOver(row.dispatchOptions.userMessageId) &&
+              presentOwner(row.dispatchOptions.localAccountEpoch) ===
+                current.accountEpoch),
+        );
+        if (local && next.editingQueuedMessageIndex !== undefined) {
+          next = {
+            ...next,
+            editingQueuedMessageIndex: undefined,
+            editingQueuedMessageFocusAllowed: undefined,
+          };
+        }
+        if (queue.length !== next.queuedMessages.length) {
+          droppedRows.push(
+            ...next.queuedMessages.filter((row) => !queue.includes(row)),
+          );
+          const index = next.editingQueuedMessageIndex;
+          const editing =
+            index === undefined ? undefined : next.queuedMessages[index];
+          next = {
+            ...next,
+            queuedMessages: queue,
+            editingQueuedMessageIndex:
+              editing && queue.includes(editing)
+                ? queue.indexOf(editing)
+                : undefined,
+          };
+        }
+        if (
+          next.returnedRevert &&
+          presentOwner(next.returnedRevert.owner) !== current.accountEpoch &&
+          next.returnedRevert.path === next.pendingRevertAttachmentPath
+        )
+          next = {
+            ...next,
+            pendingRevertAttachmentPath: undefined,
+            returnedRevert: undefined,
+          };
+        const files = next.pendingAttachments?.filter((file) =>
+          departedInput(file, current.accountEpoch),
+        );
+        return files?.length
+          ? clearAcceptedQueuedComposerAttachments(
+              next,
+              files,
+              files.some(
+                (file) =>
+                  file.absolutePath === next.pendingRevertAttachmentPath,
+              )
+                ? next.pendingRevertAttachmentPath
+                : undefined,
+            )
+          : next;
+      });
+      if (tabs.some((tab, index) => tab !== scope.tabs[index]))
+        worktreeChats[key] = { ...scope, tabs };
+    }
+    const pendingEditorSelections = { ...state.pendingEditorSelections };
+    for (const [id, selections] of Object.entries(pendingEditorSelections))
+      if (
+        selections.some((selection) =>
+          departedInput(selection, current.accountEpoch),
+        )
+      ) {
+        const kept = selections.filter(
+          (selection) => !departedInput(selection, current.accountEpoch),
+        );
+        if (kept.length) pendingEditorSelections[id] = kept;
+        else delete pendingEditorSelections[id];
+      }
+    const unsavedQueuedEdits = state.unsavedQueuedEdits.flatMap((edit) => {
+      if (edit.localAccountEpoch === undefined) return edit;
+      const localAccountEpoch = presentOwner(edit.localAccountEpoch);
+      return localAccountEpoch === current.accountEpoch
+        ? { ...edit, localAccountEpoch }
+        : [];
+    });
+    return { worktreeChats, pendingEditorSelections, unsavedQueuedEdits };
+  });
+  for (const { dispatchOptions } of droppedRows)
+    if (dispatchOptions?.textKeptByCaller)
+      dispatchOptions.onDispatchRejected?.();
+});
+
 useChatStore.subscribe((state, previous) => {
   if (state.worktreeChats !== previous.worktreeChats) {
     reconcileInterruptedTurnResumeSessions();
@@ -181,19 +471,9 @@ useChatStore.subscribe((state, previous) => {
 
 export type { ChatTabRenderEntry, ChatTabStripTab };
 
-/**
- * Keyed slices of {@link chatStoreRenderView} (phase 15): React reads one
- * chat, one worktree or one tab strip through these, and is notified only
- * when that slice changes. Imperative code keeps reading `useChatStore`.
- */
 export const chatRenderStores: ChatRenderStores =
   createChatRenderStores(chatStoreRenderView);
 
-/**
- * The render stores React reads: inside a chat surface (the question
- * sandbox), ones built over that surface's own store, cached per store;
- * everywhere else the live {@link chatRenderStores}.
- */
 const surfaceRenderStores = new WeakMap<ChatSurfaceStore, ChatRenderStores>();
 function useChatRenderStores(): ChatRenderStores {
   const surface = useChatSurfaceScope();
@@ -205,7 +485,6 @@ function useChatRenderStores(): ChatRenderStores {
   return stores;
 }
 
-/** A chat addressed by its worktree scope. */
 export interface ChatRenderTarget {
   projectId: string;
   worktreeId: string;
@@ -232,31 +511,30 @@ const NO_WORKTREE_CHAT_STORE = staticRenderStore<WorktreeChatState | undefined>(
 const NO_TAB_STRIP: readonly ChatTabStripTab[] = [];
 const NO_TAB_STRIP_STORE = staticRenderStore(NO_TAB_STRIP);
 
-/**
- * Select from one chat's tab and canonical runtime state. The selector runs
- * only when that chat's tab object or runtime changes (or the selector or
- * target does), never for another chat's commit. `null` reads no chat.
- */
-export function useChatTabRenderState<U>(
+export function useChatTabRenderStore(
   target: ChatRenderTarget | null,
-  selector: (entry: ChatTabRenderEntry) => U,
-  equalityFn?: (left: U, right: U) => boolean,
-): U {
+): ReadonlyRenderStore<ChatTabRenderEntry> {
   const renderStores = useChatRenderStores();
-  const store = target
+  return target
     ? renderStores.chatTab(
         `${target.projectId}/${target.worktreeId}`,
         target.chatId,
       )
     : NO_CHAT_TAB_STORE;
-  return useStoreWithEqualityFn(store, selector, equalityFn);
 }
 
-/**
- * Select from one worktree's ACTIVE chat: `worktreeChats[key].tabs.find(tab
- * => tab.id === activeTabId)` and its runtime. The selector runs only when the
- * active tab id, or that chat's tab or runtime, changes. `null` reads no chat.
- */
+export function useChatTabRenderState<U>(
+  target: ChatRenderTarget | null,
+  selector: (entry: ChatTabRenderEntry) => U,
+  equalityFn?: (left: U, right: U) => boolean,
+): U {
+  return useStoreWithEqualityFn(
+    useChatTabRenderStore(target),
+    selector,
+    equalityFn,
+  );
+}
+
 export function useActiveChatTabRenderState<U>(
   worktreeKey: string | null,
   selector: (entry: ChatTabRenderEntry) => U,
@@ -274,11 +552,6 @@ export function useActiveChatTabRenderState<U>(
   return useStoreWithEqualityFn(store, selector, equalityFn);
 }
 
-/**
- * Select from one worktree's chat state (`undefined` until it is loaded).
- * The selector runs only when that worktree's chat state changes. `null`
- * reads no worktree.
- */
 export function useWorktreeChatRenderState<U>(
   worktreeKey: string | null,
   selector: (chatState: WorktreeChatState | undefined) => U,
@@ -292,18 +565,12 @@ export function useWorktreeChatRenderState<U>(
   return useStoreWithEqualityFn(store, selector, equalityFn);
 }
 
-/**
- * One worktree's tabs as the tab strip shows them. The array and each tab
- * keep their identity until a strip-visible field changes, so streamed
- * content does not re-render the strip.
- */
 export function useChatTabStrip(
   worktreeKey: string | null,
 ): readonly ChatTabStripTab[] {
   return useChatTabStripSelector(worktreeKey, (tabs) => tabs);
 }
 
-/** Subscribe only to the strip fields a panel needs, even on a tab switch. */
 export function useChatTabStripSelector<T>(
   worktreeKey: string | null,
   selector: (tabs: readonly ChatTabStripTab[]) => T,
@@ -316,21 +583,12 @@ export function useChatTabStripSelector<T>(
   return useStoreWithEqualityFn(store, selector);
 }
 
-/**
- * The strip projection of the tab with `tabId` in any loaded worktree (chat
- * ids are globally unique), for panel tab headers that know only the id.
- */
 export function useChatTabStripTabById(
   tabId: string,
 ): ChatTabStripTab | undefined {
   const renderStores = useChatRenderStores();
   return useStore(renderStores.stripTabById(tabId));
 }
-
-// ---------------------------------------------------------------------------
-// Claude Code terminal runtime mirror. The terminal store owns IPC state, but
-// the sidebar and tab bar derive thinking/unread from chatStore fields.
-// ---------------------------------------------------------------------------
 
 function isClaudeTerminalTurnCompletion(
   previous: ClaudeTerminalClientState | undefined,
@@ -346,12 +604,6 @@ function isClaudeTerminalTurnCompletion(
   );
 }
 
-/**
- * True when a freshly launched Claude Code terminal has just become able to
- * accept TUI input (first hook callback observed while idle). Messages sent
- * while the CLI was still starting are queued; this transition drains them
- * through the same post-turn flush used for turn completions.
- */
 function isClaudeTerminalInputReadyTransition(
   previous: ClaudeTerminalClientState | undefined,
   current: ClaudeTerminalClientState,
@@ -364,14 +616,18 @@ function isClaudeTerminalInputReadyTransition(
   );
 }
 
-function claudeTerminalChatHasQueuedMessages(
+function claudeTerminalChatHasMessageToSend(
   snapshot: ClaudeTerminalClientState,
 ): boolean {
   const key = `${snapshot.projectId}/${snapshot.worktreeId}`;
   const tab = useChatStore
     .getState()
     .worktreeChats[key]?.tabs.find((entry) => entry.id === snapshot.chatId);
-  return (tab?.queuedMessages.length ?? 0) > 0;
+  return (
+    tab?.queuedMessages.some(
+      (message) => message.queuedHookQueueId === undefined,
+    ) === true
+  );
 }
 
 function emitClaudeTerminalTurnResult(
@@ -422,14 +678,12 @@ export function initializeClaudeTerminalChatSync(): () => void {
       if (isClaudeTerminalTurnCompletion(previousSnapshot, snapshot)) {
         emitClaudeTerminalTurnResult(snapshot);
       } else if (
-        isClaudeTerminalInputReadyTransition(previousSnapshot, snapshot) &&
-        claudeTerminalChatHasQueuedMessages(snapshot)
+        isClaudeTerminalInputReadyTransition(previousSnapshot, snapshot)
       ) {
-        // Readiness transitions only exist to drain prompts that were queued
-        // while the CLI was still booting; with nothing queued, skip the
-        // synthetic turn result so a plain launch doesn't ring unread or
-        // notification side effects.
-        emitClaudeTerminalTurnResult(snapshot);
+        if (claudeTerminalChatHasMessageToSend(snapshot))
+          emitClaudeTerminalTurnResult(snapshot);
+        else if (snapshot.lastLaunchConsumedInitialPrompt !== true)
+          endClaudeTerminalSend(snapshot, 'idle');
       }
     }
   });
@@ -442,19 +696,10 @@ export function initializeClaudeTerminalChatSync(): () => void {
   return disposeClaudeTerminalChatSync;
 }
 
-// ---------------------------------------------------------------------------
-// Visible-context producer for OS notifications. This is the only place that
-// computes the `visibleContext` snapshot the helper uses to suppress
-// already-in-view toasts. Subscribes to chatStore for changes to the selected
-// worktree and its active tab, and pushes the value into the helper.
-// ---------------------------------------------------------------------------
-
 function computeVisibleContext(state: ChatState): {
   worktreeKey: string | null;
   chatId: string | null;
 } {
-  // A paired computer's task open in this window (CAN-8042) is on screen
-  // as a selected task is.
   const worktreeKeyValue = getVisibleWorktreeKey(activeChatSelection(state));
   if (!worktreeKeyValue) {
     return { worktreeKey: null, chatId: null };
@@ -468,10 +713,6 @@ function computeVisibleContext(state: ChatState): {
 
 let disposeVisibleContextSync: (() => void) | null = null;
 
-/**
- * Entering a page that shows the selected task's chat is seeing it. App runs
- * this once the page's panels commit.
- */
 export function acknowledgeWorktreeChatPageEntry(
   previousPage: string,
   page: string,
@@ -485,8 +726,6 @@ export function initializeVisibleContextSync(): () => void {
     return disposeVisibleContextSync;
   }
 
-  // Push the initial value immediately so the helper has a reasonable snapshot
-  // before the first subscriber fires.
   const initialVisibleContext = computeVisibleContext(useChatStore.getState());
   setVisibleContext(
     initialVisibleContext.worktreeKey,
@@ -508,9 +747,6 @@ export function initializeVisibleContextSync(): () => void {
     }
   });
 
-  // Also respond to navigation changes: `getVisibleWorktreeKey` returns null
-  // when the user is not on the 'main' page or Settings covers it, so the
-  // visible context must re-evaluate when either changes.
   const unsubscribeNavigationStore = useNavigationStore.subscribe(
     (state, prev) => {
       if (
@@ -522,14 +758,11 @@ export function initializeVisibleContextSync(): () => void {
         lastVisibleChatId = next.chatId;
         setVisibleContext(next.worktreeKey, next.chatId);
       }
-      // A chat that finished behind Settings is seen once Settings closes.
       if (prev.settingsOpen && !state.settingsOpen)
         useChatStore.getState().acknowledgeSelectedWorktreeAttention();
     },
   );
 
-  // The legacy archive overlay covers the cowork panel grid, so opening or
-  // closing it changes whether the selected work entry is actually visible.
   const unsubscribeStandaloneChatArchiveOverlay =
     subscribeStandaloneChatArchiveOverlay(() => {
       const next = computeVisibleContext(useChatStore.getState());
@@ -543,8 +776,6 @@ export function initializeVisibleContextSync(): () => void {
       }
     });
 
-  // The docked Orchestrator page or an open live share covers the open page,
-  // and leaving it shows that page again, so both change what is visible.
   const unsubscribeMainContentCover = subscribeMainContentCover(() => {
     const next = computeVisibleContext(useChatStore.getState());
     if (
@@ -557,9 +788,6 @@ export function initializeVisibleContextSync(): () => void {
     }
   });
 
-  // A paired chat is read on its computer once its panel shows it (CAN-7866).
-  // Every acknowledgement of the shown chat records it, so a layout change
-  // that keeps it on screen sends nothing.
   const unsubscribeShownPairedPanel = usePanelLayoutStore.subscribe(() => {
     const state = useChatStore.getState();
     const next = shownPairedPanelChatKey(state);
@@ -568,9 +796,6 @@ export function initializeVisibleContextSync(): () => void {
     else state.acknowledgeShownPairedChat();
   });
 
-  // Closing an archive page shows the task's chat again (CAN-8362). One can
-  // close as the next opens in the same action, so the read waits a tick and
-  // acknowledges only if still shown.
   let surfaceCovered = isWorktreeSurfaceCovered();
   const unsubscribeSurfaceCover = subscribeWorktreeSurfaceCover(() => {
     const wasCovered = surfaceCovered;

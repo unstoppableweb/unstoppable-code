@@ -72,7 +72,6 @@ export function installedItemStatusHandlers(
   };
 }
 
-/** The document `installed-items:set-status` commits its intent to. */
 export interface InstalledItemIntentDocument {
   readTyped(): Promise<{
     authority: 'ok' | 'absent' | 'unreadable';
@@ -89,7 +88,6 @@ const INTENT_FIELDS = [
   'parkedCodexPlugins',
 ] as const;
 
-/** Each field as the core compares it: absent is empty, selections normalized. */
 function comparable(
   field: (typeof INTENT_FIELDS)[number],
   value: unknown,
@@ -120,12 +118,6 @@ function installedItemsUnavailable(message: string): CanopyOperationError {
   });
 }
 
-/**
- * `installed-items:set-status`'s intent commits (CAN-9911). The scope fence
- * main's admission names and the document's compare-and-set are decided in
- * one turn of this core's workspace context: a moved scope refuses before any
- * write, and fails closed when the context or the document is unavailable.
- */
 export function installedItemSetStatusHandlers(options: {
   readonly preferences: () => InstalledItemIntentDocument | undefined;
   readonly workspaceContext:
@@ -193,7 +185,6 @@ async function commitIntent(
       patch.parkedCodexPlugins = next.parkedCodexPlugins;
     return patch;
   });
-  // A refused or failed save is unconfirmed, so it is never replayed.
   await update.catch(() => {
     throw installedItemsUnavailable(
       'Installed item preferences could not be confirmed as saved.',
@@ -204,8 +195,6 @@ async function commitIntent(
     : { outcome: 'conflict', current: conflict };
 }
 
-// A list has no mutation fallback. Resolve identity and effective status
-// against the daemon's authoritative intent, including interrupted writes.
 function listStatus(
   {
     records,

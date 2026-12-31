@@ -17,16 +17,8 @@ import {
 } from '@canopy/ui-shared/icons/AppIcons';
 import { REPLAY_BLOCK_CLASS } from '@canopy/ui-shared/lib/replay-privacy';
 
-/** A provider that signs in through its own command-line sign-in. */
 export type ProviderSignInRowProvider = 'claude' | 'codex';
 
-/**
- * The plan, and the Codex workspace, once signed in. Prefers the friendly
- * subscription label from the shared plan catalog (`Claude Max 20x`,
- * `ChatGPT Business`) over the raw provider `detail` (`claude.ai (max)`),
- * matching the provider Usage cards; falls back to `detail` for API-key and
- * Bedrock sign-ins with no subscription plan.
- */
 export function providerPlanDetail(
   provider: ProviderSignInRowProvider,
   status: HarnessProviderAuthStatus | null,
@@ -37,9 +29,7 @@ export function providerPlanDetail(
       ? subscriptionLabelForPlanType(provider, status.planType)
       : null;
   const planText = subscriptionLabel ?? status?.detail ?? null;
-  // Codex reports which ChatGPT workspace the account uses (Codex 0.165+).
   const workspaceName = authenticated ? status?.workspaceName : null;
-  // Workspace names can name a person, so replay blocks that part only.
   return planText && workspaceName ? (
     <>
       {planText} · <span className={REPLAY_BLOCK_CLASS}>{workspaceName}</span>
@@ -49,14 +39,10 @@ export function providerPlanDetail(
   );
 }
 
-/** A signed-in row's one status line: the account, then the plan. */
 export function signedInProviderLine(
   status: Pick<HarnessProviderAuthStatus, 'accountLabel'>,
   detail: ReactNode,
 ): ReactNode {
-  // Session replay blocks the account label, not the copy around it.
-  // One line: a long address gives way with an ellipsis (the whole of it is
-  // its hover text) and the plan after it always shows.
   const account: ReactNode = status.accountLabel ? (
     <span
       className={`min-w-0 truncate ${REPLAY_BLOCK_CLASS}`}
@@ -79,29 +65,14 @@ export function signedInProviderLine(
 
 export interface ProviderSignInRowProps {
   readonly provider: ProviderSignInRowProvider;
-  /** The sign-in status; `null` while it is read. */
   readonly status: HarnessProviderAuthStatus | null;
-  /** The plan detail, usually {@link providerPlanDetail}. */
   readonly detail: ReactNode;
   readonly onSignIn: () => void;
-  /**
-   * Opens the provider's own settings, from the row's More menu. Sign in or
-   * Change account stays a control of its own beside it, so the account
-   * changes without opening anything.
-   */
   readonly onOpenSettings?: () => void;
-  /** The row's test id; `auth-panel-<provider>` unless the host names it. */
   readonly dataTestId?: string;
-  /** Detail under the row and the sign-in surface while it is open. */
   readonly children?: ReactNode;
 }
 
-/**
- * Claude's or Codex's provider row: the mark in its own column, the name
- * over one status line, in words with no status dot (the account and plan when signed in, the provider's own error
- * otherwise) and Sign in or Change account. With `onOpenSettings` the row
- * also opens the provider's settings.
- */
 export function ProviderSignInRow({
   provider,
   status,
@@ -128,9 +99,6 @@ export function ProviderSignInRow({
   const label = (
     <SettingsMarkLabel mark={mark} title={name} subtitle={statusLine} />
   );
-  // A filled capsule, where a row's other actions are quiet text: changing
-  // the account is the row's one action, beside the chevron that opens the
-  // provider's settings (Daniil, 2026-11-26).
   const account = (
     <ProviderRowAction
       onClick={onSignIn}
@@ -144,9 +112,6 @@ export function ProviderSignInRow({
     </ProviderRowAction>
   );
   if (onOpenSettings) {
-    // Every connected provider row ends the same way: its account action,
-    // then the More menu with the rest (Daniil, 2026-11-26). Here that is
-    // the provider's settings.
     return (
       <>
         <SettingsRowsRow

@@ -12,11 +12,6 @@ import {
 import { ChevronsUpDown } from '@canopy/ui-shared/icons/AppIcons';
 import { LoadingSpinner } from '../shared/loading/spinners/LoadingSpinner';
 
-/**
- * `react-diff-viewer-continued` loads on first use instead of at window
- * startup. While it loads, the view shows the same state it shows while the
- * diff itself loads.
- */
 const LineDiffViewer = lazy(async () => {
   const { default: ReactDiffViewer, DiffMethod } =
     await import('react-diff-viewer-continued');
@@ -36,11 +31,6 @@ interface DiffContentViewProps {
   truncated: boolean;
   binary: boolean;
   imagePreview?: FileDiffImagePreview;
-  /**
-   * `compact` is the hover card's diff: no summary bar, a quiet fold row
-   * whose icon sits with its label, and an overlay scrollbar that stops
-   * short of the card's rounded corners.
-   */
   variant?: 'default' | 'compact';
 }
 
@@ -92,9 +82,6 @@ export const DIFF_STYLES = {
     fontSize: '11px',
     fontFamily: 'var(--font-mono)',
   },
-  // The library styles these two spans with a generic `monospace` UNDER the
-  // `line` / `gutter` overrides above, so without them the diff text itself
-  // still fell through to the system mono.
   contentText: {
     fontFamily: 'var(--font-mono)',
   },
@@ -113,8 +100,6 @@ export function renderFoldMessage(totalFoldedLines: number): JSX.Element {
 
 const COMPACT_DIFF_THEME_VARS = {
   ...DIFF_THEME_VARS,
-  // The fold row paints its band once, on the row (below); its gutter cells
-  // and label stay clear so the tint never doubles up.
   codeFoldGutterBackground: 'transparent',
   codeFoldBackground: 'transparent',
   emptyLineBackground: 'transparent',
@@ -132,8 +117,6 @@ const COMPACT_DIFF_STYLES = {
     fontFamily: 'var(--font-sans)',
     fontWeight: 400,
   },
-  // The library's expand glyph sits flush left in the old line numbers'
-  // column; the compact label carries the app icon beside its text instead.
   codeFoldGutter: {
     '& svg': { display: 'none' },
   },
@@ -148,7 +131,6 @@ function renderCompactFoldMessage(totalFoldedLines: number): JSX.Element {
   );
 }
 
-/** Track space kept at each end of the compact scrollbar: the card's 8px inner corner. */
 const COMPACT_THUMB_END_INSET = 8;
 
 function ImagePreviewPanel({
@@ -241,9 +223,6 @@ export function DiffContentView({
   variant = 'default',
 }: DiffContentViewProps): JSX.Element {
   const compact = variant === 'compact';
-  // Every state shares the block: React reuses the root div when a loading,
-  // binary, or empty state turns into the diff, and the recorder ignores a
-  // block class added to an element it already recorded.
   if (loading) {
     return <DiffLoadingState />;
   }
@@ -253,7 +232,6 @@ export function DiffContentView({
   }
 
   if (binary) {
-    // The shared binary state, worded and styled as on the web (REG-3024).
     return (
       <div
         className={`${POSTHOG_REPLAY_BLOCK_CLASS} flex min-h-0 flex-1 flex-col`}
@@ -308,7 +286,6 @@ export function DiffContentView({
   return (
     <Suspense fallback={<DiffLoadingState />}>
       {truncated ? (
-        // The shared notice above the cut diff, as on the web (REG-3024).
         <div
           className={`${POSTHOG_REPLAY_BLOCK_CLASS} flex min-h-0 flex-1 flex-col`}
         >

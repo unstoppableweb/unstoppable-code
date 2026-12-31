@@ -10,35 +10,10 @@ import {
 import type { SidebarSurfaceSnapshot } from './SidebarSurface';
 import type { SnapshotWorkspace } from './worktree-status';
 
-/**
- * Other-context updates (CAN-2959, CAN-3522): the blue dot the shared
- * `SidebarContextRow` paints on the switcher and on a context's menu row.
- *
- * Two pieces live here so desktop and the web portal cannot drift:
- *
- * - {@link contextKeysWithUpdates} is THE definition of an update. Both hosts
- *   feed it a `ForeignActivityProjection`-shaped list of groups: a context
- *   has updates when any of its workspaces has carried work running, a new
- *   unread result, or work interrupted while running.
- * - The carryover reducer ({@link startContextCarryover} and friends) is the
- *   portal's source of that projection. The desktop main process owns the
- *   authoritative `ForeignActivityLedger` over its own chat, pipeline and
- *   script operations; the portal only sees the paired desktop's and the
- *   cloud's snapshot rows, so it applies the same ledger rules to them:
- *   each switch starts a new epoch and discards previous carryover, work
- *   already running in another context is registered, unread badges that
- *   predate the epoch are never imported, a carried run that finishes with
- *   unread attention stays until it is read, one that finishes quietly
- *   lingers 30 seconds without a dot, and one that disappears while running
- *   lingers as interrupted. The selected context is never tracked.
- */
-
-/** Key a context the way the switcher's test ids and dots do. */
 export function contextUpdateKey(context: WorkspaceContext): string {
   return context.kind === 'personal' ? 'personal' : context.organizationId;
 }
 
-/** Whether a carried workspace row is an update: running, unread, or interrupted. */
 export function isForeignActivityUpdate(
   workspace: Pick<
     ForeignActivityWorkspace,
@@ -48,7 +23,6 @@ export function isForeignActivityUpdate(
   return workspace.running > 0 || workspace.unread > 0 || workspace.interrupted;
 }
 
-/** The contexts, keyed `'personal'` or by organization id, that have updates. */
 export function contextKeysWithUpdates(
   projection: Pick<ForeignActivityProjection, 'groups'>,
 ): ReadonlySet<string> {
@@ -59,12 +33,9 @@ export function contextKeysWithUpdates(
   );
 }
 
-/** How long a quiet or interrupted completion stays carried. */
 export const CONTEXT_CARRYOVER_LINGER_MS = 30_000;
-/** Completed entries kept per epoch, matching the desktop ledger bound. */
 const CONTEXT_CARRYOVER_COMPLETED_LIMIT = 200;
 
-/** One observable unit of work: a worktree row or a Work Entry chat. */
 export interface ContextActivityItem {
   readonly key: string;
   readonly context: WorkspaceContext;
@@ -72,11 +43,6 @@ export interface ContextActivityItem {
   readonly name: string;
   readonly active: boolean;
   readonly unread: boolean;
-  /**
-   * The leg that produced the row (`'cloud'` or `'remote-control'` on the
-   * portal). A snapshot is authoritative only for the legs it was built from,
-   * so an absent leg's carryover is left alone instead of looking vanished.
-   */
   readonly source?: string;
 }
 
@@ -90,13 +56,8 @@ interface CarryoverEntry {
 }
 
 export interface ContextCarryoverState {
-  /** The selected context this epoch started in; never tracked. */
   readonly context: WorkspaceContext;
   readonly entries: ReadonlyMap<string, CarryoverEntry>;
-  /**
-   * Last unread flag seen for each untracked foreign item, so only a new
-   * unread result registers and a pre-existing badge never does.
-   */
   readonly unreadSeen: ReadonlyMap<string, boolean>;
 }
 
@@ -131,11 +92,6 @@ function boundCompleted(entries: Map<string, CarryoverEntry>): void {
     entries.delete(key);
 }
 
-/**
- * Start a new epoch for a deliberate switch (or the first read): previous
- * carryover is discarded, foreign work already running is registered, and the
- * current unread flags become the baseline.
- */
 export function startContextCarryover(
   context: WorkspaceContext,
   items: readonly ContextActivityItem[],
@@ -159,11 +115,6 @@ export function startContextCarryover(
   return { context, entries, unreadSeen };
 }
 
-/**
- * Apply a newer snapshot within the current epoch. `authoritativeSources`
- * names the legs the snapshot fully represents; carryover from any other leg
- * is kept as it is until its own leg reports again. Omitted means every leg.
- */
 export function observeContextCarryover(
   state: ContextCarryoverState,
   items: readonly ContextActivityItem[],
@@ -183,11 +134,7 @@ export function observeContextCarryover(
   for (const [key, entry] of Array.from(entries)) {
     const item = present.get(key);
     if (item === undefined) {
-      // Only the leg that produced the row can say it is gone.
       if (!authoritative(entry.item)) continue;
-      // Work that vanished while running is interrupted. A finished unread
-      // result whose row is gone can never be read, so its dot goes too;
-      // a quiet completion keeps lingering until it expires.
       if (entry.state === 'active')
         entries.set(key, {
           ...entry,
@@ -208,7 +155,6 @@ export function observeContextCarryover(
       continue;
     }
     if (entry.state === 'completed-unread' && !item.unread) {
-      // Read elsewhere: the dot goes, and the badge is now the baseline.
       entries.delete(key);
       unreadSeen.set(key, false);
       continue;
@@ -219,8 +165,6 @@ export function observeContextCarryover(
       changedAt: entry.state === 'active' ? now : entry.changedAt,
       interrupted: false,
     });
-    // A quiet completion is read, so a later unread flag is a new result
-    // even after its linger has expired.
     if (!item.unread) unreadSeen.set(key, false);
   }
   for (const [key, item] of present) {
@@ -235,8 +179,6 @@ export function observeContextCarryover(
       unreadSeen.delete(key);
       continue;
     }
-    // A snapshot can miss a short run entirely; a fresh unread flag after the
-    // epoch is that run's result. First sight only records the baseline.
     if (item.unread && unreadSeen.get(key) === false) {
       entries.set(key, {
         item,
@@ -253,7 +195,6 @@ export function observeContextCarryover(
   return { context: state.context, entries, unreadSeen };
 }
 
-/** The carryover as `ForeignActivityProjection` groups, for {@link contextKeysWithUpdates}. */
 export function contextCarryoverProjection(
   state: ContextCarryoverState,
   now: number,
@@ -297,11 +238,6 @@ export function contextCarryoverProjection(
   return Array.from(groups.values());
 }
 
-/**
- * When the next lingering entry expires, so the host can re-render then.
- * Entries already expired at `now` are skipped: state keeps them until the
- * next snapshot, and they must not hide a later deadline.
- */
 export function contextCarryoverDeadline(
   state: ContextCarryoverState,
   now: number,
@@ -322,15 +258,9 @@ export type ContextActivitySnapshot = Pick<
 
 const PERSONAL: WorkspaceContext = { kind: 'personal' };
 
-/** The leg a portal row came from: the cloud, or the paired desktop. */
 export type ContextActivitySource = 'cloud' | 'remote-control';
 const REMOTE_CONTROL_SOURCE: ContextActivitySource = 'remote-control';
 
-/**
- * Cloud rows are stamped `backend: 'cloud'`; everything else in a portal
- * snapshot came through the paired desktop (`'remote-control'` or the
- * unstamped `'desktop'`).
- */
 export function activitySourceOf(
   backend: SnapshotWorkspace['backend'],
 ): ContextActivitySource {
@@ -343,11 +273,6 @@ function workspaceContext(owner: SnapshotWorkspace['owner']): WorkspaceContext {
     : { kind: 'organization', organizationId: owner.organizationId };
 }
 
-/**
- * The portal's operations: every worktree row (working when the shared row
- * would show it working) and every Work Entry chat, attributed to the context
- * that owns its workspace. Catalog placeholders are not workspaces.
- */
 export function contextActivityItemsFromSnapshot(
   snapshot: ContextActivitySnapshot,
 ): ContextActivityItem[] {
@@ -386,7 +311,6 @@ export function contextActivityItemsFromSnapshot(
     });
   }
   for (const chat of snapshot.standaloneChats) {
-    // A chat with no project is Personal, as the sidebar scopes it.
     const projectLocalId = chat.projectLocalId;
     const workspace =
       projectLocalId === undefined

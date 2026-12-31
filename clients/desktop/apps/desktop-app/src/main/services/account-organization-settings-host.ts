@@ -46,11 +46,6 @@ function isAiGatewaySettingsPageRead(
     : route.scope === 'organization' && route.subtab === 'ai-gateway';
 }
 
-/**
- * The web can change a gateway with no push to this desktop, so opening its
- * settings re-reads the account. Detached: the page's own data comes from the
- * server and must not wait on this refresh.
- */
 function refreshAccountInBackground(): void {
   void import('../ipc/settings')
     .then(({ reprobeAndApplyCanopyCloudEnforcedSettings }) =>
@@ -67,15 +62,12 @@ async function currentAccountId(): Promise<string | null> {
   }
 }
 
-/** The process-wide hosted settings service, created on first use. */
 export function getAccountOrganizationSettingsService(): AccountOrganizationSettingsService {
   service ??= createAccountOrganizationSettingsService<SettingsBridgeSession>({
     acquireSession: acquireSettingsBridgeSession,
     execute: async (session, name, input, options) => {
       if (isAiGatewaySettingsPageRead(name, input))
         refreshAccountInBackground();
-      // Gateway settings are gated by the web, which keeps a saved gateway
-      // reachable with the flag off; connect asks it before probing.
       if (
         name === 'account.settings.ai-gateway.connect' ||
         name === 'organization.settings.ai-gateway.connect'
@@ -108,7 +100,6 @@ export function getAccountOrganizationSettingsService(): AccountOrganizationSett
   return service;
 }
 
-/** Close every window subscription; the bridge lifecycle owns the sessions. */
 export function disposeAccountOrganizationSettingsService(): void {
   service?.dispose();
   service = undefined;

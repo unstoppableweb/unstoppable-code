@@ -22,11 +22,6 @@ export function shouldShowUiAutomationWindow(): boolean {
   );
 }
 
-/**
- * Hidden X11 native windows can stop supplying compositor frames. A hidden
- * Windows window draws about once a second, so the performance runner opts
- * its Windows launches into offscreen rendering as well.
- */
 export function getUiAutomationWindowWebPreferences(
   platform: NodeJS.Platform | null = hostOperatingSystem(),
   e2eBuild: boolean = isE2eBuild(),

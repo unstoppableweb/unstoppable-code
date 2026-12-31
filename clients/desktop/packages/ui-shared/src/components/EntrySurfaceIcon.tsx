@@ -7,12 +7,6 @@ import {
 } from '../lib/unified-plugin-entry';
 import { Tooltip } from '../primitives/Tooltip';
 
-/**
- * Where an entry runs, as a small icon after its name on Customize rows and
- * Browse cards. The tooltip names the location; restrictions belong in details. The
- * icon sits inside the row's or card's link, so it takes no focus of its own;
- * its label joins that link's accessible name.
- */
 export function EntrySurfaceIndicator({
   surface,
   testId,
@@ -20,7 +14,6 @@ export function EntrySurfaceIndicator({
 }: {
   readonly surface: UnifiedEntrySurface;
   readonly testId: string;
-  /** Replaces the surface wording, for a row that names where it is saved. */
   readonly label?: string;
 }): JSX.Element {
   const label = labelOverride ?? UNIFIED_ENTRY_SURFACE_LABELS[surface];

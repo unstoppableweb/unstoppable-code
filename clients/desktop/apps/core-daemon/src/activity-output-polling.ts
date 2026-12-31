@@ -15,10 +15,6 @@ export interface DaemonActivityOutputPollingOptions {
   readonly pollerOptions?: Partial<DaemonActivityOutputPollerOptions>;
 }
 
-/**
- * Composes `core.activity.outputPolling.{start,stop,events}` for core-daemon
- * (CAN-9912). Confines every poll open under this host's own temp folders.
- */
 export function createDaemonActivityOutputPollingModule(
   options: DaemonActivityOutputPollingOptions = {},
 ): RuntimeModule {

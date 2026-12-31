@@ -21,10 +21,6 @@ function isPromptSourcePart(part: unknown): boolean {
   return isRecordPart(part) && (part.kind ?? part.type) === 'prompt_source';
 }
 
-/**
- * A tool_result part that carries a visual, reduced to what renders it. The
- * visual stays its own part, so its duplicated output text is dropped.
- */
 function visualResultPart(part: unknown): Record<string, unknown> | undefined {
   if (!isRecordPart(part) || (part.kind ?? part.type) !== 'tool_result')
     return undefined;
@@ -48,24 +44,10 @@ function visualResultPart(part: unknown): Record<string, unknown> | undefined {
   };
 }
 
-/**
- * Fold standalone tool_result messages into their paired tool_use parts.
- *
- * Live-streamed turns deliver the tool call and its result as SEPARATE portal
- * messages (the result is keyed by its tool_use_id so delivery stays
- * idempotent). Rendering them raw shows the tool card with a perpetual
- * pending spinner plus a duplicate "Tool result" row — the desktop folds the
- * result into the call, and so does the persisted-snapshot path, so the live
- * path must match. Only consumed result parts are removed; unmatched results
- * stay visible. Result-only rows whose parts were all consumed are dropped,
- * including their legacy duplicated output text. A result with a visual stays
- * as a visual part; one without output pairs with nothing.
- */
 export function foldToolResultsIntoToolUses<
   T extends { parts?: unknown; text?: string; content?: string },
 >(inputMessages: readonly T[]): T[] {
   const visible = hideDelegationTransportParts(inputMessages);
-  // A merge can keep a result part beside the call it was already folded into.
   const alreadyFolded = foldedRemoteControlToolOccurrenceIds(
     visible.flatMap((message) => partsOf(message)),
   );
@@ -133,8 +115,6 @@ export function foldToolResultsIntoToolUses<
               ...(resultPart.outputLocator
                 ? { outputLocator: resultPart.outputLocator }
                 : {}),
-              // Structured receipts outlive the truncated output; the
-              // transcript validates them before rendering capability tiles.
               ...(result.agentArtifacts !== undefined
                 ? { agentArtifacts: result.agentArtifacts }
                 : {}),
@@ -143,11 +123,6 @@ export function foldToolResultsIntoToolUses<
         },
       ];
     });
-    // Result content now lives inside the paired tool_use card. Drop the
-    // standalone tool_result message even when it carries text — runtime
-    // tool-result events historically duplicated the result output into
-    // `content`, which rendered the raw result again as a response bubble.
-    // A user-role result row's prompt_source marker alone renders nothing.
     if (
       parts.length > 0 &&
       (nextParts.length === 0 ||

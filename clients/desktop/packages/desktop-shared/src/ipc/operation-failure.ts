@@ -13,7 +13,6 @@ import {
   type IpcOperationFailure,
 } from './app-error-rejection';
 
-/** Validates the semantics a preload lookup returns to its reader. */
 export const IpcOperationFailureSchema: z.ZodType<IpcOperationFailure> =
   z.strictObject({
     status: CanopyErrorKindSchema,
@@ -24,10 +23,6 @@ export const IpcOperationFailureSchema: z.ZodType<IpcOperationFailure> =
 
 const operationPayloadMarker = Symbol.for('canopy.ipcOperationPayload');
 
-/**
- * Attaches a typed outcome to the legacy rejection a compatibility adapter
- * rethrows, keeping that value's identity and enumerable fields.
- */
 export function markIpcOperationPayload<ErrorValue>(
   error: ErrorValue,
   payload: CanopyErrorPayload,
@@ -39,9 +34,7 @@ export function markIpcOperationPayload<ErrorValue>(
         enumerable: false,
         configurable: true,
       });
-  } catch {
-    // A frozen rejection still propagates unchanged.
-  }
+  } catch {}
   return error;
 }
 
@@ -56,14 +49,12 @@ function toOperationFailure(payload: CanopyErrorPayload): IpcOperationFailure {
     status: payload.kind,
     ...(payload.code === undefined ? {} : { code: payload.code }),
     retry: payload.retry,
-    // A claim this reader can't interpret is not evidence that nothing happened.
     ...(claim === undefined
       ? {}
       : { effects: claim === 'none' ? 'none' : 'unknown' }),
   };
 }
 
-/** Only a schema-valid payload counts; the outermost in the cause chain wins. */
 function readOperationPayload(thrown: unknown): CanopyErrorPayload | undefined {
   const visited = new Set<unknown>();
   let current = thrown;
@@ -88,10 +79,6 @@ export function readIpcOperationFailure(
   return payload && toOperationFailure(payload);
 }
 
-/**
- * The class, system code and frames a daemon kept of an unexpected failure.
- * Separate from the preload-facing failure shape; an invalid one is ignored.
- */
 export function readIpcOperationDiagnostic(
   thrown: unknown,
 ): CanopyErrorDiagnostic | undefined {

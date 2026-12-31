@@ -1,12 +1,13 @@
 import { realpath as realpathCallback } from 'node:fs';
-import { lstat, realpath, stat } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import { promisify } from 'node:util';
-import { basename } from 'node:path';
-import { app } from 'electron';
+import { basename, isAbsolute } from 'node:path';
+import { app, type BrowserWindow, type MessageBoxOptions } from 'electron';
+import { hostOperatingSystem } from '@canopy/core-platform/host-platform';
 import { decodeTranscriptLink } from '@canopy/core-runtime/node';
-import { isPathInside } from '@canopy/core-runtime/node/path-safety';
 import {
   CHAT_LINK_DOCUMENT_FILENAME,
+  hasHiddenCharacter,
   supportedAppLink,
   type ChatLinkDefaultAppRequest,
   type ChatLinkDefaultAppResult,
@@ -15,61 +16,85 @@ import { assertExternalFileOpenAllowed } from './external-file-open';
 import { getFileBrowserRoots } from './file-browser-roots';
 import { isPairedComputerId } from '@canopy/protocol/authority-qualified-id';
 import { webCoreLocalId } from '../../shared/web-core-scope';
+import { WorkflowChatScopeAccessError } from '../pipeline-editor/workflow-scope-access';
 import { logMainProcessError } from './main-process-logging';
 import { openExternalGuarded, openPathGuarded } from './open-external';
+import { isPathInside, isWindowsNetworkOrDevicePath } from './path-safety';
+import { isWritableScope } from './read-only-scope';
 import { validateId } from './validation';
 
 const MAX_HREF_LENGTH = 4096;
 
-// The native form resolves a Windows mapped drive to its network share.
 const realpathNative = promisify(realpathCallback.native);
 
-const MISSING: ChatLinkDefaultAppResult = { kind: 'missing' };
-const NOT_ALLOWED: ChatLinkDefaultAppResult = { kind: 'not-allowed' };
+const MISSING = { kind: 'missing' } satisfies ChatLinkDefaultAppResult;
+const NOT_ALLOWED = { kind: 'not-allowed' } satisfies ChatLinkDefaultAppResult;
 const FAILED: ChatLinkDefaultAppResult = { kind: 'failed' };
+
+type FolderTarget = {
+  readonly kind: 'folder';
+  readonly path: string;
+  readonly sourcePath: string;
+};
+
+type FileTarget = { readonly kind: 'document'; readonly path: string };
+
+interface FolderRevealNative {
+  readonly parentWindow: Pick<BrowserWindow, 'isDestroyed'>;
+  readonly confirmReveal: (
+    options: MessageBoxOptions,
+  ) => Promise<{ readonly response: number }>;
+  readonly revealItem: (path: string) => void;
+}
+
+const FILE_MANAGER_NAME = {
+  darwin: 'Finder',
+  win32: 'File Explorer',
+  linux: 'Files',
+};
 
 function isMissingFileError(error: unknown): boolean {
   return (
-    error instanceof Error &&
+    typeof error === 'object' &&
+    error !== null &&
     'code' in error &&
     (error.code === 'ENOENT' || error.code === 'ENOTDIR')
   );
 }
 
-/**
- * The real path of the document a chat link names, or why it can't open.
- * The link is decoded as transcript links are everywhere else (percent
- * encoding, `file:` URLs, no network or device paths), and only an absolute
- * path qualifies: a relative one belongs to the chat's folder, which the
- * in-app viewer already opens.
- */
-async function documentForLink(
-  href: string,
-): Promise<{ readonly path: string } | ChatLinkDefaultAppResult> {
-  const link = decodeTranscriptLink(href);
-  if (!link.ok || !link.absolute) return NOT_ALLOWED;
-  let real: string;
+async function classifyFileTarget(
+  request: ChatLinkDefaultAppRequest,
+): Promise<FolderTarget | FileTarget | typeof MISSING | typeof NOT_ALLOWED> {
+  const link = decodeTranscriptLink(request.href);
+  if (
+    !link.ok ||
+    !link.absolute ||
+    !isAbsolute(link.path) ||
+    isWindowsNetworkOrDevicePath(link.path)
+  )
+    return NOT_ALLOWED;
+
   try {
-    real = await realpathNative(link.path);
+    const path = await realpathNative(link.path);
+    if (isWindowsNetworkOrDevicePath(path)) return NOT_ALLOWED;
+    const target = await lstat(path);
+    if (target.isDirectory()) {
+      if (
+        hasHiddenCharacter(path) ||
+        !(await isOpenAllowedByScope(request, path))
+      )
+        return NOT_ALLOWED;
+      return { kind: 'folder', path, sourcePath: link.path };
+    }
+    if (!target.isFile() || !CHAT_LINK_DOCUMENT_FILENAME.test(basename(path)))
+      return NOT_ALLOWED;
+    return { kind: 'document', path };
   } catch (error) {
     if (isMissingFileError(error)) return MISSING;
     throw error;
   }
-  // A mapped drive or link can resolve to a network share; only this
-  // computer's own disks open.
-  if (/^[\\/]{2}/.test(real)) return NOT_ALLOWED;
-  // The file that opens decides, not the link's spelling: a `.md` link to a
-  // script or an app opens nothing.
-  if (!CHAT_LINK_DOCUMENT_FILENAME.test(basename(real))) return NOT_ALLOWED;
-  if (!(await stat(real)).isFile()) return NOT_ALLOWED;
-  return { path: real };
 }
 
-/**
- * Whether a real path is inside one of the chat's own folders. The in-app
- * viewer opens those; one it couldn't open there is not an outside
- * deliverable, so it never gets Open in default app.
- */
 async function isInsideChatFolder(
   request: ChatLinkDefaultAppRequest,
   real: string,
@@ -79,22 +104,21 @@ async function isInsideChatFolder(
     request.worktreeId,
   );
   const realRoots = await Promise.all(
-    roots.map((root) => realpath(root.absolutePath).catch(() => null)),
+    roots.map((root) =>
+      realpath(root.absolutePath).catch((error: unknown) => {
+        if (isMissingFileError(error)) return null;
+        throw error;
+      }),
+    ),
   );
   return realRoots.some((root) => root !== null && isPathInside(root, real));
 }
 
-/**
- * The file viewer's own checks for Open with default application: a
- * writable scope, an absolute path, and never workflow assistant storage.
- * They don't confine the file to the chat's roots, since a document outside
- * them is the point. Their refusals are policy, not failures, so they answer
- * not-allowed.
- */
 async function isOpenAllowedByScope(
   request: ChatLinkDefaultAppRequest,
   real: string,
 ): Promise<boolean> {
+  if (!isWritableScope(request.projectId)) return false;
   try {
     await assertExternalFileOpenAllowed({
       absolutePath: real,
@@ -102,23 +126,59 @@ async function isOpenAllowedByScope(
       worktreeId: request.worktreeId,
     });
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (error instanceof WorkflowChatScopeAccessError) return false;
+    throw error;
   }
 }
 
 async function openDocument(
   request: ChatLinkDefaultAppRequest,
+  path: string,
 ): Promise<ChatLinkDefaultAppResult> {
-  const document = await documentForLink(request.href);
-  if (!('path' in document)) return document;
-  if (await isInsideChatFolder(request, document.path)) return FAILED;
-  if (!(await isOpenAllowedByScope(request, document.path))) return NOT_ALLOWED;
+  if (await isInsideChatFolder(request, path)) return FAILED;
+  if (!(await isOpenAllowedByScope(request, path))) return NOT_ALLOWED;
   if (request.intent === 'check') return { kind: 'available' };
-  // Narrow the window between the check and the launch: the real path must
-  // still be a regular file, not a link swapped in since.
-  if (!(await lstat(document.path)).isFile()) return NOT_ALLOWED;
-  await openPathGuarded(document.path);
+  if (!(await lstat(path)).isFile()) return NOT_ALLOWED;
+  await openPathGuarded(path);
+  return { kind: 'opened' };
+}
+
+async function revealFolder(
+  request: ChatLinkDefaultAppRequest,
+  folder: FolderTarget,
+  native: FolderRevealNative | null,
+): Promise<ChatLinkDefaultAppResult> {
+  if (native === null || native.parentWindow.isDestroyed()) return FAILED;
+
+  const platform = hostOperatingSystem();
+  const fileManager = platform === null ? null : FILE_MANAGER_NAME[platform];
+  const showId = 1;
+  const { response } = await native.confirmReveal({
+    type: 'question',
+    message:
+      fileManager === null
+        ? 'Show this folder?'
+        : `Show this folder in ${fileManager}?`,
+    detail: `This will show the folder in its parent folder.\n\n${folder.path}`,
+    buttons: ['Cancel', `Show in ${fileManager ?? 'folder'}`],
+    cancelId: 0,
+    defaultId: showId,
+    noLink: true,
+  });
+  if (response !== showId) return { kind: 'cancelled' };
+
+  try {
+    if ((await realpathNative(folder.sourcePath)) !== folder.path)
+      return MISSING;
+    if (!(await lstat(folder.path)).isDirectory()) return MISSING;
+  } catch (error) {
+    if (isMissingFileError(error)) return MISSING;
+    throw error;
+  }
+  if (!(await isOpenAllowedByScope(request, folder.path))) return NOT_ALLOWED;
+  if (native.parentWindow.isDestroyed()) return FAILED;
+  native.revealItem(folder.path);
   return { kind: 'opened' };
 }
 
@@ -140,42 +200,53 @@ function parseRequest(request: unknown): ChatLinkDefaultAppRequest {
   const projectId: unknown = Reflect.get(request, 'projectId');
   const worktreeId: unknown = Reflect.get(request, 'worktreeId');
   const intent: unknown = Reflect.get(request, 'intent');
+  const expectedKind: unknown = Reflect.get(request, 'expectedKind');
   if (
     typeof href !== 'string' ||
     href.length === 0 ||
     href.length > MAX_HREF_LENGTH ||
     typeof projectId !== 'string' ||
     typeof worktreeId !== 'string' ||
-    (intent !== 'check' && intent !== 'open')
+    (intent !== 'check' && intent !== 'open') ||
+    (expectedKind !== undefined &&
+      (intent !== 'open' || expectedKind !== 'folder'))
   )
     throw new Error('Invalid chat link request');
-  validateId(projectId, 'projectId');
-  validateId(worktreeId, 'worktreeId');
-  return { href, projectId, worktreeId, intent };
+  return expectedKind === 'folder'
+    ? { href, projectId, worktreeId, intent: 'open', expectedKind }
+    : { href, projectId, worktreeId, intent };
 }
 
-/**
- * Checks, or opens, a chat link in this computer's default app (CAN-10318):
- * a document outside the chat's folder, or a supported app link such as
- * `obsidian://open`. Only a person's click in the chat sends `open`; agent
- * output alone never reaches this. Anything else answers why it can't open.
- */
 export async function openChatLinkInDefaultApp(
   rawRequest: unknown,
+  native: FolderRevealNative | null,
 ): Promise<ChatLinkDefaultAppResult> {
   const request = parseRequest(rawRequest);
-  // A paired computer's or a cloud task's links name files and apps
-  // somewhere else, so nothing opens here for them.
   if (
     isPairedComputerId(request.projectId) ||
     webCoreLocalId(request.worktreeId) !== null
   )
     return NOT_ALLOWED;
-  const appLink = supportedAppLink(request.href);
+  validateId(request.projectId, 'projectId');
+  validateId(request.worktreeId, 'worktreeId');
   try {
-    return appLink === null
-      ? await openDocument(request)
-      : await openAppLink(appLink, request.intent);
+    if (request.expectedKind === undefined) {
+      const appLink = supportedAppLink(request.href);
+      if (appLink !== null) return await openAppLink(appLink, request.intent);
+    }
+    const target = await classifyFileTarget(request);
+    switch (target.kind) {
+      case 'folder':
+        if (request.intent === 'check') return { kind: 'folder' };
+        if (request.expectedKind !== 'folder') return NOT_ALLOWED;
+        return await revealFolder(request, target, native);
+      case 'document':
+        if (request.expectedKind === 'folder') return NOT_ALLOWED;
+        return await openDocument(request, target.path);
+      case 'missing':
+      case 'not-allowed':
+        return target;
+    }
   } catch (error) {
     logMainProcessError('Failed to open a chat link in its default app', error);
     return FAILED;

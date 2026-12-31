@@ -7,6 +7,7 @@ import {
   ExecutionSecretStageError,
   executionSecretNotGrantedError,
   executionSecretRevokedError,
+  ExecutionSecretSourceUnavailableError,
   executionSecretUnavailableError,
   executionSecretUnsupportedError,
 } from './errors';
@@ -126,9 +127,16 @@ export class ExecutionSecretGrants implements ExecutionSecretSource {
       let reads: readonly ExecutionSecretRead[];
       try {
         reads = await this.options.reader.read(grant.bindings, signal);
-      } catch {
-        throw executionSecretUnavailableError('source_failed');
+      } catch (error) {
+        throw executionSecretUnavailableError(
+          'source_failed',
+          error instanceof ExecutionSecretSourceUnavailableError
+            ? error.repair
+            : undefined,
+        );
       }
+      if (reads.some((read) => read.status === 'notGranted'))
+        throw executionSecretNotGrantedError();
       if (reads.some((read) => read.status === 'unsupported'))
         throw executionSecretUnsupportedError();
       if (

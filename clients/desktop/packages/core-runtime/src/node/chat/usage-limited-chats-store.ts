@@ -1,5 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import {
+  constants,
+  copyFile,
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   APP_ADVISOR_PROJECT_ID,
@@ -15,21 +23,11 @@ import {
   type StorageHostPlatform,
   type StorageOwnershipRow,
 } from '../../storage';
+import { damagedCopyPath, pruneDamagedCopies } from '../damaged-copies';
 import {
   worktreeIdForSavedReference,
   worktreeSavedReferences,
 } from '../w5/worktree-storage-keys';
-
-/*
- * The usage-limited chats registry (CAN-9909), moved from Electron main's
- * lib/usage-limited-chats-registry.ts. Core-daemon composes it over its data
- * root and is the single writer of `<data>/usage-limited-chats.json`
- * (`usage_limited_chats`) and of the two resume authorization side files
- * beside it (`usage_limit_resume_authorizations`) on macOS, Linux and
- * Windows. Every write checks its row as the daemon first, so a host whose
- * compiled rows do not name the daemon refuses with nothing written. The
- * files keep their version 1 shapes, so an existing registry reads as is.
- */
 
 export interface UsageLimitTarget {
   projectId: string;
@@ -37,7 +35,6 @@ export interface UsageLimitTarget {
   chatId: string;
 }
 
-/** Recorded as given; only the first four are read back (normalizeUsageLimitEntry). */
 export type UsageLimitProvider =
   | 'claude'
   | 'codex'
@@ -68,7 +65,6 @@ export interface UsageLimitEntry extends UsageLimitTarget {
   workspaceType?: 'single-repo' | 'multi-repo' | 'cowork';
 }
 
-/** An interrupted chat; `turnStartedAt` is never stored. */
 export type InterruptedUsageLimitEntry = UsageLimitEntry & {
   turnStartedAt?: number;
 };
@@ -81,6 +77,12 @@ export interface UsageLimitInterruption {
 export interface ClearUsageLimitOptions {
   readonly onlyIfDetectedBefore?: number;
   readonly onlyIfDetectedAt?: number;
+  readonly onlyShutdownMessage?: string;
+  readonly notInterrupting?: string;
+}
+
+export interface RecordUsageLimitOptions {
+  readonly repairDamagedList?: boolean;
 }
 
 export const USAGE_LIMITED_CHATS_FILE = 'usage-limited-chats.json';
@@ -91,18 +93,19 @@ const MAX_CODEX_AUTHENTICATION_RESUME_CLAIMS = 128;
 
 export interface UsageLimitedChatsStoreOptions {
   readonly dataRoot: string;
-  /** Decides a row scoped by platform, and Windows rename retries. */
   readonly platform: StorageHostPlatform;
-  /** Tests only: the compiled storage rows otherwise. */
   readonly rows?: readonly StorageOwnershipRow[];
 }
 
 export interface UsageLimitedChatsStore {
-  /** Live worktree IDs; a strict read rejects an unreadable registry. */
   list(strict: boolean): Promise<UsageLimitEntry[]>;
-  record(entry: UsageLimitEntry): Promise<void>;
+  record(
+    entry: UsageLimitEntry,
+    options?: RecordUsageLimitOptions,
+  ): Promise<void>;
   recordInterrupted(
     entries: readonly InterruptedUsageLimitEntry[],
+    options?: RecordUsageLimitOptions,
   ): Promise<void>;
   claimAutoArm(
     target: UsageLimitTarget,
@@ -157,6 +160,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isMissing(error: unknown): boolean {
   return isRecord(error) && error.code === 'ENOENT';
+}
+
+function isDamaged(error: unknown): boolean {
+  return isRecord(error) && error.name === 'SyntaxError';
 }
 
 function hasWorktreeChatIdentity(target: UsageLimitTarget): boolean {
@@ -275,10 +282,6 @@ export function normalizeUsageLimitEntry(
   };
 }
 
-/**
- * A later shutdown record for a stored shutdown entry's chat that knows a
- * turn other than the entry's own.
- */
 function laterShutdownTurn(
   existing: UsageLimitEntry,
   incoming: InterruptedUsageLimitEntry[],
@@ -350,7 +353,6 @@ interface CodexAuthenticationResumeClaim {
   claimedAt: number;
 }
 
-/** One serialized lane: a failed step never stops the next one. */
 function lane(): <T>(operation: () => Promise<T>) => Promise<T> {
   let tail: Promise<unknown> = Promise.resolve();
   return <T>(operation: () => Promise<T>): Promise<T> => {
@@ -371,11 +373,8 @@ export function createUsageLimitedChatsStore(
   const grantsLane = lane();
   const claimsLane = lane();
 
-  /** Replaces one file; its caller has checked the file's row first. */
   async function install(path: string, value: unknown): Promise<void> {
     await mkdir(dirname(path), { recursive: true });
-    // A complete sibling file renamed into place: a reader sees the old file
-    // or the new one, never a partial one (CAN-10174 rule D).
     const temp = join(
       dirname(path),
       `.usage-limited-chats.${randomUUID()}.tmp`,
@@ -409,7 +408,6 @@ export function createUsageLimitedChatsStore(
     }
   }
 
-  /** The resume grants and claims side files' row, checked before each replace. */
   async function installAuthorization(
     path: string,
     value: unknown,
@@ -426,7 +424,14 @@ export function createUsageLimitedChatsStore(
   async function readStored(strict: boolean): Promise<UsageLimitEntry[]> {
     try {
       const parsed: unknown = JSON.parse(await readFile(registryPath, 'utf8'));
-      if (!isRecord(parsed) || !Array.isArray(parsed.entries)) return [];
+      if (
+        isRecord(parsed) &&
+        typeof parsed.version === 'number' &&
+        parsed.version > 1
+      )
+        throw new Error('The saved list needs a newer app version.');
+      if (!isRecord(parsed) || !Array.isArray(parsed.entries))
+        throw new SyntaxError('The saved list has no entries.');
       return parsed.entries
         .map(normalizeUsageLimitEntry)
         .filter((entry): entry is UsageLimitEntry => entry !== null);
@@ -436,26 +441,37 @@ export function createUsageLimitedChatsStore(
     }
   }
 
-  /**
-   * Read, change and replace the registry inside its lane. A strict change
-   * refuses to replace a registry it could not read.
-   */
   function mutate(
     change: (entries: UsageLimitEntry[]) => UsageLimitEntry[],
-    strict: boolean,
+    recordOptions?: RecordUsageLimitOptions,
   ): Promise<void> {
     return registryLane(async () => {
-      const current = await readStored(strict);
+      let damaged = false;
+      let current: UsageLimitEntry[] = [];
+      try {
+        current = await readStored(true);
+      } catch (error) {
+        if (!recordOptions?.repairDamagedList || !isDamaged(error)) throw error;
+        damaged = true;
+      }
       assertStorageWriteAllowed(
         'usage_limited_chats',
         'daemon',
         rows,
         options.platform,
       );
+      if (damaged) {
+        await copyFile(
+          registryPath,
+          damagedCopyPath(registryPath),
+          constants.COPYFILE_EXCL,
+        );
+      }
       await install(registryPath, {
         version: 1,
         entries: change(current),
       });
+      if (damaged) await pruneDamagedCopies(registryPath);
     });
   }
 
@@ -501,10 +517,9 @@ export function createUsageLimitedChatsStore(
       }));
     },
 
-    async record(entry) {
+    async record(entry, recordOptions) {
       const current = { ...entry, worktreeId: currentWorktreeId(entry) };
       await mutate((entries) => {
-        // The same interruption recorded again keeps its claim (rule B).
         const claim = entries.find((stored) =>
           sameInterruption(stored, current, {
             detectedAt: current.detectedAt,
@@ -517,10 +532,10 @@ export function createUsageLimitedChatsStore(
             ? current
             : { ...current, usageResumeAutoArmedAt: claim },
         ];
-      }, false);
+      }, recordOptions);
     },
 
-    async recordInterrupted(entries) {
+    async recordInterrupted(entries, recordOptions) {
       const currentEntries = entries.map((entry) => ({
         ...entry,
         worktreeId: currentWorktreeId(entry),
@@ -568,41 +583,37 @@ export function createUsageLimitedChatsStore(
             )
             .map(storedEntry),
         ];
-      }, true);
+      }, recordOptions);
     },
 
     async claimAutoArm(target, interruption, armedAt) {
       let claimed = false;
-      await mutate(
-        (entries) =>
-          entries.map((entry) => {
-            if (
-              !sameInterruption(entry, target, interruption) ||
-              entry.usageResumeAutoArmedAt !== undefined
-            )
-              return entry;
-            claimed = true;
-            return { ...entry, usageResumeAutoArmedAt: armedAt };
-          }),
-        true,
+      await mutate((entries) =>
+        entries.map((entry) => {
+          if (
+            !sameInterruption(entry, target, interruption) ||
+            entry.usageResumeAutoArmedAt !== undefined
+          )
+            return entry;
+          claimed = true;
+          return { ...entry, usageResumeAutoArmedAt: armedAt };
+        }),
       );
       return claimed;
     },
 
     async releaseAutoArm(target, interruption) {
-      await mutate(
-        (entries) =>
-          entries.map((entry) => {
-            if (
-              !sameInterruption(entry, target, interruption) ||
-              entry.usageResumeAutoArmedAt === undefined
-            )
-              return entry;
-            const released = { ...entry };
-            delete released.usageResumeAutoArmedAt;
-            return released;
-          }),
-        true,
+      await mutate((entries) =>
+        entries.map((entry) => {
+          if (
+            !sameInterruption(entry, target, interruption) ||
+            entry.usageResumeAutoArmedAt === undefined
+          )
+            return entry;
+          const released = { ...entry };
+          delete released.usageResumeAutoArmedAt;
+          return released;
+        }),
       );
     },
 
@@ -612,16 +623,14 @@ export function createUsageLimitedChatsStore(
         for (const reference of targetReferences(target))
           dismissed.add(`${targetKey(reference)}:${interruptionId}`);
       if (!dismissed.size) return;
-      await mutate(
-        (entries) =>
-          entries.map((entry) =>
-            targetReferences(entry)
-              .map(targetKey)
-              .some((key) => dismissed.has(`${key}:${entry.detectedAt}`))
-              ? { ...entry, accountProxyAutoResumeSuppressed: true }
-              : entry,
-          ),
-        true,
+      await mutate((entries) =>
+        entries.map((entry) =>
+          targetReferences(entry)
+            .map(targetKey)
+            .some((key) => dismissed.has(`${key}:${entry.detectedAt}`))
+            ? { ...entry, accountProxyAutoResumeSuppressed: true }
+            : entry,
+        ),
       );
     },
 
@@ -629,35 +638,41 @@ export function createUsageLimitedChatsStore(
       const cutoff = clearOptions?.onlyIfDetectedBefore;
       const exact = clearOptions?.onlyIfDetectedAt;
       let preservedNewerRecord = false;
-      await mutate(
-        (entries) =>
-          entries.filter((entry) => {
-            if (!sameTarget(entry, target)) return true;
-            if (exact !== undefined) {
-              const keep = entry.detectedAt !== exact;
-              if (keep) preservedNewerRecord = true;
-              return keep;
-            }
-            // `>=`: a record in the dispatch's own millisecond is kept, the
-            // safe side of that ambiguity.
-            const keep = cutoff !== undefined && entry.detectedAt >= cutoff;
+      await mutate((entries) =>
+        entries.filter((entry) => {
+          if (!sameTarget(entry, target)) return true;
+          if (
+            clearOptions?.onlyShutdownMessage !== undefined &&
+            (entry.resumeReason !== 'app_shutdown' ||
+              entry.interruptedUserMessageId !==
+                clearOptions.onlyShutdownMessage)
+          )
+            return true;
+          if (
+            clearOptions?.notInterrupting !== undefined &&
+            entry.interruptedUserMessageId === clearOptions.notInterrupting
+          )
+            return true;
+          if (exact !== undefined) {
+            const keep = entry.detectedAt !== exact;
             if (keep) preservedNewerRecord = true;
             return keep;
-          }),
-        false,
+          }
+          const keep = cutoff !== undefined && entry.detectedAt >= cutoff;
+          if (keep) preservedNewerRecord = true;
+          return keep;
+        }),
       );
       return { preservedNewerRecord };
     },
 
     async clearAuthentication(target, attemptId) {
-      await mutate(
-        (entries) =>
-          entries.filter(
-            (entry) =>
-              !sameTarget(entry, target) ||
-              entry.authenticationAttemptId !== attemptId,
-          ),
-        true,
+      await mutate((entries) =>
+        entries.filter(
+          (entry) =>
+            !sameTarget(entry, target) ||
+            entry.authenticationAttemptId !== attemptId,
+        ),
       );
     },
 

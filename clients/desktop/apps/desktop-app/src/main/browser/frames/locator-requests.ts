@@ -12,13 +12,6 @@ import {
 } from './locators';
 import type { BrowserPageModel, PageModelFrame } from './model-types';
 
-/**
- * Agent locator requests over the model, with the top-level semantics of
- * the deleted preload's `resolveLocatorMatches`: `target` is its action
- * resolution (`allMatches: false`), `wait` its `wait-for-probe`
- * (`allMatches: true`, `rejectInvalidCss: true`). Evaluation itself is `evaluateLocator`'s, so
- * frames, shadow roots and frame locators work in both.
- */
 export type LocatorMode = 'target' | 'wait';
 
 export class LocatorRequestError extends Error {
@@ -45,12 +38,6 @@ function invalidCss(locator: string): LocatorRequestError {
   );
 }
 
-/**
- * The frames a `frame` field selects: a `frameRef` of a frame in the model
- * whose document is still current, or a CSS selector for iframe elements
- * (as `page.frameLocator(css)`). Undefined when it selects none: unknown,
- * stale, omitted from the model, or an unparsable selector.
- */
 export async function resolveFrameScope(
   model: BrowserPageModel,
   deps: LocatorEvaluationDeps,
@@ -86,18 +73,12 @@ export async function resolveFrameScope(
   }
 }
 
-/** The locator a chain of `frameLocator(...)` calls ends in. */
 function innermost(parsed: ParsedLocator): ParsedLocator {
   let current = parsed;
   while (current.kind === 'frame') current = current.inner;
   return current;
 }
 
-/**
- * The preload's single-match rule for alt text and labels, kept within one
- * frame: the first match of each frame, so matches in several frames stay
- * several and the caller reports them as ambiguous.
- */
 function firstPerFrame(matches: NodeIdentity[]): NodeIdentity[] {
   const seen = new Set<string>();
   const firsts: NodeIdentity[] = [];
@@ -110,17 +91,6 @@ function firstPerFrame(matches: NodeIdentity[]): NodeIdentity[] {
   return firsts;
 }
 
-/**
- * Matches a locator string in `frames`, in model order, for existence:
- * CSS also matches elements under a secret select. In `target` mode,
- * alt-text and label locators give the first match of each frame, as the
- * preload's single-match path does within its one document; the caller
- * decides ambiguity. Every CSS selector, nested ones included, is parsed
- * strictly: an unparsable one throws `LocatorRequestError` in `wait` mode
- * and, in `target` mode, falls back to a test id it names, is unsupported
- * for `page.` forms and when nested in a frame locator, and is otherwise
- * invalid CSS: a silent miss read as "not found" sends agents to re-snapshot.
- */
 export async function matchLocator(
   model: BrowserPageModel,
   deps: LocatorEvaluationDeps,
@@ -156,7 +126,6 @@ export async function matchLocator(
         `Invalid CSS locator ${JSON.stringify(trimmed)}: a selector could not be parsed.`,
       );
     }
-    // As the preload, an unparsable selector falls back to its test id.
     if (parsed.testIdFallback !== undefined) {
       return evaluateLocator(
         model,

@@ -91,16 +91,6 @@ export function findPdfSearchMatches(
   return matches;
 }
 
-export function nextPdfSearchMatchIndex(
-  currentIndex: number,
-  matchCount: number,
-  direction: 1 | -1,
-): number {
-  if (matchCount === 0) return -1;
-  if (currentIndex < 0) return direction === 1 ? 0 : matchCount - 1;
-  return (currentIndex + direction + matchCount) % matchCount;
-}
-
 function defaultYieldBetweenPages(): Promise<void> {
   if (typeof requestIdleCallback === 'function') {
     return new Promise((resolve) => {

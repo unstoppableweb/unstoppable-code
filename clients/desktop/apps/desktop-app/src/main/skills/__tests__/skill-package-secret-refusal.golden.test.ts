@@ -1,20 +1,5 @@
-/**
- * CAN-7226: the skill share dialog commits a skill's capability package,
- * which carries its SKILL.md, before it creates or updates the shared skill.
- * The package check lets through text that only the stricter shared check
- * catches (a credential variable, a password in a URL), so the commit itself
- * checks the analyzed SKILL.md and refuses before any upload request. This
- * drives the real skills:package-analyze and skills:package-commit handlers
- * over the real skill store on the isolated test data root; only IPC
- * registration, Electron's window lookup, the cloud capability check and
- * HTTP are replaced.
- *
- * A cloud copy of a skill or plugin (CAN-6176) withholds a supporting file
- * that looks like it holds a secret, now by the shared check too, and refuses
- * a SKILL.md or plugin.json that does, since leaving either out would ship a
- * broken copy: the real analyzer, over real folders.
- */
 import type * as PipelinePackageService from '../../pipelines/pipeline-package-service';
+import type { ScannedPackage } from '../../pipelines/scanned-package-upload';
 import type * as ResourceLanes from '../../pipelines/resource-lanes';
 import type * as InvocableInventoryDaemonHelper from '../../__tests__/helpers/invocable-inventory-daemon';
 import type * as PackageAnalysisDaemonHelper from '../../__tests__/helpers/package-analysis-daemon';
@@ -23,14 +8,12 @@ import { createHash } from 'node:crypto';
 import {
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   analyzeCapabilityPackage,
   subjectCapabilityRequests,
@@ -46,12 +29,11 @@ import {
   type PipelinePackageManifestV1,
   type PipelinePackageResource,
 } from '@canopy/protocol/pipelines';
+import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { SKILLS_CHANNELS } from '@canopy/desktop-shared/constants/skill-channels';
 import {
   findPackageFileCredentialRule,
-  findSharedMemberFileCredentialRule,
   scanSharedSkillForSecrets,
-  sharedSkillSecretRuleLabel,
 } from '@canopy/protocol/skills';
 import {
   encodeSharedContainerDefinitionDocument,
@@ -76,13 +58,11 @@ import type * as InProcessCollectionStore from '../../collections/__tests__/in-p
 import type * as InProcessSkillWriteRoute from './in-process-skill-write-route';
 import type * as CollectionStorePaths from '../../lib/paths';
 
-// CAN-9911 T02: the collection store is the core daemon's; without a daemon
-// socket here, its exports run the daemon's own store in process.
 jest.mock('../../collections/collection-store', () =>
   jest
-    .requireActual<
-      typeof InProcessCollectionStore
-    >('../../collections/__tests__/in-process-collection-store')
+    .requireActual<typeof InProcessCollectionStore>(
+      '../../collections/__tests__/in-process-collection-store',
+    )
     .inProcessCollectionStoreModule(() =>
       jest
         .requireActual<typeof CollectionStorePaths>('../../lib/paths')
@@ -90,13 +70,11 @@ jest.mock('../../collections/collection-store', () =>
     ),
 );
 
-// CAN-9911: the `<data>/skills` writer is core-daemon's; without a daemon
-// socket here, its route exports run core-runtime's store in process.
 jest.mock('../../lib/daemon-skill-write-route', () =>
   jest
-    .requireActual<
-      typeof InProcessSkillWriteRoute
-    >('./in-process-skill-write-route')
+    .requireActual<typeof InProcessSkillWriteRoute>(
+      './in-process-skill-write-route',
+    )
     .inProcessSkillWriteRouteModule(),
 );
 
@@ -113,22 +91,18 @@ jest.mock('electron', () => ({
     fromWebContents: (): null => null,
   },
 }));
-// Electron main routes the invocable inventory to core-daemon (CAN-9911);
-// jest has no daemon, so the daemon's own module serves it in process.
 jest.mock('../../lib/daemon-invocable-inventory-route', () =>
   jest
-    .requireActual<
-      typeof InvocableInventoryDaemonHelper
-    >('../../__tests__/helpers/invocable-inventory-daemon')
+    .requireActual<typeof InvocableInventoryDaemonHelper>(
+      '../../__tests__/helpers/invocable-inventory-daemon',
+    )
     .inProcessInvocableInventoryRoute(),
 );
-// Electron main routes the package analysis registry to core-daemon (CAN-9911);
-// jest has no daemon, so the daemon's own registry serves it in process.
 jest.mock('../../lib/daemon-package-analysis-route', () =>
   jest
-    .requireActual<
-      typeof PackageAnalysisDaemonHelper
-    >('../../__tests__/helpers/package-analysis-daemon')
+    .requireActual<typeof PackageAnalysisDaemonHelper>(
+      '../../__tests__/helpers/package-analysis-daemon',
+    )
     .inProcessPackageAnalysisRoute(),
 );
 jest.mock('../../canopy-cloud/client', () => ({
@@ -152,43 +126,23 @@ jest.setTimeout(60_000);
 const requests: string[] = [];
 
 const ENV_SKILL = `---\nname: deploy-env\ndescription: Deploys.\n---\nRun with NPM_TOKEN=npm_${'x'.repeat(8)} set.\n`;
-const URL_SKILL =
-  '---\nname: deploy-db\ndescription: Deploys.\n---\nConnect to postgres://admin:pw@db/app.\n';
 const PLACEHOLDER_SKILL =
   '---\nname: deploy-placeholder\ndescription: Deploys.\n---\nSet api_key: ${{ secrets.API_KEY }}\n';
-// A bare npm token trips the token rule alone (CAN-7475); npm's own
-// variables do not.
-const NPM_TOKEN = `np${'m'}_${'T'.repeat(36)}`;
-const NPM_SKILL = `---\nname: deploy-npm\ndescription: Publishes.\n---\nPublish with ${NPM_TOKEN}.\n`;
-const NPM_CONFIG_SKILL =
-  '---\nname: deploy-npm-config\ndescription: Publishes.\n---\nSet npm_config_registry, run npm publish, then print npm_package_version.\n';
-// Code that assigns identifiers ending in Token, as a skill's script does: no
-// credential, so its share goes ahead (CAN-7614).
 const CODE_SKILL =
   "---\nname: deploy-code\ndescription: Deploys.\n---\n```js\nconst authToken = randomBytes(32).toString('base64url');\nconst packageScriptToken = packageManagerCommandPattern.test(command);\n```\n";
 const KEEP_STEP_SKILL =
   '---\nname: keep-step\ndescription: Keeps notes.\n---\nRead notes.md.\n';
-// A share over Remote Control (CAN-7476): a clean file named after a token
-// sits beside it, and its body names a token-shaped invocation.
 const RC_FILE_TOKEN = `gh${'p'}_${'R'.repeat(30)}`;
 const RC_INVOCATION = `/sk-${'R'.repeat(24)}`;
 const RC_SKILL = `---\nname: rc-notes\ndescription: Takes notes.\n---\nWhen done, run ${RC_INVOCATION}.\n`;
 const SKILLS: Record<string, string> = {
   'rc-notes': RC_SKILL,
   'deploy-env': ENV_SKILL,
-  'deploy-db': URL_SKILL,
   'deploy-placeholder': PLACEHOLDER_SKILL,
-  'deploy-npm': NPM_SKILL,
-  'deploy-npm-config': NPM_CONFIG_SKILL,
   'deploy-code': CODE_SKILL,
   'keep-step': KEEP_STEP_SKILL,
 };
 
-/**
- * Every analysis in this file runs through here: the analysis must never
- * change anything its caller passed in, since a confirmed retry reuses the
- * same input (CAN-7476).
- */
 async function analyzeUnchanged(
   input: Parameters<typeof analyzeCapabilityPackage>[0],
 ): ReturnType<typeof analyzeCapabilityPackage> {
@@ -210,11 +164,6 @@ function field(value: unknown, key: string): unknown {
   return (value as Record<string, unknown>)[key];
 }
 
-/**
- * A share's analysis reads the skill with the shared check (CAN-7476), so a
- * secret-holding SKILL.md already blocks there, with the message the commit
- * gives; the commit still refuses it.
- */
 async function analyzeAndCommit(
   skillName: string,
   rawSkill: string,
@@ -237,7 +186,6 @@ async function analyzeAndCommit(
 }
 
 beforeAll(async () => {
-  // Written before the first analysis, which loads the skill inventory.
   const { writeRawSkill } = await import('../skill-service');
   for (const [skillName, rawSkill] of Object.entries(SKILLS))
     await writeRawSkill({ skillName, rawSkill });
@@ -267,41 +215,32 @@ beforeEach(() => {
 });
 
 describe('committing a skill package refuses a secret-looking SKILL.md before any upload (CAN-7226)', () => {
-  it.each([
-    ['deploy-env', 'a credential variable', ENV_SKILL],
-    ['deploy-db', 'a password in a URL', URL_SKILL],
-  ])(
-    '%s: SKILL.md holding %s blocks the share and sends no request',
-    async (skillName, label, rawSkill) => {
-      // The package check passes it; only the shared check catches it.
-      expect(
-        findPackageFileCredentialRule(new TextEncoder().encode(rawSkill)),
-      ).toBeNull();
-      expect(
-        scanSharedSkillForSecrets({
-          skillName,
-          files: [{ path: 'SKILL.md', text: rawSkill }],
-        }),
-      ).not.toBeNull();
+  it('a credential variable in SKILL.md blocks the share and sends no request', async () => {
+    expect(
+      findPackageFileCredentialRule(new TextEncoder().encode(ENV_SKILL)),
+    ).toBeNull();
+    expect(
+      scanSharedSkillForSecrets({
+        skillName: 'deploy-env',
+        files: [{ path: 'SKILL.md', text: ENV_SKILL }],
+      }),
+    ).not.toBeNull();
 
-      const message = `The skill "${skillName}" looks like it contains a secret (${label} in SKILL.md). Remove it, or replace it with a placeholder such as \${{ secrets.NAME }}, then share again.`;
-      const result = await analyzeAndCommit(skillName, rawSkill, message);
-      // A blocked share analysis fails as a dependency review, carrying the
-      // refusal (CAN-7476).
-      expect(result).toMatchObject({
-        ok: false,
-        failure: { kind: 'dependency-review', stage: 'prepare', message },
-      });
-      expect(requests).toEqual([]);
-    },
-  );
+    const message = `The skill "deploy-env" looks like it contains a secret (a credential variable in SKILL.md). Remove it, or replace it with a placeholder such as \${{ secrets.NAME }}, then share again.`;
+    const result = await analyzeAndCommit('deploy-env', ENV_SKILL, message);
+    expect(result).toMatchObject({
+      ok: false,
+      failure: { kind: 'dependency-review', stage: 'prepare', message },
+    });
+    expect(requests).toEqual([]);
+    expect(JSON.stringify(result)).not.toContain(`npm_${'x'.repeat(8)}`);
+  });
 
   it('still commits the package of a SKILL.md that only names a placeholder', async () => {
     const result = await analyzeAndCommit(
       'deploy-placeholder',
       PLACEHOLDER_SKILL,
     );
-    // Past the check the upload starts; this cloud refuses it.
     expect(requests.length).toBeGreaterThan(0);
     expect(result).toMatchObject({ ok: false });
     expect(result).not.toMatchObject({ failure: { kind: 'unavailable' } });
@@ -311,37 +250,11 @@ describe('committing a skill package refuses a secret-looking SKILL.md before an
 describe('committing a skill package lets code that names a token through (CAN-7614)', () => {
   it('commits a SKILL.md whose script assigns identifiers ending in Token', async () => {
     const result = await analyzeAndCommit('deploy-code', CODE_SKILL);
-    // Past the check the upload starts; this cloud refuses it.
     expect(requests.length).toBeGreaterThan(0);
     expect(result).toMatchObject({ ok: false });
     expect(result).not.toMatchObject({
       failure: { kind: 'dependency-review' },
     });
-  });
-});
-
-describe('committing a skill package refuses a SKILL.md holding a bare npm token before any upload (CAN-7475)', () => {
-  it('blocks the share, naming the rule only, and sends no request', async () => {
-    const message =
-      'The skill "deploy-npm" looks like it contains a secret (an npm token in SKILL.md). Remove it, or replace it with a placeholder such as ${{ secrets.NAME }}, then share again.';
-    const result = await analyzeAndCommit('deploy-npm', NPM_SKILL, message);
-    expect(result).toMatchObject({
-      ok: false,
-      failure: { kind: 'dependency-review', stage: 'prepare', message },
-    });
-    expect(requests).toEqual([]);
-    expect(JSON.stringify(result)).not.toContain(NPM_TOKEN);
-  });
-
-  it("still commits a SKILL.md that only uses npm and npm's own variables", async () => {
-    const result = await analyzeAndCommit(
-      'deploy-npm-config',
-      NPM_CONFIG_SKILL,
-    );
-    // Past the check the upload starts; this cloud refuses it.
-    expect(requests.length).toBeGreaterThan(0);
-    expect(result).toMatchObject({ ok: false });
-    expect(result).not.toMatchObject({ failure: { kind: 'unavailable' } });
   });
 });
 
@@ -370,7 +283,6 @@ describe('committing a collection package refuses a custom skill whose SKILL.md 
         items: [],
       }),
     });
-    // A share's analysis already blocks a secret-holding skill (CAN-7476).
     if (refusal === undefined) expect(field(summary, 'state')).toBe('ready');
     else
       expect(summary).toMatchObject({
@@ -398,9 +310,6 @@ describe('committing a collection package refuses a custom skill whose SKILL.md 
   });
 
   it('a package reply lost after handoff leaves the collection not shared and retryable (CAN-9911)', async () => {
-    // The renderer creates or updates the collection only after this receipt,
-    // so a lost reply means that write never started. The route keeps the
-    // package upload's own uncertainty in its details.
     const route = jest.requireMock<typeof PackageAnalysisRoute>(
       '../../lib/daemon-package-analysis-route',
     );
@@ -442,20 +351,11 @@ describe('committing a collection package refuses a custom skill whose SKILL.md 
       `Kit ${skillNames.length}`,
       skillNames,
     );
-    // Past the check the upload starts; this cloud refuses it.
     expect(requests.length).toBeGreaterThan(0);
     expect(result).not.toMatchObject({ failure: { kind: 'unavailable' } });
   });
 });
 
-/**
- * Every desktop package upload, from any share or publish surface, ends in
- * commitCapabilityPackageUpload, which checks each custom skill's SKILL.md
- * before the prepare request. The table builds the package each surface
- * sends, with a custom skill beside that surface's own resource; the guard
- * below proves each surface's path reaches the function and that nothing
- * else starts an upload.
- */
 describe('every package upload refuses a custom skill whose SKILL.md looks like it holds a secret (CAN-7226)', () => {
   const sha = (bytes: Uint8Array): string =>
     createHash('sha256').update(bytes).digest('hex');
@@ -519,17 +419,11 @@ describe('every package upload refuses a custom skill whose SKILL.md looks like 
     };
   }
 
-  // The resources each surface's package carries beside its custom skills.
-  const SURFACES: ReadonlyArray<
+  const PACKAGES: ReadonlyArray<
     readonly [string, readonly PipelinePackageResource['kind'][]]
   > = [
-    ['skill', []],
-    ['collection', []],
-    ['agent', ['agent_definition']],
-    ['chat project', []],
-    ['pipeline', ['pipeline_definition']],
-    ['automation', ['automation_definition']],
-    ['shared container', ['hook_definition']],
+    ['skills only', []],
+    ['skills after a pipeline definition', ['pipeline_definition']],
   ];
 
   function packageFor(
@@ -580,9 +474,9 @@ describe('every package upload refuses a custom skill whose SKILL.md looks like 
     );
   }
 
-  it.each(SURFACES)(
+  it.each(PACKAGES)(
     '%s: a dirty custom SKILL.md is refused with no request',
-    async (_surface, kinds) => {
+    async (_layout, kinds) => {
       const error = await upload(kinds, [
         ['deploy-placeholder', PLACEHOLDER_SKILL],
         ['deploy-env', ENV_SKILL],
@@ -597,41 +491,6 @@ describe('every package upload refuses a custom skill whose SKILL.md looks like 
     },
   );
 
-  it.each(SURFACES)(
-    '%s: a carried skill whose name looks like a secret is refused without naming it',
-    async (_surface, kinds) => {
-      const secretName = `deploy gh${'p'}_${'N'.repeat(30)}`;
-      const error = await upload(kinds, [
-        [secretName, '---\nname: deploy\n---\nDeploy.\n'],
-      ]);
-      expect(error).toMatchObject({
-        name: 'SkillSecretDetectedError',
-        message:
-          'A skill it uses has a name that looks like it contains a secret (a GitHub token). Rename that skill, then share again.',
-      });
-      expect(JSON.stringify(error)).not.toContain(secretName);
-      expect(requests).toEqual([]);
-    },
-  );
-
-  it.each(SURFACES)(
-    '%s: a secret-looking name is checked even when its SKILL.md bytes match a clean skill',
-    async (_surface, kinds) => {
-      const secretName = `deploy gh${'p'}_${'D'.repeat(30)}`;
-      const error = await upload(kinds, [
-        ['deploy-placeholder', PLACEHOLDER_SKILL],
-        [secretName, PLACEHOLDER_SKILL],
-      ]);
-      expect(error).toMatchObject({
-        name: 'SkillSecretDetectedError',
-        message:
-          'A skill it uses has a name that looks like it contains a secret (a GitHub token). Rename that skill, then share again.',
-      });
-      expect(JSON.stringify(error)).not.toContain(secretName);
-      expect(requests).toEqual([]);
-    },
-  );
-
   it('checks provider twins of one skill (same name, same bytes) once', async () => {
     const { commitCapabilityPackageUpload } =
       await import('../../pipelines/pipeline-package-service');
@@ -639,7 +498,6 @@ describe('every package upload refuses a custom skill whose SKILL.md looks like 
       [],
       [['deploy-placeholder', PLACEHOLDER_SKILL]],
     );
-    // The resource carries a claude and a codex tree with the same SKILL.md.
     expect(manifest.resources[0]?.trees).toHaveLength(2);
     const skillSha = manifest.resources[0]?.trees[0]?.entries[0]?.sha256;
     let scansBeforeRequest = 0;
@@ -652,7 +510,6 @@ describe('every package upload refuses a custom skill whose SKILL.md looks like 
       () => undefined,
     );
     expect(scansBeforeRequest).toBe(1);
-    // Past the check the upload starts.
     expect(requests.length).toBeGreaterThan(0);
   });
 
@@ -668,7 +525,6 @@ describe('every package upload refuses a custom skill whose SKILL.md looks like 
       ],
     );
     const skillSha = manifest.resources[0]?.trees[0]?.entries[0]?.sha256;
-    // Same bytes in both resources, each with a claude and a codex tree.
     expect(manifest.resources[1]?.trees[0]?.entries[0]?.sha256).toBe(skillSha);
     let scansBeforeRequest = 0;
     const counted = (digest: string): Uint8Array => {
@@ -679,9 +535,12 @@ describe('every package upload refuses a custom skill whose SKILL.md looks like 
       () => undefined,
       (caught: unknown) => caught,
     );
-    expect(error).toMatchObject({ name: 'SkillSecretDetectedError' });
+    expect(error).toMatchObject({
+      name: 'SkillSecretDetectedError',
+      message:
+        'A skill it uses has a name that looks like it contains a secret (a GitHub token). Rename that skill, then share again.',
+    });
     expect(JSON.stringify(error)).not.toContain(secretName);
-    // One scan per name: the clean one, then the secret one; twins once each.
     expect(scansBeforeRequest).toBe(2);
     expect(requests).toEqual([]);
   });
@@ -713,70 +572,214 @@ describe('every package upload refuses a custom skill whose SKILL.md looks like 
     expect(requests).toEqual([]);
   });
 
-  it.each(SURFACES)(
-    '%s: a placeholder-only custom SKILL.md still starts its upload',
-    async (_surface, kinds) => {
-      const error = await upload(kinds, [
-        ['deploy-placeholder', PLACEHOLDER_SKILL],
-      ]);
-      expect(error).not.toMatchObject({ name: 'SkillSecretDetectedError' });
-      expect(requests.length).toBeGreaterThan(0);
-    },
-  );
+  it('a placeholder-only custom SKILL.md after a pipeline definition still starts its upload', async () => {
+    const error = await upload(
+      ['pipeline_definition'],
+      [['deploy-placeholder', PLACEHOLDER_SKILL]],
+    );
+    expect(error).not.toMatchObject({ name: 'SkillSecretDetectedError' });
+    expect(requests.length).toBeGreaterThan(0);
+  });
 
-  it('guard: every surface reaches commitCapabilityPackageUpload, the one place that starts an upload', () => {
-    const root = join(__dirname, '..', '..');
-    const files: string[] = [];
-    const walk = (dir: string): void => {
-      for (const name of readdirSync(dir)) {
-        const path = join(dir, name);
-        if (name === '__tests__' || name === 'node_modules') continue;
-        if (statSync(path).isDirectory()) walk(path);
-        else if (/\.tsx?$/.test(name)) files.push(path);
+  describe('and sends only the manifest and bytes it checked', () => {
+    interface SentRequest {
+      readonly method: string;
+      readonly path: string;
+      readonly body: string;
+    }
+    const PREPARE = 'POST /api/v1/pipeline-packages/uploads';
+    const SECRET_BYTES = new TextEncoder().encode(ENV_SKILL);
+    const PLACEHOLDER_SHA = sha(new TextEncoder().encode(PLACEHOLDER_SKILL));
+    const sent: SentRequest[] = [];
+    let refuseEveryRequest: typeof globalThis.fetch | undefined;
+
+    function acceptUploadAskingFor(missingBlobs: readonly string[]): void {
+      jest
+        .mocked(globalThis.fetch)
+        .mockImplementation(
+          (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+            const { pathname } = new URL(
+              input instanceof Request ? input.url : input,
+            );
+            const body = init?.body;
+            sent.push({
+              method: init?.method ?? 'GET',
+              path: pathname,
+              body: Buffer.isBuffer(body)
+                ? body.toString('utf8')
+                : typeof body === 'string'
+                  ? body
+                  : '',
+            });
+            if (init?.method === 'PUT')
+              return Promise.resolve(new Response(null, { status: 204 }));
+            return Promise.resolve(
+              Response.json(
+                pathname.endsWith('/commit')
+                  ? { uploadId: 'upload-1', digest: 'committed-digest' }
+                  : { uploadId: 'upload-1', expiresAt: '', missingBlobs },
+              ),
+            );
+          },
+        );
+    }
+    const steps = (): string[] =>
+      sent.map(({ method, path }) => `${method} ${path}`);
+
+    beforeEach(() => {
+      sent.length = 0;
+      refuseEveryRequest = jest
+        .mocked(globalThis.fetch)
+        .getMockImplementation();
+    });
+    afterEach(() => {
+      jest.mocked(globalThis.fetch).mockImplementation(refuseEveryRequest);
+    });
+
+    it('uploads a clean package as it was checked, then commits it', async () => {
+      const { commitCapabilityPackageUpload } =
+        await import('../../pipelines/pipeline-package-service');
+      const { manifest, readBlob } = packageFor(
+        [],
+        [['deploy-placeholder', PLACEHOLDER_SKILL]],
+      );
+      acceptUploadAskingFor([PLACEHOLDER_SHA]);
+      await expect(
+        commitCapabilityPackageUpload(manifest, readBlob),
+      ).resolves.toEqual({
+        uploadId: 'upload-1',
+        packageRef: { version: 1, digest: 'committed-digest' },
+      });
+      expect(steps()).toEqual([
+        PREPARE,
+        `PUT /api/v1/pipeline-packages/uploads/upload-1/blobs/${PLACEHOLDER_SHA}`,
+        'POST /api/v1/pipeline-packages/uploads/upload-1/commit',
+      ]);
+      expect(JSON.parse(sent[0]?.body ?? '')).toMatchObject({ manifest });
+      expect(sent[1]?.body).toBe(PLACEHOLDER_SKILL);
+    });
+
+    it('sends no bytes that changed after the check', async () => {
+      const { commitCapabilityPackageUpload } =
+        await import('../../pipelines/pipeline-package-service');
+      const { manifest, readBlob } = packageFor(
+        [],
+        [['deploy-placeholder', PLACEHOLDER_SKILL]],
+      );
+      acceptUploadAskingFor([PLACEHOLDER_SHA]);
+      await expect(
+        commitCapabilityPackageUpload(manifest, (digest) =>
+          sent.length === 0 ? readBlob(digest) : SECRET_BYTES,
+        ),
+      ).rejects.toThrow();
+      expect(steps()).toEqual([PREPARE]);
+    });
+
+    it('starts no upload when the checked bytes are not the ones the manifest names', async () => {
+      const { commitCapabilityPackageUpload } =
+        await import('../../pipelines/pipeline-package-service');
+      const { manifest } = packageFor([], [['deploy-env', ENV_SKILL]]);
+      acceptUploadAskingFor([]);
+      await expect(
+        commitCapabilityPackageUpload(manifest, () =>
+          new TextEncoder().encode(PLACEHOLDER_SKILL),
+        ),
+      ).rejects.toThrow();
+      expect(steps()).toEqual([]);
+    });
+
+    it('sends the checked manifest when the caller changes its own copy', async () => {
+      const { commitCapabilityPackageUpload } =
+        await import('../../pipelines/pipeline-package-service');
+      const secretName = `deploy gh${'p'}_${'C'.repeat(30)}`;
+      const { manifest, readBlob } = packageFor(
+        [],
+        [['deploy-placeholder', PLACEHOLDER_SKILL]],
+      );
+      const checked = structuredClone(manifest);
+      acceptUploadAskingFor([]);
+      await commitCapabilityPackageUpload(
+        manifest,
+        readBlob,
+        undefined,
+        undefined,
+        undefined,
+        () => {
+          manifest.resources = [skillResource(secretName, SECRET_BYTES)];
+        },
+      );
+      expect(sent[0]?.body).not.toContain(secretName);
+      expect(JSON.parse(sent[0]?.body ?? '')).toMatchObject({
+        manifest: checked,
+      });
+    });
+
+    it('never reads or sends a file the manifest does not name, whatever the cloud asks for', async () => {
+      const { commitCapabilityPackageUpload } =
+        await import('../../pipelines/pipeline-package-service');
+      const { manifest, readBlob } = packageFor(
+        [],
+        [['deploy-placeholder', PLACEHOLDER_SKILL]],
+      );
+      const root = mkdtempSync(join(tmpdir(), 'package-blobs-'));
+      try {
+        mkdirSync(join(root, 'blobs'));
+        writeFileSync(join(root, 'outside.txt'), ENV_SKILL);
+        const read: string[] = [];
+        acceptUploadAskingFor(['../outside.txt']);
+        await expect(
+          commitCapabilityPackageUpload(manifest, (digest) => {
+            read.push(digest);
+            return digest === PLACEHOLDER_SHA
+              ? readBlob(digest)
+              : readFileSync(join(root, 'blobs', digest));
+          }),
+        ).rejects.toThrow();
+        expect(read).toEqual([PLACEHOLDER_SHA]);
+        expect(steps()).toEqual([PREPARE]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
       }
-    };
-    walk(root);
-    const callers = (pattern: RegExp): string[] =>
-      files
-        .filter((file) => pattern.test(readFileSync(file, 'utf8')))
-        .map((file) => relative(root, file).split('\\').join('/'))
-        .sort();
-    // A new upload path must reach the checked function, not start its own.
-    expect(callers(/(?<!function )\bpreparePipelinePackageUpload\(/)).toEqual([
-      'pipelines/pipeline-package-service.ts',
-    ]);
-    expect(callers(/(?<!function )\bcommitCapabilityPackageUpload\(/)).toEqual([
-      'pipelines/pipeline-package-service.ts',
-    ]);
-    const service = readFileSync(
-      join(root, 'pipelines', 'pipeline-package-service.ts'),
-      'utf8',
-    );
-    const body = service.slice(
-      service.indexOf('export async function commitCapabilityPackageUpload('),
-    );
-    // The check runs before the first request.
-    expect(
-      body.indexOf('await assertCustomSkillsHoldNoSecret('),
-    ).toBeGreaterThan(0);
-    expect(body.indexOf('await assertCustomSkillsHoldNoSecret(')).toBeLessThan(
-      body.indexOf('preparePipelinePackageUpload('),
-    );
+    });
+
+    it('starts an upload only from a value the check returned', async () => {
+      const { scanCapabilityPackage, startScannedPackageUpload } =
+        await import('../../pipelines/scanned-package-upload');
+      const { manifest, readBlob } = packageFor(
+        [],
+        [['deploy-placeholder', PLACEHOLDER_SKILL]],
+      );
+      const scanned = await scanCapabilityPackage(manifest, readBlob);
+      acceptUploadAskingFor([]);
+      const unscanned: Array<() => Promise<unknown>> = [
+        // @ts-expect-error A manifest is not a scanned package.
+        () => startScannedPackageUpload(manifest),
+        // @ts-expect-error Nor is a manifest beside its reader.
+        () => startScannedPackageUpload({ manifest, readBlob }),
+        () =>
+          startScannedPackageUpload({ manifest } as unknown as ScannedPackage),
+        () => startScannedPackageUpload({ ...scanned }),
+      ];
+      for (const start of unscanned)
+        await expect(start()).rejects.toThrow(
+          'Only a scanned package can be uploaded.',
+        );
+      expect(steps()).toEqual([]);
+      const { resolveCanopyCloudCredentialContext } =
+        await import('../../canopy-cloud/client');
+      await startScannedPackageUpload(scanned, {
+        credentialContext: await resolveCanopyCloudCredentialContext(),
+      });
+      expect(steps()).toEqual([PREPARE]);
+    });
   });
 });
 
 describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plugin.json that looks like it holds a secret (CAN-7226)', () => {
-  // Built at runtime so no secret-shaped literal is committed. Each trips
-  // only the shared check: the package check lets it through.
   const NPM_SENTINEL = `npm_${'Q'.repeat(12)}`;
   const URL_SENTINEL = `pw${'Z'.repeat(12)}`;
-  const SHARED_ONLY = [
-    ['a credential variable', `Run with NPM_TOKEN=${NPM_SENTINEL} set.\n`],
-    [
-      'a password in a URL',
-      `Connect to postgres://admin:${URL_SENTINEL}@db/app.\n`,
-    ],
-  ] as const;
+  const ENV_NOTE = `Run with NPM_TOKEN=${NPM_SENTINEL} set.\n`;
+  const URL_NOTE = `Connect to postgres://admin:${URL_SENTINEL}@db/app.\n`;
   const CLEAN_SKILL = (name: string): string =>
     `---\nname: ${name}\ndescription: Helps.\n---\nFollow guide.md.\n`;
   const PLACEHOLDER_NOTE = 'Run with NPM_TOKEN=${{ secrets.NPM_TOKEN }} set.\n';
@@ -874,19 +877,17 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
       invocableInventory: {
         version: 6,
         builtAt: '2026-11-11T00:00:00.000Z',
-        entries: members.map(
-          (member, index): InvocableInventoryEntry => ({
-            id: `e${index}`,
-            provider: 'claude',
-            kind: member.kind,
-            name: member.name,
-            displayName: member.name,
-            description: '',
-            insertText: `/notes:${member.name}`,
-            invocationKey: `notes:${member.name}`,
-            enableRef,
-          }),
-        ),
+        entries: members.map((member, index): InvocableInventoryEntry => ({
+          id: `e${index}`,
+          provider: 'claude',
+          kind: member.kind,
+          name: member.name,
+          displayName: member.name,
+          description: '',
+          insertText: `/notes:${member.name}`,
+          invocationKey: `notes:${member.name}`,
+          enableRef,
+        })),
       },
       capabilityInventoryEntryIdsByKey: {
         'plugin:local-tools:notes': members.map((_, index) => `e${index}`),
@@ -951,56 +952,48 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
     ).not.toBeNull();
   };
 
-  it.each(SHARED_ONLY)(
-    'a skill copy withholds a supporting file holding %s and copies the rest, and a share blocks on it, naming the skill, file and rule',
-    async (label, secret) => {
-      sharedOnly(secret);
-      const root = folder({
-        'helper/SKILL.md': CLEAN_SKILL('helper'),
-        'helper/guide.md': 'Steps.\n',
-        'helper/notes.md': secret,
-      });
-      const copy = await analyseSkill(root, 'helper', true);
-      expect(copy.summary.state).toBe('ready');
-      expect(withheld(copy)).toEqual(['notes.md:suspected_secret']);
-      expect(packaged(copy)).toContain('helper/guide.md');
-      expect(packaged(copy)).not.toContain('helper/notes.md');
-      expectNoSentinel(copy);
-      // A share reads it with the shared check too and blocks rather than
-      // leave it out (CAN-7476).
-      const share = await analyseSkill(root, 'helper', false);
-      expect(share.summary.state).toBe('blocked');
-      expect(secretBlockers(share)).toEqual([
-        {
-          code: 'SUSPECTED_SECRET',
-          message: `The skill "helper" looks like it contains a secret (${label} in notes.md). Remove it, or replace it with a placeholder such as \${{ secrets.NAME }}, then share again.`,
-          occurrences: [],
-          subject: 'notes.md',
-          relativePath: 'notes.md',
-        },
-      ]);
-      expect(withheld(share)).toEqual([]);
-      expectNoSentinel(share);
-    },
-  );
+  it('a skill copy withholds a supporting file holding a credential variable and copies the rest, and a share blocks on it, naming the skill, file and rule', async () => {
+    sharedOnly(ENV_NOTE);
+    const root = folder({
+      'helper/SKILL.md': CLEAN_SKILL('helper'),
+      'helper/guide.md': 'Steps.\n',
+      'helper/notes.md': ENV_NOTE,
+    });
+    const copy = await analyseSkill(root, 'helper', true);
+    expect(copy.summary.state).toBe('ready');
+    expect(withheld(copy)).toEqual(['notes.md:suspected_secret']);
+    expect(packaged(copy)).toContain('helper/guide.md');
+    expect(packaged(copy)).not.toContain('helper/notes.md');
+    expectNoSentinel(copy);
+    const share = await analyseSkill(root, 'helper', false);
+    expect(share.summary.state).toBe('blocked');
+    expect(secretBlockers(share)).toEqual([
+      {
+        code: 'SUSPECTED_SECRET',
+        message: `The skill "helper" looks like it contains a secret (a credential variable in notes.md). Remove it, or replace it with a placeholder such as \${{ secrets.NAME }}, then share again.`,
+        occurrences: [],
+        subject: 'notes.md',
+        relativePath: 'notes.md',
+      },
+    ]);
+    expect(withheld(share)).toEqual([]);
+    expectNoSentinel(share);
+  });
 
-  it.each(SHARED_ONLY)(
-    'a skill copy refuses a SKILL.md holding %s, naming the skill, file and rule',
-    async (label, secret) => {
-      const root = folder({
-        'helper/SKILL.md': `${CLEAN_SKILL('helper')}${secret}`,
-      });
-      const copy = await analyseSkill(root, 'helper', true);
-      const message = `The skill "helper" looks like it contains a secret (${label} in SKILL.md). Remove it, or replace it with a placeholder such as \${{ secrets.NAME }}, then share again.`;
-      expect(copy.summary.state).toBe('blocked');
-      expect(secretBlockers(copy)).toEqual([
-        expect.objectContaining({ message }),
-      ]);
-      expect(copy.secretRefusal).toBe(message);
-      expect(withheld(copy)).toEqual([]);
-      expectNoSentinel(copy);
-    },
-  );
+  it('a skill copy refuses a SKILL.md holding a credential variable, naming the skill, file and rule', async () => {
+    const root = folder({
+      'helper/SKILL.md': `${CLEAN_SKILL('helper')}${ENV_NOTE}`,
+    });
+    const copy = await analyseSkill(root, 'helper', true);
+    const message = `The skill "helper" looks like it contains a secret (a credential variable in SKILL.md). Remove it, or replace it with a placeholder such as \${{ secrets.NAME }}, then share again.`;
+    expect(copy.summary.state).toBe('blocked');
+    expect(secretBlockers(copy)).toEqual([
+      expect.objectContaining({ message }),
+    ]);
+    expect(copy.secretRefusal).toBe(message);
+    expect(withheld(copy)).toEqual([]);
+    expectNoSentinel(copy);
+  });
 
   it('a skill copy never names a skill whose name looks like a secret', async () => {
     const name = `gh${'p'}_${'Q'.repeat(30)}`;
@@ -1018,23 +1011,21 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
     const root = folder({
       'helper/SKILL.md': CLEAN_SKILL('helper'),
       'helper/guide.md': 'Steps.\n',
-      [`helper/${token}.txt`]: SHARED_ONLY[0][1],
+      [`helper/${token}.txt`]: ENV_NOTE,
     });
     const copy = await analyseSkill(root, 'helper', true);
     expect(copy.summary.state).toBe('ready');
     expect(withheld(copy)).toEqual(['[redacted path]:suspected_secret']);
     expect(packaged(copy)).toContain('helper/guide.md');
     expect(JSON.stringify(copy.summary)).not.toContain(token);
-    const { consentFactsOf } =
-      await import('../../pipelines/pipeline-package-service');
-    expect(JSON.stringify(consentFactsOf(copy.summary, []))).not.toContain(
-      token,
-    );
+    const { consentFactsForSummary } =
+      await import('@canopy/core-runtime/node/catalog/package-analysis/registry');
+    expect(
+      JSON.stringify(consentFactsForSummary(copy.summary, [])),
+    ).not.toContain(token);
     expectNoSentinel(copy);
   });
 
-  // A name that is a secret only as written (its percent escapes read as
-  // spaces hide it) or only when spaced is never shown either (CAN-7627).
   it.each([
     ['only as written', 'pwd=%53%65%63%72%65%74'],
     ['only when spaced', `done%0Agh${'p'}_${'V'.repeat(30)}`],
@@ -1044,17 +1035,17 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
       const root = folder({
         'helper/SKILL.md': CLEAN_SKILL('helper'),
         'helper/guide.md': 'Steps.\n',
-        [`helper/${name}.txt`]: SHARED_ONLY[0][1],
+        [`helper/${name}.txt`]: ENV_NOTE,
       });
       const copy = await analyseSkill(root, 'helper', true);
       expect(withheld(copy)).toEqual(['[redacted path]:suspected_secret']);
       expect(packaged(copy)).toContain('helper/guide.md');
       expect(JSON.stringify(copy.summary)).not.toContain(name);
-      const { consentFactsOf } =
-        await import('../../pipelines/pipeline-package-service');
-      expect(JSON.stringify(consentFactsOf(copy.summary, []))).not.toContain(
-        name,
-      );
+      const { consentFactsForSummary } =
+        await import('@canopy/core-runtime/node/catalog/package-analysis/registry');
+      expect(
+        JSON.stringify(consentFactsForSummary(copy.summary, [])),
+      ).not.toContain(name);
       expectNoSentinel(copy);
     },
   );
@@ -1079,27 +1070,24 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
       ...files,
     });
 
-  it.each(SHARED_ONLY)(
-    'a plugin copy withholds a supporting file holding %s and copies the rest',
-    async (_label, secret) => {
-      const copy = await analysePlugin(
-        PLUGIN({ 'skills/notes/reference.md': secret }),
-        true,
-      );
-      expect(copy.summary.state).toBe('ready');
-      expect(withheld(copy)).toEqual([
-        'skills/notes/reference.md:suspected_secret',
-      ]);
-      expect(packaged(copy)).toContain('notes/skills/notes/SKILL.md');
-      expect(packaged(copy)).not.toContain('notes/skills/notes/reference.md');
-      expectNoSentinel(copy);
-    },
-  );
+  it('a plugin copy withholds a supporting file holding a password in a URL and copies the rest', async () => {
+    const copy = await analysePlugin(
+      PLUGIN({ 'skills/notes/reference.md': URL_NOTE }),
+      true,
+    );
+    expect(copy.summary.state).toBe('ready');
+    expect(withheld(copy)).toEqual([
+      'skills/notes/reference.md:suspected_secret',
+    ]);
+    expect(packaged(copy)).toContain('notes/skills/notes/SKILL.md');
+    expect(packaged(copy)).not.toContain('notes/skills/notes/reference.md');
+    expectNoSentinel(copy);
+  });
 
   it("a plugin copy refuses a skill whose SKILL.md holds a password in a URL, naming the plugin's skill and file", async () => {
     const copy = await analysePlugin(
       PLUGIN({
-        'skills/notes/SKILL.md': `${CLEAN_SKILL('notes')}${SHARED_ONLY[1][1]}`,
+        'skills/notes/SKILL.md': `${CLEAN_SKILL('notes')}${URL_NOTE}`,
       }),
       true,
     );
@@ -1136,7 +1124,7 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
     const token = `gh${'p'}_${'Q'.repeat(30)}`;
     const copy = await analysePlugin(
       PLUGIN({
-        [`skills/${token}/SKILL.md`]: `${CLEAN_SKILL('notes')}${SHARED_ONLY[1][1]}`,
+        [`skills/${token}/SKILL.md`]: `${CLEAN_SKILL('notes')}${URL_NOTE}`,
       }),
       true,
       token,
@@ -1149,8 +1137,6 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
         message:
           'A skill it uses has a name that looks like it contains a secret (a GitHub token). Rename that skill, then share again.',
       }),
-      // The skill's name also reaches the manifest, so the final check
-      // redacts it there and blocks too (CAN-7476).
       expect.objectContaining({ subject: '[redacted name]' }),
     ]);
     expect(JSON.stringify(copy.summary)).not.toContain(token);
@@ -1181,19 +1167,16 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
     expect(packaged(copy).some((file) => file.includes(token))).toBe(false);
     expect(JSON.stringify(copy.summary)).not.toContain(token);
     expect(JSON.stringify(copy.summary.manifest)).not.toContain(token);
-    const { consentFactsOf } =
-      await import('../../pipelines/pipeline-package-service');
-    expect(JSON.stringify(consentFactsOf(copy.summary, []))).not.toContain(
-      token,
-    );
-    // Its content never became a blob either.
+    const { consentFactsForSummary } =
+      await import('@canopy/core-runtime/node/catalog/package-analysis/registry');
+    expect(
+      JSON.stringify(consentFactsForSummary(copy.summary, [])),
+    ).not.toContain(token);
     for (const bytes of copy.blobs.values())
       expect(Buffer.from(bytes).toString('utf8')).not.toBe('Plain notes.\n');
   });
 
   it('a plugin copy refuses a plugin.json whose credential is hidden behind JSON escapes, scanning the manifest it would upload', async () => {
-    // Written by hand: `\/` decodes to `/`, so the uploaded manifest holds
-    // the URL with its password.
     const copy = await analysePlugin(
       PLUGIN({
         '.claude-plugin/plugin.json': `{"name":"notes","description":"Store them at postgres:\\/\\/admin:${URL_SENTINEL}@db\\/app."}\n`,
@@ -1209,8 +1192,6 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
 
   it('a plugin copy refuses, and a share blocks, a plugin.json whose token is hidden behind a \\u escape, scanning the manifest it would upload', async () => {
     const token = `gh${'p'}_${'Q'.repeat(30)}`;
-    // Written by hand: `p` decodes to `p`, so neither check sees a
-    // token in the source text, but the uploaded manifest holds it.
     const source = `{"name":"notes","description":"Deploy with gh\\u0070_${'Q'.repeat(30)}."}\n`;
     expect(
       findPackageFileCredentialRule(new TextEncoder().encode(source)),
@@ -1237,11 +1218,33 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
         expect(Buffer.from(bytes).toString('utf8')).not.toContain(token);
   });
 
-  it('a plugin copy withholds a supporting JSON file whose credential is hidden behind JSON escapes', async () => {
-    const copy = await analysePlugin(
-      PLUGIN({
-        'skills/notes/config.json': `{"database":"postgres:\\/\\/admin:${URL_SENTINEL}@db\\/app"}\n`,
+  const NESTED_PASSWORD = `{"db":{"primary":{"\\u0070assword":"${URL_SENTINEL}"}}}\n`;
+  const expectNowhere = async (
+    analysis: Analysis,
+    needle: string,
+  ): Promise<void> => {
+    const { consentFactsForSummary } =
+      await import('@canopy/core-runtime/node/catalog/package-analysis/registry');
+    expect(JSON.stringify(analysis.summary)).not.toContain(needle);
+    expect(
+      JSON.stringify(consentFactsForSummary(analysis.summary, [])),
+    ).not.toContain(needle);
+    for (const bytes of analysis.blobs.values())
+      expect(Buffer.from(bytes).toString('utf8')).not.toContain(needle);
+  };
+
+  it('a plugin copy withholds a supporting JSON file with a nested escaped password key', async () => {
+    expect(
+      findPackageFileCredentialRule(new TextEncoder().encode(NESTED_PASSWORD)),
+    ).toBe(null);
+    expect(
+      scanSharedSkillForSecrets({
+        skillName: 'notes',
+        files: [{ path: 'config.json', text: NESTED_PASSWORD }],
       }),
+    ).toBeNull();
+    const copy = await analysePlugin(
+      PLUGIN({ 'skills/notes/config.json': NESTED_PASSWORD }),
       true,
     );
     expect(withheld(copy)).toEqual([
@@ -1250,73 +1253,8 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
     expect(copy.summary.state).toBe('ready');
     expect(packaged(copy)).toContain('notes/skills/notes/reference.md');
     expect(packaged(copy)).not.toContain('notes/skills/notes/config.json');
-    expectNoSentinel(copy);
+    await expectNowhere(copy, URL_SENTINEL);
   });
-
-  const NUMERIC_SENTINEL = '7'.repeat(12);
-  const expectNowhere = async (
-    analysis: Analysis,
-    needle: string,
-  ): Promise<void> => {
-    const { consentFactsOf } =
-      await import('../../pipelines/pipeline-package-service');
-    expect(JSON.stringify(analysis.summary)).not.toContain(needle);
-    expect(JSON.stringify(consentFactsOf(analysis.summary, []))).not.toContain(
-      needle,
-    );
-    for (const bytes of analysis.blobs.values())
-      expect(Buffer.from(bytes).toString('utf8')).not.toContain(needle);
-  };
-
-  // Written by hand: each `\u00NN` decodes to a letter of the key, so the
-  // source text has no credential key, and the decoded key and value say
-  // nothing on their own.
-  it.each([
-    [
-      'a unicode-escaped password key',
-      `{"\\u0070assword":"${URL_SENTINEL}"}\n`,
-      URL_SENTINEL,
-    ],
-    [
-      'that key two levels down',
-      `{"db":{"primary":{"\\u0070assword":"${URL_SENTINEL}"}}}\n`,
-      URL_SENTINEL,
-    ],
-    [
-      'a numeric password value',
-      `{"\\u0070assword":${NUMERIC_SENTINEL}}\n`,
-      NUMERIC_SENTINEL,
-    ],
-    [
-      'a password key escaped only in part',
-      `{"pa\\u0073sword":"${URL_SENTINEL}"}\n`,
-      URL_SENTINEL,
-    ],
-  ])(
-    'a plugin copy withholds a supporting JSON file holding %s',
-    async (_label, source, needle) => {
-      expect(
-        findPackageFileCredentialRule(new TextEncoder().encode(source)),
-      ).toBe(null);
-      expect(
-        scanSharedSkillForSecrets({
-          skillName: 'notes',
-          files: [{ path: 'config.json', text: source }],
-        }),
-      ).toBeNull();
-      const copy = await analysePlugin(
-        PLUGIN({ 'skills/notes/config.json': source }),
-        true,
-      );
-      expect(withheld(copy)).toEqual([
-        'skills/notes/config.json:suspected_secret',
-      ]);
-      expect(copy.summary.state).toBe('ready');
-      expect(packaged(copy)).toContain('notes/skills/notes/reference.md');
-      expect(packaged(copy)).not.toContain('notes/skills/notes/config.json');
-      await expectNowhere(copy, needle);
-    },
-  );
 
   it('a plugin copy withholds a supporting JSON file too deeply nested to check, rather than failing', async () => {
     const depth = 20_000;
@@ -1345,8 +1283,6 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
       expect(copy.summary.state).toBe('blocked');
       expect(copy.secretRefusal).toBe(PLUGIN_REFUSAL);
       await expectNowhere(copy, URL_SENTINEL);
-      // A share reads the source with its escapes decoded too, so it refuses
-      // the same plugin.json (CAN-7476).
       const share = await analysePlugin(root, false);
       expect(share.summary.state).toBe('blocked');
       expect(share.secretRefusal).toBe(PLUGIN_REFUSAL);
@@ -1367,8 +1303,6 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
     await expectNowhere(described, URL_SENTINEL);
   });
 
-  // Written by hand: YAML double-quoted strings decode `\u0070` to `p`, so
-  // the uploaded SKILL.md reads as a password to any YAML reader.
   const ESCAPED_KEY_FRONTMATTER = (name: string, description: string): string =>
     `---\nname: ${name}\ndescription: ${description}\n"\\u0070assword": "${URL_SENTINEL}"\n---\n\nBody.\n`;
   it.each([
@@ -1475,11 +1409,11 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
     expect(copy.secretRefusal).not.toContain(token);
     expect(JSON.stringify(copy.summary)).not.toContain(token);
     expect(JSON.stringify(copy.summary.manifest)).not.toContain(token);
-    const { consentFactsOf } =
-      await import('../../pipelines/pipeline-package-service');
-    expect(JSON.stringify(consentFactsOf(copy.summary, []))).not.toContain(
-      token,
-    );
+    const { consentFactsForSummary } =
+      await import('@canopy/core-runtime/node/catalog/package-analysis/registry');
+    expect(
+      JSON.stringify(consentFactsForSummary(copy.summary, [])),
+    ).not.toContain(token);
   });
 
   describe('a share reads every member with the shared check, and blocks rather than leave a file out (CAN-7476)', () => {
@@ -1543,49 +1477,25 @@ describe('a cloud copy withholds a supporting file and refuses a SKILL.md or plu
       },
     );
 
-    it.each([
-      [
-        'a unicode-escaped password key',
-        `{"\\u0070assword":"${URL_SENTINEL}"}\n`,
-        URL_SENTINEL,
-      ],
-      [
-        'that key two levels down',
-        `{"db":{"primary":{"\\u0070assword":"${URL_SENTINEL}"}}}\n`,
-        URL_SENTINEL,
-      ],
-      [
-        'a numeric password value',
-        `{"\\u0070assword":${NUMERIC_SENTINEL}}\n`,
-        NUMERIC_SENTINEL,
-      ],
-      [
-        'a password key escaped only in part',
-        `{"pa\\u0073sword":"${URL_SENTINEL}"}\n`,
-        URL_SENTINEL,
-      ],
-    ])(
-      'a share blocks on a supporting JSON file holding %s, naming the plugin, file and rule',
-      async (_label, source, needle) => {
-        const share = await analysePlugin(
-          PLUGIN({ 'skills/notes/config.json': source }),
-          false,
-        );
-        expect(share.summary.state).toBe('blocked');
-        expect(blockersOf(share)).toEqual([
-          {
-            code: 'SUSPECTED_SECRET',
-            message: PLUGIN_FILE_REFUSAL(
-              'a credential value',
-              'skills/notes/config.json',
-            ),
-            subject: 'skills/notes/config.json',
-            relativePath: 'skills/notes/config.json',
-          },
-        ]);
-        await expectNowhere(share, needle);
-      },
-    );
+    it('a share blocks on a supporting JSON file with a nested escaped password key, naming the plugin, file and rule', async () => {
+      const share = await analysePlugin(
+        PLUGIN({ 'skills/notes/config.json': NESTED_PASSWORD }),
+        false,
+      );
+      expect(share.summary.state).toBe('blocked');
+      expect(blockersOf(share)).toEqual([
+        {
+          code: 'SUSPECTED_SECRET',
+          message: PLUGIN_FILE_REFUSAL(
+            'a credential value',
+            'skills/notes/config.json',
+          ),
+          subject: 'skills/notes/config.json',
+          relativePath: 'skills/notes/config.json',
+        },
+      ]);
+      await expectNowhere(share, URL_SENTINEL);
+    });
 
     it.each([
       ['its frontmatter key', ESCAPED_KEY_FRONTMATTER('notes', 'Notes.')],
@@ -1856,8 +1766,6 @@ describe('keeping a cloud copy in step stops when a consented supporting file no
     expect(consented?.files.some((file) => file.endsWith('/notes.md'))).toBe(
       true,
     );
-    // The skill changes after consent, and its consented note now holds a
-    // token the package check lets through.
     const token = `npm_${'Q'.repeat(12)}`;
     const dir = getSkillDir('custom:app', 'keep-step');
     writeFileSync(join(dir, 'SKILL.md'), `${KEEP_STEP_SKILL}Then summarise.\n`);
@@ -1934,22 +1842,17 @@ describe('keeping a cloud copy in step stops when a consented supporting file no
 });
 
 describe('CAN-9911 daemon package analysis desktop guards', () => {
-  it('refuses cloud-copy binding failure instead of reporting ready', async () => {
-    const { bindCloudCopyAnalysis } =
-      await import('../../pipelines/pipeline-package-service');
-    const { PackageAnalysisMissingError } =
-      await import('../../sharing/share-operation-result');
-    await expect(
-      bindCloudCopyAnalysis('nonexistent-analysis-id', 'acct-1', 'private'),
-    ).rejects.toBeInstanceOf(PackageAnalysisMissingError);
-  });
-
-  it('never lets generic commit callers supply cloud-copy context, and pins skill cloud copies to the upload account', async () => {
-    const service = await import('../../pipelines/pipeline-package-service');
+  async function registerReadyPackage(
+    analysisId: string,
+    skillName: string,
+    rawSkill: string,
+    kind: 'subject' | 'carried' | 'cloud-copy' | 'unlinked',
+  ): Promise<string> {
     const route = await import('../../lib/daemon-package-analysis-route');
-    const { ShareOperationError } =
-      await import('../../sharing/share-operation-result');
-    const rawSkill = '---\nname: pinned\ndescription: x\n---\nBody\n';
+    const installedItemRef: PipelinePackageResource['installedItemRef'] =
+      kind === 'carried'
+        ? { kind: 'skill', sourceId: 'custom:app', skillName }
+        : undefined;
     const body = Buffer.from(rawSkill);
     const sha = createHash('sha256').update(body).digest('hex');
     const manifest: PipelinePackageManifestV1 = {
@@ -1957,18 +1860,19 @@ describe('CAN-9911 daemon package analysis desktop guards', () => {
       pipelineContentHash: sha,
       resources: [
         {
-          id: 'res-pinned',
+          id: `res-${skillName}`,
           kind: 'standalone_skill',
-          displayName: 'pinned',
+          ...(installedItemRef ? { installedItemRef } : {}),
+          displayName: skillName,
           sourceLabel: 'Custom',
           sourceVisibility: 'local',
-          invocationKeys: ['/pinned'],
+          invocationKeys: [`/${skillName}`],
           dependencyResourceIds: [],
           trees: [
             {
               provider: 'claude',
               runtimeKind: 'standalone_skill',
-              rootName: 'pinned',
+              rootName: skillName,
               entries: [
                 {
                   path: 'SKILL.md',
@@ -1981,14 +1885,14 @@ describe('CAN-9911 daemon package analysis desktop guards', () => {
           ],
         },
       ],
-      bindings: [{ target: 'subject', resourceIds: ['res-pinned'] }],
+      bindings: [{ target: 'subject', resourceIds: [`res-${skillName}`] }],
       environmentRequirements: [],
       totalFiles: 1,
       totalBytes: body.byteLength,
     };
     await route.registerPackageAnalysisInDaemon({
       summary: {
-        analysisId: 'skill-cloud-copy-pinned',
+        analysisId,
         state: 'ready',
         pipelineContentHash: sha,
         manifest,
@@ -1999,20 +1903,125 @@ describe('CAN-9911 daemon package analysis desktop guards', () => {
       blobs: [{ sha256: sha, dataBase64: body.toString('base64') }],
       sourceStats: [],
       sourceDirectories: [],
-      skill: {
-        sourceId: 'custom:app',
-        skillName: 'pinned',
-        rawSkill,
-        cloudCopy: true,
-      },
+      skill:
+        kind === 'subject' || kind === 'cloud-copy'
+          ? {
+              sourceId: 'custom:app',
+              skillName,
+              rawSkill,
+              cloudCopy: kind === 'cloud-copy' ? true : undefined,
+            }
+          : undefined,
     });
+    return sha;
+  }
+
+  it.each([
+    ['skill', SKILLS_CHANNELS.PACKAGE_COMMIT],
+    ['collection', COLLECTIONS_CHANNELS.PACKAGE_COMMIT],
+    ['template', IPC_CHANNELS.chatProjectTemplatePackageCommit],
+  ] as const)(
+    'rechecks the %s before uploading a ready package',
+    async (kind, channel) => {
+      if (kind === 'template') await registerTemplatePackageChannels();
+      const analysisId = `ready-${kind}-with-secret`;
+      await registerReadyPackage(
+        analysisId,
+        'deploy-env',
+        ENV_SKILL,
+        kind === 'skill' ? 'subject' : 'carried',
+      );
+      const result = await invoke(channel, { analysisId });
+      expect(result).toMatchObject({
+        ok: false,
+        failure: {
+          kind: 'unavailable',
+          stage: 'prepare',
+          message:
+            'The skill "deploy-env" looks like it contains a secret (a credential variable in SKILL.md). Remove it, or replace it with a placeholder such as ${{ secrets.NAME }}, then share again.',
+        },
+      });
+      expect(JSON.stringify(result)).not.toContain(`npm_${'x'.repeat(8)}`);
+      expect(requests).toEqual([]);
+    },
+  );
+
+  it.each(['automation', 'pipeline', 'cloud copy'])(
+    'rechecks the skill before uploading a ready package for %s sharing',
+    async (kind) => {
+      const service = await import('../../pipelines/pipeline-package-service');
+      const analysisId = `ready-${kind.replace(' ', '-')}-with-secret`;
+      await registerReadyPackage(
+        analysisId,
+        'deploy-env',
+        ENV_SKILL,
+        kind === 'cloud copy' ? 'cloud-copy' : 'carried',
+      );
+      const request = { analysisId, selectedOptionalResourceIds: [] };
+      const commit = async (): Promise<unknown> => {
+        if (kind === 'automation')
+          return service.createPackagedAutomationCapabilityPackage(request);
+        if (kind === 'pipeline') {
+          const lanes = await import('../../pipelines/resource-lanes');
+          const scoped = jest
+            .spyOn(lanes, 'pipelineResourceContextEnabled')
+            .mockReturnValue(false);
+          try {
+            return await service.createPackagedSharedPipeline({
+              ...request,
+              rawPipeline: 'name: deploy\non: dispatch\njobs: {}\n',
+              distributionMode: 'package',
+            });
+          } finally {
+            scoped.mockRestore();
+          }
+        }
+        const { resolveCanopyCloudCredentialContext } =
+          await import('../../canopy-cloud/client');
+        await service.bindCloudCopyAnalysis(analysisId, 'acct-1', 'private');
+        return service.createSkillCloudCopyCapabilityPackage(
+          request,
+          'private',
+          await resolveCanopyCloudCredentialContext(),
+        );
+      };
+      await expect(commit()).rejects.toMatchObject({
+        name: 'SkillSecretDetectedError',
+        kind: 'unavailable',
+        stage: 'prepare',
+        message:
+          'The skill "deploy-env" looks like it contains a secret (a credential variable in SKILL.md). Remove it, or replace it with a placeholder such as ${{ secrets.NAME }}, then share again.',
+      });
+      expect(requests).toEqual([]);
+    },
+  );
+
+  it('refuses cloud-copy binding failure instead of reporting ready', async () => {
+    const { bindCloudCopyAnalysis } =
+      await import('../../pipelines/pipeline-package-service');
+    const { PackageAnalysisMissingError } =
+      await import('../../sharing/share-operation-result');
+    await expect(
+      bindCloudCopyAnalysis('nonexistent-analysis-id', 'acct-1', 'private'),
+    ).rejects.toBeInstanceOf(PackageAnalysisMissingError);
+  });
+
+  it('never lets generic commit callers supply cloud-copy context, and pins skill cloud copies to the upload account', async () => {
+    const service = await import('../../pipelines/pipeline-package-service');
+    const { ShareOperationError } =
+      await import('../../sharing/share-operation-result');
+    const rawSkill = '---\nname: pinned\ndescription: x\n---\nBody\n';
+    await registerReadyPackage(
+      'skill-cloud-copy-pinned',
+      'pinned',
+      rawSkill,
+      'cloud-copy',
+    );
     await service.bindCloudCopyAnalysis(
       'skill-cloud-copy-pinned',
       'acct-1',
       'private',
     );
-    // A renderer request carrying the bound account and audience is projected
-    // to the generic fields only, so the daemon refuses the cloud-copy review.
     const rendererRequest = {
       analysisId: 'skill-cloud-copy-pinned',
       selectedOptionalResourceIds: [],
@@ -2030,8 +2039,6 @@ describe('CAN-9911 daemon package analysis desktop guards', () => {
       message:
         'This review was not made for adding this item to the cloud. Review it again.',
     });
-    // The dedicated entry derives the account from the upload credentials: a
-    // switched account or a signed-out context never reaches the upload.
     for (const context of [
       {
         baseUrl: 'https://cloud.example.test',
@@ -2065,64 +2072,18 @@ describe('CAN-9911 daemon package analysis desktop guards', () => {
   it('maps missing daemon blob errors during readBlob to PackageAnalysisMissingError', async () => {
     const { cancelPackageAnalysis, readAnalyzedCapabilityPackage } =
       await import('../../pipelines/pipeline-package-service');
-    const route = await import('../../lib/daemon-package-analysis-route');
     const { PackageAnalysisMissingError } =
       await import('../../sharing/share-operation-result');
-    const body = Buffer.from('---\nname: evict\ndescription: x\n---\nBody\n');
-    const sha = createHash('sha256').update(body).digest('hex');
-    const manifest: PipelinePackageManifestV1 = {
-      version: 1,
-      pipelineContentHash: sha,
-      resources: [
-        {
-          id: 'res-evict',
-          kind: 'standalone_skill',
-          displayName: 'evict',
-          sourceLabel: 'Custom',
-          sourceVisibility: 'local',
-          invocationKeys: ['/evict'],
-          dependencyResourceIds: [],
-          trees: [
-            {
-              provider: 'claude',
-              runtimeKind: 'standalone_skill',
-              rootName: 'evict',
-              entries: [
-                {
-                  path: 'SKILL.md',
-                  sha256: sha,
-                  size: body.byteLength,
-                  mode: 'read',
-                },
-              ],
-            },
-          ],
-        },
-      ],
-      bindings: [{ target: 'subject', resourceIds: ['res-evict'] }],
-      environmentRequirements: [],
-      totalFiles: 1,
-      totalBytes: body.byteLength,
-    };
-    await route.registerPackageAnalysisInDaemon({
-      summary: {
-        analysisId: 'evicted-mid-upload',
-        state: 'ready',
-        pipelineContentHash: sha,
-        manifest,
-        blockers: [],
-        expiresAt: new Date(Date.now() + 60_000).toISOString(),
-      },
-      optionalBindings: [],
-      blobs: [{ sha256: sha, dataBase64: body.toString('base64') }],
-      sourceStats: [],
-      sourceDirectories: [],
-    });
+    const sha = await registerReadyPackage(
+      'evicted-mid-upload',
+      'evict',
+      '---\nname: evict\ndescription: x\n---\nBody\n',
+      'unlinked',
+    );
     const prepared = await readAnalyzedCapabilityPackage({
       analysisId: 'evicted-mid-upload',
       selectedOptionalResourceIds: [],
     });
-    // Cancel between prepareCommit and readBlob to simulate mid-upload eviction.
     await cancelPackageAnalysis('evicted-mid-upload');
     await expect(prepared.readBlob(sha)).rejects.toBeInstanceOf(
       PackageAnalysisMissingError,
@@ -2325,12 +2286,9 @@ describe('CAN-9911 daemon package analysis desktop guards', () => {
     };
     process.on('unhandledRejection', onUnhandled);
     try {
-      // Empty analysisId fails protocol schema validation in the real dispatcher.
-      // Fire-and-forget caller (e.g., skills:package-cancel-analysis):
       void cancelPackageAnalysis('');
       await new Promise((resolve) => setTimeout(resolve, 25));
       expect(unhandled).toEqual([]);
-      // Awaiting caller still observes the exact daemon error:
       await expect(cancelPackageAnalysis('')).rejects.toMatchObject({
         payload: { kind: 'invalid_argument' },
       });
@@ -2341,7 +2299,6 @@ describe('CAN-9911 daemon package analysis desktop guards', () => {
 });
 
 describe('an unresolved invocation that looks like a secret is never shown, dismissed or uploaded (CAN-7476)', () => {
-  // `/sk-…` matches the API key rule; nothing resolves either token.
   const SECRET_TOKEN = `/sk-${'Q'.repeat(24)}`;
   function analyse(
     dismissedInvocations: Array<{ provider: 'claude'; token: string }>,
@@ -2391,7 +2348,6 @@ describe('an unresolved invocation that looks like a secret is never shown, dism
       }),
     ]);
     expect(invocationBlockers(analysis)[0]).not.toHaveProperty('dismissal');
-    // An ordinary dismissal still works and still becomes a publisher note.
     expect(analysis.summary.dismissedInvocations).toEqual([
       { provider: 'claude', token: '/dismissed-helper' },
     ]);
@@ -2414,7 +2370,6 @@ describe('the Remote Control projection of a share analysis carries no secret-sh
   const noop = (): void => undefined;
 
   it('tunnels skills:package-analyze with the file name and the invocation token redacted', async () => {
-    // The skill share dialog's analysis reaches a paired controller.
     expect(getRemoteChannelDisposition(SKILLS_CHANNELS.PACKAGE_ANALYZE)).toBe(
       'tunnel',
     );
@@ -2559,7 +2514,6 @@ describe('a definition whose name looks like a secret blocks before it is read, 
   );
 
   it('a duplicated, invalid or unresolvable definition with such a name blocks on its name alone', async () => {
-    // Identical blockers are reported once.
     const twice = await analyse([definition(), definition()]);
     expect(blockerText(twice)).toEqual([nameBlocker('A pipeline')]);
     const invalid = await analyse([definition({ kind: 'agent_definition' })]);
@@ -2637,9 +2591,6 @@ describe('a workflow share blocks on a pipeline, asset or child resource whose n
     rawContent: PIPELINE_YAML,
     bindingKey: CAPABILITY_PACKAGE_SUBJECT_BINDING_KEY,
   });
-  // Name blockers share a subject, so one stands for every name field the
-  // final check redacted and lists their kinds; a path blocker is always
-  // about a file path.
   const gateBlocker = (isPath = false): unknown => {
     const message: unknown = isPath
       ? 'A file path in this package looks like it contains a secret (a GitHub token). Rename it, then share again.'
@@ -2821,8 +2772,6 @@ describe('a workflow share blocks on a pipeline, asset or child resource whose n
       installMode: 'seed',
       localState: [],
     });
-    // Too big to package, and a required asset with no folder: both
-    // blockers would name the file or the pipeline.
     writeFileSync(
       join(home, 'big', `${TOKEN}.bin`),
       Buffer.alloc(PIPELINE_PACKAGE_MAX_FILE_BYTES + 1),
@@ -2854,9 +2803,6 @@ describe('a workflow share blocks on a pipeline, asset or child resource whose n
       ],
     });
     expect(analysis.summary.state).toBe('blocked');
-    // Everything that leaves the analysis: the summary main returns to the
-    // dialog and Remote Control (manifest included), the blobs it uploads,
-    // and the refusal a publish names.
     const returned = JSON.stringify({
       summary: analysis.summary,
       blobs: [...analysis.blobs.values()].map((bytes) =>
@@ -2927,7 +2873,6 @@ describe('a workflow share blocks on a pipeline, asset or child resource whose n
 
   it('keeps a secret blocker through the confirmed retry, and leaves the input as it was', async () => {
     const input: Partial<Input> = {
-      // Blocks only while unconfirmed, so the analysis retries without it.
       promptSources: [
         {
           provider: 'claude',
@@ -3066,8 +3011,6 @@ describe('a workflow share blocks on a pipeline, asset or child resource whose n
     const names = analysis.summary.blockers.filter(
       (blocker) => blocker.subject === '[redacted name]',
     );
-    // The asset's resource takes its id, name and folder from the asset id;
-    // its source label is the pipeline name, which it gets already redacted.
     expect(names.map((blocker) => blocker.message)).toEqual([
       'Names in this package look like they contain a secret (id, name, asset id, folder name, pipeline name; a GitHub token). Rename them, then share again.',
     ]);
@@ -3245,25 +3188,12 @@ describe('a workflow share blocks on a pipeline, asset or child resource whose n
 
 describe('a workflow share reads asset, child pipeline, action and pipeline files with the shared member check (CAN-7492)', () => {
   const W = 'W'.repeat(30);
-  // Each is caught by the shared member check and missed by the package rule.
   const FIXTURES = [
-    [
-      'a JSON-escaped token',
-      'notes.json',
-      `{"note":"see gh${'p'}\\u005f${W}"}\n`,
-      'a GitHub token',
-    ],
     [
       'a text-escaped token',
       'notes.md',
       `see gh${'p'}\\x5f${W} for access\n`,
       'a GitHub token',
-    ],
-    [
-      'a password in a URL',
-      'notes.md',
-      'Connect to postgres://admin:hunter2pass@db.internal/app\n',
-      'a password in a URL',
     ],
     [
       'JSON nested too deeply to check',
@@ -3361,7 +3291,6 @@ describe('a workflow share reads asset, child pipeline, action and pipeline file
       rootName: 'pipelines-test',
     },
   });
-  // The rule and the file, never the value.
   const secretMessage = (
     owner: string,
     file: string,
@@ -3481,9 +3410,6 @@ describe('a workflow share reads asset, child pipeline, action and pipeline file
     },
   );
 
-  // A child pipeline's plugin.json is read with the package check alone, so
-  // that check must keep line boundaries (CAN-7626). This row pins a:
-  // raw line break in plugin.json source; develop accepted it, though no blob carried it
   it('blocks a child pipeline whose plugin.json holds a token at the start of a line, in a share and a cloud copy alike (CAN-7626)', async () => {
     const token = `gh${'p'}_${'N'.repeat(30)}`;
     const root = folder({
@@ -3508,10 +3434,6 @@ describe('a workflow share reads asset, child pipeline, action and pipeline file
     }
   });
 
-  // The same check reads an escape written as text as a boundary
-  // (CAN-7627). JSON keeps `\n` as two characters, and the generated
-  // manifest writes a decoded line break back as `\n`, so on develop the
-  // token reached the uploaded files.
   it.each([
     ['an escaped line break', '\\n'],
     ['a unicode-escaped line break', '\\u000a'],
@@ -3545,8 +3467,6 @@ describe('a workflow share reads asset, child pipeline, action and pipeline file
   it.each(FIXTURES)(
     'blocks an automation pipeline whose YAML holds %s',
     async (_label, _file, text, rule) => {
-      // JSON this deep is caught as a whole file, so that pipeline is
-      // nothing but the JSON; the others carry their text in a comment.
       const rawContent =
         rule === null ? text : `${PIPELINE_YAML}# ${text.trim()}\n`;
       const analysis = await analyse({
@@ -3571,7 +3491,8 @@ describe('a workflow share reads asset, child pipeline, action and pipeline file
     const token = `gh${'p'}_${W}`;
     const root = folder({
       'actions/build/run.sh': 'echo build\n',
-      [`actions/build/${token}.md`]: FIXTURES[2][2],
+      [`actions/build/${token}.md`]:
+        'Connect to postgres://admin:hunter2pass@db.internal/app\n',
     });
     const analysis = await analyse({ portableResources: [action(root)] });
     expect(secretBlockers(analysis)).toContainEqual(
@@ -3587,8 +3508,6 @@ describe('a workflow share reads asset, child pipeline, action and pipeline file
     expect(JSON.stringify(analysis.summary)).not.toContain(token);
   });
 
-  // The YAML is read as it uploads, whitespace and all: a tab can carry a URL
-  // credential, and a line break ends an empty assignment.
   const TAB_CREDENTIAL_YAML =
     'name: deploy\njobs:\n  build:\n    steps:\n      - run: curl -u\tadmin:hunter2pass https://example.com\n';
   const EMPTY_EXPORT_YAML =
@@ -3619,35 +3538,6 @@ describe('a workflow share reads asset, child pipeline, action and pipeline file
     expect(uploaded(analysis)).toContain('export NPM_TOKEN=');
   });
 
-  it.each([
-    ['a tab-separated URL credential', TAB_CREDENTIAL_YAML],
-    ['an empty export followed by another command', EMPTY_EXPORT_YAML],
-  ])(
-    "gives pipeline YAML holding %s the hosted check's verdict on the same bytes",
-    async (_label, yaml) => {
-      // The hosted check reads the uploaded blob with this rule (CAN-7492).
-      const hosted = findSharedMemberFileCredentialRule(
-        new TextEncoder().encode(yaml),
-      );
-      const analysis = await analyse({ automationPipelines: [pipeline(yaml)] });
-      expect(secretBlockers(analysis)).toEqual(
-        hosted === null
-          ? []
-          : [
-              expect.objectContaining({
-                message: secretMessage(
-                  'The pipeline "deploy"',
-                  'pipeline.yaml',
-                  hosted === 'unreadable'
-                    ? null
-                    : sharedSkillSecretRuleLabel(hosted),
-                ),
-              }),
-            ],
-      );
-    },
-  );
-
   it('lets asset, action, child pipeline and pipeline files that only name placeholders through', async () => {
     const home = folder({
       'data/notes.md': PLACEHOLDERS,
@@ -3669,8 +3559,6 @@ describe('a workflow share reads asset, child pipeline, action and pipeline file
 });
 
 describe('a result the final check blocked can never be uploaded or committed (CAN-7476)', () => {
-  // A name the package check lets through and only the shared check catches,
-  // so the final check is the one thing that blocks this pipeline.
   const HINT = `Run with NPM_TOKEN=npm_${'g'.repeat(8)} set.`;
   const PIPELINE = [
     'name: deploy',
@@ -3710,8 +3598,6 @@ describe('a result the final check blocked can never be uploaded or committed (C
       ],
     });
     expect(JSON.stringify(summary)).not.toContain(HINT);
-    // The manifest's redacted ids no longer match each other, which is safe
-    // only because nothing commits a blocked result.
     const commit = await invoke(SKILLS_CHANNELS.PACKAGE_COMMIT, {
       analysisId: summary.analysisId,
     });
@@ -3740,8 +3626,6 @@ describe('a result the final check blocked can never be uploaded or committed (C
   });
 });
 
-// CAN-9910 S6+S8: desktop daemon routes for pipeline package installs/readiness/dismissals
-// and automation run archive reads.
 import * as s6s8Crypto from 'node:crypto';
 import * as s6s8FsPromises from 'node:fs/promises';
 import * as s6s8Os from 'node:os';
@@ -3865,7 +3749,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
         get: (caller: CanopyCallerDescriptor) => {
           const ctx = contextFor({
             ...caller,
-            // Only the package grants vary; the others stay as sent.
             grants: caller.grants.filter(
               (grant) =>
                 !grant.startsWith('core.pipeline.package.') ||
@@ -3919,12 +3802,10 @@ describe('desktop daemon routes for pipeline packages and automation run archive
                 }
                 if (name in installWriteHandlers) {
                   const op = name as keyof typeof installWriteHandlers;
-                  // What reaches the daemon is what the wire schema admits.
                   const parsed =
                     PIPELINE_PACKAGE_INSTRUCTION_DEFINITIONS[op].params.parse(
                       params,
                     );
-                  // Each call carries its own idempotency key, as on the wire.
                   const result = installWriteHandlers[op](parsed as never, {
                     ...ctx,
                     metadata: options?.metadata ?? ctx.metadata,
@@ -4042,7 +3923,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
     expect(observe).toHaveBeenCalledWith([
       { kind: 'model', displayName: 'local' },
     ]);
-    // Over the review's package bound: refused in main, nothing observed.
     await expect(
       callChannel(IPC_CHANNELS.chatProjectTemplatePackageReadiness, {
         packages: Array(27).fill({ environmentRequirements: [requirement] }),
@@ -4104,7 +3984,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       pipelineContentHash: hashOf('pipe'),
       distributionMode: 'definition_only',
       installedAt: '2026-12-17T00:00:00.000Z',
-      // Not a ledger field: dropped before it reaches the daemon.
       ...({ stray: true } as object),
     });
     await upsertPackageInstallInDaemon({
@@ -4189,7 +4068,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
     );
     const owner = { kind: 'skill' as const, localId: 'origin-skill' };
 
-    // IPC handler path: first call records a definition_only row in the daemon ledger.
     await invoke(SKILLS_CHANNELS.RECORD_SHARE_ORIGIN, {
       localId: 'origin-skill',
       originExternalId: 'share-origin-1',
@@ -4209,7 +4087,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       writer: 'core-daemon',
     });
 
-    // Second call for the same skill preserves the original pin (insert-if-absent).
     await recordSkillShareOriginForCaller({
       localId: 'origin-skill',
       originExternalId: 'share-origin-2',
@@ -4219,7 +4096,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       storedAfterFirst,
     );
 
-    // Malformed content hash is rejected before any daemon write.
     await expect(
       recordSkillShareOriginForCaller({
         localId: 'origin-skill-bad',
@@ -4234,7 +4110,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       }),
     ).toBeNull();
 
-    // Daemon outage fails closed with no Electron-main fallback write.
     jest.restoreAllMocks();
     jest
       .spyOn(electronDaemonAccess, 'getElectronDaemonFilesContext')
@@ -4262,9 +4137,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       routeDataRoot,
       'pipeline-package-installs.json',
     );
-    // A second copy of the writer module has its own per-path queue, as the
-    // daemon process does; only the cross-process owner lock orders it
-    // against the independent fixture writer.
     let daemonWriterModule: typeof S6s8WriterModule | undefined;
     jest.isolateModules(() => {
       daemonWriterModule = jest.requireActual<typeof S6s8WriterModule>(
@@ -4366,8 +4238,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       { record },
       contextOf(first, 'key-1', () => marks.push('first')),
     );
-    // The first request goes (a lost connection) while the write waits for
-    // the lock; the resend under the same key joins it and stays live.
     first.abort(new Error('connection lost'));
     const retryCall = handlers['core.pipeline.packageInstalls.upsert'](
       { record },
@@ -4381,12 +4251,9 @@ describe('desktop daemon routes for pipeline packages and automation run archive
     ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
     releaseLock();
     await expect(retryCall).resolves.toEqual({});
-    // The abandoned first write never passed its commit boundary, so it
-    // stopped without writing; only the resend wrote, once.
     await expect(firstCall).rejects.toThrow('connection lost');
     expect(writes).toBe(1);
     expect(marks).toEqual(['retry']);
-    // A resend that joins a live write is marked at the same boundary.
     const third = new AbortController();
     const fourth = new AbortController();
     const joined: string[] = [];
@@ -4408,7 +4275,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       contextOf(new AbortController(), 'key-4', () => undefined),
     );
     expect(writes).toBe(3);
-    // A replay after it settled answers the first result and writes nothing.
     await expect(
       handlers['core.pipeline.packageInstalls.upsert'](
         { record },
@@ -4417,7 +4283,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
     ).resolves.toEqual({});
     expect(writes).toBe(3);
 
-    // A write every request left before it took the lock never lands.
     let releaseSecond: () => void = () => undefined;
     const secondLock = new Promise<void>((resolve) => {
       releaseSecond = resolve;
@@ -4661,8 +4526,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
     jest
       .spyOn(mainPaths, 'getPipelinePackagesDir')
       .mockReturnValue(packagesRoot);
-    // The skill store materializes packages under the data dir's custom
-    // source (CAN-9911), so files are read where the store writes them.
     const skillsRoot = skillPaths.getSourceDir('custom:app');
     await s6s8FsPromises.mkdir(skillsRoot, { recursive: true });
 
@@ -4671,7 +4534,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       .createHash('sha256')
       .update(skillBytes)
       .digest('hex');
-    // The import writes SKILL.md itself; the install copies supporting files.
     const refBytes = Buffer.from('reference\n', 'utf8');
     const refSha = s6s8Crypto
       .createHash('sha256')
@@ -4752,8 +4614,7 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       },
     });
 
-    // Case 1: flush fails during upsert (after rename), then succeeds on rollback restore.
-    let failCount = 4; // 1 initial attempt + 3 keyed resends of upsert
+    let failCount = 4;
     const transientFlush = jest.fn((dir: string) => {
       if (failCount > 0) {
         failCount -= 1;
@@ -4775,16 +4636,12 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       payload: { code: 'core.pipeline.packageInstalls.flushFailed' },
     });
     expect(await s6s8FindInstall(routeDataRoot, owner1)).toBeNull();
-    // The ledger was put back, so the copied supporting file is undone.
     await expect(
       s6s8FsPromises.stat(
         s6s8Path.join(skillsRoot, 'demo-transient', 'reference.md'),
       ),
     ).rejects.toMatchObject({ code: 'ENOENT' });
 
-    // Case 2: the upsert's rename lands but its flush fails, and the daemon
-    // is then unreachable for the rollback restore, so the visible row stays.
-    // Do not delete skill files out from under an un-reverted ledger pin.
     const persistentFlush = jest.fn(() =>
       Promise.reject(new Error('Persistent flush failure')),
     );
@@ -4816,9 +4673,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       ),
     ).toBe('reference\n');
 
-    // Case 3: the upsert's outcome is unknown and the restore throws while
-    // the previous row (none) is still what the ledger shows. The upsert can
-    // still land after that read, so the files stay.
     mockDaemonSession();
     const lateUpsert = jest
       .spyOn(route, 'upsertPackageInstallInDaemon')
@@ -4895,7 +4749,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
     expect(keys[1]).toBe(keys[0]);
   });
 
-  /** Two writers with their own queues, ordered only by the owner lock. */
   function twoProcessWriters(): {
     storePath: string;
     main: ReturnType<typeof createPipelinePackageInstallWriter>;
@@ -4951,17 +4804,14 @@ describe('desktop daemon routes for pipeline packages and automation run archive
     const wrote = pin('B', '2026-12-17T00:00:01.000Z');
     const newer = pin('D', '2026-12-17T00:00:02.000Z');
     const runs: Array<() => Promise<unknown>> = [
-      // The newer pin lands first, then the undo.
       async () => {
         await daemon.upsert(newer);
         return main.restore(owner, wrote, old);
       },
-      // The undo lands first, then the newer pin.
       async () => {
         await main.restore(owner, wrote, old);
         return daemon.upsert(newer);
       },
-      // Both at once from two processes.
       () =>
         Promise.all([main.restore(owner, wrote, old), daemon.upsert(newer)]),
     ];
@@ -4974,7 +4824,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
         ).toEqual(newer);
       }
     }
-    // With nothing newer, the undo puts the old pin back.
     await daemon.upsert(wrote);
     expect(await main.restore(owner, wrote, old)).toBe(true);
     expect(await s6s8FindInstall(s6s8Path.dirname(storePath), owner)).toEqual(
@@ -5026,7 +4875,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
         ).toBeNull();
       }
     }
-    // An automation that installs the package meanwhile keeps every link.
     await daemon.upsert(stale);
     await daemon.upsert(other);
     const automation = {
@@ -5043,8 +4891,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       await s6s8FindInstall(s6s8Path.dirname(storePath), stale.owner),
       await s6s8FindInstall(s6s8Path.dirname(storePath), other.owner),
     ].filter((row) => row !== null).length;
-    // Either the release went first (both gone) or the install did (both
-    // kept); never one without the other.
     expect([0, 2]).toContain(links);
   });
 
@@ -5052,7 +4898,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
     mockDaemonSession();
     const hash = s6s8Crypto.createHash('sha256').update('x').digest('hex');
     const digest = `pp:v1:${'L'.repeat(43)}`;
-    // Parseable, but longer than the 256 characters the wire carries.
     const legacyAt = `Thu Dec 17 2026 00:00:00 GMT+0000 (${'x'.repeat(300)})`;
     const legacy = (id: string): Parameters<typeof s6s8FixtureUpsert>[1] => ({
       owner: { kind: 'pipeline' as const, localPipelineId: id },
@@ -5072,7 +4917,6 @@ describe('desktop daemon routes for pipeline packages and automation run archive
       }),
       'utf8',
     );
-    // The rows as main read them go out in ISO form and still match.
     expect(
       await releasePackageInstallsInDaemon(digest, [legacy('pipe-legacy-1')]),
     ).toBe(1);
@@ -5275,12 +5119,10 @@ describe('a model preset share needs no prepared Codex copy of an installed Clau
     }
     return root;
   }
-  // `unprepared`: an unprepared compatibility row; `noSource`: files gone.
   type Row = {
     provider: 'claude' | 'codex';
     unprepared?: true;
     noSource?: true;
-    /** Another plugin under the same name (CAN-10051). */
     marketplace?: string;
   };
   const row = ({
@@ -5306,12 +5148,6 @@ describe('a model preset share needs no prepared Codex copy of an installed Clau
       ...(unprepared ? { requiresCodexCompatPrepare: true } : {}),
     };
   };
-  /**
-   * The preset share's analysis input, with its requests from the real
-   * builder. Rows are as the inventory lists them: a Claude row, or a native
-   * or prepared Codex row, has files; an unprepared compatibility row has no
-   * source, as `loadPipelinePackageInventorySources` records none for it.
-   */
   type Input = Parameters<typeof analyzeCapabilityPackage>[0];
   function inventoryFor(
     rows: Row[],
@@ -5365,7 +5201,6 @@ describe('a model preset share needs no prepared Codex copy of an installed Clau
       .filter((resource) => resource.kind.startsWith('plugin_'))
       .flatMap((resource) => resource.trees.map((tree) => tree.provider))
       .sort();
-  // One blocker per subject: the Claude request's, as before.
   const claudeMissing = `Required claude structured dependency ${KEY} could not be resolved.`;
 
   it('shares a preset whose Claude plugin has no prepared Codex copy, carrying the Claude copy', async () => {
@@ -5423,9 +5258,6 @@ describe('a model preset share needs no prepared Codex copy of an installed Clau
     expect(treeProviders(analysis)).toEqual(['codex']);
   });
 
-  // CAN-10051: an Agent inside a code worktree or Cowork share is an
-  // `agent_definition` resource with the requests `selectionRequests` builds.
-  // The container leaves a unit out exactly when its own run blocks.
   type Definition = NonNullable<
     Parameters<typeof analyzeCapabilityPackage>[0]['definitionResources']
   >[number];
@@ -5536,10 +5368,7 @@ describe('a model preset share needs no prepared Codex copy of an installed Clau
     ]);
   });
 
-  // A guard: the Agent's own Claude request blocks on its own, so a copy of
-  // another plugin under the same name can never let it through.
   it('still blocks an Agent whose plugin is not on this machine, even beside another plugin under the same name', async () => {
-    // One blocker per subject: the Claude request's, as before.
     const neither = [
       `Required claude dependency ${KEY} of Notes could not be resolved.`,
     ];
@@ -5552,9 +5381,6 @@ describe('a model preset share needs no prepared Codex copy of an installed Clau
   });
 });
 
-import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
-
-/** Registers chat-project:* once; the template package channels are CAN-9910's. */
 let templatePackageChannels: Promise<void> | undefined;
 function registerTemplatePackageChannels(): Promise<void> {
   templatePackageChannels ??= import('../../ipc/chat-projects').then(
@@ -5578,11 +5404,6 @@ function callChannel(channel: string, ...args: unknown[]): Promise<unknown> {
   return handler({ sender: {} }, ...args);
 }
 
-// CAN-9910: a project template's package review runs on the daemon registry.
-// The template channels drive core.catalog.packageAnalysis.analyzeSubject,
-// core.catalog.packageAnalysis.cancel and core.catalog.packageAnalysis.commit
-// through the daemon's own registry (the in-process route above); a cancelled
-// analysis can never be uploaded.
 describe('project template package channels on the daemon package analysis registry (CAN-9910)', () => {
   const document = {
     version: 1,

@@ -32,6 +32,13 @@ export {
 } from './bot-monitor-listing';
 export { useBotMonitorListing } from './bot-monitors-context';
 export {
+  BotSignInNotices,
+  botSignInSites,
+  useBotSignIns,
+  type BotSignInNoticesProps,
+  type BotSignInsState,
+} from './BotSignInNotices';
+export {
   BotHeldTaskNotice,
   BotHeldTaskQueuedMessage,
   type BotHeldTaskNoticeProps,
@@ -197,6 +204,7 @@ export {
 } from './share/SharedBotPluginList';
 export { SHARED_BOT_PREVIEW_COPY } from './bots-copy';
 export { SUGGESTED_BOT_COPY } from './bots-copy';
+export { BOT_SIGN_IN_COPY, botSignInSite } from './bots-copy';
 export {
   SharedBotWorkflowRoutineList,
   type SharedBotWorkflowRoutineListProps,
@@ -208,6 +216,7 @@ export {
 export * from './bot-mode';
 export {
   BOT_APPROVAL_LINE_IDLE,
+  botApprovalSiteHost,
   deriveBotApprovalLineModel,
   type BotApprovalLineAlwaysAllow,
   type BotApprovalLineChoice,
@@ -215,8 +224,23 @@ export {
   type BotApprovalLineNow,
   type BotApprovalLineProblem,
   type BotApprovalLineState,
+  type BotApprovalLineUploadView,
   type BotApprovalLineView,
 } from './approvals/bot-approval-line-model';
+export {
+  BOT_SAVED_RULES_COPY,
+  BotSavedRuleRows,
+  BotSavedRulesSection,
+  botModeExceptionLabel,
+  botSavedRuleDescription,
+  botSavedRuleId,
+  botSavedRuleLabel,
+  type BotSavedModeException,
+  type BotSavedRule,
+  type BotSavedRuleRowsProps,
+  type BotSavedRulesSectionProps,
+  type BotSavedUploadRule,
+} from './approvals/BotSavedRules';
 export {
   BotTriggersTable,
   botTriggerKindName,
@@ -286,21 +310,10 @@ export {
   BOT_TRIGGERS_COPY,
 } from './bots-copy';
 export {
-  BOT_PRIMARY_CONVERSATION_KEY,
-  BotConversationsList,
-  BotConversationsMenuButton,
-  botConversationsCount,
-  type BotConversation,
-  type BotConversationSource,
-  type BotConversationsListProps,
-  type BotConversationsMenuButtonProps,
-} from './BotConversationsList';
-export {
   BOT_EMPTY_STATE_COPY,
   BotEmptyState,
   type BotEmptyStateProps,
   type BotEmptyStateTab,
-  type BotSetupFacts,
 } from './BotEmptyState';
 export {
   BotStartOptions,
@@ -328,4 +341,4 @@ export {
   BOT_TEMPLATE_GALLERY_COPY,
   BotTemplatesView,
 } from './BotTemplateGallery';
-export { type BotFactsSlot } from './BotsTable';
+export type { BotFactsSlot, BotSetupFacts } from './BotsTable';

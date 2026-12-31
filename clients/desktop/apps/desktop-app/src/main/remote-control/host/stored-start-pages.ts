@@ -30,14 +30,6 @@ async function manifestStartPage(
   return (await readCanopyJson(repoPath).catch(() => null))?.startPage;
 }
 
-/**
- * The start pages a project stores now (CAN-7082), by field: its own setting,
- * its Cowork setting, the target worktree's canopy.json and its source's, as
- * `resolveProjectStartPage` finds them. An id the handler would refuse reads
- * nothing, so it never names another record. A project whose settings can't
- * be read refuses the call, since a stripped URL would otherwise replace its
- * stored one.
- */
 export const readStoredStartPages: StoredStartPages = async (
   projectId,
   worktreeId,

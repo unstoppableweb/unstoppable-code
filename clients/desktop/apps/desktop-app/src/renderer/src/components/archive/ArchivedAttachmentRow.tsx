@@ -10,7 +10,6 @@ interface ArchivedAttachmentRowProps {
   readonly onReveal: () => void;
 }
 
-/** One retained attachment: its file icon, name, date, Open and Reveal. */
 export function ArchivedAttachmentRow({
   filename,
   createdAt,
@@ -32,7 +31,6 @@ export function ArchivedAttachmentRow({
         <span className="shrink-0 text-2xs fg-secondary">
           {formatDateOrEmpty(createdAt)}
         </span>
-        {/* Hover-revealed, and shown while focused inside. */}
         <span className="flex shrink-0 gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
           <Button
             size="compact"

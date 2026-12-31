@@ -8,7 +8,6 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 
-/** An actual stopped removal, not an injected refusal or rendered mock. */
 export function seedWorktreeRecoveryFixture({
   userDataDir,
   workspaceId = 'demo-ts-pnpm-vite',

@@ -8,27 +8,10 @@ import {
   mergeControllerUrl,
 } from './controller-remote-urls';
 
-/**
- * Start pages a controller sends back (CAN-7082). The controller only ever
- * gets a start page's URL through `controllerCredentialFreeUrl`, so an
- * unchanged one would overwrite the stored token. Before the call reaches
- * main, each URL the controller sent exactly as it got it is replaced by the
- * stored value of the same field it came from; any other URL is stored as
- * sent, without the old credential (`mergeControllerUrl`). A field is only
- * ever compared with its own stored value, so it never receives another
- * field's credential. A saved MCP server's URLs are merged by core-daemon
- * inside its save instead (`mergeMcpControllerServerUrls`), which
- * refuses a changed one.
- */
-
-/** The start pages a project stores now, by the field each is stored in. */
 export interface StoredStartPageFields {
-  /** The project's own setting; `null` when it is turned off. */
   readonly local?: ProjectStartPage | null;
   readonly cowork?: ProjectStartPage;
-  /** The target worktree's canopy.json, when a worktree is named. */
   readonly worktreeManifest?: ProjectStartPage;
-  /** The project source's canopy.json, which a new worktree starts from. */
   readonly sourceManifest?: ProjectStartPage;
 }
 
@@ -37,13 +20,11 @@ export type StoredStartPages = (
   worktreeId: string | undefined,
 ) => Promise<StoredStartPageFields>;
 
-/** Which stored start page a write replaces. */
 type StartPageField = 'local' | 'cowork' | 'manifest';
 
 export const CONTROLLER_START_PAGE_UNREADABLE =
   "This computer couldn't check the saved start page, so nothing was changed.";
 
-/** The URL fields each channel merges, as remote-url-fields.json records them. */
 export const CONTROLLER_URL_WRITEBACK_FIELDS: Readonly<
   Record<string, readonly string[]>
 > = {
@@ -59,7 +40,6 @@ interface StartPageOwner {
   readonly projectId: string;
   readonly worktreeId?: string;
   readonly field: StartPageField;
-  /** A sidebar item, compared first with the start page delivered to it. */
   readonly sidebarItem?: true;
 }
 
@@ -69,7 +49,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The URL of a `{ kind: 'url' }` start page, or `undefined`. */
 function startPageUrl(value: unknown): string | undefined {
   return isRecord(value) &&
     value.kind === 'url' &&
@@ -91,7 +70,6 @@ async function withStartPageUrl(
     : { ...record, startPage: { ...record.startPage, url: merged } };
 }
 
-/** A request object's start page, owned by the project its `idField` names. */
 function requestStartPage(
   idField: string,
   field: StartPageField,
@@ -117,7 +95,6 @@ function requestStartPage(
   };
 }
 
-/** Sidebar items other than Cowork ones, whose start page this save admits. */
 function isSavedStartPageItem(
   item: unknown,
 ): item is Record<string, unknown> & { id: string } {
@@ -163,11 +140,6 @@ const START_PAGE_WRITES: Readonly<
   ),
 };
 
-/**
- * The stored start page a write replaces: an apply-source-changes write
- * replaces the target worktree's canopy.json, or the source's, which a new
- * worktree starts from.
- */
 function replacedStartPage(
   fields: StoredStartPageFields,
   owner: StartPageOwner,
@@ -185,10 +157,6 @@ function stringList(value: unknown): string[] {
     : [];
 }
 
-/**
- * The workspaces a `projects:save` kept as they were, whose delivered baseline
- * stays the one they were edited from (`getSidebarItemsPreserveWorkspaceIds`).
- */
 function preservedWorkspaceIds(result: unknown): Set<string> {
   if (!isRecord(result)) return new Set();
   const warnings = Array.isArray(result.warnings) ? result.warnings : [];
@@ -202,7 +170,6 @@ function preservedWorkspaceIds(result: unknown): Set<string> {
   ]);
 }
 
-/** Each sidebar item's start page URL, by item id. */
 function deliveredStartPages(items: unknown): Map<string, string> {
   const delivered = new Map<string, string>();
   if (!Array.isArray(items)) return delivered;
@@ -214,29 +181,12 @@ function deliveredStartPages(items: unknown): Map<string, string> {
   return delivered;
 }
 
-/** One host session's start page merges. */
 export class ControllerUrlWritebacks {
-  /**
-   * The start page URLs main last delivered to each bridge window, by item
-   * id, as `projects:save` keeps its `deliveredSidebarItems` baseline: from
-   * the last `projects:load` reply, then each save's submitted items. They
-   * hold credentials: never logged, serialized or sent, and cleared when the
-   * session ends or its pairing is revoked.
-   */
   private readonly delivered = new Map<RemoteSurface, Map<string, string>>();
-  /**
-   * Each bridge window's newest `projects:load`, as main numbers them in
-   * `projectsLoadGenerations`: an older load that finishes later never
-   * replaces the newer one's delivered values.
-   */
   private readonly loads = new Map<RemoteSurface, number>();
 
   constructor(private readonly stored: StoredStartPages | undefined) {}
 
-  /**
-   * The call's arguments with each start page URL the controller sent back
-   * unchanged replaced by the stored value it came from.
-   */
   async merge(
     surface: RemoteSurface,
     channel: string,
@@ -265,10 +215,6 @@ export class ControllerUrlWritebacks {
     });
   }
 
-  /**
-   * Numbers a call about to reach main: a `projects:load` gets the bridge
-   * window's next load number, any other call `undefined`.
-   */
   begin(surface: RemoteSurface, channel: string): number | undefined {
     if (channel !== IPC_CHANNELS.projectsLoad) return undefined;
     const load = (this.loads.get(surface) ?? 0) + 1;
@@ -276,11 +222,6 @@ export class ControllerUrlWritebacks {
     return load;
   }
 
-  /**
-   * Records what main delivered to the bridge window for the next save. A
-   * `projects:load` records only while it is the window's newest (`load`,
-   * from `begin`).
-   */
   record(
     surface: RemoteSurface,
     channel: string,
@@ -312,7 +253,6 @@ export class ControllerUrlWritebacks {
     this.delivered.set(surface, next);
   }
 
-  /** Drops every delivered value. */
   clear(): void {
     this.delivered.clear();
     this.loads.clear();

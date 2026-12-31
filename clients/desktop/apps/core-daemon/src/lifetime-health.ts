@@ -1,34 +1,55 @@
 import type { RuntimeHealthCheck, RuntimeService } from '@canopy/core-runtime';
-import type { CanopyOwnerHandover } from '@canopy/core-runtime/node';
+import type {
+  CanopyObligationRegistry,
+  CanopyOwnerHandover,
+} from '@canopy/core-runtime/node';
 import type { DaemonLifetimeMode } from './arguments';
+import type { DaemonBackgroundLifetime } from './background-lifetime';
 
-/** The lifetime check's name; `daemon status` reads its `details`. */
 export const DAEMON_LIFETIME_SERVICE = 'core.daemon.lifetime';
+export const CHAT_REPLY_HOLD = 'chat turn';
+export const CHAT_SAVE_HOLD = 'chat turn save';
+export const BRANCH_NAMING_HOLD = 'branch naming';
+export const WORKFLOW_RUN_HOLD = 'pipeline execution';
+export const PAIRED_RUN_STOP_HOLD = 'paired device run stop';
 
-/** Set once the control plane serves; until then the check reports no owner. */
 export interface DaemonLifetimeReport {
   current?: {
     readonly lifetime: DaemonLifetimeMode;
-    readonly handover: Pick<CanopyOwnerHandover, 'state'> | undefined;
+    readonly handover:
+      | Pick<CanopyOwnerHandover, 'state' | 'ownerProcessGone'>
+      | undefined;
+    readonly background?: Pick<DaemonBackgroundLifetime, 'held'>;
   };
 }
 
-/**
- * CAN-10787: reports `lifetime`, `owner` (`none` without a composed handover)
- * and `ownerGeneration` under `details`. A service daemon that could not
- * compose its handover (no peer addon) warns: nobody can ever claim it.
- */
+export function ownerIsGone(
+  handover: Pick<CanopyOwnerHandover, 'state' | 'ownerProcessGone'> | undefined,
+  { neverHadOne }: { readonly neverHadOne: boolean },
+): boolean {
+  if (!handover) return false;
+  if (handover.ownerProcessGone()) return true;
+  if (!neverHadOne) return false;
+  const { owner, ownerGeneration } = handover.state();
+  return owner === 'vacant' && ownerGeneration === 0;
+}
+
 export function daemonLifetimeService(
   lifetime: DaemonLifetimeMode,
   report: DaemonLifetimeReport,
+  obligations: Pick<CanopyObligationRegistry, 'count'>,
 ): RuntimeService {
   const health = (): RuntimeHealthCheck => {
     const composed = report.current;
     const state = composed?.handover?.state();
     const details = {
-      lifetime,
+      lifetime: composed?.background?.held() ? 'background' : lifetime,
       owner: state?.owner ?? 'none',
       ownerGeneration: state?.ownerGeneration ?? 0,
+      running: {
+        chats: obligations.count(CHAT_REPLY_HOLD),
+        runs: obligations.count(WORKFLOW_RUN_HOLD),
+      },
     };
     if (lifetime === 'service' && composed && !state)
       return {

@@ -137,9 +137,6 @@ function createKeyedReplayCache<T>(limits: {
         context.markDispatched?.();
         return existing.outcome;
       }
-      // Evict settled entries first to make room for this save; never evict an
-      // in-flight entry whose write is still queued, and refuse new unique keys
-      // before dispatch only if pending entries alone saturate the cache.
       evict(Math.max(0, limits.entries - 1));
       if (replays.size >= limits.entries) {
         throw new CanopyOperationError({
@@ -272,30 +269,18 @@ export interface CoreAppAdvisorWorkspaceModuleOptions {
   readonly platform?: NodeJS.Platform;
   readonly syncDirectory?: (directoryPath: string) => Promise<void>;
   readonly warn?: (message: string, error?: unknown) => void;
-  /** Stamps `lastTouchedAt` on `app-advisor` Work Entries when Auto Delete turns on. */
   readonly touchAllWorkEntries: AppAdvisorSettingsStoreOptions['touchAllWorkEntries'];
-  /** Absent on hosts without a chat writer. Never skip an enabled sweep. */
   readonly expireArchives?: (
     beforeMs: number,
     signal: AbortSignal,
     checkActive: () => void,
   ) => Promise<CoreAppAdvisorSettingsLoadResult['legacyExpiry']>;
-  /** Live lease check invoked before queue admission and before disk commit. */
   readonly touchLease?: (leaseId: string) => void;
-  /** Replay cache bounds (tests may lower them). */
   readonly replayLimits?: { readonly entries: number; readonly bytes: number };
-  /** Test seam passed through to `createAppAdvisorInstructionsStore`. */
   readonly beforeFirstWrite?: AppAdvisorInstructionsStoreOptions['beforeFirstWrite'];
-  /** Test seam passed through to `createAppAdvisorInstructionsStore`. */
   readonly beforeMirrorWrite?: AppAdvisorInstructionsStoreOptions['beforeMirrorWrite'];
-  /** Optional clock seam passed through to `createAppAdvisorSettingsStore`. */
   readonly now?: AppAdvisorSettingsStoreOptions['now'];
-  /**
-   * The directory search inputs `core.appAdvisor.fileIndex.get` walks with
-   * (CAN-9909), read lazily: the daemon composes them after this module.
-   */
   readonly fileIndexInputs?: () => AppAdvisorFileIndexInputs | undefined;
-  /** Tests only: a smaller file index page. */
   readonly fileIndexLimits?: { pageFiles?: number; pageBytes?: number };
 }
 
@@ -305,11 +290,6 @@ export interface CoreAppAdvisorWorkspaceRuntime {
   readonly settings: AppAdvisorSettingsStore;
 }
 
-/**
- * `core.appAdvisor.instructions.{scaffold,load,save}` and
- * `core.appAdvisor.settings.save` on `core-daemon` (CAN-9910), and the
- * home's file index `core.appAdvisor.fileIndex.get` (CAN-9909).
- */
 export function createCoreAppAdvisorWorkspaceRuntime(
   options: CoreAppAdvisorWorkspaceModuleOptions,
 ): CoreAppAdvisorWorkspaceRuntime {
@@ -348,8 +328,6 @@ export function createCoreAppAdvisorWorkspaceRuntime(
     phase: 'beforeDispatch' | 'queued',
   ): void => {
     if (context.lease !== undefined && options.touchLease !== undefined) {
-      // Check lease liveness first: `controlPlane.leases.holder(leaseId)`
-      // aborts `context.signal` on the spot if the lease expired.
       options.touchLease(context.lease.leaseId);
     }
     if (context.signal.aborted) {
@@ -420,8 +398,6 @@ export function createCoreAppAdvisorWorkspaceRuntime(
             error: unknown,
           ): never => {
             checkNotEnded(context, 'beforeDispatch');
-            // Host errors can include paths or account data. Keep the cause
-            // in process and log only its class and the failing phase.
             const cause =
               error instanceof Error ? error.constructor.name : typeof error;
             options.warn?.(`Settings view ${phase} failed (${cause}).`);
@@ -441,8 +417,6 @@ export function createCoreAppAdvisorWorkspaceRuntime(
           const workspace = await settings.read().catch((error: unknown) => {
             throw mapSettingsError(error);
           });
-          // The instruction load can recover a managed pair. Keep the same
-          // serialization and lease checks as the standalone instruction.
           const draft = await instructions
             .load(() => checkNotEnded(context, 'beforeDispatch'))
             .catch((error: unknown) => {

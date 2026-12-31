@@ -9,11 +9,6 @@ import { ActivityCardRowMenu } from '@canopy/ui-app';
 import { EditBigIcon, NoteIcon } from '@canopy/ui-shared/icons/AppIcons';
 import { MentionIcon, TrashIcon } from './workspace-items-shared';
 
-/**
- * Notes or Prompts inside the Activity card: one plain row per item. A row
- * opens the item; Mention in chat and Delete stay on a right-click menu, and
- * Delete asks first, as the panel row's inline confirmation does.
- */
 export function WorkspaceMarkdownItemsCardList({
   items,
   kind,
@@ -30,9 +25,8 @@ export function WorkspaceMarkdownItemsCardList({
   readonly testIdPrefix: string;
   readonly openFailed: boolean;
   readonly onView: (item: WorkspaceNoteItem) => void;
-  /** Absent in read-only scopes, with `onDelete`: the row has no menu. */
   readonly onMention?: (item: WorkspaceNoteItem) => void;
-  readonly onDelete?: (itemId: string) => Promise<void>;
+  readonly onDelete?: (item: WorkspaceNoteItem) => Promise<void>;
 }): JSX.Element {
   const visible = items;
   const [deleting, setDeleting] = useState<WorkspaceNoteItem | null>(null);
@@ -98,7 +92,7 @@ export function WorkspaceMarkdownItemsCardList({
           destructive
           onConfirm={(): void => {
             setBusy(true);
-            void onDelete(deleting.id).finally(() => {
+            void onDelete(deleting).finally(() => {
               setBusy(false);
               setDeleting(null);
             });

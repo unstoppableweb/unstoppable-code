@@ -80,29 +80,9 @@ import {
   type SidebarRowFixture,
 } from './changeReviewData';
 
-/**
- * Dev-only review page for the batch of UI fixes that landed in
- * `601a4d1575..e4a26ccc52`: one section per fix, each with the "Before"
- * described in words and the "After" rendered by the real components with
- * seeded props. Reachable from the sidebar More menu when
- * {@link isChangeReviewPageEnabled} allows it. The page renders in whatever
- * theme and color mode the app is in — toggle those from Settings.
- *
- * Mirrors the other gallery pages: flag gate at the page boundary, a data
- * module holding the fixtures, and the shared section/card chrome.
- */
+const noop = (): void => {};
 
-const noop = (): void => {
-  // Gallery controls are inert.
-};
-
-const noopAsync = async (): Promise<void> => {
-  // Gallery controls are inert.
-};
-
-// ---------------------------------------------------------------------------
-// Shared chrome
-// ---------------------------------------------------------------------------
+const noopAsync = async (): Promise<void> => {};
 
 function Caption({ children }: { children: ReactNode }): JSX.Element {
   return <p className="text-2xs leading-relaxed fg-secondary">{children}</p>;
@@ -110,7 +90,7 @@ function Caption({ children }: { children: ReactNode }): JSX.Element {
 
 function StageLabel({ children }: { children: ReactNode }): JSX.Element {
   return (
-    <p className="text-3xs font-semibold uppercase fg-secondary">{children}</p>
+    <p className="text-3xs font-medium uppercase fg-secondary">{children}</p>
   );
 }
 
@@ -151,10 +131,6 @@ function ReviewSection({ section, children }: ReviewSectionProps): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------------------------
-// 1. Git action buttons — real WorktreeTopBar rows from the Header States seed
-// ---------------------------------------------------------------------------
-
 function GitActionsAfter({ ready }: { ready: boolean }): JSX.Element {
   if (!ready) {
     return <Caption>Seeding…</Caption>;
@@ -176,10 +152,6 @@ function GitActionsAfter({ ready }: { ready: boolean }): JSX.Element {
     </Stack>
   );
 }
-
-// ---------------------------------------------------------------------------
-// 2. User bubbles — the real ChatMessageItem and QueuedMessageBubble
-// ---------------------------------------------------------------------------
 
 function UserBubblesAfter(): JSX.Element {
   return (
@@ -237,10 +209,6 @@ function UserBubblesAfter(): JSX.Element {
     </Surface>
   );
 }
-
-// ---------------------------------------------------------------------------
-// 3. Activity cards — shared header + desktop body-only chrome
-// ---------------------------------------------------------------------------
 
 function ActivityCardIconGlyph({
   icon,
@@ -300,9 +268,6 @@ function ActivityCardsAfter(): JSX.Element {
               subtitle={card.subtitle}
               collapsedIconColor="amber"
             >
-              {/* The shipping composition: the shared header above, the
-                  desktop body-only section below, whose header action is
-                  portaled into the shared title-row controls slot. */}
               <ActivitySectionChromeContext.Provider value="body-only">
                 <DesktopPanelSection
                   icon={<ActivityCardIconGlyph icon={card.id} />}
@@ -358,10 +323,6 @@ function ActivityCardsAfter(): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------------------------
-// 4. Sleep paused chip — the shipping chip floating over a mock panel area
-// ---------------------------------------------------------------------------
-
 function SleepPausedPillAfter(): JSX.Element {
   return (
     <Stack gap="inline">
@@ -371,15 +332,11 @@ function SleepPausedPillAfter(): JSX.Element {
         data-testid="change-review-panel-area"
       >
         <div className="h-80">
-          {/* Placeholder panel content: the chip floats over whatever is
-            there, so the stand-in is deliberately unremarkable. */}
           <div className="flex h-9 items-center gap-2 px-3 text-xs fg-secondary">
             <TerminalIcon size={14} />
             Panel
           </div>
           <PanelPreviewLines />
-          {/* Same anchoring as the app's bottom status host: `right-3 bottom-3`
-            in the shell's bottom-right corner, floating over the content. */}
           <div className="pointer-events-none absolute right-3 bottom-3 z-10 flex items-center justify-end [&>*]:pointer-events-auto">
             <WakeLockIndicatorView
               state={DEMO_WAKE_LOCK_STATE}
@@ -398,10 +355,6 @@ function SleepPausedPillAfter(): JSX.Element {
     </Stack>
   );
 }
-
-// ---------------------------------------------------------------------------
-// 5. Panel minimum width — a resizable leaf plus fixed-width comparisons
-// ---------------------------------------------------------------------------
 
 function LeafCard(): JSX.Element {
   return (
@@ -482,10 +435,6 @@ function PanelMinWidthAfter(): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------------------------
-// 6. Pipeline row chips — every status badge and action button in one row
-// ---------------------------------------------------------------------------
-
 function PipelineRowChipsAfter(): JSX.Element {
   return (
     <Stack gap="inline">
@@ -543,10 +492,6 @@ function PipelineRowChipsAfter(): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------------------------
-// 7. Context meter — undefined usage and a seeded zeroed usage
-// ---------------------------------------------------------------------------
-
 function ContextMeterAfter(): JSX.Element {
   const [seededUsage] = useState(buildSeededContextMeterUsage);
   return (
@@ -584,10 +529,6 @@ function ContextMeterAfter(): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------------------------
-// 8 and 9. Sidebar rows
-// ---------------------------------------------------------------------------
-
 type UnreadPreviewRowProps = Pick<
   WorktreeRowProps,
   | 'unreadPopoverSlot'
@@ -598,15 +539,6 @@ type UnreadPreviewRowProps = Pick<
   | 'onUnreadIconKeyDown'
 >;
 
-/**
- * Mirror of the unread-dot popover state in `WorktreeItem`: the dot's
- * bounding rect is captured on hover/focus and cleared on leave/blur/Escape,
- * and while it is set the shared `ChatPreviewPopover` is handed to the row as
- * `unreadPopoverSlot`. `WorktreeRow` returns the dot bare whenever a host
- * mouse-enter handler exists, so the seeded rows replace the plain "Unread
- * messages" tooltip the bare row would otherwise show. The sidebar snapshots
- * its rows from the chat store on hover; here they are static fixtures.
- */
 function useSeededUnreadPreview(
   rows: readonly ChatPreviewRow[] | undefined,
   hasUnread: boolean,
@@ -667,8 +599,6 @@ function DemoSidebarRow({
     fixture.props.hasUnread === true,
   );
   return (
-    // `sidebar-instant-interactions` zeroes descendant transitions, exactly
-    // like the real sidebar's <aside> wrapper.
     <div className="sidebar-instant-interactions min-w-0 max-w-xs">
       <WorktreeRow
         branchLabel={fixture.label}
@@ -731,10 +661,6 @@ function UnreadAfterAnswerAfter(): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Page
-// ---------------------------------------------------------------------------
-
 function renderAfter(
   id: ChangeReviewSectionId,
   headerReady: boolean,
@@ -761,14 +687,6 @@ function renderAfter(
   }
 }
 
-/**
- * Flag gate at the PAGE, not just the sidebar entry. `change-review` stays in
- * `NavigationPage` and the route dispatcher so the More-menu item can reach
- * it, which means an App Advisor `navigation.go_to_page` action could
- * otherwise land here in a packaged build. Gating here closes that route at
- * the render boundary — and, since the content never mounts, seeds nothing
- * into the stores. Mirrors `HeaderStateGalleryPage`.
- */
 export function ChangeReviewPage(): JSX.Element {
   if (!isChangeReviewPageEnabled()) {
     return (
@@ -789,9 +707,6 @@ export function ChangeReviewPage(): JSX.Element {
 }
 
 function ChangeReviewContent(): JSX.Element {
-  // The git-action rows are the real WorktreeTopBar driven by the Header
-  // States seed; the hook scopes every write to that synthetic workspace and
-  // restores the projects array on unmount.
   const headerReady = useSeededHeaderGalleryState();
 
   return (

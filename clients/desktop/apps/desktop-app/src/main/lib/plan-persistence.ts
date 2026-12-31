@@ -2,15 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { access, readFile } from 'node:fs/promises';
 import type {
   CreateTrackedPlanRequest,
-  PlanCommentThread,
   PlanDiagramArtifact,
   PlanUsageEvent,
   SaveTrackedPlanCommentsRequest,
-  WirePlanCommentThread,
   TrackedPlanData,
   TrackedPlanListWithSkippedResult,
   TrackedPlansFile,
-  TrackedPlanShareState,
   TrackedPlanSource,
   UpdateTrackedPlanRequest,
   UsageInitiationSource,
@@ -26,17 +23,22 @@ import {
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
 import {
   createPlanEngine,
-  storedPlanHash,
   withPlanStateLock,
   type PlanScopeIds,
 } from '@canopy/core-runtime/node/plans';
 import {
   normalizeCommentThreads,
   readablePlans,
-  salvageCommentThreads,
   toTrackedPlan,
 } from '@canopy/core-runtime/plans';
 import { CanopyOperationError } from '@canopy/core-runtime/runtime/errors';
+import {
+  isPlanThreadSubmitted,
+  PLAN_COMMENT_HANDOFF_GRACE_MS,
+  selectPlanThreads,
+  type PlanThreadOwner,
+  type PlanThreadsRead,
+} from '@canopy/execution-engine/node/canopy-tools/comment-threads';
 import {
   PLAN_ERROR_CODES,
   type CanopyCallerDescriptor,
@@ -62,27 +64,11 @@ import {
   writePlanRecordOnDaemon,
 } from './daemon-plan-write-route';
 
-/**
- * Serializes this process's writes to one tracked-plans file, so a merge
- * reads the file as the last write left it and withTrackedPlanRevision holds
- * every write off. The daemon is the file's only writer (CAN-9910): each
- * write is sent to it under this lock, and main is its only client.
- */
 const withFileLock = withPlanStateLock;
 
-/**
- * Dependency-inverted hook fired when a tracked plan's content is created or
- * changed. The plan-diagram scheduler registers here so persistence does not
- * import scheduler/Electron code directly. It is intentionally NOT invoked by
- * {@link setPlanDiagramArtifact}, which only mutates derived diagram artifacts
- * and must never re-trigger generation (that would loop forever).
- */
 type PlanContentChangeListener = (plan: TrackedPlanData) => void;
 type PlanShareChangeListener = (plan: TrackedPlanData) => void;
 type PlanDiagramArtifactChangeListener = (plan: TrackedPlanData) => void;
-type TrackedPlanShareStateUpdater = (
-  current: TrackedPlanShareState | undefined,
-) => TrackedPlanShareState | undefined;
 
 const planContentChangeListeners = new Set<PlanContentChangeListener>();
 const planShareChangeListeners = new Set<PlanShareChangeListener>();
@@ -101,13 +87,6 @@ export function removePlanContentChangeListener(
   planContentChangeListeners.delete(fn);
 }
 
-/**
- * Dependency-inverted hook fired after every tracked-plans file write
- * (including the empty-file removal on last-plan delete). The chat-search
- * index registers here so this persistence module stays Electron-free; the
- * payload is the exact file content just written, so subscribers never
- * re-read from disk.
- */
 type TrackedPlansWriteListener = (
   projectId: string,
   worktreeId: string,
@@ -144,12 +123,6 @@ export function addPlanDiagramArtifactChangeListener(
   planDiagramArtifactChangeListeners.add(fn);
 }
 
-export function removePlanDiagramArtifactChangeListener(
-  fn: PlanDiagramArtifactChangeListener,
-): void {
-  planDiagramArtifactChangeListeners.delete(fn);
-}
-
 function emitPlanContentChange(plan: TrackedPlanData): void {
   planContentChangeListeners.forEach((listener) => {
     listener(plan);
@@ -171,8 +144,6 @@ function emitPlanDiagramArtifactChange(plan: TrackedPlanData): void {
 function planSourceToUsageMetricProvider(
   source: TrackedPlanSource,
 ): UsageMetricProvider | undefined {
-  // Only agent/pipeline sources map to a usage-metric provider; file-origin
-  // sources (imported/detected) have no provider to attribute usage to.
   switch (source) {
     case 'claude':
     case 'codex':
@@ -209,9 +180,7 @@ async function readTrackedPlansFile(
     if (isTrackedPlansFile(parsed)) {
       return parsed;
     }
-  } catch {
-    // Use empty state when missing or invalid.
-  }
+  } catch {}
 
   return {
     version: 1,
@@ -219,13 +188,6 @@ async function readTrackedPlansFile(
   };
 }
 
-/**
- * Strict reader for destructive whole-store replacement paths. Unlike the
- * general reader, unreadable, malformed, and invalid files are propagated so
- * a transient failure cannot be mistaken for authoritative empty plan state.
- * Callers that define a missing file as an empty store must handle ENOENT at
- * their boundary; this strict variant must not be used for ordinary reads.
- */
 export async function readTrackedPlansFileForIndex(
   projectId: string,
   worktreeId: string,
@@ -239,33 +201,6 @@ export async function readTrackedPlansFileForIndex(
   return parsed;
 }
 
-/**
- * Stores one plan this process merged under the file's lock, on the daemon,
- * against the record it read; `file` is the file with it, as written.
- */
-async function replaceTrackedPlan(
-  projectId: string,
-  worktreeId: string,
-  existing: TrackedPlanData,
-  updated: TrackedPlanData,
-  file: TrackedPlansFile,
-): Promise<void> {
-  await writePlanRecordOnDaemon({
-    scope: { projectId, worktreeId },
-    write: {
-      kind: 'replace',
-      planId: existing.id,
-      expectedHash: storedPlanHash(existing),
-      plan: { ...updated },
-    },
-  });
-  emitTrackedPlansWrite(projectId, worktreeId, file);
-}
-
-/**
- * The file as the daemon left it, with the records desktop can read, in its
- * order: what the write listeners hear after a write.
- */
 async function readWrittenPlans(
   projectId: string,
   worktreeId: string,
@@ -279,9 +214,7 @@ async function readWrittenPlans(
     );
     if (isRecord(parsed) && Array.isArray(parsed.plans))
       return { version: 1, plans: parsed.plans.filter(isTrackedPlanData) };
-  } catch {
-    // Removed (its last plan deleted) or unreadable: no plans.
-  }
+  } catch {}
   return { version: 1, plans: [] };
 }
 
@@ -294,72 +227,34 @@ function emitTrackedPlansWrite(
     try {
       listener(projectId, worktreeId, file);
     } catch (error) {
-      // Plan persistence must never fail because a derived-index subscriber
-      // threw; the index rebuilds itself on the next scan.
       // eslint-disable-next-line no-console
       console.error('Tracked-plans write listener failed:', error);
     }
   });
 }
 
-/** A push or pull whose account is no longer the one signed in. */
 const ACCOUNT_MOVED = 'account-moved' as const;
 type RefreshAnswer =
   | typeof ACCOUNT_MOVED
   | Awaited<ReturnType<typeof refreshCommentsOnDaemon>>;
 
-/**
- * Merge a shared plan's server-authored comment threads into the local store
- * (CAN-393). The daemon merges (CAN-9910): the threads a share push answered
- * (`pushed`), or else the ones it reads from the Cloud with its own account,
- * which must be the account this process is signed in as. Each merges only
- * while the account it began under (`pushed.accountId`, or `pulledAs`, the
- * account signed in when the pull started) is still the one signed in. That
- * is checked under the file's lock and the account transition fence, held
- * until publication or revocation, so sign-in, sign-out and account switches wait
- * for the merge (CAN-9910). Otherwise the threads are dropped, not written,
- * and the plan is answered unchanged. It keeps local
- * drafts, attributes remote authors and re-evaluates anchors against the
- * current content. Returns `null` when the plan is unknown; otherwise the
- * plan plus whether the merge changed anything (so callers can skip a
- * redundant update event).
- */
 export async function refreshTrackedPlanComments(
   projectId: string,
   worktreeId: string,
   planId: string,
-  pushed?: {
-    remoteId: string;
-    commentThreads: WirePlanCommentThread[];
-    accountId: string;
-  },
   pulledAs: string | null | undefined = peekCanopyCloudAccountId(),
 ): Promise<{ plan: TrackedPlanData; changed: boolean } | null> {
   const scope = { projectId, worktreeId };
-  const account = pushed ? pushed.accountId : pulledAs;
   const { sent, plan } = await commentWrite(
     scope,
     planId,
     (): Promise<RefreshAnswer> =>
-      // Under the file's lock, then the account fence: the account can't
-      // change between this check and publication or revocation.
       withCanopyCloudAccountFence<RefreshAnswer>((onRelease) =>
-        // Begun under an account no longer signed in: dropped, not written.
-        peekCanopyCloudAccountId() !== account
+        peekCanopyCloudAccountId() !== pulledAs
           ? Promise.resolve(ACCOUNT_MOVED)
           : refreshCommentsOnDaemon(
-              {
-                scope,
-                planId,
-                ...(pushed && {
-                  remoteId: pushed.remoteId,
-                  // Each thread on its own: one the schema refuses is skipped.
-                  commentThreads:
-                    salvageCommentThreads(pushed.commentThreads) ?? [],
-                }),
-              },
-              // Bound to the account the push or pull began under.
-              account ?? undefined,
+              { scope, planId },
+              pulledAs ?? undefined,
               onRelease,
             ),
       ),
@@ -371,17 +266,10 @@ export async function refreshTrackedPlanComments(
   return { plan: writtenPlan(plan), changed: sent.changed };
 }
 
-/**
- * Reads a shared plan's Cloud comment threads on the daemon without writing,
- * outside the plans file's lock (CAN-9910): the next
- * {@link refreshTrackedPlanComments} of the plan merges that read under the
- * lock, so a slow Cloud read never holds up the file's other writes.
- */
 export async function prefetchTrackedPlanComments(
   projectId: string,
   worktreeId: string,
   planId: string,
-  /** The account the pull began under; its merge must name the same. */
   pulledAs: string | null | undefined,
 ): Promise<void> {
   await refreshCommentsOnDaemon(
@@ -415,7 +303,6 @@ function buildPlanUsageEvent(
   const timestamp = new Date().toISOString();
   return {
     version: 1,
-    // Keep the dedupe ID's owner in its saved form.
     id: buildPlanUsageEventId(type, plan, request),
     type,
     timestamp,
@@ -456,11 +343,17 @@ function usageRequest(
 
 type PlanUsageInput = { chatId?: string; initiationSource?: string };
 
-/**
- * Usage events and listeners for a plan a create or update left as `plan`,
- * from `previous` (none for a new plan); a plan the write left as it was (a
- * replay) announces nothing.
- */
+export async function announcePlanFileRevision(
+  plan: TrackedPlanData,
+): Promise<void> {
+  const { projectId, worktreeId } = plan;
+  const after = await readWrittenPlans(projectId, worktreeId);
+  emitTrackedPlansWrite(projectId, worktreeId, after);
+  if (plan.reviewStatus === 'pending')
+    recordPlanUsageEvent('plan_updated', plan, {});
+  emitPlanContentChange(plan);
+}
+
 function announcePlanWrite(
   scope: PlanScopeIds,
   previous: TrackedPlanData | undefined,
@@ -503,21 +396,12 @@ function announcePlanWrite(
     existing.source !== updated.source ||
     existing.reviewStatus !== updated.reviewStatus ||
     existing.latestRevisionNumber !== updated.latestRevisionNumber ||
-    // Linking an execution changes the derived "implementation started" signal
-    // (telemetry maps linkedExecutionIds.length > 0 to implementationStartedAt),
-    // so a new linked execution must propagate to the shared/synced plan.
     existing.linkedExecutionIds.length !== updated.linkedExecutionIds.length;
   if (shareRelevantChanged) {
     emitPlanShareChange(updated);
   }
 }
 
-/**
- * One write sent to the daemon under this process's lock on the file, then
- * its announcements, in the order they always ran: under the lock, once the
- * write is durable. `announce` gets the send's answer, the plans as they were
- * before it, and the file as the daemon left it.
- */
 async function lifecycleWrite<T, R>(
   scope: PlanScopeIds,
   send: () => Promise<T>,
@@ -542,10 +426,6 @@ async function lifecycleWrite<T, R>(
   );
 }
 
-/**
- * One comment write on the daemon under the file's lock, its write listeners
- * told only when it `wrote`. `plan` is the plan as the daemon left it.
- */
 async function commentWrite<T>(
   scope: PlanScopeIds,
   planId: string,
@@ -564,15 +444,10 @@ const findPlan = (
   planId: string,
 ): TrackedPlanData | undefined => file.plans.find((plan) => plan.id === planId);
 
-/** A title the wire carries: the engine trims it and derives an empty one. */
 function wireTitle(title: string | undefined): string | undefined {
   return title?.trim().slice(0, 512) || undefined;
 }
 
-/**
- * The tracked-plan reads (CAN-4165): the core-runtime plan engine over the
- * file the daemon writes.
- */
 const trackedPlanEngine = createPlanEngine({
   statePath: ({ projectId, worktreeId }) =>
     resolveTrackedPlansFilePath(projectId, worktreeId),
@@ -590,10 +465,6 @@ export async function listTrackedPlans(
   return (await listTrackedPlansWithSkipped(projectId, worktreeId)).plans;
 }
 
-/**
- * The worktree's plans, counting the stored records left out: those the
- * engine couldn't read and those desktop can't type (CAN-6666).
- */
 export async function listTrackedPlansWithSkipped(
   projectId: string,
   worktreeId: string,
@@ -654,11 +525,6 @@ export async function createTrackedPlan(
   );
 }
 
-/**
- * Import a worktree-confined plan document through `core.plan.import` on
- * core-daemon (CAN-9910), announcing the resulting plan write to main's
- * listeners identically to {@link createTrackedPlan}.
- */
 export async function importTrackedPlan(
   request: {
     projectId: string;
@@ -702,7 +568,6 @@ export async function importTrackedPlan(
   );
 }
 
-/** Keep the reviewed revision stable until its implementation message commits. */
 export async function withTrackedPlanRevision<T>(
   request: {
     projectId: string;
@@ -734,12 +599,6 @@ export async function withTrackedPlanRevision<T>(
       return { accepted: false as const };
     }
     if (request.reviewStatus === 'approved') {
-      // The implementation instruction reads this working copy. Its edits can
-      // still be waiting for the sync debounce or another worktree turn, so
-      // checking only the stored revision does not validate the reviewed bytes.
-      // Other sources (CAN-9449): a copy matching a stored revision is stale,
-      // not edited (the plan editor saves revisions without writing it), and
-      // a missing one was never edited; materializing writes the revision.
       const strict = plan.source === 'opencode';
       try {
         const content = await readFile(
@@ -756,7 +615,6 @@ export async function withTrackedPlanRevision<T>(
         )
           return { accepted: false as const };
       } catch (error) {
-        // Missing or unreadable content cannot authorize implementation.
         if (strict || !isMissingFileError(error))
           return { accepted: false as const };
       }
@@ -806,38 +664,6 @@ export async function updateTrackedPlan(
   );
 }
 
-export async function setTrackedPlanShareState(
-  projectId: string,
-  worktreeId: string,
-  planId: string,
-  share: TrackedPlanShareState | undefined | TrackedPlanShareStateUpdater,
-): Promise<TrackedPlanData | null> {
-  const filePath = resolveTrackedPlansFilePath(projectId, worktreeId);
-  return withFileLock(filePath, async () => {
-    const file = await readTrackedPlansFile(projectId, worktreeId);
-    const existing = file.plans.find((plan) => plan.id === planId);
-    if (!existing) {
-      return null;
-    }
-
-    const nextShare =
-      typeof share === 'function' ? share(existing.share) : share;
-    const updated: TrackedPlanData = {
-      ...existing,
-      ...(nextShare ? { share: nextShare } : {}),
-    };
-    if (!nextShare) {
-      delete updated.share;
-    }
-
-    file.plans = file.plans.map((plan) =>
-      plan.id === planId ? updated : plan,
-    );
-    await replaceTrackedPlan(projectId, worktreeId, existing, updated, file);
-    return updated;
-  });
-}
-
 export async function saveTrackedPlanComments(
   request: SaveTrackedPlanCommentsRequest,
 ): Promise<TrackedPlanData | null> {
@@ -848,7 +674,6 @@ export async function saveTrackedPlanComments(
     projectId: request.projectId,
     worktreeId: request.worktreeId,
   };
-  // The daemon merges them into the stored threads (CAN-9910).
   const { sent, plan } = await commentWrite(
     scope,
     request.planId,
@@ -856,7 +681,6 @@ export async function saveTrackedPlanComments(
       saveCommentsOnDaemon({
         scope,
         planId: request.planId,
-        // A field stored before threads were checked doesn't fail the save.
         commentThreads: normalizeCommentThreads(request.commentThreads),
       }),
     ({ outcome }) => outcome === 'applied',
@@ -871,12 +695,6 @@ export interface AppendPlanCommentReplyRequest {
   threadId: string;
   body: string;
   resolve?: boolean;
-  /**
-   * When true, reject the reply (no write, no side effects) unless the thread
-   * has at least one non-draft comment. Callers that expose replies to a
-   * shared collaborator (e.g. the plan-comment agent tool) set this so an
-   * agent can never respond to a thread the owner has not yet submitted.
-   */
   requireSubmittedThread?: boolean;
 }
 
@@ -884,26 +702,10 @@ export interface AppendPlanCommentReplyResult {
   ok: boolean;
   plan?: TrackedPlanData;
   error?: string;
-  /**
-   * Set only when `requireSubmittedThread` rejected a draft-only thread, so a
-   * caller can wait for the submit hand-off and retry. `error` keeps the same
-   * text.
-   */
   reason?: 'not-submitted';
 }
 
-/**
- * A plan comment thread's owning plan, projected to the fields a formatter or
- * caller needs without exposing the whole {@link TrackedPlanData} record.
- */
-export interface PlanCommentThreadOwner {
-  readonly projectId: string;
-  readonly worktreeId: string;
-  readonly planId: string;
-  readonly title: string;
-  readonly latestRevisionNumber: number;
-  readonly content: string;
-}
+export type PlanCommentThreadOwner = PlanThreadOwner;
 
 function toPlanCommentThreadOwner(
   plan: TrackedPlanData,
@@ -918,19 +720,8 @@ function toPlanCommentThreadOwner(
   };
 }
 
-/**
- * Whether a plan comment thread has been submitted to the agent at least
- * once, i.e. it has at least one comment that is not still a local-only
- * draft. Draft-only threads must never be exposed to (or replied to by) an
- * agent tool.
- */
-export function isPlanCommentThreadSubmitted(
-  thread: PlanCommentThread,
-): boolean {
-  return thread.comments.some((comment) => comment.staged !== true);
-}
+export const isPlanCommentThreadSubmitted = isPlanThreadSubmitted;
 
-/** Identifies one comment thread on one tracked plan. */
 export interface PlanCommentThreadRef {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -938,17 +729,7 @@ export interface PlanCommentThreadRef {
   readonly threadId: string;
 }
 
-/**
- * How long the agent-facing plan comment tools wait for a thread to become
- * submitted before treating it as a draft. The renderer acknowledges a
- * handed-off snapshot (drafts become `staged: false`) only after the owning
- * chat accepted the send, and acceptance means the provider turn has already
- * started. A thread named in the message that started the turn can therefore
- * still be draft-only for about one IPC round trip when the agent's first
- * tool call reads or replies to it. The grace bounds that wait; a thread that
- * stays draft-only past it is treated as unsubmitted.
- */
-export const PLAN_COMMENT_HANDOFF_GRACE_MS = 5_000;
+export { PLAN_COMMENT_HANDOFF_GRACE_MS };
 
 type PlanCommentThreadSubmission = 'submitted' | 'draft' | 'missing';
 
@@ -966,16 +747,6 @@ function planCommentThreadSubmission(
   return isPlanCommentThreadSubmitted(thread) ? 'submitted' : 'draft';
 }
 
-/**
- * Wait up to `timeoutMs` for a plan comment thread to have at least one
- * submitted comment (see {@link PLAN_COMMENT_HANDOFF_GRACE_MS}). Resolves
- * `true` as soon as it does, including immediately when it already has one,
- * and `false` on timeout or once the plan or thread is gone. Never rejects.
- *
- * The write listener is registered before the current file is read, so an
- * acknowledgment that lands between the two is still observed. The plan file
- * lock is never held while waiting: the acknowledgment itself needs it.
- */
 export function waitForSubmittedPlanCommentThread(
   ref: PlanCommentThreadRef,
   timeoutMs: number,
@@ -1027,36 +798,8 @@ export function waitForSubmittedPlanCommentThread(
   });
 }
 
-export type ReadScopedPlanCommentThreadsResult =
-  | { ok: false; reason: 'not-found' | 'ambiguous'; error: string }
-  | {
-      ok: true;
-      mode: 'single';
-      owner: PlanCommentThreadOwner;
-      thread: PlanCommentThread;
-    }
-  | {
-      ok: true;
-      mode: 'all';
-      threads: Array<{
-        owner: PlanCommentThreadOwner;
-        thread: PlanCommentThread;
-      }>;
-    };
+export type ReadScopedPlanCommentThreadsResult = PlanThreadsRead;
 
-/**
- * Read-only access to every tracked plan's comment threads within a
- * `(projectId, worktreeId)` scope, for the shared file-comment tool surface
- * (which searches file annotations, code-review, and plan storage together).
- * No file lock is needed because nothing is mutated.
- *
- * With a `threadId`, searches every plan in the scope: a match in exactly one
- * plan returns it (`mode: 'single'`); a match in more than one plan is
- * `ambiguous` (thread ids are only unique within their own store); no match is
- * `not-found`. Without a `threadId`, returns every OPEN thread across every
- * plan in the scope (`mode: 'all'`), ordered the same as {@link
- * listTrackedPlans} (most-recently-updated plan first).
- */
 export async function readScopedPlanCommentThreads(request: {
   projectId: string;
   worktreeId: string;
@@ -1066,68 +809,13 @@ export async function readScopedPlanCommentThreads(request: {
     request.projectId,
     request.worktreeId,
   );
-  const plans = [...file.plans].sort((left, right) =>
-    right.updatedAt.localeCompare(left.updatedAt),
+  return selectPlanThreads(
+    file.plans,
+    toPlanCommentThreadOwner,
+    request.threadId,
   );
-
-  if (request.threadId !== undefined) {
-    const matches: Array<{
-      owner: PlanCommentThreadOwner;
-      thread: PlanCommentThread;
-    }> = [];
-    for (const plan of plans) {
-      const thread = (plan.commentThreads ?? []).find(
-        (entry) => entry.id === request.threadId,
-      );
-      if (thread) {
-        matches.push({ owner: toPlanCommentThreadOwner(plan), thread });
-      }
-    }
-    if (matches.length === 0) {
-      return {
-        ok: false,
-        reason: 'not-found',
-        error: 'Comment thread not found.',
-      };
-    }
-    if (matches.length > 1) {
-      return {
-        ok: false,
-        reason: 'ambiguous',
-        error: 'Ambiguous comment thread id.',
-      };
-    }
-    const [match] = matches;
-    return {
-      ok: true,
-      mode: 'single',
-      owner: match.owner,
-      thread: match.thread,
-    };
-  }
-
-  const threads: Array<{
-    owner: PlanCommentThreadOwner;
-    thread: PlanCommentThread;
-  }> = [];
-  for (const plan of plans) {
-    const owner = toPlanCommentThreadOwner(plan);
-    for (const thread of plan.commentThreads ?? []) {
-      if (thread.status === 'open') {
-        threads.push({ owner, thread });
-      }
-    }
-  }
-  return { ok: true, mode: 'all', threads };
 }
 
-/**
- * Append an agent reply to a single plan comment thread, optionally resolving
- * it. Performs a read-modify-write under the per-file lock and mutates ONLY the
- * matched thread so concurrent UI edits to other threads (or staged drafts) are
- * not clobbered. The thread's other fields (anchor, anchorState, prior
- * comments) are preserved verbatim.
- */
 export async function appendPlanCommentReply(
   request: AppendPlanCommentReplyRequest,
 ): Promise<AppendPlanCommentReplyResult> {
@@ -1135,8 +823,6 @@ export async function appendPlanCommentReply(
     projectId: request.projectId,
     worktreeId: request.worktreeId,
   };
-  // The daemon checks the thread (and that it was submitted) against the
-  // record it writes, so a concurrent edit can't slip between (CAN-9910).
   const { sent, plan } = await commentWrite(
     scope,
     request.planId,
@@ -1175,12 +861,6 @@ export async function appendPlanCommentReply(
   }
 }
 
-/**
- * Persist a generated diagram artifact onto a tracked plan. This mutates only
- * the derived `diagrams` map; it does NOT alter plan content and therefore must
- * NOT invoke the content-change listener (doing so would cause generation to
- * loop forever).
- */
 export async function setPlanDiagramArtifact(
   projectId: string,
   worktreeId: string,
@@ -1196,11 +876,6 @@ export async function setPlanDiagramArtifact(
   });
 }
 
-/**
- * A diagram write on the daemon. One over a plans file that can't be read
- * writes nothing and answers null, as diagram writes always have; every
- * other failure throws. A diagram the plan refused announces nothing.
- */
 async function diagramWrite(
   scope: PlanScopeIds,
   planId: string,
@@ -1277,13 +952,6 @@ export async function deleteTrackedPlan(
   );
 }
 
-/**
- * Removes the worktree's plans file on the daemon. A worktree with no plans
- * file has nothing to remove, so it is done without the daemon: under this
- * lock no write can create the file, every one being this process's. The
- * daemon is the file's only writer: a clear it refuses, or can't be sent,
- * rejects with its error and leaves the file for a later clear.
- */
 export async function deleteTrackedPlansForWorktree(
   projectId: string,
   worktreeId: string,
@@ -1300,12 +968,6 @@ export async function deleteTrackedPlansForWorktree(
   });
 }
 
-/**
- * Installs plans captured from an archived container into a restored
- * worktree. Each plan is re-bound to the destination ids; everything else
- * (revisions, comments, diagrams, share state, execution links) is preserved
- * verbatim. An empty list is a no-op rather than clearing the destination.
- */
 export async function installRestoredTrackedPlans(
   projectId: string,
   worktreeId: string,

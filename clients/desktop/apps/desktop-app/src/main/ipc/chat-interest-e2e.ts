@@ -12,7 +12,6 @@ interface ChatInterestInspection {
 }
 
 declare global {
-  // Installed only in E2E builds for Electron flow inspection.
   var __CANOPY_E2E_CHAT_INTEREST__: ChatInterestInspection | undefined;
 }
 

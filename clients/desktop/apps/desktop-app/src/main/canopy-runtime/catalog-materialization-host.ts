@@ -1,16 +1,10 @@
 import { existsSync } from 'node:fs';
-import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { withContainedFile } from '@canopy/core-runtime/node/path-safety';
 import {
   CatalogSelectionUnavailableError,
-  WorkerCatalogMcpStateError,
   type CatalogMaterializationResolution,
   type CatalogMaterializationResolver,
-  type WorkerCatalogHost,
-  type WorkerCatalogMcpServerInstall,
-  type WorkerCatalogPluginInstall,
-  type WorkerCatalogSkillInstall,
 } from '@canopy/core-runtime/node/catalog';
 import {
   collectionEntryId,
@@ -29,7 +23,6 @@ import {
 } from '@canopy/desktop-shared/types';
 import type {
   MarketplaceInfo,
-  PluginInfo,
   PluginsCache,
 } from '@canopy/execution-engine/types/plugins';
 import type { EffectivePluginSelectionRefs } from '../plugins/plugin-resolver';
@@ -53,8 +46,7 @@ import {
   type DesktopCatalogHostDeps,
 } from './core-catalog-host';
 
-/** What materialization reads; tests inject fakes. Defaults load lazily and never write. */
-export interface DesktopMaterializationDeps extends Pick<
+interface DesktopMaterializationDeps extends Pick<
   DesktopCatalogHostDeps,
   | 'readPreferences'
   | 'readWorkspaceConfig'
@@ -70,24 +62,13 @@ export interface DesktopMaterializationDeps extends Pick<
     workspaceId: string,
     preferences: PreferencesData,
   ): Promise<EffectivePluginSelectionRefs>;
-  resolvePluginRoot(
-    plugin: PluginInfo,
-    marketplace: MarketplaceInfo,
-    provider: 'claude' | 'codex',
-  ): Promise<string | null>;
-  realpath(path: string): Promise<string>;
-  /** CAN-4124: version reads that never write or migrate the lock. */
   readLockSnapshot(): Promise<SkillLockSnapshot>;
-  /** Reads `path` held open inside the skill directory `root`; a symbolic link out of it is refused. */
   readSkillFile(path: string, root: string): Promise<Buffer>;
   skillExists(path: string): boolean;
-  /** Lexical containment in the skills or bundled root; null on escape (a warning is pushed). */
   resolveSkillDirectory(
     ref: SkillRef,
     warnings: string[],
   ): Promise<string | null>;
-  /** Realpath containment, or null when SKILL.md is missing or the directory escapes. */
-  canonicalSkillDirectory(ref: SkillRef): Promise<string | null>;
   describeMcpServer: typeof describeMcpServerForMaterialization;
 }
 
@@ -136,15 +117,6 @@ const defaultDeps: DesktopMaterializationDeps = {
       workspaceId,
       preferences,
     ),
-  resolvePluginRoot: async (plugin, marketplace, provider) =>
-    (await import('../plugins/plugin-resolver')).resolvePluginInfoPath(
-      plugin,
-      marketplace,
-      [],
-      false,
-      provider,
-    ),
-  realpath: (path) => realpath(path),
   readLockSnapshot: () => readSkillLockSnapshot(),
   readSkillFile: (path, root) =>
     withContainedFile(root, path, (handle) => handle.readFile()),
@@ -154,17 +126,11 @@ const defaultDeps: DesktopMaterializationDeps = {
       ref,
       warnings,
     ),
-  canonicalSkillDirectory: async (ref) =>
-    (await import('../plugins/plugin-resolver')).cursorSkillSourceDir(ref),
   describeMcpServer: async (ref) =>
     (
       await import('../mcp/mcp-materialization')
     ).describeMcpServerForMaterialization(ref),
 };
-
-const withDefaults = (
-  deps: Partial<DesktopMaterializationDeps> = {},
-): DesktopMaterializationDeps => ({ ...defaultDeps, ...deps });
 
 async function cachedMarketplaces(
   deps: DesktopMaterializationDeps,
@@ -181,23 +147,8 @@ async function cachedMarketplaces(
   return data.marketplaces;
 }
 
-function lookup(
-  marketplaces: readonly MarketplaceInfo[],
-  marketplaceId: string,
-  pluginName: string,
-): { plugin: PluginInfo; marketplace: MarketplaceInfo } | null {
-  const found = createMarketplaceShareResolver(
-    marketplaces,
-    (plugin) => plugin.displayName ?? plugin.name,
-  ).findPlugin(marketplaceId, pluginName);
-  return found.status === 'resolved' ? found.match : null;
-}
-
-/** The core's strict resolution of a chat's selection into plugin (CAN-4123) and MCP server (CAN-4125) descriptors. */
-export function createDesktopMaterializationResolver(
-  overrides?: Partial<DesktopMaterializationDeps>,
-): CatalogMaterializationResolver {
-  const deps = withDefaults(overrides);
+export function createDesktopMaterializationResolver(): CatalogMaterializationResolver {
+  const deps = defaultDeps;
   return {
     resolve: async (scope): Promise<CatalogMaterializationResolution> => {
       const { read, effective, preferences } =
@@ -293,7 +244,6 @@ export function createDesktopMaterializationResolver(
         } catch (error) {
           if (error instanceof McpConfigStateError)
             throw new CatalogSelectionUnavailableError(error);
-          // CAN-5871: an unreadable account list leaves only its own refs out.
           if (error instanceof AccountMcpConnectionsUnavailableError) {
             unavailable.push({ entryId, reason: 'missing' });
             warnings.push(
@@ -314,9 +264,6 @@ export function createDesktopMaterializationResolver(
           );
         } else candidates.push(described);
       }
-      // One chat receives at most EXECUTION_SECRET_BINDINGS_MAX secrets
-      // (CAN-4125): past the first server that would exceed it, servers
-      // that need any secret are left out.
       let secretCount = 0;
       let full = false;
       for (const described of candidates.sort((a, b) =>
@@ -357,7 +304,6 @@ export function createDesktopMaterializationResolver(
                   : null;
         if (entryId !== null) unavailable.push({ entryId, reason: 'disabled' });
       }
-      // Skill/lock reads can yield after the plugin snapshot was validated.
       if (refs.pluginRefs.length > 0) await cachedMarketplaces(deps);
       return {
         selection: {
@@ -368,117 +314,6 @@ export function createDesktopMaterializationResolver(
         deferred: [],
         unavailable,
         warnings,
-      };
-    },
-  };
-}
-
-/** The in-process worker's read-only view of installed plugins (CAN-4123) and MCP servers (CAN-4125). */
-export function createDesktopWorkerCatalogHost(
-  overrides?: Partial<DesktopMaterializationDeps>,
-): WorkerCatalogHost {
-  const deps = withDefaults(overrides);
-  const root = async (
-    plugin: PluginInfo,
-    marketplace: MarketplaceInfo,
-    provider: 'claude' | 'codex',
-  ): Promise<string | null> => {
-    try {
-      const resolved = await deps.resolvePluginRoot(
-        plugin,
-        marketplace,
-        provider,
-      );
-      return resolved === null ? null : await deps.realpath(resolved);
-    } catch {
-      return null;
-    }
-  };
-  return {
-    lookupPlugin: async (
-      marketplaceId,
-      pluginName,
-    ): Promise<WorkerCatalogPluginInstall | null> => {
-      const found = lookup(
-        await cachedMarketplaces(deps),
-        marketplaceId,
-        pluginName,
-      );
-      if (!found) return null;
-      const { plugin, marketplace } = found;
-      const claude =
-        plugin.providerSupport.claude === 'native'
-          ? await root(plugin, marketplace, 'claude')
-          : null;
-      let codex: WorkerCatalogPluginInstall['roots']['codex'] = null;
-      if (plugin.providerSupport.codex === 'native') {
-        const codexRoot = await root(plugin, marketplace, 'codex');
-        codex = codexRoot === null ? null : { root: codexRoot, mode: 'native' };
-      } else if (
-        plugin.providerSupport.codex === 'compat' &&
-        plugin.codexCompatDisabled !== true
-      ) {
-        codex = claude === null ? null : { root: claude, mode: 'compat' };
-      }
-      // Root resolution and realpath must not publish stale healthy authority.
-      await cachedMarketplaces(deps);
-      return {
-        pluginRevision: pluginCatalogRevision(plugin, marketplace),
-        roots: { claude, codex },
-      };
-    },
-    lookupSkill: async (
-      sourceId,
-      skillName,
-    ): Promise<WorkerCatalogSkillInstall | null> => {
-      const ref = { sourceId, skillName };
-      const dir = await deps.resolveSkillDirectory(ref, []);
-      if (dir === null) return null;
-      const skillMdPath = join(dir, 'SKILL.md');
-      if (!deps.skillExists(skillMdPath)) return null;
-      const skillRevision = await skillCatalogRevision(
-        ref,
-        skillMdPath,
-        await deps.readLockSnapshot(),
-        (path) => deps.readSkillFile(path, dir),
-      );
-      if (skillRevision === null) return null;
-      return {
-        skillRevision,
-        sourceDir: dir,
-        canonicalSourceDir: await deps.canonicalSkillDirectory(ref),
-        skillMdPath,
-      };
-    },
-    lookupMcpServer: async (
-      serverId,
-      configId,
-      binding,
-    ): Promise<WorkerCatalogMcpServerInstall | null> => {
-      let described: DescribedMcpServer | null;
-      try {
-        described = await deps.describeMcpServer({ serverId, configId });
-      } catch (error) {
-        if (error instanceof McpConfigStateError)
-          throw new WorkerCatalogMcpStateError(error.message);
-        throw error;
-      }
-      if (described === null || described.unusableReason !== undefined)
-        return null;
-      const { pinned, descriptor } = described;
-      if (descriptor.binding !== binding)
-        // The described revision differs, so the handler reports a conflict.
-        return {
-          configRevision: descriptor.configRevision,
-          pin: () => {
-            throw new Error('This MCP server changed its binding.');
-          },
-        };
-      const { pinMcpServerSecrets } =
-        await import('../mcp/mcp-materialization');
-      return {
-        configRevision: descriptor.configRevision,
-        pin: (values) => pinMcpServerSecrets(pinned, values),
       };
     },
   };

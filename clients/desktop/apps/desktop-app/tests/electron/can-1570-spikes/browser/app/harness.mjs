@@ -76,8 +76,6 @@ export async function createView(url, options = {}) {
   window.contentView.addChildView(view);
   view.setBounds({ x: 0, y: 0, width: 800, height: 600 });
   const wc = view.webContents;
-  // A never-navigated WebContents has no live frame, and the first CDP command
-  // on it does not answer. Commit a blank document before attaching.
   await bounded(wc.loadURL('about:blank'), 10000);
   wc.debugger.attach('1.3');
   const events = [];
@@ -97,8 +95,6 @@ export async function createView(url, options = {}) {
         wc.debugger.sendCommand(method, params, sessionId),
         options.commandTimeoutMs ?? 6000,
       );
-      // Cost sampling repeats large snapshots; keeping every response would
-      // make the report too large to serialize.
       if (options.retainResults === false) record.resultRetained = false;
       else record.result = result;
       return result;
@@ -121,7 +117,6 @@ export async function createView(url, options = {}) {
       atMs: performance.now(),
       method,
       params,
-      // Electron reports the root session as an empty string.
       sessionId: sessionId || null,
     });
     if (
@@ -134,8 +129,6 @@ export async function createView(url, options = {}) {
         send('Page.enable', {}, params.sessionId),
       ]).catch(() => {});
     }
-    // An iframe target attaches with an empty URL; the committed URL arrives
-    // in a later targetInfoChanged, so keep the stored info current.
     if (method === 'Target.targetInfoChanged') {
       for (const [id, info] of sessions) {
         if (info.targetId === params.targetInfo.targetId)
@@ -148,10 +141,6 @@ export async function createView(url, options = {}) {
   await send('Page.enable');
   await send('Runtime.enable');
   await send('Target.setAutoAttach', attachParams);
-  // Production enables focus emulation when it attaches the debugger
-  // (browser-service.ts attachDebugger, CAN-1993), so it is the default here.
-  // `focusEmulation: false` is the control: in a host that is not shown the
-  // page then reports visibilityState "hidden" and pointer input stalls.
   const focusEmulation = options.focusEmulation !== false;
   if (focusEmulation)
     await send('Emulation.setFocusEmulationEnabled', { enabled: true });

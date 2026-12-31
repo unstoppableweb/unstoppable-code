@@ -32,13 +32,6 @@ import {
   useLiveShareViewerStore,
 } from './live-share-viewer-store';
 
-/*
- * A viewer's file tree side panel and preview (CAN-10120, D7, D16): roots,
- * folders and saved files of the shared entry as the owner's computer serves
- * them, read-only, with an open preview that refreshes when the owner saves,
- * and says so when the file is deleted or moved. HTML renders script-free.
- */
-
 const DirectorySchema = z.object({
   entries: z.array(LiveShareHostDirectoryEntrySchema),
 });
@@ -50,7 +43,6 @@ const FrameSchema = z.union([
 type Entry = z.output<typeof LiveShareHostDirectoryEntrySchema>;
 type Root = z.output<typeof LiveShareHostFileRootSchema>;
 
-/** A refused viewer read, with the host's code when it sent one. */
 class LiveShareCallError extends Error {
   constructor(
     message: string,
@@ -63,7 +55,6 @@ class LiveShareCallError extends Error {
 
 const WITHHELD_CODE = LIVE_SHARE_HOST_ERROR_CODES.withheld;
 
-/** Image types a preview may show; anything else isn't previewed. */
 const PREVIEW_IMAGE_TYPES: ReadonlySet<string> = new Set([
   'image/png',
   'image/jpeg',
@@ -71,14 +62,8 @@ const PREVIEW_IMAGE_TYPES: ReadonlySet<string> = new Set([
   'image/webp',
 ]);
 
-/** Open change-notice streams per share and root, with their users. */
 const rootWatches = new Map<string, number>();
 
-/**
- * Change notices for one root, one stream per share and root however many
- * file views read it: a layout with many file tabs stays within the
- * session's 16 streams. Returns the release.
- */
 function watchLiveShareRoot(grantId: string, fileRootId: string): () => void {
   const subscriptionId = `files:${fileRootId}`.slice(0, 64);
   const key = `${grantId}/${subscriptionId}`;
@@ -107,7 +92,6 @@ function watchLiveShareRoot(grantId: string, fileRootId: string): () => void {
   };
 }
 
-/** One viewer read on the owner's computer; rejects with the host's message. */
 async function liveShareViewerCall(
   grantId: string,
   operation: string,
@@ -214,17 +198,10 @@ function FolderRows({
   );
 }
 
-/**
- * A relative image of an HTML page, resolved against the page's folder in
- * the same root, or null when it leaves the root (CAN-10565). The owner's
- * computer checks the path again, as for any read.
- */
 function liveShareRelativeAsset(
   pagePath: string,
   source: string,
 ): string | null {
-  // Authored paths only: a percent-encoded name isn't decoded, so it
-  // doesn't resolve.
   const bare = source.split(/[?#]/)[0] ?? '';
   const parts = pagePath.split('/').slice(0, -1);
   for (const segment of bare.split('/')) {
@@ -244,7 +221,6 @@ function Preview({
   readonly file: OpenFile;
   readonly grantId: string;
 }): JSX.Element {
-  // A page's relative images, read as any file is, as data URLs.
   const resolveAssetSrc = useCallback(
     async (source: string): Promise<string | null> => {
       const relativePath = liveShareRelativeAsset(file.relativePath, source);
@@ -254,7 +230,6 @@ function Preview({
         'core.liveShareHost.files.read',
         { fileRootId: file.fileRootId, relativePath },
       ).catch((error: unknown) => {
-        // A missing or withheld image is left out of the page.
         reportClientAppError(error, { source: 'live-share-files' });
         return null;
       });
@@ -302,7 +277,6 @@ function Preview({
   if (result.contentKind === 'html' && result.encoding === 'utf8')
     return (
       <div className={`flex min-h-0 flex-1 ${POSTHOG_REPLAY_BLOCK_CLASS}`}>
-        {/* No search provider: the frame stays script-free (D13). */}
         <FileHtmlPreview
           content={result.content}
           title={result.name}
@@ -327,7 +301,6 @@ function Preview({
   return <EmptyStateRow title="This file can't be previewed." />;
 }
 
-/** The name of the shared root a file lives under, once read. */
 function useLiveShareRootName(
   grantId: string,
   fileRootId: string,
@@ -354,11 +327,6 @@ function useLiveShareRootName(
   return name;
 }
 
-/**
- * A file's path as the owner's file panel shows it (CAN-10739): its root's
- * name, then each folder, then the file name, less muted. Read-only: the
- * owner's segments open a folder menu, which a viewer reaches through Files.
- */
 function LiveSharePathBreadcrumb({
   rootName,
   relativePath,
@@ -399,7 +367,6 @@ function LiveSharePathBreadcrumb({
   );
 }
 
-/** The shared roots and their folders, as the owner's computer serves them. */
 export function LiveShareFileTree({
   grantId,
   live,
@@ -407,9 +374,7 @@ export function LiveShareFileTree({
   onOpenFile,
 }: {
   readonly grantId: string;
-  /** The connection is up: reads may flow. */
   readonly live: boolean;
-  /** The open file's relative path, shown selected. */
   readonly openPath: string | null;
   readonly onOpenFile: (fileRootId: string, relativePath: string) => void;
 }): JSX.Element {
@@ -417,7 +382,6 @@ export function LiveShareFileTree({
   useEffect(() => {
     if (!live) return undefined;
     let cancelled = false;
-    // A fresh read on each connect, which file paths then name roots by.
     forgetLiveShareRoots(grantId);
     readLiveShareRoots(grantId)
       .then((value) => {
@@ -458,11 +422,6 @@ export function LiveShareFileTree({
   );
 }
 
-/**
- * One saved file as the owner's computer serves it, refreshed when the owner
- * saves and marked when it is deleted or moved. With `unsavedBy`, says the
- * owner has edits that aren't saved: a viewer only ever sees the saved file.
- */
 export function LiveShareFileView({
   grantId,
   live,
@@ -474,7 +433,6 @@ export function LiveShareFileView({
   readonly live: boolean;
   readonly fileRootId: string;
   readonly relativePath: string;
-  /** The owner's name while their tab has unsaved changes (CAN-10565). */
   readonly unsavedBy?: string;
 }): JSX.Element {
   const [file, setFile] = useState<OpenFile>({
@@ -486,8 +444,6 @@ export function LiveShareFileView({
   const [watchEnded, setWatchEnded] = useState(false);
   const [revision, setRevision] = useState(0);
   const rootName = useLiveShareRootName(grantId, fileRootId, live);
-  // PDF, Office files and video are read in ranges when the owner's
-  // computer serves that (CAN-10565); anything else is read whole.
   const servesRanges = useLiveShareViewerStore(
     (state) =>
       state.connections[grantId]?.serves?.includes(
@@ -540,8 +496,6 @@ export function LiveShareFileView({
     void read('ready');
   }, [fileRootId, live, rangeKind, read, relativePath]);
 
-  // Change notices for the file's root: refresh on save, say so on a delete
-  // or rename (D7, P4).
   useEffect(() => {
     if (!live) return undefined;
     const subscriptionId = `files:${fileRootId}`.slice(0, 64);
@@ -601,15 +555,28 @@ export function LiveShareFileView({
           )}
         </Inline>
       </Surface>
-      {unsavedBy !== undefined && (
-        <Notice
-          intent="attention"
-          data-testid="live-share-file-unsaved"
-          title={`${unsavedBy} has unsaved changes`}
-        >
-          You see the saved file.
-        </Notice>
-      )}
+      <div className="flex flex-col gap-3 px-3 py-2 empty:hidden">
+        {unsavedBy !== undefined && (
+          <Notice
+            intent="attention"
+            data-testid="live-share-file-unsaved"
+            title={`${unsavedBy} has unsaved changes`}
+          >
+            You see the saved file.
+          </Notice>
+        )}
+        {file.state !== 'deleted' &&
+          file.result?.encoding === 'utf8' &&
+          file.result.truncated && (
+            <Notice
+              intent="attention"
+              data-testid="live-share-file-cut"
+              title="This file is too large to show in full"
+            >
+              Showing the beginning.
+            </Notice>
+          )}
+      </div>
       {file.state === 'deleted' || rangeKind === null || !live ? (
         <Preview file={file} grantId={grantId} />
       ) : (
@@ -625,13 +592,11 @@ export function LiveShareFileView({
   );
 }
 
-/** The legacy view's files panel: the tree beside one open file. */
 export function LiveShareFilesPanel({
   grantId,
   live,
 }: {
   readonly grantId: string;
-  /** The connection is up: reads and change notices may flow. */
   readonly live: boolean;
 }): JSX.Element {
   const [open, setOpen] = useState<{

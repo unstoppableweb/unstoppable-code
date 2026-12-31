@@ -38,16 +38,8 @@ import type { TerminalRecordPayloadState } from './ops';
 export type TerminalRecordImportSource =
   (typeof WORKER_TERMINAL_RECORD_IMPORT_SOURCES)[number];
 
-/** The worker plane's v2 record payload: membership, sessions, output, names. */
 export type TerminalRecordPayload = TerminalRecordPayloadState;
 
-/**
- * One worktree's terminal record (CAN-7051), written only by the daemon's
- * record authority. `generation` grows with each retirement of the scope;
- * `producerWatermarks` commit, with the payload, the last batch applied from
- * each producer run; `hostTerminals` are the daemon terminals that may still
- * be live, reconciled after a daemon death.
- */
 export interface TerminalRecordEnvelope {
   version: 3;
   scope: { projectId: string; worktreeId: string };
@@ -55,41 +47,28 @@ export interface TerminalRecordEnvelope {
   incarnation: string | null;
   lifetimeIds?: string[];
   retiredLifetimeIds?: string[];
-  /**
-   * When this lifetime's record started (ms); absent in older records. Only a
-   * known start can prove cutoff ordering when lifetime identity is unavailable.
-   */
   startedAt?: number;
   lineage: string;
   revision: number;
   record: TerminalRecordPayload;
   producerWatermarks: Record<string, number>;
-  /** The same escaped producer/run keys as watermarks; no deployed raw-run v3 writer. */
   runs: Record<string, { sealed?: { reason: string; at: number } }>;
   hostTerminals: string[];
   import: {
     from: TerminalRecordImportSource;
     sourceSha256: string | null;
     at: number;
-    /**
-     * The legacy state could not be read yet: this record holds only what
-     * daemon terminals reported meanwhile, and its import is retried on the
-     * next touch, this daemon run or a later one.
-     */
     pending?: true;
   };
 }
 
 export interface TerminalRecordTombstone {
-  /** Names alone cannot distinguish a retired artifact from its replacement. */
   cleanupFiles?: { name: string; identity: string | null }[];
   retiredLifetimeIds?: string[];
-  /** Zero carries named coverage only; record generations start at one. */
   generation: number;
   namedOnly?: true;
   incarnation: string | null;
   retiredAt: number;
-  /** Partial fence: no incarnation, timestamp order or artifact ownership proof. */
   damaged?: true;
 }
 
@@ -100,7 +79,6 @@ type TombstoneObservation =
   | ({ kind: 'damaged' } & FenceFields)
   | { kind: 'valid'; image: TerminalRecordTombstone };
 
-/** Publication evidence always names the immutable image attempted. */
 export type TerminalRecordPublication<T> =
   | { state: 'unpublished'; error: unknown }
   | { state: 'published-unconfirmed'; image: T; error?: unknown }
@@ -116,7 +94,6 @@ export type TerminalRecordLoad =
 
 export interface TerminalRecordRepositoryOptions {
   readonly dataRoot: string;
-  /** The host's directory flush, after each install's rename. */
   readonly flushDirectorySync: (directory: string) => void;
   readonly log?: (message: string, details: Record<string, unknown>) => void;
   readonly now?: () => number;
@@ -146,8 +123,6 @@ function isStringMap(value: unknown): value is Record<string, string> {
   );
 }
 
-// Reuse read contracts, not bounded producer inputs: stored legacy IDs and
-// binding keys intentionally remain wider than layout.save/session.upsert.
 const STORED_HEADER = WorkerTerminalRecordOpenResultSchema.pick({
   generation: true,
   lineage: true,
@@ -200,7 +175,6 @@ export function isTerminalRecordEnvelope(
     (record.truncatedHistoryIds === undefined ||
       (Array.isArray(record.truncatedHistoryIds) &&
         record.truncatedHistoryIds.every((id) => typeof id === 'string'))) &&
-    // The payload is main's v2 worker file's: colliding keys damage it.
     isWorkerFile({ ...record, version: 2, lineage: value.lineage }) &&
     Array.isArray(record.terminals) &&
     record.terminals.every(
@@ -282,7 +256,6 @@ function readIfPresent(path: string): Buffer | null {
 function artifactIdentity(path: string): string | null {
   try {
     const stat = lstatSync(path, { bigint: true });
-    // A directory's identity cannot qualify the contents of its descendants.
     if (!stat.isFile()) return null;
     return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
   } catch (error) {
@@ -295,12 +268,10 @@ function previewIdentity(path: string): string | null {
   try {
     return artifactIdentity(path);
   } catch {
-    // Cache admission must not hide bytes that remain readable.
     return null;
   }
 }
 
-/** The legacy state exists but could not be read; its import is retried. */
 export class TerminalLegacyUnreadableError extends Error {
   public constructor(public readonly code: string | undefined) {
     super('The legacy terminal state could not be read.');
@@ -321,12 +292,6 @@ interface LegacyPreview {
   sourceSha256: string | null;
 }
 
-/**
- * The record files of every worktree (CAN-7051): atomic installs through the
- * storage admission of `terminal_record`, tombstones for retired scopes,
- * the verified backup of what was imported, and set-aside damaged records.
- * It reads main's legacy file at import only, and never writes or deletes it.
- */
 export class TerminalRecordRepository {
   private readonly install: ReturnType<typeof createDurableAtomicInstall>;
   private readonly durableDirectories = new Set<string>();
@@ -354,7 +319,6 @@ export class TerminalRecordRepository {
   }
 
   private write(directory: string, file: string, value: unknown): void {
-    // Admitted before anything is created, the directory included.
     assertAdmittedWriter(
       CLAIM.namespace,
       CLAIM.writer,
@@ -363,8 +327,6 @@ export class TerminalRecordRepository {
     );
     const created = mkdirSync(directory, { recursive: true, mode: 0o700 });
     if (created !== undefined || !this.durableDirectories.has(directory)) {
-      // The cached proof is for the ancestor entries naming this directory: a
-      // recreation voids it, and it returns only once every ancestor flush succeeds.
       this.durableDirectories.delete(directory);
       const root = resolve(this.options.dataRoot);
       for (let child = resolve(directory); ; child = dirname(child)) {
@@ -381,7 +343,6 @@ export class TerminalRecordRepository {
     );
   }
 
-  /** Reads are observational; only a write-authorized caller may recover. */
   public load(
     projectId: string,
     worktreeId: string,
@@ -389,7 +350,6 @@ export class TerminalRecordRepository {
   ): TerminalRecordLoad {
     const directory = this.dir(projectId, worktreeId);
     const recordPath = join(directory, RECORD_FILE);
-    // Read first: a record its retirement could not remove stays retired.
     const observation = this.readTombstone(directory);
     const tombstone = observation.kind === 'valid' ? observation.image : null;
     const damagedGeneration =
@@ -409,8 +369,6 @@ export class TerminalRecordRepository {
         isSavedWorktreeReference(projectId, worktreeId, parsed.scope.worktreeId)
           ? parsed
           : null;
-      // An unreadable fence cannot hide a matching record. A parseable
-      // generation still fences predecessors even when its timestamp is bad.
       if (
         envelope !== null &&
         (damagedGeneration === undefined ||
@@ -438,8 +396,6 @@ export class TerminalRecordRepository {
         };
       }
       if (envelope !== null) {
-        // Visibility is not a durable retirement receipt. Leave physical cleanup
-        // to the scope owner after it confirms the fence and qualifies artifacts.
         return {
           kind: 'absent',
           tombstone:
@@ -465,8 +421,6 @@ export class TerminalRecordRepository {
               : null);
           const generation = Math.max(
             previous?.generation ?? 0,
-            // Only validated names-only evidence makes an unknown generation
-            // non-fencing; otherwise retain the damaged-record fence contract.
             fields.generation ?? (tombstone?.namedOnly ? 0 : 1),
           );
           const cleanupFiles = tombstone?.cleanupFiles?.filter(
@@ -495,11 +449,8 @@ export class TerminalRecordRepository {
           CLAIM.module,
           STORAGE_OWNERSHIP,
         );
-        // Persist only fences before quarantine can remove their source.
-        // Reads use the same projection without acquiring recovery rights.
         if (recoveredFence)
           this.write(directory, TOMBSTONE_FILE, recoveredFence);
-        // Kept beside it; the requested scope starts from its own fence.
         const aside = damagedCopyPath(recordPath, this.now());
         try {
           renameSync(recordPath, aside);
@@ -508,7 +459,6 @@ export class TerminalRecordRepository {
           this.log('Could not set aside a damaged terminal record', {
             code: errorCode(error),
           });
-          // Never overwrite the only recovery image when quarantine fails.
           throw error;
         }
       }
@@ -540,9 +490,7 @@ export class TerminalRecordRepository {
           ...readFenceFields(parsed),
         };
       }
-    } catch {
-      // Damaged: below.
-    }
+    } catch {}
     return { kind: 'damaged' };
   }
 
@@ -550,10 +498,6 @@ export class TerminalRecordRepository {
     directory: string,
     observation: TombstoneObservation,
   ): TerminalRecordTombstone {
-    // A damaged tombstone still means the scope was retired. Its write time
-    // is a generation floor every load agrees on, above any generation
-    // issued before it, so a late writer of the retired record stays stale.
-    // Unavailable metadata leaves recovery pending, never a generation-1 fence.
     const floor = Math.max(
       observation.kind === 'damaged' ? (observation.generation ?? 1) : 1,
       Math.floor(statSync(join(directory, TOMBSTONE_FILE)).mtimeMs),
@@ -563,14 +507,12 @@ export class TerminalRecordRepository {
       incarnation: null,
       retiredAt: 0,
       damaged: true,
-      // Partial fields never prove timestamp ordering or cleanup ownership.
       ...(observation.kind === 'damaged' && observation.retiredLifetimeIds
         ? { retiredLifetimeIds: observation.retiredLifetimeIds }
         : {}),
     };
   }
 
-  /** Installs the record; throws when it may not or could not be written. */
   public save(envelope: TerminalRecordEnvelope): void {
     this.write(
       this.dir(envelope.scope.projectId, envelope.scope.worktreeId),
@@ -593,12 +535,10 @@ export class TerminalRecordRepository {
     }
   }
 
-  /** Visibility after restart is not durability; confirm before acknowledging. */
   public confirmDurability(projectId: string, worktreeId: string): void {
     this.options.flushDirectorySync(this.dir(projectId, worktreeId));
   }
 
-  /** An empty record of `generation`, as a retired or new scope starts. */
   public empty(
     input: Omit<TerminalRecordImportInput, 'layout'>,
     from: TerminalRecordImportSource,
@@ -619,7 +559,6 @@ export class TerminalRecordRepository {
     };
   }
 
-  /** A legacy history preview: no backup, import decision, repair or install. */
   public previewLegacy(
     input: Pick<
       TerminalRecordImportInput,
@@ -663,8 +602,6 @@ export class TerminalRecordRepository {
             sourceSha256: legacy.sha256,
           }
         : { terminals: [], sourceSha256: null };
-    // Pages reuse decoded bytes, not an import decision. Stat identity includes
-    // nanosecond ctime; replaced/edited sources invalidate the content epoch.
     if (
       identity !== null &&
       bytes !== null &&
@@ -689,13 +626,6 @@ export class TerminalRecordRepository {
     return structuredClone(preview);
   }
 
-  /**
-   * The record a scope starts from on its first write-authorized touch (CAN-7051): main's
-   * legacy state as it last wrote it, with a verified backup of its bytes.
-   * A damaged legacy file is copied beside the record and imported empty; a
-   * newer or fenced one is imported empty. One that cannot be read throws
-   * `TerminalLegacyUnreadableError`. Not installed: the caller does.
-   */
   public importLegacy(
     input: TerminalRecordImportInput,
   ): TerminalRecordEnvelope {
@@ -709,8 +639,6 @@ export class TerminalRecordRepository {
     try {
       bytes = readIfPresent(legacyPath);
     } catch (error) {
-      // Unreadable now, not absent: nothing is imported, so the caller
-      // retries rather than install an empty record over it.
       this.log('Could not read legacy terminal state; retrying its import', {
         code: errorCode(error),
       });
@@ -729,7 +657,6 @@ export class TerminalRecordRepository {
         this.log('Legacy terminal state is newer; importing empty', {});
         return this.empty(input, 'newer');
       case 'fenced':
-        // The record was lost after an import: nothing older is trusted.
         this.log('Terminal record missing behind its fence; starting empty', {
           projectId: input.projectId,
         });
@@ -738,7 +665,6 @@ export class TerminalRecordRepository {
         const copy = { bytes: legacy.bytes.toString('base64') };
         const copies = this.recoveryCopiesOf(directory, copy);
         try {
-          // A retry reinstalls its earlier attempt's copy rather than add one.
           this.write(
             directory,
             copies[0] ??
@@ -768,9 +694,6 @@ export class TerminalRecordRepository {
           from: legacy.kind,
         };
         const existing = readIfPresent(backupPath);
-        // A later import cannot prove ownership of a differing earlier
-        // backup, so it is set aside; an identical one (a retry's own) is
-        // reinstalled in place, adding no copy.
         if (
           existing !== null &&
           !existing.equals(Buffer.from(JSON.stringify(backup)))
@@ -815,11 +738,9 @@ export class TerminalRecordRepository {
     }
   }
 
-  /** The legacy recovery copies holding exactly `value`, by name. */
   private recoveryCopiesOf(directory: string, value: unknown): string[] {
     const content = Buffer.from(JSON.stringify(value));
     const prefix = `${LEGACY_DAMAGED_FILE}.damaged-`;
-    // An entry that cannot be read is not a match; it never stops a retry.
     const matches = (name: string): boolean => {
       if (!name.startsWith(prefix)) return false;
       const path = join(directory, name);
@@ -845,7 +766,6 @@ export class TerminalRecordRepository {
     }
   }
 
-  /** Best effort, once the content they duplicate is durable elsewhere. */
   private removeRecoveryCopies(directory: string, names: string[]): void {
     if (names.length === 0) return;
     try {
@@ -864,12 +784,6 @@ export class TerminalRecordRepository {
     }
   }
 
-  /**
-   * Publishes coverage and removes only identity-qualified artifacts. Positive
-   * generations prevent legacy reimport; names-only coverage fences listed IDs.
-   * Publication and qualified cleanup are separate obligations. The observer
-   * retains the exact fence even if confirmation or cleanup fails.
-   */
   public retire(
     projectId: string,
     worktreeId: string,
@@ -896,7 +810,6 @@ export class TerminalRecordRepository {
     }
     const previous = this.readTombstone(directory);
     const inherited = previous.kind === 'valid' ? previous.image : undefined;
-    // Cleanup identities belong to the tombstone, not to the latest selector.
     const pending = {
       ...tombstone,
       retiredLifetimeIds: Array.from(
@@ -920,8 +833,6 @@ export class TerminalRecordRepository {
     try {
       this.write(directory, TOMBSTONE_FILE, pending);
     } catch (error) {
-      // A visible fence is forward-only even if its directory flush failed.
-      // Earlier failures must leave live buffered reports and installs intact.
       if (error instanceof StorageOutcomeUnknownError)
         onPublished?.({
           state: 'published-unconfirmed',
@@ -934,12 +845,6 @@ export class TerminalRecordRepository {
     this.cleanupRetirement(directory, pending);
   }
 
-  /**
-   * IDs of the worktrees with a valid record directory under a project; a
-   * directory is named by its worktree's storage key. Read-only: a
-   * project-wide retirement re-lists them on every attempt and lets its
-   * cutoff, not this list, keep a later worktree out.
-   */
   public worktreesOf(projectId: string): string[] {
     try {
       return readdirSync(
@@ -963,10 +868,6 @@ export class TerminalRecordRepository {
     }
   }
 
-  /**
-   * Completes an inherited retirement without removing the successor record.
-   * `sync` forces the directory sync an earlier failed cleanup still owes.
-   */
   public retryRetirement(
     projectId: string,
     worktreeId: string,
@@ -983,8 +884,6 @@ export class TerminalRecordRepository {
     }
     if (observation.kind === 'valid') {
       const tombstone = observation.image;
-      // Legacy/damaged tombstones cannot prove ownership of successor files.
-      // Prefer retaining ambiguous data to deleting the successor's history.
       if (tombstone.cleanupFiles === undefined)
         this.log('Retaining unqualified terminal retirement artifacts', {
           projectId,
@@ -1005,8 +904,6 @@ export class TerminalRecordRepository {
       CLAIM.module,
       STORAGE_OWNERSHIP,
     );
-    // The scope owns this directory: recovery and interrupted-install copies
-    // contain terminal content too. A retry removes only the old artifacts.
     let removed = false;
     for (const file of tombstone.cleanupFiles ?? []) {
       if (file.name === TOMBSTONE_FILE) continue;
@@ -1016,15 +913,9 @@ export class TerminalRecordRepository {
       rmSync(path, { force: true, recursive: true });
       removed = true;
     }
-    // Nothing removed: the fence's own sync already covers this directory.
     if (removed || sync) this.options.flushDirectorySync(directory);
   }
 
-  /**
-   * The Phase 0B tested restore: the imported legacy bytes, verified against
-   * their SHA-256, and only their matching imported record removed. The
-   * caller (main's own writer) reinstalls the bytes at the legacy path.
-   */
   public takeLegacyBackup(
     projectId: string,
     worktreeId: string,

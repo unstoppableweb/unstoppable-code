@@ -1,11 +1,5 @@
 import type { SchedulerPort } from '@canopy/remote-session';
 
-/**
- * Test-only plumbing shared by the interop goldens: an in-memory relay that
- * carries frames between desktop (Node) and portable session managers in
- * order, with hooks to tamper with, drop or duplicate frames, and a manual
- * clock for timer-driven paths.
- */
 export type FrameListener = (peerDeviceId: string, payload: Buffer) => void;
 
 export interface FrameEvent {
@@ -14,7 +8,6 @@ export interface FrameEvent {
   payload: Buffer;
 }
 
-/** Returns the frames to deliver for one sent frame (none drops it). */
 export type FrameFilter = (event: FrameEvent) => Buffer[];
 
 export class MemoryRelayEndpoint {
@@ -48,7 +41,6 @@ export class MemoryRelayEndpoint {
     return () => this.offlineListeners.delete(listener);
   }
 
-  // Presence here only goes offline; nothing announces a peer online.
   onPeerOnline(): () => void {
     return () => undefined;
   }
@@ -83,7 +75,6 @@ export class MemoryRelayHub {
     const target = this.endpoints.get(event.to);
     if (!target) return false;
     const frames = this.filter(event);
-    // Delivered later and in order, as a socket would.
     this.queue = this.queue.then(
       () =>
         new Promise<void>((resolve) => {
@@ -96,7 +87,6 @@ export class MemoryRelayHub {
     return true;
   }
 
-  /** Waits until every frame sent so far was delivered. */
   async settle(rounds = 20): Promise<void> {
     for (let index = 0; index < rounds; index += 1) {
       await this.queue;
@@ -118,7 +108,6 @@ interface ManualTimer {
   interval: number | null;
 }
 
-/** A scheduler whose clock moves only when a test advances it. */
 export class ManualScheduler implements SchedulerPort {
   private time = 1_700_000_000_000;
   private nextId = 1;
@@ -186,7 +175,6 @@ export class ManualScheduler implements SchedulerPort {
   }
 }
 
-/** Resolves after pending microtasks and immediates have run. */
 export async function flush(rounds = 10): Promise<void> {
   for (let index = 0; index < rounds; index += 1) {
     await new Promise<void>((resolve) => setImmediate(resolve));

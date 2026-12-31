@@ -7,15 +7,8 @@ import {
   readArchivedWorktreeNameSources,
 } from '@/lib/worktreeNameForId';
 
-export const ARCHIVED_ITEM_DELETE_FAILED =
-  "Couldn't permanently delete this item";
+const ARCHIVED_ITEM_DELETE_FAILED = "Couldn't permanently delete this item";
 
-/**
- * CAN-5338: after an archived worktree's permanent deletion failed, offers the
- * discard when the host describes it as discardable, and resolves `true`.
- * Resolves `false` otherwise (an older or Remote Control host that doesn't
- * describe retained archives included), so the caller keeps its own message.
- */
 export async function offerRetainedArchiveDiscard(
   workspaceId: string,
   containerId: string,
@@ -37,7 +30,6 @@ export async function offerRetainedArchiveDiscard(
     !description.targets.some((target) => target.kind === 'retained-archive')
   )
     return false;
-  // The captured name from the loaded summary; never the container's UUID.
   const worktreeName =
     archivedWorktreeNameForId(
       readArchivedWorktreeNameSources(),

@@ -1,6 +1,6 @@
 import { useCallback, useMemo, type JSX, type ReactNode } from 'react';
 import { Notice } from '@canopy/ui-shared/components';
-import { usageWaitLabel } from '@canopy/desktop-shared/lib/automation-usage-wait';
+import { scheduleWaitLabel } from '@canopy/desktop-shared/lib/automation-memory-hold';
 import { creditsHoldLabel } from '@canopy/desktop-shared/lib/automation-credits-hold';
 import {
   WorkflowScheduleLanes,
@@ -57,38 +57,19 @@ interface AutomationsCalendarProps {
   calendarView: CalendarView;
   anchorDate: Date;
   showDisabled: boolean;
-  /** Reserved for selection highlighting; kept for parity with the table. */
   selectedActivityId: string | null;
   onCalendarViewChange: (view: CalendarView) => void;
   onAnchorDateChange: (date: Date) => void;
   onToggleShowDisabled: (showDisabled: boolean) => void;
   onEdit: (activity: ScheduledActivity) => void;
-  /**
-   * Opens the result of a recorded run. With it, a past or running chip
-   * opens that run instead of calling `onEdit`; upcoming chips still edit.
-   */
   onOpenRun?: (runId: string) => void;
   onSelect: (id: string | null) => void;
   describeAction: (action: AutomationAction) => string;
-  /** Host filters for the toolbar (the Workflows Schedule's Project filter). */
   toolbarFilters?: ReactNode;
-  /**
-   * Where each schedule runs, by activity id, so Day and Week group their
-   * lanes as the Library groups its rows. Unknown files under Other
-   * schedules.
-   */
   runsInByActivityId?: ReadonlyMap<string, WorkflowLibraryRunsIn>;
-  /**
-   * Loads older runs, so past fires with no run loaded can show their
-   * outcome. Omitted when there is nothing older to load.
-   */
   loadEarlier?: { readonly onLoad: () => void; readonly loading: boolean };
 }
 
-/**
- * A lane mark's look from its group's representative fire. A predicted
- * bucket that still has fires to come reads as upcoming, not No record.
- */
 function laneMarkState(
   group: CalendarEventGroup,
   now: Date,
@@ -114,11 +95,6 @@ interface LaneInputs {
   readonly onOpenActivity: (activity: ScheduledActivity) => void;
 }
 
-/**
- * The Day and Week lanes: one per schedule shown (every one that is on,
- * and the ones that are off with Include off), plus one per deleted
- * schedule whose runs fall in the range. Marks are the hour-bucket groups.
- */
 function buildScheduleLanes(input: LaneInputs): ScheduleLane[] {
   const { now } = input;
   const groupsByActivity = new Map<string, CalendarEventGroup[]>();
@@ -142,8 +118,6 @@ function buildScheduleLanes(input: LaneInputs): ScheduleLane[] {
       Date.parse(activity.createdAt),
     ]),
   );
-  // A predicted fire from before its schedule existed never happened, so it
-  // is no mark at all, not a No record that Load earlier can never fill.
   const happened = (group: CalendarEventGroup): boolean => {
     if (group.representative.kind === 'run') return true;
     const created = createdAt.get(group.activityId);
@@ -153,8 +127,6 @@ function buildScheduleLanes(input: LaneInputs): ScheduleLane[] {
       group.endsAt.getTime() >= created
     );
   };
-  // CAN-5727: a schedule held for credits skips its times until there are
-  // credits again, so its lane predicts no fire still to come.
   const held = new Set(
     input.activities
       .filter(
@@ -207,9 +179,8 @@ function buildScheduleLanes(input: LaneInputs): ScheduleLane[] {
   for (const activity of input.activities) {
     if (!activity.enabled && !input.showDisabled) continue;
     shownIds.add(activity.id);
-    // CAN-5727: a credits hold, like a usage limit, shows its wait instead.
     const waiting = activity.enabled
-      ? (creditsHoldLabel(activity) ?? usageWaitLabel(activity))
+      ? (creditsHoldLabel(activity) ?? scheduleWaitLabel(activity))
       : undefined;
     const next =
       activity.enabled && !held.has(activity.id)
@@ -247,7 +218,6 @@ function buildScheduleLanes(input: LaneInputs): ScheduleLane[] {
       onOpen: (): void => input.onOpenActivity(activity),
     });
   }
-  // Runs of a deleted schedule keep a lane, named as the run recorded it.
   const known = new Set(input.activities.map((activity) => activity.id));
   for (const [activityId, activityGroups] of groupsByActivity) {
     if (known.has(activityId) || shownIds.has(activityId)) continue;
@@ -292,7 +262,6 @@ function computeTitle(view: CalendarView, anchor: Date): string {
   }
 }
 
-/** Next anchor for prev (`-1`) / next (`+1`), branching on the sub-view span. */
 function shiftAnchor(
   view: CalendarView,
   anchor: Date,
@@ -310,13 +279,6 @@ function shiftAnchor(
   }
 }
 
-/**
- * Controlled container for the calendar view. Computes the visible window from
- * `(calendarView, anchorDate)`, memoizes occurrence enumeration + past-run
- * overlay (keyed on window milliseconds + inputs — never on `now`), and
- * renders the toolbar, the active sub-view, and an informational truncation
- * banner.
- */
 export function AutomationsCalendar({
   activities,
   recentRuns,
@@ -348,9 +310,6 @@ export function AutomationsCalendar({
     [calendarView, anchorDate],
   );
 
-  // Intentionally NOT keyed on `now`: the now-line ticks each minute but must
-  // not re-run occurrence expansion. Re-runs only on navigate / view change /
-  // show-disabled toggle / data mutation.
   const { events, truncated } = useMemo(
     () =>
       buildCalendarEvents({
@@ -363,11 +322,6 @@ export function AutomationsCalendar({
     [activities, recentRuns, windowStartMs, windowEndMs, showDisabled],
   );
 
-  // Only the Month overview buckets fires by day; Day / Week time grids and the
-  // Schedule agenda bucket by hour, so a short-interval automation reads as one
-  // "(N times)" row per hour rather than a single all-day row. Condensing keeps
-  // short-interval automations from flooding the view. Keyed off `events` +
-  // `bucket`, never `now`.
   const bucket: CalendarBucket = calendarView === 'month' ? 'day' : 'hour';
   const groups = useMemo(
     () => groupCalendarEvents(events, bucket),
@@ -376,7 +330,6 @@ export function AutomationsCalendar({
 
   const handleEventClick = useCallback(
     (event: CalendarEvent): void => {
-      // A recorded run, running ones included, opens what that run did.
       if (onOpenRun && event.kind === 'run' && event.runId !== undefined) {
         if (event.activity !== null) onSelect(event.activity.id);
         onOpenRun(event.runId);

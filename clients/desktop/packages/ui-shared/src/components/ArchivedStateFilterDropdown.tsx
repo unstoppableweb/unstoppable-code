@@ -18,10 +18,8 @@ import {
 } from '../lib/archived-state';
 
 interface ArchivedStateFilterDropdownProps {
-  /** States hidden from the list; empty means everything shows. */
   hiddenStates: ArchivedContainerState[];
   onChange: (hiddenStates: ArchivedContainerState[]) => void;
-  /** Prefixes every data-testid. */
   testIdPrefix?: string;
 }
 
@@ -33,12 +31,6 @@ const STATE_OPTIONS: ReadonlyArray<{
   { state: 'deleted', Icon: TrashIcon },
 ];
 
-/**
- * Archived / Deleted filter for the "Archived and deleted" overview. Mirrors
- * the sidebar workspace filter and the changed-files label filter: checkbox
- * menu options that stay open on select, a hidden-states selection, and an
- * active indicator dot on the trigger.
- */
 export function ArchivedStateFilterDropdown({
   hiddenStates,
   onChange,
@@ -75,7 +67,6 @@ export function ArchivedStateFilterDropdown({
           event.stopPropagation();
           setOpen((prev) => !prev);
         }}
-        // The dot alone says a filter is on; say it in the name too.
         aria-label={isActive ? `${title}, filter on` : title}
         aria-expanded={open}
         aria-haspopup="true"

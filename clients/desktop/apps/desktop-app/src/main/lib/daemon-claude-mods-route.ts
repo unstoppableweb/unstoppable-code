@@ -23,7 +23,9 @@ import type {
   ClaudeModsState,
   ClaudeModsUpdate,
   ClaudeModsUpdateResult,
+  ClaudeProjectServersAnswer,
 } from '@canopy/protocol/claude-mods';
+import type { ClaudeModSurfaceCommandArgs } from '@canopy/protocol/extension-ui';
 import { CLIENT_FEATURE_FLAGS } from '@canopy/protocol/feature-flags';
 import {
   getElectronDaemonConnections,
@@ -45,27 +47,14 @@ import {
 import { logMainProcessWarn } from './main-process-logging';
 import { reloadClaudeChatsForModChange } from './claude-mod-admission-service';
 import { getDataDir, isSameDataRoot } from './paths';
-import { syncPreferencesFromAuthority } from './preferences-store';
+import {
+  readPreferencesFile,
+  syncPreferencesFromAuthority,
+} from './preferences-store';
 import {
   resolveRegisteredChatWorktree,
   resolveWorktreeCwd,
 } from './resolve-worktree';
-
-/**
- * Electron main's daemon route for `claude-mods:get` and `claude-mods:update`
- * via `core.catalog.claudeMods.get` and `core.catalog.claudeMods.update`
- * (CAN-9911).
- *
- * Selected on macOS, Linux, and Windows (`win32: true`) over main's proven
- * desktop peer. Core-daemon owns the preferences read/write and plugin digest
- * inspection; main supplies the evaluated feature flag, translates the
- * borrowing `code-review-chat` scope to its target workspace/worktree ids,
- * refuses reads for a legacy plan chat (`RetiredChatScopeError`, before any
- * daemon dispatch), sends only a SHA-256 hash of its canonical
- * Claude config directory (never a host path), and applies post-commit live
- * session reload / consent-epoch notifications for Claude sessions hosted in
- * Electron main.
- */
 
 export const DAEMON_CLAUDE_MODS_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
@@ -76,9 +65,14 @@ export const DAEMON_CLAUDE_MODS_PLATFORMS: Readonly<
 };
 
 const OP_GET = 'core.catalog.claudeMods.get' as const;
+const OP_GET_PROJECT_SERVERS =
+  'core.catalog.claudeMods.projectServers.get' as const;
+const OP_ANSWER_PROJECT_SERVERS =
+  'core.catalog.claudeMods.projectServers.answer' as const;
+const OP_SURFACE = 'core.catalog.claudeMods.surfaceCommand' as const;
 const OP_UPDATE = 'core.catalog.claudeMods.update' as const;
 
-let owner = new AbortController();
+const owner = new AbortController();
 
 export function selectDaemonClaudeMods(): boolean {
   return selectDaemonMcpCurated(DAEMON_CLAUDE_MODS_PLATFORMS);
@@ -106,9 +100,6 @@ function resolveBorrowingContext(
   context: ClaudeModsChatContext | undefined,
 ): CatalogClaudeModsChatContext | undefined {
   if (!context) return undefined;
-  // A legacy plan chat borrows no worktree. Its updates still reach the
-  // daemon unchanged: a revocation must never be refused, and an `allow`
-  // answers `plugin-not-found` there.
   if (context.projectId !== CODE_REVIEW_CHAT_PROJECT_ID) {
     return context;
   }
@@ -124,8 +115,6 @@ function resolveBorrowingContext(
       ...(context.repoId !== undefined ? { repoId: context.repoId } : {}),
     };
   } catch {
-    // Unregistered borrowing scope stays untouched so the daemon resolves it
-    // as unavailable / plugin-not-found, matching previous in-process behavior.
     return context;
   }
 }
@@ -155,7 +144,12 @@ async function computeClaudeConfigDirHash(
 }
 
 async function acquireSession(
-  operation: typeof OP_GET | typeof OP_UPDATE,
+  operation:
+    | typeof OP_GET
+    | typeof OP_UPDATE
+    | typeof OP_SURFACE
+    | typeof OP_GET_PROJECT_SERVERS
+    | typeof OP_ANSWER_PROJECT_SERVERS,
   write: boolean,
 ): Promise<ElectronDaemonClient> {
   getElectronDaemonHealth().setConsumerEnabled('catalog_claude_mods', true);
@@ -197,11 +191,17 @@ async function acquireSession(
   return session;
 }
 
+export async function sendClaudeModSurfaceCommandInDaemon(
+  args: ClaudeModSurfaceCommandArgs,
+): Promise<{ reply: Promise<unknown> }> {
+  if (!selectDaemonClaudeMods()) throw daemonUnavailableError('never');
+  const session = await acquireSession(OP_SURFACE, true);
+  return { reply: session.instruction(OP_SURFACE, args) };
+}
+
 export async function getClaudeModsInDaemon(
   args: ClaudeModsGetArgs,
 ): Promise<ClaudeModsState> {
-  // Permanent, so refused before any daemon selection rather than reported
-  // as a retryable outage.
   if (args.context && isRetiredPlanChatScope(args.context.projectId)) {
     throw new RetiredChatScopeError();
   }
@@ -233,12 +233,22 @@ export async function getClaudeModsInDaemon(
   }
 
   try {
-    return await session.query(OP_GET, {
+    const state = await session.query(OP_GET, {
       admissionEnabled,
       ...(args.pluginId !== undefined ? { pluginId: args.pluginId } : {}),
       ...(context !== undefined ? { context } : {}),
       ...(claudeConfigDirHash !== undefined ? { claudeConfigDirHash } : {}),
     });
+    return args.projectServers &&
+      session.manifest.has('operations', OP_GET_PROJECT_SERVERS)
+      ? {
+          ...state,
+          ...(await session.query(OP_GET_PROJECT_SERVERS, {
+            admissionEnabled,
+            ...(context !== undefined ? { context } : {}),
+          })),
+        }
+      : state;
   } catch (error) {
     const wrapped =
       session.signal.aborted && !owner.signal.aborted
@@ -256,6 +266,105 @@ export async function getClaudeModsInDaemon(
   }
 }
 
+type ClaudeModsWriteRefusal = Extract<ClaudeModsUpdateResult, { ok: false }>;
+type ClaudeModsWritten = Extract<ClaudeModsUpdateResult, { ok: true }>;
+
+async function sendClaudeModsWrite<Result extends { readonly ok: true }>(
+  operation: typeof OP_UPDATE | typeof OP_ANSWER_PROJECT_SERVERS,
+  send: (
+    session: ElectronDaemonClient,
+  ) => Promise<Result | ClaudeModsWriteRefusal>,
+  reload: 'skipped' | 'all' | 'none',
+): Promise<Result | ClaudeModsWriteRefusal> {
+  let session: ElectronDaemonClient;
+  try {
+    session = await acquireSession(operation, true);
+  } catch (error) {
+    const reason = daemonUnreachableReason(error);
+    if (reason !== null) {
+      getElectronDaemonHealth().noteFallback('catalog_claude_mods', reason);
+      logMainProcessWarn('Claude Mods update unavailable', {
+        operation,
+        code: 'daemon_unreachable',
+        reason,
+      });
+    }
+    return { ok: false, code: 'save-failed' };
+  }
+
+  let result: Result | ClaudeModsWriteRefusal;
+  try {
+    result = await send(session);
+  } catch (error) {
+    const wrapped =
+      session.signal.aborted && !owner.signal.aborted
+        ? markUnreachable(error, 'connection_lost')
+        : error;
+    const reason = daemonUnreachableReason(wrapped);
+    if (reason !== null) {
+      getElectronDaemonHealth().noteFallback('catalog_claude_mods', reason);
+      await syncPreferencesFromAuthority();
+      if (reload === 'all') await reloadClaudeChatsForModChange('all');
+      return { ok: false, code: 'save-outcome-unknown' };
+    }
+    if (wrapped instanceof CanopyClientError) {
+      throw new CanopyOperationError(wrapped.payload, wrapped);
+    }
+    throw wrapped;
+  }
+
+  if (result.ok) {
+    await syncPreferencesFromAuthority();
+    if (reload !== 'none') await reloadClaudeChatsForModChange(reload);
+  } else if (result.code === 'save-outcome-unknown') {
+    await syncPreferencesFromAuthority();
+    if (reload === 'all') await reloadClaudeChatsForModChange('all');
+  }
+  return result;
+}
+
+async function answerProjectServersInDaemon({
+  pluginId,
+  contentDigest,
+  allowed,
+  context,
+  folder,
+}: ClaudeProjectServersAnswer): Promise<ClaudeModsUpdateResult> {
+  const chat = resolveBorrowingContext(context);
+  const where = chat
+    ? { context: chat }
+    : folder === undefined
+      ? undefined
+      : { folder };
+  if (!where) return { ok: false, code: 'invalid-input' };
+  const { claudeProjectServerRefusals = [] } = await readPreferencesFile();
+  const isOffInApp = claudeProjectServerRefusals.some(
+    (each) => each.pluginId === pluginId,
+  );
+  const result = await sendClaudeModsWrite(
+    OP_ANSWER_PROJECT_SERVERS,
+    (session) =>
+      session.instruction(OP_ANSWER_PROJECT_SERVERS, {
+        admissionEnabled: true,
+        pluginId,
+        contentDigest,
+        allowed,
+        where,
+      }),
+    !allowed || isOffInApp ? 'all' : 'none',
+  );
+  if (!result.ok) return result;
+  const state = await getClaudeModsInDaemon({
+    projectServers: true,
+    ...(context !== undefined ? { context } : {}),
+  }).catch((): ClaudeModsState => ({
+    enabled: true,
+    modsDisabled: false,
+    authorityUnreadable: true,
+  }));
+  return { ok: true, state };
+}
+
 export async function updateClaudeModsInDaemon(
   update: ClaudeModsUpdate,
 ): Promise<ClaudeModsUpdateResult> {
@@ -266,12 +375,14 @@ export async function updateClaudeModsInDaemon(
   if (!selectDaemonClaudeMods()) {
     return { ok: false, code: 'save-failed' };
   }
+  if (update.action === 'answer-project-servers')
+    return answerProjectServersInDaemon(update);
 
   const context =
     update.action === 'set-mods-disabled'
       ? undefined
       : resolveBorrowingContext(update.context);
-  const normalizedUpdate: ClaudeModsUpdate =
+  const normalizedUpdate: typeof update =
     update.action === 'set-mods-disabled'
       ? update
       : {
@@ -283,86 +394,22 @@ export async function updateClaudeModsInDaemon(
       ? await computeClaudeConfigDirHash(context)
       : undefined;
 
-  let session: ElectronDaemonClient;
-  try {
-    session = await acquireSession(OP_UPDATE, true);
-  } catch (error) {
-    const reason = daemonUnreachableReason(error);
-    if (reason !== null) {
-      getElectronDaemonHealth().noteFallback('catalog_claude_mods', reason);
-      logMainProcessWarn('Claude Mods update unavailable', {
-        operation: OP_UPDATE,
-        code: 'daemon_unreachable',
-        reason,
-      });
-    }
-    return { ok: false, code: 'save-failed' };
-  }
-
-  // Bump the consent epoch before sending a session-Mod disallow or kill
-  // switch so an in-flight turn-end `admitClaudeSessionMods` in Electron main
-  // cannot undo the person's revocation. This is safe ahead of the commit
-  // because `admitClaudeSessionMods` writes via revision-checked conditional
-  // preference updates (never queued in the outbox); any conflict re-runs its
-  // updater and sees the bumped epoch. Bumping even if the instruction later
-  // fails is intentionally fail-safe.
-  if (
-    (update.action === 'disallow' &&
-      update.pluginId.endsWith('@claude-session')) ||
-    (update.action === 'set-mods-disabled' && update.modsDisabled)
-  ) {
-    bumpClaudeModConsentEpoch();
-  }
-
-  let result: ClaudeModsUpdateResult;
-  try {
-    result = await session.instruction(OP_UPDATE, {
-      admissionEnabled,
-      update: normalizedUpdate,
-      ...(claudeConfigDirHash !== undefined ? { claudeConfigDirHash } : {}),
-    });
-  } catch (error) {
-    const wrapped =
-      session.signal.aborted && !owner.signal.aborted
-        ? markUnreachable(error, 'connection_lost')
-        : error;
-    const reason = daemonUnreachableReason(wrapped);
-    if (reason !== null) {
-      getElectronDaemonHealth().noteFallback('catalog_claude_mods', reason);
-      // The daemon may have committed before the reply was lost; refresh or
-      // drop main's preferences cache and force active sessions to re-evaluate
-      // revocations / kill switches on their next turn.
-      await syncPreferencesFromAuthority();
-      if (update.action !== 'allow') {
-        await reloadClaudeChatsForModChange('all');
+  return sendClaudeModsWrite<ClaudeModsWritten>(
+    OP_UPDATE,
+    (session) => {
+      if (
+        (update.action === 'disallow' &&
+          update.pluginId.endsWith('@claude-session')) ||
+        (update.action === 'set-mods-disabled' && update.modsDisabled)
+      ) {
+        bumpClaudeModConsentEpoch();
       }
-      return { ok: false, code: 'save-outcome-unknown' };
-    }
-    if (wrapped instanceof CanopyClientError) {
-      throw new CanopyOperationError(wrapped.payload, wrapped);
-    }
-    throw wrapped;
-  }
-
-  if (result.ok) {
-    // Synchronize Electron main's preferences client before marking Claude
-    // sessions for reload so the next turn reads the committed admission /
-    // kill-switch state instead of a stale pre-commit snapshot.
-    await syncPreferencesFromAuthority();
-    await reloadClaudeChatsForModChange(
-      update.action === 'allow' ? 'skipped' : 'all',
-    );
-  } else if (result.code === 'save-outcome-unknown') {
-    await syncPreferencesFromAuthority();
-    if (update.action !== 'allow') {
-      await reloadClaudeChatsForModChange('all');
-    }
-  }
-  return result;
-}
-
-/** Tests only: abort and reset the shared main-process Claude Mods session. */
-export function resetDaemonClaudeModsSessionForTests(): void {
-  owner.abort();
-  owner = new AbortController();
+      return session.instruction(OP_UPDATE, {
+        admissionEnabled,
+        update: normalizedUpdate,
+        ...(claudeConfigDirHash !== undefined ? { claudeConfigDirHash } : {}),
+      });
+    },
+    update.action === 'allow' ? 'skipped' : 'all',
+  );
 }

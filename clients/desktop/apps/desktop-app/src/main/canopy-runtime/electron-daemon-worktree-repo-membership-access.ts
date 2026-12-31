@@ -25,10 +25,6 @@ import {
 } from './electron-daemon-workspace-metadata-access';
 import { markDesktopW5ReadCacheDirty } from './w5-read-cache-server';
 
-/**
- * Registers one membership client for local window adds and removals.
- * Registration makes no contact with the daemon.
- */
 export function registerDesktopDaemonWorktreeRepoMembershipRoute(
   track: (pending: Promise<unknown>) => void,
 ): () => void {
@@ -44,10 +40,6 @@ export function registerDesktopDaemonWorktreeRepoMembershipRoute(
   );
 }
 
-/**
- * A selected window never starts local Git if the peer is unavailable.
- * Invalidate the row even if the reply was lost after W5 committed.
- */
 export async function addRepoToWorktreeOnDaemon(
   params: CoreWorktreeRepoAddParams,
   caller: CanopyCallerDescriptor,
@@ -68,12 +60,6 @@ export async function addRepoToWorktreeOnDaemon(
   }
 }
 
-/**
- * Routes `workspace:remove-repo-from-worktree` to `core-daemon` where
- * selected and advertised. After the daemon admits removal (not `inUse`),
- * runs host-local best-effort cleanup for any residual main-side hook runs
- * and `github_pr_state` (while Electron main stays its sole writer).
- */
 export async function removeRepoFromWorktreeOnDaemon(
   params: CoreWorktreeRepoRemoveParams,
   caller: CanopyCallerDescriptor | undefined,

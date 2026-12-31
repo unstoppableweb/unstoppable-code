@@ -8,13 +8,11 @@ import type {
 } from '@canopy/ui-shared';
 import type { SubagentsViewMode } from '../types';
 
-/** Root-chat view preferences remembered independently inside each scope. */
 export interface SubagentRootViewState {
   readonly levels: SubagentLevelsSetting;
   readonly focusId: string | null;
 }
 
-/** Serializable v1 persistence snapshot for one Subagents panel scope. */
 export interface SubagentViewStateSnapshot {
   readonly version: 1;
   readonly filter: SubagentStatusFilter;
@@ -23,27 +21,16 @@ export interface SubagentViewStateSnapshot {
   readonly roots: Readonly<Record<string, SubagentRootViewState>>;
 }
 
-/** Optional host-owned persistence. The store never touches a browser or file API. */
 export interface SubagentViewStatePersistence {
-  /** Reads a possibly stale or malformed persisted value for this scope. */
   load(scopeKey: string): Promise<SubagentViewStateSnapshot | null>;
-  /** Writes the current v1 snapshot after hydration has started. */
   save(scopeKey: string, snapshot: SubagentViewStateSnapshot): void;
-  /**
-   * Reads the person's explicit Tree or List choice, kept in its own record
-   * beside the v1 snapshot: older builds rewrite the whole snapshot and would
-   * drop a flag inside it. Hosts without it infer a choice from the snapshot.
-   */
   loadViewChoice?(scopeKey: string): Promise<unknown>;
-  /** Writes the explicit choice record; best-effort, may throw. */
   saveViewChoice?(scopeKey: string, view: SubagentsViewMode): void;
 }
 
-/** Scope fields consumed by React panels. */
 export interface SubagentScopeViewState {
   readonly filter: SubagentStatusFilter;
   readonly view: SubagentsViewMode;
-  /** Whether the person picked `view`; otherwise the panel's width decides. */
   readonly viewChosen: boolean;
   readonly selectedRootId: string | null;
 }
@@ -57,30 +44,23 @@ interface InternalSubagentScopeState extends SubagentScopeViewState {
   readonly revision: number;
 }
 
-/** Public store state and its mutation actions. */
 export interface SubagentViewStateStore {
   readonly scopes: Readonly<Record<string, InternalSubagentScopeState>>;
-  /** Choose which status filter this panel scope displays. */
   setFilter(this: void, scopeKey: string, filter: SubagentStatusFilter): void;
-  /** Choose Tree or List for this panel scope. */
   setView(this: void, scopeKey: string, view: SubagentsViewMode): void;
-  /** Remember the selected root chat, or clear the selection. */
   setSelectedRoot(this: void, scopeKey: string, rootId: string | null): void;
-  /** Remember Levels for a root chat without affecting other roots. */
   setLevels(
     this: void,
     scopeKey: string,
     rootId: string,
     levels: SubagentLevelsSetting,
   ): void;
-  /** Remember tree focus for a root chat without affecting other roots. */
   setFocus(
     this: void,
     scopeKey: string,
     rootId: string,
     focusId: string | null,
   ): void;
-  /** Remove archived/deleted roots and clear a matching current selection. */
   forgetSubagentRootChats(
     this: void,
     scopeKey: string,
@@ -141,10 +121,6 @@ function isSafeRecordKey(key: string): boolean {
   return key !== '__proto__' && key !== 'prototype' && key !== 'constructor';
 }
 
-/**
- * Validates untrusted storage data without casts. Invalid snapshots return
- * null; malformed individual root-chat entries are skipped defensively.
- */
 export function sanitizeSubagentViewStateSnapshot(
   value: unknown,
 ): SubagentViewStateSnapshot | null {
@@ -179,7 +155,6 @@ export function sanitizeSubagentViewStateSnapshot(
   };
 }
 
-/** Accepts a stored `{ version: 1, view }` choice record, nothing else. */
 export function sanitizeSubagentViewChoice(
   value: unknown,
 ): SubagentsViewMode | null {
@@ -222,11 +197,6 @@ function advanceRevision(
   };
 }
 
-/**
- * The view and whether it was chosen, in order: a choice made while loading,
- * the choice record, then a v1 `list` (the old default was Tree, so List was
- * always picked), else not chosen.
- */
 function loadedView(
   scope: InternalSubagentScopeState,
   snapshot: SubagentViewStateSnapshot | null,
@@ -314,9 +284,7 @@ function saveIfReady(
   if (!adapter) return;
   try {
     adapter.save(scopeKey, scopeSnapshot(scope));
-  } catch {
-    // Persistence is host-owned; a rejected write must not break the view.
-  }
+  } catch {}
 }
 
 function saveChoiceIfReady(
@@ -328,9 +296,7 @@ function saveChoiceIfReady(
   if (!adapter?.saveViewChoice) return;
   try {
     adapter.saveViewChoice(scopeKey, scope.view);
-  } catch {
-    // Persistence is host-owned; a rejected write must not break the view.
-  }
+  } catch {}
 }
 
 function updateScope(
@@ -350,11 +316,9 @@ function updateScope(
     return { scopes: { ...state.scopes, [scopeKey]: updated } };
   });
   if (updated) saveIfReady(scopeKey, updated);
-  // Keep `get` in this helper's API so update actions never need stale state.
   void get;
 }
 
-/** Zustand store used by all Subagents panels without requiring an adapter. */
 export const useSubagentViewStateStore = create<SubagentViewStateStore>(
   (set, get) => ({
     scopes: {},
@@ -470,7 +434,6 @@ export const useSubagentViewStateStore = create<SubagentViewStateStore>(
   }),
 );
 
-/** Idempotently starts persistence hydration and protects local edits from races. */
 export function hydrateSubagentViewState(
   scopeKey: string,
   adapter?: SubagentViewStatePersistence,
@@ -512,8 +475,6 @@ export function hydrateSubagentViewState(
     });
     if (merged) {
       saveIfReady(scopeKey, merged);
-      // Write the record when it's missing or stale: an inferred List is
-      // recorded once, and a choice made while loading is saved now.
       if (merged.viewChosen && merged.view !== choice)
         saveChoiceIfReady(scopeKey, merged);
     }
@@ -545,7 +506,6 @@ export function hydrateSubagentViewState(
   return hydration;
 }
 
-/** React selector for scope-level fields; `useShallow` avoids object churn. */
 export function useSubagentScopeViewState(
   scopeKey: string,
 ): SubagentScopeViewState {
@@ -564,14 +524,12 @@ export function useSubagentScopeViewState(
   );
 }
 
-/** React selector that lets root auto-selection wait for persisted state. */
 export function useSubagentScopeHydrated(scopeKey: string): boolean {
   return useSubagentViewStateStore(
     (state): boolean => state.scopes[scopeKey]?.hydrationStatus === 'ready',
   );
 }
 
-/** React selector for a root's independent Levels and focus preferences. */
 export function useSubagentRootViewState(
   scopeKey: string,
   rootId: string | null,

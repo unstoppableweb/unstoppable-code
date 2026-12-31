@@ -5,7 +5,6 @@ import {
 } from './client';
 
 const MARKETPLACES_PATH = '/api/v1/plugin-marketplaces';
-/** Up to 64 MiB of plugin in base64; the default request budget is for small bodies. */
 const DESKTOP_PLUGIN_UPLOAD_TIMEOUT_MS = 5 * 60_000;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -20,26 +19,18 @@ const invalid = (): CanopyCloudClientError =>
     'Invalid plugin marketplace response.',
   );
 
-/** One file of a desktop plugin upload; content only for what the cloud lacks. */
 export interface DesktopPluginUploadFile {
-  /** Relative to the plugin root. */
   path: string;
   sha256: string;
-  /** Base64. */
   content?: string;
 }
 
 export interface DesktopPluginUpload {
   pluginKey: string;
-  /** Its local marketplace; a same-named plugin from another is refused. */
   source: { id: string; label: string };
   files: readonly DesktopPluginUploadFile[];
 }
 
-/**
- * Of these hashes, the ones this desktop must send content for: any its own
- * cloud marketplace does not already reference (CAN-6176 PR 9a).
- */
 export async function missingDesktopPluginBlobs(
   hashes: readonly string[],
   credentialContext: CanopyCloudCredentialContext,
@@ -57,12 +48,6 @@ export async function missingDesktopPluginBlobs(
   return missing;
 }
 
-/**
- * Adds or replaces one plugin in this desktop's private cloud marketplace.
- * The cloud builds it the way it builds a synced plugin, so hooks, MCP and
- * LSP configs are dropped there too. 409 when sent-by-hash content is not
- * held or another change landed first; 413 over the limits.
- */
 export async function uploadDesktopPlugin(
   upload: DesktopPluginUpload,
   credentialContext: CanopyCloudCredentialContext,

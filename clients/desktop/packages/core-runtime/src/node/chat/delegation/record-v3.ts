@@ -106,19 +106,16 @@ const ERROR_CODES: readonly AgentDelegationErrorCode[] = [
   'terminated_by_parent',
 ];
 
-/** State without transcript history; text fields are preview-bounded by codec. */
 type StoredDelegationV3State = Omit<
   StoredDelegationLegacy['state'],
   'transcript'
 >;
 
-/** The operational control is current metadata, not a second replay snapshot. */
 export type StoredDelegationV3Control = Omit<
   StoredDelegationControl,
   'firstOutcome' | 'firstError'
 >;
 
-/** Fixed, read-only legacy material retained when a record is promoted. */
 export type LegacyDelegationPrefix = Pick<
   StoredDelegationLegacy,
   | 'history'
@@ -160,13 +157,6 @@ export type V3StopOutcomeEntry = Omit<
   >;
 };
 
-/**
- * D10: bounded, append-only acknowledgement windows plus the active stop slot.
- * Only an admitted resume (an `ok` first acknowledgement) clears `stopFence`,
- * in the same commit as that acknowledgement; a refused or failed-first resume
- * keeps it. New operations take `nextV3ReceiptAdmissionTime`, so a clearing
- * resume is strictly later than every stop it clears.
- */
 export interface V3ReceiptState {
   readonly commandReceipts: readonly V3CommandReceiptEntry[];
   readonly stopReceipts: readonly V3StopReceiptEntry[];
@@ -182,7 +172,6 @@ export interface V3ReceiptState {
   };
 }
 
-/** A newly admitted operation's time: after every receipt in both windows. */
 export function nextV3ReceiptAdmissionTime(
   receipts: Pick<V3ReceiptState, 'commandReceipts' | 'stopReceipts'>,
   now: number,
@@ -218,14 +207,12 @@ export interface StoredDelegationV3Settling {
   readonly expectedSettlementDigest: string;
 }
 
-/** Notification metadata only; answer bodies remain in the transcript store. */
 export interface StoredDelegationV3ResultLocator {
   readonly resultIndex: number;
   readonly runGeneration: number;
   readonly status: StoredDelegateOutput['status'];
   readonly settledAt: number;
   readonly stopReason?: StoredDelegateOutput['stopReason'];
-  /** Set once `onSettled` returned; absent means restart re-notifies. */
   readonly notified?: true;
 }
 
@@ -236,11 +223,6 @@ export interface StoredCardPublication {
   readonly draft: Omit<CardStateDraft, 'prompt'>;
 }
 
-/**
- * Version 3 keeps current execution metadata and previews bounded while old
- * history stays under one immutable prefix. It deliberately has no transcript,
- * history, result-body array, or body-bearing firstOutcome in the current part.
- */
 export type StoredDelegationV3 = Omit<
   StoredDelegationLegacy,
   | 'version'
@@ -266,7 +248,6 @@ export type StoredDelegationV3 = Omit<
   readonly cardPublication?: StoredCardPublication;
 };
 
-/** D5 settlement key. Its canonical JSON shape is a versioned identity. */
 export function delegationSettlementKey(
   chatId: string,
   delegationId: string,
@@ -285,7 +266,6 @@ export function delegationSettlementKey(
     .digest('hex');
 }
 
-/** D9 target-only stop identity; reason text is intentionally excluded. */
 export function delegationStopRequestHash(delegationId: string): string {
   return createHash('sha256')
     .update(
@@ -295,14 +275,12 @@ export function delegationStopRequestHash(delegationId: string): string {
     .digest('hex');
 }
 
-/** Strict v3 decoder. Existing v1/v2 records stay on their existing codec. */
 export function decodeStoredDelegationV3(value: unknown): StoredDelegationV3 {
   if (!isStoredDelegationV3(value))
     throw new DelegationReadMetadataError('Invalid delegation record');
   return value;
 }
 
-/** Stable JSON encoding; JSON.stringify preserves the frozen prefix verbatim. */
 export function encodeStoredDelegationV3(record: StoredDelegationV3): string {
   const checked = decodeStoredDelegationV3(record);
   const encoded = JSON.stringify(checked);
@@ -311,7 +289,6 @@ export function encodeStoredDelegationV3(record: StoredDelegationV3): string {
   return encoded;
 }
 
-/** v1/v2 never acquire a capsule by projection or recovery. */
 export function readMetadataOfRecord(
   record: unknown,
 ): DelegationRecordReadMetadata | undefined {
@@ -323,14 +300,12 @@ export function readMetadataOfRecord(
   return decodeStoredDelegationV3(record).readMetadata;
 }
 
-/** Metadata projection for records that already crossed the strict decoder. */
 export function readMetadataOfValidatedRecord(
   record: StoredDelegationLegacy | StoredDelegationV3,
 ): DelegationRecordReadMetadata | undefined {
   return record.version === 3 ? record.readMetadata : undefined;
 }
 
-/** Historical enumeration, recovery and old-key replay only. */
 export function legacyPrefixView(
   record: StoredDelegationLegacy | StoredDelegationV3,
 ): LegacyDelegationPrefix {
@@ -352,14 +327,12 @@ export function legacyPrefixView(
   };
 }
 
-/** A legacy record's retained current transcript; v3 keeps it in the stream. */
 export function legacyCurrentTranscript(
   record: StoredDelegationLegacy | StoredDelegationV3,
 ): NonNullable<StoredDelegationLegacy['state']['transcript']> {
   return record.version === 3 ? [] : (record.state.transcript ?? []);
 }
 
-/** Last activity: the v3 capsule (D7) or the legacy record's own maximum. */
 export function delegationRecordLastActivityAt(
   record: StoredDelegationLegacy | StoredDelegationV3,
 ): number {
@@ -394,7 +367,6 @@ export interface CurrentStopPolicy {
   readonly stopFence?: V3ReceiptState['stopFence'];
 }
 
-/** Current stop policy is independent of the frozen legacy prefix. */
 export function currentStopPolicy(
   record: StoredDelegationLegacy | StoredDelegationV3,
 ): CurrentStopPolicy {
@@ -776,7 +748,6 @@ function isDeliveryState(
   );
 }
 
-/** Validate every inherited, retained v1/v2 metadata field without widening it. */
 function isV3LegacyMetadata(value: Record<string, unknown>): boolean {
   return (
     (value.depth === undefined ||
@@ -1589,7 +1560,6 @@ function isLatestResult(
   );
 }
 
-/** Whether a stream record can store this receipt as its `latestReceipt`. */
 export function isLatestReceipt(
   value: unknown,
   chatId: string,

@@ -1,11 +1,7 @@
 import { assertShareScopeTarget } from './share-scope-target';
 import type {
-  ShareRunEligibilityRequest,
-  ShareRunEligibilityResponse,
   ShareRunRequest,
   ShareRunResponse,
-  UnshareRunRequest,
-  UnshareRunResponse,
 } from '@canopy/desktop-shared/types';
 import type { AgentAuditEntry } from '@canopy/execution-engine/types/observability';
 import {
@@ -17,13 +13,11 @@ import { redactSecrets } from '@canopy/execution-engine/lib/redaction';
 import { getObservabilityService } from '../observability';
 import { getTelemetrySyncService } from '../services/telemetry-sync-service';
 import { readDiff } from '../services/diff-service';
-import {
-  createSharedRun,
-  unshareSharedRunByClientLocalId,
-} from '../runs/canopy-server-client';
+import { createSharedRun } from '../runs/canopy-server-client';
+import { CanopyCloudClientError } from '../canopy-cloud/client';
 import { sharedRunIdempotencyKey } from '@canopy/core-runtime/node/publication/run-comment-keys';
 import {
-  unwatchPublicationComments,
+  commentAccountId,
   watchPublicationComments,
 } from './daemon-publication-comment-route';
 import { rollupFromEntries } from './shared-run-rollup';
@@ -42,60 +36,16 @@ import type { WorkspaceContext } from '@canopy/protocol/workspace-context';
 import { resolveLapsedOrganizationNames } from './org-billing-state';
 import { getCanopyCloudCredentials } from './canopy-cloud-account-store';
 
-/**
- * Scopes whose prohibition blocks run sharing outright.
- *
- * A shared run is a full chat transcript published to an audience, so
- * `transcripts` is the obvious one. `metadata` is here too because the
- * workspace/worktree/turn envelope the run rows are attached to IS metadata —
- * with it prohibited there is no row for the grant to reference. A `plans`
- * prohibition is NOT blocking: the run still shares, minus its plans (handled
- * inside `ingestSessionForShare`).
- */
 const SHARE_BLOCKING_SCOPES = ['transcripts', 'metadata'] as const;
 
-/**
- * Resolve whether an org prohibition blocks run sharing.
- *
- * Run sharing is a first-class org transcript path, not an edge case: it
- * bypasses the ambient telemetry gate by design, defaults to `organization`
- * scope, and captures at higher fidelity than ambient sync. Without this gate a
- * transcripts prohibition would be one click away from being bypassed by any
- * member, which is exactly what makes it worth enforcing at the eligibility
- * probe rather than only at upload time.
- *
- * Fail closed: a read failure blocks the share and is recorded because "the
- * local gate silently stopped running" is otherwise indistinguishable from
- * "the owner org permits this".
- * The diagnostic is app-scoped, not session-scoped: the failure is in the
- * policy-state read, not in this worktree's transcript capture.
- *
- * `targetOrganizationId` adds the second, per-org reason (CAN-2311): an org
- * that has lost the `teams` capability can no longer receive shared runs. It is
- * deliberately keyed by the SHARE'S TARGET org rather than "any org the user
- * belongs to" — a member of one lapsed org and one healthy org must still be
- * able to share into the healthy one, and a private-scope share (no target org
- * at all) is never affected. The two report through DIFFERENT reasons
- * (`blocked-by-org-policy` vs `blocked-by-org-billing`): both are
- * organization-side conditions only an admin can lift, but they name different
- * remedies, and telling a lapsed org that its data sharing is "blocked" is
- * false.
- */
 async function resolveShareOrgPolicyBlock(
   projectId: string,
   worktreeId: string,
   selectedContext: WorkspaceContext | null,
-  targetOrganizationId?: string | null,
+  targetOrganizationId: string | null,
 ): Promise<{
   blocked: boolean;
   organizationNames: string[];
-  /**
-   * WHICH org-side condition blocked the share. Kept distinct because the two
-   * render different copy and name different remedies: a data-sharing
-   * prohibition is a policy an admin can lift, while a lapse is a subscription
-   * an admin must restore. Collapsing them told a lapsed org's members that
-   * "sharing that data is blocked by {org}", which is simply not true.
-   */
   kind: 'policy' | 'billing' | null;
 }> {
   try {
@@ -141,15 +91,6 @@ async function resolveShareOrgPolicyBlock(
   return { blocked: false, organizationNames: [], kind: null };
 }
 
-/**
- * The organization a share lands in, or `null` when there is none.
- *
- * Organization scope names its target directly. Team scope does not, but a
- * team's data lives in its owning org, so the team is resolved through the
- * persisted account snapshot to that org. Private scope has no org, so it is
- * never gated. A lookup failure resolves to `null` (ungated) — see the
- * fail-open invariant in `lib/org-billing-state`.
- */
 async function resolveShareTargetOrganizationId(
   request: ShareRunRequest,
   shareScope: RunShareScope,
@@ -171,43 +112,185 @@ async function resolveShareTargetOrganizationId(
   }
 }
 
-/**
- * Explicit "Share run" orchestration.
- *
- * 1. Load the finished chat session's audit entries and roll up its
- *    cost/token/tool totals.
- * 2. Compute the run diff (combined worktree diff) and redact secrets.
- * 3. Materialize the session's rows server-side by ingesting it on demand into
- *    a dedicated, collision-proof share namespace (USER-owned). This bypasses
- *    the ambient telemetry gate so the share proceeds even when ambient sync is
- *    Off (the click is consent), and the returned ids are what the grant
- *    references — see `ingestSessionForShare`.
- * 4. Create the private-, team-, or organization-scoped `SharedRun` grant in
- *    Cloud.
- *
- * Returns the created run's `externalId`, or `null` plus a `no-activity` reason
- * when the session has no finished turns to share — see
- * {@link getShareRunEligibility} for why that is a permanent state rather than
- * a retryable failure.
- */
-export async function shareRun(
+const WATCH_RETRY_MS = 60_000;
+const WATCH_ATTEMPTS = 10;
+
+const SHARE_STOPPED = 'Sharing was stopped.';
+
+interface ShareStop {
+  readonly accountId: string | undefined;
+  readonly finish: () => Promise<unknown>;
+}
+
+interface RunningShare {
+  readonly makesPage: boolean;
+  readonly stops: Set<Promise<ShareStop | undefined>>;
+  uploadedBy?: string;
+}
+
+interface ChatWork {
+  readonly shares: Set<RunningShare>;
+  pending: number;
+  last: Promise<unknown>;
+}
+
+const chatWork = new Map<string, ChatWork>();
+const latestPublished = new Map<string, object>();
+
+type SharedChat = Pick<ShareRunRequest, 'projectId' | 'worktreeId' | 'chatId'>;
+
+function sharedChatKey(chat: SharedChat): string {
+  return `${chat.projectId}\n${chat.worktreeId}\n${chat.chatId}`;
+}
+
+function accountChatKey(chat: SharedChat, accountId: string): string {
+  return `${sharedChatKey(chat)}\n${accountId}`;
+}
+
+function workOf(chat: SharedChat): ChatWork {
+  const key = sharedChatKey(chat);
+  const work = chatWork.get(key) ?? {
+    shares: new Set(),
+    pending: 0,
+    last: Promise.resolve(),
+  };
+  chatWork.set(key, work);
+  return work;
+}
+
+function afterEarlierWork<T, R>(
+  chat: SharedChat,
+  ready: Promise<T>,
+  run: (value: T) => Promise<R>,
+): Promise<R> {
+  const work = workOf(chat);
+  const earlier = work.last;
+  const result = Promise.all([ready, earlier]).then(([value]) => run(value));
+  work.pending += 1;
+  work.last = Promise.allSettled([result, earlier]).then(() => {
+    work.pending -= 1;
+    if (work.pending === 0) chatWork.delete(sharedChatKey(chat));
+  });
+  return result;
+}
+
+async function signedInAccountId(): Promise<string> {
+  const accountId = await commentAccountId();
+  if (accountId !== undefined) return accountId;
+  throw new CanopyCloudClientError(
+    'missing-api-key',
+    'Sign in to your cloud account to share this run.',
+  );
+}
+
+async function stopsBy(
+  accountId: string,
+  { stops }: RunningShare,
+): Promise<ShareStop[]> {
+  const sent = await Promise.all(stops);
+  return sent.flatMap((stop) => (stop?.accountId === accountId ? [stop] : []));
+}
+
+async function rejectIfStopped(
+  share: RunningShare,
+  sharerAccountId: string,
+): Promise<void> {
+  if ((await stopsBy(sharerAccountId, share)).length > 0)
+    throw new Error(SHARE_STOPPED);
+}
+
+async function finishStops(
+  share: RunningShare,
+  sharerAccountId: string,
+): Promise<boolean> {
+  const stops = await stopsBy(sharerAccountId, share);
+  if (stops.length === 0) return false;
+  if (!share.makesPage) return true;
+  const finished = await Promise.allSettled(
+    stops.map(({ finish }) => finish()),
+  );
+  return finished.some(({ status }) => status === 'fulfilled');
+}
+
+export function shareRun(request: ShareRunRequest): Promise<ShareRunResponse> {
+  const share: RunningShare = {
+    makesPage: request.preserveExistingOwner !== true,
+    stops: new Set(),
+  };
+  const { shares } = workOf(request);
+  shares.add(share);
+  return afterEarlierWork(request, signedInAccountId(), async (accountId) => {
+    await rejectIfStopped(share, accountId);
+    const response = await publishRun(request, share, accountId);
+    if (await finishStops(share, accountId)) throw new Error(SHARE_STOPPED);
+    return response;
+  }).finally(() => shares.delete(share));
+}
+
+export function stopSharing(
+  chat: SharedChat,
+  unshare: (accountId: string | undefined) => Promise<{ unshared: boolean }>,
+): Promise<{ unshared: boolean }> {
+  const running = [...workOf(chat).shares];
+  const take = async (accountId: string | undefined): Promise<boolean> => {
+    const { unshared } = await unshare(accountId);
+    if (accountId) latestPublished.delete(accountChatKey(chat, accountId));
+    return unshared;
+  };
+  const first = commentAccountId().then(async (accountId) => ({
+    accountId,
+    unshared: await take(accountId),
+  }));
+  let startRepeat: () => void = () => undefined;
+  const repeated = new Promise<void>((resolve) => {
+    startRepeat = resolve;
+  }).then(async () => {
+    const { accountId, unshared } = await first;
+    return { unshared: (await take(accountId)) || unshared };
+  });
+  const afterShares = afterEarlierWork(
+    chat,
+    first,
+    async ({ accountId, unshared }) => {
+      const pageMayExist = running.some(
+        ({ makesPage, uploadedBy }) => makesPage && uploadedBy === accountId,
+      );
+      if (!pageMayExist) return { unshared };
+      startRepeat();
+      return repeated;
+    },
+  );
+  const stopped = running.some(({ makesPage }) => makesPage)
+    ? Promise.race([repeated, afterShares])
+    : first.then(({ unshared }) => ({ unshared }));
+  void Promise.allSettled([afterShares]);
+  const finish = (): Promise<unknown> => {
+    startRepeat();
+    return stopped;
+  };
+  const stop = first.then(
+    ({ accountId }) => ({ accountId, finish }),
+    () => undefined,
+  );
+  for (const { stops } of running) stops.add(stop);
+  return stopped;
+}
+
+async function publishRun(
   request: ShareRunRequest,
+  share: RunningShare,
+  sharerAccountId: string,
 ): Promise<ShareRunResponse> {
   const { projectId, worktreeId, chatId } = request;
   const selectedContext =
     getWorkspaceContextService().getState()?.context ?? null;
 
-  // Every caller names the audience; an omitted scope is never widened to the
-  // organization on the author's behalf.
   if (request.shareScope === undefined) {
     throw new Error('Choose a team or organization to share this run with.');
   }
   const shareScope: RunShareScope = request.shareScope;
   assertShareScopeTarget(request, 'a run');
 
-  // Refuse BEFORE loading entries and computing a diff: both are expensive
-  // (history paging plus a full worktree diff), and neither is worth doing for
-  // a share the org has prohibited.
   const policyBlock = await resolveShareOrgPolicyBlock(
     projectId,
     worktreeId,
@@ -226,11 +309,9 @@ export async function shareRun(
     };
   }
 
-  // Shared-run projection and canonical state import each other; resolve the
-  // service only at the durability boundary.
-  const { getChatStateService } =
+  const { getAdmittedChatStateService } =
     await import('../services/chat-state-service');
-  await getChatStateService().flushScope(projectId, worktreeId);
+  await getAdmittedChatStateService()?.flushScope(projectId, worktreeId);
 
   const entries = await loadFinishedChatEntries(projectId, worktreeId, chatId);
   if (entries.length === 0) {
@@ -249,20 +330,21 @@ export async function shareRun(
 
   const diff = await computeRunDiff(projectId, worktreeId);
 
-  // Materialize the session's rows server-side before creating the grant, and
-  // learn the share-namespaced ids they were written under. A null result means
-  // the session could not be ingested (e.g. worktree meta could not be
-  // resolved), so the grant would reference turns that were never persisted —
-  // surface a clear error instead of creating a broken run.
+  if ((await signedInAccountId()) !== sharerAccountId)
+    throw new Error('The signed-in account changed while sharing.');
+  await rejectIfStopped(share, sharerAccountId);
+  share.uploadedBy = sharerAccountId;
   const ingested = await getTelemetrySyncService().ingestSessionForShare(
     projectId,
     worktreeId,
     chatId,
     selectedContext,
+    {
+      skipUploadedTurns: request.preserveExistingOwner === true,
+      expectedAccountId: sharerAccountId,
+    },
   );
   if (ingested.status === 'blocked-by-org-policy') {
-    // Backstop: the eligibility gate above already covers the normal flow, so
-    // reaching here means the policy changed mid-share.
     return {
       externalId: null,
       reason: 'blocked-by-org-policy',
@@ -282,12 +364,7 @@ export async function shareRun(
   }
 
   const payload: SharedRunCreateRequest = {
-    // Stable, client-authoritative idempotency key derived from the session
-    // identity so re-sharing (or retrying after a transient failure) updates the
-    // existing SharedRun in place instead of minting duplicate grants/feed items.
     clientLocalRunId: sharedRunIdempotencyKey(projectId, worktreeId, chatId),
-    // The share-namespaced ids the rows were actually written under, so the
-    // grant resolves to exactly those rows server-side.
     workspaceLocalId: ingested.workspaceLocalId,
     worktreeLocalId: ingested.worktreeLocalId,
     clientChatId: chatId,
@@ -305,42 +382,40 @@ export async function shareRun(
     diff,
   };
 
-  const ref = await createSharedRun(payload);
-  // Ask core-daemon, the comment registry's single writer, to watch the run
-  // (CAN-397, CAN-10301 A2). Best effort: a failed watch never fails the
-  // share, and is logged; the next share watches it again. A chat that
-  // watches no run is also backfilled by its comment list.
-  await watchPublicationComments({
-    projectId,
-    worktreeId,
-    chatId,
-    externalId: ref.externalId,
-  });
+  const ref = await createSharedRun(payload, sharerAccountId);
+  const published = {};
+  latestPublished.set(accountChatKey(request, sharerAccountId), published);
+  await watchSharedRun(
+    {
+      projectId,
+      worktreeId,
+      chatId,
+      externalId: ref.externalId,
+      accountId: sharerAccountId,
+    },
+    published,
+  );
   return { externalId: ref.externalId };
 }
 
-/**
- * Unshare a previously shared run for a `(projectId, worktreeId, chatId)`
- * session (CAN-395). Recomputes the deterministic idempotency key from the
- * session identity — rather than depending on the locally-persisted
- * `externalId`, which can be stale — and hard-deletes the grant on Canopy
- * Cloud so a later re-share mints a fresh run.
- */
-export async function unshareRun(
-  request: UnshareRunRequest,
-): Promise<UnshareRunResponse> {
-  const { projectId, worktreeId, chatId } = request;
-  const clientLocalRunId = sharedRunIdempotencyKey(
-    projectId,
-    worktreeId,
-    chatId,
-  );
-  const result = await unshareSharedRunByClientLocalId(clientLocalRunId);
-  // Stop polling this session's comments; the threads cascaded away with the
-  // grant. Best effort, as the watch is; a run the poll finds gone (404 or
-  // 410) also stops being watched.
-  await unwatchPublicationComments({ projectId, worktreeId, chatId });
-  return { unshared: result.unshared };
+async function watchSharedRun(
+  run: Parameters<typeof watchPublicationComments>[0] & {
+    readonly accountId: string;
+  },
+  published: object,
+  attempt = 1,
+): Promise<void> {
+  const key = accountChatKey(run, run.accountId);
+  const watched = await watchPublicationComments(run);
+  if (latestPublished.get(key) !== published) return;
+  if (watched || attempt === WATCH_ATTEMPTS) {
+    latestPublished.delete(key);
+    return;
+  }
+  setTimeout(() => {
+    if (latestPublished.get(key) === published)
+      void watchSharedRun(run, published, attempt + 1);
+  }, WATCH_RETRY_MS).unref();
 }
 
 function clampTitle(title: string): string {
@@ -349,18 +424,6 @@ function clampTitle(title: string): string {
     : title;
 }
 
-/**
- * Derive a meaningful run title. The raw audit-entry label is generic ("Code
- * Chat"), so every share would collide; prefer, in order:
- *
- *   1. the worktree summary title — the desktop's evolving headline for the work
- *      (e.g. "Hero text change: 'Ship faster with a team of agents'"),
- *   2. the latest active tracked plan's title (skipping hidden/dismissed plans),
- *   3. the audit-entry label, then a static fallback.
- *
- * Each lookup is best-effort: a read failure falls through to the next source so
- * a title lookup can never block the share. The caller still redacts + clamps.
- */
 async function resolveShareTitle(
   projectId: string,
   worktreeId: string,
@@ -372,9 +435,7 @@ async function resolveShareTitle(
     if (summaryTitle) {
       return summaryTitle;
     }
-  } catch {
-    // Fall through to the plan/label sources.
-  }
+  } catch {}
 
   try {
     const plans = await listTrackedPlans(projectId, worktreeId);
@@ -384,94 +445,20 @@ async function resolveShareTitle(
     if (planTitle) {
       return planTitle;
     }
-  } catch {
-    // Fall through to the label.
-  }
+  } catch {}
 
   return latest.label || 'Shared run';
 }
 
-/**
- * Whether a session can be shared at all, without doing any of the share work.
- *
- * A run is assembled from observability audit entries rather than the persisted
- * chat transcript, and those entries are pruned on the `auditRetentionDays`
- * schedule. A chat older than that window still has every message on disk and
- * still renders normally, but has no audit rows left — so it can never be
- * shared again. That is a permanent, explainable state, and the share modal
- * probes it on open so the user is told up front instead of after choosing an
- * audience and clicking Share.
- *
- * A history read failure resolves to `shareable: true`: absence of proof is not
- * proof of absence, and blocking on a transient read error would strand a
- * perfectly shareable session behind permanent-sounding copy. The share itself
- * still reports the real outcome.
- */
-export async function getShareRunEligibility(
-  request: ShareRunEligibilityRequest,
-): Promise<ShareRunEligibilityResponse> {
-  const { projectId, worktreeId, chatId } = request;
-  const auditRetentionDays = getObservabilityService().getRetentionDays();
-  const selectedContext =
-    getWorkspaceContextService().getState()?.context ?? null;
-
-  // Org policy is checked first and reported ahead of `no-activity`: it is the
-  // more actionable explanation, and it is decided without touching history.
-  //
-  // No target org is passed, and that is deliberate (CAN-2311): the probe runs
-  // before the user picks an audience, so it cannot know which org a share
-  // would land in. Blocking here on "any org the user belongs to is lapsed"
-  // would be exactly the global kill switch this gate must not be — it would
-  // disable Share for a member of one lapsed org even for a private share or a
-  // share into a healthy org. The lapsed reason is therefore reported by
-  // `shareRun`, once the audience is known.
-  const policyBlock = await resolveShareOrgPolicyBlock(
-    projectId,
-    worktreeId,
-    selectedContext,
-  );
-  if (policyBlock.blocked) {
-    return {
-      shareable: false,
-      reason: 'blocked-by-org-policy',
-      auditRetentionDays,
-      blockedByOrganizationNames: policyBlock.organizationNames,
-    };
-  }
-
-  let shareable = true;
-  try {
-    shareable =
-      (await loadFinishedChatEntries(projectId, worktreeId, chatId, true))
-        .length > 0;
-  } catch {
-    // Fall through to the permissive default.
-  }
-  return shareable
-    ? { shareable: true, auditRetentionDays }
-    : { shareable: false, reason: 'no-activity', auditRetentionDays };
-}
-
-/**
- * Collect a chat's finished audit entries, oldest-first.
- *
- * `stopAtFirstMatch` short-circuits the paging for the eligibility probe, which
- * only needs to know whether *any* entry exists and runs on every share-modal
- * open. Note the page budget is spent per worktree, not per chat: entries from
- * sibling chats consume it too, so a very busy worktree can page past an older
- * chat's entries.
- */
 async function loadFinishedChatEntries(
   projectId: string,
   worktreeId: string,
   chatId: string,
-  stopAtFirstMatch = false,
 ): Promise<AgentAuditEntry[]> {
   const observability = getObservabilityService();
   const collected: AgentAuditEntry[] = [];
   let cursor: string | undefined;
   for (let page = 0; page < 10; page++) {
-    // Metadata only: never open sibling chats' sealed workflow sidecars.
     const response = await observability.loadHistory(
       {
         projectId,
@@ -486,15 +473,11 @@ async function loadFinishedChatEntries(
         collected.push(entry);
       }
     }
-    if (stopAtFirstMatch && collected.length > 0) {
-      return collected;
-    }
     if (!response.nextCursor) {
       break;
     }
     cursor = response.nextCursor;
   }
-  // History is newest-first; a run reads oldest-first.
   return collected.reverse();
 }
 

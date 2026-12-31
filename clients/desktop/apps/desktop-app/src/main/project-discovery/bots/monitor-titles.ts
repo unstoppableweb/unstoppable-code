@@ -7,11 +7,6 @@ import {
   withProjectWorktreeReadMemo,
 } from '../sources';
 
-/**
- * A monitored worktree's name (CAN-10091), by the default sidebar label rule
- * (`sidebarRowLabel`): the label, else the branch, then the worktree's short
- * name. Cut to the monitor title limit, which the list result enforces.
- */
 export function monitoredWorktreeLabel(
   worktree: Pick<WorktreeData, 'label' | 'branchName' | 'displayName'>,
 ): string {
@@ -26,12 +21,6 @@ interface MonitoredTaskRow {
   readonly title: string | null;
 }
 
-/**
- * The listed monitors with each worktree task named from its current record
- * (CAN-10091), read now so a rename shows and a task created with no title
- * is named. A Cowork task, a task this read cannot find, and any failed
- * read keep the stored title; a failed read never fails the listing.
- */
 export async function withCurrentMonitorTitles<Row extends MonitoredTaskRow>(
   monitors: readonly Row[],
 ): Promise<Row[]> {

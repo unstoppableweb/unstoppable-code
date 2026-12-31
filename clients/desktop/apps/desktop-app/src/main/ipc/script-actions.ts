@@ -35,10 +35,6 @@ const REMOTE_HIDDEN_ALIAS_SOURCES = new Set<string>(
   SHELL_ALIAS_FILES.flatMap((file) => [file, `~/${file}`]),
 );
 
-/**
- * Identifies personal shell alias action IDs (`JSON.stringify(['alias', file, name])`)
- * so Remote Control callers can never inspect or mutate host-wide personal aliases.
- */
 export function isAliasActionId(id: string): boolean {
   try {
     const parsed: unknown = JSON.parse(id);
@@ -48,10 +44,6 @@ export function isAliasActionId(id: string): boolean {
   }
 }
 
-/**
- * Strips personal shell aliases and alias-file diagnostics from a snapshot before
- * returning it to a Remote Control bridge caller (CAN-9910).
- */
 export function stripAliasesForRemote(
   snapshot: ScriptActionsSnapshot,
 ): ScriptActionsSnapshot {
@@ -71,10 +63,6 @@ export function stripAliasesForRemote(
   };
 }
 
-/**
- * Refuses Remote Control callers from opting into host-wide shell alias scans
- * or mutating personal shell aliases, while allowing repository script review.
- */
 export function assertRemoteScriptActionsRequestAllowed(
   operation: ScriptActionsOperation,
   request: unknown,
@@ -136,7 +124,6 @@ async function authorizeTarget(
 ): Promise<CanopyCallerDescriptor | null> {
   try {
     const caller = resolveCaller(event);
-    // Only human interface callers enter here; no agent tool can approve, opt in or execute.
     const workspace = await dispatcher.query(
       'core.workspace.get',
       { workspaceId: input.projectId },

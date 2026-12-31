@@ -46,16 +46,10 @@ const isNameList = (value: unknown): value is readonly string[] =>
   Array.isArray(value) && value.every((name) => typeof name === 'string');
 
 interface SetAsideHistory {
-  /** `w5/` entries, the record itself included. */
   readonly entries: Set<string>;
   readonly backups: Set<string>;
 }
 
-/**
- * The history that pre-writer checks recorded beside the unopenable logs they
- * set aside (CAN-7849). Only that history: anything a later log wrote is
- * still history without its log.
- */
 async function setAsideHistory(
   w5: string,
   entries: readonly Dirent[],
@@ -103,7 +97,6 @@ async function noEarlierLogArtifacts(
     if (isErrnoException(error) && error.code === 'ENOENT') return;
     throw error;
   }
-  // A set-aside log holds this history; its loss was recorded, not suffered.
   const setAside = await setAsideHistory(w5, entries);
   for (const entry of entries) {
     if (
@@ -167,14 +160,12 @@ async function requireDirectoryIdentity(
       'W5 backup directory changed.',
     );
 }
-/** Cold backup read only. Never creates, migrates or recovers a canonical log. */
 export async function readOnlyW5BackupPosition(
   dataRoot: string,
 ): Promise<W5BackupPosition> {
   return readPosition(dataRoot);
 }
 
-/** Only directories made by this live capture context may gain backup files. */
 export function createReadOnlyW5BackupContext(
   dataRoot: string,
 ): W5BackupReadContext {
@@ -189,7 +180,6 @@ export function createReadOnlyW5BackupContext(
       const scope = capture.scope;
       if (!scope) return;
       const suppliedPath = resolve(directory);
-      // Resolve root aliases without following a symlink at the backup itself.
       const path = join(
         await realpath(dirname(suppliedPath)),
         basename(suppliedPath),
@@ -222,7 +212,6 @@ function emptyPosition(): W5BackupPosition {
   };
 }
 
-/** Any `w5_` object, even a partial schema the writer could not initialize. */
 function holdsW5Objects(db: DatabaseSync): boolean {
   return (
     db
@@ -264,7 +253,6 @@ async function readPosition(
   try {
     db = new DatabaseSync(path, { readOnly: true });
     db.exec('BEGIN');
-    // A log without W5 objects is what its next writer initializes (CAN-7849).
     const position = holdsW5Objects(db)
       ? readW5BackupPosition(db)
       : emptyPosition();
@@ -311,25 +299,11 @@ async function readPosition(
   }
 }
 
-/** The inode at `w5/commit-log.sqlite`; bigint keeps NTFS file ids exact. */
 export interface W5LogIdentity {
   readonly dev: bigint;
   readonly ino: bigint;
 }
 
-/**
- * The commit log as found before this launch's first writer opens it.
- * `absent` has no log and no WAL or rollback journal with bytes beside it;
- * `setAside` names the files of an unopenable log this check moved away.
- * `initialized` is a single-link regular file whose main file holds a
- * supported W5 schema; `preserved` names its copy when a WAL or hot journal
- * with bytes was beside it. `preserved` is any other log a writer could open
- * (zero-byte, schema-less, a schema only in its WAL, or a journal without its
- * log) or an unopenable one that was not set aside, copied byte for byte
- * before any writer ran. A log that is linked, not a regular file, has a
- * newer schema or could not be read, any error, and a damaged log whose
- * files could not be copied are `unverified`.
- */
 export type W5PreWriterLog =
   | { readonly state: 'absent'; readonly setAside?: string }
   | {
@@ -339,7 +313,6 @@ export type W5PreWriterLog =
     }
   | {
       readonly state: 'preserved';
-      /** Absent when only a journal was found. */
       readonly log?: W5LogIdentity;
       readonly preserved: string;
     }
@@ -347,7 +320,6 @@ export type W5PreWriterLog =
 
 const UNVERIFIED: W5PreWriterLog = Object.freeze({ state: 'unverified' });
 
-/** `-shm` is excluded: SQLite rebuilds it and never reads it without a WAL. */
 const LOG_SIDECARS = ['-wal', '-journal'] as const;
 
 interface LogPart {
@@ -382,7 +354,6 @@ async function lstatIfPresent(path: string): Promise<BigIntStats | undefined> {
 const SQLITE_CORRUPT = 11;
 const SQLITE_NOTADB = 26;
 
-/** SQLite's own verdict that the bytes are damaged, never an access failure. */
 function reportsCorruption(error: unknown): boolean {
   if (typeof error !== 'object' || error === null || !('errcode' in error))
     return false;
@@ -392,11 +363,6 @@ function reportsCorruption(error: unknown): boolean {
   return primary === SQLITE_CORRUPT || primary === SQLITE_NOTADB;
 }
 
-/**
- * Reads only: `immutable` takes no locks and creates no `-wal`/`-shm`, and
- * ignores any WAL. `corrupt` is SQLite reporting damaged bytes; any other
- * failure (access, I/O, a race) is `unreadable`.
- */
 function mainFileSchema(
   path: string,
 ): 'supported' | 'newer' | 'none' | 'corrupt' | 'unreadable' {
@@ -416,12 +382,6 @@ function mainFileSchema(
   }
 }
 
-/**
- * The schema read of `mainFileSchema`, as a writer's open makes it: under
- * SQLite's shared lock and through any WAL, so a held log reports busy and a
- * repairable one opens. Read-only; on a WAL-mode header SQLite may create an
- * empty `-wal`/`-shm`.
- */
 function lockedReadReportsCorruption(path: string): boolean {
   let db: DatabaseSync | undefined;
   try {
@@ -433,9 +393,7 @@ function lockedReadReportsCorruption(path: string): boolean {
   } finally {
     try {
       db?.close();
-    } catch {
-      // Closing a failed read-only connection writes nothing.
-    }
+    } catch {}
   }
 }
 
@@ -454,12 +412,6 @@ async function flushFile(path: string): Promise<void> {
   }
 }
 
-/**
- * Copies the log's files beside it as `commit-log.preserved-<digest>.sqlite*`
- * with a manifest written last. Names follow the bytes, so the same log is
- * kept once however often it is seen; nothing here deletes or overwrites a
- * copy of other bytes. Returns the data-root-relative name.
- */
 async function preserveLogParts(
   directory: string,
   parts: readonly LogPart[],
@@ -486,7 +438,6 @@ async function preserveLogParts(
         part.temporary,
         constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
       );
-    // Unchanged sources mean the copies hold the bytes a writer would open.
     for (const suffix of ['', ...LOG_SIDECARS]) {
       const before = staged.find((part) => part.suffix === suffix)?.stat;
       const after = await lstatIfPresent(source(suffix));
@@ -517,7 +468,6 @@ async function preserveLogParts(
       .update(JSON.stringify(described))
       .digest('hex')
       .slice(0, 32)}`;
-    // An earlier copy under this name holds these same bytes.
     for (const part of staged)
       await rename(
         part.temporary,
@@ -544,7 +494,6 @@ async function preserveLogParts(
 interface LogFiles {
   readonly main?: BigIntStats;
   readonly parts: readonly LogPart[];
-  /** A linked or special sidecar is never copied or moved through. */
   readonly uncopyable: boolean;
 }
 
@@ -561,7 +510,6 @@ async function readLogFiles(path: string): Promise<LogFiles> {
   return main ? { main, parts, uncopyable } : { parts, uncopyable };
 }
 
-/** Same parts, each the same file with the same size and times. */
 async function partsUnchanged(
   path: string,
   parts: readonly LogPart[],
@@ -581,12 +529,6 @@ const LIVE_LOG_NAMES = new Set([
   ...LOG_SIDECARS.map((suffix) => `commit-log.sqlite${suffix}`),
 ]);
 
-/**
- * The W5 history a set-aside leaves without its log, for its record to list.
- * `undefined` where `noEarlierLogArtifacts` refuses even listed history (a
- * symlink or a backup that is not a directory): moving the log would then
- * cost its commits and still refuse.
- */
 async function historyBesideLog(
   directory: string,
 ): Promise<
@@ -610,16 +552,6 @@ async function historyBesideLog(
   return { entries, backups };
 }
 
-/**
- * Moves a log SQLite reports damaged out of the writers' path (CAN-7849),
- * so the root is the one a launch without any log starts from. Only after a
- * verified byte-for-byte copy, a locked read that also reports damage (a
- * held log reports busy instead; a WAL that repairs it opens), the caller's
- * admission and an unchanged identity for every part; then renames only,
- * sidecars before the main file. The record lists the history beside the
- * log, which the read-only capture then accepts without it. Anything else
- * leaves the log in place.
- */
 async function setAsideUnopenableLog(
   directory: string,
   observed: BigIntStats,
@@ -628,7 +560,6 @@ async function setAsideUnopenableLog(
 ): Promise<string | undefined> {
   const path = join(directory, 'commit-log.sqlite');
   if (!lockedReadReportsCorruption(path)) return undefined;
-  // The locked read may have created an empty `-wal`; it moves with the log.
   const files = await readLogFiles(path);
   if (
     files.uncopyable ||
@@ -672,7 +603,6 @@ async function setAsideUnopenableLog(
   } finally {
     await unlink(temporaryRecord).catch(() => undefined);
   }
-  // Main last: a main file without its moved WAL is still unopenable.
   const ordered = [...files.parts].sort(
     (a, b) => Number(a.suffix === '') - Number(b.suffix === ''),
   );
@@ -688,15 +618,6 @@ async function setAsideUnopenableLog(
   return `w5/${name}`;
 }
 
-/**
- * Call before any writer of this launch can open, create or recover the log.
- * The copy lets a refused capture launch over a damaged log without a writer
- * losing its bytes: the writers' initialization of a schema-less file or
- * their WAL replay then never decides what later launches see. With
- * `admitSetAside`, a log SQLite cannot open is also moved aside (see
- * `setAsideUnopenableLog`); without it, or when that does not complete, the
- * log stays and is copied.
- */
 export async function observeW5LogBeforeWriters(
   canonicalDataRoot: string,
   syncDirectory: (path: string) => Promise<unknown>,
@@ -709,7 +630,6 @@ export async function observeW5LogBeforeWriters(
     if (parent === undefined) return { state: 'absent' };
     if (!parent.isDirectory()) return UNVERIFIED;
     const { main, parts, uncopyable } = await readLogFiles(path);
-    // Only sidecar bytes are replayed or folded into the log by a writer.
     const pending = parts.some(
       (part) => part.suffix !== '' && part.stat.size > 0n,
     );
@@ -751,7 +671,6 @@ export async function observeW5LogBeforeWriters(
         admitSetAside,
       ).catch(() => undefined);
       if (setAside !== undefined) return { state: 'absent', setAside };
-      // The log stays; its locked read may have added an empty `-wal`.
       const current = await readLogFiles(path);
       if (current.main === undefined || !sameFileState(current.main, main))
         return UNVERIFIED;
@@ -761,7 +680,6 @@ export async function observeW5LogBeforeWriters(
         : { state: 'preserved', log, preserved };
     }
     const preserved = await preserve();
-    // #10597 launched this log, ignoring its sidecars; an uncopied one still does.
     if (schema === 'supported')
       return {
         state: 'initialized',
@@ -776,7 +694,6 @@ export async function observeW5LogBeforeWriters(
   }
 }
 
-/** Whether the log is still the single-link file a pre-writer check found. */
 async function isObservedW5Log(
   path: string,
   log: W5LogIdentity,
@@ -790,11 +707,6 @@ async function isObservedW5Log(
   );
 }
 
-/**
- * Whether the log the next writer opens is still the observed one: the same
- * single-link file, or, where only a journal was found, none or a writer's
- * new single-link file. `absent` holds whatever a writer created since.
- */
 export async function w5LogMatchesObservation(
   canonicalDataRoot: string,
   observed: W5PreWriterLog,

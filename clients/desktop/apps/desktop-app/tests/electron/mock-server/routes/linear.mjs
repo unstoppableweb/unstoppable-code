@@ -1,29 +1,9 @@
-// Linear GraphQL surface for the shared UI-automation mock server
-// (WP-MOCK-LINEAR, Doc 9 §3).
-//
-// The shared server (see ../start.mjs) runs once for the whole Playwright suite
-// (Doc 4 §0); this surface answers the `@linear/sdk` GraphQL operations Canopy
-// fires WITHOUT hitting api.linear.app. The app reaches this endpoint only under
-// an E2E build (Doc 11), where the gated seams in `ipc/settings.ts`,
-// `read-linear-ticket/runner.ts`, and `pipeline-handlers.ts` set the SDK's
-// `apiUrl` to this server and send the per-test API key.
-//
-// Scenario keying: keyed by the API key the SDK sends (raw, no `Bearer`
-// prefix). Both the main-process IPC calls (viewer/issueSearch) and the
-// pipeline subprocess (issue + nested resolvers) use the SAME per-test key, so
-// UI and pipeline tests share one Linear scenario. An unregistered key gets a
-// benign default (authed viewer + a small fixed issue list).
-//
-// Operations answered (the SDK omits `operationName`, so the leading
-// `query <name>(` in the document body is parsed):
-//   viewer        → `{ data: { viewer } }`
-//   teams         → `{ data: { teams: { nodes } } }`
-//   searchIssues  → `{ data: { searchIssues: { nodes } } }`  (field `searchIssues`)
-//   issue         → `{ data: { issue } }` (nested objects returned as `{ id }`)
-//   user/workflowState/team/project/cycle → lazy single-entity resolvers
-//   issue_labels  → the issue's labels connection
-
-import { getScenario, keyFromApiKey, readJsonBody } from '../control-plane.mjs';
+import {
+  getScenario,
+  keyFromApiKey,
+  readJsonBody,
+  recordScenarioActivity,
+} from '../control-plane.mjs';
 
 function jsonResponse(response, status, body) {
   response.writeHead(status, { 'content-type': 'application/json' });
@@ -54,12 +34,6 @@ const DEFAULT_TEAMS = [{ id: 'team_can', key: 'CAN', name: 'Canopy' }];
 
 const ISO_EPOCH = '1970-01-01T00:00:00.000Z';
 
-/**
- * Read the Linear scenario slice for a request's API key.
- *
- * @param {import('node:http').IncomingMessage} request
- * @returns {{ viewer?: object | false, teams?: object[], issues?: object[] }}
- */
 export function resolveLinearScenario(request) {
   const key = keyFromApiKey(request, { header: 'authorization' });
   const scenario = getScenario(key);
@@ -74,14 +48,6 @@ export function resolveLinearScenario(request) {
   };
 }
 
-/**
- * Parse the leading operation name from a GraphQL document body. The SDK does
- * not send `operationName`, so the `query <name>(` prefix is the only reliable
- * discriminator.
- *
- * @param {string} [query]
- * @returns {string | undefined}
- */
 export function parseOperationName(query) {
   if (typeof query !== 'string') {
     return undefined;
@@ -89,8 +55,6 @@ export function parseOperationName(query) {
   const match = /\b(?:query|mutation)\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(query);
   return match ? match[1] : undefined;
 }
-
-// ── Field builders (return shapes the @linear/sdk models parse) ────────────
 
 function buildViewer(viewer) {
   return {
@@ -212,10 +176,6 @@ function buildLabelNode(label, index) {
   };
 }
 
-// The @linear/sdk `Issue`/`IssueSearchResult` models eagerly construct a few
-// nested objects in their constructors (`sharedAccess`, `reactions`), so those
-// fields must always be present even when the scenario omits them. Other nested
-// entity fields (assignee/state/…) are wrapped lazily, so `{ id }` suffices.
 const EMPTY_SHARED_ACCESS = {
   __typename: 'IssueSharedAccess',
   isShared: false,
@@ -373,16 +333,6 @@ function buildTeamConnection(teams, variables) {
   };
 }
 
-/**
- * Resolve a GraphQL operation against a Linear scenario. Returns the response
- * body the SDK expects (`{ data }` or `{ errors }`). Pure; unit-tested
- * directly.
- *
- * @param {string | undefined} operation
- * @param {object} variables
- * @param {{ viewer?: object | false, teams?: object[], issues?: object[] }} scenario
- * @returns {object}
- */
 export function resolveLinearOperation(operation, variables, scenario) {
   const issues = Array.isArray(scenario.issues) ? scenario.issues : [];
   const vars = variables ?? {};
@@ -445,9 +395,6 @@ export function resolveLinearOperation(operation, variables, scenario) {
       return { data: { issue: buildIssueNode(issue) } };
     }
 
-    // Transcript reference previews: the accessible team-key catalog.
-    // `previewTeams` overrides the derived team list and `teamPageSize`
-    // forces pagination; an unknown cursor fails like a provider error.
     case 'referencePreviewTeams': {
       const teams = Array.isArray(scenario.previewTeams)
         ? scenario.previewTeams
@@ -472,7 +419,6 @@ export function resolveLinearOperation(operation, variables, scenario) {
       };
     }
 
-    // Transcript reference previews: one exact issue by identifier.
     case 'referencePreviewIssue': {
       const issue = issues.find(
         (candidate) => candidate.identifier === vars.id,
@@ -588,15 +534,6 @@ export function resolveLinearOperation(operation, variables, scenario) {
   }
 }
 
-/**
- * Handle a Linear GraphQL request. Returns `true` if the request matched the
- * `/graphql` route (and a response was written), `false` otherwise.
- *
- * @param {import('node:http').IncomingMessage} request
- * @param {import('node:http').ServerResponse} response
- * @param {URL} url
- * @returns {Promise<boolean>}
- */
 export async function handleLinearRequest(request, response, url) {
   if (url.pathname !== '/graphql' || request.method !== 'POST') {
     return false;
@@ -605,6 +542,10 @@ export async function handleLinearRequest(request, response, url) {
   const body = await readJsonBody(request);
   const operation = parseOperationName(body?.query);
   const scenario = resolveLinearScenario(request);
+  recordScenarioActivity(
+    keyFromApiKey(request, { header: 'authorization' }),
+    `linear:${operation}`,
+  );
   const result = resolveLinearOperation(operation, body?.variables, scenario);
   jsonResponse(response, 200, result);
   return true;

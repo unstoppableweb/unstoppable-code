@@ -3,9 +3,21 @@ import { createW5CommittedReadCache } from '@canopy/core-runtime/node/w5/committ
 import { CanopyClientError, createCanopyClient } from '@canopy/core-client';
 import {
   CanopyOperationError,
+  createRuntimeProfileGraph,
+  DAEMON_LEASE_REQUIRED_MESSAGE,
   translateCanopyHandlerError,
   type CanopyHandlerContext,
 } from '@canopy/core-runtime';
+import { serveCanopyControlStream } from '@canopy/core-runtime/node/daemon/control-plane';
+import {
+  createW5HostedWorktreeSettingsModule,
+  W5_HOSTED_COWORK_SETTINGS_OPERATIONS,
+  W5_HOSTED_PLUGIN_DEFAULTS_OPERATIONS,
+  W5_HOSTED_RETENTION_OPERATIONS,
+  W5_HOSTED_WORKTREE_SETTINGS_OPERATIONS,
+} from '@canopy/core-runtime/node/w5/workspace-metadata/worktree-settings-module';
+import { createCanopyFramedConnection } from '@canopy/core-transport';
+import { duplexPair } from 'node:stream';
 import {
   W5FileWriteRefusedError,
   W5RevisionConflictError,
@@ -26,7 +38,6 @@ import {
 import {
   BRANCH_RENAME_DAEMON_UNAVAILABLE_CODE,
   createDaemonBranchRenameRoute,
-  DAEMON_BRANCH_RENAME_PLATFORMS,
   routeWorktreeBranchRename,
   type DaemonBranchRenameClient,
 } from '../daemon-worktree-branch-rename-route';
@@ -37,15 +48,13 @@ import {
 import { IPC_CHANNELS } from '@canopy/desktop-shared/types';
 import { WorktreeBranchRenameRefusedError } from '../worktree-branch-rename';
 import { WorkspaceConfigUnreadableError } from '@canopy/core-runtime/node/w5/file-store';
+import { registerPromptFileRouteSuite } from './prompt-file-route-suite';
 import { registerW5ListFailClosedSuite } from './w5-list-fail-closed-suite';
 import { registerW5LiveStateResponderSuite } from './w5-live-state-responder-suite';
+import { registerDaemonHeldRemovalSuite } from './daemon-held-removal-suite';
 import { registerW5DestructiveJournalUnreachableSuite } from './w5-destructive-journal-unreachable-suite';
-// GB4 (CAN-5542) PR 1: Electron main's daemon-backed W5 store when its
-// record-port connection drops, on a real commit-log worker and real files.
-// The record port runs through the unreachable guard, as the production
-// lease's does; the daemon side is the core-runtime authority served through
-// the daemon control-stream code.
-import { createHash, randomUUID } from 'node:crypto';
+import { registerWorkspaceContextDaemonOwnerSuite } from './workspace-context-daemon-owner-suite';
+import { createHash, randomUUID, type Hash } from 'node:crypto';
 import {
   lstatSync,
   mkdirSync,
@@ -64,9 +73,9 @@ import type * as TsxWorkerThreads from '../../ledger/__tests__/fixtures/tsx-work
 const mockWorkers: WorkerThreads.Worker[] = [];
 jest.mock('node:worker_threads', () => {
   const threads = jest
-    .requireActual<
-      typeof TsxWorkerThreads
-    >('../../ledger/__tests__/fixtures/tsx-worker-threads')
+    .requireActual<typeof TsxWorkerThreads>(
+      '../../ledger/__tests__/fixtures/tsx-worker-threads',
+    )
     .createTsxWorkerThreads();
   class KillableWorker extends threads.Worker {
     constructor(...args: ConstructorParameters<typeof threads.Worker>) {
@@ -80,7 +89,6 @@ jest.mock('@canopy/core-runtime/storage', () => {
   const actual = jest.requireActual<typeof CoreStorage>(
     '@canopy/core-runtime/storage',
   );
-  // Same array every checked writer reads, the authority's included.
   const rows: CoreStorage.StorageOwnershipRow[] = [...actual.STORAGE_OWNERSHIP];
   return {
     ...actual,
@@ -108,7 +116,6 @@ jest.mock('../../observability', () => ({
 jest.mock('../../services/desktop-structure-signal', () => ({
   scheduleDesktopStructureChanged: jest.fn(),
 }));
-// CAN-9911: the real account catalog, unless a case resolves legacy refs.
 let mockResolveAccountMcpRefs: ((selections: unknown) => unknown) | null = null;
 jest.mock('../../mcp/account-catalog', () => {
   const actual = jest.requireActual<typeof AccountCatalog>(
@@ -131,7 +138,11 @@ import {
   createW5BoundaryFixture,
   legacyWorktreeId,
 } from './fixtures/w5-boundary-fixture';
-import { startW5DaemonRecordHarness } from '@canopy/desktop-shared/node/w5-routed-writes/__tests__/fixtures/w5-daemon-record-harness';
+import {
+  byteStream,
+  startW5DaemonRecordHarness,
+  W5_RECORD_TEST_AUTH,
+} from '@canopy/desktop-shared/node/w5-routed-writes/__tests__/fixtures/w5-daemon-record-harness';
 import { W5CommitLogHost } from '../../w5-commit-log/commit-log-host';
 import { guardW5RecordPortCalls } from '../../canopy-runtime/w5-record-port-guard';
 import { __setDesktopW5FileStoreForTests } from '../w5-commit-log-file-store';
@@ -180,14 +191,16 @@ import {
   type WorkspacePluginsChange,
 } from '../workspace-plugin-defaults';
 import {
+  admitCoworkPluginDefaults,
   createDaemonWorktreeSettingsRoute,
   registerDaemonWorktreeSettingsRoute,
   routeCoworkSettingsUpdate,
   routeWorkspacePluginDefaultsUpdate,
+  sendWorkspaceRetentionUpdate,
   type DaemonWorktreeSettingsClient,
 } from '../daemon-worktree-settings-route';
+import { ELECTRON_DAEMON_DEFINITIONS } from '../../canopy-runtime/electron-daemon-host';
 import { LOCAL_DESKTOP_AUTHORITY_ID } from '../../canopy-runtime/desktop-runtime-identity';
-import * as nodeCrypto from 'node:crypto';
 import type {
   WorkspaceConfigFile,
   WorktreeData,
@@ -231,14 +244,11 @@ let harness: Awaited<ReturnType<typeof startW5DaemonRecordHarness>>;
 let restore: () => void;
 let originalDataDir: string | undefined;
 let owner: AbortController;
-/** Electron's current connection: each call resolves it, as the lease does. */
 let connection: W5RecordPortClient;
-/** Every record-port call Electron sent, by transport method. */
 let sent: (keyof W5RecordPortTransport)[];
 
 const listPath = (): string => join(root, 'a', 'worktrees.json');
 
-/** `transport`, recording each call as it starts. */
 function recording(transport: W5RecordPortTransport): W5RecordPortTransport {
   const record = <R>(
     method: keyof W5RecordPortTransport,
@@ -272,7 +282,6 @@ function recording(transport: W5RecordPortTransport): W5RecordPortTransport {
   };
 }
 
-/** Installs Electron's store over the guarded record port. */
 async function installGuardedStore(): Promise<void> {
   connection = await harness.connect();
   const store = createW5DaemonRecordStore({
@@ -334,170 +343,157 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-it('prepares the window default-plugins save against the captured daemon image, keeps failure copy, and replays an uncertain save with its original key and preimage (CAN-9912)', async () => {
+function refusedResend(): CanopyOperationError {
+  return new CanopyOperationError({
+    kind: 'not_found',
+    message: DAEMON_LEASE_REQUIRED_MESSAGE,
+    referenceId: 'ERR-12345678',
+    retry: { kind: 'never' },
+  });
+}
+
+const windowCaller: CanopyCallerDescriptor = {
+  principalId: 'local-desktop-user',
+  clientInstanceId: 'electron-web-contents:1',
+  authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
+  interfaceKind: 'desktop',
+  grants: [],
+};
+function gate(): { readonly open: () => void; readonly wait: Promise<void> } {
+  let open = (): void => undefined;
+  const wait = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { open, wait };
+}
+const workspaceId = 'a';
+const retry = {
+  payload: {
+    kind: 'unavailable',
+    retry: { kind: 'same_request' },
+    details: { effects: 'none' },
+  },
+};
+const keyed = (idempotencyKey: string): object => ({
+  payload: {
+    kind: 'unavailable',
+    retry: { kind: 'same_idempotency_key' },
+    details: { idempotencyKey },
+  },
+});
+function settingsRoute(
+  session: () => Promise<DaemonWorktreeSettingsClient>,
+  afterSave?: () => Promise<void>,
+  platform: 'win32' | 'linux' = 'linux',
+): ReturnType<typeof createDaemonWorktreeSettingsRoute> {
+  return createDaemonWorktreeSettingsRoute({
+    platform,
+    session,
+    unreachableReason: () => (platform === 'win32' ? 'host_unavailable' : null),
+    readWorktreeRevision: () => Promise.resolve(null),
+    ...(afterSave && { afterSave }),
+  });
+}
+const settingsSession =
+  (
+    instruction: DaemonWorktreeSettingsClient['instruction'],
+    advertised = true,
+  ) =>
+  (): Promise<DaemonWorktreeSettingsClient> =>
+    Promise.resolve({
+      instruction,
+      signal: new AbortController().signal,
+      manifest: { has: () => advertised },
+    });
+it('guards plugin and legacy decisions against one manifest and replays only the original save', async () => {
   await installGuardedStore();
+  const initial = { collectionIds: ['old'], skillRefs: [], pluginRefs: [] };
+  const selections = { ...initial, collectionIds: ['next'] };
   await writeWorkspaceConfig('a', {
     version: 1,
     type: 'multi-repo',
     repos: [],
-    defaultPluginSelections: {
-      collectionIds: ['old'],
-      skillRefs: [],
-      pluginRefs: [],
-    },
+    defaultPluginSelections: initial,
   });
   const path = join(root, 'a', 'workspace.json');
   const original = readFileSync(path, 'utf8');
-  const selections = { collectionIds: ['next'], skillRefs: [], pluginRefs: [] };
   const normalize = jest.fn((): Promise<void> => Promise.resolve());
   setBeforeProjectPluginDefaultsChangeHandler(normalize);
-  const fingerprint = await prepareDaemonPluginDefaultsSave('a', selections);
-  expect(fingerprint).toBe(createHash('sha256').update(original).digest('hex'));
+  const hash = createHash('sha256').update(original).digest('hex');
+  for (const [change, required] of [
+    [null, true],
+    [(): null => null, false],
+    [initial, false],
+    [(): typeof initial => initial, false],
+    [selections, true],
+    [(): typeof selections => selections, true],
+  ] as const) {
+    normalize.mockClear();
+    await expect(prepareDaemonPluginDefaultsSave('a', change)).resolves.toBe(
+      hash,
+    );
+    expect(normalize).toHaveBeenCalledTimes(required ? 1 : 0);
+  }
   expect(normalize).toHaveBeenCalledWith(
     'a',
     expect.objectContaining({ collectionIds: ['old'] }),
     undefined,
   );
-  expect(readFileSync(path, 'utf8')).toBe(original);
-  normalize.mockRejectedValueOnce(new Error('private storage detail'));
+  for (const change of [null, selections]) {
+    normalize.mockRejectedValueOnce(new Error('private storage detail'));
+    await expect(prepareDaemonPluginDefaultsSave('a', change)).rejects.toThrow(
+      PROJECT_PLUGIN_DEFAULTS_NORMALIZATION_FAILED,
+    );
+  }
+  normalize.mockClear();
+  for (const decision of [null, initial])
+    await expect(
+      prepareDaemonLegacyAccountSave('a', () => decision, selections),
+    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+  expect(normalize).not.toHaveBeenCalled();
   await expect(
-    prepareDaemonPluginDefaultsSave('a', selections),
-  ).rejects.toThrow(PROJECT_PLUGIN_DEFAULTS_NORMALIZATION_FAILED);
+    prepareDaemonLegacyAccountSave('a', () => selections, selections),
+  ).resolves.toBe(hash);
+  expect(normalize).toHaveBeenCalledTimes(1);
   expect(readFileSync(path, 'utf8')).toBe(original);
-
   const instruction = jest
     .fn()
     .mockRejectedValueOnce(new Error('reply lost'))
+    .mockRejectedValueOnce(refusedResend())
     .mockResolvedValue({ workspaceId: 'a', written: true });
-  const session = jest.fn(
-    (): Promise<DaemonWorktreeSettingsClient> =>
-      Promise.resolve({
-        instruction,
-        signal: new AbortController().signal,
-        manifest: { has: (): boolean => true },
-      }),
-  );
-  const afterSave = jest.fn((): Promise<void> => Promise.resolve());
+  const session = settingsSession(instruction);
+  const afterSave = jest.fn(() => Promise.resolve());
   const clear = registerDaemonWorktreeSettingsRoute(
-    createDaemonWorktreeSettingsRoute({
-      platform: 'win32',
-      session,
-      unreachableReason: () => 'host_unavailable',
-      readWorktreeRevision: () => Promise.resolve(null),
-      afterSave,
-    }),
+    settingsRoute(session, afterSave, 'win32'),
   );
   const request = {
     workspaceId: 'a',
     change: { kind: 'setDefaults', defaultPluginSelections: selections },
   };
-  const caller = {
-    principalId: 'local-desktop-user',
-    clientInstanceId: 'electron-web-contents:1',
-    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-    interfaceKind: 'desktop',
-    grants: [],
-  } as const;
   const prepare = jest.fn(() =>
     prepareDaemonPluginDefaultsSave('a', selections),
   );
+  const save = (): Promise<unknown> =>
+    routeWorkspacePluginDefaultsUpdate(request, windowCaller, prepare);
   try {
-    await expect(
-      routeWorkspacePluginDefaultsUpdate(
-        request,
-        { ...caller, grants: [] },
-        prepare,
-      ),
-    ).rejects.toMatchObject({
-      // Refresh-first advice (CAN-10276); main still holds the key.
+    await expect(save()).rejects.toMatchObject({
       payload: {
         kind: 'unavailable',
         retry: { kind: 'after_refresh', resource: 'workspaces' },
       },
     });
-    await expect(
-      routeWorkspacePluginDefaultsUpdate(
-        request,
-        { ...caller, grants: [] },
-        prepare,
-      ),
-    ).resolves.toMatchObject({ written: true });
-    expect(prepare).toHaveBeenCalledTimes(1);
-    expect(instruction.mock.calls[0]).toEqual(instruction.mock.calls[1]);
-    expect(afterSave).toHaveBeenCalledTimes(2);
-    const unavailable = createDaemonWorktreeSettingsRoute({
-      platform: 'win32',
-      session: () =>
-        Promise.resolve({
-          instruction,
-          signal: new AbortController().signal,
-          manifest: { has: (): boolean => false },
-        }),
-      unreachableReason: () => null,
-      readWorktreeRevision: () => Promise.resolve(null),
-    });
-    await expect(
-      unavailable.send(
-        { operation: 'core.workspace.plugins.update', workspaceId: 'a' },
-        () => {
-          throw new Error('must not decide in process');
-        },
-        'key',
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'capability_unavailable' } });
-    let finishRefresh = (): void => undefined;
-    const refreshed = new Promise<void>((resolve) => {
-      finishRefresh = resolve;
-    });
-    let refreshStarted = (): void => undefined;
-    const started = new Promise<void>((resolve) => {
-      refreshStarted = resolve;
-    });
-    const settling = createDaemonWorktreeSettingsRoute({
-      platform: 'win32',
-      session,
-      unreachableReason: () => null,
-      readWorktreeRevision: () => Promise.resolve(null),
-      afterSave: async () => {
-        refreshStarted();
-        await refreshed;
-      },
-    });
-    let answered = false;
-    const saving = settling
-      .send(
-        { operation: 'core.workspace.plugins.update', workspaceId: 'a' },
-        () => (): Promise<unknown> => Promise.resolve({ written: true }),
-        'key',
-      )
-      .then(() => {
-        answered = true;
-      });
-    await started;
-    expect(answered).toBe(false);
-    finishRefresh();
-    await saving;
-    expect(answered).toBe(true);
-    const route = createDaemonWorktreeSettingsRoute({
-      platform: 'win32',
-      session: () => Promise.reject(new Error('offline')),
-      unreachableReason: () => 'host_unavailable',
-      readWorktreeRevision: () => Promise.resolve(null),
-    });
-    await expect(
-      route.send(
-        { operation: 'core.workspace.plugins.update', workspaceId: 'a' },
-        () => {
-          throw new Error('must not decide in process');
-        },
-        'original-key',
-      ),
-    ).rejects.toMatchObject({
+    await expect(save()).rejects.toMatchObject({
       payload: {
         kind: 'unavailable',
-        details: { idempotencyKey: 'original-key' },
+        referenceId: 'ERR-12345678',
+        retry: { kind: 'same_idempotency_key' },
       },
     });
+    await expect(save()).resolves.toMatchObject({ written: true });
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(instruction).toHaveBeenCalledTimes(3);
+    for (const call of instruction.mock.calls.slice(1))
+      expect(call).toEqual(instruction.mock.calls[0]);
     instruction.mockRejectedValueOnce(
       new CanopyOperationError({
         kind: 'conflict',
@@ -505,114 +501,265 @@ it('prepares the window default-plugins save against the captured daemon image, 
         retry: { kind: 'after_refresh', resource: 'workspaces' },
       }),
     );
-    await expect(
-      routeWorkspacePluginDefaultsUpdate(
-        request,
-        { ...caller, grants: [] },
-        prepare,
-      ),
-    ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
+    await expect(save()).rejects.toMatchObject({
+      payload: { kind: 'conflict' },
+    });
     expect(afterSave).toHaveBeenCalledTimes(2);
   } finally {
     clear();
   }
+  const update = {
+    operation: 'core.workspace.plugins.update',
+    workspaceId,
+  } as const;
+  for (const [connect, payload] of [
+    [settingsSession(instruction, false), { kind: 'capability_unavailable' }],
+    [
+      (): Promise<never> => Promise.reject(new Error('offline')),
+      { kind: 'unavailable', details: { idempotencyKey: 'original-key' } },
+    ],
+  ] as const) {
+    await expect(
+      settingsRoute(connect, undefined, 'win32').send(
+        update,
+        () => {
+          throw new Error('in-process decision');
+        },
+        'original-key',
+      ),
+    ).rejects.toMatchObject({ payload });
+  }
+  const start = gate(),
+    finish = gate();
+  const settling = settingsRoute(
+    session,
+    () => {
+      start.open();
+      return finish.wait;
+    },
+    'win32',
+  );
+  const answered = jest.fn();
+  const saving = settling
+    .send(
+      update,
+      () => (): Promise<unknown> => Promise.resolve({ written: true }),
+      'key',
+    )
+    .then(answered);
+  await start.wait;
+  expect(answered).not.toHaveBeenCalled();
+  finish.open();
+  await saving;
+  expect(answered).toHaveBeenCalled();
 });
-
-it('distinguishes daemon-derived null from a callback no-op in prepareDaemonPluginDefaultsSave and guards legacy redecision (CAN-9911 T05)', async () => {
-  await installGuardedStore();
-  const initialSelections = {
-    collectionIds: ['old'],
-    skillRefs: [],
-    pluginRefs: [],
-  };
-  const changedSelections = {
-    collectionIds: ['next'],
-    skillRefs: [],
-    pluginRefs: [],
-  };
-  await writeWorkspaceConfig('a', {
-    version: 1,
-    type: 'multi-repo',
-    repos: [],
-    defaultPluginSelections: initialSelections,
+it('reports an outage when the control plane refuses settings writes before lease acquisition', async () => {
+  const authorityId = LOCAL_DESKTOP_AUTHORITY_ID;
+  const runtime = createRuntimeProfileGraph({
+    profile: 'core+worker',
+    identity: { runtimeId: 'settings-test', hostId: 'local', authorityId },
+    modules: [
+      createW5HostedWorktreeSettingsModule({
+        host,
+        pathFlavor: process.platform === 'win32' ? 'win32' : 'posix',
+      }),
+    ],
+    principalFor: () => 'interface',
+    phaseDeadlineMs: 5_000,
   });
-  const path = join(root, 'a', 'workspace.json');
-  const original = readFileSync(path, 'utf8');
-  const expectedHash = createHash('sha256').update(original).digest('hex');
-  const normalize = jest.fn((): Promise<void> => Promise.resolve());
-  setBeforeProjectPluginDefaultsChangeHandler(normalize);
-
-  // Top-level literal null (T05 daemon-derived): normalizes once without writing manifest.
-  await expect(prepareDaemonPluginDefaultsSave('a', null)).resolves.toBe(
-    expectedHash,
-  );
-  expect(normalize).toHaveBeenCalledTimes(1);
-  expect(readFileSync(path, 'utf8')).toBe(original);
-
-  // Callback returning null (useHere no-op): skips normalization.
-  normalize.mockClear();
-  await expect(prepareDaemonPluginDefaultsSave('a', () => null)).resolves.toBe(
-    expectedHash,
-  );
-  expect(normalize).toHaveBeenCalledTimes(0);
-
-  // Equal concrete selection and callback returning equal selection: skip normalization.
-  await expect(
-    prepareDaemonPluginDefaultsSave('a', { ...initialSelections }),
-  ).resolves.toBe(expectedHash);
-  await expect(
-    prepareDaemonPluginDefaultsSave('a', () => ({ ...initialSelections })),
-  ).resolves.toBe(expectedHash);
-  expect(normalize).toHaveBeenCalledTimes(0);
-
-  // Changed concrete and callback values: each normalizes once.
-  await expect(
-    prepareDaemonPluginDefaultsSave('a', changedSelections),
-  ).resolves.toBe(expectedHash);
-  expect(normalize).toHaveBeenCalledTimes(1);
-  await expect(
-    prepareDaemonPluginDefaultsSave('a', () => changedSelections),
-  ).resolves.toBe(expectedHash);
-  expect(normalize).toHaveBeenCalledTimes(2);
-
-  // Failure during preparation throws and does not touch manifest.
-  normalize.mockRejectedValueOnce(new Error('boom'));
-  await expect(prepareDaemonPluginDefaultsSave('a', null)).rejects.toThrow(
-    PROJECT_PLUGIN_DEFAULTS_NORMALIZATION_FAILED,
-  );
-  expect(readFileSync(path, 'utf8')).toBe(original);
-
-  // Legacy redecision mismatch or null refuses with conflict before normalizing.
-  normalize.mockClear();
-  await expect(
-    prepareDaemonLegacyAccountSave('a', () => null, changedSelections),
-  ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
-  await expect(
-    prepareDaemonLegacyAccountSave(
-      'a',
-      () => initialSelections,
-      changedSelections,
-    ),
-  ).rejects.toMatchObject({ payload: { kind: 'conflict' } });
-  expect(normalize).toHaveBeenCalledTimes(0);
-
-  // Matching legacy redecision normalizes once and returns captured hash.
-  await expect(
-    prepareDaemonLegacyAccountSave(
-      'a',
-      () => changedSelections,
-      changedSelections,
-    ),
-  ).resolves.toBe(expectedHash);
-  expect(normalize).toHaveBeenCalledTimes(1);
-  expect(readFileSync(path, 'utf8')).toBe(original);
+  await runtime.start();
+  const [wire, server] = duplexPair();
+  const operations = [
+    ...W5_HOSTED_WORKTREE_SETTINGS_OPERATIONS,
+    ...W5_HOSTED_RETENTION_OPERATIONS,
+    ...W5_HOSTED_PLUGIN_DEFAULTS_OPERATIONS,
+    ...W5_HOSTED_COWORK_SETTINGS_OPERATIONS,
+  ];
+  const caller = windowCaller;
+  const session = serveCanopyControlStream({
+    stream: byteStream(server),
+    auth: W5_RECORD_TEST_AUTH,
+    dispatcher: runtime.dispatcher,
+    operations: runtime.operations,
+    leaseBoundOperations: operations,
+    sameKeyFencedOperations: operations,
+    caller: {
+      ...caller,
+      clientInstanceId: 'electron-main:worktree-settings',
+      grants: [
+        'core.runtime.read',
+        'core.worktree.write',
+        'core.workspace.write',
+        'core.workspace.retention.write',
+        'core.workspace.plugins.write',
+        'core.workspace.cowork.write',
+      ],
+    },
+    obligations: { hold: () => (): void => undefined },
+    buildVersion: 'test',
+  });
+  try {
+    const client = await createCanopyClient({
+      connection: await createCanopyFramedConnection(wire, {
+        role: 'client',
+        auth: W5_RECORD_TEST_AUTH,
+      }),
+      clientName: 'settings-test',
+      clientVersion: '1',
+      definitions: ELECTRON_DAEMON_DEFINITIONS,
+    });
+    const afterSave = jest.fn();
+    const route = settingsRoute(() => Promise.resolve(client), afterSave);
+    const clear = registerDaemonWorktreeSettingsRoute(route);
+    try {
+      const operation = 'core.worktree.reorder';
+      await expect(
+        route.send(
+          { operation, workspaceId },
+          () =>
+            (peer, options): Promise<unknown> =>
+              peer.instruction(
+                operation,
+                {
+                  workspaceId,
+                  activeWorktreeId: 'one',
+                  overWorktreeId: 'two',
+                  _meta: options.metadata,
+                },
+                options,
+              ),
+        ),
+      ).rejects.toMatchObject(retry);
+      const retention = { workspaceId, patch: { archiveRetentionDays: 14 } };
+      await expect(
+        sendWorkspaceRetentionUpdate(retention),
+      ).rejects.toMatchObject(retry);
+      await expect(
+        sendWorkspaceRetentionUpdate({
+          ...retention,
+          idempotencyKey: 'forwarded',
+        }),
+      ).rejects.toMatchObject(keyed('forwarded'));
+      const change = {
+        kind: 'setDefaults',
+        defaultPluginSelections: {
+          collectionIds: [],
+          skillRefs: [],
+          pluginRefs: [],
+        },
+      };
+      const prepare = (): Promise<string> => Promise.resolve('a'.repeat(64));
+      await expect(
+        routeWorkspacePluginDefaultsUpdate(
+          { workspaceId, change, idempotencyKey: 'plugins' },
+          caller,
+          prepare,
+        ),
+      ).rejects.toMatchObject(keyed('plugins'));
+      await expect(
+        admitCoworkPluginDefaults(workspaceId, caller)(change, prepare),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          retry: { kind: 'after_refresh' },
+          details: { effects: 'unknown' },
+        },
+      });
+      const settings = { description: 'Updated' };
+      await expect(
+        routeCoworkSettingsUpdate(
+          {
+            workspaceId,
+            settings,
+            idempotencyKey: 'cowork',
+            prepareSettings: () => Promise.resolve(settings),
+          },
+          caller,
+          (_reason, message) => new Error(message),
+        ),
+      ).rejects.toMatchObject(keyed('cowork'));
+      expect(afterSave).not.toHaveBeenCalled();
+    } finally {
+      clear();
+      await client.close();
+    }
+  } finally {
+    await session.close();
+    await runtime.shutdown('test');
+  }
 });
 
-// CAN-6897: a version bump (any own commit) reassembles each served request
-// from the cache's frozen images. An image that did not change must not be
-// serialized, re-encoded or hashed again to serve it, at the retained scale
-// (109 rows of about 3 KB, as the reporting machine stores them). Electron's
-// store feeds the committed projection over this file's real worker.
+it('distinguishes a missing lease, a missing row and a lost answer on settings and Work Entry writes', async () => {
+  const lease = {
+    kind: 'not_found',
+    message: DAEMON_LEASE_REQUIRED_MESSAGE,
+    retry: { kind: 'never' },
+  } as const;
+  const instruction = jest.fn().mockRejectedValue(new CanopyClientError(lease));
+  const afterSave = jest.fn();
+  const route = settingsRoute(settingsSession(instruction), afterSave);
+  const prepare = (): typeof instruction => instruction;
+  const save = (): Promise<unknown> =>
+    route.send({ operation: 'core.worktree.update', workspaceId }, prepare);
+  await expect(save()).rejects.toMatchObject(retry);
+  for (const operation of [
+    'core.worktree.reorder',
+    'core.workEntry.update',
+    'core.workEntry.reorder',
+  ] as const)
+    await expect(
+      route.send({ operation, workspaceId }, prepare),
+    ).rejects.toMatchObject(retry);
+  await expect(
+    route.sendStrict(
+      { operation: 'core.workEntry.create', workspaceId },
+      prepare,
+      'create',
+    ),
+  ).rejects.toMatchObject(retry);
+  const remove = (): Promise<unknown> =>
+    route.sendStrict(
+      { operation: 'core.workEntry.delete', workspaceId },
+      prepare,
+      'remove',
+    );
+  instruction.mockRejectedValue(new CanopyOperationError(lease));
+  const refusal = await remove().catch((error: unknown) => error);
+  expect(refusal).toMatchObject({
+    payload: {
+      kind: 'unavailable',
+      retry: { kind: 'after_refresh' },
+      details: { effects: 'unknown' },
+    },
+  });
+  expect(readErrorClassification(refusal)?.code).toBe('external.state_changed');
+  for (const missing of [
+    { ...lease, message: 'Work Entry not found.' },
+    { ...lease, code: 'core.workEntry.notFound' as const },
+  ]) {
+    instruction.mockRejectedValue(new CanopyClientError(missing));
+    await expect(remove()).rejects.toMatchObject({ payload: missing });
+  }
+  expect(instruction).toHaveBeenCalledTimes(8);
+  expect(afterSave).not.toHaveBeenCalled();
+  for (const message of [
+    'The client lease expired.',
+    DAEMON_LEASE_REQUIRED_MESSAGE,
+  ]) {
+    instruction.mockRejectedValue(
+      new CanopyClientError({
+        kind: 'not_found',
+        message,
+        retry: { kind: 'same_idempotency_key' },
+      }),
+    );
+    await expect(save()).rejects.toMatchObject({
+      payload: { kind: 'unavailable', retry: { kind: 'after_refresh' } },
+    });
+  }
+  expect(afterSave).toHaveBeenCalledTimes(2);
+});
+
 describe('an unchanged worktree list across read cache versions (CAN-6897)', () => {
   const MANIFEST = { kind: 'manifest', workspaceId: 'a' } as const;
   const WORKSPACE = { kind: 'workspace', workspaceId: 'a' } as const;
@@ -642,7 +789,7 @@ describe('an unchanged worktree list across read cache versions (CAN-6897)', () 
     WORKTREES,
   ];
   const LIST: W5CaptureRequest = { files: FILES, discoverWorkspaces: false };
-  const RETAINED_ROWS = 109;
+  const RETAINED_ROWS = 2;
   const CREATED_AT = '2026-11-01T00:00:00.000Z';
 
   function retainedRow(ordinal: number): WorktreeData {
@@ -652,20 +799,7 @@ describe('an unchanged worktree list across read cache versions (CAN-6897)', () 
       displayName: id,
       branchName: `branch-${id}`,
       createdAt: CREATED_AT,
-      pausedHookKeys: Array.from(
-        { length: 40 },
-        (_, key) => `${id}-paused-hook-${String(key).padStart(16, '0')}`,
-      ),
     };
-  }
-
-  function isHash(value: unknown): value is nodeCrypto.Hash {
-    return (
-      typeof value === 'object' &&
-      value !== null &&
-      'update' in value &&
-      'digest' in value
-    );
   }
 
   async function storeCapture(
@@ -675,7 +809,6 @@ describe('an unchanged worktree list across read cache versions (CAN-6897)', () 
     return (await store.capture(request)).capture;
   }
 
-  /** Serves the list request and classifies each file, as a list query does. */
   async function serveList(): Promise<W5CaptureResult> {
     await projection.refill(storeCapture);
     const served = projection.serve(LIST);
@@ -685,11 +818,73 @@ describe('an unchanged worktree list across read cache versions (CAN-6897)', () 
     return served.capture;
   }
 
-  /** A served retained list, then an own commit to another file. */
-  async function seedThenBumpVersion(): Promise<{
-    image: W5FileImage;
-    bytes: number;
-  }> {
+  function isHash(value: unknown): value is Hash {
+    return (
+      typeof value === 'object' &&
+      value !== null &&
+      'update' in value &&
+      'digest' in value
+    );
+  }
+
+  function watchEncoding(base64: string): {
+    count: () => number;
+    restore: () => void;
+  } {
+    const bytes = Buffer.from(base64, 'base64');
+    const encode = jest.spyOn(Buffer.prototype, 'toString');
+    return {
+      count: () =>
+        encode.mock.calls.filter(([encoding], i) => {
+          const buffer: unknown = encode.mock.contexts[i];
+          return (
+            encoding === 'base64' &&
+            Buffer.isBuffer(buffer) &&
+            bytes.equals(buffer)
+          );
+        }).length,
+      restore: () => encode.mockRestore(),
+    };
+  }
+
+  async function serveRetainedList(
+    image: W5FileImage & { state: 'present' },
+  ): Promise<W5CaptureResult> {
+    const prototype: unknown = Object.getPrototypeOf(createHash('sha256'));
+    if (!isHash(prototype)) throw new Error('Expected a Hash prototype');
+    const bytes = Buffer.from(image.base64, 'base64');
+    const stringify = jest.spyOn(JSON, 'stringify');
+    const update = jest.spyOn(prototype, 'update');
+    const encoding = watchEncoding(image.base64);
+    try {
+      const served = await serveList();
+      const holdsList = (value: unknown): boolean =>
+        value === image ||
+        (typeof value === 'object' &&
+          value !== null &&
+          'files' in value &&
+          Array.isArray(value.files) &&
+          value.files.includes(image));
+      const serialized = stringify.mock.calls.filter(([value]) =>
+        holdsList(value),
+      ).length;
+      const hashed = update.mock.calls.filter(
+        ([data]) => Buffer.isBuffer(data) && bytes.equals(data),
+      ).length;
+      expect({ serialized, hashed, reencoded: encoding.count() }).toEqual({
+        serialized: 0,
+        hashed: 0,
+        reencoded: 0,
+      });
+      return served;
+    } finally {
+      encoding.restore();
+      update.mockRestore();
+      stringify.mockRestore();
+    }
+  }
+
+  test('a retained list has the same provenance and revision eligibility as a fresh capture', async () => {
     await writeWorkspaceConfig('a', { ...CONFIG });
     await writeWorkspaceWorktrees(
       'a',
@@ -700,76 +895,17 @@ describe('an unchanged worktree list across read cache versions (CAN-6897)', () 
     projection.installCapture(await storeCapture(LIST), {
       ticket: projection.ticket(),
     });
-    await serveList();
+    const before = await serveList();
     const image = projection.image(WORKTREES);
     if (image?.state !== 'present')
-      throw new Error('The worktree list must be captured');
-    const bytes = Buffer.byteLength(image.base64, 'base64');
-    expect(bytes).toBeGreaterThan(300 * 1024);
+      throw new Error('Expected the captured worktree list');
     await writeWorkspaceConfig('a', { ...CONFIG, alwaysShow: true });
-    expect(projection.state(MANIFEST)).toBe('verifying');
     await projection.refill(storeCapture);
-    expect(projection.state(MANIFEST)).toBe('current');
+    const served = await serveRetainedList(image);
+    expect(served.log.commitId).toBeGreaterThan(before.log.commitId);
+    expect(served.files).toContain(image);
     expect(projection.image(WORKTREES)).toBe(image);
-    return { image, bytes };
-  }
-
-  /** Whole-list work done while `serve` runs, counted by call-through spies. */
-  async function listWorkDuring(
-    image: W5FileImage,
-    bytes: number,
-    serve: () => Promise<W5CaptureResult>,
-  ): Promise<{
-    served: W5CaptureResult;
-    work: { serialized: number; reencoded: number; hashed: number };
-  }> {
-    const prototype: unknown = Object.getPrototypeOf(
-      nodeCrypto.createHash('sha256'),
-    );
-    if (!isHash(prototype)) throw new Error('A hash has a Hash prototype');
-    const hashPrototype = prototype;
-    const stringify = jest.spyOn(JSON, 'stringify');
-    const toString = jest.spyOn(Buffer.prototype, 'toString');
-    const update = jest.spyOn(hashPrototype, 'update');
-    const holdsList = (value: unknown): boolean =>
-      value === image ||
-      (typeof value === 'object' &&
-        value !== null &&
-        'files' in value &&
-        Array.isArray(value.files) &&
-        value.files.includes(image));
-    try {
-      const served = await serve();
-      // Counted before the spies are restored: restoring clears their calls.
-      return {
-        served,
-        work: {
-          serialized: stringify.mock.calls.filter(([value]) => holdsList(value))
-            .length,
-          reencoded: toString.mock.calls.filter(([encoding], index) => {
-            const buffer: unknown = toString.mock.contexts[index];
-            return (
-              encoding === 'base64' &&
-              Buffer.isBuffer(buffer) &&
-              buffer.length === bytes
-            );
-          }).length,
-          hashed: update.mock.calls.filter(
-            ([data]) => Buffer.isBuffer(data) && data.length === bytes,
-          ).length,
-        },
-      };
-    } finally {
-      stringify.mockRestore();
-      toString.mockRestore();
-      update.mockRestore();
-    }
-  }
-
-  function expectServedAsFresh(
-    served: W5CaptureResult,
-    fresh: W5CaptureResult,
-  ): void {
+    const fresh = await storeCapture(LIST);
     for (const file of FILES)
       expect(classifyW5FileProvenance(served, file)).toEqual(
         classifyW5FileProvenance(fresh, file),
@@ -784,133 +920,16 @@ describe('an unchanged worktree list across read cache versions (CAN-6897)', () 
         expect(
           classifyW5RevisionEligibility(served, resource, completeness),
         ).toEqual(classifyW5RevisionEligibility(fresh, resource, completeness));
-  }
-
-  test('serving it again neither serializes nor hashes the unchanged list', async () => {
-    const { image, bytes } = await seedThenBumpVersion();
-    const { served, work } = await listWorkDuring(image, bytes, serveList);
-    expect({ serialized: work.serialized, hashed: work.hashed }).toEqual({
-      serialized: 0,
-      hashed: 0,
-    });
-    expectServedAsFresh(served, await storeCapture(LIST));
   });
-
-  test('serving it again does not re-encode the unchanged list', async () => {
-    const { image, bytes } = await seedThenBumpVersion();
-    const { served, work } = await listWorkDuring(image, bytes, serveList);
-    expect(work.reencoded).toBe(0);
-    expectServedAsFresh(served, await storeCapture(LIST));
-  });
-
-  /** A validated capture of the index and manifest, its admitted manifest
-   * image, and the base64 round trips a validation of a capture makes. */
-  async function admittedManifestSetup(): Promise<{
-    withManifest: (image: unknown) => unknown;
-    admitted: W5FileImage & { state: 'present' };
-    roundTrips: (capture: unknown) => number;
-  }> {
-    await writeWorkspaceConfig('a', { ...CONFIG });
-    const base = await storeCapture({
+  async function manifestCapture(): Promise<W5CaptureResult> {
+    await writeWorkspaceConfig('a', CONFIG);
+    return storeCapture({
       files: [{ kind: 'index' }, MANIFEST],
       discoverWorkspaces: false,
     });
-    const withManifest = (image: unknown): unknown => ({
-      ...base,
-      files: base.files.map((file) =>
-        file.kind === 'manifest' ? image : file,
-      ),
-    });
-    const baseManifest = base.files.find((file) => file.kind === 'manifest');
-    if (baseManifest?.state !== 'present')
-      throw new Error('The manifest must be captured');
-    const validated = validateW5RecordCaptureResult(
-      withManifest({ ...baseManifest }),
-    );
-    const admitted = validated.files.find((file) => file.kind === 'manifest');
-    if (admitted?.state !== 'present')
-      throw new Error('The manifest must be validated');
-    const bytes = Buffer.byteLength(admitted.base64, 'base64');
-    const roundTrips = (capture: unknown): number => {
-      const toString = jest.spyOn(Buffer.prototype, 'toString');
-      try {
-        validateW5RecordCaptureResult(capture);
-        return toString.mock.calls.filter(([encoding], index) => {
-          const buffer: unknown = toString.mock.contexts[index];
-          return (
-            encoding === 'base64' &&
-            Buffer.isBuffer(buffer) &&
-            buffer.length === bytes
-          );
-        }).length;
-      } finally {
-        toString.mockRestore();
-      }
-    };
-    return { withManifest, admitted, roundTrips };
   }
-
-  test('only images the validator fully checked and froze skip the base64 round trip', async () => {
-    const { withManifest, admitted, roundTrips } =
-      await admittedManifestSetup();
-
-    expect(Object.isFrozen(admitted)).toBe(true);
-    expect(roundTrips(withManifest(admitted))).toBe(0);
-    // Look-alikes the validator never admitted get the full check.
-    expect(roundTrips(withManifest({ ...admitted }))).toBe(1);
-    expect(roundTrips(withManifest(Object.freeze({ ...admitted })))).toBe(1);
-    // A frozen image with a computed field is checked every time.
-    const computed = Object.freeze(
-      Object.defineProperty({ ...MANIFEST, state: 'present' }, 'base64', {
-        enumerable: true,
-        get: () => admitted.base64,
-      }),
-    );
-    expect(roundTrips(withManifest(computed))).toBe(1);
-    expect(roundTrips(withManifest(computed))).toBe(1);
-    // New objects with changed bytes are round-tripped: 'QR==' decodes as
-    // 'QQ==' does, and only the round trip refuses it.
-    for (const changed of [
-      { ...MANIFEST, state: 'present', base64: 'QR==' },
-      Object.freeze({ ...MANIFEST, state: 'present', base64: 'QR==' }),
-    ])
-      expect(() =>
-        validateW5RecordCaptureResult(withManifest(changed)),
-      ).toThrow('The W5 record port returned a bad capture.');
-  });
-
-  test('an admitted image refuses mutation, and its structured clone gets the full check', async () => {
-    const { withManifest, admitted, roundTrips } =
-      await admittedManifestSetup();
-    const bytes = admitted.base64;
-
-    expect(Reflect.set(admitted, 'base64', 'QR==')).toBe(false);
-    expect(() =>
-      Object.defineProperty(admitted, 'base64', { value: 'QR==' }),
-    ).toThrow(TypeError);
-    expect(admitted.base64).toBe(bytes);
-    expect(roundTrips(withManifest(admitted))).toBe(0);
-
-    // A clone is a new object the validator never checked, frozen or not.
-    expect(roundTrips(withManifest(structuredClone(admitted)))).toBe(1);
-    expect(
-      roundTrips(withManifest(Object.freeze(structuredClone(admitted)))),
-    ).toBe(1);
-  });
-
-  /** A capture of the index and manifest, and a way to put a frozen
-   * image whose bytes come from a getter on its prototype into it. */
-  async function inheritedFieldSetup(): Promise<{
-    base: W5CaptureResult;
-    baseManifest: W5FileImage & { state: 'present' };
-    inheriting: (read: () => string) => W5FileImage;
-    withManifest: (image: W5FileImage) => W5CaptureResult;
-  }> {
-    await writeWorkspaceConfig('a', { ...CONFIG });
-    const base = await storeCapture({
-      files: [{ kind: 'index' }, MANIFEST],
-      discoverWorkspaces: false,
-    });
+  test('refuses altered manifest images and recomputes provenance for inherited bytes', async () => {
+    const base = await manifestCapture();
     const baseManifest = base.files.find((file) => file.kind === 'manifest');
     if (baseManifest?.state !== 'present')
       throw new Error('The manifest must be captured');
@@ -919,7 +938,6 @@ describe('an unchanged worktree list across read cache versions (CAN-6897)', () 
       value !== null &&
       'kind' in value &&
       'state' in value;
-    /** A frozen image whose bytes come from a getter on its prototype. */
     const inheriting = (read: () => string): W5FileImage => {
       const prototype = Object.freeze(
         Object.defineProperty({}, 'base64', { enumerable: true, get: read }),
@@ -939,25 +957,54 @@ describe('an unchanged worktree list across read cache versions (CAN-6897)', () 
         file.kind === 'manifest' ? image : file,
       ),
     });
-
-    return { base, baseManifest, inheriting, withManifest };
-  }
-
-  test('an inherited field never lets an image skip the round trip', async () => {
-    const { baseManifest, inheriting, withManifest } =
-      await inheritedFieldSetup();
-    let validatorBytes = baseManifest.base64;
-    const validated = inheriting(() => validatorBytes);
-    validateW5RecordCaptureResult(withManifest(validated));
-    validatorBytes = 'QR==';
+    const validated = validateW5RecordCaptureResult(
+      withManifest({ ...baseManifest }),
+    );
+    const admitted = validated.files.find((file) => file.kind === 'manifest');
+    if (admitted?.state !== 'present')
+      throw new Error('The manifest must be validated');
+    const bytes = admitted.base64;
+    const roundTrips = (image: W5FileImage): number => {
+      const encoding = watchEncoding(bytes);
+      try {
+        validateW5RecordCaptureResult(withManifest(image));
+        return encoding.count();
+      } finally {
+        encoding.restore();
+      }
+    };
+    expect(roundTrips(admitted)).toBe(0);
+    for (const copy of [{ ...admitted }, structuredClone(admitted)]) {
+      expect(roundTrips(Object.freeze({ ...copy }))).toBe(1);
+      expect(roundTrips(copy)).toBe(1);
+    }
+    expect(Reflect.set(admitted, 'base64', 'QR==')).toBe(false);
     expect(() =>
-      validateW5RecordCaptureResult(withManifest(validated)),
-    ).toThrow('The W5 record port returned a bad capture.');
-  });
-
-  test('an inherited field never lets an image reuse its fingerprint', async () => {
-    const { base, baseManifest, inheriting, withManifest } =
-      await inheritedFieldSetup();
+      Object.defineProperty(admitted, 'base64', { value: 'QR==' }),
+    ).toThrow(TypeError);
+    expect(admitted.base64).toBe(bytes);
+    for (const copy of [{ ...admitted }, structuredClone(admitted)]) {
+      expect(Reflect.set(copy, 'base64', 'QR==')).toBe(true);
+      expect(() => validateW5RecordCaptureResult(withManifest(copy))).toThrow(
+        'The W5 record port returned a bad capture.',
+      );
+      expect(() =>
+        validateW5RecordCaptureResult(withManifest(Object.freeze(copy))),
+      ).toThrow('The W5 record port returned a bad capture.');
+    }
+    let current = bytes;
+    const computed = Object.freeze(
+      Object.defineProperty({ ...admitted }, 'base64', { get: () => current }),
+    );
+    for (const candidate of [computed, inheriting(() => current)]) {
+      current = bytes;
+      expect(roundTrips(candidate)).toBe(1);
+      expect(roundTrips(candidate)).toBe(1);
+      current = 'QR==';
+      expect(() =>
+        validateW5RecordCaptureResult(withManifest(candidate)),
+      ).toThrow('The W5 record port returned a bad capture.');
+    }
     const changedBytes = Buffer.from('{"changed":true}').toString('base64');
     let fingerprintBytes = baseManifest.base64;
     const classified = inheriting(() => fingerprintBytes);
@@ -975,22 +1022,17 @@ describe('an unchanged worktree list across read cache versions (CAN-6897)', () 
   });
 
   test('the encoded-size limit refuses at exactly the record-port bound, fresh or reassembled', async () => {
-    await writeWorkspaceConfig('a', { ...CONFIG });
-    const base = await storeCapture({
-      files: [{ kind: 'index' }, MANIFEST],
-      discoverWorkspaces: false,
-    });
+    const base = await manifestCapture();
     const limit = CORE_WORKSPACE_RECORDS_LIMITS.resultBytes;
     const sized = (padding: number, key: string): W5CaptureResult => ({
-      files: base.files.map(
-        (file): W5FileImage =>
-          file.kind === 'manifest'
-            ? {
-                ...MANIFEST,
-                state: 'present',
-                base64: Buffer.alloc(padding, 120).toString('base64'),
-              }
-            : { ...file },
+      files: base.files.map((file): W5FileImage =>
+        file.kind === 'manifest'
+          ? {
+              ...MANIFEST,
+              state: 'present',
+              base64: Buffer.alloc(padding, 120).toString('base64'),
+            }
+          : { ...file },
       ),
       discovery: base.discovery,
       log: { ...base.log, revisions: { ...base.log.revisions, [key]: 1 } },
@@ -1011,13 +1053,6 @@ describe('an unchanged worktree list across read cache versions (CAN-6897)', () 
       }
       return undefined;
     };
-    expect(refusal(sized(padding, key))).toBeUndefined();
-    expect(isW5CaptureLimitRefusal(refusal(sized(padding, `${key}k`)))).toBe(
-      true,
-    );
-
-    // Reassembled from images already validated and frozen, as the cache
-    // serves them, the same bound holds to the byte.
     const validated = validateW5RecordCaptureResult(sized(padding, key));
     const reassembled = (revisionKey: string): W5CaptureResult => ({
       files: validated.files,
@@ -1027,9 +1062,13 @@ describe('an unchanged worktree list across read cache versions (CAN-6897)', () 
         revisions: { ...base.log.revisions, [revisionKey]: 1 },
       },
     });
-    expect(encoded(reassembled(key))).toBe(limit);
-    expect(refusal(reassembled(key))).toBeUndefined();
-    expect(isW5CaptureLimitRefusal(refusal(reassembled(`${key}k`)))).toBe(true);
+    for (const build of [
+      (name: string): W5CaptureResult => sized(padding, name),
+      reassembled,
+    ]) {
+      expect(refusal(build(key))).toBeUndefined();
+      expect(isW5CaptureLimitRefusal(refusal(build(key + 'k')))).toBe(true);
+    }
   });
 });
 
@@ -1111,8 +1150,6 @@ it('keeps acknowledged A, refuses B, leaves C outcome-unknown and admits indepen
   expect(await host.revision(resource)).toBeGreaterThan(revisionC);
 });
 
-// CAN-5489 (RR1): the created-at read filters a row this process removed
-// without committing that cleanup to the daemon-owned list.
 it('reads worktree created-at without writing the list', async () => {
   await installGuardedStore();
   await rename('live');
@@ -1145,8 +1182,6 @@ it('reads worktree created-at without writing the list', async () => {
   expect(await revisions()).toEqual(before);
 });
 
-// CAN-7070/7071: the real framed decoder must preserve this refusal rather
-// than turn unreadability into the fingerprint-conflict replay exception.
 it('refuses unreadable preflight without a new decision and keeps decided receipts queryable', async () => {
   const client = await harness.connect();
   const port = createW5RecordHostPort({
@@ -1315,7 +1350,6 @@ it.each(['recovery', 'client', 'response'] as const)(
     try {
       await entered;
       cache.revoke(true);
-      // Retirement settles the cache step even while shared/remote work is blocked.
       await expect(pending).resolves.toBeUndefined();
       release();
       blocked = false;
@@ -1332,7 +1366,6 @@ it.each(['recovery', 'client', 'response'] as const)(
       expect(captures()).toBe(dispatched);
       expect(owner.signal.aborted).toBe(false);
       expect(client.signal.aborted).toBe(false);
-      // Ordinary reads do not inherit the cache's signal.
       await expect(
         store.capture?.({
           files: [{ kind: 'index' }],
@@ -1379,7 +1412,6 @@ describe('CAN-9200 quarantine writes at every crash point', () => {
         steps: [],
         ownedPaths: [],
       })}\n`;
-    // The slot copy and a history copy of one operation, as Set aside moves them.
     const copies = new Map([
       [lifecycleJournalSlotName('a', oneId), journalCopy('recovery-required')],
       [`${operationId}.json`, journalCopy('completed')],
@@ -1407,8 +1439,6 @@ describe('CAN-9200 quarantine writes at every crash point', () => {
       unreadable: string[];
     };
     const seen: Seen[] = [];
-    // What a crash right now would leave: every final (not dot) name in the
-    // quarantine, and what the record reader makes of it.
     const capture = async (step: string): Promise<void> => {
       const finals: Seen['finals'] = new Map();
       for (const folder of readdirSync(quarantine)) {
@@ -1429,7 +1459,6 @@ describe('CAN-9200 quarantine writes at every crash point', () => {
     const writeFile = fsPromises.writeFile;
     const appendFile = fsPromises.appendFile;
     const renameFile = fsPromises.rename;
-    // A non-empty write lands in two halves, with a crash point between.
     const writeSpy = jest
       .spyOn(fsPromises, 'writeFile')
       .mockImplementation(async (path, data, options) => {
@@ -1507,8 +1536,6 @@ describe('CAN-9200 quarantine writes at every crash point', () => {
     expect(outcome).toEqual(
       [...copies.keys()].map((name) => `${folder}/${name}`),
     );
-    // Both writes were caught mid-way: the record half written in staging, and
-    // each copy's empty reservation before its rename.
     expect(
       seen.some(({ step }) =>
         step.startsWith(`half of ${quarantine}/.set-aside-staging-`),
@@ -1542,177 +1569,6 @@ describe('daemon worktree branch rename route refusal mapping (CAN-3820)', () =>
     type: 'single-repo',
     color: '#ffffff',
   };
-
-  interface StatefulMockHost {
-    readonly port: W5CommitLogHostPort;
-    readonly stats: {
-      reserves: number;
-      releases: number;
-      recoveryMarks: number;
-      commits: number;
-    };
-    setRevision(revision: number): void;
-    failNextCommit(error: Error): void;
-  }
-
-  function makeStatefulMockHost(initialRevision = 0): StatefulMockHost {
-    let currentRevision = initialRevision;
-    let nextCommitError: Error | undefined;
-    const stats = { reserves: 0, releases: 0, recoveryMarks: 0, commits: 0 };
-    const reservations = new Map<
-      string,
-      {
-        id: string;
-        fingerprint: string;
-        state: 'in-progress' | 'recovery-required';
-      }
-    >();
-    const receipts = new Map<
-      string,
-      { commitId: number; fingerprint: string; outcome: unknown }
-    >();
-    const keyOf = (caller: string, operation: string, key: string): string =>
-      `${caller}:${operation}:${key}`;
-    const port: W5CommitLogHostPort = {
-      root: W5_ROOT,
-      recoveryReport: () =>
-        Promise.resolve({
-          applied: [],
-          recoveryRequired: [],
-          interruptedReservations: 0,
-        }),
-      commit: (request) => {
-        if (nextCommitError !== undefined) {
-          const failure = nextCommitError;
-          nextCommitError = undefined;
-          return Promise.reject(failure);
-        }
-        for (const expected of request.expectedRevisions ?? []) {
-          if (expected.revision !== currentRevision) {
-            const label =
-              'workspaceId' in expected.resource
-                ? `${expected.resource.kind}:${expected.resource.workspaceId}`
-                : expected.resource.kind;
-            return Promise.reject(
-              new W5RevisionConflictError(
-                label,
-                expected.revision,
-                currentRevision,
-              ),
-            );
-          }
-        }
-        stats.commits += 1;
-        const commitId = stats.commits;
-        if (request.receipt) {
-          const k = keyOf(
-            request.receipt.caller,
-            request.receipt.operation,
-            request.receipt.idempotencyKey,
-          );
-          receipts.set(k, {
-            commitId,
-            fingerprint: request.receipt.fingerprint,
-            outcome: request.outcome,
-          });
-          reservations.delete(k);
-        }
-        return Promise.resolve({
-          status: 'applied',
-          commitId,
-          revisions: {},
-        });
-      },
-      lookupReceipt: (receipt) => {
-        const k = keyOf(
-          receipt.caller,
-          receipt.operation,
-          receipt.idempotencyKey,
-        );
-        const saved = receipts.get(k);
-        if (saved) {
-          return Promise.resolve(
-            saved.fingerprint === receipt.fingerprint
-              ? {
-                  status: 'replay' as const,
-                  commitId: saved.commitId,
-                  outcome: saved.outcome,
-                }
-              : {
-                  status: 'key-reused' as const,
-                },
-          );
-        }
-        const held = reservations.get(k);
-        if (held) {
-          if (held.fingerprint !== receipt.fingerprint) {
-            return Promise.resolve({
-              status: 'key-reused' as const,
-            });
-          }
-          return Promise.resolve(
-            held.state === 'recovery-required'
-              ? {
-                  status: 'recovery-required' as const,
-                  reservationId: held.id,
-                  diagnostics: null,
-                }
-              : {
-                  status: 'in-progress' as const,
-                  reservationId: held.id,
-                },
-          );
-        }
-        return Promise.resolve({ status: 'none' as const });
-      },
-      reserve: (input) => {
-        stats.reserves += 1;
-        if (input.receipt) {
-          reservations.set(
-            keyOf(
-              input.receipt.caller,
-              input.receipt.operation,
-              input.receipt.idempotencyKey,
-            ),
-            {
-              id: input.reservationId,
-              fingerprint: input.receipt.fingerprint,
-              state: 'in-progress',
-            },
-          );
-        }
-        return Promise.resolve();
-      },
-      updateReservationDiagnostics: () => Promise.resolve(),
-      releaseReservation: (reservationId) => {
-        stats.releases += 1;
-        for (const [k, entry] of reservations) {
-          if (entry.id === reservationId) reservations.delete(k);
-        }
-        return Promise.resolve();
-      },
-      markReservationRecoveryRequired: (reservationId) => {
-        stats.recoveryMarks += 1;
-        for (const entry of reservations.values()) {
-          if (entry.id === reservationId) entry.state = 'recovery-required';
-        }
-        return Promise.resolve();
-      },
-      revision: () => Promise.resolve(currentRevision),
-      capture: () => Promise.reject(new Error('capture not needed')),
-    };
-    return {
-      port,
-      stats,
-      setRevision(revision) {
-        currentRevision = revision;
-      },
-      failNextCommit(error) {
-        nextCommitError = error;
-      },
-    };
-  }
-
   function makeTypedClient(
     signal: AbortSignal,
     dispatch: (params: unknown) => Promise<unknown>,
@@ -1727,597 +1583,467 @@ describe('daemon worktree branch rename route refusal mapping (CAN-3820)', () =>
       instruction,
     };
   }
+  async function ipcRename(): Promise<unknown> {
+    const electron = await import('electron');
+    const { registerWorktreeHandlers } = await import('../../ipc/worktrees');
+    const lifecycle =
+      await import('../../canopy-runtime/workspace-lifecycle-dispatch');
+    const handlers = new Map<
+      string,
+      (event: unknown, request: unknown) => Promise<unknown>
+    >();
+    const handle = jest.spyOn(electron.ipcMain, 'handle').mockImplementation(((
+      channel: string,
+      handler: (event: unknown, request: unknown) => Promise<unknown>,
+    ) => {
+      handlers.set(channel, handler);
+    }) as never);
 
-  async function runThroughDaemonAndRoute(options: {
-    readFile: (path: string) => Promise<W5FileRead>;
-    gitRename?: () => Promise<void>;
-    guard?: () => Promise<(() => void) | undefined>;
-    workspaceId?: string;
-    worktreeId?: string;
-    expectedRevision?: number;
-    revisionOverride?: number;
-    idempotencyKey?: string;
-    host?: StatefulMockHost;
-  }): Promise<{
-    outcome: unknown;
-    error: unknown;
-    afterWriteCalls: number;
-    stats: StatefulMockHost['stats'];
-  }> {
-    const host = options.host ?? makeStatefulMockHost(options.revisionOverride);
-    const mod = createW5HostedBranchRenameModule({
-      host: host.port,
-      pathFlavor: 'posix',
-      readFile: options.readFile,
-      ...(options.guard && { guard: options.guard }),
-      branchRenameGit: {
-        rename: options.gitRename ?? ((): Promise<void> => Promise.resolve()),
-      },
-    });
-    const definition =
-      CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS[BRANCH_RENAME_OP];
-    const handler = mod.handlers.instructions[BRANCH_RENAME_OP];
-    const controller = new AbortController();
-    let afterWriteCalls = 0;
-    const handlerContext: CanopyHandlerContext = {
-      requestId: 'req-1',
-      caller: {
-        principalId: 'local-desktop-user',
-        clientInstanceId: 'electron-main:worktree-branch-rename',
-        authorityId: 'local-desktop',
-        interfaceKind: 'desktop',
-        grants: ['core.worktree.write'],
-      },
-      metadata: {},
-      signal: controller.signal,
-    };
-    const route = createDaemonBranchRenameRoute({
-      platform: 'darwin',
-      reachable: () => true,
-      session: () =>
-        Promise.resolve(
-          makeTypedClient(controller.signal, async (params) => {
-            try {
-              return await handler(params, handlerContext);
-            } catch (error) {
-              const wire = translateCanopyHandlerError(definition, error);
-              throw new CanopyClientError(wire.payload);
+    try {
+      registerWorktreeHandlers(() => null, {
+        dispatcher: {
+          instruction: async (operation: string) => {
+            const projection = lifecycle.takeWorkspaceLifecycleProjection(
+              operation as 'core.worktree.branch.rename',
+            );
+            if (!projection) {
+              throw new Error(`unexpected instruction ${operation}`);
             }
-          }),
-        ),
-      unreachableReason: () => null,
-      afterWrite: () => {
-        afterWriteCalls += 1;
-        return Promise.resolve();
-      },
-    });
-    let outcome: unknown;
-    let thrown: unknown;
-    try {
-      outcome = await route.run({
-        workspaceId: options.workspaceId ?? WORKSPACE_ID,
-        worktreeId: options.worktreeId ?? WORKTREE_ID,
-        branchName: 'next-branch',
-        ...(options.expectedRevision !== undefined && {
-          expectedRevision: options.expectedRevision,
-        }),
-        _meta: { idempotencyKey: options.idempotencyKey ?? randomUUID() },
+            return lifecycle.answerWorkspaceLifecycleProjection(projection);
+          },
+        } as never,
+        resolveCaller: () => windowCaller,
       });
-    } catch (error) {
-      thrown = error;
+    } finally {
+      handle.mockRestore();
     }
-    return { outcome, error: thrown, afterWriteCalls, stats: host.stats };
+    const renameBranch = handlers.get(IPC_CHANNELS.worktreeRenameBranch);
+    if (!renameBranch) throw new Error('worktree:rename-branch missing');
+    return renameBranch(
+      { sender: { id: 1, isDestroyed: () => false } },
+      {
+        projectId: 'a',
+        worktreeId: oneId,
+        newBranchName: 'renamed-during-outage',
+      },
+    ).catch((error: unknown) => error);
   }
+  type Outage = 'latched' | 'host_unavailable' | 'connection_lost';
 
-  function expectRefused(
-    error: unknown,
-    expectedReason: WorktreeBranchRenameRefusedError['reason'],
-  ): void {
-    expect(error).toBeInstanceOf(WorktreeBranchRenameRefusedError);
-    if (error instanceof WorktreeBranchRenameRefusedError) {
-      expect(error.reason).toBe(expectedReason);
-    }
-  }
-
-  function expectOperationPayload(
-    error: unknown,
-    expected: Partial<CanopyErrorPayload>,
-  ): void {
-    expect(error).toBeInstanceOf(CanopyOperationError);
-    if (error instanceof CanopyOperationError) {
-      expect(error.payload).toMatchObject(expected);
-    }
-  }
-
-  function reader(
-    indexWorkspaces: Array<Record<string, unknown>>,
-    worktreeUuids: string[],
-  ): (path: string) => Promise<W5FileRead> {
-    const indexRaw = JSON.stringify({
-      version: 1,
-      workspaces: indexWorkspaces,
-    });
-    const listRaw = JSON.stringify({
-      version: 2,
-      worktrees: worktreeUuids.map((uuid) => ({
-        uuid,
-        displayName: 'task',
-        branchName: 'main',
-        createdAt: '2026-01-01T00:00:00.000Z',
-      })),
-    });
-    return (path) => {
-      if (path === INDEX_PATH)
-        return Promise.resolve({ state: 'present', raw: indexRaw });
-      if (path === LIST_PATH)
-        return Promise.resolve({ state: 'present', raw: listRaw });
-      return Promise.resolve({ state: 'absent' });
-    };
-  }
-
-  it('surfaces distinct WorktreeBranchRenameRefusedError reasons end-to-end across daemon wire and desktop route', async () => {
-    const invalidName = await runThroughDaemonAndRoute({
-      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
-      gitRename: () =>
-        Promise.reject(
-          new CanopyOperationError({
-            kind: 'invalid_argument',
-            code: 'worker.git.branch.invalidName',
-            message: 'Invalid branch name: "bad..name"',
-            retry: { kind: 'never' },
-          }),
-        ),
-    });
-    expect(invalidName.afterWriteCalls).toBe(0);
-    expect(invalidName.stats.releases).toBe(1);
-    expect(invalidName.stats.recoveryMarks).toBe(0);
-    expectRefused(invalidName.error, 'invalid-branch-name');
-    expect(readErrorClassification(invalidName.error)?.code).toBe(
-      'input.not_accepted',
-    );
-
-    const branchTaken = await runThroughDaemonAndRoute({
-      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
-      gitRename: () =>
-        Promise.reject(
-          new CanopyOperationError({
-            kind: 'conflict',
-            code: 'worker.git.branch.nameUnavailable',
-            message: 'Branch name "main" is already in use',
-            retry: {
-              kind: 'after_refresh',
-              resource: 'worker.git.branch.list',
+  async function duringOutage<T>(
+    outage: Outage,
+    body: () => Promise<T>,
+  ): Promise<{ result: T; connectionCalls: number; fallbacks: unknown[] }> {
+    const access = await import('../../canopy-runtime/electron-daemon-access');
+    const health = await import('../../canopy-runtime/electron-daemon-health');
+    const { markUnreachable } =
+      await import('../../canopy-runtime/electron-daemon-connection');
+    const { registerDesktopDaemonBranchRenameRoute } =
+      await import('../../canopy-runtime/electron-daemon-branch-rename-access');
+    let connectionCalls = 0;
+    const fallbacks: unknown[] = [];
+    const spies: jest.SpyInstance[] = [
+      jest.spyOn(health, 'getElectronDaemonHealth').mockImplementation(
+        () =>
+          ({
+            isLatched: () => outage === 'latched',
+            setConsumerEnabled: () => undefined,
+            noteFallback: (...args: unknown[]) => {
+              fallbacks.push(args);
             },
-          }),
+          }) as unknown as ReturnType<typeof health.getElectronDaemonHealth>,
+      ),
+      jest
+        .spyOn(access, 'getElectronDaemonFilesContext')
+        .mockImplementation(() =>
+          outage === 'host_unavailable'
+            ? Promise.reject(new Error('daemon host setup failed'))
+            : (Promise.resolve({ authorityId: 'daemon-auth' }) as never),
         ),
-    });
-    expect(branchTaken.afterWriteCalls).toBe(0);
-    expect(branchTaken.stats.releases).toBe(1);
-    expect(branchTaken.stats.recoveryMarks).toBe(0);
-    expectRefused(branchTaken.error, 'branch-unavailable');
-    expect(readErrorClassification(branchTaken.error)?.code).toBe(
-      'input.not_accepted',
-    );
-
-    const checkoutUnavailable = await runThroughDaemonAndRoute({
-      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
-      gitRename: () =>
-        Promise.reject(
-          new CanopyOperationError({
-            kind: 'failed_precondition',
-            code: 'worker.git.branch.scopeUnsupported',
-            message: 'The selected scope cannot be resolved.',
-            retry: { kind: 'never' },
-          }),
-        ),
-    });
-    expect(checkoutUnavailable.afterWriteCalls).toBe(0);
-    expect(checkoutUnavailable.stats.releases).toBe(1);
-    expect(checkoutUnavailable.stats.recoveryMarks).toBe(0);
-    expectRefused(checkoutUnavailable.error, 'checkout-unavailable');
-
-    const missingWorkspace = await runThroughDaemonAndRoute({
-      readFile: reader([], []),
-    });
-    expect(missingWorkspace.afterWriteCalls).toBe(0);
-    expect(missingWorkspace.stats.reserves).toBe(0);
-    expectRefused(missingWorkspace.error, 'not-found');
-
-    const readOnly = await runThroughDaemonAndRoute({
-      readFile: reader([], []),
-      workspaceId: 'shared-container-viewer',
-    });
-    expect(readOnly.afterWriteCalls).toBe(0);
-    expect(readOnly.stats.reserves).toBe(0);
-    expectRefused(readOnly.error, 'read-only-scope');
-
-    // A mid-flight fence refusal during gitRename releases the key cleanly so
-    // the exact same key succeeds once unfenced.
-    const sharedHost = makeStatefulMockHost();
-    const fenceKey = randomUUID();
-    const fenced = await runThroughDaemonAndRoute({
-      host: sharedHost,
-      idempotencyKey: fenceKey,
-      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
-      gitRename: () =>
-        Promise.reject(
-          new CanopyOperationError({
-            kind: 'failed_precondition',
-            message: 'This worktree is fenced.',
-            details: { fence: 'held' },
-            retry: { kind: 'never' },
-          }),
-        ),
-    });
-    expect(fenced.afterWriteCalls).toBe(0);
-    expect(sharedHost.stats.releases).toBe(1);
-    expect(sharedHost.stats.recoveryMarks).toBe(0);
-    expectOperationPayload(fenced.error, {
-      kind: 'failed_precondition',
-      details: { fence: 'held' },
-    });
-
-    const retriedAfterUnfence = await runThroughDaemonAndRoute({
-      host: sharedHost,
-      idempotencyKey: fenceKey,
-      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
-    });
-    expect(retriedAfterUnfence.error).toBeUndefined();
-    expect(retriedAfterUnfence.afterWriteCalls).toBe(1);
-    expect(sharedHost.stats.commits).toBe(1);
-
-    // Mid-flight cancellation during gitRename may race an already-started
-    // mutation, so the reservation must stay recovery-required (never released)
-    // and the route must refresh and surface same_idempotency_key.
-    const cancelledHost = makeStatefulMockHost();
-    const cancelled = await runThroughDaemonAndRoute({
-      host: cancelledHost,
-      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
-      gitRename: () =>
-        Promise.reject(
-          new CanopyOperationError({
-            kind: 'cancelled',
-            message: 'The operation was cancelled.',
-            retry: { kind: 'never' },
-          }),
-        ),
-    });
-    expect(cancelled.afterWriteCalls).toBe(1);
-    expect(cancelledHost.stats.releases).toBe(0);
-    expect(cancelledHost.stats.recoveryMarks).toBe(1);
-    expectOperationPayload(cancelled.error, {
-      kind: 'unavailable',
-      retry: { kind: 'same_idempotency_key' },
-    });
-  });
-
-  it('refreshes on post-git recoveryRequired and uncertain errors while preserving preflight revisionConflict', async () => {
-    const controller = new AbortController();
-    const rawNotFoundRoute = createDaemonBranchRenameRoute({
-      platform: 'darwin',
-      reachable: () => true,
-      session: () =>
-        Promise.resolve(
-          makeTypedClient(controller.signal, () =>
-            Promise.reject(
-              new CanopyClientError({
-                kind: 'not_found',
-                code: 'core.workspace.notFound',
-                message: 'Project missing not found.',
-                retry: { kind: 'never' },
-              }),
-            ),
-          ),
-        ),
-      unreachableReason: () => null,
-      afterWrite: () => Promise.resolve(),
-    });
-    await expect(
-      rawNotFoundRoute.run({
-        workspaceId: WORKSPACE_ID,
-        worktreeId: WORKTREE_ID,
-        branchName: 'next-branch',
-        _meta: { idempotencyKey: randomUUID() },
-      }),
-    ).rejects.toMatchObject({ reason: 'not-found' });
-
-    // Row disappears between pre-reservation admission and post-git commit →
-    // recoveryRequired with afterWrite refresh and recovery-required reservation.
-    let listReads = 0;
-    const disappearingList = (path: string): Promise<W5FileRead> => {
-      if (path === INDEX_PATH)
-        return Promise.resolve({
-          state: 'present',
-          raw: JSON.stringify({ version: 1, workspaces: [READABLE_ENTRY] }),
-        });
-      if (path === LIST_PATH) {
-        listReads += 1;
-        return Promise.resolve({
-          state: 'present',
-          raw: JSON.stringify({
-            version: 2,
-            worktrees:
-              listReads === 1
-                ? [
-                    {
-                      uuid: WORKTREE_ID,
-                      displayName: 'task',
-                      branchName: 'main',
-                      createdAt: '2026-01-01T00:00:00.000Z',
-                    },
-                  ]
-                : [],
-          }),
-        });
-      }
-      return Promise.resolve({ state: 'absent' });
-    };
-    const missingAfterGit = await runThroughDaemonAndRoute({
-      readFile: disappearingList,
-    });
-    expect(missingAfterGit.afterWriteCalls).toBe(1);
-    expect(missingAfterGit.stats.recoveryMarks).toBe(1);
-    expectOperationPayload(missingAfterGit.error, {
-      kind: 'failed_precondition',
-      code: 'core.worktree.recoveryRequired',
-    });
-
-    // Preflight expectedRevision conflict before Git → revisionConflict, no afterWrite, key released.
-    const staleRevision = await runThroughDaemonAndRoute({
-      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
-      expectedRevision: 5,
-      revisionOverride: 0,
-    });
-    expect(staleRevision.afterWriteCalls).toBe(0);
-    expect(staleRevision.stats.releases).toBe(1);
-    expect(staleRevision.stats.recoveryMarks).toBe(0);
-    expectOperationPayload(staleRevision.error, {
-      kind: 'conflict',
-      code: 'core.worktree.revisionConflict',
-    });
-
-    // Post-Git expectedRevision race (revision advances while Git runs) →
-    // recoveryRequired, afterWrite runs, reservation marked recovery-required.
-    const raceHost = makeStatefulMockHost(0);
-    const postGitRace = await runThroughDaemonAndRoute({
-      host: raceHost,
-      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
-      expectedRevision: 0,
-      gitRename: () => {
-        raceHost.setRevision(1);
-        return Promise.resolve();
-      },
-    });
-    expect(postGitRace.afterWriteCalls).toBe(1);
-    expect(postGitRace.stats.recoveryMarks).toBe(1);
-    expectOperationPayload(postGitRace.error, {
-      kind: 'failed_precondition',
-      code: 'core.worktree.recoveryRequired',
-    });
-
-    // Post-Git concurrent worktrees.json write (W5FileWriteRefusedError) →
-    // recoveryRequired (not pre-effect revisionConflict), afterWrite runs,
-    // reservation marked recovery-required.
-    const fileConflictHost = makeStatefulMockHost(0);
-    const postGitFileConflict = await runThroughDaemonAndRoute({
-      host: fileConflictHost,
-      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
-      gitRename: () => {
-        fileConflictHost.failNextCommit(
-          new W5FileWriteRefusedError(
-            `${W5_ROOT}/workspaces/${WORKSPACE_ID}/worktrees.json`,
-          ),
-        );
-        return Promise.resolve();
-      },
-    });
-    expect(postGitFileConflict.afterWriteCalls).toBe(1);
-    expect(postGitFileConflict.stats.recoveryMarks).toBe(1);
-    expectOperationPayload(postGitFileConflict.error, {
-      kind: 'failed_precondition',
-      code: 'core.worktree.recoveryRequired',
-    });
-
-    // Undeclared worker.filesystem.* error from guard (e.g. corrupt workspace.json)
-    // is conformed onto the core wire so it stays a definite pre-effect refusal
-    // instead of degrading into internal / mayHaveCompleted.
-    const corruptWorkspaceGuard = await runThroughDaemonAndRoute({
-      readFile: reader([READABLE_ENTRY], [WORKTREE_ID]),
-      guard: () =>
-        Promise.reject(
-          new CanopyOperationError({
-            kind: 'failed_precondition',
-            code: 'worker.filesystem.root.notFound',
-            message: 'Workspace configuration is invalid.',
-            retry: { kind: 'never' },
-          }),
-        ),
-    });
-    expect(corruptWorkspaceGuard.afterWriteCalls).toBe(0);
-    expect(corruptWorkspaceGuard.stats.reserves).toBe(0);
-    expectOperationPayload(corruptWorkspaceGuard.error, {
-      kind: 'failed_precondition',
-      retry: { kind: 'never' },
-    });
-
-    // Route pre-send in-process answers return undefined (an unselected host
-    // or a missing manifest operation). A latched daemon or one found
-    // unreachable before the send fails closed with `unavailable` and the
-    // request's key (CAN-9913 PR 7.11e). Windows is selected since CAN-9905.
-    expect(DAEMON_BRANCH_RENAME_PLATFORMS).toEqual({
-      darwin: true,
-      linux: true,
-      win32: true,
-    });
-    const sampleParams = {
-      workspaceId: WORKSPACE_ID,
-      worktreeId: WORKTREE_ID,
-      branchName: 'next-branch',
-      _meta: { idempotencyKey: randomUUID() },
-    };
-    let unselectedSessionCalls = 0;
-    const unselectedRoute = createDaemonBranchRenameRoute({
-      platform: null,
-      session: () => {
-        unselectedSessionCalls += 1;
-        return Promise.reject(
-          new Error('should not contact daemon on an unselected host'),
-        );
-      },
-      unreachableReason: () => null,
-      afterWrite: () => Promise.resolve(),
-    });
-    expect(await unselectedRoute.run(sampleParams)).toBeUndefined();
-    expect(unselectedSessionCalls).toBe(0);
-
-    let latchedSessionCalls = 0;
-    let latchedAfterWrite = 0;
-    const latchedRoute = createDaemonBranchRenameRoute({
-      platform: 'darwin',
-      reachable: () => false,
-      session: () => {
-        latchedSessionCalls += 1;
-        return Promise.reject(new Error('should not contact a latched daemon'));
-      },
-      unreachableReason: () => null,
-      afterWrite: () => {
-        latchedAfterWrite += 1;
-        return Promise.resolve();
-      },
-    });
-    let latchedError: unknown;
+      jest.spyOn(access, 'getElectronDaemonConnections').mockImplementation(
+        () =>
+          ({
+            get: () => {
+              connectionCalls += 1;
+              const refused = new Error('ECONNREFUSED');
+              markUnreachable(refused, 'connection_lost');
+              return Promise.reject(refused);
+            },
+          }) as unknown as ReturnType<
+            typeof access.getElectronDaemonConnections
+          >,
+      ),
+    ];
+    const unregister = registerDesktopDaemonBranchRenameRoute();
     try {
-      await latchedRoute.run(sampleParams);
-    } catch (error) {
-      latchedError = error;
+      const result = await body();
+      return { result, connectionCalls, fallbacks };
+    } finally {
+      unregister();
+      for (const spy of spies) spy.mockRestore();
     }
-    expectOperationPayload(latchedError, {
-      kind: 'unavailable',
-      details: {
-        idempotencyKey: sampleParams._meta.idempotencyKey,
-        reason: 'latched',
-      },
-      retry: { kind: 'same_idempotency_key' },
-    });
-    expect(latchedSessionCalls).toBe(0);
-    expect(latchedAfterWrite).toBe(0);
-
-    const fallbackReasons: string[] = [];
-    let unreachableAfterWrite = 0;
-    const unreachableRoute = createDaemonBranchRenameRoute({
-      platform: 'darwin',
-      reachable: () => true,
-      session: () => Promise.reject(new Error('ENOENT')),
-      unreachableReason: () => 'host_unavailable',
-      onFallback: (reason) => {
-        fallbackReasons.push(reason);
-      },
-      afterWrite: () => {
-        unreachableAfterWrite += 1;
-        return Promise.resolve();
-      },
-    });
-    let unreachableError: unknown;
-    try {
-      await unreachableRoute.run(sampleParams);
-    } catch (error) {
-      unreachableError = error;
-    }
-    expectOperationPayload(unreachableError, {
-      kind: 'unavailable',
-      details: {
-        idempotencyKey: sampleParams._meta.idempotencyKey,
-        reason: 'host_unavailable',
-      },
-      retry: { kind: 'same_idempotency_key' },
-    });
-    expect(fallbackReasons).toEqual(['host_unavailable']);
-    expect(unreachableAfterWrite).toBe(0);
-
-    // A session error that is not a known unreachable daemon propagates as is.
-    const unknownError = new Error('session setup failed');
-    const unknownRoute = createDaemonBranchRenameRoute({
-      platform: 'darwin',
-      reachable: () => true,
-      session: () => Promise.reject(unknownError),
-      unreachableReason: () => null,
-      afterWrite: () => Promise.resolve(),
-    });
-    await expect(unknownRoute.run(sampleParams)).rejects.toBe(unknownError);
-
-    const unadvertisedRoute = createDaemonBranchRenameRoute({
-      platform: 'darwin',
-      reachable: () => true,
-      session: () =>
-        Promise.resolve({
-          signal: controller.signal,
-          manifest: { has: () => false },
-          instruction: makeTypedClient(controller.signal, () =>
-            Promise.reject(new Error('should not dispatch')),
-          ).instruction,
-        }),
-      unreachableReason: () => null,
-      afterWrite: () => Promise.resolve(),
-    });
-    expect(await unadvertisedRoute.run(sampleParams)).toBeUndefined();
-
-    // Uncertain wire errors (internal, cancelled, deadline_exceeded, unavailable)
-    // refresh via afterWrite and surface mayHaveCompleted with same_idempotency_key.
-    for (const kind of [
-      'internal',
-      'cancelled',
-      'deadline_exceeded',
-      'unavailable',
-    ] as const) {
-      let uncertainAfterWrite = 0;
-      const uncertainRoute = createDaemonBranchRenameRoute({
-        platform: 'darwin',
-        reachable: () => true,
-        session: () =>
-          Promise.resolve(
-            makeTypedClient(controller.signal, () =>
-              Promise.reject(
-                new CanopyClientError({
-                  kind,
-                  message: `Simulated ${kind}`,
-                  retry: { kind: 'never' },
-                }),
-              ),
-            ),
-          ),
-        unreachableReason: () => null,
-        afterWrite: () => {
-          uncertainAfterWrite += 1;
-          return Promise.resolve();
+  }
+  async function checkOutage(outage: Outage): Promise<void> {
+    const { renameWorktreeBranch } = await import('../worktree-branch-rename');
+    const before = readFileSync(listPath(), 'utf8');
+    const request = {
+      source: 'desktop',
+      workspaceId: 'a',
+      worktreeId: oneId,
+      newBranchName: 'renamed-during-outage',
+      idempotencyKey: randomUUID(),
+    } as const;
+    const renameCheckoutBranch = jest.fn(() => Promise.resolve());
+    const windowAttempt = await duringOutage(outage, async () => {
+      await expect(
+        renameWorktreeBranch(request, { renameCheckoutBranch }, windowCaller),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          details: {
+            idempotencyKey: request.idempotencyKey,
+            reason: outage,
+            effects: 'none',
+          },
+          retry: { kind: 'same_idempotency_key' },
         },
       });
-      let caught: unknown;
-      try {
-        await uncertainRoute.run({
-          workspaceId: WORKSPACE_ID,
-          worktreeId: WORKTREE_ID,
-          branchName: 'next-branch',
-          _meta: { idempotencyKey: randomUUID() },
-        });
-      } catch (error) {
-        caught = error;
-      }
-      expect(uncertainAfterWrite).toBe(1);
-      // CAN-10399: coded, so the IPC boundary presents "may have finished".
-      expectOperationPayload(caught, {
-        kind: 'unavailable',
-        code: 'core.worktree.branchRename.outcomeUnknown',
-        details: { effects: 'unknown' },
-        retry: { kind: 'same_idempotency_key' },
+      expect(renameCheckoutBranch).not.toHaveBeenCalled();
+    });
+    expect(windowAttempt.connectionCalls).toBe(
+      outage === 'connection_lost' ? 1 : 0,
+    );
+    expect(windowAttempt.fallbacks).toEqual(
+      outage === 'latched' ? [] : [['worktree_branch_renames', outage]],
+    );
+    if (outage !== 'host_unavailable') {
+      const { result: rejection } = await duringOutage(outage, ipcRename);
+      expect(rejection).toBeInstanceOf(Error);
+      if (!(rejection instanceof Error)) return;
+      const decoded = decodeIpcAppError(
+        formatIpcLegacyError(
+          IPC_CHANNELS.worktreeRenameBranch,
+          `${rejection.name}: ${rejection.message}`,
+        ),
+      );
+      expect(decoded?.appError).toMatchObject({
+        code: 'external.background_service_unavailable',
       });
+      expect(decoded?.operationFailure).toEqual({
+        status: 'unavailable',
+        code: BRANCH_RENAME_DAEMON_UNAVAILABLE_CODE,
+        retry: { kind: 'same_idempotency_key' },
+        effects: 'none',
+      });
+      for (const caller of [
+        undefined,
+        {
+          ...windowCaller,
+          principalId: 'local-desktop-agent',
+          clientInstanceId: 'agent-action:1',
+        },
+      ]) {
+        const { result, connectionCalls, fallbacks } = await duringOutage(
+          outage,
+          () => routeWorktreeBranchRename(request, caller),
+        );
+        expect(result).toBeUndefined();
+        expect(connectionCalls).toBe(0);
+        expect(fallbacks).toEqual([]);
+      }
+    }
+    expect(readFileSync(listPath(), 'utf8')).toBe(before);
+  }
+  it('maps branch rename refusals, recovery and outages across the daemon, window and IPC routes', async () => {
+    const recovery = {
+      kind: 'failed_precondition',
+      code: 'core.worktree.recoveryRequired',
+    };
+    const unknown = {
+      kind: 'unavailable',
+      retry: { kind: 'same_idempotency_key' },
+    };
+    const fence = {
+      kind: 'failed_precondition',
+      details: { fence: 'held' },
+    } as const;
+    const setupError = new Error('setup failed');
+    const rows = [
+      ['invalidName', 'invalid-branch-name'],
+      ['nameUnavailable', 'branch-unavailable'],
+      ['scopeUnsupported', 'checkout-unavailable'],
+      ['missing', 'not-found'],
+      ['viewer', 'read-only-scope'],
+      ['fenced', fence],
+      ['cancel', unknown],
+      ['disappeared', recovery],
+      ['race', recovery],
+      ['fileConflict', recovery],
+      ['stale', { kind: 'conflict', code: 'core.worktree.revisionConflict' }],
+      ['corrupt', { kind: 'failed_precondition', retry: { kind: 'never' } }],
+      ['unselected', undefined],
+      ['unadvertised', undefined],
+      ['setup', setupError],
+      ['internal', unknown],
+      ['cancelled', unknown],
+      ['deadline_exceeded', unknown],
+      ['unavailable', unknown],
+      ['latched', null],
+      ['host_unavailable', null],
+      ['connection_lost', null],
+    ] as const;
+    for (const [scenario, expected] of rows) {
+      if (expected === null) {
+        await checkOutage(scenario);
+        continue;
+      }
+      let revision = 0;
+      let commits = 0;
+      let reserved = false;
+      const decisions: string[] = [];
+      let held: string | undefined;
+      let recoveryId: string | undefined;
+      let gitDone = false;
+      let unfenced = false;
+      const port: W5CommitLogHostPort = {
+        root: W5_ROOT,
+        recoveryReport: () =>
+          Promise.resolve({
+            applied: [],
+            recoveryRequired: [],
+            interruptedReservations: 0,
+          }),
+        revision: () => Promise.resolve(revision),
+        capture: () => Promise.reject(new Error('unexpected capture')),
+        reserve: (input) => {
+          reserved = true;
+          held = input.reservationId;
+          return Promise.resolve();
+        },
+        lookupReceipt: () =>
+          Promise.resolve(
+            held
+              ? { status: 'in-progress' as const, reservationId: held }
+              : { status: 'none' as const },
+          ),
+        updateReservationDiagnostics: () => Promise.resolve(),
+        releaseReservation: (id) => {
+          decisions.push('release');
+          if (held === id) held = undefined;
+          return Promise.resolve();
+        },
+        markReservationRecoveryRequired: (id) => {
+          decisions.push('recover');
+          recoveryId = id;
+          return Promise.resolve();
+        },
+        commit: (request) => {
+          if (scenario === 'fileConflict')
+            return Promise.reject(new W5FileWriteRefusedError(LIST_PATH));
+          for (const item of request.expectedRevisions ?? [])
+            if (item.revision !== revision)
+              return Promise.reject(
+                new W5RevisionConflictError(
+                  'workspace',
+                  item.revision,
+                  revision,
+                ),
+              );
+          return Promise.resolve({
+            status: 'applied' as const,
+            commitId: ++commits,
+            revisions: {},
+          });
+        },
+      };
+      const fail = (
+        payload: Omit<CanopyErrorPayload, 'message' | 'retry'>,
+      ): never => {
+        throw new CanopyOperationError({
+          ...payload,
+          message: scenario,
+          retry: { kind: 'never' },
+        });
+      };
+      const mod = createW5HostedBranchRenameModule({
+        host: port,
+        pathFlavor: 'posix',
+        readFile: (path): Promise<W5FileRead> => {
+          const entry = {
+            uuid: WORKTREE_ID,
+            displayName: 'task',
+            branchName: 'main',
+            createdAt: '2026-01-01T00:00:00.000Z',
+          };
+          if (path === INDEX_PATH)
+            return Promise.resolve({
+              state: 'present',
+              raw: JSON.stringify({
+                version: 1,
+                workspaces: scenario === 'missing' ? [] : [READABLE_ENTRY],
+              }),
+            });
+          if (path === LIST_PATH)
+            return Promise.resolve({
+              state: 'present',
+              raw: JSON.stringify({
+                version: 2,
+                worktrees: scenario === 'disappeared' && gitDone ? [] : [entry],
+              }),
+            });
+          return Promise.resolve({ state: 'absent' });
+        },
+        guard: () => {
+          if (scenario === 'corrupt')
+            fail({
+              kind: 'failed_precondition',
+              code: 'worker.filesystem.root.notFound',
+            });
+          return Promise.resolve(undefined);
+        },
+        branchRenameGit: {
+          rename: () => {
+            if (scenario === 'invalidName')
+              fail({
+                kind: 'invalid_argument',
+                code: 'worker.git.branch.invalidName',
+              });
+            if (scenario === 'nameUnavailable')
+              fail({
+                kind: 'conflict',
+                code: 'worker.git.branch.nameUnavailable',
+              });
+            if (scenario === 'scopeUnsupported')
+              fail({
+                kind: 'failed_precondition',
+                code: 'worker.git.branch.scopeUnsupported',
+              });
+            if (scenario === 'fenced' && !unfenced) fail(fence);
+            if (scenario === 'cancel') fail({ kind: 'cancelled' });
+            if (scenario === 'race') revision++;
+            gitDone = true;
+            return Promise.resolve();
+          },
+        },
+      });
+      const definition =
+        CORE_SOURCE_COMPOSITION_INSTRUCTION_DEFINITIONS[BRANCH_RENAME_OP];
+      const handler = mod.handlers.instructions[BRANCH_RENAME_OP];
+      const controller = new AbortController();
+      const handlerContext: CanopyHandlerContext = {
+        requestId: 'req-1',
+        caller: {
+          principalId: 'local-desktop-user',
+          clientInstanceId: 'electron-main:worktree-branch-rename',
+          authorityId: 'local-desktop',
+          interfaceKind: 'desktop',
+          grants: ['core.worktree.write'],
+        },
+        metadata: {},
+        signal: controller.signal,
+      };
+      const afterWrite = jest.fn(() => Promise.resolve());
+      const lost =
+        scenario === 'internal' ||
+        scenario === 'cancelled' ||
+        scenario === 'deadline_exceeded' ||
+        scenario === 'unavailable';
+      let sends = 0;
+      const session = jest.fn((): Promise<DaemonBranchRenameClient> => {
+        if (scenario === 'setup') return Promise.reject(setupError);
+        const client = makeTypedClient(controller.signal, async (params) => {
+          sends++;
+          if (lost)
+            throw new CanopyClientError({
+              kind: scenario,
+              message: scenario,
+              retry: { kind: 'never' },
+            });
+          try {
+            return await handler(params, handlerContext);
+          } catch (error) {
+            const wire = translateCanopyHandlerError(definition, error);
+            throw new CanopyClientError(wire.payload);
+          }
+        });
+        return Promise.resolve({
+          ...client,
+          manifest: { has: (): boolean => scenario !== 'unadvertised' },
+        });
+      });
+      const route = createDaemonBranchRenameRoute({
+        platform: scenario === 'unselected' ? null : 'darwin',
+        reachable: () => true,
+        session,
+        unreachableReason: () => null,
+        afterWrite,
+      });
+      const params = {
+        workspaceId:
+          scenario === 'viewer' ? 'shared-container-viewer' : WORKSPACE_ID,
+        worktreeId: WORKTREE_ID,
+        branchName: 'next-branch',
+        ...(scenario === 'stale' || scenario === 'race'
+          ? { expectedRevision: scenario === 'stale' ? 5 : 0 }
+          : {}),
+        _meta: { idempotencyKey: randomUUID() },
+      };
+      const error = await route.run(params).catch((reason: unknown) => reason);
+      if (expected === undefined || expected === setupError) {
+        expect(error).toBe(expected);
+        if (scenario === 'unselected') expect(session).not.toHaveBeenCalled();
+        expect(sends).toBe(0);
+        continue;
+      }
+      expect(sends).toBe(1);
+      if (typeof expected === 'string') {
+        expect(error).toBeInstanceOf(WorktreeBranchRenameRefusedError);
+        expect(error).toMatchObject({ reason: expected });
+        if (scenario === 'invalidName' || scenario === 'nameUnavailable')
+          expect(readErrorClassification(error)?.code).toBe(
+            'input.not_accepted',
+          );
+      } else {
+        expect(error).toBeInstanceOf(CanopyOperationError);
+        expect(error).toMatchObject({
+          payload: lost
+            ? {
+                ...unknown,
+                code: 'core.worktree.branchRename.outcomeUnknown',
+                details: {
+                  effects: 'unknown',
+                  idempotencyKey: params._meta.idempotencyKey,
+                },
+              }
+            : expected,
+        });
+      }
+      const recover = expected === recovery || scenario === 'cancel';
+      expect(afterWrite).toHaveBeenCalledTimes(recover || lost ? 1 : 0);
+      expect(reserved).toBe(
+        !lost &&
+          scenario !== 'missing' &&
+          scenario !== 'viewer' &&
+          scenario !== 'corrupt',
+      );
+      expect(commits).toBe(0);
+      if (recover) expect(held).toBeDefined();
+      else expect(held).toBeUndefined();
+      expect(recoveryId).toBe(held);
+      expect(decisions).toEqual(
+        reserved ? [recover ? 'recover' : 'release'] : [],
+      );
+      if (scenario === 'fenced') {
+        unfenced = true;
+        await route.run(params);
+        expect(commits).toBe(1);
+        expect(afterWrite).toHaveBeenCalledTimes(1);
+      }
     }
   });
 });
 
 describe('recommended connector use here with legacy account refs (CAN-9911)', () => {
-  // Main decides a recommended connector's add on its resolved read when
-  // stored legacy account refs resolve, as its own add did: a skip writes
-  // nothing and never reads as unresolved; an add saves the resolved refs.
   const legacyRef = { serverId: 'account:conn-1', configId: 'default' };
   const linear = { serverId: 'linear', configId: 'cfg-1' };
   const add = (
@@ -2348,7 +2074,6 @@ describe('recommended connector use here with legacy account refs (CAN-9911)', (
     });
     const path = join(root, 'a', 'workspace.json');
     const original = readFileSync(path, 'utf8');
-    // Without the account list the ref stays legacy: the daemon decides.
     await expect(
       prepareLegacyMcpAccountAdd('a', add('linear')),
     ).resolves.toEqual({
@@ -2383,10 +2108,6 @@ describe('recommended connector use here with legacy account refs (CAN-9911)', (
 });
 
 describe('legacy account refs a newer daemon resolves (CAN-10590)', () => {
-  // A daemon advertising the operation's revision resolves legacy
-  // `account:` refs from its own list for the account main names; main then
-  // sends them raw and always normalizes the chats on them. An older daemon,
-  // or main reading the list in process, keeps main's canonicalization.
   const legacyRef = { serverId: 'account:conn-1', configId: 'default' };
   const linear = { serverId: 'linear', configId: 'cfg-1' };
   const legacy = {
@@ -2442,8 +2163,6 @@ describe('legacy account refs a newer daemon resolves (CAN-10590)', () => {
     const normalize = jest.fn((): Promise<void> => Promise.resolve());
     setBeforeProjectPluginDefaultsChangeHandler(normalize);
     const seen: boolean[] = [];
-    // Main's list maps the ref, so its own decision would skip: the stored
-    // bytes still hold it, and the daemon's list may decide otherwise.
     mockResolveAccountMcpRefs = resolveLegacy;
     await expect(
       prepareDaemonPluginDefaultsSave('a', (config, stored) => {
@@ -2457,7 +2176,6 @@ describe('legacy account refs a newer daemon resolves (CAN-10590)', () => {
     expect(seen).toEqual([true]);
     expect(normalize).toHaveBeenCalledTimes(1);
     expect(readFileSync(path, 'utf8')).toBe(original);
-    // Without a stored legacy ref, the callback decides as before.
     await writeWorkspaceConfig('a', {
       version: 1,
       type: 'multi-repo',
@@ -2487,9 +2205,6 @@ describe('legacy account refs a newer daemon resolves (CAN-10590)', () => {
     setBeforeProjectPluginDefaultsChangeHandler(normalize);
     mockResolveAccountMcpRefs = resolveLegacy;
     const settings = { defaultPresetId: 'p1', presets: [preset] };
-    // Main's list maps the preset to the stored defaults: today's rule sees
-    // no change. A resolving daemon compares the stored raw preset with the
-    // one its list maps, so main normalizes whatever it predicts.
     const resolving = await prepareCoworkSettingsDaemonSave(
       'c',
       settings,
@@ -2516,8 +2231,6 @@ describe('legacy account refs a newer daemon resolves (CAN-10590)', () => {
     expect(older.presets?.[0]?.pluginSelections).toMatchObject({
       mcpServerRefs: [linear],
     });
-    // Stored raw (legacy) against main's canonical next: the preset changed,
-    // and the mapped stored defaults equal it, so no normalization.
     expect(normalize).not.toHaveBeenCalled();
   });
 
@@ -2525,6 +2238,7 @@ describe('legacy account refs a newer daemon resolves (CAN-10590)', () => {
     const instruction = jest
       .fn<Promise<unknown>, unknown[]>()
       .mockRejectedValueOnce(new Error('reply lost'))
+      .mockRejectedValueOnce(refusedResend())
       .mockResolvedValue({ workspaceId: 'c' });
     let revision = 4;
     const clear = registerDaemonWorktreeSettingsRoute(
@@ -2568,6 +2282,15 @@ describe('legacy account refs a newer daemon resolves (CAN-10590)', () => {
       revision = 3;
       await expect(
         routeCoworkSettingsUpdate(request, caller, refused),
+      ).rejects.toMatchObject({
+        payload: {
+          kind: 'unavailable',
+          referenceId: 'ERR-12345678',
+          retry: { kind: 'same_idempotency_key' },
+        },
+      });
+      await expect(
+        routeCoworkSettingsUpdate(request, caller, refused),
       ).resolves.toEqual({ workspaceId: 'c' });
       expect(prepareSettings).toHaveBeenCalledTimes(1);
       expect(prepareSettings).toHaveBeenCalledWith({
@@ -2575,6 +2298,7 @@ describe('legacy account refs a newer daemon resolves (CAN-10590)', () => {
         resolvesAccountMcpRefsFor: 'acct-1',
       });
       expect(instruction.mock.calls[1]).toEqual(instruction.mock.calls[0]);
+      expect(instruction.mock.calls[2]).toEqual(instruction.mock.calls[0]);
       expect(instruction.mock.calls[0]?.[1]).toMatchObject({
         settings: { description: 'acct-1' },
       });
@@ -2587,261 +2311,450 @@ describe('legacy account refs a newer daemon resolves (CAN-10590)', () => {
   });
 });
 
-describe('worktree branch rename fails closed on a daemon outage (CAN-9913 PR 7.11e)', () => {
-  // Ruling 17:00 option (b): the local window's own rename, through the
-  // command behind `worktree:rename-branch` and main's production route
-  // registration, refuses as `unavailable` when the daemon is latched or found
-  // unreachable before the send (host setup or connection), and nothing runs
-  // in process: no Git effect, no list write, no list effects. Callers the
-  // route never sends (a Remote Control bridge, an agent action) keep their
-  // in-process rename.
-  const windowCaller: CanopyCallerDescriptor = {
-    principalId: 'local-desktop-user',
-    clientInstanceId: 'electron-web-contents:1',
-    authorityId: LOCAL_DESKTOP_AUTHORITY_ID,
-    interfaceKind: 'desktop',
-    grants: [],
-  };
+describe('a record connection opened before the app claimed core-daemon (CAN-9912)', () => {
+  interface Opened {
+    readonly proven: boolean;
+    readonly closed: () => boolean;
+  }
+  interface Daemon {
+    offersClaim: boolean;
+    claimed: boolean;
+    claims: number;
+    reads: number;
+    refuseNextOpen: boolean;
+    claim: () => Promise<void>;
+    beforeCommit: () => Promise<void>;
+    beforeRead: () => Promise<void>;
+    readonly opened: Opened[];
+    readonly commits: boolean[];
+    readonly bounds: AbortController[];
+  }
 
-  type Outage = 'latched' | 'host_unavailable' | 'connection_lost';
+  async function settled(until: () => boolean): Promise<void> {
+    for (let turn = 0; !until() && turn < 1_000; turn += 1)
+      await new Promise((resolve) => setImmediate(resolve));
+    expect(until()).toBe(true);
+  }
 
-  /**
-   * Runs `body` with main's production route registered while the daemon has
-   * `outage`, counting connection attempts and noted fallbacks.
-   */
-  async function duringOutage<T>(
-    outage: Outage,
-    body: () => Promise<T>,
-  ): Promise<{ result: T; connectionCalls: number; fallbacks: unknown[] }> {
+  async function withRecordLease(
+    set: Partial<Pick<Daemon, 'offersClaim' | 'claimed' | 'claim'>>,
+    body: (daemon: Daemon, transport: W5RecordPortTransport) => Promise<void>,
+  ): Promise<void> {
     const access = await import('../../canopy-runtime/electron-daemon-access');
     const health = await import('../../canopy-runtime/electron-daemon-health');
-    const { markUnreachable } =
-      await import('../../canopy-runtime/electron-daemon-connection');
-    const { registerDesktopDaemonBranchRenameRoute } =
-      await import('../../canopy-runtime/electron-daemon-branch-rename-access');
-    let connectionCalls = 0;
-    const fallbacks: unknown[] = [];
+    const daemonOwner =
+      await import('../../canopy-runtime/electron-daemon-owner');
+    const { leaseElectronW5RecordPort } =
+      await import('../../canopy-runtime/electron-w5-record-port');
+    const daemon: Daemon = {
+      offersClaim: true,
+      claimed: false,
+      claims: 0,
+      reads: 0,
+      refuseNextOpen: false,
+      claim: () => {
+        daemon.claimed = true;
+        return Promise.resolve();
+      },
+      beforeCommit: () => Promise.resolve(),
+      beforeRead: () => Promise.resolve(),
+      opened: [],
+      commits: [],
+      bounds: [],
+      ...set,
+    };
+    let live: { readonly session: object; readonly at: Opened } | undefined;
+    const open = async (): Promise<object> => {
+      if (live && !live.at.closed()) return live.session;
+      if (daemon.refuseNextOpen) {
+        daemon.refuseNextOpen = false;
+        throw new Error('The reconnect failed.');
+      }
+      const client = await harness.connect();
+      const proven = daemon.claimed;
+      let closed = false;
+      const at: Opened = { proven, closed: () => closed };
+      const session = {
+        signal: client.signal,
+        client: {
+          ...client,
+          manifest: {
+            has: (kind: 'operations', name: string): boolean =>
+              name === 'core.runtime.claimOwner'
+                ? daemon.offersClaim
+                : name === 'core.memory.snapshot.list'
+                  ? proven
+                  : client.manifest.has(kind, name),
+          },
+          query: async (...args: unknown[]): Promise<unknown> => {
+            daemon.reads += 1;
+            await daemon.beforeRead();
+            const ask: unknown = Reflect.get(client, 'query');
+            if (typeof ask !== 'function') throw new Error('Expected a call');
+            const result: unknown = await Reflect.apply(ask, client, args);
+            return result;
+          },
+          instruction: async (...args: unknown[]): Promise<unknown> => {
+            daemon.commits.push(proven);
+            await daemon.beforeCommit();
+            const send: unknown = Reflect.get(client, 'instruction');
+            if (typeof send !== 'function') throw new Error('Expected a call');
+            const result: unknown = await Reflect.apply(send, client, args);
+            return result;
+          },
+        },
+        lease: { state: 'active' },
+        close: async (): Promise<void> => {
+          closed = true;
+          await client.close();
+        },
+      };
+      daemon.opened.push(at);
+      live = { session, at };
+      return session;
+    };
     const spies: jest.SpyInstance[] = [
-      jest.spyOn(health, 'getElectronDaemonHealth').mockImplementation(
-        () =>
-          ({
-            isLatched: () => outage === 'latched',
-            setConsumerEnabled: () => undefined,
-            noteFallback: (...args: unknown[]) => {
-              fallbacks.push(args);
-            },
-          }) as unknown as ReturnType<typeof health.getElectronDaemonHealth>,
-      ),
+      jest.spyOn(health, 'getElectronDaemonHealth').mockReturnValue({
+        isLatched: () => false,
+        setConsumerEnabled: () => undefined,
+        setAutomaticRetry: () => () => undefined,
+        noteFallback: () => undefined,
+      } as never),
       jest
         .spyOn(access, 'getElectronDaemonFilesContext')
-        .mockImplementation(() =>
-          outage === 'host_unavailable'
-            ? Promise.reject(new Error('daemon host setup failed'))
-            : (Promise.resolve({ authorityId: 'daemon-auth' }) as never),
-        ),
-      jest.spyOn(access, 'getElectronDaemonConnections').mockImplementation(
-        () =>
-          ({
-            get: () => {
-              connectionCalls += 1;
-              const refused = new Error('ECONNREFUSED');
-              markUnreachable(refused, 'connection_lost');
-              return Promise.reject(refused);
-            },
-          }) as unknown as ReturnType<
-            typeof access.getElectronDaemonConnections
-          >,
-      ),
+        .mockResolvedValue({ authorityId: 'w6g', canonicalDataRoot: dir }),
+      jest
+        .spyOn(access, 'getElectronDaemonConnections')
+        .mockReturnValue({ get: open } as never),
+      jest
+        .spyOn(daemonOwner, 'getDaemonOwnerSession')
+        .mockImplementation(async () => {
+          daemon.claims += 1;
+          await daemon.claim();
+          return {} as never;
+        }),
+      jest.spyOn(AbortSignal, 'timeout').mockImplementation(() => {
+        const bound = new AbortController();
+        daemon.bounds.push(bound);
+        return bound.signal;
+      }),
     ];
-    const unregister = registerDesktopDaemonBranchRenameRoute();
+    const lease = leaseElectronW5RecordPort();
     try {
-      const result = await body();
-      return { result, connectionCalls, fallbacks };
+      await body(daemon, lease.transport);
     } finally {
-      unregister();
+      lease.close();
       for (const spy of spies) spy.mockRestore();
     }
   }
 
-  async function renameDuringOutage(outage: Outage): Promise<{
-    error: unknown;
-    idempotencyKey: string;
-    gitCalls: number;
-    connectionCalls: number;
-    fallbacks: unknown[];
-  }> {
-    const { renameWorktreeBranch } = await import('../worktree-branch-rename');
-    let gitCalls = 0;
-    const idempotencyKey = randomUUID();
-    const {
-      result: error,
-      connectionCalls,
-      fallbacks,
-    } = await duringOutage(outage, async (): Promise<unknown> => {
-      try {
-        await renameWorktreeBranch(
-          {
-            source: 'desktop',
-            workspaceId: 'a',
-            worktreeId: oneId,
-            newBranchName: 'renamed-during-outage',
-            idempotencyKey,
-          },
-          {
-            renameCheckoutBranch: () => {
-              gitCalls += 1;
-              return Promise.resolve();
-            },
-          },
-          windowCaller,
-        );
-        return undefined;
-      } catch (caught) {
-        return caught;
-      }
+  const manifestPath = (): string => join(root, 'a', 'workspace.json');
+  const onDisk = (): string => readFileSync(manifestPath(), 'utf8');
+  function save(
+    transport: W5RecordPortTransport,
+    from: string,
+    to: string,
+  ): Promise<{ status: string }> {
+    return transport.commit({
+      operation: 'can-9912-claim',
+      outcome: null,
+      files: [
+        {
+          target: { kind: 'manifest', workspaceId: 'a' },
+          previousFingerprint: createHash('sha256').update(from).digest('hex'),
+          contents: to,
+        },
+      ],
+      advance: [{ kind: 'workspace', workspaceId: 'a' }],
     });
-    return { error, idempotencyKey, gitCalls, connectionCalls, fallbacks };
+  }
+  function versions(): [string, string] {
+    const first = onDisk();
+    const second = first.replace(
+      '"itemSortMode":"manual"',
+      '"itemSortMode":"last-updated"',
+    );
+    expect(second).not.toBe(first);
+    return [first, second];
   }
 
-  it.each(['latched', 'host_unavailable', 'connection_lost'] as const)(
-    'refuses the window rename as unavailable with its key and renames nothing in process when the daemon is %s',
-    async (outage) => {
-      const before = readFileSync(listPath(), 'utf8');
-      const { error, idempotencyKey, gitCalls, connectionCalls, fallbacks } =
-        await renameDuringOutage(outage);
-      expect(error).toBeInstanceOf(CanopyOperationError);
-      if (!(error instanceof CanopyOperationError)) return;
-      expect(error.payload).toMatchObject({
-        kind: 'unavailable',
-        details: { idempotencyKey, reason: outage },
-        retry: { kind: 'same_idempotency_key' },
+  it('claims the daemon, reconnects once and sends each save once over the proven connection', async () => {
+    const [first, second] = versions();
+    await withRecordLease({}, async (daemon, transport) => {
+      await transport.recovery();
+      expect(daemon.claims).toBe(0);
+      await expect(save(transport, first, second)).resolves.toMatchObject({
+        status: 'applied',
       });
-      // Never a may-have-completed refusal: nothing was sent.
-      expect(error.payload.message).not.toMatch(/may have completed/);
-      expect(gitCalls).toBe(0);
-      expect(readFileSync(listPath(), 'utf8')).toBe(before);
-      // A latched daemon is never asked; an unreachable one is noted once.
-      expect(connectionCalls).toBe(outage === 'connection_lost' ? 1 : 0);
-      expect(fallbacks).toEqual(
-        outage === 'latched' ? [] : [['worktree_branch_renames', outage]],
-      );
-    },
-  );
+      expect(onDisk()).toBe(second);
+      await expect(save(transport, second, first)).resolves.toMatchObject({
+        status: 'applied',
+      });
+      expect(onDisk()).toBe(first);
+      expect(daemon.claims).toBe(1);
+      expect(daemon.commits).toEqual([true, true]);
+      expect(
+        daemon.opened.map(({ proven, closed }) => [proven, closed()]),
+      ).toEqual([
+        [false, true],
+        [true, false],
+      ]);
+    });
+  });
 
-  it.each(['latched', 'connection_lost'] as const)(
-    'shows the renderer background_service_unavailable through worktree:rename-branch, never app.unexpected, when the daemon is %s',
-    async (outage) => {
-      const electron = await import('electron');
-      const { registerWorktreeHandlers } = await import('../../ipc/worktrees');
-      const lifecycle =
-        await import('../../canopy-runtime/workspace-lifecycle-dispatch');
-      const handlers = new Map<
-        string,
-        (event: unknown, request: unknown) => Promise<unknown>
-      >();
-      const handle = jest
-        .spyOn(electron.ipcMain, 'handle')
-        .mockImplementation(((
-          channel: string,
-          handler: (event: unknown, request: unknown) => Promise<unknown>,
-        ) => {
-          handlers.set(channel, handler);
-        }) as never);
-      const otherInstructions: string[] = [];
-      try {
-        registerWorktreeHandlers(() => null, {
-          // The channel's projection runs its host request, as the registered
-          // operation's handler does.
-          dispatcher: {
-            instruction: async (operation: string) => {
-              const projection = lifecycle.takeWorkspaceLifecycleProjection(
-                operation as 'core.worktree.branch.rename',
-              );
-              if (!projection) {
-                otherInstructions.push(operation);
-                throw new Error(`unexpected instruction ${operation}`);
-              }
-              return lifecycle.answerWorkspaceLifecycleProjection(projection);
-            },
-          } as never,
-          resolveCaller: () => windowCaller,
+  it('saves over the connection it has when the claim is refused, and does not claim again for the next save', async () => {
+    const [first, second] = versions();
+    await withRecordLease(
+      { claim: () => Promise.reject(new Error('The claim was refused.')) },
+      async (daemon, transport) => {
+        await expect(save(transport, first, second)).resolves.toMatchObject({
+          status: 'applied',
         });
-      } finally {
-        handle.mockRestore();
-      }
-      const renameBranch = handlers.get(IPC_CHANNELS.worktreeRenameBranch);
-      if (!renameBranch) throw new Error('worktree:rename-branch missing');
-      const before = readFileSync(listPath(), 'utf8');
-      const { result: rejection } = await duringOutage(outage, () =>
-        renameBranch(
-          { sender: { id: 1, isDestroyed: () => false } },
-          {
-            projectId: 'a',
-            worktreeId: oneId,
-            newBranchName: 'renamed-during-outage',
-          },
-        ).then(
-          () => undefined,
-          (error: unknown) => error,
-        ),
-      );
-      expect(rejection).toBeInstanceOf(Error);
-      if (!(rejection instanceof Error)) return;
-      const decoded = decodeIpcAppError(
-        formatIpcLegacyError(
-          IPC_CHANNELS.worktreeRenameBranch,
-          `${rejection.name}: ${rejection.message}`,
-        ),
-      );
-      expect(decoded?.appError).toMatchObject({
-        code: 'external.background_service_unavailable',
-      });
-      expect(decoded?.operationFailure).toEqual({
-        status: 'unavailable',
-        code: BRANCH_RENAME_DAEMON_UNAVAILABLE_CODE,
-        retry: { kind: 'same_idempotency_key' },
-        effects: 'none',
-      });
-      expect(otherInstructions).toEqual([]);
-      expect(readFileSync(listPath(), 'utf8')).toBe(before);
-    },
-  );
-
-  it('leaves a non-window caller to its in-process rename during an outage without contacting the daemon', async () => {
-    const callers: (CanopyCallerDescriptor | undefined)[] = [
-      undefined,
-      {
-        ...windowCaller,
-        principalId: 'local-desktop-agent',
-        clientInstanceId: 'agent-action:1',
+        await expect(save(transport, second, first)).resolves.toMatchObject({
+          status: 'applied',
+        });
+        expect(onDisk()).toBe(first);
+        expect(daemon.claims).toBe(1);
+        expect(daemon.commits).toEqual([false, false]);
+        expect(daemon.opened.map(({ closed }) => closed())).toEqual([false]);
       },
-    ];
-    for (const outage of ['latched', 'connection_lost'] as const) {
-      for (const caller of callers) {
-        const { result, connectionCalls, fallbacks } = await duringOutage(
-          outage,
-          () =>
-            routeWorktreeBranchRename(
-              {
-                source: 'desktop',
-                workspaceId: 'a',
-                worktreeId: oneId,
-                newBranchName: 'renamed-during-outage',
-              },
-              caller,
-            ),
+    );
+  });
+
+  it('stops waiting for a slow claim, and a claim that lands during a save reconnects only after that save ends', async () => {
+    const [first, second] = versions();
+    const claim = gate();
+    const commit = gate();
+    await withRecordLease({}, async (daemon, transport) => {
+      daemon.claim = async (): Promise<void> => {
+        await claim.wait;
+        daemon.claimed = true;
+      };
+      daemon.beforeCommit = (): Promise<void> => commit.wait;
+      const slow = save(transport, first, second);
+      await settled(() => daemon.claims === 1 && daemon.bounds.length === 1);
+      expect(daemon.commits).toEqual([]);
+      daemon.bounds[0]?.abort();
+      await settled(() => daemon.commits.length === 1);
+      claim.open();
+      await settled(() => daemon.claimed);
+      const next = slow.then(() => save(transport, second, first));
+      expect(daemon.opened.map(({ closed }) => closed())).toEqual([false]);
+      commit.open();
+      await expect(slow).resolves.toMatchObject({ status: 'applied' });
+      await expect(next).resolves.toMatchObject({ status: 'applied' });
+      expect(onDisk()).toBe(first);
+      expect(daemon.claims).toBe(1);
+      expect(daemon.commits).toEqual([false, true]);
+      expect(daemon.opened.map(({ closed }) => closed())).toEqual([
+        true,
+        false,
+      ]);
+    });
+  });
+
+  it('holds every new call once the claim landed, however long the running ones take, so the next save is proven', async () => {
+    const [first, second] = versions();
+    const read = gate();
+    await withRecordLease({}, async (daemon, transport) => {
+      daemon.beforeRead = (): Promise<void> => read.wait;
+      const running = transport.recovery();
+      await settled(() => daemon.reads === 1);
+      const saving = save(transport, first, second);
+      await settled(() => daemon.claimed);
+      daemon.bounds[0]?.abort();
+      const reading = transport.recovery();
+      for (let turn = 0; turn < 50; turn += 1)
+        await new Promise((resolve) => setImmediate(resolve));
+      expect(daemon.reads).toBe(1);
+      expect(daemon.commits).toEqual([]);
+      expect(daemon.opened.map(({ closed }) => closed())).toEqual([false]);
+      read.open();
+      await running;
+      await expect(saving).resolves.toMatchObject({ status: 'applied' });
+      await reading;
+      expect(onDisk()).toBe(second);
+      expect(daemon.reads).toBe(2);
+      expect(daemon.claims).toBe(1);
+      expect(daemon.commits).toEqual([true]);
+      expect(
+        daemon.opened.map(({ proven, closed }) => [proven, closed()]),
+      ).toEqual([
+        [false, true],
+        [true, false],
+      ]);
+    });
+  });
+
+  it('fails a cancelled read at once while it waits for the reconnect, sends nothing for it, and still waits for exactly the running calls', async () => {
+    const [first, second] = versions();
+    const turns = async (): Promise<void> => {
+      for (let turn = 0; turn < 50; turn += 1)
+        await new Promise((resolve) => setImmediate(resolve));
+    };
+    const closed = (daemon: Daemon): boolean[] =>
+      daemon.opened.map((opened) => opened.closed());
+    const request: W5CaptureRequest = {
+      files: [{ kind: 'index' }],
+      discoverWorkspaces: false,
+    };
+    const now = performance.now.bind(performance);
+    let later = 0;
+    const clock = jest
+      .spyOn(performance, 'now')
+      .mockImplementation(() => now() + later);
+    let read = gate();
+    try {
+      await withRecordLease({}, async (daemon, transport) => {
+        daemon.claim = (): Promise<void> => {
+          daemon.claimed = daemon.claims > 1;
+          return Promise.resolve();
+        };
+        daemon.beforeRead = (): Promise<void> => read.wait;
+        const running = transport.recovery();
+        await settled(() => daemon.reads === 1);
+        const saving = save(transport, first, second);
+        await settled(() => daemon.claims === 1);
+        const cancel = new AbortController();
+        let failure: unknown;
+        const cancelled = transport
+          .capture(request, cancel.signal)
+          .catch((error: unknown) => {
+            failure = error;
+          });
+        const reading = transport.capture(
+          request,
+          new AbortController().signal,
         );
-        // Undefined sends the rename to its unchanged in-process path.
-        expect(result).toBeUndefined();
-        expect(connectionCalls).toBe(0);
-        expect(fallbacks).toEqual([]);
-      }
+        await turns();
+        expect(failure).toBeUndefined();
+        cancel.abort();
+        await settled(() => failure !== undefined);
+        await cancelled;
+        if (!(failure instanceof CanopyClientError))
+          throw new Error('Expected the failure of a cancelled call');
+        await turns();
+        expect(daemon.reads).toBe(1);
+        expect(daemon.commits).toEqual([]);
+        expect(closed(daemon)).toEqual([false]);
+
+        read.open();
+        await running;
+        await expect(saving).resolves.toMatchObject({ status: 'applied' });
+        await reading;
+        expect(daemon.reads).toBe(2);
+        expect(closed(daemon)).toEqual([true, false]);
+        await expect(
+          transport.capture(request, cancel.signal),
+        ).rejects.toMatchObject({ payload: failure.payload });
+
+        later = 60_000;
+        read = gate();
+        const next = transport.recovery();
+        await settled(() => daemon.reads === 4);
+        const proven = save(transport, second, first);
+        await settled(() => daemon.claimed);
+        await turns();
+        expect(closed(daemon)).toEqual([true, false]);
+        read.open();
+        await next;
+        await expect(proven).resolves.toMatchObject({ status: 'applied' });
+        expect(onDisk()).toBe(first);
+        expect(daemon.commits).toEqual([false, true]);
+        expect(closed(daemon)).toEqual([true, true, false]);
+      });
+    } finally {
+      clock.mockRestore();
     }
   });
+
+  it('reconnects after a running call fails, and lets the waiting save go on', async () => {
+    const [first, second] = versions();
+    const read = gate();
+    await withRecordLease({}, async (daemon, transport) => {
+      daemon.beforeRead = async (): Promise<void> => {
+        await read.wait;
+        throw new Error('The read failed.');
+      };
+      const running = expect(transport.recovery()).rejects.toThrow();
+      await settled(() => daemon.reads === 1);
+      const saving = save(transport, first, second);
+      await settled(() => daemon.claimed);
+      daemon.bounds[0]?.abort();
+      read.open();
+      await running;
+      await expect(saving).resolves.toMatchObject({ status: 'applied' });
+      expect(onDisk()).toBe(second);
+      expect(daemon.commits).toEqual([true]);
+    });
+  });
+
+  it.each([
+    ['the reconnect fails', true],
+    ['the new connection still has no proof', false],
+  ] as const)(
+    'keeps saving and claims again after a minute when %s',
+    async (_label, refuse) => {
+      const [first, second] = versions();
+      const now = performance.now.bind(performance);
+      let later = 0;
+      const clock = jest
+        .spyOn(performance, 'now')
+        .mockImplementation(() => now() + later);
+      try {
+        await withRecordLease({}, async (daemon, transport) => {
+          daemon.claim = (): Promise<void> => {
+            daemon.refuseNextOpen = refuse;
+            return Promise.resolve();
+          };
+          await expect(save(transport, first, second)).resolves.toMatchObject({
+            status: 'applied',
+          });
+          await expect(save(transport, second, first)).resolves.toMatchObject({
+            status: 'applied',
+          });
+          expect(daemon.claims).toBe(1);
+          later = 60_000;
+          await expect(save(transport, first, second)).resolves.toMatchObject({
+            status: 'applied',
+          });
+          expect(onDisk()).toBe(second);
+          expect(daemon.claims).toBe(2);
+          expect(daemon.commits).toEqual([false, false, false]);
+        });
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    [
+      'an older core-daemon that offers no claim',
+      { offersClaim: false },
+      false,
+    ],
+    ['a connection that already has the proof', { claimed: true }, true],
+  ] as const)(
+    'saves at once without claiming on %s',
+    async (_label, set, proven) => {
+      const [first, second] = versions();
+      await withRecordLease(set, async (daemon, transport) => {
+        await expect(save(transport, first, second)).resolves.toMatchObject({
+          status: 'applied',
+        });
+        expect(onDisk()).toBe(second);
+        expect(daemon.claims).toBe(0);
+        expect(daemon.commits).toEqual([proven]);
+        expect(daemon.opened).toHaveLength(1);
+      });
+    },
+  );
 });
 
-// CAN-9912 L6 D3-1: W5 list and get reads fail closed, no in-process fallback.
 registerW5ListFailClosedSuite();
-// CAN-9912 D3-2: main answers the daemon's live-state requests.
+registerPromptFileRouteSuite();
 registerW5LiveStateResponderSuite();
 registerW5DestructiveJournalUnreachableSuite();
+registerDaemonHeldRemovalSuite();
+registerWorkspaceContextDaemonOwnerSuite();

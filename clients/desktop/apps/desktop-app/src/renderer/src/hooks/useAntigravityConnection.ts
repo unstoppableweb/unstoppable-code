@@ -28,32 +28,19 @@ interface ConnectionAttempt {
 
 export interface AntigravityConnection {
   readonly signInUnknown: boolean;
-  /** The runtime accepted a Google session. */
   readonly connected: boolean;
-  /** The person turned the connection off in this app. */
   readonly disconnected: boolean;
-  /** The setting is still being read. */
   readonly loading: boolean;
   readonly busy: boolean;
   readonly error: InlineFailure | null;
-  /** A failed model refresh while the account is still connected. */
   readonly refreshWarning: InlineFailure | null;
-  /** The terminal sign-in is open. */
   readonly signIn: boolean;
-  /** Check the current Google session before opening the terminal. */
   readonly setSignIn: (open: boolean) => void;
-  /** Read the model list again, as after a sign-in. */
   readonly refresh: (connectIfRequired?: boolean) => Promise<void>;
   readonly changeConnection: (disconnect: boolean) => Promise<void>;
-  /** Read the connection setting again, after its first read failed. */
   readonly recheck: () => void;
 }
 
-/**
- * Antigravity's connection through a Google subscription: whether its models
- * are there, whether the person turned it off, and the actions that change
- * it. Settings' row and first run's agents step both draw it.
- */
 export function useAntigravityConnection(
   initialDisconnected?: boolean,
 ): AntigravityConnection {
@@ -89,7 +76,6 @@ export function useAntigravityConnection(
     });
     return (): void => {
       attempt.current = null;
-      // Settings can hide this row with Activity and later reuse its state.
       setBusy(false);
       unsubscribe();
     };
@@ -105,7 +91,6 @@ export function useAntigravityConnection(
     );
     if (signInState === 'connected') setSignIn(false);
   }, [signInState, discovery]);
-  // Bumped by recheck, to run the setting's read again.
   const [readRound, setReadRound] = useState(0);
   useEffect(() => {
     let current = true;
@@ -120,7 +105,6 @@ export function useAntigravityConnection(
       disconnectedRef.current =
         preferences.googleSubscriptionDisconnected === true;
       if (disconnectedRef.current) {
-        // Other preference saves repeat the old value while Reconnect is saving.
         if (!wasDisconnected && attempt.current?.connectId) {
           attempt.current = null;
           setBusy(false);
@@ -179,8 +163,6 @@ export function useAntigravityConnection(
     );
     if (current !== attempt.current || (probe && disconnectedRef.current))
       return;
-    // A disconnect or a newer probe in another window can publish while
-    // this request waits for the paired host's setup facts.
     const catalog = useModelCatalogStore.getState();
     let snapshot = reply;
     if (catalog.snapshot && catalog.snapshot !== before)
@@ -237,8 +219,6 @@ export function useAntigravityConnection(
     }
   };
   const connected = signInState === 'connected';
-  // Moving between provider groups remounts the row. The discovery result
-  // belongs to the catalog and still applies in the new group.
   const refreshWarning =
     connected &&
     !disconnected &&

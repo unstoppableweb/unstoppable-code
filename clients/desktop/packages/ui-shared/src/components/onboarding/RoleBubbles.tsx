@@ -1,38 +1,3 @@
-// The choice as bubbles that float in the panel. Each
-// bubble is a soft body in a small physics simulation: the bubbles pull
-// toward the middle, drift a little, and push each other apart. Two bubbles
-// never overlap: pressed together, or against an edge, they squash. Each
-// bubble has a soft outline of its own: it goes flat only where it is
-// pressed, keeps its area by swelling everywhere else, and wobbles like
-// jelly when the pressure changes. The controls laid over the block (the
-// buttons under it, a field) are solid too: a bubble squashes against them
-// and goes around.
-// The picked bubble grows and is pulled to the middle, and the others make
-// room. A bubble under the pointer slows down, and it can be dragged, pushed
-// into the others, and thrown. Behind them is a grid of small dots that the
-// bubbles displace: the dots gather in a denser ring around each bubble and
-// follow it as it moves. The controls over the block push the dots aside in
-// the same way.
-//
-// Intentional deviation from `docs/design/motion.md`, on this surface only:
-// the bubbles keep drifting while the step is open, which the "continuous
-// motion only for a genuinely active process" rule forbids. It is the point
-// of the layout, so it is here to be judged, not hidden. A step may make the
-// drift livelier and add a slow entrance, the bubbles growing out of the
-// middle over a few seconds (`tuning`); both stay inside this exception. What
-// still holds:
-//
-// - Only `translate`, `scale`, the bubble's own size and its outline's path
-//   change, written straight to the elements (and, while the entrance runs,
-//   the labels' `opacity` and `scale`), and the dots are one canvas; React
-//   does not render per frame.
-// - Under reduced motion nothing moves: the bubbles are placed at rest, with
-//   no entrance, and a pick resizes and rearranges them at once.
-// - The loop stops with the page (it runs on animation frames).
-// - Hover is instant, and press is the shared button press.
-//
-// The bubbles are a radiogroup with one tab stop; arrow keys move and choose
-// in reading order, since the positions on screen change.
 import {
   useEffect,
   useLayoutEffect,
@@ -44,37 +9,14 @@ import {
 } from 'react';
 import { CONTROL_PRESS_CLASS, useRadioGrid } from './radio-grid';
 
-/**
- * The picked bubble: the contrast fill, dark in light mode and white in dark
- * mode, with the page's base color as its ink. It is the pairing the search
- * field's active button already uses. It is raised above its neighbors, so
- * it casts a shadow; the surface shadow tokens are box shadows and cannot
- * follow a soft outline, so this one is the largest drop shadow of the
- * scale that reads well here. It has no hover of its own: it already stands
- * out.
- */
 const PICKED_SHAPE_CLASS = 'fg-primary drop-shadow-xl';
-/**
- * The resting bubble's fill and its hover. The outline is an SVG path, so
- * the background tokens are taken as its ink.
- */
 const RESTING_SHAPE_CLASS =
   '[color:var(--bg-subtle)] group-hover/bubble:[color:var(--bg-muted)]';
 const PICKED_INK_CLASS = '[color:var(--bg-base)]';
 const STEP = 1 / 120;
-/** Pointer travel that turns a press into a drag. */
 const DRAG_SLOP = 4;
-/**
- * The air between a bubble and the block's edges, so a bubble at an edge
- * clears the dialog's own edge and the seam's hairline instead of covering
- * them.
- */
 const EDGE = 2;
-/** The air left between two bubbles pressed together. */
 const SKIN = 2;
-// The soft outline. Each bubble's edge is `RIM` points around its center,
-// each a distance from it (as a share of the radius) that moves on a spring
-// toward where the contacts allow it to be.
 const RIM = 48;
 const RIM_COS = Array.from({ length: RIM }, (_, at) =>
   Math.cos((at / RIM) * Math.PI * 2),
@@ -82,78 +24,39 @@ const RIM_COS = Array.from({ length: RIM }, (_, at) =>
 const RIM_SIN = Array.from({ length: RIM }, (_, at) =>
   Math.sin((at / RIM) * Math.PI * 2),
 );
-/** The air between a control's edge and the nearest dot, and its reach. */
 const DOT_CONTROL_REACH = 12;
 const DOT_CONTROL_CLEARANCE = 3;
 
-/**
- * The numbers the bubbles' feel comes from, read every step. The values
- * were tuned by hand in the onboarding mock.
- *
- * The soft bodies: two bubbles start to push on each other `cushion` apart,
- * so resting neighbors keep that much air between them. Pushed closer they
- * resist like a spring and may sink into each other, up to `maxSquash` of
- * their radii; the outline turns that depth into a flat front, so what is
- * seen is two shapes pressed together, never one over another.
- */
 export interface BubbleTuning {
-  /** Share of the block the resting bubbles cover; sets their size. */
   fill: number;
-  /** How much bigger the picked bubble is. */
   pickedScale: number;
-  /** How fast a bubble grows or shrinks to its size. */
   growSpeed: number;
-  /** The pull toward the middle, for a resting bubble and the picked one. */
   pull: number;
   pickedPull: number;
-  /** The idle wander of each bubble, and the slow turn of the group. */
   drift: number;
   swirl: number;
-  /** How quickly any movement dies down. */
   friction: number;
-  /** Clear space resting bubbles keep between them. */
   cushion: number;
-  /** How hard two bubbles, or a bubble and an edge, push back per px. */
   stiffness: number;
-  /** How much of the speed across a contact it absorbs. */
   contactDamping: number;
-  /** How far two bubbles may sink into each other, as a share of radii. */
   maxSquash: number;
-  /** How far a bubble may sink into an edge, as a share of its radius. */
   maxEdgeSquash: number;
-  /** How fast the outline follows its contacts, and how soon it stops. */
   rimStiffness: number;
   rimDamping: number;
-  /** The pull between neighboring points, which carries a wobble around. */
   rimTension: number;
-  /** How far a squashed bubble may swell to keep its area. */
   maxSwell: number;
-  /** The pull of the pointer on a dragged bubble, and its damping. */
   holdStiffness: number;
   holdDamping: number;
-  /** The fastest a thrown bubble may leave the hand, px/s. */
   maxThrow: number;
-  /** The dot grid: its pitch, a dot's radius, and how far from a bubble's
-   * edge its dots are pushed aside, and the air kept next to the edge. */
   dotSpacing: number;
   dotRadius: number;
   dotReach: number;
   dotClearance: number;
-  /**
-   * The entrance: each bubble grows out of the middle over `entranceGrow`
-   * seconds, the next one starting `entranceStagger` seconds after it, and
-   * its label fades in once the bubble can hold it. While it runs the
-   * bubbles push each other apart gently, so they bloom instead of
-   * bursting. 0 places them at rest at once, as they always were.
-   */
   entranceGrow: number;
   entranceStagger: number;
 }
 
-/** The picker's own feel; a step may pass some of it changed (`tuning`). */
 export const DEFAULT_BUBBLE_TUNING: Readonly<BubbleTuning> = {
-  // 0.36 (was 0.29): the section is narrower in the 768px dialog, and at
-  // 0.29 the bubbles came to about 92px, which read small.
   fill: 0.36,
   pickedScale: 1.34,
   growSpeed: 11,
@@ -182,20 +85,14 @@ export const DEFAULT_BUBBLE_TUNING: Readonly<BubbleTuning> = {
   entranceStagger: 0,
 };
 
-/** Where the entrance's push between bubbles and its friction start. */
 const ENTRANCE_STIFFNESS = 40;
 const ENTRANCE_FRICTION = 6;
-/** The ring the bubbles start on, around the middle, in px. */
 const ENTRANCE_RING = 14;
-/** The smallest a bubble is drawn while it grows in. */
 const ENTRANCE_MIN_RADIUS = 2;
 
-/** How long a control that appears takes to become fully solid. */
 const OBSTACLE_RISE = 0.28;
-/** How long a control's own entrance on screen takes, for the dots. */
 const OBSTACLE_ENTRANCE = 0.3;
 
-/** The radius whose bubble weighs one; weight goes with area. */
 const UNIT_RADIUS = 54;
 
 interface Body {
@@ -203,40 +100,25 @@ interface Body {
   y: number;
   vx: number;
   vy: number;
-  /** This step's acceleration, summed from every force on the bubble. */
   ax: number;
   ay: number;
   radius: number;
   target: number;
-  /** Pulled by the pointer instead of the middle. */
   held: boolean;
-  /** Under the pointer: it slows down so it is easy to press. */
   hovered: boolean;
   holdX: number;
   holdY: number;
-  /** The outline: each point's distance from the center, in radii. */
   rim: number[];
   rimSpeed: number[];
-  /** How far the free part of the outline swells to keep the area. */
   swell: number;
 }
 
-/**
- * A control the bubbles must go around: a box with round corners, in the
- * block's own coordinates. It does not move.
- */
 interface Obstacle {
   readonly x: number;
   readonly y: number;
   readonly width: number;
   readonly height: number;
   readonly corner: number;
-  /**
-   * The world's time when the control appeared. A control that arrives
-   * while the bubbles are there rises from its bottom edge over
-   * `OBSTACLE_RISE` seconds, so it lifts the bubbles in its way instead of
-   * knocking them aside at once.
-   */
   readonly born: number;
 }
 
@@ -245,27 +127,18 @@ interface World {
   obstacles: Obstacle[];
   width: number;
   height: number;
-  /** The picked bubbles, by position: one for a single choice. */
   picked: ReadonlySet<number>;
   time: number;
-  /** The tuning the component was given (`RoleBubblesProps.tuning`). */
   base: Readonly<BubbleTuning>;
-  /**
-   * The tuning this step runs on: the base, with the entrance's softer push
-   * and stronger friction while it runs.
-   */
   tuning: Readonly<BubbleTuning>;
-  /** Seconds since the entrance began, or `null` when there is none. */
   entrance: number | null;
 }
 
-/** How long the whole entrance takes: the last bubble's start and growth. */
 function entranceLength(world: World): number {
   const { entranceGrow, entranceStagger } = world.base;
   return entranceGrow + entranceStagger * Math.max(world.bodies.length - 1, 0);
 }
 
-/** A smooth start and stop between 0 and 1. */
 function smoothstep(value: number): number {
   const at = clamp(value, 0, 1);
   return at * at * (3 - 2 * at);
@@ -293,13 +166,11 @@ function retarget(world: World): void {
   });
 }
 
-/** One over the bubble's weight: a bigger bubble is harder to move. */
 function lightness(body: Body): number {
   const scale = UNIT_RADIUS / Math.max(body.radius, 1);
   return scale * scale;
 }
 
-/** The springy push between two bubbles closer than their cushion. */
 function press(world: World, a: Body, b: Body): void {
   const { tuning } = world;
   const dx = b.x - a.x;
@@ -309,8 +180,6 @@ function press(world: World, a: Body, b: Body): void {
   if (depth <= 0) return;
   const nx = dx / distance;
   const ny = dy / distance;
-  // The damping works both ways, closing and parting, so a squashed pair
-  // eases apart instead of springing; it never pulls the two together.
   const closing = -((b.vx - a.vx) * nx + (b.vy - a.vy) * ny);
   const force = Math.max(
     tuning.stiffness * depth + tuning.contactDamping * closing,
@@ -324,7 +193,6 @@ function press(world: World, a: Body, b: Body): void {
   b.ay += ny * force * wb;
 }
 
-/** The same push from the block's edges, `EDGE` short of them. */
 function pressOnEdges(world: World, body: Body): void {
   const { tuning } = world;
   const left = body.radius + EDGE - body.x;
@@ -357,7 +225,6 @@ function pressOnEdges(world: World, body: Body): void {
   }
 }
 
-/** Two bubbles never sink deeper than `maxSquash`: past it they are solid. */
 function limit(world: World, a: Body, b: Body): void {
   const { tuning } = world;
   const dx = b.x - a.x;
@@ -376,14 +243,12 @@ function limit(world: World, a: Body, b: Body): void {
   b.y += ny * excess * (wb / total);
   const closing = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
   if (closing >= 0) return;
-  // Solid now: the two stop closing in, and keep their shared speed.
   a.vx += closing * (wa / total) * nx;
   a.vy += closing * (wa / total) * ny;
   b.vx -= closing * (wb / total) * nx;
   b.vy -= closing * (wb / total) * ny;
 }
 
-/** A bubble never sinks into an edge deeper than `maxEdgeSquash`. */
 function limitOnEdges(world: World, body: Body): void {
   const { tuning } = world;
   const low = body.radius * (1 - tuning.maxEdgeSquash) + EDGE;
@@ -403,19 +268,6 @@ function limitOnEdges(world: World, body: Body): void {
   }
 }
 
-/**
- * Where a bubble's center stands against an obstacle: how far it is from the
- * obstacle's surface, and the direction from the surface to it.
- */
-/**
- * How much of a control is there at `time`: it rises from its bottom.
- *
- * The bubbles meet it `solid`: it rises on a slow start, so a bubble in its
- * way is lifted and not knocked aside. The dots have no weight, so they
- * follow what is seen instead: the same quick, early rise the control's own
- * entrance has on screen (`FIELD_ENTER_CLASS` in the mock), or they would
- * trail the control by a visible moment.
- */
 function risenBox(
   obstacle: Obstacle,
   time: number,
@@ -439,7 +291,6 @@ function against(
   time: number,
 ): { distance: number; nx: number; ny: number } {
   const { top, height, corner } = risenBox(obstacle, time, 'solid');
-  // The nearest point of the box inside the round corners.
   const nearX = clamp(
     body.x,
     obstacle.x + corner,
@@ -449,7 +300,6 @@ function against(
   const dx = body.x - nearX;
   const dy = body.y - nearY;
   const length = Math.hypot(dx, dy);
-  // A center that got inside is sent out the top.
   if (length < 0.001) return { distance: -corner, nx: 0, ny: -1 };
   return {
     distance: length - corner,
@@ -458,7 +308,6 @@ function against(
   };
 }
 
-/** The same springy push from the controls in the block as from its edges. */
 function pressOnObstacles(world: World, body: Body): void {
   const { tuning } = world;
   for (const obstacle of world.obstacles) {
@@ -475,7 +324,6 @@ function pressOnObstacles(world: World, body: Body): void {
   }
 }
 
-/** A bubble never sinks into a control deeper than into an edge. */
 function limitOnObstacles(world: World, body: Body): void {
   const { tuning } = world;
   for (const obstacle of world.obstacles) {
@@ -492,7 +340,6 @@ function limitOnObstacles(world: World, body: Body): void {
   }
 }
 
-/** Advance the world by one fixed step. `drift` adds the slow wander. */
 function advance(world: World, drift: boolean): void {
   world.time += STEP;
   if (world.entrance !== null) {
@@ -502,8 +349,6 @@ function advance(world: World, drift: boolean): void {
       world.entrance = null;
       world.tuning = world.base;
     } else {
-      // The push between bubbles and the friction ease in to the picker's
-      // own over the whole entrance.
       const soft = smoothstep(world.entrance / length);
       world.tuning = {
         ...world.base,
@@ -516,7 +361,6 @@ function advance(world: World, drift: boolean): void {
     }
   }
   const { tuning } = world;
-  // Every step, so a change of size from the tuning panel applies at once.
   retarget(world);
   const centerX = world.width / 2;
   const centerY = world.height / 2;
@@ -528,7 +372,6 @@ function advance(world: World, drift: boolean): void {
         ? 1
         : (world.entrance - at * tuning.entranceStagger) /
           Math.max(tuning.entranceGrow, STEP);
-    // Entering, a bubble grows on its own slow curve, one after another.
     if (born < 1)
       body.radius = Math.max(
         ENTRANCE_MIN_RADIUS,
@@ -536,8 +379,6 @@ function advance(world: World, drift: boolean): void {
       );
     else body.radius += (body.target - body.radius) * grow;
     if (body.held) {
-      // The pointer pulls a dragged bubble like a spring, so the bubbles
-      // in its way push back on it instead of being run over.
       body.ax =
         (body.holdX - body.x) * tuning.holdStiffness -
         body.vx * tuning.holdDamping;
@@ -546,10 +387,7 @@ function advance(world: World, drift: boolean): void {
         body.vy * tuning.holdDamping;
       return;
     }
-    // The picked bubble is pulled to the middle harder, so it settles there.
     const pull = world.picked.has(at) ? tuning.pickedPull : tuning.pull;
-    // The drift: each bubble wanders on its own slow path, and the whole
-    // group turns slowly around the middle.
     const wander = drift ? tuning.drift : 0;
     const swirl = drift ? tuning.swirl : 0;
     const fromX = body.x - centerX;
@@ -596,21 +434,12 @@ function advance(world: World, drift: boolean): void {
   reshape(world);
 }
 
-/** A straight front the outline may not cross: an edge, a control, or a neighbor. */
 interface Front {
   readonly nx: number;
   readonly ny: number;
-  /** From the bubble's center to the front, in radii. */
   readonly distance: number;
 }
 
-/**
- * The fronts around a bubble. An edge is one. Between two bubbles the front
- * is the line where their circles would cross, moved back by half of `SKIN`
- * on each side: every point on it is as deep in one bubble as in the other,
- * so the two outlines meet along it and can never overlap, however much
- * either swells.
- */
 function frontsOf(world: World, a: Body): Front[] {
   const { tuning } = world;
   const radius = Math.max(a.radius, 1);
@@ -621,8 +450,6 @@ function frontsOf(world: World, a: Body): Front[] {
     { nx: 0, ny: 1, distance: (world.height - EDGE - a.y) / radius },
   ];
   for (const obstacle of world.obstacles) {
-    // The flat front that touches the control where it is nearest: the
-    // control is all on its far side, so the outline cannot cover it.
     const { distance, nx, ny } = against(obstacle, a, world.time);
     const front = (distance - EDGE) / radius;
     if (front > tuning.maxSwell + 0.1) continue;
@@ -638,7 +465,6 @@ function frontsOf(world: World, a: Body): Front[] {
         (2 * between) -
         SKIN / 2) /
       radius;
-    // Too far to matter, even fully swollen.
     if (distance > tuning.maxSwell + 0.1) continue;
     fronts.push({ nx: dx / between, ny: dy / between, distance });
   }
@@ -648,13 +474,6 @@ function frontsOf(world: World, a: Body): Front[] {
 const rimLimit: number[] = Array.from({ length: RIM }, () => 0);
 const rimGoal: number[] = Array.from({ length: RIM }, () => 0);
 
-/**
- * Move every bubble's outline one step. Each point heads for the bubble's
- * swollen radius, or for the nearest front in its direction if that is
- * closer, on a damped spring tied to its neighbors, so a change of pressure
- * runs around the outline as a wobble and dies out. A point never passes a
- * front. The swell is whatever keeps the outline's area that of the circle.
- */
 function reshape(world: World): void {
   const { tuning } = world;
   for (const body of world.bodies) {
@@ -672,7 +491,6 @@ function reshape(world: World): void {
       rimLimit[at] = limit;
       rimGoal[at] = Math.min(body.swell, limit);
     }
-    // Round the corner where a flat front meets the round part.
     for (let pass = 0; pass < 2; pass += 1) {
       let before = rimGoal[RIM - 1] ?? 1;
       const first = rimGoal[0] ?? 1;
@@ -690,7 +508,6 @@ function reshape(world: World): void {
       const goal = rimGoal[at] ?? 1;
       area += goal * goal;
     }
-    // The outline's area against the circle's, both in radii squared.
     const kept = area / RIM;
     body.swell = clamp(
       body.swell * clamp(Math.sqrt(1 / Math.max(kept, 0.01)), 0.985, 1.015),
@@ -721,7 +538,6 @@ function reshape(world: World): void {
   }
 }
 
-/** The outline as a closed, smooth SVG path in the bubble's own box. */
 function outlinePath(body: Body): string {
   const xs: number[] = [];
   const ys: number[] = [];
@@ -734,7 +550,6 @@ function outlinePath(body: Body): string {
   const y = (at: number): number => ys[(at + RIM) % RIM] ?? 0;
   let path = `M${x(0).toFixed(1)} ${y(0).toFixed(1)}`;
   for (let at = 0; at < RIM; at += 1) {
-    // A curve through every point, bending toward its neighbors.
     const c1x = x(at) + (x(at + 1) - x(at - 1)) / 6;
     const c1y = y(at) + (y(at + 1) - y(at - 1)) / 6;
     const c2x = x(at + 1) - (x(at + 2) - x(at)) / 6;
@@ -744,7 +559,6 @@ function outlinePath(body: Body): string {
   return `${path}Z`;
 }
 
-/** Where the outline's middle sits against the bubble's center, in px. */
 function outlineMiddle(body: Body): { x: number; y: number } {
   let x = 0;
   let y = 0;
@@ -759,12 +573,6 @@ function outlineMiddle(body: Body): { x: number; y: number } {
   return { x: x * scale, y: y * scale };
 }
 
-/**
- * Draw the dot grid as the bubbles displace it. Each bubble moves the dots
- * within `dotReach` of its edge outward, spreading the ones it covers evenly
- * over the ring around it, so the ring is denser than the open grid and no
- * dot is left under a bubble.
- */
 function drawDots(world: World, canvas: HTMLCanvasElement): void {
   const { tuning } = world;
   const context = canvas.getContext('2d');
@@ -773,17 +581,12 @@ function drawDots(world: World, canvas: HTMLCanvasElement): void {
   const height = canvas.height / ratio;
   context.setTransform(ratio, 0, 0, ratio, 0, 0);
   context.clearRect(0, 0, world.width, height);
-  // The canvas takes its ink from a text color token, so the dots follow
-  // the theme and the color mode.
   context.fillStyle = getComputedStyle(canvas).color;
   const discs = world.bodies.map((body) => ({
     x: body.x,
     y: body.y,
     radius: body.radius + tuning.dotClearance,
   }));
-  // The same margin on every side: the columns are centered at the grid's
-  // pitch, and the rows take that margin at the top and the bottom, with a
-  // pitch as close to the columns' as divides the height between them.
   const controls = world.obstacles.map((obstacle) => ({
     x: obstacle.x,
     width: obstacle.width,
@@ -810,8 +613,6 @@ function drawDots(world: World, canvas: HTMLCanvasElement): void {
         const distance = Math.hypot(dx, dy);
         const outer = disc.radius + tuning.dotReach;
         if (distance >= outer) continue;
-        // Area for area: the disc of radius `outer` maps onto the ring
-        // from the bubble's edge to `outer`.
         const moved = Math.sqrt(
           disc.radius * disc.radius +
             distance *
@@ -822,9 +623,6 @@ function drawDots(world: World, canvas: HTMLCanvasElement): void {
         x = disc.x + (distance === 0 ? moved : dx * scale);
         y = disc.y + dy * scale;
       }
-      // The controls laid over the block push the dots aside too: the dots
-      // under a control, and those within `DOT_CONTROL_REACH` of it, are
-      // spread over the band around its edge.
       let hidden = false;
       for (const control of controls) {
         const centerX = control.x + control.width / 2;
@@ -833,10 +631,8 @@ function drawDots(world: World, canvas: HTMLCanvasElement): void {
         const offY =
           Math.abs(y - centerY) - control.height / 2 + control.corner;
         const outside = Math.hypot(Math.max(offX, 0), Math.max(offY, 0));
-        // How far the dot is from the control's edge; negative inside it.
         let from = outside + Math.min(Math.max(offX, offY), 0) - control.corner;
         if (from >= DOT_CONTROL_REACH) continue;
-        // The deepest a dot can be inside, measured the same way.
         let deepest = Math.min(control.width, control.height) / 2;
         let nx = 0;
         let ny = 0;
@@ -846,15 +642,10 @@ function drawDots(world: World, canvas: HTMLCanvasElement): void {
         } else if (offX > offY) {
           nx = Math.sign(x - centerX) || 1;
         } else {
-          // Deep inside a wide control: out toward the middle of the
-          // block, where there is room, not into the gap at the edge. The
-          // dot leaves by that side, so its depth is counted from that
-          // side's edge, across the control's whole height.
           ny = centerY > height / 2 ? -1 : 1;
           from = ny < 0 ? control.top - y : y - (control.top + control.height);
           deepest = control.height;
         }
-        // Not yet risen, or too small to hold a dot.
         if (deepest < 1) continue;
         const to =
           DOT_CONTROL_CLEARANCE +
@@ -862,18 +653,12 @@ function drawDots(world: World, canvas: HTMLCanvasElement): void {
             (DOT_CONTROL_REACH + deepest);
         x += nx * (to - from);
         y += ny * (to - from);
-        // A control near the edge would push a dot into the gap between
-        // itself and the edge, outside the grid's own margin; such a dot is
-        // not drawn, so the gap stays clean.
         hidden ||=
           x < margin - 1 ||
           y < margin - 1 ||
           x > world.width - margin + 1 ||
           y > height - margin + 1;
       }
-      // One bubble may have pushed a dot under another, and a control may
-      // have pushed one under a bubble; a dot that still sits under a
-      // bubble is not drawn.
       const covered = discs.some(
         (disc) => Math.hypot(x - disc.x, y - disc.y) < disc.radius - 0.5,
       );
@@ -885,7 +670,6 @@ function drawDots(world: World, canvas: HTMLCanvasElement): void {
   context.fill();
 }
 
-/** Run the world to rest without drift: the starting and the still layout. */
 function settle(world: World): void {
   world.entrance = null;
   world.tuning = world.base;
@@ -899,8 +683,6 @@ function settle(world: World): void {
 
 function createWorld(count: number, base: Readonly<BubbleTuning>): World {
   return {
-    // A loose spiral around the origin; `settle` packs it once the block's
-    // size is known.
     bodies: Array.from({ length: count }, (_, at) => ({
       x: 46 * Math.sqrt(at + 0.5) * Math.cos(at * 2.4),
       y: 46 * Math.sqrt(at + 0.5) * Math.sin(at * 2.4),
@@ -932,7 +714,6 @@ function createWorld(count: number, base: Readonly<BubbleTuning>): World {
 const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)';
 
 function usePrefersReducedMotion(): boolean {
-  // Read at once, so a still layout never first shows the entrance's start.
   const [reduced, setReduced] = useState(
     () =>
       typeof window !== 'undefined' &&
@@ -950,38 +731,18 @@ function usePrefersReducedMotion(): boolean {
 
 export interface ChoiceBubble {
   readonly id: string;
-  /** One or two short words: one line, unless the bubbles `wrapLabels`. */
   readonly label: string;
-  /** The bubble's glyph, drawn at `iconSize`. */
   readonly icon: (props: { size?: number }) => ReactNode;
 }
 
 export interface RoleBubblesProps {
-  /** Accessible name of the group: `Kind of work`. */
   readonly 'aria-label': string;
   readonly items: readonly ChoiceBubble[];
-  /** The one picked bubble, when the bubbles are one choice. */
   readonly selectedId?: string | null;
-  /**
-   * The picked bubbles, when several can be picked. The bubbles are then
-   * checkboxes, and `onChoose` passes the pressed bubble's id every time.
-   */
   readonly selectedIds?: readonly string[];
-  /** A bubble was pressed. Pressing the one picked bubble passes `null`. */
   readonly onChoose: (id: string | null) => void;
-  /** The glyphs' size in px: 16 by default. */
   readonly iconSize?: number;
-  /**
-   * Changes to the picker's feel (`DEFAULT_BUBBLE_TUNING`): livelier drift,
-   * or an entrance. Absent, the bubbles move as they always have. Read when
-   * the bubbles first appear and on every change after.
-   */
   readonly tuning?: Partial<BubbleTuning>;
-  /**
-   * Wrap a long label onto centred lines inside its bubble, capped to two
-   * thirds of its width, instead of one line. Off by default, so the
-   * onboarding steps keep their one-line labels.
-   */
   readonly wrapLabels?: boolean;
 }
 
@@ -995,13 +756,11 @@ interface Drag {
   readonly pointerId: number;
   readonly startX: number;
   readonly startY: number;
-  /** From the pointer to the bubble's center. */
   readonly offsetX: number;
   readonly offsetY: number;
   moved: boolean;
 }
 
-/** Floating bubbles, of which one is chosen, or several with `selectedIds`. */
 export function RoleBubbles({
   'aria-label': ariaLabel,
   items,
@@ -1021,7 +780,6 @@ export function RoleBubbles({
       : { ...DEFAULT_BUBBLE_TUNING, ...tuning };
   const baseRef = useRef(base);
   baseRef.current = base;
-  // A tuning changed while the bubbles are up applies from the next step.
   useEffect(() => {
     const world = worldRef.current;
     if (!world) return;
@@ -1038,14 +796,10 @@ export function RoleBubbles({
   const many = selectedIds !== undefined;
   const isPicked = (id: string): boolean =>
     selectedIds ? selectedIds.includes(id) : id === selectedId;
-  /** The picked positions as one value, for the effect below. */
   const picked = items
     .flatMap((item, at) => (isPicked(item.id) ? [at] : []))
     .join(',');
 
-  // The controls laid over the block are solid to the bubbles. They are
-  // found in the page, not handed in: they belong to the panel around this
-  // block. One that was not there before is given the time it appeared.
   const surveyObstacles = (
     world: World,
     group: HTMLElement,
@@ -1091,12 +845,8 @@ export function RoleBubbles({
       bubble.style.height = size;
       bubble.style.translate = `${(body.x - body.radius).toFixed(2)}px ${(body.y - body.radius).toFixed(2)}px`;
       outline.setAttribute('d', outlinePath(body));
-      // The label rides in the middle of the shape as drawn, so it stays
-      // centered in a bubble that is flat on one side.
       const middle = outlineMiddle(body);
       label.style.translate = `${middle.x.toFixed(2)}px ${middle.y.toFixed(2)}px`;
-      // Entering, a label comes in with its bubble: nothing to read until
-      // the bubble is big enough to hold it.
       if (world.entrance === null) {
         label.style.opacity = '';
         label.style.scale = '';
@@ -1112,8 +862,6 @@ export function RoleBubbles({
     });
   };
 
-  // Size the world to the block, and place the bubbles at rest before the
-  // first paint and after every change that the loop is not there to ease.
   useLayoutEffect(() => {
     const group = groupRef.current;
     if (!group) return;
@@ -1126,7 +874,6 @@ export function RoleBubbles({
       world.height = group.clientHeight;
       const dots = dotsRef.current;
       if (dots) {
-        // One canvas pixel per device pixel, so the dots stay crisp.
         dots.width = Math.round(world.width * window.devicePixelRatio);
         dots.height = Math.round(world.height * window.devicePixelRatio);
       }
@@ -1139,8 +886,6 @@ export function RoleBubbles({
     measure();
     const entering = first && !reduced && world.base.entranceGrow > 0;
     if (entering) {
-      // The entrance: every bubble starts as a dot on a small ring in the
-      // middle, and the loop grows them in.
       world.entrance = 0;
       world.bodies.forEach((body, at) => {
         const angle = (at / world.bodies.length) * Math.PI * 2;
@@ -1166,11 +911,9 @@ export function RoleBubbles({
     });
     observer.observe(group);
     return (): void => observer.disconnect();
-    // `paint` and the refs are stable for the life of the component.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items.length, picked, reduced]);
 
-  // The loop: fixed physics steps, one write per frame.
   useEffect(() => {
     if (reduced) return undefined;
     let frame = 0;
@@ -1236,7 +979,6 @@ export function RoleBubbles({
       return;
     }
     drag.moved = true;
-    // The pointer may press the bubble into an edge as far as it squashes.
     const edge = body.radius * (1 - world.tuning.maxEdgeSquash) + EDGE;
     body.held = true;
     body.holdX = clamp(point.x + drag.offsetX, edge, world.width - edge);
@@ -1250,8 +992,6 @@ export function RoleBubbles({
     const body = worldRef.current?.bodies[drag.at];
     const world = worldRef.current;
     if (!body || !world || !drag.moved) return;
-    // A drag is a throw, not a choice: let go with the speed the bubble
-    // has, and swallow the click.
     body.held = false;
     const { maxThrow } = world.tuning;
     body.vx = clamp(body.vx, -maxThrow, maxThrow);
@@ -1288,7 +1028,6 @@ export function RoleBubbles({
             aria-checked={selected}
             onClick={(): void => {
               if (skipClickRef.current) return;
-              // Pressing the one picked bubble again lets it go.
               onChoose(selected && !many ? null : item.id);
             }}
             onPointerEnter={(): void => setHovered(at, true)}
@@ -1301,8 +1040,6 @@ export function RoleBubbles({
               selected ? `z-10 ${PICKED_INK_CLASS}` : 'fg-primary'
             }`}
           >
-            {/* The fill is the soft outline, a path redrawn every frame; the
-                label is its own layer and is never stretched. */}
             <svg
               aria-hidden
               className={`absolute inset-0 h-full w-full overflow-visible fill-current ${
@@ -1315,16 +1052,12 @@ export function RoleBubbles({
                 }}
               />
             </svg>
-            {/* The label and glyph are the same size picked or not: only
-                the bubble grows. The label is one line; a bubble takes a
-                short name. */}
             <span
               ref={(element): void => {
                 labelRefs.current[at] = element;
               }}
               className={wrapLabels ? WRAPPED_LABEL_CLASS : LABEL_CLASS}
             >
-              {/* Picked, the glyph takes the bubble's own ink. */}
               <span className={selected ? '' : 'fg-secondary'}>
                 <item.icon size={iconSize} />
               </span>

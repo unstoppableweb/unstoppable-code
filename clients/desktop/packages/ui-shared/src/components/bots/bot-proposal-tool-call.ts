@@ -7,11 +7,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * The proposal a successful bots.propose DispatchAction call made, or null
- * (CAN-8133). Only the ID is read here; the host reads the proposal itself
- * and checks it belongs to the chat showing the card.
- */
 export function readBotProposalToolCall(
   toolName: string,
   input: string,

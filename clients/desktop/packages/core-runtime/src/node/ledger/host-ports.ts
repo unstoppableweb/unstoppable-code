@@ -8,26 +8,10 @@ import type {
   LedgerStorageMethod,
 } from './storage-worker-contract';
 
-/*
- * What the Agent Ledger engine reads from the host that runs it (CAN-9905):
- * the store and its intent journals (on core-daemon since LG-2a: the host
- * reaches them through the daemon and never opens them itself), the
- * workspace, worktree, Work Entry and chat files the engine checks
- * containers against, archived-container manifests, app diagnostics and the
- * sync scheduler.
- *
- * Electron main installs these once, before any Ledger module runs. Each
- * export below has the name and signature the engine calls, so the engine's
- * own code reads exactly as it did in main. A call before installation
- * throws `LedgerHostPortsUnavailableError`.
- */
-
-/** The authority of the desktop host's Ledger calls. */
 export const LOCAL_DESKTOP_AUTHORITY_ID = 'local-desktop';
 
 export type ArchivedContainerKind = 'worktree' | 'work-entry';
 
-/** The fields of an archived-container manifest the Ledger reads. */
 export interface ArchivedContainerManifest {
   readonly kind: ArchivedContainerKind;
   readonly id: string;
@@ -41,7 +25,6 @@ export interface ArchivedContainerManifest {
   };
 }
 
-/** The fields of a chat tab the Ledger lists as a live chat. */
 export interface LedgerHostChatTab {
   readonly kind?: string;
   readonly id: string;
@@ -72,21 +55,11 @@ export interface LedgerHostDiagnostic {
 }
 
 export interface LedgerHostPorts {
-  /**
-   * One storage contract call on the store's holder. Resolves the method's
-   * raw result; rejects with `LedgerStorageHostError` (its reason and
-   * details) when the store refuses it or cannot be reached.
-   */
   readonly callLedgerStore: <Method extends LedgerStorageMethod>(
     method: Method,
     args: LedgerStorageArguments[Method],
   ) => Promise<unknown>;
-  /** The intent journal's file on the store's holder. */
   readonly ledgerJournal: (journal: LedgerJournal) => LedgerLifecycleIntentFile;
-  /**
-   * The database probe: `isFile()` false once the holder knows there is no
-   * database; rejects when it cannot tell.
-   */
   readonly statLedgerDatabase: () => Promise<{ isFile(): boolean }>;
   readonly getArchivedContainerDir: (
     parentId: string,
@@ -128,11 +101,6 @@ export interface LedgerHostPorts {
   readonly recordAppDiagnostic: (record: LedgerHostDiagnostic) => void;
   readonly requestLedgerSync: () => void;
   readonly drainLedgerScopeBeforePurge: (ledgerId: string) => Promise<void>;
-  /**
-   * The lifecycle's strict container readers when that persistence is
-   * written elsewhere: core-daemon reads it back from Electron main (LG-3b).
-   * The readers over the ports above otherwise.
-   */
   readonly lifecyclePersistence?: LedgerLifecyclePersistence;
 }
 
@@ -147,15 +115,6 @@ export class LedgerHostPortsUnavailableError extends Error {
 
 let installed: LedgerHostPorts | undefined;
 
-/**
- * Installs the host's ports once. The same ports again is a no-op; different
- * ports while some are installed throw, so one host's Ledger never reads
- * another host's data root. Returns the uninstall handle (for tests).
- *
- * `replace`: core-daemon's composition owns the Ledger of its process. One
- * daemon runs per process in production; a test process starts many, and
- * the newest takes over. Its uninstall puts the previous ports back.
- */
 export function installLedgerHostPorts(
   ports: LedgerHostPorts,
   { replace = false }: { readonly replace?: boolean } = {},

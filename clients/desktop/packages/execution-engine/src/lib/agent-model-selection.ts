@@ -13,7 +13,6 @@ export type AgentBaseModelChoice =
   | { kind: 'needs-destination-default' }
   | { kind: 'invalid'; reason: 'invalid_model' | 'nested_agent' };
 
-/** One precedence rule for execution and catalog projection. Invalid choices never fall back. */
 export function resolveAgentBaseModel(
   input: {
     explicitModel?: string;
@@ -61,7 +60,6 @@ export type AgentModelSelectionErrorCode =
   | 'policy_blocked'
   | 'agent_unavailable';
 
-/** Only these safe admission messages may cross generic host error boundaries. */
 export class AgentModelSelectionError extends Error {
   constructor(
     readonly code: AgentModelSelectionErrorCode,

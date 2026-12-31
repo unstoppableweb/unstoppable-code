@@ -33,10 +33,6 @@ import { disabledInstalledItemIntentKeys } from './disabled-installed-item-inten
 import type { CatalogMcpServerDeleteScopeFence } from '@canopy/protocol/canopy-core';
 import type { McpRemovalLeafIdentity } from '../mcp-removal-evidence';
 
-/**
- * A device server's ordinary removal, as the host that holds the server
- * lease takes it (main's `McpOrdinaryRemovalOptions`).
- */
 export interface McpOrdinaryRemovalOptions {
   validateCurrent?(this: void): Promise<void>;
   recordRecovery?(this: void, source: McpRemovalLeafIdentity): Promise<void>;
@@ -55,12 +51,6 @@ type McpServerRef = NonNullable<
   ChatTabPluginSelections['mcpServerRefs']
 >[number];
 
-/**
- * The saved-selection rules a host's selections follow (CAN-9911 L5): main
- * and the core daemon pass the same desktop-shared functions, so the status
- * service itself stays a core-runtime module. `union` and `subtract` serve
- * status changes only.
- */
 export interface InstalledItemSelectionRules {
   normalize(this: void, input: unknown): ChatTabPluginSelections;
   organizationIdOfSkillSource(this: void, sourceId: string): string | undefined;
@@ -87,9 +77,7 @@ export type ParkedCodexPlugin = NonNullable<
 >[number];
 export interface InstalledItemRecord {
   ref: InstalledItemRef;
-  /** Selection identity differs from connection identity for account MCP. */
   selectionRef?: { serverId: string; configId: string };
-  /** The plugin's marketplace listing, when it is listed under another name. */
   listingName?: string;
   accountConnection?: AccountMcpConnection;
   enabled: boolean;
@@ -103,11 +91,10 @@ export interface InstalledItemRecord {
 
 type PluginRef = Extract<InstalledItemRef, { kind: 'plugin' }>;
 
-/** Extra plugin refs on a plugin receipt are admitted record-only cleanups.
- * They never authorize provider removal or selection pruning. */
 export interface RecordOnlyCompanionCleanup {
   readonly pending: readonly PluginRef[];
   readonly keep?: 'all' | readonly string[];
+  reportCopies?(this: void, report: InstalledItemPruneReport): void;
   saveKeep(this: void, keep: 'all' | string[]): Promise<void>;
   admit(this: void, copy: PluginRef): Promise<void>;
 }
@@ -129,10 +116,6 @@ export interface InstalledItemStatusPort {
     pluginMutationTarget?: InstalledItemRef,
     context?: WorkspaceContext | null,
   ): Promise<InstalledItemRecord[]>;
-  /**
-   * True when `list` failed only because the device MCP inventory couldn't
-   * be read (CAN-10371), not because an item's own state is unknown.
-   */
   inventoryUnavailable?(this: void, error: unknown): boolean;
   scopeSelections(
     this: void,
@@ -171,26 +154,18 @@ export interface InstalledItemStatusPort {
     context?: WorkspaceContext | null,
     validateCurrent?: () => Promise<void>,
   ): Promise<void>;
-  /**
-   * A rejection whose error carries `serverUnlinked: true` confirms the
-   * server file was removed before a later step, such as the index write,
-   * failed.
-   */
   removeDeviceServer(
     this: void,
     serverId: string,
     options?: McpOrdinaryRemovalOptions & DeviceMcpRemovalCall,
   ): Promise<void>;
-  /** Re-checks the server definition under its per-server mutation lease. */
   confirmDeviceServerAbsent?(this: void, serverId: string): Promise<boolean>;
-  /** Cleans stale index state only while the server remains absent under lease. */
   reconcileAbsentDeviceServer?(
     this: void,
     serverId: string,
     validateCurrent?: () => Promise<void>,
     options?: DeviceMcpRemovalCall,
   ): Promise<boolean>;
-  /** Receipt-bound device repair, never the combined device/account remover. */
   resumeDeviceRemoval?(
     this: void,
     serverId: string,
@@ -207,73 +182,45 @@ export interface InstalledItemStatusPort {
     this: void,
     ref: InstalledItemRef,
     context?: WorkspaceContext | null,
-  ): Promise<void>;
-  /** Resolves the linked copies the item's uninstall removed and kept. */
+  ): Promise<UnlistedInstalledItem | void>;
   prune(
     this: void,
     refs: InstalledItemRef[],
     target: InstalledItemTarget,
     validateCurrent?: () => Promise<void>,
     context?: WorkspaceContext,
-    /** The copies the confirmation listed; only these may go (CAN-9832). */
     companions?: UninstallInstalledItemRequest['companions'],
     recordOnly?: RecordOnlyCompanionCleanup,
   ): Promise<InstalledItemPruneReport>;
-  /**
-   * `refreshed`: the core daemon's uninstall already refreshed the installed
-   * catalog in its Codex plugin request; only announce the change.
-   */
   publish(
     this: void,
     target: InstalledItemTarget,
     options?: { readonly refreshed?: boolean },
   ): Promise<void>;
-  /** Records a provider step's underlying error; never throws. */
   logError?(this: void, message: string, error: unknown): void;
-  /**
-   * Whether a `removeDeviceServer` rejection changed nothing (main's
-   * `removalChangedNothing`): the receipt just saved for it then goes.
-   */
   removalChangedNothing?(this: void, error: unknown): boolean;
 }
 
-/** The copies an item's Add linked, as its uninstall left them (CAN-9832). */
+export interface UnlistedInstalledItem {
+  readonly removalFailure: string;
+}
+
 export interface InstalledItemPruneReport {
   readonly companionsRemoved: readonly InstalledItemTarget[];
-  /** Still installed: each is reported, never as raw error text. */
   readonly companionsKept: readonly InstalledItemTarget[];
 }
 
-/** Fixed copy for a linked copy its item's uninstall left installed. */
 const COMPANION_NOT_REMOVED_MESSAGE =
   'A copy this item added for another harness could not be removed. It stays installed on its own; uninstall it from its own page.';
 
-/** How a device MCP removal was asked for. */
 export interface DeviceMcpRemovalCall {
-  /**
-   * The scope `validateCurrent` checks: the background service re-checks it
-   * when its delete commits (CAN-10242). Absent, it checks none.
-   */
   readonly requestedScope?: WorkspaceContext | null;
-  /** The admission's calling project owner, for that delete's fence. */
   readonly projectOwner?: CatalogMcpServerDeleteProjectOwner;
 }
 
-/** Request-specific authority that must still hold when a mutation commits. */
 export interface InstalledItemMutationAdmission {
-  /** `null` means the request was admitted while workspace scoping was off. */
   readonly requestedScope?: WorkspaceContext | null;
-  /**
-   * The calling project's saved owner that `validateCurrent` also checks (an
-   * agent's call). A device MCP delete's fence carries it, so the background
-   * service refuses if the project's manifest records another owner when
-   * the delete commits (CAN-10242).
-   */
   readonly projectOwner?: CatalogMcpServerDeleteProjectOwner;
-  /**
-   * Saves this request's preference intent through the core's fenced write
-   * (CAN-9911: `installed-items:set-status`), in place of the port's writer.
-   */
   readonly commitPreferences?: (
     this: void,
     update: (current: PreferencesData) => Promise<Partial<PreferencesData>>,
@@ -301,12 +248,17 @@ class ScopeChangedAfterWriteError extends Error {
   }
 }
 
-/** Nothing was saved or changed: Codex is still adding the plugin (CAN-7546). */
 class OpenInstallRefusal extends Error {}
+
+export class InstalledItemAbsenceUnknownError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InstalledItemAbsenceUnknownError';
+  }
+}
 
 type ProviderName = 'Claude' | 'Codex';
 
-/** A provider's error as one plain line: its first line, CLI marks dropped. */
 function providerReason(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
   const line =
@@ -317,29 +269,15 @@ function providerReason(error: unknown): string {
   return line.length > 240 ? `${line.slice(0, 239)}…` : line;
 }
 
-/** The shape of a device MCP server id; anything else is not device-owned. */
 const DEVICE_SERVER_ID_PATTERN = /^[a-f0-9-]{1,256}$/;
 
-/**
- * The server id for a log line, only when it is a valid device id. An
- * uninstall request carries an unvalidated string, and the persistent log
- * ships in feedback bundles, so arbitrary text must not reach it.
- */
 function loggableDeviceServerId(serverId: string): string {
   return DEVICE_SERVER_ID_PATTERN.test(serverId)
     ? serverId
     : 'invalid device MCP server ID';
 }
 
-/**
- * An uninstall failure as allowlisted tokens only: the error's `name`, an
- * errno-style `code` and a workspace plugins refusal `reason`. Message and
- * stack are never included: a cleanup step that parses chat files can throw
- * with file contents in them, and the persistent log ships in feedback
- * bundles regardless of chat sharing.
- */
 function uninstallFailureDiagnostic(error: unknown): string {
-  // Structural, not `instanceof`: errors from another realm are still read.
   if (typeof error !== 'object' || error === null)
     return `thrown=${typeof error}`;
   const rawName = 'name' in error ? error.name : undefined;
@@ -361,10 +299,6 @@ function uninstallFailureDiagnostic(error: unknown): string {
   return parts.join(' ');
 }
 
-/**
- * Whether a `removeDeviceServer` rejection confirms the server file is gone.
- * Structural, like the diagnostic above: only the typed field counts.
- */
 function rejectedAfterServerUnlink(error: unknown): boolean {
   return (
     typeof error === 'object' &&
@@ -374,12 +308,6 @@ function rejectedAfterServerUnlink(error: unknown): boolean {
   );
 }
 
-/**
- * A classified background-service outage keeps the route's own reason
- * (CAN-10223, q-69); forced removal's route raises it before anything is
- * sent. Any other cause keeps generic text. Structural, like the diagnostic
- * above.
- */
 function serviceOutageMessage(error: unknown): string | undefined {
   if (
     readErrorClassification(error)?.code !== 'external.service_unavailable' ||
@@ -533,7 +461,6 @@ function recordsForTarget(
   );
 }
 
-/** An uninstall's serialized outcome, before the refreshed snapshot. */
 export interface InstalledItemUninstallCommit {
   readonly removed: InstalledItemTarget[];
   readonly errors: InstalledItemMutationResult['errors'];
@@ -542,7 +469,6 @@ export interface InstalledItemUninstallCommit {
   readonly requestedScope?: WorkspaceContext | null | undefined;
 }
 
-/** As the daemon answers it: committed, or refused while Codex adds it. */
 export type InstalledItemUninstallOutcome =
   | ({ readonly kind: 'committed' } & InstalledItemUninstallCommit)
   | {
@@ -591,11 +517,6 @@ function sameReceipt(
 export function createInstalledItemStatusService(
   port: InstalledItemStatusPort,
 ): {
-  /**
-   * Reconciles the saved uninstall bound to `recoveryId` after the caller's
-   * own force completed. It never resumes force: the receipt fence re-reads
-   * the receipt and requires the definition still absent before pruning.
-   */
   finishDeviceMcpRemoval(
     this: void,
     serverId: string,
@@ -617,16 +538,11 @@ export function createInstalledItemStatusService(
     request: UninstallInstalledItemRequest,
     admission?: InstalledItemMutationAdmission,
   ): Promise<InstalledItemMutationResult>;
-  /**
-   * The core daemon's uninstall (CAN-9911 L5): its serialized effects, prune
-   * and receipts, without the refreshed snapshot main builds afterwards.
-   */
   uninstallCommitted(
     this: void,
     request: UninstallInstalledItemRequest,
     admission?: InstalledItemMutationAdmission,
   ): Promise<InstalledItemUninstallOutcome>;
-  /** `finishDeviceMcpRemoval`'s serialized part, on the daemon. */
   finishCommitted(
     this: void,
     serverId: string,
@@ -634,10 +550,6 @@ export function createInstalledItemStatusService(
     context?: WorkspaceContext,
     admission?: InstalledItemMutationAdmission,
   ): Promise<InstalledItemUninstallOutcome>;
-  /**
-   * Main's result for a daemon outcome: announce, then list again, while
-   * `admission` (what the daemon admitted, as main checks it) still holds.
-   */
   settleUninstall(
     this: void,
     outcome: InstalledItemUninstallOutcome,
@@ -905,9 +817,6 @@ export function createInstalledItemStatusService(
       current: PreferencesData,
     ): Promise<Partial<PreferencesData>> => {
       const next = await update(current);
-      // This callback's return is the persistence boundary. A request that
-      // lost its account epoch or membership while preparing the update
-      // must not hand bytes to the preferences writer.
       await admission?.validateCurrent();
       return next;
     };
@@ -923,11 +832,6 @@ export function createInstalledItemStatusService(
     );
   }
 
-  /**
-   * The refusal while Codex is still adding the plugin. Ask before an operation
-   * reads or saves anything: installs start only in its queue, so none can
-   * begin later in it, but one can end and make its list stale.
-   */
   function openInstallRefusal(target: InstalledItemTarget): Error | null {
     const conflict =
       target.kind === 'plugin' && port.codexInstallConflict(target.pluginName);
@@ -944,7 +848,6 @@ export function createInstalledItemStatusService(
       success: false,
       removed: [],
       errors: [{ target, code: 'provider_pending', message, retryable: true }],
-      // Not read again: a Codex that isn't answering would hold it up.
       snapshot: { items: [] },
     };
   }
@@ -1001,7 +904,6 @@ export function createInstalledItemStatusService(
     const ref = normalizeInstalledItemRef(record.ref);
     const key = installedItemKey(ref);
     if (ref.kind === 'mcp-config' || ref.kind === 'account-mcp') {
-      // An authoritative MCP write must succeed before selection bookkeeping changes.
       await authorizedEffect(admission, () =>
         port.setMcpEnabled(
           ref,
@@ -1080,7 +982,6 @@ export function createInstalledItemStatusService(
         }
         if (recovery) {
           const currentRecovery = recovery;
-          // Retry even for an unchanged status. `list` reconciles an interrupted park.
           if (record.codex)
             await authorizedEffect(admission, () =>
               port.parkCodex(
@@ -1121,7 +1022,6 @@ export function createInstalledItemStatusService(
           `[installed-items] ${failure.provider} step failed setting ${key} to ${status}`,
           failure.error,
         );
-      // One plain reason per provider: "Couldn't turn it on for Codex: …".
       const verb = status === 'disabled' ? 'turn it off' : 'turn it on';
       const reasons = new Map<ProviderName, string>();
       for (const failure of failures)
@@ -1191,7 +1091,6 @@ export function createInstalledItemStatusService(
     fallback?: InstalledItemSnapshot,
     requestedContext?: WorkspaceContext | null,
     admission?: InstalledItemMutationAdmission,
-    /** Every write the change made was acknowledged by its authority. */
     writesConfirmed = false,
     refreshed = false,
   ): Promise<InstalledItemMutationResult> {
@@ -1242,8 +1141,6 @@ export function createInstalledItemStatusService(
             })),
           }
         : { items: [] };
-      // A confirmed change stays a success when only the refreshed list
-      // couldn't be read: its items carry the unavailable notice instead.
       const staleListOnly =
         writesConfirmed &&
         authorityCurrent &&
@@ -1306,7 +1203,6 @@ export function createInstalledItemStatusService(
     );
   }
 
-  /** The serialized part of an uninstall: effects, prune and receipts. */
   async function commitUninstall(
     request: UninstallInstalledItemRequest,
     expectedRecoveryId?: string,
@@ -1321,7 +1217,6 @@ export function createInstalledItemStatusService(
         port.hostScope,
       );
       const receiptScope = requestedScope ?? undefined;
-      // The scope `validateCurrent` checks, for the daemon delete's fence.
       const fenceScope = admission?.requestedScope;
       const removalCall: DeviceMcpRemovalCall = {
         ...(fenceScope !== undefined && { requestedScope: fenceScope }),
@@ -1335,8 +1230,6 @@ export function createInstalledItemStatusService(
         deviceTarget.kind === 'mcp-server' &&
         DEVICE_SERVER_ID_PATTERN.test(deviceTarget.serverId)
       ) {
-        // Saved device intent is sufficient to resume. Catalog, plugin,
-        // skills, collection and account reads are not removal authority.
         const candidates = (
           (await port.readPreferences()).pendingInstalledItemUninstalls ?? []
         ).filter((entry) => sameUninstallTarget(entry, deviceTarget));
@@ -1415,10 +1308,6 @@ export function createInstalledItemStatusService(
             });
             recoveryReceipt = migrated;
           };
-          // Receipt-bound retries confirm inside their fenced reconciliation.
-          // A finishing call (`expectedRecoveryId`) reconciles the outcome its
-          // own force already produced: it never forces, clears or confirms
-          // again, and the fence below still requires a complete receipt.
           let serverRemoved = false;
           let legacyAbsenceConfirmed = false;
           try {
@@ -1464,9 +1353,6 @@ export function createInstalledItemStatusService(
               serverRemoved = true;
               await migrateRecoveryReceiptScope();
             } else {
-              // Legacy receipts have no incarnation identity. They can only
-              // reconcile a server already confirmed absent; ordinary deletion
-              // could otherwise remove a same-ID replacement.
               serverRemoved =
                 (await authorizedEffect(admission, () =>
                   port.reconcileAbsentDeviceServer
@@ -1535,8 +1421,6 @@ export function createInstalledItemStatusService(
                   deviceTarget.serverId,
                   recovery,
                   async () => {
-                    // Runs only once the server is confirmed absent under its
-                    // lease; a same-ID recreation rejects before this.
                     await admission?.validateCurrent();
                     await migrateRecoveryReceiptScope();
                     serverRemoved = true;
@@ -1560,8 +1444,6 @@ export function createInstalledItemStatusService(
                 serverRemoved = false;
               }
             }
-            // The result keeps generic text unless the service reported its
-            // own outage; only an allowlisted summary of the cause is logged.
             port.logError?.(
               `[installed-items] Saved uninstall of device MCP server ${loggableDeviceServerId(deviceTarget.serverId)} is incomplete`,
               uninstallFailureDiagnostic(error),
@@ -1576,8 +1458,6 @@ export function createInstalledItemStatusService(
               ...(serverRemoved ? { serverRemoved: true } : {}),
             });
           }
-          // Refresh can fail independently; `removed` still records confirmed
-          // completion and the result never re-creates a consumed intent.
           return {
             removed,
             errors,
@@ -1611,11 +1491,10 @@ export function createInstalledItemStatusService(
       );
       const errors: InstalledItemMutationResult['errors'] = [];
       const removed: InstalledItemTarget[] = [];
-      // Held outside the try: a later step's failure still reports the copies.
       const pruned: { report?: InstalledItemPruneReport } = {};
-      // A successful ordinary removal is re-confirmed if a later step fails.
       let serverRemoved = false;
       let ordinaryDeviceRemovalSucceeded = false;
+      const removal: { failure?: string | undefined } = {};
       try {
         const refused = records.find((record) => !record.removable);
         if (refused)
@@ -1667,12 +1546,18 @@ export function createInstalledItemStatusService(
           throw new Error(
             'Installed item uninstall belongs to another workspace scope.',
           );
+        let unlisted: UnlistedInstalledItem | undefined;
         if (!records.length && target.kind !== 'mcp-server') {
-          if (receiptScope !== undefined && saved === undefined)
+          const found = await port.assertAbsent?.(target, requestedScope);
+          if (found) unlisted = found;
+          if (
+            receiptScope !== undefined &&
+            saved === undefined &&
+            unlisted === undefined
+          )
             throw new Error(
               'Installed item was not found in the requested scope.',
             );
-          await port.assertAbsent?.(target, requestedScope);
         }
         const refs = [
           ...(saved?.refs ??
@@ -1680,9 +1565,6 @@ export function createInstalledItemStatusService(
               ? records.map((record) => record.ref)
               : [target])),
         ];
-        // Custody recovery is device-only and must validate the receipt's
-        // original incarnation. Never downgrade it to ordinary delete, which
-        // could adopt a newly created server at the same ID.
         if (saved?.mcpRemoval)
           throw new Error(
             'Resume device MCP removal through its repair operation.',
@@ -1703,8 +1585,6 @@ export function createInstalledItemStatusService(
           previous: PendingInstalledItemUninstall | undefined,
           next: PendingInstalledItemUninstall,
         ): Promise<void> => {
-          // A companion admission or a retry must be compared at the
-          // authority. An outbox patch would replay the whole list blindly.
           const conditional =
             target.kind === 'plugin' && previous !== undefined;
           const committed = await authorizedPreferencesUpdate(
@@ -1803,8 +1683,6 @@ export function createInstalledItemStatusService(
                 }),
               );
             } catch (error) {
-              // Nothing changed (`removalChangedNothing`): the receipt just
-              // saved goes, while the caller's authority still holds.
               if (
                 port.removalChangedNothing?.(error) === true &&
                 receiptPersisted
@@ -1834,7 +1712,9 @@ export function createInstalledItemStatusService(
           }
         } else {
           const removalRecords: InstalledItemRecord[] =
-            records.length === 0 && saved && target.kind === 'skill'
+            records.length === 0 &&
+            (saved || unlisted) &&
+            target.kind === 'skill'
               ? [
                   {
                     ref: target,
@@ -1845,18 +1725,22 @@ export function createInstalledItemStatusService(
               : records;
           for (const record of removalRecords)
             await authorizedEffect(admission, () =>
-              port.remove(record, requestedScope, admission?.validateCurrent),
+              port
+                .remove(record, requestedScope, admission?.validateCurrent)
+                .catch((error: unknown) => {
+                  removal.failure = unlisted?.removalFailure;
+                  throw error;
+                }),
             );
         }
-        // An absent target is an idempotent retry, including cleanup after a crash.
-        // Kept before the post-write check, which can still throw.
         await authorizedEffect(admission, async () => {
-          // Keep the admitted copy on the scoped parent receipt even if the
-          // daemon deletes both its record and the link before it can reply.
           const recordOnly: RecordOnlyCompanionCleanup | undefined =
             target.kind === 'plugin'
               ? {
                   keep: receipt.harnessKeep,
+                  reportCopies: (report) => {
+                    pruned.report = report;
+                  },
                   saveKeep: (keep) =>
                     saveReceipt(receipt, { ...receipt, harnessKeep: keep }),
                   pending: refs.filter(
@@ -1911,9 +1795,6 @@ export function createInstalledItemStatusService(
           }
         }
         const refused = records.find((record) => !record.removable);
-        // The result keeps generic text unless the service reported its own
-        // outage. Only the target's kind, its device server id and an
-        // allowlisted summary of the cause are logged.
         port.logError?.(
           `[installed-items] Uninstall of ${
             target.kind === 'mcp-server'
@@ -1927,7 +1808,10 @@ export function createInstalledItemStatusService(
           code: refused ? 'not_removable' : 'uninstall_incomplete',
           message:
             refused?.reason ??
-            serviceOutageMessage(error) ??
+            (error instanceof InstalledItemAbsenceUnknownError
+              ? error.message
+              : serviceOutageMessage(error)) ??
+            removal.failure ??
             'Uninstall is incomplete. Retry to reconcile remaining installations and saved references.',
           retryable: !refused,
           ...(serverRemoved ? { serverRemoved: true } : {}),
@@ -1955,7 +1839,6 @@ export function createInstalledItemStatusService(
 
   return {
     async listStatus(context): Promise<InstalledItemSnapshot> {
-      // Resolve the applied scope before reading either half of the snapshot.
       const scope = context === undefined ? port.hostScope?.() : context;
       return scopedSnapshot(
         await port.list(undefined, scope),
@@ -2002,7 +1885,6 @@ export function createInstalledItemStatusService(
             message: 'Installed item was not found.',
             retryable: false,
           });
-        // Turning it on asks Codex only if Codex has it disabled or parked.
         const { parkedCodexPlugins } = await port.readPreferences();
         const asksCodex = targets.some(
           ({ codexEnabled, ref }) =>
@@ -2027,8 +1909,6 @@ export function createInstalledItemStatusService(
             });
           }
         }
-        // An MCP change is confirmed by its config write and selection
-        // update; listing it again only re-reads them (CAN-10371).
         const writesConfirmed =
           errors.length === 0 &&
           targets.every(

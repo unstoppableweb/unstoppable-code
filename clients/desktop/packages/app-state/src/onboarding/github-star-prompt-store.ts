@@ -6,34 +6,15 @@ import {
 } from '@canopy/protocol/onboarding';
 import { createStore, type StoreApi } from 'zustand';
 
-/**
- * Shared client state for the one-time GitHub star nudge (CAN-5604). One
- * store per persistence scope: desktop preferences, or one web account in
- * one browser. Hosts supply the scope's storage; the store owns ordering.
- * Hosts whose brand has no source repository supply no store at all, so
- * nothing counts or shows there.
- */
-
 export interface GitHubStarPromptLoadResult {
   record: GitHubStarPromptRecord;
-  /**
-   * False when the record was defaulted and is not yet stored. Hydration
-   * saves it before relying on it.
-   */
   persisted: boolean;
 }
 
 export interface GitHubStarPromptPersistence {
-  /** Reject on a degraded or corrupt read: the prompt then stays hidden. */
   load(): Promise<GitHubStarPromptLoadResult>;
-  /**
-   * Write through the scope's authoritative writer, merging with the stored
-   * record, and resolve with the stored result.
-   */
   save(record: GitHubStarPromptRecord): Promise<GitHubStarPromptRecord>;
-  /** Existing diagnostics. Never blocks sending. */
   onError?: (error: unknown, operation: GitHubStarPromptOperation) => void;
-  /** Injectable clock for tests. */
   now?: () => Date;
 }
 
@@ -51,37 +32,24 @@ type Timestamped = 'shown' | 'dismissed' | 'starred';
 type PendingWrite =
   | {
       kind: 'sent';
-      /** The count to store, or null to derive it once hydrated. */
       promptsSent: number | null;
     }
   | { kind: Timestamped; at: string };
 
 export interface GitHubStarPromptState {
   status: GitHubStarPromptStatus;
-  /** The last acknowledged (stored) record. Null until hydrated. */
   record: GitHubStarPromptRecord | null;
-  /**
-   * Retired locally (dismissed or starred) before or without a successful
-   * save. Keeps the prompt hidden in this runtime while persistence retries.
-   */
   suppressed: boolean;
   hydrate: () => Promise<void>;
-  /**
-   * Count one accepted chat send. Resolves whether a count was stored;
-   * writes stop once the threshold is reached or the prompt retires.
-   */
   noteTurnSent: () => Promise<boolean>;
-  /** Record the first impression. Resolves false when already recorded. */
   markShown: () => Promise<boolean>;
   markDismissed: () => Promise<boolean>;
   markStarred: () => Promise<boolean>;
-  /** Apply a record written elsewhere (another tab or window). */
   reconcile: (record: GitHubStarPromptRecord) => void;
 }
 
 export type GitHubStarPromptStore = StoreApi<GitHubStarPromptState>;
 
-/** Whether the prompt is retired: dismissed or starred. */
 export function isGitHubStarPromptRetired(
   state: GitHubStarPromptState,
 ): boolean {
@@ -91,7 +59,6 @@ export function isGitHubStarPromptRetired(
   );
 }
 
-/** Whether the prompt may show: hydrated, threshold reached, not retired. */
 export function isGitHubStarPromptAvailable(
   state: GitHubStarPromptState,
 ): boolean {
@@ -116,7 +83,6 @@ export function createGitHubStarPromptStore(
   let queue: Promise<unknown> = Promise.resolve();
   let pending: PendingWrite[] = [];
 
-  /** Serialize every read/write against the latest state. */
   function enqueue<T>(operation: () => Promise<T>): Promise<T> {
     const result = queue.then(operation);
     queue = result.catch(() => undefined);
@@ -127,7 +93,6 @@ export function createGitHubStarPromptStore(
     persistence.onError?.(error, operation);
   }
 
-  /** The highest count still waiting on a retry. */
   function pendingCount(): number {
     let count = 0;
     for (const entry of pending) {
@@ -170,11 +135,8 @@ export function createGitHubStarPromptStore(
       }
     }
 
-    /** Write one pending action. Resolves whether it was acknowledged. */
     async function write(entry: PendingWrite): Promise<boolean> {
       const { status, record } = get();
-      // An unreadable record takes no new counts, but a retirement or a count
-      // already taken waits for the next successful read, so neither is lost.
       if (
         status === 'error' &&
         entry.kind === 'sent' &&
@@ -187,7 +149,6 @@ export function createGitHubStarPromptStore(
       }
       if (entry.kind === 'sent') {
         if (entry.promptsSent !== null) {
-          // A retry: drop it once another write already stored the count.
           if (record.promptsSent >= entry.promptsSent) return false;
           return save(entry, { ...record, promptsSent: entry.promptsSent });
         }
@@ -201,7 +162,6 @@ export function createGitHubStarPromptStore(
         }
         return save(
           { kind: 'sent', promptsSent: counted + 1 },
-          // Spread, so stored timestamps survive the write.
           { ...record, promptsSent: counted + 1 },
         );
       }
@@ -224,7 +184,6 @@ export function createGitHubStarPromptStore(
     }
 
     function retire(kind: 'dismissed' | 'starred'): Promise<boolean> {
-      // Hide at once, so retirement holds even if the save rejects.
       set({ suppressed: true });
       return run({ kind, at: now().toISOString() });
     }
@@ -239,7 +198,6 @@ export function createGitHubStarPromptStore(
           try {
             loaded = await persistence.load();
           } catch (error) {
-            // Never write defaults over a degraded read.
             set({ status: 'error' });
             report(error, 'hydrate');
             return;

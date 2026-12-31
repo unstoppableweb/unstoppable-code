@@ -11,10 +11,6 @@ import {
   useAccountProxyStore,
 } from '@/stores/accountProxyStore';
 
-/**
- * Signs an account the proxy on this device can no longer renew in again.
- * The proxy keeps the same credential and refuses a different account.
- */
 export function AccountProxySignInAgainButton({
   account,
 }: {

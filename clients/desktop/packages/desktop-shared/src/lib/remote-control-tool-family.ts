@@ -1,15 +1,4 @@
 import { isHistoricalDelegateWatchToolName } from '@canopy/execution-engine/lib/canopy-injected-tools';
-/**
- * Pure helper for mapping a tool-name string to one of the canonical
- * `RemoteControlChatToolFamily` buckets used by the portal protocol. Keep this
- * file dependency-free so both the desktop main process and the renderer
- * can import it; the protocol package consumes the union directly via the
- * @canopy/protocol/remote-control/shell export.
- *
- * The mapping must be deterministic — the same tool name always returns
- * the same family — so the chat-transcript projector can stamp the field
- * on `tool_use` parts without round-tripping through the renderer.
- */
 
 import {
   getCanonicalAppAdvisorToolKey,
@@ -30,12 +19,6 @@ const LEGACY_TOOL_NAMESPACE = ['cano', 'py'].join('');
 const legacyMcpToolName = (name: string): string =>
   `mcp__${LEGACY_TOOL_NAMESPACE}__${name}`;
 
-/**
- * Closed enumeration of tool families surfaced on `tool_use` chat parts.
- * Mirrors the protocol's `RemoteControlChatToolFamily` union element-for-element.
- * Kept as a stand-alone literal-string type so this module remains
- * environment-neutral and free of protocol imports.
- */
 export type RemoteControlChatToolFamily =
   | 'read'
   | 'edit'
@@ -65,15 +48,6 @@ const COMPUTER_USE_TOOL_NAMES = new Set([
   'mcp__cua_repl__js_reset',
 ]);
 
-/**
- * Brand-agnostic recognizer for the plan-explore "Plan" tool family. Matches
- * the plan-comment tools (RespondToComment, GetPlanComments) and their
- * code-review counterpart (GetReviewComments, which reuses RespondToComment
- * for replies) across the Claude MCP names (`mcp__<ns>__RespondToComment` or
- * bare `RespondToComment`) and the Codex dynamic-tool names
- * (`<ns>_respond_to_comment`) by suffix so they stay correct across brand
- * namespaces and all map to the `plan` family.
- */
 function isPlanToolName(name: string): boolean {
   return (
     /RespondToComment$/.test(name) ||
@@ -93,8 +67,6 @@ const EXACT_FAMILY_MAP: Record<string, RemoteControlChatToolFamily> = {
   file_change: 'edit',
   apply_patch: 'edit',
   Bash: 'bash',
-  // Windows Claude sessions expose `PowerShell` instead of `Bash`; same
-  // `{ command, description }` input, same shell family.
   PowerShell: 'bash',
   command: 'bash',
   Grep: 'grep',
@@ -120,9 +92,6 @@ const EXACT_FAMILY_MAP: Record<string, RemoteControlChatToolFamily> = {
   CronList: 'monitor',
   Monitor: 'monitor',
   [legacyMcpToolName('Monitor')]: 'monitor',
-  // Plan-mode control tools. Canopy denies `ExitPlanMode` on purpose so the
-  // plan routes into its own review UI; mapping both names to `plan` stops the
-  // denial from rendering as a nondescript failed tool (CAN-3019).
   ExitPlanMode: 'plan',
   EnterPlanMode: 'plan',
   Skill: 'skill',
@@ -130,13 +99,6 @@ const EXACT_FAMILY_MAP: Record<string, RemoteControlChatToolFamily> = {
   ListMcpResourcesTool: 'unknown',
 };
 
-/**
- * Resolve the canonical tool family for a raw tool name. Returns
- * `'unknown'` when the tool is not recognised. The function is
- * deterministic — same input always produces the same family — so the
- * portal protocol can stamp the family value on the wire without
- * re-checking on the consumer side.
- */
 export function getRemoteControlChatToolFamily(
   toolName: string | null | undefined,
 ): RemoteControlChatToolFamily {
@@ -163,9 +125,6 @@ export function getRemoteControlChatToolFamily(
   ) {
     return 'watcher';
   }
-  // App Advisor's names for the Agent Ledger tools: every surface records
-  // into the same Ledger, so they share the Ledger family below. A Bot
-  // chat's memory tools share the memory tools' family the same way.
   if (
     appAdvisorKey !== null &&
     (isAppAdvisorLedgerToolKey(appAdvisorKey) ||
@@ -174,8 +133,6 @@ export function getRemoteControlChatToolFamily(
     return 'canopy';
   }
   if (isAppAdvisorToolName(toolName)) return 'app-advisor';
-  // Pipeline-editor assistant tools, except AskUserQuestion which folds into
-  // the shared ask-user family below (mirrors the renderer tool-display).
   const pipelineEditorKey = getCanonicalPipelineEditorToolKey(toolName);
   if (pipelineEditorKey !== null && pipelineEditorKey !== 'ask_user_question') {
     return 'pipeline-editor';
@@ -183,8 +140,6 @@ export function getRemoteControlChatToolFamily(
   if (isCanopyAskUserToolName(toolName)) return 'ask-user';
   if (isCanopyGetScriptOutputToolName(toolName)) return 'script-output';
   const canopyKey = getCanonicalCanopyToolKey(toolName);
-  // A spawn is agent work. Every other delegation tool is app plumbing and
-  // counts with the app tools below.
   if (canopyKey === 'delegate_task') {
     return 'agent';
   }
@@ -245,9 +200,6 @@ export function getRemoteControlChatToolFamily(
   ) {
     return 'canopy';
   }
-  // Ledger tools (three tools performing CRUD-style operations on structured
-  // records) fold into the generic `canopy` bucket, mirroring the local
-  // memory tools above rather than the larger watcher/code-graph groups.
   if (
     canopyKey === 'add_ledger_entry' ||
     canopyKey === 'search_ledger_entries' ||
@@ -257,9 +209,5 @@ export function getRemoteControlChatToolFamily(
   }
   const exact = EXACT_FAMILY_MAP[toolName];
   if (exact) return exact;
-  // Generic third-party MCP tools intentionally stay 'unknown' — they are
-  // not Skill invocations, and the desktop renderer
-  // (`getToolFamilyFromName` in @canopy/ui-shared tool-display.tsx) renders
-  // them with the generic tool chrome.
   return 'unknown';
 }

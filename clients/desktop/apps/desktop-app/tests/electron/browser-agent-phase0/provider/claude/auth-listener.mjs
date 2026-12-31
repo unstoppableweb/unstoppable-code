@@ -1,13 +1,9 @@
-// Bounded per-request auth classification for the OAuth+loopback arm. Only
-// booleans, the method and a credential-free path are retained: never a header
-// value, token substring or length (shared/followup-policy.mjs classifies).
 import { createCaptureServer } from '../../../mock-server/capture-server.mjs';
 import { classifySyntheticAuth } from '../shared/followup-policy.mjs';
 
 const MAX_OBSERVATIONS = 200;
 const MAX_PATH = 120;
 
-/** A pure observer: `observe(request)` records booleans for one request. */
 export function createAuthObserver({ max = MAX_OBSERVATIONS } = {}) {
   const observations = [];
   let total = 0;
@@ -57,18 +53,12 @@ export function createAuthObserver({ max = MAX_OBSERVATIONS } = {}) {
         syntheticOAuth,
         apiKey,
         syntheticApiKey,
-        // A request with a bearer that is not the placeholder would mean an unexpected credential source.
         unexpectedBearer: bearer - syntheticOAuth,
       };
     },
   };
 }
 
-/**
- * The capture listener (existing seam) with a prepended request listener that
- * feeds the observer. The listener never reads a body and never calls
- * `response`, so the capture server's behavior is unchanged.
- */
 export async function startAuthObservedCapture(limits = {}) {
   const { server, capture, close } = createCaptureServer(limits);
   const observer = createAuthObserver();

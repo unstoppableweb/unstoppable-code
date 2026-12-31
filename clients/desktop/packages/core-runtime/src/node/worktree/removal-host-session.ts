@@ -62,9 +62,6 @@ interface Session {
   waiting: boolean;
 }
 
-// One command and one outstanding step per session. A session is addressed
-// only by the lease that opened it. Neither the command nor the host can
-// replay a step, attach after a reconnect, or ask for an arbitrary effect.
 export class RemovalHostSessions {
   private readonly sessions = new Map<string, Session>();
 

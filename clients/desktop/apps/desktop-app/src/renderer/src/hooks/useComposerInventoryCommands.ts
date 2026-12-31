@@ -21,18 +21,9 @@ export interface ComposerInventoryCommandOptions {
   discoveredCommands: SlashCommandData[];
   discoveryLoading: boolean;
   effectiveSelections?: ChatTabPluginSelections;
-  /** Explicit additions to persist; omitted when the host owns the complete set. */
   persistedSelections?: ChatTabPluginSelections;
-  /** Home pipeline keeps only discovered rows. Configuration always uses chat mode. */
   includeInventory: boolean;
-  /** Must cover editor, target, mode, provider, selections and mount identity. */
   isCurrent: () => boolean;
-  /**
-   * Insert the resolved text and, when `selections` is not `null`, persist
-   * them. `null` means the row enabled nothing (an inherited Cursor row):
-   * insert the text, clear any pending state, and write no selection, since
-   * a selection write restarts the provider session.
-   */
   commit: (
     selections: ChatTabPluginSelections | null,
     insertText: string,
@@ -41,7 +32,6 @@ export interface ComposerInventoryCommandOptions {
   onError: () => void;
 }
 
-/** Shared Home/configuration catalog and provider-correct enablement flow. */
 export function useComposerInventoryCommands({
   providerType,
   discoveredCommands,
@@ -60,7 +50,6 @@ export function useComposerInventoryCommands({
     entry: InvocableInventoryEntry,
     onInserted?: (text: string) => void,
   ) => Promise<InventorySelectionStatus>;
-  /** List the cache again (a menu opening); see `useInvocableInventory`. */
   reloadInventory: () => Promise<void>;
 } {
   const inventory = useInvocableInventory(providerType);
@@ -114,12 +103,10 @@ export function useComposerInventoryCommands({
     return includeInventory
       ? [
           ...discovered,
-          ...promotedInventoryCommands.map(
-            (command): SlashCommandData => ({
-              ...command,
-              section: 'available',
-            }),
-          ),
+          ...promotedInventoryCommands.map((command): SlashCommandData => ({
+            ...command,
+            section: 'available',
+          })),
           ...availableInventoryCommands,
         ]
       : discovered;
@@ -165,9 +152,6 @@ export function useComposerInventoryCommands({
           },
           insertResolvedText: (text) => {
             if (!isCurrent()) return;
-            // An inherited row enabled nothing (no `applySelections` call):
-            // the consumer still commits, with `null` for the selections, so
-            // it inserts the text and clears its own state without writing.
             commit(
               nextSelections
                 ? persistedSelections

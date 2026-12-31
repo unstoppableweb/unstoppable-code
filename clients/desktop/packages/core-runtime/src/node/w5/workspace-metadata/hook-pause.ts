@@ -20,57 +20,32 @@ import {
   type ScriptHookSettingsSource,
 } from './settings';
 
-/**
- * A change to one worktree's paused hooks (`core.worktree.hooks.setPaused`).
- * `replace` sets the whole paused set (the renderer's toggle). `pause` and
- * `resume` add or remove only the named keys, applied to the latest row, so
- * two competing changes never undo each other.
- */
 export type WorktreeHookPauseChange = (
   | { kind: 'replace'; pausedHookKeys: readonly unknown[] }
   | { kind: 'pause' | 'resume'; hookKeys: readonly string[] }
 ) & {
-  /**
-   * The worktree's configured hook keys, read when the change was admitted.
-   * When present, keys are resolved against them: a bare trigger name stands
-   * for every configured key with that trigger, and a key that is neither
-   * configured nor already stored is refused (CAN-10338).
-   */
   configuredHookKeys?: readonly string[];
 };
 
-/** `expectedRevision` is the row revision (`worktree:{ws}/{wt}`). */
 export interface WorktreeHooksSetPausedRequest extends W5BoundaryOptions {
   workspaceId: string;
   worktreeId: string;
   change: WorktreeHookPauseChange;
   source: ScriptHookSettingsSource;
-  /**
-   * Stable wire parameters fingerprinted for keyed replay when the concrete
-   * `change` is resolved lazily from current state (`core.hookConfig.pause.change`).
-   */
   fingerprintParameters?: unknown;
-  /**
-   * Lazily resolves the concrete `WorktreeHookPauseChange` inside `admit`, only
-   * for newly admitted attempts (never on same-key receipt replay).
-   */
   resolveChange?: () => Promise<WorktreeHookPauseChange>;
 }
 
-/** The list row fields a pause change reads and writes. */
 export interface WorktreeHookPauseRow {
   uuid: string;
   pausedHookKeys?: string[];
 }
 
-/** How the host read the list it edits. */
 export interface WorktreeHookPauseListRead {
   authority: string;
-  /** The named reason an unreadable list could not be read. */
   unserved?: { readonly message: string };
 }
 
-/** The host's guarded read-modify-write of one workspace's worktree list. */
 export interface WorktreeHookPauseListEditor<Row extends WorktreeHookPauseRow> {
   edit(
     workspaceId: string,
@@ -82,18 +57,14 @@ export interface WorktreeHookPauseCommandHost<
   Row extends WorktreeHookPauseRow,
 > extends W5WorkspaceCommandHost<ScriptHookSettingsSource> {
   worktrees: WorktreeHookPauseListEditor<Row>;
-  /** Whether a caller-selected scope may reach a settings writer. */
   isWritableScope: (workspaceId: string) => boolean;
   readOnlyScopeMessage: string;
-  /** The saved outcome's row, as `core.worktree.get` projects it. */
   outcomeRow: (row: Row) => W5WorktreeHooksPausedRow;
-  /** Decodes a replayed outcome. */
   decode: (outcome: unknown) => W5WorktreeHooksPausedOutcome;
 }
 
 export interface WorktreeHookPauseResult<Row> {
   outcome: W5WorktreeHooksPausedOutcome;
-  /** The written row, when this call decided (not a replay). */
   live: Row | undefined;
 }
 
@@ -104,7 +75,6 @@ function refuse(reason: ScriptHookSettingsRefusal, message: string): never {
   throw new ScriptHookSettingsRefusedError(reason, message);
 }
 
-/** Unique non-empty keys, sorted: the persisted form of `pausedHookKeys`. */
 export function normalizePausedHookKeys(keys: readonly unknown[]): string[] {
   return Array.from(
     new Set(
@@ -148,7 +118,6 @@ function admitPauseChange(
   };
 }
 
-/** The refusal of a key that is neither configured nor already stored. */
 function refuseUnknownHookKeys(configuredHookKeys: readonly string[]): never {
   refuse(
     'invalid-request',
@@ -158,11 +127,6 @@ function refuseUnknownHookKeys(configuredHookKeys: readonly string[]): never {
   );
 }
 
-/**
- * The requested keys as configured hook keys. A key already stored on the
- * row is carried even when it matches no configured hook, so a toggle still
- * works after the hook's configuration changed.
- */
 function resolveRequestedHookKeys(
   keys: readonly string[],
   stored: ReadonlySet<string>,
@@ -221,13 +185,6 @@ function applyPauseChange<Row extends WorktreeHookPauseRow>(
   return { ...worktree, pausedHookKeys: next };
 }
 
-/**
- * `core.worktree.hooks.setPaused` (#26, W5d2) over the host's worktree list:
- * one decision-only unit under the `worktrees:{ws}` list lock, with an
- * optional row revision and key. An unreadable or partial list is not proof
- * that the worktree is gone, so it is refused as unavailable, never as
- * missing. Electron main and the daemon run this same command.
- */
 export function createWorktreeHookPauseCommand<
   Row extends WorktreeHookPauseRow,
 >(

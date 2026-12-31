@@ -8,15 +8,6 @@ import type { QueuedChatMessage } from '@/stores/chatStore';
 import { createSeededTabUsage } from '@canopy/desktop-shared/lib/chat-usage-normalization';
 import type { DisplayMessage } from '../chat/types';
 
-/**
- * Fixtures for the dev-only Change review page
- * ({@link ../pages/ChangeReviewPage}): one section per UI fix that landed in
- * the batch `601a4d1575..e4a26ccc52`, plus the seeded props each live
- * "After" rendering needs. Kept apart from the page so the section list reads
- * as data and the page test can iterate it without rendering. Mirrors how
- * `headerStateGalleryData` backs the Header States page.
- */
-
 export const CHANGE_REVIEW_SECTION_IDS = [
   'git-actions',
   'user-bubble',
@@ -34,11 +25,8 @@ export type ChangeReviewSectionId = (typeof CHANGE_REVIEW_SECTION_IDS)[number];
 export interface ChangeReviewSection {
   id: ChangeReviewSectionId;
   title: string;
-  /** What changed, one or two sentences. */
   summary: string;
-  /** Who reported it and where. */
   reportedBy: string;
-  /** The old state, described in words — there is no live "before". */
   before: string;
 }
 
@@ -127,12 +115,7 @@ export const CHANGE_REVIEW_SECTIONS: readonly ChangeReviewSection[] = [
   },
 ];
 
-// ---------------------------------------------------------------------------
-// Section 1: git actions — rows from the Header States gallery
-// ---------------------------------------------------------------------------
-
 export interface GitActionRow {
-  /** `HeaderGalleryState.id` in `headerStateGalleryData`. */
   worktreeId: string;
   caption: string;
 }
@@ -166,11 +149,6 @@ export const GIT_ACTION_ROWS: readonly GitActionRow[] = [
   },
 ];
 
-// ---------------------------------------------------------------------------
-// Section 2: user bubbles
-// ---------------------------------------------------------------------------
-
-/** Fixed epoch (2026-01-01T00:00:00Z) so rendered stamps are stable. */
 export const CHANGE_REVIEW_FIXED_NOW = 1_767_225_600_000;
 
 export interface UserBubbleFixture {
@@ -243,19 +221,13 @@ export const QUEUED_BUBBLE_FIXTURES: readonly QueuedBubbleFixture[] = [
   },
 ];
 
-// ---------------------------------------------------------------------------
-// Section 3: activity cards
-// ---------------------------------------------------------------------------
-
 export type ActivityCardIcon = 'notes' | 'prompts' | 'attachments' | 'plans';
 
 export interface ActivityCardFixture {
   id: ActivityCardIcon;
   title: string;
-  /** Header subtitle as the shipping chrome hook would compute it. */
   subtitle: string;
   actionLabel: string;
-  /** Static body rows standing in for the section's list. */
   rows: readonly string[];
 }
 
@@ -297,23 +269,15 @@ export const CHANGED_FILES_REFERENCE = {
   rows: [
     'src/renderer/src/components/sidebar/WorktreeRow.tsx',
     'packages/ui-shared/src/primitives/PanelSection.tsx',
-    'docs/sidebar-worktree-status.md',
+    'docs/design/interaction.md',
   ],
 } as const;
-
-// ---------------------------------------------------------------------------
-// Section 4: sleep paused pill
-// ---------------------------------------------------------------------------
 
 export const DEMO_WAKE_LOCK_STATE: WakeLockState = {
   active: true,
   enabled: true,
   holderCount: 1,
 };
-
-// ---------------------------------------------------------------------------
-// Section 6: pipeline row chips — an advisor snapshot for the ETA badge
-// ---------------------------------------------------------------------------
 
 export const DEMO_ADVISOR_SNAPSHOT: PipelineAdvisorSnapshot = {
   version: 1,
@@ -330,18 +294,8 @@ export const DEMO_ADVISOR_SNAPSHOT: PipelineAdvisorSnapshot = {
   reports: [],
 };
 
-// ---------------------------------------------------------------------------
-// Section 7: context meter
-// ---------------------------------------------------------------------------
-
-/** The Claude model the seeded meter is sized for. */
 export const CONTEXT_METER_MODEL = 'claude-sonnet-4-6';
 
-/**
- * Fallback for jsdom and any runtime where the model registry has not been
- * initialized: the same all-zero shape `createSeededTabUsage` produces, with
- * the model's published 200K window.
- */
 const FALLBACK_SEEDED_USAGE: ChatTabUsage = {
   contextTokens: 0,
   contextWindow: 200_000,
@@ -357,17 +311,9 @@ const FALLBACK_SEEDED_USAGE: ChatTabUsage = {
   model: CONTEXT_METER_MODEL,
 };
 
-/**
- * The zeroed usage a handed-off tab is seeded with (CAN-2799), computed by
- * the shipping helper when the model registry knows the window.
- */
 export function buildSeededContextMeterUsage(): ChatTabUsage {
   return createSeededTabUsage(CONTEXT_METER_MODEL) ?? FALLBACK_SEEDED_USAGE;
 }
-
-// ---------------------------------------------------------------------------
-// Sections 8 and 9: sidebar rows
-// ---------------------------------------------------------------------------
 
 export type SidebarRowFixtureProps = Omit<
   WorktreeRowProps,
@@ -379,16 +325,9 @@ export interface SidebarRowFixture {
   label: string;
   caption: string;
   props: SidebarRowFixtureProps;
-  /**
-   * Seeded chats behind the row's unread dot. When present, the page wires
-   * the dot to the same `ChatPreviewPopover` the sidebar opens on hover and
-   * focus (see `WorktreeItem`), so the dot never falls back to the plain
-   * "Unread messages" tooltip the bare `WorktreeRow` shows without a host.
-   */
   unreadPreviewRows?: readonly ChatPreviewRow[];
 }
 
-/** Static stand-ins for `buildChatPreviewRows(wtKey, 'unread')`. */
 const TOOLTIP_ROW_UNREAD_PREVIEWS: readonly ChatPreviewRow[] = [
   {
     chatId: 'change-review-unread-tooltip-1',
@@ -426,7 +365,6 @@ const ANSWERED_BEFORE_UNREAD_PREVIEWS: readonly ChatPreviewRow[] = [
   },
 ];
 
-/** A busy row for the tooltip strip: pipeline badge plus an unread dot. */
 export const TOOLTIP_SIDEBAR_ROW: SidebarRowFixture = {
   id: 'tooltip-row',
   label: 'Workflow running',

@@ -24,23 +24,19 @@ import {
   type SidebarGroupInventory,
 } from './sidecar-store';
 
-/** A worktree registry row, keyed by `uuid`. */
 export interface SidebarGroupWorktreeRow {
   uuid: string;
   pinned?: boolean;
   hidden?: boolean;
 }
 
-/** A Work Entry registry row, keyed by `id`. */
 export interface SidebarGroupWorkEntryRow {
   id: string;
   pinned?: boolean;
   hidden?: boolean;
 }
 
-/** What one reconcile reads and writes through the registry owner. */
 export interface SidebarGroupReconcileIo {
-  /** Refuses a malformed sidebar group id. */
   parseGroupId(groupId: string): void;
   readEnvelope(workspaceId: string): Promise<unknown>;
   write(
@@ -52,7 +48,6 @@ export interface SidebarGroupReconcileIo {
   readWorkEntries(
     workspaceId: string,
   ): Promise<{ entries: readonly SidebarGroupWorkEntryRow[] }>;
-  /** The same group objects, sorted into left-nav order. */
   orderGroups(state: {
     groups: SidebarItemGroup[];
     order: string[];
@@ -60,17 +55,11 @@ export interface SidebarGroupReconcileIo {
   }): SidebarItemGroup[];
 }
 
-/**
- * What the registry owner supplies. Electron main wires its own readers and
- * the sidecar writer, so its list writes reconcile exactly as before.
- */
 export interface SidebarGroupRegistryReconcilePorts<
   W extends SidebarGroupWorktreeRow,
 > extends SidebarGroupReconcileIo {
-  /** The `groupChildBranchesWithBase` preference. */
   readPreference(): Promise<boolean>;
   requireAppliedInventory(workspaceId: string): Promise<void>;
-  /** Branch-stack units of worktree rows, root first. */
   stackUnits(
     rows: readonly W[],
     groupChildBranchesWithBase: boolean,
@@ -124,7 +113,6 @@ export async function requireAppliedWorktreeInventory(
   store: W5CommitLogFileStore | undefined,
   workspaceId: string,
 ): Promise<void> {
-  // Only explicitly injected legacy test stores have no commit log.
   if (!store) return;
   if (!store.capture) throw new Error('W5 inventory capture is unavailable');
   const { capture } = await store.capture({
@@ -137,7 +125,6 @@ export async function requireAppliedWorktreeInventory(
       file.workspaceId === workspaceId &&
       state !== 'applied',
   );
-  // Installed rows cannot disprove membership held by a saved decision.
   if (unresolved)
     throw new W5CommitRefusedError(
       'unapplied-change',
@@ -146,7 +133,6 @@ export async function requireAppliedWorktreeInventory(
     );
 }
 
-/** Resolve a retained slot to the beginning of the unpinned block the UI displays. */
 export function emptySlotIndex(
   order: readonly string[],
   groups: readonly SidebarItemGroup[],
@@ -184,7 +170,6 @@ export function emptySlotIndex(
   return index < 0 ? order.length : index;
 }
 
-/** IDs left in relative order by a plain registry reorder (longest increasing subsequence). */
 function stableRegistryIds(
   previous: readonly string[],
   next: readonly string[],
@@ -306,11 +291,8 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
     retainedItemIds,
   );
   const pinnedIds = sidebarGroupPinnedIds(rows);
-  // Rows the registry keeps but could not read stay live, so a write never
-  // prunes their membership or deletes the group they leave empty.
   const inventory = rowInventory;
   const envelope = await ports.readEnvelope(workspaceId);
-  // Work Entry reconciliation runs before its canonical registry is replaced.
   let previousRows = previousRowsInput;
   if (previousUnits === undefined) {
     if (envelope === undefined) {
@@ -340,10 +322,6 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
       for (const id of unit) previousRootOf.set(id, unit[0]);
     }
   }
-  // This first parse historically keeps ineligible rows until the final
-  // normalization below, so preserve that staging while projecting IDs.
-  // Previous rows' saved references resolve too, so a removed root keeps its
-  // membership until its children are promoted; liveness stays next-only.
   const reconciliationInventory = {
     ...sidebarGroupInventory(
       sidebarGroupRegistryItems(rows),
@@ -443,15 +421,12 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
       (!group || inventory.ineligibleItemIds?.includes(options.newItemId))
     )
       throw new Error('Creation sidebar item group is unavailable');
-    // Root creation also reuses empty entries. Clear their old membership;
-    // only an explicit group destination attaches the acknowledged row.
     for (const existing of groups)
       existing.memberIds = existing.memberIds.filter(
         (id) => id !== options.newItemId,
       );
     if (group) {
       if (isSidebarItemGroupWithoutInFlowMembers(group, pinnedIds)) {
-        // Earlier empty headers sharing this displayed slot stay above the new member.
         const rowOrder = rows.map(sidebarGroupItemId);
         const slot = emptySlotIndex(
           rowOrder,
@@ -618,14 +593,11 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
     JSON.stringify(envelope) !==
       JSON.stringify({ version: 1, groups: savedCurrentGroups }) &&
     (envelope !== undefined || savedCurrentGroups.length > 0);
-  // Metadata-only registry writes need no sidecar completeness evidence.
   if (changed) await requireAppliedInventory?.();
   const persist = changed
     ? (): Promise<void> =>
         ports.write(workspaceId, savedCurrentGroups, inventory)
     : undefined;
-  // Creation membership must precede first visibility. Lifecycle pruning can
-  // wait until its registry succeeds, so a failed pin/archive loses nothing.
   const reconciliation: SidebarGroupRegistryReconciliation<T> =
     creationMembershipChanged
       ? {
@@ -644,7 +616,6 @@ async function reconcileRegistry<T extends SidebarGroupItemRow>(
   };
 }
 
-/** The worktree and Work Entry registry reconcilers over the host's ports. */
 export function createSidebarGroupRegistryReconcilers<
   W extends SidebarGroupWorktreeRow,
   E extends SidebarGroupWorkEntryRow,

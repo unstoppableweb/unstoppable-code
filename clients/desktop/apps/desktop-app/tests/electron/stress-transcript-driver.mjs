@@ -5,7 +5,6 @@ export async function openStressEntry(page) {
   const toggle = page.getByTestId(
     'sidebar-cowork-project-cowork-default-toggle',
   );
-  // Default's header is omitted when it is the only workspace.
   if (await toggle.isVisible()) {
     if ((await toggle.getAttribute('aria-expanded')) !== 'true')
       await toggle.click();
@@ -32,9 +31,6 @@ export async function openStressChat(page, turns = 25) {
     `[data-sticky-user-message-id="stress-${turns - 1}-prompt"]`,
   );
   await expect(prompt).toBeVisible();
-  // Completed turns open collapsed and render their visible final answer
-  // atomically. Progressive work begins only when history is explicitly
-  // expanded and is awaited by `inspectStressHistory` below.
   const viewport = page.getByTestId('chat-message-list-scroll').last();
   await viewport.evaluate(
     (el) =>
@@ -48,9 +44,6 @@ export async function openStressChat(page, turns = 25) {
 export async function inspectStressHistory(page, { lastBatch = 159 } = {}) {
   const viewport = page.getByTestId('chat-message-list-scroll').last();
   const first = page.locator('[data-chat-turn-group="stress-0-prompt"]');
-  // A turn heading its section renders its header in the pinned head,
-  // outside its own wrapper; builds before that keep it in the wrapper.
-  // Comparisons run this driver against both.
   const summary = page
     .locator(
       '[data-sticky-user-message-id="stress-0-prompt"], [data-chat-turn-group="stress-0-prompt"]',
@@ -63,7 +56,6 @@ export async function inspectStressHistory(page, { lastBatch = 159 } = {}) {
         await page.mouse.wheel(0, -10_000_000);
         return summary.isVisible();
       },
-      // A scrolling journey must not acquire exponential assertion think time.
       { timeout: 15_000, intervals: [100] },
     )
     .toBe(true);
@@ -84,11 +76,6 @@ export async function inspectStressHistory(page, { lastBatch = 159 } = {}) {
       { timeout: 15_000, intervals: [100] },
     )
     .toBe(1);
-  // The inspection milestone includes the complete loaded page, not merely
-  // its first row. This keeps progressive rendering/windowing experiments
-  // honest: deferred work must finish before the task is considered complete.
-  // Watch the mounted row directly: assertion polling can add a full second
-  // after attachment and contaminate the whole-journey liveness measurement.
   await first
     .getByText(`Stress progress 1/${lastBatch}:`, { exact: false })
     .waitFor({ state: 'attached', timeout: 15_000 });

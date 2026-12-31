@@ -2,23 +2,12 @@ import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import { isRemoteWindow } from '@/client/relay-call';
 import { resolveIpcOperationFailure } from '@/lib/ipc-operation-failure';
 
-/**
- * Bounded backoff delays after a retryable `unavailable` rejection from
- * `script:load-worktree-runs` (CAN-9913). Capped at 15 s; a local
- * background-service recovery event cuts the wait short, and once the timed
- * retries run out every later recovery event starts a fresh attempt until a
- * load succeeds or the hydration is cancelled.
- */
 export const SCRIPT_RUNS_UNAVAILABLE_RETRY_DELAYS_MS: readonly number[] = [
   1_000, 2_000, 4_000, 8_000, 15_000,
 ];
 
 const MAX_RETRY_DELAY_MS = 15_000;
 
-/**
- * Whether a caught `script:load-worktree-runs` rejection is the daemon
- * fail-closed outage refusal (`unavailable`, retry `same_request`).
- */
 export function isRetryableScriptHistoryUnavailable(error: unknown): boolean {
   const failure = resolveIpcOperationFailure(error);
   return (
@@ -73,16 +62,6 @@ export interface StartScriptRunsHydrationOptions {
   readonly subscribeToRecovery?: (onRecovered: () => void) => () => void;
 }
 
-/**
- * Hydrates script run history for the selected worktree.
- *
- * When `script:load-worktree-runs` rejects with a retryable `unavailable`
- * failure (local daemon outage), `loadWorktreeRuns` preserves cached rows and
- * exposes the unavailable banner while this controller retries with bounded
- * backoff and listens for local background-service recovery events. Other
- * rejections report via `reportClientAppError` with no retry loop, leaving the
- * banner's explicit retry button available.
- */
 export function startScriptRunsHydration({
   projectId,
   worktreeId,

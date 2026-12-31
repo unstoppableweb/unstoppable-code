@@ -38,7 +38,6 @@ export function getTerminalOutboxDataRoot(): string {
   return process.env.TERMINAL_TEST_ROOT ?? '';
 }
 export function logMainProcessWarn(): void {}
-/** The child passes its own record port; the daemon's is never reached. */
 export const daemonTerminalRecordClient = {
   available: (): Promise<boolean> => Promise.resolve(false),
 };

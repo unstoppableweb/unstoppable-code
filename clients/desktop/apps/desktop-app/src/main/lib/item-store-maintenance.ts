@@ -34,16 +34,6 @@ import {
 } from '@canopy/execution-engine/node/w5-host-cohort';
 import { isErrnoException } from './type-guards';
 
-/*
- * CAN-4498: Electron's composition of the exclusive offline window over the
- * six item stores and preferences (CAN-7995), the latter in mutating windows
- * only while Electron owns its row. Callable only before
- * admitDesktopW5Host joins root presence; the window refuses
- * `caller-admitted` otherwise. No production
- * caller yet: CAN-4735 PR 7 places the call in the pre-admission launch slot.
- */
-
-/** Read-only. A path through a file reads as absent, like a missing one. */
 const offlineRead: OfflineReadPort = {
   readFile: async (path) => {
     try {
@@ -87,11 +77,6 @@ const DAEMON_OWNED_PREFERENCES: ItemStoreMaintenanceTarget['setAside'] =
     },
   });
 
-/**
- * Lane 2 (b), CAN-5722 F1c2: under a daemon-owned preferences row, no mutating
- * window holds preferences, and a read-only one keeps them for `diagnose` with
- * a set-aside rule that refuses every path.
- */
 function withoutPreferencesWrites(
   target: ItemStoreMaintenanceTarget,
   mutating: boolean,
@@ -102,7 +87,6 @@ function withoutPreferencesWrites(
     : [Object.freeze({ ...target, setAside: DAEMON_OWNED_PREFERENCES })];
 }
 
-/** The window's options for this canonical data root. */
 export async function electronItemStoreMaintenanceOptions(
   dataRoot: string,
   options: { readonly mutating: boolean; readonly signal?: AbortSignal },
@@ -170,7 +154,6 @@ export async function electronItemStoreMaintenanceOptions(
   };
 }
 
-/** CAN-5340's `quiesce` for the backup and restore families, one window per call. */
 export function createElectronItemStoreQuiesce(
   dataRoot: string,
   options: { readonly mutating: boolean; readonly signal?: AbortSignal },
@@ -183,7 +166,6 @@ export function createElectronItemStoreQuiesce(
   };
 }
 
-/** Read-only `diagnose` of every held root, in a read-only window. */
 export async function diagnoseElectronItemStores(
   dataRoot: string,
   signal?: AbortSignal,

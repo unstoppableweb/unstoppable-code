@@ -67,7 +67,6 @@ function parse(value: unknown): SharedMultiRepoCreationJournal {
   };
 }
 
-/** Account isolation and permanent unresolved records; no age-based pruning. */
 export function createSharedMultiRepoJournalStore(options: {
   rootDir(): string;
   writeAtomic(path: string, content: string): Promise<void>;
@@ -76,8 +75,6 @@ export function createSharedMultiRepoJournalStore(options: {
   async function directory(accountId: string, create = false): Promise<string> {
     const root = options.rootDir();
     if (create) await mkdir(root, { recursive: true, mode: 0o700 });
-    // The host supplies the trusted root; an OS alias such as /var on macOS
-    // is valid. Account directories beneath it must not redirect elsewhere.
     const dir = join(await realpath(root), hash(accountId));
     if (create) await mkdir(dir, { recursive: true, mode: 0o700 });
     if ((await realpath(dir)) !== dir)

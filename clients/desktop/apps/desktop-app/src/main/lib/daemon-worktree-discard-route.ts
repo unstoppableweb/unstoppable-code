@@ -34,22 +34,11 @@ import {
 } from '../canopy-runtime/electron-daemon-connection';
 import { getElectronDaemonHealth } from '../canopy-runtime/electron-daemon-health';
 import { acquireWorkspaceDeletionLease } from '../services/split-lock-service';
+import { getWorkspaceType } from './workspace-registry';
 import {
   discardInspectionOperationIds,
   inFlightDestructiveOperationIds,
 } from './w5-destructive-recovery';
-
-/*
- * CAN-9912 L6: Electron main's daemon route for:
- * - `workspace:delete-discard-describe` -> `core.workspace.delete.discard.describe` (Path B wired)
- * - `worktree:discard-describe` -> `core.worktree.discard.describe` (wired)
- * - `worktree:discard` -> `core.worktree.discard`
- *
- * The descriptions and removal commands run on `core-daemon` as the launching desktop's proven
- * peer across macOS, Linux, and Windows (`win32: true`) with zero in-process
- * fallback. The originating lease supplies only the W5 effects
- * for its own request and keeps the original host refusal on failure.
- */
 
 export const DAEMON_WORKTREE_DISCARD_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
@@ -95,11 +84,6 @@ function refusedProjectDeletionDescription(
   return { version: 1, workspaceId, status: 'refused', items: [] };
 }
 
-/**
- * Checks Electron main's live-process admission gates (active delegations,
- * live agent sessions, split/deletion lease) that remain host-local until
- * L2/L3/L6 finish migrating. Returns false if any gate refuses.
- */
 function checkMainProcessWorkspaceDeletionLiveAdmission(
   workspaceId: string,
 ): boolean {
@@ -165,7 +149,10 @@ export async function describeProjectDeletionDiscardThroughDaemon(
   workspaceId: string,
   options: { readonly retainedArchives?: boolean } = {},
 ): Promise<ProjectDeletionDiscardDescription> {
-  if (!checkMainProcessWorkspaceDeletionLiveAdmission(workspaceId)) {
+  if (
+    getWorkspaceType(workspaceId) !== 'cowork' &&
+    !checkMainProcessWorkspaceDeletionLiveAdmission(workspaceId)
+  ) {
     return refusedProjectDeletionDescription(workspaceId);
   }
   const inFlightOperationIds = Array.from(inFlightDestructiveOperationIds());
@@ -195,7 +182,6 @@ export async function describeWorktreeDiscardThroughDaemon(
   worktreeId: string,
   options: {
     readonly retainedArchives?: boolean;
-    readonly ignoreInterruptedDeletion?: boolean;
     readonly review?: CoreWorktreeDiscardDescribeParams['review'];
   } = {},
 ): Promise<WorktreeDiscardDescription> {
@@ -216,9 +202,6 @@ export async function describeWorktreeDiscardThroughDaemon(
           ? { retainedArchives: true }
           : {}),
         ...(options.review ? { review: options.review } : {}),
-        ...(options.ignoreInterruptedDeletion === true
-          ? { ignoreInterruptedDeletion: true }
-          : {}),
         ...(inFlightOperationIds.length > 0 ? { inFlightOperationIds } : {}),
       },
       { signal },
@@ -230,10 +213,6 @@ export async function describeWorktreeDiscardThroughDaemon(
 
 type RemovalStep = WorkspaceRemovalReply['step'];
 
-// Keep the originating async context (W5 attempt, deletion lease and journal)
-// until any dispatched host work settles, even if the command socket drops.
-// No automatic retries. A host error must keep its identity for W5 refusal
-// classification, and a known commit must not become a second attempt.
 async function runRemoval<T>(
   target: WorkspaceRemovalTarget,
   command: (

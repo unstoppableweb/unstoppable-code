@@ -1,40 +1,3 @@
-/**
- * Noise-aware three-way verdicts for repeated timing samples (methodology R4).
- *
- * Each timing metric of a scenario is a set of samples per side, one per
- * launch. A metric is `regressed` or `improved` only when both hold:
- *
- * - The two-sided Mann–Whitney U (Wilcoxon rank-sum) test rejects "both sides
- *   come from one distribution" at `alpha`, after a Holm correction across the
- *   scenario's timing metrics.
- * - The p50 and the p75 of the samples both moved past an effect-size floor,
- *   in the same direction: `max(minEffectPercent of the baseline quantile,
- *   the metric's minRegressionAbsolute, or minEffectMs for milliseconds)`.
- *
- * Everything else is `inconclusive`. The p95 and max of the samples are
- * reported for diagnosis and never decide a verdict.
- *
- * Why Mann–Whitney U and not a bootstrap interval of the median difference:
- * comparisons here have 5 to 15 launches per side. At that size a percentile
- * bootstrap treats the handful of observed values as the population (with five
- * samples a resampled median can take only five values), so its interval is
- * too narrow and a build compared with itself reports false shifts more often
- * than its nominal level. The rank-sum test computed from its exact
- * permutation distribution is valid at any sample size whenever the two sides
- * are exchangeable, which is what interleaving the builds is designed to
- * provide. Ranks also resist the heavy right tail of wall-clock samples, where
- * one slow launch moves a mean but not a rank. The p-values allow the Holm
- * correction that a scenario with thirty timing metrics needs so that a build
- * compared with itself does not report a regression from one of them by
- * chance, and the effect floor keeps statistically real but negligible shifts
- * from being reported as a change. The test is deterministic: no random
- * resampling, so no seed.
- *
- * The exact distribution conditions on the pooled values, so tied samples,
- * such as a zero-variance side, are handled exactly. Above
- * `EXACT_TEST_MAX_SAMPLES` pooled samples the normal approximation with a tie
- * correction is used instead.
- */
 import { percentile } from './statistics.mjs';
 
 export const VERDICT_DEFAULTS = Object.freeze({
@@ -44,24 +7,16 @@ export const VERDICT_DEFAULTS = Object.freeze({
   intervalLevel: 0.95,
 });
 
-/** Pooled sample count up to which p-values come from the exact distribution. */
 export const EXACT_TEST_MAX_SAMPLES = 60;
-
-export const VERDICTS = Object.freeze([
-  'improved',
-  'regressed',
-  'inconclusive',
-]);
 
 const sum = (values) => values.reduce((total, value) => total + value, 0);
 
-/** Ranks with ties sharing the mean of their positions (1-based). */
 export function midranks(values) {
   const order = values
     .map((value, index) => ({ value, index }))
     .sort((left, right) => left.value - right.value);
   const ranks = new Array(values.length);
-  for (let start = 0; start < order.length; ) {
+  for (let start = 0; start < order.length;) {
     let end = start;
     while (
       end + 1 < order.length &&
@@ -76,10 +31,6 @@ export function midranks(values) {
   return ranks;
 }
 
-/**
- * The number of `size`-element subsets of `weights` (non-negative integers)
- * with each total, indexed by the total.
- */
 function subsetSumCounts(weights, size) {
   const total = sum(weights);
   const ways = Array.from(
@@ -107,7 +58,6 @@ function binomial(n, k) {
   return result;
 }
 
-/** Standard normal CDF (Abramowitz and Stegun 7.1.26, error below 1.5e-7). */
 function normalCdf(z) {
   const x = Math.abs(z) / Math.SQRT2;
   const t = 1 / (1 + 0.3275911 * x);
@@ -133,10 +83,6 @@ function normalQuantile(probability) {
   return (low + high) / 2;
 }
 
-/**
- * The smallest two-sided p-value the rank-sum test can return for these
- * sample sizes: complete separation of the two sides, without ties.
- */
 export function minimumTwoSidedPValue(baselineCount, candidateCount) {
   if (baselineCount < 1 || candidateCount < 1) return 1;
   return Math.min(
@@ -145,10 +91,6 @@ export function minimumTwoSidedPValue(baselineCount, candidateCount) {
   );
 }
 
-/**
- * The fewest samples per side at which complete separation can reach
- * `alpha` after a Holm correction over `tests` metrics.
- */
 export function requiredSamplesPerSide(alpha, tests) {
   const threshold = alpha / Math.max(1, tests);
   for (let samples = 2; samples <= 1_000; samples += 1) {
@@ -157,16 +99,11 @@ export function requiredSamplesPerSide(alpha, tests) {
   return null;
 }
 
-/**
- * Two-sided Mann–Whitney U test of `candidate` against `baseline`. `u` counts
- * the pairs in which the candidate sample is larger (ties count one half).
- */
 export function rankSumTest(baseline, candidate) {
   const baselineCount = baseline.length;
   const candidateCount = candidate.length;
   if (baselineCount === 0 || candidateCount === 0) return null;
   const pooledCount = baselineCount + candidateCount;
-  // Doubled midranks are integers, so the exact distribution can be counted.
   const doubled = midranks([...baseline, ...candidate]).map((rank) =>
     Math.round(rank * 2),
   );
@@ -188,7 +125,6 @@ export function rankSumTest(baseline, candidate) {
   const ties = new Map();
   for (const rank of doubled) ties.set(rank, (ties.get(rank) ?? 0) + 1);
   const tieTerm = sum([...ties.values()].map((size) => size ** 3 - size));
-  // Variance of the doubled rank sum, with the tie correction.
   const variance =
     ((4 * baselineCount * candidateCount) / 12) *
     (pooledCount + 1 - tieTerm / (pooledCount * (pooledCount - 1)));
@@ -201,10 +137,6 @@ export function rankSumTest(baseline, candidate) {
   };
 }
 
-/**
- * The largest U whose lower-tail probability under the untied null is at most
- * `tailProbability`, or -1 when even U = 0 is more likely than that.
- */
 function lowerCriticalU(baselineCount, candidateCount, tailProbability) {
   const pooledCount = baselineCount + candidateCount;
   if (pooledCount > EXACT_TEST_MAX_SAMPLES) {
@@ -228,12 +160,6 @@ function lowerCriticalU(baselineCount, candidateCount, tailProbability) {
   return critical;
 }
 
-/**
- * Hodges–Lehmann estimate of the candidate-minus-baseline shift (the median
- * of all pairwise differences) and its distribution-free interval at `level`,
- * from the rank-sum distribution. Bounds are null when the samples are too
- * few for an interval at that level.
- */
 export function hodgesLehmannShift(baseline, candidate, level) {
   const differences = [];
   for (const candidateValue of candidate)
@@ -255,7 +181,6 @@ export function hodgesLehmannShift(baseline, candidate, level) {
   };
 }
 
-/** Holm step-down adjusted p-values; non-finite entries stay null. */
 export function holmAdjust(pValues) {
   const ranked = pValues
     .map((pValue, index) => ({ pValue, index }))
@@ -273,7 +198,6 @@ export function holmAdjust(pValues) {
   return adjusted;
 }
 
-/** Quantiles of one side's samples; p95 and max are diagnostic only. */
 export function sampleQuantiles(values) {
   if (values.length === 0)
     return { count: 0, p50: null, p75: null, p95: null, max: null };
@@ -286,7 +210,6 @@ export function sampleQuantiles(values) {
   };
 }
 
-/** The smallest shift of a quantile that counts as a change. */
 export function effectFloor(metric, reference, options = VERDICT_DEFAULTS) {
   const absolute = Number.isFinite(metric.minRegressionAbsolute)
     ? metric.minRegressionAbsolute
@@ -321,7 +244,6 @@ function measureMetric(input, options) {
     verdict: 'inconclusive',
     reason: null,
   };
-  // Absent from a side's artifact, or present with no comparable sample.
   if (!baseline || !candidate) {
     record.reason = !baseline ? 'missing-baseline' : 'missing-candidate';
     return record;
@@ -356,7 +278,6 @@ function measureMetric(input, options) {
   return record;
 }
 
-/** +1 when the p50 and p75 both moved past their floors toward worse, -1 toward better. */
 function flooredDirection(record) {
   const worse = record.direction === 'higher' ? -1 : 1;
   const p50 = worse * record.delta.p50;
@@ -366,7 +287,6 @@ function flooredDirection(record) {
   return 0;
 }
 
-/** Sets a tested metric's verdict and the reason for it. */
 function assignVerdict(record, tests, options) {
   const direction = flooredDirection(record);
   if (record.test.adjustedPValue <= options.alpha) {
@@ -378,27 +298,14 @@ function assignVerdict(record, tests, options) {
           : 'improved';
     record.reason = direction === 0 ? 'below-effect-floor' : 'significant';
   } else {
-    // Underpowered: even complete separation could not pass the first Holm step.
     record.reason =
       record.test.minimumPValue * tests > options.alpha
         ? 'underpowered'
         : 'not-significant';
   }
-  // A shift past the floor that the test could not confirm: the case where
-  // more samples would most likely change the verdict.
   record.suggestive = record.verdict === 'inconclusive' && direction !== 0;
 }
 
-/**
- * Judges one scenario's timing metrics. Each input is `{ key, unit,
- * direction, minRegressionAbsolute, baseline, candidate }` with the sample
- * arrays, or null for a metric the side did not report.
- *
- * The Holm family is every metric with a test. A metric whose pooled samples
- * are all equal has a degenerate permutation distribution and can never be
- * rejected; leaving it out conditions only on the pooled values, which the
- * permutation null already does, so the family-wise error stays controlled.
- */
 export function judgeScenarioMetrics(inputs, overrides = {}) {
   const options = { ...VERDICT_DEFAULTS, ...overrides };
   const metrics = inputs.map((input) => measureMetric(input, options));
@@ -436,7 +343,6 @@ export function judgeScenarioMetrics(inputs, overrides = {}) {
   };
 }
 
-/** Rerun guidance for an inconclusive scenario, one line per cause. */
 export function scenarioRerunGuidance(scenario, overrides = {}) {
   const options = { ...VERDICT_DEFAULTS, ...overrides };
   if (scenario.verdict !== 'inconclusive') return [];
@@ -494,11 +400,6 @@ function formatSigned(value, suffix = '') {
   return `${value > 0 ? '+' : ''}${value.toFixed(1)}${suffix}`;
 }
 
-/**
- * Journey timings for the geometric-mean headline: end-to-end durations
- * (scenario wall time, launch milestones, per-run task and typing medians,
- * journey and phase timings), not sampler readings or within-run tails.
- */
 export function isJourneyMetric(key, unit) {
   if (unit !== 'ms') return false;
   const rest = key.slice(key.indexOf('.') + 1);
@@ -521,11 +422,6 @@ export function geometricMean(values) {
   );
 }
 
-/**
- * Candidate/baseline p50 ratios of each scenario's journey timings, their
- * geometric mean per scenario, and the geometric mean across scenarios (each
- * scenario weighs the same however many journeys it has). Descriptive only.
- */
 export function geometricMeanHeadline(scenarios) {
   const perScenario = [];
   for (const scenario of scenarios) {

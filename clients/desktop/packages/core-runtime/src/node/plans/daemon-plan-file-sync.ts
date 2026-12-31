@@ -13,11 +13,6 @@ function digest(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
-/**
- * Each open stream is one visibility lease. The host samples only the file
- * it opened the stream for. Its synchronous turn owners travel with each
- * sample, so a reconnect cannot lose a begin or replay a stale release.
- */
 export function createPlanFileSync(
   engine: PlanEngine,
   supportedScope: (scope: PlanScope) => Promise<void>,
@@ -40,8 +35,6 @@ export function createPlanFileSync(
 
       const plan = toTrackedPlan(await engine.get(scope, planId));
       if (!plan) return { action: 'ignore' };
-      // After restart an old revision may still be on disk. Once we know
-      // the baseline, a deliberate revert to those same bytes is an edit.
       if (
         digest(plan.content) === fileHash ||
         (baselineHash === null &&

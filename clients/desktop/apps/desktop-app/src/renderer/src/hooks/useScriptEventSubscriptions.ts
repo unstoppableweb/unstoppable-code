@@ -24,15 +24,6 @@ import type {
   ScriptStartedEvent,
 } from '@canopy/desktop-shared/types';
 
-/**
- * Whether a {@link ScriptCompleteEvent} should invalidate the cached file
- * index/tree for the script's worktree. We invalidate on **any** successful
- * script (even ones whose lifecycle does not gate discovery refresh) since
- * a successful `run` or setup script may have written new files. Failed
- * scripts do not invalidate — matching the discovery-refresh gate's
- * existing skip-on-failure behavior so we don't churn caches when nothing
- * changed.
- */
 export function shouldInvalidateFileCacheAfterScriptComplete(
   event: ScriptCompleteEvent,
 ): boolean {
@@ -48,16 +39,8 @@ export function shouldToastAfterScriptCompleteFailure(
   );
 }
 
-// Names who owns the failed command without claiming its cause: a timeout or
-// spawn failure doesn't prove the repository is at fault, so this only says
-// where the script comes from. The message also reaches toast details and OS
-// notifications, which don't show the toast's category.
 const SCRIPT_FAILURE_ATTRIBUTION = 'This is a script from your repository.';
 
-/**
- * The failure toast's message: the script, then the output line that says
- * why, then where the script comes from.
- */
 export function buildScriptFailureToastMessage(
   event: ScriptCompleteEvent,
   outputLines: readonly string[],
@@ -77,16 +60,10 @@ function describeScriptFailure(
   return reason === null ? `${label} failed` : `${label} failed: ${reason}`;
 }
 
-/** One script's visible failure in one worktree. */
 function scriptFailureToastKey(event: ScriptStartedEvent): string {
   return `script:${event.projectId}/${event.worktreeId}/${event.script.scriptKey}`;
 }
 
-/**
- * Whether this completion is the script's latest start. Only then can it speak
- * for the script: an older run's success must not clear a newer run's failure.
- * A run without a run ID can't be told apart, so it never qualifies.
- */
 function isLatestScriptRun(
   latestRuns: ReadonlyMap<string, string>,
   event: ScriptCompleteEvent,
@@ -101,8 +78,6 @@ export function useScriptEventSubscriptions(): void {
   const autoOpener = useMemo(
     () =>
       createScriptDevServerAutoOpener((hit, context) => {
-        // Script output also reaches a window that shows another computer,
-        // which can open neither target: open nothing there.
         if (!isBrowserOpenTargetAvailable(hit.openTarget)) return;
         void import('@/components/activity/devServerOpen')
           .then(({ autoOpenDevServerHit }) =>
@@ -181,11 +156,6 @@ export function useScriptEventSubscriptions(): void {
           clearFailureToast(scriptFailureToastKey(event));
         }
         if (shouldInvalidateFileCacheAfterScriptComplete(event)) {
-          // Any successful script may have written files into the
-          // worktree, so drop cached file index/tree state for that
-          // worktree. This is independent of the discovery refresh
-          // gate — file caches must invalidate even for lifecycles
-          // that do not trigger discovery (e.g. plain `run` scripts).
           useFileListStore
             .getState()
             .invalidate(event.projectId, event.worktreeId);
@@ -211,9 +181,6 @@ export function useScriptEventSubscriptions(): void {
           ) {
             return;
           }
-          // The store keeps the output's tail, where errors print; the event's
-          // output keeps its head. The store has no lines for a worktree whose
-          // Activity panel never loaded.
           const storedLines =
             useScriptsStore.getState().runs[worktreeKey]?.[
               event.script.scriptKey

@@ -1,5 +1,4 @@
 import { constants } from 'node:fs';
-import type { Stats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { safeJsonParse } from '@canopy/core-runtime/observability';
 import {
@@ -25,38 +24,21 @@ import {
   getWorkflowAuditTranscriptsDir,
 } from '../lib/paths';
 
-// The service's logical 8 MiB budget also bounds each plaintext record.
 export const WORKFLOW_TRANSCRIPT_MAX_BYTES = 8 * 1024 * 1024;
-// CWF1 NUL magic (5), AES-GCM IV (12), authentication tag (16).
 export const WORKFLOW_TRANSCRIPT_MAX_FRAME_BYTES =
   4 * Math.ceil((WORKFLOW_TRANSCRIPT_MAX_BYTES + 33) / 3);
-// Conservative worst case: one plaintext byte per record plus framing overhead.
 const MAX_SIDECAR_BYTES =
   WORKFLOW_TRANSCRIPT_MAX_BYTES * (4 * Math.ceil(34 / 3) + 1);
-/**
- * Never O_APPEND: on Windows it opens the handle without the write access that
- * truncate needs, so torn-tail repair and failed-append rollback would fail.
- * Appends write positionally at the verified length instead; activeAppendPaths
- * serializes writers per path.
- */
 export const WORKFLOW_TRANSCRIPT_WRITE_FLAGS =
   constants.O_RDWR | constants.O_CREAT;
-// Do not evict quarantine facts: rejected bytes must never become committed due
-// to LRU pressure. Explicit deletion or a successful repair clears this map.
 const committedLimits = new Map<string, number>();
 const activeAppendPaths = new Set<string>();
 
-/** The data dir may itself be canonicalized, but no descendant may redirect. */
 async function anchoredWorkflowRoot(writable = false): Promise<string> {
-  // Derive every component from the resolved root so the anchor and the
-  // directory being written are always the same tree.
   const root = getWorkflowAuditTranscriptsDir();
   const parent = dirname(root);
   const data = dirname(parent);
   if (writable) {
-    // Refuse a linked or non-directory shared root before creating anything,
-    // then create only this store's own directory (and any missing ancestor).
-    // The shared root belongs to the workflow chat store's writer.
     const existing = await lstat(parent).catch((error: unknown) => {
       if (isErrnoException(error) && error.code === 'ENOENT') return undefined;
       throw error;
@@ -74,7 +56,6 @@ async function anchoredWorkflowRoot(writable = false): Promise<string> {
   return expected;
 }
 
-/** Verify both directory components and resolved containment before unlinking. */
 export async function canUnlinkWorkflowTranscript(
   path: string,
 ): Promise<boolean> {
@@ -87,7 +68,6 @@ interface VerifiedScopeDirectory {
   ino: number;
 }
 
-/** Returns the canonical scope directory that contains `path`, if it is safe. */
 async function verifiedUnlinkParent(
   path: string,
 ): Promise<VerifiedScopeDirectory | undefined> {
@@ -127,13 +107,6 @@ async function verifiedUnlinkParent(
   }
 }
 
-/**
- * Node has no unlinkat on a directory descriptor, and the main thread may not
- * block on synchronous fs calls. Re-check the verified scope directory's
- * identity and canonical path immediately before the unlink; a same-user
- * process can still race the remaining gap, but cannot redirect the delete
- * through a directory swapped in after the containment check.
- */
 async function unlinkContained(
   target: string,
   parent: VerifiedScopeDirectory,
@@ -154,11 +127,6 @@ async function unlinkContained(
   await unlink(target);
 }
 
-/**
- * Remove a sealed scope directory once empty, but only after the same anchored
- * containment checks as sealed unlinks: a linked root or scope is never
- * followed out of the data directory.
- */
 export async function removeEmptyWorkflowScopeDirectory(
   path: string,
 ): Promise<void> {
@@ -170,12 +138,9 @@ export async function removeEmptyWorkflowScopeDirectory(
     if (!(await lstat(directory)).isDirectory()) return;
     if ((await realpath(directory)) !== expected) return;
     if ((await readdir(directory)).length === 0) await rmdir(directory);
-  } catch {
-    // Missing, refused or no longer empty: leave the directory in place.
-  }
+  } catch {}
 }
 
-/** Only a completed contained unlink may discard quarantine state. */
 export async function removeWorkflowTranscript(path: string): Promise<void> {
   const targets = path.endsWith('.rejected')
     ? [path]
@@ -193,10 +158,6 @@ export async function removeWorkflowTranscript(path: string): Promise<void> {
   }
 }
 
-/**
- * Sealed sidecars are flushed before their audit/index rows, and rejected
- * siblings may outlive them, so a scope purge sweeps both. Never open a body.
- */
 export async function purgeWorkflowScopeTranscripts(
   scopeId: string,
 ): Promise<void> {
@@ -221,11 +182,6 @@ const WORKFLOW_PROJECT_CHAT_EVENT_TYPES: ReadonlySet<string> = new Set([
   'worktree_plan_chat',
 ]);
 
-/**
- * A chat audit id is `chat:<projectId>/<worktreeId>/<chatId>:<startedAt>`, so
- * a transcript request names its project before any audit row is read. True
- * for an ordinary chat event type whose id is in the workflow project.
- */
 export function isWorkflowProjectChatRequest(request: {
   id: string;
   eventType: string;
@@ -236,14 +192,12 @@ export function isWorkflowProjectChatRequest(request: {
   );
 }
 
-/** Production title scheduler helper key; project IDs never contain slashes. */
 export function chatSummaryProjectFromId(
   id: string | undefined,
 ): string | undefined {
   return id?.match(/^helper:chat-summary:([^/]+)\/[^/]+\/[^/]+:[^:]+$/)?.[1];
 }
 
-/** Also classifies telemetry turn payloads, which keep audit event-type names. */
 export function isWorkflowAuditTranscript(entry: {
   eventType: string;
   projectId?: string;
@@ -251,8 +205,6 @@ export function isWorkflowAuditTranscript(entry: {
 }): boolean {
   return (
     entry.eventType === 'pipeline_editor' ||
-    // Defense in depth: a chat turn in the workflow project is a workflow
-    // transcript even if an older build labelled it as an ordinary chat.
     (entry.projectId === PIPELINE_EDITOR_PROJECT_ID &&
       WORKFLOW_PROJECT_CHAT_EVENT_TYPES.has(entry.eventType)) ||
     (entry.eventType === 'chat_summary' &&
@@ -280,7 +232,6 @@ export function workflowTranscriptIdentity(
     throw new Error('Invalid workflow audit scope');
   return {
     scopeId: entry.worktreeId,
-    // Retention can collect orphans without audit rows or keys.
     auditFileId: `${entry.startedAt.slice(0, 10)}__${basename(getAgentObservabilityTranscriptFilePath(entry), '.jsonl')}`,
   };
 }
@@ -325,7 +276,6 @@ async function openWorkflowTranscript(
   if (!scope.isDirectory()) refuseUnsafeTranscript();
   if ((await realpath(dirname(path))) !== expectedScope)
     refuseUnsafeTranscript();
-  await appendFs.beforeOpen?.(path);
   const before = await lstat(path).catch((error: unknown) => {
     if (writable && isErrnoException(error) && error.code === 'ENOENT')
       return undefined;
@@ -343,18 +293,12 @@ async function openWorkflowTranscript(
   });
   try {
     const actual = await handle.stat();
-    // O_NOFOLLOW does not stop hard links. A second name could sit outside the
-    // sealed tree, and repair or append would then truncate or write it.
     if (
       !actual.isFile() ||
       actual.nlink !== 1 ||
       (before && (before.ino !== actual.ino || before.dev !== actual.dev))
     )
       refuseUnsafeTranscript();
-    // O_NOFOLLOW guards only the last component. Node has no openat, so
-    // re-check the scope directory and the named file against the opened
-    // handle before any repair or write; this narrows, not closes, the window
-    // in which a same-user process could swap the scope for a symlink.
     const [directory, canonical, named] = await Promise.all([
       lstat(dirname(path)),
       realpath(dirname(path)),
@@ -389,12 +333,6 @@ export async function readWorkflowTranscript(
   }
 }
 
-// A file version a full read rejected for integrity (format, authentication or
-// budget) stays refused by readers and probes until the file changes. The
-// probe stops at the first displayable frame, so without this a corrupt later
-// frame would be advertised again after every failed open. Transient failures
-// (filesystem errors, an unavailable vault) are never recorded. Entries exist
-// only for corrupt files and are dropped when the file is deleted.
 const integrityRejections = new Map<
   string,
   { version: string; message: string }
@@ -402,15 +340,8 @@ const integrityRejections = new Map<
 
 class WorkflowTranscriptIntegrityError extends Error {}
 
-// Quarantined batches are refused by file identity (dev:ino), not by path: a
-// replacement sidecar at the same path must never re-open the renamed inode to
-// a reader that opened it before the rename. Entries are kept for the life of
-// the process, even after the .rejected file is deleted, because a reader can
-// still hold the unlinked inode open. Only double-failure quarantines add one;
-// a reused inode is refused, which fails closed.
 const quarantinedInodes = new Set<string>();
 
-/** WorkflowSealedStorageError codes that mean the frame itself is bad. */
 function isSealedFrameRejection(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -430,7 +361,6 @@ function fileVersion(stats: {
   return `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeMs}`;
 }
 
-/** Stream bounded frames; neither a forged tail nor a full file is buffered. */
 async function* workflowRecords(
   identity: WorkflowTranscriptIdentity,
   cancelled: () => boolean = (): boolean => false,
@@ -440,9 +370,7 @@ async function* workflowRecords(
   const handle = await openWorkflowTranscript(path);
   let version: string | undefined;
   try {
-    const stats = await (
-      appendFs.stat ?? ((target): Promise<Stats> => target.stat())
-    )(handle);
+    const stats = await handle.stat();
     version = fileVersion(stats);
     if (quarantinedInodes.has(`${stats.dev}:${stats.ino}`))
       throw new Error('Workflow transcript batch was quarantined');
@@ -451,8 +379,6 @@ async function* workflowRecords(
       throw new WorkflowTranscriptIntegrityError(rejected.message);
     integrityRejections.delete(path);
     const physicalSize = stats.size;
-    // Pin the boundary at open time as well as rechecking before each frame.
-    // A read begun during a write cannot widen when that write later commits.
     const size = Math.min(
       physicalSize,
       committedLimits.get(path) ?? physicalSize,
@@ -473,9 +399,7 @@ async function* workflowRecords(
       const limit = Math.min(size, committedLimits.get(path) ?? size);
       if (position >= limit) return;
       const length = Math.min(chunk.length, limit - position);
-      const { bytesRead } = appendFs.read
-        ? await appendFs.read(handle, chunk, length, position)
-        : await handle.read(chunk, 0, length, position);
+      const { bytesRead } = await handle.read(chunk, 0, length, position);
       if (!bytesRead) return;
       position += bytesRead;
       let cursor = 0;
@@ -500,9 +424,6 @@ async function* workflowRecords(
         const plaintext = await vault
           .open('transcript', aad(identity, offset), envelope)
           .catch((error: unknown): never => {
-            // Only a frame that does not authenticate under this identity and
-            // offset is an integrity failure; key or secure-storage errors are
-            // transient and must not stick to the file.
             if (isSealedFrameRejection(error))
               throw new WorkflowTranscriptIntegrityError(
                 'Workflow audit frame failed authentication',
@@ -536,7 +457,6 @@ async function* workflowRecords(
   }
 }
 
-/** Probe authenticated frames only until displayable content is found. */
 export async function workflowTranscriptHasDisplayableRecord(
   identity: WorkflowTranscriptIdentity,
   cancelled: () => boolean = (): boolean => false,
@@ -551,9 +471,7 @@ export async function workflowTranscriptHasDisplayableRecord(
       )
         return true;
     }
-  } catch {
-    // Missing, oversized or corrupt files never authorize content.
-  }
+  } catch {}
   return false;
 }
 
@@ -564,9 +482,6 @@ async function readWorkflowTranscriptRecords(
   for await (const line of workflowRecords(identity)) lines.push(line);
   return lines.length ? `${lines.join('\n')}\n` : '';
 }
-// Verified prefixes are immutable within this process. A cold/evicted path is
-// authenticated once; steady-state appends inspect only new bytes. Bound retained
-// identities so long-running main processes do not accumulate one per audit row.
 const verifiedLengths = new Map<string, number>();
 const verifiedFiles = new Map<string, string>();
 const VERIFIED_PATH_LIMIT = 256;
@@ -589,13 +504,6 @@ function rememberVerifiedLength(path: string, length: number): void {
   }
 }
 
-/**
- * Authenticate the unverified suffix in bounded chunks, as readers do, and
- * return the end of its last authenticated complete frame. A fragment past the
- * frame budget is refused as soon as it grows past it, so a corrupt or
- * tampered sidecar never forces a file-sized allocation. Bytes after the
- * returned offset are a torn tail.
- */
 async function verifySuffix(
   handle: FileHandle,
   identity: WorkflowTranscriptIdentity,
@@ -610,9 +518,7 @@ async function verifySuffix(
   let frameStart = offset;
   while (position < size) {
     const length = Math.min(chunk.length, size - position);
-    const { bytesRead } = appendFs.read
-      ? await appendFs.read(handle, chunk, length, position)
-      : await handle.read(chunk, 0, length, position);
+    const { bytesRead } = await handle.read(chunk, 0, length, position);
     if (bytesRead === 0)
       throw new Error('Workflow audit changed during append');
     let cursor = 0;
@@ -641,56 +547,22 @@ async function verifySuffix(
   return frameStart;
 }
 
-interface WorkflowTranscriptAppendFs {
-  rename?: (from: string, to: string) => Promise<void>;
-  stat?: (handle: FileHandle) => Promise<Stats>;
-  /** Test-only: runs after the scope containment checks, before lstat/open. */
-  beforeOpen?: (path: string) => Promise<void>;
-  read?: (
-    handle: FileHandle,
-    buffer: Buffer,
-    length: number,
-    position: number,
-  ) => Promise<{ bytesRead: number }>;
-  writeAt: (
-    handle: FileHandle,
-    contents: string,
-    position: number,
-  ) => Promise<void>;
-  truncate: (handle: FileHandle, length: number) => Promise<void>;
-}
-const nodeAppendFs: WorkflowTranscriptAppendFs = {
-  writeAt: async (handle, contents, position): Promise<void> => {
-    const bytes = Buffer.from(contents);
-    let written = 0;
-    while (written < bytes.length) {
-      const { bytesWritten } = await handle.write(
-        bytes,
-        written,
-        bytes.length - written,
-        position + written,
-      );
-      written += bytesWritten;
-    }
-  },
-  truncate: (handle, length): Promise<void> => handle.truncate(length),
-};
-let appendFs = nodeAppendFs;
-
-/**
- * Tests start from no quarantined inode. Between tests the temporary files
- * are deleted, and a filesystem that reuses inode numbers (ext4 on CI) would
- * otherwise refuse a later test's new sidecar as a quarantined batch.
- */
-export function resetWorkflowTranscriptQuarantineForTesting(): void {
-  quarantinedInodes.clear();
-}
-
-/** Narrow failure-injection seam; resetting restores the real filesystem. */
-export function setWorkflowTranscriptFsForTesting(
-  fs: WorkflowTranscriptAppendFs | undefined,
-): void {
-  appendFs = fs ?? nodeAppendFs;
+async function writeAt(
+  handle: FileHandle,
+  contents: string,
+  position: number,
+): Promise<void> {
+  const bytes = Buffer.from(contents);
+  let written = 0;
+  while (written < bytes.length) {
+    const { bytesWritten } = await handle.write(
+      bytes,
+      written,
+      bytes.length - written,
+      position + written,
+    );
+    written += bytesWritten;
+  }
 }
 
 export async function appendWorkflowTranscript(
@@ -698,9 +570,6 @@ export async function appendWorkflowTranscript(
   lines: readonly string[],
 ): Promise<void> {
   const path = workflowTranscriptPath(identity);
-  // A second writer must not mistake an active readable boundary for a failed
-  // rollback and truncate a still-running append. Service flushes are serial;
-  // fail closed for any overlapping direct caller rather than waiting on it.
   if (activeAppendPaths.has(path))
     throw new Error('Workflow append already active');
   activeAppendPaths.add(path);
@@ -713,8 +582,7 @@ export async function appendWorkflowTranscript(
       let size = file.size;
       const committed = committedLimits.get(path);
       if (committed !== undefined) {
-        // Retry rollback before examining or writing any previously rejected bytes.
-        await appendFs.truncate(handle, Math.min(size, committed));
+        await handle.truncate(Math.min(size, committed));
         size = Math.min(size, committed);
         committedLimits.delete(path);
       }
@@ -730,7 +598,6 @@ export async function appendWorkflowTranscript(
       let completeLength = base;
       if (size > base)
         completeLength = await verifySuffix(handle, identity, base, size);
-      // Only bytes after the last authenticated complete frame can be a torn tail.
       let offset = completeLength;
       const frames: string[] = [];
       for (const line of lines) {
@@ -745,23 +612,18 @@ export async function appendWorkflowTranscript(
         if (frames.length % 64 === 0) await yieldToEventLoop();
       }
       if (size !== completeLength) await handle.truncate(completeLength);
-      // Publish the old readable boundary before the write can persist a prefix.
       committedLimits.set(path, completeLength);
       try {
-        await appendFs.writeAt(handle, frames.join(''), completeLength);
+        await writeAt(handle, frames.join(''), completeLength);
       } catch (error) {
-        // The write may reject after persisting complete frames or a torn prefix.
-        // A dropped batch must leave neither visible records nor unaccounted bytes.
         try {
-          await appendFs.truncate(handle, completeLength);
+          await handle.truncate(completeLength);
           rememberVerifiedLength(path, completeLength);
           committedLimits.delete(path);
         } catch {
           verifiedLengths.delete(path);
           verifiedFiles.delete(path);
           committedLimits.set(path, completeLength);
-          // A closed-handle rename also works on Windows. Quarantined bytes
-          // cannot be rediscovered as committed frames by a fresh process.
           try {
             const quarantinedFile = await handle.stat();
             const quarantined = `${quarantinedFile.dev}:${quarantinedFile.ino}`;
@@ -769,15 +631,10 @@ export async function appendWorkflowTranscript(
             handleClosed = true;
             if (!(await canUnlinkWorkflowTranscript(path)))
               throw new Error('Unsafe workflow quarantine source');
-            await (appendFs.rename ?? rename)(path, `${path}.rejected`);
-            // A reader that opened this inode before the rename may not have
-            // read the limit yet. Refuse the quarantined inode before the
-            // limit goes, with no await between, so it sees one or the other.
+            await rename(path, `${path}.rejected`);
             quarantinedInodes.add(quarantined);
             committedLimits.delete(path);
-          } catch {
-            // If rename is also unavailable, retain the fail-closed memory limit.
-          }
+          } catch {}
         }
         throw error;
       }

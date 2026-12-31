@@ -1,4 +1,3 @@
-// Pending ask-user question persistence and lookup helpers.
 import type {
   ChatTabsFile,
   PersistedPendingQuestion,
@@ -12,12 +11,6 @@ export function isPersistablePendingQuestion(
   worktreeId: string,
   chatIds: Set<string>,
 ): boolean {
-  // Answered records are intentionally retained (no `answeredAt === undefined`
-  // gate): persisting them keeps the projected answered state durable across a
-  // desktop restart (so the browser keeps showing the read-only answer bubble
-  // instead of reverting to raw JSON) and preserves duplicate-answer
-  // idempotency. Retention stays bounded by chat/tab ownership below — a record
-  // whose chat tab no longer exists is still dropped.
   return (
     pending.projectId === projectId &&
     pending.worktreeId === worktreeId &&
@@ -76,12 +69,6 @@ export function hydratePendingQuestionsFromFile(
   for (const pending of file.pendingQuestions ?? []) {
     if (!isPersistedPendingQuestion(pending)) continue;
     if (!chatIds.has(pending.chatId)) continue;
-    // Answered records are restored (not skipped) so the renderer keeps the
-    // answered state after a restart/reload. `answeredAt` marks them
-    // non-actionable: `hasPendingQuestionForChat` ignores them, the awaited
-    // answer path treats an entry with `answeredAt` as an idempotent success,
-    // and the idle-unload check ignores them (see hydration.ts). Dropping them
-    // here would clear the projected answered state and defeat idempotency.
     pendingQuestions[pending.requestId] = {
       requestId: pending.requestId,
       projectId,
@@ -176,9 +163,6 @@ export function derivePendingQuestionUnreadState(
       ...tab,
       unread: true,
       attentionDismissedAt: undefined,
-      // Only a transition into unread is attributable to the question; a tab
-      // that was already unread keeps whatever raised it, and a manual mark
-      // left over from before is dropped.
       ...(tab.unread !== true
         ? { unreadRaisedByQuestion: true, unreadMarkedManually: undefined }
         : {}),

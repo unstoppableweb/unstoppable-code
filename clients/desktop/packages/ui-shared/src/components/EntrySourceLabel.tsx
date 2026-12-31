@@ -18,11 +18,6 @@ function entrySourceProvider(
   return sourceLabelProvider(entry.sourceLabel);
 }
 
-/**
- * A marketplace source line without the provider its logo already names:
- * `Claude · PostHog` reads `PostHog`, and `Codex official` reads nothing. A row
- * with no logo, such as a plugin's bundled skill, keeps the full line.
- */
 export function entrySourceTextWithoutProvider(
   entry: UnifiedPluginEntry,
   text: string,
@@ -36,13 +31,6 @@ export function entrySourceTextWithoutProvider(
   return parseProviderSourceLabel(text)?.rest ?? text;
 }
 
-/**
- * The provider a marketplace plugin's source line names, as a small logo with
- * a tooltip, so same-named plugins read as different packages rather than
- * duplicates. The source label leads with its provider (`pluginSourceLabel`).
- * It sits inside the Customize row's button, so it is not focusable itself;
- * its label is part of the row's accessible name.
- */
 export function EntrySourceProviderMark({
   entry,
 }: {
@@ -66,14 +54,6 @@ export function EntrySourceProviderMark({
   );
 }
 
-/**
- * Where a plugin row comes from (`Claude · slackapi`, `Codex official`), as
- * routine plain-text metadata below its title. Plugins only: MCP rows and
- * pipelines render their sources elsewhere or not at all, a shared plugin
- * already names its audience, and a curated plugin's `Curated` is not a
- * source the copy documents (CAN-3653).
- */
-/** Whether {@link EntrySourceLabel} renders anything for the entry. */
 export function showsEntrySourceLabel(entry: UnifiedPluginEntry): boolean {
   return (
     entry.kind === 'plugin' &&
@@ -89,7 +69,6 @@ export function EntrySourceLabel({
 }: {
   entry: UnifiedPluginEntry;
   testId: string;
-  /** Lets a one-line metadata row truncate the label. */
   shrinkable?: boolean;
 }): JSX.Element | null {
   if (!showsEntrySourceLabel(entry)) return null;
@@ -108,7 +87,6 @@ export function EntrySourceLabel({
   );
 }
 
-/** Where a workflow comes from, in the vocabulary of the desktop picker. */
 export type PipelineOrigin =
   | 'bundled'
   | 'user'
@@ -124,23 +102,14 @@ const PIPELINE_ORIGIN_LABELS: Record<PipelineOrigin, string> = {
   curated: 'Curated',
 };
 
-/** The label desktop and paired Portal pickers show for a workflow origin. */
 export function pipelineOriginLabel(origin: PipelineOrigin): string {
   return PIPELINE_ORIGIN_LABELS[origin];
 }
 
-/**
- * The audience of a local item the viewer shared, for its source or ownership
- * label. A public-link share is stored as `private`, so it reads `Shared`.
- */
 export function ownShareAudienceText(audience: ShareScope): string {
   return audience === 'private' ? 'Shared' : shareAudienceLabelText(audience);
 }
 
-/**
- * Routine workflow provenance, shared by desktop and paired Portal pickers.
- * `audience` marks a local row the viewer shared: `Custom · Organization`.
- */
 export function PipelineSourceLabel({
   children,
   audience,

@@ -14,55 +14,22 @@ import type {
 import { extractIpcErrorMessage } from '@/lib/errors';
 import { organizationProjectsAvailable } from '@/hooks/useCanopyOrgProjectsEnabled';
 
-/**
- * Renderer store for the LOCAL custom Agent models surfaced in the Marketplace
- * Agents tab (CAN-4266).
- *
- * It sits over the `window.agents` preload bridge (`AgentModelsAPI`) and owns
- * the local list, loading/error state, the local CRUD mutations, shared-Agent
- * import, and the `agents:changed` re-hydration subscription.
- *
- * Agents shared with the viewer are listed separately by
- * `useSharedMarketplaceShares`, mirroring the Skills split between
- * `useSkillList` and `useSharedSkillList`.
- *
- * IMPORTANT: this store never exposes anything beyond the persisted
- * {@link AgentModelDefinition} shape. Current-UI-state reporting reports agent
- * ids and dialog modes through `plugins.page` only and never serializes Agent
- * instructions or the full plugin configuration.
- */
 interface AgentsState {
-  /** The local Agent models, most-recently loaded first-party ordering. */
   agents: AgentModelDefinition[];
-  /** True while a list refresh is in flight. */
   loading: boolean;
-  /** True once the first list response has settled (success or failure). */
   loaded: boolean;
-  /** Scope of the last completed inventory; a filtered list cannot prove deletion. */
   inventoryComplete: boolean;
   inventoryGeneration: number | null;
-  /** Last load/mutation error message, or null when the last op succeeded. */
   error: string | null;
-  /** Refresh the local Agent list from the main process. */
   load: () => Promise<void>;
-  /** Create (omit `id`) or update (include `id`) a local Agent. */
   save: (request: SaveAgentModelRequest) => Promise<AgentModelDefinition>;
-  /** Delete a local Agent by its stable `agent_model_*` id. */
   remove: (id: string) => Promise<void>;
-  /** Import a shared Agent (by server-side UUID) into the local store. */
   importShared: (
     request: ImportSharedAgentRequest,
   ) => Promise<ImportSharedAgentResponse>;
-  /**
-   * Subscribe to the main → renderer `agents:changed` broadcast so the local
-   * list re-hydrates after any main-process Agent store mutation. Returns an
-   * unsubscribe handle.
-   */
   subscribe: () => () => void;
 }
 
-// Lists can overlap after a mutation and its broadcast. Only the latest read
-// may replace the inventory, even within the same context.
 let loadSequence = 0;
 
 export const useAgentsStore = create<AgentsState>((set, get) => ({
@@ -146,8 +113,6 @@ export const useAgentsStore = create<AgentsState>((set, get) => ({
         loaded: sameScope && state.loaded,
       };
     });
-    // Refresh immediately for a snappy UI; the `agents:changed` broadcast is a
-    // secondary safety net that also re-hydrates.
     await get().load();
     return saved;
   },

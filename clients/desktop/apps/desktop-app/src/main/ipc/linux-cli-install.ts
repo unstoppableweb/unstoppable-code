@@ -25,8 +25,6 @@ const DAEMON_FILES = [
   'w5-commit-log-worker.js',
   ...DAEMON_SECRET_PROTECTION_MEMBERS,
 ];
-// The daemon's execution host entries beside it, and the graph runtime its
-// code-graph hosts share with the CLI: the release's own lists (CAN-5672).
 const DAEMON_HOSTS = 'execution-hosts';
 const RECEIPT = '.cli-install.json';
 
@@ -92,8 +90,6 @@ function installPaths(options: InstallOptions): InstallPaths {
   };
 }
 
-// Walk before reading or creating anything below an existing directory. Never
-// follow a destination ancestor link, including XDG overrides and ~/.local/bin.
 async function directories(
   directory: string,
   create = false,
@@ -134,8 +130,6 @@ async function directories(
   return true;
 }
 
-// One layout projection for both copying and freshness checks: the .deb
-// splits tools/daemon/notices out of resources/cli; an extracted tarball is flat.
 async function distributionMembers(source: string): Promise<
   Array<{
     source: string;
@@ -191,9 +185,6 @@ interface PackageSnapshot {
   files: Array<{ source: string; name: string }>;
 }
 
-// One bounded cache per GUI process. Metadata invalidates it; the durable
-// receipt stores content identity, so inode/permission changes and restarts
-// cannot make an identical package appear outdated.
 let cachedPackageRevision: { identity: string; revision: string } | null = null;
 
 async function snapshotPackage(
@@ -236,8 +227,6 @@ async function snapshotPackage(
   return { identity: identity.digest('hex'), files };
 }
 
-// Never follows a final link or blocks on a FIFO; callers fstat the handle to
-// confirm a regular file before reading it.
 function openUnfollowed(file: string): Promise<fs.FileHandle> {
   return fs.open(
     file,
@@ -245,7 +234,6 @@ function openUnfollowed(file: string): Promise<fs.FileHandle> {
   );
 }
 
-/** The file's text, or null when it is missing, a link or not a regular file. */
 async function readRegularFileIfPresent(file: string): Promise<string | null> {
   let input: fs.FileHandle;
   try {
@@ -361,10 +349,7 @@ async function status(
   if (managed && comparePackage) {
     try {
       revision = await packageRevision(options.bundledCliPath);
-    } catch {
-      // A damaged or unavailable GUI package cannot invalidate the independent
-      // installed CLI or prevent its removal. Explicit install stays strict.
-    }
+    } catch {}
   }
   return {
     ...base,
@@ -377,8 +362,6 @@ async function status(
   };
 }
 
-// Open the source without following links, and create a fresh destination. The
-// whole tree is private and unpublished until every copy and validation succeeds.
 async function copyTree(source: string, destination: string): Promise<void> {
   const stat = await fs.lstat(source);
   if (
@@ -478,7 +461,6 @@ async function requirePayload(directory: string): Promise<void> {
       }
     }
     if (name.startsWith('node_modules/')) {
-      // A raw ENOENT here would read as a missing bundled CLI.
       const stat = await statIfPresent(
         path.join(directory, name, 'package.json'),
       );
@@ -514,7 +496,6 @@ function failure(error: unknown): CliInstallResult {
   };
 }
 
-/** Linux-only host service; the existing IPC contract is unchanged. */
 export function createLinuxCliInstaller(options: InstallOptions): {
   getStatus: () => Promise<CliPathStatus>;
   install: () => Promise<CliInstallResult>;
@@ -536,8 +517,6 @@ export function createLinuxCliInstaller(options: InstallOptions): {
         await directories(paths.root, true, true);
         await directories(paths.versions, true, true);
         await directories(paths.bin, true);
-        // Validate any existing private pointer before replacing it, even when
-        // the public launcher was manually removed.
         const previous = await managedVersion(paths);
         const pointerExists = await statIfPresent(paths.current);
         if (pointerExists && !previous)
@@ -590,17 +569,12 @@ export function createLinuxCliInstaller(options: InstallOptions): {
           await fs.unlink(temporaryPointer);
         }
         temporaryPointer = null;
-        // Never rename over the public command. Upgrades repoint only our
-        // private pointer; exclusive symlink creation preserves racing entries.
         if (refreshed.state === 'missing')
           await fs.symlink(paths.target, paths.launcher);
         return { success: true, error: null };
       } catch (error) {
         return failure(error);
       } finally {
-        // Cleanup must not replace the primary error or reject the IPC result.
-        // A leftover staging directory is private and never executable via the
-        // launcher; complete versions are intentionally retained separately.
         const cleanup: Promise<unknown>[] = [];
         if (staging)
           cleanup.push(fs.rm(staging, { recursive: true, force: true }));
@@ -618,10 +592,6 @@ export function createLinuxCliInstaller(options: InstallOptions): {
             `${paths.launcher} is not managed by ${BRAND.displayName}.`,
           );
         await fs.unlink(paths.launcher);
-        // Deliberately retain ALL complete versions, including the current one.
-        // A CLI, agent, or companion may still lazily load modules/WASM long
-        // after its parent exits. Neither GUI lifecycle nor uninstall proves
-        // quiescence; no process tracker or unsafe age-based GC belongs here.
         return { success: true, error: null };
       } catch (error) {
         return failure(error);

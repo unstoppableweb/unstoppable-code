@@ -36,12 +36,6 @@ type HookChatPluginSelectorModalProps =
 const HOOK_HELPER_COPY =
   'These plugins are added to the chat created by this hook, on top of the project default chat plugins. Only shareable skills and marketplace plugins can be saved to canopy.json.';
 
-/**
- * Shared modal for runtime chat selections and portable pipeline defaults.
- * Runtime mode uses the same full `PluginSelector` as chat composers and
- * settings. Portable mode remains available for pipeline manifests that must
- * resolve across machines.
- */
 export function HookChatPluginSelectorModal(
   props: HookChatPluginSelectorModalProps,
 ): JSX.Element {
@@ -101,8 +95,6 @@ export function HookChatPluginSelectorModal(
         </>
       }
     >
-      {/* The selector's table blocks its capability rows (names and
-          descriptions). */}
       {fullMode ? (
         <div className="flex min-h-0 flex-1 flex-col">
           <p className="px-6 pt-3 text-xs fg-secondary">{helperText}</p>

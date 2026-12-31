@@ -2,7 +2,7 @@ import {
   installRemotePort,
   type RemotePort,
 } from '@canopy/core-runtime/node/chat/host/remote';
-import * as chatTurnEffects from '../../services/chat-turn-effects';
+import * as chatTurnEffects from '@canopy/core-runtime/node/chat/state/services/chat-turn-effects';
 import * as remoteChatSettings from '../remote-chat-settings';
 import * as remoteTurnInput from '../remote-turn-input';
 

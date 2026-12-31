@@ -1,5 +1,3 @@
-// The names the PR state module takes from its host. Electron main binds them
-// once at start; until then each throws, so a missing binding fails loudly.
 import type { GitHubPrStateWriter } from '../pr-state-store';
 import type {
   PrMergeQueueHookSample,
@@ -30,9 +28,7 @@ export interface PrStateHost {
   readPrMergeQueueSnapshot: (
     value: unknown,
   ) => PrMergeQueueSnapshot | undefined;
-  /** Host platform for staged rename retries. */
   platform: string | null;
-  /** Optional retry backoff delay override for tests. */
   sleep?: (ms: number) => Promise<void>;
 }
 

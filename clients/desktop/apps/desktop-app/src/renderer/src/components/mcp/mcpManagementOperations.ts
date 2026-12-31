@@ -1,3 +1,4 @@
+import { raiseActionFailure } from '@/stores/actionFailureStore';
 import { requestMcpRemovalRepair } from '@canopy/ui-app/capability';
 import { reportClientAppError } from '@canopy/desktop-instrumentation/client';
 import type {
@@ -33,14 +34,12 @@ import {
   uninstallDesktopInstalledItem,
 } from '@/lib/desktopMcpSignIn';
 import { pointRefsAt } from '@/lib/mcpServerRefs';
-import { useGitHubStore } from '@/stores/githubStore';
 import type { AccountMcpActions } from '@/hooks/useAccountMcpActions';
 
 export function getDefaultConfigId(configs: McpServerConfigView[]): string {
   return configs.find((config) => config.enabled)?.id ?? configs[0]?.id ?? '';
 }
 
-// START_ACCOUNT refuses longer display names, so every send is capped to it.
 export const CLOUD_DISPLAY_NAME_MAX = 120;
 export const CLOUD_LOOPBACK_UNSUPPORTED =
   "Desktop only. Local addresses can't be reached from the cloud.";
@@ -50,20 +49,11 @@ export const CLOUD_SIGN_IN_REQUIRED =
   'Log in to add this server to your cloud account.';
 export const CLOUD_CONNECT_FAILED =
   'Could not add this server to your cloud account. Try again.';
-// A move carries one configuration into one cloud connection, so references
-// to any other configuration would silently lose its settings.
 export const CLOUD_SINGLE_CONFIG_REQUIRED =
   'This server has more than one configuration. Only single-configuration servers can move to your cloud account.';
-// The cloud only accepts a supplied OAuth client for catalog issuers, so a
-// custom server that can't register one needs an access token instead.
 export const CLOUD_REGISTRATION_UNAVAILABLE =
   "This server doesn't support automatic client registration. Connect it with an access token instead.";
 
-/**
- * The headers a cloud connection stores: the server's headers with the
- * default config's extra headers winning by case-insensitive name, as the
- * local proxy merges them.
- */
 export function cloudMcpHeaders(
   headers: Record<string, SecretValueInput> | undefined,
   configs: McpServerConfigView[],
@@ -84,12 +74,9 @@ export function cloudMcpHeaders(
   };
 }
 
-/** Why the cloud can't store these headers, naming the header at fault. */
 export function cloudHeadersProblem(
   headers: Record<string, SecretValueInput>,
 ): string | undefined {
-  // A saved value was checked when it was stored and main checks it again
-  // once resolved; here only its name is judged.
   const problem = mcpExtraHeadersProblem(
     Object.fromEntries(
       Object.entries(headers).map(([name, value]) => [
@@ -111,7 +98,6 @@ export function cloudHeadersProblem(
   }
 }
 
-/** Why a URL can't back a cloud connection; unparseable input is not judged. */
 export function cloudUrlProblem(url: string): string | undefined {
   let parsed: URL;
   try {
@@ -142,19 +128,12 @@ export function defaultConfigAuthToken(
   return token.trim() ? token : undefined;
 }
 
-/** Whether a cloud request keeps any device secret by reference. */
 export function keepsStoredSecrets(
   values: ReadonlyArray<SecretValueInput | null | undefined>,
 ): boolean {
   return values.some((value) => isStoredSecretValue(value));
 }
 
-/**
- * Copies a device HTTP server to the signed-in cloud account (CAN-6176
- * PR 4b) through `core.integration.mcpAccount.connect`. The renderer names
- * the secret slots the person ticked; main resolves their values from the
- * server's own store and sends them only to the server's own origin.
- */
 export async function copyMcpServerToCloud(input: {
   readonly serverId: string;
   readonly url: string;
@@ -190,7 +169,6 @@ export async function loadSignedInAccountId(): Promise<string | undefined> {
   }
 }
 
-/** Configs without their plaintext tokens; a cloud server keeps its own. */
 export function withoutAuthTokens(
   configs: McpServerConfigView[],
 ): McpServerConfigView[] {
@@ -212,7 +190,6 @@ export function sameHeaders(
   return entries(left) === entries(right);
 }
 
-// A device server's own sign-ins stop mattering once the cloud owns it.
 export async function clearDeviceSignIns(
   server: McpServerDataView,
 ): Promise<void> {
@@ -223,14 +200,11 @@ export async function clearDeviceSignIns(
           serverId: server.definition.id,
           configId: config.id,
         });
-      } catch {
-        // A stale local sign-in is unused once the cloud owns the server.
-      }
+      } catch {}
     }),
   );
 }
 
-/** Every ref form a cloud connection is saved under on this device. */
 export function accountConnectionRefs(
   connection: Pick<AccountMcpConnection, 'id' | 'serverKey' | 'configId'>,
 ): RewriteMcpServerRefsRequest['from'] {
@@ -242,7 +216,6 @@ export function accountConnectionRefs(
 
 export const MOVED_REMOVE_FAILED =
   "Moved to this device, but couldn't remove it from your cloud account. Delete it from the list.";
-// An older cloud answers a removal by only signing the server out.
 export const MOVED_REMOVE_UNSUPPORTED =
   "Moved to this device, but your cloud account can't remove servers yet. Delete it from the list after it updates.";
 export const DELETE_REMOVE_UNSUPPORTED =
@@ -252,7 +225,60 @@ export const DELETED_HERE_REMOVE_FAILED =
 export const DELETED_HERE_REMOVE_UNSUPPORTED =
   "Deleted from this device. It's still in your cloud account, which can't remove servers yet. Delete it from the list after your cloud account updates.";
 
-/** Shared by the legacy row and Marketplace detail; the captured account owns credentials. */
+export function reportMcpFollowUpFailure(
+  message: string,
+  caught?: unknown,
+): void {
+  raiseActionFailure('page:customize', {
+    source: 'mcp-follow-up',
+    message,
+    caught,
+  });
+}
+
+export const REFS_TO_ACCOUNT_INCOMPLETE =
+  "Couldn't move every project and chat to the new MCP server. Some may still use the old one.";
+export const REFS_TO_DEVICE_INCOMPLETE =
+  "Couldn't move every project and chat back to this device's MCP server. Some may still use the account connection.";
+export const REFS_MOVE_OUTDATED =
+  'This MCP server has changed since then. Check which one your projects and chats use.';
+
+export async function moveMcpServerRefs({
+  deviceServerId,
+  from,
+  to,
+  toAccount,
+}: {
+  readonly deviceServerId: string;
+  readonly from: RewriteMcpServerRefsRequest['from'];
+  readonly to: RewriteMcpServerRefsRequest['to'];
+  readonly toAccount: boolean;
+}): Promise<void> {
+  try {
+    await pointRefsAt(from, to);
+  } catch (caught) {
+    reportClientAppError(caught);
+    raiseActionFailure('page:customize', {
+      source: 'mcp-refs-move',
+      message: toAccount
+        ? REFS_TO_ACCOUNT_INCOMPLETE
+        : REFS_TO_DEVICE_INCOMPLETE,
+      caught,
+      retry: async (): Promise<void> => {
+        const { server } = await window.mcpServers.loadServer(deviceServerId);
+        if ((server.definition.httpAuthHandler === 'account') !== toAccount) {
+          raiseActionFailure('page:customize', {
+            source: 'mcp-refs-move',
+            message: REFS_MOVE_OUTDATED,
+          });
+          return;
+        }
+        await pointRefsAt(from, to);
+      },
+    });
+  }
+}
+
 export async function promoteCustomMcpServer(
   row: McpServerIndexEntry,
   credential: { bearerToken?: SecretValueInput; expectedAccountId: string },
@@ -274,11 +300,9 @@ export async function promoteCustomMcpServer(
   ) {
     throw new Error(CLOUD_CONNECT_FAILED);
   }
-  // The URL may have changed since the row was indexed.
   if (!isCloudReadyUrl(definition.url)) {
     throw new Error(cloudUrlProblem(definition.url) ?? CLOUD_HTTPS_REQUIRED);
   }
-  // Configurations may have been added since the row was indexed.
   if (server.configs.length > 1) {
     throw new Error(CLOUD_SINGLE_CONFIG_REQUIRED);
   }
@@ -298,17 +322,11 @@ export async function promoteCustomMcpServer(
     expectedAccountId,
     ...(Object.keys(headers).length > 0 ? { headers } : {}),
     ...(bearerToken ? { bearerToken } : {}),
-    // Saved headers and tokens reach the cloud by reference; main resolves
-    // them against this server and its own URL only.
     ...(keepsStoredSecrets([...Object.values(headers), bearerToken])
       ? { secretSource: { serverId: row.id } }
       : {}),
-    // The cloud can't register an OAuth client for this server and never
-    // takes a user-supplied one for a custom URL; an access token still works.
     onOAuthClientRequired: (): void => onOAuthClientRequired(),
     onStarted: async (connection): Promise<void> => {
-      // The device token stays until the cloud connects: a cancelled move
-      // restores this server by reference, and the reference needs it.
       await saveDesktopMcpServer({
         ...server,
         definition: {
@@ -319,15 +337,15 @@ export async function promoteCustomMcpServer(
         accountConnectionId: connection.id,
       });
       bound = true;
-      // The bound copy still routes through the cloud, so a reference the
-      // rewrite misses keeps working on this device.
-      await pointRefsAt(
-        [{ serverId: row.id, configId: getDefaultConfigId(server.configs) }],
-        { serverId: connection.serverKey, configId: connection.configId },
-      ).catch((): void => undefined);
+      await moveMcpServerRefs({
+        deviceServerId: row.id,
+        from: [
+          { serverId: row.id, configId: getDefaultConfigId(server.configs) },
+        ],
+        to: { serverId: connection.serverKey, configId: connection.configId },
+        toAccount: true,
+      });
     },
-    // A browser sign-in can take a while; drop the token from the server as
-    // it is now, so edits saved meanwhile stay.
     onConnected: async (connection): Promise<void> => {
       const current = (await window.mcpServers.loadServer(row.id)).server;
       await saveDesktopMcpServer({
@@ -336,8 +354,6 @@ export async function promoteCustomMcpServer(
         accountConnectionId: connection.id,
       });
     },
-    // A cancelled promotion puts the row back on this device exactly as it
-    // was, keeping the handler the index held for it before.
     onCancelled: async (connection): Promise<void> => {
       cancelled = true;
       await saveDesktopMcpServer({
@@ -350,17 +366,20 @@ export async function promoteCustomMcpServer(
         },
         accountRouting: 'clear',
       });
-      await pointRefsAt(accountConnectionRefs(connection), {
-        serverId: row.id,
-        configId: getDefaultConfigId(server.configs),
-      }).catch((): void => undefined);
+      await moveMcpServerRefs({
+        deviceServerId: row.id,
+        from: accountConnectionRefs(connection),
+        to: {
+          serverId: row.id,
+          configId: getDefaultConfigId(server.configs),
+        },
+        toAccount: false,
+      });
     },
   });
-  // Its own sign-ins go once the move sticks.
   if (bound && !cancelled) await clearDeviceSignIns(server);
 }
 
-/** Revalidate the account captured before opening a cloud operation. */
 export async function requireCapturedMcpAccount(
   expectedAccountId: string,
 ): Promise<void> {
@@ -369,7 +388,6 @@ export async function requireCapturedMcpAccount(
   }
 }
 
-/** Develop's device removal: a failure opens repair and rethrows. */
 async function deleteDeviceMcpServer(
   serverId: string,
   isCurrent: () => boolean,
@@ -382,17 +400,6 @@ async function deleteDeviceMcpServer(
   }
 }
 
-/**
- * Removes the device server through the installed-item uninstall: the same
- * server removal as `deleteServer`, plus pruning its saved selections and
- * finishing a pending uninstall receipt. An uninstall that never reached the
- * server (it rejected, say on an unrelated inventory read, or confirmed
- * nothing without a failure) falls back to `deleteServer`, which skips the
- * prune. An incomplete removal reports the uninstall's failure and opens
- * repair, unless the host confirmed the server itself is gone and the page's
- * notice took the report: that succeeds, and the notice offers repair
- * (CAN-7362). Without such a notice, as in remote windows, retry remains.
- */
 async function uninstallDeviceMcpServer(
   serverId: string,
   serverName: string,
@@ -404,7 +411,6 @@ async function uninstallDeviceMcpServer(
   try {
     result = await uninstallDesktopInstalledItem({ target });
   } catch (error) {
-    // Recorded, not shown: develop's delete still removes the server.
     reportClientAppError(error);
     await deleteDeviceMcpServer(serverId, isCurrent);
     return;
@@ -416,8 +422,6 @@ async function uninstallDeviceMcpServer(
     )
   )
     return;
-  // An incomplete removal stays with its receipt and repair; ordinary delete
-  // must not bypass a saved custody recovery.
   if (!result.errors.some((error) => error.code === 'uninstall_incomplete')) {
     await deleteDeviceMcpServer(serverId, isCurrent);
     return;
@@ -439,7 +443,6 @@ async function uninstallDeviceMcpServer(
   );
 }
 
-/** Existing deletion order and partial-cloud-removal notices, shared by both entry points. */
 export async function deleteDesktopMcpTarget({
   serverId,
   connection,
@@ -451,11 +454,6 @@ export async function deleteDesktopMcpTarget({
   connection?: AccountMcpConnectionSummary;
   expectedAccountId?: string;
   isCurrent?: () => boolean;
-  /**
-   * New Customize's Delete stands in for the hidden Uninstall, so it removes
-   * the device server the way Uninstall does. Account removal is unchanged.
-   * The name labels the notice when the server goes but cleanup does not.
-   */
   uninstallDeviceServer?: { readonly serverName: string };
 }): Promise<void> {
   if (!serverId && !connection)
@@ -483,20 +481,13 @@ export async function deleteDesktopMcpTarget({
       connection.id,
     );
     if (!removed && isCurrent())
-      useGitHubStore
-        .getState()
-        .addToast(DELETED_HERE_REMOVE_UNSUPPORTED, 'error');
+      reportMcpFollowUpFailure(DELETED_HERE_REMOVE_UNSUPPORTED);
   } catch (error) {
     if (isCurrent())
-      useGitHubStore
-        .getState()
-        .addToast(DELETED_HERE_REMOVE_FAILED, 'error', undefined, {
-          caught: error,
-        });
+      reportMcpFollowUpFailure(DELETED_HERE_REMOVE_FAILED, error);
   }
 }
 
-/** Save destination, rewrite references, then remove source; retain partial-success notices. */
 export async function moveDesktopMcpTarget({
   data,
   connection,
@@ -520,11 +511,8 @@ export async function moveDesktopMcpTarget({
       connection.id,
     );
     if (!removed && isCurrent())
-      useGitHubStore.getState().addToast(MOVED_REMOVE_UNSUPPORTED, 'error');
+      reportMcpFollowUpFailure(MOVED_REMOVE_UNSUPPORTED);
   } catch (error) {
-    if (isCurrent())
-      useGitHubStore
-        .getState()
-        .addToast(MOVED_REMOVE_FAILED, 'error', undefined, { caught: error });
+    if (isCurrent()) reportMcpFollowUpFailure(MOVED_REMOVE_FAILED, error);
   }
 }

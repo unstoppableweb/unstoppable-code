@@ -20,7 +20,6 @@ import {
   serverSecretProtectionFactory,
 } from './server';
 
-/** Closed load-failure reasons; a missing catalog or absent member is not one. */
 export type SecretProtectionLoadFailure =
   | 'identity_mismatch'
   | 'prepare_failed'
@@ -29,7 +28,6 @@ export type SecretProtectionLoadFailure =
 
 export interface NativeSecretProtectionOwner {
   readonly services: Promise<PlatformSecretProtectionServices | null>;
-  /** Why a present native member did not load; null when none was expected. */
   readonly failure: Promise<SecretProtectionLoadFailure | null>;
   closeAdmission(): void;
   drain(signal: AbortSignal): Promise<boolean>;
@@ -42,7 +40,6 @@ interface Loaded {
 
 type ProtectionLifetime = ReturnType<typeof createNativeProtectionLifetime>;
 
-/** Admits calls only while the owner is open, and tracks them for drain. */
 function ownedServices(
   raw: PlatformSecretProtectionServices,
   work: ProtectionLifetime,
@@ -63,7 +60,6 @@ function ownedServices(
       dispatch(options.signal, async (signal) => {
         const result = await raw.readKeySlot(slot, { ...options, signal });
         if (signal.aborted) {
-          // An abandoned probe's consumer may settle before its discard tail.
           if (result.kind === 'present') result.material.fill(0);
           signal.throwIfAborted();
         }
@@ -80,7 +76,6 @@ function ownedServices(
   };
 }
 
-/** Trusted host composition only. Identity errors precede artifact containment. */
 export function createNativeSecretProtectionOwner(
   options: SecretProtectionOptions & NativeArtifactPreparationOptions,
 ): NativeSecretProtectionOwner {
@@ -132,7 +127,6 @@ export function createNativeSecretProtectionOwner(
           work.refuseConfirmation();
         }
       });
-      // Disposal and preparation remain tracked even if the deadline wins.
       void cleanup.catch(() => undefined);
       return work.drain(signal);
     },
@@ -141,7 +135,6 @@ export function createNativeSecretProtectionOwner(
 
 export type SecretProtectionOwnerOptions = SecretProtectionOptions &
   NativeArtifactPreparationOptions & {
-    /** The vault's secure root: it holds the selection and any key file. */
     readonly secureDataRoot: string;
     readonly secureFiles: Pick<
       PlatformSecureFileServices,
@@ -149,20 +142,12 @@ export type SecretProtectionOwnerOptions = SecretProtectionOptions &
     >;
   };
 
-/** Test seams only; production composition passes none. */
 export interface SecretProtectionOwnerSeams {
   readonly native?: (
     options: SecretProtectionOptions & NativeArtifactPreparationOptions,
   ) => NativeSecretProtectionOwner;
 }
 
-/**
- * Trusted host composition only (CAN-10781). On an OS without a server
- * backend this is exactly the native owner, and nothing is read first.
- * Elsewhere it reads the install-time selection: none or `native` composes
- * the same native owner; a server choice composes that backend and never
- * loads the addon; an invalid selection fails closed, never to native.
- */
 export function createSecretProtectionOwner(
   options: SecretProtectionOwnerOptions,
   seams: SecretProtectionOwnerSeams = {},
@@ -215,7 +200,6 @@ export function createSecretProtectionOwner(
     closeAdmission,
     async drain(signal): Promise<boolean> {
       closeAdmission();
-      // The decision is tracked, so `native` is settled once this drains.
       const own = await work.drain(signal);
       const delegated = native ? await native.drain(signal) : true;
       return own && delegated;

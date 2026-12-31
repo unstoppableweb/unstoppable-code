@@ -3,12 +3,17 @@ import {
   agentSecretEnteredValuesSchema,
   CORE_AGENT_SECRET_INSTRUCTION_DEFINITIONS as definitions,
 } from '@canopy/protocol/canopy-core';
-import type {
-  McpSecretRequest,
-  McpSecretRequestOutcome,
-  SecretRequestSubmitRequest,
+import {
+  IPC_CHANNELS,
+  type McpSecretRequest,
+  type McpSecretRequestOutcome,
+  type PersistedPendingQuestion,
+  type SecretRequestSubmitRequest,
 } from '@canopy/desktop-shared/types';
-import type { SendableBrowserWindow } from '../lib/window-send';
+import {
+  sendToAllWindows,
+  type SendableBrowserWindow,
+} from '../lib/window-send';
 import type { ChatSecretScope } from './chat-secret-store';
 import type { AgentSecretCall } from '../canopy-runtime/daemon-agent-secret-route';
 
@@ -27,8 +32,6 @@ function send<C extends AgentSecretCall>(
   call: C,
 ): Promise<ReturnType<(typeof definitions)[C['operation']]['result']['parse']>>;
 async function send(call: AgentSecretCall): Promise<unknown> {
-  // The host imports the secret store during startup. Load its transport
-  // only when a wait opens or a managed process attaches.
   const { sendAgentSecretCall } =
     await import('../canopy-runtime/daemon-agent-secret-route');
   const reply = await sendAgentSecretCall(call);
@@ -38,15 +41,8 @@ async function send(call: AgentSecretCall): Promise<unknown> {
   return result.data;
 }
 
-/**
- * Why the broker didn't take an answer. `refused`: it no longer holds the
- * handle (consumed, expired, or dropped with its lease or a daemon restart),
- * so no answer can land on this form again. `invalid`: the selection didn't
- * match the form. `unavailable`: the daemon didn't answer.
- */
 export type SecretBrokerFailure = 'refused' | 'invalid' | 'unavailable';
 
-/** A failed `submitToBroker`, and whether it failed at or after `take`. */
 export class SecretBrokerError extends Error {
   constructor(
     readonly failure: SecretBrokerFailure,
@@ -69,7 +65,6 @@ export function forgetBinding(binding: Binding): void {
   }).catch(() => undefined);
 }
 
-/** Called only by the live tool wait, before its form is published. */
 export async function registerSecretForm(
   requestId: string,
   scope: ChatSecretScope,
@@ -97,7 +92,36 @@ export async function registerSecretForm(
   return (): void => {
     if (forms.get(requestId) === entry) forms.delete(requestId);
     forgetBinding(entry.binding);
+    if (entry.daemonScope)
+      sendToAllWindows(IPC_CHANNELS.mcpExpireAskUser, { requestId });
   };
+}
+
+export function openSecretForms(scope: {
+  readonly projectId: string;
+  readonly worktreeId: string;
+}): PersistedPendingQuestion[] {
+  return [...forms].flatMap(([requestId, form]) =>
+    form.daemonScope &&
+    form.binding.scope.projectId === scope.projectId &&
+    form.binding.scope.worktreeId === scope.worktreeId
+      ? [
+          {
+            requestId,
+            chatId: form.binding.scope.chatId,
+            questions: [
+              {
+                id: 'secret-request',
+                question: form.questionText,
+                options: [],
+                secret: true,
+                secretRequest: form.request,
+              },
+            ],
+          },
+        ]
+      : [],
+  );
 }
 
 export function secretForm(requestId: string): Form | undefined {
@@ -115,8 +139,6 @@ export async function submitToBroker(
   const { requestId, values, useHeld } = submission;
   const form = forms.get(requestId);
   if (!form) throw new SecretBrokerError('refused', false);
-  // The values never leave this process: the broker validates and reserves
-  // the answer by names only, and native storage takes them from here.
   if (!agentSecretEnteredValuesSchema.safeParse(values).success)
     throw new SecretBrokerError('invalid', false);
   const binding = { handle: form.binding.handle, scope };

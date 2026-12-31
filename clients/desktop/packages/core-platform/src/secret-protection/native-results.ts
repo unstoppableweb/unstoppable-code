@@ -6,7 +6,6 @@ import type {
   PlatformSecretProtectionState,
 } from '@canopy/core-runtime';
 
-/** Native replies are never trusted as DTOs, including replies from a stale addon. */
 export function nativeCode(value: unknown): string {
   if (typeof value !== 'object' || value === null) return 'unknown';
   const code: unknown = Object.getOwnPropertyDescriptor(value, 'code')?.value;
@@ -81,7 +80,6 @@ export function writeResult(value: unknown): PlatformKeySlotWriteResult {
     case 'unsupported_session':
       return { kind: 'blocked', reason: blockReason(code) };
     default:
-      // The native operation has finished, but an unknown reply proves no outcome.
       return { kind: 'uncertain' };
   }
 }

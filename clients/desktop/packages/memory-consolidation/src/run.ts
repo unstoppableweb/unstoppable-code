@@ -53,9 +53,6 @@ import { topicIdentity, type ScopeTopicInventory } from './topic-identity';
 
 export const INDEX_CLIPPED_NOTICE = 'index-clipped';
 
-// Reserve the maximum consumed-note array (26-character ULIDs), plus room for
-// the host's commit envelope. Count JSON escaping and the 64-character digest,
-// rather than raw document bytes. Local and cloud runs share the same bound.
 const REPAIR_COMMIT_RESERVED_BYTES =
   64 * 1024 + 2 + MEMORY_SYNC_LIMITS.commitConsumedNotesMax * (26 + 3);
 
@@ -82,92 +79,50 @@ export interface MemoryConsolidationResult {
   metrics?: MemoryConsolidationMetrics;
   linkHealth?: MemoryLinkHealth;
   reason?: string;
-  /**
-   * A successful run that still had to cut the index at boundaries after
-   * the compaction retry; recorded as the run's reason.
-   */
   notice?: typeof INDEX_CLIPPED_NOTICE;
-  /**
-   * Pending notes and imports the budgets left for a later pass (CAN-10328).
-   * Set on success only; they stay on disk, untouched.
-   */
   carriedOver?: { inboxFiles: number; importFiles: number };
-  /** How many notes and imports this run consumed. */
   consumedFiles?: number;
-  /**
-   * The model call was sent and failed. The provider's reason does not reach
-   * the run, so the host treats it as possibly too long (CAN-10328).
-   */
   requestFailed?: true;
-  /** The input didn't fit its token budget, so nothing was sent. */
   budgetRefused?: true;
 }
 
 export type MemoryConsolidationOutcome = 'success' | 'failure';
 
-/** One structured model call: the run's answer or the index compaction. */
 export interface MemoryConsolidationModelRequest {
   purpose: 'consolidation' | 'compaction';
   input: ConsolidationInput;
   systemPrompt: string;
   userMessage: string;
   schema: Record<string, unknown>;
-  /** A looser schema for runners that validate the terminal result. */
   resultValidationSchema: Record<string, unknown>;
   isResult: (value: unknown) => value is GeneratedConsolidationOutput;
-  /** For runners that see a result they reject. */
   onResultRejected: (payload: unknown) => void;
 }
 
 export interface MemoryConsolidationModelResponse {
-  /** The structured answer, or null when the model gave none. */
   value: unknown;
-  /**
-   * Records how this call's answer ended once the run knows: accepted, or
-   * rejected with a reason. Called at most once.
-   */
   settle?: (outcome: MemoryConsolidationOutcome, reason?: string) => void;
 }
 
-/** What the host writes after a run produced output it accepts. */
 export interface MemoryConsolidationApplyPlan {
-  /** Measurements of this exact plan, committed atomically by synced hosts. */
   consolidation: MemoryConsolidationMeasurement;
-  /** The index (pruned topics' lines removed) and the topics to write. */
   output: ConsolidationOutput;
-  /** False when a partial answer left nothing to write. */
   writesDocuments: boolean;
-  /** Inbox notes and imports the run consumed; empty for a partial run. */
   consumedInboxFiles: ConsolidationInputFile[];
   consumedImportFiles: ConsolidationInputFile[];
-  /** Topics to archive, each re-checked by the host right before its move. */
   prunedTopics: ConsolidationInputFile[];
   now: Date;
 }
 
-/**
- * The host's side of a run. The model is injected; listings, prune checks
- * and the write read and change the host's storage.
- */
 export interface MemoryConsolidationPorts {
   model: (
     request: MemoryConsolidationModelRequest,
   ) => Promise<MemoryConsolidationModelResponse>;
   shouldContinue?: () => boolean | Promise<boolean>;
-  /**
-   * Every topic the scope holds now, read from the scope itself. One port for
-   * the names and the identities, so the write policy and the index links of
-   * a run can never be built from different views of the scope.
-   */
   listScopeTopics: () => Promise<ScopeTopicInventory>;
-  /** The prune candidates still unused and unchanged now. */
   confirmPrunable: (
     candidates: ConsolidationInputFile[],
   ) => Promise<ConsolidationInputFile[]>;
-  /**
-   * False cancels. True means the exact plan committed. Hosts whose final
-   * prune check can retain topics return the effective tree under their lock.
-   */
   apply: (
     plan: MemoryConsolidationApplyPlan,
   ) => Promise<boolean | { tree: ConsolidationOutput }>;
@@ -228,12 +183,6 @@ async function callModel(
   return { output: response.value, settle };
 }
 
-/**
- * Brings an over-limit index back within its limits: one compaction retry,
- * accepted only when its output is fully valid (so a bad retry never turns a
- * good run partial), then a boundary-aware cut of whatever is still over.
- * Returns null when the cut would leave no index at all.
- */
 async function fitIndexToLimits(
   input: ConsolidationInput,
   output: ConsolidationOutput,
@@ -303,10 +252,6 @@ function warnAboutCleanOmission(
   input: ConsolidationInput,
   ports: MemoryConsolidationPorts,
 ): void {
-  // Reachable only through files no budget can hold (saved notes are clamped
-  // far below it, and import staging refuses such sources): an oldest file
-  // that alone busts the budget selects nothing yet leaves work pending, so
-  // surface it rather than letting a 'clean' classification hide it.
   warnAboutOmission(
     input.omittedInboxFiles,
     'inbox',
@@ -326,11 +271,6 @@ function pruneCandidates(
   output: ConsolidationOutput,
   now: Date,
 ): ConsolidationInputFile[] {
-  // Topic files this run just rewrote must never be pruned: their input
-  // snapshot still carries pre-run usage and timestamps, but the written
-  // file will hold the freshly consolidated content the MEMORY.md index
-  // references. Compared by topic identity: a case-variant rewrite lands
-  // in the same file on macOS and Windows.
   const writtenTopics = new Set(
     (output.topicFiles ?? []).map((topic) => topicIdentity(topic.filename)),
   );
@@ -383,15 +323,6 @@ function windowLabel(budget: ConsolidationTokenBudget): string {
 const LARGER_WINDOW =
   'Choose a model with a larger context window for the Memory row in Settings > Models.';
 
-/**
- * Why this input cannot be sent within its token budget, or null. An index
- * too large for the window is refused rather than cut: consolidation rewrites
- * the whole index, so sending part of it would drop the rest. A run with
- * a problem calls no model and consumes nothing, and the reason is its
- * visible status, so no run repeats an oversized request (CAN-10328). The
- * reason is a fragment: the memory panel shows it after "Couldn't
- * consolidate memories:".
- */
 export function consolidationBudgetProblem(
   input: ConsolidationInput,
 ): string | null {
@@ -401,7 +332,6 @@ export function consolidationBudgetProblem(
     (input.omittedInboxFiles?.fileCount ?? 0) +
     (input.omittedImportFiles?.fileCount ?? 0);
   if (consolidationPromptBaseTokens(input) > budget.promptTokens) {
-    // Blame the index only when the window could hold the prompt without it.
     return consolidationPromptBaseTokens({ ...input, memoryMd: '' }) <=
       budget.promptTokens
       ? `the memory index is too large for ${windowLabel(budget)}. To shorten it, open Your memories in Settings > Memory and edit the index. Or choose a model with a larger context window for the Memory row in Settings > Models.`
@@ -434,13 +364,6 @@ function fitsBudget(input: ConsolidationInput, userMessage: string): boolean {
   );
 }
 
-/**
- * One consolidation run over input the host collected: asks the model,
- * validates and normalizes its answer, compacts or clips an over-limit index,
- * resolves index references, decides what to prune, and hands the result to
- * the host's `apply`. Every storage effect goes through `ports`, so the
- * desktop and the Cloud run the same rules over their own storage.
- */
 export async function runMemoryConsolidation(
   input: ConsolidationInput,
   ports: MemoryConsolidationPorts,
@@ -458,7 +381,6 @@ export async function runMemoryConsolidation(
   const carried =
     (input.omittedInboxFiles?.fileCount ?? 0) +
     (input.omittedImportFiles?.fileCount ?? 0);
-  // A clean scope with nothing left over has nothing to send, however large.
   const budgetProblem =
     clean && carried === 0 ? null : consolidationBudgetProblem(input);
   if (budgetProblem !== null) {
@@ -499,7 +421,6 @@ export async function runMemoryConsolidation(
   } catch (error) {
     const reason = errorMessage(error);
     ports.warn(reason, 'LOCAL_MEMORY_CONSOLIDATION_FAILED');
-    // An aborted call says nothing about the request's size.
     return {
       status: 'failed',
       inputHash: input.inputHash,
@@ -526,8 +447,6 @@ export async function runMemoryConsolidation(
     ports.warn(reason, 'LOCAL_MEMORY_CONSOLIDATION_INVALID_OUTPUT');
     return { status: 'invalid-output', inputHash: input.inputHash, reason };
   }
-  // The chat history profile is generated from chat titles and replaced on
-  // every scan; anything consolidation merged into it would be lost then.
   output = keepChatHistoryProfile(input.memoryMd, output);
   let indexClipped = false;
   const partial = diagnostics.length > 0;
@@ -558,7 +477,6 @@ export async function runMemoryConsolidation(
 
   let metrics: MemoryConsolidationMetrics | undefined;
   let linkHealth: MemoryLinkHealth | undefined;
-  // The notes and imports the applied plan consumed.
   let consumedFiles = 0;
   try {
     const existingNames = (await ports.listScopeTopics()).names;
@@ -569,10 +487,6 @@ export async function runMemoryConsolidation(
         existingNames,
       );
     const now = ports.now();
-    // The prune set is validated against live state before MEMORY.md is
-    // written: a candidate vetoed here keeps both its topic file and its
-    // index line. Candidates that survive have their index lines stripped
-    // below and are re-checked once more right before each move.
     const prunedTopics = await ports.confirmPrunable(
       partial ? [] : pruneCandidates(input, output, now),
     );
@@ -591,8 +505,6 @@ export async function runMemoryConsolidation(
       memoryMd: stripPrunedIndexLines(output.memoryMd, prunedTopics),
       topicFiles: Array.from(topics.values()),
     };
-    // A partial answer promises that original documents survive byte-for-byte.
-    // Repair only safe additions later, after a complete answer can be applied.
     const repaired = partial
       ? {
           tree: repairInput,
@@ -601,9 +513,6 @@ export async function runMemoryConsolidation(
         }
       : repairMemoryLinks(repairInput);
     if (!partial && !isMemoryIndexWithinLimits(repaired.tree.memoryMd)) {
-      // Canonical filenames may expand after the model's fitted output. Never
-      // clip facts to make room for automatic repairs: retain the whole input
-      // and source notes for a compacted retry instead.
       const reason = 'memoryMd: link repair exceeds index limits';
       settle('failure', reason);
       return { status: 'invalid-output', inputHash: input.inputHash, reason };
@@ -625,8 +534,6 @@ export async function runMemoryConsolidation(
     const requiredTopics = (repaired.tree.topicFiles ?? []).filter((topic) =>
       changed.has(topicIdentity(topic.filename)),
     );
-    // Generated writes and pruning are mandatory. Only additional repairs to
-    // untouched documents may wait; never split source consumption from output.
     let bytes =
       REPAIR_COMMIT_RESERVED_BYTES +
       2 +

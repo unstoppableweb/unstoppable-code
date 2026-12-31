@@ -20,9 +20,6 @@ function isRanked(
   return 'score' in fact;
 }
 
-// Memoized: list views append pages by replacing the array while keeping the
-// same fact object references, so unchanged cards skip re-rendering as long as
-// callers pass a stable onSelect (see the useCallback in fact-corpus-view).
 function FactCardComponent({ fact, onSelect }: FactCardProps): JSX.Element {
   const { blockClassName } = useSettingsPrivacy();
   const badges = (

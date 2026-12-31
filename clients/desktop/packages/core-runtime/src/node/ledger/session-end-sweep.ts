@@ -38,10 +38,6 @@ const OPEN_STATUSES: readonly [
 
 interface SessionEndIntent extends LedgerSessionEndTransition {
   readonly identity: string;
-  /**
-   * The target's scopes when the intent was recorded, so replay still finds
-   * a scope that a lifecycle relocation has since moved to another container.
-   */
   readonly ledgerIds?: readonly string[];
 }
 
@@ -68,8 +64,6 @@ export interface LedgerSessionEndSweepOptions {
 function transitionIdentity(transition: LedgerSessionEndTransition): string {
   return JSON.stringify([
     transition.target.projectId,
-    // The saved ID, not the current one: journals store this identity and
-    // command keys hash it, so a recomputed one must match what was saved.
     transition.target.worktreeId,
     transition.actor.kind,
     transition.actor.originKey,
@@ -270,12 +264,6 @@ function recipientOriginKey(
   return actor.kind === 'user' ? 'user:local' : actorOriginKey(actor);
 }
 
-/**
- * Follows a recipient chat whose own archive is still pending to that
- * archive's recipient, so a hand-back never lands on an archived chat that its
- * own (earlier-fenced) sweep has passed. Replay passes its startup snapshot,
- * so the order intents settle in does not matter.
- */
 function liveRecipient(
   intent: SessionEndIntent,
   pending: readonly SessionEndIntent[],
@@ -321,7 +309,6 @@ function targetContainers(
       entryId: target.worktreeId,
     },
   ];
-  // Default Bot only: the Ledger container contract pins advisor_entry.
   if (target.projectId === APP_ADVISOR_PROJECT_ID) {
     containers.push({
       kind: 'advisor_entry',
@@ -363,7 +350,6 @@ function isMissingDatabase(error: unknown): boolean {
   return error.code === 'ENOENT' || error.code === 'ENOTDIR';
 }
 
-/** Durable, replayable hand-back work owned by Ledger core. */
 export class LedgerSessionEndSweep {
   private readonly options: LedgerSessionEndSweepOptions;
   private journalTail: Promise<void> = Promise.resolve();
@@ -373,7 +359,6 @@ export class LedgerSessionEndSweep {
     this.options = options;
   }
 
-  /** Persists one transition before returning and schedules, but never awaits, its sweep. */
   record(
     transition: LedgerSessionEndTransition,
   ): Promise<'recorded' | 'not_needed' | 'failed'> {
@@ -426,7 +411,6 @@ export class LedgerSessionEndSweep {
     return 'recorded';
   }
 
-  /** Replays every durable transition; unresolved work remains in the journal. */
   async replay(): Promise<'settled' | 'incomplete'> {
     let exists: boolean;
     try {
@@ -497,7 +481,6 @@ export class LedgerSessionEndSweep {
           .finally(resolve);
       });
     });
-    // Replay handles its failures above; the host awaits only intent durability.
     void this.track(work);
   }
 
@@ -585,7 +568,6 @@ export class LedgerSessionEndSweep {
       });
       checkNotAborted(signal);
       for (const scope of scopes) {
-        // An archived scope takes no entries, here or in its mirror.
         if (scope.lifecycleState === 'active') {
           scopesById.set(scope.scope.ledgerId, scope);
         }
@@ -620,9 +602,6 @@ export class LedgerSessionEndSweep {
         actors,
         to,
       );
-      // A chat recipient may be archived after the journal was read, and its
-      // own sweep may already have run past this hand-back's revision, so
-      // each commit re-checks it; an archived chat's work goes to the person.
       let checkArchived = to.kind === 'chat';
       checkNotAborted(signal);
       let cursor: string | undefined;
@@ -675,7 +654,6 @@ export class LedgerSessionEndSweep {
     }
   }
 
-  /** Best effort: replay falls back to the target's current containers. */
   private async targetLedgerIds(
     target: LedgerSessionEndTransition['target'],
   ): Promise<string[] | null> {
@@ -805,9 +783,7 @@ export class LedgerSessionEndSweep {
           revision: change.revision,
         });
       }
-    } catch {
-      // The store committed; an interface listener cannot undo its receipt.
-    }
+    } catch {}
   }
 
   private async removeIntent(identity: string): Promise<void> {
@@ -850,9 +826,7 @@ export class LedgerSessionEndSweep {
   private fail(code: string): void {
     try {
       this.options.recordFailure(code);
-    } catch {
-      // Diagnostics do not change durable Ledger work.
-    }
+    } catch {}
   }
 }
 

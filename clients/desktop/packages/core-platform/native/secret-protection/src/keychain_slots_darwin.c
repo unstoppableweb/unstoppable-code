@@ -1,7 +1,3 @@
-/* CAN-4501: Node-API only. No Electron, subprocess, logging or fallback.
- * File Keychain interaction is disabled except during serialized unlock-only UI.
- * A query's authentication-UI flag alone does not suppress legacy Keychain UI.
- */
 #include <node_api.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
@@ -29,7 +25,6 @@ static _Atomic bool interaction_owned = false;
 static pthread_once_t interaction_once = PTHREAD_ONCE_INIT;
 static _Atomic unsigned long interactive_calls = 0;
 static _Atomic unsigned long api_calls = 0;
-// The JS thread must never wait on a gate held across Security.framework calls.
 static _Atomic size_t owned_bytes = 0;
 
 typedef struct {
@@ -71,7 +66,6 @@ static bool mutation(const request *r) {
     return !strcmp(r->operation, "create") || !strcmp(r->operation, "replace") || !strcmp(r->operation, "delete");
 }
 
-/* Only documented, unambiguous statuses become absence or refusal. */
 static const char *outcome(OSStatus status, const request *r) {
     if (status == errSecSuccess) return "ok";
     if (!strcmp(r->operation, "unlock") &&
@@ -89,10 +83,6 @@ static const char *outcome(OSStatus status, const request *r) {
     return mutation(r) ? "uncertain" : "unavailable";
 }
 
-/* Instrument every potentially interactive API entry, not an assumed zero.
- * If another embedding library changes the process-wide policy, refuse before
- * entering one. Only the unlock-only phase may enable interaction under gate.
- */
 static bool may_enter(void) {
     Boolean allowed = true;
     if (!interaction_owned || SecKeychainGetUserInteractionAllowed(&allowed) != errSecSuccess) return false;
@@ -104,7 +94,6 @@ static bool may_enter(void) {
 static OSStatus unlock_keychain(request *r, SecKeychainRef keychain) {
     atomic_fetch_add(&interactive_calls, 1);
 #if KEYCHAIN_FIXTURE
-    /* Fixture builds NEVER enable UI, even if a test accidentally asks for it. */
     if (!strcmp(r->fixture_unlock, "success")) {
         const char *password = "disposable-test-keychain";
         return SecKeychainUnlock(keychain, (UInt32)strlen(password), password, true);
@@ -117,7 +106,6 @@ static OSStatus unlock_keychain(request *r, SecKeychainRef keychain) {
     (void)r;
     OSStatus status = SecKeychainSetUserInteractionAllowed(true);
     if (status == errSecSuccess) status = SecKeychainUnlock(keychain, 0, NULL, false);
-    /* No slot API runs here, and gate is held until suppression is restored. */
     if (SecKeychainSetUserInteractionAllowed(false) != errSecSuccess) {
         interaction_owned = false;
         return errSecNotAvailable;
@@ -141,8 +129,6 @@ static void execute(napi_env env, void *data) {
     if (!observing) pthread_mutex_lock(&gate);
     r->code = "unavailable";
     if (!interaction_owned) goto done;
-    /* SecKeychainOpen/GetStatus observe only; never inspect the interaction
-     * switch or wait on the slot gate while an unlock dialog is up. */
     if (!observing && !may_enter()) goto done;
     status = policy_open_keychain(r->fixture_path, &keychain);
     if (status != errSecSuccess) { r->code = outcome(status, r); goto done; }
@@ -209,7 +195,7 @@ static void execute(napi_env env, void *data) {
     }
 done:
     if (access) CFRelease(access);
-    if (found) CFRelease(found); /* Security.framework's copies are not owned by us. */
+    if (found) CFRelease(found);
     if (bytes) CFRelease(bytes);
     if (attributes) CFRelease(attributes);
     if (query) CFRelease(query);
@@ -248,7 +234,6 @@ static void complete(napi_env env, napi_status status, void *data) {
     free(r);
     atomic_fetch_sub(&owned_bytes, sizeof(request));
     napi_delete_async_work(env, work);
-    /* No operation or owned mutation bytes remain when the promise settles. */
     napi_resolve_deferred(env, deferred, result);
 }
 
@@ -306,7 +291,6 @@ static napi_value run(napi_env env, napi_callback_info info) {
 }
 
 #if KEYCHAIN_FIXTURE
-/* Test-only exports: absent from the product binary and refused by its loader. */
 static napi_value fixture_control(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value args[2], result;
@@ -324,8 +308,6 @@ static napi_value fixture_control(napi_env env, napi_callback_info info) {
         napi_throw_error(env, NULL, "Fixture interaction policy unavailable."); return undefined(env);
     }
     if (!strcmp(operation, "create")) {
-        /* Noninteractive SecKeychainSetSettings can fail after creation succeeds.
-         * Keep default settings; lock/unlock tests control state explicitly. */
         status = SecKeychainCreate(path, (UInt32)strlen(password), password, false, NULL, &keychain);
     } else {
         status = SecKeychainOpen(path, &keychain);

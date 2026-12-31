@@ -34,13 +34,6 @@ import {
   type PersonalUpgradeJournal,
 } from './personal-upgrade-journal';
 
-/*
- * CAN-9912 L6: core-runtime orchestration for personal-to-organization
- * project conversion (`core.workspace.personalUpgrade.convert`), status
- * inspection + terminal acknowledgement (`core.workspace.personalUpgrade.status`),
- * and startup recovery (`resume()`).
- */
-
 export const CORE_WORKSPACE_PERSONAL_UPGRADE_CONVERSION_OPERATIONS: readonly string[] =
   [
     'core.workspace.personalUpgrade.status',
@@ -218,8 +211,6 @@ export function createPersonalUpgradeConversionService(
     if (
       current.accountId !== identity.accountId ||
       current.credentialGeneration !== identity.credentialGeneration ||
-      // Portal is retired (CAN-5986): no desktop session can be current, so
-      // work bound to one is refused.
       sessionId !== undefined
     ) {
       throw new PersonalUpgradeAccountChangedError();
@@ -691,9 +682,7 @@ export function createPersonalUpgradeConversionService(
           if (error instanceof ObsoleteProjectResumeError) continue;
           try {
             deps.onResumeFailure?.();
-          } catch {
-            /* Recovery survives observers. */
-          }
+          } catch {}
         }
       }
     },

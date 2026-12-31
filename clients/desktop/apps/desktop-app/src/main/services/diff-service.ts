@@ -1,11 +1,9 @@
-import { mapWithConcurrency } from '../lib/concurrency';
 import { execFile } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { dirname, join, posix, sep, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import type {
   RemoteControlChangedFile,
-  RemoteControlChangedFilesPayload,
   RemoteControlDiffPayload,
   RemoteControlDiffReadPayload,
 } from '@canopy/desktop-shared/types';
@@ -14,20 +12,17 @@ import {
   resolveWorktreeCwd,
   resolveWorktreeTargetIds,
 } from '../lib/resolve-worktree';
-import {
-  estimateUntrackedChanges,
-  MAX_UNTRACKED_FILES,
-  type UntrackedChange,
-} from '../lib/untracked-line-estimate';
 import { validateId } from '../lib/validation';
 import { resolveEffectiveBaseBranchForRepo } from '../lib/worktree-base-branches';
-import { listWorkspaceWorktreeRepoEntries } from '../lib/worktree-repo-entries';
-import { isMultiRepoWorkspace } from '../lib/workspace-registry';
 import { RemoteControlServiceError } from './remote-control-service-error';
 import {
   secretSafeView,
   SecretViewUnavailableError,
 } from '../agent-secrets/view-redaction';
+import type {
+  Screened,
+  SecretSafeReply,
+} from '../agent-secrets/secret-safe-view';
 import { guardBotEntry } from '../bots/bot-entry-guard';
 
 const execFileAsync = promisify(execFile);
@@ -91,15 +86,6 @@ async function gitAllowDiffExit(args: string[], cwd: string): Promise<string> {
       return error.stdout.trimEnd();
     }
     throw error;
-  }
-}
-
-async function isGitRepositoryRoot(cwd: string): Promise<boolean> {
-  try {
-    const topLevel = await git(['rev-parse', '--show-toplevel'], cwd);
-    return (await realpath(topLevel)) === (await realpath(cwd));
-  } catch {
-    return false;
   }
 }
 
@@ -218,16 +204,6 @@ type NumstatEntry =
   | { readonly insertions: number; readonly deletions: number }
   | { readonly binary: true };
 
-/**
- * Parse a `git diff --numstat` output frame into a map keyed by file path so
- * the per-file insertion/deletion counts can be merged onto the entries
- * `listChangedFiles` / `listCommittedChangedFiles` produced from
- * `git status` / `git diff --name-status`.
- *
- * Binary files surface as `-` for both fields in numstat output; they are
- * recorded as binary (REG-3024), so the caller's RemoteControlChangedFile carries
- * `binary: true` and keeps `insertions` / `deletions` undefined.
- */
 function parseNumstat(output: string): Map<string, NumstatEntry> {
   const result = new Map<string, NumstatEntry>();
   if (!output) return result;
@@ -301,7 +277,6 @@ function mergeChangedFiles(
 }
 
 interface CommittedDiffBase {
-  /** Ref the committed set diffs against (e.g. `origin/develop`). */
   baseRef: string;
   mergeBase: string;
 }
@@ -327,29 +302,12 @@ async function resolveUpstreamDiffBase(
   return { baseRef: upstream, mergeBase };
 }
 
-/**
- * Resolves the ref the "committed" changed-file set (and committed diff
- * reads) compare against.
- *
- * Prefers the worktree's effective base branch, resolved from local data
- * only like the overview diff stats (`getWorktreeDiffStatsOnly`), so the file
- * list and the +N/-M numbers agree. After a remote default-branch change the
- * stored default can lag until a remote-capable refresh (`getWorktreeStats`)
- * records the new one; both then converge. The `@{upstream}` fallback covers
- * checkouts with no resolvable base, but it is not sufficient alone:
- * `git push -u` retargets the upstream to the branch's own remote ref, which
- * collapses an upstream-based committed diff to zero files while the stats
- * pill keeps reporting the branch's changes against its base.
- */
 async function resolveCommittedDiffBase(
   workspaceId: string,
   worktreeId: string,
   cwd: string,
   repoId?: string,
 ): Promise<CommittedDiffBase | null> {
-  // Local only, as for the overview diff stats: a Portal worktree snapshot
-  // builds this inline in the serial command loop, so a remote that waits on
-  // a credential helper would stall every Portal command queued behind it.
   const effective = await resolveEffectiveBaseBranchForRepo({
     projectId: workspaceId,
     worktreeId,
@@ -381,7 +339,6 @@ async function resolveCommittedDiffBase(
 
 async function listChangedFilesAtPath(
   cwd: string,
-  options: { estimateUntrackedLines?: boolean } = {},
 ): Promise<RemoteControlChangedFile[]> {
   const [status, numstatOutput] = await Promise.all([
     git(
@@ -423,36 +380,7 @@ async function listChangedFilesAtPath(
         },
       ];
     });
-  const withNumstat = mergeNumstatIntoFiles(files, parseNumstat(numstatOutput));
-  if (options.estimateUntrackedLines === false) {
-    return withNumstat;
-  }
-  // `git diff --numstat HEAD` has no row for untracked files, so they would
-  // reach web/mobile without counts while the desktop activity panel shows
-  // `+N`. Estimate them the same way that panel does.
-  const untrackedPaths = withNumstat
-    .filter((file) => file.status === 'untracked')
-    .map((file) => file.filePath)
-    .slice(0, MAX_UNTRACKED_FILES);
-  if (untrackedPaths.length === 0) {
-    return withNumstat;
-  }
-  const estimates = await estimateUntrackedChanges(cwd, untrackedPaths);
-  const changeByPath = new Map<string, UntrackedChange>();
-  untrackedPaths.forEach((filePath, index) => {
-    const estimate = estimates[index];
-    if (estimate !== undefined) {
-      changeByPath.set(filePath, estimate);
-    }
-  });
-  return withNumstat.map((file) => {
-    const change = changeByPath.get(file.filePath);
-    if (change === undefined) return file;
-    // A binary untracked file has no lines to count (REG-3024).
-    return change.binary
-      ? { ...file, binary: true }
-      : { ...file, insertions: change.insertions, deletions: 0 };
-  });
+  return mergeNumstatIntoFiles(files, parseNumstat(numstatOutput));
 }
 
 async function resolveDiffWorktreeCwd(
@@ -469,31 +397,6 @@ async function resolveDiffWorktreeCwd(
   );
   await guardBotEntry(resolvedProjectId, [cwd]);
   return cwd;
-}
-
-export async function listChangedFiles(
-  workspaceId: string,
-  worktreeId: string,
-): Promise<RemoteControlChangedFile[]> {
-  validateId(workspaceId, 'workspaceId');
-  validateId(worktreeId, 'worktreeId');
-  const cwd = await resolveDiffWorktreeCwd(workspaceId, worktreeId);
-  return listChangedFilesAtPath(cwd);
-}
-
-async function listCommittedChangedFilesAtPath(
-  workspaceId: string,
-  worktreeId: string,
-  cwd: string,
-  repoId?: string,
-): Promise<RemoteControlChangedFile[]> {
-  const base = await resolveCommittedDiffBase(
-    workspaceId,
-    worktreeId,
-    cwd,
-    repoId,
-  );
-  return listCommittedChangedFilesForBase(cwd, base);
 }
 
 async function listCommittedChangedFilesForBase(
@@ -531,72 +434,9 @@ async function listCommittedChangedFilesForBase(
   );
 }
 
-export async function listCommittedChangedFiles(
-  workspaceId: string,
-  worktreeId: string,
-): Promise<RemoteControlChangedFile[]> {
-  validateId(workspaceId, 'workspaceId');
-  validateId(worktreeId, 'worktreeId');
-  const cwd = await resolveDiffWorktreeCwd(workspaceId, worktreeId);
-  return listCommittedChangedFilesAtPath(workspaceId, worktreeId, cwd);
-}
-
-export async function listChangedFileSets(
-  workspaceId: string,
-  worktreeId: string,
-): Promise<RemoteControlChangedFilesPayload> {
-  validateId(workspaceId, 'workspaceId');
-  validateId(worktreeId, 'worktreeId');
-  const cwd = await resolveDiffWorktreeCwd(workspaceId, worktreeId);
-  if (isMultiRepoWorkspace(workspaceId)) {
-    const repos = await listWorkspaceWorktreeRepoEntries(workspaceId, cwd);
-    const sets = await mapWithConcurrency(repos, 4, async (repo) => {
-      if (!(await isGitRepositoryRoot(repo.repoPath))) {
-        return { uncommitted: [], committed: [] };
-      }
-      const [uncommitted, committed] = await Promise.all([
-        listChangedFilesAtPath(repo.repoPath),
-        listCommittedChangedFilesAtPath(
-          workspaceId,
-          worktreeId,
-          repo.repoPath,
-          repo.repoId,
-        ),
-      ]).catch(() => [[], []] as const);
-      const withRepoIdentity = (
-        file: RemoteControlChangedFile,
-      ): RemoteControlChangedFile => ({
-        ...file,
-        repoId: repo.repoId,
-        repoName: repo.repoName,
-      });
-      return {
-        uncommitted: uncommitted.map(withRepoIdentity),
-        committed: committed.map(withRepoIdentity),
-      };
-    });
-    return {
-      workspaceLocalId: workspaceId,
-      worktreeLocalId: worktreeId,
-      uncommitted: sets.flatMap((set) => set.uncommitted),
-      committed: sets.flatMap((set) => set.committed),
-    };
-  }
-  const [uncommitted, committed] = await Promise.all([
-    listChangedFilesAtPath(cwd),
-    listCommittedChangedFilesAtPath(workspaceId, worktreeId, cwd),
-  ]);
-  return {
-    workspaceLocalId: workspaceId,
-    worktreeLocalId: worktreeId,
-    uncommitted,
-    committed,
-  };
-}
-
 export async function readDiff(
   request: RemoteControlDiffReadPayload,
-): Promise<RemoteControlDiffPayload> {
+): Promise<SecretSafeReply<RemoteControlDiffPayload>> {
   validateId(request.workspaceId, 'workspaceId');
   validateId(request.worktreeId, 'worktreeId');
   const cwd = await resolveDiffWorktreeCwd(
@@ -606,9 +446,6 @@ export async function readDiff(
   );
   const filePath = await validateDiffPathInsideWorktree(cwd, request.path);
   const source = normalizeDiffReadSource(request.source);
-  // Resolve history only for sources that need it, sharing the same base
-  // between committed metadata and the patch. Keep the complete source roster:
-  // the shared diff viewer displays it even when the patch targets one path.
   const basePromise =
     source === 'uncommitted'
       ? Promise.resolve(null)
@@ -619,9 +456,7 @@ export async function readDiff(
           request.repoId,
         );
   const [uncommitted, committed, base] = await Promise.all([
-    source === 'committed'
-      ? []
-      : listChangedFilesAtPath(cwd, { estimateUntrackedLines: false }),
+    source === 'committed' ? [] : listChangedFilesAtPath(cwd),
     source === 'uncommitted'
       ? []
       : basePromise.then((resolvedBase) =>
@@ -667,39 +502,34 @@ export async function readDiff(
           ? `${base.mergeBase.slice(0, 12)}..WORKTREE`
           : 'HEAD..WORKTREE'
         : undefined;
-  // The patch is withheld whole when what it shows holds an agent secret
-  // value, or a file in it is a secrets file.
-  if (patch)
-    await withholdSecretPatch(
-      patch,
-      filePath !== undefined && !selectedFile
-        ? [join(cwd, filePath)]
-        : (selectedFile ? [selectedFile] : files).flatMap((file) => [
-            join(cwd, file.filePath),
-            ...(file.previousPath ? [join(cwd, file.previousPath)] : []),
-          ]),
-    );
+  const screenedPatch: Screened<string> =
+    patch === ''
+      ? ''
+      : await screenPatch(
+          patch,
+          filePath !== undefined && !selectedFile
+            ? [join(cwd, filePath)]
+            : (selectedFile ? [selectedFile] : files).flatMap((file) => [
+                join(cwd, file.filePath),
+                ...(file.previousPath ? [join(cwd, file.previousPath)] : []),
+              ]),
+        );
   return {
     workspaceLocalId: request.workspaceId,
     worktreeLocalId: request.worktreeId,
     ...(filePath ? { filePath } : {}),
     files,
-    patch,
+    patch: screenedPatch,
     ...(rangeLabel ? { rangeLabel } : {}),
   };
 }
 
-/**
- * Throws a Portal error, so the patch is withheld whole, when what it shows
- * holds an agent secret value or one of `paths` is a secrets file: a patch
- * shows parts of files with diff markers, so it can't be redacted.
- */
-async function withholdSecretPatch(
+async function screenPatch(
   patch: string,
   paths: readonly string[],
-): Promise<void> {
+): Promise<Screened<string>> {
   try {
-    await secretSafeView({ kind: 'patch', patch, paths });
+    return (await secretSafeView({ kind: 'patch', patch, paths })).patch;
   } catch (error) {
     if (error instanceof SecretViewUnavailableError)
       throw new RemoteControlServiceError('invalid_target', error.message);

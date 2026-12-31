@@ -31,9 +31,7 @@ export interface CopilotPilotState {
   readonly migration: MigrationStorage;
   readonly writer: VaultFamilyWriter;
   read(): CopilotAuthorityBundle;
-  /** Affirmative authenticated unused-state projection, including repository history. */
   unused(): boolean;
-  /** Trusted combined control/authority transaction; no independent binding writer. */
   compareExchange(
     expectedSequence: number,
     next: CopilotAuthorityBundle,
@@ -134,7 +132,6 @@ export function createCopilotPilotComposition(options: {
     const result = store.writeCopilotAuthority({ expected, next: encoded });
     if (result.kind === 'written') return true;
     if (result.kind === 'not_written') return false;
-    // A faulted COMMIT can have landed. Reopen the same store, never remint identity.
     options.reconcile();
     if (!store.reopen()) throw new CopilotAuthorityJournalError('unconfirmed');
     const observed = store.readCopilotAuthority();
@@ -150,7 +147,6 @@ export function createCopilotPilotComposition(options: {
     const { stored, bundle } = load();
     const next = copilotAuthorityBundle(input, keys().vaultId);
     if (bundle.authority.sequence !== expected) return false;
-    // Older builds refuse v2; trusted callers cannot erase its lineage to downgrade.
     if (next.version < bundle.version)
       throw new CopilotAuthorityJournalError('corrupt');
     validateMigrationBinding(next);
@@ -384,12 +380,10 @@ export function createCopilotPilotComposition(options: {
               head.epoch !== b.migrationEpoch
             )
               throw new CopilotAuthorityJournalError('unconfirmed');
-            // A crash here leaves the exact P4 deletion pending, never an unused vault.
             migration.supersede(head.epoch + 1, 'published-account-removed');
           }
           return compareExchange(expected, {
             ...bundle,
-            // A retired setup-lineage witness upgrades the bundle with its record.
             version: next.version,
             authority: next,
             migrationEpoch: migration.read().head.epoch,
@@ -410,7 +404,6 @@ export function createCopilotPilotComposition(options: {
             ],
           });
         }
-        // Ordinary P4 saves cannot independently change or erase binding/control state.
         return compareExchange(expected, {
           ...bundle,
           version: next.version,
@@ -440,7 +433,6 @@ export function createCopilotPilotComposition(options: {
         const h = bundle.authority.head;
         const b = bundle.binding;
         const completed = bundle.authority.completed;
-        // A rejected refresh can finish its delete while explicit removal retains the head.
         const completedDelete =
           !m &&
           completed?.kind === 'delete' &&
@@ -498,7 +490,6 @@ export function createCopilotPilotComposition(options: {
           const entry = store.readEntry(intent.entryId);
           const tombstone = store.readTombstone(intent.entryId);
           if (intent.state === 'pending') {
-            // Explicit removal uses authenticated targeting, not grant decryption.
             return Promise.resolve({
               kind:
                 intent.outcomeRevision === null &&
@@ -509,7 +500,6 @@ export function createCopilotPilotComposition(options: {
                   : 'unconfirmed',
             });
           }
-          // Retention may prune the tombstone, but never its committed intent.
           if (
             entry !== null ||
             intent.outcomeRevision !== expected.revision + 1 ||

@@ -1,3 +1,4 @@
+import { assertWindowPress } from '../lib/window-press';
 import { CONFIG_GRANTS } from '@canopy/protocol/canopy-core/core/config/operations';
 import { agentProcessIdleTimeoutMinutes } from '@canopy/desktop-shared/lib/agent-idle-timeout';
 import {
@@ -72,11 +73,6 @@ import { normalizeProviderDefaults } from '@canopy/desktop-shared/node/preferenc
 import { validateId } from '../lib/validation';
 import { pluginSelectionsEqual } from '@canopy/desktop-shared/lib/effective-plugin-selections';
 import { bumpGlobalPluginDefaultsRevision } from '../plugins/plugin-defaults-revision';
-import {
-  agentSessionRuntime,
-  markCodexSessionsForNextTurnRecreation,
-  updateClaudeSessionIdleTimeoutMinutes,
-} from '@canopy/core-runtime/node/agent/session';
 import {
   normalizeManagedDelegationLifetimeLimit,
   normalizeManagedDelegationMaxConcurrent,
@@ -177,9 +173,7 @@ type ManagedDelegationPolicyDelivery = Parameters<
 
 const MAX_MANAGED_DELEGATION_POLICY_RECONCILE_ATTEMPTS = 12;
 
-/** Committed fields the daemon has not confirmed yet, newest value per field. */
 let unsyncedManagedDelegationPolicy: ManagedDelegationPolicyDelivery = {};
-/** Bumped whenever a failed delivery adds fields to the unsynced snapshot. */
 let unsyncedManagedDelegationPolicyEpoch = 0;
 let managedDelegationPolicyReconcileTimer: ReturnType<
   typeof setTimeout
@@ -192,11 +186,6 @@ function clearManagedDelegationPolicyReconcileTimer(): void {
   }
 }
 
-/**
- * Keeps a failed policy delivery (mode or limits) for reconciliation: the
- * snapshot keeps the newest value per field and retries with backoff until the
- * daemon accepts it or a bounded number of attempts fail.
- */
 function retainUnsyncedManagedDelegationPolicy(
   update: ManagedDelegationPolicyDelivery,
 ): void {
@@ -217,9 +206,6 @@ function scheduleManagedDelegationPolicyReconcile(
     logMainProcessWarn(
       '[preferences] Managed delegation policy reconciliation gave up; the next preference change retries it',
     );
-    // Backstop: settle the retained change in process, so an Off never
-    // leaves live delegates running. Settlement resolves every field against
-    // the newest committed intent, so it cannot reopen admission.
     const retained = unsyncedManagedDelegationPolicy;
     if (Object.keys(retained).length > 0)
       void import('../agents/delegation/service')
@@ -243,7 +229,6 @@ function scheduleManagedDelegationPolicyReconcile(
       .then(
         () => undefined,
         async (error: unknown) => {
-          // No daemon or owner: settle the retained change in process.
           if (!isDaemonControlFallback(error, { repeatable: true }))
             throw error;
           const { settleManagedDelegationPolicyUpdate } =
@@ -275,13 +260,10 @@ function scheduleManagedDelegationPolicyReconcile(
   managedDelegationPolicyReconcileTimer.unref?.();
 }
 
-/** Sends one committed change, folding in any still-unsynced fields. */
 function deliverManagedDelegationPolicy(
   update: ManagedDelegationPolicyDelivery,
 ): Promise<void> {
   if (!selectDaemonDelegationControl()) {
-    // Daemon control not selected (unknown host platform): the delegation
-    // service applies the change (and any Off revocation) in process.
     return import('../agents/delegation/service').then(
       async ({ settleManagedDelegationPolicyUpdate }) => {
         await settleManagedDelegationPolicyUpdate(update);
@@ -294,8 +276,6 @@ function deliverManagedDelegationPolicy(
     .then(
       () => undefined,
       async (error: unknown) => {
-        // No daemon or owner to reach the live runners: the delegation
-        // service applies the change (and any Off revocation) in process.
         if (!isDaemonControlFallback(error, { repeatable: true })) throw error;
         const { settleManagedDelegationPolicyUpdate } =
           await import('../agents/delegation/service');
@@ -355,10 +335,6 @@ function beginManagedDelegationPolicyUpdate(
     ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
     ...(lifetimeLimit !== undefined ? { lifetimeLimit } : {}),
   };
-  // Apply the committed change on the execution host at once and record it as
-  // the newest intent: switching to 'off' fails closed and new limits hold
-  // even if daemon delivery is delayed or fails, and a stale daemon request
-  // settles against this intent instead of reopening admission.
   commitDelegationPolicyIntent(update);
   if (mode === undefined) {
     void deliverManagedDelegationPolicy(update).catch((error: unknown) => {
@@ -370,9 +346,6 @@ function beginManagedDelegationPolicyUpdate(
     return undefined;
   }
   const generation = ++managedDelegationPolicyGeneration;
-  agentSessionRuntime().markManagedDelegationSessionsForNextTurnRecreation(
-    mode,
-  );
   const completion = deliverManagedDelegationPolicy(update).then(
     () => {
       if (generation === managedDelegationPolicyGeneration) {
@@ -399,7 +372,6 @@ function preferencesSaveResult(
   const runtime = projectPreferencesForRuntime(normalized);
   return {
     ...runtime,
-    // Old controllers render this switch; disk keeps its downgrade value frozen.
     repeatTaskAutomationSuggestionsEnabled: runtime.suggestions.enabled,
     managedDelegationMode: resolveManagedDelegationMode(
       runtime.managedDelegationMode,
@@ -409,12 +381,6 @@ function preferencesSaveResult(
   };
 }
 
-/**
- * Broadcasts preferences that a main-side writer (such as a Portal adapter)
- * just committed. It advances the save generation like a renderer save, so a
- * save still waiting on profile sync cannot broadcast its older snapshot over
- * this one.
- */
 export function broadcastCommittedPreferences(
   normalized: PreferencesData,
 ): void {
@@ -441,8 +407,6 @@ async function latestPreferencesSaveResult(): Promise<PreferencesSaveResult> {
 
 let registeredNativeEffects: PreferenceNativeEffects | null = null;
 
-// Read at call time, never at module load: saves made before
-// registerPreferenceHandlers use the Electron composition.
 function nativeEffects(): PreferenceNativeEffects {
   return registeredNativeEffects ?? electronPreferenceNativeEffects;
 }
@@ -463,10 +427,6 @@ function commitHost(): PreferenceCommitHost {
   };
 }
 
-/**
- * Resumes native crash reports once a commit opts in: an own save whose patch
- * opts in, or a foreign commit that turned them on.
- */
 function resumeCrashReportsAfterOptIn(
   optedIn: boolean,
   committed: Readonly<PreferencesData>,
@@ -475,19 +435,15 @@ function resumeCrashReportsAfterOptIn(
     nativeCrashAnnotation.resumeAfterOptIn();
 }
 
-/** A foreign commit's effects after the write queue, in an own save's order. */
 async function applyForeignCommitEffects(
   commit: ForeignPreferenceCommitChange,
 ): Promise<void> {
   const pendingManagedDelegationPolicyUpdate = beginCommitEffects(commit);
-  // As an own save: a mode change broadcasts once, with its final status.
   if (pendingManagedDelegationPolicyUpdate) ++preferencesSaveGeneration;
   else broadcastCommittedPreferences(commit.next);
   try {
     await applyCommitConnectionEffects(commit, changedValues(commit));
   } catch (error) {
-    // The commit is durable: a provider failure must not skip its host
-    // effects below.
     logMainProcessWarn(
       '[preferences] Provider effects failed after a foreign preference commit',
       error,
@@ -508,8 +464,6 @@ async function applyForeignCommitEffects(
   try {
     await applyCommitSideEffects(commit, pendingManagedDelegationPolicyUpdate);
   } finally {
-    // The windows hear of a mode change even when a later effect failed;
-    // the effective mode and its revocation status travel together.
     if (
       pendingManagedDelegationPolicyUpdate?.generation ===
       managedDelegationPolicyGeneration
@@ -518,7 +472,6 @@ async function applyForeignCommitEffects(
   }
 }
 
-/** A foreign commit's changed values: the patch an own save's effects read. */
 function changedValues(
   commit: ForeignPreferenceCommitChange,
 ): Partial<PreferencesData> {
@@ -533,11 +486,6 @@ function sameJson(previous: unknown, next: unknown): boolean {
   return JSON.stringify(previous) === JSON.stringify(next);
 }
 
-/**
- * Right after the commit, before anything yields. Managed delegation changes
- * the process-authoritative admission state synchronously, so no broadcast
- * or later effect can leave old sessions launchable.
- */
 function beginCommitEffects(
   commit: PreferenceCommitChange,
 ): PendingManagedDelegationPolicyUpdate | undefined {
@@ -562,10 +510,6 @@ function beginCommitEffects(
   return pendingManagedDelegationPolicyUpdate;
 }
 
-/**
- * The provider runtimes and catalogs a commit re-syncs, then its onboarding
- * profile. `named` holds the keys the commit names, with their values.
- */
 async function applyCommitConnectionEffects(
   commit: PreferenceCommitChange,
   named: Partial<PreferencesData>,
@@ -585,8 +529,6 @@ async function applyCommitConnectionEffects(
     notifyAccountProxyPreferencesChanged();
   }
   if (commitChanged(commit, 'opencodeEnabled')) {
-    // Only the daemon writes it (CAN-9909); main's own setup's echo revokes
-    // nothing.
     const { handleOpenCodeEnabledCommitted } =
       await import('../opencode/connection');
     if (await handleOpenCodeEnabledCommitted(next.opencodeEnabled === true))
@@ -596,27 +538,18 @@ async function applyCommitConnectionEffects(
     commitTouches(commit, ['globalPluginSelections']) &&
     commitChanged(commit, 'globalPluginSelections', pluginSelectionsEqual)
   ) {
-    // Sessions on overlay-participating chat surfaces lazily recreate on
-    // their next send; new sends and terminals resolve against the
-    // updated global defaults when they start.
     bumpGlobalPluginDefaultsRevision();
-    // The installed-item statuses derive from these selections, so the
-    // synced snapshot the web settings read must follow (CAN-6037).
     notifyDesktopInventoryChanged(['installed_items']);
   }
   recordOnboardingProfileTelemetry({ previous, next });
   try {
     await syncOnboardingProfilePreferences(next, named);
   } catch (error) {
-    // The local preference write has already committed. Cloud profile sync
-    // is best-effort and must never make a successful onboarding step look
-    // failed or roll back the user's local answer.
     // eslint-disable-next-line no-console
     console.warn('Failed to sync onboarding profile to the cloud:', error);
   }
 }
 
-/** Applied in commit order, so an older save cannot overwrite a newer value. */
 function applyCommittedPreferenceValues(
   committed: Readonly<PreferencesData>,
 ): void {
@@ -653,10 +586,6 @@ function scheduleCodeGraphReconciliationRetry(attempt = 0): void {
   codeGraphReconciliationRetryTimer.unref?.();
 }
 
-export function resetCodeGraphReconciliationRetryForTests(): void {
-  cancelCodeGraphReconciliationRetry();
-}
-
 function getCreatedPrimaryDataDirStatus(): ReturnType<
   typeof getResolvedCanopyDataDir
 > {
@@ -665,8 +594,6 @@ function getCreatedPrimaryDataDirStatus(): ReturnType<
     return current;
   }
 
-  // For fallback and fresh sources, mkdir just created the primary folder.
-  // Return the status the app will use after restart without mutating live cache.
   return {
     ...current,
     path: getPrimaryBrandDataDir(),
@@ -674,14 +601,7 @@ function getCreatedPrimaryDataDirStatus(): ReturnType<
   };
 }
 
-export {
-  DEFAULT_PREFERENCES,
-  normalizePreferences,
-  readPreferencesFile,
-  readPreferencesFileForRenderer,
-  updatePreferencesFile,
-  writePreferencesFile,
-} from '../lib/preferences-store';
+export { readPreferencesFile } from '../lib/preferences-store';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -743,11 +663,6 @@ function normalizeSetPipelineDisabledRequest(
   throw new Error('Invalid pipeline disabled preference request.');
 }
 
-/**
- * Validates a single-surface approval default write. `mode` reaches durable
- * global policy, and `normalizeApprovalDefaults` resolves a malformed value
- * fail-closed rather than to the caller's intent, so reject rather than coerce.
- */
 function normalizeSetApprovalDefaultRequest(
   value: unknown,
 ): SetApprovalDefaultPreferenceRequest {
@@ -765,20 +680,9 @@ function normalizeSetApprovalDefaultRequest(
 const PAIRED_COMPUTER_APPROVAL_DEFAULT_REFUSAL =
   "The default permission mode can only be made stricter from another device. To allow more, change it on the computer you're controlling.";
 
-// Thrown for a paired computer's save from a release that still has one
-// default picker per scope: one that changes only the standalone chat
-// default (the merge keeps the one default, so answering "saved" would show
-// an edit that was never applied), or one that changes only the code default
-// from a local model to a hosted one (here that is every scope's default).
 const PAIRED_COMPUTER_CHAT_DEFAULT_REFUSAL =
   "To change the default model, update the app on this device or change it on the computer you're controlling.";
 
-/**
- * Whether `patch` is the standalone chat default edit of a release from
- * before the one default model: it names `defaultChat*`, asks for something
- * other than the stored default, and carries none of the keys this release's
- * Models tab saves with them.
- */
 function isLegacyChatDefaultOnlyEdit(
   stored: PreferencesData,
   patch: PreferencesSavePatch,
@@ -795,8 +699,6 @@ function isLegacyChatDefaultOnlyEdit(
     'taskModels' in patch
   )
     return false;
-  // Both sides normalized as the merge stores them, so a map that only
-  // spells the stored default differently is the no-op it would be merged as.
   const kept = normalizeProviderDefaults(
     {
       defaultChatProvider: stored.defaultWorktreeProvider,
@@ -818,18 +720,6 @@ function isLegacyChatDefaultOnlyEdit(
   );
 }
 
-/**
- * Whether `patch` is the code default edit of a release from before the one
- * default model that would take that default off a local (Ollama) model: it
- * names `defaultWorktree*` and neither chat field (this release's Models tab
- * always saves the two scopes together), the stored default is local, and
- * the default it asks for is not.
- *
- * That release still has one picker per scope, so the person there chose a
- * model for code chats only. Here it is the one default: standalone (Cowork)
- * chats, and the scheduled prompts that take their default without showing
- * it, would follow it to a hosted provider nobody chose for them.
- */
 function isLegacyCodeDefaultEditOffLocal(
   stored: PreferencesData,
   patch: PreferencesSavePatch,
@@ -849,8 +739,6 @@ function isLegacyCodeDefaultEditOffLocal(
   const storedDefault =
     stored.defaultWorktreeModelByProvider[stored.defaultWorktreeProvider];
   if (!isOllamaModel(storedDefault?.model)) return false;
-  // Normalized as the merge stores it, through the chat-scope names the
-  // normalizer takes.
   const asked = normalizeProviderDefaults(
     {
       defaultChatProvider:
@@ -860,9 +748,6 @@ function isLegacyCodeDefaultEditOffLocal(
     },
     'persisted',
   );
-  // A local model this computer cannot run right now (a list the other
-  // computer read a while ago) is local all the same: the merge keeps a
-  // changed local default as sent, so the default does not leave Ollama.
   return !isOllamaModel(
     asked.defaultChatModelByProvider[asked.defaultChatProvider]?.model,
   );
@@ -883,44 +768,28 @@ function hasSameEffectiveCodeGraphPreference(
   );
 }
 
-/** Reconciles Code Graph availability after a commit changed the choice. */
 async function reconcileCommittedCodeGraph(): Promise<void> {
   try {
     await reconcileCodeGraphAvailability();
     cancelCodeGraphReconciliationRetry();
   } catch (error) {
-    // The preference is already persisted, cached, and broadcast. Keep
-    // reconciliation best-effort so a transient workspace read failure
-    // cannot make that successful save appear to fail or skip the
-    // remaining preference side effects.
     // eslint-disable-next-line no-console
     console.error('Failed to reconcile Code Graph availability:', error);
     scheduleCodeGraphReconciliationRetry();
   }
 }
 
-/** An own save's effects: those gated on "key in patch" keep that rule. */
 function applyPreferenceSideEffects(
   normalized: PreferencesData,
   changedPreferences: Partial<PreferencesData>,
-  pendingManagedDelegationPolicyUpdate?: PendingManagedDelegationPolicyUpdate,
-  defaultBrowserRegistration?: Promise<unknown>,
 ): Promise<void> {
-  return applyCommitSideEffects(
-    {
-      next: normalized,
-      origin: 'own',
-      patchKeys: new Set(Object.keys(changedPreferences)),
-    },
-    pendingManagedDelegationPolicyUpdate,
-    defaultBrowserRegistration,
-  );
+  return applyCommitSideEffects({
+    next: normalized,
+    origin: 'own',
+    patchKeys: new Set(Object.keys(changedPreferences)),
+  });
 }
 
-/**
- * A commit's runtime and native effects. Own saves gate on "key in patch";
- * foreign commits on their changed keys (CAN-5722, slice F).
- */
 async function applyCommitSideEffects(
   commit: PreferenceCommitEffectInput,
   pendingManagedDelegationPolicyUpdate?: PendingManagedDelegationPolicyUpdate,
@@ -930,7 +799,6 @@ async function applyCommitSideEffects(
   const host = commitHost();
   applyImmediateHostEffects(commit, host.native);
   trackDetachedWork(() =>
-    // Lazy: the default-model resolver reaches services that import this module.
     import('../agents/agent-default-model')
       .then(({ refreshCatalogAgentDefaults }) =>
         refreshCatalogAgentDefaults(
@@ -948,37 +816,15 @@ async function applyCommitSideEffects(
   const { getTelemetrySyncService } =
     await import('../services/telemetry-sync-service');
   await getTelemetrySyncService().refreshScopeFromPreferences();
-  // One idle timeout for every provider (Settings, Advanced).
-  agentSessionRuntime().updateCodexSessionIdleTimeoutMinutes(
-    agentProcessIdleTimeoutMinutes(normalized),
-  );
-  updateClaudeSessionIdleTimeoutMinutes(
-    normalized.claudeSessionIdleTimeoutMinutes,
-  );
   const { getCodexRuntimeService } = await import('../codex/runtime-service');
   getCodexRuntimeService()
     .admin()
     .updateIdleTimeoutMinutes(agentProcessIdleTimeoutMinutes(normalized));
   if (pendingManagedDelegationPolicyUpdate)
     await pendingManagedDelegationPolicyUpdate.completion;
-  if (commitTouches(commit, ['codexMaxConcurrentSubagents'])) {
-    markCodexSessionsForNextTurnRecreation('all');
-  }
-  if (commitTouches(commit, ['codexMultiAgentAppAdvisorEnabled'])) {
-    markCodexSessionsForNextTurnRecreation('app-advisor');
-  }
-  if (commitTouches(commit, ['codexMultiAgentWorktreeChatsEnabled'])) {
-    markCodexSessionsForNextTurnRecreation('worktree');
-  }
-  if (commitTouches(commit, ['codexMultiAgentStandaloneChatsEnabled'])) {
-    markCodexSessionsForNextTurnRecreation('standalone');
-  }
-  // The dedicated `global-focus-shortcut:update` IPC is the intended chord
-  // writer; a plain save re-syncs the registration after it persisted.
   await applySettledHostEffects(commit, host, defaultBrowserRegistration);
 }
 
-/** What this launch did with the renderer scheme, for the Settings row. */
 function rendererCodeCacheSchemeLoadFields(): Pick<
   PreferencesLoadResult,
   | '__rendererCodeCacheSchemeActive'
@@ -998,36 +844,32 @@ function rendererCodeCacheSchemeLoadFields(): Pick<
 const CLAUDE_MOD_REFUSAL =
   'Claude Mod consent and the kill switch must be changed with the typed Claude Mod admission service.';
 
-/** The typed writer each key the save rules refuse belongs to. */
+const CLAUDE_PROJECT_SERVER_REFUSAL =
+  "Consent to a project's plugin servers can't be saved as a preference.";
+
 const PREFERENCE_SAVE_REFUSALS: Record<PreferenceSaveRefusedKey, string> = {
   approvalDefaults:
     'Approval defaults must be saved with setApprovalDefaultPreference.',
   claudeModAdmissions: CLAUDE_MOD_REFUSAL,
   claudeModsDisabled: CLAUDE_MOD_REFUSAL,
+  claudeProjectServerAdmissions: CLAUDE_PROJECT_SERVER_REFUSAL,
+  claudeProjectServerRefusals: CLAUDE_PROJECT_SERVER_REFUSAL,
   accountProxyConnection:
     'The account proxy connection must be changed with accountProxy.connect.',
   copilotAccount:
     'The Copilot account must be changed with copilotConnection.connect.',
   cursorEnabled:
     'Cursor must be connected or disconnected with cursorConnection.connect or cursorConnection.disconnect.',
+  browserSharedProfile:
+    'The Shared browser profile for new tasks must be changed with browserProfiles.keepForAllTasks or browserProfiles.setSharedForNewTasks.',
 };
 
-/**
- * The window's preferences save: commits a patch with every side effect and
- * broadcast that follow it. `precondition` runs inside the serialized commit
- * with the stored preferences and may throw to refuse the patch before
- * anything is written (CAN-6004).
- */
 export async function savePreferencesPatch(
   input: PreferencesSavePatch,
   options?: PreferencesProjectionOptions,
   precondition?: (latest: PreferencesData) => void,
 ): Promise<PreferencesSaveResult | PreferencesData> {
   const { usageData: usageDataPatch, ...otherPreferences } = input;
-  // A pre-check: the daemon runs the same rules as the owner (CAN-8422), and
-  // this one refuses or drops a key before a save can wait in the outbox.
-  // The rules count the patch's keys as the side-effect view below holds
-  // them: `usageData` only when it is set, even to `{}`.
   const saveRules = applyPreferenceSaveRules(
     usageDataPatch
       ? { ...otherPreferences, usageData: usageDataPatch }
@@ -1035,13 +877,9 @@ export async function savePreferencesPatch(
   );
   if ('refused' in saveRules)
     throw new Error(PREFERENCE_SAVE_REFUSALS[saveRules.refused]);
-  // Read only for the keys that need it: a client-local save (theme, zoom)
-  // must not wait on the domain document (CAN-7991).
   let stored: Promise<PreferencesData> | undefined;
   const readStored = (): Promise<PreferencesData> =>
     (stored ??= readPreferencesFile());
-  // Generic side-effect helpers consume a complete preference shape. The
-  // serialized write below still merges only the explicitly changed keys.
   const preferences: Partial<PreferencesData> = {
     ...otherPreferences,
     ...(usageDataPatch
@@ -1053,8 +891,6 @@ export async function savePreferencesPatch(
         }
       : {}),
   };
-  // The shared rules drop main-owned records and shape-guarded keys a
-  // renderer snapshot may hold an older copy of (CAN-7935).
   const rendererPatch = { ...preferences };
   for (const key of saveRules.dropped)
     Reflect.deleteProperty(rendererPatch, key);
@@ -1077,14 +913,9 @@ export async function savePreferencesPatch(
     next: normalized,
     domainUnread,
   } = await updatePreferencesFileWithPrevious(
-    // Usage data merges per key: a partial patch must not turn the
-    // flows it omits back on through their defaults.
     (latest) => {
       sequenceAtCommit = committedPreferencesSequence();
       precondition?.(latest);
-      // Stop marking and sending native crashes before this opt-out writes.
-      // Across restart, preference-write failures follow the shared consent
-      // store, just as analytics does. CAN-6589 tracks opt-out durability.
       if (usageDataPatch?.errorReports === false)
         nativeCrashAnnotation.suspendForOptOut();
       return usageDataPatch
@@ -1095,25 +926,12 @@ export async function savePreferencesPatch(
         : rendererPatch;
     },
     (committed) => {
-      // Memory diagnostics and App Advisor access, in commit order: an
-      // older overlapping save must not overwrite a newer value.
       applyCommittedPreferenceValues(committed);
-      // The commit consumer applies the one-window switch and the stored
-      // usage data for every domain commit, before this callback. A save
-      // with no domain commit (client-local keys only) applies them here,
-      // still before the window hears of the save.
       if (committedPreferencesSequence() === sequenceAtCommit) {
         applyOneWindowChoice(
           committed.oneWindowEnabled,
           arePreferencesUnconfirmed(),
         );
-        // The full merged-and-normalized object, never the partial patch.
-        // Applied on every in-process commit (the daemon port's host
-        // reconcile owns it): a commit proves the stored file is real again,
-        // which also ends a fail-closed startup read of unreadable
-        // preferences. Consent from the same committed object, in one
-        // recompute: the accepting commit must never start a flow on the
-        // stale defaults.
         applyCommittedUsageData(committed);
       }
       resumeCrashReportsAfterOptIn(
@@ -1127,8 +945,6 @@ export async function savePreferencesPatch(
           );
       }
     },
-    // The save rules above already ran on this caller's patch; it is never
-    // classified (CAN-5722).
     { route: 'caller', conditional: precondition !== undefined },
   );
   const saveGeneration = ++preferencesSaveGeneration;
@@ -1138,30 +954,12 @@ export async function savePreferencesPatch(
     origin: 'own',
     patchKeys: new Set(Object.keys(preferences)),
   };
-  // Started immediately after commit, before any profile sync or broadcast.
   const pendingManagedDelegationPolicyUpdate = beginCommitEffects(commit);
-  // Client-local commit effects: the zoom here and the native theme below
-  // follow this save's client-local values. No domain or daemon commit
-  // drives them (CAN-5722, slice F).
   if (committedPrevious.uiScale !== normalized.uiScale) {
-    // Interface scale is a uniform zoom owned by main (`lib/ui-zoom.ts`).
-    // Fan the new factor out to every open window (main, App Advisor,
-    // panel pull-outs) right after the write commits, ahead of the slower
-    // side effects and the renderer broadcast below, so the slider feels
-    // immediate.
     applyUiZoomToAllWindows(uiScaleToZoomFactor(normalized.uiScale));
   }
   await applyCommitConnectionEffects(commit, preferences);
-  // Apply the persisted native appearance before any asynchronous
-  // reconciliation or renderer broadcast. This keeps renderer
-  // `prefers-color-scheme` updates pinned to an explicit Light/Dark choice
-  // throughout the save. Native window backgrounds follow each renderer's
-  // published theme color instead (see trackAppWindowBackground).
   nativeTheme.themeSource = getNativeThemeSource(normalized.colorMode);
-  // A client-only save on a domain document the port has not read, whose
-  // domain keys are defaults. Nothing below may apply or broadcast them
-  // (see `updatePreferencesFileWithPrevious`), and the reply says so: no
-  // saved domain state exists to send instead.
   if (domainUnread === true) {
     const unconfirmed: Pick<PreferencesSaveResult, '__preferencesUnconfirmed'> =
       { __preferencesUnconfirmed: true };
@@ -1201,8 +999,6 @@ export async function savePreferencesPatch(
     pendingManagedDelegationPolicyUpdate.generation ===
       managedDelegationPolicyGeneration
   ) {
-    // The effective mode and final revocation status must travel together
-    // so every renderer reflects the process-authoritative result.
     broadcastPreferencesSynced(saved);
   }
   return options?.view === 'persisted' ? normalized : saved;
@@ -1238,7 +1034,6 @@ export function registerPreferenceHandlers(
             await discovery
           ).resolveCurrentAntigravityDefaultAvailability();
         } else {
-          // Warm a cold catalog without holding an ordinary settings read.
           void discovery
             .then(
               ({
@@ -1278,9 +1073,6 @@ export function registerPreferenceHandlers(
   });
 
   registerIpcHandler(IPC_CHANNELS.preferencesCreatePrimaryDataDir, async () => {
-    // Only this explicit action writes the adoption marker (CAN-2271); its
-    // presence is all that is read (install-data detection). The first W5
-    // commit on this root creates the workspace index.
     const primaryDataDir = getPrimaryBrandDataDir();
     await createDirectoryDurably(primaryDataDir, { dataRoot: primaryDataDir });
     await writeFileAtomically(
@@ -1313,8 +1105,6 @@ export function registerPreferenceHandlers(
           ? { scope: 'user' }
           : { scope: 'workspace', workspaceId },
       );
-      // A user or workspace memory folder that resolves into Bot storage
-      // through a link is neither created nor opened.
       await assertMemoryPathContained(memoryDir, memoryDir);
       await mkdir(memoryDir, { recursive: true });
       await assertMemoryPathContained(memoryDir, memoryDir);
@@ -1332,17 +1122,18 @@ export function registerPreferenceHandlers(
       preferences: PreferencesSavePatch,
       options?: PreferencesProjectionOptions,
     ) => {
-      if (resolveRemoteBridgeSender(event.sender) === null)
+      if (resolveRemoteBridgeSender(event.sender) === null) {
+        if ('composerOwner' in preferences) {
+          const { composerOwner, ...patch } = preferences;
+          return savePreferencesPatch(patch, options, () =>
+            assertWindowPress(composerOwner),
+          );
+        }
         return savePreferencesPatch(preferences, options);
-      // The one-window switch belongs to the computer in front of the
-      // person (CAN-7755): a paired computer's save never changes it. Nor
-      // does it change the default Bot mode (CAN-10151), like the per-Bot
-      // mode, whose channel Remote Control blocks.
+      }
       const fromPairedComputer = { ...preferences };
       delete fromPairedComputer.oneWindowEnabled;
       delete fromPairedComputer.defaultBotMode;
-      // Checked inside the commit, against the stored default, and before
-      // anything is written: none of a refused patch is applied.
       return savePreferencesPatch(fromPairedComputer, options, (latest) => {
         if (
           isLegacyChatDefaultOnlyEdit(latest, fromPairedComputer) ||
@@ -1356,15 +1147,10 @@ export function registerPreferenceHandlers(
   registerIpcHandler(
     IPC_CHANNELS.telemetrySharingEnableForFeature,
     async (_event, request: unknown): Promise<DataSharingOptInResult> => {
-      // CAN-9905 / CAN-6997: core-daemon is the sole authority and writer for
-      // telemetry-sharing opt-in. Main never reads local cloud custody or
-      // writes preferences locally here.
       const result = await enableTelemetrySharingForFeatureInDaemon(request);
       if (result.status !== 'saved') {
         return result;
       }
-      // Persistence is complete on the daemon. Refresh main's view and apply
-      // runtime/broadcast side effects (a retry also applies effects on a no-op write).
       const normalized = await readLatestPreferencesFile();
       broadcastPreferencesSynced(preferencesSaveResult(normalized));
       broadcastPreferencesChanged();
@@ -1388,8 +1174,6 @@ export function registerPreferenceHandlers(
     IPC_CHANNELS.preferencesSetPipelineDisabled,
     async (_event, request: unknown) => {
       const { id, disabled } = normalizeSetPipelineDisabledRequest(request);
-      // Core records it for any source, in order with the definition's
-      // writes; loaded here, as the dispatch module reaches the pipeline store.
       const { setPipelineDefinitionEnabled } =
         await import('../canopy-runtime/pipeline-definition-dispatch');
       const normalized =
@@ -1404,8 +1188,6 @@ export function registerPreferenceHandlers(
     },
   );
 
-  // One messaging channel's Turn on or off (CAN-9039): merged in main, so
-  // two windows, or a paired computer, never drop each other's change.
   registerIpcHandler<
     [MessagingChannelListeningRequest],
     MessagingChannelListeningPreferences
@@ -1418,12 +1200,6 @@ export function registerPreferenceHandlers(
       }),
   );
 
-  // Narrow reads for controllers that are not served `preferences:load`
-  // (CAN-7434): projections of the read-only `core.config.get` namespaces.
-  // Tunneled invokes use the same local caller; which controller may invoke
-  // a channel is the host's channel authorization, not this caller. This
-  // computer's own windows fail closed on a daemon outage; a Remote Control
-  // bridge keeps its path (CAN-9913 PR 7.11n).
   registerIpcHandler<[], OnboardingTipsState>(
     IPC_CHANNELS.preferencesLoadOnboardingTips,
     async (event) => {
@@ -1461,9 +1237,6 @@ export function registerPreferenceHandlers(
     },
   );
 
-  // Onboarding tips (CAN-4904): applied to the latest stored record inside the
-  // serialized write, like the Portal adapter, so neither surface can drop a
-  // dismissal the other saved meanwhile.
   registerIpcHandler(
     IPC_CHANNELS.preferencesUpdateOnboardingTips,
     async (_event, request: unknown): Promise<OnboardingTipsState> => {
@@ -1494,49 +1267,19 @@ export function registerPreferenceHandlers(
   registerIpcHandler<[SetApprovalDefaultPreferenceRequest], PreferencesData>(
     IPC_CHANNELS.preferencesSetApprovalDefault,
     async (event, request: unknown) => {
-      // One default permission mode for every surface (Settings, Permissions,
-      // 2026-11-23). The request keeps its `surface` (Remote Control tunnels
-      // this channel), but its mode becomes the default of every surface, so
-      // new chats everywhere start in it. Changing the mode in a chat changes
-      // only that chat and never writes a default, so Settings is the one
-      // writer.
       const { mode } = normalizeSetApprovalDefaultRequest(request);
-      // A paired computer on an older release still has a row per surface and
-      // sends this same request meaning one of them; nothing in it tells that
-      // apart from this release's one default. So a paired computer may make
-      // the default stricter but never wider: a wider mode would also reach
-      // the surfaces its row never named.
       const fromPairedComputer =
         resolveRemoteBridgeSender(event.sender) !== null;
-      // Refuse to merge into state we could not actually read. On a degraded
-      // read `readPreferencesFile()` returns DEFAULT_PREFERENCES (all Full
-      // Access), and a later committed read would treat a write over it as
-      // authoritative (CAN-3055). This is a direct user action, so it throws
-      // instead of silently skipping: Settings can surface the failure rather
-      // than showing a change that was never saved.
-      //
-      // Reads of every surface's default wait for this write, so a tab
-      // created while it is queued cannot stamp the previous disk value.
       const endPendingWrites = APPROVAL_DEFAULT_SURFACES.map((surface) =>
         beginPendingApprovalDefaultWrite(surface),
       );
       try {
-        // Merge inside the write queue. `savePreferences` with a whole
-        // `approvalDefaults` object writes a snapshot taken when Settings
-        // mounted, and when `loadPreferences()` failed that snapshot came from
-        // a synthetic fallback (CAN-3055).
         const normalized = await updatePreferencesFile((previous) => {
-          // Check after the write queue's authoritative re-read. Checking
-          // before entering the queue would leave a gap where the file could
-          // become unreadable before this updater receives its snapshot.
           if (peekPreferencesLoadError() !== null) {
             throw new Error(
               'Preferences could not be read; the approval default was not changed.',
             );
           }
-          // Measured against every stored surface, not the one default the
-          // normalizer derives, so this holds for a record that still
-          // disagrees.
           if (
             fromPairedComputer &&
             APPROVAL_DEFAULT_SURFACES.some(
@@ -1566,11 +1309,6 @@ export function registerPreferenceHandlers(
   );
 }
 
-/**
- * A read-only preferences namespace through `core.config.get` on the desktop
- * dispatcher. Keep the runtime lazy, but import protocol constants by name so
- * Promise.all does not retain the entire canopy-core export namespace.
- */
 async function readPreferenceConfigNamespace(
   namespace: 'onboardingTips' | 'suggestions',
   remoteBridge: boolean,

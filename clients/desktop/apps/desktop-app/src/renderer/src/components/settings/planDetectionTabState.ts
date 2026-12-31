@@ -17,8 +17,6 @@ export async function loadPlanDetectionTabState(
 ): Promise<PlanDetectionTabState> {
   try {
     const prefs = await api.loadPreferences();
-    // Stand-ins are no answer: every save writes the whole rule list, and one
-    // built on a stand-in would erase the stored rules.
     if (!holdsStoredPreferences(prefs)) return { status: 'error' };
     return { status: 'ready', planDetection: prefs.planDetection };
   } catch {
@@ -26,7 +24,6 @@ export async function loadPlanDetectionTabState(
   }
 }
 
-/** Built-in rules rendered as inherited rows, reflecting the disabled set. */
 export function getGlobalInheritedRows(
   prefs: PlanDetectionPreferences,
 ): InheritedRuleRow[] {
@@ -48,7 +45,7 @@ export function getWorkspaceInheritedRows(args: {
   const rows: InheritedRuleRow[] = [];
   for (const rule of BUILTIN_PLAN_DETECTION_RULES) {
     if (globalDisabled.has(rule.id)) {
-      continue; // already off globally
+      continue;
     }
     rows.push({ rule, origin: 'global', disabled: disabled.has(rule.id) });
   }

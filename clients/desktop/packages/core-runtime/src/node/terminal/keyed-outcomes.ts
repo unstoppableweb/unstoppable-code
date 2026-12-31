@@ -33,7 +33,6 @@ export class KeyedOutcomes<T> {
     const outcome = start();
     this.outcomes.set(id, { fingerprint, outcome });
     outcome.catch(() => {
-      // A failed attempt may be retried with the same key.
       if (this.outcomes.get(id)?.outcome === outcome) this.outcomes.delete(id);
     });
     while (this.outcomes.size > this.max) {

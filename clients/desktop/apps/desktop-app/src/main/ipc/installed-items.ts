@@ -19,6 +19,7 @@ import {
   withVerifiedInstalledItemScope,
 } from '../installed-items/installed-item-admission';
 import { resolveRemoteBridgeSender } from '../remote-control/host/bridge-window';
+import { remoteBridgeRemovalCheck } from '../remote-control/host/removal-authorization';
 import { registerIpcHandler } from './register';
 
 export function registerInstalledItemHandlers(): () => void {
@@ -76,7 +77,6 @@ export function registerInstalledItemHandlers(): () => void {
             );
       const { setInstalledItemStatusInDaemon } =
         await import('../lib/daemon-installed-item-route');
-      // A Remote Control bridge window keeps the in-process fallback.
       const bridge = resolveRemoteBridgeSender(event.sender) !== null;
       return setInstalledItemStatusInDaemon(
         context === undefined ? operation : { ...operation, context },
@@ -88,11 +88,9 @@ export function registerInstalledItemHandlers(): () => void {
   registerIpcHandler(
     INSTALLED_ITEM_CHANNELS.UNINSTALL,
     async (event, request: unknown) => {
+      const assertCanRemove = remoteBridgeRemovalCheck(event.sender);
+      assertCanRemove?.();
       const parsed = UninstallInstalledItemRequestSchema.parse(request);
-      // CAN-9911 L5: the core daemon admits (expected revision and account
-      // epoch, the host-derived scope), serializes and records the
-      // uninstall. Every window, Remote Control included (R4), refuses an
-      // outage with nothing removed: there is no in-process path.
       const { uninstallInstalledItemOnDaemon } =
         await import('../lib/daemon-installed-item-uninstall-route');
       return uninstallInstalledItemOnDaemon({
@@ -101,6 +99,7 @@ export function registerInstalledItemHandlers(): () => void {
           resolveRemoteBridgeSender(event.sender) === null
             ? 'window'
             : 'remote_control',
+        ...(assertCanRemove && { assertCanRemove }),
       });
     },
   );

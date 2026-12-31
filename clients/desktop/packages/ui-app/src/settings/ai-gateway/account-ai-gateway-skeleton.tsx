@@ -11,13 +11,6 @@ import { AiGatewayPresetPicker } from './AiGatewayPresetPicker';
 
 const noop = (): void => undefined;
 
-/**
- * `/account/ai-gateway` before its page data arrives. Whether a gateway is
- * set up isn't known yet, and most accounts have none, so this is the setup
- * card's first step: the list of gateways to choose from, in the editor's
- * box (`AiGatewayEditor` unconfigured, `AiGatewaySetup` choosing). A
- * configured gateway replaces it with its own cards.
- */
 export function accountAiGatewayLoadingBody(): JSX.Element {
   return (
     <Skeleton loading label="Loading AI gateway">

@@ -1,7 +1,6 @@
 import type { WorktreeGitReadyEvent } from '@canopy/desktop-shared/types';
 import { logMainProcessWarn } from './main-process-logging';
 
-/** A worktree whose checkout became ready, and the kind of its workspace. */
 export interface WorktreeGitReadyHookEvent extends WorktreeGitReadyEvent {
   workspaceKind: 'single-repo' | 'multi-repo';
 }
@@ -12,11 +11,6 @@ type WorktreeGitReadyHook = (
 
 const hooks = new Set<WorktreeGitReadyHook>();
 
-/**
- * Main-process subscribers to a worktree checkout becoming ready, whichever
- * caller created it. Returns a function that removes the hook; registering the
- * same hook twice keeps one registration.
- */
 export function registerWorktreeGitReadyHook(
   hook: WorktreeGitReadyHook,
 ): () => void {
@@ -26,7 +20,6 @@ export function registerWorktreeGitReadyHook(
   };
 }
 
-/** Runs every hook; a hook that throws or rejects never reaches the creator. */
 export async function publishWorktreeGitReady(
   event: WorktreeGitReadyHookEvent,
 ): Promise<void> {

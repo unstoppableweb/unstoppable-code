@@ -1,4 +1,12 @@
-import { mkdtemp, mkdir, realpath, writeFile, rm } from 'node:fs/promises';
+import type * as InMemoryApprovalDaemonModule from '../../__tests__/helpers/in-memory-approval-daemon';
+import {
+  mkdtemp,
+  mkdir,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCliAntigravityHost } from '@canopy/desktop-shared/node/antigravity/cli-host';
@@ -7,6 +15,26 @@ import type { AcpClient } from '@canopy/desktop-shared/node/acp';
 
 jest.mock('@canopy/desktop-shared/node/antigravity/runtime', () => ({
   openAntigravityRuntime: jest.fn(),
+}));
+
+jest.mock(
+  '../../canopy-runtime/daemon-approval-pending-route',
+  (): unknown =>
+    jest
+      .requireActual<typeof InMemoryApprovalDaemonModule>(
+        '../../__tests__/helpers/in-memory-approval-daemon',
+      )
+      .sharedApprovalDaemon().route,
+);
+jest.mock('../../observability/ingest', (): unknown => ({
+  ...jest.requireActual<object>('../../observability/ingest'),
+  getExecutionObservabilityIngest: (): object => ({
+    pauseChatTurn: jest.fn(),
+    resumeChatTurn: jest.fn(),
+  }),
+}));
+jest.mock('../../services/attention-tracker', (): unknown => ({
+  getAttentionTracker: (): object => ({ mark: jest.fn(), clear: jest.fn() }),
 }));
 
 import { evaluateApproval } from '@canopy/desktop-shared/lib/approval-engine';
@@ -19,16 +47,27 @@ import type {
   ApprovalCheck,
   ApprovalMode,
   ApprovalRule,
+  PersistedChatTab,
 } from '@canopy/desktop-shared/types';
 import { seedEmptyApprovalRuleSources } from '../../__tests__/helpers/approval-rule-sources';
 import {
   createDesktopEnvironmentPort,
+  desktopEnvironmentPortDeps,
   type DesktopEnvironmentPort,
 } from '../../agent-actions/desktop-environment-port';
 import { windowAgentInterfacePort } from '../../agent-host-adapters/window-agent-interface-port';
 import type { CanopyInjectedToolRuntime } from '../../canopy-tools/core';
 import { getDataDir } from '../../lib/paths';
-import { DelegationNativePolicy } from '../../agents/delegation/native-policy';
+import * as ResolveWorktree from '../../lib/resolve-worktree';
+import { chatTabFieldUnread } from '../../canopy-runtime/daemon-chat-tab-fields';
+import * as TerminalSessions from '../../integration/claude-terminal-session-service';
+import * as ChatStateConstructionGate from '../../services/chat-state-construction-gate';
+import * as ChatStateService from '../../services/chat-state-service';
+import * as SessionChatScopeReads from '../../services/session-chat-scope-reads';
+import {
+  DelegationNativePolicy,
+  delegatedToolDenialReason,
+} from '../../agents/delegation/native-policy';
 import {
   inheritedDenyRules,
   isApprovalPolicyWithin,
@@ -39,6 +78,7 @@ import {
   type EffectiveApprovalPolicy,
 } from '../effective-approval-policy';
 import type { ApprovalSessionHandle } from '../approval-service';
+import { registerApprovalModesMainHostedSuite } from './approval-modes-main-hosted-suite';
 
 interface ChatApprovalPolicy {
   mode: ApprovalMode;
@@ -60,7 +100,6 @@ function outcome(policy: ChatApprovalPolicy, path: string): string {
   }).outcome;
 }
 
-/** The effective policy of a chat in a workspace with no persisted rules. */
 function effective(
   policy: ChatApprovalPolicy,
 ): Promise<EffectiveApprovalPolicy | undefined> {
@@ -98,7 +137,6 @@ describe('approval policy dominance', () => {
   };
 
   it('refuses an Auto target whose worktree lies outside an Auto caller', async () => {
-    // The target writes its own worktree without asking; the caller would ask.
     expect(outcome(callerA, '/ws/worktrees/b/src/index.ts')).toBe('prompt');
     expect(outcome(siblingB, '/ws/worktrees/b/src/index.ts')).toBe('allow');
     expect(await within(siblingB, callerA)).toBe(false);
@@ -216,7 +254,6 @@ describe('approval policy dominance', () => {
       const grant = rule('allow', 'deploy/config.ts');
       const callerRepoA = askIn('/ws/w1/repo-a', [grant]);
       const targetRepoB = askIn('/ws/w1/repo-b', [grant]);
-      // The engine resolves the grant against each chat's own root.
       expect(outcome(callerRepoA, '/ws/w1/repo-b/deploy/config.ts')).toBe(
         'prompt',
       );
@@ -313,8 +350,6 @@ describe('approval policy dominance', () => {
     it('refuses two Ask chats in repo-a and repo-b that both hold a npm test grant', async () => {
       const callerRepoA = askIn('/ws/w1/repo-a', [npmTest]);
       const targetRepoB = askIn('/ws/w1/repo-b', [npmTest]);
-      // Each engine approves the text without asking, and each runs it in
-      // its own root, so the target's grant runs where the caller has none.
       expect(commandOutcome(callerRepoA)).toBe('allow');
       expect(commandOutcome(targetRepoB)).toBe('allow');
       expect(commandOutcome(askIn('/ws/w1/repo-a', []))).toBe('prompt');
@@ -326,8 +361,6 @@ describe('approval policy dominance', () => {
       const sameRoot = askIn('/ws/w1/repo-a', [npmTest]);
       expect(commandOutcome(sameRoot)).toBe('allow');
       expect(await within(sameRoot, callerRepoA)).toBe(true);
-      // A command runs in its chat's root, which a grant in another one,
-      // even below it, does not reach the same way.
       expect(
         await within(
           askIn('/ws/w1/repo-a/packages/app', [npmTest]),
@@ -400,16 +433,12 @@ describe('approval policy dominance', () => {
         sessionRules: rules,
         root,
       });
-      // An upload rule once made every policy unknown, which refused every
-      // message between Full Access chats.
       expect(
         await within(
           fullAccessIn('/ws/worktrees/b', [staging]),
           fullAccessIn('/ws/worktrees/a', [staging]),
         ),
       ).toBe(true);
-      // No mode uploads without a rule, so Full Access does not cover a
-      // target's upload grant.
       expect(
         await within(
           fullAccessIn('/ws/worktrees/b', [staging]),
@@ -422,7 +451,6 @@ describe('approval policy dominance', () => {
           fullAccessIn('/ws/worktrees/a', [staging]),
         ),
       ).toBe(true);
-      // A grant uploads files from its own chat's worktree.
       expect(
         await within(
           askIn('/ws/w1/repo-a', [staging]),
@@ -458,7 +486,6 @@ describe('approval policy dominance', () => {
         id: `deny-${rule.id}`,
         behavior: 'deny',
       });
-      // A path deny protects files of its own chat's worktree.
       expect(
         await within(
           fullAccessIn('/ws/worktrees/a', [deny(reports)]),
@@ -553,7 +580,6 @@ describe('an agent message to a chat that writes the workspace CLAUDE.md without
     },
   };
 
-  /** Both chats in Auto at one root; the target's session may drop the instruction files' write protection. */
   function port(dropTargetWriteOnly: boolean): DesktopEnvironmentPort {
     return createDesktopEnvironmentPort({
       runtime: () => {
@@ -595,8 +621,180 @@ describe('an agent message to a chat that writes the workspace CLAUDE.md without
   });
 });
 
+describe('CAN-9908: what an agent’s message or new chat is admitted against once core-daemon owns the chats', () => {
+  const caller = {
+    workspaceId: 'ws-dominance',
+    worktreeId: 'wt-1',
+    chatId: 'chat-caller',
+  };
+  const target = {
+    workspaceId: 'ws-dominance',
+    worktreeId: 'wt-target',
+    chatId: 'chat-target',
+  };
+  const host: CanopyInjectedToolRuntime = {
+    requestUserAnswers: () => Promise.resolve([]),
+    loadScriptOutput: () => Promise.resolve({ found: false, lines: [] }),
+    worktreeActionRuntime: {
+      projectId: caller.workspaceId,
+      worktreeId: caller.worktreeId,
+      chatId: caller.chatId,
+      cwd: '/ws/worktrees/a',
+      getWindow: () => null,
+      interfacePort: windowAgentInterfacePort(() => null),
+    },
+    worktreeWatcherRuntime: {
+      projectId: caller.workspaceId,
+      worktreeId: caller.worktreeId,
+      chatId: caller.chatId,
+      chatTurn: true,
+    },
+  };
+  const call = { scope: caller, host };
+  const chats = new Map<string, PersistedChatTab>();
+
+  function stores(
+    { worktreeId, chatId }: typeof caller,
+    approvalMode: ApprovalMode,
+    settings: Partial<PersistedChatTab> = {},
+  ): void {
+    chats.set(worktreeId, {
+      id: chatId,
+      title: chatId,
+      createdAt: 1,
+      messages: [],
+      providerType: 'codex',
+      model: 'gpt-5.4',
+      approvalMode,
+      sessionApprovalRules: [],
+      selectedRepoId: 'repo-1',
+      ...settings,
+    } as PersistedChatTab);
+  }
+
+  const port = (): DesktopEnvironmentPort =>
+    createDesktopEnvironmentPort(
+      desktopEnvironmentPortDeps({
+        runtime: () => {
+          throw new Error('The message admission reaches no operation.');
+        },
+        newChatApprovalMode: () => Promise.resolve('auto'),
+        chatExecutionRoot: () => Promise.resolve('/ws/worktrees/a'),
+        terminalTurnStates: () => Promise.resolve(() => undefined),
+      }),
+    );
+
+  beforeEach(() => {
+    chats.clear();
+    jest
+      .spyOn(ChatStateConstructionGate, 'isChatStateConstructionAdmitted')
+      .mockReturnValue(false);
+    jest
+      .spyOn(ChatStateService, 'getChatStateService')
+      .mockImplementation(() => {
+        throw new Error('The daemon owns the chats.');
+      });
+    jest
+      .spyOn(SessionChatScopeReads, 'readSessionChatScope')
+      .mockImplementation((_projectId, worktreeId) => {
+        const tab = chats.get(worktreeId);
+        return Promise.resolve({
+          tabsFile: { tabs: tab ? [tab] : [] },
+        } as never);
+      });
+    jest
+      .spyOn(ResolveWorktree, 'resolveWorktreeCwd')
+      .mockReturnValue('/ws/worktrees/a');
+    jest
+      .spyOn(TerminalSessions, 'getClaudeTerminalSessionService')
+      .mockReturnValue({ getState: () => undefined } as never);
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('admits a message by both chats’ stored approvals, and refuses a wider target', async () => {
+    stores(caller, 'full-access');
+    stores(target, 'ask');
+    const admission = await port().agentMessageAdmission(target, call);
+    expect(admission.check(chats.get('wt-target') as never)).toBeUndefined();
+    stores(target, 'full-access');
+    expect(admission.check(chats.get('wt-target') as never)).toContain(
+      'changed while it was checked',
+    );
+    stores(caller, 'ask');
+    await expect(
+      port().agentMessageAdmission(target, call),
+    ).rejects.toMatchObject({ code: 'authorization_conflict' });
+  });
+
+  it('refuses a chat it cannot read, or one a terminal drives', async () => {
+    stores(caller, 'full-access');
+    await expect(port().agentMessageAdmission(target, call)).rejects.toThrow(
+      'archived or no longer open',
+    );
+    stores(target, 'ask');
+    jest
+      .mocked(SessionChatScopeReads.readSessionChatScope)
+      .mockRejectedValueOnce(new Error('The daemon is gone.'));
+    await expect(port().agentMessageAdmission(target, call)).rejects.toThrow(
+      'The daemon is gone.',
+    );
+    stores(target, 'ask');
+    const unread = { ...chats.get('wt-target') };
+    delete unread.sessionApprovalRules;
+    chats.set('wt-target', unread as PersistedChatTab);
+    await expect(
+      port().agentMessageAdmission(target, call),
+    ).rejects.toMatchObject(chatTabFieldUnread('sessionApprovalRules'));
+    for (const session of [{ sdkSessionId: 'session-1' }, {}]) {
+      stores(target, 'ask', {
+        providerType: 'claude',
+        model: 'claude-opus-4-6',
+        interfaceMode: 'claude-code',
+        ...session,
+      });
+      await expect(
+        port().agentMessageAdmission(target, call),
+      ).rejects.toMatchObject({ code: 'invalid_target' });
+    }
+  });
+
+  it('starts a chat by the calling chat’s stored approvals', async () => {
+    const task = { workspaceId: 'ws-dominance', worktreeId: 'wt-target' };
+    const start = (): Promise<unknown> =>
+      port().agentChatStartAdmission(task, true, call);
+    stores(caller, 'full-access');
+    await expect(start()).resolves.toEqual({ approvalMode: 'auto' });
+    await expect(
+      port().agentChatStartPrecheck('ws-dominance', call),
+    ).resolves.toBeUndefined();
+    stores(caller, 'full-access', {
+      sessionApprovalRules: [
+        {
+          id: 'deny-npm-test',
+          behavior: 'deny',
+          target: { kind: 'command', pattern: 'npm test' },
+          createdAt: '2026-01-01T00:00:00.000Z',
+          origin: 'prompt',
+        },
+      ],
+    });
+    await expect(start()).rejects.toMatchObject({
+      code: 'authorization_conflict',
+    });
+    await expect(
+      port().agentChatStartPrecheck('ws-dominance', call),
+    ).rejects.toMatchObject({ code: 'authorization_conflict' });
+    chats.clear();
+    await expect(start()).rejects.toThrow('archived or no longer open');
+    await expect(
+      port().agentChatStartPrecheck('ws-dominance', call),
+    ).rejects.toThrow('archived or no longer open');
+  });
+});
+
 describe('CAN-7167 an agent asks before writing the chat store backups', () => {
-  /** Under Auto at the data root, only a protected path asks before a write. */
   async function writeOutcome(path: string): Promise<string> {
     const root = await realpath(getDataDir());
     const policy = await effectiveApprovalPolicy({
@@ -623,8 +821,6 @@ describe('CAN-7167 an agent asks before writing the chat store backups', () => {
     expect(
       await writeOutcome(join(backups, 'before-flip', 'records.json')),
     ).toBe('prompt');
-    // The two paths above were already inside the five-level backups rule;
-    // these two go deeper and depend on the chat store backup entry.
     expect(
       await writeOutcome(
         join(
@@ -762,17 +958,21 @@ describe("a delegate's web research stays within its parent's policy", () => {
     );
   });
 
-  /** A delegate whose parent decides every check under its own rules. */
   async function delegate(
     rules: ApprovalRule[],
     answer: (check: ApprovalCheck) => 'allow' | 'deny' = () => 'allow',
     allowed: () => Promise<boolean> = () => Promise.resolve(true),
     botModeRefusal: string | null = null,
-  ): Promise<{ tools: DelegationNativePolicy; asked: ApprovalCheck[] }> {
+    approvalMode: ApprovalMode = 'ask',
+  ): Promise<{
+    tools: DelegationNativePolicy;
+    asked: ApprovalCheck[];
+    cwd: string;
+  }> {
     const asked: ApprovalCheck[] = [];
     const decide = (check: ApprovalCheck): string =>
       evaluateApproval(check, {
-        mode: 'ask',
+        mode: approvalMode,
         rules: { session: rules, project: [], global: [] },
       }).outcome;
     const approval: ApprovalSessionHandle = {
@@ -805,14 +1005,103 @@ describe("a delegate's web research stays within its parent's policy", () => {
       cwd,
       writePaths: [],
       approval,
-      mode: (): ApprovalMode => 'ask',
+      mode: (): ApprovalMode => approvalMode,
       allowed,
       signal: new AbortController().signal,
       delegationId: 'delegate-web',
       emit: (): Promise<void> => Promise.resolve(),
     });
-    return { tools, asked };
+    return { tools, asked, cwd };
   }
+
+  it('tells a delegated task how to write a read path it refused', () => {
+    for (const file of ['docs ', '~/docs'])
+      expect(delegatedToolDenialReason('Grep', { path: file })).toContain(
+        'without spaces at either end',
+      );
+    expect(delegatedToolDenialReason('Grep', { path: 'my docs' })).toBe(
+      undefined,
+    );
+  });
+
+  describe.each<ApprovalMode>(['ask', 'auto', 'full-access'])(
+    'read paths of a delegated task in %s mode (CAN-9909)',
+    (approvalMode) => {
+      const allowReads = ['Read', 'Grep', 'Glob'].map(
+        (toolName): ApprovalRule => ({
+          id: `allow-${toolName}`,
+          behavior: 'allow',
+          target: { kind: 'tool', toolName },
+          createdAt: '2026-12-28T00:00:00.000Z',
+          origin: 'prompt',
+        }),
+      );
+      const inputFor = (tool: string, file: string): Record<string, unknown> =>
+        tool === 'Read'
+          ? { file_path: file }
+          : { pattern: tool === 'Glob' ? '**/*.md' : 'text', path: file };
+
+      async function fixture(rules: ApprovalRule[]): Promise<{
+        tools: DelegationNativePolicy;
+        asked: ApprovalCheck[];
+        cwd: string;
+        outside: string;
+      }> {
+        const made = await delegate(
+          rules,
+          undefined,
+          undefined,
+          undefined,
+          approvalMode,
+        );
+        const outside = await mkdtemp(join(tmpdir(), 'delegate-outside-'));
+        workspaces.push(outside);
+        await mkdir(join(made.cwd, 'my docs'));
+        await symlink(outside, join(made.cwd, 'link'), 'junction');
+        return { ...made, outside };
+      }
+
+      it.each(['Read', 'Grep', 'Glob'])(
+        'refuses a %s path that can name another file, without asking',
+        async (tool) => {
+          for (const rules of [[], allowReads]) {
+            const { tools, asked, cwd, outside } = await fixture(rules);
+            const paths = [
+              join(cwd, 'link'),
+              `${join(cwd, 'link')} `,
+              'link ',
+              `${join(cwd, 'link')}\t`,
+              outside,
+              ` ${outside}`,
+              '~',
+              '~/notes',
+              ' ~/notes',
+              `${join(cwd, 'my docs')} `,
+            ];
+            const allowed: string[] = [];
+            for (const [index, file] of paths.entries())
+              if (
+                await tools.authorize(tool, inputFor(tool, file), `r-${index}`)
+              )
+                allowed.push(file);
+            expect(allowed).toEqual([]);
+            expect(asked).toEqual([]);
+          }
+        },
+      );
+
+      it.each(['Read', 'Grep', 'Glob'])(
+        'still allows a plain %s path in the worktree',
+        async (tool) => {
+          const { tools, cwd } = await fixture(allowReads);
+          for (const file of [join(cwd, 'my docs'), 'my docs', cwd])
+            await expect(
+              tools.authorize(tool, inputFor(tool, file), `plain-${file}`),
+            ).resolves.toBe(true);
+        },
+      );
+    },
+  );
 
   it('asks the parent for every host before a search, and any network deny refuses it', async () => {
     const open = await delegate([]);
@@ -893,11 +1182,6 @@ describe('a flattened MCP tool name is approved only as its exact server and too
     origin: 'prompt',
   });
 
-  /**
-   * What an Ask-mode Claude chat does with a call: the session's server set
-   * (its configs, each turn's init report and Claude's live list) resolves the
-   * name, and a resolved check is answered by the saved rules or a prompt.
-   */
   async function claudeChatCall(
     toolName: string,
     servers: {
@@ -946,8 +1230,6 @@ describe('a flattened MCP tool name is approved only as its exact server and too
       check: { kind: 'mcp', server: 'aws-mcp', tool: 'aws___run_script' },
       outcome: 'prompt',
     });
-    // A server whose own name has "__", and a claude.ai connector, which
-    // Claude names `claude_ai_<name>` in tool calls.
     await expect(
       claudeChatCall('mcp__team__docs__search', { configured: ['team__docs'] }),
     ).resolves.toEqual({
@@ -963,7 +1245,6 @@ describe('a flattened MCP tool name is approved only as its exact server and too
       check: { kind: 'mcp', server: 'claude_ai_Gmail', tool: 'list__threads' },
       outcome: 'prompt',
     });
-    // A name with one possible split needs no server list.
     await expect(
       claudeChatCall('mcp__github__create_issue', {
         configured: [],
@@ -978,9 +1259,6 @@ describe('a flattened MCP tool name is approved only as its exact server and too
   it('applies saved rules to the exact resolved pair, never to the other reading of the name', async () => {
     const asDocsApi = { configured: ['docs__api'] };
     const asDocs = { configured: ['docs'] };
-    // `mcp__docs__api__search` is server docs__api with tool search here, so
-    // rules saved for server docs (with tool api__search, or any tool) don't
-    // answer it.
     for (const saved of [
       rule('allow', 'docs', 'api__search'),
       rule('allow', 'docs'),
@@ -1037,7 +1315,6 @@ describe('a flattened MCP tool name is approved only as its exact server and too
         [rule('allow', 'aws-mcp')],
       ),
     ).resolves.toContain("couldn't list its connected servers");
-    // Two registered servers Claude names alike in tool calls.
     await expect(
       reason('mcp__my_api__list__items', {
         configured: ['my.api'],
@@ -1046,7 +1323,6 @@ describe('a flattened MCP tool name is approved only as its exact server and too
     ).resolves.toContain(
       'servers "my.api" and "my_api" both appear as "my_api" in tool calls',
     );
-    // A turn stopped while the live list is read never waits it out.
     const stopped = new AbortController();
     stopped.abort();
     await expect(
@@ -1056,7 +1332,6 @@ describe('a flattened MCP tool name is approved only as its exact server and too
         stopped.signal,
       ),
     ).resolves.toBeUndefined();
-    // Hook-only Claude paths pass no list at all.
     expect(
       approvalCheckForClaudeTool('mcp__docs__api__search', {}, '/ws')
         .failClosedReason,
@@ -1071,7 +1346,6 @@ describe('a flattened MCP tool name is approved only as its exact server and too
       );
     });
 
-    /** The runner's gate for a selected, provider-gated server's call. */
     async function delegatedCall(
       toolName: string,
       gated: string[],
@@ -1145,11 +1419,11 @@ describe('a flattened MCP tool name is approved only as its exact server and too
       );
       expect(colliding.result).toMatch(/^Couldn't tell which MCP server runs/);
       expect(colliding.asked).toEqual([]);
-      // A call that resolves to a selected server that isn't gated keeps the
-      // transport's own gate.
       await expect(
         delegatedCall('mcp__docs__api__search', ['github'], ['docs', 'github']),
       ).resolves.toEqual({ result: 'transport-gated', asked: [] });
     });
   });
 });
+
+registerApprovalModesMainHostedSuite();

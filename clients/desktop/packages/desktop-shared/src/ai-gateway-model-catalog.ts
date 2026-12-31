@@ -22,14 +22,10 @@ import type { AiGatewayKind } from '@canopy/protocol/model-gateway/presets';
 export interface OrgGatewayCatalogInput {
   personal?: boolean;
   organizationId: string;
-  /** The label its models show under: the gateway's unique name. */
   organizationName: string;
-  /** The owner's gateway (CAN-10012); absent where the owner has only one. */
   gatewayId?: string;
-  /** The owner's default gateway, listed first. */
   isDefault?: boolean;
   baseUrl: string;
-  /** The preset a custom URL belongs to; routing picks its adapter by it. */
   gatewayKind?: AiGatewayKind;
   models: readonly ModelGatewayModel[];
   promptCachePassthrough: boolean;
@@ -51,16 +47,6 @@ function packageModelEnabled(
   return !entry.featureFlag || featureFlags[entry.featureFlag] === true;
 }
 
-/**
- * Materialize the wire catalog's implicit `off` when projecting gateway rows
- * into desktop registry entries. Catalog wire versions that predate the `off`
- * enum value keep it implicit ("`off` is implicit and not stored"), but the
- * desktop projection is the host declaring the level set, so a
- * thinking-capable route must carry `off` explicitly — otherwise clamping
- * `off` on an AI-Credits route falls to the lowest thinking tier. Rows that
- * already declare `off` pass through unchanged, and an empty set still means
- * "thinking unsupported" and stays empty.
- */
 function materializeGatewayThinkingLevels(
   levels: readonly AiGatewayThinkingLevel[],
   exact: boolean,
@@ -100,10 +86,6 @@ function gatewayConfig(
   };
 }
 
-/**
- * Merge package-owned native harness models with the validated operational AI
- * Gateway catalog. Matching is deliberately exact and only by `gatewayId`.
- */
 export function mergeAiGatewayModelCatalog(input: {
   packageConfig: NormalizedModelPackageConfig;
   catalog?: AiGatewayModelCatalogResponse;
@@ -159,17 +141,8 @@ export function mergeAiGatewayModelCatalog(input: {
       return { ...entry };
     }
     return {
-      // Package-owned identity and picker grouping stay authoritative. The
-      // catalog's vendor family belongs to gateway routing metadata below and
-      // must not replace the package's Claude/Codex family.
       ...entry,
       ...(model.cursorModelId ? { cursorModelId: model.cursorModelId } : {}),
-      // Catalog copy wins; the package description remains the offline
-      // fallback. Deliberately a fallback and not an override: clearing a
-      // description on a package-pinned model reverts its subtitle to the
-      // shipped package copy rather than blanking it, so these models read the
-      // same online, offline, and before the first refresh. Only gateway-only
-      // models (no package entry) can have no subtitle at all.
       ...(model.description ? { description: model.description } : {}),
       showMoreOnly: entry.showMoreOnly ?? model.showMoreOnly,
       gateway: gatewayConfig(model, false),
@@ -239,9 +212,6 @@ export function mergeAiGatewayModelCatalog(input: {
     }
   }
   const orgGatewayModelAliases: Record<string, Record<string, string>> = {};
-  // Gateway rows are always `<id>@<orgId>`. A bare id saved before that rule
-  // keeps resolving while exactly one gateway lists it and no hosted or
-  // package model owns it; otherwise it is ambiguous and resolves to nothing.
   const bareGatewayAliases: Record<string, string> = {};
   const orgSources: Array<{
     model: AiGatewayModelCatalogResponse['models'][number];
@@ -260,8 +230,6 @@ export function mergeAiGatewayModelCatalog(input: {
     for (const orgModel of gateway.models) {
       if (orgModel.id.startsWith('ollama-')) continue;
       const modelId = orgGatewayModelId(orgModel.id, gateway.organizationId);
-      // Model ids are unique across an owner's gateways (CAN-10010); a
-      // repeat would route one id to two gateways, so the first keeps it.
       if (reservedIds.has(modelId)) continue;
       if (orgIdCounts.get(orgModel.id) === 1 && !reservedIds.has(orgModel.id)) {
         bareGatewayAliases[orgModel.id] = modelId;
@@ -377,7 +345,6 @@ export function mergeAiGatewayModelCatalog(input: {
               contextWindow: entry.contextWindow,
               supportsPromptCaching: entry.supportsPromptCaching,
               supportsImages: source.model.supportsImages === true,
-              // The entry's levels were already materialized above.
               supportedThinkingLevels: [...entry.supportedThinkingLevels],
               toolSchemaProfile: entry.toolSchemaProfile,
               origin: orgSource?.route.origin,

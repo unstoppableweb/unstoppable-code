@@ -1,4 +1,3 @@
-/** Dictation shares the Linux helper's segment joining on these platforms. */
 export const SEGMENT_JOIN_PLATFORMS: readonly string[] = ['linux', 'darwin'];
 
 const SENTENCE_END = /[.!?…]["'”’)\]»]*$/u;
@@ -24,11 +23,6 @@ function lowerLeadingCapital(segment: string): string {
   );
 }
 
-/**
- * Lower a pause's leading capital inside a sentence, preserving I, acronyms
- * and sentence boundaries. A proper noun after a mid-sentence pause loses
- * its capital too; the recognizer cannot distinguish it (CAN-8627).
- */
 export function joinSegments(lines: readonly string[]): string {
   let text = '';
   for (const line of lines) {

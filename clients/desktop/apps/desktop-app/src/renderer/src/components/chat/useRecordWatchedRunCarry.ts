@@ -27,18 +27,6 @@ interface WatchedRunCarryTarget {
   readonly chatId: string;
 }
 
-/**
- * Records the runs a chat watches as carry into its owner turn (the
- * streaming turn, else the latest), so its turns list them and the
- * background drawer finds them (CAN-4690). Only runs started elsewhere are
- * persisted (`selectPersistableCarryReceipts`). Holds the watcher bridge
- * while a target is set. Moved out of the pinned Agent activity section,
- * which no longer lists runs (background drawer Phase 06).
- *
- * Also brings carried GitHub runs up to what their watchers last observed,
- * finished ones included, in the turns that carry them: the run card did this
- * when mounted, but a run the drawer holds has no card.
- */
 export function useRecordWatchedRunCarry(
   chatTarget: WatchedRunCarryTarget | undefined,
   ownerUserMessageId: string,
@@ -75,9 +63,6 @@ export function useRecordWatchedRunCarry(
           ),
     [chatTarget, completedWatchers, knownPipelineRuns, summaries, watchers],
   );
-  // Same reference when nothing newer was observed. A run that normalize
-  // trimmed to its summary still differs from its watcher's snapshot; the
-  // store recognizes that repeat and skips it.
   const carryRefreshes = useMemo(() => {
     if (chatTarget === undefined || carryByTurn === undefined) return [];
     const known = [...watchers, ...completedWatchers];
@@ -90,9 +75,6 @@ export function useRecordWatchedRunCarry(
       return refreshed.length === 0 ? [] : [{ turnId, refreshed }];
     });
   }, [carryByTurn, chatTarget, completedWatchers, watchers]);
-  // One store update for every turn, so a watcher broadcast normalizes the
-  // tab's carry once rather than once per turn (CAN-9294). The owner turn's
-  // watched runs go last so they win over a refresh of that same turn.
   useEffect(() => {
     if (!chatTarget) return;
     const records: AgentArtifactCarryRecord[] = carryRefreshes.map(
@@ -114,11 +96,6 @@ export function useRecordWatchedRunCarry(
   }, [carryReceipts, carryRefreshes, chatTarget, ownerUserMessageId]);
 }
 
-/**
- * Renders nothing; keeps the watcher and run-summary subscriptions out of
- * the transcript list's renders, and skips list renders that change none of
- * its props.
- */
 export const WatchedRunCarryRecorder = memo(function WatchedRunCarryRecorder({
   chatTarget,
   ownerUserMessageId,

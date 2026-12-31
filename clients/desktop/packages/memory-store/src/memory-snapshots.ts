@@ -17,7 +17,6 @@ export interface LocalMemorySnapshotSummary {
   id: string;
   createdAt: string;
   reason: LocalMemorySnapshotReason;
-  /** Topic files captured alongside the index. */
   topicCount: number;
 }
 
@@ -35,11 +34,6 @@ interface SnapshotManifest {
   topics: string[];
 }
 
-/**
- * A scope's index and topic files exactly as they are. An empty scope is
- * `{ memoryMd: null, topicFiles: [] }`, a state like any other, so a caller
- * can always put back what it read.
- */
 export interface LocalMemoryState {
   memoryMd: string | null;
   topicFiles: Array<{ filename: string; content: string }>;
@@ -108,12 +102,6 @@ function parseManifest(value: unknown): SnapshotManifest | null {
   };
 }
 
-/**
- * Every `topics/*.md` file a snapshot captures, so it holds what a rewrite
- * replaces. Anything that deletes topics on the strength of a snapshot (a
- * restore, a rebuild's clear) lists them here, so it never deletes a file
- * the snapshot could not have saved.
- */
 export async function listTopicFilenames(
   scopeDir: string,
   dataDir?: string,
@@ -159,12 +147,6 @@ async function snapshotIds(
   }
 }
 
-/**
- * The summary of a snapshot that could be restored: its manifest and every
- * file the manifest lists read back. Null for a damaged snapshot. Retention
- * and the snapshot list both go through this one check, so a snapshot is
- * counted or offered only when a restore of it could succeed.
- */
 async function readableSnapshotSummary(
   scopeDir: string,
   id: string,
@@ -195,11 +177,6 @@ async function readManifest(
   }
 }
 
-/**
- * Snapshots that could be restored, newest first. A damaged one (unreadable
- * manifest, or a file it lists missing or unreadable) is skipped and left
- * on disk.
- */
 export async function listLocalMemorySnapshots(
   scopeDir: string,
   dataDir?: string,
@@ -212,7 +189,6 @@ export async function listLocalMemorySnapshots(
   return summaries;
 }
 
-/** The snapshot a read named has no readable manifest. */
 export class LocalMemorySnapshotNotFoundError extends Error {
   constructor() {
     super("Couldn't find that memory snapshot.");

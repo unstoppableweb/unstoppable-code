@@ -28,15 +28,12 @@ import {
 } from '../../model-broker/gateway-child-env';
 import {
   daemonGatewayRequirementForOwner,
-  daemonLocalModelGatewayProjection,
-  daemonModelGatewayAccount,
   listDaemonGatewayModels,
   resolveDaemonGatewayModel,
-  resolveDaemonModelGatewayIndex,
   type DaemonGatewayModel,
-  type DaemonModelGatewayDeviceOptOuts,
   type DaemonModelGatewayIndex,
 } from '../../model-broker/gateway-index';
+import { readDaemonModelGatewayIndex } from '../../model-broker/gateway-index-reader';
 import {
   governsDeviceRoute,
   type DaemonGatewayDeviceUseReader,
@@ -49,25 +46,6 @@ import type {
   PipelineOwnerRunIdentity,
 } from './supervisor';
 
-/**
- * CAN-10602 (G-4b-1): AI gateway survival of a closed workflow launch.
- *
- * A launch whose evidence records `gateway: 'required'` is admitted only from
- * daemon-held state: custody serves the gateway's key, the daemon's own
- * gateway index names the same organization and gateway for each model, one
- * read of the route authority routes it (owner, requirement, opt-outs and
- * the governed check), and a key and egress are available for its endpoint.
- * Main's evidence carries no URL, key, generation or account id; anything
- * missing or different declines, and the run pauses on `gateway`.
- *
- * Inert until G-3: custody is `notServed` while either vault row is
- * reserved, so admission refuses, as before this slice.
- *
- * Each step's route is opened on the gateway broker at its first invocation,
- * at custody's current key version, with the account pinned to admission;
- * the broker re-checks the route, key and egress on every request.
- */
-
 type Blocker = WorkerPipelineSurvivalAssessment['blockers'][number]['code'];
 type Route = WorkerPipelineNativeRouteEvidence['routes'][number];
 type OwnerValues = Omit<WorkerPipelineOwnerValues, 'requestId'>;
@@ -77,18 +55,14 @@ export interface GatewayPipelineOwnerPorts {
     ModelGatewayCustody,
     'served' | 'lease' | 'readDevice'
   >;
-  /** Absent while the daemon holds no Cloud account: device routes only. */
   readonly cloudAccount?: Pick<CloudAccountAuthority, 'read'>;
-  /** This computer's opt-outs; absent where device-use isn't composed. */
   readonly deviceUse?: DaemonGatewayDeviceUseReader;
   readonly routes: DaemonGatewayRouteAuthority;
   readonly broker: DaemonGatewayModelBroker;
   readonly blockedByEgress: (baseUrl: string) => boolean | Promise<boolean>;
-  /** Older launch evidence records no scope: union is the conservative one. */
   readonly policyScope: 'owner' | 'union';
 }
 
-/** One admitted gateway route: everything its opens need, from daemon state. */
 interface AdmittedGatewayRoute {
   readonly route: Route;
   readonly bound: DaemonGatewayModel;
@@ -96,7 +70,6 @@ interface AdmittedGatewayRoute {
   readonly baseUrl: string;
   readonly requestModels: Readonly<Record<string, string>>;
   readonly claudeSideModels?: DaemonGatewayClaudeSideModelEnv;
-  /** The key version custody leased at admission, for the survival epochs. */
   readonly admittedCredentialVersion: string;
 }
 
@@ -106,7 +79,6 @@ export type GatewayPipelineOwnerPreparation =
       readonly authority: PipelineOwnerRunAuthority & {
         readonly answersFirst: (request: WorkerPipelineHostRequest) => boolean;
       };
-      /** The key versions admission leased, one per gateway; never a key. */
       readonly credentialVersions: readonly string[];
     }
   | { readonly kind: 'pauses'; readonly blockers: readonly Blocker[] };
@@ -134,10 +106,6 @@ function refused(message: string): PipelineOwnerSettlement {
   };
 }
 
-/**
- * A refused gateway open: a connected app routes the step, otherwise the run
- * checkpoints on the gateway, or on policy when the governed check refused.
- */
 function gatewayDeclined(
   reason: DaemonGatewayRouteRefusal | 'unavailable',
 ): PipelineOwnerSettlement {
@@ -147,52 +115,23 @@ function gatewayDeclined(
   };
 }
 
-/** The daemon's gateway index from one read of its account and device state. */
 interface IndexSnapshot {
   readonly index: DaemonModelGatewayIndex;
-  /** The signed-in account's id; null while signed out or without one. */
   readonly accountId: string | null;
-  /** `expectedAccountIdentity`'s counterpart; null while signed out. */
   readonly routeIdentity: string | null;
 }
 
 async function readIndexSnapshot(
   ports: GatewayPipelineOwnerPorts,
 ): Promise<IndexSnapshot | undefined> {
-  // No Cloud account composed reads as signed out: device routes only.
-  const cloud = ports.cloudAccount ? await ports.cloudAccount.read() : null;
-  if (cloud?.kind === 'unavailable') return undefined;
-  // The index reads the record as the route authority does, an expired
-  // session included, so a Personal organization still retires the device
-  // gateway; only an account route needs the session live.
-  const record =
-    cloud?.kind === 'ok' && hasCloudAccountCredential(cloud.record)
-      ? cloud.record
-      : null;
+  const read = await readDaemonModelGatewayIndex(ports);
+  if (!read) return undefined;
+  const { index, account, cloud } = read;
   const signedIn =
-    record !== null && cloud?.kind === 'ok' && !cloud.sessionExpired;
-  const account = record === null ? null : daemonModelGatewayAccount(record);
-  let local: ReturnType<typeof daemonLocalModelGatewayProjection> = null;
-  if (normalizeUuid(account?.personalOrganizationId) === null) {
-    // A missing record reads `ok` with no gateway; any failure is unknown
-    // custody, never "no device gateway", or a native step could bypass it.
-    const device = await ports.custody.readDevice();
-    if (device.kind !== 'ok') return undefined;
-    local = daemonLocalModelGatewayProjection(
-      device.gateway,
-      device.gatewayKind,
-    );
-  }
-  let optOuts: DaemonModelGatewayDeviceOptOuts | undefined;
-  try {
-    optOuts = await ports.deviceUse?.read();
-  } catch {
-    // The route authority refuses an unknown opt-out itself.
-    optOuts = undefined;
-  }
+    account !== null && cloud?.kind === 'ok' && !cloud.sessionExpired;
   const access = cloud?.kind === 'ok' ? projectCloudAccountAccess(cloud) : null;
   return {
-    index: resolveDaemonModelGatewayIndex(account, local, optOuts),
+    index,
     accountId: account?.accountId ?? null,
     routeIdentity:
       access?.kind === 'ok' && signedIn ? access.routeIdentity : null,
@@ -221,7 +160,6 @@ async function readRoute(
   }
 }
 
-/** Custody's current key version for the route, released at once. */
 async function leaseVersion(
   ports: GatewayPipelineOwnerPorts,
   gateway: DaemonGatewayRouteGateway,
@@ -238,21 +176,18 @@ async function leaseVersion(
         : {}),
       baseUrl,
     });
-    // Only proves a key exists: the value is dropped here, never kept.
     return leased.kind === 'available' ? leased.credentialVersion : undefined;
   } catch {
     return undefined;
   }
 }
 
-/** The child's configuration on its opened route; the gateway key stays here. */
 function childValues(
   entry: AdmittedGatewayRoute,
   child: Parameters<typeof daemonGatewayClaudeChildValues>[0]['child'],
 ): OwnerValues {
   if (entry.route.harness === 'codex')
     return daemonGatewayCodexChildValues({ child, bound: entry.bound });
-  // Admission refuses a Claude route without its side models.
   return daemonGatewayClaudeChildValues({
     child,
     bound: entry.bound,
@@ -265,7 +200,6 @@ function childValues(
   });
 }
 
-/** Whether a launch's route names this gateway route: a selection or its model. */
 function routeMatches(
   route: Route,
   harness: string,
@@ -275,22 +209,16 @@ function routeMatches(
     route.harness === harness &&
     model !== undefined &&
     (route.requestModel === model ||
-      // The executor may still name a gateway model by its bare id.
       (route.effectiveRoute === 'gateway' && route.selection === model))
   );
 }
 
-/** Whether this launch's evidence asks for gateway survival at all. */
 export function isGatewayPipelineEvidence(
   evidence: WorkerPipelineNativeRouteEvidence,
 ): boolean {
   return evidence.gateway === 'required';
 }
 
-/**
- * Admits one gateway route from daemon state, or names why it pauses.
- * `account` routes need the daemon's account to be the launch's.
- */
 async function admitGatewayRoute(
   route: Route,
   input: {
@@ -322,7 +250,6 @@ async function admitGatewayRoute(
     launch.organizationId !== organizationId
   )
     return 'gateway';
-  // The daemon's own index must name the same model on the same gateway.
   const bound = resolveDaemonGatewayModel(snapshot.index, route.requestModel);
   if (
     bound === undefined ||
@@ -420,7 +347,6 @@ export async function prepareGatewayPipelineOwnerRun(
   if (evidence.gateway !== 'required') blockers.add('gateway');
   if (evidence.accountProxy !== 'absent') blockers.add('account-proxy');
   if (evidence.futureSelections !== 'closed') blockers.add('dynamic-selection');
-  // A run that mixes AI Credits and a gateway pauses, as without the daemon.
   if (evidence.aiCredits !== 'absent') blockers.add('ai-credits');
   if (evidence.policy === 'unknown') blockers.add('policy');
   const gatewayRoutes = evidence.routes.filter(
@@ -429,7 +355,6 @@ export async function prepareGatewayPipelineOwnerRun(
   if (gatewayRoutes.length === 0) blockers.add('gateway');
   for (const route of evidence.routes)
     if (route.effectiveRoute === 'native') {
-      // Native steps beside a gateway only where no policy governs them.
       if (evidence.policy !== 'account-independent-personal')
         blockers.add('policy');
       if (route.authentication === 'unknown')
@@ -445,7 +370,6 @@ export async function prepareGatewayPipelineOwnerRun(
     snapshot = undefined;
   }
   if (!snapshot || options.signal?.aborted) return pauses('gateway');
-  // A native step must not bypass a gateway the owner is held to.
   if (
     evidence.routes.some((route) => route.effectiveRoute === 'native') &&
     daemonGatewayRequirementForOwner(snapshot.index, owner).kind !==
@@ -508,7 +432,6 @@ function gatewayAuthority(
     input.admittedRoutes.map((entry) => [routeKey(entry.route), entry]),
   );
   const sessionPrefix = `pipeline:${admitted.executionId}:`;
-  /** routeSessionId → broker route id. */
   const sessions = new Map<string, string>();
   let closed = false;
   let retired = false;
@@ -559,7 +482,6 @@ function gatewayAuthority(
           action.action === 'owner.model.invocation'
             ? action.harness
             : action.provider;
-        // Native steps keep the app's launch configuration while it is here.
         return (
           routeFor(harness, action.model)?.route.effectiveRoute !== 'native'
         );
@@ -571,7 +493,6 @@ function gatewayAuthority(
     }
   };
 
-  /** A native step beside a gateway: only while no gateway holds the owner. */
   async function nativeAllowed(): Promise<boolean> {
     const snapshot = await readIndexSnapshot(ports).catch(() => undefined);
     return (
@@ -590,7 +511,6 @@ function gatewayAuthority(
     | { readonly kind: 'refused'; readonly reason: DaemonGatewayRouteRefusal }
     | null
   > {
-    // The key version custody holds now: rotation continues across steps.
     const credentialVersion = await leaseVersion(
       ports,
       entry.gateway,
@@ -642,7 +562,6 @@ function gatewayAuthority(
     return { kind: 'opened', values: childValues(entry, opened.child) };
   }
 
-  /** The governed check of one of this run's gateway models, read now. */
   async function gatewayModelBlocked(
     entry: AdmittedGatewayRoute,
   ): Promise<boolean | undefined> {
@@ -662,14 +581,6 @@ function gatewayAuthority(
     );
   }
 
-  /**
-   * Whether an organization's model policy is active for this run, read now,
-   * as the managed owner answers it: a required policy stays active, and
-   * otherwise the account's own answer, which needs a live session and, on
-   * an account route, the admitted account. A device-only run the route
-   * authority judges by no policy (signed out, or a guest without one) has
-   * none active.
-   */
   async function policyActive(): Promise<boolean | undefined> {
     const cloud = ports.cloudAccount
       ? await ports.cloudAccount.read().catch(() => undefined)
@@ -770,8 +681,6 @@ function gatewayAuthority(
             opened.values,
             request.requestId,
           );
-        // The executor applies route values only for a brokered answer, so
-        // a gateway route is AI Credits routed too (correction 1).
         return settled(
           {
             kind: 'model.invocation',
@@ -808,7 +717,6 @@ function gatewayAuthority(
               );
         if (!found) return undefined;
         if (found.effectiveRoute === 'native')
-          // Admitted only where no policy governs it.
           return settled({ kind: 'model.policy', answer: false });
         const entry = gatewayRoutes.get(routeKey(found));
         if (!entry) return undefined;
@@ -850,7 +758,6 @@ function gatewayAuthority(
     dispose: (): void => {
       closed = true;
       sessions.clear();
-      // Settlement, cancellation or revocation: this run's routes only.
       ports.broker.releaseHolder(admitted.executionId);
     },
   };

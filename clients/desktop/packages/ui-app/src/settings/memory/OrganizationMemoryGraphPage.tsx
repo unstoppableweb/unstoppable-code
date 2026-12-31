@@ -6,11 +6,6 @@ import { EntityGraphView } from './EntityGraphView';
 import { memoryOrganizationId } from './memory-route';
 import { OrganizationMemoryLayout } from './OrganizationMemoryLayout';
 
-/**
- * `/organization/[orgId]/memory/graph`. The page data only gates access; the
- * graph payload is read through `organization.memory.graph` and cached per
- * organization and filters, and the force graph loads lazily on the client.
- */
 export function OrganizationMemoryGraphPage({
   route,
   page,

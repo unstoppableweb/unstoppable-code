@@ -11,7 +11,6 @@ export interface ProjectChoiceCardProps {
   readonly description: string;
 }
 
-/** One option in the dialog's top row; Personal and organizations share it. */
 export function ProjectChoiceCard({
   testId,
   selected,

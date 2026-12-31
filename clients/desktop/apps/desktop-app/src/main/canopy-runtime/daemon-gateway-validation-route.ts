@@ -90,7 +90,6 @@ function legacyResult(
   return { valid: false, error };
 }
 
-/** Why core-daemon gave no verdict; logged as a fixed code, never daemon text. */
 type GatewayUnavailableReason =
   | 'route_off'
   | 'not_offered'
@@ -107,7 +106,6 @@ function noteUnavailable(reason: GatewayUnavailableReason): void {
   });
 }
 
-// Bound attach and reply together. A lost reply never causes a second send.
 export async function validateGatewayOnDaemon(
   input: Input,
   signal: AbortSignal,
@@ -130,7 +128,6 @@ export async function validateGatewayOnDaemon(
       ? await untilAborted(connect(), deadline)
       : null;
     if (session && session.revision >= GATEWAY_VALIDATE_REVISION) {
-      // Only main supplies the provisional id, even on a renderer relay call.
       const { provisionalLocalGatewayId } = await untilAborted(
         import('../lib/local-model-gateway-store'),
         deadline,
@@ -164,7 +161,6 @@ export async function validateGatewayOnDaemon(
     }
   } catch (error) {
     signal.throwIfAborted();
-    // Never propagate daemon text, diagnostics or transport causes.
     if (error instanceof CanopyClientError) {
       const code = error.payload.code;
       if (code === 'core.integration.credential.outsideAccountPolicy')

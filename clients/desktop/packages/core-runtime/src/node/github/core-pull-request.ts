@@ -44,16 +44,10 @@ import {
   type GitHubRequestHandle,
 } from './request-handle';
 
-/** `write` also refuses a repository of a read-only workspace. */
 export type RecordedRepositoryAccess = 'read' | 'write';
 
-/**
- * Host port for `core.pullRequest.*`: trusted workspace records locate a
- * repository, and its `origin` names the GitHub repository at call time.
- */
 export interface CorePullRequestHost {
-  readonly github: GitHubRequestHandle;
-  /** Open-title search, bound by the trusted host; at most 20, no cursor. */
+  readonly github: Omit<GitHubRequestHandle, 'describe' | 'listRepositories'>;
   searchPullRequests?(
     repository: RecordedRepositoryRef,
     query: string,
@@ -63,27 +57,19 @@ export interface CorePullRequestHost {
     github: GitHubRepositoryRef;
     records: readonly GitHubPullRequestRecord[];
   }>;
-  /**
-   * The GitHub repository the recorded repository's `origin` names now, or
-   * `null` when the record names no repository, `origin` is missing or not
-   * a GitHub remote, or `write` access names a read-only workspace.
-   */
   resolveRepository(
     repository: RecordedRepositoryRef,
     access: RecordedRepositoryAccess,
   ): Promise<GitHubRepositoryRef | null>;
 }
 
-/** What a create or update wrote, which a same-key retry reads again. */
 export interface PullRequestWriteReceipt {
   readonly github: GitHubRepositoryRef;
   readonly number: number;
-  /** CAN-9827: this core's own create made it; absent when it adopted one. */
   readonly created?: true;
 }
 
 export interface CorePullRequestHandlerOptions {
-  /** Defaults to one bounded in-memory store per handler set. */
   readonly receipts?: PullRequestReceipts<PullRequestWriteReceipt>;
 }
 
@@ -156,8 +142,6 @@ const LIFECYCLE_FAILURE_CODES = {
   notFound: 'core.pullRequest.notFound',
   noCredential: 'core.pullRequest.noCredential',
 } as const;
-// One GitHub page: each item carries its first page of checks and review
-// threads, so a page this size keeps one query within GitHub's limits.
 const MAX_GITHUB_PAGE = 25;
 
 function invalidId(): CanopyOperationError {
@@ -192,7 +176,7 @@ function invalidFilter(message: string, cause?: unknown): CanopyOperationError {
 }
 
 async function resolve(
-  host: CorePullRequestHost,
+  host: Pick<CorePullRequestHost, 'resolveRepository'>,
   repository: RecordedRepositoryRef,
   access: RecordedRepositoryAccess = 'read',
 ): Promise<GitHubRepositoryRef> {
@@ -213,7 +197,6 @@ async function resolve(
   return github;
 }
 
-/** GitHub's updatedAt, in epoch milliseconds (to the second). */
 function revisionOf(record: GitHubPullRequestRecord): number {
   return Date.parse(record.updatedAt);
 }
@@ -263,11 +246,6 @@ function pullRequestIds(
   return { pullRequestId, repositoryId };
 }
 
-/**
- * `core.pullRequest.get` and `list` for the desktop host (CAN-4109): GitHub
- * through the results-only request handle, repositories through trusted
- * workspace records and their `origin` at call time.
- */
 export function createCorePullRequestHandlers(
   host: CorePullRequestHost,
 ): CorePullRequestHandlers {
@@ -299,7 +277,6 @@ export function createCorePullRequestHandlers(
       const identity = parsePullRequestId(pullRequestId);
       if (!identity) throw invalidId();
       const github = await resolve(host, identity.repository);
-      // `origin` names another repository now: never read the same number there.
       if (!sameGitHubRepository(github, identity.github))
         throw repositoryUnavailable();
       let record: GitHubPullRequestRecord;
@@ -388,7 +365,6 @@ export function createCorePullRequestHandlers(
         }
       }
       const github = await resolve(host, repository);
-      // A continuation is GitHub's, for this repository as `origin` names it.
       const binding = JSON.stringify([
         repositoryId,
         selected,
@@ -474,7 +450,6 @@ function notSent(): CanopyOperationError {
 
 function idempotencyKeyOf(context: CanopyHandlerContext): string {
   const key = context.metadata.idempotencyKey;
-  // The dispatcher refuses a keyed instruction without one first.
   if (!key)
     throw new CanopyOperationError({
       kind: 'invalid_argument',
@@ -484,10 +459,6 @@ function idempotencyKeyOf(context: CanopyHandlerContext): string {
   return key;
 }
 
-/**
- * Whether GitHub's head commit is the expected one: a full commit compares
- * whole, a 7 to 39 character value as a prefix; GitHub's hex is lower case.
- */
 export function isExpectedHead(actual: string, expected: string): boolean {
   const head = actual.toLowerCase();
   const want = expected.toLowerCase();
@@ -505,16 +476,6 @@ function isGitHubRequestError(
   return error instanceof GitHubRequestError && error.code === code;
 }
 
-/**
- * `core.pullRequest.create` and `update` for the desktop host (CAN-4109).
- * Installing them exposes both to every caller holding
- * `core.pullRequest.write`, the main renderer's relay included (D7), so each
- * enforces its own guards: identifiers this host minted, a writable
- * workspace record whose `origin` names the GitHub repository now, the
- * expected head or revision against a fresh GitHub read, and keyed receipts.
- * A GitHub mutation never receives an abort signal: a cancel observed before
- * it is sent stops the call, one after it settles the call as usual.
- */
 export function createCorePullRequestInstructionHandlers(
   host: CorePullRequestHost,
   options: CorePullRequestHandlerOptions = {},
@@ -522,11 +483,6 @@ export function createCorePullRequestInstructionHandlers(
   const receipts =
     options.receipts ?? createPullRequestReceipts<PullRequestWriteReceipt>();
 
-  /**
-   * The write's receipt; one this call did not write (a same-key retry, or a
-   * call that joined one in flight) is answered only while the record is
-   * still writable and its `origin` still names the receipt's repository.
-   */
   const runKeyed = async (
     key: Parameters<typeof receipts.run>[0],
     fingerprint: string,
@@ -546,7 +502,6 @@ export function createCorePullRequestInstructionHandlers(
     return written;
   };
 
-  /** The full projection after a write; the write itself already landed. */
   const projectWritten = async (
     repository: RecordedRepositoryRef,
     written: PullRequestWriteReceipt,
@@ -622,7 +577,6 @@ export function createCorePullRequestInstructionHandlers(
     } catch (error) {
       if (!isGitHubRequestError(error, 'duplicate'))
         throw keyedGitHubFailure(error, CREATE_FAILURE_CODES);
-      // GitHub's open-pull-request rule: adopt the head branch's pull request.
       let existing: GitHubPullRequestLocator | null;
       try {
         existing = await host.github.findOpenPullRequest(
@@ -648,7 +602,6 @@ export function createCorePullRequestInstructionHandlers(
     context: CanopyHandlerContext,
   ): Promise<PullRequestWriteReceipt> => {
     const github = await resolve(host, identity.repository, 'write');
-    // `origin` names another repository now: never write the same number there.
     if (!sameGitHubRepository(github, identity.github))
       throw repositoryUnavailable();
     const ref = { ...identity.github, number: identity.number };
@@ -721,7 +674,6 @@ export function createCorePullRequestInstructionHandlers(
               'The pull request head changed.',
               'pull-request',
             );
-          // A lost answer is success even if GitHub changed updatedAt at merge time.
           if (current.state === 'merged')
             return { github, number: identity.number };
           if (revisionOf(current) !== params.expectedRevision)
@@ -731,7 +683,6 @@ export function createCorePullRequestInstructionHandlers(
               'The pull request changed since the expected revision.',
               'pull-request',
             );
-          // As the cloud panel's merge refuses a moved branch (stale-state).
           if (
             (params.expectedBaseBranch !== undefined &&
               current.baseBranch !== params.expectedBaseBranch) ||
@@ -788,7 +739,6 @@ export function createCorePullRequestInstructionHandlers(
               'The pull request is not mergeable.',
               'pull-request',
             );
-          // Reads above may yield while a workspace record or origin changes.
           const writable = await resolve(host, identity.repository, 'write');
           if (!sameGitHubRepository(writable, github))
             throw repositoryUnavailable();
@@ -872,7 +822,6 @@ export function createCorePullRequestInstructionHandlers(
       if (params.integrationId !== GITHUB_INTEGRATION_ID)
         throw integrationUnavailable();
       const { title } = params;
-      // Only the web core generates a title and body.
       if (title === undefined)
         throw canopyCapabilityUnavailableError(
           "This core opens a pull request with the caller's title only.",
@@ -934,8 +883,6 @@ export function createCorePullRequestInstructionHandlers(
           'core.pullRequest.update.invalidPatch',
           'The patch changes nothing, or names a blank title or an invalid base branch.',
         );
-      // Recorded desktop debt: GitHub changes draft status only through
-      // separate GraphQL mutations the host does not make.
       if (draft !== null)
         throw new CanopyOperationError({
           kind: 'capability_unavailable',
@@ -990,9 +937,6 @@ export function createCorePullRequestInstructionHandlers(
               signal: context.signal,
             });
           } catch (error) {
-            // gitHubFailure (non-keyed) so the lifecycle route knows the write
-            // was not attempted and can surface the error rather than throwing
-            // writeMayHaveCompleted.
             throw gitHubFailure(error, LIFECYCLE_FAILURE_CODES);
           }
           if (revisionOf(current) !== params.expectedRevision)
@@ -1036,9 +980,6 @@ export function createCorePullRequestInstructionHandlers(
               signal: context.signal,
             });
           } catch (error) {
-            // gitHubFailure (non-keyed) so the lifecycle route knows the write
-            // was not attempted and can surface the error rather than throwing
-            // writeMayHaveCompleted.
             throw gitHubFailure(error, LIFECYCLE_FAILURE_CODES);
           }
           if (revisionOf(current) !== params.expectedRevision)
@@ -1118,3 +1059,10 @@ export function createCorePullRequestInstructionHandlers(
     },
   };
 }
+
+export {
+  invalidFilter as invalidPullRequestFilter,
+  invalidId as invalidPullRequestIdentifier,
+  repositoryUnavailable as pullRequestRepositoryUnavailable,
+  resolve as resolveRecordedGitHubRepository,
+};

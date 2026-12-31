@@ -107,7 +107,6 @@ function hoistedKeyboardStateForTargetIndex(
   };
 }
 
-/** Positional screen-reader label so private chat titles never enter live regions. */
 export function hoistedPinnedPositionLabel(
   itemIds: readonly string[],
   id: string,

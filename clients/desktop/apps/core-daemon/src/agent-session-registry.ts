@@ -4,7 +4,6 @@ import type {
   WorkerAgentTurnScope,
 } from '@canopy/protocol/canopy-core';
 
-/** Read access for dependent workers. Never exposes a provider handle. */
 export interface DaemonAgentSessions {
   live(scope: WorkerAgentTurnScope):
     | Readonly<{
@@ -29,7 +28,6 @@ function chatKey({
   return JSON.stringify([workspaceId, worktreeId, chatId]);
 }
 
-/** One host generation owns each chat, from the last admission check to settlement. */
 export class DaemonAgentSessionRegistry<
   T extends SessionState,
 > implements DaemonAgentSessions {

@@ -144,8 +144,6 @@ async function runCheckCommand(command: string): Promise<CheckResult> {
   return await new Promise((resolve, reject) => {
     const child = spawn(command, {
       cwd: process.cwd(),
-      // Everything but the aggregate of configured values, which is for this
-      // action's own masking (`withoutAgentSecretValues`).
       env: withoutAgentSecretValues(process.env),
       shell: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -184,18 +182,6 @@ function writeLoopOutputs(
     throw new Error('agent-loop did not record any iterations');
   }
 
-  // `agent-loop` invokes the Claude SDK directly in this subprocess, which
-  // inherits `secretEnv` alongside every other env var — the agent CAN read
-  // a pipeline secret, and if it echoes one back, these outputs write
-  // straight to disk (`setOutput`/`writeOutputFile`), bypassing the parent
-  // process's stdout-level `SecretValueRedactor` entirely. `text_response`
-  // uses `redactNormalizedText`: a multi-line secret echoed verbatim only
-  // exact-matches before normalizing collapses its internal newlines, while
-  // a secret whose internal whitespace the agent reformatted only
-  // exact-matches after normalizing reconstitutes it — closed in one pass
-  // rather than two sequential redact passes, which can leak when two
-  // configured values share a whitespace-differing prefix/suffix (see its
-  // doc comment).
   const secretValues = parseAgentSecretValuesEnv(
     getBrandEnv(env, 'AGENT_SECRET_VALUES'),
   );
@@ -213,11 +199,6 @@ function writeLoopOutputs(
     'agent-loop-final.txt',
     redactedRawText,
   );
-  // `transcript` is already structurally redacted record-by-record via
-  // `createTranscriptCapture` — a further raw substring pass here would
-  // risk corrupting valid JSON via a coincidental match against the
-  // transcript's own structure (see `redactSerializedJsonLine`'s doc
-  // comment in `lib/redaction.ts`).
   writeOutputFile('transcript_file', 'agent-loop-transcript.jsonl', transcript);
 }
 
@@ -260,21 +241,6 @@ export async function runAgentLoopAction(
 
       for (let iteration = 1; iteration <= maxIterations; iteration += 1) {
         const prompt = buildLoopPrompt(basePrompt, history, contextStrategy);
-        // The `summary` context strategy embeds a `normalizeSingleLine`d copy
-        // of a prior iteration's raw output into this prompt, which can
-        // collapse a multi-line configured secret's internal newlines before
-        // `emitRecord`'s own (unnormalized) redaction pass ever sees it — the
-        // same hazard the normalized helpers close for output fields. The
-        // ACTUAL `prompt` sent to the model below stays unredacted (the
-        // agent legitimately needs its own real prior context to act on);
-        // only this persisted transcript copy is redacted.
-        //
-        // `redactNormalizedText` returns the NORMALIZED projection, so it
-        // rewrote this record even with an empty value list: multiline
-        // indentation and blank lines collapsed and the recorded "submitted
-        // prompt" stopped matching what was submitted. The preserving variant
-        // matches the same normalized projection but splices at the ORIGINAL
-        // offsets, so an unmatched prompt is recorded byte-for-byte.
         transcript.emitRecord(
           buildPipelinePromptRecord({
             provider: 'claude',
@@ -352,9 +318,7 @@ export async function runAgentLoopAction(
       if (!wroteTerminalOutputs) {
         try {
           setOutput('exit_reason', 'failure');
-        } catch {
-          // Ignore output write failures when the action is already failing.
-        }
+        } catch {}
       }
       throw new Error(message);
     }

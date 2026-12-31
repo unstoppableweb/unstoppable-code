@@ -114,7 +114,7 @@ export function BrowserConsolePanel({
                       variant="ghost"
                       size="compact"
                       onClick={(): void => {
-                        void stageBrowserConsoleEntry(entry);
+                        void stageBrowserConsoleEntry(browserId, entry);
                       }}
                     >
                       <ChatIcon size="sm" />

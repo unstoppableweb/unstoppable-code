@@ -7,11 +7,6 @@ export interface AgentActionSearchInput {
   actionType?: string;
   limit?: number;
   featureFlags?: Record<string, boolean | undefined>;
-  /**
-   * Restrict the searchable catalog to these action types. Applied before
-   * ranking and the result limit, so a narrow surface always sees its own
-   * matches.
-   */
   allowedActionTypes?: readonly string[];
 }
 
@@ -23,7 +18,6 @@ export type AgentActionSearchResultAction<
   category: string;
   summary: string;
   fields: readonly AgentActionField[];
-  /** Scoped chat catalogs omit target fields supplied by the trusted runtime. */
   example: object;
   additionalExamples?: readonly object[];
   notes?: readonly string[];
@@ -45,11 +39,6 @@ export interface AgentActionSearchResult<
   actions: TAction[];
 }
 
-/**
- * Host-specific ranking inputs layered onto the generic catalog search:
- * extra haystack terms an entry matches on, and extra result fields derived
- * from the query.
- */
 export interface AgentActionRankExtras<
   TEntry extends AgentActionCatalogEntry,
   TExtras extends object,
@@ -120,11 +109,6 @@ export function searchAgentActionCatalog<
   };
 }
 
-/**
- * The generic search score of one catalog entry for a search input, without
- * host rank extras; 0 means the entry does not match. Lets a surface rank
- * the results of several families against each other.
- */
 export function scoreAgentActionCatalogEntry(
   entry: AgentActionCatalogEntry,
   input: AgentActionSearchInput = {},
@@ -230,10 +214,6 @@ function scoreEntry(
           normalizedType.includes(` ${token}`)
         : normalizedType.split(' ').includes(token)
     ) {
-      // Partial action-name matches start at a segment, so "view" does not
-      // give preview/review actions priority over an explicit view keyword.
-      // Short words such as "me" must not boost unrelated types like memory
-      // or resume. Explicit abbreviations such as "pr" still match type words.
       score += 40;
       matchingTokens += 1;
     } else if (haystack.includes(token)) {
@@ -245,9 +225,6 @@ function scoreEntry(
   if (queryTokens.length > 0 && matchingTokens === 0 && !actionTypeExact) {
     return 0;
   }
-  // An action that covers every word of a longer request ("open the app when
-  // I sign in") outranks actions that only share its first verb with their
-  // type name, however many of those the catalog holds.
   if (queryTokens.length > 2 && matchingTokens === queryTokens.length) {
     score += 20;
   }

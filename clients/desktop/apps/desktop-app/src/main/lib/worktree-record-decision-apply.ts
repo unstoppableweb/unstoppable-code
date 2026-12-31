@@ -1,3 +1,9 @@
+import {
+  applyPullRequestStatus,
+  areEquivalentPrStatuses,
+  planMergedBaseRetarget as planMergedBaseRetargetRows,
+  type MergedBaseRetargetUpdate,
+} from '@canopy/core-runtime/node/github/pr-poller-records';
 import { syncSourceChangeRepoBindings } from '@canopy/core-runtime/node/w5/workspace-metadata/source-change-bindings';
 import {
   getChatHookActionOverlayKey,
@@ -14,7 +20,6 @@ import {
 import type {
   CoworkSidebarItem,
   CoworkWorkspaceSettings,
-  DependentBaseBranchUpdate,
   WorkspaceConfigFile,
   WorkspaceIndexEntry,
   WorkspaceOwnerBinding,
@@ -41,16 +46,11 @@ import type {
   AdoptedWorkspaceReleaseDecision,
   CoworkMigrationDecision,
   CoworkMigrationManifestDecision,
-  CoworkProvisionDecision,
-  CoworkProvisionManifestDecision,
-  CoworkProvisionManifestPass,
-  CoworkProvisionOutcome,
   HookExecutionContextsRebindDecision,
   OrganizationOwnerBinding,
   OrganizationOwnerRefreshDecision,
   OrganizationPrivateMemoryDecision,
   OrganizationPrivateMemoryStatus,
-  PipelineResultsSeenDecision,
   W5ManifestRead,
   WorkspaceOwnerDecision,
   WorkspaceOwnershipSnapshot,
@@ -94,7 +94,6 @@ import type {
   ArchiveRestoreRecordDecided,
   ArchiveRestoreRecordDecision,
   ArchiveRestoreRemovalDecision,
-  SharedContainerForkStartPageDecision,
   ArchiveJournalDecision,
 } from './worktree-record-decisions';
 
@@ -109,15 +108,6 @@ export {
 } from '@canopy/desktop-shared/node/worktree-record-decision-apply';
 export type { WorktreeCreationRecordRefusal } from '@canopy/desktop-shared/node/worktree-record-decision-apply';
 
-// The pure apply of each record decision (W6-0): the logic of the record
-// functions' locked updaters, with no I/O and no clock read of its own. Keep
-// imports to shared types and sibling pure modules, so a host other than the
-// desktop main process can load it.
-
-/**
- * The row after `decision`: the row itself when the decision writes nothing,
- * or `null` when the stored row is not the incarnation the decision names.
- */
 export function applyWorktreeRowDecisionTo(
   current: WorktreeData,
   decision: WorktreeRowDecision,
@@ -151,7 +141,6 @@ export function applyWorktreeRowDecisionTo(
   }
 }
 
-/** The list after `decision`, or the same list when it writes nothing. */
 export function applyWorktreeListDecisionTo(
   current: WorktreeData[],
   decision: WorktreeListDecision,
@@ -172,11 +161,6 @@ export function applyWorktreeListDecisionTo(
   }
 }
 
-// ---------------------------------------------------------------------------
-// generated label
-// ---------------------------------------------------------------------------
-
-/** The row with the generated label, or the same row when it must keep its own. */
 function applyGeneratedLabel(
   worktree: WorktreeData,
   decision: WorktreeGeneratedLabelDecision,
@@ -199,26 +183,15 @@ function applyGeneratedLabel(
   return next;
 }
 
-// ---------------------------------------------------------------------------
-// activity
-// ---------------------------------------------------------------------------
-
-/** The row with its watermark advanced to `touchedAt`, or the same row. */
 function advanceWatermark(
   worktree: WorktreeData,
   touchedAt: string,
 ): WorktreeData {
-  // An absent or unparsable watermark is older than any touch.
   return Date.parse(worktree.lastTouchedAt ?? '') >= Date.parse(touchedAt)
     ? worktree
     : { ...worktree, lastTouchedAt: touchedAt };
 }
 
-// ---------------------------------------------------------------------------
-// chat badges
-// ---------------------------------------------------------------------------
-
-/** Summaries older than this lack `chatName` and are backfilled. */
 export const CHAT_BADGES_SUMMARY_VERSION = 2;
 
 function badgeRefsEqual(
@@ -239,14 +212,11 @@ function badgeRefsEqual(
   });
 }
 
-/** Equality ignoring `updatedAt`, so unchanged badges skip the disk write. */
 export function chatBadgesSummariesEquivalent(
   left: WorktreeChatBadgesSummary | undefined,
   right: WorktreeChatBadgesSummary,
 ): boolean {
   if (!left) {
-    // An absent summary is equivalent to an empty one — avoids writing a
-    // no-badge summary into every legacy worktree entry on the first save.
     return (
       right.unreadChats.length === 0 &&
       right.approvalChats.length === 0 &&
@@ -270,15 +240,12 @@ function applyChatBadges(
   const current = worktree.chatBadges;
   const { summary } = decision;
   if (decision.source === 'chat_commit') {
-    // An empty summary over badges is a deliberate clear and is written.
     return chatBadgesSummariesEquivalent(current, summary)
       ? worktree
       : { ...worktree, chatBadges: summary };
   }
   if (current === undefined) return { ...worktree, chatBadges: summary };
   if (current.version >= CHAT_BADGES_SUMMARY_VERSION) return worktree;
-  // A concurrent live commit may have written newer badges than the
-  // backfill's read saw, so keep them and add only the chat name.
   return {
     ...worktree,
     chatBadges: {
@@ -289,7 +256,6 @@ function applyChatBadges(
   };
 }
 
-/** Each named row merged as a `launch_backfill` record; the same list when none changed. */
 function applyChatBadgesBackfill(
   current: WorktreeData[],
   decision: WorktreeChatBadgesBackfillDecision,
@@ -311,10 +277,6 @@ function applyChatBadgesBackfill(
     ? next
     : current;
 }
-
-// ---------------------------------------------------------------------------
-// git rows
-// ---------------------------------------------------------------------------
 
 function applyGitRow(
   current: WorktreeData,
@@ -343,12 +305,6 @@ function applyGitRow(
   }
 }
 
-/**
- * A worktree checkout moved to `branchName`: the sidebar branch follows a
- * root or single-repository change, and the stored PR status, which belonged
- * to the old branch, is cleared. Returns the row itself when it already holds
- * that state. Shared with `core.worktree.branch.rename`.
- */
 export function applyWorktreeBranchChange(
   current: WorktreeData,
   branchName: string,
@@ -371,133 +327,22 @@ export function applyWorktreeBranchChange(
   return next;
 }
 
-/**
- * Whether two PR statuses report the same repositories. An absent stored
- * status never matches, so the first poll is always persisted.
- */
-export function areEquivalentPrStatuses(
-  stored: WorktreePrStatus | null | undefined,
-  status: WorktreePrStatus | null,
-): boolean {
-  if (stored === undefined) return false;
-  return (
-    JSON.stringify(stored?.repos ?? null) ===
-    JSON.stringify(status?.repos ?? null)
-  );
-}
+export { areEquivalentPrStatuses };
 
 function applyPrStatus(
   current: WorktreeData,
   status: WorktreePrStatus | null,
 ): WorktreeData {
-  const reposWithPrs =
-    status?.repos.filter((repo) => repo.status !== null) ?? [];
-  const allKnownPrsMerged =
-    reposWithPrs.length > 0 &&
-    reposWithPrs.every((repo) => repo.status?.state === 'merged');
-  const hasOpenPr =
-    status?.repos.some(
-      (repo) => repo.status?.state === 'open' || repo.status?.state === 'draft',
-    ) ?? false;
-  const nextStatus = allKnownPrsMerged
-    ? 'done'
-    : hasOpenPr
-      ? undefined
-      : current.status;
-  if (
-    areEquivalentPrStatuses(current.lastKnownPrStatus, status) &&
-    current.status === nextStatus
-  ) {
-    return current;
-  }
-  const next: WorktreeData = { ...current, lastKnownPrStatus: status };
-  if (nextStatus) {
-    next.status = nextStatus;
-  } else {
-    delete next.status;
-  }
-  return next;
+  return applyPullRequestStatus(current, status);
 }
 
-// ---------------------------------------------------------------------------
-// merged-base-retarget
-// ---------------------------------------------------------------------------
-
-/** A moved base; the caller adds the workspace as `projectId`. */
-export type MergedBaseRetargetUpdate = Omit<
-  DependentBaseBranchUpdate,
-  'projectId'
->;
-
-function retargetBase(
-  worktree: WorktreeData,
-  repoId: string | null,
-  mergedBranchName: string,
-  mergedIntoBranchName: string,
-): WorktreeData {
-  if (repoId === null) {
-    return worktree.trackedBaseBranch === mergedBranchName
-      ? { ...worktree, trackedBaseBranch: mergedIntoBranchName }
-      : worktree;
-  }
-  const bases = worktree.trackedRepoBaseBranches;
-  if (bases?.[repoId] !== mergedBranchName) return worktree;
-  return {
-    ...worktree,
-    trackedRepoBaseBranches: { ...bases, [repoId]: mergedIntoBranchName },
-  };
-}
-
-/**
- * The list with every base that tracked the merged branch moved to the branch
- * it merged into, and each move in list order. The same list when none moved.
- */
 export function planMergedBaseRetarget(
   worktrees: WorktreeData[],
   decision: WorktreeMergedBaseRetargetDecision,
 ): { worktrees: WorktreeData[]; updates: MergedBaseRetargetUpdate[] } {
-  const { repoIds, mergedBranchName, mergedIntoBranchName, mergedWorktreeId } =
-    decision;
-  const updates: MergedBaseRetargetUpdate[] = [];
-  const next = worktrees.map((worktree) => {
-    if (worktree.uuid === mergedWorktreeId) return worktree;
-    let nextWorktree = worktree;
-    for (const repoId of repoIds) {
-      const previousBaseBranch =
-        repoId === null
-          ? nextWorktree.trackedBaseBranch
-          : nextWorktree.trackedRepoBaseBranches?.[repoId];
-      const retargeted = retargetBase(
-        nextWorktree,
-        repoId,
-        mergedBranchName,
-        mergedIntoBranchName,
-      );
-      if (retargeted === nextWorktree) continue;
-      updates.push({
-        worktreeId: worktree.uuid,
-        ...(repoId !== null ? { repoId } : {}),
-        previousBaseBranch: previousBaseBranch ?? mergedBranchName,
-        nextBaseBranch: mergedIntoBranchName,
-        ...(mergedWorktreeId
-          ? { branchGroupingParentWorktreeId: mergedWorktreeId }
-          : {}),
-      });
-      nextWorktree = mergedWorktreeId
-        ? {
-            ...retargeted,
-            branchGroupingParentWorktreeId: mergedWorktreeId,
-          }
-        : retargeted;
-    }
-    return nextWorktree;
-  });
-  return { worktrees: updates.length > 0 ? next : worktrees, updates };
+  const { rows, updates } = planMergedBaseRetargetRows(worktrees, decision);
+  return { worktrees: updates.length > 0 ? rows : worktrees, updates };
 }
-
-// ---------------------------------------------------------------------------
-// health
-// ---------------------------------------------------------------------------
 
 function compareRepoIssues(
   left: WorktreeHealthRepoIssue,
@@ -530,7 +375,6 @@ function repoIssuesEqual(
   );
 }
 
-/** Whether two issues report the same problem, ignoring `checkedAt`. */
 function sameHealthIssue(
   stored: WorktreeHealthIssue | undefined,
   issue: WorktreeHealthIssue,
@@ -568,17 +412,11 @@ function applyHealth(
   return { ...current, healthIssue: issue };
 }
 
-// ---------------------------------------------------------------------------
-// discovery
-// ---------------------------------------------------------------------------
-
 function applyDiscovery(
   current: WorktreeData,
   decision: WorktreeDiscoveryDecision,
 ): WorktreeData {
   if (decision.kind === 'discovery.environment') {
-    // Only chat tabs read a discovery's age, so an unchanged result keeps the
-    // row and skips rewriting the whole worktree list for a timestamp.
     const { discoveredAt: _stored, ...stored } = current.discovery ?? {};
     const { discoveredAt: _next, ...next } = decision.discovery;
     void _stored;
@@ -593,17 +431,12 @@ function applyDiscovery(
     : { ...current, branchPromptSent: sent };
 }
 
-// ---------------------------------------------------------------------------
-// recovery
-// ---------------------------------------------------------------------------
-
 const CREATE_RESERVATION_MESSAGE =
   'Worktree creation was interrupted. Review the retained checkout before continuing.';
 
 const SPLIT_RESERVATION_MESSAGE =
   'A split was interrupted after destination data was reserved. This worktree was retained for explicit recovery.';
 
-/** Applied only to the incarnation the decision names. */
 function applyRecovery(
   current: WorktreeData,
   decision: WorktreeRecoveryDecision,
@@ -611,7 +444,6 @@ function applyRecovery(
 ): WorktreeData | null {
   switch (decision.kind) {
     case 'recovery.complete-source-root-repair':
-      // A newer reservation at this id must not be completed by this repair.
       return completeSourceRootRepair(current, decision.operationId);
     case 'recovery.expose-create-reservation':
       if (
@@ -650,10 +482,14 @@ function applyRecovery(
         healthIssue: {
           status: 'broken',
           code: 'git-error',
-          message: SPLIT_RESERVATION_MESSAGE,
+          message: current.splitRecoveryRequired
+            ? SPLIT_RESERVATION_MESSAGE
+            : CREATE_RESERVATION_MESSAGE,
           checkedAt: now.toISOString(),
           worktreePath: decision.worktreePath,
-          gitError: 'Split transaction did not reach background completion.',
+          gitError: current.splitRecoveryRequired
+            ? 'Split transaction did not reach background completion.'
+            : undefined,
         },
       };
     }
@@ -666,20 +502,10 @@ function applyRecovery(
   }
 }
 
-// ---------------------------------------------------------------------------
-// composition records (W6d1)
-// ---------------------------------------------------------------------------
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-/**
- * `util.isDeepStrictEqual` for the plain data of rows and decisions: the same
- * prototype, own keys (one holding `undefined` counts) and `Object.is`
- * leaves. Dates, maps, sets and boxed primitives never occur in that data and
- * are not compared by value.
- */
 export function isDeepStrictEqualData(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   if (!isRecord(left) || !isRecord(right)) return false;
@@ -702,9 +528,16 @@ export function isDeepStrictEqualData(left: unknown, right: unknown): boolean {
   );
 }
 
+function isStoredAs(stored: unknown, written: unknown): boolean {
+  const asStored = (value: unknown): unknown =>
+    value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+  return isDeepStrictEqualData(asStored(stored), asStored(written));
+}
+
 export type CompositionRecordRefusal =
   | 'invalid-request'
   | 'identity-changed'
+  | 'name-taken'
   | 'not-found'
   | 'worktrees-unavailable'
   | 'configuration-unavailable'
@@ -809,8 +642,6 @@ export function buildDestinationWorktree(params: {
     displayName: params.displayName,
     branchName: params.sourceWorktree.branchName,
     createdAt: params.sourceWorktree.createdAt,
-    // The combined destination has new Git ownership, not the source's
-    // files-only restore provenance.
     restoredFromFilesOnlyArchiveId: undefined,
     lastTouchedAt,
     discovery: params.sourceWorktree.discovery,
@@ -837,19 +668,13 @@ export function buildDestinationWorktree(params: {
     setupPhase: 'git-ready',
     splitRecoveryRequired: undefined,
     compatibilitySymlinks: params.compatibilitySymlinks,
-    // Chats migrate with the worktree; carry the derived badge summary too
-    // (re-derived on the next chat save either way).
     chatBadges: params.sourceWorktree.chatBadges,
-    // Adhoc combine materializes a new effective repository set, so a
-    // restricted source scope must not constrain the destination.
     includedRepoIds: undefined,
   };
 }
 
-/** One pass of a list update that records what it wrote. */
 export interface CompositionListPass<R> {
   worktrees: WorktreeData[];
-  /** Absent when the pass wrote nothing. */
   recorded?: R;
 }
 
@@ -882,7 +707,11 @@ export function applyCompositionJoinRecordTo(
         throw compositionIdentityChanged(identity.uuid);
       return { worktrees: rows };
     }
-  }
+  } else if (rows.some((row) => worktreeNameOf(row) === decision.displayName))
+    throw refuse(
+      'name-taken',
+      `Couldn't combine because another worktree in the combined project uses the folder "${decision.displayName}". Try again.`,
+    );
   const row = buildDestinationWorktree({
     id: decision.worktreeId,
     displayName: decision.displayName,
@@ -940,7 +769,7 @@ function undoRowField<K extends keyof WorktreeData>(
   before: WorktreeData,
   written: WorktreeData,
 ): void {
-  if (isDeepStrictEqualData(target[key], written[key])) next[key] = before[key];
+  if (isStoredAs(target[key], written[key])) next[key] = before[key];
 }
 
 function undoCompositionFields(
@@ -972,7 +801,7 @@ function undoCompositionFields(
         ),
     ) ?? [];
   const links = target.compatibilitySymlinks?.filter(
-    (link) => !added.some((own) => isDeepStrictEqualData(own, link)),
+    (link) => !added.some((own) => isStoredAs(link, own)),
   );
   next.compatibilitySymlinks = links?.length
     ? links
@@ -981,7 +810,6 @@ function undoCompositionFields(
       : links;
 }
 
-/** Each owned value is compared before it is undone; competing edits survive. */
 export function applyCompositionJoinUndoTo(
   rows: WorktreeData[],
   decision: CompositionJoinUndoDecision,
@@ -1037,7 +865,6 @@ export function applyCompositionSourceRecordTo(
   };
 }
 
-/** Each owned value is compared before it is undone; competing edits survive. */
 export function applyCompositionSourceUndoTo(
   rows: WorktreeData[],
   decision: CompositionSourceUndoDecision,
@@ -1047,7 +874,7 @@ export function applyCompositionSourceUndoTo(
   const next = { ...target };
   undoCompositionFields(next, target, decision.before, decision.written);
   if (
-    isDeepStrictEqualData(
+    isStoredAs(
       target.adhocTransitionSource,
       decision.written.adhocTransitionSource,
     )
@@ -1089,7 +916,6 @@ export function applyCompositionRowsRestoreTo(
   return restored;
 }
 
-/** Whether a composition removal removes `row`. */
 export function removesCompositionRow(
   row: WorktreeData,
   decision: CompositionRowRemoveDecision,
@@ -1100,7 +926,6 @@ export function removesCompositionRow(
   return true;
 }
 
-/** A temporary project never takes over an existing or unproven list. */
 export function admitTemporaryCompositionList(
   workspaceId: string,
   authority: W5RecordReadAuthority | undefined,
@@ -1120,7 +945,6 @@ function requireManifest(
     throw refuse('not-found', `Project ${workspaceId} not found`);
 }
 
-/** Changes `config` in place; returns whether it removed a repository. */
 export function applyCompositionRepositoriesUndoTo(
   workspaceId: string,
   config: WorkspaceConfigFile,
@@ -1139,7 +963,6 @@ export function applyCompositionRepositoriesUndoTo(
   return true;
 }
 
-/** Fills the default `config` of an absent manifest in place. */
 export function applyTemporaryCompositionManifestTo(
   workspaceId: string,
   config: WorkspaceConfigFile,
@@ -1160,7 +983,6 @@ export function applyTemporaryCompositionManifestTo(
   Object.assign(config, created);
 }
 
-/** The checks a promotion makes before it renames the index entry. */
 export function admitCompositionPromotion(
   workspaceId: string,
   config: WorkspaceConfigFile,
@@ -1176,7 +998,6 @@ export function admitCompositionPromotion(
     throw refuse('not-temporary', `Project ${workspaceId} is not temporary`);
 }
 
-/** Changes `config` in place, after the index entry was renamed. */
 export function applyCompositionPromotionTo(
   config: WorkspaceConfigFile,
   decision: CompositionPromotionDecision,
@@ -1187,11 +1008,6 @@ export function applyCompositionPromotionTo(
   delete config.temporaryRepoIdentityKeys;
 }
 
-/**
- * The index entries after `decision`, or `null` when the read cannot show
- * what the decision needs: an unreadable index, and for a new entry also a
- * partial one.
- */
 export function applyWorkspaceIndexDecisionTo(
   entries: WorkspaceIndexEntry[],
   authority: W5RecordReadAuthority,
@@ -1241,11 +1057,6 @@ export function applyWorkspaceIndexDecisionTo(
   }
 }
 
-// ---------------------------------------------------------------------------
-// ownership, seed, Cowork and seen records (W5c2)
-// ---------------------------------------------------------------------------
-
-/** The ownership `updateWorkspaceOwnership` writes for `decision`. */
 export function applyWorkspaceOwnerDecisionTo(
   decision: WorkspaceOwnerDecision,
 ): {
@@ -1262,10 +1073,6 @@ export function applyWorkspaceOwnerDecisionTo(
   };
 }
 
-/**
- * The binding a re-claim holds and its replacement. Another organization,
- * project or instance holds nothing; a fence that is not behind is kept.
- */
 export function decideOrganizationOwnerRefresh(
   current: WorkspaceOwnershipSnapshot,
   decision: OrganizationOwnerRefreshDecision,
@@ -1295,7 +1102,6 @@ export function decideOrganizationOwnerRefresh(
   };
 }
 
-/** Rebind persisted executable hooks after their workspace changes owner. */
 export function rebindHookExecutionContexts(
   hooks: WorkspaceConfigFile['hooks'],
   previousContext: string,
@@ -1310,7 +1116,6 @@ export function rebindHookExecutionContexts(
       const action = executableActions[index];
       if (action === undefined) continue;
       if (action.type !== 'pipeline' && action.type !== 'chat') continue;
-      // A plugin-selection overlay carries no binding of its own.
       if (
         action.type === 'chat' &&
         action.localPluginSelectionOverlay === true &&
@@ -1329,7 +1134,6 @@ export function rebindHookExecutionContexts(
   return rebound;
 }
 
-/** Changes `config`'s hooks in place; returns the ids of the rebound hooks. */
 export function applyHookExecutionContextsRebindTo(
   config: WorkspaceConfigFile,
   decision: HookExecutionContextsRebindDecision,
@@ -1352,14 +1156,12 @@ export function applyHookExecutionContextsRebindTo(
   return ids;
 }
 
-/** What the release learns from the manifest read in its queue. */
 export function checkAdoptedWorkspaceRelease(
   config: WorkspaceConfigFile,
   read: W5ManifestRead,
   decision: AdoptedWorkspaceReleaseDecision,
 ): AdoptedWorkspaceReleaseCheck {
   if (read.authority === 'absent') return 'absent';
-  // An owner that cannot be read is not proof of this binding.
   if (read.ownerMalformed) return 'owner-unreadable';
   const owner = config.owner;
   return owner?.type === 'organization' &&
@@ -1368,7 +1170,6 @@ export function checkAdoptedWorkspaceRelease(
     : 'bound-elsewhere';
 }
 
-/** The entries without this workspace's, in place; `null` when it is not there. */
 export function applyAdoptedWorkspaceIndexReleaseTo(
   entries: WorkspaceIndexEntry[],
   decision: AdoptedWorkspaceIndexReleaseDecision,
@@ -1379,7 +1180,6 @@ export function applyAdoptedWorkspaceIndexReleaseTo(
   return remaining.length === entries.length ? null : remaining;
 }
 
-/** Changes `config` in place when it records the policy. */
 export function applyOrganizationPrivateMemoryTo(
   config: WorkspaceConfigFile,
   read: W5ManifestRead,
@@ -1420,7 +1220,6 @@ export class CoworkWorkspaceRecordRefusedError extends Error {
   constructor(
     readonly reason: CoworkWorkspaceRecordRefusal,
     message: string,
-    /** The error behind the refusal, when there is one. */
     cause?: unknown,
   ) {
     super(message);
@@ -1440,17 +1239,6 @@ function refuseCowork(
   throw new CoworkWorkspaceRecordRefusedError(reason, message);
 }
 const COWORK_IDENTITY_IN_USE = 'The local workspace id is already in use';
-function coworkConfigurationUnavailable(name: string): never {
-  refuseCowork(
-    'configuration-unavailable',
-    `The ${name} project configuration is unavailable`,
-  );
-}
-
-/**
- * Refuses an index read that cannot show every entry, with the named reason
- * an unreadable one could not be read, when there is one (CAN-5531).
- */
 export function admitCoworkIndex(
   authority: W5RecordReadAuthority,
   unserved?: Error,
@@ -1516,12 +1304,6 @@ export const COWORK_FIELDS = [
   'startPage',
 ] as const satisfies ReadonlyArray<keyof CoworkWorkspaceSettings>;
 
-/**
- * The Cowork settings with the unknown fields of the raw file's `cowork`
- * (`undefined` when the raw read was not authoritative); sets them on
- * `config` when it has settings. A known field the normalization dropped as
- * malformed stays dropped.
- */
 export function withUnknownCoworkFields(
   rawCowork: unknown,
   config: WorkspaceConfigFile,
@@ -1538,138 +1320,15 @@ export function withUnknownCoworkFields(
   return settings;
 }
 
-/** The provisioned entry, if any; another type at the id is refused. */
-export function admitCoworkProvisionEntry(
-  entries: WorkspaceIndexEntry[],
-  decision: CoworkProvisionDecision,
-): WorkspaceIndexEntry | undefined {
-  const entry = entries.find(
-    (candidate) => candidate.id === decision.workspaceId,
-  );
-  if (entry && entry.type !== 'cowork')
-    coworkConfigurationUnavailable(decision.name);
-  return entry;
-}
-
-/** What the provisioning index update read under its queue. */
 export interface CoworkIndexContext {
   entry: WorkspaceIndexEntry | undefined;
   count: number;
-  /** The palette color for a new entry at `count`. */
   color: string;
 }
 
-/** Refuses an existing manifest that is not Cowork or whose owner is unreadable. */
-export function admitCoworkProvisionManifest(
-  config: WorkspaceConfigFile,
-  read: W5ManifestRead,
-  decision: CoworkProvisionDecision,
-): void {
-  if (config.type !== 'cowork' || read.ownerMalformed)
-    coworkConfigurationUnavailable(decision.name);
-}
-
-/**
- * One pass of the provisioning manifest update, changing `config` in place.
- * An existing manifest is admitted, and its unknown Cowork fields restored,
- * before this pass.
- */
-export function applyCoworkProvisionManifestTo(
-  config: WorkspaceConfigFile,
-  read: W5ManifestRead,
-  index: CoworkIndexContext,
-  decision: CoworkProvisionDecision,
-): CoworkProvisionManifestPass {
-  const { entry } = index;
-  const initial: CoworkSidebarItem = {
-    id: decision.workspaceId,
-    name: decision.name,
-    type: 'cowork',
-    color: index.color,
-    collapsed: false,
-    order: index.count,
-    cowork: {
-      createdAt: decision.createdAt,
-      archiveRetentionDays: 7,
-    },
-    ...(decision.owner ? { owner: decision.owner } : {}),
-  };
-  if (read.authority !== 'absent') {
-    const item = projectedCoworkItem(entry ?? coworkEntryFor(initial), config);
-    const same =
-      decision.owner === undefined ||
-      config.owner === decision.owner ||
-      (sameCoworkOwner(config.owner, decision.owner) &&
-        config.owner?.type === 'organization' &&
-        decision.owner.type === 'organization' &&
-        config.owner.instanceId === decision.owner.instanceId &&
-        config.owner.bindingGeneration === decision.owner.bindingGeneration);
-    if (same) return { item, changed: false, scaffold: false };
-    config.owner = decision.owner;
-    config.ownershipTransfer = undefined;
-    item.owner = decision.owner;
-    return { item, changed: true, scaffold: false };
-  }
-  if (entry && !decision.owner)
-    return {
-      item: { ...entry, type: 'cowork' },
-      changed: false,
-      scaffold: false,
-    };
-  const item: CoworkSidebarItem = {
-    ...initial,
-    ...entry,
-    type: 'cowork',
-  };
-  Object.assign(config, coworkConfigFor(item));
-  return {
-    item,
-    changed: true,
-    scaffold: true,
-    deferManifest: !decision.owner,
-  };
-}
-
-/** The provisioning outcome, and the entries when it publishes a new one. */
-export function applyCoworkProvisionIndexTo(
-  entries: WorkspaceIndexEntry[],
-  entry: WorkspaceIndexEntry | undefined,
-  pass: CoworkProvisionManifestPass,
-  decision: CoworkProvisionDecision,
-): { result: CoworkProvisionOutcome; entries?: WorkspaceIndexEntry[] } {
-  const publish = decision.publishToIndex && !entry;
-  return {
-    result: {
-      item: pass.item,
-      ...(pass.deferManifest && publish ? { deferredManifest: pass.item } : {}),
-      notify:
-        decision.publishToIndex &&
-        (publish || (pass.changed && !pass.scaffold)),
-    },
-    ...(publish ? { entries: [...entries, coworkEntryFor(pass.item)] } : {}),
-  };
-}
-
-/** Fills the default `config` of an absent manifest in place. */
-export function applyCoworkProvisionManifestCreateTo(
-  config: WorkspaceConfigFile,
-  read: W5ManifestRead,
-  decision: CoworkProvisionManifestDecision,
-): void {
-  if (read.authority !== 'absent')
-    refuseCowork('identity-changed', COWORK_IDENTITY_IN_USE);
-  Object.assign(config, coworkConfigFor(decision.item));
-}
-
-/**
- * The migration identity: the candidate, or the first free suffix past
- * entries of another type. `entries` is absent when a Cowork entry already
- * holds it.
- */
 export function allocateCoworkMigrationTo(
   entries: WorkspaceIndexEntry[],
   decision: CoworkMigrationDecision,
-  /** The palette color for a new entry at the end of `entries`. */
   nextColor: string,
 ): { id: string; entries?: WorkspaceIndexEntry[] } {
   let id = decision.candidateId;
@@ -1692,7 +1351,6 @@ export function allocateCoworkMigrationTo(
   return { id, entries: [...entries, coworkEntryFor(item)] };
 }
 
-/** Changes `config` in place; `current` is its settings with unknown fields restored. */
 export function applyCoworkMigrationManifestTo(
   config: WorkspaceConfigFile,
   current: CoworkWorkspaceSettings,
@@ -1706,24 +1364,6 @@ export function applyCoworkMigrationManifestTo(
   config.cowork = Object.keys(next).length > 0 ? next : undefined;
 }
 
-/** The list after `decision`, and what its matching row newly marked seen. */
-export function applyPipelineResultsSeenTo(
-  rows: WorktreeData[],
-  decision: PipelineResultsSeenDecision,
-): { worktrees: WorktreeData[]; newlySeen?: string[] } {
-  let changed = false;
-  let newlySeen: string[] | undefined;
-  const next = rows.map((row) => {
-    if (!isSameIncarnation(row, decision.worktree)) return row;
-    const outcome = markWorktreePipelineResultsSeen(row, decision);
-    newlySeen = outcome.newlySeen;
-    changed ||= outcome.worktree !== row;
-    return outcome.worktree;
-  });
-  return { worktrees: changed ? next : rows, newlySeen };
-}
-
-/** The well-formed execution ids, in order. */
 export function pipelineExecutionIds(
   ids: readonly unknown[] | undefined,
 ): string[] {
@@ -1732,14 +1372,6 @@ export function pipelineExecutionIds(
   );
 }
 
-/**
- * `internal.worktree.pipelineResults.markSeen` (CAN-3821): applies a seen
- * change to one committed row. Unseen executions are removed in place, newly
- * seen ones are appended in order, and the field is dropped when no execution
- * is left, as the renderer stores it. The caller writes the row under the
- * worktree list lock and announces `newlySeen` only after that commit. It
- * takes no client revision (D9).
- */
 export function markWorktreePipelineResultsSeen(
   worktree: WorktreeData,
   change: { seen: readonly string[]; unseen: readonly string[] },
@@ -1766,14 +1398,9 @@ export function markWorktreePipelineResultsSeen(
   return { worktree: updated, newlySeen };
 }
 
-// ---------------------------------------------------------------------------
-// remaining Cowork records (W6a2)
-// ---------------------------------------------------------------------------
-
 const COWORK_NOT_FOUND = 'Chat project not found';
 const COWORK_STAGED_UNAVAILABLE = 'The staged Cowork workspace is unavailable';
 
-/** The identities a new Cowork workspace may not take. */
 export function coworkCreationTaken(
   entries: WorkspaceIndexEntry[],
   decision: CoworkCreationAllocationDecision,
@@ -1781,7 +1408,6 @@ export function coworkCreationTaken(
   return new Set([...entries.map((entry) => entry.id), ...decision.pendingIds]);
 }
 
-/** The item a create allocates at `id`, after the index's existing entries. */
 export function coworkCreationItemFor(
   id: string,
   index: Omit<CoworkIndexContext, 'entry'>,
@@ -1801,7 +1427,6 @@ export function coworkCreationItemFor(
   };
 }
 
-/** The entries with the new identity appended; a taken id is refused. */
 export function applyCoworkCreationIndexTo(
   entries: WorkspaceIndexEntry[],
   decision: CoworkCreationDecision,
@@ -1811,14 +1436,12 @@ export function applyCoworkCreationIndexTo(
   return [...entries, coworkEntryFor(decision.item)];
 }
 
-/** Whether a create scaffolds a managed home; an attached folder gets none. */
 export function coworkCreationScaffolds(
   decision: CoworkCreationDecision,
 ): boolean {
   return !decision.item.externalPath;
 }
 
-/** Fills the default `config` of an absent manifest in place. */
 export function applyCoworkCreationManifestTo(
   config: WorkspaceConfigFile,
   read: W5ManifestRead,
@@ -1829,7 +1452,6 @@ export function applyCoworkCreationManifestTo(
   Object.assign(config, coworkConfigFor(decision.item));
 }
 
-/** The staged identity's entry, if any; another type at the id is refused. */
 export function admitCoworkStageEntry(
   entries: WorkspaceIndexEntry[],
   decision: CoworkStageDecision,
@@ -1840,7 +1462,6 @@ export function admitCoworkStageEntry(
   return indexed;
 }
 
-/** Refuses an existing manifest this organization project does not hold. */
 export function admitCoworkStageManifest(
   config: WorkspaceConfigFile,
   read: W5ManifestRead,
@@ -1855,11 +1476,6 @@ export function admitCoworkStageManifest(
     refuseCowork('identity-changed', COWORK_IDENTITY_IN_USE);
 }
 
-/**
- * Changes `config` in place; returns whether it created the manifest. An
- * existing manifest is admitted, and its unknown Cowork fields restored,
- * before this pass.
- */
 export function applyCoworkStageManifestTo(
   config: WorkspaceConfigFile,
   read: W5ManifestRead,
@@ -1870,15 +1486,12 @@ export function applyCoworkStageManifestTo(
     config.owner = decision.owner;
     return false;
   }
-  // An indexed workspace without a manifest has no owner to prove it belongs
-  // to this organization project; never claim it.
   if (indexed) refuseCowork('identity-changed', COWORK_IDENTITY_IN_USE);
   Object.assign(config, coworkConfigFor(decision.item));
   config.ownershipTransfer = undefined;
   return true;
 }
 
-/** The published entry, if any; another type at the id is refused. */
 export function admitCoworkPublishEntry(
   entries: WorkspaceIndexEntry[],
   decision: CoworkPublishDecision,
@@ -1891,7 +1504,6 @@ export function admitCoworkPublishEntry(
   return entry;
 }
 
-/** Refuses a missing manifest or one this organization project does not hold. */
 export function admitCoworkPublishManifest(
   config: WorkspaceConfigFile,
   read: W5ManifestRead,
@@ -1906,11 +1518,6 @@ export function admitCoworkPublishManifest(
     refuseCowork('configuration-unavailable', COWORK_STAGED_UNAVAILABLE);
 }
 
-/**
- * One pass of the publish manifest update, changing `config` in place. The
- * manifest is admitted, and its unknown Cowork fields restored, before this
- * pass; the item is projected before the owner changes.
- */
 export function applyCoworkPublishManifestTo(
   config: WorkspaceConfigFile,
   index: CoworkIndexContext,
@@ -1943,7 +1550,6 @@ export function applyCoworkPublishManifestTo(
   return { item, changed: !alreadyPublished };
 }
 
-/** The entries after a publish, or `undefined` when it changed nothing. */
 export function applyCoworkPublishIndexTo(
   entries: WorkspaceIndexEntry[],
   entry: WorkspaceIndexEntry | undefined,
@@ -1957,7 +1563,6 @@ export function applyCoworkPublishIndexTo(
     : [...entries, coworkEntryFor(outcome.item)];
 }
 
-/** The changed workspace's Cowork entry; any other is refused. */
 export function admitCoworkMetadataEntry(
   entries: WorkspaceIndexEntry[],
   decision: CoworkMetadataDecision,
@@ -1970,7 +1575,6 @@ export function admitCoworkMetadataEntry(
   return entry;
 }
 
-/** Refuses a missing or non-Cowork manifest. */
 export function admitCoworkMetadataManifest(
   config: WorkspaceConfigFile,
   read: W5ManifestRead,
@@ -1979,11 +1583,6 @@ export function admitCoworkMetadataManifest(
     refuseCowork('not-found', COWORK_NOT_FOUND);
 }
 
-/**
- * Changes `config` in place; `settings` are its Cowork settings with unknown
- * fields restored. A change other than an import writes them back unchanged,
- * so it never clears fields hidden from the sidebar projection.
- */
 export function applyCoworkMetadataTo(
   config: WorkspaceConfigFile,
   settings: CoworkWorkspaceSettings,
@@ -2013,7 +1612,6 @@ export function applyCoworkMetadataTo(
   }
 }
 
-/** The entries after an import's name or color, or `undefined` when it has neither. */
 export function applyCoworkMetadataIndexTo(
   entries: WorkspaceIndexEntry[],
   entry: WorkspaceIndexEntry,
@@ -2033,10 +1631,6 @@ export function applyCoworkMetadataIndexTo(
   );
 }
 
-/**
- * What the index read under its queue holds a discard to, or `null` when it
- * proves the workspace unpublished.
- */
 export function checkCoworkDiscardIndex(
   authority: W5RecordReadAuthority,
   entries: WorkspaceIndexEntry[],
@@ -2048,11 +1642,6 @@ export function checkCoworkDiscardIndex(
   return null;
 }
 
-/**
- * Whether the manifest read in its queue is this organization project's
- * Cowork staging. The project decides, not the claim instance; an unreadable
- * owner proves nothing.
- */
 export function discardsCoworkStaging(
   read: CoworkDiscardManifestRead,
   decision: CoworkDiscardDecision,
@@ -2066,11 +1655,6 @@ export function discardsCoworkStaging(
   );
 }
 
-// ---------------------------------------------------------------------------
-// branch rename (W6f1)
-// ---------------------------------------------------------------------------
-
-/** The row after a branch rename, or the row itself when it already holds it. */
 export function applyWorktreeBranchRename(
   current: WorktreeData,
   decision: WorktreeBranchRenameDecision,
@@ -2082,15 +1666,6 @@ export function applyWorktreeBranchRename(
   );
 }
 
-// ---------------------------------------------------------------------------
-// archive restore records (W6e1)
-// ---------------------------------------------------------------------------
-
-/**
- * The list after a restore record: the staged row after the current rows, or
- * the list itself when its id is already held, by the same incarnation
- * (`already-recorded`) or another one (`identity-changed`).
- */
 export function applyArchiveRestoreRecordTo(
   worktrees: WorktreeData[],
   decision: ArchiveRestoreRecordDecision,
@@ -2116,7 +1691,6 @@ export function applyArchiveRestoreRecordTo(
   };
 }
 
-/** The list without the restore's destination row, or the list itself. */
 export function applyArchiveRestoreRemovalTo(
   worktrees: WorktreeData[],
   decision: ArchiveRestoreRemovalDecision,
@@ -2132,41 +1706,6 @@ export function applyArchiveRestoreRemovalTo(
   };
 }
 
-// W6e2 (CAN-4927): shared-container fork metadata.
-export type SharedContainerForkMetadataRefusal =
-  | 'invalid-request'
-  | 'not-found'
-  | 'configuration-unavailable'
-  | 'index-unavailable';
-
-/** A fork metadata write was refused; nothing was written. */
-export class SharedContainerForkMetadataRefusedError extends Error {
-  constructor(
-    readonly reason: SharedContainerForkMetadataRefusal,
-    message: string,
-  ) {
-    super(message);
-    this.name = 'SharedContainerForkMetadataRefusedError';
-  }
-}
-
-/** Changes only startPage on the manifest read under its write lock. */
-export function applySharedContainerForkStartPageTo(
-  workspaceId: string,
-  config: WorkspaceConfigFile,
-  authority: W5RecordReadAuthority,
-  decision: SharedContainerForkStartPageDecision,
-): void {
-  if (authority === 'absent') {
-    throw new SharedContainerForkMetadataRefusedError(
-      'not-found',
-      `Fork destination project ${workspaceId} no longer exists`,
-    );
-  }
-  config.startPage = decision.startPage;
-}
-
-// W6d2 (CAN-4930): split record decisions. Tombstone observation stays host-side.
 export type SplitRecordRefusal =
   | 'invalid-request'
   | 'identity-changed'
@@ -2261,7 +1800,6 @@ export function removesSplitDestination(
   );
 }
 
-// W6f2 (CAN-4942): pure source initialization and conversion apply.
 export type WorkspaceSourceRepoRefusal =
   | 'invalid-request'
   | 'not-found'
@@ -2269,10 +1807,6 @@ export type WorkspaceSourceRepoRefusal =
   | 'already-initialized'
   | 'configuration-unavailable';
 
-/**
- * Admission and recording refusals share reasons. After provisioning starts,
- * even a typed refusal retains the folder and keyed recovery state.
- */
 export class WorkspaceSourceRepoRefusedError extends Error {
   constructor(
     readonly reason: WorkspaceSourceRepoRefusal,
@@ -2291,7 +1825,6 @@ export type WorkspaceTypeConversionRefusal =
   | 'configuration-unavailable'
   | 'worktrees-unavailable';
 
-/** The conversion was refused before any project file was written. */
 export class WorkspaceTypeConversionRefusedError extends Error {
   constructor(
     readonly reason: WorkspaceTypeConversionRefusal,
@@ -2302,7 +1835,6 @@ export class WorkspaceTypeConversionRefusedError extends Error {
   }
 }
 
-/** Checks the manifest read under the source record's write queue. */
 export function admitSourceInitializationRecord(
   workspaceId: string,
   config: WorkspaceConfigFile,
@@ -2320,7 +1852,6 @@ export function admitSourceInitializationRecord(
     );
 }
 
-/** Merges the locked read using host policy resolved after record admission. */
 export function applySourceInitializationTo(
   config: WorkspaceConfigFile,
   decision: SourceInitializationDecision,
@@ -2451,7 +1982,6 @@ export function sourceInitializationHookOverlays(
   return Object.keys(overlays).length > 0 ? overlays : undefined;
 }
 
-// W6f3 (CAN-4943): pure source-change record apply (CAN-3819).
 export function applySourceChangeTargetRecordTo(
   rows: WorktreeData[],
   decision: SourceChangeTargetRecordDecision,
@@ -2477,7 +2007,6 @@ export function removesSourceChangeTarget(
   return row.uuid === decision.worktreeId;
 }
 
-/** Whether to write: an absent manifest is not created (CAN-3819). */
 export function applySourceChangeBindingsTo(
   config: WorkspaceConfigFile,
   authority: W5RecordReadAuthority,
@@ -2490,12 +2019,6 @@ export function applySourceChangeBindingsTo(
   return true;
 }
 
-// W6c1 (CAN-4952): pure archive journal and row removal apply (CAN-3811).
-
-/**
- * Always a new row, so the row writer writes whenever the row is found, as the
- * legacy journal updaters did. A clear drops only its workspace kind's guard.
- */
 export function applyArchiveJournalTo(
   row: WorktreeData,
   decision: ArchiveJournalDecision,

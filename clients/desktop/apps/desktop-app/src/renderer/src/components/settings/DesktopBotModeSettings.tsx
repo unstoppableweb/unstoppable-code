@@ -5,11 +5,6 @@ import {
   useDesktopBotModesEnabled,
 } from '@/lib/bots/desktop-bot-mode';
 
-/**
- * Settings › Permissions › Bot modes (CAN-10158): your default mode for your
- * Bots and, while you work in an organization, its values. Hidden while Bot
- * modes are off.
- */
 export function DesktopBotModeSettings(): JSX.Element | null {
   const enabled = useDesktopBotModesEnabled();
   if (!enabled) return null;

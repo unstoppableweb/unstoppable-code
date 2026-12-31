@@ -1,7 +1,3 @@
-// CAN-5061 golden world: a real data root, workspace records, a Git checkout
-// with a project pipeline, a stored user pipeline, a signed-in cloud account
-// and a fixture bundled catalog. `fetch` is an in-memory cloud; the live OS
-// credential metadata probe is scoped to secure for this Node-only world.
 import type * as LinuxSecretService from '../../lib/linux-secret-service';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -18,6 +14,7 @@ import { computePipelinePackageDigestSync } from '@canopy/execution-engine/node/
 import { deriveWorktreeUuid } from '@canopy/core-runtime/node/w5/worktree-identity';
 import { setRunStartRecoveryWaitForTests } from '@canopy/core-runtime/node/pipeline/store/install-journal';
 import { parseSharedItemSubscriptionBatch } from '@canopy/protocol/shared-item-subscriptions';
+import type { WorkerPipelineExecution } from '@canopy/protocol/canopy-core';
 import type {
   PipelinePackageManifestV1,
   PipelinePackageResource,
@@ -40,7 +37,6 @@ export const GOLDEN_WORKTREE_ID = deriveWorktreeUuid(
   GOLDEN_WORKTREE_CREATED_AT,
 );
 export const GOLDEN_PROJECT_PIPELINE_FILE = 'golden-project.yaml';
-export const GOLDEN_PROJECT_PIPELINE_ID = `project--${GOLDEN_PROJECT_PIPELINE_FILE}`;
 export const GOLDEN_CLOUD_BASE_URL = 'https://cloud.golden.test';
 export const GOLDEN_ACCOUNT_ID = 'acct-golden';
 export const GOLDEN_SHARED_REMOTE_ID = 'shared-golden-1';
@@ -52,7 +48,6 @@ export const GOLDEN_TEAM_SHARE_ID = 'shared-golden-team';
 export const GOLDEN_AUTOMATION_SHARE_ID = 'public-golden-automation';
 export const GOLDEN_AUTOMATION_ENTRY_KEY = 'journey-entry';
 export const GOLDEN_AUTOMATION_WORKER_KEY = 'journey-worker';
-/** The entry pipeline's supporting file, `specialists/notes.md`, by revision. */
 export const GOLDEN_AUTOMATION_NOTES = 'Golden specialist notes\n';
 export const GOLDEN_AUTOMATION_REVISED_NOTES =
   'Golden specialist notes, revised\n';
@@ -121,11 +116,6 @@ export const GOLDEN_PUBLIC_YAML = [
   '',
 ].join('\n');
 
-export const GOLDEN_PUBLIC_UPDATED_YAML = GOLDEN_PUBLIC_YAML.replace(
-  'echo public',
-  'echo public again',
-);
-
 export const GOLDEN_PUBLIC_PACKAGE_YAML = [
   'pipeline:',
   '  name: Golden public package',
@@ -137,14 +127,11 @@ export const GOLDEN_PUBLIC_PACKAGE_YAML = [
   '',
 ].join('\n');
 
-/** An automation package the golden cloud serves for a public automation share. */
 export interface GoldenAutomationPackage {
   digest: string;
-  /** The content hash of each packaged pipeline, by key. */
   contentHashes: Record<string, string>;
 }
 
-/** A public share's reviewed revision, as the share page pins it. */
 export interface GoldenPublicSharePin {
   externalId: string;
   expectedPipelineContentHash: string;
@@ -158,26 +145,15 @@ export interface GoldenWorld {
   sourceRepo: string;
   worktreePath: string;
   userPipelineId: string;
-  /** `METHOD path` for every cloud request since the last reset. */
   cloudRequests: string[];
   replacements: GoldenReplacement[];
   normalize(value: unknown): unknown;
-  /** Republish a public definition-only share with another document. */
   publishPublicShare(externalId: string, rawPipeline: string): void;
-  /** The pin the share page sends for a public share's current revision. */
   publicSharePin(externalId: string): GoldenPublicSharePin;
-  /**
-   * The automation packages the golden cloud serves: the first revision, a
-   * republished one with an updated entry pipeline, one that also revises
-   * the entry's supporting file and replaces it, one that revises and
-   * replaces only that file, and one whose entry pipeline doesn't match its
-   * pinned hash.
-   */
   automationPackages: Record<
     'v1' | 'v2' | 'v3' | 'v4' | 'tampered',
     GoldenAutomationPackage
   >;
-  /** Store a user pipeline and give its generated id a stable token. */
   saveUserPipeline(yaml: string, token: string): Promise<string>;
   dispose(): Promise<void>;
 }
@@ -203,7 +179,6 @@ const OWNER = {
 interface SharedFixture {
   id: string;
   triggerTypes: string[];
-  /** The list row: the detail without its definition and hash. */
   summary: Record<string, unknown>;
   detail: Record<string, unknown>;
 }
@@ -330,7 +305,6 @@ function publicShareName(rawPipeline: string): string {
   return /^ {2}name: (.+)$/m.exec(rawPipeline)?.[1] ?? '';
 }
 
-/** The public resolve, which refuses a revision other than the one pinned. */
 function routePublicShare(
   url: URL,
   externalId: string,
@@ -405,7 +379,6 @@ function automationPackage(
   const blobs = new Map<string, Uint8Array<ArrayBuffer>>();
   const contentHashes: Record<string, string> = {};
   const blob = (text: string): { sha256: string; size: number } => {
-    // ASCII fixtures; the secure-storage fixture's VM has no TextEncoder.
     const bytes = Uint8Array.from(text, (char) => char.charCodeAt(0));
     const digest = sha256(text);
     blobs.set(digest, bytes);
@@ -520,7 +493,6 @@ const AUTOMATION_PACKAGES = {
   tampered: automationPackage('echo tampered', true),
 };
 
-/** The public automation package endpoints, by the digest a request pins. */
 function routeAutomationPackage(path: string, url: URL): Response | null {
   const prefix = `/api/v1/public-shares/automations/${GOLDEN_AUTOMATION_SHARE_ID}/package`;
   if (path !== prefix && !path.startsWith(`${prefix}/blobs/`)) return null;
@@ -549,7 +521,6 @@ function json(status: number, body: unknown): Response {
   });
 }
 
-/** The fixed cloud every golden reads; anything unrouted is a 404. */
 function routeCloudRequest(
   method: string,
   url: URL,
@@ -637,8 +608,6 @@ function installGoldenCloud(
       requests.push(`${method} ${url.origin} (outside the golden cloud)`);
       return Promise.reject(new Error(`Unexpected request to ${url.origin}`));
     }
-    // Subscription uploads run independently of the foreground operation.
-    // Keep their fixture response outside its request capture window.
     if (
       method === 'POST' &&
       url.pathname === '/api/v1/shared-item-subscriptions/batch'
@@ -666,18 +635,8 @@ function installGoldenCloud(
   };
 }
 
-/** The golden world's cap on a run start's install-recovery wait (CAN-9907). */
 export const GOLDEN_RUN_START_RECOVERY_WAIT_MS = 5_000;
 
-/**
- * Builds a world with a run start's install-recovery wait capped at
- * {@link GOLDEN_RUN_START_RECOVERY_WAIT_MS}. A run start waits up to 60 s for
- * install recovery, and on a busy CI runner one full wait used up a whole
- * test's limit (CAN-9907). Recovery itself still runs and still gates each
- * start. The cap lasts until the world is disposed, and then the override that
- * was there before comes back: a nested world's dispose leaves its outer
- * world capped. A build that throws puts that override back before rethrowing.
- */
 export async function withGoldenRunStartRecoveryWait<
   World extends { dispose(): Promise<void> },
 >(build: () => Promise<World>): Promise<World> {
@@ -708,24 +667,39 @@ const ENV_KEYS = [
   'CANOPY_BUNDLED_RESOURCES_DIR',
 ] as const;
 
-/**
- * Build the world. Call from `beforeAll`, before any production module that
- * caches a data root is imported.
- */
-/**
- * A golden world has no daemon, so its starts run in the app's executor, as
- * on a platform the daemon route does not serve. Every local start goes to
- * the daemon in the app (CAN-9910 P1); the suites that check that route spy
- * on the gateway themselves. Call from `beforeEach`: a restore drops it.
- */
 export async function keepPipelineStartsInProcess(): Promise<void> {
   const context = await import('../../pipelines/daemon-pipeline-route-context');
   const route = await import('../../pipelines/daemon-pipeline-route');
-  jest
-    .spyOn(context, 'resolvePipelineDaemonRoute')
-    .mockImplementation(() =>
-      Promise.resolve({ ...route, selectDaemonPipeline: () => false }),
-    );
+  jest.spyOn(context, 'resolvePipelineDaemonRoute').mockImplementation(() =>
+    Promise.resolve({
+      ...route,
+      selectDaemonPipeline: () => false,
+      cancelPipelineInDaemon: cancelAsPipelineHost,
+    }),
+  );
+}
+
+export async function cancelAsPipelineHost(
+  executionId: string,
+): Promise<WorkerPipelineExecution> {
+  const { cancelPipelineExecution } =
+    await import('@canopy/execution-engine/node/pipelines/executor');
+  const { createDaemonPipelineRuntime } =
+    await import('@canopy/execution-engine/node/pipelines/daemon-host/runtime');
+  const { projectPipelineExecution } =
+    await import('@canopy/execution-engine/node/pipelines/execution-projection');
+  const { createElectronExecutionRuntime } =
+    await import('../../pipelines/execution-runtime');
+  return projectPipelineExecution(
+    await cancelPipelineExecution(
+      executionId,
+      createDaemonPipelineRuntime({
+        executionsDir: createElectronExecutionRuntime().executionsDir,
+        bundledActionsDir: '',
+        processEnvironment: {},
+      }),
+    ),
+  );
 }
 
 export function createPipelineGoldenWorld(): Promise<GoldenWorld> {
@@ -812,8 +786,6 @@ async function buildPipelineGoldenWorld(): Promise<GoldenWorld> {
     throw new Error(saved.error ?? 'Could not save the golden user pipeline');
   const userPipelineId = saved.data.id;
 
-  // Electron itself is already a golden mock. Keep its metadata boundary
-  // equally deterministic on Linux runners without a session Secret Service.
   const metadata = jest.requireActual<typeof LinuxSecretService>(
     '../../lib/linux-secret-service',
   );
@@ -823,8 +795,6 @@ async function buildPipelineGoldenWorld(): Promise<GoldenWorld> {
   const asyncMetadataProbe = jest
     .spyOn(metadata, 'getLinuxSecretServiceStateAsync')
     .mockResolvedValue('secure');
-  // The execution golden simulates a relaunch with jest.resetModules(). Keep
-  // that fresh runtime on this world's metadata boundary until disposal.
   jest.doMock('../../lib/linux-secret-service', () => metadata);
   const subscriptions =
     await import('../../canopy-cloud/shared-item-subscriptions');
@@ -916,8 +886,6 @@ async function buildPipelineGoldenWorld(): Promise<GoldenWorld> {
       return Promise.resolve(result.data.id);
     },
     dispose: async (): Promise<void> => {
-      // Shared install records flush in the background. Drain both the
-      // original world and any simulated relaunch before restoring fetch.
       const currentSubscriptions =
         await import('../../canopy-cloud/shared-item-subscriptions');
       await subscriptions.flushSharedItemSubscriptions();

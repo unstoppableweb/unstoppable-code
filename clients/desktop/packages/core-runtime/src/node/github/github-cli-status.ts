@@ -1,22 +1,15 @@
-/** One github.com account `gh auth status --json hosts` reported. */
 export interface GitHubCliHostEntry {
   readonly active: boolean;
   readonly login: string;
-  /** The CLI's raw token source; it can name a host path, so it stays host-side. */
   readonly tokenSource: string;
 }
 
-/**
- * What one run of the GitHub CLI's status command observed. `hosts` lists the
- * well-formed github.com entries, possibly none; it never carries a token.
- */
 export type GitHubCliObservation =
   | { readonly kind: 'not-installed' }
   | { readonly kind: 'failed' }
   | { readonly kind: 'unparseable-output' }
   | { readonly kind: 'hosts'; readonly entries: readonly GitHubCliHostEntry[] };
 
-/** One `gh auth status --json hosts` run, before its output is parsed. */
 export type GitHubCliStatusRun =
   | { readonly kind: 'not-installed' }
   | { readonly kind: 'failed' }
@@ -40,10 +33,6 @@ function isHostEntry(
   );
 }
 
-/**
- * Parses `gh auth status --json hosts` output. Entries lacking a field are
- * dropped; each entry's own `state` (the CLI's validation) is ignored.
- */
 export function parseGitHubCliStatusOutput(
   stdout: string,
 ): GitHubCliObservation {

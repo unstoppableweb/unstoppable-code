@@ -6,18 +6,26 @@ import {
   MANAGED_DELEGATION_GRANTS,
   WORKER_AGENT_SUBAGENT_CONTROL_GRANTS,
   type CanopyCallerDescriptor,
+  type DelegationChatParams,
   type ManagedDelegationLifetimeExtendResult,
   type ManagedDelegationPolicyUpdateParams,
   type ManagedDelegationPolicyUpdateResult,
   type ManagedDelegationRevokeResult,
   type ManagedDelegationScopeCloseResult,
   type CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS,
-  type ManagedDelegationSpawnParamsSchema,
+  type ManagedDelegationListParamsSchema,
+  type ManagedDelegationListResultSchema,
+  type ManagedDelegationModelsListResultSchema,
   type ManagedDelegationSteeringRequestParamsSchema,
   type ManagedDelegationSteeringRequestResultSchema,
   type ManagedDelegationWorkspaceManageParamsSchema,
   type WorkerAgentSubagentInterruptResult,
 } from '@canopy/protocol/canopy-core';
+import type {
+  AgentDelegationSnapshot,
+  AgentDelegationSpawnRequest,
+  GetDelegateOutputRequest,
+} from '@canopy/protocol/delegation';
 import type {
   ManagedDelegationExtendLifetimeLimitResult,
   ManagedDelegationMessageRequest,
@@ -48,16 +56,6 @@ import {
 import { getElectronDaemonHealth } from './electron-daemon-health';
 import type { ElectronDaemonClient } from './electron-daemon-host';
 
-/**
- * Core-daemon route for managed delegation control & write operations and
- * worker-plane native subagent interruption (CAN-9909).
- *
- * Every operation here needs the launching desktop's proven peer
- * (`core.managedDelegation.control` / `worker.agent.interact`). Windows is
- * selected too: since CAN-5771 D19 (#13001) the Windows spawn carries an owner
- * credential and the pipe peer is captured at accept (CAN-6986), so Electron
- * main is a proven peer there as on macOS and Linux.
- */
 export const DAEMON_DELEGATION_CONTROL_PLATFORMS: Readonly<
   Record<PlatformOperatingSystem, boolean>
 > = {
@@ -66,10 +64,6 @@ export const DAEMON_DELEGATION_CONTROL_PLATFORMS: Readonly<
   win32: true,
 };
 
-/**
- * Whether delegation control goes to core-daemon on this host. Callers that
- * get `false` use the in-process delegation service, as before CAN-9909.
- */
 export function selectDaemonDelegationControl(
   platform: PlatformOperatingSystem | null = hostPlatform(),
 ): boolean {
@@ -110,12 +104,8 @@ async function onDelegationControlSession<T>(
   const session = (
     await getElectronDaemonConnections().get(caller, owner.signal)
   ).client;
-  // An attached, unproven desktop is offered no control: settle in process.
   if (lacksDaemonControl(session)) throw new DaemonControlNotOfferedError();
   if (options.ensureOwner !== false) {
-    // Best-effort: ensures the proven owner stream is subscribed before the
-    // daemon raises a live-runner host request, without blocking native ops
-    // if this process did not spawn the daemon.
     await ensureDaemonDelegationControlOwnerSettlement().catch(() => undefined);
   }
   try {
@@ -133,7 +123,6 @@ async function onDelegationControlSession<T>(
   }
 }
 
-/** 1. `core.managedDelegation.message` */
 export async function messageDelegationInDaemon(
   request: ManagedDelegationMessageRequest,
 ): Promise<ManagedDelegationMessageResult> {
@@ -171,7 +160,6 @@ export async function messageDelegationInDaemon(
   }
 }
 
-/** 2. `core.managedDelegation.stop` (IPC): refusals become a result. */
 export async function stopDelegationInDaemon(
   target: {
     readonly projectId: string;
@@ -195,7 +183,6 @@ export async function stopDelegationInDaemon(
   }
 }
 
-/** 3. `core.managedDelegation.stopAll` (IPC): refusals become a result. */
 export async function stopAllDelegationsInDaemon(target: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -213,14 +200,6 @@ export async function stopAllDelegationsInDaemon(target: {
   }
 }
 
-/**
- * Dispatcher-facing variants for the desktop `core.managedDelegation.*`
- * adapter: the daemon's typed refusal crosses back unchanged as a thrown
- * `CanopyClientError`, which the adapter re-raises with the same payload.
- * `dispatchKey` (derived from the dispatcher caller and idempotency key)
- * keeps a same-key retry the same daemon instruction, so a stop whose
- * answer was lost replays instead of running again.
- */
 export async function stopDelegationForDispatcher(
   target: {
     readonly projectId: string;
@@ -237,8 +216,6 @@ export async function stopDelegationForDispatcher(
       chatId: target.chatId,
       delegationId,
       ...(expectedRunGeneration !== undefined ? { expectedRunGeneration } : {}),
-      // The dispatcher keeps its own per-caller replay; each settled call
-      // (and each IPC stop) is one fresh daemon instruction.
       _meta: { idempotencyKey: `stop:${dispatchKey ?? randomUUID()}` },
     }),
   );
@@ -261,7 +238,6 @@ export async function stopAllDelegationsForDispatcher(
   );
 }
 
-/** 4. `core.managedDelegation.lifetime.extend` */
 export async function extendDelegationLifetimeLimitInDaemon(scope: {
   readonly projectId: string;
   readonly worktreeId: string;
@@ -284,7 +260,6 @@ export async function extendDelegationLifetimeLimitInDaemon(scope: {
   }
 }
 
-/** 5. `worker.agent.subagent.interrupt` */
 export async function interruptNativeSubagentInDaemon(
   request: NativeSubagentInterruptRequest,
 ): Promise<NativeSubagentInterruptResult> {
@@ -316,7 +291,6 @@ export async function interruptNativeSubagentInDaemon(
   }
 }
 
-/** 6. `core.managedDelegation.policy.update` */
 export async function updateDelegationPolicyInDaemon(
   update: Omit<ManagedDelegationPolicyUpdateParams, '_meta'>,
 ): Promise<ManagedDelegationPolicyUpdateResult> {
@@ -328,7 +302,6 @@ export async function updateDelegationPolicyInDaemon(
   );
 }
 
-/** 7. `core.managedDelegation.revoke` */
 export async function revokeDelegationsInDaemon(
   harnessId?: string,
 ): Promise<ManagedDelegationRevokeResult> {
@@ -343,22 +316,29 @@ export async function revokeDelegationsInDaemon(
   );
 }
 
-/** 8. `core.managedDelegation.scope.close` */
-export async function closeDelegationScopeInDaemon(target: {
-  readonly projectId: string;
-  readonly worktreeId: string;
-  readonly chatId?: string;
-}): Promise<ManagedDelegationScopeCloseResult> {
-  const result = await onDelegationControlSession((client) =>
-    client.instruction('core.managedDelegation.scope.close', {
-      scope: {
-        workspaceId: target.projectId,
-        worktreeId: target.worktreeId,
+export async function closeDelegationScopeInDaemon(
+  target: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly chatId?: string;
+  },
+  signal?: AbortSignal,
+): Promise<ManagedDelegationScopeCloseResult> {
+  const result = await onDelegationControlSession((client) => {
+    signal?.throwIfAborted();
+    return client.instruction(
+      'core.managedDelegation.scope.close',
+      {
+        scope: {
+          workspaceId: target.projectId,
+          worktreeId: target.worktreeId,
+        },
+        ...(target.chatId !== undefined ? { chatId: target.chatId } : {}),
+        _meta: { idempotencyKey: `scope-close:${randomUUID()}` },
       },
-      ...(target.chatId !== undefined ? { chatId: target.chatId } : {}),
-      _meta: { idempotencyKey: `scope-close:${randomUUID()}` },
-    }),
-  );
+      { signal },
+    );
+  });
   return result;
 }
 
@@ -366,17 +346,102 @@ type ManagedDelegationSnapshotResult = z.output<
   (typeof CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS)['core.managedDelegation.get']['result']
 >;
 
-/** 9. `core.managedDelegation.spawn` */
-export async function spawnDelegationForDispatcher(
-  params: z.input<typeof ManagedDelegationSpawnParamsSchema>,
-): Promise<ManagedDelegationSnapshotResult> {
-  return onDelegationControlSession(
-    (client) => client.instruction('core.managedDelegation.spawn', params),
-    { ensureOwner: false },
+function onDelegatingTurnSession<T>(
+  run: (client: ElectronDaemonClient) => Promise<T>,
+): Promise<T> {
+  return onDelegationControlSession(run, { ensureOwner: false });
+}
+
+export async function spawnDelegationForTurn(
+  chat: {
+    readonly projectId: string;
+    readonly worktreeId: string;
+    readonly chatId: string;
+  },
+  task: AgentDelegationSpawnRequest,
+  callId: string,
+): Promise<AgentDelegationSnapshot> {
+  return normalizeDelegationWireSnapshot(
+    await onDelegatingTurnSession((client) =>
+      client.instruction('core.managedDelegation.spawn', {
+        ...task,
+        scope: { workspaceId: chat.projectId, worktreeId: chat.worktreeId },
+        chatId: chat.chatId,
+        _meta: { idempotencyKey: callId },
+      }),
+    ),
   );
 }
 
-/** 10. `core.managedDelegation.steering.request` */
+const turnChat = (
+  chat: DelegationChatParams,
+): Pick<
+  z.input<typeof ManagedDelegationListParamsSchema>,
+  'scope' | 'chatId'
+> => ({
+  scope: { workspaceId: chat.projectId, worktreeId: chat.worktreeId },
+  chatId: chat.chatId,
+});
+
+export async function readDelegationForTurn(
+  chat: DelegationChatParams,
+  delegationId: string,
+): Promise<AgentDelegationSnapshot> {
+  return normalizeDelegationWireSnapshot(
+    await onDelegatingTurnSession((client) =>
+      client.query('core.managedDelegation.get', {
+        ...turnChat(chat),
+        delegationId,
+      }),
+    ),
+  );
+}
+
+export async function listDelegationsForTurn(
+  chat: DelegationChatParams,
+  underDelegationId?: string,
+): Promise<readonly AgentDelegationSnapshot[]> {
+  return onDelegatingTurnSession(async (client) => {
+    const found: AgentDelegationSnapshot[] = [];
+    let cursor: string | null | undefined;
+    do {
+      const page: z.output<typeof ManagedDelegationListResultSchema> =
+        await client.query('core.managedDelegation.list', {
+          ...turnChat(chat),
+          ...(underDelegationId !== undefined && { underDelegationId }),
+          ...(cursor && { cursor }),
+        });
+      found.push(...page.items.map(normalizeDelegationWireSnapshot));
+      cursor = page.nextCursor;
+    } while (cursor);
+    return found;
+  });
+}
+
+export function listDelegationModelsForTurn(
+  chat: DelegationChatParams,
+): Promise<z.output<typeof ManagedDelegationModelsListResultSchema>> {
+  return onDelegatingTurnSession((client) =>
+    client.query('core.managedDelegation.models.list', turnChat(chat)),
+  );
+}
+
+export function readDelegationOutputForTurn(
+  chat: DelegationChatParams,
+  request: GetDelegateOutputRequest,
+): Promise<
+  z.output<
+    (typeof CORE_MANAGED_DELEGATION_QUERY_DEFINITIONS)['core.managedDelegation.output.read']['result']
+  >
+> {
+  return onDelegatingTurnSession((client) =>
+    client.query('core.managedDelegation.output.read', {
+      ...turnChat(chat),
+      ...request,
+    }),
+  );
+}
+
 export async function requestDelegationSteeringForDispatcher(
   params: z.input<typeof ManagedDelegationSteeringRequestParamsSchema>,
 ): Promise<z.output<typeof ManagedDelegationSteeringRequestResultSchema>> {
@@ -387,7 +452,6 @@ export async function requestDelegationSteeringForDispatcher(
   );
 }
 
-/** 11. `core.managedDelegation.workspace.manage` */
 export async function manageDelegationWorkspaceForDispatcher(
   params: z.input<typeof ManagedDelegationWorkspaceManageParamsSchema>,
 ): Promise<ManagedDelegationSnapshotResult> {

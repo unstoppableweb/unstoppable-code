@@ -25,24 +25,19 @@ import {
 import { Surface } from '@canopy/ui-shared/components';
 import { recordSurfacedError } from '@canopy/ui-shared/lib';
 
-/** Show the filter once a list no longer fits at a glance. */
 const SEARCH_THRESHOLD = 8;
 
 export interface McpToolSelectionProps {
-  /** The saved policy; null allows every tool the server offers. */
   readonly enabledTools: readonly string[] | null;
-  /** Every tool the server offers, before the saved policy applies. */
   readonly loadTools: () => Promise<readonly AccountMcpUpstreamTool[]>;
   readonly saveTools: (enabledTools: string[] | null) => Promise<void>;
   readonly onSaved?: () => void | Promise<void>;
-  /** Called when listing fails because the connection needs reconnecting. */
   readonly onReauthRequired?: () => void | Promise<void>;
   readonly dataTestId?: string;
 }
 
 type ToolsState =
   | { readonly status: 'idle' | 'loading' | 'reauth_required' }
-  // The caught value, recorded once the failed notice is actually shown.
   | { readonly status: 'failed'; readonly error: unknown }
   | {
       readonly status: 'loaded';
@@ -53,7 +48,6 @@ interface ToolRow {
   readonly name: string;
   readonly title?: string;
   readonly description?: string;
-  /** Saved as enabled, but the server no longer offers it. */
   readonly missing: boolean;
 }
 
@@ -75,11 +69,6 @@ function matches(row: ToolRow, query: string): boolean {
   );
 }
 
-/**
- * Chooses which of an account MCP connection's tools agents may call. The
- * list comes from the server itself, so nobody types tool names; allowing
- * every tool stays the default and also covers tools the server adds later.
- */
 export function McpToolSelection({
   enabledTools,
   loadTools,
@@ -89,8 +78,6 @@ export function McpToolSelection({
   dataTestId = 'mcp-tool-selection',
 }: McpToolSelectionProps): JSX.Element {
   const [allTools, setAllTools] = useState(enabledTools === null);
-  // Null until the first choice exists: restricting an unrestricted
-  // connection starts from every tool on, so turning one off is one click.
   const [selected, setSelected] = useState<ReadonlySet<string> | null>(
     enabledTools === null ? null : new Set(enabledTools),
   );
@@ -131,10 +118,6 @@ export function McpToolSelection({
     if (!allTools && tools.status === 'idle') void load();
   }, [allTools, load, tools.status]);
 
-  // The caught value, not the notice text, so a failure main recorded links
-  // its reference; the failed notice below records nothing itself. Recording
-  // waits for the notice to render: a load that fails while "Allow all tools"
-  // is on shows nothing, so it is recorded only if the notice appears later.
   const failedError = tools.status === 'failed' ? tools : null;
   useEffect(() => {
     if (allTools || !failedError) return;
@@ -201,14 +184,11 @@ export function McpToolSelection({
     setStatus('Tools saved. Applies to the next capability update.');
     try {
       await onSaved?.();
-    } catch {
-      // The save is authoritative even if the host cannot refresh.
-    }
+    } catch {}
   };
 
   return (
     <div className="flex flex-col gap-3" data-testid={dataTestId}>
-      {/* A click on the label or its explanation flips the switch. */}
       <SettingsRowsRow
         label="Allow all tools"
         htmlFor={switchId}
@@ -226,8 +206,6 @@ export function McpToolSelection({
             onChange={(next) => {
               setStatus(null);
               setAllTools(next);
-              // Restricting a policy saved as unrestricted starts from every
-              // tool on again, not from whatever was chosen before that save.
               if (!next && saved === null)
                 setSelected(
                   tools.status === 'loaded'
@@ -341,7 +319,6 @@ export function McpToolSelection({
                         data-testid={`${dataTestId}-tool`}
                         data-tool-name={row.name}
                       >
-                        {/* The whole row is the label: a click on its text toggles the tool. */}
                         <ChoiceField
                           checked={selection.has(row.name)}
                           disabled={saving}

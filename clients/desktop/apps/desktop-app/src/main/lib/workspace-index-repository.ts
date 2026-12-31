@@ -3,7 +3,6 @@ import {
   type WorkspaceIndexChange as CoreWorkspaceIndexChange,
   type WorkspaceIndexRepository as CoreWorkspaceIndexRepository,
   type WorkspaceIndexSnapshot as CoreWorkspaceIndexSnapshot,
-  type WorkspaceIndexStoredSnapshot as CoreWorkspaceIndexStoredSnapshot,
 } from '@canopy/core-runtime/node/w5/workspace-index-repository';
 import { isActivitySectionId } from '@canopy/desktop-shared/constants/activity';
 import type {
@@ -26,8 +25,6 @@ export type WorkspaceIndexChange<T> = CoreWorkspaceIndexChange<
 >;
 export type WorkspaceIndexRepository =
   CoreWorkspaceIndexRepository<WorkspaceIndexEntry>;
-export type WorkspaceIndexStoredSnapshot =
-  CoreWorkspaceIndexStoredSnapshot<WorkspaceIndexEntry>;
 export type StoredWorkspaceIndexRepository =
   CoreStoredWorkspaceIndexRepository<WorkspaceIndexEntry>;
 export function normalizeActivitySectionOrder(

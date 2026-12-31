@@ -9,12 +9,6 @@ import type { PluginManifest } from '@canopy/execution-engine/types/plugins';
 import { parseFrontmatter } from '@canopy/plugin-interop';
 import { isPathInside } from '../lib/path-safety';
 
-/**
- * On-disk discovery of a plugin's markdown members (skills, commands, agents).
- * Shared by the Codex compatibility projection and the Cursor capability
- * projection, which both enumerate a plugin's members from its install root.
- */
-
 export interface ParsedFrontmatter {
   name?: string;
   description?: string;
@@ -51,13 +45,6 @@ export function readMarkdownNameAndDescription(filePath: string): {
   };
 }
 
-/**
- * The canonical path of `candidate` when it lies inside `root` once every
- * symbolic link in either path is resolved; null when it is missing or
- * escapes. `isPathInside` alone is lexical and `lstat` inspects only the
- * last segment, so a link anywhere in a path could otherwise point a member
- * root at content outside the tree it claims to be in.
- */
 export function canonicalPathInside(
   root: string,
   candidate: string,
@@ -71,12 +58,6 @@ export function canonicalPathInside(
   }
 }
 
-/**
- * A member root is honored only when it resolves inside the plugin. A root
- * that exists but resolves elsewhere is reported through `warnings` so a
- * plugin whose members disappear is not a silent mystery; one that simply
- * does not exist (the default `skills/`, say) is ordinary and not reported.
- */
 function memberRoot(
   pluginPath: string,
   root: string,
@@ -178,11 +159,9 @@ export interface PluginCommandSource {
   name: string;
   description: string;
   filePath: string;
-  /** The complete file, read once for both metadata and body. */
   content: string;
 }
 
-/** A plugin's commands with their content, for a projection that rewrites them. */
 export function discoverPluginCommandSources(
   pluginPath: string,
   manifest: PluginManifest | null,

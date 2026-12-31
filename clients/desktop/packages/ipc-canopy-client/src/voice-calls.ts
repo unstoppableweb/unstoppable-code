@@ -1,11 +1,3 @@
-/**
- * A paired computer's voice calls over `voice-call:signal` and
- * `voice-call:event` (CAN-8620): the phone's call protocol, version 2, for a
- * controller whose device is the microphone and speaker. Every reply is
- * validated against the protocol's schemas; a refusal rejects with the
- * computer's error, whose message carries its `voice_call_*` reason where
- * the computer sends one.
- */
 import type { VoiceCallChannelClient } from '@canopy/app-core';
 import {
   VoiceCallCapabilitiesSchema,
@@ -23,7 +15,6 @@ const isVoiceCallEvent = (value: unknown): value is VoiceCallEvent =>
 
 export function createChannelVoiceCallClient(
   channels: ChannelClient,
-  /** Whether the computer's open session announced calls, at call time. */
   supported: () => boolean,
 ): VoiceCallChannelClient {
   const signal = (request: VoiceCallSignalRequest): Promise<unknown> =>

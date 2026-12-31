@@ -51,23 +51,16 @@ import {
   requestChatRepair,
 } from './chat-repair';
 
-/** Coarse streaming state of a single chat thread. */
 export type ChatThreadStatus = 'idle' | 'streaming' | 'error';
 
-/** Default composer thinking level (matches the desktop default). */
 const DEFAULT_THINKING_LEVEL: RemoteControlChatThinkingLevel = 'high';
 
 const EMPTY_WAITING_DELEGATION_IDS: readonly string[] = Object.freeze([]);
 
-/** Debounce window for settings persistence, mirroring the desktop 500ms save. */
 const PERSIST_DEBOUNCE_MS = 500;
 
-/** Unretained, eligible threads kept resident, most recently released first. */
 export const CHAT_THREAD_RELEASED_ALLOWANCE = 8;
 
-// Whether a transcript still holds a send awaiting its echo. A later send
-// replaces the per-chat binding, so the rows themselves are the record.
-// Cached per array: idle threads keep theirs, streaming ones are never checked.
 const optimisticPresence = new WeakMap<
   readonly RemoteControlChatMessage[],
   boolean
@@ -88,19 +81,16 @@ const normalizeOptimisticLocalId = (localId: string): string =>
     ? localId
     : `${OPTIMISTIC_ID_PREFIX}${localId}`;
 
-/** Routing context for a chat, captured from `chat.message` events. */
 export interface ChatRoute {
   readonly scope: 'worktree' | 'standalone' | 'app_advisor';
   readonly workspaceLocalId?: string;
   readonly worktreeLocalId?: string;
 }
 
-/** Optional authoritative host state supplied with a transcript snapshot. */
 export interface ChatHydrationOptions {
-  /** Generation the host captured when it started the hydration request. */
   readonly residencyGeneration?: number;
-  /** Replace the transcript exactly instead of merging a late history page. */
   readonly replaceMessages?: boolean;
+  readonly hasOlderMessages?: boolean;
   readonly status?: ChatThreadStatus;
   readonly error?: string | null;
   readonly turnActive?: boolean;
@@ -110,59 +100,30 @@ export interface ChatHydrationOptions {
   readonly waitingDelegationIds?: readonly string[];
   readonly inputDelivery?: readonly ChatInputDeliveryView[];
   readonly steeringCapabilities?: ChatSteeringCapabilities;
-  /** Sets (`true`) or clears (`false`) {@link ChatThreadState.turnInterrupted}. */
   readonly turnInterrupted?: boolean;
-  /**
-   * The claim this hydrate writes under. While a chat's transcript is
-   * claimed, only its claimant's hydrates write messages; others still apply
-   * their runtime state and settings.
-   */
   readonly transcriptOwner?: object;
 }
 
-/** Live state for one chat thread, keyed by `chatId`. */
 export interface ChatThreadState {
   readonly chatId: string;
-  /** Set when the thread's transcript was evicted; absent when complete. */
+  readonly hasOlderMessages?: boolean;
   readonly historyIncomplete?: true;
-  /** Mirrors `getResidencyGeneration(chatId)` once nonzero. */
   readonly residencyGeneration?: number;
-  /** Messages ordered by `createdAtMs` ascending. */
   readonly messages: readonly RemoteControlChatMessage[];
-  /** Turn groups with completed-group object identity preserved across frames. */
   readonly turnGroups: readonly RemoteControlChatTurnGroup[];
   readonly status: ChatThreadStatus;
-  /** Failure text when `status === 'error'`, else `null`. */
   readonly error: string | null;
-  /**
-   * Whether the relay's turn timer is currently streaming (a turn is in flight).
-   * The authoritative turn-active signal on the portal path, where content
-   * frames arrive already `complete` and so cannot drive the working indicator
-   * (CAN-1006). Independent of assistant-frame streaming.
-   */
   readonly turnActive: boolean;
-  /**
-   * A connection reset closed the thread that read this chat while its turn
-   * ran; the next thread clears it with its first turn report. It never
-   * changes `status` or `turnActive`: only a liveness check that keeps a
-   * hidden chat bound reads it (CAN-10266).
-   */
   readonly turnInterrupted?: true;
-  /** Host-authoritative queue mirror. */
   readonly queuedMessages: readonly RemoteControlQueuedMessage[];
-  /** Delegations whose request to this chat waits in its queue (ids only). */
   readonly waitingDelegationIds: readonly string[];
   readonly inputDelivery?: readonly ChatInputDeliveryView[];
   readonly steeringCapabilities?: ChatSteeringCapabilities;
-  /** Epoch-ms of the most recent message frame, for "last activity" derivations. */
   readonly lastEventAt?: number;
-  // ---- Persisted composer settings (CAN-739) ----
   readonly planMode: boolean;
   readonly proposalMode: 'optional' | 'required';
   readonly thinkingLevel: RemoteControlChatThinkingLevel;
-  /** Opaque provider tool-input for a pending plan exit, carried across restart. */
   readonly pendingPlanExit?: Readonly<Record<string, unknown>>;
-  /** Routing context captured from events, needed to address persistence. */
   readonly route?: ChatRoute;
 }
 
@@ -177,7 +138,6 @@ function partToolUseId(data: unknown): string | undefined {
     : undefined;
 }
 
-/** Stable description of repairable semantic staleness in the latest turn. */
 export function semanticStalenessSignature(
   thread: ChatThreadState,
 ): string | null {
@@ -239,54 +199,21 @@ export function semanticStalenessSignature(
   ].join(':');
 }
 
-/**
- * The shared chat store. Ingests {@link ChatMessageEvent}s into per-thread
- * transcript state (CAN-738) and owns the persisted composer settings —
- * plan-mode, thinking-level — plus the optimistic user echo (CAN-739). Settings
- * mutations are persisted through `client.command('chat.persistTabSettings')` on
- * a 500ms debounce.
- */
 export interface ChatStoreState {
-  /** Per-chat thread state, keyed by `chatId`. */
   readonly threads: Readonly<Record<string, ChatThreadState>>;
-  /** Chats whose composer settings have received at least one seed. */
   readonly seededSettingsChatIds?: Readonly<Record<string, true>>;
-  /**
-   * Chats whose latest settings persist failed; cleared by the next success.
-   * State for hosts: the store shows nothing for it.
-   */
   readonly settingsPersistFailedChatIds?: Readonly<Record<string, true>>;
-  /** Retain transcript residency until the returned idempotent release is called. */
   retainThread(chatId: string): () => void;
-  /** Monotonic per-chat residency generation; zero until first eviction/reset. */
   getResidencyGeneration(chatId: string): number;
-  /**
-   * Merge authoritative snapshot/history messages into a thread. Existing live
-   * and optimistic frames are retained so a late full-history response can
-   * fill the older transcript without rewinding an in-flight turn.
-   */
   hydrate(
     chatId: string,
     messages: readonly RemoteControlChatMessage[],
     options?: ChatHydrationOptions,
   ): void;
-  /** Drop a thread's state, its turn-group cache, and any pending persist. */
   reset(chatId: string): void;
-  /**
-   * Make `owner` the only writer of `chatId`'s messages: transport message
-   * frames are dropped and other hydrates keep only their runtime state. The
-   * web core claims a cloud chat it serves (CAN-6092).
-   */
   claimTranscript(chatId: string, owner: object): void;
-  /** Ends `owner`'s claim; another owner's claim stays. */
   releaseTranscript(chatId: string, owner: object): void;
-  /**
-   * Apply one transport-delivered message frame. Public so the
-   * {@link createChatStore} subscription can route events in; not intended to
-   * be called by feature components, which only read state via selectors.
-   */
   ingestMessageEvent(event: ChatMessageEvent): void;
-  /** Insert an optimistic user echo for immediate display (reconciled on ingest). */
   addOptimisticUserMessage(
     chatId: string,
     args: {
@@ -296,25 +223,6 @@ export interface ChatStoreState {
       attachments?: readonly RemoteControlChatMessageAttachment[];
     },
   ): void;
-  /**
-   * Bind an in-flight send's optimistic echo to the host user-message identity
-   * it will echo back under. Hosts call this right after dispatching a send,
-   * pairing the panel-minted `optimisticLocalId` with the `userMessageId` they
-   * put on the wire. When an authoritative user frame with that exact
-   * `messageId` is later ingested for `chatId`, the bound optimistic row is
-   * removed by identity — regardless of the `RECONCILE_SKEW_MS` window the
-   * text-based reconcile is limited to. That window is deliberately narrow (it
-   * keeps genuinely repeated identical sends apart), but slow host round trips
-   * (e.g. the App Advisor waited send: window ensure + provider session
-   * spin-up) stamp the echo's `createdAtMs` well past it, which stranded the
-   * optimistic bubble next to the authoritative one.
-   *
-   * Semantics: latest binding per chat wins; a binding is consumed on the
-   * matching ingest, cleared by {@link rollbackOptimisticSend} of the same
-   * `localId`, and carried to the target chat by {@link adoptThread} (the App
-   * Advisor first-send adoption). The text+skew reconcile stays in place as
-   * the fallback for unbound sends.
-   */
   bindOptimisticSend(
     chatId: string,
     args: {
@@ -322,78 +230,33 @@ export interface ChatStoreState {
       readonly userMessageId: string;
     },
   ): void;
-  /**
-   * Roll a pre-host optimistic send back on a portal transport rejection
-   * (CAN-1429). The UI supplies the exact `localId` it minted via
-   * {@link addOptimisticUserMessage} for the send it is abandoning.
-   *
-   * - Removes a **pre-host** optimistic send **only if** the supplied `localId`
-   *   still owns the optimistic working-state raise for `chatId`.
-   * - On a valid rollback: removes only that exact optimistic bubble, recomputes
-   *   turn groups, and restores the `status`/`error`/`turnActive` baseline
-   *   captured when the raise was applied (e.g. a prior error banner comes
-   *   back instead of landing on `idle`), while preserving authoritative
-   *   messages, queue state, route, settings, and activity timestamps.
-   * - Otherwise (stale ID, replaced owner, already-reconciled bubble,
-   *   authoritative or newer turn took over, disposed store): a **no-op** that
-   *   returns the existing state object unchanged (referentially equal — must
-   *   not trigger a render).
-   * - Never lowers an authoritative or newer turn. Never deletes an
-   *   authoritative message.
-   */
   rollbackOptimisticSend(
     chatId: string,
     args: { readonly localId: string },
   ): void;
-  /**
-   * Move a provisional browser thread onto the canonical host chat id.
-   * Canonical frames that won the response race are merged rather than
-   * replaced, and the optimistic working-state owner follows the move.
-   */
   adoptThread(sourceChatId: string, targetChatId: string): void;
-  /**
-   * Seed a chat's composer settings from host persistence (the
-   * `chat.getTabSettings` restore path) WITHOUT scheduling a persist. When
-   * `ifAbsent` is true, preserve whichever settings source seeded first.
-   */
   seedTabSettings(
     chatId: string,
     settings: ChatTabSettings,
     options?: { ifAbsent?: boolean },
   ): void;
-  /** Toggle plan mode for a chat (debounced-persisted). */
   setPlanMode(chatId: string, planMode: boolean): void;
-  /** Set whether a produced plan requires approval (debounced-persisted). */
   setProposalMode(chatId: string, proposalMode: 'optional' | 'required'): void;
-  /** Set the composer thinking level directly (debounced-persisted). */
   setThinkingLevel(chatId: string, level: RemoteControlChatThinkingLevel): void;
-  /**
-   * Advance the thinking level by one step (debounced-persisted).
-   *
-   * `supportedLevels` are the efforts the connected desktop projected for the
-   * active model (CAN-2441); when omitted the provider-level cycle applies.
-   */
   cycleThinkingLevel(
     chatId: string,
     providerType?: string,
     supportedLevels?: readonly ModelCatalogThinkingLevel[],
   ): void;
-  /** Set or clear the pending plan-exit payload (debounced-persisted). */
   setPendingPlanExit(
     chatId: string,
     pendingPlanExit: Readonly<Record<string, unknown>> | undefined,
   ): void;
-  /** Cancel a chat's pending debounce and persist its settings immediately. */
   flushPersist(chatId: string): void;
-  /** Persist a chat's current settings again, as after a failed persist. */
   retryPersistSettings(chatId: string): void;
 }
 
 export interface ChatStoreOptions {
-  /**
-   * Records one failed settings persist. Defaults to the host recorder
-   * installed with `setStorePersistenceErrorReporter`.
-   */
   readonly report?: (error: unknown) => void;
 }
 
@@ -439,18 +302,44 @@ function sameStringArray(
   );
 }
 
-/** Replacement frames retain known user files and matching tool read metadata. */
+const submission = Symbol('chat-submission');
+export interface ChatPromptTiming {
+  readonly startedAt: number;
+  readonly acknowledgedAt?: number;
+}
+type PresentedMessage = RemoteControlChatMessage & {
+  readonly [submission]?: ChatPromptTiming;
+};
+
+export function chatPromptTiming(message: PresentedMessage): ChatPromptTiming {
+  return message[submission] ?? { startedAt: message.createdAtMs };
+}
+
 function retainMessageMetadata(
   incoming: RemoteControlChatMessage,
-  existing: RemoteControlChatMessage | undefined,
+  existing: PresentedMessage | undefined,
 ): RemoteControlChatMessage {
-  const withAttachments =
+  let withAttachments: PresentedMessage =
     incoming.role === 'user' &&
     existing?.role === 'user' &&
     incoming.attachments === undefined &&
     existing.attachments !== undefined
       ? { ...incoming, attachments: existing.attachments }
       : incoming;
+  if (
+    incoming.role === 'user' &&
+    existing?.role === 'user' &&
+    (isOptimisticMessage(existing) || existing[submission] !== undefined)
+  ) {
+    const timing = chatPromptTiming(existing);
+    const retained =
+      timing.acknowledgedAt === undefined && !isOptimisticMessage(incoming)
+        ? { ...timing, acknowledgedAt: Date.now() }
+        : timing;
+    if (withAttachments[submission] !== retained) {
+      withAttachments = { ...withAttachments, [submission]: retained };
+    }
+  }
   if (!existing?.parts || !withAttachments.parts) return withAttachments;
   const parts = retainRemoteControlToolPartMetadata(
     existing.parts,
@@ -469,6 +358,15 @@ function refreshPresentationOrder(
     incoming.presentationOrder === existing.presentationOrder
     ? existing
     : { ...existing, presentationOrder: incoming.presentationOrder };
+}
+
+function refreshTurnStart(
+  existing: RemoteControlChatMessage,
+  incoming: RemoteControlChatMessage,
+): RemoteControlChatMessage {
+  return incoming.continuesTurn === existing.continuesTurn
+    ? existing
+    : { ...existing, continuesTurn: incoming.continuesTurn };
 }
 
 const messageIndexes = new WeakMap<
@@ -525,7 +423,6 @@ function orderMessages(
   return chronological;
 }
 
-/** Upsert by `messageId`, retaining any authoritative presentation order. */
 function upsertMessage(
   messages: readonly RemoteControlChatMessage[],
   incoming: RemoteControlChatMessage,
@@ -552,11 +449,8 @@ function upsertMessage(
   return ordered;
 }
 
-/** A row's revision as the store compares it: a timer's completion counts. */
 export function messageRevision(message: RemoteControlChatMessage): number {
   const frameRevision = message.updatedAtMs ?? message.createdAtMs;
-  // Persisted timer messages retain their start timestamp; completion advances
-  // only the embedded timer block.
   const timerData = message.parts?.find(
     (part) => part.kind === 'turn_timer',
   )?.data;
@@ -579,18 +473,24 @@ function supersedesCachedMessage(
   return (
     revisionDelta > 0 ||
     (revisionDelta === 0 &&
-      cached.status === 'streaming' &&
-      incoming.status !== 'streaming')
+      ((cached.status === 'streaming' && incoming.status !== 'streaming') ||
+        completesCachedReply(cached, incoming)))
   );
 }
 
-/**
- * A `turn_timer` frame: the system message the relay bookends every turn with
- * (a `streaming` start frame and a `complete`/`cancelled` end frame). It is the
- * authoritative turn-active signal for relayed chats — over the portal, content
- * frames arrive already `complete` (the non-delta path finalizes each block),
- * so they cannot drive the working indicator; the timer can.
- */
+function completesCachedReply(
+  cached: RemoteControlChatMessage,
+  incoming: RemoteControlChatMessage,
+): boolean {
+  return (
+    incoming.role === 'assistant' &&
+    cached.role === 'assistant' &&
+    incoming.status !== 'streaming' &&
+    incoming.text.length > cached.text.length &&
+    incoming.text.startsWith(cached.text)
+  );
+}
+
 function isTurnTimerFrame(message: RemoteControlChatMessage): boolean {
   return (
     message.role === 'system' &&
@@ -600,11 +500,6 @@ function isTurnTimerFrame(message: RemoteControlChatMessage): boolean {
 
 const TURN_TIMER_ID_SUFFIX = ':turn-timer';
 
-/**
- * Return the user-message identity a turn-timer frame belongs to. A canonical
- * timer (`${T}:timer`) names its execution and anchor in its data, since
- * several executions can share one anchor; a legacy one carries it in its id.
- */
 function turnTimerUserMessageId(
   message: RemoteControlChatMessage,
 ): string | undefined {
@@ -626,11 +521,6 @@ function turnTimerUserMessageId(
   return userMessageId.length > 0 ? userMessageId : undefined;
 }
 
-/**
- * Whether an authoritative frame proves that the host owns the turn lifecycle.
- * Content-only terminal assistant frames are deliberately excluded: a delayed
- * completed block from an older turn must not defeat a pending rollback.
- */
 function isAuthoritativeTurnLifecycleFrame(
   message: RemoteControlChatMessage,
 ): boolean {
@@ -650,7 +540,6 @@ function isTerminalTurnTimerFrame(message: RemoteControlChatMessage): boolean {
   );
 }
 
-/** A frame advances transcript identity when it is new or supersedes its row. */
 function isNewOrSupersedingMessage(
   existing: RemoteControlChatMessage | undefined,
   incoming: RemoteControlChatMessage,
@@ -658,18 +547,6 @@ function isNewOrSupersedingMessage(
   return existing === undefined || supersedesCachedMessage(existing, incoming);
 }
 
-/**
- * Derive thread status/error/turn-active from an incoming message frame.
- *
- * Two independent signals raise the working indicator, and `status` is
- * `streaming` while EITHER holds:
- *  - `turnActive` — the relay's turn timer (a `system` `turn_timer` frame):
- *    a `streaming` start frame marks the turn active, a terminal frame ends it.
- *    This is what surfaces the indicator on the portal path, where content
- *    frames arrive already `complete` and cannot drive it (CAN-1006).
- *  - assistant-frame streaming — the delta path (desktop, when wired), where an
- *    assistant message streams and then completes.
- */
 function deriveStatus(
   prev: ChatThreadState,
   message: RemoteControlChatMessage,
@@ -686,17 +563,10 @@ function deriveStatus(
         };
       case 'complete':
       case 'cancelled':
-        // The turn ended: clear turn-active. But do NOT stomp an error the turn
-        // already surfaced — on the portal path a failed turn emits an assistant
-        // `failed` frame (→ error) immediately before the timer's terminal frame,
-        // which the projector always hardcodes to `complete`. Preserving the
-        // error keeps the transcript's error banner visible (CAN-1006 review).
         return prev.status === 'error'
           ? { status: 'error', error: prev.error, turnActive: false }
           : { status: 'idle', error: null, turnActive: false };
       default:
-        // Exhaustiveness guard (mirrors the assistant switch): the four cases
-        // cover `RemoteControlChatMessage['status']`; a new status fails to compile.
         message.status satisfies never;
         return {
           status: prev.status,
@@ -705,7 +575,6 @@ function deriveStatus(
         };
     }
   }
-  // Non-assistant, non-timer frames (e.g. user echoes) leave the indicator as is.
   if (message.role !== 'assistant') {
     return {
       status: prev.status,
@@ -727,18 +596,12 @@ function deriveStatus(
       };
     case 'complete':
     case 'cancelled':
-      // This assistant message's own stream ended. Keep the indicator up only
-      // if the relay turn timer is still active (portal path, where content is
-      // always `complete`); otherwise go idle (delta path: streaming → complete).
       return {
         status: prev.turnActive ? 'streaming' : 'idle',
         error: null,
         turnActive: prev.turnActive,
       };
     default: {
-      // Exhaustiveness guard: `message.status` is `never` here only while the
-      // four cases above cover the union. A new protocol status would make this
-      // fail to compile rather than silently return undefined.
       message.status satisfies never;
       return {
         status: prev.status,
@@ -749,13 +612,6 @@ function deriveStatus(
   }
 }
 
-/**
- * Create a chat store bound to a single {@link CanopyClient}. Wrapped by
- * the provider store registry so each client gets exactly one lazily-created
- * store. The store subscribes to `chat.message` for its provider/client
- * lifecycle; `CanopyClientProvider` disposes that subscription on a client swap
- * or unmount.
- */
 export function createChatStore(
   client: CanopyClient,
   options: ChatStoreOptions = {},
@@ -777,16 +633,9 @@ export function createChatStore(
   const protectedResidents = new Set<string>();
   const inFlightPersistCounts = new Map<string, number>();
   const persistEpochs = new Map<string, number>();
-  /** Latest started persist per chat, so an older outcome can't flip the flag. */
   const persistAttempts = new Map<string, number>();
   const externallyReferencedMessageIds = new Map<string, number>();
-  /** Chats whose messages only their claimant writes. */
   const transcriptOwners = new Map<string, object>();
-  /**
-   * Host echoes of sends that just left the host's queue while another writer
-   * claims the transcript. The claim fences the host's rows, and the echo is
-   * then the only copy of the message, so it stays until the claimant shows it.
-   */
   const heldEchoes = new Map<string, readonly RemoteControlChatMessage[]>();
   let disposed = false;
   let storeLifetime = 0;
@@ -839,8 +688,6 @@ export function createChatStore(
     else externallyReferencedMessageIds.set(messageId, count - 1);
   };
 
-  // Turn-group caches are mutable and live outside Zustand state, one per chat
-  // — the same role `useRef` plays in the desktop renderer.
   const caches = new Map<string, TurnGroupCache>();
   const cacheFor = (chatId: string): TurnGroupCache => {
     let cache = caches.get(chatId);
@@ -851,7 +698,6 @@ export function createChatStore(
     return cache;
   };
 
-  // Per-chat debounce timers for settings persistence.
   const persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const semanticTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let pending: ChatStoreState | undefined;
@@ -904,19 +750,10 @@ export function createChatStore(
       });
       if (!accepted) repairedSemanticSignatures.delete(chatId);
     }, CHAT_SEMANTIC_STALE_MS);
-    // Node/Jest timers should not keep an otherwise-idle process alive. Browser
-    // timers are numeric and simply skip this optional lifecycle hook.
     if (isUnrefableTimer(timer)) timer.unref();
     semanticTimers.set(chatId, timer);
   };
-  // Counts authoritative arrivals applied by this store. This store-local
-  // generation is deliberately unrelated to host/client wall clocks.
   let authoritativeSeq = 0;
-  // The exact optimistic echo that currently owns each chat's temporary
-  // working-state raise, plus the turn identity allowed to advance it. The turn
-  // identity starts as the optimistic id, rebinds to the authoritative user echo,
-  // and remains live until a matching lifecycle frame or explicit host state
-  // takes over. The pre-raise runtime fields are restored on a pre-host rollback.
   const optimisticRaiseOwners = new Map<
     string,
     {
@@ -926,15 +763,11 @@ export function createChatStore(
       baseline: Pick<ChatThreadState, 'status' | 'error' | 'turnActive'>;
     }
   >();
-  // Identity bindings from `bindOptimisticSend`: the optimistic echo each chat's
-  // latest dispatched send inserted, paired with the wire `userMessageId` its
-  // authoritative echo will carry. Lets ingest/hydrate reconcile by id when the
-  // host round trip outlives the text-skew window. Latest-per-chat wins;
-  // consumed on the matching echo, cleared on rollback/reset, carried on adopt.
   const optimisticSendBindings = new Map<
     string,
     { optimisticLocalId: string; userMessageId: string }
   >();
+  const earlierSends = new Map<string, Map<string, string>>();
   const putOptimisticOwner = (
     chatId: string,
     owner: {
@@ -969,7 +802,14 @@ export function createChatStore(
     binding: { optimisticLocalId: string; userMessageId: string },
   ): void => {
     const previous = optimisticSendBindings.get(chatId);
-    if (previous) removeExternalReference(previous.userMessageId);
+    if (previous) {
+      removeExternalReference(previous.userMessageId);
+      if (previous.optimisticLocalId !== binding.optimisticLocalId) {
+        const sends = earlierSends.get(chatId) ?? new Map<string, string>();
+        sends.set(previous.userMessageId, previous.optimisticLocalId);
+        earlierSends.set(chatId, sends);
+      }
+    }
     optimisticSendBindings.set(chatId, binding);
     addExternalReference(binding.userMessageId);
   };
@@ -979,20 +819,10 @@ export function createChatStore(
     optimisticSendBindings.delete(chatId);
     removeExternalReference(previous.userMessageId);
   };
-  // Echoes whose identity bindings were already consumed, per chat. A
-  // consumed echo stays in the transcript, so no text-skew match site may
-  // mistake it for the authoritative counterpart of a NEW same-text send.
-  // Entries are pruned by time rather than count: an echo can only collide
-  // while an optimistic row within RECONCILE_SKEW_MS of it exists, so
-  // anything older than 10x the skew window relative to the newest entry is
-  // provably irrelevant (no burst size can evict a still-relevant id).
   const consumedBindingEchoes = new Map<
     string,
     Array<{ echoId: string; createdAtMs: number }>
   >();
-  // Cutoff derives from the NEWEST entry (not the just-received echo, which
-  // may arrive out of timestamp order), so the invariant holds regardless of
-  // arrival order or merge source.
   const pruneConsumedEchoes = (
     entries: Array<{ echoId: string; createdAtMs: number }>,
   ): Array<{ echoId: string; createdAtMs: number }> => {
@@ -1016,8 +846,6 @@ export function createChatStore(
     if (!entries?.length) return null;
     return new Set(entries.map((entry) => entry.echoId));
   };
-  // Shared exclusion for every text-skew match site: consumed echoes never
-  // participate, whether consumed in this operation or a previous one.
   const withoutConsumedEchoes = (
     chatId: string,
     messages: readonly RemoteControlChatMessage[],
@@ -1029,8 +857,6 @@ export function createChatStore(
       (message) => message !== alsoExclude && !consumed?.has(message.messageId),
     );
   };
-  // Holder so the debounce helpers can read the store lazily (at timer-fire
-  // time) without a forward `let` binding: the store is assigned once, below.
   const holder: { store: ClientStore<ChatStoreState> | null } = {
     store: null,
   };
@@ -1052,9 +878,6 @@ export function createChatStore(
         pendingPlanExit: thread.pendingPlanExit,
       },
     };
-    // Best-effort: a failed persist must not crash the store. Each failure is
-    // recorded once and flagged until a later persist succeeds; a persist
-    // superseded by a reset or disposal is neither.
     const lifetime = storeLifetime;
     const persistEpoch = persistEpochs.get(chatId) ?? 0;
     const attempt = (persistAttempts.get(chatId) ?? 0) + 1;
@@ -1074,8 +897,6 @@ export function createChatStore(
       const count = inFlightPersistCounts.get(chatId) ?? 0;
       if (count <= 1) inFlightPersistCounts.delete(chatId);
       else inFlightPersistCounts.set(chatId, count - 1);
-      // A draft without a routing target rejects by design; its settings ride
-      // the first-send payload, so that rejection is neither recorded nor flagged.
       const cancelled =
         failure !== undefined &&
         (args.workspaceLocalId === undefined ||
@@ -1083,9 +904,7 @@ export function createChatStore(
       if (failure && !cancelled) {
         try {
           report(failure.error);
-        } catch {
-          // Recording is best effort and must not break the store.
-        }
+        } catch {}
       }
       if (!cancelled && attempt === persistAttempts.get(chatId)) {
         setSettingsPersistFailed?.(chatId, failure !== undefined);
@@ -1145,8 +964,6 @@ export function createChatStore(
         ) {
           return false;
         }
-        // Few ids are referenced at a time; look them up in the cached index
-        // instead of walking the transcript on every streaming frame.
         if (externallyReferencedMessageIds.size === 0) return true;
         const index = indexMessages(thread.messages);
         for (const messageId of Array.from(
@@ -1434,11 +1251,6 @@ export function createChatStore(
             (messages.length > 0 || options?.replaceMessages === true);
           set(
             (state) => {
-              // Dedupe by messageId (last-wins) before ordering: snapshot inputs can
-              // legitimately carry the same logical message twice (e.g. a cached
-              // live frame plus its history re-push), and rendering both would
-              // duplicate transcript rows. Live ingest already upserts by id;
-              // hydrate must apply the same identity rule.
               const byId = new Map<string, RemoteControlChatMessage>();
               for (const message of hydrationMessages) {
                 byId.set(
@@ -1459,9 +1271,11 @@ export function createChatStore(
                   )
                 : undefined;
               const binding = optimisticSendBindings.get(chatId);
+              const sends = earlierSends.get(chatId);
               const incoming = Array.from(byId.values()).map((message) => {
                 const previous =
                   previousById.get(message.messageId) ??
+                  previousById.get(sends?.get(message.messageId) ?? '') ??
                   (message.role === 'user' &&
                   binding?.userMessageId === message.messageId
                     ? previousById.get(binding.optimisticLocalId)
@@ -1481,9 +1295,6 @@ export function createChatStore(
               const authoritativeIncoming = incoming.filter(
                 (message) => !isOptimisticMessage(message),
               );
-              // Identity-bound reconcile (bindOptimisticSend): a snapshot carrying
-              // the bound authoritative echo supersedes the bound optimistic row
-              // regardless of the text-skew window, consuming the binding.
               const boundEcho = binding
                 ? authoritativeIncoming.find(
                     (message) =>
@@ -1495,12 +1306,14 @@ export function createChatStore(
                 removeOptimisticBinding(chatId);
                 rememberConsumedEcho(chatId, boundEcho);
               }
-              // A consumed bound echo is excluded from EVERY text-skew match —
-              // including the raise-owner reconciliation below: when the bound
-              // row is not the owner (two same-text in-flight sends), letting the
-              // consumed echo text-match the surviving send would rebind its turn
-              // lifecycle onto the wrong turn. The bound-is-owner case is handled
-              // explicitly by the first branch.
+              const echoedSends = new Set<string>();
+              for (const message of sends ? authoritativeIncoming : []) {
+                const localId = sends?.get(message.messageId);
+                if (localId === undefined) continue;
+                echoedSends.add(localId);
+                sends?.delete(message.messageId);
+                rememberConsumedEcho(chatId, message);
+              }
               const textMatchCandidates = withoutConsumedEchoes(
                 chatId,
                 authoritativeIncoming,
@@ -1560,16 +1373,11 @@ export function createChatStore(
                 options?.status !== undefined ||
                 options?.error !== undefined ||
                 options?.turnActive !== undefined;
-              // Preserve optimistic rows until history confirms them. Same-id live
-              // rows stay below unless history carries a newer revision, so a late
-              // prefix cannot rewind the live tail. The identity-bound row is
-              // confirmed by its bound echo regardless of skew; other optimistic
-              // rows match against `textMatchCandidates` (bound echo excluded,
-              // see above).
               const retained = prev.messages.filter(
                 (message) =>
                   !isOptimisticMessage(message) ||
-                  (!hasAuthoritativeMatch(textMatchCandidates, message) &&
+                  (!echoedSends.has(message.messageId) &&
+                    !hasAuthoritativeMatch(textMatchCandidates, message) &&
                     !(
                       boundEcho !== undefined &&
                       message.messageId === binding?.optimisticLocalId
@@ -1578,10 +1386,6 @@ export function createChatStore(
               const mergedById = new Map(
                 retained.map((message) => [message.messageId, message]),
               );
-              // Same clientRequestId = same user message: the cloud send path
-              // echoes it under a client-minted id while a later hydrate carries
-              // the canonical uuid. Unify onto the incoming (canonical) identity
-              // so future refetches keep matching one row instead of duplicating.
               const retainedUserIdByClientRequestId = new Map<string, string>();
               for (const message of retained) {
                 if (
@@ -1631,8 +1435,11 @@ export function createChatStore(
                 ) {
                   mergedById.set(
                     message.messageId,
-                    refreshPresentationOrder(
-                      retainMessageMetadata(existing, message),
+                    refreshTurnStart(
+                      refreshPresentationOrder(
+                        retainMessageMetadata(existing, message),
+                        message,
+                      ),
                       message,
                     ),
                   );
@@ -1646,12 +1453,6 @@ export function createChatStore(
                     ),
                   )
                 : Array.from(mergedById.values());
-              // REG-2981: an accepted queue row names the host user-message id it
-              // stands for. When this tab bound an optimistic bubble to that id,
-              // the row supersedes the bubble — drop it so a queued send has
-              // exactly one representation instead of bubble plus queue entry.
-              // The match is on that exact id, so an in-flight outbox row (which
-              // supersedes nothing) keeps rendering normally.
               const supersededOptimisticId =
                 binding !== undefined &&
                 (options?.queuedMessages ?? []).some(
@@ -1669,7 +1470,6 @@ export function createChatStore(
                   : merged.filter(
                       (message) => message.messageId !== supersededOptimisticId,
                     );
-              // Only while another writer claims the transcript or echoes are held.
               const withHeldEchoes = (): RemoteControlChatMessage[] => {
                 const announced = new Set(
                   prev.queuedMessages.flatMap(
@@ -1689,10 +1489,6 @@ export function createChatStore(
                         !stillQueued.has(message.messageId),
                     )
                   : [];
-                // shortcut: an echo lands on a user row with its text written from
-                // the send on, since a queued send's row is written when it runs; a
-                // repeated identical prompt can match early. Upgrade when the
-                // claimant's row names the send.
                 const ownerIds = new Set(
                   hydrationMessages.map((message) => message.messageId),
                 );
@@ -1700,11 +1496,8 @@ export function createChatStore(
                 const echoIds = new Set(
                   [...wasHeld, ...echoes].map((echo) => echo.messageId),
                 );
-                // REST joins a prompt's text parts with blank lines, Core's
-                // transcript with none: compare without whitespace.
                 const words = (text: string): string =>
                   text.replace(/\s+/g, '');
-                // Only the claimant's rows land an echo, never another echo.
                 const landed = (echo: RemoteControlChatMessage): boolean =>
                   ownerIds.has(echo.messageId) ||
                   shown.some(
@@ -1724,7 +1517,6 @@ export function createChatStore(
                 );
                 if (held.length > 0) heldEchoes.set(chatId, held);
                 else heldEchoes.delete(chatId);
-                // A held echo stands for its send, so a bubble it matches goes.
                 return [
                   ...held.reduce(
                     (rows, echo) => reconcileOptimistic(rows, echo),
@@ -1779,10 +1571,6 @@ export function createChatStore(
                   ...deriveStatus(hydratedState, message),
                 };
               }
-              // Host activity starts and settles a turn independently of rows:
-              // the final assistant revision may arrive after the host settles.
-              // Transcript-only hydration leaves the live status unchanged.
-              // Explicit host status and existing failures still take priority.
               let hostActivityStatus = hydratedState.status;
               if (
                 options?.turnActive !== undefined &&
@@ -1804,13 +1592,6 @@ export function createChatStore(
               ) {
                 removeOptimisticOwner(chatId);
               }
-              // The superseded bubble also held this thread's optimistic runtime
-              // raise (status/turnActive), which is what shows Stop in the
-              // composer. Release it with the bubble: the later ACK rollback
-              // returns early once the bubble is gone, and the authoritative
-              // RUNNING/terminal frames carry the canonical id, so neither would
-              // ever clear a stale owner. Read after the authoritative-state
-              // branch above, so this only fires when nothing else cleared it.
               const supersededOwner =
                 supersededOptimisticId === undefined
                   ? undefined
@@ -1864,13 +1645,13 @@ export function createChatStore(
                 : prev.pendingPlanExit;
               const turnInterrupted =
                 options?.turnInterrupted ?? prev.turnInterrupted === true;
+              const hasOlderMessages = fenceTranscript
+                ? prev.hasOlderMessages
+                : (options?.hasOlderMessages ?? prev.hasOlderMessages);
 
-              // Snapshot arrays are rebuilt whenever the portal projection changes,
-              // including unrelated chats. If neither the transcript nor explicit
-              // host state changed, retain every existing reference so a frame for
-              // another chat cannot defeat incremental rendering.
               if (
                 messagesUnchanged &&
+                hasOlderMessages === prev.hasOlderMessages &&
                 status === prev.status &&
                 error === prev.error &&
                 turnActive === prev.turnActive &&
@@ -1891,9 +1672,6 @@ export function createChatStore(
 
               let turnGroups = prev.turnGroups;
               if (!messagesUnchanged || turnActive !== prev.turnActive) {
-                // Older history can be inserted before completed groups, so a
-                // transcript change resets the cache. An activity-only change
-                // reuses it while recomputing the latest group's fold state.
                 const cache = cacheFor(chatId);
                 if (!messagesUnchanged) {
                   cache.chatId = '';
@@ -1916,6 +1694,7 @@ export function createChatStore(
               const thread: ChatThreadState = {
                 ...threadBase,
                 messages: messagesUnchanged ? prev.messages : ordered,
+                hasOlderMessages,
                 turnGroups,
                 status,
                 error,
@@ -1961,12 +1740,12 @@ export function createChatStore(
         releaseTranscript(chatId, owner): void {
           if (transcriptOwners.get(chatId) !== owner) return;
           transcriptOwners.delete(chatId);
-          // The host's own rows, held echoes included, flow again.
           heldEchoes.delete(chatId);
         },
 
         reset(chatId): void {
           consumedBindingEchoes.delete(chatId);
+          earlierSends.delete(chatId);
           heldEchoes.delete(chatId);
           cancelPersist(chatId);
           persistEpochs.set(chatId, (persistEpochs.get(chatId) ?? 0) + 1);
@@ -2028,7 +1807,8 @@ export function createChatStore(
               const attachmentBinding = optimisticSendBindings.get(chatId);
               const attachmentSource =
                 event.message.role === 'user' &&
-                event.message.attachments === undefined
+                (event.message.attachments === undefined ||
+                  attachmentBinding?.userMessageId === event.message.messageId)
                   ? prev.messages.find(
                       (candidate) =>
                         candidate.messageId === event.message.messageId ||
@@ -2082,10 +1862,6 @@ export function createChatStore(
                 (!isTurnTimerFrame(message) ||
                   owner === undefined ||
                   turnTimerUserMessageId(message) === owner.turnUserMessageId);
-              // Same clientRequestId = same user message: when a late echo arrives
-              // after the canonical row already hydrated (under the server uuid),
-              // keep that authoritative row instead of adding a second copy. The
-              // canonical data and id survive so future refetches keep matching it.
               const requestDuplicateIndex =
                 message.role === 'user' &&
                 !isOptimisticMessage(message) &&
@@ -2109,13 +1885,7 @@ export function createChatStore(
                       requestDuplicateIndex,
                     )
                   : upsertMessage(prev.messages, message, existingMessageIndex);
-              // An authoritative frame supersedes any matching optimistic echo.
               if (isAuthoritative && message.role === 'user') {
-                // Identity-bound reconcile first (bindOptimisticSend): the frame
-                // carrying the bound `userMessageId` removes the bound optimistic
-                // row regardless of the text-skew window, consuming the binding.
-                // The owner rebinding below then observes the removal exactly as
-                // it does for a text-skew reconcile.
                 const binding = optimisticSendBindings.get(chatId);
                 const consumesBinding =
                   binding !== undefined &&
@@ -2130,10 +1900,6 @@ export function createChatStore(
                       !isOptimisticMessage(candidate),
                   );
                 } else {
-                  // Text-skew fallback ONLY for frames that did not consume an
-                  // identity binding: a bound echo has exactly one optimistic
-                  // counterpart, and letting it also text-match would collapse a
-                  // genuinely repeated identical send into it.
                   messages = reconcileOptimistic(messages, message);
                 }
                 const reconciledOwnedOptimistic =
@@ -2171,9 +1937,6 @@ export function createChatStore(
               ) {
                 removeOptimisticOwner(chatId);
               }
-              // Reuse the previous route object when the scope/ids are unchanged so
-              // `thread.route` keeps referential identity across the streaming
-              // frames of a turn (a downstream `React.memo` can then skip on it).
               const nextRoute: ChatRoute = {
                 scope: event.scope,
                 workspaceLocalId: event.workspaceLocalId,
@@ -2213,29 +1976,10 @@ export function createChatStore(
             (state) => {
               const prev = state.threads[chatId] ?? emptyThread(chatId);
               const optimistic = makeOptimisticUserMessage({ chatId, ...args });
-              // Raise the working indicator at send time. The authoritative
-              // `turn_timer` streaming frame only arrives after the full host
-              // round trip (send command → desktop turn start → relay), and until
-              // then the transcript showed no progress and the composer offered
-              // Send instead of Stop — so follow-up sends silently queued behind
-              // an invisible active turn. Terminal timer frames (or a failed
-              // assistant frame) lower/replace this exactly as they do for an
-              // authoritative raise.
-              //
-              // The inserted optimistic ID owns this temporary raise until a
-              // post-baseline authoritative ingest/hydration takes over, or the
-              // matching pre-host send rejection rolls it back. Ownership uses a
-              // store-local arrival generation, never host/client timestamps.
               const raised: Pick<
                 ChatThreadState,
                 'status' | 'error' | 'turnActive'
               > = { status: 'streaming', error: null, turnActive: true };
-              // Late-echo guard: if the authoritative frame already arrived (server
-              // faster than the UI), inserting the echo now would strand it — its
-              // reconciliation pass already ran against an empty optimistic set.
-              // The turn is in flight either way, so the indicator still raises.
-              // No `computeIncrementalTurnGroups` here: messages are unchanged on
-              // this path, so only the runtime status fields are patched.
               const lateEchoCandidates = withoutConsumedEchoes(
                 chatId,
                 prev.messages,
@@ -2291,14 +2035,9 @@ export function createChatStore(
         },
 
         bindOptimisticSend(chatId, args): void {
-          // Normalize exactly like `makeOptimisticUserMessage` so the binding
-          // always names the inserted row's id, whatever form the host passed.
           const optimisticLocalId = normalizeOptimisticLocalId(
             args.optimisticLocalId,
           );
-          // Latest binding per chat wins: a newer send's identity supersedes an
-          // unconsumed older one (whose echo, if it ever lands, still reconciles
-          // through the text-skew fallback or stays as authoritative history).
           putOptimisticBinding(chatId, {
             optimisticLocalId,
             userMessageId: args.userMessageId,
@@ -2308,9 +2047,6 @@ export function createChatStore(
 
         rollbackOptimisticSend(chatId, args): void {
           const optimisticLocalId = normalizeOptimisticLocalId(args.localId);
-          // The abandoned send's identity binding dies with it — a late echo of
-          // a rolled-back send must not delete a future send's optimistic row.
-          // Scoped to the exact localId so a newer send's binding survives.
           const binding = optimisticSendBindings.get(chatId);
           if (binding?.optimisticLocalId === optimisticLocalId) {
             removeOptimisticBinding(chatId);
@@ -2382,14 +2118,21 @@ export function createChatStore(
           }
           if (isRetained(targetChatId)) removeResidencyCandidate(targetChatId);
           else addReleasedMru(targetChatId);
-          // The send identity binding follows the thread (the App Advisor
-          // first-send adoption): the echo will arrive under the canonical chat
-          // id, so the binding must be waiting there. Latest-per-chat still
-          // wins if the target already carried one.
           const carriedBinding = optimisticSendBindings.get(sourceChatId);
           if (carriedBinding) {
             removeOptimisticBinding(sourceChatId);
             putOptimisticBinding(targetChatId, carriedBinding);
+          }
+          const carriedSends = earlierSends.get(sourceChatId);
+          if (carriedSends) {
+            earlierSends.delete(sourceChatId);
+            earlierSends.set(
+              targetChatId,
+              new Map([
+                ...(earlierSends.get(targetChatId) ?? []),
+                ...carriedSends,
+              ]),
+            );
           }
           const carriedConsumed = consumedBindingEchoes.get(sourceChatId);
           if (carriedConsumed?.length) {
@@ -2413,11 +2156,6 @@ export function createChatStore(
                   ? message
                   : { ...message, chatId: targetChatId },
               );
-              // Identify the bound echo FIRST: like ingest and hydrate, a
-              // consumed bound echo is excluded from every text-skew match in
-              // this merge — both the per-message reconcile and the owner
-              // fallback below — so it can never collapse a second same-text
-              // in-flight send during adoption.
               const binding = optimisticSendBindings.get(targetChatId);
               const boundEcho = binding
                 ? target.messages.find(
@@ -2430,7 +2168,18 @@ export function createChatStore(
               const targetConsumed = consumedEchoIdsFor(targetChatId);
               let messages = sourceMessages;
               for (const message of target.messages) {
-                messages = upsertMessage(messages, message);
+                const optimistic =
+                  message === boundEcho && binding
+                    ? sourceMessages.find(
+                        (row) => row.messageId === binding.optimisticLocalId,
+                      )
+                    : undefined;
+                messages = upsertMessage(
+                  messages,
+                  optimistic
+                    ? retainMessageMetadata(message, optimistic)
+                    : message,
+                );
                 if (
                   !isOptimisticMessage(message) &&
                   message !== boundEcho &&
@@ -2441,9 +2190,6 @@ export function createChatStore(
               }
               messages = orderMessages(messages);
 
-              // Identity-bound reconcile against frames the target already holds:
-              // when the canonical echo won the race and landed before adoption,
-              // the bound optimistic row is superseded here regardless of skew.
               if (binding && boundEcho) {
                 removeOptimisticBinding(targetChatId);
                 rememberConsumedEcho(targetChatId, boundEcho);
@@ -2575,7 +2321,6 @@ export function createChatStore(
                 seededSettingsChatIds[targetChatId] = true;
               }
               delete seededSettingsChatIds[sourceChatId];
-              // The source's settings move to the target, unsaved ones included.
               const settingsPersistFailedChatIds = {
                 ...(state.settingsPersistFailedChatIds ?? {}),
               };
@@ -2607,10 +2352,6 @@ export function createChatStore(
               [chatId]: true,
             },
           }));
-          // Restore path: apply persisted settings WITHOUT scheduling a persist —
-          // echoing freshly-read values back through `chat.persistTabSettings`
-          // would be a pointless round-trip (and on slow hosts could clobber a
-          // newer edit made between read and echo).
           patchThread(chatId, {
             planMode: settings.planMode,
             proposalMode: settings.proposalMode,
@@ -2700,6 +2441,7 @@ export function createChatStore(
     lastAuthoritativeArrivalAt.clear();
     optimisticRaiseOwners.clear();
     optimisticSendBindings.clear();
+    earlierSends.clear();
     consumedBindingEchoes.clear();
     transcriptOwners.clear();
     heldEchoes.clear();
@@ -2721,13 +2463,6 @@ export function createChatStore(
   return store;
 }
 
-/**
- * Selector hook for the shared chat store, bound to the ambient
- * {@link CanopyClient} from `CanopyClientProvider`.
- *
- * @example
- *   const thread = useChatStore((s) => s.threads[chatId]);
- */
 const chatStoreKey = Symbol('chat-store');
 
 export function useChatStoreApi(): ClientStore<ChatStoreState> {
@@ -2740,13 +2475,8 @@ export function useChatStore<TSelected>(
   return useChatStoreApi()(selector);
 }
 
-/**
- * Whether the enclosing chat view is shown. Hosts that keep hidden panes
- * mounted provide `false` for them, so those panes stop retaining threads.
- */
 export const ChatThreadVisibleContext = createContext(true);
 
-/** Retain one chat transcript while the calling component is mounted and shown. */
 export function useRetainChatThread(chatId: string | null | undefined): void {
   const store = useChatStoreApi();
   const visible = useContext(ChatThreadVisibleContext);
@@ -2756,14 +2486,12 @@ export function useRetainChatThread(chatId: string | null | undefined): void {
   }, [chatId, store, visible]);
 }
 
-/** Retain a stable set of chat transcripts while enabled and shown. */
 export function useRetainChatThreads(
   chatIds: readonly string[],
   enabled = true,
 ): void {
   const store = useChatStoreApi();
   const visible = useContext(ChatThreadVisibleContext);
-  // Chat ids never contain NUL, so the joined key round-trips the stable set.
   const chatIdsKey =
     enabled && visible
       ? Array.from(new Set(chatIds)).sort().join('\u0000')
@@ -2772,8 +2500,6 @@ export function useRetainChatThreads(
   useEffect(() => {
     const held = heldRef.current;
     const next = new Set(chatIdsKey === '' ? [] : chatIdsKey.split('\u0000'));
-    // Retain additions before releasing departures, so a set change never
-    // leaves a chat that is still shown unretained and evictable.
     for (const chatId of Array.from(next)) {
       if (!held.has(chatId))
         held.set(chatId, store.getState().retainThread(chatId));

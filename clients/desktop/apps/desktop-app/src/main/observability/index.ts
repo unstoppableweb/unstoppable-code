@@ -10,11 +10,6 @@ export function getObservabilityService(): ObservabilityService {
   return service;
 }
 
-/**
- * The service if something already created it, without creating one. For
- * best-effort diagnostics from modules that must not bring the service up
- * themselves (main creates it at startup).
- */
 export function peekObservabilityService(): ObservabilityService | null {
   return service;
 }

@@ -31,24 +31,14 @@ import {
 interface BranchDisplayMappingsProps {
   mappings: BranchDisplayMapping[];
   onSave: (mappings: BranchDisplayMapping[]) => void;
-  /**
-   * The stored rules could not be read, so `mappings` are not the person's.
-   * Every change saves the whole list: the section then takes none, and its
-   * first row says so.
-   */
   loadFailure?: SettingsRowFailure | null;
 }
 
-/** A rule saved without a name takes this one. */
 const DEFAULT_RULE_LABEL = 'Custom rule';
 
 function generateId(): string {
   return `custom-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
-
-// ---------------------------------------------------------------------------
-// Inline example adder
-// ---------------------------------------------------------------------------
 
 interface ExampleInputProps {
   onAdd: (value: string) => void;
@@ -92,10 +82,6 @@ function ExampleInput({ onAdd }: ExampleInputProps): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------------------------
-// One custom rule
-// ---------------------------------------------------------------------------
-
 interface CustomRuleRowProps {
   mapping: BranchDisplayMapping;
   onChange: (updated: BranchDisplayMapping) => void;
@@ -103,7 +89,6 @@ interface CustomRuleRowProps {
   onDelete: () => void;
 }
 
-/** The rule's matcher and result, as one quiet line under its name. */
 function RuleSummary({
   mapping,
 }: {
@@ -120,10 +105,6 @@ function RuleSummary({
   );
 }
 
-/**
- * One custom rule in the list: its name and pattern, its switch, an edit
- * button that opens the rule in a dialog, and remove.
- */
 function CustomRuleRow({
   mapping,
   onChange,
@@ -164,11 +145,6 @@ function CustomRuleRow({
   );
 }
 
-// ---------------------------------------------------------------------------
-// The rule dialog
-// ---------------------------------------------------------------------------
-
-/** The rule a dialog edits: a new one, or one already in the list. */
 interface EditedRule {
   readonly mapping: BranchDisplayMapping;
   readonly isNew: boolean;
@@ -180,12 +156,6 @@ interface RuleDialogProps {
   onClose: () => void;
 }
 
-/**
- * A custom rule's name, matcher, result, options and examples, in a dialog.
- * It edits a draft: nothing reaches the list until Add rule or Save, and
- * Cancel leaves the list as it was. The examples preview the draft as it is
- * typed. A rule needs a matcher that is a valid regular expression.
- */
 function RuleDialog({ edited, onSave, onClose }: RuleDialogProps): JSX.Element {
   const [mapping, setMapping] = useState(edited.mapping);
   const regexValid = mapping.matcher === '' || isValidRegex(mapping.matcher);
@@ -394,21 +364,6 @@ function RuleDialog({ edited, onSave, onClose }: RuleDialogProps): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------------------------
-// Main component
-// ---------------------------------------------------------------------------
-
-/**
- * Branch display names: the built-in rules as one quiet multi dropdown, then
- * the custom rules as a list with Add rule. A rule is added and edited in a
- * dialog; the list shows one row a rule.
- *
- * Order: the stored list keeps its order. Switching a built-in rule on or
- * off, and editing a custom rule, change the rule in place; a new rule goes
- * to the end, after the built-in rules, as it always has. So rules match in
- * the stored order, built-in rules first unless an earlier version of this
- * page dragged a custom rule above them.
- */
 export function BranchDisplayMappings({
   mappings,
   onSave,
@@ -416,9 +371,6 @@ export function BranchDisplayMappings({
 }: BranchDisplayMappingsProps): JSX.Element {
   const [localMappings, setLocalMappings] =
     useState<BranchDisplayMapping[]>(mappings);
-  // Settings keeps this page while another is shown, and reads the rules
-  // again when it comes back: a list the page read replaces the copy here. A
-  // change made here comes back as the same list, which changes nothing.
   const [adopted, setAdopted] = useState(mappings);
   if (adopted !== mappings) {
     setAdopted(mappings);
@@ -469,8 +421,6 @@ export function BranchDisplayMappings({
     [localMappings, update],
   );
 
-  // A new rule is a draft in the dialog: it joins the list, at the end, only
-  // once it is saved there.
   const handleAdd = useCallback((): void => {
     setEdited({
       isNew: true,
@@ -556,7 +506,6 @@ export function BranchDisplayMappings({
       </SettingsGroup>
       {edited === null ? null : (
         <RuleDialog
-          // A dialog holds one rule's draft.
           key={edited.mapping.id}
           edited={edited}
           onSave={handleSave}

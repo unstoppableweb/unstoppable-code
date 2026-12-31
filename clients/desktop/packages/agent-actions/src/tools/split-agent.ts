@@ -41,7 +41,6 @@ function splitAgentJsonSchema(description: string): AgentJsonSchema {
 export const START_SPLIT_AGENT_JSON_SCHEMA: AgentJsonSchema =
   splitAgentJsonSchema(PRIVATE_FOLLOW_UP_DESCRIPTION);
 
-/** The split-agent input schema, worded for how the host delivers follow-ups. */
 export function startSplitAgentJsonSchema(
   capabilities?: AgentActionDescriptionCapabilities,
 ): AgentJsonSchema {

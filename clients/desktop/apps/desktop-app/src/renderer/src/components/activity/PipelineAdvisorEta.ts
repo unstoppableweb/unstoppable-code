@@ -134,9 +134,6 @@ export function formatAdvisorReportEta(
   return 'ETA unknown';
 }
 
-/**
- * Render the compact ETA/status string for an advisor snapshot.
- */
 export function formatAdvisorEta(
   snapshot?: PipelineAdvisorSnapshot,
   pipelineStatus?: ExecutionSummary['status'],
@@ -220,10 +217,6 @@ export function formatAdvisorEtaForModal(
   return formatAdvisorReportEta(report, currentTimeMs);
 }
 
-/**
- * Returns true when the advisor's `lastError` has not been superseded by a
- * later successful report.
- */
 export function advisorErrorIsStale(
   snapshot: PipelineAdvisorSnapshot,
 ): boolean {

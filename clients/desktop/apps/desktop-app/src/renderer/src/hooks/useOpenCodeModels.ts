@@ -4,7 +4,6 @@ import { useModelCatalogStore } from '@/stores/modelCatalogStore';
 
 const EMPTY: OpenCodeModelEntry[] = [];
 
-/** The existing host catalog broadcast is the sole renderer model cache. */
 export function useOpenCodeModels(
   available: boolean,
   open: boolean,

@@ -45,7 +45,6 @@ export function withLegacyChatMessageCommand<Result>(
   );
 }
 
-/** The terminal prompt command fields `core.chat.message.send` carries. */
 const TERMINAL_PROMPT_WIRE_FIELDS: ReadonlySet<string> = new Set([
   'type',
   'chatId',
@@ -54,10 +53,6 @@ const TERMINAL_PROMPT_WIRE_FIELDS: ReadonlySet<string> = new Set([
   'text',
 ]);
 
-/**
- * CAN-9199 B2-A (S31b): the `chat.send_message` fields `core.chat.message.send`
- * carries; a standard send with anything else keeps main-only state.
- */
 const SEND_MESSAGE_WIRE_FIELDS: ReadonlySet<string> = new Set([
   'type',
   'chatId',
@@ -80,7 +75,6 @@ function isPortableChatMessage(
 ): boolean {
   const { command } = request;
   const wire = WIRE_FIELDS[command.type];
-  // Portal-origin commands keep their origin checks in process.
   return (
     request.origin !== 'portal' &&
     options === undefined &&
@@ -101,12 +95,6 @@ export function isPortableTerminalPrompt(
   );
 }
 
-/**
- * CAN-9199 S31a: what a daemon route needs from the legacy command this
- * instruction runs for, if any: whether it carries main-only state the wire
- * params drop (attachments, file references, pending system instructions,
- * input mode, watcher facts, execution options), and its admission release.
- */
 export function capturedLegacyChatMessageCommand():
   | {
       readonly carriesHostState: boolean;
@@ -125,16 +113,6 @@ export function capturedLegacyChatMessageCommand():
   };
 }
 
-/**
- * CAN-9909 SO-1: `agentSend` named by a `core.chat.message.send` caller.
- * Electron main forwards a routed send on its own proven peer, which holds
- * `core.chat.agentSend`, so a caller's facts are refused here, never relayed.
- */
-/**
- * CAN-9908: main's own send's facts (`hostSend`) named by a caller. Only
- * main's own trusted host send carries them (`daemon-host-send-trust.ts`);
- * any other caller's are refused here, never relayed on main's peer.
- */
 export function hostSendFromCaller(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
@@ -154,12 +132,6 @@ export function agentSendFromCaller(): CanopyOperationError {
   });
 }
 
-/**
- * The legacy command and host-only execution options captured for the
- * current chat message instruction, if a legacy entry point dispatched it.
- * A route that sends the instruction elsewhere reads them to keep the
- * remote-controller authorization the in-process port enforces.
- */
 export function currentLegacyChatMessageCommand():
   | {
       readonly request: ChatCommandEnvelope;
@@ -173,7 +145,6 @@ export function currentLegacyChatMessageCommand():
     : { request: context.request };
 }
 
-/** Main-only acceptance bookkeeping, carried beside the portable command. */
 export function agentSendAcceptanceReceipt(
   request: ChatSendMessageRequest,
   acceptance: AgentSendAcceptanceFacts,
@@ -207,12 +178,9 @@ export function reportAgentSendAccepted(
   const context = legacyRequest.getStore();
   if (!agentSendAcceptanceReceipt(request, acceptance) || !context) return;
   context.acceptance = acceptance;
-  // A bookkeeping callback cannot turn a durable acceptance into a failed send.
   try {
     context.executionOptions?.onAgentSendAccepted?.(acceptance);
-  } catch {
-    /* Acceptance remains durable. */
-  }
+  } catch {}
 }
 
 function requestScope(request: ChatCommandEnvelope): {
@@ -489,6 +457,13 @@ export function createCoreChatMessageAdapter(
         'Chat command id must match the idempotency key.',
       );
     }
+    if (
+      ('remoteActor' in params && params.remoteActor !== undefined) ||
+      ('releaseHold' in params && params.releaseHold !== undefined)
+    )
+      throw canopyInvalidArgumentError(
+        "A caller can't say who acts on a queued message.",
+      );
     const release = fingerprints.claim(
       {
         projectId: params.scope.workspaceId,
@@ -584,10 +559,7 @@ export function createCoreChatMessageAdapter(
   };
   const instructions: MessageHandlers = {
     'core.chat.message.send': (params, context) => {
-      // CAN-9909 SO-1: a caller never asserts an agent sender; Electron main's
-      // own send orchestration is the only source of those facts.
       if (params.agentSend !== undefined) throw agentSendFromCaller();
-      // A cloud send's accepted-turn revision (CAN-6092); desktop advertises none.
       if (params.revision !== undefined)
         throw new CanopyOperationError({
           kind: 'capability_unavailable',
@@ -598,15 +570,16 @@ export function createCoreChatMessageAdapter(
             resource: 'core.runtime.manifest.get',
           },
         });
-      // Desktop attachments and composer settings stay in the trusted
-      // in-process binding; refused rather than dropped (CAN-6092).
       const unsupported = (
         [
           'attachments',
           'model',
           'modelConfig',
           'fileReferences',
+          'hostAttachments',
+          'pendingSystemInstructionIds',
           'initiationSource',
+          'expectedTurnRunId',
         ] as const
       ).filter((field) => params[field] !== undefined);
       if (unsupported.length > 0)
@@ -616,15 +589,16 @@ export function createCoreChatMessageAdapter(
           details: { unsupported },
           retry: { kind: 'never' },
         });
+      const turnTimerMessageId = params.origin?.turnTimerMessageId;
       return invoke(
         'core.chat.message.send',
         params,
-        params.origin
+        turnTimerMessageId !== undefined
           ? {
               type: 'chat.commit_terminal_initial_prompt',
               chatId: params.chatId,
               userMessageId: params.messageId,
-              turnTimerMessageId: params.origin.turnTimerMessageId,
+              turnTimerMessageId,
               text: params.text,
             }
           : {
@@ -665,8 +639,6 @@ export function createCoreChatMessageAdapter(
         context,
       ),
     'core.chat.queue.entry.update': (params, context) => {
-      // A cloud hold rides an edit only on the web core (CAN-6106); the
-      // desktop's own lock is the separate `lock` mutation.
       if (
         params.mutation.kind === 'edit' &&
         params.mutation.acquisitionId !== undefined
@@ -680,9 +652,6 @@ export function createCoreChatMessageAdapter(
           },
           retry: { kind: 'never' },
         });
-      // The window's own edit sets its attachments from the captured legacy
-      // command; a core caller's host paths are refused, never dropped
-      // (CAN-9199 S29a). Only the daemon route's trusted binding sends them.
       if (
         params.mutation.kind === 'edit' &&
         params.mutation.attachments !== undefined
@@ -696,6 +665,19 @@ export function createCoreChatMessageAdapter(
           },
           retry: { kind: 'never' },
         });
+      if (
+        params.mutation.kind === 'edit' &&
+        params.mutation.billing !== undefined
+      )
+        throw new CanopyOperationError({
+          kind: 'capability_unavailable',
+          message: 'Billing on a queued edit is not available on this core.',
+          details: {
+            reason: 'unserved',
+            unsupported: ['mutation.billing'],
+          },
+          retry: { kind: 'never' },
+        });
       return invoke(
         'core.chat.queue.entry.update',
         params,
@@ -704,8 +686,6 @@ export function createCoreChatMessageAdapter(
       );
     },
     'core.chat.queue.entry.force': (params, context) => {
-      // A cloud Send now's interrupt and kept settings, the web core's
-      // revision 2 (CAN-6924); desktop advertises none.
       const unserved = (
         ['revision', 'interruptTurnId', 'settings'] as const
       ).filter((field) => params[field] !== undefined);

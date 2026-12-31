@@ -21,9 +21,7 @@ import {
   type TerminalHostTerminal,
 } from './protocol';
 
-/** A launched terminal host, as the execution host port reports it. */
 export interface TerminalHostProcess {
-  /** Why the host never started, set before its `exit` (CAN-7113). */
   readonly startFailure?: SpawnFailureDetails | undefined;
   postMessage(message: TerminalHostInputMessage): void;
   kill(): boolean;
@@ -37,37 +35,16 @@ export interface TerminalHostAttachmentSink {
 }
 
 export interface TerminalHostSupervisorOptions {
-  /** Starts a new terminal host process. */
   readonly launch: () => TerminalHostProcess;
-  /** Bounds every request but `release` and `stop`; a host past it is stopped. */
   readonly requestTimeoutMs?: number;
-  /**
-   * How long a host with no terminals, attachments or requests stays up
-   * before it stops; the next request starts another. Default 5 s.
-   */
   readonly idleStopMs?: number;
-  /**
-   * Records ownership of a terminal's PTY process group as soon as its PID is
-   * known, adopting spawn-time `(pid, startTime)` members when provided so
-   * fallback signaling can verify process identity even after leader exit.
-   */
   readonly ownProcessGroup?: (
     pid: number,
     members?: ReadonlyArray<readonly [number, string]>,
   ) => void;
-  /**
-   * Releases ownership of a terminal's PTY process group once confirmed gone
-   * without fallback signaling.
-   */
   readonly releaseProcessGroup?: (pid: number) => void;
-  /**
-   * Ends a terminal's PTY process group that outlived its host. Each PTY is
-   * its own session, so ending the host's tree does not reach it.
-   */
   readonly killProcessGroup?: (pid: number) => void;
-  /** Host platform (`'win32'` retires the host on cancelled-create release). */
   readonly platform?: NodeJS.Platform;
-  /** Observes each host that ended, with the terminals it took with it. */
   readonly onHostExit?: (report: {
     readonly code: number;
     readonly lost: readonly string[];
@@ -75,11 +52,9 @@ export interface TerminalHostSupervisorOptions {
   }) => void;
 }
 
-/** A host request that failed, typed by the host or by its supervisor. */
 export class TerminalHostRequestError extends Error {
   public constructor(
     public readonly error: TerminalHostError,
-    /** The host's spawn failure, when it never started (CAN-7113). */
     public readonly startFailure?: SpawnFailureDetails,
   ) {
     super(error.message);
@@ -87,7 +62,6 @@ export class TerminalHostRequestError extends Error {
   }
 }
 
-/** A request its caller aborted before the host answered it. */
 const abortedRequest = (): TerminalHostRequestError =>
   new TerminalHostRequestError({
     code: 'unavailable',
@@ -108,10 +82,8 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const IDLE_STOP_MS = 5_000;
 const MAX_EARLY_EXITS = 64;
 const MAX_RECENT_EXITS = 256;
-// Matches DEFAULT_MAX_LIVE_TERMINALS so timed-out creates never evict PIDs.
 const MAX_ADMITTED_CREATES = 128;
 const CANCELLED_RELEASE_RETRY_DELAYS_MS = [50, 150] as const;
-// `release` drains a process tree for up to 5 s; `stop` waits 3 s for exits.
 const SLOW_REQUEST_TIMEOUT_MS = 30_000;
 
 interface Pending {
@@ -119,18 +91,15 @@ interface Pending {
   reject(error: Error): void;
   timer: ReturnType<typeof setTimeout>;
   readonly terminalId?: string;
-  /** A recreate restore that can still register a replacement lifetime. */
   readonly recreate?: true;
 }
 
-/** A PTY exit; the host's own exits confirm their final output offset. */
 type RetainedExit = TerminalHostExit & { outputOffset?: number };
 
 interface AttachmentRoute {
   readonly terminalId: string;
   lifetimeId: number;
   awaitingReply: boolean;
-  /** At most one exit held until the attach reply supplies its lifetime. */
   pendingExit?: { lifetimeId: number; exit: RetainedExit };
   readonly sink: TerminalHostAttachmentSink;
   offset: number;
@@ -139,36 +108,22 @@ interface AttachmentRoute {
 interface LiveHost {
   readonly process: TerminalHostProcess;
   readonly pending: Map<number, Pending>;
-  /** Each live terminal's PTY pid, kept so a host fault cannot orphan it. */
   readonly terminals: Map<string, number | null>;
   readonly lifetimes: Map<string, number>;
-  /** Local authority handles never cross the host's structured-clone channel. */
   readonly registrations: Map<string, TerminalRecordRegistration>;
   readonly acknowledgedExitSignals: Map<string, string>;
-  /**
-   * Exits that arrived with, or before, the response that registers their
-   * terminal: announced once it is registered, never as a live terminal.
-   */
   readonly early: Map<string, TerminalHostEvent>;
-  /** Reports received before create/restore installs its attribution. */
   readonly earlyReports: Map<string, TerminalHostReport[]>;
   openings: number;
-  /** Counts exits; each terminal's latest is kept, so a reply can tell. */
   exitCount: number;
   readonly exits: Map<string, number>;
   readonly attachments: Map<string, AttachmentRoute>;
-  /** Final exits retained only while that lifetime has open attachments. */
   readonly attachmentExits: Map<string, RetainedExit>;
   readonly ownedPids: Map<string, number | null>;
-  /** Lifetimes cancelled during create and hidden/suppressed until drained or host exit. */
   readonly cancelledLifetimes: Set<string>;
-  /** Bounded retry timers for failed cancelled-create releases. */
   readonly cleanupTimers: Set<ReturnType<typeof setTimeout>>;
-  /** PIDs declared to `ownProcessGroup` on this host. */
   readonly declaredPids: Set<number>;
-  /** PIDs currently handed to `killProcessGroup` on this host. */
   readonly signaledPids: Set<number>;
-  /** Lifetimes (`id\0lifetime`) already signaled on this host (single-signal per lifetime). */
   readonly signaledKeys: Set<string>;
   inFlightCreates: number;
   readonly releasing: Map<
@@ -227,18 +182,6 @@ function hostTerminal(value: unknown): TerminalHostTerminal {
   return value;
 }
 
-/**
- * Supervises the terminal host process (CAN-5088): starts it on first use,
- * routes requests, attachment items and events, and restarts it on the next
- * request after it ends. A host that ends under its terminals reports each of
- * them lost: an `exit` event precedes each open attachment's exit item and
- * completion, so no client waits on output that will never come. That item
- * carries the PTY's known exit, else its acknowledged exit reason, else
- * {@link WORKER_TERMINAL_LOST_SIGNAL}. It is truncated unless the host's own
- * exit confirmed that the attachment received every byte. These lost exits
- * carry no output offset: the host's final offset is unknown. A lost
- * terminal is gone from this worker; restoring it recreates it.
- */
 export class TerminalHostSupervisor {
   private host: LiveHost | null = null;
   private readonly retiring = new Set<LiveHost>();
@@ -267,15 +210,10 @@ export class TerminalHostSupervisor {
     this.platform = options.platform;
   }
 
-  /** Whether a terminal is live in the current host. */
   public isLive(terminalId: string): boolean {
     return this.host?.terminals.has(terminalId) ?? false;
   }
 
-  /**
-   * Exits to record before shutdown fences an unconfirmed host drain. The
-   * host never confirmed them, so they carry no output offset.
-   */
   public pendingRecordExits(): ReadonlyArray<{
     registration: TerminalRecordRegistration;
     exitCode: number | null;
@@ -302,10 +240,6 @@ export class TerminalHostSupervisor {
     };
   }
 
-  /**
-   * Observes the host's output reports (CAN-7051), in the order the host
-   * sent them; a terminal's bytes precede its `exit` event.
-   */
   public onReport(
     listener: (
       report: TerminalHostReport,
@@ -318,7 +252,6 @@ export class TerminalHostSupervisor {
     };
   }
 
-  /** `initialize` records the terminal before held reports and exits arrive. */
   public async create(
     launch: TerminalHostLaunch,
     cols: number,
@@ -440,8 +373,6 @@ export class TerminalHostSupervisor {
   ): Promise<never> {
     const id = terminal.session.id;
     const lost = 'The terminal host stopped before confirming release.';
-    // Check host.exited before claiming PID ownership so a continuation after
-    // ended() never re-owns a PID whose verified SIGKILL is already pending.
     if (host.exited) throw failedRequest(lost);
     const key = this.claimCancelledCreate(host, terminal);
     if (this.host !== host || this.retiring.has(host)) {
@@ -470,19 +401,12 @@ export class TerminalHostSupervisor {
       throw failedRequest(`Failed to release cancelled terminal: ${msg}`);
     }
     if (released === true) {
-      // On Windows, reparented descendants can survive taskkill /t inside the
-      // host Job Object; retain cancellation ownership and retire the host.
       if (this.platform === 'win32' && !host.exited) this.retireHost(host);
-      // On POSIX, release drains the leader's process group, not escaped
-      // descendant groups; reserve 'unavailable' strictly for confirmed no-spawn.
       throw failedRequest(
         'Cancelled terminal spawned before cancel; drain completed.',
       );
     }
     if (host.exited || this.retiring.has(host)) throw failedRequest(lost);
-    // Leader exited before drainOwned ran: keep cancellation ownership/filter
-    // until host exit and retire the host (required on Windows for Job Object
-    // teardown and on POSIX when verified group proof cannot confirm drain).
     this.reapLifetime(
       host,
       key,
@@ -508,7 +432,6 @@ export class TerminalHostSupervisor {
       return;
     const delay = CANCELLED_RELEASE_RETRY_DELAYS_MS[attempt];
     if (delay === undefined) {
-      // Keep discovery filter and PID ownership until host exit; detach host now.
       this.reapLifetime(
         host,
         key,
@@ -610,7 +533,6 @@ export class TerminalHostSupervisor {
     h.process.kill();
   }
 
-  /** `initialize` records a recreation before held reports and exits arrive. */
   public async restore(
     request: Extract<TerminalHostRequest, { op: 'restore' }>,
     initialize?: (
@@ -655,11 +577,9 @@ export class TerminalHostSupervisor {
 
   private finishOpening(host: LiveHost): void {
     host.openings -= 1;
-    // Only reports belonging to unresolved creates/restores can still be used.
     if (host.openings === 0) {
       host.earlyReports.clear();
       this.pruneEarlyExits(host);
-      // No unresolved reply can still compare an exited lifetime.
       for (const id of host.lifetimes.keys()) {
         if (!host.terminals.has(id)) host.lifetimes.delete(id);
       }
@@ -678,7 +598,6 @@ export class TerminalHostSupervisor {
   }
 
   private pruneEarlyExits(host: LiveHost): void {
-    // An unresolved opening may still need any of these exits after its bytes.
     if (host.openings > 0) return;
     for (const id of host.early.keys()) {
       if (host.early.size <= MAX_EARLY_EXITS) break;
@@ -686,10 +605,6 @@ export class TerminalHostSupervisor {
     }
   }
 
-  /**
-   * Tracks a terminal its reply returned, unless it exited since the
-   * request was sent (`since`, the host's exit count then).
-   */
   private register(
     host: LiveHost,
     terminal: TerminalHostTerminal,
@@ -699,19 +614,15 @@ export class TerminalHostSupervisor {
     const id = terminal.session.id;
     const lifetime = terminal.lifetimeId ?? 0;
     const key = `${id}\u0000${lifetime}`;
-    // A retiring host keeps tracking what it answered until the PTY's or the
-    // host's exit, detached from public liveness; it keeps the PGID claim.
     const lost = host.exited;
     if (!lost && this.host === host && !host.releasing.has(key))
       host.ownedPids.delete(key);
-    // A later restore's reply can resolve first; never re-attribute backwards.
     if ((host.lifetimes.get(id) ?? 0) > lifetime) return;
     const same = host.lifetimes.get(id) === lifetime;
     const alreadyLive = !host.exited && same && host.terminals.has(id);
     const alreadyExited = same && !host.terminals.has(id);
     host.lifetimes.set(id, lifetime);
     const exit = host.early.get(key);
-    // Pending replies retain known exits, not permission to announce them twice.
     if (
       alreadyExited ||
       (!exit && !lost && (host.exits.get(key) ?? 0) > since)
@@ -725,7 +636,6 @@ export class TerminalHostSupervisor {
     if (!exit && !lost) host.terminals.set(id, terminal.pid);
     else if (!lost && !this.retiring.has(host))
       this.releasePidIfUnused(host, terminal.pid);
-    // No observer sees these bytes until the caller has installed attribution.
     const registration = initialize?.();
     if (
       registration !== undefined &&
@@ -736,11 +646,7 @@ export class TerminalHostSupervisor {
     host.earlyReports.delete(key);
     for (const report of reports) this.report(host, report);
     if (!exit && (!lost || alreadyLive)) return;
-    // An initializer already recorded it: its exit must precede a subsequent
-    // recreation of this id, not arrive later and exit the new lifetime.
-    // Callers without one retain the after-response announcement contract.
     host.early.delete(key);
-    // Without the host's own exit, its final output offset is unknown.
     const ended: TerminalHostEvent = exit ?? {
       type: 'exit',
       terminalId: id,
@@ -753,10 +659,6 @@ export class TerminalHostSupervisor {
     this.scheduleIdleStop(host);
   }
 
-  /**
-   * An abort answers the caller at once; input already posted still reaches
-   * the terminal, as it would from a caller that stopped waiting.
-   */
   public async write(
     terminalId: string,
     data: string,
@@ -782,7 +684,6 @@ export class TerminalHostSupervisor {
     );
   }
 
-  /** `signal` is the exit reason the terminal reports (CAN-7051). */
   public async kill(
     terminalId: string,
     signal?: string,
@@ -796,11 +697,6 @@ export class TerminalHostSupervisor {
     );
   }
 
-  /**
-   * Stops the terminal's process tree and waits until it is gone. `abort`
-   * refuses a release not yet sent; once sent it finishes, so its exit reason
-   * is always recorded.
-   */
   public async release(
     terminalId: string,
     signal?: string,
@@ -809,8 +705,6 @@ export class TerminalHostSupervisor {
     const host = this.host;
     const retired = [...this.retiring].some((h) => this.owns(h, terminalId));
     const pre = `${terminalId}\u0000`;
-    // An unconfirmed lifetime settles only once no retiring host still
-    // claims its group; another lifetime's `true` never masks it.
     const settle = (rs: boolean[]): boolean => {
       if (
         !rs.every(Boolean) &&
@@ -835,7 +729,6 @@ export class TerminalHostSupervisor {
         code: 'unavailable',
         message: 'The terminal host is shutting down.',
       });
-    // A pending recreate can register a replacement no joined drain covers.
     if (
       !retired &&
       host &&
@@ -892,10 +785,6 @@ export class TerminalHostSupervisor {
       : [];
   }
 
-  /**
-   * Opens an attachment in the current host. Items and the end arrive on
-   * `sink`, in order; a host that ends delivers a lost exit item first.
-   */
   public async attach(
     request: {
       terminalId: string;
@@ -924,7 +813,6 @@ export class TerminalHostSupervisor {
     }
   }
 
-  /** Returns credit for every item delivered up to `offset`. */
   public acknowledge(attachmentId: string, offset: number): void {
     const host = this.host;
     if (!host?.attachments.has(attachmentId)) return;
@@ -933,18 +821,12 @@ export class TerminalHostSupervisor {
     );
   }
 
-  /** Ends one attachment; its terminal and other attachments are unaffected. */
   public detach(attachmentId: string): void {
     const host = this.host;
     if (!host?.attachments.has(attachmentId)) return;
     this.request({ op: 'detach', attachmentId }, host).catch(() => undefined);
   }
 
-  /**
-   * Kills every terminal, waits for their exits, then stops the host. Later
-   * requests are refused. Aborting ends the stop request and its exit wait;
-   * the host is still killed, but its drain is then unconfirmed.
-   */
   public async stop(signal?: AbortSignal): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
@@ -959,10 +841,7 @@ export class TerminalHostSupervisor {
     try {
       if (host && !host.exited)
         await this.send({ op: 'stop' }, host, SLOW_REQUEST_TIMEOUT_MS, signal);
-    } catch {
-      // The host is stopped below whatever it answered.
-    }
-    // Retired first, so a PTY exit its kept output delivers keeps its claim.
+    } catch {}
     for (const h of hosts) if (!h.exited) this.retireHost(h);
     if (signal?.aborted) return;
     await new Promise<void>((resolve) => {
@@ -1090,13 +969,9 @@ export class TerminalHostSupervisor {
           signal?.removeEventListener('abort', onAbort);
           try {
             host.process.postMessage({ kind: 'cancel', id });
-          } catch {
-            // Host already closed; exit handler or timeout fails closed.
-          }
+          } catch {}
           return;
         }
-        // The caller is answered now, but the request stays pending, so its
-        // timeout still ends a host that stopped answering.
         signal?.removeEventListener('abort', onAbort);
         reject(abortedRequest());
       };
@@ -1112,7 +987,6 @@ export class TerminalHostSupervisor {
                 message: 'The terminal host did not answer.',
               }),
         );
-        // A host that stops answering is faulted: end it, and its terminals.
         this.retireHost(host);
       }, timeoutMs);
       if (request.op === 'create') host.inFlightCreates += 1;
@@ -1127,7 +1001,6 @@ export class TerminalHostSupervisor {
             const route = host.attachments.get(request.attachmentId);
             if (route && value.session.id === route.terminalId) {
               const previousKey = `${route.terminalId}\u0000${route.lifetimeId}`;
-              // Bind before another message can end the host in this turn.
               route.lifetimeId = value.lifetimeId ?? 0;
               route.awaitingReply = false;
               const pendingExit = route.pendingExit;
@@ -1161,7 +1034,6 @@ export class TerminalHostSupervisor {
             resolve(filtered);
             return;
           }
-          // Capture the acknowledgement before another message can end the host.
           this.acknowledgeExitSignal(host, request, value, lifetime);
           if (releaseKey) this.finishRelease(host, releaseKey, value === true);
           if (
@@ -1211,7 +1083,6 @@ export class TerminalHostSupervisor {
       signal?.addEventListener('abort', onAbort, { once: true });
       if (signal?.aborted) {
         onAbort();
-        // Never sent, so no reply re-arms the idle stop cleared above.
         this.scheduleIdleStop(host);
         return;
       }
@@ -1246,7 +1117,6 @@ export class TerminalHostSupervisor {
         return;
       lifetime = value.lifetimeId ?? 0;
       const currentLifetime = host.lifetimes.get(request.terminalId);
-      // A kill can be acknowledged before create/restore installs its reply.
       if (currentLifetime !== undefined && currentLifetime > lifetime) return;
       if (
         host.openings === 0 &&
@@ -1264,7 +1134,6 @@ export class TerminalHostSupervisor {
       return;
     const key = `${request.terminalId}\u0000${lifetime}`;
     const current = host.acknowledgedExitSignals.get(key) ?? null;
-    // Ranked as the engine ranks a kill's and a release's reasons.
     if (request.op === 'kill') {
       if (
         request.signal &&
@@ -1294,10 +1163,6 @@ export class TerminalHostSupervisor {
     this.scheduleIdleStop(host);
   }
 
-  /**
-   * Stops a host that holds nothing: no terminal, attachment or request. It
-   * leaves the current slot first, so a request meanwhile starts another.
-   */
   private scheduleIdleStop(host: LiveHost): void {
     if (
       host.exited ||
@@ -1403,7 +1268,6 @@ export class TerminalHostSupervisor {
         if (event.type === 'exit') {
           livePid = host.terminals.get(event.terminalId);
           this.retainAttachmentExit(host, event.terminalId, lifetime, event);
-          // A resolved opening can register after the last attachment drains.
           if (host.openings > 0) host.early.set(key, event);
           host.exitCount += 1;
           host.exits.delete(key);
@@ -1419,7 +1283,6 @@ export class TerminalHostSupervisor {
             !host.terminals.delete(event.terminalId))
         ) {
           host.early.set(key, event);
-          // Exits of terminals no request registers are kept briefly only.
           this.pruneEarlyExits(host);
           return;
         }
@@ -1483,7 +1346,6 @@ export class TerminalHostSupervisor {
     host.cancelledLifetimes.clear();
     host.releasing.clear();
     host.timedOutOpenings.clear();
-    // No output offset: the host never confirmed these lifetimes' final output.
     for (const terminalId of lost)
       this.emit(host, {
         type: 'exit',
@@ -1504,7 +1366,6 @@ export class TerminalHostSupervisor {
           fromOffset: route.offset,
           toOffset: route.offset,
           data: new Uint8Array(0),
-          // Only the host's own exit can confirm that no output was lost.
           truncatedBefore:
             confirmedOffset === undefined || confirmedOffset > route.offset,
           exit: exits.get(key) ?? this.exitFor(host, key),
@@ -1515,7 +1376,6 @@ export class TerminalHostSupervisor {
     }
     host.attachments.clear();
     host.attachmentExits.clear();
-    // Already-resolved create/restore replies still need their lifetime's reason.
     if (host.openings === 0) host.acknowledgedExitSignals.clear();
     this.options.onHostExit?.({ code, lost, expected: this.stopped });
   }

@@ -8,7 +8,6 @@ import {
 import { useProjectsStore } from '@/stores/projectsStore';
 import { switchContextForWorkspace } from '@/lib/contextScope';
 
-/** Native projection/navigation stays in the desktop host. Never creates work. */
 export function DesktopOrgSharedMultiRepoSetup({
   onOpenDestination,
   ...props
@@ -40,18 +39,12 @@ export function DesktopOrgSharedMultiRepoSetup({
   );
 }
 
-/**
- * What an update of these sources must do: `legacy` updates in place, `shared`
- * needs a new shared project, `pending` is still being read, and `unavailable`
- * could not be read. Only `legacy` authorizes the mutating path.
- */
 export type SharedMultiRepoRouting =
   | 'legacy'
   | 'shared'
   | 'pending'
   | 'unavailable';
 
-/** Unknown organization visibility never authorizes the legacy mutating path. */
 // eslint-disable-next-line react-refresh/only-export-components -- The hook and view share the same host boundary.
 export function useSharedMultiRepoRouting(
   workspaceIds: readonly string[],
@@ -107,10 +100,8 @@ export function useSharedMultiRepoRouting(
       });
     return (): void => {
       current = false;
-      // Reset from the cleanup so returning to these owners reads them afresh.
       setClassified(null);
     };
-    // The serialized owner identities own this read; unrelated worktree updates do not.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, key]);
   if (sources.some((source) => source === undefined)) return 'unavailable';

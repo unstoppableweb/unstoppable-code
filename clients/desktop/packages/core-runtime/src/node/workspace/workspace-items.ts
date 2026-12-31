@@ -38,68 +38,31 @@ import {
   type CoreWorkspaceItemScope,
 } from './workspace-item-ids';
 
-/*
- * `core.workspace.item.*` on one handler set that routes by kind. CAN-4105
- * serves `attachment` and the import; CAN-4152 adds `note` and `prompt`
- * providers (and the upsert/delete instructions) to the same router, with no
- * change to the get or list contract.
- */
+export type CoreWorkspaceItemScopeClass = 'code' | 'workEntry' | 'viewer';
 
-/** How the host classifies a scope's workspace; shared by every kind. */
-export type CoreWorkspaceItemScopeClass =
-  /** A single- or multi-repository workspace. */
-  | 'code'
-  /** A Cowork or App Advisor workspace. */
-  | 'workEntry'
-  /** The read-only shared-container viewer. */
-  | 'viewer';
-
-/** Host port that resolves and validates scopes for every item kind. */
 export interface CoreWorkspaceItemScopeHost {
-  /** Validates the scope's IDs (throwing) and classifies its workspace. */
   classify(scope: CoreWorkspaceItemScope): CoreWorkspaceItemScopeClass;
-  /** Whether a classify error rejected an ID. */
   isInvalidScope(error: unknown): boolean;
 }
 
-/** An admitted scope: its IDs fit and the host accepted them. */
 export interface CoreWorkspaceItemAdmittedScope extends CoreWorkspaceItemScope {
   readonly scopeClass: CoreWorkspaceItemScopeClass;
 }
 
-/** The read side of one item kind, behind the shared scope admission. */
 export interface CoreWorkspaceItemProvider {
-  /**
-   * The store the scope keeps this kind in, or null when the scope holds
-   * none. Stable per store, so it can key locks.
-   */
   storeKey(scope: CoreWorkspaceItemAdmittedScope): string | null;
-  /**
-   * Prepare a read listing, resolving canonical workspace ID before store
-   * access. `generation`, when set, names the workspace instance; list
-   * cursors bind to it.
-   */
   prepareRead?: (scope: CoreWorkspaceItemAdmittedScope) => Promise<{
     readonly workspaceId: string;
     readonly generation?: string;
     readonly read: () => Promise<readonly CoreWorkspaceItem[]>;
   }>;
-  /** Every item of the kind in the scope, in its listing order. */
   list(
     scope: CoreWorkspaceItemAdmittedScope,
   ): Promise<readonly CoreWorkspaceItem[]>;
-  /** The item a decoded ID names, or null when it does not exist. */
   get(
     ref: CoreWorkspaceItemRef,
     scope: CoreWorkspaceItemAdmittedScope,
   ): Promise<CoreWorkspaceItem | null>;
-  /**
-   * Create (`ref` null) or update an item at `expectedRevision`, returning it
-   * as read back. Kinds without it answer `kindUnavailable` to `upsert`.
-   * A call aborted before its write starts throws `cancelled`, writing nothing.
-   * Once the write lands it calls `commit` with a read-back that writes
-   * nothing, so a same-key repeat never writes twice.
-   */
   upsert?(
     scope: CoreWorkspaceItemAdmittedScope,
     ref: CoreWorkspaceItemRef | null,
@@ -108,10 +71,6 @@ export interface CoreWorkspaceItemProvider {
     signal: AbortSignal,
     commit: CoreWorkspaceItemReplayCommit<CoreWorkspaceItem>,
   ): Promise<CoreWorkspaceItem>;
-  /**
-   * Delete an item at `expectedRevision`; kinds without it answer
-   * `kindUnavailable`. Aborts as `upsert` does.
-   */
   delete?(
     ref: CoreWorkspaceItemRef,
     scope: CoreWorkspaceItemAdmittedScope,
@@ -121,18 +80,15 @@ export interface CoreWorkspaceItemProvider {
   supportsDelete?(scope: CoreWorkspaceItemScope): boolean;
 }
 
-/** The written fields of a text item `upsert`. */
 export interface CoreWorkspaceItemWrite {
   readonly title: string;
   readonly content: string;
   readonly originWorktreeId: string | null;
 }
 
-/** One top-level file of an attachments store, as its host lists it. */
 export interface CoreWorkspaceAttachmentEntry {
   readonly name: string;
   readonly sizeBytes: number;
-  /** RFC 3339; the file's creation time. */
   readonly createdAt: string;
 }
 
@@ -149,28 +105,12 @@ export type CoreWorkspaceAttachmentImportSource =
       readonly bytes: Uint8Array;
     };
 
-/** Attachment host failures the core tells apart; anything else is by errno. */
 export type CoreWorkspaceAttachmentHostFailure =
   | 'unknownHandle'
   | 'filenameInvalid';
 
-/**
- * Host port for attachment stores. The host resolves each store from trusted
- * state and stays the writer; params never carry its paths.
- */
 export interface CoreWorkspaceAttachmentsHost {
-  /**
-   * When true, `worktreeId: null` scopes are passed through to `host.storeKey`
-   * even when synchronous `scopes.classify` returned `code` (used by the
-   * daemon host, which resolves Cowork vs code workspaces asynchronously from
-   * W5 records and `cowork-migration.json`).
-   */
   readonly supportsWorkspaceLevelAttachments?: boolean;
-  /**
-   * Prepare a read-side listing, resolving workspace-level scopes and
-   * canonical workspace ID. An exact-workspace store also names its
-   * `generation`, which the read re-checks after enumeration.
-   */
   prepareRead?: (
     scope: CoreWorkspaceItemAdmittedScope,
     exactOnly?: boolean,
@@ -180,25 +120,16 @@ export interface CoreWorkspaceAttachmentsHost {
     readonly generation?: string;
     readonly read: () => Promise<readonly CoreWorkspaceAttachmentEntry[]>;
   }>;
-  /** An opaque key for the scope's store (the core decides when one exists). */
   storeKey(scope: CoreWorkspaceItemAdmittedScope): string | null;
-  /** The store's top-level files, newest first; a missing store is empty. */
   list(
     scope: CoreWorkspaceItemAdmittedScope,
   ): Promise<readonly CoreWorkspaceAttachmentEntry[]>;
-  /** Copy one source into the scope's store under a fresh unique name. */
   importSource(
     scope: CoreWorkspaceItemAdmittedScope,
     source: CoreWorkspaceAttachmentImportSource,
     signal?: AbortSignal,
   ): Promise<CoreWorkspaceAttachmentEntry>;
-  /** Delete one stored attachment by its exact file name. */
   delete?(scope: CoreWorkspaceItemAdmittedScope, name: string): Promise<void>;
-  /**
-   * Atomic lookup + revision check + delete under the host's own store lock.
-   * Returns `true` when deleted, `false` when genuinely absent (after verifying
-   * store/root integrity).
-   */
   deleteByRef?(
     ref: CoreWorkspaceItemRef,
     scope: CoreWorkspaceItemAdmittedScope,
@@ -206,12 +137,8 @@ export interface CoreWorkspaceAttachmentsHost {
     signal: AbortSignal,
   ): Promise<boolean>;
   classifyFailure(error: unknown): CoreWorkspaceAttachmentHostFailure | null;
-  /**
-   * Refuses an import the host's policy denies for the scope, before an
-   * idempotent replay answers, so a replayed result reaches only a caller a
-   * fresh import would serve. Absent, every admitted scope may import.
-   */
   authorizeImport?(scope: CoreWorkspaceItemScope): Promise<void>;
+  admitImport?(scope: CoreWorkspaceItemAdmittedScope): Promise<() => void>;
   supportsDelete?(scope: CoreWorkspaceItemScope): boolean;
   deleteEntry?(
     scope: CoreWorkspaceItemAdmittedScope,
@@ -222,14 +149,12 @@ export interface CoreWorkspaceAttachmentsHost {
 export interface CoreWorkspaceItemHandlerOptions {
   readonly scopes: CoreWorkspaceItemScopeHost;
   readonly attachments: CoreWorkspaceAttachmentsHost;
-  /** Providers for the other kinds (CAN-4152). */
   readonly providers?: Partial<
     Record<
       Exclude<CoreWorkspaceItemKind, 'attachment'>,
       CoreWorkspaceItemProvider
     >
   >;
-  /** Import keys replayed in memory; defaults to 256. */
   readonly replayLimit?: number;
 }
 
@@ -277,11 +202,6 @@ export function workspaceItemError(
   return new CanopyOperationError({ kind, code, message, retry: NEVER }, cause);
 }
 
-/**
- * Shared scope admission: the ID bound, the host's ID validation and the
- * viewer refusal (`scopeUnavailable` for reads, `readOnlyScope` for writes),
- * the same for every kind.
- */
 export function admitWorkspaceItemScope(
   scopes: CoreWorkspaceItemScopeHost,
   scope: CoreWorkspaceItemScope,
@@ -369,9 +289,7 @@ function attachmentItem(
     exactWorkspace: scope.exactWorkspace,
     generation: scope.generation,
   });
-  // Admission bounds the scope, and a listed file always has a name.
   if (itemId === null) throw new Error('Unaddressable attachment.');
-  // Attachments are write-once: one revision, created when last updated.
   return {
     itemId,
     workspaceId: scope.workspaceId,
@@ -396,12 +314,9 @@ export interface CoreWorkspaceAttachmentProvider extends CoreWorkspaceItemProvid
   ): Promise<CoreWorkspaceAttachmentEntry | null>;
 }
 
-/** The `attachment` provider over the host's stores. */
 export function createAttachmentItemProvider(
   host: CoreWorkspaceAttachmentsHost,
 ): CoreWorkspaceAttachmentProvider {
-  // A code workspace keeps attachments per worktree only unless the host
-  // resolves workspace-level Cowork scopes asynchronously.
   const storeKey = (scope: CoreWorkspaceItemAdmittedScope): string | null =>
     scope.worktreeId === null &&
     scope.scopeClass !== 'workEntry' &&
@@ -412,9 +327,6 @@ export function createAttachmentItemProvider(
     ref: CoreWorkspaceItemRef,
     scope: CoreWorkspaceItemAdmittedScope,
   ): Promise<CoreWorkspaceAttachmentEntry | null> => {
-    // FU-L6-S21A-6: an exact ID binds one workspace instance, which only a
-    // host's prepared read can verify; the legacy store lookup may follow a
-    // migration alias, so it names no item here.
     if (ref.exactWorkspace || storeKey(scope) === null) return null;
     const entries = await host.list(scope);
     return (
@@ -479,7 +391,6 @@ export function createAttachmentItemProvider(
     async get(ref, scope) {
       if (hostPrepareRead) {
         const res = await hostPrepareRead(scope, ref.exactWorkspace);
-        // FU-L6-S21A-5: an exact ID names only the instance it was listed from.
         if (
           ref.exactWorkspace &&
           (!res.exactWorkspace || res.generation !== ref.generation)
@@ -501,7 +412,6 @@ export function workspaceItemListCursorDigest(
   kinds: readonly CoreWorkspaceItemKind[],
 ): string {
   const bound: unknown[] = [scope.workspaceId, scope.worktreeId, kinds];
-  // A Cowork list binds its workspace instance too (FU-L6-S21A-5).
   if (scope.generation !== undefined) bound.push(scope.generation);
   return createHash('sha256')
     .update(JSON.stringify(bound))
@@ -574,8 +484,6 @@ function errnoCode(error: unknown): string | undefined {
   return typeof code === 'string' ? code : undefined;
 }
 
-// By errno; the copy reports source and target failures alike, so a
-// target-side EACCES also reads as an unreadable source.
 function sourceFailureCode(
   error: unknown,
   host: CoreWorkspaceAttachmentsHost,
@@ -588,7 +496,6 @@ function sourceFailureCode(
     case 'ENOENT':
     case 'ENOTDIR':
       return 'core.workspace.item.sourceNotFound';
-    // macOS copyfile reports a directory source as ENOTSUP.
     case 'EISDIR':
     case 'ENOTSUP':
       return 'core.workspace.item.sourceNotFile';
@@ -600,21 +507,11 @@ function sourceFailureCode(
   }
 }
 
-/**
- * Marks a keyed call's effect as landed. `finish` completes the call without
- * repeating the effect, for a same-key repeat after the call still failed.
- */
 export type CoreWorkspaceItemReplayCommit<Result> = (
   finish: () => Promise<Result>,
 ) => void;
 
 export interface CoreWorkspaceItemReplayCache<Result> {
-  /**
-   * Run a keyed instruction once per principal and key: a repeat with the
-   * same params returns the first result, other params fail with
-   * `conflict` / `idempotencyKeyReused`. A refused call frees its key; one
-   * that failed after `commit` keeps it, and a repeat runs only `finish`.
-   */
   run(
     context: Pick<CanopyHandlerContext, 'caller' | 'metadata'>,
     params: unknown,
@@ -624,15 +521,12 @@ export interface CoreWorkspaceItemReplayCache<Result> {
 
 interface ReplayEntry<Result> {
   readonly fingerprint: string;
-  /** Null after a committed call failed, until a repeat runs `finish`. */
   result: Promise<Result> | null;
   finish: (() => Promise<Result>) | null;
 }
 
-/** A partial write whose failure must replay without repeating the effect. */
 export class WorkspaceItemAppliedError extends CanopyOperationError {}
 
-/** The in-memory replay rule shared by the item instructions. */
 export function createWorkspaceItemReplayCache<Result>(
   limit = CORE_WORKSPACE_ITEM_REPLAY_LIMIT,
 ): CoreWorkspaceItemReplayCache<Result> {
@@ -654,10 +548,8 @@ export function createWorkspaceItemReplayCache<Result>(
   return {
     run(context, params, execute) {
       const idempotencyKey = context.metadata.idempotencyKey;
-      // The dispatcher refuses a keyed instruction without a key first.
       if (typeof idempotencyKey !== 'string') return execute(() => undefined);
       const key = JSON.stringify([context.caller.principalId, idempotencyKey]);
-      // A digest, so an entry never keeps a second copy of large params.
       const fingerprint = createHash('sha256')
         .update(JSON.stringify(params))
         .digest('base64url');
@@ -706,7 +598,6 @@ export function createCoreWorkspaceItemHandlers(
     options.replayLimit,
   );
 
-  /** Resolves `null`, deciding nothing, when the call is already aborted. */
   const importOne = async (
     scope: CoreWorkspaceItemAdmittedScope,
     source: CoreWorkspaceItemImportSource,
@@ -740,9 +631,7 @@ export function createCoreWorkspaceItemHandlers(
           'read',
         );
         entry = await attachmentProvider.findEntry(ref, sourceScope);
-      } catch {
-        // An unreadable or invalid source scope has no such item.
-      }
+      } catch {}
       if (signal.aborted) return null;
       if (!entry || !sourceScope)
         return failed('core.workspace.item.sourceNotFound');
@@ -757,14 +646,7 @@ export function createCoreWorkspaceItemHandlers(
           if (hasCommitted) return null;
           throw error;
         }
-        // Before any source has landed, rethrow typed operation errors (such as
-        // coworkFolderMissing or unsupportedScope) directly and free the key.
-        // Once an earlier source has committed, record a typed failed outcome
-        // so the remaining sources become `notAttempted` and the replay cache
-        // retains the committed prefix.
         if (!hasCommitted) throw error;
-        // A folder lost mid-batch keeps the `writeFailed` source code that
-        // version 1 readers accept and carries its recovery details.
         const parsed =
           error.payload.code === 'core.workspace.item.coworkFolderMissing'
             ? CoworkFolderMissingSchema.safeParse(error.payload.details)
@@ -815,16 +697,20 @@ export function createCoreWorkspaceItemHandlers(
     const outcomes: CoreWorkspaceItemImportOutcome[] = [];
     let stopped = false;
     let hasCommitted = false;
-    for (const source of params.sources) {
-      // The copy in flight completes; the key replays what landed.
-      const outcome: CoreWorkspaceItemImportOutcome | null = stopped
-        ? null
-        : await importOne(scope, source, signal, hasCommitted);
-      if (outcome === null && outcomes.length === 0)
-        throw canopyCancelledError();
-      outcomes.push(outcome ?? { status: 'notAttempted' });
-      if (outcome?.status === 'imported') hasCommitted = true;
-      stopped ||= outcome === null || outcome.status === 'failed';
+    const release = await host.admitImport?.(scope);
+    try {
+      for (const source of params.sources) {
+        const outcome: CoreWorkspaceItemImportOutcome | null = stopped
+          ? null
+          : await importOne(scope, source, signal, hasCommitted);
+        if (outcome === null && outcomes.length === 0)
+          throw canopyCancelledError();
+        outcomes.push(outcome ?? { status: 'notAttempted' });
+        if (outcome?.status === 'imported') hasCommitted = true;
+        stopped ||= outcome === null || outcome.status === 'failed';
+      }
+    } finally {
+      release?.();
     }
     return { outcomes };
   };
@@ -969,7 +855,6 @@ export function createCoreWorkspaceItemHandlers(
           if (!kindProvider) throw kindUnavailable(kind);
           return kindProvider;
         });
-        // `attachment` is the longest kind, so its bound covers every kind.
         const scope = admitWorkspaceItemScope(
           scopes,
           requested,

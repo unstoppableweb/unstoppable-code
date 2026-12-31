@@ -1,35 +1,3 @@
-// Phase 8 — pull a panel group out into a standalone OS window (doc 05 §8
-// Approach A: an opener-controlled `about:blank` child document rendered via
-// createPortal from the main React root).
-//
-// Flow under test:
-//   1. pop out the default terminal group from its tab bar
-//      (`panel-group-title-group-terminal` -> `panel-group-pop-out-
-//      group-terminal`) — main's setWindowOpenHandler
-//      narrowly allows the `about:blank` + `canopy-panel-aux:` frame-name
-//      open, and Playwright observes the new Electron window;
-//   2. the aux window hosts `panel-aux-window-root` with the terminal
-//      content frame, the aux-labeled grid, and NO preload surface
-//      (`window.api` undefined — the child document runs no app code);
-//   3. the aux grid is a full grid: splitting via its own chrome creates a
-//      second group INSIDE the aux window;
-//   4. merge back via `panel-aux-window-merge-back`: the OS window closes
-//      and every aux tab returns to its original group and placement.
-//
-// Focus caveat (doc 13 §4.1): under the headless E2E build windows are never
-// shown/OS-focused (the aux override uses the same `show: !isE2eBuild()`
-// posture as the main window), so this spec asserts DOM/layout state, not
-// `document.hasFocus()`. Focus behavior needs a HEADED run to observe.
-//
-// No-remount handoff coverage: panel CONTENT now lives in a stable per-panel
-// container (`data-panel-content-host`) owned by PanelContentRoot; grid
-// groups ADOPT the container, so pull-out/merge-back re-parent the SAME DOM
-// node across OS windows instead of remounting a fresh subtree. Asserted
-// three ways: runtime attributes set on the container + the terminal surface
-// before the pop-out, a JS expando on the xterm root (an expando cannot
-// survive any recreate), and live xterm output that keeps rendering across
-// both window hops without a respawn.
-
 import { expect, test } from '@playwright/test';
 import { CanopyAppDriver } from './canopyApp.mjs';
 import { closeCanopy } from './launchCanopy.mjs';
@@ -45,7 +13,6 @@ import {
   splitViaApi,
 } from './panelHarness.mjs';
 
-/** All panel ids present anywhere in the main worktree layout. */
 async function mainLayoutPanelIds(window) {
   const layout = await getLayout(window);
   return collectLeaves(layout.root).flatMap((leaf) =>
@@ -53,16 +20,8 @@ async function mainLayoutPanelIds(window) {
   );
 }
 
-/** Sentinel echoed into the spawned shell before the pull-out. */
 const XTERM_PROBE = 'canopy-noremount-probe';
 
-/**
- * Reads the DOM-identity markers from whichever document `page` addresses.
- * All three values were written pre-pop-out in the MAIN window; finding them
- * intact proves the very same nodes were adopted (attributes travel with the
- * element, and the expando lives on the JS wrapper object itself — a
- * remounted xterm would produce a fresh element without it).
- */
 function readIdentityMarkers(page) {
   return page.evaluate(() => {
     const host = document.querySelector(
@@ -71,9 +30,6 @@ function readIdentityMarkers(page) {
     const surface = host?.querySelector(
       '[data-testid="terminal-panel-surface"]',
     );
-    // Document-wide on purpose: exactly one xterm DOM root exists for the
-    // spawned terminal (terminal-instances caches it). The identity claim is
-    // about the xterm DOM itself, not which panel host currently parents it.
     const xterm = document.querySelector('.xterm');
     return {
       containerMarker: host?.getAttribute('data-e2e-identity') ?? null,
@@ -103,9 +59,7 @@ async function restoreMainOverrides(electronApp, key) {
         restore();
       }
     }, key);
-  } catch {
-    // Electron may already be closing or exited after a test failure.
-  }
+  } catch {}
 }
 
 test('history recovery exposes saved sessions without reloading or reopening closed tabs', async () => {
@@ -113,9 +67,6 @@ test('history recovery exposes saved sessions without reloading or reopening clo
   const { electronApp, userDataDir, window } = await seedPanelWorktree();
 
   try {
-    // Keep the real IPC client, observer, terminal store and panel host. Only
-    // the history transport is controlled, including historical byte replay.
-    // The renderer names the worktree by its ID, its row UUID.
     const { id: worktreeId } = seededWorktreeIdentity(
       userDataDir,
       'demo-ts-pnpm-vite',
@@ -218,9 +169,7 @@ test('history recovery exposes saved sessions without reloading or reopening clo
         for (const restore of restores.reverse()) {
           try {
             restore();
-          } catch {
-            // Best-effort rollback on partial install failure.
-          }
+          } catch {}
         }
         throw error;
       }
@@ -237,7 +186,6 @@ test('history recovery exposes saved sessions without reloading or reopening clo
         }
       };
     }, worktreeId);
-    // Passive expansion must leave the empty placeholder empty, not spawn.
     await window.evaluate(() => {
       window.__canopyPanelTestApi.collapseGroup('group-terminal', false);
       document
@@ -331,7 +279,6 @@ test('history recovery exposes saved sessions without reloading or reopening clo
     await expect
       .poll(() => first.innerText().then(normalizeTerminalText))
       .toContain('saved-recovered-first');
-    // The newly discovered tab is reachable, not merely present in a store.
     await window
       .getByTestId('panel-tab-panel-terminal-recovered-third')
       .click();
@@ -354,12 +301,6 @@ test('history recovery repaints a shown terminal in place (CAN-8024)', async () 
   const { electronApp, userDataDir, window } = await seedPanelWorktree();
 
   try {
-    // An exited terminal main serves while its record cannot be read. `down`:
-    // probes report the outage. `partial`: the daemon answers, but a load
-    // still cannot read history (as during a legacy import), so it lists the
-    // terminal and its attach replays only what main holds, each saying
-    // history is unavailable. `up`: loads and attaches serve the whole record.
-    // The renderer names the worktree by its ID, its row UUID.
     const { id: worktreeId } = seededWorktreeIdentity(
       userDataDir,
       'demo-ts-pnpm-vite',
@@ -476,9 +417,7 @@ test('history recovery repaints a shown terminal in place (CAN-8024)', async () 
         for (const restore of restores.reverse()) {
           try {
             restore();
-          } catch {
-            // Best-effort rollback on partial install failure.
-          }
+          } catch {}
         }
         throw error;
       }
@@ -531,8 +470,6 @@ test('history recovery repaints a shown terminal in place (CAN-8024)', async () 
     await expect(
       pane.getByTestId('terminal-history-unavailable-notice'),
     ).toHaveCount(0, { timeout: 40_000 });
-    // Repainted in place, without a remount: the whole history, once, in the
-    // same xterm, from the attach recovery asked for.
     await expect
       .poll(() => pane.innerText().then(normalizeTerminalText))
       .toContain('saved-history-lineheld-tail-line');
@@ -557,13 +494,6 @@ test('history recovery repaints a live shell restored without its history (CAN-8
   const { electronApp, userDataDir, window } = await seedPanelWorktree();
 
   try {
-    // A real in-process shell stands in for one restored during an outage,
-    // which stays in main. Its attach replies are main's own window, with the
-    // history field and the recovered history added as main adds them to a
-    // shell it restored without history (the producer golden covers main's
-    // side). Once history recovers, the first reply still says unavailable,
-    // as when main's read lags the drawer's.
-    // The renderer names the worktree by its ID, its row UUID.
     const { id: worktreeId } = seededWorktreeIdentity(
       userDataDir,
       'demo-ts-pnpm-vite',
@@ -625,11 +555,6 @@ test('history recovery repaints a live shell restored without its history (CAN-8
         restores.push(
           overrideInvoke(spawnChannel, async (forward, event, request) => {
             const first = inScope(request) && fixture.shellId === null;
-            // Not a window's own call, so main keeps the shell in process.
-            // Use a synthetic positive safe integer wcId not owned by any live
-            // WebContents so B2's frame validator (`wcId >= 1`) accepts the
-            // forwarded invoke while `routeContext(event)` still sees a
-            // non-localWindow sender.
             const nonWindowId =
               webContents
                 .getAllWebContents()
@@ -646,7 +571,6 @@ test('history recovery repaints a live shell restored without its history (CAN-8
           overrideInvoke(attachChannel, async (forward, event, request) => {
             const reply = await forward(event, request);
             if (request.terminalId !== fixture.shellId) return reply;
-            // Main's own window of an in-process shell is never empty.
             if (reply.seq > 0 && reply.replay.length === 0)
               throw new Error('Expected an in-process shell');
             if (!fixture.available || fixture.laggingReplies > 0) {
@@ -668,9 +592,7 @@ test('history recovery repaints a live shell restored without its history (CAN-8
         for (const restore of restores.reverse()) {
           try {
             restore();
-          } catch {
-            // Best-effort rollback on partial install failure.
-          }
+          } catch {}
         }
         throw error;
       }
@@ -695,14 +617,12 @@ test('history recovery repaints a live shell restored without its history (CAN-8
         ),
       )
       .toBeGreaterThan(0);
-    // A live shell shows no unavailable-history notice; its attach says so.
     await expect
       .poll(() =>
         electronApp.evaluate(() => globalThis.__terminalLiveRepaint.attaches),
       )
       .toContain('unavailable');
     await pane.click();
-    // Joined only by the shell, so PTY input echo cannot satisfy the check.
     await window.keyboard.type("printf '%s%s\\n' 'before-' 'repaint'\n");
     await expect
       .poll(() => pane.innerText().then(normalizeTerminalText), {
@@ -719,8 +639,6 @@ test('history recovery repaints a live shell restored without its history (CAN-8
     await electronApp.evaluate(() => {
       globalThis.__terminalLiveRepaint.available = true;
     });
-    // The lagging reply left the pane partial; its retry repaints it in
-    // place, the history above the live output, each once.
     await expect
       .poll(() => pane.innerText().then(normalizeTerminalText), {
         timeout: 40_000,
@@ -741,7 +659,6 @@ test('history recovery repaints a live shell restored without its history (CAN-8
       await pane.locator('.xterm').evaluate((node) => node.__repaintIdentity),
     ).toBe('same-xterm');
 
-    // Live input and output continue below the repainted history.
     await pane.click();
     await window.keyboard.type("printf '%s%s\\n' 'after-' 'repaint'\n");
     await expect
@@ -755,8 +672,6 @@ test('history recovery repaints a live shell restored without its history (CAN-8
     );
     expect(continued.split('saved-history-line')).toHaveLength(2);
 
-    // A reopened window's new xterm shows the same history above the live
-    // shell's output, though that history lies past the bytes `seq` counts.
     await window.reload();
     const app = new CanopyAppDriver(window);
     await app.waitForShell({ timeout: 30_000 });
@@ -781,12 +696,6 @@ test('history recovery repaints a live shell restored without its history (CAN-8
   }
 });
 
-/**
- * Real spawn, renderer and panel host. The first in-scope spawn after this
- * call flips history to available, so the next history refresh lists the new
- * shell, and main holds that spawn's reply until the test releases it: the
- * overlap a slow daemon spawn reply allows.
- */
 async function installSpawnRecoveryRace(electronApp, worktreeId) {
   await electronApp.evaluate(({ ipcMain }, worktreeId) => {
     const loadChannel = 'terminal:load-worktree-state';
@@ -902,9 +811,7 @@ async function installSpawnRecoveryRace(electronApp, worktreeId) {
       for (const restore of restores.reverse()) {
         try {
           restore();
-        } catch {
-          // Best-effort rollback on partial install failure.
-        }
+        } catch {}
       }
       throw error;
     }
@@ -924,11 +831,6 @@ async function installSpawnRecoveryRace(electronApp, worktreeId) {
   }, worktreeId);
 }
 
-/**
- * Waits, with the spawn reply still held, until the recovered load has put
- * the new shell in the renderer's terminal store (nothing else can before the
- * reply), checks the passive pass left it unbound, then releases the reply.
- */
 async function releaseSpawnAfterRendererRecovery(electronApp, window) {
   const spawnedId = () =>
     electronApp.evaluate(
@@ -946,7 +848,6 @@ async function releaseSpawnAfterRendererRecovery(electronApp, window) {
       { timeout: 20_000 },
     )
     .toContain(shellId);
-  // That store update scheduled the passive reconcile as a zero-delay timer.
   const held = await window.evaluate(async () => {
     await new Promise((resolve) => setTimeout(resolve, 250));
     return window.__canopyPanelTestApi.getTerminalPlacementState();
@@ -960,7 +861,6 @@ async function releaseSpawnAfterRendererRecovery(electronApp, window) {
   return shellId;
 }
 
-/** One binding across the main and auxiliary layouts, and it is in main. */
 async function expectBoundOnceInMainLayout(window, shellId, worktreeId) {
   const { bindings } = await window.evaluate(() =>
     window.__canopyPanelTestApi.getTerminalPlacementState(),
@@ -1023,8 +923,7 @@ test('Add Terminal keeps its shell when history recovery publishes it first', as
     const tab = window.getByTestId(`panel-tab-panel-terminal-${shellId}`);
     await expect(tab).toBeVisible({ timeout: 30_000 });
     await expectSpawnSurvived(electronApp, shellId);
-    await expect(window.getByText('Unable to open Terminal')).toHaveCount(0);
-    // Bound exactly once, in the requested group, and the shell is live.
+    await expect(window.getByText("Couldn't open the terminal")).toHaveCount(0);
     const layout = await getLayout(window);
     const bindings = collectLeaves(layout.root).flatMap((leaf) =>
       leaf.panels
@@ -1043,7 +942,6 @@ test('Add Terminal keeps its shell when history recovery publishes it first', as
     );
     await expect(pane).toBeVisible({ timeout: 20_000 });
     await pane.click();
-    // Joined only by the shell, so PTY input echo cannot satisfy the check.
     await window.keyboard.type(
       "printf '%s%s\\n' 'canopy-add-' 'terminal-survived'\n",
     );
@@ -1063,8 +961,6 @@ test('composer command stays in the source layout when history recovery publishe
   const { electronApp, userDataDir, window } = await seedPanelWorktree();
 
   try {
-    // With the only terminal group popped out, a passive placement would put
-    // the composer's shell in the auxiliary window.
     await spawnPanelTerminal(window);
     const auxWindowPromise = electronApp.waitForEvent('window');
     await window
@@ -1188,8 +1084,6 @@ test('new terminal from an aux window stays in that window when main also has on
       timeout: 20_000,
     });
 
-    // Ctrl+T in the terminal body belongs to the shell on Linux/Windows.
-    // Focus its tab chrome to request a new terminal in the owning group.
     await aux.getByTestId(`panel-tab-${DEFAULT_PANEL_IDS.terminal}`).focus();
     await aux.keyboard.press(
       process.platform === 'darwin' ? 'Meta+t' : 'Control+t',
@@ -1242,14 +1136,8 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
   try {
     expect(await countLeaves(window)).toBe(2);
 
-    // ---- 0. Spawn a live terminal and mark the content DOM. ---------------
-    // A real shell + echoed sentinel makes the no-remount contract
-    // observable end-to-end: the xterm buffer only survives the window hops
-    // if the exact same xterm DOM/instance is re-parented (no respawn).
     const pane = await spawnPanelTerminal(window);
     await pane.click();
-    // Wait for the shell prompt before typing — keystrokes sent while the
-    // shell is still initializing can be dropped by the fresh PTY.
     await expect
       .poll(() => pane.innerText(), { timeout: 20_000 })
       .toMatch(/[$%>#]/);
@@ -1285,7 +1173,6 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
       xterm.__canopyIdentityMarker = 'no-remount';
     });
 
-    // ---- 1. Pop out from the terminal tab bar. -------------------------
     const auxWindowPromise = electronApp.waitForEvent('window');
     await window
       .getByTestId(`panel-group-title-${DEFAULT_GROUP_IDS.terminal}`)
@@ -1295,7 +1182,6 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
       .click();
     const aux = await auxWindowPromise;
 
-    // ---- 2. Aux window contents. ------------------------------------------
     const auxRoot = aux.getByTestId('panel-aux-window-root');
     await expect(auxRoot).toBeVisible();
     await expect(auxRoot).toHaveAttribute(
@@ -1308,10 +1194,6 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
     );
     await expect(aux.getByTestId('panel-content-terminal')).toBeVisible();
 
-    // Explicit native-scrollbar activity is document-scoped. The pulled-out
-    // panel is rendered into the auxiliary document, so scrolling its real
-    // xterm viewport must reveal that viewport there rather than relying on
-    // listeners installed in the opener document.
     await window.evaluate(() => {
       document.documentElement.dataset.scrollbarBehavior = 'scroll';
     });
@@ -1332,8 +1214,6 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
       'true',
     );
 
-    // The child document runs NO app code of its own: no preload bridge and
-    // an opener-injected `script-src 'none'` CSP.
     expect(await aux.evaluate(() => typeof window.api)).toBe('undefined');
     expect(
       await aux.evaluate(
@@ -1343,10 +1223,6 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
       ),
     ).toBe("script-src 'none'");
 
-    // Focus sequencing (Phase 9, doc 12 §2): DOM focus moved into the aux
-    // window — the active group's roving tab, falling back to the merge-back
-    // button. DOM focus (activeElement) is observable headlessly even though
-    // OS window focus is not.
     await expect
       .poll(() =>
         aux.evaluate(() => {
@@ -1361,22 +1237,15 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
       )
       .toMatch(/^(tab|panel-aux-window-merge-back)$/);
 
-    // The main layout lost the terminal group (1 leaf, no group-terminal).
     await expect.poll(() => countLeaves(window)).toBe(1);
     const mainLayout = await getLayout(window);
     expect(collectLeaves(mainLayout.root).map((leaf) => leaf.groupId)).toEqual([
       DEFAULT_GROUP_IDS.chat,
     ]);
 
-    // ---- 2b. No-remount proof in the AUX window. ---------------------------
-    // The SAME content container / terminal surface / xterm root DOM nodes
-    // were adopted into the child document: every pre-pop-out marker —
-    // including the JS expando, which no recreate can reproduce — is intact.
     await expect
       .poll(() => readIdentityMarkers(aux))
       .toEqual(EXPECTED_IDENTITY);
-    // And the container node is GONE from the main document (moved, not
-    // copied).
     expect(
       await window.evaluate(
         () =>
@@ -1385,8 +1254,6 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
           ) !== null,
       ),
     ).toBe(false);
-    // The live xterm buffer kept rendering across the hop — no respawn: the
-    // sentinel is still on screen and exactly one terminal pane exists.
     await expect(aux.getByTestId('terminal-pane')).toHaveCount(1);
     await expect
       .poll(() =>
@@ -1397,7 +1264,6 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
       )
       .toContain(XTERM_PROBE);
 
-    // ---- 3. Split INSIDE the aux window via its own overflow menu. ---------
     await aux
       .getByTestId(`panel-group-menu-${DEFAULT_GROUP_IDS.terminal}`)
       .click();
@@ -1408,11 +1274,6 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
       aux.locator('[data-testid^="panel-group-title-"]'),
     ).toHaveCount(2);
 
-    // ---- 4. Merge back. -----------------------------------------------------
-    // The click handler closes the aux window as part of merge-back, so
-    // Playwright's click action can lose its target mid-action; that
-    // specific rejection IS the expected outcome (the close is asserted
-    // right below).
     await aux
       .getByTestId('panel-aux-window-merge-back')
       .click()
@@ -1423,9 +1284,6 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
       });
     await expect.poll(() => aux.isClosed()).toBe(true);
 
-    // The terminal tab returns to its original group and placement, restoring
-    // the main grid to 2 leaves. (The aux split created an EMPTY group — no
-    // clone — so exactly one terminal tab makes the round trip home.)
     await expect
       .poll(() => mainLayoutPanelIds(window))
       .toContain(DEFAULT_PANEL_IDS.terminal);
@@ -1438,18 +1296,11 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
       .flatMap((leaf) => leaf.panels)
       .filter((panel) => panel.kind === 'terminal');
     expect(terminalTabs).toHaveLength(1);
-    // The merged-back terminal content renders again in the MAIN window.
     await expect(window.getByTestId('panel-content-terminal')).toHaveCount(1);
 
-    // ---- 4b. No-remount proof back in the MAIN window. --------------------
-    // The same DOM nodes made the round trip home: container + surface
-    // attributes and the xterm expando all survived pull-out AND merge-back.
     await expect
       .poll(() => readIdentityMarkers(window))
       .toEqual(EXPECTED_IDENTITY);
-    // The original shell is still alive and rendering its buffer — exactly
-    // one xterm DOM root exists (no duplicate/recreated instance) and the
-    // sentinel echoed BEFORE the pull-out is still rendered, with no respawn.
     await expect(window.locator('.xterm')).toHaveCount(1);
     await expect
       .poll(() =>
@@ -1457,8 +1308,6 @@ test('pull out the terminal group, split inside the aux window, merge back', asy
       )
       .toContain(XTERM_PROBE);
 
-    // Focus returned to the restored group in the main window (its roving tab;
-    // deferred one macrotask after adoption).
     await expect
       .poll(() =>
         window.evaluate(() => {
@@ -1478,8 +1327,6 @@ test('pop-out is rejected for a group containing a window-bound browser tab', as
   const { electronApp, userDataDir, window } = await seedPanelWorktree();
 
   try {
-    // Add a browser tab (window-bound native content) to a group beside the
-    // chat through the graduated tab-strip Add menu.
     const browserGroupId = await splitViaApi(
       window,
       DEFAULT_GROUP_IDS.chat,
@@ -1498,7 +1345,6 @@ test('pop-out is rejected for a group containing a window-bound browser tab', as
       })
       .toContain('browser');
 
-    // Window-bound browser groups cannot pop out…
     await window
       .getByTestId(`panel-group-title-${browserGroupId}`)
       .press('Enter');
@@ -1506,8 +1352,6 @@ test('pop-out is rejected for a group containing a window-bound browser tab', as
       window.getByTestId(`panel-group-pop-out-${browserGroupId}`),
     ).toHaveCount(0);
     await window.keyboard.press('Escape');
-    // …while poppable groups still offer it.
-    // The closed drawer has no strip. Reveal it before focusing the bar.
     await spawnPanelTerminal(window);
     await window
       .getByTestId(`panel-group-title-${DEFAULT_GROUP_IDS.terminal}`)
@@ -1517,7 +1361,6 @@ test('pop-out is rejected for a group containing a window-bound browser tab', as
     ).toBeVisible();
     await window.keyboard.press('Escape');
 
-    // The test-API path rejects too, with no new window and no layout change.
     const windowsBefore = electronApp.windows().length;
     const rejection = await window.evaluate(async (groupId) => {
       try {
@@ -1539,7 +1382,6 @@ test('closing the aux OS window directly merges the tabs back', async () => {
   const { electronApp, userDataDir, window } = await seedPanelWorktree();
 
   try {
-    // Pop out via the test API (same store path as the chrome button).
     const auxWindowPromise = electronApp.waitForEvent('window');
     const auxWindowId = await window.evaluate(
       (groupId) => window.__canopyPanelTestApi.popOutPanel(groupId),
@@ -1550,10 +1392,6 @@ test('closing the aux OS window directly merges the tabs back', async () => {
     await expect(aux.getByTestId('panel-aux-window-root')).toBeVisible();
     await expect.poll(() => countLeaves(window)).toBe(1);
 
-    // Close the OS window directly from the main process (the equivalent of
-    // the user hitting the window's close button, NOT the merge-back
-    // affordance): the renderer's pagehide/close-poll detection must run
-    // merge-back semantics for the orphaned tabs.
     await electronApp.evaluate(({ BrowserWindow }) => {
       for (const win of BrowserWindow.getAllWindows()) {
         if (win.webContents.getURL() === 'about:blank') {

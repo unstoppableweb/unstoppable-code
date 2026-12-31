@@ -1,3 +1,6 @@
+import { setImmediate as nextLoopTurn } from 'node:timers/promises';
+import { hasClaudeRuntimeHostPort } from '@canopy/core-runtime/node/agent/providers/claude';
+import type { ClaudeModSurfaceCommandArgs } from '@canopy/protocol/extension-ui';
 import type { PlatformOperatingSystem } from '@canopy/core-runtime';
 import type { ConnectedExecutionHostChannel } from '@canopy/core-platform/execution-host/channel';
 import {
@@ -5,47 +8,119 @@ import {
   type InProcessExecutionHostLauncher,
 } from '@canopy/core-platform/execution-host/in-process-channel';
 import {
+  createDaemonCodexBackgroundWork,
+  createDaemonCodexAccountModels,
+  DaemonAgentTurnRefusedError,
   startInProcessDaemonAgentHost,
+  type CodexTurnLease,
   type InProcessDaemonAgentHostOptions,
 } from '@canopy/execution-engine/node/agent-host/daemon-host/in-process';
+import type { CodexTurnApprovalSession } from '@canopy/core-runtime/node/agent/approvals/codex-approval-requests';
 import type {
   CanopyAgentCustodyMode,
   WorkerAgentTurnScope,
 } from '@canopy/protocol/canopy-core';
 import type { DaemonClaudeTurnHarnessOptions } from './agent-claude-turn-harness';
-import type { DaemonClaudePluginSessions } from './agent-claude-plugin-sessions';
+import type {
+  DaemonClaudePlanIsolation,
+  DaemonClaudePluginSessions,
+} from './agent-claude-plugin-sessions';
+import type { DaemonStoredApprovalModeReader } from './agent-turn-approval-mode';
+import type { DaemonCodexBotMode } from './agent-codex-turn-approvals';
+import type { DaemonBotTurnReader } from './bots-turn-origins';
+import type { DaemonDelegatedChildrenOptions } from './agent-delegated-children';
+import {
+  codexTurnSecrets,
+  type DaemonTurnSecrets,
+} from './agent-secret-turn-guard';
+import type { DaemonTurnStarterReader } from './agent-claude-bot-tools';
+import type { DaemonProjectToolCheck } from './project-turn-tools';
+import type { DaemonTurnMcp } from './agent-turn-mcp-leases';
+import type { DaemonChatToolReloads } from './agent-turn-tool-reload';
+import type { DaemonChatTurnApprovalPort } from './agent-claude-turn-approval-port';
+import {
+  createDaemonProviderHarnesses,
+  withDaemonProviderModels,
+  type DaemonProviderTurnInputs,
+} from './agent-provider-turn-harness';
+import { bindDaemonChatCodexBackgroundWork } from './chat-codex-background-work';
+import { codexTurnStoppedByPerson } from './chat-turn-person-stops';
+import {
+  createDaemonPreferenceModelFacts,
+  daemonPinnedThinkingLevels,
+} from './preference-model-facts';
+import {
+  claudeTurnKeepsSession,
+  daemonClaudeKeptSessions,
+  type WorkerAgentApprovalMode,
+} from './agent-claude-kept-sessions';
+import {
+  DAEMON_PROMPT_SUGGESTION_WAIT_MS,
+  daemonPromptSuggestionsWanted,
+  offerDaemonPromptSuggestion,
+} from './agent-claude-suggestions';
 
-/*
- * The daemon's in-process agent host (CAN-9909 8a-H): the worker-plane
- * module where the core daemon reaches the agent host's provider runtimes.
- * The core graph (execution-hosts.ts, the agent worker) reaches the host only
- * through this module, as an in-process channel, and never imports a
- * provider runtime itself.
- */
+export {
+  agentPluginFolderIncompatibility,
+  claudeHomeMcpNames,
+  claudePluginListRefusal,
+  claudePluginSkillNames,
+  claudeTurnMcpServers,
+  codexTurnMcpServers,
+  createGatedTurnMcp,
+  DaemonAgentTurnRefusedError,
+  loadAccountCodexModelCatalog,
+  publishCodexTurnFolders,
+  readCodexSignIn,
+  turnMcpServers,
+  withoutCodexPluginServers,
+  type CodexTurnCapabilityRoots,
+  type DaemonCodexOpenedThread,
+  type GatedTurnMcp,
+  type PluginListUser,
+  type TurnMcpServers,
+  type InProcessDaemonAgentHostOptions,
+  type TurnContinuation,
+  type TurnContinuations,
+} from '@canopy/execution-engine/node/agent-host/daemon-host/in-process';
 
-/**
- * Trusted test composition only: what in-process agent hosts serve with in
- * place of the provider runtimes. A compiled daemon refuses it.
- */
 export type DaemonAgentHostTestComposition = Pick<
   InProcessDaemonAgentHostOptions,
   'helpers' | 'harness' | 'serve' | 'codex' | 'spawn' | 'teardownGraceMs'
 >;
 
+export async function runDaemonClaudeModSurfaceCommand(
+  args: ClaudeModSurfaceCommandArgs,
+): Promise<void> {
+  if (!hasClaudeRuntimeHostPort()) return;
+  const { runClaudeModSurfaceCommand } =
+    await import('./agent-claude-turn-harness');
+  await Promise.race([runClaudeModSurfaceCommand(args), nextLoopTurn()]);
+}
+
 type ClaudeHarness = NonNullable<
   InProcessDaemonAgentHostOptions['claudeHarness']
 >;
+export type DaemonHostedTurnHarness = ClaudeHarness;
 
-/** What a Claude turn needs beyond the host's own options (G0-3b-2). */
+const codexBackgroundWork = createDaemonCodexBackgroundWork();
+bindDaemonChatCodexBackgroundWork(codexBackgroundWork);
+
+const codexAccountModels = createDaemonCodexAccountModels();
+
+export const readDaemonCodexAccountModels = (
+  signal?: AbortSignal,
+): Promise<ReadonlySet<string> | null> => codexAccountModels.read(signal);
+
+const hostModelFacts = createDaemonPreferenceModelFacts({
+  platform: process.platform,
+});
+
 export type DaemonClaudeTurnInputs = Omit<
   DaemonClaudeTurnHarnessOptions,
   'dataDir' | 'resolveCwd'
 >;
 
-/**
- * The Claude turn harness, loaded on the first Claude turn (G0-3b-2): its
- * graph has load-time effects. A failed load fails every Claude turn.
- */
 function lazyClaudeHarness(
   options: DaemonClaudeTurnHarnessOptions,
 ): ClaudeHarness {
@@ -55,46 +130,29 @@ function lazyClaudeHarness(
       module.createDaemonClaudeTurnHarness(options),
     ));
   return {
-    // Loaded before ready, so its refusal (a stopped harness) spends nothing.
     prepare: async (params, signal) =>
       (await load()).prepare?.(params, signal) ?? null,
     run: async (input) => (await load()).run(input),
   };
 }
 
-/**
- * Which chats run on a long-lived, plugin-capable Claude session (CAN-9909
- * L3) instead of the plugin-free turn harness. Absent, every Claude turn is
- * plugin-free, as before.
- */
 export interface DaemonClaudePluginInputs {
-  /**
-   * The directories a chat's plugins must resolve inside. Only the daemon
-   * may write under them (never the user, a turn or another process): a
-   * plugin is checked when its session is prepared and read by the CLI
-   * afterwards, so a writer between the two could load what the check
-   * refused (S-m3, a recorded follow-up).
-   */
   readonly roots: readonly string[];
-  /**
-   * The chat's plugins as untrusted `{ id, path }` entries; null or empty
-   * for a plugin-free turn. A list the daemon does not admit refuses the
-   * turn: it never runs without the plugins it asked for.
-   */
+  readonly skillRoots?: readonly string[];
+  readonly storedSession?: (
+    scope: WorkerAgentTurnScope,
+  ) => Promise<string | null>;
+  readonly savedApproval?: (
+    scope: WorkerAgentTurnScope,
+  ) => Promise<WorkerAgentApprovalMode | undefined>;
   resolve(
     scope: WorkerAgentTurnScope,
     signal: AbortSignal,
+    turnRunId?: string,
   ): Promise<readonly unknown[] | null>;
+  readonly mcpServers?: (turnRunId: string) => DaemonTurnMcp | undefined;
 }
 
-/**
- * The Claude harness with plugin-capable sessions in front (CAN-9909 L3):
- * a turn whose chat has plugins runs on that chat's long-lived session;
- * any other turn runs on the plugin-free harness unchanged, once the chat's
- * plugin session (if any) has ended. Both load on first use. `lifetime`
- * ends every session when the host stops; `close()` resolves once their
- * teardown has finished.
- */
 export function lazyClaudeHarnessWithPlugins(
   options: DaemonClaudeTurnHarnessOptions,
   plugins: DaemonClaudePluginInputs,
@@ -107,68 +165,210 @@ export function lazyClaudeHarnessWithPlugins(
       module.createDaemonClaudePluginSessions({
         ...options,
         pluginRoots: plugins.roots,
+        ...(plugins.skillRoots && { skillRoots: plugins.skillRoots }),
+        storedSession: plugins.storedSession,
+        savedApproval: plugins.savedApproval,
+        ...(plugins.mcpServers && { mcpServers: plugins.mcpServers }),
         signal: lifetime,
       }),
     ));
-  // The turns prepared on a plugin session, by run id, with the listener
-  // that forgets one whose turn ends before it runs. The host joins every
-  // prepare signal to its own life, so no entry outlives the host.
-  const routed = new Map<string, () => void>();
+  const routed = new Map<
+    string,
+    {
+      readonly unlisten: () => void;
+      readonly isolation?: DaemonClaudePlanIsolation;
+    }
+  >();
+  const routeTurn = (
+    turnRunId: string,
+    signal: AbortSignal,
+    isolation?: DaemonClaudePlanIsolation,
+  ): void => {
+    const forget = (): void => void routed.delete(turnRunId);
+    signal.addEventListener('abort', forget, { once: true });
+    routed.set(turnRunId, {
+      unlisten: () => signal.removeEventListener('abort', forget),
+      ...(isolation && { isolation }),
+    });
+  };
+  lifetime.addEventListener(
+    'abort',
+    () =>
+      void daemonClaudeKeptSessions()
+        .close()
+        .catch(() => undefined),
+    { once: true },
+  );
   return {
-    // A rejected resolve fails the turn (the server finishes it 'failed'):
-    // a chat whose plugins cannot be read never runs without them.
     prepare: async (params, signal) => {
-      const list = await plugins.resolve(params.scope, signal);
-      if (list && list.length > 0) {
-        const refusal = await (await load()).prepare(params, list, signal);
-        if (refusal === null) {
-          const { turnRunId } = params;
-          const forget = (): void => void routed.delete(turnRunId);
-          signal.addEventListener('abort', forget, { once: true });
-          routed.set(turnRunId, () =>
-            signal.removeEventListener('abort', forget),
-          );
-        }
+      const list = await plugins
+        .resolve(params.scope, signal, params.turnRunId)
+        .catch(async (error: unknown) => {
+          if (sessions) await (await sessions).release(params);
+          throw error;
+        });
+      const mcp = plugins.mcpServers?.(params.turnRunId);
+      const carries = (list?.length ?? 0) > 0 || mcp !== undefined;
+      const planned =
+        carries && params.launch?.mode.planMode === true
+          ? await (
+              await import('./agent-claude-plugin-sessions')
+            ).daemonClaudePlanIsolation(list ?? [], plugins, mcp)
+          : undefined;
+      if (typeof planned === 'string') return planned;
+      const routedList =
+        !planned && carries
+          ? (list ?? [])
+          : plugins.roots.length > 0 && claudeTurnKeepsSession(params)
+            ? (list ?? [])
+            : undefined;
+      if (routedList) {
+        const refusal = await (
+          await load()
+        ).prepare(params, routedList, signal);
+        if (refusal === null) routeTurn(params.turnRunId, signal);
         return refusal;
       }
-      // The chat's plugins were removed: its idle session ends first. One
-      // with a turn prepared or running keeps it, and this turn is busy.
       if (sessions) {
         const loaded = await sessions;
         if (loaded.holds(params)) {
+          const keptChat = {
+            projectId: params.scope.workspaceId,
+            worktreeId: params.scope.worktreeId,
+            chatId: params.scope.chatId,
+          };
+          const kept = daemonClaudeKeptSessions();
+          const textOnly =
+            params.launch?.prompt.blocks.every(
+              (block) => block.type === 'text',
+            ) === true;
+          if (kept.isKept(keptChat) && !textOnly)
+            return (await import('./agent-claude-turn-harness'))
+              .DAEMON_CLAUDE_CHAT_BUSY;
+          if (kept.isKept(keptChat) && kept.hasLiveWork(keptChat))
+            return (await import('./agent-claude-turn-harness'))
+              .DAEMON_CLAUDE_CHAT_BUSY;
+          if (kept.isKept(keptChat) && !kept.wakeRunning(keptChat))
+            await kept.end(
+              keptChat,
+              params.launch?.mode.planMode === true ? 'plan' : 'new-session',
+            );
           const busy = await loaded.release(params);
           if (busy !== null) return busy;
         }
       }
-      return harness.prepare ? harness.prepare(params, signal) : null;
+      const refusal = (await harness.prepare?.(params, signal)) ?? null;
+      if (refusal === null && planned)
+        routeTurn(params.turnRunId, signal, planned);
+      return refusal;
     },
     run: async (input) => {
-      const unlisten = routed.get(input.params.turnRunId);
-      if (!unlisten) return harness.run(input);
+      const route = routed.get(input.params.turnRunId);
+      if (!route) return harness.run(input);
       routed.delete(input.params.turnRunId);
-      unlisten();
-      return (await load()).run(input);
+      route.unlisten();
+      return route.isolation
+        ? harness.run({ ...input, isolation: route.isolation })
+        : (await load()).run(input);
     },
     close: async () => {
-      if (sessions) await (await sessions).close();
+      await Promise.all([
+        sessions ? (await sessions).close() : undefined,
+        daemonClaudeKeptSessions().close(),
+      ]);
     },
   };
 }
 
-/** Starts one agent host inside the daemon and returns its launcher end. */
+export type DaemonCodexTurnLease = CodexTurnLease;
+
+export type DaemonProviderTurnHarness = NonNullable<
+  InProcessDaemonAgentHostOptions['providerHarnesses']
+>[string];
+
+export interface DaemonCodexTurnInputs extends DaemonCodexBotMode {
+  readonly approvals: DaemonChatTurnApprovalPort;
+  readonly turnStarter: DaemonTurnStarterReader;
+  readonly checkProjectTool?: DaemonProjectToolCheck;
+  readonly onToolCheckError?: (error: unknown) => void;
+  readonly botTurn?: DaemonBotTurnReader;
+  readonly storedMode?: DaemonStoredApprovalModeReader;
+  readonly proposePlan: NonNullable<
+    InProcessDaemonAgentHostOptions['codexPlans']
+  >;
+  readonly childFrames?: InProcessDaemonAgentHostOptions['codexChildFrames'];
+  readonly childWatch?: InProcessDaemonAgentHostOptions['codexChildWatch'];
+  readonly onChildrenEnded?: InProcessDaemonAgentHostOptions['onCodexChildrenEnded'];
+  readonly secrets?: DaemonTurnSecrets;
+  readonly tools?: InProcessDaemonAgentHostOptions['codexTools'];
+  readonly lease?: InProcessDaemonAgentHostOptions['codexLease'];
+  readonly holdLease?: InProcessDaemonAgentHostOptions['codexHoldLease'];
+  readonly localTurn?: InProcessDaemonAgentHostOptions['codexLocalTurn'];
+  readonly capabilityRoots?: InProcessDaemonAgentHostOptions['codexCapabilityRoots'];
+  readonly mcpServers?: InProcessDaemonAgentHostOptions['codexMcpServers'];
+  readonly hostTools?: InProcessDaemonAgentHostOptions['codexHostTools'];
+  readonly projectEnvironment?: InProcessDaemonAgentHostOptions['codexProjectEnvironment'];
+  readonly leftWork?: InProcessDaemonAgentHostOptions['codexLeftWork'];
+}
+
+export type DaemonDelegatedChildInputs = Omit<
+  DaemonDelegatedChildrenOptions,
+  | 'dataRoot'
+  | 'secureDataRoot'
+  | 'environment'
+  | 'codex'
+  | 'claude'
+  | 'temporaryRoot'
+> & {
+  readonly ownedChildAddon?: string;
+};
+
+type ChildHarness = NonNullable<InProcessDaemonAgentHostOptions['subagents']>;
+
+function lazyDelegatedChildren(
+  { ownedChildAddon, ...inputs }: DaemonDelegatedChildInputs,
+  host: Pick<
+    DaemonDelegatedChildrenOptions,
+    'dataRoot' | 'secureDataRoot' | 'environment'
+  >,
+): ChildHarness {
+  return (codex) => {
+    let harness: Promise<ReturnType<ChildHarness>> | undefined;
+    return {
+      run: async (input) => {
+        harness ??= import('./agent-delegated-children').then((module) =>
+          module.createDaemonDelegatedChildren({
+            ...inputs,
+            ...host,
+            codex,
+            claude: module.daemonClaudeChildHost(ownedChildAddon),
+          }),
+        );
+        return (await harness).run(input);
+      },
+    };
+  };
+}
+
 export function launchInProcessDaemonAgentHost(options: {
   readonly dataRoot: string;
   readonly secureDataRoot?: string;
   readonly os: PlatformOperatingSystem;
   readonly environment: Readonly<Record<string, string>>;
-  /** How turns resolve their worker root (CAN-9909 G0-3a). */
   readonly resolveCwd?: InProcessDaemonAgentHostOptions['resolveCwd'];
-  /** Whose login the helpers run on; missing, they are held to `daemon`'s. */
   readonly agentCustody?: CanopyAgentCustodyMode;
-  /** With `resolveCwd`, the host composes the Claude turn harness. */
   readonly claude?: DaemonClaudeTurnInputs;
-  /** With `claude`, chats with plugins run on long-lived sessions. */
+  readonly codexHistory?: InProcessDaemonAgentHostOptions['codexHistory'];
+  readonly codex?: DaemonCodexTurnInputs;
+  readonly children?: DaemonDelegatedChildInputs;
+  readonly providers?: DaemonProviderTurnInputs;
   readonly claudePlugins?: DaemonClaudePluginInputs;
+  readonly continuations?: InProcessDaemonAgentHostOptions['continuations'];
+  readonly toolReloads?: Pick<
+    DaemonChatToolReloads,
+    'acknowledge' | 'delivered' | 'wrap'
+  >;
+  readonly processes?: InProcessDaemonAgentHostOptions['processes'];
   readonly composition?: DaemonAgentHostTestComposition;
 }): InProcessExecutionHostLauncher {
   const { host, launcher } = createInProcessExecutionHostChannelPair();
@@ -184,9 +384,6 @@ export function launchInProcessDaemonAgentHost(options: {
   let claudeHarness: ClaudeHarness | undefined =
     claudeOptions && lazyClaudeHarness(claudeOptions);
   if (claudeOptions && options.claudePlugins) {
-    // The plugin sessions outlive turns: the host's exit waits for their
-    // teardown to finish (each within the teardown deadline, so it never
-    // hangs), and losing the daemon ends them too.
     const lifetime = new AbortController();
     const withPlugins = lazyClaudeHarnessWithPlugins(
       claudeOptions,
@@ -210,7 +407,48 @@ export function launchInProcessDaemonAgentHost(options: {
       onceDrained: (listener): void => host.onceDrained(listener),
       onDisconnect: (handler): void => host.onDisconnect(handler),
     };
+  } else if (claudeOptions) {
+    const endKept = (): Promise<void> =>
+      daemonClaudeKeptSessions()
+        .close()
+        .catch(() => undefined);
+    host.onDisconnect(() => void endKept());
+    channel = {
+      postMessage: (message): void => host.postMessage(message),
+      on: (event, listener): unknown => host.on(event, listener),
+      once: (event, listener): unknown => host.once(event, listener),
+      exit: (code): void => {
+        void endKept().then(() => host.exit(code));
+      },
+      congested: (): boolean => host.congested(),
+      onceDrained: (listener): void => host.onceDrained(listener),
+      onDisconnect: (handler): void => host.onDisconnect(handler),
+    };
   }
+  const { codex, providers, resolveCwd, toolReloads } = options;
+  const providerHarnesses =
+    providers &&
+    resolveCwd &&
+    createDaemonProviderHarnesses({
+      ...providers,
+      dataRoot: options.dataRoot,
+      ...(options.secureDataRoot !== undefined && {
+        secureDataRoot: options.secureDataRoot,
+      }),
+      os: options.os,
+      environment: options.environment,
+      ...(options.agentCustody && { agentCustody: options.agentCustody }),
+      ...(options.processes && { processes: options.processes }),
+      ...(claudeOptions && { claude: claudeOptions }),
+      turnRefused: (reason) => new DaemonAgentTurnRefusedError(reason),
+      ...(options.continuations && { continuations: options.continuations }),
+      ...(toolReloads && { toolReloads }),
+      resolveCwd,
+    });
+  const codexSecrets =
+    codex?.secrets && codexTurnSecrets(codex.secrets, codex.turnStarter);
+  const claudeReloads =
+    claudeHarness && options.toolReloads?.wrap(claudeHarness);
   startInProcessDaemonAgentHost({
     channel,
     dataRoot: options.dataRoot,
@@ -220,7 +458,108 @@ export function launchInProcessDaemonAgentHost(options: {
     os: options.os,
     environment: options.environment,
     ...(options.resolveCwd && { resolveCwd: options.resolveCwd }),
-    ...(claudeHarness && { claudeHarness }),
+    ...(options.continuations && { continuations: options.continuations }),
+    codexSuggestions: {
+      wanted: daemonPromptSuggestionsWanted,
+      offer: (suggestion) =>
+        offerDaemonPromptSuggestion(suggestion, (hidden) => ({
+          value: hidden,
+        })),
+      limitMs: DAEMON_PROMPT_SUGGESTION_WAIT_MS,
+    },
+    codexBackgroundWork,
+    codexStoppedByPerson: codexTurnStoppedByPerson,
+    codexAccountModels,
+    ...(codex && {
+      codexApprovals: async (turn): Promise<CodexTurnApprovalSession> =>
+        (
+          await import('./agent-codex-turn-approvals')
+        ).openDaemonCodexTurnApprovals(
+          {
+            port: codex.approvals,
+            turnStarter: codex.turnStarter,
+            ...(codex.checkProjectTool && {
+              checkProjectTool: codex.checkProjectTool,
+            }),
+            ...(codex.onToolCheckError && {
+              onToolCheckError: codex.onToolCheckError,
+            }),
+            ...(codex.botTurn && { botTurn: codex.botTurn }),
+            ...(codex.storedMode && { storedMode: codex.storedMode }),
+            ...(codex.botGoesOn && { botGoesOn: codex.botGoesOn }),
+            ...(codex.onBotModeSaved && {
+              onBotModeSaved: codex.onBotModeSaved,
+            }),
+            dataRoot: options.dataRoot,
+            ...(codexSecrets && { hide: codexSecrets(turn).hide }),
+            ...(codex.localTurn?.(turn.turnRunId) && {
+              shownProvider: 'ollama' as const,
+            }),
+          },
+          turn,
+        ),
+      codexPlans: codex.proposePlan,
+      ...(codex.childFrames && { codexChildFrames: codex.childFrames }),
+      ...(codex.childWatch && { codexChildWatch: codex.childWatch }),
+      ...(codex.onChildrenEnded && {
+        onCodexChildrenEnded: codex.onChildrenEnded,
+      }),
+      ...(codexSecrets && { codexSecrets }),
+      ...(codex.tools && { codexTools: codex.tools }),
+      ...(toolReloads &&
+        codex.tools && {
+          wrapCodex: (
+            turn: NonNullable<InProcessDaemonAgentHostOptions['harness']>,
+          ): NonNullable<InProcessDaemonAgentHostOptions['harness']> => {
+            const wrapped = toolReloads.wrap({
+              run: turn.run.bind(turn),
+              prepare: async (params, signal) =>
+                (await turn.prepare?.(params, signal)) ??
+                turn.refusal?.(params) ??
+                null,
+            });
+            return { ...turn, run: wrapped.run.bind(wrapped) };
+          },
+        }),
+      ...(codex.lease && { codexLease: codex.lease }),
+      ...(codex.holdLease && { codexHoldLease: codex.holdLease }),
+      ...(codex.localTurn && { codexLocalTurn: codex.localTurn }),
+      ...(codex.capabilityRoots && {
+        codexCapabilityRoots: codex.capabilityRoots,
+      }),
+      ...(codex.mcpServers && { codexMcpServers: codex.mcpServers }),
+      ...(codex.hostTools && { codexHostTools: codex.hostTools }),
+      ...(codex.projectEnvironment && {
+        codexProjectEnvironment: codex.projectEnvironment,
+      }),
+      ...(codex.leftWork && { codexLeftWork: codex.leftWork }),
+    }),
+    ...(claudeHarness && {
+      claudeHarness: claudeReloads
+        ? {
+            ...(claudeHarness.prepare && {
+              prepare: claudeHarness.prepare.bind(claudeHarness),
+            }),
+            run: claudeReloads.run.bind(claudeReloads),
+          }
+        : claudeHarness,
+    }),
+    ...(options.children && {
+      subagents: lazyDelegatedChildren(options.children, {
+        dataRoot: options.dataRoot,
+        ...(options.secureDataRoot !== undefined && {
+          secureDataRoot: options.secureDataRoot,
+        }),
+        environment: options.environment,
+      }),
+    }),
+    ...(options.processes && { processes: options.processes }),
+    ...(options.codexHistory && { codexHistory: options.codexHistory }),
+    ...(providerHarnesses && { providerHarnesses }),
+    executionHarness: withDaemonProviderModels((model) =>
+      hostModelFacts.executionHarness(model),
+    ),
+    codexThinkingLevels: daemonPinnedThinkingLevels,
     ...(options.agentCustody && { agentCustody: options.agentCustody }),
     ...options.composition,
   });

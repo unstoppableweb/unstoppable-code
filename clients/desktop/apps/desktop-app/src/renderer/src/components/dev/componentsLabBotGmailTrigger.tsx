@@ -1,8 +1,3 @@
-/**
- * Components lab: the Triggers panel's Gmail tab (CAN-10507) over a made-up
- * poller status. Turn on, the toggle, the filter, Remove, Check again and
- * Connect change only this lab; nothing reads mail or leaves the lab.
- */
 import { useMemo, useRef, useState, type JSX } from 'react';
 import {
   applyBotTriggerChange,
@@ -65,11 +60,6 @@ const GMAIL_ON: BotTriggerSettings = {
   },
 };
 
-/**
- * Editable, as on desktop, with a lab poller: check now finds nothing new
- * and takes a moment; within 2 minutes of the last check it answers the
- * same status, as the real cooldown does.
- */
 function GmailSample({
   id,
   initial,
@@ -160,7 +150,6 @@ function GmailSample({
   );
 }
 
-/** Read only, as web Remote Control shows it. */
 function ReadOnlyGmailSample({
   id,
   triggers,
@@ -265,7 +254,6 @@ const EDITABLE: readonly {
   },
 ];
 
-/** Gmail as the computer sends it to the web: no `since`. */
 const GMAIL_SHOWN: BotGmailTriggerShown = {
   events: { new_mail: true },
   from: ['billing@example.com', '@example.org'],

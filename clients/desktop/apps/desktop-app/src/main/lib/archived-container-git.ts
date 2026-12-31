@@ -1,3 +1,4 @@
+import { journalComparisonPath } from '@canopy/core-runtime/node/worktree/discard-paths';
 import type { AutoArchiveBranchPin } from './auto-archive-branches';
 import {
   matchesRecordedDirectoryIdentity,
@@ -30,12 +31,13 @@ import {
 import {
   assertNoDestructiveRecovery,
   hasDestructiveLifecycle,
+  isProjectDeletionArchive,
   refuseInterruptedArchiveJournal,
   assertNoLegacyArchiveRecovery,
   readDestructiveRecoveryProtection,
 } from './w5-destructive-recovery';
 import { execFile } from 'node:child_process';
-import { assertArchiveWorktreeRemoval } from './archive-worktree-postconditions';
+import { assertArchiveWorktreeRemoval } from '@canopy/core-runtime/node/archive/io/archive-worktree-postconditions';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Dirent, Stats } from 'node:fs';
 import {
@@ -77,21 +79,26 @@ import { getResolvedGitExecutableForSpawn } from './git-executable';
 import {
   isWorktreeSnapshotRefusalError,
   rememberRefusalGitExecutable,
-} from './worktree-snapshot-refusal';
+} from '@canopy/core-runtime/node/git/worktree-snapshot-refusal';
 import { mapWithConcurrency } from './concurrency';
 import {
+  assertCapturedFilesUnchanged,
   assertGitObject,
   archiveGitEnv,
   assertWorktreeSnapshotSupported,
   captureHeadCommitSha,
   captureIndexTreeSha,
+  captureRemovalEvidence,
   captureWorkingTreeSha,
+  findUnchangedSinceRemoval,
+  hasLateFile,
+  type RemovalEvidence,
   ARCHIVED_GIT_DIFF_CANCELLED_MESSAGE,
   resolveRestoreAttributeSource,
   restoreIndexAndWorkingTreeSnapshot,
   streamArchiveTreeDiff,
   setGitTreeSnapshotRuntime,
-} from './git-tree-snapshot';
+} from './desktop-git-tree-snapshot';
 import {
   getFileDiffBetweenTreesWithPaths,
   getGitCommonDir,
@@ -99,11 +106,13 @@ import {
   removeWindowsWorktreeReparsePoints,
 } from './git';
 import { fetchArchivedPullRequestMetadata } from './github-pr';
+import { logMainProcessWarn } from './main-process-logging';
 import {
   getArchivedContainerManifestPath,
   getArchivedContainerGitStateStagedPath,
   getArchivedContainerWorkspaceRootDir,
   getArchivedContainersRootDir,
+  getDataDir,
   getWorkspaceWorktreeDir,
 } from './paths';
 import { resolveProjectReferenceRepoPath } from './project-reference-repo';
@@ -115,12 +124,13 @@ import {
   type MemberCheckoutRepo,
 } from '@canopy/core-runtime/node/workspace/member-checkouts';
 import { readWorkspaceConfig } from './workspace-persistence';
+import { getMemberCheckoutDirName } from './workspace-registry';
 import { readEffectiveWorkspaceConfig } from './workspace-source';
 import { isErrnoException, isRecord } from './type-guards';
 import { validateId } from './validation';
 import { isPathInside } from './path-safety';
 import { captureArchivedWorkspaceRootPayload } from './archived-workspace-root-payload';
-import type { ArchivedQuarantineIdentity } from './archive-quarantine';
+import type { ArchivedQuarantineIdentity } from '@canopy/core-runtime/node/archive/io/archive-quarantine';
 import {
   captureWorktreeKeys,
   runWithCapturedWorktreeKeys,
@@ -129,7 +139,8 @@ import {
   worktreeStorageKey,
   type CapturedWorktreeKeys,
 } from '@canopy/core-runtime/node/w5/worktree-storage-keys';
-export { renameArchiveQuarantine } from './archive-quarantine';
+import { QUARANTINE_CONTENTS_REFUSED } from '@canopy/core-runtime/node/w5/worktree-discard-journal';
+export { renameArchiveQuarantine } from '@canopy/core-runtime/node/archive/io/archive-quarantine';
 export {
   assertArchivedGitStateManifestIdentity,
   buildArchivedContainerSnapshotRef,
@@ -140,24 +151,26 @@ import {
   classifyUnmanagedWorktreeRepository,
   listUnmanagedWorktreeRepositories,
 } from './unmanaged-worktree-repository';
-import { runArchiveIoRequest } from '../archive/archive-io-runner';
+import { runArchiveIoRequest } from '../archive/desktop-archive-io-runner';
 import { removeTreeWithoutAsar } from './remove-tree-without-asar';
-import { removeAbsentWorktreeRegistrations } from './worktree-registration-removal';
+import {
+  canonicalizePossiblyMissingPath,
+  removeAbsentWorktreeRegistrations,
+} from '@canopy/core-runtime/node/git/worktree-registration-removal';
 import {
   ARCHIVE_IO_GIT_RECOVERY_REQUIRED_CODE,
   type ArchiveIoOperationRequest,
-} from '../archive/archive-io-protocol';
+} from '@canopy/core-runtime/node/archive/io/archive-io-protocol';
 
 const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 30_000;
 const GIT_MAX_BUFFER = 8 * 1024 * 1024;
+const FILE_CLOCK_SLACK_MS = 20;
 
 async function captureArchivedWorktreeKeys(
   workspaceId: string,
   containerId: string,
 ): Promise<CapturedWorktreeKeys> {
-  // Before its manifest is committed the archived row is still listed, and
-  // the seams return its keys; with neither, the ID is every key, as before.
   const listedKeys = (): CapturedWorktreeKeys => ({
     workspaceId,
     worktreeId: containerId,
@@ -180,7 +193,6 @@ async function captureArchivedWorktreeKeys(
   }
   const row =
     manifest.kind === 'worktree' ? manifest.originalWorktree : undefined;
-  // The archived row owns the checkout path even if a restore reused its ID.
   return row?.uuid === containerId
     ? captureWorktreeKeys(workspaceId, row)
     : {
@@ -190,9 +202,32 @@ async function captureArchivedWorktreeKeys(
         checkoutName: containerId,
       };
 }
+
+export async function archivedFilePaths(
+  workspaceId: string,
+  containerId: string,
+  repoId: string,
+  filePath: string,
+): Promise<string[]> {
+  const captured = await captureArchivedWorktreeKeys(workspaceId, containerId);
+  const root = await canonicalizePossiblyMissingPath(
+    runWithCapturedWorktreeKeys(captured, () =>
+      getWorkspaceWorktreeDir(workspaceId, containerId),
+    ),
+  );
+  if (repoId === SINGLE_REPO_USAGE_REPO_ID || repoId === WORKSPACE_ROOT_REPO_ID)
+    return [join(root, filePath)];
+  const folders = new Set([
+    repoId,
+    getMemberCheckoutDirName(workspaceId, containerId, repoId),
+  ]);
+  return [...folders].map((folder) => join(root, 'repos', folder, filePath));
+}
+
 const CAPTURE_CONCURRENCY = 2;
 const PULL_REQUEST_CAPTURE_TIMEOUT_MS = 5_000;
 const ARCHIVE_CACHE_MAX_ENTRIES = 4;
+const REMOVAL_EVIDENCE_MAX_ARCHIVES = 16;
 const ARCHIVE_CACHE_MAX_RECORDS = 100_000;
 setGitTreeSnapshotRuntime({
   resolveExecutable: () => getResolvedGitExecutableForSpawn(process.env),
@@ -324,7 +359,6 @@ export interface ArchivedContainerTeardownTarget {
   repoId: string;
   referenceRepoPath: string;
   quarantineRepoPath: string;
-  /** Where the checkout was before the quarantine move. */
   preMoveRepoPath: string;
   branchName?: string;
   expectedBranchTip?: string;
@@ -334,6 +368,7 @@ export interface ArchivedContainerTeardownPlan {
   canonicalPath: string;
   quarantinePath: string;
   alreadyRemoved: boolean;
+  verifyRemaining?: (repoId?: string) => Promise<void>;
   targets: ArchivedContainerTeardownTarget[];
   pendingBranchDeletions?: ArchivedContainerBranchDeletion[];
   branchDeletionMode?: ArchivedContainerBranchDeletionMode;
@@ -356,6 +391,24 @@ async function runGit(
     },
   );
   return stdout.trim();
+}
+
+function expectedSnapshotTrees(
+  repository: Pick<
+    ArchivedGitRepositoryState,
+    'referenceRepoPath' | 'indexSnapshotCommit' | 'worktreeSnapshotCommit'
+  >,
+): Promise<[string, string]> {
+  return Promise.all([
+    runGit(repository.referenceRepoPath, [
+      'rev-parse',
+      `${repository.indexSnapshotCommit}^{tree}`,
+    ]),
+    runGit(repository.referenceRepoPath, [
+      'rev-parse',
+      `${repository.worktreeSnapshotCommit}^{tree}`,
+    ]),
+  ]);
 }
 
 async function pathExists(filePath: string): Promise<boolean> {
@@ -622,14 +675,23 @@ function isPrePullRequestReadyDescriptor(value: unknown): value is {
   );
 }
 
+export async function archivedGitTeardownPathsMatch(
+  workspaceId: string,
+  teardown: ArchivedGitTeardownJournal,
+  canonicalPath: string,
+  quarantinePath: string,
+): Promise<boolean> {
+  const root = getDataDir();
+  const [checkout, quarantine] = await Promise.all([
+    journalComparisonPath(root, workspaceId, teardown.canonicalPath),
+    journalComparisonPath(root, workspaceId, teardown.quarantinePath),
+  ]);
+  return checkout === canonicalPath && quarantine === quarantinePath;
+}
+
 export async function readArchivedGitStagedDescriptor(
   workspaceId: string,
   containerId: string,
-  /**
-   * `recoveryOnly` skips the pinned-repository check. `readOnly` returns a
-   * legacy ready descriptor normalized but leaves the file as it is, for
-   * admission checks that must run before any effect.
-   */
   options?: { recoveryOnly?: boolean; readOnly?: boolean },
 ): Promise<ArchivedGitStagedDescriptor | null> {
   const filePath = getArchivedContainerGitStateStagedPath(
@@ -650,8 +712,6 @@ export async function readArchivedGitStagedDescriptor(
     throw new Error(`Invalid archived Git staged descriptor: ${filePath}`);
   }
   if (isPrePullRequestReadyDescriptor(parsed)) {
-    // A ready capture with a teardown journal may be the only remaining copy.
-    // Missing optional PR metadata must never downgrade that capture to partial.
     if (parsed.teardown) {
       const descriptor: ArchivedGitReadyStagedDescriptor = {
         ...parsed,
@@ -683,9 +743,12 @@ export async function readArchivedGitStagedDescriptor(
         getWorkspaceWorktreeDir(workspaceId, containerId),
       );
       if (
-        resolve(parsed.teardown.canonicalPath) !== canonicalPath ||
-        resolve(parsed.teardown.quarantinePath) !==
-          quarantinePathFor(canonicalPath)
+        !(await archivedGitTeardownPathsMatch(
+          workspaceId,
+          parsed.teardown,
+          canonicalPath,
+          quarantinePathFor(canonicalPath),
+        ))
       ) {
         throw new Error(
           'Archived Git recovery paths failed integrity validation.',
@@ -726,11 +789,6 @@ async function persistStagedDescriptor(
   );
 }
 
-/**
- * Qualify the complete remaining deletion set before publishing its first
- * intent. Each ref must lie in this container's namespace and still name its
- * recorded commit; the source journal's identities are never consulted.
- */
 export async function qualifyArchiveRecoveryRefDeletion(
   receipt: ArchiveRecoveryReceipt,
 ): Promise<void> {
@@ -783,7 +841,6 @@ export async function qualifyArchiveRecoveryRefDeletion(
   }
 }
 
-/** Intent is durable; compare-and-delete remains authoritative even after qualification. */
 export async function deleteArchiveRecoveryRefs(
   receipt: ArchiveRecoveryReceipt,
 ): Promise<void> {
@@ -817,7 +874,6 @@ export async function deleteArchiveRecoveryRefs(
   }
 }
 
-/** Inspect the full namespace, including refs pinned before descriptor publication. */
 export async function inspectArchiveRecoveryRepositories(args: {
   workspaceId: string;
   containerId: string;
@@ -908,11 +964,6 @@ export async function pinArchivedContainerSnapshotRef(args: {
   }
 }
 
-/**
- * CAN-5334: read-only. Where a recorded snapshot ref stands in `repoPath`,
- * and whether that repository holds the recorded snapshot commit, which only
- * the captured repository has. Git failures throw.
- */
 export async function inspectArchivedContainerSnapshotRef(args: {
   repoPath: string;
   refName: string;
@@ -968,7 +1019,6 @@ async function resolveRepositoryDefinitions(args: {
   return (await resolveRepositoryDefinitionsWithMembers(args)).definitions;
 }
 
-/** Definitions per member, and the multi-repo members in config order. */
 async function resolveRepositoryDefinitionsWithMembers(args: {
   workspaceId: string;
   workspaceType: 'single-repo' | 'multi-repo';
@@ -1043,13 +1093,6 @@ async function resolveRepositoryDefinitionsWithMembers(args: {
   };
 }
 
-/**
- * One member definition per checkout that members sharing a repository share:
- * the member a ready staged capture recorded, else the first member, owner
- * first, whose folder exists (a row created before grouping may hold an
- * alias's folder). Otherwise an included group keeps its owner and an
- * unscoped one is skipped.
- */
 async function oneDefinitionPerCheckout(
   definitions: ArchivedRepositoryDefinition[],
   members: readonly MemberCheckoutRepo[],
@@ -1149,7 +1192,6 @@ export async function assertArchivedGitStateMatchesWorkspace(args: {
   });
 }
 
-/** Capture one bounded, immutable pull-request result per Git repository. */
 export async function captureArchivedPullRequestMetadata(
   repositories: ArchivedGitRepositoryState[],
 ): Promise<ArchivedPullRequestCapture> {
@@ -1272,11 +1314,7 @@ export async function repinArchivedGitState(
 
 export async function releaseArchivedGitState(
   gitState: ArchivedGitState,
-  operations: {
-    deleteRef?: typeof deleteArchivedContainerSnapshotRef;
-  } = {},
 ): Promise<void> {
-  const deleteRef = operations.deleteRef ?? deleteArchivedContainerSnapshotRef;
   try {
     for (const repository of gitState.repositories) {
       if (
@@ -1286,7 +1324,7 @@ export async function releaseArchivedGitState(
         )
       )
         continue;
-      await deleteRef({
+      await deleteArchivedContainerSnapshotRef({
         repoPath: repository.referenceRepoPath,
         refName: repository.snapshotRef,
         expectedCommit: repository.worktreeSnapshotCommit,
@@ -1375,10 +1413,6 @@ async function buildArchiveGitCaptureInputs(args: {
   );
 }
 
-/**
- * The repositories a Git capture of this worktree archives. Throws where the
- * capture refuses its repository set, before any Git effect of its own.
- */
 async function selectArchivedGitCaptureDefinitions(args: {
   workspaceId: string;
   containerId: string;
@@ -1428,12 +1462,6 @@ async function selectArchivedGitCaptureDefinitions(args: {
   return definitions;
 }
 
-/**
- * Read-only (CAN-4985): the source repositories a Git capture of this worktree
- * would open, given its staged descriptor. Throws where that capture rejects
- * its repository set: a configuration it cannot resolve, no repository, or a
- * ready capture that no longer matches the configuration.
- */
 export async function readArchivedGitCaptureSourceRepositories(args: {
   workspaceId: string;
   containerId: string;
@@ -1462,7 +1490,6 @@ export async function captureArchivedContainerGitState(args: {
   workspaceType: 'single-repo' | 'multi-repo';
   worktreePath: string;
   persistedWorktree: WorktreeData;
-  /** Root-only multi-repo archives may contain files but no Git checkout. */
   allowEmptyRepositories?: boolean;
   verifyCapturedBranches?: boolean;
 }): Promise<{
@@ -1472,8 +1499,6 @@ export async function captureArchivedContainerGitState(args: {
 }> {
   validateId(args.workspaceId, 'workspaceId');
   validateId(args.containerId, 'containerId');
-  // The container is the row's ID, or its old name for an archive a build
-  // before UUID IDs began.
   if (
     !worktreeSavedReferencesOfRow(args.persistedWorktree).includes(
       args.containerId,
@@ -1494,14 +1519,6 @@ export async function captureArchivedContainerGitState(args: {
   let existing = await runWithCapturedWorktreeKeys(captured, () =>
     readArchivedGitStagedDescriptor(args.workspaceId, args.containerId),
   );
-  // CAN-3039: a checkout deleted outside the app cannot be captured, whether or
-  // not an earlier attempt already staged a partial descriptor. Report it the
-  // same way in both cases so the archive path degrades to a Git-less container
-  // instead of failing once with a raw per-repository capture error and only
-  // succeeding on the retry that finds the descriptor this attempt stages.
-  // A `ready` descriptor still resolves below — its snapshots are already
-  // pinned outside the worktree — and a teardown journal deliberately keeps
-  // requiring recovery, since its canonical path is absent by design.
   if (!existing || (existing.status === 'capturing' && !existing.teardown)) {
     if (
       args.allowEmptyRepositories !== true &&
@@ -1661,11 +1678,6 @@ export async function captureArchivedContainerGitState(args: {
       pullRequestMetadata,
     };
   } catch (error) {
-    // The worker publishes each pinned ref to the staged descriptor before it
-    // reports success. Re-read that durable state because a lost response can
-    // leave the in-memory descriptor empty even though refs were published.
-    // Preserve every valid descriptor here: the next capture/retention pass is
-    // the single recovery owner and can release exactly the recorded refs.
     try {
       const publishedDescriptor = await runWithCapturedWorktreeKeys(
         captured,
@@ -1679,9 +1691,7 @@ export async function captureArchivedContainerGitState(args: {
           descriptor,
         );
       }
-    } catch {
-      // Keep unreadable recovery evidence intact for explicit repair.
-    }
+    } catch {}
     if (gitExecutable !== undefined && isWorktreeSnapshotRefusalError(error))
       rememberRefusalGitExecutable(error, gitExecutable);
     throw error;
@@ -1720,9 +1730,6 @@ async function listArchivedContainerTeardownTargets(
     const canonicalTargetPath = await realpath(configuredPath).catch(
       (error: unknown) => {
         if (isErrnoException(error) && error.code === 'ENOENT') {
-          // Git worktree removal can complete for one child before a crash.
-          // Keep its expected lexical path so stale registrations can still
-          // be compared and pruned while teardown continues for siblings.
           return expectedCanonicalPath;
         }
         throw error;
@@ -1972,13 +1979,6 @@ async function snapshotsMatchAtPath(args: {
   return true;
 }
 
-/**
- * CAN-5334: whether an unverified checkout quarantine still matches its
- * pinned snapshots, as a project deletion's redo would decide, with Git
- * failures kept apart from a mismatch. It runs the redo's own idempotent
- * `git worktree repair` first; nothing else is written. `snapshotsMatchAtPath`
- * keeps its boolean contract.
- */
 export async function verifyArchivedGitQuarantineSnapshots(
   workspaceId: string,
   containerId: string,
@@ -2000,10 +2000,34 @@ export async function verifyArchivedGitQuarantineSnapshots(
     const quarantinePath = quarantinePathFor(canonicalPath);
     if (
       !descriptor?.teardown ||
-      descriptor.repositories.length === 0 ||
-      resolve(descriptor.teardown.quarantinePath) !== quarantinePath
+      (await journalComparisonPath(
+        getDataDir(),
+        workspaceId,
+        descriptor.teardown.quarantinePath,
+      )) !== quarantinePath
     )
       return 'error';
+    if (descriptor.teardown.phase === 'verified') {
+      if (!(await optionalGitMetadataInfo(quarantinePath))) return 'match';
+      await assertArchivedGitQuarantineOwned({ descriptor, quarantinePath });
+      const retainedRoot = getArchivedContainerWorkspaceRootDir(
+        workspaceId,
+        containerId,
+      );
+      return (await remainingQuarantineMatches({
+        workspaceId,
+        containerId,
+        descriptor,
+        quarantinePath,
+        ...(descriptor.teardown.workspaceRootPayload ||
+        (await pathExists(retainedRoot))
+          ? { retainedRoot }
+          : {}),
+      }))
+        ? 'match'
+        : 'mismatch';
+    }
+    if (descriptor.repositories.length === 0) return 'error';
     const config = await readWorkspaceConfig(workspaceId);
     if (config.type !== 'single-repo' && config.type !== 'multi-repo')
       return 'error';
@@ -2024,19 +2048,12 @@ export async function verifyArchivedGitQuarantineSnapshots(
         repoPath,
         repository.attributePolicy ?? 'legacy',
       );
-      const [head, indexTree, worktreeTree, expectedIndex, expectedWorktree] =
+      const [head, indexTree, worktreeTree, [expectedIndex, expectedWorktree]] =
         await Promise.all([
           captureHeadCommitSha(repoPath),
           captureIndexTreeSha(repoPath, attributes),
           captureWorkingTreeSha(repoPath, attributes),
-          runGit(repository.referenceRepoPath, [
-            'rev-parse',
-            `${repository.indexSnapshotCommit}^{tree}`,
-          ]),
-          runGit(repository.referenceRepoPath, [
-            'rev-parse',
-            `${repository.worktreeSnapshotCommit}^{tree}`,
-          ]),
+          expectedSnapshotTrees(repository),
         ]);
       if (
         head !== repository.headCommit ||
@@ -2074,11 +2091,10 @@ export async function assertArchivedGitQuarantineOwned(args: {
 export async function workspaceRootPayloadDigest(args: {
   rootPath: string;
   managedRepoIds?: ReadonlySet<string>;
+  includeEntry?: (relativePath: string) => boolean;
 }): Promise<string | null> {
   if (!(await pathExists(args.rootPath))) return null;
   const digest = createHash('sha256');
-  // A new ReadStream allocates fresh backing buffers for every small file.
-  // Reuse one buffer across this walk; concurrent digest calls own their own.
   let readBuffer: Buffer | undefined;
   const walk = async (
     directory: string,
@@ -2119,6 +2135,7 @@ export async function workspaceRootPayloadDigest(args: {
       const relativePath = relativeDirectory
         ? `${relativeDirectory}/${entry.name}`
         : entry.name;
+      if (args.includeEntry && !args.includeEntry(relativePath)) continue;
       const entryPath = join(directory, entry.name);
       const stats = await lstat(entryPath);
       const mode =
@@ -2179,6 +2196,171 @@ async function workspaceRootPayloadMatchesAtPath(args: {
       }),
     ]);
     return capturedDigest !== null && capturedDigest === quarantinedDigest;
+  } catch {
+    return false;
+  }
+}
+
+async function remainingRootPayloadMatches(
+  quarantinePath: string,
+  retainedRoot: string,
+  repositories: ArchivedGitRepositoryState[],
+): Promise<boolean> {
+  const remaining = new Set<string>();
+  const current = await workspaceRootPayloadDigest({
+    rootPath: quarantinePath,
+    managedRepoIds: new Set(
+      repositories
+        .filter((repo) => repo.relativePath !== '.')
+        .map((repo) => repo.repoId),
+    ),
+    includeEntry: (path) => {
+      remaining.add(path);
+      return true;
+    },
+  });
+  if (!current) return false;
+  if (!remaining.size) return true;
+  return (
+    current ===
+    (await workspaceRootPayloadDigest({
+      rootPath: retainedRoot,
+      includeEntry: (path) => remaining.has(path),
+    }))
+  );
+}
+
+const removalEvidence = new Map<
+  string,
+  { enteredAt: string; entries: RemovalEvidence }
+>();
+
+async function rememberBeforeRemoval(
+  workspaceId: string,
+  containerId: string,
+  teardown: Pick<ArchivedGitTeardownJournal, 'quarantinePath' | 'enteredAt'>,
+): Promise<void> {
+  if (!isProjectDeletionArchive()) return;
+  const { quarantinePath, enteredAt } = teardown;
+  const key = getArchivedContainerGitStateStagedPath(workspaceId, containerId);
+  removalEvidence.delete(key);
+  try {
+    const entries = await captureRemovalEvidence({
+      rootPath: quarantinePath,
+      since: Date.parse(enteredAt) - FILE_CLOCK_SLACK_MS,
+    });
+    if (entries.size === 0) return;
+    removalEvidence.set(key, { enteredAt, entries });
+  } catch (error) {
+    logMainProcessWarn(
+      'Could not record the old files of a worktree before its removal',
+      { workspaceId, containerId, error },
+    );
+  }
+  const [oldest] = removalEvidence.keys();
+  if (
+    oldest !== undefined &&
+    removalEvidence.size > REMOVAL_EVIDENCE_MAX_ARCHIVES
+  )
+    removalEvidence.delete(oldest);
+}
+
+async function remainingQuarantineMatches(args: {
+  workspaceId: string;
+  containerId: string;
+  descriptor: ArchivedGitStagedDescriptor;
+  quarantinePath: string;
+  retainedRoot?: string;
+  verifyCapturedBranches?: boolean;
+  repoId?: string;
+}): Promise<boolean> {
+  const { descriptor, quarantinePath, retainedRoot } = args;
+  const { repositories, teardown } = descriptor;
+  if (!teardown) return false;
+  const since = Date.parse(teardown.enteredAt) - FILE_CLOCK_SLACK_MS;
+  const members = repositories.filter((repo) => repo.relativePath !== '.');
+  const skip = members.map((repo) => repo.relativePath);
+  const member = members.find((repo) => repo.repoId === args.repoId);
+  const remembered = removalEvidence.get(
+    getArchivedContainerGitStateStagedPath(args.workspaceId, args.containerId),
+  );
+  try {
+    const unchanged =
+      remembered?.enteredAt === teardown.enteredAt
+        ? await findUnchangedSinceRemoval({
+            rootPath: quarantinePath,
+            since,
+            evidence: remembered.entries,
+          })
+        : undefined;
+    const checkedAt = Date.now() - FILE_CLOCK_SLACK_MS;
+    for (const repository of member ? [member] : repositories) {
+      const isRoot = repository.relativePath === '.';
+      const repoPath = isRoot
+        ? quarantinePath
+        : join(quarantinePath, repository.relativePath);
+      const info = await optionalGitMetadataInfo(repoPath);
+      if (!info) continue;
+      if (
+        !info.isDirectory() ||
+        !(await lstat(join(repoPath, '.git'))).isFile()
+      )
+        return false;
+      const [head, indexTree, [expectedIndexTree, expectedWorktreeTree]] =
+        await Promise.all([
+          captureHeadCommitSha(repoPath),
+          captureIndexTreeSha(repoPath),
+          expectedSnapshotTrees(repository),
+        ]);
+      if (
+        head !== repository.headCommit ||
+        indexTree !== expectedIndexTree ||
+        (args.verifyCapturedBranches &&
+          (await getCurrentBranch(repoPath)) !==
+            (repository.branchName ?? 'HEAD'))
+      )
+        return false;
+      const files = await assertCapturedFilesUnchanged(
+        repoPath,
+        expectedWorktreeTree,
+        repository.attributePolicy ?? 'legacy',
+      );
+      if (
+        !(isRoot && retainedRoot) &&
+        (await hasLateFile({
+          rootPath: repoPath,
+          since,
+          captured: { files, checkedAt },
+          unchanged,
+          ...(isRoot ? { skip } : {}),
+        }))
+      )
+        return false;
+    }
+    if (member) return true;
+    const rootIsRepository = members.length !== repositories.length;
+    if (
+      !rootIsRepository &&
+      (await optionalGitMetadataInfo(join(quarantinePath, '.git')))
+    )
+      return false;
+    if (retainedRoot)
+      return (
+        (await remainingRootPayloadMatches(
+          quarantinePath,
+          retainedRoot,
+          repositories,
+        )) &&
+        !(await hasLateFile({
+          rootPath: quarantinePath,
+          since: checkedAt,
+          skip,
+        }))
+      );
+    return (
+      rootIsRepository ||
+      !(await hasLateFile({ rootPath: quarantinePath, since, unchanged, skip }))
+    );
   } catch {
     return false;
   }
@@ -2354,9 +2536,6 @@ async function rollbackPendingQuarantine(args: {
   const { teardown: _teardown, ...capture } = args.descriptor;
   void _teardown;
   try {
-    // Persist the canonical-path state before releasing refs. If this cleanup
-    // is interrupted, the next capture verifies the live checkout and safely
-    // discards any stale ready descriptor before recapturing it.
     await persistStagedDescriptor(args.workspaceId, args.containerId, capture);
     await releaseArchivedGitState({
       version: 1,
@@ -2384,11 +2563,6 @@ async function rollbackPendingQuarantine(args: {
   );
 }
 
-/**
- * Establishes the irreversible-delete commit point. The whole checkout is
- * first renamed on the same volume, repaired, and revalidated against the
- * pinned snapshots. Callers may delete only the returned quarantine path.
- */
 export async function prepareArchivedContainerTeardown(args: {
   workspaceId: string;
   containerId: string;
@@ -2434,7 +2608,6 @@ export async function prepareArchivedContainerTeardown(args: {
   if (args.resumeRecordedBranchDeletion && !descriptor.teardown) {
     throw new Error('The recorded archive teardown is unavailable.');
   }
-  // A resumed quarantine owns the branch targets and their deletion mode.
   const deleteBranches = args.resumeRecordedBranchDeletion
     ? undefined
     : args.deleteBranches;
@@ -2462,8 +2635,12 @@ export async function prepareArchivedContainerTeardown(args: {
 
   if (descriptor.teardown) {
     if (
-      resolve(descriptor.teardown.canonicalPath) !== canonicalPath ||
-      resolve(descriptor.teardown.quarantinePath) !== quarantinePath
+      !(await archivedGitTeardownPathsMatch(
+        args.workspaceId,
+        descriptor.teardown,
+        canonicalPath,
+        quarantinePath,
+      ))
     ) {
       throw new Error(
         'Archived Git teardown paths failed integrity validation.',
@@ -2486,12 +2663,34 @@ export async function prepareArchivedContainerTeardown(args: {
   let canonicalExists = await pathExists(canonicalPath);
   let quarantineExists = await pathExists(quarantinePath);
   if (descriptor.teardown?.phase === 'verified') {
-    if (quarantineExists) {
-      await assertArchivedGitQuarantineOwned({
-        descriptor,
-        quarantinePath,
-      });
-    }
+    const retainedRoot = getArchivedContainerWorkspaceRootDir(
+      args.workspaceId,
+      args.containerId,
+    );
+    const rootRetained =
+      args.workspaceRootCapture !== undefined ||
+      descriptor.teardown.workspaceRootPayload !== undefined;
+    const verifyRemaining = async (repoId?: string): Promise<void> => {
+      if (!(await optionalGitMetadataInfo(quarantinePath))) return;
+      await assertArchivedGitQuarantineOwned({ descriptor, quarantinePath });
+      if (
+        !(await remainingQuarantineMatches({
+          workspaceId: args.workspaceId,
+          containerId: args.containerId,
+          descriptor,
+          quarantinePath,
+          verifyCapturedBranches: args.verifyCapturedBranches,
+          repoId,
+          ...(rootRetained ? { retainedRoot } : {}),
+        }))
+      )
+        await refuseInterruptedArchiveJournal(
+          args.workspaceId,
+          captured.worktreeId,
+          QUARANTINE_CONTENTS_REFUSED,
+        );
+    };
+    if (quarantineExists) await verifyRemaining();
     descriptor = await retainUnmanagedClonePayload({
       workspaceId: args.workspaceId,
       containerId: args.containerId,
@@ -2522,20 +2721,14 @@ export async function prepareArchivedContainerTeardown(args: {
           descriptor,
           canonicalPath,
           quarantinePath,
-          getArchivedContainerWorkspaceRootDir(
-            args.workspaceId,
-            args.containerId,
-          ),
+          retainedRoot,
         ),
+        verifyRemaining,
         pendingBranchDeletions:
           descriptor.teardown?.pendingBranchDeletions ?? [],
         branchDeletionMode: descriptor.teardown?.branchDeletionMode,
       };
     }
-    // CAN-5717: skipping the worker must not skip its removal postconditions.
-    // A verified descriptor is not evidence that Git actually unregistered the
-    // checkout. Retry cannot attribute a gitdir-less orphan, so never scan or
-    // delete administrative residue here, regardless of its contents.
     for (const repository of descriptor.repositories) {
       await assertArchiveWorktreeRemoval(
         [
@@ -2562,6 +2755,7 @@ export async function prepareArchivedContainerTeardown(args: {
     };
   }
 
+  const checkedAt = Date.now() - FILE_CLOCK_SLACK_MS;
   if (descriptor.teardown?.phase === 'quarantine-pending') {
     if (canonicalExists && quarantineExists) {
       throw new Error(
@@ -2590,6 +2784,10 @@ export async function prepareArchivedContainerTeardown(args: {
         });
       }
       await repairMovedWorktrees(repairDefinitions, quarantinePath);
+      await rememberBeforeRemoval(args.workspaceId, args.containerId, {
+        quarantinePath,
+        enteredAt: descriptor.teardown.enteredAt,
+      });
       if (
         !(await snapshotsMatchAtPath({
           repositories: descriptor.repositories,
@@ -2713,6 +2911,10 @@ export async function prepareArchivedContainerTeardown(args: {
       descriptor,
     );
     await repairMovedWorktrees(repairDefinitions, quarantinePath);
+    await rememberBeforeRemoval(args.workspaceId, args.containerId, {
+      quarantinePath,
+      enteredAt,
+    });
     if (
       !(await snapshotsMatchAtPath({
         repositories: descriptor.repositories,
@@ -2760,6 +2962,27 @@ export async function prepareArchivedContainerTeardown(args: {
     quarantinePath,
     expectedCreatedAt: args.expectedCreatedAt,
   });
+  if (
+    (args.workspaceRootCapture !== undefined ||
+      descriptor.teardown?.workspaceRootPayload !== undefined) &&
+    (!(await snapshotsMatchAtPath({
+      repositories: descriptor.repositories,
+      rootPath: quarantinePath,
+      verifyCapturedBranches: args.verifyCapturedBranches,
+    })) ||
+      (await hasLateFile({
+        rootPath: quarantinePath,
+        since: checkedAt,
+        skip: descriptor.repositories
+          .map((repo) => repo.relativePath)
+          .filter((path) => path !== '.'),
+      })))
+  )
+    await refuseInterruptedArchiveJournal(
+      args.workspaceId,
+      captured.worktreeId,
+      QUARANTINE_CONTENTS_REFUSED,
+    );
   if (deleteBranches === false) {
     descriptor = await clearPendingBranchDeletions(
       args.workspaceId,
@@ -2794,12 +3017,14 @@ export async function completeArchivedContainerGitCapture(
   workspaceId: string,
   containerId: string,
 ): Promise<void> {
-  await rm(getArchivedContainerGitStateStagedPath(workspaceId, containerId), {
-    force: true,
-  });
+  const stagedPath = getArchivedContainerGitStateStagedPath(
+    workspaceId,
+    containerId,
+  );
+  await rm(stagedPath, { force: true });
+  removalEvidence.delete(stagedPath);
 }
 
-/** Releases only disposable, pre-teardown capture state for the janitor. */
 export async function discardIncompleteArchivedGitCapture(
   workspaceId: string,
   containerId: string,
@@ -2873,12 +3098,6 @@ function attributeSourceOptions(attributeSource: string | undefined): {
   return attributeSource === undefined ? {} : { attributeSource };
 }
 
-/**
- * CAN-6776: each archived repository's attribute source, keyed by its
- * reference repository path, for every repository captured while ignoring
- * in-tree attributes. Resolve it before creating the restore destination: it
- * refuses on a Git or external attribute that cannot reproduce the snapshot.
- */
 export async function resolveArchivedGitRestoreAttributeSources(
   manifest: ArchivedContainerManifestV2,
 ): Promise<Map<string, string>> {
@@ -2898,14 +3117,7 @@ export async function resolveArchivedGitRestoreAttributeSources(
 }
 
 export interface ArchivedContainerRestoreBaseBranches {
-  /**
-   * The full `refs/heads/` or `refs/remotes/origin/` ref of each repository's
-   * base, the one checked to contain its captured tip. Restore checks and
-   * creates from this exact ref: a bare name can resolve elsewhere, as a
-   * branch named like a commit id does.
-   */
   baseRefsByRepo: ReadonlyMap<string, string>;
-  /** User-facing warnings returned with an otherwise successful restore. */
   warnings: string[];
 }
 
@@ -2922,12 +3134,6 @@ function restoreBaseBranchCandidates(branchName: string): string[] {
   return [`refs/heads/${branchName}`, `refs/remotes/origin/${branchName}`];
 }
 
-/**
- * Selects only locally available base refs that still contain their captured
- * archive-time tip. No fetch is performed: a stale, deleted, or rewritten
- * branch falls back to the existing restore start point and produces a toast
- * warning after restore succeeds.
- */
 export async function resolveArchivedContainerRestoreBaseBranches(
   manifest: ArchivedContainerManifestV2,
 ): Promise<ArchivedContainerRestoreBaseBranches> {
@@ -2955,9 +3161,7 @@ export async function resolveArchivedContainerRestoreBaseBranches(
         ]);
         selected = candidate;
         break;
-      } catch {
-        // The ref exists but was rewritten, or the archived tip is unavailable.
-      }
+      } catch {}
     }
     if (selected) {
       baseRefsByRepo.set(repository.repoId, selected);
@@ -2970,11 +3174,6 @@ export async function resolveArchivedContainerRestoreBaseBranches(
   return { baseRefsByRepo, warnings };
 }
 
-/**
- * Validates purge targets without requiring refs that may already have been
- * released by an interrupted prior purge. Existing refs must still match the
- * immutable manifest; all repository paths and ref names are recomputed.
- */
 export async function assertArchivedGitStatePurgeable(
   manifest: Pick<
     ArchivedContainerManifestV2,
@@ -3219,8 +3418,6 @@ async function loadChangesManifest(
   workspaceId: string,
   containerId: string,
 ): Promise<ArchivedContainerManifestV2> {
-  // Keep this local import to break the archived-containers <-> archived-git
-  // module cycle while deferring archive-manifest loading until it is needed.
   const { readArchivedContainerManifest } =
     await import('./archived-containers');
   const manifest = await readArchivedContainerManifest(
@@ -3534,19 +3731,12 @@ async function finishVerifiedTeardown(args: {
   quarantinePath: string;
 }): Promise<void> {
   const descriptor = await retainUnmanagedClonePayload(args);
-  // Validate retained dependencies while every link is still observable. If
-  // cleanup ran first, a junction introduced after the receipt was written
-  // could disappear before the dependency check and let recovery delete the
-  // quarantine instead of preserving it for attention.
   const targets = await listArchivedContainerTeardownTargets(
     descriptor,
     args.canonicalPath,
     args.quarantinePath,
     getArchivedContainerWorkspaceRootDir(args.workspaceId, args.containerId),
   );
-  // Once validation succeeds, fail closed before the registered-worktree
-  // removal below can traverse a Windows directory junction. The shared
-  // removal helper repeats this check for each registered worktree.
   await removeWindowsWorktreeReparsePoints(args.quarantinePath);
   targets.sort((left, right) =>
     resolve(left.quarantineRepoPath) === resolve(args.quarantinePath)
@@ -3616,10 +3806,6 @@ async function continueRecoveredArchive(args: {
   workspaceType: 'single-repo' | 'multi-repo';
   preserveBranches: boolean;
 }): Promise<void> {
-  // Re-enter the normal archive orchestration so the ready descriptor is
-  // reused and the already-completed teardown advances through payload
-  // relocation, version-2 manifest commit, and descriptor cleanup. The
-  // dynamic import avoids the worktree-service -> archived-git module cycle.
   const { archiveSingleRepoWorktree, archiveMultiRepoWorktree } =
     await import('./worktree-service');
   const response =
@@ -3643,12 +3829,9 @@ async function continueRecoveredArchive(args: {
   }
 }
 
-/** Best-effort startup recovery for journals interrupted during quarantine. */
 export async function recoverArchivedGitTeardownsForWorkspace(
   workspaceId: string,
 ): Promise<void> {
-  // Intentional local import breaks the Git/recovery initialization cycle;
-  // build:e2e verifies this module resolves in packaged Electron main bytecode.
   const { recoverArchivedFileTeardownsForWorkspace } =
     await import('./archived-container-recovery');
   await recoverArchivedFileTeardownsForWorkspace(workspaceId);
@@ -3711,14 +3894,8 @@ export async function recoverArchivedGitTeardownsForWorkspace(
       ]);
       if (descriptor.teardown.phase === 'verified') {
         if (descriptor.status !== 'ready') {
-          // Incomplete legacy descriptors may retain a verified journal. Keep
-          // their quarantine and recovery material intact until recapture can
-          // produce the metadata required to commit a version-2 archive.
           continue;
         }
-        // A verified journal has crossed the irreversible boundary. Never
-        // touch a recreated canonical occupant; finish only the recomputed
-        // quarantine target and stale Git worktree registrations.
         if (quarantineExists) {
           await finishVerifiedTeardown({
             workspaceId,
@@ -3746,8 +3923,6 @@ export async function recoverArchivedGitTeardownsForWorkspace(
       }
       if (!canonicalExists && quarantineExists) {
         if (descriptor.status !== 'ready') {
-          // Incomplete descriptors keep the quarantine as recovery material
-          // until recapture can produce a commit-ready archive.
           continue;
         }
         const repairDefinitions = capturedRepositoryDefinitions(
@@ -3808,17 +3983,9 @@ export async function recoverArchivedGitTeardownsForWorkspace(
   }
 }
 
-/**
- * Removes only refs proven orphaned inside this workspace's namespace. A
- * corrupt manifest/descriptor aborts reconciliation conservatively; no GC is
- * run because other archives may share the object database.
- * Caller holds the workspace archive operation lock throughout the sweep.
- */
 export async function reconcileArchivedGitRefsForWorkspace(
   workspaceId: string,
 ): Promise<void> {
-  // Check only the workspace-level record here. Container records are
-  // isolated below so one flagged archive cannot stop sibling ref pruning.
   await assertNoDestructiveRecovery(workspaceId, '', true);
   const config = await readWorkspaceConfig(workspaceId);
   if (config.type !== 'single-repo' && config.type !== 'multi-repo') return;
@@ -3826,18 +3993,16 @@ export async function reconcileArchivedGitRefsForWorkspace(
     workspaceId,
     workspaceType: config.type,
   });
-  // Lifecycle evidence can outlive both the child's row and archive directory.
   const recoveryProtection =
     await readDestructiveRecoveryProtection(workspaceId);
   const recoveryHolds = await readArchiveRecoveryHolds(workspaceId);
   const keepByRepoPath = new Map<string, Set<string>>();
+  const recorded = new Set<string>();
   const protectedPrefixesByRepoPath = new Map<string, Set<string>>();
   for (const definition of definitions) {
     keepByRepoPath.set(definition.referenceRepoPath, new Set());
     protectedPrefixesByRepoPath.set(definition.referenceRepoPath, new Set());
   }
-  // Keep this local import to break the archived-containers <-> archived-git
-  // module cycle; reconciliation itself runs in packaged Electron builds.
   const { listArchivedContainerManifests } =
     await import('./archived-containers');
   const manifests = await listArchivedContainerManifests(workspaceId);
@@ -3855,8 +4020,6 @@ export async function reconcileArchivedGitRefsForWorkspace(
   }
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    // An unaddressable directory cannot be mapped to a safe archive-ref
-    // namespace. Abort before pruning anything in this workspace.
     validateId(entry.name, 'containerId');
     try {
       if (recoveryProtection.protects(entry.name)) continue;
@@ -3884,6 +4047,7 @@ export async function reconcileArchivedGitRefsForWorkspace(
             allowAdditionalDefinitions: manifest.workspaceType === 'multi-repo',
           });
           for (const repository of manifest.gitState.repositories) {
+            if (!manifest.restoredTo) recorded.add(repository.snapshotRef);
             keepByRepoPath
               .get(resolve(repository.referenceRepoPath))
               ?.add(repository.snapshotRef);
@@ -3906,9 +4070,6 @@ export async function reconcileArchivedGitRefsForWorkspace(
             .get(resolve(repository.referenceRepoPath))
             ?.add(repository.snapshotRef);
         }
-        // The capture worker pins each ref before publishing it here, so an
-        // unfinished capture may own refs it never lists. A completed archive
-        // can retain such a capture (CAN-3039); keep its whole namespace.
         if (descriptor.status === 'capturing') {
           const protectedPrefix = `${ARCHIVE_REF_NAMESPACE}/${workspaceId}/${entry.name}/`;
           for (const prefixes of Array.from(
@@ -3919,8 +4080,6 @@ export async function reconcileArchivedGitRefsForWorkspace(
         }
       }
     } catch (error) {
-      // One flagged/corrupt archive is retained for manual repair; sibling
-      // archives remain eligible for reference pruning.
       const manifest = manifestsById.get(entry.name);
       const protectedPrefix = `${ARCHIVE_REF_NAMESPACE}/${workspaceId}/${entry.name}/`;
       for (const prefixes of Array.from(protectedPrefixesByRepoPath.values())) {
@@ -3962,8 +4121,11 @@ export async function reconcileArchivedGitRefsForWorkspace(
     }
   }
   const prefix = `${ARCHIVE_REF_NAMESPACE}/${workspaceId}/`;
-  for (const [repoPath, keep] of Array.from(keepByRepoPath.entries())) {
-    // Linked checkouts share refs; a hold outlives its saved checkout path.
+  const archiveOf = (ref: string): string =>
+    ref.slice(prefix.length).split('/')[0];
+  const kept = Array.from(keepByRepoPath.values(), (refs) => Array.from(refs));
+  const keep = new Set(kept.flat());
+  for (const repoPath of Array.from(keepByRepoPath.keys())) {
     const held =
       heldRefsByCommonDir.size > 0
         ? heldRefsByCommonDir.get(await getGitCommonDir(repoPath))
@@ -3978,17 +4140,20 @@ export async function reconcileArchivedGitRefsForWorkspace(
       .split('\n')
       .map((ref) => ref.trim())
       .filter((ref) => ref.startsWith(prefix));
+    const whole = new Set(
+      refs.filter((ref) => recorded.has(ref)).map(archiveOf),
+    );
     for (const ref of refs) {
       const protectedPrefixes = protectedPrefixesByRepoPath.get(repoPath);
       if (
+        whole.has(archiveOf(ref)) &&
         !keep.has(ref) &&
         !held?.has(ref) &&
         !(
           protectedPrefixes !== undefined &&
           Array.from(protectedPrefixes).some((prefix) => ref.startsWith(prefix))
         ) &&
-        // Set aside can leave snapshots without either a manifest or a live journal.
-        !recoveryProtection.protects(ref.slice(prefix.length).split('/')[0])
+        !recoveryProtection.protects(archiveOf(ref))
       )
         await runGit(repoPath, ['update-ref', '-d', ref]);
     }

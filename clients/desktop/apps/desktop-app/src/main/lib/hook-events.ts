@@ -18,8 +18,10 @@ const MAX_HOOK_COMPLETE_FAILURE_OUTPUT_CHARS = 1200;
 export function createProjectHookDescriptor(
   triggerName: string,
   actions: HookAction[],
+  definitionSource?: HookDescriptor['definitionSource'],
 ): HookDescriptor {
   return {
+    definitionSource,
     hookKey: createHookKey('project', triggerName),
     triggerName,
     label: getHookTriggerDisplayName(triggerName),
@@ -31,8 +33,10 @@ export function createProjectHookDescriptor(
 export function createWorkspaceRootHookDescriptor(
   triggerName: string,
   actions: HookAction[],
+  definitionSource?: HookDescriptor['definitionSource'],
 ): HookDescriptor {
   return {
+    definitionSource,
     hookKey: createHookKey('workspace-root', triggerName),
     triggerName,
     label: `${WORKSPACE_ROOT_REPO_NAME} — ${getHookTriggerDisplayName(triggerName)}`,
@@ -46,8 +50,10 @@ export function createWorkspaceRepoHookDescriptor(
   repoName: string,
   triggerName: string,
   actions: HookAction[],
+  definitionSource?: HookDescriptor['definitionSource'],
 ): HookDescriptor {
   return {
+    definitionSource,
     hookKey: createHookKey('workspace-repo', triggerName, repoId),
     triggerName,
     label: `${repoName} — ${getHookTriggerDisplayName(triggerName)}`,
@@ -136,8 +142,6 @@ export function createHookCompleteEvent(
       success: result.success,
       stopped: result.stopped,
       exitCode: result.exitCode,
-      // Completion events stay small, but failed hooks need enough context for
-      // the toast and activity UI to explain the failure.
       output: result.success ? '' : summarizeHookFailureOutput(result.output),
       timedOut: result.timedOut,
       durationMs: result.durationMs,

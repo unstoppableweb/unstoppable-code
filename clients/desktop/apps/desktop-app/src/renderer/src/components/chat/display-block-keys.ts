@@ -19,8 +19,6 @@ export function getDisplayBlockKey(
       return `workflow:${block.toolUseId}`;
     case 'codex_agent':
       return `codex-agent:${block.agentBlockId}`;
-    // Each managed run generation is its own block; keying by position would
-    // hand one delegate's expanded card state to another as the list shifts.
     case 'delegated_agent_call':
       return `delegated-agent:${block.agentBlockId}`;
     case 'turn_timer':
@@ -37,6 +35,8 @@ export function getDisplayBlockKey(
       return `live-share-presence:${block.lineId}`;
     case 'claude_terminal_sync_warning':
       return `claude-terminal-sync-warning:${block.timestamp}:${index}`;
+    case 'session_restart_info':
+      return `session-restart:${block.timestamp}:${index}`;
     case 'account_proxy_switch':
       return `account-proxy-switch:${block.sourceEventId ?? `${block.timestamp}:${index}`}`;
     case 'claude_mods_skipped':
@@ -47,12 +47,9 @@ export function getDisplayBlockKey(
       return `rebase:${block.timestamp}:${block.kind}:${block.repoName}`;
     case 'builtin_gh_chat_info':
       return `builtin-gh:${block.timestamp}:${block.kind}`;
-    // Main writes one receipt per denied invocation under a stable ID.
     case 'approval_safety_denied_info':
       return `approval-safety-denied:${block.receiptId}`;
     case 'approval_resolution_info':
-      // Two mode changes in the same millisecond would otherwise collide, so
-      // fold in the index the way the other timestamp-keyed markers do.
       return `approval-resolution:${block.timestamp}:${index}`;
     case 'revert_info':
       return `revert:${block.timestamp}`;

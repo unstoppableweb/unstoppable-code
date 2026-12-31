@@ -15,7 +15,6 @@ export interface McpRewriteFailure {
   readonly reloadFirst: boolean;
 }
 
-/** Undefined on a lookup miss, which never permits another move. */
 export function readMcpRewriteFailure(
   cause: unknown,
 ): McpRewriteFailure | undefined {
@@ -31,7 +30,6 @@ export function readMcpRewriteFailure(
   };
 }
 
-/** A paired window gets the app error code but never the operation code. */
 function isUnconfirmedMcpRetirement(cause: unknown): boolean {
   const failure = resolveIpcOperationFailure(cause);
   if (failure?.effects !== 'unknown') return false;
@@ -46,19 +44,11 @@ export type McpRetireReply =
   | {
       readonly kind: 'answered';
       readonly retired: 'removed' | 'changed' | undefined;
-      /** An earlier reply was unconfirmed, or this is a Try again. */
       readonly resent: boolean;
     }
-  /** References may have moved; re-sending the same request finishes it. */
   | { readonly kind: 'unconfirmed' }
   | { readonly kind: 'failed'; readonly cause: unknown };
 
-/**
- * Sends a retire. After an unconfirmed reply main finishes from its recorded
- * entry, so the same request goes once more (q-24, CAN-10706); once
- * unconfirmed, any later failure leaves it so. Main's reply is the only
- * authority on the retire.
- */
 export async function sendMcpRetire(
   send: () => Promise<RewriteMcpServerRefsResponse>,
   unconfirmed: boolean,
@@ -70,19 +60,12 @@ export async function sendMcpRetire(
     } catch (cause) {
       resent ||= isUnconfirmedMcpRetirement(cause);
       if (!resent) return { kind: 'failed', cause };
-      // The move shows fixed copy for it, so the cause is recorded here.
       reportClientAppError(cause);
     }
   }
   return { kind: 'unconfirmed' };
 }
 
-/**
- * A device server, `gone`, or undefined when unsure. Main's load rejection is
- * untyped, so a missing server and an outage look alike: only an index read
- * that no longer lists it proves it gone. Synthetic account rows can share a
- * device id (their catalog key), so only device rows count.
- */
 export async function loadMcpServerUnlessGone(
   serverId: string,
 ): Promise<McpServerDataView | 'gone' | undefined> {
@@ -109,7 +92,6 @@ export interface McpRewriteFailureScreen {
   readonly reload: () => Promise<void>;
 }
 
-/** A failed reload is reported and leaves the typed failure shown. */
 export async function presentMcpRewriteFailure(
   cause: unknown,
   screen: McpRewriteFailureScreen,

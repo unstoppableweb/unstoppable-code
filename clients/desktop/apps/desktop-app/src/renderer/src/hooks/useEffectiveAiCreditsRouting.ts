@@ -13,28 +13,6 @@ import { useChatStore } from '@/stores/chatStore';
 import { isScopeRevisionedLive } from '@/stores/chat/slices/revisioned';
 import { useNativeProviderAccounts } from './useNativeProviderAccounts';
 
-/**
- * Whether a chat's stored AI Credits routing still applies (CAN-4200).
- *
- * "Just this time" session routing stops at its reset time and after a native
- * account change recorded later than its activation; persistent routing always
- * applies. Main ignores stale routing at every billing decision with the same
- * rule, so the composer can hide the card and return to subscription at once,
- * and this hook clears the stored value once per activation so it does not
- * linger on the tab.
- *
- * Mount once per chat, in `ChatInput`. `provider` is the billed provider the
- * composer resolves for billing, or `undefined` when it is neither Claude nor
- * Codex; only the reset time applies then. Also returns that provider's last
- * recorded account change, so the composer reads preferences once.
- *
- * Session routing on a model that can't run on AI Credits is stale too
- * (CAN-4900): the resolver bills it to the subscription, so the saved routing
- * would only claim credits the UI does not show, or turn them on silently
- * after a later model change. `creditsModelRoutability` is the composer's
- * answer for the chat's model; `'unknown'` (cold catalog) changes nothing,
- * and persistent routing is never cleared here.
- */
 export function useEffectiveAiCreditsRouting(
   routing: AiCreditsRoutingState | undefined,
   provider: NativeAccountProvider | undefined,

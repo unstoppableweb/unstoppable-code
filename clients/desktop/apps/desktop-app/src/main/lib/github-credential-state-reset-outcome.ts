@@ -10,11 +10,8 @@ export type GitHubCredentialStateResetOutcome =
   | { ok: false; error: CanopyErrorPayload; legacyError: unknown };
 
 export interface GitHubCredentialStateResetStages {
-  /** The synchronous cache and read-model invalidations. */
   reset: () => void;
-  /** Resolves the token now in effect; a falsy result skips the resume. */
   resolveToken: () => Promise<unknown>;
-  /** Resumes the chats an auth failure parked; may stop partway. */
   resume: () => Promise<unknown>;
 }
 
@@ -30,9 +27,7 @@ const STAGE_MESSAGES: Record<
     "The GitHub credential state was reset, but chats waiting on GitHub couldn't all resume.",
 };
 
-/** A fixed message and closed details: never the cause's text, which can
- * carry a path or the token. */
-export function gitHubCredentialStateResetFailure(
+function gitHubCredentialStateResetFailure(
   code: CoreIntegrationGitHubCredentialStateResetCode,
   details: CoreIntegrationGitHubCredentialStateResetFailureDetails,
 ): CanopyErrorPayload {
@@ -45,7 +40,6 @@ export function gitHubCredentialStateResetFailure(
   };
 }
 
-/** Runs the three stages in today's order; each stage's own catch names it. */
 export async function captureGitHubCredentialStateReset(
   stages: GitHubCredentialStateResetStages,
 ): Promise<GitHubCredentialStateResetOutcome> {
@@ -91,7 +85,6 @@ export async function captureGitHubCredentialStateReset(
   return { ok: true, value: { reset: true } };
 }
 
-/** The retained channel resolves `void` or rejects with the stage's own error. */
 export function unwrapGitHubCredentialStateResetOutcome(
   outcome: GitHubCredentialStateResetOutcome,
 ): void {

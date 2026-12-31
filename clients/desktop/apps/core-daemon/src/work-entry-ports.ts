@@ -1,14 +1,15 @@
 import { join } from 'node:path';
 import { renameWithRetry } from '@canopy/core-platform/rename-with-retry';
-import type { W5WorkEntryHostDeps } from '@canopy/core-runtime/node/work-entries/daemon-host';
+import {
+  createW5WorkEntryHost,
+  type W5WorkEntryHost,
+  type W5WorkEntryHostDeps,
+} from '@canopy/core-runtime/node/work-entries/daemon-host';
+import { readNodeW5File } from '@canopy/core-runtime/node/w5/file-store';
+import { createW5RecordImageReaders } from '@canopy/core-runtime/node/w5/record-image-repositories';
 import { isCustomBotProject } from '@canopy/protocol/chat-targets';
 import { daemonBotStorageAuthority } from './chat-repository-port';
 
-/**
- * The Work Entry registry host's daemon ports (CAN-9912 L6 W5): Electron
- * main's install rename and the daemon's Bot storage guard, which answers as
- * main's `guardBotStorage` from the Bot registry and the Labs gate.
- */
 export function daemonWorkEntries(dataRoot: string): W5WorkEntryHostDeps {
   const bots = daemonBotStorageAuthority(dataRoot);
   return {
@@ -19,10 +20,24 @@ export function daemonWorkEntries(dataRoot: string): W5WorkEntryHostDeps {
   };
 }
 
-/**
- * Custom Bot storage guard for work-entry auto-delete arms (CAN-9905): returns
- * immediately for non-Bot workspaces without touching `bots.json`.
- */
+export type DaemonWorkEntryList =
+  W5WorkEntryHost['handlers']['core.workEntry.list'];
+
+export function daemonWorkEntryList(dataRoot: string): DaemonWorkEntryList {
+  const root = join(dataRoot, 'workspaces');
+  const manifests = createW5RecordImageReaders({
+    root: () => root,
+    store: { read: readNodeW5File },
+  }).manifest();
+  return createW5WorkEntryHost({
+    ...daemonWorkEntries(dataRoot),
+    root,
+    readManifest: (workspaceId) => manifests.read(workspaceId),
+    isIndexed: () => Promise.resolve(null),
+    orderGroups: ({ groups }) => groups,
+  }).handlers['core.workEntry.list'];
+}
+
 export function daemonWorkEntryAutoDeleteBotGuard(
   dataRoot: string,
 ): (workspaceId: string, targets: readonly string[]) => Promise<void> {

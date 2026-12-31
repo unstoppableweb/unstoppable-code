@@ -1,3 +1,4 @@
+import { reuseEqualValue } from '../reuse-equal-value';
 import { createStore, type StoreApi } from 'zustand/vanilla';
 import { useStore } from 'zustand';
 import {
@@ -14,41 +15,19 @@ import {
   type SidebarSortableSectionId,
 } from './sidebar-sections-model';
 
-/** Where a host keeps the sidebar's section state. */
 export interface SidebarSectionsHost {
-  /**
-   * Persist one change. Rejecting rolls the change back (a newer change
-   * still saving stays applied) and reports it to `onSaveError`.
-   */
   save(patch: SidebarSectionsPatch): Promise<void>;
-  /** Told about a rejected change after it rolled back. */
   onSaveError?(patch: SidebarSectionsPatch, error: unknown): void;
-  /**
-   * Whether the store keeps a saved change in `confirmed`. `false` for a
-   * value another record owns (the host's snapshot reads it once saved), so
-   * the store stops masking later changes made elsewhere. Default `true`.
-   */
   keepsSaved?(patch: SidebarSectionsPatch): boolean;
 }
 
 export interface SidebarSectionsState {
-  /** What the host last confirmed or reported. */
   readonly confirmed: SidebarSectionsPrefs;
-  /** What the rail shows: `confirmed` with changes still saving applied. */
   readonly rendered: SidebarSectionsPrefs;
-  /**
-   * How far each project list was paged, keyed by list and scope. Kept
-   * for the window's life, never persisted.
-   */
   readonly pages: Readonly<Record<string, number>>;
 }
 
 export interface SidebarSectionsStore extends StoreApi<SidebarSectionsState> {
-  /**
-   * Replace what the host holds (a preference broadcast, a storage read).
-   * Changes still saving stay applied on top, so a broadcast carrying the
-   * old value never flips the rail back mid-save.
-   */
   hydrate(prefs: SidebarSectionsPrefs): void;
   setCollapsed(key: SidebarCollapseKey, collapsed: boolean): Promise<boolean>;
   setSectionCollapsed(
@@ -64,14 +43,11 @@ export interface SidebarSectionsStore extends StoreApi<SidebarSectionsState> {
     mode: SidebarSectionSortMode,
   ): Promise<boolean>;
   setProjectVisible(projectLocalId: string, visible: boolean): Promise<boolean>;
-  /** The sections' order and the ones hidden, as Customize sidebar saves it. */
   setLayout(layout: SidebarSectionLayout): Promise<boolean>;
-  /** Manual cross-folder order for hoisted pinned chats in a scoping context. */
   setPinnedChatOrder(
     contextKey: string,
     order: readonly string[],
   ): Promise<boolean>;
-  /** The Bot ids in the order the person dragged them into (CAN-10632). */
   setBotOrder(order: readonly string[]): Promise<boolean>;
   setPage(key: string, limit: number): void;
 }
@@ -91,10 +67,6 @@ function render(
   );
 }
 
-/**
- * One store per window and account. Every write is optimistic and rolls back
- * when the host's save rejects, as the Projects sort choice always has.
- */
 export function createSidebarSectionsStore(
   host: SidebarSectionsHost,
   initial: SidebarSectionsPrefs = DEFAULT_SIDEBAR_SECTIONS_PREFS,
@@ -115,10 +87,6 @@ export function createSidebarSectionsStore(
     state.setState({ confirmed, rendered });
   };
 
-  /**
-   * Resolves `true` once saved (or already so), `false` once a failed save
-   * rolled back. Never rejects: the host's `onSaveError` hears of failures.
-   */
   const write = async (patch: SidebarSectionsPatch): Promise<boolean> => {
     const before = state.getState().rendered;
     if (applySidebarSectionsPatch(before, patch) === before) return true;
@@ -146,7 +114,7 @@ export function createSidebarSectionsStore(
   return {
     ...state,
     hydrate: (prefs): void => {
-      publish(prefs);
+      publish(reuseEqualValue(state.getState().confirmed, prefs));
     },
     setCollapsed: (key, collapsed) =>
       write({ kind: 'collapsed', key, value: collapsed }),
@@ -178,7 +146,6 @@ export function createSidebarSectionsStore(
   };
 }
 
-/** Reads the store's state in a component. */
 export function useSidebarSections<T>(
   store: SidebarSectionsStore,
   selector: (state: SidebarSectionsState) => T,

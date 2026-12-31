@@ -21,37 +21,19 @@ import type {
   CoreReadSnapshotOperation,
 } from './core-workspace-read-snapshots';
 
-/*
- * The host-neutral projection behind `core.workspace.*` and `core.worktree.*`
- * list/get (CAN-7239): scope checks, typed fields, repository sources, the
- * worktree row, provenance filters and paging, over the read port below.
- * Electron main's adapter (`core-workspace-adapter.ts`) composes the `select*`
- * stages over its own reads (CAN-7732), so its legacy capture lands before
- * any row projects; the equivalence golden pins the W5 read port to it.
- * Revisions come from the caller's capture, keyed by
- * `coreWorkspaceResourceKey`.
- */
-
-/** Only `ok` and `absent` prove content complete. */
 export type CoreWorkspaceReadAuthority = WorkspaceIndexAuthority;
 
-/** Why a projection is not the whole W5 resource or collection it reads. */
 export type CoreWorkspaceReadFilter =
   | 'workspace-scope'
   | 'worktree-scope'
   | 'organization'
-  /** RR1: rows this process removed are left out without a write. */
   | 'recently-removed'
-  /** Entries or rows the file format could not read were left out. */
   | 'unreadable-entries'
-  /** Indexed workspaces the read could not project were left out. */
   | 'unprojected'
-  /** Projected from a default after an unreadable read. */
   | 'fallback'
   | 'possibly-stale'
   | 'page';
 
-/** Projected fields derived from the source, account or host (decision B1). */
 export type CoreWorkspaceExternalField = 'repositorySources';
 
 export type CoreWorkspaceFilters = readonly (
@@ -67,8 +49,6 @@ export interface CoreWorkspaceResourceProjection {
 }
 
 export const CORE_WORKSPACE_DEFAULT_PAGE_SIZE = 100;
-
-// --- Errors -----------------------------------------------------------------
 
 export function invalidArgument(message: string): CanopyOperationError {
   return new CanopyOperationError({
@@ -112,10 +92,6 @@ function ambiguousWorktree(): CanopyOperationError {
   return invalidArgument('Workspace scope required for ambiguous worktree ID.');
 }
 
-/**
- * A cloud project's settings revision (CAN-6093) on `core.workspace.get`:
- * local hosts advertise none, so they refuse it before any other check.
- */
 export function unservedCoreWorkspaceRevision(): CanopyOperationError {
   return new CanopyOperationError({
     kind: 'capability_unavailable',
@@ -128,7 +104,6 @@ export function unservedCoreWorkspaceRevision(): CanopyOperationError {
   });
 }
 
-/** A failed storage read cannot prove that a workspace is gone. */
 export function workspaceStorageUnavailable(
   cause?: unknown,
 ): CanopyOperationError {
@@ -143,9 +118,6 @@ export function workspaceStorageUnavailable(
   );
 }
 
-// --- Scope and id checks ------------------------------------------------------
-
-/** Refuses another authority or any execution target; `authorityId` is the host's. */
 export function checkCoreWorkspaceAuthority(
   scope: CanopyWorkspaceScope | undefined,
   authorityId: string,
@@ -185,7 +157,6 @@ export function checkCoreWorktreeScope(scope?: CanopyWorkspaceScope): void {
     throw unavailableScope('The selected worktree scope is unavailable.');
 }
 
-/** Refuses traversal spellings before any capture or read. */
 export function checkCoreWorktreeWorkspaceIdSpelling(
   workspaceId: string,
 ): void {
@@ -197,12 +168,6 @@ export function checkCoreWorktreeWorkspaceIdSpelling(
   )
     throw worktreeNotFound();
 }
-
-/*
- * Each query's checks, in the order its handler makes them: before a cursor
- * is resumed or anything is read. A host that serves a cloud settings
- * revision on `core.workspace.get` refuses it first.
- */
 
 export function checkCoreWorkspaceListParams(
   params: { scope?: CanopyWorkspaceScope },
@@ -253,8 +218,6 @@ export function checkCoreWorktreeGetParams(
     checkCoreWorktreeWorkspaceIdSpelling(params.scope.workspaceId);
 }
 
-// --- Index and manifest typed fields -----------------------------------------
-
 type CoreWorkspaceTypedFields = Pick<
   CoreWorkspace,
   | 'color'
@@ -264,11 +227,11 @@ type CoreWorkspaceTypedFields = Pick<
   | 'activitySectionOrder'
   | 'alwaysShow'
   | 'startPage'
+  | 'issueTracker'
 >;
 
 export type CoreWorkspaceType = 'single-repo' | 'multi-repo' | 'cowork';
 
-/** An index entry as its read normalizes it. */
 export interface CoreWorkspaceIndexEntry {
   readonly id: string;
   readonly name: string;
@@ -279,14 +242,13 @@ export interface CoreWorkspaceIndexEntry {
   readonly activitySectionOrder?: readonly string[];
 }
 
-/** The manifest's `core.workspace.update` fields as its read normalizes them. */
 export interface CoreWorkspaceManifestFields {
   readonly itemSortMode?: string;
   readonly alwaysShow?: boolean;
   readonly startPage?: unknown;
+  readonly issueTracker?: unknown;
 }
 
-/** The same fields as stored, before the read substitutes a default. */
 export type StoredWorkspaceManifestFields = Readonly<
   Partial<Record<keyof CoreWorkspaceManifestFields, unknown>>
 >;
@@ -295,7 +257,6 @@ const TYPED_FIELD_SCHEMAS = CoreWorkspaceSchema.shape;
 const ACTIVITY_SECTION_IDS: readonly string[] =
   CORE_WORKSPACE_ACTIVITY_SECTION_IDS;
 
-/** The index read's activity-section rule: an empty or invalid order is unset. */
 export function normalizeCoreWorkspaceActivitySectionOrder(
   value: unknown,
 ): string[] | undefined {
@@ -312,10 +273,6 @@ interface FieldSchema<T> {
   safeParse(value: unknown): { success: true; data: T } | { success: false };
 }
 
-/**
- * A stored value outside the patch schema is omitted, never coerced: one the
- * schema would rewrite (`z.url()` trims) would not be the stored edit baseline.
- */
 function storedValue<T>(schema: FieldSchema<T>, value: unknown): T | undefined {
   const parsed = schema.safeParse(value);
   return parsed.success && isDeepStrictEqual(parsed.data, value)
@@ -323,11 +280,6 @@ function storedValue<T>(schema: FieldSchema<T>, value: unknown): T | undefined {
     : undefined;
 }
 
-/**
- * The stored value when the read reports one (`null` included), so a
- * malformed value is omitted instead of read as the reader's default;
- * otherwise the read's own value, and `whenUnset` when the field is unset.
- */
 function fieldSource(
   stored: unknown,
   read: unknown,
@@ -337,12 +289,10 @@ function fieldSource(
   return read === undefined ? whenUnset : read;
 }
 
-/** Only palette colors: the update refuses any other (`Invalid project color`). */
 function isProjectColor(color: string): boolean {
   return PROJECT_COLORS.some((candidate) => candidate === color);
 }
 
-/** Cowork has no activity section order. */
 function indexTypedFields(
   index: CoreWorkspaceIndexEntry,
   stored: StoredWorkspaceIndexFields | undefined,
@@ -364,8 +314,6 @@ function indexTypedFields(
   );
   if (collapsed !== undefined) fields.collapsed = collapsed;
   if (index.type === 'cowork') return fields;
-  // Repeated ids read as the rendered order, where the first one wins; an
-  // unknown id is omitted with the order, since dropping it would edit it.
   const order = fieldSource(
     stored?.activitySectionOrder,
     index.activitySectionOrder,
@@ -379,7 +327,6 @@ function indexTypedFields(
   return fields;
 }
 
-/** Cowork keeps its start page in its Cowork settings. */
 function manifestTypedFields(
   type: CoreWorkspaceType,
   manifest: CoreWorkspaceManifestFields,
@@ -391,14 +338,17 @@ function manifestTypedFields(
     fieldSource(stored?.itemSortMode, manifest.itemSortMode),
   );
   if (sortMode !== undefined) fields.itemSortMode = sortMode;
-  // Unset only on a temporary combination: shown, but retired when empty.
   const alwaysShow = storedValue(
     TYPED_FIELD_SCHEMAS.alwaysShow,
     fieldSource(stored?.alwaysShow, manifest.alwaysShow),
   );
   if (alwaysShow !== undefined) fields.alwaysShow = alwaysShow;
+  const issueTracker = storedValue(
+    TYPED_FIELD_SCHEMAS.issueTracker,
+    fieldSource(stored?.issueTracker, manifest.issueTracker, null),
+  );
+  if (issueTracker !== undefined) fields.issueTracker = issueTracker;
   if (type === 'cowork') return fields;
-  // A set start page also passes the update's own rule (`isProjectStartPage`).
   const page = fieldSource(stored?.startPage, manifest.startPage);
   const startPage =
     page === undefined
@@ -410,18 +360,11 @@ function manifestTypedFields(
   return fields;
 }
 
-/** A manifest read that proved its contents; others project no manifest field. */
 export interface CoreWorkspaceProvenManifest {
   readonly fields: CoreWorkspaceManifestFields;
   readonly stored?: StoredWorkspaceManifestFields;
 }
 
-/**
- * The `core.workspace.update` patch fields as stored, so each is a valid edit
- * baseline: the index entry's always, the manifest's only from a read that
- * proved its contents (an absent or unreadable manifest reads as defaults).
- * A field whose stored value the update would refuse is omitted.
- */
 export function projectCoreWorkspaceTypedFields(
   index: CoreWorkspaceIndexEntry,
   indexStored: StoredWorkspaceIndexFields | undefined,
@@ -435,8 +378,6 @@ export function projectCoreWorkspaceTypedFields(
   };
 }
 
-// --- Repository sources -------------------------------------------------------
-
 const MAX_REPO_ID_LENGTH = 512;
 const MAX_REMOTE_URL_LENGTH = 4096;
 
@@ -444,7 +385,6 @@ function isScpStyleRemote(value: string): boolean {
   return !value.includes('://') && /^[^:@/\s]+@[^:/\s]+:[^?#\s]+$/.test(value);
 }
 
-/** A remote without credentials, query or fragment; null for a local path. */
 export function sanitizeRemoteUrl(
   remoteUrl: string | null | undefined,
 ): string | null {
@@ -470,11 +410,9 @@ export interface CoreWorkspaceRepositoryRead {
   readonly manifestUrl?: string | null;
 }
 
-/** Remote sources only; a repository id over 512 characters is refused. */
 export function projectRepositorySources(
   repos: readonly CoreWorkspaceRepositoryRead[],
 ): CoreWorkspace['repositorySources'] {
-  // Legacy persistence accepts any id length; the legacy helpers fall back.
   if (repos.some((repo) => repo.id.length > MAX_REPO_ID_LENGTH))
     throw invalidArgument('Workspace repository id exceeds 512 characters.');
   return repos.flatMap((repo) => {
@@ -487,7 +425,6 @@ export function projectRepositorySources(
   });
 }
 
-/** Repository sources a source overlay can contribute, outside W5. */
 export function sourceOverlayFields(manifest: {
   readonly type?: string;
   readonly sourceRepoPath?: string;
@@ -498,24 +435,17 @@ export function sourceOverlayFields(manifest: {
     : [];
 }
 
-// --- Workspaces and worktrees -------------------------------------------------
-
-/** A worktree row the list read kept. */
 export interface CoreWorktreeRow {
-  /** The worktree's ID. */
   readonly uuid: string;
-  /** Its generated name: the checkout folder's name. */
   readonly displayName?: string;
   readonly branchName: string;
   readonly createdAt: string;
   readonly label?: string;
-  /** Any persisted health observation marks the row `error`. */
   readonly healthIssue?: unknown;
   readonly setupPhase?: unknown;
   readonly trackedBaseBranch?: string | null;
 }
 
-/** The `core.worktree.get` projection of one row, before its revision. */
 export function projectCoreWorktree(
   workspaceId: string,
   row: CoreWorktreeRow,
@@ -537,7 +467,6 @@ export function projectCoreWorktree(
   };
 }
 
-/** The `core.workspace.get` fields every read projects, before its revision. */
 export function projectCoreWorkspace(input: {
   index: CoreWorkspaceIndexEntry;
   indexStored?: StoredWorkspaceIndexFields;
@@ -563,7 +492,6 @@ export function withRevision<T extends object>(item: T, revision?: number): T {
   return revision === undefined ? item : { ...item, revision };
 }
 
-/** Follows `w5ResourceKey` without importing the commit log at runtime. */
 export function coreWorkspaceResourceKey(resource: W5Resource): string {
   switch (resource.kind) {
     case 'workspaces':
@@ -577,9 +505,6 @@ export function coreWorkspaceResourceKey(resource: W5Resource): string {
   }
 }
 
-// --- Filters ------------------------------------------------------------------
-
-/** A manifest read that could not prove its contents projects a default. */
 export function manifestFilters(
   authority: CoreWorkspaceReadAuthority | undefined,
 ): CoreWorkspaceFilters {
@@ -597,7 +522,6 @@ export function listFilters(
   ];
 }
 
-/** Index-level omissions; each workspace's own reads stay with its resources. */
 export function sidebarFilters(
   sidebar: Pick<
     CoreWorkspaceSidebarRead,
@@ -615,17 +539,10 @@ export function sidebarFilters(
   ];
 }
 
-/**
- * Whether a first page leaves out part of `total` items. Paging a pinned
- * snapshot filters nothing from its collection, so only the result says so.
- */
 export function isPartialPage(total: number, pageSize: number): boolean {
   return total > pageSize;
 }
 
-// --- Paging -------------------------------------------------------------------
-
-// A type literal, so it takes the result schema's catchall index signature.
 export type CoreWorkspaceListPage<Item> = {
   items: Item[];
   nextCursor: string | null;
@@ -641,7 +558,6 @@ export function listPage<Item>(
   return {
     items: pinned.items.slice(offset, offset + pageSize),
     nextCursor,
-    // Every page of a listing carries the first page's collection revision.
     ...(pinned.collectionRevision === undefined
       ? {}
       : { collectionRevision: pinned.collectionRevision }),
@@ -665,37 +581,25 @@ export function listBinding(
   };
 }
 
-// --- The read port ------------------------------------------------------------
-
-/** One workspace as the discovery read projected it. */
 export interface CoreWorkspaceSidebarWorkspace<
   Row extends CoreWorktreeRow = CoreWorktreeRow,
 > {
   readonly index: CoreWorkspaceIndexEntry;
   readonly indexStored?: StoredWorkspaceIndexFields;
-  /** Absent when the read reports no manifest authority. */
   readonly manifestAuthority?: CoreWorkspaceReadAuthority;
   readonly manifest?: CoreWorkspaceProvenManifest;
   readonly organizationId?: string;
-  /** The repositories the read resolved; a listing projects a multi-repo's only. */
   readonly repositories: readonly CoreWorkspaceRepositoryRead[];
-  /** The source the read's repositories were overlaid from, when any. */
   readonly sourceRepoPath?: string;
-  /** Code workspaces only. */
   readonly worktrees?: CoreWorktreeListRead<Row>;
 }
 
-/** The index and every workspace it names, from one read. */
 export interface CoreWorkspaceSidebarRead<
   Row extends CoreWorktreeRow = CoreWorktreeRow,
 > {
-  /** The index read's own authority; absent when the read reports none. */
   readonly indexAuthority?: CoreWorkspaceReadAuthority;
-  /** Every indexed id, including unprojected ones; absent when unreported. */
   readonly indexedWorkspaceIds?: readonly string[];
-  /** Set when the host left out workspaces for reasons only it decides. */
   readonly unprojected?: boolean;
-  /** In display order. */
   readonly workspaces: readonly CoreWorkspaceSidebarWorkspace<Row>[];
 }
 
@@ -704,17 +608,13 @@ export interface CoreWorkspaceIndexRead {
   readonly stored?: StoredWorkspaceIndexFields;
 }
 
-/** One workspace's manifest read. */
 export interface CoreWorkspaceManifestRead {
-  /** Absent when the read reports none: the manifest projects as read. */
   readonly authority?: CoreWorkspaceReadAuthority;
   readonly type: CoreWorkspaceType;
   readonly sourceRepoPath?: string;
-  /** The repositories `core.workspace.get` projects sources from. */
   readonly repositories: readonly CoreWorkspaceRepositoryRead[];
   readonly organizationId?: string;
   readonly fields: CoreWorkspaceManifestFields;
-  /** Only from a read with authority `ok`. */
   readonly stored?: StoredWorkspaceManifestFields;
 }
 
@@ -722,24 +622,17 @@ export interface CoreWorktreeListRead<
   Row extends CoreWorktreeRow = CoreWorktreeRow,
 > {
   readonly rows: readonly Row[];
-  /** Absent when the read reports none. */
   readonly authority?: CoreWorkspaceReadAuthority;
-  /** RR1: the read left out rows this process removed. */
   readonly recentlyRemoved: boolean;
 }
 
-/** What the projection reads; every call of one query sees one capture. */
 export interface CoreWorkspaceProjectionReads {
   readSidebar(): Promise<CoreWorkspaceSidebarRead>;
-  /** Null when the index has no such workspace; throws when it cannot tell. */
   readIndexEntry(workspaceId: string): Promise<CoreWorkspaceIndexRead | null>;
   readManifest(workspaceId: string): Promise<CoreWorkspaceManifestRead>;
   readWorktrees(workspaceId: string): Promise<CoreWorktreeListRead>;
 }
 
-// --- Query projections --------------------------------------------------------
-
-/** A projected result before its revisions, with what its provenance needs. */
 export interface CoreWorkspaceProjected<Result> {
   readonly result: Result;
   readonly filters: CoreWorkspaceFilters;
@@ -753,14 +646,9 @@ export interface CoreWorkspaceProjectedRow<Item> {
 
 export interface CoreWorkspaceProjectedList<Item> {
   readonly rows: readonly CoreWorkspaceProjectedRow<Item>[];
-  /** Absent for a listing no single collection spans. */
   readonly collection?: W5Resource;
 }
 
-/**
- * A query's selection over reads already made: what its provenance needs,
- * and its result only on demand, so a host can publish what it read first.
- */
 export interface CoreWorkspaceSelection<Result> {
   readonly filters: CoreWorkspaceFilters;
   readonly resources: readonly CoreWorkspaceResourceProjection[];
@@ -770,7 +658,6 @@ export interface CoreWorkspaceSelection<Result> {
 export interface CoreWorkspaceListSelection<
   Item,
 > extends CoreWorkspaceSelection<CoreWorkspaceProjectedList<Item>> {
-  /** The rows the listing holds, counted before any projects. */
   readonly total: number;
 }
 
@@ -784,7 +671,6 @@ function projectSelection<Result>(
   };
 }
 
-/** Publishable revisions by `coreWorkspaceResourceKey`. */
 export type CoreWorkspaceRevisions = ReadonlyMap<string, number>;
 
 export function publishCoreWorkspaceList<Item extends object>(
@@ -818,7 +704,6 @@ function worktreeResource(
   return { resource: { kind: 'worktree', workspaceId, worktreeId } };
 }
 
-/** A listing's workspace: only a multi-repo projects repositories. */
 function listedWorkspace(
   workspace: CoreWorkspaceSidebarWorkspace,
 ): CoreWorkspace {
@@ -831,13 +716,11 @@ function listedWorkspace(
   });
 }
 
-/** `core.workspace.list`'s first page selection, after its scope checks. */
 export function selectCoreWorkspaceList(
   sidebar: CoreWorkspaceSidebarRead,
   scope: CanopyWorkspaceScope | undefined,
   pageSize: number,
 ): CoreWorkspaceListSelection<CoreWorkspace> {
-  // Kept in order, not by id: duplicate-id rows keep their own fields.
   const workspaces = sidebar.workspaces.filter(
     ({ index, organizationId }) =>
       (scope?.workspaceId === undefined || index.id === scope.workspaceId) &&
@@ -855,19 +738,17 @@ export function selectCoreWorkspaceList(
     filters: [...filters, isPartialPage(workspaces.length, pageSize) && 'page'],
     resources: [
       { resource: collection, filters },
-      ...workspaces.map(
-        (workspace): CoreWorkspaceResourceProjection => ({
-          resource: { kind: 'workspace', workspaceId: workspace.index.id },
-          filters: manifestFilters(workspace.manifestAuthority),
-          external:
-            workspace.index.type === 'multi-repo'
-              ? sourceOverlayFields({
-                  type: workspace.index.type,
-                  sourceRepoPath: workspace.sourceRepoPath,
-                })
-              : [],
-        }),
-      ),
+      ...workspaces.map((workspace): CoreWorkspaceResourceProjection => ({
+        resource: { kind: 'workspace', workspaceId: workspace.index.id },
+        filters: manifestFilters(workspace.manifestAuthority),
+        external:
+          workspace.index.type === 'multi-repo'
+            ? sourceOverlayFields({
+                type: workspace.index.type,
+                sourceRepoPath: workspace.sourceRepoPath,
+              })
+            : [],
+      })),
     ],
     project: () => ({
       collection,
@@ -879,7 +760,6 @@ export function selectCoreWorkspaceList(
   };
 }
 
-/** `core.workspace.list`'s first page projection, after its scope checks. */
 export async function projectCoreWorkspaceList(
   reads: Pick<CoreWorkspaceProjectionReads, 'readSidebar'>,
   scope: CanopyWorkspaceScope | undefined,
@@ -890,7 +770,6 @@ export async function projectCoreWorkspaceList(
   );
 }
 
-/** `core.workspace.get`'s resources, from its manifest read alone. */
 export function coreWorkspaceGetResources(
   workspaceId: string,
   manifest: {
@@ -908,7 +787,6 @@ export function coreWorkspaceGetResources(
   ];
 }
 
-/** An organization scope sees only its own workspaces; others are not found. */
 export function checkCoreWorkspaceOrganization(
   scope: CanopyWorkspaceScope | undefined,
   organizationId: string | undefined,
@@ -920,10 +798,6 @@ export function checkCoreWorkspaceOrganization(
     throw workspaceNotFound();
 }
 
-/**
- * `core.workspace.get`'s row from its index and manifest reads. A read that
- * reports no authority projects its manifest as read.
- */
 export function projectCoreWorkspaceGetRow(
   indexRead: CoreWorkspaceIndexRead,
   manifest: Pick<
@@ -946,13 +820,11 @@ export function projectCoreWorkspaceGetRow(
   };
 }
 
-/** `core.workspace.get`'s projection, after its scope checks. */
 export async function projectCoreWorkspaceGet(
   reads: Pick<CoreWorkspaceProjectionReads, 'readIndexEntry' | 'readManifest'>,
   workspaceId: string,
   scope: CanopyWorkspaceScope | undefined,
 ): Promise<CoreWorkspaceProjected<CoreWorkspaceProjectedRow<CoreWorkspace>>> {
-  // The index lookup stays first: it keeps unknown ids off the manifest path.
   const indexRead = await reads.readIndexEntry(workspaceId);
   if (!indexRead) throw workspaceNotFound();
   const manifest = await reads.readManifest(workspaceId);
@@ -982,11 +854,6 @@ function isListedForWorktrees(
   );
 }
 
-/**
- * `core.worktree.list`'s first page selection over one workspace's list,
- * after its scope checks and index lookup. `ownerOrganizationId` is the
- * manifest's, read only for an organization scope.
- */
 export function selectCoreWorkspaceWorktreeList(
   workspaceId: string,
   list: CoreWorktreeListRead,
@@ -1024,7 +891,6 @@ export function selectCoreWorkspaceWorktreeList(
   };
 }
 
-/** `core.worktree.list`'s unscoped first page selection over one discovery read. */
 export function selectCoreWorktreeListAcrossWorkspaces(
   sidebar: CoreWorkspaceSidebarRead,
   scope: CanopyWorkspaceScope | undefined,
@@ -1040,8 +906,6 @@ export function selectCoreWorktreeListAcrossWorkspaces(
       .filter((row) => worktreeId === undefined || row.uuid === worktreeId)
       .map((row) => ({ workspaceId: workspace.index.id, row })),
   );
-  // Each workspace's list is its own resource; no collection spans them, so
-  // this aggregation publishes no collection revision.
   const collections = included.map(
     (workspace): CoreWorkspaceResourceProjection => ({
       resource: { kind: 'worktrees', workspaceId: workspace.index.id },
@@ -1077,7 +941,6 @@ export function selectCoreWorktreeListAcrossWorkspaces(
   };
 }
 
-/** `core.worktree.list`'s first page projection, after its scope checks. */
 export async function projectCoreWorktreeList(
   reads: CoreWorkspaceProjectionReads,
   scope: CanopyWorkspaceScope | undefined,
@@ -1102,10 +965,6 @@ export async function projectCoreWorktreeList(
   );
 }
 
-/**
- * The one row with `worktreeId` across a discovery read's code workspaces in
- * the organization scope, if any; refuses an id two of them hold.
- */
 export function findCoreWorktreeAcrossWorkspaces<Row extends CoreWorktreeRow>(
   sidebar: CoreWorkspaceSidebarRead<Row>,
   worktreeId: string,
@@ -1124,7 +983,6 @@ export function findCoreWorktreeAcrossWorkspaces<Row extends CoreWorktreeRow>(
   return match;
 }
 
-/** `core.worktree.get`'s selection of the row it found. */
 export function selectCoreWorktreeGet(
   workspaceId: string,
   row: CoreWorktreeRow,
@@ -1140,7 +998,6 @@ export function selectCoreWorktreeGet(
   };
 }
 
-/** `core.worktree.get`'s projection, after its scope checks. */
 export async function projectCoreWorktreeGet(
   reads: CoreWorkspaceProjectionReads,
   worktreeId: string,

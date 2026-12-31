@@ -23,7 +23,6 @@ import {
 
 type VoiceMode = VoiceFeaturesClient['voiceMode'];
 
-/** A speech model's status, as `core.dictation.model.*` and `core.voice.model.*` report it. */
 interface SpeechModelStatus {
   readonly state:
     | 'unsupported'
@@ -32,7 +31,6 @@ interface SpeechModelStatus {
     | 'verifying'
     | 'installed'
     | 'failed';
-  /** The model this build uses; null when unsupported. */
   readonly model: { readonly sizeBytes: number } | null;
   readonly progress: {
     readonly receivedBytes: number;
@@ -46,36 +44,27 @@ interface SpeechModelApi {
   install(): Promise<SpeechModelStatus>;
 }
 
-/** The window's microphone and speakers for a session. */
 interface VoiceMedia {
-  /** The call's speech playing now, from 0 to 1. */
   outputLevel(): number;
   dispose(): void;
 }
 
 export interface DesktopVoiceModeDeps {
   readonly api: VoiceCallApi;
-  /** The recognition model, then the voices: both download on first use. */
   readonly models: {
     readonly speechModel: SpeechModelApi;
     readonly voiceModel: SpeechModelApi;
   };
-  /** The microphone the person chose, or null for the default. */
   microphoneId(): Promise<string | null>;
-  /** Opens this window's media side; injected in tests. */
   createMedia?(onLevel: (level: number) => void): VoiceMedia;
-  /** Sounds as a session connects, thinks and ends; none when omitted. */
   readonly cues?: VoiceModeCues;
   readonly timers?: {
     setTimeout(callback: () => void, ms: number): ReturnType<typeof setTimeout>;
     clearTimeout(handle: ReturnType<typeof setTimeout>): void;
   };
   readonly pollMs?: number;
-  /** The time now, in epoch ms; `Date.now` when omitted. */
   now?(): number;
-  /** How long a session outlives its last composer (a remount). */
   readonly detachGraceMs?: number;
-  /** How long Home's session waits for the chat its turn started. */
   readonly homeHandoverMs?: number;
 }
 
@@ -83,7 +72,6 @@ const MICROPHONE_OFF =
   'Microphone access is off for this app. Turn it on in System Settings, then try again.';
 const SPEAKERS_FAILED = 'The microphone or speakers stopped working.';
 
-/** What the composer says when voice mode couldn't start or ended early. */
 export function voiceModeFailureMessage(reason: string): string {
   switch (reason) {
     case 'voice_call_microphone_denied':
@@ -116,30 +104,18 @@ export function voiceModeFailureMessage(reason: string): string {
   }
 }
 
-/** Ends that need no explanation: the person stopped, or a new start replaced it. */
 const QUIET_ENDS: ReadonlySet<VoiceCallEndReason> = new Set([
   'hangup',
   'replaced',
   'session_closed',
 ]);
 
-/**
- * The models' downloads as one, so the composer counts to 100% once across
- * them instead of once per model.
- */
 interface DownloadPlan {
-  /** Each model's bytes, in order; 0 for a model already installed. */
   readonly sizes: readonly number[];
-  /**
-   * What the missing models add up to. Null when one's size is unknown:
-   * each download then counts on its own.
-   */
   readonly totalBytes: number | null;
-  /** The bytes of the models downloaded so far. */
   doneBytes: number;
 }
 
-/** As main's `SpeechModelPreparer` sizes a model, so both count alike. */
 function sizeOf(status: SpeechModelStatus): number {
   return status.model?.sizeBytes ?? status.progress?.totalBytes ?? 0;
 }
@@ -160,7 +136,6 @@ function downloadPlan(statuses: readonly SpeechModelStatus[]): DownloadPlan {
   };
 }
 
-/** `sizeBytes` is the model's share of `plan`: 0 when the plan didn't count it. */
 function percentOf(
   status: SpeechModelStatus,
   sizeBytes: number,
@@ -177,7 +152,6 @@ function percentOf(
 
 class ModelUnavailableError extends Error {}
 
-/** A stop main couldn't take; the call still ends when the window's media closes. */
 function reportStopFailure(error: unknown): void {
   reportClientAppError(error);
 }
@@ -185,24 +159,12 @@ function reportStopFailure(error: unknown): void {
 interface Session {
   composer: VoiceModeComposer;
   callId: string | null;
-  /** The connecting sound played, so the session ends with a sound. */
   audible: boolean;
-  /** The call reported its first state: it is listening (or muted). */
   connected: boolean;
-  /** Handoffs the person agreed to that are being worked on. */
   readonly working: Set<string>;
-  /** Handoffs answered by tap, or with an answer on its way. */
   readonly answered: Set<string>;
 }
 
-/**
- * Desktop voice mode (CAN-8468): one session in the app at a time, run by
- * main (`voice-call:local`) with this window's microphone and speakers.
- * Starting downloads the recognition model and the voices when missing,
- * showing progress in the composer. Captions arrive as events: the live
- * text shows in the composer; finished turns are saved in the chat by
- * core and arrive with it.
- */
 export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
   const timers = deps.timers ?? {
     setTimeout: (
@@ -246,7 +208,6 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
     detachTimer = null;
   };
 
-  /** Home stops waiting for a chat to open (one did, or none will). */
   const stopAdopting = (): void => {
     adoptNext = false;
     if (adoptTimer !== null) timers.clearTimeout(adoptTimer);
@@ -255,7 +216,6 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
 
   const thinking = deps.cues ? createVoiceModeThinking(deps.cues) : null;
 
-  /** Ends the session; `failure` explains an early end to its composer. */
   const end = (failure: string | null): void => {
     const ending = session;
     session = null;
@@ -273,19 +233,13 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
     };
     for (const listener of listeners) listener();
     thinking?.reset();
-    // A session that made a sound ends with one; a start abandoned while
-    // downloading ends as quietly as it began. Cues follow the state they
-    // mark, so a sound never stands between voice mode and its composer.
     if (ending?.audible) deps.cues?.ended();
   };
 
   const onEvent = (event: VoiceCallEvent): void => {
     const current = session;
-    // Phones' download progress; voice mode downloads the models itself.
     if (!current || event.kind === 'speech-models') return;
     if (current.callId === null) {
-      // The call's greeting can arrive before `start` returns its ID; an
-      // earlier call's late end must not name this one.
       if (event.kind === 'state' && event.state === 'ended') return;
       current.callId = event.callId;
     }
@@ -302,8 +256,6 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
           return;
         }
         {
-          // The first state past connecting marks the call live; a
-          // reconnect keeps the time it first did.
           const goesLive = !current.connected && event.state !== 'connecting';
           publish({
             phase: event.state === 'connecting' ? 'starting' : event.state,
@@ -312,7 +264,6 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
               ? { startedAt: deps.now?.() ?? Date.now() }
               : {}),
           });
-          // A soft pulse while the voice agent or work it handed off runs.
           thinking?.state(event.state);
           if (goesLive) {
             current.connected = true;
@@ -327,12 +278,10 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
           return;
         }
         if (!event.final) {
-          // The person talking again (barge-in) clears the agent's words.
           publish({ liveText: event.text, agentText: '' });
           return;
         }
         publish({ liveText: '' });
-        // Home's first turn starts a chat; later ones wait for it to open.
         if (current.composer.target === null && !adoptNext)
           for (const listener of homeListeners) listener(event.text);
         return;
@@ -345,14 +294,11 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
     }
   };
 
-  /** A handoff's status: the proposal waiting for an answer, and work running. */
   const onHandoff = (
     current: Session,
     event: Extract<VoiceCallEvent, { kind: 'handoff' }>,
   ): void => {
     const { handoffId, status } = event;
-    // A newer proposal replaces the one waiting; a status for another
-    // handoff leaves it.
     const proposal: VoiceModeProposal | null =
       status === 'proposed'
         ? event.request === undefined
@@ -372,7 +318,6 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
       publish({ proposal, handoffWorking });
   };
 
-  /** Moves `current`'s call to the chat Home opened. */
   const retarget = (
     current: Session,
     callId: string,
@@ -387,18 +332,12 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
   const wait = (ms: number): Promise<void> =>
     new Promise((resolve) => timers.setTimeout(resolve, ms));
 
-  /**
-   * Downloads `api`'s model when it is missing, reporting progress. Its
-   * `sizeBytes` in `plan` count as done once it is installed.
-   */
   const ensureModel = async (
     api: SpeechModelApi,
     sizeBytes: number,
     plan: DownloadPlan,
     owns: () => boolean,
   ): Promise<void> => {
-    // Read now, not with the plan: the download before this one can take
-    // minutes, and the model may have been removed or installed meanwhile.
     let status = await api.status();
     if (status.state === 'installed') {
       plan.doneBytes += sizeBytes;
@@ -473,7 +412,6 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
         return;
       }
       current.callId = callId;
-      // Home's chat opened while the call was starting: move the call there.
       const target = current.composer.target;
       if (startedFor === null && target !== null)
         retarget(current, callId, target);
@@ -509,7 +447,6 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
     void run(current);
   };
 
-  /** A composer went away: end its session unless one shows again soon. */
   const scheduleDetach = (key: string): void => {
     cancelDetach();
     const waitMs =
@@ -539,26 +476,19 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
       const proposal = snapshot.proposal;
       if (!current || !callId || proposal === null) return false;
       const { handoffId } = proposal;
-      // A double tap, or a tap racing a spoken answer already sent from here.
       if (current.answered.has(handoffId)) return true;
       current.answered.add(handoffId);
-      // The card clears with the handoff's next status, not before.
       try {
         await deps.api.answerHandoff(callId, handoffId, send);
         return true;
       } catch (error) {
         current.answered.delete(handoffId);
         const reason = voiceModeFailureReason(toAppError(error));
-        // Main no longer knows the call: it ended, and that end never
-        // reached this window.
         if (reason === 'voice_call_not_found') {
           if (session === current)
             end(voiceModeFailureMessage('connection_lost'));
           return false;
         }
-        // Answered by voice already, or refused: the call goes on, and the
-        // card can be answered again. Only an unexplained failure is
-        // reported.
         if (!reason.startsWith('voice_call_')) reportClientAppError(error);
         return false;
       }
@@ -576,12 +506,10 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
         current.composer.target === null &&
         composer.target !== null
       ) {
-        // Home's first turn opened this chat: voice mode carries on here.
         stopAdopting();
         cancelDetach();
         current.composer = composer;
         publish({ key: composer.key });
-        // A call still starting moves once `start` returns its ID.
         if (current.callId) retarget(current, current.callId, composer.target);
       } else if (current?.composer.key === composer.key) {
         cancelDetach();
@@ -626,8 +554,6 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
       if (current === null || current.composer.target !== null) return;
       stopAdopting();
       adoptNext = true;
-      // Home's send may open no chat (it failed, or was refused): Home then
-      // hears turns again instead of dropping them.
       adoptTimer = timers.setTimeout(() => {
         adoptTimer = null;
         if (session === current && current.composer.target === null)
@@ -637,7 +563,6 @@ export function createDesktopVoiceMode(deps: DesktopVoiceModeDeps): VoiceMode {
     reportHomeSend(outcome) {
       const current = session;
       if (current === null || current.composer.target !== null) return;
-      // Blocked: no chat will open, so Home hears the next turn at once.
       if (outcome === 'blocked') stopAdopting();
       const callId = current.callId;
       if (callId)

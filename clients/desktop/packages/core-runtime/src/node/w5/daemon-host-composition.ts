@@ -7,7 +7,6 @@ import {
   type W5ServiceHistoryRelocation,
 } from './service-history';
 
-/** Every worker start remains protected through durable service-history publication. */
 export function createW5DaemonCommitLogHost(options: {
   readonly canonicalDataRoot: string;
   readonly os: PlatformOperatingSystem;
@@ -31,7 +30,6 @@ export function createW5DaemonCommitLogHost(options: {
     workerEntry: options.workerEntry,
     confinementAddon: options.confinementAddon,
     startupTimeoutMs: 10_000,
-    // Phase 7 allows 5 s: 2.5 s for the call, then 2 s for worker exit.
     shutdownTimeoutMs: 2_500,
     workerExitWaitMs: 2_000,
     admission: async (): Promise<void> => {

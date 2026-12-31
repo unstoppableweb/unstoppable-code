@@ -6,26 +6,21 @@ import {
   type WorkerAgentHostResult,
 } from '@canopy/protocol/canopy-core';
 
-/*
- * Who settles the agent worker's host requests (CAN-10760). Custody is chosen
- * when the daemon starts and never changes while it runs:
- * - `desktop`: the owner (Electron main) settles every request over
- *   `worker.agent.hostRequests`. The daemon never answers for itself, also
- *   after its owner quits or crashes.
- * - `daemon`: no owner may subscribe. Each request is settled in process by
- *   the handler for its kind, with the owner's own result shapes. A kind with
- *   no handler is refused at once.
- */
-
 export const AGENT_CUSTODY_MODES = CANOPY_AGENT_CUSTODY_MODES;
 export type AgentCustodyMode = CanopyAgentCustodyMode;
 
-/** The answer each request kind takes, besides a refusal. */
 export interface AgentHostAnswerStatusByKind {
   'helper.policy.check': 'policy';
   'helper.route.resolve': 'route';
   'helper.route.release': 'released';
   'helper.route.waitForQuota': 'quota.ready';
+  'chatTurn.mainHosted.history': 'chatTurn.mainHosted.history';
+  'chatTurn.mainHosted.capabilities': 'chatTurn.mainHosted.capabilities';
+  'chatTurn.mainHosted.steer': 'chatTurn.mainHosted.steer';
+  'chatTurn.mainHosted.stop': 'chatTurn.mainHosted.stop';
+  'chatTurn.mainHosted.offer': 'chatTurn.mainHosted.offer';
+  'owner.voice.pairing': 'voice.pairing';
+  'owner.claudeMod.surfacePush': 'claudeMod.pushed';
   'owner.app.isPackaged': 'packaged';
   'owner.wakeLock.acquire': 'wakeLock.acquired';
   'owner.wakeLock.release': 'wakeLock.released';
@@ -43,18 +38,29 @@ export interface AgentHostAnswerStatusByKind {
   'claudeTerminal.prompt.facts': 'claudeTerminal.prompt.facts';
   'claudeTerminal.botMode.check': 'claudeTerminal.botMode.verdict';
   'claudeTerminal.hook.observed': 'claudeTerminal.hook.projected';
+  'owner.promptSuggestion.offer': 'promptSuggestion.taken';
+  'owner.interface.fileCommentsChanged': 'interface.fileCommentsAnnounced';
+  'owner.interface.planCommentsChanged': 'interface.planCommentsAnnounced';
+  'owner.interface.showFiles': 'interface.filesShown';
+  'owner.turn.capabilities': 'turn.capabilities';
+  'owner.appTool.run': 'appTool.ran';
+  'owner.turn.mcpServers.release': 'turn.mcpServers.released';
+  'owner.agentSecrets': 'agentSecrets.answered';
+  'owner.botTool.run': 'botTool.ran';
+  'owner.turn.modelGateway': 'turn.modelGateway';
+  'owner.visual.render': 'visual.rendered';
+  'owner.delegate.agentItems': 'delegate.agentItems';
+  'owner.turn.shellVariables': 'turn.shellVariables';
+  'owner.openCode.signIn': 'openCode.signIn';
+  'owner.copilot.signIn': 'copilot.signIn';
+  'owner.cursor.feedback': 'cursor.feedback';
 }
 
-/** The request of one kind, as the worker raises it. */
 export type AgentHostRequestOf<K extends WorkerAgentHostRequestKind> = Extract<
   WorkerAgentHostActionRequest,
   { kind: K }
 >;
 
-/**
- * What a handler may answer for one kind: its own result, or a refusal
- * (`failure`; `unavailable` too for a helper route kept from the daemon).
- */
 export type AgentHostResultOf<K extends WorkerAgentHostRequestKind> = Extract<
   WorkerAgentHostResult,
   {
@@ -65,24 +71,12 @@ export type AgentHostResultOf<K extends WorkerAgentHostRequestKind> = Extract<
   }
 >;
 
-/**
- * Settles one request in process. `signal` aborts when the caller withdraws
- * the request or its deadline passes; a late answer applies to nothing.
- *
- * Refuse with `{ status: 'failure', message }`. The message reaches the
- * caller, so it is fixed text: never a key, token, path or file content. A
- * throw is a refusal too, and its error text is dropped.
- */
 export type AgentHostSelfCustodyHandler<K extends WorkerAgentHostRequestKind> =
   (
     request: AgentHostRequestOf<K>,
     signal: AbortSignal,
   ) => Promise<AgentHostResultOf<K>>;
 
-/**
- * The daemon's own answers, keyed by request kind. Leave a kind out to refuse
- * it. Compose maps from several modules by spreading them.
- */
 export type AgentHostSelfCustodyHandlers = {
   readonly [K in WorkerAgentHostRequestKind]?: AgentHostSelfCustodyHandler<K>;
 };

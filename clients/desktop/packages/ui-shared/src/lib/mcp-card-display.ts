@@ -26,24 +26,10 @@ export interface McpCardDisplayServer {
   readonly collectionId?: string;
   readonly bundleId?: string;
   readonly pluginName?: string;
-  /**
-   * The plugin that brought an account server into the chat, when it was
-   * not selected directly (web, REG-3030).
-   */
   readonly viaPluginName?: string;
-  /**
-   * Who shared a `shared` row's connection (CAN-6246): the organization, by
-   * default for its projects, or the project itself.
-   */
   readonly sharedBy?: 'organization' | 'project';
 }
 
-/**
- * Maps an MCP auth status to its visible badge label.
- *
- * Server-side responses can include detailed auth labels, but the compact
- * panel badge uses the plan-defined labels for each coarse status.
- */
 export function mcpAuthStatusLabel(
   status: McpCardAuthStatus,
   canRefresh = false,
@@ -65,7 +51,6 @@ export function mcpAuthStatusLabel(
   }
 }
 
-/** Only surface interactive authorization when silent renewal cannot help. */
 export function mcpAuthConnectLabel(
   status: McpCardAuthStatus,
   canRefresh = false,
@@ -76,7 +61,6 @@ export function mcpAuthConnectLabel(
   return undefined;
 }
 
-/** Unknown auth requirement, rather than missing credentials or connection health. */
 export function mcpRequirementUnknown(server: {
   readonly authStatus: McpCardAuthStatus;
   readonly canConnect: boolean;
@@ -84,10 +68,6 @@ export function mcpRequirementUnknown(server: {
   return server.authStatus === 'not_configured' && server.canConnect === true;
 }
 
-/**
- * The shared badge tone for an auth status. An expired sign-in that refreshes
- * on its own is neutral; one that needs the person is warning.
- */
 export function mcpAuthStatusBadgeTone(
   status: McpCardAuthStatus,
   canRefresh = false,
@@ -107,7 +87,6 @@ export function mcpAuthStatusBadgeTone(
   }
 }
 
-/** Full shared-badge class string for the auth-status badge. */
 export function mcpAuthStatusBadgeClass(
   status: McpCardAuthStatus,
   canRefresh = false,
@@ -115,14 +94,6 @@ export function mcpAuthStatusBadgeClass(
   return badgeClassName(mcpAuthStatusBadgeTone(status, canRefresh));
 }
 
-/**
- * Maps an MCP connection status to its visible badge label.
- *
- * This is a DISTINCT axis from {@link mcpAuthStatusLabel} — it reflects
- * reachability combined with auth, not OAuth-token state alone. Kept separate
- * (not overloaded onto the auth helpers) so the Status column in the MCP
- * Servers tab and the auth-only badge never drift.
- */
 export function mcpConnectionStatusLabel(
   status: McpCardConnectionStatus,
 ): string {
@@ -138,7 +109,6 @@ export function mcpConnectionStatusLabel(
   }
 }
 
-/** The shared badge tone for a connection status. */
 export function mcpConnectionStatusBadgeTone(
   status: McpCardConnectionStatus,
 ): BadgeTone {
@@ -154,7 +124,6 @@ export function mcpConnectionStatusBadgeTone(
   }
 }
 
-/** Builds the secondary "source · context" line for a row. */
 export function mcpRowSecondaryText(server: McpCardDisplayServer): string {
   switch (server.source) {
     case 'standalone':
@@ -178,10 +147,6 @@ export function mcpRowSecondaryText(server: McpCardDisplayServer): string {
   }
 }
 
-/**
- * Whether {@link mcpRowSecondaryText} carries a name the person gave an
- * account or configuration, which can be an email or login.
- */
 export function mcpRowSecondaryTextNamesAccount(
   server: McpCardDisplayServer,
 ): boolean {
@@ -203,11 +168,6 @@ interface PanelCardSubtitleArgs {
   serverCount: number;
 }
 
-/**
- * Computes the panel-card subtitle that appears under the "MCP Servers"
- * heading. Empty/loading/non-empty are differentiated so the subtitle stays
- * readable while data is in flight.
- */
 export function mcpPanelCardSubtitle({
   loading,
   serverCount,
@@ -217,7 +177,6 @@ export function mcpPanelCardSubtitle({
   return `${serverCount} server${serverCount === 1 ? '' : 's'}`;
 }
 
-/** Minimal cached status shape shared by desktop status entries and the Portal projection. */
 export interface McpConnectionStatusSource {
   readonly connectionStatus: string;
   readonly reachability: string;
@@ -228,7 +187,6 @@ export interface McpConnectionStatusSource {
 
 export interface McpConnectionBadge {
   readonly status: McpCardConnectionStatus;
-  /** The provider, not Canopy, manages this connection. */
   readonly isProvider: boolean;
 }
 
@@ -240,11 +198,6 @@ function knownConnectionStatus(value: string): McpCardConnectionStatus {
     : 'unknown';
 }
 
-/**
- * One derivation for the legacy table, Installed entries and the detail
- * health section. A provider-managed server reports reachability only.
- * Unknown values degrade to Not checked rather than implying health.
- */
 export function deriveMcpConnectionBadge(
   entry: McpConnectionStatusSource | undefined,
 ): McpConnectionBadge {
@@ -260,9 +213,6 @@ export function deriveMcpConnectionBadge(
       isProvider: true,
     };
   }
-  // Account inventory synthesizes auth_required even while a connection is
-  // pending or disconnected. Without a recorded probe, use its auth mapping
-  // rather than presenting that inventory marker as cached connection health.
   if (
     entry.handler === 'account' &&
     entry.lastCheckedAt === undefined &&
@@ -288,11 +238,6 @@ export function deriveMcpConnectionBadge(
   };
 }
 
-/**
- * Cached status for the exact server wins; an account-only row without one
- * falls back to its cloud connection state; anything else is Not checked.
- * Missing status is never proof of a healthy connection.
- */
 export function resolveMcpConnectionBadge(
   status: McpConnectionStatusSource | undefined,
   accountConnectionStatus?: string,
@@ -308,7 +253,6 @@ export function resolveMcpConnectionBadge(
   }
 }
 
-/** Where an MCP server runs, as the detail page names it. */
 export type McpServerPlacement = 'device' | 'cloud' | 'provider';
 
 export function mcpPlacementLabel(placement: McpServerPlacement): string {
@@ -322,7 +266,6 @@ export function mcpPlacementLabel(placement: McpServerPlacement): string {
   }
 }
 
-/** Impact copy retained by the legacy editor and shared detail confirmation. */
 export function mcpDeleteImpact(
   scope: 'cloud' | 'device-and-cloud' | 'device-retaining-cloud',
 ): string {
@@ -336,7 +279,6 @@ export function mcpDeleteImpact(
   }
 }
 
-/** Names what a confirmed deletion removes, so the dialog states its scope. */
 export function mcpDeleteScopeDescription(
   serverName: string,
   placement: McpServerPlacement | 'device-and-cloud' | 'device-retaining-cloud',
@@ -355,21 +297,14 @@ export function mcpDeleteScopeDescription(
   }
 }
 
-/**
- * Main refuses to test an Account-authorized server that has no configuration
- * before probing it. The rejection reaches the renderer wrapped by IPC (`Error
- * invoking remote method …: Error: …`), so it is matched by substring.
- */
 const MCP_NO_CONFIG_TEST_ERROR = 'Account MCP connection requires a config.';
 
-/** Whether a failed Test is that rejection: nothing was probed, no retry helps. */
 export function isMcpNoConfigTestError(error: unknown): boolean {
   return (
     error instanceof Error && error.message.includes(MCP_NO_CONFIG_TEST_ERROR)
   );
 }
 
-/** Shared generic unavailable reasons; hosts choose the applicable gate. */
 export const MCP_MANAGEMENT_REASONS = {
   disconnected: 'Reconnect your desktop to manage this server.',
   noMutations: 'This session cannot change MCP servers.',

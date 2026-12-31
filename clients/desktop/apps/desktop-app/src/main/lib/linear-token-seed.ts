@@ -5,7 +5,6 @@ import {
 import { getDataDir } from './paths';
 import { getSecretStoragePolicy } from './secure-storage-policy';
 
-/** Only the local, read-only migration source can supply bytes for safeStorage. */
 export async function readLinearTokenSeed(): Promise<{
   readonly secret: string;
   readonly generation: string;

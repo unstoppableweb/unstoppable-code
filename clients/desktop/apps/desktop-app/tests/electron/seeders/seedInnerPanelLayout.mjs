@@ -4,9 +4,6 @@ import path from 'node:path';
 import { seedDemoWorkspaces } from '../demoWorkspaces.mjs';
 import { seedWorktreeChat } from './index.mjs';
 
-// Root-H [ A | V[H[B,C],D] | V[E,F,G] | V[H,I] ]. Independent
-// vertical boundaries deliberately do not line up. Only B owns a chat;
-// C is an idle terminal placeholder; the others are seeded activity sections.
 export function seedInnerPanelLayout(
   userDataDir = mkdtempSync(path.join(os.tmpdir(), 'canopy-inner-panels-')),
 ) {
@@ -40,7 +37,6 @@ export function seedInnerPanelLayout(
   };
   const leaf = (id, size) => ({
     type: 'leaf',
-    // The full-height left panel uses the workspace's side panel toggle.
     groupId: id === 'A' ? 'group-extras' : `inner-${id}`,
     panels: [
       {

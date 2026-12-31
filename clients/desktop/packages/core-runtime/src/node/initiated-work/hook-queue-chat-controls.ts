@@ -14,21 +14,6 @@ import type { HookQueue, HookQueueEntryRef } from './hook-queue';
 import { savedHookQueuePayload } from './hook-queue-portable';
 import type { HookQueuePayloadStore } from './hook-queue-store';
 
-/*
- * CAN-9910: daemon-owned queued hook-chat control operations
- * (`core.initiatedWork.queue.chat.{cancel,force,setInterfaceMode}`).
- * core-daemon is the single owner of queued hook-chat state and payload files:
- * - cancel arbitrates through the daemon's operation ledger and asks the owner
- *   host to stop any local pre-exposure launch before committing `cancelled`.
- * - force verifies queued eligibility with in-memory per-queueId and
- *   per-worktree in-flight guards and asks the owner host to start the chat
- *   immediately (its own `markStarting` / `finish` transitions still commit
- *   through the daemon).
- * - setInterfaceMode mutates and persists the canonical payload file under the
- *   daemon's per-queueId lock and synchronizes the owner host's launch
- *   projection so main never writes the queue file directly.
- */
-
 export interface HookQueueChatEditSync {
   readonly revision: number;
   readonly interfaceMode?: CoreHookQueueChatInterfaceMode;
@@ -81,10 +66,17 @@ export class HookQueueChatControls {
 
   private async findActiveChatByQueueId(
     queueId: string,
+    intent: 'cancel' | 'force',
   ): Promise<OperationRecord | null> {
     validateId(queueId, 'queueId');
-    const saved = await this.options.payloads.read(queueId);
-    if (saved.status === 'ok' && saved.entry.kind === 'chat') {
+    const saved = await this.options.payloads
+      .read(queueId)
+      .catch((error: unknown) => {
+        if (intent === 'cancel') return null;
+        throw error;
+      });
+    if (saved?.status === 'blocked' && intent === 'force') throw saved.error;
+    if (saved?.status === 'ok' && saved.entry.kind === 'chat') {
       const lookup = await this.options.queue.lookup(
         'chat',
         queueId,
@@ -145,9 +137,6 @@ export class HookQueueChatControls {
       if (!page.next) break;
       after = page.next;
     }
-    // Compatibility for entries enqueued before `scope.chatId` was recorded on
-    // the daemon operation record: scan queued chats for this worktree and match
-    // by the saved payload's `chatId`.
     after = undefined;
     for (;;) {
       const page = await this.options.operations.list({
@@ -189,7 +178,7 @@ export class HookQueueChatControls {
     if (this.cancellingQueueIds.has(queueId)) return { cancelled: false };
     this.cancellingQueueIds.add(queueId);
     try {
-      const operation = await this.findActiveChatByQueueId(queueId);
+      const operation = await this.findActiveChatByQueueId(queueId, 'cancel');
       if (!operation) return { cancelled: false };
       let cancelledResult: Awaited<ReturnType<OperationServicePort['cancel']>>;
       try {
@@ -230,7 +219,7 @@ export class HookQueueChatControls {
       this.forcingQueueIds.has(queueId)
     )
       return { forced: false };
-    const operation = await this.findActiveChatByQueueId(queueId);
+    const operation = await this.findActiveChatByQueueId(queueId, 'force');
     if (!operation || operation.status !== 'queued') return { forced: false };
     const targetKey = targetKeyOf(operation);
     if (targetKey !== null && this.forcingTargetKeys.has(targetKey))
@@ -291,10 +280,12 @@ export class HookQueueChatControls {
         read.entry.payload,
         () =>
           current.scope.workspaceId && current.scope.worktreeId
-            ? this.options.checkoutDir(
-                current.scope.workspaceId,
-                current.scope.worktreeId,
-              )
+            ? this.options
+                .checkoutDir(
+                  current.scope.workspaceId,
+                  current.scope.worktreeId,
+                )
+                .catch(() => null)
             : Promise.resolve(null),
       );
       if (!portable || portable.kind !== 'chat') return { updated: false };

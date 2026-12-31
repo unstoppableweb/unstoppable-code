@@ -9,7 +9,6 @@ import {
 } from '../lib/harness-catch-up';
 import { Notice, NoticeButton } from '../primitives/Notice';
 
-/** Where adding existing installs to newly set-up harnesses stands. */
 export type HarnessCatchUpNoticeState =
   | { readonly kind: 'offer'; readonly offer: HarnessCatchUpOffer }
   | { readonly kind: 'adding'; readonly offer: HarnessCatchUpOffer }
@@ -26,9 +25,7 @@ export type HarnessCatchUpNoticeState =
 
 export interface HarnessCatchUpNoticeProps {
   readonly state: HarnessCatchUpNoticeState;
-  /** The one confirmation: add the installs to the new harnesses. */
   readonly onAdd: () => void;
-  /** Not now, or closing the result. */
   readonly onDismiss: () => void;
 }
 
@@ -36,13 +33,6 @@ function itemCount(count: number): string {
   return count === 1 ? '1 item' : `${String(count)} items`;
 }
 
-/**
- * New Customize (CAN-6817): offers to add the user's existing installs to
- * harnesses set up after they were added, with one confirmation, then says
- * what was added and what was not, with why. Built on the shared `Notice`
- * (proposed UI, pending design sign-off). Pure display: the host computes
- * the offer and makes the calls.
- */
 export function HarnessCatchUpNotice({
   state,
   onAdd,

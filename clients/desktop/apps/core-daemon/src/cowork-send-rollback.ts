@@ -16,33 +16,11 @@ import type { ChatStateV2Repository } from '@canopy/core-runtime/node/chat/state
 import type { W5WorkEntryHost } from '@canopy/core-runtime/node/work-entries/daemon-host';
 import { WorkEntryWorkspaceRefusedError } from '@canopy/core-runtime/node/work-entries/lifecycle';
 import type { CoworkUnstartedSend } from '@canopy/protocol/canopy-core';
+import { mayHoldUnopenedMessage } from './chat-host-archive';
 import {
   requireCoworkWorkspaceInDaemon,
   type DaemonCoworkFolderCheckOptions,
 } from './cowork-folder-check';
-
-/*
- * CAN-9912 L6 (stacked on CAN-6995 #12932): `core.workspace.cowork.send.rollback`
- * on core-daemon.
- *
- * Mirrors Electron main's `core.workspace.cowork.send.rollback` handler once
- * the daemon owns Cowork chat storage (`chat_storage_v2` /
- * `chat_storage_manifests`):
- * 1. Only the launching desktop's proven peer may call it.
- * 2. Resolves and authorizes the Cowork workspace via the exact same
- *    `requireCoworkWorkspaceInDaemon` rule as `core.workspace.cowork.folder.check`
- *    (including legacy standalone ID resolution, Bot refusal, W5 index +
- *    manifest check, and organization eligibility).
- * 3. Inside the daemon chat host's exclusive rollback fence (matching main's
- *    `ChatStateService.runWithScopeDeletion`), removes `chatId` only if it has
- *    no active turn (other than a failed unaccepted end for `userMessageId`),
- *    no queued input, and no messages outside `userMessageId` and its failed
- *    unaccepted end rows. An absent scope is left absent on disk.
- * 4. When `entryCreatedAt` is supplied, conditionally removes the matching
- *    Work Entry incarnation through core-daemon's admitted `work_entries`
- *    co-writer only if the chat scope now holds zero live tabs and zero
- *    archived chats.
- */
 
 export interface DaemonCoworkSendRollbackOptions {
   readonly folderCheck: DaemonCoworkFolderCheckOptions;
@@ -145,10 +123,6 @@ export async function rollbackCoworkSendInDaemon(
       { initializeIfMissing: false },
     );
     if (initial.tabsFile.tabs.some((tab) => tab.id === params.chatId)) {
-      // The daemon keeps format 4 promotion off (chat-host.ts), so a valid
-      // scope below format 4 (`format_pending`) is the ordinary case and
-      // rolls back in its own format, as Work Entry capture writes it; only
-      // a manifest that can't be read refuses.
       const readOnly = await repository.scopeReadOnlyReason(pinned);
       if (readOnly === 'unreadable') {
         throw new CanopyOperationError({
@@ -160,7 +134,7 @@ export async function rollbackCoworkSendInDaemon(
       }
       await repository.transactWith(
         pinned,
-        (current) => {
+        (current, _revision, { turnLaunchAttempts }) => {
           const tab = current.tabsFile.tabs.find(
             (candidate) => candidate.id === params.chatId,
           );
@@ -181,6 +155,14 @@ export async function rollbackCoworkSendInDaemon(
                 unsentIds.includes(runtime.activeTurn.userMessageId)
               )) ||
             tab.messages.some((message) => !ownRowIds.includes(message.id)) ||
+            runtime?.queuedMessages?.some(
+              ({ request }) => request.userMessageId !== params.userMessageId,
+            ) === true ||
+            mayHoldUnopenedMessage(
+              turnLaunchAttempts,
+              params.chatId,
+              params.userMessageId,
+            ) ||
             (tab.inputDelivery !== undefined &&
               (!isInputLedger(tab.inputDelivery) ||
                 tab.inputDelivery.rows.length > 0))

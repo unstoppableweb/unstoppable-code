@@ -1,12 +1,3 @@
-/**
- * Supplemental release-like browser-profile evidence; never launches agents.
- * Run AFTER the primary guarded benchmark, against the same production bundle:
- * node scripts/run-guarded-dev-script.mjs --suite performance -- node --import tsx
- *   apps/desktop-app/tests/performance/browser-profiles-supplemental-run.mjs
- *   --mode inventory|cold|veto|retirement --samples 20 --warmups 1 --output FILE
- * Each mode is independent. No retries, omitted failures, mocked workers, or E2E APIs.
- * Inventory intentionally fails if real navigation AND typing do not overlap a scan.
- */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -225,8 +216,6 @@ async function seed(userDataDir) {
   });
   const owners = await seedBrowserProfileEntryOwners(userDataDir);
   if (values.mode === 'cold') {
-    // Sidebar entry rows require actual chat activity. An empty work-entry
-    // record alone is intentionally hidden even when its workspace is expanded.
     const createdAt = '2026-09-01T00:00:00.000Z';
     const { file: entryChat } = seedWorktreeChat({
       userDataDir,
@@ -283,7 +272,6 @@ async function seed(userDataDir) {
       await writeFile(entriesPath, JSON.stringify(entries));
     }
   }
-  // Persist the ordinary advanced-layout preference; no runtime fixture API.
   for (const owner of [codeOwner]) {
     const directory = path.join(
       userDataDir,
@@ -452,9 +440,6 @@ async function runSample(ordinal) {
       startedAtMs: performance.now(),
       windowEvidence,
     };
-    // Observe the canonical collector's existing native read, before its missing-field
-    // normalization. This adapter passes the original result through unchanged and
-    // does not make a second getAppMetrics call (which would perturb CPU sampling).
     const nativeMetricsObserver = {
       evaluate: async (...args) => {
         const metrics = await electronApp.evaluate(...args);
@@ -567,15 +552,17 @@ async function runSample(ordinal) {
           const toggle = page.getByTestId(
             `sidebar-cowork-project-${owner.projectId}-toggle`,
           );
-          // The stopped-app fixture persists this workspace expanded. Wait for
-          // that state and its visible activity row before navigating to it.
           await expect(toggle).toHaveAttribute('aria-expanded', 'true');
           const entry = page.getByTestId(
             `sidebar-work-entry-${owner.worktreeId}`,
           );
           await expect(entry).toBeVisible();
           await entry.click();
-          await expect(page.getByTestId('cowork-top-bar')).toBeVisible();
+          await expect(
+            page
+              .getByTestId('page-chat')
+              .getByTestId('worktree-activity-card-toggle'),
+          ).toBeVisible();
         } else {
           await stopMonitor('cowork');
           target = await new CanopyAppDriver(page).openAppAdvisorWindow(
@@ -658,9 +645,6 @@ async function runSample(ordinal) {
         count = 10000;
       let logicalBytes = 0,
         allocatedBytes = 0;
-      // Ten files per directory models a native tree and keeps the real scan observable.
-      // Scanner measures stat sizes, not contents: use the primary workload's sparse
-      // fixture, and report logical and allocated bytes separately without conflating them.
       for (let first = 0; first < count; first += 10) {
         const bucket = path.join(filesDirectory, String(first / 10));
         await mkdir(bucket);
@@ -897,8 +881,6 @@ async function runSample(ordinal) {
           });
       }, url);
       await page.getByTestId('browser-profile-picker').click();
-      // The profile dropdown is Canopy's menu (SettingsSelect), not a native
-      // select: open it, then press the option with the profile's value.
       await page.getByTestId('browser-profile-selection').click();
       await page
         .getByRole('listbox')
@@ -1209,8 +1191,6 @@ async function runSample(ordinal) {
           'Restart did not physically purge all owned Task directories within 90 seconds',
         );
       })();
-      // Observe filesystem from launch invocation, including work completed before first window.
-      // Attach rejection immediately so launch failure cannot create an unhandled rejection.
       const purgeOutcome = purge.then(
         (value) => ({ value }),
         (error) => ({ error }),
@@ -1347,7 +1327,6 @@ try {
     else report.samples.push(sample);
     await save();
     process.stdout.write(`[browser-profiles-supplemental] ${sample.status}\n`);
-    // An invalid fixture stops further expensive work; the failed attempt remains in the report.
     if (sample.status === 'error') throw new Error(sample.error);
   }
   report.completedAt = new Date().toISOString();

@@ -22,15 +22,8 @@ import type { createMarketplaceDiskScan } from '@canopy/execution-engine/node/pl
 import type { MarketplaceScanRow } from '@canopy/protocol/canopy-core';
 import type { PluginInfo } from '@canopy/protocol/plugins';
 
-/*
- * CAN-9911 S3: what an explicit marketplace update reads from disk before
- * and after its provider legs, as Electron main's updateMarketplaceUnlocked
- * reads Claude's registry and the stored row. No provider runs here.
- */
-
 type KnownEntry = Extract<MarketplaceScanRow['knownEntry'], object>;
 
-// Main's NON_GIT_CODEX_MARKETPLACE_SOURCE_TYPES: Codex upgrades Git only.
 const NON_GIT_SOURCE_TYPES = new Set([
   'codex',
   'local',
@@ -48,7 +41,6 @@ const isStructuralFailure = (error?: string): boolean =>
     error,
   );
 
-/** The `plugin/list` fields the scan reads. */
 export interface CodexListing {
   readonly name: string;
   readonly path: string | null;
@@ -58,7 +50,6 @@ export interface CodexListing {
   }[];
 }
 
-// Main's codexMarketplaceRootFromPath: the checkout holding the manifest.
 function checkoutRoot(manifest: string): string {
   const dir = dirname(manifest);
   if (basename(dir) === 'plugins' && basename(dirname(dir)) === '.agents')
@@ -66,7 +57,6 @@ function checkoutRoot(manifest: string): string {
   return basename(dir) === '.claude-plugin' ? dirname(dir) : dir;
 }
 
-/** Main's resolveCodexPluginInstallRoots: local roots inside the checkout with a Codex manifest. */
 async function nativeRoots(
   entry: CodexListing | undefined,
   fallbackRoot: string | undefined,
@@ -95,7 +85,6 @@ async function nativeRoots(
 
 type Plugin = Pick<PluginInfo, 'name' | 'providerSupport' | 'facets'>;
 
-/** Main's mergePreservedCacheState for one row against the latest catalog. */
 function mergePreservedCodexCompatibility(
   next: readonly MarketplaceRecord[],
   previous: StoredPluginCatalog | null,
@@ -130,17 +119,13 @@ function mergePreservedCodexCompatibility(
 }
 
 export function createMarketplaceUpdateScan(deps: {
-  /** Claude's registrations, read fresh on every call. */
   readonly known: () => Promise<KnownEntry[]>;
-  /** Codex's `plugin/list` marketplaces. */
   readonly codexList: () => Promise<readonly CodexListing[]>;
   readonly disk: ReturnType<typeof createMarketplaceDiskScan>;
 }): Pick<
   MarketplaceScanPort,
   'updateFacts' | 'assembleUpdated' | 'mergePreserved'
 > {
-  // Main's codexScanFacts for an update: the registered name survives a
-  // refused upgrade or a failed listing, so the retry upgrades again.
   const codexFacts = async (
     outcome: MarketplaceProviderOutcome,
     existing: MarketplaceRecord | null,

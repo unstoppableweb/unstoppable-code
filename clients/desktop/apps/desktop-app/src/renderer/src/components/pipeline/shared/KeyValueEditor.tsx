@@ -54,7 +54,6 @@ function coerceToType(val: PipelineScalar, target: ValueType): PipelineScalar {
     const num = Number(val);
     return Number.isNaN(num) ? 0 : num;
   }
-  // string
   return String(val);
 }
 
@@ -69,7 +68,6 @@ export function KeyValueEditor({
   const [enlargeKey, setEnlargeKey] = useState<string | null>(null);
 
   function updateKey(oldKey: string, newKeyName: string): void {
-    // Prevent empty key names and overwriting an existing key
     if (!newKeyName || (newKeyName !== oldKey && newKeyName in value)) return;
     const updated: Record<string, PipelineScalar> = {};
     for (const [k, v] of Object.entries(value)) {
@@ -80,7 +78,6 @@ export function KeyValueEditor({
 
   function updateValue(key: string, newVal: string): void {
     const current = value[key];
-    // Only coerce to number if the existing value is already numeric
     if (typeof current === 'number') {
       if (newVal === '') {
         onChange({ ...value, [key]: newVal });
@@ -126,13 +123,11 @@ export function KeyValueEditor({
   return (
     <Stack gap="item">
       {entries.map(([key, val], index) => {
-        // Keys are authored, so labels name the row by number instead.
         const row = String(index + 1);
         const valType = detectType(val);
         return (
           <Surface variant="subtle" corner="8" padding="tight" key={key}>
             <div className="flex flex-col gap-2">
-              {/* Row 1: key name + type button + enlarge button + delete */}
               <div className="flex gap-2 items-center">
                 <TextField
                   value={key}
@@ -181,7 +176,6 @@ export function KeyValueEditor({
                 )}
               </div>
 
-              {/* Row 2: value input (full width) */}
               <div>
                 {!stringOnly && valType === 'boolean' ? (
                   <SegmentedControl
@@ -237,7 +231,6 @@ export function KeyValueEditor({
         </div>
       )}
 
-      {/* Enlarge modal */}
       {enlargeKey !== null && enlargeKey in value && (
         <EnlargeValueModal
           inputKey={enlargeKey}

@@ -2,26 +2,18 @@ import type { JSX, KeyboardEvent, MouseEvent, ReactNode } from 'react';
 import { Button } from '../primitives/Button';
 
 export interface PlanActionButtonRowItem {
-  /** Visible label. */
   label: string;
-  /** Icon glyph rendered to the left of the label. */
   icon: ReactNode;
   onClick: () => void;
   disabled?: boolean;
-  /** Test ID hook for automation. */
   dataTestId?: string;
 }
 
 export interface PlanActionButtonRowProps {
   items: PlanActionButtonRowItem[];
-  /** Optional trailing slot for additional controls (e.g., copy button). */
   trailing?: ReactNode;
 }
 
-/**
- * A plan card action: the 28px `secondary` `compact` capsule, like the card's
- * Copy plan. Pure display.
- */
 function PlanActionButton({
   item,
 }: {
@@ -49,9 +41,6 @@ function PlanActionButton({
   );
 }
 
-/**
- * Row of plan action buttons (approve/dismiss/chat/pipeline). Pure display.
- */
 export function PlanActionButtonRow({
   items,
   trailing,

@@ -11,10 +11,6 @@ export type {
   GitDefaultBranchFreshnessIdentity,
 };
 
-/**
- * The data root's freshness store. CAN-9912: the daemon also records into it
- * (routed branch lists), so main reads it from disk each time.
- */
 export function readGitDefaultBranchFreshness(
   identity: GitDefaultBranchFreshnessIdentity,
 ): Promise<GitDefaultBranchFreshnessEntry | null> {

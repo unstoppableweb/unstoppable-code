@@ -38,7 +38,6 @@ import { createPacedFreshRead } from '../lib/paced-fresh-read';
 import { meterRemoteRead } from '../lib/remote-read-meter';
 import { organizationProjectsAvailable } from '../local-only/hosted-features';
 
-/** Placeholders belong to the unscoped overview only; a scoped snapshot names real rows. */
 function isOverviewTarget(target: RemoteControlTarget | undefined): boolean {
   return (
     target === undefined ||
@@ -49,38 +48,13 @@ function isOverviewTarget(target: RemoteControlTarget | undefined): boolean {
 type SnapshotStandaloneChat =
   RemoteControlSessionShellState['standaloneChats'][number];
 
-/*
- * Bounds the work a burst of snapshot requests can start (a web Remote
- * Control tab refreshing every watched worktree, reconnects, several
- * clients): concurrent identical requests share builds, so each key costs at
- * most one running and one queued build, and every caller still gets a build
- * that started after its request. The snapshot depends only on its
- * arguments and this computer's state, never on the caller, so sharing a
- * result across callers is safe. Joiners receive the same object: the only
- * caller returns it to IPC, which copies it per reply.
- *
- * Discovery (the full sidebar read) is shared across every key: at most one
- * runs and one waits, and every request still gets a read that started after
- * it. Discovery is also paced: a read starts no sooner than the last one took
- * (between DISCOVERY_MIN_GAP_MS and DISCOVERY_MAX_GAP_MS) after it settled.
- * The upper bound keeps one stalled read from delaying every snapshot as
- * long again, past the web's 30 s read deadline. Capping coalescing alone
- * left a client that re-read on every stale push or stream tick running the
- * read back to back, so main spent all its time in it (2026-12-07).
- */
 const DISCOVERY_MIN_GAP_MS = 250;
 const DISCOVERY_MAX_GAP_MS = 2_000;
 
-let coalesceSnapshotBuild =
+const coalesceSnapshotBuild =
   createFreshCoalescer<RemoteControlSessionShellState>();
-let readPacedSidebarDiscovery = createSidebarDiscovery();
+const readPacedSidebarDiscovery = createSidebarDiscovery();
 
-export function __resetDesktopSessionSnapshotCoalescersForTests(): void {
-  coalesceSnapshotBuild = createFreshCoalescer();
-  readPacedSidebarDiscovery = createSidebarDiscovery();
-}
-
-/** One session snapshot build, counted with its wall time (CAN-6970). */
 async function timedSessionSnapshotBuild(
   args?: DesktopSessionSnapshotArgs,
 ): Promise<RemoteControlSessionShellState> {
@@ -96,16 +70,9 @@ async function timedSessionSnapshotBuild(
   }
 }
 
-/**
- * A session snapshot; concurrent identical requests share builds (see
- * `coalesceSnapshotBuild`). `snapshot.build` still counts builds that ran,
- * not calls.
- */
 export async function buildDesktopSessionSnapshot(
   args?: DesktopSessionSnapshotArgs,
 ): Promise<RemoteControlSessionShellState> {
-  // Legacy controllers can send null for {}. Validate before discovery and
-  // derive the coalescing key from the same six selectors in schema order.
   const selectors =
     args === undefined
       ? undefined
@@ -118,17 +85,6 @@ export async function buildDesktopSessionSnapshot(
   );
 }
 
-/**
- * The full sidebar read, inside its own read view. Joiners share the result
- * object, and a rejection reaches them as the same error. Nothing downstream
- * mutates it: `listWorkspaceRemoteControlEntities` and `listStandaloneChats`
- * only filter, map and copy its rows. Recheck before adding a consumer.
- *
- * One read serves every argument set, with no deadline: a request waits for
- * the running read, then the pacing gap, then its own, and a read that never
- * settles stalls every snapshot, the desktop's own included. Before, each
- * call read on its own but waited on the same repository locks.
- */
 function createSidebarDiscovery(): () => Promise<SidebarItemsSnapshot> {
   return createPacedFreshRead(
     () =>
@@ -143,7 +99,6 @@ function createSidebarDiscovery(): () => Promise<SidebarItemsSnapshot> {
   );
 }
 
-/** Remote Control shows the same notices as this computer (CAN-7061). */
 function desktopNotices(): Pick<
   RemoteControlSessionShellState,
   'w5Recovery' | 'backgroundService'
@@ -157,10 +112,6 @@ function desktopNotices(): Pick<
   };
 }
 
-/**
- * The notices alone: no workspace read, so they still arrive while the
- * overview's discovery fails closed with the background service down.
- */
 function desktopNoticesSnapshot(): RemoteControlSessionShellState {
   return { ...emptySessionShell(), ...desktopNotices() };
 }
@@ -183,8 +134,6 @@ async function readDesktopSessionInputs(
       !(includeChatSummaries === true && !isOverviewTarget(target)));
   const workspaces: RemoteControlSessionShellState['workspaces'] = [];
   const worktrees: RemoteControlSessionShellState['worktrees'] = [];
-  // Share discovery, not composition: default-project provisioning and runtime
-  // decoration must run after the write-refusing view has closed.
   const sidebarSnapshot = await meterRemoteRead(
     'snapshot.discovery',
     readPacedSidebarDiscovery,
@@ -192,7 +141,6 @@ async function readDesktopSessionInputs(
   await meterRemoteRead('snapshot.entities', () =>
     listWorkspaceRemoteControlEntities(target, {
       sidebarSnapshot,
-      statsSource: 'desktop-session-snapshot',
       onWorkspace: (workspace): void => {
         workspaces.push(workspace);
       },
@@ -208,12 +156,6 @@ async function readDesktopSessionInputs(
     context.kind === 'organization' &&
     organizationProjectsAvailable()
   ) {
-    // `peek` and not `list`: `list` refreshes a stale entry and clears an
-    // unavailable one, and both broadcast — which invalidates this snapshot,
-    // which rebuilds it, which reads the catalog again. Reading the cache
-    // keeps the catalog's own refresh schedule the only thing that fetches,
-    // and the broadcast still invalidates this snapshot once, when the rows
-    // actually change.
     try {
       const catalog = getOrgProjectCatalogService().peek(context);
       if (catalog)
@@ -222,9 +164,7 @@ async function readDesktopSessionInputs(
           catalog,
           context,
         );
-    } catch {
-      // Catalog availability must never prevent local session discovery.
-    }
+    } catch {}
   }
   const chats = await readSessionChats({
     sidebarSnapshot,
@@ -244,12 +184,15 @@ async function readDesktopSessionInputs(
     standaloneChat?: SnapshotStandaloneChat,
   ): Promise<NonNullable<RemoteControlSessionShellState['availableModels']>> =>
     meterRemoteRead('snapshot.catalog', async () => {
-      const owner = await resolveAiCreditsScopeOwner({
-        kind: 'work',
-        projectId,
-        worktreeId,
-        chatId,
-      });
+      const owner = await resolveAiCreditsScopeOwner(
+        {
+          kind: 'work',
+          projectId,
+          worktreeId,
+          chatId,
+        },
+        { askOnce: true },
+      );
       return buildProjectedModelCatalog(undefined, {
         cursor: true,
         antigravity: !isBotProjectId(projectId),
@@ -296,7 +239,6 @@ async function readDesktopSessionInputs(
       ? {}
       : {
           availableModels,
-          // Matches the catalog above: bot projects leave Antigravity out.
           providerAvailability: peekRemoteControlProviderAvailability({
             antigravity: !isBotProjectId(destinationProjectId ?? ''),
           }),

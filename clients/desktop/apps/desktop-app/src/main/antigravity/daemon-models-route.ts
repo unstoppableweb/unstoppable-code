@@ -33,22 +33,13 @@ function unavailableError(): Error {
   );
 }
 
-/**
- * Narrowly scoped trusted discovery inputs from desktop's own launch
- * environment: login-shell `PATH` and `ANTIGRAVITY_EXECUTABLE` only. Never
- * forwards secrets or saved workflow variables; the daemon still verifies
- * the selected binary before launching it.
- */
-export function buildAntigravityDiscoveryExecution(
+function buildAntigravityDiscoveryExecution(
   os: PlatformOperatingSystem,
-  sourceEnv?: Readonly<Record<string, string | undefined>>,
 ): CanopyHostExecution | undefined {
-  const enhanced =
-    sourceEnv ??
-    getEnhancedEnv({
-      environment: false,
-      includeCanopySecrets: false,
-    });
+  const enhanced = getEnhancedEnv({
+    environment: false,
+    includeCanopySecrets: false,
+  });
   const childEnvironment: Record<string, string> = {};
   const windows = os === 'win32';
   let pathValue: string | undefined;
@@ -78,23 +69,7 @@ export function buildAntigravityDiscoveryExecution(
   return parsed.success ? parsed.data : undefined;
 }
 
-export interface AntigravityModelsDaemonRouteDeps {
-  readonly os?: () => PlatformOperatingSystem;
-  readonly isLatched?: () => boolean;
-  readonly markConsumerEnabled?: () => void;
-  readonly getClient?: (
-    signal: AbortSignal,
-  ) => Promise<Pick<ElectronDaemonClient, 'instruction'>>;
-  readonly discoveryExecution?: (
-    os: PlatformOperatingSystem,
-  ) => CanopyHostExecution | undefined;
-  readonly now?: () => number;
-  readonly createOperationId?: () => string;
-}
-
-async function connectDefault(
-  signal: AbortSignal,
-): Promise<ElectronDaemonClient> {
+async function connect(signal: AbortSignal): Promise<ElectronDaemonClient> {
   const health = getElectronDaemonHealth();
   if (health.isLatched()) throw unavailableError();
   health.setConsumerEnabled('antigravity_runtime', true);
@@ -121,23 +96,15 @@ export async function discoverAntigravityModelsInDaemon(
     readonly signal?: AbortSignal;
     readonly deadlineMs?: number;
   } = {},
-  deps: AntigravityModelsDaemonRouteDeps = {},
 ): Promise<WorkerAntigravityModelsDiscoverResult> {
-  const os = (deps.os ?? hostPlatformOperatingSystem)();
+  const os = hostPlatformOperatingSystem();
   if (!DAEMON_ANTIGRAVITY_MODELS_PLATFORMS[os]) {
     throw unavailableError();
   }
-  if (deps.isLatched?.() === true) {
-    throw unavailableError();
-  }
-  deps.markConsumerEnabled?.();
-  const now = deps.now ?? Date.now;
   const deadlineMs = options.deadlineMs ?? DISCOVERY_TIMEOUT_MS;
-  const deadlineAt = new Date(now() + deadlineMs).toISOString();
-  const operationId = (deps.createOperationId ?? randomUUID)();
-  const execution = (
-    deps.discoveryExecution ?? buildAntigravityDiscoveryExecution
-  )(os);
+  const deadlineAt = new Date(Date.now() + deadlineMs).toISOString();
+  const operationId = randomUUID();
+  const execution = buildAntigravityDiscoveryExecution(os);
 
   const signal = options.signal
     ? AbortSignal.any([
@@ -147,7 +114,7 @@ export async function discoverAntigravityModelsInDaemon(
       ])
     : AbortSignal.any([lifetime.signal, AbortSignal.timeout(deadlineMs)]);
 
-  const client = await (deps.getClient ?? connectDefault)(signal);
+  const client = await connect(signal);
 
   let settled = false;
   let cancelSent = false;

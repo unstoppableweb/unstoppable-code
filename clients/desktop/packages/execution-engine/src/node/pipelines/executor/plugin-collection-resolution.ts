@@ -9,16 +9,9 @@ import {
 } from '../plugin-collection-store';
 import type { ExecutionOptions, NormalizedPipeline } from './types';
 
-/*
- * A run's plugin collections as its executor resolves them at start: stored
- * preferences, then draft, through the runtime's resolver. A daemon launch
- * resolves them the same way in its core (CAN-5832).
- */
-
 export async function resolveExecutionPluginCollections(
   normalizedPipeline: Pick<NormalizedPipeline, 'plugin_collections'>,
   options: ExecutionOptions,
-  /** The execution starting; a host resolves a child's own for it (CAN-6868). */
   executionId?: string,
 ): Promise<
   | {
@@ -44,8 +37,6 @@ export async function resolveExecutionPluginCollections(
     ...storedPreferences,
     ...draftPreferences,
   };
-  // The host's resolver learns the execution; the default resolver's third
-  // parameter is its catalog, so it is never handed one.
   const hostResolver = options.runtime.resolvePipelinePluginCollections;
   const resolution =
     hostResolver === undefined

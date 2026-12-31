@@ -26,8 +26,6 @@ export const DAEMON_GIT_PROVISIONING_PLATFORMS: Readonly<
   win32: true,
 };
 
-// Only the command adapter can reach this session, after consuming its
-// one-shot binding or matching the command-local checkout projection.
 async function session(): Promise<{
   client: ElectronDaemonClient;
   authorityId: string;
@@ -89,8 +87,6 @@ export async function sendRepositoryCreation(
       },
     };
     effect.signal?.throwIfAborted();
-    // A tracked job's registry cancels its child. Keep waiting for close
-    // before the owning job can remove the directory.
     await client.instruction(
       'worker.git.repository.clone',
       { bindingId },

@@ -82,7 +82,6 @@ const schemas = {
   workflow_attachment_read: workflowAttachmentReadJsonSchema,
 } as const;
 
-/** Tools that need the editor window are listed only when the session bound them (CAN-5822). */
 export function buildPipelineEditorDynamicToolSpecs(options: {
   interfaceTools: readonly InterfaceToolName[];
   scope?: { readonly projectId: string; readonly worktreeId: string };
@@ -133,7 +132,6 @@ export async function handlePipelineEditorDynamicToolCall(
   return {
     contentItems: [
       { type: 'inputText', text: result.text },
-      // ReadWorkflowAttachment returns an attached image in memory.
       ...(result.imageDataUrl
         ? [{ type: 'inputImage' as const, imageUrl: result.imageDataUrl }]
         : []),

@@ -77,14 +77,11 @@ interface SharePipelineModalProps {
   localPipelineInfo: PipelineInfo;
   onClose: () => void;
   onOpenAccountSettings: () => void;
-  /** A share landed. Sharing always keeps the local pipeline. */
   onShared: (detail: SharedPipelineDetail) => void;
-  /** The public link was removed; the Shared list should drop the row. */
   onPublicLinkRemoved?: () => void;
   worktree?: { projectId: string; worktreeId: string; repoId?: string };
 }
 
-/** Pipeline payload/package binding around the common share dialog. */
 export function SharePipelineModal({
   pipeline,
   localPipelineInfo,
@@ -103,18 +100,12 @@ export function SharePipelineModal({
   );
   const [remoteLink, setRemoteLink] = useState<ShareDialogLink | null>(null);
   const pendingShared = useRef<{ detail: SharedPipelineDetail } | null>(null);
-  // The last share this dialog wrote (CAN-10116); `localPipelineInfo.remote`
-  // keeps the link the dialog opened with.
   const writtenLink = useRef<WrittenShareLink | null>(null);
   const openedLink = useOpenedShareLink(localPipelineInfo.remote);
-  // The hash of the bytes the last analysis read, which a share sends as is;
-  // the cloud's contentHash hashes the same bytes (CAN-8242).
   const [analyzedContentHash, setAnalyzedContentHash] = useState<string | null>(
     null,
   );
-  // Only the latest analysis may set the hash (CAN-8252).
   const analysisRead = useRef(0);
-  // Another pipeline's hash never describes this one.
   useEffect(() => {
     analysisRead.current += 1;
     setAnalyzedContentHash(null);
@@ -209,8 +200,6 @@ export function SharePipelineModal({
         dismissedInvocations,
         dismissedReferences,
       }): Promise<PipelinePackageAnalysisSummary> => {
-        // Unknown until this analysis succeeds, so a failed or superseded one
-        // never leaves an older hash in the comparison.
         const read = ++analysisRead.current;
         setAnalyzedContentHash(null);
         const result = await window.pipelines.analyzePackage({
@@ -226,8 +215,6 @@ export function SharePipelineModal({
             : {}),
         });
         if (!result.success || !result.data) {
-          // Main's reason is the only diagnostic the author sees; without it
-          // the dialog shows just its generic failure.
           throw result.error
             ? new CapabilityPackageAnalysisError(result.error)
             : new Error('Could not analyze dependencies.');
@@ -237,9 +224,7 @@ export function SharePipelineModal({
         }
         return result.data;
       },
-      // Even a pipeline without dependencies uses the packaged share path.
       hasContent: () => true,
-      // Main deletes the analysis a share used (CAN-10122).
       singleUseAnalyses: true,
       cancel: async (analysisId): Promise<void> => {
         await window.pipelines.cancelPackageAnalysis({ analysisId });
@@ -248,9 +233,6 @@ export function SharePipelineModal({
     [localPipelineInfo.id, rawPipeline, sourcePipeline, worktree],
   );
 
-  // Fix it with AI. A project pipeline needs its checkout-relative path, which
-  // only the worktree's own root can give; until it resolves (or when it
-  // cannot), the button stays hidden rather than guessing a location.
   const projectFilePath =
     localPipelineInfo.source === 'project'
       ? localPipelineInfo.filePath
@@ -366,17 +348,12 @@ export function SharePipelineModal({
           result = await runWrite(false);
       }
       if (!result.success || !result.data) {
-        // Keep the structured cause so the dialog explains it and offers
-        // the right recovery; older handlers send only the string.
         const failure = classifyShareFailure(result);
         if (failure) throw new ShareFailureError(failure);
         throw new Error(result.error ?? 'The workflow could not be shared.');
       }
 
       let detail = result.data;
-      // Main links the pipeline it can to the share it wrote, naming the
-      // share's creator, before it replies. A bundled pipeline has no link in
-      // main, so only this dialog remembers it.
       writtenLink.current = writtenShareLinkOf(
         localPipelineInfo.id,
         detail,
@@ -391,7 +368,6 @@ export function SharePipelineModal({
           result.data.id,
         );
         if (published.success && published.data) {
-          // Remove public link right on the success notice revokes this share.
           detail = { ...detail, publicShare: published.data };
           const link = await pipelineLinks.resolveLink({
             kind: 'public',

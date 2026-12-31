@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { SettingSource } from '@anthropic-ai/claude-agent-sdk';
+import { readClaudePluginFile } from '@canopy/core-runtime/node/claude-settings-file';
 import { parseClaudeJsonFile } from '@canopy/execution-engine/node/plugins/claude-mod-admission';
 import { isClaudeModPluginId } from '@canopy/execution-engine/types/claude-mod-admission';
 import { claudeMarketplaceNames } from '@canopy/execution-engine/lib/claude-marketplace-names';
@@ -23,20 +24,14 @@ function isMissingFile(file: string): boolean {
   }
 }
 
-function readJson(file: string): unknown {
+async function readJson(file: string): Promise<unknown> {
   try {
-    // As Claude parses it, so a leading BOM does not hide installs or disables.
-    return parseClaudeJsonFile(readFileSync(file));
+    return parseClaudeJsonFile(await readClaudePluginFile(file));
   } catch {
     return null;
   }
 }
 
-/**
- * The installs in a parsed `plugins/installed_plugins.json`, keyed
- * `plugin@marketplace`: Claude Code records them under `plugins`, beside the
- * file's format `version`. `null` when the file has no such map.
- */
 export function claudeInstalledPluginsMap(
   installedFile: unknown,
 ): Record<string, unknown> | null {
@@ -45,7 +40,6 @@ export function claudeInstalledPluginsMap(
     : null;
 }
 
-/** The installation folder one recorded install names, if it names one. */
 export function installPathOf(candidate: unknown): string | undefined {
   if (!isRecord(candidate)) return undefined;
   if (typeof candidate.installPath === 'string') return candidate.installPath;
@@ -55,11 +49,6 @@ export function installPathOf(candidate: unknown): string | undefined {
   return undefined;
 }
 
-/**
- * True when one recorded install applies everywhere: a `user` install or a
- * legacy entry without a scope. A `project` or `local` install belongs to the
- * repository in its `projectPath`.
- */
 export function isUserScopedInstall(
   candidate: Record<string, unknown>,
 ): boolean {
@@ -78,9 +67,6 @@ function configuredSources(
   return settingSources ?? ['user', 'project', 'local'];
 }
 
-export { readClaudeDisabledInstalledPlugins } from '@canopy/execution-engine/node/plugins/claude-disabled-plugins';
-
-/** One spelling of a repository path, so two references to it compare equal. */
 function canonicalPath(target: string): string {
   try {
     return realpathSync(target);
@@ -89,10 +75,6 @@ function canonicalPath(target: string): string {
   }
 }
 
-/**
- * True for an existing directory: the only thing a plugin's installed root
- * can be. A recorded path that is gone, or that is a file, verifies nothing.
- */
 export function isPluginInstallRoot(dir: string): boolean {
   try {
     return statSync(dir).isDirectory();
@@ -101,45 +83,18 @@ export function isPluginInstallRoot(dir: string): boolean {
   }
 }
 
-/** The most specific install wins where Claude Code would load it. */
 function scopeRank(scope: unknown): number {
   if (scope === 'local') return 2;
   if (scope === 'project') return 1;
   return 0;
 }
 
-/**
- * The Claude Code plugins a chat working in `projectPath` would load, keyed
- * `plugin@marketplace`, each mapped to its verified installation folder: the
- * `installPath` recorded in `plugins/installed_plugins.json`, which must be
- * an existing directory. Only that folder is a trustworthy source of the
- * plugin's skills, commands, and MCP configuration; a marketplace checkout or
- * a cache can hold a different version than the one the user installed.
- *
- * A plugin set to `false` under `enabledPlugins` is left out. Claude Code
- * installs at `user`, `project`, or `local` scope. A user-scoped install (or
- * a legacy entry without a scope) applies everywhere; a project or local
- * install belongs to the repository in its `projectPath` and counts only when
- * that is the chat's repository, so a plugin installed for one repository
- * never starts its MCP server in another. Where several installs of one
- * plugin apply, the most specific scope's folder is returned, as Claude Code
- * loads it. Settings layer the same way Claude Code reads them: the
- * repository's `.claude/settings.local.json` over its `.claude/settings.json`
- * over the user's `settings.json`; absent means enabled. Without a
- * `projectPath` (a draft, the inventory's chat-less resolver) only
- * user-scoped installs count.
- *
- * Read fresh every turn, this is the only signal for every marketplace,
- * including the ones Canopy manages. `null` means the read is unavailable (no
- * install file, or one that does not parse); callers inherit nothing then,
- * as Claude Code itself would load nothing. An empty map means Claude Code
- * has nothing enabled here.
- */
-export function readClaudeEnabledPlugins(
+export async function readClaudeEnabledPlugins(
   claudeConfigDir: string,
   projectPath?: string,
   settingSources?: readonly SettingSource[],
-): Map<string, string> | null {
+  options?: { readonly includeMissingInstalls?: boolean },
+): Promise<Map<string, string> | null> {
   const sources = configuredSources(settingSources);
   if (sources.length === 0) return new Map();
   const installedFile = path.join(
@@ -147,27 +102,27 @@ export function readClaudeEnabledPlugins(
     'plugins',
     'installed_plugins.json',
   );
-  // With no install record Claude loads no installed plugin; only a record
-  // it cannot read leaves that unknown.
   if (isMissingFile(installedFile)) return new Map();
-  const plugins = claudeInstalledPluginsMap(readJson(installedFile));
+  const plugins = claudeInstalledPluginsMap(await readJson(installedFile));
   if (!plugins) return null;
   const project =
     projectPath === undefined ? undefined : canonicalPath(projectPath);
   const userSettings = sources.includes('user')
-    ? enabledPluginsOf(readJson(path.join(claudeConfigDir, 'settings.json')))
+    ? enabledPluginsOf(
+        await readJson(path.join(claudeConfigDir, 'settings.json')),
+      )
     : {};
   const projectSettings =
     project === undefined || !sources.includes('project')
       ? {}
       : enabledPluginsOf(
-          readJson(path.join(project, '.claude', 'settings.json')),
+          await readJson(path.join(project, '.claude', 'settings.json')),
         );
   const localSettings =
     project === undefined || !sources.includes('local')
       ? {}
       : enabledPluginsOf(
-          readJson(path.join(project, '.claude', 'settings.local.json')),
+          await readJson(path.join(project, '.claude', 'settings.local.json')),
         );
   const enabled = new Map<string, string>();
   for (const [key, entry] of Object.entries(plugins)) {
@@ -179,7 +134,10 @@ export function readClaudeEnabledPlugins(
     for (const candidate of candidates) {
       if (!isRecord(candidate)) continue;
       const installPath = installPathOf(candidate);
-      if (installPath === undefined || !isPluginInstallRoot(installPath))
+      if (
+        !installPath ||
+        (!options?.includeMissingInstalls && !isPluginInstallRoot(installPath))
+      )
         continue;
       if (!isUserScopedInstall(candidate)) {
         if (
@@ -203,7 +161,6 @@ export type ClaudePluginInstallLookup =
   | { status: 'unreadable' }
   | { status: 'ok'; found: boolean; installPaths: readonly string[] };
 
-/** All extant install paths for one id, including distinct scoped copies. */
 export function readClaudePluginInstallPathsById(
   claudeConfigDir: string,
   pluginId: string,
@@ -243,24 +200,17 @@ export function readClaudePluginInstallPathsById(
   };
 }
 
-/**
- * The plugins Claude Code records as installed for every repository and the
- * user has not turned off, keyed `plugin@marketplace`, whose recorded install
- * folder is gone (or that record none): Claude Code loads nothing from them,
- * so `readClaudeEnabledPlugins` leaves them out, and a summary should name
- * them rather than count them as absent. Project and local installs belong
- * to one repository and are not judged here. `[]` when the install file is
- * missing or does not parse.
- */
-export function readClaudeMissingPluginInstalls(
+export async function readClaudeMissingPluginInstalls(
   claudeConfigDir: string,
-): string[] {
+): Promise<string[]> {
   const plugins = claudeInstalledPluginsMap(
-    readJson(path.join(claudeConfigDir, 'plugins', 'installed_plugins.json')),
+    await readJson(
+      path.join(claudeConfigDir, 'plugins', 'installed_plugins.json'),
+    ),
   );
   if (!plugins) return [];
   const userSettings = enabledPluginsOf(
-    readJson(path.join(claudeConfigDir, 'settings.json')),
+    await readJson(path.join(claudeConfigDir, 'settings.json')),
   );
   const missing: string[] = [];
   for (const [key, entry] of Object.entries(plugins)) {
@@ -279,11 +229,6 @@ export function readClaudeMissingPluginInstalls(
   return missing;
 }
 
-/**
- * The id Claude keys a catalog plugin's native install under, trying the
- * marketplace's registered name first, so consent matches what launches
- * check. The id given when Claude has no install under any spelling.
- */
 export function registeredClaudePluginId(
   pluginId: string,
   marketplaces: readonly Parameters<typeof claudeMarketplaceNames>[0][],

@@ -9,26 +9,6 @@ import type {
 } from './renderer-origin-migration';
 import { RENDERER_STORAGE_BRIDGE_PAGE } from './renderer-scheme-handler';
 
-/**
- * The narrowly scoped trusted host adapter that moves storage between the
- * renderer's two origins. Page script cannot read another origin, so main
- * opens a throwaway page *of* each origin and evaluates fixed code in it:
- *
- * - the page is `storage-bridge.html`, a static, script-free document
- *   (bundled for `file://`, served from memory by the scheme handler);
- * - its web contents are unattached, sandboxed, context-isolated, without
- *   a preload or Node, deny every `window.open` and every navigation, and
- *   are never an IPC-trusted app window;
- * - main evaluates only the scripts below; values cross as JSON string
- *   literals, never as code;
- * - each operation gets a fresh page that is always closed, and is bounded
- *   by a timeout;
- * - `abort()` closes the open page and refuses all later work, and a write
- *   script is only sent while the bridge is not aborted, so a copy that
- *   timed out cannot write afterwards.
- */
-
-/** The parts of an Electron `WebContents` the bridge uses. */
 export interface BridgeContents {
   loadURL(url: string): Promise<void>;
   executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>;
@@ -42,17 +22,13 @@ export interface BridgeContents {
 }
 
 export interface OriginStorageBridgeOptions {
-  /** The renderer output directory that holds the bundled bridge page. */
   rendererDir: string;
   createContents: () => BridgeContents;
-  /** Writes buffered DOM storage of the app's session to disk. */
   flushStorage: () => void;
-  timeoutMs?: number;
 }
 
-const DEFAULT_TIMEOUT_MS = 15_000;
+const BRIDGE_TIMEOUT_MS = 15_000;
 
-/** Reads every localStorage entry and the IndexedDB database names. */
 export const READ_ORIGIN_STORAGE_SCRIPT = `(async () => {
   const entries = [];
   for (let index = 0; index < localStorage.length; index += 1) {
@@ -73,11 +49,6 @@ export const READ_ORIGIN_STORAGE_SCRIPT = `(async () => {
   return JSON.stringify({ localStorage: entries, indexedDbNames });
 })()`;
 
-/**
- * Clears the origin's localStorage and writes exactly `entries`. The data
- * is embedded as a JSON string literal and parsed in the page, so no value
- * is ever evaluated as code.
- */
 export function buildReplaceOriginStorageScript(
   entries: ReadonlyArray<readonly [string, string]>,
 ): string {
@@ -90,11 +61,6 @@ export function buildReplaceOriginStorageScript(
 })()`;
 }
 
-/**
- * Removes and sets only the given keys, leaving every other key as it was.
- * If a write throws (a full origin, for example), the script puts back every
- * key it already changed before it rethrows, so the origin is unchanged.
- */
 export function buildUpdateOriginStorageScript(
   changes: OriginStorageChanges,
 ): string {
@@ -130,7 +96,6 @@ function isStringPair(value: unknown): value is [string, string] {
   );
 }
 
-/** Validates the read script's result; throws on anything unexpected. */
 export function parseOriginStorageSnapshot(
   raw: unknown,
 ): OriginStorageSnapshot {
@@ -157,7 +122,6 @@ export function parseOriginStorageSnapshot(
   };
 }
 
-/** The bridge page on `origin`. */
 export function storageBridgePageUrl(
   origin: RendererOrigin,
   rendererDir: string,
@@ -167,15 +131,11 @@ export function storageBridgePageUrl(
     : `${RENDERER_SCHEME_ORIGIN}/${RENDERER_STORAGE_BRIDGE_PAGE}`;
 }
 
-function withTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  label: string,
-): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       reject(new Error(`The storage bridge timed out: ${label}.`));
-    }, timeoutMs);
+    }, BRIDGE_TIMEOUT_MS);
     promise.then(
       (value) => {
         clearTimeout(timer);
@@ -196,7 +156,6 @@ function stopped(): Error {
 export function createOriginStorageBridge(
   options: OriginStorageBridgeOptions,
 ): OriginStorageBridge {
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let aborted = false;
   let open: BridgeContents | null = null;
 
@@ -214,11 +173,10 @@ export function createOriginStorageBridge(
       });
       await withTimeout(
         contents.loadURL(storageBridgePageUrl(origin, options.rendererDir)),
-        timeoutMs,
         `loading the ${origin} page`,
       );
       if (aborted) throw stopped();
-      return await withTimeout(run(contents), timeoutMs, `${origin} storage`);
+      return await withTimeout(run(contents), `${origin} storage`);
     } finally {
       if (open === contents) open = null;
       if (!contents.isDestroyed()) contents.close();
@@ -234,7 +192,6 @@ export function createOriginStorageBridge(
       ),
     replace: (origin, entries) =>
       onOriginPage(origin, async (contents) => {
-        // Checked in the same task that sends the script.
         if (aborted) throw stopped();
         const count = await contents.executeJavaScript(
           buildReplaceOriginStorageScript(entries),
@@ -246,7 +203,6 @@ export function createOriginStorageBridge(
       }),
     update: (origin, changes) =>
       onOriginPage(origin, async (contents) => {
-        // Checked in the same task that sends the script.
         if (aborted) throw stopped();
         await contents.executeJavaScript(
           buildUpdateOriginStorageScript(changes),

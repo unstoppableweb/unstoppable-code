@@ -33,12 +33,6 @@ export { CodeReviewStateAdmissionError } from './state-read';
 import { isPathInside } from '../path-safety';
 import { runCodeReviewTask } from './deletion-fence';
 
-/*
- * Code-review persistence (CAN-9910 C1, lifted from Electron main unchanged).
- * The host supplies the worktree's state file path, a repository's checkout
- * root and its warning log. Electron main installs them and stays the only
- * writer of code_review_state; daemon placement waits on CAN-4495/CAN-5092.
- */
 export interface CodeReviewPersistencePorts {
   statePath(projectId: string, worktreeId: string): string;
   repoRoot(
@@ -87,12 +81,6 @@ export type AnyCodeReviewArtifact =
   | CodeReviewArtifact<LogicDiffDiagram>
   | CodeReviewArtifact<DataModelDiffDiagram>;
 
-/**
- * Serializes read-modify-write operations on one code-review state file, so
- * concurrent writes (scheduler and IPC) cannot silently drop data. The lock
- * and the atomic file replacement are the core-runtime review state file's
- * (CAN-4167), the one writer of this store.
- */
 const withFileLock = withReviewStateLock;
 
 function readProjectedState(
@@ -125,10 +113,6 @@ async function readFileState(
   return (await readStoredState(projectId, worktreeId)).file;
 }
 
-/**
- * The `skippedCommentThreads` field for a review read or update in this
- * scope: absent when every stored thread was readable.
- */
 export function skippedCommentThreadsField(
   projectId: string,
   worktreeId: string,
@@ -144,7 +128,6 @@ async function writeFileState(
   unreadable: readonly unknown[],
   filePath: string,
 ): Promise<void> {
-  // A thread saved under the same id replaces the unreadable one.
   const kept = unreadable.filter(
     (thread) =>
       !(
@@ -219,11 +202,6 @@ export async function setCodeReviewArmed(
   );
 }
 
-/**
- * Merge incoming (renderer) threads with stored ones so concurrently-posted
- * agent replies and agent-driven resolution are never dropped by a stale
- * renderer save.
- */
 function mergeReviewThreads(
   stored: ReviewCommentThread[],
   incoming: ReviewCommentThread[],
@@ -287,13 +265,6 @@ function mergeReviewThreads(
     );
     return {
       ...incomingThread,
-      // Preserve a stored `resolved` over an incoming `open` ONLY when the
-      // incoming save is stale about agent activity (it is missing agent
-      // comments the store has) — that is the case the guard exists for: a
-      // renderer that hasn't yet seen an agent's resolve+reply must not
-      // silently un-resolve it. When the renderer HAS all the agent comments
-      // and still sends `open`, that is a deliberate user reopen and must be
-      // honored (otherwise a resolved comment can never be reopened).
       status:
         existing.status === 'resolved' &&
         incomingThread.status === 'open' &&
@@ -319,8 +290,6 @@ function mergeReviewThreads(
 export async function saveCodeReviewComments(
   request: CodeReviewSaveCommentsRequest,
 ): Promise<CodeReviewFile | null> {
-  // A thread the reader would drop is refused rather than written and lost
-  // on the next read (CAN-6667).
   if (!request.commentThreads.every(isReviewCommentThread))
     throw new Error('This comment thread could not be saved.');
   const filePath = getCodeReviewStateFilePath(
@@ -429,8 +398,6 @@ export async function readReviewCommentThread(request: {
   worktreeId: string;
   threadId?: string;
 }): Promise<ReadReviewCommentThreadResult> {
-  // Read-only comment lookup also serves file/plan tools. A refused review
-  // mutation must not block those namespaces; replies still admit under lock.
   const { file } = await readProjectedState(
     request.projectId,
     request.worktreeId,
@@ -559,14 +526,6 @@ export async function reevaluateReviewAnchors(
         }
         let content: string | null = null;
         try {
-          // Code comments on single-repo reviews store the sentinel repoId
-          // `'default'` (mirroring the review's `listReviewRepos`), but the
-          // worktree checkout lives at the workspace root, not under
-          // `repos/default/`. Passing `'default'` straight through would resolve
-          // to a non-existent child-repo dir, the read would fail, and the
-          // thread would be wrongly flipped to `outdated` on every re-eval (e.g.
-          // after each diagram/annotation regeneration). Normalize it to the
-          // worktree root.
           const resolveRepoId = repoId === 'default' ? undefined : repoId;
           const repoRoot = resolveWorktreeCwd(
             projectId,
@@ -574,8 +533,6 @@ export async function reevaluateReviewAnchors(
             resolveRepoId,
           );
           const target = resolve(repoRoot, relativePath);
-          // Reject absolute or escaping paths — a thread whose anchor points
-          // outside the repo is treated as unreadable, i.e. outdated.
           if (isAbsolute(relativePath) || !isPathInside(repoRoot, target)) {
             content = null;
           } else {
@@ -606,8 +563,6 @@ export async function reevaluateReviewAnchors(
           anchor.unanchored === true ||
           anchor.filePath === undefined
         ) {
-          // Diagram-anchored and unanchored threads have no source passage to
-          // match against, so they never go outdated (plan-explore behavior).
           nextThreads.push(
             thread.anchorState === 'matched'
               ? thread
@@ -616,9 +571,6 @@ export async function reevaluateReviewAnchors(
           continue;
         }
         if (anchor.side === 'old') {
-          // Old-side anchors point at the comparison/base content, not the
-          // working-tree file. Without the old blob here, checking the current
-          // file would create false outdated states.
           nextThreads.push(
             thread.anchorState === 'matched'
               ? thread

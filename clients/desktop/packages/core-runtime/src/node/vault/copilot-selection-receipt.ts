@@ -10,12 +10,10 @@ import type {
   CopilotSelectionRequest,
 } from './copilot-grant-contracts';
 
-/** The three preference keys the Copilot selection receipt owns. */
 export type CopilotSelectionPreferences = Pick<
   PreferencesData,
   'copilotVaultSelection' | 'copilotAccount' | 'copilotEnabled'
 >;
-/** The preferences document the receipt reads and writes, main's or the daemon's. */
 export interface CopilotSelectionRepository {
   read(): Promise<CopilotSelectionPreferences>;
   update(
@@ -24,7 +22,6 @@ export interface CopilotSelectionRepository {
     ) => Partial<CopilotSelectionPreferences> | null,
   ): Promise<CopilotSelectionPreferences>;
 }
-/** The qualification channel's receipt continuity (main's `CopilotSetupLineage`). */
 export interface CopilotSelectionLineage {
   ownsPredecessor(selected: CopilotHostSelection): boolean;
   preparing(
@@ -86,17 +83,12 @@ function selection(
   return CopilotHostSelectionSchema.safeParse(value.copilotVaultSelection).data;
 }
 
-/**
- * The Copilot selection receipt over one preferences repository, the only
- * writer of its three keys. The per-pin nonce ignores unrelated saves.
- */
 export function createCopilotSelectionReceipt(
   repository: CopilotSelectionRepository,
   lineage?: CopilotSelectionLineage,
 ): CopilotSelectionReceiptPort {
   return {
     async setupPredecessor() {
-      // Only the qualification lineage composition opts into the v2 witness.
       if (!lineage) return undefined;
       const current = await repository.read();
       const record = selection(current);
@@ -122,11 +114,9 @@ export function createCopilotSelectionReceipt(
       });
     },
     async cancelledReceipt(identity) {
-      // Only the qualification lineage composition commits the survivor to the v2 witness.
       if (!lineage) return undefined;
       const current = await repository.read();
       const record = selection(current);
-      // P4 checks the identity and pin against its journal before committing it.
       return record?.state === 'disabled' &&
         current.copilotEnabled === false &&
         record.identity.operationId === identity.operationId
@@ -135,7 +125,6 @@ export function createCopilotSelectionReceipt(
     },
     async prepare(identity, expectedGeneration, minted) {
       const captured = structuredClone(identity);
-      // A lineage setup carries the nonce P4 journaled with its intent.
       const pinGeneration = minted ?? randomUUID();
       function finished(record: CopilotHostSelection | undefined): boolean {
         const accepted =
@@ -174,7 +163,6 @@ export function createCopilotSelectionReceipt(
         const record = selection(saved);
         return finished(record);
       } catch {
-        // A durable read, not the rejected write acknowledgement, resolves uncertainty.
         try {
           const saved = selection(await repository.read());
           return finished(saved);
@@ -207,9 +195,7 @@ export function createCopilotSelectionReceipt(
             },
           };
         });
-      } catch {
-        /* Resolve the exact receipt below, including a lost acknowledgement. */
-      }
+      } catch {}
       try {
         const record = selection(await repository.read());
         if (
@@ -250,9 +236,7 @@ export function createCopilotSelectionReceipt(
             copilotAccount: undefined,
           };
         });
-      } catch {
-        /* A failed save can still have committed; never assume disable. */
-      }
+      } catch {}
       try {
         const current = await repository.read();
         const record = selection(current);
@@ -261,7 +245,6 @@ export function createCopilotSelectionReceipt(
           record.pinGeneration === expected.pinGeneration &&
           ownsSelection(record, expected)
         ) {
-          // Only the lineage composition retires the exact receipt into the v2 witness.
           if (record.state === 'disabled' && current.copilotEnabled === false)
             return lineage
               ? { kind: 'disabled', receipt: record }

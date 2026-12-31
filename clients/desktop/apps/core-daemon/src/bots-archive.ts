@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { RuntimeModule } from '@canopy/core-runtime';
+import { CanopyOperationError, type RuntimeModule } from '@canopy/core-runtime';
+import type { StorageOwnershipRow } from '@canopy/core-runtime/storage';
 import {
+  BOT_ARCHIVE_STEP_TIMEOUT_MS,
   createBotArchiveService,
   type BotActivityStop,
   type BotArchiveOptions,
@@ -20,17 +22,14 @@ import type { BotShareHandlers } from '@canopy/core-runtime/node/bots/share/hand
 import type { BotShareCall } from '@canopy/core-runtime/node/bots/share/module';
 import type { BotShareStopResponse } from '@canopy/protocol/bots/share-desktop';
 import { botIdForProjectId, type BotId } from '@canopy/protocol/chat-targets';
+import type { DaemonAgentHost } from './agent-host';
 import type { DaemonBotsCoreBundle } from './bots';
+import { isDaemonChatWriter } from './chat-host-scope';
 
 const BOT_OWNER_SCOPE = 'core:bots';
-const BOT_ARCHIVE_DEADLINE_MS = 30_000;
-/**
- * A delete's share calls (CAN-9594) wait in main's per-Bot share queue
- * behind a running Share or Update, then reach the cloud.
- */
+const BOT_ARCHIVE_DEADLINE_MS = BOT_ARCHIVE_STEP_TIMEOUT_MS;
 const BOT_DELETE_SHARE_DEADLINE_MS = 60_000;
 
-/** The order of stops for a plain archive (no refuseRunningTurns). */
 const ARCHIVE_STOP_KINDS = [
   'schedules',
   'workflow_runs',
@@ -39,7 +38,6 @@ const ARCHIVE_STOP_KINDS = [
   'watchers',
 ] as const;
 
-/** The order of stops for a delete's archive (refuseRunningTurns=true). */
 const DELETE_STOP_KINDS = [
   'turns',
   'schedules',
@@ -53,22 +51,36 @@ export interface DaemonBotsArchiveModuleOptions {
   readonly botsBundle: DaemonBotsCoreBundle;
   readonly owner?: Pick<PipelineOwnerChannel, 'broker' | 'ownerSubscribed'>;
   readonly ownerRequestDeadlineMs?: number;
-  /**
-   * CAN-9910: the daemon's own share queue, where the daemon serves sharing
-   * (`bots-share-writes.ts`). A delete then stops the share here, not in
-   * main, and an archive asked to stop sharing stops it first in the same
-   * queue. Without it, a delete's share steps go to main's queue.
-   */
   readonly share?: Pick<
     BotShareHandlers<BotShareCall>,
     'takeDeleteAcceptance' | 'stopForDelete' | 'stopThenRun'
   >;
-  /**
-   * Removes the Bot's work record (`bot-work/{botId}.json`) once its other
-   * files are gone. The daemon is that record's only writer, so it removes
-   * it here, never main.
-   */
   readonly removeBotWork?: (botId: BotId) => Promise<void>;
+  readonly discardQueuedMessages?: (
+    projectId: string,
+    assertWanted: () => Promise<void>,
+  ) => Promise<void>;
+}
+
+export function createBotQueueDiscard(options: {
+  readonly host: () =>
+    | Pick<DaemonAgentHost, 'discardQueuedMessages'>
+    | undefined;
+  readonly ownership: readonly StorageOwnershipRow[];
+}): NonNullable<DaemonBotsArchiveModuleOptions['discardQueuedMessages']> {
+  return async (projectId, assertWanted) => {
+    const host = options.host();
+    if (host?.discardQueuedMessages)
+      return host.discardQueuedMessages(projectId, assertWanted);
+    if (isDaemonChatWriter(options.ownership))
+      throw new CanopyOperationError({
+        kind: 'unavailable',
+        message:
+          'The queued messages of this Bot could not be cleared: the background service runs no chats now.',
+        details: { reason: 'chat_host_absent' },
+        retry: { kind: 'same_request' },
+      });
+  };
 }
 
 async function raiseOwner(
@@ -118,12 +130,6 @@ function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
-/**
- * Core-daemon Bot archive, unarchive, archive-progress and delete module
- * (CAN-9910, Slice B3b). Shares B1's registry store and routes activity-stop
- * callbacks and delete dependencies to Electron main via
- * `worker.pipeline.hostRequests` in scope `core:bots`.
- */
 export function createDaemonBotsArchiveModule(
   options: DaemonBotsArchiveModuleOptions,
 ): RuntimeModule {
@@ -135,7 +141,6 @@ export function createDaemonBotsArchiveModule(
   const gate = options.botsBundle.gate;
   const isEnabled = gate.isEnabled;
 
-  /** One activity-stop step in main; resolves the live count for `count`. */
   async function stopStep(
     botId: BotId,
     step: Extract<
@@ -175,7 +180,6 @@ export function createDaemonBotsArchiveModule(
       void stopStep(botId, 'end', 0).catch(() => undefined);
     };
 
-    // Fire async init to main; proxy stops await it before calling their method.
     const initialized = stopStep(
       botId,
       'begin',
@@ -183,7 +187,6 @@ export function createDaemonBotsArchiveModule(
       archiveOptions.refuseRunningTurns,
     );
 
-    // On abort (failure path), release main's stops.
     signal.addEventListener('abort', end, { once: true });
 
     const kinds =
@@ -206,7 +209,6 @@ export function createDaemonBotsArchiveModule(
         },
         commit: async () => {
           await step('commit');
-          // After the last commit (success path), release main's stops.
           if (index === kinds.length - 1) end();
         },
         rollback: async () => {
@@ -216,16 +218,18 @@ export function createDaemonBotsArchiveModule(
     });
   }
 
+  const { discardQueuedMessages } = options;
   const archiveService = createBotArchiveService({
     store,
     beginStops,
+    ...(discardQueuedMessages && {
+      discardQueuedMessages: ({ projectId }, assertWanted): Promise<void> =>
+        discardQueuedMessages(projectId, assertWanted),
+    }),
     isEnabled,
     log: () => undefined,
   });
 
-  // Startup recovery returns interrupted archives to active. The shared Labs
-  // gate starts closed until its first refresh, so read the gate first; while
-  // Bots is off, recovery waits and runs before the first call once it is on.
   let recovered = false;
   let recovery: Promise<void> | null = null;
   const recoverWhenEnabled = (): Promise<void> => {
@@ -236,7 +240,6 @@ export function createDaemonBotsArchiveModule(
         await archiveService.recoverInterrupted();
         recovered = true;
       } catch {
-        // Retried before the next call.
       } finally {
         recovery = null;
       }
@@ -244,7 +247,6 @@ export function createDaemonBotsArchiveModule(
   };
   void recoverWhenEnabled();
 
-  /** One deletion step in main, on the Bot's own project only. */
   async function deleteStep(
     botId: BotId,
     call: Extract<
@@ -285,7 +287,6 @@ export function createDaemonBotsArchiveModule(
   const isNames = (v: unknown): v is string[] =>
     Array.isArray(v) && v.every((name) => typeof name === 'string');
 
-  // The answer schema already holds it to these two shapes.
   const isStop = (v: unknown): v is BotShareStopResponse =>
     typeof v === 'object' &&
     v !== null &&
@@ -301,9 +302,6 @@ export function createDaemonBotsArchiveModule(
   const deletionService = createBotDeletionService({
     store,
     archive: archiveService,
-    // CAN-9594: the Bot's share, in the daemon's own share queue when it
-    // serves sharing (CAN-9910), else in main's. A failed call refuses the
-    // delete (see the deletion owner's `stopShare`).
     share: localShare
       ? {
           takeDeleteAcceptance: (botId: BotId): Promise<boolean> =>
@@ -313,7 +311,6 @@ export function createDaemonBotsArchiveModule(
             acceptUnreadable: boolean,
           ): Promise<BotShareStopResponse> =>
             localShare.stopForDelete(botId, acceptUnreadable),
-          // The daemon serves no restore (see below).
           runIfUnshared: (): Promise<boolean> =>
             Promise.reject(new Error('core-daemon serves no Bot restore.')),
         }
@@ -331,9 +328,6 @@ export function createDaemonBotsArchiveModule(
               await deleteStep(botId, 'stopForDelete', { acceptUnreadable }),
               isStop,
             ),
-          // Only a restore's undo asks, and the daemon serves no restore. Were
-          // it to, the undo logs this and the Bot stays restored: no tombstone
-          // is written back outside main's share queue.
           runIfUnshared: (): Promise<boolean> =>
             Promise.reject(new Error('core-daemon serves no Bot restore.')),
         },

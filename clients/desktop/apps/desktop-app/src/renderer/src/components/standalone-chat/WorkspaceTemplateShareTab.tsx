@@ -51,7 +51,6 @@ function audienceFor(
   return 'public';
 }
 
-/** Compact settings entry point; the common modal owns the actual share flow. */
 export function WorkspaceTemplateShareTab({
   projectId,
   draft,
@@ -84,7 +83,6 @@ export function WorkspaceTemplateShareTab({
         });
         if (!canceled) setShare(existing);
       } catch {
-        // The share service's own error text is never shown here.
         if (!canceled) setError("Couldn't load sharing details. Try again.");
       } finally {
         if (!canceled) setLoading(false);

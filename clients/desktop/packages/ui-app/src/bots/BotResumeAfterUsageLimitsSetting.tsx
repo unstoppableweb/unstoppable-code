@@ -14,12 +14,9 @@ import { botSettingsFailureCopy } from './BotSettingsDialog';
 import { BOT_RESUME_AFTER_USAGE_LIMITS_COPY } from './bots-copy';
 
 export interface BotResumeAfterUsageLimitsSettingProps {
-  /** The stored value; null while it is read or when it couldn't be read. */
   readonly value: boolean | null;
   readonly saving: boolean;
-  /** Why the last save failed; the stored value is read again. */
   readonly failure: BotsWriteFailureReason | null;
-  /** The stored value couldn't be read; Try again reads it again. */
   readonly loadFailed: boolean;
   readonly onRetry: () => void;
   readonly onChange: (value: boolean) => void;
@@ -31,11 +28,6 @@ function failureCopy(reason: BotsWriteFailureReason): string {
     : botSettingsFailureCopy(reason);
 }
 
-/**
- * Whether a custom Bot continues on its own after a usage limit clears
- * (CAN-10174). It saves at once; main then deletes or arms the Bot's usage
- * checks. Only hosts that run Bot usage checks mount it.
- */
 export function BotResumeAfterUsageLimitsSetting({
   value,
   saving,
@@ -47,7 +39,6 @@ export function BotResumeAfterUsageLimitsSetting({
   const id = useId();
   const copy = BOT_RESUME_AFTER_USAGE_LIMITS_COPY;
   if (value === null && !loadFailed) {
-    // The read is on its way: the field itself, measured with the default.
     return (
       <DelayedLoadingPlaceholder>
         <Skeleton

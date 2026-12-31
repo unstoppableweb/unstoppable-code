@@ -12,7 +12,6 @@ import {
   type ResolutionDependencyObservation,
 } from './resolution-dependency-capture';
 
-/** Storage timestamps are not inputs to test ownership or link resolution. */
 function testFileDependency(
   file: CodeGraphFileRecord | null,
 ): Omit<CodeGraphFileRecord, 'updatedAt' | 'mtimeNs'> | null {
@@ -47,7 +46,6 @@ function appendTarget(
   else group.push(target);
 }
 
-/** Ids are hashes and never contain NUL. */
 function sourceAndTargetKey(
   sourceFileId: string,
   targetSymbolId: string,
@@ -60,10 +58,6 @@ interface ScopedRead<T> {
   observations: readonly ResolutionDependencyObservation[];
 }
 
-/**
- * Reads once per key inside a source scope; later scopes replay the
- * dependencies the first read recorded, as a fresh read would record them.
- */
 function scopedRead<T>(
   capture: ResolutionDependencyCapture,
   cache: Map<string, ScopedRead<T>>,
@@ -90,8 +84,6 @@ export function linkTests(input: {
   capture?: ResolutionDependencyCapture;
   sourceFileIds?: readonly string[];
 }): number {
-  // This lookup MUST stay on the same reset/proposal overlay as every pass.
-  // Inspect all rows honestly; only selected source owners are generated below.
   const allTargets = input.store.listTestCallTargets(input.repoId);
   const selectedSources =
     input.sourceFileIds === undefined ? null : new Set(input.sourceFileIds);
@@ -114,11 +106,6 @@ export function linkTests(input: {
       ),
     );
     const targetsById = new Map<string, CodeGraphSymbolRecord>();
-    // Frozen port has no symbol-by-ID method. Localize exact target IDs from
-    // immutable facts, not guesses from targetRef, old destinations or names.
-    // Keep only requested targets, not a graph-wide symbol/edge map. These
-    // setup reads are outside source scopes; later scoped reads capture each
-    // actually used target-file membership. Inspect cost remains unqualified.
     if (wantedTargetIds.size > 0) {
       for (const file of input.store.listFiles(input.repoId)) {
         for (const symbol of input.store.listSymbolsForFile(file.id)) {
@@ -130,8 +117,6 @@ export function linkTests(input: {
         if (wantedTargetIds.size === 0) break;
       }
     }
-    // Groups of `allTargets` by source file and by (source file, target),
-    // each in `allTargets` order: exactly what the per-edge filters return.
     const targetsBySource = new Map<string, TestCallTarget[]>();
     const targetsBySourceAndTarget = new Map<string, TestCallTarget[]>();
     for (const target of allTargets) {
@@ -142,8 +127,6 @@ export function linkTests(input: {
         target,
       );
     }
-    // Facts do not change while this pass reads them, so each file is read
-    // once; later scopes replay the dependencies the first read recorded.
     const symbolReads = new Map<
       string,
       ScopedRead<readonly CodeGraphSymbolRecord[]>

@@ -8,12 +8,6 @@ const ImportProjectsModal = lazy(() =>
   })),
 );
 
-/**
- * App-wide host for the bulk Claude/Codex project import flow (CAN-2439) so
- * Settings, the Getting started checklist, the one-time invite, and App
- * Advisor all share one modal. The modal reports its phase through the
- * current-UI-state slice; candidate paths never leave the renderer.
- */
 export function ImportProjectsModalHost(): JSX.Element | null {
   const target = useImportProjectsModalStore((state) => state.target);
   const close = useImportProjectsModalStore((state) => state.close);

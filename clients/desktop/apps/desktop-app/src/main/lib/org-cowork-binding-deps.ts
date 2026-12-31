@@ -12,7 +12,6 @@ import type {
 } from '@canopy/protocol/org-projects';
 import {
   CanopyCloudClientError,
-  ensureOrgDefaultChats,
   requestCanopyCloudJson,
 } from '../canopy-cloud/client';
 import { getDesktopOAuthClientDeviceId } from '../canopy-cloud/oauth-login';
@@ -47,8 +46,7 @@ export type OrgDefaultCoworkEligibility = 'eligible' | 'ineligible';
 export type OrgMemberCodeEligibility = 'eligible' | 'ineligible';
 
 const permanentlyIneligibleOrganizations = new Set<string>();
-/** A ready default Chats workspace answers repeat listings this long (CAN-6096). */
-const PROVISIONED_TTL_MS = 2 * 60_000;
+const PROVISIONED_TTL_MS = 15 * 60_000;
 const provisioning = new Map<string, Promise<void>>();
 const provisionedAt = new Map<string, number>();
 let provisioningGeneration = 0;
@@ -58,8 +56,6 @@ let installed = false;
 function createProductionBinding(): OrgCoworkBinding {
   return createOrgCoworkBinding({
     cloud: {
-      ensureDefaultChats: (organizationId) =>
-        ensureOrgDefaultChats({ organizationId }),
       claim: (
         projectId: string,
         request: ClaimOrgProjectInstanceRequest,
@@ -92,12 +88,6 @@ export function getOrgCoworkBinding(): OrgCoworkBinding {
   return binding;
 }
 
-/**
- * Which organization an operation may target. `selected` (the default)
- * requires the selected workspace context to be that organization.
- * `membership` accepts any organization the member belongs to, for an explicit
- * pick such as the sidebar's Move to organization; it never switches context.
- */
 export type OrgOperationScope = 'selected' | 'membership';
 
 export interface OrgOperationEligibilityOptions {
@@ -198,7 +188,6 @@ export async function getOrgMemberCodeEligibility(
     : 'ineligible';
 }
 
-/** Ensure the selected organization's bound local Chats workspace via core-daemon. */
 export async function ensureOrgDefaultCoworkWorkspace(
   organizationId: string,
 ): Promise<void> {
@@ -206,8 +195,6 @@ export async function ensureOrgDefaultCoworkWorkspace(
     throw new Error('Organization Chats is not available');
   }
   try {
-    // The hosted ensure runs before the local records: refuse first while W5
-    // writes are refused, after an index read settles the handoff (CAN-7316).
     const initialSnapshot = await readAllSidebarItemsSnapshot();
     refuseCoworkProvisionWhileW5Degraded();
     admitCoworkIndex(
@@ -258,8 +245,6 @@ export async function ensureOrgDefaultCoworkWorkspace(
     if (permanentRejection(error)) {
       permanentlyIneligibleOrganizations.add(organizationId);
     }
-    // A degraded handoff refuses every attempt until restart and records its
-    // own w5_handoff_degraded diagnostic; don't add one per refused attempt.
     if (!isCoworkW5WriteRefusal(error)) recordFailure(error);
     throw error;
   }
@@ -271,11 +256,6 @@ function forgetProvisioning(): void {
   provisionedAt.clear();
 }
 
-/**
- * Fire-and-forget provisioning used by startup, context switches, and lists.
- * Concurrent starts share one attempt and a success answers repeats for
- * {@link PROVISIONED_TTL_MS}; a failure is never remembered.
- */
 export function startOrgDefaultCoworkProvisioning(
   organizationId: string,
 ): Promise<void> {

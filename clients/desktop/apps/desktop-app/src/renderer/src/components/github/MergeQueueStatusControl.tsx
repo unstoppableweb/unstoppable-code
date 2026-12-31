@@ -21,18 +21,10 @@ import {
   type QueuedPullRequest,
 } from './mergeQueueStatusModel';
 
-/** Re-read the open popover's queues this often; matches the poller's spacing. */
 const OPEN_REFRESH_MS = 30_000;
-/** "Updated 12s ago" and the estimate count down while the popover is open. */
 const OPEN_TICK_MS = 5_000;
-/** The closed label shows whole minutes. */
 const CLOSED_TICK_MS = 15_000;
 
-/**
- * Moves `now` to the clock every `intervalMs`; null holds it. The interval
- * is chosen from what `now` renders, so the effect keys on it alone and a
- * tick that keeps the same interval never restarts it.
- */
 function useTicker(
   intervalMs: number | null,
   setNow: (now: number) => void,
@@ -45,12 +37,6 @@ function useTicker(
   }, [intervalMs, setNow]);
 }
 
-/**
- * Reads each target's queue while `active`, then again every
- * {@link OPEN_REFRESH_MS} and whenever the PR status changes. Results stay
- * after closing so a reopen paints the last read at once while the next one
- * runs.
- */
 function useMergeQueueLists(
   targets: readonly MergeQueueTarget[],
   active: boolean,
@@ -106,14 +92,9 @@ function useMergeQueueLists(
 }
 
 interface MergeQueueStatusControlProps {
-  /** Open pull requests in their base branch's merge queue; never empty. */
   readonly pullRequests: readonly QueuedPullRequest[];
 }
 
-/**
- * Desktop wiring for the shared merge queue label and popover in the PR bar.
- * The queue list is read only while the popover is open.
- */
 export const MergeQueueStatusControl = memo(function MergeQueueStatusControl({
   pullRequests,
 }: MergeQueueStatusControlProps): JSX.Element | null {
@@ -129,8 +110,6 @@ export const MergeQueueStatusControl = memo(function MergeQueueStatusControl({
   );
   const lists = useMergeQueueLists(targets, open);
   const labelInputs = mergeQueueLabelInputs(pullRequests, lists, now);
-  // The closed label ticks while it shows an estimate, which may come from a
-  // kept list read rather than the poll.
   const countsDown = labelCountsDown(labelInputs);
   useTicker(open ? OPEN_TICK_MS : countsDown ? CLOSED_TICK_MS : null, setNow);
   const label = mergeQueueLabel(labelInputs);
@@ -174,8 +153,6 @@ export const MergeQueueStatusControl = memo(function MergeQueueStatusControl({
       onOpenChange={setOpen}
       now={now}
       updatedAt={updatedAt}
-      // The `· #N` goes at the tier where the header drops the PR and CI
-      // badges (`HEADER_PRIORITY.badges` in PrStatusBar); the estimate stays.
       positionClassName={
         inCard ? 'inline-flex' : 'hidden @[420px]/topbar:inline-flex'
       }

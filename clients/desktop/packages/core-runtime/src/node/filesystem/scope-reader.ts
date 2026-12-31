@@ -52,7 +52,6 @@ export interface FilesystemScopeDependencies {
   rootVisibility?(this: void, absolutePath: string): Promise<boolean>;
 }
 
-/** The `worker.filesystem.<operation>.*` namespace a scope failure uses. */
 export type FilesystemReadOperation =
   | 'roots'
   | 'directory'
@@ -63,7 +62,6 @@ export type FilesystemReadOperation =
 
 export interface FilesystemScopeCatalog extends FilesystemRootCatalog {
   containerCreatedAt: string | null;
-  /** Host-private source, even while hidden from the visible catalog. */
   attachmentSource: AttachmentsRootSource;
 }
 
@@ -76,7 +74,6 @@ export function filesystemScopeError(
     | 'snapshotUnavailable',
   cause?: unknown,
 ): CanopyOperationError {
-  // Only an allowlisted system code crosses, never its message or path.
   const errno =
     isErrnoException(cause) && AppErrorErrnoSchema.safeParse(cause.code).success
       ? cause.code
@@ -108,10 +105,6 @@ export function filesystemScopeError(
   );
 }
 
-/**
- * Whether a scope failure is a catalog the system refused to read (`EACCES`,
- * `EIO`), not a missing or invalid one.
- */
 export function isFilesystemSnapshotUnavailable(
   error: unknown,
 ): error is CanopyOperationError {
@@ -122,11 +115,6 @@ export function isFilesystemSnapshotUnavailable(
   );
 }
 
-/**
- * A `snapshotUnavailable` failure for an operation outside the filesystem
- * namespace, which can't declare its code: the same failure and errno
- * without the code.
- */
 export function filesystemSnapshotFailure(
   error: CanopyOperationError,
 ): CanopyOperationError {
@@ -141,7 +129,6 @@ async function readScopeFile(absolutePath: string): Promise<WorkspaceFileRead> {
   try {
     return { state: 'present', raw: await readFile(absolutePath, 'utf8') };
   } catch (error) {
-    // A record the system refused to read is neither absent nor malformed.
     if (isUnreadablePathError(error)) throw error;
     return {
       state:
@@ -154,7 +141,6 @@ async function readScopeFile(absolutePath: string): Promise<WorkspaceFileRead> {
   }
 }
 
-/** The scope's record reader; a read the system refused is `snapshotUnavailable`. */
 function scopeFileReader(
   dependencies: Pick<FilesystemScopeDependencies, 'readFile'>,
   operation: FilesystemReadOperation,
@@ -183,12 +169,10 @@ function safeId(value: unknown): value is string {
   );
 }
 
-/** A brand's managed Cowork folder name, such as `.canopy`. */
 export const COWORK_MANAGED_DIR_NAME_PATTERN = /^\.[a-z0-9-]+$/;
 
 type ScopeFailure = (reason?: 'invalidState' | 'notFound') => never;
 
-/** Persisted organization id, or `undefined` for Personal; malformed fails closed. */
 function persistedOrganizationId(
   config: Record<string, unknown>,
   fail: ScopeFailure,
@@ -198,7 +182,6 @@ function persistedOrganizationId(
   return owner.kind === 'organization' ? owner.owner.organizationId : undefined;
 }
 
-/** Selects trusted tracking without treating invalid selection or I/O as missing display metadata. */
 export function readFilesystemWorkspaceIndexEntry(
   workspaceId: string,
   input: WorkspaceFileRead,
@@ -224,10 +207,6 @@ export function readFilesystemWorkspaceIndexEntry(
   return matches[0] ?? fail();
 }
 
-/**
- * Selects one tracked workspace and reads its manifest. Every selector is
- * validated before the first read, so an unsafe id never reaches a path join.
- */
 async function readSelectedManifest(
   scope: CanopyWorkspaceScope,
   dependencies: Omit<FilesystemScopeDependencies, 'organizationId'>,
@@ -259,7 +238,6 @@ async function readSelectedManifest(
   const selected = readFilesystemWorkspaceIndexEntry(
     workspaceId,
     await read(paths.join(dataRoot, 'workspaces', 'index.json')),
-    // Retain the operation-specific error supplied by this reader.
     operation,
   );
   const base = paths.join(dataRoot, 'workspaces', workspaceId);
@@ -283,11 +261,6 @@ async function readSelectedManifest(
   return { workspaceId, name: selected.name, type, base, config };
 }
 
-/**
- * The selected workspace's owning organization from its trusted manifest, or
- * `undefined` for Personal. A request's `organizationId` is only a selector
- * checked against the persisted owner; it never establishes ownership.
- */
 export async function resolveFilesystemScopeOwner(
   scope: CanopyWorkspaceScope,
   dependencies: Omit<FilesystemScopeDependencies, 'organizationId'>,
@@ -311,29 +284,14 @@ export async function resolveFilesystemScopeOwner(
   return organizationId;
 }
 
-/**
- * The worktree list itself is unreadable or incomplete (CAN-10304): a
- * worktree create answers it as its typed `worktrees-unavailable`.
- */
 export const RECORDED_WORKTREE_LIST_UNREADABLE = Symbol(
   'recorded worktree list unreadable',
 );
 
-/**
- * The workspace has no worktree list (CAN-10304): a worktree create reads it
- * as no worktrees; every other write stays fenced (heron).
- */
 export const RECORDED_WORKTREE_LIST_ABSENT = Symbol(
   'recorded worktree list absent',
 );
 
-/**
- * A code workspace's recorded worktree ids (CAN-4731), from the trusted
- * records the Files reads use, for the mutation fence's repository-scoped
- * admission. `RECORDED_WORKTREE_LIST_ABSENT` when the list is missing,
- * `RECORDED_WORKTREE_LIST_UNREADABLE` when it can't be read in full, and
- * `null` when anything else can't be, so the caller fails closed.
- */
 export async function readRecordedWorktreeIds(
   workspaceId: string,
   dependencies: FilesystemScopeDependencies,
@@ -386,13 +344,6 @@ export async function readRecordedWorktreeIds(
   }
 }
 
-/**
- * A Cowork workspace's recorded work entry ids (CAN-10738), from the trusted
- * records the Files reads use, so a caller can tell an entry missing from
- * the list apart from a list that can't be read. `null` when the workspace
- * isn't a readable Cowork workspace of this owner, or its list is absent,
- * unreadable or malformed.
- */
 export async function readRecordedWorkEntryIds(
   workspaceId: string,
   dependencies: FilesystemScopeDependencies,
@@ -417,8 +368,6 @@ export async function readRecordedWorkEntryIds(
       'roots',
     )(dependencies.paths.join(base, 'work-entries.json'));
     if (entries.state !== 'present') return null;
-    // The whole list, as the Files read parses it; a large list costs one
-    // parse per shared work entry per sweep.
     const document: unknown = JSON.parse(entries.raw);
     if (
       !record(document) ||
@@ -437,7 +386,47 @@ export async function readRecordedWorkEntryIds(
   }
 }
 
-/** Reads canonical tracking records only; never registers paths or changes W5 state. */
+export async function readProjectSourceRoots(
+  scope: Pick<CanopyWorkspaceScope, 'workspaceId'>,
+  dependencies: FilesystemScopeDependencies,
+  operation: FilesystemReadOperation = 'roots',
+): Promise<readonly string[] | null> {
+  const fail: ScopeFailure = (reason = 'invalidState') => {
+    throw filesystemScopeError(operation, reason);
+  };
+  const { paths } = dependencies;
+  const { type, config } = await readSelectedManifest(
+    { workspaceId: scope.workspaceId },
+    dependencies,
+    fail,
+    operation,
+  );
+  if (persistedOrganizationId(config, fail) !== dependencies.organizationId)
+    fail();
+  if (type === 'cowork') return null;
+  const folder = (value: unknown): string =>
+    typeof value === 'string' &&
+    paths.isAbsolute(value) &&
+    !value.includes('\0')
+      ? paths.resolve(value)
+      : fail();
+  if (type === 'single-repo') return [folder(config.repoPath)];
+  if (
+    type !== 'multi-repo' ||
+    (config.repos !== undefined && !Array.isArray(config.repos))
+  )
+    return fail();
+  const repos: readonly unknown[] = Array.isArray(config.repos)
+    ? config.repos
+    : [];
+  return [
+    ...(config.sourceRepoPath === undefined || config.sourceRepoPath === ''
+      ? []
+      : [folder(config.sourceRepoPath)]),
+    ...repos.map((repo) => (record(repo) ? folder(repo.repoPath) : fail())),
+  ];
+}
+
 export async function readFilesystemScope(
   scope: CanopyWorkspaceScope,
   dependencies: FilesystemScopeDependencies,
@@ -507,7 +496,6 @@ export async function readFilesystemScope(
       )
         fail();
       if (worktreeId === 'home') {
-        // A registered home collides with the legacy workspace-home selector.
         if (rows.length !== 0) fail();
       } else {
         if (rows.length === 0) fail('notFound');
@@ -565,8 +553,6 @@ export async function readFilesystemScope(
       selected.workspaceId !== workspaceId
     )
       fail();
-    // The manifest names the checkout root; the row read from this data root
-    // names the checkout and the storage.
     const home = paths.join(
       base,
       worktreeCheckoutRootOfManifest(config),

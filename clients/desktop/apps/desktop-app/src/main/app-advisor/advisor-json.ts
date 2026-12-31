@@ -1,6 +1,5 @@
 import type { AppAdvisorJson } from '@canopy/desktop-shared/types';
 
-/** Converts a main owner's JSON-safe result without bypassing the action JSON contract. */
 export function toAdvisorJson(value: unknown): AppAdvisorJson {
   if (value === null || typeof value === 'string' || typeof value === 'boolean')
     return value;

@@ -68,16 +68,12 @@ export function CursorApprovalCheck({
       .catch((caught: unknown) => {
         reportClientAppError(caught);
       });
-    // Connect and Disconnect clear the saved path from the sibling panel; keep
-    // both path states in step so a cleared path cannot be run from here.
     const offPreferences = subscribePreferencesUpdated((preferences) => {
       if (!mounted.current) return;
       const next = preferences.cursorAgentPath ?? '';
       setSavedPath(next);
       setBinaryPath(next);
     });
-    // The pinned CLI version is owned by the managed-runtime status so the
-    // copy below cannot drift from what the check enforces.
     void window.api.cursorConnection
       ?.status()
       .then((status) => {
@@ -147,8 +143,6 @@ export function CursorApprovalCheck({
           ),
         );
     } finally {
-      // Settled whether or not the page is on screen: a hidden Settings page
-      // keeps this state, and leaving it is what cancels the check.
       active.current = false;
       setRunning(false);
       setPending(null);
@@ -173,7 +167,6 @@ export function CursorApprovalCheck({
             : {}),
         });
         if (!accepted) {
-          // A refused allow may be stale: keep the card while it is pending.
           const live = (await window.api.approvals.pendingRequests()).find(
             (event) => event.requestId === requestId,
           );
@@ -233,8 +226,6 @@ export function CursorApprovalCheck({
       if (appError && mounted.current)
         setError(inlineFailure(appError, "Couldn't save the diagnostic path."));
     } finally {
-      // Cleared whether or not the page is on screen: a kept page hidden
-      // during the save keeps this state and would stay busy when shown again.
       setSaving(false);
     }
   };
@@ -302,8 +293,6 @@ export function CursorApprovalCheck({
       testId="cursor-approval-check-error"
     />
   );
-  // The check's rows. Experiments shows them in the section's group;
-  // Accounts keeps them behind the group's Show row.
   const checkRows = (
     <>
       <SettingsRow
@@ -387,10 +376,6 @@ export function CursorApprovalCheck({
       </SettingsRow>
     </>
   );
-  // Either way this is a page section with its own group, returned whole so
-  // it can sit directly in a grouped page. Accounts keeps the check collapsed
-  // behind a Show row, the group's first row, so no control floats beside
-  // the heading; Experiments shows it.
   if (collapsible) {
     return (
       <SettingsSection
@@ -400,7 +385,6 @@ export function CursorApprovalCheck({
       >
         {expanded && errorNotice}
         <SettingsGroup
-          // The check's test id marks its rows, which exist only while shown.
           dataTestId={expanded ? 'cursor-approval-check' : undefined}
         >
           <SettingsRow

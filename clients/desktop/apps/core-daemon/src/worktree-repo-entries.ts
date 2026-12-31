@@ -13,23 +13,14 @@ import {
   WORKSPACE_ROOT_REPO_NAME,
 } from '@canopy/protocol/ui-labels';
 
-/*
- * `worktree:list-repo-entries` for this computer's own windows (CAN-9912):
- * a code workspace worktree's repositories as Electron main's
- * listWorkspaceWorktreeRepoEntries lists them, read from this root's files.
- * Read-only. Remote Control keeps main's in-process listing (CAN-8398).
- */
-
 export interface DaemonWorktreeRepoEntriesOptions {
   readonly dataRoot: string;
   readonly normalizer: WorkspaceConfigNormalizer;
-  /** Whether a directory is a Git checkout; absent where none can be probed. */
   readonly isGitRepo: () =>
     | ((directory: string) => Promise<boolean>)
     | undefined;
 }
 
-/** The code-graph listing, loaded as plan-detected-sources loads it. */
 async function loadRepositoryListing(): Promise<
   typeof WorktreeRepositories.listCodeGraphWorktreeRepositories
 > {
@@ -69,7 +60,6 @@ export function createDaemonWorktreeRepoEntriesLister(
         retry: { kind: 'never' },
       });
     }
-    // As main: an unreadable manifest lists as an empty multi-repo one.
     let document: unknown = null;
     let config: WorkspaceConfigFile = {
       version: 1,

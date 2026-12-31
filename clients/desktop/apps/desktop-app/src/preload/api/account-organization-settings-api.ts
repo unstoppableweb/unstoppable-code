@@ -32,7 +32,6 @@ type SettingsPushChannel =
   | typeof IPC_CHANNELS.accountOrganizationSettingsEvent
   | typeof IPC_CHANNELS.accountOrganizationSettingsOpen;
 
-/** The part of the preload IPC router this bridge uses. */
 export interface AccountOrganizationSettingsIpc {
   invoke(channel: SettingsInvokeChannel, request: unknown): Promise<unknown>;
   on(channel: SettingsPushChannel, listener: SettingsListener): unknown;
@@ -51,7 +50,6 @@ const MALFORMED_REPLY: AccountOrganizationSettingsResponse = {
   error: { code: 'invalid_response' },
 };
 
-/** Main's reply as a fresh envelope; anything else is a malformed reply. */
 function parseResponse(value: unknown): AccountOrganizationSettingsResponse {
   if (!isRecord(value)) return MALFORMED_REPLY;
   if (value.ok === true) return { ok: true, result: value.result };
@@ -106,7 +104,6 @@ const SETTINGS_EVENT_TYPES: ReadonlySet<unknown> = new Set([
 
 function isSettingsEvent(value: unknown): value is SettingsEvent {
   if (!isRecord(value) || !SETTINGS_EVENT_TYPES.has(value.type)) return false;
-  // Only a personal credit-pool subscription's events omit the organization.
   if (value.type === 'feed.item')
     return typeof value.organizationId === 'string';
   return (
@@ -146,11 +143,6 @@ function subscribePush<T>(
   };
 }
 
-/**
- * Preload bridge for hosted account and organization settings. Requests are
- * forwarded as named table calls; main validates them. Replies are checked
- * here so the renderer only sees well-formed envelopes.
- */
 export function createAccountOrganizationSettingsApi(
   ipc: AccountOrganizationSettingsIpc,
 ): AccountOrganizationSettingsApi {

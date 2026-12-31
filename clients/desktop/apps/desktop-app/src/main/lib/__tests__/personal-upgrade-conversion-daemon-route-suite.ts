@@ -219,7 +219,6 @@ export function registerPersonalUpgradeConversionDaemonRouteSuite(): void {
         expect.any(AbortSignal),
       );
 
-      // Unadvertised operations return null.
       advertised.clear();
       expect(
         await getPersonalUpgradeStatusOnDaemon({
@@ -320,7 +319,6 @@ export function registerPersonalUpgradeConversionDaemonRouteSuite(): void {
         'connect_timeout',
       );
 
-      // Mismatched canonicalDataRoot fails closed without contacting daemon.
       jest
         .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
         .mockResolvedValue({
@@ -343,7 +341,6 @@ export function registerPersonalUpgradeConversionDaemonRouteSuite(): void {
       });
       expect(wrongRootGet).not.toHaveBeenCalled();
 
-      // Another-build daemon fails closed without issuing the instruction.
       jest
         .spyOn(daemonAccess, 'getElectronDaemonFilesContext')
         .mockResolvedValue({
@@ -382,7 +379,6 @@ export function registerPersonalUpgradeConversionDaemonRouteSuite(): void {
       });
       expect(otherBuildInstruction).not.toHaveBeenCalled();
 
-      // Malformed wire result wraps into typed CanopyOperationError (not raw ZodError).
       jest
         .spyOn(daemonAccess, 'isAdmittedAnotherBuildDaemon')
         .mockReturnValue(false);
@@ -413,7 +409,6 @@ export function registerPersonalUpgradeConversionDaemonRouteSuite(): void {
       });
     });
 
-    // Census surface: dynamic:CANOPY_CLOUD_ACCOUNT_CHANGED_EVENT
     test('a daemon context switch sends the account notice to every window', async () => {
       const send = jest
         .spyOn(windowSend, 'sendToAllWindows')
@@ -528,7 +523,6 @@ export function registerPersonalUpgradeConversionDaemonRouteSuite(): void {
         },
       ]);
 
-      // Account mismatch fails closed before invoking materialization.
       replies.length = 0;
       await responder.handle(
         {

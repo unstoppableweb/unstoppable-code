@@ -1,4 +1,3 @@
-/** Closed set of model family identifiers declared by model configuration. */
 export const MODEL_FAMILY_IDENTIFIERS = [
   'claude',
   'codex',
@@ -13,7 +12,6 @@ export const MODEL_FAMILY_IDENTIFIERS = [
 
 export type ModelFamilyIdentifier = (typeof MODEL_FAMILY_IDENTIFIERS)[number];
 
-/** Declared family metadata used to group and sort model picker rows. */
 export interface ModelFamilyMetadata {
   readonly family: ModelFamilyIdentifier;
   readonly familyLabel: string;

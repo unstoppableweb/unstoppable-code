@@ -44,15 +44,6 @@ import {
 } from './registry';
 import type { WorkEntryRepository } from './repository';
 
-/*
- * CAN-9912: core-daemon Work Entry lifecycle writes (`core.workEntry.create`,
- * full `core.workEntry.update` with title/status + activity watermark, and
- * `core.workEntry.delete`) in a dedicated module outside `daemon-host.ts`.
- *
- * Desktop supplies layout/history inspection and holds the retirement
- * through the daemon's registry commit. W5 registers the full update handler.
- */
-
 export const CORE_WORK_ENTRY_LIFECYCLE_WRITE_OPERATIONS = [
   'core.workEntry.create',
   'core.workEntry.delete',
@@ -62,10 +53,8 @@ export const CORE_WORK_ENTRY_LIFECYCLE_WRITE_CALLER_GRANTS: Readonly<
   CanopyCallerDescriptor['grants']
 > = ['core.workEntry.write'];
 
-/** Upper bound on a newly allocated Work Entry id (matching main's NEW_ID_MAX_LENGTH). */
 const NEW_WORK_ENTRY_ID_MAX_LENGTH = 64;
 
-/** Why a host refused `core.workEntry.create` before any write. */
 export type WorkEntryCreateRefusal =
   | 'botUnavailable'
   | 'botNotFound'
@@ -94,22 +83,15 @@ export type WorkEntryEmptyReuseInspection =
   | { readonly eligible: false; readonly markHasUserChanges?: true };
 
 export interface DaemonWorkEntryCreateHost {
-  /** Resolves a Cowork or Bot workspace id; throws WorkEntryWorkspaceRefusedError on refusal. */
   resolveWorkspace(workspaceId: string): Promise<string>;
-  /** Refuses a custom Bot that cannot admit a new Task (`botUnavailable` / `botNotFound`). */
   assertBotAdmitsNewTask(workspaceId: string): Promise<void>;
-  /** Checks a Cowork project's external folder exists (`folderMissing` with `folderName`). */
   assertCoworkFolderPresent(workspaceId: string): Promise<void>;
-  /** Inspects whether an untouched candidate row is empty (layout + chats + archives). */
   inspectEmptyCandidate?(
     workspaceId: string,
     row: WorkEntryRegistryCodecRow,
   ): Promise<WorkEntryEmptyReuseInspection>;
-  /** Best-effort panel-layout mode seeding for newly created non-Bot entries. */
   seedPanelLayoutMode?(workspaceId: string, entryId: string): Promise<void>;
-  /** True once the workspace was deleted and its registry retired. */
   isRetired(workspaceId: string): Promise<boolean>;
-  /** Called before any write; throws to refuse an unadmitted writer. */
   assertWriteAdmitted(): void;
   readonly repository: WorkEntryRepository<WorkEntryRegistryCodecRow>;
   readonly now?: () => number;
@@ -118,11 +100,6 @@ export interface DaemonWorkEntryCreateHost {
 
 export interface DaemonWorkEntryFullUpdateHost {
   resolveWorkspace(workspaceId: string): Promise<string>;
-  /**
-   * Runs `work` under the runtime-start reservation and archive lock when
-   * `title` or `status` is patched, throwing `WorkEntryUpdateRefusedError`
-   * (`removalInProgress`) while the entry is being archived or auto-deleted.
-   */
   runWithLifecycleGuards?<T>(
     workspaceId: string,
     entryId: string,
@@ -153,16 +130,11 @@ export interface DaemonWorkEntryDeleteHost<
   assertWritableScope(workspaceId: string): Promise<void>;
   resolveWorkspace(workspaceId: string): Promise<string>;
   isRetired(workspaceId: string): Promise<boolean>;
-  /**
-   * Prepares retirement and runs `run` inside the deletion lifecycle and
-   * archived-workspace lock. May throw `WorkEntryRemovalRefusedError`.
-   */
   withPreparedDeletion<R>(
     workspaceId: string,
     entryId: string,
     run: (prepared: DaemonWorkEntryDeletePrepared<T>) => Promise<R>,
   ): Promise<R>;
-  /** Desktop has already committed the archive under its retirement lock. */
   commitArchivedRemoval?(
     workspaceId: string,
     entryId: string,
@@ -170,7 +142,6 @@ export interface DaemonWorkEntryDeleteHost<
     locked: boolean,
     onInstalled: () => void,
   ): Promise<void>;
-  /** Classifies host errors into typed `WorkEntryRemovalRefusal` codes. */
   classifyRemovalError?(
     error: Error,
     entryId: string,
@@ -305,11 +276,6 @@ function typedCreateError(error: unknown, retired: boolean): unknown {
   return error;
 }
 
-/**
- * Pure row patcher for full `core.workEntry.update` (title, status, pinned,
- * `hasUserChanges`, and monotonic `lastTouchedAt` watermark when title or
- * status is supplied). Matches main's `updateWorkEntryWithoutActivity`.
- */
 export function applyWorkEntryFullUpdatePatch(
   entries: readonly WorkEntryRegistryCodecRow[],
   entryId: string,
@@ -367,11 +333,6 @@ export function applyWorkEntryFullUpdatePatch(
   return { entries: nextEntries, updated };
 }
 
-/**
- * Creates the `core.workEntry.create` instruction handler with keyed replay,
- * empty-entry reuse, explicit-id idempotent convergence, Bot/Cowork guards,
- * sidebar-group reconciliation, and Bot absence rollback.
- */
 export function createWorkEntryCreateHandler(
   host: DaemonWorkEntryCreateHost,
 ): (
@@ -412,7 +373,6 @@ export function createWorkEntryCreateHandler(
             const priorFile = await host.repository.readIfPresent(workspaceId);
             const file = priorFile ?? { version: 1 as const, entries: [] };
 
-            // Explicit id: idempotent convergence when the row already exists.
             if (explicitEntryId !== undefined) {
               const existing = file.entries.find(
                 (row) => row.id === explicitEntryId,
@@ -429,7 +389,6 @@ export function createWorkEntryCreateHandler(
 
             const workingEntries = file.entries.map((row) => ({ ...row }));
 
-            // Reuse an untouched empty entry when no entryId and no non-empty title.
             if (explicitEntryId === undefined && !trimmedTitle) {
               const inspected = params.reuseInspection;
               const current =
@@ -521,7 +480,6 @@ export function createWorkEntryCreateHandler(
               }
             }
 
-            // Create a new entry.
             const id = explicitEntryId ?? generateId();
             validateId(id, 'work entry id');
             if (id.length > NEW_WORK_ENTRY_ID_MAX_LENGTH) {
@@ -563,9 +521,7 @@ export function createWorkEntryCreateHandler(
               if (!isBotProjectId(workspaceId) && host.seedPanelLayoutMode) {
                 try {
                   await host.seedPanelLayoutMode(workspaceId, id);
-                } catch {
-                  // Best effort per core.workEntry.create contract: never fail create.
-                }
+                } catch {}
               }
             } catch (error) {
               if (restoreAbsence) {
@@ -611,11 +567,6 @@ function mapGroupWriteError(error: unknown): unknown {
   return error;
 }
 
-/**
- * Creates the full `core.workEntry.update` instruction handler (title, status,
- * pinned, monotonic `lastTouchedAt` watermark, lifecycle guard port, deadline
- * check, and keyed replay).
- */
 export function createWorkEntryFullUpdateHandler(
   host: DaemonWorkEntryFullUpdateHost,
 ): (
@@ -669,10 +620,6 @@ export function createWorkEntryFullUpdateHandler(
   ];
 }
 
-/**
- * Creates the `core.workEntry.delete` instruction handler composing
- * `createWorkEntryLifecycleHandlers` and `deleteWorkEntryInCore`.
- */
 export function createWorkEntryDaemonDeleteHandler<
   T extends WorkEntryRemovalHostTypes = WorkEntryRemovalHostTypes,
 >(
@@ -727,7 +674,6 @@ export function createWorkEntryDaemonDeleteHandler<
             options.lockAfterArchive,
             options.onArchiveCommitted,
           );
-          // The desktop finishes browser retirement after this commit.
           return { browserCleanupPending: true };
         }
         return await host.withPreparedDeletion(
@@ -783,17 +729,9 @@ export function createWorkEntryDaemonDeleteHandler<
 export interface CoreWorkEntryLifecycleWritesModuleOptions {
   readonly createHost: DaemonWorkEntryCreateHost;
   readonly deleteHost: DaemonWorkEntryDeleteHost;
-  /**
-   * Optional full-update handler override (test/standalone composition only;
-   * in daemon.ts W5WorkEntryHost registers `core.workEntry.update` once).
-   */
   readonly fullUpdateHost?: DaemonWorkEntryFullUpdateHost;
 }
 
-/**
- * Composes `core.workEntry.create` and `core.workEntry.delete` (and optionally
- * full `core.workEntry.update` in standalone composition) as a `RuntimeModule`.
- */
 export function createCoreWorkEntryLifecycleWritesModule(
   options: CoreWorkEntryLifecycleWritesModuleOptions,
 ): RuntimeModule {

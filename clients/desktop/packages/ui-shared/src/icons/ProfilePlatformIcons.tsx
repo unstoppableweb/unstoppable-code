@@ -3,19 +3,11 @@ import { GitHubIcon } from './AppIcons';
 import { XBrandIcon } from './XBrandIcon';
 import { ICON_SIZE_PX, isIconSize, type IconSize } from './icon-size';
 
-/**
- * Social-platform glyphs for public profile links. The outline marks keep
- * the stroke geometry (24px grid, 2px round stroke) the profile pages have
- * always drawn, so moving them here changes no pixels.
- */
-
-/** Platform glyph props: a size and an optional decorative flag. */
 export interface PlatformIconProps {
   size?: IconSize | number;
   'aria-hidden'?: boolean | 'true';
 }
 
-/** Any platform glyph, brand mark or outline. */
 export type PlatformIcon = (props: PlatformIconProps) => ReactNode;
 
 function OutlineGlyph({
@@ -42,7 +34,6 @@ function OutlineGlyph({
   );
 }
 
-/** Outline GitHub mark for profile links. */
 export function GitHubOutlineIcon(props: PlatformIconProps): JSX.Element {
   return (
     <OutlineGlyph {...props}>
@@ -52,7 +43,6 @@ export function GitHubOutlineIcon(props: PlatformIconProps): JSX.Element {
   );
 }
 
-/** Outline LinkedIn mark for profile links. */
 export function LinkedInOutlineIcon(props: PlatformIconProps): JSX.Element {
   return (
     <OutlineGlyph {...props}>
@@ -63,7 +53,6 @@ export function LinkedInOutlineIcon(props: PlatformIconProps): JSX.Element {
   );
 }
 
-/** Outline YouTube mark for profile links. */
 export function YouTubeOutlineIcon(props: PlatformIconProps): JSX.Element {
   return (
     <OutlineGlyph {...props}>
@@ -73,7 +62,6 @@ export function YouTubeOutlineIcon(props: PlatformIconProps): JSX.Element {
   );
 }
 
-/** Outline globe for website links and unknown platforms. */
 export function GlobeOutlineIcon(props: PlatformIconProps): JSX.Element {
   return (
     <OutlineGlyph {...props}>
@@ -84,7 +72,6 @@ export function GlobeOutlineIcon(props: PlatformIconProps): JSX.Element {
   );
 }
 
-/** GitHub's own mark, as the app draws it everywhere else. */
 function GitHubBrandIcon({
   size = 24,
   'aria-hidden': ariaHidden,
@@ -97,11 +84,6 @@ export interface PlatformMeta {
   label: string;
 }
 
-/**
- * Icon + accessible label per social platform. Single source shared by the
- * public profile header and the account link editor so the two never drift.
- * Keyed by the `ProfileSocialPlatform` values; unknown keys fall back to a globe.
- */
 const PLATFORM_META: Record<string, PlatformMeta> = {
   x: { icon: XBrandIcon, label: 'X' },
   github: { icon: GitHubBrandIcon, label: 'GitHub' },

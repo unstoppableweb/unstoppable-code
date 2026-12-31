@@ -20,14 +20,6 @@ import type {
 } from '@canopy/protocol/canopy-core';
 import { damagedCopyPath, pruneDamagedCopies } from '../../damaged-copies';
 
-/*
- * Daemon-owned store for `<data>/pipeline-package-dismissals.json` (CAN-9910 S6).
- * Core-daemon is the sole production writer of this namespace. Writes are
- * serialized per store path, copy aside damaged files before replacing them,
- * preserve unknown rows verbatim, and refuse to overwrite newer or unreadable
- * files.
- */
-
 export const PIPELINE_PACKAGE_DISMISSALS_FILE_NAME =
   'pipeline-package-dismissals.json';
 
@@ -44,14 +36,12 @@ export interface PipelinePackageDismissalRecord {
 interface DismissalStoreRead {
   status: PipelinePackageDismissalStoreStatus;
   records: PipelinePackageDismissalRecord[];
-  /** Rows this build cannot read, carried verbatim through replacements. */
   unknown: unknown[];
 }
 
 const mutationQueues = new Map<string, Promise<void>>();
 const refusalsWarned = new Set<string>();
 
-/** The store file under a data root. */
 export function pipelinePackageDismissalStorePath(dataRoot: string): string {
   return join(dataRoot, PIPELINE_PACKAGE_DISMISSALS_FILE_NAME);
 }
@@ -168,7 +158,6 @@ async function writeFileDurably(
     }
     await renameWithRetry(tempPath, targetPath);
     installed = true;
-    // Best-effort folder flush; file is already atomically installed.
     try {
       const dirHandle = await open(dir, 'r');
       try {
@@ -176,9 +165,7 @@ async function writeFileDurably(
       } finally {
         await dirHandle.close();
       }
-    } catch {
-      // Directory fsync is unsupported on some platforms (e.g. Windows).
-    }
+    } catch {}
   } finally {
     if (!installed) {
       await unlink(tempPath).catch(() => undefined);
@@ -192,7 +179,6 @@ async function writeStore(
   records: PipelinePackageDismissalRecord[],
 ): Promise<void> {
   await mkdir(dirname(storePath), { recursive: true });
-  // Copied, not moved: if the replacement fails, the damaged file stays put.
   if (current.status === 'damaged') {
     await copyFile(storePath, damagedCopyPath(storePath));
     await pruneDamagedCopies(storePath);
@@ -223,12 +209,6 @@ async function mutateStore<T>(
   }
 }
 
-/**
- * One scope's dismissals and the file's status. A missing file reads as
- * none; a file this build cannot parse (`damaged`), from a later version
- * (`newer`) or that cannot be read (`unreadable`) reads as none too, with
- * its status, and is left as it is.
- */
 export async function readPipelinePackageDismissals(
   dataRoot: string,
   scopeKey: string,
@@ -246,10 +226,6 @@ export async function readPipelinePackageDismissals(
   };
 }
 
-/**
- * Replaces one scope's dismissals durably in `<dataRoot>/pipeline-package-dismissals.json`.
- * Preserves existing timestamps for unchanged tokens and carries unknown rows verbatim.
- */
 export async function writePipelinePackageDismissals(
   dataRoot: string,
   scopeKey: string,
